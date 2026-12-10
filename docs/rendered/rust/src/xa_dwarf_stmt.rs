@@ -906,13 +906,14 @@ pub fn xa_dws_x64_ckpt_end(insts: Val, n: Val, st: Val) -> Val {
 
 /// `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 /// first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+/// Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 pub fn xa_dws_x64_assign(pos: Val, ks: Val, w: Val, acc: Val) -> Val {
     if (ks.is_none() || (!pairp(pos))) {
         acc
     } else if al_eq(pos, nth(w, head(ks))) {
         xa_dws_x64_assign(pos, tail(ks), w, acc)
     } else {
-        xa_dws_x64_assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2, head(ks)), nth(3, head(ks)))), acc))
+        xa_dws_x64_assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2, head(ks)), (if (w == 0) { nth(3, head(ks)) } else { None }))), acc))
     }
 }
 
@@ -1229,17 +1230,36 @@ pub fn xa_dws_mk_stmt_lbl(fl: Val, k: Val, src: Val, inl_ctx: Val) -> Val {
 }
 
 /// Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-pub fn xa_dws_emit_labels(pairs: Val, fl: Val, cur: Val, k: Val, seq: Val, sv_m: Val, inl_ctx: Val, a64: Val, acc: Val) -> Val {
+/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+/// or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+pub fn xa_dws_emit_labels(pairs: Val, fl: Val, cur: Val, k: Val, seq: Val, sv_m: Val, inl_ctx: Val, a64: Val, after_nf: Val, acc: Val) -> Val {
     if pairs.is_none() {
         cons(reverse(acc), inl_ctx)
     } else {
         let p = head(pairs);
         let ins = head(p);
         let info = tail(p);
+        let is_non = if al_truthy(&(a64)) {
+            xa_dws_a64_non_ins_p(ins)
+        } else {
+            ((!pairp(ins)) || al_eq(head(ins), 0))
+        };
         let src0 = (if pairp(info) { head(info) } else { None });
         let cur_ch = xa_dws_src_chain(cur);
-        let src = (if (pairp(info) && src0.is_none() && pairp(cur_ch)) { nth(1, head(cur_ch)) } else { src0 });
+        let close_inl = if (!al_truthy(&(is_non))) {
+            if pairp(cur_ch) {
+                if (pairp(info) && src0.is_none()) {
+                    true
+                } else {
+                    (if al_truthy(&(after_nf)) { info.is_none() } else { None })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let src = (if al_truthy(&(close_inl)) { nth(1, head(cur_ch)) } else { src0 });
         let skip_pre = ((!al_truthy(&(a64))) && (pairp(ins) && al_eq(head(ins), 150)));
         let emit_s = ((!al_truthy(&(skip_pre))) && ((!src.is_none()) && (!(src == cur))));
         let sr = (if al_truthy(&(emit_s)) { xa_dws_mk_stmt_lbl(fl, k, src, inl_ctx) } else { None });
@@ -1254,11 +1274,8 @@ pub fn xa_dws_emit_labels(pairs: Val, fl: Val, cur: Val, k: Val, seq: Val, sv_m:
         let inl1 = (if al_truthy(&(emit_s)) { tail(sr) } else { inl_ctx });
         let cur1 = (if al_truthy(&(emit_s)) { src } else { cur });
         let k1 = (if al_truthy(&(emit_s)) { al_wrap((k + 1)) } else { k });
-        let vidxs = if (sv_m.is_none() || al_truthy(&(xa_dws_nofall_ir_p(ins, a64)))) {
-            None
-        } else {
-            sv_m.get(seq)
-        };
+        let nf_p = (if (!al_truthy(&(is_non))) { xa_dws_nofall_ir_p(ins, a64) } else { None });
+        let vidxs = (if (sv_m.is_none() || al_truthy(&(nf_p))) { None } else { sv_m.get(seq) });
         let next_150 = (
             (!al_truthy(&(a64))) &&
             (
@@ -1271,7 +1288,7 @@ pub fn xa_dws_emit_labels(pairs: Val, fl: Val, cur: Val, k: Val, seq: Val, sv_m:
         } else {
             acc1
         };
-        xa_dws_emit_labels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1)), sv_m, inl1, a64, acc2)
+        xa_dws_emit_labels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1)), sv_m, inl1, a64, (if al_truthy(&(is_non)) { after_nf } else { nf_p }), acc2)
     }
 }
 
@@ -1295,7 +1312,7 @@ pub fn xa_dws_x64_finish_fn(ir: Val, dm: Val, fn_lbl: Val, air_l_fn: Val, loc_ma
         let mr = xa_dws_match_ir(tail(ir), dm, vm, None, 0, None, HashMap::new());
         let sv_m = (if vm.is_none() { None } else { xa_dws_seq_vars(map_keys(vm), vm, tail(mr), HashMap::new()) });
         let inl0 = (if (d.len() > 3) { al_at(d, 3) } else { vec![1, HashMap::new(), HashMap::new()] });
-        let er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, None, None);
+        let er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, None, None, None);
         let flm0 = (if (d.len() > 4) { al_at(d, 4) } else { HashMap::new() });
         let flm1 = (if rlocs.is_none() { flm0 } else { map_put(flm0, fl, rlocs) });
         let cmod1 = xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), None, tail(er), flm1]);
@@ -1324,7 +1341,7 @@ pub fn xa_dws_a64_finish_fn(ir: Val, dm_cmod: Val, fn_lbl: Val, air_l_fn: Val, l
         let mr = xa_dws_match_ir(tail(ir), dm, vm, true, 0, None, HashMap::new());
         let sv_m = (if vm.is_none() { None } else { xa_dws_seq_vars(map_keys(vm), vm, tail(mr), HashMap::new()) });
         let inl0 = (if (d.len() > 3) { al_at(d, 3) } else { vec![1, HashMap::new(), HashMap::new()] });
-        let er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, true, None);
+        let er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, true, None, None);
         let flm0 = (if (d.len() > 4) { al_at(d, 4) } else { HashMap::new() });
         let flm1 = (if rlocs.is_none() { flm0 } else { map_put(flm0, fl, rlocs) });
         let cmod1 = xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), None, tail(er), flm1]);

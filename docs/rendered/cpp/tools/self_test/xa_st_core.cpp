@@ -2887,6 +2887,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_equal(h, "case") ||
     al_equal(h, "match") ||
     al_equal(h, "recv-match") ||
+    al_equal(h, "if-some") ||
+    al_equal(h, "when-some") ||
+    al_equal(h, "if-match") ||
+    al_equal(h, "when-match") ||
+    al_equal(h, "pack-dyn") ||
     al_equal(h, "let") ||
     al_equal(h, "let*") ||
     al_equal(h, "par-let") ||
@@ -2916,6 +2921,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_equal(h, "future") ||
     al_equal(h, "map") ||
     al_equal(h, "->>") ||
+    al_equal(h, "quasiquote") ||
+    al_equal(h, "unquote") ||
+    al_equal(h, "unquote-splicing") ||
+    al_equal(h, "defmacro") ||
     al_equal(h, "newtype"));
 }
 

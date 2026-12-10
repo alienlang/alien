@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **156** Lean 4 proof files prove **9,083 public / 11,122 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **157** Lean 4 proof files prove **9,157 public / 11,240 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -617,12 +617,18 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md) and [AlienOS Wireless Networking Specification](ALIEN-OS-WIRELESS-DESIGN.md)):
     - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), freestanding Typed Alien-S scalar leaf equivalence `F1..F6` (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`), and the 23-root Wireless decision kernel `WL1..WL12` + 46 root witnesses + `AOSWL1` certificate (`OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`).
     - Includes 8 AlienNet killed mutation fixtures and 4 redundant-guard fixtures (each with a Lean equivalence lemma), plus 14 Wireless killed mutation fixtures verified natively and by Lean `decide` witnesses.
-- **AlienOS Whole-OS Composed Proven Access:**
+- **AlienOS Whole-OS Composed Proven Access (V1 `AOSW1`):**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsWholeSystemExtracted`, `OsWholeSystemSafety`, `OsWholeSystemObligations`, `AlienOsWholeSystemCert`)
   - **Files:** 4
-  - **Public Theorems:** 261
-  - **Total Theorems:** 261
-  - **Make Target / Notes:** `make verify-os-whole-access` (also run by `make verify` and `make check`; `W1..W6` over the 20 composed roots of [`lib/os_whole_access.aln`](../lib/os_whole_access.aln) (182 Safety theorems), 33 typed obligations (`Obl_inFix61_pin` plus 32 `Obl_W*`) with 6 `link_*` lemmas tying the independently restated W4f chain vocabulary to Safety, and the `AOSW1` certificate for all five tiers emitted by [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln); see [Whole-OS Composed Proven Access](ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md))
+  - **Public Theorems:** 271
+  - **Total Theorems:** 271
+  - **Make Target / Notes:** `make verify-os-whole-access` (also run by `make verify` and `make check`; `W1..W6` over Roots `1..20` (182 Safety theorems), 33 typed obligations (`Obl_inFix61_pin` plus 32 `Obl_W*`) with 6 `link_*` lemmas, and the `AOSW1`/`AOSW2` certificate for all five tiers (+10 V2 tier matrix theorems) emitted by [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln); see [Whole-OS Composed Proven Access](ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md))
+- **AlienOS Whole-OS Composed Proven Access V2 (`AOSW2`):**
+  - **Directory / Files:** [`bench/verify/whole_v2/`](../bench/verify/whole_v2/) (`OsWholeSystemSafetyV2`)
+  - **Files:** 1
+  - **Public Theorems:** 64
+  - **Total Theorems:** 108
+  - **Make Target / Notes:** `make verify-os-whole-access` (also run by `make verify` and `make check`; V2 `W5-V2` 26 `rfl` bridges, 6 named mask derivations, and `W7..W9` over Roots `21..33` composing frozen Wireless `os_net_wl_access` and AlienKey Vault `os_vault_access` with 0 B impact on `T0`/`T1`/`T1-Enc`/Stage-1; see [Whole-OS Composed Proven Access V2](ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md))
 - **AlienOS Extracted Code & SMP:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedS1`, `S1RefinementProofs`, `ConcurrentSmpProofs`)
   - **Files:** 3
@@ -673,9 +679,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 roots of `lib/os_vault_access.aln` plus stateful `lib/os_vault_sm.aln`, universal `V1..V20` blind-auth and zero-reveal safety theorems, multi-step inductive stateful `S1..S6` proofs, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **156**
-  - **Public Theorems:** **9,083**
-  - **Total Theorems:** **11,122**
+  - **Files:** **157**
+  - **Public Theorems:** **9,157**
+  - **Total Theorems:** **11,240**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

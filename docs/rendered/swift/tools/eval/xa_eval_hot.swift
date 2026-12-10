@@ -1783,7 +1783,8 @@ func xaeThreadValidateStep(_ step: Any?) -> Any? {
         }
     } else if (pairp(step) && xaeProperListP(step) != nil) {
         let shd = step.0
-        if (pairp(shd) || (symbolp(shd) && !(xaeThreadBadHeadP(stringDowncase(String(shd))) != nil))) {
+        if (pairp(shd) ||
+            (symbolp(shd) && shd != nil && !(xaeThreadBadHeadP(stringDowncase(String(shd))) != nil))) {
             return true
         } else {
             return xaeRaise("Invalid ->> step: " + xaeFormatSexp(step))

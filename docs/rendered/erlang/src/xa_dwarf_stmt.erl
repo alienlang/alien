@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 100 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_dws_src/2, xa_dws_src_pos/1, xa_dws_src_chain/1, xa_dws_src_file/1, xa_dws_src_line/1, xa_dws_inl_ctx/3, xa_dws_inl_merge/2, xa_dws_plen/2, xa_dws_key/1, xa_dws_sig/3, xa_dws_same_p/2, xa_dws_same_loop/2, xa_dws_same_level/4, xa_dws_line_at/4, xa_dws_sym_name/1, xa_dws_def_name/1, xa_dws_child_ctx/2, xa_dws_quote_p/2, xa_dws_visit/10, xa_dws_step/8, xa_dws_bare_dot_p/3, xa_dws_walk_top/8, xa_dws_source_recs/2, xa_dws_add_recs/2, xa_dws_tables/3, xa_dws_ctx/1, xa_dws_dbg_with_ckpts/2, xa_dws_dbg_worker/2, xa_dws_merge_map_loop/3, xa_dws_merge_map/2, xa_dws_dbg_vec_p/1, xa_dws_merge_dbg/2, xa_dws_merge_dbg_cm/2, xa_dws_merge_dbg_cmod/3, xa_dws_intern_inl/2, xa_dws_l_user_local_p/1, xa_dws_l_record_local/3, xa_dws_h2l_remap_locs/3, xa_dws_h2l_remap_attrs/3, xa_dws_h2l_remap_locals/2, xa_dws_l_dedup_locals/3, xa_dws_l_attach_locals/2, xa_dws_def_info/2, xa_dws_def_with_info/3, xa_dws_def_keep/2, xa_dws_pad13/4, xa_dws_pick/5, xa_dws_l_src/2, xa_dws_l_eval_call/6, xa_dws_l_eval_cond/8, xa_dws_l_restore/2, xa_dws_l_stamp/2, xa_dws_l_stamp_term/2, xa_dws_x64_reset/1, xa_dws_dst_names/2, xa_dws_x64_ckpt_at/3, xa_dws_x64_ckpt_end/3, xa_dws_x64_assign/4, xa_dws_x64_bucket/2, xa_dws_x64_map/1, xa_dws_take_eq/3, xa_dws_cs_gpr_p/2, xa_dws_nofall_ir_p/2, xa_dws_unbox_scan_insts/6, xa_dws_unbox_scan_blks/6, xa_dws_unbox_scan/1, xa_dws_dwarf_type/1, xa_dws_resolve_one_xloc/8, xa_dws_resolve_locals/12, xa_dws_mark_defs/4, xa_dws_match_ir/7, xa_dws_seq_vars/4, xa_dws_emit_vs_lbls/4, xa_dws_mk_stmt_lbl/4, xa_dws_emit_labels/9, xa_dws_x64_finish_fn/10, xa_dws_a64_finish_fn/11, xa_dws_dbg_label_p/1, xa_dws_ir_marked_p/1, xa_dws_split/4, xa_dws_merge/3, xa_dws_peep/2, xa_dws_a64_ckpt_end/4, xa_dws_a64_save_map/2, xa_dws_a64_non_ins_p/1, xa_dws_parse_label/1, xa_dws_parse_vs_label/1, xa_dws_last_us/2, xa_dws_label_map/5, xa_dws_label_rows/3, xa_dws_rows_of/3, xa_dws_var_starts/5, xa_dws_inline_spans/5, xa_dws_inl_fns/5, xa_dws_skip_below/2, xa_dws_fn_inl_segs/5, xa_dws_inl_build_kids/2, xa_dws_inl_build_level/3, xa_dws_nth_or_nil/2, xa_dws_take_same_frame/4]).
+-export([xa_dws_src/2, xa_dws_src_pos/1, xa_dws_src_chain/1, xa_dws_src_file/1, xa_dws_src_line/1, xa_dws_inl_ctx/3, xa_dws_inl_merge/2, xa_dws_plen/2, xa_dws_key/1, xa_dws_sig/3, xa_dws_same_p/2, xa_dws_same_loop/2, xa_dws_same_level/4, xa_dws_line_at/4, xa_dws_sym_name/1, xa_dws_def_name/1, xa_dws_child_ctx/2, xa_dws_quote_p/2, xa_dws_visit/10, xa_dws_step/8, xa_dws_bare_dot_p/3, xa_dws_walk_top/8, xa_dws_source_recs/2, xa_dws_add_recs/2, xa_dws_tables/3, xa_dws_ctx/1, xa_dws_dbg_with_ckpts/2, xa_dws_dbg_worker/2, xa_dws_merge_map_loop/3, xa_dws_merge_map/2, xa_dws_dbg_vec_p/1, xa_dws_merge_dbg/2, xa_dws_merge_dbg_cm/2, xa_dws_merge_dbg_cmod/3, xa_dws_intern_inl/2, xa_dws_l_user_local_p/1, xa_dws_l_record_local/3, xa_dws_h2l_remap_locs/3, xa_dws_h2l_remap_attrs/3, xa_dws_h2l_remap_locals/2, xa_dws_l_dedup_locals/3, xa_dws_l_attach_locals/2, xa_dws_def_info/2, xa_dws_def_with_info/3, xa_dws_def_keep/2, xa_dws_pad13/4, xa_dws_pick/5, xa_dws_l_src/2, xa_dws_l_eval_call/6, xa_dws_l_eval_cond/8, xa_dws_l_restore/2, xa_dws_l_stamp/2, xa_dws_l_stamp_term/2, xa_dws_x64_reset/1, xa_dws_dst_names/2, xa_dws_x64_ckpt_at/3, xa_dws_x64_ckpt_end/3, xa_dws_x64_assign/4, xa_dws_x64_bucket/2, xa_dws_x64_map/1, xa_dws_take_eq/3, xa_dws_cs_gpr_p/2, xa_dws_nofall_ir_p/2, xa_dws_unbox_scan_insts/6, xa_dws_unbox_scan_blks/6, xa_dws_unbox_scan/1, xa_dws_dwarf_type/1, xa_dws_resolve_one_xloc/8, xa_dws_resolve_locals/12, xa_dws_mark_defs/4, xa_dws_match_ir/7, xa_dws_seq_vars/4, xa_dws_emit_vs_lbls/4, xa_dws_mk_stmt_lbl/4, xa_dws_emit_labels/10, xa_dws_x64_finish_fn/10, xa_dws_a64_finish_fn/11, xa_dws_dbg_label_p/1, xa_dws_ir_marked_p/1, xa_dws_split/4, xa_dws_merge/3, xa_dws_peep/2, xa_dws_a64_ckpt_end/4, xa_dws_a64_save_map/2, xa_dws_a64_non_ins_p/1, xa_dws_parse_label/1, xa_dws_parse_vs_label/1, xa_dws_last_us/2, xa_dws_label_map/5, xa_dws_label_rows/3, xa_dws_rows_of/3, xa_dws_var_starts/5, xa_dws_inline_spans/5, xa_dws_inl_fns/5, xa_dws_skip_below/2, xa_dws_fn_inl_segs/5, xa_dws_inl_build_kids/2, xa_dws_inl_build_level/3, xa_dws_nth_or_nil/2, xa_dws_take_same_frame/4]).
 
 %% Pack a file index and a 1-based line into a source position.
 xa_dws_src(File, Line) ->
@@ -999,6 +999,7 @@ xa_dws_x64_ckpt_end(Insts, N, St) ->
 
 %% `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 %% first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+%% Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 xa_dws_x64_assign(Pos, Ks, W, Acc) ->
     case ((Ks =:= nil orelse Ks =:= []) orelse (not (is_list(Pos) andalso Pos =/= []))) of
         true -> Acc;
@@ -1008,7 +1009,10 @@ xa_dws_x64_assign(Pos, Ks, W, Acc) ->
                 al_cdr(Pos),
                 Ks,
                 W,
-                al_cons([al_car(Pos) | al_cons(al_nth(2, al_car(Ks)), al_nth(3, al_car(Ks)))], Acc)
+                al_cons([al_car(Pos) | al_cons(al_nth(2, al_car(Ks)), case (W =:= 0) of
+                    true -> al_nth(3, al_car(Ks));
+                    false -> nil
+                end)], Acc)
             )
         end
     end.
@@ -1413,22 +1417,38 @@ xa_dws_mk_stmt_lbl(Fl, K, Src, InlCtx) ->
     end.
 
 %% Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-%% after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-xa_dws_emit_labels(Pairs, Fl, Cur, K, Seq, SvM, InlCtx, A64, Acc) ->
+%% after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+%% or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+xa_dws_emit_labels(Pairs, Fl, Cur, K, Seq, SvM, InlCtx, A64, AfterNf, Acc) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> al_cons(lists:reverse(Acc), InlCtx);
         false ->
             P = al_car(Pairs),
             Ins = al_car(P),
             Info = al_cdr(P),
+            IsNon = case al_truthy(A64) of
+                true -> xa_dws_a64_non_ins_p(Ins);
+                false -> ((not (is_list(Ins) andalso Ins =/= [])) orelse (al_car(Ins) =:= 0))
+            end,
             Src0 = case (is_list(Info) andalso Info =/= []) of
                 true -> al_car(Info);
                 false -> nil
             end,
             CurCh = xa_dws_src_chain(Cur),
-            Src = case ((is_list(Info) andalso Info =/= []) andalso
-                (Src0 =:= nil orelse Src0 =:= []) andalso
-                (is_list(CurCh) andalso CurCh =/= [])) of
+            CloseInl = case (not al_truthy(IsNon)) of
+                true ->
+                    case (is_list(CurCh) andalso CurCh =/= []) of
+                        true ->
+                            case ((is_list(Info) andalso Info =/= []) andalso (Src0 =:= nil orelse Src0 =:= [])) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case al_truthy(AfterNf) of true -> (Info =:= nil orelse Info =:= []); false -> nil end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Src = case al_truthy(CloseInl) of
                 true -> al_nth(1, al_car(CurCh));
                 false -> Src0
             end,
@@ -1460,7 +1480,8 @@ end, Acc)];
                 true -> al_wrap((K + 1));
                 false -> K
             end,
-            Vidxs = case ((SvM =:= nil orelse SvM =:= []) orelse al_truthy(xa_dws_nofall_ir_p(Ins, A64))) of
+            NfP = case (not al_truthy(IsNon)) of true -> xa_dws_nofall_ir_p(Ins, A64); false -> nil end,
+            Vidxs = case ((SvM =:= nil orelse SvM =:= []) orelse al_truthy(NfP)) of
                 true -> nil;
                 false -> maps:get(Seq, SvM, nil)
             end,
@@ -1472,7 +1493,21 @@ end, Acc)];
                 true -> xa_dws_emit_vs_lbls(Vidxs, Fl, A64, Acc1);
                 false -> Acc1
             end,
-            xa_dws_emit_labels(al_cdr(Pairs), Fl, Cur1, K1, al_wrap((Seq + 1)), SvM, Inl1, A64, Acc2)
+            xa_dws_emit_labels(
+                al_cdr(Pairs),
+                Fl,
+                Cur1,
+                K1,
+                al_wrap((Seq + 1)),
+                SvM,
+                Inl1,
+                A64,
+                case al_truthy(IsNon) of
+                    true -> AfterNf;
+                    false -> NfP
+                end,
+                Acc2
+            )
     end.
 
 %% Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
@@ -1522,7 +1557,7 @@ xa_dws_x64_finish_fn(Ir, Dm, FnLbl, AirLFn, LocMap, Vmap, Fr, SkipCsP, SkipRawP,
                 true -> al_at(D, 3);
                 false -> al_vec([1, #{}, #{}])
             end,
-            Er = xa_dws_emit_labels(al_car(Mr), Fl, nil, 0, 0, SvM, Inl0, nil, nil),
+            Er = xa_dws_emit_labels(al_car(Mr), Fl, nil, 0, 0, SvM, Inl0, nil, nil, nil),
             Flm0 = case (al_len(D) > 4) of
                 true -> al_at(D, 4);
                 false -> #{}
@@ -1587,7 +1622,7 @@ xa_dws_a64_finish_fn(Ir, DmCmod, FnLbl, AirLFn, LocMap, Vmap, Fr, SkipCsP, SkipR
                 true -> al_at(D, 3);
                 false -> al_vec([1, #{}, #{}])
             end,
-            Er = xa_dws_emit_labels(al_car(Mr), Fl, nil, 0, 0, SvM, Inl0, true, nil),
+            Er = xa_dws_emit_labels(al_car(Mr), Fl, nil, 0, 0, SvM, Inl0, true, nil, nil),
             Flm0 = case (al_len(D) > 4) of
                 true -> al_at(D, 4);
                 false -> #{}

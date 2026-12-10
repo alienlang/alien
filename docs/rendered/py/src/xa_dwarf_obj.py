@@ -409,7 +409,7 @@ def xa_dwo_cu_info(fs, name, comp_dir, ranges_off, line_off, base, uext):
     bt = (xa_dw_base_types(cu_off0) if al_truthy(need_bt) else cons("", {}))
     cu_off1 = al_wrap((cu_off0 + al_len(head(bt))))
     callees = (
-        xa_dw_all_inl_callees(map_keys(inlm), inlm, {}, None)
+        xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, {}, None)
         if (mapp(inlm) and (al_len(inlm) > 0))
         else None
     )
@@ -950,7 +950,7 @@ def xa_dwo_m_cu_info(fs, name, comp_dir, ranges_off, line_off, base, rel1, uext)
     bt = (xa_dw_base_types(cu_off0) if al_truthy(need_bt) else cons("", {}))
     cu_off1 = al_wrap((cu_off0 + al_len(head(bt))))
     callees = (
-        xa_dw_all_inl_callees(map_keys(inlm), inlm, {}, None)
+        xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, {}, None)
         if (mapp(inlm) and (al_len(inlm) > 0))
         else None
     )
