@@ -1063,7 +1063,7 @@
       (let* ((raw (read-file proofs-path))
              (pf (read-file "lib/png_filter.aln"))
              (pu (read-file "lib/png_unfilter.aln"))
-             (pn (read-file "lib/png.aln"))
+             (pn (read-file "lib/png_decode.aln"))
              (im (read-file "lib/image.aln"))
              (mf (read-file "lib/media_frame.aln"))
              (mr (read-file "lib/media_row.aln"))
@@ -1202,7 +1202,7 @@
                (let ((caller-miss (append
                                     (check-all-caller-links
                                       (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
-                                      (read-file "lib/png.aln") (read-file "lib/image.aln")
+                                      (read-file "lib/png_decode.aln") (read-file "lib/image.aln")
                                       (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
                                       (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
                                       (read-file "lib/media_resize.aln"))

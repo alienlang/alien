@@ -8,58 +8,23 @@
           render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
           assemble-jpeg-image)
 
+  (import result :as res)
   (import image_ops :as ops)
+  (import media_exif_tiff :as mex)
 
   ;; ---------------------------------------------------------------------------
-  ;; EXIF APP1 TIFF IFD0 orientation parser (little-endian "II" and big-endian "MM")
+  ;; EXIF APP1 TIFF IFD0 orientation parser (delegates to canonical lib/media_exif_tiff.aln)
   ;; ---------------------------------------------------------------------------
-
-  ;; Reads unsigned 16-bit integer at s[p..p+2) in little-endian (is-le=t) or big-endian order.
-  (def- rd16 ((s str) (p i64) (is-le bool)) -> i64
-    (if is-le
-      (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
-      (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1)))))
-
-  ;; Reads unsigned 32-bit integer at s[p..p+4) in little-endian (is-le=t) or big-endian order.
-  (def- rd32 ((s str) (p i64) (is-le bool)) -> i64
-    (if is-le
-      (bytes-u32-at s p)
-      (fxor (fxor (fxshl (byte s p) 24) (fxshl (byte s (fx+ p 1)) 16))
-            (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3))))))
-
-  ;; Scans up to rem TIFF IFD0 12-byte entries for tag 0x0112 (Orientation, SHORT=3, count=1); returns 1..8 or 0.
-  (def- scan-ifd0 ((s str) (p i64) (end i64) (rem i64) (is-le bool)) -> i64
-    (cond
-      ((or (fx<= rem 0) (fx> (fx+ p 12) end)) 0)
-      ((fx= (rd16 s p is-le) 274)
-       (let ((ty (rd16 s (fx+ p 2) is-le))
-             (cnt (rd32 s (fx+ p 4) is-le)))
-         (if (and (fx= ty 3) (fx= cnt 1))
-           (let ((v (rd16 s (fx+ p 8) is-le)))
-             (if (and (fx>= v 1) (fx<= v 8)) v 0))
-           0)))
-      (t (scan-ifd0 s (fx+ p 12) end (fx- rem 1) is-le))))
 
   ;; Parses EXIF APP1 payload s[off..end) and returns orientation 1..8, or 0 if absent or malformed.
   (def parse-exif-orientation ((s str) (off i64) (end i64)) -> i64
-    (if (or (fx< (fx- end off) 14) (not (string-eq-at s off "Exif"))
-            (not (fx= (byte s (fx+ off 4)) 0)) (not (fx= (byte s (fx+ off 5)) 0)))
-      0
-      (let* ((tb (fx+ off 6))
-             (b0 (byte s tb))
-             (b1 (byte s (fx+ tb 1)))
-             (is-le (and (fx= b0 73) (fx= b1 73)))
-             (is-be (and (fx= b0 77) (fx= b1 77))))
-        (if (not (or is-le is-be))
-          0
-          (let ((magic (rd16 s (fx+ tb 2) is-le))
-                (ifd-off (rd32 s (fx+ tb 4) is-le)))
-            (if (or (not (fx= magic 42)) (fx< ifd-off 8) (fx> ifd-off (fx- (fx- end tb) 2)))
-              0
-              (let* ((ip (fx+ tb ifd-off))
-                     (ncnt (rd16 s ip is-le))
-                     (cap (if (fx> ncnt 1024) 1024 ncnt)))
-                (scan-ifd0 s (fx+ ip 2) end cap is-le))))))))
+    (let ((slen (fx- end off)))
+      (if (or (fx< slen 14) (not (string-eq-at s off "Exif"))
+              (not (fx= (byte s (fx+ off 4)) 0)) (not (fx= (byte s (fx+ off 5)) 0)))
+        0
+        (match (mex/exif-parse-tiff-orientation-opt s (fx+ off 6) (fx- slen 6))
+          ((res/Ok o) o)
+          ((res/Err _) 0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Static RO-data clamp768 + packed 2-table YCbCr->RGB lookup tables
