@@ -275,18 +275,41 @@
       ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
       (t ""))))
 
-;; Compile one single-entry FsgKernel via ptxas -v and assert 0-warn/0-stack/0-spill.
+;; Parse `Used N registers` from ptxas -v output (-1 if absent).
+(def- parse-ptxas-regs ((comb str)) -> i64
+  (let ((i (s/index-of comb "Used ")))
+    (if (fx< i 0) -1
+      (let* ((rest (sub comb (fx+ i 5) (len comb)))
+             (sp (s/index-of rest " ")))
+        (if (fx< sp 0) -1 (int (sub rest 0 sp)))))))
+
+;; Register ceiling for pinned fsg kernels (0 = no pin).
+(def- fsg-reg-cap ((nm str)) -> i64
+  (cond
+    ((or (equal nm "fsg_bwd_bf16") (equal nm "fsg_bwd_f16")) 52)
+    ((equal nm "fsg_bwd_f32") 40)
+    ((equal nm "fsg_bwd_bias_s2_f32") 24)
+    ((or (equal nm "fsg_bwd_bias_s2_bf16") (equal nm "fsg_bwd_bias_s2_f16")) 26)
+    (t 0)))
+
+;; Compile one single-entry FsgKernel via ptxas -v and assert 0-warn/0-stack/0-spill and reg ceilings.
 (def- ptxas-check-one! ((ptxas str) (tmpd str) (arch str) (k fsg/FsgKernel)) -> i64 (!io !fs !exec)
   (let* ((nm (fsg/fsgkernel-name k))
          (p (cat tmpd "/" arch "_" nm ".ptx")) (o (cat tmpd "/" arch "_" nm ".cubin"))
          (_w (write-file p (fsg/fsgkernel-ptx k)))
          (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) p "-o" o) ""))
-         (comb (cat (at r 1) "\n" (at r 2))))
+         (comb (cat (at r 1) "\n" (at r 2)))
+         (regs (parse-ptxas-regs comb))
+         (cap (fsg-reg-cap nm)))
     (assert-true (cat "ptxas rc [" arch "] " nm ": " comb) (fx= (at r 0) 0))
     (assert-true (cat "ptxas warn [" arch "] " nm ": " comb) (fx= (count-sub comb "warning" 0 0) 0))
     (assert-true (cat "ptxas 1 fn [" arch "] " nm ": " comb) (fx= (count-sub comb "Function properties" 0 0) 1))
     (assert-true (cat "ptxas 0-stack/0-spill [" arch "] " nm ": " comb)
                  (fx= (count-sub comb "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0) 1))
+    (if (fx> cap 0)
+      (assert-true (cat "ptxas reg-cap [" arch "] " nm " regs=" (str regs) " cap=" (str cap))
+                   (and (fx> regs 0) (fx<= regs cap)))
+      t)
     1))
 
 ;; Compile every FsgKernel in ks for target arch.
@@ -595,11 +618,309 @@
       (progn (print "[SKIP] Gate 2c: skipped via ALIEN_ML_SKIP_TRAPS=1\n") nil)
       (gate-2c-traps! bin))))
 
+;; ---------------------------------------------------------------------------
+;; Gate 1d: Pure CPU Semantic PTX Evaluator (SwiGLU/GEGLU/ReGLU NaN/Inf, bias_s1 wrap, NULL traps, compile err)
+;; ---------------------------------------------------------------------------
+
+(def- u32-m ((x i64)) -> i64 (fxand x 4294967295))
+
+(def- round-f32 ((x f64)) -> f64 (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+(def- hex-parse-lp ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (char-code-at s0 i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t (error (cat "bad hex: " s0))))))
+      (hex-parse-lp s0 (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
+
+(def- split-ptx-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc)
+    (let* ((ln (s/trim (car ls)))
+           (ps (if (or (fx= (len ln) 0) (s/starts-with ln "//") (s/starts-with ln ".")) nil (s/split-str ln ";"))))
+      (split-ptx-lines (cdr ls) (append (reverse ps) acc)))))
+
+(def- clean-ptx-stmts ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((t0 (s/trim (car xs))))
+      (clean-ptx-stmts (cdr xs) (if (or (fx= (len t0) 0) (equal t0 "{") (equal t0 "}")) acc (cons t0 acc))))))
+
+(def- fill-svec ((xs (list str)) (i i64) (v (vec str))) -> (vec str)
+  (if (null xs) v (fill-svec (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+(def- build-ptx ((xs (list str)) (i i64) (acc (list str)) (lbls (map str i64))) -> (pair (vec str) (map str i64))
+  (if (null xs) (cons (fill-svec (reverse acc) 0 (vec-make i "")) lbls)
+    (let ((st (car xs)))
+      (if (s/ends-with st ":")
+        (build-ptx (cdr xs) i acc (put lbls (sub st 0 (fx- (len st) 1)) i))
+        (build-ptx (cdr xs) (fx+ i 1) (cons st acc) lbls)))))
+
+(def- parse-ptx ((ptx str)) -> (pair (vec str) (map str i64))
+  (let* ((bp (s/index-of ptx "{"))
+         (body (if (fx< bp 0) ptx (sub ptx (fx+ bp 1) (len ptx)))))
+    (build-ptx (clean-ptx-stmts (split-ptx-lines (s/split-str body "\n") nil) nil) 0 nil (map))))
+
+(def- trim-ops ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (trim-ops (cdr xs) (cons (s/trim (car xs)) acc))))
+
+(def- strip-br ((s0 str)) -> str
+  (if (and (s/starts-with s0 "[") (s/ends-with s0 "]")) (sub s0 1 (fx- (len s0) 1)) s0))
+
+(def- p-ival ((tok str) (regs (map str i64))) -> i64
+  (cond ((s/starts-with tok "%") (map-get-or regs tok 0))
+        ((or (s/starts-with tok "0x") (s/starts-with tok "0f")) (hex-parse-lp tok 2 (len tok) 0))
+        (t (int tok))))
+
+(def- p-fval ((tok str) (fregs (map str f64))) -> f64
+  (cond ((s/starts-with tok "%") (map-get-or fregs tok 0.0))
+        ((s/starts-with tok "0f") (bc/bits-to-f32 (hex-parse-lp tok 2 (len tok) 0)))
+        (t (f64 (int tok)))))
+
+(def- f32-cmp ((op str) (a f64) (b f64)) -> bool
+  (let ((u (or (not (f64= a a)) (not (f64= b b)))))
+    (cond ((equal op "eq") (and (not u) (f64= a b)))
+          ((equal op "ne") (and (not u) (not (f64= a b))))
+          ((equal op "neu") (or u (not (f64= a b))))
+          ((equal op "lt") (and (not u) (f64< a b)))
+          ((equal op "gt") (and (not u) (f64> a b)))
+          ((equal op "le") (and (not u) (not (f64> a b))))
+          ((equal op "ge") (and (not u) (not (f64< a b))))
+          (t (error (cat "f32-cmp: " op))))))
+
+(def- i64-cmp ((op str) (a i64) (b i64)) -> bool
+  (cond ((equal op "eq") (fx= a b)) ((equal op "ne") (not (fx= a b)))
+        ((equal op "lt") (fx< a b)) ((equal op "le") (fx<= a b))
+        ((equal op "gt") (fx> a b)) ((equal op "ge") (fx>= a b))
+        (t (error (cat "i64-cmp: " op)))))
+
+(def- f32-ex2 ((x f64)) -> f64
+  (cond ((not (f64= x x)) x)
+        ((f64> x 128.0) (f64/ 1.0 0.0))
+        ((f64< x -150.0) 0.0)
+        (t (round-f32 (cpu-exp (f64* x 0.6931471805599453))))))
+
+(def- f32-copysign ((a f64) (b f64)) -> f64
+  (let* ((sa (fxand (u32-m (bc/f32-to-bits a)) 2147483648))
+         (mb (fxand (u32-m (bc/f32-to-bits b)) 2147483647)))
+    (bc/bits-to-f32 (fxor sa mb))))
+
+(def- f32-min-ptx ((a f64) (b f64)) -> f64
+  (cond ((not (f64= a a)) b) ((not (f64= b b)) a) ((f64< b a) b) (t a)))
+
+(def- f32-max-ptx ((a f64) (b f64)) -> f64
+  (cond ((not (f64= a a)) b) ((not (f64= b b)) a) ((f64> b a) b) (t a)))
+
+(def- f32-div-ptx ((a f64) (b f64)) -> f64
+  (if (f64= b 0.0) (f64/ a b) (round-f32 (f64/ a b))))
+
+(def- fsg-exec-alu ((insns (vec str)) (lbls (map str i64)) (stop-pc i64) (pc i64) (steps i64)
+                    (op str) (ops (list str)) (regs (map str i64)) (fregs (map str f64))
+                    (preds (map str bool)) (params (map str i64))) -> (list any)
+  (let ((d (at ops 0)))
+    (cond
+      ((equal op "add.u32") (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (u32-m (fx+ (p-ival (at ops 1) regs) (p-ival (at ops 2) regs)))) fregs preds params))
+      ((equal op "shr.u32") (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (fxshr (u32-m (p-ival (at ops 1) regs)) (p-ival (at ops 2) regs))) fregs preds params))
+      ((or (equal op "shl.b32") (equal op "shl.b64"))
+       (let ((v (fxshl (p-ival (at ops 1) regs) (p-ival (at ops 2) regs))))
+         (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (if (equal op "shl.b32") (u32-m v) v)) fregs preds params)))
+      ((or (equal op "and.b32") (equal op "and.b64"))
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (fxand (p-ival (at ops 1) regs) (p-ival (at ops 2) regs))) fregs preds params))
+      ((or (equal op "or.b32") (equal op "or.b64"))
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (fxor (p-ival (at ops 1) regs) (p-ival (at ops 2) regs))) fregs preds params))
+      ((equal op "mul.wide.u32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (fx* (u32-m (p-ival (at ops 1) regs)) (u32-m (p-ival (at ops 2) regs)))) fregs preds params))
+      ((equal op "cvt.u64.u32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (u32-m (p-ival (at ops 1) regs))) fregs preds params))
+      ((equal op "selp.u64")
+       (let ((c (map-get-or preds (at ops 3) nil)))
+         (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs d (p-ival (if c (at ops 1) (at ops 2)) regs)) fregs preds params)))
+      ((equal op "selp.f32")
+       (let ((c (map-get-or preds (at ops 3) nil)))
+         (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (p-fval (if c (at ops 1) (at ops 2)) fregs)) preds params)))
+      ((equal op "neg.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (bc/bits-to-f32 (fxxor (u32-m (bc/f32-to-bits (p-fval (at ops 1) fregs))) 2147483648))) preds params))
+      ((equal op "abs.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (bc/bits-to-f32 (fxand (u32-m (bc/f32-to-bits (p-fval (at ops 1) fregs))) 2147483647))) preds params))
+      ((equal op "copysign.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (f32-copysign (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs))) preds params))
+      ((equal op "add.rn.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (round-f32 (f64+ (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs)))) preds params))
+      ((equal op "sub.rn.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (round-f32 (f64- (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs)))) preds params))
+      ((equal op "mul.rn.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (round-f32 (f64* (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs)))) preds params))
+      ((equal op "div.rn.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (f32-div-ptx (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs))) preds params))
+      ((equal op "fma.rn.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (round-f32 (f64+ (f64* (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs)) (p-fval (at ops 3) fregs)))) preds params))
+      ((equal op "min.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (f32-min-ptx (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs))) preds params))
+      ((equal op "max.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (f32-max-ptx (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs))) preds params))
+      ((equal op "ex2.approx.f32")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs d (f32-ex2 (p-fval (at ops 1) fregs))) preds params))
+      ((equal op "or.pred")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds d (or (map-get-or preds (at ops 1) nil) (map-get-or preds (at ops 2) nil))) params))
+      ((equal op "and.pred")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds d (and (map-get-or preds (at ops 1) nil) (map-get-or preds (at ops 2) nil))) params))
+      ((equal op "not.pred")
+       (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds d (not (map-get-or preds (at ops 1) nil))) params))
+      ((s/starts-with op "setp.")
+       (let* ((ps (s/split-str op ".")) (cmp (at ps 1)) (ty (at ps 2))
+              (res (if (equal ty "f32")
+                     (f32-cmp cmp (p-fval (at ops 1) fregs) (p-fval (at ops 2) fregs))
+                     (i64-cmp cmp (p-ival (at ops 1) regs) (p-ival (at ops 2) regs)))))
+         (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds d res) params)))
+      (t (error (cat "fsg-exec unsupported op: " op))))))
+
+(def- fsg-exec ((insns (vec str)) (lbls (map str i64)) (stop-pc i64) (pc i64) (steps i64)
+                (regs (map str i64)) (fregs (map str f64)) (preds (map str bool)) (params (map str i64))) -> (list any)
+  (cond
+    ((or (fx= pc stop-pc) (fx>= pc (vec-len insns))) (list 'stop pc regs fregs preds))
+    ((fx<= steps 0) (list 'budget pc regs fregs preds))
+    (t (let* ((raw0 (vec-ref insns pc))
+              (ha (s/starts-with raw0 "@"))
+              (sp0 (if ha (s/index-of raw0 " ") -1))
+              (pt (if ha (sub raw0 1 sp0) ""))
+              (pn (and ha (s/starts-with pt "!")))
+              (pnm (if pn (sub pt 1 (len pt)) pt))
+              (pv (if ha (let ((b (map-get-or preds pnm nil))) (if pn (not b) b)) t))
+              (raw (if ha (s/trim (sub raw0 (fx+ sp0 1) (len raw0))) raw0)))
+         (if (not pv)
+           (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs preds params)
+           (let* ((sp1 (s/index-of raw " "))
+                  (op (if (fx< sp1 0) raw (sub raw 0 sp1)))
+                  (rest (if (fx< sp1 0) "" (s/trim (sub raw (fx+ sp1 1) (len raw)))))
+                  (ops (if (fx= (len rest) 0) nil (trim-ops (s/split-str rest ",") nil))))
+             (cond
+               ((equal op "trap") (list 'trap pc regs fregs preds))
+               ((equal op "ret") (list 'stop pc regs fregs preds))
+               ((equal op "bra") (fsg-exec insns lbls stop-pc (get lbls (car ops)) (fx- steps 1) regs fregs preds params))
+               ((s/starts-with op "ld.param.")
+                (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                          (put regs (at ops 0) (map-get-or params (strip-br (at ops 1)) 0)) fregs preds params))
+               ((s/starts-with op "mov.")
+                (fsg-exec insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                          (put regs (at ops 0) (p-ival (at ops 1) regs)) fregs preds params))
+               (t (fsg-exec-alu insns lbls stop-pc pc steps op ops regs fregs preds params)))))))))
+
+(def- find-pc ((insns (vec str)) (i i64) (needle str)) -> i64
+  (cond ((fx>= i (vec-len insns)) -1)
+        ((fx>= (s/index-of (vec-ref insns i) needle) 0) i)
+        (t (find-pc insns (fx+ i 1) needle))))
+
+(def- chk-fsg-trap! ((lbl str) (ptx str) (params (map str i64)) (gx i64) (gy i64) (want bool)) -> bool
+  (let* ((pr (parse-ptx ptx)) (insns (car pr)) (lbls (cdr pr))
+         (tpc (find-pc insns 0 "trap"))
+         (r0 (put (put (put (put (put (put (map) "%ntid.x" 256) "%ntid.y" 1) "%ntid.z" 1)
+                       "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1))
+         (res (fsg-exec insns lbls (fx+ tpc 1) 0 160 r0 (map) (map) params)))
+    (assert-true (cat "g1d-trap " lbl " got=" (str (at res 0)) " want=" (str want))
+                 (eq (eq (at res 0) 'trap) want))))
+
+(def- eval-act-fwd! ((ptx str) (act i64) (g f64) (u f64)) -> f64
+  (let* ((pr (parse-ptx ptx)) (insns (car pr)) (lbls (cdr pr))
+         (sp (get lbls "L_FW_SNB")) (ep (get lbls "L_AF_D_s0"))
+         (f0 (put (put (map) "%f0" g) "%f8" u))
+         (p0 (put (put (put (map) "%p10" (fx= act 0)) "%p11" (fx= act 1)) "%p12" (fx= act 2)))
+         (r (fsg-exec insns lbls ep sp 120 (map) f0 p0 (map))))
+    (assert-true "act-fwd stop" (eq (at r 0) 'stop))
+    (get (at r 3) "%f0")))
+
+(def- eval-act-bwd! ((ptx str) (act i64) (g f64) (u f64) (dy f64)) -> (pair f64 f64)
+  (let* ((pr (parse-ptx ptx)) (insns (car pr)) (lbls (cdr pr))
+         (sp (fx+ (get lbls "L_BW_SNB") 2)) (ep (get lbls "L_AB_D_s0"))
+         (f0 (put (put (put (map) "%f0" g) "%f8" u) "%f16" dy))
+         (p0 (put (put (put (map) "%p10" (fx= act 0)) "%p11" (fx= act 1)) "%p12" (fx= act 2)))
+         (r (fsg-exec insns lbls ep sp 160 (map) f0 p0 (map))))
+    (assert-true "act-bwd stop" (eq (at r 0) 'stop))
+    (cons (get (at r 3) "%f0") (get (at r 3) "%f8"))))
+
+;; Gate 1d: semantic PTX NaN/Inf/-1e38 activation tests, bias_s1 wrap trap, NULL traps, compile-for! err.
+(def- gate-1d! () -> bool !io
+  (let* ((pf (fsg/fsg-fwd-ptx "sm_80" 'f32))
+         (pb (fsg/fsg-bwd-ptx "sm_80" 'f32))
+         (ps1 (fsg/fsg-bias-s1-ptx "sm_80" 'f32))
+         (ps2 (fsg/fsg-bias-s2-ptx "sm_80" 'f32))
+         (pnan (bc/bits-to-f32 2143289344))
+         (nnan (bc/bits-to-f32 4290772992))
+         (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         ;; SwiGLU fwd extreme negative finite & -Inf & NaN
+         (sf1 (eval-act-fwd! pf 0 -1.0e38 1.0))
+         (sf2 (eval-act-fwd! pf 0 -3.4e38 1.0))
+         (sf3 (eval-act-fwd! pf 0 ninf 1.0))
+         (sf4 (eval-act-fwd! pf 0 pnan 1.0))
+         ;; SwiGLU bwd extreme negative, +Inf, -Inf, NaN
+         (sb1 (eval-act-bwd! pb 0 -1.0e38 3.0 2.0))
+         (sb2 (eval-act-bwd! pb 0 pinf 3.0 2.0))
+         (sb3 (eval-act-bwd! pb 0 ninf 3.0 2.0))
+         (sb4 (eval-act-bwd! pb 0 pnan 3.0 2.0))
+         ;; GEGLU bwd +NaN & -NaN
+         (gb1 (eval-act-bwd! pb 1 pnan 3.0 2.0))
+         (gb2 (eval-act-bwd! pb 1 nnan 3.0 2.0))
+         ;; ReGLU bwd +NaN, -NaN, +1.0, -1.0
+         (rb1 (eval-act-bwd! pb 2 pnan 3.0 2.0))
+         (rb2 (eval-act-bwd! pb 2 nnan 3.0 2.0))
+         (rb3 (eval-act-bwd! pb 2 1.0 3.0 2.0))
+         (rb4 (eval-act-bwd! pb 2 -1.0 3.0 2.0))
+         ;; Host compile-for! returns (cons 'err ...) on bad arch / bad cfg without throwing
+         (ok-c (fsg/make-fusedswiglucfg 'f32 'swiglu 'packed nil 4 8))
+         (bad-c (fsg/make-fusedswiglucfg 'f32 'swiglu 'packed nil 0 8))
+         (dummy-lk (lambda ((n str) (p str) (t0 i64)) (cons 'ok 1)))
+         (dummy-pc (lambda ((ni i64) (os (list i64)) (ls (list str))) (cons 'ok 1)))
+         (e1 (fsg/fsg-fwd-plan-compile-for! "sm_70" dummy-lk dummy-pc ok-c (map) 1))
+         (e2 (fsg/fsg-bwd-plan-compile-for! "sm_80" dummy-lk dummy-pc bad-c (map) 1))
+         (e3 (fsg/fsg-train-plan-compile-for! "sm_70" dummy-lk dummy-pc ok-c (map) 1)))
+    (assert-true "swiglu fwd -1e38" (f64= sf1 0.0))
+    (assert-true "swiglu fwd -3.4e38" (f64= sf2 0.0))
+    (assert-true "swiglu fwd -inf" (f64= sf3 0.0))
+    (assert-true "swiglu fwd nan" (not (f64= sf4 sf4)))
+    (assert-true "swiglu bwd -1e38" (and (f64= (car sb1) 0.0) (f64= (cdr sb1) 0.0)))
+    (assert-true "swiglu bwd +inf dg=6" (f64= (car sb2) 6.0))
+    (assert-true "swiglu bwd -inf" (and (f64= (car sb3) 0.0) (f64= (cdr sb3) 0.0)))
+    (assert-true "swiglu bwd nan" (and (not (f64= (car sb4) (car sb4))) (not (f64= (cdr sb4) (cdr sb4)))))
+    (assert-true "geglu bwd +nan" (and (not (f64= (car gb1) (car gb1))) (not (f64= (cdr gb1) (cdr gb1)))))
+    (assert-true "geglu bwd -nan" (and (not (f64= (car gb2) (car gb2))) (not (f64= (cdr gb2) (cdr gb2)))))
+    (assert-true "reglu bwd +nan" (and (not (f64= (car rb1) (car rb1))) (not (f64= (cdr rb1) (cdr rb1)))))
+    (assert-true "reglu bwd -nan" (and (not (f64= (car rb2) (car rb2))) (not (f64= (cdr rb2) (cdr rb2)))))
+    (assert-true "reglu bwd +1" (and (f64= (car rb3) 6.0) (f64= (cdr rb3) 2.0)))
+    (assert-true "reglu bwd -1" (and (f64= (car rb4) 0.0) (f64= (cdr rb4) 0.0)))
+    (assert-true "compile bad arch err" (eq (car e1) 'err))
+    (assert-true "compile bad cfg err" (eq (car e2) 'err))
+    (assert-true "compile train bad arch err" (eq (car e3) 'err))
+    ;; bias_s1 M*C wrap trap + valid control + NULL traps across all 4 families
+    (let ((p-s1-ok (put (put (put (put (put (put (put (map) "p_src_ptr" 4096) "p_src_len" 64)
+                                       "p_part_ptr" 8192) "p_part_len" 16) "p_M" 4) "p_C" 16) "p_S" 1))
+          (p-s2-ok (put (put (put (put (put (put (map) "p_part_ptr" 4096) "p_part_len" 16)
+                                  "p_out_ptr" 8192) "p_out_len" 16) "p_C" 16) "p_S" 1))
+          (p-fw-ok (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                    "p_g_in_ptr" 4096) "p_g_in_len" 4) "p_u_in_ptr" 8192) "p_u_in_len" 4)
+                    "p_bg_ptr" 12288) "p_bg_len" 4) "p_bu_ptr" 16384) "p_bu_len" 4)
+                    "p_out_ptr" 20480) "p_out_len" 4) "p_M" 1) "p_H" 4) "p_flags" 0))
+          (p-bw-ok (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                    "p_dy_ptr" 4096) "p_dy_len" 4) "p_g_in_ptr" 8192) "p_g_in_len" 4)
+                    "p_u_in_ptr" 12288) "p_u_in_len" 4) "p_bg_ptr" 16384) "p_bg_len" 4)
+                    "p_bu_ptr" 20480) "p_bu_len" 4) "p_dg_out_ptr" 24576) "p_dg_out_len" 4)
+                    "p_du_out_ptr" 28672) "p_du_out_len" 4) "p_M" 1) "p_H" 4) "p_flags" 0)))
+      (chk-fsg-trap! "bs1-ok" ps1 p-s1-ok 1 1 nil)
+      (chk-fsg-trap! "bs1-mc-wrap" ps1 (put (put (put (put p-s1-ok "p_M" 65536) "p_C" 65536)
+                                            "p_src_len" 4294967296) "p_part_len" 65536) 256 1 t)
+      (chk-fsg-trap! "bs1-null-src" ps1 (put p-s1-ok "p_src_ptr" 0) 1 1 t)
+      (chk-fsg-trap! "bs2-ok" ps2 p-s2-ok 1 1 nil)
+      (chk-fsg-trap! "bs2-null-out" ps2 (put p-s2-ok "p_out_ptr" 0) 1 1 t)
+      (chk-fsg-trap! "fwd-ok" pf p-fw-ok 1 1 nil)
+      (chk-fsg-trap! "fwd-null-g" pf (put p-fw-ok "p_g_in_ptr" 0) 1 1 t)
+      (chk-fsg-trap! "bwd-ok" pb p-bw-ok 1 1 nil)
+      (chk-fsg-trap! "bwd-null-dg" pb (put p-bw-ok "p_dg_out_ptr" 0) 1 1 t))
+    (print "[PASS] Gate 1d: semantic PTX NaN/Inf/-1e38, bias_s1 wrap, NULL traps, compile-for! err\n") t))
+
 ;; CLI entry point for m36_cuda_fused_swiglu_test.
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (gate-1a!)
   (gate-1b!)
   (let ((g1c-ok (gate-1c!))
+        (_g1d (gate-1d!))
         (live (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "0") "1")))
     (if live
       (let ((g2c-ok (run-live-gates!)))
