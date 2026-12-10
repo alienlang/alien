@@ -421,11 +421,11 @@
                    (rb-m (mat-op (car ra-m) ctx (ir/TI32) (car (cdr rb-p)) 6)))
               (buf/buf-emit (car rb-m) (enc/enc-sub-reg 0 dst (cdr ra-m) (cdr rb-m)))))
            ((not (null neg-a))
-            (let* ((rb-p (eval-iop b ctx env b-ix depth))
-                   (ra-p (eval-iop (car rb-p) ctx env neg-a (cdr (cdr rb-p))))
-                   (rb-m (mat-op (car ra-p) ctx (ir/TI32) (car (cdr rb-p)) 5))
-                   (ra-m (mat-op (car rb-m) ctx (ir/TI32) (car (cdr ra-p)) 6)))
-              (buf/buf-emit (car ra-m) (enc/enc-sub-reg 0 dst (cdr rb-m) (cdr ra-m)))))
+            (let* ((ra-p (eval-iop b ctx env neg-a depth))
+                   (rb-p (eval-iop (car ra-p) ctx env b-ix (cdr (cdr ra-p))))
+                   (ra-m (mat-op (car rb-p) ctx (ir/TI32) (car (cdr ra-p)) 5))
+                   (rb-m (mat-op (car ra-m) ctx (ir/TI32) (car (cdr rb-p)) 6)))
+              (buf/buf-emit (car rb-m) (enc/enc-sub-reg 0 dst (cdr rb-m) (cdr ra-m)))))
            ((fx>= cb 0)
             (let* ((ra-p (eval-iop b ctx env a depth))
                    (ra-m (mat-op (car ra-p) ctx (ir/TI32) (car (cdr ra-p)) 5)))
@@ -482,9 +482,10 @@
               (b6 (buf/buf-emit b5 (enc/enc-subs-reg 0 (enc/REG-ZR) (R-TMP0) (R-TMP3)))))
          (buf/buf-emit b6 (enc/enc-csel 0 dst (R-TMP3) (R-TMP0) (enc/CC-GT)))))))
 
-  ;; True when `ix` contains a negative `IMulc` multiplier (do not peel positive offsets away from subtractions).
+  ;; True when `ix` contains a negative `IMulc` multiplier or negative `IConst` (do not peel positive offsets away).
   (def- iexpr-has-neg-mul-p ((ix ir/IExpr)) -> bool
     (match ix
+      ((ir/IConst c) (fx< c 0))
       ((ir/IMulc c a) (or (fx< c 0) (iexpr-has-neg-mul-p a)))
       ((ir/IAdd a b) (or (iexpr-has-neg-mul-p a) (iexpr-has-neg-mul-p b)))
       ((ir/IMask _ a) (iexpr-has-neg-mul-p a))
