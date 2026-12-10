@@ -434,6 +434,167 @@ static const char RT_CUDA_8GPU_SCALE_PTX[] =
     "  bra L_SL;\n"
     "L_SL_END:\n"
     "  ret;\n"
+    "}\n"
+    "\n"
+    /* 7. Vectorized in-place f32 accumulation: dst4[i] += src4[i] (n4 = n / 4, 16B aligned). */
+    ".visible .entry scale8_add_f32_v4(\n"
+    "  .param .u64 p_dst,\n"
+    "  .param .u64 p_src,\n"
+    "  .param .u64 p_n4\n"
+    ") {\n"
+    "  .reg .pred %p0;\n"
+    "  .reg .u32 %r<4>;\n"
+    "  .reg .u64 %rd<10>;\n"
+    "  .reg .f32 %f<8>;\n"
+    "  ld.param.u64 %rd0, [p_dst];\n"
+    "  ld.param.u64 %rd1, [p_src];\n"
+    "  ld.param.u64 %rd2, [p_n4];\n"
+    "  mov.u32 %r0, %ctaid.x;\n"
+    "  mov.u32 %r1, %ntid.x;\n"
+    "  mov.u32 %r2, %tid.x;\n"
+    "  mov.u32 %r3, %nctaid.x;\n"
+    "  cvt.u64.u32 %rd3, %r0;\n"
+    "  cvt.u64.u32 %rd4, %r1;\n"
+    "  cvt.u64.u32 %rd5, %r2;\n"
+    "  mad.lo.u64 %rd3, %rd3, %rd4, %rd5;\n"
+    "  cvt.u64.u32 %rd6, %r3;\n"
+    "  mul.lo.u64 %rd6, %rd6, %rd4;\n"
+    "L_ADD32V4:\n"
+    "  setp.ge.u64 %p0, %rd3, %rd2;\n"
+    "  @%p0 bra L_ADD32V4_END;\n"
+    "  shl.b64 %rd7, %rd3, 4;\n"
+    "  add.u64 %rd8, %rd0, %rd7;\n"
+    "  add.u64 %rd9, %rd1, %rd7;\n"
+    "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd8];\n"
+    "  ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd9];\n"
+    "  add.rn.f32 %f0, %f0, %f4;\n"
+    "  add.rn.f32 %f1, %f1, %f5;\n"
+    "  add.rn.f32 %f2, %f2, %f6;\n"
+    "  add.rn.f32 %f3, %f3, %f7;\n"
+    "  st.global.v4.f32 [%rd8], {%f0, %f1, %f2, %f3};\n"
+    "  add.u64 %rd3, %rd3, %rd6;\n"
+    "  bra L_ADD32V4;\n"
+    "L_ADD32V4_END:\n"
+    "  ret;\n"
+    "}\n"
+    "\n"
+    /* 8. Vectorized warp-per-row BF16 online Ring-Attention merge (D % 4 == 0, 16B o_acc, 8B o_blk, warp sync before lse_acc store). */
+    ".visible .entry scale8_ring_merge_bf16_v4(\n"
+    "  .param .u64 p_o_acc,\n"
+    "  .param .u64 p_lse_acc,\n"
+    "  .param .u64 p_o_blk,\n"
+    "  .param .u64 p_lse_blk,\n"
+    "  .param .u64 p_rows,\n"
+    "  .param .u32 p_D\n"
+    ") {\n"
+    "  .reg .pred %p<5>;\n"
+    "  .reg .u32 %r<16>;\n"
+    "  .reg .u64 %rd<16>;\n"
+    "  .reg .f32 %f<20>;\n"
+    "  ld.param.u64 %rd0, [p_o_acc];\n"
+    "  ld.param.u64 %rd1, [p_lse_acc];\n"
+    "  ld.param.u64 %rd2, [p_o_blk];\n"
+    "  ld.param.u64 %rd3, [p_lse_blk];\n"
+    "  ld.param.u64 %rd4, [p_rows];\n"
+    "  ld.param.u32 %r0, [p_D];\n"
+    "  shr.u32 %r14, %r0, 2;\n"            /* d4 = D / 4 */
+    "  mov.u32 %r1, %tid.x;\n"
+    "  shr.u32 %r2, %r1, 5;\n"             /* warp = tid >> 5 (0..3) */
+    "  and.b32 %r15, %r1, 31;\n"           /* lane = tid & 31 */
+    "  mov.u32 %r3, %ctaid.x;\n"
+    "  mov.u32 %r4, %nctaid.x;\n"
+    "  shl.b32 %r3, %r3, 2;\n"
+    "  add.u32 %r3, %r3, %r2;\n"           /* row0 = ctaid.x * 4 + warp */
+    "  shl.b32 %r4, %r4, 2;\n"             /* stride = nctaid.x * 4 */
+    "  cvt.u64.u32 %rd5, %r3;\n"
+    "  cvt.u64.u32 %rd6, %r4;\n"
+    "  cvt.u64.u32 %rd7, %r0;\n"
+    "L_RV4_ROW:\n"
+    "  setp.ge.u64 %p0, %rd5, %rd4;\n"
+    "  @%p0 bra L_RV4_END;\n"
+    "  shl.b64 %rd8, %rd5, 2;\n"
+    "  add.u64 %rd9, %rd1, %rd8;\n"
+    "  add.u64 %rd10, %rd3, %rd8;\n"
+    "  ld.global.f32 %f0, [%rd9];\n"
+    "  ld.global.nc.f32 %f1, [%rd10];\n"
+    "  setp.le.f32 %p1, %f1, 0fF1C9F2C9;\n"
+    "  @%p1 bra L_RV4_NEXT;\n"
+    "  mul.lo.u64 %rd11, %rd5, %rd7;\n"
+    "  shl.b64 %rd12, %rd11, 2;\n"
+    "  add.u64 %rd12, %rd0, %rd12;\n"
+    "  shl.b64 %rd13, %rd11, 1;\n"
+    "  add.u64 %rd13, %rd2, %rd13;\n"
+    "  setp.le.f32 %p2, %f0, 0fF1C9F2C9;\n"
+    "  @%p2 bra L_RV4_COPY;\n"
+    "  max.f32 %f2, %f0, %f1;\n"
+    "  sub.rn.f32 %f3, %f0, %f2;\n"
+    "  mul.rn.f32 %f3, %f3, 0f3FB8AA3B;\n"
+    "  ex2.approx.f32 %f4, %f3;\n"
+    "  sub.rn.f32 %f5, %f1, %f2;\n"
+    "  mul.rn.f32 %f5, %f5, 0f3FB8AA3B;\n"
+    "  ex2.approx.f32 %f6, %f5;\n"
+    "  add.rn.f32 %f7, %f4, %f6;\n"
+    "  rcp.rn.f32 %f8, %f7;\n"
+    "  mul.rn.f32 %f9, %f4, %f8;\n"
+    "  mul.rn.f32 %f10, %f6, %f8;\n"
+    "  mov.u32 %r5, %r15;\n"
+    "L_RV4_D:\n"
+    "  setp.ge.u32 %p3, %r5, %r14;\n"
+    "  @%p3 bra L_RV4_UPD;\n"
+    "  cvt.u64.u32 %rd14, %r5;\n"
+    "  shl.b64 %rd15, %rd14, 4;\n"
+    "  add.u64 %rd15, %rd12, %rd15;\n"
+    "  shl.b64 %rd14, %rd14, 3;\n"
+    "  add.u64 %rd14, %rd13, %rd14;\n"
+    "  ld.global.v4.f32 {%f11, %f12, %f13, %f14}, [%rd15];\n"
+    "  ld.global.nc.v2.u32 {%r6, %r7}, [%rd14];\n"
+    "  shl.b32 %r8, %r6, 16; mov.b32 %f15, %r8;\n"
+    "  and.b32 %r9, %r6, 0xFFFF0000; mov.b32 %f16, %r9;\n"
+    "  shl.b32 %r10, %r7, 16; mov.b32 %f17, %r10;\n"
+    "  and.b32 %r11, %r7, 0xFFFF0000; mov.b32 %f18, %r11;\n"
+    "  mul.rn.f32 %f15, %f15, %f10; fma.rn.f32 %f11, %f11, %f9, %f15;\n"
+    "  mul.rn.f32 %f16, %f16, %f10; fma.rn.f32 %f12, %f12, %f9, %f16;\n"
+    "  mul.rn.f32 %f17, %f17, %f10; fma.rn.f32 %f13, %f13, %f9, %f17;\n"
+    "  mul.rn.f32 %f18, %f18, %f10; fma.rn.f32 %f14, %f14, %f9, %f18;\n"
+    "  st.global.v4.f32 [%rd15], {%f11, %f12, %f13, %f14};\n"
+    "  add.u32 %r5, %r5, 32;\n"
+    "  bra L_RV4_D;\n"
+    "L_RV4_UPD:\n"
+    "  bar.warp.sync 0xffffffff;\n"
+    "  setp.eq.u32 %p4, %r15, 0;\n"
+    "  @!%p4 bra L_RV4_NEXT;\n"
+    "  lg2.approx.f32 %f19, %f7;\n"
+    "  mul.rn.f32 %f19, %f19, 0f3F317218;\n"
+    "  add.rn.f32 %f19, %f2, %f19;\n"
+    "  st.global.f32 [%rd9], %f19;\n"
+    "  bra L_RV4_NEXT;\n"
+    "L_RV4_COPY:\n"
+    "  mov.u32 %r5, %r15;\n"
+    "L_RV4_CD:\n"
+    "  setp.ge.u32 %p3, %r5, %r14;\n"
+    "  @%p3 bra L_RV4_CUPD;\n"
+    "  cvt.u64.u32 %rd14, %r5;\n"
+    "  shl.b64 %rd15, %rd14, 4;\n"
+    "  add.u64 %rd15, %rd12, %rd15;\n"
+    "  shl.b64 %rd14, %rd14, 3;\n"
+    "  add.u64 %rd14, %rd13, %rd14;\n"
+    "  ld.global.nc.v2.u32 {%r6, %r7}, [%rd14];\n"
+    "  shl.b32 %r8, %r6, 16; mov.b32 %f15, %r8;\n"
+    "  and.b32 %r9, %r6, 0xFFFF0000; mov.b32 %f16, %r9;\n"
+    "  shl.b32 %r10, %r7, 16; mov.b32 %f17, %r10;\n"
+    "  and.b32 %r11, %r7, 0xFFFF0000; mov.b32 %f18, %r11;\n"
+    "  st.global.v4.f32 [%rd15], {%f15, %f16, %f17, %f18};\n"
+    "  add.u32 %r5, %r5, 32;\n"
+    "  bra L_RV4_CD;\n"
+    "L_RV4_CUPD:\n"
+    "  bar.warp.sync 0xffffffff;\n"
+    "  setp.eq.u32 %p4, %r15, 0;\n"
+    "  @%p4 st.global.f32 [%rd9], %f1;\n"
+    "L_RV4_NEXT:\n"
+    "  add.u64 %rd5, %rd5, %rd6;\n"
+    "  bra L_RV4_ROW;\n"
+    "L_RV4_END:\n"
+    "  ret;\n"
     "}\n";
 
 typedef struct {
@@ -441,8 +602,10 @@ typedef struct {
     CUcontext ctx;
     CUfunction fn_merge_f32;
     CUfunction fn_merge_bf16;
+    CUfunction fn_merge_bf16_v4;
     CUfunction fn_lse_to_norm;
     CUfunction fn_add_f32;
+    CUfunction fn_add_f32_v4;
     CUfunction fn_add_bf16;
     CUfunction fn_slice_seq;
 } RtScale8Mod;
@@ -477,12 +640,13 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
         snprintf(errbuf, errsz, "cuModuleLoadDataEx(scale8) failed: %d", (int)r);
         return false;
     }
-    const char *names[6] = {
+    const char *names[8] = {
         "scale8_ring_merge_f32", "scale8_ring_merge_bf16", "scale8_ring_lse_to_norm",
-        "scale8_add_f32", "scale8_add_bf16", "scale8_slice_seq"
+        "scale8_add_f32", "scale8_add_bf16", "scale8_slice_seq",
+        "scale8_add_f32_v4", "scale8_ring_merge_bf16_v4"
     };
-    CUfunction fns[6] = {0};
-    for (int i = 0; i < 6; ++i) {
+    CUfunction fns[8] = {0};
+    for (int i = 0; i < 8; ++i) {
         if (st->cu.cuModuleGetFunction(&fns[i], m, names[i]) != CUDA_SUCCESS || !fns[i]) {
             if (st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(m);
             strcpy(errcode, "ERR_CUDA");
@@ -498,6 +662,8 @@ static bool rt_scale8_ensure_mod(RtState *st, char *errcode, char *errbuf, size_
     g_scale8.fn_add_f32 = fns[3];
     g_scale8.fn_add_bf16 = fns[4];
     g_scale8.fn_slice_seq = fns[5];
+    g_scale8.fn_add_f32_v4 = fns[6];
+    g_scale8.fn_merge_bf16_v4 = fns[7];
     return true;
 }
 
@@ -521,13 +687,22 @@ static bool rt_scale8_add_inplace(RtState *st, uint64_t dst_h, uint64_t src_h, i
         snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: incompatible slots or dtype");
         return false;
     }
+    if (dst == src || dst->dev_ptr == src->dev_ptr) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "SCALE8_ADD_INPLACE: dst and src must not alias");
+        return false;
+    }
     if (n == 0) return true;
     if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return false;
     uint64_t un = (uint64_t)n;
-    uint64_t gx64 = (un + 255ULL) / 256ULL;
+    bool use_v4 = (dst->dtype == DT_F32) && ((un & 3ULL) == 0ULL) &&
+                  (((uint64_t)dst->dev_ptr & 15ULL) == 0ULL) && (((uint64_t)src->dev_ptr & 15ULL) == 0ULL);
+    uint64_t ucnt = use_v4 ? (un >> 2) : un;
+    uint64_t gx64 = (ucnt + 255ULL) / 256ULL;
     unsigned int gx = gx64 > 65535ULL ? 65535u : (unsigned int)gx64;
-    void *params[3] = { &dst->dev_ptr, &src->dev_ptr, &un };
-    CUfunction fn = (dst->dtype == DT_BF16) ? g_scale8.fn_add_bf16 : g_scale8.fn_add_f32;
+    void *params[3] = { &dst->dev_ptr, &src->dev_ptr, &ucnt };
+    CUfunction fn = (dst->dtype == DT_BF16) ? g_scale8.fn_add_bf16
+                                            : (use_v4 ? g_scale8.fn_add_f32_v4 : g_scale8.fn_add_f32);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -1427,10 +1602,21 @@ static int rt_cuda_8gpu_scale_try_dispatch(RtState *st, const char *verb, char *
         if (!rt_scale8_ensure_mod(st, errcode, errbuf, errsz)) return -1;
         uint64_t urows = (uint64_t)rows;
         uint32_t ud = (uint32_t)d;
-        unsigned int gx = (urows > 65535ULL) ? 65535u : (unsigned int)urows;
-        unsigned int bx = (ud <= 32u) ? 32u : (ud <= 64u ? 64u : 128u);
+        bool use_v4 = (ob->dtype == DT_BF16) && ((ud & 3u) == 0u) &&
+                      (((uint64_t)oa->dev_ptr & 15ULL) == 0ULL) && (((uint64_t)ob->dev_ptr & 7ULL) == 0ULL);
+        unsigned int gx, bx;
+        CUfunction fn;
+        if (use_v4) {
+            uint64_t gx64 = (urows + 3ULL) / 4ULL;
+            gx = (gx64 > 65535ULL) ? 65535u : (unsigned int)gx64;
+            bx = 128u;
+            fn = g_scale8.fn_merge_bf16_v4;
+        } else {
+            gx = (urows > 65535ULL) ? 65535u : (unsigned int)urows;
+            bx = (ud <= 32u) ? 32u : (ud <= 64u ? 64u : 128u);
+            fn = (ob->dtype == DT_BF16) ? g_scale8.fn_merge_bf16 : g_scale8.fn_merge_f32;
+        }
         void *params[6] = { &oa->dev_ptr, &la->dev_ptr, &ob->dev_ptr, &lb->dev_ptr, &urows, &ud };
-        CUfunction fn = (ob->dtype == DT_BF16) ? g_scale8.fn_merge_bf16 : g_scale8.fn_merge_f32;
         CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
         if (r != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");

@@ -103049,7 +103049,7 @@ static const char RT_CUDA_FLASH_SPLITK_PTX[] =
 static void rt_cgraph_mark_failed(RtState *st);
 
 typedef struct {
-    int b, hq, hkv, sq, sk, d, causal, bshd;
+    int b, hq, hkv, sq, sk, d, causal, bshd, accum;
     float scale;
 } RtFlashShape;
 
@@ -103206,6 +103206,22 @@ static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size
         }
     }
     st->cu.flash.mod = mod;
+    /* Optional high-SMEM (150 KB) D=128 backward v2 module (A100/H100/B300); gracefully skipped on <= 99 KB GPUs. */
+    if (!st->cu.flash.bwd_v2_mod && RT_FLASH_BWD_V2_PTX[0] != '\0') {
+        CUmodule vm = NULL;
+        CUfunction vf0 = NULL, vf1 = NULL;
+        if (st->cu.cuModuleLoadDataEx(&vm, RT_FLASH_BWD_V2_PTX, 0, NULL, NULL) == CUDA_SUCCESS && vm &&
+            st->cu.cuModuleGetFunction(&vf0, vm, "flash_train_bwd_bf16_d128_v2") == CUDA_SUCCESS &&
+            st->cu.cuModuleGetFunction(&vf1, vm, "flash_train_bwd_bf16_bshd_d128_v2") == CUDA_SUCCESS &&
+            set_attr && set_attr(vf0, 8, RT_FLASH_BWD_V2_SMEM) == CUDA_SUCCESS &&
+            set_attr(vf1, 8, RT_FLASH_BWD_V2_SMEM) == CUDA_SUCCESS) {
+            st->cu.flash.bwd_v2_mod = vm;
+            st->cu.flash.bwd_v2_fn[0] = vf0;
+            st->cu.flash.bwd_v2_fn[1] = vf1;
+        } else if (vm && st->cu.cuModuleUnload) {
+            (void)st->cu.cuModuleUnload(vm);
+        }
+    }
     { char ec[32]={0}, eb[256]={0}; rt_splitk_prepare(st, ec, eb, sizeof(eb)); }
     rt_flash_sm90a_prepare(st);
     (void)rt_flash_b128_ensure_bf16(st);
@@ -104991,6 +105007,7 @@ static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
     };
     if (!rt_cuda_flash_launch(st, st->cu.flash.delta[t], "delta", ((unsigned int)rows + 3) / 4,
                               1, 128, 0, delta_params, errcode, errbuf, errsz)) return false;
+    s[RT_FLASH_DELTA]->flash_delta_ready = true;
     if (rt_cuda_flash_launch(st, st->cu.flash.dq[t][d], "dQ", q_heads * q_tiles,
                              1, 128, 0, dq_params, errcode, errbuf, errsz) &&
         rt_cuda_flash_launch(st, st->cu.flash.dkv[t][d], "dK/dV", kv_heads * kv_tiles,
@@ -105078,12 +105095,23 @@ static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape 
  * in one pass, then one CTA per query head and 64-key tile (BHSD or token-major BSHD tensors). */
 static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape, bool ieee,
                                     char *errcode, char *errbuf, size_t errsz) {
+    if (shape.accum && !s[RT_FLASH_DELTA]->flash_delta_ready) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz,
+                 "FLASH_ATTN_TRAIN_BWD accum/bshd_accum requires delta initialized by a prior non-accum backward");
+        return false;
+    }
+    const char *v2_env = getenv("ALIEN_ML_FLASH_BWD_V2");
+    bool v2_off = (v2_env && strcmp(v2_env, "0") == 0);
+    bool use_v2 = !ieee && !v2_off && shape.d == 128 && shape.sk >= 256 &&
+                  st->cu.flash.bwd_v2_fn[shape.bshd ? 1 : 0] != NULL;
     int fid = ieee ? RT_FLASH_IEEE_BWD
                    : shape.bshd ? (shape.d == 128 ? RT_FLASH_TRAIN_BSHD128 : RT_FLASH_TRAIN_BSHD64)
                                 : (shape.d == 128 ? RT_FLASH_TRAIN_BWD128 : RT_FLASH_TRAIN_BWD64);
-    CUfunction fn = NULL, prep = NULL;
-    if (!rt_flash_train_fn(st, fid, &fn, errcode, errbuf, errsz) ||
-        (!ieee && !rt_flash_train_fn(st, RT_FLASH_TRAIN_PREP, &prep, errcode, errbuf, errsz))) return false;
+    CUfunction fn = use_v2 ? st->cu.flash.bwd_v2_fn[shape.bshd ? 1 : 0] : NULL;
+    CUfunction prep = NULL;
+    if ((!use_v2 && !rt_flash_train_fn(st, fid, &fn, errcode, errbuf, errsz)) ||
+        (!ieee && !shape.accum && !rt_flash_train_fn(st, RT_FLASH_TRAIN_PREP, &prep, errcode, errbuf, errsz))) return false;
     int groups = shape.hq / shape.hkv;
     int rows = shape.b * shape.hq * shape.sq;
     bool atomic_kv = !ieee && groups > 1;
@@ -105101,11 +105129,20 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
     /* Each prep thread owns one 16-byte chunk; at most 1728 CTAs (16 per SM of a 108-SM part) grid-stride. */
     long long chunks = (long long)rows * (shape.d / 8);
     unsigned prep_ctas = (unsigned)(chunks / 256 + 1 < 1728 ? chunks / 256 + 1 : 1728);
-    bool ok = ieee ? rt_cuda_flash_launch(st, st->cu.flash.delta[0], "delta", ((unsigned)rows + 3) / 4, 1,
-                                          128, 0, delta_params, errcode, errbuf, errsz) &&
-                         rt_flash_zero(st, s[RT_FLASH_DQ], errcode, errbuf, errsz)
-                   : rt_cuda_flash_launch(st, prep, "fused backward prologue", prep_ctas, 1, 256, 0, prep_params,
-                                          errcode, errbuf, errsz);
+    bool ok = true;
+    if (ieee) {
+        ok = rt_cuda_flash_launch(st, st->cu.flash.delta[0], "delta", ((unsigned)rows + 3) / 4, 1,
+                                  128, 0, delta_params, errcode, errbuf, errsz) &&
+             rt_flash_zero(st, s[RT_FLASH_DQ], errcode, errbuf, errsz);
+    } else if (shape.accum) {
+        if (atomic_kv) {
+            ok = rt_flash_zero(st, s[RT_FLASH_DK], errcode, errbuf, errsz) &&
+                 rt_flash_zero(st, s[RT_FLASH_DV], errcode, errbuf, errsz);
+        }
+    } else {
+        ok = rt_cuda_flash_launch(st, prep, "fused backward prologue", prep_ctas, 1, 256, 0, prep_params,
+                                  errcode, errbuf, errsz);
+    }
     if (ok && !ieee && shape.d == 128) {
         int fa4_rc = rt_fa4_sm100_try_bf16_bwd(
             st, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr, s[RT_FLASH_V]->dev_ptr,
@@ -105114,13 +105151,17 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
             shape.b, shape.hq, shape.hkv, shape.sq, shape.sk, shape.d,
             shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
         if (fa4_rc != 0) {
+            if (fa4_rc > 0 && !shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = true;
             if (fa4_rc < 0 && !st->cu.is_capturing) st->poisoned = true;
             return fa4_rc > 0;
         }
     }
+    unsigned gy = use_v2 ? ((unsigned)shape.sk + 127) / 128 : ((unsigned)shape.sk + 63) / 64;
+    unsigned blk = use_v2 ? 256u : 128u;
+    unsigned smem = use_v2 ? (unsigned)RT_FLASH_BWD_V2_SMEM : (unsigned)rt_flash_train_smem(fid);
     ok = ok && rt_cuda_flash_launch(st, fn, ieee ? "IEEE backward" : "fused backward", gx,
-                                    ((unsigned)shape.sk + 63) / 64, 128, (unsigned)rt_flash_train_smem(fid),
-                                    params, errcode, errbuf, errsz);
+                                    gy, blk, smem, params, errcode, errbuf, errsz);
+    if (ok && !shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = true;
     if (!ok && !st->cu.is_capturing) st->poisoned = true;
     return ok;
 }
@@ -105270,12 +105311,17 @@ static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks
                      : (int)(sizeof(fwd_roles) / sizeof(fwd_roles[0]));
     const int required = 3 + nslots + 8;
     bool bshd_ok = (!bwd && !training) || train_bwd || train_fwd;
+    bool accum = train_bwd && ntoks == required + 1 &&
+                 (strcmp(toks[required], "accum") == 0 || strcmp(toks[required], "bshd_accum") == 0);
     bool bshd = bshd_ok && ntoks == required + 1 &&
-                (strcmp(toks[required], "bshd") == 0 || strcmp(toks[required], "layout=bshd") == 0);
-    if (ntoks != required && !bshd) {
+                (strcmp(toks[required], "bshd") == 0 || strcmp(toks[required], "layout=bshd") == 0 ||
+                 (train_bwd && strcmp(toks[required], "bshd_accum") == 0));
+    if (ntoks != required && !bshd && !accum) {
         strcpy(errcode, "ERR_PARSE");
         snprintf(errbuf, errsz, "%s expects %d slot handles and 8 shape/scale arguments%s",
-                 verb, nslots, bshd_ok ? ", optionally followed by bshd" : "");
+                 verb, nslots,
+                 train_bwd ? ", optionally followed by bshd, accum (reuses delta and accumulates dQ in-place), or bshd_accum"
+                           : (bshd_ok ? ", optionally followed by bshd" : ""));
         return -1;
     }
     if (!st->is_cuda || !st->cu.loaded) {
@@ -105283,7 +105329,7 @@ static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks
         snprintf(errbuf, errsz, "FlashAttention requires a CUDA session");
         return -1;
     }
-    RtFlashShape shape = {.bshd = bshd};
+    RtFlashShape shape = {.bshd = bshd, .accum = accum};
     if (!rt_cuda_flash_shape(toks + 3 + nslots, &shape, errcode, errbuf, errsz)) return -1;
     RtSlot *s[RT_FLASH_NSLOTS] = {0};
     uint64_t handles[RT_FLASH_NSLOTS];

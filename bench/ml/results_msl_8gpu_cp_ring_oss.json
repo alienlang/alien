@@ -43,18 +43,18 @@
         "dp": 1,
         "b_global": 1,
         "seq": 16384,
-        "total_step_ms": 990.8911,
+        "total_step_ms": 998.3778,
         "reps_ms": [
-          990.8911,
-          990.7923,
-          993.4007
+          997.4704,
+          1002.3888,
+          998.3778
         ],
-        "tok_per_s": 16534.6121,
+        "tok_per_s": 16410.6213,
         "vram_peak_gib": 14.4578,
-        "cold_start_s": 4.9913,
-        "loss_first": 10.7805,
-        "loss_last": 10.7316,
-        "grad_norm": 1.8971,
+        "cold_start_s": 7.5612,
+        "loss_first": 10.7803,
+        "loss_last": 10.7282,
+        "grad_norm": 1.8446,
         "active_handles": 0,
         "oom": false
       },
@@ -63,21 +63,21 @@
         "dp": 1,
         "b_global": 1,
         "seq": 16384,
-        "total_step_ms": 2641.4229,
+        "total_step_ms": 2647.3125,
         "reps_ms": [
-          2641.4229,
-          2642.5814,
-          2640.0978
+          2647.2462,
+          2648.0284,
+          2647.3125
         ],
-        "tok_per_s": 6202.7175,
+        "tok_per_s": 6188.918,
         "vram_peak_gib": 13.619,
-        "cold_start_s": 11.4206,
-        "loss_first": 10.7808,
-        "loss_last": 10.6532,
-        "grad_norm": 0.5403,
+        "cold_start_s": 11.2567,
+        "loss_first": 10.7805,
+        "loss_last": 10.6533,
+        "grad_norm": 0.5397,
         "oom": false
       },
-      "speedup_vs_pt": 2.67,
+      "speedup_vs_pt": 2.65,
       "vram_ratio_pt_over_aln": 0.94
     },
     "cp8_s32k": {
@@ -90,18 +90,18 @@
         "dp": 1,
         "b_global": 1,
         "seq": 32768,
-        "total_step_ms": 1585.2638,
+        "total_step_ms": 1580.3496,
         "reps_ms": [
-          1587.3589,
-          1584.5812,
-          1585.2638
+          1584.4835,
+          1580.3496,
+          1578.9474
         ],
-        "tok_per_s": 20670.3768,
-        "vram_peak_gib": 15.2808,
-        "cold_start_s": 6.7803,
-        "loss_first": 10.7849,
-        "loss_last": 10.5748,
-        "grad_norm": 0.3632,
+        "tok_per_s": 20734.6526,
+        "vram_peak_gib": 15.2809,
+        "cold_start_s": 8.804,
+        "loss_first": 10.785,
+        "loss_last": 10.5768,
+        "grad_norm": 0.3643,
         "active_handles": 0,
         "oom": false
       },
@@ -110,21 +110,21 @@
         "dp": 1,
         "b_global": 1,
         "seq": 32768,
-        "total_step_ms": 4073.794,
+        "total_step_ms": 4075.5423,
         "reps_ms": [
-          4074.5339,
-          4073.794,
-          4071.6239
+          4078.4815,
+          4075.1784,
+          4075.5423
         ],
-        "tok_per_s": 8043.6075,
+        "tok_per_s": 8040.157,
         "vram_peak_gib": 13.6902,
-        "cold_start_s": 9.7964,
-        "loss_first": 10.7831,
-        "loss_last": 10.5311,
-        "grad_norm": 0.3181,
+        "cold_start_s": 9.9756,
+        "loss_first": 10.7833,
+        "loss_last": 10.5312,
+        "grad_norm": 0.3183,
         "oom": false
       },
-      "speedup_vs_pt": 2.57,
+      "speedup_vs_pt": 2.58,
       "vram_ratio_pt_over_aln": 0.9
     },
     "cp8_s64k": {
@@ -137,17 +137,17 @@
         "dp": 1,
         "b_global": 1,
         "seq": 65536,
-        "total_step_ms": 2784.8015,
+        "total_step_ms": 2781.9583,
         "reps_ms": [
-          2780.136,
-          2791.4517,
-          2784.8015
+          2779.73,
+          2781.9583,
+          2788.43
         ],
-        "tok_per_s": 23533.4547,
-        "vram_peak_gib": 16.9269,
-        "cold_start_s": 9.7633,
-        "loss_first": 10.7865,
-        "loss_last": 10.478,
+        "tok_per_s": 23557.5062,
+        "vram_peak_gib": 16.9272,
+        "cold_start_s": 12.017,
+        "loss_first": 10.7868,
+        "loss_last": 10.4781,
         "grad_norm": 0.2272,
         "active_handles": 0,
         "oom": false
@@ -157,21 +157,21 @@
         "dp": 1,
         "b_global": 1,
         "seq": 65536,
-        "total_step_ms": 6687.8993,
+        "total_step_ms": 6699.1898,
         "reps_ms": [
-          6690.9571,
-          6687.8993,
-          6686.3401
+          6703.6717,
+          6698.7584,
+          6699.1898
         ],
-        "tok_per_s": 9799.1906,
+        "tok_per_s": 9782.6755,
         "vram_peak_gib": 14.2109,
-        "cold_start_s": 14.0394,
+        "cold_start_s": 13.9536,
         "loss_first": 10.786,
-        "loss_last": 10.4514,
-        "grad_norm": 0.2173,
+        "loss_last": 10.4515,
+        "grad_norm": 0.2174,
         "oom": false
       },
-      "speedup_vs_pt": 2.4,
+      "speedup_vs_pt": 2.41,
       "vram_ratio_pt_over_aln": 0.84
     },
     "cp8_s128k": {
@@ -184,18 +184,18 @@
         "dp": 1,
         "b_global": 1,
         "seq": 131072,
-        "total_step_ms": 6280.7492,
+        "total_step_ms": 5805.4456,
         "reps_ms": [
-          6286.4834,
-          6277.3122,
-          6280.7492
+          5805.4456,
+          5809.7943,
+          5792.1894
         ],
-        "tok_per_s": 20868.8479,
-        "vram_peak_gib": 20.2191,
-        "cold_start_s": 16.5562,
-        "loss_first": 10.785,
+        "tok_per_s": 22577.4228,
+        "vram_peak_gib": 20.2196,
+        "cold_start_s": 19.413,
+        "loss_first": 10.7848,
         "loss_last": 10.4227,
-        "grad_norm": 0.1573,
+        "grad_norm": 0.1572,
         "active_handles": 0,
         "oom": false
       },
@@ -204,21 +204,21 @@
         "dp": 1,
         "b_global": 1,
         "seq": 131072,
-        "total_step_ms": 12530.8922,
+        "total_step_ms": 12533.0924,
         "reps_ms": [
-          12530.8922,
-          12522.0709,
-          12533.2378
+          12540.9955,
+          12531.7813,
+          12533.0924
         ],
-        "tok_per_s": 10459.9096,
+        "tok_per_s": 10458.0734,
         "vram_peak_gib": 15.2683,
-        "cold_start_s": 25.5072,
-        "loss_first": 10.7877,
+        "cold_start_s": 25.507,
+        "loss_first": 10.7878,
         "loss_last": 10.422,
         "grad_norm": 0.1575,
         "oom": false
       },
-      "speedup_vs_pt": 2.0,
+      "speedup_vs_pt": 2.16,
       "vram_ratio_pt_over_aln": 0.76
     },
     "cp4_dp2_s32k": {
@@ -231,18 +231,18 @@
         "dp": 2,
         "b_global": 2,
         "seq": 32768,
-        "total_step_ms": 2173.7958,
+        "total_step_ms": 2253.8881,
         "reps_ms": [
-          2173.697,
-          2183.0006,
-          2173.7958
+          2203.6092,
+          2258.5253,
+          2253.8881
         ],
-        "tok_per_s": 30148.186,
-        "vram_peak_gib": 16.9269,
-        "cold_start_s": 9.1684,
-        "loss_first": 10.7821,
-        "loss_last": 10.4984,
-        "grad_norm": 0.2401,
+        "tok_per_s": 29076.865,
+        "vram_peak_gib": 16.9272,
+        "cold_start_s": 11.9849,
+        "loss_first": 10.782,
+        "loss_last": 10.4989,
+        "grad_norm": 0.2404,
         "active_handles": 0,
         "oom": false
       },
@@ -251,21 +251,21 @@
         "dp": 2,
         "b_global": 2,
         "seq": 32768,
-        "total_step_ms": 4718.6297,
+        "total_step_ms": 4727.4597,
         "reps_ms": [
-          4718.6297,
-          4716.5968,
-          4755.3071
+          4727.4477,
+          4727.4597,
+          4728.0054
         ],
-        "tok_per_s": 13888.7779,
+        "tok_per_s": 13862.8363,
         "vram_peak_gib": 14.2109,
-        "cold_start_s": 9.9321,
-        "loss_first": 10.783,
-        "loss_last": 10.4722,
-        "grad_norm": 0.229,
+        "cold_start_s": 9.9495,
+        "loss_first": 10.7829,
+        "loss_last": 10.4724,
+        "grad_norm": 0.2292,
         "oom": false
       },
-      "speedup_vs_pt": 2.17,
+      "speedup_vs_pt": 2.1,
       "vram_ratio_pt_over_aln": 0.84
     }
   },
@@ -274,6 +274,6 @@
     "pytorch_wins": 0,
     "pytorch_ooms": 0,
     "total_cells": 5,
-    "avg_speedup_vs_pt": 2.36
+    "avg_speedup_vs_pt": 2.38
   }
 }

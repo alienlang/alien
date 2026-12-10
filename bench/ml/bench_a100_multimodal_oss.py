@@ -151,15 +151,24 @@ def cmd_flux_pt(args):
 
 
 def _flux_bench_one(fpt, model, vae, args, size, mode, torch):
-    """Bench one Flux size/mode; returns dict with e2e_ms and reps_ms."""
+    """Bench one Flux size/mode E2E (4-step denoise + VAE decode) after 2 warmups."""
     try:
-        times = []
-        for _ in range(args.iters):
-            t0 = time.perf_counter()
-            fpt.bench_one(model, vae, args.cond, size, 1, mode)
+        ctx, pooled, z0 = fpt.load_cond(args.cond, size)
+        with torch.no_grad():
+            for _ in range(2):
+                lat = fpt.denoise(model, z0, ctx, pooled, size)
+                fpt.decode(vae, lat, size)
             torch.cuda.synchronize()
-            times.append((time.perf_counter() - t0) * 1000.0)
+            times = []
+            for _ in range(args.iters):
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                lat = fpt.denoise(model, z0, ctx, pooled, size)
+                fpt.decode(vae, lat, size)
+                torch.cuda.synchronize()
+                times.append((time.perf_counter() - t0) * 1000.0)
         med = float(statistics.median(times))
+        print(f"[FLUX-PT] {mode} {size} e2e_ms={med:.2f} reps={[round(t, 2) for t in times]}", flush=True)
         return {"size": size, "mode": mode, "status": "ok",
                 "e2e_ms": med, "reps_ms": times}
     except torch.cuda.OutOfMemoryError:
@@ -500,14 +509,20 @@ def _build_flux_cells(cells, sc, alien_runs, pt_runs):
             pr = r.get("results", {})
             pk = skey + "_compile"
             if pk in pr and pr[pk].get("status") == "ok" and "e2e_ms" in pr[pk]:
-                p_reps.append(pr[pk]["e2e_ms"])
+                if "reps_ms" in pr[pk]:
+                    p_reps.extend(pr[pk]["reps_ms"])
+                else:
+                    p_reps.append(pr[pk]["e2e_ms"])
         if not p_reps:
             p_mode = "eager"
             for r in pt_runs:
                 pr = r.get("results", {})
                 pk = skey + "_eager"
                 if pk in pr and pr[pk].get("status") == "ok" and "e2e_ms" in pr[pk]:
-                    p_reps.append(pr[pk]["e2e_ms"])
+                    if "reps_ms" in pr[pk]:
+                        p_reps.extend(pr[pk]["reps_ms"])
+                    else:
+                        p_reps.append(pr[pk]["e2e_ms"])
         if not a_reps:
             continue
         note = "pt_%s" % p_mode if p_mode == "eager" else ""

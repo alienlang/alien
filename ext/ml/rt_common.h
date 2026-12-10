@@ -687,8 +687,9 @@ typedef struct {
     int xform_sm_count;
     /* Built-in PTX FlashAttention kernels indexed by dtype, then head dimension. */
     struct {
-        CUmodule mod;
+        CUmodule mod, bwd_v2_mod;
         CUfunction fwd[2][3], decode[2][3], delta[2], dq[2][3], dkv[2][3];
+        CUfunction bwd_v2_fn[2]; /* [0]=BHSD, [1]=BSHD D=128 BN=128/BM=64 staggered */
     } flash;
     /* Split-K GQA decode module (additive, rt_cuda_flash_attn.h). */
     struct {
@@ -1043,6 +1044,8 @@ typedef struct {
     struct RtDlPin *dl_pin;
     /* Compute epoch at which this CUDA slot was last referenced by a GPU op or recycled from cu_pool. */
     uint64_t last_use_epoch;
+    /* True once a non-accum FlashAttention backward wrote delta into this slot (guards accum reuse). */
+    bool flash_delta_ready;
 } RtSlot;
 
 typedef struct {
