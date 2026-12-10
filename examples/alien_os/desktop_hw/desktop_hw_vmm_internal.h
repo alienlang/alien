@@ -123,20 +123,26 @@ typedef struct {
     int watchdog_tripped;
     int quit_requested;
     int sak_hook;
+    int timer_redraw_pending;
+    uint32_t eintr_count;
 
-    /* Pending client wait state (nonblocking). */
-    int wait_kind; /* 0=none, 1=flush, 2=lock, 3=route, 4=snap */
+    /* Pending client wait state (nonblocking) + priority-scanned command queue. */
+    int wait_kind; /* 0=none, 1=flush, 2=lock, 3=route, 4=snap, 5=snap_post_load */
     uint32_t wait_target;
     uint32_t wait_flushes_base;
-    char client_rx[1024];
+    char client_rx[4096];
     size_t client_rx_len;
+    int client_rx_discard;
+    char pending_lines[64][512];
+    int pending_head;
+    int pending_len;
 
     /* Off-loop snapshot writer thread (bounded single RAM slot). */
     pthread_t snap_thread;
     int snap_thread_started;
     pthread_mutex_t snap_mu;
     pthread_cond_t snap_cv;
-    int snap_stop;
+    _Atomic int snap_stop;
     int snap_busy;
     int snap_done;
     int snap_result;
@@ -146,6 +152,7 @@ typedef struct {
     uint8_t *snap_rgb;
     int snap_stall_pre_linkat_ms;
     int snap_stall_post_load_ms;
+    _Atomic uint32_t snap_post_load_hits;
 } InteractiveState;
 
 typedef struct {

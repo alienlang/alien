@@ -144,7 +144,7 @@ void serial_put_hex32(uint32_t v);
 int dhw_ring0_slices_disjoint(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len);
 int dhw_ring0_check_fb_slice(uint64_t fb_ptr, uint64_t fb_len);
 int dhw_ring0_verify_live_strip(void);
-int dhw_ring0_test_slice_custody(void);
+int dhw_ring0_test_slice_custody(int emit_canon_flush);
 
 int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0,
                         uint32_t commit_blocked, uint32_t preempt_ticks);
@@ -171,6 +171,7 @@ void draw_tcb_strip(int secure, const char *row1, const char *row2,
                     const StripSlot slots[3], const char *clock_str);
 uint64_t fnv52_strip(void);
 uint64_t fnv52_full_fb(void);
+uint32_t draw_unlocked_desktop_apps_labeled(const char *ev_label);
 uint32_t draw_unlocked_desktop_apps(void);
 void dim_app_area(void);
 void draw_consent_overlay(int granted);
@@ -201,7 +202,7 @@ void run_guest_scenario_c(void);
 void run_guest_scenario_d(void);
 void run_guest_scenario_e(uint32_t sealed_wctr);
 void run_guest_scenario_f(void);
-void run_guest_scenario_g(void);
+void run_guest_scenario_g(uint32_t emit_canon_flush);
 void run_guest_scenario_h(uint32_t blk_op);
 void run_guest_scenario_i(uint32_t interactive_flags);
 
