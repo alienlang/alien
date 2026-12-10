@@ -19,8 +19,9 @@
   (import os_boot_codec :as bc)
   (export SigKey sigkey-id sigkey-role sigkey-ed sigkey-ml
           BPK-ROLE-PLATFORM BPK-ROLE-RELEASE BPK-ROLE-STORE BPK-ROLE-RECOVERY
-          BPK-KIND-ROTATION BPK-KIND-RELEASE BPK-KIND-RECOVERY
-          bpk-sig-ctx bpk-sig-kind-role bpk-sig-prepare bpk-sig-count bpk-sig-count-doc bpk-sig-meets)
+          BPK-KIND-ROTATION BPK-KIND-RELEASE BPK-KIND-RECOVERY BPK-KIND-STORE-APP
+          bpk-sig-ctx bpk-sig-kind-role bpk-sig-prepare bpk-sig-count bpk-sig-count-doc
+          bpk-sig-count-store-doc bpk-sig-meets)
 
   ;; ROLE-PLATFORM.
   (def BPK-ROLE-PLATFORM () -> i64 1)
@@ -36,6 +37,8 @@
   (def BPK-KIND-RELEASE () -> i64 2)
   ;; Statement kind 3 RECOVERY-RELEASE (AOSU1).
   (def BPK-KIND-RECOVERY () -> i64 3)
+  ;; Statement kind 4 APP-STORE (V2 store package: AOSA1_wire || wasm_sha256).
+  (def BPK-KIND-STORE-APP () -> i64 4)
 
   ;; The ML-DSA-65 context string of every statement.
   (def bpk-sig-ctx () -> str "AOSTS1")
@@ -107,6 +110,14 @@
     (if (fx< (bpk-sig-kind-role kind) 1)
         (bc/bpk-corrupt "no role verifies this statement kind")
       (bpk-sig-count keys (bc/bpk-stmt kind (sha256 doc)) block)))
+
+  ;; Opt-in V2 kind-4 APP-STORE signature count: verifies "AOSTS1\x00" || u8(4) || sha256(doc) strictly under
+  ;; BPK-ROLE-STORE (4) hybrid Ed25519 + ML-DSA-65 keys, leaving v1 kinds 1..3 untouched.
+  (def bpk-sig-count-store-doc ((keys (list SigKey)) (doc str) (block str)) -> (res/Result i64 str)
+    (let ((stmt (bc/bpk-stmt (BPK-KIND-STORE-APP) (sha256 doc))))
+      (match (bc/bpk-sigblock-decode block)
+        ((res/Ok es) (count-entries keys (BPK-ROLE-STORE) stmt es 0))
+        ((res/Err e) (res/Err e)))))
 
   ;; True when n_valid meets a threshold; a threshold of 0 disables its role, so it is never met.
   (def bpk-sig-meets ((n-valid i64) (threshold i64)) -> bool

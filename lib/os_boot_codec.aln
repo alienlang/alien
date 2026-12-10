@@ -61,7 +61,10 @@
     appmanifest-session-scope appmanifest-dom-sinks-cap appmanifest-data-schema appmanifest-entries
     appmanifest-resources appmanifest-fs appmanifest-net appmanifest-ipc appmanifest-ks appmanifest-ui
     appmanifest-display-name
-    bpk-aosa1-encode bpk-aosa1-decode bpk-aosa1-v1-check
+    bpk-aosa1-encode bpk-aosa1-decode bpk-aosa1-v1-check bpk-aosa1-store-check
+    BPK-AOSPKG2-MAX AosPkg2 make-aospkg2 aospkg2-p aospkg2-aosa1-wire aospkg2-manifest
+    aospkg2-wasm-bytes aospkg2-store-sigblock aospkg2-sysbundle aospkg2-aossig1
+    bpk-aossig1-encode bpk-aossig1-decode bpk-aospkg2-encode bpk-aospkg2-decode
     ServiceSpec make-servicespec servicespec-dom-id servicespec-name servicespec-source-kind servicespec-app-id
     servicespec-policy servicespec-crit servicespec-session-scope servicespec-isolation servicespec-max-restarts
     servicespec-window-ms servicespec-backoff-base-ms servicespec-backoff-max-ms servicespec-ready-deadline-ms
@@ -982,6 +985,113 @@
   (def- resources-v1-p ((rs (list AppResource))) -> bool
     (or (null rs)
         (and (fx= (appresource-conf-cls (car rs)) 0) (fx<= (appresource-size (car rs)) 1048576) (resources-v1-p (cdr rs)))))
+
+  ;; V2 third-party TC-STORE manifest validator (Desktop Shell V2 Section 2.2.3; leaves bpk-aosa1-v1-check untouched).
+  (def bpk-aosa1-store-check ((m AppManifest)) -> (res/Result AppManifest str)
+    (let ((es (appmanifest-entries m)) (us (appmanifest-ui m)))
+      (cond
+        ((not (fx= (appmanifest-trust-class m) 2)) (bpk-arg "store bundle needs TC-STORE (2)"))
+        ((not (fx= (appmanifest-sig-policy m) 1)) (bpk-arg "store bundle needs sig_policy SIGPOL-STORE (1)"))
+        ((not (bpk-zero32-p (appmanifest-publisher-key-id m))) (bpk-arg "store bundle needs zero publisher_key_id"))
+        ((fx= (fxand (appmanifest-tier-mask m) 32) 0) (bpk-arg "store bundle needs T3-Wasm tier bit (32)"))
+        ((not (fx= (appmanifest-isolation m) 2)) (bpk-arg "store bundle needs SIP/TC1 isolation (2)"))
+        ((or (not (fx= (len es) 1)) (not (fx= (appentry-kind (car es)) 4)))
+         (bpk-arg "store bundle needs exactly one ENT-WASM32 (4) entry"))
+        ((or (not (null (appmanifest-resources m))) (not (null (appmanifest-fs m)))
+             (not (null (appmanifest-net m))) (not (null (appmanifest-ipc m))) (not (null (appmanifest-ks m))))
+         (bpk-arg "store bundle forbids resources, fs, net, ipc and ks requests"))
+        ((not (fx= (len us) 1)) (bpk-arg "store bundle needs exactly one UiRequest"))
+        ((not (fx= (appmanifest-dom-sinks-cap m) 2)) (bpk-arg "store bundle needs dom_sinks_cap == 2"))
+        (t (let ((u (car us)))
+             (if (and (fx= (uirequest-holder-req u) 3) (fx= (uirequest-media-mask u) 0)
+                      (fx= (uirequest-consent-mask u) 0) (fx= (uirequest-cam-sinks u) 0)
+                      (fx= (uirequest-mic-sinks u) 0) (fx<= (uirequest-max-surfaces u) 2)
+                      (fx<= (uirequest-max-frame-bytes u) 4096000))
+               (res/Ok m)
+               (bpk-arg "store bundle UiRequest exceeds desktop ceiling")))))))
+
+  ;; Maximum bounded AOSPKG2 package size (2 MiB, Desktop Shell V2 Section 2.2.3).
+  (def BPK-AOSPKG2-MAX () -> i64 2097152)
+
+  ;; Decoded AOSPKG2 container payload and signature envelope.
+  (struct AosPkg2
+    (aosa1-wire str) (manifest AppManifest) (wasm-bytes str) (store-sigblock str) (sysbundle str) (aossig1 str))
+
+  ;; Encode AOSSIG1 (14 B framing): "AOSSIG1\x00" || u32_le(len(store_sigblock)) || store_sigblock || u8(0) || u8(0).
+  (def bpk-aossig1-encode ((store-sigblock str)) -> (res/Result str str)
+    (if (fx> (len store-sigblock) 54481)
+      (bpk-err "ERR_LIMIT" "AOSSIG1 SigBlock exceeds 54481 bytes")
+      (res/Ok (cat "AOSSIG1" (bpk-u8 0) (bpk-u32 (len store-sigblock)) store-sigblock (bpk-u8 0) (bpk-u8 0)))))
+
+  ;; Decode AOSSIG1 fail-closed: exact 14 + len(store_sigblock) == len(b), has_pub == 0 and has_rot == 0.
+  (def bpk-aossig1-decode ((b str)) -> (res/Result str str)
+    (cond
+      ((not (need b 0 14)) (bpk-corrupt "AOSSIG1 truncated"))
+      ((not (equal (sub b 0 8) (cat "AOSSIG1" (bpk-u8 0)))) (bpk-corrupt "AOSSIG1 magic"))
+      (t (let ((n (bpk-rd-u32 b 8)))
+           (cond
+             ((or (fx> n 54481) (not (fx= (fx+ 14 n) (len b)))) (bpk-corrupt "AOSSIG1 length or trailing bytes"))
+             ((or (not (fx= (byte b (fx+ 12 n)) 0)) (not (fx= (byte b (fx+ 13 n)) 0)))
+              (bpk-corrupt "AOSSIG1 requires has_pub == 0 and has_rot == 0"))
+             (t (res/Ok (sub b 12 (fx+ 12 n)))))))))
+
+  ;; Encode AOSPKG2 (17 B framing): "AOSPKG2\x00\x01" || u32_le(len(sb)) || sb || u32_le(len(sig)) || sig (<= 2 MiB).
+  ;; Pre-validates part caps, combined size <= BPK-AOSPKG2-MAX, and manifest entry.size == len(wasm_bytes) before allocating.
+  (def bpk-aospkg2-encode ((aosa1-wire str) (wasm-bytes str) (store-sigblock str)) -> (res/Result str str)
+    (let ((na (len aosa1-wire)) (nw (len wasm-bytes)) (ns (len store-sigblock)))
+      (cond
+        ((fx> ns 54481) (bpk-err "ERR_LIMIT" "AOSPKG2 SigBlock exceeds 54481 bytes"))
+        ((fx> na 65536) (bpk-err "ERR_LIMIT" "AOSPKG2 AOSA1 exceeds 65536 bytes"))
+        ((fx> nw (BPK-AOSPKG2-MAX)) (bpk-err "ERR_LIMIT" "AOSPKG2 wasm payload exceeds 2,097,152 B cap"))
+        ((fx> (fx+ (fx+ 35 na) (fx+ nw ns)) (BPK-AOSPKG2-MAX))
+         (bpk-err "ERR_LIMIT" "AOSPKG2 exceeds 2,097,152 B cap"))
+        (t
+         (match (bpk-aosa1-decode aosa1-wire)
+           ((res/Err e) (res/Err e))
+           ((res/Ok m)
+            (let ((es (appmanifest-entries m)))
+              (if (or (not (fx= (len es) 1)) (not (fx= (appentry-size (car es)) nw)))
+                (bpk-arg "AOSPKG2 manifest entry size differs from wasm_bytes length")
+                (match (bpk-aossig1-encode store-sigblock)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok sig)
+                   (let ((sb (bpk-sysbundle-encode aosa1-wire (list wasm-bytes))))
+                     (res/Ok (cat "AOSPKG2" (bpk-u8 0) (bpk-u8 1) (bpk-u32 (len sb)) sb (bpk-u32 (len sig)) sig)))))))))))))
+
+  ;; Decode AOSPKG2 fail-closed within 2 MiB: checks exact 17 B outer end, AOSSIG1 14 B inner end, SysBundle
+  ;; AOSA1 decode, and exact inner end 4 + len(aosa1_wire) + entry.size == len(sysbundle).
+  (def bpk-aospkg2-decode ((pkg str)) -> (res/Result AosPkg2 str)
+    (let ((n (len pkg)))
+      (cond
+        ((fx> n (BPK-AOSPKG2-MAX)) (bpk-err "ERR_LIMIT" "AOSPKG2 exceeds 2,097,152 B cap"))
+        ((not (need pkg 0 17)) (bpk-corrupt "AOSPKG2 truncated"))
+        ((not (equal (sub pkg 0 9) (cat "AOSPKG2" (bpk-u8 0) (bpk-u8 1)))) (bpk-corrupt "AOSPKG2 magic"))
+        (t (let* ((sb-len (bpk-rd-u32 pkg 9))
+                  (sig-off (if (fx<= sb-len (fx- n 17)) (fx+ 13 sb-len) -1))
+                  (sig-len (if (fx>= sig-off 0) (bpk-rd-u32 pkg sig-off) -1)))
+             (if (or (fx< sig-off 0) (not (fx= (fx+ (fx+ 17 sb-len) sig-len) n)))
+               (bpk-corrupt "AOSPKG2 outer framing length or trailing bytes")
+               (let ((sb (sub pkg 13 sig-off))
+                     (aossig (sub pkg (fx+ sig-off 4) n)))
+                 (match (bpk-aossig1-decode aossig)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok sigblk) (aospkg2-decode-sb sb aossig sigblk))))))))))
+
+  ;; Decode the inner SysBundle of an AOSPKG2 package and verify exact 4 + len(aosa1) + entry.size == len(sb).
+  (def- aospkg2-decode-sb ((sb str) (aossig str) (sigblk str)) -> (res/Result AosPkg2 str)
+    (match (bpk-sysbundle-split sb)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((aosa1-wire (car sp)) (blob-off (cdr sp)))
+         (match (bpk-aosa1-decode aosa1-wire)
+           ((res/Err e) (res/Err e))
+           ((res/Ok m)
+            (let ((es (appmanifest-entries m)))
+              (cond
+                ((not (fx= (len es) 1)) (bpk-corrupt "AOSPKG2 requires exactly one entry"))
+                ((not (fx= (fx+ blob-off (appentry-size (car es))) (len sb)))
+                 (bpk-corrupt "AOSPKG2 inner SysBundle length mismatch"))
+                (t (res/Ok (make-aospkg2 aosa1-wire m (sub sb blob-off (len sb)) sigblk sb aossig)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. The os_init policy (AOSI1, B.5): structure only (Section 9.1 validation is os_boot_policy's)
