@@ -14,6 +14,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -38,7 +40,9 @@ enum class AlienDBStatus(val code: Int) {
     POISONED(-13),
     UNKNOWN_OUTCOME(-14),
     DURABILITY_LOST(-15),
-    IO(-16);
+    IO(-16),
+    NOT_OPEN(-17),
+    ALREADY_OPEN(-18);
 
     companion object {
         fun fromCode(code: Int): AlienDBStatus =
@@ -149,16 +153,25 @@ sealed class AdmqValue {
                 }
                 is StringVal -> {
                     val utf8 = v.value.toByteArray(Charsets.UTF_8)
+                    if (utf8.size > AlienDB.MAX_REQUEST_BYTES) {
+                        throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMQ string exceeds max request size")
+                    }
                     out.write(5)
                     writeLe32(out, utf8.size)
                     out.write(utf8)
                 }
                 is BytesVal -> {
+                    if (v.value.size > AlienDB.MAX_REQUEST_BYTES) {
+                        throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMQ bytes exceeds max request size")
+                    }
                     out.write(6)
                     writeLe32(out, v.value.size)
                     out.write(v.value)
                 }
                 is ListVal -> {
+                    if (v.items.size > 65536) {
+                        throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMQ list exceeds 65536 items")
+                    }
                     out.write(7)
                     writeLe32(out, v.items.size)
                     for (item in v.items) {
@@ -185,7 +198,7 @@ sealed class AdmqValue {
             dst[offset + 3] = ((value ushr 24) and 0xFF).toByte()
         }
 
-        private fun crc32c(data: ByteArray, offset: Int, length: Int): Int {
+        internal fun crc32c(data: ByteArray, offset: Int, length: Int): Int {
             var crc = -1
             for (i in offset until (offset + length)) {
                 crc = crc xor (data[i].toInt() and 0xFF)
@@ -199,6 +212,352 @@ sealed class AdmqValue {
             }
             return crc xor -1
         }
+    }
+}
+
+/** ADMQ v1 operation codes matching lib/db_mobile/proto.aln. */
+object AlienDBOp {
+    const val STATS: Int = 7
+    const val POLL: Int = 8
+    const val WRITE: Int = 16
+    const val NEW_ID: Int = 17
+    const val GET: Int = 18
+    const val QUERY: Int = 19
+    const val SEARCH: Int = 20
+    const val VECTOR_SEARCH: Int = 21
+    const val SYNC_CREATE_GROUP: Int = 48
+    const val SYNC_JOIN: Int = 49
+    const val SYNC_PASS: Int = 50
+    const val SYNC_STEP: Int = 51
+    const val SYNC_ABORT: Int = 52
+    const val MAINTAIN: Int = 70
+}
+
+/** Decoded ADMR v1 value tree. */
+sealed class AdmrValue {
+    data object Null : AdmrValue()
+    data class BoolVal(val value: Boolean) : AdmrValue()
+    data class IntVal(val value: Long) : AdmrValue()
+    data class DoubleVal(val value: Double) : AdmrValue()
+    data class StringVal(val value: String) : AdmrValue()
+    data class BytesVal(val value: ByteArray) : AdmrValue()
+    data class ListVal(val items: List<AdmrValue>) : AdmrValue()
+
+    fun asInt(): Long? = (this as? IntVal)?.value
+    fun asBool(): Boolean? = (this as? BoolVal)?.value
+    fun asDouble(): Double? = (this as? DoubleVal)?.value
+    fun asString(): String? = (this as? StringVal)?.value
+    fun asBytes(): ByteArray? = (this as? BytesVal)?.value
+    fun asList(): List<AdmrValue>? = (this as? ListVal)?.items
+}
+
+/** One row stored in an AlienDB Mobile table. */
+data class AlienDBRow(
+    val pk: Long,
+    val values: List<AdmrValue>
+)
+
+/** Column patch for an AlienDBWriteOp.Update mutation. */
+data class AlienDBColumnPatch(
+    val colIndex: Long,
+    val value: AdmqValue
+)
+
+/** Typed write operation for AlienDB.write(...). */
+sealed class AlienDBWriteOp {
+    data class Insert(val tableId: Long, val pk: Long, val values: List<AdmqValue>) : AlienDBWriteOp()
+    data class Upsert(val tableId: Long, val pk: Long, val values: List<AdmqValue>) : AlienDBWriteOp()
+    data class Update(val tableId: Long, val pk: Long, val patches: List<AlienDBColumnPatch>) : AlienDBWriteOp()
+    data class Delete(val tableId: Long, val pk: Long) : AlienDBWriteOp()
+
+    fun toAdmq(): AdmqValue = when (this) {
+        is Insert -> AdmqValue.ListVal(
+            listOf(
+                AdmqValue.IntVal(1L),
+                AdmqValue.IntVal(tableId),
+                AdmqValue.ListVal(listOf(AdmqValue.IntVal(pk), AdmqValue.ListVal(values)))
+            )
+        )
+        is Upsert -> AdmqValue.ListVal(
+            listOf(
+                AdmqValue.IntVal(2L),
+                AdmqValue.IntVal(tableId),
+                AdmqValue.ListVal(listOf(AdmqValue.IntVal(pk), AdmqValue.ListVal(values)))
+            )
+        )
+        is Update -> AdmqValue.ListVal(
+            listOf(
+                AdmqValue.IntVal(3L),
+                AdmqValue.IntVal(tableId),
+                AdmqValue.IntVal(pk),
+                AdmqValue.ListVal(
+                    patches.map { p ->
+                        AdmqValue.ListVal(listOf(AdmqValue.IntVal(p.colIndex), p.value))
+                    }
+                )
+            )
+        )
+        is Delete -> AdmqValue.ListVal(
+            listOf(AdmqValue.IntVal(4L), AdmqValue.IntVal(tableId), AdmqValue.IntVal(pk))
+        )
+    }
+}
+
+/** Result returned by AlienDB.write(...). */
+data class AlienDBWriteResult(
+    val publishedLsn: Long,
+    val durableFrontier: Long,
+    val dirtySubscriptionIds: List<Long>
+)
+
+/** Result returned by AlienDB.query(...). */
+data class AlienDBQueryResult(
+    val handleId: Long,
+    val lsn: Long,
+    val rows: List<AlienDBRow>,
+    val hasMore: Boolean,
+    val nextPk: Long,
+    val workCharged: Long,
+    val heapCharged: Long,
+    val rawBody: List<AdmrValue>
+)
+
+/** Ranked BM25 search hit. */
+data class AlienDBSearchHit(
+    val pk: Long,
+    val score: Double
+)
+
+/** Result returned by AlienDB.search(...). */
+data class AlienDBSearchResult(
+    val handleId: Long,
+    val lsn: Long,
+    val hits: List<AlienDBSearchHit>,
+    val pks: List<Long>,
+    val cacheHit: Boolean,
+    val indexGen: Long
+)
+
+/** Vector or hybrid RRF search hit. */
+data class AlienDBVectorHit(
+    val pk: Long,
+    val score: Double
+)
+
+/** Engine and handle counters returned by AlienDB.stats(). */
+data class AlienDBStats(
+    val phase: Long,
+    val profile: Long,
+    val durMode: Long,
+    val durClass: Long,
+    val readOnly: Boolean,
+    val poisoned: Boolean,
+    val publishedLsn: Long,
+    val durableFrontier: Long,
+    val cutLsn: Long,
+    val nextLsn: Long,
+    val manifestGen: Long,
+    val activeLogSeq: Long,
+    val liveBytes: Long,
+    val dirtySubscriptions: Long
+)
+
+/** Result returned by AlienDB.poll(). */
+data class AlienDBPollResult(
+    val dirtyIds: List<Long>,
+    val poisoned: Boolean,
+    val readOnly: Boolean,
+    val rebuildFencePending: Boolean
+)
+
+/** Result returned by AlienDB.maintainCheckpoint(). */
+data class AlienDBCheckpointResult(
+    val obsoleteFiles: List<String>
+)
+
+/** Result returned by AlienDB.syncCreateGroup(...) and AlienDB.syncJoin(...). */
+data class AlienDBSyncBindResult(
+    val groupId: Long,
+    val lsn: Long,
+    val flushBeforePublish: Boolean
+)
+
+/** Requester step result returned by AlienDB.syncPass(...) or requester syncStep(...). */
+data class AlienDBSyncPassStep(
+    val kind: Long,
+    val wire: ByteArray?,
+    val clockSkew: Boolean,
+    val stageLsn: Long
+)
+
+/** Responder step result returned by responder-role syncStep(...). */
+data class AlienDBSyncRespondResult(
+    val responseWire: ByteArray?,
+    val changed: Boolean,
+    val clockSkew: Boolean,
+    val stageLsn: Long
+)
+
+/** Pure Kotlin ADMR v1 response decoder with magic, version, length, and CRC32C checks. */
+object AdmrCodec {
+    private const val MIN_MSG_BYTES = 21
+    private const val MAX_DEPTH = 8
+    private const val MAX_LIST_ITEMS = 65536
+
+    data class DecodedResponse(val status: Int, val body: AdmrValue)
+
+    fun decodeResponse(data: ByteArray): DecodedResponse {
+        if (data.size < MIN_MSG_BYTES || data.size > AlienDB.MAX_RESPONSE_BYTES) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR length out of range: ${data.size}")
+        }
+        if (data[0] != 0x41.toByte() || data[1] != 0x44.toByte() ||
+            data[2] != 0x4D.toByte() || data[3] != 0x52.toByte()
+        ) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR bad magic")
+        }
+        val ver = getLe32(data, 4)
+        val total = getLe32(data, 8)
+        if (ver != 1 || total != data.size) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR bad version or total length")
+        }
+        val wantCrc = getLe32(data, data.size - 4)
+        val gotCrc = AdmqValue.crc32c(data, 0, data.size - 4)
+        if (wantCrc != gotCrc) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR CRC32C mismatch")
+        }
+        val status = getLe32(data, 12)
+        val pos = IntArray(1) { 16 }
+        val end = data.size - 4
+        val body = decodeValue(data, pos, end, 1)
+        if (pos[0] != end) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR trailing bytes")
+        }
+        return DecodedResponse(status, body)
+    }
+
+    fun decodeOkBody(data: ByteArray): AdmrValue {
+        val dec = decodeResponse(data)
+        if (dec.status != 0) {
+            val mapped = mapAdmrStatus(dec.status)
+            val msg = dec.body.asString() ?: "ADMR error status ${dec.status}"
+            throw AlienDBException(mapped, msg)
+        }
+        return dec.body
+    }
+
+    internal fun mapAdmrStatus(status: Int): AlienDBStatus = when (status) {
+        901 -> AlienDBStatus.BAD_ARG
+        902 -> AlienDBStatus.NOT_OPEN
+        903 -> AlienDBStatus.ALREADY_OPEN
+        904 -> AlienDBStatus.UNSUPPORTED_PLATFORM
+        905 -> AlienDBStatus.DURABILITY_UNAVAILABLE
+        906 -> AlienDBStatus.DURABILITY_DEGRADED
+        907 -> AlienDBStatus.CAPACITY_EXCEEDED
+        908 -> AlienDBStatus.QUOTA_FULL
+        909 -> AlienDBStatus.POISONED
+        911 -> AlienDBStatus.EXISTS
+        912 -> AlienDBStatus.NOT_FOUND
+        else -> AlienDBStatus.CORRUPT
+    }
+
+    internal fun decodeRow(v: AdmrValue): AlienDBRow {
+        val pair = v.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid row")
+        if (pair.size != 2) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid row arity")
+        val pk = pair[0].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid row pk")
+        val vals = pair[1].asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid row vals")
+        return AlienDBRow(pk, vals)
+    }
+
+    internal fun decodeLongList(v: AdmrValue): List<Long> {
+        val items = v.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "expected int list")
+        return items.map { it.asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "expected int") }
+    }
+
+    internal fun decodeStringList(v: AdmrValue): List<String> {
+        val items = v.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "expected string list")
+        return items.map { it.asString() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "expected string") }
+    }
+
+    private fun decodeValue(data: ByteArray, pos: IntArray, end: Int, depth: Int): AdmrValue {
+        if (depth > MAX_DEPTH) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR nesting too deep")
+        }
+        if (pos[0] >= end) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated")
+        }
+        val tag = data[pos[0]++].toInt() and 0xFF
+        return when (tag) {
+            0 -> AdmrValue.Null
+            1 -> AdmrValue.BoolVal(false)
+            2 -> AdmrValue.BoolVal(true)
+            3 -> {
+                if (pos[0] + 8 > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated int")
+                val v = getLe64(data, pos[0])
+                pos[0] += 8
+                AlienDB.validateSigned61(v)
+                AdmrValue.IntVal(v)
+            }
+            4 -> {
+                if (pos[0] + 8 > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated f64")
+                val bits = getLe64(data, pos[0])
+                pos[0] += 8
+                val d = java.lang.Double.longBitsToDouble(bits)
+                if (!d.isFinite()) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR non-finite f64")
+                AdmrValue.DoubleVal(d)
+            }
+            5 -> {
+                if (pos[0] + 4 > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated str len")
+                val n = getLe32(data, pos[0])
+                pos[0] += 4
+                if (n < 0 || pos[0] + n > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated str")
+                val s = try {
+                    Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(data, pos[0], n))
+                        .toString()
+                } catch (_: CharacterCodingException) {
+                    throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR invalid UTF-8")
+                }
+                pos[0] += n
+                AdmrValue.StringVal(s)
+            }
+            6 -> {
+                if (pos[0] + 4 > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated bytes len")
+                val n = getLe32(data, pos[0])
+                pos[0] += 4
+                if (n < 0 || pos[0] + n > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated bytes")
+                val out = data.copyOfRange(pos[0], pos[0] + n)
+                pos[0] += n
+                AdmrValue.BytesVal(out)
+            }
+            7 -> {
+                if (pos[0] + 4 > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated list len")
+                val cnt = getLe32(data, pos[0])
+                pos[0] += 4
+                if (cnt < 0 || cnt > MAX_LIST_ITEMS || cnt > end - pos[0]) {
+                    throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR invalid list count")
+                }
+                val items = ArrayList<AdmrValue>(cnt)
+                repeat(cnt) {
+                    items.add(decodeValue(data, pos, end, depth + 1))
+                }
+                AdmrValue.ListVal(items)
+            }
+            else -> throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR unknown tag $tag")
+        }
+    }
+
+    private fun getLe32(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or
+            ((b[off + 1].toInt() and 0xFF) shl 8) or
+            ((b[off + 2].toInt() and 0xFF) shl 16) or
+            ((b[off + 3].toInt() and 0xFF) shl 24)
+
+    private fun getLe64(b: ByteArray, off: Int): Long {
+        val lo = getLe32(b, off).toLong() and 0xFFFFFFFFL
+        val hi = getLe32(b, off + 4).toLong() and 0xFFFFFFFFL
+        return lo or (hi shl 32)
     }
 }
 
@@ -244,6 +603,36 @@ internal object AlienDBNative {
         reqBytes: ByteArray,
         outStatus: IntArray
     ): ByteArray?
+
+    @JvmStatic
+    external fun nativeDbWriteRaw(
+        dbHandle: Long,
+        reqBytes: ByteArray,
+        explicitFlush: Boolean,
+        outStatus: IntArray
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeDbFlush(
+        dbHandle: Long,
+        outFlushedLsn: LongArray
+    ): Int
+
+    @JvmStatic
+    external fun nativeDbMaintainCheckpoint(
+        dbHandle: Long,
+        outStatus: IntArray
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeDbSyncStepDurable(
+        dbHandle: Long,
+        reqBytes: ByteArray,
+        outStatus: IntArray
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeRandomBytes(length: Int): ByteArray?
 
     @JvmStatic
     external fun nativeSetDurabilityLostCallback(dbHandle: Long, enabled: Boolean): Int
@@ -295,12 +684,16 @@ class AlienDB private constructor(
         val channel: Channel<AlienDBLiveHint>
     )
 
+    @Volatile
+    private var dbThread: Thread? = null
     private val dbExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "AlienDB-Mobile").apply { isDaemon = true }
+        Thread(runnable, "AlienDB-Mobile").apply {
+            isDaemon = true
+            dbThread = this
+        }
     }
     private val dbDispatcher: ExecutorCoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
 
-    @Volatile
     private val lifecycleState = AtomicInteger(STATE_OPEN)
     private var shellHandle: Long = 0L
     private var dbHandle: Long = 0L
@@ -587,13 +980,28 @@ class AlienDB private constructor(
             )
         }
 
-    /** Execute one framed ADMQ request on the open database handle and return the ADMR response. */
+    /**
+     * Execute one framed ADMQ request on the open database handle and return the ADMR response.
+     * Rejects raw storage-pump / storage-report opcodes (16, 48..51, 64..69).
+     */
     suspend fun execRaw(request: ByteArray): ByteArray = runOnDbThread {
         if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
         }
         if (request.isEmpty() || request.size > MAX_REQUEST_BYTES) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "request exceeds 16 MiB ADMQ limit")
+        }
+        if (request.size >= 16) {
+            val op = (request[12].toInt() and 0xFF) or
+                ((request[13].toInt() and 0xFF) shl 8) or
+                ((request[14].toInt() and 0xFF) shl 16) or
+                ((request[15].toInt() and 0xFF) shl 24)
+            if (op == 16 || (op in 48..51) || (op in 64..69)) {
+                throw AlienDBException(
+                    AlienDBStatus.BAD_ARG,
+                    "raw storage-pump/storage-report opcode $op disallowed in execRaw"
+                )
+            }
         }
         val outStatus = IntArray(1)
         val resp = AlienDBNative.nativeDbExecRaw(dbHandle, request, outStatus)
@@ -612,6 +1020,426 @@ class AlienDB private constructor(
             throw AlienDBException(st, msg)
         }
         resp
+    }
+
+    private fun checkPumpRespLocked(resp: ByteArray?, status: Int): ByteArray {
+        val lossRange = LongArray(2)
+        val polled = AlienDBNative.nativePollDurabilityLoss(dbHandle, lossRange)
+        if (polled > 0) {
+            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[0], lossRange[1]))
+        }
+        if (resp == null || status != AlienDBStatus.OK.code) {
+            val st = AlienDBStatus.fromCode(status)
+            val msg = if (st == AlienDBStatus.DURABILITY_LOST && polled > 0) {
+                "AlienDB durability lost for LSN range ${lossRange[0]}..${lossRange[1]}"
+            } else {
+                "AlienDB error: ${st.name} (${st.code})"
+            }
+            throw AlienDBException(st, msg)
+        }
+        return resp
+    }
+
+    private fun sampleFreeBytesLocked(): Long {
+        if (shellHandle == 0L) return 0L
+        val out = LongArray(1)
+        val rc = AlienDBNative.nativeFreeSpaceBytes(shellHandle, out)
+        if (rc != AlienDBStatus.OK.code) return 0L
+        return minOf(out[0], MAX_SIGNED_61)
+    }
+
+    /** Allocate a non-zero 60-bit random primary key via OP-NEW-ID. */
+    suspend fun newId(): Long {
+        val rnd = AlienDBNative.nativeRandomBytes(8)
+            ?: throw AlienDBException(AlienDBStatus.IO, "failed to generate random bytes")
+        val req = AdmqValue.encodeRequest(AlienDBOp.NEW_ID, AdmqValue.ListVal(listOf(AdmqValue.BytesVal(rnd))))
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid newId response")
+        return items.firstOrNull()?.asInt()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid newId pk")
+    }
+
+    /** Execute one durable write batch via nativeDbWriteRaw (append + OP-PERSISTED + optional flush + OP-FLUSHED). */
+    suspend fun write(
+        ops: List<AlienDBWriteOp>,
+        physicalTimeMs: Long = 0L,
+        flush: Boolean = false
+    ): AlienDBWriteResult = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        if (ops.isEmpty()) throw AlienDBException(AlienDBStatus.BAD_ARG, "write ops cannot be empty")
+        val freeBytes = sampleFreeBytesLocked()
+        val opsVal = AdmqValue.ListVal(ops.map { it.toAdmq() })
+        val reqBody = if (physicalTimeMs > 0L) {
+            AdmqValue.ListVal(listOf(opsVal, AdmqValue.IntVal(freeBytes), AdmqValue.IntVal(physicalTimeMs)))
+        } else {
+            AdmqValue.ListVal(listOf(opsVal, AdmqValue.IntVal(freeBytes)))
+        }
+        val req = AdmqValue.encodeRequest(AlienDBOp.WRITE, reqBody)
+        val outStatus = IntArray(1)
+        val resp = checkPumpRespLocked(AlienDBNative.nativeDbWriteRaw(dbHandle, req, flush, outStatus), outStatus[0])
+        val body = AdmrCodec.decodeOkBody(resp)
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid write response")
+        if (items.size != 3) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid write response arity")
+        AlienDBWriteResult(
+            publishedLsn = items[0].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid publishedLsn"),
+            durableFrontier = items[1].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid durableFrontier"),
+            dirtySubscriptionIds = AdmrCodec.decodeLongList(items[2])
+        )
+    }
+
+    /** Flush any pending appended frames in the active log (zero syscalls in none mode). */
+    suspend fun flush(): Long = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        val outLsn = LongArray(1)
+        val rc = AlienDBNative.nativeDbFlush(dbHandle, outLsn)
+        val lossRange = LongArray(2)
+        val polled = AlienDBNative.nativePollDurabilityLoss(dbHandle, lossRange)
+        if (polled > 0) {
+            deliverDurabilityLoss(AlienDBDurabilityLossEvent(lossRange[0], lossRange[1]))
+        }
+        if (rc != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(rc))
+        }
+        outLsn[0]
+    }
+
+    /** Point-read a single row by (tableId, pk) via OP-GET. */
+    suspend fun get(tableId: Long, pk: Long): AlienDBRow? {
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.GET,
+            AdmqValue.ListVal(listOf(AdmqValue.IntVal(tableId), AdmqValue.IntVal(pk)))
+        )
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid get response")
+        if (items.size != 2) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid get arity")
+        val found = items[0].asBool() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid get found flag")
+        if (!found || items[1] is AdmrValue.Null) return null
+        return AdmrCodec.decodeRow(items[1])
+    }
+
+    /** Execute an AQL query spec list via OP-QUERY. */
+    suspend fun query(spec: List<AdmqValue>): AlienDBQueryResult {
+        val req = AdmqValue.encodeRequest(AlienDBOp.QUERY, AdmqValue.ListVal(spec))
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid query response")
+        if (items.size < 5) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid query arity")
+        val hid = items[0].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid query hid")
+        val lsn = items[1].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid query lsn")
+        if (items.size == 7) {
+            val rowVals = items[2].asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid query rows")
+            return AlienDBQueryResult(
+                handleId = hid,
+                lsn = lsn,
+                rows = rowVals.map { AdmrCodec.decodeRow(it) },
+                hasMore = items[3].asBool() ?: false,
+                nextPk = items[4].asInt() ?: 0L,
+                workCharged = items[5].asInt() ?: 0L,
+                heapCharged = items[6].asInt() ?: 0L,
+                rawBody = items
+            )
+        }
+        return AlienDBQueryResult(
+            handleId = hid,
+            lsn = lsn,
+            rows = emptyList(),
+            hasMore = false,
+            nextPk = 0L,
+            workCharged = items[3].asInt() ?: 0L,
+            heapCharged = items[4].asInt() ?: 0L,
+            rawBody = items
+        )
+    }
+
+    /** Run instant BM25 search via OP-SEARCH (search/full profiles). */
+    suspend fun search(
+        tableId: Long,
+        query: String,
+        k: Long,
+        allPrefix: Boolean = false,
+        unrankedOnly: Boolean = false
+    ): AlienDBSearchResult {
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.SEARCH,
+            AdmqValue.ListVal(
+                listOf(
+                    AdmqValue.IntVal(tableId),
+                    AdmqValue.StringVal(query),
+                    AdmqValue.IntVal(k),
+                    AdmqValue.BoolVal(allPrefix),
+                    AdmqValue.BoolVal(unrankedOnly)
+                )
+            )
+        )
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid search response")
+        if (items.size != 5) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid search arity")
+        val hid = items[0].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid search hid")
+        val lsn = items[1].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid search lsn")
+        val cacheHit = items[3].asBool() ?: false
+        val indexGen = items[4].asInt() ?: 0L
+        if (unrankedOnly) {
+            return AlienDBSearchResult(hid, lsn, emptyList(), AdmrCodec.decodeLongList(items[2]), cacheHit, indexGen)
+        }
+        val hitVals = items[2].asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid search hits")
+        val hits = hitVals.map { hv ->
+            val p = hv.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid hit")
+            if (p.size != 2) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid hit arity")
+            AlienDBSearchHit(
+                pk = p[0].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid hit pk"),
+                score = p[1].asDouble() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid hit score")
+            )
+        }
+        return AlienDBSearchResult(hid, lsn, hits, emptyList(), cacheHit, indexGen)
+    }
+
+    /** Run vector or hybrid RRF search via OP-VECTOR-SEARCH (full profile). */
+    suspend fun vectorSearch(
+        structId: Long,
+        vector: List<Double>,
+        k: Long,
+        efSearch: Long = 64L,
+        exact: Boolean = false,
+        allowedPks: List<Long>? = null,
+        bm25Pks: List<Long>? = null,
+        rrfK: Double = 60.0
+    ): List<AlienDBVectorHit> {
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.VECTOR_SEARCH,
+            AdmqValue.ListVal(
+                listOf(
+                    AdmqValue.IntVal(structId),
+                    AdmqValue.ListVal(vector.map { AdmqValue.DoubleVal(it) }),
+                    AdmqValue.IntVal(k),
+                    AdmqValue.IntVal(efSearch),
+                    AdmqValue.BoolVal(exact),
+                    allowedPks?.let { AdmqValue.ListVal(it.map { pk -> AdmqValue.IntVal(pk) }) } ?: AdmqValue.Null,
+                    bm25Pks?.let { AdmqValue.ListVal(it.map { pk -> AdmqValue.IntVal(pk) }) } ?: AdmqValue.Null,
+                    AdmqValue.DoubleVal(rrfK)
+                )
+            )
+        )
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val outer = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vectorSearch response")
+        val hitVals = outer.firstOrNull()?.asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vectorSearch hits")
+        return hitVals.map { hv ->
+            val p = hv.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vec hit")
+            if (p.size != 2) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vec hit arity")
+            AlienDBVectorHit(
+                pk = p[0].asInt() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vec hit pk"),
+                score = p[1].asDouble() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vec hit score")
+            )
+        }
+    }
+
+    /** Run a complete durable checkpoint via nativeDbMaintainCheckpoint. */
+    suspend fun maintainCheckpoint(): AlienDBCheckpointResult = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        val outStatus = IntArray(1)
+        val resp = checkPumpRespLocked(AlienDBNative.nativeDbMaintainCheckpoint(dbHandle, outStatus), outStatus[0])
+        val body = AdmrCodec.decodeOkBody(resp)
+        val outer = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid checkpoint response")
+        val obs = outer.firstOrNull()?.let { AdmrCodec.decodeStringList(it) } ?: emptyList()
+        AlienDBCheckpointResult(obs)
+    }
+
+    /** Query engine and handle counters via OP-STATS. */
+    suspend fun stats(): AlienDBStats {
+        val req = AdmqValue.encodeRequest(AlienDBOp.STATS, AdmqValue.Null)
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid stats response")
+        if (items.size == 2 && items[0] is AdmrValue.ListVal && items[1] is AdmrValue.ListVal) {
+            val s1 = items[0].asList()!!
+            val s2 = items[1].asList()!!
+            if (s1.size == 8 && s2.size == 6) {
+                return AlienDBStats(
+                    phase = s1[0].asInt() ?: 0L,
+                    profile = s1[1].asInt() ?: 0L,
+                    durMode = s1[2].asInt() ?: 0L,
+                    durClass = s1[3].asInt() ?: 0L,
+                    readOnly = s1[4].asBool() ?: false,
+                    poisoned = s1[5].asBool() ?: false,
+                    publishedLsn = s1[6].asInt() ?: 0L,
+                    durableFrontier = s1[7].asInt() ?: 0L,
+                    cutLsn = s2[0].asInt() ?: 0L,
+                    nextLsn = s2[1].asInt() ?: 0L,
+                    manifestGen = s2[2].asInt() ?: 0L,
+                    activeLogSeq = s2[3].asInt() ?: 0L,
+                    liveBytes = s2[4].asInt() ?: 0L,
+                    dirtySubscriptions = s2[5].asInt() ?: 0L
+                )
+            }
+        }
+        return AlienDBStats(
+            phase = items.getOrNull(0)?.asInt() ?: 0L,
+            profile = items.getOrNull(1)?.asInt() ?: 0L,
+            durMode = items.getOrNull(2)?.asInt() ?: 0L,
+            durClass = items.getOrNull(3)?.asInt() ?: 0L,
+            readOnly = items.getOrNull(4)?.asBool() ?: false,
+            poisoned = items.getOrNull(5)?.asBool() ?: false,
+            publishedLsn = 0L,
+            durableFrontier = 0L,
+            cutLsn = 0L,
+            nextLsn = 0L,
+            manifestGen = 0L,
+            activeLogSeq = 0L,
+            liveBytes = 0L,
+            dirtySubscriptions = 0L
+        )
+    }
+
+    /** Poll dirty live subscriptions and handle status flags via OP-POLL. */
+    suspend fun poll(): AlienDBPollResult {
+        val req = AdmqValue.encodeRequest(AlienDBOp.POLL, AdmqValue.Null)
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid poll response")
+        if (items.size != 4) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid poll arity")
+        return AlienDBPollResult(
+            dirtyIds = AdmrCodec.decodeLongList(items[0]),
+            poisoned = items[1].asBool() ?: false,
+            readOnly = items[2].asBool() ?: false,
+            rebuildFencePending = items[3].asBool() ?: false
+        )
+    }
+
+    /** Create and durably bind a new CRDT sync group via OP-SYNC-CREATE-GROUP. */
+    suspend fun syncCreateGroup(groupId: Long, freeBytes: Long? = null): AlienDBSyncBindResult = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        val fb = freeBytes ?: sampleFreeBytesLocked()
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.SYNC_CREATE_GROUP,
+            AdmqValue.ListVal(listOf(AdmqValue.IntVal(groupId), AdmqValue.IntVal(fb)))
+        )
+        val outStatus = IntArray(1)
+        val resp = checkPumpRespLocked(AlienDBNative.nativeDbSyncStepDurable(dbHandle, req, outStatus), outStatus[0])
+        val items = AdmrCodec.decodeOkBody(resp).asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncCreateGroup response")
+        if (items.size != 4) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncCreateGroup arity")
+        AlienDBSyncBindResult(
+            groupId = items[0].asInt() ?: 0L,
+            lsn = items[1].asInt() ?: 0L,
+            flushBeforePublish = items[3].asBool() ?: false
+        )
+    }
+
+    /** Join and durably bind an existing CRDT sync group via OP-SYNC-JOIN. */
+    suspend fun syncJoin(groupId: Long, freeBytes: Long? = null): AlienDBSyncBindResult = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        val fb = freeBytes ?: sampleFreeBytesLocked()
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.SYNC_JOIN,
+            AdmqValue.ListVal(listOf(AdmqValue.IntVal(groupId), AdmqValue.IntVal(fb)))
+        )
+        val outStatus = IntArray(1)
+        val resp = checkPumpRespLocked(AlienDBNative.nativeDbSyncStepDurable(dbHandle, req, outStatus), outStatus[0])
+        val items = AdmrCodec.decodeOkBody(resp).asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncJoin response")
+        if (items.size != 4) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncJoin arity")
+        AlienDBSyncBindResult(
+            groupId = items[0].asInt() ?: 0L,
+            lsn = items[1].asInt() ?: 0L,
+            flushBeforePublish = items[3].asBool() ?: false
+        )
+    }
+
+    /** Start or resume a CRDT requester sync pass via OP-SYNC-PASS. */
+    suspend fun syncPass(
+        peerId: String,
+        passId: Long,
+        budgetRoundTrips: Long = 16L
+    ): AlienDBSyncPassStep = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.SYNC_PASS,
+            AdmqValue.ListVal(
+                listOf(AdmqValue.StringVal(peerId), AdmqValue.IntVal(passId), AdmqValue.IntVal(budgetRoundTrips))
+            )
+        )
+        val outStatus = IntArray(1)
+        val resp = checkPumpRespLocked(AlienDBNative.nativeDbSyncStepDurable(dbHandle, req, outStatus), outStatus[0])
+        val items = AdmrCodec.decodeOkBody(resp).asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncPass response")
+        if (items.size != 6) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncPass arity")
+        AlienDBSyncPassStep(
+            kind = items[0].asInt() ?: 0L,
+            wire = items[1].asBytes(),
+            clockSkew = items[2].asBool() ?: false,
+            stageLsn = items[3].asInt() ?: 0L
+        )
+    }
+
+    /** Execute one durable CRDT sync step via OP-SYNC-STEP (role 0=responder, 1=requester). */
+    suspend fun syncStep(
+        role: Long,
+        peerId: String,
+        wire: ByteArray,
+        physicalTimeMs: Long,
+        maxRespRows: Long = 256L,
+        freeBytes: Long? = null
+    ): List<AdmrValue> = runOnDbThread {
+        if (dbHandle == 0L) throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+        val fb = freeBytes ?: sampleFreeBytesLocked()
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.SYNC_STEP,
+            AdmqValue.ListVal(
+                listOf(
+                    AdmqValue.IntVal(role),
+                    AdmqValue.StringVal(peerId),
+                    AdmqValue.BytesVal(wire),
+                    AdmqValue.IntVal(physicalTimeMs),
+                    AdmqValue.IntVal(maxRespRows),
+                    AdmqValue.IntVal(fb)
+                )
+            )
+        )
+        val outStatus = IntArray(1)
+        val resp = checkPumpRespLocked(AlienDBNative.nativeDbSyncStepDurable(dbHandle, req, outStatus), outStatus[0])
+        val items = AdmrCodec.decodeOkBody(resp).asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncStep response")
+        if (items.size != 6) throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncStep arity")
+        items
+    }
+
+    /** Execute responder-role CRDT sync step (role=0) with durable merge persistence. */
+    suspend fun syncStepRespond(
+        peerId: String,
+        wire: ByteArray,
+        physicalTimeMs: Long,
+        maxRespRows: Long = 256L,
+        freeBytes: Long? = null
+    ): AlienDBSyncRespondResult {
+        val items = syncStep(0L, peerId, wire, physicalTimeMs, maxRespRows, freeBytes)
+        return AlienDBSyncRespondResult(
+            responseWire = items[0].asBytes(),
+            changed = items[1].asBool() ?: false,
+            clockSkew = items[2].asBool() ?: false,
+            stageLsn = items[3].asInt() ?: 0L
+        )
+    }
+
+    /** Execute requester-role CRDT sync step (role=1) with durable merge persistence. */
+    suspend fun syncStepRequest(
+        peerId: String,
+        wire: ByteArray,
+        physicalTimeMs: Long,
+        maxRespRows: Long = 256L,
+        freeBytes: Long? = null
+    ): AlienDBSyncPassStep {
+        val items = syncStep(1L, peerId, wire, physicalTimeMs, maxRespRows, freeBytes)
+        return AlienDBSyncPassStep(
+            kind = items[0].asInt() ?: 0L,
+            wire = items[1].asBytes(),
+            clockSkew = items[2].asBool() ?: false,
+            stageLsn = items[3].asInt() ?: 0L
+        )
+    }
+
+    /** Abort an in-progress CRDT sync pass with peerId via OP-SYNC-ABORT; returns remaining active passes. */
+    suspend fun syncAbort(peerId: String): Long {
+        val req = AdmqValue.encodeRequest(AlienDBOp.SYNC_ABORT, AdmqValue.ListVal(listOf(AdmqValue.StringVal(peerId))))
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid syncAbort response")
+        return items.firstOrNull()?.asInt() ?: 0L
     }
 
     /** Run the clean close fence on the open database handle and terminate all observation Flows. */
@@ -801,19 +1629,24 @@ class AlienDB private constructor(
             return
         }
         var firstErr: Throwable? = null
-        try {
-            dbExecutor.submit {
-                firstErr = closeDbHandleLocked()
-                if (shellHandle != 0L) {
-                    val s = shellHandle
-                    val rc = AlienDBNative.nativeShellDestroy(s)
-                    if (rc == AlienDBStatus.OK.code) {
-                        shellHandle = 0L
-                    } else if (firstErr == null) {
-                        firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
-                    }
+        val teardown = {
+            firstErr = closeDbHandleLocked()
+            if (shellHandle != 0L) {
+                val s = shellHandle
+                val rc = AlienDBNative.nativeShellDestroy(s)
+                if (rc == AlienDBStatus.OK.code) {
+                    shellHandle = 0L
+                } else if (firstErr == null) {
+                    firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
                 }
-            }.get()
+            }
+        }
+        try {
+            if (Thread.currentThread() === dbThread) {
+                teardown()
+            } else {
+                dbExecutor.submit(teardown).get()
+            }
         } catch (_: RejectedExecutionException) {
             // Already shut down concurrently.
         } finally {
