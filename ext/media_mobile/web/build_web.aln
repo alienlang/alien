@@ -1,0 +1,37 @@
+#!/usr/bin/env alien-run
+;;; ext/media_mobile/web/build_web.aln -- Builds zero-import Wasm32 SDK modules (decode + full).
+;;; Usage: ./ext/media_mobile/web/build_web.aln [OUT_DIR] [ALIEN_BIN]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Builds one Wasm32 SDK module with stripped flags (1 MiB shadow stack for VP8 decode) and reports raw + gzip -9n bytes.
+(def- build-one ((alien-bin str) (src str) (out-path str)) -> i64 (!exec !io)
+  (let ((r (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--target" "wasm32-web" "--lib"
+                              "--strict-types" "--strict-c-abi"
+                              "--wasm-min-pages" "16" "--wasm-max-pages" "4096"
+                              "--wasm-strip"
+                              "--file" src "--out-obj" out-path) "")))
+    (if (not (= (at r 0) 0))
+      (progn
+        (print (cat "build_web: failed to build " out-path))
+        (print (at r 2))
+        1)
+      (let* ((raw-r (sh/exec-cmd (list "sh" "-c" (cat "wc -c < \"" out-path "\"")) ""))
+             (gz-r (sh/exec-cmd (list "sh" "-c" (cat "gzip -9nc \"" out-path "\" | wc -c")) ""))
+             (raw-b (s/trim (at raw-r 1)))
+             (gz-b (s/trim (at gz-r 1))))
+        (print (cat "Built " out-path " (raw=" raw-b " B, gzip9=" gz-b " B)"))
+        0))))
+
+;; Entrypoint: compiles alien_media_decode.wasm and alien_media_full.wasm into OUT_DIR.
+(def xa-cli-main () -> i64 (!exec !fs !io)
+  (let* ((args (cdr (sys-argv)))
+         (out-dir (if (pairp args) (car args) "ext/media_mobile/web/dist"))
+         (rest (if (pairp args) (cdr args) nil))
+         (alien-bin (if (pairp rest) (car rest) "build/alien")))
+    (sh/mkdir-p out-dir)
+    (let ((r1 (build-one alien-bin "lib/media_ffi_decode_wasm.aln" (cat out-dir "/alien_media_decode.wasm"))))
+      (if (not (fx= r1 0))
+        r1
+        (build-one alien-bin "lib/media_ffi_full_wasm.aln" (cat out-dir "/alien_media_full.wasm"))))))
