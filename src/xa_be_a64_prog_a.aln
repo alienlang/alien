@@ -704,9 +704,7 @@
       (list 'adr-lbl 17 "a64_opt_profjson") (list 'str-x 16 17 0)
       (list 'lbl ".La_env_noprof")
       (list 'adr-lbl 0 "a64_str_t_raw") (list 'movz 1 1 0) (list 'bl "rt_intern_buf")
-      (list 'adr-lbl 16 "rt_val_t") (list 'str-x 0 16 0)
-      (list 'bl "xa_init_program")
-      (list 'bl "rt_freeze_const_globals"))
+      (list 'adr-lbl 16 "rt_val_t") (list 'str-x 0 16 0))
     (xa-append-fast
       (if dd-p
         (list
@@ -730,6 +728,8 @@
           (list 'lbl ".La_cli_dd_done"))
         nil)
       (list
+        (list 'bl "xa_init_program")
+        (list 'bl "rt_freeze_const_globals")
         (list 'adr-lbl 16 "rt_opt_sbworker") (list 'ldr-x 16 16 0)
         (list 'cmp-i 16 0) (list 'bcond "eq" ".La_cli_sbw_done")
         (list 'bl "rt_sandbox_worker_main") (list 'b ".La_cli_exit0")
