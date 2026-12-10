@@ -140,10 +140,15 @@
 (def xa-obj-rt-roots-for (cmod lib-p has-ffi-p bclo-flbls)
   (xa-append-fast (xa-obj-init-rt-roots cmod) (xa-obj-rt-extra-roots lib-p has-ffi-p bclo-flbls)))
 
+;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
+;; and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
+(def- xa-obj-rt-roots-for-opts-qs (cmod lib-p has-ffi-p exact-ffi-p f64-p qs-p ir-refs bclo-flbls)
+  (xa-append-fast (xa-obj-init-rt-roots-qs cmod f64-p qs-p)
+    (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))
+
 ;; Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 (def- xa-obj-rt-roots-for-opts (cmod lib-p has-ffi-p exact-ffi-p f64-p ir-refs bclo-flbls)
-  (xa-append-fast (xa-obj-init-rt-roots-for cmod f64-p)
-    (xa-append-fast ir-refs (xa-obj-rt-extra-roots-opts lib-p has-ffi-p exact-ffi-p bclo-flbls))))
+  (xa-obj-rt-roots-for-opts-qs cmod lib-p has-ffi-p exact-ffi-p f64-p nil ir-refs bclo-flbls))
 
 ;; Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
 ;; imports (PAL call-ext targets) plus the user's extern-c C symbols.
@@ -225,6 +230,33 @@
     (let ((f (car forms)))
       (xa-obj-a64-label-set (cdr forms)
         (if (and (pairp f) (eq (car f) 'lbl)) (put m (nth 1 f) t) m)))))
+;; Drop `"rt_b_cons"` from a quote root list: static-quote DAGs unpack cons cells in `.bss` via `xa_qs_fix` instead.
+(def- xa-obj-drop-cons-root (rs acc)
+  (cond
+    ((null rs) (reverse acc))
+    ((equal (car rs) "rt_b_cons") (xa-obj-drop-cons-root (cdr rs) acc))
+    (t (xa-obj-drop-cons-root (cdr rs) (cons (car rs) acc)))))
+
+;; Partition `(qid . datum)` quotes into `(eager . static)` for lazy static-quote DAG root scanning.
+(def- xa-obj-split-qs-quos (quos eager static)
+  (if (null quos)
+    (cons eager static)
+    (let ((ent (car quos)))
+      (if (xa-qs-static-p (cdr ent))
+        (xa-obj-split-qs-quos (cdr quos) eager (cons ent static))
+        (xa-obj-split-qs-quos (cdr quos) (cons ent eager) static)))))
+
+;; Runtime roots `xa_init_program` needs beyond the user module when `qs-p` offloads static pair quotes to the `.bss`
+;; DAG: eager quotes keep all roots while static quotes keep only atom initializers (f64, BigInt, symbol).
+(def- xa-obj-init-rt-roots-qs (cmod f64-p qs-p)
+  (if (not qs-p)
+    (xa-obj-init-rt-roots-for cmod f64-p)
+    (let* ((r0 (if (null (xa-cmod-xcmbigord cmod)) nil (list "rt_cstr_to_num")))
+           (sp (xa-obj-split-qs-quos (xa-cmod-xcmquos cmod) nil nil))
+           (r1 (xa-air-rt-scan-quos-roots (car sp) f64-p r0))
+           (sr (xa-obj-drop-cons-root (xa-air-rt-scan-quos-roots (cdr sp) f64-p nil) nil)))
+      (xa-append-fast sr r1))))
+
 ;; Runtime roots `xa_init_program` needs beyond the user module: `rt_cstr_to_num` for BigInt literals plus only the
 ;; exact initializer helpers required by quoted constants (`xa-air-rt-scan-quos-roots`).
 (def xa-obj-init-rt-roots-for (cmod f64-p)
@@ -1076,7 +1108,8 @@
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil
                     (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
-         (extra-roots (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p t ir-refs bclo-flbls))
+         (qs-p (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc) (not (xa-cmod-sandbox-p cmod2))))
+         (extra-roots (xa-obj-rt-roots-for-opts-qs cmod2 lib-p has-ffi exact-p t qs-p ir-refs bclo-flbls))
          (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))
