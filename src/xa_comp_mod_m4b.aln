@@ -3,21 +3,20 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;;; ============================================================================
-;;; Lazily fixed static quote images (M4b x86-64 par-fused builds)
+;;; Lazily unpacked global-DAG static quote images (M4b x86-64 par-fused builds)
 ;;; ============================================================================
-;;; A quoted datum of at least `xa-qs-min-cells` cons cells whose atoms are nil, fixnums, bignums, f64s, strings or
-;;; symbols is not built by `xa_init_program`: it ships as a heap-format image in the user data (24-byte pair cells;
-;;; a cell pointer is `index * 24 + 1`, an atom that needs a runtime value is `(source << 3) | 2` for a slot load or
-;;; `| 4` for a static string address). Every compiled instruction that touches its `xq_*` slot first calls
-;;; `xa_qs_chk`, which on first use relocates the image, patches the atoms from the frozen symbol, bignum, f64 and
-;;; string sources, stores the tagged root in the slot and publishes the descriptor flag under a per-quote spin lock.
-;;; The fix allocates nothing and preserves flags/registers; images live outside the heap with fixed identity.
+;;; Every quoted datum of at least `xa-qs-min-cells` cons cells whose atoms are nil, fixnums, bignums, f64s, strings
+;;; or symbols is excluded from `xa_init_program` and structurally hash-consed into one global immutable DAG. Each
+;;; unique cell is stored compactly as 8 bytes (two 32-bit encoded fields) in `.data` (`xqp_all`), while the 24-byte
+;;; heap-format cells (`xa_qs_cells`) live in `.bss` (zero file bytes). Each compiled instruction touching a static
+;;; `xq_*` slot calls `xa_qs_chk`, which on first use unpacks `xqp_all` into `xa_qs_cells`, populates every `xq_*`
+;;; root slot under a global spin lock, and sets the done flag while preserving all registers and flags.
 
 ;; Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
 (def xa-qs-min-cells () 128)
 
-;; Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
-(def xa-qs-prefault-p (imgs n) (if (null imgs) (fx>= n 65536) (xa-qs-prefault-p (cdr imgs) (fx+ n (nth 2 (car imgs))))))
+;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
+(def xa-qs-prefault-p (ncells) (fx>= ncells 65536))
 
 ;; True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal.
 (def xa-qs-marker-p (hd)
@@ -42,90 +41,94 @@
         ((or (numberp x) (f64p x) (stringp x) (symbolp x)) (xa-qs-cells-loop rem n))
         (t -1)))))
 
-;; True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+;; True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
 ;; `xa-qs-min-cells` cells.
 (def xa-qs-static-p (qv)
   (and (pairp qv) (fx>= (xa-qs-cells-loop (list qv) 0) (xa-qs-min-cells))))
 
-;; `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
-;; (its entries in front of the pre-compile list `old`).
+;; Static quote slot labels added to the quote list `qs` in front of the pre-compile list `old`.
 (def xa-qs-new-lbls (qs old mod acc)
   (if (or (null qs) (eq qs old))
     acc
     (let ((ent (car qs)))
       (xa-qs-new-lbls (cdr qs) old mod
         (if (xa-qs-static-p (cdr ent))
-          (cons (cons (xa-obj-sym "xq_" (car ent) mod) (xa-obj-sym "xqd_" (car ent) mod)) acc)
+          (cons (xa-obj-sym "xq_" (car ent) mod) acc)
           acc)))))
 
-;; Descriptor label paired with static quote slot label `s` in `lbls`, else nil.
-(def xa-qs-lbl-desc (s lbls)
+;; True when slot label `s` appears in `lbls`.
+(def xa-qs-lbl-in-p (s lbls)
   (cond
     ((null lbls) nil)
-    ((equal s (car (car lbls))) (cdr (car lbls)))
-    (t (xa-qs-lbl-desc s (cdr lbls)))))
+    ((equal s (car lbls)) t)
+    (t (xa-qs-lbl-in-p s (cdr lbls)))))
 
-;; Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil.
-(def xa-qs-ins-desc (ops lbls)
+;; True when an instruction's operand list `ops` references any static quote slot in `lbls`.
+(def xa-qs-ins-has-p (ops lbls)
   (cond
     ((not (pairp ops)) nil)
-    ((stringp (car ops))
-     (let ((d (xa-qs-lbl-desc (car ops) lbls)))
-       (if (null d) (xa-qs-ins-desc (cdr ops) lbls) d)))
-    (t (xa-qs-ins-desc (cdr ops) lbls))))
+    ((and (stringp (car ops)) (xa-qs-lbl-in-p (car ops) lbls)) t)
+    (t (xa-qs-ins-has-p (cdr ops) lbls))))
 
-;; Rewrite one function's final IR so every instruction touching a static quote slot first runs
-;; `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+;; Rewrite one function's final IR so every instruction touching a static quote slot first runs `call xa_qs_chk`,
+;; which leaves the flags and all registers intact.
 (def xa-qs-rewrite-ir (ir lbls acc)
   (if (null ir)
     (reverse acc)
     (let* ((ins (car ir))
-           (d (if (pairp ins) (xa-qs-ins-desc (cdr ins) lbls) nil)))
+           (hit (and (pairp ins) (xa-qs-ins-has-p (cdr ins) lbls))))
       (xa-qs-rewrite-ir (cdr ir) lbls
-        (cons ins
-          (if (null d)
-            acc
-            (cons (list 19 7) (cons (list 9 "xa_qs_chk") (cons (list 15 7 d) (cons (list 18 7) acc))))))))))
+        (cons ins (if hit (cons (list 9 "xa_qs_chk") acc) acc))))))
 
-;; Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
-;; `st` is #(mod src-map src-rev nsrc header-word).
-(def xa-qs-src-word (lbl tag nidx back st)
+;; Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
+;; `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
+(def xa-qs-src-word (lbl tag st)
   (let ((hit (xa-sb-get-val lbl (at st 1))))
     (if (null hit)
-      (let ((idx (at st 3)))
-        (vec (fxor (fxshl idx 3) tag) nidx back
-          (vec (at st 0) (xa-sb-put lbl idx (at st 1)) (cons lbl (at st 2)) (fx+ idx 1) (at st 4))))
-      (vec (fxor (fxshl hit 3) tag) nidx back st))))
+      (let* ((idx (at st 3))
+             (st1 (put (put (put st 1 (xa-sb-put lbl idx (at st 1))) 2 (cons lbl (at st 2))) 3 (fx+ idx 1))))
+        (cons (fxor (fxshl idx 3) tag) st1))
+      (cons (fxor (fxshl hit 3) tag) st))))
 
-;; Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
-;; and other atoms become source placeholders (interning symbols, strings and bignums exactly like
-;; `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
-(def xa-qs-enc (x nidx back st)
+;; Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+(def- xa-qs-wide-word (x st)
+  (let ((hit (get (at st 4) x)))
+    (if (not (null hit))
+      (xa-qs-src-word hit 2 st)
+      (let* ((wi (at st 6))
+             (lbl (xa-obj-sym "xqw_" wi (at st 0)))
+             (st1 (put (put (put st 4 (put (at st 4) x lbl)) 5 (cons (cons lbl (* x 8)) (at st 5))) 6 (fx+ wi 1))))
+        (xa-qs-src-word lbl 2 st1)))))
+
+;; Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
+(def xa-qs-enc-atom (x st)
   (cond
-    ((null x) (vec 7 nidx back st))
-    ((pairp x) (vec (fx+ (fx* nidx 24) 1) (fx+ nidx 1) (cons x back) st))
+    ((null x) (cons 7 st))
     ((f64p x)
      (let ((pr (xa-cmod-add-quote x (at st 0))))
-       (xa-qs-src-word (xa-obj-sym "xq_" (car pr) (cdr pr)) 2 nidx back (put st 0 (cdr pr)))))
+       (xa-qs-src-word (xa-obj-sym "xq_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))
     ((numberp x)
-     (if (xa-fixnum-fits x)
-       (vec (* x 8) nidx back st)
-       (let ((pr (xa-cmod-intern-big (str x) (at st 0))))
-         (xa-qs-src-word (xa-obj-sym "xbig_" (car pr) (cdr pr)) 2 nidx back (put st 0 (cdr pr))))))
+     (cond
+       ((and (>= x -268435456) (<= x 268435455))
+        (let ((w0 (fx* x 8)))
+          (cons (if (fx< w0 0) (+ w0 4294967296) w0) st)))
+       ((xa-fixnum-fits x) (xa-qs-wide-word x st))
+       (t
+        (let ((pr (xa-cmod-intern-big (str x) (at st 0))))
+          (xa-qs-src-word (xa-obj-sym "xbig_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))
     ((stringp x)
      (if (fx= (len x) 0)
-       (xa-qs-src-word "rt_val_empty_str" 2 nidx back st)
+       (xa-qs-src-word "rt_val_empty_str" 2 st)
        (let ((pr (xa-cmod-intern-str x (at st 0))))
-         (xa-qs-src-word (xa-obj-sym "xstr_" (car pr) (cdr pr)) 4 nidx back (put st 0 (cdr pr))))))
+         (xa-qs-src-word (xa-obj-sym "xstr_" (car pr) (cdr pr)) 4 (put st 0 (cdr pr))))))
     (t
      (let ((low (string-downcase (str x))))
        (if (equal low "t")
-         (xa-qs-src-word "rt_val_t" 2 nidx back st)
+         (xa-qs-src-word "rt_val_t" 2 st)
          (let ((pr (xa-cmod-intern-sym low (at st 0))))
-           (xa-qs-src-word (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 nidx back (put st 0 (cdr pr)))))))))
+           (xa-qs-src-word (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))))
 
-;; Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
-;; split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
+;; Little-endian 8-byte image word for wide fixnum `w` (may exceed fixnum range, split into two 32-bit halves).
 (def xa-qs-word-bytes (w)
   (if (and (>= w -1152921504606846976) (<= w 1152921504606846975))
     (bytes-u64 w)
@@ -133,31 +136,51 @@
            (hi (mod (/ (- w lo) 4294967296) 4294967296)))
       (bytes-concat (list (bytes-u32 lo) (bytes-u32 hi))))))
 
-;; Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
-;; #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
-(def xa-qs-img-loop (front back nidx acc st)
-  (cond
-    ((pairp front)
-     (let* ((p (car front))
-            (rc (xa-qs-enc (car p) nidx back st))
-            (rd (xa-qs-enc (cdr p) (at rc 1) (at rc 2) (at rc 3)))
-            (st2 (at rd 3)))
-       (xa-qs-img-loop (cdr front) (at rd 2) (at rd 1)
-         (cons (xa-qs-word-bytes (at rd 0)) (cons (xa-qs-word-bytes (at rc 0)) (cons (at st2 4) acc)))
-         st2)))
-    ((pairp back) (xa-qs-img-loop (reverse back) nil nidx acc st))
-    (t (vec acc nidx st))))
+;; Append packed 8-byte little-endian `[car-w LE32][cdr-w LE32]` onto reversed chunk list `acc`.
+(def- xa-qs-push-cell (car-w cdr-w acc)
+  (if (fx< cdr-w 268435456)
+    (cons (bytes-u64 (fxor car-w (fxshl cdr-w 32))) acc)
+    (cons (bytes-u32 cdr-w) (cons (bytes-u32 car-w) acc))))
 
-;; Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
-;; #(image-records st) with forward `(qid bytes ncells)` records.
-(def xa-qs-images-loop (sq acc st)
+;; Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+(def- xa-qs-intern-pair (car-w cdr-w st)
+  (let* ((fast-p (and (fx< car-w 1073741824) (fx< cdr-w 1073741824)))
+         (k (if fast-p (fxor (fxshl car-w 30) cdr-w) (+ (* car-w 4294967296) cdr-w)))
+         (slot (if fast-p 7 8))
+         (tbl (at st slot))
+         (hit (get tbl k)))
+    (if (not (null hit))
+      (cons (fxor (fxshl hit 3) 1) st)
+      (let* ((idx (at st 10))
+             (_chk (if (fx>= idx 536870912) (error "xa-qs-intern-pair: DAG cell index overflow") nil))
+             (b1 (xa-qs-push-cell car-w cdr-w (at st 9)))
+             (st1 (put (put (put st slot (put tbl k idx)) 9 b1) 10 (fx+ idx 1))))
+        (cons (fxor (fxshl idx 3) 1) st1)))))
+
+;; Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
+(def- xa-qs-hc-loop (stk w-stk st)
+  (if (null stk)
+    (cons (fxshr (car w-stk) 3) st)
+    (let ((top (car stk))
+          (rem (cdr stk)))
+      (if (fx= (car top) 0)
+        (let ((x (cdr top)))
+          (if (pairp x)
+            (xa-qs-hc-loop (cons (cons 0 (car x)) (cons (cons 0 (cdr x)) (cons (cons 1 nil) rem))) w-stk st)
+            (let ((r (xa-qs-enc-atom x st)))
+              (xa-qs-hc-loop rem (cons (car r) w-stk) (cdr r)))))
+        (let* ((cdr-w (car w-stk))
+               (car-w (car (cdr w-stk)))
+               (r (xa-qs-intern-pair car-w cdr-w st)))
+          (xa-qs-hc-loop rem (cons (car r) (cdr (cdr w-stk))) (cdr r)))))))
+
+;; Hash-cons every static quote of `sq` (`(qid . datum)` entries) into one shared DAG; returns `#(roots-fwd st)`.
+(def xa-qs-images-loop (sq roots-rev st)
   (if (null sq)
-    (vec (reverse acc) st)
+    (vec (reverse roots-rev) st)
     (let* ((ent (car sq))
-           (r (xa-qs-img-loop (list (cdr ent)) nil 1 nil st)))
-      (xa-qs-images-loop (cdr sq)
-        (cons (list (car ent) (bytes-concat (reverse (at r 0))) (at r 1)) acc)
-        (at r 2)))))
+           (r (xa-qs-hc-loop (list (cons 0 (cdr ent))) nil st)))
+      (xa-qs-images-loop (cdr sq) (cons (cons (car ent) (car r)) roots-rev) (cdr r)))))
 
 ;; Static quote entries of the emission-ordered quote list `rquos`, kept in order.
 (def xa-qs-static-quos (rquos acc)
@@ -166,41 +189,31 @@
     ((xa-qs-static-p (cdr (car rquos))) (xa-qs-static-quos (cdr rquos) (cons (car rquos) acc)))
     (t (xa-qs-static-quos (cdr rquos) acc))))
 
-;; True when quote id `qid` belongs to one of the static entries `sq`.
-(def xa-qs-qid-in-p (qid sq)
-  (cond
-    ((null sq) nil)
-    ((equal qid (car (car sq))) t)
-    (t (xa-qs-qid-in-p qid (cdr sq)))))
+;; Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`.
+(def- xa-qs-qid-set (sq m)
+  (if (null sq) m (xa-qs-qid-set (cdr sq) (put m (car (car sq)) t))))
 
-;; The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds.
-(def xa-qs-eager-quos (rquos sq acc)
+;; The emission-ordered quote list `rquos` without the static entries in `sq-m`: the quotes `xa_init_program` builds.
+(def xa-qs-eager-quos (rquos sq-m acc)
   (cond
     ((null rquos) (reverse acc))
-    ((xa-qs-qid-in-p (car (car rquos)) sq) (xa-qs-eager-quos (cdr rquos) sq acc))
-    (t (xa-qs-eager-quos (cdr rquos) sq (cons (car rquos) acc)))))
+    ((has sq-m (car (car rquos))) (xa-qs-eager-quos (cdr rquos) sq-m acc))
+    (t (xa-qs-eager-quos (cdr rquos) sq-m (cons (car rquos) acc)))))
 
-;; Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`.
-(def xa-qs-img-items (imgs mod acc)
-  (if (null imgs)
+;; Prepend wide-fixnum 8-byte data slots onto reversed data accumulator `acc`.
+(def- xa-qs-wide-items (ws acc)
+  (if (null ws)
     acc
-    (let ((im (car imgs)))
-      (xa-qs-img-items (cdr imgs) mod
-        (cons (list 48 (nth 1 im)) (cons (list 0 (xa-obj-sym "xqi_" (car im) mod)) (cons (list 50) acc)))))))
+    (let ((w (car ws)))
+      (xa-qs-wide-items (cdr ws) (cons (list 48 (xa-qs-word-bytes (cdr w))) (cons (list 0 (car w)) acc))))))
 
-;; Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address).
-(def xa-qs-desc-items (imgs mod acc)
-  (if (null imgs)
+;; Prepend `(root-byte-off+1, &xq_<qid>)` pairs for each static quote onto reversed data accumulator `acc`.
+(def- xa-qs-root-items (roots mod acc)
+  (if (null roots)
     acc
-    (let ((qid (car (car imgs))))
-      (xa-qs-desc-items (cdr imgs) mod
-        (->> acc
-          (cons (list 0 (xa-obj-sym "xqd_" qid mod)))
-          (cons (list 46 0))
-          (cons (list 46 0))
-          (cons (list 47 (xa-obj-sym "xqi_" qid mod)))
-          (cons (list 46 (nth 2 (car imgs))))
-          (cons (list 47 (xa-obj-sym "xq_" qid mod))))))))
+    (let ((r (car roots)))
+      (xa-qs-root-items (cdr roots) mod
+        (cons (list 47 (xa-obj-sym "xq_" (car r) mod)) (cons (list 46 (fx+ (fx* (cdr r) 24) 1)) acc))))))
 
 ;; Prepend the source table entries (labels in index order) onto `acc`.
 (def xa-qs-src-items (lbls acc)
@@ -208,35 +221,41 @@
     acc
     (xa-qs-src-items (cdr lbls) (cons (list 47 (car lbls)) acc))))
 
-;; User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
-;; range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
-(def xa-qs-data (imgs srcs mod)
-  (reverse
-    (->> (list (list 0 "xa_qs_lo") (list 50))
-      (xa-qs-img-items imgs mod)
-      (cons (list 50))
-      (xa-qs-desc-items imgs mod)
-      (cons (list 0 "xa_qs_src"))
-      (xa-qs-src-items srcs)
-      (cons (list 0 "xa_qs_hi"))
-      (cons (list 50))
-      (cons (list 0 "xa_qs_pf"))
-      (cons (list 46 0)))))
+;; User-data records for the compact global DAG (`xa_qs_state`, wide fixnums, `xa_qs_src`, `xa_qs_roots`, `xqp_all`)
+;; followed by the 16-aligned `.bss` target buffer `xa_qs_cells` (moved to NOBITS by `xa-rt-bss-split`).
+(def xa-qs-data (roots wide-rev srcs packed-bytes ncells mod)
+  (let ((bss-bytes (fxand (fx+ (fx* ncells 24) 15) -16)))
+    (reverse
+      (->> (list (list 46 bss-bytes) (list 46 (xa-list-len roots)) (list 46 ncells)
+                 (list 46 0) (list 46 0) (list 46 0) (list 0 "xa_qs_state") (list 50))
+        (xa-qs-wide-items (reverse wide-rev))
+        (cons (list 0 "xa_qs_src"))
+        (xa-qs-src-items srcs)
+        (cons (list 0 "xa_qs_roots"))
+        (xa-qs-root-items roots mod)
+        (cons (list 0 "xqp_all"))
+        (cons (list 48 packed-bytes))
+        (cons (list 51))
+        (cons (list 0 "xa_qs_cells"))
+        (cons (list 49 bss-bytes))))))
 
-;; Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
-;; relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
-(def xa-qs-fix-field-ir (off sfx acc)
+;; Append one field unpack of `xa_qs_fix`: load u32 `[rdi+src-off]`, decode tag 1 (DAG cell), 2 (source slot),
+;; 4 (static string), or sign-extended small fixnum / nil (7), and store the 64-bit value at `[rdx+dst-off]`.
+(def xa-qs-fix-field-ir (src-off dst-off sfx acc)
   (let ((la (cat ".Lxa_qs_fa" sfx))
         (lb (cat ".Lxa_qs_fb" sfx))
+        (lc (cat ".Lxa_qs_fc" sfx))
         (le (cat ".Lxa_qs_fe" sfx)))
     (xa-asm acc
-      (mov-rm 0 2 off)
+      (mov-rm32 0 7 src-off)
       (mov-rr 9 0)
       (and-ri 9 7)
       (cmp-ri 9 1)
       (jcc "ne" la)
+      (shr-ri 0 3)
+      (imul-rri 0 0 24)
       (add-rr 0 6)
-      (mov-mr 2 off 0)
+      (add-ri 0 1)
       (jmp le)
       (label la)
       (cmp-ri 9 2)
@@ -244,23 +263,24 @@
       (shr-ri 0 3)
       (mov-rx64 0 8 0)
       (mov-rm 0 0 0)
-      (mov-mr 2 off 0)
       (jmp le)
       (label lb)
       (cmp-ri 9 4)
-      (jcc "ne" le)
+      (jcc "ne" lc)
       (shr-ri 0 3)
       (mov-rx64 0 8 0)
       (add-ri 0 2)
-      (mov-mr 2 off 0)
-      (label le))))
+      (jmp le)
+      (label lc)
+      (shl-ri 0 32)
+      (sar-ri 0 32)
+      (label le)
+      (mov-mr 2 dst-off 0))))
 
-;; Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
-;; descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
-;; already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
-;; the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
-;; thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
-;; then stores the tagged root (image + 1) into the quote slot.
+;; Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` returns immediately when `[xa_qs_state]` is set;
+;; otherwise it takes the spin lock at `[xa_qs_state+8]`, optionally kicks `rt_w2s_qs_pf_kick` on `xa_qs_cells`,
+;; runs `xa_qs_fix` to unpack `xqp_all` into `.bss` `xa_qs_cells` and populate all `xq_*` root slots, publishes the
+;; flag and unlocks while preserving flags and every register.
 (def xa-qs-routines-ir ()
   (let* ((pushfq (bytes-byte 156))
          (popfq (bytes-byte 157))
@@ -268,50 +288,57 @@
                (label "xa_qs_chk")
                (ascii pushfq)
                (push 0)
-               (mov-rm 0 7 0)
+               (mov-rrip 0 "xa_qs_state")
                (test-rr 0 0)
                (jcc "e" ".Lxa_qs_slow")
                (pop 0)
                (ascii popfq)
                (ret)
                (label ".Lxa_qs_slow")
+               (push 3)
                (push 1)
                (push 2)
                (push 6)
+               (push 7)
                (push 8)
                (push 9)
                (push 10)
                (push 11)
-               (mov-rrip 0 "xa_qs_pf")
+               (lea-rip 3 "xa_qs_state")
+               (mov-rm 0 3 16)
                (cmp-ri 0 1)
                (jcc "ne" ".Lxa_qs_retry")
-               (push 7)
                (mov-rgs 0 224)
                (push 0)
-               (lea-rip 7 "xa_qs_pf")
-               (lea-rip 6 "xa_qs_lo")
-               (lea-rip 2 "xa_qs_hi")
+               (mov-rr 3 4)
+               (and-ri 4 -16)
+               (lea-rip 7 "xa_qs_state")
+               (add-ri 7 16)
+               (lea-rip 6 "xa_qs_cells")
+               (mov-rm 2 7 24)
+               (add-rr 2 6)
                (call "rt_w2s_qs_pf_kick")
+               (mov-rr 4 3)
                (pop 0)
                (mov-gsr 224 0)
-               (pop 7)
+               (lea-rip 3 "xa_qs_state")
                (label ".Lxa_qs_retry")
-               (mov-rm 0 7 0)
+               (mov-rm 0 3 0)
                (test-rr 0 0)
                (jcc "ne" ".Lxa_qs_out")
                (mov-ri 0 0)
                (mov-ri 1 1)
-               (lock-cmpxchg-mr 7 8 1)
+               (lock-cmpxchg-mr 3 8 1)
                (jcc "ne" ".Lxa_qs_spin")
-               (mov-rm 0 7 0)
+               (mov-rm 0 3 0)
                (test-rr 0 0)
                (jcc "ne" ".Lxa_qs_unlock")
                (call "xa_qs_fix")
                (mov-ri 0 1)
-               (mov-mr 7 0 0)
+               (mov-mr 3 0 0)
                (label ".Lxa_qs_unlock")
                (mov-ri 0 0)
-               (mov-mr 7 8 0)
+               (mov-mr 3 8 0)
                (jmp ".Lxa_qs_out")
                (label ".Lxa_qs_spin")
                (pause)
@@ -321,59 +348,79 @@
                (pop 10)
                (pop 9)
                (pop 8)
+               (pop 7)
                (pop 6)
                (pop 2)
                (pop 1)
+               (pop 3)
                (pop 0)
                (ascii popfq)
                (ret)
                (label "xa_qs_fix")
-               (mov-rm 6 7 16)
-               (mov-rm 1 7 24)
-               (lea-rm 2 6 8)
+               (lea-rip 6 "xa_qs_cells")
+               (mov-rr 2 6)
+               (lea-rip 7 "xqp_all")
+               (mov-rm 1 3 24)
                (lea-rip 8 "xa_qs_src")
+               (mov-ri 11 6152)
                (label ".Lxa_qs_cell")
                (test-rr 1 1)
-               (jcc "e" ".Lxa_qs_done")))
-         (a1 (xa-qs-fix-field-ir 8 "d" (xa-qs-fix-field-ir 0 "a" a0))))
+               (jcc "e" ".Lxa_qs_roots")
+               (mov-mr 2 0 11)))
+         (a1 (xa-qs-fix-field-ir 4 16 "d" (xa-qs-fix-field-ir 0 8 "a" a0))))
     (reverse
       (xa-asm a1
+        (add-ri 7 8)
         (add-ri 2 24)
         (sub-ri 1 1)
         (jmp ".Lxa_qs_cell")
+        (label ".Lxa_qs_roots")
+        (lea-rip 7 "xa_qs_roots")
+        (mov-rm 1 3 32)
+        (label ".Lxa_qs_rloop")
+        (test-rr 1 1)
+        (jcc "e" ".Lxa_qs_done")
+        (mov-rm 0 7 0)
+        (add-rr 0 6)
+        (mov-rm 9 7 8)
+        (mov-mr 9 0 0)
+        (add-ri 7 16)
+        (sub-ri 1 1)
+        (jmp ".Lxa_qs_rloop")
         (label ".Lxa_qs_done")
-        (mov-rm 0 7 32)
-        (lea-rm 9 6 1)
-        (mov-mr 0 0 9)
         (ret)))))
 
-;; Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
-;; rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
-;; pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
-;; sandbox workers nor under ALIEN_NO_PREFAULT=1.
+;; Startup IR run first in `xa_init_program` when the global DAG has 64Ki+ cells: it calls `rt_w2s_qs_prefault`
+;; over the `.bss` cell buffer `[xa_qs_cells, xa_qs_cells + bss_bytes)`.
 (def xa-qs-prefault-ir ()
   (reverse
-    (xa-asm nil (lea-rip 7 "xa_qs_pf") (lea-rip 6 "xa_qs_lo") (lea-rip 2 "xa_qs_hi") (call "rt_w2s_qs_prefault"))))
+    (xa-asm nil
+      (lea-rip 7 "xa_qs_state")
+      (add-ri 7 16)
+      (lea-rip 6 "xa_qs_cells")
+      (mov-rm 2 7 24)
+      (add-rr 2 6)
+      (call "rt_w2s_qs_prefault"))))
 
 ;; `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
-;; (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
-;; atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
-;; added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
-;; exactly the plain init program with nil data.
+;; (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are hash-consed into one compact global
+;; DAG unpacked lazily into `.bss` `xa_qs_cells`, while small quotes stay in `xa_init_program`.
 (def xa-air-m4b-compile-init-program-qs (cmod top-fn sst)
   (let* ((qmod0 (xa-cmod-upd cmod :code nil :cold nil))
          (sq (xa-qs-static-quos (reverse (xa-cmod-xcmquos qmod0)) nil)))
     (if (null sq)
       (cons (xa-air-m4b-init-program-core qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn sst nil) nil)
-      (let* ((st0 (vec qmod0 (map) nil 0 (bytes-u64 6152)))
+      (let* ((st0 (vec qmod0 (map) nil 0 (map) nil 0 (map) (map) nil 0))
              (ir (xa-qs-images-loop sq nil st0))
              (st1 (at ir 1))
              (qmod1 (at st1 0))
-             (pre-ir (if (xa-qs-prefault-p (at ir 0) 0) (xa-qs-prefault-ir) nil))
-             (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) sq nil))
+             (ncells (at st1 10))
+             (pre-ir (if (xa-qs-prefault-p ncells) (xa-qs-prefault-ir) nil))
+             (eager (xa-qs-eager-quos (reverse (xa-cmod-xcmquos qmod1)) (xa-qs-qid-set sq (map)) nil))
              (ipr (xa-air-m4b-init-program-core qmod1 eager top-fn sst pre-ir))
-             (sst2 (xa-stream-add-ir (xa-qs-routines-ir) 4194304 (cdr ipr))))
-        (cons (cons (car ipr) sst2) (xa-qs-data (at ir 0) (reverse (at st1 2)) qmod1))))))
+             (sst2 (xa-stream-add-ir (xa-qs-routines-ir) 4194304 (cdr ipr)))
+             (packed (bytes-concat (reverse (at st1 9)))))
+        (cons (cons (car ipr) sst2) (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells qmod1))))))
 
 ;; Build pooled AOT data, then append the separately laid-out static quote images when present.
 (def xa-air-m4b-user-data-qs (mod qsd)

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 181 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4911,6 +4911,28 @@ function xaBeA64RtSvMatchesP(fns: unknown, fnLblMap: unknown, svM: unknown): unk
   }
 }
 
+/** Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`. */
+// local
+function xaBeA64RrRtTasks(bmap: unknown, k: unknown, nworkers: unknown, id0: unknown, idStep: unknown, cmod: unknown, fnLblMap: unknown, dataMap: unknown, fastP: unknown, shared: unknown, acc: unknown): unknown {
+  if ((k >= nworkers)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaBeA64RrRtTasks(bmap, al_wrap((k + 1n)), nworkers, id0, idStep, cmod, fnLblMap, dataMap, fastP, shared, cons(
+      [
+        (id0 + ((k + 1n) * idStep)),
+        reverse(xaSbGetVal(k, bmap)),
+        cmod,
+        fnLblMap,
+        dataMap,
+        fastP,
+        null,
+        shared
+      ],
+      acc
+    ));
+  }
+}
+
 /** Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path. */
 // local
 function xaBeA64FullRtChunk(task: unknown): unknown {
@@ -4920,7 +4942,7 @@ function xaBeA64FullRtChunk(task: unknown): unknown {
   const svM = tail(shared);
   const cm = xaBeA64CmodChunkInit(nth(2n, task), head(task));
   if (al_truthy(xaBeA64RtSvMatchesP(fns, rtLbls, svM))) {
-    return xaBeA64CompileFnsPackedLoopSv(fns, rtLbls, nth(4n, task), cm, null, null, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM);
+    return xaBeA64CompileFnsPackedLoopSv(fns, rtLbls, nth(4n, task), cm, nth(5n, task), null, xaAirRaTargetA64(), xaBeA64StreamNew(0n, null), svM);
   } else {
     return null;
   }
@@ -4936,22 +4958,25 @@ function xaBeA64FullRtLoweredP(chunks: unknown, i: unknown, n: unknown): unknown
   );
 }
 
-/** Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L. */
+/** Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L. */
 export function xaBeA64CompileFullRtPacked(rforms: unknown, sigs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown): unknown {
-  const nworkers = 8n;
   const n = xaListLen(rforms);
-  const q = al_wrap(al_div(n, nworkers));
-  const r = al_mod(n, nworkers);
+  const nworkers = ((n >= 120n) ? 8n : 4n);
   const id0 = xaCmodXcmid(cmod);
   const idStep = 10000000n;
   const svM = xaBeA64RtSvInit(rforms, fnLblMap, new Map(), null);
-  const tasks = xaBeA64ParSplitTasksSv(rforms, 0n, nworkers, q, r, id0, idStep, cmod, fnLblMap, dataMap, null, null, cons(sigs, svM), null);
-  const resVec = pmapVec(xaBeA64FullRtChunk, tasks);
-  const newId = al_wrap((id0 + al_wrap((al_wrap((nworkers + 1n)) * idStep))));
-  if (al_truthy(xaBeA64FullRtLoweredP(resVec, 0n, nworkers))) {
-    return xaBeA64ParMergePackedRes(resVec, 0n, nworkers, cmod, newId, null, xaCmodXcmsyms(cmod), xaCmodXcmsymord(cmod), xaCmodXcmstrs(cmod), xaCmodXcmstrord(cmod), xaCmodXcmbigs(cmod), xaCmodXcmbigord(cmod), xaCmodXcmquos(cmod), xaCmodXcmdata(cmod));
-  } else {
+  if ((n < 48n)) {
     return xaBeA64CompileModPackedPar(xaAirRtLowerRoutines(rforms, "aarch64", sigs), fnLblMap, dataMap, cmod, null, null);
+  } else {
+    const bmap = xaAirRrDealLoop(rforms, 0n, nworkers, new Map());
+    const tasks = xaBeA64RrRtTasks(bmap, 0n, nworkers, id0, idStep, cmod, fnLblMap, dataMap, null, cons(sigs, svM), null);
+    const resVec = pmapVec(xaBeA64FullRtChunk, tasks);
+    const newId = al_wrap((id0 + al_wrap((al_wrap((nworkers + 1n)) * idStep))));
+    if (al_truthy(xaBeA64FullRtLoweredP(resVec, 0n, nworkers))) {
+      return xaBeA64ParMergePackedRes(resVec, 0n, nworkers, cmod, newId, null, xaCmodXcmsyms(cmod), xaCmodXcmsymord(cmod), xaCmodXcmstrs(cmod), xaCmodXcmstrord(cmod), xaCmodXcmbigs(cmod), xaCmodXcmbigord(cmod), xaCmodXcmquos(cmod), xaCmodXcmdata(cmod));
+    } else {
+      return xaBeA64CompileModPackedPar(xaAirRtLowerRoutines(rforms, "aarch64", sigs), fnLblMap, dataMap, cmod, null, null);
+    }
   }
 }
 

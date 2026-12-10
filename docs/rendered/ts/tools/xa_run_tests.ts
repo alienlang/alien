@@ -2930,6 +2930,13 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "p2-rt-shake", "", [repo, needCd, "p2rtshake", xrtAlnScript(repo, "tests/compiler/p2_rt_shake_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p2b-compile-speed-quote", "", [
+      repo,
+      needCd,
+      "p2bcsq",
+      xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "w13b-layout-sites", "", [
       repo,
       needCd,
