@@ -951,7 +951,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   - Compact ACR domains use **1.83x-3.39x** less memory than Go (Go still leads 4-worker full-batch sweeps)
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
-  - Runs identically across the reference kernel, scoped POSIX adapter, and a **384 KiB** (**149 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
+  - Runs identically across the reference kernel, scoped POSIX adapter, and a **391 KiB** (**152 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
   - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import **287.4 KiB** gzip Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB`, `Inspector`), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
 - **Formally verified & hardened:**
   - **2,527 public (2,897 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
