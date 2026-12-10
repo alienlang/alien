@@ -48,10 +48,10 @@
         (t -1))
       -1))
 
-  ;; Next slot state across Stage 1 Step 7 & subsequent exhausted-trial retirement (matching lib/os_boot_ctl.aln):
-  ;;   st in 0..3 (EMPTY/PENDING/GOOD/BAD), tr in 0..7, frozen in 0..1.
+  ;; Selected, admissible PENDING slot countdown across Stage 1 Step 7 & subsequent exhausted-trial retirement:
+  ;;   st in 0..3 (EMPTY/PENDING/GOOD/BAD), tr in 0..7, frozen in 0..1 (for a selected, still-admissible PENDING slot).
   ;;   - Under bcb_write_frozen=1: state is unchanged.
-  ;;   - Unfrozen PENDING with tr >= 1: stays PENDING (1) while tries decrements to tr-1 (final attempt may still run C2!).
+  ;;   - Unfrozen PENDING with tr >= 1: stays PENDING (1) while tries decrements to tr-1 (final attempt may still run C2).
   ;;   - Unfrozen PENDING with tr == 0 (already exhausted from prior attempt): retires strictly to BAD (3).
   (def sm-ctl-trial-next-state ((st i64) (tr i64) (frozen i64)) -> i64
     (if (and (fx>= st 0) (fx<= st 3) (fx>= tr 0) (fx<= tr 7) (fx>= frozen 0) (fx<= frozen 1))
@@ -80,9 +80,10 @@
         (t -1))
       -1))
 
-  ;; Section 7.4 anchor-copy planner write safety (matching lib/os_boot_ctl.aln bpk-anchor-states):
+  ;; Section 7.4 R0 anchor-copy repair write safety (matching lib/os_boot_ctl.aln bpk-anchor-plan R0 arms):
   ;;   copy-st in {0=BPK-ANC-FREE, 1=BPK-ANC-MATCH, 2=BPK-ANC-RESERVED}.
-  ;;   Overwriting a copy is permitted (1) ONLY when copy-st == 0 (FREE); NEVER overwrites MATCH (1) or RESERVED (2).
+  ;;   R0 repair writes ONLY FREE (0) copies, never overwriting MATCH (1) or RESERVED (2) (W0's epoch-2 dual-match
+  ;;   overwrite of copy B is handled separately by W0 once R0 completes).
   (def sm-ctl-anchor-copy-safe ((copy-st i64)) -> i64
     (if (and (fx>= copy-st 0) (fx<= copy-st 2) (fx= copy-st 0)) 1 0))
 
@@ -187,22 +188,26 @@
   ;; Family 4: os_init (Live Service Lifecycle IDs, Root-8 Health Snapshot, X19-M13 Cut & Kahn)
   ;; ---------------------------------------------------------------------------
 
-  ;; Declarative os_init service lifecycle transition matching lib/os_init.aln state IDs:
-  ;;   states: 0=STOPPED, 1=STARTING, 2=READY, 3=BACKOFF, 4=QUARANTINED, 6=STOPPING
-  ;;   events: 1=launch (0|3->1), 2=ready (1->2), 3=crash/exit (1|2 -> 4 if restarts>=budget else 3 BACKOFF),
-  ;;           4=stop (1|2|3->6), 5=stopped (6->0), 6=authorized-release (4->0).
-  ;;   QUARANTINED (4) is strictly absorbing under all events ev in 1..5 (without authorized-release ev=6).
+  ;; Declarative os_init service lifecycle transition matching Root 16 (lib/os_boot_access.aln os-ba-svc-step)
+  ;; and lib/os_init.aln state/event codes verbatim:
+  ;;   states: 0=STOPPED, 1=STARTING, 2=READY, 3=BACKOFF, 4=QUARANTINED, 5=FAILED, 6=STOPPING
+  ;;   events: 1=START (0->1), 2=READY (1->2), 3=EXIT (1|2 -> 4 if restarts>=budget else 3 BACKOFF; 6->0),
+  ;;           4=TIMER (3->1), 5=STOP (1|2->6; 3->0), 6=RELEASE (4->0), 7=KFAILED (any->5).
+  ;;   QUARANTINED (4) is strictly absorbing under all non-release/non-kfailed events ev in 1..5.
   (def sm-init-svc-next ((st i64) (ev i64) (restarts i64) (budget i64)) -> i64
-    (if (and (or (fx= st 0) (fx= st 1) (fx= st 2) (fx= st 3) (fx= st 4) (fx= st 6))
-             (fx>= ev 1) (fx<= ev 6) (fx>= restarts 0) (fx<= restarts 1024) (fx>= budget 0) (fx<= budget 1024))
+    (if (and (fx>= st 0) (fx<= st 6) (fx>= ev 1) (fx<= ev 7)
+             (fx>= restarts 0) (fx<= restarts 1024) (fx>= budget 0) (fx<= budget 1024))
       (cond
+        ((fx= ev 7) 5)
         ((and (fx= st 4) (fx= ev 6)) 0)
         ((fx= st 4) 4)
-        ((fx= ev 1) (if (or (fx= st 0) (fx= st 3)) 1 st))
-        ((fx= ev 2) (if (fx= st 1) 2 st))
-        ((fx= ev 3) (if (or (fx= st 1) (fx= st 2)) (if (fx>= restarts budget) 4 3) st))
-        ((fx= ev 4) (if (or (fx= st 1) (fx= st 2) (fx= st 3)) 6 st))
-        ((fx= ev 5) (if (fx= st 6) 0 st))
+        ((and (fx= ev 1) (fx= st 0)) 1)
+        ((and (fx= ev 2) (fx= st 1)) 2)
+        ((and (fx= ev 3) (or (fx= st 1) (fx= st 2))) (if (fx>= restarts budget) 4 3))
+        ((and (fx= ev 3) (fx= st 6)) 0)
+        ((and (fx= ev 4) (fx= st 3)) 1)
+        ((and (fx= ev 5) (or (fx= st 1) (fx= st 2))) 6)
+        ((and (fx= ev 5) (fx= st 3)) 0)
         (t st))
       -1))
 
