@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 145 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1079,21 +1079,74 @@ function xaBeA64CollectChunksLbls(chunks, tbl) {
   }
 }
 
+/** Route the original ABI entries to retained standalone alternatives using O(1) membership map `names-m`. */
+// local
+function xaBeA64StandaloneJitStubsM(alts, namesM, acc) {
+  if ((alts === null)) {
+    return acc;
+  } else {
+    const edge = head(alts);
+    const next = (
+      (al_truthy(xaSbHasP(tail(edge), namesM)) && (!(al_truthy(xaSbHasP(head(edge), namesM)))))
+        ? cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
+        : acc
+    );
+    return xaBeA64StandaloneJitStubsM(tail(alts), namesM, next);
+  }
+}
+
+/** Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`. */
+// local
+function xaBeA64UnusedJitCliStubsM(namesM) {
+  const s0 = (
+    (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", namesM))))
+      ? [
+        [sym("lbl"), "rt_sandbox_worker_main"],
+        [sym("movz"), 0n, 1n, 0n],
+        [sym("movz"), 8n, 94n, 0n],
+        [sym("svc"), 0n]
+      ]
+      : null
+  );
+  const s1 = (
+    ((!(al_truthy(xaSbHasP("rt_w2s_jit_cli_exec", namesM)))) &&
+      (!(al_truthy(xaSbHasP("rt_aot_jit_cli_exec", namesM)))))
+      ? cons(
+        [sym("lbl"), "rt_w2s_jit_cli_exec"],
+        cons([sym("movz"), 0n, 1n, 0n], cons([sym("movz"), 8n, 94n, 0n], cons([sym("svc"), 0n], s0)))
+      )
+      : s0
+  );
+  const s2 = (
+    (!(al_truthy(xaSbHasP("rt_w2s_jit_cli_cleanup", namesM))))
+      ? cons([sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons([sym("ret")], s1))
+      : s1
+  );
+  const alts = xaAppendFast(xaAirRtStandaloneJitAlts(), xaAirRtZeroStubAlts());
+  return xaBeA64StandaloneJitStubsM(alts, namesM, s2);
+}
+
+/** Filter label list `ks` to those registered in builtin closure table `bclo-tbl`. */
+// local
+function xaBeA64BcloFilter(ks, bcloTbl, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaBeA64BcloFilter(tail(ks), bcloTbl, (al_truthy(xaSbHasP(head(ks), bcloTbl)) ? cons(head(ks), acc) : acc));
+  }
+}
+
 /** Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64. */
 function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bcloRefs0, rtPr, topFn, fnLblMap0) {
   const bcloTbl = xaAirRtBcloTable();
-  const rtMod = (al_truthy(usesJitP) ? null : head(rtPr));
-  const rtFnLblMap = (al_truthy(usesJitP) ? nth(3n, rtPr) : tail(rtPr));
-  const bcloRefs = (
-    al_truthy(usesJitP)
-      ? mapKeys(bcloTbl)
-      : xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0c))
-  );
-  const rtModData = (al_truthy(usesJitP) ? head(rtPr) : xaAirModData(rtMod));
+  const rawP = (pairp(rtPr) && (pairp(tail(rtPr)) && pairp(tail(tail(rtPr)))));
+  const rtMod = (al_truthy(rawP) ? null : head(rtPr));
+  const rtFnLblMap = (al_truthy(rawP) ? nth(3n, rtPr) : tail(rtPr));
+  const rtModData = (al_truthy(rawP) ? head(rtPr) : xaAirModData(rtMod));
   const rtDm = xaBeA64BuildDataMapLoop(rtModData, new Map());
   const cmod0p = xaAirPreinternDataLoop(rtModData, cmod0c);
   const rtRes = (
-    al_truthy(usesJitP)
+    al_truthy(rawP)
       ? xaBeA64CompileFullRtPacked(nth(1n, rtPr), nth(2n, rtPr), rtFnLblMap, rtDm, cmod0p)
       : xaBeA64CompileModPackedPar(xaAirModFuncs(rtMod), rtFnLblMap, rtDm, cmod0p, null, null)
   );
@@ -1103,18 +1156,14 @@ function xaBeA64FinishElfFromUserOpts(uChunks, topChunks, cmod0c, usesJitP, bclo
   const ipr = xaBeA64InitProgramIr(cmod1, topFn, fnLblMap0);
   const modf = head(ipr);
   const initIr = tail(ipr);
-  const bcloRefsF = (
-    al_truthy(usesJitP)
-      ? bcloRefs
-      : xaBeA64MergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
-  );
-  const jitStubs = (al_truthy(usesJitP) ? null : xaBeA64UnusedJitCliStubs(rtMod));
+  const jitStubs = (al_truthy(usesJitP) ? null : (al_truthy(rawP) ? xaBeA64UnusedJitCliStubsM(xaAirRtRformNamesMap(nth(1n, rtPr), new Map())) : xaBeA64UnusedJitCliStubs(rtMod)));
   const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0c) : null);
   const rtRefs = (
     al_truthy(usesJitP)
       ? null
       : xaBeA64CollectChunksRelLbls(rtChunks, xaBeA64CollectChunksRelLbls(uChunks, new Map()))
   );
+  const bcloRefsF = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : (al_truthy(rawP) ? xaBeA64MergeBclos(bcloRefs0, xaBeA64MergeBclos(xaBeA64BcloFilter(mapKeys(rtRefs), bcloTbl, null), xaAirRtBcloRefsFromFnLists(null, rtModData, modf, bcloTbl))) : xaBeA64MergeBclos(xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0c)), xaAirRtCollectBcloRefs(null, modf))));
   const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", rtRefs));
   const crc32cP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_crc32c_hw", rtRefs));
   const pfxIr = xaAppendFast(xaBeA64TrampolineIrShaken(cliMainP, shaniP, crc32cP), jitStubs);
@@ -1188,7 +1237,8 @@ function xaBeA64MergeTopFused(topRes, mpl, newId) {
 
 /**
  * Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
- * of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
+ * of unbacked JIT calls and adding a worker entry only if its launching routine is reachable, returning raw
+ * `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
  */
 // local
 function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs, daemonP) {
@@ -1199,20 +1249,18 @@ function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs, daemonP) {
     const linkMode = cons(sym("compact"), xaAirRtCompactElfAlts(refs, extraRoots, daemonP));
     const raw = xaAirRtShakenRawFromRefsOpts("aarch64", refs, extraRoots, linkMode, null);
     const names = xaAirRtRformNamesMap(nth(1n, raw), new Map());
-    const live = (
-      (al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) &&
-        (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", names)))))
-        ? xaAirRtShakenRawFromRefsOpts(
-          "aarch64",
-          refs,
-          cons("rt_sandbox_worker_main", extraRoots),
-          linkMode,
-          null
-        )
-        : raw
-    );
-    const fns = xaAirRtLowerRoutines(nth(1n, live), "aarch64", nth(2n, live));
-    return cons(xaAirMkMod("xa_rt_full", nth(0n, live), fns, ["privileged"]), nth(3n, live));
+    if ((al_truthy(xaSbHasP("rt_b_xa_jit_sandbox_isolated", names)) &&
+      (!(al_truthy(xaSbHasP("rt_sandbox_worker_main", names)))))) {
+      return xaAirRtShakenRawFromRefsOpts(
+        "aarch64",
+        refs,
+        cons("rt_sandbox_worker_main", extraRoots),
+        linkMode,
+        null
+      );
+    } else {
+      return raw;
+    }
   }
 }
 

@@ -1711,6 +1711,7 @@ xrt_compiler_modules() ->
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
         "src/xa_be_wasm_vec.aln",
+        "src/xa_be_wasm_diet.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -2882,6 +2883,14 @@ xrt_mt_ml_jobs(Cfg) ->
             120
         ),
         xrt_cmd_job(
+            "p2b-wasm-diet-speed",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", nil),
+            Env,
+            Wd,
+            120
+        ),
+        xrt_cmd_job(
             "wasm32-rt-diet",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
@@ -3393,6 +3402,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
                 NeedCd,
                 "p2rtshake",
                 xrt_aln_script(Repo, "tests/compiler/p2_rt_shake_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p2b-compile-speed-quote",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p2bcsq",
+                xrt_aln_script(Repo, "tests/compiler/p2b_compile_speed_quote_test.aln", nil),
                 EnvS
             ])
         ),
