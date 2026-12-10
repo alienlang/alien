@@ -923,9 +923,11 @@ func xaBeWasmVty(_ name: Any?, _ valtbl: Any?) -> Any? {
     }
 }
 
-/// Test whether a value name is GC-traced (AIR type val).
+/// Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
 func xaBeWasmValP(_ name: Any?, _ valtbl: Any?) -> Any? {
-    return xaBeWasmVty(name, valtbl) == "val"
+    let e = (valtbl == nil ? nil : valtbl[name])
+    return (((e == nil ? "val" : xaBeWasmTyname(nth(1, e)))) == "val" &&
+        !(pairp(e) && xaAirVHasFactP(nth(2, e), "fix") != nil))
 }
 
 /// Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -1362,12 +1364,18 @@ func xaBeWasmAcrossAll(_ blks: Any?, _ infos: Any?, _ livein: Any?, _ i: Any?, _
     }
 }
 
-/// Count how many safepoints each val name crosses across the `across` map.
-func xaBeWasmAcrossCounts(_ keys: Any?, _ across: Any?, _ m: Any?) -> Any? {
+/// Count how many non-cold safepoints each val name crosses across the `across` map.
+func xaBeWasmAcrossCounts(_ keys: Any?, _ across: Any?, _ blks: Any?, _ m: Any?) -> Any? {
     if keys == nil {
         return m
     } else {
-        return xaBeWasmAcrossCounts(keys.1, across, xaBeWasmKconstCount(across[keys.0], m))
+        let b = (blks == nil ? nil : xaAirVBlkAt(blks, keys.0 / 100000))
+        return xaBeWasmAcrossCounts(
+            keys.1,
+            across,
+            blks,
+            ((b != nil && xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != nil) ? m : xaBeWasmKconstCount(across[keys.0], m))
+        )
     }
 }
 
@@ -1425,7 +1433,7 @@ func xaBeWasmSlotResLoop(_ names: Any?, _ slots: Any?, _ mult: Any?, _ acnt: Any
 }
 
 /// Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
-func xaBeWasmSlotResMap(_ slots: Any?, _ across: Any?, _ uses: Any?) -> Any? {
+func xaBeWasmSlotResMap(_ slots: Any?, _ across: Any?, _ uses: Any?, _ blks: Any?) -> Any? {
     let ks = mapKeys(slots)
     if ks == nil {
         return [:]
@@ -1434,7 +1442,7 @@ func xaBeWasmSlotResMap(_ slots: Any?, _ across: Any?, _ uses: Any?) -> Any? {
             ks,
             slots,
             xaBeWasmSlotMult(ks, slots, [:]),
-            xaBeWasmAcrossCounts(mapKeys(across), across, [:]),
+            xaBeWasmAcrossCounts(mapKeys(across), across, blks, [:]),
             uses,
             [:]
         )
@@ -1577,10 +1585,12 @@ func xaBeWasmKconstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ lvt: Any?, _ dm:
     } else {
         let ins = xaAirVInstAt(insts, i)
         let ds = xaAirInstDsts(ins)
-        let hc = (String(xaAirInstOp(ins)) == "h.const" && pairp(ds) && ds.1 == nil)
+        let onm = String(xaAirInstOp(ins))
+        let hc = (onm == "h.const" && pairp(ds) && ds.1 == nil)
+        let fw = (onm == "l.fix.word" && pairp(ds) && ds.1 == nil)
         let op = (hc != nil ? xaAirInstArgs(ins).0 : nil)
         let w = (hc != nil ? xaBeWasmKconstWord(op) : nil)
-        let nm = (hc != nil ? xaAirVDstName(ds.0) : nil)
+        let nm = ((hc != nil || fw != nil) ? xaAirVDstName(ds.0) : nil)
         let k = ({
             if nm == nil {
                 return 0
@@ -1594,7 +1604,7 @@ func xaBeWasmKconstInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ lvt: Any?, _ dm:
             }
         }())
         let rm = ((w != nil && lvt[nm] == 126 && (k <= 1 || (w >= -64 && w < 64))) ? m.0.merging([nm: w]) { _, new in new } : m.0)
-        let np = ((hc != nil && (w != nil || xaBeWasmStaticConstP(op, dm) != nil)) ? m.1.merging([nm: true]) { _, new in new } : m.1)
+        let np = ((fw != nil || (hc != nil && (w != nil || xaBeWasmStaticConstP(op, dm) != nil))) ? m.1.merging([nm: true]) { _, new in new } : m.1)
         return xaBeWasmKconstInsts(insts, i + 1, n, lvt, dm, uses, (rm, np))
     }
 }
@@ -4908,7 +4918,7 @@ func xaBeWasmOptFixtureBytes() -> Any? {
                 ("types", [[[127, 126, 126], [126]], [[126], [126]], [[126, 126], [126]]]),
                 ("funcs", [
                     xaBeWasmOptFixtureFn(nth(0, fs), 0, 0, nil),
-                    xaBeWasmOptFixtureFn(nth(1, fs), 1, 5, [0, 2]),
+                    xaBeWasmOptFixtureFn(nth(1, fs), 1, 5, nil),
                     xaBeWasmOptFixtureFn(nth(2, fs), 2, 1, nil)
                 ]),
                 ("memory", [1, 1]),

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 105 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -1074,6 +1074,138 @@ xa_be_wasm_diet_error_routines() ->
                 ['sys-void', exit_group, 1],
                 [ret]
             ]
+        ],
+        [
+            routine,
+            "rt_err_vsz",
+            [[mx, i64]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
+            [
+                'if',
+                ['not', ['or', ['==', mx, 33554432], ['==', mx, 134217724], ['==', mx, 268435456]]],
+                [tailcall, "rt_prim_oob"]
+            ],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_ef_vsz1"]],
+            [
+                'let',
+                [[buf, ptr, [alloca, 16]], [idx, i64, 16], [u, i64, mx]],
+                [
+                    while,
+                    ['!=', u, 0],
+                    ['set!', idx, ['-', idx, 1]],
+                    [store, i8, buf, idx, [trunc, i8, ['+', [urem, u, 10], 48]]],
+                    ['set!', u, [udiv, u, 10]]
+                ],
+                ['call-void', "rt_write_all", 2, ['+', ['ptr->i64', buf], idx], ['-', 16, idx]]
+            ],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_ef_vsz2"]],
+            ['sys-void', exit_group, 1],
+            [ret]
+        ]
+    ].
+
+%% Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`.
+% local
+xa_be_wasm_diet_err_i64_routine(Caps) ->
+    Nop = ['set!', sub, sub],
+    ABig = case al_truthy(maps:get("has-big", Caps, nil)) of
+        true -> ['if', ['==', tg, 6], [ret, [data, "rt_d_msg_i64ovf"]]];
+        false -> ['set!', tg, tg]
+    end,
+    ASym = case al_truthy(maps:get("uses-syms", Caps, nil)) of
+        true -> ['if', ['==', tg, 3], [ret, [data, "rt_d_msg_i64ty_sym"]]];
+        false -> ['set!', tg, tg]
+    end,
+    AVec = case al_truthy(maps:get("has-vec", Caps, nil)) of
+        true -> ['if', ['==', sub, 104], [ret, [data, "rt_d_msg_i64ty_vec"]]];
+        false -> Nop
+    end,
+    AF32v = case al_truthy(maps:get("has-f32v", Caps, nil)) of
+        true -> ['if', ['==', sub, 88], [ret, [data, "rt_d_msg_i64ty_f32v"]]];
+        false -> Nop
+    end,
+    AI64v = case al_truthy(maps:get("has-i64v", Caps, nil)) of
+        true -> ['if', ['==', sub, 136], [ret, [data, "rt_d_msg_i64ty_i64v"]]];
+        false -> Nop
+    end,
+    AMap = case al_truthy(maps:get("has-map", Caps, nil)) of
+        true -> ['if', ['==', sub, 168], [ret, [data, "rt_d_msg_i64ty_map"]]];
+        false -> Nop
+    end,
+    AI32v = case al_truthy(maps:get("has-i32v", Caps, nil)) of
+        true -> ['if', ['==', sub, 184], [ret, [data, "rt_d_msg_i64ty_i32v"]]];
+        false -> Nop
+    end,
+    ASlc = case al_truthy(maps:get("has-slice", Caps, nil)) of
+        true -> ['if', ['==', sub, 200], [ret, [data, "rt_d_msg_i64ty_slice"]]];
+        false -> Nop
+    end,
+    AF64 = case al_truthy(maps:get("has-f64", Caps, nil)) of
+        true -> ['if', ['==', sub, 216], [ret, [data, "rt_d_msg_i64ty_f64"]]];
+        false -> Nop
+    end,
+    AU8v = case al_truthy(maps:get("has-u8v", Caps, nil)) of
+        true -> ['if', ['==', sub, 248], [ret, [data, "rt_d_msg_i64ty_u8v"]]];
+        false -> Nop
+    end,
+    AF64v = case al_truthy(maps:get("has-f64v", Caps, nil)) of
+        true -> ['if', ['==', sub, 56], [ret, [data, "rt_d_msg_i64ty_f64v"]]];
+        false -> Nop
+    end,
+    APid = case al_truthy(maps:get("has-pid", Caps, nil)) of
+        true -> ['if', ['==', sub, 72], [ret, [data, "rt_d_msg_i64ty_pid"]]];
+        false -> Nop
+    end,
+    ASt = case (al_truthy(maps:get("has-f64s", Caps, nil)) orelse al_truthy(maps:get("has-i64s", Caps, nil))) of
+        true -> ['if', ['or', ['==', sub, 120], ['==', sub, 152]], [ret, [data, "rt_d_msg_i64ty_struct"]]];
+        false -> Nop
+    end,
+    [
+        routine,
+        "rt_err_i64_msg",
+        [[w, i64]],
+        '->',
+        [val],
+        [attrs, noguard],
+        [
+            'let',
+            [[tg, i64, ['and', w, 7]]],
+            ABig,
+            ['if', ['==', tg, 0], [ret, [data, "rt_d_msg_i64ty_int"]]],
+            ['if', ['==', tg, 1], [ret, [data, "rt_d_msg_i64ty_pair"]]],
+            ['if', ['==', tg, 2], [ret, [data, "rt_d_msg_i64ty_str"]]],
+            ASym,
+            ['if', ['==', tg, 4], [ret, [data, "rt_d_msg_i64ty_fn"]]],
+            [
+                'if',
+                ['==', tg, 5],
+                [
+                    'if',
+                    ['u<', w, 4096],
+                    [ret, [data, "rt_d_msg_i64ty_obj"]],
+                    [
+                        'let',
+                        [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
+                        AVec,
+                        AF32v,
+                        AI64v,
+                        AMap,
+                        AI32v,
+                        ASlc,
+                        AF64,
+                        AU8v,
+                        AF64v,
+                        APid,
+                        ASt,
+                        [ret, [data, "rt_d_msg_i64ty_obj"]]
+                    ]
+                ]
+            ],
+            [ret, [data, "rt_d_msg_i64ty_nil"]]
         ]
     ].
 
@@ -3461,7 +3593,7 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP) ->
             )
         )
     ),
-    [xa_be_wasm_diet_put_routine(Caps, RtSet) | [xa_be_wasm_diet_at_routine(Caps, RtSet) | [xa_be_wasm_diet_str_routine(Caps, RtSet) | [xa_be_wasm_diet_fmt_inner_routine(Caps, RtSet) | al_cons(xa_be_wasm_diet_key_cmp_atom_routine(Caps), R3)]]]].
+    [xa_be_wasm_diet_put_routine(Caps, RtSet) | [xa_be_wasm_diet_at_routine(Caps, RtSet) | [xa_be_wasm_diet_str_routine(Caps, RtSet) | [xa_be_wasm_diet_fmt_inner_routine(Caps, RtSet) | [xa_be_wasm_diet_err_i64_routine(Caps) | al_cons(xa_be_wasm_diet_key_cmp_atom_routine(Caps), R3)]]]]].
 
 %% True when `nm` is a generic arithmetic/formatting dispatcher whose `rt_f64_box` edge only runs if an f64 already exists.
 % local
@@ -4887,9 +5019,121 @@ xa_be_wasm_emit_print_sp_pfx(Fd, Ops, Src, Attrs, Acc) ->
             )
     end.
 
-%% Rewrite string-proven `rt_b_print`/`rt_b_print_err` and fixnum `rt_b_str` calls in block instructions `i..n-1`.
+%% Detect a tag-0 fixnum guard `((l.and (l.val.bits x) 7) == 0)` or `(!= 0)` in block `insts` for `cond-nm`.
+%% Returns `(cons var eq-p)` (`eq-p` true when `cond-nm` true implies fixnum, false when `cond-nm` false implies fixnum).
 % local
-xa_be_wasm_spec_insts(Insts, I, N, Sm, Gm, Fm, Acc) ->
+xa_be_wasm_blk_tag0_var(Insts, I, N, CondNm, Bm, Am, Em) ->
+    case (I >= N) of
+        true -> maps:get(CondNm, Em, nil);
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            Dn = case ((is_list(Ds) andalso Ds =/= []) andalso al_null(al_cdr(Ds))) of
+                true -> xa_air_v_dst_name(al_car(Ds));
+                false -> nil
+            end,
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Bm1 = case (al_truthy(Dn) andalso
+                (Op =:= "l.val.bits") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= var)) of
+                true -> al_put(Bm, Dn, xa_air_v_op_arg1(al_car(Args)));
+                false -> Bm
+            end,
+            Am1 = case (al_truthy(Dn) andalso
+                (Op =:= "l.and") andalso
+                al_pairp(al_cdr(Args)) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+                (xa_air_v_op_arg1(al_nth(1, Args)) =:= 7) andalso
+                al_truthy(maps:get(xa_air_v_op_arg1(al_car(Args)), Bm1, nil))) of
+                true -> al_put(Am, Dn, maps:get(xa_air_v_op_arg1(al_car(Args)), Bm1, nil));
+                false -> Am
+            end,
+            Em1 = case (al_truthy(Dn) andalso
+                ((Op =:= "l.eq") orelse (Op =:= "l.ne")) andalso
+                al_pairp(al_cdr(Args)) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+                (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i') andalso
+                (xa_air_v_op_arg1(al_nth(1, Args)) =:= 0) andalso
+                al_truthy(maps:get(xa_air_v_op_arg1(al_car(Args)), Am1, nil))) of
+                true -> al_put(Em, Dn, al_cons(maps:get(xa_air_v_op_arg1(al_car(Args)), Am1, nil), (Op =:= "l.eq")));
+                false -> Em
+            end,
+            xa_be_wasm_blk_tag0_var(Insts, al_wrap((I + 1)), N, CondNm, Bm1, Am1, Em1)
+    end.
+
+%% Attach tag-0 fixnum guard vars strictly to single-predecessor guarded targets (`in-cnt[t] == 1`).
+% local
+xa_be_wasm_seed_fix_guards(Blks, Bi, Nb, Entry, Reach, InCnt, Fg) ->
+    case (Bi >= Nb) of
+        true -> Fg;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Bn = xa_air_blk_name(B),
+            case al_null(maps:get(Bn, Reach, nil)) of
+                true -> xa_be_wasm_seed_fix_guards(Blks, al_wrap((Bi + 1)), Nb, Entry, Reach, InCnt, Fg);
+                false ->
+                    Tm = xa_air_blk_term(B),
+                    Top = case (Tm =:= nil orelse Tm =:= []) of
+                        true -> "";
+                        false -> al_str(xa_air_term_op(Tm))
+                    end,
+                    Targs = case (Tm =:= nil orelse Tm =:= []) of
+                        true -> nil;
+                        false -> xa_air_term_args(Tm)
+                    end,
+                    Fg1 = case ((Top =:= "br") andalso
+                        (xa_list_len(Targs) >= 3) andalso
+                        (xa_air_v_op_tag(al_car(Targs)) =:= var) andalso
+                        (al_car(al_nth(1, Targs)) =:= 'blk-ref') andalso
+                        (al_car(al_nth(2, Targs)) =:= 'blk-ref')) of
+                        true ->
+                            Gv = xa_be_wasm_blk_tag0_var(
+                                xa_air_blk_insts(B),
+                                0,
+                                xa_air_v_ninsts(xa_air_blk_insts(B)),
+                                xa_air_v_op_arg1(al_car(Targs)),
+                                #{},
+                                #{},
+                                #{}
+                            ),
+                            case (Gv =:= nil orelse Gv =:= []) of
+                                true -> Fg;
+                                false ->
+                                    Tgt = al_nth(1, case al_truthy(al_cdr(Gv)) of
+    true -> al_nth(1, Targs);
+    false -> al_nth(2, Targs)
+end),
+                                    Oth = al_nth(1, case al_truthy(al_cdr(Gv)) of
+    true -> al_nth(2, Targs);
+    false -> al_nth(1, Targs)
+end),
+                                    Ic = begin
+                                        V = maps:get(Tgt, InCnt, nil),
+                                        case (V =:= nil orelse V =:= []) of
+                                            true -> 0;
+                                            false -> V
+                                        end
+                                    end,
+                                    case ((not (Tgt =:= Entry)) andalso
+                                        (not (Tgt =:= Bn)) andalso
+                                        (not (Tgt =:= Oth)) andalso
+                                        (Ic =:= 1)) of
+                                        true -> al_put(Fg, Tgt, al_car(Gv));
+                                        false -> Fg
+                                    end
+                            end;
+                        false -> Fg
+                    end,
+                    xa_be_wasm_seed_fix_guards(Blks, al_wrap((Bi + 1)), Nb, Entry, Reach, InCnt, Fg1)
+            end
+    end.
+
+%% Rewrite string-proven `rt_b_print`/`rt_b_print_err` and string/fixnum `rt_b_str` calls in block instructions `i..n-1`.
+% local
+xa_be_wasm_spec_insts(Insts, I, N, Sm, Gm, Fm, Fgm, Acc) ->
     case (I >= N) of
         true -> Acc;
         false ->
@@ -4908,8 +5152,7 @@ xa_be_wasm_spec_insts(Insts, I, N, Sm, Gm, Fm, Acc) ->
             At = xa_air_inst_attrs(Ins),
             case ((Nm =:= "rt_b_str") andalso
                 (xa_list_len(Cargs) =:= 1) andalso
-                (xa_air_v_op_tag(al_car(Cargs)) =:= var) andalso
-                al_truthy(maps:get(xa_air_v_op_arg1(al_car(Cargs)), Fm, nil))) of
+                al_truthy(xa_be_wasm_all_str_ops_p(Cargs, Sm, Gm))) of
                 true -> xa_be_wasm_spec_insts(
                     Insts,
                     al_wrap((I + 1)),
@@ -4917,66 +5160,86 @@ xa_be_wasm_spec_insts(Insts, I, N, Sm, Gm, Fm, Acc) ->
                     Sm,
                     Gm,
                     Fm,
-                    al_cons(xa_air_mk_inst(
-                        xa_air_inst_dsts(Ins),
-                        "call.rt",
-                        al_cons(['imm-sym', "rt_b_number_to_string"], Cargs),
-                        xa_air_inst_facts(Ins),
-                        Src,
-                        At
-                    ), Acc)
+                    Fgm,
+                    al_cons(xa_air_mk_inst(xa_air_inst_dsts(Ins), "h.refine", Cargs, xa_air_inst_facts(Ins), Src, At), Acc)
                 );
-                false -> case (((Nm =:= "rt_b_print") orelse (Nm =:= "rt_b_print_err")) andalso
-                    al_truthy(xa_be_wasm_all_str_ops_p(Cargs, Sm, Gm))) of
-                    true -> Fd = case (Nm =:= "rt_b_print") of
-                        true -> 1;
-                        false -> 2
-                    end,
-                    case (Cargs =:= nil orelse Cargs =:= []) of
-                        true ->
-                            xa_be_wasm_spec_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Sm,
-                                Gm,
-                                Fm,
-                                al_cons(xa_air_mk_inst(
-                                    xa_air_inst_dsts(Ins),
-                                    "call.rt",
-                                    [['imm-sym', "rt_wasm_print_nl_fd"], ['imm-i', Fd]],
-                                    xa_air_inst_facts(Ins),
-                                    Src,
-                                    At
-                                ), Acc)
-                            );
-                        false ->
-                            Pr = xa_be_wasm_emit_print_sp_pfx(Fd, Cargs, Src, At, Acc),
-                            xa_be_wasm_spec_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Sm,
-                                Gm,
-                                Fm,
-                                al_cons(xa_air_mk_inst(
-                                    xa_air_inst_dsts(Ins),
-                                    "call.rt",
-                                    [['imm-sym', "rt_wasm_print_str_fd"], ['imm-i', Fd], al_car(Pr)],
-                                    xa_air_inst_facts(Ins),
-                                    Src,
-                                    At
-                                ), al_cdr(Pr))
-                            )
-                    end;
-                    false -> xa_be_wasm_spec_insts(Insts, al_wrap((I + 1)), N, Sm, Gm, Fm, al_cons(Ins, Acc))
+                false -> case ((Nm =:= "rt_b_str") andalso
+                    (xa_list_len(Cargs) =:= 1) andalso
+                    (xa_air_v_op_tag(al_car(Cargs)) =:= var) andalso
+                    (al_truthy(maps:get(xa_air_v_op_arg1(al_car(Cargs)), Fm, nil)) orelse
+                        ((not (Fgm =:= nil orelse Fgm =:= [])) andalso
+                            al_truthy(maps:get(xa_air_v_op_arg1(al_car(Cargs)), Fgm, nil))))) of
+                    true -> xa_be_wasm_spec_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Sm,
+                        Gm,
+                        Fm,
+                        Fgm,
+                        al_cons(xa_air_mk_inst(
+                            xa_air_inst_dsts(Ins),
+                            "call.rt",
+                            al_cons(['imm-sym', "rt_b_number_to_string"], Cargs),
+                            xa_air_inst_facts(Ins),
+                            Src,
+                            At
+                        ), Acc)
+                    );
+                    false -> case (((Nm =:= "rt_b_print") orelse (Nm =:= "rt_b_print_err")) andalso
+                        al_truthy(xa_be_wasm_all_str_ops_p(Cargs, Sm, Gm))) of
+                        true -> Fd = case (Nm =:= "rt_b_print") of
+                            true -> 1;
+                            false -> 2
+                        end,
+                        case (Cargs =:= nil orelse Cargs =:= []) of
+                            true ->
+                                xa_be_wasm_spec_insts(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    Sm,
+                                    Gm,
+                                    Fm,
+                                    Fgm,
+                                    al_cons(xa_air_mk_inst(
+                                        xa_air_inst_dsts(Ins),
+                                        "call.rt",
+                                        [['imm-sym', "rt_wasm_print_nl_fd"], ['imm-i', Fd]],
+                                        xa_air_inst_facts(Ins),
+                                        Src,
+                                        At
+                                    ), Acc)
+                                );
+                            false ->
+                                Pr = xa_be_wasm_emit_print_sp_pfx(Fd, Cargs, Src, At, Acc),
+                                xa_be_wasm_spec_insts(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    Sm,
+                                    Gm,
+                                    Fm,
+                                    Fgm,
+                                    al_cons(xa_air_mk_inst(
+                                        xa_air_inst_dsts(Ins),
+                                        "call.rt",
+                                        [['imm-sym', "rt_wasm_print_str_fd"], ['imm-i', Fd], al_car(Pr)],
+                                        xa_air_inst_facts(Ins),
+                                        Src,
+                                        At
+                                    ), al_cdr(Pr))
+                                )
+                        end;
+                        false -> xa_be_wasm_spec_insts(Insts, al_wrap((I + 1)), N, Sm, Gm, Fm, Fgm, al_cons(Ins, Acc))
+                    end
                 end
             end
     end.
 
-%% Rewrite all blocks of one function for flow-sensitive string-print and fixnum-`str` specialization.
+%% Rewrite all blocks of one function for flow-sensitive string-print and string/fixnum-`str` specialization.
 % local
-xa_be_wasm_spec_blks(Blks, Bi, Nb, Reach, Eff, Sm, Fm, Acc) ->
+xa_be_wasm_spec_blks(Blks, Bi, Nb, Reach, Eff, Feff, Sm, Fm, Acc) ->
     case (Bi >= Nb) of
         true -> xa_air_list_to_vec(lists:reverse(Acc));
         false ->
@@ -4986,8 +5249,12 @@ xa_be_wasm_spec_blks(Blks, Bi, Nb, Reach, Eff, Sm, Fm, Acc) ->
                 true -> nil;
                 false -> xa_be_wasm_blk_gm(Bn, Eff)
             end,
+            Fgm = case al_null(maps:get(Bn, Reach, nil)) of
+                true -> nil;
+                false -> xa_be_wasm_blk_gm(Bn, Feff)
+            end,
             Insts = xa_air_blk_insts(B),
-            Irev = xa_be_wasm_spec_insts(Insts, 0, xa_air_v_ninsts(Insts), Sm, Gm, Fm, nil),
+            Irev = xa_be_wasm_spec_insts(Insts, 0, xa_air_v_ninsts(Insts), Sm, Gm, Fm, Fgm, nil),
             Tm = xa_air_blk_term(B),
             Top = case (Tm =:= nil orelse Tm =:= []) of
                 true -> "";
@@ -5021,7 +5288,9 @@ xa_be_wasm_spec_blks(Blks, Bi, Nb, Reach, Eff, Sm, Fm, Acc) ->
                 false -> case ((Tnm =:= "rt_b_str") andalso
                     (xa_list_len(Tcargs) =:= 1) andalso
                     (xa_air_v_op_tag(al_car(Tcargs)) =:= var) andalso
-                    al_truthy(maps:get(xa_air_v_op_arg1(al_car(Tcargs)), Fm, nil))) of
+                    (al_truthy(maps:get(xa_air_v_op_arg1(al_car(Tcargs)), Fm, nil)) orelse
+                        ((not (Fgm =:= nil orelse Fgm =:= [])) andalso
+                            al_truthy(maps:get(xa_air_v_op_arg1(al_car(Tcargs)), Fgm, nil))))) of
                     true -> al_cons(Irev, xa_air_mk_term("tailcall.rt", al_cons(['imm-sym', "rt_b_number_to_string"], Tcargs), Tsrc, Tat));
                     false -> case (((Tnm =:= "rt_b_print") orelse (Tnm =:= "rt_b_print_err")) andalso
                         al_truthy(xa_be_wasm_all_str_ops_p(Tcargs, Sm, Gm))) of
@@ -5050,6 +5319,7 @@ xa_be_wasm_spec_blks(Blks, Bi, Nb, Reach, Eff, Sm, Fm, Acc) ->
                 Nb,
                 Reach,
                 Eff,
+                Feff,
                 Sm,
                 Fm,
                 al_cons(xa_air_mk_blk(
@@ -5063,7 +5333,32 @@ xa_be_wasm_spec_blks(Blks, Bi, Nb, Reach, Eff, Sm, Fm, Acc) ->
             )
     end.
 
-%% Apply flow-sensitive string-print and fixnum-`str` specialization across function list `fns`.
+%% Seed `sm` and `fm` from proven closed-world parameter facts (`(kind string)` and `"fix"`) on `ps`.
+% local
+xa_be_wasm_sf_seed_params(Ps, Sm, Fm) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> al_cons(Sm, Fm);
+        false ->
+            P = al_car(Ps),
+            Pn = xa_air_v_param_name(P),
+            Fs = xa_air_v_param_facts(P),
+            Kf = xa_air_v_get_fact(Fs, "kind"),
+            IsS = ((is_list(Kf) andalso Kf =/= []) andalso (al_str(al_cdr(Kf)) =:= "string")),
+            IsF = xa_air_v_has_fact_p(Fs, "fix"),
+            xa_be_wasm_sf_seed_params(
+                al_cdr(Ps),
+                case al_truthy(IsS) of
+                    true -> al_put(Sm, Pn, true);
+                    false -> Sm
+                end,
+                case al_truthy(IsF) of
+                    true -> al_put(Fm, Pn, true);
+                    false -> Fm
+                end
+            )
+    end.
+
+%% Apply flow-sensitive string-print and string/fixnum-`str` specialization across function list `fns`.
 % local
 xa_be_wasm_spec_print_fns(Fns, Dm, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
@@ -5079,11 +5374,15 @@ xa_be_wasm_spec_print_fns(Fns, Dm, Acc) ->
                     true -> Fn;
                     false ->
                         Entry = xa_air_blk_name(xa_air_v_blk_at(Blks, 0)),
-                        St = xa_be_wasm_sf_blks(Blks, 0, Nb, Dm, #{}, #{}, #{}, #{}),
+                        P0 = xa_be_wasm_sf_seed_params(xa_air_fn_params(Fn), #{}, #{}),
+                        P1 = xa_be_wasm_sf_seed_params(xa_air_blk_params(xa_air_v_blk_at(Blks, 0)), al_car(P0), al_cdr(P0)),
+                        St = xa_be_wasm_sf_blks(Blks, 0, Nb, Dm, al_car(P1), al_cdr(P1), #{}, #{}),
                         Reach = xa_be_wasm_cfg_reach([Entry], #{}, al_nth(3, St)),
                         Rcfg = xa_be_wasm_build_reach_cfg(Blks, 0, Nb, Reach, al_nth(3, St), #{}, #{}, #{}),
                         Sg = xa_be_wasm_seed_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), #{}),
                         Eff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), Sg),
+                        Fg = xa_be_wasm_seed_fix_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), #{}),
+                        Feff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), Fg),
                         Sm = xa_be_wasm_bparam_strs(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Eff, al_nth(0, St)),
                         xa_air_mk_fn(
                             xa_air_fn_name(Fn),
@@ -5091,7 +5390,7 @@ xa_be_wasm_spec_print_fns(Fns, Dm, Acc) ->
                             xa_air_fn_rets(Fn),
                             xa_air_fn_effects(Fn),
                             xa_air_fn_caps(Fn),
-                            xa_be_wasm_spec_blks(Blks, 0, Nb, Reach, Eff, Sm, al_nth(1, St), nil),
+                            xa_be_wasm_spec_blks(Blks, 0, Nb, Reach, Eff, Feff, Sm, al_nth(1, St), nil),
                             xa_air_fn_valtbl(Fn),
                             xa_air_fn_valord(Fn),
                             xa_air_fn_blkidx(Fn),
