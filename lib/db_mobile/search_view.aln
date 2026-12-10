@@ -5,14 +5,17 @@
 (module db_mobile.search_view
   (export
     CompactSeg compactseg-seg-id compactseg-nf compactseg-nd compactseg-nt compactseg-np12
+    compactseg-rk-has compactseg-rk-col compactseg-rk-desc compactseg-live-n
     compactseg-doc-pks compactseg-doc-has-rank compactseg-doc-rank-vals compactseg-doc-norms compactseg-doc-dsums
+    compactseg-doc-term-offs compactseg-doc-term-tids
     compactseg-terms compactseg-post-off compactseg-post-ords compactseg-fast-tf2 compactseg-post-tfp
     compactseg-post-tf-flat compactseg-term-max-tf compactseg-field-min-dl
     compactseg-p12-keys compactseg-p12-post-off compactseg-p12-post-ords
     compactseg-p12-top-off compactseg-p12-top-ords compactseg-deleted compactseg-term-del-adj
-    cseg-with-delete cseg-live-count cseg-find-pk cseg-find-p12 cseg-doc-terms-list cseg-doc-norms-vec
+    cseg-with-delete cseg-find-pk cseg-find-p12 cseg-doc-terms-list cseg-doc-has-prefix-p cseg-doc-norms-vec
     cseg-posting-tfs-at cseg-posting-fmask-at cseg-term-live-df cseg-binsearch-ord
-    cseg-build-from-rows
+    cseg-build-from-rows cseg-encode-valid-p cseg-admf-payload-upper
+    cseg-add-slice-pks cseg-add-slice-pks-restricted cseg-add-range-pks cseg-add-range-pks-restricted
     cseg-matches-single cseg-matches-two-tok cseg-matches-multi
     cseg-srank-p12 cseg-bm25-single-prefix cseg-bm25-two-tok-p12 cseg-bm25-two-tok-p3
     cseg-bm25-exact-single cseg-cmp-ord-rank cseg-encode-sections
@@ -35,11 +38,17 @@
     (nd i64)
     (nt i64)
     (np12 i64)
+    (rk-has bool)
+    (rk-col i64)
+    (rk-desc bool)
+    (live-n i64)
     (doc-pks i64-vec)
     (doc-has-rank u8-vec)
     (doc-rank-vals i64-vec)
     (doc-norms u8-vec)
     (doc-dsums i32-vec)
+    (doc-term-offs i32-vec)
+    (doc-term-tids i32-vec)
     (terms (vec str))
     (post-off i32-vec)
     (post-ords i32-vec)
@@ -59,10 +68,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Primitive Accessors, Binary Search & Exact Static-Rank / BM25 Helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Count live (non-deleted) docs in compact segment `cs`.
-  (def cseg-live-count ((cs CompactSeg)) -> i64
-    (fx- (compactseg-nd cs) (len (map-keys (compactseg-deleted cs)))))
 
   ;; Binary search ascending `i64-vec` `pks` in `[lo, hi)` for `pk`, returning ordinal or -1 (100% tail-recursive).
   (def- binsearch-i64 ((v i64-vec) (key i64) (lo i64) (hi i64)) -> i64
@@ -112,18 +117,30 @@
     (let ((nf (compactseg-nf cs)))
       (copy-doc-norms (compactseg-doc-norms cs) (fx* ord nf) 0 nf (vec-make nf 0))))
 
-  ;; Collect all terms containing `ord` by binary-searching postings across `ti..nt` (100% tail-recursive).
-  (def- collect-ord-terms ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64)
-                           (ord i64) (acc (list str))) -> (list str)
-    (if (fx>= ti nt)
+  ;; Collect distinct terms of ordinal `ord` directly from per-doc CSR `[k..hi)` (O(doc_terms), 100% tail-recursive).
+  (def- collect-doc-csr-terms ((terms (vec str)) (dttids i32-vec) (k i64) (hi i64) (acc (list str))) -> (list str)
+    (if (fx>= k hi)
       (reverse acc)
-      (let ((found (fx>= (cseg-binsearch-ord pords ord (i32-vec-ref poff ti) (i32-vec-ref poff (fx+ ti 1))) 0)))
-        (collect-ord-terms terms poff pords (fx+ ti 1) nt ord (if found (cons (vec-ref terms ti) acc) acc)))))
+      (collect-doc-csr-terms terms dttids (fx+ k 1) hi (cons (vec-ref terms (i32-vec-ref dttids k)) acc))))
 
-  ;; Return distinct terms list for document ordinal `ord` (on-demand via postings binary search).
+  ;; Return distinct terms list for document ordinal `ord` in O(doc_terms) via per-doc CSR.
   (def cseg-doc-terms-list ((cs CompactSeg) (ord i64)) -> (list str)
-    (collect-ord-terms (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
-                       0 (compactseg-nt cs) ord nil))
+    (let ((dto (compactseg-doc-term-offs cs)))
+      (collect-doc-csr-terms (compactseg-terms cs) (compactseg-doc-term-tids cs)
+                             (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) nil)))
+
+  ;; Check whether any term of ordinal `ord` starts with `pref` directly on CSR `[k..hi)` (zero list alloc).
+  (def- doc-csr-has-prefix-loop ((terms (vec str)) (dttids i32-vec) (k i64) (hi i64) (pref str)) -> bool
+    (cond
+      ((fx>= k hi) nil)
+      ((su/str-has-prefix-p (vec-ref terms (i32-vec-ref dttids k)) pref) t)
+      (t (doc-csr-has-prefix-loop terms dttids (fx+ k 1) hi pref))))
+
+  ;; True iff document ordinal `ord` in `cs` contains any term starting with `pref` (O(doc_terms), zero alloc).
+  (def cseg-doc-has-prefix-p ((cs CompactSeg) (ord i64) (pref str)) -> bool
+    (let ((dto (compactseg-doc-term-offs cs)))
+      (doc-csr-has-prefix-loop (compactseg-terms cs) (compactseg-doc-term-tids cs)
+                               (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1)) pref)))
 
   ;; Return field bitmask for posting index `pi` in `cs`.
   (def cseg-posting-fmask-at ((cs CompactSeg) (pi i64)) -> i64
@@ -154,32 +171,36 @@
            (adj (if (has adj-m tm) (get adj-m tm) 0)))
       (fx- raw-df adj)))
 
-  ;; Bump `term-del-adj` for all terms containing deleted ordinal `ord` in `cs` (100% tail-recursive).
-  (def- bump-adj-ord ((terms (vec str)) (poff i32-vec) (pords i32-vec) (ti i64) (nt i64)
-                      (ord i64) (adj (map str i64))) -> (map str i64)
-    (cond
-      ((fx>= ti nt) adj)
-      ((fx>= (cseg-binsearch-ord pords ord (i32-vec-ref poff ti) (i32-vec-ref poff (fx+ ti 1))) 0)
-       (let* ((tm (vec-ref terms ti)) (c (if (has adj tm) (get adj tm) 0)))
-         (bump-adj-ord terms poff pords (fx+ ti 1) nt ord (put adj tm (fx+ c 1)))))
-      (t (bump-adj-ord terms poff pords (fx+ ti 1) nt ord adj))))
+  ;; Bump `term-del-adj` for each term of deleted ordinal `ord` via per-doc CSR `[k..hi)` (O(doc_terms), tail-rec).
+  (def- bump-adj-csr ((terms (vec str)) (dttids i32-vec) (k i64) (hi i64) (adj (map str i64))) -> (map str i64)
+    (if (fx>= k hi)
+      adj
+      (let* ((tm (vec-ref terms (i32-vec-ref dttids k)))
+             (c (if (has adj tm) (get adj tm) 0)))
+        (bump-adj-csr terms dttids (fx+ k 1) hi (put adj tm (fx+ c 1))))))
 
-  ;; Return updated `CompactSeg` with ordinal `ord` marked deleted and `term-del-adj` updated.
+  ;; Return updated `CompactSeg` with ordinal `ord` marked deleted in O(doc_terms) and `live-n` decremented in O(1).
   (def cseg-with-delete ((cs CompactSeg) (ord i64)) -> CompactSeg
-    (let ((adj1 (bump-adj-ord (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
-                              0 (compactseg-nt cs) ord (compactseg-term-del-adj cs))))
-      (make-compactseg (compactseg-seg-id cs) (compactseg-nf cs) (compactseg-nd cs)
-                       (compactseg-nt cs) (compactseg-np12 cs)
-                       (compactseg-doc-pks cs) (compactseg-doc-has-rank cs)
-                       (compactseg-doc-rank-vals cs) (compactseg-doc-norms cs)
-                       (compactseg-doc-dsums cs) (compactseg-terms cs)
-                       (compactseg-post-off cs) (compactseg-post-ords cs)
-                       (compactseg-fast-tf2 cs) (compactseg-post-tfp cs)
-                       (compactseg-post-tf-flat cs) (compactseg-term-max-tf cs)
-                       (compactseg-field-min-dl cs) (compactseg-p12-keys cs)
-                       (compactseg-p12-post-off cs) (compactseg-p12-post-ords cs)
-                       (compactseg-p12-top-off cs) (compactseg-p12-top-ords cs)
-                       (put (compactseg-deleted cs) ord t) adj1)))
+    (if (has (compactseg-deleted cs) ord)
+      cs
+      (let* ((dto (compactseg-doc-term-offs cs))
+             (adj1 (bump-adj-csr (compactseg-terms cs) (compactseg-doc-term-tids cs)
+                                 (i32-vec-ref dto ord) (i32-vec-ref dto (fx+ ord 1))
+                                 (compactseg-term-del-adj cs))))
+        (make-compactseg (compactseg-seg-id cs) (compactseg-nf cs) (compactseg-nd cs)
+                         (compactseg-nt cs) (compactseg-np12 cs)
+                         (compactseg-rk-has cs) (compactseg-rk-col cs) (compactseg-rk-desc cs)
+                         (fx- (compactseg-live-n cs) 1)
+                         (compactseg-doc-pks cs) (compactseg-doc-has-rank cs)
+                         (compactseg-doc-rank-vals cs) (compactseg-doc-norms cs)
+                         (compactseg-doc-dsums cs) dto (compactseg-doc-term-tids cs)
+                         (compactseg-terms cs) (compactseg-post-off cs) (compactseg-post-ords cs)
+                         (compactseg-fast-tf2 cs) (compactseg-post-tfp cs)
+                         (compactseg-post-tf-flat cs) (compactseg-term-max-tf cs)
+                         (compactseg-field-min-dl cs) (compactseg-p12-keys cs)
+                         (compactseg-p12-post-off cs) (compactseg-p12-post-ords cs)
+                         (compactseg-p12-top-off cs) (compactseg-p12-top-ords cs)
+                         (put (compactseg-deleted cs) ord t) adj1))))
 
   ;; Compare two ordinals `a` and `b` by static rank, then PK ascending (-1, 0, +1; exact section 7.4).
   (def cseg-cmp-ord-rank ((pks i64-vec) (hr u8-vec) (rv i64-vec) (dsums i32-vec)
@@ -438,6 +459,30 @@
     (sums i64-vec)
     (mdl i32-vec))
 
+  ;; Extract packed `(tf0, tf1)` pairs from `tfp-v[i..tot)` into reversed TF list on `fast2 -> gen` transition.
+  (def- unpack-fast2-tffs ((tfp-v i32-vec) (i i64) (tot i64) (nf i64) (tff-rev (list (vec i64)))) -> (list (vec i64))
+    (if (fx>= i tot)
+      tff-rev
+      (let* ((v (i32-vec-ref tfp-v i))
+             (tf0 (fxand v 16383))
+             (tf1 (fxand (fxshr v 14) 16383))
+             (v0 (vec-set (vec-make nf 0) 0 tf0))
+             (tv (if (fx> nf 1) (vec-set v0 1 tf1) v0)))
+        (unpack-fast2-tffs tfp-v (fx+ i 1) tot nf (cons tv tff-rev)))))
+
+  ;; Copy fmasks from packed `src[i..tot)` into fresh `!i32-vec` `dst` on `fast2 -> gen` transition (tail-rec).
+  (def- unpack-fast2-fmasks! ((src i32-vec) (i i64) (tot i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i tot)
+      dst
+      (unpack-fast2-fmasks! src (fx+ i 1) tot (i32-vec-set dst i (fxshr (i32-vec-ref src i) 28)))))
+
+  ;; Build general `(vec i64)` TF vector for current posting when `ok2 = nil`.
+  (def- cur-posting-tfs-vec ((use-tm2 bool) (nf i64) (tf0 i64) (tf1 i64) (tfs0 (vec i64))) -> (vec i64)
+    (if use-tm2
+      (let ((v0 (vec-set (vec-make nf 0) 0 tf0)))
+        (if (fx> nf 1) (vec-set v0 1 tf1) v0))
+      tfs0))
+
   ;; Pass 1 unified tail-recursive state machine: 100% static `!` FBIP on every vector and `!map` (zero strbuf copy!).
   (def- build-pass1-loop ((rows (list (pair i64 (vec dbt/DbVal)))) (cur-ks (list str))
                           (cur-tm (map str (vec i64))) (cur-tm2 (map str i64)) (use-tm2 bool)
@@ -459,31 +504,31 @@
               (v2 (if use-tm2 (get cur-tm2 w) 0))
               (tfs0 (if use-tm2 (vec-make 0 0) (get cur-tm w)))
               (tf0 (if use-tm2 (fxand v2 16777215) (vec-ref tfs0 0)))
-              (tf1
-                (cond
-                  (use-tm2 (fxshr v2 24))
-                  ((fx> nf 1) (vec-ref tfs0 1))
-                  (t 0)))
+              (tf1 (cond (use-tm2 (fxshr v2 24)) ((fx> nf 1) (vec-ref tfs0 1)) (t 0)))
               (fm (if use-tm2 (fxor (if (fx> tf0 0) 1 0) (if (fx> tf1 0) 2 0)) (su/tfs-fmask tfs0 0 nf 0)))
               (ok2 (and fast2 (fx<= nf 2) (fx< tf0 16384) (fx< tf1 16384)))
               (pk-tf (if ok2 (fxor (fxshl fm 28) (fxor (fxshl tf1 14) tf0)) fm))
-              (tff1 (if ok2
-                      tff-rev
-                      (let ((tv (if use-tm2
-                                  (let ((v0 (vec-set (vec-make nf 0) 0 tf0)))
-                                    (if (fx> nf 1) (vec-set v0 1 tf1) v0))
-                                  tfs0)))
-                        (cons tv tff-rev))))
               ((tids0 !i32-vec) (ensure-i32-cap! tids-v tot))
               ((tids1 !i32-vec) (i32-vec-set tids0 tot tid))
-              ((tfp0 !i32-vec) (ensure-i32-cap! tfp-v tot))
-              ((tfp1 !i32-vec) (i32-vec-set tfp0 tot pk-tf))
               (tot1 (fx+ tot 1))
               (nxt-ks (cdr cur-ks))
               ((dto1 !i32-vec) (if (null nxt-ks) (i32-vec-set dto ord tot1) dto)))
-         (build-pass1-loop rows nxt-ks cur-tm cur-tm2 use-tm2 ord col-idxs nf rk-has rk-col
-                           pks hr rv norms dsums dto1 sums mdl t2id1 trev1 nt1 tdf1
-                           tids1 tfp1 tot1 ok2 tff1)))
+         (if (and fast2 (not ok2))
+           (let* ((tfp-ro tfp-v)
+                  (tff-b (unpack-fast2-tffs tfp-ro 0 tot nf tff-rev))
+                  (tff1 (cons (cur-posting-tfs-vec use-tm2 nf tf0 tf1 tfs0) tff-b))
+                  (cap (let ((n (i32-vec-len tfp-ro))) (if (fx> n tot) n (fx+ tot 1))))
+                  ((tfp-b !i32-vec) (unpack-fast2-fmasks! tfp-ro 0 tot (i32-vec-make cap 0)))
+                  ((tfp1 !i32-vec) (i32-vec-set tfp-b tot pk-tf)))
+             (build-pass1-loop rows nxt-ks cur-tm cur-tm2 use-tm2 ord col-idxs nf rk-has rk-col
+                               pks hr rv norms dsums dto1 sums mdl t2id1 trev1 nt1 tdf1
+                               tids1 tfp1 tot1 nil tff1))
+           (let* ((tff1 (if ok2 tff-rev (cons (cur-posting-tfs-vec use-tm2 nf tf0 tf1 tfs0) tff-rev)))
+                  ((tfp0 !i32-vec) (ensure-i32-cap! tfp-v tot))
+                  ((tfp1 !i32-vec) (i32-vec-set tfp0 tot pk-tf)))
+             (build-pass1-loop rows nxt-ks cur-tm cur-tm2 use-tm2 ord col-idxs nf rk-has rk-col
+                               pks hr rv norms dsums dto1 sums mdl t2id1 trev1 nt1 tdf1
+                               tids1 tfp1 tot1 ok2 tff1)))))
       ((null rows)
        (values 0 (make-docbufs pks hr rv norms dsums dto sums mdl)
                (make-pass1res trev nt tdf tids-v tfp-v tot fast2 tff-rev)))
@@ -578,19 +623,20 @@
                            (vec-set sterms i tm) (i32-vec-set o2n otid i)
                            (i32-vec-set poff i off)))))
 
-  ;; Pass 2 (`fast-tf2`): scatter all postings into sorted CSR arrays with 100% static `!` FBIP (zero `dttids`!).
+  ;; Pass 2 (`fast-tf2`): scatter all postings into sorted CSR arrays + per-doc sorted `dttids` (100% `!` FBIP).
   (def- scatter-all-fast2 ((ord i64) (nd i64) (k i64) (nf i64) (dto i32-vec) (o2n i32-vec)
-                           (tids-v i32-vec) (tfp-v i32-vec)
+                           (tids-v i32-vec) (tfp-v i32-vec) (dttids !i32-vec)
                            (wcur !i32-vec) (pords !i32-vec) (ptfp !i32-vec) (mtf !i32-vec))
-      -> (values i32-vec i32-vec i32-vec)
+      -> (values i32-vec i32-vec i32-vec i32-vec)
     (cond
-      ((fx>= ord nd) (values pords ptfp mtf))
+      ((fx>= ord nd) (values dttids pords ptfp mtf))
       ((fx>= k (i32-vec-ref dto (fx+ ord 1)))
-       (scatter-all-fast2 (fx+ ord 1) nd k nf dto o2n tids-v tfp-v wcur pords ptfp mtf))
+       (scatter-all-fast2 (fx+ ord 1) nd k nf dto o2n tids-v tfp-v dttids wcur pords ptfp mtf))
       (t
        (let* ((stid (i32-vec-ref o2n (i32-vec-ref tids-v k)))
               (tfp (i32-vec-ref tfp-v k))
               (w (i32-vec-ref wcur stid))
+              ((dttids1 !i32-vec) (i32-vec-set dttids k stid))
               ((wcur1 !i32-vec) (i32-vec-set wcur stid (fx+ w 1)))
               ((pords1 !i32-vec) (i32-vec-set pords w ord))
               ((ptfp1 !i32-vec) (i32-vec-set ptfp w tfp))
@@ -603,7 +649,7 @@
                                      (i32-vec-set mtf0 (fx+ mb 1) tf1)
                                      mtf0))
                                  mtf0)))
-         (scatter-all-fast2 ord nd (fx+ k 1) nf dto o2n tids-v tfp-v wcur1 pords1 ptfp1 mtf1)))))
+         (scatter-all-fast2 ord nd (fx+ k 1) nf dto o2n tids-v tfp-v dttids1 wcur1 pords1 ptfp1 mtf1)))))
 
   ;; Write `nf` TFs of one general posting into `!i32-vec` `flat` in-place (100% tail-recursive).
   (def- write-gen-flat! ((tfs (vec i64)) (wbase i64) (f i64) (nf i64) (flat !i32-vec)) -> !i32-vec
@@ -617,26 +663,27 @@
         (update-gen-mtf! tfs mbase (fx+ f 1) nf
                          (if (fx> tf (i32-vec-ref mtf (fx+ mbase f))) (i32-vec-set mtf (fx+ mbase f) tf) mtf)))))
 
-  ;; Pass 2 (general `nf` or large TF): scatter postings with 100% static `!` FBIP (zero `dttids`!).
+  ;; Pass 2 (general `nf` or large TF): scatter postings + per-doc sorted `dttids` (100% static `!` FBIP).
   (def- scatter-all-gen ((ord i64) (nd i64) (k i64) (nf i64) (dto i32-vec) (o2n i32-vec)
-                         (tids-v i32-vec) (tfp-v i32-vec) (tffs (list (vec i64)))
+                         (tids-v i32-vec) (tfp-v i32-vec) (tffs (list (vec i64))) (dttids !i32-vec)
                          (wcur !i32-vec) (pords !i32-vec) (ptfp !i32-vec) (pflat !i32-vec) (mtf !i32-vec))
-      -> (values i32-vec i32-vec i32-vec i32-vec)
+      -> (values i32-vec i32-vec i32-vec i32-vec i32-vec)
     (cond
-      ((fx>= ord nd) (values pords ptfp pflat mtf))
+      ((fx>= ord nd) (values dttids pords ptfp pflat mtf))
       ((fx>= k (i32-vec-ref dto (fx+ ord 1)))
-       (scatter-all-gen (fx+ ord 1) nd k nf dto o2n tids-v tfp-v tffs wcur pords ptfp pflat mtf))
+       (scatter-all-gen (fx+ ord 1) nd k nf dto o2n tids-v tfp-v tffs dttids wcur pords ptfp pflat mtf))
       (t
        (let* ((stid (i32-vec-ref o2n (i32-vec-ref tids-v k)))
               (fm (i32-vec-ref tfp-v k))
               (w (i32-vec-ref wcur stid))
+              ((dttids1 !i32-vec) (i32-vec-set dttids k stid))
               ((wcur1 !i32-vec) (i32-vec-set wcur stid (fx+ w 1)))
               ((pords1 !i32-vec) (i32-vec-set pords w ord))
               ((ptfp1 !i32-vec) (i32-vec-set ptfp w fm))
               ((pflat1 !i32-vec) (write-gen-flat! (car tffs) (fx* w nf) 0 nf pflat))
               ((mtf1 !i32-vec) (update-gen-mtf! (car tffs) (fx* stid nf) 0 nf mtf)))
          (scatter-all-gen ord nd (fx+ k 1) nf dto o2n tids-v tfp-v (cdr tffs)
-                          wcur1 pords1 ptfp1 pflat1 mtf1)))))
+                          dttids1 wcur1 pords1 ptfp1 pflat1 mtf1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pass 3: Bitset Streaming `pref12-postings` & Single-Pass `pref12-top200`
@@ -762,19 +809,6 @@
         (flatten-p12 (cdr xs) (fx+ i 1) (fx+ off n)
                      (vec-set ks i (car pr)) (i32-vec-set poff i off)
                      (copy-i32-at v 0 n pords off)))))
-
-  ;; Map each sorted term `0..nt-1` to its 1-cp and 2-cp indices in `p12-keys` (100% tail-recursive).
-  (def- map-terms-to-p12 ((terms (vec str)) (p12-ks (vec str)) (ti i64) (nt i64)
-                          (tp1 !i32-vec) (tp2 !i32-vec)) -> (values i32-vec i32-vec)
-    (if (fx>= ti nt)
-      (values tp1 tp2)
-      (let* ((tm (vec-ref terms ti))
-             (p1 (su/prefix-cps tm 1))
-             (p2 (su/prefix-cps tm 2))
-             (i1 (if (null p1) -1 (su/find-exact-term p12-ks p1)))
-             (i2 (if (null p2) -1 (su/find-exact-term p12-ks p2))))
-        (map-terms-to-p12 terms p12-ks (fx+ ti 1) nt
-                          (i32-vec-set tp1 ti i1) (i32-vec-set tp2 ti i2)))))
 
   ;; Fill identity ordinal array `[0..nd)` for in-place bottom-up merge sort (100% tail-recursive).
   (def- fill-iota-i32 ((i i64) (nd i64) (out !i32-vec)) -> !i32-vec
@@ -931,15 +965,15 @@
                       (fill-sorted-terms sorted-tps 0 0 (pass1res-tdf p1r)
                                          (vec-make nt "") (i32-vec-make nt 0) (i32-vec-make (fx+ nt 1) 0))
                   (let (((wcur0 !i32-vec) (copy-i32-prefix poff 0 nt (i32-vec-make nt 0))))
-                    (bind (pords ptfp pflat mtf)
+                    (bind (dttids pords ptfp pflat mtf)
                           (if fast2
-                            (bind (po pt mf)
+                            (bind (dt po pt mf)
                                   (scatter-all-fast2 0 nd 0 nf dto o2n (pass1res-tids-v p1r) (pass1res-tfp-v p1r)
-                                                     wcur0 (i32-vec-make tot 0) (i32-vec-make tot 0)
-                                                     (i32-vec-make (fx* nt nf) 0))
-                              (values po pt (i32-vec-make 0 0) mf))
+                                                     (i32-vec-make tot 0) wcur0 (i32-vec-make tot 0)
+                                                     (i32-vec-make tot 0) (i32-vec-make (fx* nt nf) 0))
+                              (values dt po pt (i32-vec-make 0 0) mf))
                             (scatter-all-gen 0 nd 0 nf dto o2n (pass1res-tids-v p1r) (pass1res-tfp-v p1r)
-                                             (reverse (pass1res-tff-rev p1r)) wcur0
+                                             (reverse (pass1res-tff-rev p1r)) (i32-vec-make tot 0) wcur0
                                              (i32-vec-make tot 0) (i32-vec-make tot 0)
                                              (i32-vec-make (fx* tot nf) 0) (i32-vec-make (fx* nt nf) 0)))
                       (let* ((nw (fx/ (fx+ nd 31) 32))
@@ -959,7 +993,8 @@
                                                     (i32-vec-make (fx+ np12 1) 0) 0)
                               (let* ((p12-tords (build-top200-heap-loop 0 np12 p12-poff p12-pords p12-toff o2r
                                                                         (i32-vec-make top-tot 0)))
-                                     (cs (make-compactseg seg-id nf nd nt np12 pks hr rv norms dsums
+                                     (cs (make-compactseg seg-id nf nd nt np12 rk-has rk-col rk-desc nd
+                                                          pks hr rv norms dsums dto dttids
                                                           sterms poff pords fast2 ptfp pflat mtf mdl
                                                           p12-ks p12-poff p12-pords p12-toff p12-tords
                                                           (map) (map))))
@@ -1704,4 +1739,102 @@
   ;; Lazy materializer for legacy `searchseg-pref12-top200` on a `CompactSeg`.
   (def cseg-mat-p12-top ((cs CompactSeg)) -> (map str (list i64))
     (mat-p12-loop (compactseg-p12-keys cs) (compactseg-p12-top-off cs) (compactseg-p12-top-ords cs)
-                  0 (compactseg-np12 cs) (map))))
+                  0 (compactseg-np12 cs) (map)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compact-Native PK Collectors, ADMF Byte Upper Bound & Encode Pre-Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Add live PKs from `ords[i..hi)` into `acc` without materializing boxed docs or postings (tail-rec).
+  (def cseg-add-slice-pks ((ords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (map i64 bool))
+                           (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i hi)
+      acc
+      (let ((ord (i32-vec-ref ords i)))
+        (if (has del ord)
+          (cseg-add-slice-pks ords (fx+ i 1) hi pks del acc)
+          (cseg-add-slice-pks ords (fx+ i 1) hi pks del (put acc (i64-vec-ref pks ord) t))))))
+
+  ;; Add live PKs from `ords[i..hi)` restricted to `allow` without boxed materialization (tail-rec).
+  (def cseg-add-slice-pks-restricted ((ords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (map i64 bool))
+                                      (allow (map i64 bool)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i hi)
+      acc
+      (let ((ord (i32-vec-ref ords i)))
+        (if (has del ord)
+          (cseg-add-slice-pks-restricted ords (fx+ i 1) hi pks del allow acc)
+          (let ((pk (i64-vec-ref pks ord)))
+            (cseg-add-slice-pks-restricted ords (fx+ i 1) hi pks del allow (if (has allow pk) (put acc pk t) acc)))))))
+
+  ;; Add live PKs across term range `[ti..hi)` in `cs` (zero boxed materialization, tail-rec).
+  (def cseg-add-range-pks ((cs CompactSeg) (ti i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= ti hi)
+      acc
+      (let ((po (compactseg-post-off cs)))
+        (cseg-add-range-pks cs (fx+ ti 1) hi
+                            (cseg-add-slice-pks (compactseg-post-ords cs) (i32-vec-ref po ti)
+                                                (i32-vec-ref po (fx+ ti 1)) (compactseg-doc-pks cs)
+                                                (compactseg-deleted cs) acc)))))
+
+  ;; Add live PKs across term range `[ti..hi)` in `cs` restricted to `allow` (tail-rec).
+  (def cseg-add-range-pks-restricted ((cs CompactSeg) (ti i64) (hi i64) (allow (map i64 bool))
+                                      (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= ti hi)
+      acc
+      (let ((po (compactseg-post-off cs)))
+        (cseg-add-range-pks-restricted cs (fx+ ti 1) hi allow
+                                       (cseg-add-slice-pks-restricted (compactseg-post-ords cs) (i32-vec-ref po ti)
+                                                                      (i32-vec-ref po (fx+ ti 1))
+                                                                      (compactseg-doc-pks cs) (compactseg-deleted cs)
+                                                                      allow acc)))))
+
+  ;; Sum conservative upper-bound term-block & posting bytes across `[ti..nt)` on CSR arrays (tail-rec).
+  (def- cseg-terms-bytes-ub ((terms (vec str)) (poff i32-vec) (ti i64) (nt i64) (nf i64) (acc i64)) -> i64
+    (if (fx>= ti nt)
+      acc
+      (let* ((tlen (len (vec-ref terms ti)))
+             (df (fx- (i32-vec-ref poff (fx+ ti 1)) (i32-vec-ref poff ti))))
+        (cseg-terms-bytes-ub terms poff (fx+ ti 1) nt nf
+                             (fx+ acc (fx+ (fx+ 20 tlen) (fx* df (fx+ 8 (fx* nf 5)))))))))
+
+  ;; Sum conservative upper-bound pref12 bytes across `[p..np12)` on CSR arrays (tail-rec).
+  (def- cseg-p12-bytes-ub ((poff i32-vec) (toff i32-vec) (p i64) (np12 i64) (acc i64)) -> i64
+    (if (fx>= p np12)
+      acc
+      (let ((pc (fx- (i32-vec-ref poff (fx+ p 1)) (i32-vec-ref poff p)))
+            (tc (fx- (i32-vec-ref toff (fx+ p 1)) (i32-vec-ref toff p))))
+        (cseg-p12-bytes-ub poff toff (fx+ p 1) np12 (fx+ acc (fx+ 28 (fx* (fx+ pc tc) 5)))))))
+
+  ;; Conservative ADMF v1 payload upper bound for `CompactSeg` in O(nt + np12) with zero materialization.
+  (def cseg-admf-payload-upper ((cs CompactSeg)) -> i64
+    (let* ((nf (compactseg-nf cs)) (nt (compactseg-nt cs)) (np12 (compactseg-np12 cs))
+           (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
+           (nb (if (fx= nt 0) 0 (fx/ (fx+ nt 15) 16)))
+           (doc-ub (fx* (compactseg-live-n cs) stride))
+           (tb-po-ub (cseg-terms-bytes-ub (compactseg-terms cs) (compactseg-post-off cs) 0 nt nf 0))
+           (p12-ub (cseg-p12-bytes-ub (compactseg-p12-post-off cs) (compactseg-p12-top-off cs) 0 np12 0)))
+      (fx+ doc-ub (fx+ (fx* nb 12) (fx+ 8 (fx+ tb-po-ub p12-ub))))))
+
+  ;; Verify every term in `terms[i..nt)` fits `[1, max-bytes]` (100% tail-recursive).
+  (def- cseg-terms-len-ok-p ((terms (vec str)) (i i64) (nt i64) (max-bytes i64)) -> bool
+    (if (fx>= i nt)
+      t
+      (let ((tl (len (vec-ref terms i))))
+        (if (or (fx< tl 1) (fx> tl max-bytes))
+          nil
+          (cseg-terms-len-ok-p terms (fx+ i 1) nt max-bytes)))))
+
+  ;; Verify every `term-max-tf[i..n)` fits `[0, max-tf]` (guarantees every posting TF <= max-tf; tail-rec).
+  (def- cseg-max-tf-ok-p ((mtf i32-vec) (i i64) (n i64) (max-tf i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((v (i32-vec-ref mtf i)))
+        (if (or (fx< v 0) (fx> v max-tf))
+          nil
+          (cseg-max-tf-ok-p mtf (fx+ i 1) n max-tf)))))
+
+  ;; Verify `CompactSeg` terms (1..max-term-bytes) and TFs (<= max-tf) satisfy ADMF v1 bounds in O(nt * nf).
+  (def cseg-encode-valid-p ((cs CompactSeg) (max-term-bytes i64) (max-tf i64)) -> bool
+    (let ((nt (compactseg-nt cs)) (nf (compactseg-nf cs)))
+      (and (cseg-terms-len-ok-p (compactseg-terms cs) 0 nt max-term-bytes)
+           (cseg-max-tf-ok-p (compactseg-term-max-tf cs) 0 (fx* nt nf) max-tf)))))
