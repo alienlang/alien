@@ -11,15 +11,16 @@
  * 0 disables): f32 / bf16, sum (f32 accumulation, one final rounding) and max, in or out of place. Everything
  * else (mean, other dtypes, larger tensors, eager collectives) stays on NCCL. Device side: rt_dist_oneshot_ptx.h.
  *
- * Transports (ALIEN_ML_DIST_ONESHOT_TRANSPORT=auto|host|p2p, default auto):
+ * Transports (ALIEN_ML_DIST_ONESHOT_TRANSPORT=auto|host|p2p|multimem, default auto):
+ *  - multimem: NVSwitch-5 hardware multicast (cuMulticastCreate + PTX 8.x multimem.ld_reduce / multimem.red,
+ *    Blackwell cc >= 10, default 512 KiB; falling back to p2p or host clamps back to 64 KiB).
  *  - host: one POSIX shm segment per group (created by rank 0, opened by name by every rank, registered
  *    DEVICEMAP|PORTABLE, unlinked once every rank reported its mapping), both write target and read region.
  *  - p2p: push model over CUDA IPC: every rank's region lives in its own device memory, peers write into it
- *    (posted PCIe writes) and every rank polls only its own flags. Measured safe after peer death on this box:
+ *    (posted writes) and every rank polls only its own flags. Measured safe after peer death:
  *    the driver keeps an exported allocation alive while it is imported (a SIGKILLed exporter's buffer stays
  *    writable by the importer, no Xid, a fresh process allocating on that GPU sees none of the writes).
- *  - auto = host first (measured 2.5-3.3x faster than P2P at 16-64 KiB here: PCIe P2P through the host bridge
- *    of this VM is slow), P2P if the host transport cannot be set up on every rank.
+ *  - auto = multimem when supported on Blackwell NVSwitch, then p2p (on NVLink Blackwell) or host (PCIe).
  *
  * Negotiation (agreed, never a local decision). Every exchange header (RtFxHdr, outside the device gate) carries
  * this rank's byte threshold (os_bytes), transport capability mask (os_tmask) and host identity (os_host = FNV of
@@ -51,9 +52,434 @@
  * if never idle). Zero /dev/shm residue: the segment name is unlinked at the end of setup. */
 
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <poll.h>
 #include <fcntl.h>
+#include <errno.h>
 #include "rt_dist_oneshot_ptx.h"
 #include "rt_dist_twoshot_ptx.h"
+
+/* NVSwitch-5 direct PTX 8.x multimem in-network AllReduce (sm_100+ / sm_103+). */
+static const char RT_MM_PTX[] =
+    ".version 8.5\n"
+    ".target sm_90\n"
+    ".address_size 64\n"
+    "\n"
+    ".visible .entry alien_mm_bf16(\n"
+    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_uc, .param .u64 p_mc,\n"
+    "  .param .u64 p_ctl, .param .u64 p_hctl, .param .u64 p_n, .param .u64 p_slot,\n"
+    "  .param .u64 p_foff, .param .u64 p_tmo, .param .u32 p_W, .param .u32 p_op\n"
+    ")\n"
+    ".maxntid 1024, 1, 1\n"
+    "{\n"
+    "  .reg .pred %p<10>;\n"
+    "  .reg .b32 %r<24>;\n"
+    "  .reg .b64 %rd<28>;\n"
+    "  .reg .b32 %v<4>;\n"
+    "  .shared .align 8 .b64 s_ep;\n"
+    "  .shared .align 4 .b32 s_bad;\n"
+    "  ld.param.u64 %rd0, [p_in];\n"
+    "  ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u64 %rd2, [p_uc];\n"
+    "  ld.param.u64 %rd3, [p_mc];\n"
+    "  ld.param.u64 %rd4, [p_ctl];\n"
+    "  ld.param.u64 %rd5, [p_hctl];\n"
+    "  ld.param.u64 %rd6, [p_n];\n"
+    "  ld.param.u64 %rd7, [p_slot];\n"
+    "  ld.param.u64 %rd8, [p_foff];\n"
+    "  ld.param.u64 %rd9, [p_tmo];\n"
+    "  ld.param.u32 %r0, [p_W];\n"
+    "  ld.param.u32 %r1, [p_op];\n"
+    "  mov.u32 %r2, %tid.x;\n"
+    "  mov.u32 %r3, %ctaid.x;\n"
+    "  mov.u32 %r4, %nctaid.x;\n"
+    "  mov.u32 %r5, %ntid.x;\n"
+    "  setp.eq.u32 %p7, %r1, 2;\n"
+    "  setp.eq.u32 %p8, %r4, 1;\n"
+    "  setp.eq.u64 %p9, %rd6, 0;\n"
+    "  setp.ne.u32 %p0, %r2, 0;\n"
+    "  @%p0 bra L_PRO;\n"
+    "  ld.relaxed.gpu.global.u32 %r6, [%rd4+12];\n"
+    "  ld.relaxed.gpu.global.u64 %rd10, [%rd4];\n"
+    "  mov.u32 %r21, 0;\n"
+    "  setp.eq.u32 %p4, %r3, 0;\n"
+    "  @%p4 ld.relaxed.sys.global.u32 %r21, [%rd5];\n"
+    "  setp.ne.u32 %p1, %r6, 0;\n"
+    "  selp.u32 %r6, 3, 0, %p1;\n"
+    "  st.shared.u32 [s_bad], %r6;\n"
+    "  st.shared.u64 [s_ep], %rd10;\n"
+    "L_PRO:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u64 %rd10, [s_ep];\n"
+    "  ld.shared.u32 %r6, [s_bad];\n"
+    "  setp.ne.u32 %p1, %r6, 0;\n"
+    "  @%p1 bra L_FAIL;\n"
+    "  or.b32 %r7, %r2, %r3;\n"
+    "  setp.ne.u32 %p2, %r7, 0;\n"
+    "  @!%p2 st.relaxed.sys.global.u64 [%rd5+64], %rd10;\n"
+    "  and.b64 %rd11, %rd10, 1;\n"
+    "  mul.lo.u64 %rd12, %rd11, %rd7;\n"
+    "  shl.b64 %rd13, %rd11, 9;\n"
+    "  cvt.u64.u32 %rd17, %r3;\n"
+    "  shl.b64 %rd17, %rd17, 3;\n"
+    "  add.u64 %rd13, %rd13, %rd17;\n"
+    "  add.u64 %rd13, %rd8, %rd13;\n"
+    "  add.u64 %rd14, %rd2, %rd13;\n"
+    "  add.u64 %rd15, %rd3, %rd13;\n"
+    "  cvt.u64.u32 %rd16, %r0;\n"
+    "  setp.eq.u32 %p4, %r3, 0;\n"
+    "  setp.lt.u32 %p3, %r2, 32;\n"
+    "  and.pred %p4, %p4, %p3;\n"
+    "  @!%p4 bra L_CLR_DONE;\n"
+    "  xor.b64 %rd26, %rd11, 1;\n"
+    "  shl.b64 %rd26, %rd26, 9;\n"
+    "  add.u64 %rd26, %rd8, %rd26;\n"
+    "  add.u64 %rd26, %rd2, %rd26;\n"
+    "  cvt.u64.u32 %rd27, %r2;\n"
+    "  shl.b64 %rd27, %rd27, 3;\n"
+    "  add.u64 %rd26, %rd26, %rd27;\n"
+    "  mov.u64 %rd27, 0;\n"
+    "  st.relaxed.sys.global.u64 [%rd26], %rd27;\n"
+    "  st.relaxed.sys.global.u64 [%rd26+256], %rd27;\n"
+    "L_CLR_DONE:\n"
+    "  @%p9 bra L_SSD;\n"
+    "  cvt.u32.u64 %r8, %rd6;\n"
+    "  shr.u32 %r9, %r8, 3;\n"
+    "  shl.b32 %r10, %r9, 3;\n"
+    "  add.u32 %r11, %r9, %r4;\n"
+    "  sub.u32 %r11, %r11, 1;\n"
+    "  div.u32 %r11, %r11, %r4;\n"
+    "  mul.lo.u32 %r12, %r11, %r3;\n"
+    "  add.u32 %r13, %r12, %r11;\n"
+    "  min.u32 %r13, %r13, %r9;\n"
+    "  sub.u32 %r14, %r4, 1;\n"
+    "  setp.eq.u32 %p5, %r3, %r14;\n"
+    "  add.u64 %rd18, %rd2, %rd12;\n"
+    "  add.u64 %rd19, %rd3, %rd12;\n"
+    "  add.u32 %r15, %r12, %r2;\n"
+    "L_SV:\n"
+    "  setp.ge.u32 %p1, %r15, %r13;\n"
+    "  @%p1 bra L_SVD;\n"
+    "  mul.wide.u32 %rd20, %r15, 16;\n"
+    "  add.u64 %rd21, %rd0, %rd20;\n"
+    "  ld.global.v4.u32 {%v0, %v1, %v2, %v3}, [%rd21];\n"
+    "  add.u64 %rd22, %rd18, %rd20;\n"
+    "  st.global.v4.u32 [%rd22], {%v0, %v1, %v2, %v3};\n"
+    "  add.u32 %r15, %r15, %r5;\n"
+    "  bra L_SV;\n"
+    "L_SVD:\n"
+    "  @!%p5 bra L_SSD;\n"
+    "  sub.u32 %r16, %r8, %r10;\n"
+    "  add.u32 %r16, %r16, 1;\n"
+    "  shr.u32 %r16, %r16, 1;\n"
+    "  setp.ge.u32 %p1, %r2, %r16;\n"
+    "  @%p1 bra L_SSD;\n"
+    "  shl.b32 %r17, %r2, 1;\n"
+    "  add.u32 %r17, %r10, %r17;\n"
+    "  add.u32 %r18, %r17, 1;\n"
+    "  setp.lt.u32 %p2, %r18, %r8;\n"
+    "  mul.wide.u32 %rd20, %r17, 2;\n"
+    "  add.u64 %rd21, %rd0, %rd20;\n"
+    "  add.u64 %rd22, %rd18, %rd20;\n"
+    "  @%p2 ld.global.u32 %r19, [%rd21];\n"
+    "  @!%p2 ld.global.u16 %r19, [%rd21];\n"
+    "  @!%p2 and.b32 %r19, %r19, 65535;\n"
+    "  st.global.u32 [%rd22], %r19;\n"
+    "L_SSD:\n"
+    "  bar.sync 0;\n"
+    "L_BAR_ONLY:\n"
+    "  @%p0 bra L_WTD;\n"
+    "  setp.ne.u32 %p4, %r21, 0;\n"
+    "  @%p4 mov.u32 %r6, 1;\n"
+    "  @%p4 st.shared.u32 [s_bad], %r6;\n"
+    "  @%p4 bra L_WTD;\n"
+    "  multimem.red.release.sys.global.add.u64 [%rd15], 1;\n"
+    "L_SPIN_INIT:\n"
+    "  mov.u32 %r22, 0;\n"
+    "  mov.u64 %rd23, %globaltimer;\n"
+    "L_SPIN:\n"
+    "  ld.acquire.sys.global.u64 %rd24, [%rd14];\n"
+    "  setp.ge.u64 %p1, %rd24, %rd16;\n"
+    "  @%p1 bra L_WTD;\n"
+    "  add.u32 %r22, %r22, 1;\n"
+    "  and.b32 %r23, %r22, 15;\n"
+    "  setp.ne.u32 %p1, %r23, 0;\n"
+    "  @%p1 bra L_SPIN;\n"
+    "  ld.relaxed.sys.global.u32 %r23, [%rd5];\n"
+    "  setp.ne.u32 %p1, %r23, 0;\n"
+    "  mov.u32 %r6, 1;\n"
+    "  @%p1 bra L_ABS;\n"
+    "  ld.relaxed.gpu.global.u32 %r23, [%rd4+12];\n"
+    "  setp.ne.u32 %p1, %r23, 0;\n"
+    "  mov.u32 %r6, 3;\n"
+    "  @%p1 bra L_ABS;\n"
+    "  mov.u64 %rd25, %globaltimer;\n"
+    "  sub.u64 %rd25, %rd25, %rd23;\n"
+    "  setp.le.u64 %p1, %rd25, %rd9;\n"
+    "  @%p1 bra L_SPIN;\n"
+    "  mov.u32 %r6, 2;\n"
+    "L_ABS:\n"
+    "  st.shared.u32 [s_bad], %r6;\n"
+    "L_WTD:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u32 %r6, [s_bad];\n"
+    "  setp.ne.u32 %p1, %r6, 0;\n"
+    "  @%p1 bra L_FAIL;\n"
+    "  @%p9 bra L_SKIP_RED;\n"
+    "  add.u32 %r15, %r12, %r2;\n"
+    "L_RV:\n"
+    "  setp.ge.u32 %p1, %r15, %r13;\n"
+    "  @%p1 bra L_RVD;\n"
+    "  mul.wide.u32 %rd20, %r15, 16;\n"
+    "  add.u64 %rd21, %rd19, %rd20;\n"
+    "  @!%p7 multimem.ld_reduce.relaxed.sys.global.add.acc::f32.v4.bf16x2 {%v0, %v1, %v2, %v3}, [%rd21];\n"
+    "  @%p7  multimem.ld_reduce.relaxed.sys.global.max.v4.bf16x2 {%v0, %v1, %v2, %v3}, [%rd21];\n"
+    "  add.u64 %rd22, %rd1, %rd20;\n"
+    "  st.global.v4.u32 [%rd22], {%v0, %v1, %v2, %v3};\n"
+    "  add.u32 %r15, %r15, %r5;\n"
+    "  bra L_RV;\n"
+    "L_RVD:\n"
+    "  @!%p5 bra L_RSD;\n"
+    "  sub.u32 %r16, %r8, %r10;\n"
+    "  add.u32 %r16, %r16, 1;\n"
+    "  shr.u32 %r16, %r16, 1;\n"
+    "  setp.ge.u32 %p1, %r2, %r16;\n"
+    "  @%p1 bra L_RSD;\n"
+    "  shl.b32 %r17, %r2, 1;\n"
+    "  add.u32 %r17, %r10, %r17;\n"
+    "  add.u32 %r18, %r17, 1;\n"
+    "  setp.lt.u32 %p2, %r18, %r8;\n"
+    "  mul.wide.u32 %rd20, %r17, 2;\n"
+    "  add.u64 %rd21, %rd19, %rd20;\n"
+    "  add.u64 %rd22, %rd1, %rd20;\n"
+    "  @!%p7 multimem.ld_reduce.relaxed.sys.global.add.acc::f32.bf16x2 %v0, [%rd21];\n"
+    "  @%p7  multimem.ld_reduce.relaxed.sys.global.max.bf16x2 %v0, [%rd21];\n"
+    "  @%p2  st.global.u32 [%rd22], %v0;\n"
+    "  @!%p2 st.global.u16 [%rd22], %v0;\n"
+    "L_RSD:\n"
+    "  bar.sync 0;\n"
+    "L_SKIP_RED:\n"
+    "  @%p0 bra L_END;\n"
+    "  @%p8 bra L_ADV;\n"
+    "  atom.relaxed.gpu.global.add.u32 %r20, [%rd4+8], 1;\n"
+    "  add.u32 %r20, %r20, 1;\n"
+    "  setp.ne.u32 %p1, %r20, %r4;\n"
+    "  @%p1 bra L_END;\n"
+    "  st.relaxed.gpu.global.u32 [%rd4+8], 0;\n"
+    "L_ADV:\n"
+    "  add.u64 %rd26, %rd10, 1;\n"
+    "  st.relaxed.gpu.global.u64 [%rd4], %rd26;\n"
+    "  st.relaxed.sys.global.u64 [%rd5+72], %rd10;\n"
+    "  bra L_END;\n"
+    "L_FAIL:\n"
+    "  @%p0 bra L_END;\n"
+    "  setp.eq.u32 %p1, %r6, 3;\n"
+    "  @!%p1 st.relaxed.sys.global.u32 [%rd5+4], %r6;\n"
+    "  mov.u32 %r20, 1;\n"
+    "  st.relaxed.gpu.global.u32 [%rd4+12], %r20;\n"
+    "L_END:\n"
+    "  ret;\n"
+    "}\n"
+    "\n"
+    ".visible .entry alien_mm_f32(\n"
+    "  .param .u64 p_in, .param .u64 p_out, .param .u64 p_uc, .param .u64 p_mc,\n"
+    "  .param .u64 p_ctl, .param .u64 p_hctl, .param .u64 p_n, .param .u64 p_slot,\n"
+    "  .param .u64 p_foff, .param .u64 p_tmo, .param .u32 p_W, .param .u32 p_op\n"
+    ")\n"
+    ".maxntid 1024, 1, 1\n"
+    "{\n"
+    "  .reg .pred %p<10>;\n"
+    "  .reg .b32 %r<24>;\n"
+    "  .reg .b64 %rd<28>;\n"
+    "  .reg .b32 %v<4>;\n"
+    "  .reg .f32 %f<4>;\n"
+    "  .shared .align 8 .b64 s_ep;\n"
+    "  .shared .align 4 .b32 s_bad;\n"
+    "  ld.param.u64 %rd0, [p_in];\n"
+    "  ld.param.u64 %rd1, [p_out];\n"
+    "  ld.param.u64 %rd2, [p_uc];\n"
+    "  ld.param.u64 %rd3, [p_mc];\n"
+    "  ld.param.u64 %rd4, [p_ctl];\n"
+    "  ld.param.u64 %rd5, [p_hctl];\n"
+    "  ld.param.u64 %rd6, [p_n];\n"
+    "  ld.param.u64 %rd7, [p_slot];\n"
+    "  ld.param.u64 %rd8, [p_foff];\n"
+    "  ld.param.u64 %rd9, [p_tmo];\n"
+    "  ld.param.u32 %r0, [p_W];\n"
+    "  ld.param.u32 %r1, [p_op];\n"
+    "  mov.u32 %r2, %tid.x;\n"
+    "  mov.u32 %r3, %ctaid.x;\n"
+    "  mov.u32 %r4, %nctaid.x;\n"
+    "  mov.u32 %r5, %ntid.x;\n"
+    "  setp.eq.u32 %p8, %r4, 1;\n"
+    "  setp.eq.u64 %p9, %rd6, 0;\n"
+    "  setp.ne.u32 %p0, %r2, 0;\n"
+    "  @%p0 bra L_PRO;\n"
+    "  ld.relaxed.gpu.global.u32 %r6, [%rd4+12];\n"
+    "  ld.relaxed.gpu.global.u64 %rd10, [%rd4];\n"
+    "  mov.u32 %r21, 0;\n"
+    "  setp.eq.u32 %p4, %r3, 0;\n"
+    "  @%p4 ld.relaxed.sys.global.u32 %r21, [%rd5];\n"
+    "  setp.ne.u32 %p1, %r6, 0;\n"
+    "  selp.u32 %r6, 3, 0, %p1;\n"
+    "  st.shared.u32 [s_bad], %r6;\n"
+    "  st.shared.u64 [s_ep], %rd10;\n"
+    "L_PRO:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u64 %rd10, [s_ep];\n"
+    "  ld.shared.u32 %r6, [s_bad];\n"
+    "  setp.ne.u32 %p1, %r6, 0;\n"
+    "  @%p1 bra L_FAIL;\n"
+    "  or.b32 %r7, %r2, %r3;\n"
+    "  setp.ne.u32 %p2, %r7, 0;\n"
+    "  @!%p2 st.relaxed.sys.global.u64 [%rd5+64], %rd10;\n"
+    "  and.b64 %rd11, %rd10, 1;\n"
+    "  mul.lo.u64 %rd12, %rd11, %rd7;\n"
+    "  shl.b64 %rd13, %rd11, 9;\n"
+    "  cvt.u64.u32 %rd17, %r3;\n"
+    "  shl.b64 %rd17, %rd17, 3;\n"
+    "  add.u64 %rd13, %rd13, %rd17;\n"
+    "  add.u64 %rd13, %rd8, %rd13;\n"
+    "  add.u64 %rd14, %rd2, %rd13;\n"
+    "  add.u64 %rd15, %rd3, %rd13;\n"
+    "  cvt.u64.u32 %rd16, %r0;\n"
+    "  setp.eq.u32 %p4, %r3, 0;\n"
+    "  setp.lt.u32 %p3, %r2, 32;\n"
+    "  and.pred %p4, %p4, %p3;\n"
+    "  @!%p4 bra L_CLR_DONE;\n"
+    "  xor.b64 %rd26, %rd11, 1;\n"
+    "  shl.b64 %rd26, %rd26, 9;\n"
+    "  add.u64 %rd26, %rd8, %rd26;\n"
+    "  add.u64 %rd26, %rd2, %rd26;\n"
+    "  cvt.u64.u32 %rd27, %r2;\n"
+    "  shl.b64 %rd27, %rd27, 3;\n"
+    "  add.u64 %rd26, %rd26, %rd27;\n"
+    "  mov.u64 %rd27, 0;\n"
+    "  st.relaxed.sys.global.u64 [%rd26], %rd27;\n"
+    "  st.relaxed.sys.global.u64 [%rd26+256], %rd27;\n"
+    "L_CLR_DONE:\n"
+    "  @%p9 bra L_SSD;\n"
+    "  cvt.u32.u64 %r8, %rd6;\n"
+    "  shr.u32 %r9, %r8, 2;\n"
+    "  shl.b32 %r10, %r9, 2;\n"
+    "  add.u32 %r11, %r9, %r4;\n"
+    "  sub.u32 %r11, %r11, 1;\n"
+    "  div.u32 %r11, %r11, %r4;\n"
+    "  mul.lo.u32 %r12, %r11, %r3;\n"
+    "  add.u32 %r13, %r12, %r11;\n"
+    "  min.u32 %r13, %r13, %r9;\n"
+    "  sub.u32 %r14, %r4, 1;\n"
+    "  setp.eq.u32 %p5, %r3, %r14;\n"
+    "  add.u64 %rd18, %rd2, %rd12;\n"
+    "  add.u64 %rd19, %rd3, %rd12;\n"
+    "  add.u32 %r15, %r12, %r2;\n"
+    "L_SV:\n"
+    "  setp.ge.u32 %p1, %r15, %r13;\n"
+    "  @%p1 bra L_SVD;\n"
+    "  mul.wide.u32 %rd20, %r15, 16;\n"
+    "  add.u64 %rd21, %rd0, %rd20;\n"
+    "  ld.global.v4.u32 {%v0, %v1, %v2, %v3}, [%rd21];\n"
+    "  add.u64 %rd22, %rd18, %rd20;\n"
+    "  st.global.v4.u32 [%rd22], {%v0, %v1, %v2, %v3};\n"
+    "  add.u32 %r15, %r15, %r5;\n"
+    "  bra L_SV;\n"
+    "L_SVD:\n"
+    "  @!%p5 bra L_SSD;\n"
+    "  add.u32 %r17, %r10, %r2;\n"
+    "  setp.ge.u32 %p1, %r17, %r8;\n"
+    "  @%p1 bra L_SSD;\n"
+    "  mul.wide.u32 %rd20, %r17, 4;\n"
+    "  add.u64 %rd21, %rd0, %rd20;\n"
+    "  add.u64 %rd22, %rd18, %rd20;\n"
+    "  ld.global.u32 %r19, [%rd21];\n"
+    "  st.global.u32 [%rd22], %r19;\n"
+    "L_SSD:\n"
+    "  bar.sync 0;\n"
+    "L_BAR_ONLY:\n"
+    "  @%p0 bra L_WTD;\n"
+    "  setp.ne.u32 %p4, %r21, 0;\n"
+    "  @%p4 mov.u32 %r6, 1;\n"
+    "  @%p4 st.shared.u32 [s_bad], %r6;\n"
+    "  @%p4 bra L_WTD;\n"
+    "  multimem.red.release.sys.global.add.u64 [%rd15], 1;\n"
+    "L_SPIN_INIT:\n"
+    "  mov.u32 %r22, 0;\n"
+    "  mov.u64 %rd23, %globaltimer;\n"
+    "L_SPIN:\n"
+    "  ld.acquire.sys.global.u64 %rd24, [%rd14];\n"
+    "  setp.ge.u64 %p1, %rd24, %rd16;\n"
+    "  @%p1 bra L_WTD;\n"
+    "  add.u32 %r22, %r22, 1;\n"
+    "  and.b32 %r23, %r22, 15;\n"
+    "  setp.ne.u32 %p1, %r23, 0;\n"
+    "  @%p1 bra L_SPIN;\n"
+    "  ld.relaxed.sys.global.u32 %r23, [%rd5];\n"
+    "  setp.ne.u32 %p1, %r23, 0;\n"
+    "  mov.u32 %r6, 1;\n"
+    "  @%p1 bra L_ABS;\n"
+    "  ld.relaxed.gpu.global.u32 %r23, [%rd4+12];\n"
+    "  setp.ne.u32 %p1, %r23, 0;\n"
+    "  mov.u32 %r6, 3;\n"
+    "  @%p1 bra L_ABS;\n"
+    "  mov.u64 %rd25, %globaltimer;\n"
+    "  sub.u64 %rd25, %rd25, %rd23;\n"
+    "  setp.le.u64 %p1, %rd25, %rd9;\n"
+    "  @%p1 bra L_SPIN;\n"
+    "  mov.u32 %r6, 2;\n"
+    "L_ABS:\n"
+    "  st.shared.u32 [s_bad], %r6;\n"
+    "L_WTD:\n"
+    "  bar.sync 0;\n"
+    "  ld.shared.u32 %r6, [s_bad];\n"
+    "  setp.ne.u32 %p1, %r6, 0;\n"
+    "  @%p1 bra L_FAIL;\n"
+    "  @%p9 bra L_SKIP_RED;\n"
+    "  add.u32 %r15, %r12, %r2;\n"
+    "L_RV:\n"
+    "  setp.ge.u32 %p1, %r15, %r13;\n"
+    "  @%p1 bra L_RVD;\n"
+    "  mul.wide.u32 %rd20, %r15, 16;\n"
+    "  add.u64 %rd21, %rd19, %rd20;\n"
+    "  multimem.ld_reduce.relaxed.sys.global.add.v4.f32 {%f0, %f1, %f2, %f3}, [%rd21];\n"
+    "  add.u64 %rd22, %rd1, %rd20;\n"
+    "  st.global.v4.f32 [%rd22], {%f0, %f1, %f2, %f3};\n"
+    "  add.u32 %r15, %r15, %r5;\n"
+    "  bra L_RV;\n"
+    "L_RVD:\n"
+    "  @!%p5 bra L_RSD;\n"
+    "  add.u32 %r17, %r10, %r2;\n"
+    "  setp.ge.u32 %p1, %r17, %r8;\n"
+    "  @%p1 bra L_RSD;\n"
+    "  mul.wide.u32 %rd20, %r17, 4;\n"
+    "  add.u64 %rd21, %rd19, %rd20;\n"
+    "  add.u64 %rd22, %rd1, %rd20;\n"
+    "  multimem.ld_reduce.relaxed.sys.global.add.f32 %f0, [%rd21];\n"
+    "  st.global.f32 [%rd22], %f0;\n"
+    "L_RSD:\n"
+    "  bar.sync 0;\n"
+    "L_SKIP_RED:\n"
+    "  @%p0 bra L_END;\n"
+    "  @%p8 bra L_ADV;\n"
+    "  atom.relaxed.gpu.global.add.u32 %r20, [%rd4+8], 1;\n"
+    "  add.u32 %r20, %r20, 1;\n"
+    "  setp.ne.u32 %p1, %r20, %r4;\n"
+    "  @%p1 bra L_END;\n"
+    "  st.relaxed.gpu.global.u32 [%rd4+8], 0;\n"
+    "L_ADV:\n"
+    "  add.u64 %rd26, %rd10, 1;\n"
+    "  st.relaxed.gpu.global.u64 [%rd4], %rd26;\n"
+    "  st.relaxed.sys.global.u64 [%rd5+72], %rd10;\n"
+    "  bra L_END;\n"
+    "L_FAIL:\n"
+    "  @%p0 bra L_END;\n"
+    "  setp.eq.u32 %p1, %r6, 3;\n"
+    "  @!%p1 st.relaxed.sys.global.u32 [%rd5+4], %r6;\n"
+    "  mov.u32 %r20, 1;\n"
+    "  st.relaxed.gpu.global.u32 [%rd4+12], %r20;\n"
+    "L_END:\n"
+    "  ret;\n"
+    "}\n";
 
 /* Wave 6 two-shot (rt_dist_twoshot_ptx.h). On the host transport of a ready channel with W >= 3 ranks, a captured
  * all-reduce of at least the two-shot crossover (and at most the agreed one-shot threshold, a multiple of 16 bytes)
@@ -67,10 +493,12 @@
 #define RT_TS_DEFAULT_BYTES 0u /* 0 in the env slot = use rt_ts_default_bytes(W) */
 
 #define RT_OS_DEFAULT_BYTES 65536u
+#define RT_OS_MULTIMEM_DEFAULT_BYTES 524288u
 #define RT_OS_LIMIT_BYTES (1u << 20)
 #define RT_OS_MAX_WORLD 8
 #define RT_OS_T_HOST 1u
 #define RT_OS_T_P2P 2u
+#define RT_OS_T_MULTIMEM 4u
 #define RT_OS_REC 256u
 #define RT_OS_MAGIC 0x3153534fu /* "OSS1" */
 #define RT_OS_MAX_PARKED 16
@@ -81,6 +509,37 @@
 enum { RT_OS_NONE = 0, RT_OS_READY = 1, RT_OS_FAILED = 2 };
 
 typedef struct { char reserved[64]; } RtCuIpcMemHandle;
+typedef unsigned long long RtCuMemHandle;
+
+typedef struct {
+    int type; /* 1 = CU_MEM_LOCATION_TYPE_DEVICE */
+    int id;
+} RtCuMemLocation;
+
+typedef struct {
+    int type;                 /* 1 = CU_MEM_ALLOCATION_TYPE_PINNED */
+    int requestedHandleTypes; /* 0x1 = POSIX_FD, 0x8 = FABRIC */
+    RtCuMemLocation location;
+    void *win32HandleMetaData;
+    struct {
+        unsigned char compressionType;
+        unsigned char gpuDirectRDMACapable;
+        unsigned short usage;
+        unsigned char reserved[4];
+    } allocFlags;
+} RtCuMemAllocProp;
+
+typedef struct {
+    unsigned int numDevices;
+    size_t size;
+    unsigned long long handleTypes;
+    unsigned long long flags;
+} RtCuMulticastProp;
+
+typedef struct {
+    RtCuMemLocation location;
+    int flags; /* 3 = CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+} RtCuMemAccessDesc;
 
 typedef struct {
     int state;
@@ -101,8 +560,17 @@ typedef struct {
     CUdeviceptr preg;
     size_t preg_bytes;
     CUdeviceptr peer[RT_OS_MAX_WORLD];
+    /* multimem transport (NVSwitch-5 cuMulticastCreate + PTX 8.x multimem) */
+    RtCuMemHandle mc_h, mc_phys_h;
+    CUdeviceptr uc_va, mc_va;
+    size_t mc_bytes;
+    CUdevice mc_dev;
+    bool mc_bound;
+    uint32_t mc_htype;       /* 0x1 = POSIX_FD, 0x8 = FABRIC */
+    int mc_sock_fd1;         /* fd + 1 (0 = none) for rank-0 abstract Unix socket during setup */
+    int mc_exp_fd1;          /* fd + 1 (0 = none) for rank-0 exported POSIX fd during setup */
     /* common */
-    CUdeviceptr ctl;         /* device: u64 epoch, u32 done, u32 poison */
+    CUdeviceptr ctl;         /* device: u64 epoch, u32 done, u32 poison, u32 arrived */
     void *hctl;              /* host-mapped: u32 abort, u32 error; setup staging */
     CUdeviceptr hctl_dev;
     /* kernel params */
@@ -117,6 +585,7 @@ typedef struct {
 
 typedef struct {
     bool tried, enabled;
+    bool env_bytes_explicit;
     uint32_t env_bytes, env_mask;
     uint64_t host_id;
     RtState *st;
@@ -124,6 +593,9 @@ typedef struct {
     CUfunction fn_f32, fn_bf16;
     CUmodule ts_mod;                 /* Wave 6 two-shot kernels (loaded with the one-shot module, or not at all) */
     CUfunction ts_f32, ts_bf16;
+    CUmodule mm_mod;                 /* NVSwitch-5 PTX 8.x multimem kernels (loaded on cc >= 10 when multicast ok) */
+    CUfunction mm_f32, mm_bf16;
+    bool mm_avail, mm_has_posix, mm_has_fabric;
     uint32_t ts_env_bytes;           /* two-shot crossover (ALIEN_ML_DIST_TWOSHOT_BYTES, default RT_TS_DEFAULT_BYTES) */
     uint64_t n_ts_captured;
     bool mod_tried;
@@ -140,6 +612,22 @@ typedef struct {
     CUresult (*cuIpcGetMemHandle)(RtCuIpcMemHandle *, CUdeviceptr);
     CUresult (*cuIpcOpenMemHandle)(CUdeviceptr *, RtCuIpcMemHandle, unsigned int);
     CUresult (*cuIpcCloseMemHandle)(CUdeviceptr);
+    /* VMM + Multicast driver symbols (optional, CUDA 12.1+) */
+    CUresult (*cuMulticastCreate)(RtCuMemHandle *, const RtCuMulticastProp *);
+    CUresult (*cuMulticastAddDevice)(RtCuMemHandle, CUdevice);
+    CUresult (*cuMulticastBindMem)(RtCuMemHandle, size_t, RtCuMemHandle, size_t, size_t, unsigned long long);
+    CUresult (*cuMulticastUnbind)(RtCuMemHandle, CUdevice, size_t, size_t);
+    CUresult (*cuMulticastGetGranularity)(size_t *, const RtCuMulticastProp *, int);
+    CUresult (*cuMemCreate)(RtCuMemHandle *, size_t, const RtCuMemAllocProp *, unsigned long long);
+    CUresult (*cuMemRelease)(RtCuMemHandle);
+    CUresult (*cuMemAddressReserve)(CUdeviceptr *, size_t, size_t, CUdeviceptr, unsigned long long);
+    CUresult (*cuMemAddressFree)(CUdeviceptr, size_t);
+    CUresult (*cuMemMap)(CUdeviceptr, size_t, size_t, RtCuMemHandle, unsigned long long);
+    CUresult (*cuMemUnmap)(CUdeviceptr, size_t);
+    CUresult (*cuMemSetAccess)(CUdeviceptr, size_t, const RtCuMemAccessDesc *, size_t);
+    CUresult (*cuMemExportToShareableHandle)(void *, RtCuMemHandle, int, unsigned long long);
+    CUresult (*cuMemImportFromShareableHandle)(RtCuMemHandle *, void *, int);
+    CUresult (*cuMemGetAllocationGranularity)(size_t *, const RtCuMemAllocProp *, int);
     /* INFO */
     uint64_t n_captured, n_replay_colls, n_errors, last_drain_us, n_setups, n_parked, n_leaked;
     uint32_t last_transport;
@@ -162,13 +650,15 @@ static int64_t g_ts_req_bytes[RT_MAX_DIST_GROUPS];
 static uint64_t g_ts_req_gen[RT_MAX_DIST_GROUPS];
 
 static uint32_t rt_os_parse_mask(const char *v) {
-    if (!v || !*v || strcmp(v, "auto") == 0) return RT_OS_T_HOST | RT_OS_T_P2P;
+    if (!v || !*v || strcmp(v, "auto") == 0) return RT_OS_T_HOST | RT_OS_T_P2P | RT_OS_T_MULTIMEM;
+    if (strcmp(v, "multimem") == 0) return RT_OS_T_MULTIMEM;
     if (strcmp(v, "host") == 0) return RT_OS_T_HOST;
     if (strcmp(v, "p2p") == 0) return RT_OS_T_P2P;
     return 0;
 }
 
 static const char *rt_os_tname(uint32_t t) {
+    if (t == RT_OS_T_MULTIMEM) return "multimem";
     return t == RT_OS_T_HOST ? "host" : (t == RT_OS_T_P2P ? "p2p" : "none");
 }
 
@@ -205,6 +695,8 @@ static void rt_os_resolve(RtState *st) {
     if (g_osg.tried || !st || !st->is_cuda || !st->cu.loaded) return;
     g_osg.tried = true;
     snprintf(g_osg.last_reason, sizeof(g_osg.last_reason), "none");
+    const char *env_b = getenv("ALIEN_ML_DIST_ONESHOT_BYTES");
+    g_osg.env_bytes_explicit = (env_b && *env_b);
     g_osg.env_bytes = rt_fx_env_u32("ALIEN_ML_DIST_ONESHOT_BYTES", RT_OS_DEFAULT_BYTES, RT_OS_LIMIT_BYTES);
     g_osg.env_mask = rt_os_parse_mask(getenv("ALIEN_ML_DIST_ONESHOT_TRANSPORT"));
     g_osg.ts_env_bytes = rt_fx_env_u32("ALIEN_ML_DIST_TWOSHOT_BYTES", RT_TS_DEFAULT_BYTES, RT_OS_LIMIT_BYTES + 1u);
@@ -220,10 +712,53 @@ static void rt_os_resolve(RtState *st) {
     RT_OS_SYM(cuIpcOpenMemHandle, "cuIpcOpenMemHandle_v2");
     if (!g_osg.cuIpcOpenMemHandle) RT_OS_SYM(cuIpcOpenMemHandle, "cuIpcOpenMemHandle");
     RT_OS_SYM(cuIpcCloseMemHandle, "cuIpcCloseMemHandle");
+    RT_OS_SYM(cuMulticastCreate, "cuMulticastCreate");
+    RT_OS_SYM(cuMulticastAddDevice, "cuMulticastAddDevice");
+    RT_OS_SYM(cuMulticastBindMem, "cuMulticastBindMem");
+    RT_OS_SYM(cuMulticastUnbind, "cuMulticastUnbind");
+    RT_OS_SYM(cuMulticastGetGranularity, "cuMulticastGetGranularity");
+    RT_OS_SYM(cuMemCreate, "cuMemCreate");
+    RT_OS_SYM(cuMemRelease, "cuMemRelease");
+    RT_OS_SYM(cuMemAddressReserve, "cuMemAddressReserve");
+    RT_OS_SYM(cuMemAddressFree, "cuMemAddressFree");
+    RT_OS_SYM(cuMemMap, "cuMemMap");
+    RT_OS_SYM(cuMemUnmap, "cuMemUnmap");
+    RT_OS_SYM(cuMemSetAccess, "cuMemSetAccess");
+    RT_OS_SYM(cuMemExportToShareableHandle, "cuMemExportToShareableHandle");
+    RT_OS_SYM(cuMemImportFromShareableHandle, "cuMemImportFromShareableHandle");
+    RT_OS_SYM(cuMemGetAllocationGranularity, "cuMemGetAllocationGranularity");
 #undef RT_OS_SYM
     if (!g_osg.cuMemHostAlloc || !g_osg.cuMemFreeHost || !g_osg.cuMemHostGetDevicePointer) return;
     if (!g_osg.cuMemHostRegister || !g_osg.cuMemHostUnregister) g_osg.env_mask &= ~RT_OS_T_HOST;
     if (!g_osg.cuIpcGetMemHandle || !g_osg.cuIpcOpenMemHandle || !g_osg.cuIpcCloseMemHandle) g_osg.env_mask &= ~RT_OS_T_P2P;
+    /* Probe NVSwitch-5 multicast support on Blackwell (cc >= 10) with >= 64 SMs so nb <= 64 is deadlock-free. */
+    const char *mm_dis = getenv("ALIEN_ML_DIST_MULTIMEM");
+    bool mm_syms = g_osg.cuMulticastCreate && g_osg.cuMulticastAddDevice && g_osg.cuMulticastBindMem &&
+                   g_osg.cuMulticastUnbind && g_osg.cuMulticastGetGranularity && g_osg.cuMemCreate &&
+                   g_osg.cuMemRelease && g_osg.cuMemAddressReserve && g_osg.cuMemAddressFree &&
+                   g_osg.cuMemMap && g_osg.cuMemUnmap && g_osg.cuMemSetAccess &&
+                   g_osg.cuMemExportToShareableHandle && g_osg.cuMemImportFromShareableHandle &&
+                   g_osg.cuMemGetAllocationGranularity;
+    if (!(mm_dis && strcmp(mm_dis, "0") == 0) && mm_syms && st->cu.cuDeviceGetAttribute) {
+        int maj = 0, mc = 0, vmm = 0, sms = 0, h_posix = 0, h_fab = 0;
+        (void)st->cu.cuDeviceGetAttribute(&maj, 75, st->cu.dev);
+        (void)st->cu.cuDeviceGetAttribute(&mc, 132, st->cu.dev);
+        (void)st->cu.cuDeviceGetAttribute(&vmm, 102, st->cu.dev);
+        (void)st->cu.cuDeviceGetAttribute(&sms, 16, st->cu.dev);
+        (void)st->cu.cuDeviceGetAttribute(&h_posix, 103, st->cu.dev);
+        (void)st->cu.cuDeviceGetAttribute(&h_fab, 128, st->cu.dev);
+        if (maj >= 10 && mc != 0 && vmm != 0 && sms >= 64 && (h_posix != 0 || h_fab != 0)) {
+            g_osg.mm_avail = true;
+            g_osg.mm_has_posix = (h_posix != 0);
+            g_osg.mm_has_fabric = (h_fab != 0);
+        }
+    }
+    if (!g_osg.mm_avail) {
+        g_osg.env_mask &= ~RT_OS_T_MULTIMEM;
+    } else if (!g_osg.env_bytes_explicit && (g_osg.env_mask & RT_OS_T_MULTIMEM)) {
+        /* NVSwitch-5 hardware multimem defaults to 512 KiB; fallback to P2P or host clamps back to 64 KiB. */
+        g_osg.env_bytes = RT_OS_MULTIMEM_DEFAULT_BYTES;
+    }
     /* Host identity: boot_id + hostname (ranks must share one host and one boot). */
     uint64_t hid = 1469598103934665603ULL;
     char buf[256] = {0};
@@ -268,6 +803,19 @@ static bool rt_os_load_module(RtState *st) {
     }
     g_osg.mod = mod;
     g_osg.ts_mod = ts;
+    if (g_osg.mm_avail) {
+        CUmodule mm = NULL;
+        if (st->cu.cuModuleLoadDataEx(&mm, RT_MM_PTX, 0, NULL, NULL) == CUDA_SUCCESS && mm &&
+            st->cu.cuModuleGetFunction(&g_osg.mm_f32, mm, "alien_mm_f32") == CUDA_SUCCESS &&
+            st->cu.cuModuleGetFunction(&g_osg.mm_bf16, mm, "alien_mm_bf16") == CUDA_SUCCESS) {
+            g_osg.mm_mod = mm;
+        } else {
+            if (mm && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mm);
+            g_osg.mm_avail = false;
+            g_osg.env_mask &= ~RT_OS_T_MULTIMEM;
+            if (!g_osg.env_bytes_explicit) g_osg.env_bytes = RT_OS_DEFAULT_BYTES;
+        }
+    }
     return true;
 }
 
@@ -285,6 +833,9 @@ static uint32_t rt_os_cfg_bytes(RtState *st, const RtDistGroup *pg) {
     if (rt_os_override(pg) && g_os_req_bytes[pg->pg_id] >= 0) {
         int64_t v = g_os_req_bytes[pg->pg_id];
         b = v > (int64_t)RT_OS_LIMIT_BYTES ? RT_OS_LIMIT_BYTES : (uint32_t)v;
+    } else if (!g_osg.env_bytes_explicit && rt_os_override(pg) && g_os_req_mask[pg->pg_id] >= 0 &&
+               !((uint32_t)g_os_req_mask[pg->pg_id] & RT_OS_T_MULTIMEM) && b > RT_OS_DEFAULT_BYTES) {
+        b = RT_OS_DEFAULT_BYTES;
     }
     return b;
 }
@@ -293,10 +844,10 @@ static uint32_t rt_os_cfg_bytes(RtState *st, const RtDistGroup *pg) {
  * buffers) load only for groups that opted in to graph collectives, and never during a capture (review LOW-5); a rank
  * that cannot load them advertises 0, so the group agrees on "off". */
 static uint32_t rt_os_req_bytes(RtState *st, const RtDistGroup *pg) {
-    uint32_t b = rt_os_cfg_bytes(st, pg);
-    if (b == 0 || rt_dist_graph_req(st, pg) == 0) return 0;
+    if (rt_os_cfg_bytes(st, pg) == 0 || rt_dist_graph_req(st, pg) == 0) return 0;
     if (!g_osg.mod && (st->cu.is_capturing || !rt_os_load_module(st))) return 0;
-    return b;
+    /* Re-read after rt_os_load_module in case multimem PTX failed to load and downgraded env_bytes to 64 KiB. */
+    return rt_os_cfg_bytes(st, pg);
 }
 
 /* Wave 6 default crossover by world size, measured on the 8x A100 PCIe host. */
@@ -355,6 +906,25 @@ static void rt_os_free(RtState *st, RtOsChan *c) {
     }
     if (c->preg && cuda_ok && st->cu.cuMemFree_v2) (void)st->cu.cuMemFree_v2(c->preg);
     c->preg = 0;
+    if (c->mc_sock_fd1 > 0) { close(c->mc_sock_fd1 - 1); c->mc_sock_fd1 = 0; }
+    if (c->mc_exp_fd1 > 0) { close(c->mc_exp_fd1 - 1); c->mc_exp_fd1 = 0; }
+    if (c->mc_va && cuda_ok) {
+        if (g_osg.cuMemUnmap) (void)g_osg.cuMemUnmap(c->mc_va, c->mc_bytes);
+        if (g_osg.cuMemAddressFree) (void)g_osg.cuMemAddressFree(c->mc_va, c->mc_bytes);
+    }
+    c->mc_va = 0;
+    if (c->uc_va && cuda_ok) {
+        if (g_osg.cuMemUnmap) (void)g_osg.cuMemUnmap(c->uc_va, c->mc_bytes);
+        if (g_osg.cuMemAddressFree) (void)g_osg.cuMemAddressFree(c->uc_va, c->mc_bytes);
+    }
+    c->uc_va = 0;
+    if (c->mc_bound && c->mc_h && cuda_ok && g_osg.cuMulticastUnbind)
+        (void)g_osg.cuMulticastUnbind(c->mc_h, c->mc_dev, 0, c->mc_bytes);
+    c->mc_bound = false;
+    if (c->mc_phys_h && cuda_ok && g_osg.cuMemRelease) (void)g_osg.cuMemRelease(c->mc_phys_h);
+    c->mc_phys_h = 0;
+    if (c->mc_h && cuda_ok && g_osg.cuMemRelease) (void)g_osg.cuMemRelease(c->mc_h);
+    c->mc_h = 0;
     if (c->shm_reg && cuda_ok && g_osg.cuMemHostUnregister) (void)g_osg.cuMemHostUnregister(c->shm_map);
     c->shm_reg = false;
     if (c->shm_map) munmap(c->shm_map, c->shm_bytes);
@@ -387,10 +957,12 @@ static void rt_os_reap(RtState *st) {
 /* Frees c now when nothing can be running (session stream and comm lanes idle), else parks it for rt_os_reap
  * (cuMemFree / unregister / IPC close can synchronize the device: never behind a possibly stuck kernel). */
 static void rt_os_park_or_free(RtState *st, RtOsChan *c) {
-    if (c->shm_linked) { /* the name never touches device state: unlink now, whatever happens next (LOW-7) */
+    if (c->shm_linked) { /* host-only resources never touch device state: release now across all paths (LOW-7/L2) */
         shm_unlink(c->shm_name);
         c->shm_linked = false;
     }
+    if (c->mc_sock_fd1 > 0) { close(c->mc_sock_fd1 - 1); c->mc_sock_fd1 = 0; }
+    if (c->mc_exp_fd1 > 0) { close(c->mc_exp_fd1 - 1); c->mc_exp_fd1 = 0; }
     if (rt_os_quiet(st)) {
         rt_os_free(st, c);
     } else if (g_os_n_parked < RT_OS_MAX_PARKED) {
@@ -406,7 +978,7 @@ static void rt_os_park_or_free(RtState *st, RtOsChan *c) {
 
 /* Closes pg's channel (group close / failed setup). Raises the abort word first so an in-flight kernel exits. */
 static void rt_os_close_chan(RtState *st, RtOsChan *c) {
-    bool any = c->hctl || c->shm_map || c->preg || c->ctl;
+    bool any = c->hctl || c->shm_map || c->preg || c->ctl || c->mc_va || c->uc_va || c->mc_h || c->mc_phys_h || c->mc_sock_fd1 || c->mc_exp_fd1;
     for (int q = 0; q < RT_OS_MAX_WORLD && !any; ++q) any = c->peer[q] != 0;
     if (!any) {
         memset(c, 0, sizeof(*c));
@@ -442,8 +1014,12 @@ static void rt_os_cleanup_all(RtState *st) {
     g_osg.gstage = NULL;
     if (g_osg.mod && st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.mod);
     if (g_osg.ts_mod && st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.ts_mod);
+    if (g_osg.mm_mod && st && st->cu.cuModuleUnload && q) (void)st->cu.cuModuleUnload(g_osg.mm_mod);
     g_osg.mod = NULL;
     g_osg.ts_mod = NULL;
+    g_osg.mm_mod = NULL;
+    g_osg.mm_f32 = NULL;
+    g_osg.mm_bf16 = NULL;
     g_osg.mod_tried = false;
 }
 
@@ -492,7 +1068,8 @@ typedef struct {
     char shm_name[64];
     RtCuIpcMemHandle ipc;
     uint64_t nonce;         /* host transport: random token rank 0 also wrote into the segment (checked after mmap) */
-    uint8_t pad[RT_OS_REC - 88 - 64 - 8];
+    int32_t pid;            /* OS pid for SO_PEERCRED authentication on SCM_RIGHTS multicast fd transfer */
+    uint8_t pad[RT_OS_REC - 88 - 64 - 8 - 4];
 } RtOsRec;
 
 _Static_assert(sizeof(RtOsRec) == RT_OS_REC, "RtOsRec wire size");
@@ -607,18 +1184,340 @@ static void rt_os_unprepare(RtState *st, RtOsChan *c) {
     t.shm_reg = c->shm_reg;
     t.shm_linked = c->shm_linked;
     memcpy(t.shm_name, c->shm_name, sizeof(t.shm_name));
+    t.mc_h = c->mc_h;
+    t.mc_phys_h = c->mc_phys_h;
+    t.uc_va = c->uc_va;
+    t.mc_va = c->mc_va;
+    t.mc_bytes = c->mc_bytes;
+    t.mc_dev = c->mc_dev;
+    t.mc_bound = c->mc_bound;
+    t.mc_sock_fd1 = c->mc_sock_fd1;
+    t.mc_exp_fd1 = c->mc_exp_fd1;
     memset(c->peer, 0, sizeof(c->peer));
     c->preg = 0;
     c->shm_map = NULL;
     c->shm_reg = false;
     c->shm_linked = false;
     c->shm_dev = 0;
+    c->mc_h = 0;
+    c->mc_phys_h = 0;
+    c->uc_va = 0;
+    c->mc_va = 0;
+    c->mc_bytes = 0;
+    c->mc_bound = false;
+    c->mc_htype = 0;
+    c->mc_sock_fd1 = 0;
+    c->mc_exp_fd1 = 0;
     memset(c->w, 0, sizeof(c->w));
     c->nw = 0;
     c->rbase = 0;
-    bool any = t.preg || t.shm_map || t.shm_linked;
+    bool any = t.preg || t.shm_map || t.shm_linked || t.mc_va || t.uc_va || t.mc_h || t.mc_phys_h ||
+               t.mc_sock_fd1 || t.mc_exp_fd1;
     for (int q = 0; q < RT_OS_MAX_WORLD && !any; ++q) any = t.peer[q] != 0;
     if (any) rt_os_park_or_free(st, &t); /* never a cuMemFree behind a busy lane (another group's async work) */
+}
+
+/* Abstract Unix socket SCM_RIGHTS fd transfer for single-node CUDA multicast POSIX_FD handles (0 /tmp residue). */
+static bool rt_os_mm_send_fd(int sock, int fd) {
+    char b = 'M';
+    struct iovec iov = { &b, 1 };
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+    return sendmsg(sock, &msg, MSG_NOSIGNAL) == 1;
+}
+
+static int rt_os_mm_recv_fd(int sock) {
+    char b = 0;
+    struct iovec iov = { &b, 1 };
+    union { char buf[CMSG_SPACE(sizeof(int))]; struct cmsghdr align; } u;
+    memset(&u, 0, sizeof(u));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = u.buf;
+    msg.msg_controllen = sizeof(u.buf);
+    if (recvmsg(sock, &msg, 0) != 1) return -1;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    if (!cm || cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS || cm->cmsg_len != CMSG_LEN(sizeof(int)))
+        return -1;
+    int fd = -1;
+    memcpy(&fd, CMSG_DATA(cm), sizeof(int));
+    return fd;
+}
+
+static size_t rt_os_align_sz(size_t n, size_t g) {
+    return g > 1u ? ((n + g - 1u) / g) * g : n;
+}
+
+/* Multicast phase 1 (before Exchange 1): rank 0 creates cuMulticastCreate, exports shareable handle, adds dev 0. */
+static bool rt_os_mm_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, RtOsRec *rec) {
+    if (!g_osg.mm_avail || !g_osg.mm_mod) return false;
+    c->foff = 2u * c->slot;
+    c->mc_dev = st->cu.dev;
+    if (pg->rank != 0) return true;
+    uint32_t try_ht[2];
+    int ntry = 0;
+    /* Single-node POSIX_FD needs no IMEX daemon; fall back to FABRIC if POSIX_FD is unsupported. */
+    if (g_osg.mm_has_posix) try_ht[ntry++] = 0x1u;
+    if (g_osg.mm_has_fabric) try_ht[ntry++] = 0x8u;
+    size_t min_bytes = (size_t)c->foff + 1024u;
+    for (int hi = 0; hi < ntry; ++hi) {
+        uint32_t ht = try_ht[hi];
+        RtCuMulticastProp mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.numDevices = (unsigned int)c->W;
+        mp.size = min_bytes;
+        mp.handleTypes = (unsigned long long)ht;
+        size_t g_min = 0, g_mem = 0;
+        /* Use CU_MULTICAST_GRANULARITY_MINIMUM (0) and CU_MEM_ALLOC_GRANULARITY_MINIMUM (0) to avoid multi-100 MiB bloat. */
+        if (g_osg.cuMulticastGetGranularity(&g_min, &mp, 0) != CUDA_SUCCESS || g_min == 0) continue;
+        RtCuMemAllocProp ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.type = 1;
+        ap.requestedHandleTypes = (int)ht;
+        ap.location.type = 1;
+        ap.location.id = (int)st->cu.dev;
+        if (g_osg.cuMemGetAllocationGranularity(&g_mem, &ap, 0) != CUDA_SUCCESS || g_mem == 0) g_mem = g_min;
+        size_t gran = g_min > g_mem ? g_min : g_mem;
+        mp.size = rt_os_align_sz(min_bytes, gran);
+        RtCuMemHandle mh = 0;
+        if (g_osg.cuMulticastCreate(&mh, &mp) != CUDA_SUCCESS || !mh) continue;
+        if (g_osg.cuMulticastAddDevice(mh, st->cu.dev) != CUDA_SUCCESS) {
+            (void)g_osg.cuMemRelease(mh);
+            continue;
+        }
+        if (ht == 0x8u) {
+            char fbuf[64];
+            memset(fbuf, 0, sizeof(fbuf));
+            if (g_osg.cuMemExportToShareableHandle(fbuf, mh, 0x8, 0) != CUDA_SUCCESS) {
+                (void)g_osg.cuMemRelease(mh);
+                continue;
+            }
+            memcpy(rec->ipc.reserved, fbuf, 64);
+        } else {
+            int exp_fd = -1;
+            if (g_osg.cuMemExportToShareableHandle(&exp_fd, mh, 0x1, 0) != CUDA_SUCCESS || exp_fd < 0) {
+                (void)g_osg.cuMemRelease(mh);
+                continue;
+            }
+            int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (ls < 0) {
+                close(exp_fd);
+                (void)g_osg.cuMemRelease(mh);
+                continue;
+            }
+            static uint32_t mm_ctr;
+            char sname[64];
+            snprintf(sname, sizeof(sname), "alien-mm-%d-%d-%" PRIu64 "-%u",
+                     (int)getpid(), pg->pg_id, g_dist_close_gen[pg->pg_id], ++mm_ctr);
+            struct sockaddr_un sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sun_family = AF_UNIX;
+            sa.sun_path[0] = '\0'; /* abstract namespace: zero filesystem files */
+            size_t slen = strlen(sname);
+            memcpy(sa.sun_path + 1, sname, slen);
+            socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + slen);
+            if (bind(ls, (struct sockaddr *)&sa, alen) != 0 || listen(ls, 16) != 0) {
+                close(ls);
+                close(exp_fd);
+                (void)g_osg.cuMemRelease(mh);
+                continue;
+            }
+            c->mc_sock_fd1 = ls + 1;
+            c->mc_exp_fd1 = exp_fd + 1;
+            snprintf(rec->shm_name, sizeof(rec->shm_name), "%s", sname);
+        }
+        c->mc_h = mh;
+        c->mc_bytes = mp.size;
+        c->mc_htype = ht;
+        rec->nonce = ((uint64_t)mp.size & 0x00ffffffffffffffULL) | ((uint64_t)ht << 56);
+        return true;
+    }
+    return false;
+}
+
+/* Multicast phase 1.5 (after Exchange 1, before Exchange 1.5): import handle, add every device, allocate physical mem. */
+static bool rt_os_mm_add_and_alloc(RtState *st, RtOsChan *c, const RtOsRec *all, int rank) {
+    uint32_t ht = (uint32_t)(all[0].nonce >> 56);
+    size_t sz = (size_t)(all[0].nonce & 0x00ffffffffffffffULL);
+    if ((ht != 0x1u && ht != 0x8u) || sz < (size_t)c->foff + 1024u) return false;
+    c->mc_bytes = sz;
+    c->mc_htype = ht;
+    c->mc_dev = st->cu.dev;
+    if (ht == 0x1u) {
+        if (rank == 0) {
+            int ls = c->mc_sock_fd1 - 1, exp_fd = c->mc_exp_fd1 - 1;
+            bool ok = (ls >= 0 && exp_fd >= 0);
+            int served = 0;
+            uint32_t served_mask = 0u;
+            uid_t my_uid = getuid();
+            int64_t dl = rt_fx_now_ns() + 3000000000LL;
+            while (ok && served < c->W - 1) {
+                int64_t rem = (dl - rt_fx_now_ns()) / 1000000LL;
+                if (rem <= 0) { ok = false; break; }
+                struct pollfd pfd = { ls, POLLIN, 0 };
+                int pr = poll(&pfd, 1, (int)(rem > 500 ? 500 : rem));
+                if (pr <= 0) continue;
+                int cs = accept(ls, NULL, NULL);
+                if (cs < 0) continue;
+                int matched_rank = -1;
+#if defined(__linux__)
+                struct ucred cred;
+                socklen_t clen = sizeof(cred);
+                if (getsockopt(cs, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 && clen == sizeof(cred) &&
+                    cred.uid == my_uid && cred.pid > 0) {
+                    for (int q = 1; q < c->W; ++q) {
+                        if (!(served_mask & (1u << q)) && all[q].pid == (int32_t)cred.pid) {
+                            matched_rank = q;
+                            break;
+                        }
+                    }
+                }
+#else
+                (void)my_uid;
+                /* Non-Linux lacks SO_PEERCRED: fail closed so unauthenticated peers never receive fds. */
+                ok = false;
+#endif
+                if (matched_rank < 0) {
+                    close(cs);
+                    continue;
+                }
+                bool sent = rt_os_mm_send_fd(cs, exp_fd);
+                close(cs);
+                if (!sent) { ok = false; break; }
+                served_mask |= (1u << matched_rank);
+                served++;
+            }
+            if (c->mc_sock_fd1 > 0) { close(c->mc_sock_fd1 - 1); c->mc_sock_fd1 = 0; }
+            if (c->mc_exp_fd1 > 0) { close(c->mc_exp_fd1 - 1); c->mc_exp_fd1 = 0; }
+            if (!ok) return false;
+        } else {
+            if (!all[0].shm_name[0] || memchr(all[0].shm_name, '\0', sizeof(all[0].shm_name)) == NULL) return false;
+            if (all[0].pid <= 0) return false;
+            struct sockaddr_un sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sun_family = AF_UNIX;
+            sa.sun_path[0] = '\0';
+            size_t slen = strlen(all[0].shm_name);
+            if (slen >= sizeof(sa.sun_path) - 1) return false;
+            memcpy(sa.sun_path + 1, all[0].shm_name, slen);
+            socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + slen);
+            int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (cs < 0) return false;
+            struct timeval tv = { 2, 0 };
+            (void)setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            bool conn = false;
+            for (int tries = 0; tries < 200; ++tries) {
+                if (connect(cs, (struct sockaddr *)&sa, alen) == 0) { conn = true; break; }
+                struct timespec sl = { 0, 10000000L };
+                nanosleep(&sl, NULL);
+            }
+            bool peer_ok = false;
+#if defined(__linux__)
+            if (conn) {
+                struct ucred cred;
+                socklen_t clen = sizeof(cred);
+                if (getsockopt(cs, SOL_SOCKET, SO_PEERCRED, &cred, &clen) == 0 && clen == sizeof(cred) &&
+                    cred.uid == getuid() && (int32_t)cred.pid == all[0].pid) {
+                    peer_ok = true;
+                }
+            }
+#else
+            (void)conn;
+            /* Non-Linux lacks SO_PEERCRED: fail closed on POSIX fd multicast import. */
+#endif
+            int imp_fd = peer_ok ? rt_os_mm_recv_fd(cs) : -1;
+            close(cs);
+            if (imp_fd < 0) return false;
+            CUresult cr = g_osg.cuMemImportFromShareableHandle(&c->mc_h, (void *)(uintptr_t)(unsigned int)imp_fd, 0x1);
+            close(imp_fd);
+            if (cr != CUDA_SUCCESS || !c->mc_h) { c->mc_h = 0; return false; }
+            if (g_osg.cuMulticastAddDevice(c->mc_h, st->cu.dev) != CUDA_SUCCESS) return false;
+        }
+    } else {
+        if (rank != 0) {
+            char fbuf[64];
+            memcpy(fbuf, all[0].ipc.reserved, 64);
+            if (g_osg.cuMemImportFromShareableHandle(&c->mc_h, (void *)fbuf, 0x8) != CUDA_SUCCESS || !c->mc_h) {
+                c->mc_h = 0;
+                return false;
+            }
+            if (g_osg.cuMulticastAddDevice(c->mc_h, st->cu.dev) != CUDA_SUCCESS) return false;
+        }
+    }
+    RtCuMemAllocProp ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.type = 1;
+    ap.requestedHandleTypes = (int)ht;
+    ap.location.type = 1;
+    ap.location.id = (int)st->cu.dev;
+    if (g_osg.cuMemCreate(&c->mc_phys_h, c->mc_bytes, &ap, 0) != CUDA_SUCCESS || !c->mc_phys_h) {
+        c->mc_phys_h = 0;
+        return false;
+    }
+    return true;
+}
+
+/* Multicast phase 2 (only after Exchange 1.5 proved ALL W devices were added): bind physical mem, map UC & MC VAs, zero. */
+static bool rt_os_mm_bind_and_map(RtState *st, RtOsChan *c) {
+    if (g_osg.cuMulticastBindMem(c->mc_h, 0, c->mc_phys_h, 0, c->mc_bytes, 0) != CUDA_SUCCESS) return false;
+    c->mc_bound = true;
+    size_t g_min = 0, g_mem = 0;
+    RtCuMulticastProp mp;
+    memset(&mp, 0, sizeof(mp));
+    mp.numDevices = (unsigned int)c->W;
+    mp.size = c->mc_bytes;
+    mp.handleTypes = (unsigned long long)c->mc_htype;
+    (void)g_osg.cuMulticastGetGranularity(&g_min, &mp, 0);
+    RtCuMemAllocProp ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.type = 1;
+    ap.requestedHandleTypes = (int)c->mc_htype;
+    ap.location.type = 1;
+    ap.location.id = (int)st->cu.dev;
+    (void)g_osg.cuMemGetAllocationGranularity(&g_mem, &ap, 0);
+    size_t gran = g_min > g_mem ? g_min : g_mem;
+    if (gran == 0) gran = 2u * 1024u * 1024u;
+    RtCuMemAccessDesc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.location.type = 1;
+    desc.location.id = (int)st->cu.dev;
+    desc.flags = 3;
+    if (g_osg.cuMemAddressReserve(&c->uc_va, c->mc_bytes, gran, 0, 0) != CUDA_SUCCESS || !c->uc_va) {
+        c->uc_va = 0;
+        return false;
+    }
+    if (g_osg.cuMemMap(c->uc_va, c->mc_bytes, 0, c->mc_phys_h, 0) != CUDA_SUCCESS) {
+        (void)g_osg.cuMemAddressFree(c->uc_va, c->mc_bytes);
+        c->uc_va = 0;
+        return false;
+    }
+    if (g_osg.cuMemSetAccess(c->uc_va, c->mc_bytes, &desc, 1) != CUDA_SUCCESS) return false;
+    if (g_osg.cuMemAddressReserve(&c->mc_va, c->mc_bytes, gran, 0, 0) != CUDA_SUCCESS || !c->mc_va) {
+        c->mc_va = 0;
+        return false;
+    }
+    if (g_osg.cuMemMap(c->mc_va, c->mc_bytes, 0, c->mc_h, 0) != CUDA_SUCCESS) {
+        (void)g_osg.cuMemAddressFree(c->mc_va, c->mc_bytes);
+        c->mc_va = 0;
+        return false;
+    }
+    if (g_osg.cuMemSetAccess(c->mc_va, c->mc_bytes, &desc, 1) != CUDA_SUCCESS) return false;
+    if (st->cu.cuMemsetD8Async(c->uc_va, 0, c->mc_bytes, st->cu.stream) != CUDA_SUCCESS) return false;
+    if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) return false;
+    return true;
 }
 
 /* Collective channel setup (see the header comment). Never fails the caller: errors only disable the path. */
@@ -661,11 +1560,12 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
         return;
     }
     if (c->hctl) memset(c->hctl, 0, RT_OS_HCTL_BYTES);
-    static const uint64_t ctl0[4] = { 1u, 0u, 0u, 0u }; /* epoch 1, done 0, poison 0 */
+    static const uint64_t ctl0[8] = { 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }; /* epoch 1, done 0, poison 0, arrived 0 */
     bool ctl_ok = common && st->cu.cuMemcpyHtoDAsync_v2(c->ctl, ctl0, sizeof(ctl0), st->cu.stream) == CUDA_SUCCESS;
-    uint32_t cand[2];
+    uint32_t cand[3];
     int ncand = 0;
     uint32_t mask = pg->fx_os_tmask;
+    if (mask & RT_OS_T_MULTIMEM) cand[ncand++] = RT_OS_T_MULTIMEM;
     if (rt_os_prefer_p2p(st)) {
         if (mask & RT_OS_T_P2P) cand[ncand++] = RT_OS_T_P2P;
         if (mask & RT_OS_T_HOST) cand[ncand++] = RT_OS_T_HOST;
@@ -676,14 +1576,21 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
     const char *why = "transport";
     for (int ci = 0; ci < ncand; ++ci) {
         uint32_t t = cand[ci];
+        /* Agreed 64 KiB cutoff on non-multimem fallback (P2P or host) when multimem was negotiated (> 64 KiB). */
+        if (t != RT_OS_T_MULTIMEM && (mask & RT_OS_T_MULTIMEM) && c->bytes > RT_OS_DEFAULT_BYTES) {
+            c->bytes = RT_OS_DEFAULT_BYTES;
+            c->slot = ((uint64_t)c->bytes + 255u) & ~(uint64_t)255u;
+        }
         RtOsRec rec;
         memset(&rec, 0, sizeof(rec));
         rec.magic = RT_OS_MAGIC;
         rec.rank = pg->rank;
         rec.transport = t;
         rec.gen_tag = ((uint64_t)c->bytes << 8) ^ t;
+        rec.pid = (int32_t)getpid();
         bool fault = ci == 0 && rt_dist_fault_take(RT_DIST_FAULT_ONESHOT_SETUP, pg->rank); /* test only */
-        bool lok = ctl_ok && !fault && rt_os_prepare(st, pg, c, t, &rec);
+        bool lok = ctl_ok && !fault &&
+                   (t == RT_OS_T_MULTIMEM ? rt_os_mm_prepare(st, pg, c, &rec) : rt_os_prepare(st, pg, c, t, &rec));
         rec.ok = lok ? 1u : 0u;
         if (!rt_os_allgather(st, pg, &rec, ec, eb, sizeof(eb))) {
             why = "exchange";
@@ -700,8 +1607,33 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
         }
         bool all1 = sane;
         for (int j = 0; all1 && j < c->W; ++j) all1 = copy[j].ok != 0;
-        bool oko = all1 && rt_os_open(c, t, copy, pg->rank);
-        free(copy);
+        bool oko = false;
+        if (t == RT_OS_T_MULTIMEM) {
+            bool add_ok = all1 && rt_os_mm_add_and_alloc(st, c, copy, pg->rank);
+            free(copy);
+            /* Exchange 1.5: verify every rank added its device before any rank calls cuMulticastBindMem / cuMemMap. */
+            RtOsRec r15;
+            memset(&r15, 0, sizeof(r15));
+            r15.magic = RT_OS_MAGIC;
+            r15.rank = pg->rank;
+            r15.transport = t;
+            r15.gen_tag = rec.gen_tag;
+            r15.ok = add_ok ? 1u : 0u;
+            if (!rt_os_allgather(st, pg, &r15, ec, eb, sizeof(eb))) {
+                why = "exchange";
+                rt_os_unprepare(st, c);
+                break;
+            }
+            const RtOsRec *all15 = (const RtOsRec *)((uint8_t *)g_osg.gstage + RT_OS_HCTL_RECV);
+            bool all_added = true;
+            for (int j = 0; j < c->W; ++j) {
+                if (all15[j].magic != RT_OS_MAGIC || all15[j].rank != j || all15[j].ok == 0) all_added = false;
+            }
+            oko = all_added && rt_os_mm_bind_and_map(st, c);
+        } else {
+            oko = all1 && rt_os_open(c, t, copy, pg->rank);
+            free(copy);
+        }
         /* Exchange 2: every rank's mapping result. */
         RtOsRec r2;
         memset(&r2, 0, sizeof(r2));
@@ -733,7 +1665,9 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
             rt_os_reason(c, "none");
             return;
         }
-        why = !all1 ? (t == RT_OS_T_HOST ? "host_prepare" : "p2p_prepare") : (t == RT_OS_T_HOST ? "host_map" : "p2p_open");
+        why = (t == RT_OS_T_MULTIMEM) ? (!all1 ? "mm_prepare" : "mm_map")
+              : (!all1 ? (t == RT_OS_T_HOST ? "host_prepare" : "p2p_prepare")
+                       : (t == RT_OS_T_HOST ? "host_map" : "p2p_open"));
         rt_os_unprepare(st, c);
     }
     rt_os_reason(c, ncand == 0 ? "transport" : why);
@@ -772,6 +1706,14 @@ static bool rt_os_after_exchange(RtState *st, RtDistGroup *pg, int op_code, char
 
 /* Block count of a one-shot launch: a pure function of (bytes, transport), identical on every rank. */
 static unsigned rt_os_blocks(uint32_t transport, size_t bytes) {
+    if (bytes == 0) return 1u;
+    if (transport == RT_OS_T_MULTIMEM) {
+        /* 1024 threads/CTA covers 16 KiB/CTA in 1 NVSwitch RTT; up to 64 CTAs (1 MiB in 1 RTT). */
+        size_t nb = (bytes + 16383u) / 16384u;
+        if (nb < 1u) nb = 1u;
+        if (nb > 64u) nb = 64u;
+        return (unsigned)nb;
+    }
     size_t nb = bytes / 4096u;
     size_t cap = transport == RT_OS_T_P2P ? (bytes >= 65536u ? 32u : 8u) : 16u;
     if (nb < 1) nb = 1;
@@ -779,14 +1721,16 @@ static unsigned rt_os_blocks(uint32_t transport, size_t bytes) {
     return (unsigned)nb;
 }
 
-/* True iff a captured all-reduce of (bytes, dtype, op) takes the one-shot kernel on this group. Agreed inputs only
- * (channel state, threshold, the verified record); pointer alignment is always 256 B for daemon tensors. */
+/* True iff a captured all-reduce of (bytes, dtype, op) takes the one-shot / multimem kernel on this group.
+ * Agreed inputs only (channel state, threshold, the verified record); pointer alignment is always 256 B. */
 static RtOsChan *rt_os_eligible(const RtDistGroup *pg, size_t bytes, int alien_dtype, int red_op,
                                 CUdeviceptr in, CUdeviceptr out) {
     RtOsChan *c = rt_os_chan(pg);
     if (!c || bytes == 0 || bytes > (size_t)c->bytes) return NULL;
     if (alien_dtype != (int)DT_F32 && alien_dtype != (int)DT_BF16) return NULL;
     if (red_op != 0 && red_op != 2) return NULL;
+    /* NVSwitch hardware SHARP supports add/max on bf16x2 and add on f32 (not f32 max). */
+    if (c->transport == RT_OS_T_MULTIMEM && alien_dtype == (int)DT_F32 && red_op == 2) return NULL;
     if (((in | out) & 15u) != 0) return NULL;
     return c;
 }
@@ -837,9 +1781,21 @@ static bool rt_ts_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdevi
     return true;
 }
 
-/* Enqueues one one-shot all-reduce on stream s (capture). */
+/* Enqueues one one-shot or NVSwitch-5 multimem all-reduce on stream s (capture). */
 static bool rt_os_launch(RtState *st, const RtDistGroup *pg, RtOsChan *c, CUdeviceptr in, CUdeviceptr out,
                          size_t numel, int alien_dtype, int red_op, CUstream s) {
+    if (c->transport == RT_OS_T_MULTIMEM) {
+        CUfunction mm_fn = alien_dtype == (int)DT_BF16 ? g_osg.mm_bf16 : g_osg.mm_f32;
+        if (!mm_fn) return false;
+        size_t bytes = numel * (alien_dtype == (int)DT_BF16 ? 2u : 4u);
+        uint64_t n = (uint64_t)numel, slot = c->slot, foff = c->foff, tmo = rt_os_tmo_ns(pg);
+        uint32_t W = (uint32_t)c->W, op = (uint32_t)red_op;
+        CUdeviceptr uc = c->uc_va, mc = c->mc_va, ctl = c->ctl, hctl = c->hctl_dev;
+        void *mp[12] = { &in, &out, &uc, &mc, &ctl, &hctl, &n, &slot, &foff, &tmo, &W, &op };
+        unsigned nb = rt_os_blocks(RT_OS_T_MULTIMEM, bytes);
+        unsigned nt = (numel == 0) ? 32u : 1024u;
+        return st->cu.cuLaunchKernel(mm_fn, nb, 1u, 1u, nt, 1u, 1u, 0, s, mp, NULL) == CUDA_SUCCESS;
+    }
     CUfunction fn = alien_dtype == (int)DT_BF16 ? g_osg.fn_bf16 : g_osg.fn_f32;
     if (!fn) return false;
     size_t bytes = numel * (alien_dtype == (int)DT_BF16 ? 2u : 4u);
@@ -913,11 +1869,14 @@ static void rt_os_pg_info(RtState *st, const RtDistGroup *pg, char *buf, size_t 
                       : (pg->fx_os_bytes == 0 ? "off_or_hosts_differ"
                                               : (pg->fx_os_tmask == 0 ? "transport_mismatch" : "pending"));
     snprintf(buf, sz, " oneshot=%d oneshot_bytes=%u oneshot_req=%u oneshot_tmask=%u oneshot_transport=%s oneshot_reason=%s"
-             " twoshot_bytes=%u",
-             (live && c->state == RT_OS_READY) ? 1 : 0, pg->fx_os_bytes, rt_os_cfg_bytes(st, pg), pg->fx_os_tmask,
+             " twoshot_bytes=%u mc_bytes=%zu",
+             (live && c->state == RT_OS_READY) ? 1 : 0,
+             (live && c->state == RT_OS_READY) ? c->bytes : pg->fx_os_bytes,
+             rt_os_cfg_bytes(st, pg), pg->fx_os_tmask,
              (live && c->state == RT_OS_READY) ? rt_os_tname(c->transport) : "none",
              (live && c->state != RT_OS_NONE && c->reason[0]) ? c->reason : (live && c->state != RT_OS_NONE ? "none" : why),
-             (live && c->state == RT_OS_READY) ? c->two : 0u);
+             (live && c->state == RT_OS_READY) ? c->two : 0u,
+             (live && c->state == RT_OS_READY) ? c->mc_bytes : (size_t)0);
 }
 
 /* persist-dist C5: a native engine's default threshold for a group it drives (the TP=4 Llama-3 whole-step graph),
@@ -938,7 +1897,7 @@ static bool rt_os_engine_default(RtState *st, const RtDistGroup *pg, int64_t byt
     return true;
 }
 
-/* DIST_ONESHOT <pg> <bytes|-1> [auto|host|p2p]: this rank's per-group threshold / transport override (negotiated
+/* DIST_ONESHOT <pg> <bytes|-1> [auto|host|p2p|multimem]: this rank's per-group threshold / transport override (negotiated
  * at the next verified exchange; -1 = follow ALIEN_ML_DIST_ONESHOT_BYTES). Must come before the channel is set up
  * (the first verified exchange after graph collectives are negotiated); later changes only affect the advertised
  * value. Payload: the DIST_PG_INFO one-shot fields. */
@@ -984,14 +1943,14 @@ static int rt_os_try_dispatch(RtState *st, const char *verb, char **toks, int nt
     char *end = NULL;
     if ((ntoks != 5 && ntoks != 6) || !rt_parse_int(toks[3], &pg_id)) {
         strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p]");
+        snprintf(errbuf, errsz, "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]");
         return -1;
     }
     bytes = strtoll(toks[4], &end, 10);
-    uint32_t m = ntoks == 6 ? rt_os_parse_mask(toks[5]) : (RT_OS_T_HOST | RT_OS_T_P2P);
+    uint32_t m = ntoks == 6 ? rt_os_parse_mask(toks[5]) : (RT_OS_T_HOST | RT_OS_T_P2P | RT_OS_T_MULTIMEM);
     if (!end || *end != '\0' || bytes < -1 || (ntoks == 6 && m == 0)) {
         strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p]");
+        snprintf(errbuf, errsz, "DIST_ONESHOT expects pg bytes|-1 [auto|host|p2p|multimem]");
         return -1;
     }
     if (!rt_dist_group_live(pg_id)) { /* another in-process context's group reads as inactive */

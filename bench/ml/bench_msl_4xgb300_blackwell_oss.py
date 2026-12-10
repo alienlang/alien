@@ -9,6 +9,7 @@ synthetic-input benchmark, not a comparison of pretrained model quality.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import gc
 import hashlib
@@ -215,6 +216,57 @@ def mx_operands(m, k, seed, dev):
                            .view(torch.uint8).repeat_interleave(2, dim=1)))
 
 
+def probe_sdpa_backends(operands, flops_num, *, is_causal=True, enable_gqa=True):
+    """Probe all PyTorch SDPA backends on Blackwell and pick the strictly fastest supported backend."""
+    probe = {}
+    candidates = [("DEFAULT", None)]
+    sdp_mod = getattr(getattr(torch, "nn", None), "attention", None)
+    sdp_kernel = getattr(sdp_mod, "sdpa_kernel", None) if sdp_mod is not None else None
+    sdp_enum = getattr(sdp_mod, "SDPBackend", None) if sdp_mod is not None else None
+    if sdp_kernel is not None and sdp_enum is not None:
+        for name in ("CUDNN_ATTENTION", "FLASH_ATTENTION", "EFFICIENT_ATTENTION"):
+            be = getattr(sdp_enum, name, None)
+            if be is not None:
+                candidates.append((name, be))
+
+    best_name, best_be, best_ms = "DEFAULT", None, float("inf")
+    best_exp_name, best_exp_ms = None, float("inf")
+    for name, be in candidates:
+        ctx = (lambda b=be: sdp_kernel([b])) if be is not None else contextlib.nullcontext
+        try:
+            with ctx():
+                for _ in range(2):
+                    F.scaled_dot_product_attention(*operands, is_causal=is_causal, enable_gqa=enable_gqa)
+            torch.cuda.synchronize()
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            samples = []
+            for _ in range(5):
+                ev0.record()
+                with ctx():
+                    F.scaled_dot_product_attention(*operands, is_causal=is_causal, enable_gqa=enable_gqa)
+                ev1.record()
+                ev1.synchronize()
+                samples.append(float(ev0.elapsed_time(ev1)))
+            med_ms = statistics.median(samples)
+            probe[name] = {
+                "supported": True,
+                "probe_ms": round(med_ms, 4),
+                "probe_tflops": round(flops_num / med_ms, 2),
+            }
+            if med_ms < best_ms:
+                best_ms, best_name, best_be = med_ms, name, be
+            if be is not None and med_ms < best_exp_ms:
+                best_exp_ms, best_exp_name = med_ms, name
+        except Exception as exc:  # noqa: BLE001
+            probe[name] = {"supported": False, "error": str(exc).splitlines()[0][:140]}
+    # If DEFAULT tied within 1% of the fastest explicit backend, run the explicit backend so metadata is unambiguous.
+    if best_name == "DEFAULT" and best_exp_name is not None and best_exp_ms <= best_ms * 1.01:
+        best_name = best_exp_name
+        best_be = getattr(sdp_enum, best_exp_name)
+    return best_name, best_be, best_exp_name, probe, sdp_kernel
+
+
 def bench_pt_low_precision(root, dev, pack):
     """Time padded NVFP4 GEMV, MXFP4-equivalent NVFP4 and matched SDPA inputs."""
     cells = {}
@@ -248,9 +300,22 @@ def bench_pt_low_precision(root, dev, pack):
             write_operand(root, f"{lbl}_{name}", x)
             operands.append(x.to(torch.bfloat16))
         del x
-        notes = {"comparison": "BF16 SDPA on FP8-rounded inputs; no native FP8 SDPA timing"} if fp8 else {}
-        cells[lbl] = timed_cell(lambda: F.scaled_dot_product_attention(*operands, is_causal=True, enable_gqa=True),
-                                steps, 3, baseline, "tflops", 2*b*32*sl*sl*128 / 1e9, precision="bf16", **notes)
+        flops_num = 2 * b * 32 * sl * sl * 128 / 1e9
+        best_name, best_be, best_exp, probe_info, sdp_kernel = probe_sdpa_backends(
+            operands, flops_num, is_causal=True, enable_gqa=True
+        )
+        print(f"SDPA_PROBE {lbl} chosen={best_name} fastest_explicit={best_exp} probe={json.dumps(probe_info)}", flush=True)
+        notes = {"sdpa_backend": best_name, "sdpa_fastest_explicit": best_exp, "sdpa_backend_probe": probe_info}
+        if fp8:
+            notes["comparison"] = "BF16 SDPA on FP8-rounded inputs; no native FP8 SDPA timing"
+        if best_be is not None and sdp_kernel is not None:
+            def run_sdpa(ops=operands, be=best_be, sk=sdp_kernel):
+                with sk([be]):
+                    return F.scaled_dot_product_attention(*ops, is_causal=True, enable_gqa=True)
+        else:
+            def run_sdpa(ops=operands):
+                return F.scaled_dot_product_attention(*ops, is_causal=True, enable_gqa=True)
+        cells[lbl] = timed_cell(run_sdpa, steps, 3, baseline, "tflops", flops_num, precision="bf16", **notes)
         operands.clear()
     return cells
 
@@ -500,12 +565,13 @@ def run_alien(args, root, mode, port=0, extra=None):
 def run_native_parity(args):
     """Validate the native regression binary against the same runtime used for the benchmark."""
     flags = [args.parity_bin, "--call", "main", "--", "--rt-bin", args.rt_bin, "--skip-json", "1"]
-    proc = subprocess.run(flags, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150, check=True)
+    proc = subprocess.run(flags, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300, check=True)
     print(proc.stdout, end="", flush=True)
-    live_checks = [f"[PASS] Live Check {c}" for c in "ABCDE"]
+    live_checks = [f"[PASS] Live Check {c}" for c in "ABCDEFG"]
+    live_checks += ["[PASS] Live Check G1:", "[PASS] Live Check G2:", "[PASS] Live Check G3:"]
     if "[SKIP]" in proc.stdout or not all(marker in proc.stdout for marker in live_checks) or (
             "full parity & safety suite + active_handles=0 OK" not in proc.stdout):
-        raise RuntimeError("Native parity did not execute all GPU checks with zero remaining handles")
+        raise RuntimeError("Native parity did not execute all GPU checks (A..G) with zero remaining handles")
     return dict(active_handles=0, passed=True)
 
 

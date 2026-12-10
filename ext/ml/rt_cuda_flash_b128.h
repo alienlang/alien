@@ -19248,7 +19248,10 @@ typedef struct {
     int vt_retired_cap;
     int cc_major;
     bool bf16_tried, fp8_tried;
+    void *fa4_state;
 } RtFlashB128State;
+
+static inline void rt_fa4_sm100_shutdown(RtState *st, void *vfa4);
 
 static inline bool rt_flash_b128_has_live_cgraphs(const RtState *st) {
     if (!st) return false;
@@ -19286,10 +19289,14 @@ static inline void rt_flash_b128_shutdown(void *vst) {
         if (bs->bf16_mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(bs->bf16_mod);
         if (bs->fp8_mod && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(bs->fp8_mod);
     }
+    rt_fa4_sm100_shutdown(st, bs->fa4_state);
+    bs->fa4_state = NULL;
     free(bs->vt_retired);
     free(bs);
     st->flash_b128_state = NULL;
 }
+
+#include "rt_cuda_flash_fa4_sm100.h"
 
 static inline bool rt_flash_b128_ensure_bf16(RtState *st) {
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) return false;
@@ -19335,6 +19342,7 @@ static inline bool rt_flash_b128_ensure_bf16(RtState *st) {
     bs->fn_bf16_bshd = f1;
     bs->fn_decode_gqa8 = f2;
     bs->fn_decode_gqa16 = f3;
+    (void)rt_fa4_sm100_prepare(st);
     return true;
 }
 
@@ -19350,6 +19358,12 @@ static inline int rt_flash_b128_try_bf16_fwd(RtState *st, CUdeviceptr q, CUdevic
     if (b < 1 || hq < 1 || hkv < 1 || (hq % hkv) != 0 || d != 128 || sq < 128 || sk < 1 ||
         !(scale > 0.0f) || !isfinite(scale) || !isfinite(scale * 1.4426950408889634f) ||
         ((((uint64_t)q | (uint64_t)k | (uint64_t)v | (uint64_t)o) & 15ULL) != 0ULL)) return 0;
+    {
+        int fa4_rc = rt_fa4_sm100_try_bf16_fwd(st, q, k, v, o, lse, norm,
+                                               b, hq, hkv, sq, sk, d, scale, causal, bshd,
+                                               errcode, errbuf, errsz);
+        if (fa4_rc != 0) return fa4_rc;
+    }
     uint64_t bhq = (uint64_t)b * (uint64_t)hq;
     uint64_t gx64 = ((uint64_t)sq + 127ULL) / 128ULL;
     if (bhq > 65535ULL || gx64 > 0x7fffffffULL) return 0;
@@ -19453,6 +19467,7 @@ static inline bool rt_flash_b128_ensure_fp8(RtState *st, char *errcode, char *er
     bs->fp8_mod = mod;
     bs->fn_fp8_fwd = f0;
     bs->fn_fp8_vt = f1;
+    (void)rt_fa4_sm100_prepare(st);
     return true;
 }
 
@@ -19524,6 +19539,14 @@ static inline int rt_flash_b128_fp8_fwd_verb(RtState *st, char **a, int narg, ch
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "FLASH_ATTN_FP8_FWD: bad slot dtype, size, 16B alignment or alias");
         return -1;
+    }
+    /* Native Blackwell (sm_100+) tcgen05 FP8 FA4 fast path: reads untransposed V directly (0 vt_scratch!). */
+    if (!svt_s) {
+        int fa4_rc = rt_fa4_sm100_try_fp8_fwd(st, sq_s->dev_ptr, sk_s->dev_ptr, sv_s->dev_ptr,
+                                              so_s->dev_ptr, sl_s->dev_ptr,
+                                              B, Hq, Hkv, Sq, Sk, D, (float)qks, (float)vs, causal,
+                                              errcode, errbuf, errsz);
+        if (fa4_rc != 0) return fa4_rc;
     }
     CUdeviceptr vt_ptr = 0;
     if (svt_s) {
