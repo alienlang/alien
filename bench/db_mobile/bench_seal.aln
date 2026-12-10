@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; bench/db_mobile/bench_seal.aln -- Encrypted W4 sealed ADMC 10k-row sync & W5 sealed ADMN/ADMS throughput
+;;; benchmark for AlienDB Mobile ADME v1 (`seal.aln` + native `SecretSlot` `seal_key_native.aln`).
+;;; Runs full 10,000-row divergent ADMC reconciliation wrapped in ADME sealed sync envelopes (asserting exact
+;;; convergence), plus ADMN 64 KiB manifest seal/open and 1 MiB chunked ADMS seal/open/random-chunk benchmarks.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.registers :as rg)
+(import db_mobile.segment :as sg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as syc)
+(import db_mobile.seal :as sl)
+(import db_mobile.seal_key_native :as skn)
+
+;; Build SyncCell table 1 (id i64 PK, title str<=64, score f64).
+(def- mk-sync-table () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "title" 'str nil ""))
+         (c2 (dbt/make-coldef "score" 'f64 nil ""))
+         (sc (dbt/make-tableschema 1 "items" 1 "id" (list c0 c1 c2) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (val/col-limit-none)) 0 (val/col-limit-none))
+                                 1 (val/col-limit-bytes 64))
+                        2 (val/col-limit-none))))
+    (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
+
+;; Build one deterministic 3-column DbRow for table 1.
+(def- mk-row ((pk i64) (tag str)) -> dbt/DbRow
+  (let* ((title (cat tag "-" (cd/u60-to-dec pk) "-sync-payload"))
+         (sc (f64 (fxmod (fx* pk 37) 10000)))
+         (v0 (vec-make 3 (dbt/DbNull)))
+         (v1 (vec-set v0 0 (dbt/DbInt pk)))
+         (v2 (vec-set v1 1 (dbt/DbText title)))
+         (v3 (vec-set v2 2 (dbt/DbReal sc))))
+    (dbt/make-dbrow pk v3)))
+
+;; Create a confirmed SyncReplica bound to group gid.
+(def- mk-replica ((rid i64) (gid i64) (tbls (list val/MobileTable))) -> sy/SyncReplica
+  (match (sy/sync-replica-new rid tbls nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))
+    ((res/Err e) (error (cat "sync-replica-new: " (sy/sync-err-msg e))))
+    ((res/Ok r0)
+     (match (sy/sync-create-group r0 gid)
+       ((res/Err e) (error (cat "sync-create-group: " (sy/sync-err-msg e))))
+       ((res/Ok r1)
+        (match (sy/sync-confirm-group r1)
+          ((res/Err e) (error (cat "sync-confirm-group: " (sy/sync-err-msg e))))
+          ((res/Ok r2) r2)))))))
+
+;; Insert rows [lo..hi] into rep via sync-local-upsert-cell.
+(def- seed-range ((rep sy/SyncReplica) (lo i64) (hi i64) (tag str) (pt i64)) -> sy/SyncReplica
+  (if (fx> lo hi)
+    rep
+    (match (sy/sync-local-upsert-cell rep 1 (mk-row lo tag) pt)
+      ((res/Err e) (error (cat "seed upsert: " (sy/sync-err-msg e))))
+      ((res/Ok rep1) (seed-range rep1 (fx+ lo 1) hi tag pt)))))
+
+;; Construct a fresh 24-byte non-repeating salt from counter n.
+(def- salt24 ((n i64)) -> str
+  (cat (bytes-u64 (fx+ n 1)) (bytes-u64 (fx* (fx+ n 7) 1315423911)) (bytes-u64 (fx+ n 99991))))
+
+;; Accumulator for sealed W4 ADMC sync metrics.
+(struct SealedSyncMetrics
+  (rounds i64)
+  (wire-bytes i64)
+  (seal-ns i64)
+  (total-ns i64)
+  (rep-a sy/SyncReplica)
+  (rep-b sy/SyncReplica)
+  (kr sl/SealKeyRing))
+
+;; Execute one sealed ADMC round-trip (encode + seal req -> open + decode req -> respond -> encode + seal resp -> open + decode resp).
+(def- run-sealed-round ((kr sl/SealKeyRing) (ra sy/SyncReplica) (rb sy/SyncReplica) (pass sy/SyncPass)
+                        (req sy/SyncReq) (pt i64) (rounds i64) (wbytes i64) (sns i64) (seq i64)) -> SealedSyncMetrics !io
+  (let* ((enc-req (match (syc/admc-encode-req req) ((res/Ok b) b) ((res/Err e) (error (syc/admc-err-msg e)))))
+         (ts0 (sys-time-ns))
+         (so1 (match (sl/seal-sync-msg kr 1 (salt24 seq) enc-req) ((res/Ok o) o) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (kr1 (sl/sealout-ring so1))
+         (env-req (sl/sealout-bytes so1))
+         (op-req (match (sl/open-sync-msg kr1 1 env-req) ((res/Ok b) b) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (ts1 (sys-time-ns))
+         (dec-req (match (syc/admc-decode-req op-req) ((res/Ok r) r) ((res/Err e) (error (syc/admc-err-msg e)))))
+         (rr (sy/sync-respond rb dec-req pt 256))
+         (rb1 (sy/respondresult-replica rr))
+         (rsp (sy/respondresult-resp rr)))
+    (if (null rsp)
+      (error "sync-respond returned nil")
+      (let* ((enc-rsp (match (syc/admc-encode-resp rsp) ((res/Ok b) b) ((res/Err e) (error (syc/admc-err-msg e)))))
+             (ts2 (sys-time-ns))
+             (so2 (match (sl/seal-sync-msg kr1 2 (salt24 (fx+ seq 1)) enc-rsp)
+                    ((res/Ok o) o) ((res/Err e) (error (sl/seal-err-msg e)))))
+             (kr2 (sl/sealout-ring so2))
+             (env-rsp (sl/sealout-bytes so2))
+             (op-rsp (match (sl/open-sync-msg kr2 2 env-rsp) ((res/Ok b) b) ((res/Err e) (error (sl/seal-err-msg e)))))
+             (ts3 (sys-time-ns))
+             (dec-rsp (match (syc/admc-decode-resp op-rsp) ((res/Ok r) r) ((res/Err e) (error (syc/admc-err-msg e)))))
+             (st2 (sy/sync-pass-on-resp ra pass (sy/syncpass-peer-id pass) dec-rsp pt)))
+        (drive-sealed-loop kr2 ra rb1 st2 pt (fx+ rounds 1) (fx+ wbytes (fx+ (len env-req) (len env-rsp)))
+                           (fx+ sns (fx+ (fx- ts1 ts0) (fx- ts3 ts2))) (fx+ seq 2))))))
+
+;; Drive a sealed ADMC sync pass to PassDone, resuming automatically if PassPaused.
+(def- drive-sealed-loop ((kr sl/SealKeyRing) (ra sy/SyncReplica) (rb sy/SyncReplica) (st sy/PassStep)
+                         (pt i64) (rounds i64) (wbytes i64) (sns i64) (seq i64)) -> SealedSyncMetrics !io
+  (match st
+    ((sy/PassSendReq p req ra1 _) (run-sealed-round kr ra1 rb p req pt rounds wbytes sns seq))
+    ((sy/PassDone _ ra1 _) (make-sealedsyncmetrics rounds wbytes sns 0 ra1 rb kr))
+    ((sy/PassPaused p ra1 _)
+     (match (sy/sync-pass-resume ra1 p 4096)
+       ((res/Err e) (error (cat "sync-pass-resume: " (sy/sync-err-msg e))))
+       ((res/Ok st2) (drive-sealed-loop kr ra1 rb st2 pt rounds wbytes sns seq))))
+    ((sy/PassFailed _ e _) (error (cat "sealed sync failed: " (sy/sync-err-msg e))))))
+
+;; Assert exact post-sync convergence on root fingerprint summary and row count.
+(def- assert-converged ((ra sy/SyncReplica) (rb sy/SyncReplica) (want-n i64)) -> bool
+  (match (sy/sync-replica-root-summary ra 1)
+    ((res/Err _) nil)
+    ((res/Ok sa)
+     (match (sy/sync-replica-root-summary rb 1)
+       ((res/Err _) nil)
+       ((res/Ok sb) (and (fx= (ft/fpsummary-count sa) want-n) (ft/fpsummary-eq sa sb)))))))
+
+;; Build a deterministic n-byte buffer using repeated 64-byte blocks.
+(def- fill-bytes-loop ((blk str) (rem i64) (sb !strbuf)) -> str
+  (if (fx<= rem 0)
+    (strbuf-to-str sb)
+    (let ((take (if (fx> rem 64) 64 rem)))
+      (fill-bytes-loop blk (fx- rem take) (strbuf-push-str! sb (if (fx= take 64) blk (sub blk 0 take)))))))
+
+;; Return an n-byte deterministic payload string.
+(def- mk-payload ((n i64)) -> str
+  (fill-bytes-loop "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@" n (strbuf-new n)))
+
+;; Benchmark n iterations of ADMN manifest seal + select-and-open.
+(def- bench-man-loop ((kr sl/SealKeyRing) (did str) (lsalt str) (i i64) (n i64)) -> sl/SealKeyRing
+  (if (fx>= i n)
+    kr
+    (let* ((m (sl/make-sealedmanifest (fx+ i 1) 1 2 16777216 did (salt24 (fx+ 10000 i))
+                "0123456789abcdef0123456789abcdef" 1 10 12 2
+                (list (sg/make-structentry 1 1 1 t))
+                (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                (list (sl/make-sealedlogentry 2 "log-2.adml" lsalt 11 0))))
+           (so (match (sl/seal-manifest kr m) ((res/Ok o) o) ((res/Err e) (error (sl/seal-err-msg e)))))
+           (kr1 (sl/sealout-ring so))
+           (slot (sl/sealout-bytes so)))
+      (match (sl/seal-select-and-open-manifest kr1 slot "" 1)
+        ((res/Err e) (error (sl/seal-err-msg e)))
+        ((res/Ok _) (bench-man-loop kr1 did lsalt (fx+ i 1) n))))))
+
+;; Benchmark n iterations of random-access 64 KiB chunk open on a 1 MiB sealed segment.
+(def- bench-chunk-loop ((kr sl/SealKeyRing) (hdr sl/SealedSegHeader) (ct str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (match (sl/open-segment-chunk kr "seg-1-0.adms" hdr 7 ct)
+      ((res/Err e) (error (sl/seal-err-msg e)))
+      ((res/Ok pt) (if (fx= (len pt) 65536) (bench-chunk-loop kr hdr ct (fx+ i 1) n) (error "bad chunk len"))))))
+
+;; Format nanoseconds as integer milliseconds with 1 decimal (e.g. "12.3").
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((tenths (fx/ (fx+ ns 50000) 100000))
+         (whole (fx/ tenths 10))
+         (frac (fxmod tenths 10)))
+    (cat (str whole) "." (str frac))))
+
+;; Format MB/s from bytes and nanoseconds as integer with 1 decimal.
+(def- fmt-mbps ((bytes i64) (ns i64)) -> str
+  (if (fx<= ns 0)
+    "0.0"
+    (let* ((tenths (fx/ (fx* bytes 10000) ns))
+           (whole (fx/ tenths 10))
+           (frac (fxmod tenths 10)))
+      (cat (str whole) "." (str frac)))))
+
+;; Run encrypted W4 sealed sync and W5 sealed ADMN/ADMS benchmarks, emitting single-line JSON.
+(def xa-cli-main () -> i64 !io
+  (let* ((did (sha256 "bench-seal-db-id"))
+         (dek (sha256 "bench-seal-dek-atrest"))
+         (ks (sha256 "bench-seal-k-sync"))
+         (lsalt (salt24 7777))
+         (kr0 (match (sl/seal-keyring-new (skn/seal-backend-native) 1 did dek 42 ks)
+                ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         ;; --- W4: Sealed 10,000-row ADMC sync (2,000 shared + 5,000 only-a + 5,000 only-b) ---
+         (tbls (list (mk-sync-table)))
+         (ra-base (seed-range (mk-replica 1 42 tbls) 1 2000 "base" 10000))
+         (rb0 (mk-replica 2 42 tbls))
+         (st-init (match (sy/sync-pass-start ra-base "peer-b" 1 4096)
+                    ((res/Err e) (error (sy/sync-err-msg e)))
+                    ((res/Ok s0) s0)))
+         (base-m (drive-sealed-loop kr0 ra-base rb0 st-init 10000 0 0 0 1))
+         (ra-div (seed-range (sealedsyncmetrics-rep-a base-m) 2001 7000 "only-a" 20000))
+         (rb-div (seed-range (sealedsyncmetrics-rep-b base-m) 7001 12000 "only-b" 20000))
+         (tw0 (sys-time-ns))
+         (st0 (match (sy/sync-pass-start ra-div "peer-b" 2 4096)
+                ((res/Err e) (error (sy/sync-err-msg e)))
+                ((res/Ok s0) s0)))
+         (m2 (drive-sealed-loop (sealedsyncmetrics-kr base-m) ra-div rb-div st0 25000 0 0 0 500))
+         (tw1 (sys-time-ns))
+         (kr2 (sealedsyncmetrics-kr m2))
+         (_chk (if (assert-converged (sealedsyncmetrics-rep-a m2) (sealedsyncmetrics-rep-b m2) 12000)
+                 0 (error "W4 sealed sync did not converge")))
+         ;; --- W5: Sealed ADMN (100x) + 1 MiB Chunked ADMS (seal / open / 100x random 64 KiB chunk) ---
+         (tm0 (sys-time-ns))
+         (kr3 (bench-man-loop kr2 did lsalt 0 100))
+         (tm1 (sys-time-ns))
+         (pt1m (mk-payload 1048576))
+         (ts0 (sys-time-ns))
+         (sseg (match (sl/seal-segment kr3 2 "seg-1-0.adms" (salt24 50000) 65536 pt1m)
+                 ((res/Ok o) o) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (ts1 (sys-time-ns))
+         (kr4 (sl/sealout-ring sseg))
+         (env1m (sl/sealout-bytes sseg))
+         (to0 (sys-time-ns))
+         (op1m (match (sl/open-segment kr4 "seg-1-0.adms" env1m)
+                 ((res/Ok b) b) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (to1 (sys-time-ns))
+         (_chk2 (if (fx= (len op1m) 1048576) 0 (error "1 MiB ADMS open len mismatch")))
+         (hdr1m (match (sl/open-segment-header env1m) ((res/Ok h) h) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (rng7 (match (sl/seal-segment-chunk-range hdr1m 7) ((res/Ok p) p) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (ct7 (sub env1m (car rng7) (fx+ (car rng7) (cdr rng7))))
+         (tc0 (sys-time-ns))
+         (_c100 (bench-chunk-loop kr4 hdr1m ct7 0 100))
+         (tc1 (sys-time-ns))
+         (_w (sl/seal-keyring-wipe! kr4)))
+    (print (cat "{\"bench\":\"db_mobile_seal_adme_v1\","
+                "\"w4_rounds\":" (str (sealedsyncmetrics-rounds m2))
+                ",\"w4_wire_bytes\":" (str (sealedsyncmetrics-wire-bytes m2))
+                ",\"w4_seal_ms\":" (fmt-ms (sealedsyncmetrics-seal-ns m2))
+                ",\"w4_total_ms\":" (fmt-ms (fx- tw1 tw0))
+                ",\"w5_man100_ms\":" (fmt-ms (fx- tm1 tm0))
+                ",\"w5_seg1m_seal_ms\":" (fmt-ms (fx- ts1 ts0))
+                ",\"w5_seg1m_seal_mbps\":" (fmt-mbps 1048576 (fx- ts1 ts0))
+                ",\"w5_seg1m_open_ms\":" (fmt-ms (fx- to1 to0))
+                ",\"w5_seg1m_open_mbps\":" (fmt-mbps 1048576 (fx- to1 to0))
+                ",\"w5_chunk64k_100x_ms\":" (fmt-ms (fx- tc1 tc0))
+                ",\"w5_chunk64k_mbps\":" (fmt-mbps (fx* 65536 100) (fx- tc1 tc0))
+                "}"))
+    0))
