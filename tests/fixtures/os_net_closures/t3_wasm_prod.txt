@@ -4,6 +4,7 @@ os_net_access
 os_net_core
 os_net_core_state
 os_net_profiles
+os_net_profiles_v5
 os_net_url
 os_net_wasm
 os_net_wasm_port
