@@ -405,6 +405,12 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.flash.mod);
             st->cu.flash.mod = NULL;
         }
+        if (st->cu.flash.bwd_v2_mod) {
+            st->cu.cuModuleUnload(st->cu.flash.bwd_v2_mod);
+            st->cu.flash.bwd_v2_mod = NULL;
+            st->cu.flash.bwd_v2_fn[0] = NULL;
+            st->cu.flash.bwd_v2_fn[1] = NULL;
+        }
         if (st->cu.sm90a_wgmma && st->cu.sm90a_wgmma_free) {
             st->cu.sm90a_wgmma_free(st, st->cu.sm90a_wgmma);
         }

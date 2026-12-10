@@ -9,7 +9,7 @@ AllReduce, 80 layers with real KV-cache append, final RMSNorm + LM head on
 last/all tokens, argmax.
 
 Benchmark cells (all BF16):
-  Decode B=1,8,32 at S_kv=512 (CUDA Graph captured, GPU event timed)
+  Decode B=1,8 at S_kv=512 (CUDA Graph captured, GPU event timed) and B=32 (Alien-ML eager Host-SHM host wall-clock timed across steps + barrier; PyTorch CUDA Graph GPU event timed)
   Prefill S=128,512 (CUDA Graph captured, GPU event timed)
 """
 
@@ -491,6 +491,11 @@ def merge_results(aln_json_path, pt_json_path, out_path):
                 "steps": aln.get("steps", 10),
                 "warmup": aln.get("warmup", 3),
                 "trials": 3,
+                "decode_timing": (
+                    "B=1,8: CUDA Graph GPU-event timing (both frameworks); "
+                    "B=32: Alien-ML eager AVX-512 Host-SHM AllReduce + tuned cuBLASLt "
+                    "host wall-clock timed across steps + dist barrier, PyTorch CUDA Graph GPU events"
+                ),
             },
         },
         "results": results,
