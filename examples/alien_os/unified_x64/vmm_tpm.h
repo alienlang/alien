@@ -483,8 +483,9 @@ static size_t vtpm_handle_name(vtpm_dev_t *t, vtpm_nv_state_t *nv, uint32_t h, u
 static int vtpm_persist_nv(vtpm_dev_t *t, const vtpm_nv_state_t *nv) {
     if (t->dirsync_indeterminate) return -1;
 
-    /* Barrier 1: write temp file + fsync(tmp_fd) */
-    int fd = open(t->tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    /* Barrier 1: write temp file + fsync(tmp_fd) (L-7: O_EXCL | O_NOFOLLOW after unlink). */
+    (void)unlink(t->tmp_path);
+    int fd = open(t->tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
     const uint8_t *p = (const uint8_t *)nv;
     size_t rem = sizeof(*nv);
@@ -747,14 +748,16 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
     switch (cc) {
     case VTPM_CC_STARTUP: {
         if (plen < 2u) return vtpm_build_err(rsp, VTPM_RC_COMMAND_SIZE);
+        /* C1 / H-1: Reject duplicate TPM2_Startup once started (never wipe PCRs post-Startup). */
+        if (t->started != 0) return vtpm_build_err(rsp, VTPM_RC_INITIALIZE);
         uint16_t su = vtpm_be16(params);
-        if (su != VTPM_SU_CLEAR && su != VTPM_SU_STATE) return vtpm_build_err(rsp, VTPM_RC_VALUE);
-        if (su == VTPM_SU_CLEAR) {
-            memset(t->pcrs, 0, sizeof t->pcrs);
-            memset(t->trans_objs, 0, sizeof t->trans_objs);
-            memset(t->sessions, 0, sizeof t->sessions);
-            t->pcr_update_ctr = 1u;
-        }
+        /* Reject SU_STATE when no saved state exists (VTPM_RC_INITIALIZE). */
+        if (su == VTPM_SU_STATE) return vtpm_build_err(rsp, VTPM_RC_INITIALIZE);
+        if (su != VTPM_SU_CLEAR) return vtpm_build_err(rsp, VTPM_RC_VALUE);
+        memset(t->pcrs, 0, sizeof t->pcrs);
+        memset(t->trans_objs, 0, sizeof t->trans_objs);
+        memset(t->sessions, 0, sizeof t->sessions);
+        t->pcr_update_ctr = 1u;
         t->started = 1;
         return vtpm_build_rsp(t, nv, rsp, cc, has_sess, sess, sess_attrs, NULL, 0, NULL, 0);
     }
@@ -1150,7 +1153,8 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
         uint32_t pers_h = vtpm_be32(params);
         if ((pers_h >> 24) != 0x81u) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
         if ((h[1] >> 24) == 0x81u) {
-            /* Evict persistent handle */
+            /* Evict persistent handle (Neon L2: persistentHandle parameter must match objectHandle). */
+            if (pers_h != h[1]) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
             vtpm_obj_t *po = vtpm_find_obj(t, nv, h[1]);
             if (!po) return vtpm_build_err(rsp, VTPM_RC_HANDLE);
             memset(po, 0, sizeof *po);
@@ -1413,11 +1417,32 @@ static uint32_t vtpm_exec_cmd(vtpm_dev_t *t, vtpm_nv_state_t *nv, const uint8_t 
 }
 
 /* ---- Async Host Persistence Worker Thread ---- */
+static inline uint64_t vtpm_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static void *vtpm_worker_main(void *arg) {
     vtpm_dev_t *t = (vtpm_dev_t *)arg;
+    int did_work = 0;
     pthread_mutex_lock(&t->lock);
-    while (!t->worker_stop) {
-        if (!t->req_pending) {
+    while (!__atomic_load_n(&t->worker_stop, __ATOMIC_ACQUIRE)) {
+        if (!__atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE)) {
+            if (did_work) {
+                /* Brief bounded adaptive spin (<= 250 us) right after completing a command so
+                 * back-to-back NV writes avoid Linux futex wakeup latency; sleeps at 0% CPU once idle. */
+                did_work = 0;
+                pthread_mutex_unlock(&t->lock);
+                uint64_t deadline = vtpm_mono_ns() + 250000ull;
+                while (!__atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n(&t->worker_stop, __ATOMIC_ACQUIRE)) {
+                    for (int sp = 0; sp < 32; sp++) __asm__ volatile("pause");
+                    if (vtpm_mono_ns() >= deadline) break;
+                }
+                pthread_mutex_lock(&t->lock);
+                continue;
+            }
             pthread_cond_wait(&t->cond, &t->lock);
             continue;
         }
@@ -1425,7 +1450,7 @@ static void *vtpm_worker_main(void *arg) {
         uint32_t local_len = t->req_len;
         uint64_t worker_gen = t->req_gen;
         memcpy(local_cmd, t->req_buf, local_len);
-        t->req_pending = 0;
+        __atomic_store_n(&t->req_pending, 0, __ATOMIC_RELEASE);
         t->worker_busy = 1;
         vtpm_nv_state_t work_nv = t->durable_nv;
         int stall_ms = t->inject_stall_ms;
@@ -1440,6 +1465,9 @@ static void *vtpm_worker_main(void *arg) {
 
         uint8_t local_rsp[TPM_CRB_DATA_BUFFER_SIZE];
         int mutated_nv = 0;
+        /* Neon M1: snapshot sessions before executing mutating command so persist failure rolls back cleanly. */
+        vtpm_session_t sess_snap[VTPM_MAX_SESSIONS];
+        memcpy(sess_snap, t->sessions, sizeof sess_snap);
         uint32_t rsp_len = vtpm_exec_cmd(t, &work_nv, local_cmd, local_len, local_rsp, &mutated_nv);
 
         int persist_ok = 1;
@@ -1448,9 +1476,11 @@ static void *vtpm_worker_main(void *arg) {
             work_nv.rng_ctr = __atomic_load_n(&t->live_rng_ctr, __ATOMIC_RELAXED);
             if (vtpm_persist_nv(t, &work_nv) != 0) {
                 persist_ok = 0;
+                memcpy(t->sessions, sess_snap, sizeof t->sessions);
                 rsp_len = vtpm_build_err(local_rsp, VTPM_RC_FAILURE);
             }
         }
+        memset(sess_snap, 0, sizeof sess_snap);
         if (rsp_len > sizeof t->data_buf) {
             rsp_len = vtpm_build_err(local_rsp, VTPM_RC_FAILURE);
         }
@@ -1464,11 +1494,13 @@ static void *vtpm_worker_main(void *arg) {
         if (worker_gen == t->reset_gen && !t->go_idle_req) {
             memset(t->data_buf, 0, sizeof t->data_buf);
             memcpy(t->data_buf, local_rsp, rsp_len);
-            t->ctrl_start = 0u;
+            __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
         } else {
-            /* Discarded old response due to goIdle / reset_gen mismatch */
-            memset(t->data_buf, 0, sizeof t->data_buf);
-            t->ctrl_start = 0u;
+            /* Neon M1: never clobber data_buf/ctrl_start when worker_gen != reset_gen. */
+            if (worker_gen == t->reset_gen) {
+                memset(t->data_buf, 0, sizeof t->data_buf);
+                __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
+            }
             if (t->go_idle_req) {
                 t->tpm_idle = 1u;
                 t->cmd_ready = 0u;
@@ -1478,6 +1510,7 @@ static void *vtpm_worker_main(void *arg) {
         memset(local_cmd, 0, sizeof local_cmd);
         memset(local_rsp, 0, sizeof local_rsp);
         t->worker_busy = 0;
+        did_work = 1;
     }
     pthread_mutex_unlock(&t->lock);
     return NULL;
@@ -1510,7 +1543,7 @@ static int vtpm_init(vtpm_dev_t *t, const char *path) {
     char *d = dirname(dir_copy);
     snprintf(t->dir_path, sizeof t->dir_path, "%s", d ? d : ".");
 
-    t->lock_fd = open(t->lock_path, O_RDWR | O_CREAT, 0600);
+    t->lock_fd = open(t->lock_path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
     if (t->lock_fd < 0) return -1;
     if (flock(t->lock_fd, LOCK_EX | LOCK_NB) != 0) {
         close(t->lock_fd);
@@ -1525,7 +1558,7 @@ static int vtpm_init(vtpm_dev_t *t, const char *path) {
     }
 
     /* Load existing state file if present and validate all persisted field bounds before publishing. */
-    int fd = open(t->path, O_RDONLY);
+    int fd = open(t->path, O_RDONLY | O_NOFOLLOW);
     if (fd >= 0) {
         ssize_t n = read(fd, &t->durable_nv, sizeof t->durable_nv);
         close(fd);
@@ -1583,7 +1616,7 @@ static void vtpm_shutdown(vtpm_dev_t *t) {
     if (!t->present) return;
     if (t->worker_running) {
         pthread_mutex_lock(&t->lock);
-        t->worker_stop = 1;
+        __atomic_store_n(&t->worker_stop, 1, __ATOMIC_RELEASE);
         pthread_cond_signal(&t->cond);
         pthread_mutex_unlock(&t->lock);
         pthread_join(t->worker, NULL);
@@ -1609,6 +1642,13 @@ static inline int vtpm_cc_may_mutate_nv(uint32_t cc) {
 static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, uint32_t len) {
     if (!t->present || off >= G_TPM_CRB_SIZE) return -1;
 
+    /* Lock-free atomic read for CTRL_START polling to avoid mutex contention with the async worker. */
+    if (!is_write && off == TPM_CRB_CTRL_START_0 && len == 4u) {
+        uint32_t val = __atomic_load_n(&t->ctrl_start, __ATOMIC_ACQUIRE);
+        memcpy(data, &val, 4);
+        return 0;
+    }
+
     pthread_mutex_lock(&t->lock);
 
     /* Control registers: strictly aligned 32-bit accesses only */
@@ -1633,22 +1673,24 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
             break;
         case TPM_CRB_CTRL_REQ_0:
             if (is_write) {
-                if (val & 1u) { /* cmdReady */
-                    t->cmd_ready = 1u;
-                    t->tpm_idle = 0u;
-                    t->tpm_sts = 0u;
-                    t->go_idle_req = 0u;
+                if (val & 1u) { /* cmdReady: Neon M1 - never clear go_idle_req or ready while worker busy/queued */
+                    if (!t->worker_busy && !__atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE)) {
+                        t->cmd_ready = 1u;
+                        t->tpm_idle = 0u;
+                        t->tpm_sts = 0u;
+                        t->go_idle_req = 0u;
+                    }
                 }
                 if (val & 2u) { /* goIdle: strictly non-blocking! */
                     t->reset_gen++;
                     t->go_idle_req = 1u;
                     t->cmd_ready = 0u;
+                    memset(t->data_buf, 0, sizeof t->data_buf);
+                    __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
                     if (!t->worker_busy) {
                         /* M5: Cancel any unstarted queued command so it never executes or persists. */
-                        t->req_pending = 0u;
+                        __atomic_store_n(&t->req_pending, 0, __ATOMIC_RELEASE);
                         memset(t->req_buf, 0, sizeof t->req_buf);
-                        memset(t->data_buf, 0, sizeof t->data_buf);
-                        t->ctrl_start = 0u;
                         t->tpm_idle = 1u;
                         t->go_idle_req = 0u;
                     } else {
@@ -1665,20 +1707,23 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
         case TPM_CRB_CTRL_START_0:
             if (is_write) {
                 if (val & 1u) {
-                    if (!t->loc_assigned || !t->cmd_ready) {
+                    if (t->worker_busy || __atomic_load_n(&t->req_pending, __ATOMIC_ACQUIRE)) {
+                        /* Neon M1: reject overlapping CTRL_START while worker is busy or request queued. */
+                        t->tpm_sts = 1u;
+                    } else if (!t->loc_assigned || !t->cmd_ready) {
                         t->tpm_sts = 1u;
                         memset(t->data_buf, 0, sizeof t->data_buf);
                         vtpm_build_err(t->data_buf, VTPM_RC_LOCALITY);
-                        t->ctrl_start = 0u;
+                        __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
                     } else {
                         uint32_t wire_len = vtpm_be32(t->data_buf + 2);
                         if (wire_len < 10u || wire_len > TPM_CRB_DATA_BUFFER_SIZE) {
                             t->tpm_sts = 1u;
                             memset(t->data_buf, 0, sizeof t->data_buf);
                             vtpm_build_err(t->data_buf, VTPM_RC_COMMAND_SIZE);
-                            t->ctrl_start = 0u;
+                            __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
                         } else if (t->inject_timeout) {
-                            t->ctrl_start = 1u; /* Leave stuck so guest hits 500ms timeout */
+                            __atomic_store_n(&t->ctrl_start, 1u, __ATOMIC_RELEASE); /* Leave stuck for timeout test */
                         } else if (t->inject_stall_ms == 0 && !t->worker_busy && !t->req_pending &&
                                    !vtpm_cc_may_mutate_nv(vtpm_be32(t->data_buf + 6))) {
                             /* Fast-path non-mutating in-memory TPM commands inline under t->lock (zero
@@ -1693,19 +1738,19 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
                             memset(t->data_buf, 0, sizeof t->data_buf);
                             memcpy(t->data_buf, local_rsp, rsp_len);
                             memset(local_rsp, 0, sizeof local_rsp);
-                            t->ctrl_start = 0u;
+                            __atomic_store_n(&t->ctrl_start, 0u, __ATOMIC_RELEASE);
                         } else {
-                            t->ctrl_start = 1u;
+                            __atomic_store_n(&t->ctrl_start, 1u, __ATOMIC_RELEASE);
                             t->req_len = wire_len;
                             t->req_gen = t->reset_gen;
                             memcpy(t->req_buf, t->data_buf, wire_len);
-                            t->req_pending = 1;
+                            __atomic_store_n(&t->req_pending, 1, __ATOMIC_RELEASE);
                             pthread_cond_signal(&t->cond);
                         }
                     }
                 }
             } else {
-                val = t->ctrl_start;
+                val = __atomic_load_n(&t->ctrl_start, __ATOMIC_ACQUIRE);
             }
             break;
         case TPM_CRB_CTRL_CMD_SIZE_0:
@@ -1735,16 +1780,18 @@ static int vtpm_mmio(vtpm_dev_t *t, uint64_t off, int is_write, uint8_t *data, u
         return 0;
     }
 
-    /* DATA_BUFFER (0x80..0xFFF): aligned 32-bit transfers within bounds */
+    /* DATA_BUFFER (0x80..0xFFF): aligned 32-bit or 64-bit transfers within bounds */
     uint64_t boff = off - TPM_CRB_DATA_BUFFER_0;
-    if (len != 4u || (boff & 3u) != 0 || boff + 4u > TPM_CRB_DATA_BUFFER_SIZE) {
+    int ok4 = (len == 4u && (boff & 3u) == 0 && boff + 4u <= TPM_CRB_DATA_BUFFER_SIZE);
+    int ok8 = (len == 8u && (boff & 7u) == 0 && boff + 8u <= TPM_CRB_DATA_BUFFER_SIZE);
+    if (!ok4 && !ok8) {
         t->tpm_sts = 1u;
         if (!is_write) memset(data, 0, len);
         pthread_mutex_unlock(&t->lock);
         return 0;
     }
-    if (is_write) memcpy(t->data_buf + boff, data, 4);
-    else memcpy(data, t->data_buf + boff, 4);
+    if (is_write) memcpy(t->data_buf + boff, data, len);
+    else memcpy(data, t->data_buf + boff, len);
     pthread_mutex_unlock(&t->lock);
     return 0;
 }

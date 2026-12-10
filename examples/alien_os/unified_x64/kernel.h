@@ -198,6 +198,7 @@ void sched_start_aps(u32 mask, u64 count);
 int sched_stop_aps(u32 mask);
 u64 clock_ns(void);
 int sysret_ok(const u64 *f);
+void stage1_par_run(void (*fn)(unsigned cpu, void *ctx), void *ctx);
 void cmd_smp(void);
 void cmd_prot(void);
 

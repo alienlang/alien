@@ -69,6 +69,10 @@ static _Alignas(16) u8 rsp0_stacks[MAX_CPUS][16384];
 static _Alignas(16) u8 ist_stacks[MAX_CPUS][5][8192];
 static _Alignas(64) u8 fpu_area[ST_ND][4096];
 static volatile u64 sched_deadline, sched_cmd, sched_count, prot_req_gen, run_timed_out;
+static void (*volatile g_s1_par_fn)(unsigned cpu, void *ctx);
+static void *volatile g_s1_par_ctx;
+static volatile u64 g_s1_par_gen, g_s1_par_done;
+static u64 ap_s1_seen[MAX_CPUS];
 
 /* ---- Freestanding helpers ---- */
 void *memset(void *dst, int byte, size_t len) {
@@ -162,7 +166,7 @@ static void uart_init(void) {
 }
 void uart_write(const char *s, size_t n) {
     while (n) {
-        size_t c = n > 16 ? 16 : n;
+        size_t c = n > 256 ? 256 : n;
         n -= c;
         while (!(in8(0x3fd) & 0x20)) pause();
         __asm__ volatile("rep outsb" : "+S"(s), "+c"(c) : "d"((u16)0x3f8) : "memory");
@@ -194,10 +198,27 @@ void hex(u64 v) {
     uart_write(d, 18);
 }
 void kv(const char *k, u64 v) {
-    print(" ");
-    print(k);
-    print("=");
-    num(v);
+    char buf[96], d[20];
+    size_t kl = 0;
+    while (k[kl]) ++kl;
+    size_t di = sizeof d;
+    do {
+        d[--di] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    size_t dl = sizeof d - di;
+    if (kl + dl + 2 <= sizeof buf) {
+        buf[0] = ' ';
+        memcpy(buf + 1, k, kl);
+        buf[1 + kl] = '=';
+        memcpy(buf + 2 + kl, d + di, dl);
+        uart_write(buf, 2 + kl + dl);
+    } else {
+        print(" ");
+        uart_write(k, kl);
+        print("=");
+        uart_write(d + di, dl);
+    }
 }
 int uart_readline(char *line, size_t cap) {
     size_t n = 0;
@@ -465,9 +486,9 @@ static void parse_boot(void) {
 }
 static void lapic_calibrate(void) {
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0xffffffff);
-    u64 t0 = rdtsc();
-    while (rdtsc() - t0 < tsc_khz) pause();
-    lapic_khz = (0xffffffffu - lapic_read(0x390));
+    u64 t0 = rdtsc(), span = tsc_khz / 4;
+    while (rdtsc() - t0 < span) pause();
+    lapic_khz = (0xffffffffu - lapic_read(0x390)) * 4;
     lapic_timer(LAPIC, LAPIC_LEN, LVT_MASKED | VEC_TIMER, 0);
     if (lapic_khz < 1000) panic("LAPIC timer did not count");
 }
@@ -483,7 +504,7 @@ static inline u64 rdtsc_ser(void) {
     __asm__ volatile("lfence" ::: "memory");
     return v;
 }
-#define TSC_PROBE_ROUNDS 16u
+#define TSC_PROBE_ROUNDS 8u
 static void smp_boot(void) {
     ncpu = 1;
     mbox[MB_APIC] = (u8)percpu[0].apic;
@@ -495,7 +516,7 @@ static void smp_boot(void) {
             mbox[MB_APIC + c] = (u8)c;
             if (ipi_send(LAPIC, LAPIC_LEN, c, 0x4500) != 0) panic("INIT IPI");
         }
-        delay_us(200);
+        delay_us(20);
         u64 sipi = 0x4600 | (G_AP_TRAMP >> 12);
         for (unsigned c = 1; c < ncpu_req; ++c) {
             if (ipi_send(LAPIC, LAPIC_LEN, c, (i64)sipi) != 0) panic("SIPI");
@@ -672,15 +693,41 @@ static void start_timer(struct percpu *p, u64 count) {
     __atomic_store_n(&p->stopped, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&p->timer_on, 1, __ATOMIC_RELEASE);
 }
-/* Idle loop of every AP: wakes on IPIs and starts its own LAPIC timer when the BSP posts a new command. */
+/* Run fn(cpu, ctx) concurrently on BSP and all idle APs during Stage-1 (strictly before scheduler start). */
+void stage1_par_run(void (*fn)(unsigned cpu, void *ctx), void *ctx) {
+    if (ncpu <= 1) {
+        fn(0, ctx);
+        return;
+    }
+    __atomic_store_n(&g_s1_par_fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_s1_par_ctx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_s1_par_done, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_s1_par_gen, 1, __ATOMIC_ACQ_REL);
+    for (unsigned c = 1; c < ncpu; ++c) kick_cpu(c);
+    fn(0, ctx);
+    while (__atomic_load_n(&g_s1_par_done, __ATOMIC_ACQUIRE) < ncpu - 1) pause();
+    __atomic_store_n(&g_s1_par_fn, 0, __ATOMIC_RELEASE);
+}
+
+/* Idle loop of every AP: wakes on IPIs, runs Stage-1 parallel work hooks, and starts its LAPIC timer. */
 static _Noreturn void ap_idle(struct percpu *p) {
     for (;;) {
-        __asm__ volatile("sti; hlt; cli" ::: "memory");
+        u64 s1g = __atomic_load_n(&g_s1_par_gen, __ATOMIC_ACQUIRE);
+        if (s1g != ap_s1_seen[p->cpu]) {
+            ap_s1_seen[p->cpu] = s1g;
+            void (*fn)(unsigned, void *) = __atomic_load_n(&g_s1_par_fn, __ATOMIC_ACQUIRE);
+            void *ctx = __atomic_load_n(&g_s1_par_ctx, __ATOMIC_ACQUIRE);
+            if (fn) fn(p->cpu, ctx);
+            __atomic_add_fetch(&g_s1_par_done, 1, __ATOMIC_RELEASE);
+            continue;
+        }
         u64 cmd = __atomic_load_n(&sched_cmd, __ATOMIC_ACQUIRE);
         if (cmd != p->seen_cmd) {
             if ((cmd & 1) && (sched_count >> 32 & (1ull << p->cpu))) start_timer(p, sched_count & 0xffffffffu);
             __atomic_store_n(&p->seen_cmd, cmd, __ATOMIC_RELEASE);
+            continue;
         }
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
     }
 }
 _Noreturn void ap_main(u64 apic) {

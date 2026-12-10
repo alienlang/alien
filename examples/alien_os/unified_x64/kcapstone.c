@@ -121,11 +121,13 @@ static struct reaper_item g_reaper_q[CAP_REAPER_Q_CAP];
 static volatile u32 g_reaper_head, g_reaper_tail;
 static volatile u32 g_reaper_lock;
 static volatile int g_deferred_files_slot = -1;
+static volatile u64 g_deferred_files_requeue_gen = 0;
 static void capstone_blk_clear_r3_inflight_locked(int invalidate);
 
 #ifdef CAPSTONE_W1_TESTS
 static char g_v21_reg_tag[48];
 static volatile int g_v21_init_saw_files_ready;
+static volatile int g_test_force_tlb_fail;
 
 static inline u8 cap_in8(u16 port) {
     u8 v;
@@ -319,21 +321,21 @@ static int blk_read_slot_bytes(u64 rel_off, u64 len, u8 *dst) {
     return dst_pos == len;
 }
 
-/* ---- AOSB1 64-ary chunk Merkle CID over non-DMA buffer (4096 B chunks) ---- */
+/* ---- AOSB1 64-ary chunk Merkle CID over non-DMA buffer (4096 B chunks, 4-vCPU parallel >= 16 chunks) ---- */
+static int aosb1_merkle_par(const u8 *buf, u64 len, u64 nchunks, u8 (*cids)[32]);
 static int aosb1_merkle_cid(const u8 *buf, u64 len, u8 out[32]) {
     static u8 cids[64][32];
     if (len == 0) return cap_aosb1_leaf(buf, 0, out, 32, cap_scratch, 512) == 0;
     u64 nchunks = (len + 4095ull) / 4096ull;
     if (nchunks > 64) return 0; /* every Capstone Wave-1 ELF is <= 64 pages = 256 KiB */
-    for (u64 i = 0; i < nchunks; ++i) {
-        u64 off = i * 4096ull;
-        u64 clen = len - off < 4096ull ? len - off : 4096ull;
+    if (nchunks >= 16 && ncpu > 1) {
+        if (!aosb1_merkle_par(buf, len, nchunks, cids)) return 0;
+    } else for (u64 i = 0; i < nchunks; ++i) {
+        u64 off = i * 4096ull, clen = len - off < 4096ull ? len - off : 4096ull;
         if (cap_aosb1_leaf(buf + off, (i64)clen, cids[i], 32, cap_scratch, 512) != 0) return 0;
     }
-    if (nchunks == 1) {
-        memcpy(out, cids[0], 32);
-        return 1;
-    }
+    if (nchunks == 1) { memcpy(out, cids[0], 32);
+        return 1; }
     return cap_aosb1_node(cids, (i64)(nchunks * 32ull), out, 32, cap_scratch, 512) == 0;
 }
 
@@ -604,9 +606,9 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
         u64 fl = g32(hdr, off + 4), fo = g64(hdr, off + 8), va = g64(hdr, off + 16);
         u64 fsz = g64(hdr, off + 32), msz = g64(hdr, off + 40);
         for (u64 pg = va & ~(PG - 1); pg < va + msz; pg += PG) {
-            u64 pa = frame_alloc_raw((u8)(d + 1));
-            if (!pa) return -13;
             u64 lo = pg > va ? pg : va, hi = pg + PG < va + fsz ? pg + PG : va + fsz;
+            u64 pa = (hi > lo) ? frame_alloc_raw((u8)(d + 1)) : frame_alloc((u8)(d + 1));
+            if (!pa) return -13;
             if (hi > lo) {
                 u64 dst_off = lo - pg;
                 u64 rem = hi - lo;
@@ -622,9 +624,8 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
                     rem -= take;
                 }
                 if (dst_off < PG) memset((u8 *)pa_ptr(pa) + dst_off, 0, PG - dst_off);
-            } else {
-                memset(pa_ptr(pa), 0, PG);
             }
+            /* Fresh BSS frames from frame_alloc are already zeroed. */
             i64 flags = ((fl & 2) ? 1 : 0) | ((fl & 1) ? 2 : 0);
             if (upt_map(dom_pt(d), PG, (i64)pg, (i64)pa, flags) != 0) {
                 frame_free(pa);
@@ -636,6 +637,7 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
     return 0;
 }
 
+static void kick_idle_cpus(void);
 static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     struct cap_snapshot *sn = find_snap(dom_id);
     if (!sn) return AOS_EINVAL;
@@ -828,7 +830,7 @@ static i64 spawn_from_snapshot(u32 dom_id, int parent_slot) {
     p32(e, D_STATE, DS_RUNNABLE);
 #endif
     spin_unlock_irqrestore(&sched_lock, rf);
-    for (unsigned c = 1; c < ncpu; ++c) kick_cpu(c);
+    kick_idle_cpus();
     return (i64)(((u64)slot << 52) | (new_gen & ((1ull << 52) - 1)));
 }
 
@@ -850,7 +852,7 @@ static void wake_slot_under_framelock(unsigned s) {
     if (doms[s].ipc_wait && g32(st, ST_DOM(s) + D_STATE) == DS_BLOCKED) {
         doms[s].ipc_wait = 0;
         sched_wake(st, ST_LEN, s);
-        for (unsigned c = 0; c < ncpu; ++c) kick_cpu(c);
+        kick_idle_cpus();
     }
     spin_unlock_irqrestore(&sched_lock, srf);
 }
@@ -864,7 +866,7 @@ void capstone_inp_wake_slot(unsigned slot) {
         g32(st, ST_DOM(slot) + D_STATE) == DS_BLOCKED) {
         __atomic_store_n(&doms[slot].inp_wait, 0, __ATOMIC_RELEASE);
         sched_wake(st, ST_LEN, slot);
-        for (unsigned c = 0; c < ncpu; ++c) kick_cpu(c);
+        kick_idle_cpus();
     }
     spin_unlock_irqrestore(&sched_lock, srf);
 }
@@ -947,7 +949,7 @@ static void cut1_end_locked(unsigned d, int why, int code) {
         kv("code", (u64)code);
         print("\n");
     }
-    if ((int)d == g_init_slot) {
+    if (doms[d].dom_id == DOM_INIT && (int)d == g_init_slot) {
         g_init_exit_code = (why == END_EXIT) ? code : 1;
         __atomic_store_n(&g_init_done, 1, __ATOMIC_RELEASE);
         __atomic_store_n((u64 *)(st + ST_STOP), 1, __ATOMIC_RELEASE);
@@ -987,20 +989,74 @@ void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
     stop_if_idle_now(c);
 }
 
+#ifdef CAPSTONE_W1_TESTS
+volatile int g_lifecycle_lock_owner = -1;
+static inline void cap_lc_lock(void) {
+    spin_lock(&lifecycle_lock);
+    __atomic_store_n(&g_lifecycle_lock_owner, (int)cpu_id(), __ATOMIC_RELEASE);
+}
+static inline void cap_lc_unlock(void) {
+    __atomic_store_n(&g_lifecycle_lock_owner, -1, __ATOMIC_RELEASE);
+    spin_unlock(&lifecycle_lock);
+}
+#else
+static inline void cap_lc_lock(void) { spin_lock(&lifecycle_lock); }
+static inline void cap_lc_unlock(void) { spin_unlock(&lifecycle_lock); }
+#endif
+
 static int capstone_try_finish_deferred_files(void) {
+    /* Opus M-2 + R2 M1: read (g_deferred_files_slot, g_deferred_files_requeue_gen) atomically under
+     * lifecycle_lock so APs never observe slot >= 0 with requeue_gen == 0 for a quarantined slot,
+     * and never release a quarantined slot from the ks_did == 2 post-Cut-2 cleanup path. */
+    cap_lc_lock();
+    int df = __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE);
+    u64 rgen = __atomic_load_n(&g_deferred_files_requeue_gen, __ATOMIC_ACQUIRE);
+    if (rgen != 0ULL && df < 0) {
+        __atomic_store_n(&g_deferred_files_requeue_gen, 0ULL, __ATOMIC_RELEASE);
+        rgen = 0ULL;
+    }
+    cap_lc_unlock();
+    if (rgen != 0ULL && df >= 0) {
+        u64 dying_cr3 = doms[(unsigned)df].cr3;
+        int on_cpu = 0;
+        for (unsigned c = 0; c < ncpu; ++c) {
+            if ((i64)g64(st, ST_CPU(c) + P_CUR) == (i64)df ||
+                (dying_cr3 && __atomic_load_n(&percpu[c].cr3, __ATOMIC_ACQUIRE) == dying_cr3)) {
+                on_cpu = 1;
+                kick_cpu(c);
+            }
+        }
+        u64 act = __atomic_load_n(&doms[(unsigned)df].active_syscalls, __ATOMIC_SEQ_CST);
+        u32 infl = __atomic_load_n(&doms[(unsigned)df].ipc_in_flight, __ATOMIC_SEQ_CST);
+        if (on_cpu || act != 0 || infl != 0) return 0;
+        cap_lc_lock();
+        if (__atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == df &&
+            __atomic_load_n(&g_deferred_files_requeue_gen, __ATOMIC_ACQUIRE) == rgen) {
+            __atomic_store_n(&g_deferred_files_slot, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_deferred_files_requeue_gen, 0ULL, __ATOMIC_RELEASE);
+            doms[(unsigned)df].quarantined = 0;
+            enqueue_reaper((unsigned)df, rgen);
+            cap_lc_unlock();
+            return 2;
+        }
+        cap_lc_unlock();
+        return 0;
+    }
+    /* Opus M-3: run kkeystore_reap_step() (including TPM CRB AOSK abort) strictly OUTSIDE lifecycle_lock! */
     int ks_did = kkeystore_reap_step();
     if (ks_did == 2) {
-        spin_lock(&lifecycle_lock);
-        int df = __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE);
-        if (df >= 0) {
+        cap_lc_lock();
+        int df2 = __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE);
+        if (df2 >= 0 && __atomic_load_n(&g_deferred_files_requeue_gen, __ATOMIC_ACQUIRE) == 0ULL &&
+            doms[(unsigned)df2].quarantined == 0) {
             __atomic_store_n(&g_deferred_files_slot, -1, __ATOMIC_RELEASE);
             u64 srf = spin_lock_irqsave(&sched_lock);
-            __atomic_store_n((u32 *)(st + ST_DOM((unsigned)df) + D_STATE), DS_FREE, __ATOMIC_SEQ_CST);
-            doms[(unsigned)df].used = 0;
-            doms[(unsigned)df].ipc_closed = 0;
+            __atomic_store_n((u32 *)(st + ST_DOM((unsigned)df2) + D_STATE), DS_FREE, __ATOMIC_SEQ_CST);
+            doms[(unsigned)df2].used = 0;
+            doms[(unsigned)df2].ipc_closed = 0;
             spin_unlock_irqrestore(&sched_lock, srf);
         }
-        spin_unlock(&lifecycle_lock);
+        cap_lc_unlock();
     }
     return ks_did;
 }
@@ -1067,6 +1123,13 @@ int capstone_reaper_step(void) {
     }
 
     /* TLB shootdown across sibling CPUs with interrupts enabled around tlb_wait. */
+    int tlb_failed = 0;
+#ifdef CAPSTONE_W1_TESTS
+    if (quiesced && __atomic_exchange_n(&g_test_force_tlb_fail, 0, __ATOMIC_ACQ_REL)) {
+        quiesced = 0;
+        tlb_failed = 1;
+    } else
+#endif
     if (quiesced && ncpu > 1) {
         unsigned c0 = cpu_id();
         int prev_tmr = __atomic_exchange_n(&percpu[c0].timer_on, 0, __ATOMIC_ACQ_REL);
@@ -1076,6 +1139,7 @@ int capstone_reaper_step(void) {
         if (tw < 0) {
             print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
             quiesced = 0;
+            tlb_failed = 1;
         }
     }
 
@@ -1089,6 +1153,29 @@ int capstone_reaper_step(void) {
             afs_cut1_latched_locked(slot);
             spin_unlock_irqrestore(&permit_lock, qprf);
             spin_unlock_irqrestore(&frame_lock, qrf);
+        }
+        if (dying_id == DOM_FILES) {
+            /* Opus M-2: schedule deferred Files Cut-2 + AOSK abort so once active_syscalls drains,
+             * AOSK abort (g_r3_bitmap_ready = 0, g_aosk_tx_token = 0) and slot release complete cleanly! */
+            if (((const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO)->flags & G_BOOT_INFO_FLAG_TPM)
+                (void)kkeystore_on_dom_cut2(DOM_FILES, dying_gen);
+            rf = spin_lock_irqsave(&frame_lock);
+            for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
+                struct reply_ticket *t = &g_tickets[i];
+                if (t->state == TICKET_LIVE && t->dst_dom_id == dying_id && t->dst_dom_gen == dying_gen) {
+                    t->state = TICKET_EXPIRED_PENDING;
+                    t->err_code = (u8)CAP_ERR_DEV_FAULT;
+                    int rs = find_live_slot_by_dom_id(t->req_dom_id);
+                    if (rs >= 0 && doms[rs].dom_gen == t->req_dom_gen) wake_slot_under_framelock((unsigned)rs);
+                }
+            }
+            spin_unlock_irqrestore(&frame_lock, rf);
+            if (!tlb_failed) {
+                cap_lc_lock();
+                __atomic_store_n(&g_deferred_files_requeue_gen, dying_gen, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_deferred_files_slot, (int)slot, __ATOMIC_RELEASE);
+                cap_lc_unlock();
+            }
         }
         if (is_nic_drv) netbroker_nic_cut2_post(slot, dying_gen, 0);
         if (is_blk_drv) {
@@ -1111,7 +1198,7 @@ int capstone_reaper_step(void) {
     }
 
     /* Cut 2 Step 2: LifecycleLock -> fpu_scrub -> PermitLock authoritative re-clear & obj_revoke_all. */
-    spin_lock(&lifecycle_lock);
+    cap_lc_lock();
     fpu_scrub(slot);
     u64 s2rf = spin_lock_irqsave(&frame_lock); /* the store-fence latch below needs frame_lock -> permit_lock */
     u64 prf = spin_lock_irqsave(&permit_lock);
@@ -1267,6 +1354,7 @@ int capstone_reaper_step(void) {
 
     /* Cut 2 Step 5: Release slot under SchedLock (deferring files slot until kkeystore Cut-2 completes). */
     if (dying_id == DOM_FILES && !ks_cut2_done) {
+        __atomic_store_n(&g_deferred_files_requeue_gen, 0ULL, __ATOMIC_RELEASE);
         __atomic_store_n(&g_deferred_files_slot, (int)slot, __ATOMIC_RELEASE);
     } else {
         u64 srf = spin_lock_irqsave(&sched_lock);
@@ -1275,7 +1363,9 @@ int capstone_reaper_step(void) {
         doms[slot].ipc_closed = 0;
         spin_unlock_irqrestore(&sched_lock, srf);
     }
-    spin_unlock(&lifecycle_lock);
+    cap_lc_unlock();
+    /* Opus M-3: complete deferred Files AOSK abort + slot release strictly OUTSIDE lifecycle_lock! */
+    if (dying_id == DOM_FILES && !ks_cut2_done) (void)capstone_try_finish_deferred_files();
     return 1;
 }
 
@@ -1353,6 +1443,39 @@ static i64 sys_dom_ident(unsigned d, u64 out_va) {
     spin_unlock_irqrestore(&permit_lock, prf);
     return dom_copy_to_user(d, out_va, &out, sizeof out) ? 0 : AOS_EFAULT;
 }
+
+/* Shared critical-service health gate for V2.1 KS_OP_COUNTER_ADVANCE (Neon H4), matching V1 sys_floor_op
+ * without holding lifecycle_lock across TPM CRB I/O (Opus M-3). */
+int cap_health_begin_advance(void) {
+    spin_lock(&lifecycle_lock);
+    u32 exp_h = HEALTH_LIVE;
+    __atomic_store_n(&g_health_dirty, 0, __ATOMIC_SEQ_CST);
+    if (!__atomic_compare_exchange_n(&g_health_state, &exp_h, HEALTH_ADVANCING, 0, __ATOMIC_SEQ_CST,
+                                     __ATOMIC_SEQ_CST)) {
+        spin_unlock(&lifecycle_lock);
+        return 0;
+    }
+    if (!all_crit_ready() || __atomic_load_n(&g_health_dirty, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&g_health_state, HEALTH_INVALIDATED, __ATOMIC_SEQ_CST);
+        spin_unlock(&lifecycle_lock);
+        return 0;
+    }
+    spin_unlock(&lifecycle_lock);
+    return 1;
+}
+
+void cap_health_finish_advance(int ok) {
+    spin_lock(&lifecycle_lock);
+    int dirty = __atomic_load_n(&g_health_dirty, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_health_state, (ok && !dirty) ? HEALTH_COMMITTED : HEALTH_INVALIDATED, __ATOMIC_SEQ_CST);
+    spin_unlock(&lifecycle_lock);
+}
+
+#ifdef CAPSTONE_W1_TESTS
+u32 cap_test_set_health_state(u32 state) {
+    return __atomic_exchange_n(&g_health_state, state, __ATOMIC_SEQ_CST);
+}
+#endif
 
 static void sys_floor_op(unsigned d, u64 *f) {
     u64 cap = f[F_RDI], op = f[F_RSI];
@@ -1635,7 +1758,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         }
     } else {
         dst_gen = doms[dst_slot].dom_gen;
-        i64 ag = afs_request_gate_locked(d, &doms[dst_slot], opcode, va, 0);
+        i64 ag = afs_request_gate_locked(d, &doms[dst_slot], opcode, msg, va, 0, 0);
         if (ag != 0) {
             spin_unlock_irqrestore(&frame_lock, rf);
             f[F_RAX] = (u64)ag;
@@ -1820,12 +1943,14 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
     memset(&afs_fo, 0, sizeof afs_fo);
     if (err == 0)
         err = is_reply ? afs_reply_gate_locked(d, dst_slot, dst, &g_tickets[t_idx], msg, afs_desc_word, moved_pa, &afs_fo)
-                       : afs_request_gate_locked(d, dst, opcode, va, 1);
+                       : afs_request_gate_locked(d, dst, opcode, msg, va, moved_pa, 1);
     if (err == 0 && dst->dom_id != DOM_FILES && capstone_afs_writer_reserved_locked(d))
         err = AOS_EAGAIN; /* the reserved writer's egress is frozen until SPACE_MUT_END */
     int carries_hint = !(is_reply && doms[d].dom_id == DOM_FILES && dst->dom_id != DOM_BLK_DRV);
+    /* Neon H1: enforce sender's dom_sinks_ceil across local IPC (never widen to 63u). */
+    u32 send_sinks = doms[d].dom_sinks_ceil & 63u;
     if (err == 0 && carries_hint &&
-        afs_writer_frozen_locked(dst_slot, dst, doms[d].dom_hwm & 7u, doms[d].dom_fhwm & 7u, 63u))
+        afs_writer_frozen_locked(dst_slot, dst, doms[d].dom_hwm & 7u, doms[d].dom_fhwm & 7u, send_sinks))
         err = AOS_EAGAIN; /* reserved writer's provenance is frozen until SPACE_MUT_END */
 
     u64 out_tok = is_reply ? rtok : 0;
@@ -1899,7 +2024,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
      * accumulated class hint (which aggregates every client and would taint unrelated callers). */
     if (carries_hint) {
         desc[15] = (u8)((doms[d].dom_hwm & 7u) | ((doms[d].dom_fhwm & 7u) << 3));
-        cap_merge_prov_locked((unsigned)dst_slot, doms[d].dom_hwm & 7u, doms[d].dom_fhwm & 7u, 63u);
+        cap_merge_prov_locked((unsigned)dst_slot, doms[d].dom_hwm & 7u, doms[d].dom_fhwm & 7u, send_sinks);
     }
     p64(desc, 16, doms[d].dom_gen);
     p64(desc, 24, out_tok);
@@ -3014,6 +3139,45 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
 #include "kcapstone_fs_tests.inc"
 #endif
 
+struct aosb1_par_ctx {
+    const u8 *buf;
+    u64 len;
+    u64 nchunks;
+    u8 (*cids)[32];
+    volatile u64 next_idx;
+    volatile int err;
+};
+static u8 cap_merkle_scratch[MAX_CPUS][512];
+
+static void aosb1_merkle_worker(unsigned cpu, void *arg) {
+    struct aosb1_par_ctx *ctx = (struct aosb1_par_ctx *)arg;
+    u8 *sc = cap_merkle_scratch[cpu < MAX_CPUS ? cpu : 0];
+    for (;;) {
+        u64 i = __atomic_fetch_add(&ctx->next_idx, 1, __ATOMIC_RELAXED);
+        if (i >= ctx->nchunks) break;
+        u64 off = i * 4096ull;
+        u64 clen = ctx->len - off < 4096ull ? ctx->len - off : 4096ull;
+        if (cap_aosb1_leaf(ctx->buf + off, (i64)clen, ctx->cids[i], 32, sc, 512) != 0)
+            __atomic_store_n(&ctx->err, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static int aosb1_merkle_par(const u8 *buf, u64 len, u64 nchunks, u8 (*cids)[32]) {
+    struct aosb1_par_ctx ctx = {buf, len, nchunks, cids, 0, 0};
+    stage1_par_run(aosb1_merkle_worker, &ctx);
+    return ctx.err == 0;
+}
+
+/* Wake currently idle vCPUs (P_CUR < 0) so IPC wakes and spawns never starve APs and never
+ * blast spurious IPIs to busy vCPUs already running Ring-3 domains. */
+static void kick_idle_cpus(void) {
+    unsigned me = cpu_id();
+    for (unsigned c = 0; c < ncpu; ++c) {
+        if (c == me) continue;
+        if ((i64)g64(st, ST_CPU(c) + P_CUR) < 0) kick_cpu(c);
+    }
+}
+
 /* ---- Boot Stage 1: full verified boot from AOSC -> AOSSLOT1 -> Ed25519 -> AOSU1 -> AOSB1 -> vdev_reset -> init ---- */
 _Noreturn void capstone_boot_stage1(void) {
     g_b1_boot_ns = clock_ns();
@@ -3407,6 +3571,8 @@ _Noreturn void capstone_boot_stage1(void) {
 #endif
     u64 t0 = rdtsc(), max_run = 30000ull * tsc_khz;
     __asm__ volatile("cli" ::: "memory");
+    /* Latch an immediate VEC_KICK on CPU 0 (delivered at the first sti;hlt) so DOM_INIT starts without a 1 ms wait. */
+    (void)ipi_send(LAPIC, LAPIC_LEN, 0, 0x4000 | VEC_KICK);
     while (!__atomic_load_n(&g_init_done, __ATOMIC_ACQUIRE)) {
         while (capstone_reaper_step() || (g_wave3_mode && netbroker_step())) {
         }
@@ -3482,10 +3648,10 @@ _Noreturn void capstone_boot_stage1(void) {
         /* Drain init's own Cut-2 retirement before Phase 3 so g_reaper_q is empty! */
         while (capstone_reaper_step()) {
         }
-        /* Opus M2 + deferred files Cut-2 handoff (while APs are still live for clean TLB shootdown):
-         * admit an in-flight Region-3 write on blk_drv, kill files first (must defer releasing its slot
-         * while inflight == 1), then kill blk_drv (Cut-2 retires g_blk_inflight_r3_write -> inflight == 0
-         * -> deferred files slot releases!). */
+        /* Neon H4: because DOM_FILES faulted mid-boot, g_health_state == HEALTH_INVALIDATED,
+         * so init's KS_OP_COUNTER_ADVANCE MUST fail (exit code 6) with g_tpm_effective_svn == 0! */
+        int h4_ok = (g_init_exit_code == 6 && g_tpm_effective_svn == 0ULL);
+        int m2_nonq_ok = 0;
         int m2_ok = 0;
         int fs2 = find_live_slot_by_dom_id(DOM_FILES);
         int bs2 = find_live_slot_by_dom_id(DOM_BLK_DRV);
@@ -3493,7 +3659,61 @@ _Noreturn void capstone_boot_stage1(void) {
             __atomic_load_n(&doms[(unsigned)fs2].svc_ready, __ATOMIC_ACQUIRE) > 0) {
             v21_m1_respawned = 1;
         }
-        if (g_init_exit_code == 0 && v21_m1_respawned && fs2 >= 0 && bs2 >= 0) {
+        if (h4_ok && v21_m1_respawned && fs2 >= 0 && bs2 >= 0) {
+            /* Opus M-2 + M-3 live KVM regression: open an AOSK reservation on fs2, simulate a stuck
+             * syscall (active_syscalls = 1) so Cut-2 hits !quiesced, then release active_syscalls = 0
+             * and verify deferred reap completes AOSK abort (outside lifecycle_lock!) & allows respawn! */
+            u64 fgen2 = doms[(unsigned)fs2].dom_gen;
+            u64 fcap2 = kkeystore_test_mint_files_cap(fgen2);
+            u8 res_b[24];
+            memset(res_b, 0, sizeof res_b);
+            p64(res_b, 0, kkeystore_test_cur_gen() + 1ULL);
+            *(u32 *)(res_b + 8) = 1u;
+            u64 rdx_r = 0;
+            i64 r_rc = (fcap2 != 0ULL) ? kkeystore_syscall(ST_ND, DOM_FILES, fgen2, fcap2, KS_OP_AOSK_RESERVE,
+                                                           0, 0, (u64)res_b, 24u, &rdx_r)
+                                       : -1;
+            if (r_rc == 0 && kkeystore_test_tx_token() != 0ULL) {
+                __atomic_add_fetch(&doms[(unsigned)fs2].active_syscalls, 1u, __ATOMIC_SEQ_CST);
+                u64 srf = spin_lock_irqsave(&sched_lock);
+                cut1_end_locked((unsigned)fs2, END_FAULT, -1);
+                spin_unlock_irqrestore(&sched_lock, srf);
+                (void)capstone_reaper_step(); /* hits 500 ms !quiesced branch */
+                int nq_deferred = (doms[(unsigned)fs2].quarantined == 1 &&
+                                   __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == fs2 &&
+                                   kkeystore_test_reap_pending() == fgen2);
+                __atomic_sub_fetch(&doms[(unsigned)fs2].active_syscalls, 1u, __ATOMIC_SEQ_CST);
+                while (capstone_reaper_step()) {
+                }
+                int nq_aborted = (__atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == -1 &&
+                                  doms[(unsigned)fs2].used == 0 && doms[(unsigned)fs2].quarantined == 0 &&
+                                  kkeystore_test_bitmap_ready() == 0 && kkeystore_test_tx_token() == 0ULL);
+                /* Respawn DOM_FILES after non-quiesced Cut-2 & verify RECONCILE re-enables bitmap! */
+                spin_lock(&lifecycle_lock);
+                i64 sp_rc = spawn_from_snapshot(DOM_FILES, -1);
+                spin_unlock(&lifecycle_lock);
+                int fs3 = find_live_slot_by_dom_id(DOM_FILES);
+                int rec_ok = 0;
+                if (sp_rc >= 0 && fs3 >= 0) {
+                    u64 fva = U_HEAP + 120ull * PG;
+                    if (sys_mem_cap((unsigned)fs3, SYS_MEM_ALLOC_PAGES, fva, 1) == 1) {
+                        u64 fcap3 = kkeystore_test_mint_files_cap(doms[(unsigned)fs3].dom_gen);
+                        u64 rdx3 = 0;
+                        if (fcap3 != 0ULL &&
+                            kkeystore_syscall((unsigned)fs3, DOM_FILES, doms[(unsigned)fs3].dom_gen, fcap3,
+                                              KS_OP_AOSK_RECONCILE, 0, 0, fva, 56u, &rdx3) == 0 &&
+                            kkeystore_test_bitmap_ready() == 1) {
+                            rec_ok = 1;
+                        }
+                    }
+                    fs2 = fs3;
+                }
+                if (nq_deferred && nq_aborted && rec_ok) m2_nonq_ok = 1;
+            }
+            /* Opus M2 + deferred files Cut-2 handoff (while APs are still live for clean TLB shootdown):
+             * admit an in-flight Region-3 write on blk_drv, kill files first (must defer releasing its slot
+             * while inflight == 1), then kill blk_drv (Cut-2 retires g_blk_inflight_r3_write -> inflight == 0
+             * -> deferred files slot releases!). */
             u64 rf = spin_lock_irqsave(&frame_lock);
             int adm = kkeystore_r3_write_admit_locked(200u);
             if (adm) {
@@ -3518,11 +3738,44 @@ _Noreturn void capstone_boot_stage1(void) {
                 if (deferred_ok && kkeystore_r3_inflight_count() == 0u &&
                     !g_blk_inflight_r3_write &&
                     __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == -1) {
-                    m2_ok = 1;
+                    /* R2 M1 regression: a tlb_failed quarantined Files slot MUST stay quarantined = 1,
+                     * used = 1 across capstone_try_finish_deferred_files() (both direct tlb_failed path
+                     * and defense-in-depth ks_did == 2 guard). */
+                    u64 tlb_gen = doms[(unsigned)fs2].dom_gen + 100ull;
+                    doms[(unsigned)fs2].used = 1;
+                    doms[(unsigned)fs2].dom_id = DOM_FILES;
+                    doms[(unsigned)fs2].dom_gen = tlb_gen;
+                    doms[(unsigned)fs2].cr3 = 0;
+                    doms[(unsigned)fs2].active_syscalls = 0;
+                    doms[(unsigned)fs2].ipc_in_flight = 0;
+                    doms[(unsigned)fs2].quarantined = 0;
+                    __atomic_store_n(&g_test_force_tlb_fail, 1, __ATOMIC_RELEASE);
+                    enqueue_reaper((unsigned)fs2, tlb_gen);
+                    (void)capstone_reaper_step();
+                    int tlb_q1 = (doms[(unsigned)fs2].quarantined == 1 && doms[(unsigned)fs2].used == 1 &&
+                                  __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == -1 &&
+                                  __atomic_load_n(&g_deferred_files_requeue_gen, __ATOMIC_ACQUIRE) == 0ULL);
+                    int ks_rc1 = capstone_try_finish_deferred_files();
+                    int tlb_q2 = (ks_rc1 == 2 && doms[(unsigned)fs2].quarantined == 1 &&
+                                  doms[(unsigned)fs2].used == 1);
+                    (void)kkeystore_on_dom_cut2(DOM_FILES, tlb_gen + 1ull);
+                    cap_lc_lock();
+                    __atomic_store_n(&g_deferred_files_requeue_gen, 0ULL, __ATOMIC_RELEASE);
+                    __atomic_store_n(&g_deferred_files_slot, fs2, __ATOMIC_RELEASE);
+                    cap_lc_unlock();
+                    int ks_rc2 = capstone_try_finish_deferred_files();
+                    int tlb_q3 = (ks_rc2 == 2 && doms[(unsigned)fs2].quarantined == 1 &&
+                                  doms[(unsigned)fs2].used == 1);
+                    cap_lc_lock();
+                    __atomic_store_n(&g_deferred_files_slot, -1, __ATOMIC_RELEASE);
+                    doms[(unsigned)fs2].quarantined = 0;
+                    doms[(unsigned)fs2].used = 0;
+                    cap_lc_unlock();
+                    if (tlb_q1 && tlb_q2 && tlb_q3) m2_ok = 1;
                 }
             }
         }
-        print((g_init_exit_code == 0 && v21_m1_respawned && m2_ok)
+        print((h4_ok && v21_m1_respawned && m2_nonq_ok && m2_ok)
                   ? "CAPSTONE_V21_TEST PASS m1_m2_files_blk_respawn\n"
                   : "CAPSTONE_V21_TEST FAIL m1_m2_files_blk_respawn\n");
     }
@@ -3536,8 +3789,9 @@ _Noreturn void capstone_boot_stage1(void) {
             v21_drain_respawned = 1;
         }
         int blk_unharmed = (bs_end >= 0 && doms[(unsigned)bs_end].dom_gen == v21_drain_bgen1);
-        int ok = (g_init_exit_code == 0 && v21_drain_saw_defer && v21_drain_respawned &&
-                  blk_unharmed && kkeystore_r3_inflight_count() == 0u &&
+        /* Neon H4: DOM_FILES faulted mid-boot -> HEALTH_INVALIDATED rejects KS_OP_COUNTER_ADVANCE (exit 6, svn 0). */
+        int ok = (g_init_exit_code == 6 && g_tpm_effective_svn == 0ULL && v21_drain_saw_defer &&
+                  v21_drain_respawned && blk_unharmed && kkeystore_r3_inflight_count() == 0u &&
                   __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) == -1);
         if (!ok) {
             print("V21_M1_DRAIN_DBG");

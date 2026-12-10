@@ -209,7 +209,11 @@ static void afs_check_denials(unsigned init_s, unsigned disp_s, unsigned ap_s) {
     if (afs_oid_req(init_s, OP_FS_LIST, 3, 5, 0, 24, 9119, 0, 0) != CAP_ERR_ARG) test_fail("afs_arg_list_seek", 0);
     if (afs_snap_create(init_s, "", 9120, 0) != CAP_ERR_ARG) test_fail("afs_arg_snap_name", 0);
     static u8 big[4005];
-    if (afs_write(init_s, 1, big, 4005, 9121, 0) != CAP_ERR_ARG) test_fail("afs_size_wr_env", 0); /* 4,025 B > 4,024 */
+    /* Opus L-1: mutating Files requests with plen > 4024 or missing page are rejected at admission (AOS_EINVAL). */
+    if (w1_call_send(init_s, CAP_EP_FILES, ((u64)OP_FS_WRITE) | (4025ull << 32), 0, 0, 0) != AOS_EINVAL)
+        test_fail("afs_size_wr_env", 0);
+    if (w1_call_send(init_s, CAP_EP_FILES, ((u64)OP_FS_DELETE) | (16ull << 32), 0, 0, 0) != AOS_EINVAL)
+        test_fail("afs_del_nopage", 0);
     if (afs_create(init_s, "big.log", big, 1025, 9122, 0) != CAP_ERR_SIZE) test_fail("afs_size_cr", 0);
     if (afs_store_gen(init_s) != g0) test_fail("afs_deny_mutated", (i64)g0);
 }
@@ -461,7 +465,11 @@ static _Noreturn void afs_v21_test_ops(void) {
     static u8 big4005[4005];
     if (afs_create(init_s, "../bad", (const u8 *)"x", 1u, 9820, 0) != CAP_ERR_ARG)
         test_fail("v21_ops_bad_label", 0);
-    if (afs_write(init_s, oid1, big4005, 4005u, 9821, 0) != CAP_ERR_ARG) test_fail("v21_ops_write_env", 0);
+    /* Opus L-1: mutating Files requests with plen > 4024 or missing page are rejected at admission (AOS_EINVAL). */
+    if (w1_call_send(init_s, CAP_EP_FILES, ((u64)OP_FS_WRITE) | (4025ull << 32), 0, 0, 0) != AOS_EINVAL)
+        test_fail("v21_ops_write_env", 0);
+    if (w1_call_send(init_s, CAP_EP_FILES, ((u64)OP_FS_DELETE) | (16ull << 32), 0, 0, 0) != AOS_EINVAL)
+        test_fail("v21_ops_del_nopage", 0);
     if (afs_create(init_s, "big.log", big4005, 1025u, 9825, 0) != CAP_ERR_SIZE) test_fail("v21_ops_create_size", 0);
     u8 w2b[24];
     p64(w2b, 0, 2ull);
@@ -1238,7 +1246,7 @@ static void afs_check_descriptor_gate(unsigned init_s, unsigned ap_s, unsigned d
     r[17] = afs_kernel_reply_gate_locked(fsl, cap_msg_rep_env(OP_FS_BROKER_FETCH, 0, 28, 0));
     r[18] = afs_kernel_reply_gate_locked(fsl, cap_msg_rep_env(OP_FS_BROKER_FETCH, CAP_ERR_STALE, 0, 0));
     __atomic_store_n(&g_afs_fence, 0, __ATOMIC_RELEASE);
-    r[19] = afs_request_gate_locked(fsl, &doms[find_live_slot_by_dom_id(DOM_BLK_DRV)], OP_BLK_WRITE_4K, 0, 0);
+    r[19] = afs_request_gate_locked(fsl, &doms[find_live_slot_by_dom_id(DOM_BLK_DRV)], OP_BLK_WRITE_4K, 0, 0, 0, 0);
     spin_unlock_irqrestore(&permit_lock, prf);
     spin_unlock_irqrestore(&frame_lock, rf);
     static const i64 want[20] = {0,         AOS_EINVAL, AOS_EINVAL, AOS_EINVAL, AOS_EINVAL, AOS_EINVAL, AOS_ESTALE,
@@ -1340,7 +1348,7 @@ static int afs_tdev(int files_s, u16 op, u32 lba) {
             t->expires_ns = clock_ns() + 5000000000ull;
             u64 msg = op == OP_BLK_FLUSH ? (u64)OP_BLK_FLUSH : cap_msg_blk_raw_req(op, lba);
             if (op == OP_BLK_WRITE_4K && g_afs_resv.active &&
-                afs_request_gate_locked((unsigned)files_s, &doms[bs], op, 1, 1) != 0)
+                afs_request_gate_locked((unsigned)files_s, &doms[bs], op, msg, 1, 1, 1) != 0)
                 test_fail("afs_tdev_gate", lba);
             afs_ticket_admit_locked(t, (unsigned)files_s, &doms[bs], 0, msg, op);
             return (int)i;
@@ -1418,6 +1426,8 @@ static u32 afs_check_resv_matrix(unsigned init_s, unsigned disp_s, int files_s) 
         if (!(cond)) test_fail("afs_resv_" tag, (i64)n);                                                               \
         ++n;                                                                                                           \
         afs_kstate_restore(&ks, files_s);                                                                              \
+        t->afs_resv = 0;                                                                                               \
+        t->afs_committed = 0;                                                                                          \
     } while (0)
     afs_tplan(&p, t);
     p.rtok = 0x7fffffffull;
@@ -2261,6 +2271,77 @@ static u32 afs_v21_send_bad_attach(unsigned init_s, u16 err_code, u16 flags, u8 
     test_fail("v21_l5_timeout", (i64)op_id);
 }
 
+/* Neon H1 + Opus L-1 regression: local IPC from sender with dom_sinks_ceil = 5 returns AOS_EAGAIN when
+ * recipient is a frozen writer with dom_sinks_ceil = 31, and narrows recipient's dom_sinks_ceil to <= 5
+ * once unfrozen; also verifies mutating Files requests with missing page or plen > 4024 fail AOS_EINVAL. */
+static void afs_check_ipc_sinks_ceil(unsigned ap_s, unsigned disp_s) {
+    u32 ap_sk0 = doms[ap_s].dom_sinks_ceil, ap_hwm0 = doms[ap_s].dom_hwm, ap_fhwm0 = doms[ap_s].dom_fhwm;
+    u32 dp_sk0 = doms[disp_s].dom_sinks_ceil, dp_hwm0 = doms[disp_s].dom_hwm, dp_fhwm0 = doms[disp_s].dom_fhwm;
+
+    doms[ap_s].dom_hwm = 0u;
+    doms[ap_s].dom_fhwm = 0u;
+    doms[ap_s].dom_sinks_ceil = 5u;
+    doms[disp_s].dom_hwm = 0u;
+    doms[disp_s].dom_fhwm = 0u;
+    doms[disp_s].dom_sinks_ceil = 31u;
+
+    /* (a) While disp_s is a frozen writer (dom_sinks_ceil = 31), local IPC from sender (sinks = 5) -> AOS_EAGAIN! */
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    struct afs_resv saved_resv = g_afs_resv;
+    memset(&g_afs_resv, 0, sizeof g_afs_resv);
+    g_afs_resv.active = 1u;
+    g_afs_resv.t_idx = -1;
+    g_afs_resv.writer_slot = (int)disp_s;
+    g_afs_resv.writer_gen = doms[disp_s].dom_gen;
+    spin_unlock_irqrestore(&frame_lock, rf);
+
+    i64 frozen_rc = w1_call_send(ap_s, CAP_EP_DISPLAY, (u64)OP_UI_POLL_GESTURE, 0, 0, 0);
+
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_resv = saved_resv;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (frozen_rc != AOS_EAGAIN) test_fail("h1_ipc_frozen_sinks", frozen_rc);
+    if (doms[disp_s].dom_sinks_ceil != 31u) test_fail("h1_ipc_frozen_mut", (i64)doms[disp_s].dom_sinks_ceil);
+
+    /* (b) Once unfrozen, local IPC from sender (sinks = 5) succeeds AND narrows disp_s dom_sinks_ceil to 5! */
+    u64 tok = 0;
+    i64 ok_rc = w1_call_send(ap_s, CAP_EP_DISPLAY, (u64)OP_UI_POLL_GESTURE, 0, 0, &tok);
+    if (ok_rc != 0 || doms[disp_s].dom_sinks_ceil != 5u)
+        test_fail("h1_ipc_narrow_sinks", (i64)(((-ok_rc) << 16) | doms[disp_s].dom_sinks_ceil));
+
+    /* Drain the message from disp_s and release its ticket cleanly. */
+    u64 rdx = 0, pva = 0, rtok = 0;
+    (void)w1_call_recv(disp_s, &rdx, &pva, &rtok);
+    if (pva) (void)sys_mem_cap(disp_s, SYS_MEM_UNMAP, pva, 1);
+    rf = spin_lock_irqsave(&frame_lock);
+    for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
+        if (g_tickets[i].state == TICKET_LIVE && g_tickets[i].reply_tok == tok) {
+            g_tickets[i].state = TICKET_FREE;
+            g_ticket_slot_ep[i]++;
+        }
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+
+    /* (c) Opus L-1: mutating Files requests with missing page OR plen > 4024 rejected at admission (AOS_EINVAL). */
+    u64 tx_va = U_HEAP + 106ull * PG;
+    if (sys_mem_cap(ap_s, SYS_MEM_ALLOC_PAGES, tx_va, 1) != 1) test_fail("l1_alloc", -1);
+    i64 w_nopg = w1_call_send(ap_s, CAP_EP_FILES, ((u64)OP_FS_WRITE) | (24ull << 32), 0, 0, 0);
+    i64 d_nopg = w1_call_send(ap_s, CAP_EP_FILES, ((u64)OP_FS_DELETE) | (16ull << 32), 0, 0, 0);
+    i64 w_big = w1_call_send(ap_s, CAP_EP_FILES, ((u64)OP_FS_WRITE) | (4025ull << 32), tx_va, 0, 0);
+    i64 d_big = w1_call_send(ap_s, CAP_EP_FILES, ((u64)OP_FS_DELETE) | (4025ull << 32), tx_va, 0, 0);
+    (void)sys_mem_cap(ap_s, SYS_MEM_UNMAP, tx_va, 1);
+
+    doms[ap_s].dom_hwm = ap_hwm0;
+    doms[ap_s].dom_fhwm = ap_fhwm0;
+    doms[ap_s].dom_sinks_ceil = ap_sk0;
+    doms[disp_s].dom_hwm = dp_hwm0;
+    doms[disp_s].dom_fhwm = dp_fhwm0;
+    doms[disp_s].dom_sinks_ceil = dp_sk0;
+
+    if (w_nopg != AOS_EINVAL || d_nopg != AOS_EINVAL || w_big != AOS_EINVAL || d_big != AOS_EINVAL)
+        test_fail("l1_mut_admit", (i64)(((-w_nopg) << 24) | ((-d_nopg) << 16) | ((-w_big) << 8) | (-d_big)));
+}
+
 /* Live KVM V2.1 Section 2.2 kernel information-flow authority & L5 attach-envelope regression. */
 static _Noreturn void afs_v21_test_auth(void) {
     unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
@@ -2350,6 +2431,14 @@ static _Noreturn void afs_v21_test_auth(void) {
         p.req_digest[0] ^= 1u;
         p.base_store_gen = g_afs_store_gen - 1ull;
         i64 rc_sg = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        /* (f) Opus L-2: already-committed or already-reserved ticket -> AOS_ESTALE! */
+        p.base_store_gen = g_afs_store_gen;
+        g_tickets[ti].afs_committed = 1u;
+        i64 rc_cm = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        g_tickets[ti].afs_committed = 0u;
+        g_tickets[ti].afs_resv = 1u;
+        i64 rc_rv = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+        g_tickets[ti].afs_resv = 0u;
         g_tickets[ti].state = TICKET_FREE;
         g_ticket_slot_ep[ti]++;
         spin_unlock_irqrestore(&permit_lock, prf);
@@ -2358,9 +2447,61 @@ static _Noreturn void afs_v21_test_auth(void) {
         doms[ap_s].dom_hwm = ap_hwm0;
         doms[ap_s].dom_sinks_ceil = ap_sk0;
         if (rc_wd != AOS_EPERM || rc_sk != AOS_EPERM || rc_sk0 != AOS_EPERM || rc_dg != AOS_EINVAL ||
-            rc_sg != AOS_ESTALE)
+            rc_sg != AOS_ESTALE || rc_cm != AOS_ESTALE || rc_rv != AOS_ESTALE)
             test_fail("v21_auth_plan",
                       (i64)(((-rc_wd) << 24) | ((-rc_sk) << 16) | ((-rc_sk0) << 12) | ((-rc_dg) << 8) | (-rc_sg)));
+    }
+
+    /* 2b. Neon H1 local IPC sink-ceiling confinement + Opus L-1 admission checks! */
+    afs_check_ipc_sinks_ceil(ap_s, disp_s);
+
+    /* 2c. Opus L-4: verify OP_FS_ATTACH_KEYSTORE reply sets fo->queue = 1 and receive-time fence check rejects fenced Files! */
+    {
+        spin_lock(&prov_lock);
+        u64 rf = spin_lock_irqsave(&frame_lock);
+        u64 prf = spin_lock_irqsave(&permit_lock);
+        u64 saved_rver = doms[files_s].ready_ver;
+        u32 saved_srdy = __atomic_load_n(&doms[files_s].svc_ready, __ATOMIC_SEQ_CST);
+        u64 saved_fgen = g_afs_fence_gen;
+        doms[files_s].ready_ver = 0;
+        __atomic_store_n(&doms[files_s].svc_ready, 0u, __ATOMIC_SEQ_CST);
+        int ti = -1;
+        for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i)
+            if (g_tickets[i].state == TICKET_FREE) { ti = (int)i; break; }
+        int l4_ok = 0;
+        if (ti >= 0) {
+            afs_tticket(&g_tickets[ti], init_s, files_s, OP_FS_ATTACH_KEYSTORE, 0);
+            g_tickets[ti].reply_tok = 0xfeedface0004ull;
+            struct afs_fold fo = {0};
+            u64 rep_msg = cap_msg_rep_env(OP_FS_ATTACH_KEYSTORE, 0, 0, 0);
+            i64 grc = afs_reply_gate_locked((unsigned)files_s, (int)init_s, &doms[init_s],
+                                            &g_tickets[ti], rep_msg, 0, 0, &fo);
+            if (grc == 0 && fo.queue == 1 && fo.is_attach == 1) {
+                g_tickets[ti].state = TICKET_QUEUED;
+                g_tickets[ti].afs_attach = 1;
+                u8 desc[32];
+                memset(desc, 0, sizeof desc);
+                p64(desc, 0, rep_msg);
+                p32(desc, 8, DOM_FILES);
+                p64(desc, 16, doms[files_s].dom_gen);
+                p64(desc, 24, g_tickets[ti].reply_tok);
+                g_afs_fence_gen = doms[files_s].dom_gen;
+                u64 srf = spin_lock_irqsave(&sched_lock);
+                int fti = -1;
+                u64 syn = afs_recv_gate_prov_framelocked(init_s, desc, &fti);
+                spin_unlock_irqrestore(&sched_lock, srf);
+                if (syn != 0 && ((syn >> 16) & 0xffffu) == CAP_ERR_STALE) l4_ok = 1;
+            }
+            g_tickets[ti].state = TICKET_FREE;
+            g_ticket_slot_ep[ti]++;
+        }
+        g_afs_fence_gen = saved_fgen;
+        doms[files_s].ready_ver = saved_rver;
+        __atomic_store_n(&doms[files_s].svc_ready, saved_srdy, __ATOMIC_SEQ_CST);
+        spin_unlock_irqrestore(&permit_lock, prf);
+        spin_unlock_irqrestore(&frame_lock, rf);
+        spin_unlock(&prov_lock);
+        if (!l4_ok) test_fail("v21_auth_l4_attach_queue", 0);
     }
 
     /* 3. Live writer provenance fold, write-down and provenance-race checks in V2.1 mode. */
@@ -2414,6 +2555,7 @@ static _Noreturn void afs_test_auth(void) {
     afs_check_backpressure(init_s, files_s);
     afs_check_fold(init_s);
     afs_check_writer_prov(ap_s);
+    afs_check_ipc_sinks_ceil(ap_s, disp_s);
     afs_check_writer_freeze(ap_s, files_s);
     afs_check_queued_delivery(init_s, ap_s);
     afs_check_lost_ack(init_s);
