@@ -88,7 +88,8 @@ def det_rand_bin(shape, seed: int) -> torch.Tensor:
 # Parity verification & batched steady-state best-of-modes timer
 # ---------------------------------------------------------------------------
 
-def check_parity(parity_dir: str, name: str, out_dt: str, ref_tensor: torch.Tensor, compute_dt: str = ""):
+def check_parity(parity_dir: str, name: str, out_dt: str, ref_tensor: torch.Tensor,
+                 compute_dt: str = "", tol_override: float = 0.0):
     """Compares Alien dumped binary <parity_dir>/<name>.<out_dt>.bin against ref_tensor."""
     if not parity_dir:
         return {"parity_status": "SKIP", "parity_rel_l2": None, "parity_max_abs": None}
@@ -114,7 +115,7 @@ def check_parity(parity_dir: str, name: str, out_dt: str, ref_tensor: torch.Tens
     denom = float(ref.norm().item())
     rel_l2 = float((aln - ref).norm().item() / max(denom, 1e-12))
     cdt = compute_dt or out_dt
-    tol = 1e-3 if cdt == "f32" else 3e-2
+    tol = tol_override if tol_override > 0.0 else (1e-3 if cdt == "f32" else 3e-2)
     status = "PASS" if (math.isfinite(rel_l2) and rel_l2 <= tol) else "FAIL"
     if status != "PASS":
         print(f"  [PARITY-FAIL] {name}: rel_l2={rel_l2:.3e} max_abs={max_abs:.3e} tol={tol}", file=sys.stderr)
@@ -122,6 +123,29 @@ def check_parity(parity_dir: str, name: str, out_dt: str, ref_tensor: torch.Tens
         "parity_status": status,
         "parity_rel_l2": float(f"{rel_l2:.3e}"),
         "parity_max_abs": float(f"{max_abs:.3e}"),
+    }
+
+
+def check_parity_multi(parity_dir: str, specs, out_dt: str, compute_dt: str = "",
+                       tol_override: float = 0.0):
+    """Checks parity for every (name, ref_tensor) in specs and returns worst-case rel_l2/max_abs."""
+    if not parity_dir:
+        return {"parity_status": "SKIP", "parity_rel_l2": None, "parity_max_abs": None}
+    worst_rel = 0.0
+    worst_abs = 0.0
+    all_pass = True
+    for nm, ref_t in specs:
+        r = check_parity(parity_dir, nm, out_dt, ref_t, compute_dt=compute_dt, tol_override=tol_override)
+        if r["parity_status"] != "PASS":
+            all_pass = False
+        if r["parity_rel_l2"] is not None and r["parity_rel_l2"] > worst_rel:
+            worst_rel = r["parity_rel_l2"]
+        if r["parity_max_abs"] is not None and r["parity_max_abs"] > worst_abs:
+            worst_abs = r["parity_max_abs"]
+    return {
+        "parity_status": "PASS" if all_pass else "FAIL",
+        "parity_rel_l2": float(f"{worst_rel:.3e}"),
+        "parity_max_abs": float(f"{worst_abs:.3e}"),
     }
 
 
@@ -521,12 +545,22 @@ def bench_mmoe(windows, warmup, k, parity_dir):
             comb = torch.bmm(gate, exp).transpose(0, 1)
             th = F.relu(torch.bmm(comb, pwt0.transpose(1, 2)))
             logits = torch.bmm(th, pwt1.transpose(1, 2)).squeeze(-1)
-            loss = F.binary_cross_entropy_with_logits(logits.float(), y) * T
+            loss = F.binary_cross_entropy_with_logits(logits.float(), y) * (T * 1024.0)
             return torch.autograd.grad(loss, p_list)
 
         nm_tr = f"mmoe_b4096_e8_t4_train_{dt_name}"
-        ref_tr = train_step()[4]
-        par_tr = check_parity(parity_dir, nm_tr, dt_name, ref_tr, compute_dt=dt_name)
+        ref_grads = train_step()
+        grad_specs = [
+            (f"{nm_tr}__d_x", ref_grads[0]),
+            (f"{nm_tr}__d_w_exp", ref_grads[1]),
+            (f"{nm_tr}__d_w_gate", ref_grads[2]),
+            (f"{nm_tr}__d_w_t0", ref_grads[3]),
+            (nm_tr, ref_grads[4]),
+        ]
+        # Full-chain backward passes through two discontinuous ReLU boundaries (expert + tower);
+        # 1024x AMP loss scale keeps f16 d_x out of subnormals.
+        tr_tol = 5e-3 if dt_name == "f32" else 5e-2
+        par_tr = check_parity_multi(parity_dir, grad_specs, dt_name, compute_dt=dt_name, tol_override=tr_tol)
         us_tr, mode_tr, modes_tr = bench_best_of(nm_tr, train_step, warmup, windows, k, no_grad=False)
         print(f"  {nm_tr}: {us_tr:.2f} us ({mode_tr}) parity={par_tr['parity_status']} ({par_tr['parity_rel_l2']})", flush=True)
         rows.append({
@@ -594,6 +628,9 @@ def bench_hstu_stack(windows, warmup, k, parity_dir):
 def bench_sparse_moe(windows, warmup, k, parity_dir):
     rows = []
     T_tok, D, H, E, K = 4096, 512, 1024, 8, 2
+    cap = 1280  # Fixed 1.25x capacity factor (T*K/E = 1024), independent of input data
+    tk_arange = torch.arange(T_tok * K, device=DEV, dtype=torch.int64)
+    tok_idx = torch.arange(T_tok, device=DEV, dtype=torch.int64).repeat_interleave(K)
     for dt_name in ("f32", "bf16", "f16"):
         dt = DT_MAP[dt_name]
         x = det_rand((T_tok, D), 5001, 0.5, dt)
@@ -622,21 +659,85 @@ def bench_sparse_moe(windows, warmup, k, parity_dir):
             ys = torch.cat(outs, dim=0) * ws[:, None]
             return torch.zeros_like(x).index_add_(0, tok, ys)
 
+        def fwd_cap_padded():
+            top_v, top_i = torch.topk(logits, K, dim=-1)
+            w = torch.softmax(top_v, dim=-1).to(dt)
+            fe = top_i.reshape(-1)
+            mask = F.one_hot(fe, num_classes=E)
+            pos = torch.cumsum(mask, dim=0) - 1
+            slot_pos = pos[tk_arange, fe]
+            dst = fe * cap + slot_pos
+            x_pad = torch.zeros((E * cap, D), device=DEV, dtype=dt)
+            x_pad.index_copy_(0, dst, x[tok_idx])
+            x_e = x_pad.view(E, cap, D)
+            ug = torch.bmm(x_e, w_up)
+            g_act, u = ug.chunk(2, dim=-1)
+            y_e = torch.bmm(F.silu(g_act) * u, w_down).view(E * cap, D)
+            y_tok = y_e.index_select(0, dst).view(T_tok, K, D)
+            return (y_tok * w.unsqueeze(-1)).sum(dim=1)
+
+        def fwd_dense_masked():
+            top_v, top_i = torch.topk(logits, K, dim=-1)
+            w = torch.softmax(top_v, dim=-1).to(dt)
+            gates = torch.zeros((T_tok, E), device=DEV, dtype=dt)
+            gates.scatter_(1, top_i, w)
+            x_e = x.unsqueeze(0).expand(E, T_tok, D)
+            ug = torch.bmm(x_e, w_up)
+            g_act, u = ug.chunk(2, dim=-1)
+            y_e = torch.bmm(F.silu(g_act) * u, w_down)
+            return (y_e * gates.t().unsqueeze(-1)).sum(dim=0)
+
         nm = f"sparse_moe_t4096_e8_k2_infer_{dt_name}"
         with torch.no_grad():
+            top_i_chk = torch.topk(logits, K, dim=-1).indices.reshape(-1)
+            max_cnt = int(torch.bincount(top_i_chk, minlength=E).max().item())
+            if max_cnt > cap:
+                raise RuntimeError(f"sparse_moe cap={cap} overflow for {dt_name}: max_cnt={max_cnt}")
             ref = fwd_sorted()
+            ref_cap = fwd_cap_padded()
+            ref_dense = fwd_dense_masked()
+        ref_norm = max(float(ref.float().norm().item()), 1e-12)
+        cap_rel = float((ref_cap.float() - ref.float()).norm().item() / ref_norm)
+        dense_rel = float((ref_dense.float() - ref.float()).norm().item() / ref_norm)
+        tol_d = 1e-3 if dt_name == "f32" else 3e-2
+        if not (math.isfinite(cap_rel) and cap_rel <= tol_d):
+            raise RuntimeError(f"sparse_moe cap-padded mismatch for {dt_name}: rel_l2={cap_rel:.3e}")
+        if not (math.isfinite(dense_rel) and dense_rel <= tol_d):
+            raise RuntimeError(f"sparse_moe dense-masked mismatch for {dt_name}: rel_l2={dense_rel:.3e}")
         par = check_parity(parity_dir, nm, dt_name, ref)
-        # Dynamic expert counts (.tolist()) cannot be captured in a static CUDA Graph;
-        # evaluate all 3 non-graph modes: eager, compile(default), and compile(max-autotune-no-cudagraphs).
-        us, mode, modes = bench_best_of(
+        # Evaluate all 3 PyTorch Sparse MoE arms:
+        # 1) routed sorted dispatch (3 non-graph modes, since .tolist() is dynamic)
+        # 2) fixed-capacity [E, cap=1280, D] batched-matmul dispatch (all 6 modes incl. compile+cudagraph)
+        # 3) dense-masked static-shape dispatch (all 6 modes incl. compile+cudagraph)
+        # and take the genuine minimum across all valid PyTorch arms.
+        _, _, modes_sorted = bench_best_of(
             nm, fwd_sorted, warmup, windows, k, no_grad=True,
             allow_cudagraph=False, allow_compile=True, allow_max_autotune=True
         )
-        mode_tag = f"{mode}(sorted-moe)"
-        print(f"  {nm}: {us:.2f} us ({mode_tag}) parity={par['parity_status']} ({par['parity_rel_l2']})", flush=True)
+        _, _, modes_cap = bench_best_of(
+            f"{nm}_cap", fwd_cap_padded, warmup, windows, k, no_grad=True,
+            allow_cudagraph=True, allow_compile=True, allow_max_autotune=True
+        )
+        _, _, modes_dense = bench_best_of(
+            f"{nm}_dense", fwd_dense_masked, warmup, windows, k, no_grad=True,
+            allow_cudagraph=True, allow_compile=True, allow_max_autotune=True
+        )
+        all_modes = {}
+        for mk, mv in modes_sorted.items():
+            all_modes[f"{mk}(sorted-moe)"] = mv
+        for mk, mv in modes_cap.items():
+            all_modes[f"{mk}(cap-padded)"] = mv
+        for mk, mv in modes_dense.items():
+            all_modes[f"{mk}(dense-masked)"] = mv
+        mode_tag = min(all_modes, key=all_modes.get)
+        us = all_modes[mode_tag]
+        print(
+            f"  {nm}: {us:.2f} us ({mode_tag}) cap_rel={cap_rel:.3e} parity={par['parity_status']} ({par['parity_rel_l2']})",
+            flush=True,
+        )
         rows.append({
             "name": nm, "family": "sparse_moe", "mode": "infer", "dtype": dt_name,
-            "pytorch_us": us, "pytorch_mode": mode_tag, "pytorch_modes": modes, "batch_k": k, **par,
+            "pytorch_us": us, "pytorch_mode": mode_tag, "pytorch_modes": all_modes, "batch_k": k, **par,
         })
     return rows
 
