@@ -12,6 +12,7 @@
 (import image :as img)
 (import image_codec :as codec)
 (import png :as png)
+(import gif :as gdec)
 (import gif_encode :as gif)
 (import ttf :as ttf)
 (import browser.limits :as lim)
@@ -19,6 +20,7 @@
 (import browser.glyph_atlas :as ga)
 (import browser.web_engine_core :as we)
 (import browser.web_engine :as weng)
+(import browser.web_v17 :as w17)
 
 ;; Default output path for the committed AlienBrowser showcase GIF.
 (def- default-gif-path () -> str
@@ -55,8 +57,9 @@
        (fx= (byte b (fx+ pos 17)) 0)
        (fx= (byte b (fx+ pos 18)) 0)))
 
-;; Walk GIF89a block stream from pos; returns (pair frames has-infinite-loop?) or (-1 . nil) on corrupt/trailing data.
-(def- scan-gif-blocks ((b str) (pos i64) (n i64) (acc i64) (inf-loop bool)) -> (pair i64 bool)
+;; Walk GIF89a block stream from pos; enforces per-frame GCE (delay_cs in [2, 300]), descriptor bounds <= (w, h),
+;; NETSCAPE2.0 infinite loop, and exact EOF 0x3B trailer. Returns (pair frames has-infinite-loop?) or (-1 . nil).
+(def- scan-gif-blocks ((b str) (pos i64) (n i64) (w i64) (h i64) (acc i64) (inf-loop bool) (gce-ok bool)) -> (pair i64 bool)
   (if (fx>= pos n)
     (cons -1 nil)
     (let ((tag (byte b pos)))
@@ -66,22 +69,45 @@
         ((fx= tag 33)
          (if (fx>= (fx+ pos 2) n)
            (cons -1 nil)
-           (let ((nxt (skip-sub-blocks b (fx+ pos 2) n))
-                 (loop-ok (or inf-loop (netscape-infinite-loop-at? b pos n))))
-             (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n acc loop-ok)))))
+           (let* ((ext (byte b (fx+ pos 1)))
+                  (nxt (skip-sub-blocks b (fx+ pos 2) n))
+                  (loop-ok (or inf-loop (netscape-infinite-loop-at? b pos n)))
+                  (new-gce (cond
+                             ((fx= ext 249)
+                              (and (fx<= (fx+ pos 8) n)
+                                   (fx= (byte b (fx+ pos 2)) 4)
+                                   (let ((dly (u16le b (fx+ pos 4))))
+                                     (and (fx>= dly 2) (fx<= dly 300)))))
+                             ;; Plain Text Extension (0x01) consumes any preceding GCE.
+                             ((fx= ext 1) nil)
+                             (t gce-ok))))
+             (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n w h acc loop-ok new-gce)))))
         ((fx= tag 44)
-         (if (fx> (fx+ pos 10) n)
+         (if (or (not gce-ok) (fx> (fx+ pos 10) n))
            (cons -1 nil)
-           (let* ((pf (byte b (fx+ pos 9)))
+           (let* ((ix (u16le b (fx+ pos 1)))
+                  (iy (u16le b (fx+ pos 3)))
+                  (iw (u16le b (fx+ pos 5)))
+                  (ih (u16le b (fx+ pos 7)))
+                  (pf (byte b (fx+ pos 9)))
                   (lct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
                   (lzw-start (fx+ (fx+ pos 10) lct)))
-             (if (fx>= (fx+ lzw-start 1) n)
+             (if (or (fx<= iw 0) (fx<= ih 0) (fx> (fx+ ix iw) w) (fx> (fx+ iy ih) h)
+                     (fx>= (fx+ lzw-start 1) n))
                (cons -1 nil)
                (let ((nxt (skip-sub-blocks b (fx+ lzw-start 1) n)))
-                 (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n (fx+ acc 1) inf-loop)))))))
+                 (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n w h (fx+ acc 1) inf-loop nil)))))))
         (t (cons -1 nil))))))
 
-;; Validate GIF89a header, exact NETSCAPE2.0 infinite loop, exact EOF 0x3B trailer, 640x400 dims, >= 20 frames, <= 1.5 MiB.
+;; Verify every decoded GifFrame has exact 640x400 dimensions and delay_cs in [2, 300].
+(def- check-decoded-frames ((fs (list gdec/GifFrame))) -> bool
+  (if (null fs) t
+    (let* ((f (car fs)) (im (gdec/gifframe-image f)) (d (gdec/gifframe-delay f)))
+      (and (fx= (img/image-width im) 640) (fx= (img/image-height im) 400)
+           (fx>= d 2) (fx<= d 300)
+           (check-decoded-frames (cdr fs))))))
+
+;; Validate GIF89a header, exact NETSCAPE2.0 infinite loop, per-frame GCE & bounds, exact EOF 0x3B trailer, 640x400 dims, >= 20 frames, <= 1.5 MiB.
 (def- check-gif-file ((path str)) -> i64 (!io !fs-ro)
   (let* ((_ex (need (sh/file-p path) (cat "missing GIF: " path)))
          (raw (read-file path))
@@ -93,16 +119,25 @@
            (h (u16le raw 8))
            (pf (byte raw 10))
            (gct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
-           (scan (scan-gif-blocks raw (fx+ 13 gct) n 0 nil))
+           (scan (scan-gif-blocks raw (fx+ 13 gct) n w h 0 nil nil))
            (frames (car scan))
            (inf-loop (cdr scan)))
-      (need (fx>= frames 0) "corrupt GIF block stream or trailing bytes after 0x3B trailer")
+      (need (fx>= frames 0) "corrupt GIF block stream, missing/invalid GCE, OOB rect, or trailing bytes after 0x3B trailer")
       (need inf-loop "missing NETSCAPE2.0 infinite-loop (count=0) Application Extension block")
+      (need (w17/v17-gif-meta-ok? w h frames 10 n) "failed Contract #81 sec-gif-showcase-v17-ok")
       (need (and (fx= w 640) (fx= h 400)) (cat "expected 640x400, got " (str w) "x" (str h)))
       (need (fx>= frames 20) (cat "too few frames: " (str frames)))
       (need (fx<= n 1572864) (cat "GIF exceeds 1.5 MiB ceiling: " (str n)))
+      ;; Full pure-Alien LZW pixel decode verifying every frame decodes cleanly to exact 640x400 RGBA pixels!
+      (match (gdec/gif-decode-frames raw)
+        ((res/Err e) (need nil (cat "full LZW GIF decode failed: " e)))
+        ((res/Ok anim)
+         (let ((dframes (gdec/gifanimation-frames anim)))
+           (need (fx= (len dframes) frames) (cat "decoded frame count mismatch: " (str (len dframes)) " vs " (str frames)))
+           (need (fx= (gdec/gifanimation-loop-count anim) 0) "decoded loop-count != 0 (infinite)")
+           (need (check-decoded-frames dframes) "decoded frame dimension or delay_cs out of [2, 300] bounds"))))
       (print (cat "[PASS] render_showcase_gif --check: " path " (" (str w) "x" (str h) ", "
-                  (str frames) " frames, " (str n) " B)"))
+                  (str frames) " frames, " (str n) " B, full LZW decoded)"))
       0)))
 
 ;; Bundled font + pre-warmed layout/paint atlas triple for sans, bold, and mono TrueType faces.
@@ -258,7 +293,7 @@
          "<div class=\"tb\"><div class=\"brand\">(( )) AlienBrowser</div><div class=\"t1\">" tab-title "</div>"
          "<div class=\"t2\">" tab2-title "</div><div class=\"tplus\">+ New Tab</div></div>"
          "<div class=\"bar\"><div class=\"nav\">&lt; &gt; R</div><div class=\"omni\">" url "</div>"
-         "<div class=\"sh\">Shield &middot; 683 Proofs</div><div class=\"sp\">" speed "</div>"
+         "<div class=\"sh\">Shield &middot; 751 Proofs</div><div class=\"sp\">" speed "</div>"
          "<div class=\"th\">" th-lbl "</div></div>"
          "</body></html>")))
 
@@ -305,12 +340,12 @@
          "</style></head><body><main>"
          "<div class=\"hero\"><div class=\"kick\">(( )) ALIEN BROWSER</div>"
          "<h1>Native speed, verified by math.</h1>"
-         "<p class=\"lead\">Memory-safe HTML5, CSS4, and JS engine compiled to sub-512 KiB zero-import WebAssembly.</p>"
+         "<p class=\"lead\">Memory-safe HTML5, CSS4, and JS engine compiled to sub-475 KiB zero-import WebAssembly.</p>"
          "<form class=\"search\"><input value=\"Search the web or enter any URL\"><select><option>Web Search</option></select><button>Search</button></form></div>"
          "<div class=\"stats\">"
-         "<div class=\"stat\" style=\"border-left:3px solid " ct "\"><b>507 KiB</b><span>Cold Wasm32</span></div>"
+         "<div class=\"stat\" style=\"border-left:3px solid " ct "\"><b>472 KiB</b><span>Cold Wasm32</span></div>"
          "<div class=\"stat\" style=\"border-left:3px solid " cg "\"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>"
-         "<div class=\"stat\" style=\"border-left:3px solid " cc "\"><b>683 Proofs</b><span>Lean 4 Verified</span></div>"
+         "<div class=\"stat\" style=\"border-left:3px solid " cc "\"><b>751 Proofs</b><span>Lean 4 Verified</span></div>"
          "<div class=\"stat\" style=\"border-left:3px solid " ca "\"><b>3.3x Faster</b><span>Cold TTFR</span></div></div>"
          "<h2>Interactive Demos</h2><div class=\"grid2\">"
          "<div class=\"tile\" style=\"border-left:3px solid " ct "\"><b>Interactive JS-DOM</b><span>Lazy JS engine, Promise, RegExp, live DOM updates</span></div>"
@@ -396,10 +431,10 @@
        ".log{padding:10px 12px;background:#050d12;color:#99f6e4;font-family:monospace;font-size:11px;line-height:1.5;}"
        "</style></head><body>"
        "<div class=\"hd\">Inspector &middot; <span>Tier 1</span></div>"
-       "<div class=\"sh\"><div class=\"ch\">683 Lean Proofs</div><div class=\"ch\">0 Imports</div>"
-       "<div class=\"ch\">1,185 Checks</div><div class=\"ch\">12M Fuzz</div></div>"
+       "<div class=\"sh\"><div class=\"ch\">751 Lean Proofs</div><div class=\"ch\">0 Imports</div>"
+       "<div class=\"ch\">1,335 Checks</div><div class=\"ch\">15.0M Fuzz</div></div>"
        "<div class=\"cards\">"
-       "<div class=\"card\"><b>507 KiB</b><span>Cold Wasm32</span></div>"
+       "<div class=\"card\"><b>472 KiB</b><span>Cold Wasm32</span></div>"
        "<div class=\"card\"><b>" paint-lbl "</b><span>Live Paint</span></div>"
        "<div class=\"card\"><b>98 us</b><span>720p Native</span></div>"
        "<div class=\"card\"><b>3.3x</b><span>vs WebKit</span></div></div>"

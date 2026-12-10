@@ -1,0 +1,36 @@
+;;; examples/alien_browser/mobile/mobile_v17_engine.aln -- Shared native AOT bridge over
+;;; browser.web_v17 for Native Mobile V17 (`smoke_v17.c`), exercising CSS calc/clamp,
+;;; object-fit, aspect-ratio, and chrome/modal isolation directly inside the native binary.
+;;; Compiled via `--lib --out-obj --caps none --strict-types` (zero WebView, zero ambient caps).
+
+(import browser.web_v17 :as w17)
+
+;; Evaluate canonical `calc(100% - 32px)` via shared browser.web_v17 runtime.
+(def ab-mobile-v17-eval-calc ((vw i64) (vh i64) (ref-px i64)) -> i64
+  (w17/v17-eval-css-len-px "calc(100% - 32px)" vw vh ref-px 16 16 nil -65536 65536))
+
+;; Evaluate canonical fluid font-size `clamp(14px, 3vw, 28px)` via shared browser.web_v17 runtime.
+(def ab-mobile-v17-clamp-font ((vw i64)) -> i64
+  (w17/v17-eval-css-len-px "clamp(14px, 3vw, 28px)" vw 844 vw 16 16 t 6 96))
+
+;; Check mode-specific object-fit rect admission via shared browser.web_v17 (`#75`).
+(def ab-mobile-v17-object-fit-ok ((mode i64) (sw i64) (sh i64) (dw i64) (dh i64)) -> i64
+  (if (w17/objfitrect-ok (w17/v17-object-fit-rect mode sw sh dw dh)) 1 0))
+
+;; Derive missing CSS aspect-ratio dimension via shared browser.web_v17 (`#77`).
+(def ab-mobile-v17-aspect-ratio-dim ((axis i64) (num i64) (den i64) (known i64)) -> i64
+  (w17/v17-aspect-ratio-dim axis num den known))
+
+;; Verify chrome non-occlusion & modal input trap via shared browser.web_v17 (`#76`).
+(def ab-mobile-v17-chrome-input-ok ((ch i64) (vh i64) (py i64) (modal-open i64)) -> i64
+  (let ((cg (w17/v17-chrome-guard ch vh 9999999 0 (fx+ ch vh) py (not (fx= modal-open 0)))))
+    (if (w17/chromeguardres-input-ok cg) 1 0)))
+
+(export-c "ab_mobile_v17_eval_calc" ab-mobile-v17-eval-calc ((vw i64) (vh i64) (ref-px i64)) -> i64)
+(export-c "ab_mobile_v17_clamp_font" ab-mobile-v17-clamp-font ((vw i64)) -> i64)
+(export-c "ab_mobile_v17_object_fit_ok" ab-mobile-v17-object-fit-ok
+  ((mode i64) (sw i64) (sh i64) (dw i64) (dh i64)) -> i64)
+(export-c "ab_mobile_v17_aspect_ratio_dim" ab-mobile-v17-aspect-ratio-dim
+  ((axis i64) (num i64) (den i64) (known i64)) -> i64)
+(export-c "ab_mobile_v17_chrome_input_ok" ab-mobile-v17-chrome-input-ok
+  ((ch i64) (vh i64) (py i64) (modal-open i64)) -> i64)

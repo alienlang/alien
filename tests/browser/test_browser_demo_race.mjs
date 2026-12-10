@@ -554,7 +554,7 @@ async function lazyJsWasmWorkerE2e() {
   assert.ok(jsCand, "alien_browser_js.wasm must pass REQUIRED_JS_EXPORTS validation");
   const J = new AlienWasm(jsCand.inst.exports);
 
-  assert.equal(Number(J.e.browser_js_version()), 16, "browser_js_version() must return 16");
+  assert.equal(Number(J.e.browser_js_version()), 17, "browser_js_version() must return 17");
 
   const pageHtml = `<!doctype html><html><body>` +
     `<div id="card" class="box" data-user-id="42">Init</div>` +
@@ -790,7 +790,76 @@ async function webAudioNavigateBeforeStartCancellation() {
   assert.equal(closed, 1, "navigation must close AudioContext");
 }
 
-for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e, webAudioNavigateBeforeStartCancellation]) {
+// V17 Shell Invariants: backing-pixel localPoint inverse, same-origin HTTPS form/autofill barrier, one-shot click token, script-free V17 home.
+async function v17ShellGuards() {
+  const mod = await import("../../examples/alien_browser/web/browser_demo.mjs");
+  const pIn = mod.localDevPointFromRect(150, 120, { left: 100, top: 20, width: 400, height: 200 }, 800, 400, 1);
+  assert.deepEqual(pIn, { ix: 100, iy: 200, x: 50, y: 100, inside: true }, "2x backing inverse must scale exact device px");
+  const pOut = mod.localDevPointFromRect(600, 300, { left: 100, top: 20, width: 400, height: 200 }, 800, 400, 1);
+  assert.equal(pOut.inside, false, "out-of-rect pointer must report inside=false");
+  assert.equal(pOut.ix, 799); assert.equal(pOut.iy, 399);
+  assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "/submit", true), true, "same-origin HTTPS relative submit allowed");
+  assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "https://evil.example/steal", true), false, "cross-origin HTTPS submit blocked");
+  assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "http://app.example/submit", true), false, "HTTP downgrade blocked");
+  assert.equal(mod.v17SameOriginHttpsBarrier("https://app.example/login", "/submit", false), false, "stale tuple mismatch blocked");
+  const tok = { deadlineMs: 1000, navSeq: 3, inc: 2, consumed: false };
+  assert.equal(mod.v17CheckClickToken(tok, 1001, 3, 2), false, "expired click token must fail");
+  assert.equal(mod.v17CheckClickToken(tok, 900, 4, 2), false, "nav-mismatched click token must fail");
+  assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), true, "fresh matching click token succeeds once");
+  assert.equal(mod.v17CheckClickToken(tok, 900, 3, 2), false, "consumed one-shot click token cannot replay");
+  const h = mod.homeHtml();
+  assert.ok(!/<script\b/i.test(h) && !/<svg\b/i.test(h), "V17 Obsidian home must remain 100% script/SVG-free");
+  assert.ok(h.includes("472 KiB") && h.includes("751 Proofs"), "V17 Obsidian home must reflect V17 telemetry");
+  // Live Wasm E2E for scroll->tap, find->scroll (highlights stay), and find->form-edit (content_rev bumps, highlights hidden).
+  const webPath = process.env.ALIEN_WEB_WASM || "";
+  if (webPath && fs.existsSync(webPath)) {
+    const we = (await WebAssembly.instantiate(new WebAssembly.Module(fs.readFileSync(webPath)), {})).exports;
+    const TE = new TextEncoder(), TD = new TextDecoder();
+    const alloc = (s) => { const b = TE.encode(s), p = we.alien_wasm_alloc(Math.max(1, b.length)); new Uint8Array(we.memory.buffer, p, b.length).set(b); return [p, BigInt(b.length)]; };
+    const jp = we.alien_wasm_alloc(8192);
+    const meta = () => JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_meta_json(jp, 8192n)))));
+    const u = alloc("https://v17.example/"), html = alloc("<!doctype html><html><body style=\"margin:0\"><p>FindTargetAlpha</p><form action=\"/go\"><input id=\"q\" name=\"q\" value=\"hi\"></form><div style=\"height:260px\"></div><a href=\"https://v17.example/after-scroll\">AfterScrollLink</a></body></html>");
+    const fb = we.alien_wasm_alloc(320 * 180 * 4);
+    assert.equal(Number(we.browser_render_web_rgba(...u, ...html, 320n, 180n, 16n, 0n, 0n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const m0 = meta();
+    const fq = alloc("FindTargetAlpha");
+    const f0 = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_find_v12_json(...fq, jp, 8192n)))));
+    assert.equal(f0.ok, true); assert.equal(f0.count, 1); assert.equal(f0.content_rev, m0.content_rev);
+    // 1) Scroll then confirm content_rev is unchanged (Find highlights stay visible) while frame_id advances, and tap works on scrolled link!
+    assert.equal(Number(we.browser_web_scroll_rgba(240n, 320n, 180n, 16n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const m1 = meta();
+    assert.ok(m1.frame_id > m0.frame_id, "scroll must advance frame_id");
+    assert.equal(m1.content_rev, f0.content_rev, "pure scroll keeps content_rev so Find highlights stay visible");
+    // Stale fid0 tap rejected; fresh fid1 tap hits the scrolled-into-view link!
+    const staleTap = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(m0.frame_id), 20n, 20n, jp, 8192n)))));
+    assert.equal(staleTap.ok, false); assert.equal(staleTap.stale, true);
+    let hitNav = "";
+    for (let y = 4; y < 176 && !hitNav; y += 8) {
+      const ck = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(m1.frame_id), 24n, BigInt(y), jp, 8192n)))));
+      if (ck.ok && ck.nav_url) hitNav = ck.nav_url;
+    }
+    assert.equal(hitNav, "https://v17.example/after-scroll", "fresh frame_id tap after scroll must activate link");
+    // 2) Scroll back, edit form field, repaint -> content_rev MUST advance so Find highlights hide!
+    assert.equal(Number(we.browser_web_scroll_rgba(0n, 320n, 180n, 16n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const m2 = meta();
+    let ctlId = "";
+    for (let y = 4; y < 140 && !ctlId; y += 6) {
+      const ck = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_click_dev_json(BigInt(m2.frame_id), 30n, BigInt(y), jp, 8192n)))));
+      if (ck.ok && ck.info && ck.info.ctl) ctlId = ck.info.ctl;
+    }
+    assert.ok(ctlId.length > 0, "must locate input control via dev_click");
+    const ca = alloc(ctlId), va = alloc("edited");
+    const ed = JSON.parse(TD.decode(new Uint8Array(we.memory.buffer, jp, Number(we.browser_web_set_input_json(...ca, ...va, 0n, jp, 8192n)))));
+    assert.equal(ed.ok, true);
+    assert.equal(Number(we.browser_web_scroll_rgba(0n, 320n, 180n, 16n, fb, BigInt(320 * 180 * 4))), 320 * 180 * 4);
+    const m3 = meta();
+    assert.ok(m3.content_rev > f0.content_rev, "form edit + repaint must advance content_rev so stale Find highlights hide");
+  } else {
+    console.log("[SKIP] browser_demo proxy race: v17ShellGuards live Wasm scroll->tap/find checks (ALIEN_WEB_WASM not set)");
+  }
+}
+
+for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e, webAudioNavigateBeforeStartCancellation, v17ShellGuards]) {
   await t();
   console.log(`[PASS] browser_demo proxy race: ${t.name}`);
 }
