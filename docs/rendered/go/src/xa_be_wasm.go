@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 263 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 260 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4253,11 +4253,33 @@ func xaBeWasmQWork(tasks any, fx_2 any, mc any, acc any) any {
 				return xaObjWasmCall(xaBeWasmFidx("rt_b_vec", mc), __th_6)
 			}()
 			return xaBeWasmQWork(rest, fx_2, mc, xaBeWasmSlotPut(d, call, fx_2, acc))
+		} else if alEq(op, alSym("vset")) {
+			a1 := func() any {
+				__th_1 := acc
+				__th_2 := xaBeWasmSlotGet(d, fx_2, __th_1)
+				__th_3 := xaObjWasmI64Const(alWrap((11 + alWrap((8 * qv)))), __th_2)
+				__th_4 := xaObjWasmOp(124, __th_3)
+				__th_5 := xaBeWasmSlotGet(alWrap((d + 1)), fx_2, __th_4)
+				return xaObjWasmCall(xaBeWasmFidx("rt_rem_slot", mc), __th_5)
+			}()
+			return xaBeWasmQWork(rest, fx_2, mc, a1)
 		} else if (d >= alGet(fx_2, "N")) {
 			panic("unsupported on wasm32: quoted literal exceeds startup shadow slots")
 		} else if (pairp(qv) && alEq(alHead(qv), alSym("__xa_vec_lit"))) {
 			n := xaListLen(alTail(qv))
-			if (alWrap((d + n)) >= alGet(fx_2, "N")) {
+			if (n >= 32) {
+				if (alWrap((d + 1)) >= alGet(fx_2, "N")) {
+					panic("unsupported on wasm32: quoted vector exceeds startup shadow slots")
+				} else {
+					alloc := func() any {
+						__th_1 := nil
+						__th_2 := xaObjWasmI64Const(n, __th_1)
+						return xaObjWasmCall(xaBeWasmFidx("rt_w2p_alloc_vec_nil", mc), __th_2)
+					}()
+					a1 := xaBeWasmSlotPut(d, alloc, fx_2, acc)
+					return xaBeWasmQWork(xaBeWasmQVecFill(reverse(alTail(qv)), d, alWrap((n - 1)), rest), fx_2, mc, a1)
+				}
+			} else if (alWrap((d + n)) >= alGet(fx_2, "N")) {
 				panic("unsupported on wasm32: quoted vector exceeds startup shadow slots")
 			} else {
 				return xaBeWasmQWork(
@@ -4294,54 +4316,6 @@ func xaBeWasmQbuild(qv any, d any, fx_2 any, mc any, acc any) any {
 	return xaBeWasmQWork([]any{[]any{alSym("visit"), d, qv}}, fx_2, mc, acc)
 }
 
-// Emit symbol interning for every module symbol (xsym_N = rt_intern_buf(xsymn_N, len)).
-func xaBeWasmInitSyms(symord any, mc any, acc any) any {
-	if (symord == nil) {
-		return acc
-	} else {
-		ent := alHead(symord)
-		cm := alGet(mc, "cmod")
-		slbl := xaObjSym("xsym_", alHead(ent), cm)
-		nlbl := xaObjSym("xsymn_", alHead(ent), cm)
-		return xaBeWasmInitSyms(
-			alTail(symord),
-			mc,
-			func() any {
-				__th_1 := acc
-				__th_2 := xaBeWasmAddr32(slbl, 0, __th_1)
-				__th_3 := xaBeWasmAddr64(nlbl, 0, __th_2)
-				__th_4 := xaObjWasmI64Const(alLen(alTail(ent)), __th_3)
-				__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_intern_buf", mc), __th_4)
-				return xaObjWasmMem(55, 3, 0, __th_5)
-			}(),
-		)
-	}
-}
-
-// Emit BigInt literal parsing (xbig_N = rt_cstr_to_num(xbign_N, len)).
-func xaBeWasmInitBigs(bigord any, mc any, acc any) any {
-	if (bigord == nil) {
-		return acc
-	} else {
-		ent := alHead(bigord)
-		cm := alGet(mc, "cmod")
-		blbl := xaObjSym("xbig_", alHead(ent), cm)
-		nlbl := xaObjSym("xbign_", alHead(ent), cm)
-		return xaBeWasmInitBigs(
-			alTail(bigord),
-			mc,
-			func() any {
-				__th_1 := acc
-				__th_2 := xaBeWasmAddr32(blbl, 0, __th_1)
-				__th_3 := xaBeWasmAddr64(nlbl, 0, __th_2)
-				__th_4 := xaObjWasmI64Const(alLen(alTail(ent)), __th_3)
-				__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_cstr_to_num", mc), __th_4)
-				return xaObjWasmMem(55, 3, 0, __th_5)
-			}(),
-		)
-	}
-}
-
 // Emit construction of every quoted aggregate into its xq_N slot.
 func xaBeWasmInitQuotes(quos any, fx_2 any, mc any, acc any) any {
 	if (quos == nil) {
@@ -4358,34 +4332,6 @@ func xaBeWasmInitQuotes(quos any, fx_2 any, mc any, acc any) any {
 		}()
 		return xaBeWasmInitQuotes(alTail(quos), fx_2, alTail(r), a1)
 	}
-}
-
-// Generate xa_init_program: symbols, BigInts, quotes, then top-level forms. Returns (record . mc).
-func xaBeWasmGenInitProgram(topFn any, mc0 any) any {
-	mc := xaBeWasmQInternAll(xaCmodXcmquos(alGet(mc0, "cmod")), mc0)
-	cm := alGet(mc, "cmod")
-	fx_2 := xaBeWasmGenFx(0, 256)
-	a0 := xaBeWasmPro(fx_2, mc, nil)
-	a1 := xaBeWasmInitSyms(reverse(xaCmodXcmsymord(cm)), mc, a0)
-	a2 := xaBeWasmInitBigs(reverse(xaCmodXcmbigord(cm)), mc, a1)
-	r3 := xaBeWasmInitQuotes(reverse(xaCmodXcmquos(cm)), fx_2, mc, a2)
-	mc3 := alTail(r3)
-	hasTop := ((!(xaCmodXcmtops(alGet(mc3, "cmod")) == nil)) && (!(xaBeWasmFnInfo(topFn, mc3) == nil)))
-	a4 := func() any {
-		if alTruthy(hasTop) {
-			a := xaObjWasmCall(xaBeWasmFidx(topFn, mc3), alHead(r3))
-			info := xaBeWasmFnInfo(topFn, mc3)
-			if (xaBeWasmInfoRvt(info) == nil) {
-				return a
-			} else {
-				return xaObjWasmDrop(xaBeWasmCallLegacy(info, a))
-			}
-		} else {
-			return alHead(r3)
-		}
-	}()
-	a5 := xaBeWasmEpi(fx_2, mc, a4)
-	return alCons([]any{"xa_init_program", nil, nil, xaBeWasmGenLocals(), a5}, mc3)
 }
 
 // Generate the one-time runtime initializer (TC, shadow stack, heap via rt_init_main_tc with the --gc-size nursery
@@ -5550,6 +5496,7 @@ func xaBeWasmWasiImports(wasi any) any {
 
 // Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 // Lowering marks modules with validated extern-c imports privileged for FFI.
+// !caps: (!fs-ro !try)
 func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, shakeP any) any {
 	ffiPrivP := alAnd(pairp(exts), func() any { return xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged") })
 	check := xaAirVerifyModOpts(lmod, ffiPrivP)
@@ -5719,10 +5666,15 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	impMem := nth(2, mplan)
 	nthunk := alGet(mc6, "nthunk")
 	tslots := xaBeWasmIotaFrom(thunkBase, nthunk, nil)
-	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, rootFidxs))
-	remap := alTail(shk)
+	dbg := xaBeWasmO(mc6, "dbg")
+	shkRoots := xaAppendFast(tslots, rootFidxs)
+	shk := func() any { if (dbg == nil) { return xaObjWasmPpShake(nth(0, fin), nimp, shkRoots) }; return xaObjWasmPpShakeDbg(nth(0, fin), nimp, shkRoots) }()
+	shkFns := alHead(shk)
+	remap := func() any { if (dbg == nil) { return alTail(shk) }; return nth(1, shk) }()
+	dbgRows := func() any { if (dbg == nil) { return nil }; return nth(2, shk) }()
 	exports := xaBeWasmRemapExports(exports0, remap, nil)
-	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), alHead(shk))
+	allNms := xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
+	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), shkFns)
 	spec := []any{
 		alCons(alSym("types"), nth(0, types)),
 		alCons(alSym("imports"), nth(1, types)),
@@ -5736,12 +5688,14 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 		alCons(alSym("start"), nil),
 		alCons(alSym("elems"), func() any { if (nthunk == 0) { return nil }; return []any{[]any{1, xaBeWasmRemapIdxs(tslots, remap, nil)}} }()),
 		alCons(alSym("datas"), segs),
-		alCons(alSym("names"), func() any { if alTruthy(xaBeWasmO(mc6, "strip")) { return nil }; return xaBeWasmKeepNames(xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin)), 0, remap, nil) }()),
+		alCons(alSym("names"), func() any { if alTruthy(xaBeWasmO(mc6, "strip")) { return nil }; return xaBeWasmKeepNames(allNms, 0, remap, nil) }()),
+		alCons(alSym("customs"), xaBeWasmDwarfCustoms(nth(2, types), allNms, dbgRows, nimp, alTail(r0), alTail(r1), remap, dbg)),
 	}
 	return xaObjWasmEmit(spec)
 }
 
 // Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
+// !caps: (!fs-ro !try)
 func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any) any {
 	return xaBeWasmCompileModOpts(
 		cmod,

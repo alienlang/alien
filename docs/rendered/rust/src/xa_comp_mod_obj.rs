@@ -2493,7 +2493,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
 
 /// Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 pub fn xa_obj_prep_lmod(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val) -> Val {
     xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, None)
 }
@@ -2569,13 +2569,19 @@ fn xa_obj_lower_cmod_par(cmod: Val, top_fn: Val) -> Val {
 }
 
 /// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val, fp_contract: Val) -> Val {
     let mt_opts = xa_mt_opts_mk_cli(td, true, lib_p, pfx, minos, sdk, xa_be_a64_cli_lse_p());
-    let cmod0 = xa_xao_cmod_fp_contract_mode(
+    let cmod0a = xa_xao_cmod_fp_contract_mode(
         xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash),
         fp_contract
     );
+    let wdbg = if (al_truthy(&(xa_tgt_wasm_p(td))) && (!(nth(8, td)).is_none())) {
+        (nth(8, td)).get("dbg")
+    } else {
+        None
+    };
+    let cmod0 = (if wdbg.is_none() { cmod0a } else { xa_cmod_upd(cmod0a, _dbg, xa_dws_ctx(nth(1, wdbg))) });
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
@@ -3158,7 +3164,17 @@ pub fn xa_compile_air_obj_cli() -> Val {
     } else {
         None
     };
-    let td = (if (!wo.is_none()) { xa_append_fast(td0, vec![wo]) } else { (if (!adbg.is_none()) { xa_append_fast(td0, vec![adbg]) } else { td0 }) });
+    let wdbg = if (al_truthy(&(xa_tgt_wasm_p(td0))) && (!opts.get("debug-comp-dir").is_none())) {
+        xa_dwarf_obj_cli_dbg(opts)
+    } else {
+        None
+    };
+    let wo1 = if wdbg.is_none() {
+        wo
+    } else {
+        map_put((if wo.is_none() { HashMap::new() } else { wo }), "dbg", wdbg)
+    };
+    let td = (if (!wo1.is_none()) { xa_append_fast(td0, vec![wo1]) } else { (if (!adbg.is_none()) { xa_append_fast(td0, vec![adbg]) } else { td0 }) });
     let lib_p = (!opts.get("lib").is_none());
     let lib_pfx = opts.get("lib-prefix");
     let hdr = opts.get("emit-header");
@@ -3177,7 +3193,7 @@ pub fn xa_compile_air_obj_cli() -> Val {
     };
     let nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td);
     xa_compile_air_obj_opts_ir_fpc(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"));
-    if al_truthy(&(xa_tgt_coff_p(td0))) {
+    if (al_truthy(&(xa_tgt_coff_p(td0))) || al_truthy(&(xa_tgt_wasm_p(td0)))) {
         0
     } else {
         xa_dwarf_obj_cli_post(opts, out_obj)
