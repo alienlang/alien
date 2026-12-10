@@ -144,6 +144,8 @@ typedef struct {
     uint64_t n_captured, n_replay_colls, n_errors, last_drain_us, n_setups, n_parked, n_leaked;
     uint32_t last_transport;
     char last_reason[64];
+    int8_t p2p_pref;     /* cached rt_os_prefer_p2p(): 0 = unqueried, 1 = no, 2 = yes (per p2p_pref_dev) */
+    CUdevice p2p_pref_dev;
 } RtOsState;
 
 static RtOsState g_osg;
@@ -168,6 +170,35 @@ static uint32_t rt_os_parse_mask(const char *v) {
 
 static const char *rt_os_tname(uint32_t t) {
     return t == RT_OS_T_HOST ? "host" : (t == RT_OS_T_P2P ? "p2p" : "none");
+}
+
+/* M6: Prefer NVLink P2P over host-SHM ONLY on Blackwell (cc >= 10) with native peer atomics,
+ * keeping H100/A100 defaults and the 64 KiB one-shot threshold (where NCCL wins > 64 KiB) intact. */
+static bool rt_os_prefer_p2p_query(RtState *st) {
+    int maj = 0;
+    if (!st->cu.cuDeviceGetAttribute ||
+        st->cu.cuDeviceGetAttribute(&maj, 75, st->cu.dev) != CUDA_SUCCESS || maj < 10) return false;
+    int n_dev = 0;
+    if (!st->cu.cuDeviceGetCount || st->cu.cuDeviceGetCount(&n_dev) != CUDA_SUCCESS || n_dev < 2) return false;
+    typedef CUresult (*FnP2pAttr)(int *, int, CUdevice, CUdevice);
+    FnP2pAttr fn_p2p = (FnP2pAttr)dlsym(st->cu.dl_handle, "cuDeviceGetP2PAttribute");
+    CUdevice d0 = 0, d1 = 0;
+    if (!fn_p2p || !st->cu.cuDeviceGet ||
+        st->cu.cuDeviceGet(&d0, 0) != CUDA_SUCCESS || st->cu.cuDeviceGet(&d1, 1) != CUDA_SUCCESS) return false;
+    int access = 0, atomic = 0;
+    /* CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED = 2, NATIVE_ATOMIC_SUPPORTED = 3 */
+    return fn_p2p(&access, 2, d0, d1) == CUDA_SUCCESS && access != 0 &&
+           fn_p2p(&atomic, 3, d0, d1) == CUDA_SUCCESS && atomic != 0;
+}
+
+/* Cached once per device so eager all-reduces do not re-query the driver on every call. */
+static bool rt_os_prefer_p2p(RtState *st) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock || !st->cu.dl_handle) return false;
+    if (g_osg.p2p_pref != 0 && g_osg.p2p_pref_dev == st->cu.dev) return g_osg.p2p_pref == 2;
+    bool r = rt_os_prefer_p2p_query(st);
+    g_osg.p2p_pref = r ? 2 : 1;
+    g_osg.p2p_pref_dev = st->cu.dev;
+    return r;
 }
 
 static void rt_os_resolve(RtState *st) {
@@ -635,8 +666,13 @@ static void rt_os_setup(RtState *st, RtDistGroup *pg, char *errcode, char *errbu
     uint32_t cand[2];
     int ncand = 0;
     uint32_t mask = pg->fx_os_tmask;
-    if (mask & RT_OS_T_HOST) cand[ncand++] = RT_OS_T_HOST;
-    if (mask & RT_OS_T_P2P) cand[ncand++] = RT_OS_T_P2P;
+    if (rt_os_prefer_p2p(st)) {
+        if (mask & RT_OS_T_P2P) cand[ncand++] = RT_OS_T_P2P;
+        if (mask & RT_OS_T_HOST) cand[ncand++] = RT_OS_T_HOST;
+    } else {
+        if (mask & RT_OS_T_HOST) cand[ncand++] = RT_OS_T_HOST;
+        if (mask & RT_OS_T_P2P) cand[ncand++] = RT_OS_T_P2P;
+    }
     const char *why = "transport";
     for (int ci = 0; ci < ncand; ++ci) {
         uint32_t t = cand[ci];
@@ -737,7 +773,7 @@ static bool rt_os_after_exchange(RtState *st, RtDistGroup *pg, int op_code, char
 /* Block count of a one-shot launch: a pure function of (bytes, transport), identical on every rank. */
 static unsigned rt_os_blocks(uint32_t transport, size_t bytes) {
     size_t nb = bytes / 4096u;
-    size_t cap = transport == RT_OS_T_P2P ? 8u : 16u;
+    size_t cap = transport == RT_OS_T_P2P ? (bytes >= 65536u ? 32u : 8u) : 16u;
     if (nb < 1) nb = 1;
     if (nb > cap) nb = cap;
     return (unsigned)nb;
