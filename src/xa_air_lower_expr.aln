@@ -565,9 +565,9 @@
   (cond
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
     ((and (fx= argc 8) (equal bn "u8-vec-byte-op")) 1)
-    ((or (and (fx= argc 8) (xa-str-in bn "u8-vec-blit-2d" "u8-vec-macc-u8" "u8-vec-resample-h" "u8-vec-resample-v16"))
-         (and (fx= argc 7) (xa-str-in bn "u8-vec-deinterleave" "u8-vec-interleave" "secret-slot-aead-seal-into" "secret-slot-aead-open-into"))
-         (and (fx= argc 6) (xa-str-in bn "u8-vec-lut256" "u8-vec-swizzle4"))
+    ((or (and (fx= argc 8) (or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-h") (equal bn "u8-vec-resample-v16")))
+         (and (fx= argc 7) (or (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave") (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into")))
+         (and (fx= argc 6) (or (equal bn "u8-vec-lut256") (equal bn "u8-vec-swizzle4")))
          (and (fx= argc 5) (equal bn "u8-vec-copy"))) 0)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
     ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
@@ -589,11 +589,11 @@
 ;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 (def xa-air-l-ro-upd-base (bn)
   (cond
-    ((xa-str-in bn "f32-vec-rng-select" "u8-vec-resample-h") "i32-vec")
-    ((xa-str-in bn "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-byte-op" "u8-vec-lut256"
-                "u8-vec-swizzle4" "u8-vec-deinterleave" "u8-vec-interleave"
-                "u8-vec-macc-u8" "u8-vec-resample-v16"
-                "secret-slot-aead-seal-into" "secret-slot-aead-open-into") "u8-vec")
+    ((or (equal bn "f32-vec-rng-select") (equal bn "u8-vec-resample-h")) "i32-vec")
+    ((or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-copy") (equal bn "u8-vec-byte-op") (equal bn "u8-vec-lut256")
+         (equal bn "u8-vec-swizzle4") (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave")
+         (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-v16")
+         (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into")) "u8-vec")
     ((or (equal bn "i64-vec-ntt")
        (equal bn "i64-vec-pqmul")
        (equal bn "i64-vec-ecc"))
