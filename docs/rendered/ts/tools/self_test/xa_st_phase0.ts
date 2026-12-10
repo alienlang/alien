@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 122 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 18 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1649,6 +1649,187 @@ function xatMsCheckAll(root: unknown, want: unknown, srcs: unknown): unknown {
   }
 }
 
+/** Extract the substring of `txt` for `(routine "<rname>" ...` up to the next `(routine "` or EOF. */
+// local
+function xatR2RoutineSlice(txt: unknown, rname: unknown): unknown {
+  const needle = ("(routine \"" + (rname + "\""));
+  const s = stringFind(txt, needle, 0n);
+  if ((s < 0n)) {
+    return "";
+  } else {
+    const e = stringFind(txt, "(routine \"", al_wrap((s + al_len(needle))));
+    if ((e < 0n)) {
+      return al_sub(txt, s, al_len(txt));
+    } else {
+      return al_sub(txt, s, e);
+    }
+  }
+}
+
+/** Parse a non-negative decimal integer starting at index `i` in `s`, returning `(val . next-i)` or `nil`. */
+// local
+function xatR2ParseNat(s: unknown, i: unknown, acc: unknown, any: unknown): unknown {
+  if ((i >= al_len(s))) {
+    if (al_truthy(any)) {
+      return cons(acc, i);
+    } else {
+      return null;
+    }
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xatR2ParseNat(s, al_wrap((i + 1n)), al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))), true);
+    } else if (al_truthy(any)) {
+      return cons(acc, i);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759. */
+// local
+function xatR2ScanRawTcOffs(rel: unknown, txt: unknown, pos: unknown): unknown {
+  const hit = stringFind(txt, "(+ tc ", pos);
+  if ((hit < 0n)) {
+    return null;
+  } else {
+    const p0 = al_wrap((hit + 6n));
+    const pr = xatR2ParseNat(txt, p0, 0n, null);
+    if (((!(pr === null)) && (head(pr) >= 73721n) && (head(pr) <= 73759n))) {
+      return (rel + ": raw (+ tc " + (al_str(head(pr)) + ") overlaps TC+73728..73759 (ext-bytes slots)"));
+    } else {
+      return xatR2ScanRawTcOffs(rel, txt, p0);
+    }
+  }
+}
+
+/** Check one file for stale pre-R2 bitmasks and (optionally) forbidden raw `(+ tc N)` overlaps. */
+// local
+/** @caps !fs-ro */
+function xatR2Kind64CheckFile(root: unknown, rel: unknown, chkTc: unknown): unknown {
+  const p = xatPathJoin(root, rel);
+  const txt = (al_truthy(xatStatExists(p)) ? readFile(p) : "");
+  if ((al_len(txt) === 0n)) {
+    return null;
+  } else if (al_truthy(xatContains(txt, "38305832"))) {
+    return (rel + ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)");
+  } else if (al_truthy(xatContains(txt, "577282104"))) {
+    return (rel + ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)");
+  } else if (al_truthy(xatContains(txt, "577282106"))) {
+    return (rel + ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)");
+  } else if (al_truthy(chkTc)) {
+    return xatR2ScanRawTcOffs(rel, txt, 0n);
+  } else {
+    return null;
+  }
+}
+
+/** Verify each `(rel rname token)` entry contains `token` inside that specific routine's body. */
+// local
+/** @caps !fs-ro */
+function xatR2CheckRoutines(root: unknown, specs: unknown): unknown {
+  if ((specs === null)) {
+    return null;
+  } else {
+    const sp = head(specs);
+    const rel = nth(0n, sp);
+    const rname = nth(1n, sp);
+    const tok = nth(2n, sp);
+    const p = xatPathJoin(root, rel);
+    const txt = (al_truthy(xatStatExists(p)) ? readFile(p) : "");
+    if ((al_len(txt) === 0n)) {
+      return xatR2CheckRoutines(root, tail(specs));
+    } else {
+      const body = xatR2RoutineSlice(txt, rname);
+      if ((al_len(body) === 0n)) {
+        return (rel + ": missing expected R2 scanner routine " + rname);
+      } else if ((!(al_truthy(xatContains(body, tok))))) {
+        return (rel + ": routine " + (rname + (" missing kind-64 marker " + tok)));
+      } else {
+        return xatR2CheckRoutines(root, tail(specs));
+      }
+    }
+  }
+}
+
+/** Scan the R2 kind-64 inventory files and return the first violation, or nil. */
+// local
+/** @caps !fs-ro */
+function xatR2Kind64Loop(root: unknown, files: unknown, chkTc: unknown): unknown {
+  if ((files === null)) {
+    return null;
+  } else {
+    const e = xatR2Kind64CheckFile(root, head(files), chkTc);
+    if ((e === null)) {
+      return xatR2Kind64Loop(root, tail(files), chkTc);
+    } else {
+      return e;
+    }
+  }
+}
+
+/** Verify TC+73728..73759 named slots exist in src/xa_air.aln and no other TC slot or raw (+ tc N) overlaps them. */
+// local
+/** @caps !fs-ro */
+function xatR2TcOverlapCheck(root: unknown): unknown {
+  const airP = xatPathJoin(root, "src/xa_air.aln");
+  const airS = (al_truthy(xatStatExists(airP)) ? readFile(airP) : "");
+  if ((al_len(airS) === 0n)) {
+    return null;
+  } else if ((!(al_truthy(xatContains(airS, "\"ext-bytes-owner-id\"")) &&
+    al_truthy(xatContains(airS, "(73728 nil)")) &&
+    al_truthy(xatContains(airS, "\"ext-bytes-tab-ptr\"")) &&
+    al_truthy(xatContains(airS, "(73736 nil)")) &&
+    al_truthy(xatContains(airS, "\"ext-bytes-tab-cap\"")) &&
+    al_truthy(xatContains(airS, "(73744 nil)")) &&
+    al_truthy(xatContains(airS, "\"ext-bytes-live-cnt\"")) &&
+    al_truthy(xatContains(airS, "(73752 nil)"))))) {
+    return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions";
+  } else {
+    return xatR2Kind64Loop(root, [
+      "src/xa_acr_runtime_core.aln",
+      "src/xa_acr_runtime.aln",
+      "src/xa_acr_par.aln",
+      "src/xa_air_rt_core.aln",
+      "src/xa_air_rt_w1_sys_gc.aln",
+      "src/xa_air_rt_w1_sys_gc_b.aln",
+      "src/xa_air_rt_w2_par.aln",
+      "src/xa_air_rt_w2_par_lock.aln",
+      "src/xa_air_rt_w2_par_pool.aln",
+      "src/xa_air_rt_w2_par_tcp.aln",
+      "src/xa_air_rt_w2_sb.aln",
+      "src/xa_air_rt_w2_sb_iso.aln",
+      "src/xa_air_rt_w1_data_hamt_a.aln",
+      "src/xa_air_rt_w1_data_poly.aln"
+    ], true);
+  }
+}
+
+/** Combined Phase 0 R2 lint returning nil on success or an error message. */
+/** @caps !fs-ro */
+export function xatPhase0R2Lint(root: unknown): unknown {
+  const rerr = xatR2CheckRoutines(root, [
+    ["src/xa_air_rt_core.aln", "rt_gc_scan_obj", "38306088"],
+    ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_2gen", "(== sub 64)"],
+    ["src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_evac_slots", "(== sub 64)"],
+    ["src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_remset_ptr_obj_p", "(== sub 64)"],
+    ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_minor", "(== sub 64)"],
+    ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_freeze_copy_nolock", "577282362"],
+    ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_fwd_obj", "38306088"],
+    ["src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_fields", "(== sub 64)"],
+    ["src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_reloc_range", "(== sub 64)"],
+    ["src/xa_air_rt_w2_sb_iso.aln", "rt_w2s_jev_rec", "(== sub 64)"],
+    ["src/xa_air_rt_w2_sb.aln", "rt_w2s_iso_enc_val", "(== sub 64)"],
+    ["src/xa_air_rt_w1_data_siv.aln", "rt_ext_bytes_prescan_no_host_chk", "(== sub 64)"]
+  ]);
+  if ((rerr === null)) {
+    return xatR2TcOverlapCheck(root);
+  } else {
+    return rerr;
+  }
+}
+
 /**
  * Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
  * xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
@@ -2275,6 +2456,24 @@ export function xatRunPhase0(cfg: unknown): unknown {
               ? null
               : xatPhase0SizeLint(root)
           );
+          const r2Err = (
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
+              al_truthy(t9cSc) ||
+              al_truthy(t11Sc) ||
+              al_truthy(slSc) ||
+              al_truthy(objErr) ||
+              al_truthy(embedErr) ||
+              al_truthy(rgErr) ||
+              al_truthy(mlErr) ||
+              al_truthy(t18Err) ||
+              al_truthy(sizeErr))
+              ? null
+              : xatPhase0R2Lint(root)
+          );
           const slMs = xatMsSince(tSl);
           const ip = (
             (al_truthy(dups) ||
@@ -2290,7 +2489,8 @@ export function xatRunPhase0(cfg: unknown): unknown {
               al_truthy(rgErr) ||
               al_truthy(mlErr) ||
               al_truthy(t18Err) ||
-              al_truthy(sizeErr))
+              al_truthy(sizeErr) ||
+              al_truthy(r2Err))
               ? null
               : xatPhase0InitPrefix(comp)
           );
@@ -2323,6 +2523,8 @@ export function xatRunPhase0(cfg: unknown): unknown {
             return ("Phase 0 Wave-T18 Stage-0 source guard: " + t18Err);
           } else if (al_truthy(sizeErr)) {
             return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + sizeErr);
+          } else if (al_truthy(r2Err)) {
+            return ("Phase 0 R2 kind-64 / TC-offset lint: " + r2Err);
           } else if (stringp(ip)) {
             return ("Phase 0 init-prefix budget (docs/internals.md): " + ip);
           } else if ((fcnt < 8n)) {

@@ -5785,6 +5785,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                   sexp(al_sym("=="), al_sym("sub"), int64_t{232}),
                   sexp(al_sym("=="), al_sym("sub"), int64_t{168}),
                   sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+                  sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
                   sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
                   sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
                   sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -5836,6 +5837,19 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       ),
       al_sym("->"),
       sexp(al_sym("val")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("!="),
+          sexp(
+            al_sym("call"),
+            "rt_ext_bytes_prescan_no_host_chk",
+            sexp(al_sym("val->i64"), al_sym("v"))
+          ),
+          int64_t{0}
+        ),
+        sexp(al_sym("ret"), sexp(nullptr))
+      ),
       sexp(
         al_sym("let*"),
         sexp(

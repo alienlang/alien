@@ -1615,6 +1615,10 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 			} else {
 				return xaAirLReturn([]any{alSym("ok"), alTail(alHead(lr))}, inTail, wantMv, kstk, alTail(lr))
 			}
+		} else if (alTruthy(xaAirLBuiltinSymP(bnm)) &&
+			alEqual(bnm, "ffi-ext-bytes-wrap") &&
+			alTruthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st)))) {
+			return xaAirLCont([]any{alSym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"}, kstk, st)
 		} else if alTruthy(xaAirLBuiltinSymP(bnm)) {
 			bi := xaAirLRtBuiltin(bnm)
 			cap0 := func() any { if (bi == nil) { return xaOpRequiredCap(bnm) }; return nth(3, bi) }()

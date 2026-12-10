@@ -5575,6 +5575,9 @@ xa_be_a64_peep_aligned8_lbl_p(Lbl) ->
                                         _ -> nil
                                     end;
                                     100 -> ((N =:= 16) andalso ((Lbl =:= "rt_dead_thr_head") orelse (Lbl =:= "rt_dead_thr_lock")));
+                                    101 -> (((N =:= 18) andalso (Lbl =:= "rt_ext_bytes_state")) orelse
+                                        ((N =:= 20) andalso (Lbl =:= "rt_ext_bytes_reg_ptr")) orelse
+                                        ((N =:= 24) andalso (Lbl =:= "rt_ext_bytes_default_reg")));
                                     102 -> (((N =:= 17) andalso (Lbl =:= "rt_ffi_state_root")) orelse
                                         ((N =:= 22) andalso (Lbl =:= "rt_ffi_handle_next_gen")));
                                     104 -> case N of

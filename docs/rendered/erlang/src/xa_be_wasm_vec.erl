@@ -1197,19 +1197,22 @@ xa_be_wasm_caps_alloc_hdr(OpH, M) ->
                                     true -> al_put(al_put(al_put(M, "uses-heap", true), "has-f64s", true), "has-f64", true);
                                     false -> case (Sub =:= 136) of
                                         true -> al_put(al_put(M, "uses-heap", true), "has-i64v", true);
-                                        false -> case (Sub =:= 152) of
-                                            true -> al_put(al_put(M, "uses-heap", true), "has-i64s", true);
-                                            false -> case (Sub =:= 168) of
-                                                true -> al_put(al_put(M, "uses-heap", true), "has-map", true);
-                                                false -> case (Sub =:= 184) of
-                                                    true -> al_put(al_put(M, "uses-heap", true), "has-i32v", true);
-                                                    false -> case (Sub =:= 200) of
-                                                        true -> al_put(al_put(M, "uses-heap", true), "has-slice", true);
-                                                        false -> case (Sub =:= 216) of
-                                                            true -> al_put(al_put(M, "uses-heap", true), "has-f64", true);
-                                                            false -> case (Sub =:= 248) of
-                                                                true -> al_put(al_put(M, "uses-heap", true), "has-u8v", true);
-                                                                false -> al_put(M, "uses-heap", true)
+                                        false -> case (Sub =:= 64) of
+                                            true -> al_put(al_put(M, "uses-heap", true), "has-ext-bytes", true);
+                                            false -> case (Sub =:= 152) of
+                                                true -> al_put(al_put(M, "uses-heap", true), "has-i64s", true);
+                                                false -> case (Sub =:= 168) of
+                                                    true -> al_put(al_put(M, "uses-heap", true), "has-map", true);
+                                                    false -> case (Sub =:= 184) of
+                                                        true -> al_put(al_put(M, "uses-heap", true), "has-i32v", true);
+                                                        false -> case (Sub =:= 200) of
+                                                            true -> al_put(al_put(M, "uses-heap", true), "has-slice", true);
+                                                            false -> case (Sub =:= 216) of
+                                                                true -> al_put(al_put(M, "uses-heap", true), "has-f64", true);
+                                                                false -> case (Sub =:= 248) of
+                                                                    true -> al_put(al_put(M, "uses-heap", true), "has-u8v", true);
+                                                                    false -> al_put(M, "uses-heap", true)
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -1299,12 +1302,16 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 true -> al_put(M9, "has-slice", true);
                 false -> M9
             end,
+            M10b = case al_truthy(xa_be_wasm_str_has_p(Nm, "ext_bytes")) of
+                true -> al_put(M10, "has-ext-bytes", true);
+                false -> M10
+            end,
             M11 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "_map")) orelse
                 (Nm =:= "rt_b_make_map") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec"))) of
-                true -> al_put(M10, "has-map", true);
-                false -> M10
+                true -> al_put(M10b, "has-map", true);
+                false -> M10b
             end,
             M12 = case (al_truthy(xa_be_wasm_str_has_p(Nm, "_vec")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "vecx")) orelse
@@ -1342,6 +1349,8 @@ xa_be_wasm_caps_rt_name(Nm, M) ->
                 (Nm =:= "rt_b_sys_time_ns") orelse
                 (Nm =:= "rt_b_bytes_u64_at") orelse
                 (Nm =:= "rt_b_bytes_i64_at") orelse
+                (Nm =:= "rt_ext_bytes_u64_at") orelse
+                (Nm =:= "rt_ext_bytes_i64_at") orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "parse_lisp")) orelse
                 al_truthy(xa_be_wasm_str_has_p(Nm, "wire_dec")) orelse
                 (Nm =:= "rt_ffi_i64_to_val") orelse

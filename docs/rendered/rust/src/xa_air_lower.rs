@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2922,6 +2922,8 @@ pub fn xa_air_l_pred_kind(hn: Val) -> Val {
         "slice"
     } else if (hn == "strbufp") {
         "strbuf"
+    } else if (hn == "ext-bytes-p") {
+        "ext-bytes"
     } else if (hn == "functionp") {
         "closure"
     } else if (hn == "i64-vecp") {
@@ -3060,6 +3062,42 @@ pub fn xa_air_l_w13_fp_builtin(hn: Val) -> Val {
         vec![1, 1, "rt_b_f16_bits_to_f32", None]
     } else if (hn == "f32->f16-bits") {
         vec![1, 1, "rt_b_f32_to_f16_bits", None]
+    } else {
+        None
+    }
+}
+
+/// Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+// local
+fn xa_air_l_rt_builtin_eb(hn: Val) -> Val {
+    if (hn == "ffi-ext-bytes-wrap") {
+        vec![1, 1, "rt_ffi_ext_bytes_wrap", "ffi"]
+    } else if (hn == "ext-bytes-from-str") {
+        vec![1, 1, "rt_ext_bytes_from_str", None]
+    } else if (hn == "ext-bytes-len") {
+        vec![1, 1, "rt_ext_bytes_len", None]
+    } else if (hn == "ext-bytes-u8-at") {
+        vec![2, 2, "rt_ext_bytes_u8_at", None]
+    } else if (hn == "ext-bytes-u16-at") {
+        vec![2, 2, "rt_ext_bytes_u16_at", None]
+    } else if (hn == "ext-bytes-u32-at") {
+        vec![2, 2, "rt_ext_bytes_u32_at", None]
+    } else if (hn == "ext-bytes-i64-at") {
+        vec![2, 2, "rt_ext_bytes_i64_at", None]
+    } else if (hn == "ext-bytes-u64-at") {
+        vec![2, 2, "rt_ext_bytes_u64_at", None]
+    } else if (hn == "ext-bytes-slice") {
+        vec![3, 3, "rt_ext_bytes_slice", None]
+    } else if (hn == "ext-bytes-to-str") {
+        vec![3, 3, "rt_ext_bytes_to_str", None]
+    } else if (hn == "ext-bytes-crc32c") {
+        vec![4, 4, "rt_ext_bytes_crc32c", None]
+    } else if (hn == "ext-bytes-eq") {
+        vec![2, 2, "rt_ext_bytes_eq", None]
+    } else if (hn == "ext-bytes-eq-str-at") {
+        vec![3, 3, "rt_ext_bytes_eq_str_at", None]
+    } else if (hn == "ext-bytes-cmp-str-range") {
+        vec![4, 4, "rt_ext_bytes_cmp_str_range", None]
     } else {
         None
     }
@@ -3354,7 +3392,7 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
     } else if (hn == "__xa_str_range_eq") {
         vec![4, 4, "rt_str_range_eq", None]
     } else {
-        xa_air_l_w13_fp_builtin(hn)
+        al_or(xa_air_l_rt_builtin_eb(hn), || xa_air_l_w13_fp_builtin(hn))
     }
 }
 

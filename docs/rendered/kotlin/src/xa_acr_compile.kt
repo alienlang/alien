@@ -3842,7 +3842,10 @@ fun xaAcrCompileX64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val exps = if (pairp(ffi)) ffi.second else null
                 val cbs = xaFfiCollectCallbacks(cmod0b)
                 val hasFfi = (exps != null || exts != null || cbs != null)
-                val extraRoots = xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                val extraRoots = xaAppendFast(
+                    if (libP != null) xaFfiEbRtRoots() else null,
+                    xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+                )
                 val rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null)
                 val rtMod = rtPr.first
                 val rtLblMap = xaAcrLibRtLbls(libP, mergedLbls, rtPr.second)
@@ -3920,7 +3923,7 @@ fun xaAcrCompileX64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val ncode = xaNormInsts(codeAll)
                 val ndata = xaNormInsts(xaAppendFast(rtSplit.first, xaAppendFast(acrData, udata)))
                 val watch = xaObjStrSetLoop(
-                    if (libP != null) xaFfiLifecycleNames(pfx) else listOf("main"),
+                    if (libP != null) xaFfiLifecycleNamesForTgt(pfx, td1) else listOf("main"),
                     xaObjStrSetLoop(xaObjExportCSyms(exps, null), emptyMap())
                 )
                 val _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, emptyMap()))
@@ -3935,7 +3938,7 @@ fun xaAcrCompileX64ObjTdFpc(forms: Any?, td: Any?, o2P: Any?, preemptP: Any?, li
                 val acrExts = xaAirRtPalExtNamesLoop(optRforms0, null)
                 val _xchk = xaObjCheckExts(extSyms, xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)))
                 val expCsyms = xaObjExportCSyms(exps, null)
-                val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) else Pair("main", expCsyms)
+                val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) else Pair("main", expCsyms)
                 return Pair(xaObjElfEmit(
                     xaEmitX64ObjBundleOpts(
                         ncode,

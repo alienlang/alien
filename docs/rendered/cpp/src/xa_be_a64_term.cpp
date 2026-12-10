@@ -1080,6 +1080,8 @@ inline std::string al_string_downcase(std::string s) {
       return int64_t{20};
     } else if (al_equal(k, "raw-i64-struct")) {
       return int64_t{21};
+    } else if (al_equal(k, "ext-bytes")) {
+      return int64_t{22};
     } else {
       return nullptr;
     }

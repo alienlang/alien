@@ -352,7 +352,7 @@ private func xaAirRtW1sRtW1sGcScanMinorLoopGenericScan() -> Any? {
                 "progn",
                 [
                     "if",
-                    ["==", ["and", ["shr", 577282104, ["shr", "sub", 3]], 1], 0],
+                    ["==", ["and", ["shr", 577282360, ["shr", "sub", 3]], 1], 0],
                     ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]]
                 ],
                 [
@@ -2653,6 +2653,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart01() -> Any? {
                             "or",
                             ["==", "sub", 24],
                             ["==", "sub", 40],
+                            ["==", "sub", 64],
                             ["==", "sub", 120],
                             ["==", "sub", 152],
                             ["==", "sub", 176],
@@ -3333,6 +3334,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart04() -> Any? {
                             "or",
                             ["==", "sub", 24],
                             ["==", "sub", 40],
+                            ["==", "sub", 64],
                             ["==", "sub", 120],
                             ["==", "sub", 152],
                             ["==", "sub", 176],
@@ -4836,7 +4838,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart11() -> Any? {
                             ],
                             [
                                 "if",
-                                ["!=", ["and", ["shr", 577282106, ["shr", "sub", 3]], 1], 0],
+                                ["!=", ["and", ["shr", 577282362, ["shr", "sub", 3]], 1], 0],
                                 ["ret", ["or", "dst", "tg"], "dst"]
                             ],
                             ["ret", ["or", "dst", "tg"], 0]
@@ -4945,7 +4947,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart12() -> Any? {
                                                 ["progn", ["set!", "sb", ["+", "cur", 16]], ["set!", "se", ["+", "cur", 24]]],
                                                 [
                                                     "if",
-                                                    ["!=", ["and", ["shr", 38305832, ["shr", "sub", 3]], 1], 0],
+                                                    ["!=", ["and", ["shr", 38306088, ["shr", "sub", 3]], 1], 0],
                                                     ["progn", ["set!", "sb", ["+", "cur", 8]], ["set!", "se", ["+", "cur", 16]]]
                                                 ]
                                             ]
@@ -5058,6 +5060,11 @@ private func xaAirRtW1sGcArenaRoutinesBPart13() -> Any? {
                 "let",
                 [["tg", "i64", ["and", "v", 7]]],
                 ["if", ["or", ["==", "tg", 0], ["==", "v", 7]], ["ret", "v"]],
+                [
+                    "impl",
+                    ["wasm32", ["progn"]],
+                    ["portable", ["call-void", "rt_ext_bytes_prescan_no_host", "v"]]
+                ],
                 [
                     "let*",
                     [
@@ -5385,7 +5392,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart14() -> Any? {
                     ["call-void", "rt_w1s_fwd_range", ["+", "p", 8], ["+", "p", 24]],
                     [
                         "if",
-                        ["!=", ["and", ["shr", 38305832, ["shr", "sub", 3]], 1], 0],
+                        ["!=", ["and", ["shr", 38306088, ["shr", "sub", 3]], 1], 0],
                         ["call-void", "rt_w1s_fwd_range", ["+", "p", 8], ["+", "p", 16]],
                         [
                             "if",

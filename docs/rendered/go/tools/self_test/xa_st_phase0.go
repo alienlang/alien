@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 18 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -1883,6 +1883,194 @@ func xatMsCheckAll(root any, want any, srcs any) any {
 	}
 }
 
+// Extract the substring of `txt` for `(routine "<rname>" ...` up to the next `(routine "` or EOF.
+// local
+func xatR2RoutineSlice(txt any, rname any) any {
+	needle := alCat("(routine \"", alCat(rname, "\""))
+	s := stringFind(txt, needle, 0)
+	if (s < 0) {
+		return ""
+	} else {
+		e := stringFind(txt, "(routine \"", alWrap((s + alLen(needle))))
+		if (e < 0) {
+			return alSub(txt, s, alLen(txt))
+		} else {
+			return alSub(txt, s, e)
+		}
+	}
+}
+
+// Parse a non-negative decimal integer starting at index `i` in `s`, returning `(val . next-i)` or `nil`.
+// local
+func xatR2ParseNat(s any, i any, acc any, any_2 any) any {
+	if (i >= alLen(s)) {
+		if alTruthy(any_2) {
+			return alCons(acc, i)
+		} else {
+			return nil
+		}
+	} else {
+		c := alAt(s, i)
+		if ((c >= 48) && (c <= 57)) {
+			return xatR2ParseNat(s, alWrap((i + 1)), alWrap((alWrap((acc * 10)) + alWrap((c - 48)))), true)
+		} else if alTruthy(any_2) {
+			return alCons(acc, i)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759.
+// local
+func xatR2ScanRawTcOffs(rel any, txt any, pos any) any {
+	hit := stringFind(txt, "(+ tc ", pos)
+	if (hit < 0) {
+		return nil
+	} else {
+		p0 := alWrap((hit + 6))
+		pr := xatR2ParseNat(txt, p0, 0, nil)
+		if ((!(pr == nil)) && (alHead(pr) >= 73721) && (alHead(pr) <= 73759)) {
+			return alCat(rel, ": raw (+ tc ", alCat(alStr(alHead(pr)), ") overlaps TC+73728..73759 (ext-bytes slots)"))
+		} else {
+			return xatR2ScanRawTcOffs(rel, txt, p0)
+		}
+	}
+}
+
+// Check one file for stale pre-R2 bitmasks and (optionally) forbidden raw `(+ tc N)` overlaps.
+// local
+// !caps: !fs-ro
+func xatR2Kind64CheckFile(root any, rel any, chkTc any) any {
+	p := xatPathJoin(root, rel)
+	txt := func() any { if alTruthy(xatStatExists(p)) { return readFile(p) }; return "" }()
+	if (alLen(txt) == 0) {
+		return nil
+	} else if alTruthy(xatContains(txt, "38305832")) {
+		return alCat(rel, ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)")
+	} else if alTruthy(xatContains(txt, "577282104")) {
+		return alCat(rel, ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)")
+	} else if alTruthy(xatContains(txt, "577282106")) {
+		return alCat(rel, ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)")
+	} else if alTruthy(chkTc) {
+		return xatR2ScanRawTcOffs(rel, txt, 0)
+	} else {
+		return nil
+	}
+}
+
+// Verify each `(rel rname token)` entry contains `token` inside that specific routine's body.
+// local
+// !caps: !fs-ro
+func xatR2CheckRoutines(root any, specs any) any {
+	if (specs == nil) {
+		return nil
+	} else {
+		sp := alHead(specs)
+		rel := nth(0, sp)
+		rname := nth(1, sp)
+		tok := nth(2, sp)
+		p := xatPathJoin(root, rel)
+		txt := func() any { if alTruthy(xatStatExists(p)) { return readFile(p) }; return "" }()
+		if (alLen(txt) == 0) {
+			return xatR2CheckRoutines(root, alTail(specs))
+		} else {
+			body := xatR2RoutineSlice(txt, rname)
+			if (alLen(body) == 0) {
+				return alCat(rel, ": missing expected R2 scanner routine ", rname)
+			} else if (!(alTruthy(xatContains(body, tok)))) {
+				return alCat(rel, ": routine ", alCat(rname, alCat(" missing kind-64 marker ", tok)))
+			} else {
+				return xatR2CheckRoutines(root, alTail(specs))
+			}
+		}
+	}
+}
+
+// Scan the R2 kind-64 inventory files and return the first violation, or nil.
+// local
+// !caps: !fs-ro
+func xatR2Kind64Loop(root any, files any, chkTc any) any {
+	if (files == nil) {
+		return nil
+	} else {
+		e := xatR2Kind64CheckFile(root, alHead(files), chkTc)
+		if (e == nil) {
+			return xatR2Kind64Loop(root, alTail(files), chkTc)
+		} else {
+			return e
+		}
+	}
+}
+
+// Verify TC+73728..73759 named slots exist in src/xa_air.aln and no other TC slot or raw (+ tc N) overlaps them.
+// local
+// !caps: !fs-ro
+func xatR2TcOverlapCheck(root any) any {
+	airP := xatPathJoin(root, "src/xa_air.aln")
+	airS := func() any { if alTruthy(xatStatExists(airP)) { return readFile(airP) }; return "" }()
+	if (alLen(airS) == 0) {
+		return nil
+	} else if (!(alTruthy(xatContains(airS, "\"ext-bytes-owner-id\"")) &&
+		alTruthy(xatContains(airS, "(73728 nil)")) &&
+		alTruthy(xatContains(airS, "\"ext-bytes-tab-ptr\"")) &&
+		alTruthy(xatContains(airS, "(73736 nil)")) &&
+		alTruthy(xatContains(airS, "\"ext-bytes-tab-cap\"")) &&
+		alTruthy(xatContains(airS, "(73744 nil)")) &&
+		alTruthy(xatContains(airS, "\"ext-bytes-live-cnt\"")) &&
+		alTruthy(xatContains(airS, "(73752 nil)")))) {
+		return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
+	} else {
+		return xatR2Kind64Loop(
+			root,
+			[]any{
+				"src/xa_acr_runtime_core.aln",
+				"src/xa_acr_runtime.aln",
+				"src/xa_acr_par.aln",
+				"src/xa_air_rt_core.aln",
+				"src/xa_air_rt_w1_sys_gc.aln",
+				"src/xa_air_rt_w1_sys_gc_b.aln",
+				"src/xa_air_rt_w2_par.aln",
+				"src/xa_air_rt_w2_par_lock.aln",
+				"src/xa_air_rt_w2_par_pool.aln",
+				"src/xa_air_rt_w2_par_tcp.aln",
+				"src/xa_air_rt_w2_sb.aln",
+				"src/xa_air_rt_w2_sb_iso.aln",
+				"src/xa_air_rt_w1_data_hamt_a.aln",
+				"src/xa_air_rt_w1_data_poly.aln",
+			},
+			true,
+		)
+	}
+}
+
+// Combined Phase 0 R2 lint returning nil on success or an error message.
+// !caps: !fs-ro
+func xatPhase0R2Lint(root any) any {
+	rerr := xatR2CheckRoutines(
+		root,
+		[]any{
+			[]any{"src/xa_air_rt_core.aln", "rt_gc_scan_obj", "38306088"},
+			[]any{"src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_2gen", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_evac_slots", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_remset_ptr_obj_p", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_minor", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_freeze_copy_nolock", "577282362"},
+			[]any{"src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_fwd_obj", "38306088"},
+			[]any{"src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_fields", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_reloc_range", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w2_sb_iso.aln", "rt_w2s_jev_rec", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w2_sb.aln", "rt_w2s_iso_enc_val", "(== sub 64)"},
+			[]any{"src/xa_air_rt_w1_data_siv.aln", "rt_ext_bytes_prescan_no_host_chk", "(== sub 64)"},
+		},
+	)
+	if (rerr == nil) {
+		return xatR2TcOverlapCheck(root)
+	} else {
+		return rerr
+	}
+}
+
 // Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
 // xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
 // !caps: !fs-ro
@@ -2687,6 +2875,26 @@ func xatRunPhase0(cfg any) any {
 							return xatPhase0SizeLint(root)
 						}
 					}()
+					r2Err := func() any {
+						if (alTruthy(dups) ||
+							alTruthy(w12Sc) ||
+							alTruthy(t7Sc) ||
+							alTruthy(t9aSc) ||
+							alTruthy(t9bSc) ||
+							alTruthy(t9cSc) ||
+							alTruthy(t11Sc) ||
+							alTruthy(slSc) ||
+							alTruthy(objErr) ||
+							alTruthy(embedErr) ||
+							alTruthy(rgErr) ||
+							alTruthy(mlErr) ||
+							alTruthy(t18Err) ||
+							alTruthy(sizeErr)) {
+							return nil
+						} else {
+							return xatPhase0R2Lint(root)
+						}
+					}()
 					slMs := xatMsSince(tSl)
 					ip := func() any {
 						if (alTruthy(dups) ||
@@ -2702,7 +2910,8 @@ func xatRunPhase0(cfg any) any {
 							alTruthy(rgErr) ||
 							alTruthy(mlErr) ||
 							alTruthy(t18Err) ||
-							alTruthy(sizeErr)) {
+							alTruthy(sizeErr) ||
+							alTruthy(r2Err)) {
 							return nil
 						} else {
 							return xatPhase0InitPrefix(comp)
@@ -2737,6 +2946,8 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 Wave-T18 Stage-0 source guard: ", t18Err)
 					} else if alTruthy(sizeErr) {
 						return alCat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", sizeErr)
+					} else if alTruthy(r2Err) {
+						return alCat("Phase 0 R2 kind-64 / TC-offset lint: ", r2Err)
 					} else if stringp(ip) {
 						return alCat("Phase 0 init-prefix budget (docs/internals.md): ", ip)
 					} else if (fcnt < 8) {

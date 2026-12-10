@@ -325,6 +325,7 @@ pub fn xa_gtyp_tp_scalar_ref_p(rk: Val) -> Val {
                 "sym",
                 "slice",
                 "strbuf",
+                "ext-bytes",
                 "i64-vec",
                 "f64-vec",
                 "f32-vec",
@@ -438,6 +439,7 @@ pub fn xa_gtyp_struct_tp_safe_loop(stk: Val, st0: Val, subst: Val, seen: Val, n:
                 "sym",
                 "slice",
                 "strbuf",
+                "ext-bytes",
                 "nil",
                 "i64-vec",
                 "f64-vec",
@@ -534,6 +536,8 @@ pub fn xa_gtyp_tp_pred_kind(bn: Val) -> Val {
         "slice"
     } else if (bn == "strbufp") {
         "strbuf"
+    } else if (bn == "ext-bytes-p") {
+        "ext-bytes"
     } else if (bn == "i64-vecp") {
         "i64-vec"
     } else if (bn == "f64-vecp") {

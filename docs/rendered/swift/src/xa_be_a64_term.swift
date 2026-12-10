@@ -453,6 +453,8 @@ func xaBeA64RetguardCode(_ attrs: Any?) -> Any? {
             return 20
         } else if k == "raw-i64-struct" {
             return 21
+        } else if k == "ext-bytes" {
+            return 22
         } else {
             return nil
         }

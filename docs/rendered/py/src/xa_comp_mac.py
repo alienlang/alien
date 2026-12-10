@@ -867,6 +867,34 @@ def xa_builtin_info_e(name):
         return [2, "rt_b_elt", "rt_clo_elt"]
     elif al_equal(name, "error"):
         return [-1, "rt_b_error", "rt_clo_error"]
+    elif al_equal(name, "ext-bytes-p"):
+        return [1, "rt_ext_bytes_p", "rt_clo_ext_bytes_p"]
+    elif al_equal(name, "ext-bytes-from-str"):
+        return [1, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str"]
+    elif al_equal(name, "ext-bytes-len"):
+        return [1, "rt_ext_bytes_len", "rt_clo_ext_bytes_len"]
+    elif al_equal(name, "ext-bytes-u8-at"):
+        return [2, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at"]
+    elif al_equal(name, "ext-bytes-u16-at"):
+        return [2, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at"]
+    elif al_equal(name, "ext-bytes-u32-at"):
+        return [2, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at"]
+    elif al_equal(name, "ext-bytes-i64-at"):
+        return [2, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at"]
+    elif al_equal(name, "ext-bytes-u64-at"):
+        return [2, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at"]
+    elif al_equal(name, "ext-bytes-slice"):
+        return [3, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice"]
+    elif al_equal(name, "ext-bytes-to-str"):
+        return [3, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str"]
+    elif al_equal(name, "ext-bytes-crc32c"):
+        return [4, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c"]
+    elif al_equal(name, "ext-bytes-eq"):
+        return [2, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq"]
+    elif al_equal(name, "ext-bytes-eq-str-at"):
+        return [3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"]
+    elif al_equal(name, "ext-bytes-cmp-str-range"):
+        return [4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"]
     else:
         return None
 
@@ -1087,6 +1115,8 @@ def xa_builtin_info_ffi(name):
         return [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
     elif al_equal(name, "ffi-handle-valid-p"):
         return [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
+    elif al_equal(name, "ffi-ext-bytes-wrap"):
+        return [1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"]
     elif al_equal(name, "ffi-secret-alloc"):
         return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     elif al_equal(name, "ffi-zeroize!"):
@@ -1995,7 +2025,7 @@ def xa_numeric_type_name_p(s):
 
 # Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 def xa_builtin_type_name_p(s):
-    return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record", "dyn")
+    return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "ext-bytes", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record", "dyn")
 
 # True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
 # user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
@@ -3130,6 +3160,8 @@ def xa_norm_sym_type(s):
         return "slice"
     elif al_equal(s, "strbuf"):
         return "strbuf"
+    elif al_equal(s, "ext-bytes"):
+        return "ext-bytes"
     elif (al_equal(s, "f64-vec") or
         al_equal(s, "i64-vec") or
         al_equal(s, "f32-vec") or
@@ -3409,13 +3441,13 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz")):
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "ext-bytes-len", "i64-popcnt", "i64-ctz", "i64-clz")):
             return 1
         else:
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put", "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at"))):
             return 1
         else:
             return 0
@@ -3425,7 +3457,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 4):
-        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec")):
+        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec", "ext-bytes-crc32c", "ext-bytes-cmp-str-range")):
             return 1
         else:
             return 0
@@ -3439,17 +3471,18 @@ def xa_typ_builtin_ret_fix(hname, argc):
 
 # Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 def xa_typ_builtin_ret_bool(hname, argc):
-    if (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq"))):
+    if (al_equal(argc, 3) and
+        al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"))):
         return "bool"
     elif (al_equal(argc, 5) and al_equal(hname, "ffi-memeq")):
         return "bool"
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
+        if al_truthy(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close")):
             return "bool"
         else:
             return 0
     elif al_equal(argc, 2):
-        if al_truthy(xa_str_in(hname, "eq", "equal", "map-has", "has", "slice-eq", "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=", "=")):
+        if al_truthy(xa_str_in(hname, "eq", "equal", "map-has", "has", "slice-eq", "ext-bytes-eq", "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=", "=")):
             return "bool"
         else:
             return 0
@@ -3473,7 +3506,7 @@ def xa_typ_builtin_ret_str(hname, argc):
         else:
             return 0
     elif al_equal(argc, 3):
-        if al_truthy(xa_str_in(hname, "substring", "sub", "bytes-from-tvec")):
+        if al_truthy(xa_str_in(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str")):
             return "str"
         else:
             return 0
@@ -3493,8 +3526,12 @@ def xa_typ_builtin_ret(hname, argc):
             sr = xa_typ_builtin_ret_str(hname, argc)
             if (not al_equal(sr, 0)):
                 return sr
-            elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-u64-be")):
+            elif (al_equal(argc, 2) and
+                al_truthy(xa_str_in(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at"))):
                 return "int"
+            elif ((al_equal(argc, 1) and al_truthy(xa_str_in(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap"))) or
+                (al_equal(argc, 3) and al_equal(hname, "ext-bytes-slice"))):
+                return "ext-bytes"
             elif ((al_equal(argc, 1) and al_truthy(xa_str_in(hname, "strbuf-new", "strbuf-clear!"))) or
                 al_truthy(xa_strbuf_update_p(hname, argc))):
                 return "strbuf"

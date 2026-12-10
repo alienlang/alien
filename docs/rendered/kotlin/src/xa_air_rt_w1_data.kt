@@ -698,6 +698,8 @@ fun xaAirRtW1dData(): Any? {
         listOf("data", "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"),
         listOf("data", "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"),
         listOf("data", "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"),
+        listOf("data", "rt_d_fmt_eb_pfx", "string", "#<ext-bytes len="),
+        listOf("data", "rt_d_msg_eb_nothash", "string", "ext-bytes: not-hashable\n"),
         listOf("data", "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "),
         listOf("data", "rt_d_fmt_gt", "string", ">"),
         listOf("data", "rt_d_fmt_squote", "string", "'"),

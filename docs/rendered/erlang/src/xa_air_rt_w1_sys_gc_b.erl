@@ -323,7 +323,7 @@ xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_generic_scan() ->
                 progn,
                 [
                     'if',
-                    ['==', ['and', [shr, 577282104, [shr, sub, 3]], 1], 0],
+                    ['==', ['and', [shr, 577282360, [shr, sub, 3]], 1], 0],
                     [progn, ['set!', scan, ['+', scan, totb]], [continue]]
                 ],
                 [
@@ -1922,6 +1922,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_01() ->
                         'or',
                         ['==', sub, 24],
                         ['==', sub, 40],
+                        ['==', sub, 64],
                         ['==', sub, 120],
                         ['==', sub, 152],
                         ['==', sub, 176],
@@ -2568,6 +2569,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_04() ->
                             'or',
                             ['==', sub, 24],
                             ['==', sub, 40],
+                            ['==', sub, 64],
                             ['==', sub, 120],
                             ['==', sub, 152],
                             ['==', sub, 176],
@@ -3845,7 +3847,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_11() ->
                                 ],
                                 [store, i64, op, 0, ['or', dst, 1]]
                             ],
-                            ['if', ['!=', ['and', [shr, 577282106, [shr, sub, 3]], 1], 0], [ret, ['or', dst, tg], dst]],
+                            ['if', ['!=', ['and', [shr, 577282362, [shr, sub, 3]], 1], 0], [ret, ['or', dst, tg], dst]],
                             [ret, ['or', dst, tg], 0]
                         ]
                     ]
@@ -3952,7 +3954,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_12() ->
                                                 [progn, ['set!', sb, ['+', cur, 16]], ['set!', se, ['+', cur, 24]]],
                                                 [
                                                     'if',
-                                                    ['!=', ['and', [shr, 38305832, [shr, sub, 3]], 1], 0],
+                                                    ['!=', ['and', [shr, 38306088, [shr, sub, 3]], 1], 0],
                                                     [progn, ['set!', sb, ['+', cur, 8]], ['set!', se, ['+', cur, 16]]]
                                                 ]
                                             ]
@@ -4061,6 +4063,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_13() ->
                 'let',
                 [[tg, i64, ['and', v, 7]]],
                 ['if', ['or', ['==', tg, 0], ['==', v, 7]], [ret, v]],
+                [impl, [wasm32, [progn]], [portable, ['call-void', "rt_ext_bytes_prescan_no_host", v]]],
                 [
                     'let*',
                     [
@@ -4353,7 +4356,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_14() ->
                     ['call-void', "rt_w1s_fwd_range", ['+', p, 8], ['+', p, 24]],
                     [
                         'if',
-                        ['!=', ['and', [shr, 38305832, [shr, sub, 3]], 1], 0],
+                        ['!=', ['and', [shr, 38306088, [shr, sub, 3]], 1], 0],
                         ['call-void', "rt_w1s_fwd_range", ['+', p, 8], ['+', p, 16]],
                         [
                             'if',

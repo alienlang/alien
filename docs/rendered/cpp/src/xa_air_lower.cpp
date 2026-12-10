@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 238 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3870,6 +3870,8 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return "slice";
   } else if (al_equal(hn, "strbufp")) {
     return "strbuf";
+  } else if (al_equal(hn, "ext-bytes-p")) {
+    return "ext-bytes";
   } else if (al_equal(hn, "functionp")) {
     return "closure";
   } else if (al_equal(hn, "i64-vecp")) {
@@ -4008,6 +4010,42 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{1}, int64_t{1}, "rt_b_f16_bits_to_f32", nullptr);
   } else if (al_equal(hn, "f32->f16-bits")) {
     return al_list(int64_t{1}, int64_t{1}, "rt_b_f32_to_f16_bits", nullptr);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+// local
+[[nodiscard]] AlVal xa_air_l_rt_builtin_eb(auto hn) {
+  if (al_equal(hn, "ffi-ext-bytes-wrap")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_ext_bytes_wrap", "ffi");
+  } else if (al_equal(hn, "ext-bytes-from-str")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ext_bytes_from_str", nullptr);
+  } else if (al_equal(hn, "ext-bytes-len")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ext_bytes_len", nullptr);
+  } else if (al_equal(hn, "ext-bytes-u8-at")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ext_bytes_u8_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-u16-at")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ext_bytes_u16_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-u32-at")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ext_bytes_u32_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-i64-at")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ext_bytes_i64_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-u64-at")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ext_bytes_u64_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-slice")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ext_bytes_slice", nullptr);
+  } else if (al_equal(hn, "ext-bytes-to-str")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ext_bytes_to_str", nullptr);
+  } else if (al_equal(hn, "ext-bytes-crc32c")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_ext_bytes_crc32c", nullptr);
+  } else if (al_equal(hn, "ext-bytes-eq")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ext_bytes_eq", nullptr);
+  } else if (al_equal(hn, "ext-bytes-eq-str-at")) {
+    return al_list(int64_t{3}, int64_t{3}, "rt_ext_bytes_eq_str_at", nullptr);
+  } else if (al_equal(hn, "ext-bytes-cmp-str-range")) {
+    return al_list(int64_t{4}, int64_t{4}, "rt_ext_bytes_cmp_str_range", nullptr);
   } else {
     return nullptr;
   }
@@ -4302,7 +4340,7 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   } else if (al_equal(hn, "__xa_str_range_eq")) {
     return al_list(int64_t{4}, int64_t{4}, "rt_str_range_eq", nullptr);
   } else {
-    return xa_air_l_w13_fp_builtin(hn);
+    return al_or(xa_air_l_rt_builtin_eb(hn), [&]() -> AlVal { return xa_air_l_w13_fp_builtin(hn); });
   }
 }
 

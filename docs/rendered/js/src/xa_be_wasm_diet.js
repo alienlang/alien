@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 110 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 118 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3027,6 +3027,20 @@ function xaBeWasmDietFmtInnerRoutine(caps, rtSet) {
       ]
       : noop
   );
+  const ebArm = (
+    al_truthy((caps.get("has-ext-bytes") ?? null))
+      ? [
+        sym("if"),
+        [sym("=="), sym("sub"), 64n],
+        [
+          sym("tailcall"),
+          "rt_w1d_fmt_tag_len",
+          [sym("data"), "rt_d_fmt_eb_pfx"],
+          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("op_i")], 24n]
+        ]
+      ]
+      : noop
+  );
   const vecArm = (
     al_truthy((caps.get("has-vec") ?? null))
       ? [
@@ -3224,6 +3238,7 @@ function xaBeWasmDietFmtInnerRoutine(caps, rtSet) {
           i32vArm,
           u8vArm,
           [sym("if"), [sym("=="), sym("sub"), 176n], [sym("ret"), [sym("data"), "rt_d_fmt_fut"]]],
+          ebArm,
           pidArm,
           vecArm,
           rawsArm
@@ -6207,14 +6222,159 @@ function xaBeWasmRtIterRoots(roots, caps, vis) {
   }
 }
 
+/** True when S-expr `x` is a kind-64 / code-22 test `(== sub 64)`, `(== kind 64)`, or `(== code 22)`. */
+// local
+function xaBeWasmEbTestP(x) {
+  return (
+    pairp(x) &&
+    (
+      al_eq(head(x), sym("==")) &&
+      (
+        pairp(tail(x)) &&
+        (
+          pairp(tail(tail(x))) &&
+          (
+            al_bool((tail(tail(tail(x))) === null)) &&
+            (
+              ((al_eq(nth(1n, x), sym("sub")) || al_eq(nth(1n, x), sym("kind"))) && al_equal(nth(2n, x), 64n)) ||
+              (al_eq(nth(1n, x), sym("code")) && al_equal(nth(2n, x), 22n))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Strip kind-64 / code-22 arms and revert GC bitmasks in one Alien-S expression when `has-ext-bytes` is false.
+ * Uses explicit continuation stack so Stage-0 compliance holds (zero non-tail direct self-recursion).
+ */
+// local
+function xaBeWasmStripEbExpr(expr) {
+  return xaBeWasmStripEbStep(expr, null);
+}
+
+/** Continuation trampoline for `xa-be-wasm-strip-eb-expr`. */
+// local
+function xaBeWasmStripEbStep(x, k) {
+  if (al_equal(x, 38306088n)) {
+    return xaBeWasmStripEbCont(38305832n, k);
+  } else if (al_equal(x, 577282360n)) {
+    return xaBeWasmStripEbCont(577282104n, k);
+  } else if (al_equal(x, 577282362n)) {
+    return xaBeWasmStripEbCont(577282106n, k);
+  } else if ((!pairp(x))) {
+    return xaBeWasmStripEbCont(x, k);
+  } else if ((al_eq(head(x), sym("if")) &&
+    pairp(tail(x)) &&
+    al_truthy(xaBeWasmEbTestP(nth(1n, x))) &&
+    (tail(tail(tail(x))) === null))) {
+    return xaBeWasmStripEbCont([sym("progn")], k);
+  } else {
+    return xaBeWasmStripEbList(x, null, al_eq(head(x), sym("or")), k);
+  }
+}
+
+/** Strip elements of list `xs`, dropping `(== sub 64)` from `(or ...)` forms. */
+// local
+function xaBeWasmStripEbList(xs, acc, orP, k) {
+  if ((xs === null)) {
+    return xaBeWasmStripEbCont(reverse(acc), k);
+  } else if ((al_truthy(orP) && al_truthy(xaBeWasmEbTestP(head(xs))))) {
+    return xaBeWasmStripEbList(tail(xs), acc, orP, k);
+  } else {
+    return xaBeWasmStripEbStep(head(xs), cons([acc, tail(xs), orP], k));
+  }
+}
+
+/** Apply one continuation frame of `xa-be-wasm-strip-eb-step`. */
+// local
+function xaBeWasmStripEbCont(v, k) {
+  if ((k === null)) {
+    return v;
+  } else {
+    const fr = head(k);
+    return xaBeWasmStripEbList(nth(1n, fr), cons(v, nth(0n, fr)), nth(2n, fr), tail(k));
+  }
+}
+
+/** Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning. */
+// local
+function xaBeWasmEbCollectForms(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    return xaBeWasmEbCollectForms(tail(forms), (
+      (pairp(f) &&
+        al_equal(xaAirRtKwStr(head(f)), "routine") &&
+        pairp(tail(f)) &&
+        stringp(nth(1n, f)) &&
+        al_truthy(xaBeWasmHasStrP([
+          "rt_type_name",
+          "rt_w1d_hash_d",
+          "rt_wasm_retguard",
+          "rt_gc_scan_obj",
+          "rt_w1s_gc_scan_major_loop",
+          "rt_w1s_gc_scan_minor_loop",
+          "rt_w1s_arena_evac_val",
+          "rt_w1s_evac_slots",
+          "rt_w1s_remset_ptr_obj_p",
+          "rt_w1s_gc_scan_obj_2gen",
+          "rt_w1s_gc_scan_obj_minor"
+        ], nth(1n, f))))
+        ? mapPut(acc, nth(1n, f), f)
+        : acc
+    ));
+  }
+}
+
+/** Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil. */
+// local
+function xaBeWasmEbZeroBloatOverrides(caps, ebFmap, stBase) {
+  if (al_truthy((caps.get("has-ext-bytes") ?? null))) {
+    return null;
+  } else {
+    return xaBeWasmEbZbLoop([
+      "rt_type_name",
+      "rt_w1d_hash_d",
+      "rt_wasm_retguard",
+      "rt_gc_scan_obj",
+      "rt_w1s_gc_scan_major_loop",
+      "rt_w1s_gc_scan_minor_loop",
+      "rt_w1s_arena_evac_val",
+      "rt_w1s_evac_slots",
+      "rt_w1s_remset_ptr_obj_p",
+      "rt_w1s_gc_scan_obj_2gen",
+      "rt_w1s_gc_scan_obj_minor"
+    ], ebFmap, nth(4n, stBase), null);
+  }
+}
+
+/** Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`. */
+// local
+function xaBeWasmEbZbLoop(nms, baseFmap, ovrmap, acc) {
+  if ((nms === null)) {
+    return acc;
+  } else {
+    const nm = head(nms);
+    const f0 = (ovrmap.get(nm) ?? null);
+    const f = ((f0 === null) ? (baseFmap.get(nm) ?? null) : f0);
+    return xaBeWasmEbZbLoop(tail(nms), baseFmap, ovrmap, ((f === null) ? acc : cons(xaBeWasmStripEbExpr(f), acc)));
+  }
+}
+
 /** Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts). */
 // local
-function xaBeWasmRtFixpoint(rem, caps, vis, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP) {
-  const ovrs = xaAppendFast(
+function xaBeWasmRtFixpoint(rem, caps, vis, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP, ebFmap) {
+  const ovrs0 = xaAppendFast(
     ownBase,
     xaAppendFast(xaBeWasmRtOverrideRoutines(), xaBeWasmRtDietOverridesFor(caps, rtFullSet, compactP))
   );
-  const st = xaBeWasmOverlayForms(ovrs, st0, true);
+  const stPre = xaBeWasmOverlayForms(ovrs0, st0, true);
+  const zb = xaBeWasmEbZeroBloatOverrides(caps, ebFmap, stPre);
+  const st = ((zb === null) ? stPre : xaBeWasmOverlayForms(zb, stPre, true));
   const w = xaBeWasmRtIterRoots(baseRoots, caps, vis);
   const visNext = xaAirRtRawWorklistIndexed(w, new Map(), nth(1n, st), nth(0n, st), td, bcloTbl, null);
   const capsNext = xaBeWasmRefineCapsRaw(caps, visNext, nth(0n, st), td, bcloTbl);
@@ -6225,7 +6385,7 @@ function xaBeWasmRtFixpoint(rem, caps, vis, st0, rtFullSet, ownBase, baseRoots, 
   } else if ((rem <= 1n)) {
     throw new Error("xa-be-wasm: runtime capability/shaking fixpoint did not converge");
   } else {
-    return xaBeWasmRtFixpoint(al_wrap((rem - 1n)), capsNext, visNext, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP);
+    return xaBeWasmRtFixpoint(al_wrap((rem - 1n)), capsNext, visNext, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP, ebFmap);
   }
 }
 
@@ -6403,7 +6563,8 @@ function xaBeWasmBuildRtGeneral(td, cmod, roots, ownBase, bcloRefs0, bcloTbl, ca
     "rt_wasm_mulh"
   ];
   const baseRoots = xaAppendFast(sysRoots, roots);
-  const fp = xaBeWasmRtFixpoint(16n, caps0, null, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP);
+  const ebFmap = xaBeWasmEbCollectForms(forms, new Map());
+  const fp = xaBeWasmRtFixpoint(16n, caps0, null, st0, rtFullSet, ownBase, baseRoots, td, bcloTbl, compactP, ebFmap);
   const caps = nth(0n, fp);
   const vis = nth(1n, fp);
   const st = nth(2n, fp);

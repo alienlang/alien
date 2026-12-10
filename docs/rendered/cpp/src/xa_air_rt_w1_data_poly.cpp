@@ -13841,6 +13841,21 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
             ),
             sexp(
               al_sym("if"),
+              sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
+              sexp(
+                al_sym("tailcall"),
+                "rt_w1d_fmt_tag_len",
+                sexp(al_sym("data"), "rt_d_fmt_eb_pfx"),
+                sexp(
+                  al_sym("load"),
+                  al_sym("i64"),
+                  sexp(al_sym("i64->ptr"), al_sym("op_i")),
+                  int64_t{24}
+                )
+              )
+            ),
+            sexp(
+              al_sym("if"),
               sexp(al_sym("=="), al_sym("sub"), int64_t{72}),
               sexp(
                 al_sym("let*"),

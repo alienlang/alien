@@ -2324,6 +2324,7 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-handle-poison") ||
 				alEqual(nm, "ffi-handle-free") ||
 				alEqual(nm, "ffi-handle-valid-p") ||
+				alEqual(nm, "ffi-ext-bytes-wrap") ||
 				alEqual(nm, "ffi-secret-alloc") ||
 				alEqual(nm, "ffi-zeroize!") ||
 				alEqual(nm, "ffi-write-u8") ||

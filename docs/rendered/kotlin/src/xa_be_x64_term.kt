@@ -662,6 +662,9 @@ fun xaBeX64RetguardCode(attrs: Any?): Any? {
             "raw-i64-struct" -> {
                 return 21L
             }
+            "ext-bytes" -> {
+                return 22L
+            }
             else -> {
                 return null
             }

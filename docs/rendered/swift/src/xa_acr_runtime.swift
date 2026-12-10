@@ -3546,6 +3546,8 @@ private func xaAcrRtAbiSpawn() -> Any? {
                     ["progn", ["call-void", "rt_err_expects", ["data", "acr_d_spawn_list"], "cur"], ["ret", [nil]]]
                 ]
             ],
+            ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "fn"]],
+            ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "args"]],
             [
                 "if",
                 ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_inited"]], 0], 0],

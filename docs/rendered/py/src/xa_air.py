@@ -1079,6 +1079,8 @@ def xa_air_kind_info_lo(name):
         return [40, 5, -5, 3, None]
     elif al_equal(name, "closure"):
         return [32, 4, -4, -1, True]
+    elif al_equal(name, "ext-bytes"):
+        return [64, 5, -5, 35, None]
     elif al_equal(name, "f32-vec"):
         return [88, 5, -5, -1, True]
     elif al_equal(name, "f64"):
@@ -1164,6 +1166,14 @@ def xa_air_tc_slot_info_lo(name):
         return [200, None]
     elif al_equal(name, "extra-args"):
         return [512, True]
+    elif al_equal(name, "ext-bytes-live-cnt"):
+        return [73752, None]
+    elif al_equal(name, "ext-bytes-owner-id"):
+        return [73728, None]
+    elif al_equal(name, "ext-bytes-tab-cap"):
+        return [73744, None]
+    elif al_equal(name, "ext-bytes-tab-ptr"):
+        return [73736, None]
     elif al_equal(name, "ffi-cleanup-top"):
         return [70064, None]
     elif al_equal(name, "ffi-depth"):

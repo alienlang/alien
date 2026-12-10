@@ -530,7 +530,7 @@ func xaAirRtW1sGcMajorFastGeneric() any {
 					alSym("if"),
 					[]any{
 						alSym("=="),
-						[]any{alSym("and"), []any{alSym("shr"), 577282104, []any{alSym("shr"), alSym("sub"), 3}}, 1},
+						[]any{alSym("and"), []any{alSym("shr"), 577282360, []any{alSym("shr"), alSym("sub"), 3}}, 1},
 						0,
 					},
 					[]any{
@@ -1429,7 +1429,7 @@ func xaAirRtW1sGcMajorSbinGeneric() any {
 					alSym("if"),
 					[]any{
 						alSym("=="),
-						[]any{alSym("and"), []any{alSym("shr"), 577282104, []any{alSym("shr"), alSym("sub"), 3}}, 1},
+						[]any{alSym("and"), []any{alSym("shr"), 577282360, []any{alSym("shr"), alSym("sub"), 3}}, 1},
 						0,
 					},
 					[]any{
@@ -3827,7 +3827,7 @@ func xaAirRtW1sGcArenaRoutinesPart05() any {
 									alSym("if"),
 									[]any{
 										alSym("=="),
-										[]any{alSym("and"), []any{alSym("shr"), 577282104, []any{alSym("shr"), alSym("sub"), 3}}, 1},
+										[]any{alSym("and"), []any{alSym("shr"), 577282360, []any{alSym("shr"), alSym("sub"), 3}}, 1},
 										0,
 									},
 									[]any{
@@ -4280,6 +4280,7 @@ func xaAirRtW1sGcArenaRoutinesPart05() any {
 						alSym("or"),
 						[]any{alSym("=="), alSym("sub"), 24},
 						[]any{alSym("=="), alSym("sub"), 40},
+						[]any{alSym("=="), alSym("sub"), 64},
 						[]any{alSym("=="), alSym("sub"), 120},
 						[]any{alSym("=="), alSym("sub"), 152},
 						[]any{alSym("=="), alSym("sub"), 176},
@@ -4536,6 +4537,7 @@ func xaAirRtW1sGcArenaRoutinesPart06() any {
 											[]any{alSym("=="), alSym("sub"), 24},
 											[]any{alSym("=="), alSym("sub"), 32},
 											[]any{alSym("=="), alSym("sub"), 40},
+											[]any{alSym("=="), alSym("sub"), 64},
 											[]any{alSym("=="), alSym("sub"), 104},
 											[]any{alSym("=="), alSym("sub"), 120},
 											[]any{alSym("=="), alSym("sub"), 152},

@@ -1986,7 +1986,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	rtBssLabels := alTail(alTail(rtSplit))
 	ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
 	watch := xaObjStrSetLoop(
-		func() any { if alTruthy(libP) { return xaFfiLifecycleNames(libPfx) }; return []any{"main"} }(),
+		func() any { if alTruthy(libP) { return xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) }; return []any{"main"} }(),
 		xaObjStrSetLoop(xaObjExportCSyms(exps, nil), map[any]any{}),
 	)
 	_dup := xaObjX64SdefsCheckDup(
@@ -2009,7 +2009,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 	)
 	_xchk := xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
 	expCsyms := xaObjExportCSyms(exps, nil)
-	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
+	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) }; return alCons("main", expCsyms) }()
 	bopts := []any{
 		alCons(alSym("lib-p"), libP),
 		alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
@@ -2197,7 +2197,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		rtBssLabels := alTail(alTail(rtSplit))
 		ndata := xaNormInsts(alHead(rtSplit))
 		watch := xaObjStrSetLoop(
-			func() any { if alTruthy(libP) { return xaFfiLifecycleNames(libPfx) }; return []any{"main"} }(),
+			func() any { if alTruthy(libP) { return xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) }; return []any{"main"} }(),
 			xaObjStrSetLoop(xaObjExportCSyms(exps, nil), map[any]any{}),
 		)
 		_dup := xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, map[any]any{}))
@@ -2211,7 +2211,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		extSyms := xaObjX64CollectExts(ncode, defM, map[any]any{}, nil)
 		_xchk := xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
 		expCsyms := xaObjExportCSyms(exps, nil)
-		gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
+		gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) }; return alCons("main", expCsyms) }()
 		bopts := []any{
 			alCons(alSym("lib-p"), libP),
 			alCons(alSym("lib-pfx"), func() any { if stringp(libPfx) { return libPfx }; return "" }()),
@@ -2636,7 +2636,7 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	rtSplit := xaRtBssSplit(rtRaw, alSym("lbl"), alSym("zeros"))
 	dataAll := xaAppendFast(alHead(rtSplit), udata)
 	expCsyms := xaObjExportCSyms(exps, nil)
-	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) }; return alCons("main", expCsyms) }()
+	gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) }; return alCons("main", expCsyms) }()
 	watch := xaObjStrSetLoop(gdefs, map[any]any{})
 	_dup := xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, map[any]any{}))
 	_xcol := xaObjCheckExternCollisions(
@@ -3354,7 +3354,7 @@ func xaCompileAirObjOptsIrFpc(forms any, tgtDesc any, outObjPath any, libP any, 
 	_verify := func() any { if alTruthy(checkP) { return xaAirM4bVerifyUser(nth(1, prep)) }; return true }()
 	objBytes := xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk)
 	if alTruthy(hasHdr) {
-		writeFile(hdrPath, xaFfiEmitHeaderExt(alHead(ffi), alTail(ffi), pfx))
+		writeFile(hdrPath, xaFfiEmitHeaderForTgt(alHead(ffi), alTail(ffi), pfx, td))
 	}
 	if alTruthy(hasMm) {
 		writeFile(

@@ -1414,10 +1414,11 @@ func xaAcrCompileA64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let exps = (pairp(ffi) ? ffi.1 : nil)
             let cbs = xaFfiCollectCallbacks(cmod0b)
             let hasFfi = (exps != nil || exts != nil || cbs != nil)
+            let ebRoots = (libP1 != nil ? xaFfiEbRtRoots() : nil)
             let extraRoots = xaObjA64DarwinMainRoots(
                 appleP,
                 libP1,
-                xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls))
+                xaAppendFast(ebRoots, xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)))
             )
             let rtPr = xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
             let rtMod = rtPr.0
@@ -1494,7 +1495,7 @@ func xaAcrCompileA64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             )
             let dataAll = xaAppendFast(rtSplit.0, xaAppendFast(acrData, udata))
             let expCsyms = xaObjExportCSyms(exps, nil)
-            let gdefs = (libP1 != nil ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : ("main", expCsyms))
+            let gdefs = (libP1 != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) : ("main", expCsyms))
             let opts = [("lib-p", libP1), ("lib-pfx", pfx), ("minos", nil), ("sdk", nil), ("bss-lbls", cddr(rtSplit))]
             let bundle = xaBeA64EmitObjBundle(codeAll, dataAll, cadr(rtSplit), gdefs, nil, td1, opts)
             let acrExts = xaAirRtPalExtNamesLoop(optRforms0, ["madvise", "_exit"])

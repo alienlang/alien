@@ -5070,6 +5070,11 @@ xa_air_rt_w1d_poly_part_18() ->
                         ['if', ['==', sub, 176], [ret, [data, "rt_d_fmt_fut"]]],
                         [
                             'if',
+                            ['==', sub, 64],
+                            [tailcall, "rt_w1d_fmt_tag_len", [data, "rt_d_fmt_eb_pfx"], [load, i64, ['i64->ptr', op_i], 24]]
+                        ],
+                        [
+                            'if',
                             ['==', sub, 72],
                             [
                                 'let*',

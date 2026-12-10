@@ -1563,6 +1563,7 @@ pub fn xa_gtyp_never_nil_p(tp: Val) -> Val {
                     "sym",
                     "slice",
                     "strbuf",
+                    "ext-bytes",
                     "pid",
                     "vec",
                     "pvec",

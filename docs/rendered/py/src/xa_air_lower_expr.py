@@ -1262,6 +1262,10 @@ def xa_air_l_eval(expr, env, in_tail, want_mv, kstk, st):
                 return xa_air_l_cont([sym("err"), tail(head(lr))], kstk, tail(lr))
             else:
                 return xa_air_l_return([sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
+        elif (al_truthy(xa_air_l_builtin_sym_p(bnm)) and
+            al_equal(bnm, "ffi-ext-bytes-wrap") and
+            al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st)))):
+            return xa_air_l_cont([sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
         elif al_truthy(xa_air_l_builtin_sym_p(bnm)):
             bi = xa_air_l_rt_builtin(bnm)
             cap0 = (xa_op_required_cap(bnm) if (bi is None) else nth(3, bi))

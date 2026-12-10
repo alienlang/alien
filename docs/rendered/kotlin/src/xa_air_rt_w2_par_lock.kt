@@ -4203,6 +4203,11 @@ private fun xaAirRtW2pEncValPiece4(): Any? {
         ),
         listOf(
             "if",
+            listOf("==", "sub", 64L),
+            listOf("progn", listOf("call-void", "rt_w2p_enc_abort", "est", 0L), listOf("ret"))
+        ),
+        listOf(
+            "if",
             listOf("==", "sub", 200L),
             listOf(
                 "let*",
@@ -4475,6 +4480,11 @@ private fun xaAirRtW2pLockPart14(): Any? {
             listOf("i64", "i64"),
             listOf("attrs", "noguard"),
             listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_ext_bytes_prescan_no_host_chk", listOf("val->i64", "v")), 0L),
+                listOf("ret", 0L, 1L)
+            ),
+            listOf(
                 "let",
                 listOf(listOf("msg", "i64", listOf("call", "rt_w2p_msg_alloc", 0L))),
                 listOf("if", listOf("==", "msg", 0L), listOf("ret", 0L, 2L)),
@@ -4552,7 +4562,7 @@ private fun xaAirRtW2pLockPart14(): Any? {
                 listOf(
                     "if",
                     listOf("==", "ek", 1L),
-                    listOf("call-void", "rt_prim_oob"),
+                    listOf("call-void", "rt_fatal_str", listOf("data", "rt_d_w2p_eb_escape")),
                     listOf(
                         "if",
                         listOf("==", "ek", 2L),

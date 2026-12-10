@@ -508,6 +508,8 @@ def xa_be_x64_retguard_code(attrs):
                 return 20
             case "raw-i64-struct":
                 return 21
+            case "ext-bytes":
+                return 22
             case _:
                 return None
 

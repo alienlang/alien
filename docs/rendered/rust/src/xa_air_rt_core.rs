@@ -64,6 +64,7 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         vec![sym("data"), "rt_d_type_slice", "string", "slice"],
         vec![sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
+        vec![sym("data"), "rt_d_type_eb", "string", "ext-bytes"],
         vec![sym("data"), "rt_d_type_f64", "string", "f64"],
         vec![sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         vec![sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -923,6 +924,11 @@ fn xa_air_rt_core_io_err_part_2() -> Val {
                                 sym("if"),
                                 vec![sym("=="), sym("kind"), 208],
                                 vec![sym("ret"), vec![sym("data"), "rt_d_type_strbuf"]]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("=="), sym("kind"), 64],
+                                vec![sym("ret"), vec![sym("data"), "rt_d_type_eb"]]
                             ],
                             vec![
                                 sym("if"),
@@ -2117,7 +2123,7 @@ fn xa_air_rt_core_gc_part_1() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("!="), vec![sym("and"), vec![sym("shr"), 38305832, vec![sym("shr"), sym("sub"), 3]], 1], 0],
+                        vec![sym("!="), vec![sym("and"), vec![sym("shr"), 38306088, vec![sym("shr"), sym("sub"), 3]], 1], 0],
                         vec![
                             sym("call-void"),
                             "rt_gc_scan_range",

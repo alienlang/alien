@@ -939,6 +939,11 @@ pub fn xa_be_wasm_rt_sys_routines() -> Val {
                     vec![sym("=="), sym("code"), 21],
                     vec![sym("if"), vec![sym("=="), sym("kd"), 152], vec![sym("ret"), sym("v")]]
                 ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("code"), 22],
+                    vec![sym("if"), vec![sym("=="), sym("kd"), 64], vec![sym("ret"), sym("v")]]
+                ],
                 vec![sym("call-void"), "rt_err_type"],
                 vec![sym("ret"), sym("v")]
             ]

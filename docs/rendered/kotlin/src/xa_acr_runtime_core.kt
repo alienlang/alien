@@ -1456,7 +1456,7 @@ private fun xaAcrRtCoreTcPoolGet(): Any? {
                         listOf(
                             "call-void",
                             "rt_acr_madvise_pages",
-                            listOf("+", "tc", 73728L),
+                            listOf("+", "tc", 73760L),
                             listOf("+", "tc", 122880L),
                             "pg"
                         )
@@ -2775,6 +2775,7 @@ private fun xaAcrRtCoreMsgPool(): Any? {
             "->",
             listOf("i64"),
             listOf("attrs", "noguard"),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "v")),
             listOf(
                 "let",
                 listOf(listOf("msg", "i64", listOf("call", "rt_acr_msg_alloc"))),
@@ -7647,6 +7648,7 @@ private fun xaAcrRtCoreCapCopy(): Any? {
                                                 listOf(
                                                     "or",
                                                     listOf("==", "sub", 24L),
+                                                    listOf("==", "sub", 64L),
                                                     listOf("==", "sub", 120L),
                                                     listOf("==", "sub", 152L),
                                                     listOf("==", "sub", 176L),

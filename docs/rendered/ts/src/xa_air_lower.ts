@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 238 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2949,6 +2949,8 @@ export function xaAirLPredKind(hn: unknown): unknown {
     return "slice";
   } else if (al_equal(hn, "strbufp")) {
     return "strbuf";
+  } else if (al_equal(hn, "ext-bytes-p")) {
+    return "ext-bytes";
   } else if (al_equal(hn, "functionp")) {
     return "closure";
   } else if (al_equal(hn, "i64-vecp")) {
@@ -3087,6 +3089,42 @@ export function xaAirLW13FpBuiltin(hn: unknown): unknown {
     return [1n, 1n, "rt_b_f16_bits_to_f32", null];
   } else if (al_equal(hn, "f32->f16-bits")) {
     return [1n, 1n, "rt_b_f32_to_f16_bits", null];
+  } else {
+    return null;
+  }
+}
+
+/** Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil. */
+// local
+function xaAirLRtBuiltinEb(hn: unknown): unknown {
+  if (al_equal(hn, "ffi-ext-bytes-wrap")) {
+    return [1n, 1n, "rt_ffi_ext_bytes_wrap", "ffi"];
+  } else if (al_equal(hn, "ext-bytes-from-str")) {
+    return [1n, 1n, "rt_ext_bytes_from_str", null];
+  } else if (al_equal(hn, "ext-bytes-len")) {
+    return [1n, 1n, "rt_ext_bytes_len", null];
+  } else if (al_equal(hn, "ext-bytes-u8-at")) {
+    return [2n, 2n, "rt_ext_bytes_u8_at", null];
+  } else if (al_equal(hn, "ext-bytes-u16-at")) {
+    return [2n, 2n, "rt_ext_bytes_u16_at", null];
+  } else if (al_equal(hn, "ext-bytes-u32-at")) {
+    return [2n, 2n, "rt_ext_bytes_u32_at", null];
+  } else if (al_equal(hn, "ext-bytes-i64-at")) {
+    return [2n, 2n, "rt_ext_bytes_i64_at", null];
+  } else if (al_equal(hn, "ext-bytes-u64-at")) {
+    return [2n, 2n, "rt_ext_bytes_u64_at", null];
+  } else if (al_equal(hn, "ext-bytes-slice")) {
+    return [3n, 3n, "rt_ext_bytes_slice", null];
+  } else if (al_equal(hn, "ext-bytes-to-str")) {
+    return [3n, 3n, "rt_ext_bytes_to_str", null];
+  } else if (al_equal(hn, "ext-bytes-crc32c")) {
+    return [4n, 4n, "rt_ext_bytes_crc32c", null];
+  } else if (al_equal(hn, "ext-bytes-eq")) {
+    return [2n, 2n, "rt_ext_bytes_eq", null];
+  } else if (al_equal(hn, "ext-bytes-eq-str-at")) {
+    return [3n, 3n, "rt_ext_bytes_eq_str_at", null];
+  } else if (al_equal(hn, "ext-bytes-cmp-str-range")) {
+    return [4n, 4n, "rt_ext_bytes_cmp_str_range", null];
   } else {
     return null;
   }
@@ -3381,7 +3419,7 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
   } else if (al_equal(hn, "__xa_str_range_eq")) {
     return [4n, 4n, "rt_str_range_eq", null];
   } else {
-    return xaAirLW13FpBuiltin(hn);
+    return al_or(xaAirLRtBuiltinEb(hn), () => xaAirLW13FpBuiltin(hn));
   }
 }
 

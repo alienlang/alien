@@ -6648,6 +6648,15 @@ func xaAirRtW2pPoolPart15() any {
 				},
 			},
 			[]any{
+				alSym("impl"),
+				[]any{alSym("wasm32"), []any{alSym("progn")}},
+				[]any{
+					alSym("portable"),
+					[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("fn")}},
+					[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("xs")}},
+				},
+			},
+			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("val->i64"), alSym("xs")}, 7},
 				[]any{alSym("ret"), []any{nil}},
@@ -7164,6 +7173,15 @@ func xaAirRtW2pPoolPart16() any {
 						},
 					},
 					[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), []any{nil}}},
+				},
+				[]any{
+					alSym("impl"),
+					[]any{alSym("wasm32"), []any{alSym("progn")}},
+					[]any{
+						alSym("portable"),
+						[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("fn")}},
+						[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", alSym("wv")},
+					},
 				},
 				[]any{
 					alSym("let"),
@@ -8928,6 +8946,29 @@ func xaAirRtW2pPfoldForm() any {
 					},
 				},
 				[]any{
+					alSym("impl"),
+					[]any{alSym("wasm32"), []any{alSym("progn")}},
+					[]any{
+						alSym("portable"),
+						[]any{
+							alSym("call-void"),
+							"rt_ext_bytes_prescan_no_host",
+							[]any{alSym("val->i64"), alSym("map_fn")},
+						},
+						[]any{
+							alSym("call-void"),
+							"rt_ext_bytes_prescan_no_host",
+							[]any{alSym("val->i64"), alSym("combine")},
+						},
+						[]any{
+							alSym("call-void"),
+							"rt_ext_bytes_prescan_no_host",
+							[]any{alSym("val->i64"), alSym("init")},
+						},
+						[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("xs")}},
+					},
+				},
+				[]any{
 					alSym("if"),
 					[]any{alSym("=="), []any{alSym("val->i64"), alSym("xs")}, 7},
 					[]any{alSym("ret"), alSym("init")},
@@ -9773,6 +9814,11 @@ func xaAirRtW2pParRunForm() any {
 								},
 								[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), []any{nil}}},
 							},
+							[]any{
+								alSym("impl"),
+								[]any{alSym("wasm32"), []any{alSym("progn")}},
+								[]any{alSym("portable"), []any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", alSym("wt")}},
+							},
 						},
 						[]any{
 							xaAirRtW2pConcat(
@@ -9942,6 +9988,11 @@ func xaAirRtW2pPoolPart17() any {
 				},
 				[]any{
 					alSym("portable"),
+					[]any{
+						alSym("call-void"),
+						"rt_ext_bytes_prescan_no_host",
+						[]any{alSym("val->i64"), alSym("thunk")},
+					},
 					[]any{
 						alSym("if"),
 						[]any{

@@ -3352,6 +3352,7 @@ def xa_air_rt_w2s_jev_part_06():
                                     [sym("=="), sym("sub"), 232],
                                     [sym("=="), sym("sub"), 168],
                                     [sym("=="), sym("sub"), 40],
+                                    [sym("=="), sym("sub"), 64],
                                     [sym("=="), sym("sub"), 120],
                                     [sym("=="), sym("sub"), 152],
                                     [sym("=="), sym("sub"), 176],
@@ -3395,6 +3396,11 @@ def xa_air_rt_w2s_jev_part_06():
             [[sym("v"), sym("val")], [sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
             sym("->"),
             [sym("val")],
+            [
+                sym("if"),
+                [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0],
+                [sym("ret"), [None]]
+            ],
             [
                 sym("let*"),
                 [

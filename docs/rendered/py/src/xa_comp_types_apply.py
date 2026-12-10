@@ -1472,6 +1472,7 @@ def xa_gtyp_never_nil_p(tp):
                     "sym",
                     "slice",
                     "strbuf",
+                    "ext-bytes",
                     "pid",
                     "vec",
                     "pvec",

@@ -1407,7 +1407,7 @@ fn xa_acr_rt_core_tc_pool_get() -> Val {
                         vec![
                             sym("call-void"),
                             "rt_acr_madvise_pages",
-                            vec![sym("+"), sym("tc"), 73728],
+                            vec![sym("+"), sym("tc"), 73760],
                             vec![sym("+"), sym("tc"), 122880],
                             sym("pg")
                         ]
@@ -2922,6 +2922,7 @@ fn xa_acr_rt_core_msg_pool() -> Val {
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("v")]],
             vec![
                 sym("let"),
                 vec![vec![sym("msg"), sym("i64"), vec![sym("call"), "rt_acr_msg_alloc"]]],
@@ -7694,6 +7695,7 @@ fn xa_acr_rt_core_cap_copy() -> Val {
                                                 vec![
                                                     sym("or"),
                                                     vec![sym("=="), sym("sub"), 24],
+                                                    vec![sym("=="), sym("sub"), 64],
                                                     vec![sym("=="), sym("sub"), 120],
                                                     vec![sym("=="), sym("sub"), 152],
                                                     vec![sym("=="), sym("sub"), 176],

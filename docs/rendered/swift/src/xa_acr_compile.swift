@@ -3078,7 +3078,10 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let exps = (pairp(ffi) ? ffi.1 : nil)
             let cbs = xaFfiCollectCallbacks(cmod0b)
             let hasFfi = (exps != nil || exts != nil || cbs != nil)
-            let extraRoots = xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+            let extraRoots = xaAppendFast(
+                (libP != nil ? xaFfiEbRtRoots() : nil),
+                xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+            )
             let rtPr = xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
             let rtMod = rtPr.0
             let rtLblMap = xaAcrLibRtLbls(libP, mergedLbls, rtPr.1)
@@ -3142,7 +3145,7 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let ncode = xaNormInsts(codeAll)
             let ndata = xaNormInsts(xaAppendFast(rtSplit.0, xaAppendFast(acrData, udata)))
             let watch = xaObjStrSetLoop(
-                (libP != nil ? xaFfiLifecycleNames(pfx) : ["main"]),
+                (libP != nil ? xaFfiLifecycleNamesForTgt(pfx, td1) : ["main"]),
                 xaObjStrSetLoop(xaObjExportCSyms(exps, nil), [:])
             )
             let _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, [:]))
@@ -3157,7 +3160,7 @@ func xaAcrCompileX64ObjTdFpc(_ forms: Any?, _ td: Any?, _ o2P: Any?, _ preemptP:
             let acrExts = xaAirRtPalExtNamesLoop(optRforms0, nil)
             let _xchk = xaObjCheckExts(extSyms, xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)))
             let expCsyms = xaObjExportCSyms(exps, nil)
-            let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : ("main", expCsyms))
+            let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) : ("main", expCsyms))
             return (xaObjElfEmit(
                 xaEmitX64ObjBundleOpts(
                     ncode,

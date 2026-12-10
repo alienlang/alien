@@ -108,6 +108,7 @@ fn xa_air_rt_w2p_xfer_part_01() -> Val {
                             sym("or"),
                             vec![sym("=="), sym("sub"), 24],
                             vec![sym("=="), sym("sub"), 40],
+                            vec![sym("=="), sym("sub"), 64],
                             vec![sym("=="), sym("sub"), 120],
                             vec![sym("=="), sym("sub"), 152],
                             vec![sym("=="), sym("sub"), 176],
@@ -999,6 +1000,19 @@ fn xa_air_rt_w2p_xfer_part_03() -> Val {
                         sym("if"),
                         vec![
                             sym("and"),
+                            vec![sym("=="), sym("sub"), 64],
+                            vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8], 7]
+                        ],
+                        vec![
+                            sym("progn"),
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("st")], 48, 1],
+                            vec![sym("ret"), 0]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
                             vec![sym("not"), sym("is_sbin")],
                             vec![sym("!="), vec![sym("and"), sym("hdr"), 1799], 0]
                         ],
@@ -1262,6 +1276,7 @@ fn xa_air_rt_w2p_xfer_fast_value() -> Val {
                     vec![
                         sym("or"),
                         vec![sym("=="), sym("sub"), 40],
+                        vec![sym("=="), sym("sub"), 64],
                         vec![sym("=="), sym("sub"), 144],
                         vec![sym("=="), sym("sub"), 176],
                         vec![sym("!="), vec![sym("and"), sym("hdr"), 1799], 0]
@@ -1454,6 +1469,7 @@ fn xa_air_rt_w2p_xfer_part_04() -> Val {
                                                         sym("or"),
                                                         vec![sym("=="), sym("sub"), 24],
                                                         vec![sym("=="), sym("sub"), 40],
+                                                        vec![sym("=="), sym("sub"), 64],
                                                         vec![sym("=="), sym("sub"), 120],
                                                         vec![sym("=="), sym("sub"), 152],
                                                         vec![sym("=="), sym("sub"), 176],
@@ -1502,6 +1518,7 @@ fn xa_air_rt_w2p_xfer_part_04() -> Val {
                                                 vec![
                                                     sym("or"),
                                                     vec![sym("=="), sym("csub"), 40],
+                                                    vec![sym("=="), sym("csub"), 64],
                                                     vec![sym("=="), sym("csub"), 144],
                                                     vec![sym("=="), sym("csub"), 176],
                                                     vec![sym("!="), vec![sym("and"), sym("chdr"), 1799], 0]
@@ -2080,6 +2097,15 @@ fn xa_air_rt_w2p_xfer_pack_opt_piece_1() -> Val {
         sym("->"),
         vec![sym("i64"), sym("i64")],
         vec![sym("attrs"), sym("noguard")],
+        vec![
+            sym("if"),
+            vec![
+                sym("!="),
+                vec![sym("call"), "rt_ext_bytes_prescan_no_host_chk", vec![sym("val->i64"), sym("v")]],
+                0
+            ],
+            vec![sym("ret"), 0, 4]
+        ],
         vec![
             sym("let*"),
             vec![
@@ -2695,6 +2721,11 @@ fn xa_air_rt_w2p_xfer_part_06() -> Val {
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("if"),
+                vec![sym("=="), sym("status"), 4],
+                vec![sym("ret"), vec![sym("data"), "rt_d_w2p_eb_escape"]]
+            ],
+            vec![
+                sym("if"),
                 vec![sym("=="), sym("status"), 3],
                 vec![sym("ret"), vec![sym("data"), "rt_d_w2p_msg_xfer_big"]]
             ],
@@ -2861,6 +2892,7 @@ fn xa_air_rt_w2p_xfer_part_06() -> Val {
                                                         sym("or"),
                                                         vec![sym("=="), sym("sub"), 24],
                                                         vec![sym("=="), sym("sub"), 40],
+                                                        vec![sym("=="), sym("sub"), 64],
                                                         vec![sym("=="), sym("sub"), 120],
                                                         vec![sym("=="), sym("sub"), 152],
                                                         vec![sym("=="), sym("sub"), 176],
@@ -5011,7 +5043,7 @@ fn xa_air_rt_w2p_tcp_part_05() -> Val {
                 ],
                 vec![
                     sym("if"),
-                    vec![sym("=="), sym("op"), 3],
+                    vec![sym("or"), vec![sym("=="), sym("op"), 3], vec![sym("=="), sym("op"), 22]],
                     vec![
                         sym("progn"),
                         vec![sym("if"), vec![sym("u>"), vec![sym("+"), sym("cur"), 4], sym("end")], vec![sym("ret"), 0]],

@@ -202,6 +202,8 @@ function xaAirLCmodPrimGuardExpr(varSym, pt) {
     return [sym("__xa_b_slicep"), varSym];
   } else if (al_equal(pt, "strbuf")) {
     return [sym("__xa_b_strbufp"), varSym];
+  } else if (al_equal(pt, "ext-bytes")) {
+    return [sym("__xa_b_ext-bytes-p"), varSym];
   } else if (al_equal(pt, "pid")) {
     return [sym("__xa_b_pidp"), varSym];
   } else if (al_equal(pt, "future")) {
@@ -595,6 +597,7 @@ function xaAirLCmodGuardReservedNames() {
     "__xa_b_mapp",
     "__xa_b_slicep",
     "__xa_b_strbufp",
+    "__xa_b_ext-bytes-p",
     "__xa_b_pidp",
     "__xa_b_futurep",
     "__xa_b_i64-vecp",

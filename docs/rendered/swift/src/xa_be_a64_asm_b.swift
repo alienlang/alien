@@ -4791,6 +4791,10 @@ func xaBeA64PeepAligned8LblP(_ lbl: Any?) -> Any? {
                         }
                     case 100:
                         return (n == 16 && (lbl == "rt_dead_thr_head" || lbl == "rt_dead_thr_lock"))
+                    case 101:
+                        return ((n == 18 && lbl == "rt_ext_bytes_state") ||
+                            (n == 20 && lbl == "rt_ext_bytes_reg_ptr") ||
+                            (n == 24 && lbl == "rt_ext_bytes_default_reg"))
                     case 102:
                         return ((n == 17 && lbl == "rt_ffi_state_root") || (n == 22 && lbl == "rt_ffi_handle_next_gen"))
                     case 104:

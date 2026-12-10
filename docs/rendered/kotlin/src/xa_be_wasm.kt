@@ -908,6 +908,11 @@ fun xaBeWasmRtSysRoutines(): Any? {
                     listOf("==", "code", 21L),
                     listOf("if", listOf("==", "kd", 152L), listOf("ret", "v"))
                 ),
+                listOf(
+                    "if",
+                    listOf("==", "code", 22L),
+                    listOf("if", listOf("==", "kd", 64L), listOf("ret", "v"))
+                ),
                 listOf("call-void", "rt_err_type"),
                 listOf("ret", "v")
             )

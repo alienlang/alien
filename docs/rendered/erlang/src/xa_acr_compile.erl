@@ -2250,7 +2250,13 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     HasFfi = ((not (Exps =:= nil orelse Exps =:= [])) orelse
                         (not (Exts =:= nil orelse Exts =:= [])) orelse
                         (not (Cbs =:= nil orelse Cbs =:= []))),
-                    ExtraRoots = xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP, HasFfi, BcloFlbls)),
+                    ExtraRoots = xa_append_fast(
+                        case al_truthy(LibP) of
+                            true -> xa_ffi_eb_rt_roots();
+                            false -> nil
+                        end,
+                        xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP, HasFfi, BcloFlbls))
+                    ),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
                     RtMod = al_car(RtPr),
                     RtLblMap = xa_acr_lib_rt_lbls(LibP, MergedLbls, al_cdr(RtPr)),
@@ -2343,7 +2349,7 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), xa_append_fast(AcrData, Udata))),
                     Watch = xa_obj_str_set_loop(
                         case al_truthy(LibP) of
-                            true -> xa_ffi_lifecycle_names(Pfx);
+                            true -> xa_ffi_lifecycle_names_for_tgt(Pfx, Td1);
                             false -> ["main"]
                         end,
                         xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
@@ -2361,7 +2367,7 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_str_set_loop(AcrExts, xa_obj_allowed_exts_td(Exts, Td1))),
                     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
                     Gdefs = case al_truthy(LibP) of
-                        true -> xa_append_fast(xa_ffi_lifecycle_names(Pfx), ExpCsyms);
+                        true -> xa_append_fast(xa_ffi_lifecycle_names_for_tgt(Pfx, Td1), ExpCsyms);
                         false -> al_cons("main", ExpCsyms)
                     end,
                     al_cons(xa_obj_elf_emit(

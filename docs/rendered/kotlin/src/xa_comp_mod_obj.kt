@@ -1683,7 +1683,7 @@ private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any
     val rtBssLabels = cddr(rtSplit)
     val ndata = xaNormInsts(xaAppendFast(rtSplit.first, udata))
     val watch = xaObjStrSetLoop(
-        if (libP != null) xaFfiLifecycleNames(libPfx) else listOf("main"),
+        if (libP != null) xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) else listOf("main"),
         xaObjStrSetLoop(xaObjExportCSyms(exps, null), emptyMap())
     )
     val _dup = xaObjX64SdefsCheckDup(
@@ -1706,7 +1706,7 @@ private fun xaObjFinishX64Tmpl(cmod0: Any?, topFn: Any?, libP: Any?, libPfx: Any
     )
     val _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
     val expCsyms = xaObjExportCSyms(exps, null)
-    val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) else Pair("main", expCsyms)
+    val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) else Pair("main", expCsyms)
     val bopts = listOf(
         Pair("lib-p", libP),
         Pair("lib-pfx", if (stringp(libPfx)) libPfx else ""),
@@ -1879,7 +1879,7 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
         val rtBssLabels = cddr(rtSplit)
         val ndata = xaNormInsts(rtSplit.first)
         val watch = xaObjStrSetLoop(
-            if (libP != null) xaFfiLifecycleNames(libPfx) else listOf("main"),
+            if (libP != null) xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) else listOf("main"),
             xaObjStrSetLoop(xaObjExportCSyms(exps, null), emptyMap())
         )
         val _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, emptyMap()))
@@ -1893,7 +1893,7 @@ fun xaObjFinishX64(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMap
         val extSyms = xaObjX64CollectExts(ncode, defM, emptyMap(), null)
         val _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
         val expCsyms = xaObjExportCSyms(exps, null)
-        val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) else Pair("main", expCsyms)
+        val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) else Pair("main", expCsyms)
         val bopts = listOf(
             Pair("lib-p", libP),
             Pair("lib-pfx", if (stringp(libPfx)) libPfx else ""),
@@ -2293,7 +2293,7 @@ fun xaObjA64BuildIr(cmod0: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, dataMa
     val rtSplit = xaRtBssSplit(rtRaw, "lbl", "zeros")
     val dataAll = xaAppendFast(rtSplit.first, udata)
     val expCsyms = xaObjExportCSyms(exps, null)
-    val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) else Pair("main", expCsyms)
+    val gdefs = if (libP != null) xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) else Pair("main", expCsyms)
     val watch = xaObjStrSetLoop(gdefs, emptyMap())
     val _dup = xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, emptyMap()))
     val _xcol = xaObjCheckExternCollisions(
@@ -2929,7 +2929,7 @@ fun xaCompileAirObjOptsIrFpc(forms: Any?, tgtDesc: Any?, outObjPath: Any?, libP:
     val _verify = if (checkP != null) xaAirM4bVerifyUser(nth(1L, prep)) else true
     val objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk)
     if (hasHdr != null) {
-        writeFile(hdrPath, xaFfiEmitHeaderExt(ffi.first, ffi.second, pfx))
+        writeFile(hdrPath, xaFfiEmitHeaderForTgt(ffi.first, ffi.second, pfx, td))
     }
     if (hasMm != null) {
         writeFile(

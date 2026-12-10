@@ -175,6 +175,12 @@ func xaAirRtW2pData() any {
 		},
 		[]any{
 			alSym("data"),
+			"rt_d_w2p_eb_escape",
+			"string",
+			"ext-bytes: cannot escape thread-local host-mapped view\n",
+		},
+		[]any{
+			alSym("data"),
 			"rt_d_w2p_msg_intern_heap",
 			"string",
 			"rt_intern_buf: on-heap buffer > 512 bytes",
@@ -3600,6 +3606,7 @@ func xaAirRtW2pActorPart03() any {
 												[]any{
 													alSym("or"),
 													[]any{alSym("=="), alSym("sub"), 24},
+													[]any{alSym("=="), alSym("sub"), 64},
 													[]any{alSym("=="), alSym("sub"), 120},
 													[]any{alSym("=="), alSym("sub"), 152},
 													[]any{alSym("=="), alSym("sub"), 176},
@@ -5007,6 +5014,12 @@ func xaAirRtW2pSpawnForm() any {
 							[]any{alSym("ret"), []any{nil}},
 						},
 					},
+				},
+				[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("fn")}},
+				[]any{
+					alSym("call-void"),
+					"rt_ext_bytes_prescan_no_host",
+					[]any{alSym("val->i64"), alSym("args")},
 				},
 				[]any{
 					alSym("impl"),
