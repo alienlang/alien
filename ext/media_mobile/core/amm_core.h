@@ -88,7 +88,8 @@ AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, A
 /* Strictly parses EXIF orientation (1..8) from encoded image bytes; sets *out_orientation = 1 on failure. */
 AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_orientation);
 
-/* Encodes packed 8-bit pixels to PNG, WebP-LL, WebP-VP8, or JPEG (AMM_PROFILE=1; free via amm_buffer_free). */
+/* Encodes packed 8-bit pixels to PNG, WebP-LL, WebP-VP8, or JPEG (AMM_PROFILE=1; free via amm_buffer_free).
+ * quality is 0..100 (JPEG clamps 0 to 1); limits->max_output_bytes enforces the exact output cap across all formats. */
 AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32_t h,
                     AmmPixelFormat pix_fmt, AmmContainerFormat dst_fmt, uint8_t quality,
                     const AmmLimits *limits, uint8_t **out_buf, size_t *out_len);

@@ -974,7 +974,59 @@
           (progn (print "[PASS] r5_pool_cap_test env matrix: 7 settings verified (fail-closed=1, cap<=2, cap<=4, identical sum/fut)") res)
           res)))))
 
-;; Parent entry: self-check, suites in parallel, R4/R5 env matrices, wasm32 parity, chart/extraction freshness, oracles.
+;; Runs one native C11 SDK test mode under timeout; returns 0 on exit 0 with AMM_SDK_C_TEST_OK and matching case tag.
+(def- sdk-c-run-mode ((bin str) (mode str)) -> i64 (!io !fs-ro !exec)
+  (let* ((cmd (if (fx= (len mode) 0) (list (timeout-path) "120" bin) (list (timeout-path) "120" bin mode)))
+         (r (sh/exec-cmd cmd ""))
+         (out (at r 1))
+         (ok-tag (or (fx= (len mode) 0) (fx>= (string-find out (cat "case=" mode ")") 0) 0))))
+    (if (and (= (at r 0) 0) (fx>= (string-find out "AMM_SDK_C_TEST_OK" 0) 0) ok-tag)
+      0
+      (progn (print (cat "[FAIL] sdk_c_test " (if (fx= (len mode) 0) "default" mode) " (rc=" (str (at r 0)) ")"))
+             (show out (at r 2)) 1))))
+
+;; Loops over C11 SDK test modes, returning total failures.
+(def- sdk-c-run-modes ((bin str) (ms (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null ms)
+    fails
+    (sdk-c-run-modes bin (cdr ms) (+ fails (sdk-c-run-mode bin (car ms))))))
+
+;; Builds one profile (0=decode, 1=full) of amm_core.c + sdk_c_test.c and runs the given modes; returns failure count.
+(def- sdk-c-check-profile ((alien str) (gcc str) (wdir str) (prof str) (src str) (tag str)
+                           (extra (list str)) (modes (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join wdir (cat "amm_" tag ".o")))
+         (bin (sh/path-join wdir (cat "sdk_c_" tag)))
+         (b (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--out-obj" obj "--lib" "--strict-types"
+                               "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib" "--file" src) "")))
+    (if (not (= (at b 0) 0))
+      (progn (print (cat "[FAIL] sdk_c_test " tag " object build failed")) (show (at b 1) (at b 2)) 1)
+      (let* ((cc-args (append (list (timeout-path) "120" gcc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra"
+                                    "-Werror" "-Wpedantic" (cat "-DAMM_PROFILE=" prof) "-Iext/media_mobile/core")
+                              (append extra (list "ext/media_mobile/core/amm_core.c" "tests/media/sdk_c_test.c"
+                                                  obj "-lpthread" "-lm" "-o" bin))))
+             (c (sh/exec-cmd cc-args "")))
+        (if (not (= (at c 0) 0))
+          (progn (print (cat "[FAIL] sdk_c_test " tag " C compile failed")) (show (at c 1) (at c 2)) 1)
+          (sdk-c-run-modes bin modes 0))))))
+
+;; Verifies native C11 ext/media_mobile SDK (prod + AMM_TESTING profiles 0/1 and -fshort-enums). Returns (failures skips).
+(def- sdk-c-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let ((gcc (sh/which "gcc")))
+    (if (null gcc)
+      (progn (print "[SKIP] sdk_c_test: gcc not found") (list 0 1))
+      (let* ((wdir (sh/path-join tmp "sdk_c"))
+             (_ (sh/mkdir-p wdir))
+             (all-m (list "" "s2" "s3" "s4" "s4_td" "s5" "s6"))
+             (f0 (sdk-c-check-profile alien gcc wdir "0" "lib/media_ffi_decode_native.aln" "p0" (list "-DAMM_TESTING") all-m))
+             (f1 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1" (list "-DAMM_TESTING") all-m))
+             (f2 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1_se" (list "-DAMM_TESTING" "-fshort-enums") all-m))
+             (f3 (sdk-c-check-profile alien gcc wdir "1" "lib/media_ffi_full_native.aln" "p1_prod" nil (list "")))
+             (tot (+ f0 (+ f1 (+ f2 f3)))))
+        (if (= tot 0)
+          (progn (print "[PASS] sdk_c_test: AMM_PROFILE=0/1, -fshort-enums (all 7 AMM_TESTING modes), and prod build") (list 0 0))
+          (list tot 0))))))
+
+;; Parent entry: self-check, suites in parallel, R4/R5 env matrices, C11 SDK, wasm32 parity, chart/extraction freshness, oracles.
 (def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier) ===")))
          (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
@@ -984,6 +1036,7 @@
          (fs (collect rs (if full "full" "fast") 0 0))
          (r4e (r4-env-and-sandbox-check alien tmp))
          (r5e (r5-pool-cap-matrix-check alien tmp))
+         (sdkc (sdk-c-check alien tmp))
          (rsl (routing-scale alien tmp full))
          (_ (print "=== wasm32 build and runtime parity check ==="))
          (wpl (run-wasm-parity alien tmp req-wasm-rt))
@@ -994,10 +1047,10 @@
          (w4p (w4-prod-check alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 r4e) (+ (nth 0 r5e) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))))
+         (c1 (+ (nth 0 r4e) (+ (nth 0 r5e) (+ (nth 0 sdkc) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps))))))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
          (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
-         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5e) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))))
+         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5e) (+ (nth 1 sdkc) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct))))))))))))))))
     (cond
       ((> fails 0) (progn (print (cat "[FAIL] mobile media suite: " (str fails) " failure(s)")) 1))
       ((> skips 0)
