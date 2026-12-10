@@ -457,6 +457,12 @@
       (ceiling-ok? (cat "{" (rep "...{" 511) "a" (rep "}" 512)) o)
       (ceiling-ok? (cat "{" (rep " a" 100000) "}") o) (ceiling-ok? (cat "{f(" (rep " a:1" 50000) ")}") o)
       (ceiling-ok? (cat "type T{" (rep " f(a:Int):Int" 20000) "}") o) (ceiling-ok? (rep "{a} " 20000) o)
+      (ok-opts? (cat (rep "# a\n" 20000) "{a}") o)
+      (ok-opts? (cat (rep "# a\r" 20000) "{a}") o)
+      (ok-opts? (cat "{f(a:\"\"\"" (rep "a\r" 20000) "a\"\"\")}") o)
+      (ok-opts? "{a(x:1.7976931348623157e308)}" o)
+      (ok-opts? "{a(x:1.7976931348623158e308)}" o)
+      (not (ok-opts? "{a(x:1.7976931348623159e308)}" o))
       (not (ok-opts? (nest 513) o)))))
 
 ;; Parses src under o, then prints, compacts, validates, analyzes and checks both round trips without raising.

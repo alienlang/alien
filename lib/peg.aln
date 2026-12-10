@@ -53,11 +53,6 @@
   (type PegRule syn/PegRule)
   (type PegGrammar vm/PegGrammar)
 
-  ;; Internal worklist item for iterative O(1)-stack AST formatting.
-  (data FmtItem
-    (FNode (nd syn/PegNode))
-    (FLit (s str)))
-
   ;; ---------------------------------------------------------------------------
   ;; Forwarded limit, option, node, and error constructors/accessors
   ;; ---------------------------------------------------------------------------
@@ -403,23 +398,19 @@
 
   ;; Parses the full input string using grammar g and its compiled limits.
   (def peg-parse ((g PegGrammar) (input str)) -> (r/Result PegNode PegError)
-    (vm/vm-parse g input 0 (syn/pegparseopts-with-limits (syn/default-parse-opts) (vm/peggrammar-limits g))))
+    (vm/vm-parse g input 0 (syn/make-pegparseopts (vm/peggrammar-limits g) "" t 'leaf t)))
 
   ;; Parses a prefix of input using grammar g (full-match disabled).
   (def peg-parse-prefix ((g PegGrammar) (input str)) -> (r/Result PegNode PegError)
-    (let ((o (syn/pegparseopts-with-limits (syn/default-parse-opts) (vm/peggrammar-limits g))))
-      (vm/vm-parse g input 0 (syn/pegparseopts-with-full-match o nil))))
+    (vm/vm-parse g input 0 (syn/make-pegparseopts (vm/peggrammar-limits g) "" nil 'leaf t)))
 
   ;; Returns true iff grammar g matches the entire input string without raising.
   (def peg-match? ((g PegGrammar) (input str)) -> bool
-    (let ((o (syn/pegparseopts-with-limits (syn/default-parse-opts) (vm/peggrammar-limits g))))
-      (fx>= (vm/vm-match-at g input 0 o) 0)))
+    (fx>= (vm/vm-match-at g input 0 (syn/make-pegparseopts (vm/peggrammar-limits g) "" t 'leaf t)) 0))
 
   ;; Returns true iff grammar g matches a prefix of input starting at byte offset.
   (def peg-match-at? ((g PegGrammar) (input str) (offset i64)) -> bool
-    (let* ((o0 (syn/pegparseopts-with-limits (syn/default-parse-opts) (vm/peggrammar-limits g)))
-           (o (syn/pegparseopts-with-full-match o0 nil)))
-      (fx>= (vm/vm-match-at g input offset o) 0)))
+    (fx>= (vm/vm-match-at g input offset (syn/make-pegparseopts (vm/peggrammar-limits g) "" nil 'leaf t)) 0))
 
   ;; Finds all non-overlapping matches of grammar g across input under custom options in one shared-buffer VM pass.
   (def peg-find-all-opts ((g PegGrammar) (input str) (opts PegParseOpts)) -> (r/Result (list PegNode) PegError)
@@ -427,11 +418,10 @@
 
   ;; Finds all non-overlapping matches of grammar g across input with default options.
   (def peg-find-all ((g PegGrammar) (input str)) -> (r/Result (list PegNode) PegError)
-    (let ((o (syn/pegparseopts-with-limits (syn/default-parse-opts) (vm/peggrammar-limits g))))
-      (peg-find-all-opts g input o)))
+    (vm/vm-find-all g input (syn/make-pegparseopts (vm/peggrammar-limits g) "" nil 'leaf t)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Iterative O(1)-stack AST & error helpers
+  ;; Iterative O(1)-stack AST & error helpers (bounded-depth <= 64 direct recursion + O(1)-stack worklist)
   ;; ---------------------------------------------------------------------------
 
   ;; Returns node's text when materialized, otherwise safely slices input[start..end].
@@ -440,89 +430,147 @@
       (if (fx> (len txt) 0)
         txt
         (let* ((n (len input))
-               (s (syn/clamp-i64 (syn/pegnode-start nd) 0 n))
-               (e (syn/clamp-i64 (syn/pegnode-end nd) s n)))
+               (s0 (syn/pegnode-start nd))
+               (s (cond ((fx< s0 0) 0) ((fx> s0 n) n) (t s0)))
+               (e0 (syn/pegnode-end nd))
+               (e (cond ((fx< e0 s) s) ((fx> e0 n) n) (t e0))))
           (if (fx= s e) "" (sub input s e))))))
 
-  ;; Pushes child vector elements onto worklist in reverse so index 0 is popped first.
+  ;; Pushes child vector elements onto worklist in reverse so index 0 is popped first (depth > 64 fallback).
   (def- push-kids ((ch (vec PegNode)) (i i64) (wl (list PegNode))) -> (list PegNode)
     (if (fx< i 0) wl (push-kids ch (fx- i 1) (cons (vec-ref ch i) wl))))
 
-  ;; Iteratively counts all PegNodes in worklist wl using O(1) native stack.
-  (def- count-loop ((wl (list PegNode)) (acc i64)) -> i64
+  ;; Iterative fallback counter for trees deeper than 64 levels (O(1) native stack).
+  (def- count-wl ((wl (list PegNode)) (acc i64)) -> i64
     (if (null wl)
       acc
-      (let* ((nd (car wl))
-             (ch (syn/pegnode-children nd)))
-        (count-loop (push-kids ch (fx- (vec-len ch) 1) (cdr wl)) (fx+ acc 1)))))
+      (let* ((ch (syn/pegnode-children (car wl)))
+             (n (vec-len ch)))
+        (count-wl (if (fx= n 0) (cdr wl) (push-kids ch (fx- n 1) (cdr wl))) (fx+ acc 1)))))
 
-  ;; Total number of PegNodes in the AST rooted at nd (O(1) native stack).
-  (def peg-node-count ((nd PegNode)) -> i64
-    (count-loop (list nd) 0))
-
-  ;; Escapes quotes and backslashes when rendering a node's text inside peg-format-ast.
-  (def- esc-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  ;; Bounded-depth recursive node counter (zero heap alloc for depth <= 64; O(1)-stack fallback past depth 64).
+  (def- count-rec ((ch (vec PegNode)) (i i64) (n i64) (d i64) (acc i64)) -> i64
     (if (fx>= i n)
-      (strbuf-to-str (strbuf-push-byte! sb 34))
-      (let ((b (byte s i)))
+      acc
+      (let* ((cch (syn/pegnode-children (vec-ref ch i)))
+             (cn (vec-len cch)))
         (cond
-          ((fx= b 34) (esc-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((fx= b 92) (esc-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-          ((fx= b 10) (esc-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
-          ((fx= b 13) (esc-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
-          ((fx= b 9) (esc-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
-          (t (esc-str-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+          ((fx= cn 0) (count-rec ch (fx+ i 1) n d (fx+ acc 1)))
+          ((fx>= d 64) (count-rec ch (fx+ i 1) n d (count-wl (push-kids cch (fx- cn 1) nil) (fx+ acc 1))))
+          (t (count-rec ch (fx+ i 1) n d (count-rec cch 0 cn (fx+ d 1) (fx+ acc 1))))))))
 
-  ;; Pushes space-separated FNode items for children ch[0..k-1] onto formatting worklist wl.
-  (def- push-fmt-kids ((ch (vec PegNode)) (i i64) (wl (list FmtItem))) -> (list FmtItem)
-    (if (fx< i 0)
-      wl
-      (push-fmt-kids ch (fx- i 1) (cons (FLit " ") (cons (FNode (vec-ref ch i)) wl)))))
+  ;; Total number of PegNodes in the AST rooted at nd (O(1) native stack, zero heap alloc for depth <= 64).
+  (def peg-node-count ((nd PegNode)) -> i64
+    (let* ((ch (syn/pegnode-children nd))
+           (n (vec-len ch)))
+      (if (fx= n 0) 1 (count-rec ch 0 n 1 1))))
 
   ;; Byte budget of peg-format-ast: the 64 MiB string limit less the 3-byte "..." truncation marker.
   (def- fmt-ast-room () -> i64 67108861)
 
-  ;; Exact size esc-str-loop gives s[i..n) (acc counts the two quotes).
+  ;; Exact size esc-push! writes for s[i..n) (acc starts at 2 for the two quotes).
   (def- esc-len ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((b (byte s i)))
         (esc-len s (fx+ i 1) n (fx+ acc (if (or (fx= b 34) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9)) 2 1))))))
 
+  ;; Appends s[i..n) directly into sb, slicing plain runs and escaping quotes, backslashes, and whitespace controls.
+  (def- esc-push! ((s str) (i i64) (run i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx> n run) (strbuf-push-slice! sb s run n) sb)
+      (let ((b (byte s i)))
+        (if (or (fx= b 34) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9))
+          (let* (((s1 !strbuf) (if (fx> i run) (strbuf-push-slice! sb s run i) sb))
+                 ((s2 !strbuf) (strbuf-push-str! s1
+                                 (cond ((fx= b 34) "\\\"") ((fx= b 92) "\\\\")
+                                       ((fx= b 10) "\\n") ((fx= b 13) "\\r") (t "\\t")))))
+            (esc-push! s (fx+ i 1) (fx+ i 1) n s2))
+          (esc-push! s (fx+ i 1) run n sb)))))
+
   ;; Ends a rendering that would pass the budget with the "..." marker.
   (def- fmt-ast-trunc ((sb !strbuf)) -> str (strbuf-to-str (strbuf-push-str! sb "...")))
 
-  ;; Renders one leaf (" " quoted escaped text ")") within room bytes, or truncates. Escaping at most doubles the
-  ;; text, so the exact size is counted only when that bound does not fit.
-  (def- fmt-leaf ((txt str) (wl (list FmtItem)) (room i64) (sb !strbuf)) -> str
-    (if (and (fx> (fx+ (fx* 2 (len txt)) 4) room) (fx> (fx+ (esc-len txt 0 (len txt) 2) 2) room))
-      (fmt-ast-trunc sb)
-      (let ((q (esc-str-loop txt 0 (len txt) (strbuf-push-byte! (strbuf-new (fx+ (len txt) 2)) 34))))
-        (fmt-ast-loop wl (fx- room (fx+ 2 (len q))) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 32) q) 41)))))
+  ;; Appends node header "(lbl start..end" directly into sb with zero intermediate strings.
+  (def- push-node-head! ((sb !strbuf) (lbl str) (start i64) (end i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb 40))
+           ((s2 !strbuf) (strbuf-push-str! s1 lbl))
+           ((s3 !strbuf) (strbuf-push-byte! s2 32))
+           ((s4 !strbuf) (strbuf-push-i64! s3 start))
+           ((s5 !strbuf) (strbuf-push-str! s4 "..")))
+      (strbuf-push-i64! s5 end)))
 
-  ;; Iteratively renders a PegNode tree into a canonical S-expression string using O(1) native stack. Output stops at
-  ;; room bytes with a trailing "...", so a rendering never reaches the 64 MiB string limit (names and texts of
-  ;; caller-built nodes are unbounded).
-  (def- fmt-ast-loop ((wl (list FmtItem)) (room i64) (sb !strbuf)) -> str
-    (if (null wl)
+  ;; Bounded-depth direct !strbuf formatter for children ch[i..n); returns empty !strbuf sentinel on depth>=64 or truncation.
+  (def- fmt-kids-rec! ((ch (vec PegNode)) (i i64) (n i64) (d i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n)
+       (if (fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1)
+         (strbuf-clear! sb)
+         (strbuf-push-byte! sb 41)))
+      ((fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1) (strbuf-clear! sb))
+      (t
+       (let (((sb1 !strbuf) (fmt-node-rec! (vec-ref ch i) d (strbuf-push-byte! sb 32))))
+         (if (fx= (strbuf-len sb1) 0) sb1 (fmt-kids-rec! ch (fx+ i 1) n d sb1))))))
+
+  ;; Bounded-depth direct !strbuf node formatter (zero stack alloc for depth <= 64; empty !strbuf signals fallback).
+  (def- fmt-node-rec! ((nd PegNode) (d i64) (sb !strbuf)) -> !strbuf
+    (let* ((rnm (syn/pegnode-rule nd))
+           (lbl (if (fx= (len rnm) 0) "_" rnm))
+           (room (fx- (fmt-ast-room) (strbuf-len sb))))
+      (if (or (fx> (fx+ (len lbl) 48) room) (fx>= d 64))
+        (strbuf-clear! sb)
+        (let* (((sb1 !strbuf) (push-node-head! sb lbl (syn/pegnode-start nd) (syn/pegnode-end nd)))
+               (ch (syn/pegnode-children nd))
+               (nch (vec-len ch)))
+          (if (fx= nch 0)
+            (let* ((txt (syn/pegnode-text nd))
+                   (tn (len txt))
+                   (room1 (fx- (fmt-ast-room) (strbuf-len sb1))))
+              (if (and (fx> (fx+ (fx* 2 tn) 4) room1) (fx> (fx+ (esc-len txt 0 tn 2) 2) room1))
+                (strbuf-clear! sb1)
+                (strbuf-push-str! (esc-push! txt 0 0 tn (strbuf-push-str! sb1 " \"")) "\")")))
+            (fmt-kids-rec! ch 0 nch (fx+ d 1) sb1))))))
+
+  ;; Iterative O(1)-stack fallback formatter using (ch . next-idx) frames for trees > 64 deep or > 64 MiB.
+  (def- fmt-enter-wl! ((nd PegNode) (frames (list (pair (vec PegNode) i64))) (sb !strbuf)) -> str
+    (let* ((rnm (syn/pegnode-rule nd))
+           (lbl (if (fx= (len rnm) 0) "_" rnm))
+           (room (fx- (fmt-ast-room) (strbuf-len sb))))
+      (if (fx> (fx+ (len lbl) 48) room)
+        (fmt-ast-trunc sb)
+        (let* (((sb1 !strbuf) (push-node-head! sb lbl (syn/pegnode-start nd) (syn/pegnode-end nd)))
+               (ch (syn/pegnode-children nd)))
+          (if (fx= (vec-len ch) 0)
+            (let* ((txt (syn/pegnode-text nd))
+                   (tn (len txt))
+                   (room1 (fx- (fmt-ast-room) (strbuf-len sb1))))
+              (if (and (fx> (fx+ (fx* 2 tn) 4) room1) (fx> (fx+ (esc-len txt 0 tn 2) 2) room1))
+                (fmt-ast-trunc sb1)
+                (fmt-walk-wl! frames (strbuf-push-str! (esc-push! txt 0 0 tn (strbuf-push-str! sb1 " \"")) "\")"))))
+            (fmt-walk-wl! (cons (cons ch 0) frames) sb1))))))
+
+  ;; Walks explicit (children . next-idx) frames for O(1)-stack fallback formatting.
+  (def- fmt-walk-wl! ((frames (list (pair (vec PegNode) i64))) (sb !strbuf)) -> str
+    (if (null frames)
       (strbuf-to-str sb)
-      (match (car wl)
-        ((FLit s) (if (fx> (len s) room) (fmt-ast-trunc sb) (fmt-ast-loop (cdr wl) (fx- room (len s)) (strbuf-push-str! sb s))))
-        ((FNode nd)
-         (let* ((rnm (syn/pegnode-rule nd))
-                (lbl (if (fx= (len rnm) 0) "_" rnm))
-                (ch (syn/pegnode-children nd))
-                (nch (vec-len ch)))
-           (if (fx> (fx+ (len lbl) 48) room) (fmt-ast-trunc sb)
-             (let* ((hd (cat "(" lbl " " (str (syn/pegnode-start nd)) ".." (str (syn/pegnode-end nd))))
-                    ((sb1 !strbuf) (strbuf-push-str! sb hd)))
-               (if (fx= nch 0)
-                 (fmt-leaf (syn/pegnode-text nd) (cdr wl) (fx- room (len hd)) sb1)
-                 (fmt-ast-loop (push-fmt-kids ch (fx- nch 1) (cons (FLit ")") (cdr wl))) (fx- room (len hd)) sb1)))))))))
+      (let* ((fr (car frames))
+             (ch (car fr))
+             (idx (cdr fr)))
+        (cond
+          ((fx>= idx (vec-len ch))
+           (if (fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1)
+             (fmt-ast-trunc sb)
+             (fmt-walk-wl! (cdr frames) (strbuf-push-byte! sb 41))))
+          ((fx< (fx- (fmt-ast-room) (strbuf-len sb)) 1) (fmt-ast-trunc sb))
+          (t
+           (fmt-enter-wl! (vec-ref ch idx) (cons (cons ch (fx+ idx 1)) (cdr frames)) (strbuf-push-byte! sb 32)))))))
 
-  ;; Formats a PegNode tree as a compact canonical S-expression string (O(1) native stack). A rendering that would pass
-  ;; 67,108,861 bytes is cut before that point and ends in "...".
+  ;; Formats a PegNode tree as a compact canonical S-expression string (O(1) native stack, single !strbuf).
+  ;; A rendering that would pass 67,108,861 bytes is cut before that point and ends in "...".
   (def peg-format-ast ((nd PegNode)) -> str
-    (fmt-ast-loop (list (FNode nd)) (fmt-ast-room) (strbuf-new 64)))
+    (let (((sb !strbuf) (fmt-node-rec! nd 0 (strbuf-new 256))))
+      (if (fx> (strbuf-len sb) 0)
+        (strbuf-to-str sb)
+        (fmt-enter-wl! nd nil (strbuf-new 256)))))
 
   ;; Mixes a 60-bit FNV-1a-style hash step cleanly within fixnum range.
   (def- fnv-step ((h i64) (v i64)) -> i64
@@ -533,22 +581,43 @@
   (def- fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) h (fnv-str (fnv-step h (byte s i)) s (fx+ i 1) n)))
 
-  ;; Iteratively computes a deterministic 60-bit structural digest of a PegNode tree (O(1) native stack).
-  (def- digest-loop ((wl (list PegNode)) (h i64)) -> i64
+  ;; Folds one PegNode's fields into running hash h.
+  (def- hash-node ((h i64) (nd PegNode) (nch i64)) -> i64
+    (let* ((rnm (syn/pegnode-rule nd))
+           (h1 (fnv-str (fnv-step h 11) rnm 0 (len rnm)))
+           (h2 (fnv-step (fnv-step (fnv-step h1 (syn/pegnode-start nd)) (syn/pegnode-end nd)) nch))
+           (txt (syn/pegnode-text nd)))
+      (fnv-str h2 txt 0 (len txt))))
+
+  ;; Iterative fallback pre-order digest for trees deeper than 64 levels (O(1) native stack).
+  (def- digest-wl ((wl (list PegNode)) (h i64)) -> i64
     (if (null wl)
       h
       (let* ((nd (car wl))
              (ch (syn/pegnode-children nd))
              (nch (vec-len ch))
-             (h1 (fnv-str (fnv-step h 11) (syn/pegnode-rule nd) 0 (len (syn/pegnode-rule nd))))
-             (h2 (fnv-step (fnv-step (fnv-step h1 (syn/pegnode-start nd)) (syn/pegnode-end nd)) nch))
-             (txt (syn/pegnode-text nd))
-             (h3 (fnv-str h2 txt 0 (len txt))))
-        (digest-loop (push-kids ch (fx- nch 1) (cdr wl)) h3))))
+             (h1 (hash-node h nd nch)))
+        (digest-wl (if (fx= nch 0) (cdr wl) (push-kids ch (fx- nch 1) (cdr wl))) h1))))
+
+  ;; Bounded-depth recursive pre-order digest (zero heap alloc for depth <= 64; O(1)-stack fallback past depth 64).
+  (def- digest-rec ((ch (vec PegNode)) (i i64) (n i64) (d i64) (h i64)) -> i64
+    (if (fx>= i n)
+      h
+      (let* ((child (vec-ref ch i))
+             (cch (syn/pegnode-children child))
+             (cn (vec-len cch))
+             (h1 (hash-node h child cn)))
+        (cond
+          ((fx= cn 0) (digest-rec ch (fx+ i 1) n d h1))
+          ((fx>= d 64) (digest-rec ch (fx+ i 1) n d (digest-wl (push-kids cch (fx- cn 1) nil) h1)))
+          (t (digest-rec ch (fx+ i 1) n d (digest-rec cch 0 cn (fx+ d 1) h1)))))))
 
   ;; Computes a deterministic 60-bit structural digest of AST nd for cross-mode/cross-arch parity checks.
   (def peg-ast-digest ((nd PegNode)) -> i64
-    (digest-loop (list nd) 2166136261))
+    (let* ((ch (syn/pegnode-children nd))
+           (nch (vec-len ch))
+           (h0 (hash-node 2166136261 nd nch)))
+      (if (fx= nch 0) h0 (digest-rec ch 0 nch 1 h0))))
 
   ;; Joins expected token labels with ", ".
   (def- join-expected ((xs (list str)) (first bool) (sb !strbuf)) -> str
@@ -557,12 +626,16 @@
       (let (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ", "))))
         (join-expected (cdr xs) nil (strbuf-push-str! sb1 (car xs))))))
 
-  ;; Renders a human-readable diagnostic message from PegError.
+  ;; Renders a human-readable diagnostic message from PegError in one !strbuf.
   (def peg-format-error ((err PegError)) -> str
-    (cat "peg parse error at line " (str (syn/pegerror-line err))
-      ", col " (str (syn/pegerror-col err))
-      " (offset " (str (syn/pegerror-offset err)) "): expected "
-      (join-expected (syn/pegerror-expected err) t (strbuf-new 32))))
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new 64) "peg parse error at line "))
+           ((sb1 !strbuf) (strbuf-push-i64! sb0 (syn/pegerror-line err)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 ", col "))
+           ((sb3 !strbuf) (strbuf-push-i64! sb2 (syn/pegerror-col err)))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 " (offset "))
+           ((sb5 !strbuf) (strbuf-push-i64! sb4 (syn/pegerror-offset err)))
+           ((sb6 !strbuf) (strbuf-push-str! sb5 "): expected ")))
+      (join-expected (syn/pegerror-expected err) t sb6)))
 
   ;; ---------------------------------------------------------------------------
   ;; Built-in grammars: Self-Hosting PEG, RFC 8259 JSON, Left-Recursive Arithmetic
@@ -570,57 +643,7 @@
 
   ;; Returns the self-hosting PEG grammar of the peg grammar language itself (Ford 2004 + captures & cut).
   (def peg-self-grammar-src () -> str
-    (cat
-      "# Self-hosting PEG grammar of peg (Ford 2004 + named/anonymous captures and cut)\n"
-      "Grammar     <- Spacing <rule: Definition>+ EndOfFile\n"
-      "Definition  <- <name: Identifier> LEFTARROW <body: Expression>\n"
-      "Expression  <- <choice: Sequence (SLASH Sequence)*>\n"
-      "Sequence    <- <seq: Prefix+>\n"
-      "Prefix      <- <and: AND Prefix> / <not: NOT Prefix> / Suffix\n"
-      "Suffix      <- Primary (<star: STAR> / <plus: PLUS> / <opt: QUESTION>)*\n"
-      "Primary     <- <ref: Identifier> !LEFTARROW\n"
-      "             / OPEN Expression? CLOSE\n"
-      "             / <named_cap: LANGLE Identifier COLON Expression RANGLE>\n"
-      "             / <anon_cap: LBRACE Expression RBRACE>\n"
-      "             / <cut: CARET>\n"
-      "             / <literal: Literal>\n"
-      "             / <class: Class>\n"
-      "             / <any: DOT>\n"
-      "\n"
-      "Identifier  <- IdentStart IdentCont* Spacing\n"
-      "IdentStart  <- [a-zA-Z_]\n"
-      "IdentCont   <- IdentStart / [0-9]\n"
-      "\n"
-      "Literal     <- '\\'' (!'\\'' Char)* '\\'' Spacing\n"
-      "             / '\"' (!'\"' Char)* '\"' Spacing\n"
-      "Class       <- '[' '^'? (!']' Range)+ ']' Spacing\n"
-      "Range       <- Char '-' !']' Char / Char\n"
-      "Char        <- '\\\\' [nrt0'\"\\\\\\[\\]\\-]\n"
-      "             / '\\\\x' [0-9a-fA-F] [0-9a-fA-F]\n"
-      "             / !'\\\\' [^\\r\\n]\n"
-      "\n"
-      "LEFTARROW   <- '<-' Spacing\n"
-      "SLASH       <- '/' Spacing\n"
-      "AND         <- '&' Spacing\n"
-      "NOT         <- '!' Spacing\n"
-      "QUESTION    <- '?' Spacing\n"
-      "STAR        <- '*' Spacing\n"
-      "PLUS        <- '+' Spacing\n"
-      "OPEN        <- '(' Spacing\n"
-      "CLOSE       <- ')' Spacing\n"
-      "DOT         <- '.' Spacing\n"
-      "CARET       <- '^' Spacing\n"
-      "LANGLE      <- '<' Spacing\n"
-      "RANGLE      <- '>' Spacing\n"
-      "COLON       <- ':' Spacing\n"
-      "LBRACE      <- '{' Spacing\n"
-      "RBRACE      <- '}' Spacing\n"
-      "\n"
-      "Spacing     <- (Space / Comment)*\n"
-      "Comment     <- '#' (!EndOfLine .)* (EndOfLine / EndOfFile)\n"
-      "Space       <- [ \\t] / EndOfLine\n"
-      "EndOfLine   <- '\\r\\n' / '\\n' / '\\r'\n"
-      "EndOfFile   <- !.\n"))
+    "# Self-hosting PEG grammar of peg (Ford 2004 + named/anonymous captures and cut)\nGrammar     <- Spacing <rule: Definition>+ EndOfFile\nDefinition  <- <name: Identifier> LEFTARROW <body: Expression>\nExpression  <- <choice: Sequence (SLASH Sequence)*>\nSequence    <- <seq: Prefix+>\nPrefix      <- <and: AND Prefix> / <not: NOT Prefix> / Suffix\nSuffix      <- Primary (<star: STAR> / <plus: PLUS> / <opt: QUESTION>)*\nPrimary     <- <ref: Identifier> !LEFTARROW\n             / OPEN Expression? CLOSE\n             / <named_cap: LANGLE Identifier COLON Expression RANGLE>\n             / <anon_cap: LBRACE Expression RBRACE>\n             / <cut: CARET>\n             / <literal: Literal>\n             / <class: Class>\n             / <any: DOT>\n\nIdentifier  <- IdentStart IdentCont* Spacing\nIdentStart  <- [a-zA-Z_]\nIdentCont   <- IdentStart / [0-9]\n\nLiteral     <- '\\'' (!'\\'' Char)* '\\'' Spacing\n             / '\"' (!'\"' Char)* '\"' Spacing\nClass       <- '[' '^'? (!']' Range)+ ']' Spacing\nRange       <- Char '-' !']' Char / Char\nChar        <- '\\\\' [nrt0'\"\\\\\\[\\]\\-]\n             / '\\\\x' [0-9a-fA-F] [0-9a-fA-F]\n             / !'\\\\' [^\\r\\n]\n\nLEFTARROW   <- '<-' Spacing\nSLASH       <- '/' Spacing\nAND         <- '&' Spacing\nNOT         <- '!' Spacing\nQUESTION    <- '?' Spacing\nSTAR        <- '*' Spacing\nPLUS        <- '+' Spacing\nOPEN        <- '(' Spacing\nCLOSE       <- ')' Spacing\nDOT         <- '.' Spacing\nCARET       <- '^' Spacing\nLANGLE      <- '<' Spacing\nRANGLE      <- '>' Spacing\nCOLON       <- ':' Spacing\nLBRACE      <- '{' Spacing\nRBRACE      <- '}' Spacing\n\nSpacing     <- (Space / Comment)*\nComment     <- '#' (!EndOfLine .)* (EndOfLine / EndOfFile)\nSpace       <- [ \\t] / EndOfLine\nEndOfLine   <- '\\r\\n' / '\\n' / '\\r'\nEndOfFile   <- !.\n")
 
   ;; Compiles the built-in self-hosting PEG grammar.
   (def peg-compile-self () -> (r/Result PegGrammar str)
@@ -628,32 +651,7 @@
 
   ;; Returns a strict RFC 8259 JSON grammar with UTF-8 and UTF-16 surrogate-pair validation in pure PEG.
   (def peg-json-grammar-src () -> str
-    (cat
-      "# Strict RFC 8259 JSON grammar in pure PEG (validates UTF-8 & UTF-16 surrogates)\n"
-      "Json      <- WS Value WS\n"
-      "Value     <- Object / Array / String / Number / True / False / Null\n"
-      "Object    <- <object: '{' WS (Pair (WS ',' WS Pair)*)? WS '}'>\n"
-      "Pair      <- <pair: String WS ':' WS Value>\n"
-      "Array     <- <array: '[' WS (Value (WS ',' WS Value)*)? WS ']'>\n"
-      "String    <- <string: '\"' StrPart* '\"'>\n"
-      "StrPart   <- [\\x20-\\x21\\x23-\\x5b\\x5d-\\x7f]+\n"
-      "           / '\\\\' ([\"\\\\/bfnrt] / 'u' HighSurr '\\\\u' LowSurr / 'u' !HighSurr !LowSurr Hex4)\n"
-      "           / [\\xc2-\\xdf] [\\x80-\\xbf]\n"
-      "           / '\\xe0' [\\xa0-\\xbf] [\\x80-\\xbf]\n"
-      "           / [\\xe1-\\xec\\xee-\\xef] [\\x80-\\xbf] [\\x80-\\xbf]\n"
-      "           / '\\xed' [\\x80-\\x9f] [\\x80-\\xbf]\n"
-      "           / '\\xf0' [\\x90-\\xbf] [\\x80-\\xbf] [\\x80-\\xbf]\n"
-      "           / [\\xf1-\\xf3] [\\x80-\\xbf] [\\x80-\\xbf] [\\x80-\\xbf]\n"
-      "           / '\\xf4' [\\x80-\\x8f] [\\x80-\\xbf] [\\x80-\\xbf]\n"
-      "HighSurr  <- [dD] [89abAB] Hex Hex\n"
-      "LowSurr   <- [dD] [cdefCDEF] Hex Hex\n"
-      "Hex4      <- Hex Hex Hex Hex\n"
-      "Hex       <- [0-9a-fA-F]\n"
-      "Number    <- <number: '-'? ('0' / [1-9] [0-9]*) ('.' [0-9]+)? ([eE] [+-]? [0-9]+)?>\n"
-      "True      <- <true: 'true'>\n"
-      "False     <- <false: 'false'>\n"
-      "Null      <- <null: 'null'>\n"
-      "WS        <- [ \\t\\r\\n]*\n"))
+    "# Strict RFC 8259 JSON grammar in pure PEG (validates UTF-8 & UTF-16 surrogates)\nJson      <- WS Value WS\nValue     <- Object / Array / String / Number / True / False / Null\nObject    <- <object: '{' WS (Pair (WS ',' WS Pair)*)? WS '}'>\nPair      <- <pair: String WS ':' WS Value>\nArray     <- <array: '[' WS (Value (WS ',' WS Value)*)? WS ']'>\nString    <- <string: '\"' StrPart* '\"'>\nStrPart   <- [\\x20-\\x21\\x23-\\x5b\\x5d-\\x7f]+\n           / '\\\\' ([\"\\\\/bfnrt] / 'u' HighSurr '\\\\u' LowSurr / 'u' !HighSurr !LowSurr Hex4)\n           / [\\xc2-\\xdf] [\\x80-\\xbf]\n           / '\\xe0' [\\xa0-\\xbf] [\\x80-\\xbf]\n           / [\\xe1-\\xec\\xee-\\xef] [\\x80-\\xbf] [\\x80-\\xbf]\n           / '\\xed' [\\x80-\\x9f] [\\x80-\\xbf]\n           / '\\xf0' [\\x90-\\xbf] [\\x80-\\xbf] [\\x80-\\xbf]\n           / [\\xf1-\\xf3] [\\x80-\\xbf] [\\x80-\\xbf] [\\x80-\\xbf]\n           / '\\xf4' [\\x80-\\x8f] [\\x80-\\xbf] [\\x80-\\xbf]\nHighSurr  <- [dD] [89abAB] Hex Hex\nLowSurr   <- [dD] [cdefCDEF] Hex Hex\nHex4      <- Hex Hex Hex Hex\nHex       <- [0-9a-fA-F]\nNumber    <- <number: '-'? ('0' / [1-9] [0-9]*) ('.' [0-9]+)? ([eE] [+-]? [0-9]+)?>\nTrue      <- <true: 'true'>\nFalse     <- <false: 'false'>\nNull      <- <null: 'null'>\nWS        <- [ \\t\\r\\n]*\n")
 
   ;; Compiles the built-in RFC 8259 JSON grammar.
   (def peg-compile-json () -> (r/Result PegGrammar str)
@@ -661,18 +659,7 @@
 
   ;; Returns a left-recursive arithmetic expression grammar preserving exact precedence and left-associativity.
   (def peg-arith-grammar-src () -> str
-    (cat
-      "# Left-recursive arithmetic grammar (Warth et al. 2008 seed-growing)\n"
-      "Expr    <- WS Add WS\n"
-      "Add     <- <add: Add WS '+' WS Mul>\n"
-      "         / <sub: Add WS '-' WS Mul>\n"
-      "         / Mul\n"
-      "Mul     <- <mul: Mul WS '*' WS Unary>\n"
-      "         / <div: Mul WS '/' WS Unary>\n"
-      "         / Unary\n"
-      "Unary   <- <neg: '-' WS Unary> / Primary\n"
-      "Primary <- '(' WS Add WS ')' / <num: [0-9]+>\n"
-      "WS      <- [ \\t\\r\\n]*\n"))
+    "# Left-recursive arithmetic grammar (Warth et al. 2008 seed-growing)\nExpr    <- WS Add WS\nAdd     <- <add: Add WS '+' WS Mul>\n         / <sub: Add WS '-' WS Mul>\n         / Mul\nMul     <- <mul: Mul WS '*' WS Unary>\n         / <div: Mul WS '/' WS Unary>\n         / Unary\nUnary   <- <neg: '-' WS Unary> / Primary\nPrimary <- '(' WS Add WS ')' / <num: [0-9]+>\nWS      <- [ \\t\\r\\n]*\n")
 
   ;; Compiles the built-in left-recursive arithmetic grammar.
   (def peg-compile-arith () -> (r/Result PegGrammar str)
