@@ -30,9 +30,11 @@
           (set! i (+ i 1)))
         (return (bit-xor crc 4294967295))))
 
-    ;; Validates one AOSC slot entry (idx 0 = Slot A at off 25/26, idx 1 = Slot B at off 27/28).
+    ;; Validates one AOSC slot tuple (idx 0 = A, 1 = B) matching lib/os_boot_ctl.aln slot-fields-ok-p verbatim:
+    ;;   st == 0 (EMPTY): tr == 0 && rel_or == 0 && svn == 0 && rseq == 0
+    ;;   st in 1..3 (PENDING/GOOD/BAD): 0 <= tr <= 7 && rel_or != 0 && svn >= 1 && rseq >= 1
     (def s1_aosc_slot_ok ((buf (slice u8)) (idx i64)) -> i64
-      (if (or (< (len buf) 128) (u> idx 1)) (return 0))
+      (if (or (!= (len buf) 128) (u> idx 1)) (return 0))
       (let* ((st i64 (at buf (if (= idx 0) 25 27)))
              (tr i64 (at buf (if (= idx 0) 26 28)))
              (ro i64 (if (= idx 0) 32 64))
@@ -41,16 +43,14 @@
              (rel_or i64 (bit-or (bit-or (load-u64 buf ro) (load-u64 buf (+ ro 8)))
                                  (bit-or (load-u64 buf (+ ro 16)) (load-u64 buf (+ ro 24))))))
         (if (or (> st 3) (> tr 7) (u> rseq 4503599627370495)) (return 0))
-        (if (= st 0) (if (or (!= tr 0) (!= rel_or 0) (!= svn 0) (!= rseq 0)) (return 0)))
-        (if (and (= st 1) (or (< tr 1) (> tr 7) (= rel_or 0) (= svn 0) (= rseq 0))) (return 0))
-        (if (and (= st 2) (or (!= tr 1) (= rel_or 0) (= svn 0) (= rseq 0))) (return 0))
-        (if (and (= st 3) (!= tr 0)) (return 0))
-        (return 1)))
+        (if (= st 0)
+          (return (if (and (= tr 0) (= rel_or 0) (= svn 0) (= rseq 0)) 1 0)))
+        (return (if (and (!= rel_or 0) (!= svn 0) (!= rseq 0)) 1 0))))
 
-    ;; Validates a 128-byte AOSC record (magic "AOSC", ver=1, flags<=15, seq bounds, CRC32C).
+    ;; Validates an exact 128-byte AOSC record (magic "AOSC", ver=1, flags<=15, seq bounds, CRC32C).
     ;; Returns 0 if valid, -1 if invalid.
     (def s1_aosc_valid ((buf (slice u8))) -> i64
-      (if (< (len buf) 128) (return -1))
+      (if (!= (len buf) 128) (return -1))
       (if (!= (call-leaf s1_crc32c buf 124) (load-u32 buf 124)) (return -1))
       (if (or (!= (load-u32 buf 0) 1129533249) (!= (load-u16 buf 4) 1) (> (load-u16 buf 6) 15)) (return -1))
       (if (or (!= (at buf 29) 0) (!= (at buf 30) 0) (!= (at buf 31) 0) (!= (load-u32 buf 120) 0)) (return -1))
@@ -62,7 +62,8 @@
         (if (or (= (call-leaf s1_aosc_slot_ok buf 0) 0) (= (call-leaf s1_aosc_slot_ok buf 1) 0)) (return -1))
         (return 0)))
 
-    ;; Dual-mirror AOSC selection: returns 1 if Mirror A wins, 2 if Mirror B wins, 0 if both invalid.
+    ;; Dual-mirror AOSC selection matching lib/os_boot_ctl.aln steering table:
+    ;;   returns 1 if Mirror A wins, 2 if Mirror B wins, 0 if both invalid, -1 if equal bcb_seq with differing bytes (conflict).
     (def s1_aosc_select ((ma (slice u8)) (mb (slice u8))) -> i64
       (let* ((va i64 (call-leaf s1_aosc_valid ma))
              (vb i64 (call-leaf s1_aosc_valid mb)))
@@ -71,8 +72,14 @@
         (if (and (!= va 0) (= vb 0)) (return 2))
         (let* ((sa i64 (load-u64 ma 8))
                (sb i64 (load-u64 mb 8)))
-          (if (u>= sa sb) (return 1))
-          (return 2))))
+          (if (u> sa sb) (return 1))
+          (if (u> sb sa) (return 2))
+          ;; Equal bcb_seq: byte-exact match selects Mirror A; divergence signals reset-conflict (-1).
+          (let ((i i64 0))
+            (while (< i 128)
+              (if (!= (at ma i) (at mb i)) (return -1))
+              (set! i (+ i 1))))
+          (return 1))))
 
     ;; Formal Root 5 (exact match with lib/os_boot_access.aln os-ba-slot-bootable). Returns 1 or 0.
     (def s1_ba_slot_bootable ((st i64) (tr i64) (ok i64)) -> i64
@@ -158,37 +165,51 @@
           (return 0))
         (return 1)))
 
-    ;; SPINE-9 (k): B.13 BootHandoff binary carrier validation (>= 256 bytes).
-    ;; Layout (little-endian):
-    ;;   0..8   : magic "AOSHND1\0" (0x0031444E48534F41 = 13867376870379329)
-    ;;   8..12  : version == 1
-    ;;   12..16 : struct_size == 256
-    ;;   16..20 : choice (0..3)
-    ;;   20..24 : mode (1=VENDOR, 2=SELF-HOSTED)
-    ;;   24..32 : boot_count (>= 1)
-    ;;   32..40 : kernel_entry (page-aligned, non-zero)
-    ;;   40..48 : secret_page_phys (page-aligned, non-zero)
-    ;;   48..56 : peak_working_mem (1..458752, <= 448 KiB)
-    ;;   56..64 : flags (bit 0 = pcr12_closed, bit 1 = crb_retired)
-    ;;  252..256: CRC32C of bytes 0..252.
+    ;; Appendix B.13 BootHandoff wire header + fixed scalar prefix validator (matching lib/os_boot_codec.aln):
+    ;;   0..4  : u32_le(version == 1)
+    ;;   4..8  : u32_le(total_len) with 80 <= total_len <= 262144 and total_len == len(buf)
+    ;;   8..16 : u64_le(choice in 0..3)
+    ;;  16..24 : u64_le(mode in 1..2)
+    ;;  24..32 : u64_le(boot_count >= 1)
+    ;;  32..40 : u64_le(kernel_entry, non-zero page-aligned)
+    ;;  40..48 : u64_le(secret_page_phys, non-zero page-aligned)
+    ;;  48..56 : u64_le(peak_working_mem, 1..458752)
+    ;;  56..64 : u64_le(flags, bits 0..1 == 3: pcr12_closed & crb_retired)
     ;; Returns 1 if valid, 0 if invalid.
     (def s1_handoff_b13_check ((buf (slice u8))) -> i64
-      (if (< (len buf) 256) (return 0))
-      (if (!= (load-u64 buf 0) 13867376870379329) (return 0))
-      (if (or (!= (load-u32 buf 8) 1) (!= (load-u32 buf 12) 256)) (return 0))
-      (let* ((choice i64 (load-u32 buf 16))
-             (mode i64 (load-u32 buf 20))
-             (bcnt i64 (load-u64 buf 24))
-             (kentry i64 (load-u64 buf 32))
-             (spage i64 (load-u64 buf 40))
-             (peak i64 (load-u64 buf 48))
-             (flags i64 (load-u64 buf 56)))
-        (if (or (> choice 3) (< mode 1) (> mode 2) (u< bcnt 1)) (return 0))
-        (if (or (= kentry 0) (!= (bit-and kentry 4095) 0)) (return 0))
-        (if (or (= spage 0) (!= (bit-and spage 4095) 0)) (return 0))
-        (if (or (u< peak 1) (u> peak 458752)) (return 0))
-        (if (!= (bit-and flags 3) 3) (return 0))
-        (if (!= (call-leaf s1_crc32c buf 252) (load-u32 buf 252)) (return 0))
+      (if (< (len buf) 80) (return 0))
+      (let* ((ver i64 (load-u32 buf 0))
+             (tlen i64 (load-u32 buf 4)))
+        (if (or (!= ver 1) (< tlen 80) (> tlen 262144) (!= tlen (len buf))) (return 0))
+        (let* ((choice i64 (load-u64 buf 8))
+               (mode i64 (load-u64 buf 16))
+               (bcnt i64 (load-u64 buf 24))
+               (kentry i64 (load-u64 buf 32))
+               (spage i64 (load-u64 buf 40))
+               (peak i64 (load-u64 buf 48))
+               (flags i64 (load-u64 buf 56)))
+          (if (or (u> choice 3) (< mode 1) (> mode 2) (u< bcnt 1)) (return 0))
+          (if (or (= kentry 0) (!= (bit-and kentry 4095) 0)) (return 0))
+          (if (or (= spage 0) (!= (bit-and spage 4095) 0)) (return 0))
+          (if (or (u< peak 1) (u> peak 458752)) (return 0))
+          (if (!= (bit-and flags 3) 3) (return 0))
+          (return 1))))
+
+    ;; Appendix B.13 Secret Page wire framing validator (matching lib/os_boot_codec.aln bpk-secret-page-decode):
+    ;;   u32_le(count) || count * (u32_le(kind in 1..6) || 32 B key material)
+    ;; Verifies count in 1..6, exact length == 4 + count * 36, each kind in 1..6, and non-zero 32-byte payload.
+    (def s1_secret_page_b13_check ((buf (slice u8))) -> i64
+      (if (< (len buf) 40) (return 0))
+      (let ((cnt i64 (load-u32 buf 0)))
+        (if (or (< cnt 1) (> cnt 6) (!= (len buf) (+ 4 (* cnt 36)))) (return 0))
+        (let ((i i64 0))
+          (while (< i cnt)
+            (let* ((off i64 (+ 4 (* i 36)))
+                   (kind i64 (load-u32 buf off))
+                   (or32 i64 (bit-or (bit-or (load-u64 buf (+ off 4)) (load-u64 buf (+ off 12)))
+                                     (bit-or (load-u64 buf (+ off 20)) (load-u64 buf (+ off 28))))))
+              (if (or (< kind 1) (> kind 6) (= or32 0)) (return 0)))
+            (set! i (+ i 1))))
         (return 1)))
 
     ;; SPINE-9 (m): Allowlist disjointness & Stage-1 scrub safety check.

@@ -4,45 +4,45 @@
   <text x="20" y="36" fill="#f0f6fc" font-size="16.5" font-weight="700">AlienOS Boot, Pkg &amp; Keystore (p50)</text>
   <text x="20" y="56" fill="#8b949e" font-size="13">x86-64 -O2 &amp; Wasm32 (Node v24, 138 KiB gz)</text>
   <text x="20" y="86" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: SIG-HYBRID-1 Verify</text>
-  <text x="20" y="106" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 205.08 us</text>
+  <text x="20" y="106" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 206.60 us</text>
   <text x="366" y="106" text-anchor="end" fill="#8b949e" font-size="14.2">Target: &lt;= 300 us</text>
   <rect x="20" y="112" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="112" width="236.53" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="112" width="238.28" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="125" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="125" width="346.00" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="152" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: BlobRef 1 MiB Verify</text>
-  <text x="20" y="172" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 0.92 ms/MiB</text>
+  <text x="20" y="172" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 0.91 ms/MiB</text>
   <text x="366" y="172" text-anchor="end" fill="#8b949e" font-size="14.2">Target: &lt;= 1.50 ms</text>
   <rect x="20" y="178" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="178" width="212.91" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="178" width="209.79" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="191" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="191" width="346.00" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="218" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: Stage 1 (4 env + 2 MiB)</text>
-  <text x="20" y="238" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 3.51 ms</text>
+  <text x="20" y="238" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 3.35 ms</text>
   <text x="366" y="238" text-anchor="end" fill="#8b949e" font-size="14.2">Target: &lt;= 8.00 ms</text>
   <rect x="20" y="244" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="244" width="151.73" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="244" width="145.01" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="257" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="257" width="346.00" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="284" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: Keystore HKDF Subkey</text>
-  <text x="20" y="304" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 8.28 us</text>
+  <text x="20" y="304" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 7.05 us</text>
   <text x="366" y="304" text-anchor="end" fill="#8b949e" font-size="14.2">Target: &lt;= 20 us</text>
   <rect x="20" y="310" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="310" width="143.33" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="310" width="122.03" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="323" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="323" width="346.00" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="350" fill="#f0f6fc" font-size="14.5" font-weight="600">Native: os_init RAM Launch</text>
-  <text x="20" y="370" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 15.48 us</text>
+  <text x="20" y="370" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 17.65 us</text>
   <text x="366" y="370" text-anchor="end" fill="#8b949e" font-size="14.2">Target: &lt;= 2000 us</text>
   <rect x="20" y="376" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="376" width="2.68" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="376" width="3.05" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="389" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="389" width="346.00" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="416" fill="#f0f6fc" font-size="14.5" font-weight="600">Wasm32: SIG-HYBRID-1 (Node v24)</text>
-  <text x="20" y="436" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 1.67 ms</text>
+  <text x="20" y="436" fill="#58a6ff" font-size="14.2" font-weight="600">Measured: 2.24 ms</text>
   <text x="366" y="436" text-anchor="end" fill="#8b949e" font-size="14.2">Target: &lt;= 4.00 ms</text>
   <rect x="20" y="442" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="442" width="144.57" height="9" rx="4" fill="#58a6ff"/>
+  <rect x="20" y="442" width="193.71" height="9" rx="4" fill="#58a6ff"/>
   <rect x="20" y="455" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="455" width="346.00" height="9" rx="4" fill="#6e7681"/>
 </svg>
