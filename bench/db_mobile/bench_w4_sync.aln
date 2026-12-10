@@ -143,7 +143,7 @@
            nil))
         (_ nil)))))
 
-;; Assert exact post-sync convergence on root fingerprint summary and sampled rows.
+;; Assert exact post-sync convergence across root fingerprint summary and EVERY single row [1..want-n].
 (def- assert-converged ((ra sy/SyncReplica) (rb sy/SyncReplica) (want-n i64)) -> bool
   (match (sy/sync-replica-root-summary ra 1)
     ((res/Err _) nil)
@@ -153,8 +153,7 @@
        ((res/Ok sb)
         (and (fx= (ft/fpsummary-count sa) want-n)
              (ft/fpsummary-eq sa sb)
-             (check-rows-equal ra rb 1 want-n 97)
-             (check-rows-equal ra rb want-n want-n 1)))))))
+             (check-rows-equal ra rb 1 want-n 1)))))))
 
 ;; Entrypoint: seed 2,000 shared + 10,000 divergent rows, reconcile via ADMC, verify, print JSON.
 (def main () -> i64 (!io !fs-ro !try)

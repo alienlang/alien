@@ -79,7 +79,21 @@
         (print "[PASS] W4 10,000-row plaintext ADMC sync converged")
         out))))
 
-;; CLI entrypoint: parse optional `-- <root> <alien-bin>`, run W3 + W4, write results_w3w4.json.
+;; Execute the W3 durable and W4 sync benchmarks inside temporary directory tmp.
+(def- run-w3w4-in-tmp ((root str) (alien-bin str) (tmp str) (cc str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (if (not (probe-cc-sqlite tmp cc))
+    (progn (print "[SKIP] db_mobile w3w4 bench: libsqlite3-dev not found") 0)
+    (let* ((w3 (run-w3-durable root alien-bin tmp cc))
+           (w4 (run-w4-sync root alien-bin tmp))
+           (out-path (sh/path-join root "bench/db_mobile/results_w3w4.json"))
+           (doc (cat "{\n  \"suite\": \"alien-db-mobile-w3-durable-and-w4-sync\",\n"
+                     "  \"w3_durable_oltp\": " w3 ",\n"
+                     "  \"w4_sync_10k\": " w4 "\n}\n"))
+           (_w (sh/write-atomic out-path doc nil)))
+      (print (cat "[OK] Wrote " out-path))
+      0)))
+
+;; CLI entrypoint: parse optional `-- <root> <alien-bin>`, run W3 + W4 with guaranteed cleanup, write JSON.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((raw-args (sys-argv))
          (args0 (if (null raw-args) nil (cdr raw-args)))
@@ -98,18 +112,9 @@
        (let ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_dbm_w3w4.XXXXXX") "")))
          (if (not (fx= (at mk 0) 0))
            (error "mktemp -d failed")
-           (let ((tmp (s/trim (at mk 1))))
-             (if (not (probe-cc-sqlite tmp cc))
-               (let ((_rm (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))
-                 (print "[SKIP] db_mobile w3w4 bench: libsqlite3-dev not found")
-                 0)
-               (let* ((w3 (run-w3-durable root alien-bin tmp cc))
-                      (w4 (run-w4-sync root alien-bin tmp))
-                      (out-path (sh/path-join root "bench/db_mobile/results_w3w4.json"))
-                      (doc (cat "{\n  \"suite\": \"alien-db-mobile-w3-durable-and-w4-sync\",\n"
-                                "  \"w3_durable_oltp\": " w3 ",\n"
-                                "  \"w4_sync_10k\": " w4 "\n}\n"))
-                      (_w (sh/write-atomic out-path doc nil))
-                      (_rm (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))
-                 (print (cat "[OK] Wrote " out-path))
-                 0)))))))))
+           (let* ((tmp (s/trim (at mk 1)))
+                  (tr (xa-try (lambda () -> i64 (run-w3w4-in-tmp root alien-bin tmp cc))))
+                  (_rm (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))
+             (if (eq (at tr 0) 'ok)
+               (at tr 1)
+               (progn (print-err (cat "[FAIL] run_w3w4_bench: " (str (at tr 1)))) 1)))))))))
