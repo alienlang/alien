@@ -1,0 +1,341 @@
+;;; bench/media/w10_holdout_oracle.aln -- Wave 10 JPEG decode fixture & 186-execution encode holdout oracle.
+;;; Compiles to a native binary and verifies 7 digest-pinned JPEG decode fixtures (incl. non-APP14 CMYK and
+;;; EXIF orientation=6) plus 186 JPEG encode case-mode executions (incl. restart-interval boundary cases)
+;;; against both plain and ASan/UBSan libjpeg-turbo 3.1.0 with 0 warnings and 0-diff pixel SHA-256.
+
+(import str :as s)
+(import sh :as sh)
+(import result :as res)
+(import image :as img)
+(import jpeg :as jpeg)
+(import jpeg_enc :as je)
+
+;; Encodes one byte as two lowercase hex digits.
+(def- hex-byte ((b i64)) -> str
+  (let ((hx "0123456789abcdef"))
+    (cat (sub hx (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub hx (fxand b 15) (fx+ (fxand b 15) 1)))))
+
+;; Hex-encodes SHA-256 of raw byte string s.
+(def- sha256-hex ((s str)) -> str
+  (let ((d (sha256 s)))
+    (sha-hex-go d 0 (len d) (strbuf-new 64))))
+
+;; Tail-recursive hex loop for sha256-hex.
+(def- sha-hex-go ((d str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (sha-hex-go d (fx+ i 1) n (strbuf-push-str! sb (hex-byte (byte d i))))))
+
+;; Converts a u8-vec to a str for hashing.
+(def- u8-to-str ((u u8-vec)) -> str
+  (u8-str-go u 0 (u8-vec-len u) (strbuf-new (u8-vec-len u))))
+
+;; Tail-recursive u8-vec -> str copy.
+(def- u8-str-go ((u u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (u8-str-go u (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref u i)))))
+
+;; Value of one lowercase hex digit.
+(def- hex-val ((b i64)) -> i64
+  (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Decodes lowercase hex into raw bytes using affine strbuf.
+(def- unhex-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= (fx+ i 1) n)
+    (strbuf-to-str sb)
+    (let ((b (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))))
+      (unhex-loop h (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Converts a lowercase hex string into raw bytes.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 (len h) (strbuf-new (fxshr (len h) 1))))
+
+;; Lowercase hex SHA-256 of an Image's raw pixel bytes.
+(def- img-sha ((im img/Image)) -> str
+  (sha256-hex (u8-to-str (img/image-bytes im))))
+
+;; Geometry string "WxHxCx8" of an Image.
+(def- img-meta ((im img/Image)) -> str
+  (cat (str (img/image-width im)) "x" (str (img/image-height im)) "x"
+       (str (img/image-channels im)) "x" (str (img/image-depth im))))
+
+;; Embedded 1x1 baseline 4:2:0 JPEG fixture.
+(def- fx-odd-1x1 () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514"
+         "ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+         "ffc00011080001000103012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffc4001f0100030101010101010101010000000000000102030405060708090a0b"
+         "ffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+         "ffda000c03010002110311003f00f60a28a2be28ff0031cfffd9")))
+
+;; Embedded 3x19 progressive 4:2:0 JPEG fixture.
+(def- fx-odd-3x19 () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1e"
+         "ffdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e"
+         "ffc20011080013000303012200021101031101ffc4001500010100000000000000000000000000000005ffc4001501010100000000000000000000000000000405ffda000c03010002100310000001b0a49c8a812a"
+         "ffc400191001000203000000000000000000000000020103001221ffda0008010100010502b04ecabec839ffc4001c11000104030100000000000000000000000100030471021433b1ffda0008010301013f0184d0d76e878a270c282f"
+         "ffc4001b11000104030000000000000000000000000100020311324191ffda0008010201013f0113bab7d09b0455885fffc40018100100030100000000000000000000000000314181a2ffda0008010100063f02b472c7"
+         "ffc4001a100002030101000000000000000000000000011121314151ffda0008010100013f21972b738621429e3afc3fffda000c030100020003000000103bef"
+         "ffc4001a1101000105000000000000000000000000010011316181f0ffda0008010301013f1011535611bdd627ffc40018110002030000000000000000000000000000011121b1ffda0008010201013f1088b134b823"
+         "ffc4001b10010001050100000000000000000000000100112141619151ffda0008010100013f104385f4f0c1b99024e4d4456a2f19b9ffd9")))
+
+;; Embedded 17x19 CMYK Adobe transform=0 JPEG fixture.
+(def- fx-cmyk-app14 () -> str
+  (unhex
+    (cat "ffd8ffee000e41646f626500640000000000ffdb0043000403030303020403030304040405060a06060505060c0809070a0e0c0f0e0e0c0d0d0f1116130f1015110d0d131a131517181919190f121b1d1b181d16181918"
+         "ffc000140800130011044322004d11005911004b1100ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffda000e0443004d0059004b00003f00fa57c75e23e64fde7ebfe7fce3db1f32f8e7c45feb3127d307e98e9ff01e9fece31f2edeff00c75e22ff005bf3faff009ff3ff00d63f3378efc45feb7e7f5ff3dfd4faf53d72449f2b7c27d70dbea70445c8c48a3f26847f4a41d576e72065768db81fec83f757d5cf26be9ff13eaff7fe7a4ff8482d7d6d7f283ff8dd15e57ff0934bff003f127fdfc7ff00e48a2bdb3fe122ff00a69fad56f2b4cff9e1a17fe086e7fc6b88fed66fefd7d53e389e62ce0c8dd71fa8ff00135f3378da7999c8691be62a0fe263cffe86dfa7a0c1457cd5e0124788a1c123e75ffd191d5ad3bf7d268025fde0b8b699e6ddcf9ac3a16f523b135a1e26272fc9af29fb54dea9ff007c2ff8514515eb7b9bfbc7f3af9eff00e137f1a7fd0ddaf7fe0c25ff00e2ab88dcdfde3f9d7fffd9")))
+
+;; Embedded 17x19 4-component CMYK JPEG fixture WITHOUT Adobe APP14 marker (tests default CMYK inversion parity).
+(def- fx-cmyk-no-app14 () -> str
+  (let ((raw (fx-cmyk-app14)))
+    (cat (sub raw 0 2) (sub raw 18 (len raw)))))
+
+;; Embedded 33x29 grayscale JPEG with DRI=3 restart markers.
+(def- fx-gray-dri () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1e"
+         "ffc0000b08001d002101011100ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffdd00040003ffda0008010100003f00f98b46b0e30e060202e25ce36f18f33fe99fa639aef345d3baf98bfc23ccf3bfbbdbcdc7f07f771cfad77ba2e9ff007bcc5ec3ccf3fd3b79b8fe1feee3f1afffd0d9d174efbde62f61e6f9fe9dbcec76feee3f1ae9ff00b3aeff00bbacfe6b5f27e83a76dd9b576ed3b9767cfb49ea57fbec7ba76affd1e3341d3b6ecdabb769caec1bf693d4affcf463dd7f86bbed034edbe5ed5dbb0e5767cfb09ea53fe7a13dc1fbb5dee81a76df2f6aedd9f7767cfb33d767fcf427b83f76bfffd2f68fec98bfe7d6cbff00038d7cada069d9d9b5776e3b5767c9b88ea13fb8feafdebbdd034edde5ed5ddb8e1767c9b88ea13fb8c3bb1fbd5fffd3ee740d3b7797b5776e384f2fe4dc47509ff3cc8ee4fdeaef740d3b7797b1776ffb9e5fc9bf1d767fcf323b93f7aba0fb1c3ff3dac3ff00004d7fffd4c8d2ad634171b8799e55ba48dbbfe5aa9e88dfec8ed8e6bbdd2ed638c5cee1e6f950c6efbffe5a83d11bd876c62bbdd32d638c5d6ffdef931c6cfbff00e5b06e8adecbdb18afffd5fa834eb58e3fb506fdef94b1972fff002db7740dfeef6c62ba3fb33ffcfe5c7e6bfe15ffd9")))
+
+;; Embedded 23x17 JPEG with little-endian EXIF orientation=6.
+(def- fx-exif6-le () -> str
+  (unhex
+    (cat "ffd8ffe000104a46494600010100000100010000ffe1002245786966000049492a0008000000010012010300010000000600000000000000"
+         "ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514"
+         "ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+         "ffc00011080011001703012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0b"
+         "ffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9fa"
+         "ffc4001f0100030101010101010101010000000000000102030405060708090a0b"
+         "ffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9fa"
+         "ffda000c03010002110311003f00f725d0bcf0a4aeecb2fa1cfce79f43d719fba3a73f76b16efc3dfb9cedfe00d9cffb118ce4fe5b8fd00fe1af54d3f4cf302f19c90d9e0e707afa1f4c9f947419fbb515cf87f30676e309bb39ff0062319c9fcb71e7b01fc35f994331709eaffadeff00afab8a3f9a783b2b70a914d1e3573e1ed9700e366d7ce73b76fcd30ce4fddf4c9e4f4f947cb457a85cf87fcab8048d9b5fae766df9a6ee7eeffe847fd91f2d15e87f6c7b3d3db38792575dbf0dbe57ea7f6165f975f0f1d0ed6d7efdc7fd758fff00450abafd7fedecff00e884a28af919ff00bd3ff17fee5aa7f3970b7c71f55f9232d3fe3f6c7febbbff0029a8a28afb9e18ff007497ac3ff4d533fab30bfc18fcff00367fffd9")))
+
+;; Embedded 17x19 progressive YCCK Adobe transform=2 JPEG fixture.
+(def- fx-ycck-prog () -> str
+  (unhex
+    (cat "ffd8ffee000e41646f626500640000000002ffdb0043000403030303020403030304040405060a06060505060c0809070a0e0c0f0e0e0c0d0d0f1116130f1015110d0d131a131517181919190f121b1d1b181d16181918"
+         "ffc200140800130011044322004d11005911004b1100ffc4001a000003000301000000000000000000000000060701030504ffda000e0443004d0059004b00000001a54c982652ac53c15476d7c4aa4cc26bb7d0a8036cf787"
+         "ffc400191000030101010000000000000000000000000104140212ffda0008014300010502ba82ea0d1c97505d41a597365ad9e99fffc4001a100002020300000000000000000000000000030405121434ffda0008014d00010502a97e2cd820741f"
+         "ffc4001a100002020300000000000000000000000000030104111421ffda000801590001050230b17d9ddba7ffc4001810000203000000000000000000000000000004031013ffda0008014b000105026653519a"
+         "ffc400201000010302070000000000000000000000000121f0103132428191a1d1e2ffda0008014300063f025715ccbc7428b24d712efe8b978d4fffc4001b1000020105000000000000000000000000000110314161d1f0ffda0008014d00063f024b3a2a2eba8f"
+         "ffc4001e10000104010500000000000000000000000001020311931221313461ffda0008015900063f02388303882f7d4d5bf4edcf914fffc40014100100000000000000000000000000000020ffda0008014b00063f021f"
+         "ffc4001e100002000603000000000000000000000000011121516191f071a1f1ffda0008014300013f2133536dd5a03ab8ae1ec045b987dcda70d659c7847fffc4001c100002000700000000000000000000000000011011214151a1b1ffda0008014d00013f21a8d6761b7d04de4f"
+         "ffc4001f100000040701000000000000000000000000115161011021418191c1f0ffda0008015900013f2142c1534907934ea13dce3d6747ffc4001a100002020300000000000000000000000000110151213141ffda0008014b00013f21df91ecec7367"
+         "ffda000e0443004d0059004b00000010de12005fffc4002510000102040407000000000000000000000111f000315161214171a1108191b1c1d1e1ffda0008014300013f10c5f236964ca6843a24bb3424173a22dcdbf877b79d4d6666a470222826626e3d982918801e654ea5025c7ad1"
+         "ffc4001a10010003000300000000000000000000000100119161c1f0ffda0008014d00013f1045d94181d4f171250a48e46cffc4001f100001040007000000000000000000000001001121311041516181c1f0ffda0008015900013f10172380ec406c3c87257bded44c56a3547511913842"
+         "ffc4001a100002020300000000000000000000000000011011216191ffda0008014b00013f108f2cef366c74ffd9")))
+
+;; Deterministic synthetic raster generator (w x h x ch) seeded by seed.
+(def- make-raster ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+  (let* ((n (fx* (fx* w h) ch))
+         (v (fill-raster (u8-vec-make n 0) 0 n seed)))
+    (match (img/image-make w h ch 8 v)
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat "w10_holdout_oracle: image-make failed: " e))))))
+
+;; Fills u8-vec with deterministic gradient + noise pattern.
+(def- fill-raster ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (b (fxand (fx+ (fxshr ns 16) i) 255)))
+      (fill-raster (u8-vec-set v i b) (fx+ i 1) n ns))))
+
+;; List of 7 digest-pinned JPEG decode fixtures: (name bytes want-meta).
+(def- decode-fixtures () -> (list (list any))
+  (list (list "fx_odd_1x1" (fx-odd-1x1) "1x1x3x8")
+        (list "fx_odd_3x19" (fx-odd-3x19) "3x19x3x8")
+        (list "fx_cmyk_app14" (fx-cmyk-app14) "17x19x4x8")
+        (list "fx_cmyk_no_app14" (fx-cmyk-no-app14) "17x19x4x8")
+        (list "fx_gray_dri" (fx-gray-dri) "33x29x1x8")
+        (list "fx_exif6_le" (fx-exif6-le) "23x17x3x8")
+        (list "fx_ycck_prog" (fx-ycck-prog) "17x19x4x8")))
+
+;; 93 encode holdout specs (each executed with opt=t and opt=nil => 186 executions):
+;; (name w h ch sub q dri seed).
+(def- encode-specs () -> (list (list any))
+  (let* ((geoms (list (list "1x1" 1 1) (list "7x9" 7 9) (list "8x8" 8 8) (list "15x17" 15 17)
+                      (list "16x16" 16 16) (list "17x19" 17 19) (list "31x33" 31 33) (list "32x32" 32 32)
+                      (list "33x29" 33 29) (list "48x48" 48 48) (list "64x64" 64 64) (list "100x75" 100 75)))
+         (g-rgb (expand-rgb-geoms geoms 100 nil))
+         (g-gray (expand-gray-geoms geoms 300 nil))
+         (qs (expand-qualities (list 1 10 25 50 75 90 95 100) 500 nil))
+         (dris (list (list "dri_16x16_444_4" 16 16 3 'y444 75 4 701)
+                     (list "dri_64x64_444_1" 64 64 3 'y444 75 1 702)
+                     (list "dri_33x29_420_3" 33 29 3 'y420 75 3 703)
+                     (list "dri_48x48_420_5" 48 48 3 'y420 80 5 704)
+                     (list "dri_17x19_g8_2" 17 19 1 'gray 75 2 705)
+                     (list "dri_32x32_420_65535" 32 32 3 'y420 75 65535 706)
+                     (list "dri_15x17_420_1" 15 17 3 'y420 60 1 707)
+                     (list "dri_64x64_g8_7" 64 64 1 'gray 85 7 708)
+                     (list "dri_48x48_444_9" 48 48 3 'y444 90 9 709))))
+    (append g-rgb (append g-gray (append qs dris)))))
+
+;; Expands 12 geometries x 3 modes (y420, y444, auto) = 36 RGB specs.
+(def- expand-rgb-geoms ((gs (list (list any))) (sd i64) (acc (list (list any)))) -> (list (list any))
+  (if (null gs)
+    (reverse acc)
+    (let* ((g (car gs)) (nm (nth 0 g)) (w (nth 1 g)) (h (nth 2 g))
+           (a (list (cat "rgb_" nm "_420") w h 3 'y420 75 0 sd))
+           (b (list (cat "rgb_" nm "_auto") w h 3 'auto 85 0 (fx+ sd 1)))
+           (c (list (cat "rgb_" nm "_444") w h 3 'y444 75 0 (fx+ sd 2))))
+      (expand-rgb-geoms (cdr gs) (fx+ sd 3) (cons c (cons b (cons a acc)))))))
+
+;; Expands 12 geometries x 2 qualities (50, 85) = 24 Gray8 specs.
+(def- expand-gray-geoms ((gs (list (list any))) (sd i64) (acc (list (list any)))) -> (list (list any))
+  (if (null gs)
+    (reverse acc)
+    (let* ((g (car gs)) (nm (nth 0 g)) (w (nth 1 g)) (h (nth 2 g))
+           (a (list (cat "g8_" nm "_q50") w h 1 'gray 50 0 sd))
+           (b (list (cat "g8_" nm "_q85") w h 1 'gray 85 0 (fx+ sd 1))))
+      (expand-gray-geoms (cdr gs) (fx+ sd 2) (cons b (cons a acc))))))
+
+;; Expands 8 qualities x 3 variants (y420, y444, gray) = 24 quality specs.
+(def- expand-qualities ((qs (list i64)) (sd i64) (acc (list (list any)))) -> (list (list any))
+  (if (null qs)
+    (reverse acc)
+    (let* ((q (car qs)) (qs-s (str q))
+           (a (list (cat "q" qs-s "_420") 33 25 3 'y420 q 0 sd))
+           (b (list (cat "q" qs-s "_444") 25 33 3 'y444 q 0 (fx+ sd 1)))
+           (c (list (cat "q" qs-s "_g8") 29 23 1 'gray q 0 (fx+ sd 2))))
+      (expand-qualities (cdr qs) (fx+ sd 3) (cons c (cons b (cons a acc)))))))
+
+;; Writes all 7 decode fixtures to dir and checks EXIF orientation=6 apply-orientation parity.
+;; Returns (list (list path want-sha want-meta)).
+(def- stage-decode-fixtures ((fxs (list (list any))) (dir str) (acc (list (list str)))) -> (list (list str)) (!fs !try)
+  (if (null fxs)
+    (reverse acc)
+    (let* ((fx (car fxs)) (nm (nth 0 fx)) (raw (nth 1 fx)) (wmeta (nth 2 fx))
+           (p (sh/path-join dir (cat nm ".jpg")))
+           (_ (write-file p raw))
+           (dec (match (jpeg/jpeg-decode raw)
+                  ((res/Ok d) d)
+                  ((res/Err e) (error (cat "w10_holdout_oracle: Alien decode failed on " nm ": " e)))))
+           (im (jpeg/jpegdecoded-image dec))
+           (sh (img-sha im))
+           (mt (img-meta im))
+           (_ (if (equal mt wmeta) nil
+                (error (cat "w10_holdout_oracle: geometry mismatch on " nm ": got " mt " want " wmeta))))
+           (_ (if (equal nm "fx_exif6_le")
+                (let* ((_ (if (fx= (jpeg/jpegdecoded-orientation dec) 6) nil
+                            (error "w10_holdout_oracle: fx_exif6_le orientation != 6")))
+                       (rot (match (jpeg/jpeg-decode-opts raw (jpeg/jpeg-opts (img/image-default-limits) t))
+                              ((res/Ok d) (jpeg/jpegdecoded-image d))
+                              ((res/Err e) (error (cat "w10_holdout_oracle: fx_exif6_le apply failed: " e))))))
+                  (if (equal (img-meta rot) "17x23x3x8") nil
+                    (error (cat "w10_holdout_oracle: fx_exif6_le rotated geometry != 17x23x3x8: " (img-meta rot)))))
+                nil)))
+      (stage-decode-fixtures (cdr fxs) dir (cons (list p sh mt) acc)))))
+
+;; Encodes one holdout spec in opt=t and opt=nil modes, decodes with Alien, and writes both JPEGs.
+(def- stage-one-encode ((sp (list any)) (dir str) (acc (list (list str)))) -> (list (list str)) (!fs !try)
+  (let* ((nm (nth 0 sp)) (w (nth 1 sp)) (h (nth 2 sp)) (ch (nth 3 sp))
+         (sub (nth 4 sp)) (q (nth 5 sp)) (dri (nth 6 sp)) (sd (nth 7 sp))
+         (im (make-raster w h ch sd))
+         (wmeta (cat (str w) "x" (str h) "x" (str ch) "x8"))
+         (base (je/jpegencopts-with-restart-interval
+                 (je/jpegencopts-with-subsampling (je/jpegencopts-with-quality (je/jpeg-enc-default-opts) q) sub)
+                 dri))
+         (o1 (je/jpegencopts-with-optimize-huffman base t))
+         (o0 (je/jpegencopts-with-optimize-huffman base nil))
+         (r1 (stage-enc-mode nm "opt" im o1 wmeta dir))
+         (r0 (stage-enc-mode nm "fast" im o0 wmeta dir)))
+    (cons r0 (cons r1 acc))))
+
+;; Encodes one (spec, mode), writes JPEG, decodes with Alien, returns (path alien-sha want-meta).
+(def- stage-enc-mode ((nm str) (tag str) (im img/Image) (opts je/JpegEncOpts) (wmeta str) (dir str)) -> (list str) (!fs !try)
+  (let* ((jpg (match (je/jpeg-encode-opts im opts)
+                ((res/Ok b) b)
+                ((res/Err e) (error (cat "w10_holdout_oracle: encode failed on " nm "_" tag ": " e)))))
+         (p (sh/path-join dir (cat nm "_" tag ".jpg")))
+         (_ (write-file p jpg))
+         (dec (match (jpeg/jpeg-decode jpg)
+                ((res/Ok d) (jpeg/jpegdecoded-image d))
+                ((res/Err e) (error (cat "w10_holdout_oracle: round-trip decode failed on " nm "_" tag ": " e)))))
+         (mt (img-meta dec)))
+    (if (equal mt wmeta)
+      (list p (img-sha dec) wmeta)
+      (error (cat "w10_holdout_oracle: round-trip geometry mismatch on " nm "_" tag ": " mt " vs " wmeta)))))
+
+;; Stages all 93 specs x 2 modes = 186 encode holdout JPEGs.
+(def- stage-all-encodes ((sps (list (list any))) (dir str) (acc (list (list str)))) -> (list (list str)) (!fs !try)
+  (if (null sps) (reverse acc) (stage-all-encodes (cdr sps) dir (stage-one-encode (car sps) dir acc))))
+
+;; Extracts key=value from a space-separated oracle output line.
+(def- field ((line str) (key str)) -> str
+  (field-go (s/split-ws line) (cat key "=")))
+
+;; Scans tokens for pfx.
+(def- field-go ((ws (list str)) (pfx str)) -> str
+  (cond ((null ws) "")
+        ((s/starts-with (car ws) pfx) (sub (car ws) (len pfx) (len (car ws))))
+        (t (field-go (cdr ws) pfx))))
+
+;; Verifies every staged entry against its libjpeg-turbo oracle line (0 warnings, exact meta & SHA-256).
+(def- verify-oracle-lines ((exps (list (list str))) (lines (list str))) -> i64 !try
+  (cond
+    ((and (null exps) (null lines)) 0)
+    ((or (null exps) (null lines)) (error "w10_holdout_oracle: oracle line count mismatch"))
+    (t (let* ((e (car exps)) (l (car lines))
+              (ep (nth 0 e)) (esha (nth 1 e)) (emeta (nth 2 e))
+              (lp (field l "path")) (lo (field l "jpeg")) (lsha (field l "sha"))
+              (lmeta (field l "meta")) (lwn (s/parse-uint (field l "warn_n"))))
+         (cond
+           ((not (equal lp ep)) (error (cat "w10_holdout_oracle: path mismatch: " lp " vs " ep)))
+           ((not (equal lo "acc")) (error (cat "w10_holdout_oracle: turbo rejected " ep ": " l)))
+           ((not (and (fixnump lwn) (fx= lwn 0))) (error (cat "w10_holdout_oracle: non-zero warnings on " ep ": " l)))
+           ((not (equal lmeta emeta)) (error (cat "w10_holdout_oracle: meta mismatch on " ep ": " lmeta " vs " emeta)))
+           ((not (equal lsha esha)) (error (cat "w10_holdout_oracle: SHA-256 mismatch on " ep ": " lsha " vs " esha)))
+           (t (fx+ 1 (verify-oracle-lines (cdr exps) (cdr lines)))))))))
+
+;; Runs oracle binary with env and fails on nonzero exit or sanitizer diagnostics on stderr.
+(def- run-oracle-bin ((bin str) (env (list (pair str str))) (lst str)) -> str (!exec !try)
+  (let* ((r (sh/exec-in-dir "." env (list bin "jpeg" lst) ""))
+         (rc (at r 0)) (out (s/trim (at r 1))) (err (at r 2)))
+    (cond
+      ((not (fx= rc 0)) (error (cat "w10_holdout_oracle: " bin " exited " (str rc) ": " err)))
+      ((or (s/contains err "ERROR: AddressSanitizer") (s/contains err "runtime error:") (s/contains err "LeakSanitizer"))
+       (error (cat "w10_holdout_oracle: sanitizer diagnostic from " bin ": " err)))
+      (t out))))
+
+;; Joins paths of staged entries into a newline-terminated list file.
+(def- write-list ((entries (list (list str))) (p str)) -> str !fs
+  (let ((ps (collect-paths entries nil)))
+    (write-file p (cat (s/join-nonempty ps "\n") "\n"))
+    p))
+
+;; Collects path strings from staged entries.
+(def- collect-paths ((es (list (list str))) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc) (collect-paths (cdr es) (cons (nth 0 (car es)) acc))))
+
+;; Entrypoint: (main "run" <dir> <oracle-plain> <oracle-san>) or (main "selftest" <dir> "" "").
+(def main ((cmd str) (dir str) (plain-bin str) (san-bin str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((equal cmd "run")
+     (let* ((_ (progn (sh/rm-rf dir) (sh/mkdir-p dir)))
+            (fxs (stage-decode-fixtures (decode-fixtures) dir nil))
+            (encs (stage-all-encodes (encode-specs) dir nil))
+            (all (append fxs encs))
+            (lst (write-list all (sh/path-join dir "w10_holdout.list")))
+            (plain (run-oracle-bin plain-bin (list (cons "JSIMD_FORCENONE" "1")) lst))
+            (senv (list (cons "JSIMD_FORCENONE" "1")
+                        (cons "ASAN_OPTIONS" "detect_leaks=0:abort_on_error=1:hard_rss_limit_mb=4096")
+                        (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1")))
+            (san (run-oracle-bin san-bin senv lst))
+            (_ (if (equal plain san) nil (error "w10_holdout_oracle: plain and sanitized oracle outputs differ")))
+            (n (verify-oracle-lines all (s/split-lines plain))))
+       (print (cat "W10_HOLDOUT_OK fixtures=" (str (length fxs)) " encodes=" (str (length encs)) " total=" (str n)))
+       0))
+    ((equal cmd "selftest")
+     (let* ((_ (progn (sh/rm-rf dir) (sh/mkdir-p dir)))
+            (fxs (stage-decode-fixtures (decode-fixtures) dir nil))
+            (encs (stage-all-encodes (encode-specs) dir nil)))
+       (print (cat "W10_HOLDOUT_SELFTEST_OK fixtures=" (str (length fxs)) " encodes=" (str (length encs))))
+       0))
+    (t (error "usage: w10_holdout_oracle run <dir> <oracle-plain> <oracle-san> | selftest <dir> '' ''"))))
