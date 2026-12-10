@@ -356,6 +356,8 @@
       "    CUfunction fn_transpose_u8;"
       "    CUfunction fn_dequant_f32;"
       "    CUfunction fn_quant_bf16_vec;"
+      "    CUfunction fn_res_rmsnorm_bf16;"
+      "    CUfunction fn_swiglu_bf16;"
       "    CUfunction fn_post_epilogue;"
       "    CUresult (*fn_stream_is_capturing)(CUstream, int *);"
       "    CUresult (*fn_stream_get_capture_info_v2)(CUstream, int *, uint64_t *, void *, void *, size_t *);"
@@ -649,6 +651,8 @@
       "    if (st->cu.cuModuleGetFunction(&eng->fn_transpose_u8, eng->aux_mod, \"alien_fp8_transpose_u8\") != CUDA_SUCCESS ||"
       "        st->cu.cuModuleGetFunction(&eng->fn_dequant_f32, eng->aux_mod, \"alien_fp8_dequant_to_f32\") != CUDA_SUCCESS ||"
       "        st->cu.cuModuleGetFunction(&eng->fn_quant_bf16_vec, eng->aux_mod, \"alien_fp8_quant_bf16_vec\") != CUDA_SUCCESS ||"
+      "        st->cu.cuModuleGetFunction(&eng->fn_res_rmsnorm_bf16, eng->aux_mod, \"alien_fp8_res_rmsnorm_bf16\") != CUDA_SUCCESS ||"
+      "        st->cu.cuModuleGetFunction(&eng->fn_swiglu_bf16, eng->aux_mod, \"alien_fp8_swiglu_bf16\") != CUDA_SUCCESS ||"
       "        st->cu.cuModuleGetFunction(&eng->fn_post_epilogue, eng->aux_mod, \"alien_fp8_post_epilogue\") != CUDA_SUCCESS) {"
       "        if (errbuf && errsz) snprintf(errbuf, errsz, \"rt_fp8_lt_engine_init: missing auxiliary PTX kernel entry\");"
       "        rt_fp8_lt_engine_free(st, eng);"
@@ -1178,6 +1182,52 @@
       "        if (eb && ez) snprintf(eb, ez, \"alien_fp8_post_epilogue launch failed: CUresult=%d\", (int)cr);"
       "        return false;"
       "    }"
+      "    return true;"
+      "}"
+      ""))
+
+  ;; Launch wrappers for fused Residual+RMSNorm->E4M3FN and SwiGLU->E4M3FN PTX kernels.
+  (def- c-launch-fused-fp8-kernels () -> (list str)
+    '("static inline bool rt_fp8_launch_res_rmsnorm_bf16(RtState *st, RtFp8LtEngine *eng, CUstream stream,"
+      "                                                  CUdeviceptr x, CUdeviceptr r, CUdeviceptr w,"
+      "                                                  CUdeviceptr xsum, CUdeviceptr y,"
+      "                                                  int64_t rows, int64_t cols, float eps,"
+      "                                                  char *ec, char *eb, size_t ez) {"
+      "    int64_t gx = rows > 65535 ? 65535 : (rows < 1 ? 1 : rows);"
+      "    void *params[] = {&x, &r, &w, &xsum, &y, &rows, &cols, &eps};"
+      "    CUresult cr = st->cu.cuLaunchKernel(eng->fn_res_rmsnorm_bf16, (unsigned)gx, 1, 1,"
+      "                                        256, 1, 1, 0, stream, params, NULL);"
+      "    if (cr != CUDA_SUCCESS) {"
+      "        rt_cgraph_mark_failed(st);"
+      "        if (ec) strcpy(ec, \"ERR_CUDA\");"
+      "        if (eb && ez) snprintf(eb, ez, \"alien_fp8_res_rmsnorm_bf16 launch failed: CUresult=%d\", (int)cr);"
+      "        return false;"
+      "    }"
+      "    st->cuda_launches++;"
+      "    return true;"
+      "}"
+      ""
+      "static inline bool rt_fp8_launch_swiglu_bf16(RtState *st, RtFp8LtEngine *eng, CUstream stream,"
+      "                                             CUdeviceptr gate, CUdeviceptr up, CUdeviceptr y,"
+      "                                             int64_t rows, int64_t cols, int64_t ld_in,"
+      "                                             char *ec, char *eb, size_t ez) {"
+      "    bool use_vec = eng->has_hw_fp8 && ((cols & 7) == 0) && ((ld_in & 7) == 0) &&"
+      "                   ((gate & 15) == 0) && ((up & 15) == 0) && ((y & 7) == 0);"
+      "    int64_t cw = use_vec ? (cols >> 3) : cols;"
+      "    int64_t gx = (cw + 255) / 256;"
+      "    if (gx > 65535) gx = 65535;"
+      "    if (gx < 1) gx = 1;"
+      "    int64_t gy = rows > 65535 ? 65535 : (rows < 1 ? 1 : rows);"
+      "    void *params[] = {&gate, &up, &y, &rows, &cols, &ld_in};"
+      "    CUresult cr = st->cu.cuLaunchKernel(eng->fn_swiglu_bf16, (unsigned)gx, (unsigned)gy, 1,"
+      "                                        256, 1, 1, 0, stream, params, NULL);"
+      "    if (cr != CUDA_SUCCESS) {"
+      "        rt_cgraph_mark_failed(st);"
+      "        if (ec) strcpy(ec, \"ERR_CUDA\");"
+      "        if (eb && ez) snprintf(eb, ez, \"alien_fp8_swiglu_bf16 launch failed: CUresult=%d\", (int)cr);"
+      "        return false;"
+      "    }"
+      "    st->cuda_launches++;"
       "    return true;"
       "}"
       ""))
@@ -1746,6 +1796,7 @@
                     (c-cache-prepare-a)
                     (c-cache-prepare-b)
                     (c-launch-aux-kernels)
+                    (c-launch-fused-fp8-kernels)
                     (c-bind-and-run-lt)
                     (c-gemm-ex-validate)
                     (c-gemm-ex-direct)

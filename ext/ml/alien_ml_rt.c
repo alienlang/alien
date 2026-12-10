@@ -1769,10 +1769,12 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
         if (slot < 0) { strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false; }
         float sc2 = sc * 4.656612873077393e-10f;
+        uint32_t s1 = seed * 0x9E3779B9u;
+        uint32_t s2 = seed * 0xC2B2AE35u;
         for (int64_t i = 0; i < numel; ++i) {
-            uint32_t x = ((uint32_t)i ^ seed) * 0x9E3779B1u;
+            uint32_t x = ((uint32_t)i + s1) * 0x9E3779B1u;
             x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
-            x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+            x = ((x ^ (x >> 13)) ^ s2) * 0xC2B2AE35u;
             x = x ^ (x >> 16);
             if (dt == DT_F32) ((float *)st->slots[slot].host_ptr)[i] = (float)(int32_t)x * sc2;
             else if (dt == DT_BF16) ((uint16_t *)st->slots[slot].host_ptr)[i] = rt_f32_to_bf16((float)(int32_t)x * sc2);
@@ -3935,10 +3937,29 @@ static bool rt_fp8_parse_slot_off(RtState *st, const char *tok, RtSlot **out_s, 
     return true;
 }
 
+static bool rt_fp8_parse_opt_slot_off(RtState *st, const char *tok, RtSlot **out_s, int64_t *out_off) {
+    if (strcmp(tok, "0") == 0) { *out_s = NULL; *out_off = 0; return true; }
+    return rt_fp8_parse_slot_off(st, tok, out_s, out_off);
+}
+
+static bool rt_fp8_ranges_overlap(const RtSlot *a, int64_t a_off, int64_t a_len,
+                                  const RtSlot *b, int64_t b_off, int64_t b_len) {
+    if (!a || !b || a != b || a_len <= 0 || b_len <= 0) return false;
+    return a_off < b_off + b_len && b_off < a_off + a_len;
+}
+
+static bool rt_fp8_nonexact_overlap(const RtSlot *a, int64_t a_off, int64_t a_len,
+                                    const RtSlot *b, int64_t b_off, int64_t b_len) {
+    if (!rt_fp8_ranges_overlap(a, a_off, a_len, b, b_off, b_len)) return false;
+    return !(a_off == b_off && a_len == b_len);
+}
+
 /* Daemon RPC bridge for Hopper/Ada cuBLASLt FP8 GEMM & BF16->E4M3 quantization (rt_cublaslt_fp8.h):
  *   FP8_LT_PREPARE [scratch_bytes]
  *   FP8_LT_GEMM a[+off] b[+off] d[+off] scale_a_h scale_b_h M N K [fast_accum]
- *   FP8_QUANT_BF16 src_bf16[+off] dst_u8[+off] scale_inv_f32_or_0 rows cols */
+ *   FP8_QUANT_BF16 src_bf16[+off] dst_u8[+off] scale_inv_f32_or_0 rows cols
+ *   FP8_RESIDUAL_RMSNORM_BF16 x[+off] r_or_0[+off] w[+off] xsum_or_0[+off] y_u8[+off] rows cols eps
+ *   FP8_SWIGLU_BF16 gate[+off] up[+off] y_u8[+off] rows cols ld_in */
 static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                         char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "FP8_LT_PREPARE") == 0) {
@@ -4032,6 +4053,86 @@ static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **to
                                             ds->dev_ptr + (uint64_t)d_off,
                                             scs ? scs->dev_ptr : 0, rc,
                                             errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (strcmp(verb, "FP8_RESIDUAL_RMSNORM_BF16") == 0) {
+        if (ntoks != 11) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "FP8_RESIDUAL_RMSNORM_BF16 expects x r_or_0 w xsum_or_0 y rows cols eps");
+            return -1;
+        }
+        int64_t x_off = 0, r_off = 0, w_off = 0, xs_off = 0, y_off = 0, rows = 0, cols = 0, rc = 0;
+        RtSlot *xs = NULL, *rs = NULL, *ws = NULL, *xss = NULL, *ys = NULL;
+        AlienArg eps_a;
+        if (!rt_fp8_parse_slot_off(st, toks[3], &xs, &x_off) ||
+            !rt_fp8_parse_opt_slot_off(st, toks[4], &rs, &r_off) ||
+            !rt_fp8_parse_slot_off(st, toks[5], &ws, &w_off) ||
+            !rt_fp8_parse_opt_slot_off(st, toks[6], &xss, &xs_off) ||
+            !rt_fp8_parse_slot_off(st, toks[7], &ys, &y_off) ||
+            !rt_parse_i64(toks[8], &rows) || !rt_parse_i64(toks[9], &cols) ||
+            !rt_parse_scalar_val(DT_F32, toks[10], &eps_a) ||
+            rows <= 0 || cols <= 0 || !isfinite(eps_a.val.f32) || eps_a.val.f32 < 0.0f ||
+            __builtin_mul_overflow(rows, cols, &rc)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FP8_RESIDUAL_RMSNORM_BF16 args"); return -1;
+        }
+        if (!xs->is_cuda || !ws->is_cuda || !ys->is_cuda ||
+            xs->dtype != DT_BF16 || ws->dtype != DT_BF16 || ys->dtype != DT_U8 ||
+            (rs && (!rs->is_cuda || rs->dtype != DT_BF16 || rs->numel - r_off < rc)) ||
+            (xss && (!xss->is_cuda || xss->dtype != DT_BF16 || xss->numel - xs_off < rc)) ||
+            xs->numel - x_off < rc || ws->numel - w_off < cols || ys->numel - y_off < rc ||
+            ys == xs || ys == rs || ys == ws || ys == xss ||
+            (xss && (rt_fp8_ranges_overlap(xss, xs_off, rc, ws, w_off, cols) ||
+                     rt_fp8_nonexact_overlap(xss, xs_off, rc, xs, x_off, rc) ||
+                     (rs && rt_fp8_nonexact_overlap(xss, xs_off, rc, rs, r_off, rc))))) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "invalid FP8_RESIDUAL_RMSNORM_BF16 slot dtype/shape/alias");
+            return -1;
+        }
+        RtFp8LtEngine *eng = rt_daemon_fp8_lt_ensure(st, 0, errcode, errbuf, errsz);
+        if (!eng) return -1;
+        return rt_fp8_launch_res_rmsnorm_bf16(st, eng, st->cu.stream,
+                                              xs->dev_ptr + (uint64_t)x_off * 2u,
+                                              rs ? (rs->dev_ptr + (uint64_t)r_off * 2u) : 0,
+                                              ws->dev_ptr + (uint64_t)w_off * 2u,
+                                              xss ? (xss->dev_ptr + (uint64_t)xs_off * 2u) : 0,
+                                              ys->dev_ptr + (uint64_t)y_off,
+                                              rows, cols, eps_a.val.f32,
+                                              errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (strcmp(verb, "FP8_SWIGLU_BF16") == 0) {
+        if (ntoks != 9) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "FP8_SWIGLU_BF16 expects gate up y rows cols ld_in");
+            return -1;
+        }
+        int64_t g_off = 0, u_off = 0, y_off = 0, rows = 0, cols = 0, ldin = 0;
+        int64_t in_stride = 0, in_ext = 0, out_ext = 0;
+        RtSlot *gs = NULL, *us = NULL, *ys = NULL;
+        if (!rt_fp8_parse_slot_off(st, toks[3], &gs, &g_off) ||
+            !rt_fp8_parse_slot_off(st, toks[4], &us, &u_off) ||
+            !rt_fp8_parse_slot_off(st, toks[5], &ys, &y_off) ||
+            !rt_parse_i64(toks[6], &rows) || !rt_parse_i64(toks[7], &cols) || !rt_parse_i64(toks[8], &ldin) ||
+            rows <= 0 || cols <= 0 || ldin < cols ||
+            __builtin_mul_overflow(rows - 1, ldin, &in_stride) ||
+            __builtin_add_overflow(in_stride, cols, &in_ext) ||
+            __builtin_mul_overflow(rows, cols, &out_ext)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FP8_SWIGLU_BF16 args"); return -1;
+        }
+        if (!gs->is_cuda || !us->is_cuda || !ys->is_cuda ||
+            gs->dtype != DT_BF16 || us->dtype != DT_BF16 || ys->dtype != DT_U8 ||
+            gs->numel - g_off < in_ext || us->numel - u_off < in_ext || ys->numel - y_off < out_ext ||
+            ys == gs || ys == us) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "invalid FP8_SWIGLU_BF16 slot dtype/shape/alias");
+            return -1;
+        }
+        RtFp8LtEngine *eng = rt_daemon_fp8_lt_ensure(st, 0, errcode, errbuf, errsz);
+        if (!eng) return -1;
+        return rt_fp8_launch_swiglu_bf16(st, eng, st->cu.stream,
+                                         gs->dev_ptr + (uint64_t)g_off * 2u,
+                                         us->dev_ptr + (uint64_t)u_off * 2u,
+                                         ys->dev_ptr + (uint64_t)y_off,
+                                         rows, cols, ldin,
+                                         errcode, errbuf, errsz) ? 1 : -1;
     }
     return 0;
 }

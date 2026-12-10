@@ -269,6 +269,41 @@
                                       " 0 0 0 " (str out) " " (str m) " " (str n) " " (str k) " 128")))
      t)))
 
+;; Dispatches one linear projection when FP8 input is already quantized in x-u8.
+(def- lin70-preq! ((sess rt/RtSession) (mode str) (x-bf i64) (x-u8 i64) (w i64) (sc-w i64)
+                   (fp8-sc i64) (out i64) (m i64) (n i64) (k i64)) -> bool (!io !net !try)
+  (if (equal mode "fp8")
+    (progn
+      (must "f8gp" (rt/rt-rpc sess (cat "FP8_LT_GEMM " (str x-u8) " " (str w) " " (str out)
+                                        " " (str fp8-sc) " " (str fp8-sc) " " (str m) " " (str n) " " (str k) " 0")))
+      t)
+    (lin70! sess mode x-bf x-u8 w sc-w fp8-sc out m n k)))
+
+;; Runs RMSNorm (layer 0) outputting BF16 h or fused E4M3 u8-scr directly.
+(def- rmsnorm0-70! ((sess rt/RtSession) (is-fp8 bool) (x i64) (w i64) (h i64) (u8s i64)
+                    (rows i64) (d i64)) -> bool (!io !net !try)
+  (if is-fp8
+    (progn (must "f8r0" (rt/rt-rpc sess (cat "FP8_RESIDUAL_RMSNORM_BF16 " (str x) " 0 " (str w) " 0 "
+                                             (str u8s) " " (str rows) " " (str d) " 0.00001"))) t)
+    (progn (must "bfr0" (xf/xf-rmsnorm-fwd! sess x w h nil rows d 0.00001)) t)))
+
+;; Runs Residual+RMSNorm outputting BF16 h or fused E4M3 u8-scr directly (in-place residual update on x).
+(def- rrn70! ((sess rt/RtSession) (to-fp8 bool) (tout i64) (x i64) (w i64) (h i64) (u8s i64)
+              (rows i64) (d i64)) -> bool (!io !net !try)
+  (if to-fp8
+    (progn (must "f8rrn" (rt/rt-rpc sess (cat "FP8_RESIDUAL_RMSNORM_BF16 " (str tout) " " (str x) " "
+                                              (str w) " " (str x) " " (str u8s) " "
+                                              (str rows) " " (str d) " 0.00001"))) t)
+    (progn (must "bfrrn" (xf/xf-residual-rmsnorm-fwd! sess tout x nil w x h nil rows d 0.00001)) t)))
+
+;; Runs SwiGLU outputting BF16 ffo or fused E4M3 u8-scr directly.
+(def- swiglu70! ((sess rt/RtSession) (is-fp8 bool) (ff-h i64) (ffo-h i64) (u8s i64)
+                 (rows i64) (ff i64)) -> bool (!io !net !try)
+  (if is-fp8
+    (progn (must "f8swi" (rt/rt-rpc sess (cat "FP8_SWIGLU_BF16 " (at-off ff-h 0) " " (at-off ff-h ff)
+                                              " " (str u8s) " " (str rows) " " (str ff) " " (str (fx* 2 ff))))) t)
+    (progn (must "bfswi" (xf/xf-swiglu-fwd! sess (xf/xf-at ff-h 0) (xf/xf-at ff-h ff) ffo-h rows ff (fx* 2 ff))) t)))
+
 ;; Prefill buffers for 70B serving.
 (struct PBuf70 (x i64) (h i64) (qkv i64) (q i64) (k i64) (v i64) (lse i64)
   (att i64) (tout i64) (ff i64) (ffo i64) (u8-scr i64) (toks i64) (logits i64) (oids i64))
@@ -302,11 +337,11 @@
 
 ;; Runs one 70B prefill layer (SM90a FA3 auto-dispatched via FLASH_ATTN_FWD bshd).
 (def- prefill-layer70! ((sess rt/RtSession) (m Model70) (pb PBuf70) (lw Layer70)
-                        (sl i64) (pg i64) (seq i64) (next-norm i64)) -> i64 (!io !net !try)
+                        (sl i64) (pg i64) (seq i64) (next-norm i64) (has-next bool)) -> i64 (!io !net !try)
   (let* ((d (s70-d)) (hq (s70-hq)) (hkv (s70-hkv)) (dh (s70-dh)) (ff (s70-ff))
-         (qw (s70-qkv)) (wi (s70-wo-in)) (md (model70-mode m)) (fsc (model70-fp8-sc m))
-         (u8s (pbuf70-u8-scr pb)))
-    (lin70! sess md (pbuf70-h pb) u8s (layer70-wqkv lw) (layer70-sqkv lw) fsc (pbuf70-qkv pb) sl qw d)
+         (qw (s70-qkv)) (wi (s70-wo-in)) (md (model70-mode m)) (is-f8 (equal md "fp8"))
+         (fsc (model70-fp8-sc m)) (u8s (pbuf70-u8-scr pb)))
+    (lin70-preq! sess md (pbuf70-h pb) u8s (layer70-wqkv lw) (layer70-sqkv lw) fsc (pbuf70-qkv pb) sl qw d)
     (must "pf-rq" (xf/xf-rope-fwd! sess (list (xf/xf-at (pbuf70-qkv pb) 0) nil nil)
       (list (pbuf70-q pb) nil nil) (model70-rope-cos m) (model70-rope-sin m)
       1 sl hq dh 1 0 qw 0 (fx* hq dh) nil 0))
@@ -320,37 +355,33 @@
       " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 1 bshd")))
     (lin70! sess md (pbuf70-att pb) u8s (layer70-wo lw) (layer70-so lw) fsc (pbuf70-tout pb) sl d wi)
     (must "pf-ar1" (rt/rt-dist-allreduce-into sess pg seq "sum" (pbuf70-tout pb) (pbuf70-tout pb)))
-    (must "pf-rrn1" (xf/xf-residual-rmsnorm-fwd! sess (pbuf70-tout pb) (pbuf70-x pb) nil (layer70-norm2 lw)
-                                                 (pbuf70-x pb) (pbuf70-h pb) nil sl d 0.00001))
-    (lin70! sess md (pbuf70-h pb) u8s (layer70-wgu lw) (layer70-sgu lw) fsc (pbuf70-ff pb) sl (fx* 2 ff) d)
-    (must "pf-swi" (xf/xf-swiglu-fwd! sess (xf/xf-at (pbuf70-ff pb) 0) (xf/xf-at (pbuf70-ff pb) ff)
-                                      (pbuf70-ffo pb) sl ff (fx* 2 ff)))
-    (lin70! sess md (pbuf70-ffo pb) u8s (layer70-wdn lw) (layer70-sdn lw) fsc (pbuf70-tout pb) sl d ff)
+    (rrn70! sess is-f8 (pbuf70-tout pb) (pbuf70-x pb) (layer70-norm2 lw) (pbuf70-h pb) u8s sl d)
+    (lin70-preq! sess md (pbuf70-h pb) u8s (layer70-wgu lw) (layer70-sgu lw) fsc (pbuf70-ff pb) sl (fx* 2 ff) d)
+    (swiglu70! sess is-f8 (pbuf70-ff pb) (pbuf70-ffo pb) u8s sl ff)
+    (lin70-preq! sess md (pbuf70-ffo pb) u8s (layer70-wdn lw) (layer70-sdn lw) fsc (pbuf70-tout pb) sl d ff)
     (must "pf-ar2" (rt/rt-dist-allreduce-into sess pg (fx+ seq 1) "sum" (pbuf70-tout pb) (pbuf70-tout pb)))
-    (must "pf-rrn2" (xf/xf-residual-rmsnorm-fwd! sess (pbuf70-tout pb) (pbuf70-x pb) nil next-norm
-                                                 (pbuf70-x pb) (pbuf70-h pb) nil sl d 0.00001))
+    (rrn70! sess (and is-f8 has-next) (pbuf70-tout pb) (pbuf70-x pb) next-norm (pbuf70-h pb) u8s sl d)
     (fx+ seq 2)))
 
 ;; Runs all prefill layers recursively.
 (def- prefill-layers70! ((sess rt/RtSession) (m Model70) (pb PBuf70) (sl i64) (pg i64) (seq i64)
                          (ls (list Layer70))) -> i64 (!io !net !try)
   (if (null ls) seq
-    (let* ((lw (car ls)) (rest (cdr ls))
-           (nn (if (null rest) (model70-fnorm m) (layer70-norm1 (car rest))))
-           (seq2 (prefill-layer70! sess m pb lw sl pg seq nn)))
+    (let* ((lw (car ls)) (rest (cdr ls)) (has-next (not (null rest)))
+           (nn (if has-next (layer70-norm1 (car rest)) (model70-fnorm m)))
+           (seq2 (prefill-layer70! sess m pb lw sl pg seq nn has-next)))
       (prefill-layers70! sess m pb sl pg seq2 rest))))
 
 ;; Full 70B prefill forward pass: embed -> AllReduce -> RMSNorm -> layers -> head -> argmax.
 (def- prefill-fwd70! ((sess rt/RtSession) (m Model70) (pb PBuf70) (sl i64) (pg i64) (seq i64))
   -> i64 (!io !net !try)
-  (let ((d (s70-d)) (ls (model70-layers m)))
+  (let ((d (s70-d)) (ls (model70-layers m)) (is-f8 (equal (model70-mode m) "fp8")))
     (if (fx= (model70-rank m) 0)
       (must "pf-emb" (xf/xf-embed-fwd-v! sess (model70-emb m) (pbuf70-toks pb) nil
                                          (pbuf70-x pb) sl d sl sl nil (s70-v) 0))
       (must "pf-zero" (xf/xf-zero! sess (pbuf70-x pb) (fx* sl d))))
     (must "pf-are" (rt/rt-dist-allreduce-into sess pg seq "sum" (pbuf70-x pb) (pbuf70-x pb)))
-    (must "pf-r0" (xf/xf-rmsnorm-fwd! sess (pbuf70-x pb) (layer70-norm1 (car ls))
-                                      (pbuf70-h pb) nil sl d 0.00001))
+    (rmsnorm0-70! sess is-f8 (pbuf70-x pb) (layer70-norm1 (car ls)) (pbuf70-h pb) (pbuf70-u8-scr pb) sl d)
     (let ((seq2 (prefill-layers70! sess m pb sl pg (fx+ seq 1) ls)))
       (must "pf-hd" (xf/xf-gemm! sess (xf/xf-at (pbuf70-h pb) (fx* (fx- sl 1) d))
                                  (model70-head m) (pbuf70-logits pb)
@@ -406,12 +437,13 @@
 
 ;; Runs one 70B decode layer (TC GQA-8 decode + NV18 One-Shot P2P AllReduce).
 (def- decode-layer70! ((sess rt/RtSession) (m Model70) (db DBuf70) (lw Layer70)
-                       (bsz i64) (pg i64) (seq i64) (kc i64) (vc i64) (next-norm i64))
+                       (bsz i64) (pg i64) (seq i64) (kc i64) (vc i64) (next-norm i64) (has-next bool))
   -> i64 (!io !net !try)
   (let* ((d (s70-d)) (hq (s70-hq)) (hkv (s70-hkv)) (dh (s70-dh)) (ff (s70-ff))
          (qw (s70-qkv)) (wi (s70-wo-in)) (ms (dbuf70-max-seq db))
-         (md (model70-mode m)) (fsc (model70-fp8-sc m)) (u8s (dbuf70-u8-scr db)))
-    (lin70! sess md (dbuf70-h db) u8s (layer70-wqkv lw) (layer70-sqkv lw) fsc (dbuf70-qkv db) bsz qw d)
+         (md (model70-mode m)) (is-f8 (equal md "fp8")) (fsc (model70-fp8-sc m))
+         (u8s (dbuf70-u8-scr db)))
+    (lin70-preq! sess md (dbuf70-h db) u8s (layer70-wqkv lw) (layer70-sqkv lw) fsc (dbuf70-qkv db) bsz qw d)
     (must "dc-kva" (xf/xf-kv-append! sess (dbuf70-qkv db) nil (dbuf70-q db) kc vc
                                      (model70-rope-cos m) (model70-rope-sin m)
                                      (dbuf70-pos db) bsz 1 hq hkv dh ms qw t))
@@ -420,37 +452,33 @@
       " 1 " (str ms) " " (str dh) " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 0")))
     (lin70! sess md (dbuf70-att db) u8s (layer70-wo lw) (layer70-so lw) fsc (dbuf70-tout db) bsz d wi)
     (must "dc-ar1" (rt/rt-dist-allreduce-into sess pg seq "sum" (dbuf70-tout db) (dbuf70-tout db)))
-    (must "dc-rrn1" (xf/xf-residual-rmsnorm-fwd! sess (dbuf70-tout db) (dbuf70-x db) nil (layer70-norm2 lw)
-                                                 (dbuf70-x db) (dbuf70-h db) nil bsz d 0.00001))
-    (lin70! sess md (dbuf70-h db) u8s (layer70-wgu lw) (layer70-sgu lw) fsc (dbuf70-ff db) bsz (fx* 2 ff) d)
-    (must "dc-swi" (xf/xf-swiglu-fwd! sess (xf/xf-at (dbuf70-ff db) 0) (xf/xf-at (dbuf70-ff db) ff)
-                                      (dbuf70-ffo db) bsz ff (fx* 2 ff)))
-    (lin70! sess md (dbuf70-ffo db) u8s (layer70-wdn lw) (layer70-sdn lw) fsc (dbuf70-tout db) bsz d ff)
+    (rrn70! sess is-f8 (dbuf70-tout db) (dbuf70-x db) (layer70-norm2 lw) (dbuf70-h db) u8s bsz d)
+    (lin70-preq! sess md (dbuf70-h db) u8s (layer70-wgu lw) (layer70-sgu lw) fsc (dbuf70-ff db) bsz (fx* 2 ff) d)
+    (swiglu70! sess is-f8 (dbuf70-ff db) (dbuf70-ffo db) u8s bsz ff)
+    (lin70-preq! sess md (dbuf70-ffo db) u8s (layer70-wdn lw) (layer70-sdn lw) fsc (dbuf70-tout db) bsz d ff)
     (must "dc-ar2" (rt/rt-dist-allreduce-into sess pg (fx+ seq 1) "sum" (dbuf70-tout db) (dbuf70-tout db)))
-    (must "dc-rrn2" (xf/xf-residual-rmsnorm-fwd! sess (dbuf70-tout db) (dbuf70-x db) nil next-norm
-                                                 (dbuf70-x db) (dbuf70-h db) nil bsz d 0.00001))
+    (rrn70! sess (and is-f8 has-next) (dbuf70-tout db) (dbuf70-x db) next-norm (dbuf70-h db) u8s bsz d)
     (fx+ seq 2)))
 
 ;; Runs all decode layers recursively.
 (def- decode-layers70! ((sess rt/RtSession) (m Model70) (db DBuf70) (bsz i64) (pg i64) (seq i64)
                         (ls (list Layer70)) (kcs (list i64)) (vcs (list i64))) -> i64 (!io !net !try)
   (if (null ls) seq
-    (let* ((lw (car ls)) (rest (cdr ls))
-           (nn (if (null rest) (model70-fnorm m) (layer70-norm1 (car rest))))
-           (seq2 (decode-layer70! sess m db lw bsz pg seq (car kcs) (car vcs) nn)))
+    (let* ((lw (car ls)) (rest (cdr ls)) (has-next (not (null rest)))
+           (nn (if has-next (layer70-norm1 (car rest)) (model70-fnorm m)))
+           (seq2 (decode-layer70! sess m db lw bsz pg seq (car kcs) (car vcs) nn has-next)))
       (decode-layers70! sess m db bsz pg seq2 rest (cdr kcs) (cdr vcs)))))
 
 ;; Full 70B decode forward step.
 (def- decode-fwd70! ((sess rt/RtSession) (m Model70) (db DBuf70) (bsz i64) (pg i64) (seq i64))
   -> i64 (!io !net !try)
-  (let ((d (s70-d)) (ls (model70-layers m)))
+  (let ((d (s70-d)) (ls (model70-layers m)) (is-f8 (equal (model70-mode m) "fp8")))
     (if (fx= (model70-rank m) 0)
       (must "dc-emb" (xf/xf-embed-fwd-v! sess (model70-emb m) (dbuf70-toks db) nil
                                          (dbuf70-x db) bsz d 1 1 nil (s70-v) 0))
       (must "dc-zero" (xf/xf-zero! sess (dbuf70-x db) (fx* bsz d))))
     (must "dc-are" (rt/rt-dist-allreduce-into sess pg seq "sum" (dbuf70-x db) (dbuf70-x db)))
-    (must "dc-r0" (xf/xf-rmsnorm-fwd! sess (dbuf70-x db) (layer70-norm1 (car ls))
-                                      (dbuf70-h db) nil bsz d 0.00001))
+    (rmsnorm0-70! sess is-f8 (dbuf70-x db) (layer70-norm1 (car ls)) (dbuf70-h db) (dbuf70-u8-scr db) bsz d)
     (let ((seq2 (decode-layers70! sess m db bsz pg (fx+ seq 1) ls (dbuf70-kc db) (dbuf70-vc db))))
       (must "dc-hd" (xf/xf-gemm! sess (dbuf70-h db) (model70-head m) (dbuf70-logits db)
                                  1 bsz (s70-v) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
@@ -859,7 +887,7 @@
          (_f8 (must "f8p" (rt/rt-rpc sess "FP8_LT_PREPARE 0")))
          (_di (must "dist" (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port "msl14_h100" 120000)))
          (_dg (must "dg" (rt/rt-rpc sess "DIST_GRAPH_ENABLE 0 1")))
-         (_do (must "do" (rt/rt-rpc sess "DIST_ONESHOT 0 524288 p2p")))
+         (_do (must "do" (rt/rt-rpc sess "DIST_ONESHOT 0 131072 p2p")))
          (probe (must "pr" (rt/rt-fill sess "bf16" 64 1.0)))
          (_par (must "par" (rt/rt-dist-allreduce-into sess 0 1 "sum" probe probe)))
          (_psy (must "psy" (rt/rt-sync sess)))
