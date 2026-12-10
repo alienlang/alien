@@ -1,0 +1,207 @@
+;;; tests/audio_rt/x64_enc_test.aln -- pure golden-byte tests of the x86-64/REX/VEX encoder,
+;;; closed instruction decoder/allowlist, and ELF64 `EM_X86_64` writer/parser
+;;; (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md sections 2.1, 2.2, and 2.3).
+;;; Pure (--caps none --strict-types); prints 0 on pass.
+
+(import result :as res)
+(import audio_rt.x64_enc :as enc)
+(import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_obj_elf :as oe)
+(import audio_rt.x64_obj_dec :as od)
+
+;; Compare byte string `bs` against expected byte list `want`.
+(def- bytes-eq-p ((bs str) (want (list i64))) -> bool
+  (and (fx= (len bs) (len want)) (bytes-eq-loop bs want 0)))
+
+;; Loop helper for `bytes-eq-p`.
+(def- bytes-eq-loop ((bs str) (want (list i64)) (i i64)) -> bool
+  (cond
+    ((null want) t)
+    ((fx= (byte bs i) (car want)) (bytes-eq-loop bs (cdr want) (fx+ i 1)))
+    (t nil)))
+
+;; Build raw byte string from list of byte values `0..255`.
+(def- mk-bytes ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Finalize a single-instruction `X64Buf` and verify exact bytes + clean `MODE-DIRECT` decode.
+(def- check-insn ((b enc/X64Buf) (want (list i64)) (want-op i64)) -> bool
+  (let* ((fin (enc/buf-finish b 0))
+         (bs (car fin)))
+    (and (bytes-eq-p bs want)
+         (match (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
+           ((res/Err _) nil)
+           ((res/Ok insns)
+            (and (fx= (len insns) 1)
+                 (fx= (dec/decinsn-op (car insns)) want-op)
+                 (fx= (dec/decinsn-len (car insns)) (len want))))))))
+
+;; Finalize a RIP-relative instruction and verify exact bytes, exact reloc offset/addend, and decode.
+(def- check-rip-insn ((b enc/X64Buf) (want (list i64)) (want-off i64) (want-addend i64) (want-sym str)) -> bool
+  (let* ((fin (enc/buf-finish b 0))
+         (bs (car fin))
+         (rels (cdr fin)))
+    (and (bytes-eq-p bs want)
+         (fx= (len rels) 1)
+         (fx= (oe/objreloc-offset (car rels)) want-off)
+         (fx= (oe/objreloc-rtype (car rels)) (oe/R-X86-64-PC32))
+         (fx= (oe/objreloc-addend (car rels)) want-addend)
+         (equal (oe/objreloc-sym (car rels)) want-sym)
+         (match (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
+           ((res/Err _) nil)
+           ((res/Ok insns)
+            (and (fx= (len insns) 1)
+                 (fx= (dec/decinsn-mem-base (car insns)) -2)
+                 (fx= (dec/decinsn-disp-off (car insns)) want-off)))))))
+
+;; Verify raw byte sequence `xs` is REJECTED by `decode-span` under `mode`.
+(def- check-reject ((xs (list i64)) (mode i64)) -> bool
+  (let ((bs (mk-bytes xs (strbuf-new (len xs)))))
+    (match (dec/decode-span bs 0 (len bs) mode) ((res/Err _) t) ((res/Ok _) nil))))
+
+;; 1. Golden bytes for `r12` SIB, `r13` disp8=0, `movabs`, `bsr`, `setcc`, `movzx`, `movsx`.
+(def- t-gpr-golden () -> bool
+  (and
+    ;; `mov eax, [r12]` -> 41 8b 04 24
+    (check-insn (enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/R12) 0) (list 65 139 4 36) (dec/OP-MOV))
+    ;; `mov eax, [r12 + 16]` -> 41 8b 44 24 10
+    (check-insn (enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/R12) 16) (list 65 139 68 36 16) (dec/OP-MOV))
+    ;; `mov eax, [r13]` -> 41 8b 45 00 (disp8=0!)
+    (check-insn (enc/x-mov-rm (enc/buf-new) 0 (enc/RAX) (enc/R13) 0) (list 65 139 69 0) (dec/OP-MOV))
+    ;; `mov rax, [r13 + 8]` -> 49 8b 45 08
+    (check-insn (enc/x-mov-rm (enc/buf-new) 1 (enc/RAX) (enc/R13) 8) (list 73 139 69 8) (dec/OP-MOV))
+    ;; `movabs rax, 0x1122334455667788` -> 48 b8 88 77 66 55 44 33 22 11
+    (check-insn (enc/x-movabs (enc/buf-new) (enc/RAX) 1432778632 287454020)
+                (list 72 184 136 119 102 85 68 51 34 17) (dec/OP-MOVABS))
+    ;; `bsr rax, rcx` -> 48 0f bd c1
+    (check-insn (enc/x-bsr (enc/buf-new) 1 (enc/RAX) (enc/RCX)) (list 72 15 189 193) (dec/OP-BSR))
+    ;; `setl al` -> 0f 9c c0
+    (check-insn (enc/x-setcc (enc/buf-new) (enc/CC-L) (enc/RAX)) (list 15 156 192) (dec/OP-SETCC))
+    ;; `movzx rax, al` -> 48 0f b6 c0
+    (check-insn (enc/x-movzx-r64-r8 (enc/buf-new) (enc/RAX) (enc/RAX)) (list 72 15 182 192) (dec/OP-MOVZX))
+    ;; `movsx rax, ax` -> 48 0f bf c0
+    (check-insn (enc/x-movsx-r64-r16 (enc/buf-new) (enc/RAX) (enc/RAX)) (list 72 15 191 192) (dec/OP-MOVSX))))
+
+;; 2. Golden bytes for 2-byte VEX, `xmm8..15` 3-byte VEX, FMA3, AVX2 broadcasts/extracts/inserts, MXCSR, `vzeroupper`.
+(def- t-vex-golden () -> bool
+  (and
+    ;; `vaddps xmm8, xmm9, xmm10` -> c4 41 30 58 c2 (3-byte VEX!)
+    (check-insn (enc/x-vfp-rr (enc/buf-new) 0 88 8 9 10) (list 196 65 48 88 194) (dec/OP-VFP))
+    ;; `vaddps xmm0, xmm1, xmm2` -> c5 f0 58 c2 (compact 2-byte VEX!)
+    (check-insn (enc/x-vfp-rr (enc/buf-new) 0 88 0 1 2) (list 197 240 88 194) (dec/OP-VFP))
+    ;; `vfmadd231ps xmm4, xmm5, xmm6` -> c4 e2 51 b8 e6
+    (check-insn (enc/x-vfma-rr (enc/buf-new) 184 4 5 6) (list 196 226 81 184 230) (dec/OP-VFMA))
+    ;; `vfmadd231ss xmm11, xmm12, xmm13` -> c4 42 19 b9 dd
+    (check-insn (enc/x-vfma-rr (enc/buf-new) 185 11 12 13) (list 196 66 25 185 221) (dec/OP-VFMA))
+    ;; `vpblendvb xmm4, xmm5, xmm6, xmm7` -> c4 e3 51 4c e6 70
+    (check-insn (enc/x-vpblendvb-rr (enc/buf-new) 4 5 6 7) (list 196 227 81 76 230 112) (dec/OP-VBLEND))
+    ;; `vpsrad xmm4, xmm5, 31` -> c5 d9 72 e5 1f
+    (check-insn (enc/x-vpsrad-ri (enc/buf-new) 4 5 31) (list 197 217 114 229 31) (dec/OP-VINT))
+    ;; `vpextrw eax, xmm8, 5` -> c4 c1 79 c5 c0 05
+    (check-insn (enc/x-vpextrw (enc/buf-new) (enc/RAX) 8 5) (list 196 193 121 197 192 5) (dec/OP-VSHUF))
+    ;; `vpextrd eax, xmm9, 3` -> c4 63 79 16 c8 03
+    (check-insn (enc/x-vpextrd (enc/buf-new) (enc/RAX) 9 3) (list 196 99 121 22 200 3) (dec/OP-VSHUF))
+    ;; `vpextrq rax, xmm10, 1` -> c4 63 f9 16 d0 01
+    (check-insn (enc/x-vpextrq (enc/buf-new) (enc/RAX) 10 1) (list 196 99 249 22 208 1) (dec/OP-VSHUF))
+    ;; `vpinsrw xmm4, xmm5, eax, 6` -> c5 d1 c4 e0 06
+    (check-insn (enc/x-vpinsrw (enc/buf-new) 4 5 (enc/RAX) 6) (list 197 209 196 224 6) (dec/OP-VSHUF))
+    ;; `vpinsrd xmm4, xmm5, eax, 2` -> c4 e3 51 22 e0 02
+    (check-insn (enc/x-vpinsrd (enc/buf-new) 4 5 (enc/RAX) 2) (list 196 227 81 34 224 2) (dec/OP-VSHUF))
+    ;; `vpinsrq xmm4, xmm5, rax, 1` -> c4 e3 d1 22 e0 01
+    (check-insn (enc/x-vpinsrq (enc/buf-new) 4 5 (enc/RAX) 1) (list 196 227 209 34 224 1) (dec/OP-VSHUF))
+    ;; `vbroadcastss xmm4, xmm0` -> c4 e2 79 18 e0
+    (check-insn (enc/x-vbroadcastss (enc/buf-new) 4 0) (list 196 226 121 24 224) (dec/OP-VSHUF))
+    ;; `vpbroadcastd/q/w`
+    (check-insn (enc/x-vpbroadcastd (enc/buf-new) 4 2) (list 196 226 121 88 226) (dec/OP-VSHUF))
+    (check-insn (enc/x-vpbroadcastq (enc/buf-new) 4 2) (list 196 226 121 89 226) (dec/OP-VSHUF))
+    (check-insn (enc/x-vpbroadcastw (enc/buf-new) 4 2) (list 196 226 121 121 226) (dec/OP-VSHUF))
+    ;; `vpermilps xmm0, xmm4, 3` -> c4 e3 79 04 c4 03
+    (check-insn (enc/x-vpermilps (enc/buf-new) 0 4 3) (list 196 227 121 4 196 3) (dec/OP-VSHUF))
+    ;; `vinsertps xmm4, xmm5, xmm6, 0x20` -> c4 e3 51 21 e6 20
+    (check-insn (enc/x-vinsertps (enc/buf-new) 4 5 6 32) (list 196 227 81 33 230 32) (dec/OP-VSHUF))
+    ;; `vstmxcsr [rsp + 40]` -> c5 f8 ae 5c 24 28
+    (check-insn (enc/x-vstmxcsr-m (enc/buf-new) (enc/RSP) 40) (list 197 248 174 92 36 40) (dec/OP-VSTMXCSR))
+    ;; `vzeroupper` -> c5 f8 77
+    (check-insn (enc/x-vzeroupper (enc/buf-new)) (list 197 248 119) (dec/OP-VZEROUPPER))))
+
+;; 3. Golden bytes & exact `-4` / `-5` RIP-relative relocation addends (`vcmpps`, `vblendvps`, `vpmaddwd`, `vldmxcsr`).
+(def- t-rip-relocs () -> bool
+  (and
+    ;; `vcmpps xmm2, xmm4, [rip + Lc], 0` -> c5 d8 c2 15 00 00 00 00 00, reloc @ 4, addend -5!
+    (check-rip-insn (enc/x-vcmp-rip (enc/buf-new) 0 2 4 "Lc" 0)
+                    (list 197 216 194 21 0 0 0 0 0) 4 -5 "Lc")
+    ;; `vblendvps xmm4, xmm5, [rip + Lc], xmm2` -> c4 e3 51 4a 25 00 00 00 00 20, reloc @ 5, addend -5!
+    (check-rip-insn (enc/x-vblendv-rip (enc/buf-new) nil 4 5 "Lc" 2)
+                    (list 196 227 81 74 37 0 0 0 0 32) 5 -5 "Lc")
+    ;; `vpmaddwd xmm2, xmm4, [rip + Lc]` -> c5 d9 f5 15 00 00 00 00, reloc @ 4, addend -4!
+    (check-rip-insn (enc/x-vpmaddwd-rip (enc/buf-new) 2 4 "Lc")
+                    (list 197 217 245 21 0 0 0 0) 4 -4 "Lc")
+    ;; `vldmxcsr [rip + Lc]` -> c5 f8 ae 15 00 00 00 00, reloc @ 4, addend -4!
+    (check-rip-insn (enc/x-vldmxcsr-rip (enc/buf-new) "Lc")
+                    (list 197 248 174 21 0 0 0 0) 4 -4 "Lc")))
+
+;; 4. Closed decoder negative tests across direct AVX2/FMA and baseline SSE2 modes.
+(def- t-dec-rejects () -> bool
+  (and
+    (check-reject (list 15 5) (dec/MODE-DIRECT))                     ;; syscall
+    (check-reject (list 15 52) (dec/MODE-DIRECT))                    ;; sysenter
+    (check-reject (list 204) (dec/MODE-DIRECT))                      ;; int3
+    (check-reject (list 205 128) (dec/MODE-DIRECT))                  ;; int 0x80
+    (check-reject (list 15 11) (dec/MODE-DIRECT))                    ;; ud2
+    (check-reject (list 15 162) (dec/MODE-DIRECT))                   ;; cpuid
+    (check-reject (list 15 49) (dec/MODE-DIRECT))                    ;; rdtsc
+    (check-reject (list 15 1 208) (dec/MODE-DIRECT))                 ;; xgetbv
+    (check-reject (list 232 0 0 0 0) (dec/MODE-DIRECT))              ;; direct call rel32
+    (check-reject (list 255 208) (dec/MODE-DIRECT))                  ;; indirect call rax
+    (check-reject (list 255 224) (dec/MODE-DIRECT))                  ;; indirect jmp rax
+    (check-reject (list 217 232) (dec/MODE-DIRECT))                  ;; x87 fld1
+    (check-reject (list 243 15 16 193) (dec/MODE-DIRECT))            ;; non-VEX SSE movss
+    (check-reject (list 15 43 7) (dec/MODE-DIRECT))                  ;; movntps
+    (check-reject (list 102 15 231 7) (dec/MODE-DIRECT))             ;; movntdq
+    (check-reject (list 253) (dec/MODE-DIRECT))                      ;; std
+    (check-reject (list 240 1 7) (dec/MODE-DIRECT))                  ;; lock add
+    (check-reject (list 15 174 240) (dec/MODE-DIRECT))               ;; mfence
+    (check-reject (list 243 15 189 193) (dec/MODE-DIRECT))           ;; lzcnt eax, ecx
+    (check-reject (list 98 241 124 72 88 193) (dec/MODE-DIRECT))     ;; EVEX AVX-512
+    (check-reject (list 197 252 88 193) (dec/MODE-DIRECT))           ;; VEX.256 YMM
+    (check-reject (list 72 137 68 36 248) (dec/MODE-DIRECT))         ;; red-zone [rsp - 8]
+    ;; Baseline SSE2 mode rejects SSE4.1 `roundss`, VEX, `cpuid`, `mfence`, `lock`!
+    (check-reject (list 102 15 58 10 192 0) (dec/MODE-SSE2))         ;; roundss xmm0, xmm0, 0
+    (check-reject (list 197 240 88 194) (dec/MODE-SSE2))             ;; VEX vaddps
+    (check-reject (list 15 162) (dec/MODE-SSE2))                     ;; cpuid
+    (check-reject (list 15 162) (dec/MODE-WRAP))                     ;; cpuid in always-fallback wrapper
+    (check-reject (list 15 174 240) (dec/MODE-SSE2))                 ;; mfence
+    (check-reject (list 240 1 7) (dec/MODE-SSE2))))                  ;; lock
+
+;; 5. ELF64 `x64_obj_elf` -> `x64_obj_dec` round-trip and validation checks.
+(def- t-elf-roundtrip () -> bool
+  (let* ((b0 (enc/x-ret (enc/x-vldmxcsr-rip (enc/buf-new) "Lc")))
+         (fin (enc/buf-finish b0 0))
+         (text (car fin))
+         (rels (cdr fin))
+         (ro (enc/ro-pack-u32s (list 8064 0 0 0)))
+         (syms (list (oe/make-objsym "Lc" (oe/SEC-RODATA) 0 16 nil)
+                     (oe/make-objsym "fn_test" (oe/SEC-TEXT) 0 (len text) t))))
+    (match (oe/emit-x64-elf64-reloc text ro 16 syms rels)
+      ((res/Err _) nil)
+      ((res/Ok bs)
+       (match (od/decode-x64-elf64 bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (and (equal (od/decobj-text obj) text)
+               (equal (od/decobj-rodata obj) ro)
+               (fx= (od/decobj-rodata-align obj) 16)
+               (fx= (len (od/decobj-relocs obj)) 1)
+               (fx= (od/decreloc-addend (car (od/decobj-relocs obj))) -4)
+               ;; Negative: bad rodata align (<16) and duplicate reloc rejected
+               (match (oe/emit-x64-elf64-reloc text ro 8 syms rels) ((res/Err _) t) (_ nil))
+               (match (oe/emit-x64-elf64-reloc text ro 16 syms (append rels rels)) ((res/Err _) t) (_ nil)))))))))
+
+;; Entry point: returns 0 on full pass, or bitmask of failed tests.
+(def main () -> i64
+  (let ((r0 (if (t-gpr-golden) 0 1))
+        (r1 (if (t-vex-golden) 0 2))
+        (r2 (if (t-rip-relocs) 0 4))
+        (r3 (if (t-dec-rejects) 0 8))
+        (r4 (if (t-elf-roundtrip) 0 16)))
+    (fxor r0 (fxor r1 (fxor r2 (fxor r3 r4))))))
