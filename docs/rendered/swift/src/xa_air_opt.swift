@@ -4224,9 +4224,9 @@ func xaAirOptLDpSrngInst(_ d0: Any?, _ op: Any?, _ args: Any?, _ valtbl: Any?, _
         let k = xaAirOptKbShcount(xaAirVOpArg1(nth(1, args)))
         if k >= 1 {
             let old = xaAirOptLDpOpSrng(args.0, srng)
-            let p2 = xaAirOptKbPow2(k)
-            let nlo = ((old != nil && old.0 != nil && old.0 >= 0) ? old.0 / p2 : 0)
-            let nhi = ((old != nil && old.0 != nil && old.0 >= 0 && old.1 != nil) ? old.1 / p2 : xaAirOptKbPow2(64 - k) - 1)
+            let nn = (old != nil && old.0 != nil && old.0 >= 0)
+            let nlo = (nn != nil ? xaAirOptKbShr(old.0, k) : 0)
+            let nhi = ((nn != nil && old.1 != nil) ? xaAirOptKbShr(old.1, k) : xaAirOptKbPow2(64 - k) - 1)
             return srng.merging([d0: (nlo, nhi)]) { _, new in new }
         } else {
             return srng
@@ -4457,7 +4457,7 @@ func xaAirOptLDpLoopEntryP(_ fromB: Any?, _ tid: Any?, _ predsM: Any?, _ idom: A
 
 /// Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`
 /// and global CSE map `gsubst`. Returns `(new-insts st1 gsubst1 chg)`.
-func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsubst: Any?, _ valtbl: Any?, _ noTcP: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
+func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsubst: Any?, _ valtbl: Any?, _ noTcP: Any?, _ blocks: Any?, _ acc: Any?, _ chg: Any?) -> Any? {
     if i >= n {
         return [(chg != nil ? xaAirListToVec(reverse(acc)) : insts), st, gsubst, chg]
     } else {
@@ -4489,6 +4489,9 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
         let ptrM0 = ((!(hasPtr != nil) || keepPtr != nil) ? ptrM : [:])
         let addM0 = ((!(hasAdd != nil) || keepAdd != nil) ? addM : [:])
         let srng1 = ((one != nil && dty == "i64") ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) : srng)
+        let dpEx = ((one != nil && dty == "i64") ? xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) : nil)
+        let ptrM1 = (dpEx == nil ? ptrM0 : dpEx.0)
+        let srng2 = (dpEx == nil ? srng1 : dpEx.1)
         let keepAcc = ({
             if chg != nil {
                 return (ins, acc)
@@ -4506,16 +4509,17 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
             pairp(args) &&
             xaAirVOpTag(args.0) == "var") {
             let pk = "pfi:" + xaAirVOpArg1(args.0)
-            let hit = ptrM0[pk]
+            let hit = ptrM1[pk]
             if hit != nil {
                 return xaAirOptLDpInsts(
                     insts,
                     i + 1,
                     n,
-                    [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng],
+                    [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng],
                     gsubst.merging([d0: ["var", hit]]) { _, new in new },
                     valtbl,
                     noTcP,
+                    blocks,
                     (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil)),
                     true
                 )
@@ -4524,26 +4528,28 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     insts,
                     i + 1,
                     n,
-                    [lsubst, ubnd, zext32, add1, ptrM0.merging([pk: d0]) { _, new in new }, addM0, cmpM, srng],
+                    [lsubst, ubnd, zext32, add1, ptrM1.merging([pk: d0]) { _, new in new }, addM0, cmpM, srng],
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
                     keepAcc,
                     subChg
                 )
             }
         } else if (one != nil && op == "l.ptr.add" && dty == "ptr" && facts == nil && attrs == nil) {
             let pk = xaAirOptLDpPtrKey(args)
-            let hit = (pk == nil ? nil : ptrM0[pk])
+            let hit = (pk == nil ? nil : ptrM1[pk])
             if hit != nil {
                 return xaAirOptLDpInsts(
                     insts,
                     i + 1,
                     n,
-                    [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng],
+                    [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng],
                     gsubst.merging([d0: ["var", hit]]) { _, new in new },
                     valtbl,
                     noTcP,
+                    blocks,
                     (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil)),
                     true
                 )
@@ -4557,7 +4563,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                         ubnd,
                         zext32,
                         add1,
-                        (pk == nil ? ptrM0 : ptrM0.merging([pk: d0]) { _, new in new }),
+                        (pk == nil ? ptrM1 : ptrM1.merging([pk: d0]) { _, new in new }),
                         addM0,
                         cmpM,
                         srng
@@ -4565,6 +4571,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
                     keepAcc,
                     subChg
                 )
@@ -4577,10 +4584,11 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     insts,
                     i + 1,
                     n,
-                    [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1],
+                    [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2],
                     gsubst.merging([d0: ["var", hit]]) { _, new in new },
                     valtbl,
                     noTcP,
+                    blocks,
                     (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil)),
                     true
                 )
@@ -4595,14 +4603,15 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                         am.0,
                         zext32,
                         am.1,
-                        ptrM0,
+                        ptrM1,
                         (ak == nil ? addM0 : addM0.merging([ak: d0]) { _, new in new }),
                         cmpM,
-                        srng1
+                        srng2
                     ],
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
                     keepAcc,
                     subChg
                 )
@@ -4612,10 +4621,11 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                 insts,
                 i + 1,
                 n,
-                [lsubst, ubnd, zext32.merging([d0: true]) { _, new in new }, add1, ptrM0, addM0, cmpM, srng1],
+                [lsubst, ubnd, zext32.merging([d0: true]) { _, new in new }, add1, ptrM1, addM0, cmpM, srng2],
                 gsubst,
                 valtbl,
                 noTcP,
+                blocks,
                 keepAcc,
                 subChg
             )
@@ -4644,6 +4654,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     return nil
                 }
             }())
+            let shl3Rw = ((ubHit != nil || sev != nil) ? nil : xaAirOptDpCmpShl3(op, a0, a1, attrs, ptrM1, blocks))
             if ubHit != nil {
                 let truth = op == "l.ule"
                 let nins = xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
@@ -4656,7 +4667,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                         ubnd,
                         zext32,
                         add1,
-                        ptrM0,
+                        ptrM1,
                         addM0,
                         cmpM.merging([d0: ("const", truth)]) { _, new in new },
                         srng
@@ -4664,6 +4675,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
                     (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
                     true
                 )
@@ -4679,7 +4691,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                         ubnd,
                         zext32,
                         add1,
-                        ptrM0,
+                        ptrM1,
                         addM0,
                         cmpM.merging([d0: ("const", truth)]) { _, new in new },
                         srng
@@ -4687,6 +4699,28 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
+                    (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
+                    true
+                )
+            } else if shl3Rw != nil {
+                let nins = xaAirMkInst(
+                    dsts,
+                    nth(0, shl3Rw),
+                    [nth(1, shl3Rw), nth(2, shl3Rw)],
+                    facts,
+                    xaAirInstSrc(ins),
+                    nil
+                )
+                return xaAirOptLDpInsts(
+                    insts,
+                    i + 1,
+                    n,
+                    [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM.merging([d0: shl3Rw]) { _, new in new }, srng],
+                    gsubst,
+                    valtbl,
+                    noTcP,
+                    blocks,
                     (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
                     true
                 )
@@ -4707,7 +4741,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                         ubnd,
                         zext32,
                         add1,
-                        ptrM0,
+                        ptrM1,
                         addM0,
                         cmpM.merging([d0: [nop, a0, ["var", yv]]]) { _, new in new },
                         srng
@@ -4715,6 +4749,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
                     (nins, (chg != nil ? acc : xaAirOptGvnPrefix(insts, 0, i, nil))),
                     true
                 )
@@ -4728,7 +4763,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                         ubnd,
                         zext32,
                         add1,
-                        ptrM0,
+                        ptrM1,
                         addM0,
                         cmpM.merging([d0: [op, a0, a1]]) { _, new in new },
                         srng
@@ -4736,16 +4771,17 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
                     gsubst,
                     valtbl,
                     noTcP,
+                    blocks,
                     keepAcc,
                     subChg
                 )
             } else {
-                let st1 = ((ptrM0 == ptrM && addM0 == addM && srng1 == srng) ? st : [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1])
-                return xaAirOptLDpInsts(insts, i + 1, n, st1, gsubst, valtbl, noTcP, keepAcc, subChg)
+                let st1 = ((ptrM1 == ptrM && addM0 == addM && srng2 == srng) ? st : [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2])
+                return xaAirOptLDpInsts(insts, i + 1, n, st1, gsubst, valtbl, noTcP, blocks, keepAcc, subChg)
             }
         } else {
-            let st1 = ((ptrM0 == ptrM && addM0 == addM && srng1 == srng) ? st : [lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1])
-            return xaAirOptLDpInsts(insts, i + 1, n, st1, gsubst, valtbl, noTcP, keepAcc, subChg)
+            let st1 = ((ptrM1 == ptrM && addM0 == addM && srng2 == srng) ? st : [lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2])
+            return xaAirOptLDpInsts(insts, i + 1, n, st1, gsubst, valtbl, noTcP, blocks, keepAcc, subChg)
         }
     }
 }
@@ -4830,15 +4866,34 @@ func xaAirOptLDpTerm(_ fromB: Any?, _ term0: Any?, _ st: Any?, _ gsubst: Any?, _
                 let nt = xaAirMkTerm("jump", [picked], xaAirTermSrc(term), xaAirTermAttrs(term))
                 return [nt, xaAirOptLDpPushEdge(fromB, picked, cfg, st, inM), true]
             } else if tn == fn {
-                let sref = (xaAirVOpArg2(tref) == xaAirVOpArg2(fref) ? tref : ["blk-ref", tn, nil])
-                return [term, xaAirOptLDpPushEdge(fromB, sref, cfg, st, inM), tchg0]
+                if xaAirVOpArg2(tref) == xaAirVOpArg2(fref) {
+                    let nt = xaAirMkTerm("jump", [tref], xaAirTermSrc(term), xaAirTermAttrs(term))
+                    return [nt, xaAirOptLDpPushEdge(fromB, tref, cfg, st, inM), true]
+                } else {
+                    return [term, xaAirOptLDpPushEdge(fromB, ["blk-ref", tn, nil], cfg, st, inM), tchg0]
+                }
             } else if (pairp(cinfo) && (cinfo.0 == "l.eq" || cinfo.0 == "l.ne")) {
                 let eqOnTrue = cinfo.0 == "l.eq"
                 let ep = xaAirOptLDpEqPair(nth(1, cinfo), nth(2, cinfo), valtbl, rpoPos)
                 let srT = xaAirOptLDpSrngEdge(cinfo, true, valtbl, srng)
                 let srF = xaAirOptLDpSrngEdge(cinfo, nil, valtbl, srng)
-                let stT0 = vecSet(st, 7, srT)
-                let stF0 = vecSet(st, 7, srF)
+                let pm104 = xaAirOptDpSub104Edge(cinfo, st[4])
+                let stT0 = ({
+                    let s0 = vecSet(st, 7, srT)
+                    if (eqOnTrue != nil && !(pm104 == st[4])) {
+                        return vecSet(s0, 4, pm104)
+                    } else {
+                        return s0
+                    }
+                }())
+                let stF0 = ({
+                    let s0 = vecSet(st, 7, srF)
+                    if (!(eqOnTrue != nil) && !(pm104 == st[4])) {
+                        return vecSet(s0, 4, pm104)
+                    } else {
+                        return s0
+                    }
+                }())
                 let stT = ((eqOnTrue != nil && ep != nil) ? vecSet(stT0, 0, lsubst.merging([ep.0: ep.1]) { _, new in new }) : stT0)
                 let stF = ((!(eqOnTrue != nil) && ep != nil) ? vecSet(stF0, 0, lsubst.merging([ep.0: ep.1]) { _, new in new }) : stF0)
                 let ntref = ((eqOnTrue != nil && ep != nil) ? xaAirOptLDpSubstBref(tref, ep.0, ep.1) : tref)
@@ -4919,7 +4974,7 @@ func xaAirOptLDpRpo(_ rpo: Any?, _ cfg: Any?, _ inM: Any?, _ exitM: Any?, _ gsub
             }
         }())
         let insts = xaAirBlkInsts(blk)
-        let ir = xaAirOptLDpInsts(insts, 0, Int64(insts.count), st0, gsubst, valtbl, noTcP, nil, nil)
+        let ir = xaAirOptLDpInsts(insts, 0, Int64(insts.count), st0, gsubst, valtbl, noTcP, blocks, nil, nil)
         let st1 = nth(1, ir)
         let gsubst1 = nth(2, ir)
         let tr = xaAirOptLDpTerm(b, xaAirBlkTerm(blk), st1, gsubst1, cfg, inM)

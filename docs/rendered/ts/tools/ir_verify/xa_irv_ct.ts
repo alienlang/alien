@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1768,15 +1768,33 @@ export function xcbClobber(st: unknown, mask: bigint, base: bigint, r: bigint): 
   }
 }
 
+/** True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512]. */
+export function xcbRtExtraArgP(name: string): boolean {
+  const kind = xctRtKind(name);
+  return (
+    al_equal(kind, "argon2-fill") ||
+    (al_equal(kind, "sslot-seal-into") || al_equal(kind, "sslot-open-into"))
+  );
+}
+
 /**
  * Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
  * Level B (no blind whitelist), whatever the apparent register taint.
  */
 export function xcbRtCall(c: XaiCfgMap, st: unknown, name: string, idx: bigint): unknown {
   const where = xcbWhere(c, idx);
-  const args = xcbArgAvs(st);
+  const c0 = xcbRtSelfCheck(c, st, name, idx);
+  const baseArgs = xcbArgAvs(st);
   const site = ((c.get("fn") ?? null) + "@" + al_str(idx));
-  const [c2, r, handled] = xctRtApply(xcbRtSelfCheck(c, st, name, idx), name, args, site, where);
+  const [c1, args] = (
+  al_truthy(xcbRtExtraArgP(name))
+    ? (() => {
+      const [ce, a6] = xcbTcPathLoad(c0, st, 512n, where);
+      return [ce, append(baseArgs, [a6])];
+    })()
+    : [c0, baseArgs]
+);
+  const [c2, r, handled] = xctRtApply(c1, name, args, site, where);
   if ((!al_truthy(handled))) {
     return [xctViol(c2, (where + ": call to unaudited runtime helper " + name + " (fail closed)")), null];
   } else if ((r === null)) {
@@ -1821,7 +1839,10 @@ export function xcbRtWriteAv(name: string, args: readonly unknown[]): unknown {
     (al_equal(kind, "vntt") ||
       al_equal(kind, "vpqmul") ||
       al_equal(kind, "vecc") ||
-      al_equal(kind, "sbstr")))) {
+      al_equal(kind, "sbstr") ||
+      al_equal(kind, "argon2-fill") ||
+      al_equal(kind, "sslot-seal-into") ||
+      al_equal(kind, "sslot-open-into")))) {
     return xctSec();
   } else {
     return null;

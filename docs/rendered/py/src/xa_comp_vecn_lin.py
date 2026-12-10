@@ -958,7 +958,9 @@ def xa_vlin_sv_set_subtag(rtn):
     elif (al_equal(rtn, "rt_b_i32_vec_set") or
         al_equal(rtn, "rt_fbip_i32_vec_set") or
         al_equal(rtn, "rt_b_u8_vec_resample_h") or
-        al_equal(rtn, "rt_fbip_u8_vec_resample_h")):
+        al_equal(rtn, "rt_fbip_u8_vec_resample_h") or
+        al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") or
+        al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block")):
         return 184
     elif (al_equal(rtn, "rt_b_u8_vec_set") or
         al_equal(rtn, "rt_fbip_u8_vec_set") or

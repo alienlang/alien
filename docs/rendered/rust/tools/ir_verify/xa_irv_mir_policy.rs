@@ -1537,7 +1537,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 4
             } else if ((nm == "rt_b_i32_vec_mask_range") || (nm == "rt_b_i32_vec_filter_range")) {
                 5
-            } else if (nm == "rt_b_i32_vec_pack_cond") {
+            } else if ((nm == "rt_b_i32_vec_pack_cond") || (nm == "rt_b_i32_vec_argon2_fill_block")) {
                 6
             } else if (al_truthy(&(xav_str_starts_with_p(nm, "rt_b_i64_vec_"))) ||
                 al_truthy(&(xav_str_starts_with_p(nm, "rt_b_i32_vec_")))) {

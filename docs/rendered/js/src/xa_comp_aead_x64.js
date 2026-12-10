@@ -3369,7 +3369,13 @@ function xaRtAeadNeededP(rtNames) {
                                                 al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
                                                 (
                                                   al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
-                                                  al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                                  (
+                                                    al_bool((!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) === null))) ||
+                                                    (
+                                                      al_bool((!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) === null))) ||
+                                                      al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                                    )
+                                                  )
                                                 )
                                               )
                                             )

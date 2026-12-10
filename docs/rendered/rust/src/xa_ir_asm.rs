@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3692,7 +3692,7 @@ pub fn xa_gcd_fwd(xs: Val, i: Val, gen: Val, kill: Val, evs: Val, st: Val) -> Va
                 } else if al_truthy(&(st[1])) {
                     xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![7, i, 0], xa_gcd_flush(gen, kill, evs)), st)
                 } else {
-                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                    xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons(vec![8], xa_gcd_flush(gen, kill, evs)), st)
                 }
             }
             7 | 8 => {
@@ -3897,11 +3897,28 @@ pub fn xa_gcd_zeros(k: Val, acc: Val) -> Val {
     }
 }
 
+/// Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+/// before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+/// is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+pub fn xa_gcd_entry_kill(evs: Val, gen: Val, kill: Val) -> Val {
+    if evs.is_none() {
+        (kill & (gen ^ -1))
+    } else {
+        let e = head(evs);
+        if (e[0] == 0) {
+            xa_gcd_entry_kill(tail(evs), (e[1] | (gen & (e[2] ^ -1))), (kill | e[2]))
+        } else {
+            xa_gcd_entry_kill(tail(evs), 0, 0)
+        }
+    }
+}
+
 /// Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
-/// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
-/// count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
-/// safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
-/// every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+/// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+/// scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+/// store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+/// nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+/// this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
 pub fn xa_gcd_decide(recs: Val, l: Val, rg: Val, base: Val, acc: Val) -> Val {
     if recs.is_none() {
         reverse(acc)
@@ -3914,7 +3931,7 @@ pub fn xa_gcd_decide(recs: Val, l: Val, rg: Val, base: Val, acc: Val) -> Val {
         if (l1 >= nd) {
             xa_gcd_decide(tail(recs), l1, rc[2], base, acc)
         } else {
-            xa_gcd_decide(tail(recs), nd, rc[2], base, cons(vec![rc[3], (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(base)) ^ -1)), nd], acc))
+            xa_gcd_decide(tail(recs), nd, rc[2], base, cons(vec![rc[3], (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(l1)) ^ -1)), nd], acc))
         }
     }
 }
@@ -4063,7 +4080,9 @@ pub fn xa_gcd_rewrite(xs: Val, chunks: Val, i: Val, plan: Val, acc: Val) -> Val 
 /// raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
 /// materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
 /// enter every such label.
-pub fn xa_gcd_run(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: Val, cold: Val) -> Val {
+/// Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+/// straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
+pub fn xa_gcd_run_ex(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: Val, cold: Val) -> Val {
     if ((ns <= base) || (ns > 50) || chunks.is_none()) {
         None
     } else {
@@ -4095,20 +4114,37 @@ pub fn xa_gcd_run(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: V
         } else {
             let nl = ids.len();
             let sol = xa_gcd_solve(head(fw), nl, hids, apply(vec, xa_gcd_zeros(nl, None)), 0);
-            let fl = (if sol.is_none() { ns } else { (if (!(al_truthy(&(xa_gcd_needs_above_p(tail(sol), base))))) { base } else { {
-                let pos = apply(vec, xa_gcd_label_pos(head(fw), None));
-                xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
-            } }) });
-            if (fl >= ns) {
+            if sol.is_none() {
                 None
             } else {
-                vec![
-                    ((xa_gcd_lowmask(fl) | head(sol)) & (xa_gcd_lowmask(base) ^ -1)),
-                    xa_gcd_decide(tail(sol), fl, -1, fl, None),
-                    fl
-                ]
+                let fl = if (!(al_truthy(&(xa_gcd_needs_above_p(tail(sol), base))))) {
+                    base
+                } else {
+                    {
+                        let pos = apply(vec, xa_gcd_label_pos(head(fw), None));
+                        xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
+                    }
+                };
+                let ekill = (if (fl <= base) { 0 } else { xa_gcd_entry_kill(head(fw), 0, 0) });
+                let initm = (((xa_gcd_lowmask(fl) & (ekill ^ -1)) | head(sol)) & (xa_gcd_lowmask(base) ^ -1));
+                let fullm = (xa_gcd_lowmask(ns) & (xa_gcd_lowmask(base) ^ -1));
+                if ((fl >= ns) && (initm == fullm)) {
+                    None
+                } else {
+                    vec![initm, (if (fl >= ns) { None } else { xa_gcd_decide(tail(sol), fl, -1, fl, None) }), fl, ekill]
+                }
             }
         }
+    }
+}
+
+/// Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`).
+pub fn xa_gcd_run(chunks: Val, ns: Val, base: Val, dnew: Val, dold: Val, nogc: Val, cold: Val) -> Val {
+    let r = xa_gcd_run_ex(chunks, ns, base, dnew, dold, nogc, cold);
+    if r.is_none() {
+        None
+    } else {
+        vec![nth(0, r), nth(1, r), nth(2, r)]
     }
 }
 

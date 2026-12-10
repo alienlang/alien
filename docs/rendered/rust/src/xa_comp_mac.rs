@@ -1769,6 +1769,8 @@ pub fn xa_builtin_info_i32(name: Val) -> Val {
         vec![4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"]
     } else if (name == "i32-vec-mask-range") {
         vec![5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
+    } else if (name == "i32-vec-argon2-fill-block") {
+        vec![7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"]
     } else {
         None
     }
@@ -4085,7 +4087,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                     al_truthy(&(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")))) ||
                 ((argc == 4) && (hname == "i32-vec-filter-sel")) ||
                 ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel")))) ||
-                ((argc == 7) && (hname == "i32-vec-pack-cond")) ||
+                ((argc == 7) &&
+                    al_truthy(&(xa_str_in(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block")))) ||
                 ((argc == 8) && (hname == "u8-vec-resample-h")) ||
                 ((argc == 10) && (hname == "f32-vec-rng-select"))) {
                 "i32-vec"

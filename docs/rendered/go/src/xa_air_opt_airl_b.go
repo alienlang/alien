@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1061,7 +1061,7 @@ func xaAirOptGvnSandboxKey(args any, attrs any) any {
 // stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 // rarely runs.
 // local
-func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any, tests any, acc any, chg any, hi any, valtbl any) any {
+func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any, tests any, acc any, chg any, hi any, valtbl any, vctx any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
@@ -1069,22 +1069,47 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 			subst,
 			tests,
 			chg,
+			vctx,
 		}
 	} else {
 		orig := alVecRef(insts, i)
 		ins := func() any { if (alLen(subst) == 0) { return orig }; return xaAirOptSubstInst(orig, subst) }()
-		dsts0 := xaAirInstDsts(ins)
 		op0 := xaAirInstOp(ins)
-		iargs := xaAirInstArgs(ins)
 		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
 		sbLoad := ((!alTruthy(hi)) && alEqual(op, "l.tc.load"))
 		eligible := alOr(sbLoad, func() any { return xaAirOptGvnOpP(op, hi) })
-		dsts := func() any { if alTruthy(eligible) { return dsts0 }; return nil }()
+		dsts := func() any { if alTruthy(eligible) { return xaAirInstDsts(ins) }; return nil }()
 		one := (pairp(dsts) && (alTail(dsts) == nil))
-		facts := func() any { if alTruthy(one) { return xaAirInstFacts(ins) }; return nil }()
+		vctx1 := func() any {
+			if ((!(vctx == nil)) &&
+				alTruthy(func() any {
+					n_2 := alLen(op)
+					return (((n_2 == 10) && (alAt(op, 2) == 118)) ||
+						((n_2 == 8) && (alAt(op, 2) == 114)) ||
+						((n_2 == 5) && (alAt(op, 2) == 97) && (alAt(op, 3) == 110) && (alLen(nth(1, vctx)) > 0)))
+				}())) {
+				ds := func() any { if alTruthy(eligible) { return dsts }; return xaAirInstDsts(ins) }()
+				if (pairp(ds) && (alTail(ds) == nil)) {
+					return xaAirOptGvnTrackVdef(
+						op,
+						xaAirInstArgs(ins),
+						xaAirVDstName(alHead(ds)),
+						xaAirInstFacts(ins),
+						valtbl,
+						vctx,
+					)
+				} else {
+					return vctx
+				}
+			} else {
+				return vctx
+			}
+		}()
 		avM := alVecRef(av, 0)
 		avNonempty := (alLen(avM) > 0)
+		facts := func() any { if alTruthy(one) { return xaAirInstFacts(ins) }; return nil }()
 		attrs := func() any { if (alTruthy(one) || alTruthy(avNonempty)) { return xaAirInstAttrs(ins) }; return nil }()
+		iargs := func() any { if alTruthy(one) { return xaAirInstArgs(ins) }; return nil }()
 		key0 := func() any {
 			if (alTruthy(one) &&
 				((facts == nil) ||
@@ -1092,8 +1117,10 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 				(!alTruthy(xaAirOptGvnSpecialAttrsP(attrs)))) {
 				if alTruthy(sbLoad) {
 					return xaAirOptGvnSandboxKey(iargs, attrs)
-				} else {
+				} else if ((vctx1 == nil) || (alLen(nth(0, vctx1)) == 0)) {
 					return xaAirOptGvnKey(op, iargs, attrs, hi, valtbl)
+				} else {
+					return xaAirOptGvnKeyRef(op, iargs, attrs, hi, valtbl, nth(0, vctx1))
 				}
 			} else {
 				return nil
@@ -1122,7 +1149,20 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					return nil
 				}
 			}()
-			return xaAirOptGvnInsts(insts, alWrap((i + 1)), n, next, cold, subst, tests, nacc, subChg, hi, valtbl)
+			return xaAirOptGvnInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				next,
+				cold,
+				subst,
+				tests,
+				nacc,
+				subChg,
+				hi,
+				valtbl,
+				vctx1,
+			)
 		} else {
 			dst := alHead(dsts)
 			name := xaAirVDstName(dst)
@@ -1139,7 +1179,23 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					return xaAirOptLCmpOpP(op)
 				}
 			}()
-			known := func() any { if (alTruthy(pred) && alTruthy(avNonempty)) { return nth(3, alGet(avM, alCat("?", key))) }; return nil }()
+			vinfo := func() any {
+				if ((!(vctx1 == nil)) &&
+					alTruthy(pred) &&
+					(attrs == nil) &&
+					(alLen(op) == 4) &&
+					alTruthy(func() any {
+						c2 := alAt(op, 2)
+						return ((c2 == 101) || (c2 == 110))
+					}()) &&
+					((alLen(nth(1, vctx1)) > 0) || (alLen(nth(2, vctx1)) > 0))) {
+					return xaAirOptGvnVpredInfo(op, iargs, attrs, vctx1)
+				} else {
+					return nil
+				}
+			}()
+			known0 := func() any { if (alTruthy(pred) && alTruthy(avNonempty)) { return nth(3, alGet(avM, alCat("?", key))) }; return nil }()
+			known := func() any { if ((known0 == nil) && (!(vinfo == nil)) && alTruthy(avNonempty)) { return xaAirOptGvnVpredLookup(vinfo, avM) }; return known0 }()
 			if ((!(known == nil)) && (alTruthy(hi) || alTruthy(xaAirVTypeIsP(xaAirVDstType(dst), "b1")))) {
 				src := xaAirInstSrc(ins)
 				truth := alEq(known, alSym("true"))
@@ -1156,6 +1212,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					true,
 					hi,
 					valtbl,
+					vctx1,
 				)
 			} else if (pairp(hit) &&
 				alTruthy(xaAirTypeEqP(xaAirVDstType(dst), nth(1, hit))) &&
@@ -1172,6 +1229,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					true,
 					hi,
 					valtbl,
+					vctx1,
 				)
 			} else {
 				nacc := func() any {
@@ -1183,6 +1241,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 						return nil
 					}
 				}()
+				vctx2 := func() any { if (vinfo == nil) { return vctx1 }; return []any{nth(0, vctx1), nth(1, vctx1), nth(2, vctx1), alPut(nth(3, vctx1), name, vinfo)} }()
 				return xaAirOptGvnInsts(
 					insts,
 					alWrap((i + 1)),
@@ -1195,6 +1254,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					subChg,
 					hi,
 					valtbl,
+					vctx2,
 				)
 			}
 		}
@@ -1205,7 +1265,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 func xaAirOptGvnInEdge(state any, bname any) any {
 	av := alHead(state)
 	br := alTail(state)
-	if (br == nil) {
+	if ((!pairp(br)) || alEq(alHead(br), alSym("only"))) {
 		return av
 	} else {
 		key := nth(0, br)
@@ -1224,64 +1284,36 @@ func xaAirOptGvnInEdge(state any, bname any) any {
 			def := alGet(alVecRef(av, 0), key)
 			av1 := xaAirOptGvnAvPut(av, alCat("?", key), []any{alHead(def), nth(1, def), nth(2, def), truth})
 			nkey := xaAirOptGvnNegKey(key)
-			if (nkey == nil) {
-				return av1
+			av2 := func() any {
+				if (nkey == nil) {
+					return av1
+				} else {
+					ndef := alGet(alVecRef(av, 0), nkey)
+					origin := func() any { if (ndef == nil) { return def }; return ndef }()
+					return xaAirOptGvnAvPut(
+						av1,
+						alCat("?", nkey),
+						[]any{
+							alHead(origin),
+							nth(1, origin),
+							nth(2, origin),
+							func() any { if alEq(truth, alSym("true")) { return alSym("false") }; return alSym("true") }(),
+						},
+					)
+				}
+			}()
+			if pairp(alTail(alTail(alTail(br)))) {
+				return xaAirOptGvnVpredEdge(av2, nth(3, br), alEq(truth, alSym("true")))
 			} else {
-				ndef := alGet(alVecRef(av, 0), nkey)
-				origin := func() any { if (ndef == nil) { return def }; return ndef }()
-				return xaAirOptGvnAvPut(
-					av1,
-					alCat("?", nkey),
-					[]any{
-						alHead(origin),
-						nth(1, origin),
-						nth(2, origin),
-						func() any { if alEq(truth, alSym("true")) { return alSym("false") }; return alSym("true") }(),
-					},
-				)
+				return av2
 			}
 		}
 	}
 }
 
-// Intersects available definitions at a CFG join. An unvisited predecessor (including a backedge)
-// supplies no facts. Equality of the defining SSA name ensures every retained value dominates.
-func xaAirOptGvnInRest(preds any, exitM any, bname any, av any) any {
-	if ((preds == nil) || (alLen(alVecRef(av, 0)) == 0)) {
-		return av
-	} else {
-		state := alGet(exitM, alHead(preds))
-		if (state == nil) {
-			return xaAirOptGvnAvEmpty()
-		} else {
-			return xaAirOptGvnInRest(
-				alTail(preds),
-				exitM,
-				bname,
-				xaAirOptGvnAvInter(av, xaAirOptGvnInEdge(state, bname)),
-			)
-		}
-	}
-}
-
-// Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
-// exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+// Fast GVN join with dead-edge skipping enabled only after a branch fold (`has-dead-p`).
 // local
-func xaAirOptGvnPredsOkP(preds any, exitM any) bool {
-	if (preds == nil) {
-		return true
-	} else {
-		st := alGet(exitM, alHead(preds))
-		if ((st == nil) || ((alTail(st) == nil) && (alVecRef(alHead(st), 2) == 0))) {
-			return nil
-		} else {
-			return xaAirOptGvnPredsOkP(alTail(preds), exitM)
-		}
-	}
-}
-
-// Starts handler or loop-entry paths without facts not proven on each incoming edge.
-func xaAirOptGvnIn(preds any, exitM any, bname any) any {
+func xaAirOptGvnInOpt(preds any, exitM any, bname any, hasDeadP any) any {
 	if (!pairp(preds)) {
 		return xaAirOptGvnAvEmpty()
 	} else {
@@ -1289,8 +1321,16 @@ func xaAirOptGvnIn(preds any, exitM any, bname any) any {
 		if (state == nil) {
 			return xaAirOptGvnAvEmpty()
 		} else if (alTail(preds) == nil) {
-			return xaAirOptGvnInEdge(state, bname)
-		} else if ((alTail(state) == nil) && (alVecRef(alHead(state), 2) == 0)) {
+			if (alTail(state) == nil) {
+				return alHead(state)
+			} else if (alTruthy(hasDeadP) && alTruthy(xaAirOptGvnEdgeDeadP(state, bname))) {
+				return alSym("dead")
+			} else {
+				return xaAirOptGvnInEdge(state, bname)
+			}
+		} else if alTruthy(hasDeadP) {
+			return xaAirOptGvnInMulti(preds, exitM, bname)
+		} else if ((!pairp(alTail(state))) && (alVecRef(alHead(state), 2) == 0)) {
 			return xaAirOptGvnAvEmpty()
 		} else if (!(alTruthy(xaAirOptGvnPredsOkP(alTail(preds), exitM)))) {
 			return xaAirOptGvnAvEmpty()
@@ -1298,6 +1338,11 @@ func xaAirOptGvnIn(preds any, exitM any, bname any) any {
 			return xaAirOptGvnInRest(alTail(preds), exitM, bname, xaAirOptGvnInEdge(state, bname))
 		}
 	}
+}
+
+// Starts handler or loop-entry paths without facts not proven on each incoming edge; skips dead edges folded away in RPO.
+func xaAirOptGvnIn(preds any, exitM any, bname any) any {
+	return xaAirOptGvnInOpt(preds, exitM, bname, true)
 }
 
 // Describes a branch only if its defining test is still available after walking the block.
@@ -1365,7 +1410,7 @@ func xaAirOptGvnNoBlkrefP(args any) any {
 // skip its potentially quadratic predecessor intersection, instruction walk, and unused exit-state insertion.
 // local
 // !unique: edits: !map
-func xaAirOptGvnRpoOpt(rpo any, blocks []any, predM any, exitM any, subst any, tests any, edits map[any]any, cfgChg any, hi any, valtbl any, hasHnd any) any {
+func xaAirOptGvnRpoOpt(rpo any, blocks []any, predM any, exitM any, subst any, tests any, edits map[any]any, cfgChg any, hi any, valtbl any, hasHnd any, vctx any) any {
 	if (rpo == nil) {
 		return []any{subst, edits, cfgChg, exitM, tests}
 	} else {
@@ -1391,43 +1436,82 @@ func xaAirOptGvnRpoOpt(rpo any, blocks []any, predM any, exitM any, subst any, t
 				hi,
 				valtbl,
 				hasHnd,
+				vctx,
 			)
 		} else {
 			preds := func() any { if ((b == 0) || (alTruthy(hasHnd) && alTruthy(xaAirOptTagsHasP(battrs, "handler")))) { return nil }; return alGet(predM, b) }()
-			in := xaAirOptGvnIn(preds, exitM, bname)
-			ir := xaAirOptGvnInsts(
-				insts,
-				0,
-				ni,
-				in,
-				alAnd((!alTruthy(hi)), func() any { return xaAirOptTagsHasP(battrs, "cold") }),
-				subst,
-				tests,
-				nil,
-				nil,
-				hi,
-				valtbl,
-			)
-			av := nth(1, ir)
-			nsubst := nth(2, ir)
-			ntests := nth(3, ir)
-			term := func() any { if (alLen(nsubst) == 0) { return term0 }; return xaAirOptSubstTerm(term0, nsubst) }()
-			nterm := xaAirOptGvnTerm(term, av, ntests)
-			edP := alOr(alHead(alTail(alTail(alTail(alTail(ir))))), func() any { return (!(alEq(nterm, term0))) })
-			noS := xaAirOptGvnNoSuccP(nterm)
-			return xaAirOptGvnRpoOpt(
-				alTail(rpo),
-				blocks,
-				predM,
-				func() any { if alTruthy(noS) { return exitM }; return alPut(exitM, b, alCons(av, xaAirOptGvnBranch(nterm, av, ntests))) }(),
-				nsubst,
-				ntests,
-				func() any { if alTruthy(edP) { return alPut(edits, b, xaAirMkBlk(b, bname, bparams, nth(0, ir), nterm, battrs)) }; return edits }(),
-				alOr(cfgChg, func() any { return (!(alEq(nterm, term))) }),
-				hi,
-				valtbl,
-				hasHnd,
-			)
+			in := xaAirOptGvnInOpt(preds, exitM, bname, cfgChg)
+			if alEq(in, alSym("dead")) {
+				ni2 := func() any { if (alLen(subst) == 0) { return insts }; return xaAirOptSubstInstsIfChanged(insts, 0, ni, subst) }()
+				nt2 := func() any { if (alLen(subst) == 0) { return term0 }; return xaAirOptSubstTerm(term0, subst) }()
+				return xaAirOptGvnRpoOpt(
+					alTail(rpo),
+					blocks,
+					predM,
+					alPut(exitM, b, alCons(xaAirOptGvnAvEmpty(), alSym("dead"))),
+					subst,
+					tests,
+					func() any { if (alEq(ni2, insts) && alEq(nt2, term0)) { return edits }; return alPut(edits, b, xaAirMkBlk(b, bname, bparams, ni2, nt2, battrs)) }(),
+					cfgChg,
+					hi,
+					valtbl,
+					hasHnd,
+					vctx,
+				)
+			} else {
+				ir := xaAirOptGvnInsts(
+					insts,
+					0,
+					ni,
+					in,
+					alAnd((!alTruthy(hi)), func() any { return xaAirOptTagsHasP(battrs, "cold") }),
+					subst,
+					tests,
+					nil,
+					nil,
+					hi,
+					valtbl,
+					vctx,
+				)
+				av := nth(1, ir)
+				nsubst := nth(2, ir)
+				ntests := nth(3, ir)
+				nvctx := nth(5, ir)
+				term := func() any { if (alLen(nsubst) == 0) { return term0 }; return xaAirOptSubstTerm(term0, nsubst) }()
+				nterm := xaAirOptGvnTerm(term, av, ntests)
+				edP := alOr(nth(4, ir), func() any { return (!(alEq(nterm, term0))) })
+				noS := xaAirOptGvnNoSuccP(nterm)
+				foldedJ := ((!alTruthy(noS)) && (!(alEq(nterm, term))) && alEqual(alStr(xaAirTermOp(nterm)), "jump"))
+				br0 := func() any { if (alTruthy(noS) || alTruthy(foldedJ)) { return nil }; return xaAirOptGvnBranch(nterm, av, ntests) }()
+				br1 := func() any {
+					if alTruthy(foldedJ) {
+						return alCons(alSym("only"), xaAirVOpArg1(alHead(xaAirTermArgs(nterm))))
+					} else if ((br0 == nil) || (nvctx == nil) || (alLen(nth(3, nvctx)) == 0)) {
+						return br0
+					} else {
+						vi := alGet(nth(3, nvctx), xaAirVOpArg1(alHead(xaAirTermArgs(nterm))))
+						if (vi == nil) {
+							return br0
+						} else {
+							return []any{nth(0, br0), nth(1, br0), nth(2, br0), vi}
+						}
+					}
+				}()
+				return xaAirOptGvnRpoOpt(
+					alTail(rpo),
+					blocks,
+					predM,
+					func() any { if alTruthy(noS) { return exitM }; return alPut(exitM, b, alCons(av, br1)) }(),
+					nsubst,
+					ntests,
+					func() any { if alTruthy(edP) { return alPut(edits, b, xaAirMkBlk(b, bname, bparams, nth(0, ir), nterm, battrs)) }; return edits }(),
+					alOr(cfgChg, func() any { return (!(alEq(nterm, term))) }),
+					hi,
+					valtbl,
+					hasHnd,
+					nvctx,
+				)
+			}
 		}
 	}
 }
@@ -1446,6 +1530,7 @@ func xaAirOptGvnRpo(rpo any, blocks any, predM any, exitM any, subst any, tests 
 		hi,
 		valtbl,
 		true,
+		func() any { if alTruthy(hi) { return nil }; return []any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}} }(),
 	)
 }
 
@@ -1580,10 +1665,9 @@ func xaAirOptGvnPredsOpt(rpo any, blocks any, blkidx any, preds any, scanInstsP 
 	}
 }
 
-// Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
-// cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
-// (exit-m tests pred-m rpo-pair cfg-changed) dataflow state for the jump threader whenever the RPO walk ran, else nil.
-func xaAirOptGvnOptAux(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd any, scanBodyP any) any {
+// Runs availability-driven GVN and branch folding; tracks `h.refine` / `vtag` predicates only when `vtrack-p` is true.
+// local
+func xaAirOptGvnOptAuxV(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd any, scanBodyP any, vtrackP any) any {
 	nb := alLen(blocks)
 	if (!(alTruthy(xaAirOptGvnCandsBlksP(blocks, 0, nb, 0, hi)))) {
 		return []any{blocks, nil, nil, rrOpt, nil}
@@ -1608,10 +1692,11 @@ func xaAirOptGvnOptAux(blocks any, blkidx any, rrOpt any, hi any, valtbl any, ha
 			nil,
 			nil,
 			valtbl,
+			func() any { if alTruthy(vtrackP) { return []any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}} }; return nil }(),
 		)
 		nsubst := nth(2, ir)
 		term := func() any { if (alLen(nsubst) == 0) { return term0 }; return xaAirOptSubstTerm(term0, nsubst) }()
-		if (alTruthy(alHead(alTail(alTail(alTail(alTail(ir)))))) || (!(alEq(term, term0)))) {
+		if (alTruthy(nth(4, ir)) || (!(alEq(term, term0)))) {
 			return []any{
 				[]any{xaAirMkBlk(0, xaAirBlkName(blk), xaAirBlkParams(blk), nth(0, ir), term, battrs)},
 				true,
@@ -1647,6 +1732,7 @@ func xaAirOptGvnOptAux(blocks any, blkidx any, rrOpt any, hi any, valtbl any, ha
 				hi,
 				valtbl,
 				hasHnd,
+				func() any { if alTruthy(vtrackP) { return []any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}} }; return nil }(),
 			)
 			subst := nth(0, rr)
 			edits := nth(1, rr)
@@ -1667,6 +1753,12 @@ func xaAirOptGvnOptAux(blocks any, blkidx any, rrOpt any, hi any, valtbl any, ha
 			}
 		}
 	}
+}
+
+// Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
+// cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change.
+func xaAirOptGvnOptAux(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd any, scanBodyP any) any {
+	return xaAirOptGvnOptAuxV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP, (!alTruthy(hi)))
 }
 
 // Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
@@ -2191,7 +2283,7 @@ func xaAirOptJtKeyTruth(st any, bname any, key any) any {
 	br := alTail(st)
 	if (!(tr == nil)) {
 		return tr
-	} else if ((br == nil) || alEqual(nth(1, br), nth(2, br))) {
+	} else if ((!pairp(br)) || alEq(alHead(br), alSym("only")) || alEqual(nth(1, br), nth(2, br))) {
 		return nil
 	} else if alEqual(nth(0, br), key) {
 		if alEqual(bname, nth(1, br)) {
@@ -2378,7 +2470,10 @@ func xaAirOptJtDecidePreds(preds any, cand any, blk any, blocks any, exitM any, 
 		st := alGet(exitM, p)
 		pref := func() any {
 			if ((st == nil) ||
-				((xaAirBlkParams(blk) == nil) && (alTail(st) == nil) && (alLen(alVecRef(alHead(st), 0)) == 0))) {
+				alTruthy(xaAirOptGvnEdgeDeadP(st, xaAirBlkName(blk))) ||
+				((xaAirBlkParams(blk) == nil) &&
+					((!pairp(alTail(st))) || alEq(alHead(alTail(st)), alSym("only"))) &&
+					(alLen(alVecRef(alHead(st), 0)) == 0))) {
 				return nil
 			} else {
 				return xaAirOptJtEdgeRef(alVecRef(blocks, p), xaAirBlkName(blk))
@@ -3100,11 +3195,13 @@ func xaAirOptJtApply(blocks any, b any, nb any, grp any, liftsM any, ltgtM any, 
 				ninsts := xaAirOptJtSubstInstsVec(insts, 0, alLen(insts), sm, nil)
 				term0 := xaAirBlkTerm(blk)
 				reps1 := alCons(alCons(sname, []any{alSym("blk-ref"), sname, vargs}), reps)
-				term1 := xaAirMkTerm(
-					xaAirTermOp(term0),
-					xaAirOptJtRewriteArgs(xaAirTermArgs(term0), reps1, nil),
-					xaAirTermSrc(term0),
-					xaAirTermAttrs(term0),
+				term1 := xaAirOptCollapseSameBr(
+					xaAirMkTerm(
+						xaAirTermOp(term0),
+						xaAirOptJtRewriteArgs(xaAirTermArgs(term0), reps1, nil),
+						xaAirTermSrc(term0),
+						xaAirTermAttrs(term0),
+					),
 				)
 				nterm := xaAirOptSubstTerm(term1, sm)
 				return xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), nparams, ninsts, nterm, xaAirBlkAttrs(blk))
@@ -3114,11 +3211,13 @@ func xaAirOptJtApply(blocks any, b any, nb any, grp any, liftsM any, ltgtM any, 
 					if (reps == nil) {
 						return term
 					} else {
-						return xaAirMkTerm(
-							xaAirTermOp(term),
-							xaAirOptJtRewriteArgs(xaAirTermArgs(term), reps, nil),
-							xaAirTermSrc(term),
-							xaAirTermAttrs(term),
+						return xaAirOptCollapseSameBr(
+							xaAirMkTerm(
+								xaAirTermOp(term),
+								xaAirOptJtRewriteArgs(xaAirTermArgs(term), reps, nil),
+								xaAirTermSrc(term),
+								xaAirTermAttrs(term),
+							),
 						)
 					}
 				}()
@@ -3233,7 +3332,7 @@ func xaAirOptHPreClassify(preds any, sname any, sparams any, npar any, op any, i
 	} else {
 		p := alHead(preds)
 		st := alGet(exitM, p)
-		pref := func() any { if (st == nil) { return nil }; return xaAirOptJtEdgeRef(alVecRef(blocks, p), sname) }()
+		pref := func() any { if ((st == nil) || alTruthy(xaAirOptGvnEdgeDeadP(st, sname))) { return nil }; return xaAirOptJtEdgeRef(alVecRef(blocks, p), sname) }()
 		if (pref == nil) {
 			return nil
 		} else {
@@ -3564,11 +3663,10 @@ func xaAirOptHPreAfterJt(blocks any, blkidx any, valtbl any, hasHnd any) any {
 	}
 }
 
-// GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair) like
-// xa-air-opt-gvn-opt, with no RPO once edges were threaded. AIR-H reports the CFG change; AIR-L reports only GVN's
-// own, so its callers skip re-running jump-thread cleanup (which finds nothing new there) yet still re-walk for pruning.
-func xaAirOptGvnJt(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd any, scanBodyP any) any {
-	g := xaAirOptGvnOptAux(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP)
+// GVN + jump-threading with explicit `vtrack-p` control (disabled on `-O1` to keep fast-compile overhead zero).
+// local
+func xaAirOptGvnJtV(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd any, scanBodyP any, vtrackP any) any {
+	g := xaAirOptGvnOptAuxV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP, vtrackP)
 	gb := nth(0, g)
 	aux := nth(4, g)
 	jb := func() any { if (aux == nil) { return nil }; return xaAirOptJt(gb, blkidx, aux, hi, valtbl) }()
@@ -3577,6 +3675,11 @@ func xaAirOptGvnJt(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd
 	} else {
 		return []any{jb, true, true, nil}
 	}
+}
+
+// GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair).
+func xaAirOptGvnJt(blocks any, blkidx any, rrOpt any, hi any, valtbl any, hasHnd any, scanBodyP any) any {
+	return xaAirOptGvnJtV(blocks, blkidx, rrOpt, hi, valtbl, hasHnd, scanBodyP, (!alTruthy(hi)))
 }
 
 // Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed rpo-pair).
@@ -5568,7 +5671,8 @@ func xaAirOptLFnCore(fn0 any) any {
 	scBlkidx := nth(1, sc)
 	scChg := nth(2, sc)
 	scRr := nth(3, sc)
-	gv := xaAirOptGvnJt(scBlks, scBlkidx, scRr, nil, valtbl2, hasHnd, hasHcase)
+	o2P := xaAirVHasAttrP(xaAirFnAttrs(fn), "loop-opt")
+	gv := xaAirOptGvnJtV(scBlks, scBlkidx, scRr, nil, valtbl2, hasHnd, hasHcase, o2P)
 	tr1 := func() any { if alTruthy(nth(2, gv)) { return xaAirOptLJumpThreadCoreOpt(alHead(gv), hasHcase) }; return alCons(alHead(gv), nil) }()
 	fd := xaAirOptLFuseDiamondsCore(alHead(tr1), scBlkidx, hasHnd, hasHcase)
 	pr := xaAirOptPruneUnreachableWithRpo(
@@ -5577,7 +5681,17 @@ func xaAirOptLFnCore(fn0 any) any {
 		func() any { if (alTruthy(alTail(tr1)) || alTruthy(alTail(fd))) { return nil }; return nth(3, gv) }(),
 	)
 	dr := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
-	cr := xaAirOptLCoalesceBlks(alHead(dr), 0, alLen(alHead(dr)), nil, nil)
+	pc := func() any {
+		if (alTruthy(o2P) &&
+			alTruthy(nth(2, gv)) &&
+			alTruthy(alTail(dr)) &&
+			alTruthy(xaAirOptLCanCascadeP(alHead(dr), 1, alLen(alHead(dr))))) {
+			return xaAirOptLPostDceCascade(alHead(dr), nth(1, pr), nil, hasHnd, hasHcase, 2)
+		} else {
+			return []any{alHead(dr), nth(1, pr), nil}
+		}
+	}()
+	cr := xaAirOptLCoalesceBlks(nth(0, pc), 0, alLen(nth(0, pc)), nil, nil)
 	if (alTruthy(srChg) ||
 		alTruthy(alTail(tr)) ||
 		alTruthy(alTail(sp)) ||
@@ -5587,10 +5701,16 @@ func xaAirOptLFnCore(fn0 any) any {
 		alTruthy(alTail(tr1)) ||
 		alTruthy(alTail(fd)) ||
 		alTruthy(nth(2, pr)) ||
-		alTruthy(alTail(dr))) {
-		nfn := xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pr))
-		if alTruthy(nth(2, gv)) {
-			return xaAirOptLDomPropFn(nfn)
+		alTruthy(alTail(dr)) ||
+		alTruthy(nth(2, pc))) {
+		nfn := xaAirOptRebuildFnBi(fn, alHead(cr), nth(1, pc))
+		if (alTruthy(o2P) && (alTruthy(nth(2, gv)) || alTruthy(nth(2, pc)))) {
+			dfn := xaAirOptLDomPropFn(nfn)
+			if alEq(dfn, nfn) {
+				return nfn
+			} else {
+				return xaAirOptLCfgDce(dfn)
+			}
 		} else {
 			return nfn
 		}

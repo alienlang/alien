@@ -4782,9 +4782,9 @@ func xaAirOptLDpSrngInst(d0 any, op any, args any, valtbl any, srng any) any {
 		k := xaAirOptKbShcount(xaAirVOpArg1(nth(1, args)))
 		if (k >= 1) {
 			old := xaAirOptLDpOpSrng(alHead(args), srng)
-			p2 := xaAirOptKbPow2(k)
-			nlo := func() any { if ((!(old == nil)) && (!(alHead(old) == nil)) && (alHead(old) >= 0)) { return alDiv(alHead(old), p2) }; return 0 }()
-			nhi := func() any { if ((!(old == nil)) && (!(alHead(old) == nil)) && (alHead(old) >= 0) && (!(alTail(old) == nil))) { return alDiv(alTail(old), p2) }; return (xaAirOptKbPow2(alWrap((64 - k))) - 1) }()
+			nn := ((!(old == nil)) && (!(alHead(old) == nil)) && (alHead(old) >= 0))
+			nlo := func() any { if alTruthy(nn) { return xaAirOptKbShr(alHead(old), k) }; return 0 }()
+			nhi := func() any { if (alTruthy(nn) && (!(alTail(old) == nil))) { return xaAirOptKbShr(alTail(old), k) }; return (xaAirOptKbPow2(alWrap((64 - k))) - 1) }()
 			return alPut(srng, d0, alCons(nlo, nhi))
 		} else {
 			return srng
@@ -5087,7 +5087,7 @@ func xaAirOptLDpLoopEntryP(fromB any, tid any, predsM any, idom any) any {
 
 // Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`
 // and global CSE map `gsubst`. Returns `(new-insts st1 gsubst1 chg)`.
-func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl any, noTcP any, acc any, chg any) any {
+func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl any, noTcP any, blocks any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
@@ -5129,6 +5129,9 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 		ptrM0 := func() any { if ((!alTruthy(hasPtr)) || alTruthy(keepPtr)) { return ptrM }; return map[any]any{} }()
 		addM0 := func() any { if ((!alTruthy(hasAdd)) || alTruthy(keepAdd)) { return addM }; return map[any]any{} }()
 		srng1 := func() any { if (alTruthy(one) && alEqual(dty, "i64")) { return xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) }; return srng }()
+		dpEx := func() any { if (alTruthy(one) && alEqual(dty, "i64")) { return xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) }; return nil }()
+		ptrM1 := func() any { if (dpEx == nil) { return ptrM0 }; return alHead(dpEx) }()
+		srng2 := func() any { if (dpEx == nil) { return srng1 }; return alTail(dpEx) }()
 		keepAcc := func() any {
 			if alTruthy(chg) {
 				return alCons(ins, acc)
@@ -5146,16 +5149,17 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 			pairp(args) &&
 			alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
 			pk := alCat("pfi:", xaAirVOpArg1(alHead(args)))
-			hit := alGet(ptrM0, pk)
+			hit := alGet(ptrM1, pk)
 			if (!(hit == nil)) {
 				return xaAirOptLDpInsts(
 					insts,
 					alWrap((i + 1)),
 					n,
-					[]any{lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng},
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng},
 					alPut(gsubst, d0, []any{alSym("var"), hit}),
 					valtbl,
 					noTcP,
+					blocks,
 					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
 					true,
 				)
@@ -5164,10 +5168,11 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					insts,
 					alWrap((i + 1)),
 					n,
-					[]any{lsubst, ubnd, zext32, add1, alPut(ptrM0, pk, d0), addM0, cmpM, srng},
+					[]any{lsubst, ubnd, zext32, add1, alPut(ptrM1, pk, d0), addM0, cmpM, srng},
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
 					keepAcc,
 					subChg,
 				)
@@ -5178,16 +5183,17 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 			(facts == nil) &&
 			(attrs == nil)) {
 			pk := xaAirOptLDpPtrKey(args)
-			hit := func() any { if (pk == nil) { return nil }; return alGet(ptrM0, pk) }()
+			hit := func() any { if (pk == nil) { return nil }; return alGet(ptrM1, pk) }()
 			if (!(hit == nil)) {
 				return xaAirOptLDpInsts(
 					insts,
 					alWrap((i + 1)),
 					n,
-					[]any{lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng},
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng},
 					alPut(gsubst, d0, []any{alSym("var"), hit}),
 					valtbl,
 					noTcP,
+					blocks,
 					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
 					true,
 				)
@@ -5201,7 +5207,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 						ubnd,
 						zext32,
 						add1,
-						func() any { if (pk == nil) { return ptrM0 }; return alPut(ptrM0, pk, d0) }(),
+						func() any { if (pk == nil) { return ptrM1 }; return alPut(ptrM1, pk, d0) }(),
 						addM0,
 						cmpM,
 						srng,
@@ -5209,6 +5215,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
 					keepAcc,
 					subChg,
 				)
@@ -5225,10 +5232,11 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					insts,
 					alWrap((i + 1)),
 					n,
-					[]any{lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1},
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2},
 					alPut(gsubst, d0, []any{alSym("var"), hit}),
 					valtbl,
 					noTcP,
+					blocks,
 					func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }(),
 					true,
 				)
@@ -5243,14 +5251,15 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 						alHead(am),
 						zext32,
 						alTail(am),
-						ptrM0,
+						ptrM1,
 						func() any { if (ak == nil) { return addM0 }; return alPut(addM0, ak, d0) }(),
 						cmpM,
-						srng1,
+						srng2,
 					},
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
 					keepAcc,
 					subChg,
 				)
@@ -5260,10 +5269,11 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 				insts,
 				alWrap((i + 1)),
 				n,
-				[]any{lsubst, ubnd, alPut(zext32, d0, true), add1, ptrM0, addM0, cmpM, srng1},
+				[]any{lsubst, ubnd, alPut(zext32, d0, true), add1, ptrM1, addM0, cmpM, srng2},
 				gsubst,
 				valtbl,
 				noTcP,
+				blocks,
 				keepAcc,
 				subChg,
 			)
@@ -5320,6 +5330,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					return nil
 				}
 			}()
+			shl3Rw := func() any { if (alTruthy(ubHit) || (!(sev == nil))) { return nil }; return xaAirOptDpCmpShl3(op, a0, a1, attrs, ptrM1, blocks) }()
 			if alTruthy(ubHit) {
 				truth := alEqual(op, "l.ule")
 				nins := xaAirOptLB1FoldInst(dsts, xaAirInstSrc(ins), attrs, truth)
@@ -5332,7 +5343,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 						ubnd,
 						zext32,
 						add1,
-						ptrM0,
+						ptrM1,
 						addM0,
 						alPut(cmpM, d0, alCons(alSym("const"), truth)),
 						srng,
@@ -5340,6 +5351,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
 					alCons(nins, func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()),
 					true,
 				)
@@ -5355,7 +5367,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 						ubnd,
 						zext32,
 						add1,
-						ptrM0,
+						ptrM1,
 						addM0,
 						alPut(cmpM, d0, alCons(alSym("const"), truth)),
 						srng,
@@ -5363,6 +5375,28 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
+					alCons(nins, func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()),
+					true,
+				)
+			} else if (!(shl3Rw == nil)) {
+				nins := xaAirMkInst(
+					dsts,
+					nth(0, shl3Rw),
+					[]any{nth(1, shl3Rw), nth(2, shl3Rw)},
+					facts,
+					xaAirInstSrc(ins),
+					nil,
+				)
+				return xaAirOptLDpInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, alPut(cmpM, d0, shl3Rw), srng},
+					gsubst,
+					valtbl,
+					noTcP,
+					blocks,
 					alCons(nins, func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()),
 					true,
 				)
@@ -5383,7 +5417,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 						ubnd,
 						zext32,
 						add1,
-						ptrM0,
+						ptrM1,
 						addM0,
 						alPut(cmpM, d0, []any{nop, a0, []any{alSym("var"), yv}}),
 						srng,
@@ -5391,6 +5425,7 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
 					alCons(nins, func() any { if alTruthy(chg) { return acc }; return xaAirOptGvnPrefix(insts, 0, i, nil) }()),
 					true,
 				)
@@ -5399,20 +5434,21 @@ func xaAirOptLDpInsts(insts []any, i int64, n int64, st any, gsubst any, valtbl 
 					insts,
 					alWrap((i + 1)),
 					n,
-					[]any{lsubst, ubnd, zext32, add1, ptrM0, addM0, alPut(cmpM, d0, []any{op, a0, a1}), srng},
+					[]any{lsubst, ubnd, zext32, add1, ptrM1, addM0, alPut(cmpM, d0, []any{op, a0, a1}), srng},
 					gsubst,
 					valtbl,
 					noTcP,
+					blocks,
 					keepAcc,
 					subChg,
 				)
 			} else {
-				st1 := func() any { if (alEq(ptrM0, ptrM) && alEq(addM0, addM) && alEq(srng1, srng)) { return st }; return []any{lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1} }()
-				return xaAirOptLDpInsts(insts, alWrap((i + 1)), n, st1, gsubst, valtbl, noTcP, keepAcc, subChg)
+				st1 := func() any { if (alEq(ptrM1, ptrM) && alEq(addM0, addM) && alEq(srng2, srng)) { return st }; return []any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2} }()
+				return xaAirOptLDpInsts(insts, alWrap((i + 1)), n, st1, gsubst, valtbl, noTcP, blocks, keepAcc, subChg)
 			}
 		} else {
-			st1 := func() any { if (alEq(ptrM0, ptrM) && alEq(addM0, addM) && alEq(srng1, srng)) { return st }; return []any{lsubst, ubnd, zext32, add1, ptrM0, addM0, cmpM, srng1} }()
-			return xaAirOptLDpInsts(insts, alWrap((i + 1)), n, st1, gsubst, valtbl, noTcP, keepAcc, subChg)
+			st1 := func() any { if (alEq(ptrM1, ptrM) && alEq(addM0, addM) && alEq(srng2, srng)) { return st }; return []any{lsubst, ubnd, zext32, add1, ptrM1, addM0, cmpM, srng2} }()
+			return xaAirOptLDpInsts(insts, alWrap((i + 1)), n, st1, gsubst, valtbl, noTcP, blocks, keepAcc, subChg)
 		}
 	}
 }
@@ -5497,15 +5533,34 @@ func xaAirOptLDpTerm(fromB any, term0 any, st any, gsubst any, cfg any, inM any)
 				nt := xaAirMkTerm("jump", []any{picked}, xaAirTermSrc(term), xaAirTermAttrs(term))
 				return []any{nt, xaAirOptLDpPushEdge(fromB, picked, cfg, st, inM), true}
 			} else if alEqual(tn, fn) {
-				sref := func() any { if alEqual(xaAirVOpArg2(tref), xaAirVOpArg2(fref)) { return tref }; return []any{alSym("blk-ref"), tn, nil} }()
-				return []any{term, xaAirOptLDpPushEdge(fromB, sref, cfg, st, inM), tchg0}
+				if alEqual(xaAirVOpArg2(tref), xaAirVOpArg2(fref)) {
+					nt := xaAirMkTerm("jump", []any{tref}, xaAirTermSrc(term), xaAirTermAttrs(term))
+					return []any{nt, xaAirOptLDpPushEdge(fromB, tref, cfg, st, inM), true}
+				} else {
+					return []any{term, xaAirOptLDpPushEdge(fromB, []any{alSym("blk-ref"), tn, nil}, cfg, st, inM), tchg0}
+				}
 			} else if (pairp(cinfo) && (alEqual(alHead(cinfo), "l.eq") || alEqual(alHead(cinfo), "l.ne"))) {
 				eqOnTrue := alEqual(alHead(cinfo), "l.eq")
 				ep := xaAirOptLDpEqPair(nth(1, cinfo), nth(2, cinfo), valtbl, rpoPos)
 				srT := xaAirOptLDpSrngEdge(cinfo, true, valtbl, srng)
 				srF := xaAirOptLDpSrngEdge(cinfo, nil, valtbl, srng)
-				stT0 := vecSet(st, 7, srT)
-				stF0 := vecSet(st, 7, srF)
+				pm104 := xaAirOptDpSub104Edge(cinfo, alAt(st, 4))
+				stT0 := func() any {
+					s0 := vecSet(st, 7, srT)
+					if (alTruthy(eqOnTrue) && (!(alEq(pm104, alAt(st, 4))))) {
+						return vecSet(s0, 4, pm104)
+					} else {
+						return s0
+					}
+				}()
+				stF0 := func() any {
+					s0 := vecSet(st, 7, srF)
+					if ((!alTruthy(eqOnTrue)) && (!(alEq(pm104, alAt(st, 4))))) {
+						return vecSet(s0, 4, pm104)
+					} else {
+						return s0
+					}
+				}()
 				stT := func() any { if (alTruthy(eqOnTrue) && (!(ep == nil))) { return vecSet(stT0, 0, alPut(lsubst, alHead(ep), alTail(ep))) }; return stT0 }()
 				stF := func() any { if ((!alTruthy(eqOnTrue)) && (!(ep == nil))) { return vecSet(stF0, 0, alPut(lsubst, alHead(ep), alTail(ep))) }; return stF0 }()
 				ntref := func() any { if (alTruthy(eqOnTrue) && (!(ep == nil))) { return xaAirOptLDpSubstBref(tref, alHead(ep), alTail(ep)) }; return tref }()
@@ -5588,7 +5643,7 @@ func xaAirOptLDpRpo(rpo any, cfg any, inM any, exitM any, gsubst any, edits any,
 			}
 		}()
 		insts := xaAirBlkInsts(blk)
-		ir := xaAirOptLDpInsts(insts, 0, alLen(insts), st0, gsubst, valtbl, noTcP, nil, nil)
+		ir := xaAirOptLDpInsts(insts, 0, alLen(insts), st0, gsubst, valtbl, noTcP, blocks, nil, nil)
 		st1 := nth(1, ir)
 		gsubst1 := nth(2, ir)
 		tr := xaAirOptLDpTerm(b, xaAirBlkTerm(blk), st1, gsubst1, cfg, inM)

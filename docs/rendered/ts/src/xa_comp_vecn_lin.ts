@@ -1119,7 +1119,9 @@ export function xaVlinSvSetSubtag(rtn: unknown): unknown {
   } else if ((al_equal(rtn, "rt_b_i32_vec_set") ||
     al_equal(rtn, "rt_fbip_i32_vec_set") ||
     al_equal(rtn, "rt_b_u8_vec_resample_h") ||
-    al_equal(rtn, "rt_fbip_u8_vec_resample_h"))) {
+    al_equal(rtn, "rt_fbip_u8_vec_resample_h") ||
+    al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") ||
+    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block"))) {
     return 184n;
   } else if ((al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||

@@ -3574,8 +3574,8 @@ def xa_air_opt_sb_peel_fwd(b: int, blocks: list[Any], blkidx):
     else:
         return b
 
-# Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
-# Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+# Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+# Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
 # local
 def xa_air_opt_sb_match_load(b_load: int, s_nm, idx_v, tr_args, blocks: list[Any], blkidx):
     lblk = al_vec_ref(blocks, b_load)
@@ -3591,7 +3591,8 @@ def xa_air_opt_sb_match_load(b_load: int, s_nm, idx_v, tr_args, blocks: list[Any
         al_truthy(xa_air_opt_licm_var_p(head(tr_args))) and
         al_equal(nth(1, head(tr_args)), idx_v)) else None))
     if ((idx_ref is None) or
-        (not (al_num_eq(ni, 4) or al_num_eq(ni, 5))) or
+        (ni < 3) or
+        (ni > 5) or
         (tm is None) or
         (not al_equal(xa_air_opt_licm_opstr(xa_air_term_op(tm)), "br")) or
         al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(lblk), "handler")) or
@@ -3600,14 +3601,11 @@ def xa_air_opt_sb_match_load(b_load: int, s_nm, idx_v, tr_args, blocks: list[Any
     else:
         i0 = linsts[0]
         i1 = linsts[1]
-        i2 = linsts[2]
         i_cmp = al_vec_ref(linsts, al_wrap((ni - 1)))
         d0 = xa_air_inst_dsts(i0)
         a0 = xa_air_inst_args(i0)
         d1 = xa_air_inst_dsts(i1)
         a1 = xa_air_inst_args(i1)
-        d2 = xa_air_inst_dsts(i2)
-        a2 = xa_air_inst_args(i2)
         b8 = (
             xa_air_v_dst_name(head(d0))
             if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(i0)), "l.loadx") and
@@ -3636,15 +3634,27 @@ def xa_air_opt_sb_match_load(b_load: int, s_nm, idx_v, tr_args, blocks: list[Any
             else None
         )
         bsh = (
-            xa_air_v_dst_name(head(d2))
-            if ((not (bz is None)) and
-                al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(i2)), "l.shl") and
-                pairp(d2) and
-                (tail(d2) is None) and
-                al_num_eq(xa_list_len(a2), 2) and
-                al_truthy(xa_air_opt_licm_var_p(nth(0, a2))) and
-                al_equal(nth(1, nth(0, a2)), bz) and
-                al_equal(xa_air_opt_loop_imm(nth(1, a2)), 3))
+            (
+                lambda i2:
+                    (
+                        lambda d2:
+                            (
+                                lambda a2:
+                                    (
+                                        xa_air_v_dst_name(head(d2))
+                                        if (al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(i2)), "l.shl") and
+                                            pairp(d2) and
+                                            (tail(d2) is None) and
+                                            al_num_eq(xa_list_len(a2), 2) and
+                                            al_truthy(xa_air_opt_licm_var_p(nth(0, a2))) and
+                                            al_equal(nth(1, nth(0, a2)), bz) and
+                                            al_equal(xa_air_opt_loop_imm(nth(1, a2)), 3))
+                                        else sym("bad")
+                                    )
+                            )(xa_air_inst_args(i2))
+                    )(xa_air_inst_dsts(i2))
+            )(linsts[2])
+            if ((not (bz is None)) and (ni >= 4))
             else None
         )
         bval = (
@@ -3667,33 +3677,39 @@ def xa_air_opt_sb_match_load(b_load: int, s_nm, idx_v, tr_args, blocks: list[Any
                             )(xa_air_inst_args(i3))
                     )(xa_air_inst_dsts(i3))
             )(linsts[3])
-            if ((not (bsh is None)) and al_num_eq(ni, 5))
+            if ((not (bsh is None)) and (not al_eq(bsh, sym("bad"))) and al_num_eq(ni, 5))
             else None
         )
         dc = xa_air_inst_dsts(i_cmp)
         ac = xa_air_inst_args(i_cmp)
         tas = xa_air_term_args(tm)
-        k8 = (
-            xa_air_opt_loop_imm(nth(1, ac))
-            if ((not (bsh is None)) and
+        cvar = (
+            nth(1, nth(0, ac))
+            if ((not (bz is None)) and
+                (not al_eq(bsh, sym("bad"))) and
                 (not al_eq(bval, sym("bad"))) and
                 al_equal(xa_air_opt_licm_opstr(xa_air_inst_op(i_cmp)), "l.eq") and
                 pairp(dc) and
                 (tail(dc) is None) and
                 al_num_eq(xa_list_len(ac), 2) and
                 al_truthy(xa_air_opt_licm_var_p(nth(0, ac))) and
-                al_equal(nth(1, nth(0, ac)), bsh) and
                 al_truthy(xa_air_opt_licm_var_p(nth(0, tas))) and
                 al_equal(nth(1, nth(0, tas)), xa_air_v_dst_name(head(dc))))
             else None
         )
-        if (numberp(k8) and
-            (k8 >= 0) and
-            (k8 <= 2040) and
-            al_num_eq((k8 % 8), 0) and
+        kv = (
+            lambda imm:
+                ((imm >> 3) if ((not (bsh is None)) and
+                    al_equal(cvar, bsh) and
+                    numberp(imm) and
+                    (imm >= 0) and
+                    (imm <= 2040) and
+                    al_num_eq((imm % 8), 0)) else (imm if (al_equal(cvar, bz) and numberp(imm) and (imm >= 0) and (imm <= 255)) else None))
+        )((None if (cvar is None) else xa_air_opt_loop_imm(nth(1, ac))))
+        if (numberp(kv) and
             al_truthy(xa_air_opt_loop_ref_p(nth(1, tas))) and
             al_truthy(xa_air_opt_loop_ref_p(nth(2, tas)))):
-            return [b_load, (k8 >> 3), nth(1, tas), nth(2, tas), bval, bz, bsh]
+            return [b_load, kv, nth(1, tas), nth(2, tas), bval, bz, bsh]
         else:
             return None
 
