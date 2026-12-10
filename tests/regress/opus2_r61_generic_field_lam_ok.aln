@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R61 (Neon R60 HIGH-1): a generic `struct`, grouped `defstruct` or `data` opens its type parameter `E` for
+;; every `lambda` in its field invariants, exactly as a generic `def` does. The hygiene walker and the lambda pass read
+;; `(lambda ((y E)) -> E y)` as typed with the refined alias `E` instead, so the sibling field `even-p` was reported as
+;; capturing the alias's call in every compiled build, and `--check-contracts` builds failed "argument to even-p
+;; expected i64, got e" (covered by `opus2_r61_ref_live`).
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type E (i64 p (even-p p)))
+(struct (Box E)
+  (even-p i64)
+  (val E)
+  (tag (i64 p (not (null (lambda ((y E)) -> E y))))))
+(defstruct (GBox E)
+  ((even-p i64) (val E) (tag (i64 p (not (null (lambda ((y E)) -> E y)))))))
+(data (DBox E)
+  (Mk (even-p i64) (val E) (tag (i64 p (not (null (lambda ((y E)) -> E y)))))))
+(def main () -> (list str)
+  (list (box-val (make-box 99 "a" 1)) (gbox-val (make-gbox 99 "b" 1)) (match (Mk 99 "c" 1) ((Mk a v g) v))))

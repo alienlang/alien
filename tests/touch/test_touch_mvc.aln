@@ -1,0 +1,270 @@
+;;; tests/touch/test_touch_mvc.aln -- Verification of AlienMVC for Mobile
+;;; unified directly onto shared mvc.{core,changeset,schema}:
+;;;   1. Shared mvc.schema/defschema AlienPicComment (permit, validate, expose JSON, anti-mass-assignment)
+;;;   2. Pure mvc.core/Changeset + mvc.changeset validators & RFC 8259 cs-errors->json
+;;;   3. Shared mvc.core/BeforeOutcome(ctx, resp) fail-closed guard pipeline
+;;;   4. Canonical AM_EV_DEEP_LINK route matching (/photo/:id:i64, /profile/:uid:i64)
+;;;   5. Compile-time flat :keyword mvc-node / deftouch-view macro lowering -> valid VNode/AMBP
+
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.dsl :as dsl)
+(import touch.layout :as lay)
+(import touch.mvc :as mvc)
+(import mvc.core :as mvcc)
+(import mvc.changeset :as mvcs)
+(import mvc.schema :as schema)
+(import result :as res)
+
+;; Shared AlienMVC schema usable verbatim on Alien Web AND AlienTouch (--caps none --strict-types).
+(schema/defschema AlienPicComment
+  (:table-id 42)
+  (:pk id i64 :auto t :expose t)
+  (:col post-id i64 :permit (create) :expose t :validate ((range 0 999999)))
+  (:col author-role str :permit () :expose t :default "member")
+  (:col body str :permit (create update) :expose t :validate ((required) (utf8-length 1 280)))
+  (:col internal-note str :permit () :expose nil :default "hidden"))
+
+;; Sample mobile controller context for BeforeOutcome guard tests.
+(struct ActionCtx
+  (signed-in bool)
+  (rate-remaining i64)
+  (comment-body str))
+
+;; Declarative AlienPic editorial card built with the shared flat :keyword mvc-node macro.
+(mvc/deftouch-view alienpic-card ((title str) (likes i64))
+  (:vstack :key 1 :bg (dsl/rgba 24 24 27 255) :radius 18 :clip 1 :pad 12 :gap 8
+           :role "chrome:card" :anim-ms 240 :anim-curve 1
+    (:hstack :key 2 :gap 8
+      (:image :key 1 :asset "avatar_0" :w 28 :h 28 :radius 14 :fit 1)
+      (:text :key 2 :fg (dsl/rgba 255 255 255 255) :size 16 :weight 700 title))
+    (:button :key 3 :bg (dsl/rgba 225 29 72 255) :fg (dsl/rgba 255 255 255 255)
+             :radius 10 :anim-ms 200 :anim-curve 3 :on-tap 100001
+             (cat "Likes " (str likes)))))
+
+;; Assert condition ok, printing msg on failure.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
+
+;; Verify shared mvc.schema/defschema + strong-params + canonical RFC 8259 errors JSON.
+(def- test-shared-schema-and-changeset () -> i64 !io
+  (let* ((raw (list (cons "body" "Greetings from Mars!")
+                    (cons "is_admin" "true")
+                    (cons "author-role" "superuser")
+                    (cons "post-id" "42")))
+         (perm (mvc/permit-params raw (list "body" "post-id")))
+         (f1 (check (= (len perm) 2) "permit-params drops unpermitted is_admin & author-role"))
+         (dup-raw (list (cons "body" "a") (cons "body" "b")))
+         (f2 (check (res/err-p (mvc/permit-raw-params dup-raw (list "body")))
+                    "permit-raw-params fails closed on duplicate allowlisted key"))
+         (raw-ok (mvcc/rawparams-from-pairs raw))
+         (f3 (match (alienpiccomment-permit-create raw-ok)
+               ((res/Err _) (check nil "defschema permit-create accepts valid raw params"))
+               ((res/Ok pp)
+                (let* ((cs-ok (alienpiccomment-changeset-create pp))
+                       (c (mvcs/cs-data cs-ok))
+                       (js (alienpiccomment->json c)))
+                  (+ (check (mvc/cs-valid-p cs-ok) "defschema AlienPicComment create changeset passes")
+                    (+ (check (equal (alienpiccomment-author-role c) "member")
+                              "mass-assignment of author-role blocked (default member kept)")
+                      (check (and (> (len js) 10) (< (string-find js "hidden" 0) 0))
+                             "defschema expose JSON omits internal-note")))))))
+         (raw-bad (mvcc/rawparams-from-pairs (list (cons "post-id" "-1") (cons "body" "   "))))
+         (f4 (match (alienpiccomment-permit-create raw-bad)
+               ((res/Err _) (check nil "permit-create runs on bad values"))
+               ((res/Ok pp)
+                (let* ((cs-bad (alienpiccomment-changeset-create pp))
+                       (js (mvc/cs-errors->json cs-bad)))
+                  (+ (check (not (mvc/cs-valid-p cs-bad)) "blank body + negative post-id rejected")
+                    (+ (check (>= (len (mvcc/changeset-errors cs-bad)) 2)
+                              "schema validation errors collected for range + required")
+                      (+ (check (>= (len (mvc/cs-errors-for cs-bad "body")) 1)
+                                "cs-errors-for isolates body errors")
+                        (check (equal (sub js 0 11) "{\"errors\":{")
+                               "cs-errors->json emits canonical RFC 8259 {\"errors\":{...}}")))))))))
+    (+ f1 (+ f2 (+ f3 f4)))))
+
+;; Verify shared mvc.core/BeforeOutcome(ctx, resp) fail-closed controller pipeline.
+(def- test-before-actions () -> i64 !io
+  (let* ((require-auth
+           (lambda ((c ActionCtx)) -> (mvcc/BeforeOutcome ActionCtx str)
+             (if (actionctx-signed-in c)
+               (mvcc/BeforeContinue c)
+               (mvcc/BeforeHalt "401:auth_required"))))
+         (require-quota
+           (lambda ((c ActionCtx)) -> (mvcc/BeforeOutcome ActionCtx str)
+             (if (> (actionctx-rate-remaining c) 0)
+               (mvcc/BeforeContinue c)
+               (mvcc/BeforeHalt "429:rate_limited"))))
+         (guards (list require-auth require-quota))
+         (post-action (lambda ((c ActionCtx)) -> str (cat "201:" (actionctx-comment-body c))))
+         (r1 (mvc/run-before-actions guards (make-actionctx nil 5 "hi") post-action))
+         (r2 (mvc/run-before-actions guards (make-actionctx t 0 "hi") post-action))
+         (r3 (mvc/run-before-actions guards (make-actionctx t 3 "hello") post-action)))
+    (+ (check (equal r1 "401:auth_required") "BeforeHalt stops unauthenticated action")
+      (+ (check (equal r2 "429:rate_limited") "second BeforeHalt stops rate-limited action")
+        (check (equal r3 "201:hello") "all guards pass -> action executes")))))
+
+;; Verify pure canonical deep-link route matcher & path builder.
+(def- test-routes () -> i64 !io
+  (let* ((routes (list
+                   (mvc/make-touchroute "feed" "/" 0 1 0 "AlienPic")
+                   (mvc/make-touchroute "photo" "/photo/:id:i64" 1 1 2 "Photo")
+                   (mvc/make-touchroute "profile" "/profile/:uid:i64" 2 1 2 "Profile")))
+         (m1 (mvc/match-touch-route routes "/photo/42"))
+         (m2 (mvc/match-touch-route routes "/profile/7"))
+         (m3 (mvc/match-touch-route routes "/photo/notanint"))
+         (m4 (mvc/match-touch-route routes "/photo/42/../evil"))
+         (built (mvc/build-route-path "/photo/:id:i64" (list (cons "id" "42"))))
+         (f1 (match m1
+               ((res/None) (check nil "matched /photo/42"))
+               ((res/Some rm)
+                (+ (check (= (mvc/touchroute-screen-id (mvc/routematch-route rm)) 1) "photo screen-id=1")
+                  (+ (check (= (mvc/touchroute-nav-transition (mvc/routematch-route rm)) 2) "photo slide tx=2")
+                    (check (= (mvc/route-param-i64 rm "id" -1) 42) "photo param id=42"))))))
+         (f2 (match m2
+               ((res/None) (check nil "matched /profile/7"))
+               ((res/Some rm) (check (= (mvc/route-param-i64 rm "uid" -1) 7) "profile param uid=7"))))
+         (f3 (check (res/none-p m3) "non-integer :id:i64 rejected"))
+         (f4 (check (res/none-p m4) "dot traversal route rejected fail-closed"))
+         (f5 (check (equal built "/photo/42") "build-route-path formats /photo/42")))
+    (+ f1 (+ f2 (+ f3 (+ f4 f5))))))
+
+;; Verify deftouch-view / mvc-node produces a valid UI_V1 VNode tree accepted by layout-tree.
+(def- test-view-macro () -> i64 !io
+  (let* ((card (alienpic-card "Ice Ridge Golden Hour" 420))
+         (ctx (lay/make-layoutctx 32 t lay/default-measure-text (res/None) nil nil (p/AM-PROFILE-UI-V1)))
+         (lres (lay/layout-tree card 6240 13504 ctx))
+         (f1 (check (= (ui/vnode-kind card) (p/AM-VIEW-VSTACK)) "root kind is VSTACK"))
+         (f2 (check (= (len (ui/vnode-children card)) 2) "card has 2 children (header + button)"))
+         (f3 (match lres
+               ((res/Err e) (check nil (cat "layout-tree rejected macro card: " (str e))))
+               ((res/Ok _) 0))))
+    (+ f1 (+ f2 f3))))
+
+;; Builds one legacy mvc-op SSE frame whose "h" field carries the given raw JSON string body.
+(def- op-frame ((h-json str)) -> str
+  (cat "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"" h-json "\"}\n\n"))
+
+;; Returns the decoded "h" payload of a parsed mvc-op frame, or a marker that cannot collide with any payload here.
+(def- op-h ((h-json str)) -> str
+  (match (mvc/parse-mvc-sse-frame (op-frame h-json))
+    ((mvc/SyncOp _ _ _ _ _ h) h)
+    (_ "<invalid>")))
+
+;; True iff decode-alienpic-delta returns exactly the body that encode-alienpic-delta serialized.
+(def- delta-round-trip? ((body str)) -> bool
+  (match (mvc/decode-alienpic-delta (mvc/encode-alienpic-delta (mvc/make-alienpicdelta "comment" 7 9 1 body)))
+    ((res/None) nil)
+    ((res/Some d) (equal (mvc/alienpicdelta-body d) body))))
+
+;; R104: every RFC 8259 escape that json/quote-str emits (\b, \f, \u00XX, surrogate pairs) decodes, so decode
+;; inverts encode and producer frames carrying control bytes are not dropped; U+0000 and lone surrogates fail closed.
+(def- test-sse-json-escapes () -> i64 !io
+  (let* ((ff (bytes-byte 12)) (vt (bytes-byte 11))
+         (e-acute (cat (bytes-byte 195) (bytes-byte 169)))
+         (grin (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))))
+    (+ (check (delta-round-trip? (cat "a" ff "b" (bytes-byte 8) "c" vt "d" (bytes-byte 1) "e" (bytes-byte 27)))
+              "decode-alienpic-delta inverts encode-alienpic-delta on control bytes")
+      (+ (check (delta-round-trip? (cat "caf" e-acute " " grin (bytes-byte 127))) "delta round trip keeps UTF-8 and DEL")
+        (+ (check (equal (op-h "a\\fb\\bc") (cat "a" ff "b" (bytes-byte 8) "c")) "SSE h decodes \\f and \\b")
+          (+ (check (equal (op-h "a\\u000bb\\u00E9") (cat "a" vt "b" e-acute)) "SSE h decodes \\u000b and \\u00E9")
+            (+ (check (equal (op-h "\\ud83d\\ude00") grin) "SSE h joins a surrogate pair into UTF-8")
+              (+ (check (equal (op-h "a\\u0000b") "<invalid>") "SSE h rejects escaped NUL")
+                (+ (check (equal (op-h "\\ud83dx") "<invalid>") "SSE h rejects a lone high surrogate")
+                  (+ (check (equal (op-h "\\ude00") "<invalid>") "SSE h rejects a lone low surrogate")
+                    (check (equal (op-h "\\u12g4") "<invalid>") "SSE h rejects malformed \\u hex")))))))))))
+
+;; Repeats s n times.
+(def- rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (= n 0) (bytes-concat acc) (rep-str s (- n 1) (cons s acc))))
+
+;; R104: mvc.stream emits mvc-op frames for SafeHtml fragments up to 256 KiB (about 1.5 MiB once JSON-escaped),
+;; so frames above the old 64 KiB cap must parse while a 2 MiB frame is still refused.
+(def- test-sse-large-frames () -> i64 !io
+  (let ((big (rep-str "abcdefghij" 10000 nil)) (ctl (rep-str "\\u0001" 200000 nil)))
+    (+ (check (equal (op-h big) big) "SSE accepts a 100 KB producer fragment")
+      (+ (check (= (len (op-h ctl)) 200000) "SSE accepts a 1.2 MB escaped producer fragment")
+        (check (match (mvc/parse-mvc-sse-frame (op-frame (rep-str "a" 2097152 nil))) ((mvc/SyncInvalid _) t) (_ nil))
+               "SSE refuses a 2 MiB frame")))))
+
+;; Wave 21C regressions: 61-bit parse-uint overflow, build-route-path injection/missing guard,
+;; raw JSON literal HTML-entity preservation in decode-alienpic-delta, and skip-json-nested at EOF.
+(def- test-w21c-mvc-hardening () -> i64 !io
+  (let* ((rs (list (mvc/make-touchroute "photo" "/photos/:id:i64" 1 1 0 "Photo")))
+         (f1 (check (match (mvc/match-touch-route rs "/photos/1152921504606846976")
+                      ((res/None) t) (_ nil))
+                    "parse-uint rejects 2^60 overflow above 61-bit fixnum max"))
+         (f2 (check (match (mvc/match-touch-route rs "/photos/1152921504606846975")
+                      ((res/Some rm) (= (mvc/route-param-i64 rm "id" 0) 1152921504606846975))
+                      ((res/None) nil))
+                    "parse-uint accepts exact 2^60 - 1 max"))
+         (f3 (check (equal (mvc/build-route-path "/photos/:id" (list (cons "id" "1/delete"))) "")
+                    "build-route-path rejects '/' path injection"))
+         (f4 (check (equal (mvc/build-route-path "/photos/:id" (list (cons "id" ".."))) "")
+                    "build-route-path rejects '..' traversal"))
+         (f5 (check (equal (mvc/build-route-path "/photos/:id/view" nil) "")
+                    "build-route-path fails closed on missing param"))
+         (f6 (check (equal (mvc/build-route-path "/photos/:id:i64" (list (cons "id" "42"))) "/photos/42")
+                    "build-route-path formats valid :i64 route"))
+         (f7 (check (delta-round-trip? "a &quot;b&quot; &amp; c")
+                    "decode-alienpic-delta preserves literal HTML entities in raw JSON"))
+         (f7b (check (match (mvc/decode-alienpic-delta "  { \"k\":\"comment\",\"p\":7,\"u\":9,\"v\":1,\"b\":\"x &amp; &quot;y&quot;\" }")
+                       ((res/Some d) (equal (mvc/alienpicdelta-body d) "x &amp; &quot;y&quot;"))
+                       ((res/None) nil))
+                     "decode-alienpic-delta preserves literal entities in raw JSON with leading/internal whitespace"))
+         (f8 (check (match (mvc/decode-alienpic-delta "<span>{&quot;k&quot;:&quot;like&quot;,&quot;p&quot;:7,&quot;u&quot;:9,&quot;v&quot;:1,&quot;b&quot;:&quot;hi&quot;}</span>")
+                      ((res/Some d) (and (equal (mvc/alienpicdelta-kind d) "like") (= (mvc/alienpicdelta-photo-id d) 7)))
+                      ((res/None) nil))
+                    "decode-alienpic-delta still decodes HTML-escaped SafeHtmlFragment"))
+         (f9 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\",\"meta\":{}}\n\n")
+                      ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                      (_ nil))
+                    "skip-json-nested handles nested {} ending at object boundary"))
+         (f10 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":{],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested rejects mismatched {] delimiter"))
+         (f11 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[},\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested rejects mismatched [} delimiter"))
+         (f12 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":{\"a\":[1,[2,{}]],\"b\":[]},\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                       (_ nil))
+                     "skip-json-nested keeps nested arrays inside objects valid"))
+         (f13 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[1,{\"x\":[]},[[]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                       (_ nil))
+                     "skip-json-nested keeps a top-level array value valid"))
+         (f14 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                       (_ nil))
+                     "skip-json-nested accepts exactly 32 nested levels"))
+         (f15 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested fails closed at 33 nested levels"))
+         (f16 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested fails closed at 61 nested levels (fixnum stack never wraps)")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f7b (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16))))))))))))))))))
+
+;; Entry point invoked by run_touch_tests.aln --call main.
+(def main () -> i64 !io
+  (let ((fails (+ (test-shared-schema-and-changeset)
+                 (+ (test-before-actions)
+                   (+ (test-routes) (+ (test-view-macro)
+                     (+ (test-sse-json-escapes) (+ (test-sse-large-frames) (test-w21c-mvc-hardening)))))))))
+    (if (= fails 0)
+      (progn (print "[PASS] test_touch_mvc: unified mvc.{core,changeset,schema} + routes + view DSL verified") 0)
+      (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))

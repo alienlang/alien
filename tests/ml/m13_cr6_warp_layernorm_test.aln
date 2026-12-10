@@ -1,0 +1,856 @@
+;;; CR6-W1: warp-parallel, f64-accumulating CUDA LayerNorm forward and backward.
+;;; From the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr6_warp_layernorm_test.aln --bin /tmp/cr6-w1-ln
+;;;   /tmp/cr6-w1-ln --call main
+;;; Gates: (1) the fused lowering emits the warp kernels; every LayerNorm kernel verifies and ptxas reports
+;;; 0 bytes stack, 0 spill stores, 0 spill loads and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP]
+;;; without ptxas). (2) The SIMT simulator (shared-memory race and barrier checks) runs the warp kernels
+;;; against the pure reference on adversarial widths, NaN/Inf, cancellation (in x, and in dy with the R1
+;;; counterexample required bitwise) and epsilon rows, and the CPU daemon runs the compile-fast LayerNorm,
+;;; HSTU and flagship graphs against pure evaluation. (3) With
+;;; ALIEN_ML_CR6_CUDA=1, inside an exclusive GPU allocation: direct launches over D = 1..4099 (N up to
+;;; 65536) match the reference within 1e-6 and are bitwise reproducible, a captured CUDA Graph replays
+;;; bitwise, compile-fast LayerNorm graphs (empty rows included) and fused HSTU / flagship RecSys graphs
+;;; match pure evaluation, and the warp kernels beat the serial CR5 kernels. ALIEN_ML_RT_BIN selects a
+;;; daemon (for example a sanitizer build); otherwise the source-fingerprinted cached build is used.
+
+(import ml.cuda_ln_warp :as lw)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse_rt :as frt)
+(import ml.fuse_rt_util :as fru)
+(import ml.exec_rt :as xrt)
+(import ml.autograd :as ag)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as ptx)
+(import ml.simt_sim :as sim)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+
+;; One LayerNorm problem: n rows of width d, a data pattern, epsilon and whether a bias is present.
+(struct Prob (label str) (n i64) (d i64) (kind sym) (eps f64) (biased bool))
+
+;; Fails the gate with its assertion label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR6-W1: " label))))
+
+;; Unwraps a tagged result, keeping the diagnostic.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR6-W1 " label ": " (format-sexp r)))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic adversarial data
+;; ---------------------------------------------------------------------------
+
+;; LCG step for reproducible data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Uniform value in (-1, 1) from an LCG state.
+(def- unit ((x i64)) -> f64
+  (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0))
+
+;; Row patterns of the 'special kind: NaN, +Inf, +Inf/-Inf, constant, cancellation, huge, subnormal,
+;; large mean with tiny spread, and plain rows.
+(def- special-cell ((pat i64) (c i64) (d i64) (u f64) (off f64)) -> f64
+  (cond
+    ((fx= pat 1) (if (fx= c (fx/ d 2)) (num/f64-nan) u))
+    ((fx= pat 2) (if (fx= c 0) (num/f64-inf) u))
+    ((fx= pat 3) (cond ((fx= c 0) (num/f64-inf)) ((fx= c (fx- d 1)) (num/f64-ninf)) (t u)))
+    ((fx= pat 4) 3.25)
+    ((fx= pat 5) (let ((m (fxmod c 4))) (cond ((fx= m 0) 1e20) ((fx= m 2) -1e20) (t 1.0))))
+    ((fx= pat 6) (f64* 1e30 u))
+    ((fx= pat 7) (f64* 1e-40 u))
+    ((fx= pat 8) (f64+ 1000.0 (f64* 1e-3 u)))
+    (t (f64+ off u))))
+
+;; Cancelling dy: row 0 repeats -1e18, +1e18, 1.0 every 8 columns, so the signed dX sums of g and
+;; g*xhat lose the 1.0 terms under any order but the reference's; other rows are plain.
+(def- dy-cancel-cell ((r i64) (c i64) (u f64)) -> f64
+  (let ((m (fxmod c 8)))
+    (cond
+      ((fx> r 0) u)
+      ((fx= m 0) -1e18)
+      ((fx= m 4) 1e18)
+      ((fx= m 5) 1.0)
+      (t (f64* 0.25 u)))))
+
+;; Element (r, c) of a pattern: dyadic (exact sums), offset uniform, the special row mix, or cancelling dy.
+(def- cell ((kind sym) (r i64) (c i64) (d i64) (x i64)) -> f64
+  (let ((u (unit x)) (off (f64* 0.5 (f64 (fx- (fxmod r 9) 4)))))
+    (cond
+      ((eq kind 'dyadic) (f64* 0.03125 (f64 (fx- (fxmod (fx+ (fx* c 13) (fx* r 7)) 41) 20))))
+      ((eq kind 'dycancel) (dy-cancel-cell r c u))
+      ((eq kind 'special) (special-cell (fxmod r 10) c d u off))
+      ((eq kind 'weight) (f64+ 1.0 (f64* 0.5 u)))
+      (t (f64+ off (f64* 1.5 u))))))
+
+;; Fills a row-major [n, d] f32 tensor with one pattern.
+(def- fill! ((v !f32-vec) (i i64) (total i64) (d i64) (kind sym) (x i64)) -> !f32-vec
+  (if (fx>= i total) v
+    (let (((v1 !f32-vec) (put v i (cell kind (fx/ i d) (fxmod i d) d x))))
+      (fill! v1 (fx+ i 1) total d kind (lcg x)))))
+
+;; Generates n rows of width d.
+(def- gen ((n i64) (d i64) (kind sym) (seed i64)) -> f32-vec
+  (fill! (f32-vec-make (fx* n d) 0.0) 0 (fx* n d) d kind (lcg (fx+ seed 17))))
+
+;; ---------------------------------------------------------------------------
+;; Reference: the pure LayerNorm evaluator's exact operation order (tensor_kernels.aln)
+;; ---------------------------------------------------------------------------
+
+;; Left-to-right f64 row sum.
+(def- row-sum ((x f32-vec) (base i64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc (row-sum x base (fx+ j 1) d (f64+ acc (at x (fx+ base j))))))
+
+;; Left-to-right sum of squared deviations.
+(def- row-sq ((x f32-vec) (base i64) (mu f64) (j i64) (d i64) (acc f64)) -> f64
+  (if (fx>= j d) acc
+    (let ((z (f64- (at x (fx+ base j)) mu)))
+      (row-sq x base mu (fx+ j 1) d (f64+ acc (f64* z z))))))
+
+;; Returns (mu . inv-sigma) for the row starting at base.
+(def- row-stats ((x f32-vec) (base i64) (d i64) (eps f64)) -> (pair f64 f64)
+  (let* ((mu (f64/ (row-sum x base 0 d 0.0) (f64 d)))
+         (var (f64/ (row-sq x base mu 0 d 0.0) (f64 d))))
+    (cons mu (f64/ 1.0 (f64sqrt (f64+ var eps))))))
+
+;; Writes one normalized row: ((x - mu) * inv) * w (+ b), rounded once to f32.
+(def- fwd-row! ((y !f32-vec) (x f32-vec) (w f32-vec) (b any) (base i64) (st (pair f64 f64)) (j i64) (d i64))
+  -> !f32-vec
+  (if (fx>= j d) y
+    (let* ((y0 (f64* (f64* (f64- (at x (fx+ base j)) (car st)) (cdr st)) (at w j)))
+           (y1 (if (null b) y0 (f64+ y0 (at b j))))
+           ((y2 !f32-vec) (put y (fx+ base j) y1)))
+      (fwd-row! y2 x w b base st (fx+ j 1) d))))
+
+;; Reference forward over all rows.
+(def- ref-fwd-rows ((y !f32-vec) (x f32-vec) (w f32-vec) (b any) (r i64) (n i64) (d i64) (eps f64)) -> !f32-vec
+  (if (fx>= r n) y
+    (let* ((base (fx* r d))
+           ((y1 !f32-vec) (fwd-row! y x w b base (row-stats x base d eps) 0 d)))
+      (ref-fwd-rows y1 x w b (fx+ r 1) n d eps))))
+
+;; Reference forward LayerNorm.
+(def- ref-fwd ((x f32-vec) (w f32-vec) (b any) (n i64) (d i64) (eps f64)) -> f32-vec
+  (ref-fwd-rows (f32-vec-make (fx* n d) 0.0) x w b 0 n d eps))
+
+;; Left-to-right (sum g, sum g*xhat) with g = dy*w.
+(def- row-s12 ((dy f32-vec) (x f32-vec) (w f32-vec) (base i64) (st (pair f64 f64)) (j i64) (d i64)
+               (s1 f64) (s2 f64)) -> (pair f64 f64)
+  (if (fx>= j d) (cons s1 s2)
+    (let* ((g (f64* (at dy (fx+ base j)) (at w j)))
+           (xh (f64* (f64- (at x (fx+ base j)) (car st)) (cdr st))))
+      (row-s12 dy x w base st (fx+ j 1) d (f64+ s1 g) (f64+ s2 (f64* g xh))))))
+
+;; Writes one dX row in the reference's operation order.
+(def- dx-row! ((dx !f32-vec) (dy f32-vec) (x f32-vec) (w f32-vec) (base i64) (st (pair f64 f64))
+               (c1 f64) (c2 f64) (j i64) (d i64)) -> !f32-vec
+  (if (fx>= j d) dx
+    (let* ((xh (f64* (f64- (at x (fx+ base j)) (car st)) (cdr st)))
+           (g (f64* (at dy (fx+ base j)) (at w j)))
+           ((dx1 !f32-vec) (put dx (fx+ base j) (f64* (cdr st) (f64- (f64- g c1) (f64* xh c2))))))
+      (dx-row! dx1 dy x w base st c1 c2 (fx+ j 1) d))))
+
+;; Reference dX over rows r..n-1.
+(def- ref-dx-rows ((dx !f32-vec) (dy f32-vec) (x f32-vec) (w f32-vec) (r i64) (n i64) (d i64) (eps f64)) -> !f32-vec
+  (if (fx>= r n) dx
+    (let* ((base (fx* r d)) (st (row-stats x base d eps))
+           (s12 (row-s12 dy x w base st 0 d 0.0 0.0))
+           ((dx1 !f32-vec) (dx-row! dx dy x w base st (f64/ (car s12) (f64 d)) (f64/ (cdr s12) (f64 d)) 0 d)))
+      (ref-dx-rows dx1 dy x w (fx+ r 1) n d eps))))
+
+;; Adds one row's dW (slot j) and dB (slot d + j) contributions in f64.
+(def- dwdb-row! ((acc !f64-vec) (dy f32-vec) (x f32-vec) (base i64) (st (pair f64 f64)) (j i64) (d i64)) -> !f64-vec
+  (if (fx>= j d) acc
+    (let* ((dyv (at dy (fx+ base j)))
+           (xh (f64* (f64- (at x (fx+ base j)) (car st)) (cdr st)))
+           ((a1 !f64-vec) (put acc j (f64+ (at acc j) (f64* dyv xh))))
+           ((a2 !f64-vec) (put a1 (fx+ d j) (f64+ (at a1 (fx+ d j)) dyv))))
+      (dwdb-row! a2 dy x base st (fx+ j 1) d))))
+
+;; Reference dW/dB column sums, accumulated in row order like the pure evaluator.
+(def- ref-dwdb-rows ((acc !f64-vec) (dy f32-vec) (x f32-vec) (r i64) (n i64) (d i64) (eps f64)) -> !f64-vec
+  (if (fx>= r n) acc
+    (let* ((base (fx* r d))
+           ((a1 !f64-vec) (dwdb-row! acc dy x base (row-stats x base d eps) 0 d)))
+      (ref-dwdb-rows a1 dy x (fx+ r 1) n d eps))))
+
+;; Copies n f64 sums from src[from..] into out[off..], rounding each once.
+(def- pack-cols! ((out !f32-vec) (src f64-vec) (from i64) (off i64) (j i64) (n i64)) -> !f32-vec
+  (if (fx>= j n) out
+    (let (((o1 !f32-vec) (put out (fx+ off j) (at src (fx+ from j)))))
+      (pack-cols! o1 src from off (fx+ j 1) n))))
+
+;; Copies dX into the packed output.
+(def- pack-dx! ((out !f32-vec) (src f32-vec) (j i64)) -> !f32-vec
+  (if (fx>= j (len src)) out
+    (let (((o1 !f32-vec) (put out j (at src j))))
+      (pack-dx! o1 src (fx+ j 1)))))
+
+;; Reference packed [dX | dW | optional dB].
+(def- ref-bwd ((dy f32-vec) (x f32-vec) (w f32-vec) (n i64) (d i64) (eps f64) (has-b bool)) -> f32-vec
+  (let* ((md (fx* n d))
+         (dx (ref-dx-rows (f32-vec-make md 0.0) dy x w 0 n d eps))
+         (cols (ref-dwdb-rows (f64-vec-make (fx* 2 d) 0.0) dy x 0 n d eps))
+         ((o1 !f32-vec) (pack-dx! (f32-vec-make (fx+ md (if has-b (fx* 2 d) d)) 0.0) dx 0))
+         ((o2 !f32-vec) (pack-cols! o1 cols 0 md 0 d)))
+    (if has-b (pack-cols! o2 cols d (fx+ md d) 0 d) o2)))
+
+;; ---------------------------------------------------------------------------
+;; Comparison
+;; ---------------------------------------------------------------------------
+
+;; Mismatch tally: elements outside tolerance, elements not bitwise equal, and the first bad index.
+(struct Tally (bad i64) (inexact i64) (first i64))
+
+;; NaN matches NaN, infinities match exactly, finite values within tol * max(1, |ref|).
+(def- close-p ((r f64) (g f64) (tol f64)) -> bool
+  (cond
+    ((num/f64-nan-p r) (num/f64-nan-p g))
+    ((not (num/f64-finite-p r)) (f64= r g))
+    ((not (num/f64-finite-p g)) nil)
+    (t (let ((m (num/f64-abs r)))
+         (not (f64> (num/f64-abs (f64- r g)) (f64* tol (if (f64> m 1.0) m 1.0))))))))
+
+;; Walks every element, counting tolerance failures and non-bitwise (but close) results.
+(def- tally ((ref f32-vec) (got f32-vec) (i i64) (tol f64) (acc Tally)) -> Tally
+  (if (fx>= i (len ref)) acc
+    (let* ((r (at ref i)) (g (at got i))
+           (same (or (and (num/f64-nan-p r) (num/f64-nan-p g))
+                     (and (f64= r g) (fx= (num/f64-signbit r) (num/f64-signbit g)))))
+           (bad (not (close-p r g tol))))
+      (tally ref got (fx+ i 1) tol
+             (make-tally (if bad (fx+ (tally-bad acc) 1) (tally-bad acc))
+                         (if same (tally-inexact acc) (fx+ (tally-inexact acc) 1))
+                         (if (and bad (fx< (tally-first acc) 0)) i (tally-first acc)))))))
+
+;; Requires equal lengths and zero tolerance failures, returning the non-bitwise count.
+(def- compare! ((label str) (ref f32-vec) (got f32-vec)) -> i64
+  (check (cat label ": length " (str (len got)) " != " (str (len ref))) (fx= (len ref) (len got)))
+  (let ((t1 (tally ref got 0 1e-6 (make-tally 0 0 -1))))
+    (if (fx> (tally-bad t1) 0)
+      (error (cat "CR6-W1 " label ": " (str (tally-bad t1)) " elements outside 1e-6, first at "
+                  (str (tally-first t1)) ": ref=" (str (at ref (tally-first t1)))
+                  " got=" (str (at got (tally-first t1)))))
+      (tally-inexact t1))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: lowering wiring, verification and ptxas
+;; ---------------------------------------------------------------------------
+
+;; Every LayerNorm kernel the fused CUDA plans can load, as (label . GirKernel).
+(def- all-kernels () -> (list any)
+  (list (cons "fwd" (ok "fwd" (lw/ln-kernel-verified (cr/layernorm-ast nil))))
+        (cons "fwd-bias" (ok "fwd-bias" (lw/ln-kernel-verified (cr/layernorm-ast t))))
+        (cons "dx" (ok "dx" (cr/layernorm-bwd-kernel 'dx nil)))
+        (cons "partial" (ok "partial" (cr/layernorm-bwd-kernel 'partial nil)))
+        (cons "partial-bias" (ok "partial-bias" (cr/layernorm-bwd-kernel 'partial t)))
+        (cons "final" (ok "final" (cr/layernorm-bwd-kernel 'final nil)))
+        (cons "final-bias" (ok "final-bias" (cr/layernorm-bwd-kernel 'final t)))))
+
+;; Requires the fused lowering to name the warp kernels and to use the 32-bit butterfly shuffle.
+(def- wiring! () -> bool (!io)
+  (let* ((ks (all-kernels))
+         (names (map-names ks))
+         (fwd-ptx (ok "emit fwd" (ptx/emit-ptx (cdr (car ks)) 'sm_80))))
+    (check (cat "fused LayerNorm kernels: " (format-sexp names))
+           (equal (sub-list names 3) '("layernorm_warp_f32" "layernorm_warp_f32_bias" "layernorm_warp_dx_f32")))
+    (check "warp forward must use shfl.sync.bfly.b32" (s/contains fwd-ptx "shfl.sync.bfly.b32"))
+    (check "warp kernels keep the fused 32-lane launch contract"
+           (and (fx= 32 (ir/girkernel-bx (cdr (car ks)))) (fx= 32 (ir/girkernel-bx (cdr (at ks 2))))))
+    (print "[PASS] fused lowering emits layernorm_warp_f32{,_bias} and layernorm_warp_dx_f32 (shfl.sync.bfly.b32)")
+    t))
+
+;; The production (unchecked) variants of labelled kernels, as the fused CUDA plans load them.
+(def- unchecked ((ks (list any))) -> (list any)
+  (if (null ks) nil
+    (cons (cons (cat (car (car ks)) "-unchecked") (ir/gir-with-checked (cdr (car ks)) nil)) (unchecked (cdr ks)))))
+
+;; Sanitized kernel names in order.
+(def- map-names ((ks (list any))) -> (list str)
+  (if (null ks) nil (cons (ptx/sanitize-kernel-name (ir/girkernel-name (cdr (car ks)))) (map-names (cdr ks)))))
+
+;; The first n elements of a list.
+(def- sub-list ((xs (list any)) (n i64)) -> (list any)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (sub-list (cdr xs) (fx- n 1)))))
+
+;; Counts occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((i (s/index-of (sub hay pos (len hay)) needle)))
+    (if (fx< i 0) n (count-sub hay needle (fx+ pos (fx+ i (len needle))) (fx+ n 1)))))
+
+;; Assembles one PTX file for arch and requires a clean 0-stack, 0-spill report for every entry.
+(def- ptxas-one ((ptxas str) (dir str) (label str) (k ir/GirKernel) (arch str)) -> bool (!io !fs !exec !try)
+  (let* ((target (if (or (equal arch "sm_80") (equal arch "sm_86")) 'sm_80 'sm_90))
+         (path (sh/path-join dir (cat label "-" arch ".ptx")))
+         (_w (check "write PTX" (sh/write-atomic path (ok (cat "emit " label) (ptx/emit-ptx k target)) 420)))
+         (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) path "-o" (sh/path-join dir (cat label ".cubin"))) ""))
+         (log (cat (at r 1) (at r 2))))
+    (check (cat "ptxas " label " " arch ": " log) (fx= 0 (at r 0)))
+    (check (cat "ptxas " label " " arch " not clean: " log)
+           (and (fx= 1 (count-sub log "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0))
+                (fx= 0 (count-sub log "arning" 0 0))))
+    t))
+
+;; Runs every kernel through every architecture.
+(def- ptxas-all ((ptxas str) (dir str) (ks (list any)) (archs (list str))) -> i64 (!io !fs !exec !try)
+  (if (null ks) 0
+    (let ((_a (ptxas-archs ptxas dir (car ks) archs)))
+      (fx+ (len archs) (ptxas-all ptxas dir (cdr ks) archs)))))
+
+;; One kernel on each architecture.
+(def- ptxas-archs ((ptxas str) (dir str) (k any) (archs (list str))) -> bool (!io !fs !exec !try)
+  (if (null archs) t
+    (let ((_o (ptxas-one ptxas dir (car k) (cdr k) (car archs))))
+      (ptxas-archs ptxas dir k (cdr archs)))))
+
+;; Gate 1 driver ([SKIP] for the ptxas half when no ptxas is installed).
+(def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (wiring!)
+  (let* ((p (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p p) p (sh/which "ptxas"))))
+    (if (null ptxas)
+      (print "[SKIP] CR6 LayerNorm ptxas 0-spill gate: ptxas not found (set ALIEN_ML_PTXAS)")
+      (let ((n (ptxas-all ptxas dir (append (unchecked (all-kernels)) (all-kernels))
+                          '("sm_80" "sm_86" "sm_90" "sm_100"))))
+        (print (cat "[PASS] ptxas: " (str n) " kernel/arch builds (checked and unchecked), 0 bytes stack / spill stores / spill loads, 0 warnings"))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: SIMT simulator parity (CPU)
+;; ---------------------------------------------------------------------------
+
+;; Wraps an f32-vec as a simulator buffer.
+(def- sbuf ((v f32-vec)) -> any
+  (sim/buf-f32-from-list (f32-to-list v 0 nil)))
+
+;; Lists an f32-vec's elements in order.
+(def- f32-to-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (len v)) (reverse acc) (f32-to-list v (fx+ i 1) (cons (at v i) acc))))
+
+;; Builds an f32-vec from a list of f64 values (rounded once).
+(def- list-to-f32 ((xs (list any))) -> f32-vec
+  (list-fill! (f32-vec-make (len xs) 0.0) 0 xs))
+
+;; Tail loop of list-to-f32.
+(def- list-fill! ((v !f32-vec) (i i64) (xs (list any))) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (list-fill! v1 (fx+ i 1) (cdr xs)))))
+
+;; Integer ceiling division.
+(def- ceil-div ((a i64) (b i64)) -> i64
+  (fx/ (fx+ a (fx- b 1)) b))
+
+;; Rows per simulated forward block: more rows than lane groups (and a partial last block) when n > 2.
+(def- sim-rpb ((p Prob)) -> i64
+  (if (fx> (prob-n p) 2) (fx+ 1 (fx/ 32 (lw/ln-warp-fwd-lanes (prob-d p)))) 1))
+
+;; Simulates the warp forward kernel on a problem and returns y.
+(def- sim-fwd ((p Prob) (x f32-vec) (w f32-vec) (b f32-vec)) -> f32-vec
+  (let* ((k (ok "fwd kernel" (lw/ln-kernel-verified (lw/ln-warp-fwd-ast (prob-biased p)))))
+         (args (append (list (sim/sim-arg-slice 'f32 (sbuf x)) (sim/sim-arg-slice 'f32 (sbuf w)))
+                       (if (prob-biased p) (list (sim/sim-arg-slice 'f32 (sbuf b))) nil)
+                       (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make (len x) 0.0))
+                             (sim/sim-arg-scalar 'i32 (prob-d p)) (sim/sim-arg-scalar 'f64 (prob-eps p))
+                             (sim/sim-arg-scalar 'i32 (prob-n p)) (sim/sim-arg-scalar 'i32 (sim-rpb p))
+                             (sim/sim-arg-scalar 'i32 (lw/ln-warp-fwd-lanes (prob-d p))))))
+         (r (ok "sim fwd" (sim/sim-launch k (list (ceil-div (prob-n p) (sim-rpb p)) 1 1) args 50000000))))
+    (check "sim fwd error flag" (fx= 0 (car r)))
+    (list-to-f32 (sim/buf-f32-to-list (get (cadr r) "y")))))
+
+;; Re-wraps a kernel's output buffer as the next launch's input.
+(def- chain-buf ((out any) (name str)) -> any
+  (let ((b (get out name))) (sim/make-simbuf -1 (sim/simbuf-elem-ty b) (sim/simbuf-data b))))
+
+;; Runs one simulated launch and returns its output buffers.
+(def- sim-run ((label str) (k any) (grid (list i64)) (args (list any))) -> any
+  (let ((r (ok label (sim/sim-launch (ok (cat label " kernel") k) grid args 80000000))))
+    (check (cat label " error flag") (fx= 0 (car r)))
+    (cadr r)))
+
+;; Simulates the fused backward chain (dX, then the dW/dB partial and final stages) and returns
+;; the packed [dX | dW | optional dB].
+(def- sim-bwd ((p Prob) (dy f32-vec) (x f32-vec) (w f32-vec)) -> f32-vec
+  (let* ((n (prob-n p)) (d (prob-d p)) (hb (prob-biased p)) (stride (if hb (fx* 2 d) d))
+         (tile (cr/layernorm-tile-rows n)) (tiles (fx/ (fx+ n (fx- tile 1)) tile)) (gx (fx/ (fx+ d 127) 128))
+         (o1 (sim-run "sim dx" (cr/layernorm-bwd-kernel 'dx nil) (list n 1 1)
+                      (list (sim/sim-arg-slice 'f32 (sbuf dy)) (sim/sim-arg-slice 'f32 (sbuf x))
+                            (sim/sim-arg-slice 'f32 (sbuf w)) (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx+ (fx* n d) stride) 0.0))
+                            (sim/sim-arg-slice 'f64 (sim/make-simbuf -1 'f64 (zeros-pvec (fx* 2 n) (pvec-empty))))
+                            (sim/sim-arg-scalar 'i32 d) (sim/sim-arg-scalar 'f64 (prob-eps p)))))
+         (o2 (sim-run "sim partial" (cr/layernorm-bwd-kernel 'partial hb) (list gx tiles 1)
+                      (list (sim/sim-arg-slice 'f32 (sbuf dy)) (sim/sim-arg-slice 'f32 (sbuf x))
+                            (sim/sim-arg-slice 'f64 (chain-buf o1 "stats"))
+                            (sim/sim-arg-slice 'f64 (sim/make-simbuf -1 'f64 (zeros-pvec (fx* tiles stride) (pvec-empty))))
+                            (sim/sim-arg-scalar 'i32 n) (sim/sim-arg-scalar 'i32 d) (sim/sim-arg-scalar 'i32 tile))))
+         (o3 (sim-run "sim final" (cr/layernorm-bwd-kernel 'final hb) (list gx 1 1)
+                      (list (sim/sim-arg-slice 'f64 (chain-buf o2 "partials")) (sim/sim-arg-slice 'f32 (chain-buf o1 "out"))
+                            (sim/sim-arg-scalar 'i32 n) (sim/sim-arg-scalar 'i32 d) (sim/sim-arg-scalar 'i32 tiles)))))
+    (list-to-f32 (sim/buf-f32-to-list (get o3 "out")))))
+
+;; An f64 pvec of n zeros.
+(def- zeros-pvec ((n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (zeros-pvec (fx- n 1) (pvec-push acc 0.0))))
+
+;; Simulates forward and the full backward chain of one problem against the reference.
+(def- sim-case! ((p Prob)) -> i64 (!io)
+  (let ((n (prob-n p)) (d (prob-d p)))
+    (sim-case-data! p (gen n d (prob-kind p) 3) (gen 1 d 'weight 5) (gen 1 d 'normal 7) (gen n d 'normal 11))))
+
+;; Simulates one problem on explicit inputs, returning the number of non-bitwise outputs.
+(def- sim-case-data! ((p Prob) (x f32-vec) (w f32-vec) (b f32-vec) (dy f32-vec)) -> i64 (!io)
+  (let* ((n (prob-n p)) (d (prob-d p)) (eps (prob-eps p))
+         (yi (compare! (cat "sim fwd " (prob-label p)) (ref-fwd x w (if (prob-biased p) b nil) n d eps) (sim-fwd p x w b)))
+         (di (compare! (cat "sim bwd " (prob-label p)) (ref-bwd dy x w n d eps (prob-biased p)) (sim-bwd p dy x w))))
+    (print (cat "[PASS] SIMT " (prob-label p) " fwd + dX/dW/dB within 1e-6 (" (str (fx+ yi di)) " non-bitwise of "
+                (str (fx+ (fx* 2 (fx* n d)) d)) ")"))
+    (fx+ yi di)))
+
+;; The simulator's adversarial table: widths around the warp size and every special row pattern.
+(def- sim-probs () -> (list Prob)
+  (list (make-prob "[3,1]" 3 1 'normal 1e-5 t) (make-prob "[2,7]" 2 7 'normal 1e-5 nil)
+        (make-prob "[2,31]" 2 31 'dyadic 1e-5 t) (make-prob "[2,32]" 2 32 'normal 0.5 nil)
+        (make-prob "[2,33]" 2 33 'normal 1e-12 t) (make-prob "[10,8] special" 10 8 'special 1e-5 t)
+        (make-prob "[2,64]" 2 64 'normal 1e-5 t) (make-prob "[2,133]" 2 133 'normal 1e-5 nil)
+        (make-prob "[37,5] phases" 37 5 'normal 1e-5 t) (make-prob "[19,48] phases" 19 48 'dyadic 1e-5 nil)))
+
+;; The R1 dX counterexample: [1,32], x = -1, 1, -1, ..., w = 1, dy[0] = -1e18, dy[4] = 1e18,
+;; dy[5] = 1.0 (rest 0). A tree sum of g*xhat drops the 1.0 and misses dX by 0.03125.
+(def- neon-inputs () -> (list f32-vec)
+  (list (list-to-f32 (neon-x 0 nil)) (f32-vec-make 32 1.0) (gen 1 32 'normal 7)
+        (list-to-f32 (neon-dy 0 nil))))
+
+;; x[i] = (-1)^(i+1) for i in [0, 32), built in reverse.
+(def- neon-x ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 32) (reverse acc) (neon-x (fx+ i 1) (cons (if (fx= 0 (fxmod i 2)) -1.0 1.0) acc))))
+
+;; dy of the counterexample, built in reverse.
+(def- neon-dy ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 32) (reverse acc)
+    (neon-dy (fx+ i 1) (cons (cond ((fx= i 0) -1e18) ((fx= i 4) 1e18) ((fx= i 5) 1.0) (t 0.0)) acc))))
+
+;; One cancelling-dy case: the problem and its (x w b dy) inputs.
+(struct Case (p Prob) (x f32-vec) (w f32-vec) (b f32-vec) (dy f32-vec))
+
+;; A generated cancelling-dy case: plain x, generated weights, and 'dycancel dy.
+(def- gen-cancel ((p Prob)) -> Case
+  (let ((n (prob-n p)) (d (prob-d p)))
+    (make-case p (gen n d 'normal 3) (gen 1 d 'weight 5) (gen 1 d 'normal 7) (gen n d 'dycancel 11))))
+
+;; Cancelling-dy regressions: the R1 counterexample first (bitwise required), then generated rows.
+(def- cancel-cases () -> (list Case)
+  (let ((ni (neon-inputs)))
+    (list (make-case (make-prob "[1,32] R1 dX cancel" 1 32 'normal 1e-5 nil) (car ni) (at ni 1) (at ni 2) (at ni 3))
+          (gen-cancel (make-prob "[3,40] dy cancel" 3 40 'normal 1e-5 t))
+          (gen-cancel (make-prob "[2,133] dy cancel" 2 133 'normal 1e-5 nil)))))
+
+;; Requires the counterexample's outputs to be bitwise equal to the reference.
+(def- cancel-exact! ((tag str) (inexact i64)) -> bool (!io)
+  (check (cat tag " [1,32] R1 dX cancel: " (str inexact) " outputs not bitwise equal to the reference") (fx= 0 inexact))
+  (print (cat "[PASS] " tag " R1 dX cancelling-dy counterexample bitwise equal to the reference"))
+  t)
+
+;; Simulates every cancelling-dy case (the first must be bitwise).
+(def- sim-cancel! ((cs (list Case)) (first bool)) -> bool (!io)
+  (if (null cs) t
+    (let* ((c (car cs))
+           (i (sim-case-data! (case-p c) (case-x c) (case-w c) (case-b c) (case-dy c)))
+           (_e (if first (cancel-exact! "SIMT" i) t)))
+      (sim-cancel! (cdr cs) nil))))
+
+;; Gate 2 driver.
+(def- sim-gate! () -> bool (!io)
+  (let ((ps (sim-probs)))
+    (sim-all ps)
+    (sim-cancel! (cancel-cases) t)
+    (print (cat "[PASS] SIMT simulator: " (str (fx+ 3 (len ps))) " problems, no races or barrier faults"))
+    t))
+
+;; Runs every simulator problem.
+(def- sim-all ((ps (list Prob))) -> bool (!io)
+  (if (null ps) t (let ((_c (sim-case! (car ps)))) (sim-all (cdr ps)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: live CUDA
+;; ---------------------------------------------------------------------------
+
+;; Loaded kernel ids: warp fwd/fwd-bias/dx, serial fwd/fwd-bias/dx, affine partial/final (both).
+(struct Kids (wf i64) (wfb i64) (wdx i64) (sf i64) (sfb i64) (sdx i64) (pa i64) (pab i64) (fi i64) (fib i64))
+
+;; Loads one verified kernel unchecked, as the fused CUDA plans do.
+(def- load! ((sess rt/RtSession) (label str) (k any)) -> i64 (!io !fs !net !try)
+  (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label k) nil))))
+
+;; Loads every kernel the live gate launches.
+(def- load-all! ((sess rt/RtSession)) -> Kids (!io !fs !net !try)
+  (make-kids (load! sess "wf" (lw/ln-kernel-verified (lw/ln-warp-fwd-ast nil)))
+             (load! sess "wfb" (lw/ln-kernel-verified (lw/ln-warp-fwd-ast t)))
+             (load! sess "wdx" (lw/ln-kernel-verified (lw/ln-warp-dx-ast)))
+             (load! sess "sf" (lw/ln-kernel-verified (lw/ln-serial-fwd-ast nil)))
+             (load! sess "sfb" (lw/ln-kernel-verified (lw/ln-serial-fwd-ast t)))
+             (load! sess "sdx" (lw/ln-kernel-verified (lw/ln-serial-dx-ast)))
+             (load! sess "pa" (cr/layernorm-bwd-kernel 'partial nil))
+             (load! sess "pab" (cr/layernorm-bwd-kernel 'partial t))
+             (load! sess "fi" (cr/layernorm-bwd-kernel 'final nil))
+             (load! sess "fib" (cr/layernorm-bwd-kernel 'final t))))
+
+;; Device inputs of one problem.
+(struct Dev (x i64) (w i64) (b i64) (dy i64))
+
+;; Formats an f64 launch scalar bit-exactly.
+(def- f64-tok ((v f64)) -> str
+  (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 v))))
+
+;; Plan ops computing y (r:0) and packed gradients (r:2) from inputs p:0..p:3; every op owns one register.
+(def- plan-lines ((k Kids) (p Prob) (warp bool)) -> (list str)
+  (let* ((n (prob-n p))
+         (d (prob-d p))
+         (md (fx* n d))
+         (hb (prob-biased p))
+         (tile (cr/layernorm-tile-rows n))
+         (tiles (fx/ (fx+ n (fx- tile 1)) tile))
+         (gx (fx/ (fx+ d 127) 128))
+         (cols (cat "s:i32:" (str d)))
+         (rows (cat "s:i32:" (str n)))
+         (rpb (lw/ln-warp-fwd-rows-per-block n d))
+         (fk
+           (cond
+             (warp (if hb (kids-wfb k) (kids-wf k)))
+             (hb (kids-sfb k))
+             (t (kids-sf k)))))
+    (list (cat "FILL f32 " (str md) " 0.0")
+          (fru/fmt-cuda-launch fk (list (if warp (ceil-div n rpb) n) 1 1) '(32 1 1)
+                               (append '("r:f32:p:0" "r:f32:p:1") (if hb '("r:f32:p:2") nil)
+                                       (list "w:f32:r:0" cols (f64-tok (prob-eps p)))
+                                       (if warp (list rows (cat "s:i32:" (str rpb)) (cat "s:i32:" (str (lw/ln-warp-fwd-lanes d))))
+                                         nil)))
+          (cat "FILL f32 " (str (fx+ md (if hb (fx* 2 d) d))) " 0.0")
+          (cat "FILL f64 " (str (fx* 2 n)) " 0.0")
+          (cat "FILL f64 " (str (fx* tiles (if hb (fx* 2 d) d))) " 0.0")
+          (fru/fmt-cuda-launch (if warp (kids-wdx k) (kids-sdx k)) (list n 1 1) '(32 1 1)
+                               (list "r:f32:p:3" "r:f32:p:0" "r:f32:p:1" "w:f32:r:2" "w:f64:r:3" cols
+                                     (f64-tok (prob-eps p))))
+          (fru/fmt-cuda-launch (if hb (kids-pab k) (kids-pa k)) (list gx tiles 1) '(128 1 1)
+                               (list "r:f32:p:3" "r:f32:p:0" "r:f64:r:3" "w:f64:r:4" rows cols
+                                     (cat "s:i32:" (str tile))))
+          (fru/fmt-cuda-launch (if hb (kids-fib k) (kids-fi k)) (list gx 1 1) '(128 1 1)
+                               (list "r:f64:r:4" "w:f32:r:2" rows cols (cat "s:i32:" (str tiles)))))))
+
+;; Creates the forward + backward plan of one problem.
+(def- make-plan! ((sess rt/RtSession) (k Kids) (p Prob) (warp bool)) -> i64 (!io !fs !net !try)
+  (ok "PLAN_CREATE" (rt/rt-plan-create sess 4 '(0 2) (plan-lines k p warp))))
+
+;; Frees a list of handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (ok "FREE" (rt/rt-free sess (car hs))))) (free-all! sess (cdr hs)))))
+
+;; Runs a plan n times and returns the last outputs; earlier outputs are freed.
+(def- replay! ((sess rt/RtSession) (plan i64) (ins (list i64)) (n i64) (prev (list i64))) -> (list i64)
+  (!io !net !try)
+  (if (fx= n 0) prev
+    (let ((outs (ok "PLAN_RUN" (rt/rt-plan-run sess plan ins nil))))
+      (free-all! sess prev)
+      (replay! sess plan ins (fx- n 1) outs))))
+
+;; Returns the field value from a PLAN_INFO payload, or -1.
+(def- info-int ((tokens (list str)) (key str)) -> i64
+  (cond
+    ((null tokens) -1)
+    ((s/starts-with (car tokens) (cat key "="))
+     (let ((v (s/parse-int-strict (sub (car tokens) (fx+ 1 (len key)) (len (car tokens)))))) (if (null v) -1 v)))
+    (t (info-int (cdr tokens) key))))
+
+;; Uploads one problem's inputs.
+(def- upload! ((sess rt/RtSession) (x f32-vec) (w f32-vec) (b f32-vec) (dy f32-vec)) -> Dev (!io !fs !net !try)
+  (make-dev (ok "upload x" (rt/rt-upload-f32 sess x)) (ok "upload w" (rt/rt-upload-f32 sess w))
+            (ok "upload b" (rt/rt-upload-f32 sess b)) (ok "upload dy" (rt/rt-upload-f32 sess dy))))
+
+;; Plan input order.
+(def- dev-ins ((v Dev)) -> (list i64)
+  (list (dev-x v) (dev-w v) (dev-b v) (dev-dy v)))
+
+;; Runs one generated problem live.
+(def- gpu-case! ((sess rt/RtSession) (k Kids) (p Prob)) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((n (prob-n p)) (d (prob-d p)))
+    (gpu-case-data! sess k p (gen n d (prob-kind p) 3) (gen 1 d 'weight 5) (gen 1 d 'normal 7) (gen n d 'normal 11))))
+
+;; Runs one problem on explicit inputs: eager-equivalent first replay, determinism over a captured
+;; graph, reference parity; returns the number of non-bitwise outputs.
+(def- gpu-case-data! ((sess rt/RtSession) (k Kids) (p Prob) (x f32-vec) (w f32-vec) (b f32-vec) (dy f32-vec)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (let* ((n (prob-n p)) (d (prob-d p)) (eps (prob-eps p)) (hb (prob-biased p))
+         (v (upload! sess x w b dy))
+         (plan (make-plan! sess k p t))
+         (o1 (ok "PLAN_RUN" (rt/rt-plan-run sess plan (dev-ins v) nil)))
+         (y1 (ok "y bytes" (rt/rt-download-bytes sess (car o1))))
+         (g1 (ok "grad bytes" (rt/rt-download-bytes sess (cadr o1))))
+         (o2 (replay! sess plan (dev-ins v) 6 nil))
+         (info (s/split-ws (ok "PLAN_INFO" (rt/rt-plan-info sess plan)))))
+    (check (cat (prob-label p) ": replay differs bitwise from the first run")
+           (and (equal y1 (ok "y" (rt/rt-download-bytes sess (car o2)))) (equal g1 (ok "g" (rt/rt-download-bytes sess (cadr o2))))))
+    (check (cat (prob-label p) ": expected one CUDA Graph capture and replays")
+           (and (fx= 1 (info-int info "captures")) (fx>= (info-int info "replays") 5)))
+    (let* ((yi (compare! (cat (prob-label p) " fwd") (ref-fwd x w (if hb b nil) n d eps)
+                         (ok "download y" (rt/rt-download-f32 sess (car o1)))))
+           (gi (compare! (cat (prob-label p) " bwd") (ref-bwd dy x w n d eps hb)
+                         (ok "download grads" (rt/rt-download-f32 sess (cadr o1))))))
+      (ok "PLAN_FREE" (rt/rt-plan-free sess plan))
+      (free-all! sess (append o1 (append o2 (dev-ins v))))
+      (print (cat "[PASS] CUDA " (prob-label p) " fwd+bwd within 1e-6 (" (str yi) "+" (str gi)
+                  " non-bitwise of " (str (fx+ (fx* 2 (fx* n d)) d)) "), graph replay x6 bitwise"))
+      (fx+ yi gi))))
+
+;; The live adversarial table: every requested width, non-power-of-two widths, large N and epsilon edges.
+(def- gpu-probs () -> (list Prob)
+  (list (make-prob "[5,1]" 5 1 'normal 1e-5 t) (make-prob "[9,7]" 9 7 'normal 1e-5 nil)
+        (make-prob "[40,31]" 40 31 'special 1e-5 t) (make-prob "[40,32]" 40 32 'special 1e-5 nil)
+        (make-prob "[40,33]" 40 33 'special 1e-12 t) (make-prob "[129,64]" 129 64 'normal 1.0 t)
+        (make-prob "[100,128]" 100 128 'special 1e-5 nil) (make-prob "[77,192]" 77 192 'normal 1e-5 t)
+        (make-prob "[256,256]" 256 256 'normal 1e-5 t) (make-prob "[256,512]" 256 512 'normal 1e-5 nil)
+        (make-prob "[256,1024]" 256 1024 'normal 1e-5 t) (make-prob "[30,1024] special" 30 1024 'special 1e-50 nil)
+        (make-prob "[16,4096]" 16 4096 'normal 1e-5 t) (make-prob "[11,4099]" 11 4099 'special 1e-5 t)
+        (make-prob "[3,2048] dyadic" 3 2048 'dyadic 1e3 nil) (make-prob "[16384,64]" 16384 64 'normal 1e-5 t)
+        (make-prob "[65536,32]" 65536 32 'normal 1e-5 nil) (make-prob "[65536,128]" 65536 128 'normal 1e-5 t)))
+
+;; Runs every cancelling-dy case live (the first must be bitwise).
+(def- gpu-cancel! ((sess rt/RtSession) (k Kids) (cs (list Case)) (first bool)) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cs) t
+    (let* ((c (car cs))
+           (i (gpu-case-data! sess k (case-p c) (case-x c) (case-w c) (case-b c) (case-dy c)))
+           (_e (if first (cancel-exact! "CUDA" i) t)))
+      (gpu-cancel! sess k (cdr cs) nil))))
+
+;; Runs every live problem and reports the total number of non-bitwise outputs.
+(def- gpu-all! ((sess rt/RtSession) (k Kids) (ps (list Prob)) (acc i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (null ps) acc (gpu-all! sess k (cdr ps) (fx+ acc (gpu-case! sess k (car ps))))))
+
+;; Times min-of-n replays of a plan in microseconds.
+(def- time-plan! ((sess rt/RtSession) (plan i64) (ins (list i64)) (n i64) (best i64)) -> i64 (!io !net !try)
+  (if (fx= n 0) best
+    (let* ((t0 (sys-time-ns)) (outs (ok "PLAN_RUN" (rt/rt-plan-run sess plan ins nil))) (dt (fx- (sys-time-ns) t0)))
+      (free-all! sess outs)
+      (time-plan! sess plan ins (fx- n 1) (if (fx< dt best) dt best)))))
+
+;; Requires the warp pipeline to beat the serial one on the flagship-width rows (ABBA order).
+(def- speed! ((sess rt/RtSession) (k Kids)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p (make-prob "[256,1024] speed" 256 1024 'normal 1e-5 t))
+         (v (upload! sess (gen 256 1024 'normal 3) (gen 1 1024 'weight 5) (gen 1 1024 'normal 7) (gen 256 1024 'normal 11)))
+         (pa (make-plan! sess k p nil)) (pb (make-plan! sess k p t)) (ins (dev-ins v)) (big 1000000000000)
+         (_w (fx+ (time-plan! sess pa ins 3 big) (time-plan! sess pb ins 3 big)))
+         (a (time-plan! sess pa ins 8 big)) (b (time-plan! sess pb ins 16 big)) (a (time-plan! sess pa ins 8 a))
+         (speed (f64/ (f64 a) (f64 b))))
+    (ok "free" (rt/rt-plan-free sess pa))
+    (ok "free" (rt/rt-plan-free sess pb))
+    (free-all! sess ins)
+    (check (cat "[256,1024] warp LayerNorm fwd+bwd must be >= 3x the serial kernels, got " (str speed) "x") (f64> speed 3.0))
+    (print (cat "[PASS] [256,1024] fwd+bwd plan replay: serial=" (str (f64/ (f64 a) 1000.0)) " us, warp="
+                (str (f64/ (f64 b) 1000.0)) " us, speedup=" (str speed) "x"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3b: compile-fast graphs and fused RecSys models
+;; ---------------------------------------------------------------------------
+
+;; Evaluates the pure oracle for each output.
+(def- host-values ((xs (list ten/Tensor))) -> (list (list f64))
+  (if (null xs) nil (cons (ten/tensor-to-list (ten/ml-eval-pure (car xs))) (host-values (cdr xs)))))
+
+;; Uploads tensors in order.
+(def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
+  (if (null xs) nil
+    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+
+;; Downloads outputs as f64 lists.
+(def- download! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (null xs) nil (cons (ok "download" (xrt/ml-to-host-list! sess (car xs))) (download! sess (cdr xs)))))
+
+;; Frees output tensors.
+(def- release! ((sess rt/RtSession) (xs (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null xs) t (let ((_f (ok "FREE" (rt/rt-free sess (ten/tensor-rt-handle (car xs)))))) (release! sess (cdr xs)))))
+
+;; Compares output lists with the 1e-6 relative bound (1e-5 absolute for whole fused models).
+(def- compare-lists! ((label str) (got (list (list f64))) (want (list (list f64))) (tol f64)) -> bool
+  (if (or (null got) (null want))
+    (check (cat label ": output count") (and (null got) (null want)))
+    (let ((t1 (tally (list-to-f32 (car want)) (list-to-f32 (car got)) 0 tol (make-tally 0 0 -1))))
+      (check (cat label ": output length") (fx= (len (car got)) (len (car want))))
+      (check (cat label ": " (str (tally-bad t1)) " elements outside " (str tol) " (first " (str (tally-first t1))
+                  (if (fx< (tally-first t1) 0) ")"
+                    (cat ": ref=" (str (nth (tally-first t1) (car want))) " got=" (str (nth (tally-first t1) (car got))) ")")))
+             (fx= 0 (tally-bad t1)))
+      (compare-lists! label (cdr got) (cdr want) tol))))
+
+;; Compiles a graph with ml-compile-fast, runs it twice from resident inputs and compares with pure evaluation.
+(def- fast-graph! ((sess rt/RtSession) (label str) (graph any) (specs (list any)) (feeds (list ten/Tensor)) (tol f64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((want (host-values (funcall graph feeds)))
+         (cg (ok (cat "compile " label) (frt/ml-compile-fast sess label 1 graph specs nil)))
+         (ins (upload-list! sess feeds))
+         (o1 (ok "run" (frt/ml-exec-compiled! sess cg ins nil)))
+         (g1 (download! sess o1))
+         (o2 (ok "rerun" (frt/ml-exec-compiled! sess cg ins nil)))
+         (g2 (download! sess o2)))
+    (compare-lists! label g1 want tol)
+    (check (cat label ": rerun differs") (equal g1 g2))
+    (release! sess (append o1 (append o2 ins)))
+    (ok "free plan" (frt/ml-free-compiled! sess cg))
+    (print (cat "[PASS] compile-fast " label " matches pure evaluation, reruns bitwise"))
+    t))
+
+;; Forward and both backward variants of one LayerNorm shape as a compile-fast graph.
+(def- ln-graph-case! ((sess rt/RtSession) (n i64) (d i64) (eps f64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (ten/tensor-from-f32-list (list n d) (f32-to-list (gen n d 'normal 3) 0 nil)))
+         (dy (ten/tensor-from-f32-list (list n d) (f32-to-list (gen n d 'normal 11) 0 nil)))
+         (w (ten/tensor-from-f32-list (list d) (f32-to-list (gen 1 d 'weight 5) 0 nil)))
+         (b (ten/tensor-from-f32-list (list d) (f32-to-list (gen 1 d 'normal 7) 0 nil)))
+         (graph (lambda (xs)
+                  (list (ops/t-layer-norm (car xs) (at xs 2) (at xs 3) eps)
+                        (ops/t-layer-norm (car xs) (at xs 2) nil eps)
+                        (ops/t-layer-norm-bwd (cadr xs) (car xs) (at xs 2) eps t)
+                        (ops/t-layer-norm-bwd (cadr xs) (car xs) (at xs 2) eps nil)))))
+    (fast-graph! sess (cat "LayerNorm [" (str n) "," (str d) "]") graph
+                 (list (list 'x 'f32 (list n d)) (list 'dy 'f32 (list n d)) (list 'w 'f32 (list d)) (list 'b 'f32 (list d)))
+                 (list x dy w b) tol)))
+
+;; Uses two causal HSTU layers (each with two LayerNorms) on a jagged batch.
+(def- hstu-cfg () -> rec/HstuCfg
+  (rec/make-hstucfg 32 2 16 16 2 16 t 1e-5))
+
+;; Builds the repeating 8..16-token jagged offsets in reverse.
+(def- offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
+  (let ((out (cons pos acc)))
+    (if (fx= n 0) out (offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
+
+;; Binds positional graph inputs back to the named model feed.
+(def- bind-feed ((ks (list str)) (xs (list ten/Tensor)) (m (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) m (bind-feed (cdr ks) (cdr xs) (put m (car ks) (car xs)))))
+
+;; Ordered feed values and specs of a named model input map.
+(def- feed-vals ((ks (list str)) (m (map str ten/Tensor))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (feed-vals (cdr ks) m))))
+
+;; Graph input specs in feed order.
+(def- feed-specs ((ks (list str)) (m (map str ten/Tensor))) -> (list any)
+  (if (null ks) nil
+    (let ((v (get m (car ks))))
+      (cons (list (car ks) (ten/tensor-dtype v) (ten/tensor-shape v)) (feed-specs (cdr ks) m)))))
+
+;; A B-sequence jagged HSTU feed with learned relative bias and regression targets.
+(def- hstu-feed ((b i64)) -> (map str ten/Tensor)
+  (let* ((rev (offsets b 0 nil)) (shape (list (car rev) 32))
+         (m (rec/init-hstu-stack (hstu-cfg) (cons 101 7) "hstu" (map))))
+    (put (put (put (put m "history" (nn/init-normal-tensor (cons 109 4597) shape 0.5))
+                   "target" (nn/init-normal-tensor (cons 127 4597) shape 0.5))
+              "seq.off" (ten/tensor-from-i32-list (list (fx+ b 1)) (reverse rev)))
+         "relative" (nn/init-normal-tensor (cons 113 4597) '(2 31) 0.05))))
+
+;; HSTU forward output.
+(def- hstu-fwd ((m (map str ten/Tensor))) -> ten/Tensor
+  (rec/hstu-jagged-forward (hstu-cfg) m "hstu" (get m "history") (get m "seq.off") (get m "relative") nil))
+
+;; HSTU training step outputs: loss and the gradients reaching every LayerNorm weight and the input.
+(def- hstu-train ((m (map str ten/Tensor))) -> (list ten/Tensor)
+  (let* ((keys '("history" "hstu.0.norm1.w" "hstu.1.norm1.w" "hstu.0.uvqk.w"))
+         (vg (ag/value-and-grad
+               (lambda (p)
+                 (let ((d (ops/t-sub (hstu-fwd (bind-feed keys (feed-vals keys p) m)) (get m "target"))))
+                   (ops/t-mean (ops/t-mul d d) nil nil)))
+               (bind-feed keys (feed-vals keys m) (map))))
+         (g (cdr vg)))
+    (list (car vg) (get g "history") (get g "hstu.0.norm1.w") (get g "hstu.1.norm1.w") (get g "hstu.0.uvqk.w"))))
+
+;; Runs a model function over its named feed through ml-compile-fast.
+(def- model-case! ((sess rt/RtSession) (label str) (m (map str ten/Tensor)) (f any) (tol f64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let ((ks (map-keys m)))
+    (fast-graph! sess label (lambda (xs) (funcall f (bind-feed ks xs (map)))) (feed-specs ks m) (feed-vals ks m) tol)))
+
+;; Joins the last token of every HSTU sequence with a LayerNormed dense branch (flagship-style head).
+(def- flagship ((m (map str ten/Tensor))) -> (list ten/Tensor)
+  (let* ((h (hstu-fwd m))
+         (last (ops/t-embedding h (get m "seq.last")))
+         (dense (ops/t-layer-norm (get m "dense") (get m "dense.w") (get m "dense.b") 1e-5))
+         (joined (ops/t-concat (list last dense) 1)))
+    (list (ops/t-layer-norm joined (get m "head.w") nil 1e-5))))
+
+;; Adds the flagship head inputs to an HSTU feed.
+(def- flagship-feed ((b i64)) -> (map str ten/Tensor)
+  (let* ((m (hstu-feed b)) (offs (ten/tensor-to-list (get m "seq.off"))))
+    (put (put (put (put (put m "seq.last" (ten/tensor-from-i32-list (list b) (last-rows (cdr offs))))
+                        "dense" (nn/init-normal-tensor (cons 131 4597) (list b 48) 1.0))
+                   "dense.w" (nn/init-normal-tensor (cons 137 4597) '(48) 1.0))
+              "dense.b" (nn/init-normal-tensor (cons 139 4597) '(48) 1.0))
+         "head.w" (nn/init-normal-tensor (cons 149 4597) '(80) 1.0))))
+
+;; Maps sequence end offsets to the index of each final token.
+(def- last-rows ((ends (list any))) -> (list i64)
+  (if (null ends) nil (cons (fx- (int (car ends)) 1) (last-rows (cdr ends)))))
+
+;; Gate 3b driver: LayerNorm shapes (including empty rows), HSTU forward/training and the flagship head.
+;; LayerNorm graphs must match within tol: 1e-6 for the CUDA warp kernels; 1e-4 for the CPU daemon's own C
+;; kernels, whose dW/dB sums carry f32-level error (8e-5 relative at [256,512]).
+(def- fast-gate! ((sess rt/RtSession) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (ln-graph-case! sess 37 33 1e-5 tol)
+  (ln-graph-case! sess 256 512 1e-5 tol)
+  (ln-graph-case! sess 0 64 1e-5 tol)
+  (model-case! sess "HSTU forward B=64" (hstu-feed 64) (lambda (m) (list (hstu-fwd m))) 1e-5)
+  (model-case! sess "HSTU training B=32" (hstu-feed 32) hstu-train 1e-5)
+  (model-case! sess "flagship head B=64" (flagship-feed 64) flagship 1e-5))
+
+;; Starts the CUDA daemon with graph capture enabled and runs every live gate.
+(def- live! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((launcher (sh/path-join dir "cuda-daemon"))
+         (_l (check "launcher" (sh/write-atomic launcher
+                                                (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" bin "' \"$@\"\n") 448)))
+         (sess (ok "start cuda" (rt/rt-start launcher "cuda")))
+         (r (xa-try (lambda ()
+                      (check "daemon backend" (equal (rt/rtsession-backend sess) "cuda"))
+                      (let* ((k (load-all! sess))
+                             (inexact (gpu-all! sess k (gpu-probs) 0)))
+                        (print (cat "[PASS] live sweep: " (str inexact) " outputs not bitwise equal to the reference (all within 1e-6)"))
+                        (gpu-cancel! sess k (cancel-cases) t)
+                        (speed! sess k)
+                        (fast-gate! sess 1e-6)))))
+         (stop (rt/rt-stop sess)))
+    (ok "daemon stop" stop)
+    (check (str (at r 1)) (eq (at r 0) 'ok))))
+
+;; Runs the compile-fast graphs on the CPU daemon (the CUDA lowering's control backend).
+(def- cpu! ((bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok "start cpu" (rt/rt-start bin "cpu")))
+         (r (xa-try (lambda ()
+                      (check "cpu daemon backend" (equal (rt/rtsession-backend sess) "cpu"))
+                      (fast-gate! sess 1e-4))))
+         (stop (rt/rt-stop sess)))
+    (ok "cpu daemon stop" stop)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "[PASS] CPU daemon: compile-fast LayerNorm, HSTU and flagship graphs match pure evaluation")
+    t))
+
+;; Resolves a caller-supplied daemon or the source-fingerprinted cached build.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Runs the gates with scratch cleanup even on a failing assertion.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr6-w1"))
+         (r (xa-try (lambda ()
+                      (ptx-gate! dir)
+                      (sim-gate!)
+                      (cpu! (daemon))
+                      (if (equal (sh/getenv-or "ALIEN_ML_CR6_CUDA" "0") "1")
+                        (live! (daemon) dir)
+                        (print "[SKIP] CR6 live CUDA LayerNorm: set ALIEN_ML_CR6_CUDA=1 within an exclusive GPU allocation"))))))
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "M13_CR6_WARP_LAYERNORM_PASSED")
+    0))

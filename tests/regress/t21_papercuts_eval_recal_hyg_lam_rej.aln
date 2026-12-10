@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval parity (T18D-2): a lambda parameter typed with a record alias under a shadowing local pos-p is rejected.
+
+;; Positive integer predicate.
+(def pos-p ((p i64)) -> bool (> p 0))
+
+(type Pos (i64 p (pos-p p)))
+(type E (record (:port Pos)))
+
+;; Outer parameter pos-p shadows the helper called when lambda checks parameter r of record alias E.
+(def f ((pos-p (fn (i64) bool))) -> i64
+  (funcall (lambda ((r E)) (get r ':port)) (map ':port -5)))
+
+;; Entry point invoking f with a shadowing predicate.
+(def main () -> i64 (f (lambda ((z i64)) -> bool t)))

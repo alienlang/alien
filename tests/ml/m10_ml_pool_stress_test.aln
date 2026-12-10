@@ -1,0 +1,221 @@
+;;; tests/ml/m10_ml_pool_stress_test.aln -- M10 RtPool low-latency spin-then-park unit, sanitizer,
+;;; idle-CPU, shutdown, and bit-exactness verification suite.
+;;;
+;;; Verifies:
+;;;   1. C11 pool stress fixture compiled with strict -Wall -Wextra -Werror (gcc -O3 -march=native):
+;;;      edge cases, lazy init, 64-byte RtPoolCore alignment, ALIEN_ML_POOL_SPIN_US parsing (0, 10,
+;;;      220, unset, invalid, clamp), high-frequency bursts, mixed thread-count sweeps, spin-to-park
+;;;      boundary wakeups, slow-worker main-park barrier, shutdown races, GEMM 256^3 bitwise parity,
+;;;      and ~0.0% idle CPU after burst.
+;;;   2. ASan+UBSan (-fsanitize=address,undefined -fno-sanitize-recover=all): 0 errors under both
+;;;      spin=0 and spin=50 modes (verifies calloc(RtState) alignment and zero leaks/UB).
+;;;   3. TSan (-fsanitize=thread, TSAN_OPTIONS=halt_on_error=1): 0 data races across spin=0, spin=10,
+;;;      and spin=100 modes with 8 threads (verifies both spin fast-path and Dekker futex park-path).
+;;;   4. Live alien-ml-rt daemon E2E: GEMM 256^3 and BMM 8x128^3 bitwise parity across 1 thread vs
+;;;      8 threads (both ALIEN_ML_POOL_SPIN_US=0 and default), 0 leaked handles, and clean shutdown.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ml_pool_stress_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+
+;; Raises with label unless cond-val holds.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M10_ML_POOL_STRESS FAILED: " label))))
+
+;; Unwraps an (ok . val) pair or raises with label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "M10_ML_POOL_STRESS FAILED (" label "): " (format-sexp res)))))
+
+;; Raises with label unless expected equals actual structurally.
+(def- assert-eq ((label str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "M10_ML_POOL_STRESS FAILED (" label "): expected "
+                (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Picks the sanitizer compiler (ALIEN_ML_SAN_CC, then clang) whose runtime works with flags, probed in tmpdir, or nil.
+(def- find-san-cc ((flags (list str)) (tmpdir str)) -> (? str) (!fs !fs-ro !exec)
+  (let ((p (rb/san-cc-for flags tmpdir)))
+    (if (fx> (len p) 0) p nil)))
+
+;; Runs argv with env-pairs, asserting exit code 0 and presence of marker on stdout.
+(def- run-checked! ((label str) (argv (list str)) (env-pairs (list (pair str str)))
+                    (marker str)) -> str (!io !exec)
+  (let* ((res (sh/exec-in-dir "." env-pairs argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (assert-true (cat label " exit=0 (got " (str rc) "): " err "\n" out) (fx= rc 0))
+    (assert-true (cat label " marker " marker " missing: " out) (s/contains out marker))
+    (cat out "\n" err)))
+
+;; Compiles the C11 stress fixture into out-bin with cc and flags, asserting zero warnings/errors.
+(def- build-fixture! ((label str) (cc str) (flags (list str)) (out-bin str)) -> str (!io !exec)
+  (let* ((argv (append (cons cc flags)
+                       (list "-Iext/ml" "tests/ml/fixtures/m10_ml_pool_stress.c"
+                             "-o" out-bin "-pthread" "-ldl" "-lm")))
+         (res (sh/exec-cmd argv ""))
+         (rc (at res 0)))
+    (assert-true (cat label " build failed: " (at res 2)) (fx= rc 0))
+    out-bin))
+
+;; Runs the native -O3 -march=native stress fixture across spin modes and thread counts.
+(def- test-native-stress! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (let ((g (sh/which "gcc"))) (if (not (null g)) g (sh/which "cc")))))
+    (if (null cc)
+      (progn (print "  [SKIP] Gate 1 native pool stress: gcc/cc not found") t)
+      (let ((bin (build-fixture! "native -O3 -march=native" cc
+                   (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off"
+                         "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                   (sh/path-join tmpdir "pool_native"))))
+        (run-checked! "native default spin (8 thr)" (list bin "2000")
+          (list (cons "ALIEN_ML_THREADS" "8")) "PASS m10_ml_pool_stress")
+        (run-checked! "native spin=0 (8 thr)" (list bin "400")
+          (list (cons "ALIEN_ML_THREADS" "8") (cons "ALIEN_ML_POOL_SPIN_US" "0"))
+          "PASS m10_ml_pool_stress")
+        (run-checked! "native spin=10 (8 thr)" (list bin "800")
+          (list (cons "ALIEN_ML_THREADS" "8") (cons "ALIEN_ML_POOL_SPIN_US" "10"))
+          "PASS m10_ml_pool_stress")
+        (run-checked! "native 1 thread" (list bin "200" "--no-idle")
+          (list (cons "ALIEN_ML_THREADS" "1")) "PASS m10_ml_pool_stress")
+        (print "  [OK] Gate 1: native -O3 -march=native pool stress (default, spin=0, spin=10, 1t, idle CPU ~0%)")
+        t))))
+
+;; Runs the C11 pool stress fixture under ASan+UBSan (-fno-sanitize-recover=all).
+(def- test-asan-ubsan! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (find-san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") tmpdir)))
+    (if (null cc)
+      (progn (print "  [SKIP] Gate 2 ASan+UBSan pool stress: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
+      (let ((bin (build-fixture! "ASan+UBSan" cc
+                   (list "-std=c11" "-O1" "-g" "-march=native"
+                         "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                         "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                   (sh/path-join tmpdir "pool_asan"))))
+        (run-checked! "ASan+UBSan spin=50" (list bin "300" "--no-idle")
+          (list (cons "ALIEN_ML_THREADS" "8")
+                (cons "ALIEN_ML_POOL_SPIN_US" "50")
+                (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1")
+                (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+          "PASS m10_ml_pool_stress")
+        (run-checked! "ASan+UBSan spin=0" (list bin "200" "--no-idle")
+          (list (cons "ALIEN_ML_THREADS" "8")
+                (cons "ALIEN_ML_POOL_SPIN_US" "0")
+                (cons "ASAN_OPTIONS" "detect_leaks=0:halt_on_error=1")
+                (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1"))
+          "PASS m10_ml_pool_stress")
+        (print "  [OK] Gate 2: ASan+UBSan (0 errors across spin=50 and spin=0, 64B alignment clean)")
+        t))))
+
+;; Runs the C11 pool stress fixture under TSan (halt_on_error=1) across spin and park paths.
+(def- test-tsan! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (find-san-cc (list "-fsanitize=thread") tmpdir)))
+    (if (null cc)
+      (progn (print "  [SKIP] Gate 3 TSan pool stress: sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)") t)
+      (let* ((bin (build-fixture! "TSan" cc
+                    (list "-std=c11" "-O1" "-g" "-fsanitize=thread"
+                          "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")
+                    (sh/path-join tmpdir "pool_tsan")))
+             (out0 (run-checked! "TSan spin=0 (8 thr)" (list bin "150" "--no-idle")
+                     (list (cons "ALIEN_ML_THREADS" "8")
+                           (cons "ALIEN_ML_POOL_SPIN_US" "0")
+                           (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                     "PASS m10_ml_pool_stress"))
+             (out1 (run-checked! "TSan spin=10 (8 thr)" (list bin "250" "--no-idle")
+                     (list (cons "ALIEN_ML_THREADS" "8")
+                           (cons "ALIEN_ML_POOL_SPIN_US" "10")
+                           (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                     "PASS m10_ml_pool_stress"))
+             (out2 (run-checked! "TSan spin=100 (8 thr)" (list bin "250" "--no-idle")
+                     (list (cons "ALIEN_ML_THREADS" "8")
+                           (cons "ALIEN_ML_POOL_SPIN_US" "100")
+                           (cons "TSAN_OPTIONS" "halt_on_error=1"))
+                     "PASS m10_ml_pool_stress")))
+        (assert-true "TSan spin=0 clean" (not (s/contains out0 "ThreadSanitizer")))
+        (assert-true "TSan spin=10 clean" (not (s/contains out1 "ThreadSanitizer")))
+        (assert-true "TSan spin=100 clean" (not (s/contains out2 "ThreadSanitizer")))
+        (print "  [OK] Gate 3: TSan (8 threads, 0 races across spin=0, spin=10, and spin=100)")
+        t))))
+
+;; Builds a deterministic f32-vec of length n using a linear congruential pattern.
+(def- det-f32-list ((n i64) (i i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((m (fxmod (fx+ (fx* i 7) seed) 19))
+           (v (f64* 0.05 (f64 (fx- m 9)))))
+      (det-f32-list n (fx+ i 1) seed (cons v acc)))))
+
+;; Writes an executable shell wrapper launching rt-bin with ALIEN_ML_THREADS and optional spin_us.
+(def- make-daemon-wrapper! ((path str) (rt-bin str) (threads i64) (spin-us (? str))) -> str (!fs !exec)
+  (let* ((spin-line (if (null spin-us) "" (cat "export ALIEN_ML_POOL_SPIN_US=" spin-us "\n")))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\n" spin-line
+                    "exec \"" rt-bin "\" \"$@\"\n"))
+         (_wr (write-file path body))
+         (ch (sh/exec-cmd (list "chmod" "700" path) "")))
+    (assert-true (cat "chmod wrapper " path) (fx= (at ch 0) 0))
+    path))
+
+;; Runs GEMM 256^3 and BMM 8x128^3 on a daemon wrapper, returning (gemm-bytes . bmm-bytes).
+(def- run-daemon-parity! ((wrapper str) (va f32-vec) (vb f32-vec)
+                          (vba f32-vec) (vbb f32-vec)) -> (pair str str) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok (cat "start " wrapper) (rt/rt-start wrapper "cpu")))
+         (ha (assert-ok "upload a" (rt/rt-upload-f32 sess va)))
+         (hb (assert-ok "upload b" (rt/rt-upload-f32 sess vb)))
+         (hc (assert-ok "gemm 256^3" (rt/rt-gemm sess ha hb 256 256 256 nil nil)))
+         (gc (assert-ok "download gemm" (rt/rt-download-bytes sess hc)))
+         (hba (assert-ok "upload ba" (rt/rt-upload-f32 sess vba)))
+         (hbb (assert-ok "upload bb" (rt/rt-upload-f32 sess vbb)))
+         (hbc (assert-ok "bmm 8x128^3" (rt/rt-bmm sess hba hbb 8 128 128 128 nil nil)))
+         (bc (assert-ok "download bmm" (rt/rt-download-bytes sess hbc)))
+         (_f1 (assert-ok "free a" (rt/rt-free sess ha)))
+         (_f2 (assert-ok "free b" (rt/rt-free sess hb)))
+         (_f3 (assert-ok "free c" (rt/rt-free sess hc)))
+         (_f4 (assert-ok "free ba" (rt/rt-free sess hba)))
+         (_f5 (assert-ok "free bb" (rt/rt-free sess hbb)))
+         (_f6 (assert-ok "free bc" (rt/rt-free sess hbc)))
+         (info (assert-ok "rt-info" (rt/rt-info sess)))
+         (_ah (assert-eq "active_handles == 0" "0" (map-get-or info "active_handles" "-1")))
+         (_st (assert-eq "clean daemon shutdown" 0 (assert-ok "rt-stop" (rt/rt-stop sess)))))
+    (cons gc bc)))
+
+;; Verifies live alien-ml-rt daemon GEMM 256^3 and BMM 8x128^3 bitwise parity across 1t vs 8t and spin=0.
+(def- test-daemon-e2e! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (va (f32-vec-from-list (det-f32-list 65536 0 3 nil)))
+         (vb (f32-vec-from-list (det-f32-list 65536 0 11 nil)))
+         (vba (f32-vec-from-list (det-f32-list 131072 0 5 nil)))
+         (vbb (f32-vec-from-list (det-f32-list 131072 0 13 nil)))
+         (w1 (make-daemon-wrapper! (sh/path-join tmpdir "w1.sh") rt-bin 1 nil))
+         (w8 (make-daemon-wrapper! (sh/path-join tmpdir "w8.sh") rt-bin 8 nil))
+         (w8s0 (make-daemon-wrapper! (sh/path-join tmpdir "w8s0.sh") rt-bin 8 "0"))
+         (r1 (run-daemon-parity! w1 va vb vba vbb))
+         (r8 (run-daemon-parity! w8 va vb vba vbb))
+         (r8s0 (run-daemon-parity! w8s0 va vb vba vbb)))
+    (assert-eq "GEMM 256^3 8t == 1t (bitwise)" (car r1) (car r8))
+    (assert-eq "BMM 8x128^3 8t == 1t (bitwise)" (cdr r1) (cdr r8))
+    (assert-eq "GEMM 256^3 8t spin=0 == 1t (bitwise)" (car r1) (car r8s0))
+    (assert-eq "BMM 8x128^3 8t spin=0 == 1t (bitwise)" (cdr r1) (cdr r8s0))
+    (print "  [OK] Gate 4: live daemon E2E GEMM 256^3 + BMM 8x128^3 bitwise parity (1t == 8t == 8t/spin=0), 0 leaks")
+    t))
+
+;; Entrypoint executing all RtPool unit, sanitizer, TSan, idle-CPU, and live daemon E2E gates.
+(def main () -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-ml-pool-stress"))
+         (res (xa-try
+                (lambda ()
+                  (test-native-stress! tmpdir)
+                  (test-asan-ubsan! tmpdir)
+                  (test-tsan! tmpdir)
+                  (test-daemon-e2e! tmpdir)
+                  t))))
+    (sh/rm-rf tmpdir)
+    (if (eq (at res 0) 'ok)
+      (progn
+        (print "M10_ML_POOL_STRESS_ALL_PASSED")
+        "M10_ML_POOL_STRESS_ALL_PASSED")
+      (error (str (at res 1))))))

@@ -1,0 +1,105 @@
+#!/usr/bin/env alien-run
+;;; Live host FeatureSpec and resident GEMM_EPI latency (setup outside the timer).
+;;; Build with --lib-dir lib --out-elf FILE, then FILE --call xa-cli-main.
+;;; PERF_C2_RT selects the runtime, PERF_C2_KIND selects featprep, gemm or mlp.
+;;; PERF_C2_M/N/K select shape; for the 4-layer MLP set N to 256, 512 or 1024 (M=1, K=N).
+;;; PERF_C2_ITERS selects timed repetitions; PERF_C2_REGIME is hot (default) or parked (5 ms gap).
+;;; Use the default pool spin time when comparing the two regimes.
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Makes benchmark errors loud instead of recording failed calls as fast results.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+
+;; Frees outputs outside the measured interval so no request carries old buffers.
+(def- free! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (ok (rt/rt-free sess (car hs))) (free! sess (cdr hs)))))
+
+;; Measures one live host-to-daemon FeatureSpec request per iteration.
+(def- prep-loop! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (m i64)
+                  (left i64) (ns i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (if (fx= left 0) ns
+    (let* ((start (sys-time-ns))
+           (out (ok (prep/featprep-run! sess spec cols m)))
+           (elapsed (fx- (sys-time-ns) start)))
+      (free! sess (prep/featurebatch-handles out))
+      (prep-loop! sess spec cols m (fx- left 1) (fx+ ns elapsed)))))
+
+;; Measures an ESR-like mix of four dense columns and two hash algorithms.
+(def- bench-prep! ((sess rt/RtSession) (m i64) (iters i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((cfg (f64-vec-from-list '(0.0 -3.0 4.0 1.0 1.0 0.5 1.25 1.0e-6)))
+         (spec (fp/make-featurespec (list (fp/make-densefeature "w" cfg) (fp/make-densefeature "x" cfg)
+                                         (fp/make-densefeature "y" cfg) (fp/make-densefeature "z" cfg))
+                 (list (fp/make-sparsefeature 'ids '("a") 'murmur32 '(17 . 0) 4096 0 0 nil nil)
+                       (fp/make-sparsefeature 'ids '("b") 'xxh64 '(37 . 0) 2048 0 0 nil nil))))
+         (cols (map "w" (f32-vec-make m 0.25) "x" (f32-vec-make m 9.0)
+                    "y" (f32-vec-make m -1.0) "z" (f32-vec-make m 1.5)
+                    "a" (i64-vec-make m -123) "b" (i64-vec-make m 456))))
+    (prep-loop! sess spec cols m 50 0)
+    (prep-loop! sess spec cols m iters 0)))
+
+;; Lets the daemon pool park without a subprocess or a wait in the timed interval.
+(def- wait-until ((deadline i64)) -> bool !io
+  (if (fx>= (sys-time-ns) deadline) t (wait-until deadline)))
+
+;; Times plan replay, donating only the previous output and excluding the idle gap.
+(def- gemm-loop! ((sess rt/RtSession) (plan i64) (ins (list i64)) (last (list i64))
+                  (left i64) (parked bool) (samples (list i64))) -> (list i64) (!io !net !try)
+  (if (fx= left 0) (progn (free! sess last) samples)
+    (let* ((_gap (if parked (wait-until (fx+ (sys-time-ns) 5000000)) nil))
+           (start (sys-time-ns))
+           (out (ok (rt/rt-plan-run sess plan ins last)))
+           (elapsed (fx- (sys-time-ns) start)))
+      (gemm-loop! sess plan ins out (fx- left 1) parked (cons elapsed samples)))))
+
+;; Chains each layer's output into the next, reusing the resident weights and bias.
+(def- gemm-lines ((layer i64) (layers i64) (suffix str)) -> (list str)
+  (if (fx= layer layers) nil
+    (let ((input (if (fx= layer 0) "p:0" (cat "r:" (str (fx- layer 1))))))
+      (cons (cat "GEMM_EPI relu " input suffix) (gemm-lines (fx+ layer 1) layers suffix)))))
+
+;; Measures median latency to separate dispatch costs from scheduling outliers.
+(def- bench-gemm! ((sess rt/RtSession) (m i64) (n i64) (k i64) (layers i64)
+                  (iters i64) (parked bool)) -> i64 (!io !fs !net !try)
+  (let* ((hs (list (ok (rt/rt-fill sess 'f32 (fx* m k) 0.25))
+                   (ok (rt/rt-fill sess 'f32 (fx* k n) 0.125))
+                   (ok (rt/rt-fill sess 'f32 n 0.5))))
+         (suffix (cat " p:1 p:2 none " (str m) " " (str n) " " (str k) " 0 0"))
+         (pid (ok (rt/rt-plan-create sess 3 (list (fx- layers 1)) (gemm-lines 0 layers suffix))))
+         (_warm (gemm-loop! sess pid hs nil 50 nil nil))
+         (samples (gemm-loop! sess pid hs nil iters parked nil)))
+    (ok (rt/rt-plan-free sess pid))
+    (free! sess hs)
+    (nth (fx/ iters 2) (s/sort-i64s samples))))
+
+;; Reads a positive size once, outside timed loops.
+(def- positive-env ((name str) (fallback str)) -> i64 (!io !exec)
+  (let ((v (s/parse-int-strict (sh/getenv-or name fallback))))
+    (if (and (numberp v) (fx> v 0)) v (error (cat "invalid " name)))))
+
+;; Starts a fresh CPU daemon per sample and prints synchronous request latency.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((kind (sh/getenv-or "PERF_C2_KIND" "featprep"))
+         (prep (equal kind "featprep")) (mlp (equal kind "mlp"))
+         (regime (sh/getenv-or "PERF_C2_REGIME" "hot"))
+         (parked (equal regime "parked"))
+         (m (positive-env "PERF_C2_M" "1")) (n (positive-env "PERF_C2_N" (if mlp "256" "128")))
+         (k (positive-env "PERF_C2_K" (if mlp (str n) "128")))
+         (iters (positive-env "PERF_C2_ITERS" "1000")))
+    (if (not (or prep mlp (equal kind "gemm"))) (error "expected featprep, gemm or mlp"))
+    (if (not (or (equal regime "hot") (and parked (not prep)))) (error "invalid PERF_C2_REGIME"))
+    (if (and mlp (not (and (fx= m 1) (fx= n k)))) (error "mlp requires M=1 and N=K"))
+    (let* ((sess (ok (rt/rt-start (sh/getenv-or "PERF_C2_RT" "build/alien-ml-rt") "cpu")))
+           (us (if prep (f64/ (f64 (bench-prep! sess m iters)) (f64 (fx* iters 1000)))
+                 (f64/ (f64 (bench-gemm! sess m n k (if mlp 4 1) iters parked)) 1000.0)))
+           (info (ok (rt/rt-info sess))))
+      (if (not (equal (get info "active_handles") "0")) (error "benchmark leaked handles"))
+      (ok (rt/rt-stop sess))
+      (print (cat kind " m=" (str m) " n=" (str n) " k=" (str k) " pool=" (get info "pool_threads")
+                  " regime=" regime " stat=" (if prep "mean" "median") " us=" (str us)))
+      0)))

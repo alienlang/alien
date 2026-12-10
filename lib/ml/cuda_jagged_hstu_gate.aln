@@ -1,0 +1,440 @@
+;;; lib/ml/cuda_jagged_hstu_gate.aln -- Pure-Alien fused strided-U warp-per-row LayerNorm * SiLU(U) gate PTX kernel.
+;;;
+;;; 100% pure (--caps none, 0 !dyn, 0 bra.uni). Computes:
+;;;   gated[r, c] = LayerNorm(attn[r, :], gamma, beta, eps)[c] * SiLU(u[r * u_stride + u_col_off + c])
+;;; in ONE single-pass 128-bit vectorized warp-per-row PTX kernel (8 warps / 256 threads = 8 rows / CTA):
+;;;   * Reads U directly from strided QKVU [total_l, 4 * D_model] (u_stride = 4*D, u_col_off = 3*D),
+;;;     eliminating the 4-way split launch and U scratch buffer.
+;;;   * Supports bf16, f16, and f32 inputs/outputs with f32 gamma/beta (optional via has_gamma/has_beta flags).
+;;;   * Register-cached 128-bit fast path for cols in {128, 256, 384, 512} (16-byte aligned pointers/strides)
+;;;     plus in-kernel element-aligned scalar fallback for arbitrary odd cols or misaligned DLPack slices.
+;;;   * Uses ex2.approx.ftz.f32 for SiLU exp(-u), with rsqrt.approx + Newton-Raphson (full 23-bit IEEE) + rcp.rn for f32 (and rsqrt.approx/rcp.approx for 16-bit).
+;;;   * Full fail-closed trap guards (719 / ERR_SESSION_POISONED) on launch dims, 64-bit buffer bounds, and alignment.
+
+(module ml.cuda_jagged_hstu_gate
+  (import str :as s)
+  (export ptx-lp ptx-lr ptx-lr2 ptx-lr4 ptx-lfor ptx-header ptx-widen2
+          hstu-gate-dt-ok-p hstu-gate-fast-cols-p hstu-gate-kernel-name
+          hstu-gate-grid hstu-gate-ptx-module hstu-gate-args)
+
+  ;; True when dt is a supported floating-point dtype (bf16, f16, or f32).
+  (def hstu-gate-dt-ok-p ((dt any)) -> bool
+    (and (symbolp dt) (or (eq dt 'bf16) (eq dt 'f16) (eq dt 'f32))))
+
+  ;; True when cols has a specialized register-cached 128-bit warp-per-row fast path (128, 256, 384, 512).
+  (def hstu-gate-fast-cols-p ((dt sym) (cols i64)) -> bool
+    (and (hstu-gate-dt-ok-p dt) (fx>= cols 128) (fx<= cols 512) (fx= (fxmod cols 128) 0)))
+
+  ;; Canonical PTX entry name for (dt, cols); cols=0 selects the general scalar-only entry.
+  (def hstu-gate-kernel-name ((dt sym) (cols i64)) -> str
+    (let ((c (if (hstu-gate-fast-cols-p dt cols) cols 0)))
+      (cat "alien_jagged_hstu_gate_ln_" (str dt) "_c" (str c))))
+
+  ;; Launch grid (8 rows per 256-thread CTA, capped at 65535 for grid-stride loop).
+  (def hstu-gate-grid ((rows i64)) -> (list i64)
+    (let ((g (fx/ (fx+ rows 7) 8)))
+      (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1)))
+
+  ;; Formats one indented PTX instruction line with trailing semicolon.
+  (def ptx-lp ((ins str)) -> str (cat "  " ins ";"))
+
+  ;; Formats a numbered PTX register name such as %w0 or %x12.
+  (def ptx-lr ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  ;; Brace list of 4 consecutive registers.
+  (def ptx-lr4 ((pfx str) (b i64)) -> str
+    (cat "{" (ptx-lr pfx b) ", " (ptx-lr pfx (fx+ b 1)) ", " (ptx-lr pfx (fx+ b 2)) ", " (ptx-lr pfx (fx+ b 3)) "}"))
+
+  ;; Brace list of 2 consecutive registers.
+  (def ptx-lr2 ((pfx str) (b i64)) -> str
+    (cat "{" (ptx-lr pfx b) ", " (ptx-lr pfx (fx+ b 1)) "}"))
+
+  ;; Concatenates (fn 0) .. (fn n-1) in order.
+  (def ptx-lfor ((n i64) (fn (fn (i64) (list str)))) -> (list str)
+    (lfor-go 0 n fn nil))
+
+  ;; Tail helper for ptx-lfor.
+  (def- lfor-go ((i i64) (n i64) (fn (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i n) (apply append (reverse acc)) (lfor-go (fx+ i 1) n fn (cons (funcall fn i) acc))))
+
+  ;; PTX header lines selecting sm_90 natively for sm_90/sm_100 targets and sm_80 otherwise.
+  (def ptx-header ((arch sym)) -> (list str)
+    (if (or (eq arch 'sm_90) (eq arch 'sm_100))
+      (list ".version 8.4" ".target sm_90" ".address_size 64" "")
+      (list ".version 8.0" ".target sm_80" ".address_size 64" "")))
+
+  ;; Widens packed 2x16-bit word reg w into f32 registers f0 (lo) and f1 (hi); clobbers t0/t1 (bf16) or h0/h1 (f16).
+  (def ptx-widen2 ((dt sym) (w str) (f0 str) (f1 str) (t0 str) (t1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ptx-lp (cat "shl.b32 " t0 ", " w ", 16")) (ptx-lp (cat "mov.b32 " f0 ", " t0))
+            (ptx-lp (cat "and.b32 " t1 ", " w ", 0xffff0000")) (ptx-lp (cat "mov.b32 " f1 ", " t1)))
+      (list (ptx-lp (cat "mov.b32 {%h0, %h1}, " w))
+            (ptx-lp (cat "cvt.f32.f16 " f0 ", %h0")) (ptx-lp (cat "cvt.f32.f16 " f1 ", %h1")))))
+
+  ;; Local shorthands for PTX emission helpers inside this module.
+  (def- lp ((ins str)) -> str (ptx-lp ins))
+  (def- lr ((pfx str) (i i64)) -> str (ptx-lr pfx i))
+  (def- lr4 ((pfx str) (b i64)) -> str (ptx-lr4 pfx b))
+  (def- lr2 ((pfx str) (b i64)) -> str (ptx-lr2 pfx b))
+  (def- lfor ((n i64) (fn (fn (i64) (list str)))) -> (list str) (ptx-lfor n fn))
+
+  ;; Emits entry signature, register declarations, and parameter loads.
+  (def- gate-head ((name str)) -> (list str)
+    (list
+      (cat ".visible .entry " name "(")
+      "  .param .u64 p_x, .param .u64 p_x_len,"
+      "  .param .u64 p_u, .param .u64 p_u_len,"
+      "  .param .u64 p_g, .param .u64 p_g_len,"
+      "  .param .u64 p_b, .param .u64 p_b_len,"
+      "  .param .u64 p_y, .param .u64 p_y_len,"
+      "  .param .u32 p_rows, .param .u32 p_cols,"
+      "  .param .u32 p_u_stride, .param .u32 p_u_off,"
+      "  .param .u32 p_has_g, .param .u32 p_has_b,"
+      "  .param .f32 p_eps"
+      ") .maxntid 256, 1, 1 {"
+      "  .reg .pred %p<32>;"
+      "  .reg .b16 %h<8>;"
+      "  .reg .b32 %r<40>, %w<48>;"
+      "  .reg .f32 %f<40>, %x<16>, %u<16>, %g<16>, %b<16>;"
+      "  .reg .b64 %rd<48>;"
+      (lp "ld.param.u64 %rd1, [p_x]") (lp "ld.param.u64 %rd20, [p_x_len]")
+      (lp "ld.param.u64 %rd2, [p_u]") (lp "ld.param.u64 %rd21, [p_u_len]")
+      (lp "ld.param.u64 %rd3, [p_g]") (lp "ld.param.u64 %rd22, [p_g_len]")
+      (lp "ld.param.u64 %rd4, [p_b]") (lp "ld.param.u64 %rd23, [p_b_len]")
+      (lp "ld.param.u64 %rd5, [p_y]") (lp "ld.param.u64 %rd24, [p_y_len]")
+      (lp "ld.param.u32 %r20, [p_rows]") (lp "ld.param.u32 %r21, [p_cols]")
+      (lp "ld.param.u32 %r22, [p_u_stride]") (lp "ld.param.u32 %r23, [p_u_off]")
+      (lp "ld.param.u32 %r24, [p_has_g]") (lp "ld.param.u32 %r25, [p_has_b]")
+      (lp "ld.param.f32 %f30, [p_eps]")))
+
+  ;; Emits fail-closed launch, 64-bit buffer-bound, and alignment guards; sets %p29=1 when scalar fallback is required.
+  (def- gate-guards ((dt sym) (fast-cols i64)) -> (list str)
+    (let* ((f32-p (eq dt 'f32))
+           (elem-mask (if f32-p "3" "1"))
+           (sh (if f32-p "2" "1")))
+      (append
+        (list
+          ;; Check block/grid geometry: blockDim=(256,1,1), gridDim.y==1, gridDim.z==1, gridDim.x in [1, 2^28-1].
+          (lp "mov.u32 %r0, %ntid.x") (lp "setp.ne.u32 %p0, %r0, 256")
+          (lp "mov.u32 %r1, %ntid.y") (lp "setp.ne.u32 %p1, %r1, 1") (lp "or.pred %p0, %p0, %p1")
+          (lp "mov.u32 %r1, %ntid.z") (lp "setp.ne.u32 %p1, %r1, 1") (lp "or.pred %p0, %p0, %p1")
+          (lp "mov.u32 %r1, %nctaid.y") (lp "setp.ne.u32 %p1, %r1, 1") (lp "or.pred %p0, %p0, %p1")
+          (lp "mov.u32 %r1, %nctaid.z") (lp "setp.ne.u32 %p1, %r1, 1") (lp "or.pred %p0, %p0, %p1")
+          (lp "mov.u32 %r1, %nctaid.x") (lp "setp.eq.u32 %p1, %r1, 0") (lp "or.pred %p0, %p0, %p1")
+          (lp "mul.wide.u32 %rd30, %r1, 8") (lp "setp.gt.u64 %p1, %rd30, 2147483647") (lp "or.pred %p0, %p0, %p1")
+          ;; Check cols >= 1, u_off + cols <= u_stride, 64-bit element bounds <= 2^31-1.
+          (lp "setp.eq.u32 %p1, %r21, 0") (lp "or.pred %p0, %p0, %p1")
+          (lp "cvt.u64.u32 %rd30, %r23") (lp "cvt.u64.u32 %rd31, %r21")
+          (lp "add.u64 %rd30, %rd30, %rd31") (lp "cvt.u64.u32 %rd32, %r22")
+          (lp "setp.gt.u64 %p1, %rd30, %rd32") (lp "or.pred %p0, %p0, %p1")
+          (lp "mul.wide.u32 %rd33, %r20, %r21") (lp "setp.gt.u64 %p1, %rd33, 2147483647") (lp "or.pred %p0, %p0, %p1")
+          (lp "mul.wide.u32 %rd34, %r20, %r22") (lp "setp.gt.u64 %p1, %rd34, 2147483647") (lp "or.pred %p0, %p0, %p1")
+          ;; Buffer lengths: x_len >= rows*cols, y_len >= rows*cols, u_len >= rows*u_stride, g/b >= cols if enabled.
+          (lp "setp.lt.u64 %p1, %rd20, %rd33") (lp "or.pred %p0, %p0, %p1")
+          (lp "setp.lt.u64 %p1, %rd24, %rd33") (lp "or.pred %p0, %p0, %p1")
+          (lp "setp.lt.u64 %p1, %rd21, %rd34") (lp "or.pred %p0, %p0, %p1")
+          (lp "setp.ne.u32 %p2, %r24, 0") (lp "setp.lt.u64 %p1, %rd22, %rd31")
+          (lp "and.pred %p1, %p1, %p2") (lp "or.pred %p0, %p0, %p1")
+          (lp "setp.ne.u32 %p3, %r25, 0") (lp "setp.lt.u64 %p1, %rd23, %rd31")
+          (lp "and.pred %p1, %p1, %p3") (lp "or.pred %p0, %p0, %p1")
+          ;; Element alignment traps (x, u, y to elem size; g, b to 4B when enabled).
+          (lp "or.b64 %rd35, %rd1, %rd2") (lp "or.b64 %rd35, %rd35, %rd5")
+          (lp (cat "and.b64 %rd36, %rd35, " elem-mask))
+          (lp "setp.ne.u64 %p1, %rd36, 0") (lp "or.pred %p0, %p0, %p1")
+          (lp "and.b64 %rd36, %rd3, 3") (lp "setp.ne.u64 %p1, %rd36, 0")
+          (lp "and.pred %p1, %p1, %p2") (lp "or.pred %p0, %p0, %p1")
+          (lp "and.b64 %rd36, %rd4, 3") (lp "setp.ne.u64 %p1, %rd36, 0")
+          (lp "and.pred %p1, %p1, %p3") (lp "or.pred %p0, %p0, %p1")
+          (lp "@%p0 trap"))
+        ;; Fast-path 16-byte alignment check -> %p29 = 1 means take scalar fallback.
+        (if (fx<= fast-cols 0)
+          (list (lp "setp.eq.u32 %p29, %r21, %r21"))
+          (list
+            (lp (cat "setp.ne.u32 %p29, %r21, " (str fast-cols)))
+            (lp "and.b64 %rd36, %rd35, 15") (lp "setp.ne.u64 %p1, %rd36, 0") (lp "or.pred %p29, %p29, %p1")
+            (lp "and.b64 %rd36, %rd3, 15") (lp "setp.ne.u64 %p1, %rd36, 0")
+            (lp "and.pred %p1, %p1, %p2") (lp "or.pred %p29, %p29, %p1")
+            (lp "and.b64 %rd36, %rd4, 15") (lp "setp.ne.u64 %p1, %rd36, 0")
+            (lp "and.pred %p1, %p1, %p3") (lp "or.pred %p29, %p29, %p1")
+            (lp (cat "shl.b32 %r30, %r22, " sh)) (lp (cat "shl.b32 %r31, %r23, " sh))
+            (lp "or.b32 %r30, %r30, %r31") (lp "and.b32 %r30, %r30, 15")
+            (lp "setp.ne.u32 %p1, %r30, 0") (lp "or.pred %p29, %p29, %p1"))))))
+
+  ;; 5-step warp butterfly reduction of f32 register v across 32 lanes.
+  (def- warp-sum32 ((v str)) -> (list str)
+    (list (lp (cat "shfl.sync.bfly.b32 %f35, " v ", 16, 31, 0xffffffff")) (lp (cat "add.f32 " v ", " v ", %f35"))
+          (lp (cat "shfl.sync.bfly.b32 %f35, " v ", 8, 31, 0xffffffff"))  (lp (cat "add.f32 " v ", " v ", %f35"))
+          (lp (cat "shfl.sync.bfly.b32 %f35, " v ", 4, 31, 0xffffffff"))  (lp (cat "add.f32 " v ", " v ", %f35"))
+          (lp (cat "shfl.sync.bfly.b32 %f35, " v ", 2, 31, 0xffffffff"))  (lp (cat "add.f32 " v ", " v ", %f35"))
+          (lp (cat "shfl.sync.bfly.b32 %f35, " v ", 1, 31, 0xffffffff"))  (lp (cat "add.f32 " v ", " v ", %f35"))))
+
+  ;; Widens packed 2x16-bit word reg w into f32 registers f0 (lo) and f1 (hi).
+  (def- widen2 ((dt sym) (w str) (f0 str) (f1 str)) -> (list str)
+    (ptx-widen2 dt w f0 f1 "%r35" "%r36"))
+
+  ;; Widens one 16-bit reg h into f32 reg f (%h7 == 0).
+  (def- widen1 ((dt sym) (h str) (f str)) -> str
+    (if (eq dt 'bf16) (lp (cat "mov.b32 " f ", {%h7, " h "}")) (lp (cat "cvt.f32.f16 " f ", " h))))
+
+  ;; Emits rstd = 1 / sqrt(var + eps) into dst (rsqrt.approx + 1 NR refinement for full 23-bit f32 precision, rsqrt.approx for 16-bit).
+  (def- rstd-f32 ((dt sym) (dst str) (v str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (lp (cat "rsqrt.approx.f32 " dst ", " v))
+            (lp (cat "mul.f32 %f35, " v ", " dst))
+            (lp "mul.f32 %f35, %f35, 0fBF000000")
+            (lp (cat "fma.rn.f32 %f35, %f35, " dst ", 0f3FC00000"))
+            (lp (cat "mul.f32 " dst ", " dst ", %f35")))
+      (list (lp (cat "rsqrt.approx.f32 " dst ", " v)))))
+
+  ;; Emits SiLU(u) in dst (clobbers %f35): dst = u / (1 + exp(-u)).
+  (def- silu-f32 ((dt sym) (dst str) (u str)) -> (list str)
+    (list (lp (cat "neg.f32 %f35, " u))
+          (lp "mul.f32 %f35, %f35, 0f3FB8AA3B")
+          (lp "ex2.approx.ftz.f32 %f35, %f35")
+          (lp "add.f32 %f35, %f35, 0f3F800000")
+          (lp (if (eq dt 'f32) "rcp.rn.f32 %f35, %f35" "rcp.approx.ftz.f32 %f35, %f35"))
+          (lp (cat "mul.f32 " dst ", " u ", %f35"))))
+
+  ;; Hoists gamma (%g0..e-1) and beta (%b0..e-1) matching the exact column layout of x/u for dt.
+  (def- fast-hoist-gb ((dt sym) (e i64)) -> (list str)
+    (let* ((f32-p (eq dt 'f32))
+           (init (lfor e (lambda ((i i64)) -> (list str)
+                           (list (lp (cat "mov.f32 " (lr "g" i) ", 0f3F800000"))
+                                 (lp (cat "mov.f32 " (lr "b" i) ", 0f00000000")))))))
+      (if f32-p
+        (append init
+          (lfor (fx/ e 4) (lambda ((k i64)) -> (list str)
+                            (list (lp "mul.wide.u32 %rd30, %r1, 16")
+                                  (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 512))))
+                                  (lp "add.u64 %rd31, %rd3, %rd30")
+                                  (lp (cat "@%p2 ld.global.nc.v4.f32 " (lr4 "g" (fx* k 4)) ", [%rd31]"))
+                                  (lp "add.u64 %rd31, %rd4, %rd30")
+                                  (lp (cat "@%p3 ld.global.nc.v4.f32 " (lr4 "b" (fx* k 4)) ", [%rd31]"))))))
+        (let ((nv8 (fx/ e 8)) (rem4 (fx/ (fxmod e 8) 4)))
+          (append init
+            (lfor nv8 (lambda ((k i64)) -> (list str)
+                        (list (lp "mul.wide.u32 %rd30, %r1, 32")
+                              (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 1024))))
+                              (lp "add.u64 %rd31, %rd3, %rd30")
+                              (lp (cat "@%p2 ld.global.nc.v4.f32 " (lr4 "g" (fx* k 8)) ", [%rd31]"))
+                              (lp "add.u64 %rd31, %rd31, 16")
+                              (lp (cat "@%p2 ld.global.nc.v4.f32 " (lr4 "g" (fx+ (fx* k 8) 4)) ", [%rd31]"))
+                              (lp "add.u64 %rd31, %rd4, %rd30")
+                              (lp (cat "@%p3 ld.global.nc.v4.f32 " (lr4 "b" (fx* k 8)) ", [%rd31]"))
+                              (lp "add.u64 %rd31, %rd31, 16")
+                              (lp (cat "@%p3 ld.global.nc.v4.f32 " (lr4 "b" (fx+ (fx* k 8) 4)) ", [%rd31]")))))
+            (if (fx= rem4 1)
+              (list (lp "mul.wide.u32 %rd30, %r1, 16")
+                    (lp (cat "add.u64 %rd30, %rd30, " (str (fx* nv8 1024))))
+                    (lp "add.u64 %rd31, %rd3, %rd30")
+                    (lp (cat "@%p2 ld.global.nc.v4.f32 " (lr4 "g" (fx* nv8 8)) ", [%rd31]"))
+                    (lp "add.u64 %rd31, %rd4, %rd30")
+                    (lp (cat "@%p3 ld.global.nc.v4.f32 " (lr4 "b" (fx* nv8 8)) ", [%rd31]")))
+              nil))))))
+
+  ;; Fast-path 16-bit (bf16/f16) vector loads for e = cols / 32 elements per lane (m = e / 4 chunks of 4 halves).
+  (def- fast-load-16 ((ptr str) (wb i64) (e i64)) -> (list str)
+    (let* ((nw (fx/ e 2)) (nv4 (fx/ nw 4)) (nv2 (fx/ (fxmod nw 4) 2)))
+      (append
+        (lfor nw (lambda ((q i64)) -> (list str) (list (lp (cat "mov.b32 " (lr "w" (fx+ wb q)) ", 0")))))
+        (lfor nv4 (lambda ((k i64)) -> (list str)
+                    (list (lp "mul.wide.u32 %rd30, %r1, 16")
+                          (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 512))))
+                          (lp (cat "add.u64 %rd30, " ptr ", %rd30"))
+                          (lp (cat "@%p1 ld.global.nc.L1::no_allocate.v4.u32 " (lr4 "w" (fx+ wb (fx* k 4))) ", [%rd30]")))))
+        (if (fx= nv2 1)
+          (list (lp "mul.wide.u32 %rd30, %r1, 8")
+                (lp (cat "add.u64 %rd30, %rd30, " (str (fx* nv4 512))))
+                (lp (cat "add.u64 %rd30, " ptr ", %rd30"))
+                (lp (cat "@%p1 ld.global.nc.L1::no_allocate.v2.u32 " (lr2 "w" (fx+ wb (fx* nv4 4))) ", [%rd30]")))
+          nil))))
+
+  ;; Fast-path 16-bit (bf16/f16) vector stores from %w(wb..) to %rd12 (y row base).
+  (def- fast-store-16 ((wb i64) (e i64)) -> (list str)
+    (let* ((nw (fx/ e 2)) (nv4 (fx/ nw 4)) (nv2 (fx/ (fxmod nw 4) 2)))
+      (append
+        (lfor nv4 (lambda ((k i64)) -> (list str)
+                    (list (lp "mul.wide.u32 %rd30, %r1, 16")
+                          (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 512))))
+                          (lp "add.u64 %rd30, %rd12, %rd30")
+                          (lp (cat "@%p1 st.global.cs.v4.b32 [%rd30], " (lr4 "w" (fx+ wb (fx* k 4))))))))
+        (if (fx= nv2 1)
+          (list (lp "mul.wide.u32 %rd30, %r1, 8")
+                (lp (cat "add.u64 %rd30, %rd30, " (str (fx* nv4 512))))
+                (lp "add.u64 %rd30, %rd12, %rd30")
+                (lp (cat "@%p1 st.global.cs.v2.b32 [%rd30], " (lr2 "w" (fx+ wb (fx* nv4 4))))))
+          nil))))
+
+  ;; Fast-path f32 vector loads into %x0..e-1 or %u0..e-1.
+  (def- fast-load-32 ((ptr str) (pfx str) (e i64)) -> (list str)
+    (let ((nv4 (fx/ e 4)))
+      (append
+        (lfor e (lambda ((i i64)) -> (list str) (list (lp (cat "mov.f32 " (lr pfx i) ", 0f00000000")))))
+        (lfor nv4 (lambda ((k i64)) -> (list str)
+                    (list (lp "mul.wide.u32 %rd30, %r1, 16")
+                          (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 512))))
+                          (lp (cat "add.u64 %rd30, " ptr ", %rd30"))
+                          (lp (cat "@%p1 ld.global.nc.L1::no_allocate.v4.f32 " (lr4 pfx (fx* k 4)) ", [%rd30]"))))))))
+
+  ;; Fast-path f32 vector stores from %x0..e-1 to %rd12 (y row base).
+  (def- fast-store-32 ((e i64)) -> (list str)
+    (let ((nv4 (fx/ e 4)))
+      (lfor nv4 (lambda ((k i64)) -> (list str)
+                  (list (lp "mul.wide.u32 %rd30, %r1, 16")
+                        (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 512))))
+                        (lp "add.u64 %rd30, %rd12, %rd30")
+                        (lp (cat "@%p1 st.global.cs.v4.f32 [%rd30], " (lr4 "x" (fx* k 4)))))))))
+
+  ;; Single-pass register-cached LN + SiLU(u) gate computation over %x0..e-1, %g0..e-1, %b0..e-1 (loads f32 U 4-at-a-time).
+  (def- fast-compute ((dt sym) (e i64)) -> (list str)
+    (let ((nw (fx/ e 2))
+          (nv4 (fx/ e 4)))
+      (append
+        (if (eq dt 'f32) nil
+          (append
+            (lfor nw (lambda ((q i64)) -> (list str) (widen2 dt (lr "w" q) (lr "x" (fx* 2 q)) (lr "x" (fx+ (fx* 2 q) 1)))))
+            (lfor nw (lambda ((q i64)) -> (list str) (widen2 dt (lr "w" (fx+ 16 q)) (lr "u" (fx* 2 q)) (lr "u" (fx+ (fx* 2 q) 1)))))))
+        (list (lp "mov.f32 %f10, 0f00000000"))
+        (lfor e (lambda ((i i64)) -> (list str) (list (lp (cat "add.f32 %f10, %f10, " (lr "x" i))))))
+        (warp-sum32 "%f10")
+        (list (lp "mul.f32 %f11, %f10, %f32") (lp "mov.f32 %f12, 0f00000000"))
+        (lfor e (lambda ((i i64)) -> (list str)
+                  (let ((xi (lr "x" i)))
+                    (list (lp (cat "sub.f32 " xi ", " xi ", %f11"))
+                          (lp (cat "fma.rn.f32 %f12, " xi ", " xi ", %f12"))))))
+        (warp-sum32 "%f12")
+        (list (lp "fma.rn.f32 %f12, %f12, %f32, %f30"))
+        (rstd-f32 dt "%f13" "%f12")
+        (if (eq dt 'f32)
+          (lfor nv4 (lambda ((k i64)) -> (list str)
+                      (append
+                        (list (lp "mov.f32 %u0, 0f00000000") (lp "mov.f32 %u1, 0f00000000")
+                              (lp "mov.f32 %u2, 0f00000000") (lp "mov.f32 %u3, 0f00000000")
+                              (lp "mul.wide.u32 %rd30, %r1, 16")
+                              (lp (cat "add.u64 %rd30, %rd30, " (str (fx* k 512))))
+                              (lp "add.u64 %rd30, %rd11, %rd30")
+                              (lp "@%p1 ld.global.nc.L1::no_allocate.v4.f32 {%u0, %u1, %u2, %u3}, [%rd30]"))
+                        (lfor 4 (lambda ((j i64)) -> (list str)
+                                  (let* ((i (fx+ (fx* k 4) j))
+                                         (xi (lr "x" i)) (ui (lr "u" j)) (gi (lr "g" i)) (bi (lr "b" i)))
+                                    (append
+                                      (list (lp (cat "mul.f32 " xi ", " xi ", %f13"))
+                                            (lp (cat "fma.rn.f32 " xi ", " xi ", " gi ", " bi)))
+                                      (silu-f32 dt "%f36" ui)
+                                      (list (lp (cat "mul.f32 " xi ", " xi ", %f36"))))))))))
+          (append
+            (lfor e (lambda ((i i64)) -> (list str)
+                      (let ((xi (lr "x" i)) (ui (lr "u" i)) (gi (lr "g" i)) (bi (lr "b" i)))
+                        (append
+                          (list (lp (cat "mul.f32 " xi ", " xi ", %f13"))
+                                (lp (cat "fma.rn.f32 " xi ", " xi ", " gi ", " bi)))
+                          (silu-f32 dt "%f36" ui)
+                          (list (lp (cat "mul.f32 " xi ", " xi ", %f36")))))))
+            (lfor nw (lambda ((q i64)) -> (list str)
+                       (list (lp (cat "cvt.rn." (str dt) "x2.f32 " (lr "w" (fx+ 32 q)) ", "
+                                      (lr "x" (fx+ (fx* 2 q) 1)) ", " (lr "x" (fx* 2 q))))))))))))
+
+  ;; Emits the complete 128-bit fast-path loop for specialized cols.
+  (def- fast-loop ((dt sym) (cols i64)) -> (list str)
+    (let ((e (fx/ cols 32)))
+      (append
+        (fast-hoist-gb dt e)
+        (list "L_fast:"
+              (lp "setp.ge.u32 %p0, %r8, %r20") (lp "@%p0 bra L_end")
+              (lp "add.u32 %r10, %r8, %r2") (lp "setp.lt.u32 %p1, %r10, %r20")
+              (lp "mul.wide.u32 %rd10, %r10, %r12") (lp "add.u64 %rd10, %rd10, %rd1")
+              (lp "mul.wide.u32 %rd11, %r10, %r13") (lp "add.u64 %rd11, %rd11, %rd2")
+              (lp "add.u64 %rd11, %rd11, %rd14")
+              (lp "mul.wide.u32 %rd12, %r10, %r12") (lp "add.u64 %rd12, %rd12, %rd5"))
+        (if (eq dt 'f32)
+          (fast-load-32 "%rd10" "x" e)
+          (append (fast-load-16 "%rd10" 0 e) (fast-load-16 "%rd11" 16 e)))
+        (fast-compute dt e)
+        (if (eq dt 'f32) (fast-store-32 e) (fast-store-16 32 e))
+        (list (lp "add.u32 %r8, %r8, %r9") (lp "bra L_fast")))))
+
+  ;; Emits the element-aligned scalar fallback (arbitrary cols and misaligned pointers, 32 lanes/row).
+  (def- scalar-loop ((dt sym)) -> (list str)
+    (let* ((f32-p (eq dt 'f32))
+           (eb (if f32-p "4" "2"))
+           (ld-x (if f32-p (list (lp "mov.f32 %f20, 0f00000000") (lp "@%p1 ld.global.nc.f32 %f20, [%rd31]"))
+                   (list (lp "mov.b16 %h0, 0") (lp "@%p1 ld.global.nc.b16 %h0, [%rd31]") (widen1 dt "%h0" "%f20"))))
+           (ld-u (if f32-p (list (lp "mov.f32 %f21, 0f00000000") (lp "@%p1 ld.global.nc.f32 %f21, [%rd32]"))
+                   (list (lp "mov.b16 %h1, 0") (lp "@%p1 ld.global.nc.b16 %h1, [%rd32]") (widen1 dt "%h1" "%f21"))))
+           (st-y (if f32-p (list (lp "@%p1 st.global.f32 [%rd33], %f20"))
+                   (list (lp (cat "cvt.rn." (str dt) ".f32 %h2, %f20")) (lp "@%p1 st.global.b16 [%rd33], %h2")))))
+      (append
+        (list "L_scalar:" (lp "mov.b16 %h7, 0")
+              "L_sc_top:" (lp "setp.ge.u32 %p0, %r8, %r20") (lp "@%p0 bra L_end")
+              (lp "add.u32 %r10, %r8, %r2") (lp "setp.lt.u32 %p1, %r10, %r20")
+              (lp "mul.wide.u32 %rd10, %r10, %r12") (lp "add.u64 %rd10, %rd10, %rd1")
+              (lp "mul.wide.u32 %rd11, %r10, %r13") (lp "add.u64 %rd11, %rd11, %rd2") (lp "add.u64 %rd11, %rd11, %rd14")
+              (lp "mul.wide.u32 %rd12, %r10, %r12") (lp "add.u64 %rd12, %rd12, %rd5")
+              (lp "mov.f32 %f10, 0f00000000") (lp "mov.u32 %r11, %r1")
+              "L_sc_p1:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r11, %r21") (lp "@%p0 bra L_sc_p1e")
+              (lp (cat "mul.wide.u32 %rd30, %r11, " eb)) (lp "add.u64 %rd31, %rd10, %rd30"))
+        ld-x
+        (list (lp "@%p1 add.f32 %f10, %f10, %f20") (lp "add.u32 %r11, %r11, 32") (lp "bra L_sc_p1") "L_sc_p1e:")
+        (warp-sum32 "%f10")
+        (list (lp "mul.f32 %f11, %f10, %f32") (lp "mov.f32 %f12, 0f00000000") (lp "mov.u32 %r11, %r1")
+              "L_sc_p2:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r11, %r21") (lp "@%p0 bra L_sc_p2e")
+              (lp (cat "mul.wide.u32 %rd30, %r11, " eb)) (lp "add.u64 %rd31, %rd10, %rd30"))
+        ld-x
+        (list (lp "sub.f32 %f20, %f20, %f11") (lp "@%p1 fma.rn.f32 %f12, %f20, %f20, %f12")
+              (lp "add.u32 %r11, %r11, 32") (lp "bra L_sc_p2") "L_sc_p2e:")
+        (warp-sum32 "%f12")
+        (list (lp "fma.rn.f32 %f12, %f12, %f32, %f30"))
+        (rstd-f32 dt "%f13" "%f12")
+        (list (lp "mov.u32 %r11, %r1")
+              "L_sc_p3:" "  .pragma \"nounroll\";" (lp "setp.ge.u32 %p0, %r11, %r21") (lp "@%p0 bra L_sc_p3e")
+              (lp (cat "mul.wide.u32 %rd30, %r11, " eb)) (lp "add.u64 %rd31, %rd10, %rd30")
+              (lp "add.u64 %rd32, %rd11, %rd30") (lp "add.u64 %rd33, %rd12, %rd30"))
+        ld-x ld-u
+        (list (lp "mul.wide.u32 %rd34, %r11, 4")
+              (lp "mov.f32 %f22, 0f3F800000") (lp "mov.f32 %f23, 0f00000000")
+              (lp "and.pred %p4, %p1, %p2") (lp "add.u64 %rd35, %rd3, %rd34") (lp "@%p4 ld.global.nc.f32 %f22, [%rd35]")
+              (lp "and.pred %p5, %p1, %p3") (lp "add.u64 %rd35, %rd4, %rd34") (lp "@%p5 ld.global.nc.f32 %f23, [%rd35]")
+              (lp "sub.f32 %f20, %f20, %f11") (lp "mul.f32 %f20, %f20, %f13")
+              (lp "fma.rn.f32 %f20, %f20, %f22, %f23"))
+        (silu-f32 dt "%f36" "%f21")
+        (list (lp "mul.f32 %f20, %f20, %f36"))
+        st-y
+        (list (lp "add.u32 %r11, %r11, 32") (lp "bra L_sc_p3")
+              "L_sc_p3e:" (lp "add.u32 %r8, %r8, %r9") (lp "bra L_sc_top")))))
+
+  ;; Builds the complete PTX module for fused LayerNorm * SiLU(U) gate (dt in {bf16,f16,f32}, arch sm_80/sm_90/sm_100).
+  (def hstu-gate-ptx-module ((dt sym) (cols i64) (arch sym)) -> str
+    (if (not (hstu-gate-dt-ok-p dt))
+      (error (cat "hstu-gate-ptx-module: unsupported dtype " (str dt)))
+      (let* ((fc (if (hstu-gate-fast-cols-p dt cols) cols 0))
+             (sh (if (eq dt 'f32) "2" "1"))
+             (lines (append
+                      (ptx-header arch)
+                      (gate-head (hstu-gate-kernel-name dt fc))
+                      (gate-guards dt fc)
+                      (list (lp "mov.u32 %r0, %tid.x") (lp "and.b32 %r1, %r0, 31") (lp "shr.u32 %r2, %r0, 5")
+                            (lp "cvt.rn.f32.u32 %f31, %r21") (lp "rcp.rn.f32 %f32, %f31")
+                            (lp "mov.u32 %r6, %ctaid.x") (lp "mov.u32 %r7, %nctaid.x")
+                            (lp "shl.b32 %r8, %r6, 3") (lp "shl.b32 %r9, %r7, 3")
+                            (lp (cat "shl.b32 %r12, %r21, " sh))
+                            (lp (cat "shl.b32 %r13, %r22, " sh))
+                            (lp (cat "mul.wide.u32 %rd14, %r23, " (if (eq dt 'f32) "4" "2")))
+                            (lp "@%p29 bra L_scalar"))
+                      (if (fx> fc 0) (fast-loop dt fc) nil)
+                      (scalar-loop dt)
+                      (list "L_end:" (lp "ret") "}"))))
+        (cat (string-join lines "\n") "\n"))))
+
+  ;; Builds rt-kernel-launch arg specs for hstu-gate-ptx-module. Pass x for g/b when gamma/beta handle is 0.
+  (def hstu-gate-args ((dt sym) (x i64) (u i64) (gamma i64) (beta i64) (y i64)
+                       (rows i64) (cols i64) (u-stride i64) (u-off i64) (eps f64)) -> (list any)
+    (let ((hg (if (fx> gamma 0) 1 0))
+          (hb (if (fx> beta 0) 1 0)))
+      (list (list 'r dt x) (list 'r dt u)
+            (if (fx> gamma 0) (list 'r 'f32 gamma) (list 'r dt x))
+            (if (fx> beta 0) (list 'r 'f32 beta) (list 'r dt x))
+            (list 'w dt y)
+            (list 's 'u32 rows) (list 's 'u32 cols)
+            (list 's 'u32 u-stride) (list 's 'u32 u-off)
+            (list 's 'u32 hg) (list 's 'u32 hb)
+            (list 's 'f32 eps)))))

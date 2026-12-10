@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; L-2: vec-set on a tuple with a non-constant index cannot keep the precise tuple type when the value does not fit
+;; every slot; the result widens to (vec any), which never flows back into a tuple unchecked.
+(def f ((t (tuple i64 str)) (i i64)) -> (tuple i64 str) (vec-set t i (quote zz)))
+(def main () (f (vec 1 "a") 0))

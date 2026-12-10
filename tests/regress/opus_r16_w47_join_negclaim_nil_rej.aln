@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 follow-up: joining `nil` with a value owing a negative effect obligation widened to `any` outside
+;; `--strict-types` (the gradual nil join), letting `funcall` hand `pure-g` an `!io` callback; the join is now `(? T)`.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+(def io-cb ((x i64)) -> i64 !io (progn (print "LIVE-IO-IN-PURE") (+ x 1)))
+
+(def opaque (x) x)
+
+(def main () -> i64 (!io !dyn) (funcall (if (null (opaque 1)) nil pure-g) io-cb))

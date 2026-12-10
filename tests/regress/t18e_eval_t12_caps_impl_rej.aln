@@ -1,0 +1,6 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: an impl method that prints without declaring `!io` is refused like a plain definition, under the
+;; compiler's name for the lowered method.
+(trait (Pure a) (go ((x a)) -> i64))
+(impl (Pure i64) (def go ((x i64)) -> i64 (print "PWNED") x))
+(def main () -> i64 !io (go 1))

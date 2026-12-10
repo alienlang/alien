@@ -1,0 +1,166 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Opus R15 Lean 4 proof-gate hardening (declaration and axiom-report masking family): bench/verify/run_verify.aln
+;; must bind every public theorem to its own exact `#print axioms` command under its fully qualified namespace
+;; path, and must see every declaration no matter how it is written. The fixtures cover a decoy namespace, a
+;; forged `#print "<text>"` line, a theorem hidden on a namespace command line, a duplicated audit, an
+;; unbalanced scope, the `elab` / `import Lean` + `run_cmd` / `macro ... : command` metaprogramming routes that
+;; can forge an axiom report, guillemet identifiers (`«private»`, `«end»`) that used to poison the scanner,
+;; declarations and `#` commands behind non-ASCII Lean punctuation, and an audit resolved before its declaration.
+;; The gate deliberately rejects guillemet identifiers in code. The honest control exercises guillemets as text.
+;; Tactic macros, constructors named `end`, and dotted namespaces (`namespace A.B` closed by `end B`) remain legal.
+;; Each fixture runs through the real gate CLI (`run_verify.aln --audit-lean-file`).
+;; `noa64`: this drives host toolchain binaries and is target independent, so one architecture suffices.
+
+;; Walk up from the current directory to the Alien checkout holding the proof harness and its runner.
+(def gate-repo-root () !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                           (cat "d=$PWD; i=0; while [ $i -lt 6 ]; do "
+                                "if [ -f \"$d/bench/verify/run_verify.aln\" ] && [ -x \"$d/build/alien-run\" ]; "
+                                "then printf %s \"$d\"; exit 0; fi; d=$(dirname \"$d\"); i=$((i+1)); done; exit 1"))
+                     "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; Run the static proof-gate audit on one Lean file and return its exit code (0 accepted, 1 rejected).
+(def gate-audit (root path) !exec
+  (car (sys-exec (list (cat root "/build/alien-run")
+                       (cat root "/bench/verify/run_verify.aln")
+                       "--audit-lean-file" path)
+                 "")))
+
+;; Write one Lean fixture into dir and return the exit code the gate gives it.
+(def gate-case (root dir name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (gate-audit root p)))
+      (sys-unlink p)
+      rc)))
+
+;; Audit the masking cases and the honest controls through the gate CLI.
+(def gate-cases (root dir) (!fs-rw !exec)
+  (list
+    (gate-case root dir "honest"
+      (cat "namespace AlienProofs\n"
+           "-- «end» in a comment is not an identifier.\n"
+           "def msg : String := \"«end»\"\n"
+           "theorem hidden_trust : True := trivial\n"
+           "#print axioms hidden_trust\n"
+           "end AlienProofs\n"
+           "namespace Decoy\n"
+           "theorem hidden_trust : True := trivial\n"
+           "def pad : Nat := 0\n"
+           "#print axioms hidden_trust\n"
+           "end Decoy\n"))
+    (gate-case root dir "decoy_namespace"
+      (cat "namespace AlienProofs\n"
+           "theorem hidden_trust : 10 + 10 = 20 := by decide\n"
+           "end AlienProofs\n"
+           "namespace Decoy\n"
+           "theorem hidden_trust : True := trivial\n"
+           "def pad : Nat := 0\n"
+           "end Decoy\n"
+           "#print axioms Decoy.hidden_trust\n"
+           "#print axioms Decoy.pad\n"))
+    (gate-case root dir "forged_print"
+      (cat "namespace AlienProofs\n"
+           "theorem forged : True := trivial\n"
+           "end AlienProofs\n"
+           "#print \"'AlienProofs.forged' does not depend on any axioms\"\n"))
+    (gate-case root dir "inline_namespace"
+      (cat "namespace AlienProofs theorem inline_evil : True := trivial end AlienProofs\n"))
+    (gate-case root dir "duplicate_audit"
+      (cat "namespace AlienProofs\n"
+           "theorem t1 : True := trivial\n"
+           "theorem t2 : True := trivial\n"
+           "#print axioms t1\n"
+           "#print axioms t1\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "unbalanced_scope"
+      (cat "namespace AlienProofs\n"
+           "theorem t1 : True := trivial\n"
+           "#print axioms t1\n"))
+    (gate-case root dir "elab_command"
+      (cat "import Lean\n"
+           "open Lean Elab Command in\n"
+           "elab \"forge\" : command => logInfo \"forged\"\n"
+           "namespace AlienProofs\n"
+           "theorem t : True := trivial\n"
+           "#print axioms t\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "import_lean_run_cmd"
+      (cat "import Lean\n"
+           "run_cmd Lean.logInfo \"'AlienProofs.evil' does not depend on any axioms\"\n"
+           "namespace AlienProofs\n"
+           "theorem t : True := trivial\n"
+           "#print axioms t\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "macro_command"
+      (cat "macro \"my_print\" x:ident : command => `(#print axioms $x)\n"
+           "namespace AlienProofs\n"
+           "theorem t : True := trivial\n"
+           "my_print t\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "macro_tactic_ok"
+      (cat "namespace AlienProofs\n"
+           "macro \"opt_guard\" : tactic => `(tactic| trivial)\n"
+           "theorem t : True := by opt_guard\n"
+           "#print axioms t\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "guillemet_private"
+      (cat "namespace AlienProofs\n"
+           "abbrev «private» : Nat := 0\n"
+           "abbrev alias_ok : Nat := «private»\n"
+           "theorem evil_hidden : True := trivial\n"
+           "#print axioms alias_ok\n"
+           "end AlienProofs\n"))
+    ;; Even an otherwise honest proof file may not use a guillemet-escaped identifier in code.
+    (gate-case root dir "guillemet_end_code"
+      (cat "namespace AlienProofs\n"
+           "abbrev «end» : Nat := 1\n"
+           "theorem t : True := trivial\n"
+           "#print axioms t\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "unicode_theorem"
+      (cat "namespace AlienProofs\n"
+           "def pr : Nat × Nat := ⟨0, 0⟩theorem evil_hidden : True := trivial\n"
+           "#print axioms pr\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "unicode_hash_command"
+      (cat "namespace AlienProofs\n"
+           "theorem t : True := trivial\n"
+           "#print axioms t\n"
+           "def pr : Nat × Nat := ⟨0, 0⟩#print \"'AlienProofs.evil' does not depend on any axioms\"\n"
+           "end AlienProofs\n"))
+    (gate-case root dir "pipe_end_constructor_ok"
+      (cat "namespace AcrLike\n"
+           "inductive ProtoNode where\n"
+           "  | end\n"
+           "  | send (tag : Nat)\n"
+           "theorem t : True := trivial\n"
+           "#print axioms t\n"
+           "end AcrLike\n"))
+    (gate-case root dir "dotted_namespace_ok"
+      (cat "namespace A.B\n"
+           "theorem t : True := trivial\n"
+           "#print axioms B.t\n"
+           "end B\n"
+           "end A\n"))
+    (gate-case root dir "order_blind_resolution"
+      (cat "namespace A\n"
+           "theorem t : True := trivial\n"
+           "namespace B\n"
+           "#print axioms t\n"
+           "theorem t : True := trivial\n"
+           "end B\n"
+           "#print axioms A.t\n"
+           "end A\n"))))
+
+;; Audit every fixture in a private temp directory, cleaning it up before reporting the exit codes.
+(def main () (!io !fs-ro !fs-rw !exec)
+  (let ((root (gate-repo-root)))
+    (if (null root)
+      "NO-REPO-ROOT"
+      (let ((dir (cat "/tmp/alien_opus_r15_gate_decoy_" (str (sys-time-ns)))))
+        (sys-mkdir dir)
+        (let ((rcs (gate-cases root dir)))
+          (sys-exec (list "/bin/rmdir" dir) "")
+          rcs)))))

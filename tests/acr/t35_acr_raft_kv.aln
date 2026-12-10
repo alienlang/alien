@@ -1,0 +1,565 @@
+;;; tests/acr/t35_acr_raft_kv.aln -- Pure-Alien Raft protocol & replicated KV chaos test
+;;; Verifies Figure 8 commit safety, term/vote monotonicity across all 6 RPCs/replies,
+;;; conflict-only truncation, snapshot safety, leader no-op + ReadIndex gating, request-correlated
+;;; client replies (no stale answers), ghost-write prevention, autonomous replica actors under
+;;; partitions (including unlisted groups), drop/dup/reorder chaos, snapshots, and throughput.
+
+(import acr_raft :as raft)
+
+;; Abort with a phase-specific diagnostic unless condition is true.
+(def- assert-ok ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "t35_acr_raft_kv FAIL: " label))))
+
+;; Block the calling actor for ms milliseconds without consuming mailbox messages.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match
+    ((:after ms) t)))
+
+;; Return a required node state or fail on an invalid node id.
+(def- required-state ((cluster raft/RaftCluster) (id i64)) -> raft/RaftNodeState !actors
+  (let ((st (raft/raft-node-state cluster id)))
+    (if (null st) (error "t35: missing node state") st)))
+
+;; Count live nodes currently marked leader.
+(def- count-leaders ((cluster raft/RaftCluster) (id i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx>= id n)
+    acc
+    (let ((st (required-state cluster id)))
+      (count-leaders cluster (fx+ id 1) n
+        (if (and (raft/raftnodestate-alive st)
+                 (eq (raft/raftnodestate-role st) 'leader))
+          (fx+ acc 1)
+          acc)))))
+
+;; Poll until exactly one live replica is leader and discovery agrees, or budget runs out.
+(def- await-single-leader ((cluster raft/RaftCluster) (n i64) (budget i64)) -> bool !actors
+  (cond
+    ((and (fx= (count-leaders cluster 0 n 0) 1) (fx>= (raft/raft-leader cluster) 0)) t)
+    ((fx<= budget 0) nil)
+    (t (sleep-ms 20) (await-single-leader cluster n (fx- budget 20)))))
+
+;; Return true when every live replica matches the reference log tail, commit, and applied kv.
+(def- all-match ((cluster raft/RaftCluster) (id i64) (n i64) (ref raft/RaftNodeState)) -> bool !actors
+  (if (fx>= id n)
+    t
+    (let ((st (required-state cluster id)))
+      (if (or (not (raft/raftnodestate-alive st))
+              (and (fx= (raft/raftnodestate-last-index st) (raft/raftnodestate-last-index ref))
+                   (fx= (raft/raftnodestate-commit-index st) (raft/raftnodestate-commit-index ref))
+                   (fx= (raft/raftnodestate-last-applied st) (raft/raftnodestate-commit-index ref))
+                   (equal (raft/raftnodestate-kv st) (raft/raftnodestate-kv ref))))
+        (all-match cluster (fx+ id 1) n ref)
+        nil))))
+
+;; Poll until all live replicas converge on the discovered leader's committed state.
+(def- await-converged ((cluster raft/RaftCluster) (n i64) (budget i64)) -> bool !actors
+  (let ((lid (raft/raft-leader cluster)))
+    (cond
+      ((and (fx>= lid 0)
+            (let ((ref (required-state cluster lid)))
+              (and (fx= (raft/raftnodestate-last-applied ref) (raft/raftnodestate-commit-index ref))
+                   (fx= (raft/raftnodestate-last-index ref) (raft/raftnodestate-commit-index ref))
+                   (all-match cluster 0 n ref))))
+       t)
+      ((fx<= budget 0) nil)
+      (t (sleep-ms 20) (await-converged cluster n (fx- budget 20))))))
+
+;; Verify every replica has the same committed KV image and snapshot <= last-applied <= commit.
+(def- assert-converged ((cluster raft/RaftCluster) (id i64) (n i64)
+                        (expected (map str str))) -> bool !actors
+  (if (fx>= id n)
+    t
+    (let ((st (required-state cluster id)))
+      (assert-ok (cat "node " (str id) " kv divergence")
+        (equal (raft/raftnodestate-kv st) expected))
+      (assert-ok (cat "node " (str id) " snapshot <= last-applied <= commit")
+        (and (fx<= (raft/raftnodestate-snapshot-index st)
+                   (raft/raftnodestate-last-applied st))
+             (fx<= (raft/raftnodestate-last-applied st)
+                   (raft/raftnodestate-commit-index st))))
+      (assert-converged cluster (fx+ id 1) n expected))))
+
+;; Return true when any retained log entry writes key.
+(def- log-mentions ((entries (list raft/RaftLogEntry)) (key str)) -> bool
+  (cond
+    ((null entries) nil)
+    ((equal (at (raft/raftlogentry-cmd (car entries)) 1) key) t)
+    (t (log-mentions (cdr entries) key))))
+
+;; Return true when no replica's log or kv still contains key.
+(def- key-absent-everywhere ((cluster raft/RaftCluster) (id i64) (n i64) (key str)) -> bool !actors
+  (if (fx>= id n)
+    t
+    (let ((st (required-state cluster id)))
+      (if (or (log-mentions (raft/raft-log-entries st) key)
+              (has (raft/raftnodestate-kv st) key))
+        nil
+        (key-absent-everywhere cluster (fx+ id 1) n key)))))
+
+;; Return the node ids [0, n) excluding the given ids.
+(def- others ((id i64) (n i64) (skip (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= id n) (reverse acc))
+    ((member id skip) (others (fx+ id 1) n skip acc))
+    (t (others (fx+ id 1) n skip (cons id acc)))))
+
+;; Shorthand for a log entry carrying a put command.
+(def- put-entry ((term i64) (index i64) (key str) (val str)) -> raft/RaftLogEntry
+  (raft/make-raftlogentry term index (vec 'put key val "")))
+
+;; ---------------------------------------------------------------------------
+;; Pure protocol unit tests
+;; ---------------------------------------------------------------------------
+
+;; Verify Raft Figure 8 commit rule: never commit previous-term entries by replica count alone.
+(def- test-figure8-commit () -> bool
+  (let* ((e1 (put-entry 1 1 "a" "1"))
+         (e2 (put-entry 2 2 "b" "2"))
+         (leader0 (raft/raft-make-node 0 4 'leader 0 (list e1 e2) 1 0 0))
+         (leader1 (raft/raft-handle-append-reply leader0 1 4 t 2 5))
+         (leader2 (raft/raft-handle-append-reply leader1 2 4 t 2 5)))
+    (assert-ok "figure8: must NOT commit term-2 entry in term 4 by count alone"
+      (fx= (raft/raftnodestate-commit-index leader2) 1))
+    (let* ((e3 (put-entry 4 3 "c" "3"))
+           (l3 (raft/raft-make-node 0 4 'leader 0 (list e1 e2 e3) 1 0 0))
+           (l4 (raft/raft-handle-append-reply l3 1 4 t 2 5))
+           (l5 (raft/raft-handle-append-reply l4 2 4 t 2 5))
+           (l6 (raft/raft-handle-append-reply l5 1 4 t 3 5))
+           (l7 (raft/raft-handle-append-reply l6 2 4 t 3 5)))
+      (assert-ok "figure8: old-term index 2 still uncommitted while term-4 entry unreplicated"
+        (fx= (raft/raftnodestate-commit-index l5) 1))
+      (assert-ok "figure8: commits index 3 (and indirectly 2) once current-term entry replicated"
+        (fx= (raft/raftnodestate-commit-index l7) 3))
+      (assert-ok "figure8: applied all three committed entries to kv"
+        (and (equal (get (raft/raftnodestate-kv l7) "a") "1")
+             (equal (get (raft/raftnodestate-kv l7) "b") "2")
+             (equal (get (raft/raftnodestate-kv l7) "c") "3")))
+      t)))
+
+;; Verify term monotonicity and vote clearing across all 6 RPCs and replies.
+(def- test-term-and-vote-rules () -> bool
+  (let* ((f0 (raft/raft-make-node 1 2 'follower nil nil 0 0 0))
+         (v1 (raft/raft-request-vote f0 0 2 0 0))
+         (f1 (car v1))
+         (v2 (raft/raft-request-vote f1 2 2 0 0))
+         (v3 (raft/raft-request-vote f1 0 2 0 0))
+         (ldr (raft/raft-make-node 0 3 'leader 0 (list (put-entry 3 1 "x" "1")) 0 0 0))
+         (v4 (raft/raft-request-vote ldr 2 5 1 0))
+         (ldr-stepped (car v4))
+         (cand (raft/raft-make-node 0 3 'candidate 0 nil 0 0 0))
+         (vr (raft/raft-handle-vote-reply cand 6 nil))
+         (ar (raft/raft-handle-append-reply ldr 1 7 nil 0 3))
+         (sr (raft/raft-handle-snapshot-reply ldr 1 8 t 0 3))
+         (stale-ae (raft/raft-append-entries f1 1 0 0 nil 0)))
+    (assert-ok "vote: first vote granted" (cdr v1))
+    (assert-ok "vote: second distinct candidate rejected in same term" (not (cdr v2)))
+    (assert-ok "vote: idempotent vote for same candidate granted" (cdr v3))
+    (assert-ok "vote: stale log rejected but leader stepped down on higher term"
+      (and (not (cdr v4))
+           (fx= (raft/raftnodestate-term ldr-stepped) 5)
+           (eq (raft/raftnodestate-role ldr-stepped) 'follower)
+           (null (raft/raftnodestate-voted-for ldr-stepped))))
+    (assert-ok "vote-reply: higher term steps down and clears voted-for"
+      (and (not (cdr vr))
+           (fx= (raft/raftnodestate-term (car vr)) 6)
+           (eq (raft/raftnodestate-role (car vr)) 'follower)
+           (null (raft/raftnodestate-voted-for (car vr)))))
+    (assert-ok "append-reply: higher term steps down and clears voted-for"
+      (and (fx= (raft/raftnodestate-term ar) 7)
+           (eq (raft/raftnodestate-role ar) 'follower)
+           (null (raft/raftnodestate-voted-for ar))))
+    (assert-ok "snapshot-reply: higher term steps down and clears voted-for"
+      (and (fx= (raft/raftnodestate-term sr) 8)
+           (eq (raft/raftnodestate-role sr) 'follower)
+           (null (raft/raftnodestate-voted-for sr))))
+    (assert-ok "append: stale-term AppendEntries rejected" (not (cdr stale-ae)))
+    t))
+
+;; Verify AppendEntries never truncates matching prefixes or committed entries,
+;; only truncates on conflict, and never rolls back commit-index.
+(def- test-log-truncation-rules () -> bool
+  (let* ((e1 (put-entry 1 1 "k1" "v1"))
+         (e2 (put-entry 1 2 "k2" "v2"))
+         (e3 (put-entry 1 3 "k3" "v3"))
+         (f0 (raft/raft-make-node 1 1 'follower nil (list e1 e2 e3) 2 0 0))
+         (hb (raft/raft-append-entries f0 1 1 1 nil 1))
+         (stale (raft/raft-append-entries f0 1 1 1 (list e2) 2))
+         (hb2 (raft/raft-append-entries f0 1 2 1 nil 3))
+         (e3b (put-entry 2 3 "k3" "new3"))
+         (e4b (put-entry 2 4 "k4" "new4"))
+         (conf (raft/raft-append-entries f0 2 2 1 (list e3b e4b) 4))
+         (f-conf (car conf))
+         (bad (raft/raft-append-entries f0 2 1 1 (list (put-entry 2 2 "k2" "corrupt")) 2))
+         (gap (raft/raft-append-entries f0 1 5 1 nil 5)))
+    (assert-ok "ae: stale heartbeat keeps all 3 entries and commit=2"
+      (and (cdr hb)
+           (fx= (raft/raft-log-length (car hb)) 3)
+           (fx= (raft/raftnodestate-commit-index (car hb)) 2)))
+    (assert-ok "ae: stale matching prefix keeps trailing entry e3"
+      (and (cdr stale) (fx= (raft/raft-log-length (car stale)) 3)))
+    (assert-ok "ae: heartbeat does not commit unverified entries past prev-index"
+      (and (cdr hb2) (fx= (raft/raftnodestate-commit-index (car hb2)) 2)))
+    (assert-ok "ae: conflict truncates uncommitted e3 and appends e3', e4'"
+      (and (cdr conf)
+           (fx= (raft/raft-log-length f-conf) 4)
+           (fx= (raft/raftnodestate-last-term f-conf) 2)
+           (fx= (raft/raftnodestate-commit-index f-conf) 4)
+           (equal (get (raft/raftnodestate-kv f-conf) "k3") "new3")
+           (equal (get (raft/raftnodestate-kv f-conf) "k4") "new4")))
+    (assert-ok "ae: refuses to truncate already-committed entry" (not (cdr bad)))
+    (assert-ok "ae: prev-index beyond log rejected" (not (cdr gap)))
+    t))
+
+;; Verify InstallSnapshot ignores stale snapshots, rejects invalid bounds, preserves suffix,
+;; compaction keeps uncommitted entries, and a failed install never advances match-index.
+(def- test-snapshot-rules () -> bool
+  (let* ((e1 (put-entry 1 1 "a" "1"))
+         (e2 (put-entry 1 2 "b" "2"))
+         (e3 (put-entry 1 3 "c" "3"))
+         (n0 (raft/raft-apply-committed
+               (raft/raft-make-node 1 2 'follower nil (list e1 e2 e3) 2 0 0)))
+         (compacted (raft/raft-compact-log n0))
+         (stale-snap (raft/raft-install-snapshot compacted 2 2 1 (map "stale" "yes")))
+         (bad-snap (raft/raft-install-snapshot compacted 2 0 0 (make-map)))
+         (fresh-snap (raft/raft-install-snapshot compacted 2 3 1 (map "a" "1" "b" "2" "c" "3")))
+         (ldr (raft/raft-make-node 0 2 'leader 0 (list e1 e2 e3) 0 0 0))
+         (failed (raft/raft-handle-snapshot-reply ldr 1 2 nil 3 3))
+         (worked (raft/raft-handle-snapshot-reply ldr 1 2 t 3 3)))
+    (assert-ok "compact: snapshot-index=2 and uncommitted entry 3 retained"
+      (and (fx= (raft/raftnodestate-snapshot-index compacted) 2)
+           (fx= (raft/raft-log-length compacted) 1)
+           (fx= (raft/raftlogentry-index (car (raft/raft-log-entries compacted))) 3)
+           (fx= (raft/raft-term-at compacted 2) 1)))
+    (assert-ok "snapshot: stale snapshot ignored without rollback"
+      (and (cdr stale-snap)
+           (fx= (raft/raftnodestate-snapshot-index (car stale-snap)) 2)
+           (not (has (raft/raftnodestate-kv (car stale-snap)) "stale"))
+           (fx= (raft/raft-log-length (car stale-snap)) 1)))
+    (assert-ok "snapshot: invalid index 0 rejected" (not (cdr bad-snap)))
+    (assert-ok "snapshot: valid snapshot advances snapshot/commit/last-applied"
+      (and (cdr fresh-snap)
+           (fx= (raft/raftnodestate-snapshot-index (car fresh-snap)) 3)
+           (fx= (raft/raftnodestate-commit-index (car fresh-snap)) 3)
+           (fx= (raft/raftnodestate-last-applied (car fresh-snap)) 3)
+           (equal (get (raft/raftnodestate-kv (car fresh-snap)) "c") "3")))
+    (assert-ok "snapshot-reply: failed install leaves match-index untouched"
+      (fx= (get-or (raft/raftnodestate-match-index failed) 1 0) 0))
+    (assert-ok "snapshot-reply: successful install advances match-index"
+      (fx= (get-or (raft/raftnodestate-match-index worked) 1 0) 3))
+    t))
+
+;; Verify a new leader appends a current-term no-op and that ReadIndex waits for its commit.
+(def- test-noop-and-read-index () -> bool
+  (let* ((e1 (put-entry 1 1 "a" "1"))
+         (cand (raft/raft-make-node 0 3 'candidate 0 (list e1) 0 0 0))
+         (ldr (raft/raft-become-leader cand 5))
+         (tail (car (reverse (raft/raft-log-entries ldr))))
+         (l1 (raft/raft-handle-append-reply ldr 1 3 t 2 5))
+         (l2 (raft/raft-handle-append-reply l1 2 3 t 2 5)))
+    (assert-ok "noop: leader appended current-term no-op at index 2"
+      (and (eq (raft/raftnodestate-role ldr) 'leader)
+           (fx= (raft/raftlogentry-index tail) 2)
+           (fx= (raft/raftlogentry-term tail) 3)
+           (eq (at (raft/raftlogentry-cmd tail) 0) 'noop)))
+    (assert-ok "readindex: not ready before a current-term entry commits"
+      (and (not (raft/raft-read-ready ldr)) (not (raft/raft-read-ready l1))))
+    (assert-ok "readindex: no-op commit also commits the prior-term entry and enables reads"
+      (and (fx= (raft/raftnodestate-commit-index l2) 2)
+           (raft/raft-read-ready l2)
+           (equal (get (raft/raftnodestate-kv l2) "a") "1")))
+    t))
+
+;; Append many entries through the indexed log and compact: each append must stay O(log n).
+(def- bulk-append ((st raft/RaftNodeState) (i i64) (n i64)) -> raft/RaftNodeState
+  (if (fx>= i n)
+    st
+    (bulk-append (raft/raft-client-append st (vec 'put (cat "b" (str i)) "v" "")) (fx+ i 1) n)))
+
+;; Verify a 20k-entry leader log appends, commits, and compacts with cached tail metadata.
+(def- test-log-scaling () -> bool
+  (let* ((ldr (raft/raft-become-leader (raft/raft-make-node 0 1 'candidate 0 nil 0 0 0) 1))
+         (big (bulk-append ldr 0 20000))
+         (done (raft/raft-advance-commit big 1))
+         (compacted (raft/raft-compact-log done)))
+    (assert-ok "scale: 20001 entries appended with cached tail"
+      (and (fx= (raft/raftnodestate-last-index big) 20001)
+           (fx= (raft/raft-log-length big) 20001)))
+    (assert-ok "scale: single-node leader commits and applies everything"
+      (and (fx= (raft/raftnodestate-commit-index done) 20001)
+           (equal (get (raft/raftnodestate-kv done) "b19999") "v")))
+    (assert-ok "scale: compaction empties the retained log"
+      (and (fx= (raft/raftnodestate-snapshot-index compacted) 20001)
+           (fx= (raft/raft-log-length compacted) 0)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Cluster tests (autonomous replica actors over the transport router)
+;; ---------------------------------------------------------------------------
+
+;; Regression for HIGH #1: a timed-out request's late reply must never answer a later call.
+(def- test-stale-reply-correlation () -> bool !actors
+  (let ((c (raft/raft-cluster-start 5)))
+    (assert-ok "corr: put k" (raft/raft-kv-put c "k" "v" 1000))
+    (assert-ok "corr: put with timeout 0 is not acknowledged"
+      (not (raft/raft-kv-put c "k2" "v2" 0)))
+    (assert-ok "corr: cas with wrong expected value returns nil (never the stale put reply)"
+      (not (raft/raft-kv-cas c "k" "WRONG" "x" 1000)))
+    (assert-ok "corr: get with timeout 0 returns nil"
+      (null (raft/raft-kv-get c "k" 0)))
+    (assert-ok "corr: get of missing key returns nil (never the stale get reply)"
+      (null (raft/raft-kv-get c "missing" 1000)))
+    (assert-ok "corr: get k still v" (equal (raft/raft-kv-get c "k" 1000) "v"))
+    (assert-ok "corr: correct cas succeeds" (raft/raft-kv-cas c "k" "v" "x" 1000))
+    (assert-ok "corr: get k now x" (equal (raft/raft-kv-get c "k" 1000) "x"))
+    (assert-ok "corr: stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Exercise a 3-node cluster: election, KV ops, failed CAS, quorum loss, and recovery.
+(def- test-three-node-cluster () -> bool !actors
+  (let* ((c3 (raft/raft-cluster-start 3))
+         (l0 (raft/raft-leader c3)))
+    (assert-ok "3node: initial leader elected" (and (fx>= l0 0) (fx< l0 3)))
+    (assert-ok "3node: put x" (raft/raft-kv-put c3 "x" "10" 1000))
+    (assert-ok "3node: get x" (equal (raft/raft-kv-get c3 "x" 1000) "10"))
+    (assert-ok "3node: cas wrong expected fails"
+      (not (raft/raft-kv-cas c3 "x" "wrong" "20" 1000)))
+    (assert-ok "3node: cas right expected succeeds" (raft/raft-kv-cas c3 "x" "10" "20" 1000))
+    (assert-ok "3node: get updated x" (equal (raft/raft-kv-get c3 "x" 1000) "20"))
+    (let ((victim (if (fx= l0 0) 1 0)))
+      (assert-ok "3node: kill 1 node" (raft/raft-kill-node c3 victim))
+      (assert-ok "3node: write with 2/3 alive" (raft/raft-kv-put c3 "y" "ok" 1000))
+      (assert-ok "3node: kill leader (quorum lost)" (raft/raft-kill-node c3 l0))
+      (assert-ok "3node: no majority leader" (fx< (raft/raft-leader c3) 0))
+      (assert-ok "3node: write fails without quorum"
+        (not (raft/raft-kv-put c3 "no-quorum" "fail" 300)))
+      (assert-ok "3node: read fails without quorum" (null (raft/raft-kv-get c3 "x" 300)))
+      (assert-ok "3node: restart leader" (raft/raft-restart-node c3 l0))
+      (assert-ok "3node: restart victim" (raft/raft-restart-node c3 victim))
+      (assert-ok "3node: leader restored" (fx>= (raft/raft-await-leader c3 3000) 0))
+      (assert-ok "3node: read x after recovery" (equal (raft/raft-kv-get c3 "x" 2000) "20"))
+      (assert-ok "3node: read y after recovery" (equal (raft/raft-kv-get c3 "y" 2000) "ok"))
+      (assert-ok "3node: converged" (await-converged c3 3 3000))
+      (assert-converged c3 0 3 (raft/raftnodestate-kv (required-state c3 0)))
+      (assert-ok "3node: stop" (raft/raft-cluster-stop c3))
+      t)))
+
+;; Submit numbered puts with prefix pre for keys [i, end).
+(def- put-range ((cluster raft/RaftCluster) (pre str) (i i64) (end i64)) -> bool !actors
+  (if (fx>= i end)
+    t
+    (progn
+      (assert-ok (cat "put " pre (str i))
+        (raft/raft-kv-put cluster (cat pre (str i)) (cat "v" (str i)) 2000))
+      (put-range cluster pre (fx+ i 1) end))))
+
+;; Verify numbered keys with prefix pre through linearizable leader reads.
+(def- get-range ((cluster raft/RaftCluster) (pre str) (i i64) (end i64)) -> bool !actors
+  (if (fx>= i end)
+    t
+    (progn
+      (assert-ok (cat "get " pre (str i))
+        (equal (raft/raft-kv-get cluster (cat pre (str i)) 2000) (cat "v" (str i))))
+      (get-range cluster pre (fx+ i 1) end))))
+
+;; Execute the 25-operation mixed put/get/CAS/delete workload.
+(def- phase-two ((cluster raft/RaftCluster)) -> bool !actors
+  (put-range cluster "k" 0 10)
+  (get-range cluster "k" 0 10)
+  (assert-ok "cas k0" (raft/raft-kv-cas cluster "k0" "v0" "c0" 1000))
+  (assert-ok "cas k1" (raft/raft-kv-cas cluster "k1" "v1" "c1" 1000))
+  (assert-ok "cas k2" (raft/raft-kv-cas cluster "k2" "v2" "c2" 1000))
+  (assert-ok "cas k0 stale expected fails" (not (raft/raft-kv-cas cluster "k0" "v0" "bad" 1000)))
+  (assert-ok "delete k9" (raft/raft-kv-del cluster "k9" 1000))
+  (assert-ok "deleted k9 absent" (null (raft/raft-kv-get cluster "k9" 1000)))
+  t)
+
+;; Five-node failover, minority-leader partition, heal, and InstallSnapshot catch-up phases.
+(def- test-five-node-chaos () -> bool !actors
+  (let* ((cluster (raft/raft-cluster-start 5))
+         (leader-one (raft/raft-leader cluster)))
+    (assert-ok "phase1 elected leader" (and (fx>= leader-one 0) (fx< leader-one 5)))
+    (assert-ok "phase1 exactly one leader" (await-single-leader cluster 5 2000))
+    (phase-two cluster)
+    (assert-ok "phase2 converged" (await-converged cluster 5 3000))
+    (assert-converged cluster 0 5 (raft/raftnodestate-kv (required-state cluster 0)))
+    ;; Phase 3: kill leader; the survivors elect a replacement autonomously.
+    (assert-ok "phase3 kill leader" (raft/raft-kill-node cluster leader-one))
+    (let ((leader-two (raft/raft-await-leader cluster 3000)))
+      (assert-ok "phase3 replacement leader"
+        (and (fx>= leader-two 0) (not (fx= leader-two leader-one))))
+      (assert-ok "phase3 replacement write" (raft/raft-kv-put cluster "after-kill" "committed" 2000))
+      (assert-ok "phase3 restart old leader" (raft/raft-restart-node cluster leader-one))
+      (assert-ok "phase3 old leader caught up"
+        (equal (raft/raft-kv-get cluster "after-kill" 2000) "committed"))
+      (assert-ok "phase3 single leader after restart" (await-single-leader cluster 5 3000)))
+    ;; Phase 4: partition putting the current leader in the minority (2 vs 3).
+    (let* ((old (raft/raft-await-leader cluster 3000))
+           (partner (if (fx= old 0) 1 0))
+           (minority (list old partner))
+           (majority (others 0 5 minority nil)))
+      (assert-ok "phase4 partition" (raft/raft-partition cluster minority majority))
+      (let ((maj-leader (raft/raft-await-leader cluster 3000)))
+        (assert-ok "phase4 leader in majority"
+          (and (fx>= maj-leader 0) (member maj-leader majority)))
+        (assert-ok "phase4 stale leader cannot commit write"
+          (not (raft/raft-kv-put-on cluster old "stale-minority" "uncommitted" 300)))
+        (assert-ok "phase4 stale leader cannot serve linearizable read"
+          (null (raft/raft-kv-get-on cluster old "k0" 300)))
+        (put-range cluster "p" 10 20)
+        (assert-ok "phase4 minority did not commit p19"
+          (not (has (raft/raftnodestate-kv (required-state cluster old)) "p19")))
+        (assert-ok "phase4 heal" (raft/raft-heal cluster)))
+      (assert-ok "phase4 single leader after heal" (await-single-leader cluster 5 3000))
+      (assert-ok "phase4 converged after heal" (await-converged cluster 5 3000))
+      (let ((healed-kv (raft/raftnodestate-kv (required-state cluster 0))))
+        (assert-converged cluster 0 5 healed-kv)
+        (assert-ok "phase4 committed p19" (equal (get healed-kv "p19") "v19"))
+        (assert-ok "phase4 stale minority write discarded everywhere"
+          (key-absent-everywhere cluster 0 5 "stale-minority"))))
+    ;; Phase 5: snapshot compaction + InstallSnapshot + post-snapshot AppendEntries catch-up.
+    (let* ((l5 (raft/raft-await-leader cluster 3000))
+           (lagger-id (if (fx= l5 4) 3 4)))
+      (assert-ok "phase5 isolate lagging node" (raft/raft-kill-node cluster lagger-id))
+      (assert-ok "phase5 write beyond lagger"
+        (raft/raft-kv-put cluster "snapshot-tail" "installed" 2000))
+      (assert-ok "phase5 compact leader" (raft/raft-snapshot cluster))
+      (assert-ok "phase5 post-snapshot write"
+        (raft/raft-kv-put cluster "post-snap" "replicated" 2000))
+      (let* ((leader-five (raft/raft-await-leader cluster 3000))
+             (leader-state (required-state cluster leader-five)))
+        (assert-ok "phase5 leader log compacted with short post-snap tail"
+          (and (fx> (raft/raftnodestate-snapshot-index leader-state) 0)
+               (fx>= (raft/raft-log-length leader-state) 1)
+               (fx<= (raft/raft-log-length leader-state) 2)))
+        (assert-ok "phase5 restart lagger" (raft/raft-restart-node cluster lagger-id))
+        (assert-ok "phase5 lagger converged" (await-converged cluster 5 3000))
+        (let ((lagger (required-state cluster lagger-id)))
+          (assert-ok "phase5 snapshot and post-snap installed on lagger"
+            (and (fx>= (raft/raftnodestate-snapshot-index lagger)
+                       (raft/raftnodestate-snapshot-index leader-state))
+                 (equal (get (raft/raftnodestate-kv lagger) "snapshot-tail") "installed")
+                 (equal (get (raft/raftnodestate-kv lagger) "post-snap") "replicated"))))))
+    (assert-converged cluster 0 5 (raft/raftnodestate-kv (required-state cluster 0)))
+    (assert-ok "cluster stop" (raft/raft-cluster-stop cluster))
+    t))
+
+;; Regression for HIGH #2: a write that only reached a minority leader must never resurface,
+;; even after the majority leader dies and the stale node may win a later election.
+(def- test-ghost-write () -> bool !actors
+  (let* ((c (raft/raft-cluster-start 5))
+         (l (raft/raft-leader c))
+         (p (if (fx= l 0) 1 0))
+         (maj (others 0 5 (list l p) nil)))
+    (assert-ok "ghost: put base" (raft/raft-kv-put c "base" "1" 1000))
+    (assert-ok "ghost: partition" (raft/raft-partition c (list l p) maj))
+    (let ((m (raft/raft-await-leader c 3000)))
+      (assert-ok "ghost: majority leader" (and (fx>= m 0) (member m maj)))
+      (assert-ok "ghost: minority put-on fails"
+        (not (raft/raft-kv-put-on c l "ghost" "boo" 300)))
+      (assert-ok "ghost: stale leader holds the uncommitted ghost entry"
+        (log-mentions (raft/raft-log-entries (required-state c l)) "ghost"))
+      (assert-ok "ghost: heal" (raft/raft-heal c))
+      (assert-ok "ghost: converged after heal" (await-converged c 5 3000))
+      (assert-ok "ghost: majority no-op truncated ghost on every replica"
+        (key-absent-everywhere c 0 5 "ghost"))
+      (assert-ok "ghost: get ghost nil after heal" (null (raft/raft-kv-get c "ghost" 2000)))
+      (assert-ok "ghost: kill majority leader" (raft/raft-kill-node c m))
+      (let ((m2 (raft/raft-await-leader c 3000)))
+        (assert-ok "ghost: new leader elected" (and (fx>= m2 0) (not (fx= m2 m))))
+        (assert-ok "ghost: put z" (raft/raft-kv-put c "z" "1" 2000))
+        (assert-ok "ghost: ghost never resurrected" (null (raft/raft-kv-get c "ghost" 2000)))
+        (assert-ok "ghost: base survives" (equal (raft/raft-kv-get c "base" 2000) "1"))
+        (assert-ok "ghost: no replica log contains ghost" (key-absent-everywhere c 0 5 "ghost"))))
+    (assert-ok "ghost: stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Regression for LOW #7: nodes left out of both partition lists form their own group, which
+;; elects a leader when it holds a majority.
+(def- test-unlisted-partition () -> bool !actors
+  (let* ((c (raft/raft-cluster-start 5))
+         (l (raft/raft-leader c))
+         (x (if (fx= l 0) 1 0))
+         (rest (others 0 5 (list l x) nil)))
+    (assert-ok "unlisted: partition singletons" (raft/raft-partition c (list l) (list x)))
+    (let ((m (raft/raft-await-leader c 3000)))
+      (assert-ok "unlisted: majority of unlisted nodes elects a leader"
+        (and (fx>= m 0) (member m rest)))
+      (assert-ok "unlisted: write commits in unlisted majority" (raft/raft-kv-put c "u" "1" 2000)))
+    (assert-ok "unlisted: heal" (raft/raft-heal c))
+    (assert-ok "unlisted: converged" (await-converged c 5 3000))
+    (assert-ok "unlisted: stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Drive puts and reads through deterministic drop/duplicate/reorder chaos on peer RPCs.
+(def- test-transport-chaos () -> bool !actors
+  (let ((c (raft/raft-cluster-start 5)))
+    (assert-ok "chaos: enable" (raft/raft-set-chaos c 7 5 3))
+    (put-range c "c" 0 40)
+    (get-range c "c" 0 40)
+    (assert-ok "chaos: cas under chaos" (raft/raft-kv-cas c "c0" "v0" "w0" 2000))
+    (let ((stats (raft/raft-chaos-stats c)))
+      (assert-ok "chaos: stats available" (not (null stats)))
+      (let ((s (if (null stats) (vec 0 0 0 0) stats)))
+        (assert-ok "chaos: messages were dropped, duplicated, and reordered"
+          (and (fx> (at s 0) 0) (fx> (at s 1) 0) (fx> (at s 2) 0) (fx> (at s 3) 0)))))
+    (assert-ok "chaos: disable" (raft/raft-set-chaos c 0 0 0))
+    (assert-ok "chaos: converged" (await-converged c 5 3000))
+    (let ((kv (raft/raftnodestate-kv (required-state c 0))))
+      (assert-converged c 0 5 kv)
+      (assert-ok "chaos: all 40 keys present" (fx= (len kv) 40))
+      (assert-ok "chaos: cas applied once" (equal (get kv "c0") "w0")))
+    (assert-ok "chaos: stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Submit count sequential puts and return the number acknowledged.
+(def- put-many ((c raft/RaftCluster) (i i64) (n i64) (acc i64)) -> i64 !actors
+  (if (fx>= i n)
+    acc
+    (put-many c (fx+ i 1) n
+      (if (raft/raft-kv-put c (cat "t" (str i)) (str i) 2000) (fx+ acc 1) acc))))
+
+;; Throughput sanity: 500 sequential linearizable puts on a 5-node cluster, with compaction.
+(def- test-throughput () -> i64 (!io !actors)
+  (let* ((c (raft/raft-cluster-start 5))
+         (t0 (sys-time-ns))
+         (acked (put-many c 0 500 0))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-ok "throughput: all 500 puts acknowledged" (fx= acked 500))
+    (assert-ok "throughput: 500 puts complete in under 10 s" (fx< ms 10000))
+    (assert-ok "throughput: converged" (await-converged c 5 3000))
+    (let ((st (required-state c (raft/raft-leader c))))
+      (assert-ok "throughput: automatic compaction bounded the leader log"
+        (and (fx> (raft/raftnodestate-snapshot-index st) 0)
+             (fx< (raft/raft-log-length st) 300)))
+      (assert-ok "throughput: last key readable" (equal (raft/raft-kv-get c "t499" 2000) "499")))
+    (assert-ok "throughput: stop" (raft/raft-cluster-stop c))
+    ms))
+
+;; Single-replica cluster commits and reads through the same actor pipeline.
+(def- test-single-node () -> bool !actors
+  (let ((c (raft/raft-cluster-start 1)))
+    (assert-ok "single: leader" (fx= (raft/raft-leader c) 0))
+    (assert-ok "single: put" (raft/raft-kv-put c "s" "1" 1000))
+    (assert-ok "single: get" (equal (raft/raft-kv-get c "s" 1000) "1"))
+    (assert-ok "single: stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Run pure Raft unit tests, then every cluster scenario on autonomous replica actors.
+(def xa-cli-main () -> i64 (!io !actors)
+  (test-figure8-commit)
+  (test-term-and-vote-rules)
+  (test-log-truncation-rules)
+  (test-snapshot-rules)
+  (test-noop-and-read-index)
+  (test-log-scaling)
+  (test-single-node)
+  (test-stale-reply-correlation)
+  (test-three-node-cluster)
+  (test-five-node-chaos)
+  (test-ghost-write)
+  (test-unlisted-partition)
+  (test-transport-chaos)
+  (let ((ms (test-throughput)))
+    (print (cat "PASS t35_acr_raft_kv: unit=6 single=ok correlation=ok 3node=ok failover=ok "
+                "partition=ok ghost=ok unlisted=ok chaos=ok snapshot=ok put500=" (str ms) "ms"))
+    0))

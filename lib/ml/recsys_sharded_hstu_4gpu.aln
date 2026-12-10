@@ -1,0 +1,1193 @@
+;;; lib/ml/recsys_sharded_hstu_4gpu.aln -- 4-GPU Hybrid Parallel Sharded HSTU + TBE RecSys Engine
+;;;
+;;; Combines model-parallel sharded Table-Batched Embeddings (TBE + RowWiseAdagrad) with a
+;;; data-parallel HSTU causal SiLU sequence encoder (Q/K/V projections -> native HSTU_ATTN_FWD/BWD
+;;; -> O projection -> last-token pooling -> Top MLP -> BCE) across W=1 or W=4 GPUs:
+;;;   - Forward overlap: sharded TBE AllToAll on dedicated nccl_comm_stream overlaps HSTU forward.
+;;;   - Backward overlap: embedding grad AllToAll overlaps HSTU backward + grad bucket pack;
+;;;     dense+HSTU grad AllReduce (mean) overlaps sparse TBE RowWiseAdagrad backward.
+;;;   - Optional BF16 wire compression (comm-bf16) halves NVLink traffic for AllToAll & AllReduce.
+;;;   - Full CUDA Graph capture & replay on every compute segment.
+
+(module ml.recsys_sharded_hstu_4gpu
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.dist_4gpu :as d4)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_interact_bmm :as bmm)
+  (import ml.cuda_jagged_attn :as ja)
+  (import ml.plan_jagged_wire :as pw)
+  (import ml.cuda_jagged_plan :as jp)
+  (import ml.recsys_sharded_4gpu :as rs4)
+  (import ml.recsys_sharded_opts :as sopt)
+  (import ml.recsys_sharded_ops :as sops)
+  (export ShardedHstuCfg make-shardedhstucfg shardedhstucfg-p
+          shardedhstucfg-b-global shardedhstucfg-seq-len shardedhstucfg-num-heads
+          shardedhstucfg-head-dim shardedhstucfg-emb-dim shardedhstucfg-table-sizes
+          shardedhstucfg-pool shardedhstucfg-over-dims
+          shardedhstucfg-lr-sparse shardedhstucfg-eps-sparse
+          shardedhstucfg-lr-dense shardedhstucfg-wd-dense shardedhstucfg-fast-fill
+          ShardedHstuJagged make-shardedhstujagged shardedhstujagged-p
+          shardedhstujagged-cfg shardedhstujagged-gid-infer shardedhstujagged-out-h
+          shardedhstujagged-bwd-graph shardedhstujagged-total-l shardedhstujagged-max-seq-len
+          shardedhstujagged-cu-h
+          ShardedHstu make-shardedhstu shardedhstu-p
+          shardedhstu-sess shardedhstu-pg-id shardedhstu-rank shardedhstu-world-size
+          shardedhstu-overlap shardedhstu-comm-bf16
+          shardedhstu-use-i32-csr shardedhstu-use-fused-optim shardedhstu-csr-buf
+          shardedhstu-fused-optim shardedhstu-jagged
+          shardedhstu-b-global shardedhstu-b-local shardedhstu-t-global shardedhstu-t-local
+          shardedhstu-total-dense-params shardedhstu-tables-h shardedhstu-loss-h
+          sharded-hstu-init! sharded-hstu-init-v2! sharded-hstu-free!
+          sharded-hstu-update-csr! sharded-hstu-update-csr-i64! sharded-hstu-optim-stats!
+          sharded-hstu-update-cu! sharded-hstu-jagged-infer-step!
+          sharded-hstu-train-step! sharded-hstu-read-loss!
+          sharded-hstu-dump-dense-weights! sharded-hstu-dump-tables!)
+
+  (struct ShardedHstuCfg
+    (b-global i64)
+    (seq-len i64)
+    (num-heads i64)
+    (head-dim i64)
+    (emb-dim i64)
+    (table-sizes (list i64))
+    (pool i64)
+    (over-dims (list i64))
+    (lr-sparse f64)
+    (eps-sparse f64)
+    (lr-dense f64)
+    (wd-dense f64)
+    (fast-fill bool))
+
+  (struct HstuBlock
+    (wq rs4/LinLayer)
+    (wk rs4/LinLayer)
+    (wv rs4/LinLayer)
+    (wo rs4/LinLayer)
+    (wrepr rs4/LinLayer)
+    (cu-h i64)
+    (lse-h i64)
+    (attn-out-h i64)
+    (d-attn-out-h i64)
+    (dq-h i64)
+    (dk-h i64)
+    (dv-h i64)
+    (last-tok-h i64)
+    (d-last-tok-h i64)
+    (d-out-seq-h i64)
+    (zero-seq-h i64))
+
+  ;; Compiled variable-length packed jagged HSTU infer + backward CUDA Graphs using trained weights.
+  (struct ShardedHstuJagged
+    (cfg pw/JaggedHstuCfg)
+    (gid-infer i64)
+    (out-h i64)
+    (bwd-graph jp/JaggedHstuBwdGraph)
+    (total-l i64)
+    (max-seq-len i64)
+    (cu-h i64)
+    (gid-bwd-pre i64)
+    (gid-bwd-post i64))
+
+  (struct ShardedHstu
+    (sess rt/RtSession)
+    (pg-id i64)
+    (rank i64)
+    (world-size i64)
+    (overlap bool)
+    (comm-bf16 bool)
+    (b-global i64)
+    (b-local i64)
+    (t-global i64)
+    (t-local i64)
+    (seq-len i64)
+    (num-heads i64)
+    (head-dim i64)
+    (d-model i64)
+    (emb-dim i64)
+    (f-cnt i64)
+    (total-rows-local i64)
+    (total-dense-params i64)
+    (tables-h i64)
+    (row-acc-h i64)
+    (tbe-local-out-h i64)
+    (emb-fwd-recv-h i64)
+    (emb-grad-send-h i64)
+    (tbe-dout-in-h i64)
+    (grad-bucket-h i64)
+    (grad-bucket-synced-h i64)
+    (all-f-h i64)
+    (d-all-f-h i64)
+    (d-repr-h i64)
+    (dlogits-h i64)
+    (loss-h i64)
+    (step-buf-h i64)
+    (all-dense-ls (list rs4/LinLayer))
+    (gid-tbe-fwd i64)
+    (gid-hstu-fwd i64)
+    (gid-top-fb i64)
+    (gid-hstu-bwd-pack i64)
+    (gid-sparse-poison i64)
+    (gid-dense-adam i64)
+    (gid-tbe-bwd i64)
+    (use-i32-csr bool)
+    (use-fused-optim bool)
+    (csr-buf sops/ShardedCsrBuf)
+    (fused-optim (? sops/ShardedFusedOptim))
+    (jagged (? ShardedHstuJagged)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small pure & deterministic data helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwraps an (ok . val) result or raises a contextual fatal error.
+  (def- must ((r (pair sym any)) (ctx str)) -> any !io
+    (if (eq (car r) 'ok)
+      (cdr r)
+      (error (cat "recsys_sharded_hstu_4gpu FATAL [" ctx "]: " (str (cdr r))))))
+
+  ;; Drops the first n elements from an i64 list.
+  (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
+
+  ;; Takes the first n elements from an i64 list preserving order.
+  (def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Rounds x up to a power of two (minimum 64).
+  (def- next-pow2-go ((p i64) (x i64)) -> i64
+    (if (fx>= p x) p (next-pow2-go (fx* p 2) x)))
+
+  ;; Deterministic stateless hash -> [-scale, scale], identical across ranks.
+  (def- hash-f32 ((key i64) (scale f64)) -> f64
+    (let* ((k0 (fxand (fx+ (fx* (fxand key 1073741823) 48271) 13579) 2147483647))
+           (k1 (fxand (fx+ (fx* (fxand k0 1073741823) 16807) 97531) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod k1 20000)) 10000.0) 1.0)))
+      (f64* u scale)))
+
+  ;; Deterministic stateless bag index in [0, v) depending only on (t-global, b-global, p).
+  (def- hash-bag-idx ((t-global i64) (b-global i64) (p i64) (v i64)) -> i64
+    (let* ((st0 (fxand (fx+ (fx+ (fx* b-global 7919) (fx* t-global 104729))
+                            (fx+ (fx* p 3571) 12345))
+                       1073741823))
+           (st1 (fxand (fx+ (fx* st0 48271) 13579) 2147483647)))
+      (fxmod st1 v)))
+
+  ;; Fills a !f32-vec with deterministic seeded values.
+  (def- fill-seeded-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !f32-vec) (put v i (hash-f32 (fx+ seed i) scale))))
+        (fill-seeded-loop v1 (fx+ i 1) n seed scale))))
+
+  ;; Creates a seeded f32-vec of length n.
+  (def- make-seeded-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+    (let (((v !f32-vec) (f32-vec-make n 0.0)))
+      (fill-seeded-loop v 0 n seed scale)))
+
+  ;; Fills one sequence input slice for global samples [b-start, b-start + b-local).
+  (def- fill-seq-x-loop ((v !f32-vec) (i i64) (n i64) (off i64)) -> !f32-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !f32-vec) (put v i (hash-f32 (fx+ 503 (fx+ off i)) 0.25))))
+        (fill-seq-x-loop v1 (fx+ i 1) n off))))
+
+  ;; Builds the deterministic HSTU sequence input tensor [b-local * seq-len, d-model].
+  (def- make-seq-x-vec ((b-start i64) (b-local i64) (seq-len i64) (d-model i64)) -> f32-vec
+    (let* ((per-sample (fx* seq-len d-model))
+           (n (fx* b-local per-sample))
+           ((v !f32-vec) (f32-vec-make n 0.0)))
+      (fill-seq-x-loop v 0 n (fx* b-start per-sample))))
+
+  ;; Fills alternating binary labels for samples [b-start, b-start + b-local).
+  (def- fill-labels-loop ((v !f32-vec) (i i64) (n i64) (b-start i64)) -> !f32-vec
+    (if (fx>= i n)
+      v
+      (let (((v1 !f32-vec) (put v i (if (fx= (fxmod (fx+ b-start i) 2) 0) 1.0 0.0))))
+        (fill-labels-loop v1 (fx+ i 1) n b-start))))
+
+  ;; Builds deterministic binary labels of length b-local.
+  (def- make-labels-vec ((b-start i64) (b-local i64)) -> f32-vec
+    (let (((v !f32-vec) (f32-vec-make b-local 0.0)))
+      (fill-labels-loop v 0 b-local b-start)))
+
+  ;; Fills one embedding row deterministically from (t-g, r, d).
+  (def- fill-tbl-d ((v !f32-vec) (off i64) (t-g i64) (r i64) (d i64) (emb-dim i64)) -> !f32-vec
+    (if (fx>= d emb-dim)
+      v
+      (let* ((key (fx+ (fx+ (fx* t-g 100003) (fx* r 997)) (fx+ (fx* d 31) 101)))
+             ((v1 !f32-vec) (put v (fx+ off d) (hash-f32 key 0.05))))
+        (fill-tbl-d v1 off t-g r (fx+ d 1) emb-dim))))
+
+  ;; Fills all rows of one embedding table.
+  (def- fill-tbl-r ((v !f32-vec) (off i64) (t-g i64) (r i64) (rows i64) (emb-dim i64)) -> !f32-vec
+    (if (fx>= r rows)
+      v
+      (let (((v1 !f32-vec) (fill-tbl-d v off t-g r 0 emb-dim)))
+        (fill-tbl-r v1 (fx+ off emb-dim) t-g (fx+ r 1) rows emb-dim))))
+
+  ;; Fills all local tables in shard order.
+  (def- fill-tbls-t ((v !f32-vec) (off i64) (t-g i64) (ts (list i64)) (emb-dim i64)) -> !f32-vec
+    (if (null ts)
+      v
+      (let* ((rows (car ts))
+             ((v1 !f32-vec) (fill-tbl-r v off t-g 0 rows emb-dim)))
+        (fill-tbls-t v1 (fx+ off (fx* rows emb-dim)) (fx+ t-g 1) (cdr ts) emb-dim))))
+
+  ;; Builds deterministic table shard weights matching 1-GPU unsharded layout.
+  (def- make-tables-vec ((t-start i64) (local-ts (list i64)) (total-rows i64) (emb-dim i64)) -> f32-vec
+    (let (((v !f32-vec) (f32-vec-make (fx* total-rows emb-dim) 0.0)))
+      (fill-tbls-t v 0 t-start local-ts emb-dim)))
+
+  ;; Computes prefix row offsets for local embedding tables.
+  (def- fill-row-offs ((ts (list i64)) (v !i64-vec) (i i64) (cur i64)) -> (pair i64 i64-vec)
+    (if (null ts)
+      (cons cur v)
+      (let (((v1 !i64-vec) (put v i cur)))
+        (fill-row-offs (cdr ts) v1 (fx+ i 1) (fx+ cur (car ts))))))
+
+  ;; Populates uniform CSR offsets.
+  (def- fill-offsets ((v !i32-vec) (k i64) (total-bags i64) (pool i64)) -> !i32-vec
+    (if (fx> k total-bags)
+      v
+      (let (((v1 !i32-vec) (put v k (fx* k pool))))
+        (fill-offsets v1 (fx+ k 1) total-bags pool))))
+
+  ;; Populates bag indices for one bag (t-g, b-g).
+  (def- fill-idx-p ((v !i32-vec) (off i64) (p i64) (pool i64) (t-g i64) (b-g i64) (rows i64)) -> !i32-vec
+    (if (fx>= p pool)
+      v
+      (let (((v1 !i32-vec) (put v (fx+ off p) (hash-bag-idx t-g b-g p rows))))
+        (fill-idx-p v1 off (fx+ p 1) pool t-g b-g rows))))
+
+  ;; Populates bag indices across the global batch for one table.
+  (def- fill-idx-b ((v !i32-vec) (off i64) (b-g i64) (b-global i64) (pool i64) (t-g i64) (rows i64)) -> !i32-vec
+    (if (fx>= b-g b-global)
+      v
+      (let (((v1 !i32-vec) (fill-idx-p v off 0 pool t-g b-g rows)))
+        (fill-idx-b v1 (fx+ off pool) (fx+ b-g 1) b-global pool t-g rows))))
+
+  ;; Populates bag indices for all local tables.
+  (def- fill-idx-t ((v !i32-vec) (off i64) (t-g i64) (ts (list i64)) (b-global i64) (pool i64)) -> !i32-vec
+    (if (null ts)
+      v
+      (let* ((rows (car ts))
+             ((v1 !i32-vec) (fill-idx-b v off 0 b-global pool t-g rows)))
+        (fill-idx-t v1 (fx+ off (fx* b-global pool)) (fx+ t-g 1) (cdr ts) b-global pool))))
+
+  ;; Writes a 32-bit little-endian integer into !u8-vec.
+  (def- put-u32-le! ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
+    (let* (((v1 !u8-vec) (put v off (fxand u 255)))
+           ((v2 !u8-vec) (put v1 (fx+ off 1) (fxand (fxshr u 8) 255)))
+           ((v3 !u8-vec) (put v2 (fx+ off 2) (fxand (fxshr u 16) 255))))
+      (put v3 (fx+ off 3) (fxand (fxshr u 24) 255))))
+
+  ;; Packs an i64-vec into little-endian bytes.
+  (def- pack-i64-loop ((iv i64-vec) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((u (i64-vec-ref iv i))
+             ((b1 !u8-vec) (put-u32-le! buf (fx* i 8) (fxand u 4294967295)))
+             ((b2 !u8-vec) (put-u32-le! b1 (fx+ (fx* i 8) 4) (fxand (fxshr u 32) 4294967295))))
+        (pack-i64-loop iv b2 (fx+ i 1) n))))
+
+  ;; Uploads an i64-vec via binary RPC.
+  (def- upload-i64! ((sess rt/RtSession) (iv i64-vec) (ctx str)) -> i64 (!io !fs !net !try)
+    (let* ((n (i64-vec-len iv))
+           ((buf !u8-vec) (u8-vec-make (fx* n 8) 0)))
+      (must (rt/rt-upload-bytes sess "i64" n (pack-i64-loop iv buf 0 n)) ctx)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Linear layer & HSTU block GPU ops (FP32 compute, CUDA-Graph-capturable)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates one FP32 Linear layer for batch rows.
+  (def- alloc-lin! ((sess rt/RtSession) (batch i64) (in-d i64) (out-d i64)
+                    (do-relu bool) (seed i64)) -> rs4/LinLayer (!io !fs !net !try)
+    (let* ((wn (fx* out-d in-d))
+           (w (must (rt/rt-upload-f32 sess (make-seeded-f32 wn seed 0.04)) "up lin w"))
+           (b (must (rt/rt-fill sess 'f32 out-d 0.0) "fill lin b"))
+           (mw (must (rt/rt-fill sess 'f32 wn 0.0) "fill mw"))
+           (vw (must (rt/rt-fill sess 'f32 wn 0.0) "fill vw"))
+           (mb (must (rt/rt-fill sess 'f32 out-d 0.0) "fill mb"))
+           (vb (must (rt/rt-fill sess 'f32 out-d 0.0) "fill vb"))
+           (dw (must (cg/cg-alloc! sess "f32" wn) "alloc dw"))
+           (db (must (cg/cg-alloc! sess "f32" out-d) "alloc db"))
+           (pre (must (cg/cg-alloc! sess "f32" (fx* batch out-d)) "alloc pre"))
+           (act (must (cg/cg-alloc! sess "f32" (fx* batch out-d)) "alloc act"))
+           (dpre (must (cg/cg-alloc! sess "f32" (fx* batch out-d)) "alloc dpre"))
+           (din (must (cg/cg-alloc! sess "f32" (fx* batch in-d)) "alloc din")))
+      (rs4/make-linlayer in-d out-d do-relu w b 0 0 mw vw mb vb dw db pre act dpre din)))
+
+  ;; Allocates a sequential MLP stack matching dims.
+  (def- alloc-mlp! ((sess rt/RtSession) (batch i64) (dims (list i64)) (in-d i64)
+                    (sd i64) (acc (list rs4/LinLayer))) -> (list rs4/LinLayer) (!io !fs !net !try)
+    (if (null dims)
+      (reverse acc)
+      (let* ((out-d (car dims))
+             (do-relu (not (null (cdr dims))))
+             (l (alloc-lin! sess batch in-d out-d do-relu sd)))
+        (alloc-mlp! sess batch (cdr dims) out-d (fx+ sd 100003) (cons l acc)))))
+
+  ;; Counts total scalar parameters across a list of LinLayers.
+  (def- count-params ((ls (list rs4/LinLayer)) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (let ((l (car ls)))
+        (count-params (cdr ls) (fx+ acc (fx+ (fx* (rs4/linlayer-out-d l) (rs4/linlayer-in-d l))
+                                             (rs4/linlayer-out-d l)))))))
+
+  ;; Runs one Linear + Bias + optional ReLU forward layer.
+  (def- lin-fwd! ((sess rt/RtSession) (l rs4/LinLayer) (x-h i64) (b i64)) -> i64 (!io !fs !net !try)
+    (must (cg/cg-gemm-into! sess x-h (rs4/linlayer-w l) (rs4/linlayer-pre l)
+                            b (rs4/linlayer-out-d l) (rs4/linlayer-in-d l) nil t) "hstu lin fwd gemm")
+    (must (cg/cg-bias-relu-fwd! sess (rs4/linlayer-pre l) (rs4/linlayer-b l) (rs4/linlayer-act l)
+                                b (rs4/linlayer-out-d l) (rs4/linlayer-do-relu l)) "hstu lin fwd bias")
+    (rs4/linlayer-act l))
+
+  ;; Runs forward across an MLP layer list.
+  (def- mlp-fwd! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (x i64) (b i64)) -> i64 (!io !fs !net !try)
+    (if (null ls) x (mlp-fwd! sess (cdr ls) (lin-fwd! sess (car ls) x b) b)))
+
+  ;; Collects layer input handles in forward order.
+  (def- mlp-ins ((ls (list rs4/LinLayer)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null ls) (reverse acc) (mlp-ins (cdr ls) (rs4/linlayer-act (car ls)) (cons cur acc))))
+
+  ;; Runs one Linear + optional ReLU backward layer.
+  (def- lin-bwd! ((sess rt/RtSession) (l rs4/LinLayer) (x-h i64) (dy-h i64) (b i64)
+                  (need-din bool)) -> i64 (!io !fs !net !try)
+    (must (cg/cg-relu-bias-bwd! sess (rs4/linlayer-act l) dy-h (rs4/linlayer-dpre l) (rs4/linlayer-db l)
+                                b (rs4/linlayer-out-d l) (rs4/linlayer-do-relu l)) "hstu lin bwd relu")
+    (must (cg/cg-gemm-into! sess (rs4/linlayer-dpre l) x-h (rs4/linlayer-dw l)
+                            (rs4/linlayer-out-d l) (rs4/linlayer-in-d l) b t nil) "hstu lin bwd dw")
+    (if need-din
+      (must (cg/cg-gemm-into! sess (rs4/linlayer-dpre l) (rs4/linlayer-w l) (rs4/linlayer-din l)
+                              b (rs4/linlayer-in-d l) (rs4/linlayer-out-d l) nil nil) "hstu lin bwd din")
+      nil)
+    (rs4/linlayer-din l))
+
+  ;; Runs backward across reversed MLP layers.
+  (def- mlp-bwd! ((sess rt/RtSession) (rls (list rs4/LinLayer)) (rins (list i64))
+                  (dy i64) (b i64) (need-first bool)) -> i64 (!io !fs !net !try)
+    (if (null rls)
+      dy
+      (let* ((need-din (if (null (cdr rls)) need-first t))
+             (next-dy (lin-bwd! sess (car rls) (car rins) dy b need-din)))
+        (mlp-bwd! sess (cdr rls) (cdr rins) next-dy b need-first))))
+
+  ;; Packs all layer dw and db into flat grad-bucket.
+  (def- pack-grads! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (bucket-h i64)
+                     (total i64) (off i64)) -> i64 (!io !net !try)
+    (if (null ls)
+      off
+      (let* ((l (car ls))
+             (wn (fx* (rs4/linlayer-out-d l) (rs4/linlayer-in-d l)))
+             (bn (rs4/linlayer-out-d l)))
+        (must (cg/cg-copy-2d-slice! sess (rs4/linlayer-dw l) bucket-h 1 wn 0 total off wn) "pack dw")
+        (must (cg/cg-copy-2d-slice! sess (rs4/linlayer-db l) bucket-h 1 bn 0 total (fx+ off wn) bn) "pack db")
+        (pack-grads! sess (cdr ls) bucket-h total (fx+ off (fx+ wn bn))))))
+
+  ;; Unpacks flat synced grad-bucket back into each layer's dw and db.
+  (def- unpack-grads! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (bucket-h i64)
+                       (total i64) (off i64)) -> i64 (!io !net !try)
+    (if (null ls)
+      off
+      (let* ((l (car ls))
+             (wn (fx* (rs4/linlayer-out-d l) (rs4/linlayer-in-d l)))
+             (bn (rs4/linlayer-out-d l)))
+        (must (cg/cg-copy-2d-slice! sess bucket-h (rs4/linlayer-dw l) 1 total off wn 0 wn) "unpack dw")
+        (must (cg/cg-copy-2d-slice! sess bucket-h (rs4/linlayer-db l) 1 total (fx+ off wn) bn 0 bn) "unpack db")
+        (unpack-grads! sess (cdr ls) bucket-h total (fx+ off (fx+ wn bn))))))
+
+  ;; Runs fused Adam across all layers.
+  (def- mlp-adam! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (step-buf i64)
+                   (lr f64) (wd f64)) -> any (!io !net !try)
+    (if (null ls)
+      nil
+      (let ((l (car ls)))
+        (must (cg/cg-adam-step! sess (rs4/linlayer-w l) (rs4/linlayer-dw l)
+                                (rs4/linlayer-mw l) (rs4/linlayer-vw l)
+                                step-buf lr 0.9 0.999 0.00000001 wd t) "hstu adam w")
+        (must (cg/cg-adam-step! sess (rs4/linlayer-b l) (rs4/linlayer-db l)
+                                (rs4/linlayer-mb l) (rs4/linlayer-vb l)
+                                step-buf lr 0.9 0.999 0.00000001 wd t) "hstu adam b")
+        (mlp-adam! sess (cdr ls) step-buf lr wd))))
+
+  ;; Builds deterministic packed jagged sequence inputs [total-l, d-model].
+  (def- make-jagged-seq-x-vec ((b-start i64) (total-l i64) (d-model i64)) -> f32-vec
+    (let* ((n (fx* total-l d-model))
+           ((v !f32-vec) (f32-vec-make n 0.0)))
+      (fill-seq-x-loop v 0 n (fx* b-start d-model))))
+
+  ;; Converts LinLayer list into pure ShardedParamDesc descriptors for CR14-W2 fused optimizer.
+  (def- hstu-linlayers->descs ((ls (list rs4/LinLayer)) (acc (list sopt/ShardedParamDesc)))
+    -> (list sopt/ShardedParamDesc)
+    (if (null ls)
+      (reverse acc)
+      (let* ((l (car ls))
+             (wn (fx* (rs4/linlayer-out-d l) (rs4/linlayer-in-d l)))
+             (bn (rs4/linlayer-out-d l)))
+        (hstu-linlayers->descs
+          (cdr ls)
+          (cons (sopt/make-shardedparamdesc
+                  (rs4/linlayer-w l) 0 (rs4/linlayer-dw l) (rs4/linlayer-mw l) (rs4/linlayer-vw l) wn
+                  (rs4/linlayer-b l) 0 (rs4/linlayer-db l) (rs4/linlayer-mb l) (rs4/linlayer-vb l) bn)
+                acc)))))
+
+  ;; Allocates the HSTU sequence encoder block and its GPU scratch buffers for fixed or jagged lengths.
+  (def- alloc-hstu-block! ((sess rt/RtSession) (b-local i64) (tot-tok i64) (lens (list i64))
+                           (num-heads i64) (d-model i64) (emb-dim i64)) -> HstuBlock (!io !fs !net !try)
+    (let* ((tot-elems (fx* tot-tok d-model))
+           (wq (alloc-lin! sess tot-tok d-model d-model nil 310001))
+           (wk (alloc-lin! sess tot-tok d-model d-model nil 410003))
+           (wv (alloc-lin! sess tot-tok d-model d-model nil 510007))
+           (wo (alloc-lin! sess tot-tok d-model d-model nil 610011))
+           (wrepr (alloc-lin! sess b-local d-model emb-dim t 710017))
+           (cu-h (must (ja/ja-upload-cu! sess lens) "up cu_seqlens"))
+           (lse-h (must (cg/cg-alloc! sess "f32" (fx* num-heads tot-tok)) "hstu lse"))
+           (attn-out-h (must (cg/cg-alloc! sess "f32" tot-elems) "hstu attn_out"))
+           (d-attn-out-h (must (cg/cg-alloc! sess "f32" tot-elems) "hstu d_attn_out"))
+           (dq-h (must (cg/cg-alloc! sess "f32" tot-elems) "hstu dq"))
+           (dk-h (must (cg/cg-alloc! sess "f32" tot-elems) "hstu dk"))
+           (dv-h (must (cg/cg-alloc! sess "f32" tot-elems) "hstu dv"))
+           (last-tok-h (must (cg/cg-alloc! sess "f32" (fx* b-local d-model)) "hstu last_tok"))
+           (d-last-tok-h (must (cg/cg-alloc! sess "f32" (fx* b-local d-model)) "hstu d_last_tok"))
+           (d-out-seq-h (must (cg/cg-alloc! sess "f32" tot-elems) "hstu d_out_seq"))
+           (zero-seq-h (must (rt/rt-fill sess 'f32 tot-elems 0.0) "hstu zero_seq")))
+      (make-hstublock wq wk wv wo wrepr cu-h lse-h attn-out-h d-attn-out-h
+                      dq-h dk-h dv-h last-tok-h d-last-tok-h d-out-seq-h zero-seq-h)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compute segment emitters (CUDA-Graph-capturable)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits TBE forward into all-f (W=1) or tbe-local-out (W>1).
+  (def- emit-tbe-fwd! ((sess rt/RtSession) (world-size i64) (tables-h i64) (row-offs-h i64)
+                       (indices-h i64) (offsets-h i64) (all-f-h i64) (tbe-local-out-h i64)
+                       (b-global i64) (t-local i64) (emb-dim i64) (f-cnt i64)) -> any (!io !net !try)
+    (if (fx= world-size 1)
+      (must (cg/cg-tbe-fwd! sess tables-h row-offs-h indices-h offsets-h all-f-h
+                            b-global t-local emb-dim f-cnt 1 nil) "hstu tbe_fwd 1gpu")
+      (must (cg/cg-tbe-fwd! sess tables-h row-offs-h indices-h offsets-h tbe-local-out-h
+                            b-global t-local emb-dim t-local 0 nil) "hstu tbe_fwd mgpu")))
+
+  ;; Emits HSTU sequence forward -> last-token pool -> repr proj -> slot 0 of all-f.
+  (def- emit-hstu-fwd! ((sess rt/RtSession) (blk HstuBlock) (seq-x-h i64) (all-f-h i64)
+                        (b-local i64) (seq-len i64) (num-heads i64) (head-dim i64)
+                        (d-model i64) (f-cnt i64) (emb-dim i64)) -> any (!io !fs !net !try)
+    (let* ((tot-tok (fx* b-local seq-len))
+           (q-h (lin-fwd! sess (hstublock-wq blk) seq-x-h tot-tok))
+           (k-h (lin-fwd! sess (hstublock-wk blk) seq-x-h tot-tok))
+           (v-h (lin-fwd! sess (hstublock-wv blk) seq-x-h tot-tok))
+           (alpha (ja/ja-hstu-alpha head-dim))
+           (_a (must (ja/ja-varlen-fwd! sess q-h k-h v-h (hstublock-cu-h blk) (hstublock-cu-h blk)
+                                        (hstublock-attn-out-h blk) (hstublock-lse-h blk)
+                                        num-heads num-heads head-dim alpha t) "hstu varlen_attn_fwd"))
+           (o-h (lin-fwd! sess (hstublock-wo blk) (hstublock-attn-out-h blk) tot-tok))
+           (seq-stride (fx* seq-len d-model))
+           (last-off (fx* (fx- seq-len 1) d-model))
+           (_p (must (cg/cg-copy-2d-slice! sess o-h (hstublock-last-tok-h blk)
+                                           b-local seq-stride last-off d-model 0 d-model) "pool last tok"))
+           (repr-h (lin-fwd! sess (hstublock-wrepr blk) (hstublock-last-tok-h blk) b-local)))
+      (must (cg/cg-copy-2d-to-3d! sess repr-h all-f-h b-local f-cnt emb-dim 0) "repr->all_f")))
+
+  ;; Emits top fwd+bwd: unpack pooled embs, Top MLP fwd, BCE, Top MLP bwd, split d_repr & emb grad pack.
+  (def- emit-top-fb! ((sess rt/RtSession) (world-size i64) (emb-fwd-recv-h i64) (emb-grad-send-h i64)
+                      (all-f-h i64) (d-all-f-h i64) (d-repr-h i64) (labels-h i64)
+                      (dlogits-h i64) (loss-h i64) (over-ls (list rs4/LinLayer))
+                      (b-local i64) (t-local i64) (f-cnt i64) (emb-dim i64)
+                      (emb-grad-scale f64)) -> any (!io !fs !net !try)
+    (if (fx> world-size 1)
+      (must (bmm/sharded-unpack! sess emb-fwd-recv-h all-f-h
+                                 world-size b-local t-local emb-dim f-cnt 1) "hstu unpack embs")
+      nil)
+    (let* ((logits-h (mlp-fwd! sess over-ls all-f-h b-local))
+           (_ (must (cg/cg-bce-fwd-bwd! sess logits-h labels-h dlogits-h loss-h b-local 1.0) "hstu bce"))
+           (o-ins (mlp-ins over-ls all-f-h nil))
+           (d-in (mlp-bwd! sess (reverse over-ls) (reverse o-ins) dlogits-h b-local t))
+           (_c (must (cg/cg-copy-into! sess d-in d-all-f-h) "copy d_all_f"))
+           (_r (must (cg/cg-copy-3d-to-2d! sess d-all-f-h d-repr-h b-local f-cnt emb-dim 0) "d_all_f->d_repr")))
+      (if (fx> world-size 1)
+        (must (bmm/sharded-pack-scaled! sess d-all-f-h emb-grad-send-h
+                                        world-size b-local t-local emb-dim f-cnt 1 emb-grad-scale)
+              "hstu pack emb grads")
+        0)))
+
+  ;; Emits HSTU backward (repr -> unpool -> O -> HSTU_ATTN_BWD -> Q/K/V) and packs all dense grads.
+  (def- emit-hstu-bwd-pack! ((sess rt/RtSession) (world-size i64) (blk HstuBlock) (seq-x-h i64)
+                             (d-repr-h i64) (all-dense-ls (list rs4/LinLayer)) (grad-bucket-h i64)
+                             (b-local i64) (seq-len i64) (num-heads i64) (head-dim i64)
+                             (d-model i64) (total-dense-params i64)) -> any (!io !fs !net !try)
+    (let* ((tot-tok (fx* b-local seq-len))
+           (d-last (lin-bwd! sess (hstublock-wrepr blk) (hstublock-last-tok-h blk) d-repr-h b-local t))
+           (seq-stride (fx* seq-len d-model))
+           (last-off (fx* (fx- seq-len 1) d-model))
+           (_z (must (cg/cg-copy-into! sess (hstublock-zero-seq-h blk) (hstublock-d-out-seq-h blk)) "zero d_out_seq"))
+           (_u (must (cg/cg-copy-2d-slice! sess d-last (hstublock-d-out-seq-h blk)
+                                           b-local d-model 0 seq-stride last-off d-model) "unpool last tok"))
+           (d-attn (lin-bwd! sess (hstublock-wo blk) (hstublock-attn-out-h blk)
+                             (hstublock-d-out-seq-h blk) tot-tok t))
+           (alpha (ja/ja-hstu-alpha head-dim))
+           (_b (must (ja/ja-varlen-bwd! sess (rs4/linlayer-act (hstublock-wq blk))
+                                        (rs4/linlayer-act (hstublock-wk blk))
+                                        (rs4/linlayer-act (hstublock-wv blk))
+                                        (hstublock-attn-out-h blk) d-attn (hstublock-lse-h blk)
+                                        (hstublock-cu-h blk) (hstublock-cu-h blk)
+                                        (hstublock-dq-h blk) (hstublock-dk-h blk) (hstublock-dv-h blk)
+                                        num-heads num-heads head-dim alpha t) "hstu varlen_attn_bwd"))
+           (_q (lin-bwd! sess (hstublock-wq blk) seq-x-h (hstublock-dq-h blk) tot-tok nil))
+           (_k (lin-bwd! sess (hstublock-wk blk) seq-x-h (hstublock-dk-h blk) tot-tok nil))
+           (_v (lin-bwd! sess (hstublock-wv blk) seq-x-h (hstublock-dv-h blk) tot-tok nil)))
+      (if (fx> world-size 1)
+        (pack-grads! sess all-dense-ls grad-bucket-h total-dense-params 0)
+        0)))
+
+  ;; Emits dense+HSTU grad unpack (W>1) + Adam step.
+  (def- emit-dense-adam! ((sess rt/RtSession) (world-size i64) (all-dense-ls (list rs4/LinLayer))
+                          (grad-bucket-synced-h i64) (step-buf-h i64) (total-dense-params i64)
+                          (lr-dense f64) (wd-dense f64)) -> any (!io !net !try)
+    (if (fx> world-size 1)
+      (unpack-grads! sess all-dense-ls grad-bucket-synced-h total-dense-params 0)
+      0)
+    (must (cg/cg-adam-advance! sess step-buf-h 0.9 0.999) "hstu adam_adv")
+    (mlp-adam! sess all-dense-ls step-buf-h lr-dense wd-dense))
+
+  ;; Emits sparse TBE backward + RowWiseAdagrad update.
+  (def- emit-tbe-bwd! ((sess rt/RtSession) (world-size i64) (tables-h i64) (row-acc-h i64)
+                       (row-offs-h i64) (indices-h i64) (offsets-h i64) (d-all-f-h i64)
+                       (tbe-dout-in-h i64) (ht-keys-h i64) (ht-slots-h i64)
+                       (active-rows-h i64) (active-cnt-h i64) (nnz-slot-h i64)
+                       (active-grads-h i64) (b-global i64) (t-local i64) (emb-dim i64)
+                       (f-cnt i64) (ht-cap i64) (max-active i64) (lr-sparse f64)
+                       (eps-sparse f64)) -> any (!io !net !try)
+    (if (fx= world-size 1)
+      (must (cg/cg-tbe-bwd-adagrad! sess tables-h row-acc-h row-offs-h indices-h offsets-h d-all-f-h
+                                    ht-keys-h ht-slots-h active-rows-h active-cnt-h nnz-slot-h active-grads-h
+                                    b-global t-local emb-dim f-cnt 1 nil ht-cap max-active lr-sparse eps-sparse)
+            "hstu tbe_bwd 1gpu")
+      (must (cg/cg-tbe-bwd-adagrad! sess tables-h row-acc-h row-offs-h indices-h offsets-h tbe-dout-in-h
+                                    ht-keys-h ht-slots-h active-rows-h active-cnt-h nnz-slot-h active-grads-h
+                                    b-global t-local emb-dim t-local 0 nil ht-cap max-active lr-sparse eps-sparse)
+            "hstu tbe_bwd mgpu")))
+
+  ;; Emits variable-length packed jagged HSTU sequence encoder (wq/wk/wv -> HSTU_ATTN_FWD -> wo).
+  (def- emit-jagged-hstu-seq-fwd! ((sess rt/RtSession) (blk HstuBlock) (seq-x-h i64)
+                                   (tot-tok i64) (max-seq-len i64) (num-heads i64)
+                                   (head-dim i64)) -> i64 (!io !fs !net !try)
+    (let* ((q-h (lin-fwd! sess (hstublock-wq blk) seq-x-h tot-tok))
+           (k-h (lin-fwd! sess (hstublock-wk blk) seq-x-h tot-tok))
+           (v-h (lin-fwd! sess (hstublock-wv blk) seq-x-h tot-tok))
+           (alpha (ja/ja-hstu-alpha head-dim))
+           (inv-n (ja/ja-hstu-inv-n max-seq-len))
+           (_a (must (ja/ja-call! sess "EXT_MULTI"
+                                  (list "HSTU_ATTN_FWD" q-h k-h v-h (hstublock-cu-h blk)
+                                        (hstublock-attn-out-h blk) num-heads head-dim alpha inv-n 1))
+                     "jagged hstu_attn_fwd")))
+      (lin-fwd! sess (hstublock-wo blk) (hstublock-attn-out-h blk) tot-tok)))
+
+  ;; Emits variable-length packed jagged HSTU forward -> exact last-token cu[i+1]-1 pool -> repr -> slot 0.
+  (def- emit-jagged-hstu-fwd! ((sess rt/RtSession) (blk HstuBlock) (seq-x-h i64) (all-f-h i64)
+                               (b-local i64) (tot-tok i64) (max-seq-len i64) (num-heads i64)
+                               (head-dim i64) (d-model i64) (f-cnt i64) (emb-dim i64)
+                               (k-pool i64)) -> any (!io !fs !net !try)
+    (let* ((o-h (emit-jagged-hstu-seq-fwd! sess blk seq-x-h tot-tok max-seq-len num-heads head-dim))
+           (gx (fx/ (fx+ (fx* b-local d-model) 255) 256))
+           (_p (must (rt/rt-kernel-launch sess k-pool (list (if (fx< gx 1) 1 gx) 1 1) '(256 1 1) nil
+                                          (list (list 'r "f32" o-h)
+                                                (list 'r "i32" (hstublock-cu-h blk))
+                                                (list 'w "f32" (hstublock-last-tok-h blk))
+                                                (list 's "u32" b-local)
+                                                (list 's "u32" d-model)))
+                     "jagged pool last tok"))
+           (repr-h (lin-fwd! sess (hstublock-wrepr blk) (hstublock-last-tok-h blk) b-local)))
+      (must (cg/cg-copy-2d-to-3d! sess repr-h all-f-h b-local f-cnt emb-dim 0) "jagged repr->all_f")))
+
+  ;; Emits jagged HSTU backward pre-attention segment (repr -> exact last-token cu[i+1]-1 unpool -> O bwd).
+  (def- emit-jagged-bwd-pre! ((sess rt/RtSession) (blk HstuBlock) (d-repr-h i64)
+                              (b-local i64) (tot-tok i64) (d-model i64) (k-unpool i64)) -> i64 (!io !fs !net !try)
+    (let* ((d-last (lin-bwd! sess (hstublock-wrepr blk) (hstublock-last-tok-h blk) d-repr-h b-local t))
+           (_z (must (cg/cg-copy-into! sess (hstublock-zero-seq-h blk) (hstublock-d-out-seq-h blk)) "zero jagged d_out"))
+           (gx (fx/ (fx+ (fx* b-local d-model) 255) 256))
+           (_u (must (rt/rt-kernel-launch sess k-unpool (list (if (fx< gx 1) 1 gx) 1 1) '(256 1 1) nil
+                                          (list (list 'r "f32" d-last)
+                                                (list 'r "i32" (hstublock-cu-h blk))
+                                                (list 'w "f32" (hstublock-d-out-seq-h blk))
+                                                (list 's "u32" b-local)
+                                                (list 's "u32" d-model)))
+                     "jagged unpool last tok")))
+      (lin-bwd! sess (hstublock-wo blk) (hstublock-attn-out-h blk) (hstublock-d-out-seq-h blk) tot-tok t)))
+
+  ;; Emits jagged HSTU backward post-attention segment (Q/K/V bwd + dense grad bucket pack).
+  (def- emit-jagged-bwd-post! ((sess rt/RtSession) (world-size i64) (blk HstuBlock) (seq-x-h i64)
+                               (all-dense-ls (list rs4/LinLayer)) (grad-bucket-h i64)
+                               (tot-tok i64) (total-dense-params i64)) -> any (!io !fs !net !try)
+    (lin-bwd! sess (hstublock-wq blk) seq-x-h (hstublock-dq-h blk) tot-tok nil)
+    (lin-bwd! sess (hstublock-wk blk) seq-x-h (hstublock-dk-h blk) tot-tok nil)
+    (lin-bwd! sess (hstublock-wv blk) seq-x-h (hstublock-dv-h blk) tot-tok nil)
+    (if (fx> world-size 1)
+      (pack-grads! sess all-dense-ls grad-bucket-h total-dense-params 0)
+      0))
+
+  ;; Compiles jagged HSTU infer graph (trained wq/wk/wv/wo) + JaggedHstuBwdGraph + pre/post bwd graphs.
+  (def- compile-jagged-hstu! ((sess rt/RtSession) (world-size i64) (blk HstuBlock) (seq-x-h i64)
+                              (d-repr-h i64) (all-dense-ls (list rs4/LinLayer)) (grad-bucket-h i64)
+                              (b-local i64) (tot-tok i64) (max-seq-len i64) (num-heads i64)
+                              (head-dim i64) (d-model i64) (total-dense-params i64) (k-unpool i64))
+    -> ShardedHstuJagged (!io !fs !net !try)
+    (let* ((jcfg (pw/make-jaggedhstucfg 'f32 tot-tok num-heads head-dim 1 max-seq-len t 0 0.00001 t t))
+           (out-h (rs4/linlayer-act (hstublock-wo blk)))
+           (gid-infer (sops/sharded-cg-capture!
+                        sess "jagged_infer" nil
+                        (lambda () (emit-jagged-hstu-seq-fwd! sess blk seq-x-h tot-tok max-seq-len num-heads head-dim))))
+           (tr (xa-try
+                 (lambda ()
+                   (let* ((d-attn (emit-jagged-bwd-pre! sess blk d-repr-h b-local tot-tok d-model k-unpool))
+                          (bg (must (jp/jagged-hstu-bwd-compile!
+                                      sess jcfg
+                                      (rs4/linlayer-act (hstublock-wq blk))
+                                      (rs4/linlayer-act (hstublock-wk blk))
+                                      (rs4/linlayer-act (hstublock-wv blk))
+                                      (hstublock-cu-h blk) d-attn
+                                      (hstublock-dq-h blk) (hstublock-dk-h blk) (hstublock-dv-h blk)
+                                      0 0 0 0 0 0 0 0 0 0 0 0)
+                                    "compile jagged hstu bwd"))
+                          (tr2 (xa-try
+                                 (lambda ()
+                                   (emit-jagged-bwd-post! sess world-size blk seq-x-h all-dense-ls
+                                                          grad-bucket-h tot-tok total-dense-params)
+                                   (must (rt/rt-sync sess) "sync jagged bwd warmup")
+                                   (let* ((gid-pre (sops/sharded-cg-capture!
+                                                     sess "jagged_bwd_pre" nil
+                                                     (lambda () (emit-jagged-bwd-pre! sess blk d-repr-h b-local tot-tok d-model k-unpool))))
+                                          (gid-post (sops/sharded-cg-capture!
+                                                      sess "jagged_bwd_post" (list gid-pre)
+                                                      (lambda () (emit-jagged-bwd-post! sess world-size blk seq-x-h all-dense-ls
+                                                                                        grad-bucket-h tot-tok total-dense-params)))))
+                                     (make-shardedhstujagged jcfg gid-infer out-h bg tot-tok max-seq-len
+                                                             (hstublock-cu-h blk) gid-pre gid-post))))))
+                     (if (eq (at tr2 0) 'ok)
+                       (at tr2 1)
+                       (let ((_fb (jp/jagged-hstu-bwd-free! sess bg)))
+                         (error (str (at tr2 1))))))))))
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (let ((_fi (cg/cg-free! sess gid-infer)))
+          (error (str (at tr 1)))))))
+
+  ;; Releases a ShardedHstuJagged's infer, backward, and pre/post CUDA Graphs.
+  (def- free-jagged-hstu! ((sess rt/RtSession) (jg ShardedHstuJagged)) -> bool (!io !net !try)
+    (let ((_f1 (cg/cg-free! sess (shardedhstujagged-gid-bwd-pre jg)))
+          (_f2 (cg/cg-free! sess (shardedhstujagged-gid-bwd-post jg)))
+          (_f3 (jp/jagged-hstu-bwd-free! sess (shardedhstujagged-bwd-graph jg)))
+          (_f4 (cg/cg-free! sess (shardedhstujagged-gid-infer jg))))
+      t))
+
+  ;; Runs multi-GPU pre-AllReduce sparse-grad check + bucket NaN poison graph when enabled.
+  (def- hstu-run-sparse-poison! ((m ShardedHstu) (ctx str)) -> bool (!io !net !try)
+    (let ((g (shardedhstu-gid-sparse-poison m)))
+      (if (fx> g 0)
+        (progn (must (cg/cg-run! (shardedhstu-sess m) g nil 1) ctx) t)
+        t)))
+
+  ;; Runs dense+HSTU optimizer CUDA Graph (guarded coupled-Adam + sparse gate or legacy Adam).
+  (def- hstu-run-dense-opt! ((m ShardedHstu) (do-sync bool) (ctx str)) -> bool (!io !net !try)
+    (must (cg/cg-run! (shardedhstu-sess m) (shardedhstu-gid-dense-adam m) do-sync 1) ctx)
+    t)
+
+  ;; Runs HSTU backward + dense grad pack (fixed-length graph or CR16-W2 jagged bwd pipeline).
+  (def- hstu-run-bwd-pack! ((m ShardedHstu) (ctx str)) -> bool (!io !net !try)
+    (let ((sess (shardedhstu-sess m))
+          (jg (shardedhstu-jagged m)))
+      (if (null jg)
+        (progn (must (cg/cg-run! sess (shardedhstu-gid-hstu-bwd-pack m) nil 1) ctx) t)
+        (progn
+          (must (cg/cg-run! sess (shardedhstujagged-gid-bwd-pre jg) nil 1) (cat ctx " pre"))
+          (must (jp/jagged-hstu-bwd-run! sess (shardedhstujagged-bwd-graph jg) nil 1) (cat ctx " attn"))
+          (must (cg/cg-run! sess (shardedhstujagged-gid-bwd-post jg) nil 1) (cat ctx " post"))
+          t))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Initialization, CUDA Graph Capture, Execution & Readout
+  ;; ---------------------------------------------------------------------------
+
+  ;; Warms up PTX/cuBLAS/HSTU kernels, captures CUDA Graphs with rollback, and returns ShardedHstu.
+  (def- hstu-build-graphs! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                            (overlap bool) (comm-bf16 bool)
+                            (use-i32-csr bool) (use-fused-optim bool)
+                            (csr-buf sops/ShardedCsrBuf) (fused-optim (? sops/ShardedFusedOptim))
+                            (use-jagged bool) (tot-tok i64) (max-seq-len i64)
+                            (b-global i64) (b-local i64) (t-global i64) (t-local i64)
+                            (seq-len i64) (num-heads i64) (head-dim i64) (d-model i64)
+                            (emb-dim i64) (f-cnt i64) (total-rows-local i64) (total-dense-params i64)
+                            (tables-h i64) (row-acc-h i64) (row-offs-h i64) (indices-h i64)
+                            (offsets-h i64) (ht-keys-h i64) (ht-slots-h i64) (active-rows-h i64)
+                            (active-cnt-h i64) (nnz-slot-h i64) (active-grads-h i64)
+                            (seq-x-h i64) (labels-h i64) (blk HstuBlock) (over-ls (list rs4/LinLayer))
+                            (all-dense-ls (list rs4/LinLayer))
+                            (tbe-local-out-h i64) (emb-fwd-recv-h i64) (emb-grad-send-h i64)
+                            (tbe-dout-in-h i64) (grad-bucket-h i64) (grad-bucket-synced-h i64)
+                            (all-f-h i64) (d-all-f-h i64) (d-repr-h i64) (dlogits-h i64)
+                            (loss-h i64) (step-buf-h i64) (ht-cap i64) (max-active i64)
+                            (lr-sparse f64) (eps-sparse f64) (lr-dense f64) (wd-dense f64)
+                            (emb-grad-scale f64)) -> ShardedHstu (!io !fs !net !try)
+    (must (ja/ja-prepare-dt! sess "f32" head-dim) "prepare hstu ptx")
+    (let* ((k-pool (if use-jagged
+                     (must (sops/sharded-load-ptx-kernel! sess "alien_sharded_jagged_pool_last_f32"
+                                                          (sopt/sharded-jagged-pool-last-ptx) 256) "load pool_last")
+                     0))
+           (k-unpool (if use-jagged
+                       (must (sops/sharded-load-ptx-kernel! sess "alien_sharded_jagged_unpool_last_f32"
+                                                            (sopt/sharded-jagged-unpool-last-ptx) 256) "load unpool_last")
+                       0)))
+      (emit-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h
+                     all-f-h tbe-local-out-h b-global t-local emb-dim f-cnt)
+      (if use-jagged
+        (emit-jagged-hstu-fwd! sess blk seq-x-h all-f-h b-local tot-tok max-seq-len
+                               num-heads head-dim d-model f-cnt emb-dim k-pool)
+        (emit-hstu-fwd! sess blk seq-x-h all-f-h b-local seq-len num-heads head-dim d-model f-cnt emb-dim))
+      (emit-top-fb! sess world-size emb-fwd-recv-h emb-grad-send-h all-f-h d-all-f-h d-repr-h
+                    labels-h dlogits-h loss-h over-ls b-local t-local f-cnt emb-dim emb-grad-scale)
+      (if use-jagged
+        nil
+        (emit-hstu-bwd-pack! sess world-size blk seq-x-h d-repr-h all-dense-ls grad-bucket-h
+                             b-local seq-len num-heads head-dim d-model total-dense-params))
+      (if (and (fx> world-size 1) (or overlap comm-bf16))
+        (must (d4/rt-dist-comm-stream-init! sess pg-id) "hstu init comm stream")
+        nil)
+      (must (rt/rt-sync sess) "hstu warmup sync")
+      (let* ((sp-grad-h (if (fx= world-size 1) d-all-f-h tbe-dout-in-h))
+             (sp-numel (if (fx= world-size 1)
+                         (fx* b-local (fx* f-cnt emb-dim))
+                         (fx* b-global (fx* t-local emb-dim))))
+             (descs (if use-fused-optim (hstu-linlayers->descs all-dense-ls nil) nil))
+             (jagged (if use-jagged
+                       (compile-jagged-hstu! sess world-size blk seq-x-h d-repr-h all-dense-ls grad-bucket-h
+                                             b-local tot-tok max-seq-len num-heads head-dim d-model
+                                             total-dense-params k-unpool)
+                       nil))
+             (tr (xa-try
+                   (lambda ()
+                     (let* ((g0 (sops/sharded-cg-capture!
+                                  sess "hstu_tbe_fwd" nil
+                                  (lambda () (emit-tbe-fwd! sess world-size tables-h row-offs-h indices-h offsets-h
+                                                            all-f-h tbe-local-out-h b-global t-local emb-dim f-cnt))))
+                            (g1 (sops/sharded-cg-capture!
+                                  sess "hstu_fwd" (list g0)
+                                  (lambda ()
+                                    (if use-jagged
+                                      (emit-jagged-hstu-fwd! sess blk seq-x-h all-f-h b-local tot-tok max-seq-len
+                                                             num-heads head-dim d-model f-cnt emb-dim k-pool)
+                                      (emit-hstu-fwd! sess blk seq-x-h all-f-h b-local seq-len
+                                                      num-heads head-dim d-model f-cnt emb-dim)))))
+                            (g2 (sops/sharded-cg-capture!
+                                  sess "hstu_top_fb" (list g1 g0)
+                                  (lambda () (emit-top-fb! sess world-size emb-fwd-recv-h emb-grad-send-h all-f-h
+                                                           d-all-f-h d-repr-h labels-h dlogits-h loss-h over-ls
+                                                           b-local t-local f-cnt emb-dim emb-grad-scale))))
+                            (g3 (if use-jagged
+                                  0
+                                  (sops/sharded-cg-capture!
+                                    sess "hstu_bwd_pack" (list g2 g1 g0)
+                                    (lambda () (emit-hstu-bwd-pack! sess world-size blk seq-x-h d-repr-h all-dense-ls
+                                                                    grad-bucket-h b-local seq-len num-heads head-dim
+                                                                    d-model total-dense-params)))))
+                            (g-sp (if (and (fx> world-size 1) use-fused-optim (not (null fused-optim)))
+                                    (sops/sharded-cg-capture!
+                                      sess "hstu_sparse_poison" (list g3 g2 g1 g0)
+                                      (lambda () (sops/sharded-fused-optim-emit-poison! sess fused-optim tbe-dout-in-h
+                                                                                        sp-numel grad-bucket-h)))
+                                    0))
+                            (g4 (sops/sharded-cg-capture!
+                                  sess "hstu_dense_adam" (list g-sp g3 g2 g1 g0)
+                                  (lambda ()
+                                    (if (and use-fused-optim (not (null fused-optim)))
+                                      (progn
+                                        (if (fx> world-size 1)
+                                          (unpack-grads! sess all-dense-ls grad-bucket-synced-h total-dense-params 0)
+                                          0)
+                                        (sops/sharded-fused-optim-emit! sess fused-optim descs sp-grad-h sp-numel
+                                                                        step-buf-h lr-dense wd-dense))
+                                      (emit-dense-adam! sess world-size all-dense-ls grad-bucket-synced-h step-buf-h
+                                                        total-dense-params lr-dense wd-dense)))))
+                            (g5 (sops/sharded-cg-capture!
+                                  sess "hstu_tbe_bwd" (list g4 g-sp g3 g2 g1 g0)
+                                  (lambda () (emit-tbe-bwd! sess world-size tables-h row-acc-h row-offs-h indices-h
+                                                            offsets-h d-all-f-h tbe-dout-in-h ht-keys-h ht-slots-h
+                                                            active-rows-h active-cnt-h nnz-slot-h active-grads-h
+                                                            b-global t-local emb-dim f-cnt ht-cap max-active
+                                                            lr-sparse eps-sparse)))))
+                       (make-shardedhstu
+                         sess pg-id rank world-size overlap comm-bf16
+                         b-global b-local t-global t-local seq-len num-heads head-dim d-model emb-dim f-cnt
+                         total-rows-local total-dense-params
+                         tables-h row-acc-h tbe-local-out-h emb-fwd-recv-h emb-grad-send-h tbe-dout-in-h
+                         grad-bucket-h grad-bucket-synced-h all-f-h d-all-f-h d-repr-h dlogits-h loss-h step-buf-h
+                         all-dense-ls g0 g1 g2 g3 g-sp g4 g5
+                         use-i32-csr use-fused-optim csr-buf fused-optim jagged))))))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (let ((_fj (if (null jagged) t (free-jagged-hstu! sess jagged))))
+            (error (str (at tr 1))))))))
+
+  ;; Body of sharded-hstu-init-v2! executed inside an epoch so mid-init failures leak 0 handles.
+  (def- hstu-init-body! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                         (cfg ShardedHstuCfg) (overlap-req bool) (comm-bf16-req bool)
+                         (opts sopt/ShardedOpts))
+    -> ShardedHstu (!io !fs !fs-ro !net !try)
+    (let* ((b-global (shardedhstucfg-b-global cfg))
+           (seq-len (shardedhstucfg-seq-len cfg))
+           (num-heads (shardedhstucfg-num-heads cfg))
+           (head-dim (shardedhstucfg-head-dim cfg))
+           (d-model (fx* num-heads head-dim))
+           (emb-dim (shardedhstucfg-emb-dim cfg))
+           (all-ts (shardedhstucfg-table-sizes cfg))
+           (t-global (length all-ts))
+           (pool (shardedhstucfg-pool cfg))
+           (over-dims (shardedhstucfg-over-dims cfg))
+           (use-i32-csr (sopt/shardedopts-use-i32-csr opts))
+           (use-fused-optim (sopt/shardedopts-use-fused-optim opts))
+           (jlens (sopt/shardedopts-jagged-lens opts))
+           (use-jagged (not (null jlens)))
+           (overlap (and overlap-req (fx> world-size 1)))
+           (comm-bf16 (and comm-bf16-req (fx> world-size 1)))
+           (b-local (fx/ b-global world-size))
+           (t-local (fx/ t-global world-size))
+           (b-start (fx* rank b-local))
+           (t-start (fx* rank t-local))
+           (local-ts (take-i64 (drop-i64 all-ts t-start) t-local nil))
+           (f-cnt (fx+ 1 t-global))
+           (over-in (fx* f-cnt emb-dim))
+           (ro-pr (let (((v !i64-vec) (i64-vec-make t-local 0))) (fill-row-offs local-ts v 0 0)))
+           (total-rows-local (car ro-pr))
+           (total-bags-local (fx* t-local b-global))
+           (nnz-local (fx* total-bags-local pool))
+           (max-active (if (fx< nnz-local total-rows-local) nnz-local total-rows-local))
+           (ht-cap (next-pow2-go 64 (fx* max-active 4)))
+           (tables-h (if (shardedhstucfg-fast-fill cfg)
+                       (must (rt/rt-fill sess 'f32 (fx* total-rows-local emb-dim) 0.01) "fill hstu tables")
+                       (must (rt/rt-upload-f32 sess (make-tables-vec t-start local-ts total-rows-local emb-dim))
+                             "up hstu tables")))
+           (row-acc-h (must (rt/rt-fill sess 'f32 total-rows-local 0.0) "fill hstu row_acc"))
+           (row-offs-h (upload-i64! sess (cdr ro-pr) "up hstu row_offs"))
+           (offs-v (let (((v !i32-vec) (i32-vec-make (fx+ total-bags-local 1) 0)))
+                     (fill-offsets v 0 total-bags-local pool)))
+           (idx-v (let (((v !i32-vec) (i32-vec-make nnz-local 0)))
+                    (fill-idx-t v 0 t-start local-ts b-global pool)))
+           (csr-buf (sops/sharded-csr-init! sess offs-v idx-v b-global local-ts use-i32-csr))
+           (tr (xa-try
+                 (lambda ()
+                   (hstu-init-rest!
+                     sess pg-id rank world-size cfg overlap comm-bf16
+                     use-i32-csr use-fused-optim csr-buf use-jagged jlens
+                     b-global b-local b-start t-global t-local seq-len num-heads head-dim d-model emb-dim
+                     f-cnt over-in over-dims total-rows-local nnz-local max-active ht-cap
+                     tables-h row-acc-h row-offs-h)))))
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (let ((_fc (sops/sharded-csr-free! csr-buf)))
+          (error (str (at tr 1)))))))
+
+  ;; Continuation of hstu-init-body! after CSR allocation, ensuring fused-optim & UlBuf rollback.
+  (def- hstu-init-rest! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                         (cfg ShardedHstuCfg) (overlap bool) (comm-bf16 bool)
+                         (use-i32-csr bool) (use-fused-optim bool) (csr-buf sops/ShardedCsrBuf)
+                         (use-jagged bool) (jlens (list i64))
+                         (b-global i64) (b-local i64) (b-start i64) (t-global i64) (t-local i64)
+                         (seq-len i64) (num-heads i64) (head-dim i64) (d-model i64) (emb-dim i64)
+                         (f-cnt i64) (over-in i64) (over-dims (list i64))
+                         (total-rows-local i64) (nnz-local i64) (max-active i64) (ht-cap i64)
+                         (tables-h i64) (row-acc-h i64) (row-offs-h i64))
+    -> ShardedHstu (!io !fs !fs-ro !net !try)
+    (let* ((offsets-h (sops/shardedcsrbuf-offsets-h csr-buf))
+           (indices-h (sops/shardedcsrbuf-indices-h csr-buf))
+           (eff-lens (if use-jagged jlens (rs4/make-rep-i64 b-local seq-len nil)))
+           (tot-tok (if use-jagged (sopt/sharded-jagged-total jlens) (fx* b-local seq-len)))
+           (max-seq-len (if use-jagged (sopt/sharded-jagged-max-len jlens) seq-len))
+           (ht-keys-h (must (cg/cg-alloc! sess "i32" ht-cap) "ht_keys"))
+           (ht-slots-h (must (cg/cg-alloc! sess "i32" ht-cap) "ht_slots"))
+           (active-rows-h (must (cg/cg-alloc! sess "i32" max-active) "active_rows"))
+           (active-cnt-h (must (cg/cg-alloc! sess "i32" 1) "active_cnt"))
+           (nnz-slot-h (must (cg/cg-alloc! sess "i32" nnz-local) "nnz_slot"))
+           (active-grads-h (must (cg/cg-alloc! sess "f32" (fx* max-active emb-dim)) "active_grads"))
+           (seq-x-h (must (rt/rt-upload-f32 sess
+                            (if use-jagged
+                              (make-jagged-seq-x-vec b-start tot-tok d-model)
+                              (make-seq-x-vec b-start b-local seq-len d-model)))
+                          "up seq_x"))
+           (labels-h (must (rt/rt-upload-f32 sess (make-labels-vec b-start b-local)) "up labels"))
+           (blk (alloc-hstu-block! sess b-local tot-tok eff-lens num-heads d-model emb-dim))
+           (over-ls (alloc-mlp! sess b-local over-dims over-in 900001 nil))
+           (all-dense-ls (append (list (hstublock-wq blk) (hstublock-wk blk) (hstublock-wv blk)
+                                       (hstublock-wo blk) (hstublock-wrepr blk))
+                                 over-ls))
+           (total-dense-params (count-params all-dense-ls 0))
+           (all-f-h (must (cg/cg-alloc! sess "f32" (fx* b-local over-in)) "all_f"))
+           (d-all-f-h (must (cg/cg-alloc! sess "f32" (fx* b-local over-in)) "d_all_f"))
+           (d-repr-h (must (cg/cg-alloc! sess "f32" (fx* b-local emb-dim)) "d_repr"))
+           (dlogits-h (must (cg/cg-alloc! sess "f32" b-local) "dlogits"))
+           (loss-h (must (cg/cg-alloc! sess "f32" 1) "loss"))
+           (step-buf-h
+             (let* (((sb !f32-vec) (f32-vec-make 4 1.0))
+                    ((sb1 !f32-vec) (put sb 0 0.1))
+                    ((sb2 !f32-vec) (put sb1 1 0.001)))
+               (must (rt/rt-upload-f32 sess sb2) "up step_buf")))
+           (tbe-local-numel (fx* b-global (fx* t-local emb-dim)))
+           (exchange-numel (fx* world-size (fx* b-local (fx* t-local emb-dim))))
+           (emb-grad-scale (if (fx> world-size 1) (f64/ 1.0 (f64 world-size)) 1.0))
+           (tbe-local-out-h (if (fx> world-size 1) (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_local_out") 0))
+           (emb-fwd-recv-h (if (fx> world-size 1) (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_fwd_recv") 0))
+           (emb-grad-send-h (if (fx> world-size 1) (must (cg/cg-alloc! sess "f32" exchange-numel) "emb_grad_send") 0))
+           (tbe-dout-in-h (if (fx> world-size 1) (must (cg/cg-alloc! sess "f32" tbe-local-numel) "tbe_dout_in") 0))
+           (grad-bucket-h (if (fx> world-size 1) (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket") 0))
+           (grad-bucket-synced-h (if (fx> world-size 1) (must (cg/cg-alloc! sess "f32" total-dense-params) "grad_bucket_synced") 0))
+           (fused-optim (if use-fused-optim
+                          (sops/sharded-fused-optim-init! sess nil)
+                          nil))
+           (tr (xa-try
+                 (lambda ()
+                   (must (rt/rt-reset-peak sess) "hstu reset peak")
+                   (hstu-build-graphs!
+                     sess pg-id rank world-size overlap comm-bf16
+                     use-i32-csr use-fused-optim csr-buf fused-optim use-jagged tot-tok max-seq-len
+                     b-global b-local t-global t-local seq-len num-heads head-dim d-model emb-dim f-cnt
+                     total-rows-local total-dense-params
+                     tables-h row-acc-h row-offs-h indices-h offsets-h
+                     ht-keys-h ht-slots-h active-rows-h active-cnt-h nnz-slot-h active-grads-h
+                     seq-x-h labels-h blk over-ls all-dense-ls
+                     tbe-local-out-h emb-fwd-recv-h emb-grad-send-h tbe-dout-in-h
+                     grad-bucket-h grad-bucket-synced-h all-f-h d-all-f-h d-repr-h dlogits-h loss-h step-buf-h
+                     ht-cap max-active (shardedhstucfg-lr-sparse cfg) (shardedhstucfg-eps-sparse cfg)
+                     (shardedhstucfg-lr-dense cfg) (shardedhstucfg-wd-dense cfg) emb-grad-scale)))))
+      (if (eq (at tr 0) 'ok)
+        (at tr 1)
+        (let ((_fo (if (null fused-optim) t (sops/sharded-fused-optim-free! sess fused-optim))))
+          (error (str (at tr 1)))))))
+
+  ;; Initializes a 1-GPU or multi-GPU Sharded HSTU + TBE hybrid model with overlap & BF16-comm options.
+  (def sharded-hstu-init! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                           (cfg ShardedHstuCfg) (overlap-req bool) (comm-bf16-req bool))
+    -> ShardedHstu (!io !fs !fs-ro !net !try)
+    (sharded-hstu-init-v2! sess pg-id rank world-size cfg overlap-req comm-bf16-req (sopt/sharded-opts-default)))
+
+  ;; CR16 initializer adding opt-in i32 CSR bulk upload, fused guarded optimizer, and variable-length jagged HSTU.
+  (def sharded-hstu-init-v2! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
+                              (cfg ShardedHstuCfg) (overlap-req bool) (comm-bf16-req bool)
+                              (opts sopt/ShardedOpts))
+    -> ShardedHstu (!io !fs !fs-ro !net !try)
+    (let* ((b-global (shardedhstucfg-b-global cfg))
+           (t-global (length (shardedhstucfg-table-sizes cfg)))
+           (hd (shardedhstucfg-head-dim cfg))
+           (oe (if (fx> world-size 0)
+                 (sopt/sharded-opts-validate opts (fx/ b-global world-size) t (shardedhstucfg-seq-len cfg))
+                 "")))
+      (cond
+        ((fx<= world-size 0) (error "sharded-hstu-init!: world-size must be positive"))
+        ((or (fx< rank 0) (fx>= rank world-size)) (error "sharded-hstu-init!: rank out of range"))
+        ((or (fx<= b-global 0) (fx<= t-global 0)
+             (not (fx= (fxmod b-global world-size) 0))
+             (not (fx= (fxmod t-global world-size) 0)))
+         (error "sharded-hstu-init!: b-global and t-global must be divisible by world-size"))
+        ((and (not (fx= hd 64)) (not (fx= hd 128)))
+         (error "sharded-hstu-init!: head-dim must be 64 or 128"))
+        ((or (fx<= (shardedhstucfg-seq-len cfg) 0) (fx<= (shardedhstucfg-num-heads cfg) 0)
+             (null (shardedhstucfg-over-dims cfg)))
+         (error "sharded-hstu-init!: seq-len, num-heads, and over-dims must be valid"))
+        ((not (equal oe "")) (error (cat "sharded-hstu-init-v2!: " oe)))
+        (t
+         (must (rt/rt-epoch-push sess) "hstu epoch push")
+         (let ((tr (xa-try (lambda () (hstu-init-body! sess pg-id rank world-size cfg overlap-req comm-bf16-req opts)))))
+           (if (eq (at tr 0) 'ok)
+             (at tr 1)
+             (let ((_pop (rt/rt-epoch-pop sess nil)))
+               (error (str (at tr 1))))))))))
+
+  ;; Updates resident TBE CSR buffers in-place from native i32-vecs (1-RPC UlBuf when enabled).
+  (def sharded-hstu-update-csr! ((m ShardedHstu) (offsets i32-vec) (indices i32-vec))
+    -> bool (!io !fs !fs-ro !net !try)
+    (sops/sharded-csr-update-i32! (shardedhstu-sess m) (shardedhstu-csr-buf m) offsets indices))
+
+  ;; Updates resident TBE CSR buffers in-place from legacy i64-vecs (fail-closed narrowing).
+  (def sharded-hstu-update-csr-i64! ((m ShardedHstu) (offsets i64-vec) (indices i64-vec))
+    -> bool (!io !fs !fs-ro !net !try)
+    (sops/sharded-csr-update-i64! (shardedhstu-sess m) (shardedhstu-csr-buf m) offsets indices))
+
+  ;; Reads CR14-W2 fused optimizer stats (list flag applied skipped), or (list 0 0 0) when unfused.
+  (def sharded-hstu-optim-stats! ((m ShardedHstu)) -> (list i64) (!io !fs-ro !net !try)
+    (let ((fo (shardedhstu-fused-optim m)))
+      (if (null fo) (list 0 0 0) (sops/sharded-fused-optim-stats! (shardedhstu-sess m) fo))))
+
+  ;; Updates variable-length cu_seqlens in-place (fail-closed) so captured jagged CUDA Graphs replay new lengths.
+  (def sharded-hstu-update-cu! ((m ShardedHstu) (lens (list i64))) -> bool (!io !fs !net !try)
+    (let ((jg (shardedhstu-jagged m)))
+      (cond
+        ((null jg) (error "sharded-hstu-update-cu!: model was not initialized in variable-length jagged mode"))
+        ((not (fx= (length lens) (shardedhstu-b-local m)))
+         (error (cat "sharded-hstu-update-cu!: expected " (str (shardedhstu-b-local m))
+                     " lengths, got " (str (length lens)))))
+        (t
+         (must (jp/jagged-validate-cu-seqlens lens (shardedhstujagged-total-l jg)
+                                              (shardedhstujagged-max-seq-len jg))
+               "validate new cu_seqlens")
+         (must (ja/ja-update-cu! (shardedhstu-sess m) (shardedhstujagged-cu-h jg) lens) "update cu_seqlens")
+         t))))
+
+  ;; Replays the compiled jagged HSTU inference CUDA Graph using trained wq/wk/wv/wo and returns [total_l, d_model].
+  (def sharded-hstu-jagged-infer-step! ((m ShardedHstu) (do-sync bool)) -> i64 (!io !net !try)
+    (let ((jg (shardedhstu-jagged m)))
+      (if (null jg)
+        (error "sharded-hstu-jagged-infer-step!: model was not initialized in variable-length jagged mode")
+        (progn
+          (must (cg/cg-run! (shardedhstu-sess m) (shardedhstujagged-gid-infer jg) do-sync 1)
+                "jagged hstu infer run")
+          (shardedhstujagged-out-h jg)))))
+
+  ;; Frees all CUDA Graphs, jagged stack/bwd, fused optimizer, UlBuf, and pops epoch-allocated tensors.
+  (def sharded-hstu-free! ((m ShardedHstu)) -> any (!io !fs !fs-ro !net !try)
+    (let ((sess (shardedhstu-sess m))
+          (fo (shardedhstu-fused-optim m))
+          (jg (shardedhstu-jagged m))
+          (gid-bwd (shardedhstu-gid-hstu-bwd-pack m))
+          (gid-adam (shardedhstu-gid-dense-adam m)))
+      (if (and (fx> (shardedhstu-world-size m) 1)
+               (or (shardedhstu-overlap m) (shardedhstu-comm-bf16 m)))
+        (must (d4/rt-dist-comm-sync! sess (shardedhstu-pg-id m)) "hstu sync comm before free")
+        nil)
+      (must (cg/cg-free! sess (shardedhstu-gid-tbe-fwd m)) "free hstu gid_tbe_fwd")
+      (must (cg/cg-free! sess (shardedhstu-gid-hstu-fwd m)) "free hstu gid_hstu_fwd")
+      (must (cg/cg-free! sess (shardedhstu-gid-top-fb m)) "free hstu gid_top_fb")
+      (if (fx> gid-bwd 0) (must (cg/cg-free! sess gid-bwd) "free hstu gid_bwd_pack") nil)
+      (if (fx> (shardedhstu-gid-sparse-poison m) 0)
+        (must (cg/cg-free! sess (shardedhstu-gid-sparse-poison m)) "free hstu gid_sparse_poison")
+        nil)
+      (if (fx> gid-adam 0) (must (cg/cg-free! sess gid-adam) "free hstu gid_dense_adam") nil)
+      (must (cg/cg-free! sess (shardedhstu-gid-tbe-bwd m)) "free hstu gid_tbe_bwd")
+      (if (null jg) nil (free-jagged-hstu! sess jg))
+      (if (null fo) nil (sops/sharded-fused-optim-free! sess fo))
+      (sops/sharded-csr-free! (shardedhstu-csr-buf m))
+      (must (rt/rt-epoch-pop sess nil) "hstu epoch pop")))
+
+  ;; Runs one Sharded HSTU + TBE training step with optional 3-stage overlap and BF16 comm.
+  (def sharded-hstu-train-step! ((m ShardedHstu) (seq i64)) -> i64 (!io !fs !net !try)
+    (let ((sess (shardedhstu-sess m))
+          (w-sz (shardedhstu-world-size m))
+          (wp (if (shardedhstu-comm-bf16 m) "bf16" "f32")))
+      (cond
+        ((fx= w-sz 1)
+         (must (cg/cg-run! sess (shardedhstu-gid-tbe-fwd m) nil 1) "1gpu hstu tbe_fwd")
+         (must (cg/cg-run! sess (shardedhstu-gid-hstu-fwd m) nil 1) "1gpu hstu fwd")
+         (must (cg/cg-run! sess (shardedhstu-gid-top-fb m) nil 1) "1gpu hstu top_fb")
+         (hstu-run-bwd-pack! m "1gpu hstu bwd")
+         (if (shardedhstu-use-fused-optim m)
+           (progn
+             (hstu-run-dense-opt! m nil "1gpu hstu guarded_adam")
+             (must (cg/cg-run! sess (shardedhstu-gid-tbe-bwd m) t 1) "1gpu hstu tbe_bwd"))
+           (progn
+             (must (cg/cg-run! sess (shardedhstu-gid-tbe-bwd m) nil 1) "1gpu hstu tbe_bwd")
+             (hstu-run-dense-opt! m t "1gpu hstu adam")))
+         seq)
+        ((shardedhstu-overlap m)
+         (let ((pg (shardedhstu-pg-id m)))
+           ;; Stage 1: TBE fwd -> async AllToAll fwd (slot 0) || HSTU fwd
+           (must (cg/cg-run! sess (shardedhstu-gid-tbe-fwd m) nil 1) "ov hstu tbe_fwd")
+           (must (d4/rt-dist-alltoall-async! sess pg (shardedhstu-tbe-local-out-h m)
+                                             (shardedhstu-emb-fwd-recv-h m) wp 0) "ov hstu a2a_fwd")
+           (must (cg/cg-run! sess (shardedhstu-gid-hstu-fwd m) nil 1) "ov hstu fwd")
+           ;; Stage 2: wait slot 0 -> Top fwd+bwd -> async AllToAll bwd (slot 0) || HSTU bwd + grad pack
+           (must (d4/rt-dist-comm-wait! sess pg 0) "ov hstu wait a2a_fwd")
+           (must (cg/cg-run! sess (shardedhstu-gid-top-fb m) nil 1) "ov hstu top_fb")
+           (must (d4/rt-dist-alltoall-async! sess pg (shardedhstu-emb-grad-send-h m)
+                                             (shardedhstu-tbe-dout-in-h m) wp 0) "ov hstu a2a_bwd")
+           (hstu-run-bwd-pack! m "ov hstu bwd_pack")
+           ;; Stage 3: Guarded consensus (wait a2a_bwd -> sparse poison -> dense_ar -> opt -> tbe_bwd) or legacy overlap
+           (if (shardedhstu-use-fused-optim m)
+             (progn
+               (must (d4/rt-dist-comm-wait! sess pg 0) "ov hstu wait a2a_bwd")
+               (hstu-run-sparse-poison! m "ov hstu sparse_poison")
+               (must (d4/rt-dist-allreduce-async! sess pg "mean" (shardedhstu-grad-bucket-h m)
+                                                  (shardedhstu-grad-bucket-synced-h m) wp 1) "ov hstu ar")
+               (must (d4/rt-dist-comm-wait! sess pg 1) "ov hstu wait ar")
+               (hstu-run-dense-opt! m nil "ov hstu guarded_adam")
+               (must (cg/cg-run! sess (shardedhstu-gid-tbe-bwd m) t 1) "ov hstu tbe_bwd"))
+             (progn
+               (must (d4/rt-dist-allreduce-async! sess pg "mean" (shardedhstu-grad-bucket-h m)
+                                                  (shardedhstu-grad-bucket-synced-h m) wp 1) "ov hstu ar")
+               (must (d4/rt-dist-comm-wait! sess pg 0) "ov hstu wait a2a_bwd")
+               (must (cg/cg-run! sess (shardedhstu-gid-tbe-bwd m) nil 1) "ov hstu tbe_bwd")
+               (must (d4/rt-dist-comm-wait! sess pg 1) "ov hstu wait ar")
+               (hstu-run-dense-opt! m t "ov hstu adam")))
+           (fx+ seq 3)))
+        (t
+         (let ((pg (shardedhstu-pg-id m)))
+           (must (cg/cg-run! sess (shardedhstu-gid-tbe-fwd m) nil 1) "seq hstu tbe_fwd")
+           (if (shardedhstu-comm-bf16 m)
+             (progn
+               (must (d4/rt-dist-alltoall-async! sess pg (shardedhstu-tbe-local-out-h m)
+                                                 (shardedhstu-emb-fwd-recv-h m) "bf16" 0) "seq bf16 a2a_fwd")
+               (must (d4/rt-dist-comm-wait! sess pg 0) "seq wait bf16 a2a_fwd"))
+             (must (d4/rt-dist-alltoall-into! sess pg seq (shardedhstu-tbe-local-out-h m)
+                                              (shardedhstu-emb-fwd-recv-h m)) "seq a2a_fwd"))
+           (must (cg/cg-run! sess (shardedhstu-gid-hstu-fwd m) nil 1) "seq hstu fwd")
+           (must (cg/cg-run! sess (shardedhstu-gid-top-fb m) nil 1) "seq hstu top_fb")
+           (hstu-run-bwd-pack! m "seq hstu bwd_pack")
+           (if (shardedhstu-comm-bf16 m)
+             (progn
+               (must (d4/rt-dist-alltoall-async! sess pg (shardedhstu-emb-grad-send-h m)
+                                                 (shardedhstu-tbe-dout-in-h m) "bf16" 0) "seq bf16 a2a_bwd")
+               (must (d4/rt-dist-comm-wait! sess pg 0) "seq wait bf16 a2a_bwd")
+               (hstu-run-sparse-poison! m "seq bf16 sparse_poison")
+               (must (d4/rt-dist-allreduce-async! sess pg "mean" (shardedhstu-grad-bucket-h m)
+                                                  (shardedhstu-grad-bucket-synced-h m) "bf16" 1) "seq bf16 ar")
+               (must (d4/rt-dist-comm-wait! sess pg 1) "seq wait bf16 ar"))
+             (progn
+               (must (d4/rt-dist-alltoall-into! sess pg (fx+ seq 1) (shardedhstu-emb-grad-send-h m)
+                                                (shardedhstu-tbe-dout-in-h m)) "seq a2a_bwd")
+               (hstu-run-sparse-poison! m "seq sparse_poison")
+               (let ((h-ar (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "mean"
+                                                       (shardedhstu-grad-bucket-h m)) "seq ar")))
+                 (must (cg/cg-copy-into! sess h-ar (shardedhstu-grad-bucket-synced-h m)) "seq copy ar")
+                 (must (rt/rt-free sess h-ar) "seq free ar"))))
+           (hstu-run-dense-opt! m nil "seq hstu adam")
+           (must (cg/cg-run! sess (shardedhstu-gid-tbe-bwd m) t 1) "seq hstu tbe_bwd")
+           (fx+ seq 3))))))
+
+  ;; Reads global mean loss across all ranks (consumes 1 seq if world-size > 1).
+  (def sharded-hstu-read-loss! ((m ShardedHstu) (seq i64)) -> (pair i64 f64) (!io !fs !fs-ro !net !try)
+    (let ((sess (shardedhstu-sess m)))
+      (if (fx= (shardedhstu-world-size m) 1)
+        (let ((v (must (rt/rt-download-f32 sess (shardedhstu-loss-h m)) "dl hstu loss 1gpu")))
+          (cons seq (f32-vec-ref v 0)))
+        (let* ((h-l (must (rt/rt-dist-allreduce sess (shardedhstu-pg-id m) seq "mean"
+                                                (shardedhstu-loss-h m)) "ar hstu loss"))
+               (v (must (rt/rt-download-f32 sess h-l) "dl hstu loss mgpu")))
+          (must (rt/rt-free sess h-l) "free hstu loss")
+          (cons (fx+ seq 1) (f32-vec-ref v 0))))))
+
+  ;; Copies src f32-vec into dst !f32-vec at dst-off.
+  (def- copy-f32-into ((src f32-vec) (dst !f32-vec) (i i64) (n i64) (dst-off i64)) -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !f32-vec) (put dst (fx+ dst-off i) (f32-vec-ref src i))))
+        (copy-f32-into src d1 (fx+ i 1) n dst-off))))
+
+  ;; Downloads FP32 master weights and biases from a list of LinLayers into dst.
+  (def- dump-ls-loop! ((sess rt/RtSession) (ls (list rs4/LinLayer)) (dst !f32-vec) (off i64))
+    -> !f32-vec (!io !fs-ro !net !try)
+    (if (null ls)
+      dst
+      (let* ((l (car ls))
+             (wv (must (rt/rt-download-f32 sess (rs4/linlayer-w l)) "dl hstu w"))
+             (bv (must (rt/rt-download-f32 sess (rs4/linlayer-b l)) "dl hstu b"))
+             (wn (f32-vec-len wv))
+             (bn (f32-vec-len bv))
+             ((d1 !f32-vec) (copy-f32-into wv dst 0 wn off))
+             ((d2 !f32-vec) (copy-f32-into bv d1 0 bn (fx+ off wn))))
+        (dump-ls-loop! sess (cdr ls) d2 (fx+ off (fx+ wn bn))))))
+
+  ;; Downloads all HSTU + Top-MLP dense weights into a flat f32-vec.
+  (def sharded-hstu-dump-dense-weights! ((m ShardedHstu)) -> f32-vec (!io !fs-ro !net !try)
+    (let (((dst !f32-vec) (f32-vec-make (shardedhstu-total-dense-params m) 0.0)))
+      (dump-ls-loop! (shardedhstu-sess m) (shardedhstu-all-dense-ls m) dst 0)))
+
+  ;; Downloads local embedding table shard weights as an f32-vec.
+  (def sharded-hstu-dump-tables! ((m ShardedHstu)) -> f32-vec (!io !fs-ro !net !try)
+    (must (rt/rt-download-f32 (shardedhstu-sess m) (shardedhstu-tables-h m)) "dl hstu tables")))

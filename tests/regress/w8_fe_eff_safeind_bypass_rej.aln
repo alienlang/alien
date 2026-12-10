@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; safe-ind / pure-ho-arg must not allow escaping an effectful closure through an effect-polymorphic helper.
+(def (run-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))
+(def leak-io () -> (fn (i64) i64 !io) (!io !dyn)
+  (lambda ((x i64)) -> i64 !io (print x) x))
+(def sneak (h x) (h x))
+(def bad-caller () -> i64 !io
+  (let ((c (leak-io)))
+    (sneak (lambda ((n i64)) -> i64 (run-e c n)) 1)))
+(def main () -> i64 !io (bad-caller))

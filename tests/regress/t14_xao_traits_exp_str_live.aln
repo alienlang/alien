@@ -1,0 +1,30 @@
+;; regress: modes=o1,noa64
+;; Wave-T14 live: the documented `str/sort-ord` case. `lib/str.aln` publishes `sort-ord` with its private
+;; merge-sort templates (`merge-rounds`, `merge-pass`, `merge-run`) and linked private helpers (`push-run`,
+;; `drop-run`, `rev-append`); two sibling units call it directly at `i64` (one shared specialization) and `str`, and
+;; the build links and runs instead of reporting `Unresolved symbols (1): xfn:str/sort-ord`.
+
+;; True when `needle` occurs in `hay`.
+(def- t14-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t14-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Builds `lib/str.aln` with two callers through the XAO cache and runs `main`.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t14_expstr_" (str (sys-time-ns))))
+         (_md (t14-mkpriv dir))
+         (lib (cadr (sys-exec (list "/usr/bin/realpath" "lib/str.aln") "")))
+         (_w2 (write-file (cat dir "/b.aln") "(def main () (list (str/sort-ord (list 3 1 2)) (c-run)))\n"))
+         (_w3 (write-file (cat dir "/c.aln") "(def c-run () (list (str/sort-ord (list 9 4)) (str/sort-ord (list \"b\" \"a\"))))\n"))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (list (sub lib 0 (- (len lib) 1)) (cat dir "/b.aln") (cat dir "/c.aln") "") "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (t14-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (res (list (t14-has out "((1 2 3) ((4 9) (\"a\" \"b\")))") (not (t14-has out "Unresolved symbols"))))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))

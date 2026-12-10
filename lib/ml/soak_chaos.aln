@@ -1,0 +1,826 @@
+;;; lib/ml/soak_chaos.aln -- Pure RecSys soak, chaos, and closed-loop E2E verification primitives.
+;;;
+;;; 100% pure (--caps none --no-shake, zero !dyn). Provides deterministic synthetic
+;;; batch generation, Parquet schema/envelope validation, DLRM/TBE/HSTU training and evaluation
+;;; steps, adversarial corruption and malformed payload generators, bounded RSS/FD/handle soak
+;;; evaluators, latency quantile math, and structured pipeline report formatters.
+
+(module ml.soak_chaos
+  (import str :as s)
+  (import sjson :as sjson)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.tensor :as ten)
+  (import ml.ops :as ops)
+  (import ml.autograd :as ag)
+  (import ml.optim :as opt)
+  (import ml.recsys :as rec)
+  (import ml.tbe :as tbe)
+  (import ml.featprep :as fp)
+  (import ml.parquet :as pq)
+  (import ml.recsys_serve :as rs)
+  (export SoakBudget make-soakbudget soakbudget-p
+          soakbudget-max-rss-delta-kb soakbudget-max-fd-delta
+          soakbudget-max-handle-delta soakbudget-max-blob-delta
+          soakbudget-max-plan-delta soakbudget-max-eval-us
+          SoakSample make-soaksample soaksample-p
+          soaksample-cycle soaksample-rss-kb soaksample-fd-count
+          soaksample-active-handles soaksample-active-blobs
+          soaksample-active-plans soaksample-active-bytes soaksample-eval-us
+          LatencyStats make-latencystats latencystats-p
+          latencystats-count latencystats-min-us latencystats-p50-us
+          latencystats-p95-us latencystats-p99-us latencystats-max-us
+          latencystats-mean-us latencystats-req-per-sec
+          PipelineTimings make-pipelinetimings pipelinetimings-p
+          pipelinetimings-ingest-us pipelinetimings-train-us
+          pipelinetimings-ckpt-save-us pipelinetimings-ckpt-verify-us
+          pipelinetimings-reload-us pipelinetimings-infer-us
+          pipelinetimings-total-us pipelinetimings-infer-stats
+          ChaosOutcome make-chaosoutcome chaosoutcome-p
+          chaosoutcome-name chaosoutcome-passed chaosoutcome-detail
+          SyntheticBatch make-syntheticbatch syntheticbatch-p
+          syntheticbatch-num-rows syntheticbatch-dense-x
+          syntheticbatch-csr-bags syntheticbatch-labels syntheticbatch-items
+          default-dlrm-cfg default-hstu-cfg default-soak-budget
+          synthetic-parquet-envelope-ok-p make-synthetic-batch make-synthetic-hstu-input
+          init-dlrm-opt-state train-dlrm-steps train-tbe-step train-hstu-step
+          eval-dlrm-logits max-abs-diff params-bit-exact-p
+          predict-item-to-json predict-items-to-json
+          corrupt-safetensors-truncate corrupt-safetensors-flip-byte corrupt-safetensors-bad-header
+          resign-manifest-sha256
+          make-nonfinite-predict-json make-nonfinite-predict-binary
+          make-oversized-predict-json make-malformed-predict-payloads
+          parse-daemon-pid-from-dir parse-proc-status-rss-kb
+          parse-proc-stat-pid parse-proc-stat-ppid verify-pid-parsing-unit-tests
+          check-soak-bounds compute-latency-stats
+          format-pipeline-report-json format-pipeline-report-text)
+
+  ;; Resource growth ceilings enforced across a multi-cycle soak run.
+  (struct SoakBudget
+    (max-rss-delta-kb i64)
+    (max-fd-delta i64)
+    (max-handle-delta i64)
+    (max-blob-delta i64)
+    (max-plan-delta i64)
+    (max-eval-us i64))
+
+  ;; Point-in-time daemon and process resource snapshot taken after one soak cycle.
+  (struct SoakSample
+    (cycle i64)
+    (rss-kb i64)
+    (fd-count i64)
+    (active-handles i64)
+    (active-blobs i64)
+    (active-plans i64)
+    (active-bytes i64)
+    (eval-us i64))
+
+  ;; Summary latency quantiles (microseconds) and throughput for a serving burst.
+  (struct LatencyStats
+    (count i64)
+    (min-us i64)
+    (p50-us i64)
+    (p95-us i64)
+    (p99-us i64)
+    (max-us i64)
+    (mean-us f64)
+    (req-per-sec f64))
+
+  ;; Wall-clock microsecond breakdown across closed-loop RecSys pipeline stages.
+  (struct PipelineTimings
+    (ingest-us i64)
+    (train-us i64)
+    (ckpt-save-us i64)
+    (ckpt-verify-us i64)
+    (reload-us i64)
+    (infer-us i64)
+    (total-us i64)
+    (infer-stats LatencyStats))
+
+  ;; Outcome record for one chaos fault-injection scenario.
+  (struct ChaosOutcome
+    (name str)
+    (passed bool)
+    (detail str))
+
+  ;; Deterministic synthetic training and serving batch for a DLRM configuration.
+  (struct SyntheticBatch
+    (num-rows i64)
+    (dense-x ten/Tensor)
+    (csr-bags (map str rec/CsrBag))
+    (labels ten/Tensor)
+    (items (list rs/PredictItem)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Default configs and deterministic PRNG helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns a compact production-shaped DLRM configuration for E2E soak and chaos gates.
+  (def default-dlrm-cfg () -> rec/DlrmCfg
+    (rec/make-dlrmcfg 8 8 '("t0" "t1" "t2" "t3") '(32 48 64 40) '(16 8) '(16 1) 'sum))
+
+  ;; Returns a compact HSTU sequential transducer configuration for E2E training checks.
+  (def default-hstu-cfg () -> rec/HstuCfg
+    (rec/make-hstucfg 16 2 8 8 1 8 t 1e-5))
+
+  ;; Returns production soak resource ceilings (zero handle/blob/plan leak, bounded RSS/FD).
+  (def default-soak-budget () -> SoakBudget
+    (make-soakbudget 65536 4 0 0 0 5000000))
+
+  ;; Advances a deterministic 31-bit LCG state.
+  (def- lcg-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+  ;; Maps an LCG state into a bounded finite f64 in [-1.0, 1.0].
+  (def- lcg-f64 ((st i64)) -> f64
+    (f64- (f64/ (f64 (fxmod st 20001)) 10000.0) 1.0))
+
+  ;; Returns |x| for f64.
+  (def- abs-f64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Converts an integer or float value to f64.
+  (def- to-f64 ((v any)) -> f64
+    (if (f64p v) v (f64 v)))
+
+  ;; Formats a non-negative f64 with 2 decimal places for concise reports.
+  (def- fmt2 ((x f64)) -> str
+    (let* ((neg (f64< x 0.0))
+           (ax (if neg (f64- 0.0 x) x))
+           (sc (f64->int (f64+ (f64* ax 100.0) 0.5)))
+           (w (fx/ sc 100))
+           (f (fxmod sc 100))
+           (fs (if (fx< f 10) (cat "0" (str f)) (str f))))
+      (cat (if neg "-" "") (str w) "." fs)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Synthetic Parquet envelope + RecSys batch generation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verifies a minimal Parquet PAR1 envelope, schema validation, and dense/CSR projection planning.
+  (def synthetic-parquet-envelope-ok-p () -> bool
+    (let* ((footer "meta")
+           (env (cat "PAR1" "page-payload" footer (bytes-u32 (len footer)) "PAR1"))
+           (cols (list (pq/make-columnschema "d0" 'f32 nil)
+                       (pq/make-columnschema "d1" 'f32 nil)
+                       (pq/make-columnschema "label" 'f32 nil)
+                       (pq/make-columnschema "t0" 'i64 t)
+                       (pq/make-columnschema "t1" 'i64 t)))
+           (prep-cfg (f64-vec-from-list '(0.0 -5.0 5.0 1.0 1.0 0.0 1.0 0.001)))
+           (projs (list (pq/project-prep (fp/make-densefeature "d0" prep-cfg))
+                        (pq/project-dense "d1")
+                        (pq/project-raw "label" "label")
+                        (pq/project-ids "t0" "t0")
+                        (pq/project-mod "t1" "t1" 48)))
+           (pl (pq/columnar-plan cols projs)))
+      (and (pq/columnar-envelope-valid-p 'parquet env)
+           (not (pq/columnar-envelope-valid-p 'parquet "PAR1bad"))
+           (pq/columnar-schema-valid-p cols)
+           (eq (car pl) 'ok)
+           (fx= (pq/columnarplan-dense-width (cdr pl)) 2))))
+
+  ;; Generates one row of nd deterministic dense features in [-1.0, 1.0].
+  (def- gen-dense-row ((nd i64) (st i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (fx<= nd 0)
+      (cons (reverse acc) st)
+      (let ((n1 (lcg-next st)))
+        (gen-dense-row (fx- nd 1) n1 (cons (lcg-f64 n1) acc)))))
+
+  ;; Generates one bag of k deterministic sparse IDs in [0, vocab).
+  (def- gen-bag-ids ((k i64) (vocab i64) (st i64) (acc (list i64))) -> (pair (list i64) i64)
+    (if (fx<= k 0)
+      (cons (reverse acc) st)
+      (let ((n1 (lcg-next st)))
+        (gen-bag-ids (fx- k 1) vocab n1 (cons (fxmod n1 vocab) acc)))))
+
+  ;; Generates per-table sparse ID bags for one item across all table vocabs.
+  (def- gen-item-bags ((vocabs (list i64)) (st i64) (acc (list (list i64)))) -> (pair (list (list i64)) i64)
+    (if (null vocabs)
+      (cons (reverse acc) st)
+      (let* ((n1 (lcg-next st))
+             (bag-len (fx+ 1 (fxmod n1 3)))
+             (br (gen-bag-ids bag-len (car vocabs) n1 nil)))
+        (gen-item-bags (cdr vocabs) (cdr br) (cons (car br) acc)))))
+
+  ;; Generates num-rows synthetic PredictItems plus binary labels.
+  (def- gen-items-loop ((rem i64) (nd i64) (vocabs (list i64)) (st i64)
+                        (items-acc (list rs/PredictItem))
+                        (labels-acc (list f64))) -> (pair (list rs/PredictItem) (list f64))
+    (if (fx<= rem 0)
+      (cons (reverse items-acc) (reverse labels-acc))
+      (let* ((dr (gen-dense-row nd st nil))
+             (sr (gen-item-bags vocabs (cdr dr) nil))
+             (n2 (lcg-next (cdr sr)))
+             (lbl (if (fx= (fxmod n2 2) 0) 0.0 1.0))
+             (item (rs/make-predictitem (car dr) (car sr))))
+        (gen-items-loop (fx- rem 1) nd vocabs n2 (cons item items-acc) (cons lbl labels-acc)))))
+
+  ;; Flattens dense feature rows of all items into a single list of f64.
+  (def- flatten-dense-items ((items (list rs/PredictItem)) (acc (list f64))) -> (list f64)
+    (if (null items)
+      (reverse acc)
+      (flatten-dense-items (cdr items) (rev-append-f64 (rs/predictitem-dense (car items)) acc))))
+
+  ;; Prepends xs reversed onto acc.
+  (def- rev-append-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (rev-append-f64 (cdr xs) (cons (car xs) acc))))
+
+  ;; Builds a CsrBag map keyed by table name from a list of PredictItems.
+  (def- items-to-csr-map ((names (list str)) (bags (list rec/CsrBag))
+                          (acc (map str rec/CsrBag))) -> (map str rec/CsrBag)
+    (if (null names)
+      acc
+      (items-to-csr-map (cdr names) (cdr bags) (put acc (car names) (car bags)))))
+
+  ;; Builds a deterministic SyntheticBatch for DLRM training and serving parity checks.
+  (def make-synthetic-batch ((cfg rec/DlrmCfg) (seed i64) (num-rows i64)) -> SyntheticBatch
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (names (rec/dlrmcfg-table-names cfg))
+           (vocabs (rec/dlrmcfg-table-sizes cfg))
+           (nt (len names))
+           (gen (gen-items-loop num-rows nd vocabs (fx+ (fx* seed 7919) 17) nil nil))
+           (items (car gen))
+           (lbls (cdr gen))
+           (req (rs/make-predictrequest items "syn"))
+           (cb (rs/coalesce-predict-requests (list req) nd nt))
+           (dense-t (ten/tensor-from-f32-list (list num-rows nd) (flatten-dense-items items nil)))
+           (lbl-t (ten/tensor-from-f32-list (list num-rows 1) lbls))
+           (csr-map (items-to-csr-map names (rs/coalescedbatch-csr-bags cb) (map))))
+      (make-syntheticbatch num-rows dense-t csr-map lbl-t items)))
+
+  ;; Generates n deterministic f64 values in [-0.5, 0.5] for HSTU tensors.
+  (def- gen-hstu-vals ((n i64) (st i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (fx<= n 0)
+      (cons (reverse acc) st)
+      (let ((n1 (lcg-next st)))
+        (gen-hstu-vals (fx- n 1) n1 (cons (f64* 0.5 (lcg-f64 n1)) acc)))))
+
+  ;; Builds deterministic (x . targets) tensors of shape (B, S, D) for HSTU training steps.
+  (def make-synthetic-hstu-input ((cfg rec/HstuCfg) (seed i64) (batch-size i64)
+                                  (seq-len i64)) -> (pair ten/Tensor ten/Tensor)
+    (let* ((d (rec/hstucfg-d-model cfg))
+           (n (fx* (fx* batch-size seq-len) d))
+           (rx (gen-hstu-vals n (fx+ (fx* seed 104729) 31) nil))
+           (ry (gen-hstu-vals n (cdr rx) nil))
+           (sh (list batch-size seq-len d)))
+      (cons (ten/tensor-from-f32-list sh (car rx))
+            (ten/tensor-from-f32-list sh (car ry)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure DLRM / TBE / HSTU training & parity evaluation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes paired (rowwise-adagrad-state . adam-state) for a DLRM parameter PyTree.
+  (def init-dlrm-opt-state ((params (map str (map str ten/Tensor)))) -> (pair rec/AdagradState opt/AdamState)
+    (cons (rec/rowwise-adagrad-init (get params "sparse") 0.01)
+          (opt/adamw-init (get params "dense"))))
+
+  ;; Extracts the scalar float value from a 1-element tensor.
+  (def- tensor-scalar-item ((x ten/Tensor)) -> f64
+    (to-f64 (car (ten/tensor-to-list x))))
+
+  ;; Runs one DLRM reverse-mode AD training step, returning (list params' opt-state' loss-f64).
+  (def- dlrm-train-one-step ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                             (opt-st (pair rec/AdagradState opt/AdamState))
+                             (batch SyntheticBatch) (triu ten/Tensor) (lr f64)) -> (list any)
+    (let* ((vg (ag/value-and-grad
+                 (lambda ((p any)) -> ten/Tensor
+                   (rec/dlrm-loss-csr cfg p (syntheticbatch-dense-x batch)
+                                      (syntheticbatch-csr-bags batch)
+                                      (syntheticbatch-labels batch) nil triu))
+                 params))
+           (loss-val (tensor-scalar-item (car vg)))
+           (grads (cdr vg))
+           (sp-upd (rec/rowwise-adagrad-step (get params "sparse") (get grads "sparse")
+                                             (car opt-st) lr 0.0 0.0 1e-8))
+           (dn-upd (rec/adam-step (get params "dense") (get grads "dense")
+                                  (cdr opt-st) lr 0.9 0.999 1e-8 0.0))
+           (next-p (put (put (map) "sparse" (car sp-upd)) "dense" (car dn-upd))))
+      (list next-p (cons (cdr sp-upd) (cdr dn-upd)) loss-val)))
+
+  ;; Runs steps iterations of DLRM training, returning (list final-params final-opt first-loss last-loss).
+  (def- train-dlrm-loop ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                         (opt-st (pair rec/AdagradState opt/AdamState))
+                         (batch SyntheticBatch) (triu ten/Tensor) (rem i64) (lr f64)
+                         (first-loss (? f64)) (last-loss f64)) -> (list any)
+    (if (fx<= rem 0)
+      (list params opt-st (if (null first-loss) last-loss first-loss) last-loss)
+      (let* ((step-r (dlrm-train-one-step cfg params opt-st batch triu lr))
+             (lv (to-f64 (nth 2 step-r)))
+             (fl (if (null first-loss) lv first-loss)))
+        (train-dlrm-loop cfg (nth 0 step-r) (nth 1 step-r) batch triu (fx- rem 1) lr fl lv))))
+
+  ;; Trains DLRM for steps iterations and returns (list final-params final-opt first-loss last-loss).
+  (def train-dlrm-steps ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                         (opt-st (pair rec/AdagradState opt/AdamState))
+                         (batch SyntheticBatch) (steps i64) (lr f64)) -> (list any)
+    (let ((triu (rec/dlrm-triu-indices (len (rec/dlrmcfg-table-names cfg)))))
+      (train-dlrm-loop cfg params opt-st batch triu steps lr nil 0.0)))
+
+  ;; Collects sparse embedding tables in config table-name order.
+  (def- collect-tables-in-order ((sp-map (map str ten/Tensor)) (names (list str))
+                                 (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null names)
+      (reverse acc)
+      (collect-tables-in-order sp-map (cdr names) (cons (get sp-map (car names)) acc))))
+
+  ;; Extracts table idx's sparse ID bags across all items in order.
+  (def- collect-table-bags-from-items ((items (list rs/PredictItem)) (t-idx i64)
+                                       (acc (list (list i64)))) -> (list (list i64))
+    (if (null items)
+      (reverse acc)
+      (collect-table-bags-from-items (cdr items) t-idx
+                                     (cons (nth t-idx (rs/predictitem-sparse (car items))) acc))))
+
+  ;; Builds table-major T x B bag lists from items for tbe-pack-csr-batch.
+  (def- items-to-table-major-bags ((items (list rs/PredictItem)) (t-idx i64) (nt i64)
+                                   (acc (list (list (list i64))))) -> (list (list (list i64)))
+    (if (fx>= t-idx nt)
+      (reverse acc)
+      (items-to-table-major-bags items (fx+ t-idx 1) nt
+                                 (cons (collect-table-bags-from-items items t-idx nil) acc))))
+
+  ;; Runs a fused TBE forward + dense-grad AdamW step and returns (list tbe-loss csr-loss post-tbe-loss).
+  (def train-tbe-step ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                       (batch SyntheticBatch) (lr f64)) -> (list f64)
+    (let* ((names (rec/dlrmcfg-table-names cfg))
+           (tables (collect-tables-in-order (get params "sparse") names nil))
+           (tm-bags (items-to-table-major-bags (syntheticbatch-items batch) 0 (len names) nil))
+           (packed-t (tbe/tbe-pack-tables tables))
+           (packed-b (tbe/tbe-pack-csr-batch tm-bags))
+           (dense-p (get params "dense"))
+           (vg (ag/value-and-grad
+                 (lambda ((dp any)) -> ten/Tensor
+                   (rec/dlrm-loss-tbe cfg dp (car packed-t) (cdr packed-t)
+                                      (car packed-b) (cdr packed-b) nil
+                                      (syntheticbatch-dense-x batch)
+                                      (syntheticbatch-labels batch) nil))
+                 dense-p))
+           (tbe-loss (tensor-scalar-item (car vg)))
+           (csr-loss (tensor-scalar-item
+                       (rec/dlrm-loss-csr cfg params (syntheticbatch-dense-x batch)
+                                          (syntheticbatch-csr-bags batch)
+                                          (syntheticbatch-labels batch) nil nil)))
+           (step-upd (opt/adamw-step dense-p (cdr vg) (opt/adamw-init dense-p) lr 0.9 0.999 1e-8 0.0))
+           (post-loss (tensor-scalar-item
+                        (rec/dlrm-loss-tbe cfg (car step-upd) (car packed-t) (cdr packed-t)
+                                           (car packed-b) (cdr packed-b) nil
+                                           (syntheticbatch-dense-x batch)
+                                           (syntheticbatch-labels batch) nil))))
+      (list tbe-loss csr-loss post-loss)))
+
+  ;; Runs two HSTU sequential transducer MSE training steps, returning (list params' loss0 loss1).
+  (def train-hstu-step ((cfg rec/HstuCfg) (params (map str ten/Tensor))
+                        (x ten/Tensor) (targets ten/Tensor) (lr f64)) -> (list any)
+    (let* ((st0 (opt/adamw-init params))
+           (vg0 (ag/value-and-grad
+                  (lambda ((p any)) -> ten/Tensor
+                    (let ((diff (ops/t-sub (rec/hstu-stack-fwd cfg p "hstu" x nil nil) targets)))
+                      (ops/t-mean (ops/t-mul diff diff) nil nil)))
+                  params))
+           (l0 (tensor-scalar-item (car vg0)))
+           (u1 (opt/adamw-step params (cdr vg0) st0 lr 0.9 0.999 1e-8 0.0))
+           (vg1 (ag/value-and-grad
+                  (lambda ((p any)) -> ten/Tensor
+                    (let ((diff (ops/t-sub (rec/hstu-stack-fwd cfg p "hstu" x nil nil) targets)))
+                      (ops/t-mean (ops/t-mul diff diff) nil nil)))
+                  (car u1)))
+           (l1 (tensor-scalar-item (car vg1)))
+           (u2 (opt/adamw-step (car u1) (cdr vg1) (cdr u1) lr 0.9 0.999 1e-8 0.0)))
+      (list (car u2) l0 l1)))
+
+  ;; Evaluates reference DLRM logits for a SyntheticBatch as a flat list of f64.
+  (def eval-dlrm-logits ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                         (batch SyntheticBatch)) -> (list f64)
+    (let ((logits (rec/dlrm-forward-csr cfg params (syntheticbatch-dense-x batch)
+                                        (syntheticbatch-csr-bags batch) nil)))
+      (ten/tensor-to-list logits)))
+
+  ;; Computes the maximum absolute difference between two equal-length f64 lists.
+  (def- max-abs-diff-loop ((xs (list f64)) (ys (list f64)) (acc f64)) -> f64
+    (cond
+      ((and (null xs) (null ys)) acc)
+      ((or (null xs) (null ys)) 1e30)
+      (t
+       (let ((d (abs-f64 (f64- (car xs) (car ys)))))
+         (max-abs-diff-loop (cdr xs) (cdr ys) (if (f64> d acc) d acc))))))
+
+  ;; Returns max |x - y| across two prediction lists (or 1e30 on length mismatch).
+  (def max-abs-diff ((xs (list f64)) (ys (list f64))) -> f64
+    (max-abs-diff-loop xs ys 0.0))
+
+  ;; Checks IEEE-754 f32 bit equality element-by-element across two value lists.
+  (def- f32-lists-exact-p ((xs (list any)) (ys (list any))) -> bool
+    (cond
+      ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys)) nil)
+      ((not (fx= (bc/f32-to-bits (to-f64 (car xs))) (bc/f32-to-bits (to-f64 (car ys))))) nil)
+      (t (f32-lists-exact-p (cdr xs) (cdr ys)))))
+
+  ;; Compares two flat parameter maps for exact key, shape, dtype, and bit-exact values.
+  (def- params-exact-loop ((ks (list str)) (a (map str ten/Tensor))
+                           (b (map str ten/Tensor))) -> bool
+    (if (null ks)
+      t
+      (let* ((k (car ks))
+             (ta (get a k))
+             (tb (map-get-or b k nil)))
+        (if (or (null tb)
+                (not (eq (ten/tensor-dtype ta) (ten/tensor-dtype tb)))
+                (not (equal (ten/tensor-shape ta) (ten/tensor-shape tb)))
+                (not (f32-lists-exact-p (ten/tensor-to-list ta) (ten/tensor-to-list tb))))
+          nil
+          (params-exact-loop (cdr ks) a b)))))
+
+  ;; Returns t iff flat-a and flat-b contain bit-identical tensors across all keys.
+  (def params-bit-exact-p ((flat-a (map str ten/Tensor)) (flat-b (map str ten/Tensor))) -> bool
+    (let ((ka (map-keys flat-a))
+          (kb (map-keys flat-b)))
+      (and (fx= (len ka) (len kb))
+           (params-exact-loop ka flat-a flat-b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Serving JSON formatting and adversarial/chaos payload builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats a list of f64 numbers as a JSON array string.
+  (def- f64-list-json ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (f64-list-json (cdr xs) (cons (f64->str (car xs)) acc))))
+
+  ;; Formats a list of i64 numbers as a JSON array string.
+  (def- i64-list-json ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (i64-list-json (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Formats a list of sparse ID bags as a JSON array of arrays.
+  (def- bags-json ((bags (list (list i64))) (acc (list str))) -> str
+    (if (null bags)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (bags-json (cdr bags) (cons (i64-list-json (car bags) nil) acc))))
+
+  ;; Serializes one PredictItem into a JSON object string.
+  (def predict-item-to-json ((item rs/PredictItem)) -> str
+    (cat "{\"dense\":" (f64-list-json (rs/predictitem-dense item) nil)
+         ",\"sparse\":" (bags-json (rs/predictitem-sparse item) nil) "}"))
+
+  ;; Serializes a list of PredictItems into a /v1/predict JSON request body.
+  (def- items-json-loop ((items (list rs/PredictItem)) (acc (list str))) -> str
+    (if (null items)
+      (cat "{\"items\":[" (string-join (reverse acc) ",") "]}")
+      (items-json-loop (cdr items) (cons (predict-item-to-json (car items)) acc))))
+
+  ;; Serializes a list of PredictItems into a valid /v1/predict JSON body.
+  (def predict-items-to-json ((items (list rs/PredictItem))) -> str
+    (items-json-loop items nil))
+
+  ;; Truncates a valid safetensors payload to half its length to trigger reload rejection.
+  (def corrupt-safetensors-truncate ((raw str)) -> str
+    (let ((n (len raw)))
+      (if (fx<= n 16) "" (sub raw 0 (fx/ n 2)))))
+
+  ;; Flips one byte near the tail of a safetensors payload to trigger SHA-256 mismatch.
+  (def corrupt-safetensors-flip-byte ((raw str)) -> str
+    (let ((n (len raw)))
+      (if (fx<= n 1)
+        "X"
+        (let* ((pos (fx- n 1))
+               (b (byte raw pos))
+               (flipped (fxxor b 255)))
+          (cat (sub raw 0 pos) (bytes-byte flipped))))))
+
+  ;; Builds a safetensors payload with a malformed non-JSON header.
+  (def corrupt-safetensors-bad-header () -> str
+    (let ((bad "{not-valid-json"))
+      (cat (bytes-u64 (len bad)) bad)))
+
+  ;; Re-signs a bundle manifest.json with the SHA-256 hex digest of weights-bytes.
+  (def resign-manifest-sha256 ((manifest-str str) (weights-bytes str)) -> str
+    (let ((jr (sjson/decode manifest-str)))
+      (if (or (eq (car jr) 'err) (not (mapp (cdr jr))))
+        manifest-str
+        (sjson/encode (put (cdr jr) "weights_sha256" (s/bytes-to-hex (sha256 weights-bytes)))))))
+
+  ;; Builds a JSON array of n copies of tok.
+  (def- repeat-tok-json ((n i64) (tok str) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (cat "[" (string-join (reverse acc) ",") "]")
+      (repeat-tok-json (fx- n 1) tok (cons tok acc))))
+
+  ;; Builds a JSON /v1/predict body with a finite, f32-overflow, or non-finite dense value.
+  (def make-nonfinite-predict-json ((cfg rec/DlrmCfg) (kind sym)) -> str
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (nt (len (rec/dlrmcfg-table-names cfg)))
+           (tok (cond
+                  ((eq kind 'finite) "0.5")
+                  ((eq kind 'f32-pos-overflow) "1e39")
+                  ((eq kind 'f32-neg-overflow) "-1e39")
+                  ((eq kind 'nan) "NaN")
+                  ((eq kind 'pos-inf) "1e400")
+                  (t "-1e400")))
+           (rest-j (repeat-tok-json (fx- nd 1) "0.1" nil))
+           (dense-s (if (fx<= nd 1)
+                      (cat "[" tok "]")
+                      (cat "[" tok "," (sub rest-j 1 (len rest-j)))))
+           (sparse-s (repeat-tok-json nt "[0]" nil)))
+      (cat "{\"items\":[{\"dense\":" dense-s ",\"sparse\":" sparse-s "}]}")))
+
+  ;; Encodes a valid AREC v1 binary predict frame (B=1) whose first f32 lane is finite, NaN, or +/-Inf.
+  (def make-nonfinite-predict-binary ((nd i64) (nt i64) (kind sym)) -> str
+    (let* ((first-u32 (cond
+                        ((eq kind 'finite) 1056964608)
+                        ((eq kind 'nan) 2143289344)
+                        ((eq kind 'pos-inf) 2139095040)
+                        (t 4286578688)))
+           (rest-dense (s/repeat (bytes-u32 0) (if (fx> nd 1) (fx- nd 1) 0)))
+           ;; Per-table CSR block for B=1, nnz=1: offsets=[0, 1] (i64), values=[0] (i64).
+           (one-csr (cat (bytes-u64 0) (bytes-u64 1) (bytes-u64 0)))
+           (all-csr (s/repeat one-csr nt)))
+      (cat "AREC" (bytes-u32 1) (bytes-u32 1) (bytes-u32 nd) (bytes-u32 nt)
+           (bytes-u32 first-u32) rest-dense all-csr)))
+
+  ;; Builds an oversized JSON /v1/predict payload with item-count copies of a valid item.
+  (def make-oversized-predict-json ((cfg rec/DlrmCfg) (item-count i64)) -> str
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (nt (len (rec/dlrmcfg-table-names cfg)))
+           (one-item (cat "{\"dense\":" (repeat-tok-json nd "0.25" nil)
+                          ",\"sparse\":" (repeat-tok-json nt "[1]" nil) "}")))
+      (cat "{\"items\":" (repeat-tok-json item-count one-item nil) "}")))
+
+  ;; Returns a list of malformed JSON and binary payloads for serving parser hardening.
+  (def make-malformed-predict-payloads () -> (list (pair str str))
+    (list (cons "empty-json" "")
+          (cons "truncated-json" "{\"items\":[{\"dense\":[1.0")
+          (cons "wrong-root-type" "[1,2,3]")
+          (cons "missing-items" "{\"hello\":1}")
+          (cons "bad-binary-magic" "BADM000011112222")
+          (cons "truncated-binary" (cat "AREC" (bytes-byte 1) (bytes-byte 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Process metrics parsing, soak bounds, latency quantiles & report formatters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strips trailing '/' characters from a path while preserving root "/".
+  (def- strip-trailing-slashes ((p str)) -> str
+    (let ((n (len p)))
+      (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+        (strip-trailing-slashes (sub p 0 (fx- n 1)))
+        p)))
+
+  ;; Returns the final path component (basename) after the last '/'.
+  (def- path-basename ((p str)) -> str
+    (let* ((clean (strip-trailing-slashes p))
+           (slash (s/last-index-of clean "/")))
+      (if (fx< slash 0) clean (sub clean (fx+ slash 1) (len clean)))))
+
+  ;; Parses the daemon PID (> 1) strictly from the basename of session-dir, or -1 if invalid.
+  ;; Supports "alien-ml-<uid>-<pid>-<nonce>" and "alien-ml-<pid>.sock" without matching parent dirs.
+  (def parse-daemon-pid-from-dir ((session-dir str)) -> i64
+    (let ((base (path-basename session-dir)))
+      (if (not (s/starts-with base "alien-ml-"))
+        -1
+        (let* ((tail0 (sub base 9 (len base)))
+               (tail (if (s/ends-with tail0 ".sock") (sub tail0 0 (fx- (len tail0) 5)) tail0))
+               (parts (s/split-char tail "-"))
+               (cand (cond
+                       ((fx>= (len parts) 3) (at parts 1))
+                       ((fx= (len parts) 1) (at parts 0))
+                       (t ""))))
+          (if (fx= (len cand) 0)
+            -1
+            (let ((pid (s/parse-int-strict cand)))
+              (if (and (numberp pid) (fx> pid 1)) pid -1)))))))
+
+  ;; Parses VmRSS in kB from /proc/<pid>/status text, returning -1 if not found.
+  (def- find-vmrss-line ((lines (list str))) -> i64
+    (cond
+      ((null lines) -1)
+      ((s/starts-with (car lines) "VmRSS:")
+       (let ((toks (s/split-ws (car lines))))
+         (if (fx< (len toks) 2)
+           -1
+           (let ((v (s/parse-int-strict (at toks 1))))
+             (if (and (numberp v) (fx>= v 0)) v -1)))))
+      (t (find-vmrss-line (cdr lines)))))
+
+  ;; Extracts VmRSS (kB) from a Linux /proc/<pid>/status file body.
+  (def parse-proc-status-rss-kb ((status-text str)) -> i64
+    (find-vmrss-line (s/split-lines status-text)))
+
+  ;; Parses the PID (field 1) from a Linux /proc/<pid>/stat line, or -1 if malformed.
+  (def parse-proc-stat-pid ((stat-text str)) -> i64
+    (let ((toks (s/split-ws stat-text)))
+      (if (fx< (len toks) 1)
+        -1
+        (let ((pid (s/parse-int-strict (at toks 0))))
+          (if (and (numberp pid) (fx> pid 0)) pid -1)))))
+
+  ;; Parses the parent PID (field 4, after closing ')') from a Linux /proc/<pid>/stat line, or -1.
+  (def parse-proc-stat-ppid ((stat-text str)) -> i64
+    (let ((rp (s/last-index-of stat-text ")")))
+      (if (or (fx< rp 0) (fx>= (fx+ rp 1) (len stat-text)))
+        -1
+        (let ((toks (s/split-ws (sub stat-text (fx+ rp 1) (len stat-text)))))
+          (if (fx< (len toks) 2)
+            -1
+            (let ((ppid (s/parse-int-strict (at toks 1))))
+              (if (and (numberp ppid) (fx> ppid 0)) ppid -1)))))))
+
+  ;; Pure unit tests for basename-only PID extraction (ancestor-dir safety, pid > 1) and /proc/stat parsing.
+  (def verify-pid-parsing-unit-tests () -> (pair sym str)
+    (cond
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-parent/alien-ml-12345.sock") 12345))
+       (cons 'err "ancestor dir + .sock basename PID mismatch"))
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-x/alien-ml-1000-4242-abc") 4242))
+       (cons 'err "ancestor dir + session dir basename PID mismatch"))
+      ((not (fx= (parse-daemon-pid-from-dir "/dev/shm/alien-ml-1000-98765-deadbeef/") 98765))
+       (cons 'err "trailing slash session dir PID mismatch"))
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-1000-4242-abc/unrelated") -1))
+       (cons 'err "matched ancestor dir instead of basename"))
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-parent/alien-ml-1.sock") -1))
+       (cons 'err "accepted pid=1"))
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-parent/alien-ml-0.sock") -1))
+       (cons 'err "accepted pid=0"))
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-parent/alien-ml--1.sock") -1))
+       (cons 'err "accepted pid=-1"))
+      ((not (fx= (parse-daemon-pid-from-dir "/tmp/alien-ml-1000-1-abc") -1))
+       (cons 'err "accepted session pid=1"))
+      ((not (fx= (parse-proc-stat-pid "4242 (alien-ml-rt) S 1000 1000") 4242))
+       (cons 'err "parse-proc-stat-pid mismatch"))
+      ((not (fx= (parse-proc-stat-ppid "4242 (alien-ml-rt) S 1000 1000") 1000))
+       (cons 'err "parse-proc-stat-ppid mismatch"))
+      (t (cons 'ok "10/10 PID & /proc/stat parsing unit checks passed"))))
+
+  ;; Scans soak samples to verify every cycle stays within budget ceilings (fails closed on missing metrics).
+  (def- check-soak-loop ((base SoakSample) (xs (list SoakSample)) (b SoakBudget)
+                         (max-rss-d i64) (max-fd-d i64) (max-h-d i64)
+                         (max-b-d i64) (max-p-d i64)) -> (pair sym str)
+    (if (null xs)
+      (cons 'ok (cat "rss_delta_kb=" (str max-rss-d)
+                     " fd_delta=" (str max-fd-d)
+                     " handle_delta=" (str max-h-d)
+                     " blob_delta=" (str max-b-d)
+                     " plan_delta=" (str max-p-d)))
+      (let* ((s (car xs))
+             (cy (str (soaksample-cycle s))))
+        (cond
+          ((or (fx< (soaksample-rss-kb base) 0) (fx< (soaksample-rss-kb s) 0))
+           (cons 'err (cat "cycle " cy ": RSS metric unavailable")))
+          ((or (fx< (soaksample-fd-count base) 0) (fx< (soaksample-fd-count s) 0))
+           (cons 'err (cat "cycle " cy ": FD count metric unavailable")))
+          (t
+           (let* ((rss-d (fx- (soaksample-rss-kb s) (soaksample-rss-kb base)))
+                  (fd-d (fx- (soaksample-fd-count s) (soaksample-fd-count base)))
+                  (h-d (fx- (soaksample-active-handles s) (soaksample-active-handles base)))
+                  (b-d (fx- (soaksample-active-blobs s) (soaksample-active-blobs base)))
+                  (p-d (fx- (soaksample-active-plans s) (soaksample-active-plans base))))
+             (cond
+               ((fx> rss-d (soakbudget-max-rss-delta-kb b))
+                (cons 'err (cat "cycle " cy ": RSS delta " (str rss-d) " kB > budget " (str (soakbudget-max-rss-delta-kb b)))))
+               ((fx> fd-d (soakbudget-max-fd-delta b))
+                (cons 'err (cat "cycle " cy ": FD delta " (str fd-d) " > budget " (str (soakbudget-max-fd-delta b)))))
+               ((fx> h-d (soakbudget-max-handle-delta b))
+                (cons 'err (cat "cycle " cy ": handle leak delta " (str h-d) " > budget " (str (soakbudget-max-handle-delta b)))))
+               ((fx> b-d (soakbudget-max-blob-delta b))
+                (cons 'err (cat "cycle " cy ": blob leak delta " (str b-d) " > budget " (str (soakbudget-max-blob-delta b)))))
+               ((fx> p-d (soakbudget-max-plan-delta b))
+                (cons 'err (cat "cycle " cy ": plan leak delta " (str p-d) " > budget " (str (soakbudget-max-plan-delta b)))))
+               ((fx> (soaksample-eval-us s) (soakbudget-max-eval-us b))
+                (cons 'err (cat "cycle " cy ": eval latency " (str (soaksample-eval-us s)) " us > budget")))
+               (t
+                (check-soak-loop base (cdr xs) b
+                                 (if (fx> rss-d max-rss-d) rss-d max-rss-d)
+                                 (if (fx> fd-d max-fd-d) fd-d max-fd-d)
+                                 (if (fx> h-d max-h-d) h-d max-h-d)
+                                 (if (fx> b-d max-b-d) b-d max-b-d)
+                                 (if (fx> p-d max-p-d) p-d max-p-d))))))))))
+
+  ;; Verifies that all soak samples stay within resource budgets relative to baseline.
+  (def check-soak-bounds ((baseline SoakSample) (samples (list SoakSample))
+                          (budget SoakBudget)) -> (pair sym str)
+    (if (null samples)
+      (cons 'err "check-soak-bounds: empty sample list")
+      (check-soak-loop baseline samples budget 0 0 0 0 0)))
+
+  ;; Splits a list into two halves for bottom-up/top-down merge sort.
+  (def- split-i64 ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs)
+      (cons a b)
+      (split-i64 (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two ascending i64 lists.
+  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-append-i64 acc b))
+      ((null b) (rev-append-i64 acc a))
+      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
+      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
+
+  ;; Prepends xs reversed onto acc.
+  (def- rev-append-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-append-i64 (cdr xs) (cons (car xs) acc))))
+
+  ;; Sorts a list of i64 values in ascending order.
+  (def- sort-i64-asc ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-i64 xs nil nil)))
+        (merge-i64 (sort-i64-asc (car sp)) (sort-i64-asc (cdr sp)) nil))))
+
+  ;; Computes the 0-based nearest-rank index for permille p in [0, 1000].
+  (def- quantile-idx ((n i64) (permille i64)) -> i64
+    (let ((idx (fx- (fx/ (fx+ (fx* n permille) 999) 1000) 1)))
+      (cond
+        ((fx< idx 0) 0)
+        ((fx>= idx n) (fx- n 1))
+        (t idx))))
+
+  ;; Computes min, max, and sum of a non-empty list of microsecond samples.
+  (def- lat-minmax-sum ((xs (list i64)) (mn i64) (mx i64) (tot i64) (n i64)) -> (list i64)
+    (if (null xs)
+      (list mn mx tot n)
+      (let ((v (car xs)))
+        (lat-minmax-sum (cdr xs) (if (fx< v mn) v mn) (if (fx> v mx) v mx) (fx+ tot v) (fx+ n 1)))))
+
+  ;; Computes exact p50/p95/p99/min/max/mean and req/s from microsecond latency samples.
+  (def compute-latency-stats ((samples-us (list i64)) (total-wall-us i64)) -> LatencyStats
+    (if (null samples-us)
+      (make-latencystats 0 0 0 0 0 0 0.0 0.0)
+      (let* ((sorted (sort-i64-asc samples-us))
+             (mm (lat-minmax-sum (cdr samples-us) (car samples-us) (car samples-us) (car samples-us) 1))
+             (n (nth 3 mm))
+             (p50 (nth (quantile-idx n 500) sorted))
+             (p95 (nth (quantile-idx n 950) sorted))
+             (p99 (nth (quantile-idx n 990) sorted))
+             (mean (f64/ (f64 (nth 2 mm)) (f64 n)))
+             (wall-s (if (fx> total-wall-us 0) (f64/ (f64 total-wall-us) 1000000.0) 1e-6))
+             (rps (f64/ (f64 n) wall-s)))
+        (make-latencystats n (nth 0 mm) p50 p95 p99 (nth 1 mm) mean rps))))
+
+  ;; Converts ChaosOutcome entries into JSON-encodable maps.
+  (def- chaos-to-jvec ((xs (list ChaosOutcome)) (acc (list any))) -> (vec any)
+    (if (null xs)
+      (apply vec (reverse acc))
+      (let* ((c (car xs))
+             (m (put (put (put (make-map) "name" (chaosoutcome-name c))
+                          "passed" (chaosoutcome-passed c))
+                     "detail" (chaosoutcome-detail c))))
+        (chaos-to-jvec (cdr xs) (cons m acc)))))
+
+  ;; Formats a structured JSON report for pipeline timings, soak status, and chaos outcomes.
+  (def format-pipeline-report-json ((timings PipelineTimings) (soak-ok bool) (soak-detail str)
+                                    (chaos (list ChaosOutcome))) -> str
+    (let* ((ls (pipelinetimings-infer-stats timings))
+           (stages (put (put (put (put (put (put (put (make-map)
+                                                     "ingest_us" (pipelinetimings-ingest-us timings))
+                                                "train_us" (pipelinetimings-train-us timings))
+                                           "ckpt_save_us" (pipelinetimings-ckpt-save-us timings))
+                                      "ckpt_verify_us" (pipelinetimings-ckpt-verify-us timings))
+                                 "reload_us" (pipelinetimings-reload-us timings))
+                            "infer_us" (pipelinetimings-infer-us timings))
+                       "total_us" (pipelinetimings-total-us timings)))
+           (infer (put (put (put (put (put (put (put (make-map)
+                                                    "requests" (latencystats-count ls))
+                                               "min_us" (latencystats-min-us ls))
+                                          "p50_us" (latencystats-p50-us ls))
+                                     "p95_us" (latencystats-p95-us ls))
+                                "p99_us" (latencystats-p99-us ls))
+                           "max_us" (latencystats-max-us ls))
+                      "req_per_sec" (latencystats-req-per-sec ls)))
+           (soak-m (put (put (make-map) "passed" soak-ok) "detail" soak-detail))
+           (root (put (put (put (make-map) "stages" stages) "serving" infer) "soak" soak-m)))
+      (sjson/encode (put root "chaos" (chaos-to-jvec chaos nil)))))
+
+  ;; Formats chaos outcomes as indented summary lines.
+  (def- format-chaos-lines ((xs (list ChaosOutcome)) (acc (list str))) -> str
+    (if (null xs)
+      (string-join (reverse acc) "\n")
+      (let ((c (car xs)))
+        (format-chaos-lines (cdr xs)
+                            (cons (cat "  [" (if (chaosoutcome-passed c) "PASS" "FAIL") "] "
+                                       (chaosoutcome-name c) ": " (chaosoutcome-detail c))
+                                  acc)))))
+
+  ;; Formats a human-readable stage breakdown and soak/chaos summary.
+  (def format-pipeline-report-text ((timings PipelineTimings) (soak-ok bool) (soak-detail str)
+                                    (chaos (list ChaosOutcome))) -> str
+    (let ((ls (pipelinetimings-infer-stats timings)))
+      (string-join
+        (list "=== CR4 Closed-Loop RecSys E2E Pipeline ==="
+              (cat "  ingest_us      : " (str (pipelinetimings-ingest-us timings)))
+              (cat "  train_us       : " (str (pipelinetimings-train-us timings)))
+              (cat "  ckpt_save_us   : " (str (pipelinetimings-ckpt-save-us timings)))
+              (cat "  ckpt_verify_us : " (str (pipelinetimings-ckpt-verify-us timings)))
+              (cat "  reload_us      : " (str (pipelinetimings-reload-us timings)))
+              (cat "  infer_us       : " (str (pipelinetimings-infer-us timings)))
+              (cat "  total_us       : " (str (pipelinetimings-total-us timings)))
+              (cat "  serving        : n=" (str (latencystats-count ls))
+                   " p50=" (str (latencystats-p50-us ls)) "us"
+                   " p95=" (str (latencystats-p95-us ls)) "us"
+                   " p99=" (str (latencystats-p99-us ls)) "us"
+                   " rps=" (fmt2 (latencystats-req-per-sec ls)))
+              (cat "  soak           : " (if soak-ok "PASS" "FAIL") " (" soak-detail ")")
+              (if (null chaos) "  chaos          : (not run)" (cat "  chaos          :\n" (format-chaos-lines chaos nil))))
+        "\n"))))

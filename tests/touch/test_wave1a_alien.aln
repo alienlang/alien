@@ -1,0 +1,1078 @@
+;;; tests/touch/test_wave1a_alien.aln -- Exhaustive Wave 1A test suite for touch.
+;;; Covers I_MOB boundary math, Flexbox freeze/shrink/gap-remainder, ALL LIS permutations
+;;; of sizes 0..5, LazyList windowing, AMBP/AMEV/AMEF/AMMQ/AMMR/AMST codecs with embedded
+;;; NUL and emoji UTF-8, and the pure AppRuntime transactional state machine.
+
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.codec :as cod)
+(import touch.layout :as lay)
+(import touch.reconcile :as rec)
+(import touch.app :as app)
+(import result :as res)
+
+;; Assert condition ok holds or abort with a descriptive failure message.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok
+    0
+    (progn
+      (error (cat "FAIL: " msg))
+      1)))
+
+;; Assert integer equality between got and want.
+(def- assert-eq ((got i64) (want i64) (msg str)) -> i64
+  (if (= got want)
+    0
+    (progn
+      (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))
+      1)))
+
+;; Assert Result is Ok with integer value equal to want.
+(def- assert-ok-i64 ((r (res/Result i64 i64)) (want i64) (msg str)) -> i64
+  (match r
+    ((res/Err e)
+     (progn (error (cat "FAIL: " msg " expected Ok, got Err " (str e))) 1))
+    ((res/Ok v) (assert-eq v want msg))))
+
+;; Assert Result is Err with error code equal to want-err.
+(def- assert-err-i64 ((r (res/Result i64 i64)) (want-err i64) (msg str)) -> i64
+  (match r
+    ((res/Ok v)
+     (progn (error (cat "FAIL: " msg " expected Err, got Ok " (str v))) 1))
+    ((res/Err e) (assert-eq e want-err msg))))
+
+;; ---------------------------------------------------------------------------
+;; 1. I_MOB checked arithmetic boundary tests
+;; ---------------------------------------------------------------------------
+
+;; Verify all I_MOB checked arithmetic operations and edge-case traps.
+(def- test-imob-math () -> i64
+  (let ((mn (p/AM-I-MOB-MIN))
+        (mx (p/AM-I-MOB-MAX))
+        (ov (p/AM-ERR-OVERFLOW))
+        (dz (p/AM-ERR-DIV-ZERO))
+        (sh (p/AM-ERR-SHIFT)))
+    (progn
+      (assert-ok-i64 (ui/mob+ mx 0) mx "mob+ mx+0")
+      (assert-err-i64 (ui/mob+ mx 1) ov "mob+ mx+1")
+      (assert-err-i64 (ui/mob+ mn -1) ov "mob+ mn-1")
+      (assert-ok-i64 (ui/mob+ mn mx) -1 "mob+ mn+mx")
+      (assert-ok-i64 (ui/mob- mn 0) mn "mob- mn-0")
+      (assert-err-i64 (ui/mob- mn 1) ov "mob- mn-1")
+      (assert-err-i64 (ui/mob- mx -1) ov "mob- mx+1")
+      (assert-ok-i64 (ui/mob* mn 1) mn "mob* mn*1")
+      (assert-ok-i64 (ui/mob* -144115188075855872 2) mn "mob* (-2^57)*2")
+      (assert-err-i64 (ui/mob* mn -1) ov "mob* mn*-1")
+      (assert-ok-i64 (ui/mob* mx 1) mx "mob* mx*1")
+      (assert-err-i64 (ui/mob* mx 2) ov "mob* mx*2")
+      (assert-ok-i64 (ui/mob* 0 mn) 0 "mob* 0*mn")
+      (assert-ok-i64 (ui/mob-div-trunc -7 2) -3 "div -7/2")
+      (assert-ok-i64 (ui/mob-div-trunc 7 -2) -3 "div 7/-2")
+      (assert-ok-i64 (ui/mob-div-trunc -7 -2) 3 "div -7/-2")
+      (assert-err-i64 (ui/mob-div-trunc 10 0) dz "div /0")
+      (assert-err-i64 (ui/mob-div-trunc mn -1) ov "div mn/-1")
+      (assert-ok-i64 (ui/mob-mod-trunc -7 2) -1 "mod -7%2")
+      (assert-ok-i64 (ui/mob-mod-trunc 7 -2) 1 "mod 7%-2")
+      (assert-ok-i64 (ui/mob-mod-trunc -7 -2) -1 "mod -7%-2")
+      (assert-err-i64 (ui/mob-mod-trunc 10 0) dz "mod %0")
+      (assert-ok-i64 (ui/mob-mod-trunc mn -1) 0 "mod mn%-1==0")
+      (assert-err-i64 (ui/mob-shl 1 -1) sh "shl -1")
+      (assert-err-i64 (ui/mob-shl 1 59) sh "shl 59")
+      (assert-ok-i64 (ui/mob-shl 1 57) 144115188075855872 "shl 1<<57")
+      (assert-err-i64 (ui/mob-shl 1 58) ov "shl 1<<58 ov")
+      (assert-ok-i64 (ui/mob-shl -1 58) mn "shl -1<<58 == mn")
+      (assert-err-i64 (ui/mob-shl -2 58) ov "shl -2<<58 ov")
+      (assert-ok-i64 (ui/mob-shr-arith -1 1) -1 "shra -1>>1")
+      (assert-ok-i64 (ui/mob-shr-arith -3 1) -2 "shra -3>>1")
+      (assert-ok-i64 (ui/mob-shr-arith mn 58) -1 "shra mn>>58")
+      (assert-ok-i64 (ui/mob-shr-arith mx 58) 0 "shra mx>>58")
+      (assert-err-i64 (ui/mob-shr-arith 1 59) sh "shra 59")
+      (assert-ok-i64 (ui/mob-shr-log -1 1) mx "shrl -1>>>1 == mx")
+      (assert-ok-i64 (ui/mob-shr-log mn 58) 1 "shrl mn>>>58 == 1")
+      (assert-ok-i64 (ui/mob-shr-log -1 0) -1 "shrl -1>>>0")
+      (assert-err-i64 (ui/mob-shr-log 1 -1) sh "shrl -1")
+      (assert-ok-i64 (ui/mob-muldiv-floor 144115188075855872 144115188075855872 144115188075855872)
+                     144115188075855872 "muldiv large 2^57")
+      (assert-ok-i64 (ui/mob-muldiv-floor 100 3 7) 42 "muldiv 100*3/7")
+      (assert-err-i64 (ui/mob-muldiv-floor 10 2 0) dz "muldiv d=0")
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Flexbox freeze, shrink, min/max clamping, gap remainder, ScrollView
+;; ---------------------------------------------------------------------------
+
+;; Extract the kth child LayoutNode from a list of LayoutNodes.
+(def- nth-lnode ((cs (list lay/LayoutNode)) (k i64)) -> lay/LayoutNode
+  (if (= k 0) (car cs) (nth-lnode (cdr cs) (- k 1))))
+
+;; Verify Flexbox grow remainder, max clamping freeze, shrink+min clamping, justify, and ScrollView.
+(def- test-flexbox-and-scrollview () -> i64
+  (let* ((ctx (lay/make-default-layout-ctx 16 t (res/None)))
+         (st-g1 (ui/style-with-flex (ui/style-with-size (ui/default-style) 0 20) 1 0 0))
+         (row-rem (ui/v-hstack 1 (ui/style-with-size (ui/default-style) 100 40)
+                               (list (ui/v-box 10 st-g1 nil)
+                                     (ui/v-box 11 st-g1 nil)
+                                     (ui/v-box 12 st-g1 nil))))
+         (st-max (ui/style-with-max st-g1 20 100))
+         (row-max (ui/v-hstack 2 (ui/style-with-size (ui/default-style) 100 40)
+                               (list (ui/v-box 20 st-max nil)
+                                     (ui/v-box 21 st-g1 nil)
+                                     (ui/v-box 22 st-g1 nil))))
+         (st-sh0 (ui/style-with-min (ui/style-with-flex (ui/style-with-size (ui/default-style) 100 20) 0 1 100) 80 0))
+         (st-sh1 (ui/style-with-flex (ui/style-with-size (ui/default-style) 100 20) 0 1 100))
+         (row-sh (ui/v-hstack 3 (ui/style-with-size (ui/default-style) 140 40)
+                              (list (ui/v-box 30 st-sh0 nil)
+                                    (ui/v-box 31 st-sh1 nil))))
+         (st-fix (ui/style-with-size (ui/default-style) 10 20))
+         (row-sb (ui/v-hstack 4 (ui/style-with-justify (ui/style-with-size (ui/default-style) 100 40)
+                                                       (p/AM-JUSTIFY-BETWEEN))
+                              (list (ui/v-box 40 st-fix nil)
+                                    (ui/v-box 41 st-fix nil)
+                                    (ui/v-box 42 st-fix nil)
+                                    (ui/v-box 43 st-fix nil))))
+         (sv-empty (ui/v-scroll-view 5 (ui/style-with-pad (ui/style-with-size (ui/default-style) 100 200) 10 0 15 0) nil))
+         (sv-nonempty (ui/v-scroll-view 6 (ui/style-with-pad (ui/style-with-size (ui/default-style) 100 200) 10 0 15 0)
+                                        (list (ui/v-box 60 (ui/style-with-size (ui/default-style) 80 120) nil))))
+         (sv-big (ui/v-scroll-view 7 (ui/style-with-size (ui/default-style) 100 200)
+                                   (list (ui/v-box 70 (ui/style-with-size (ui/default-style) 80 40000000) nil))))
+         (ctx-8x (lay/make-default-layout-ctx 128 t (res/None))))
+    (progn
+      ;; 100 split across 3 equal grow items -> 34, 33, 33 in DOM order
+      (match (lay/layout-tree row-rem 100 40 ctx)
+        ((res/Err e) (assert-true nil (cat "row-rem err " (str e))))
+        ((res/Ok ln)
+         (let ((cs (lay/layoutnode-children ln)))
+           (progn
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 34 "grow rem c0")
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 33 "grow rem c1")
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 33 "grow rem c2")
+             (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 67 "grow rem c2.x")))))
+      ;; Max clamping freeze: c0 clamped to 20, remaining 80 -> 40, 40
+      (match (lay/layout-tree row-max 100 40 ctx)
+        ((res/Err e) (assert-true nil (cat "row-max err " (str e))))
+        ((res/Ok ln)
+         (let ((cs (lay/layoutnode-children ln)))
+           (progn
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 20 "max freeze c0")
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 40 "max freeze c1")
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 40 "max freeze c2")))))
+      ;; Shrink with min clamp: 200 into 140, c0 min=80 freezes at 80, c1 shrinks to 60
+      (match (lay/layout-tree row-sh 140 40 ctx)
+        ((res/Err e) (assert-true nil (cat "row-sh err " (str e))))
+        ((res/Ok ln)
+         (let ((cs (lay/layoutnode-children ln)))
+           (progn
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 80 "shrink min c0")
+             (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 60 "shrink min c1")))))
+      ;; Space-between: 4 items of width 10 in 100 -> leftover 60 across 3 gaps = 20 each (0, 30, 60, 90)
+      ;; And test with width 101 -> leftover 61 across 3 gaps -> gaps 21, 20, 20 -> x = 0, 31, 61, 91
+      (match (lay/layout-tree (ui/v-hstack 4 (ui/style-with-justify (ui/style-with-size (ui/default-style) 101 40)
+                                                                    (p/AM-JUSTIFY-BETWEEN))
+                                           (ui/vnode-children row-sb))
+                              101 40 ctx)
+        ((res/Err e) (assert-true nil (cat "row-sb err " (str e))))
+        ((res/Ok ln)
+         (let ((cs (lay/layoutnode-children ln)))
+           (progn
+             (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 0 "sb c0.x")
+             (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 31 "sb c1.x")
+             (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 61 "sb c2.x")
+             (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 3))) 91 "sb c3.x")))))
+      ;; ScrollView empty content_h = pad_top + pad_bot = 25
+      (match (lay/layout-tree sv-empty 100 200 ctx)
+        ((res/Err e) (assert-true nil (cat "sv-empty err " (str e))))
+        ((res/Ok ln)
+         (assert-eq (ui/vnode-get-i32 (lay/layoutnode-vnode ln) (p/AM-PROP-SCROLL-CONTENT-H))
+                    25 "sv empty content_h")))
+      ;; ScrollView non-empty content_h = (10 + 120) + 15 = 145
+      (match (lay/layout-tree sv-nonempty 100 200 ctx)
+        ((res/Err e) (assert-true nil (cat "sv-nonempty err " (str e))))
+        ((res/Ok ln)
+         (assert-eq (ui/vnode-get-i32 (lay/layoutnode-vnode ln) (p/AM-PROP-SCROLL-CONTENT-H))
+                    145 "sv nonempty content_h")))
+      ;; ScrollView scale overflow at 8x: 40000000 * 128 > 4194304 * 256 -> AM-ERR-OVERFLOW
+      (match (lay/layout-tree sv-big 100 200 ctx-8x)
+        ((res/Ok _) (assert-true nil "sv-big should overflow at 8x"))
+        ((res/Err e) (assert-eq e (p/AM-ERR-OVERFLOW) "sv-big overflow code")))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Exhaustive LIS + move simulation for ALL permutations of sizes 0..5
+;; ---------------------------------------------------------------------------
+
+;; Remove integer x from list xs.
+(def- sim-remove ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((= (car xs) x) (append (reverse acc) (cdr xs)))
+    (t (sim-remove x (cdr xs) (cons (car xs) acc)))))
+
+;; Insert integer x at index idx in xs.
+(def- sim-insert ((x i64) (idx i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (or (<= idx 0) (null xs))
+    (append (reverse acc) (cons x xs))
+    (sim-insert x (- idx 1) (cdr xs) (cons (car xs) acc))))
+
+;; Simulate OP_MOVE_CHILD sequence on cur list.
+(def- sim-apply-moves ((cur (list i64)) (moves (list (pair i64 i64)))) -> (list i64)
+  (if (null moves)
+    cur
+    (let* ((mv (car moves))
+           (cur1 (sim-remove (car mv) cur nil))
+           (cur2 (sim-insert (car mv) (cdr mv) cur1 nil)))
+      (sim-apply-moves cur2 (cdr moves)))))
+
+;; Build list (0 1 ... n-1).
+(def- range-list ((i i64) (n i64)) -> (list i64)
+  (if (>= i n) nil (cons i (range-list (+ i 1) n))))
+
+;; Insert x at every possible position in list xs, returning list of lists.
+(def- insert-everywhere ((x i64) (prefix (list i64)) (suffix (list i64))
+                         (acc (list (list i64)))) -> (list (list i64))
+  (let ((cur (append (reverse prefix) (cons x suffix))))
+    (if (null suffix)
+      (reverse (cons cur acc))
+      (insert-everywhere x (cons (car suffix) prefix) (cdr suffix) (cons cur acc)))))
+
+;; Flat-map insert-everywhere over all permutations in perms.
+(def- extend-perms ((x i64) (perms (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+  (if (null perms)
+    acc
+    (extend-perms x (cdr perms) (append acc (insert-everywhere x nil (car perms) nil)))))
+
+;; Generate all permutations of (0 .. n-1).
+(def- all-perms ((n i64)) -> (list (list i64))
+  (if (<= n 0)
+    (list nil)
+    (extend-perms (- n 1) (all-perms (- n 1)) nil)))
+
+;; Verify every permutation in perms against compute-lis-indices + plan-child-moves.
+(def- verify-perms-loop ((base (list i64)) (perms (list (list i64))) (cnt i64)) -> i64
+  (if (null perms)
+    cnt
+    (let* ((target (car perms))
+           (lis (rec/compute-lis-indices target))
+           (moves (rec/plan-child-moves base target lis))
+           (after (sim-apply-moves base moves)))
+      (progn
+        (assert-true (equal after target) "LIS move simulation matches target")
+        (assert-eq (len moves) (- (len base) (len lis)) "move count == n - len(LIS)")
+        (verify-perms-loop base (cdr perms) (+ cnt 1))))))
+
+;; Simulate OP_MOVE_CHILD and OP_INSERT_CHILD ops on a child ID list for parent-id.
+(def- sim-bp-child-ops ((parent-id i64) (cur (list i64)) (ops (list cod/BpOp))) -> (list i64)
+  (if (null ops)
+    cur
+    (let ((next-cur (match (car ops)
+                      ((cod/BpMoveChild pid cid tidx)
+                       (if (= pid parent-id)
+                         (sim-insert cid tidx (sim-remove cid cur nil) nil)
+                         cur))
+                      ((cod/BpInsertChild pid cid idx)
+                       (if (= pid parent-id)
+                         (sim-insert cid idx cur nil)
+                         cur))
+                      ((cod/BpRemoveChild pid cid)
+                       (if (= pid parent-id)
+                         (sim-remove cid cur nil)
+                         cur))
+                      (_ cur))))
+      (sim-bp-child-ops parent-id next-cur (cdr ops)))))
+
+;; Run exhaustive LIS tests (sizes 0..5 = 154 permutations) and named edge cases.
+(def- test-lis-and-reconcile () -> i64
+  (let ((c0 (verify-perms-loop (range-list 0 0) (all-perms 0) 0))
+        (c1 (verify-perms-loop (range-list 0 1) (all-perms 1) 0))
+        (c2 (verify-perms-loop (range-list 0 2) (all-perms 2) 0))
+        (c3 (verify-perms-loop (range-list 0 3) (all-perms 3) 0))
+        (c4 (verify-perms-loop (range-list 0 4) (all-perms 4) 0))
+        (c5 (verify-perms-loop (range-list 0 5) (all-perms 5) 0))
+        (ctx (lay/make-default-layout-ctx 16 t (res/None)))
+        (st (ui/style-with-size (ui/default-style) 100 100)))
+    (progn
+      (assert-eq (+ c0 c1 c2 c3 c4 c5) 154 "total perms 0..5 == 154")
+      ;; Named case [A,B,C] -> [C,B,A]
+      (let* ((base3 (list 10 20 30))
+             (tgt3 (list 30 20 10))
+             (lis3 (rec/compute-lis-indices (list 2 1 0)))
+             (mvs3 (rec/plan-child-moves base3 tgt3 (list 10))))
+        (progn
+          (assert-eq (len lis3) 1 "[A,B,C]->[C,B,A] LIS len")
+          (assert-eq (len mvs3) 2 "[A,B,C]->[C,B,A] moves len")
+          (assert-true (equal (sim-apply-moves base3 mvs3) tgt3) "[A,B,C]->[C,B,A] sim")))
+      ;; Named case [C,D,A,B] -> [A,B,D,C]
+      (let* ((base4 (list 30 40 10 20))
+             (tgt4 (list 10 20 40 30))
+             (lis4 (rec/compute-lis-indices (list 2 3 1 0)))
+             (mvs4 (rec/plan-child-moves base4 tgt4 (list 10 20))))
+        (progn
+          (assert-eq (len lis4) 2 "[C,D,A,B]->[A,B,D,C] LIS len")
+          (assert-eq (len mvs4) 2 "[C,D,A,B]->[A,B,D,C] moves len")
+          (assert-true (equal (sim-apply-moves base4 mvs4) tgt4) "[C,D,A,B]->[A,B,D,C] sim")))
+      ;; Named case [A,B] -> [N0,B,N1,A] via full reconcile-trees
+      (let* ((t1 (ui/v-vstack 1 st (list (ui/v-text 10 (ui/default-style) "A")
+                                         (ui/v-text 20 (ui/default-style) "B"))))
+             (t2 (ui/v-vstack 1 st (list (ui/v-text 30 (ui/default-style) "N0")
+                                         (ui/v-text 20 (ui/default-style) "B")
+                                         (ui/v-text 40 (ui/default-style) "N1")
+                                         (ui/v-text 10 (ui/default-style) "A"))))
+             (l1 (res/result-unwrap-or (lay/layout-tree t1 100 100 ctx)
+                                       (lay/make-layoutnode t1 (lay/make-frame 0 0 0 0) nil (res/None) (res/None))))
+             (l2 (res/result-unwrap-or (lay/layout-tree t2 100 100 ctx)
+                                       (lay/make-layoutnode t2 (lay/make-frame 0 0 0 0) nil (res/None) (res/None)))))
+        (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some l1) nil t 1 1 nil)
+          ((res/Err e) (assert-true nil (cat "rec1 err " (str e))))
+          ((res/Ok r1)
+           (let ((snap1 (rec/reconcileoutput-snapshot r1)))
+             (match (rec/reconcile-trees snap1 (res/Some l2) nil nil 2 1 nil)
+               ((res/Err e) (assert-true nil (cat "rec2 err " (str e))))
+               ((res/Ok r2)
+                (let* ((ops (cod/ambppacket-ops (rec/reconcileoutput-packet r2)))
+                       ;; Initial children of root (id 1) were [2 (A), 3 (B)]; new nodes are 4 (N0), 5 (N1)
+                       (final-ids (sim-bp-child-ops 1 (list 2 3) ops)))
+                  (assert-true (equal final-ids (list 4 3 5 2)) "[A,B]->[N0,B,N1,A] final IDs"))))))))
+      ;; Duplicate key rejection
+      (let* ((dup-tree (ui/v-vstack 1 st (list (ui/v-text 9 (ui/default-style) "x")
+                                               (ui/v-text 9 (ui/default-style) "y"))))
+             (ldup (res/result-unwrap-or (lay/layout-tree dup-tree 100 100 ctx)
+                                         (lay/make-layoutnode dup-tree (lay/make-frame 0 0 0 0) nil (res/None) (res/None)))))
+        (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some ldup) nil t 1 1 nil)
+          ((res/Ok _) (assert-true nil "dup key should fail"))
+          ((res/Err e) (assert-eq e (p/AM-ERR-DUP-KEY) "dup key code"))))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 4. LazyList windowing and sub-row frame shrink OP_LIST_WINDOW emission
+;; ---------------------------------------------------------------------------
+
+;; Simple row renderer for LazyList tests.
+(def- test-row-fn ((lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+  (res/Ok (ui/v-text idx (ui/default-style) (cat "row-" (str idx)))))
+
+;; Return true iff BpOp list contains a BpListWindow opcode.
+(def- has-list-window-op? ((ops (list cod/BpOp))) -> bool
+  (if (null ops)
+    nil
+    (match (car ops)
+      ((cod/BpListWindow _ _ _ _ _ _ _ _ _ _ _) t)
+      (_ (has-list-window-op? (cdr ops))))))
+
+;; Verify LazyList empty, zero-height, worst_vis_rows fail-closed, and sub-row shrink emission.
+(def- test-lazy-list () -> i64
+  (let* ((ctx (lay/make-default-layout-ctx 16 t (res/Some test-row-fn)))
+         (ll-empty (ui/v-lazy-list 1 (ui/style-with-size (ui/default-style) 320 400) 7 0 40 2 4 0 0 0))
+         (ll-zero-h (ui/v-lazy-list 2 (ui/style-with-size (ui/default-style) 320 0) 7 1000 40 2 4 0 0 0))
+         ;; At scale 16, item_h=16, max_rows=256; viewport_h=4100 -> worst_vis = (4099/16)+2 = 258 > 256
+         (ll-too-many (ui/v-lazy-list 3 (ui/style-with-size (ui/default-style) 320 4100) 7 500 16 0 0 0 0 0))
+         ;; Normal list: total=100, item_h=40, h=120 -> vis=[0,3), ov=2 -> [0,5)
+         (ll-norm-1 (ui/v-lazy-list 4 (ui/style-with-size (ui/default-style) 320 120) 7 100 40 2 4 0 0 0))
+         ;; Sub-row shrink: h=116 -> vis=[0,3), ov=2 -> [0,5) identical window, h_q4 changed!
+         (ll-norm-2 (ui/v-lazy-list 4 (ui/style-with-size (ui/default-style) 320 116) 7 100 40 2 4 0 0 0)))
+    (progn
+      (match (lay/layout-tree ll-empty 320 400 ctx)
+        ((res/Err e) (assert-true nil (cat "ll-empty err " (str e))))
+        ((res/Ok ln)
+         (assert-eq (len (lay/layoutnode-children ln)) 0 "ll total=0 has 0 rows")))
+      (match (lay/layout-tree ll-zero-h 320 0 ctx)
+        ((res/Err e) (assert-true nil (cat "ll-zero-h err " (str e))))
+        ((res/Ok ln)
+         (assert-eq (len (lay/layoutnode-children ln)) 0 "ll h=0 has 0 rows")))
+      (match (lay/layout-tree ll-too-many 320 4100 ctx)
+        ((res/Ok _) (assert-true nil "ll worst_vis>max_rows should fail"))
+        ((res/Err e) (assert-eq e (p/AM-ERR-VIEWPORT-ROWS) "ll worst_vis err code")))
+      (match (lay/layout-tree ll-norm-1 320 120 ctx)
+        ((res/Err e) (assert-true nil (cat "ll-norm-1 err " (str e))))
+        ((res/Ok ln1)
+         (let ((cs (lay/layoutnode-children ln1)))
+           (progn
+             (assert-eq (len cs) 5 "ll-norm-1 5 rows")
+             (assert-eq (lay/frame-y-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 0 "row 0 y=0")
+             (assert-eq (lay/frame-y-q4 (lay/layoutnode-frame (nth-lnode cs 3))) 120 "row 3 y=120")
+             ;; Reconcile ln1 then sub-row shrink ln2 and verify OP_LIST_WINDOW is emitted!
+             (let ((ctx-inc (lay/make-default-layout-ctx 16 nil (res/Some test-row-fn))))
+               (match (rec/reconcile-trees (rec/empty-tree-snapshot) (res/Some ln1) nil t 1 1 nil)
+                 ((res/Err e) (assert-true nil (cat "ll rec1 err " (str e))))
+                 ((res/Ok r1)
+                  (match (lay/layout-tree ll-norm-2 320 116 ctx-inc)
+                    ((res/Err e) (assert-true nil (cat "ll-norm-2 err " (str e))))
+                    ((res/Ok ln2)
+                     (match (rec/reconcile-trees (rec/reconcileoutput-snapshot r1) (res/Some ln2) nil nil 2 1 nil)
+                       ((res/Err e) (assert-true nil (cat "ll rec2 err " (str e))))
+                       ((res/Ok r2)
+                        (assert-true (has-list-window-op? (cod/ambppacket-ops (rec/reconcileoutput-packet r2)))
+                                     "sub-row frame shrink MUST emit OP_LIST_WINDOW"))))))))))))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Wire codecs (AMBP, AMEV, AMEF, AMMQ, AMMR, AMST) + UTF-8 NUL & emoji
+;; ---------------------------------------------------------------------------
+
+;; Build deeply nested AmstList of depth d for cap testing.
+(def- deep-amst ((d i64)) -> cod/AmstVal
+  (if (<= d 0)
+    (cod/AmstNil)
+    (cod/AmstList (list (deep-amst (- d 1))))))
+
+;; Verify all 6 wire protocol codecs with embedded NUL, emoji UTF-8, and error checks.
+(def- test-codecs () -> i64
+  (let* ((nul-str (cat "a" (bytes-byte 0) "b"))
+         ;; U+1F600 grinning face: F0 9F 98 80
+         (emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (mixed (cat nul-str "-" emoji))
+         (bad-overlong (cat (bytes-byte 192) (bytes-byte 175)))
+         (bad-surrogate (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+    (progn
+      (assert-true (cod/utf8-valid? mixed) "valid NUL+emoji UTF-8")
+      (assert-eq (cod/utf8-codepoints mixed) 5 "codepoints(a\\0b-emoji)==5")
+      (assert-true (not (cod/utf8-valid? bad-overlong)) "reject overlong UTF-8")
+      (assert-true (not (cod/utf8-valid? bad-surrogate)) "reject surrogate UTF-8")
+      ;; AMBP v1 round-trip covering all 15 opcodes
+      (let* ((ops (list (cod/BpCreate 1 (p/AM-VIEW-VSTACK))
+                        (cod/BpSetRoot 1)
+                        (cod/BpPresentStack (list (cod/make-bppresententry 10 2 (p/AM-PRES-NAV) mixed)))
+                        (cod/BpRemoveChild 1 2)
+                        (cod/BpDestroy 2)
+                        (cod/BpMoveChild 1 3 0)
+                        (cod/BpInsertChild 1 4 1)
+                        (cod/BpSetPropI32 1 (p/AM-PROP-BG-RGBA) -16776961)
+                        (cod/BpSetPropStr 1 (p/AM-PROP-TEXT) mixed)
+                        (cod/BpUnsetProp 1 (p/AM-PROP-RADIUS-Q4))
+                        (cod/BpBindEvent 1 (p/AM-EV-TAP) 42)
+                        (cod/BpSetFrame 1 -16 32 320 480)
+                        (cod/BpListWindow 5 9 1000 10 20 40 40000 400 412 3 7)
+                        (cod/BpScrollTo 5 800 8)
+                        (cod/BpScrollRestore 6 120 2)))
+             (pkt (cod/make-ambppacket (p/AMBP-FLAG-FULL-RESET) 3 1 ops)))
+        (match (cod/encode-ambp pkt)
+          ((res/Err e) (assert-true nil (cat "enc ambp err " (str e))))
+          ((res/Ok bs)
+           (match (cod/decode-ambp bs)
+             ((res/Err e) (assert-true nil (cat "dec ambp err " (str e))))
+             ((res/Ok pkt2)
+              (progn
+                (assert-eq (cod/ambppacket-view-epoch pkt2) 3 "ambp view_epoch")
+                (assert-eq (len (cod/ambppacket-ops pkt2)) 15 "ambp 15 ops")
+                (match (cod/encode-ambp pkt2)
+                  ((res/Err e) (assert-true nil (cat "re-enc ambp err " (str e))))
+                  ((res/Ok bs2) (assert-true (equal bs bs2) "ambp byte-exact round-trip")))))))))
+      ;; AMEV v1 round-trip
+      (let* ((ev1 (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 10 32 320 480 0 0 1 ""))
+             (ev2 (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 100 20 0 2 0 1 0 0 mixed))
+             (epkt (cod/make-amevpacket (p/AM-EV-FLAG-REQUEST-RESET) 1 5 (list ev1 ev2))))
+        (match (cod/encode-amev epkt)
+          ((res/Err e) (assert-true nil (cat "enc amev err " (str e))))
+          ((res/Ok bs)
+           (progn
+             ;; 20 header + 44 + (44 + len(mixed))
+             (assert-eq (len bs) (+ 20 44 44 (len mixed)) "amev exact byte size")
+             (match (cod/decode-amev bs)
+               ((res/Err e) (assert-true nil (cat "dec amev err " (str e))))
+               ((res/Ok epkt2)
+                (assert-true (equal (cod/amevrecord-text (car (cdr (cod/amevpacket-events epkt2)))) mixed)
+                             "amev NUL+emoji text round-trip")))))))
+      ;; AMEF v1 round-trip
+      (let ((fpkt (cod/make-amefpacket 2 (list (cod/make-amefrecord 1 (p/AM-EFF-LOG) mixed)))))
+        (match (cod/encode-amef fpkt)
+          ((res/Err e) (assert-true nil (cat "enc amef err " (str e))))
+          ((res/Ok bs)
+           (match (cod/decode-amef bs)
+             ((res/Err e) (assert-true nil (cat "dec amef err " (str e))))
+             ((res/Ok fpkt2)
+              (assert-eq (cod/amefpacket-code-epoch fpkt2) 2 "amef code_epoch"))))))
+      ;; AMMQ & AMMR v1 round-trip (24-byte aligned header)
+      (let ((qpkt (cod/make-ammqpacket 1 (cod/u64-of 999) 4 (list (cod/make-ammqreq 7 0 400 224 300 2 mixed))))
+            (rpkt (cod/make-ammrpacket 1 (cod/u64-of 999) 4 (list (cod/make-ammrres 7 120 40)))))
+        (match (cod/encode-ammq qpkt)
+          ((res/Err e) (assert-true nil (cat "enc ammq err " (str e))))
+          ((res/Ok bs)
+           (match (cod/decode-ammq bs)
+             ((res/Err e) (assert-true nil (cat "dec ammq err " (str e))))
+             ((res/Ok q2) (assert-eq (cod/ammqpacket-measure-env-gen q2) 4 "ammq env_gen")))))
+        (match (cod/encode-ammr rpkt)
+          ((res/Err e) (assert-true nil (cat "enc ammr err " (str e))))
+          ((res/Ok bs)
+           (progn
+             (assert-eq (len bs) (+ 24 12) "ammr exact 24+12 bytes")
+             (match (cod/decode-ammr bs)
+               ((res/Err e) (assert-true nil (cat "dec ammr err " (str e))))
+               ((res/Ok r2) (assert-eq (cod/ammrpacket-measure-env-gen r2) 4 "ammr env_gen")))))))
+      ;; AMST v1 round-trip (all 8 tags) + depth > 64 rejection
+      (let* ((st-val (cod/AmstStruct "AppState"
+                                     (list (cons "nil" (cod/AmstNil))
+                                           (cons "ok" (cod/AmstBool t))
+                                           (cons "min" (cod/AmstI59 (p/AM-I-MOB-MIN)))
+                                           (cons "txt" (cod/AmstUtf8 mixed))
+                                           (cons "xs" (cod/AmstList (list (cod/AmstI59 1) (cod/AmstI59 2))))
+                                           (cons "vs" (cod/AmstVec (list (cod/AmstBool nil))))
+                                           (cons "adt" (cod/AmstAdt "Opt" "Some" (list (cod/AmstI59 77)))))))
+             (desc (wide-struct-desc 130))
+             (spkt (cod/make-amstpacket (cod/amsd-hash desc) desc st-val)))
+        (match (cod/encode-amst spkt)
+          ((res/Err e) (assert-true nil (cat "enc amst err " (str e))))
+          ((res/Ok bs)
+           (match (cod/decode-amst bs)
+             ((res/Err e) (assert-true nil (cat "dec amst err " (str e))))
+             ((res/Ok spkt2)
+              (match (cod/encode-amst spkt2)
+                ((res/Err e) (assert-true nil (cat "re-enc amst err " (str e))))
+                ((res/Ok bs2) (assert-true (equal bs bs2) "amst byte-exact round-trip")))))))
+        (match (cod/encode-amst (cod/make-amstpacket (cod/amsd-hash desc) desc (cod/AmstI59 -1)))
+          ((res/Err e) (assert-true nil (cat "enc amst -1 err " (str e))))
+          ((res/Ok bs-neg)
+           (match (cod/decode-amst bs-neg)
+             ((res/Err e) (assert-true nil (cat "dec amst -1 err " (str e))))
+             ((res/Ok spkt-neg)
+              (match (cod/amstpacket-val spkt-neg)
+                ((cod/AmstI59 v) (assert-eq v -1 "amst negative non-2^32-multiple -1 round-trip"))
+                (_ (assert-true nil "amst -1 wrong ctor")))))))
+        (match (cod/encode-amst (cod/make-amstpacket (cod/amsd-hash desc) desc (deep-amst 66)))
+          ((res/Ok _) (assert-true nil "amst depth > 64 should fail"))
+          ((res/Err e) (assert-eq e (p/AM-ERR-STATE-TOO-LARGE) "amst depth cap err"))))
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 6. Pure AppRuntime state machine tests
+;; ---------------------------------------------------------------------------
+
+;; Demo app state for AppRuntime integration tests.
+(struct DemoState
+  (text str)
+  (scroll-y i64)
+  (jump-seq i64)
+  (jump-target i64))
+
+;; Initialize DemoState with text "good".
+(def- demo-init () -> DemoState
+  (make-demostate "good" 0 0 0))
+
+;; Demo update: rejects text "bad" (normalizing to "good"), emits HTTP effect on tap, tracks scroll.
+(def- demo-update ((st DemoState) (ev cod/AmevRecord)) -> (res/Result (pair DemoState (list ui/Effect)) i64)
+  (let ((k (cod/amevrecord-kind ev)))
+    (cond
+      ((= k (p/AM-EV-TEXT-CHANGE))
+       (let* ((raw (cod/amevrecord-text ev))
+              (norm (if (equal raw "bad") "good" raw)))
+         (res/Ok (cons (make-demostate norm (demostate-scroll-y st)
+                                       (demostate-jump-seq st) (demostate-jump-target st))
+                       nil))))
+      ((= k (p/AM-EV-TAP))
+       (res/Ok (cons (make-demostate (demostate-text st) (demostate-scroll-y st)
+                                     (+ (demostate-jump-seq st) 1) 400)
+                     (list (ui/make-effect 0 (p/AM-EFF-HTTP) "fetch")))))
+      ((= k (p/AM-EV-SCROLL))
+       (res/Ok (cons (make-demostate (demostate-text st) (cod/amevrecord-arg0 ev)
+                                     (demostate-jump-seq st) (demostate-jump-target st))
+                     nil)))
+      (t (res/Ok (cons st nil))))))
+
+;; Demo view: VSTACK containing TEXT_FIELD (field_id=10), BUTTON, and LAZY_LIST (list_id=20).
+(def- demo-view ((st DemoState)) -> ui/ViewTree
+  (let ((tf (ui/v-text-field 100 (ui/style-with-size (ui/default-style) 300 40)
+                             10 (demostate-text st) 101))
+        (btn (ui/v-button 101 (ui/style-with-size (ui/default-style) 100 40) "Jump" 102))
+        (ll (ui/v-lazy-list 102 (ui/style-with-size (ui/default-style) 300 120)
+                            20 100 40 1 2 (demostate-jump-target st) (demostate-jump-seq st) 103)))
+    (ui/make-view-tree
+      (res/Some (ui/v-vstack 1 (ui/style-with-size (ui/default-style) 320 480)
+                             (list tf btn ll)))
+      nil)))
+
+;; Demo LazyList row renderer.
+(def- demo-render-row ((st DemoState) (lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+  (res/Ok (ui/v-text idx (ui/default-style) (cat "item-" (str idx)))))
+
+;; Helper to encode an AMEV packet or fail test.
+(def- must-enc-amev ((pkt cod/AmevPacket)) -> str
+  (match (cod/encode-amev pkt)
+    ((res/Err e) (progn (error (cat "enc amev failed: " (str e))) ""))
+    ((res/Ok bs) bs)))
+
+;; Return true iff BpOp list contains BpSetPropI32 for PROP_TEXT_REV on nid with odd rev.
+(def- has-odd-text-rev? ((ops (list cod/BpOp)) (nid i64)) -> bool
+  (if (null ops)
+    nil
+    (match (car ops)
+      ((cod/BpSetPropI32 n pid val)
+       (if (and (= n nid) (= pid (p/AM-PROP-TEXT-REV)) (= (mod val 2) 1))
+         t
+         (has-odd-text-rev? (cdr ops) nid)))
+      (_ (has-odd-text-rev? (cdr ops) nid)))))
+
+;; Return true iff BpOp list contains BpSetPropStr for PROP_TEXT on nid with val.
+(def- has-text-prop? ((ops (list cod/BpOp)) (nid i64) (want str)) -> bool
+  (if (null ops)
+    nil
+    (match (car ops)
+      ((cod/BpSetPropStr n pid val)
+       (if (and (= n nid) (= pid (p/AM-PROP-TEXT)) (equal val want))
+         t
+         (has-text-prop? (cdr ops) nid want)))
+      (_ (has-text-prop? (cdr ops) nid want)))))
+
+;; Run app-step or abort test on error.
+(def- must-step ((rt (app/AppRuntime DemoState)) (amev str) (msg str)) -> (pair (app/AppRuntime DemoState) app/PatchEnvelope)
+  (match (app/app-step rt amev)
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok pr) pr)))
+
+;; Run app-commit or abort test on error.
+(def- must-commit ((rt (app/AppRuntime DemoState)) (tok i64) (msg str)) -> (app/AppRuntime DemoState)
+  (match (app/app-commit rt tok)
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok rt2) rt2)))
+
+;; Run app-abort or abort test on error.
+(def- must-abort ((rt (app/AppRuntime DemoState)) (tok i64) (reason i64) (msg str)) -> (app/AppRuntime DemoState)
+  (match (app/app-abort rt tok reason)
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok rt2) rt2)))
+
+;; Run app-emit-recovery-reset or abort test on error.
+(def- must-recovery ((rt (app/AppRuntime DemoState)) (msg str)) -> (pair (app/AppRuntime DemoState) app/PatchEnvelope)
+  (match (app/app-emit-recovery-reset rt)
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok pr) pr)))
+
+;; Verify AppRuntime bootstrap, text-rev rejection/corrective emit, abort/recovery, scroll_gen, and quarantine.
+(def- test-app-state-machine () -> i64
+  (let* ((spec (app/make-appspec demo-init demo-update demo-view
+                                 (res/Some demo-render-row) lay/default-measure-text))
+         (rt0 (app/app-init spec))
+         (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+         (b0 (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev))))
+         (p0 (must-step rt0 b0 "boot step"))
+         (rt2 (must-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "boot commit"))
+         ;; Node IDs: 1=VSTACK, 2=TEXT_FIELD, 3=BUTTON, 4=LAZY_LIST
+         (ev-odd (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 2 0 3 0 1 0 0 "odd"))
+         (ev-bad (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 3 0 2 0 1 0 0 "bad"))
+         (ev-dup (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 4 0 2 0 1 0 0 "dup"))
+         (b1 (must-enc-amev (cod/make-amevpacket 0 1 1 (list ev-odd ev-bad ev-dup))))
+         (p1 (must-step rt2 b1 "tf step"))
+         (env1 (cdr p1))
+         (ops1 (cod/ambppacket-ops (app/patchenvelope-patch-packet env1)))
+         (rt4 (must-commit (car p1) (app/patchenvelope-pending-token env1) "tf commit"))
+         ;; LazyList scroll admission + stale sample_seq drop
+         (sc-ok (cod/make-amevrecord (p/AM-EV-SCROLL) 4 103 5 80 120 0 1 0 1 ""))
+         (sc-stale (cod/make-amevrecord (p/AM-EV-SCROLL) 4 103 6 160 120 0 1 0 1 ""))
+         (b2 (must-enc-amev (cod/make-amevpacket 0 1 2 (list sc-ok sc-stale))))
+         (p2 (must-step rt4 b2 "scroll step"))
+         (env2 (cdr p2))
+         (rt6 (must-abort (car p2) (app/patchenvelope-pending-token env2) (p/AM-ABORT-HOST-RESET) "abort"))
+         (p3 (must-recovery rt6 "recovery"))
+         (rt8 (must-commit (car p3) (app/patchenvelope-pending-token (cdr p3)) "rec commit"))
+         ;; Tap -> emits HTTP effect (id=1) + bumps jump_seq
+         (btap (must-enc-amev (cod/make-amevpacket 0 2 1
+                                (list (cod/make-amevrecord (p/AM-EV-TAP) 3 102 7 0 0 0 2 0 0 "")))))
+         (p4 (must-step rt8 btap "tap step"))
+         (rt9 (must-commit (car p4) (app/patchenvelope-pending-token (cdr p4)) "tap commit"))
+         (rt10 (app/app-ack-effects rt9))
+         ;; Quarantine async effect id=1
+         (bquar (must-enc-amev (cod/make-amevpacket (p/AM-EV-FLAG-QUARANTINE-ASYNC) 2 2
+                                 (list (cod/make-amevrecord (p/AM-EV-EFFECT-RESULT) 0 0 8 0 1 0 1 0 0 "")))))
+         (p5 (must-step rt10 bquar "quar step"))
+         (env5 (cdr p5))
+         (rt11 (must-commit (car p5) (app/patchenvelope-pending-token env5) "quar commit"))
+         ;; AM_EV_FLAG_REQUEST_RESET with empty in-sync batch triggers direct recovery FULL_RESET
+         (brst (must-enc-amev (cod/make-amevpacket (p/AM-EV-FLAG-REQUEST-RESET) 2 2 nil)))
+         (p6 (must-step rt11 brst "req-reset step"))
+         (rt12 (must-commit (car p6) (app/patchenvelope-pending-token (cdr p6)) "req-reset commit")))
+    (progn
+      (assert-eq (app/appruntime-committed-view-epoch rt2) 1 "boot view_epoch==1")
+      (assert-eq (app/appruntime-committed-frame-seq rt2) 1 "boot frame_seq==1")
+      (assert-eq (len (app/patchenvelope-committed-text-revs env1)) 1 "only rev=2 admitted")
+      (assert-true (has-odd-text-rev? ops1 2) "forced corrective odd TEXT_REV emitted")
+      (assert-true (has-text-prop? ops1 2 "good") "forced corrective PROP_TEXT='good' emitted")
+      (assert-eq (len (app/patchenvelope-committed-scroll-acks env2)) 1 "1 scroll ack")
+      (assert-true (app/appruntime-force-full-reset rt6) "force_full_reset set")
+      (assert-eq (app/appruntime-committed-view-epoch rt8) 2 "recovery epoch==2")
+      (assert-eq (app/appruntime-committed-frame-seq rt8) 1 "recovery frame==1")
+      (assert-true (app/appruntime-unacked-effects rt9) "unacked effects true")
+      (assert-eq (len (app/appruntime-pending-async rt9)) 1 "1 pending async")
+      (match (app/app-emit-recovery-reset rt9)
+        ((res/Ok _) (assert-true nil "should block on unacked effects"))
+        ((res/Err e) (assert-eq e (p/AM-ERR-EFFECTS-PENDING) "effects pending err")))
+      (assert-eq (len (cod/ambppacket-ops (app/patchenvelope-patch-packet env5))) 0 "quarantine 0-op patch")
+      (assert-eq (len (app/patchenvelope-consumed-async env5)) 1 "quarantine 1 consumed async")
+      (assert-eq (len (app/appruntime-pending-async rt11)) 0 "pending async drained")
+      (assert-eq (app/appruntime-committed-frame-seq rt11) 2 "quarantine keeps frame_seq")
+      (assert-eq (app/appruntime-committed-view-epoch rt12) 3 "req-reset bumped epoch==3")
+      (assert-eq (app/appruntime-committed-frame-seq rt12) 1 "req-reset reset frame==1")
+      0)))
+
+;; ---------------------------------------------------------------------------
+;; 7. default-style sentinel + align_self=255 inheritance regression
+;; ---------------------------------------------------------------------------
+
+;; Pin the default Style constants expected by the C11 vn_default_style and
+;; aot_c11 lowering: flex-shrink == 1, align-items == AM-ALIGN-STRETCH,
+;; align-self == 255 (auto sentinel meaning "inherit parent's align-items").
+;; Also verify that a child using default-style under a VSTACK parent (whose
+;; default-style align-items is STRETCH) ACTUALLY inherits STRETCH at layout
+;; time: a fixed-height child with no explicit width gets stretched to the
+;; parent's inner width, so `child.frame.w_q4 == parent_w` iff auto-inherit
+;; resolved to STRETCH (otherwise it would collapse to natural width 0).
+(def- test-default-style-align-self-auto () -> i64
+  (let* ((ds (ui/default-style)))
+    (progn
+      (assert-eq (ui/style-flex-shrink ds) 1 "default-style flex-shrink==1")
+      (assert-eq (ui/style-align-items ds) (p/AM-ALIGN-STRETCH)
+                 "default-style align-items==STRETCH")
+      (assert-eq (ui/style-align-self ds) 255 "default-style align-self==255 auto")
+      (let* ((ctx (lay/make-default-layout-ctx 16 t (res/None)))
+             ;; VSTACK with a fixed outer size and default-style (STRETCH).
+             ;; Child uses default-style so align-self stays 255 (auto).
+             (child (ui/v-box 20 (ui/style-with-size ds -1 40) nil))
+             (parent (ui/v-vstack 10 (ui/style-with-size ds 300 120)
+                                  (list child))))
+        (match (lay/layout-tree parent 300 120 ctx)
+          ((res/Err e)
+           (assert-true nil (cat "default-style parent layout err " (str e))))
+          ((res/Ok ln)
+           (let* ((cs (lay/layoutnode-children ln))
+                  (c0 (nth-lnode cs 0))
+                  (c0w (lay/frame-w-q4 (lay/layoutnode-frame c0))))
+             (assert-eq c0w 300
+                        "align-self=255 child inherits STRETCH from VSTACK parent"))))
+        0))))
+
+;; ---------------------------------------------------------------------------
+;; 8. R15 audit regressions (codec H-7 / M-3, reconcile M-3, app H-8 / M-6)
+;; ---------------------------------------------------------------------------
+
+;; Encode v as 2 little-endian bytes.
+(def- le16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encode the n field specs `fK: I59` of the wide-struct descriptor.
+(def- wide-fields ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (bytes-concat (reverse acc))
+    (let ((nm (cat "f" (str i))))
+      (wide-fields (+ i 1) n (cons (cat (le16 (len nm)) nm (bytes-byte 2)) acc)))))
+
+;; AMSD descriptor of `struct Wide { f0 .. f(n-1): I59 }` with root REF 0. For
+;; n >= 128 the field-count byte is >= 0x80, so the descriptor is valid AMSD
+;; but not valid UTF-8: exactly the input codec.aln used to reject (R15 H-7).
+(def- wide-struct-desc ((n i64)) -> str
+  (cat (le16 1) (bytes-byte 6) (le16 4) "Wide" (le16 n) (wide-fields 0 n nil)
+       (bytes-byte 8) (le16 0)))
+
+;; Flip the low bit of byte i of s.
+(def- flip-byte ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (+ i 1) (len s))))
+
+;; Encode one AMEV record in a header-only-valid packet and decode it back.
+(def- amev-roundtrip ((ev cod/AmevRecord)) -> (res/Result cod/AmevRecord i64)
+  (match (cod/encode-amev (cod/make-amevpacket 0 0 0 (list ev)))
+    ((res/Err e) (res/Err e))
+    ((res/Ok bs)
+     (match (cod/decode-amev bs)
+       ((res/Err e) (res/Err e))
+       ((res/Ok pkt) (res/Ok (car (cod/amevpacket-events pkt))))))))
+
+;; Error code of r, or 0 when r is Ok.
+(def- amev-err-code ((r (res/Result cod/AmevRecord i64))) -> i64
+  (match r
+    ((res/Ok _) 0)
+    ((res/Err e) e)))
+
+;; Return true iff ops contains any BpSetRoot.
+(def- has-set-root? ((ops (list cod/BpOp))) -> bool
+  (if (null ops)
+    nil
+    (match (car ops)
+      ((cod/BpSetRoot _) t)
+      (_ (has-set-root? (cdr ops))))))
+
+;; View with no main root and no presentation stack (empty FULL_RESET).
+(def- empty-view ((st DemoState)) -> ui/ViewTree
+  (ui/make-view-tree (res/None) nil))
+
+;; Encode an in-sync AMEV batch carrying one record for runtime rt.
+(def- sync-batch ((rt (app/AppRuntime DemoState)) (flags i64) (ev cod/AmevRecord)) -> str
+  (must-enc-amev (cod/make-amevpacket flags (app/appruntime-committed-view-epoch rt)
+                                      (app/appruntime-committed-frame-seq rt) (list ev))))
+
+;; EFFECT_RESULT completion for effect id under runtime rt's code epoch.
+(def- effect-result ((rt (app/AppRuntime DemoState)) (id i64)) -> cod/AmevRecord
+  (cod/make-amevrecord (p/AM-EV-EFFECT-RESULT) 0 0 9 0 id 0
+                       (app/appruntime-committed-code-epoch rt) 0 0 ""))
+
+;; Codec regressions: binary AMSD, 64-bit tokens/hashes, u32 bits, AMEV parity.
+(def- test-r15-codec () -> i64
+  (let* ((desc (wide-struct-desc 130))
+         (val (cod/AmstStruct "Wide" (list (cons "f0" (cod/AmstI59 5)))))
+         (hash (cod/amsd-hash desc)))
+    (progn
+      (assert-true (not (cod/utf8-valid? desc)) "wide AMSD is not UTF-8")
+      (assert-true (cod/amsd-valid? desc) "wide AMSD is valid AMSD")
+      (assert-true (not (cod/amsd-valid? "")) "empty AMSD rejected")
+      (assert-true (not (cod/amsd-valid? "v1-schema")) "text AMSD rejected")
+      (assert-true (not (cod/amsd-valid? (sub desc 0 (- (len desc) 1)))) "truncated AMSD rejected")
+      (assert-true (not (cod/amsd-valid? (cat (le16 1) (bytes-byte 7) (le16 1) "A" (le16 0) (bytes-byte 8) (le16 0))))
+                   "ADT with 0 ctors rejected")
+      (assert-true (not (cod/amsd-valid? (cat (le16 0) (bytes-byte 8) (le16 0)))) "dangling REF rejected")
+      (assert-true (not (cod/amsd-valid? (cat (le16 28673) (bytes-byte 2)))) "type count > 0x7000 rejected")
+      (assert-true (cod/amsd-valid? (cat (le16 0) (bytes-byte 4) (bytes-byte 5) (bytes-byte 3))) "list<vec<utf8>> ok")
+      (match (cod/encode-amst (cod/make-amstpacket hash desc val))
+        ((res/Err e) (assert-true nil (cat "binary AMSD encode err " (str e))))
+        ((res/Ok bs)
+         (progn
+           (assert-true (equal (sub bs 8 16) (sub (sha256 desc) 0 8)) "schema_hash written as full 64 bits")
+           (match (cod/decode-amst bs)
+             ((res/Err e) (assert-true nil (cat "binary AMSD decode err " (str e))))
+             ((res/Ok pkt)
+              (progn
+                (assert-true (cod/u64-eq? (cod/amstpacket-schema-hash pkt) hash) "schema_hash round-trips")
+                (assert-true (equal (cod/amstpacket-schema-desc pkt) desc) "binary AMSD round-trips"))))
+           (assert-err-i64 (match (cod/decode-amst (flip-byte bs 15))
+                             ((res/Ok _) (res/Ok 0))
+                             ((res/Err e) (res/Err e)))
+                           (p/AM-ERR-INVALID) "top-byte schema_hash tamper rejected"))))
+      (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket (cod/u64-of 1) desc val))
+                        ((res/Ok _) (res/Ok 0))
+                        ((res/Err e) (res/Err e)))
+                      (p/AM-ERR-INVALID) "mismatched schema_hash rejected on encode")
+      (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 63)))
+        ((res/Err e) (assert-true nil (cat "64-level AMST must encode, err " (str e))))
+        ((res/Ok _) 0))
+      (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 64)))
+                        ((res/Ok _) (res/Ok 0))
+                        ((res/Err e) (res/Err e)))
+                      (p/AM-ERR-STATE-TOO-LARGE) "65-level AMST rejected like am_codec.c")
+      (let ((tok (cod/make-u64 4026531841 305419896)))
+        (match (cod/encode-ammq (cod/make-ammqpacket 1 tok 4 nil))
+          ((res/Err e) (assert-true nil (cat "ammq hi-token encode err " (str e))))
+          ((res/Ok bs)
+           (match (cod/decode-ammq bs)
+             ((res/Err e) (assert-true nil (cat "ammq hi-token decode err " (str e))))
+             ((res/Ok q)
+              (progn
+                (assert-eq (cod/u64-hi (cod/ammqpacket-pending-token q)) 4026531841 "token bits 32..63 kept")
+                (assert-true (cod/u64-eq? (cod/ammqpacket-pending-token q) tok) "token round-trips")))))))
+      (assert-eq (cod/u32-bits -4294967297) 4294967295 "u32-bits below -2^32")
+      (assert-eq (cod/u32-bits -1) 4294967295 "u32-bits -1")
+      (assert-eq (cod/u32-bits 4294967296) 0 "u32-bits 2^32")
+      (match (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 -2 -7 -3 -4 0 ""))
+        ((res/Err e) (assert-true nil (cat "tap round-trip err " (str e))))
+        ((res/Ok r)
+         (progn
+           (assert-eq (cod/amevrecord-arg1 r) 4294967294 "arg1 decodes as raw u32")
+           (assert-eq (cod/amevrecord-arg2 r) -7 "arg2 stays signed")
+           (assert-eq (cod/amevrecord-arg3 r) 4294967293 "arg3 decodes as raw u32")
+           (assert-eq (cod/amevrecord-arg4 r) 4294967292 "arg4 decodes as raw u32"))))
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 0 0 1 0 0 "x")))
+                 (p/AM-ERR-INVALID) "TAP payload rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-TAP) 3 4 1 0 0 0 1 0 5 "")))
+                 (p/AM-ERR-INVALID) "TAP aux_seq rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                     (+ (p/AM-Q4-COORD-MAX) 1) 0 1 "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT safe_top above q4 max rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                     0 2147483647 1 "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT safe_bot INT32_MAX rejected")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 9 1 16 320 480 0 0 1 "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT handler must be 0")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480
+                                                                     (p/AM-Q4-COORD-MAX) (p/AM-Q4-COORD-MAX) 1 "")))
+                 0 "VIEWPORT insets at q4 max accepted")
+      (assert-eq (amev-err-code (amev-roundtrip (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0
+                                                                     (p/AM-ROLLOVER-LIMIT) "")))
+                 (p/AM-ERR-INVALID) "VIEWPORT rollover measure_env_gen rejected as INVALID")
+      0)))
+
+;; Runtime regressions: submitted-text compare, empty reset root, async admission.
+(def- test-r15-runtime () -> i64
+  (let* ((spec (app/make-appspec demo-init demo-update demo-view
+                                 (res/Some demo-render-row) lay/default-measure-text))
+         (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+         (b0 (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev))))
+         (p0 (must-step (app/app-init spec) b0 "r15 boot"))
+         (rt1 (must-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r15 boot commit"))
+         ;; Host submits "hello" at rev 2 and the app keeps it: the host already
+         ;; shows that text, so no TEXT/TEXT_REV re-emit (am_reconcile.c parity).
+         (ev-txt (cod/make-amevrecord (p/AM-EV-TEXT-CHANGE) 2 101 2 0 2 0 1 0 0 "hello"))
+         (p1 (must-step rt1 (sync-batch rt1 0 ev-txt) "r15 text step"))
+         (ops1 (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr p1))))
+         (rt2 (must-commit (car p1) (app/patchenvelope-pending-token (cdr p1)) "r15 text commit"))
+         ;; Tap emits HTTP effect id 1 (pending EFFECT_RESULT completion).
+         (tap (cod/make-amevrecord (p/AM-EV-TAP) 3 102 3 0 0 0
+                                   (app/appruntime-committed-view-epoch rt2) 0 0 ""))
+         (p2 (must-step rt2 (sync-batch rt2 0 tap) "r15 tap step"))
+         (rt3 (app/app-ack-effects (must-commit (car p2) (app/patchenvelope-pending-token (cdr p2))
+                                                "r15 tap commit")))
+         ;; Forged completion for an effect id that was never issued.
+         (p3 (must-step rt3 (sync-batch rt3 0 (effect-result rt3 77)) "r15 forged step"))
+         (rt4 (must-commit (car p3) (app/patchenvelope-pending-token (cdr p3)) "r15 forged commit"))
+         ;; Real completion, then a duplicate of it.
+         (p4 (must-step rt4 (sync-batch rt4 0 (effect-result rt4 1)) "r15 real step"))
+         (rt5 (must-commit (car p4) (app/patchenvelope-pending-token (cdr p4)) "r15 real commit"))
+         (p5 (must-step rt5 (sync-batch rt5 0 (effect-result rt5 1)) "r15 dup step"))
+         (rt6 (must-commit (car p5) (app/patchenvelope-pending-token (cdr p5)) "r15 dup commit"))
+         ;; Empty main root on FULL_RESET: no OP_SET_ROOT(0).
+         (espec (app/make-appspec demo-init demo-update empty-view
+                                  (res/Some demo-render-row) lay/default-measure-text))
+         (pe (must-step (app/app-init espec) b0 "r15 empty boot")))
+    (progn
+      (assert-true (not (has-text-prop? ops1 2 "hello")) "accepted host text not re-emitted")
+      (assert-true (not (has-odd-text-rev? ops1 2)) "accepted host text not re-revved")
+      (assert-eq (len (app/patchenvelope-committed-text-revs (cdr p1))) 1 "host rev 2 acknowledged")
+      (assert-eq (len (app/appruntime-pending-async rt3)) 1 "one issued effect pending")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p3))) 0 "forged completion dropped")
+      (assert-eq (len (app/appruntime-pending-async rt4)) 1 "forged completion leaves pending")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p4))) 1 "issued completion consumed")
+      (assert-eq (len (app/appruntime-pending-async rt5)) 0 "issued completion retired")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p5))) 0 "duplicate completion dropped")
+      (match (app/app-step rt6 (sync-batch rt6 (p/AM-EV-FLAG-QUARANTINE-ASYNC) (effect-result rt6 1)))
+        ((res/Ok _) (assert-true nil "quarantine of a consumed completion must fail"))
+        ((res/Err e) (assert-eq e (p/AM-ERR-INVALID) "quarantine of unissued completion rejected")))
+      (assert-true (not (has-set-root? (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pe)))))
+                   "empty FULL_RESET omits OP_SET_ROOT(0)")
+      0)))
+
+;; Tick app initial state (Neon HIGH-1 regression).
+(def- tick-init () -> i64 0)
+
+;; Tick update: TAP adds 1 and emits a TIMER effect; a TIMER completion adds 100.
+(def- tick-update ((st i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+  (let ((k (cod/amevrecord-kind ev)))
+    (cond
+      ((= k (p/AM-EV-TAP))
+       (res/Ok (cons (+ st 1) (list (ui/make-effect 0 (p/AM-EFF-TIMER) "100")))))
+      ((= k (p/AM-EV-TIMER)) (res/Ok (cons (+ st 100) nil)))
+      (t (res/Ok (cons st nil))))))
+
+;; Tick view: VSTACK (node 1) holding a BUTTON (node 2) bound to TAP handler 7.
+(def- tick-view ((st i64)) -> ui/ViewTree
+  (ui/make-view-tree
+    (res/Some (ui/v-vstack 1 (ui/style-with-size (ui/default-style) 320 480)
+                           (list (ui/v-button 2 (ui/style-with-size (ui/default-style) 100 40)
+                                              (cat "n=" (str st)) 7))))
+    nil))
+
+;; Run app-step on the tick runtime or abort the test.
+(def- tick-step ((rt (app/AppRuntime i64)) (amev str) (msg str)) -> (pair (app/AppRuntime i64) app/PatchEnvelope)
+  (match (app/app-step rt amev)
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok pr) pr)))
+
+;; Commit the tick runtime's staged turn or abort the test.
+(def- tick-commit ((pr (pair (app/AppRuntime i64) app/PatchEnvelope)) (msg str)) -> (app/AppRuntime i64)
+  (match (app/app-commit (car pr) (app/patchenvelope-pending-token (cdr pr)))
+    ((res/Err e) (error (cat "FAIL: " msg " err=" (str e))))
+    ((res/Ok rt2) rt2)))
+
+;; Number of AMEF records committed by the runtime's last turn (-1 if undecodable).
+(def- tick-effect-count ((rt (app/AppRuntime i64))) -> i64
+  (match (cod/decode-amef (app/app-read-effects rt))
+    ((res/Err _) -1)
+    ((res/Ok pkt) (len (cod/amefpacket-effects pkt)))))
+
+;; Neon HIGH-1: [TAP (emits TIMER id 1, +1), TIMER(id 1) (+100)] in ONE batch:
+;; the completion names an effect the host has not received, so it is dropped.
+(def- test-r15-same-batch-async () -> i64
+  (let* ((spec (app/make-appspec tick-init tick-update tick-view (res/None) lay/default-measure-text))
+         (vp-ev (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 1 16 320 480 0 0 1 ""))
+         (rt1 (tick-commit (tick-step (app/app-init spec)
+                                      (must-enc-amev (cod/make-amevpacket 0 0 0 (list vp-ev)))
+                                      "tick boot")
+                           "tick boot commit"))
+         (vep (app/appruntime-committed-view-epoch rt1))
+         (cep (app/appruntime-committed-code-epoch rt1))
+         (tap (cod/make-amevrecord (p/AM-EV-TAP) 2 7 2 0 0 0 vep 0 0 ""))
+         (tmr (cod/make-amevrecord (p/AM-EV-TIMER) 0 0 3 0 1 0 cep 0 0 ""))
+         (p1 (tick-step rt1 (must-enc-amev (cod/make-amevpacket 0 vep (app/appruntime-committed-frame-seq rt1)
+                                                                (list tap tmr)))
+                        "tick same-batch step"))
+         (rt2 (tick-commit p1 "tick same-batch commit"))
+         (rt3 (app/app-ack-effects rt2))
+         (tmr2 (cod/make-amevrecord (p/AM-EV-TIMER) 0 0 4 0 1 0 cep 0 0 ""))
+         (p2 (tick-step rt3 (must-enc-amev (cod/make-amevpacket 0 vep (app/appruntime-committed-frame-seq rt3)
+                                                                (list tmr2)))
+                        "tick delivered step"))
+         (rt4 (tick-commit p2 "tick delivered commit")))
+    (progn
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p1))) 0 "same-batch completion not consumed")
+      (assert-eq (app/appruntime-state rt2) 1 "same-batch completion did not run update")
+      (assert-eq (len (app/appruntime-pending-async rt2)) 1 "emitted timer stays pending")
+      (assert-eq (tick-effect-count rt2) 1 "one AMEF record emitted")
+      (assert-eq (len (app/patchenvelope-consumed-async (cdr p2))) 1 "delivered completion consumed")
+      (assert-eq (app/appruntime-state rt4) 101 "delivered completion ran update")
+      (assert-eq (len (app/appruntime-pending-async rt4)) 0 "delivered completion retired")
+      0)))
+
+;; Wave 23C audit regression: a 40-level shared VNode DAG (only ~80 objects in memory, 2^40 paths)
+;; must fail closed immediately with AM_ERR_OOM via the AM-ADMIT-MAX-NODES visit budget instead of hanging.
+(def- build-dag-vnode ((d i64) (leaf ui/VNode)) -> ui/VNode
+  (if (<= d 0)
+    leaf
+    (let* ((sub (build-dag-vnode (- d 1) leaf))
+           (c1 (ui/v-box (+ (* d 2) 1) (ui/default-style) (list sub)))
+           (c2 (ui/v-box (+ (* d 2) 2) (ui/default-style) (list sub))))
+      (ui/v-vstack (+ 1000 d) (ui/default-style) (list c1 c2)))))
+
+;; Build a list of `n` repeated references to VNode `x` (tail-recursive).
+(def- rep-vnode ((n i64) (x ui/VNode) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (<= n 0) acc (rep-vnode (- n 1) x (cons x acc))))
+
+;; Builds n childless boxes keyed from k sharing style st (deep-and-wide admission budget pins).
+(def- leaf-boxes ((n i64) (k i64) (st ui/Style) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (<= n 0) acc (leaf-boxes (- n 1) (+ k 1) st (cons (ui/v-box k st nil) acc))))
+
+;; Builds a linear chain of n VNodes ending at leaf sharing style st to verify O(AM-ADMIT-MAX-NODES) admission bounds.
+(def- build-chain-vnode ((n i64) (st ui/Style) (leaf ui/VNode)) -> ui/VNode
+  (if (<= n 1) leaf
+    (build-chain-vnode (- n 1) st (ui/v-box n st (list leaf)))))
+
+;; Evaluates admission error of root under legacy profile in its own scope so trees can be reclaimed between checks.
+(def- admit-legacy ((root ui/VNode)) -> i64
+  (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some root) nil)))
+
+(def- test-w23c-dag-admit-budget () -> i64
+  (let* ((st (ui/default-style))
+         (leaf (ui/v-box 1 st nil)))
+    (progn
+      (assert-eq (admit-legacy (build-dag-vnode 30 leaf)) (p/AM-ERR-OOM)
+                 "shared 30-level VNode DAG fails closed with AM_ERR_OOM")
+      ;; Wide 2-parent tree (2*40000 + 3 = 80,003 <= 131,072 AM-ADMIT-MAX-NODES) admits cleanly (0).
+      (assert-eq (let ((c40k (rep-vnode 40000 leaf nil)))
+                   (admit-legacy (ui/v-vstack 2000 st (list (ui/v-box 2001 st c40k) (ui/v-box 2002 st c40k)))))
+                 0 "2-parent 80,003-node tree stays within AM-ADMIT-MAX-NODES=131072")
+      ;; Single parent with 65,537 children (> AM_MAX_CHILDREN=65,536, total 65,538 <= 131,072) hits AM_ERR_INVALID.
+      (assert-eq (admit-legacy (ui/v-hstack 2050 st (rep-vnode 65537 leaf nil))) (p/AM-ERR-INVALID)
+                 "65,537-child parent hits AM_ERR_INVALID before visit cap (R60 parity)")
+      ;; Wide 3-parent tree (3*50000 + 4 = 150,004 > 131,072) fails closed with AM_ERR_OOM.
+      (assert-eq (let ((c50k (rep-vnode 50000 leaf nil)))
+                   (admit-legacy (ui/v-vstack 2100 st (list (ui/v-box 2101 st c50k) (ui/v-box 2102 st c50k) (ui/v-box 2103 st c50k)))))
+                 (p/AM-ERR-OOM) "3-parent 150,004-node tree fails closed with AM_ERR_OOM")
+      (assert-eq (admit-legacy (build-chain-vnode 131072 st leaf)) (p/AM-ERR-INVALID)
+                 "131072-node chain passes admit budget and hits AM_MAX_TREE_DEPTH")
+      (assert-eq (admit-legacy (build-chain-vnode 131073 st (ui/v-text 1 st (cat (bytes-byte 255))))) (p/AM-ERR-OOM)
+                 "131073-node deep chain fails closed on push with AM_ERR_OOM before leaf")
+      ;; 200-deep chain over two boxes of 65,435 + 65,434 / 65,435 leaves: 131,072 / 131,073 nodes, depth 203, via admit-frames.
+      (assert-eq (admit-legacy (build-chain-vnode 201 st (ui/v-box 2 st (list (ui/v-box 3 st (leaf-boxes 65435 10 st nil)) (ui/v-box 4 st (leaf-boxes 65434 100000 st nil))))))
+                 0 "131072-node 200-deep, 2 x 65.4k-wide tree is admitted")
+      (assert-eq (admit-legacy (build-chain-vnode 201 st (ui/v-box 2 st (list (ui/v-box 3 st (leaf-boxes 65435 10 st nil)) (ui/v-box 4 st (leaf-boxes 65435 100000 st nil))))))
+                 (p/AM-ERR-OOM) "131073-node 200-deep tree charges admit-frames leaves and fails closed")
+      0)))
+
+;; Execute all Wave 1A Alien test suites.
+(def main () -> i64 !io
+  (progn
+    (test-imob-math)
+    (test-flexbox-and-scrollview)
+    (test-lis-and-reconcile)
+    (test-lazy-list)
+    (test-codecs)
+    (test-app-state-machine)
+    (test-default-style-align-self-auto)
+    (test-r15-codec)
+    (test-r15-runtime)
+    (test-r15-same-batch-async)
+    (test-w23c-dag-admit-budget)
+    (print "[PASS] Wave 1A AlienTouch engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15 & W23C DAG budget regressions")
+    0))
+
+;; Script entrypoint for alien-run --fast so C4 headless test runs execute main.
+(def xa-cli-main () -> i64 !io
+  (main))

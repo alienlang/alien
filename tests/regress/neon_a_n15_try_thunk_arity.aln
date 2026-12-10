@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; N-15: an xa-try thunk must take no arguments (it is always called with none); the generic id makes this a
+;; Wave-2 typed module.
+(def want ((x i64)) -> i64 x)
+(def (idf a) ((x a)) -> a x)
+(def main () !try (xa-try (lambda (x) (want x))))

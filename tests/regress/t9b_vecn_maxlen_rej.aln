@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B Feature 2: a compile-time length past the 1048576 budget is rejected.
+(def bad ((v (f64-vec 1048577))) -> i64 0)
+
+(def main () -> i64 0)

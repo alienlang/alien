@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 168" width="360" height="168" role="img" aria-label="Titan Defense: Live-codeable plasma turrets on Titan hexagonal pads defending a glowing flow-field lane against xeno swarm">
+  <defs>
+    <clipPath id="card-titan-clip">
+      <rect x="1" y="1" width="358" height="166" rx="11"/>
+    </clipPath>
+    <linearGradient id="card-titan-bg" x1="180" y1="0" x2="180" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0a0c14"/>
+      <stop offset="52%" stop-color="#141620"/>
+      <stop offset="100%" stop-color="#191616"/>
+    </linearGradient>
+    <radialGradient id="card-titan-core" cx="316" cy="90" r="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="42%" stop-color="#34d399" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="card-titan-hit" cx="136" cy="98" r="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="45%" stop-color="#22d3ee" stop-opacity="0.6"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#card-titan-clip)">
+    <rect x="0" y="0" width="360" height="168" fill="url(#card-titan-bg)"/>
+    <!-- Distant Saturn-ring arc over Titan atmospheric horizon -->
+    <path d="M -20 46 Q 180 -6 380 42" fill="none" stroke="#f59e0b" stroke-width="1.6" opacity="0.26"/>
+    <path d="M -20 53 Q 180 3 380 49" fill="none" stroke="#fde68a" stroke-width="0.9" opacity="0.18"/>
+    <!-- Winding glowing flow-field lane -->
+    <path d="M -8 108 L 96 108 C 122 108 134 94 148 76 C 162 58 176 52 204 52 L 234 52 C 258 52 268 68 274 82 C 280 94 294 90 316 90" fill="none" stroke="#1e293b" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M -8 108 L 96 108 C 122 108 134 94 148 76 C 162 58 176 52 204 52 L 234 52 C 258 52 268 68 274 82 C 280 94 294 90 316 90" fill="none" stroke="#f59e0b" stroke-opacity="0.4" stroke-width="26" stroke-dasharray="1 28" stroke-linecap="round"/>
+    <path d="M -8 108 L 96 108 C 122 108 134 94 148 76 C 162 58 176 52 204 52 L 234 52 C 258 52 268 68 274 82 C 280 94 294 90 316 90" fill="none" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="6 6" opacity="0.58"/>
+    <!-- Turret targeting range ring -->
+    <circle cx="198" cy="114" r="54" fill="#34d399" fill-opacity="0.06" stroke="#34d399" stroke-width="1.2" stroke-dasharray="4 4" opacity="0.55"/>
+    <!-- Plasma beams firing at xeno swarm -->
+    <line x1="94" y1="54" x2="136" y2="96" stroke="#22d3ee" stroke-width="5" opacity="0.28" stroke-linecap="round"/>
+    <line x1="94" y1="54" x2="136" y2="96" stroke="#cffafe" stroke-width="2" stroke-linecap="round"/>
+    <line x1="198" y1="114" x2="188" y2="54" stroke="#34d399" stroke-width="4.5" opacity="0.3" stroke-linecap="round"/>
+    <line x1="198" y1="114" x2="188" y2="54" stroke="#ecfdf5" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="136" cy="96" r="18" fill="url(#card-titan-hit)"/>
+    <!-- Turret 1 (top-left hex pad, plasma rail) -->
+    <g transform="translate(94, 54)">
+      <polygon points="0,-19 16,-9 16,9 0,19 -16,9 -16,-9" fill="#0d2530" stroke="#22d3ee" stroke-width="1.8"/>
+      <circle cx="0" cy="0" r="8" fill="#0e7490" stroke="#67e8f9" stroke-width="1.8"/>
+      <line x1="4" y1="4" x2="15" y2="15" stroke="#cffafe" stroke-width="3.2" stroke-linecap="round"/>
+    </g>
+    <!-- Turret 2 (bottom-center live-coded (( )) twin-rail plasma turret) -->
+    <g transform="translate(198, 114)">
+      <polygon points="0,-21 18,-10 18,10 0,21 -18,10 -18,-10" fill="#0b2926" stroke="#34d399" stroke-width="2"/>
+      <path d="M -25 -9 C -31 -4 -31 4 -25 9" fill="none" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M 25 -9 C 31 -4 31 4 25 9" fill="none" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/>
+      <circle cx="0" cy="0" r="9.5" fill="#0f766e" stroke="#a7f3d0" stroke-width="2"/>
+      <line x1="-3.5" y1="-6" x2="-5" y2="-18" stroke="#ecfdf5" stroke-width="2.6" stroke-linecap="round"/>
+      <line x1="3.5" y1="-6" x2="2" y2="-18" stroke="#ecfdf5" stroke-width="2.6" stroke-linecap="round"/>
+    </g>
+    <!-- Turret 3 (top-right Tesla pulse tower) -->
+    <g transform="translate(274, 34)">
+      <polygon points="0,-16 14,-8 14,8 0,16 -14,8 -14,-8" fill="#1e1b2e" stroke="#f59e0b" stroke-width="1.7"/>
+      <circle cx="0" cy="0" r="6.5" fill="#b45309" stroke="#fde68a" stroke-width="1.6"/>
+      <circle cx="0" cy="0" r="2.2" fill="#fef9c3"/>
+    </g>
+    <!-- Marching Xeno-Swarm bio-drones along flow lane -->
+    <g>
+      <polygon points="36,108 24,101 27,108 24,115" fill="#fb7185" stroke="#fecdd3" stroke-width="1.2"/>
+      <polygon points="68,108 56,101 59,108 56,115" fill="#fb7185" stroke="#fecdd3" stroke-width="1.2"/>
+      <polygon points="104,107 92,100 95,107 92,114" fill="#f59e0b" stroke="#fde68a" stroke-width="1.2"/>
+      <polygon points="140,94 127,91 132,98 131,106" fill="#fb7185" stroke="#ffffff" stroke-width="1.4"/>
+      <polygon points="192,52 180,45 183,52 180,59" fill="#fb7185" stroke="#ffffff" stroke-width="1.4"/>
+      <polygon points="228,52 216,45 219,52 216,59" fill="#f59e0b" stroke="#fde68a" stroke-width="1.2"/>
+    </g>
+    <!-- Alien Core Nexus defended on the right -->
+    <circle cx="316" cy="90" r="32" fill="url(#card-titan-core)"/>
+    <polygon points="316,66 336,78 336,102 316,114 296,102 296,78" fill="#0b312d" stroke="#5eead4" stroke-width="2.2"/>
+    <polygon points="316,76 327,83 327,97 316,104 305,97 305,83" fill="#14b8a6" stroke="#ecfdf5" stroke-width="1.6"/>
+    <circle cx="316" cy="90" r="4" fill="#f0fdfa"/>
+  </g>
+  <rect x="1" y="1" width="358" height="166" rx="11" fill="none" stroke="#f59e0b" stroke-opacity="0.38" stroke-width="1.2"/>
+</svg>

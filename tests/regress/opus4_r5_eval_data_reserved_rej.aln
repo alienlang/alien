@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; The evaluator rejects the reserved variant names t, nil and _ like the compiler (it used to accept t and _).
+(data Foo A t)
+
+;; Never reached: the declaration must be rejected.
+(def main () 0)

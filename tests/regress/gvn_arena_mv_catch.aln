@@ -1,0 +1,69 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; GVN/CSE across region boundaries: car/cdr/pairp reuse must stop at with-arena exits, catch-return
+;; handlers and allocation-heavy calls (GC under --gc-size 64K), and multi-value producers keep their order.
+
+;; Builds an n-element list of fresh (n n*n) pairs.
+(def build (n acc) (if (= n 0) acc (build (- n 1) (cons (list n (* n n)) acc))))
+
+;; Sums car and cadr of every element, re-reading the same cell twice per step.
+(def sum-cars (xs acc)
+  (if (null xs) acc (sum-cars (cdr xs) (+ acc (car (car xs)) (car (cdr (car xs))) (car (car xs))))))
+
+;; Arena-scoped sum; the result is copied out of the arena.
+(def ar (n) (with-arena (sum-cars (build n nil) 0)))
+
+;; Reads the same cell before and after an arena region that allocates.
+(def ar2 (xs)
+  (let* ((a (car xs)) (r (with-arena (length (build 50 nil)))) (b (car xs)))
+    (list a r b (cdr xs) (pairp xs))))
+
+;; Nested arenas returning a structure built in the outer arena.
+(def ar3 (n) (with-arena (list (car (build n nil)) (with-arena (sum-cars (build n nil) 0)))))
+
+;; Repeated arena regions to churn the nursery.
+(def churn (i acc) (if (= i 0) acc (churn (- i 1) (+ acc (ar 20)))))
+
+;; Two-value producer.
+(def two (x) (values x (fx+ x 1)))
+
+;; Three-value producer reading car, cdr and the pair test of one value.
+(def three (x) (values (car x) (cdr x) (pairp x)))
+
+;; Early return carrying values read before the return-val.
+(def cr (xs)
+  (catch-return
+    (if (pairp xs)
+      (let ((a (car xs)))
+        (if (> a 5) (return-val (list 'big a (car xs))) (list 'small a (car xs))))
+      (return-val 'none))))
+
+;; return-val from a callee frame unwinds to the caller's catch-return.
+(def scan (ys n i)
+  (cond
+    ((null ys) (list 'end i))
+    ((= (car ys) n) (return-val (list 'found i (car ys))))
+    (t (scan (cdr ys) n (+ i 1)))))
+
+;; Wraps scan in a catch-return.
+(def cr2 (xs n) (catch-return (scan xs n 0)))
+
+;; Values read before a catch-return region are re-read after the region joins.
+(def cr3 (xs)
+  (let* ((a (car xs))
+         (r (catch-return (if (pairp (cdr xs)) (return-val (car (cdr xs))) 0))))
+    (list a r (car xs) (cdr xs))))
+
+;; Nested mv-let consuming a producer whose components are re-read afterwards.
+(def mv (xs) (mv-let (a b c) (three xs) (mv-let (p q) (two (if c a 0)) (list a b c p q (car xs)))))
+
+;; Multiple values returned through return-val.
+(def cr4 (xs) (catch-return (mv-let (a b) (two (car xs)) (if (> b 3) (return-val (values b a)) (values a b)))))
+
+;; Consumes cr4's two values.
+(def cr5 (xs) (mv-let (u v) (cr4 xs) (list u v (car xs))))
+
+;; Entry point; allocation volume forces collections under the 64K heap mode.
+(def main ()
+  (list (ar 100) (ar2 (list 1 2 3)) (ar3 5) (churn 200 0) (sum-cars (build 3000 nil) 0)
+        (cr (list 9 1)) (cr (list 2 1)) (cr 5) (cr2 (list 4 5 6) 6) (cr2 (list 4 5 6) 7)
+        (cr3 (list 1 2)) (cr3 (list 1)) (mv (list 3 4)) (mv (list 8)) (cr5 (list 1)) (cr5 (list 7))))

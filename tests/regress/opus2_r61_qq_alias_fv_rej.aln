@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R61 (Neon R60 HIGH-3) negative space: a free variable in a quasiquote hole of an alias predicate is still a
+;; reference the use site would capture, and stays rejected now that the template around it is read as data.
+(type QBad (i64 p (equal `(a ,y) (list 'a p))))
+(def f ((x QBad)) -> i64 x)
+(def main () -> i64 (f 5))

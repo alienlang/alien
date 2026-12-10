@@ -1,0 +1,64 @@
+;; regress: modes=o1,noa64
+;; Wave-T14 live (review fixes): template references never bind to a caller's private definitions. A caller's
+;; `def-` named like a stdlib function the template calls is refused (two instances of one folded specialization
+;; would otherwise call different functions), a template's local variable named like a sibling's public function
+;; neither pulls that function into an unrelated caller nor overrides the caller's own `def-` of that name, and a
+;; constrained generic that cannot be published (it needs a private top-level helper) is reported at the caller's
+;; compile with its reason instead of as an unresolved symbol at link.
+
+
+;; True when `needle` occurs in `hay`.
+(def- t14-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t14-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Writes units `srcs` (in manifest order) under `dir`/`tag`, writing each path onto `acc`.
+(def- t14-write ((sub str) (srcs (list str)) (i i64) (acc (list str))) -> (list str) !fs
+  (if (null srcs)
+    (reverse acc)
+    (let ((p (cat sub (cat "/u" (cat (str i) ".aln")))))
+      (progn (write-file p (car srcs)) (t14-write sub (cdr srcs) (+ i 1) (cons p acc))))))
+
+;; Builds the units through a fresh XAO cache and runs `main`, returning stdout + stderr.
+(def- t14-run ((dir str) (tag str) (srcs (list str))) -> str (!io !fs !exec)
+  (let* ((sub (cat dir (cat "/" tag)))
+         (_md (t14-mkpriv sub))
+         (paths (t14-write sub srcs 0 nil))
+         (man (cat sub "/m.txt"))
+         (_wm (write-file man (cat (string-join paths "\n") "\n")))
+         (cache (cat sub "/cache"))
+         (_mc (t14-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; Library unit: a template whose body holds a local `scale`, one calling `string-join`, and an unpublishable one.
+(def- t14-lib () -> str
+  (string-join
+    (list "(trait (Ord a) (cmp ((x a) (y a)) -> i64))"
+      "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))"
+      "(def- hidden ((n i64)) -> i64 (+ n 1))"
+      "(def (tsum (a Ord)) ((x a) (y a)) -> i64 (let ((scale 2)) (* scale (cmp x y))))"
+      "(def (tjoin (a Ord)) ((x a) (y a)) -> str (string-join (list \"q\" (str (cmp x y))) \"-\"))"
+      "(def (thid (a Ord)) ((x a) (y a)) -> i64 (hidden (cmp x y)))"
+      "")
+    "\n"))
+
+;; Runs every case and reports one verdict per guard.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t14_capture_" (str (sys-time-ns))))
+         (_md (t14-mkpriv dir))
+         (o1 (t14-run dir "stdlib" (list (t14-lib) "(def- string-join (xs sep) \"HIJACK\")\n(def main () (tjoin 5 2))\n")))
+         (o2 (t14-run dir "local" (list "(def scale ((n i64)) -> i64 (+ n 1000))\n" (t14-lib)
+                                    "(def- scale ((n i64)) -> i64 (+ n 7))\n(def main () (list (scale 0) (tsum 5 2)))\n")))
+         (o3 (t14-run dir "none" (list (t14-lib) "(def main () (thid 5 2))\n")))
+         (o4 (t14-run dir "join" (list (t14-lib) "(def main () (tjoin 5 2))\n")))
+         (res (list (t14-has o1 "this unit defines string-join, which a constrained generic of a separately compiled unit calls")
+                    (t14-has o2 "(7 6)")
+                    (t14-has o3 "constrained generic thid of a separately compiled unit cannot be instantiated across units")
+                    (not (t14-has o3 "Unresolved symbols"))
+                    (t14-has o4 "\"q-3\"")))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))

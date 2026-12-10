@@ -1,0 +1,205 @@
+#!/usr/bin/env alien-run
+;;; Wave 7: EAGER BF16 sum all-reduce (DIST_ALLREDUCE outside any capture, the prefill path) on W CUDA ranks (default 8).
+;;; Run it twice: with ALIEN_ML_DIST_HOSTRED_BYTES=<min bytes> in the environment every eligible collective takes the
+;;; host-reduced path (ext/ml/rt_dist_hostred.h), without it NCCL (transport per NCCL_SHM_DISABLE / the site config).
+;;; Per size: --rep eager all-reduces timed back to back (wall clock per collective, including its verified schedule
+;;; exchange) after one warmup, plus a captured graph of 16 all-reduces replayed 5 times (captured_us per collective;
+;;; with the env set, captured all-reduces >= the threshold take the host-reduced graph path, else one-/two-shot or
+;;; NCCL). Checks: exact integer sums; fractional data within one bf16 step of the exact sum; eager_eq_captured = 1 iff
+;;; the eager and the captured result are bit-identical, and order-dependent hashes of both (compare h_captured of a
+;;; run without the env, i.e. the two-shot result at <= 1 MiB, with h_eager of a run with it).
+;;;   build/alien --lib-dir lib --file bench/ml/w7/bench_allreduce_hostred_8gpu.aln --out-elf /tmp/arh
+;;;   [ALIEN_ML_DIST_HOSTRED_BYTES=262144] /tmp/arh --call main -- [--world 8] [--sizes 1048576,...] [--rep 20] [--colls 16]
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.dist_4gpu :as d4)
+
+;; Unwraps an (ok . v) reply or raises with the phase name.
+(def- must ((what str) (answer (pair sym any))) -> any
+  (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
+
+;; Value after `flag`, or `default`.
+(def- option ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((equal (car args) flag)
+     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
+    (t (option (cdr args) flag default))))
+
+;; Strict integer in [lo, hi].
+(def- number ((text str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict text)))
+    (if (or (null n) (fx< n lo) (fx> n hi)) (error (cat "invalid integer: " text)) n)))
+
+;; Parses strict integers of xs in [lo, hi].
+(def- parse-ints ((xs (list str)) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (parse-ints (cdr xs) lo hi (cons (number (car xs) lo hi) acc))))
+
+;; Rank r's element i: exact small integer (frac nil) or a multiple of 1/64 in [-0.75, 0.75) (frac t).
+(def- elem ((r i64) (i i64) (frac bool)) -> f64
+  (if frac
+    (f64- (f64/ (f64 (fxmod (fx+ (fx* i 37) (fx* r 11)) 97)) 64.0) 0.75)
+    (f64 (fx- (fxmod (fx+ (fx* i 7) (fx* r 3)) 13) 6))))
+
+;; Fills v[i..n) with rank r's pattern (in place on the unique vector).
+(def- fill-pat ((v !f32-vec) (r i64) (i i64) (n i64) (frac bool)) -> !f32-vec
+  (if (fx>= i n) v (fill-pat (f32-vec-set v i (elem r i frac)) r (fx+ i 1) n frac)))
+
+;; Absolute value of x.
+(def- fabs1 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Exact sum over ranks of element i.
+(def- exact ((world i64) (i i64) (r i64) (frac bool) (acc f64)) -> f64
+  (if (fx>= r world) acc (exact world i (fx+ r 1) frac (f64+ acc (elem r i frac)))))
+
+;; Index of the first element of `got` off the exact sum by more than tol (relative to 1 + |sum|), or -1.
+(def- check-sum ((got f32-vec) (world i64) (i i64) (n i64) (frac bool) (tol f64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((want (exact world i 0 frac 0.0))
+           (d (fabs1 (f64- (f32-vec-ref got i) want))))
+      (if (f64> d (f64* tol (f64+ 1.0 (fabs1 want)))) i (check-sum got world (fx+ i 1) n frac tol)))))
+
+;; Index of the first bitwise difference of a and b over [i, n), or -1.
+(def- first-diff ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (first-diff a b (fx+ i 1) n)) (t i)))
+
+;; Eager all-reduces of x into o, seq numbers s0.. (rep of them).
+(def- eager! ((sess rt/RtSession) (x i64) (o i64) (s0 i64) (i i64) (rep i64)) -> bool (!io !net !try)
+  (if (fx>= i rep)
+    t
+    (progn (must "eager allreduce" (rt/rt-dist-allreduce-into sess 0 (fx+ s0 i) "sum" x o))
+           (eager! sess x o s0 (fx+ i 1) rep))))
+
+;; One captured two-shot all-reduce of x: (graph . out).
+(def- twoshot! ((sess rt/RtSession) (x i64) (n i64)) -> (pair i64 i64) (!io !net !try)
+  (let* ((o (must "out" (rt/rt-fill sess "bf16" n 0.0)))
+         (_b (must "graph begin" (cg/cg-begin! sess)))
+         (_c (must "capture allreduce" (rt/rt-dist-allreduce-into sess 0 900000 "sum" x o)))
+         (g (must "graph end" (cg/cg-end! sess))))
+    (must "replay" (cg/cg-run! sess g t 1))
+    (cons g o)))
+
+;; Order-dependent integer hash of v[i..n) (values scaled by 2^24: exact for these bf16 sums).
+(def- vhash ((v f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (vhash v (fx+ i 1) n (fxmod (fx+ (fx* h 1000003) (fxand (f64->int (f64* (f32-vec-ref v i) 16777216.0)) 1073741823)) 1073741789))))
+
+;; Captures `colls` all-reduces of x into o (seq base 700000) and returns the graph.
+(def- cap-graph! ((sess rt/RtSession) (x i64) (o i64) (colls i64)) -> i64 (!io !net !try)
+  (let ((_b (must "graph begin" (cg/cg-begin! sess))))
+    (cap-loop! sess x o 0 colls)
+    (must "graph end" (cg/cg-end! sess))))
+
+;; colls captured all-reduces.
+(def- cap-loop! ((sess rt/RtSession) (x i64) (o i64) (i i64) (colls i64)) -> bool (!io !net !try)
+  (if (fx>= i colls) t
+    (progn (must "capture allreduce" (rt/rt-dist-allreduce-into sess 0 (fx+ 700000 i) "sum" x o)) (cap-loop! sess x o (fx+ i 1) colls))))
+
+;; One size: checks, times and prints HR_ROW on rank 0. seq is the running eager sequence base.
+(def- size-point! ((sess rt/RtSession) (rank i64) (world i64) (bytes i64) (rep i64) (colls i64) (seq i64)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (let* ((n (fx/ bytes 2))
+         (xi (must "upload" (rt/rt-upload-bf16 sess (fill-pat (f32-vec-make n 0.0) rank 0 n nil))))
+         (oi (must "out" (rt/rt-fill sess "bf16" n 0.0)))
+         (_w (eager! sess xi oi seq 0 1))
+         (_ci (if (fx< (check-sum (must "download" (rt/rt-download-bf16 sess oi)) world 0 n nil 0.0) 0) t
+                (error (cat "integer all-reduce mismatch at " (str bytes) " B"))))
+         (_s (must "sync" (rt/rt-dist-barrier sess 0 (fx+ seq 1))))
+         (t0 (sys-time-ns))
+         (_r (eager! sess xi oi (fx+ seq 2) 0 rep))
+         (_d (must "sync" (rt/rt-raw-rpc sess "V1 9 SYNC")))
+         (ns (fx- (sys-time-ns) t0))
+         (_f1 (must "free" (rt/rt-free sess xi)))
+         (xf (must "upload frac" (rt/rt-upload-bf16 sess (fill-pat (f32-vec-make n 0.0) rank 0 n t))))
+         (_e (eager! sess xf oi (fx+ seq (fx+ rep 2)) 0 1))
+         (a (must "download" (rt/rt-download-bf16 sess oi)))
+         (dex (check-sum a world 0 n t 0.0079))
+         (ts (twoshot! sess xf n))
+         (tsv (must "download" (rt/rt-download-bf16 sess (cdr ts))))
+         (eq (if (fx< (first-diff a tsv 0 n) 0) 1 0))
+         (ha (vhash a 0 n 7)) (ht (vhash tsv 0 n 7))
+         (g (cap-graph! sess xf oi colls))
+         (_gw (must "warm replay" (cg/cg-run! sess g t 1)))
+         (t1 (sys-time-ns))
+         (_gr (must "timed replay" (cg/cg-run! sess g t 5)))
+         (gns (fx- (sys-time-ns) t1))
+         (_gf (must "graph free" (cg/cg-free! sess g)))
+         (info (must "info" (rt/rt-info sess))))
+    (if (fx> (car ts) 0) (progn (must "graph free" (cg/cg-free! sess (car ts))) (must "free" (rt/rt-free sess (cdr ts)))) nil)
+    (must "free" (rt/rt-free sess xf))
+    (must "free" (rt/rt-free sess oi))
+    (if (fx>= dex 0) (error (cat "fractional all-reduce at " (str bytes) " B: exact-sum miss at " (str dex))) nil)
+    (if (fx= rank 0)
+      (print (cat "HR_ROW " (str world) " " (str bytes) " " (us ns rep) " "
+                  (s/fmt-f64-2 (f64/ (f64* (f64 bytes) (f64 rep)) (f64 ns))) " captured_us=" (us gns (fx* 5 colls))
+                  " exact=1 eager_eq_captured=" (str eq) " h_eager=" (str ha) " h_captured=" (str ht)
+                  " hostred_colls=" (get-or info "dist_hostred_colls" "?")))
+      nil)
+    (fx+ seq (fx+ rep 4))))
+
+;; Every size in order.
+(def- sizes! ((sess rt/RtSession) (rank i64) (world i64) (ss (list i64)) (rep i64) (colls i64) (seq i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (null ss) t (sizes! sess rank world (cdr ss) rep colls (size-point! sess rank world (car ss) rep colls seq))))
+
+;; One rank.
+(def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start" (rt/rt-start-device (option args "--rt" "build/alien-ml-rt") "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess))))
+    (must "init" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "w7hr_" (str port)) 60000))
+    (must "oneshot" (d4/rt-dist-oneshot! sess 0 1048576 ""))
+    (must "twoshot" (rt/rt-raw-rpc sess "V1 7 DIST_TWOSHOT 0 16"))
+    (must "graph enable" (d4/rt-dist-graph-enable! sess 0 t))
+    (must "negotiate" (rt/rt-dist-barrier sess 0 1))
+    (sizes! sess rank world (parse-ints (s/split-char (option args "--sizes" "262144,1048576,4194304,16777216,33554432") 44)
+                                       16 268435456 nil)
+            (number (option args "--rep" "20") 1 1000) (number (option args "--colls" "16") 1 1000) 10)
+    (must "destroy 0" (rt/rt-dist-destroy sess 0))
+    (let ((info (must "info" (rt/rt-info sess))))
+      (if (not (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "live_graphs" "") "0")))
+        (error "leaked handles or graphs") nil))
+    (if (fx= (must "stop" (rt/rt-stop sess)) 0) 0 (error "daemon shutdown failed"))))
+
+;; Spawns the ranks.
+(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (rank i64) (out (list i64))) -> (list i64) !exec
+  (if (fx= rank world)
+    (reverse out)
+    (spawn! exe args world port (fx+ rank 1)
+            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port)) args)) out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; Formats ns per collective as microseconds with two decimals.
+(def- us ((ns i64) (n i64)) -> str
+  (s/fmt-f64-2 (f64/ (f64 ns) (f64* 1000.0 (f64 n)))))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (world (number (option args "--world" "8") 2 8))
+         (rank (number (option args "--rank" "-1") -1 7))
+         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+    (if (fx>= rank 0)
+      (rank-main args rank world port)
+      (progn
+        (print (cat "HR_COLUMNS world bytes eager_us_per_coll algbw_GBps checks (ALIEN_ML_DIST_HOSTRED_BYTES="
+                    (sh/getenv-or "ALIEN_ML_DIST_HOSTRED_BYTES" "unset") " NCCL_SHM_DISABLE="
+                    (sh/getenv-or "NCCL_SHM_DISABLE" "site") ")"))
+        (if (collect! (spawn! (car (sys-argv)) args world port 0 nil) nil)
+          (progn (print "W7_HR_BENCH_PASS") 0)
+          (error "a CUDA rank failed"))))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

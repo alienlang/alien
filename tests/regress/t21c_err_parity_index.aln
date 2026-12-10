@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: error precedence (2): non-fixnum slice indices raise Runtime type error before bounds checks.
+(def hide (x) x)
+(def err-msg (f) !try (at (xa-try f) 1))
+
+(def main () !try
+  (let ((v (vec 1 2 3))
+        (big (+ 9223372036854775807 1)))
+    (list
+      (err-msg (lambda () (vec-sub v (hide "0") 2)))
+      (err-msg (lambda () (vec-sub v -1 (hide "2"))))
+      (err-msg (lambda () (vec-sub v (hide 1.0) 2)))
+      (err-msg (lambda () (vec-sub v 0 (hide nil))))
+      (err-msg (lambda () (vec-sub v 0 (hide big))))
+      (err-msg (lambda () (vec-take (i64-vec-make 3 0) (hide "1"))))
+      (err-msg (lambda () (vec-drop (u8-vec-make 3 0) (hide big)))))))

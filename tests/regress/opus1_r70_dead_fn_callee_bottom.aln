@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R70: the dropped-definition type pass (xa-air-check-dropped-user-fns) also infers the functions the
+;; dropped defs reach, so a dead `(Ok "x")` keeps its constructor's body-proven bottom error slot instead of `any`
+;; (which no effect-annotated function type admits): every dead def below used to fail to compile.
+(data (Res a e) (Ok (v a)) (Er (msg e)))
+
+;; An invariant box around an effect-annotated function.
+(struct (Box a) (fun (fn (a) a !pure)))
+
+;; Dead: the Ok slot is fixed, the error slot is the box.
+(def- dead-ok ((b (Box i64))) -> (Res str (Box i64))
+  (Ok "x"))
+
+;; Dead: the error slot is fixed, the Ok slot is the box.
+(def- dead-err ((b (Box i64))) -> (Res (Box i64) str)
+  (Er "e"))
+
+;; Dead and generic over the boxed type.
+(def- (dead-gen a) ((b (Box a))) -> (Res (Box a) str)
+  (if (fx= 1 2) (Ok b) (Er "e")))
+
+;; A live call through a dead-looking helper still type checks the same way.
+(def- live-ok ((b (Box i64))) -> (Res str (Box i64))
+  (Ok "y"))
+
+;; main.
+(def main () -> i64
+  (match (live-ok (make-box (lambda ((x i64)) -> i64 x)))
+    ((Ok s) (fx+ 41 (len s)))
+    ((Er _) 0)))

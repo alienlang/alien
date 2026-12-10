@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; AArch64 peephole: a forward-pass compare reuse leaves a label's flags live; a later shifted-compare fusion must
+;; not swap the operands of the compare that label reuses (wrong branch, and an unchecked read past the end once
+;; guard-derived BCE trusted the branch).
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+
+;; Guard pair over the same lengths inside a loop: the loop-invariant length is hoisted and both guards compare it.
+(def- loop-pair ((v0 i32-vec) (v1 i32-vec) (i i64) (acc any) (fuel i64)) -> any
+  (if (<= fuel 0)
+    acc
+    (loop-pair v0 v1 (+ i 1)
+      (cons (if (<= (i32-vec-len v1) (len v0)) (if (< (len v1) (len v0)) (if (< i (len v0)) (i32-vec-ref v1 i) -9) -8) -7) acc)
+      (- fuel 1))))
+
+;; The second guard proves `i < len v`, so the read drops its bounds check; it must never run for `i > len v`.
+(def- dead-read ((v i64-vec) (i i64)) -> i64
+  (if (< (len v) i) (if (> (len v) i) (if (>= i 0) (i64-vec-ref v i) -1) -2) -3))
+
+;; Same with a non-strict first guard.
+(def- dead-read-le ((v i64-vec) (i i64)) -> i64
+  (if (<= (len v) i) (if (> (len v) i) (if (>= i 0) (i64-vec-ref v i) -1) -2) -3))
+
+;; A reachable inner branch: `len v >= i` then `len v > i`.
+(def- live-read ((v i64-vec) (i i64)) -> i64
+  (if (>= (len v) i) (if (> (len v) i) (if (>= i 0) (i64-vec-ref v i) -1) -2) -3))
+
+(def main () !try
+  (let ((a (i32-vec-from-list (list 7 17 27 37 47)))
+        (b (i32-vec-from-list (list 7 17 27)))
+        (v (i64-vec-from-list (list 10 20 30))))
+    (list (rt-msg (xa-try (lambda () (loop-pair a b 4 nil 1))))
+          (rt-msg (xa-try (lambda () (loop-pair a b 0 nil 3))))
+          (rt-msg (xa-try (lambda () (loop-pair b a 0 nil 2))))
+          (dead-read v 4) (dead-read v 100) (dead-read v 2)
+          (dead-read-le v 4) (dead-read-le v 3)
+          (live-read v 2) (live-read v 3) (live-read v 4) (live-read v 0))))

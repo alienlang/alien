@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Raw f64/i64 struct guards, constructors and field reads: exact size/tag predicates, known-struct parameter reads,
+;; i64 fields beyond the fixnum range, and return guards.
+(struct Pt (x f64) (y f64))
+(struct Qt (x f64) (y f64))
+(struct P3 (x f64) (y f64) (z f64))
+(struct Iv (lo i64) (hi i64))
+(def- hide (x) (car (list x)))
+(def- norm1 ((p Pt)) -> f64 (f64+ (pt-x p) (pt-y p)))
+(def- span ((v Iv)) -> i64 (- (iv-hi v) (iv-lo v)))
+(def- shift ((p Pt) (k f64) (n i64)) -> Pt
+  (if (<= n 0) p (shift (make-pt (f64+ (pt-x p) k) (f64* (pt-y p) 2.0)) k (fx- n 1))))
+(def- pick ((b bool)) -> Pt (if b (make-pt 1.0 2.0) (hide (make-qt 3.0 4.0))))
+(def main ()
+  (let ((p (make-pt 1.5 2.5))
+        (big (make-iv -1152921504606846976 1152921504606846975)))
+    (list (pt-p p) (pt-p (make-qt 1.0 2.0)) (pt-p (make-p3 1.0 2.0 3.0)) (pt-p (vec 'x 1.0 2.0)) (pt-p big)
+          (pt-p nil) (pt-p 7) (iv-p big) (norm1 p) (span (make-iv 3 10)) (iv-hi big) (iv-lo big)
+          (pt-y (shift p 0.5 3)) (pt-x (pick t)))))

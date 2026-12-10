@@ -1,0 +1,202 @@
+#!/usr/bin/env alien-run
+;;; From the repo root: build/alien-run tests/crypto/wasm32_crypto_test.aln
+;;; The Alien runner owns compilation, size budgets and timing. JS only hosts the Wasm modules.
+(import sh :as sh)
+
+;; Check subprocess failures before treating a build or test as evidence.
+(def- checked ((label str) (want i64) (code i64) (out str) (err str)) -> bool
+  (if (= code want) t (error (cat label ": expected exit " (str want) ", got " (str code) "\n" out err))))
+
+;; Build exactly the same pure fixture for all three targets, with closed-world roots.
+(def- compile ((target str) (src str) (out str)) -> str !exec
+  (let ((res (sh/exec-cmd (list "timeout" "120" "./build/alien" "--compiler" "./build/alien-compiler"
+                               "--lib-dir" "lib" "--file" src "--target" target "--caps" "none" "--strict-types" "--shake"
+                               (if (equal target "x86-64-linux") "--bin" "--out-obj") out) nil)))
+    (checked (cat target ": " src) 0 (at res 0) (at res 1) (at res 2))
+    out))
+
+;; Check the executable format, run its actual entry point, and surface any contained Wasm trap.
+(def- host-js () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const [target, path, status] = process.argv.slice(2);\n"
+       "assert(['wasm32-web', 'wasm32-wasi'].includes(target) && path && /^[1-9][0-9]$/.test(status));\n"
+       "const mod = new WebAssembly.Module(fs.readFileSync(path));\n"
+       "let instance, code, wasi;\n"
+       "const attemptedExit = Symbol('proc_exit');\n"
+       "const wasiNames = ['fd_write', 'fd_read', 'clock_time_get', 'proc_exit'];\n"
+       "const imports = WebAssembly.Module.imports(mod);\n"
+       "const isWasi = target === 'wasm32-wasi';\n"
+       "assert(isWasi ? imports.every(i => i.module === 'wasi_snapshot_preview1' &&\n"
+       "  i.kind === 'function' && wasiNames.includes(i.name)) : imports.length === 0, 'unexpected imports');\n"
+       "function functionNames(section) {\n"
+       "  const bytes = Buffer.from(section); let p = 0;\n"
+       "  const u32 = () => {\n"
+       "    let n = 0;\n"
+       "    for (let shift = 0; ; shift += 7) {\n"
+       "      assert(p < bytes.length); const b = bytes[p++];\n"
+       "      assert(shift < 28 || b < 16); n += (b & 127) * (2 ** shift);\n"
+       "      if (b < 128) return n;\n"
+       "    }\n"
+       "  };\n"
+       "  while (p < bytes.length) {\n"
+       "    const kind = bytes[p++], size = u32(), end = p + size; assert(end <= bytes.length);\n"
+       "    if (kind !== 1) { p = end; continue; }\n"
+       "    const names = [], count = u32();\n"
+       "    for (let i = 0; i < count; i++) {\n"
+       "      u32(); const len = u32(); assert(p + len <= end);\n"
+       "      names.push(bytes.toString('utf8', p, p + len)); p += len;\n"
+       "    }\n"
+       "    assert.equal(p, end); return names;\n"
+       "  }\n"
+       "  throw Error('missing function names for shaking check');\n"
+       "}\n"
+       "if (+status === 74 || +status === 75) {\n"
+       "  const [section] = WebAssembly.Module.customSections(mod, 'name');\n"
+       "  assert(section, 'missing name section for shaking check');\n"
+       "  const names = functionNames(section);\n"
+       "  const expected = +status === 74 ? 'crypto_field25519/x25519-base-raw' : 'rt_b_sha256';\n"
+       "  assert(names.includes(expected), `missing ${expected}`);\n"
+       "  for (const prefix of ['crypto_mlkem', 'crypto_mldsa',\n"
+       "                        'crypto_hpke/', 'x509', 'acr_tls', 'rt_b_i64_vec_ntt', 'rt_b_i64_vec_pqmul'])\n"
+       "    assert(!names.some(name => name.includes(prefix)), `unexpected retained symbol: ${prefix}`);\n"
+       "}\n"
+       "let host = {};\n"
+       "if (isWasi && !process.versions.bun) {\n"
+       "  const { WASI } = await import('node:wasi');\n"
+       "  wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+       "  host = wasi.getImportObject();\n"
+       "} else if (isWasi) {\n"
+       "  // Bun has no node:wasi. These pure fixtures need only diagnostics and exit.\n"
+       "  host.wasi_snapshot_preview1 = {\n"
+       "    fd_read() { throw Error('unexpected fd_read'); },\n"
+       "    clock_time_get() { throw Error('unexpected clock_time_get'); },\n"
+       "    proc_exit(status) { code = status; throw attemptedExit; },\n"
+       "    fd_write(fd, p, count, written) {\n"
+       "      assert(fd === 1 || fd === 2);\n"
+       "      const buffer = instance.exports.memory.buffer, dv = new DataView(buffer);\n"
+       "      let total = 0;\n"
+       "      for (let i = 0; i < count; i++, p += 8) {\n"
+       "        const bytes = new Uint8Array(buffer, dv.getUint32(p, true), dv.getUint32(p+4, true));\n"
+       "        const n = fs.writeSync(fd, bytes); total += n;\n"
+       "        if (n < bytes.length) break;\n"
+       "      }\n"
+       "      dv.setUint32(written, total, true); return 0;\n"
+       "    }\n"
+       "  };\n"
+       "}\n"
+       "instance = new WebAssembly.Instance(mod, host);\n"
+       "const e = instance.exports;\n"
+       "if (wasi) code = wasi.start(instance);\n"
+       "else if (isWasi) { code = 0; try { e._start(); } catch (err) { if (err !== attemptedExit) throw err; } }\n"
+       "else code = e.main();\n"
+       "const mem = new Uint8Array(e.memory.buffer), p = e.alien_last_error();\n"
+       "if (p) throw Error(new TextDecoder().decode(mem.subarray(p, mem.indexOf(0, p))));\n"
+       "assert.equal(code, +status, 'fixture did not return its success sentinel');\n"))
+
+;; SHA-256 chain pinned using node:crypto: start with 32 zero bytes, then hash 16 KiB of 'a' plus the
+;; last digest 4096 times. Total input is 4096 * (16384 + 32) = 64.125 MiB.
+(def- benchmark-src () -> str
+  (cat "(export xa-cli-main)\n"
+       "(import crypto :as c)\n"
+       "(def- grow ((s str) (n i64)) -> str (if (= n 0) s (grow (cat s s) (- n 1))))\n"
+       "(def- sweep ((block str) (digest str) (n i64)) -> str\n"
+       "  (if (= n 0) digest (sweep block (sha256 (cat block digest)) (- n 1))))\n"
+       "(def xa-cli-main () -> i64\n"
+       "  (if (equal (c/hex-encode (sweep (grow \"a\" 14) (grow (bytes-byte 0) 5) 4096))\n"
+       "             \"3e1d83009ea6ea88b4a47a61c8dd7190826fca089a11e436554a7177ed13d733\") 73 1))\n"))
+
+;; Check the byte budget even before an engine inspects the name section and runs the probe.
+(def- minimal ((dir str) (target str) (name str) (src str) (limit i64)) -> str (!io !fs !fs-ro !exec)
+  (let ((input (sh/path-join dir (cat name ".aln")))
+        (out (sh/path-join dir (cat name "-" target ".wasm"))))
+    (write-file input src)
+    (compile target input out)
+    (let (((size (? i64)) (sh/file-size out)))
+      (cond
+        ((null size) (error (cat "cannot stat Wasm output: " out)))
+        ((> size limit) (error (cat target " " name ": " (str size) " B exceeds " (str limit) " B")))
+        (t (print (cat "[PASS] " target " " name ": " (str size) " B (budget " (str limit) " B)")))))
+    out))
+
+;; Distinct nonzero sentinels make an empty entry point or a swapped binary fail closed.
+(def- run-case ((label str) (prefix (list str)) (bin str) (want i64)) -> i64 (!io !exec)
+  (let* ((native (null prefix))
+         (args (if native (list bin) (append prefix (list bin (str want)))))
+         (res (sh/exec-timed (append (list "timeout" "120") args) nil)))
+    (checked label (if native want 0) (at res 0) (at res 1) (at res 2))
+    (at res 3)))
+
+;; Validate the transcript and report process-inclusive SHA-256 throughput separately.
+(def- run ((label str) (prefix (list str)) (driver str) (bench str)) -> i64 (!io !exec)
+  (run-case label prefix driver 72)
+  (print (cat "[PASS] " label ": matched 13 SHA-256 digests and 20 transcript pins"))
+  (let* ((elapsed (run-case (cat label ": SHA-256 throughput") prefix bench 73))
+         (ms (if (< elapsed 1) 1 elapsed)))
+    (print (cat "[TIME] " label ": 64.125 MiB in " (str ms) " ms (" (str (/ 64125 ms)) " MiB/s, including startup)")))
+  0)
+
+;; Run the minimal binaries as well as the full and benchmark fixtures on each discovered engine.
+(def- run-wasm ((exe (? str)) (name str) (target str) (js str) (full str) (perf str) (field str) (hash str)) -> i64 (!io !exec)
+  (if (null exe)
+    (progn (print (cat "[SKIP] " target " crypto parity: " name " not found")) 0)
+    (let ((prefix (list exe js target)) (label (cat target "/" name)))
+      (run-case (cat label " field25519 smoke") prefix field 74)
+      (run-case (cat label " crypto smoke") prefix hash 75)
+      (run label prefix full perf))))
+
+;; Compile the driver, benchmark and minimal probes once per Wasm target, not once per engine.
+(def- target-suite ((dir str) (target str) (driver str) (bench str) (js str) (node (? str)) (bun (? str))) -> i64
+  (!io !fs !fs-ro !exec)
+  (let* ((full (compile target driver (sh/path-join dir (cat target ".wasm"))))
+         (perf (compile target bench (sh/path-join dir (cat target "-bench.wasm"))))
+         (field (minimal dir target "field25519"
+                  (cat "(import crypto_field25519 :as f)\n(export xa-cli-main)\n"
+                       "(def xa-cli-main () -> i64 (let ((p (f/x25519-base-raw \"0123456789abcdef0123456789abcdef\")))"
+                       " (if (and (= (len p) 32) (= (bytes-u32-at p 0) 3229307270)) 74 1)))\n") 153600))
+         (hash (minimal dir target "crypto_sha256"
+                 (cat "(import crypto :as c)\n(export xa-cli-main)\n"
+                      "(def xa-cli-main () -> i64 (if (equal (c/sha256-hex \"abc\")"
+                      " \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") 75 1))\n") 114688)))
+    (run-wasm node "node" target js full perf field hash)
+    (run-wasm bun "bun" target js full perf field hash)))
+
+;; Share the same deterministic fixture and benchmark between native and both Wasm targets.
+(def- suite ((dir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((driver "tests/crypto/wasm32_crypto_driver.aln")
+         (bench (sh/path-join dir "bench.aln"))
+         (js (sh/path-join dir "host.mjs"))
+         (arch (sh/exec-cmd (list "uname" "-m") nil))
+         (native (equal (at arch 1) "x86_64\n"))
+         (compiler (sh/exec-cmd (list "sha256sum" "build/alien-compiler") nil)))
+    (checked "uname" 0 (at arch 0) (at arch 1) (at arch 2))
+    (checked "sha256sum" 0 (at compiler 0) (at compiler 1) (at compiler 2))
+    (print (cat "[INFO] compiler SHA-256: " (sub (at compiler 1) 0 64)))
+    (write-file bench (benchmark-src))
+    (write-file js (host-js))
+    (if native
+      (run "x86-64-linux" nil (compile "x86-64-linux" driver (sh/path-join dir "driver"))
+           (compile "x86-64-linux" bench (sh/path-join dir "bench")))
+      (print "[SKIP] native x86-64 crypto parity: x86-64 host not found"))
+    (target-suite dir "wasm32-web" driver bench js node bun)
+    (target-suite dir "wasm32-wasi" driver bench js node bun)
+    (if (and native node bun) (print "WASM32_CRYPTO_OK") (print "[INFO] partial Wasm crypto parity run"))
+    0))
+
+;; Preflight the external commands before compiling or timing anything.
+(def- missing ((names (list str))) -> bool (!io !fs-ro !exec)
+  (if (null names) nil
+    (let ((rest-missing (missing (cdr names))))
+      (if (sh/sys-which (car names)) rest-missing
+        (progn (print (cat "[SKIP] wasm32 crypto parity: " (car names) " not found")) t)))))
+
+;; Build and check in private scratch, cleaning up even if a subprocess fails.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-compiler")))
+     (error "Run from the repository root after make (build/alien or build/alien-compiler not found)"))
+    ((missing (list "timeout" "uname" "sha256sum" "mktemp" "chmod" "rm")) 1)
+    (t (let ((node (sh/which "node")) (bun (sh/which "bun")))
+         (if (and (null node) (null bun))
+           (progn (print "[SKIP] wasm32 crypto parity: node and bun not found") 0)
+           (sh/with-temp-dir "alien-wasm-crypto" (lambda ((dir str)) (suite dir node bun))))))))

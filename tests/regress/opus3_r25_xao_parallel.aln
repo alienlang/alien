@@ -1,0 +1,87 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Parallel XAO preflight/hash: serial, default and 8-worker links of a 21-module manifest are byte-identical,
+;; a warm plan hit reproduces them, and a broken, missing or unreadable module fails cleanly with no new output.
+
+;; Run a fixture command, requiring its status and a diagnostic or value token.
+(def- xp-expect ((cmd (list str)) (want i64) (token str)) -> str !exec
+  (let* ((r (sys-exec cmd ""))
+         (text (cat (cadr r) (nth 2 r))))
+    (if (and (fx= (car r) want) (fx>= (string-find text token 0) 0))
+      (cadr r)
+      (error (cat "xao parallel: expected " token " rc=" (str want) ": " text)))))
+
+;; Link the manifest under a 120 s watchdog so a lost worker reply fails instead of hanging the corpus.
+(def- xp-link ((dir str) (cache str) (out str) (workers str) (want i64) (token str)) -> str !exec
+  (xp-expect (list "/usr/bin/timeout" "120" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" dir "/key")
+                   "./build/alien-link" "--compiler" "./build/alien-compiler" "--manifest" (cat dir "/manifest")
+                   "--out-elf" out "--cache-dir" cache "--workers" workers "--json")
+             want token))
+
+;; Write module i defining (f<i>) = i and return the manifest line.
+(def- xp-module ((dir str) (i i64)) -> str !fs
+  (let ((p (cat dir "/m" (str i) ".aln")))
+    (write-file p (cat "(def f" (str i) " () -> i64 " (str i) ")\n"))
+    (cat p "\n")))
+
+;; Modules 1..n plus a main summing every (f<i>).
+(def- xp-fixture ((dir str) (i i64) (n i64) (lines (list str)) (sum str)) -> any !fs
+  (if (> i n)
+    (let ((mp (cat dir "/main.aln")))
+      (write-file mp (cat "(def main () -> i64 " sum ")\n"))
+      (write-file (cat dir "/manifest") (bytes-concat (reverse (cons (cat mp "\n") lines)))))
+    (xp-fixture dir (+ i 1) n (cons (xp-module dir i) lines)
+      (if (= i 1) "(f1)" (cat "(fx+ " sum " (f" (str i) "))")))))
+
+;; Make a private cache directory.
+(def- xp-cache ((dir str) (name str)) -> str !exec
+  (let ((c (cat dir "/" name)))
+    (xp-expect (list "/bin/mkdir" "-m" "700" "--" c) 0 "")
+    c))
+
+;; Cold serial, default and 8-worker links must agree byte for byte and compute 1+..+20 = 210.
+(def- xp-determinism ((dir str)) -> str (!fs !exec)
+  (xp-link dir (xp-cache dir "c1") (cat dir "/o1") "1" 0 "\"user_misses\": 21")
+  (xp-link dir (xp-cache dir "c0") (cat dir "/o0") "0" 0 "\"user_misses\": 21")
+  (xp-link dir (xp-cache dir "c8") (cat dir "/o8") "8" 0 "\"user_misses\": 21")
+  (xp-link dir (cat dir "/c8") (cat dir "/o8w") "8" 0 "\"user_misses\": 0")
+  (let ((ref (read-file (cat dir "/o1"))))
+    (if (and (equal ref (read-file (cat dir "/o0")))
+             (equal ref (read-file (cat dir "/o8")))
+             (equal ref (read-file (cat dir "/o8w"))))
+      (xp-expect (list (cat dir "/o8w") "--call" "main") 0 "210\n")
+      (error "xao parallel: worker counts produced different binaries"))))
+
+;; A failing module, a vanished module and an unreadable module each fail without publishing an output.
+(def- xp-failures ((dir str)) -> any (!fs !exec)
+  (let ((m7 (cat dir "/m7.aln"))
+        (m9 (cat dir "/m9.aln"))
+        (m11 (cat dir "/m11.aln"))
+        (c8 (cat dir "/c8")))
+    (write-file m7 "(def f7 () -> i64 (no-such-function 7))\n")
+    (xp-link dir c8 (cat dir "/e1") "8" 1 "")
+    (xp-module dir 7)
+    (xp-expect (list "/bin/mv" "--" m9 (cat dir "/m9.gone")) 0 "")
+    (xp-link dir c8 (cat dir "/e2") "8" 1 "Manifest entry not found")
+    (xp-expect (list "/bin/mv" "--" (cat dir "/m9.gone") m9) 0 "")
+    (xp-expect (list "/bin/chmod" "000" "--" m11) 0 "")
+    ;; root reads mode-000 files, so only an unprivileged run can expect the read failure
+    (if (equal (xp-expect (list "/usr/bin/id" "-u") 0 "") "0\n")
+      t
+      (xp-link dir c8 (cat dir "/e3") "8" 1 "Cannot read source file"))
+    (xp-expect (list "/bin/chmod" "644" "--" m11) 0 "")
+    (if (or (sys-lstat (cat dir "/e1")) (sys-lstat (cat dir "/e2")) (sys-lstat (cat dir "/e3")))
+      (error "xao parallel: a failed link published an output")
+      (xp-link dir c8 (cat dir "/o8r") "8" 0 "\"user_misses\": 0"))))
+
+;; Scope every cache and output to a private scratch directory removed on success and failure.
+(def main () -> i64 (!fs !exec !try)
+  (let* ((tmp (xp-expect (list "/usr/bin/mktemp" "-d" "/tmp/opus3-r25-xp.XXXXXXXX") 0 ""))
+         (dir (sub tmp 0 (fx- (len tmp) 1)))
+         (r (xa-try (lambda ()
+                      (bytes-write-file "0123456789abcdefghijklmnopqrstuvwxyz" (cat dir "/key") 384)
+                      (xp-fixture dir 1 20 nil "")
+                      (xp-determinism dir)
+                      (xp-failures dir)))))
+    (sys-exec (list "/bin/chmod" "-R" "u+rwX" "--" dir) "")
+    (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+    (if (eq (at r 0) 'ok) 42 (error (at r 1)))))

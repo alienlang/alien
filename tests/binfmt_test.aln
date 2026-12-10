@@ -1,0 +1,859 @@
+;;; tests/binfmt_test.aln -- Pure zero-capability strict-typed conformance suite for binfmt
+;;;
+;;; Tests binfmt_wire, elf, dwarf_line, macho, pe, and binfmt across synthetic ELF64 LE/BE,
+;;; ELF32 LE/BE, gABI extended numbering, SHN_XINDEX/SHT_SYMTAB_SHNDX, section-stripped PT_DYNAMIC/PT_NOTE,
+;;; DWARF 2/3/4/5 (32-bit and 64-bit, DW_FORM_line_strp, DW_FORM_strp, all standard/extended/special opcodes, VLIW),
+;;; Mach-O 64 LE/BE, Universal Fat 32/64, PE32/PE32+ (imports, exports, forwarders, RVA<->off), COFF .obj,
+;;; O(log N) address lookup, and unified binfmt-inspect / binfmt-symbols / binfmt-resolve-addr / binfmt-format-summary.
+;;;
+;;; Compile/run: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/binfmt_test.aln --run main
+
+(import result :as r)
+(import binfmt_wire :as w)
+(import elf :as elf)
+(import dwarf_line :as dw)
+(import macho :as macho)
+(import pe :as pe)
+(import binfmt :as bf)
+(import deflate :as dfl)
+
+;; ---------------------------------------------------------------------------
+;; Small pure binary-building helpers (LE & BE)
+;; ---------------------------------------------------------------------------
+
+;; Encode unsigned 16-bit integer little-endian.
+(def- le16 ((v i64)) -> str (sub (bytes-u32 v) 0 2))
+
+;; Encode unsigned 32-bit integer little-endian.
+(def- le32 ((v int)) -> str (bytes-u32 v))
+
+;; Encode unsigned 64-bit integer little-endian.
+(def- le64 ((v int)) -> str (bytes-u64 v))
+
+;; Encode unsigned 16-bit integer big-endian.
+(def- be16 ((v i64)) -> str (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode unsigned 32-bit integer big-endian.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode unsigned 64-bit integer big-endian from hi32 and lo32.
+(def- be64 ((hi i64) (lo i64)) -> str (cat (be32 hi) (be32 lo)))
+
+;; Repeat byte b n times.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (if (fx<= n 0) "" (rep-byte-loop (bytes-byte b) n)))
+
+;; Doubling repeat helper.
+(def- rep-byte-loop ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) s)
+    (t (let ((h (rep-byte-loop s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Pad string s with trailing NUL bytes to exact width.
+(def- pad-cstr ((s str) (width i64)) -> str
+  (if (fx>= (len s) width) (sub s 0 width) (cat s (rep-byte 0 (fx- width (len s))))))
+
+;; Encode a non-negative fixnum as ULEB128.
+(def- enc-uleb ((v i64)) -> str
+  (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor 128 (fxand v 127))) (enc-uleb (fxshr v 7)))))
+
+;; Encode a signed fixnum as SLEB128.
+(def- enc-sleb ((v i64)) -> str
+  (let* ((b (fxand v 127))
+         (v2 (fxshr v 7))
+         (done (or (and (fx= v2 0) (fx= (fxand b 64) 0))
+                   (and (fx= v2 -1) (not (fx= (fxand b 64) 0))))))
+    (if done (bytes-byte b) (cat (bytes-byte (fxor b 128)) (enc-sleb v2)))))
+
+;; True iff needle occurs inside haystack.
+(def- contains? ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Assert helper accumulating failure messages.
+(def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
+  (if ok fails (cons msg fails)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Wire primitives: endian readers, 64-bit BigInt, SWAR NUL scan, LEB128, sort
+;; ---------------------------------------------------------------------------
+
+;; Verify SWAR find-nul-bounded at every byte offset 0..15 and high-bit / 0x01 edge bytes.
+(def- test-swar-nul ((i i64) (fails (list str))) -> (list str)
+  (if (fx>= i 16)
+    fails
+    (let* ((s (cat (rep-byte 1 i) (bytes-byte 0) (rep-byte 128 (fx- 15 i))))
+           (s2 (cat (rep-byte 255 i) (bytes-byte 0) (rep-byte 127 (fx- 15 i)))))
+      (->> (chk (fx= (w/find-nul-bounded s 0 16) i) (cat "swar-nul-1@" (str i)) fails)
+        (chk (fx= (w/find-nul-bounded s2 0 16) i) (cat "swar-nul-2@" (str i)))
+        (test-swar-nul (fx+ i 1))))))
+
+;; Test binfmt_wire readers, LEB128/SLEB128, hex/UUID formatting, and stable sort.
+(def- test-wire ((fails (list str))) -> (list str)
+  (let* ((buf (cat (le16 4660) (be16 4660) (le32 305419896) (be32 305419896)
+                   (le64 18446744071578845184) (be64 4294967295 2164260864)
+                   (le64 -4) (le64 -9223372036854775808)))
+         (uuid-raw (cat (be32 1432778632) (be16 43981) (be16 17185) (be16 48879) (be32 19088743) (be16 35243)))
+         (u1-raw (enc-uleb 624485))
+         (u1 (w/read-uleb128 u1-raw 0 (len u1-raw)))
+         (u-max (w/read-uleb128 (cat (rep-byte 255 9) (bytes-byte 1)) 0 10))
+         (u-ovf (w/read-uleb128 (cat (rep-byte 255 9) (bytes-byte 2)) 0 10))
+         (s1-raw (enc-sleb -123456))
+         (s1 (w/read-sleb128 s1-raw 0 (len s1-raw)))
+         (s-min (w/read-sleb128 (cat (rep-byte 128 9) (bytes-byte 127)) 0 10))
+         (s-ovf (w/read-sleb128 (cat (rep-byte 128 9) (bytes-byte 64)) 0 10))
+         (sorted (w/sort-list (list (cons 3 "a") (cons 1 "b") (cons 3 "c") (cons 1 "d") (cons 2 "e"))
+                   (lambda ((a (pair i64 str)) (b (pair i64 str))) -> bool (fx<= (car a) (car b)))))
+         (f0 (test-swar-nul 0 fails)))
+    (->> f0
+      (chk (fx= (w/u16-at buf 0 nil) 4660) "wire u16 le")
+      (chk (fx= (w/u16-at buf 2 t) 4660) "wire u16 be")
+      (chk (fx= (w/u32-at buf 4 nil) 305419896) "wire u32 le")
+      (chk (fx= (w/u32-at buf 8 t) 305419896) "wire u32 be")
+      (chk (= (w/u64-at buf 12 nil) 18446744071578845184) "wire u64 le >2^60")
+      (chk (= (w/u64-at buf 20 t) 18446744071578845184) "wire u64 be >2^60")
+      (chk (= (w/i64-at buf 28 nil) -4) "wire i64 neg fixnum")
+      (chk (= (w/i64-at buf 36 nil) -9223372036854775808) "wire i64 INT64_MIN")
+      (chk (fx= (w/u64-fit-at buf 12 nil) -1) "wire u64-fit rejects >=2^60")
+      (chk (fx= (w/find-nul-bounded (rep-byte 65 32) 0 32) -1) "wire find-nul none")
+      (chk (match u1 ((r/Ok pr) (= (car pr) 624485)) (_ nil)) "wire uleb 624485")
+      (chk (match u-max ((r/Ok pr) (= (car pr) 18446744073709551615)) (_ nil)) "wire uleb u64 max")
+      (chk (r/err-p u-ovf) "wire uleb overflow err")
+      (chk (match s1 ((r/Ok pr) (= (car pr) -123456)) (_ nil)) "wire sleb -123456")
+      (chk (match s-min ((r/Ok pr) (= (car pr) -9223372036854775808)) (_ nil)) "wire sleb INT64_MIN")
+      (chk (r/err-p s-ovf) "wire sleb overflow err")
+      (chk (equal (w/int-to-hex 18446744071578845184 16) "ffffffff81000000") "wire int-to-hex bigint")
+      (chk (equal (w/format-uuid uuid-raw 0) "55667788-abcd-4321-beef-0123456789ab") "wire format-uuid")
+      (chk (equal sorted (list (cons 1 "b") (cons 1 "d") (cons 2 "e") (cons 3 "a") (cons 3 "c"))) "wire stable sort"))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Synthetic ELF64 LE (full: phdrs, shdrs, SHN_XINDEX, relas, dyn, note) + BE + ELF32 + PT_DYNAMIC
+;; ---------------------------------------------------------------------------
+
+;; Build a 64-byte ELF64 LE section header.
+(def- mk-shdr64 ((nm i64) (ty i64) (fl i64) (ad int) (of i64) (sz int) (lk i64) (in i64) (al i64) (es i64)) -> str
+  (cat (le32 nm) (le32 ty) (le64 fl) (le64 ad) (le64 of) (le64 sz) (le32 lk) (le32 in) (le64 al) (le64 es)))
+
+;; Build a 56-byte ELF64 LE program header.
+(def- mk-phdr64 ((ty i64) (fl i64) (of i64) (va int) (pa int) (fs i64) (ms int) (al i64)) -> str
+  (cat (le32 ty) (le32 fl) (le64 of) (le64 va) (le64 pa) (le64 fs) (le64 ms) (le64 al)))
+
+;; Build a 24-byte ELF64 LE symbol entry.
+(def- mk-sym64 ((nm i64) (info i64) (oth i64) (sh i64) (val int) (sz int)) -> str
+  (cat (le32 nm) (bytes-byte info) (bytes-byte oth) (le16 sh) (le64 val) (le64 sz)))
+
+;; Build a complete rich synthetic ELF64 LE image covering SHN_XINDEX, high kernel vaddr, rela, dynamic, interp, build-id.
+(def- build-synth-elf64 () -> str
+  (let* ((shstrtab (cat (bytes-byte 0)
+                        ".text" (bytes-byte 0)
+                        ".bss" (bytes-byte 0)
+                        ".symtab" (bytes-byte 0)
+                        ".strtab" (bytes-byte 0)
+                        ".symtab_shndx" (bytes-byte 0)
+                        ".rela.text" (bytes-byte 0)
+                        ".dynamic" (bytes-byte 0)
+                        ".dynstr" (bytes-byte 0)
+                        ".note.gnu.build-id" (bytes-byte 0)
+                        ".shstrtab" (bytes-byte 0)))
+         ;; offsets inside shstrtab: 1=.text, 7=.bss, 12=.symtab, 20=.strtab, 28=.symtab_shndx,
+         ;; 42=.rela.text, 53=.dynamic, 62=.dynstr, 70=.note.gnu.build-id, 89=.shstrtab
+         (strtab (cat (bytes-byte 0) "main" (bytes-byte 0) "kfn" (bytes-byte 0) "abs_sym" (bytes-byte 0)))
+         ;; offsets: 1=main, 6=kfn, 10=abs_sym
+         (dynstr (cat (bytes-byte 0) "libc.so.6" (bytes-byte 0) "libtest.so.1" (bytes-byte 0) "/opt/lib" (bytes-byte 0)))
+         ;; offsets: 1=libc.so.6, 11=libtest.so.1, 24=/opt/lib
+         (interp (cat "/lib64/ld-linux-x86-64.so.2" (bytes-byte 0)))
+         (text-bytes (rep-byte 144 64))
+         (syms (cat (mk-sym64 0 0 0 0 0 0)
+                    (mk-sym64 1 18 0 1 4198400 32)
+                    (mk-sym64 6 18 0 65535 18446744071578845184 64)
+                    (mk-sym64 10 17 0 65521 12345 8)))
+         (xshndx (cat (le32 0) (le32 1) (le32 1) (le32 0)))
+         (relas (cat (le64 4198416) (cat (le32 2) (le32 1)) (le64 -4)))
+         (dyns (cat (le64 1) (le64 1) (le64 14) (le64 11) (le64 29) (le64 24) (le64 0) (le64 0)))
+         (bid-bytes (cat (bytes-byte 222) (bytes-byte 173) (bytes-byte 190) (bytes-byte 239)
+                         (bytes-byte 1) (bytes-byte 35) (bytes-byte 69) (bytes-byte 103)))
+         (note (cat (le32 4) (le32 8) (le32 3) "GNU" (bytes-byte 0) bid-bytes))
+         ;; Layout: 0..64 Ehdr, 64..232 3 Phdrs (LOAD, INTERP, NOTE), then payloads:
+         (off-interp 232)
+         (off-text (fx+ off-interp (len interp)))
+         (off-sym (fx+ off-text (len text-bytes)))
+         (off-str (fx+ off-sym (len syms)))
+         (off-xsh (fx+ off-str (len strtab)))
+         (off-rela (fx+ off-xsh (len xshndx)))
+         (off-dyn (fx+ off-rela (len relas)))
+         (off-dstr (fx+ off-dyn (len dyns)))
+         (off-note (fx+ off-dstr (len dynstr)))
+         (off-shstr (fx+ off-note (len note)))
+         (off-shdrs (fx+ off-shstr (len shstrtab)))
+         (phdrs (cat (mk-phdr64 1 5 0 4194304 4194304 off-shdrs off-shdrs 4096)
+                     (mk-phdr64 3 4 off-interp (fx+ 4194304 off-interp) (fx+ 4194304 off-interp) (len interp) (len interp) 1)
+                     (mk-phdr64 4 4 off-note (fx+ 4194304 off-note) (fx+ 4194304 off-note) (len note) (len note) 4)))
+         ;; Use gABI extended numbering: e_shnum=0 -> shdr[0].sh_size=11, e_shstrndx=0xFFFF -> shdr[0].sh_link=10!
+         (shdrs (cat (mk-shdr64 0 0 0 0 0 11 10 0 0 0)
+                     (mk-shdr64 1 1 6 4198400 off-text (len text-bytes) 0 0 16 0)
+                     (mk-shdr64 7 8 3 4202496 off-text 1048576 0 0 16 0)
+                     (mk-shdr64 12 2 0 0 off-sym (len syms) 4 1 8 24)
+                     (mk-shdr64 20 3 0 0 off-str (len strtab) 0 0 1 0)
+                     (mk-shdr64 28 18 0 0 off-xsh (len xshndx) 3 0 4 4)
+                     (mk-shdr64 42 4 0 0 off-rela (len relas) 3 1 8 24)
+                     (mk-shdr64 53 6 3 0 off-dyn (len dyns) 8 0 8 16)
+                     (mk-shdr64 62 3 2 0 off-dstr (len dynstr) 0 0 1 0)
+                     (mk-shdr64 70 7 2 0 off-note (len note) 0 0 4 0)
+                     (mk-shdr64 89 3 0 0 off-shstr (len shstrtab) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 2) (le16 62) (le32 1) (le64 4198400) (le64 64) (le64 off-shdrs)
+                    (le32 0) (le16 64) (le16 56) (le16 3) (le16 64) (le16 0) (le16 65535))))
+    (bytes-concat (list ehdr phdrs interp text-bytes syms strtab xshndx relas dyns dynstr note shstrtab shdrs))))
+
+;; Build a minimal ELF64 BE (RISC-V / PPC64) + ELF32 BE header to test big-endian and ELF32 paths.
+(def- build-synth-elf64-be () -> str
+  (let* ((ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 2) (bytes-byte 1) (rep-byte 0 9)
+                    (be16 2) (be16 243) (be32 1) (be64 0 65536) (be64 0 64) (be64 0 0)
+                    (be32 0) (be16 64) (be16 56) (be16 1) (be16 64) (be16 0) (be16 0)))
+         (phdr (cat (be32 1) (be32 5) (be64 0 0) (be64 0 65536) (be64 0 65536)
+                    (be64 0 120) (be64 0 120) (be64 0 4096))))
+    (cat ehdr phdr)))
+
+;; Build a minimal ELF32 LE header for ELF32 detection verification.
+(def- build-synth-elf32 () -> str
+  (cat (bytes-byte 127) "ELF" (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+       (le16 2) (le16 3) (le32 1) (le32 134512640) (le32 0) (le32 0)
+       (le32 0) (le16 52) (le16 32) (le16 0) (le16 40) (le16 0) (le16 0)))
+
+;; Build a section-stripped ELF64 LE with PT_LOAD + PT_DYNAMIC + PT_NOTE (verifies PT_DYNAMIC fallback).
+(def- build-stripped-elf64 () -> str
+  (let* ((dynstr (cat (bytes-byte 0) "libm.so.6" (bytes-byte 0)))
+         (note (cat (le32 4) (le32 4) (le32 3) "GNU" (bytes-byte 0) (bytes-byte 18) (bytes-byte 52) (bytes-byte 86) (bytes-byte 120)))
+         ;; Ehdr(64) + 3 Phdrs(168) = 232
+         (off-dstr 232)
+         (off-dyn (fx+ off-dstr (len dynstr)))
+         (dyns (cat (le64 5) (le64 (fx+ 4194304 off-dstr))
+                    (le64 10) (le64 (len dynstr))
+                    (le64 1) (le64 1)
+                    (le64 0) (le64 0)))
+         (off-note (fx+ off-dyn (len dyns)))
+         (tot (fx+ off-note (len note)))
+         (phdrs (cat (mk-phdr64 1 5 0 4194304 4194304 tot tot 4096)
+                     (mk-phdr64 2 6 off-dyn (fx+ 4194304 off-dyn) (fx+ 4194304 off-dyn) (len dyns) (len dyns) 8)
+                     (mk-phdr64 4 4 off-note (fx+ 4194304 off-note) (fx+ 4194304 off-note) (len note) (len note) 4)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 3) (le16 183) (le32 1) (le64 4194304) (le64 64) (le64 0)
+                    (le32 0) (le16 64) (le16 56) (le16 3) (le16 64) (le16 0) (le16 0))))
+    (bytes-concat (list ehdr phdrs dynstr dyns note))))
+
+;; Test ELF64 LE/BE, ELF32, gABI extended numbering, SHN_XINDEX, relas, dynamic, build-id, and O(log N) lookup.
+(def- test-elf ((fails (list str))) -> (list str)
+  (let* ((e64 (build-synth-elf64))
+         (e64-be (build-synth-elf64-be))
+         (e32 (build-synth-elf32))
+         (estrip (build-stripped-elf64))
+         (f1 (match (elf/elf-parse e64)
+               ((r/Err e) (cons (cat "elf64 parse err: " e) fails))
+               ((r/Ok ef)
+                (let ((idx (elf/elf-build-addr-index ef)))
+                  (->> fails
+                    (chk (fx= (len (elf/elffile-shdrs ef)) 11) "elf64 ext shnum=11")
+                    (chk (fx= (elf/elfehdr-shstrndx (elf/elffile-ehdr ef)) 10) "elf64 ext shstrndx=10")
+                    (chk (match (elf/elffile-interp ef) ((r/Some s) (equal s "/lib64/ld-linux-x86-64.so.2")) (_ nil)) "elf64 interp")
+                    (chk (match (elf/elf-build-id ef) ((r/Some h) (equal h "deadbeef01234567")) (_ nil)) "elf64 build-id")
+                    (chk (equal (elf/elf-needed ef) (list "libc.so.6")) "elf64 DT_NEEDED")
+                    (chk (match (elf/elf-soname ef) ((r/Some s) (equal s "libtest.so.1")) (_ nil)) "elf64 DT_SONAME")
+                    (chk (match (elf/elf-runpath ef) ((r/Some s) (equal s "/opt/lib")) (_ nil)) "elf64 DT_RUNPATH")
+                    (chk (fx= (len (elf/elffile-symtab ef)) 4) "elf64 symtab count")
+                    (chk (and (fx= (elf/elfsym-shndx (at (elf/elffile-symtab ef) 2)) 1)
+                              (not (elf/elfsym-special-shndx (at (elf/elffile-symtab ef) 2)))) "elf64 SHN_XINDEX resolved")
+                    (chk (and (fx= (elf/elfsym-shndx (at (elf/elffile-symtab ef) 3)) 65521)
+                              (elf/elfsym-special-shndx (at (elf/elffile-symtab ef) 3))) "elf64 SHN_ABS special")
+                    (chk (and (fx= (len (elf/elffile-relas ef)) 1)
+                              (equal (elf/elfrela-sym-name (at (elf/elffile-relas ef) 0)) "main")
+                              (= (elf/elfrela-addend (at (elf/elffile-relas ef) 0)) -4)) "elf64 rela neg addend")
+                    (chk (match (elf/elf-addr-index-lookup idx 4198410)
+                           ((r/Some pr) (and (equal (elf/elfsym-name (car pr)) "main") (= (cdr pr) 10)))
+                           (_ nil)) "elf64 O(log N) lookup main+10")
+                    (chk (match (elf/elf-addr-index-lookup idx 18446744071578845200)
+                           ((r/Some pr) (and (equal (elf/elfsym-name (car pr)) "kfn") (= (cdr pr) 16)))
+                           (_ nil)) "elf64 O(log N) lookup >2^60 kernel addr")
+                    (chk (r/none-p (elf/elf-addr-index-lookup idx 4198500)) "elf64 O(log N) lookup miss"))))))
+         (f2 (match (elf/elf-parse e64-be)
+               ((r/Err e) (cons (cat "elf64-be err: " e) f1))
+               ((r/Ok ef)
+                (->> f1
+                  (chk (fx= (elf/elfehdr-data (elf/elffile-ehdr ef)) 2) "elf64-be data=2")
+                  (chk (equal (elf/elf-machine-name (elf/elfehdr-machine (elf/elffile-ehdr ef))) "RISC-V") "elf64-be arch")
+                  (chk (= (elf/elfehdr-entry (elf/elffile-ehdr ef)) 65536) "elf64-be entry")))))
+         (f3 (match (elf/elf-parse e32)
+               ((r/Err e) (cons (cat "elf32 err: " e) f2))
+               ((r/Ok ef)
+                (->> f2
+                  (chk (fx= (elf/elfehdr-class (elf/elffile-ehdr ef)) 1) "elf32 class=1")
+                  (chk (= (elf/elfehdr-entry (elf/elffile-ehdr ef)) 134512640) "elf32 entry")))))
+         (f4 (match (elf/elf-parse estrip)
+               ((r/Err e) (cons (cat "elf-stripped err: " e) f3))
+               ((r/Ok ef)
+                (->> f3
+                  (chk (equal (elf/elf-needed ef) (list "libm.so.6")) "elf-stripped PT_DYNAMIC needed")
+                  (chk (match (elf/elf-build-id ef) ((r/Some h) (equal h "12345678")) (_ nil)) "elf-stripped PT_NOTE build-id"))))))
+    f4))
+
+;; ---------------------------------------------------------------------------
+;; 3. Synthetic DWARF 4 & DWARF 5 .debug_line (with .debug_line_str, special/std/ext opcodes)
+;; ---------------------------------------------------------------------------
+
+;; Build a synthetic DWARF 4 .debug_line unit testing set_address, copy, special op, advance_pc/line, end_seq.
+(def- build-dwarf4-line () -> str
+  (let* ((std-lens (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 1) (bytes-byte 1)
+                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         (dirs (cat "/src" (bytes-byte 0) (bytes-byte 0)))
+         (files (cat "app.aln" (bytes-byte 0) (enc-uleb 1) (enc-uleb 0) (enc-uleb 0) (bytes-byte 0)))
+         ;; min_inst=1, max_ops=1, def_stmt=1, line_base=-5 (251), line_range=14, op_base=13
+         (hbody (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     std-lens dirs files))
+         ;; Program: set_address 0x401000, advance_line +9 (to 10), copy;
+         ;; special op (addr +4, line +2 -> 0x401004, line 12): adj = 4*14 + (2 - (-5)) = 63, op = 13 + 63 = 76;
+         ;; advance_pc +12 (to 0x401010), end_sequence.
+         (prog (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (le64 4198400)
+                    (bytes-byte 3) (enc-sleb 9)
+                    (bytes-byte 1)
+                    (bytes-byte 76)
+                    (bytes-byte 2) (enc-uleb 12)
+                    (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (after-len (cat (le16 4) (le32 (len hbody)) hbody prog)))
+    (cat (le32 (len after-len)) after-len)))
+
+;; Build a synthetic DWARF 5 .debug_line + .debug_line_str pair using DW_FORM_line_strp (0x1f) and DW_FORM_udata (0x0f).
+(def- build-dwarf5-line () -> (pair str str)
+  (let* ((lstr (cat "/work/proj" (bytes-byte 0) "main.c" (bytes-byte 0)))
+         ;; offsets in lstr: 0="/work/proj", 11="main.c"
+         (std-lens (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 1) (bytes-byte 1)
+                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         ;; dir fmt: 1 entry (DW_LNCT_path=1, DW_FORM_line_strp=31); 1 dir at offset 0
+         (dtbl (cat (bytes-byte 1) (enc-uleb 1) (enc-uleb 31) (enc-uleb 1) (le32 0)))
+         ;; file fmt: 2 entries (path=1/31, dir_idx=2/15); 1 file at index 0: off=11, dir=0
+         (ftbl (cat (bytes-byte 2) (enc-uleb 1) (enc-uleb 31) (enc-uleb 2) (enc-uleb 15)
+                    (enc-uleb 1) (le32 11) (enc-uleb 0)))
+         (hbody (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     std-lens dtbl ftbl))
+         ;; set_file 0, set_column 7, set_address 0x500000, advance_line +41 (line 42), copy, fixed_advance_pc 8, end_seq
+         (prog (cat (bytes-byte 4) (enc-uleb 0)
+                    (bytes-byte 5) (enc-uleb 7)
+                    (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (le64 5242880)
+                    (bytes-byte 3) (enc-sleb 41)
+                    (bytes-byte 1)
+                    (bytes-byte 9) (le16 8)
+                    (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (after-len (cat (le16 5) (bytes-byte 8) (bytes-byte 0) (le32 (len hbody)) hbody prog)))
+    (cons (cat (le32 (len after-len)) after-len) lstr)))
+
+;; Test DWARF 4 & DWARF 5 parsing and O(log N) address lookup.
+(def- test-dwarf ((fails (list str))) -> (list str)
+  (let* ((d4 (build-dwarf4-line))
+         (d5p (build-dwarf5-line))
+         (f1 (match (dw/dwarf-line-parse d4 nil 8 (w/binfmt-default-limits))
+               ((r/Err e) (cons (cat "dwarf4 parse err: " e) fails))
+               ((r/Ok tbl)
+                (->> fails
+                  (chk (fx= (dw/dwarflinetable-unit-count tbl) 1) "dwarf4 units=1")
+                  (chk (match (dw/dwarf-addr2line tbl 4198400)
+                         ((r/Some pr) (and (equal (car pr) "/src/app.aln") (fx= (cdr pr) 10)))
+                         (_ nil)) "dwarf4 addr 0x401000 -> /src/app.aln:10")
+                  (chk (match (dw/dwarf-addr2line tbl 4198403)
+                         ((r/Some pr) (and (equal (car pr) "/src/app.aln") (fx= (cdr pr) 10)))
+                         (_ nil)) "dwarf4 addr 0x401003 -> line 10")
+                  (chk (match (dw/dwarf-addr2line tbl 4198404)
+                         ((r/Some pr) (and (equal (car pr) "/src/app.aln") (fx= (cdr pr) 12)))
+                         (_ nil)) "dwarf4 addr 0x401004 -> line 12")
+                  (chk (r/none-p (dw/dwarf-addr2line tbl 4198416)) "dwarf4 end_seq exclusive")))))
+         (f2 (match (dw/dwarf-line-parse-with-strs (car d5p) (cdr d5p) "" nil 8 (w/binfmt-default-limits))
+               ((r/Err e) (cons (cat "dwarf5 parse err: " e) f1))
+               ((r/Ok tbl)
+                (->> f1
+                  (chk (match (dw/dwarf-line-lookup tbl 5242884)
+                         ((r/Some rg)
+                          (and (equal (dw/dwarflinerange-file rg) "/work/proj/main.c")
+                               (fx= (dw/dwarflinerange-line rg) 42)
+                               (fx= (dw/dwarflinerange-column rg) 7)))
+                         (_ nil)) "dwarf5 lookup 0x500004 -> /work/proj/main.c:42:7"))))))
+    f2))
+
+;; ---------------------------------------------------------------------------
+;; 4. Synthetic Mach-O 64 LE & BE + Universal Fat binary
+;; ---------------------------------------------------------------------------
+
+;; Build a synthetic Mach-O 64 LE binary with LC_SEGMENT_64+section, LC_SYMTAB, LC_MAIN, LC_LOAD_DYLIB, LC_UUID, LC_BUILD_VERSION, LC_CODE_SIGNATURE.
+(def- build-synth-macho64 ((cpu i64)) -> str
+  (let* ((dylib-name (cat "/usr/lib/libSystem.B.dylib" (bytes-byte 0)))
+         ;; pad dylib cmd to 8-byte boundary: 24 + 27 = 51 -> 56
+         (dylib-cmd (cat (le32 12) (le32 56) (le32 24) (le32 2) (le32 65536) (le32 65536) (pad-cstr dylib-name 32)))
+         (uuid-raw (cat (be32 19088743) (be16 35243) (be16 52719) (be16 4660) (be32 1450744508) (be16 57071)))
+         (uuid-cmd (cat (le32 27) (le32 24) uuid-raw))
+         (bver-cmd (cat (le32 50) (le32 24) (le32 1) (le32 917504) (le32 917504) (le32 0)))
+         (main-cmd (cat (le32 2147483688) (le32 24) (le64 4096) (le64 0)))
+         ;; Layout sizes: header=32, seg(72+80=152), symtab(24), main(24), dylib(56), uuid(24), bver(24), csig(16) -> sizeofcmds = 320
+         (data-start 352)
+         (text-bytes (rep-byte 144 32))
+         (sym-off (fx+ data-start (len text-bytes)))
+         ;; 2 nlist_64 entries (32 bytes): _main @ 0x100004000, _helper @ 0x100004010
+         (nlists (cat (le32 1) (bytes-byte 15) (bytes-byte 1) (le16 0) (le64 4294983680)
+                      (le32 7) (bytes-byte 14) (bytes-byte 1) (le16 0) (le64 4294983696)))
+         (str-off (fx+ sym-off (len nlists)))
+         (strtab (cat (bytes-byte 0) "_main" (bytes-byte 0) "_helper" (bytes-byte 0)))
+         (csig-off (fx+ str-off (len strtab)))
+         (csig-bytes (rep-byte 250 16))
+         (sect-hdr (cat (pad-cstr "__text" 16) (pad-cstr "__TEXT" 16) (le64 4294983680) (le64 (len text-bytes))
+                        (le32 data-start) (le32 4) (le32 0) (le32 0) (le32 2147484672) (le32 0) (le32 0) (le32 0)))
+         (seg-cmd (cat (le32 25) (le32 152) (pad-cstr "__TEXT" 16) (le64 4294967296) (le64 16384)
+                       (le64 0) (le64 (fx+ data-start (len text-bytes))) (le32 7) (le32 5) (le32 1) (le32 0) sect-hdr))
+         (sym-cmd (cat (le32 2) (le32 24) (le32 sym-off) (le32 2) (le32 str-off) (le32 (len strtab))))
+         (csig-cmd (cat (le32 29) (le32 16) (le32 csig-off) (le32 (len csig-bytes))))
+         (cmds (bytes-concat (list seg-cmd sym-cmd main-cmd dylib-cmd uuid-cmd bver-cmd csig-cmd)))
+         (hdr (cat (le32 4277009103) (le32 cpu) (le32 0) (le32 2) (le32 7) (le32 (len cmds)) (le32 0) (le32 0))))
+    (bytes-concat (list hdr cmds text-bytes nlists strtab csig-bytes))))
+
+;; Build a minimal big-endian Mach-O 64 binary (0xFEEDFACF).
+(def- build-synth-macho64-be () -> str
+  (cat (be32 4277009103) (be32 16777234) (be32 0) (be32 2) (be32 1) (be32 24) (be32 0) (be32 0)
+       (be32 27) (be32 24) (rep-byte 170 16)))
+
+;; Wrap two Mach-O slices in a 32-bit Universal Fat (0xCAFEBABE) binary.
+(def- build-synth-fat ((s1 str) (s2 str)) -> str
+  (let* ((off1 48)
+         (off2 (fx+ off1 (len s1))))
+    (bytes-concat (list (be32 3405691582) (be32 2)
+                        (be32 16777223) (be32 3) (be32 off1) (be32 (len s1)) (be32 12)
+                        (be32 16777228) (be32 0) (be32 off2) (be32 (len s2)) (be32 14)
+                        s1 s2))))
+
+;; Test Mach-O 64 LE/BE and Universal Fat parsing + address lookup.
+(def- test-macho ((fails (list str))) -> (list str)
+  (let* ((m-x64 (build-synth-macho64 16777223))
+         (m-arm (build-synth-macho64 16777228))
+         (m-be (build-synth-macho64-be))
+         (fat (build-synth-fat m-x64 m-arm))
+         (f1 (match (macho/macho-parse m-arm)
+               ((r/Err e) (cons (cat "macho64 err: " e) fails))
+               ((r/Ok mf)
+                (->> fails
+                  (chk (equal (macho/macho-cputype-name (macho/machoheader-cputype (macho/machofile-header mf))) "arm64") "macho arm64")
+                  (chk (fx= (len (macho/machofile-segments mf)) 1) "macho 1 seg")
+                  (chk (r/some-p (macho/macho-section-by-name mf "__TEXT" "__text")) "macho __text")
+                  (chk (fx= (len (macho/machofile-syms mf)) 2) "macho 2 syms")
+                  (chk (match (macho/machofile-main mf) ((r/Some m) (= (macho/machomain-entryoff m) 4096)) (_ nil)) "macho LC_MAIN")
+                  (chk (and (fx= (len (macho/machofile-dylibs mf)) 1)
+                            (equal (macho/machodylib-name (at (macho/machofile-dylibs mf) 0)) "/usr/lib/libSystem.B.dylib")) "macho dylib")
+                  (chk (match (macho/machofile-uuid mf)
+                         ((r/Some u) (equal u "01234567-89ab-cdef-1234-56789abcdeef")) (_ nil)) "macho UUID")
+                  (chk (match (macho/machofile-build-version mf)
+                         ((r/Some bv) (and (equal (macho/macho-platform-name (macho/machobuildversion-platform bv)) "macOS")
+                                           (equal (macho/macho-version-str (macho/machobuildversion-minos bv)) "14.0.0")))
+                         (_ nil)) "macho LC_BUILD_VERSION")
+                  (chk (match (macho/machofile-code-sig mf) ((r/Some cs) (fx= (macho/machocodesig-datasize cs) 16)) (_ nil)) "macho codesig")
+                  (chk (match (macho/macho-lookup-addr mf 4294983700)
+                         ((r/Some pr) (and (equal (macho/machosym-name (car pr)) "_helper") (= (cdr pr) 4)))
+                         (_ nil)) "macho O(log N) lookup")))))
+         (f2 (match (macho/macho-parse m-be)
+               ((r/Err e) (cons (cat "macho-be err: " e) f1))
+               ((r/Ok mf)
+                (->> f1
+                  (chk (macho/machoheader-be (macho/machofile-header mf)) "macho-be flag")
+                  (chk (match (macho/machofile-uuid mf)
+                         ((r/Some u) (equal u "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")) (_ nil)) "macho-be uuid")))))
+         (f3 (match (macho/macho-parse-fat fat)
+               ((r/Err e) (cons (cat "macho-fat err: " e) f2))
+               ((r/Ok archs)
+                (->> f2
+                  (chk (fx= (len archs) 2) "fat 2 slices")
+                  (chk (equal (macho/macho-cputype-name (macho/machofatarch-cputype (at archs 0))) "x86-64") "fat slice 0 x86-64")
+                  (chk (equal (macho/macho-cputype-name (macho/machofatarch-cputype (at archs 1))) "arm64") "fat slice 1 arm64")
+                  (chk (r/ok-p (macho/macho-parse-fat-slice fat (at archs 1) (w/binfmt-default-limits))) "fat slice 1 parse"))))))
+    f3))
+
+;; ---------------------------------------------------------------------------
+;; 5. Synthetic PE32+ (with Imports, Exports, Forwarder, COFF syms) & COFF .obj
+;; ---------------------------------------------------------------------------
+
+;; Build a synthetic PE32+ AMD64 image with .text, .rdata (Import + Export tables + forwarder), and COFF symbols.
+(def- build-synth-pe64 () -> str
+  (let* ((dos (cat "MZ" (rep-byte 0 58) (le32 64)))
+         ;; PE sig(4) + COFF(20) + Opt64(112 + 16*8 = 240) + 2 Secs(80) = 344 -> headers end at 408, pad to 512
+         ;; .text: RVA=0x1000 (4096), RawPtr=512, RawSize=512
+         ;; .rdata: RVA=0x2000 (8192), RawPtr=1024, RawSize=512
+         ;; Inside .rdata (base RVA 0x2000):
+         ;;   +0..40:   ExportDir (dll_name @ +40, funcs @ +64 (2 funcs), names @ +72 (1 name), ords @ +76 (1 ord))
+         ;;   +40..64:  "demo.dll\0", "exported_fn\0" @ +49, ... wait let's compute exact offsets cleanly!
+         ;;   +0..40:   ExportDir (40B)
+         ;;   +40..56:  "demo.dll\0" (9B) + pad(7B) -> +40
+         ;;   +56..72:  "exported_fn\0" (12B) + pad(4B) -> +56
+         ;;   +72..96:  "KERNEL32.Sleep\0" (15B) + pad(9B) -> +72 (forwarder!)
+         ;;   +96..108: AddressOfFunctions (3 * 4B = 12B): [0x1010, 0x2048 (forwarder!), 0x1020 (ord-only)]
+         ;;   +108..116: AddressOfNames (2 * 4B = 8B): [0x2038, 0x2038+...] -> let's export 2 named + 1 ord-only!
+         ;;   Let's lay out .rdata cleanly:
+         ;;   +0..40:   ExportDir (rva=0x2000, size=144 -> ends at 0x2090)
+         ;;   +40..56:  "demo.dll\0" (rva=0x2028)
+         ;;   +56..72:  "my_add\0" (rva=0x2038)
+         ;;   +72..88:  "my_fwd\0" (rva=0x2048)
+         ;;   +88..112: "KERNEL32.Sleep\0" (rva=0x2058, inside [0x2000, 0x2090)!)
+         ;;   +112..124: AddressOfFunctions (3*4=12): [0x1010, 0x2058, 0x1020] (rva=0x2070)
+         ;;   +124..132: AddressOfNames (2*4=8): [0x2038, 0x2048] (rva=0x207C)
+         ;;   +132..136: AddressOfNameOrdinals (2*2=4): [0, 1] (rva=0x2084)
+         ;;   +136..144: pad (8B)
+         ;;   Import table at +144 (rva=0x2090):
+         ;;   +144..184: 2 IMAGE_IMPORT_DESCRIPTOR (1 valid + 1 null, 40B): oft=0x20B8, name=0x20D0, ft=0x20B8
+         ;;   +184..208: 3 PE32+ thunks (24B @ rva=0x20B8): [0x20E0 (by name), 0x800000000000002A (ord 42), 0]
+         ;;   +208..224: "KERNEL32.dll\0" (16B @ rva=0x20D0)
+         ;;   +224..248: Hint/Name: hint=7, "ExitProcess\0" (24B @ rva=0x20E0)
+         (exp-dir (cat (le32 0) (le32 0) (le16 0) (le16 0) (le32 8232) (le32 1) (le32 3) (le32 2)
+                       (le32 8304) (le32 8316) (le32 8324)))
+         (exp-part (bytes-concat (list exp-dir (pad-cstr "demo.dll" 16) (pad-cstr "my_add" 16)
+                                       (pad-cstr "my_fwd" 16) (pad-cstr "KERNEL32.Sleep" 24)
+                                       (le32 4112) (le32 8280) (le32 4128)
+                                       (le32 8248) (le32 8264) (le16 0) (le16 1) (rep-byte 0 8))))
+         (imp-desc (cat (le32 8376) (le32 0) (le32 0) (le32 8400) (le32 8376) (rep-byte 0 20)))
+         (thunks (cat (le64 8416) (cat (le32 42) (le32 2147483648)) (le64 0)))
+         (imp-part (bytes-concat (list imp-desc thunks (pad-cstr "KERNEL32.dll" 16)
+                                       (le16 7) (pad-cstr "ExitProcess" 22))))
+         (rdata-raw (pad-cstr (cat exp-part imp-part) 512))
+         (text-raw (rep-byte 195 512))
+         ;; COFF symbol table at offset 1536: 3 records (1 primary + 1 aux + 1 long-name primary) + string table
+         (coff-sym-off 1536)
+         (coff-syms (cat (pad-cstr "entry_fn" 8) (le32 16) (le16 1) (le16 32) (bytes-byte 2) (bytes-byte 1)
+                         (rep-byte 0 18)
+                         (le32 0) (le32 4) (le32 32) (le16 1) (le16 32) (bytes-byte 3) (bytes-byte 0)))
+         (coff-str-body (cat "very_long_coff_symbol_name" (bytes-byte 0)))
+         (coff-strtab (cat (le32 (fx+ 4 (len coff-str-body))) coff-str-body))
+         (coff-hdr (cat (le16 34404) (le16 2) (le32 0) (le32 coff-sym-off) (le32 3) (le16 240) (le16 34)))
+         (ddirs (cat (le32 8192) (le32 144) (le32 8336) (le32 40) (rep-byte 0 112)))
+         (opt-hdr (bytes-concat (list (le16 523) (bytes-byte 14) (bytes-byte 0)
+                                      (le32 512) (le32 512) (le32 0) (le32 4096) (le32 4096)
+                                      (le64 5368709120) ;; 0x140000000
+                                      (le32 4096) (le32 512) (rep-byte 0 16)
+                                      (le32 12288) (le32 512) (le32 0) (le16 3) (le16 0)
+                                      (rep-byte 0 36) (le32 16) ddirs)))
+         (sec1 (cat (pad-cstr ".text" 8) (le32 512) (le32 4096) (le32 512) (le32 512) (le32 0) (le32 0) (le16 0) (le16 0) (le32 1610612768)))
+         (sec2 (cat (pad-cstr ".rdata" 8) (le32 512) (le32 8192) (le32 512) (le32 1024) (le32 0) (le32 0) (le16 0) (le16 0) (le32 1073741888)))
+         (hdrs (pad-cstr (bytes-concat (list dos "PE" (bytes-byte 0) (bytes-byte 0) coff-hdr opt-hdr sec1 sec2)) 512)))
+    (bytes-concat (list hdrs text-raw rdata-raw coff-syms coff-strtab))))
+
+;; Build a minimal standalone COFF AMD64 .obj with a long section name ("/4") and 1 COFF symbol.
+(def- build-synth-coff-obj () -> str
+  (let* ((coff-hdr (cat (le16 34404) (le16 1) (le32 0) (le32 76) (le32 1) (le16 0) (le16 0)))
+         (sec1 (cat (pad-cstr "/4" 8) (le32 0) (le32 0) (le32 16) (le32 60) (le32 0) (le32 0) (le16 0) (le16 0) (le32 1610612768)))
+         (raw (rep-byte 144 16))
+         (sym (cat (pad-cstr "obj_fn" 8) (le32 0) (le16 1) (le16 32) (bytes-byte 2) (bytes-byte 0)))
+         (sbody (cat ".long_section_name" (bytes-byte 0)))
+         (strtab (cat (le32 (fx+ 4 (len sbody))) sbody)))
+    (bytes-concat (list coff-hdr sec1 raw sym strtab))))
+
+;; Test PE32+ and COFF .obj parsing, RVA<->offset translation, imports, exports, forwarders, COFF symbols, and lookup.
+(def- test-pe ((fails (list str))) -> (list str)
+  (let* ((p64 (build-synth-pe64))
+         (cobj (build-synth-coff-obj))
+         (f1 (match (pe/pe-parse p64)
+               ((r/Err e) (cons (cat "pe64 parse err: " e) fails))
+               ((r/Ok pf)
+                (let ((secs (pe/pefile-sections pf)))
+                  (->> fails
+                    (chk (not (pe/pefile-is-coff-obj pf)) "pe64 not coff")
+                    (chk (match (pe/pefile-opt pf)
+                           ((r/Some o) (and (pe/peoptheader-is-pe32-plus o)
+                                            (= (pe/peoptheader-image-base o) 5368709120)
+                                            (fx= (pe/peoptheader-entry-rva o) 4096)
+                                            (equal (pe/pe-subsystem-name (pe/peoptheader-subsystem o)) "WINDOWS_CUI")))
+                           (_ nil)) "pe64 opt header")
+                    (chk (fx= (pe/pe-rva-to-offset secs 4112) 528) "pe64 rva->off")
+                    (chk (fx= (pe/pe-offset-to-rva secs 528) 4112) "pe64 off->rva")
+                    (chk (and (fx= (len (pe/pefile-imports pf)) 1)
+                              (equal (pe/peimportdll-name (at (pe/pefile-imports pf) 0)) "KERNEL32.dll")
+                              (fx= (len (pe/peimportdll-functions (at (pe/pefile-imports pf) 0))) 2)
+                              (equal (pe/peimportfn-name (at (pe/peimportdll-functions (at (pe/pefile-imports pf) 0)) 0)) "ExitProcess")
+                              (pe/peimportfn-is-ordinal (at (pe/peimportdll-functions (at (pe/pefile-imports pf) 0)) 1))
+                              (fx= (pe/peimportfn-ordinal (at (pe/peimportdll-functions (at (pe/pefile-imports pf) 0)) 1)) 42))
+                         "pe64 imports name+ordinal")
+                    (chk (match (pe/pefile-exports pf)
+                           ((r/Some ed)
+                            (and (equal (pe/peexportdir-dll-name ed) "demo.dll")
+                                 (fx= (len (pe/peexportdir-exports ed)) 3)
+                                 (equal (pe/peexportfn-name (at (pe/peexportdir-exports ed) 0)) "my_add")
+                                 (equal (pe/peexportfn-forwarder (at (pe/peexportdir-exports ed) 1)) "KERNEL32.Sleep")
+                                 (equal (pe/peexportfn-name (at (pe/peexportdir-exports ed) 2)) "")
+                                 (fx= (pe/peexportfn-ordinal (at (pe/peexportdir-exports ed) 2)) 3)))
+                           (_ nil)) "pe64 exports+forwarder+ordinal")
+                    (chk (and (fx= (len (pe/pefile-coff-syms pf)) 2)
+                              (equal (pe/pecoffsym-name (at (pe/pefile-coff-syms pf) 0)) "entry_fn")
+                              (equal (pe/pecoffsym-name (at (pe/pefile-coff-syms pf) 1)) "very_long_coff_symbol_name"))
+                         "pe64 COFF syms aux-skip+long-name")
+                    (chk (match (pe/pe-lookup-addr pf 5368713234)
+                           ((r/Some pr) (and (equal (pe/peaddrentry-name (car pr)) "my_add") (= (cdr pr) 2)))
+                           (_ nil)) "pe64 O(log N) lookup"))))))
+         (f2 (match (pe/pe-parse cobj)
+               ((r/Err e) (cons (cat "coff obj parse err: " e) f1))
+               ((r/Ok pf)
+                (->> f1
+                  (chk (pe/pefile-is-coff-obj pf) "coff obj flag")
+                  (chk (equal (pe/pesection-name (at (pe/pefile-sections pf) 0)) ".long_section_name") "coff /4 long section name")
+                  (chk (and (fx= (len (pe/pefile-coff-syms pf)) 1)
+                            (equal (pe/pecoffsym-name (at (pe/pefile-coff-syms pf) 0)) "obj_fn")) "coff obj sym"))))))
+    f2))
+
+;; ---------------------------------------------------------------------------
+;; 6. Unified binfmt facade across all 5 formats
+;; ---------------------------------------------------------------------------
+
+;; Build a synthetic ELF64 LE embedding .debug_line to test combined symbol + DWARF resolution via binfmt-resolve-addr.
+(def- build-elf-with-dwarf () -> str
+  (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
+                        ".strtab" (bytes-byte 0) ".debug_line" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         ;; offsets: 1=.text, 7=.symtab, 15=.strtab, 23=.debug_line, 35=.shstrtab
+         (strtab (cat (bytes-byte 0) "run_fn" (bytes-byte 0)))
+         (text (rep-byte 144 32))
+         (syms (cat (mk-sym64 0 0 0 0 0 0) (mk-sym64 1 18 0 1 4198400 16)))
+         (dl (build-dwarf4-line))
+         (o-text 64)
+         (o-sym (fx+ o-text (len text)))
+         (o-str (fx+ o-sym (len syms)))
+         (o-dl (fx+ o-str (len strtab)))
+         (o-shstr (fx+ o-dl (len dl)))
+         (o-shdrs (fx+ o-shstr (len shstrtab)))
+         (shdrs (cat (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
+                     (mk-shdr64 1 1 6 4198400 o-text (len text) 0 0 16 0)
+                     (mk-shdr64 7 2 0 0 o-sym (len syms) 3 1 8 24)
+                     (mk-shdr64 15 3 0 0 o-str (len strtab) 0 0 1 0)
+                     (mk-shdr64 23 1 0 0 o-dl (len dl) 0 0 1 0)
+                     (mk-shdr64 35 3 0 0 o-shstr (len shstrtab) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 2) (le16 62) (le32 1) (le64 4198400) (le64 0) (le64 o-shdrs)
+                    (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 6) (le16 5))))
+    (bytes-concat (list ehdr text syms strtab dl shstrtab shdrs))))
+
+;; Test binfmt-detect, binfmt-inspect, binfmt-symbols, binfmt-resolve-addr, and binfmt-format-summary on every format.
+(def- test-facade ((fails (list str))) -> (list str)
+  (let* ((e-dw (build-elf-with-dwarf))
+         (m64 (build-synth-macho64 16777228))
+         (fat (build-synth-fat (build-synth-macho64 16777223) m64))
+         (p64 (build-synth-pe64))
+         (cobj (build-synth-coff-obj))
+         (f1 (match (bf/binfmt-inspect e-dw)
+               ((r/Err e) (cons (cat "bf elf err: " e) fails))
+               ((r/Ok doc)
+                (let ((res (bf/binfmt-resolve-addr doc 4198405))
+                      (sum (bf/binfmt-format-summary doc)))
+                  (->> fails
+                    (chk (eq (bf/binfmt-kind doc) 'elf) "bf kind elf")
+                    (chk (fx= (len (bf/binfmt-symbols doc)) 1) "bf elf 1 sym")
+                    (chk (match (bf/binfmtresolution-symbol res) ((r/Some s) (equal s "run_fn")) (_ nil)) "bf resolve sym")
+                    (chk (= (bf/binfmtresolution-sym-offset res) 5) "bf resolve offset=5")
+                    (chk (match (bf/binfmtresolution-file res) ((r/Some s) (equal s "/src/app.aln")) (_ nil)) "bf resolve file")
+                    (chk (fx= (bf/binfmtresolution-line res) 12) "bf resolve line=12")
+                    (chk (and (contains? sum "ELF64 LE") (contains? sum "DWARF-Lines")) "bf elf summary"))))))
+         (f2 (match (bf/binfmt-inspect m64)
+               ((r/Err e) (cons (cat "bf macho err: " e) f1))
+               ((r/Ok doc)
+                (->> f1
+                  (chk (eq (bf/binfmt-kind doc) 'macho) "bf kind macho")
+                  (chk (fx= (len (bf/binfmt-symbols doc)) 2) "bf macho 2 syms")
+                  (chk (contains? (bf/binfmt-format-summary doc) "Mach-O 64 LE") "bf macho summary")))))
+         (f3 (match (bf/binfmt-inspect fat)
+               ((r/Err e) (cons (cat "bf fat err: " e) f2))
+               ((r/Ok doc)
+                (->> f2
+                  (chk (eq (bf/binfmt-kind doc) 'macho-fat) "bf kind macho-fat")
+                  (chk (contains? (bf/binfmt-format-summary doc) "Mach-O Universal Fat") "bf fat summary")))))
+         (f4 (match (bf/binfmt-inspect p64)
+               ((r/Err e) (cons (cat "bf pe err: " e) f3))
+               ((r/Ok doc)
+                (->> f3
+                  (chk (eq (bf/binfmt-kind doc) 'pe) "bf kind pe")
+                  (chk (fx>= (len (bf/binfmt-symbols doc)) 5) "bf pe syms>=5")
+                  (chk (contains? (bf/binfmt-format-summary doc) "PE32+") "bf pe summary")))))
+         (f5 (match (bf/binfmt-inspect cobj)
+               ((r/Err e) (cons (cat "bf coff err: " e) f4))
+               ((r/Ok doc)
+                (->> f4
+                  (chk (eq (bf/binfmt-kind doc) 'coff) "bf kind coff")
+                  (chk (contains? (bf/binfmt-format-summary doc) "COFF Object") "bf coff summary"))))))
+    f5))
+
+;; ---------------------------------------------------------------------------
+;; 7. Review regression tests (H1-H5, M1-M3, and LOW fixes)
+;; ---------------------------------------------------------------------------
+
+;; Build a synthetic ELF64 LE whose .debug_line section is zlib-compressed with SHF_COMPRESSED (0x800).
+(def- build-elf-compressed-dwarf () -> str
+  (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
+                        ".strtab" (bytes-byte 0) ".debug_line" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (strtab (cat (bytes-byte 0) "z_fn" (bytes-byte 0)))
+         (text (rep-byte 144 32))
+         (syms (cat (mk-sym64 0 0 0 0 0 0) (mk-sym64 1 18 0 1 4198400 16)))
+         (raw-dl (build-dwarf4-line))
+         (zpay (dfl/zlib-compress-level raw-dl 1))
+         ;; Elf64_Chdr: ch_type=1 (ZLIB), ch_reserved=0, ch_size=len(raw-dl), ch_addralign=1
+         (zdl (cat (le32 1) (le32 0) (le64 (len raw-dl)) (le64 1) zpay))
+         (o-text 64)
+         (o-sym (fx+ o-text (len text)))
+         (o-str (fx+ o-sym (len syms)))
+         (o-dl (fx+ o-str (len strtab)))
+         (o-shstr (fx+ o-dl (len zdl)))
+         (o-shdrs (fx+ o-shstr (len shstrtab)))
+         ;; sh_flags = 0x800 (2048 = SHF_COMPRESSED) on .debug_line
+         (shdrs (cat (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
+                     (mk-shdr64 1 1 6 4198400 o-text (len text) 0 0 16 0)
+                     (mk-shdr64 7 2 0 0 o-sym (len syms) 3 1 8 24)
+                     (mk-shdr64 15 3 0 0 o-str (len strtab) 0 0 1 0)
+                     (mk-shdr64 23 1 2048 0 o-dl (len zdl) 0 0 1 0)
+                     (mk-shdr64 35 3 0 0 o-shstr (len shstrtab) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 2) (le16 62) (le32 1) (le64 4198400) (le64 0) (le64 o-shdrs)
+                    (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 6) (le16 5))))
+    (bytes-concat (list ehdr text syms strtab zdl shstrtab shdrs))))
+
+;; Build an ELF64 with a corrupt .debug_line to verify M1 best-effort degradation into warnings.
+(def- build-elf-bad-dwarf () -> str
+  (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
+                        ".strtab" (bytes-byte 0) ".debug_line" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (strtab (cat (bytes-byte 0) "ok_fn" (bytes-byte 0)))
+         (text (rep-byte 144 32))
+         (syms (cat (mk-sym64 0 0 0 0 0 0) (mk-sym64 1 18 0 1 4198400 16)))
+         (bad-dl (cat (le32 999999) (rep-byte 255 12)))
+         (o-text 64)
+         (o-sym (fx+ o-text (len text)))
+         (o-str (fx+ o-sym (len syms)))
+         (o-dl (fx+ o-str (len strtab)))
+         (o-shstr (fx+ o-dl (len bad-dl)))
+         (o-shdrs (fx+ o-shstr (len shstrtab)))
+         (shdrs (cat (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
+                     (mk-shdr64 1 1 6 4198400 o-text (len text) 0 0 16 0)
+                     (mk-shdr64 7 2 0 0 o-sym (len syms) 3 1 8 24)
+                     (mk-shdr64 15 3 0 0 o-str (len strtab) 0 0 1 0)
+                     (mk-shdr64 23 1 0 0 o-dl (len bad-dl) 0 0 1 0)
+                     (mk-shdr64 35 3 0 0 o-shstr (len shstrtab) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 2) (le16 62) (le32 1) (le64 4198400) (le64 0) (le64 o-shdrs)
+                    (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 6) (le16 5))))
+    (bytes-concat (list ehdr text syms strtab bad-dl shstrtab shdrs))))
+
+;; Build an AArch64 ELF64 with fib (0x400000, size 0x44), $x (0x400000), $d (0x400040), plus an inner zero-size label.
+(def- build-a64-mapping-elf () -> str
+  (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
+                        ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (strtab (cat (bytes-byte 0) "fib" (bytes-byte 0) "$x" (bytes-byte 0) "$d" (bytes-byte 0) "lbl" (bytes-byte 0)))
+         (syms (cat (mk-sym64 0 0 0 0 0 0)
+                    (mk-sym64 1 18 0 1 4194304 68)
+                    (mk-sym64 5 0 0 1 4194304 0)
+                    (mk-sym64 8 0 0 1 4194368 0)
+                    (mk-sym64 11 0 0 1 4194336 0)))
+         (o-sym 64) (o-str (fx+ o-sym (len syms))) (o-shs (fx+ o-str (len strtab))) (o-shd (fx+ o-shs (len shstrtab)))
+         (shdrs (cat (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
+                     (mk-shdr64 1 1 6 4194304 64 68 0 0 4 0)
+                     (mk-shdr64 7 2 0 0 o-sym (len syms) 3 0 8 24)
+                     (mk-shdr64 15 3 0 0 o-str (len strtab) 0 0 1 0)
+                     (mk-shdr64 23 3 0 0 o-shs (len shstrtab) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 2) (le16 183) (le32 1) (le64 4194304) (le64 0) (le64 o-shd)
+                    (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 5) (le16 4))))
+    (bytes-concat (list ehdr syms strtab shstrtab shdrs))))
+
+;; Test H1-H5 and M1-M3 unit regressions under --caps none --strict-types.
+(def- test-regressions ((fails (list str))) -> (list str)
+  (let* (;; H1: StrPool suffix-bomb cap (max-str-bytes = 256 rejects distinct offsets totaling > 256B)
+         (p0 (w/strpool-new 256))
+         (bigs (cat (rep-byte 65 200) (bytes-byte 0)))
+         (sp1 (w/strpool-read-cstr p0 bigs 0 (len bigs) 0 16384))
+         (sp-hit (match sp1 ((r/Ok pr) (w/strpool-read-cstr (cdr pr) bigs 0 (len bigs) 0 16384)) (_ sp1)))
+         (sp-ovf (match sp-hit ((r/Ok pr) (w/strpool-read-cstr (cdr pr) bigs 0 (len bigs) 1 16384)) (_ sp-hit)))
+         ;; H2: Duplicate Fat Mach-O slices rejected & Java .class (0xCAFEBABE major=65) not detected as Fat
+         (m1 (build-synth-macho64 16777228))
+         (dup-fat (cat (be32 3405691582) (be32 2)
+                       (be32 16777228) (be32 0) (be32 48) (be32 (len m1)) (be32 12)
+                       (be32 16777228) (be32 0) (be32 48) (be32 (len m1)) (be32 12) m1))
+         (java-cls (cat (be32 3405691582) (be16 0) (be16 65) (rep-byte 0 32)))
+         ;; H3: DWARF 5 255x DW_FORM_flag_present x 65536 rejected by work budget
+         (v5-fmts (rep-byte-loop (cat (bytes-byte 2) (bytes-byte 25)) 255))
+         (v5-h3-b (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                       (rep-byte 0 12) (bytes-byte 255) v5-fmts (enc-uleb 65536) (bytes-byte 0) (enc-uleb 0)))
+         (v5-h3-a (cat (le16 5) (bytes-byte 8) (bytes-byte 0) (le32 (len v5-h3-b)) v5-h3-b))
+         (v5-h3 (cat (le32 (len v5-h3-a)) v5-h3-a))
+         ;; H4: DW_LNE_define_file rejected in DWARF 5
+         (v5-df-b (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                       (rep-byte 0 12) (bytes-byte 0) (enc-uleb 0) (bytes-byte 0) (enc-uleb 0)))
+         (v5-df-p (cat (bytes-byte 0) (bytes-byte 6) (bytes-byte 3) "a" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (v5-df-a (cat (le16 5) (bytes-byte 8) (bytes-byte 0) (le32 (len v5-df-b)) v5-df-b v5-df-p))
+         (v5-df (cat (le32 (len v5-df-a)) v5-df-a))
+         ;; H5: 4097 DT_NEEDED -> 16383B string never raises in binfmt-format-summary
+         (dstr-h5 (cat (bytes-byte 0) (rep-byte 78 16383) (bytes-byte 0)))
+         (dyns-h5 (cat (rep-byte-loop (cat (le64 1) (le64 1)) 4097) (le64 0) (le64 0)))
+         (shs-h5 (cat (bytes-byte 0) ".dynamic" (bytes-byte 0) ".dynstr" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-d5 64) (o-s5 (fx+ o-d5 (len dyns-h5))) (o-sh5 (fx+ o-s5 (len dstr-h5))) (o-shd5 (fx+ o-sh5 (len shs-h5)))
+         (elf-h5 (bytes-concat (list (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                                          (le16 2) (le16 62) (le32 1) (le64 4194304) (le64 0) (le64 o-shd5)
+                                          (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 4) (le16 3))
+                                     dyns-h5 dstr-h5 shs-h5
+                                     (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
+                                     (mk-shdr64 1 6 3 0 o-d5 (len dyns-h5) 2 0 8 16)
+                                     (mk-shdr64 10 3 2 0 o-s5 (len dstr-h5) 0 0 1 0)
+                                     (mk-shdr64 18 3 0 0 o-sh5 (len shs-h5) 0 0 1 0))))
+         ;; M1: SHF_COMPRESSED zlib .debug_line + corrupt .debug_line warnings + trailing zero padding + CU isolation
+         (elf-z (build-elf-compressed-dwarf))
+         (elf-bd (build-elf-bad-dwarf))
+         (dl-pad (cat (build-dwarf4-line) (rep-byte 0 8)))
+         ;; Two CUs where CU1 has NO end_sequence (must not create bogus bridge range to CU2)
+         (cu-hb (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     (rep-byte 0 12) (bytes-byte 0) "a.c" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (cu1-p (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (le64 4096) (bytes-byte 1)))
+         (cu2-p (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (le64 65536) (bytes-byte 1) (bytes-byte 2) (bytes-byte 4) (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (cu1-a (cat (le16 4) (le32 (len cu-hb)) cu-hb cu1-p))
+         (cu2-a (cat (le16 4) (le32 (len cu-hb)) cu-hb cu2-p))
+         (two-cu (cat (le32 (len cu1-a)) cu1-a (le32 (len cu2-a)) cu2-a))
+         ;; M2: AArch64 mapping symbols $x / $d and inner zero-size label vs enclosing sized FUNC
+         (elf-m2 (build-a64-mapping-elf)))
+    (->> fails
+      (chk (r/ok-p sp-hit) "H1 strpool cache hit ok")
+      (chk (r/err-p sp-ovf) "H1 strpool suffix overflow err")
+      (chk (r/err-p (macho/macho-parse-fat dup-fat)) "H2 dup fat slices rejected")
+      (chk (r/none-p (bf/binfmt-detect java-cls)) "H2 java .class not detected as fat")
+      (chk (r/err-p (dw/dwarf-line-parse v5-h3 nil 8 (w/binfmt-default-limits))) "H3 dwarf5 work cap err")
+      (chk (r/err-p (dw/dwarf-line-parse v5-df nil 8 (w/binfmt-default-limits))) "H4 dwarf5 define_file rejected")
+      (chk (match (bf/binfmt-inspect elf-h5)
+             ((r/Ok doc) (let ((sm (bf/binfmt-format-summary doc)))
+                           (and (fx< (len sm) 4096) (contains? sm "... (+"))))
+             (_ nil)) "H5 summary bounded on 4097 DT_NEEDED")
+      (chk (match (bf/binfmt-inspect elf-z)
+             ((r/Ok doc)
+              (let ((res (bf/binfmt-resolve-addr doc 4198404)))
+                (and (null (bf/binfmt-warnings doc))
+                     (match (bf/binfmtresolution-file res) ((r/Some f) (equal f "/src/app.aln")) (_ nil))
+                     (fx= (bf/binfmtresolution-line res) 12))))
+             (_ nil)) "M1 SHF_COMPRESSED zlib .debug_line decoded")
+      (chk (match (bf/binfmt-inspect elf-bd)
+             ((r/Ok doc) (and (pairp (bf/binfmt-warnings doc)) (fx= (len (bf/binfmt-symbols doc)) 1)))
+             (_ nil)) "M1 bad .debug_line degrades to warning while preserving syms")
+      (chk (r/ok-p (dw/dwarf-line-parse dl-pad nil 8 (w/binfmt-default-limits))) "M1 trailing zero padding ok")
+      (chk (match (dw/dwarf-line-parse two-cu nil 8 (w/binfmt-default-limits))
+             ((r/Ok tbl) (and (r/none-p (dw/dwarf-line-lookup tbl 8192))
+                              (r/some-p (dw/dwarf-line-lookup tbl 65536))))
+             (_ nil)) "M1/LOW unclosed CU1 does not bleed range into CU2")
+      (chk (match (bf/binfmt-inspect elf-m2)
+             ((r/Ok doc)
+              (let ((r0 (bf/binfmt-resolve-addr doc 4194304))
+                    (r1 (bf/binfmt-resolve-addr doc 4194368))
+                    (r2 (bf/binfmt-resolve-addr doc 4194336)))
+                (and (match (bf/binfmtresolution-symbol r0) ((r/Some s) (equal s "fib")) (_ nil))
+                     (match (bf/binfmtresolution-symbol r1) ((r/Some s) (equal s "fib")) (_ nil))
+                     (match (bf/binfmtresolution-symbol r2) ((r/Some s) (equal s "fib")) (_ nil)))))
+             (_ nil)) "M2 AArch64 $x/$d & inner zero-size label do not shadow fib"))))
+
+;; Entry point running all pure unit tests.
+(def main () -> str
+  (let* ((f0 nil)
+         (f1 (test-wire f0))
+         (f2 (test-elf f1))
+         (f3 (test-dwarf f2))
+         (f4 (test-macho f3))
+         (f5 (test-pe f4))
+         (f6 (test-facade f5))
+         (f7 (test-regressions f6)))
+    (if (null f7)
+      "ALL_TESTS_PASSED"
+      (cat "FAIL: " (string-join (reverse f7) "; ")))))

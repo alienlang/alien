@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in bad: return expected (pair (or 'ok 'err) i64), got (pair sym i64)

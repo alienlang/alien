@@ -1,0 +1,71 @@
+;;; Run this ELF once per backend and dispatch setting: native auto and ALIEN_NO_HW_SHA=1 (portable runtime
+;;; compressor), and under `qemu-aarch64 -cpu max` with and without ALIEN_NO_HW_SHA=1 (SHA512H/SHA512H2 leaf).
+;;; Every run checks the same pinned transcript, so the hardware and portable compressors agree bit for bit.
+(import crypto :as c)
+
+;; Non-periodic-at-block-boundaries binary pattern for the length sweep (as in sha256_hw_parity_test.aln).
+(def- pattern ((buf !strbuf) (i i64)) -> str
+  (if (fx= i 65536)
+    (strbuf-to-str buf)
+    (pattern (strbuf-push-byte! buf (fxand (fx+ (fx+ (fx* i 73) (fx* (fxshr i 8) 19)) 37) 255)) (fx+ i 1))))
+
+;; Fail before emitting any success marker, naming the failing check.
+(def- check ((label str) (want str) (got str)) -> bool
+  (if (equal want got) t (error (cat label ": SHA-512/SHA-384 mismatch"))))
+
+;; Append SHA-512 then SHA-384 of the n-byte prefix, checking the 48-byte digest differs from a truncated SHA-512.
+(def- digest-at ((input str) (n i64) (buf !strbuf)) -> !strbuf
+  (let* ((m (sub input 0 n))
+         (d512 (bytes-sha512 m))
+         (d384 (bytes-sha384 m)))
+    (check (cat "lengths len=" (str n)) "64/48" (cat (str (len d512)) "/" (str (len d384))))
+    (if (equal d384 (sub d512 0 48)) (error (cat "SHA-384 IV not applied at len=" (str n))) nil)
+    (strbuf-push-str! (strbuf-push-str! buf d512) d384)))
+
+;; Sweep every length 0..lim (one-block, two-block padding splits and multi-block messages).
+(def- sweep ((input str) (n i64) (lim i64) (buf !strbuf)) -> !strbuf
+  (if (fx> n lim) buf (sweep input (fx+ n 1) lim (digest-at input n buf))))
+
+;; Add the larger lengths on either side of 64-block boundaries.
+(def- sweep-large ((input str) (sizes (list i64)) (buf !strbuf)) -> str
+  (if (null sizes) (strbuf-to-str buf) (sweep-large input (cdr sizes) (digest-at input (car sizes) buf))))
+
+;; A string of n copies of byte b.
+(def- rep ((b i64) (n i64) (buf !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str buf) (rep b (fx- n 1) (strbuf-push-byte! buf b))))
+
+;; FIPS 180-4 / RFC 6234 known answers for both digests.
+(def- kats () -> bool
+  (let ((m896 "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"))
+    (check "SHA-512 empty"
+      "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+      (c/hex-encode (bytes-sha512 "")))
+    (check "SHA-512 abc"
+      "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+      (c/hex-encode (c/sha512 "abc")))
+    (check "SHA-512 896-bit"
+      "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+      (c/hex-encode (bytes-sha512 m896)))
+    (check "SHA-384 empty"
+      "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+      (c/hex-encode (bytes-sha384 "")))
+    (check "SHA-384 abc"
+      "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+      (c/hex-encode (c/sha384 "abc")))
+    (check "SHA-384 896-bit"
+      "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039"
+      (c/hex-encode (bytes-sha384 m896)))
+    (check "SHA-512 one million a"
+      "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"
+      (c/hex-encode (bytes-sha512 (rep 97 1000000 (strbuf-new 1000000)))))))
+
+;; Pinned transcript: Python hashlib computes SHA256(concat(SHA512(p) || SHA384(p))) over the same 4,101 prefixes p.
+(def main () -> str
+  (let* ((input (pattern (strbuf-new 65536) 0))
+         (transcript (sweep-large input (list 8191 8192 8193 65536) (sweep input 0 4096 (strbuf-new 459312)))))
+    (kats)
+    (check "4101-length transcript" "5b4adbcdde3376f73de59beb52dec898cc200877aa4e5005f3bab36383c74885"
+      (c/hex-encode (sha256 transcript)))
+    "PASS SHA-512/SHA-384: 4101 lengths (0..4096 + 4 large), 7 FIPS 180-4 known answers"))
+
+(print (main))

@@ -1,0 +1,54 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Float string loads (bytes-f64-at, bytes-f32-at widened to f64, bytes-f64be-at) on the typed inline, constant-offset,
+;; untyped runtime and first-class paths: signed zero, subnormals, infinities, NaN, unaligned offsets, the last valid
+;; offsets, an unboxed summing loop and every bounds and type error.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; The bytes of a list of byte values.
+(def- bs ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bs (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; A pad byte, then LE doubles 1.0, -0.0, 5e-324 and -inf at 1, 9, 17, 25; LE singles -0.0, the smallest subnormal,
+;; FLT_MAX and a NaN at 33, 37, 41, 45; BE doubles pi and -2.5 at 49 and 57 (65 bytes).
+(def- fdata () -> str
+  (bs '(85  0 0 0 0 0 0 240 63  0 0 0 0 0 0 0 128  1 0 0 0 0 0 0 0  0 0 0 0 0 0 240 255
+        0 0 0 128  1 0 0 0  255 255 127 127  0 0 192 127
+        64 9 33 251 84 68 45 24  192 4 0 0 0 0 0 0) (strbuf-new 65)))
+
+;; Typed loads lower inline on a proven string.
+(def- t64 ((s str) (i i64)) -> f64 (bytes-f64-at s i))
+(def- t32 ((s str) (i i64)) -> f64 (bytes-f32-at s i))
+(def- tbe ((s str) (i i64)) -> f64 (bytes-f64be-at s i))
+
+;; Constant offsets fold into the load displacement.
+(def- c64 ((s str)) -> f64 (bytes-f64-at s 25))
+(def- c32 ((s str)) -> f64 (bytes-f32-at s 41))
+(def- cbe ((s str)) -> f64 (bytes-f64be-at s 49))
+
+;; Untyped calls (the string tag and index are checked inline or by the runtime routine).
+(def- u64 (s i) (bytes-f64-at (dyn s) (dyn i)))
+(def- u32 (s i) (bytes-f32-at (dyn s) (dyn i)))
+(def- ube (s i) (bytes-f64be-at (dyn s) (dyn i)))
+
+;; NaN shows as the symbol nan (NaN is never f64= to itself).
+(def- shown ((x f64)) (if (f64= x x) x 'nan))
+
+;; Sum of the 8-byte doubles at 1, 9 and 17 through the unboxed inline load.
+(def- sum3 ((s str) (i i64) (acc f64)) -> f64
+  (if (fx> i 17) acc (sum3 s (fx+ i 8) (f64+ acc (bytes-f64-at s i)))))
+
+(def main () !try
+  (let* ((d (fdata)) (n (len d)))
+    (list n
+          (t64 d 1) (t64 d 9) (t64 d 17) (t64 d 25) (t32 d 33) (t32 d 37) (t32 d 41) (shown (t32 d 45))
+          (tbe d 49) (tbe d 57) (t64 d (fx- n 8)) (t32 d (fx- n 4)) (t64 d 3)
+          (c64 d) (c32 d) (cbe d)
+          (u64 d 1) (u32 d 37) (ube d 57) (shown (u32 d 45))
+          (funcall (dyn bytes-f64-at) d 9) (funcall (dyn bytes-f32-at) d 41) (funcall (dyn bytes-f64be-at) d 49)
+          (sum3 d 1 0.0)
+          (xa-try (lambda () (u64 d (fx- n 7)))) (xa-try (lambda () (u32 d (fx- n 3))))
+          (xa-try (lambda () (ube d -1))) (xa-try (lambda () (u64 d 1.0)))
+          (xa-try (lambda () (u64 d 1152921504606846976))) (xa-try (lambda () (u32 7 0)))
+          (xa-try (lambda () (u64 "" 0))) (xa-try (lambda () (t64 d (dyn (fx- n 7))))))))

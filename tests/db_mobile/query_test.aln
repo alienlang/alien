@@ -1,0 +1,538 @@
+;;; Pure tests + live differential oracle tests against lib/db/aql.aln for lib/db_mobile/query.aln:
+;;; 1. Access paths (AccPk, direct O(span) narrow AccPkRange in 200-row table, wide AccPkRange map-keys + probe-n
+;;;    precharge, DB-U60-MAX max-rows no-wrap, AccScan rc > max-rows -> QryWorkLimit), Kleene 3VL vs aql/aql-filter,
+;;;    'int/'real/'text aliases + sub-16B width floor, unconstrained local 1 MiB charging, & empty-table literal work.
+;;; 2. Multi-column sort (2 keys), NULLS FIRST vs db.aql, exact PK tie-break +16 sort work charge, QRY-MAX-SORT-KEYS
+;;;    (8/9), projection work + QRY-MAX-PROJ-COLS (256/257) + exact projected values, PagePkCursor, & SnapId drift.
+;;; 3. Ungrouped & grouped aggregates vs db.aql oracle: 'int/'real alias aggregates, Neumaier f64 SUM/AVG, checked
+;;;    i61 SUM/AVG overflow -> QryNumericRange (4), genuine underflow -5e-324/2.0 -> -0.0 canonicalized to +0.0,
+;;;    non-numeric rejection on empty/all-NULL tables, NULL group FIRST, 64/65 ops cap, & 96B/op empty-table heap.
+;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.aql :as aql)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract QryErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a qr/QryErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (qr/qry-err-code e))))
+
+;; Extract PK list from DbRow list (100% tail-recursive).
+(def- row-pks ((rs (list dbt/DbRow)) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (row-pks (cdr rs) (cons (dbt/dbrow-pk (car rs)) acc))))
+
+;; Compare two i64 lists for exact equality (100% tail-recursive).
+(def- i64-list-eq-p ((a (list i64)) (b (list i64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((fx= (car a) (car b)) (i64-list-eq-p (cdr a) (cdr b)))
+    (t nil)))
+
+;; Build 5-column synced table (0:id i64 PK, 1:cat str<=16 nullable, 2:score i64 nullable,
+;; 3:weight f64 nullable, 4:wide str<=1024 nullable).
+(def- mk-tbl5 () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "cat" 'str t ""))
+         (c2 (dbt/make-coldef "score" 'i64 t ""))
+         (c3 (dbt/make-coldef "weight" 'f64 t ""))
+         (c4 (dbt/make-coldef "wide" 'str t ""))
+         (sc (dbt/make-tableschema 1 "items" 1 "id" (list c0 c1 c2 c3 c4) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 0) 0 1) 1 2) 2 3) 3 4) 4 5))
+         (lims (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 (val/col-limit-none))
+                                                            0 (val/col-limit-none))
+                                                   1 (val/col-limit-bytes 16))
+                                          2 (val/col-limit-none))
+                                 3 (val/col-limit-none))
+                        4 (val/col-limit-bytes 1024))))
+    (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
+
+;; Build local table with an unconstrained local str column (col 1 has col-limit-none!).
+(def- mk-tbl-local-unbounded () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "bio" 'str t ""))
+         (sc (dbt/make-tableschema 2 "local_notes" 1 "id" (list c0 c1) nil 'local))
+         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims (vec-make 2 (val/col-limit-none))))
+    (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0)))
+
+;; Build table using 'int/'real/'text aliases AND sub-16B max-bytes=4 on col 3 (tests alias dispatch & width floor!).
+(def- mk-tbl-aliases () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'int nil ""))
+         (c1 (dbt/make-coldef "iv" 'int t ""))
+         (c2 (dbt/make-coldef "rv" 'real t ""))
+         (c3 (dbt/make-coldef "tv" 'text t ""))
+         (sc (dbt/make-tableschema 3 "alias_tbl" 1 "id" (list c0 c1 c2 c3) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-set (vec-make 4 0) 0 1) 1 2) 2 3) 3 4))
+         (lims (vec-set (vec-set (vec-set (vec-set (vec-make 4 (val/col-limit-none)) 0 (val/col-limit-none))
+                                          1 (val/col-limit-none))
+                                 2 (val/col-limit-none))
+                        3 (val/col-limit-bytes 4))))
+    (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
+
+;; Build a 5-column DbRow.
+(def- mk-row5 ((pk i64) (cat-v dbt/DbVal) (sc-v dbt/DbVal) (wt-v dbt/DbVal) (w-v dbt/DbVal)) -> dbt/DbRow
+  (let ((vs (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                                                1 cat-v) 2 sc-v) 3 wt-v) 4 w-v)))
+    (dbt/make-dbrow pk vs)))
+
+;; Build a 2-column DbRow.
+(def- mk-row2 ((pk i64) (bio dbt/DbVal)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 bio)))
+
+;; Build a 4-column DbRow for alias table 3.
+(def- mk-row4 ((pk i64) (iv i64) (rv f64) (tv str)) -> dbt/DbRow
+  (let ((vs (vec-set (vec-set (vec-set (vec-set (vec-make 4 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                                       1 (dbt/DbInt iv)) 2 (dbt/DbReal rv)) 3 (dbt/DbText tv))))
+    (dbt/make-dbrow pk vs)))
+
+;; Stage + append + flush ops into eng (full mode helper).
+(def- commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> en/Engine
+  (match (en/eng-stage-write eng ops 8388608)
+    ((res/Err _) eng)
+    ((res/Ok sr)
+     (match (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))
+       ((res/Err _) eng)
+       ((res/Ok e2)
+        (match (en/eng-on-flush-ok e2 (en/stageresult-lsn sr))
+          ((res/Err _) eng)
+          ((res/Ok e3) e3)))))))
+
+;; Extract DbVal vector list from DbRow list for db.aql oracle comparison (100% tail-recursive).
+(def- rows-to-vecs ((rs (list dbt/DbRow)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (null rs) (reverse acc) (rows-to-vecs (cdr rs) (cons (dbt/dbrow-vals (car rs)) acc))))
+
+;; Extract PKs (col 0 DbInt) from db.aql output rows (100% tail-recursive).
+(def- vecs-pks ((vs (list (vec dbt/DbVal))) (acc (list i64))) -> (list i64)
+  (if (null vs)
+    (reverse acc)
+    (let ((pk (match (vec-ref (car vs) 0) ((dbt/DbInt k) k) (_ -1))))
+      (vecs-pks (cdr vs) (cons pk acc)))))
+
+;; Build a list of n DbInt literals for QPredIn boundary tests (100% tail-recursive).
+(def- mk-int-lits ((n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+  (if (fx<= n 0) acc (mk-int-lits (fx- n 1) (cons (dbt/DbInt n) acc))))
+
+;; Build a list of n column-0 indices for projection cap tests (100% tail-recursive).
+(def- mk-proj-cols ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (mk-proj-cols (fx- n 1) (cons 0 acc))))
+
+;; Repeat ASCII byte b n times into a str (100% tail-recursive).
+(def- rep-ascii ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-ascii b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Build a nested QPredNot chain of depth d around leaf p (100% tail-recursive).
+(def- nest-not ((d i64) (p qr/QPred)) -> qr/QPred
+  (if (fx<= d 0) p (nest-not (fx- d 1) (qr/QPredNot p))))
+
+;; Build a full binary QPredAnd tree of depth d (2^(d+1) - 1 nodes; depth <= 8).
+(def- full-and-tree ((d i64)) -> qr/QPred
+  (if (fx<= d 0)
+    (qr/QPredIsNull 0)
+    (let ((sub (full-and-tree (fx- d 1))))
+      (qr/QPredAnd sub sub))))
+
+;; Build n Put ops for pk in [1..n] into table 2 with short strings (100% tail-recursive).
+(def- mk-many-puts ((i i64) (n i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx> i n) (reverse acc) (mk-many-puts (fx+ i 1) n (cons (cd/OpPut 2 (mk-row2 i (dbt/DbText "x"))) acc))))
+
+;; Build fixture snapshot containing table 1 (6 rows), table 2 (200 rows), and table 3 (2 alias rows).
+(def- mk-fixture-snap () -> (? en/DbSnap)
+  (match (en/eng-create (list (mk-tbl5) (mk-tbl-local-unbounded) (mk-tbl-aliases)) 1 2 2 16777216 0 7 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let* ((e0 (en/createresult-engine cr))
+            (ops1 (list (cd/OpPut 1 (mk-row5 1 (dbt/DbText "a") (dbt/DbInt 10) (dbt/DbReal 1.5) (dbt/DbText "w1")))
+                        (cd/OpPut 1 (mk-row5 2 (dbt/DbText "b") (dbt/DbInt 30) (dbt/DbReal 2.5) (dbt/DbNull)))
+                        (cd/OpPut 1 (mk-row5 3 (dbt/DbText "a") (dbt/DbInt 20) (dbt/DbReal 3.5) (dbt/DbText "w3")))
+                        (cd/OpPut 1 (mk-row5 4 (dbt/DbNull) (dbt/DbInt 20) (dbt/DbNull) (dbt/DbText "w4")))
+                        (cd/OpPut 1 (mk-row5 5 (dbt/DbText "b") (dbt/DbNull) (dbt/DbReal 4.5) (dbt/DbText "w5")))
+                        (cd/OpPut 1 (mk-row5 6 (dbt/DbText "a") (dbt/DbInt 40) (dbt/DbReal 0.5) (dbt/DbText "w6")))))
+            (ops3 (list (cd/OpPut 3 (mk-row4 1 10 2.5 "ab"))
+                        (cd/OpPut 3 (mk-row4 2 25 3.5 "cd"))))
+            (e1 (commit-ops e0 ops1))
+            (e2 (commit-ops e1 (mk-many-puts 1 200 nil)))
+            (e3 (commit-ops e2 ops3)))
+       (en/engine-pub-snap e3)))))
+
+;; Helper: assert qry-exec on table 1 returns exact PK list equal to want-pks AND matches aql/aql-filter oracle.
+(def- pred-matches-oracle-p ((snap en/DbSnap) (sid qr/SnapId) (big qr/QryBudget) (all-vecs (list (vec dbt/DbVal)))
+                             (qp qr/QPred) (ap aql/AqlPred) (want (list i64))) -> bool
+  (let ((oracle-pks (vecs-pks (aql/aql-filter all-vecs ap) nil)))
+    (match (qr/qry-exec snap sid 1 (qr/AccScan) qp nil nil (qr/PageAll 0) big)
+      ((res/Err _) nil)
+      ((res/Ok r) (and (i64-list-eq-p (row-pks (qr/qryresult-rows r) nil) want)
+                       (i64-list-eq-p oracle-pks want))))))
+
+;; Group 1: Access paths (narrow direct range vs wide range vs AccScan max-rows vs DB-U60-MAX cap), Kleene 3VL
+;; vs db.aql oracle, 'int/'real/'text aliases + width floor, unconstrained local 1 MiB, & literal work precharge.
+(def- g-access-3vl-and-budgets ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 99 1))
+         (big (qr/make-qrybudget 10000000 10000000 1000))
+         (all-vecs (match (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0) big)
+                     ((res/Ok r) (rows-to-vecs (qr/qryresult-rows r) nil))
+                     ((res/Err _) nil)))
+         (nan-v (dbt/DbReal (f64/ 0.0 0.0)))
+         (inf-v (dbt/DbReal (f64/ 1.0 0.0)))
+         (ninf-v (dbt/DbReal (f64/ -1.0 0.0)))
+         (bad-utf8 (dbt/DbText (bytes-byte 255)))
+         (lit200 (dbt/DbText (rep-ascii 97 200 (strbuf-new 200))))
+         (snap-empty (match (en/eng-create (list (mk-tbl5)) 1 2 2 8388608 0 7 "SALT0001")
+                       ((res/Err _) snap)
+                       ((res/Ok cr) (en/engine-pub-snap (en/createresult-engine cr))))))
+    (and (chk "Kleene 3VL predicates (Eq/Ne/Lt/Le/Gt/Ge/IsNull/IsNotNull/In/And/Or/Not & cross-type) match db.aql"
+              (and (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredEq 1 (dbt/DbText "a")) (aql/AqlEq 1 (dbt/DbText "a")) (list 1 3 6))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredNe 1 (dbt/DbText "a")) (aql/AqlNe 1 (dbt/DbText "a")) (list 2 5))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredNot (qr/QPredEq 1 (dbt/DbText "a")))
+                     (aql/AqlNot (aql/AqlEq 1 (dbt/DbText "a"))) (list 2 5))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredNot (qr/QPredIn 1 (list (dbt/DbText "b") (dbt/DbNull))))
+                     (aql/AqlNot (aql/AqlIn 1 (list (dbt/DbText "b") (dbt/DbNull)))) nil)
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredNot (qr/QPredAnd (qr/QPredEq 1 (dbt/DbText "a")) (qr/QPredEq 2 (dbt/DbInt 20))))
+                     (aql/AqlNot (aql/AqlAnd (aql/AqlEq 1 (dbt/DbText "a")) (aql/AqlEq 2 (dbt/DbInt 20))))
+                     (list 1 2 5 6))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredLt 2 (dbt/DbInt 20)) (aql/AqlLt 2 (dbt/DbInt 20)) (list 1))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredLe 2 (dbt/DbInt 20)) (aql/AqlLe 2 (dbt/DbInt 20)) (list 1 3 4))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredGt 2 (dbt/DbInt 20)) (aql/AqlGt 2 (dbt/DbInt 20)) (list 2 6))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredGe 2 (dbt/DbInt 20)) (aql/AqlGe 2 (dbt/DbInt 20)) (list 2 3 4 6))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredIsNull 1) (aql/AqlIsNull 1) (list 4))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredIsNotNull 1) (aql/AqlNot (aql/AqlIsNull 1)) (list 1 2 3 5 6))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredIn 2 (list (dbt/DbInt 10) (dbt/DbInt 40)))
+                     (aql/AqlIn 2 (list (dbt/DbInt 10) (dbt/DbInt 40))) (list 1 6))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredOr (qr/QPredEq 2 (dbt/DbInt 10)) (qr/QPredIsNull 2))
+                     (aql/AqlOr (aql/AqlEq 2 (dbt/DbInt 10)) (aql/AqlIsNull 2)) (list 1 5))
+                   (pred-matches-oracle-p snap sid big all-vecs
+                     (qr/QPredNe 3 (dbt/DbInt 5)) (aql/AqlNe 3 (dbt/DbInt 5)) (list 1 2 3 5 6))))
+         (chk "bounds: depth 8/9, In 0/1024/1025, literals, DB-U60-MAX cap, AccScan max-rows, & literal precharge"
+              (and (fx= (err-code (qr/qry-exec snap sid 999 (qr/AccPk 1) (qr/QPredTrue) nil nil (qr/PageAll 0) big)) 2)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                     (qr/make-qrybudget 0 1000 10))) 1)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                     (qr/make-qrybudget 1000 0 10))) 1)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                     (qr/make-qrybudget 1000 1000 0))) 1)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPkRange 5 2) (qr/QPredTrue) nil nil
+                                     (qr/PageAll 0) big)) 1)
+                   ;; Range overflow & AccScan rc > max-rows both fail QryWorkLimit (5) per section 6.2!
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPkRange 1 6) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                     (qr/make-qrybudget 100000 100000 3))) 5)
+                   (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccScan) (qr/QPredTrue) nil (list 0) (qr/PageAll 0)
+                                     (qr/make-qrybudget 1000000 1000000 100))) 5)
+                   ;; max-rows == DB-U60-MAX on AccPkRange MUST NOT overflow (fx+ cap 1) -> succeeds!
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPkRange 1 6) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                     (qr/make-qrybudget 1000000 1000000 (dbt/DB-U60-MAX)))) 0)
+                   ;; Depth 8 allowed, depth 9 rejected (3); In 1024 allowed, 0 & 1025 rejected (3):
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (nest-not 8 (qr/QPredTrue)) nil nil
+                                     (qr/PageAll 0) big)) 0)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (nest-not 9 (qr/QPredTrue)) nil nil
+                                     (qr/PageAll 0) big)) 3)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredIn 2 nil) nil nil
+                                     (qr/PageAll 0) big)) 3)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredIn 2 (mk-int-lits 1024 nil)) nil nil
+                                     (qr/PageAll 0) big)) 0)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredIn 2 (mk-int-lits 1025 nil)) nil nil
+                                     (qr/PageAll 0) big)) 3)
+                   ;; Non-finite reals & invalid UTF-8 rejected (1); empty-table 200-B literal fails max-work=50 (5)!
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredEq 3 nan-v) nil nil
+                                     (qr/PageAll 0) big)) 1)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredEq 3 inf-v) nil nil
+                                     (qr/PageAll 0) big)) 1)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredEq 3 ninf-v) nil nil
+                                     (qr/PageAll 0) big)) 1)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredEq 1 bad-utf8) nil nil
+                                     (qr/PageAll 0) big)) 1)
+                   (fx= (err-code (qr/qry-exec snap-empty sid 1 (qr/AccScan) (qr/QPredEq 1 lit200) nil (list 0)
+                                     (qr/PageAll 0) (qr/make-qrybudget 50 10000 10))) 5)
+                   ;; Depth-8 511-node QPredAnd tree on empty table MUST charge combinator work (> 10 -> QryWorkLimit 5)!
+                   (fx= (err-code (qr/qry-exec snap-empty sid 1 (qr/AccScan) (full-and-tree 8) nil nil
+                                     (qr/PageAll 0) (qr/make-qrybudget 10 10000 10))) 5)
+                   ;; Empty-table qry-exec precharges 128 B (QryResult 64 + res/Ok 32 + tmp 32; fails 64, passes 128)!
+                   (fx= (err-code (qr/qry-exec snap-empty sid 1 (qr/AccScan) (qr/QPredTrue) nil (list 0)
+                                     (qr/PageAll 0) (qr/make-qrybudget 100 64 1))) 5)
+                   (match (qr/qry-exec snap-empty sid 1 (qr/AccScan) (qr/QPredTrue) nil (list 0)
+                            (qr/PageAll 0) (qr/make-qrybudget 100 128 1))
+                     ((res/Ok re) (fx= (qr/qryresult-heap-charged re) 128))
+                     ((res/Err _) nil))))
+         (chk "precharging: 'int/'real aliases, 16B width floor, narrow direct range vs wide PK-sort/probe-n, & 1 MiB"
+              (and ;; Alias table 3 ('int/'real/'text): 'int col charges 16 B (NOT 1 MiB -> fits default budget!):
+                   (match (qr/qry-exec snap sid 3 (qr/AccPk 1) (qr/QPredEq 1 (dbt/DbInt 10)) nil nil
+                            (qr/PageAll 0) (qr/qry-default-budget))
+                     ((res/Err _) nil)
+                     ((res/Ok r3) (and (i64-list-eq-p (row-pks (qr/qryresult-rows r3) nil) (list 1))
+                                       (fx<= (qr/qryresult-work-charged r3) 64))))
+                   ;; Sub-16B declared limit (col 3 max-bytes=4) MUST enforce 16B floor:
+                   ;; AccPk + QPredEq 3 "ab" + proj (list 0) charges: 16 (pk) + 16 (col 3 floor) + 16 (proj-row) +
+                   ;; 16 (proj-fixed) + 3 (lit2+1) = 67 (vs 55 without floor) -> fails 60, passes 70!
+                   (fx= (err-code (qr/qry-exec snap sid 3 (qr/AccPk 1) (qr/QPredEq 3 (dbt/DbText "ab")) nil
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 60 10000 10))) 5)
+                   (fx= (err-code (qr/qry-exec snap sid 3 (qr/AccPk 1) (qr/QPredEq 3 (dbt/DbText "ab")) nil
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 70 10000 10))) 0)
+                   ;; AccPk heap limit fails QryWorkLimit (5) per section 6.2 (proj col 4 = 1024+256+64=1344 > 500):
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredTrue) nil
+                                     (list 4) (qr/PageAll 0) (qr/make-qrybudget 100000 500 10))) 5)
+                   ;; Unconstrained local col 1 on table 2 charges 1 MiB -> fails max-work=500000 (5):
+                   (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPk 1) (qr/QPredEq 1 (dbt/DbText "x")) nil
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 500000 10000000 10))) 5)
+                   ;; Narrow range [1..2] on 200-row table 2 uses O(span) direct `has` probe (ZERO map-keys!):
+                   (match (qr/qry-exec snap sid 2 (qr/AccPkRange 1 2) (qr/QPredTrue) nil
+                            (list 0) (qr/PageAll 0) (qr/make-qrybudget 200 1000 10))
+                     ((res/Err _) nil)
+                     ((res/Ok rn) (i64-list-eq-p (row-pks (qr/qryresult-rows rn) nil) (list 1 2))))
+                   ;; Wide range [10000..20000] on 200-row table 2 (lg-rc = ceil-log2(200,1) = 9):
+                   ;; PK-width-weighted key sort charges 200*16 + 200*9*16 = 32000 work!
+                   ;; Fails max-work=10000 (5 -> kills 1-unit sort weight!), succeeds at max-work=40000, heap=20000!
+                   (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 10000 20000) (qr/QPredTrue) nil
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 10000 20000 1))) 5)
+                   (match (qr/qry-exec snap sid 2 (qr/AccPkRange 10000 20000) (qr/QPredTrue) nil
+                            (list 0) (qr/PageAll 0) (qr/make-qrybudget 40000 20000 1))
+                     ((res/Ok rw) (and (null (qr/qryresult-rows rw)) (fx>= (qr/qryresult-work-charged rw) 32000)))
+                     ((res/Err _) nil))
+                   ;; Wide range [1..1000] on 200-row table 2 with cap=5 uses map-keys (200*64=12800) +
+                   ;; probe-n=6 * (16+256) + 64 = 14496 (if probe-n=1, only 13136!):
+                   ;; Fails max-heap=13500 (5 -> kills probe-n=1 mutant!), fails range overflow (5) at heap=15000!
+                   (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 1 1000) (qr/QPredTrue) nil
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 13500 5))) 5)
+                   (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 1 1000) (qr/QPredTrue) nil
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 15000 5))) 5))))))
+
+;; Group 2: True multi-column sort, NULLS FIRST vs db.aql, exact PK tie-break +16 sort charge, QRY-MAX-SORT-KEYS
+;; (8/9), projection cap (256/257) + work charge + exact values, PagePkCursor, PageAll/Offset bounds, & SnapId.
+(def- g-sort-proj-page ((snap en/DbSnap)) -> bool
+  (let* ((sid1 (qr/make-snapid 99 1))
+         (sid2 (qr/make-snapid 99 2))
+         (big (qr/make-qrybudget 10000000 10000000 1000))
+         (all-vecs (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0) big)
+                     ((res/Ok r) (rows-to-vecs (qr/qryresult-rows r) nil))
+                     ((res/Err _) nil)))
+         (sk-multi (list (qr/make-sortkey 1 nil nil) (qr/make-sortkey 2 t t)))
+         (sk8 (list (qr/make-sortkey 0 nil nil) (qr/make-sortkey 1 nil nil) (qr/make-sortkey 2 nil nil)
+                    (qr/make-sortkey 3 nil nil) (qr/make-sortkey 4 nil nil) (qr/make-sortkey 0 nil nil)
+                    (qr/make-sortkey 1 nil nil) (qr/make-sortkey 2 nil nil)))
+         (sk9 (cons (qr/make-sortkey 0 nil nil) sk8))
+         (aql-asc-pks (vecs-pks (aql/aql-order-by all-vecs (list (cons 2 nil) (cons 0 nil))) nil)))
+    (and (chk "multi-column sort, NULLS FIRST vs db.aql, exact PK tie-break +16 sort charge, & 8/9 sort-key cap"
+              (and (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) sk-multi nil (qr/PageAll 0) big)
+                     ((res/Err _) nil)
+                     ((res/Ok r) (i64-list-eq-p (row-pks (qr/qryresult-rows r) nil) (list 4 6 3 1 2 5))))
+                   (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue)
+                            (list (qr/make-sortkey 2 nil nil)) nil (qr/PageAll 0) big)
+                     ((res/Err _) nil)
+                     ((res/Ok r) (and (i64-list-eq-p (row-pks (qr/qryresult-rows r) nil) (list 5 1 3 4 2 6))
+                                      (i64-list-eq-p aql-asc-pks (list 5 1 3 4 2 6)))))
+                   ;; Exact PK tie-break +16 sort charge check on 6-row table 1 (lg-rc = ceil-log2(6,1) = 4):
+                   ;; Unsorted work = w0; sorted by 1 i64 key (col 2, width 16 + PK tie-break 16 = 32):
+                   ;; delta MUST be 6 * 4 * 32 = 768 (without PK tie-break only 384 -> kills dropping +16!)
+                   (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) nil (list 0) (qr/PageAll 0) big)
+                     ((res/Err _) nil)
+                     ((res/Ok ru)
+                      (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue)
+                               (list (qr/make-sortkey 2 nil nil)) (list 0) (qr/PageAll 0) big)
+                        ((res/Err _) nil)
+                        ((res/Ok rs)
+                         (fx= (fx- (qr/qryresult-work-charged rs) (qr/qryresult-work-charged ru)) 768)))))
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) sk8 nil (qr/PageAll 0) big)) 0)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) sk9 nil (qr/PageAll 0) big)) 3)))
+         (chk "projection cap (256/257) + work charge + values, PagePkCursor, PageAll/Offset bounds, & SnapId"
+              (and ;; Projection (col 1, col 2) on PK 3 -> exact values ("a", 20):
+                   (match (qr/qry-exec snap sid1 1 (qr/AccPk 3) (qr/QPredTrue) nil (list 1 2) (qr/PageAll 0) big)
+                     ((res/Err _) nil)
+                     ((res/Ok r)
+                      (let* ((rs (qr/qryresult-rows r))
+                             (vs (dbt/dbrow-vals (car rs))))
+                        (and (fx= (len rs) 1) (fx= (vec-len vs) 2)
+                             (match (vec-ref vs 0) ((dbt/DbText s) (equal s "a")) (_ nil))
+                             (match (vec-ref vs 1) ((dbt/DbInt k) (fx= k 20)) (_ nil))))))
+                   ;; Projection > QRY-MAX-PROJ-COLS (257) rejected (3); 10-col projection charges work (> 50 -> 5)!
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccPk 1) (qr/QPredTrue) nil
+                                     (mk-proj-cols 257 nil) (qr/PageAll 0) big)) 3)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccPk 1) (qr/QPredTrue) nil
+                                     (mk-proj-cols 10 nil) (qr/PageAll 0) (qr/make-qrybudget 50 100000 10))) 5)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccPk 1) (qr/QPredTrue) nil (list 9)
+                                     (qr/PageAll 0) big)) 3)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll -1) big)) 1)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) nil nil
+                                     (qr/PageOffset sid1 -1 2) big)) 1)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) nil nil
+                                     (qr/PageOffset sid1 0 0) big)) 1)
+                   ;; PagePkCursor accepts BOTH nil AND explicit PK-asc sort; rejects PK-desc & non-PK sort:
+                   (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue)
+                            (list (qr/make-sortkey 0 nil nil)) nil (qr/PagePkCursor t 2 2) big)
+                     ((res/Err _) nil)
+                     ((res/Ok p2)
+                      (and (i64-list-eq-p (row-pks (qr/qryresult-rows p2) nil) (list 3 4))
+                           (qr/qryresult-has-more p2) (fx= (qr/qryresult-next-pk p2) 4))))
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/make-sortkey 0 t nil)) nil (qr/PagePkCursor nil 0 2) big)) 3)
+                   (fx= (err-code (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/make-sortkey 2 nil nil)) nil (qr/PagePkCursor nil 0 2) big)) 3)
+                   ;; PageOffset enforces SnapId (6 on drift) and returns exact slice on match:
+                   (fx= (err-code (qr/qry-exec snap sid2 1 (qr/AccScan) (qr/QPredTrue) nil nil
+                                     (qr/PageOffset sid1 2 2) big)) 6)
+                   (match (qr/qry-exec snap sid1 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageOffset sid1 2 2) big)
+                     ((res/Err _) nil)
+                     ((res/Ok po) (i64-list-eq-p (row-pks (qr/qryresult-rows po) nil) (list 3 4)))))))))
+
+;; Build a list of n AggCountStar ops for QRY-MAX-AGG-OPS boundary tests (100% tail-recursive).
+(def- mk-agg-stars ((n i64) (acc (list qr/AggOp))) -> (list qr/AggOp)
+  (if (fx<= n 0) acc (mk-agg-stars (fx- n 1) (cons (qr/AggCountStar) acc))))
+
+;; Group 3: Ungrouped & grouped aggregates vs db.aql oracle: 'int/'real aliases, Neumaier f64 SUM/AVG, checked
+;; i61 AVG/SUM overflow (4), genuine underflow -0.0 -> +0.0, NULL group FIRST, & runtime-sized empty-table heap.
+(def- g-aggregates-oracle-and-budgets ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 99 1))
+         (big (qr/make-qrybudget 10000000 10000000 1000))
+         (all-vecs (match (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0) big)
+                     ((res/Ok r) (rows-to-vecs (qr/qryresult-rows r) nil))
+                     ((res/Err _) nil)))
+         ;; Special snapshot with:
+         ;; - Neumaier f64 rows [1e16, 1.0, -1e16] (naive=0.0, Neumaier=1.0!),
+         ;; - i61 overflow rows [DB-I61-MAX, 1] for BOTH SUM and AVG,
+         ;; - Genuine underflow rows [-5.0e-324, 0.0] (non-zero so validate preserves -5e-324, then
+         ;;   AggAvg computes -5e-324 / 2.0 == -0.0 in IEEE 754, exercising query's own canon-f64!).
+         (snap-num (match (en/eng-create (list (mk-tbl5)) 1 2 2 8388608 0 7 "SALT0001")
+                     ((res/Err _) snap)
+                     ((res/Ok cr)
+                      (en/engine-pub-snap
+                        (commit-ops (en/createresult-engine cr)
+                          (list (cd/OpPut 1 (mk-row5 1 (dbt/DbText "neu") (dbt/DbInt 1)
+                                                     (dbt/DbReal 1.0e16) (dbt/DbNull)))
+                                (cd/OpPut 1 (mk-row5 2 (dbt/DbText "neu") (dbt/DbInt 1)
+                                                     (dbt/DbReal 1.0) (dbt/DbNull)))
+                                (cd/OpPut 1 (mk-row5 3 (dbt/DbText "neu") (dbt/DbInt 1)
+                                                     (dbt/DbReal -1.0e16) (dbt/DbNull)))
+                                (cd/OpPut 1 (mk-row5 4 (dbt/DbText "ov") (dbt/DbInt (dbt/DB-I61-MAX))
+                                                     (dbt/DbReal 1.0e308) (dbt/DbNull)))
+                                (cd/OpPut 1 (mk-row5 5 (dbt/DbText "ov") (dbt/DbInt 1)
+                                                     (dbt/DbReal 1.0e308) (dbt/DbNull)))
+                                (cd/OpPut 1 (mk-row5 6 (dbt/DbText "nz") (dbt/DbInt 0)
+                                                     (dbt/DbReal -5.0e-324) (dbt/DbNull)))
+                                (cd/OpPut 1 (mk-row5 7 (dbt/DbText "nz") (dbt/DbInt 0)
+                                                     (dbt/DbReal 0.0) (dbt/DbNull)))))))))
+         (snap-empty (match (en/eng-create (list (mk-tbl5)) 1 2 2 8388608 0 7 "SALT0001")
+                       ((res/Err _) snap)
+                       ((res/Ok cr) (en/engine-pub-snap (en/createresult-engine cr))))))
+    (and (chk "ungrouped aggregates match db.aql ('int/'real aliases, Neumaier=1.0, i61 AVG overflow, -0.0->+0.0)"
+              (and ;; Alias table 3 ('int col 1, 'real col 2): AggSumInt/AggSumReal/AggAvg ALL succeed!
+                   (match (qr/qry-exec-agg snap sid 3 (qr/AccScan) (qr/QPredTrue)
+                            (list (qr/AggSumInt 1) (qr/AggSumReal 2) (qr/AggAvg 1)) big)
+                     ((res/Err _) nil)
+                     ((res/Ok a3)
+                      (let ((vs (qr/aggresult-values a3)))
+                        (and (match (car vs) ((dbt/DbInt k) (fx= k 35)) (_ nil))
+                             (match (nth 1 vs) ((dbt/DbReal r) (f64= r 6.0)) (_ nil))
+                             (match (nth 2 vs) ((dbt/DbReal r) (f64= r 17.5)) (_ nil))))))
+                   ;; Match db.aql aql-agg on table 1 score column (col 2):
+                   (match (aql/aql-agg all-vecs 2)
+                     ((res/Err _) nil)
+                     ((res/Ok oa)
+                      (match (aql/aql-agg-sum oa)
+                        ((res/Err _) nil)
+                        ((res/Ok osum)
+                         (match (aql/aql-agg-avg oa)
+                           ((res/Err _) nil)
+                           ((res/Ok oavg)
+                            (match (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/AggCountStar) (qr/AggCountCol 2) (qr/AggSumInt 2)
+                                           (qr/AggSumReal 2) (qr/AggAvg 2) (qr/AggMin 2) (qr/AggMax 2)) big)
+                              ((res/Err _) nil)
+                              ((res/Ok ar)
+                               (let ((vs (qr/aggresult-values ar)))
+                                 (and (match (car vs) ((dbt/DbInt k) (fx= k 6)) (_ nil))
+                                      (match (nth 1 vs) ((dbt/DbInt k) (fx= k 5)) (_ nil))
+                                      (fx= (aql/aql-val-cmp (nth 2 vs) osum) 0)
+                                      (fx= (aql/aql-val-cmp (nth 3 vs) osum) 0)
+                                      (fx= (aql/aql-val-cmp (nth 4 vs) oavg) 0)
+                                      (match (nth 5 vs) ((dbt/DbInt k) (fx= k 10)) (_ nil))
+                                      (match (nth 6 vs) ((dbt/DbInt k) (fx= k 40)) (_ nil))))))))))))
+                   ;; Neumaier compensated f64 SUM & AVG: [1e16, 1.0, -1e16] -> SUM = 1.0!
+                   (match (qr/qry-exec-agg snap-num sid 1 (qr/AccScan) (qr/QPredEq 1 (dbt/DbText "neu"))
+                            (list (qr/AggSumReal 3) (qr/AggAvg 3)) big)
+                     ((res/Err _) nil)
+                     ((res/Ok an)
+                      (and (match (car (qr/aggresult-values an)) ((dbt/DbReal r) (f64= r 1.0)) (_ nil))
+                           (match (nth 1 (qr/aggresult-values an))
+                             ((dbt/DbReal r) (f64= r (f64/ 1.0 3.0))) (_ nil)))))
+                   ;; i61 overflow in BOTH AggSumInt AND AggAvg -> QryNumericRange (4); f64 overflow -> (4)!
+                   (fx= (err-code (qr/qry-exec-agg snap-num sid 1 (qr/AccScan) (qr/QPredEq 1 (dbt/DbText "ov"))
+                                     (list (qr/AggSumInt 2)) big)) 4)
+                   (fx= (err-code (qr/qry-exec-agg snap-num sid 1 (qr/AccScan) (qr/QPredEq 1 (dbt/DbText "ov"))
+                                     (list (qr/AggAvg 2)) big)) 4)
+                   (fx= (err-code (qr/qry-exec-agg snap-num sid 1 (qr/AccScan) (qr/QPredEq 1 (dbt/DbText "ov"))
+                                     (list (qr/AggSumReal 3)) big)) 4)
+                   ;; Genuine IEEE underflow: (-5.0e-324 + 0.0) / 2.0 == -0.0 -> query canon-f64 makes +0.0 (bits==0)!
+                   (match (qr/qry-exec-agg snap-num sid 1 (qr/AccScan) (qr/QPredEq 1 (dbt/DbText "nz"))
+                            (list (qr/AggAvg 3)) big)
+                     ((res/Err _) nil)
+                     ((res/Ok az)
+                      (match (car (qr/aggresult-values az)) ((dbt/DbReal r) (= (f64->bits r) 0)) (_ nil))))
+                   ;; Non-numeric column rejected with QryBadPlan (3) EVEN ON EMPTY TABLE!
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/AggSumInt 1)) big)) 3)
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/AggSumReal 1)) big)) 3)
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/AggAvg 1)) big)) 3)
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/AggSumInt 3)) big)) 3)))
+         (chk "grouped aggregates (NULL group FIRST vs db.aql), 64/65 ops cap, & 96B/op empty-table heap charge"
+              (and (match (aql/aql-agg-group all-vecs (list 1) 2)
+                     ((res/Err _) nil)
+                     ((res/Ok og)
+                      (match (qr/qry-exec-group snap sid 1 (qr/AccScan) (qr/QPredTrue) 1
+                               (list (qr/AggCountStar) (qr/AggSumInt 2)) big)
+                        ((res/Err _) nil)
+                        ((res/Ok gr)
+                         (let ((gs (qr/groupresult-groups gr)))
+                           (and (fx= (len gs) 3) (fx= (len og) 3)
+                                (match (qr/grouprow-key (car gs)) ((dbt/DbNull) t) (_ nil))
+                                (match (vec-ref (car og) 0) ((dbt/DbNull) t) (_ nil))
+                                (match (nth 1 (qr/grouprow-values (car gs))) ((dbt/DbInt k) (fx= k 20)) (_ nil))
+                                (match (qr/grouprow-key (nth 1 gs)) ((dbt/DbText s) (equal s "a")) (_ nil))
+                                (match (nth 1 (qr/grouprow-values (nth 1 gs))) ((dbt/DbInt k) (fx= k 70)) (_ nil))
+                                (match (qr/grouprow-key (nth 2 gs)) ((dbt/DbText s) (equal s "b")) (_ nil))
+                                (match (nth 1 (qr/grouprow-values (nth 2 gs))) ((dbt/DbInt k) (fx= k 30)) (_ nil))))))))
+                   ;; QRY-MAX-AGG-OPS: 64 ops allowed, 65 ops rejected (3), empty ops rejected (3):
+                   (fx= (err-code (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue) nil big)) 3)
+                   (fx= (err-code (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (mk-agg-stars 64 nil) big)) 0)
+                   (fx= (err-code (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (mk-agg-stars 65 nil) big)) 3)
+                   ;; 64-op empty-table aggregate charges 64*96 + 64 = 6208 B -> fails max-heap=5000 (5), passes 7000!
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (mk-agg-stars 64 nil) (qr/make-qrybudget 100000 5000 100))) 5)
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (mk-agg-stars 64 nil) (qr/make-qrybudget 100000 7000 100))) 0)
+                   (fx= (err-code (qr/qry-exec-agg snap-empty sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (mk-agg-stars 10 nil) (qr/make-qrybudget 50 100000 100))) 5)
+                   ;; Wide AggMin work (col 4 = 1024 B * 6 rows = 6144 > 2000) rejected with QryWorkLimit (5)!
+                   (fx= (err-code (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue)
+                                     (list (qr/AggMin 4)) (qr/make-qrybudget 2000 1000000 100))) 5))))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (let ((snap (mk-fixture-snap)))
+    (cond
+      ((null snap) 99)
+      ((not (g-access-3vl-and-budgets snap)) 1)
+      ((not (g-sort-proj-page snap)) 2)
+      ((not (g-aggregates-oracle-and-budgets snap)) 3)
+      (t 0))))

@@ -1,0 +1,28 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; sys-time-ns and sys-wall-seconds read CLOCK_MONOTONIC / CLOCK_REALTIME through the Linux vDSO when one is mapped
+;; and fall back to clock_gettime otherwise. Either path must give non-decreasing monotonic samples, a plausible Unix
+;; time, and wall and monotonic deltas that agree to within a couple of seconds over the same interval.
+(def mono-ok ((left i64) (prev i64)) !io
+  (if (= left 0)
+    (> prev 0)
+    (let ((now (sys-time-ns)))
+      (if (< now prev) nil (mono-ok (- left 1) now)))))
+
+;; Realtime may be stepped, but 4096 back-to-back reads stay within a small window of the first one.
+(def wall-ok ((left i64) (w0 i64)) !io
+  (if (= left 0)
+    t
+    (let ((w (sys-wall-seconds)))
+      (if (or (< w (- w0 1)) (> w (+ w0 5))) nil (wall-ok (- left 1) w0)))))
+
+;; Return one flag per property so a failure names the broken clock.
+(def main () !io
+  (let* ((m0 (sys-time-ns))
+         (w0 (sys-wall-seconds))
+         (mono (mono-ok 4096 m0))
+         (wall (wall-ok 4096 w0))
+         (m1 (sys-time-ns))
+         (w1 (sys-wall-seconds))
+         (dm (/ (- m1 m0) 1000000000))
+         (dw (- w1 w0)))
+    (list mono wall (> w0 1600000000) (>= m1 m0) (<= dw (+ dm 2)) (<= dm (+ dw 2)))))

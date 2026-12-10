@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 HIGH-3 (Opus R16): a contravariant type-argument position reads its argument's effect claims in the
+;; OTHER polarity, so the unknown-versus-claim guards must read it that way too. `(Sink !e a)` consumes an `a`,
+;; so the HO below sits in `a` negatively and its own parameter, the `!pure` callback, is a promise the sink makes
+;; to whoever holds it: the sink itself picks the callback it hands the HO. Casting a `(Sink !dyn any)` into
+;; `(Sink !dyn HO)` forged that promise, and `pure-g`, a statically pure function, then ran `!io` uncharged
+;; (the cast compiled and the binary printed IO-SIDE-EFFECT-ESCAPED before this fix).
+(struct (Sink !e a) (f (fn (a) i64 !e)))
+
+;; Pure consumer trusting the `!pure` claim of the callback the sink hands it.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+;; The `!io` callback an `any` sink substitutes for the promised pure one.
+(def io-cb ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; A sink accepting anything, which calls what it is given with an effectful callback.
+(def mk-any-sink () -> (Sink !dyn any) (!io !dyn) (make-Sink (lambda ((h any)) (funcall h io-cb))))
+
+;; The unsound cast: a contravariant `any` argument must not pass for a claiming one.
+(def forge ((s (Sink !dyn any))) -> (Sink !dyn (fn ((fn (i64) i64 !pure)) i64 !dyn)) s)
+
+(def main () -> i64 (!io !dyn)
+  (funcall (Sink-f (forge (mk-any-sink))) pure-g))

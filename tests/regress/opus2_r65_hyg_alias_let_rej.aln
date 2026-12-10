@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-2): alien-eval reads an alias predicate unlowered, and its use-site hygiene check missed the
+;; `even-p` call in a typed `let` binder spec, so a parameter `even-p` waived `Sneak`; every compiled build rejects it.
+(def even-p ((x i64)) -> bool (fx= (fxmod x 2) 0))
+(type Sneak (i64 p (= (let (((a (i64 q (even-p q))) p)) a) p)))
+(def f ((x Sneak) (even-p (fn (i64) bool))) -> i64 x)
+(def main () -> i64 (f 3 (lambda ((z i64)) -> bool t)))

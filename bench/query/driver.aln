@@ -1,0 +1,124 @@
+#!/usr/bin/env alien-run
+;; Alien benchmark driver for sql, jsonpath, graphql, and diff.
+(import sql :as sql)
+(import jsonpath :as jp)
+(import graphql :as gql)
+(import diff :as df)
+(import crypto :as crypto)
+(import str :as s)
+(import result :as r)
+
+;; Unwraps a Result or aborts the benchmark arm on error.
+(def- require-ok ((res (r/Result any str))) -> any
+  (match res
+    ((r/Ok v) v)
+    ((r/Err e) (error e))))
+
+;; Appends one SQL row's tab-separated cell text to sb.
+(def- fmt-sql-row ((row (vec sql/SqlValue)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    (strbuf-push-byte! sb 10)
+    (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 9)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (sql/sql-value-text (at row i)))))
+      (fmt-sql-row row (fx+ i 1) n s2))))
+
+;; Appends all rows of one SQL result set.
+(def- fmt-sql-rows ((rows (list (vec sql/SqlValue))) (sb !strbuf)) -> !strbuf
+  (if (null rows)
+    sb
+    (fmt-sql-rows (cdr rows) (fmt-sql-row (car rows) 0 (len (car rows)) sb))))
+
+;; Appends every non-empty query result set (columns + rows) to sb.
+(def- fmt-sql-results ((rs (list sql/SqlResult)) (sb !strbuf)) -> !strbuf
+  (if (null rs)
+    sb
+    (let* ((res (car rs))
+           (cols (sql/sqlresult-columns res)))
+      (if (null cols)
+        (fmt-sql-results (cdr rs) sb)
+        (let* (((s1 !strbuf) (strbuf-push-str! sb (cat "# " (string-join cols "\t") "\n")))
+               ((s2 !strbuf) (fmt-sql-rows (sql/sqlresult-rows res) s1)))
+          (fmt-sql-results (cdr rs) s2))))))
+
+;; Runs the full SQL script on a fresh in-memory database and renders all SELECT outputs.
+(def- run-sql ((dir str)) -> str !fs-ro
+  (let* ((script (read-file (cat dir "/sql.sql")))
+         (run (require-ok (sql/sql-exec (sql/sql-open) script))))
+    (strbuf-to-str (fmt-sql-results (sql/sqlrun-results run) (strbuf-new 32768)))))
+
+;; Evaluates every JSONPath query line against doc and collects the result arrays.
+(def- run-jp-queries ((qs (list str)) (doc jp/JVal) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (null qs)
+    (reverse acc)
+    (let ((q (car qs)))
+      (if (fx= (len q) 0)
+        (run-jp-queries (cdr qs) doc acc)
+        (let ((vals (require-ok (jp/jpath-query q doc))))
+          (run-jp-queries (cdr qs) doc (cons (jp/jval-array vals) acc)))))))
+
+;; Parses the catalog JSON once, runs all JSONPath queries, and serializes the canonical result JSON.
+(def- run-jsonpath ((dir str)) -> str !fs-ro
+  (let* ((doc (require-ok (jp/jval-parse (read-file (cat dir "/catalog.json")))))
+         (qs (s/split-lines (read-file (cat dir "/jsonpath_queries.txt"))))
+         (res-arr (jp/jval-array (run-jp-queries qs doc nil))))
+    (require-ok (jp/jval-stringify res-arr))))
+
+;; Splits the GraphQL bundle on ASCII RS (0x1e) and parses, validates, and prints each document.
+(def- run-gql-docs ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((sep (bytes-find-byte src i 30))
+           (end (if (fx< sep 0) n sep))
+           (chunk (sub src i end))
+           (doc (require-ok (gql/gql-parse chunk)))
+           (errs (gql/gql-validate doc))
+           (printed (require-ok (gql/gql-print doc)))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! sb (len errs)) "\n"))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 printed) 10)))
+      (run-gql-docs src (if (fx< sep 0) n (fx+ sep 1)) n s2))))
+
+;; Runs parse + validate + canonical print on the GraphQL SDL + 500 queries bundle.
+(def- run-graphql ((dir str)) -> str !fs-ro
+  (let ((src (read-file (cat dir "/graphql.txt"))))
+    (run-gql-docs src 0 (len src) (strbuf-new (fx+ (len src) 65536)))))
+
+;; Computes the GNU-style unified diff between old-path and new-path.
+(def- run-diff ((old-path str) (new-path str)) -> str !fs-ro
+  (require-ok (df/unified-format "a" "b" (read-file old-path) (read-file new-path))))
+
+;; Verifies that patch applies cleanly to old-path and reproduces new-path byte-for-byte.
+(def- verify-patch-file ((old-path str) (new-path str) (patch-path str)) -> str !fs-ro
+  (let* ((old-s (read-file old-path))
+         (new-s (read-file new-path))
+         (patch-s (read-file patch-path))
+         (got (require-ok (df/unified-apply old-s patch-s))))
+    (if (equal got new-s) "PATCH_OK" (error "patch application did not reproduce target file"))))
+
+;; Computes a bounded 64-byte evenly spaced sample of payload for timed verification.
+(def- sample ((payload str) (n i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i 64)
+    (strbuf-to-str out)
+    (sample payload n (fx+ i 1) (strbuf-push-byte! out (byte payload (fx/ (fx* i (fx- n 1)) 63))))))
+
+;; Dispatches one benchmark workload or patch check, emitting a compact checksum or full verification output.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (cdr (sys-argv)))
+         (work (car args)))
+    (if (equal work "verify-patch")
+      (progn (print (verify-patch-file (nth 1 args) (nth 2 args) (nth 3 args))) 0)
+      (let* ((dir (cadr args))
+             (verify-path (nth 2 args))
+             (payload (cond
+                        ((equal work "sql") (run-sql dir))
+                        ((equal work "jsonpath") (run-jsonpath dir))
+                        ((equal work "graphql") (run-graphql dir))
+                        ((equal work "diff-5pct") (run-diff (cat dir "/diff5_old.txt") (cat dir "/diff5_new.txt")))
+                        ((equal work "diff-20pct") (run-diff (cat dir "/diff20_old.txt") (cat dir "/diff20_new.txt")))
+                        (t (error (cat "unknown workload: " work))))))
+        (if verify-path
+          (write-file verify-path payload)
+          (let ((n (len payload)))
+            (if (fx= n 0)
+              (error "benchmark produced empty payload")
+              (print (cat (str n) ":" (crypto/hex-encode (sample payload n 0 (strbuf-new 64))))))))
+        0))))

@@ -1,0 +1,1185 @@
+;;; lib/ml/cuda_ops.aln -- Pure Alien-S-GPU primitive kernel generator for CUDA ML ops.
+;;;
+;;; 100% pure (--caps none). Synthesizes and statically verifies Alien-S-GPU GirKernel
+;;; instances for every primitive op required to execute tensors, autograd, and MiniGPT
+;;; completely in VRAM on --backend cuda with zero host fallbacks.
+
+(module ml.cuda_ops
+  (import ml.gpu_ir :as ir)
+  (import ml.gpu_fe :as fe)
+  (import ml.gpu_verify :as gv)
+  (export cuda-op-block-1d
+          cuda-op-block-2d
+          cuda-op-grid-1d
+          cuda-op-grid-2d
+          cuda-op-grid-3d
+          cuda-op-dtype-p
+          cuda-op-fill-supported-p
+          cuda-op-arange-supported-p
+          cuda-op-unary-supported-p
+          cuda-op-binary-supported-p
+          cuda-op-binary-out-dtype
+          cuda-op-where-supported-p
+          cuda-op-cast-supported-p
+          cuda-op-copy-strided-supported-p
+          cuda-op-reduce-axis-supported-p
+          cuda-op-gather-supported-p
+          cuda-op-scatter-add-supported-p
+          cuda-op-scatter-add-uses-atomic-p
+          cuda-op-scatter-add-grid
+          cuda-op-gemm-supported-p
+          cuda-op-bmm-supported-p
+          cuda-op-supported-p
+          cuda-op-fill-kernel
+          cuda-op-arange-kernel
+          cuda-op-unary-kernel
+          cuda-op-binary-kernel
+          cuda-op-where-kernel
+          cuda-op-cast-kernel
+          cuda-op-copy-strided-kernel
+          cuda-op-reduce-axis-kernel
+          cuda-op-reduce-wide-sum-kernel
+          cuda-op-reduce-warp-kernel
+          cuda-op-reduce-block-kernel
+          cuda-op-gather-kernel
+          cuda-op-scatter-add-kernel
+          cuda-op-gemm-kernel
+          cuda-op-bmm-kernel
+          cuda-op-bf16-round-kernel
+          cuda-op-f16-round-kernel
+          unary-body-expr
+          binary-body-expr
+          cast-body-expr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module-private AST builder macros (Tier-1 cacheable, pure, flat)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a nested (fma x (fma x ... c_n c_{n-1}) ... c_0) Horner polynomial AST expression.
+  (defmacro horner-fma (x coeffs)
+    (let ((go (lambda (self acc cs)
+                (if (null cs)
+                  acc
+                  (self self (list 'list ''fma (list 'quote x) acc (car cs)) (cdr cs))))))
+      (go go (car coeffs) (cdr coeffs))))
+
+  ;; Builds a nested Alien-S-GPU (list 'if cond then else) chain from ((cond then) ...) and final else.
+  (defmacro ast-if-chain (clauses else-expr)
+    (let ((go (lambda (self xs)
+                (if (null xs)
+                  else-expr
+                  (let ((c (car xs)))
+                    (list 'list ''if (car c) (car (cdr c)) (self self (cdr xs))))))))
+      (go go clauses)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Block size constants, grid launch helpers, and dtype/op predicates
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the default 1D block width (64 threads, 2 warps) for elementwise/reduction kernels.
+  (def cuda-op-block-1d () -> i64
+    64)
+
+  ;; Returns the default 2D tile width (16x16 = 256 threads) for GEMM and BMM kernels.
+  (def cuda-op-block-2d () -> i64
+    16)
+
+  ;; Converts a nonnegative extent to CUDA block count without a rounding-add overflow.
+  (def- grid-axis ((n i64) (b i64) (max-grid i64)) -> i64
+    (cond
+      ((or (fx< n 0) (fx<= b 0)) (error "cuda_ops: negative extent or nonpositive block dimension"))
+      ((fx= n 0) 1)
+      (t
+       (let ((g (fx+ 1 (fx/ (fx- n 1) b))))
+         (if (fx<= g max-grid) g (error "cuda_ops: grid dimension exceeds CUDA limit"))))))
+
+  ;; Computes the grid for a CUDA block of at most 1024 threads.
+  (def cuda-op-grid-1d ((n i64) (bx i64)) -> (list i64)
+    (if (fx<= bx 1024)
+      (list (grid-axis n bx 2147483647) 1 1)
+      (error "cuda_ops: block has more than 1024 threads")))
+
+  ;; Builds a checked grid. The usual 16x16 tile uses shifts instead of two divisions.
+  (def- matrix-grid ((batch i64) (rows i64) (cols i64) (bx i64) (by i64)) -> (list i64)
+    (cond
+      ((or (fx< batch 0) (fx> batch 65535)) (error "cuda_ops: grid Z outside CUDA limit"))
+      ((and (fx= bx 16) (fx= by 16) (fx>= (fxor rows cols) 0) (fx<= rows 1048560) (fx<= cols 34359738352))
+       (list (if (fx= cols 0) 1 (fxshr (fx+ cols 15) 4))
+             (if (fx= rows 0) 1 (fxshr (fx+ rows 15) 4))
+             (if (fx= batch 0) 1 batch)))
+      ((and (fx> bx 0) (fx<= bx 1024) (fx> by 0) (fx<= by 1024) (fx<= (fx* bx by) 1024))
+       (list (grid-axis cols bx 2147483647) (grid-axis rows by 65535) (if (fx= batch 0) 1 batch)))
+      (t (error "cuda_ops: invalid 2D CUDA block dimensions"))))
+
+  ;; Computes a checked 2D grid, preserving one block for empty axes.
+  (def cuda-op-grid-2d ((rows i64) (cols i64) (bx i64) (by i64)) -> (list i64)
+    (matrix-grid 1 rows cols bx by))
+
+  ;; Computes a checked batched grid, including CUDA's smaller Y and Z limits.
+  (def cuda-op-grid-3d ((batch i64) (rows i64) (cols i64) (bx i64) (by i64)) -> (list i64)
+    (matrix-grid batch rows cols bx by))
+
+  ;; Returns t iff dt is a supported GPU IR scalar dtype.
+  (def cuda-op-dtype-p ((dt any)) -> bool
+    (ir/scalar-ty-p dt))
+
+  ;; Returns t iff dt is a numeric GPU IR scalar dtype (float or signed/unsigned int).
+  (def- numeric-dt-p ((dt any)) -> bool
+    (and (ir/scalar-ty-p dt) (not (eq dt 'bool))))
+
+  ;; Returns t iff dt is a floating-point dtype (f32 or f64).
+  (def- float-dt-p ((dt any)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64)))
+
+  ;; Returns t iff dt is a valid gather/scatter index dtype (i32 or i64).
+  (def- idx-dt-p ((dt any)) -> bool
+    (or (eq dt 'i32) (eq dt 'i64)))
+
+  ;; Returns t iff op is a relational comparison binary op returning bool.
+  (def- cmp-binop-p ((op any)) -> bool
+    (or (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
+
+  ;; Returns t iff op is a standard arithmetic binary op (excluding pow).
+  (def- arith-binop-p ((op any)) -> bool
+    (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div) (eq op 'max) (eq op 'min)))
+
+  ;; Returns t iff op is one of the 13 supported unary ops.
+  (def- unary-op-p ((op any)) -> bool
+    (or (eq op 'neg) (eq op 'abs) (eq op 'exp) (eq op 'log)
+        (eq op 'sqrt) (eq op 'rsqrt) (eq op 'sin) (eq op 'cos)
+        (eq op 'tanh) (eq op 'sigmoid) (eq op 'relu) (eq op 'silu) (eq op 'gelu)))
+
+  ;; Returns t iff op is a supported axis reduction op (sum, max, min, mean).
+  (def- reduce-op-p ((op any)) -> bool
+    (or (eq op 'sum) (eq op 'max) (eq op 'min) (eq op 'mean)))
+
+  ;; Returns t iff fill supports dtype dt.
+  (def cuda-op-fill-supported-p ((dt any)) -> bool
+    (cuda-op-dtype-p dt))
+
+  ;; Returns t iff arange supports dtype dt.
+  (def cuda-op-arange-supported-p ((dt any)) -> bool
+    (numeric-dt-p dt))
+
+  ;; Returns t iff unary op supports dtype dt.
+  (def cuda-op-unary-supported-p ((op any) (dt any)) -> bool
+    (cond
+      ((float-dt-p dt) (unary-op-p op))
+      ((or (eq dt 'i32) (eq dt 'i64))
+       (or (eq op 'neg) (eq op 'abs) (eq op 'relu)))
+      (t nil)))
+
+  ;; Returns t iff binary op supports input dtype dt.
+  (def cuda-op-binary-supported-p ((op any) (dt any)) -> bool
+    (cond
+      ((eq op 'pow) (float-dt-p dt))
+      ((arith-binop-p op) (numeric-dt-p dt))
+      ((or (eq op 'eq) (eq op 'ne)) (cuda-op-dtype-p dt))
+      ((or (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)) (numeric-dt-p dt))
+      (t nil)))
+
+  ;; Returns the output dtype of binary op on input dtype dt (bool for comparisons, else dt).
+  (def cuda-op-binary-out-dtype ((op sym) (dt sym)) -> sym
+    (if (cmp-binop-p op) 'bool dt))
+
+  ;; Returns t iff where supports branch dtype dt.
+  (def cuda-op-where-supported-p ((dt any)) -> bool
+    (cuda-op-dtype-p dt))
+
+  ;; Returns t iff cast supports converting from src-dt to dst-dt.
+  (def cuda-op-cast-supported-p ((src-dt any) (dst-dt any)) -> bool
+    (and (cuda-op-dtype-p src-dt) (cuda-op-dtype-p dst-dt)))
+
+  ;; Returns t iff copy-strided supports dtype dt and integer rank in [1, 6].
+  (def cuda-op-copy-strided-supported-p ((dt any) (rank any)) -> bool
+    (and (cuda-op-dtype-p dt)
+         (or (eq rank 1) (eq rank 2) (eq rank 3) (eq rank 4) (eq rank 5) (eq rank 6))))
+
+  ;; Returns t iff reduce-axis supports op on dtype dt.
+  (def cuda-op-reduce-axis-supported-p ((op any) (dt any)) -> bool
+    (and (reduce-op-p op) (numeric-dt-p dt)))
+
+  ;; Returns t iff gather supports value dtype dt and index dtype idx-dt.
+  (def cuda-op-gather-supported-p ((dt any) (idx-dt any)) -> bool
+    (and (cuda-op-dtype-p dt) (idx-dt-p idx-dt)))
+
+  ;; Returns t iff scatter-add supports value dtype dt and index dtype idx-dt.
+  (def cuda-op-scatter-add-supported-p ((dt any) (idx-dt any)) -> bool
+    (and (numeric-dt-p dt) (idx-dt-p idx-dt)))
+
+  ;; Returns t iff scatter-add for dt uses atomic global adds (requiring pre-zeroed out).
+  (def cuda-op-scatter-add-uses-atomic-p ((dt sym)) -> bool
+    (eq dt 'f32))
+
+  ;; Uses a fixed-width fast path when the extents bound every intermediate product.
+  (def cuda-op-scatter-add-grid ((dt sym) (outer i64) (dst-axis i64) (idx-axis i64) (inner i64)) -> (list i64)
+    (let* ((dims (fxor (fxor outer inner) (fxor dst-axis idx-axis)))
+           (axis (if (cuda-op-scatter-add-uses-atomic-p dt) idx-axis dst-axis)))
+      (cond
+        ((fx< dims 0) (error "cuda_ops: negative scatter-add extent"))
+        ;; 4095^3 fits within CUDA's X grid times the 64-thread block width.
+        ((fx<= dims 4095)
+         (let ((n (fx* (fx* outer axis) inner)))
+           (list (if (fx= n 0) 1 (fxshr (fx+ n 63) 6)) 1 1)))
+        (t
+         (let ((n (* outer axis inner)))
+           (if (<= n 137438953408)
+             (cuda-op-grid-1d n (cuda-op-block-1d))
+             (error "cuda_ops: scatter-add grid exceeds CUDA limit")))))))
+
+  ;; Returns t iff GEMM supports dtype dt (f32 or f64).
+  (def cuda-op-gemm-supported-p ((dt any)) -> bool
+    (float-dt-p dt))
+
+  ;; Returns t iff BMM supports dtype dt (f32 or f64).
+  (def cuda-op-bmm-supported-p ((dt any)) -> bool
+    (float-dt-p dt))
+
+  ;; Unified support check dispatching by op family symbol (fill, arange, unary, binary, etc.).
+  (def cuda-op-supported-p ((family sym) (arg1 any) (arg2 any)) -> bool
+    (cond
+      ((eq family 'fill) (cuda-op-fill-supported-p arg1))
+      ((eq family 'arange) (cuda-op-arange-supported-p arg1))
+      ((eq family 'unary) (cuda-op-unary-supported-p arg1 arg2))
+      ((eq family 'binary) (cuda-op-binary-supported-p arg1 arg2))
+      ((eq family 'where) (cuda-op-where-supported-p arg1))
+      ((eq family 'cast) (cuda-op-cast-supported-p arg1 arg2))
+      ((eq family 'copy-strided) (cuda-op-copy-strided-supported-p arg1 arg2))
+      ((eq family 'reduce-axis) (cuda-op-reduce-axis-supported-p arg1 arg2))
+      ((eq family 'gather) (cuda-op-gather-supported-p arg1 arg2))
+      ((eq family 'scatter-add) (cuda-op-scatter-add-supported-p arg1 arg2))
+      ((eq family 'gemm) (cuda-op-gemm-supported-p arg1))
+      ((eq family 'bmm) (cuda-op-bmm-supported-p arg1))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal AST construction and verification helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses and statically verifies a quoted Alien-S-GPU kernel AST, returning GirKernel.
+  (def- compile-and-verify ((ast any)) -> ir/GirKernel
+    (let ((pr (fe/parse-kernel ast)))
+      (if (not (eq (car pr) 'ok))
+        (error (cat "cuda_ops parse error: " (cdr pr)))
+        (let ((vr (gv/verify-kernel (cdr pr))))
+          (if (not (eq (car vr) 'ok))
+            (error (cat "cuda_ops verify error: " (cdr vr)))
+            (cdr vr))))))
+
+  ;; Builds a sanitized kernel name symbol by concatenating string parts.
+  (def- ksym ((parts (list str))) -> sym
+    (sym (string-join parts "")))
+
+  ;; Returns a typed zero literal DSL expression for scalar type dt.
+  (def- zero-expr ((dt sym)) -> any
+    (cond
+      ((eq dt 'bool) 'false)
+      ((float-dt-p dt) 0.0)
+      ((eq dt 'i32) 0)
+      (t (list 'cast dt 0))))
+
+  ;; Returns the standard 1D global thread index expression (i64).
+  (def- tid-1d-expr () -> any
+    '(+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x))))
+
+  ;; Returns a cast-to-i64 expression for an index value of type idx-dt.
+  (def- idx-to-i64-expr ((idx-dt sym) (e any)) -> any
+    (if (eq idx-dt 'i64) e (list 'cast 'i64 e)))
+
+  ;; Builds exact powers of two for f64 range reduction in logarithmic host work.
+  (def- f64-pow-nonneg ((e i64) (base f64) (acc f64)) -> f64
+    (cond
+      ((fx= e 0) acc)
+      ((fx= e 1) (f64* acc base))
+      (t (f64-pow-nonneg (fx/ e 2) (f64* base base)
+                         (if (fx= (fxand e 1) 0) acc (f64* acc base))))))
+
+  ;; Computes exact binary power of two 2^e in f64 for any integer e in [-512, 512].
+  (def- f64-pow2 ((e i64)) -> f64
+    (if (fx>= e 0)
+      (f64-pow-nonneg e 2.0 1.0)
+      (f64-pow-nonneg (fx- 0 e) 0.5 1.0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; High-accuracy f32/f64 math expression builders (pure GPU IR ops only)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds an Alien-S-GPU expression computing exp(arg) for f32 (exp2-approx) or f64 (Cody-Waite + Horner).
+  (def- exp-expr ((dt sym) (arg any)) -> any
+    (if (eq dt 'f32)
+      (list 'exp2-approx (list '* arg 1.4426950408889634))
+      (let ((p-ast (horner-fma r (1.6059043836821613e-10 2.08767569878681e-9 2.505210838544172e-8
+                                  2.7557319223985893e-7 2.755731922398589e-6 2.48015873015873e-5
+                                  0.0001984126984126984 0.001388888888888889 0.008333333333333333
+                                  0.041666666666666664 0.16666666666666666 0.5 1.0 1.0))))
+        (list 'let*
+              (list (list 'ex_x 'f64 arg)
+                    '(ex_out f64 0.0))
+              (ast-if-chain
+                (('(not (= ex_x ex_x)) '(set! ex_out ex_x))
+                 ('(> ex_x 709.782712893384) '(set! ex_out (/ 1.0 0.0)))
+                 ('(< ex_x -745.1332191019412) '(set! ex_out 0.0)))
+                (list 'let*
+                      (list '(inv_ln2 f64 1.4426950408889634)
+                            '(ln2_hi f64 0.6931471803691238)
+                            '(ln2_lo f64 1.9082149292705877e-10)
+                            '(scaled f64 (* ex_x inv_ln2))
+                            '(k i32 (cast i32 (if (>= scaled 0.0) (+ scaled 0.5) (- scaled 0.5))))
+                            '(kf f64 (cast f64 k))
+                            '(r f64 (fma kf -1.9082149292705877e-10 (fma kf -0.6931471803691238 ex_x)))
+                            (list 'p 'f64 p-ast)
+                            '(k1 i32 (/ k 2))
+                            '(k2 i32 (- k k1))
+                            '(s1 f64 1.0)
+                            '(b1 f64 (if (>= k1 0) 2.0 0.5))
+                            '(e1 i32 (abs k1))
+                            '(s2 f64 1.0)
+                            '(b2 f64 (if (>= k2 0) 2.0 0.5))
+                            '(e2 i32 (abs k2)))
+                      '(while (> e1 0)
+                         (if (!= (bit-and e1 1) 0)
+                           (set! s1 (* s1 b1)))
+                         (set! e1 (shr e1 1))
+                         (if (> e1 0)
+                           (set! b1 (* b1 b1))))
+                      '(while (> e2 0)
+                         (if (!= (bit-and e2 1) 0)
+                           (set! s2 (* s2 b2)))
+                         (set! e2 (shr e2 1))
+                         (if (> e2 0)
+                           (set! b2 (* b2 b2))))
+                      '(set! ex_out (* (* p s1) s2))))
+              'ex_out))))
+
+  ;; Builds one binary-search normalization step for f64 log(x) at exponent step p.
+  (def- log-f64-norm-step ((p i64)) -> (list any)
+    (let ((hi (f64-pow2 p))
+          (lo (f64-pow2 (fx- 0 p))))
+      (list
+        (list 'if (list '>= 'lg_m hi)
+              (list 'progn
+                    (list 'set! 'lg_m (list '* 'lg_m lo))
+                    (list 'set! 'lg_e (list '+ 'lg_e p))))
+        (list 'if (list '< 'lg_m lo)
+              (list 'progn
+                    (list 'set! 'lg_m (list '* 'lg_m hi))
+                    (list 'set! 'lg_e (list '- 'lg_e p)))))))
+
+  ;; Concatenates binary-search normalization steps for all exponent steps ps followed by tail.
+  (def- log-f64-norm-steps ((ps (list i64)) (tail (list any))) -> (list any)
+    (if (null ps)
+      tail
+      (append (log-f64-norm-step (car ps)) (log-f64-norm-steps (cdr ps) tail))))
+
+  ;; Builds an Alien-S-GPU expression computing log(arg) for f32 (log2-approx) or f64 (exact range reduction + atanh series).
+  (def- log-expr ((dt sym) (arg any)) -> any
+    (if (eq dt 'f32)
+      (list '* (list 'log2-approx arg) 0.6931471805599453)
+      (let* ((p512 (f64-pow2 512))
+             (m512 (f64-pow2 -512))
+             (tail-stmts
+               (list '(if (>= lg_m 2.0) (progn (set! lg_m (* lg_m 0.5)) (set! lg_e (+ lg_e 1))))
+                     '(if (< lg_m 1.0) (progn (set! lg_m (* lg_m 2.0)) (set! lg_e (- lg_e 1))))
+                     '(if (> lg_m 1.4142135623730951) (progn (set! lg_m (* lg_m 0.5)) (set! lg_e (+ lg_e 1))))))
+             (norm-stmts
+               (cons (list 'if (list '< 'lg_m m512)
+                           (list 'progn
+                                 (list 'set! 'lg_m (list '* 'lg_m p512))
+                                 '(set! lg_e (- lg_e 512))))
+                     (log-f64-norm-steps '(512 256 128 64 32 16 8 4 2) tail-stmts)))
+             (finish-stmt
+               (list 'let*
+                     (list '(u f64 (/ (- lg_m 1.0) (+ lg_m 1.0)))
+                           '(u2 f64 (* u u))
+                           (list 'poly 'f64
+                                 (horner-fma u2 (0.058823529411764705 0.06666666666666667 0.07692307692307693
+                                                 0.09090909090909091 0.1111111111111111 0.14285714285714285
+                                                 0.2 0.3333333333333333 1.0)))
+                           '(ln_m f64 (* (* 2.0 u) poly))
+                           '(ef f64 (cast f64 lg_e)))
+                     '(set! lg_out (fma ef 0.6931471803691238
+                                        (fma ef 1.9082149292705877e-10 ln_m))))))
+        (list 'let*
+              (list (list 'lg_x 'f64 arg)
+                    '(lg_out f64 0.0))
+              (ast-if-chain
+                (('(not (= lg_x lg_x)) '(set! lg_out lg_x))
+                 ('(< lg_x 0.0) '(set! lg_out (/ 0.0 0.0)))
+                 ('(= lg_x 0.0) '(set! lg_out (/ -1.0 0.0)))
+                 ('(> lg_x 1.7976931348623157e308) '(set! lg_out lg_x)))
+                (cons 'let*
+                      (cons '((lg_m f64 lg_x) (lg_e i32 0))
+                            (append norm-stmts (list finish-stmt)))))
+              'lg_out))))
+
+  ;; Builds an Alien-S-GPU expression computing sin(arg) or cos(arg) via pi/2 Cody-Waite reduction and Horner polynomial.
+  (def- trig-expr ((dt sym) (is-cos bool) (arg any)) -> any
+    (let* ((npio2-1 (if (eq dt 'f32) -1.5703125 -1.5707963267341256))
+           (npio2-2 (if (eq dt 'f32) -0.0004837512969970703 -6.077100506303966e-11))
+           (npio2-3 (if (eq dt 'f32) -7.549789948768648e-8 -2.0222662487959506e-21))
+           (max-arg (if (eq dt 'f32) 1000000.0 100000000.0))
+           (sin-poly
+             (list '* 'tr_r
+                   (if (eq dt 'f32)
+                     (horner-fma tr_r2 (2.755731922398589e-6 -0.0001984126984126984 0.008333333333333333 -0.16666666666666666 1.0))
+                     (horner-fma tr_r2 (-7.647163731819816e-13 1.6059043836821613e-10 -2.505210838544172e-8
+                                        2.755731922398589e-6 -0.0001984126984126984 0.008333333333333333 -0.16666666666666666 1.0)))))
+           (cos-poly
+             (if (eq dt 'f32)
+               (horner-fma tr_r2 (2.48015873015873e-5 -0.001388888888888889 0.041666666666666664 -0.5 1.0))
+               (horner-fma tr_r2 (4.779477332387385e-14 -1.1470745597729725e-11 2.08767569878681e-9
+                                  -2.7557319223985893e-7 2.48015873015873e-5 -0.001388888888888889 0.041666666666666664 -0.5 1.0))))
+           (q-expr (if is-cos '(bit-and (+ tr_k 1) 3) '(bit-and tr_k 3))))
+      (list 'let*
+            (list (list 'tr_x dt arg)
+                  (list 'tr_out dt 0.0))
+            (ast-if-chain
+              (('(not (= tr_x tr_x)) '(set! tr_out tr_x))
+               ((list '> '(abs tr_x) max-arg) '(set! tr_out (/ 0.0 0.0))))
+              (list 'let*
+                    (list (list 'tr_s dt '(* tr_x 0.6366197723675814))
+                          '(tr_k i32 (cast i32 (if (>= tr_s 0.0) (+ tr_s 0.5) (- tr_s 0.5))))
+                          (list 'tr_kf dt (list 'cast dt 'tr_k))
+                          (list 'tr_r dt
+                                (list 'fma 'tr_kf npio2-3
+                                      (list 'fma 'tr_kf npio2-2
+                                            (list 'fma 'tr_kf npio2-1 'tr_x))))
+                          (list 'tr_r2 dt '(* tr_r tr_r))
+                          (list 'tr_sin dt sin-poly)
+                          (list 'tr_cos dt cos-poly)
+                          (list 'tr_q 'i32 q-expr)
+                          (list 'tr_mag dt '(if (= (bit-and tr_q 1) 0) tr_sin tr_cos)))
+                    '(set! tr_out (if (= (bit-and tr_q 2) 0) tr_mag (neg tr_mag)))))
+            'tr_out)))
+
+  ;; Builds an Alien-S-GPU expression computing unary op on variable symbol x of type dt.
+  (def unary-body-expr ((op sym) (dt sym) (x sym)) -> any
+    (cond
+      ((eq op 'neg) (list 'neg x))
+      ((eq op 'abs) (list 'abs x))
+      ((eq op 'relu) (list 'max x (zero-expr dt)))
+      ((eq op 'sqrt) (list 'sqrt x))
+      ((eq op 'rsqrt) (list '/ 1.0 (list 'sqrt x)))
+      ((eq op 'exp) (exp-expr dt x))
+      ((eq op 'log) (log-expr dt x))
+      ((eq op 'sin) (trig-expr dt nil x))
+      ((eq op 'cos) (trig-expr dt t x))
+      ((eq op 'sigmoid)
+       (list 'if (list '>= x 0.0)
+             (list '/ 1.0 (list '+ 1.0 (exp-expr dt (list 'neg x))))
+             (list 'let (list (list 'sg_e dt (exp-expr dt x)))
+                   '(/ sg_e (+ 1.0 sg_e)))))
+      ((eq op 'silu)
+       (list '* x
+             (list 'if (list '>= x 0.0)
+                   (list '/ 1.0 (list '+ 1.0 (exp-expr dt (list 'neg x))))
+                   (list 'let (list (list 'sl_e dt (exp-expr dt x)))
+                         '(/ sl_e (+ 1.0 sl_e))))))
+      ((eq op 'tanh)
+       (list 'if (list '>= x 0.0)
+             (list 'let (list (list 'th_e dt (exp-expr dt (list '* -2.0 x))))
+                   '(/ (- 1.0 th_e) (+ 1.0 th_e)))
+             (list 'let (list (list 'th_e dt (exp-expr dt (list '* 2.0 x))))
+                   '(/ (- th_e 1.0) (+ th_e 1.0)))))
+      ((eq op 'gelu)
+       (list 'let*
+             (list (list 'gl_az dt (list '* (list 'abs x) 0.7071067811865475))
+                   (list 'gl_t dt '(/ 1.0 (fma 0.3275911 gl_az 1.0)))
+                   (list 'gl_p dt
+                         (list '* 'gl_t (horner-fma gl_t (1.061405429 -1.453152027 1.421413741 -0.284496736 0.254829592))))
+                   (list 'gl_erfc dt (list '* 'gl_p (exp-expr dt '(neg (* gl_az gl_az))))))
+             (list 'if (list '>= x 0.0)
+                   (list '* (list '* 0.5 x) '(- 2.0 gl_erfc))
+                   (list '* (list '* 0.5 x) 'gl_erfc))))
+      (t (error (cat "cuda_ops: unsupported unary op: " (str op))))))
+
+  ;; Builds an Alien-S-GPU expression computing pow(a, b) for f32 or f64 with the IEEE-754 / C99
+  ;; Annex F special cases of math_pure pow: NaN operands, signed zeros, infinities, and negative bases.
+  (def- pow-expr ((dt sym) (a sym) (b sym)) -> any
+    (let* ((pos-pow
+             (if (eq dt 'f32)
+               (list 'exp2-approx (list '* b (list 'log2-approx a)))
+               (exp-expr 'f64 (list '* b (log-expr 'f64 a)))))
+           (abs-pow
+             (if (eq dt 'f32)
+               (list 'exp2-approx (list '* b (list 'log2-approx (list 'abs a))))
+               (exp-expr 'f64 (list '* b (log-expr 'f64 (list 'abs a))))))
+           ;; Every finite |b| at or above 2^24 (f32) / 2^53 (f64) is an even integer.
+           (int-lim (if (eq dt 'f32) 16777216.0 9007199254740992.0))
+           ;; Classifies b without casting NaN or out-of-range values (which would raise a cast fault).
+           (classify-b
+             (list 'if (list '< 'pw_ab int-lim)
+                   (list 'let (list (list 'pw_bi 'i64 (list 'cast 'i64 b)))
+                         (list 'if (list '= (list 'cast dt 'pw_bi) b)
+                               '(progn
+                                  (set! pw_isint 1)
+                                  (if (!= (bit-and pw_bi (cast i64 1)) (cast i64 0))
+                                    (set! pw_odd 1)))))
+                   (list 'if (list '>= 'pw_ab int-lim) '(set! pw_isint 1))))
+           ;; pow(+-0, b): +-inf for b < 0, +-0 for b > 0, negative only for -0 with odd integer b.
+           (zero-base
+             (list 'let (list (list 'pw_negodd 'i32 (list 'if (list '< (list '/ 1.0 a) 0.0) 'pw_odd 0)))
+                   (list 'if (list '< b 0.0)
+                         '(if (= pw_negodd 1) (set! pw_out (neg pw_inf)) (set! pw_out pw_inf))
+                         '(if (= pw_negodd 1) (set! pw_out (neg 0.0)) (set! pw_out 0.0)))))
+           ;; pow(-1, b): 1 for b = +-inf, +-1 for integer b, NaN otherwise.
+           (neg-one-base
+             '(if (= pw_ab pw_inf)
+                (set! pw_out 1.0)
+                (if (= pw_isint 1)
+                  (if (= pw_odd 1) (set! pw_out -1.0) (set! pw_out 1.0))
+                  (set! pw_out (/ 0.0 0.0)))))
+           ;; pow(a < 0, +-inf) depends only on whether |a| exceeds 1.
+           (inf-exp
+             (list 'if (list '> (list 'abs a) 1.0)
+                   (list 'if (list '> b 0.0) '(set! pw_out pw_inf) '(set! pw_out 0.0))
+                   (list 'if (list '> b 0.0) '(set! pw_out 0.0) '(set! pw_out pw_inf))))
+           ;; pow(-inf, b) for finite b, then negative finite bases (integer b only).
+           (neg-base
+             (list 'if (list '= a '(neg pw_inf))
+                   (list 'if (list '> b 0.0)
+                         '(if (= pw_odd 1) (set! pw_out (neg pw_inf)) (set! pw_out pw_inf))
+                         '(if (= pw_odd 1) (set! pw_out (neg 0.0)) (set! pw_out 0.0)))
+                   (list 'if '(= pw_isint 1)
+                         (list 'let (list (list 'pw_mag dt abs-pow))
+                               '(if (= pw_odd 1)
+                                  (set! pw_out (neg pw_mag))
+                                  (set! pw_out pw_mag)))
+                         '(set! pw_out (/ 0.0 0.0))))))
+      (list 'let (list (list 'pw_out dt 0.0)
+                       (list 'pw_ab dt (list 'abs b))
+                       (list 'pw_inf dt '(/ 1.0 0.0))
+                       '(pw_isint i32 0)
+                       '(pw_odd i32 0))
+            classify-b
+            (ast-if-chain
+              (((list '= b 0.0) '(set! pw_out 1.0))
+               ((list '= a 1.0) '(set! pw_out 1.0))
+               ((list 'not (list '= a a)) (list 'set! 'pw_out a))
+               ((list 'not (list '= b b)) (list 'set! 'pw_out b))
+               ((list '> a 0.0) (list 'set! 'pw_out pos-pow))
+               ((list '= a 0.0) zero-base)
+               ((list '= a -1.0) neg-one-base)
+               ('(= pw_ab pw_inf) inf-exp))
+              neg-base)
+            'pw_out)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Fill kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies a fill kernel: out[i] = val for i < n.
+  (def cuda-op-fill-kernel ((dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-fill-supported-p dt))
+      (error (cat "cuda-op-fill-kernel: unsupported dtype " (str dt)))
+      (compile-and-verify
+        (list 'def-kernel (ksym (list "cuda_op_fill_" (str dt)))
+              (list (list 'out (list 'slice dt 'global 'mut))
+                    (list 'val dt)
+                    '(n i64))
+              (list ':block (list (cuda-op-block-1d) 1 1))
+              (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
+                    '(if (< idx n)
+                       (put! out idx val)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Arange kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies an arange kernel: out[i] = start + i * step for i < n.
+  (def cuda-op-arange-kernel ((dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-arange-supported-p dt))
+      (error (cat "cuda-op-arange-kernel: unsupported dtype " (str dt)))
+      (let ((idx-dt-expr (if (eq dt 'i64) 'idx (list 'cast dt 'idx))))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_arange_" (str dt)))
+                (list (list 'out (list 'slice dt 'global 'mut))
+                      (list 'start dt)
+                      (list 'step dt)
+                      '(n i64))
+                (list ':block (list (cuda-op-block-1d) 1 1))
+                (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
+                      (list 'if '(< idx n)
+                            (list 'put! 'out 'idx (list '+ 'start (list '* idx-dt-expr 'step))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Unary elementwise kernels (all 13 ops)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies a unary elementwise kernel: out[i] = op(x[i]) for i < n.
+  (def cuda-op-unary-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-unary-supported-p op dt))
+      (error (cat "cuda-op-unary-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (compile-and-verify
+        (list 'def-kernel (ksym (list "cuda_op_unary_" (str op) "_" (str dt)))
+              (list (list 'x (list 'slice dt 'global))
+                    (list 'out (list 'slice dt 'global 'mut))
+                    '(n i64))
+              (list ':block (list (cuda-op-block-1d) 1 1))
+              (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
+                    (list 'if '(< idx n)
+                          (list 'let (list (list 'v dt '(at x idx)))
+                                (list 'put! 'out 'idx (unary-body-expr op dt 'v)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Binary elementwise kernels (arithmetic + comparisons)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maps a binary op symbol to its Alien-S-GPU expression on operands a and b.
+  (def binary-body-expr ((op sym) (dt sym) (a sym) (b sym)) -> any
+    (cond
+      ((eq op 'add) (list '+ a b))
+      ((eq op 'sub) (list '- a b))
+      ((eq op 'mul) (list '* a b))
+      ((eq op 'div) (list '/ a b))
+      ((eq op 'max) (list 'max a b))
+      ((eq op 'min) (list 'min a b))
+      ((eq op 'pow) (pow-expr dt a b))
+      ((eq op 'eq) (list '= a b))
+      ((eq op 'ne) (list '!= a b))
+      ((eq op 'lt) (list '< a b))
+      ((eq op 'le) (list '<= a b))
+      ((eq op 'gt) (list '> a b))
+      ((eq op 'ge) (list '>= a b))
+      (t (error (cat "cuda_ops: unsupported binary op: " (str op))))))
+
+  ;; Builds and verifies a binary elementwise kernel (with automatic 1-element broadcast).
+  (def cuda-op-binary-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-binary-supported-p op dt))
+      (error (cat "cuda-op-binary-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (let ((out-dt (cuda-op-binary-out-dtype op dt)))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_binary_" (str op) "_" (str dt)))
+                (list (list 'a (list 'slice dt 'global))
+                      (list 'b (list 'slice dt 'global))
+                      (list 'out (list 'slice out-dt 'global 'mut))
+                      '(n i64))
+                (list ':block (list (cuda-op-block-1d) 1 1))
+                (list 'let*
+                      (list (list 'idx 'i64 (tid-1d-expr))
+                            '(ai i64 (if (= (len a) (cast i64 1)) (cast i64 0) idx))
+                            '(bi i64 (if (= (len b) (cast i64 1)) (cast i64 0) idx)))
+                      (list 'if '(< idx n)
+                            (list 'let (list (list 'va dt '(at a ai))
+                                             (list 'vb dt '(at b bi)))
+                                  (list 'put! 'out 'idx (binary-body-expr op dt 'va 'vb))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Ternary where kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies an elementwise where kernel: out[i] = cond[i] ? a[i] : b[i] (with 1-elem broadcast).
+  (def cuda-op-where-kernel ((dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-where-supported-p dt))
+      (error (cat "cuda-op-where-kernel: unsupported dtype " (str dt)))
+      (compile-and-verify
+        (list 'def-kernel (ksym (list "cuda_op_where_" (str dt)))
+              (list '(cond (slice bool global))
+                    (list 'a (list 'slice dt 'global))
+                    (list 'b (list 'slice dt 'global))
+                    (list 'out (list 'slice dt 'global 'mut))
+                    '(n i64))
+              (list ':block (list (cuda-op-block-1d) 1 1))
+              (list 'let*
+                    (list (list 'idx 'i64 (tid-1d-expr))
+                          '(ci i64 (if (= (len cond) (cast i64 1)) (cast i64 0) idx))
+                          '(ai i64 (if (= (len a) (cast i64 1)) (cast i64 0) idx))
+                          '(bi i64 (if (= (len b) (cast i64 1)) (cast i64 0) idx)))
+                    '(if (< idx n)
+                       (put! out idx (if (at cond ci) (at a ai) (at b bi)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Elementwise cast kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a verified Alien-S-GPU conversion expression from src-dt to dst-dt (handling bool<->float safely).
+  (def cast-body-expr ((src-dt sym) (dst-dt sym) (v sym)) -> any
+    (cond
+      ((eq src-dt dst-dt) v)
+      ((and (eq src-dt 'bool) (float-dt-p dst-dt))
+       (list 'if v 1.0 0.0))
+      ((and (float-dt-p src-dt) (eq dst-dt 'bool))
+       (list '!= v 0.0))
+      (t (list 'cast dst-dt v))))
+
+  ;; Builds and verifies an elementwise cast kernel between any pair of supported scalar dtypes.
+  (def cuda-op-cast-kernel ((src-dt sym) (dst-dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-cast-supported-p src-dt dst-dt))
+      (error (cat "cuda-op-cast-kernel: unsupported cast " (str src-dt) " -> " (str dst-dt)))
+      (compile-and-verify
+        (list 'def-kernel (ksym (list "cuda_op_cast_" (str src-dt) "_" (str dst-dt)))
+              (list (list 'in (list 'slice src-dt 'global))
+                    (list 'out (list 'slice dst-dt 'global 'mut))
+                    '(n i64))
+              (list ':block (list (cuda-op-block-1d) 1 1))
+              (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
+                    (list 'if '(< idx n)
+                          (list 'let (list (list 'v src-dt '(at in idx)))
+                                (list 'put! 'out 'idx (cast-body-expr src-dt dst-dt 'v)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. N-D strided / broadcast / transpose / slice / concat copy kernel (rank 1..6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a list of i64 scalar parameter declarations (pfx0..pfx{rank-1}).
+  (def- make-indexed-i64-params ((pfx str) (i i64) (rank i64) (acc (list any))) -> (list any)
+    (if (fx>= i rank)
+      (reverse acc)
+      (make-indexed-i64-params pfx (fx+ i 1) rank
+                               (cons (list (ksym (list pfx (str i))) 'i64) acc))))
+
+  ;; Builds statements decomposing rem into coordinates from dim k down to 0 and updating si/di.
+  (def- make-strided-decomp-stmts ((k i64) (acc (list any))) -> (list any)
+    (let ((ck (ksym (list "c" (str k))))
+          (dk (ksym (list "d" (str k))))
+          (isk (ksym (list "is" (str k))))
+          (osk (ksym (list "os" (str k)))))
+      (if (fx= k 0)
+        (reverse
+          (cons '(put! out di (at in si))
+                (cons (list 'set! 'di (list '+ 'di (list '* 'rem osk)))
+                      (cons (list 'set! 'si (list '+ 'si (list '* 'rem isk))) acc))))
+        (let ((step-stmt
+                (list 'let (list (list ck 'i64 (list '% 'rem dk)))
+                      (list 'set! 'rem (list '/ 'rem dk))
+                      (list 'set! 'si (list '+ 'si (list '* ck isk)))
+                      (list 'set! 'di (list '+ 'di (list '* ck osk))))))
+          (make-strided-decomp-stmts (fx- k 1) (cons step-stmt acc))))))
+
+  ;; Builds and verifies an N-D strided copy kernel for dtype dt and rank in [1, 6].
+  ;; Parameters: (in, out, out_numel, in_off, out_off, d0..d{r-1}, is0..is{r-1}, os0..os{r-1}).
+  (def cuda-op-copy-strided-kernel ((dt sym) (rank i64)) -> ir/GirKernel
+    (if (not (cuda-op-copy-strided-supported-p dt rank))
+      (error (cat "cuda-op-copy-strided-kernel: unsupported dt/rank " (str dt) "/" (str rank)))
+      (let* ((d-params (make-indexed-i64-params "d" 0 rank nil))
+             (is-params (make-indexed-i64-params "is" 0 rank nil))
+             (os-params (make-indexed-i64-params "os" 0 rank nil))
+             (params (append (list (list 'in (list 'slice dt 'global))
+                                   (list 'out (list 'slice dt 'global 'mut))
+                                   '(out_numel i64)
+                                   '(in_off i64)
+                                   '(out_off i64))
+                             (append d-params (append is-params os-params))))
+             (decomp-stmts (make-strided-decomp-stmts (fx- rank 1) nil)))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_copy_strided_" (str dt) "_r" (str rank)))
+                params
+                (list ':block (list (cuda-op-block-1d) 1 1))
+                (list 'let (list (list 'idx 'i64 (tid-1d-expr)))
+                      (list 'if '(< idx out_numel)
+                            (cons 'let
+                                  (cons '((rem i64 idx) (si i64 in_off) (di i64 out_off))
+                                        decomp-stmts)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. General axis reduction kernel (sum, max, min, mean)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies a general axis reduction kernel over (in, out, outer, axis_len, inner).
+  (def cuda-op-reduce-axis-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-reduce-axis-supported-p op dt))
+      (error (cat "cuda-op-reduce-axis-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (let* ((z (zero-expr dt))
+             ;; Match the pure f32 sum: round only when writing the result, not after each addition.
+             (acc-dt (if (eq dt 'f32) 'f64 dt))
+             (axis-dt (if (eq acc-dt 'i64) 'axis_len (list 'cast acc-dt 'axis_len)))
+             (reduce-body
+               (cond
+                 ((or (eq op 'sum) (eq op 'mean))
+                  (let* ((val (if (eq op 'sum) 'acc (list '/ 'acc axis-dt)))
+                         (store `(put! out idx ,(if (eq dt acc-dt) val `(cast ,dt ,val)))))
+                    `(let* ((acc ,acc-dt ,(zero-expr acc-dt))
+                            (pos i64 base)
+                            (k i64 (cast i64 0)))
+                       (while (< k axis_len)
+                         (set! acc (+ acc ,(if (eq dt acc-dt) '(at in pos) `(cast ,acc-dt (at in pos)))))
+                         (set! pos (+ pos inner))
+                         (set! k (+ k (cast i64 1))))
+                       ,(if (eq op 'sum) store `(if (> axis_len (cast i64 0)) ,store (put! out idx ,z))))))
+                 (t
+                  (let ((comb (if (eq op 'max) 'max 'min)))
+                    (list 'if '(> axis_len (cast i64 0))
+                          (list 'let*
+                                (list (list 'acc dt '(at in base))
+                                      '(pos i64 (+ base inner))
+                                      '(k i64 (cast i64 1)))
+                                (list 'while '(< k axis_len)
+                                      (list 'set! 'acc (list comb 'acc '(at in pos)))
+                                      '(set! pos (+ pos inner))
+                                      '(set! k (+ k (cast i64 1))))
+                                '(put! out idx acc))))))))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_reduce_" (str op) "_" (str dt)))
+                (list (list 'in (list 'slice dt 'global))
+                      (list 'out (list 'slice dt 'global 'mut))
+                      '(outer i64)
+                      '(axis_len i64)
+                      '(inner i64))
+                (list ':block (list (cuda-op-block-1d) 1 1))
+                (list 'let*
+                      (list (list 'idx 'i64 (tid-1d-expr))
+                            '(total i64 (* outer inner)))
+                      (list 'if '(and (< idx total) (> inner (cast i64 0)))
+                            (list 'let*
+                                  '((o i64 (/ idx inner))
+                                    (o_inner i64 (* o inner))
+                                    (i i64 (- idx o_inner))
+                                    (base i64 (+ (* o_inner axis_len) i)))
+                                  reduce-body))))))))
+
+  ;; Builds unrolled shared-memory tree-reduction steps from stride s down to 1.
+  (def- make-smem-tree-fold ((comb sym) (s i64)) -> (list any)
+    (if (fx<= s 0)
+      nil
+      (cons (list 'if (list '< 'tid s)
+                  (list 'shared-put! 'sdata 'tid
+                        (list comb '(shared-at sdata tid) (list 'shared-at 'sdata (list '+ 'tid s)))))
+            (cons '(sync-threads)
+                  (make-smem-tree-fold comb (fx/ s 2))))))
+
+  ;; Builds unrolled warp-shfl-down fold statements for each stride in deltas.
+  (def- make-warp-shfl-fold ((comb sym) (deltas (list i64))) -> (list any)
+    (if (null deltas)
+      nil
+      (cons (list 'set! 'acc (list comb 'acc (list 'warp-shfl-down 'acc (car deltas))))
+            (make-warp-shfl-fold comb (cdr deltas)))))
+
+  ;; Builds and verifies a parallel axis reduction kernel for nt threads (32 or 128).
+  (def- make-parallel-reduce-kernel ((op sym) (dt sym) (acc-dt sym) (nt i64) (kprefix str)
+                                     (hdr any) (finish-stmts (list any))) -> ir/GirKernel
+    (let ((comb (if (eq op 'sum) '+ 'max))
+          (value (if (eq dt acc-dt) '(at in pos) `(cast ,acc-dt (at in pos)))))
+      (compile-and-verify
+        (list 'def-kernel (ksym (list kprefix (str op) "_" (str dt)))
+              (list (list 'in (list 'slice dt 'global))
+                    (list 'out (list 'slice dt 'global 'mut))
+                    '(outer i64)
+                    '(axis_len i64)
+                    '(inner i64))
+              hdr
+              (list 'let*
+                    '((tid i32 (tid-x))
+                      (tid64 i64 (cast i64 tid))
+                      (idx i64 (cast i64 (bid-x)))
+                      (total i64 (* outer inner)))
+                    (list 'if (list 'and '(< idx total) (list 'and '(> inner (cast i64 0)) (list '>= 'axis_len (list 'cast 'i64 nt))))
+                          (cons 'let*
+                                (cons (list '(o i64 (/ idx inner))
+                                            '(o_inner i64 (* o inner))
+                                            '(i i64 (- idx o_inner))
+                                            '(base i64 (+ (* o_inner axis_len) i))
+                                            (list 'step 'i64 (list '* (list 'cast 'i64 nt) 'inner))
+                                            '(pos i64 (+ base (* tid64 inner)))
+                                            (list 'acc acc-dt value)
+                                            (list 'k 'i64 (list '+ 'tid64 (list 'cast 'i64 nt))))
+                                      (cons (list 'while '(< k axis_len)
+                                                  '(set! pos (+ pos step))
+                                                  (list 'set! 'acc (list comb 'acc value))
+                                                  (list 'set! 'k (list '+ 'k (list 'cast 'i64 nt))))
+                                            finish-stmts)))))))))
+
+  ;; Builds and verifies a 1-warp (32-thread) parallel axis reduction kernel for f32/f64 (axis_len >= 32).
+  (def cuda-op-reduce-warp-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
+      (error (cat "cuda-op-reduce-warp-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (let* ((comb (if (eq op 'sum) '+ 'max))
+             (use-shfl (eq dt 'f32))
+             (hdr (if use-shfl
+                    '(:block (32 1 1))
+                    (list ':block '(32 1 1) ':smem (list (list 'sdata dt 32)))))
+             (finish-stmts
+               (if use-shfl
+                 (append (make-warp-shfl-fold comb '(16 8 4 2 1))
+                         (list '(if (= tid 0) (put! out idx acc))))
+                 (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                         (append (make-smem-tree-fold comb 16)
+                                 (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
+        (make-parallel-reduce-kernel op dt dt 32 "cuda_op_reduce_warp_" hdr finish-stmts))))
+
+  ;; Builds and verifies a 4-warp (128-thread) block-parallel axis reduction kernel for f32/f64 (axis_len >= 128).
+  (def cuda-op-reduce-block-kernel ((op sym) (dt sym)) -> ir/GirKernel
+    (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (or (eq op 'sum) (eq op 'max))))
+      (error (cat "cuda-op-reduce-block-kernel: unsupported op/dtype " (str op) "/" (str dt)))
+      (let* ((comb (if (eq op 'sum) '+ 'max))
+             (use-shfl (eq dt 'f32))
+             (hdr (list ':block '(128 1 1) ':smem (list (list 'sdata dt 128))))
+             (finish-stmts
+               (if use-shfl
+                 (append (make-warp-shfl-fold comb '(16 8 4 2 1))
+                         (list '(shared-put! sdata tid acc)
+                               '(sync-threads)
+                               (list 'if '(= tid 0)
+                                     (list 'put! 'out 'idx
+                                           (list comb
+                                                 (list comb '(shared-at sdata 0) '(shared-at sdata 32))
+                                                 (list comb '(shared-at sdata 64) '(shared-at sdata 96)))))))
+                 (append (list '(shared-put! sdata tid acc) '(sync-threads))
+                         (append (make-smem-tree-fold comb 64)
+                                 (list '(if (= tid 0) (put! out idx (shared-at sdata 0)))))))))
+        (make-parallel-reduce-kernel op dt dt 128 "cuda_op_reduce_blk_" hdr finish-stmts))))
+
+  ;; Reduces a large contiguous f32 sum with a fixed f64 tree and a single final narrowing.
+  (def cuda-op-reduce-wide-sum-kernel () -> ir/GirKernel
+    (make-parallel-reduce-kernel 'sum 'f32 'f64 128 "cuda_op_reduce_wide_"
+      '(:block (128 1 1) :smem ((sdata f64 128)))
+      (append '((shared-put! sdata tid acc) (sync-threads))
+              (append (make-smem-tree-fold '+ 64)
+                      '((if (= tid 0) (put! out idx (cast f32 (+ 0.0 (shared-at sdata 0))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Gather kernel
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies a general axis gather kernel over (src, idx, out, outer, src_axis, idx_axis, inner).
+  (def cuda-op-gather-kernel ((dt sym) (idx-dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-gather-supported-p dt idx-dt))
+      (error (cat "cuda-op-gather-kernel: unsupported dt/idx-dt " (str dt) "/" (str idx-dt)))
+      (let ((k-expr (idx-to-i64-expr idx-dt '(at idx j)))
+            (z (zero-expr dt)))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_gather_" (str dt) "_" (str idx-dt)))
+                (list (list 'src (list 'slice dt 'global))
+                      (list 'idx (list 'slice idx-dt 'global))
+                      (list 'out (list 'slice dt 'global 'mut))
+                      '(outer i64)
+                      '(src_axis i64)
+                      '(idx_axis i64)
+                      '(inner i64))
+                (list ':block (list (cuda-op-block-1d) 1 1))
+                (list 'let*
+                      (list (list 'tid 'i64 (tid-1d-expr))
+                            '(total i64 (* (* outer idx_axis) inner)))
+                      (list 'if '(and (> outer (cast i64 0)) (<= outer (cast i64 2147483647))
+                                      (>= src_axis (cast i64 0)) (<= src_axis (cast i64 2147483647))
+                                      (> idx_axis (cast i64 0)) (<= idx_axis (cast i64 2147483647))
+                                      (> inner (cast i64 0)) (<= inner (cast i64 2147483647))
+                                      (or (= outer (cast i64 1))
+                                          (and (<= (* idx_axis inner) (cast i64 2147483647))
+                                               (<= (* src_axis inner) (cast i64 2147483647))))
+                                      (>= (len idx) idx_axis)
+                                      (>= (len out) total)
+                                      (>= (len src) (* outer (* src_axis inner)))
+                                      (< tid total))
+                            (list 'let*
+                                  (list '(i i64 (% tid inner))
+                                        '(tmp i64 (/ tid inner))
+                                        '(j i64 (% tmp idx_axis))
+                                        '(o i64 (/ tmp idx_axis))
+                                        (list 'k 'i64 k-expr))
+                                  (list 'if '(and (>= k (cast i64 0)) (< k src_axis))
+                                        '(put! out tid (at src (+ (* (+ (* o src_axis) k) inner) i)))
+                                        (list 'put! 'out 'tid z))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. Scatter-add kernel (atomic for f32, deterministic per-output loop otherwise)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds and verifies a race-free scatter-add kernel over (src, idx, out, outer, dst_axis, idx_axis, inner).
+  ;; Uses atomic-add for f32 (caller pre-zeros out, grid covers outer*idx_axis*inner) and a deterministic
+  ;; per-output reduction loop for f64/i32/u32/i64/u64 (grid covers outer*dst_axis*inner).
+  (def cuda-op-scatter-add-kernel ((dt sym) (idx-dt sym)) -> ir/GirKernel
+    (if (not (cuda-op-scatter-add-supported-p dt idx-dt))
+      (error (cat "cuda-op-scatter-add-kernel: unsupported dt/idx-dt " (str dt) "/" (str idx-dt)))
+      (let ((k-expr (idx-to-i64-expr idx-dt '(at idx j)))
+            (params (list (list 'src (list 'slice dt 'global))
+                          (list 'idx (list 'slice idx-dt 'global))
+                          (list 'out (list 'slice dt 'global 'mut))
+                          '(outer i64)
+                          '(dst_axis i64)
+                          '(idx_axis i64)
+                          '(inner i64))))
+        (if (cuda-op-scatter-add-uses-atomic-p dt)
+          (compile-and-verify
+            (list 'def-kernel (ksym (list "cuda_op_scatter_add_" (str dt) "_" (str idx-dt)))
+                  params
+                  (list ':block (list (cuda-op-block-1d) 1 1))
+                  (list 'let*
+                        (list (list 'tid 'i64 (tid-1d-expr))
+                              '(total i64 (* (* outer idx_axis) inner)))
+                        (list 'if '(and (> outer (cast i64 0)) (<= outer (cast i64 2147483647))
+                                        (> dst_axis (cast i64 0)) (<= dst_axis (cast i64 2147483647))
+                                        (> idx_axis (cast i64 0)) (<= idx_axis (cast i64 2147483647))
+                                        (> inner (cast i64 0)) (<= inner (cast i64 2147483647))
+                                        (or (= outer (cast i64 1))
+                                            (and (<= (* idx_axis inner) (cast i64 2147483647))
+                                                 (<= (* dst_axis inner) (cast i64 2147483647))))
+                                        (>= (len idx) idx_axis)
+                                        (>= (len src) total)
+                                        (>= (len out) (* outer (* dst_axis inner)))
+                                        (< tid total))
+                              (list 'let*
+                                    (list '(i i64 (% tid inner))
+                                          '(tmp i64 (/ tid inner))
+                                          '(j i64 (% tmp idx_axis))
+                                          '(o i64 (/ tmp idx_axis))
+                                          (list 'k 'i64 k-expr))
+                                    '(if (and (>= k (cast i64 0)) (< k dst_axis))
+                                       (atomic-add out (+ (* (+ (* o dst_axis) k) inner) i) (at src tid))))))))
+          (compile-and-verify
+            (list 'def-kernel (ksym (list "cuda_op_scatter_add_" (str dt) "_" (str idx-dt)))
+                  params
+                  (list ':block (list (cuda-op-block-1d) 1 1))
+                  (list 'let*
+                        (list (list 'tid 'i64 (tid-1d-expr))
+                              '(total i64 (* (* outer dst_axis) inner)))
+                        (list 'if '(and (> outer (cast i64 0)) (<= outer (cast i64 2147483647))
+                                        (> dst_axis (cast i64 0)) (<= dst_axis (cast i64 2147483647))
+                                        (>= idx_axis (cast i64 0)) (<= idx_axis (cast i64 2147483647))
+                                        (> inner (cast i64 0)) (<= inner (cast i64 2147483647))
+                                        (or (= outer (cast i64 1))
+                                            (and (<= (* dst_axis inner) (cast i64 2147483647))
+                                                 (<= (* idx_axis inner) (cast i64 2147483647))))
+                                        (>= (len idx) idx_axis)
+                                        (>= (len out) total)
+                                        (>= (len src) (* outer (* idx_axis inner)))
+                                        (< tid total))
+                              (list 'let*
+                                    (list '(i i64 (% tid inner))
+                                          '(tmp i64 (/ tid inner))
+                                          '(dst_k i64 (% tmp dst_axis))
+                                          '(o i64 (/ tmp dst_axis))
+                                          '(o_base i64 (+ (* (* o idx_axis) inner) i))
+                                          (list 'acc dt (zero-expr dt))
+                                          '(j i64 (cast i64 0)))
+                                    (list 'while '(< j idx_axis)
+                                          (list 'let (list (list 'k 'i64 k-expr))
+                                                '(if (= k dst_k)
+                                                   (set! acc (+ acc (at src (+ o_base (* j inner)))))))
+                                          '(set! j (+ j (cast i64 1))))
+                                    '(put! out tid acc))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 11. Tiled 16x16 GEMM and BMM kernels (all 4 transpose flags, f32 and f64)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats the 2-character transpose tag (nn, nt, tn, tt) from boolean flags ta and tb.
+  (def- trans-tag ((ta bool) (tb bool)) -> str
+    (cat (if ta "t" "n") (if tb "t" "n")))
+
+  ;; Builds the tiled 16x16 matrix multiplication body shared by GEMM and BMM.
+  (def- make-tiled-gemm-body ((dt sym) (ta bool) (tb bool) (batched bool)) -> any
+    (let* ((a-row-base-expr
+             (cond
+               (ta (if batched '(+ a_base row) 'row))
+               (batched '(+ a_base (* row k)))
+               (t '(* row k))))
+           (b-col-base-expr
+             (cond
+               (tb (if batched '(+ b_base (* col k)) '(* col k)))
+               (batched '(+ b_base col))
+               (t 'col)))
+           (c-idx-expr (if batched '(+ c_base (+ (* row n) col)) '(+ (* row n) col)))
+           (a-idx-expr (if ta '(+ a_row_base (* a_col m)) '(+ a_row_base a_col)))
+           (b-idx-expr (if tb '(+ b_col_base b_row) '(+ b_col_base (* b_row n))))
+           (core-body
+             (list 'let*
+                   (list '(tx i32 (tid-x))
+                         '(ty i32 (tid-y))
+                         '(ty16 i32 (* ty 16))
+                         '(sidx i32 (+ ty16 tx))
+                         '(row i64 (+ (* (cast i64 (bid-y)) (cast i64 16)) (cast i64 ty)))
+                         '(col i64 (+ (* (cast i64 (bid-x)) (cast i64 16)) (cast i64 tx)))
+                         (list 'a_row_base 'i64 a-row-base-expr)
+                         (list 'b_col_base 'i64 b-col-base-expr)
+                         '(num_tiles i64 (div-ceil k (cast i64 16)))
+                         '(tile i64 (cast i64 0))
+                         (list 'zero dt 0.0)
+                         (list 'acc dt 0.0))
+                   (list 'while '(< tile num_tiles)
+                         (list 'let*
+                               (list '(tile_k i64 (* tile (cast i64 16)))
+                                     '(a_col i64 (+ tile_k (cast i64 tx)))
+                                     '(b_row i64 (+ tile_k (cast i64 ty)))
+                                     (list 'a_val dt 'zero)
+                                     (list 'b_val dt 'zero))
+                               (list 'if '(< row m)
+                                     (list 'if '(< a_col k)
+                                           (list 'set! 'a_val (list 'at 'a a-idx-expr))))
+                               '(shared-put! as sidx a_val)
+                               (list 'if '(< b_row k)
+                                     (list 'if '(< col n)
+                                           (list 'set! 'b_val (list 'at 'b b-idx-expr))))
+                               '(shared-put! bs sidx b_val)
+                               '(sync-threads)
+                               '(let ((kk i32 0))
+                                  (while (< kk 16)
+                                    (set! acc (fma (shared-at as (+ ty16 kk))
+                                                   (shared-at bs (+ (* kk 16) tx))
+                                                   acc))
+                                    (set! kk (+ kk 1))))
+                               '(sync-threads)
+                               '(set! tile (+ tile (cast i64 1)))))
+                   (list 'if '(< row m)
+                         (list 'if '(< col n)
+                               (list 'put! 'c c-idx-expr 'acc))))))
+      (if batched
+        (list 'let '((bi i64 (cast i64 (bid-z))))
+              (list 'if '(< bi batch)
+                    (list 'let '((a_base i64 (* bi (* m k)))
+                                 (b_base i64 (* bi (* k n)))
+                                 (c_base i64 (* bi (* m n))))
+                          core-body)))
+        core-body)))
+
+  ;; Builds and verifies a 16x16 shared-memory tiled GEMM kernel C = op(A) * op(B).
+  (def cuda-op-gemm-kernel ((dt sym) (ta bool) (tb bool)) -> ir/GirKernel
+    (if (not (cuda-op-gemm-supported-p dt))
+      (error (cat "cuda-op-gemm-kernel: unsupported dtype " (str dt)))
+      (let ((ta-b (not (null ta)))
+            (tb-b (not (null tb))))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_gemm_" (str dt) "_" (trans-tag ta-b tb-b)))
+                (list (list 'a (list 'slice dt 'global))
+                      (list 'b (list 'slice dt 'global))
+                      (list 'c (list 'slice dt 'global 'mut))
+                      '(m i64)
+                      '(n i64)
+                      '(k i64))
+                (list ':block '(16 16 1)
+                      ':smem (list (list 'as dt 256) (list 'bs dt 256)))
+                (make-tiled-gemm-body dt ta-b tb-b nil))))))
+
+  ;; Builds and verifies a 16x16 shared-memory tiled batched GEMM (BMM) kernel over batch x M x N x K.
+  (def cuda-op-bmm-kernel ((dt sym) (ta bool) (tb bool)) -> ir/GirKernel
+    (if (not (cuda-op-bmm-supported-p dt))
+      (error (cat "cuda-op-bmm-kernel: unsupported dtype " (str dt)))
+      (let ((ta-b (not (null ta)))
+            (tb-b (not (null tb))))
+        (compile-and-verify
+          (list 'def-kernel (ksym (list "cuda_op_bmm_" (str dt) "_" (trans-tag ta-b tb-b)))
+                (list (list 'a (list 'slice dt 'global))
+                      (list 'b (list 'slice dt 'global))
+                      (list 'c (list 'slice dt 'global 'mut))
+                      '(batch i64)
+                      '(m i64)
+                      '(n i64)
+                      '(k i64))
+                (list ':block '(16 16 1)
+                      ':smem (list (list 'as dt 256) (list 'bs dt 256)))
+                (make-tiled-gemm-body dt ta-b tb-b t))))))
+
+  ;; Builds and verifies a 1D f32 -> bf16 -> f32 round-trip kernel using PTX bf16 conversion ops.
+  (def cuda-op-bf16-round-kernel () -> ir/GirKernel
+    (compile-and-verify
+      (list 'def-kernel 'cuda_op_bf16_round_f32
+            '((in (slice f32 global))
+              (out (slice f32 global mut))
+              (n i64))
+            '(:block (64 1 1))
+            (list 'let (list (list 'i 'i64 (tid-1d-expr)))
+                  '(if (< i n)
+                     (let ((bits u32 (f32-to-bf16-u32 (at in i))))
+                       (put! out i (bf16-u32-to-f32 bits))))))))
+
+  ;; Builds and verifies a 1D f32 -> f16 -> f32 round-trip kernel using PTX f16 conversion ops.
+  (def cuda-op-f16-round-kernel () -> ir/GirKernel
+    (compile-and-verify
+      (list 'def-kernel 'cuda_op_f16_round_f32
+            '((in (slice f32 global))
+              (out (slice f32 global mut))
+              (n i64))
+            '(:block (64 1 1))
+            (list 'let (list (list 'i 'i64 (tid-1d-expr)))
+                  '(if (< i n)
+                     (let ((bits u32 (f32-to-f16-u32 (at in i))))
+                       (put! out i (f16-u32-to-f32 bits)))))))))

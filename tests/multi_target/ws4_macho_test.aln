@@ -1,0 +1,555 @@
+;;; tests/multi_target/ws4_macho_test.aln -- WS-4 Mach-O 64-bit ARM64 & AArch64 call.ext/Trampoline Test Suite
+;;; Stage-0 compliant. Append to src/xa_compiler_all.aln, compile to /tmp/ws4_macho_test_bin, and run `--call xa-ws4-macho-test`.
+
+;; Assert a test condition or fail with a descriptive message.
+(def xa-ws4-assert (cond-val msg)
+  (if cond-val t (error (cat "WS4 ASSERT FAILED: " msg))))
+
+;; Convert a list of byte integers to a vector for O(1) binary inspection.
+(def xa-ws4-list-to-vec-rev (bs acc)
+  (if (null bs)
+    (apply vec (reverse acc))
+    (xa-ws4-list-to-vec-rev (cdr bs) (cons (fxand (car bs) 255) acc))))
+
+;; Convert the flat Mach-O byte string returned by `xa-obj-macho-emit` into a list of byte integers.
+(def xa-ws4-str-to-list (s i acc)
+  (if (fx< i 0) acc (xa-ws4-str-to-list s (fx- i 1) (cons (fxand (byte s i) 255) acc))))
+
+;; Emit a Mach-O object for bundle b and return its bytes as a list of byte integers.
+(def xa-ws4-macho-bytes (b)
+  (let ((s (xa-obj-macho-emit b)))
+    (xa-ws4-assert (stringp s) "xa-obj-macho-emit must return a flat byte string")
+    (xa-ws4-str-to-list s (fx- (len s) 1) nil)))
+
+;; Convert a list of byte integers into packed chunks for `xa-write-elf-raw`.
+(def xa-ws4-bytes-to-packed-loop (bs n acc)
+  (if (null bs)
+    (cons n (reverse acc))
+    (xa-ws4-bytes-to-packed-loop (cdr bs) (fx+ n 1) (cons (xa-pk1 (car bs)) acc))))
+
+;; Write a list of byte integers to a binary file via `xa-write-elf-raw`.
+(def xa-ws4-write-bytes-file (path bs) !fs
+  (xa-write-elf-raw path (xa-ws4-bytes-to-packed-loop bs 0 nil)))
+
+;; Read a little-endian u8 from a byte vector.
+(def xa-ws4-u8 (v off) (vec-ref v off))
+
+;; Read a little-endian u16 from a byte vector.
+(def xa-ws4-u16 (v off)
+  (fxor (vec-ref v off) (fxshl (vec-ref v (fx+ off 1)) 8)))
+
+;; Read a little-endian u32 from a byte vector.
+(def xa-ws4-u32 (v off)
+  (fxor (vec-ref v off)
+    (fxor (fxshl (vec-ref v (fx+ off 1)) 8)
+      (fxor (fxshl (vec-ref v (fx+ off 2)) 16)
+            (fxshl (vec-ref v (fx+ off 3)) 24)))))
+
+;; Read a little-endian u64 (fits in 61-bit signed fixnum for small values/offsets) from a byte vector.
+(def xa-ws4-u64 (v off)
+  (let ((lo (xa-ws4-u32 v off))
+        (hi (xa-ws4-u32 v (fx+ off 4))))
+    (fxor lo (fxshl hi 32))))
+
+;; Check whether the NUL-terminated ASCII string at `off` in `v` starts with the bytes of `pfx`.
+(def xa-ws4-cstr-pfx-loop (v off pfx i n)
+  (cond
+    ((fx>= i n) t)
+    ((fx= (vec-ref v (fx+ off i)) (byte pfx i))
+     (xa-ws4-cstr-pfx-loop v off pfx (fx+ i 1) n))
+    (t nil)))
+
+;; Scan all 32-bit instruction words in `__TEXT,__text` and fail if any `svc` instruction is present.
+(def xa-ws4-check-no-svc-loop (v off end)
+  (if (fx>= off end)
+    t
+    (let ((w (xa-ws4-u32 v off)))
+      ;; AArch64 SVC #imm16 encoding: bits[31:21] = 11010100000, bits[4:0] = 00001 -> (w & 0xFFE0001F) == 0xD4000001
+      (if (fx= (fxand w 4292870175) 3556769793)
+        (error (cat "WS4 ASSERT FAILED: forbidden SVC instruction found in __text at offset " (str off)))
+        (xa-ws4-check-no-svc-loop v (fx+ off 4) end)))))
+
+;; Verify all relocations in a section are in descending r_address order (equal r_address allowed only after ADDEND).
+(def xa-ws4-check-relocs-desc (v off idx n prev-addr prev-was-addend)
+  (if (fx>= idx n)
+    t
+    (let* ((raddr (xa-ws4-u32 v off))
+           (w1 (xa-ws4-u32 v (fx+ off 4)))
+           (rtype (fxand (fxshr w1 28) 15))
+           (ok (cond
+                 ((fx= idx 0) t)
+                 ((fx< raddr prev-addr) t)
+                 ((and (fx= raddr prev-addr) prev-was-addend (or (fx= rtype 3) (fx= rtype 4))) t)
+                 (t nil))))
+      (xa-ws4-assert ok (cat "relocations not in strict descending r_address order at idx " (str idx)))
+      (xa-ws4-check-relocs-desc v (fx+ off 8) (fx+ idx 1) n raddr (fx= rtype 10)))))
+
+;; Verify symbol table ordering: locals (0x0E, l_xa_*), then extdefs (0x0F, _*), then undefs (0x01, _*).
+(def xa-ws4-check-syms-loop (v sym-off str-off idx n-loc n-extdef nsyms)
+  (if (fx>= idx nsyms)
+    t
+    (let* ((ent (fx+ sym-off (fx* idx 16)))
+           (strx (xa-ws4-u32 v ent))
+           (nty (xa-ws4-u8 v (fx+ ent 4)))
+           (nm-off (fx+ str-off strx)))
+      (cond
+        ((fx< idx n-loc)
+         (xa-ws4-assert (fx= nty 14) (cat "expected local N_SECT (0x0E) at sym " (str idx)))
+         (xa-ws4-assert (xa-ws4-cstr-pfx-loop v nm-off "l_xa_" 0 5)
+           (cat "expected l_xa_ prefix on local sym at idx " (str idx))))
+        ((fx< idx (fx+ n-loc n-extdef))
+         (xa-ws4-assert (fx= nty 15) (cat "expected extdef N_SECT|N_EXT (0x0F) at sym " (str idx)))
+         (xa-ws4-assert (fx= (vec-ref v nm-off) 95)
+           (cat "expected leading '_' on extdef sym at idx " (str idx))))
+        (t
+         (xa-ws4-assert (fx= nty 1) (cat "expected undef N_UNDF|N_EXT (0x01) at sym " (str idx)))
+         (xa-ws4-assert (fx= (vec-ref v nm-off) 95)
+           (cat "expected leading '_' on undef sym at idx " (str idx)))))
+      (xa-ws4-check-syms-loop v sym-off str-off (fx+ idx 1) n-loc n-extdef nsyms))))
+
+;; Pure-Alien Mach-O 64-bit ARM64 MH_OBJECT structural parser and verifier.
+(def xa-ws4-verify-macho (bs expect-plat expect-minos expect-sdk)
+  (let* ((v (xa-ws4-list-to-vec-rev bs nil))
+         (nbytes (vec-len v)))
+    ;; mach_header_64 (32 B)
+    (xa-ws4-assert (fx>= nbytes 480) "Mach-O file shorter than 480B header+cmds")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 0) 4277009103) "MH_MAGIC_64 mismatch")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 4) 16777228) "CPU_TYPE_ARM64 mismatch")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 8) 0) "cpusubtype mismatch")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 12) 1) "MH_OBJECT filetype mismatch")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 16) 4) "ncmds != 4")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 20) 440) "sizeofcmds != 440")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 24) 8192) "flags != MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)")
+    ;; LC_SEGMENT_64 at 0x20 (312 B)
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 32) 25) "LC_SEGMENT_64 cmd mismatch")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 36) 312) "LC_SEGMENT_64 cmdsize != 312")
+    (xa-ws4-assert (fx= (xa-ws4-u64 v 56) 0) "LC_SEGMENT_64 vmaddr != 0")
+    (xa-ws4-assert (fx= (xa-ws4-u64 v 72) 480) "LC_SEGMENT_64 fileoff != 480")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 88) 7) "maxprot != 7")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 92) 7) "initprot != 7")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 96) 3) "nsects != 3")
+    ;; Sections at 104, 184, 264
+    (let* ((seg-filesz (xa-ws4-u64 v 80))
+           (text-sz (xa-ws4-u64 v 144))
+           (text-off (xa-ws4-u32 v 152))
+           (text-reloff (xa-ws4-u32 v 160))
+           (text-nrel (xa-ws4-u32 v 164))
+           (text-flags (xa-ws4-u32 v 168))
+           (data-addr (xa-ws4-u64 v 216))
+           (data-sz (xa-ws4-u64 v 224))
+           (data-off (xa-ws4-u32 v 232))
+           (data-reloff (xa-ws4-u32 v 240))
+           (data-nrel (xa-ws4-u32 v 244))
+           (bss-off (xa-ws4-u32 v 312))
+           (bss-flags (xa-ws4-u32 v 328)))
+      (xa-ws4-assert (fx= text-off 480) "__text offset != 480")
+      (xa-ws4-assert (fx= text-flags 2147484672) "__text flags != 0x80000400")
+      (xa-ws4-assert (fx= data-off (fx+ 480 data-addr)) "__data offset mismatch")
+      (xa-ws4-assert (fx= seg-filesz (fx- (fx+ data-off data-sz) 480)) "segment filesize mismatch")
+      (xa-ws4-assert (fx= bss-off 0) "__bss offset != 0")
+      (xa-ws4-assert (fx= bss-flags 1) "__bss flags != S_ZEROFILL (0x1)")
+      ;; LC_BUILD_VERSION at 0x158 = 344 (24 B)
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 344) 50) "LC_BUILD_VERSION cmd mismatch")
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 348) 24) "LC_BUILD_VERSION cmdsize != 24")
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 352) expect-plat) "LC_BUILD_VERSION platform mismatch")
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 356) expect-minos) "LC_BUILD_VERSION minos mismatch")
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 360) expect-sdk) "LC_BUILD_VERSION sdk mismatch")
+      ;; LC_SYMTAB at 0x170 = 368 (24 B) & LC_DYSYMTAB at 0x188 = 392 (80 B)
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 368) 2) "LC_SYMTAB cmd mismatch")
+      (xa-ws4-assert (fx= (xa-ws4-u32 v 392) 11) "LC_DYSYMTAB cmd mismatch")
+      (let* ((sym-off (xa-ws4-u32 v 376))
+             (nsyms (xa-ws4-u32 v 380))
+             (str-off (xa-ws4-u32 v 384))
+             (str-sz (xa-ws4-u32 v 388))
+             (n-loc (xa-ws4-u32 v 404))
+             (n-extdef (xa-ws4-u32 v 412))
+             (n-undef (xa-ws4-u32 v 420)))
+        (xa-ws4-assert (fx= nsyms (fx+ n-loc (fx+ n-extdef n-undef))) "nsyms != loc+extdef+undef")
+        (xa-ws4-assert (fx= (fx+ str-off str-sz) nbytes) "file length != str_off + str_sz")
+        (xa-ws4-check-no-svc-loop v text-off (fx+ text-off text-sz))
+        (if (fx> text-nrel 0) (xa-ws4-check-relocs-desc v text-reloff 0 text-nrel 0 nil) t)
+        (if (fx> data-nrel 0) (xa-ws4-check-relocs-desc v data-reloff 0 data-nrel 0 nil) t)
+        (xa-ws4-check-syms-loop v sym-off str-off 0 n-loc n-extdef nsyms)
+        t))))
+
+;; Check whether any instruction in an AArch64 IR list references register `reg` (e.g. x18=18 or x28=28).
+(def xa-ws4-ir-uses-gpr-p (ir reg)
+  (cond
+    ((null ir) nil)
+    ((let* ((ins (car ir))
+            (op (if (pairp ins) (car ins) nil)))
+       (and (pairp ins)
+            (not (eq op 'lbl)) (not (eq op 'bl)) (not (eq op 'b))
+            (not (eq op 'bcond)) (not (eq op 'u64)) (not (eq op 'zeros)) (not (eq op 'bytes))
+            (cond
+              ((or (eq op 'movz) (eq op 'movk) (eq op 'movn) (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
+               (equal (nth 1 ins) reg))
+              ((or (eq op 'mov-rr) (eq op 'cmp-i) (eq op 'cmn-i) (eq op 'cbz) (eq op 'cbnz))
+               (or (equal (nth 1 ins) reg) (and (fx>= (xa-list-len ins) 3) (eq op 'mov-rr) (equal (nth 2 ins) reg))))
+              ((or (eq op 'add-i) (eq op 'sub-i) (eq op 'ldr-x) (eq op 'str-x) (eq op 'stur-x) (eq op 'ldur-x)
+                   (eq op 'ldr-d) (eq op 'str-d) (eq op 'adr-str-x))
+               (or (equal (nth 1 ins) reg) (equal (nth 2 ins) reg)))
+              ((or (eq op 'stp-off) (eq op 'ldp-off))
+               (or (equal (nth 1 ins) reg) (equal (nth 2 ins) reg) (equal (nth 3 ins) reg)))
+              (t nil))))
+     t)
+    (t (xa-ws4-ir-uses-gpr-p (cdr ir) reg))))
+
+;; Check whether an AArch64 IR list contains a store to `[sp + off]` (`str-x`/`stur-x`/`str-d`/`stur-d`).
+(def xa-ws4-ir-has-sp-store-p (ir off)
+  (cond
+    ((null ir) nil)
+    ((let ((ins (car ir)))
+       (and (pairp ins)
+            (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x)
+                (eq (car ins) 'str-d) (eq (car ins) 'stur-d))
+            (equal (nth 2 ins) 31)
+            (equal (nth 3 ins) off)))
+     t)
+    (t (xa-ws4-ir-has-sp-store-p (cdr ir) off))))
+
+;; Return true when ir stores the FP-segment node (x16 = previous node, x29) as `stp-off 16 29 31 k` with scaled k >= min-k.
+(def xa-ws4-ir-has-fp-node-stp-p (ir min-k)
+  (cond
+    ((null ir) nil)
+    ((let ((ins (car ir)))
+       (and (pairp ins)
+            (eq (car ins) 'stp-off)
+            (equal (nth 1 ins) 16)
+            (equal (nth 2 ins) 29)
+            (equal (nth 3 ins) 31)
+            (numberp (nth 4 ins))
+            (>= (nth 4 ins) min-k)))
+     t)
+    (t (xa-ws4-ir-has-fp-node-stp-p (cdr ir) min-k))))
+
+;; Construct a cmod configured with target descriptor `tgt-name`.
+(def xa-ws4-cmod-for-tgt (tgt-name)
+  (let* ((td (xa-tgt-lookup tgt-name))
+         (m0 (xa-cmod-new))
+         (cf1 (xa-cflags-with-mt (xa-cmod-cflags m0) (xa-mt-opts-mk td t t "ws4_" 0 0))))
+    (xa-cmod-set-cflags m0 cf1)))
+
+;; Verify fail-closed error conditions in `xa-obj-macho-emit`.
+(def xa-ws4-test-fail-closed () !try
+  (let* ((dummy-text '(192 3 95 214)) ;; ret (0xD65F03C0)
+         (dummy-data '(0 0 0 0 0 0 0 0))
+         ;; 1. Missing internal symbol from local-defs
+         (b-missing (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                      dummy-text nil 0
+                      (list (xa-obj-mk-treloc 0 'a64-adrp 'data "missing_lbl" 0 4))
+                      nil nil nil nil))
+         (r-missing (xa-try (lambda () (xa-obj-macho-emit b-missing))))
+         ;; 2. Out-of-range 24-bit ARM64_RELOC_ADDEND (> 8388607)
+         (b-addend (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                     dummy-text dummy-data 0
+                     (list (xa-obj-mk-treloc 0 'a64-adrp 'data "d0" 8388608 4))
+                     nil (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-addend (xa-try (lambda () (xa-obj-macho-emit b-addend))))
+         ;; 3. Duplicate global symbol
+         (b-dup (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                  dummy-text nil 0 nil nil nil
+                  (list (xa-obj-mk-sym "dup_fn" 'text 0 4 'func)
+                        (xa-obj-mk-sym "dup_fn" 'text 0 4 'func))
+                  nil))
+         (r-dup (xa-try (lambda () (xa-obj-macho-emit b-dup))))
+         ;; 4. Misaligned ldst64-lo12 (offset + addend = 4, not 8B aligned)
+         (b-align (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                    dummy-text dummy-data 0
+                    (list (xa-obj-mk-treloc 0 'a64-ldst64-lo12 'data "d0" 4 4))
+                    nil (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-align (xa-try (lambda () (xa-obj-macho-emit b-align))))
+         ;; 5. Overlapping .data pointer relocations (offsets 0 and 4) must fail closed
+         (b-ovl (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                  dummy-text (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 nil
+                  (list (xa-obj-mk-dreloc 0 'data "d0" 0) (xa-obj-mk-dreloc 4 'data "d0" 0))
+                  (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-ovl (xa-try (lambda () (xa-obj-macho-emit b-ovl)))))
+    (xa-ws4-assert (eq (vec-ref r-missing 0) 'err) "missing internal symbol must fail closed")
+    (xa-ws4-assert (fx>= (string-find (vec-ref r-missing 1) "missing_lbl" 0) 0)
+      "missing internal symbol error must name missing_lbl")
+    (xa-ws4-assert (eq (vec-ref r-addend 0) 'err) "out-of-range 24-bit ADDEND must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-dup 0) 'err) "duplicate global symbol must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-align 0) 'err) "misaligned ldst64-lo12 must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-ovl 0) 'err) "overlapping .data relocations must fail closed")
+    t))
+
+;; Emit a tiny macOS bundle with the given .data bytes, .data relocations and local defs; return its byte vector.
+(def xa-ws4-dreloc-macho-vec (data drels locals)
+  (let ((b (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 '(192 3 95 214) data 0 nil drels locals nil nil)))
+    (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b) nil)))
+
+;; Check that the 8 .data bytes at section offset off read back as the little-endian u32 halves lo and hi.
+(def xa-ws4-data-u64-is (v off lo hi msg)
+  (let ((p (fx+ (xa-ws4-u32 v 232) off)))
+    (xa-ws4-assert (and (fx= (xa-ws4-u32 v p) lo) (fx= (xa-ws4-u32 v (fx+ p 4)) hi)) msg)))
+
+;; `.data` relocation encoding with empty and non-empty `drelocs` (R13 F1: the addend patch list must be a proper
+;; list). Stage-0 runnable (no xa-try or syscalls), so `stage0_vm` exercises the emitter's list handling directly.
+(def xa-ws4-test-drelocs ()
+  (let* ((locals (list (xa-obj-mk-sym "d0" 'data 0 8 'obj) (xa-obj-mk-sym "d1" 'data 8 8 'obj)))
+         (data (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 0 0 0 0 0 0 0 0))
+         (v0 (xa-ws4-dreloc-macho-vec data nil locals))
+         (v1 (xa-ws4-dreloc-macho-vec data
+               (list (xa-obj-mk-dreloc 16 'data "d0" 4) (xa-obj-mk-dreloc 0 'data "d1" 16)) locals))
+         (v2 (xa-ws4-dreloc-macho-vec data nil nil)))
+    (xa-ws4-assert (fx= (xa-ws4-u32 v0 244) 0) "empty drelocs must emit 0 __data relocations")
+    (xa-ws4-data-u64-is v0 0 67305985 134678021 "empty drelocs must keep __data bytes 0..7")
+    (xa-ws4-data-u64-is v0 8 202050057 269422093 "empty drelocs must keep __data bytes 8..15")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v2 244) 0) "empty drelocs without locals must emit 0 __data relocations")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 244) 2) "two drelocs must emit 2 __data relocations")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 (xa-ws4-u32 v1 240)) 16) "first __data reloc must be the highest r_address")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 (fx+ (xa-ws4-u32 v1 240) 8)) 0) "second __data reloc must be r_address 0")
+    (xa-ws4-data-u64-is v1 0 16 0 "dreloc at 0 must store its addend 16 (r_extern=1 symbol supplies the base)")
+    (xa-ws4-data-u64-is v1 8 202050057 269422093 "unrelocated __data bytes 8..15 must be preserved")
+    (xa-ws4-data-u64-is v1 16 4 0 "dreloc at 16 must store its addend 4")
+    (xa-ws4-test-subsections)
+    (xa-ws4-test-unaligned-text)
+    "drelocs_ok"))
+
+;; Verify MH_SUBSECTIONS_VIA_SYMBOLS atom partitioning, N_ALT_ENTRY on intra-function labels,
+;; cross-atom ARM64_RELOC_BRANCH26 synthesis, and automatic offset-0 section anchors (Stage-0 runnable).
+(def xa-ws4-test-subsections ()
+  (let* ((code (list 64 0 0 84 3 0 0 148 192 3 95 214 0 0 0 0 192 3 95 214 192 3 95 214))
+         (data (list 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0))
+         (locals (list (xa-obj-mk-sym "L_intra" 'text 8 0 'func)
+                       (xa-obj-mk-sym "d_off8" 'data 8 8 'obj)))
+         (globals (list (xa-obj-mk-sym "fn_live" 'text 0 16 'func)
+                        (xa-obj-mk-sym "fn_helper" 'text 16 4 'func)
+                        (xa-obj-mk-sym "fn_dead" 'text 20 4 'func)))
+         (b (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code data 0 nil nil locals globals nil))
+         (v (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b) nil))
+         (t-reloff (xa-ws4-u32 v 160))
+         (t-nrel (xa-ws4-u32 v 164))
+         (sym-off (xa-ws4-u32 v 376))
+         (nsyms (xa-ws4-u32 v 380)))
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 24) 8192) "subsections: flags must be MH_SUBSECTIONS_VIA_SYMBOLS")
+    (xa-ws4-assert (fx= t-nrel 1) "subsections: expected 1 synthesized BRANCH26 reloc")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v t-reloff) 4) "subsections: BRANCH26 r_address must be 4")
+    (xa-ws4-assert (fx= (fxand (fxshr (xa-ws4-u32 v (fx+ t-reloff 4)) 28) 15) 2)
+      "subsections: synthesized reloc must be ARM64_RELOC_BRANCH26 (2)")
+    (xa-ws4-assert (fx= (fxand (xa-ws4-u32 v (fx+ t-reloff 4)) 16777215) 4)
+      "subsections: BRANCH26 must target _fn_helper (sym 4)")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v 484) 2483027968) "subsections: BL imm26 must be zeroed (0x94000000)")
+    (xa-ws4-assert (fx= nsyms 6) "subsections: expected 6 symbols (anchor + 2 locals + 3 globals)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 6)) 0) "subsections: auto __data offset-0 anchor n_desc == 0")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 22)) 512) "subsections: L_intra must have N_ALT_ENTRY (0x0200)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 38)) 512) "subsections: d_off8 must have N_ALT_ENTRY (0x0200)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 54)) 0) "subsections: _fn_live must be primary atom (n_desc == 0)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 70)) 0) "subsections: _fn_helper must be primary atom (n_desc == 0)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v (fx+ sym-off 86)) 0) "subsections: _fn_dead must be primary atom (n_desc == 0)")
+    t))
+
+;; Verify fail-closed MH_SUBSECTIONS_VIA_SYMBOLS handling when any text symbol or __text size is not 4-byte aligned,
+;; and verify BC.cond (bit 4 set) merges atoms across its target (Stage-0 runnable).
+(def xa-ws4-test-unaligned-text ()
+  (let* (;; 1. Exact reproducer: NOP, NOP, NOP, RET, RET with globals at 0, 6, 8, 12, 16.
+         ;; Unaligned offset 6 must fail closed: only offset 0 is primary, 6/8/12/16 are all N_ALT_ENTRY, 0 BRANCH26.
+         (code1 (list 31 32 3 213 31 32 3 213 31 32 3 213 192 3 95 214 192 3 95 214))
+         (globs1 (list (xa-obj-mk-sym "g0" 'text 0 4 'func)
+                       (xa-obj-mk-sym "g6" 'text 6 2 'func)
+                       (xa-obj-mk-sym "g8" 'text 8 4 'func)
+                       (xa-obj-mk-sym "g12" 'text 12 4 'func)
+                       (xa-obj-mk-sym "g16" 'text 16 4 'func)))
+         (b1 (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code1 nil 0 nil nil nil globs1 nil))
+         (v1 (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b1) nil))
+         (s1 (xa-ws4-u32 v1 376))
+         ;; 2. Unaligned __text length (5 bytes: RET + 1 trailing byte) with globals at 0 and 4.
+         (code2 (list 192 3 95 214 0))
+         (globs2 (list (xa-obj-mk-sym "u0" 'text 0 4 'func)
+                       (xa-obj-mk-sym "u4" 'text 4 1 'func)))
+         (b2 (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code2 nil 0 nil nil nil globs2 nil))
+         (v2 (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b2) nil))
+         (s2 (xa-ws4-u32 v2 376))
+         ;; 3. BC.eq +8 (0x54000050), RET, RET with globals at 0 and 8: BC.cond must merge offset 8 into root 0.
+         (code3 (list 80 0 0 84 192 3 95 214 192 3 95 214))
+         (globs3 (list (xa-obj-mk-sym "bc0" 'text 0 8 'func)
+                       (xa-obj-mk-sym "bc8" 'text 8 4 'func)))
+         (b3 (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0 code3 nil 0 nil nil nil globs3 nil))
+         (v3 (xa-ws4-list-to-vec-rev (xa-ws4-macho-bytes b3) nil))
+         (s3 (xa-ws4-u32 v3 376)))
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 164) 0) "unaligned sym: must emit 0 BRANCH26 relocs")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v1 380) 5) "unaligned sym: expected 5 symbols")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 6)) 0) "unaligned sym: offset 0 must be primary (n_desc == 0)")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 22)) 512) "unaligned sym: offset 6 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 38)) 512) "unaligned sym: offset 8 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 54)) 512) "unaligned sym: offset 12 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v1 (fx+ s1 70)) 512) "unaligned sym: offset 16 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u32 v2 164) 0) "unaligned text_sz: must emit 0 BRANCH26 relocs")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v2 (fx+ s2 6)) 0) "unaligned text_sz: offset 0 must be primary")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v2 (fx+ s2 22)) 512) "unaligned text_sz: offset 4 must be N_ALT_ENTRY")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v3 (fx+ s3 6)) 0) "bc.cond: offset 0 must be primary")
+    (xa-ws4-assert (fx= (xa-ws4-u16 v3 (fx+ s3 22)) 512) "bc.cond: target at offset 8 must be merged as N_ALT_ENTRY")
+    t))
+
+;; Test AArch64 call.ext & call.ext.raw lowering (Darwin variadic stack vs Linux regs, 0B alloc when argc==nfixed,
+;; FP-segment push/pop, hp/hl flush, x19..x22 root clobber, zero x18, zero x28 on call.ext.raw).
+(def xa-ws4-test-call-ext-lowering ()
+  (let* ((src-open3 "(air-module ws4_m1 (func test_open3 ((p ptr) (fl i64) (md i64) (keep val)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps)) (block entry ((p ptr) (fl i64) (md i64) (keep val)) (= (fd i64) (call.ext (sym \"open\") (i 2) p fl md)) (= (kb i64) (l.val.bits keep)) (= (res i64) (l.add fd kb)) (ret res))))")
+         (src-open2 "(air-module ws4_m2 (func test_open2 ((p ptr) (fl i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps)) (block entry ((p ptr) (fl i64)) (= (fd i64) (call.ext (sym \"open\") (i 2) p fl)) (ret fd))))")
+         (src-raw "(air-module ws4_m3 (func test_raw ((k i64)) -> (ptr) (attrs (effects read write trap) noguard (caps)) (block entry ((k i64)) (= (tc ptr) (call.ext.raw (sym \"pthread_getspecific\") (i 0) k)) (ret tc))))")
+         (p-open3 (xa-air-parse-str src-open3))
+         (p-open2 (xa-air-parse-str src-open2))
+         (p-raw (xa-air-parse-str src-raw))
+         (_po3 (xa-ws4-assert (car p-open3) (cat "parse open3 failed: " (str (cdr p-open3)))))
+         (_po2 (xa-ws4-assert (car p-open2) (cat "parse open2 failed: " (str (cdr p-open2)))))
+         (_praw (xa-ws4-assert (car p-raw) (cat "parse raw failed: " (str (cdr p-raw)))))
+         (air-open3 (car (xa-air-mod-funcs (cdr p-open3))))
+         (air-open2 (car (xa-air-mod-funcs (cdr p-open2))))
+         (air-raw (car (xa-air-mod-funcs (cdr p-raw))))
+         (cmod-darwin (xa-ws4-cmod-for-tgt "aarch64-apple-darwin"))
+         (cmod-linux (xa-ws4-cmod-for-tgt "aarch64-linux"))
+         (tgt-ra (xa-air-ra-target-a64))
+         (cr-d3 (xa-be-a64-compile-fn-with-tgt air-open3 (map) (map) cmod-darwin nil t tgt-ra))
+         (cr-d2 (xa-be-a64-compile-fn-with-tgt air-open2 (map) (map) cmod-darwin nil t tgt-ra))
+         (cr-l3 (xa-be-a64-compile-fn-with-tgt air-open3 (map) (map) cmod-linux nil t tgt-ra))
+         (cr-raw (xa-be-a64-compile-fn-with-tgt air-raw (map) (map) cmod-darwin nil t tgt-ra)))
+    (xa-ws4-assert (not (xa-air-err-p cr-d3)) "darwin open3 compile failed")
+    (xa-ws4-assert (not (xa-air-err-p cr-d2)) "darwin open2 compile failed")
+    (xa-ws4-assert (not (xa-air-err-p cr-l3)) "linux open3 compile failed")
+    (xa-ws4-assert (not (xa-air-err-p cr-raw)) "darwin call.ext.raw compile failed")
+    (let ((ir-d3 (nth 0 (cdr cr-d3)))
+          (ir-d2 (nth 0 (cdr cr-d2)))
+          (ir-l3 (nth 0 (cdr cr-l3)))
+          (ir-raw (nth 0 (cdr cr-raw))))
+      ;; Darwin open3: stores variadic arg at [sp + 0], emits `bl "open"`, never touches x18
+      (xa-ws4-assert (xa-ws4-ir-has-sp-store-p ir-d3 0)
+        "darwin open3 missing variadic [sp+0] store")
+      (xa-ws4-assert (xa-be-a64-ir-has-exact-op-p ir-d3 (list 'bl "open"))
+        "darwin open3 missing bl open")
+      ;; FFI v2 (design 6.1.1): one combined frame, FP-segment node stored above the outgoing variadic slot
+      (xa-ws4-assert (xa-ws4-ir-has-fp-node-stp-p ir-d3 1)
+        "darwin open3 missing FP-segment stp above the variadic slot")
+      (xa-ws4-assert (not (xa-ws4-ir-uses-gpr-p ir-d3 18)) "darwin open3 touched x18")
+      ;; Darwin open2 (argc==nfixed): MUST NOT emit variadic [sp+0] store
+      (xa-ws4-assert (not (xa-ws4-ir-has-sp-store-p ir-d2 0))
+        "darwin open2 must not allocate/store variadic stack when argc==nfixed")
+      ;; Linux open3: variadic args stay in x0..x7, MUST NOT emit [sp+0] store
+      (xa-ws4-assert (not (xa-ws4-ir-has-sp-store-p ir-l3 0))
+        "linux open3 must keep variadic args in registers")
+      ;; call.ext.raw: ZERO x28/TC access, ZERO x18
+      (xa-ws4-assert (not (xa-ws4-ir-uses-gpr-p ir-raw 28))
+        (cat "call.ext.raw must not touch x28: " (format-sexp ir-raw)))
+      (xa-ws4-assert (not (xa-ws4-ir-uses-gpr-p ir-raw 18)) "call.ext.raw touched x18")
+      (xa-ws4-assert (xa-be-a64-ir-has-exact-op-p ir-raw (list 'bl "pthread_getspecific"))
+        "call.ext.raw missing bl pthread_getspecific")
+      (list ir-d3 ir-raw))))
+
+;; Create and return a fresh time-suffixed scratch directory under /tmp, so concurrent runs never share artifacts.
+(def xa-ws4-tmp-dir () (!io !fs)
+  (let ((d (cat "/tmp/ws4_macho_" (str (sys-time-ns)))))
+    (sys-mkdir d)
+    d))
+
+;; End-to-end test: emit Mach-O .o files for macOS, iOS, iOS-sim, and empty-.data, verify in pure Alien, and write
+;; them into a per-run /tmp directory.
+(def xa-ws4-macho-test () (!fs !io !try)
+  (let* ((_fc (xa-ws4-test-fail-closed))
+         (_dr (xa-ws4-test-drelocs))
+         (ext-irs (xa-ws4-test-call-ext-lowering))
+         (ir-open3 (nth 0 ext-irs))
+         (ir-raw (nth 1 ext-irs))
+         (td-darwin (xa-tgt-lookup "aarch64-apple-darwin"))
+         (td-ios (xa-tgt-lookup "aarch64-apple-ios"))
+         (td-iossim (xa-tgt-lookup "aarch64-apple-ios-sim"))
+         (td-linux (xa-tgt-lookup "aarch64-linux"))
+         ;; Build export-c trampoline, lifecycle wrappers, and Darwin _main
+         (exp-decl (xa-ffi-mk-export "ws4_compute" "xfn_ws4_impl"
+                     '(("a" . "i64") ("b" . "f64") ("s" . "c-str")) "f64"))
+         (ir-tramp (xa-be-a64-emit-export-c-tramp exp-decl "ws4_" td-darwin))
+         (ir-life (xa-be-a64-emit-lib-lifecycle-wrappers "ws4_"))
+         (ir-main (xa-be-a64-emit-darwin-main "xfn_ws4_impl" td-darwin))
+         ;; Helper stub functions & relocatable data-access demo exercising ALL relocation kinds
+         (ir-stubs
+           (list
+             (list 'lbl "xfn_ws4_impl")
+             (list 'adrp-ldr-lbl 8 "ws4_data_tbl" 64 16)   ;; PAGE21+ADDEND(16) + PAGEOFF12(ldst64)+ADDEND(16)
+             (list 'adrp-ldr-lbl 9 "ws4_data_tbl" 32 4)    ;; PAGE21+ADDEND(4)  + PAGEOFF12(ldst32)+ADDEND(4)
+             (list 'adrp-ldr-lbl 10 "ws4_data_tbl" 16 2)   ;; PAGE21+ADDEND(2)  + PAGEOFF12(ldst16)+ADDEND(2)
+             (list 'adrp-ldr-lbl 11 "ws4_data_tbl" 8 1)    ;; PAGE21+ADDEND(1)  + PAGEOFF12(ldst8)+ADDEND(1)
+             (list 'adr-str-x 8 12 "xa_bss_base")          ;; PAGE21 + PAGEOFF12(ldst64) into __bss
+             (list 'adr-lbl 0 "ws4_cstr")                  ;; PAGE21 + PAGEOFF12(add) into __data
+             (list 'movz 0 42 0)
+             (list 'ret)
+             ;; Internal runtime stub labels referenced by trampoline / lifecycle / _main
+             (list 'lbl "rt_lib_attach_tc") (list 'ret)
+             (list 'lbl "rt_ffi_i64_to_val") (list 'ret)
+             (list 'lbl "rt_ffi_box_f64") (list 'ret)
+             (list 'lbl "rt_ffi_cstr_to_val") (list 'ret)
+             (list 'lbl "rt_ffi_val_to_f64") (list 'ret)
+             (list 'lbl "rt_ffi_cleanup_unwind") (list 'ret)
+             (list 'lbl "rt_ffi_set_last_err_val") (list 'ret)
+             (list 'lbl "rt_arena_unwind_to_depth") (list 'ret)
+             (list 'lbl "rt_err_catch_depth") (list 'ret)
+             (list 'lbl "rt_bad_ret") (list 'ret)
+             (list 'lbl "rt_lib_init") (list 'ret)
+             (list 'lbl "rt_lib_thread_detach") (list 'ret)
+             (list 'lbl "rt_lib_shutdown") (list 'ret)
+             (list 'lbl "rt_lib_last_error") (list 'ret)
+             (list 'lbl "rt_lib_init_globals_on_tc") (list 'ret)
+             (list 'lbl "rt_pal_futex_table_init") (list 'movz 0 0 0) (list 'ret)
+             (list 'lbl "rt_init_main_tc") (list 'ret)
+             (list 'lbl "xa_init_program") (list 'ret)
+             (list 'lbl "rt_sb_stack_err") (list 'ret)))
+         (code-all
+           (xa-append-fast ir-main
+             (xa-append-fast ir-tramp
+               (xa-append-fast ir-life
+                 (xa-append-fast ir-open3
+                   (xa-append-fast ir-raw ir-stubs))))))
+         (data-all
+           (list
+             (list 'lbl "ws4_data_tbl")
+             (list 'u64 111)
+             (list 'u64 222)
+             (list 'u64 333)
+             (list 'lbl "ws4_ptrs")
+             (list 'u64-lbl "ws4_data_tbl" 16)             ;; ARM64_RELOC_UNSIGNED with 64-bit addend=16
+             (list 'u64-lbl "xa_bss_base" 8)               ;; ARM64_RELOC_UNSIGNED into __bss addend=8
+             (list 'u64-lbl "xfn_ws4_impl" 0)              ;; ARM64_RELOC_UNSIGNED into __text
+             (list 'lbl "ws4_cstr")
+             (list 'bytes "hello-darwin\x00")))
+         (globals-darwin
+           '("main" "ws4_compute" "ws4_alien_abi_version" "ws4_alien_lib_init"
+             "ws4_alien_lib_thread_detach" "ws4_alien_lib_shutdown" "ws4_alien_last_error"))
+         (exts-darwin
+           '("open" "pthread_getspecific" "mmap" "pthread_self"
+             "pthread_get_stackaddr_np" "pthread_get_stacksize_np"))
+         ;; 1. macOS ARM64 object (default minos=14.0.0, sdk=0)
+         (b-darwin (xa-be-a64-emit-obj-bundle code-all data-all 8192 globals-darwin exts-darwin td-darwin
+                     '((lib-p . nil) (lib-pfx . "ws4_") (minos . 0) (sdk . 0))))
+         (m-darwin (xa-ws4-macho-bytes b-darwin))
+         ;; 2. iOS ARM64 library object (default minos=17.0.0, sdk=17.4.0)
+         (sdk-17-4 (xa-macho-pack-ver 17 4 0))
+         (code-ios (xa-append-fast ir-tramp (xa-append-fast ir-life (xa-append-fast ir-raw ir-stubs))))
+         (globals-ios '("ws4_compute" "ws4_alien_abi_version" "ws4_alien_lib_init"
+                        "ws4_alien_lib_thread_detach" "ws4_alien_lib_shutdown" "ws4_alien_last_error"))
+         (b-ios (xa-be-a64-emit-obj-bundle code-ios data-all 8192 globals-ios '("pthread_getspecific") td-ios
+                  (list (cons 'lib-p t) (cons 'lib-pfx "ws4_") (cons 'minos 0) (cons 'sdk sdk-17-4))))
+         (m-ios (xa-ws4-macho-bytes b-ios))
+         ;; 3. iOS-sim ARM64 library object (custom minos=18.0.0, sdk=0)
+         (minos-18 (xa-macho-pack-ver 18 0 0))
+         (b-iossim (xa-be-a64-emit-obj-bundle code-ios data-all 8192 globals-ios '("pthread_getspecific") td-iossim
+                     (list (cons 'lib-p t) (cons 'lib-pfx "ws4_") (cons 'minos minos-18) (cons 'sdk 0))))
+         (m-iossim (xa-ws4-macho-bytes b-iossim))
+         ;; 4. Edge case: data_sz == 0 with non-16B-aligned text_sz (12 bytes -> 4B pad!)
+         (code-nodata (list (list 'lbl "tiny_fn") (list 'movz 0 7 0) (list 'add-i 0 0 1) (list 'ret)))
+         (b-nodata (xa-be-a64-emit-obj-bundle code-nodata nil 64 '("tiny_fn") nil td-darwin nil))
+         (m-nodata (xa-ws4-macho-bytes b-nodata))
+         ;; 5. Verify Linux AArch64 ObjBundle builds cleanly from the exact same collector
+         (b-linux (xa-be-a64-emit-obj-bundle code-ios data-all 8192 globals-ios '("pthread_getspecific") td-linux
+                    '((lib-p . t) (lib-pfx . "ws4_")))))
+    ;; Verify all 4 Mach-O binaries with pure-Alien parser
+    (xa-ws4-verify-macho m-darwin 1 (xa-macho-pack-ver 14 0 0) 0)
+    (xa-ws4-verify-macho m-ios 2 (xa-macho-pack-ver 17 0 0) sdk-17-4)
+    (xa-ws4-verify-macho m-iossim 7 minos-18 0)
+    (xa-ws4-verify-macho m-nodata 1 (xa-macho-pack-ver 14 0 0) 0)
+    (xa-ws4-assert (equal (xa-obj-b-fmt b-linux) "elf64") "linux ObjBundle fmt != elf64")
+    (xa-ws4-assert (equal (xa-obj-b-os b-linux) "linux") "linux ObjBundle os != linux")
+    ;; Write .o files to a per-run /tmp directory for llvm-readobj / llvm-objdump / llvm-ar / llvm-nm verification
+    (let ((dir (xa-ws4-tmp-dir)))
+      (xa-ws4-write-bytes-file (cat dir "/ws4_darwin.o") m-darwin)
+      (xa-ws4-write-bytes-file (cat dir "/ws4_ios.o") m-ios)
+      (xa-ws4-write-bytes-file (cat dir "/ws4_iossim.o") m-iossim)
+      (xa-ws4-write-bytes-file (cat dir "/ws4_nodata.o") m-nodata))
+    "ws4_ok"))

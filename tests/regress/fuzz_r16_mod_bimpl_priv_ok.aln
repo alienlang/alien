@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Module-private blanket impls keep their module's privacy in Pass B abstract check copies (`__xat_bimpl_*__xat__chk`),
+;; and cross-module blanket impls on private generic ADTs can inherit trait default methods calling the trait module's
+;; private helpers without false privacy errors on `__xa_uniq` stub type annotations.
+(module ma
+  (export PubT base bonus total run-ma)
+  (def- secret ((x i64)) -> i64 (fx+ (fx* x 3) 100))
+  (data (WrapA a) (WA (v a)))
+  (trait (PubT a)
+    (base ((x a)) -> i64)
+    (def bonus ((x a)) -> i64 (fx+ (secret (base x)) 1))
+    (def total ((x a)) -> i64 (fx+ (base x) (bonus x))))
+  (impl (PubT i64)
+    (def base ((x i64)) -> i64 x))
+  (impl ((a PubT)) (PubT (WrapA a))
+    (def base ((w (WrapA a))) -> i64
+      (match w ((WA v) (secret (base v))))))
+  (impl ((a PubT)) (PubT (list a))
+    (def base ((xs (list a))) -> i64
+      (if (null xs) 0 (fx+ (base (car xs)) (base (cdr xs))))))
+  (def run-ma ((k i64)) -> (list i64)
+    (let ((w (WA k)))
+      (list (base w) (bonus w) (total w) (total (list k (fx+ k 1)))))))
+
+(module mb
+  (export run-mb)
+  (import ma :as a)
+  (def- secret ((x i64)) -> i64 (fx- x 999))
+  (data (PrivWrap a) (PW (v a)))
+  (impl ((x a/PubT)) (a/PubT (PrivWrap x))
+    (def base ((w (PrivWrap x))) -> i64
+      (match w ((PW v) (fx+ (a/base v) 2)))))
+  (def run-mb ((k i64)) -> (list i64)
+    (let ((w (PW k)))
+      (list (secret k) (a/base w) (a/bonus w) (a/total w)))))
+
+(import ma :as ma)
+(import mb :as mb)
+;; Run both module-internal and cross-module blanket impl privacy cases.
+(def main () -> (list any)
+  (list (ma/run-ma 5) (mb/run-mb 10)))

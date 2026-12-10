@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12 Feature 4: a singleton symbol RETURN slot is guarded too, on both targets.
+(def opaque ((x any)) -> any x)
+(def tag ((x any)) -> 'ok (opaque x))
+(def main () -> i64 (if (eq (tag 'nope) 'ok) 1 0))

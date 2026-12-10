@@ -1,0 +1,164 @@
+;;; Crafted cap, empty, binary and decode-cycle regressions plus 50,000 deterministic mixed mutations.
+(import result :as r)
+(import automata_limits :as l)
+(import suffix_array :as sa)
+(import fm_index :as fm)
+(import aho_corasick :as ac)
+(import fst :as fst)
+
+;; Unwraps valid fixtures; negative cases are checked via the error constructor instead.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Separates normal bounded rejection from any top-level test raise.
+(def- (err a) ((x (r/Result a str))) -> bool
+  (match x ((r/Ok _) nil) ((r/Err _) t)))
+
+;; A named assertion makes a failure under a tiny heap actionable.
+(def- check ((v bool) (label str)) -> bool (if v t (error label)))
+
+;; Binary input includes every alphabet byte and also makes the FM rank table exceed 257 lanes.
+(def- bytes-ascending ((i i64) (out !strbuf)) -> str
+  (if (fx= i 256) (strbuf-to-str out) (bytes-ascending (fx+ i 1) (strbuf-push-byte! out i))))
+
+;; Creates a self-consistent header independent of fm-encode, including its corruption checksum.
+(def- wire ((s str) (primary i64)) -> str
+  (cat (bytes-u32 21841473) (bytes-u32 (len s)) (bytes-u32 primary) (bytes-u32 (bytes-xxh32 s 0 (len s) primary)) s))
+
+;; Exercises the exact size and topology checks, not just early rejection on invalid magic.
+(def- caps () -> bool
+  (let* ((v (ok (l/automata-limits 300 257 1 300))) (s (bytes-ascending 0 (strbuf-new 256)))
+         (small (ok (l/automata-limits 4 257 1 4)))
+         (m (ok (ac/ac-compile-with-limits (list "a" "a" "") small)))
+         (a (ok (sa/sa-build-with-limits "aaaa" small))) (f (ok (fm/fm-build-with-limits "aaaa" small)))
+         (d (ok (fst/fst-build-with-limits (vec (cons "a" 7) (cons "b" 8)) small))))
+    (and (check (and (err (l/automata-limits -1 257 0 0)) (err (l/automata-limits 33554432 33554432 0 0))
+                     (err (l/automata-limits 0 33554433 0 0)) (err (l/automata-limits 0 257 258 0))
+                     (err (l/automata-limits 0 257 0 67108865))
+                     (err (l/automata-limits 999999999999999999999999 257 0 0))) "invalid limits")
+         (check (and (err (sa/sa-build-with-limits "aaaaa" small)) (err (fm/fm-build-with-limits "aaaaa" small))
+                     (err (sa/sa-build-with-limits (cat s "x") v)) (err (fm/fm-build-with-limits s v))) "index capacity")
+         (check (and (err (sa/sa-locate a "a")) (fx= (sa/sa-count a "a") 4)
+                     (err (fm/fm-locate f "a")) (fx= (fm/fm-count f "a") 4) (err (fm/fm-encode f))) "locate and encode limit")
+         (check (and (fx= (ok (ac/ac-count m "a")) 2) (err (ac/ac-find-all m "a"))
+                     (fx= (len (ok (ac/ac-find-leftmost-longest m "a"))) 1)
+                     (err (ac/ac-replace-all m "a" (vec "12345" "X" "")))
+                     (err (ac/ac-replace-all m "a" (vec "X"))) (err (ac/ac-count m "abcde"))
+                     (err (ac/ac-compile-with-limits (list "aaaaa") small))) "AC bounds")
+         (check (and (err (fst/fst-prefix d "")) (err (fst/fst-fuzzy-search d "c" 1))
+                     (err (fst/fst-fuzzy-search d "abcde" 0)) (err (fst/fst-fuzzy-search d "" -1))
+                     (err (fst/fst-fuzzy-search d "" 999999999999999999999999))
+                     (err (fst/fst-fuzzy-search d "" 3)) (err (fst/fst-build (vec (cons "b" 1) (cons "a" 2))))
+                     (err (fst/fst-build (vec (cons "a" 1) (cons "a" 2)))) (err (fst/fst-build-with-limits (vec (cons s 3)) v)))
+           "FST bounds and ordering"))))
+
+;; A sparse fallback is forced by the policy's dense table budget, not by changing the patterns.
+(def- sparse () -> bool
+  (let* ((p (list "abcdefghij" "klmnopqrst" "uvwxyz" "xabcdefgh" "gh" "abcd" "abcd"))
+         (s "?xabcdefghi?abcdefgabcdefghij+klmnopqrstuuvwxyz+gh")
+         (d (ok (ac/ac-compile p))) (m (ok (ac/ac-compile-with-limits p (ok (l/automata-limits 256 257 257 256)))))
+         (all (ok (ac/ac-find-all m s))) (left (ok (ac/ac-find-leftmost-longest m s))))
+    (and (check (equal all (ok (ac/ac-find-all d s))) "sparse overlaps")
+         (check (equal left (ok (ac/ac-find-leftmost-longest d s))) "sparse leftmost")
+         (check (fx= (ok (ac/ac-count m s)) (len all)) "sparse count"))))
+
+;; Exercises the empty suffix, empty dictionary, empty AC patterns, and non-text byte order.
+(def- empties () -> bool
+  (let* ((s (ok (sa/sa-build ""))) (f (ok (fm/fm-decode (ok (fm/fm-encode (ok (fm/fm-build "")))))))
+         (a (ok (ac/ac-compile (list "" ""))))
+         (d (ok (fst/fst-build (vec (cons "" 7) (cons (bytes-byte 0) 8) (cons (bytes-byte 255) 9))))))
+    (and (check (and (fx= (sa/sa-count s "") 1) (fx= (i32-vec-ref (sa/sa-order s) 0) 0)
+                     (equal (ok (sa/sa-longest-repeated-substring s)) "") (fx= (fm/fm-count f "") 1)
+                     (fx= (i32-vec-ref (ok (fm/fm-locate f "")) 0) 0)) "empty indexes")
+         (check (and (null (ok (ac/ac-find-all a "aaa"))) (null (ok (ac/ac-find-leftmost-longest a "")))
+                     (fx= (ok (ac/ac-count a "aaa")) 0) (equal (ok (ac/ac-replace-all a "aaa" (vec "X" "Y"))) "aaa")) "empty AC")
+         (check (and (fx= (len (ok (fst/fst-fuzzy-search d "" 1))) 3)
+                     (fx= (len (ok (fst/fst-fuzzy-search d "" 0))) 1)
+                     (null (ok (fst/fst-fuzzy-search d "abc" 2)))
+                     (null (ok (fst/fst-prefix (ok (fst/fst-build (vec))) "")))) "empty/binary FST"))))
+
+;; Proper truncations, trailing bytes, header and LF corruption are always rejected.
+(def- truncations ((blob str) (n i64)) -> bool
+  (if (fx= n (len blob)) t
+    (and (err (fm/fm-decode (sub blob 0 n))) (truncations blob (fx+ n 1)))))
+
+;; Supplies a size-consistent, checksummed two-cycle BWT and a header with a huge claimed length.
+(def- invalid-wire () -> bool
+  (let ((good (ok (fm/fm-encode (ok (fm/fm-build "banana"))))))
+    (check (and (truncations good 0) (err (fm/fm-decode (cat good "a")))
+                (err (fm/fm-decode (wire "a" 0))) (err (fm/fm-decode (wire "abc" 4)))
+                (err (fm/fm-decode (cat (sub good 0 4) (bytes-u32 4294967295) (sub good 8 (len good)))))
+                (err (fm/fm-decode-with-limits good (ok (l/automata-limits 100 257 1 21))))) "crafted snapshots")))
+
+;; LCG variants exercise independent byte and length combinations in a reproducible order.
+(def- rng ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Generates arbitrary binary bytes with embedded zeroes and high-bit bytes.
+(def- junk ((x i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((y (rng x))) (junk y (fx- n 1) (strbuf-push-byte! out (fxand (fxshr y 19) 255))))))
+
+;; Accepted snapshots must reconstruct every empty-pattern offset exactly once.
+(def- all-offsets ((a i32-vec) (i i64)) -> bool
+  (if (fx= i (len a)) t (and (fx= (i32-vec-ref a i) i) (all-offsets a (fx+ i 1)))))
+
+;; Each trial checks a definitely-invalid input plus a branch whose wire data can be semantically valid.
+(def- one-trial ((blob str) (seed i64) (i i64)) -> bool
+  (let* ((n (len blob)) (cut (fxmod seed n)) (flip (fxmod (fxshr seed 12) n))
+         (bad (cat (sub blob 0 flip) (bytes-byte (fxxor 1 (byte blob flip))) (sub blob (fx+ flip 1) n)))
+         (size (fxand (fxshr seed 16) 31)) (s (junk seed size (strbuf-new size)))
+         (data (case (fxand i 3) ((0) s) ((1) (wire s (fxmod seed (fx+ size 1))))
+                 ((2) (wire s (fx+ size 1))) (else (ok (fm/fm-encode (ok (fm/fm-build s))))))))
+    (and (err (fm/fm-decode (sub blob 0 cut))) (err (fm/fm-decode bad))
+         (match (fm/fm-decode data)
+           ((r/Err _) (not (fx= (fxand i 3) 3)))
+           ((r/Ok f) (and (equal data (ok (fm/fm-encode f))) (fx= (fm/fm-count f "") (fx+ size 1))
+                          (all-offsets (ok (fm/fm-locate f "")) 0)))))))
+
+;; 50,000 trials produce 150,000 total decode attempts per runtime mode.
+(def- trials ((blob str) (seed i64) (i i64)) -> bool
+  (if (fx= i 50000) t
+    (let ((s (rng seed)))
+      (if (one-trial blob s i) (trials blob s (fx+ i 1)) (error (cat "snapshot trial " (str i)))))))
+
+;; Collects exact distances in the search's lexicographic order.
+(def- distances ((hits (list (fst/FstHit i64))) (out (list i64))) -> (list i64)
+  (if (null hits) (reverse out) (distances (cdr hits) (cons (fst/fsthit-distance (car hits)) out))))
+
+;; Both sides of the 26-byte Myers cutoff must handle long common prefixes and mixed key lengths.
+(def- cross-cutoff ((q str)) -> bool
+  (let* ((n (len q)) (p (sub q 0 (fx- n 1)))
+         (f (ok (fst/fst-build (vec (cons "" 0) (cons p 1) (cons q 2) (cons (cat q "x") 3)
+                                  (cons (cat q "xy") 4) (cons (cat p (bytes-byte 255)) 5) (cons "zzzz" 6))))))
+    (check (and (equal (distances (ok (fst/fst-fuzzy-search f q 0)) nil) (list 0))
+                (equal (distances (ok (fst/fst-fuzzy-search f q 1)) nil) (list 1 0 1 1))
+                (equal (distances (ok (fst/fst-fuzzy-search f q 2)) nil) (list 1 0 1 2 1))) "FST cutoff parity")))
+
+;; Doubles the fixture using only the runtime's valid byte-string range.
+(def- double-bytes ((s str) (n i64)) -> str
+  (if (fx= n 0) s (double-bytes (cat s s) (fx- n 1))))
+
+;; Rejects an actually oversized input before attempting to construct any index or temporary table.
+(def- oversized () -> bool
+  (let* ((huge (cat (double-bytes "a" 23) "b")) (m (ok (ac/ac-compile (list "a")))))
+    (check (and (err (sa/sa-build huge)) (err (fm/fm-build huge)) (err (ac/ac-find-all m huge))
+                (err (ac/ac-find-leftmost-longest m huge)) (err (fst/fst-build (vec (cons huge 0))))) "oversized text")))
+
+;; Nonpositive bounds leave the input unchanged; oversized bounds still sort by the four i32 digits.
+(def- radix-bounds () -> bool
+  (let* ((v (i32-vec-from-list (list 3 1 2)))
+         (negative (l/sort-offsets v -1))
+         (huge (l/sort-offsets v (fxshl 1 56)))
+         (wide (l/sort-offsets (i32-vec-from-list (list 16777216 1 16777215)) (fxshl 1 32))))
+    (check (and (fx= (i32-vec-ref negative 0) 3) (fx= (i32-vec-ref negative 1) 1) (fx= (i32-vec-ref negative 2) 2)
+                (fx= (i32-vec-ref huge 0) 1) (fx= (i32-vec-ref huge 1) 2) (fx= (i32-vec-ref huge 2) 3)
+                (fx= (i32-vec-ref wide 0) 1) (fx= (i32-vec-ref wide 1) 16777215) (fx= (i32-vec-ref wide 2) 16777216))
+      "radix upper bounds")))
+
+;; The marker is emitted only after the entire suite terminates without a raise.
+(def main () -> str
+  (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds)
+           (cross-cutoff "abcdefghijklmnopqrstuvwxyz")
+           (cross-cutoff "abcdefghijklmnopqrstuvwxyz0123456789")
+           (trials (ok (fm/fm-encode (ok (fm/fm-build (bytes-ascending 0 (strbuf-new 256)))))) 31991 0))
+    "TRIALS=50000 DECODE_ATTEMPTS=150000 ALL_TESTS_PASSED" (error "automata edge validation failed")))

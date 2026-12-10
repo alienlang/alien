@@ -1,0 +1,314 @@
+#!/usr/bin/env alien-run
+;;; Tests the ML benchmark CLI with controlled child results, without requiring PyTorch or a GPU.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checks a child verdict and retains its diagnostics when behavior changes.
+(def- expect ((res (tuple i64 str str)) (rc i64) (text str)) -> bool
+  (if (and (fx= (at res 0) rc) (s/contains (cat (at res 1) (at res 2)) text))
+    t
+    (error (cat "benchmark CLI: expected rc=" (str rc) " and " text ", got " (format-sexp res)))))
+
+;; Runs a fixture in a separate caller directory so relative paths and repo discovery are exercised.
+(def- invoke ((cwd str) (runner str) (env (list (pair str str))) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-in-dir cwd env (cons runner args) ""))
+
+;; Installs mock benchmark/Python executables, testing orchestration rather than workload timings.
+(def- install-fixtures ((dir str)) -> bool (!fs !fs-ro !try)
+  (let ((child (sh/path-join dir "bench-child"))
+        (py (sh/path-join dir "local-python")))
+    (and
+      (sh/write-atomic child
+        (cat "#!/bin/sh\n"
+             "[ \"$PWD\" = \"$TEST_REPO\" ] || exit 74\n"
+             "[ \"${ALIEN_ML_THREADS}\" = 3 ] || exit 75\n"
+             "while [ \"$1\" != --json ]; do\n"
+             "  [ \"$#\" -gt 1 ] || exit 76; [ \"$1\" != --device ] || exit 78; shift\n"
+             "done\n"
+             "printf '%s\\n' \"$2\" > \"$TEST_STAGE\"\n"
+             "case ${TEST_CASE-valid} in\n"
+             "bad-json) printf '{}\\n' > \"$2\";;\n"
+             "bad-workload) printf '{\"backend\":\"cpu\",\"iters\":1,\"warmup\":0,\"workloads\":{}}\\n' > \"$2\";;\n"
+             "fail) printf 'child diagnostic\\n' >&2; exit 7;;\n"
+             "valid) /bin/cp \"$TEST_JSON\" \"$2\";;\n"
+             "esac\n") 448)
+      (sh/write-atomic py
+        (cat "#!/bin/sh\n"
+             "[ \"$1\" != -c ] || exit 0\n"
+             "[ \"$PWD\" = \"$TEST_REPO\" ] || exit 74\n"
+             "[ \"${OMP_NUM_THREADS}:${MKL_NUM_THREADS}\" = 3:3 ] || exit 75\n"
+             "[ \"$2\" = --backend ] && [ \"$3\" = cpu ] || exit 76\n"
+             "while [ \"$1\" != --json ]; do [ \"$#\" -gt 1 ] || exit 77; shift; done\n"
+             "/bin/cp \"$TEST_JSON\" \"$2\"\n") 448))))
+
+;; Provides all displayed Alien metrics, with nonzero timings to catch fabricated measurements.
+(def- fixture-json () -> str
+  (cat "{\"backend\":\"cpu\",\"iters\":1,\"warmup\":0,\"workloads\":{"
+       "\"gemm_f32_256\":{\"median_ms\":2,\"gflops\":3,\"batch_median_ms\":4,\"batch_gflops\":5},"
+       "\"minigpt_step_small\":{\"median_ms\":2,\"tok_per_sec\":3},"
+       "\"fused_rmsnorm_gelu_block\":{\"eager_median_ms\":2,\"fused_median_ms\":1,\"speedup\":2,\"unfused_ops\":3,\"fused_launches\":2,\"compile_ms\":4},"
+       "\"gpt2_kv_decode\":{\"kv_ms_per_tok\":2,\"kv_tok_per_sec\":3,\"recompute_ms_per_tok\":4,\"recompute_tok_per_sec\":5},"
+       "\"cold_compile_plan\":{\"first_cold_ms\":2,\"median_ms\":3,\"unfused_ops\":4,\"fused_launches\":2}}}\n"))
+
+;; Provides a complete bench_infer.aln JSON fixture matching every field required by update-bench-docs.aln.
+(def- valid-infer-fixture-json () -> str
+  (let ((mode-body (lambda ((lbl str) (lb str) (cx str))
+                     (cat "{\"label\":\"" lbl "\",\"linear_bytes\":" lb
+                          ",\"fp32_baseline_bytes\":1179648,\"compression_x\":" cx
+                          ",\"median_ttft_ms\":2.1,\"p95_ttft_ms\":2.4"
+                          ",\"median_tpot_ms\":0.6,\"decode_tok_per_sec\":1500.0}"))))
+    (cat "{\"model\":{\"arch\":\"llama\",\"n_layers\":2,\"d_model\":128},"
+         "\"peak_bytes\":6108720,\"active_handles\":0,"
+         "\"modes\":{"
+         "\"fp32\":" (funcall mode-body "FP32" "1179648" "1.0") ","
+         "\"q8_0\":" (funcall mode-body "Q8_0" "303104" "3.89") ","
+         "\"q8_vnni\":" (funcall mode-body "Q8_VNNI" "303104" "3.89") ","
+         "\"q4_g32\":" (funcall mode-body "Q4_G32" "184320" "6.4") "},"
+         "\"radix_prefix_cache\":{\"cold_ttft_ms\":23.2,\"warm_ttft_ms\":0.97,\"speedup\":24.0,\"prefix_tokens\":32,\"cached_tokens\":32},"
+         "\"fork_rollouts\":{\"fork_ms\":19.9,\"indep_ms\":29.6,\"speedup\":1.49,\"group_size\":4,\"max_new_tokens\":8,\"shared_tokens\":23},"
+         "\"speculative_decode\":{\"exact_parity\":true,\"spec_ms\":21.6,\"fp32_ref_ms\":10.4,\"speedup\":0.48,\"draft_mode\":\"q4_g32\",\"target_mode\":\"fp32\",\"draft_k\":4,\"tokens\":12}}\n")))
+
+;; Searches a colon-separated PATH list for the first executable binary named name.
+(def- find-in-path-loop ((dirs (list str)) (name str)) -> (? str) !fs-ro
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (fx> (len d) 0)
+        (let ((cand (sh/path-join d name)))
+          (if (and (sh/file-p cand) (sh/exec-p cand))
+            cand
+            (find-in-path-loop (cdr dirs) name)))
+        (find-in-path-loop (cdr dirs) name)))))
+
+;; Resolves an executable alien compiler CLI from ALIEN_BIN, ALIEN, <repo>/build/alien, or PATH.
+(def- resolve-alien-bin ((repo str)) -> (? str) (!fs-ro !exec)
+  (let* ((e1 (sh/getenv "ALIEN_BIN"))
+         (e2 (if (and (stringp e1) (fx> (len e1) 0)) e1 (sh/getenv "ALIEN")))
+         (cand (if (and (stringp e2) (fx> (len e2) 0)) e2 (sh/path-join repo "build/alien"))))
+    (cond
+      ((and (sh/file-p cand) (sh/exec-p cand)) cand)
+      (t
+       (let* ((p (sh/getenv-or "PATH" ""))
+              (hit (if (fx> (len p) 0) (find-in-path-loop (s/split-str p ":") "alien") nil)))
+         (if (not (null hit)) hit (sh/which "alien")))))))
+
+;; Verifies that removing or corrupting one field in the infer fixture fails closed naming that field.
+(def- expect-truncated-infer ((dir str) (runner str) (env (list (pair str str)))
+                              (opts (list str)) (bad-from str) (bad-to str) (field str))
+  -> bool (!fs !fs-ro !exec !try)
+  (let* ((bad-path (sh/path-join dir "infer-bad.json"))
+         (combined (sh/path-join dir "combined.json"))
+         (before (sh/read-file-or combined nil))
+         (mutated (s/replace-all (valid-infer-fixture-json) bad-from bad-to)))
+    (if (not (sh/write-atomic bad-path mutated 384))
+      (error (cat "benchmark CLI: could not write truncated infer fixture for " field))
+      nil)
+    (expect (invoke dir runner env
+              (append opts (list "--infer-json" "./infer-bad.json" "--out-json" "./combined.json")))
+      1 (cat "missing or invalid field '" field "'"))
+    (if (equal (sh/read-file-or combined nil) before)
+      t
+      (error (cat "benchmark CLI: truncated infer fixture altered existing --out-json for " field)))))
+
+;; Verifies --with-infer/--infer-json usage guards, complete/truncated infer validation, and docs-skip notices.
+(def- test-infer-and-skip ((dir str) (runner str) (env (list (pair str str))) (opts (list str)))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((infer-valid (sh/path-join dir "infer-valid.json"))
+         (env-skip (cons (cons "UPDATE_BENCH_DOCS" "0") env))
+         (env-upd (cons (cons "UPDATE_BENCH_DOCS" "1") env)))
+    (if (not (sh/write-atomic infer-valid (valid-infer-fixture-json) 384))
+      (error "benchmark CLI: could not install valid infer fixture")
+      nil)
+    ;; Reject --with-infer and --infer-json when --out-json is omitted.
+    (expect (invoke dir runner env '("--with-infer")) 2 "require --out-json")
+    (expect (invoke dir runner env '("--infer-json" "./infer-valid.json")) 2 "require --out-json")
+    (expect (invoke dir runner env '("--with-infer" "--infer-json" "./infer-valid.json" "--out-json" "./combined.json"))
+      2 "cannot be used together")
+    ;; Valid infer merge skips docs update cleanly under UPDATE_BENCH_DOCS=0 and non-default output path.
+    (expect (invoke dir runner env-skip
+              (append opts '("--infer-json" "./infer-valid.json" "--out-json" "./combined.json")))
+      0 "skipped via UPDATE_BENCH_DOCS=0")
+    (expect (invoke dir runner env-upd
+              (append opts '("--infer-json" "./infer-valid.json" "--out-json" "./combined-nondef.json")))
+      0 "non-default --out-json path")
+    ;; Fail closed on truncated inference JSON, naming each missing field.
+    (expect-truncated-infer dir runner env-skip opts "\"model\":{" "\"model_omitted\":{" "model")
+    (expect-truncated-infer dir runner env-skip opts "\"peak_bytes\":6108720," "" "peak_bytes")
+    (expect-truncated-infer dir runner env-skip opts "\"active_handles\":0," "" "active_handles")
+    (expect-truncated-infer dir runner env-skip opts "\"compression_x\":6.4," "" "modes.q4_g32.compression_x")
+    (expect-truncated-infer dir runner env-skip opts "\"cached_tokens\":32" "\"cached_x\":32" "radix_prefix_cache.cached_tokens")
+    (expect-truncated-infer dir runner env-skip opts "\"shared_tokens\":23" "\"shared_x\":23" "fork_rollouts.shared_tokens")
+    (expect-truncated-infer dir runner env-skip opts "\"exact_parity\":true," "" "speculative_decode.exact_parity")
+    (expect-truncated-infer dir runner env-skip opts "\"tokens\":12" "\"tokens_x\":12" "speculative_decode.tokens")
+    t))
+
+;; Exercises the canonical bench/ml/results.json docs-updater hook inside an isolated fake checkout.
+(def- test-docs-updater-hook ((repo str) (dir str) (json str) (stage str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((fake-repo (sh/path-join dir "fake-repo"))
+         (fake-ml (sh/path-join fake-repo "bench/ml"))
+         (fake-scripts (sh/path-join fake-repo "tools/scripts"))
+         (fake-runner (sh/path-join fake-ml "run_bench.aln"))
+         (fake-updater (sh/path-join fake-scripts "update-bench-docs.aln"))
+         (fake-results (sh/path-join fake-ml "results.json"))
+         (stamp (sh/path-join dir "updater-stamp.txt"))
+         (cur-path (sh/getenv-or "PATH" ""))
+         (repo-build (sh/path-join repo "build"))
+         (path-val (if (fx> (len cur-path) 0) (cat repo-build ":" cur-path) repo-build))
+         (base-env (list (cons "PATH" path-val) (cons "TMPDIR" dir) (cons "TEST_REPO" fake-repo)
+                         (cons "TEST_JSON" json) (cons "TEST_STAGE" stage)
+                         (cons "PYTHON3" "./local-python") (cons "STAMP_FILE" stamp)))
+         (opts (list "--skip-build" "--bin" "./bench-child" "--out-dir" "./fake-out"
+                     "--backend" "auto" "--iters" "1" "--warmup" "0" "--threads" "3"
+                     "--alien-json" "./fake-al.json" "--pytorch-json" "./fake-pt.json"
+                     "--out-json" fake-results)))
+    (if (not (and (sh/mkdir-p fake-ml)
+                  (sh/mkdir-p fake-scripts)
+                  (sh/write-atomic (sh/path-join fake-ml "bench_ml.aln") "marker" 384)
+                  (sh/cp-file (sh/path-join repo "bench/ml/run_bench.aln") fake-runner)
+                  (sh/chmod 493 fake-runner)
+                  (fx= (at (sh/exec-cmd (list "/bin/ln" "-s" (sh/path-join repo "lib")
+                                              (sh/path-join fake-repo "lib")) "") 0) 0)
+                  (sh/write-atomic fake-updater
+                    (cat "#!/usr/bin/env alien-run\n"
+                         "(import sh :as sh)\n"
+                         "(import str :as s)\n"
+                         ";; Records updater arguments and PATH, returning MOCK_UPDATER_RC.\n"
+                         "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)\n"
+                         "  (let* ((st (sh/getenv-or \"STAMP_FILE\" \"\"))\n"
+                         "         (rc-s (sh/getenv-or \"MOCK_UPDATER_RC\" \"0\"))\n"
+                         "         (rc-v (s/parse-int-strict rc-s))\n"
+                         "         (rc (if (null rc-v) 0 rc-v))\n"
+                         "         (body (cat \"ARGS=\" (format-sexp (cdr (sys-argv))) \"\\nPATH=\" (sh/getenv-or \"PATH\" \"\") \"\\n\")))\n"
+                         "    (if (fx> (len st) 0) (sh/write-atomic st body 384) nil)\n"
+                         "    (print \"MOCK_UPDATER_RAN\")\n"
+                         "    rc))\n") 493)))
+      (error "benchmark CLI: could not install isolated fake-repo docs updater fixture")
+      nil)
+    ;; UPDATE_BENCH_DOCS=0 skips updater even when writing canonical bench/ml/results.json.
+    (expect (invoke dir fake-runner (cons (cons "UPDATE_BENCH_DOCS" "0") base-env) opts)
+      0 "skipped via UPDATE_BENCH_DOCS=0")
+    (if (sh/exists-p stamp)
+      (error "benchmark CLI: updater ran despite UPDATE_BENCH_DOCS=0")
+      nil)
+    ;; Default/enabled UPDATE_BENCH_DOCS invokes updater with --root <fake-repo> and <fake-repo>/build on PATH.
+    (expect (invoke dir fake-runner (cons (cons "UPDATE_BENCH_DOCS" "1") base-env) opts)
+      0 "MOCK_UPDATER_RAN")
+    (let ((st-txt (sh/read-file-or stamp "")))
+      (if (and (s/contains st-txt "\"--root\"")
+               (s/contains st-txt fake-repo)
+               (s/contains st-txt (sh/path-join fake-repo "build")))
+        t
+        (error (cat "benchmark CLI: updater did not receive expected --root or build PATH: " st-txt))))
+    ;; Non-zero updater exit code propagates out of run_bench.aln.
+    (expect (invoke dir fake-runner
+              (cons (cons "UPDATE_BENCH_DOCS" "1") (cons (cons "MOCK_UPDATER_RC" "9") base-env))
+              opts)
+      9 "update-bench-docs.aln failed (rc=9)")
+    t))
+
+;; Compiles bench/ml/bench_infer.aln to temp scratch and verifies strict argument rejection (exit 2) before any run.
+(def- test-bench-infer-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((alien-bin (resolve-alien-bin repo))
+        (infer-bin (sh/path-join dir "bench_infer_cli_bin")))
+    (if (null alien-bin)
+      (error "benchmark CLI: could not locate alien binary to build bench_infer.aln")
+      nil)
+    (let ((bres (sh/exec-in-dir repo nil
+                  (list alien-bin "-O1" "--lib-dir" "lib"
+                        "--file" "bench/ml/bench_infer.aln" "--bin" infer-bin) "")))
+      (if (not (fx= (at bres 0) 0))
+        (error (cat "benchmark CLI: failed to build bench_infer.aln: " (at bres 1) (at bres 2)))
+        nil))
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--help")) 0 "Usage:")
+    (expect (invoke dir infer-bin nil '("--help")) 0 "Usage:")
+    ;; Trailing / missing value for --out and --json.
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out")) 2 "--out requires a path")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--json")) 2 "--json requires a path")
+    (expect (invoke dir infer-bin nil '("--out")) 2 "--out requires a path")
+    ;; Flag-as-value must fail closed and never create a file named like a flag.
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out" "--json" "./a.json"))
+      2 "--out requires a path, not a flag: --json")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out" "--bogus"))
+      2 "requires a path, not a flag")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--json" "-x"))
+      2 "requires a path, not a flag")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--out=--json"))
+      2 "unknown argument: --out=--json")
+    (if (sh/exists-p (sh/path-join dir "--json"))
+      (error "benchmark CLI: bench_infer created a file literally named --json")
+      nil)
+    ;; Repeated flags, colliding outputs, and missing output directories fail before the benchmark runs.
+    (expect (invoke dir infer-bin nil '("--out" "a.md" "--out" "b.md")) 2 "--out given more than once")
+    (expect (invoke dir infer-bin nil '("--out" "same.out" "--json" "same.out")) 2 "--out and --json must name different files")
+    (expect (invoke dir infer-bin nil '("--json" "/nonexistent-bench-infer-dir/x.json")) 2 "--json directory does not exist")
+    ;; Unknown flags and stray positional arguments exit 2 with usage.
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "--unknown")) 2 "unknown argument: --unknown")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "-z")) 2 "unknown argument: -z")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--" "stray-arg")) 2 "unknown argument: stray-arg")
+    (expect (invoke dir infer-bin nil '("--call" "xa-cli-main" "--bogus")) 2 "unknown argument: --bogus")
+    t))
+
+;; Verifies CLI codes, fresh JSON, caller-relative paths, matching backends and scratch cleanup.
+(def- test-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((runner (sh/path-join repo "bench/ml/run_bench.sh"))
+         (json (sh/path-join dir "fixture.json"))
+         (output (sh/path-join dir "output.json"))
+         (pt (sh/path-join dir "torch.json"))
+         (stage (sh/path-join dir "stage-path"))
+         (old "previous run\n")
+         (opts (list "--skip-build" "--bin" "./bench-child" "--out-dir" "./results"
+                     "--backend" "auto" "--iters" "1" "--warmup" "0" "--threads" "3"
+                     "--alien-json" "./output.json" "--pytorch-json" "./torch.json"))
+         (env (list (cons "TMPDIR" dir) (cons "TEST_REPO" repo) (cons "TEST_JSON" json)
+                    (cons "TEST_STAGE" stage) (cons "PYTHON3" "./local-python"))))
+    ;; Make cwd look like another source root. The invoked script must choose its own checkout.
+    (if (not (and (sh/mkdir-p (sh/path-join dir "bench/ml"))
+                  (sh/write-atomic (sh/path-join dir "bench/ml/bench_ml.aln") "decoy" 384)
+                  (install-fixtures dir) (sh/write-atomic json (fixture-json) 384)
+                  (sh/write-atomic output old 384)))
+      (error "benchmark CLI: could not install fixtures")
+      nil)
+    (expect (invoke dir runner env '("--help")) 0 "Usage:")
+    (expect (invoke dir runner env '("--iters" "0")) 2 "invalid positive integer")
+    (expect (invoke dir runner env '("--device" "-1")) 2 "--device must be >= 0")
+    (expect (invoke dir runner env '("--warmup" "-1")) 2 "--warmup must be >= 0")
+    (expect (invoke dir runner env '("--skip-build" "--bin" "./absent")) 1 "requires an existing executable")
+    (expect (invoke dir runner env (append opts '("--alien-json" "./torch.json"))) 2 "paths must be distinct")
+    (expect (invoke dir runner env '("--skip-build" "--bin" "/bin/true" "--skip-pytorch"
+                                    "--alien-json" "./output.json")) 1 "did not write JSON")
+    (expect (sh/exec-in-dir dir nil
+              (list "/bin/sh" "-c" "for d in ./alien-ml-bench.*; do [ ! -e \"$d\" ] || exit 1; done") "") 0 "")
+    (expect (invoke dir runner (cons (cons "TEST_CASE" "bad-json") env) opts) 1 "invalid benchmark report")
+    (expect (invoke dir runner (cons (cons "TEST_CASE" "bad-workload") env) opts) 1 "incomplete Alien-ML workload")
+    (let ((bad-counts (s/replace-all (fixture-json) "\"unfused_ops\":3" "\"unfused_ops\":3.5")))
+      (if (sh/write-atomic json bad-counts 384)
+        (expect (invoke dir runner env opts) 1 "incomplete Alien-ML workload")
+        (error "benchmark CLI: could not install fractional-count fixture")))
+    (if (not (sh/write-atomic json (fixture-json) 384))
+      (error "benchmark CLI: could not restore valid fixture")
+      nil)
+    (expect (invoke dir runner (cons (cons "TEST_CASE" "fail") env) opts) 7 "child diagnostic")
+    (if (and (equal (sh/read-file-or output nil) old) (not (sh/exists-p pt))
+             (not (sh/exists-p (s/rstrip-nl (sh/read-file-or stage "")))))
+      t
+      (error "benchmark CLI: failure altered old artifacts or leaked staged JSON"))
+    (expect (invoke dir runner env opts) 0 "2.000 ms (3.00 GF/s)")
+    (if (and (equal (sh/read-file-or output nil) (fixture-json))
+             (equal (sh/read-file-or pt nil) (fixture-json))
+             (not (sh/exists-p (s/rstrip-nl (sh/read-file-or stage "")))))
+      t
+      (error "benchmark CLI: success did not publish fresh reports or leaked staged JSON"))
+    (test-infer-and-skip dir runner env opts)
+    (test-docs-updater-hook repo dir json stage)
+    (test-bench-infer-cli repo dir)))
+
+;; Runs the benchmark CLI checks and removes fixtures on all exits.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((repo (sh/cwd)))
+    (if (or (null repo) (not (sh/exec-p (sh/path-join repo "bench/ml/run_bench.sh"))))
+      (error "run_bench_test: run from the repository root")
+      (progn
+        (sh/with-temp-dir "ml-bench-test" (lambda ((dir str)) -> bool (test-cli repo dir)))
+        (print "ML_BENCH_CLI_ALL_PASSED")
+        0))))

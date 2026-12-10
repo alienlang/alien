@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Repeated BigInt arithmetic with a live value survives collections in a 64 KiB heap.
+(def accumulate (left sum term)
+  (if (= left 0)
+    sum
+    (accumulate (- left 1) (+ sum (* term left)) term)))
+
+;; Large enough to allocate many times the minimum heap without retaining dead terms.
+(def main () (accumulate 3000 0 18446744073709551617))

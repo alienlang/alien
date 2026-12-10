@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; Both `match` and a direct guard narrow a rigid parameter inside the vector arm only.
+(def (from-match a) ((x a)) -> i64 (match x ((vec y) y) (_ 0)))
+(def (from-guard a) ((x a)) -> i64 (if (vecp x) (vec-ref x 0) 0))
+
+;; Refinement must not erase the original rigid parameter when the value itself is returned.
+(def (keep a) ((x a)) -> a (if (vecp x) x x))
+(def main ()
+  (list (from-match (vec 42)) (from-match '(42)) (from-guard (vec 7)) (from-guard "no")
+    (keep (vec 9)) (keep 9)))

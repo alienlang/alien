@@ -1,0 +1,196 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w6b_const_sb_pos_test.aln -- W6B AIR-L zero-live-range boolean constant
+;;; folding for dominated `sandbox != 2` and `wp > 0` guards:
+;;;   1. Streaming FFI chain (`ffi-read-u8` -> `ffi-find-json-special` -> `ffi-read-u8` ->
+;;;      `ffi-copy-at` -> `ffi-read-u8`) reduces `(l.tc.load (type i64) (sym sandbox))` from 3 to 1
+;;;      and `(l.gt ... (i 0))` on `p` from 3 to 1.
+;;;   2. Diamond soundness: an unknown call (`barrier-call`) on one arm clears `sb-not2` after the
+;;;      merge (2 sandbox loads), while an inline FFI store (`ffi-write-i64` -> `l.store`, not
+;;;      `l.tc.store`) preserves `sb-not2` (1 sandbox load, per W9A store-burst folding); `p > 0`
+;;;      (`pos-vals`) still folds to 1 check in both.
+;;;   3. Loop fixpoint: establishing `sandbox != 2` and `p > 0` before a loop folds both checks
+;;;      inside the loop body when the loop has no sandbox-mutating op (1 sandbox load, 1 `p > 0`).
+;;;   4. Live Tier-1 sandbox refusal (`sandbox == 2` traps on the very first inline FFI op),
+;;;      `alien-ir-verify --file`, and `-O1 == -O2 == --gc-size 65536 == AArch64 -O2` parity.
+;;; Usage: ./tests/multi_target/w6b_const_sb_pos_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Alien test program exercising streaming FFI chain, diamond call/store barriers, and loop fixpoint.
+(def- w6b-source () -> str
+  (cat
+    "(def barrier-call ((p int)) -> int !io\n"
+    "  (if (= p 0) (progn (print \"\") 0) 1))\n"
+    "(def scan-chain ((p int) (dst int)) -> int !ffi\n"
+    "  (let* ((a (ffi-read-u8 p 0))\n"
+    "         (j (ffi-find-json-special p 0 16))\n"
+    "         (b (ffi-read-u8 p j))\n"
+    "         (_ (ffi-copy-at dst 0 p 1 4))\n"
+    "         (k (+ j 1))\n"
+    "         (c (ffi-read-u8 p k)))\n"
+    "    (+ (* a 10000) (* b 100) c)))\n"
+    "(def diamond-call ((p int) (flag bool)) -> int (!io !ffi)\n"
+    "  (let* ((a (ffi-read-u8 p 0))\n"
+    "         (_ (if flag (barrier-call p) 0))\n"
+    "         (b (ffi-read-u8 p 0)))\n"
+    "    (+ a b)))\n"
+    "(def diamond-store ((p int) (dst int) (flag bool)) -> int !ffi\n"
+    "  (let* ((a (ffi-read-u8 p 0))\n"
+    "         (_ (if flag (ffi-write-i64 dst 0 12345) 0))\n"
+    "         (b (ffi-read-u8 p 0)))\n"
+    "    (+ a b)))\n"
+    "(def- loop-scan-acc ((p int) (i int) (n int) (acc int)) -> int !ffi\n"
+    "  (if (< i n)\n"
+    "    (loop-scan-acc p (+ i 1) n (+ acc (ffi-read-u8 p i)))\n"
+    "    acc))\n"
+    "(def loop-scan ((p int) (n int)) -> int !ffi\n"
+    "  (let ((first (ffi-read-u8 p 0)))\n"
+    "    (loop-scan-acc p 1 n first)))\n"
+    "(def run-check () -> i64 (!io !ffi)\n"
+    "  (let* ((p (ffi-alloc-buf 32))\n"
+    "         (dst (ffi-alloc-buf 32)))\n"
+    "    (ffi-write-u8 p 0 65)\n"
+    "    (ffi-write-u8 p 1 66)\n"
+    "    (ffi-write-u8 p 2 34)\n"
+    "    (ffi-write-u8 p 3 67)\n"
+    "    (ffi-write-u8 p 4 68)\n"
+    "    (let* ((r1 (scan-chain p dst))\n"
+    "           (r2 (diamond-call p t))\n"
+    "           (r3 (diamond-call p nil))\n"
+    "           (r4 (diamond-store p dst t))\n"
+    "           (r5 (diamond-store p dst nil))\n"
+    "           (r6 (loop-scan p 5))\n"
+    "           (copied (ffi-read-u8 dst 0))\n"
+    "           (ok (and (= r1 653467) (= r2 130) (= r3 130) (= r4 130) (= r5 130) (= r6 300) (= copied 57))))\n"
+    "      (ffi-free-buf p 32)\n"
+    "      (ffi-free-buf dst 32)\n"
+    "      (if ok (print \"W6B_OK\")\n"
+    "        (error (cat \"unexpected W6B result: \" (str (list r1 r2 r3 r4 r5 r6 copied)))))\n"
+    "      0)))\n"))
+
+;; Extract the text of `(func <name> ...)` from `--emit-air-l` output.
+(def- extract-fn-air ((air str) (name str)) -> str
+  (let* ((needle (cat "  (func " name " "))
+         (start (s/index-of air needle)))
+    (if (< start 0)
+      ""
+      (let* ((rest (sub air start (len air)))
+             (next (s/index-of (sub rest (len needle) (len rest)) "\n  (func ")))
+        (if (< next 0) rest (sub rest 0 (+ (len needle) next)))))))
+
+;; Count non-overlapping occurrences of `needle` inside `hay`.
+(def- count-substr-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let* ((n (len hay))
+         (m (len needle)))
+    (if (or (= m 0) (> (+ pos m) n))
+      acc
+      (let ((idx (s/index-of (sub hay pos n) needle)))
+        (if (< idx 0)
+          acc
+          (count-substr-loop hay needle (+ pos idx m) (+ acc 1)))))))
+
+;; Count non-overlapping occurrences of `needle` in `hay`.
+(def- count-substr ((hay str) (needle str)) -> i64
+  (count-substr-loop hay needle 0 0))
+
+;; Collect SSA var names defined by `(= (<v> i64) (l.val.bits p))` inside one function's AIR-L text.
+(def- collect-valbits-p ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (idx (s/index-of ln " i64) (l.val.bits p))")))
+      (if (< idx 0)
+        (collect-valbits-p (cdr lines) acc)
+        (let* ((pfx (sub ln 0 idx))
+               (lp (s/index-of pfx "(= (")))
+          (if (< lp 0)
+            (collect-valbits-p (cdr lines) acc)
+            (collect-valbits-p (cdr lines) (cons (sub pfx (+ lp 4) idx) acc))))))))
+
+;; Count `(l.gt <v> (i 0))` instructions in `fn-air` where `<v>` is one of the `l.val.bits p` vars.
+(def- count-p-gt0-loop ((fn-air str) (vars (list str)) (acc i64)) -> i64
+  (if (null vars)
+    acc
+    (let ((needle (cat "(l.gt " (car vars) " (i 0))")))
+      (count-p-gt0-loop fn-air (cdr vars) (+ acc (count-substr fn-air needle))))))
+
+;; Count `l.tc.load sandbox` and `l.gt (val.bits p) 0` checks in one function and compare to expected counts.
+(def- check-fn-counts ((air str) (name str) (want-sb i64) (want-gt i64)) -> bool !io
+  (let* ((fn-air (extract-fn-air air name))
+         (sb-cnt (count-substr fn-air "(l.tc.load (type i64) (sym sandbox))"))
+         (p-vars (collect-valbits-p (s/split-lines fn-air) nil))
+         (gt-cnt (count-p-gt0-loop fn-air p-vars 0))
+         (ok (and (> (len fn-air) 0) (= sb-cnt want-sb) (= gt-cnt want-gt))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "AIR-L " name ": sandbox-loads=" (str sb-cnt)
+                " (want " (str want-sb) "), p-gt0=" (str gt-cnt) " (want " (str want-gt) ")"))
+    (if ok nil (print-err fn-air))
+    ok))
+
+;; Verify all 4 AIR-L folding and soundness invariants on `-O2 --emit-air-l`.
+(def- w6b-air-check ((src str)) -> bool (!exec !io)
+  (let* ((lr (sh/exec-cmd (list "./build/alien" "--file" src "-O2" "--emit-air-l") ""))
+         (air (at lr 1)))
+    (if (not (= (at lr 0) 0))
+      (progn (print "[FAIL] --emit-air-l failed") (print-err (at lr 2)) nil)
+      (and (check-fn-counts air "scan-chain" 1 1)
+           (check-fn-counts air "diamond-call" 2 1)
+           (check-fn-counts air "diamond-store" 1 1)
+           (check-fn-counts air "loop-scan" 1 1)))))
+
+;; Compile and run `src` on one target/optimization lane and check for `needle` in stdout.
+(def- w6b-lane ((src str) (bin str) (opt str) (target str) (prefix (list str)) (args (list str))
+                (needle str)) -> bool (!exec !io !fs-ro)
+  (let* ((compile (sh/exec-cmd (list "./build/alien" "--file" src opt "--target" target "--bin" bin) ""))
+         (run (if (and (= (at compile 0) 0) (sh/exec-p bin))
+                (sh/exec-cmd (append prefix (cons bin (append args '("--call" "run-check")))) "")
+                compile))
+         (ok (and (= (at run 0) 0) (s/contains (at run 1) needle))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") target " " opt " " (str args)))
+    (if ok nil (print-err (cat (at run 1) (at run 2))))
+    ok))
+
+;; Confirm `alien-ir-verify --file` accepts the W6B source at default -O2.
+(def- w6b-ir-verify ((src str)) -> bool (!exec !io)
+  (let* ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) ""))
+         (ok (= (at r 0) 0)))
+    (print (if ok "[PASS] alien-ir-verify --file" "[FAIL] alien-ir-verify --file"))
+    (if ok nil (print-err (cat (at r 1) (at r 2))))
+    ok))
+
+;; Confirm Tier-1 sandbox (`sandbox == 2`) still traps on the very first inline FFI op (live r51 gate + alien-eval).
+(def- w6b-sandbox-check ((tmp str)) -> bool (!exec !io !fs-ro)
+  (let* ((sbin (cat tmp "/r51_sb"))
+         (c1 (sh/exec-cmd (list "./build/alien" "--file" "tests/regress/opus_r51_ffi_inline_sb_gate.aln"
+                                "-O2" "--bin" sbin) ""))
+         (r1 (if (and (= (at c1 0) 0) (sh/exec-p sbin))
+               (sh/exec-cmd (list sbin "--call" "main") "")
+               c1))
+         (ok1 (and (= (at r1 0) 0) (s/contains (at r1 1) "(nil nil t (ok 4120)")))
+         (r2 (sh/exec-cmd (list "./build/alien-eval" "--eval" "(ffi-read-u8 4096 0)") ""))
+         (ok2 (not (= (at r2 0) 0)))
+         (ok (and ok1 ok2)))
+    (print (if ok "[PASS] Tier-1 sandbox refusal (live sandbox==2 + alien-eval)"
+                  "[FAIL] Tier-1 sandbox refusal"))
+    (if ok nil (print-err (cat (at r1 1) (at r1 2) "\n" (at r2 1) (at r2 2))))
+    ok))
+
+;; Run all W6B AIR-L folding, diamond soundness, loop fixpoint, Tier-1 sandbox, IR-verify, and parity checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] W6B test requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "w6b_const_sb_pos"))
+           (src (cat tmp "/probe.aln"))
+           (bin (cat tmp "/probe"))
+           (_ (write-file src (w6b-source)))
+           (air (w6b-air-check src))
+           (iv (w6b-ir-verify src))
+           (sb (w6b-sandbox-check tmp))
+           (o1 (w6b-lane src bin "-O1" "x86_64-linux" nil nil "W6B_OK"))
+           (o2 (w6b-lane src bin "-O2" "x86_64-linux" nil nil "W6B_OK"))
+           (gc (w6b-lane src bin "-O2" "x86_64-linux" nil '("--gc-size" "65536") "W6B_OK"))
+           (qemu (sh/which "qemu-aarch64"))
+           (a64 (if qemu (w6b-lane src bin "-O2" "aarch64-linux" (list qemu) nil "W6B_OK")
+                  (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") t))))
+      (sh/rm-rf tmp)
+      (if (and air iv sb o1 o2 gc a64) 0 1))))

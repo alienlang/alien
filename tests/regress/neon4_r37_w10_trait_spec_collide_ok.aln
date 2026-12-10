@@ -1,0 +1,74 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Neon-4 R37/R39 (Wave-T10 audit + #251): distinct multi-parameter trait specializations (`(A_B, C)` vs `(A, B_C)`)
+;; stay cleanly separated under #251's injective z-encoding (`combine__xat_az5fb_c` vs `combine__xat_a_bz5fc`)
+;; instead of colliding, and `xa-tr-enqueue` retains owner-key collision rejection as defense in depth.
+(trait (T1 x) (m1 ((v x)) -> i64))
+
+(trait (T2 y) (m2 ((v y)) -> i64))
+
+(struct A_B (v i64))
+
+(struct C (v i64))
+
+(struct A (v i64))
+
+(struct B_C (v i64))
+
+(impl (T1 A_B) (def m1 ((v A_B)) -> i64 (+ 1000 (A_B-v v))))
+
+(impl (T1 A) (def m1 ((v A)) -> i64 (+ 2000 (A-v v))))
+
+(impl (T2 C) (def m2 ((v C)) -> i64 (+ 100 (C-v v))))
+
+(impl (T2 B_C) (def m2 ((v B_C)) -> i64 (+ 200 (B_C-v v))))
+
+;; Constrained generic over two traits whose `(A_B, C)` and `(A, B_C)` specializations must stay distinct.
+(def (combine (x T1) (y T2)) ((a x) (b y)) -> i64 (+ (m1 a) (m2 b)))
+
+;; Trait-table keys stay injective when a name holds `|`, which is legal inside a symbol: impl (T3 B) method `c|m`
+;; and impl (T3 B|C) method `m` once shared one `im:` key (so `(c|m b)` dispatched to the B|C helper), trait `T4|X`
+;; at `C` and trait `T4` at `X|C` shared one `i:` key ("duplicate impl"), and the parameterized impls (T5|Q (Bx a))
+;; and (T5 (Q|Bx a)) shared one `p:` key ("overlapping impls").
+(struct B (n i64))
+(struct B|C (s str))
+(trait (T3 x) (c|m ((v x)) -> i64) (m ((v x)) -> i64))
+(impl (T3 B) (def c|m ((v B)) -> i64 (B-n v)) (def m ((v B)) -> i64 1))
+(impl (T3 B|C) (def c|m ((v B|C)) -> i64 2) (def m ((v B|C)) -> i64 (len (B|C-s v))))
+(struct X|C (s str))
+(trait (T4 x) (m4 ((v x)) -> i64))
+(trait (T4|X x) (m4x ((v x)) -> i64))
+(impl (T4|X C) (def m4x ((v C)) -> i64 (+ 10 (C-v v))))
+(impl (T4 X|C) (def m4 ((v X|C)) -> i64 (+ 20 (len (X|C-s v)))))
+(struct (Bx e) (v e))
+(struct (Q|Bx e) (w e))
+(trait (T5|Q x) (m5q ((v x)) -> i64))
+(trait (T5 x) (m5 ((v x)) -> i64))
+(impl ((e T1)) (T5|Q (Bx e)) (def m5q ((v (Bx e))) -> i64 (+ 100 (m1 (Bx-v v)))))
+(impl ((e T1)) (T5 (Q|Bx e)) (def m5 ((v (Q|Bx e))) -> i64 (+ 300 (m1 (Q|Bx-w v)))))
+
+;; Dyn nominals stay injective too: `(dyn (TT (= (Ta) i64)))` once spelled trait `|tt\|(("ta" . i64))|`'s nominal, so
+;; the program was refused ("tm2 is not a method of (dyn tt)"), and `(|a\|(b| (= (Tb) i64))` did the same to trait
+;; `|a\|(b\|(("tb" . i64))|`. A trait name the readable spelling cannot split back prints length-prefixed, identically
+;; in every engine.
+(trait (TT x) (:type Ta) (tm ((v x)) -> i64))
+(trait (|tt\|(("ta" . i64))| x) (tm2 ((v x)) -> i64))
+(trait (|a\|(b| x) (:type Tb) (tm3 ((v x)) -> i64))
+(trait (|a\|(b\|(("tb" . i64))| x) (tm4 ((v x)) -> i64))
+(impl (TT i64) (:type Ta i64) (def tm ((v i64)) -> i64 (+ v 1)))
+(impl (|tt\|(("ta" . i64))| i64) (def tm2 ((v i64)) -> i64 (+ v 2)))
+(impl (|a\|(b| i64) (:type Tb i64) (def tm3 ((v i64)) -> i64 (+ v 3)))
+(impl (|a\|(b\|(("tb" . i64))| i64) (def tm4 ((v i64)) -> i64 (+ v 4)))
+(def use1 ((d (dyn (TT (= (Ta) i64))))) -> i64 (tm d))
+(def use2 ((d (dyn |tt\|(("ta" . i64))|))) -> i64 (tm2 d))
+(def use3 ((d (dyn (|a\|(b| (= (Tb) i64))))) -> i64 (tm3 d))
+(def use4 ((d (dyn |a\|(b\|(("tb" . i64))|))) -> i64 (tm4 d))
+
+(def main () -> (list any)
+  (list (combine (make-A_B 1) (make-C 2))
+        (combine (make-A 3) (make-B_C 4))
+        (c|m (make-B 7)) (m (make-B|C "hello")) (m (make-B 7)) (c|m (make-B|C "hello"))
+        (m4x (make-C 5)) (m4 (make-X|C "ab"))
+        (m5q (make-Bx (make-A 1))) (m5 (make-Q|Bx (make-A_B 2)))
+        (use1 (pack-dyn (TT (= (Ta) i64)) 10)) (use2 (pack-dyn |tt\|(("ta" . i64))| 10))
+        (use3 (pack-dyn (|a\|(b| (= (Tb) i64)) 10)) (use4 (pack-dyn |a\|(b\|(("tb" . i64))| 10))
+        (str (pack-dyn |a\|(b| 5))))

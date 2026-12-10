@@ -1,0 +1,514 @@
+;;; tests/ml/m12_bh3_dist_ckpt_ag_test.aln -- Regression tests for ML-BH3 bug hunt
+;;; Covers autograd, optim, dist, ckpt, trainer, and rt_dist.h fixes.
+;;; Run from repo root:
+;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/m12_bh3_dist_ckpt_ag_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.mixed_precision :as mprec)
+(import ml.ckpt :as ckpt)
+(import ml.dist :as dist)
+(import ml.trainer_core :as tc)
+(import ml.trainer :as tr)
+(import ml.cuda_graph :as cg)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; Returns t if x is within tol of y.
+(def- close-p ((x f64) (y f64) (tol f64)) -> bool
+  (and (num/f64-finite-p x)
+       (num/f64-finite-p y)
+       (num/f64-le (num/f64-abs (f64- x y)) tol)))
+
+;; Returns the active daemon handle count from rt-info.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((ir (rt/rt-info sess)))
+    (if (not (and (pairp ir) (eq (car ir) 'ok)))
+      (error (cat "rt-info failed: " (str ir)))
+      (let ((v (s/parse-int-strict (map-get-or (cdr ir) "active_handles" ""))))
+        (if (null v) -1 v)))))
+
+;; Evaluates a lazy Tensor on sess, copies values to a host list, and frees the handle.
+(def- eval-list! ((sess rt/RtSession) (t ten/Tensor)) -> (list any) (!io !fs !net !try)
+  (let ((r (xrt/ml-run! sess (list t) nil)))
+    (if (eq (car r) 'err)
+      (error (cat "ml-run! failed: " (str (cdr r))))
+      (let* ((rt-t (car (cdr r)))
+             (hl (xrt/ml-to-host-list! sess rt-t))
+             (_f (rt/rt-free sess (ten/tensor-rt-handle rt-t))))
+        (if (eq (car hl) 'err)
+          (error (cat "ml-to-host-list! failed: " (str (cdr hl))))
+          (cdr hl))))))
+
+;; Evaluates a 1-element Tensor on sess and returns its f64 scalar value.
+(def- eval-scalar! ((sess rt/RtSession) (t ten/Tensor)) -> f64 (!io !fs !net !try)
+  (car (eval-list! sess t)))
+
+;; Frees all runtime-backed Tensor leaves in a PyTree.
+(def- free-tree-handles! ((sess rt/RtSession) (tree any)) -> any (!io !net !try)
+  (free-leaves-loop! sess (ag/tree-leaves tree)))
+
+;; Tail-recursively frees runtime handles in a list of Tensors.
+(def- free-leaves-loop! ((sess rt/RtSession) (xs (list ten/Tensor))) -> any (!io !net !try)
+  (if (null xs)
+    nil
+    (let* ((t (car xs))
+           (_f (if (ten/tensor-is-rt-p t) (rt/rt-free sess (ten/tensor-rt-handle t)) nil)))
+      (free-leaves-loop! sess (cdr xs)))))
+
+;; Runs a named check thunk, printing PASS or FAIL and returning 1 on failure or 0 on pass.
+(def- run-case ((name str) (thunk (fn () bool (!io !fs !fs-ro !net !exec !try)))) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((r (xa-try thunk)))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok) (at r 1))
+       (progn (print (cat "  [PASS] " name)) 0))
+      ((and (vecp r) (eq (at r 0) 'ok))
+       (progn (print (cat "  [FAIL] " name)) 1))
+      (t
+       (progn (print (cat "  [FAIL] " name " (exception: " (str (at r 1)) ")")) 1)))))
+
+;; A1: finite-difference sanity check on newer VJP ops (layer-norm 2nd-order, dot-interact aliased, jagged truncation).
+(def- test-a1-autograd-vjps! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((x0 (ten/tensor-from-f32-list '(2 4) '(0.3 -1.2 0.8 2.1 -0.5 1.4 -0.9 0.2)))
+         (w0 (ten/tensor-from-f32-list '(4) '(1.2 -0.7 0.5 1.8)))
+         (b0 (ten/tensor-from-f32-list '(4) '(0.1 -0.2 0.3 -0.4)))
+         (c0 (ten/tensor-from-f32-list '(2 4) '(0.4 -0.3 1.1 -0.6 0.7 0.2 -0.8 0.5)))
+         ;; layer-norm 1st-order aliased w == b must match sum of separate dw + db
+         (g-alias (eval-list! sess
+                    (ag/grad (lambda ((w ten/Tensor)) -> ten/Tensor
+                               (ops/t-sum (ops/t-mul (ops/t-layer-norm x0 w w 1e-5) c0) nil nil))
+                             w0)))
+         (gs-sep (ag/grad (lambda ((p any)) -> ten/Tensor
+                            (ops/t-sum (ops/t-mul (ops/t-layer-norm x0 (car p) (cdr p) 1e-5) c0) nil nil))
+                          (cons w0 w0)))
+         (g-sep (eval-list! sess (ops/t-add (car gs-sep) (cdr gs-sep))))
+         (ok-ln (and (close-p (at g-alias 0) (at g-sep 0) 1e-6)
+                     (close-p (at g-alias 1) (at g-sep 1) 1e-6)
+                     (close-p (at g-alias 2) (at g-sep 2) 1e-6)
+                     (close-p (at g-alias 3) (at g-sep 3) 1e-6)))
+         ;; layer-norm 2nd-order wrt x must be finite and non-zero
+         (g2-x (eval-list! sess
+                 (ag/grad
+                   (lambda ((x ten/Tensor)) -> ten/Tensor
+                     (let ((g1 (ag/grad-tagged
+                                 (lambda ((xx ten/Tensor)) -> ten/Tensor
+                                   (ops/t-sum (ops/t-mul (ops/t-layer-norm xx w0 b0 1e-5) c0) nil nil))
+                                 x "m12-ln2")))
+                       (ops/t-sum (ops/t-mul g1 g1) nil nil)))
+                   x0)))
+         (ok-ln2 (and (num/f64-finite-p (at g2-x 0))
+                      (num/f64-finite-p (at g2-x 7))
+                      (f64> (num/f64-abs (at g2-x 0)) 0.0)))
+         ;; jagged-to-padded truncation zeroes out truncated tail gradients
+         (vals (ten/tensor-from-f64-list '(5 2) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)))
+         (offs (ten/tensor-from-i64-list '(3) '(0 4 5)))
+         (wpad (ten/tensor-from-f64-list '(2 2 2) '(0.5 1.0 2.0 3.0 4.0 5.0 6.0 7.0)))
+         (g-j2p (eval-list! sess
+                  (ag/grad (lambda ((v ten/Tensor)) -> ten/Tensor
+                             (ops/t-sum (ops/t-mul (ops/t-jagged-to-padded v offs 2 0.0) wpad) nil nil))
+                           vals)))
+         (ok-j2p (and (f64= (at g-j2p 0) 0.5) (f64= (at g-j2p 3) 3.0)
+                      (f64= (at g-j2p 4) 0.0) (f64= (at g-j2p 7) 0.0)
+                      (f64= (at g-j2p 8) 4.0) (f64= (at g-j2p 9) 5.0))))
+    (and ok-ln ok-ln2 ok-j2p (fx= (active-handles! sess) 0))))
+
+;; B2: clip-grad-norm with max-norm = +Inf must not corrupt finite elements to NaN when another element is +Inf.
+(def- test-b2-clip-inf-maxnorm! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((g-inf (ten/tensor-from-f64-list '(2) (list 1.5 (num/f64-inf))))
+         (res (opt/clip-grad-norm g-inf (num/f64-inf)))
+         (clipped (eval-list! sess (car res)))
+         (norm (eval-scalar! sess (cdr res)))
+         (res-pure (ten/tensor-to-list (ten/ml-eval-pure (car res)))))
+    (and (num/f64-inf-p norm)
+         (f64= (at clipped 0) 1.5)
+         (num/f64-inf-p (at clipped 1))
+         (f64= (at res-pure 0) 1.5)
+         (num/f64-inf-p (at res-pure 1)))))
+
+;; B3: dist-chunk-bounds must not overflow 61-bit fixnum for large numel and world-size.
+(def- test-b3-chunk-bounds-overflow () -> bool
+  (let* ((n 36028797018963968)
+         (w 64)
+         (b32 (dist/dist-chunk-bounds n 32 w))
+         (b63 (dist/dist-chunk-bounds n 63 w))
+         (q (fx/ n w))
+         (b-rem (dist/dist-chunk-bounds (fx+ n 17) 63 w)))
+    (and (fx= (car b32) (fx* 32 q))
+         (fx= (cdr b32) (fx* 33 q))
+         (fx= (car b63) (fx* 63 q))
+         (fx= (cdr b63) n)
+         (fx= (cdr b-rem) (fx+ n 17))
+         (fx> (cdr b-rem) (car b-rem)))))
+
+;; B4: tp-clip-grad-norm! must clip vec PyTrees without leaking handles, and avoid f32/f16 g*g overflow.
+(def- test-b4-tp-clip-vec-and-overflow! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((pg-r (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19001 "bh3_b4" 5000))
+         (pg (cdr pg-r))
+         ;; Part A: vec PyTree (must clip AND zero leaked handles)
+         (g1 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2) '(3.0 4.0)))))
+         (g2 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2) '(0.0 0.0)))))
+         (rep-vec (vec g1))
+         (sh-vec (vec g2))
+         (cr (dist/tp-clip-grad-norm! pg 1 rep-vec sh-vec 1.0))
+         (ok-a
+           (if (not (and (pairp cr) (eq (car cr) 'ok)))
+             nil
+             (let* ((xs (cdr cr))
+                    (c-rep (at xs 0))
+                    (c-sh (at xs 1))
+                    (norm (at xs 2))
+                    (v1 (cdr (xrt/ml-to-host-list! sess (at c-rep 0))))
+                    (_f1 (free-tree-handles! sess c-rep))
+                    (_f2 (free-tree-handles! sess c-sh)))
+               (and (vecp c-rep)
+                    (close-p norm 5.0 1e-5)
+                    (close-p (at v1 0) 0.6 1e-5)
+                    (close-p (at v1 1) 0.8 1e-5)))))
+         (_fa (free-tree-handles! sess (list g1 g2)))
+         ;; Part B: large f32 gradient [3e19, 4e19] (g*g overflows f32 without f64 widening)
+         (gl (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2) '(3e19 4e19)))))
+         (crb (dist/tp-clip-grad-norm! pg 2 (list gl) nil 5.0))
+         (ok-b
+           (if (not (and (pairp crb) (eq (car crb) 'ok)))
+             nil
+             (let* ((xs (cdr crb))
+                    (c-rep (at xs 0))
+                    (norm (at xs 2))
+                    (vl (cdr (xrt/ml-to-host-list! sess (car c-rep))))
+                    (_f3 (free-tree-handles! sess c-rep)))
+               (and (close-p (f64/ norm 5e19) 1.0 1e-5)
+                    (close-p (at vl 0) 3.0 1e-4)
+                    (close-p (at vl 1) 4.0 1e-4)))))
+         (_fb (rt/rt-free sess (ten/tensor-rt-handle gl)))
+         ;; Part C: f16 gradient [300.0, 400.0] with tiny max-norm 1e-5 (g*g overflows f16, scale underflows f16)
+         (gh (cdr (xrt/ml-run! sess (list (ops/t-cast (ten/tensor-from-f32-list '(2) '(300.0 400.0)) 'f16)) nil)))
+         (gh-t (car gh))
+         (crc (dist/tp-clip-grad-norm! pg 3 (list gh-t) nil 1e-5))
+         (ok-c
+           (if (not (and (pairp crc) (eq (car crc) 'ok)))
+             nil
+             (let* ((xs (cdr crc))
+                    (c-rep (at xs 0))
+                    (norm (at xs 2))
+                    (vh (cdr (xrt/ml-to-host-list! sess (car c-rep))))
+                    (_f4 (free-tree-handles! sess c-rep)))
+               (and (close-p norm 500.0 1e-3)
+                    (close-p (at vh 0) 6e-6 1e-6)
+                    (close-p (at vh 1) 8e-6 1e-6)))))
+         (_fc (rt/rt-free sess (ten/tensor-rt-handle gh-t)))
+         ;; Part D: heterogeneous map (symbol + string keys) containing a nested vec
+         (gm1 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2) '(6.0 8.0)))))
+         (gm2 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(1) '(0.0)))))
+         (het-map (put (put (map) 'sym-k (vec gm1)) "str-k" gm2))
+         (crd (dist/tp-clip-grad-norm! pg 4 het-map nil 5.0))
+         (ok-d
+           (if (not (and (pairp crd) (eq (car crd) 'ok)))
+             nil
+             (let* ((xs (cdr crd))
+                    (c-map (at xs 0))
+                    (norm (at xs 2))
+                    (v-sym (cdr (xrt/ml-to-host-list! sess (at (get c-map 'sym-k) 0))))
+                    (_f5 (free-tree-handles! sess c-map)))
+               (and (mapp c-map)
+                    (vecp (get c-map 'sym-k))
+                    (close-p norm 10.0 1e-4)
+                    (close-p (at v-sym 0) 3.0 1e-4)
+                    (close-p (at v-sym 1) 4.0 1e-4)))))
+         (_fd (free-tree-handles! sess (list gm1 gm2)))
+         (_dd (dist/dist-destroy! pg)))
+    (and ok-a ok-b ok-c ok-d (fx= (active-handles! sess) 0))))
+
+;; B5: zero1-step! (local-shard-adamw!) must not overflow f32 g*g for large gradients (2e19).
+(def- test-b5-zero1-large-grad! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((pg (cdr (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19002 "bh3_b5" 5000)))
+         (p0 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(1.0 -2.0 3.0 -4.0)))))
+         (g0 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(2e19 -2e19 2e19 -2e19)))))
+         (pmap (put (map) "w" p0))
+         (gmap (put (map) "w" g0))
+         (zst (cdr (dist/zero1-init! pg pmap '("w"))))
+         (sr (dist/zero1-step! pg 1 pmap gmap zst '("w") 0.01 0.9 0.999 1e-8 0.01))
+         (ok-z
+           (if (not (and (pairp sr) (eq (car sr) 'ok)))
+             nil
+             (let* ((xs (cdr sr))
+                    (np (at xs 0))
+                    (nst (at xs 1))
+                    (vals (cdr (xrt/ml-to-host-list! sess (get np "w"))))
+                    (ost0 (opt/adamw-init pmap))
+                    (ref-upd (opt/adamw-step pmap gmap ost0 0.01 0.9 0.999 1e-8 0.01))
+                    (ref-vals (eval-list! sess (get (car ref-upd) "w")))
+                    (_fn1 (free-tree-handles! sess np))
+                    (_fn2 (free-tree-handles! sess (at nst 0)))
+                    (_fn3 (free-tree-handles! sess (at nst 1))))
+               (and (close-p (at vals 0) (at ref-vals 0) 1e-5)
+                    (close-p (at vals 1) (at ref-vals 1) 1e-5)
+                    (close-p (at vals 2) (at ref-vals 2) 1e-5)
+                    (close-p (at vals 3) (at ref-vals 3) 1e-5)))))
+         (_f1 (free-tree-handles! sess (list p0 g0)))
+         (_f2 (free-tree-handles! sess (at zst 0)))
+         (_f3 (free-tree-handles! sess (at zst 1)))
+         (_dd (dist/dist-destroy! pg)))
+    (and ok-z (fx= (active-handles! sess) 0))))
+
+;; B6: sharded-embedding-bag-fwd-bwd! rejects overflowing rank-counts AND handles 0-table f64 rank.
+(def- test-b6-sharded-eb-overflow-and-f64! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((pg (cdr (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19003 "bh3_b6" 5000)))
+         (huge 1152921504606846970)
+         (tbl (ten/tensor-zeros '(4 4) 'f32))
+         (vals (ten/tensor-from-i64-list '(2) '(0 1)))
+         (offs (ten/tensor-from-i64-list '(3) '(0 1 2)))
+         (dout (ten/tensor-zeros '(2 4) 'f32))
+         (r-tw (dist/sharded-embedding-bag-fwd-bwd! pg 1 'table-wise (list tbl) (list vals) (list offs)
+                                                    dout (list huge) 2 4 'sum))
+         (r-cw (dist/sharded-embedding-bag-fwd-bwd! pg 1 'column-wise (list tbl) (list vals) (list offs)
+                                                    dout (list huge) 2 4 'sum))
+         (dout64 (ten/tensor-zeros '(2 0) 'f64))
+         (r-f64-0 (dist/sharded-embedding-bag-fwd-bwd! pg 1 'table-wise nil nil nil dout64 '(0) 2 4 'sum))
+         (ok-f64-0
+           (if (and (pairp r-f64-0) (eq (car r-f64-0) 'ok))
+             (let* ((out-t (car (cdr r-f64-0)))
+                    (ok-dt (eq (ten/tensor-dtype out-t) 'f64))
+                    (_fo (free-tree-handles! sess out-t)))
+               ok-dt)
+             nil))
+         (_dd (dist/dist-destroy! pg)))
+    (and (eq (car r-tw) 'err)
+         (eq (car r-cw) 'err)
+         ok-f64-0
+         (fx= (active-handles! sess) 0))))
+
+;; B8: ckpt-load-resumable must reject a symlinked latest.manifest.
+(def- test-b8-ckpt-manifest-symlink! ((tmpdir str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((cdir (sh/path-join tmpdir "b8_ckpt"))
+         (params (put (map) "w" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+         (sr (ckpt/ckpt-save-resumable cdir 1 params nil (cons 1 2) 0))
+         (real-m (sh/path-join tmpdir "b8_outside.manifest"))
+         (mpath (sh/path-join cdir "latest.manifest"))
+         (_w (sh/write-atomic real-m "ckpt-1" nil))
+         (_u (sys-unlink mpath))
+         (_ln (sh/exec-cmd (list "ln" "-s" real-m mpath) ""))
+         (lr (ckpt/ckpt-load-resumable cdir)))
+    (and (eq (car sr) 'ok)
+         (pairp lr) (eq (car lr) 'err)
+         (s/contains (str (cdr lr)) "symlink"))))
+
+;; Returns true if any directory entry inside dir starts with prefix.
+(def- dir-has-prefix-p ((dir str) (pfx str)) -> bool (!exec)
+  (let* ((r (sh/exec-cmd (list "ls" "-A" dir) ""))
+         (lines (s/split-lines (at r 1))))
+    (has-prefix-loop lines pfx)))
+
+;; Tail-recursively checks whether any string in xs begins with pfx.
+(def- has-prefix-loop ((xs (list str)) (pfx str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((s/starts-with (car xs) pfx) t)
+    (t (has-prefix-loop (cdr xs) pfx))))
+
+;; Tail-recursively builds a string repeating ch n times.
+(def- repeat-str ((ch str) (n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (repeat-str ch (fx- n 1) (cat acc ch))))
+
+;; Returns t iff every directory entry under dir matching pfx contains zero leftover files.
+(def- all-prefixed-dirs-empty-p ((dir str) (pfx str)) -> bool (!fs !try)
+  (let ((r (xa-try (lambda () -> any (sys-readdir dir)))))
+    (if (eq (at r 0) 'ok)
+      (all-prefixed-dirs-empty-loop dir (at r 1) pfx)
+      nil)))
+
+;; Returns t iff xs contains no entries other than "." and "..".
+(def- no-real-entries-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((or (equal (car xs) ".") (equal (car xs) "..")) (no-real-entries-p (cdr xs)))
+    (t nil)))
+
+;; Tail-recursively verifies each pfx-matching subdir under dir has no leftover files.
+(def- all-prefixed-dirs-empty-loop ((dir str) (xs (list str)) (pfx str)) -> bool (!fs !try)
+  (cond
+    ((null xs) t)
+    ((s/starts-with (car xs) pfx)
+     (let* ((sub (sh/path-join dir (car xs)))
+            (r (xa-try (lambda () -> any (sys-readdir sub)))))
+       (if (and (eq (at r 0) 'ok) (no-real-entries-p (at r 1)))
+         (all-prefixed-dirs-empty-loop dir (cdr xs) pfx)
+         nil)))
+    (t (all-prefixed-dirs-empty-loop dir (cdr xs) pfx))))
+
+;; B9: trainer-wait-checkpoint! rejects unsafe shard/step names pre-staging AND unlinks staged blobs on
+;; post-staging write failure (the empty .tmp_* dir remains because Alien has no sys-rmdir and
+;; trainer-wait-checkpoint! preserves its (!fs !try) effect signature without !exec).
+(def- test-b9-trainer-staging-safety! ((tmpdir str)) -> bool (!fs !exec !try)
+  (let* (;; Part A: unsafe shard path, unsafe step dirname, and NUL-byte name rejected BEFORE staging (.tmp_* never created)
+         (cdir-pre (sh/path-join tmpdir "b9_pre"))
+         (_mk1 (sh/mkdir-p cdir-pre))
+         (fut-werr (future (cons 'ok (list (list (cons "weights_0000.safetensors" "ok")
+                                                 (cons "no_such_subdir/weights_0001.safetensors" "bad"))
+                                           "{}" nil))))
+         (wr1 (tr/trainer-wait-checkpoint! (tr/make-pendingckpt cdir-pre "step_00000001" 1 fut-werr)))
+         (fut-ok (future (cons 'ok (list (list (cons "weights_0000.safetensors" "ok")) "{}" nil))))
+         (wr2 (tr/trainer-wait-checkpoint! (tr/make-pendingckpt cdir-pre "../escape_step" 2 fut-ok)))
+         (fut-nul (future (cons 'ok (list (list (cons (cat "w" (bytes-byte 0) ".safetensors") "bad")) "{}" nil))))
+         (wr3 (tr/trainer-wait-checkpoint! (tr/make-pendingckpt cdir-pre "step_00000003" 3 fut-nul)))
+         (ok-pre (and (pairp wr1) (eq (car wr1) 'err)
+                      (pairp wr2) (eq (car wr2) 'err)
+                      (pairp wr3) (eq (car wr3) 'err)
+                      (not (dir-has-prefix-p cdir-pre ".tmp_"))))
+         ;; Part B: post-staging blob write failure (ENAMETOOLONG on 300-char valid basename) unlinks written shard
+         (cdir-w (sh/path-join tmpdir "b9_post_write"))
+         (_mk2 (sh/mkdir-p cdir-w))
+         (long-name (cat (repeat-str "w" 300 "") ".safetensors"))
+         (fut-long (future (cons 'ok (list (list (cons "weights_0000.safetensors" "ok")
+                                                 (cons long-name "boom"))
+                                           "{}" nil))))
+         (wr4 (tr/trainer-wait-checkpoint! (tr/make-pendingckpt cdir-w "step_00000004" 4 fut-long)))
+         (ok-post-write (and (pairp wr4) (eq (car wr4) 'err)
+                             (dir-has-prefix-p cdir-w ".tmp_")
+                             (all-prefixed-dirs-empty-p cdir-w ".tmp_"))))
+    (and ok-pre ok-post-write)))
+
+;; B10: trainer-init-state must leak 0 runtime handles on partial upload failure.
+(def- test-b10-trainer-init-no-leak! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((lr-cfg (tc/lr-cfg-constant 1e-3))
+         (cfg (tc/make-trainercfg 2 2 1 1.0 'fp32 1.0 0 0 0 0 0 lr-cfg 42 "" ""))
+         (p0 (put (put (map) "a" (ten/tensor-from-f32-list '(4) '(1.0 2.0 3.0 4.0)))
+                  "z" (ten/tensor-symbolic "bad_sym" 'f32 '(4))))
+         (r (xa-try (lambda () -> any (tr/trainer-init-state sess cfg p0))))
+         (failed-p (or (not (eq (at r 0) 'ok)) (eq (car (at r 1)) 'err)))
+         (leaked (active-handles! sess)))
+    (and failed-p (fx= leaked 0))))
+
+;; B11: trainer-load-checkpoint! must clamp out-of-range loss_scale AND reject dangling latest symlink.
+(def- test-b11-trainer-load-scaler-and-symlink! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cdir (sh/path-join tmpdir "b11_ckpts"))
+         (lr-cfg (tc/lr-cfg-constant 1e-3))
+         (cfg (tc/make-trainercfg 2 2 1 1.0 'fp16 64.0 0 0 0 0 0 lr-cfg 42 cdir ""))
+         (params (put (map) "w" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+         (st (cdr (tr/trainer-init-state sess cfg params)))
+         (step-dir (cdr (tr/trainer-save-checkpoint! sess cdir st 1e-3 1)))
+         (_fr (tr/trainer-free-state! sess st))
+         (mpath (sh/path-join step-dir "manifest.json"))
+         (mraw (read-file mpath))
+         (m-bad (s/replace-all mraw "\"loss_scale\":64.0" "\"loss_scale\":1e300"))
+         (_wm (sh/write-atomic mpath m-bad 420))
+         (lr1 (tr/trainer-load-checkpoint! cdir))
+         (ok-a
+           (if (not (and (pairp lr1) (eq (car lr1) 'ok)))
+             nil
+             (let* ((sc (tr/loadedckpt-scaler (cdr lr1)))
+                    (sc-val (mprec/gradscaler-scale sc))
+                    (sl (xa-try (lambda () -> any
+                                  (mprec/grad-scaler-scale-loss sc (ten/tensor-scalar-f32 1.0))))))
+               (and (num/f64-le sc-val (mprec/gradscaler-max-scale sc))
+                    (num/f64-ge sc-val (mprec/gradscaler-min-scale sc))
+                    (eq (at sl 0) 'ok)))))
+         (lat (sh/path-join cdir "latest"))
+         (_u (sys-unlink lat))
+         (_ln (sh/exec-cmd (list "ln" "-s" (sh/path-join tmpdir "nonexistent_target") lat) ""))
+         (lr2 (tr/trainer-load-checkpoint! cdir))
+         (ok-b (and (pairp lr2) (eq (car lr2) 'err) (s/contains (str (cdr lr2)) "symlink"))))
+    (and ok-a ok-b (fx= (active-handles! sess) 0))))
+
+;; B12: rt_dist_all_to_all and rt_dist_all_to_all_v must reject CUDA Graph capture without poisoning the session.
+(def- test-b12-dist-a2a-capture-reject! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((cuda-so (sh/path-join tmpdir "mock_cuda_b12.so"))
+         (cublas-so (sh/path-join tmpdir "mock_cublas_b12.so"))
+         (b1 (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-o" cuda-so "ext/ml/mock_libcuda.c") ""))
+         (b2 (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-o" cublas-so "ext/ml/mock_libcublas.c") ""))
+         (launcher-c (sh/path-join tmpdir "b12_launcher.c"))
+         (launcher-bin (sh/path-join tmpdir "b12_launcher"))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "  (void)argc;\n"
+                   "  setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "  setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
+                   "  setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
+                   "  setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
+                   "  argv[0] = \"" rt-bin "\";\n"
+                   "  execv(\"" rt-bin "\", argv);\n"
+                   "  return 127;\n"
+                   "}\n"))
+         (_w (sh/write-atomic launcher-c src 384))
+         (b3 (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-o" launcher-bin launcher-c) "")))
+    (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (fx= (at b3 0) 0)))
+      nil
+      (let ((sr (rt/rt-start launcher-bin "cuda")))
+        (if (eq (car sr) 'err)
+          nil
+          (let* ((sess (cdr sr))
+                 (pg-r (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19012 "bh3_b12" 5000))
+                 (h-r (rt/rt-fill sess "f32" 4 1.0))
+                 (c1 (cg/cg-begin! sess))
+                 (r-a2a (rt/rt-dist-all-to-all sess 0 1 (cdr h-r)))
+                 ;; After rejection during capture, capture is auto-aborted; pg must stay alive (not aborted)!
+                 (bar1 (rt/rt-dist-barrier sess 0 10))
+                 (c2 (cg/cg-begin! sess))
+                 (r-a2av (rt/rt-dist-all-to-all-v sess 0 2 (cdr h-r) '(4) '(4)))
+                 (bar2 (rt/rt-dist-barrier sess 0 11))
+                 (ping-r (rt/rt-ping sess))
+                 (_fh (rt/rt-free sess (cdr h-r)))
+                 (_dd (dist/dist-destroy! (cdr pg-r)))
+                 (leaked (active-handles! sess))
+                 (_st (rt/rt-stop sess)))
+            (and (eq (car pg-r) 'ok)
+                 (eq (car h-r) 'ok)
+                 (eq (car c1) 'ok)
+                 (eq (car r-a2a) 'err) (s/contains (str (cdr r-a2a)) "ERR_INVALID_ARG")
+                 (eq (car bar1) 'ok)
+                 (eq (car c2) 'ok)
+                 (eq (car r-a2av) 'err) (s/contains (str (cdr r-a2av)) "ERR_INVALID_ARG")
+                 (eq (car bar2) 'ok)
+                 (eq (car ping-r) 'ok)
+                 (fx= leaked 0))))))))
+
+;; Entry point running all ML-BH3 regression tests; a failed case or leaked handle exits nonzero via tk/finish!.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin
+           (if (and (stringp env-rt) (fx> (len env-rt) 0))
+             env-rt
+             (let ((rb (rt/rt-build-daemon "." nil)))
+               (if (eq (car rb) 'ok)
+                 (cdr rb)
+                 (error (cat "rt-build-daemon failed: " (str (cdr rb))))))))
+         (tmpdir (sh/mktemp-dir "m12-bh3"))
+         (sess (cdr (rt/rt-start rt-bin "cpu")))
+         (fails 0)
+         (fails (fx+ fails (run-case "A1 autograd layer-norm 1st/2nd + jagged truncation VJPs"
+                             (lambda () -> bool (test-a1-autograd-vjps! sess)))))
+         (fails (fx+ fails (run-case "B2 clip-grad-norm(Inf, +Inf) preserves finite grads"
+                             (lambda () -> bool (test-b2-clip-inf-maxnorm! sess)))))
+         (fails (fx+ fails (run-case "B3 dist-chunk-bounds 61-bit overflow safety"
+                             (lambda () -> bool (test-b3-chunk-bounds-overflow)))))
+         (fails (fx+ fails (run-case "B4 tp-clip-grad-norm! vec PyTree + f32/f16 overflow + 0 leaks"
+                             (lambda () -> bool (test-b4-tp-clip-vec-and-overflow! sess)))))
+         (fails (fx+ fails (run-case "B5 zero1-step! large grad no f32 g*g overflow"
+                             (lambda () -> bool (test-b5-zero1-large-grad! sess)))))
+         (fails (fx+ fails (run-case "B6 sharded-eb overflow check + 0-table f64 dtype"
+                             (lambda () -> bool (test-b6-sharded-eb-overflow-and-f64! sess)))))
+         (fails (fx+ fails (run-case "B8 ckpt-load-resumable symlinked latest.manifest rejected"
+                             (lambda () -> bool (test-b8-ckpt-manifest-symlink! tmpdir)))))
+         (fails (fx+ fails (run-case "B9 trainer-wait-checkpoint! pre-staging safety & post-staging unlink cleanup"
+                             (lambda () -> bool (test-b9-trainer-staging-safety! tmpdir)))))
+         (fails (fx+ fails (run-case "B10 trainer-init-state zero handle leaks on partial upload failure"
+                             (lambda () -> bool (test-b10-trainer-init-no-leak! sess)))))
+         (fails (fx+ fails (run-case "B11 trainer-load-checkpoint! scaler clamp & dangling latest symlink"
+                             (lambda () -> bool (test-b11-trainer-load-scaler-and-symlink! sess tmpdir)))))
+         (fails (fx+ fails (run-case "B12 rt_dist_all_to_all(_v) rejects CUDA Graph capture cleanly"
+                             (lambda () -> bool (test-b12-dist-a2a-capture-reject! rt-bin tmpdir)))))
+         (leaked (active-handles! sess))
+         (_st (rt/rt-stop sess))
+         (_rm (sh/rm-rf tmpdir)))
+    (print (cat "active_handles=" (str leaked) " fails=" (str fails)))
+    (tk/finish! (and (fx= fails 0) (fx= leaked 0)) "M12_BH3_ALL_TESTS_PASSED"
+                (cat "M12_BH3_FAILED: " (str fails) " failed cases, " (str leaked) " leaked handles"))))

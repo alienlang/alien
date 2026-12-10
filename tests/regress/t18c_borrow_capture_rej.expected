@@ -1,0 +1,1 @@
+COMPILE-ERROR: Borrow error: borrowed parameter v of f cannot be captured by a closure

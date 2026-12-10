@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: object safety checks every supertrait transitively (O4).
+
+(trait (Grand s) (dup-self ((x s)) -> s))
+(trait (Mid s) :super (Grand s) (mid-id ((x s)) -> i64))
+(trait (Sub s) :super (Mid s) (sub-id ((x s)) -> i64))
+(struct A (v i64))
+(impl (Grand A) (def dup-self ((x A)) -> A x))
+(impl (Mid A) (def mid-id ((x A)) -> i64 (A-v x)))
+(impl (Sub A) (def sub-id ((x A)) -> i64 (A-v x)))
+(def use-sub ((d (dyn Sub))) -> i64 (mid-id d))
+(def main () -> i64 (use-sub (pack-dyn Sub (make-A 7))))

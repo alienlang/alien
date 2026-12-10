@@ -1,0 +1,109 @@
+;;; GF(2^8) arithmetic over polynomial-basis bytes. Polynomials are low degree first.
+(module gf256
+  (export GfField GfDivmod gfdivmod-quotient gfdivmod-remainder gf-field gf-default gf-alpha gf-mul gf-div gf-poly-mul gf-poly-divmod gf-poly-eval)
+  (import result :as res)
+
+  ;; Tables for the primitive element x; the exponent period is stored twice to avoid modulo in products.
+  (struct GfField (ex u8-vec) (lg u8-vec))
+
+  ;; Enumerates the orbit of x and rejects polynomials for which x is not primitive.
+  (def- field-tables ((poly i64) (i i64) (x i64) (ex !u8-vec) (lg !u8-vec)) -> (res/Result GfField str)
+    (cond
+      ((fx= i 255) (res/Ok (make-gffield ex lg)))
+      ((and (fx> i 0) (fx= x 1)) (res/Err "gf256: x is not primitive"))
+      (t (let* ((next (fxshl x 1))
+                ((ex1 !u8-vec) (u8-vec-set ex i x)))
+           (field-tables poly (fx+ i 1) (if (fx>= next 256) (fxxor next poly) next)
+                         (u8-vec-set ex1 (fx+ i 255) x) (u8-vec-set lg x i))))))
+
+  ;; Builds a field from a degree-eight binary polynomial with primitive element x.
+  (def gf-field ((poly int)) -> (res/Result GfField str)
+    (if (and (fixnump poly) (fx>= poly 257) (fx<= poly 511) (fx= (fxand poly 1) 1))
+      (field-tables poly 0 1 (u8-vec-make 510 0) (u8-vec-make 256 0))
+      (res/Err "gf256: expected an odd degree-eight polynomial")))
+
+  ;; Supplies the QR field, with reduction polynomial x^8 + x^4 + x^3 + x^2 + 1.
+  (def gf-default () -> GfField
+    (match (gf-field 285)
+      ((res/Ok f) f)
+      (_ (make-gffield (u8-vec-make 510 0) (u8-vec-make 256 0)))))
+
+  ;; Maps a signed exponent into the multiplicative group of order 255.
+  (def gf-alpha ((f GfField) (n i64)) -> i64
+    (let ((i (fxmod n 255))) (u8-vec-ref (gffield-ex f) (if (fx< i 0) (fx+ i 255) i))))
+
+  ;; Multiplies polynomial-basis bytes, returning -1 for an invalid operand.
+  (def gf-mul ((f GfField) (a i64) (b i64)) -> i64
+    (cond
+      ((or (not (fx= a (fxand a 255))) (not (fx= b (fxand b 255)))) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      (t (let ((lg (gffield-lg f)))
+           (u8-vec-ref (gffield-ex f) (fx+ (u8-vec-ref lg a) (u8-vec-ref lg b)))))))
+
+  ;; Divides polynomial-basis bytes, returning -1 for zero divisor or an invalid operand.
+  (def gf-div ((f GfField) (a i64) (b i64)) -> i64
+    (cond
+      ((or (not (fx= a (fxand a 255))) (not (fx= b (fxand b 255))) (fx= b 0)) -1)
+      ((fx= a 0) 0)
+      (t (let ((lg (gffield-lg f)))
+           (u8-vec-ref (gffield-ex f) (fx+ 255 (fx- (u8-vec-ref lg a) (u8-vec-ref lg b))))))))
+
+  ;; Horner evaluation starts at the highest coefficient of the ascending representation.
+  (def- horner ((f GfField) (p str) (x i64) (j i64) (v i64)) -> i64
+    (if (fx< j 0) v (horner f p x (fx- j 1) (fxxor (gf-mul f v x) (byte p j)))))
+
+  ;; Evaluates at a byte element, returning -1 for an invalid element.
+  (def gf-poly-eval ((f GfField) (p str) (x i64)) -> i64
+    (if (fx= x (fxand x 255)) (horner f p x (fx- (len p) 1) 0) -1))
+
+  ;; Accumulates one scaled, shifted multiplicand into the output polynomial.
+  (def- mul-row ((f GfField) (b str) (x i64) (i i64) (j i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= j (len b)) out
+      (let* ((k (fx+ i j)) (v (fxxor (u8-vec-ref out k) (gf-mul f x (byte b j)))))
+        (mul-row f b x i (fx+ j 1) (u8-vec-set out k v)))))
+
+  ;; Folds the convolution rows into the output without allocating per coefficient.
+  (def- mul-rows ((f GfField) (a str) (b str) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (len a)) out
+      (let ((x (byte a i)))
+        (mul-rows f a b (fx+ i 1) (if (fx= x 0) out (mul-row f b x i 0 out))))))
+
+  ;; Multiplies two ascending polynomials, bounding the quadratic work to 256 coefficients per input.
+  (def gf-poly-mul ((f GfField) (a str) (b str)) -> (res/Result str str)
+    (cond
+      ((or (fx> (len a) 256) (fx> (len b) 256)) (res/Err "gf256: polynomial product limit"))
+      ((or (fx= (len a) 0) (fx= (len b) 0)) (res/Ok ""))
+      (t (let* ((n (fx- (fx+ (len a) (len b)) 1))
+                (v (mul-rows f a b 0 (u8-vec-make n 0))))
+           (res/Ok (bytes-from-tvec v 0 n))))))
+
+  ;; Drops high zero coefficients when determining the divisor's true degree.
+  (def- degree ((s str) (j i64)) -> i64
+    (if (or (fx< j 0) (not (fx= (byte s j) 0))) j (degree s (fx- j 1))))
+
+  ;; Cancels one lead coefficient in the residual by adding a shifted multiple of the divisor.
+  (def- cancel-row ((f GfField) (b str) (j i64) (k i64) (q i64) (r !u8-vec)) -> !u8-vec
+    (if (fx< j 0) r
+      (let* ((p (fx+ j k)) (v (fxxor (u8-vec-ref r p) (gf-mul f q (byte b j)))))
+        (cancel-row f b (fx- j 1) k q (u8-vec-set r p v)))))
+
+  ;; Quotient and remainder use the same ascending wire representation.
+  (struct GfDivmod (quotient str) (remainder str))
+
+  ;; Emits quotient coefficients in descending order and retains the low-degree residual.
+  (def- div-rows ((f GfField) (b str) (d i64) (k i64) (q !u8-vec) (r !u8-vec)) -> GfDivmod
+    (if (fx< k 0) (let ((n (len q))) (make-gfdivmod (bytes-from-tvec q 0 n) (bytes-from-tvec r 0 d)))
+      (let ((y (gf-div f (u8-vec-ref r (fx+ k d)) (byte b d))))
+        (div-rows f b d (fx- k 1) (u8-vec-set q k y)
+                  (if (fx= y 0) r (cancel-row f b d k y r))))))
+
+  ;; Divides ascending polynomials; empty represents zero, and the remainder has fewer than degree(b)+1 coefficients.
+  (def gf-poly-divmod ((f GfField) (a str) (b str)) -> (res/Result GfDivmod str)
+    (cond
+      ((or (fx> (len a) 511) (fx> (len b) 256)) (res/Err "gf256: polynomial division limit"))
+      (t (let ((d (degree b (fx- (len b) 1))) (n (len a)))
+           (cond
+             ((fx< d 0) (res/Err "gf256: zero polynomial divisor"))
+             ((fx<= n d) (res/Ok (make-gfdivmod "" a)))
+             (t (res/Ok (div-rows f b d (fx- (fx- n d) 1) (u8-vec-make (fx- n d) 0)
+                                  (u8-vec-copy-str (u8-vec-make n 0) 0 a))))))))))

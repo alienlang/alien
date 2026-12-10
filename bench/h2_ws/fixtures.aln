@@ -1,0 +1,83 @@
+#!/usr/bin/env alien-run
+;;; bench/h2_ws/fixtures.aln -- Deterministic inputs for the HTTP/2 frame and WebSocket workloads
+;;; Usage: ./bench/h2_ws/fixtures.aln DIR   (writes DIR/h2frames.bin and DIR/ws.bin; the HPACK workload needs no file)
+;;;
+;;; h2frames.bin is a client-to-server stream of exactly 100,000 frames written directly (independent of http2):
+;;; 60% DATA on 100 odd streams (16..527 payload octets, 10% padded), 15% HEADERS (opaque 20..83-octet blocks, 30%
+;;; with priority fields, 10% padded), 10% WINDOW_UPDATE, 7% PING, 4% PRIORITY, 2% SETTINGS, 1% RST_STREAM and 1% of
+;;; an unknown frame type. ws.bin is 64 MiB of xorshift bytes.
+
+;; One step of a 31-bit xorshift generator.
+(def- rng ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 2147483647)))
+
+;; Big-endian 16-bit word.
+(def- be16 ((n i64)) -> str
+  (cat (bytes-byte (fxshr n 8)) (bytes-byte n)))
+
+;; Big-endian 32-bit word.
+(def- be32 ((n i64)) -> str
+  (cat (be16 (fxshr n 16)) (be16 n)))
+
+;; Frame header plus payload.
+(def- frame ((ty i64) (fl i64) (sid i64) (payload str)) -> str
+  (cat (bytes-byte (fxshr (len payload) 16)) (be16 (len payload)) (bytes-byte ty) (bytes-byte fl) (be32 sid) payload))
+
+;; n copies of octet b.
+(def- fill ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; n pseudo-random octets from x.
+(def- noise ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (noise (rng x) (fx- n 1) (strbuf-push-byte! sb (fxand x 255)))))
+
+;; One frame chosen by r (the mix is documented in the file header).
+(def- one ((r i64) (x i64)) -> str
+  (let* ((k (fxmod r 100))
+         (y (rng x))
+         (z (rng y))
+         (sid (fx+ 1 (fx* 2 (fxmod y 100)))))
+    (cond
+      ((fx< k 60)
+       (let ((n (fx+ 16 (fxmod z 512))))
+         (if (fx= (fxmod z 10) 0)
+           (let ((pad (fxmod (rng z) 64)))
+             (frame 0 8 sid (cat (bytes-byte pad) (fill (fxand sid 255) n (strbuf-new n)) (fill 0 pad (strbuf-new (fx+ pad 1))))))
+           (frame 0 0 sid (fill (fxand sid 255) n (strbuf-new n))))))
+      ((fx< k 75)
+       (let ((blk (noise z (fx+ 20 (fxmod z 64)) (strbuf-new 96))))
+         (cond
+           ((fx< (fxmod z 10) 3) (frame 1 36 sid (cat (be32 (fx+ sid 2)) (bytes-byte (fxmod z 256)) blk)))
+           ((fx= (fxmod z 10) 3) (frame 1 12 sid (cat (bytes-byte 7) blk (fill 0 7 (strbuf-new 8)))))
+           (t (frame 1 4 sid blk)))))
+      ((fx< k 85) (frame 8 0 (if (fx< (fxmod z 4) 1) 0 sid) (be32 (fx+ 1 (fxmod z 1000)))))
+      ((fx< k 92) (frame 6 0 0 (noise z 8 (strbuf-new 8))))
+      ((fx< k 96) (frame 2 0 sid (cat (be32 (fx+ sid 2)) (bytes-byte 15))))
+      ((fx< k 98) (frame 4 0 0 (if (fx= (fxand z 1) 0) (cat (be16 4) (be32 65535)) (cat (be16 1) (be32 4096) (be16 3) (be32 100)))))
+      ((fx< k 99) (frame 3 0 sid (be32 8)))
+      (t (frame 250 0 0 "unknown!")))))
+
+;; Appends n frames to acc (newest first).
+(def- frames ((i i64) (n i64) (x i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let ((y (rng x)))
+      (frames (fx+ i 1) n (rng y) (cons (one y (rng (fx+ y i))) acc)))))
+
+;; 7 pseudo-random octets per step until n octets.
+(def- payload ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 7)
+    (strbuf-to-str (if (fx> n 0) (strbuf-push-str! sb (sub (bytes-u64 x) 0 n)) sb))
+    (let* ((a (rng x))
+           (b (rng a)))
+      (payload b (fx- n 7) (strbuf-push-u56! sb (fxand (fxxor a (fxshl b 28)) 72057594037927935))))))
+
+;; Writes both fixtures into the directory given as the only argument.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((dir (car (cdr (sys-argv)))))
+    (write-file (cat dir "/h2frames.bin") (cat (frame 4 0 0 "") (bytes-concat (reverse (frames 1 100000 20261206 nil)))))
+    (write-file (cat dir "/ws.bin") (payload 12345 67108864 (strbuf-new 67108872)))
+    (print (cat "[OK] fixtures in " dir))
+    0))

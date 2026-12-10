@@ -1,0 +1,350 @@
+;;; NIST ACVP-style known-answer and edge-case suite for the post-quantum primitives: FIPS 203 ML-KEM-768/1024,
+;;; FIPS 204 ML-DSA-44/65/87. Every digest was
+;;; pinned during authoring against OpenSSL 3.5.9 (genpkey hexseed, pkeyutl hexikme / deterministic /
+;;; hextest-entropy / hexcontext-string), and every rejection class was confirmed to be rejected there too. The
+;;; vectors are generated locally in the ACVP test-group shapes (keyGen, encapDecap, sigGen, sigVer); this is not an
+;;; ACVP certificate. Pure (--strict-types --caps none); `main` returns ALL_TESTS_PASSED.
+(import crypto :as c)
+(import crypto_sha3 :as s3)
+(import crypto_mlkem :as k)
+(import crypto_mldsa :as m)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; 0. Tally and byte helpers
+;; ---------------------------------------------------------------------------
+
+;; Running assertion count and the labels of failed assertions (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one named assertion; a failure is kept so every class is still exercised.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Decode a hex fixture, aborting on corrupt test data.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s) ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; Append bytes (i * 167 + seed) mod 256 for i in [i, n).
+(def- pat-loop ((sb !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+  (if (fx>= i n) sb (pat-loop (strbuf-push-byte! sb (fxand (fx+ (fx* i 167) seed) 255)) (fx+ i 1) n seed)))
+
+;; Deterministic n-byte pattern shared with the authoring oracle.
+(def- pat ((n i64) (seed i64)) -> str
+  (strbuf-to-str (pat-loop (strbuf-new n) 0 n seed)))
+
+;; Append n bytes alternating a, b, a, ...
+(def- alt-loop ((sb !strbuf) (i i64) (n i64) (a i64) (b i64)) -> !strbuf
+  (if (fx>= i n) sb (alt-loop (strbuf-push-byte! sb (if (fx= (fxand i 1) 0) a b)) (fx+ i 1) n a b)))
+
+;; n bytes alternating a and b (a repeated byte when a = b).
+(def- alt ((n i64) (a i64) (b i64)) -> str
+  (strbuf-to-str (alt-loop (strbuf-new n) 0 n a b)))
+
+;; Flip the bits of mask in byte off.
+(def- flip ((s str) (off i64) (mask i64)) -> str
+  (cat (sub s 0 off) (bytes-byte (fxxor (byte s off) mask)) (sub s (fx+ off 1) (len s))))
+
+;; Replace byte off with v.
+(def- put-byte ((s str) (off i64) (v i64)) -> str
+  (cat (sub s 0 off) (bytes-byte v) (sub s (fx+ off 1) (len s))))
+
+;; SHA3-256 hex digest, the KAT fingerprint for large keys, ciphertexts and signatures.
+(def- h3 ((s str)) -> str (c/hex-encode (s3/sha3-256 s)))
+
+;; True iff v is an error result.
+(def- rejected ((v (r/Result str str))) -> bool
+  (match v ((r/Ok _) nil) ((r/Err _) t)))
+
+;; True iff v succeeded with exactly want.
+(def- ok-eq ((v (r/Result str str)) (want str)) -> bool
+  (match v ((r/Ok b) (equal b want)) ((r/Err _) nil)))
+
+;; Unwrap a positive control, aborting on an unexpected error.
+(def- need ((v (r/Result str str))) -> str
+  (match v ((r/Ok b) b) ((r/Err e) (error e))))
+
+;; ---------------------------------------------------------------------------
+;; 1. FIPS 203 ML-KEM-768 / ML-KEM-1024
+;; ---------------------------------------------------------------------------
+
+;; One keyGen + encapDecap known answer: d || z seed and m share a label; digests are SHA3-256 of ek, dk and ct.
+(struct KKat (label str) (level i64) (ek str) (dk str) (ct str) (ss str))
+
+;; OpenSSL 3.5.9-pinned answers for the all-zero, all-ones, alternating 0x55/0xaa and pseudorandom seeds.
+(def- kem-kats () -> (list KKat)
+  (list
+        (make-kkat "all-zero" 768 "07f81a8b0e266a3ee92d3a63cdae5cff921905544c9dd797a849e1d054180eca" "b476cca5af51be72dd16e096491931b4c7c2236772d3a091d6cff0287e83c70b" "458a9896b26a4cba613b45288e09d89f688d69f181d4f11e3c486057fb3066ac" "b4d29cd55bab43e16554b74b9098cdfce583996c968bcd2cfd1ad9455e351fbf")
+        (make-kkat "all-ones" 768 "60e00b9acb3bfb391eb3493e6547715bfee49debcb272ec3629254d1f574fb8d" "f9dec5faab2bf62212e6f3b4431576e562a8478f17717f735e3843a482b6b67a" "98b93f375ed28821f0a510571f4b54365b0e00e7ebba58f574f2132599e78a8a" "e8ee7d2cca02b283880f34d21c11224fc0460a04bfef571fa99df87ff4b104c8")
+        (make-kkat "alternating" 768 "4fdcbd1bd8f2cfd7204acf445ba22df1480779db91448896c467ccbb5c3fb3a2" "f7ae2c539f41f673e76649d1b5d329cf467df7ec93d37818091a622fd4e35b51" "a6c8d9059d0abb57f2f5054ce30f05ab8e5d5a56e3cf5929f0d36d8aac6d12e3" "ae3e11fabce232f87fa03badefe39488f050c29e4eebb7dfee3e4d9bdc84a61a")
+        (make-kkat "pseudorandom" 768 "c5cf66a761546216d8f87d5f2767c715e8fd9357cb1514e328ec5f89e2721d06" "66bd110f1623b6fa4780f93cf1f65e4ef70c59e4d1a4308116412c612c64fadf" "9b54a26ae74e8207fc45672374f47faa979ed2d318191e420e2c54f922719dd2" "b19f4940797ee32602aea557dd5f8c291b215eac5c93ab8079934c8a9d83bc85")
+        (make-kkat "all-zero" 1024 "9f62e8c88195d7ad50b14514fbe94a887554204da7a40dafbe72c5e15d39e969" "ed78c8ae08ce4952cb6626fc14dfb008362ff13a92c9ea5afb09f47841908bb4" "ecccadf704142d9c85715cb7a2390216a2e0a01728c28c825f2396be88766a03" "760a9793cd6c81c3cdeb8c679ae7f5741caaa97452898345fc081fef29069885")
+        (make-kkat "all-ones" 1024 "68140bb2d1871dd621c2decf2b4f6edea1a74c66fe2e74a3c154a0f141fc520e" "ce5c51633b85548c8df4b8ca28933564fdf8b7c2586effd6f4d657444ebcbb36" "50093a63c3d2ca67cada071fbdf00dc426d9ae662d54c6bd285a683666e4199c" "566844e174c7b4751e7987f72a229a4dee1842a7e03d0e86a669865ff9855128")
+        (make-kkat "alternating" 1024 "0987c5df0c88c16c63b3848f543ab7ed5f0003bbe7722a6e50006f59b45205c1" "45fa6ba1ad60287f1c0b3eed4e68bb3f3aac5aaa39a47bc6e20d4680df3254c0" "17fc403561505540b4681c1af7284ac07b3b4c57844aef4099a50877955c8c4d" "c7dcbe418e3409a82fc43dffc98ba42ca70130264c786f7c11e710ddf280f330")
+        (make-kkat "pseudorandom" 1024 "0ee1ce941ed4f22e1dd9824daf1292bef75efd85e1b080f9de7062cb7a4650b3" "1864d92ce8931ddcf652c5de72d5938e1c3875ccbee826cc4cde37c52b492bb4" "4d304a6405ae7d69360a2d86d50997c3817d7752277cab5d201642cda3f7a91e" "7db9ab826ecc2c4e8607acd99e0be1f16cd377cdaee4d0bf1c9e4bc4a454b3bc")))
+
+;; The seed (d || z) and encapsulation randomness m for a KAT label.
+(def- kem-seed ((label str) (n i64)) -> str
+  (cond
+    ((equal label "all-zero") (alt n 0 0))
+    ((equal label "all-ones") (alt n 255 255))
+    ((equal label "alternating") (alt n 85 170))
+    (t (pat n (if (fx= n 64) 200 201)))))
+
+;; Parameter-set dispatch for the public ML-KEM entry points.
+(def- kem-keygen ((level i64) (d str) (zz str)) -> (r/Result k/KemKeys str)
+  (if (fx= level 768) (k/mlkem768-keygen-internal d zz) (k/mlkem1024-keygen-internal d zz)))
+
+;; Encaps_internal(ek, m) at the given parameter set.
+(def- kem-encap ((level i64) (ek str) (msg str)) -> (r/Result k/KemEnc str)
+  (if (fx= level 768) (k/mlkem768-encaps-internal ek msg) (k/mlkem1024-encaps-internal ek msg)))
+
+;; Decaps(dk, ct) at the given parameter set.
+(def- kem-decap ((level i64) (dk str) (ct str)) -> (r/Result str str)
+  (if (fx= level 768) (k/mlkem768-decaps dk ct) (k/mlkem1024-decaps dk ct)))
+
+;; FIPS 203 Section 7.2 encapsulation-key check at the given parameter set.
+(def- kem-check-ek ((level i64) (ek str)) -> bool
+  (if (fx= level 768) (k/mlkem768-check-ek ek) (k/mlkem1024-check-ek ek)))
+
+;; Unwrap a key pair, aborting on a failed positive control.
+(def- kp-of ((v (r/Result k/KemKeys str))) -> k/KemKeys
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Unwrap an encapsulation, aborting on a failed positive control.
+(def- enc-of ((v (r/Result k/KemEnc str))) -> k/KemEnc
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; True iff encapsulation was refused.
+(def- enc-rejected ((v (r/Result k/KemEnc str))) -> bool
+  (match v ((r/Ok _) nil) ((r/Err _) t)))
+
+;; keyGen / encapDecap: ek, dk and ct digests, the shared secret, decapsulation and the exact sizes.
+(def- run-kem-kats ((ks (list KKat)) (tl Tally)) -> Tally
+  (if (null ks)
+    tl
+    (let* ((kk (car ks)) (lv (kkat-level kk)) (seed (kem-seed (kkat-label kk) 64))
+           (lab (cat "ML-KEM-" (str lv) " " (kkat-label kk)))
+           (kp (kp-of (kem-keygen lv (sub seed 0 32) (sub seed 32 64))))
+           (enc (enc-of (kem-encap lv (k/kemkeys-ek kp) (kem-seed (kkat-label kk) 32)))))
+      (run-kem-kats (cdr ks)
+        (->> tl
+          (ck (cat lab " KeyGen ek KAT") (equal (h3 (k/kemkeys-ek kp)) (kkat-ek kk)))
+          (ck (cat lab " KeyGen dk KAT") (equal (h3 (k/kemkeys-dk kp)) (kkat-dk kk)))
+          (ck (cat lab " Encaps ct KAT") (equal (h3 (k/kemenc-ct enc)) (kkat-ct kk)))
+          (ck (cat lab " Encaps shared secret KAT") (equal (c/hex-encode (k/kemenc-ss enc)) (kkat-ss kk)))
+          (ck (cat lab " Decaps recovers the shared secret")
+            (ok-eq (kem-decap lv (k/kemkeys-dk kp) (k/kemenc-ct enc)) (hx (kkat-ss kk))))
+          (ck (cat lab " ek passes the modulus check") (kem-check-ek lv (k/kemkeys-ek kp))))))))
+
+;; Overwrite packed 12-bit coefficient j of an encapsulation key with v (FIPS 203 ByteEncode_12 layout).
+(def- set-coeff ((ek str) (j i64) (v i64)) -> str
+  (let ((o (fx* 3 (fxshr j 1))))
+    (if (fx= (fxand j 1) 0)
+      (put-byte (put-byte ek o (fxand v 255)) (fx+ o 1) (fxor (fxand (byte ek (fx+ o 1)) 240) (fxshr v 8)))
+      (put-byte (put-byte ek (fx+ o 1) (fxor (fxand (byte ek (fx+ o 1)) 15) (fxshl (fxand v 15) 4))) (fx+ o 2) (fxshr v 4)))))
+
+;; FIPS 203 Section 7.2 modulus check: q - 1 accepted; q, q + 1 and 4095 rejected by check-ek and by Encaps.
+(def- coeff-checks ((lv i64) (ek str) (msg str) (js (list i64)) (tl Tally)) -> Tally
+  (if (null js)
+    tl
+    (let* ((j (car js)) (lab (cat "ML-KEM-" (str lv) " coefficient " (str j) " = ")))
+      (coeff-checks lv ek msg (cdr js)
+        (->> tl
+          (ck (cat lab "3328 accepted by check-ek") (kem-check-ek lv (set-coeff ek j 3328)))
+          (ck (cat lab "3328 accepted by Encaps") (not (enc-rejected (kem-encap lv (set-coeff ek j 3328) msg))))
+          (ck (cat lab "3329 rejected by check-ek") (not (kem-check-ek lv (set-coeff ek j 3329))))
+          (ck (cat lab "3329 rejected by Encaps") (enc-rejected (kem-encap lv (set-coeff ek j 3329) msg)))
+          (ck (cat lab "3330 rejected by check-ek") (not (kem-check-ek lv (set-coeff ek j 3330))))
+          (ck (cat lab "3330 rejected by Encaps") (enc-rejected (kem-encap lv (set-coeff ek j 3330) msg)))
+          (ck (cat lab "4095 rejected by check-ek") (not (kem-check-ek lv (set-coeff ek j 4095))))
+          (ck (cat lab "4095 rejected by Encaps") (enc-rejected (kem-encap lv (set-coeff ek j 4095) msg))))))))
+
+;; Fujisaki-Okamoto implicit rejection: a ciphertext corrupted at byte pos decapsulates (no error) to the
+;; OpenSSL-pinned J(z || c') value, which differs from the real secret and is deterministic.
+(def- implicit ((lv i64) (dk str) (ct str) (ss str) (ps (list i64)) (wants (list str)) (tl Tally)) -> Tally
+  (if (null ps)
+    tl
+    (let* ((pos (car ps)) (bad (flip ct pos 1)) (got (kem-decap lv dk bad))
+           (lab (cat "ML-KEM-" (str lv) " implicit rejection at ct byte " (str pos))))
+      (implicit lv dk ct ss (cdr ps) (cdr wants)
+        (->> tl
+          (ck (cat lab " KAT") (ok-eq got (hx (car wants))))
+          (ck (cat lab " differs from the real secret") (not (ok-eq got ss)))
+          (ck (cat lab " is deterministic") (ok-eq (kem-decap lv dk bad) (need got)))
+          (ck (cat lab " is J(z || c')") (ok-eq got (s3/shake256 (cat (sub dk (fx- (len dk) 32) (len dk)) bad) 32))))))))
+
+;; Decapsulation-key and ciphertext input checks: H(ek) and embedded-ek corruption, wrong lengths.
+(def- kem-input-checks ((lv i64) (dk str) (ct str) (tl Tally)) -> Tally
+  (let* ((kk (if (fx= lv 768) 3 4)) (lab (cat "ML-KEM-" (str lv))))
+    (->> tl
+      (ck (cat lab " Decaps rejects corrupted H(ek)") (rejected (kem-decap lv (flip dk (fx- (len dk) 64) 1) ct)))
+      (ck (cat lab " Decaps rejects corrupted embedded ek") (rejected (kem-decap lv (flip dk (fx+ (fx* 384 kk) 5) 1) ct)))
+      (ck (cat lab " Decaps rejects ct one byte short") (rejected (kem-decap lv dk (sub ct 0 (fx- (len ct) 1)))))
+      (ck (cat lab " Decaps rejects ct one byte long") (rejected (kem-decap lv dk (cat ct "x"))))
+      (ck (cat lab " Decaps rejects dk one byte short") (rejected (kem-decap lv (sub dk 0 (fx- (len dk) 1)) ct)))
+      (ck (cat lab " Encaps rejects ek one byte short")
+        (enc-rejected (kem-encap lv (sub dk (fx* 384 kk) (fx+ (fx* 768 kk) 31)) (pat 32 201))))
+      (ck (cat lab " Encaps rejects 31-byte m") (enc-rejected (kem-encap lv (sub dk (fx* 384 kk) (fx+ (fx* 768 kk) 32)) (pat 31 201))))
+      (ck (cat lab " KeyGen rejects 31-byte d") (match (kem-keygen lv (pat 31 1) (pat 32 2)) ((r/Ok _) nil) ((r/Err _) t)))
+      (ck (cat lab " KeyGen rejects 33-byte z") (match (kem-keygen lv (pat 32 1) (pat 33 2)) ((r/Ok _) nil) ((r/Err _) t))))))
+
+;; All ML-KEM classes at one parameter set, using the pseudorandom key.
+(def- kem-edges ((lv i64) (wants (list str)) (tl Tally)) -> Tally
+  (let* ((kk (if (fx= lv 768) 3 4))
+         (kp (kp-of (kem-keygen lv (sub (pat 64 200) 0 32) (sub (pat 64 200) 32 64))))
+         (ek (k/kemkeys-ek kp)) (dk (k/kemkeys-dk kp)) (msg (pat 32 201))
+         (enc (enc-of (kem-encap lv ek msg))) (ct (k/kemenc-ct enc)))
+    (->> tl
+      (coeff-checks lv ek msg (list 0 (fx* kk 128) (fx- (fx* kk 256) 1)))
+      (implicit lv dk ct (k/kemenc-ss enc) (list 0 (fxshr (len ct) 1) (fx- (len ct) 1)) wants)
+      (kem-input-checks lv dk ct))))
+
+;; All ML-KEM classes at both parameter sets.
+(def- mlkem-tests ((tl Tally)) -> Tally
+  (->> tl
+    (run-kem-kats (kem-kats))
+    (kem-edges 768 (list "6cf441fb8db752639bcbe778a0e2957e9e4a9fa70b3637fc7d01ca5db1e78ac6"
+                         "5d6522e90166f95c715b35f9fea3101ea69b095b7c5f375f798414b545992298"
+                         "593b8f50362d47dd9f455396acb1d6f43c848d6246a9235a1f60431b2a31728a"))
+    (kem-edges 1024 (list "63821c844201687b41d88bd65526cf4975e6e0e932b9226c7ace34e474c379f6"
+                          "34fdad7e8e317c2206681a47b98280969326fd6eedcb592f6b23026cc3351c76"
+                          "18439af0e2e22e362449838c739640917e0acd6109c50bc132ae6ae0f2678467"))))
+
+;; ---------------------------------------------------------------------------
+;; 2. FIPS 204 ML-DSA-44 / ML-DSA-65 / ML-DSA-87
+;; ---------------------------------------------------------------------------
+
+;; One keyGen + sigGen known answer: SHA3-256 of pk and of the signature for (xi, message, context, rnd).
+(struct DKat (level i64) (label str) (pk str) (sig str))
+
+;; OpenSSL 3.5.9-pinned answers: deterministic signing with empty, 4-byte and 255-byte contexts, and hedged signing.
+(def- dsa-kats () -> (list DKat)
+  (list
+        (make-dkat 44 "empty ctx" "182ad29f6dec147cd3446223e81bf9b1c6512207ba50761fd22653641259733b" "54a9a2fdd2b4cc571b624d66c355e6067969b23a281017d693b9c54e45fb7c78")
+        (make-dkat 44 "ctx ACVP" "182ad29f6dec147cd3446223e81bf9b1c6512207ba50761fd22653641259733b" "8a4a33bbf4edfe1207c3de22c04035ae9ed2e8d925eea9824304172788d59153")
+        (make-dkat 44 "255-byte ctx" "182ad29f6dec147cd3446223e81bf9b1c6512207ba50761fd22653641259733b" "002171752dff36b1f0186002d8c09d7c1e98f5c1addbbe64c618c8ae90556e93")
+        (make-dkat 44 "hedged" "182ad29f6dec147cd3446223e81bf9b1c6512207ba50761fd22653641259733b" "42c43c49d3da73d8d699435266d8d014751f86961b58dabe89929f27044bd872")
+        (make-dkat 65 "empty ctx" "251367e18b28bc6b906a25d3d8be76987f3a83c8488112cf30823d7bf5563ffe" "fef211b657a0b563f500ea23e0eeed1509250575d5367c8870c8d78140a22751")
+        (make-dkat 65 "ctx ACVP" "251367e18b28bc6b906a25d3d8be76987f3a83c8488112cf30823d7bf5563ffe" "5c6e65a42e3c2d5d2bda6fd46499da7ba6d6cb7e5eb3579449592f2303ff899c")
+        (make-dkat 65 "255-byte ctx" "251367e18b28bc6b906a25d3d8be76987f3a83c8488112cf30823d7bf5563ffe" "8ae84f45678ad7bca60337af018c642d6c5903fff8aa2172861f4afe62f5b664")
+        (make-dkat 65 "hedged" "251367e18b28bc6b906a25d3d8be76987f3a83c8488112cf30823d7bf5563ffe" "447680158880ef4b58224458e82b6a1ff1b058f0e31f7b3d986d1a2011f59aad")
+        (make-dkat 87 "empty ctx" "82ed0ae8125478df28dc46069e3ce212ec0f2978cf928003fd564f74a59f0ccb" "f7fe28f3d028bf2aba1a193f91e51b7ad8d16bef577abfa4b1e4344594ac6257")
+        (make-dkat 87 "ctx ACVP" "82ed0ae8125478df28dc46069e3ce212ec0f2978cf928003fd564f74a59f0ccb" "4c0eb4ac7676dfc9c5c40582d9be0383c33a3fcfc56782cc05d09c5aecbffab6")
+        (make-dkat 87 "255-byte ctx" "82ed0ae8125478df28dc46069e3ce212ec0f2978cf928003fd564f74a59f0ccb" "fc0999fc8fdaee9dd6a422c07f19a7a1ee8f66b5f70ee4290ce11e6f7d4cf3e5")
+        (make-dkat 87 "hedged" "82ed0ae8125478df28dc46069e3ce212ec0f2978cf928003fd564f74a59f0ccb" "f425a7facb09fac79a7ed880a75dcea9a5246b56089e58b9d835c7347fa860f1")))
+
+;; The context and signing randomness for a KAT label (nil rnd selects deterministic signing).
+(def- dsa-ctx ((label str)) -> str
+  (cond ((equal label "ctx ACVP") "ACVP") ((equal label "255-byte ctx") (pat 255 9)) ((equal label "hedged") "h") (t "")))
+
+;; Deterministic or hedged ML-DSA signature for a KAT label.
+(def- dsa-sign ((lv i64) (xi str) (msg str) (label str)) -> (r/Result str str)
+  (if (equal label "hedged")
+    (m/mldsa-sign lv xi msg (dsa-ctx label) (pat 32 11))
+    (m/mldsa-sign-deterministic lv xi msg (dsa-ctx label))))
+
+;; Unwrap an ML-DSA key pair.
+(def- dkp-of ((v (r/Result m/KeyPair str))) -> m/KeyPair
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; keyGen / sigGen / sigVer: pinned digests, verification and context binding.
+(def- run-dsa-kats ((ks (list DKat)) (tl Tally)) -> Tally
+  (if (null ks)
+    tl
+    (let* ((dk (car ks)) (lv (dkat-level dk)) (xi (pat 32 lv)) (msg (pat 100 7))
+           (pk (m/keypair-pk (dkp-of (m/mldsa-keygen lv xi)))) (ctx (dsa-ctx (dkat-label dk)))
+           (sig (dsa-sign lv xi msg (dkat-label dk))) (lab (cat "ML-DSA-" (str lv) " " (dkat-label dk))))
+      (run-dsa-kats (cdr ks)
+        (->> tl
+          (ck (cat lab " KeyGen pk KAT") (equal (h3 pk) (dkat-pk dk)))
+          (ck (cat lab " SigGen KAT") (match sig ((r/Ok s) (equal (h3 s) (dkat-sig dk))) ((r/Err _) nil)))
+          (ck (cat lab " SigVer accepts") (m/mldsa-verify lv pk msg ctx (need sig)))
+          (ck (cat lab " SigVer rejects other context") (not (m/mldsa-verify lv pk msg (cat ctx "x") (need sig)))))))))
+
+;; Per-level layout: (c_tilde bytes, z bits, gamma1, beta, omega, k).
+(def- dsa-layout ((lv i64)) -> (list i64)
+  (case lv ((44) (list 32 18 131072 78 80 4)) ((65) (list 48 20 524288 196 55 6)) (else (list 64 20 524288 120 75 8))))
+
+;; Write the packed value v (gamma1 - z) into the first z coefficient, keeping the neighbouring bits.
+(def- set-z0 ((sig str) (off i64) (bits i64) (v i64)) -> str
+  (let* ((hi-mask (fxand (fxxor (fx- (fxshl 1 (fx- bits 16)) 1) 255) 255))
+         (b2 (fxor (fxand (byte sig (fx+ off 2)) hi-mask) (fxshr v 16))))
+    (put-byte (put-byte (put-byte sig off (fxand v 255)) (fx+ off 1) (fxand (fxshr v 8) 255)) (fx+ off 2) b2)))
+
+;; First hint row holding at least two indices, as (row start, row end), or (-1 . -1).
+(def- two-hint-row ((sig str) (hoff i64) (omega i64) (kk i64) (i i64) (prev i64)) -> (pair i64 i64)
+  (if (fx>= i kk)
+    (cons -1 -1)
+    (let ((e (byte sig (fx+ hoff (fx+ omega i)))))
+      (if (fx>= (fx- e prev) 2) (cons prev e) (two-hint-row sig hoff omega kk (fx+ i 1) e)))))
+
+;; True iff the production decoder rejects the encoding with exactly the given diagnostic.
+(def- decode-err ((lv i64) (sig str) (want str)) -> bool
+  (match (m/decode-signature lv sig) ((r/Ok _) nil) ((r/Err e) (equal e want))))
+
+;; True iff the production decoder accepts the encoding.
+(def- decode-ok ((lv i64) (sig str)) -> bool
+  (match (m/decode-signature lv sig) ((r/Ok _) t) ((r/Err _) nil)))
+
+;; sigVer edge classes: hint-count overflow, decreasing endpoints, non-monotonic and duplicate indices, nonzero
+;; padding, the ||z||_inf < gamma1 - beta boundary on both signs, challenge / public-key / length mutations.
+(def- dsa-edges ((lv i64) (tl Tally)) -> Tally
+  (let* ((lay (dsa-layout lv)) (cb (car lay)) (bits (car (cdr lay))) (g1 (car (cdr (cdr lay))))
+         (beta (car (cdr (cdr (cdr lay))))) (omega (car (cdr (cdr (cdr (cdr lay)))))) (kk (car (cdr (cdr (cdr (cdr (cdr lay)))))))
+         (xi (pat 32 lv)) (msg (pat 100 7)) (pk (m/keypair-pk (dkp-of (m/mldsa-keygen lv xi))))
+         (sig (need (m/mldsa-sign-deterministic lv xi msg ""))) (n (len sig)) (hoff (fx- n (fx+ omega kk)))
+         (total (byte sig (fx- n 1))) (row (two-hint-row sig hoff omega kk 0 0))
+         (a (fx+ hoff (car row))) (lab (cat "ML-DSA-" (str lv) " ")))
+    (->> tl
+      (ck (cat lab "control signature decodes") (decode-ok lv sig))
+      (ck (cat lab "fixture has a row with two hints") (fx>= (car row) 0))
+      (ck (cat lab "hint count omega + 1 rejected") (decode-err lv (put-byte sig (fx- n 1) (fx+ omega 1)) "mldsa: hint endpoint exceeds omega"))
+      (ck (cat lab "hint count 255 rejected") (not (m/mldsa-verify lv pk msg "" (put-byte sig (fx- n 1) 255))))
+      (ck (cat lab "decreasing hint endpoints rejected")
+        (decode-err lv (put-byte sig (fx+ hoff omega) omega) "mldsa: decreasing hint endpoint"))
+      (ck (cat lab "non-monotonic hint indices rejected")
+        (decode-err lv (put-byte (put-byte sig a (byte sig (fx+ a 1))) (fx+ a 1) (byte sig a)) "mldsa: noncanonical hint indices"))
+      (ck (cat lab "duplicate hint index rejected")
+        (decode-err lv (put-byte sig (fx+ a 1) (byte sig a)) "mldsa: noncanonical hint indices"))
+      (ck (cat lab "nonzero hint padding rejected")
+        (and (fx< total omega) (decode-err lv (put-byte sig (fx+ hoff total) 1) "mldsa: noncanonical hint indices")))
+      (ck (cat lab "z = gamma1 - beta rejected") (decode-err lv (set-z0 sig cb bits beta) "mldsa: z out of range"))
+      (ck (cat lab "z = -(gamma1 - beta) rejected") (decode-err lv (set-z0 sig cb bits (fx- (fx* 2 g1) beta)) "mldsa: z out of range"))
+      (ck (cat lab "z = gamma1 - beta - 1 decodes") (decode-ok lv (set-z0 sig cb bits (fx+ beta 1))))
+      (ck (cat lab "z = -(gamma1 - beta - 1) decodes") (decode-ok lv (set-z0 sig cb bits (fx- (fx- (fx* 2 g1) beta) 1))))
+      (ck (cat lab "z boundary signature fails SigVer") (not (m/mldsa-verify lv pk msg "" (set-z0 sig cb bits (fx+ beta 1)))))
+      (ck (cat lab "c_tilde first byte flip rejected") (not (m/mldsa-verify lv pk msg "" (flip sig 0 1))))
+      (ck (cat lab "c_tilde last byte flip rejected") (not (m/mldsa-verify lv pk msg "" (flip sig (fx- cb 1) 128))))
+      (ck (cat lab "pk rho flip rejected") (not (m/mldsa-verify lv (flip pk 0 1) msg "" sig)))
+      (ck (cat lab "pk t1 last byte flip rejected") (not (m/mldsa-verify lv (flip pk (fx- (len pk) 1) 1) msg "" sig)))
+      (ck (cat lab "truncated pk rejected") (not (m/mldsa-verify lv (sub pk 0 (fx- (len pk) 1)) msg "" sig)))
+      (ck (cat lab "message bit flip rejected") (not (m/mldsa-verify lv pk (flip msg 0 1) "" sig)))
+      (ck (cat lab "truncated signature rejected") (not (m/mldsa-verify lv pk msg "" (sub sig 0 (fx- n 1)))))
+      (ck (cat lab "extended signature rejected") (not (m/mldsa-verify lv pk msg "" (cat sig (alt 1 0 0)))))
+      (ck (cat lab "255-byte context signs") (not (rejected (m/mldsa-sign-deterministic lv xi msg (pat 255 9)))))
+      (ck (cat lab "256-byte context SigGen rejected") (rejected (m/mldsa-sign-deterministic lv xi msg (pat 256 9))))
+      (ck (cat lab "256-byte context hedged SigGen rejected") (rejected (m/mldsa-sign lv xi msg (pat 256 9) (pat 32 11))))
+      (ck (cat lab "256-byte context SigVer rejected") (not (m/mldsa-verify lv pk msg (pat 256 9) sig)))
+      (ck (cat lab "hedged rnd must be 32 bytes") (rejected (m/mldsa-sign lv xi msg "" (pat 31 11))))
+      (ck (cat lab "hedged differs from deterministic") (not (ok-eq (m/mldsa-sign lv xi msg "" (pat 32 11)) sig)))
+      (ck (cat lab "KeyGen rejects 31-byte xi") (match (m/mldsa-keygen lv (pat 31 1)) ((r/Ok _) nil) ((r/Err _) t))))))
+
+;; All ML-DSA classes.
+(def- mldsa-tests ((tl Tally)) -> Tally
+  (->> tl (run-dsa-kats (dsa-kats)) (dsa-edges 44) (dsa-edges 65) (dsa-edges 87)
+    (ck "ML-DSA rejects parameter set 50" (match (m/mldsa-keygen 50 (pat 32 1)) ((r/Ok _) nil) ((r/Err _) t)))))
+
+;; Join failure labels with "; ".
+(def- join-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
+
+;; Run every class; report ALL_TESTS_PASSED with the assertion count only when all of at least 120 ACVP-style PQC
+;; assertions passed, otherwise FAIL with the failed labels.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil) (mlkem-tests) (mldsa-tests))))
+    (cond
+      ((not (null (tally-fails tl)))
+       (cat "FAIL " (str (len (tally-fails tl))) " of " (str (tally-n tl)) ": " (join-fails (reverse (tally-fails tl)) "")))
+      ((fx< (tally-n tl) 120) (cat "FAIL only " (str (tally-n tl)) " assertions ran"))
+      (t (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")))))

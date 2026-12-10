@@ -1,0 +1,217 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; examples/alien_os/desktop/build_desktop.aln -- Zero-server T3-Wasm AlienOS Desktop builder.
+;;;
+;;; Compiles alien_os_desktop.wasm (zero-import stateful kernel) and TC1 --wasm-import-memory
+;;; Worker modules (alien_files.wasm, alien_pic.wasm, sec_inspector.wasm, ui_decode.wasm),
+;;; verifies every Wasm 1.0 import/memory section, computes pinned SHA-256 CIDs for every Wasm
+;;; module plus desktop_worker.mjs and desktop_worklet.mjs, emits AOSD1 build digest and
+;;; dist/alien-os-desktop/manifest.json, and reports stripped raw + gzip footprints.
+;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 10.1, 10.2, 11.3.
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import json :as json)
+(import os_ui_profiles :as prof)
+
+;; Abort build if cond is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "build_desktop: " msg))))
+
+;; Decode unsigned LEB128 u32 at byte i in raw byte string b; returns (vec val next).
+(def- leb-u32 ((b str) (i i64) (end i64) (shift i64) (acc i64)) -> (vec i64)
+  (if (or (fx>= i end) (fx> shift 28)) (vec -1 i)
+    (let* ((x (byte b i)) (v (fxor acc (fxshl (fxand x 127) shift))))
+      (if (fx< x 128) (vec v (fx+ i 1)) (leb-u32 b (fx+ i 1) end (fx+ shift 7) v)))))
+
+;; Scan Wasm binary section headers, returning (vec import-sec-count mem-sec-count).
+(def- scan-wasm-secs ((b str) (pos i64) (imp-c i64) (mem-c i64)) -> (vec i64)
+  (if (fx>= pos (len b)) (vec imp-c mem-c)
+    (let* ((id (byte b pos))
+           (sz (leb-u32 b (fx+ pos 1) (len b) 0 0))
+           (n (at sz 0)) (body (at sz 1)))
+      (need (and (fx>= n 0) (fx<= (fx+ body n) (len b))) "truncated wasm section")
+      (scan-wasm-secs b (fx+ body n) (if (fx= id 2) (fx+ imp-c 1) imp-c) (if (fx= id 5) (fx+ mem-c 1) mem-c)))))
+
+;; Verify Wasm magic header and return (vec import-secs mem-secs).
+(def- check-wasm-magic ((b str)) -> (vec i64)
+  (need (and (fx>= (len b) 8) (fx= (byte b 0) 0) (fx= (byte b 1) 97)
+             (fx= (byte b 2) 115) (fx= (byte b 3) 109))
+        "invalid wasm magic")
+  (scan-wasm-secs b 8 0 0))
+
+;; Collect "name:kind" strings of the Wasm export section entries starting at byte i (count n remaining).
+(def- export-names ((b str) (i i64) (end i64) (n i64) (acc (vec str))) -> (vec str)
+  (if (or (fx<= n 0) (fx>= i end)) acc
+    (let* ((nl (leb-u32 b i end 0 0)) (p (at nl 1)) (nm (sub b p (fx+ p (at nl 0)))) (kind (byte b (fx+ p (at nl 0))))
+           (ix (leb-u32 b (fx+ (fx+ p (at nl 0)) 1) end 0 0)))
+      (export-names b (at ix 1) end (fx- n 1)
+                    (vec-push acc (cat nm ":" (cond ((fx= kind 0) "function") ((fx= kind 1) "table") ((fx= kind 2) "memory") (t "global"))))))))
+
+;; Locate section id in a Wasm binary and return (vec body-start body-end) or (vec -1 -1).
+(def- find-sec ((b str) (pos i64) (id i64)) -> (vec i64)
+  (if (fx>= pos (len b)) (vec -1 -1)
+    (let* ((sz (leb-u32 b (fx+ pos 1) (len b) 0 0)) (body (at sz 1)) (n (at sz 0)))
+      (if (fx= (byte b pos) id) (vec body (fx+ body n)) (find-sec b (fx+ body n) id)))))
+
+;; Exact sorted-by-position export list ("name:kind") of a Wasm binary.
+(def- wasm-exports ((b str)) -> (vec str)
+  (let ((sec (find-sec b 8 7)))
+    (if (fx< (at sec 0) 0) (vec) (let ((cnt (leb-u32 b (at sec 0) (at sec 1) 0 0))) (export-names b (at cnt 1) (at sec 1) (at cnt 0) (vec))))))
+
+;; Node v24 probe: boot the live kernel, seed + persist a 1 MiB store, unlock, durably write 40 KiB, and print linear memory bytes.
+(def- peak-probe-js () -> str
+  (cat "const [w, root] = process.argv.slice(1); const imp = (p) => import('file://' + root + '/' + p);"
+       "const { WasmDesktopKernel, DesktopHostShim } = await imp('examples/alien_os/desktop/web/desktop_host.mjs');"
+       "const { DesktopFsBridge } = await imp('examples/alien_os/desktop/web/desktop_fs_bridge.mjs');"
+       "const { MemoryPersistBackend } = await imp('examples/alien_os/web_fs_persist.mjs');"
+       "const fs = await import('node:fs'); const k = await WasmDesktopKernel.fromBytes(new Uint8Array(fs.readFileSync(w)));"
+       "const sh = new DesktopHostShim(k, { fsMode: 'live' }); sh._nextHostNowMs = () => (sh._lastHostNowMs = Math.max(sh._lastHostNowMs, k._lastNowMs) + 1);"
+       "sh.bootDesktop(512, 300, 1000);"
+       "const br = new DesktopFsBridge(k, { backend: new MemoryPersistBackend({ desktopMeta: true }), requireWebLock: false });"
+       "await br.restoreOrSeedPersist(1100, { usableBytes: 1048576 }); sh.unlockWithFixture('alien-demo-unlock', 1200);"
+       "k.bindAppPort('p', { ep: 'alien-files' });"
+       "const r = await br.runMutatingOp(() => k.execAppFs('p', 1, 'afs_put', { space_id: 2, type_bit: 32, req_cls: 3, req_sinks: 7, label: 'm.md', tags: [], payload_hex: '61'.repeat(40960) }, { nowMs: k._lastNowMs + 5 }).body);"
+       "if (!r.ok) throw new Error('probe put failed ' + r.code); console.log(k.e.memory.buffer.byteLength);"))
+
+;; Measured peak linear memory of the kernel under the 1 MiB probe (-1 when Node >= 24 is unavailable).
+(def- measure-peak ((wasm str)) -> i64 (!io !fs-ro !exec)
+  (let ((node (sh/which "node")))
+    (if (null node) -1
+      (let ((r (sh/exec-cmd (list node "--input-type=module" "-e" (peak-probe-js) wasm (sys-getcwd)) "")))
+        (need (fx= (at r 0) 0) (cat "peak memory probe failed: " (at r 2)))
+        (int (s/trim (at r 1)))))))
+
+;; Generate a TC1 worker entry module importing app_ui (or os_ui_decode) with exact 3 port imports.
+(def- worker-entry-src ((app-mod str) (mode-id i64)) -> str
+  (if (fx= mode-id 17)
+    (cat "(import " app-mod " :as app)\n"
+         "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+         "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+         "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+         "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+         "  (let* ((r1 (port-exec 17 (fx+ w h)))\n"
+         "         (r2 (port-read r1)))\n"
+         "    (port-wait r2)))\n"
+         "(def worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64\n"
+         "  (if (and (fx= hi 2303741511) (fx= lo 218765834) (fx>= w 1) (fx<= w 2048) (fx>= h 1) (fx<= h 2048))\n"
+         "    (fx* w h) 0))\n"
+         "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+         "(export-c \"worker_check_png\" worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64)\n")
+    (cat "(import " app-mod " :as app)\n"
+         "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+         "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+         "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+         "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+         "  (let* ((cols (app/ui-grid-cols w 8 140))\n"
+         "         (r1 (port-exec " (str mode-id) " (fx+ (fx+ w h) cols)))\n"
+         "         (r2 (port-read r1)))\n"
+         "    (port-wait r2)))\n"
+         "(def worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64\n"
+         "  (app/ui-grid-cols w gap min-w))\n"
+         "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+         "(export-c \"worker_layout_cols\" worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64)\n")))
+
+;; Compile one TC1 --wasm-import-memory worker module, verify zero Section 5 memory, and return (map cid bytes gzip).
+(def- build-worker ((tdir str) (out-dir str) (name str) (lib-dir str) (app-mod str) (mode-id i64) (max-pages i64))
+    -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tdir (cat name "_entry.aln")))
+         (out (sh/path-join out-dir (cat name ".wasm")))
+         (_w (write-file src (worker-entry-src app-mod mode-id)))
+         (r (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                               "--wasm-strip" "--wasm-no-eh" "--wasm-import-memory" "--wasm-min-pages" "16"
+                               "--wasm-max-pages" (str max-pages) "--lib-dir" lib-dir
+                               "--file" src "--out-obj" out) ""))
+         (_ok (need (fx= (at r 0) 0) (cat "compile failed for " name ": " (at r 2))))
+         (wb (read-file out))
+         (sc (check-wasm-magic wb))
+         (_sc (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
+                    (cat name " must have section 2 imports and ZERO section 5 memory")))
+         (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+         (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" out) ""))
+         (_gzok (need (fx= (at gz 0) 0) (cat "gzip failed for " name)))
+         (gzb (int (s/trim (at gz 1)))))
+    (map "file" (cat name ".wasm") "cid" cid "bytes" (len wb) "gzip_bytes" gzb "max_pages" max-pages)))
+
+;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
+(def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
+  (let* ((raw (read-file (sh/path-join src-dir name)))
+         (_w (write-file (sh/path-join dst-dir name) raw)))
+    (prof/os-ui-prof-bytes-to-hex (sha256 raw))))
+
+;; Entry point: build zero-server bundle into $ALIEN_DESKTOP_DIST (default dist/alien-os-desktop).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-d (sh/getenv "ALIEN_DESKTOP_DIST"))
+         (out-dir (if (and (not (null env-d)) (fx> (len env-d) 0)) env-d "dist/alien-os-desktop"))
+         (web-dir "examples/alien_os/desktop/web")
+         (_mk (sh/exec-cmd (list "mkdir" "-p" out-dir) ""))
+         (k-out (sh/path-join out-dir "alien_os_desktop.wasm"))
+         (rk (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
+                                "--wasm-strip" "--wasm-no-eh" "--gc-size" "1310720" "--wasm-min-pages" "128" "--wasm-max-pages" "4096"
+                                "--lib-dir" "lib" "--file" "examples/alien_os/desktop/desktop_wasm.aln"
+                                "--out-obj" k-out) ""))
+         (_k0 (need (fx= (at rk 0) 0) (cat "kernel compile failed: " (at rk 2))))
+         (kb (read-file k-out))
+         (ksc (check-wasm-magic kb))
+         (_k1 (need (and (fx= (at ksc 0) 0) (fx= (at ksc 1) 1)) "kernel must have 0 imports and 1 defined memory"))
+         (_k2 (need (fx<= (len kb) 1800000) (cat "kernel raw bytes exceed 1800000: " (str (len kb)))))
+         (k-cid (prof/os-ui-prof-bytes-to-hex (sha256 kb)))
+         (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" k-out) ""))
+         (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
+         (kgz (int (s/trim (at kgzr 1))))
+         (_k3 (need (fx<= kgz 600000) (cat "kernel gzip bytes exceed 600000: " (str kgz))))
+         (k-exports (wasm-exports kb))
+         (_k4 (need (fx= (vec-len k-exports) 18) (cat "kernel must export exactly 18 symbols, got " (str (vec-len k-exports)))))
+         (k-peak (measure-peak k-out))
+         (_k5 (need (fx<= k-peak 67108864) (cat "kernel peak linear memory exceeds 64 MiB: " (str k-peak))))
+         (w-map
+           (sh/with-temp-dir "osh5_build_"
+             (lambda ((tdir str)) -> (map str any)
+               (map
+                 "alien_files" (build-worker tdir out-dir "alien_files" "examples/alien_os/desktop/apps" "app_ui" 3 512)
+                 "alien_browser" (build-worker tdir out-dir "alien_browser" "examples/alien_os/desktop/apps" "app_ui" 5 512)
+                 "alien_pic" (build-worker tdir out-dir "alien_pic" "examples/alien_os/desktop/apps" "app_ui" 6 512)
+                 "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
+                 "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
+         (h-idx (copy-web-asset web-dir out-dir "index.html"))
+         (h-css (copy-web-asset web-dir out-dir "desktop.css"))
+         (h-host (copy-web-asset web-dir out-dir "desktop_host.mjs"))
+         (h-wm (copy-web-asset web-dir out-dir "desktop_wm_input.mjs"))
+         (h-med (copy-web-asset web-dir out-dir "desktop_media_bridge.mjs"))
+         (h-core (copy-web-asset web-dir out-dir "desktop_core.mjs"))
+         (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
+         (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
+         (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
+         (br-raw (s/replace-all (read-file (sh/path-join web-dir "desktop_fs_bridge.mjs")) "../../web_fs_persist.mjs" "./web_fs_persist.mjs"))
+         (_wbr (write-file (sh/path-join out-dir "desktop_fs_bridge.mjs") br-raw))
+         (h-br (prof/os-ui-prof-bytes-to-hex (sha256 br-raw)))
+         (assets (map "index.html" h-idx "desktop.css" h-css "desktop_host.mjs" h-host
+                      "desktop_wm_input.mjs" h-wm "desktop_media_bridge.mjs" h-med
+                      "desktop_core.mjs" h-core "desktop_fs_bridge.mjs" h-br
+                      "web_fs_persist.mjs" h-pers
+                      "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
+         (aosd1-dg (prof/os-ui-prof-bytes-to-hex
+                     (sha256 (res/ok-val (prof/os-ui-aosd1-bytes
+                                           (prof/os-ui-prof-demo-params) (prof/os-ui-prof-demo-rows)
+                                           (prof/os-ui-prof-demo-ceils) (prof/os-ui-prof-demo-platform))))))
+         (man (map "version" 1 "aosd1_digest" aosd1-dg "aosd1_sha256" aosd1-dg
+                   "worker_sha256" h-wrk "worklet_sha256" h-wkl
+                   "kernel" (map "file" "alien_os_desktop.wasm" "cid" k-cid "bytes" (len kb) "gzip_bytes" kgz
+                                 "min_pages" 128 "max_pages" 4096 "exports" k-exports
+                                 "peak_linear_memory_bytes" (if (fx< k-peak 0) (json/json-null) k-peak)
+                                 "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
+                   "workers" w-map
+                   "assets_sha256" assets
+                   "web_digests" assets))
+         (man-json (json/stringify man))
+         (_wm1 (write-file (sh/path-join out-dir "desktop_manifest.json") man-json))
+         (_wm2 (write-file (sh/path-join out-dir "manifest.json") man-json)))
+    (print (cat "[OK] Built zero-server T3-Wasm AlienOS Desktop in " out-dir))
+    (print (cat "  kernel alien_os_desktop.wasm: " (str (len kb)) " B raw / " (str kgz) " B gzip (AOSD1=" aosd1-dg ")"))
+    (print (cat "  kernel exports: " (str (vec-len k-exports)) ", peak linear memory: " (if (fx< k-peak 0) "[SKIP] node not found" (cat (str k-peak) " B"))))
+    (print (cat "  desktop_host.mjs sha256:      " h-host))
+    (print (cat "  desktop_wm_input.mjs sha256:  " h-wm))
+    (print (cat "  desktop_media_bridge sha256:  " h-med))
+    (print (cat "  desktop_worker.mjs sha256:    " h-wrk))
+    (print (cat "  desktop_worklet.mjs sha256:   " h-wkl))
+    0))

@@ -1,0 +1,97 @@
+;;; lib/ml/cuda_sampling.aln -- On-GPU token sampling, logit processing, and fused dual-projection SwiGLU
+;;;
+;;; Thin RPC client for the built-in PTX 7.0 sampling engine of alien-ml-rt (ext/ml/rt_cuda_sampling.h).
+;;; Every op reads and writes VRAM handles only, is stream ordered, and is CUDA-Graph-capturable
+;;; (wrap calls in cg-begin!/cg-end! from ml.cuda_graph after one eager warm-up call):
+;;;   SAMPLE_ARGMAX       greedy decode [B, V] f32|bf16 logits -> [B] i32 token ids
+;;;   SAMPLE_TOPK_TOPP    temperature + top-k + top-p + multinomial with a Philox-4x32-10 stream keyed by
+;;;                       (seed, VRAM step counter, row); the step advances on device, so graph replays draw
+;;;                       fresh tokens deterministically
+;;;   SAMPLE_REP_PENALTY  in-place repetition / presence / frequency penalties from a VRAM history [B, H]
+;;;   SWIGLU_SPLIT_FWD/BWD  silu(gate) * up over one combined gate_up [M, 2H] GEMM output (and its gradient)
+
+(module ml.cuda_sampling
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export cs-argmax! cs-topk-topp! cs-topk-topp-probs! cs-rep-penalty!
+          cs-swiglu-fwd! cs-swiglu-bwd! cs-new-step! cs-read-step!)
+
+  ;; Generates a positive per-RPC request id from the monotonic clock.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one framed V1 command and returns (ok . payload) or (err . message).
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "cuda_sampling rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  ;; Joins string fields with single spaces into one command line.
+  (def- line ((parts (list str))) -> str
+    (string-join parts " "))
+
+  ;; Greedy decode: writes argmax_v logits[b, v] (first index of the max, NaN counts as max) to out[b].
+  (def cs-argmax! ((sess rt/RtSession) (logits i64) (out i64) (b i64) (v i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (line (list "SAMPLE_ARGMAX" (str logits) (str out) (str b) (str v)))))
+
+  ;; Temperature / top-k / top-p sampling into out[b] (i32). top-k <= 0 or >= V and top-p >= 1 disable the
+  ;; filters; temperature <= 0 falls back to greedy argmax. step is an i64 VRAM counter advanced by one per
+  ;; call when advance is t.
+  (def cs-topk-topp! ((sess rt/RtSession) (logits i64) (out i64) (step i64) (b i64) (v i64)
+                      (top-k i64) (top-p f64) (temperature f64) (seed i64) (advance bool))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (line (list "SAMPLE_TOPK_TOPP" (str logits) (str out) (str step) (str b) (str v)
+                           (str top-k) (str top-p) (str temperature) (str seed) (if advance "1" "0")))))
+
+  ;; Same as cs-topk-topp! and also writes the ranked candidates: probs[b, j] (f32, renormalised over the
+  ;; kept nucleus, 0 outside it) and ids[b, j] (i32, -1 padding); width = top-k, or 128 for top-p-only.
+  (def cs-topk-topp-probs! ((sess rt/RtSession) (logits i64) (out i64) (step i64) (b i64) (v i64)
+                            (top-k i64) (top-p f64) (temperature f64) (seed i64) (advance bool)
+                            (probs i64) (ids i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (line (list "SAMPLE_TOPK_TOPP" (str logits) (str out) (str step) (str b) (str v)
+                           (str top-k) (str top-p) (str temperature) (str seed) (if advance "1" "0")
+                           (str probs) (str ids)))))
+
+  ;; In-place penalties on logits [B, V] from history [B, H] i32 (negative / out-of-range ids ignored):
+  ;; x = x < 0 ? x * rep : x / rep for seen tokens, then x -= frequency * count + presence * (count > 0).
+  (def cs-rep-penalty! ((sess rt/RtSession) (logits i64) (hist i64) (b i64) (v i64) (h i64)
+                        (repetition f64) (presence f64) (frequency f64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (line (list "SAMPLE_REP_PENALTY" (str logits) (str hist) (str b) (str v) (str h)
+                           (str repetition) (str presence) (str frequency)))))
+
+  ;; Fused SwiGLU forward out [M, H] = silu(gate) * up from one gate_up [M, 2H] buffer; layout 0 = [gate | up]
+  ;; halves, 1 = interleaved (gate_j, up_j) pairs.
+  (def cs-swiglu-fwd! ((sess rt/RtSession) (gate-up i64) (out i64) (m i64) (h i64) (layout i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (line (list "SWIGLU_SPLIT_FWD" (str gate-up) (str out) (str m) (str h) (str layout)))))
+
+  ;; Fused SwiGLU backward: dgate_up [M, 2H] (same layout) from gate_up and dout [M, H].
+  (def cs-swiglu-bwd! ((sess rt/RtSession) (gate-up i64) (dout i64) (dgate-up i64) (m i64) (h i64) (layout i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (line (list "SWIGLU_SPLIT_BWD" (str gate-up) (str dout) (str dgate-up) (str m) (str h) (str layout)))))
+
+  ;; Allocates a VRAM i64 step counter initialised to start (returns (ok . handle)).
+  (def cs-new-step! ((sess rt/RtSession) (start i64)) -> (pair sym any) (!io !fs !net !try)
+    (let (((v !i64-vec) (i64-vec-make 1 start)))
+      (rt/rt-upload-i64 sess v)))
+
+  ;; Reads the current value of a VRAM step counter (returns (ok . i64)).
+  (def cs-read-step! ((sess rt/RtSession) (step i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((r (rt/rt-download-i64 sess step)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx= (i64-vec-len (cdr r)) 0) (cons 'err "cs-read-step!: empty i64 step buffer"))
+        (t (cons 'ok (i64-vec-ref (cdr r) 0)))))))

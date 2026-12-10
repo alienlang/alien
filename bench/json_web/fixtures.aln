@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; Deterministic synthetic inputs for bench/json_web: a nested API payload, JSONL service logs, JSON-RPC frames,
+;;; an OpenAI-style SSE stream, JWT claims, SemVer strings and glob paths. Nothing is borrowed from real data.
+;;; Every float has a nonzero fraction and a magnitude in [0.01, 1e6), so all six arms print the same shortest form.
+
+;; One 31-bit LCG step; every generator threads its own state so each fixture is reproducible on any host.
+(def- next-rand ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Picks an element of xs from a random state.
+(def- pick ((xs (vec str)) (r i64)) -> str
+  (at xs (fxmod (fxshr r 7) (len xs))))
+
+;; Left-pads the decimal form of n with zeros to width w.
+(def- zpad ((n i64) (w i64)) -> str
+  (let ((s (str n)))
+    (if (fx>= (len s) w) s (cat (sub "000000000000" 0 (fx- w (len s))) s))))
+
+;; Decimal text of cents with a nonzero two-digit fraction (100..9999999 cents, never a whole unit).
+(def- money ((r i64) (lo i64) (span i64)) -> str
+  (let* ((c0 (fx+ lo (fxmod (fxshr r 3) span)))
+         (c (if (fx= (fxmod c0 100) 0) (fx+ c0 7) c0)))
+    (cat (str (fx/ c 100)) "." (zpad (fxmod c 100) 2))))
+
+;; Signed microdegree coordinate text with integer part 1..limit-1 and six fraction digits, never whole.
+(def- coord ((r i64) (limit i64)) -> str
+  (let* ((m0 (fx+ 1000000 (fxmod (fxshr r 2) (fx* (fx- limit 1) 1000000))))
+         (m (if (fx= (fxmod m0 1000000) 0) (fx+ m0 13) m0))
+         (sign (if (fx= (fxand r 1) 0) "" "-")))
+    (cat sign (str (fx/ m 1000000)) "." (zpad (fxmod m 1000000) 6))))
+
+;; Customer names: ASCII, escaped quotes, raw multi-byte UTF-8 and one \u escape.
+(def- names () -> (vec str)
+  (vec "Ada Lovelace" "Grace Hopper" "Zoë Müller" "José Álvarez" "Li Wei 李伟" "Sean O'Brien \\\"Ace\\\""
+       "Ngozi Okonjo" "Søren Kierkegaard" "Ren\\u00e9e Fleming" "Ola Nordmann"))
+
+;; Cities with raw UTF-8 in several scripts.
+(def- cities () -> (vec str)
+  (vec "Zürich" "São Paulo" "Kraków" "Tōkyō 東京" "Springfield" "Reykjavík" "Cairo القاهرة" "Paris" "Austin"))
+
+;; Delivery notes covering every JSON escape class the comparators all print alike.
+(def- notes () -> (vec str)
+  (vec "Leave at the front door." "Ring twice.\\nThen wait." "Path C:\\\\orders\\\\in" "Tab\\tseparated\\tvalues"
+       "Quote: \\\"fragile\\\" contents" "\\u00e9t\\u00e9 delivery" "\\ud83d\\ude00 thanks!" "Slash \\/ escaped"
+       "Back gate, code 4471" "Call on arrival \\u00b7 no weekends"))
+
+;; Line-item titles, some with escapes.
+(def- titles () -> (vec str)
+  (vec "Widget" "Gadget Pro" "Café crème mug" "Ñandú plush" "Cable 2m" "Thermos «Classic»" "Book: \\\"SICP\\\""
+       "Lamp \\u00b7 LED" "Desk organizer" "USB-C hub 7-in-1"))
+
+;; Tag words for small string arrays.
+(def- tag-words () -> (vec str)
+  (vec "blue" "sale" "new" "gift" "fragile" "bulk" "eco" "imported"))
+
+;; Order lifecycle states.
+(def- statuses () -> (vec str)
+  (vec "pending" "paid" "shipped" "delivered" "returned" "cancelled"))
+
+;; ISO currency codes.
+(def- currencies () -> (vec str)
+  (vec "USD" "EUR" "GBP" "JPY" "CHF"))
+
+;; Appends a JSON array of k tag strings, threading the random state.
+(def- tags ((out !strbuf) (k i64) (i i64) (r i64)) -> !strbuf
+  (if (fx>= i k)
+    (strbuf-push-byte! out 93)
+    (let* ((r1 (next-rand r))
+           ((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44))))
+      (tags (strbuf-push-str! o1 (cat "\"" (pick (tag-words) r1) "\"")) k (fx+ i 1) r1))))
+
+;; Appends k order line items (keys sorted) with prices, quantities, SKUs, tags and titles.
+(def- items ((out !strbuf) (k i64) (i i64) (r i64)) -> !strbuf
+  (if (fx>= i k)
+    (strbuf-push-byte! out 93)
+    (let* ((r1 (next-rand r)) (r2 (next-rand r1)) (r3 (next-rand r2)) (r4 (next-rand r3))
+           ((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
+           ((o2 !strbuf) (strbuf-push-str! o1 (cat "{\"price\":" (money r1 101 49800) ",\"qty\":" (str (fx+ 1 (fxmod r2 9)))
+                                                   ",\"sku\":\"SKU-" (zpad (fxmod r3 100000) 5) "\",\"tags\":[")))
+           ((o3 !strbuf) (tags o2 (fxmod r4 4) 0 r4)))
+      (items (strbuf-push-str! o3 (cat ",\"title\":\"" (pick (titles) r2) "\"}")) k (fx+ i 1) (next-rand r4)))))
+
+;; Appends one order object with sorted keys at every level.
+(def- order ((out !strbuf) (seq i64) (r i64)) -> !strbuf
+  (let* ((r1 (next-rand r)) (r2 (next-rand r1)) (r3 (next-rand r2)) (r4 (next-rand r3)) (r5 (next-rand r4))
+         (r6 (next-rand r5)) (r7 (next-rand r6))
+         (head (cat "{\"amount\":{\"currency\":\"" (pick (currencies) r1) "\",\"subtotal\":" (money r2 500 900000)
+                    ",\"tax\":" (money r3 101 90000) ",\"total\":" (money r4 600 990000)
+                    "},\"customer\":{\"address\":{\"city\":\"" (pick (cities) r5) "\",\"geo\":[" (coord r6 90) ","
+                    (coord r7 180) "],\"line1\":\"" (str (fx+ 1 (fxmod r1 9999))) " Main St\",\"zip\":\""
+                    (zpad (fxmod r2 100000) 5) "\"},\"email\":\"user" (str (fxmod r3 1000000))
+                    "@example.test\",\"id\":" (str (fxmod r4 10000000)) ",\"name\":\"" (pick (names) r6)
+                    "\",\"vip\":" (if (fx= (fxmod r5 5) 0) "true" "false") "},\"id\":\"ord_" (zpad seq 8)
+                    "\",\"items\":["))
+         ((o1 !strbuf) (items (strbuf-push-str! out head) (fx+ 1 (fxmod r7 4)) 0 r7))
+         (tail (cat ",\"note\":" (if (fx= (fxmod r6 3) 0) "null" (cat "\"" (pick (notes) r1) "\""))
+                    ",\"paid\":" (if (fx= (fxmod r2 4) 0) "false" "true") ",\"seq\":" (str seq)
+                    ",\"status\":\"" (pick (statuses) r3) "\",\"ts\":" (str (fx+ 1767225600 (fx* seq 37))) "}")))
+    (strbuf-push-str! o1 tail)))
+
+;; Appends orders separated by a newline and two spaces until the payload passes about 2 MiB, returning the
+;; frozen text and the order count.
+(def- orders ((out !strbuf) (seq i64) (r i64)) -> (values str i64)
+  (if (fx>= (strbuf-len out) 2090000)
+    (values (strbuf-to-str out) seq)
+    (let (((o1 !strbuf) (if (fx= seq 0) out (strbuf-push-byte! out 44))))
+      (orders (order (strbuf-push-str! o1 "\n  ") seq r) (fx+ seq 1) (next-rand (next-rand r))))))
+
+;; The nested paginated API document: data orders, then links and meta (keys sorted).
+(def- api-json () -> str
+  (bind ((body str) (n i64)) (orders (strbuf-push-str! (strbuf-new 2200000) "{\"data\":[") 0 20260101)
+    (cat body "\n],\"links\":{\"next\":\"https://api.example.test/v2/orders?page=2&per_page=" (str n)
+         "\",\"self\":\"https://api.example.test/v2/orders?page=1&per_page=" (str n)
+         "\"},\"meta\":{\"count\":" (str n) ",\"generated_at\":\"2026-01-01T00:00:00Z\",\"page\":1,\"took_ms\":12.75}}\n")))
+
+;; Log levels weighted toward info.
+(def- levels () -> (vec str)
+  (vec "info" "info" "info" "info" "info" "info" "info" "info" "info" "info" "info" "info" "info" "info"
+       "debug" "warn" "warn" "error" "info" "info"))
+
+;; HTTP status codes weighted toward 200.
+(def- http-statuses () -> (vec str)
+  (vec "200" "200" "200" "200" "200" "200" "200" "200" "201" "204" "304" "400" "401" "404" "429" "500" "502" "503"
+       "200" "200"))
+
+;; Log messages, some with escapes and raw UTF-8.
+(def- messages () -> (vec str)
+  (vec "request completed" "upstream \\\"payments\\\" timed out" "cache miss; refetching" "retry #2\\nbackoff=250ms"
+       "user café checkout" "validation failed: \\\"email\\\"" "slow query on orders_idx" "token refreshed"))
+
+;; Request paths with numeric segments.
+(def- route ((r i64)) -> str
+  (case (fxmod r 4)
+    (0 (cat "/v1/orders/" (str (fxmod (fxshr r 4) 100000))))
+    (1 (cat "/v2/carts/" (str (fxmod (fxshr r 5) 50000)) "/items"))
+    (2 "/healthz")
+    (else (cat "/v1/users/" (str (fxmod (fxshr r 6) 200000)) "/profile"))))
+
+;; One log record line with sorted keys.
+(def- log-line ((i i64) (r i64)) -> str
+  (let* ((r1 (next-rand r)) (r2 (next-rand r1)) (r3 (next-rand r2)) (r4 (next-rand r3)) (r5 (next-rand r4)))
+    (cat "{\"http\":{\"bytes\":" (str (fxmod r1 65536)) ",\"method\":\"" (pick (vec "GET" "GET" "POST" "PUT" "DELETE") r2)
+         "\",\"path\":\"" (route r3) "\",\"status\":" (pick (http-statuses) r4) "},\"latency_ms\":" (money r5 1 99998)
+         ",\"level\":\"" (pick (levels) r1) "\",\"msg\":\"" (pick (messages) r2) "\",\"req_id\":\"r-" (zpad i 8)
+         "\",\"service\":\"" (pick (vec "checkout" "search" "auth" "catalog") r3) "\",\"tags\":[\""
+         (pick (vec "edge" "core" "batch") r4) "\",\"v" (str (fx+ 1 (fxmod r5 3))) "\"],\"ts\":"
+         (str (fx+ 1767225600000 (fx* i 17))) ",\"user\":{\"id\":" (str (fxmod r2 1000000)) ",\"region\":\""
+         (pick (vec "eu-west" "us-east" "ap-south") r5) "\"}}\n")))
+
+;; 50,000 newline-terminated JSONL log records.
+(def- logs ((out !strbuf) (i i64) (r i64)) -> str
+  (if (fx= i 50000)
+    (strbuf-to-str out)
+    (logs (strbuf-push-str! out (log-line i r)) (fx+ i 1) (next-rand (next-rand r)))))
+
+;; One JSON-RPC 2.0 request object for the batch and single-frame mixes.
+(def- rpc-call ((i i64) (r i64)) -> str
+  (case (fxmod r 20)
+    ((0 1 2 3 4 5 6 7)
+     (cat "{\"id\":" (str i) ",\"jsonrpc\":\"2.0\",\"method\":\"sum\",\"params\":[" (str (fxmod r 1000)) ","
+          (str (fxmod (fxshr r 3) 1000)) "," (str (fxmod (fxshr r 9) 100000)) "]}"))
+    ((8 9 10 11)
+     (cat "{\"id\":\"req-" (str i) "\",\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"params\":{\"msg\":\""
+          (pick (messages) r) "\",\"n\":" (str (fxmod r 977)) ",\"ok\":true}}"))
+    ((12 13 14)
+     (cat "{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":{\"level\":\"" (pick (levels) r) "\",\"text\":\""
+          (pick (messages) (fxshr r 2)) "\"}}"))
+    ((15 16)
+     (cat "{\"id\":" (str i) ",\"jsonrpc\":\"2.0\",\"method\":\"lower\",\"params\":[\""
+          (pick (vec "Hello World" "JSON RPC" "Mixed Case Text" "A-B_C") r) "\"]}"))
+    (17 (cat "{\"id\":" (str i) ",\"jsonrpc\":\"2.0\",\"method\":\"missing\",\"params\":[]}"))
+    (else (cat "{\"id\":" (str i) ",\"jsonrpc\":\"1.0\",\"method\":\"sum\",\"params\":[1,2]}"))))
+
+;; 50,000 NDJSON frames; every 40th is a three-element batch.
+(def- rpc-frames ((out !strbuf) (i i64) (r i64)) -> str
+  (if (fx= i 50000)
+    (strbuf-to-str out)
+    (let* ((r1 (next-rand r)) (r2 (next-rand r1)) (r3 (next-rand r2))
+           (line (if (fx= (fxmod i 40) 39)
+                   (cat "[" (rpc-call i r1) "," (rpc-call (fx+ i 100000) r2) "," (rpc-call (fx+ i 200000) r3) "]")
+                   (rpc-call i r1))))
+      (rpc-frames (strbuf-push-str! (strbuf-push-str! out line) "\n") (fx+ i 1) r3))))
+
+;; Streamed content tokens, some with escapes and raw UTF-8.
+(def- tokens () -> (vec str)
+  (vec "Hello" " world" "," " the" " quick" " brown" " fox" "\\n" " \\\"quoted\\\"" " café" " 🙂" " naïve" "\\t"
+       " jumps" " over" " 42" "." " lazy" " dog" " ok"))
+
+;; The JSON object envelope of one chat-completion chunk around a choices array.
+(def- chunk ((choices str)) -> str
+  (cat "{\"choices\":[" choices "],\"created\":1767225600,\"id\":\"chatcmpl-0001\",\"model\":\"demo-model\","
+       "\"object\":\"chat.completion.chunk\"}"))
+
+;; One SSE event: content deltas, two interleaved tool calls, comments and id lines.
+(def- sse-event ((i i64) (r i64)) -> str
+  (let* ((k (fxmod r 50))
+         (prefix (cond ((fx= (fxmod i 97) 0) ": keep-alive\n")
+                       ((fx= (fxmod i 13) 0) (cat "id: " (str i) "\n"))
+                       (t "")))
+         (data (cond
+                 ((fx= i 3)
+                  (chunk "{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\",\"name\":\"get_weather\"},\"id\":\"call_a\",\"index\":0,\"type\":\"function\"}]},\"finish_reason\":null,\"index\":0}"))
+                 ((fx= i 5)
+                  (chunk "{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"\",\"name\":\"lookup\"},\"id\":\"call_b\",\"index\":1,\"type\":\"function\"}]},\"finish_reason\":null,\"index\":0}"))
+                 ((and (fx> i 5) (fx< k 2))
+                  (chunk (cat "{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"k" (str (fxmod i 10))
+                              "\\\":" (str (fxmod r 100)) "}\"},\"index\":" (str k) "}]},\"finish_reason\":null,\"index\":0}")))
+                 (t (chunk (cat "{\"delta\":{\"content\":\"" (pick (tokens) r) "\"},\"finish_reason\":null,\"index\":0}"))))))
+    (cat prefix "data: " data "\n\n")))
+
+;; 50,000 events then the final stop chunk and the [DONE] sentinel.
+(def- sse-stream ((out !strbuf) (i i64) (r i64)) -> str
+  (if (fx= i 50000)
+    (strbuf-to-str (strbuf-push-str! out (cat "data: " (chunk "{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}")
+                                              "\n\ndata: [DONE]\n\n")))
+    (sse-stream (strbuf-push-str! out (sse-event i r)) (fx+ i 1) (next-rand r))))
+
+;; Lowercase hex of the bytes of s.
+(def- hex ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)))
+      (hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte "0123456789abcdef" (fxshr b 4)))
+                                          (byte "0123456789abcdef" (fxand b 15)))))))
+
+;; HMAC key line, Ed25519 seed line, then 20,000 claim sets with sorted keys valid at 1767226000.
+(def- jwt-claims ((out !strbuf) (i i64)) -> str
+  (if (fx= i 20000)
+    (strbuf-to-str out)
+    (jwt-claims (strbuf-push-str! out (cat "{\"aud\":\"api.example.test\",\"exp\":" (str (fx+ 1767229200 i))
+                                           ",\"iat\":1767225600,\"iss\":\"https://auth.example.test\",\"jti\":\"jti-"
+                                           (zpad i 6) "\",\"nbf\":1767225600,\"roles\":[\"reader\",\"writer\"],\"sub\":\"user-"
+                                           (str (fxmod (fx* i 7919) 100000)) "\"}\n"))
+                (fx+ i 1))))
+
+;; Pre-release tags, numeric and alphanumeric.
+(def- pres () -> (vec str)
+  (vec "alpha" "alpha.1" "alpha.beta" "beta" "beta.2" "beta.11" "rc.1" "rc.10" "0.3.7" "x.7.z.92" "SNAPSHOT" "1"))
+
+;; Build metadata tags.
+(def- builds () -> (vec str)
+  (vec "build.1" "build.11" "sha.5114f85" "001" "exp.sha.5114f85" "20260101"))
+
+;; One version: 30% pre-release, 15% build metadata, small components so ties are frequent.
+(def- version ((r i64)) -> str
+  (let* ((r1 (next-rand r)) (r2 (next-rand r1)) (r3 (next-rand r2)))
+    (cat (str (fxmod r 21)) "." (str (fxmod (fxshr r 5) 31)) "." (str (fxmod (fxshr r 10) 51))
+         (if (fx< (fxmod r1 10) 3) (cat "-" (pick (pres) r2)) "")
+         (if (fx< (fxmod r3 20) 3) (cat "+" (pick (builds) r3)) ""))))
+
+;; 50,000 newline-terminated versions.
+(def- versions ((out !strbuf) (i i64) (r i64)) -> str
+  (if (fx= i 50000)
+    (strbuf-to-str out)
+    (versions (strbuf-push-str! (strbuf-push-str! out (version r)) "\n") (fx+ i 1) (next-rand (next-rand (next-rand r))))))
+
+;; Glob patterns: globstar, braces, classes, single-byte wildcards and anchored literals.
+(def- glob-patterns () -> str
+  (cat "src/**/*.aln\n**/*.{rs,go}\ndocs/*.md\n**/test_*.py\nlib/[a-m]*.aln\n**/?.txt\nbuild/**\n*.json\n"
+       "**/node_modules/**\nassets/**/*.{png,jpg,svg}\nsrc/*/mod.rs\n**/.github/workflows/*.yml\n"))
+
+;; One synthetic repository path.
+(def- glob-path ((r i64)) -> str
+  (let ((n (str (fxmod (fxshr r 4) 1000))) (d (str (fxmod (fxshr r 12) 40))))
+    (case (fxmod r 16)
+      (0 (cat "src/core/mod_" d "/file_" n ".aln"))
+      (1 (cat "src/net/" d "/mod.rs"))
+      (2 (cat "pkg/svc_" d "/main_" n ".go"))
+      (3 (cat "docs/guide_" n ".md"))
+      (4 (cat "docs/api/v" d "/ref_" n ".md"))
+      (5 (cat "tests/unit_" d "/test_" n ".py"))
+      (6 (cat "lib/" (pick (vec "json" "glob" "semver" "sse" "parquet" "zstd" "cbor") r) "_" n ".aln"))
+      (7 (cat "data/" d "/" (pick (vec "a" "b" "z") r) ".txt"))
+      (8 (cat "build/out/obj_" n ".o"))
+      (9 (cat "config_" n ".json"))
+      (10 (cat "web/node_modules/pkg_" d "/index_" n ".js"))
+      (11 (cat "assets/img/" d "/logo_" n "." (pick (vec "png" "jpg" "svg" "gif") r)))
+      (12 (cat ".github/workflows/ci_" n ".yml"))
+      (13 (cat "src/main_" n ".rs"))
+      (14 (cat "notes/" n ".txt"))
+      (else (cat "vendor/lib_" d "/src/util_" n ".c")))))
+
+;; Pattern block, a blank separator line, then 50,000 paths.
+(def- glob-input ((out !strbuf) (i i64) (r i64)) -> str
+  (if (fx= i 50000)
+    (strbuf-to-str out)
+    (glob-input (strbuf-push-str! (strbuf-push-str! out (glob-path r)) "\n") (fx+ i 1) (next-rand (next-rand r)))))
+
+;; Writes every fixture into the caller's scratch directory.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((dir (cadr (sys-argv))))
+    (write-file (cat dir "/api.json") (api-json))
+    (write-file (cat dir "/logs.jsonl") (logs (strbuf-new 12000000) 0 4242))
+    (write-file (cat dir "/rpc.ndjson") (rpc-frames (strbuf-new 6000000) 0 777))
+    (write-file (cat dir "/stream.sse") (sse-stream (strbuf-new 12000000) 0 99))
+    (write-file (cat dir "/jwt.txt")
+                (cat (hex "json-web-bench HS256 secret key!" 0 (strbuf-new 64)) "\n"
+                     (hex "ed25519 bench seed, 32 bytes ok." 0 (strbuf-new 64)) "\n"
+                     (jwt-claims (strbuf-new 4000000) 0)))
+    (write-file (cat dir "/semver.txt") (versions (strbuf-new 1000000) 0 31337))
+    (write-file (cat dir "/glob.txt") (glob-input (strbuf-push-str! (strbuf-new 2000000) (cat (glob-patterns) "\n")) 0 2718))
+    0))

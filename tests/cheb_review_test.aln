@@ -1,0 +1,204 @@
+;;; Regression cases for endpoint conditioning, near-multiple roots and adaptive resolution.
+(import result :as r)
+(import cheb :as c)
+(import cheb_ops :as o)
+(import ml.math_pure :as m)
+(import ml.num :as num)
+(import quant_math :as q)
+
+;; Unwraps only in the test; an unexpected Err exposes the algorithm's diagnostic.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Tests the actual error, including correct rejection of NaN.
+(def- near ((what str) (x f64) (y f64) (tol f64)) -> bool
+  (or (num/f64-le (q/abs-f (f64- x y)) tol) (error (cat what " got " (str x) ", expected " (str y)))))
+
+;; Requires the complete root count instead of only inspecting the roots that remain.
+(def- count-is ((what str) (xs (list f64)) (n i64)) -> bool
+  (or (fx= (len xs) n) (error (cat what " count " (str (len xs)) "/" (str n)))))
+
+;; Exact basis polynomial avoids contamination by interpolation in the steep-root tests.
+(def- basis ((n i64)) -> c/ChebFun
+  (ok (c/cheb-new (put (f64-vec-make (fx+ n 1) 0.0) n 1.0) -1.0 1.0)))
+
+;; Compares each coordinate with the analytic zero of T_n in increasing order.
+(def- basis-roots ((xs (list f64)) (n i64) (i i64)) -> bool
+  (if (null xs) t
+    (let ((theta (f64* 3.141592653589793 (f64/ (f64- (f64 (fx- n i)) 0.5) (f64 n)))))
+      (and (near "Chebyshev coordinate" (car xs) (m/cos theta) 1.0e-13)
+           (basis-roots (cdr xs) n (fx+ i 1))))))
+
+;; Runs one complete steep-root oracle.
+(def- all-basis ((n i64)) -> bool
+  (let ((xs (ok (o/cheb-roots (basis n) (c/cheb-default-limits)))))
+    (and (count-is (cat "T_" (str n)) xs n) (basis-roots xs n 0))))
+
+;; C1: rounding a coordinate near an endpoint is not a failed root residual.
+(def steep () -> bool
+  (and (all-basis 200) (all-basis 256) (all-basis 300) (all-basis 513) (all-basis 1000)))
+
+;; Thin pair in the low-degree colleague path; tiny leading terms cannot obscure it.
+(def thin () -> bool
+  (let* ((v (put (put (put (put (f64-vec-make 11 0.0) 0 0.51221) 1 -0.221) 2 0.5) 10 2.0e-15))
+         (xs (ok (o/cheb-roots (ok (c/cheb-new v -1.0 1.0)) (c/cheb-default-limits)))))
+    (and (count-is "thin pair" xs 2) (near "thin left" (car xs) 0.11 4.0e-12)
+         (near "thin right" (car (cdr xs)) 0.111 4.0e-12))))
+
+;; Square shared by the clustered and touching analytic functions.
+(def- sq ((x f64)) -> f64 (f64* x x))
+
+;; Close pair superposed on an oscillatory carrier, not aligned with a sample grid.
+(def- close-a ((x f64)) -> f64
+  (f64* (f64* (f64- x 0.11) (f64- x 0.1101)) (m/cos (f64* 60.0 x))))
+
+;; Close pair at a second position to exercise a different subdivision path.
+(def- close-b ((x f64)) -> f64
+  (f64* (f64* (f64- x 0.5) (f64- x 0.5001)) (m/cos (f64* 60.0 x))))
+
+;; An isolated touching root on a high-frequency carrier.
+(def- double-carrier ((x f64)) -> f64
+  (f64* (sq (f64- x 0.3)) (m/cos (f64* 50.0 x))))
+
+;; One touching zero, at the origin.
+(def- cos-touch ((x f64)) -> f64 (f64- 1.0 (m/cos (f64* 5.0 x))))
+
+;; Seven touching zeros at multiples of pi/10.
+(def- sine-touch ((x f64)) -> f64 (sq (m/sin (f64* 10.0 x))))
+
+;; An order-four root in an adaptive interpolant.
+(def- quartic ((x f64)) -> f64 (sq (sq (f64- x 0.3))))
+
+;; Resolves a callback at the same tolerance as the original report.
+(def- approximate ((f (fn (f64) f64))) -> c/ChebFun
+  (ok (c/cheb-from-fn f -1.0 1.0 7.105427357601002e-15 (c/cheb-default-limits))))
+
+;; Resolves and finds all roots of an analytic function on the common interval.
+(def- analytic-roots ((f (fn (f64) f64))) -> (list f64)
+  (ok (o/cheb-roots (approximate f) (c/cheb-default-limits))))
+
+;; Looks for a specific coordinate among a complete root list.
+(def- has-root ((xs (list f64)) (x f64) (tol f64)) -> bool
+  (if (null xs) (error (cat "missing coordinate " (str x)))
+    (or (num/f64-le (q/abs-f (f64- (car xs) x)) tol) (has-root (cdr xs) x tol))))
+
+;; C2: both close simple roots and the roots of the carrier must survive.
+(def clustered () -> bool
+  (let ((a (analytic-roots close-a)) (b (analytic-roots close-b)) (d (analytic-roots double-carrier)))
+    (and (count-is "first close pair" a 40) (has-root a 0.11 3.0e-11) (has-root a 0.1101 3.0e-11)
+         (count-is "second close pair" b 40) (has-root b 0.5 3.0e-11) (has-root b 0.5001 3.0e-11)
+         (count-is "double carrier" d 33) (has-root d 0.3 1.0e-12))))
+
+;; Compares touching roots of sin^2 in increasing order.
+(def- sine-coordinates ((xs (list f64)) (k i64)) -> bool
+  (or (null xs)
+      (and (near "squared sine" (car xs) (f64* 0.3141592653589793 (f64 k)) 1.0e-12)
+           (sine-coordinates (cdr xs) (fx+ k 1)))))
+
+;; C2: roundoff-split touching roots are recovered without two copies of the same zero.
+(def touching () -> bool
+  (let ((a (analytic-roots cos-touch)) (b (analytic-roots sine-touch)))
+    (and (count-is "1-cos(5x)" a 1) (near "1-cos(5x)" (car a) 0.0 1.0e-13)
+         (count-is "sin^2(10x)" b 7) (sine-coordinates b -3))))
+
+;; H3: an exact and a sampled quartic, plus a genuinely nonreal conjugate pair.
+(def quartics () -> bool
+  (let* ((l (c/cheb-default-limits))
+         (p (ok (c/cheb-new (f64-vec-from-list (list 1.1875 2.0 1.25 0.5 0.125)) -1.0 1.0)))
+         (q0 (ok (c/cheb-new (f64-vec-from-list (list 0.50000000000001 0.0 0.5)) -1.0 1.0)))
+         (a (ok (o/cheb-roots p l))) (b (analytic-roots quartic)) (d (ok (o/cheb-roots q0 l))))
+    (and (count-is "exact quartic" a 1) (near "exact quartic" (car a) -0.5 1.0e-13)
+         (count-is "adaptive quartic" b 1) (near "adaptive quartic" (car b) 0.3 1.0e-12)
+         (count-is "nonreal pair" d 0))))
+
+;; Analytic test callback for the high-degree extrema case.
+(def- sin200 ((x f64)) -> f64 (m/sin (f64* 200.0 x)))
+
+;; High-frequency callback used at two requested tolerances.
+(def- sin500 ((x f64)) -> f64 (m/sin (f64* 500.0 x)))
+
+;; H4: an ambiguous angular leaf must not invalidate the full root search.
+(def local () -> bool
+  (let* ((l (c/cheb-default-limits)) (a (ok (o/cheb-min (basis 256) l)))
+         (b (ok (o/cheb-min (approximate sin200) l)))
+         (p (ok (c/cheb-from-fn sin500 -1.0 1.0 1.0e-13 l)))
+         (xs (ok (o/cheb-roots p l))))
+    (and (near "T_256 minimum" (cdr a) -1.0 1.0e-13) (all-basis 512)
+         (near "sin(200x) minimum" (cdr b) -1.0 1.0e-13) (count-is "sin(500x)" xs 319))))
+
+;; Smooth even function that used to fail at a one-epsilon tolerance.
+(def- cos20 ((x f64)) -> f64 (m/cos (f64* 20.0 x)))
+
+;; Smooth odd function that used to retain over a thousand noise coefficients.
+(def- sin10 ((x f64)) -> f64 (m/sin (f64* 10.0 x)))
+
+;; Checks off-grid points across the entire interval, not only the convergence probes.
+(def- approximation-check ((p c/ChebFun) (f (fn (f64) f64)) (i i64) (tol f64)) -> bool
+  (if (fx> i 509) t
+    (let ((x (f64- (f64/ (f64 (fx+ i i)) 509.0) 1.0)))
+      (and (near "adaptive value" (ok (c/cheb-eval p x)) (f x) tol)
+           (approximation-check p f (fx+ i 1) tol)))))
+
+;; M5: the requested tolerance below the roundoff floor does not create a noisy tail.
+(def resolution () -> bool
+  (let* ((l (c/cheb-default-limits)) (ep 2.220446049250313e-16)
+         (a (approximate sin500))
+         (b (ok (c/cheb-from-fn cos20 -1.0 1.0 ep l)))
+         (d (ok (c/cheb-from-fn sin10 -1.0 1.0 ep l))))
+    ;; For sin(500x), f' = 500 turns the 1-ULP rounding of the cos-computed Lobatto nodes into ~5e-14 of sample
+    ;; noise next to the chop threshold, so node rounding sets the count (652 or 742 across ml.math_pure cos
+    ;; versions); 800 keeps that slack while still catching the old bloat of over a thousand coefficients.
+    (and (or (and (fx<= (len (c/chebfun-coeffs a)) 800) (fx<= (len (c/chebfun-coeffs b)) 60)
+                  (fx<= (len (c/chebfun-coeffs d)) 45)) (error "adaptive tail bloat"))
+         (approximation-check a sin500 0 1.0e-13)
+         (approximation-check b cos20 0 1.0e-14)
+         (approximation-check d sin10 0 1.0e-14))))
+
+;; High-degree smooth callback with a triple root at x = 0.9.
+(def- triple-osc ((x f64)) -> f64
+  (let ((d (f64- x 0.9))) (f64* (f64* (f64* d d) d) (f64+ 2.0 (m/sin (f64* 20.0 x))))))
+
+;; High-degree smooth callback with a quartic global minimum -1 at x = 0.
+(def- quartic-osc ((x f64)) -> f64
+  (let ((x2 (f64* x x))) (f64- (f64* (f64* x2 x2) (f64+ 2.0 (m/sin (f64* 20.0 x)))) 1.0)))
+
+;; Checks whether any reported root lies within tol of target.
+(def- has-root-near ((xs (list f64)) (target f64) (tol f64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((let ((d (f64- (car xs) target))) (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)) t)
+    (t (has-root-near (cdr xs) target tol))))
+
+;; Verifies shifted high-degree triple roots across [-0.92, 0.88] are never dropped by the FFT pre-screen.
+(def- check-triples ((i i64) (l c/ChebLimits)) -> bool
+  (if (fx>= i 15) t
+    (let* ((r0 (f64+ -0.92 (f64* 0.128 (f64 i))))
+           (f (lambda ((x f64)) -> f64
+                (let ((d (f64- x r0))) (f64* (f64* (f64* d d) d) (f64+ 2.0 (m/sin (f64* 20.0 x)))))))
+           (p (ok (c/cheb-from-fn f -1.0 1.0 7.105427357601002e-15 l)))
+           (xs (ok (o/cheb-roots p l))))
+      (and (or (has-root-near xs r0 1.0e-4) (error (cat "missed triple root at " (str r0))))
+           (check-triples (fx+ i 1) l)))))
+
+;; Ensures FFT root pre-screening preserves multiple roots, quartic extrema, and never silently drops roots.
+(def fft-multiple-roots () -> bool
+  (let* ((l (c/cheb-default-limits))
+         (p1 (ok (c/cheb-from-fn triple-osc -1.0 1.0 7.105427357601002e-15 l)))
+         (r1 (ok (o/cheb-roots p1 l)))
+         (p2 (ok (c/cheb-from-fn quartic-osc -1.0 1.0 7.105427357601002e-15 l)))
+         (m2 (ok (o/cheb-min p2 l)))
+         (c3 (f64-vec-set (f64-vec-set (f64-vec-make 1001 0.0) 0 0.99999999) 1000 1.0))
+         (p3 (ok (c/cheb-new c3 -1.0 1.0)))
+         (ok3 (match (o/cheb-roots p3 l)
+                ((r/Err _) t)
+                ((r/Ok xs) (fx= (len xs) 1000)))))
+    (and (or (has-root-near r1 0.9 1.0e-4) (error "missed triple root at 0.9"))
+         (check-triples 0 l)
+         (near "quartic-osc min x" (car m2) 0.0 1.0e-3)
+         (near "quartic-osc min y" (cdr m2) -1.0 1.0e-12)
+         (or ok3 (error "T_1000 + 0.99999999 silently dropped a root")))))
+
+;; One pure entry point exercises all cases during cross-target verification.
+(def main () -> str
+  (if (and (steep) (thin) (clustered) (touching) (quartics) (local) (resolution) (fft-multiple-roots))
+    "CHEB_REVIEW_OK" (error "cheb review regression")))

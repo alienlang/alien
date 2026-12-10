@@ -1,0 +1,414 @@
+;;; tests/crypto/crypto_safe_suite.aln -- Positive suite for crypto_safe (misuse-resistant crypto)
+;;;
+;;;   build/alien --strict-types --caps none --lib-dir lib [-O1|-O2] [--gc-size 65536] \
+;;;     --file tests/crypto/crypto_safe_suite.aln --run main
+;;;
+;;; main checks the RFC 8452 Appendix C.2 AES-256-GCM-SIV vectors (empty, AAD-only, 1..4-block, AAD + partial
+;;; blocks, the random-key vector) and the C.3 counter-wrap vectors, open round trips and tamper rejection, nonce-reuse
+;;; distinctness, the affine AeadStream wire format (pinned against a direct HKDF + AEAD recomputation) for both
+;;; algorithms and directions, reflection / replay / truncation / limit rejection with sticky closure, domain-separated
+;;; subkeys, and typed Ed25519 (RFC 8032), ML-DSA-65 and X25519MLKEM768 round trips. It returns
+;;; "ALL_TESTS_PASSED crypto_safe n=<checks>" or the failure list. oracle-siv-seal / oracle-siv-open are the hex RPC
+;;; entries of the OpenSSL differential tests/crypto/diff_gcm_siv_openssl.py. Compile-time rejection tests live in
+;;; tests/crypto/crypto_safe_static_test.aln.
+
+(import crypto_safe :as cs)
+(import crypto :as c)
+(import crypto_mlkem :as kem)
+(import crypto_hpke :as hp)
+(import result :as res)
+
+;; Tally of checks executed and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one boolean assertion.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Decode a hex fixture, aborting only on malformed test input.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "crypto_safe_suite: bad hex: " e)))))
+
+;; Unwrap an Ok fixture string, aborting on Err.
+(def- ok ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "crypto_safe_suite: unexpected Err: " e)))))
+
+;; True when r is Err.
+(def- err-p ((r (res/Result str str))) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err _) t)))
+
+;; True when r is Ok v.
+(def- ok-is ((r (res/Result str str)) (v str)) -> bool
+  (match r
+    ((res/Ok x) (equal x v))
+    ((res/Err _) nil)))
+
+;; GCM-SIV key from hex.
+(def- sk ((h str)) -> cs/GcmSiv256Key
+  (match (cs/gcm-siv256-key (hx h))
+    ((res/Ok k) k)
+    ((res/Err e) (error e))))
+
+;; AEAD stream key from raw bytes.
+(def- ak ((b str)) -> cs/Aead256Key
+  (match (cs/aead256-key b)
+    ((res/Ok k) k)
+    ((res/Err e) (error e))))
+
+;; n copies of byte v.
+(def- rep ((n i64) (v i64)) -> str
+  (strbuf-to-str (rep-loop (strbuf-new n) n v)))
+
+;; Byte loop behind rep.
+(def- rep-loop ((b !strbuf) (n i64) (v i64)) -> !strbuf
+  (if (fx<= n 0) b (rep-loop (strbuf-push-byte! b v) (fx- n 1) v)))
+
+;; s with byte i XORed with 1.
+(def- flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; ============================================================
+;; 1. RFC 8452 AES-256-GCM-SIV
+;; ============================================================
+
+;; RFC 8452 Appendix C.2 / C.3 vectors: (key nonce aad plaintext ct||tag), hex.
+(def- siv-vectors () -> (list (list str))
+  (let ((k1 "0100000000000000000000000000000000000000000000000000000000000000")
+        (n1 "030000000000000000000000")
+        (z32 "0000000000000000000000000000000000000000000000000000000000000000")
+        (b1 "01000000000000000000000000000000") (b2 "02000000000000000000000000000000")
+        (b3 "03000000000000000000000000000000") (b4 "04000000000000000000000000000000")
+        (b5 "05000000000000000000000000000000"))
+    (list
+      (list k1 n1 "" "" "07f5f4169bbf55a8400cd47ea6fd400f")
+      (list k1 n1 "" "0100000000000000" "c2ef328e5c71c83b843122130f7364b761e0b97427e3df28")
+      (list k1 n1 "" "010000000000000000000000" "9aab2aeb3faa0a34aea8e2b18ca50da9ae6559e48fd10f6e5c9ca17e")
+      (list k1 n1 "" b1 "85a01b63025ba19b7fd3ddfc033b3e76c9eac6fa700942702e90862383c6c366")
+      (list k1 n1 "" (cat b1 b2)
+            "4a6a9db4c8c6549201b9edb53006cba821ec9cf850948a7c86c68ac7539d027fe819e63abcd020b006a976397632eb5d")
+      (list k1 n1 "" (cat b1 b2 b3)
+            (cat "c00d121893a9fa603f48ccc1ca3c57ce7499245ea0046db16c53c7c66fe717e39cf6c748837b61f6ee3adcee17534ed5"
+                 "790bc96880a99ba804bd12c0e6a22cc4"))
+      (list k1 n1 "" (cat b1 b2 b3 b4)
+            (cat "c2d5160a1f8683834910acdafc41fbb1632d4a353e8b905ec9a5499ac34f96c7e1049eb080883891a4db8caaa1f99dd0"
+                 "04d80487540735234e3744512c6f90ce112864c269fc0d9d88c61fa47e39aa08"))
+      (list k1 n1 "01" "0200000000000000" "1de22967237a813291213f267e3b452f02d01ae33e4ec854")
+      (list k1 n1 "01" "020000000000000000000000" "163d6f9cc1b346cd453a2e4cc1a4a19ae800941ccdc57cc8413c277f")
+      (list k1 n1 "01" b2 "c91545823cc24f17dbb0e9e807d5ec17b292d28ff61189e8e49f3875ef91aff7")
+      (list k1 n1 "01" (cat b2 b3)
+            "07dad364bfc2b9da89116d7bef6daaaf6f255510aa654f920ac81b94e8bad365aea1bad12702e1965604374aab96dbbc")
+      (list k1 n1 "01" (cat b2 b3 b4)
+            (cat "c67a1f0f567a5198aa1fcc8e3f21314336f7f51ca8b1af61feac35a86416fa47fbca3b5f749cdf564527f2314f42fe25"
+                 "03332742b228c647173616cfd44c54eb"))
+      (list k1 n1 "01" (cat b2 b3 b4 b5)
+            (cat "67fd45e126bfb9a79930c43aad2d36967d3f0e4d217c1e551f59727870beefc98cb933a8fce9de887b1e40799988db1f"
+                 "c3f91880ed405b2dd298318858467c895bde0285037c5de81e5b570a049b62a0"))
+      (list k1 n1 "010000000000000000000000" "02000000" "22b3f4cd1835e517741dfddccfa07fa4661b74cf")
+      (list k1 n1 (cat b1 "0200") (cat b3 "04000000")
+            "43dd0163cdb48f9fe3212bf61b201976067f342bb879ad976d8242acc188ab59cabfe307")
+      (list k1 n1 (cat b1 "02000000") (cat b3 "0400")
+            "462401724b5ce6588d5a54aae5375513a075cfcdf5042112aa29685c912fc2056543")
+      (list "e66021d5eb8e4f4066d4adb9c33560e4f46e44bb3da0015c94f7088736864200" "e0eaf5284d884a0e77d31646" "" ""
+            "169fbb2fbf389a995f6390af22228a62")
+      (list z32 "000000000000000000000000" "" "000000000000000000000000000000004db923dc793ee6497c76dcc03a98e108"
+            "f3f80f2cf0cb2dd9c5984fcda908456cc537703b5ba70324a6793a7bf218d3eaffffffff000000000000000000000000")
+      (list z32 "000000000000000000000000" "" "eb3640277c7ffd1303c7a542d02d3e4c0000000000000000"
+            "18ce4f0b8cb4d0cac65fea8f79257b20888e53e72299e56dffffffff000000000000000000000000"))))
+
+;; One vector: seal matches, open round-trips, and flipping a ciphertext, tag, AAD or nonce byte is rejected.
+(def- siv-check ((v (list str)) (i i64) (tl Tally)) -> Tally
+  (let* ((k (sk (nth 0 v)))
+         (n (hx (nth 1 v)))
+         (a (hx (nth 2 v)))
+         (p (hx (nth 3 v)))
+         (want (hx (nth 4 v)))
+         (lab (cat "siv vector " (str i))))
+    (->> (record (ok-is (cs/aes256-gcm-siv-seal k n a p) want) (cat lab ": seal") tl)
+      (record (ok-is (cs/aes256-gcm-siv-open k n a want) p) (cat lab ": open"))
+      (record (err-p (cs/aes256-gcm-siv-open k n a (flip want 0)))
+        (cat lab ": tamper byte 0"))
+      (record
+        (err-p (cs/aes256-gcm-siv-open k n a (flip want (fx- (len want) 1))))
+        (cat lab ": tamper tag"))
+      (record (err-p (cs/aes256-gcm-siv-open k n (cat a "x") want))
+        (cat lab ": tamper aad"))
+      (record (err-p (cs/aes256-gcm-siv-open k (flip n 11) a want))
+        (cat lab ": tamper nonce")))))
+
+;; All vectors.
+(def- siv-loop ((vs (list (list str))) (i i64) (tl Tally)) -> Tally
+  (if (null vs) tl (siv-loop (cdr vs) (fx+ i 1) (siv-check (car vs) i tl))))
+
+;; Nonce misuse: one nonce, two messages gives distinct synthetic IVs; malformed inputs are rejected.
+(def- siv-misuse ((tl Tally)) -> Tally
+  (let* ((k (sk "0100000000000000000000000000000000000000000000000000000000000000"))
+         (n (rep 12 7))
+         (c1 (ok (cs/aes256-gcm-siv-seal k n "" "attack at dawn")))
+         (c2 (ok (cs/aes256-gcm-siv-seal k n "" "attack at dusk")))
+         (c3 (ok (cs/aes256-gcm-siv-seal k n "" "attack at dawn")))
+         (big (rep 1000 165)))
+    (->> tl
+      (record (not (equal (sub c1 14 30) (sub c2 14 30)))
+        "siv reuse: distinct synthetic IVs")
+      (record (not (equal (sub c1 0 14) (sub c2 0 14)))
+        "siv reuse: distinct keystreams")
+      (record (equal c1 c3) "siv reuse: deterministic equality only")
+      (record
+        (ok-is (cs/aes256-gcm-siv-open k n "hdr" (ok (cs/aes256-gcm-siv-seal k n "hdr" big))) big)
+        "siv 1000-byte round trip")
+      (record (err-p (cs/aes256-gcm-siv-seal k (rep 11 0) "" "x"))
+        "siv rejects 11-byte nonce")
+      (record (err-p (cs/aes256-gcm-siv-open k n "" (rep 15 0)))
+        "siv rejects short ciphertext")
+      (record
+        (err-p (match (cs/gcm-siv256-key (rep 16 1)) ((res/Ok _) (res/Ok "")) ((res/Err e) (res/Err e))))
+        "GcmSiv256Key rejects 16 bytes"))))
+
+;; ============================================================
+;; 2. Affine AEAD streams
+;; ============================================================
+
+;; Documented direction key || IV derivation of a stream.
+(def- stream-material ((key str) (alg sym) (dir str) (ctx str)) -> str
+  (let ((z (bytes-byte 0)))
+    (ok (c/hkdf-sha256 "alien.crypto_safe.v1" key (cat "aead-stream" z (str alg) z dir z ctx) 44))))
+
+;; Expected first ciphertext of a stream: HKDF(label, key, "aead-stream" 0 alg 0 dir 0 ctx) = key || iv, nonce =
+;; iv XOR (0^3 || final || BE64(0)), then the raw AEAD.
+(def- stream-kat ((key str) (alg sym) (dir str) (ctx str) (pt str)) -> str
+  (let ((m (stream-material key alg dir ctx)))
+    (if (eq alg 'aes-256-gcm)
+      (ok (hp/aes256-gcm-seal (sub m 0 32) (sub m 32 44) "a" pt))
+      (ok (c/chacha20-poly1305-seal (sub m 0 32) (sub m 32 44) "a" pt)))))
+
+;; Two messages client->server and one server->client for alg, with KAT pinning, reflection and replay checks.
+(def- stream-roundtrip ((alg sym) (tl Tally)) -> Tally
+  (let* ((raw (rep 32 66)) (key (ak raw)) (ctx "transcript-hash")
+         ((tx cs/AeadStream) (cs/aead-stream-new key alg 'client ctx))
+         ((tx cs/AeadStream) (cs/aead-stream-seal! tx "a" "hello"))
+         (m1 (ok (cs/aead-stream-out tx)))
+         ((tx cs/AeadStream) (cs/aead-stream-seal! tx "a" "hello"))
+         (m2 (ok (cs/aead-stream-out tx)))
+         ((rx cs/AeadOpenStream) (cs/aead-open-stream-new key alg 'server ctx))
+         ((rx cs/AeadOpenStream) (cs/aead-stream-open! rx "a" m1))
+         (p1 (cs/aead-open-stream-out rx))
+         ((rx cs/AeadOpenStream) (cs/aead-stream-open! rx "a" m2))
+         (p2 (cs/aead-open-stream-out rx))
+         (lab (cat "stream " (str alg)))
+         (tl (record (and (ok-is p1 "hello") (ok-is p2 "hello")) (cat lab ": c2s round trip") tl))
+         (tl (record (not (equal m1 m2)) (cat lab ": equal plaintexts give distinct ciphertexts") tl))
+         (tl (record (fx= (cs/aead-stream-count tx) 2) (cat lab ": sender counter") tl))
+         (tl (record (fx= (cs/aead-open-stream-count rx) 2) (cat lab ": receiver counter") tl))
+         (tl (record (equal m1 (stream-kat raw alg "c2s" ctx "hello"))
+               (cat lab ": wire format KAT") tl))
+         ;; Reflection: the client's own receive stream (s2c) must reject a c2s message.
+         ((self cs/AeadOpenStream) (cs/aead-open-stream-new key alg 'client ctx))
+         ((self cs/AeadOpenStream) (cs/aead-stream-open! self "a" m1))
+         (tl (record (err-p (cs/aead-open-stream-out self)) (cat lab ": reflection rejected") tl))
+         ;; Server -> client direction.
+         ((stx cs/AeadStream) (cs/aead-stream-seal! (cs/aead-stream-new key alg 'server ctx) "" "pong"))
+         ((crx cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new key alg 'client ctx) ""
+                                    (ok (cs/aead-stream-out stx)))))
+    (record (ok-is (cs/aead-open-stream-out crx) "pong") (cat lab ": s2c round trip") tl)))
+
+;; Replay, reordering, tamper and wrong-context opens fail and close the receiver for good.
+(def- stream-reject ((alg sym) (tl Tally)) -> Tally
+  (let* ((key (ak (rep 32 9))) (lab (cat "stream " (str alg)))
+         ((tx cs/AeadStream) (cs/aead-stream-seal! (cs/aead-stream-new key alg 'client "") "" "m0"))
+         (m0 (ok (cs/aead-stream-out tx)))
+         ((tx cs/AeadStream) (cs/aead-stream-seal! tx "" "m1"))
+         (m1 (ok (cs/aead-stream-out tx)))
+         ((r1 cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new key alg 'server "") "" m1))
+         (tl (record (err-p (cs/aead-open-stream-out r1)) (cat lab ": reordered message rejected") tl))
+         ((r1 cs/AeadOpenStream) (cs/aead-stream-open! r1 "" m0))
+         (tl (record (err-p (cs/aead-open-stream-out r1)) (cat lab ": closed after failure") tl))
+         ((r2 cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new key alg 'server "") "" m0))
+         ((r2 cs/AeadOpenStream) (cs/aead-stream-open! r2 "" m0))
+         (tl (record (err-p (cs/aead-open-stream-out r2)) (cat lab ": replay rejected") tl))
+         ((r3 cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new key alg 'server "") "" (flip m0 0)))
+         (tl (record (err-p (cs/aead-open-stream-out r3)) (cat lab ": tamper rejected") tl))
+         ((r4 cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new key alg 'server "other") "" m0)))
+    (record (err-p (cs/aead-open-stream-out r4)) (cat lab ": wrong context rejected") tl)))
+
+;; Final-message flag (truncation / extension detection) and the hard message limit.
+(def- stream-final-limit ((alg sym) (tl Tally)) -> Tally
+  (let* ((key (ak (rep 32 3))) (lab (cat "stream " (str alg)))
+         ((tx cs/AeadStream) (cs/aead-stream-seal-final! (cs/aead-stream-new key alg 'client "") "" "last"))
+         (mf (ok (cs/aead-stream-out tx)))
+         ((tx cs/AeadStream) (cs/aead-stream-seal! tx "" "after"))
+         (tl (record (err-p (cs/aead-stream-out tx)) (cat lab ": no seal after final") tl))
+         ((r1 cs/AeadOpenStream) (cs/aead-stream-open! (cs/aead-open-stream-new key alg 'server "") "" mf))
+         (tl (record (err-p (cs/aead-open-stream-out r1)) (cat lab ": final not accepted as non-final") tl))
+         ((r2 cs/AeadOpenStream) (cs/aead-stream-open-final! (cs/aead-open-stream-new key alg 'server "") "" mf))
+         (tl (record (ok-is (cs/aead-open-stream-out r2) "last") (cat lab ": open-final") tl))
+         ((lim cs/AeadStream) (cs/aead-stream-limit! (cs/aead-stream-new key alg 'client "") 2))
+         ((lim cs/AeadStream) (cs/aead-stream-limit! lim 1000))
+         ((lim cs/AeadStream) (cs/aead-stream-seal! lim "" "1"))
+         (ok1 (not (err-p (cs/aead-stream-out lim))))
+         ((lim cs/AeadStream) (cs/aead-stream-seal! lim "" "2"))
+         (ok2 (not (err-p (cs/aead-stream-out lim))))
+         ((lim cs/AeadStream) (cs/aead-stream-seal! lim "" "3"))
+         (e3 (err-p (cs/aead-stream-out lim)))
+         ((lim cs/AeadStream) (cs/aead-stream-limit! lim 1000))
+         ((lim cs/AeadStream) (cs/aead-stream-seal! lim "" "4"))
+         (tl (record (and ok1 ok2 e3) (cat lab ": limit refuses message 3 (limit cannot be raised)") tl))
+         (tl (record (and (err-p (cs/aead-stream-out lim)) (fx= (cs/aead-stream-count lim) 2))
+               (cat lab ": refusal is sticky and burns no nonce") tl))
+         ((bad cs/AeadStream) (cs/aead-stream-seal! (cs/aead-stream-new key 'des 'client "") "" "x")))
+    (record (err-p (cs/aead-stream-out bad)) (cat lab ": unsupported algorithm fails closed") tl)))
+
+;; Printing a key or a stream handle never shows secret bytes.
+(def- no-print-leak ((tl Tally)) -> Tally
+  (let* ((needle (rep 8 66))
+         ((s cs/AeadStream) (cs/aead-stream-new (ak (rep 32 66)) 'chacha20-poly1305 'client ""))
+         (tl (record (fx< (string-find (str (ak (rep 32 66))) needle 0) 0) "str of Aead256Key hides the key" tl)))
+    (record (fx< (string-find (str s) (sub (stream-material (rep 32 66) 'chacha20-poly1305 "c2s" "") 0 32) 0) 0)
+      "str of AeadStream hides the direction key" tl)))
+
+;; Default message limits.
+(def- stream-limits ((tl Tally)) -> Tally
+  (record (and (fx= (cs/aead-stream-max-messages 'aes-256-gcm) 16777216)
+               (fx= (cs/aead-stream-max-messages 'chacha20-poly1305) 281474976710656)
+               (fx= (cs/aead-stream-max-messages 'rc4) 0))
+    "stream default limits" tl))
+
+;; ============================================================
+;; 3. Typed keys, KDF, signatures and hybrid KEM
+;; ============================================================
+
+;; Unwrap an Aead256Key subkey.
+(def- asub ((k cs/Aead256Key) (d str)) -> cs/Aead256Key
+  (match (cs/derive-subkey k d)
+    ((res/Ok x) x)
+    ((res/Err e) (error e))))
+
+;; Domain-separated subkey derivation, pinned against HKDF-SHA256 with the documented info string.
+(def- kdf-checks ((tl Tally)) -> Tally
+  (let* ((raw (rep 32 17))
+         (root (ak raw))
+         (z (bytes-byte 0))
+         (want (ok (c/hkdf-sha256 "alien.crypto_safe.v1" raw (cat "aead256" z "files") 32)))
+         (want-siv (ok (c/hkdf-sha256 "alien.crypto_safe.v1" raw (cat "gcm-siv256" z "files") 32)))
+         ((siv-sub cs/GcmSiv256Key) (match (cs/derive-subkey (sk (c/hex-encode raw)) "files") ((res/Ok x) x) ((res/Err e) (error e)))))
+    (->> (record (cs/key-ct-eq (asub root "files") (ak want)) "derive-subkey KAT" tl)
+      (record (cs/key-ct-eq siv-sub (sk (c/hex-encode want-siv)))
+        "derive-subkey GCM-SIV KAT")
+      (record (not (equal want want-siv)) "key types are domain-separated")
+      (record (not (cs/key-ct-eq (asub root "files") (asub root "logs")))
+        "domains are separated")
+      (record (cs/key-ct-eq (asub root "files") (asub root "files"))
+        "derivation is deterministic")
+      (record
+        (match (cs/derive-subkey root "") ((res/Ok _) nil) ((res/Err _) t))
+        "empty domain rejected")
+      (record
+        (match (cs/aead256-key (rep 31 0)) ((res/Ok _) nil) ((res/Err _) t))
+        "Aead256Key length")
+      (record
+        (match (cs/aead256-key-from-secret (rep 16 1) "" "x") ((res/Ok _) nil) ((res/Err _) t))
+        "aead256-key-from-secret rejects short ikm"))))
+
+;; RFC 8032 7.1 test 1 through the typed Ed25519 API, plus strict key validation.
+(def- ed-checks ((tl Tally)) -> Tally
+  (let* (((skey cs/Ed25519SignKey) (match (cs/ed25519-sign-key (hx "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+                 ((res/Ok k) k) ((res/Err e) (error e))))
+         (vk (cs/ed25519-verify-key-of skey))
+         (sig (cs/sign-ed25519 skey ""))
+         (want (cat "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46b"
+                    "d25bf5f0595bbe24655141438e7a100b")))
+    (->>
+      (record (equal (c/hex-encode (cs/ed25519-verify-key-bytes vk))
+                     "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a") "ed25519 public key" tl)
+      (record (equal (c/hex-encode sig) want) "ed25519 RFC 8032 signature")
+      (record (cs/verify-ed25519 vk "" sig) "ed25519 verify")
+      (record (not (cs/verify-ed25519 vk "x" sig))
+        "ed25519 rejects other message")
+      (record
+        (match (cs/ed25519-verify-key (cs/ed25519-verify-key-bytes vk))
+          ((res/Ok k2) (cs/key-ct-eq k2 vk)) ((res/Err _) nil))
+        "ed25519 verify key from bytes")
+      (record
+        (match (cs/ed25519-verify-key (cat (bytes-byte 1) (rep 31 0))) ((res/Ok _) nil) ((res/Err _) t))
+        "ed25519 rejects small-order key"))))
+
+;; Typed ML-DSA-65 hedged sign / verify, context binding and public-key round trip.
+(def- dsa-checks ((tl Tally)) -> Tally
+  (let* (((skey cs/MlDsa65SignKey) (match (cs/mldsa65-sign-key (rep 32 5)) ((res/Ok k) k) ((res/Err e) (error e))))
+         (vk (cs/mldsa65-verify-key-of skey))
+         (sig (ok (cs/sign-mldsa65 skey "msg" "ctx" (rep 32 1)))))
+    (->> (record (fx= (len (cs/mldsa65-verify-key-bytes vk)) 1952) "mldsa65 public key size" tl)
+      (record (fx= (len sig) 3309) "mldsa65 signature size")
+      (record (cs/verify-mldsa65 vk "msg" "ctx" sig) "mldsa65 verify")
+      (record (not (cs/verify-mldsa65 vk "msg" "other" sig))
+        "mldsa65 context binding")
+      (record (not (cs/verify-mldsa65 vk "msh" "ctx" sig))
+        "mldsa65 rejects other message")
+      (record (err-p (cs/sign-mldsa65 skey "msg" "ctx" (rep 31 1)))
+        "mldsa65 rejects short rnd")
+      (record
+        (match (cs/mldsa65-verify-key (cs/mldsa65-verify-key-bytes vk))
+          ((res/Ok k2) (cs/key-ct-eq k2 vk)) ((res/Err _) nil))
+        "mldsa65 verify key from bytes"))))
+
+;; Typed X25519MLKEM768 encapsulation / decapsulation and public-share validation.
+(def- kem-checks ((tl Tally)) -> Tally
+  (let* (((skey cs/HybridKemSecretKey) (match (cs/hybrid-kem-secret-key (cat (rep 64 7) (rep 32 9))) ((res/Ok k) k) ((res/Err e) (error e))))
+         (pk (cs/hybrid-kem-public-key-of skey))
+         (enc (match (cs/hybrid-kem-encaps pk (rep 64 11)) ((res/Ok e) e) ((res/Err e) (error e))))
+         (ct (kem/kemenc-ct enc)))
+    (->> (record (fx= (len (cs/hybrid-kem-public-key-bytes pk)) 1216) "hybrid public share size" tl)
+      (record (ok-is (cs/hybrid-kem-decaps skey ct) (kem/kemenc-ss enc))
+        "hybrid decaps matches encaps")
+      (record
+        (not (ok-is (cs/hybrid-kem-decaps skey (flip ct 5)) (kem/kemenc-ss enc)))
+        "hybrid tampered ciphertext gives another secret")
+      (record
+        (match (cs/hybrid-kem-public-key (cs/hybrid-kem-public-key-bytes pk))
+          ((res/Ok k2) (cs/key-ct-eq k2 pk)) ((res/Err _) nil))
+        "hybrid public share from bytes")
+      (record
+        (match (cs/hybrid-kem-public-key (cat (rep 1184 255) (rep 32 9))) ((res/Ok _) nil) ((res/Err _) t))
+        "hybrid rejects out-of-range ML-KEM key")
+      (record
+        (match (cs/hybrid-kem-secret-key (rep 95 0)) ((res/Ok _) nil) ((res/Err _) t))
+        "hybrid secret key length")
+      (record
+        (match (cs/aead256-key-from-secret (kem/kemenc-ss enc) "" "session")
+          ((res/Ok k) (cs/key-ct-eq k (ak (ok (c/hkdf-sha256 "" (kem/kemenc-ss enc)
+                                                 (cat "alien.crypto_safe.v1 aead256-from-secret" (bytes-byte 0) "session")
+                                                 32)))))
+          ((res/Err _) nil))
+        "KEM secret to typed AEAD key"))))
+
+;; ============================================================
+;; 4. Entry points
+;; ============================================================
+
+;; Run every check and report.
+(def main () -> str
+  (let* ((tl (siv-misuse (siv-loop (siv-vectors) 0 (make-tally 0 nil))))
+         (tl (stream-roundtrip 'chacha20-poly1305 (stream-roundtrip 'aes-256-gcm tl)))
+         (tl (stream-reject 'chacha20-poly1305 (stream-reject 'aes-256-gcm tl)))
+         (tl (stream-final-limit 'chacha20-poly1305 (stream-final-limit 'aes-256-gcm tl)))
+         (tl (kem-checks (dsa-checks (ed-checks (kdf-checks (no-print-leak (stream-limits tl))))))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED crypto_safe n=" (str (tally-n tl)))
+      (cat "FAIL: " (str (reverse (tally-fails tl)))))))
+
+;; Hex RPC for the OpenSSL differential: ct || tag of hex key, nonce, aad and plaintext.
+(def oracle-siv-seal ((key str) (nonce str) (aad str) (pt str)) -> str
+  (match (cs/aes256-gcm-siv-seal (sk key) (hx nonce) (hx aad) (hx pt))
+    ((res/Ok v) (c/hex-encode v))
+    ((res/Err e) (cat "ERR " e))))
+
+;; Hex RPC for the OpenSSL differential: plaintext hex, or "ERR ..." on rejection.
+(def oracle-siv-open ((key str) (nonce str) (aad str) (ct str)) -> str
+  (match (cs/aes256-gcm-siv-open (sk key) (hx nonce) (hx aad) (hx ct))
+    ((res/Ok v) (c/hex-encode v))
+    ((res/Err e) (cat "ERR " e))))

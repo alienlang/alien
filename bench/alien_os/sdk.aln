@@ -1,0 +1,175 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/sdk.aln -- Pinned before/after harness for the AlienOS SDK reference workload
+;;; Stages a baseline tree (`--base-rev REV` via `git show`, default HEAD, or `--base-lib DIR`) and the candidate
+;;; lib tree, builds bench/alien_os/reference.aln (native -O2) and reference_wasm.aln (wasm32-web -O2) for both,
+;;; runs interleaved pinned rounds that alternate arm order (round 0 is a discarded warmup), requires the exact
+;;; `N` digest from every sample, and prints per-target medians and speedups. It never writes results.json.
+;;;   ./build/alien-run --lib-dir lib bench/alien_os/sdk.aln --base-rev origin/main --rounds 11 --cpu 24
+
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+(export xa-cli-main)
+
+;; Run a bounded external command and return trimmed stdout, aborting on failure.
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((res (sh/exec-timeout secs nil argv nil)))
+    (if (fx= (at res 0) 0) (s/trim (at res 1))
+      (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
+
+;; Kernel modules that differ between arms; the shared support modules always come from the candidate tree.
+(def- os-modules () -> (list str)
+  '("os_sys.aln" "os_ref.aln" "os_ref_index.aln" "os_ref_ipc.aln" "os_ref_life.aln"))
+
+;; Unchanged transitive dependencies of the workload.
+(def- support-modules () -> (list str)
+  '("str.aln" "json.aln" "json_scan.aln" "os_vfs.aln"))
+
+;; Copy `names` from `src-dir` into `dst-dir` with plain reads and writes (never symlinks).
+(def- copy-names ((src-dir str) (dst-dir str) (names (list str))) -> nil (!fs-ro !fs)
+  (if (null names) nil
+    (progn (write-file (cat dst-dir "/" (car names)) (read-file (cat src-dir "/" (car names))))
+           (copy-names src-dir dst-dir (cdr names)))))
+
+;; Locate the historical kernel directory without assuming a historical repository layout.
+(def- unique-ref-dir ((paths (list str)) (found (? str))) -> str
+  (cond ((null paths) (if (not (null found)) found (error "baseline has no os_ref.aln")))
+        ((not (equal (sh/basename (car paths)) "os_ref.aln")) (unique-ref-dir (cdr paths) found))
+        ((not (null found)) (error "ambiguous baseline: multiple os_ref.aln files"))
+        (t (unique-ref-dir (cdr paths) (sh/dirname (car paths))))))
+
+;; Prefer modules at the flat library root; otherwise require one unambiguous historical tree.
+(def- baseline-dir ((rev str) (lib str)) -> str (!fs-ro !exec)
+  (cond
+    ((equal lib "")
+     (let ((paths (s/split-lines (run 30 (list "git" "ls-tree" "-r" "--name-only" rev "--" "lib")))))
+       (if (member "lib/os_ref.aln" paths) "lib" (unique-ref-dir paths nil))))
+    ((sh/file-p (cat lib "/os_ref.aln")) lib)
+    (t
+     (unique-ref-dir (s/split-lines (run 30 (list "find" lib "-maxdepth" "2" "-type" "f" "-name" "os_ref.aln"))) nil))))
+
+;; Load one baseline module from git or a local directory.
+(def- load-base-src ((rev str) (src-lib str) (from-git bool) (name str)) -> str (!fs-ro !exec)
+  (let ((path (sh/path-join src-lib name)))
+    (if from-git (cat (run 30 (list "git" "show" (cat rev ":" path))) "\n") (read-file path))))
+
+;; Derive any historical qualifier from the module declaration, not from its directory name.
+(def- base-module-prefix ((src str)) -> str
+  (let* ((decl (car (parse-lisp src))) (name (if (eq (car decl) 'module) (str (cadr decl)) "")))
+    (cond ((equal name "os_ref") "")
+          ((s/ends-with name ".os_ref") (sub name 0 (fx- (len name) 6)))
+          (t (error "baseline os_ref.aln has an unexpected module declaration")))))
+
+;; Stage each baseline kernel module into flat `dst-dir`, stripping any historical module prefix.
+(def- stage-base-modules ((rev str) (src-lib str) (from-git bool) (dst-dir str) (prefix str)
+                          (names (list str))) -> nil (!fs-ro !fs !exec)
+  (if (null names) nil
+    (let* ((name (car names))
+           (raw (load-base-src rev src-lib from-git name))
+           (norm (if (equal prefix "") raw
+                   (s/replace-all (s/replace-all raw (cat "(module " prefix) "(module ")
+                                  (cat "(import " prefix) "(import "))))
+      (write-file (cat dst-dir "/" name) norm)
+      (stage-base-modules rev src-lib from-git dst-dir prefix (cdr names)))))
+
+;; Stage and build one arm: `#(native-elf wasm-module)`, the wasm module only when `node` is available.
+(def- build-arm ((dir str) (base bool) (opts (map str any)) (node (? str))) -> (vec any) (!fs-ro !fs !exec !io)
+  (let* ((lib (cat dir "/lib")) (cand-lib (get opts "cand_lib")) (base-lib (get opts "base_lib")))
+    (if (not (sh/mkdir-p lib)) (error (cat "failed to create " lib)))
+    (copy-names cand-lib lib (support-modules))
+    (if (not base)
+      (copy-names cand-lib lib (os-modules))
+      (let* ((rev (get opts "base_rev")) (from-git (equal base-lib ""))
+             (src-lib (baseline-dir rev base-lib))
+             (prefix (base-module-prefix (load-base-src rev src-lib from-git "os_ref.aln"))))
+        (stage-base-modules rev src-lib from-git lib prefix (os-modules))))
+    (copy-names "bench/alien_os" dir '("ref_workload.aln" "reference.aln" "reference_wasm.aln"))
+    (let* ((elf (cat dir "/sdk")) (wasm (cat dir "/sdk.wasm"))
+           (l1 (run 300 (list "./build/alien" "-O2" "--lib-dir" lib "--file" (cat dir "/reference.aln") "--out-elf" elf)))
+           (l2 (if node (run 300 (list "./build/alien" "-O2" "--target" "wasm32-web" "--lib-dir" lib
+                                       "--file" (cat dir "/reference_wasm.aln") "--out-obj" wasm)) "")))
+      (print (cat "[build] " (if base "base" "cand") ": " l1 (if (equal l2 "") "" (cat "; " l2))))
+      (vec elf (if node wasm nil)))))
+
+;; Resolve the real Node executable (`NODE_REAL` or /usr/bin/node) through `process.execPath`, or nil.
+(def- node-bin () -> (? str) (!fs-ro !exec !io)
+  (let* ((want (sh/getenv-or "NODE_REAL" "/usr/bin/node")) (path (if (sh/exec-p want) want nil)))
+    (if (null path) (progn (print (cat "[SKIP] SDK Wasm32 rows: " want " not found")) nil)
+      (let ((actual (run 10 (list path "-p" "process.execPath"))))
+        (if (and (s/starts-with actual "/") (sh/exec-p actual)) actual (error "invalid Node process.execPath"))))))
+
+;; One pinned sample of `argv`: elapsed ns, after checking the printed digest equals `n`.
+(def- sample ((cpu str) (argv (list str)) (n i64)) -> i64 (!fs-ro !exec)
+  (let ((parts (s/split-ws (run 120 (append (list "taskset" "-c" cpu) argv)))))
+    (if (not (and (fx= (length parts) 2) (equal (cadr parts) (str n))))
+      (error (cat "bad SDK sample (want digest " (str n) "): " (str parts) " from " (str argv)))
+      (int (car parts)))))
+
+;; Interleave `rounds + 1` base/cand samples, alternating which arm runs first; round 0 is discarded.
+(def- rounds-loop ((cpu str) (a (list str)) (bv (list str)) (n i64) (r i64) (end i64) (xs (list i64)) (ys (list i64))) -> (vec any) (!fs-ro !exec)
+  (if (fx>= r end) (vec (reverse xs) (reverse ys))
+    (let* ((flip (fx= (fxmod r 2) 1))
+           (s1 (sample cpu (if flip bv a) n)) (s2 (sample cpu (if flip a bv) n))
+           (sa (if flip s2 s1)) (sb (if flip s1 s2)))
+      (if (fx= r 0) (rounds-loop cpu a bv n 1 end xs ys)
+        (rounds-loop cpu a bv n (fx+ r 1) end (cons sa xs) (cons sb ys))))))
+
+;; Format nanoseconds as milliseconds with three decimals.
+(def- ms ((ns i64)) -> str
+  (let ((us (/ ns 1000)))
+    (cat (str (/ us 1000)) "." (s/pad-left (str (fxmod us 1000)) 3 "0") " ms")))
+
+;; Format `num / den` with two decimals using integer arithmetic.
+(def- ratio ((num i64) (den i64)) -> str
+  (if (fx<= den 0) "inf"
+    (let ((x (/ (* num 100) den))) (cat (str (/ x 100)) "." (s/pad-left (str (fxmod x 100)) 2 "0") "x"))))
+
+;; Measure one target and print its medians, speedup and raw samples.
+(def- measure ((label str) (cpu str) (a (list str)) (bv (list str)) (n i64) (rounds i64)) -> nil (!fs-ro !exec !io)
+  (let* ((res (rounds-loop cpu a bv n 0 (fx+ rounds 1) nil nil))
+         (bm (b/median-i64 (at res 0))) (cm (b/median-i64 (at res 1))))
+    (print (cat "[sdk] " label ": base median " (ms bm) ", cand median " (ms cm) ", speedup " (ratio bm cm)
+                " (" (str rounds) " rounds, CPU " cpu ", digest " (str n) " on every sample)"))
+    (print (cat "  base ns:" (join-ns (at res 0) "")))
+    (print (cat "  cand ns:" (join-ns (at res 1) "")))))
+
+;; Space-prefixed decimal rendering of raw samples.
+(def- join-ns ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (join-ns (cdr xs) (cat acc " " (str (car xs))))))
+
+;; Build both arms in `work` and run the native and (when Node exists) Wasm32 comparisons.
+(def- run-bench ((work str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io)
+  (if (null (sh/which "taskset")) (progn (print "[SKIP] SDK benchmark: taskset not found") 0)
+    (let* ((node (node-bin)) (n (get opts "n")) (rounds (get opts "rounds")) (cpu (get opts "cpu"))
+           (base (build-arm (cat work "/base") t opts node)) (cand (build-arm (cat work "/cand") nil opts node)))
+      (measure "native -O2" cpu (list (at base 0) (str n)) (list (at cand 0) (str n)) n rounds)
+      (if node (measure "wasm32-web (V8)" cpu (list node "bench/alien_os/reference_wasm.mjs" (at base 1) (str n))
+                        (list node "bench/alien_os/reference_wasm.mjs" (at cand 1) (str n)) n rounds))
+      0)))
+
+;; Parse `--flag value` options into the defaults map.
+(def- parse-args ((xs (list str)) (opts (map str any))) -> (map str any)
+  (cond ((null xs) opts)
+        ((null (cdr xs)) (error (cat "missing value for " (car xs))))
+        (t (let ((k (car xs)) (v (cadr xs)))
+             (cond ((equal k "--base-rev") (parse-args (cddr xs) (put opts "base_rev" v)))
+                   ((equal k "--base-lib") (parse-args (cddr xs) (put opts "base_lib" v)))
+                   ((equal k "--cand-lib") (parse-args (cddr xs) (put opts "cand_lib" v)))
+                   ((equal k "--cpu") (parse-args (cddr xs) (put opts "cpu" v)))
+                   ((equal k "--work") (parse-args (cddr xs) (put opts "work" v)))
+                   ((member k '("--rounds" "--n"))
+                    (let ((x (s/parse-pos-int v)))
+                      (if (or (null x) (> x 10000)) (error (cat k " must be 1..10000"))
+                        (parse-args (cddr xs) (put opts (if (equal k "--n") "n" "rounds") x)))))
+                   (t (error (cat "unknown argument: " k))))))))
+
+;; CLI entrypoint (run from the repository root).
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((opts (parse-args (cdr (sys-argv)) (map "base_rev" "HEAD" "base_lib" "" "cand_lib" "lib" "cpu" "24"
+                                                  "work" "" "rounds" 11 "n" 100)))
+         (work (get opts "work")))
+    (cond
+      ((equal work "")
+       (sh/with-temp-dir "alien-os-sdk-bench" (lambda (d) (run-bench d opts))))
+      ((sh/mkdir-p work) (run-bench work opts))
+      (t (error (cat "failed to create " work))))))

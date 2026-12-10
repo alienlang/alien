@@ -1,0 +1,300 @@
+;;; tests/ml/m12_recsys_bug_c2_test.aln -- RecSys/ML bug-hunt cycle 2 deterministic regressions
+;;;
+;;; Each check reproduces a bug found by the cycle-2 hunt and fails on the pre-fix code.
+;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
+
+(import sh :as sh)
+(import str :as strx)
+(import ml.ann :as ann)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.lora :as lora)
+(import ml.infer_model :as mdl)
+(import ml.quant :as q)
+(import ml.plan_opt_rt :as popt)
+(import ml.dist :as dist)
+(import ml.dist_4gpu :as d4)
+
+;; Fails with both sides when a regression value differs from the fixed behavior.
+(def- same ((where str) (expected any) (actual any)) -> bool
+  (if (equal expected actual) t
+    (error (cat where ": expected " (str expected) ", got " (str actual)))))
+
+;; Unwraps an RPC result, turning a daemon failure into a test failure.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+;; Builds an i64-vec from a list literal.
+(def- iv ((xs (list i64))) -> i64-vec
+  (i64-vec-from-list xs))
+
+;; Parses a decimal INFO field.
+(def- s-int ((x str)) -> i64
+  (let ((v (strx/parse-int-strict x))) (if (null v) (error (cat "bad INFO integer: " x)) v)))
+
+;; Returns the daemon's live handle count.
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+
+;; Lists the f32 elements of a downloaded vector.
+(def- f32-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32-list v (fx- i 1) (cons (at v i) acc))))
+
+;; Reads a whole daemon buffer as f32 values, failing on a non-f32 buffer.
+(def- handle-f32s ((sess rt/RtSession) (h i64)) -> (list f64) (!io !fs-ro !net !try)
+  (let ((v (ok (rt/rt-download-f32 sess h))))
+    (f32-list v (fx- (f32-vec-len v) 1) nil)))
+
+;; Wraps a fresh f32 arange daemon buffer of n elements with shape.
+(def- f32-arange ((sess rt/RtSession) (n i64) (shape (list i64))) -> ten/Tensor (!io !net !try)
+  (ten/tensor-from-rt-handle (ok (rt/rt-arange sess 'f32 n)) 'f32 shape))
+
+;; ann-recall-at-k formed its nq * k denominator with fx*, so an extreme k wrapped the 61-bit
+;; fixnum (4 * 2^59 = 2^61 wraps to 0) and the metric became Inf instead of a tiny ratio.
+(def- test-ann-recall-extreme-k () -> bool
+  (let* ((v4 (iv (list 1 2 3 4)))
+         (k 576460752303423488)
+         (r (ann/ann-recall-at-k v4 1 v4 1 4 k)))
+    (same "recall with an extreme k stays finite" t (f64< r 1.0e-15))
+    (same "recall with an extreme k keeps the nq*k ratio" (f64/ 4.0 (f64* 4.0 (f64 k))) r)))
+
+;; A 0-layer Llama config: only embed_tokens [3, 2], model.norm [2] and lm_head [3, 2], which only an untied
+;; (tied nil) model requires.
+(def- tiny-cfg ((tied bool)) -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 0 1 1 2 2 4 3 8 1.0e-5 10000.0 0 (list 1) tied))
+
+;; Model weights given as daemon views or non-f32 daemon buffers must be bound as exactly the viewed
+;; f32 elements. The pre-fix binder borrowed the parent handle of any resident tensor: a row-prefix
+;; slice bound the whole parent buffer, a transpose bound the parent's layout, and a bf16 buffer
+;; was bound as if it held f32.
+(def- test-bind-weight-views ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((emb-parent (f32-arange sess 8 (list 4 2)))
+         (head-parent (f32-arange sess 6 (list 2 3)))
+         (norm-h (ok (rt/rt-upload-bf16 sess (list 1.5 -2.0))))
+         (norm (ten/tensor-from-rt-handle norm-h 'bf16 (list 2)))
+         (params (put (put (put (map) "model.embed_tokens.weight" (ten/t-slice emb-parent 0 0 3))
+                               "lm_head.weight" (ten/t-transpose head-parent 0 1))
+                      "model.norm.weight" norm))
+         (n0 (live sess))
+         (mw (ok (mdl/infer-bind-weights! sess (tiny-cfg nil) params 'none nil)))
+         (n1 (live sess))
+         (fp (mdl/modelweights-fp-handles mw)))
+    (same "row-prefix slice binds only its rows" (list 0.0 1.0 2.0 3.0 4.0 5.0)
+          (handle-f32s sess (get fp "model.embed_tokens.weight")))
+    (same "transpose binds the viewed layout" (list 0.0 3.0 1.0 4.0 2.0 5.0)
+          (handle-f32s sess (get fp "lm_head.weight")))
+    (same "bf16 buffer is bound as f32" (list 1.5 -2.0) (handle-f32s sess (get fp "model.norm.weight")))
+    (same "materialized copies are owned uploads" 3 (len (mdl/infer-weight-owned-handles mw)))
+    (same "binding created exactly the copies" 3 (fx- n1 n0))
+    (ok (mdl/infer-free-weights! sess mw))
+    (same "freeing a caller-owned binding reclaims every copy" n0 (live sess))
+    (same "caller parent buffers survive the binding" (list 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0)
+          (handle-f32s sess (ten/tensor-rt-handle emb-parent)))
+    (let* ((bad-h (ok (rt/rt-arange sess 'f32 2)))
+           (_f (ok (rt/rt-free sess bad-h)))
+           (stale (ten/t-transpose (ten/tensor-from-rt-handle bad-h 'f32 (list 2 1)) 0 1))
+           (params2 (put (put (put (map) "lm_head.weight" (ten/t-transpose head-parent 0 1))
+                                "model.embed_tokens.weight" (ten/t-slice emb-parent 0 0 3))
+                          "model.norm.weight" (ten/t-reshape stale (list 2))))
+           (m0 (live sess))
+           (r (mdl/infer-bind-weights! sess (tiny-cfg nil) params2 'none nil)))
+      (same "binding a stale view fails" 'err (car r))
+      (same "a failed binding frees every materialized copy" m0 (live sess)))
+    (let* ((full (f32-arange sess 2 (list 2)))
+           (params3 (put (put (map) "model.embed_tokens.weight" (ten/t-slice emb-parent 0 1 4))
+                          "model.norm.weight" full))
+           (m0 (live sess))
+           (mw3 (ok (mdl/infer-bind-weights! sess (tiny-cfg t) params3 'none t)))
+           (fp3 (mdl/modelweights-fp-handles mw3)))
+      (same "a whole f32 buffer is still borrowed" (ten/tensor-rt-handle full) (get fp3 "model.norm.weight"))
+      (same "an offset slice binds only its rows" (list 2.0 3.0 4.0 5.0 6.0 7.0)
+            (handle-f32s sess (get fp3 "model.embed_tokens.weight")))
+      (ok (mdl/infer-free-weights! sess mw3))
+      (same "an owning binding frees the borrowed buffer and the copy" (fx- m0 1) (live sess))
+      (same "an owning binding leaves a copied view's parent to the caller" 8
+            (len (handle-f32s sess (ten/tensor-rt-handle emb-parent)))))
+    (ok (rt/rt-free sess (ten/tensor-rt-handle emb-parent)))
+    (ok (rt/rt-free sess (ten/tensor-rt-handle head-parent)))
+    (ok (rt/rt-free sess norm-h))))
+
+;; LoRA adapters given as daemon views or non-f32 daemon buffers must be bound as exactly the viewed
+;; f32 elements, every copy must be freed by infer-free-lora!, and a failed bind must free them all.
+(def- test-bind-lora-views ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (lora/make-loraconfig 2 4.0 nil))
+         (a-parent (f32-arange sess 8 (list 4 2)))
+         (b-parent (f32-arange sess 6 (list 3 2)))
+         (i64-h (ok (rt/rt-upload-i64 sess (iv (list 7 -3 2 0 1 5)))))
+         (b-i64 (ten/tensor-from-rt-handle i64-h 'i64 (list 2 3)))
+         (params (put (put (put (put (map) "a.lora_A" (ten/t-slice a-parent 0 0 3))
+                                     "a.lora_B" (ten/t-transpose b-parent 0 1))
+                                "b.lora_A" (ten/t-slice a-parent 0 1 4))
+                           "b.lora_B" b-i64))
+         (n0 (live sess))
+         (lw (ok (mdl/infer-bind-lora! sess cfg params nil)))
+         (n1 (live sess))
+         (hs (mdl/loraadapterweights-handles lw)))
+    (same "LoRA A row-prefix slice" (list 0.0 1.0 2.0 3.0 4.0 5.0) (handle-f32s sess (get hs "a.lora_A")))
+    (same "LoRA B transpose" (list 0.0 2.0 4.0 1.0 3.0 5.0) (handle-f32s sess (get hs "a.lora_B")))
+    (same "LoRA A offset slice" (list 2.0 3.0 4.0 5.0 6.0 7.0) (handle-f32s sess (get hs "b.lora_A")))
+    (same "LoRA B i64 buffer cast to f32" (list 7.0 -3.0 2.0 0.0 1.0 5.0) (handle-f32s sess (get hs "b.lora_B")))
+    (same "LoRA binding created exactly the copies" 4 (fx- n1 n0))
+    (same "LoRA copies are owned uploads" 4 (len (mdl/infer-lora-owned-handles lw)))
+    (ok (mdl/infer-free-lora! sess lw))
+    (same "freeing the LoRA binding reclaims every copy" n0 (live sess))
+    (let* ((f64-h (ok (rt/rt-upload-f64 sess (f64-vec-from-list (list 1.0 1.0e300 0.0 0.0 0.0 0.0)))))
+           (params2 (put (put (put (put (map) "a.lora_A" (ten/t-slice a-parent 0 0 3))
+                                        "a.lora_B" (ten/t-transpose b-parent 0 1))
+                                   "b.lora_A" (ten/t-slice a-parent 0 1 4))
+                              "b.lora_B" (ten/tensor-from-rt-handle f64-h 'f64 (list 2 3))))
+           (m0 (live sess))
+           (r (mdl/infer-bind-lora! sess cfg params2 nil)))
+      (same "an f32-overflowing resident LoRA weight is rejected" 'err (car r))
+      (same "a failed LoRA bind frees every materialized copy" m0 (live sess))
+      (ok (rt/rt-free sess f64-h)))
+    (ok (rt/rt-free sess (ten/tensor-rt-handle a-parent)))
+    (ok (rt/rt-free sess (ten/tensor-rt-handle b-parent)))
+    (ok (rt/rt-free sess i64-h))))
+
+;; Lists the values of m for keys ks.
+(def- map-vals-of ((m any) (ks (list str)) (acc (list any))) -> (list any)
+  (if (null ks) acc (map-vals-of m (cdr ks) (cons (get m (car ks)) acc))))
+
+;; Frees the daemon handle of every tensor in xs.
+(def- free-tensors! ((sess rt/RtSession) (xs (list any))) -> bool (!io !net !try)
+  (if (null xs) t (progn (ok (rt/rt-free sess (ten/tensor-rt-handle (car xs)))) (free-tensors! sess (cdr xs)))))
+
+;; Shards a daemon-resident 2-layer MLP for TP rank `rank` of 2 and returns the shard map. The pre-fix
+;; hybrid-mlp-shard! passed daemon tensors to ml-upload-tensor!, which returns a resident tensor as-is:
+;; the rank-0 row prefix of W1 and the replicated b2 aliased (and the training step later freed) the
+;; caller's buffers, and every offset or column view raised in ml-eval-pure.
+(def- shard-rank ((sess rt/RtSession) (rank i64) (w1 ten/Tensor) (b1 ten/Tensor) (w2 ten/Tensor) (b2 ten/Tensor))
+  -> any (!io !fs !net !try)
+  (let* ((g (dist/make-distgroup sess 1 rank 2 "tcp"))
+         (mesh (d4/make-mesh2d g g g 2 1)))
+    (ok (d4/hybrid-mlp-shard! mesh w1 b1 w2 b2))))
+
+;; Daemon-resident hybrid TP weights are copied into fresh shard buffers holding exactly each rank's
+;; slice, and freeing the shards (as every training step does) leaves the caller's buffers alive.
+(def- test-hybrid-shard-views ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w1 (f32-arange sess 12 (list 4 3)))
+         (b1 (f32-arange sess 4 (list 4)))
+         (w2 (f32-arange sess 8 (list 2 4)))
+         (b2 (f32-arange sess 2 (list 2)))
+         (n0 (live sess))
+         (s0 (shard-rank sess 0 w1 b1 w2 b2))
+         (s1 (shard-rank sess 1 w1 b1 w2 b2))
+         (n1 (live sess))
+         (h (lambda ((m any) (k str)) -> i64 (ten/tensor-rt-handle (get m k)))))
+    (same "rank 0 column-parallel W1 rows" (list 0.0 1.0 2.0 3.0 4.0 5.0) (handle-f32s sess (h s0 "w1c")))
+    (same "rank 1 column-parallel W1 rows" (list 6.0 7.0 8.0 9.0 10.0 11.0) (handle-f32s sess (h s1 "w1c")))
+    (same "rank 1 b1 shard" (list 2.0 3.0) (handle-f32s sess (h s1 "b1c")))
+    (same "rank 0 row-parallel W2 columns" (list 0.0 1.0 4.0 5.0) (handle-f32s sess (h s0 "w2r")))
+    (same "rank 1 row-parallel W2 columns" (list 2.0 3.0 6.0 7.0) (handle-f32s sess (h s1 "w2r")))
+    (same "replicated b2 is a fresh copy" t (not (fx= (h s0 "b2") (ten/tensor-rt-handle b2))))
+    (same "rank 0 W1 shard is a fresh copy" t (not (fx= (h s0 "w1c") (ten/tensor-rt-handle w1))))
+    (same "every shard is a fresh owned buffer" 8 (fx- n1 n0))
+    (free-tensors! sess (map-vals-of s0 (map-keys s0) nil))
+    (free-tensors! sess (map-vals-of s1 (map-keys s1) nil))
+    (same "freeing the shards leaves the caller's buffers" n0 (live sess))
+    (same "caller W1 survives" 12 (len (handle-f32s sess (ten/tensor-rt-handle w1))))
+    (same "caller b2 survives" (list 0.0 1.0) (handle-f32s sess (ten/tensor-rt-handle b2)))
+    (free-tensors! sess (list w1 b1 w2 b2))))
+
+;; Returns the f32 values a fresh f32 handle of xs holds.
+(def- upload-list ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (ok (rt/rt-upload-f32 sess (f32-vec-from-list xs))))
+
+;; Lists 0.01 * i for i in 1..n.
+(def- ramp ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (ramp (fx- n 1) (cons (f64* 0.01 (f64 n)) acc))))
+
+;; A compiled quantized-linear plan must reject a bias whose length is not n, as quant-linear! does.
+;; The pre-fix plan broadcast a 1-element bias at m = 1 and read a longer bias as its n-prefix at m > 1.
+(def- test-qgemm-plan-bias ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 32) (k 64)
+         (w (upload-list sess (ramp (fx* n k) nil)))
+         (x1 (upload-list sess (ramp k nil)))
+         (x2 (upload-list sess (ramp (fx* 2 k) nil)))
+         (b-one (upload-list sess (list 1.0)))
+         (b-long (upload-list sess (ramp (fx+ n 5) nil)))
+         (b-ok (upload-list sess (ramp n nil)))
+         (qw (ok (q/quantize-weight! sess 'q8_0 w n k)))
+         (ins (lambda ((x i64) (b i64)) -> (list i64) (list x (q/quantweight-w-handle qw) (q/quantweight-s-handle qw) b)))
+         (p1 (ok (popt/rt-qgemm-plan-create! sess 'q8_0 1 qw t nil)))
+         (p2 (ok (popt/rt-qgemm-plan-create! sess 'q8_0 2 qw t 'relu)))
+         (n0 (live sess)))
+    (same "plan m=1 rejects a 1-element bias" 'err (car (rt/rt-plan-run sess p1 (ins x1 b-one) nil)))
+    (same "plan m=2 rejects a longer bias" 'err (car (rt/rt-plan-run sess p2 (ins x2 b-long) nil)))
+    (same "rejected plan runs leak nothing" n0 (live sess))
+    (let* ((o1 (car (ok (rt/rt-plan-run sess p1 (ins x1 b-ok) nil))))
+           (r1 (ok (q/quant-linear! sess 'q8_0 x1 1 qw b-ok)))
+           (o2 (car (ok (rt/rt-plan-run sess p2 (ins x2 b-ok) nil))))
+           (r2 (ok (rt/rt-batch-run sess nil (list 0)
+                                    (list (cat "EW_UNARY relu h:" (str (ok (q/quant-linear! sess 'q8_0 x2 2 qw b-ok)))))))))
+      (same "plan m=1 matches quant-linear!" (handle-f32s sess r1) (handle-f32s sess o1))
+      (same "plan m=2 relu matches quant-linear! + relu" (handle-f32s sess (car r2)) (handle-f32s sess o2)))
+    t))
+
+;; GPT-2 Conv1D weights resident on the daemon must be transposed and split on the daemon. The pre-fix
+;; normalizer ran ml-eval-pure on them, which raises for any daemon tensor, so binding failed outright.
+(def- test-bind-gpt2-resident ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (mdl/make-infermodelconfig 'gpt2 1 1 1 2 2 4 3 4 1.0e-5 0.0 0 (list 1) nil))
+         (r (lambda ((n i64) (shape (list i64))) -> ten/Tensor (ten/tensor-from-f32-list shape (ramp n nil))))
+         (host (put (put (put (put (map) "transformer.wte.weight" (r 6 (list 3 2)))
+                                "transformer.wpe.weight" (r 8 (list 4 2)))
+                           "transformer.ln_f.weight" (r 2 (list 2)))
+                      "transformer.ln_f.bias" (r 2 (list 2))))
+         (h0 (put (put (put (put host "transformer.h.0.ln_1.weight" (r 2 (list 2)))
+                             "transformer.h.0.ln_1.bias" (r 2 (list 2)))
+                        "transformer.h.0.ln_2.weight" (r 2 (list 2)))
+                   "transformer.h.0.ln_2.bias" (r 2 (list 2))))
+         (params (put (put (put (put (put h0 "transformer.h.0.attn.c_attn.weight" (f32-arange sess 12 (list 2 6)))
+                                     "transformer.h.0.attn.c_attn.bias" (f32-arange sess 6 (list 6)))
+                                "transformer.h.0.attn.c_proj.weight" (f32-arange sess 4 (list 2 2)))
+                           "transformer.h.0.mlp.c_fc.weight" (f32-arange sess 8 (list 2 4)))
+                      "transformer.h.0.mlp.c_proj.weight" (f32-arange sess 8 (list 4 2))))
+         (n0 (live sess))
+         (mw (ok (mdl/infer-bind-weights! sess cfg params 'none nil)))
+         (fp (mdl/modelweights-fp-handles mw))
+         (w (lambda ((k str)) -> i64 (get fp (cat "transformer.h.0." k)))))
+    (same "GPT-2 q_proj from a resident c_attn" (list 0.0 6.0 1.0 7.0) (handle-f32s sess (w "self_attn.q_proj.weight")))
+    (same "GPT-2 k_proj from a resident c_attn" (list 2.0 8.0 3.0 9.0) (handle-f32s sess (w "self_attn.k_proj.weight")))
+    (same "GPT-2 v_proj from a resident c_attn" (list 4.0 10.0 5.0 11.0) (handle-f32s sess (w "self_attn.v_proj.weight")))
+    (same "GPT-2 k_proj bias split" (list 2.0 3.0) (handle-f32s sess (w "self_attn.k_proj.bias")))
+    (same "GPT-2 o_proj transposed" (list 0.0 2.0 1.0 3.0) (handle-f32s sess (w "self_attn.o_proj.weight")))
+    (same "GPT-2 gate_proj transposed" (list 0.0 4.0 1.0 5.0 2.0 6.0 3.0 7.0) (handle-f32s sess (w "mlp.gate_proj.weight")))
+    (same "GPT-2 down_proj transposed" (list 0.0 2.0 4.0 6.0 1.0 3.0 5.0 7.0) (handle-f32s sess (w "mlp.down_proj.weight")))
+    (ok (mdl/infer-free-weights! sess mw))
+    (same "freeing the GPT-2 binding reclaims every copy and upload" n0 (live sess))
+    (free-tensors! sess (map-vals-of params (list "transformer.h.0.attn.c_attn.weight" "transformer.h.0.attn.c_attn.bias"
+                                                  "transformer.h.0.attn.c_proj.weight" "transformer.h.0.mlp.c_fc.weight"
+                                                  "transformer.h.0.mlp.c_proj.weight") nil))))
+
+;; Resolves the daemon from ALIEN_M12_RT_BIN or builds ext/ml/build/alien-ml-rt.
+(def- daemon-bin () -> str (!fs !fs-ro !exec)
+  (let ((override (sh/getenv "ALIEN_M12_RT_BIN")))
+    (if (null override) (ok (rt/rt-build-daemon "." nil)) override)))
+
+;; Raises the failure of a regression or prints its OK line.
+(def- report ((r any) (line str)) -> bool (!io)
+  (if (eq (at r 0) 'ok) (progn (print line) t) (error (str (at r 1)))))
+
+;; Runs every cycle-2 regression and prints the suite marker on success.
+(def main () -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((_r1 (report (xa-try (lambda () (test-ann-recall-extreme-k)))
+                      "  [OK] C2-1 ANN recall denominator does not wrap for an extreme k"))
+         (sess (ok (rt/rt-start (daemon-bin) "cpu")))
+         (r2 (xa-try (lambda () (test-bind-weight-views sess))))
+         (r3 (xa-try (lambda () (test-bind-lora-views sess))))
+         (r4 (xa-try (lambda () (test-hybrid-shard-views sess))))
+         (r5 (xa-try (lambda () (test-qgemm-plan-bias sess))))
+         (r6 (xa-try (lambda () (test-bind-gpt2-resident sess))))
+         (_stop (rt/rt-stop sess)))
+    (report r2 "  [OK] C2-2 model weights from daemon views and non-f32 buffers bind the viewed f32 data")
+    (report r3 "  [OK] C2-3 LoRA adapters from daemon views and non-f32 buffers bind the viewed f32 data")
+    (report r4 "  [OK] C2-4 hybrid TP shards of daemon weights are fresh copies of exactly each rank's slice")
+    (report r5 "  [OK] C2-5 quantized-linear plans reject a bias whose length is not n")
+    (report r6 "  [OK] C2-6 GPT-2 Conv1D weights resident on the daemon are transposed and split there")
+    (print "M12_RECSYS_BUG_C2_ALL_PASSED")
+    "M12_RECSYS_BUG_C2_ALL_PASSED"))

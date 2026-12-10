@@ -1,0 +1,1767 @@
+;;; lib/acr_qos.aln -- Soft-real-time QoS for ACR green actors (opt-in `--acr-rt-qos`)
+;;; Zero external dependencies: priority scheduler lanes with anti-starvation aging, per-actor heap
+;;; quota guards, bounded back-pressure mailboxes, and procfs CPU affinity telemetry/pinning, all built
+;;; on ACR spawn, send, recv-match, monitor, link, trap-exit, and exit-actor primitives.
+;;; Heap quotas are enforced on the bytes an actor charges through qos-charge (guarded allocator
+;;; accounting); a guard actor watches the reports and kills an actor that overruns its quota.
+;;; Opt-in: importing this module costs stock programs nothing. `build/alien --acr --acr-rt-qos` (the
+;;; driver's rt-qos compile entries in src/xa_acr_driver.aln) stamps `qos-build-flag-p` to t;
+;;; `ALIEN_ACR_RT_QOS=1` enables it at run time instead.
+;;; Environment knobs (honored only while rt-qos is enabled):
+;;;   ALIEN_ACR_PIN_WORKERS=1        pin every scheduler OS thread to one allowed CPU at qos-sched-start
+;;;   ALIEN_ACR_HEAP_QUOTA_KB=<N>    default per-actor heap quota when qos-spawn-quota gets quota <= 0
+;;;   ALIEN_ACR_MBOX_WATERMARK=<N>   default high watermark when qos-chan-new gets high <= 0
+;;; Correlation: every request carries (requester pid, per-actor strictly increasing ref), terminal task
+;;; replies carry the dispatcher's pid with the task id, and every client waits for the final decision of
+;;; its request, probing the server's liveness through a one-shot link proxy, so a reply never matches the
+;;; wrong request or scheduler and a dead server never hangs a caller.
+;;; Fail-closed servers: dispatchers, brokers and guards send through xa-try, so a hostile payload nested
+;;; at the wire encoder's depth limit or a full client mailbox can fail one request, never the server.
+;;; Usage:
+;;;   (import acr_qos :as qos)
+;;;   Compile with: build/alien --acr --acr-rt-qos --strict-types --lib-dir lib --file app.aln ...
+
+(module acr_qos
+  (export
+    QosConfig qos-build-flag-p qos-config qos-config-from-environ qos-config-from-file qos-enabled-p
+    qos-parse-cpu-list qos-format-cpu-list qos-affinity-syscall-nr
+    qos-get-affinity qos-thread-affinity qos-cpu-count qos-threads qos-thread-cpu
+    qos-set-thread-affinity qos-pin-worker qos-pin-workers qos-pin-tool
+    QosTask QosReply QosWorkerCmd QosCmd QosStats QosSubmit
+    QosDone QosFailed QosSubmitted QosPrioAck QosCancelAck QosStatsAck QosLaneAck QosStopAck
+    qos-sched-start qos-sched-start-opts qos-sched-start-capped qos-submit qos-await qos-call
+    qos-spawn-lane qos-set-priority qos-stats qos-sched-stop qos-lane-norm
+    QosMeter QosGuardMsg QosNotice QosDown QosHandle QosHandoff QosHandoffMsg
+    qos-spawn-quota qos-charge qos-release qos-check-quota qos-quota-stats
+    qoshandle-id qoshandle-worker qoshandle-guard qosconfig-enabled qosconfig-source
+    qosconfig-pin-workers qosconfig-heap-quota-kb qosconfig-mbox-watermark
+    QosChanCmd QosChanReply QosChanStats QosSendResult QosRecvResult
+    QosAccepted QosFull QosTimedOut QosDeadConsumer QosClosed
+    QosGot QosEmpty QosRecvTimedOut QosRecvClosed QosRecvDenied
+    qos-chan-new qos-chan-bind qos-try-send qos-send-backpressure qos-recv qos-chan-stats qos-chan-close)
+  (import acr_supervisor :as sup)
+  (import result :as res)
+  (import acr_qos_affinity :as qa)
+
+  ;; ================================================================
+  ;; 0. Opt-in flag, environment knobs & pure parsers
+  ;; ================================================================
+
+  ;; Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
+  (def- qos-build-flag-p () -> bool nil)
+
+  ;; Effective rt-qos configuration: whether QoS enforcement defaults are on, why, and the knob values.
+  (struct QosConfig
+    (enabled bool)
+    (source sym)
+    (pin-workers bool)
+    (heap-quota-kb i64)
+    (mbox-watermark i64))
+
+  ;; Build the effective configuration from a raw environ image and the compile-time stamp; the
+  ;; knobs are ignored unless rt-qos is enabled, so stray variables never change a non-QoS build.
+  (def qos-config-from-environ ((env str) (build-flag bool)) -> QosConfig
+    (let* ((on-env (equal (qa/qos-environ-get env "ALIEN_ACR_RT_QOS") "1"))
+           (enabled (or build-flag on-env))
+           (src (cond (build-flag ':flag) (on-env ':env) (t ':off)))
+           (pin (and enabled (equal (qa/qos-environ-get env "ALIEN_ACR_PIN_WORKERS") "1")))
+           (qkb (qa/qos-parse-uint (qa/qos-environ-get env "ALIEN_ACR_HEAP_QUOTA_KB")))
+           (wm (qa/qos-parse-uint (qa/qos-environ-get env "ALIEN_ACR_MBOX_WATERMARK"))))
+      (make-qosconfig enabled src pin
+        (if (and enabled (fx> qkb 0)) qkb 0)
+        (if (and enabled (fx> wm 0)) wm 0))))
+
+  ;; Configuration from a raw environ image file (as /proc/self/environ); a missing, unreadable or
+  ;; non-regular path is trapped and reads as an empty environment instead of raising.
+  (def qos-config-from-file ((path str) (build-flag bool)) -> QosConfig (!fs-ro !try)
+    (let ((env (qa/qos-read-proc path)))
+      (qos-config-from-environ (if (null env) "" env) build-flag)))
+
+  ;; Effective rt-qos configuration of the running process.
+  (def qos-config () -> QosConfig (!fs-ro !try)
+    (qos-config-from-file "/proc/self/environ" (qos-build-flag-p)))
+
+  ;; True when rt-qos was requested by `--acr-rt-qos` or ALIEN_ACR_RT_QOS=1.
+  (def qos-enabled-p () -> bool (!fs-ro !try)
+    (qosconfig-enabled (qos-config)))
+
+  ;; Parse a Linux cpulist (`0-3,8,10-11`, trailing newline allowed) into an ascending, duplicate-free
+  ;; CPU id list; a malformed list (`-1`, `2x3`, `1--4`, empty fields, reversed ranges) yields nil.
+  (def qos-parse-cpu-list ((s str)) -> (list i64)
+    (qa/qos-parse-cpu-list s))
+
+  ;; Render a CPU id list as a comma-separated cpulist accepted by taskset -c.
+  (def qos-format-cpu-list ((cpus (list i64))) -> str
+    (qa/qos-format-cpu-list cpus))
+
+  ;; Verified Linux syscall numbers for affinity work: x86-64 203/204/309, AArch64 122/123/168
+  ;; (asm-generic); -1 for unknown names or targets. Mirrors xa-acr-rt-qos-syscall-nr in the driver.
+  (def qos-affinity-syscall-nr ((target sym) (name sym)) -> i64
+    (qa/qos-affinity-syscall-nr target name))
+
+  ;; ================================================================
+  ;; 0b. Correlation refs & liveness probes
+  ;; ================================================================
+
+  ;; Verdict sent by a one-shot liveness proxy.
+  (data QosProbeMsg
+    (QosProbe (ref i64) (alive bool)))
+
+  ;; Busy-wait until CLOCK_MONOTONIC has moved past t0 (a few nanoseconds).
+  (def- qos-tick-past ((t0 i64)) -> bool !io
+    (if (fx> (sys-time-ns) t0) t (qos-tick-past t0)))
+
+  ;; Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
+  ;; clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
+  ;; requester pid, which makes (pid, ref) unique across actors too.
+  (def- qos-fresh-ref () -> i64 !io
+    (let ((t0 (sys-time-ns)))
+      (qos-tick-past t0)
+      t0))
+
+  ;; Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
+  ;; unlink and report, so the caller's own links, monitors, and trap flag stay untouched.
+  (def- (qos-probe-body m) ((p (pid m)) (to (pid QosProbeMsg)) (ref i64)) -> bool !actors
+    (sup/trap-exit t)
+    (sup/link p)
+    (recv-match
+      ((list 'exit q _) :when (equal q p)
+       (send to (QosProbe ref nil))
+       t)
+      ((:after 0)
+       (sup/unlink p)
+       (send to (QosProbe ref t))
+       t)))
+
+  ;; True unless p is a reaped local actor; spawns one short-lived proxy, used only on slow paths.
+  (def- (qos-alive-p m) ((p (pid m))) -> bool (!io !actors)
+    (let* ((ref (qos-fresh-ref))
+           ((me (pid QosProbeMsg)) (self)))
+      (spawn (lambda () (qos-probe-body p me ref)) nil)
+      (recv-match
+        ((QosProbe r2 alive) :when (fx= r2 ref) alive)
+        ((:after 5000) t))))
+
+  ;; Exponential liveness-probe backoff in ms: 25, 50, ... capped at 2000.
+  (def- qos-next-slice ((s i64)) -> i64
+    (if (fx>= s 1000) 2000 (fx* s 2)))
+
+  ;; Whole milliseconds left before deadline (sys-time-ns), rounded UP so a positive sub-millisecond
+  ;; remainder still waits 1 ms instead of spinning on `:after 0`; 0 once the deadline has passed.
+  (def- qos-ms-left ((deadline i64)) -> i64 !io
+    (let ((rem (fx- deadline (sys-time-ns))))
+      (if (fx<= rem 0) 0 (fx+ 1 (fx/ (fx- rem 1) 1000000)))))
+
+  ;; Quiet-slice wait before the next liveness probe: the slice, capped by the deadline (< 0: none).
+  (def- qos-slice-wait ((slice i64) (deadline i64)) -> i64 !io
+    (if (fx< deadline 0)
+      slice
+      (let ((left (qos-ms-left deadline)))
+        (if (fx< left slice) left slice))))
+
+  ;; Send from a server actor, trapping a raised send failure (a message nested past the wire encoder's
+  ;; depth limit, a full mailbox): t when the runtime took the message, nil when the send raised. A send to
+  ;; a dead pid is taken and silently dropped, so dead peers are detected through links or probes instead.
+  (def- (qos-send m) ((p (pid m)) (msg m)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (send p msg)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; ================================================================
+  ;; 1. CPU affinity telemetry & worker pinning (delegates to acr_qos_affinity)
+  ;; ================================================================
+
+  ;; CPUs this process may run on (sched_getaffinity view honoring cgroup cpusets).
+  (def qos-get-affinity () -> (res/Result (list i64) sym) (!fs-ro !try)
+    (qa/qos-get-affinity))
+
+  ;; CPUs one OS thread of this process may run on, or Err :no_such_thread.
+  (def qos-thread-affinity ((tid i64)) -> (res/Result (list i64) sym) (!fs-ro !try)
+    (qa/qos-thread-affinity tid))
+
+  ;; Number of CPUs usable by this process (affinity mask, then sysfs online list, then 1).
+  (def qos-cpu-count () -> i64 (!fs-ro !try)
+    (qa/qos-cpu-count))
+
+  ;; Ascending OS thread ids of this process (main thread, ACR workers, dirty I/O, reactor).
+  (def qos-threads () -> (list i64) (!fs-ro !try)
+    (qa/qos-threads))
+
+  ;; CPU a thread last ran on (`/proc/self/task/<tid>/stat` field 39, the getcpu view), or -1.
+  (def qos-thread-cpu ((tid i64)) -> i64 (!fs-ro !try)
+    (qa/qos-thread-cpu tid))
+
+  ;; First executable regular taskset among the trusted system bin directories, or nil.
+  (def qos-pin-tool () -> (? str) (!fs-ro !try)
+    (qa/qos-pin-tool))
+
+  ;; Restrict one OS thread to cpus (sched_setaffinity via taskset), verifying the canonical (sorted,
+  ;; deduplicated) set through procfs.
+  (def qos-set-thread-affinity ((tid i64) (cpus0 (list i64))) -> (res/Result (list i64) sym) (!fs-ro !exec !try)
+    (qa/qos-set-thread-affinity tid cpus0))
+
+  ;; Pin one OS thread (an ACR worker) to a single CPU.
+  (def qos-pin-worker ((tid i64) (cpu i64)) -> (res/Result i64 sym) (!fs-ro !exec !try)
+    (qa/qos-pin-worker tid cpu))
+
+  ;; Pin every non-main OS thread (ACR scheduler workers plus I/O helpers) to its own allowed CPU,
+  ;; returning (tid . cpu) pairs; a failure leaves no thread partially pinned.
+  (def qos-pin-workers () -> (res/Result (list (pair i64 i64)) sym) (!fs-ro !exec !try)
+    (qa/qos-pin-workers))
+
+  ;; ================================================================
+  ;; 2. Priority scheduler lanes (:high, :normal, :low) with aging
+  ;; ================================================================
+
+  ;; Map any lane symbol onto :high, :normal, or :low (unknown lanes run as :normal).
+  (def qos-lane-norm ((lane sym)) -> sym
+    (cond
+      ((eq lane ':high) ':high)
+      ((eq lane ':low) ':low)
+      (t ':normal)))
+
+  ;; Telemetry snapshot: counters keyed "submitted.<lane>", "done.<lane>", "queued.<lane>",
+  ;; "dispatched.<lane>", "maxwait_us.<lane>", "failed", "aged", "burst", "reprioritized",
+  ;; "reprio_rejected", "canceled", "abandoned", "workers", "idle", "pinned", "rejected", "cap".
+  (type QosStats (map str i64))
+
+  ;; One submitted unit of work: a scheduler-assigned id (strictly increasing per scheduler) and the
+  ;; submitter's sys-time-ns stamp.
+  (struct (QosTask a r)
+    (id i64)
+    (lane sym)
+    (arg a)
+    (reply-to (pid (QosReply r)))
+    (submit-ns i64))
+
+  ;; Replies sent by the dispatcher. Every admitted task gets exactly one terminal QosDone or
+  ;; QosFailed, unless its caller canceled it first (qos-call timeout). Task ids are only unique per
+  ;; scheduler, so terminal replies carry the dispatcher's pid (sched) to keep schedulers apart.
+  (data (QosReply r)
+    (QosDone (sched (pid sym)) (id i64) (lane sym) (val r) (wait-ns i64) (run-ns i64))
+    (QosFailed (sched (pid sym)) (id i64) (lane sym))
+    (QosSubmitted (ref i64) (id i64) (ok bool))
+    (QosPrioAck (ref i64) (found bool))
+    (QosCancelAck (ref i64) (state sym))
+    (QosStatsAck (ref i64) (stats QosStats))
+    (QosLaneAck (ref i64) (count i64))
+    (QosStopAck (ref i64) (clean bool)))
+
+  ;; Commands accepted by a lane worker actor.
+  (data (QosWorkerCmd a r)
+    (QosRun (task (QosTask a r))))
+
+  ;; Commands accepted by the QoS dispatcher actor (workers report results through it, so the
+  ;; dispatcher alone decides each task's terminal outcome).
+  (data (QosCmd a r)
+    (QosSubmit (ref i64) (lane sym) (arg a) (reply-to (pid (QosReply r))) (submit-ns i64))
+    (QosResult (worker (pid (QosWorkerCmd a r))) (id i64) (val r) (wait-ns i64) (run-ns i64))
+    (QosSetPrio (ref i64) (id i64) (lane sym) (reply-to (pid (QosReply r))))
+    (QosCancel (ref i64) (id i64) (reply-to (pid (QosReply r))))
+    (QosAddLane (ref i64) (lane sym) (count i64) (reply-to (pid (QosReply r))))
+    (QosStatsReq (ref i64) (reply-to (pid (QosReply r))))
+    (QosSchedStop (ref i64) (reply-to (pid (QosReply r)))))
+
+  ;; Persistent two-list FIFO of queued tasks with its length.
+  (struct (QosQueue a r)
+    (front (list (QosTask a r)))
+    (back (list (QosTask a r)))
+    (n i64))
+
+  ;; Dispatcher state: per-lane queues, idle workers by class (:any or a dedicated lane), busy
+  ;; assignments, worker classes, counters, the consecutive higher-lane streak, policy knobs, the
+  ;; per-lane queue cap, the last assigned task id, and in-flight ids whose callers gave up.
+  (struct (QosSt a r)
+    (hi (QosQueue a r))
+    (nm (QosQueue a r))
+    (lo (QosQueue a r))
+    (idle (map sym (list (pid (QosWorkerCmd a r)))))
+    (busy (map (pid (QosWorkerCmd a r)) (QosTask a r)))
+    (classes (map (pid (QosWorkerCmd a r)) sym))
+    (ctr (map str i64))
+    (streak i64)
+    (aging-ns i64)
+    (burst i64)
+    (cap i64)
+    (seq i64)
+    (abandoned (map i64 bool)))
+
+  ;; Empty task queue.
+  (def- (qos-q-empty a r) () -> (QosQueue a r)
+    (make-qosqueue nil nil 0))
+
+  ;; Append a task at the back of a queue.
+  (def- (qos-q-push a r) ((q (QosQueue a r)) (t0 (QosTask a r))) -> (QosQueue a r)
+    (make-qosqueue (qosqueue-front q) (cons t0 (qosqueue-back q)) (fx+ (qosqueue-n q) 1)))
+
+  ;; Normalize a queue so a non-empty queue always has a non-empty front.
+  (def- (qos-q-norm a r) ((q (QosQueue a r))) -> (QosQueue a r)
+    (if (and (null (qosqueue-front q)) (not (null (qosqueue-back q))))
+      (make-qosqueue (reverse (qosqueue-back q)) nil (qosqueue-n q))
+      q))
+
+  ;; Oldest queued task of a normalized queue, or nil (never reverses: callers persist qos-q-norm).
+  (def- (qos-q-head a r) ((q (QosQueue a r))) -> (? (QosTask a r))
+    (if (null (qosqueue-front q)) nil (car (qosqueue-front q))))
+
+  ;; Normalized queue without its oldest task.
+  (def- (qos-q-pop a r) ((q (QosQueue a r))) -> (QosQueue a r)
+    (let ((q1 (qos-q-norm q)))
+      (if (null (qosqueue-front q1))
+        q1
+        (qos-q-norm (make-qosqueue (cdr (qosqueue-front q1)) (qosqueue-back q1) (fx- (qosqueue-n q1) 1))))))
+
+  ;; Remove the first task with id from a list, returning (pair found-task remaining-list).
+  ;; Clamp millisecond durations so multiplying by 1_000_000 ns never wraps i64.
+  (def- qos-bounded-ms ((ms i64)) -> i64
+    (cond
+      ((fx<= ms 0) 0)
+      ((fx> ms 1000000000) 1000000000)
+      (t ms)))
+
+  ;; Remove the task with id owned by owner (when owner is non-nil) from xs.
+  (def- (qos-take-id-for a r) ((xs (list (QosTask a r))) (id i64) (owner (? (pid (QosReply r))))
+                               (pre (list (QosTask a r)))) -> (pair (? (QosTask a r)) (list (QosTask a r)))
+    (cond
+      ((null xs) (cons nil (reverse pre)))
+      ((and (fx= (qostask-id (car xs)) id)
+            (or (null owner) (equal (qostask-reply-to (car xs)) owner)))
+       (cons (car xs) (append (reverse pre) (cdr xs))))
+      (t (qos-take-id-for (cdr xs) id owner (cons (car xs) pre)))))
+
+  ;; Remove the task with id owned by owner (when non-nil) from a queue, returning (pair found-task new-queue).
+  (def- (qos-q-remove-for a r) ((q (QosQueue a r)) (id i64) (owner (? (pid (QosReply r)))))
+    -> (pair (? (QosTask a r)) (QosQueue a r))
+    (let* ((all (append (qosqueue-front q) (reverse (qosqueue-back q))))
+           (hit (qos-take-id-for all id owner nil)))
+      (if (null (car hit))
+        (cons nil q)
+        (cons (car hit) (make-qosqueue (cdr hit) nil (fx- (qosqueue-n q) 1))))))
+
+  ;; Add delta to one named counter.
+  (def- qos-bump ((ctr (map str i64)) (k str) (delta i64)) -> (map str i64)
+    (put ctr k (fx+ (get-or ctr k 0) delta)))
+
+  ;; Raise one named counter to at least v.
+  (def- qos-raise ((ctr (map str i64)) (k str) (v i64)) -> (map str i64)
+    (if (fx> v (get-or ctr k 0)) (put ctr k v) ctr))
+
+  ;; Short lane label used in counter keys.
+  (def- qos-lane-key ((lane sym)) -> str
+    (cond ((eq lane ':high) "high") ((eq lane ':low) "low") (t "normal")))
+
+  ;; Queue of one lane.
+  (def- (qos-st-queue a r) ((st (QosSt a r)) (lane sym)) -> (QosQueue a r)
+    (cond ((eq lane ':high) (qosst-hi st)) ((eq lane ':low) (qosst-lo st)) (t (qosst-nm st))))
+
+  ;; Emit a make-qosst expression replacing only the specified (:field expr) pairs on st.
+  (defmacro upd-qosst (st &rest updates)
+    (let* ((fields (list (cons ':hi 'qosst-hi) (cons ':nm 'qosst-nm) (cons ':lo 'qosst-lo)
+                         (cons ':idle 'qosst-idle) (cons ':busy 'qosst-busy) (cons ':classes 'qosst-classes)
+                         (cons ':ctr 'qosst-ctr) (cons ':streak 'qosst-streak) (cons ':aging-ns 'qosst-aging-ns)
+                         (cons ':burst 'qosst-burst) (cons ':cap 'qosst-cap) (cons ':seq 'qosst-seq)
+                         (cons ':abandoned 'qosst-abandoned)))
+           (find-u (lambda (self f acc-fn us)
+                     (cond
+                       ((null us) (list acc-fn st))
+                       ((eq (car (car us)) f) (car (cdr (car us))))
+                       (t (self self f acc-fn (cdr us))))))
+           (args (lambda (self fs acc)
+                   (if (null fs)
+                     (reverse acc)
+                     (self self (cdr fs) (cons (find-u find-u (car (car fs)) (cdr (car fs)) updates) acc))))))
+      (cons 'make-qosst (args args fields nil))))
+
+  ;; Replace all three lane queues.
+  (def- (qos-st-set-queues a r) ((st (QosSt a r)) (hi (QosQueue a r)) (nm (QosQueue a r))
+                                 (lo (QosQueue a r))) -> (QosSt a r)
+    (upd-qosst st (:hi hi) (:nm nm) (:lo lo)))
+
+  ;; Replace the queue of one lane.
+  (def- (qos-st-set-queue a r) ((st (QosSt a r)) (lane sym) (q (QosQueue a r))) -> (QosSt a r)
+    (qos-st-set-queues st
+      (if (eq lane ':high) q (qosst-hi st))
+      (if (eq lane ':normal) q (qosst-nm st))
+      (if (eq lane ':low) q (qosst-lo st))))
+
+  ;; Persist normalized lane queues, so peeking a head never re-reverses a backlog (amortized O(1)).
+  (def- (qos-st-norm a r) ((st (QosSt a r))) -> (QosSt a r)
+    (qos-st-set-queues st (qos-q-norm (qosst-hi st)) (qos-q-norm (qosst-nm st)) (qos-q-norm (qosst-lo st))))
+
+  ;; Replace the worker bookkeeping maps.
+  (def- (qos-st-set-workers a r) ((st (QosSt a r)) (idle (map sym (list (pid (QosWorkerCmd a r)))))
+                                  (busy (map (pid (QosWorkerCmd a r)) (QosTask a r)))
+                                  (classes (map (pid (QosWorkerCmd a r)) sym))) -> (QosSt a r)
+    (upd-qosst st (:idle idle) (:busy busy) (:classes classes)))
+
+  ;; Replace the counters and streak.
+  (def- (qos-st-set-ctr a r) ((st (QosSt a r)) (ctr (map str i64)) (streak i64)) -> (QosSt a r)
+    (upd-qosst st (:ctr ctr) (:streak streak)))
+
+  ;; Replace the last assigned id and the abandoned set.
+  (def- (qos-st-set-ids a r) ((st (QosSt a r)) (seq i64) (abandoned (map i64 bool))) -> (QosSt a r)
+    (upd-qosst st (:seq seq) (:abandoned abandoned)))
+
+  ;; Bump one counter, keeping the streak.
+  (def- (qos-st-bump a r) ((st (QosSt a r)) (k str)) -> (QosSt a r)
+    (qos-st-set-ctr st (qos-bump (qosst-ctr st) k 1) (qosst-streak st)))
+
+  ;; Idle worker list of one class.
+  (def- (qos-idle-of a r) ((st (QosSt a r)) (cls sym)) -> (list (pid (QosWorkerCmd a r)))
+    (get-or (qosst-idle st) cls nil))
+
+  ;; Wait of a normalized queue head at now (clamped at 0, so a stamp ahead of the dispatcher's clock
+  ;; never reads as empty), or -1 strictly for an empty queue.
+  (def- (qos-head-wait a r) ((q (QosQueue a r)) (now i64)) -> i64
+    (let ((h (qos-q-head q)))
+      (if (null h)
+        -1
+        (let ((w (fx- now (qostask-submit-ns h))))
+          (if (fx< w 0) 0 w)))))
+
+  ;; The dispatcher's own pid, stamped on terminal replies (only ever called inside the dispatcher).
+  (def- qos-me () -> (pid sym) !actors
+    (self))
+
+  ;; Terminal failure reply for task tk.
+  (def- (qos-send-failed a r) ((tk (QosTask a r))) -> bool (!actors !try)
+    (qos-send (qostask-reply-to tk) (QosFailed (qos-me) (qostask-id tk) (qostask-lane tk))))
+
+  ;; Choose the lane a general worker serves next (weighted round-robin with aging) from a state
+  ;; whose queues are normalized. While :high work waits it wins, except that after `burst`
+  ;; consecutive higher-lane picks with lower work waiting the oldest lower head is served (:burst),
+  ;; so :high keeps its latency yet :normal/:low get at least 1/(burst+1) of dispatches. Without :high
+  ;; work, :normal wins over :low unless the :low head has waited aging-ns (then they alternate 1:1,
+  ;; :aged) or the burst share is due. Returns (pair lane reason) with reason :aged, :burst, or
+  ;; :strict, or a nil lane when every queue is empty.
+  (def- (qos-pick-lane a r) ((st (QosSt a r)) (now i64)) -> (pair (? sym) sym)
+    (let* ((wh (qos-head-wait (qosst-hi st) now))
+           (wn (qos-head-wait (qosst-nm st) now))
+           (wl (qos-head-wait (qosst-lo st) now))
+           (share (fx>= (qosst-streak st) (qosst-burst st)))
+           ((lower (? sym))
+             (cond
+               ((and (fx>= wl 0) (fx>= wl wn)) ':low)
+               ((fx>= wn 0) ':normal)
+               (t nil))))
+      (cond
+        ((fx>= wh 0) (if (and share (not (null lower))) (cons lower ':burst) (cons ':high ':strict)))
+        ((and (fx>= wn 0) (fx>= wl 0))
+         (cond
+           ((and (fx>= wl (qosst-aging-ns st)) (fx>= (qosst-streak st) 1)) (cons ':low ':aged))
+           (share (cons ':low ':burst))
+           (t (cons ':normal ':strict))))
+        ((fx>= wn 0) (cons ':normal ':strict))
+        ((fx>= wl 0) (cons ':low ':strict))
+        (t (cons nil ':strict)))))
+
+  ;; Hand task to worker w, recording it busy and updating wait counters. A task the runtime cannot
+  ;; forward (its argument nested past the wire depth limit) fails alone with QosFailed (counter
+  ;; "undeliverable") and w is offered the next task, so the dispatcher itself never dies of it.
+  (def- (qos-dispatch a r) ((st (QosSt a r)) (w (pid (QosWorkerCmd a r))) (task (QosTask a r))
+                            (now i64)) -> (QosSt a r) (!io !actors !try)
+    (if (not (qos-send w (QosRun task)))
+      (progn
+        (qos-send-failed task)
+        (qos-assign (qos-st-bump st "undeliverable") w (get-or (qosst-classes st) w ':any)))
+      (let* ((lane (qostask-lane task))
+             (k (qos-lane-key lane))
+             (ctr (qos-raise (qos-bump (qosst-ctr st) (cat "dispatched." k) 1)
+                    (cat "maxwait_us." k) (fx/ (fx- now (qostask-submit-ns task)) 1000))))
+        (qos-st-set-workers (qos-st-set-ctr st ctr (qosst-streak st))
+          (qosst-idle st) (put (qosst-busy st) w task) (qosst-classes st)))))
+
+  ;; Park an idle worker of class cls on its idle list.
+  (def- (qos-park-idle a r) ((st (QosSt a r)) (w (pid (QosWorkerCmd a r))) (cls sym)) -> (QosSt a r)
+    (let ((idle (qosst-idle st)))
+      (qos-st-set-workers st (put idle cls (cons w (get-or idle cls nil)))
+        (del (qosst-busy st) w) (qosst-classes st))))
+
+  ;; Give an idle worker of class cls its next task, or park it on the idle list for its class.
+  (def- (qos-assign a r) ((st0 (QosSt a r)) (w (pid (QosWorkerCmd a r))) (cls sym)) -> (QosSt a r) (!io !actors !try)
+    (let* ((st (qos-st-norm st0))
+           (now (sys-time-ns))
+           (pick (if (eq cls ':any) (qos-pick-lane st now) (cons cls ':strict)))
+           (lane0 (car pick)))
+      (if (null lane0)
+        (qos-park-idle st w cls)
+        (let* ((lane (qos-lane-norm lane0))
+               (q (qos-st-queue st lane))
+               (task (qos-q-head q)))
+          (if (null task)
+            (qos-park-idle st w cls)
+            (let* ((st1 (qos-st-set-queue st lane (qos-q-pop q)))
+                   (others (cond ((eq lane ':high) (fx+ (qosqueue-n (qosst-nm st1)) (qosqueue-n (qosst-lo st1))))
+                                 ((eq lane ':normal) (qosqueue-n (qosst-lo st1)))
+                                 (t 0)))
+                   (reason (cdr pick))
+                   (streak (cond
+                               ((not (eq cls ':any)) (qosst-streak st1))
+                               ((and (eq reason ':strict) (fx> others 0)) (fx+ (qosst-streak st1) 1))
+                               (t 0)))
+                   (ctr0 (qosst-ctr st1))
+                   (ctr (cond ((eq reason ':aged) (qos-bump ctr0 "aged" 1))
+                              ((eq reason ':burst) (qos-bump ctr0 "burst" 1))
+                              (t ctr0))))
+              (qos-dispatch (qos-st-set-ctr st1 ctr streak) w task now)))))))
+
+  ;; Re-offer queued work to each worker in ws (each is parked again when nothing suits it).
+  (def- (qos-assign-all a r) ((st (QosSt a r)) (ws (list (pid (QosWorkerCmd a r)))) (cls sym)) -> (QosSt a r) (!io !actors !try)
+    (if (null ws) st (qos-assign-all (qos-assign st (car ws) cls) (cdr ws) cls)))
+
+  ;; Re-offer queued work to every idle worker of the given classes, in order.
+  (def- (qos-pump-classes a r) ((st (QosSt a r)) (cs (list sym))) -> (QosSt a r) (!io !actors !try)
+    (if (null cs)
+      st
+      (let* ((cls (car cs))
+             (ws (qos-idle-of st cls))
+             (st1 (qos-st-set-workers st (put (qosst-idle st) cls nil) (qosst-busy st) (qosst-classes st))))
+        (qos-pump-classes (qos-assign-all st1 ws cls) (cdr cs)))))
+
+  ;; Dispatch queued work onto idle eligible workers (dedicated lanes first, then general workers);
+  ;; run after a task changes lane so an idle reserved worker picks it up at once.
+  (def- (qos-pump a r) ((st (QosSt a r))) -> (QosSt a r) (!io !actors !try)
+    (qos-pump-classes st (list ':high ':normal ':low ':any)))
+
+  ;; Lane worker loop: run worker-fn on each task and report the result (and the observed wait) to
+  ;; the dispatcher, which relays the single terminal reply to the submitter.
+  (def- (qos-worker-loop a r !e) ((sched (pid (QosCmd a r))) (worker-fn (fn (a) r !e))) -> sym (!io !actors !e)
+    (let (((me (pid (QosWorkerCmd a r))) (self)))
+      (recv-match
+        ((QosRun task)
+         (let* ((t0 (sys-time-ns))
+                (v (funcall worker-fn (qostask-arg task)))
+                (t1 (sys-time-ns)))
+           (send sched (QosResult me (qostask-id task) v (fx- t0 (qostask-submit-ns task)) (fx- t1 t0)))
+           (qos-worker-loop sched worker-fn)))
+        (_ (qos-worker-loop sched worker-fn)))))
+
+  ;; Spawn one worker linked to the exit-trapping dispatcher.
+  (def- (qos-spawn-worker a r !e) ((sched (pid (QosCmd a r))) (worker-fn (fn (a) r !e))) -> (pid (QosWorkerCmd a r)) (!io !actors !e)
+    (let (((w (pid (QosWorkerCmd a r))) (spawn (lambda () (qos-worker-loop sched worker-fn)) nil)))
+      (sup/link w)
+      w))
+
+  ;; Spawn n workers of class cls, registering each and offering it queued work.
+  (def- (qos-add-workers a r !e) ((st (QosSt a r)) (sched (pid (QosCmd a r))) (worker-fn (fn (a) r !e))
+                                  (cls sym) (n i64)) -> (QosSt a r) (!io !actors !try !e)
+    (if (fx<= n 0)
+      st
+      (let* ((w (qos-spawn-worker sched worker-fn))
+             (st1 (qos-st-set-workers st (qosst-idle st) (qosst-busy st) (put (qosst-classes st) w cls))))
+        (qos-add-workers (qos-assign st1 w cls) sched worker-fn cls (fx- n 1)))))
+
+  ;; Pick an idle worker able to run a task of lane: a dedicated lane worker first, then a general one.
+  ;; Returns (pair class-or-nil worker-list).
+  (def- (qos-find-idle a r) ((st (QosSt a r)) (lane sym)) -> (pair (? sym) (list (pid (QosWorkerCmd a r))))
+    (let ((ded (qos-idle-of st lane)))
+      (if (not (null ded))
+        (cons lane ded)
+        (let ((gen (qos-idle-of st ':any)))
+          (if (null gen) (cons nil nil) (cons ':any gen))))))
+
+  ;; Admit one submitted task under the next id: acknowledge the submitter (QosSubmitted), then
+  ;; dispatch it to a suitable idle worker, append it to its lane queue, or reject it with QosFailed
+  ;; (counter "rejected") when that queue already holds `cap` tasks. A submit stamp ahead of the
+  ;; dispatcher's clock is clamped to now, so reported waits are never negative.
+  (def- (qos-admit a r) ((st0 (QosSt a r)) (ref i64) (task0 (QosTask a r))) -> (QosSt a r) (!io !actors !try)
+    (let* ((now (sys-time-ns))
+           (task (if (fx> (qostask-submit-ns task0) now)
+                   (make-qostask (qostask-id task0) (qostask-lane task0) (qostask-arg task0) (qostask-reply-to task0) now)
+                   task0))
+           (lane (qostask-lane task))
+           (id (qostask-id task))
+           (from (qostask-reply-to task))
+           (st (qos-st-set-ids (qos-st-bump st0 (cat "submitted." (qos-lane-key lane))) id (qosst-abandoned st0)))
+           (hit (qos-find-idle st lane))
+           (cls (car hit)))
+      (cond
+        ((and (null cls) (fx>= (qosqueue-n (qos-st-queue st lane)) (qosst-cap st)))
+         (qos-send from (QosSubmitted ref id nil))
+         (qos-send-failed task)
+         (qos-st-bump st "rejected"))
+        ((null cls)
+         (qos-send from (QosSubmitted ref id t))
+         (qos-st-set-queue st lane (qos-q-push (qos-st-queue st lane) task)))
+        (t
+         (qos-send from (QosSubmitted ref id t))
+         (let* ((ws (cdr hit))
+                (st2 (qos-st-set-workers st (put (qosst-idle st) cls (cdr ws)) (qosst-busy st) (qosst-classes st))))
+           (qos-dispatch st2 (car ws) task (sys-time-ns)))))))
+
+  ;; Remove a queued task by id owned by owner (when non-nil) from whichever lane holds it.
+  (def- (qos-remove-any-for a r) ((st (QosSt a r)) (id i64) (owner (? (pid (QosReply r)))))
+    -> (pair (? (QosTask a r)) (QosSt a r))
+    (let ((h (qos-q-remove-for (qosst-hi st) id owner)))
+      (if (not (null (car h)))
+        (cons (car h) (qos-st-set-queue st ':high (cdr h)))
+        (let ((n (qos-q-remove-for (qosst-nm st) id owner)))
+          (if (not (null (car n)))
+            (cons (car n) (qos-st-set-queue st ':normal (cdr n)))
+            (let ((l (qos-q-remove-for (qosst-lo st) id owner)))
+              (if (not (null (car l)))
+                (cons (car l) (qos-st-set-queue st ':low (cdr l)))
+                (cons nil st))))))))
+
+  ;; Move a queued task owned by from (its submitter, like a cancel) to another lane, keeping its submit
+  ;; stamp and honoring the target lane cap; (pair outcome new-state) with outcome :moved, :same,
+  ;; :capped, or :missing (also for another actor's task, so ids cannot be hijacked).
+  (def- (qos-reprio a r) ((st (QosSt a r)) (id i64) (lane sym) (from (pid (QosReply r)))) -> (pair sym (QosSt a r))
+    (let* ((rm (qos-remove-any-for st id from))
+           (found (car rm)))
+      (cond
+        ((null found) (cons ':missing st))
+        ((eq (qostask-lane found) lane) (cons ':same st))
+        ((fx>= (qosqueue-n (qos-st-queue st lane)) (qosst-cap st)) (cons ':capped (qos-st-bump st "reprio_rejected")))
+        (t
+         (let* ((st1 (qos-st-bump (cdr rm) "reprioritized"))
+                (moved (make-qostask (qostask-id found) lane (qostask-arg found)
+                         (qostask-reply-to found) (qostask-submit-ns found))))
+           (cons ':moved (qos-st-set-queue st1 lane (qos-q-push (qos-st-queue st1 lane) moved))))))))
+
+  ;; True when some busy worker in ws runs the task with id owned by owner.
+  (def- (qos-busy-id-for-p a r) ((ws (list (pid (QosWorkerCmd a r)))) (busy (map (pid (QosWorkerCmd a r)) (QosTask a r)))
+                                 (id i64) (owner (pid (QosReply r)))) -> bool
+    (cond
+      ((null ws) nil)
+      ((let ((tsk (get busy (car ws))))
+         (and (fx= (qostask-id tsk) id) (equal (qostask-reply-to tsk) owner)))
+       t)
+      (t (qos-busy-id-for-p (cdr ws) busy id owner))))
+
+  ;; Count all idle workers across classes.
+  (def- (qos-idle-count a r) ((idle (map sym (list (pid (QosWorkerCmd a r)))))) -> i64
+    (fx+ (fx+ (len (get-or idle ':any nil)) (len (get-or idle ':high nil)))
+         (fx+ (len (get-or idle ':normal nil)) (len (get-or idle ':low nil)))))
+
+  ;; Telemetry snapshot of the dispatcher state.
+  (def- (qos-snapshot a r) ((st (QosSt a r))) -> QosStats
+    (put (put (put (put (put (put (put (qosst-ctr st)
+      "queued.high" (qosqueue-n (qosst-hi st)))
+      "queued.normal" (qosqueue-n (qosst-nm st)))
+      "queued.low" (qosqueue-n (qosst-lo st)))
+      "workers" (len (qosst-classes st)))
+      "idle" (qos-idle-count (qosst-idle st)))
+      "abandoned" (len (qosst-abandoned st)))
+      "cap" (qosst-cap st)))
+
+  ;; Reply QosFailed to every task in a list.
+  (def- (qos-fail-list a r) ((xs (list (QosTask a r)))) -> bool (!actors !try)
+    (if (null xs)
+      t
+      (progn
+        (qos-send-failed (car xs))
+        (qos-fail-list (cdr xs)))))
+
+  ;; Fail every queued task of a queue.
+  (def- (qos-fail-queue a r) ((q (QosQueue a r))) -> bool (!actors !try)
+    (progn
+      (qos-fail-list (qosqueue-front q))
+      (qos-fail-list (reverse (qosqueue-back q)))))
+
+  ;; Remove one pid from a worker list.
+  (def- (qos-remove-pid a r) ((ws (list (pid (QosWorkerCmd a r)))) (w (pid (QosWorkerCmd a r)))
+                              (acc (list (pid (QosWorkerCmd a r))))) -> (list (pid (QosWorkerCmd a r)))
+    (cond
+      ((null ws) (reverse acc))
+      ((equal (car ws) w) (qos-remove-pid (cdr ws) w acc))
+      (t (qos-remove-pid (cdr ws) w (cons (car ws) acc)))))
+
+  ;; Complete the task worker w reported: relay QosDone to its submitter unless the caller abandoned
+  ;; it, count it done, and mark w no longer busy. A stale or duplicate report changes nothing.
+  (def- (qos-complete a r) ((st (QosSt a r)) (w (pid (QosWorkerCmd a r))) (id i64) (v r)
+                            (wait i64) (run i64)) -> (pair bool (QosSt a r)) (!actors !try)
+    (let ((busy (qosst-busy st)))
+      (if (and (has busy w) (fx= (qostask-id (get busy w)) id))
+        (let* ((tk (get busy w))
+               (abd (qosst-abandoned st))
+               (lane (qostask-lane tk)))
+          (if (has abd id) nil (qos-send (qostask-reply-to tk) (QosDone (qos-me) id lane v wait run)))
+          (cons t (qos-st-set-ids
+                    (qos-st-set-workers (qos-st-bump st (cat "done." (qos-lane-key lane)))
+                      (qosst-idle st) (del busy w) (qosst-classes st))
+                    (qosst-seq st) (del abd id))))
+        (cons nil st))))
+
+  ;; Fail the task held by a dead (or abandoned-at-stop) worker w: QosFailed unless its caller already
+  ;; gave up, counted "failed"; w is no longer busy.
+  (def- (qos-fail-busy a r) ((st (QosSt a r)) (w (pid (QosWorkerCmd a r)))) -> (QosSt a r) (!actors !try)
+    (let ((busy (qosst-busy st)))
+      (if (has busy w)
+        (let* ((tk (get busy w))
+               (id (qostask-id tk))
+               (abd (qosst-abandoned st)))
+          (if (has abd id) nil (qos-send-failed tk))
+          (qos-st-set-ids
+            (qos-st-set-workers (qos-st-bump st "failed") (qosst-idle st) (del busy w) (qosst-classes st))
+            (qosst-seq st) (del abd id)))
+        st)))
+
+  ;; Forget a dead worker: drop it from its idle list and the class map.
+  (def- (qos-forget-worker a r) ((st (QosSt a r)) (w (pid (QosWorkerCmd a r)))) -> (QosSt a r)
+    (let* ((cls (get-or (qosst-classes st) w ':any))
+           (idle (qosst-idle st)))
+      (qos-st-set-workers st (put idle cls (qos-remove-pid (get-or idle cls nil) w nil))
+        (qosst-busy st) (del (qosst-classes st) w))))
+
+  ;; Fail the tasks of every worker in ws.
+  (def- (qos-fail-all-busy a r) ((st (QosSt a r)) (ws (list (pid (QosWorkerCmd a r))))) -> (QosSt a r) (!actors !try)
+    (if (null ws) st (qos-fail-all-busy (qos-fail-busy st (car ws)) (cdr ws))))
+
+  ;; Send an untrappable kill to every worker (they stay linked, so each death is reported back).
+  (def- (qos-kill-all a r) ((ws (list (pid (QosWorkerCmd a r))))) -> bool !actors
+    (if (null ws)
+      t
+      (progn
+        (sup/exit-actor (car ws) 'kill)
+        (qos-kill-all (cdr ws)))))
+
+  ;; Answer a cancel from a qos-call that timed out: only the task's submitter (reply-to == from)
+  ;; may cancel it; a queued task is dropped silently (:removed), an in-flight task is marked so its
+  ;; result is discarded (:abandoned), anything else is :gone.
+  (def- (qos-on-cancel a r) ((st (QosSt a r)) (ref i64) (id i64) (from (pid (QosReply r)))) -> (QosSt a r) (!actors !try)
+    (let ((rm (qos-remove-any-for st id from)))
+      (cond
+        ((not (null (car rm)))
+         (qos-send from (QosCancelAck ref ':removed))
+         (qos-st-bump (cdr rm) "canceled"))
+        ((qos-busy-id-for-p (map-keys (qosst-busy st)) (qosst-busy st) id from)
+         (qos-send from (QosCancelAck ref ':abandoned))
+         (qos-st-set-ids st (qosst-seq st) (put (qosst-abandoned st) id t)))
+        (t
+         (qos-send from (QosCancelAck ref ':gone))
+         st))))
+
+  ;; After stop: reject every message already queued (submits get QosSubmitted nil plus QosFailed,
+  ;; controls get negative acks), collecting extra stop requesters; ends when the mailbox is empty.
+  (def- (qos-stop-drain a r) ((st (QosSt a r)) (stoppers (list (pair i64 (pid (QosReply r))))))
+    -> (list (pair i64 (pid (QosReply r)))) (!io !actors !try)
+    (recv-match
+      ((QosSubmit ref lane _ from _)
+       (let ((id (fx+ (qosst-seq st) 1)))
+         (qos-send from (QosSubmitted ref id nil))
+         (qos-send from (QosFailed (qos-me) id (qos-lane-norm lane)))
+         (qos-stop-drain (qos-st-set-ids st id (qosst-abandoned st)) stoppers)))
+      ((QosSetPrio ref _ _ from)
+       (qos-send from (QosPrioAck ref nil))
+       (qos-stop-drain st stoppers))
+      ((QosCancel ref _ from)
+       (qos-send from (QosCancelAck ref ':gone))
+       (qos-stop-drain st stoppers))
+      ((QosAddLane ref _ _ from)
+       (qos-send from (QosLaneAck ref -1))
+       (qos-stop-drain st stoppers))
+      ((QosStatsReq ref from)
+       (qos-send from (QosStatsAck ref (qos-snapshot st)))
+       (qos-stop-drain st stoppers))
+      ((QosSchedStop ref from) (qos-stop-drain st (cons (cons ref from) stoppers)))
+      (_ (qos-stop-drain st stoppers))
+      ((:after 0) stoppers)))
+
+  ;; Acknowledge every stop requester with whether all workers were confirmed dead.
+  (def- (qos-ack-stoppers r) ((xs (list (pair i64 (pid (QosReply r))))) (clean bool)) -> bool (!actors !try)
+    (if (null xs)
+      t
+      (progn
+        (qos-send (cdr (car xs)) (QosStopAck (car (car xs)) clean))
+        (qos-ack-stoppers (cdr xs) clean))))
+
+  ;; Wait (until deadline-ns) for every killed worker's exit report, relaying results that raced the
+  ;; kill, so each task gets exactly one terminal outcome; then drain the mailbox and acknowledge.
+  (def- (qos-stop-wait a r) ((st (QosSt a r)) (deadline i64) (stoppers (list (pair i64 (pid (QosReply r))))))
+    -> sym (!io !actors !try)
+    (if (fx= (len (qosst-classes st)) 0)
+      (progn (qos-ack-stoppers (qos-stop-drain st stoppers) t) 'stopped)
+      (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000)))
+        (recv-match
+          ((QosResult w id v wait run) (qos-stop-wait (cdr (qos-complete st w id v wait run)) deadline stoppers))
+          ((list 'exit dead _) :when (and (pidp dead) (has (qosst-classes st) dead))
+           (qos-stop-wait (qos-forget-worker (qos-fail-busy st dead) dead) deadline stoppers))
+          ((QosSchedStop ref from) (qos-stop-wait st deadline (cons (cons ref from) stoppers)))
+          ((:after (if (fx< left 0) 0 left))
+           (let ((st1 (qos-fail-all-busy st (map-keys (qosst-busy st)))))
+             (qos-ack-stoppers (qos-stop-drain st1 stoppers) nil)
+             'stopped))))))
+
+  ;; Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits.
+  (def- (qos-stop-begin a r) ((st (QosSt a r)) (ref i64) (from (pid (QosReply r)))) -> sym (!io !actors !try)
+    (qos-fail-queue (qosst-hi st))
+    (qos-fail-queue (qosst-nm st))
+    (qos-fail-queue (qosst-lo st))
+    (qos-kill-all (map-keys (qosst-classes st)))
+    (qos-stop-wait (qos-st-set-queues st (qos-q-empty) (qos-q-empty) (qos-q-empty))
+      (fx+ (sys-time-ns) 5000000000) (list (cons ref from))))
+
+  ;; Dispatcher recv-match TCO loop: admission, results, reprioritization (with immediate dispatch),
+  ;; cancellation, lane growth, telemetry, crash replacement (an in-flight task of a crashed worker
+  ;; gets QosFailed), and stop.
+  (def- (qos-sched-loop a r !e) ((me (pid (QosCmd a r))) (worker-fn (fn (a) r !e)) (st (QosSt a r))) -> sym (!io !actors !try !e)
+    (recv-match
+      ((QosSubmit ref lane arg from sub-ns)
+       (qos-sched-loop me worker-fn
+         (qos-admit st ref (make-qostask (fx+ (qosst-seq st) 1) (qos-lane-norm lane) arg from sub-ns))))
+      ((QosResult w id v wait run)
+       (let ((c (qos-complete st w id v wait run)))
+         (qos-sched-loop me worker-fn
+           (if (car c) (qos-assign (cdr c) w (get-or (qosst-classes st) w ':any)) (cdr c)))))
+      ((QosSetPrio ref id lane from)
+       (let* ((rp (qos-reprio st id (qos-lane-norm lane) from))
+              (out (car rp)))
+         (qos-send from (QosPrioAck ref (or (eq out ':moved) (eq out ':same))))
+         (qos-sched-loop me worker-fn (if (eq out ':moved) (qos-pump (cdr rp)) (cdr rp)))))
+      ((QosCancel ref id from) (qos-sched-loop me worker-fn (qos-on-cancel st ref id from)))
+      ((QosAddLane ref lane n from)
+       (let* ((cls (if (eq lane ':any) ':any (qos-lane-norm lane)))
+              (st1 (qos-add-workers st me worker-fn cls n)))
+         (qos-send from (QosLaneAck ref (len (qosst-classes st1))))
+         (qos-sched-loop me worker-fn st1)))
+      ((QosStatsReq ref from)
+       (qos-send from (QosStatsAck ref (qos-snapshot st)))
+       (qos-sched-loop me worker-fn st))
+      ((QosSchedStop ref from) (qos-stop-begin st ref from))
+      ((list 'exit dead _)
+       (if (and (pidp dead) (has (qosst-classes st) dead))
+         (let* ((cls (get (qosst-classes st) dead))
+                (st1 (qos-forget-worker (qos-fail-busy st dead) dead)))
+           (qos-sched-loop me worker-fn (qos-add-workers st1 me worker-fn cls 1)))
+         (qos-sched-loop me worker-fn st)))
+      (_ (qos-sched-loop me worker-fn st))))
+
+  ;; Start a QoS dispatcher with `general` workers serving all lanes by priority, `reserved` workers
+  ;; dedicated to :high, aging-ms (>= 1) before a waiting :normal/:low head is promoted, `burst` (>= 1)
+  ;; consecutive higher-lane picks before a lower lane is served, and at most `cap` (>= 1) queued tasks
+  ;; per lane. With rt-qos enabled and ALIEN_ACR_PIN_WORKERS=1 the dispatcher first pins every
+  ;; scheduler OS thread to its own allowed CPU (stats key "pinned": thread count, or -1 on failure).
+  (def (qos-sched-start-capped a r !e) ((general i64) (reserved i64) (aging-ms i64) (burst i64) (cap i64)
+                                        (worker-fn (fn (a) r !e))) -> (pid (QosCmd a r)) (!io !fs-ro !exec !try !actors !e)
+    (let* ((cfg (qos-config))
+           (ng (if (fx< general 1) 1 general))
+           (nr (if (fx< reserved 0) 0 reserved))
+           (age (fx* (qos-bounded-ms (if (fx< aging-ms 1) 1 aging-ms)) 1000000))
+           (bst (if (fx< burst 1) 1 burst))
+           (lcap (if (fx< cap 1) 1 cap)))
+      (spawn (lambda ()
+        (sup/trap-exit t)
+        (let* (((me (pid (QosCmd a r))) (self))
+               ;; Pin from inside the dispatcher, once the scheduler OS threads exist.
+               (pinned (if (qosconfig-pin-workers cfg)
+                         (match (qos-pin-workers) ((res/Ok ps) (len ps)) ((res/Err _) -1))
+                         0))
+               (st0 (make-qosst (qos-q-empty) (qos-q-empty) (qos-q-empty) (map) (map) (map)
+                      (put (map) "pinned" pinned) 0 age bst lcap 0 (map)))
+               (st1 (qos-add-workers st0 me worker-fn ':any ng))
+               (st2 (qos-add-workers st1 me worker-fn ':high nr)))
+          (qos-sched-loop me worker-fn st2)))
+        nil)))
+
+  ;; qos-sched-start-capped with the default per-lane cap of 65536 queued tasks.
+  (def (qos-sched-start-opts a r !e) ((general i64) (reserved i64) (aging-ms i64) (burst i64)
+                                      (worker-fn (fn (a) r !e))) -> (pid (QosCmd a r)) (!io !fs-ro !exec !try !actors !e)
+    (qos-sched-start-capped general reserved aging-ms burst 65536 worker-fn))
+
+  ;; Start a QoS dispatcher with default policy: 1 reserved :high worker, 5 ms aging, burst 8.
+  (def (qos-sched-start a r !e) ((workers i64) (worker-fn (fn (a) r !e))) -> (pid (QosCmd a r)) (!io !fs-ro !exec !try !actors !e)
+    (qos-sched-start-opts workers 1 5 8 worker-fn))
+
+  ;; Emit a recv-match over all 6 synchronous QosReply control variants matching ref with after-clause.
+  (defmacro qos-recv-ctl (ref after-ms after-body)
+    (let* ((ctors (list (list 'QosSubmitted 'r2 'a 'b)
+                        (list 'QosPrioAck 'r2 'a)
+                        (list 'QosCancelAck 'r2 'a)
+                        (list 'QosStatsAck 'r2 'a)
+                        (list 'QosLaneAck 'r2 'a)
+                        (list 'QosStopAck 'r2 'a)))
+           (mk (lambda (self xs acc)
+                 (if (null xs)
+                   (reverse (cons (list (list ':after after-ms) after-body) acc))
+                   (self self (cdr xs)
+                     (cons (list (car xs) ':when (list 'fx= 'r2 ref) (car xs)) acc))))))
+      (cons 'recv-match (mk mk ctors nil))))
+
+  ;; Emit a recv-match over terminal QosDone/QosFailed replies from sched matching id with after-clause.
+  (defmacro qos-recv-term (sched id after-ms after-body)
+    (let ((guard (list 'and (list 'equal 's sched) (list 'or (list 'fx< id 0) (list 'fx= 'i id)))))
+      (list 'recv-match
+        (list (list 'QosDone 's 'i 'l 'v 'w 'x) ':when guard (list 'cons '':ok (list 'QosDone 's 'i 'l 'v 'w 'x)))
+        (list (list 'QosFailed 's 'i 'l) ':when guard (list 'cons '':ok (list 'QosFailed 's 'i 'l)))
+        (list (list ':after after-ms) after-body))))
+
+  ;; Emit a synchronous dispatcher control RPC: send msg-form (using __ref and __me), await reply, extract pat.
+  (defmacro qos-sched-rpc (sched msg-form default pat expr)
+    (list 'let* (list (list (list '__me (list 'pid (list 'QosReply 'r))) '(self))
+                      (list '__ref (list 'qos-fresh-ref)))
+      (list 'send sched msg-form)
+      (list 'let (list (list (list '__rep (list '? (list 'QosReply 'r))) (list 'qos-ctl-wait sched '__ref 25)))
+        (list 'if '(null __rep)
+          default
+          (list 'match '__rep (list pat expr) (list '_ default))))))
+
+  ;; Take an already-queued dispatcher reply for ref without waiting, or nil.
+  (def- (qos-ctl-drain r) ((ref i64)) -> (? (QosReply r)) !actors
+    (qos-recv-ctl ref 0 nil))
+
+  ;; Wait for the dispatcher's reply to ref, probing its liveness after each quiet slice; nil once
+  ;; the dispatcher is gone with no reply queued (a live dispatcher always answers).
+  (def- (qos-ctl-wait a r) ((sched (pid (QosCmd a r))) (ref i64) (slice i64)) -> (? (QosReply r)) (!io !actors)
+    (qos-recv-ctl ref slice
+      (if (qos-alive-p sched)
+        (qos-ctl-wait sched ref (qos-next-slice slice))
+        (qos-ctl-drain ref))))
+
+  ;; Submit arg on lane and return its scheduler-assigned id (strictly increasing per scheduler), or
+  ;; -1 when the scheduler is gone. The synchronous admission ack bounds each submitter to one
+  ;; in-flight submit; the terminal QosDone/QosFailed for the id later goes to the caller.
+  (def (qos-submit a r) ((sched (pid (QosCmd a r))) (lane sym) (arg a)) -> i64 (!io !actors)
+    (qos-sched-rpc sched (QosSubmit __ref (qos-lane-norm lane) arg __me (sys-time-ns)) -1 (QosSubmitted _ id _) id))
+
+  ;; Take an already-queued terminal reply from sched for id (any id when id < 0) without waiting:
+  ;; (pair :ok reply), or (pair :dead nil) when there is none.
+  (def- (qos-await-drain a r) ((sched (pid (QosCmd a r))) (id i64)) -> (pair sym (? (QosReply r))) !actors
+    (qos-recv-term sched id 0 (cons ':dead nil)))
+
+  ;; Wait until deadline (< 0: none) for sched's terminal reply to id (any id when id < 0), matching
+  ;; only that scheduler's replies and probing its liveness after each quiet slice: (pair :ok reply),
+  ;; (pair :timeout nil), or (pair :dead nil) once the dispatcher is gone with nothing queued.
+  (def- (qos-await-loop a r) ((sched (pid (QosCmd a r))) (id i64) (slice i64) (deadline i64))
+    -> (pair sym (? (QosReply r))) (!io !actors)
+    (qos-recv-term sched id (qos-slice-wait slice deadline)
+      (cond
+        ((and (fx>= deadline 0) (fx>= (sys-time-ns) deadline)) (cons ':timeout nil))
+        ((qos-alive-p sched) (qos-await-loop sched id (qos-next-slice slice) deadline))
+        (t (qos-await-drain sched id)))))
+
+  ;; Wait for sched's reply to one submitted id (any id when id < 0); nil on timeout or once the
+  ;; dispatcher is gone (timeout-ms < 0 waits until one of those, 0 only takes an already-queued reply).
+  ;; Replies from other schedulers are never taken, even when their ids collide.
+  (def (qos-await a r) ((sched (pid (QosCmd a r))) (id i64) (timeout-ms i64)) -> (? (QosReply r)) (!io !actors)
+    (cdr (qos-await-loop sched id 25 (qos-deadline timeout-ms))))
+
+  ;; Value of a QosDone reply, or nil.
+  (def- (qos-reply-val r) ((rep (QosReply r))) -> (? r)
+    (match rep
+      ((QosDone _ _ _ v _ _) v)
+      (_ nil)))
+
+  ;; After a qos-call timeout, cancel the task and settle it: once the dispatcher acks, no reply for
+  ;; id can arrive later, so a completion that raced the timeout is collected here instead of leaking
+  ;; into a later qos-await.
+  (def- (qos-call-abandon a r) ((sched (pid (QosCmd a r))) (id i64)) -> (? r) (!io !actors)
+    (let* (((me (pid (QosReply r))) (self))
+           (ref (qos-fresh-ref)))
+      (send sched (QosCancel ref id me))
+      (qos-ctl-wait sched ref 25)
+      (let (((late (? (QosReply r))) (cdr (qos-await-drain sched id))))
+        (if (null late) nil (qos-reply-val late)))))
+
+  ;; Synchronous submit: the task result, or nil on failure, timeout (a timed-out task is canceled and
+  ;; leaves no stray reply behind), or the dispatcher's death (even with timeout-ms < 0).
+  (def (qos-call a r) ((sched (pid (QosCmd a r))) (lane sym) (arg a) (timeout-ms i64)) -> (? r) (!io !actors)
+    (let ((id (qos-submit sched lane arg)))
+      (if (fx< id 0)
+        nil
+        (let* ((w (qos-await-loop sched id 25 (qos-deadline timeout-ms)))
+               ((rep (? (QosReply r))) (cdr w)))
+          (cond
+            ((not (null rep)) (qos-reply-val rep))
+            ((eq (car w) ':dead) nil)
+            (t (qos-call-abandon sched id)))))))
+
+  ;; Add count workers dedicated to lane (:high, :normal, :low, or :any for general workers);
+  ;; returns the total worker count, or -1 when the scheduler is gone or stopping.
+  (def (qos-spawn-lane a r) ((sched (pid (QosCmd a r))) (lane sym) (count i64)) -> i64 (!io !actors)
+    (qos-sched-rpc sched (QosAddLane __ref lane count __me) -1 (QosLaneAck _ c) c))
+
+  ;; Move a still-queued task to another lane, dispatching it at once if an eligible worker is idle;
+  ;; t when it was found queued and the target lane had room.
+  (def (qos-set-priority a r) ((sched (pid (QosCmd a r))) (id i64) (lane sym)) -> bool (!io !actors)
+    (qos-sched-rpc sched (QosSetPrio __ref id lane __me) nil (QosPrioAck _ f) f))
+
+  ;; Dispatcher telemetry snapshot (an empty map when the scheduler is gone).
+  (def (qos-stats a r) ((sched (pid (QosCmd a r)))) -> QosStats (!io !actors)
+    (qos-sched-rpc sched (QosStatsReq __ref __me) (map) (QosStatsAck _ s) s))
+
+  ;; Stop the dispatcher: queued tasks and tasks of killed workers get QosFailed (each task's terminal
+  ;; outcome is sent at most once), submits that raced the stop are rejected, and the ack waits for
+  ;; every worker's exit. t when all workers were confirmed dead within 5 s; nil otherwise or when the
+  ;; scheduler was already gone.
+  (def (qos-sched-stop a r) ((sched (pid (QosCmd a r)))) -> bool (!io !actors)
+    (qos-sched-rpc sched (QosSchedStop __ref __me) nil (QosStopAck _ c) c))
+
+  ;; ================================================================
+  ;; 3. Per-actor heap quotas (guarded allocator accounting + watchdog guard)
+  ;; ================================================================
+
+  ;; Usage reports sent by a metered actor to its guard: absolute used and peak bytes after every change
+  ;; (releases included), so the guard's final view is exact; over marks a refused overrun.
+  (data QosGuardMsg
+    (QosUsage (used i64) (peak i64) (over bool)))
+
+  ;; Supervisor notice delivered exactly once when a quota-guarded actor terminates (reason :normal,
+  ;; :error, :heap_quota_exceeded, :guard_down when its guard died first and the actor was killed, or
+  ;; :unknown when only a liveness probe saw it die), with its final used and peak bytes and its quota.
+  (data QosNotice
+    (QosDown (id sym) (reason sym) (used i64) (peak i64) (quota i64)))
+
+  ;; Guard-to-notifier messages: the usage shadow after each report, then the final notice fields.
+  (data QosNotifyMsg
+    (QosShadow (used i64) (peak i64))
+    (QosFinal (reason sym) (used i64) (peak i64)))
+
+  ;; Allocation meter threaded through a quota-guarded actor: charges are checked against the quota
+  ;; (invariant 0 <= used <= quota) and every change is reported to the guard.
+  (struct QosMeter
+    (guard (pid QosGuardMsg))
+    (quota i64)
+    (used i64)
+    (peak i64)
+    (charges i64))
+
+  ;; Start-up handoff from a freshly spawned quota-guarded actor to its creator.
+  (data (QosHandoff m)
+    (QosHandoffMsg (ref i64) (worker (pid m)) (guard (pid QosGuardMsg))))
+
+  ;; Handle of a quota-guarded actor: id, the actor (typed by its own protocol), and its guard.
+  (struct (QosHandle m)
+    (id sym)
+    (worker (pid m))
+    (guard (pid QosGuardMsg)))
+
+  ;; Largest fixnum, the saturation point of usage telemetry.
+  (def- qos-fix-max () -> i64 1152921504606846975)
+
+  ;; Largest of three byte counts.
+  (def- qos-max3 ((a i64) (b i64) (c i64)) -> i64
+    (let ((ab (if (fx> a b) a b))) (if (fx> ab c) ab c)))
+
+  ;; Send a usage report, retrying up to tries more times (1 ms apart) while the send raises (a full guard
+  ;; mailbox); a raised send failure never escapes. t once the runtime took the report.
+  (def- qos-report ((g (pid QosGuardMsg)) (used i64) (peak i64) (over bool) (tries i64)) -> bool (!actors !try)
+    (cond
+      ((qos-send g (QosUsage used peak over)) t)
+      ((fx<= tries 0) nil)
+      (t
+       (recv-match ((:after 1) t))
+       (qos-report g used peak over (fx- tries 1)))))
+
+  ;; Charge bytes (>= 0) against the meter. The fit test compares against the remaining capacity
+  ;; before adding, so no charge (even 2^60-1) can wrap the meter. Crossing the quota delivers the
+  ;; overrun to the guard (retrying while its mailbox is full), which kills the actor even if it
+  ;; catches the raised "heap_quota_exceeded". Every accepted charge is reported. The guard's death is
+  ;; enforced by its link to the actor (and, for an actor that traps exits, the hidden notifier's
+  ;; untrappable kill), not by charges. A negative charge raises "qos: negative byte count".
+  (def qos-charge ((m QosMeter) (bytes i64)) -> QosMeter (!actors !try)
+    (let* ((used0 (qosmeter-used m))
+           (room (fx- (qosmeter-quota m) used0)))
+      (cond
+        ((fx< bytes 0) (error "qos: negative byte count"))
+        ((fx> bytes room)
+         (let ((sat (if (fx> bytes (fx- (qos-fix-max) used0)) (qos-fix-max) (fx+ used0 bytes))))
+           (qos-report (qosmeter-guard m) sat sat t 5000)
+           (error "heap_quota_exceeded")))
+        (t
+         (let* ((used (fx+ used0 bytes))
+                (peak (if (fx> used (qosmeter-peak m)) used (qosmeter-peak m))))
+           (if (fx> bytes 0) (qos-report (qosmeter-guard m) used peak nil 0) nil)
+           (make-qosmeter (qosmeter-guard m) (qosmeter-quota m) used peak (fx+ (qosmeter-charges m) 1)))))))
+
+  ;; Return bytes (>= 0) the actor no longer retains to the meter (usage never drops below 0) and report
+  ;; the new usage; a negative count raises "qos: negative byte count", matching qos-charge.
+  (def qos-release ((m QosMeter) (bytes i64)) -> QosMeter (!actors !try)
+    (if (fx< bytes 0)
+      (error "qos: negative byte count")
+      (let ((used (if (fx> bytes (qosmeter-used m)) 0 (fx- (qosmeter-used m) bytes))))
+        (if (fx< used (qosmeter-used m)) (qos-report (qosmeter-guard m) used (qosmeter-peak m) nil 0) nil)
+        (make-qosmeter (qosmeter-guard m) (qosmeter-quota m) used (qosmeter-peak m) (qosmeter-charges m)))))
+
+  ;; True when charging bytes more would still fit the quota (nil for a negative count, matching
+  ;; qos-charge); overflow-free because it compares against the remaining capacity.
+  (def qos-check-quota ((m QosMeter) (bytes i64)) -> bool
+    (and (fx>= bytes 0) (fx<= bytes (fx- (qosmeter-quota m) (qosmeter-used m)))))
+
+  ;; Meter telemetry: "used", "peak", "quota", "remaining", "charges".
+  (def qos-quota-stats ((m QosMeter)) -> (map str i64)
+    (put (put (put (put (put (map)
+      "used" (qosmeter-used m))
+      "peak" (qosmeter-peak m))
+      "quota" (qosmeter-quota m))
+      "remaining" (fx- (qosmeter-quota m) (qosmeter-used m)))
+      "charges" (qosmeter-charges m)))
+
+  ;; Map a local exit reason onto the notice reason vocabulary.
+  (def- qos-down-reason ((why sym) (over bool)) -> sym
+    (cond
+      (over ':heap_quota_exceeded)
+      ((eq why 'normal) ':normal)
+      (t ':error)))
+
+  ;; Fold reports already queued behind the actor's exit, then hand the final notice to the notifier,
+  ;; which delivers it, so the notice still goes out exactly once if this guard dies right after.
+  (def- (qos-guard-final m) ((w (pid m)) (quota i64) (nt (pid QosNotifyMsg))
+                             (used i64) (peak i64) (over bool) (why sym)) -> sym (!actors !try)
+    (recv-match
+      ((QosUsage u p o)
+       (qos-guard-final w quota nt u (qos-max3 peak p u) (or over o (fx> u quota)) why))
+      ((:after 0)
+       (qos-send nt (QosFinal (if over ':heap_quota_exceeded why) used peak))
+       'done)))
+
+  ;; Guard watchdog loop: trapping the exit of the actor it is linked to, it tracks reported usage
+  ;; (mirroring it to the notifier), kills the actor on overrun, and finalizes once it exits. A
+  ;; liveness probe after 5 s of silence covers an exit notice the runtime dropped on a full mailbox.
+  (def- (qos-guard-loop m) ((w (pid m)) (quota i64) (nt (pid QosNotifyMsg))
+                            (used i64) (peak i64) (over bool)) -> sym (!io !actors !try)
+    (recv-match
+      ((QosUsage u p o)
+       (let ((now-over (or over o (fx> u quota)))
+             (pk (qos-max3 peak p u)))
+         (if (and now-over (not over)) (sup/exit-actor w 'kill) nil)
+         (qos-send nt (QosShadow u pk))
+         (qos-guard-loop w quota nt u pk now-over)))
+      ((list 'exit p why) :when (and (pidp p) (equal p w))
+       (qos-guard-final w quota nt used peak over (qos-down-reason (if (symbolp why) why 'error) nil)))
+      (_ (qos-guard-loop w quota nt used peak over))
+      ((:after 5000)
+       (if (qos-alive-p w)
+         (qos-guard-loop w quota nt used peak over)
+         (qos-guard-final w quota nt used peak over ':unknown)))))
+
+  ;; Hidden notifier loop (its pid is never handed out): it sends the single QosDown, either the guard's
+  ;; final notice or, when the guard dies first, :guard_down with the last usage shadow after killing
+  ;; the guarded actor, which could otherwise keep running without a quota.
+  (def- (qos-notify-loop m) ((id sym) (w (pid m)) (g (pid QosGuardMsg)) (quota i64) (sup-pid (pid QosNotice))
+                             (used i64) (peak i64) (w-dead bool)) -> sym (!actors !try)
+    (recv-match
+      ((QosShadow u p) (qos-notify-loop id w g quota sup-pid u p w-dead))
+      ((QosFinal why u p)
+       (qos-send sup-pid (QosDown id why u p quota))
+       'done)
+      ((list 'down q _) :when (and (pidp q) (equal q w)) (qos-notify-loop id w g quota sup-pid used peak t))
+      ((list 'exit q _) :when (and (pidp q) (equal q g))
+       (sup/exit-actor w 'kill)
+       (if w-dead
+         t
+         (recv-match
+           ((list 'down q2 _) :when (and (pidp q2) (equal q2 w)) t)
+           ((:after 5000) t)))
+       (qos-send sup-pid (QosDown id ':guard_down used peak quota))
+       'guard-down)
+      (_ (qos-notify-loop id w g quota sup-pid used peak w-dead))))
+
+  ;; Guard entry: trap exits and link the actor (so killing the guard also kills the actor), start the
+  ;; hidden notifier, then release the actor's start gate.
+  (def- (qos-guard-start m) ((id sym) (w (pid m)) (gate (pid QosGuardMsg)) (quota i64) (sup-pid (pid QosNotice)))
+        -> sym (!io !actors !try)
+    (sup/trap-exit t)
+    (sup/link w)
+    (let* (((g (pid QosGuardMsg)) (self))
+           ((nt (pid QosNotifyMsg))
+            (spawn (lambda ()
+              (sup/trap-exit t)
+              (sup/link g)
+              (monitor w)
+              (qos-notify-loop id w g quota sup-pid 0 0 nil))
+              nil)))
+      (qos-send gate (QosUsage 0 0 nil))
+      (qos-guard-loop w quota nt 0 0 nil)))
+
+  ;; Spawn body under a heap quota (bytes; <= 0 uses ALIEN_ACR_HEAP_QUOTA_KB when rt-qos is enabled,
+  ;; else 64 MiB). A guard actor linked to the body kills it when it charges past its quota, and sup-pid
+  ;; receives (QosDown id :heap_quota_exceeded used peak quota) while siblings keep running. Normal and
+  ;; crashed exits are reported as :normal and :error; killing the guard kills the body (:guard_down).
+  (def (qos-spawn-quota m r !e) ((sup-pid (pid QosNotice)) (id sym) (quota i64)
+                                 (body (fn (QosMeter) r !e))) -> (QosHandle m) (!io !fs-ro !actors !try !e)
+    (let* ((qkb (if (fx> quota 0) 0 (qosconfig-heap-quota-kb (qos-config))))
+           (q (cond ((fx> quota 0) quota)
+                    ((fx> qkb 0) (fx* qkb 1024))
+                    (t 67108864)))
+           (ref (qos-fresh-ref))
+           ((me (pid (QosHandoff m))) (self))
+           ((w0 (pid m))
+            (spawn (lambda ()
+              (let* (((wg (pid QosGuardMsg)) (self))
+                     ((wm (pid m)) (self))
+                     ;; The guard links this actor before releasing the gate, so no exit escapes it.
+                     ((g (pid QosGuardMsg)) (spawn (lambda () (qos-guard-start id wm wg q sup-pid)) nil)))
+                (recv-match
+                  ((QosUsage _ _ _) t)
+                  ((:after 10000) (error "qos-spawn-quota: guard failed to start")))
+                (send me (QosHandoffMsg ref wm g))
+                (funcall body (make-qosmeter g q 0 0 0))))
+              nil)))
+      (recv-match
+        ((QosHandoffMsg r2 w g) :when (and (fx= r2 ref) (equal w w0)) (make-qoshandle id w g))
+        ((:after 10000) (error "qos-spawn-quota: actor failed to start")))))
+
+  ;; ================================================================
+  ;; 4. Bounded mailbox channels with watermark back-pressure
+  ;; ================================================================
+
+  ;; Outcome of a send attempt.
+  (data QosSendResult
+    (QosAccepted (depth i64))
+    (QosFull (depth i64))
+    (QosTimedOut)
+    (QosDeadConsumer)
+    (QosClosed))
+
+  ;; Outcome of a receive attempt (QosRecvDenied: another actor is the bound consumer).
+  (data (QosRecvResult v)
+    (QosGot (val v))
+    (QosEmpty)
+    (QosRecvTimedOut)
+    (QosRecvClosed)
+    (QosRecvDenied))
+
+  ;; Channel telemetry: "depth", "max_depth", "high", "low", "backpressure" (0/1), "blocked",
+  ;; "waiting" (0/1), "sent", "received", "full", "timeouts", "bp_episodes", "dead_wakes", "dropped",
+  ;; "pruned", "denied", "bind_rejected", "dead", "closed".
+  (type QosChanStats (map str i64))
+
+  ;; Replies sent by a channel broker (QosRCancelAck canceled=nil means the decision was sent first).
+  ;; QosRGot hands over an item at the same nesting depth its QosPut carried it, so any value a producer
+  ;; could send can be delivered; QosRItem carries the other receive outcomes.
+  (data (QosChanReply v)
+    (QosRSent (ref i64) (res QosSendResult))
+    (QosRGot (ref i64) (val v))
+    (QosRCancelAck (ref i64) (canceled bool))
+    (QosRItem (ref i64) (res (QosRecvResult v)))
+    (QosRStats (ref i64) (stats QosChanStats))
+    (QosRBind (ref i64) (ok bool))
+    (QosRAck (ref i64)))
+
+  ;; Commands accepted by a channel broker. Requests and cancels are matched on (ref, reply-to).
+  (data (QosChanCmd v)
+    (QosPut (ref i64) (val v) (block bool) (reply-to (pid (QosChanReply v))))
+    (QosPutCancel (ref i64) (reply-to (pid (QosChanReply v))))
+    (QosTake (ref i64) (block bool) (reply-to (pid (QosChanReply v))))
+    (QosTakeCancel (ref i64) (reply-to (pid (QosChanReply v))))
+    (QosBind (ref i64) (consumer (pid (QosChanReply v))))
+    (QosCStats (ref i64) (reply-to (pid (QosChanReply v))))
+    (QosCClose (ref i64) (reply-to (pid (QosChanReply v))))
+    (QosWatchDown (who (pid (QosChanReply v)))))
+
+  ;; Commands for a channel's death watcher (reference-counted links to parked producers and the consumer).
+  (data (QosWatchCmd v)
+    (QosWatch (who (pid (QosChanReply v))))
+    (QosUnwatch (who (pid (QosChanReply v)))))
+
+  ;; A blocked producer waiting for the depth to fall to the low watermark.
+  (struct (QosParked v)
+    (ref i64)
+    (val v)
+    (reply-to (pid (QosChanReply v))))
+
+  ;; The bound consumer's blocked take.
+  (struct (QosWaiter v)
+    (ref i64)
+    (reply-to (pid (QosChanReply v))))
+
+  ;; Broker state: item FIFO, watermarks, hysteresis flag, parked producers (two-list FIFO), the
+  ;; consumer's blocked take, the bound consumer, the death watcher, terminal flags, and counters.
+  (struct (QosChanSt v)
+    (front (list v))
+    (back (list v))
+    (depth i64)
+    (high i64)
+    (low i64)
+    (bp bool)
+    (pfront (list (QosParked v)))
+    (pback (list (QosParked v)))
+    (npark i64)
+    (waiter (? (QosWaiter v)))
+    (consumer (? (pid (QosChanReply v))))
+    (watcher (pid (QosWatchCmd v)))
+    (dead bool)
+    (closed bool)
+    (ctr (map str i64)))
+
+  ;; Emit a make-qoschanst expression replacing only the specified (:field expr) pairs on st.
+  (defmacro upd-qoschanst (st &rest updates)
+    (let* ((fields (list (cons ':front 'qoschanst-front) (cons ':back 'qoschanst-back)
+                         (cons ':depth 'qoschanst-depth) (cons ':high 'qoschanst-high)
+                         (cons ':low 'qoschanst-low) (cons ':bp 'qoschanst-bp)
+                         (cons ':pfront 'qoschanst-pfront) (cons ':pback 'qoschanst-pback)
+                         (cons ':npark 'qoschanst-npark) (cons ':waiter 'qoschanst-waiter)
+                         (cons ':consumer 'qoschanst-consumer) (cons ':watcher 'qoschanst-watcher)
+                         (cons ':dead 'qoschanst-dead) (cons ':closed 'qoschanst-closed)
+                         (cons ':ctr 'qoschanst-ctr)))
+           (find-u (lambda (self f acc-fn us)
+                     (cond
+                       ((null us) (list acc-fn st))
+                       ((eq (car (car us)) f) (car (cdr (car us))))
+                       (t (self self f acc-fn (cdr us))))))
+           (args (lambda (self fs acc)
+                   (if (null fs)
+                     (reverse acc)
+                     (self self (cdr fs) (cons (find-u find-u (car (car fs)) (cdr (car fs)) updates) acc))))))
+      (cons 'make-qoschanst (args args fields nil))))
+
+  ;; Replace the item FIFO and depth, tracking the depth high-water mark.
+  (def- (qos-cs-items v) ((st (QosChanSt v)) (front (list v)) (back (list v)) (depth i64)) -> (QosChanSt v)
+    (upd-qoschanst st (:front front) (:back back) (:depth depth)
+      (:ctr (qos-raise (qoschanst-ctr st) "max_depth" depth))))
+
+  ;; Replace the back-pressure flag and counters.
+  (def- (qos-cs-flow v) ((st (QosChanSt v)) (bp bool) (ctr (map str i64))) -> (QosChanSt v)
+    (upd-qoschanst st (:bp bp) (:ctr ctr)))
+
+  ;; Replace the parked-producer FIFO.
+  (def- (qos-cs-park v) ((st (QosChanSt v)) (pf (list (QosParked v))) (pb (list (QosParked v))) (n i64)) -> (QosChanSt v)
+    (upd-qoschanst st (:pfront pf) (:pback pb) (:npark n)))
+
+  ;; Replace the consumer's blocked take.
+  (def- (qos-cs-wait v) ((st (QosChanSt v)) (w (? (QosWaiter v)))) -> (QosChanSt v)
+    (upd-qoschanst st (:waiter w)))
+
+  ;; Replace the bound consumer and terminal flags.
+  (def- (qos-cs-term v) ((st (QosChanSt v)) (consumer (? (pid (QosChanReply v)))) (dead bool)
+                         (closed bool)) -> (QosChanSt v)
+    (upd-qoschanst st (:consumer consumer) (:dead dead) (:closed closed)))
+
+  ;; Bump one broker counter by delta.
+  (def- (qos-cs-bump v) ((st (QosChanSt v)) (k str) (delta i64)) -> (QosChanSt v)
+    (qos-cs-flow st (qoschanst-bp st) (qos-bump (qoschanst-ctr st) k delta)))
+
+  ;; All parked producers in FIFO order.
+  (def- (qos-cs-parked v) ((st (QosChanSt v))) -> (list (QosParked v))
+    (append (qoschanst-pfront st) (reverse (qoschanst-pback st))))
+
+  ;; Append one item, engaging back-pressure when the depth reaches the high watermark.
+  (def- (qos-cs-enqueue v) ((st (QosChanSt v)) (x v)) -> (QosChanSt v)
+    (let* ((d (fx+ (qoschanst-depth st) 1))
+           (st1 (qos-cs-items st (qoschanst-front st) (cons x (qoschanst-back st)) d))
+           (engage (and (not (qoschanst-bp st1)) (fx>= d (qoschanst-high st1)))))
+      (qos-cs-flow st1 (or (qoschanst-bp st1) engage)
+        (qos-bump (if engage (qos-bump (qoschanst-ctr st1) "bp_episodes" 1) (qoschanst-ctr st1)) "sent" 1))))
+
+  ;; Deliver x straight to the consumer's blocked take, or enqueue it (also when that delivery fails,
+  ;; so an accepted item is never lost).
+  (def- (qos-cs-offer v) ((st (QosChanSt v)) (x v)) -> (QosChanSt v) (!actors !try)
+    (let ((w (qoschanst-waiter st)))
+      (cond
+        ((null w) (qos-cs-enqueue st x))
+        ((qos-send (qoswaiter-reply-to w) (QosRGot (qoswaiter-ref w) x))
+         (qos-cs-bump (qos-cs-bump (qos-cs-wait st nil) "sent" 1) "received" 1))
+        (t (qos-cs-enqueue (qos-cs-wait st nil) x)))))
+
+  ;; Admit parked producers in FIFO order while back-pressure is released, releasing their watch.
+  (def- (qos-cs-admit v) ((st (QosChanSt v))) -> (QosChanSt v) (!actors !try)
+    (let* ((pf0 (qoschanst-pfront st))
+           (pf (if (null pf0) (reverse (qoschanst-pback st)) pf0))
+           (pb (if (null pf0) nil (qoschanst-pback st))))
+      (if (or (null pf) (qoschanst-bp st))
+        st
+        (let* ((p (car pf))
+               (st1 (qos-cs-offer (qos-cs-park st (cdr pf) pb (fx- (qoschanst-npark st) 1)) (qosparked-val p))))
+          (qos-send (qosparked-reply-to p) (QosRSent (qosparked-ref p) (QosAccepted (qoschanst-depth st1))))
+          (qos-send (qoschanst-watcher st) (QosUnwatch (qosparked-reply-to p)))
+          (qos-cs-admit st1)))))
+
+  ;; Persist a normalized item FIFO, so a non-empty FIFO always has a non-empty front to peek.
+  (def- (qos-cs-norm v) ((st (QosChanSt v))) -> (QosChanSt v)
+    (if (and (null (qoschanst-front st)) (not (null (qoschanst-back st))))
+      (qos-cs-items st (reverse (qoschanst-back st)) nil (qoschanst-depth st))
+      st))
+
+  ;; Pop the oldest item as (pair (list item) state), with an empty list when the FIFO is empty (so a
+  ;; nil payload is never mistaken for emptiness), releasing back-pressure at the low watermark.
+  (def- (qos-cs-pop v) ((st (QosChanSt v))) -> (pair (list v) (QosChanSt v)) (!actors !try)
+    (let* ((front0 (qoschanst-front st))
+           (front (if (null front0) (reverse (qoschanst-back st)) front0))
+           (back (if (null front0) nil (qoschanst-back st))))
+      (if (null front)
+        (cons nil st)
+        (let* ((d (fx- (qoschanst-depth st) 1))
+               (st1 (qos-cs-items st (cdr front) back d))
+               (release (and (qoschanst-bp st1) (fx<= d (qoschanst-low st1))))
+               (st2 (qos-cs-flow st1 (and (qoschanst-bp st1) (not release))
+                      (qos-bump (qoschanst-ctr st1) "received" 1))))
+          (cons (list (car front)) (if release (qos-cs-admit st2) st2))))))
+
+  ;; Wake every parked producer with res and release its watch, returning how many were woken.
+  (def- (qos-wake-parked v) ((ps (list (QosParked v))) (res QosSendResult)
+                             (watcher (pid (QosWatchCmd v))) (n i64)) -> i64 (!actors !try)
+    (if (null ps)
+      n
+      (progn
+        (qos-send (qosparked-reply-to (car ps)) (QosRSent (qosparked-ref (car ps)) res))
+        (qos-send watcher (QosUnwatch (qosparked-reply-to (car ps))))
+        (qos-wake-parked (cdr ps) res watcher (fx+ n 1)))))
+
+  ;; Wake the consumer's blocked take, if any, with res.
+  (def- (qos-wake-waiter v) ((w (? (QosWaiter v))) (res (QosRecvResult v))) -> bool (!actors !try)
+    (if (null w)
+      nil
+      (progn
+        (qos-send (qoswaiter-reply-to w) (QosRItem (qoswaiter-ref w) res))
+        t)))
+
+  ;; Remove the parked producer matching (ref, from), returning (pair found new-list).
+  (def- (qos-unpark v) ((ps (list (QosParked v))) (ref i64) (from (pid (QosChanReply v)))
+                        (pre (list (QosParked v)))) -> (pair bool (list (QosParked v)))
+    (cond
+      ((null ps) (cons nil (reverse pre)))
+      ((and (fx= (qosparked-ref (car ps)) ref) (equal (qosparked-reply-to (car ps)) from))
+       (cons t (append (reverse pre) (cdr ps))))
+      (t (qos-unpark (cdr ps) ref from (cons (car ps) pre)))))
+
+  ;; Drop every parked producer owned by a dead actor, returning (pair dropped-count kept-list).
+  (def- (qos-prune v) ((ps (list (QosParked v))) (who (pid (QosChanReply v))) (n i64)
+                       (acc (list (QosParked v)))) -> (pair i64 (list (QosParked v)))
+    (cond
+      ((null ps) (cons n (reverse acc)))
+      ((equal (qosparked-reply-to (car ps)) who) (qos-prune (cdr ps) who (fx+ n 1) acc))
+      (t (qos-prune (cdr ps) who n (cons (car ps) acc)))))
+
+  ;; Bind c as the consumer and watch it so its death wakes blocked producers.
+  (def- (qos-cs-bind v) ((st (QosChanSt v)) (c (pid (QosChanReply v)))) -> (QosChanSt v) (!actors !try)
+    (progn
+      (qos-send (qoschanst-watcher st) (QosWatch c))
+      (qos-cs-term st c (qoschanst-dead st) (qoschanst-closed st))))
+
+  ;; Telemetry snapshot of a broker.
+  (def- (qos-cs-snapshot v) ((st (QosChanSt v))) -> QosChanStats
+    (put (put (put (put (put (put (put (put (qoschanst-ctr st)
+      "depth" (qoschanst-depth st))
+      "high" (qoschanst-high st))
+      "low" (qoschanst-low st))
+      "backpressure" (if (qoschanst-bp st) 1 0))
+      "blocked" (qoschanst-npark st))
+      "waiting" (if (null (qoschanst-waiter st)) 0 1))
+      "dead" (if (qoschanst-dead st) 1 0))
+      "closed" (if (qoschanst-closed st) 1 0)))
+
+  ;; Answer one put request according to the channel state; a blocking put that must wait is parked
+  ;; and its producer watched, so a producer that dies while parked is pruned.
+  (def- (qos-cs-put v) ((st (QosChanSt v)) (ref i64) (x v) (block bool)
+                        (from (pid (QosChanReply v)))) -> (QosChanSt v) (!actors !try)
+    (cond
+      ((qoschanst-closed st)
+       (qos-send from (QosRSent ref (QosClosed)))
+       st)
+      ((qoschanst-dead st)
+       (qos-send from (QosRSent ref (QosDeadConsumer)))
+       st)
+      ((not (qoschanst-bp st))
+       (let ((st1 (qos-cs-offer st x)))
+         (qos-send from (QosRSent ref (QosAccepted (qoschanst-depth st1))))
+         st1))
+      (block
+       (qos-send (qoschanst-watcher st) (QosWatch from))
+       (qos-cs-park st (qoschanst-pfront st) (cons (make-qosparked ref x from) (qoschanst-pback st))
+         (fx+ (qoschanst-npark st) 1)))
+      (t
+       (qos-send from (QosRSent ref (QosFull (qoschanst-depth st))))
+       (qos-cs-bump st "full" 1))))
+
+  ;; Answer one take request. Only the bound consumer may take (the first taker binds when nobody
+  ;; is bound); others get QosRecvDenied. A dead or closed-and-empty channel answers QosRecvClosed.
+  ;; The oldest item is removed only once its delivery succeeded, so a failed send never loses it.
+  (def- (qos-cs-take v) ((st0 (QosChanSt v)) (ref i64) (block bool)
+                         (from (pid (QosChanReply v)))) -> (QosChanSt v) (!actors !try)
+    (let ((c (qoschanst-consumer st0)))
+      (cond
+        ((qoschanst-dead st0)
+         (qos-send from (QosRItem ref (QosRecvClosed)))
+         st0)
+        ((and (not (null c)) (not (equal c from)))
+         (qos-send from (QosRItem ref (QosRecvDenied)))
+         (qos-cs-bump st0 "denied" 1))
+        (t
+         (let* ((st (qos-cs-norm (if (and (null c) (not (qoschanst-closed st0))) (qos-cs-bind st0 from) st0)))
+                (front (qoschanst-front st)))
+           (cond
+             ((not (null front))
+              (if (qos-send from (QosRGot ref (car front))) (cdr (qos-cs-pop st)) st))
+             ((qoschanst-closed st)
+              (qos-send from (QosRItem ref (QosRecvClosed)))
+              st)
+             (block (qos-cs-wait st (make-qoswaiter ref from)))
+             (t
+              (qos-send from (QosRItem ref (QosEmpty)))
+              st)))))))
+
+  ;; React to a watched actor's death: the consumer's death drops queued items and wakes parked
+  ;; producers with QosDeadConsumer; a dead producer's parked puts are pruned.
+  (def- (qos-cs-down v) ((st (QosChanSt v)) (who (pid (QosChanReply v)))) -> (QosChanSt v) (!actors !try)
+    (let ((c (qoschanst-consumer st)))
+      (if (and (not (null c)) (equal c who) (not (qoschanst-dead st)))
+        (let* ((n (qos-wake-parked (qos-cs-parked st) (QosDeadConsumer) (qoschanst-watcher st) 0))
+               (ctr (qos-bump (qos-bump (qoschanst-ctr st) "dead_wakes" n) "dropped" (qoschanst-depth st)))
+               (st1 (qos-cs-wait (qos-cs-park (qos-cs-items st nil nil 0) nil nil 0) nil)))
+          (qos-cs-term (qos-cs-flow st1 nil ctr) c t (qoschanst-closed st1)))
+        (let ((pr (qos-prune (qos-cs-parked st) who 0 nil)))
+          (if (fx= (car pr) 0)
+            st
+            (qos-cs-bump (qos-cs-park st (cdr pr) nil (fx- (qoschanst-npark st) (car pr))) "pruned" (car pr)))))))
+
+  ;; Close: wake parked producers with QosClosed and a blocked take with QosRecvClosed; queued items
+  ;; stay receivable and the broker exits once the FIFO is empty.
+  (def- (qos-cs-close v) ((st (QosChanSt v))) -> (QosChanSt v) (!actors !try)
+    (progn
+      (qos-wake-parked (qos-cs-parked st) (QosClosed) (qoschanst-watcher st) 0)
+      (qos-wake-waiter (qoschanst-waiter st) (QosRecvClosed))
+      (qos-cs-term (qos-cs-wait (qos-cs-park st nil nil 0) nil) (qoschanst-consumer st) (qoschanst-dead st) t)))
+
+  ;; Continue the broker loop, or exit (terminating the actor and, through its link, the watcher)
+  ;; once the channel is closed and drained.
+  (def- (qos-chan-next v) ((st (QosChanSt v))) -> sym (!actors !try)
+    (if (and (qoschanst-closed st) (fx= (qoschanst-depth st) 0))
+      'closed
+      (qos-chan-loop st)))
+
+  ;; Broker recv-match TCO loop.
+  (def- (qos-chan-loop v) ((st (QosChanSt v))) -> sym (!actors !try)
+    (recv-match
+      ((QosPut ref x block from) (qos-chan-next (qos-cs-put st ref x block from)))
+      ((QosPutCancel ref from)
+       (let ((hit (qos-unpark (qos-cs-parked st) ref from nil)))
+         (qos-send from (QosRCancelAck ref (car hit)))
+         (if (car hit)
+           (progn
+             (qos-send (qoschanst-watcher st) (QosUnwatch from))
+             (qos-chan-next (qos-cs-bump (qos-cs-park st (cdr hit) nil (fx- (qoschanst-npark st) 1)) "timeouts" 1)))
+           (qos-chan-next st))))
+      ((QosTake ref block from) (qos-chan-next (qos-cs-take st ref block from)))
+      ((QosTakeCancel ref from)
+       (let* ((w (qoschanst-waiter st))
+              (hit (and (not (null w)) (fx= (qoswaiter-ref w) ref) (equal (qoswaiter-reply-to w) from))))
+         (qos-send from (QosRCancelAck ref hit))
+         (qos-chan-next (if hit (qos-cs-bump (qos-cs-wait st nil) "timeouts" 1) st))))
+      ((QosBind ref c)
+       (let ((cur (qoschanst-consumer st)))
+         (cond
+           ((or (qoschanst-dead st) (qoschanst-closed st))
+            (qos-send c (QosRBind ref nil))
+            (qos-chan-next st))
+           ((null cur)
+            (qos-send c (QosRBind ref t))
+            (qos-chan-next (qos-cs-bind st c)))
+           ((equal cur c)
+            (qos-send c (QosRBind ref t))
+            (qos-chan-next st))
+           (t
+            (qos-send c (QosRBind ref nil))
+            (qos-chan-next (qos-cs-bump st "bind_rejected" 1))))))
+      ((QosCStats ref from)
+       (qos-send from (QosRStats ref (qos-cs-snapshot st)))
+       (qos-chan-next st))
+      ((QosCClose ref from)
+       (let ((st1 (qos-cs-close st)))
+         (qos-send from (QosRAck ref))
+         (qos-chan-next st1)))
+      ((QosWatchDown who) (qos-chan-next (qos-cs-down st who)))
+      (_ (qos-chan-next st))))
+
+  ;; Unlink every watched actor.
+  (def- (qos-unlink-all v) ((ps (list (pid (QosChanReply v))))) -> bool !actors
+    (if (null ps)
+      t
+      (progn
+        (sup/unlink (car ps))
+        (qos-unlink-all (cdr ps)))))
+
+  ;; Death watcher loop: reference-counted trapped links to the consumer and parked producers report
+  ;; each death to the broker; when the broker exits the watcher unlinks everyone and exits, so a
+  ;; closed channel leaves no actor, link, or monitor behind.
+  (def- (qos-watch-loop v) ((broker (pid (QosChanCmd v))) (cnt (map (pid (QosChanReply v)) i64))) -> sym (!actors !try)
+    (recv-match
+      ((QosWatch p)
+       (let ((c (get-or cnt p 0)))
+         (if (fx= c 0) (sup/link p) nil)
+         (qos-watch-loop broker (put cnt p (fx+ c 1)))))
+      ((QosUnwatch p)
+       (let ((c (get-or cnt p 0)))
+         (cond
+           ((fx<= c 0) (qos-watch-loop broker cnt))
+           ((fx= c 1)
+            (sup/unlink p)
+            (qos-watch-loop broker (del cnt p)))
+           (t (qos-watch-loop broker (put cnt p (fx- c 1)))))))
+      ((list 'exit q _) :when (pidp q)
+       (cond
+         ((equal q broker)
+          (qos-unlink-all (map-keys cnt))
+          'done)
+         ((has cnt q)
+          (qos-send broker (QosWatchDown q))
+          (qos-watch-loop broker (del cnt q)))
+         (t (qos-watch-loop broker cnt))))
+      (_ (qos-watch-loop broker cnt))))
+
+  ;; Watcher entry: trap exits and link the broker (a broker that already exited reports noproc).
+  (def- (qos-watch-start v) ((broker (pid (QosChanCmd v)))) -> sym (!actors !try)
+    (sup/trap-exit t)
+    (sup/link broker)
+    (qos-watch-loop broker (map)))
+
+  ;; Create a bounded channel: back-pressure engages when depth reaches high (<= 0 uses
+  ;; ALIEN_ACR_MBOX_WATERMARK under rt-qos, else 1024) and releases at low (clamped below high).
+  (def (qos-chan-new v) ((high i64) (low i64)) -> (pid (QosChanCmd v)) (!fs-ro !actors !try)
+    (let* ((wm (if (fx> high 0) 0 (qosconfig-mbox-watermark (qos-config))))
+           (h (cond ((fx> high 0) high)
+                    ((fx> wm 0) wm)
+                    (t 1024)))
+           (l (cond ((fx< low 0) 0) ((fx>= low h) (fx- h 1)) (t low))))
+      (spawn (lambda ()
+        (let* (((me (pid (QosChanCmd v))) (self))
+               ((w (pid (QosWatchCmd v))) (spawn (lambda () (qos-watch-start me)) nil)))
+          (qos-chan-loop (make-qoschanst nil nil 0 h l nil nil nil 0 nil nil w nil nil (map)))))
+        nil)))
+
+  ;; Emit a recv-match over all 7 QosChanReply variants matching ref with after-clause.
+  (defmacro qos-recv-chan (ref after-ms after-body)
+    (let* ((ctors (list (list 'QosRSent 'r2 'x)
+                        (list 'QosRGot 'r2 'x)
+                        (list 'QosRCancelAck 'r2 'x)
+                        (list 'QosRItem 'r2 'x)
+                        (list 'QosRStats 'r2 'x)
+                        (list 'QosRBind 'r2 'x)
+                        (list 'QosRAck 'r2)))
+           (mk (lambda (self xs acc)
+                 (if (null xs)
+                   (reverse (cons (list (list ':after after-ms) after-body) acc))
+                   (self self (cdr xs)
+                     (cons (list (car xs) ':when (list 'fx= 'r2 ref) (list 'cons '':ok (car xs))) acc))))))
+      (cons 'recv-match (mk mk ctors nil))))
+
+  ;; Emit a synchronous channel broker RPC: send msg-form (using __ref and __me), await reply, extract pat.
+  (defmacro qos-chan-rpc (ch msg-form default pat expr)
+    (list 'let* (list (list (list '__me (list 'pid (list 'QosChanReply 'v))) '(self))
+                      (list '__ref (list 'qos-fresh-ref)))
+      (list 'send ch msg-form)
+      (list 'let (list (list '__rep (list 'cdr (list 'qos-cw-wait ch '__ref 25 -1))))
+        (list 'if '(null __rep)
+          default
+          (list 'match '__rep (list pat expr) (list '_ default))))))
+
+  ;; Take an already-queued broker reply for ref without waiting: (pair :ok reply) or (pair :dead nil).
+  (def- (qos-cw-drain v) ((ref i64)) -> (pair sym (? (QosChanReply v))) !actors
+    (qos-recv-chan ref 0 (cons ':dead nil)))
+
+  ;; Wait for the broker's next reply to ref until deadline-ns (< 0: no deadline), probing broker
+  ;; liveness after each quiet slice; the wait rounds the remaining time up, so a sub-millisecond rest
+  ;; never spins. Returns (pair :ok reply), (pair :timeout nil) only while the broker is alive, or (pair
+  ;; :dead nil) once it is gone with nothing queued (a dead broker can admit nothing further).
+  (def- (qos-cw-wait v) ((ch (pid (QosChanCmd v))) (ref i64) (slice i64) (deadline i64))
+    -> (pair sym (? (QosChanReply v))) (!io !actors)
+    (qos-recv-chan ref (qos-slice-wait slice deadline)
+      (cond
+        ((and (fx>= deadline 0) (fx>= (sys-time-ns) deadline))
+         (if (qos-alive-p ch) (cons ':timeout nil) (qos-cw-drain ref)))
+        ((qos-alive-p ch) (qos-cw-wait ch ref (qos-next-slice slice) deadline))
+        (t (qos-cw-drain ref)))))
+
+  ;; Absolute deadline timeout-ms from now (clamped against i64 overflow), or -1 to wait without one.
+  (def- qos-deadline ((timeout-ms i64)) -> i64 !io
+    (if (fx< timeout-ms 0) -1 (fx+ (sys-time-ns) (fx* (qos-bounded-ms timeout-ms) 1000000))))
+
+  ;; Send result carried by a reply, or QosClosed for anything else.
+  (def- (qos-sent-of v) ((rep (? (QosChanReply v)))) -> QosSendResult
+    (if (null rep)
+      (QosClosed)
+      (match rep
+        ((QosRSent _ x) x)
+        (_ (QosClosed)))))
+
+  ;; Receive result carried by a reply, or QosRecvClosed for anything else.
+  (def- (qos-item-of v) ((rep (? (QosChanReply v)))) -> (QosRecvResult v)
+    (if (null rep)
+      (QosRecvClosed)
+      (match rep
+        ((QosRGot _ x) (QosGot x))
+        ((QosRItem _ x) x)
+        (_ (QosRecvClosed)))))
+
+  ;; Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
+  ;; first when it already admitted or failed the put). Returns that decision, QosTimedOut only when
+  ;; the broker confirmed the put was withdrawn, or QosClosed when it died before deciding, so a
+  ;; timed-out value is never admitted behind the caller's back.
+  (def- (qos-send-settle v) ((ch (pid (QosChanCmd v))) (ref i64) (got (? QosSendResult)) (acked bool)) -> QosSendResult (!io !actors)
+    (let* ((w (qos-cw-wait ch ref 25 -1))
+           (rep (cdr w)))
+      (cond
+        ((or (not (eq (car w) ':ok)) (null rep)) (if (null got) (QosClosed) got))
+        (t
+         (match rep
+           ((QosRSent _ x) (if acked x (qos-send-settle ch ref x nil)))
+           ((QosRCancelAck _ canceled)
+            (cond
+              (canceled (QosTimedOut))
+              ((not (null got)) got)
+              (t (qos-send-settle ch ref nil t))))
+           (_ (qos-send-settle ch ref got acked)))))))
+
+  ;; Settle a canceled take, like qos-send-settle: an item the broker handed over before the cancel
+  ;; is returned, never silently consumed.
+  (def- (qos-recv-settle v) ((ch (pid (QosChanCmd v))) (ref i64) (got (? (QosRecvResult v))) (acked bool))
+    -> (QosRecvResult v) (!io !actors)
+    (let* ((w (qos-cw-wait ch ref 25 -1))
+           (rep (cdr w)))
+      (cond
+        ((or (not (eq (car w) ':ok)) (null rep)) (if (null got) (QosRecvClosed) got))
+        (t
+         (match rep
+           ((QosRGot _ x) (if acked (QosGot x) (qos-recv-settle ch ref (QosGot x) nil)))
+           ((QosRItem _ x) (if acked x (qos-recv-settle ch ref x nil)))
+           ((QosRCancelAck _ canceled)
+            (cond
+              (canceled (QosRecvTimedOut))
+              ((not (null got)) got)
+              (t (qos-recv-settle ch ref nil t))))
+           (_ (qos-recv-settle ch ref got acked)))))))
+
+  ;; Bind the calling actor as the channel's only consumer (its death wakes blocked producers with
+  ;; QosDeadConsumer); t once the broker accepted, nil when another consumer is bound, the channel
+  ;; is closed or dead, or the broker is gone.
+  (def (qos-chan-bind v) ((ch (pid (QosChanCmd v)))) -> bool (!io !actors)
+    (qos-chan-rpc ch (QosBind __ref __me) nil (QosRBind _ ok) ok))
+
+  ;; Non-blocking send: QosAccepted, QosFull while back-pressure is engaged, QosDeadConsumer, or
+  ;; QosClosed (also when the broker is gone); it never parks, so it needs no cancellation.
+  (def (qos-try-send v) ((ch (pid (QosChanCmd v))) (x v)) -> QosSendResult (!io !actors)
+    (let* (((me (pid (QosChanReply v))) (self))
+           (ref (qos-fresh-ref)))
+      (send ch (QosPut ref x nil me))
+      (qos-sent-of (cdr (qos-cw-wait ch ref 25 -1)))))
+
+  ;; Blocking send honoring back-pressure: waits (up to timeout-ms; < 0 waits forever) until the depth
+  ;; falls to the low watermark, waking immediately with QosDeadConsumer or QosClosed. QosTimedOut
+  ;; means the broker withdrew the value; a put admitted while the timeout raced reports QosAccepted.
+  (def (qos-send-backpressure v) ((ch (pid (QosChanCmd v))) (x v) (timeout-ms i64)) -> QosSendResult (!io !actors)
+    (let* (((me (pid (QosChanReply v))) (self))
+           (ref (qos-fresh-ref)))
+      (send ch (QosPut ref x t me))
+      (let ((w (qos-cw-wait ch ref 25 (qos-deadline timeout-ms))))
+        (cond
+          ((eq (car w) ':timeout)
+           (send ch (QosPutCancel ref me))
+           (qos-send-settle ch ref nil nil))
+          (t (qos-sent-of (cdr w)))))))
+
+  ;; Receive the oldest item: timeout-ms 0 polls (QosEmpty), < 0 waits forever, otherwise waits up to
+  ;; timeout-ms (QosRecvTimedOut, only once the broker withdrew the take). The first receiver becomes
+  ;; the bound consumer; other actors get QosRecvDenied. A gone broker yields QosRecvClosed.
+  (def (qos-recv v) ((ch (pid (QosChanCmd v))) (timeout-ms i64)) -> (QosRecvResult v) (!io !actors)
+    (let* (((me (pid (QosChanReply v))) (self))
+           (ref (qos-fresh-ref)))
+      (send ch (QosTake ref (not (fx= timeout-ms 0)) me))
+      (let ((w (qos-cw-wait ch ref 25 (if (fx> timeout-ms 0) (qos-deadline timeout-ms) -1))))
+        (cond
+          ((eq (car w) ':timeout)
+           (send ch (QosTakeCancel ref me))
+           (qos-recv-settle ch ref nil nil))
+          (t (qos-item-of (cdr w)))))))
+
+  ;; Channel telemetry snapshot (an empty map when the broker is gone).
+  (def (qos-chan-stats v) ((ch (pid (QosChanCmd v)))) -> QosChanStats (!io !actors)
+    (qos-chan-rpc ch (QosCStats __ref __me) (map) (QosRStats _ s) s))
+
+  ;; Close the channel: blocked producers get QosClosed, a blocked take QosRecvClosed, later sends
+  ;; fail, queued items stay receivable, and the broker (with its watcher) exits once drained.
+  ;; t once closed (including when the broker was already gone).
+  (def (qos-chan-close v) ((ch (pid (QosChanCmd v)))) -> bool (!io !actors)
+    (let* (((me (pid (QosChanReply v))) (self))
+           (ref (qos-fresh-ref)))
+      (send ch (QosCClose ref me))
+      (qos-cw-wait ch ref 25 -1)
+      t)))

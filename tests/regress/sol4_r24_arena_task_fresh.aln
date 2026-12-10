@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Every concurrent task body (pmap, pmap-vec, pfold, par-let, future) gets a fresh 64-level with-arena budget however
+;; it is scheduled: inside 60 open arenas each task still opens 10 (native pool tasks always could, while alien-eval and
+;; the native inline paths for small inputs, nested tasks and inline-forced futures counted the caller's arenas), and
+;; 65 in one task body still fails.
+(def- deep ((n i64) x) (if (= n 0) x (with-arena (deep (- n 1) x))))
+(def- tasks () (!actors !try)
+  (list (pmap (lambda (x) (deep 10 x)) '(1 2 3))
+        (pmap (lambda (x) (deep 10 x)) '(4))
+        (pmap-vec (lambda (x) (deep 10 x)) #(5 6 7))
+        (pmap-vec (lambda (x) (deep 10 x)) #(1 2 3 4 5))
+        (pfold (lambda (x) (deep 10 x)) (lambda (a b) (deep 10 (+ a b))) 0 '(1 2 3))
+        (par-let ((a (deep 10 1)) (b (deep 10 2))) (+ a b))
+        (force (future (deep 10 8)))
+        (pmap-vec (lambda (x) (pfold (lambda (y) (deep 60 y)) (lambda (a b) (+ a b)) x '(1 2))) #(10))
+        (xa-try (lambda () (pmap-vec (lambda (x) (deep 65 x)) #(1))))))
+(def- nest ((n i64)) (!actors !try) (if (= n 0) (tasks) (with-arena (nest (- n 1)))))
+(def main () (!actors !try) (nest 60))

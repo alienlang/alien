@@ -1,0 +1,270 @@
+;;; bench/ml/bench_cr5_tbe_warp.aln -- CR5-W3 ABBA benchmark of the CUDA TBE kernels: before (ALIEN_ML_TBE_FAST=0,
+;;; scalar alien_pr_tbe_* kernels) vs after (ALIEN_ML_TBE_FAST=1, warp-per-bag forward and sort-based backward).
+;;;
+;;; Workload: 26 tables x 100,000 rows x D = 64 f32, i64 indices drawn uniformly per table, bag lengths uniform in
+;;; [1, 38] (mean pooling factor 19.5), SUM pooling, batch B = 256 and B = 2048. Two daemons (one per variant) hold
+;;; identical data on the same GPU; every round measures A, B, B, A so drift and background load hit both.
+;;; Metrics per variant (median over rounds):
+;;;   fwd_gpu / bwd_gpu / train_gpu : CUDA Graph replay time per step (CUDA events inside the daemon) of TBE_FWD,
+;;;                                   in-place TBE_BWD_ADAGRAD, and TBE_FWD + TBE_BWD_ADAGRAD.
+;;;   fwd_batch                      : client wall time per TBE_FWD of one BATCH RPC with ITERS eager launches.
+;;;   fwd_rpc / train_rpc            : client wall time per step of back-to-back direct-verb RPCs (TBE_FWD + FREE;
+;;;                                   plus in-place TBE_BWD_ADAGRAD, which synchronizes), stream drained at the end.
+;;; Before timing, both variants must give bit-identical forward outputs, accumulators after one update and
+;;; forward outputs over the updated tables.
+;;;
+;;; Run from the repo root on a CUDA host (inside your exclusive GPU allocation):
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_cr5_tbe_warp.aln --run main
+;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon, else rt-build-daemon), ALIEN_BENCH_ROUNDS (ABBA rounds, default 3),
+;;;      ALIEN_BENCH_ITERS (steps per measurement, default 40), ALIEN_BENCH_BATCHES (default "256,2048"),
+;;;      ALIEN_BENCH_OUT (optional JSON results path).
+
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the benchmark with a label.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "bench_cr5_tbe_warp: " label))))
+
+;; Unwraps (ok . v) or raises with the daemon error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr5_tbe_warp " label ": " (format-sexp r)))))
+
+;; Positive integer environment setting or the default.
+(def- env-int ((name str) (dflt i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name (str dflt))))) (if (or (null v) (fx<= v 0)) dflt v)))
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Bag offsets for nb bags with lengths uniform in [1, 38] into an affine i64-vec of nb + 1 entries.
+(def- offs-fill! ((v !i64-vec) (i i64) (nb i64) (x i64) (acc i64)) -> !i64-vec
+  (if (fx> i nb) v
+    (let (((v1 !i64-vec) (put v i acc)))
+      (offs-fill! v1 (fx+ i 1) nb (lcg x) (fx+ acc (fx+ 1 (fxmod (fxshr x 8) 38)))))))
+
+;; Uniform local row ids in [0, rows) for positions [k, n).
+(def- idx-fill! ((v !i64-vec) (k i64) (n i64) (rows i64) (x i64)) -> !i64-vec
+  (if (fx>= k n) v
+    (let* ((x1 (lcg x)) (x2 (lcg x1))
+           ((v1 !i64-vec) (put v k (fxmod (fxxor (fxshl (fxshr x1 4) 15) (fxshr x2 8)) rows))))
+      (idx-fill! v1 (fx+ k 1) n rows x2))))
+
+;; Host CSR: (offsets . indices) for nt tables x b bags.
+(def- csr ((nt i64) (b i64) (rows i64) (seed i64)) -> (pair i64-vec i64-vec)
+  (let* ((nb (fx* nt b))
+         ((o !i64-vec) (offs-fill! (i64-vec-make (fx+ nb 1) 0) 0 nb (lcg seed) 0))
+         (l (i64-vec-ref o nb)))
+    (cons o (idx-fill! (i64-vec-make l 0) 0 l rows (lcg (fx+ seed 99))))))
+
+;; One variant's daemon handles for one batch size.
+(struct Var (name str) (sess rt/RtSession) (w i64) (acc i64) (dout i64) (ro i64) (bo i64) (idx i64))
+
+;; Uploads the shared CSR and creates tables / gradients on the device (FILL keeps setup off the wire).
+(def- setup! ((name str) (sess rt/RtSession) (c (pair i64-vec i64-vec)) (nt i64) (rows i64) (d i64) (b i64)) -> Var
+  (!io !fs !net !try)
+  (let (((ro !i64-vec) (i64-vec-make (fx+ nt 1) 0)))
+    (make-var name sess
+              (ok "fill w" (rt/rt-fill sess 'f32 (fx* (fx* nt rows) d) 0.01))
+              (ok "fill acc" (rt/rt-fill sess 'f32 (fx* nt rows) 0.0))
+              (ok "fill dout" (rt/rt-fill sess 'f32 (fx* (fx* b nt) d) 0.001))
+              (ok "upload ro" (rt/rt-upload-i64 sess (ro-fill! ro 0 nt rows)))
+              (ok "upload bo" (rt/rt-upload-i64 sess (car c)))
+              (ok "upload idx" (rt/rt-upload-i64 sess (cdr c))))))
+
+;; Table row offsets t * rows.
+(def- ro-fill! ((v !i64-vec) (t i64) (nt i64) (rows i64)) -> !i64-vec
+  (if (fx> t nt) v (let (((v1 !i64-vec) (put v t (fx* t rows)))) (ro-fill! v1 (fx+ t 1) nt rows))))
+
+;; Bench shape: tables, rows, dim, batch.
+(struct Shape (nt i64) (rows i64) (d i64) (b i64))
+
+;; TBE_FWD (SUM) on a variant; returns the output handle.
+(def- fwd! ((v Var) (sh Shape)) -> i64 (!io !net !try)
+  (ok "TBE_FWD" (rt/rt-tbe-fwd (var-sess v) (var-w v) (var-ro v) (var-idx v) (var-bo v) nil (shape-b sh) (shape-nt sh)
+                              (shape-d sh) 0)))
+
+;; In-place TBE_BWD_ADAGRAD (lr 0.01, eps 1e-8, no weight decay, SUM) on a variant.
+(def- bwd! ((v Var) (sh Shape)) -> bool (!io !net !try)
+  (let ((_r (ok "TBE_BWD_ADAGRAD" (rt/rt-tbe-bwd-adagrad (var-sess v) (var-w v) (var-acc v) (var-dout v) (var-ro v)
+                                                        (var-idx v) (var-bo v) nil (shape-b sh) (shape-nt sh) (shape-d sh)
+                                                        0.01 1.0e-8 0.0 0 t))))
+    t))
+
+;; Sends one raw V1 line and returns the payload of its "OK 7 <payload>" reply; any other reply fails.
+(def- raw! ((v Var) (line str)) -> str (!io !net !try)
+  (let ((r (s/trim (ok line (rt/rt-raw-rpc (var-sess v) (cat "V1 7 " line))))))
+    (check (cat line ": " r) (or (equal r "OK 7") (s/starts-with r "OK 7 ")))
+    (if (equal r "OK 7") "" (s/trim (sub r 5 (len r))))))
+
+;; CUDA Graph replay time (us) of the selected step: 1 = fwd, 2 = bwd, 3 = fwd + bwd.
+(def- graph-us ((v Var) (sh Shape) (what i64) (iters i64)) -> f64 (!io !net !try)
+  (let* ((_b (raw! v "CGRAPH_BEGIN"))
+         (h (if (fx= 2 what) 0 (fwd! v sh)))
+         (_w (if (fx= 1 what) t (bwd! v sh)))
+         (gid (s/trim (raw! v "CGRAPH_END")))
+         (_r (raw! v (cat "CGRAPH_RUN " gid " 1 " (str iters))))
+         (raw (get (ok "INFO" (rt/rt-info (var-sess v))) "last_batch_ms"))
+         (_f (raw! v (cat "CGRAPH_FREE " gid)))
+         (_h (if (fx= 2 what) t (ok "free" (rt/rt-free (var-sess v) h)))))
+    (check "last_batch_ms" (and (stringp raw) (fx> (len raw) 0)))
+    (f64* (f64 raw) 1000.0)))
+
+;; Issues n direct-verb steps (fwd, or fwd + in-place bwd), freeing each forward output once issued.
+(def- steps! ((v Var) (sh Shape) (train bool) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) t
+    (let* ((h (fwd! v sh)) (_b (if train (bwd! v sh) t)) (_f (ok "free" (rt/rt-free (var-sess v) h))))
+      (steps! v sh train (fx- n 1)))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Client wall time (us) per step of n back-to-back direct-verb steps (one RPC per op), stream drained at the end.
+(def- wall-us ((v Var) (sh Shape) (train bool) (n i64)) -> f64 (!io !net !try)
+  (let* ((_s (ok "sync" (rt/rt-sync (var-sess v))))
+         (t0 (sys-time-ns))
+         (_r (steps! v sh train n))
+         (_e (ok "sync" (rt/rt-sync (var-sess v))))
+         (t1 (sys-time-ns)))
+    (f64/ (f64/ (f64 (fx- t1 t0)) 1000.0) (f64 n))))
+
+;; n identical TBE_FWD batch op lines.
+(def- fwd-lines ((v Var) (sh Shape) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc
+    (fwd-lines v sh (fx- n 1)
+               (cons (cat "TBE_FWD h:" (str (var-w v)) " h:" (str (var-ro v)) " h:" (str (var-idx v)) " h:" (str (var-bo v))
+                          " none " (str (shape-b sh)) " " (str (shape-nt sh)) " " (str (shape-d sh)) " 0") acc))))
+
+;; Client wall time (us) per TBE_FWD of one BATCH RPC holding n launches (outputs recycled, one commit sync).
+(def- batch-us ((v Var) (sh Shape) (n i64)) -> f64 (!io !fs !net !try)
+  (let* ((lines (fwd-lines v sh n nil))
+         (_s (ok "sync" (rt/rt-sync (var-sess v))))
+         (t0 (sys-time-ns))
+         (hs (ok "BATCH" (rt/rt-batch-run (var-sess v) nil (list (fx- n 1)) lines)))
+         (t1 (sys-time-ns)))
+    (free-all! (var-sess v) hs)
+    (f64/ (f64/ (f64 (fx- t1 t0)) 1000.0) (f64 n))))
+
+;; All six metrics of one variant: (fwd_gpu bwd_gpu train_gpu fwd_batch fwd_rpc train_rpc).
+(def- measure ((v Var) (sh Shape) (iters i64)) -> (list f64) (!io !fs !net !try)
+  (list (graph-us v sh 1 iters) (graph-us v sh 2 iters) (graph-us v sh 3 iters)
+        (batch-us v sh iters) (wall-us v sh nil iters) (wall-us v sh t iters)))
+
+;; ABBA rounds: returns (samples-a . samples-b), each a list of metric lists.
+(def- abba ((a Var) (b Var) (sh Shape) (iters i64) (k i64) (sa (list any)) (sb (list any))) -> (pair (list any) (list any))
+  (!io !fs !net !try)
+  (if (fx<= k 0) (cons sa sb)
+    (let* ((m1 (measure a sh iters)) (m2 (measure b sh iters)) (m3 (measure b sh iters)) (m4 (measure a sh iters)))
+      (abba a b sh iters (fx- k 1) (cons m1 (cons m4 sa)) (cons m2 (cons m3 sb))))))
+
+;; Median of a list of f64.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v)))
+    (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Column i of the sample lists.
+(def- col ((rows (list any)) (i i64)) -> (list f64)
+  (if (null rows) nil (cons (nth i (car rows)) (col (cdr rows) i))))
+
+;; Non-negative f64 with 2 decimals.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5))) (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Prints one metric row and returns its JSON fragment.
+(def- report ((label str) (b i64) (ma f64) (mb f64)) -> str !io
+  (let ((sp (if (f64> mb 0.0) (f64/ ma mb) 0.0)))
+    (print (cat "  B=" (str b) "  " label "  before " (f2 ma) " us  after " (f2 mb) " us  speedup " (f2 sp) "x"))
+    (cat "{\"batch\":" (str b) ",\"metric\":\"" (s/trim label) "\",\"before_us\":" (f2 ma) ",\"after_us\":" (f2 mb)
+         ",\"speedup\":" (f2 sp) "}")))
+
+;; Downloads the bytes of a handle on each variant and requires them equal.
+(def- same-bytes! ((label str) (a Var) (b Var) (ha i64) (hb i64)) -> bool (!io !fs-ro !net !try)
+  (check (cat label " differ between variants")
+         (equal (ok label (rt/rt-download-bytes (var-sess a) ha)) (ok label (rt/rt-download-bytes (var-sess b) hb)))))
+
+;; Bit-identical forward outputs, accumulators after one update, and forward outputs over the updated tables.
+(def- parity! ((a Var) (b Var) (sh Shape)) -> bool (!io !fs-ro !net !try)
+  (let* ((ha (fwd! a sh)) (hb (fwd! b sh))
+         (_x (same-bytes! "forward outputs" a b ha hb))
+         (_y (list (bwd! a sh) (bwd! b sh)))
+         (_z (same-bytes! "updated accumulators" a b (var-acc a) (var-acc b)))
+         (ha2 (fwd! a sh)) (hb2 (fwd! b sh))
+         (_u (same-bytes! "forward outputs over the updated tables" a b ha2 hb2)))
+    (free-all! (var-sess a) (list ha ha2))
+    (free-all! (var-sess b) (list hb hb2))))
+
+;; Runs one batch size: setup, warm-up, parity, ABBA, report; returns JSON fragments.
+(def- run-batch ((sa rt/RtSession) (sb rt/RtSession) (bsz i64) (rounds i64) (iters i64)) -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((sh (make-shape 26 100000 64 bsz))
+         (c (csr 26 bsz 100000 (fx+ 17 bsz)))
+         (a (setup! "before" sa c 26 100000 64 bsz))
+         (b (setup! "after" sb c 26 100000 64 bsz))
+         (_p (parity! a b sh))
+         (_w (list (measure a sh 4) (measure b sh 4)))
+         (r (abba a b sh iters rounds nil nil))
+         (names (list "fwd_gpu   " "bwd_gpu   " "train_gpu " "fwd_batch " "fwd_rpc   " "train_rpc ")))
+    (print (cat "B=" (str bsz) ": L=" (str (i64-vec-len (cdr c))) " indices, " (str (fx* 2 rounds)) " samples per variant"))
+    (let ((js (report-all names (car r) (cdr r) bsz 0 nil)))
+      (free-all! sa (list (var-w a) (var-acc a) (var-dout a) (var-ro a) (var-bo a) (var-idx a)))
+      (free-all! sb (list (var-w b) (var-acc b) (var-dout b) (var-ro b) (var-bo b) (var-idx b)))
+      js)))
+
+;; Reports every metric column.
+(def- report-all ((names (list str)) (ra (list any)) (rb (list any)) (bsz i64) (i i64) (acc (list str))) -> (list str) !io
+  (if (null names) (reverse acc)
+    (report-all (cdr names) ra rb bsz (fx+ i 1)
+                (cons (report (car names) bsz (median (col ra i)) (median (col rb i))) acc))))
+
+;; Batch sizes from ALIEN_BENCH_BATCHES.
+(def- batches () -> (list i64) !exec
+  (parse-batches (s/split-str (sh/getenv-or "ALIEN_BENCH_BATCHES" "256,2048") ",") nil))
+
+;; Tail loop of batches.
+(def- parse-batches ((xs (list str)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc)
+    (let ((v (s/parse-int-strict (s/trim (car xs)))))
+      (parse-batches (cdr xs) (if (or (null v) (fx<= v 0)) acc (cons v acc))))))
+
+;; Runs every batch size.
+(def- run-all ((sa rt/RtSession) (sb rt/RtSession) (bs (list i64)) (rounds i64) (iters i64) (acc (list str))) -> (list str)
+  (!io !fs !fs-ro !net !try)
+  (if (null bs) acc (run-all sa sb (cdr bs) rounds iters (append acc (run-batch sa sb (car bs) rounds iters)))))
+
+;; Launcher exporting the variant's ALIEN_ML_TBE_FAST before exec'ing the daemon.
+(def- launcher! ((dir str) (bin str) (fast str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir (cat "daemon-fast" fast))))
+    (check "write launcher" (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_TBE_FAST=" fast "\nexec '"
+                                                       (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Starts the before / after daemons, runs the ABBA rounds and writes the optional JSON.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (daemon))
+         (dir (sh/mktemp-dir "alien-cr5-bench"))
+         (sa (ok "before daemon" (rt/rt-start (launcher! dir bin "0") "cuda")))
+         (sb (ok "after daemon" (rt/rt-start (launcher! dir bin "1") "cuda")))
+         (r (xa-try (lambda ()
+                      (print (cat "bench_cr5_tbe_warp: 26 tables x 100000 x 64 f32, pooling 19.5, GPU "
+                                  (get (ok "INFO" (rt/rt-info sa)) "device_name")))
+                      (run-all sa sb (batches) (env-int "ALIEN_BENCH_ROUNDS" 3) (env-int "ALIEN_BENCH_ITERS" 40) nil)))))
+    (rt/rt-stop sa)
+    (rt/rt-stop sb)
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (let ((out (sh/getenv-or "ALIEN_BENCH_OUT" "")))
+      (if (equal out "") t
+        (sh/write-atomic out (cat "{\"bench\":\"cr5_tbe_warp\",\"results\":[" (string-join (at r 1) ",") "]}\n") 420)))
+    (print "BENCH_CR5_TBE_WARP_DONE")
+    0))

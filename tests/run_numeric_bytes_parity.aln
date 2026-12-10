@@ -1,0 +1,186 @@
+#!/usr/bin/env alien-run
+;;; Compare native execution, source evaluation, and both emitted AIR levels against regression oracles.
+;;; From the repo root: PATH="$PWD/build:$PATH" ./tests/run_numeric_bytes_parity.aln
+
+(import sh :as sh)
+
+;; Successful cases use one shared value oracle; error cases name the AIR trap kinds (H and L).
+(def fixtures ()
+  '(("bigint_division")
+    ("integer_keys")
+    ("numeric_boundary")
+    ("numeric_gc")
+    ("fixnum_bitwise")
+    ("float_values")
+    ("bytes_binary")
+    ("bytes_endian")
+    ("bytes_patch_offset" "bounds" "bounds")
+    ("bytes_patch_index_type" "bounds" "bounds")
+    ("bytes_find_needle_type" "bounds" "bounds")
+    ("bytes_skip_index_type" "bounds" "bounds")
+    ("bytes_atom_index_type" "bounds" "bounds")
+    ("bytes_short_u32" "bounds" "bounds")
+    ("bytes_short_u64" "bounds" "bounds")
+    ("bytes_short_i64" "bounds" "bounds")
+    ("bytes_bad_concat" "type" "type")
+    ("bytes_bad_value" "type" "type")
+    ("float_le" "type" "type")
+    ("float_ge" "type" "type")
+    ("float_mixed" "type" "type")
+    ("float_mixed_eq" "type" "type")
+    ("float_int_nan" "overflow" "overflow")
+    ("float_int_inf" "overflow" "overflow")
+    ("float_int_upper" "overflow" "overflow")
+    ("float_int_lower" "overflow" "overflow")
+    ("fixnum_bitwise_bigint" "type" "int")
+    ("fixnum_shift_bigint" "type" "int")))
+
+;; Keep native modes explicit: gc64k reuses the O2 binary, unlike the corpus runner's O1+GC64K mode.
+(def native-modes ()
+  '(("o1" "-O1") ("o2" "-O2") ("a64" "--target" "aarch64-linux")))
+
+;; Keep commands bounded; test failures must not leave a stuck compiler or emulator process.
+(def invoke (argv) !exec
+  (sh/exec-cmd (append (list "timeout" "-k" "5" "120") argv) ""))
+
+;; Compare ordinary output exactly, ignoring only following backtrace lines on expected native errors.
+(def first-line (text)
+  (let ((p (bytes-find-byte text 0 10)))
+    (if (< p 0) text (sub text 0 p))))
+
+;; Match an error by diagnostic, not merely nonzero exit, so unrelated traps and signals cannot pass.
+(def check-result (label res expected trap) !io
+  (let* ((rc (at res 0))
+         (out (at res 1))
+         (err (at res 2))
+         (actual (first-line (if (equal out "") err out)))
+         (pass (cond
+                 (trap (and (= rc 1) (string-eq-at actual 0 (cat "(trap " trap " "))))
+                 ((string-eq-at expected 0 "LispError:") (and (= rc 1) (equal actual expected)))
+                 (t (and (= rc 0) (equal out (cat expected "\n")) (equal err ""))))))
+    (if pass
+      0
+      (progn
+        (print-err (cat "FAIL " label ": expected " (if trap (cat "AIR trap " trap) expected)
+                        ", rc=" (str rc) ", got " (format-sexp actual)))
+        1))))
+
+;; Produce independently compiled native binaries or verified AIR text in the caller's scratch directory.
+(def build-case (label src output flags out-flag) (!io !exec)
+  (let ((r (invoke (append (list "build/alien" "--file" src out-flag output) flags))))
+    (if (= (at r 0) 0)
+      t
+      (progn
+        (print-err (cat "FAIL " label " compilation: " (at r 1) (at r 2)))
+        nil))))
+
+;; Execute a compiled artifact at the requested GC size, optionally using qemu.
+(def run-elf (bin qemu mode call args) !exec
+  (invoke (append (if (equal mode "a64") (list qemu bin) (list bin))
+                  (if (equal mode "gc64k") '("--gc-size" "65536") nil)
+                  (list "--call" call)
+                  args)))
+
+;; Run every native mode, skipping AArch64 only when qemu is unavailable.
+(def run-native (modes src work qemu name expected errors) (!io !exec)
+  (if (null modes)
+    errors
+    (let* ((spec (car modes))
+           (mode (car spec))
+           (bin (sh/path-join work (cat name "-" mode)))
+           (label (cat name " [" mode "]"))
+           (n (cond
+                ((and (equal mode "a64") (null qemu)) 0)
+                ((not (build-case label src bin (cdr spec) "--out-elf")) 1)
+                (t (+ (check-result label (run-elf bin qemu mode "main" nil) expected nil)
+                      (if (equal mode "o2")
+                        (check-result (cat name " [gc64k]") (run-elf bin qemu "gc64k" "main" nil) expected nil)
+                        0))))))
+      (run-native (cdr modes) src work qemu name expected (+ errors n)))))
+
+;; Interpret compiler-emitted AIR, rather than hand-writing fixtures that could miss lowering bugs.
+(def run-air (name src work flag expected trap args) (!io !exec)
+  (let* ((label (cat name " [" flag "]"))
+         (ir (sh/path-join work (cat name "-" flag ".air"))))
+    (if (build-case label src ir (list flag) "--out")
+      (check-result label (invoke (append (list "build/alien-air-eval" "--file" ir "--call" "main") args)) expected trap)
+      1)))
+
+;; Read one regression oracle and exercise both interpreter levels in addition to compiled execution.
+(def run-fixtures (cases work qemu errors) (!io !fs-ro !exec)
+  (if (null cases)
+    errors
+    (let* ((spec (car cases))
+           (name (car spec))
+           (path (cat "tests/regress/r3_" name))
+           (src (cat path ".aln"))
+           (expected (first-line (read-file (cat path ".expected"))))
+           (n-native (run-native (native-modes) src work qemu name expected 0))
+           (n-eval (check-result (cat name " [eval]")
+                                (invoke (list "build/alien-eval" "--eval-file" src "--call" "main")) expected nil))
+           (n-h (run-air name src work "--emit-air" expected (nth 1 spec) nil))
+           (n-l (run-air name src work "--emit-air-l" expected (nth 2 spec) nil)))
+      (run-fixtures (cdr cases) work qemu (+ errors n-native n-eval n-h n-l)))))
+
+;; Verify exact file contents, including NUL and invalid UTF-8, plus the requested mode.
+(def check-file (label output) (!io !fs-ro !exec)
+  (if (and (sh/file-p output)
+           (equal (read-file output) (bytes-concat (list (bytes-byte 0) "é" (bytes-byte 255))))
+           (let ((r (invoke (list "stat" "-c" "%a" "--" output))))
+             (and (= (at r 0) 0) (equal (at r 1) "600\n"))))
+    0
+    (progn (print-err (cat "FAIL " label ": incorrect file bytes or mode")) 1)))
+
+;; Use fresh paths for each backend so an earlier write cannot hide a later failure.
+(def file-native (modes src work qemu errors) (!io !fs-ro !exec)
+  (if (null modes)
+    errors
+    (let* ((spec (car modes))
+           (mode (car spec))
+           (label (cat "bytes-write-file [" mode "]"))
+           (bin (sh/path-join work (cat "write-" mode)))
+           (output (cat bin ".out"))
+           (args (list "--args" (format-sexp (list output))))
+           (n (cond
+                ((and (equal mode "a64") (null qemu)) 0)
+                ((not (build-case label src bin (cdr spec) "--out-elf")) 1)
+                (t (+ (check-result label (run-elf bin qemu mode "main" args) "t" nil)
+                      (check-file label output))))))
+      (file-native (cdr modes) src work qemu (+ errors n)))))
+
+;; Native and source eval may write; AIR interpreters must fail closed and leave the path untouched.
+(def file-parity (work qemu) (!io !fs !exec)
+  (let* ((src (sh/path-join work "bytes-write.aln"))
+         (_ (write-file src "(def main (path) !fs (bytes-write-file (bytes-concat (list (bytes-byte 0) \"é\" (bytes-byte 255))) path 384))\n"))
+         (n-native (file-native (native-modes) src work qemu 0))
+         (output (sh/path-join work "eval.out"))
+         (r-eval (invoke (list "build/alien-eval" "--eval-file" src "--call" "main" "--args" (format-sexp (list output)))))
+         (denied (sh/path-join work "air-must-not-write.out"))
+         (args (list "--args" (format-sexp (list denied))))
+         (h (run-air "bytes-write-file" src work "--emit-air" "" "cap" args))
+         (l (run-air "bytes-write-file" src work "--emit-air-l" "" "cap" args)))
+    (+ n-native (check-result "bytes-write-file [eval]" r-eval "t" nil)
+       (check-file "bytes-write-file [eval]" output) h l
+       (if (sh/file-p denied)
+         (progn (print-err "FAIL bytes-write-file: AIR interpreter created an output file") 1)
+         0))))
+
+;; Use one private directory, then clean it before returning any accumulated failures.
+(def run-matrix (work qemu) (!io !fs !exec)
+  (let* ((cases (fixtures))
+         (errors (+ (run-fixtures cases work qemu 0) (file-parity work qemu))))
+    (print (cat "Numeric/bytes parity: " (str (len cases)) " regression fixtures plus binary file I/O; "
+                (str errors) " failures"))
+    (if (= errors 0) 0 1)))
+
+;; Preflight tools, report a missing emulator as skipped, and clean private scratch even on error.
+(def xa-cli-main () (!io !fs !exec !try !dyn)
+  (let ((qemu (sh/which "qemu-aarch64")))
+    (cond
+      ((not (and (sh/which "timeout") (sh/which "stat") (sh/exec-p "build/alien")
+                 (sh/exec-p "build/alien-compiler") (sh/exec-p "build/alien-eval") (sh/exec-p "build/alien-air-eval")))
+       (print-err "FAIL numeric/bytes parity: need timeout, stat, and make tools")
+       1)
+      (t
+       (if (null qemu) (print "[SKIP] numeric/bytes parity a64: qemu-aarch64 not found") nil)
+       (sh/with-temp-dir "numeric-bytes-parity" (lambda (work) (run-matrix work qemu)))))))

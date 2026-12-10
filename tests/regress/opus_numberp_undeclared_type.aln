@@ -1,0 +1,54 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Regression: undeclared type annotations must not constant-fold type predicates or drop vec guards on compiled backends.
+(defstruct pt x y)
+
+;; Untyped identity helper to pass fixnums and f64s with dynamic type `any`.
+(def id (v) v)
+
+;; Value-position type predicates on an arbitrary undeclared type annotation `zork`.
+(def preds-zork ((x zork))
+  (list (numberp x) (stringp x) (pairp x) (vecp x) (symbolp x) (functionp x) (f64p x)))
+
+;; Value-position type predicates on undeclared type annotation `number`.
+(def preds-number ((x number))
+  (list (numberp x) (stringp x) (pairp x) (vecp x) (symbolp x) (functionp x) (f64p x)))
+
+;; Branch-position type predicates on undeclared type annotation `zork`.
+(def br-zork ((x zork))
+  (list (if (numberp x) 1 0)
+        (if (vecp x) 1 0)
+        (if (stringp x) 1 0)
+        (if (pairp x) 1 0)
+        (if (symbolp x) 1 0)
+        (if (functionp x) 1 0)))
+
+;; Declared struct parameter must keep its runtime guard and valid predicate behavior.
+(def preds-pt ((p pt))
+  (list (numberp p) (vecp p)))
+
+;; Guarded `vec` callee used to verify `-O2` DCE does not assume undeclared `zork` is a `vec`.
+(def need-vec ((v vec)) 42)
+
+;; Caller passing undeclared-typed `x` into `need-vec` in a discarded binding.
+(def call-need-vec ((x zork))
+  (let ((_ (need-vec x))) 1))
+
+;; Helper returning the `xa-try` outcome tag (`ok` or `err`).
+(def tag (th) !try
+  (vec-ref (xa-try th) 0))
+
+;; Entry point exercising bignum literals, fixnums, and f64s through undeclared and declared types.
+(def main () !try
+  (list
+    (preds-zork 4611686018427387904)
+    (preds-zork (id 5))
+    (preds-zork (id (f64 "1.5")))
+    (preds-number 4611686018427387904)
+    (preds-number (id 5))
+    (preds-number (id (f64 "1.5")))
+    (br-zork 4611686018427387904)
+    (br-zork (id 5))
+    (br-zork (id (f64 "1.5")))
+    (preds-pt (make-pt 1 2))
+    (tag (lambda () (preds-pt 4611686018427387904)))
+    (tag (lambda () (call-need-vec 4611686018427387904)))))

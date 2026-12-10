@@ -1,0 +1,400 @@
+;;; tests/raytrace_regress_test.aln -- Regression checks for the adversarial review of mesh, bvh and
+;;; raytrace
+;;;
+;;; Capabilities: --strict-types --caps io,fs-ro,try (xa-try turns a raise into a FAIL line; sys-time-ns times the
+;;; n-gon check). One check per review finding: C1 duplicate PLY elements, C2 PLY vertex buffers past the vector
+;;; size, H3 quadratic ASCII PLY fans, H4 degenerate cameras, H5 the ASCII STL solid/endsolid grammar, M6 exact
+;;; writer output limits, M7 OBJ trailing comments, M8 material id 2^31 - 1, M9 SAH costs of huge scenes, M10
+;;; renders of tiny and huge scenes, M11 transforms of unvalidated meshes and PLY format detection. Every finding
+;;; has a check that fails on the library before the fixes (a raise, a wrong answer or a timeout) and passes after.
+;;; Usage:
+;;;   build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/raytrace_regress_test.aln --run main
+;;;   build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/raytrace_regress_test.aln --run heavy
+;;; `main` runs the light checks (every mode and qemu-aarch64); `heavy` runs the C2 check, which allocates about
+;;; 150 MiB.
+
+(import result :as res)
+(import mesh_core :as mc)
+(import mesh :as mesh)
+(import bvh_build :as bb)
+(import bvh :as bvh)
+(import raytrace_scene :as rs)
+(import raytrace :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; True iff r is an Err whose message equals msg.
+(def- err-is? ((r (res/Result mc/Mesh str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) (_ nil)))
+
+;; True iff r is an Ok mesh with nt triangles.
+(def- ok-tris? ((r (res/Result mc/Mesh str)) (nt i64)) -> bool
+  (match r ((res/Ok m) (fx= (mc/mesh-tri-count m) nt)) (_ nil)))
+
+;; True iff the scene build r failed.
+(def- scene-err? ((r (res/Result rs/Scene str))) -> bool
+  (match r ((res/Err _) t) (_ nil)))
+
+;; A 3-lane vector.
+(def- v3 ((x f64) (y f64) (z f64)) -> f64-vec (f64-vec-from-list (list x y z)))
+
+;; Unit cube mesh.
+(def- cube () -> mc/Mesh (mesh/mesh-box 0.0 0.0 0.0 1.0 1.0 1.0))
+
+;; Runs check f under xa-try and prints PASS or FAIL with its tag; t only when f returned t without raising.
+(def- run-check ((tag str) (f (fn () bool))) -> bool (!io !try)
+  (let* ((r (xa-try f))
+         (raised (equal (at r 0) 'err))
+         (ok (and (not raised) (equal (at r 1) t))))
+    (print (cat (if ok "PASS " "FAIL ") tag (if raised (cat " (raised " (format-sexp (at r 1)) ")") "")))
+    ok))
+
+;; Runs every (tag . check) pair in cs and returns the number of failures.
+(def- run-all ((cs (list (pair str (fn () bool)))) (fails i64)) -> i64 (!io !try)
+  (if (null cs) fails
+    (run-all (cdr cs) (if (run-check (car (car cs)) (cdr (car cs))) fails (fx+ fails 1)))))
+
+;; ---------------------------------------------------------------------------
+;; C1, C2, H3: PLY
+;; ---------------------------------------------------------------------------
+
+;; ASCII PLY header lines for a vertex element of n float x/y/z vertices.
+(def- ply-vertex-element ((n i64)) -> str
+  (cat "element vertex " (str n) "\nproperty float x\nproperty float y\nproperty float z\n"))
+
+;; C1: a second vertex or face element is rejected (it raised, or silently replaced the first, before the fix).
+(def- c1-duplicate-elements? () -> bool
+  (let ((magic "ply\nformat ascii 1.0\n") (face "element face 1\nproperty list uchar int vertex_indices\n"))
+    (and (err-is? (mesh/ply-parse (cat magic (ply-vertex-element 1) (ply-vertex-element 5) "end_header\n"
+                                       "0 0 0\n1 0 0\n2 0 0\n3 0 0\n4 0 0\n5 0 0\n"))
+                  "ply: duplicate vertex element")
+         (err-is? (mesh/ply-parse (cat magic (ply-vertex-element 3) (ply-vertex-element 2) face "end_header\n"
+                                       "0 0 0\n1 0 0\n0 1 0\n5 5 5\n6 6 6\n3 0 1 2\n"))
+                  "ply: duplicate vertex element")
+         (err-is? (mesh/ply-parse (cat magic (ply-vertex-element 3) face face "end_header\n" "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n3 0 2 1\n"))
+                  "ply: duplicate face element")
+         (ok-tris? (mesh/ply-parse (cat magic (ply-vertex-element 3) face "end_header\n" "0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n")) 1))))
+
+;; Appends n zero vertices of 3 char coordinates.
+(def- push-zero-verts ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-zero-verts (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 0) 0) 0) (fx- n 1))))
+
+;; C2: a binary PLY with 4,194,305 char x/y/z vertices (within MeshLimits) parses; the old reader allocated one
+;; 8 * nv lane buffer for all vertex attributes, past the 33,554,432-lane vector size.
+(def- c2-big-vertex-element? () -> bool
+  (let* ((nv 4194305)
+         (hdr (cat "ply\nformat binary_little_endian 1.0\nelement vertex " (str nv)
+                   "\nproperty char x\nproperty char y\nproperty char z\nend_header\n"))
+         ((sb !strbuf) (push-zero-verts (strbuf-push-str! (strbuf-new (fx+ (len hdr) (fx* 3 nv))) hdr) (fx- nv 1)))
+         (s (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 1) 2) 3))))
+    (match (mesh/ply-parse-opts s (mc/mesh-limits 5000000 100 100 100 64 67108864))
+      ((res/Ok m) (and (fx= (mc/mesh-vertex-count m) nv) (f64= (mc/mesh-vertex-x m (fx- nv 1)) 1.0)
+                       (f64= (mc/mesh-vertex-y m (fx- nv 1)) 2.0) (f64= (mc/mesh-vertex-z m (fx- nv 1)) 3.0)))
+      (_ nil))))
+
+;; Appends the indices i mod 3 for i in [i, n) as ASCII tokens.
+(def- push-cycle ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (push-cycle (strbuf-push-str! sb (if (fx= (fxmod i 3) 0) " 0" (if (fx= (fxmod i 3) 1) " 1" " 2"))) (fx+ i 1) n)))
+
+;; H3: a 32,768-corner ASCII PLY face triangulates into the right fan; main times it against a 1 s bound (the old
+;; reader rescanned the list from its start for every corner, about 6 s for this face).
+(def- h3-linear-fan? () -> bool
+  (let* ((c 32768)
+         (hdr (cat "ply\nformat ascii 1.0\n" (ply-vertex-element 3) "element face 1\nproperty list ushort int vertex_indices\nend_header\n"
+                   "0 0 0\n1 0 0\n0 1 0\n" (str c)))
+         (s (strbuf-to-str (strbuf-push-str! (push-cycle (strbuf-push-str! (strbuf-new (fx+ (len hdr) (fx* 2 c))) hdr) 0 c) "\n"))))
+    (match (mesh/ply-parse-opts s (mc/mesh-limits 100 100000 100 100 65536 67108864))
+      ((res/Ok m)
+       (and (fx= (mc/mesh-tri-count m) (fx- c 2))
+            (fx= (mc/mesh-tri-vertex m (fx- c 3) 0) 0) (fx= (mc/mesh-tri-vertex m (fx- c 3) 1) (fxmod (fx- c 2) 3))
+            (fx= (mc/mesh-tri-vertex m (fx- c 3) 2) (fxmod (fx- c 1) 3)) (fx= (mc/mesh-tri-vertex m 0 1) 1)
+            (fx= (mc/mesh-tri-vertex m 0 2) 2)))
+      (_ nil))))
+
+;; ---------------------------------------------------------------------------
+;; H4: cameras
+;; ---------------------------------------------------------------------------
+
+;; scene-make of the Cornell box with camera cam at 4 x 4 pixels.
+(def- cornell-with ((cam f64-vec)) -> (res/Result rs/Scene str)
+  (rs/scene-make (rs/cornell-mesh) (rs/cornell-materials) cam (rs/render-opts 4 4 1 2 1)))
+
+;; Look-at camera from (0, 1, 3.9) toward (0, 1, 0) with up (0, 1, 0), field of view fov and aspect a.
+(def- view ((fov f64) (a f64)) -> f64-vec
+  (rs/camera-look-at (v3 0.0 1.0 3.9) (v3 0.0 1.0 0.0) (v3 0.0 1.0 0.0) fov a))
+
+;; H4: degenerate fields of view, aspects, eye/target pairs, up vectors and raw spans are rejected by scene-make
+;; (the old builders produced finite cameras that scene-make accepted); a normal camera is still accepted.
+(def- h4-degenerate-cameras? () -> bool
+  (and (scene-err? (cornell-with (view 0.0 1.0))) (scene-err? (cornell-with (view -60.0 1.0)))
+       (scene-err? (cornell-with (view 180.0 1.0))) (scene-err? (cornell-with (view 270.0 1.0)))
+       (scene-err? (cornell-with (view (f64/ 0.0 0.0) 1.0))) (scene-err? (cornell-with (view 40.0 0.0)))
+       (scene-err? (cornell-with (view 40.0 -1.0)))
+       (scene-err? (cornell-with (rs/camera-look-at (v3 0.0 1.0 0.0) (v3 0.0 1.0 0.0) (v3 0.0 1.0 0.0) 40.0 1.0)))
+       (scene-err? (cornell-with (rs/camera-look-at (v3 0.0 1.0 3.9) (v3 0.0 1.0 0.0) (v3 0.0 0.0 1.0) 40.0 1.0)))
+       (scene-err? (cornell-with (rs/camera-look-at-tan (v3 0.0 1.0 3.9) (v3 0.0 1.0 0.0) (v3 0.0 1.0 0.0) 0.0 1.0)))
+       (scene-err? (cornell-with (f64-vec-from-list (list 0.0 1.0 3.9 -0.5 -0.5 -1.0 0.0 0.0 0.0 0.0 1.0 0.0))))
+       (scene-err? (cornell-with (f64-vec-from-list (list 0.0 1.0 3.9 -0.5 -0.5 -1.0 1.0 0.0 0.0 2.0 0.0 0.0))))
+       (scene-err? (cornell-with (f64-vec-from-list (list 0.0 1.0 3.9 -0.5 -0.5 0.0 1.0 0.0 0.0 0.0 1.0 0.0))))
+       (not (scene-err? (cornell-with (view 40.0 1.0))))))
+
+;; ---------------------------------------------------------------------------
+;; H5, M6, M7, M8: STL, writers, OBJ, material ids
+;; ---------------------------------------------------------------------------
+
+;; One ASCII STL facet.
+(def- facet () -> str "facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex 0 1 0\n endloop\nendfacet\n")
+
+;; H5: ASCII STL needs every facet inside solid ... endsolid, and a solid named "facet" is fine (the old reader
+;; accepted the first three inputs and rejected the fourth).
+(def- h5-stl-solid-grammar? () -> bool
+  (and (err-is? (mesh/stl-parse (cat "solid t\n" (facet))) "stl: missing endsolid")
+       (err-is? (mesh/stl-parse "solid") "stl: missing endsolid")
+       (err-is? (mesh/stl-parse (cat "solid t\n" (facet) "endsolid t\n" (facet))) "stl: content outside solid ... endsolid")
+       (ok-tris? (mesh/stl-parse (cat "solid facet\n" (facet) "endsolid facet\n")) 1)
+       (ok-tris? (mesh/stl-parse (cat "solid a\n" (facet) "endsolid a\nsolid b\n" (facet) "endsolid b\n")) 2)
+       (err-is? (mesh/stl-parse (cat "solid a\nsolid b\n" (facet) "endsolid b\nendsolid a\n")) "stl: solid inside a solid")))
+
+;; True iff write succeeds with an output limit of exactly its output size and fails one byte below it.
+(def- exact-limit? ((write (fn (mc/MeshLimits) (res/Result str str)))) -> bool
+  (match (write (mc/mesh-default-limits))
+    ((res/Ok s)
+     (let ((n (len s)))
+       (and (match (write (mc/mesh-limits 100 100 100 100 64 n)) ((res/Ok s2) (equal s2 s)) (_ nil))
+            (match (write (mc/mesh-limits 100 100 100 100 64 (fx- n 1))) ((res/Err _) t) (_ nil)))))
+    (_ nil)))
+
+;; M6: the ASCII writers honor max-output-bytes exactly (the old writers failed below output + 4096 bytes, so every
+;; limit up to 4096 failed).
+(def- m6-exact-output-limit? () -> bool
+  (and (exact-limit? (lambda ((l mc/MeshLimits)) (mesh/obj-write-opts (cube) l)))
+       (exact-limit? (lambda ((l mc/MeshLimits)) (mesh/stl-write-ascii-opts (cube) l)))
+       (exact-limit? (lambda ((l mc/MeshLimits)) (mesh/ply-write-ascii-opts (cube) l)))
+       (match (mesh/obj-write-opts (cube) (mc/mesh-limits 100 100 100 100 64 1000)) ((res/Ok _) t) (_ nil))))
+
+;; M7: a '#' comment after the numbers of a vt, vn or v line is ignored.
+(def- m7-obj-trailing-comment? () -> bool
+  (match (mesh/obj-parse "v 0 0 0 # a\nv 1 0 0\nv 0 1 0\nvt 0.5 # comment\nvn 0 0 1 #n\nf 1/1/1 2/1/1 3/1/1\n")
+    ((res/Ok m) (and (fx= (mc/mesh-tri-count m) 1) (f64= (f64-vec-ref (mc/mesh-uvs m) 0) 0.5)
+                     (f64= (f64-vec-ref (mc/mesh-uvs m) 1) 0.0) (f64= (f64-vec-ref (mc/mesh-normals m) 2) 1.0)))
+    (_ nil)))
+
+;; M8: material id 2147483647 (INT32_MAX) validates and round-trips through PLY.
+(def- m8-int32-max-material? () -> bool
+  (and (match (mc/mesh-validate (mc/mesh-set-material (cube) 2147483647)) ((res/Ok _) t) (_ nil))
+       (match (mesh/ply-parse (cat "ply\nformat ascii 1.0\n" (ply-vertex-element 3)
+                                   "element face 1\nproperty list uchar int vertex_indices\nproperty int material_index\n"
+                                   "end_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2 2147483647\n"))
+         ((res/Ok m) (fx= (mc/mesh-tri-mat m 0) 2147483647))
+         (_ nil))))
+
+;; ---------------------------------------------------------------------------
+;; M9, M10: scale
+;; ---------------------------------------------------------------------------
+
+;; m scaled uniformly by s about the origin.
+(def- scaled ((m mc/Mesh) (s f64)) -> mc/Mesh (mc/mesh-scale-translate m s s s 0.0 0.0 0.0))
+
+;; True iff the BVHs of a and b have the same node, leaf and depth counts and the same SAH cost.
+(def- same-tree? ((a mc/Mesh) (b mc/Mesh)) -> bool
+  (match (bb/bvh-build a)
+    ((res/Ok x)
+     (match (bb/bvh-build b)
+       ((res/Ok y) (and (fx= (bb/bvh-node-count x) (bb/bvh-node-count y)) (fx= (bb/bvh-leaf-count x) (bb/bvh-leaf-count y))
+                        (fx= (bb/bvh-depth x) (bb/bvh-depth y)) (f64= (bb/bvh-sah-cost x) (bb/bvh-sah-cost y))))
+       (_ nil)))
+    (_ nil)))
+
+;; M9: SAH costs stay finite for a 1e200 scene, and meshes scaled by 2^1023 (coordinates up to 1.3e308), 2^700 and
+;; 2^-900 build exactly the trees of the unscaled meshes (the old builder's areas overflowed to NaN or underflowed to
+;; 0, its empty boxes were +-1e308 and its centroids overflowed, so SAH splitting silently stopped).
+(def- m9-huge-scene-sah? () -> bool
+  (let ((sphere (mesh/mesh-icosphere 0.75 0.75 0.75 0.7 2)))
+    (and (match (bb/bvh-build (mesh/mesh-icosphere 0.0 0.0 0.0 1e200 2))
+           ((res/Ok b) (and (mc/f64-finite? (bb/bvh-sah-cost b)) (f64> (bb/bvh-sah-cost b) 0.0) (fx> (bb/bvh-depth b) 4)))
+           (_ nil))
+         (same-tree? sphere (scaled sphere 8.98846567431158e307))
+         (same-tree? sphere (scaled sphere 1.1830521861667747e-271))
+         (same-tree? (rs/cornell-mesh) (scaled (rs/cornell-mesh) 5.260135901548374e210)))))
+
+;; RGBA of the Cornell box scaled by s (camera scaled with it) at 8 x 6 pixels, 2 samples, depth 4, or "" on error.
+(def- cornell-rgba ((s f64)) -> str
+  (match (rs/scene-make (scaled (rs/cornell-mesh) s) (rs/cornell-materials)
+                        (rs/camera-look-at-tan (v3 0.0 s (f64* 3.9 s)) (v3 0.0 s 0.0) (v3 0.0 1.0 0.0) 0.36 (f64/ 8.0 6.0))
+                        (rs/render-opts 8 6 2 4 7))
+    ((res/Ok sc) (rt/render-rgba sc))
+    ((res/Err _) "")))
+
+;; Sum over bytes [i, n) of |a - b|.
+(def- abs-diff ((a str) (b str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (abs-diff a b (fx+ i 1) n (fx+ acc (let ((d (fx- (byte a i) (byte b i)))) (if (fx< d 0) (fx- 0 d) d))))))
+
+;; True iff a and b are equal-length RGBA images whose mean absolute byte difference is at most 2.
+(def- close-image? ((a str) (b str)) -> bool
+  (and (fx> (len a) 0) (fx= (len a) (len b)) (fx<= (abs-diff a b 0 (len a) 0) (fx* 2 (len a)))))
+
+;; M10: the Cornell box scaled by 2^-300 and 2^333 renders byte-identical to scale 1 (exact power-of-two scaling)
+;; and close to it at 1e-90 and 1e100, and scenes at 1e200 and 1e-200 (whose light area or intersection arithmetic
+;; leave the f64 range) are rejected (the old renderer drew the tiny and huge scenes black).
+(def- m10-scene-scale? () -> bool
+  (let ((base (cornell-rgba 1.0)))
+    (and (fx= (len base) 192) (equal (cornell-rgba 4.909093465297727e-91) base) (equal (cornell-rgba 1.7498005798264095e100) base)
+         (close-image? (cornell-rgba 1e-90) base) (close-image? (cornell-rgba 1e100) base)
+         (equal (cornell-rgba 1e200) "") (equal (cornell-rgba 1e-200) ""))))
+
+;; ---------------------------------------------------------------------------
+;; M11 and the OBJ index buffers
+;; ---------------------------------------------------------------------------
+
+;; M11: transforms of a raw mesh whose buffers are not whole 3-lane groups return (the old loops read past the end),
+;; and mesh-format calls a file PLY exactly when the PLY reader takes its first token ("plywood" is OBJ text).
+(def- m11-transforms-and-format? () -> bool
+  (let ((m (mc/make-mesh (f64-vec-from-list (list 0.0 1.0 2.0 3.0)) (f64-vec-from-list (list 0.0 0.0 1.0 0.5)) (f64-vec-make 0 0.0)
+                         (i32-vec-from-list (list 0 0 0 0)) (i32-vec-from-list (list 0 0 0 0)) (i32-vec-make 0 0) (i32-vec-make 0 0))))
+    (and (fx= (f64-vec-len (mc/mesh-positions (mc/mesh-scale-translate m 2.0 2.0 2.0 1.0 1.0 1.0))) 4)
+         (fx= (f64-vec-len (mc/mesh-positions (mc/mesh-scale-translate m -1.0 1.0 1.0 0.0 0.0 0.0))) 4)
+         (fx= (f64-vec-len (mc/mesh-positions (mc/mesh-rotate m 'x 0.5))) 4)
+         (fx= (i32-vec-len (mc/mesh-tris (mc/mesh-flip-winding m))) 4)
+         (not (res/ok-p (mc/mesh-validate m)))
+         (eq (mesh/mesh-format "plywood\nv 0 0 0\n") 'obj)
+         (eq (mesh/mesh-format " ply\nformat ascii 1.0\n") 'ply)
+         (eq (mesh/mesh-format "ply\nformat ascii 1.0\n") 'ply)
+         (eq (mesh/mesh-format "v 0 0 0\nply\n") 'obj))))
+
+;; M12: mesh-quad clamps huge mat ids, mesh-merge validates before i32 offsetting, and subnormal-length normals
+;; (cross product 1e-310) stay exact finite unit vectors across mesh, BVH, light list, and subnormal scaling.
+(def- m12-subnormal-and-bounds? () -> bool
+  (let* ((q (mesh/mesh-quad (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 0.0)) 3000000000))
+         (bx (mesh/mesh-box 0.0 0.0 0.0 1.0 1.0 1.0))
+         (bad-b (mc/make-mesh (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0))
+                              (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)
+                              (i32-vec-from-list (list 2147483647 0 1))
+                              (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0)))
+         (pos (f64-vec-from-list (list 0.0 0.0 0.0  1.0 0.0 0.0  0.0 1.0 0.0
+                                       0.0 0.0 0.0  1.0e-155 0.0 0.0  0.0 1.0e-155 0.0)))
+         (tris (i32-vec-from-list (list 0 1 2  3 4 5)))
+         (mats (i32-vec-from-list (list 0 1)))
+         (m-ok (match (mesh/mesh-make-full pos (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) tris (i32-vec-make 0 0) (i32-vec-make 0 0) mats)
+                 ((res/Ok m)
+                  (let* ((fn (mesh/mesh-face-normals m))
+                         (vn (mesh/mesh-vertex-normals m))
+                         (b-ok (match (bvh/bvh-build m)
+                                 ((res/Ok b)
+                                  (let ((h (bvh/bvh-intersect b (bvh/ray 2.5e-156 2.5e-156 1.0 0.0 0.0 -1.0e100 0.0 10.0))))
+                                    (and (fx= (bvh/hit-tri h) 1) (f64= (bvh/hit-nx h) 0.0) (f64= (bvh/hit-ny h) 0.0) (f64= (bvh/hit-nz h) 1.0))))
+                                 ((res/Err _) nil)))
+                         (cam (rs/camera-look-at (f64-vec-from-list (list 0.25 0.25 2.0)) (f64-vec-from-list (list 0.25 0.25 0.0))
+                                                 (f64-vec-from-list (list 0.0 1.0 0.0)) 60.0 1.0))
+                         (sc-ok (match (rs/scene-make m (vec (rs/mat-lambert 0.5 0.5 0.5) (rs/mat-emissive 10.0 10.0 10.0))
+                                                      cam (rs/render-opts 4 4 1 2 1))
+                                  ((res/Ok sc)
+                                   (let ((ls (rs/scene-lights sc)))
+                                     (and (fx= (rs/scene-light-count sc) 1)
+                                          (f64= (f64-vec-ref ls 9) 0.0) (f64= (f64-vec-ref ls 10) 0.0) (f64= (f64-vec-ref ls 11) 1.0))))
+                                  ((res/Err _) nil))))
+                    (and (f64= (f64-vec-ref fn 3) 0.0) (f64= (f64-vec-ref fn 4) 0.0) (f64= (f64-vec-ref fn 5) 1.0)
+                         (f64= (f64-vec-ref vn 9) 0.0) (f64= (f64-vec-ref vn 10) 0.0) (f64= (f64-vec-ref vn 11) 1.0)
+                         b-ok sc-ok)))
+                 ((res/Err _) nil)))
+         (bxn (mesh/mesh-with-vertex-normals bx))
+         (bxs (mesh/mesh-scale-translate bxn 1.0e-310 1.0e-310 1.0e-310 0.0 0.0 0.0))
+         (bxm (mesh/mesh-scale-translate bxn -1.0e-200 1.0e-200 1.0 0.0 0.0 0.0)))
+    (and (fx= (mesh/mesh-tri-mat q 0) 2147483647)
+         (res/ok-p (mesh/mesh-validate q))
+         (not (res/ok-p (mesh/mesh-merge bx bad-b)))
+         m-ok
+         (res/ok-p (mesh/mesh-validate bxs))
+         (res/ok-p (mesh/mesh-validate bxm))
+         (not (fx= (i32-vec-ref (mesh/mesh-tris bxm) 1) (i32-vec-ref (mesh/mesh-tris bxn) 1))))))
+
+;; True iff every 3-lane normal in v[i..n) is finite and has Euclidean length within 1e-12 of 1.0.
+(def- all-unit-normals? ((v f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((x (f64-vec-ref v i)) (y (f64-vec-ref v (fx+ i 1))) (z (f64-vec-ref v (fx+ i 2)))
+           (l (f64sqrt (f64+ (f64+ (f64* x x) (f64* y y)) (f64* z z))))
+           (d (if (f64< l 1.0) (f64- 1.0 l) (f64- l 1.0))))
+      (and (mc/f64-finite? l) (f64< d 1.0e-12) (all-unit-normals? v (fx+ i 3) n)))))
+
+;; True iff a tilted tiny triangle of leg l yields exact unit face/vertex/light normals (|len - 1| < 1e-12).
+(def- tiny-tilted-unit? ((l f64)) -> bool
+  (let ((pos (f64-vec-from-list (list 0.0 0.0 0.0  1.0 0.0 0.0  0.0 1.0 0.0
+                                      0.0 0.0 0.0  l 0.0 l  0.0 l 0.0)))
+        (tris (i32-vec-from-list (list 0 1 2  3 4 5)))
+        (mats (i32-vec-from-list (list 0 1))))
+    (match (mesh/mesh-make-full pos (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) tris (i32-vec-make 0 0) (i32-vec-make 0 0) mats)
+      ((res/Err _) nil)
+      ((res/Ok m)
+       (let* ((fn (mesh/mesh-face-normals m))
+              (vn (mesh/mesh-vertex-normals m))
+              (cam (rs/camera-look-at (f64-vec-from-list (list 0.25 0.25 2.0)) (f64-vec-from-list (list 0.25 0.25 0.0))
+                                      (f64-vec-from-list (list 0.0 1.0 0.0)) 60.0 1.0))
+              (sc-ok (match (rs/scene-make m (vec (rs/mat-lambert 0.5 0.5 0.5) (rs/mat-emissive 10.0 10.0 10.0))
+                                           cam (rs/render-opts 4 4 1 2 1))
+                       ((res/Err _) nil)
+                       ((res/Ok sc)
+                        (let* ((ls (rs/scene-lights sc))
+                               (lx (f64-vec-ref ls 9)) (ly (f64-vec-ref ls 10)) (lz (f64-vec-ref ls 11))
+                               (ll (f64sqrt (f64+ (f64+ (f64* lx lx) (f64* ly ly)) (f64* lz lz))))
+                               (dl (if (f64< ll 1.0) (f64- 1.0 ll) (f64- ll 1.0))))
+                          (and (fx= (rs/scene-light-count sc) 1) (mc/f64-finite? ll) (f64< dl 1.0e-12)))))))
+         (and (all-unit-normals? fn 3 6) (all-unit-normals? vn 9 18) sc-ok))))))
+
+;; M13: deep-subnormal tilted triangle normals stay exact unit length (|len - 1| < 1e-12) and extreme anisotropic
+;; mesh-scale-translate preserves axis-aligned and box vertex normals without zeroing them out.
+(def- m13-tiny-unit-and-aniso? () -> bool
+  (let* ((bx (mesh/mesh-with-vertex-normals (mesh/mesh-box -1.0 -1.0 -1.0 1.0 1.0 1.0)))
+         (s1 (mesh/mesh-scale-translate bx 1.0e300 1.0e-300 1.0 0.0 0.0 0.0))
+         (s2 (mesh/mesh-scale-translate bx 1.0e-300 1.0e24 1.0 0.0 0.0 0.0))
+         (s3 (mesh/mesh-scale-translate bx 1.0e-310 1.0e24 1.0 0.0 0.0 0.0))
+         (ax-ok (match (mc/mesh-make-full (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0))
+                                          (f64-vec-from-list (list 0.0 1.0 0.0)) (f64-vec-make 0 0.0)
+                                          (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 0 0 0))
+                                          (i32-vec-make 0 0) (i32-vec-make 0 0))
+                  ((res/Err _) nil)
+                  ((res/Ok m)
+                   (let ((n1 (mc/mesh-normals (mc/mesh-scale-translate m 1.0e-300 1.0e24 1.0 0.0 0.0 0.0)))
+                         (n2 (mc/mesh-normals (mc/mesh-scale-translate m 1.0e-310 1.0e24 1.0 0.0 0.0 0.0))))
+                     (and (f64= (f64-vec-ref n1 1) 1.0) (f64= (f64-vec-ref n2 1) 1.0)))))))
+    (and (tiny-tilted-unit? 1.0e-158)
+         (tiny-tilted-unit? 1.0e-160)
+         (tiny-tilted-unit? 1.0e-161)
+         (all-unit-normals? (mc/mesh-normals s1) 0 (f64-vec-len (mc/mesh-normals s1)))
+         (all-unit-normals? (mc/mesh-normals s2) 0 (f64-vec-len (mc/mesh-normals s2)))
+         (all-unit-normals? (mc/mesh-normals s3) 0 (f64-vec-len (mc/mesh-normals s3)))
+         ax-ok)))
+
+;; ---------------------------------------------------------------------------
+;; Entry points
+;; ---------------------------------------------------------------------------
+
+;; Runs the H3 fan check and its 1 s time bound; returns the number of failures (0 to 2).
+(def- run-h3 () -> i64 (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (ok (run-check "h3-ply-ascii-fan" h3-linear-fan?))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (fast (fx< ms 1000)))
+    (print (cat (if fast "PASS" "FAIL") " h3-ply-ascii-fan-time " (str ms) " ms (bound 1000 ms)"))
+    (fx+ (if ok 0 1) (if fast 0 1))))
+
+;; Light regression checks (every compile mode and qemu-aarch64).
+(def main () -> str (!io !fs-ro !try)
+  (let ((fails (run-all (list (cons "c1-ply-duplicate-elements" c1-duplicate-elements?)
+                              (cons "h4-degenerate-cameras" h4-degenerate-cameras?)
+                              (cons "h5-stl-solid-grammar" h5-stl-solid-grammar?)
+                              (cons "m6-exact-output-limit" m6-exact-output-limit?)
+                              (cons "m7-obj-trailing-comment" m7-obj-trailing-comment?)
+                              (cons "m8-int32-max-material" m8-int32-max-material?)
+                              (cons "m9-huge-scene-sah" m9-huge-scene-sah?)
+                              (cons "m10-scene-scale" m10-scene-scale?)
+                              (cons "m11-transforms-and-format" m11-transforms-and-format?)
+                              (cons "m12-subnormal-and-bounds" m12-subnormal-and-bounds?)
+                              (cons "m13-tiny-unit-and-aniso" m13-tiny-unit-and-aniso?))
+                        (run-h3))))
+    (if (fx= fails 0) "ALL_TESTS_PASSED" (cat "FAIL: " (str fails) " regression checks"))))
+
+;; Regression checks that allocate about 150 MiB (-O2 only).
+(def heavy () -> str (!io !fs-ro !try)
+  (let ((fails (run-all (list (cons "c2-ply-big-vertex-element" c2-big-vertex-element?)) 0)))
+    (if (fx= fails 0) "HEAVY_REGRESSIONS_PASSED" (cat "FAIL: " (str fails) " heavy regression checks"))))

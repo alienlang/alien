@@ -1,0 +1,53 @@
+;;; The Bzip2 MSB-first wire primitives and CRC.
+(module bzip2_bits
+  (export read-bits crc-table crc32 combine block-magic eos-magic)
+
+  ;; Marker for data blocks, even when they start between byte boundaries.
+  (def block-magic () -> i64 54156738319193)
+
+  ;; Marker preceding the combined CRC at stream end.
+  (def eos-magic () -> i64 25779555029136)
+
+  ;; Collects at most seven source bytes after the caller's full-span bounds check.
+  (def- gather ((s str) (p i64) (end i64) (word i64)) -> i64
+    (if (fx= p end) word (gather s (fx+ p 1) end (fxor (fxshl word 8) (byte s p)))))
+
+  ;; Loads an MSB-first word from bytes fitting the checked span, without per-byte dispatch on common widths.
+  (def read-bits ((s str) (p i64) (n i64)) -> i64
+    (let* ((end (fx+ p n)) (size (len s)) (start (fxshr p 3)) (width (fx+ (fxand p 7) n)))
+      (cond ((or (fx< p 0) (fx> end (fxshl size 3))) -1)
+            ((fx= n 0) 0)
+            (t (let ((mask (fx- (fxshl 1 n) 1)))
+                 (cond ((fx<= width 8) (fxand (fxshr (byte s start) (fx- 8 width)) mask))
+                       ((fx<= width 16) (fxand (fxshr (bytes-u16be-at s start) (fx- 16 width)) mask))
+                       ((and (fx<= width 32) (fx<= (fx+ start 4) size))
+                        (fxand (fxshr (bytes-u32be-at s start) (fx- 32 width)) mask))
+                       (t (let* ((stop (fxshr (fx+ end 7) 3)) (raw (gather s start stop 0)))
+                            (fxand (fxshr raw (fx- (fxshl stop 3) end)) mask)))))))))
+
+  ;; Computes one lookup entry for the non-reflected 0x04C11DB7 polynomial.
+  (def- crc-entry ((v i64) (k i64)) -> i64
+    (if (fx= k 0) v
+      (crc-entry (fxxor (fxand (fxshl v 1) 4294967295) (if (fx>= v 2147483648) 79764919 0)) (fx- k 1))))
+
+  ;; Fills the checksum table once per whole stream, not once per block.
+  (def- crc-fill ((tab !i32-vec) (i i64)) -> i32-vec
+    (if (fx= i 256) tab
+      (let ((entry (crc-entry (fxshl i 24) 8)))
+        (crc-fill (i32-vec-set tab i (if (fx>= entry 2147483648) (fx- entry 4294967296) entry)) (fx+ i 1)))))
+
+  ;; The table is shared across blocks and concatenated streams.
+  (def crc-table () -> i32-vec (crc-fill (i32-vec-make 256 0) 0))
+
+  ;; Updates the high byte against the table and complements the final state.
+  (def- crc-loop ((s str) (p i64) (end i64) (tab i32-vec) (v i64)) -> i64
+    (if (fx= p end) (fxxor v 4294967295)
+      (let ((j (fxxor (fxshr v 24) (byte s p))))
+        (crc-loop s (fx+ p 1) end tab (fxand (fxxor (fxshl v 8) (at tab j)) 4294967295)))))
+
+  ;; Computes the block CRC over original, not transformed, bytes.
+  (def crc32 ((s str) (start i64) (end i64) (tab i32-vec)) -> i64 (crc-loop s start end tab 4294967295))
+
+  ;; A stream combines its block CRCs by rotating the prior checksum left, then XORing.
+  (def combine ((prior i64) (block i64)) -> i64
+    (fxxor (fxor (fxand (fxshl prior 1) 4294967295) (fxshr prior 31)) block)))

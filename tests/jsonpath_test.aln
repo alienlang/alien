@@ -1,0 +1,800 @@
+;;; tests/jsonpath_test.aln -- RFC 9535 JSONPath, RFC 6901 pointer, RFC 6902 patch/diff and RFC 7396 merge suite
+;;;
+;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and aarch64-linux -O2 (qemu-aarch64). Covers every RFC
+;;; 6901 section 5 example, every RFC 6902 appendix A vector, every RFC 7396 appendix A vector, the RFC 9535 examples
+;;; (store queries, slices, descendants, filters, functions, normalized paths), syntax and type errors, diff round
+;;; trips, nesting limits and BigInt-sized caps.
+
+(import jsonpath :as jp)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Test tally and helpers
+;; ---------------------------------------------------------------------------
+
+;; Checks executed and failure labels accumulated newest first.
+(struct Tally (n i64) (fails (list str)))
+
+;; Records one boolean assertion.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Replaces every ' with " so JSON test documents stay readable.
+(def- dq ((s str)) -> str
+  (bytes-concat (dq-loop s 0 (len s) nil)))
+
+;; Collects the bytes of s from i with quotes swapped, in order.
+(def- dq-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (dq-loop s (fx+ i 1) n (cons (if (fx= (byte s i) 39) "\"" (bytes-byte (byte s i))) acc))))
+
+;; Parses JSON test text (quotes swapped), or a marker string value when it is malformed.
+(def- pj ((s str)) -> jp/JVal
+  (match (jp/jval-parse (dq s))
+    ((res/Ok v) v)
+    ((res/Err e) (jp/JStr (cat "BAD TEST JSON: " e)))))
+
+;; Serializes a value, or an error marker.
+(def- sj ((v jp/JVal)) -> str
+  (match (jp/jval-stringify v)
+    ((res/Ok s) s)
+    ((res/Err e) (cat "ERR " e))))
+
+;; True when e starts with the module error prefix.
+(def- jp-err? ((e str)) -> bool
+  (fx= (string-find e "jsonpath: " 0) 0))
+
+;; Asserts the query values serialize (as one array) to expected (quotes swapped).
+(def- ck-q ((label str) (q str) (doc jp/JVal) (expected str) (tl Tally)) -> Tally
+  (match (jp/jpath-query q doc)
+    ((res/Err e) (ck (cat label " (Err " e ")") nil tl))
+    ((res/Ok vs) (let ((got (sj (jp/jval-array vs)))) (ck (cat label " (got " got ")") (equal got (dq expected)) tl)))))
+
+;; Joins strings with single spaces.
+(def- join ((xs (list str)) (acc str)) -> str
+  (cond
+    ((null xs) acc)
+    ((equal acc "") (join (cdr xs) (car xs)))
+    (t (join (cdr xs) (cat acc " " (car xs))))))
+
+;; Paths of query results.
+(def- result-paths ((xs (list (pair str jp/JVal))) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (result-paths (cdr xs) (cons (car (car xs)) acc))))
+
+;; Asserts the normalized paths of the query results, joined by spaces, equal expected.
+(def- ck-qp ((label str) (q str) (doc jp/JVal) (expected str) (tl Tally)) -> Tally
+  (match (jp/jpath-query-paths q doc)
+    ((res/Err e) (ck (cat label " (Err " e ")") nil tl))
+    ((res/Ok xs) (let ((got (join (result-paths xs nil) ""))) (ck (cat label " (got " got ")") (equal got expected) tl)))))
+
+;; Asserts the query is rejected with a "jsonpath: " error.
+(def- ck-qerr ((label str) (q str) (tl Tally)) -> Tally
+  (match (jp/jpath-compile q)
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err e) (ck (cat label " (" e ")") (jp-err? e) tl))))
+
+;; Asserts a query result is Err containing needle.
+(def- ck-res-err ((label str) (r (res/Result (list jp/JVal) str)) (needle str) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok vs) (ck (cat label " (unexpected Ok, " (str (len vs)) " nodes)") nil tl))
+    ((res/Err e) (ck (cat label " (" e ")") (and (jp-err? e) (fx>= (string-find e needle 0) 0)) tl))))
+
+;; Asserts a pointer resolves to a value serializing as expected.
+(def- ck-ptr ((label str) (doc jp/JVal) (ptr str) (expected str) (tl Tally)) -> Tally
+  (match (jp/jptr-get doc ptr)
+    ((res/Err e) (ck (cat label " (Err " e ")") nil tl))
+    ((res/Ok v) (let ((got (sj v))) (ck (cat label " (got " got ")") (equal got (dq expected)) tl)))))
+
+;; Asserts a pointer fails with a module error.
+(def- ck-ptr-err ((label str) (doc jp/JVal) (ptr str) (tl Tally)) -> Tally
+  (match (jp/jptr-get doc ptr)
+    ((res/Ok v) (ck (cat label " (unexpected Ok " (sj v) ")") nil tl))
+    ((res/Err e) (ck (cat label " (" e ")") (jp-err? e) tl))))
+
+;; Applies patch text (quotes swapped) to doc text.
+(def- run-patch ((doc str) (patch str)) -> (res/Result jp/JVal str)
+  (match (jp/jpatch-parse (dq patch))
+    ((res/Err e) (res/Err e))
+    ((res/Ok ops) (jp/jpatch-apply (pj doc) ops))))
+
+;; Asserts a patch applies and yields expected.
+(def- ck-patch ((label str) (doc str) (patch str) (expected str) (tl Tally)) -> Tally
+  (match (run-patch doc patch)
+    ((res/Err e) (ck (cat label " (Err " e ")") nil tl))
+    ((res/Ok v) (let ((got (sj v))) (ck (cat label " (got " got ")") (equal got (sj (pj expected))) tl)))))
+
+;; Asserts a patch fails with an error containing needle.
+(def- ck-patch-err ((label str) (doc str) (patch str) (needle str) (tl Tally)) -> Tally
+  (match (run-patch doc patch)
+    ((res/Ok v) (ck (cat label " (unexpected Ok " (sj v) ")") nil tl))
+    ((res/Err e) (ck (cat label " (" e ")") (and (jp-err? e) (fx>= (string-find e needle 0) 0)) tl))))
+
+;; Asserts an RFC 7396 merge result.
+(def- ck-merge ((label str) (target str) (patch str) (expected str) (tl Tally)) -> Tally
+  (match (jp/jmerge-patch (pj target) (pj patch))
+    ((res/Err e) (ck (cat label " (Err " e ")") nil tl))
+    ((res/Ok v) (let ((got (sj v))) (ck (cat label " (got " got ")") (equal got (sj (pj expected))) tl)))))
+
+;; Asserts that diff(a, b) applies to a and reproduces b exactly, with at most max-ops operations (-1: any number).
+(def- ck-diff ((label str) (a jp/JVal) (b jp/JVal) (max-ops i64) (tl Tally)) -> Tally
+  (match (jp/jpatch-diff a b)
+    ((res/Err e) (ck (cat label " (diff Err " e ")") nil tl))
+    ((res/Ok ops)
+     (match (jp/jpatch-apply a ops)
+       ((res/Err e) (ck (cat label " (apply Err " e ")") nil tl))
+       ((res/Ok v)
+        (ck (cat label " (" (str (len ops)) " ops: " (match (jp/jpatch-format ops) ((res/Ok s) s) ((res/Err e) e)) ")")
+            (and (jp/jval-identical? v b) (or (fx< max-ops 0) (fx<= (len ops) max-ops))) tl))))))
+
+;; Repeats s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Query caps from exact integers of any size (the defaults if jpath-opts rejects them).
+(def- (jo a b c d) ((qb a) (dp b) (nd c) (st d)) -> jp/JPathOpts
+  (res/result-unwrap-or (jp/jpath-opts qb dp nd st) (jp/default-jpath-opts)))
+
+;; Patch caps from exact integers (the defaults if jpatch-opts rejects them).
+(def- po ((nodes i64) (depth i64) (steps i64)) -> jp/JPatchOpts
+  (res/result-unwrap-or (jp/jpatch-opts nodes depth steps) (jp/default-jpatch-opts)))
+
+;; Array of k copies of v.
+(def- copies ((v jp/JVal) (k i64) (acc (list jp/JVal))) -> jp/JVal
+  (if (fx<= k 0) (jp/jval-array acc) (copies v (fx- k 1) (cons v acc))))
+
+;; Nests leaf inside k single-element arrays.
+(def- nest ((k i64) (leaf jp/JVal)) -> jp/JVal
+  (if (fx<= k 0) leaf (nest (fx- k 1) (jp/JArr (vec leaf)))))
+
+;; Array tree with fanout f and depth d (integer leaves).
+(def- tree ((f i64) (d i64)) -> jp/JVal
+  (if (fx<= d 0) (jp/JInt d) (jp/jval-array (tree-kids f d f nil))))
+
+;; The f subtrees of one tree level.
+(def- tree-kids ((f i64) (d i64) (k i64) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (fx<= k 0) acc (tree-kids f d (fx- k 1) (cons (tree f (fx- d 1)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; 1. JSON values: bridge, text, equality
+;; ---------------------------------------------------------------------------
+
+;; Parse, stringify, numbers, equality and limits of the JVal model.
+(def- t-values ((tl Tally)) -> Tally
+  (let ((big (pj "[123456789012345678901234567890,-1152921504606846977,1152921504606846975,1.5,-0.0,1e2]")))
+    (->> tl
+      (ck "parse/stringify round trip" (equal (sj (pj "{'b':[1,2.5,null,true,false,'x'],'a':{}}"))
+                                              (dq "{'a':{},'b':[1,2.5,null,true,false,'x']}")))
+      (ck "big integers keep exact digits" (equal (sj big) "[123456789012345678901234567890,-1152921504606846977,1152921504606846975,1.5,-0.0,100.0]"))
+      (ck "JBig for values past the fixnum range"
+        (match big ((jp/JArr xs) (match (at xs 1) ((jp/JBig d) (equal d "-1152921504606846977")) (_ nil))) (_ nil)))
+      (ck "JInt at the fixnum edge" (match big ((jp/JArr xs) (match (at xs 2) ((jp/JInt _) t) (_ nil))) (_ nil)))
+      (ck "kinds" (equal (list (jp/jval-kind (pj "null")) (jp/jval-kind (pj "true")) (jp/jval-kind (pj "1.5"))
+                               (jp/jval-kind (pj "'s'")) (jp/jval-kind (pj "[]")) (jp/jval-kind (pj "{}")))
+                         (list 'null 'boolean 'number 'string 'array 'object)))
+      (ck "equal: 1 == 1.0" (jp/jval-equal? (pj "[1,{'a':2}]") (pj "[1.0,{'a':2.0}]")))
+      (ck "identical: 1 != 1.0" (not (jp/jval-identical? (pj "1") (pj "1.0"))))
+      (ck "identical: 0.0 != -0.0" (not (jp/jval-identical? (pj "0.0") (pj "-0.0"))))
+      (ck "equal: 0.0 == -0.0" (jp/jval-equal? (pj "0.0") (pj "-0.0")))
+      (ck "equal: objects ignore member order" (jp/jval-equal? (pj "{'a':1,'b':[1,2]}") (pj "{'b':[1,2],'a':1}")))
+      (ck "equal: arrays keep order" (not (jp/jval-equal? (pj "[1,2]") (pj "[2,1]"))))
+      (ck "equal: key sets must match" (not (jp/jval-equal? (pj "{'a':1}") (pj "{'a':1,'b':null}"))))
+      (ck "equal: true is not 1" (not (jp/jval-equal? (pj "true") (pj "1"))))
+      (ck "equal: big int vs double by exact value" (not (jp/jval-equal? (pj "9007199254740993") (pj "9007199254740992.0"))))
+      (ck "equal: 2^64 vs 1.8446744073709552e19" (jp/jval-equal? (pj "18446744073709551616") (pj "1.8446744073709552e19")))
+      (ck "equal: deep values without native recursion" (jp/jval-equal? (nest 20000 (jp/JInt 1)) (nest 20000 (jp/JFloat 1.0))))
+      (ck "parse error is Err" (match (jp/jval-parse "[1,") ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "parse-unique rejects duplicates" (match (jp/jval-parse-unique (dq "{'a':1,'a':2}")) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "parse keeps the last duplicate" (equal (sj (pj "{'a':1,'a':2}")) (dq "{'a':2}")))
+      (ck "stringify rejects 129 nested arrays" (match (jp/jval-stringify (nest 129 (jp/JNull))) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "stringify accepts 128 nested arrays" (match (jp/jval-stringify (nest 128 (jp/JNull))) ((res/Ok s) (fx= (len s) 260)) ((res/Err _) nil)))
+      (ck "stringify rejects NaN" (match (jp/jval-stringify (jp/JFloat (f64/ 0.0 0.0))) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "stringify rejects malformed JBig" (match (jp/jval-stringify (jp/JBig "12x")) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-object keeps the last name" (equal (sj (jp/jval-object (list (cons "a" (jp/JInt 1)) (cons "a" (jp/JInt 2))))) (dq "{'a':2}")))
+      (ck "raw bridge round trip" (match (jp/jval-to-json (pj "{'k':[1,'v',null]}"))
+                                    ((res/Ok raw) (match (jp/jval-from-json raw) ((res/Ok v) (equal (sj v) (dq "{'k':[1,'v',null]}"))) ((res/Err _) nil)))
+                                    ((res/Err _) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. RFC 6901 JSON Pointer
+;; ---------------------------------------------------------------------------
+
+;; RFC 6901 section 5 examples, escapes and malformed pointers.
+(def- t-pointer ((tl Tally)) -> Tally
+  (let ((doc (jp/jval-object (list (cons "foo" (pj "['bar','baz']")) (cons "" (jp/JInt 0)) (cons "a/b" (jp/JInt 1))
+                                   (cons "c%d" (jp/JInt 2)) (cons "e^f" (jp/JInt 3)) (cons "g|h" (jp/JInt 4))
+                                   (cons "i\\j" (jp/JInt 5)) (cons "k\"l" (jp/JInt 6)) (cons " " (jp/JInt 7))
+                                   (cons "m~n" (jp/JInt 8)))))
+        (esc (pj "{'/':9,'~1':10,'~':11,'01':12}")))
+    (->> tl
+      (ck "6901: \"\" is the whole document" (match (jp/jptr-get doc "") ((res/Ok v) (jp/jval-identical? v doc)) ((res/Err _) nil)))
+      (ck-ptr "6901: /foo" doc "/foo" "['bar','baz']")
+      (ck-ptr "6901: /foo/0" doc "/foo/0" "'bar'")
+      (ck-ptr "6901: /" doc "/" "0")
+      (ck-ptr "6901: /a~1b" doc "/a~1b" "1")
+      (ck-ptr "6901: /c%d" doc "/c%d" "2")
+      (ck-ptr "6901: /e^f" doc "/e^f" "3")
+      (ck-ptr "6901: /g|h" doc "/g|h" "4")
+      (ck-ptr "6901: /i\\j" doc "/i\\j" "5")
+      (ck-ptr "6901: /k\"l" doc "/k\"l" "6")
+      (ck-ptr "6901: / (space)" doc "/ " "7")
+      (ck-ptr "6901: /m~0n" doc "/m~0n" "8")
+      (ck-ptr "~01 decodes to ~1, not /" esc "/~01" "10")
+      (ck-ptr "~1 decodes to /" esc "/~1" "9")
+      (ck-ptr "~0 decodes to ~" esc "/~0" "11")
+      (ck-ptr "member names may have leading zeros" esc "/01" "12")
+      (ck-ptr-err "unescaped ~ is rejected" esc "/~")
+      (ck-ptr-err "~2 is rejected" esc "/~2")
+      (ck-ptr-err "missing leading /" doc "foo")
+      (ck-ptr-err "URI fragment form is rejected" doc "#/foo")
+      (ck-ptr-err "array index with leading zero" doc "/foo/01")
+      (ck-ptr-err "array index - names no element" doc "/foo/-")
+      (ck-ptr-err "array index past the end" doc "/foo/2")
+      (ck-ptr-err "negative array index" doc "/foo/-1")
+      (ck-ptr-err "array index 1e0" doc "/foo/1e0")
+      (ck-ptr-err "huge array index" doc "/foo/123456789012345678901234567890")
+      (ck-ptr-err "missing member" doc "/nope")
+      (ck-ptr-err "token below a scalar" doc "/foo/0/x")
+      (ck "parse tokens" (match (jp/jptr-parse "/a~1b/~0/~01//x") ((res/Ok ts) (equal ts (list "a/b" "~" "~1" "" "x"))) ((res/Err _) nil)))
+      (ck "parse \"\" is no tokens" (match (jp/jptr-parse "") ((res/Ok ts) (null ts)) ((res/Err _) nil)))
+      (ck "format escapes ~ before /" (equal (jp/jptr-format (list "a/b" "~1" "m~n" "")) (res/Ok "/a~1b/~01/m~0n/")))
+      (ck "escape" (equal (jp/jptr-escape "~/") (res/Ok "~0~1")))
+      (ck "format/parse round trip" (match (jp/jptr-parse (res/result-unwrap-or (jp/jptr-format (list "~0" "/" "x~1/y")) ""))
+                                      ((res/Ok ts) (equal ts (list "~0" "/" "x~1/y")))
+                                      ((res/Err _) nil)))
+      (ck "has? existing" (jp/jptr-has? doc "/foo/1"))
+      (ck "has? missing" (not (jp/jptr-has? doc "/foo/2")))
+      (ck "has? malformed" (not (jp/jptr-has? doc "foo"))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. RFC 6902 JSON Patch
+;; ---------------------------------------------------------------------------
+
+;; RFC 6902 appendix A vectors A.1 to A.16.
+(def- t-patch-appendix ((tl Tally)) -> Tally
+  (->> tl
+    (ck-patch "A.1 add object member" "{'foo':'bar'}" "[{'op':'add','path':'/baz','value':'qux'}]" "{'baz':'qux','foo':'bar'}")
+    (ck-patch "A.2 add array element" "{'foo':['bar','baz']}" "[{'op':'add','path':'/foo/1','value':'qux'}]" "{'foo':['bar','qux','baz']}")
+    (ck-patch "A.3 remove object member" "{'baz':'qux','foo':'bar'}" "[{'op':'remove','path':'/baz'}]" "{'foo':'bar'}")
+    (ck-patch "A.4 remove array element" "{'foo':['bar','qux','baz']}" "[{'op':'remove','path':'/foo/1'}]" "{'foo':['bar','baz']}")
+    (ck-patch "A.5 replace" "{'baz':'qux','foo':'bar'}" "[{'op':'replace','path':'/baz','value':'boo'}]" "{'baz':'boo','foo':'bar'}")
+    (ck-patch "A.6 move a value" "{'foo':{'bar':'baz','waldo':'fred'},'qux':{'corge':'grault'}}"
+      "[{'op':'move','from':'/foo/waldo','path':'/qux/thud'}]" "{'foo':{'bar':'baz'},'qux':{'corge':'grault','thud':'fred'}}")
+    (ck-patch "A.7 move an array element" "{'foo':['all','grass','cows','eat']}" "[{'op':'move','from':'/foo/1','path':'/foo/3'}]"
+      "{'foo':['all','cows','eat','grass']}")
+    (ck-patch "A.8 test success" "{'baz':'qux','foo':['a',2,'c']}"
+      "[{'op':'test','path':'/baz','value':'qux'},{'op':'test','path':'/foo/1','value':2}]" "{'baz':'qux','foo':['a',2,'c']}")
+    (ck-patch-err "A.9 test error" "{'baz':'qux'}" "[{'op':'test','path':'/baz','value':'bar'}]" "test failed")
+    (ck-patch "A.10 add nested member object" "{'foo':'bar'}" "[{'op':'add','path':'/child','value':{'grandchild':{}}}]"
+      "{'foo':'bar','child':{'grandchild':{}}}")
+    (ck-patch "A.11 unrecognized members ignored" "{'foo':'bar'}" "[{'op':'add','path':'/baz','value':'qux','xyz':123}]"
+      "{'foo':'bar','baz':'qux'}")
+    (ck-patch-err "A.12 add to a nonexistent target" "{'foo':'bar'}" "[{'op':'add','path':'/baz/bat','value':'qux'}]" "not found")
+    (ck-patch-err "A.13 duplicate op member" "{'foo':'bar'}" "[{'op':'add','path':'/baz','value':'qux','op':'remove'}]" "duplicate")
+    (ck-patch "A.14 ~ escape ordering" "{'/':9,'~1':10}" "[{'op':'test','path':'/~01','value':10}]" "{'/':9,'~1':10}")
+    (ck-patch-err "A.15 string vs number" "{'/':9,'~1':10}" "[{'op':'test','path':'/~01','value':'10'}]" "test failed")
+    (ck-patch "A.16 add an array value" "{'foo':['bar']}" "[{'op':'add','path':'/foo/-','value':['abc','def']}]"
+      "{'foo':['bar',['abc','def']]}")))
+
+;; Patch semantics beyond the appendix: roots, indices, test equality, move rules, atomicity and validation.
+(def- t-patch-rules ((tl Tally)) -> Tally
+  (let* ((orig (pj "{'a':[1,2,3],'b':{'c':1}}"))
+         (bad (list (jp/PAdd "/x" (jp/JInt 1)) (jp/PRemove "/a/0") (jp/PRemove "/missing"))))
+    (->> tl
+      (ck-patch "add replaces the root" "{'a':1}" "[{'op':'add','path':'','value':[1]}]" "[1]")
+      (ck-patch "replace the root" "[1]" "[{'op':'replace','path':'','value':{'z':null}}]" "{'z':null}")
+      (ck-patch-err "remove the root" "[1]" "[{'op':'remove','path':''}]" "root")
+      (ck-patch "add with / names the empty member" "{}" "[{'op':'add','path':'/','value':1}]" "{'':1}")
+      (ck-patch "add at array end by index" "[1,2]" "[{'op':'add','path':'/2','value':3}]" "[1,2,3]")
+      (ck-patch-err "add past array end" "[1,2]" "[{'op':'add','path':'/3','value':3}]" "out of range")
+      (ck-patch-err "add with leading zero index" "[1,2]" "[{'op':'add','path':'/01','value':3}]" "invalid array index")
+      (ck-patch-err "replace with - index" "[1,2]" "[{'op':'replace','path':'/-','value':3}]" "nonexistent")
+      (ck-patch-err "remove missing member" "{'a':1}" "[{'op':'remove','path':'/b'}]" "not found")
+      (ck-patch-err "replace missing member" "{'a':1}" "[{'op':'replace','path':'/b','value':1}]" "not found")
+      (ck-patch "test 1 equals 1.0 (RFC 6902 4.6)" "{'n':1}" "[{'op':'test','path':'/n','value':1.0}]" "{'n':1}")
+      (ck-patch "test object member order is irrelevant" "{'o':{'a':1,'b':2}}" "[{'op':'test','path':'/o','value':{'b':2,'a':1}}]"
+        "{'o':{'a':1,'b':2}}")
+      (ck-patch-err "test array order matters" "{'v':[1,2]}" "[{'op':'test','path':'/v','value':[2,1]}]" "test failed")
+      (ck-patch-err "test extra member" "{'o':{'a':1}}" "[{'op':'test','path':'/o','value':{'a':1,'b':null}}]" "test failed")
+      (ck-patch "test null value" "{'a':null}" "[{'op':'test','path':'/a','value':null}]" "{'a':null}")
+      (ck-patch-err "test missing location" "{}" "[{'op':'test','path':'/a','value':null}]" "not found")
+      (ck-patch "move to the same location is a no-op" "{'a':{'b':1}}" "[{'op':'move','from':'/a','path':'/a'}]" "{'a':{'b':1}}")
+      (ck-patch-err "move into its own child" "{'a':{'b':1}}" "[{'op':'move','from':'/a','path':'/a/b/c'}]" "own children")
+      (ck-patch-err "move into its own direct child" "{'a':{'b':1}}" "[{'op':'move','from':'/a','path':'/a/x'}]" "own children")
+      (ck-patch-err "move the root into a child" "{'a':1}" "[{'op':'move','from':'','path':'/b'}]" "own children")
+      (ck-patch "move to a sibling with a shared prefix" "{'a':1}" "[{'op':'move','from':'/a','path':'/ab'}]" "{'ab':1}")
+      (ck-patch "move within an array (index after removal)" "[0,1,2,3]" "[{'op':'move','from':'/0','path':'/3'}]" "[1,2,3,0]")
+      (ck-patch-err "move from a missing location" "{}" "[{'op':'move','from':'/a','path':'/b'}]" "not found")
+      (ck-patch "copy" "{'a':{'b':[1]}}" "[{'op':'copy','from':'/a/b','path':'/c'}]" "{'a':{'b':[1]},'c':[1]}")
+      (ck-patch "copy into its own child" "{'a':{'b':1}}" "[{'op':'copy','from':'/a','path':'/a/c'}]" "{'a':{'b':1,'c':{'b':1}}}")
+      (ck-patch-err "copy from a missing location" "{}" "[{'op':'copy','from':'/a','path':'/b'}]" "not found")
+      (ck-patch-err "unknown op" "{}" "[{'op':'spam','path':'/a'}]" "unknown op")
+      (ck-patch-err "missing value" "{}" "[{'op':'add','path':'/a'}]" "missing \"value\"")
+      (ck-patch-err "missing path" "{}" "[{'op':'remove'}]" "missing \"path\"")
+      (ck-patch-err "missing from" "{}" "[{'op':'copy','path':'/a'}]" "missing \"from\"")
+      (ck-patch-err "path must be a string" "{}" "[{'op':'remove','path':1}]" "must be a string")
+      (ck-patch-err "malformed path pointer" "{}" "[{'op':'remove','path':'a'}]" "pointer")
+      (ck-patch-err "operation must be an object" "{}" "[1]" "object")
+      (ck-patch-err "patch must be an array" "{}" "{'op':'add'}" "array")
+      (ck "atomic: a failing op leaves the input untouched"
+        (and (match (jp/jpatch-apply orig bad) ((res/Err e) (fx>= (string-find e "patch op 2 (remove)" 0) 0)) ((res/Ok _) nil))
+             (equal (sj orig) (dq "{'a':[1,2,3],'b':{'c':1}}"))))
+      (ck "atomic: earlier successful ops are not visible after failure"
+        (match (jp/jpatch-apply orig (list (jp/PRemove "/a/0") (jp/PTest "/a/0" (jp/JInt 1))))
+          ((res/Err e) (fx>= (string-find e "patch op 1 (test)" 0) 0))
+          ((res/Ok _) nil)))
+      (ck "constructed op with a malformed pointer" (match (jp/jpatch-apply orig (list (jp/PRemove "a")))
+                                                      ((res/Err e) (jp-err? e))
+                                                      ((res/Ok _) nil)))
+      (ck "format/parse round trip"
+        (let ((ops (list (jp/PAdd "/a" (pj "[1,{'x':null}]")) (jp/PRemove "/b") (jp/PReplace "/c" (jp/JBool t))
+                         (jp/PMove "/d" "/e") (jp/PCopy "/f" "/g") (jp/PTest "/h" (jp/JStr "~")))))
+          (match (jp/jpatch-format ops)
+            ((res/Ok text) (match (jp/jpatch-parse text) ((res/Ok ops2) (equal (jp/jpatch-format ops2) (res/Ok text))) ((res/Err _) nil)))
+            ((res/Err _) nil))))
+      (ck "deep pointer edits run without native recursion"
+        (match (jp/jpatch-apply-opts (nest 20000 (jp/JInt 1)) (list (jp/PReplace (rep "/0" 20000) (jp/JInt 2))) (po 1000 30000 1000000))
+          ((res/Ok v) (jp/jval-identical? v (nest 20000 (jp/JInt 2))))
+          ((res/Err _) nil))))))
+
+;; Structural diffs: round trips, renames, arrays and exact number representation.
+(def- t-diff ((tl Tally)) -> Tally
+  (->> tl
+    (ck-diff "equal documents need no ops" (pj "{'a':[1,{'b':2}]}") (pj "{'a':[1,{'b':2}]}") 0)
+    (ck-diff "one member change is one op" (pj "{'a':1,'b':2}") (pj "{'a':1,'b':3}") 1)
+    (ck-diff "rename is one move" (pj "{'a':{'deep':[1,2,3]},'k':1}") (pj "{'z':{'deep':[1,2,3]},'k':1}") 1)
+    (ck-diff "array insert in the middle" (pj "[1,2,3,4,5]") (pj "[1,2,9,3,4,5]") 1)
+    (ck-diff "array delete in the middle" (pj "[1,2,3,4,5]") (pj "[1,2,4,5]") 1)
+    (ck-diff "array element change" (pj "[1,2,3]") (pj "[1,7,3]") 1)
+    (ck-diff "array LCS edit" (pj "['a','b','c','d','e','f']") (pj "['b','c','x','e','f','y']") 3)
+    (ck-diff "nested element diff" (pj "[{'id':1,'v':[1,2]},{'id':2}]") (pj "[{'id':1,'v':[1,3]},{'id':2}]") 1)
+    (ck-diff "type change replaces" (pj "{'a':[1]}") (pj "{'a':{'0':1}}") 1)
+    (ck-diff "root scalar change" (pj "1") (pj "'x'") 1)
+    (ck-diff "integer vs float is a change" (pj "[1,2]") (pj "[1.0,2]") 1)
+    (ck-diff "sign of zero is a change" (pj "[0.0]") (pj "[-0.0]") 1)
+    (ck-diff "escaped member names" (pj "{'a/b':1,'m~n':2}") (pj "{'a/b':2,'m~n':2,'~1':3}") 2)
+    (ck-diff "array to empty" (pj "[1,2,3]") (pj "[]") 3)
+    (ck-diff "empty to array" (pj "[]") (pj "[1,[2],{'3':3}]") 3)
+    (ck-diff "reversal" (pj "[1,2,3,4,5,6]") (pj "[6,5,4,3,2,1]") -1)
+    (ck-diff "big integers" (pj "{'n':123456789012345678901234567890}") (pj "{'n':123456789012345678901234567891}") 1)
+    (ck-diff "mixed document" (pj "{'store':{'book':[{'t':'a','p':8.95},{'t':'b','p':12.99}],'bike':{'c':'red'}}}")
+      (pj "{'store':{'book':[{'t':'a','p':9.95},{'t':'c','p':1},{'t':'b','p':12.99}],'bicycle':{'c':'red'}}}") -1)
+    (ck "diff of over-deep values is Err"
+      (match (jp/jpatch-diff (nest 1100 (jp/JInt 1)) (nest 1100 (jp/JInt 2))) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; 4. RFC 7396 JSON Merge Patch
+;; ---------------------------------------------------------------------------
+
+;; RFC 7396 appendix A vectors and the depth cap.
+(def- t-merge ((tl Tally)) -> Tally
+  (->> tl
+    (ck-merge "7396 #1" "{'a':'b'}" "{'a':'c'}" "{'a':'c'}")
+    (ck-merge "7396 #2" "{'a':'b'}" "{'b':'c'}" "{'a':'b','b':'c'}")
+    (ck-merge "7396 #3" "{'a':'b'}" "{'a':null}" "{}")
+    (ck-merge "7396 #4" "{'a':'b','b':'c'}" "{'a':null}" "{'b':'c'}")
+    (ck-merge "7396 #5" "{'a':['b']}" "{'a':'c'}" "{'a':'c'}")
+    (ck-merge "7396 #6" "{'a':'c'}" "{'a':['b']}" "{'a':['b']}")
+    (ck-merge "7396 #7" "{'a':{'b':'c'}}" "{'a':{'b':'d','c':null}}" "{'a':{'b':'d'}}")
+    (ck-merge "7396 #8" "{'a':[{'b':'c'}]}" "{'a':[1]}" "{'a':[1]}")
+    (ck-merge "7396 #9" "['a','b']" "['c','d']" "['c','d']")
+    (ck-merge "7396 #10" "{'a':'b'}" "['c']" "['c']")
+    (ck-merge "7396 #11" "{'a':'foo'}" "null" "null")
+    (ck-merge "7396 #12" "{'a':'foo'}" "'bar'" "'bar'")
+    (ck-merge "7396 #13" "{'e':null}" "{'a':1}" "{'e':null,'a':1}")
+    (ck-merge "7396 #14" "[1,2]" "{'a':'b','c':null}" "{'a':'b'}")
+    (ck-merge "7396 #15" "{}" "{'a':{'bb':{'ccc':null}}}" "{'a':{'bb':{}}}")
+    (ck-merge "nulls inside arrays are kept" "{}" "{'a':[null,{'b':null}]}" "{'a':[null,{'b':null}]}")
+    (ck "merge depth cap is Err"
+      (match (jp/jmerge-patch (jp/JNull) (nest-obj 1100)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))))
+
+;; Nests k single-member objects.
+(def- nest-obj ((k i64)) -> jp/JVal
+  (if (fx<= k 0) (jp/JInt 1) (jp/JObj (map "a" (nest-obj (fx- k 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 5. RFC 9535 JSONPath
+;; ---------------------------------------------------------------------------
+
+;; The RFC 9535 section 1.5 bookstore document.
+(def- store () -> jp/JVal
+  (pj (cat "{'store':{'book':[{'category':'reference','author':'Nigel Rees','title':'Sayings of the Century','price':8.95},"
+           "{'category':'fiction','author':'Evelyn Waugh','title':'Sword of Honour','price':12.99},"
+           "{'category':'fiction','author':'Herman Melville','title':'Moby Dick','isbn':'0-553-21311-3','price':8.99},"
+           "{'category':'fiction','author':'J. R. R. Tolkien','title':'The Lord of the Rings','isbn':'0-395-19395-8',"
+           "'price':22.99}],'bicycle':{'color':'red','price':399}}}")))
+
+;; RFC 9535 section 1.5 example queries over the bookstore.
+(def- t-store ((tl Tally)) -> Tally
+  (let ((doc (store)))
+    (->> tl
+      (ck-q "1.5 all authors" "$.store.book[*].author" doc "['Nigel Rees','Evelyn Waugh','Herman Melville','J. R. R. Tolkien']")
+      (ck-q "1.5 descendant authors" "$..author" doc "['Nigel Rees','Evelyn Waugh','Herman Melville','J. R. R. Tolkien']")
+      (ck-qp "1.5 store members" "$.store.*" doc "$['store']['bicycle'] $['store']['book']")
+      (ck-q "1.5 all prices" "$.store..price" doc "[399,8.95,12.99,8.99,22.99]")
+      (ck-qp "1.5 third book" "$..book[2]" doc "$['store']['book'][2]")
+      (ck-q "1.5 third book author" "$..book[2].author" doc "['Herman Melville']")
+      (ck-q "1.5 missing publisher" "$..book[2].publisher" doc "[]")
+      (ck-qp "1.5 last book" "$..book[-1]" doc "$['store']['book'][3]")
+      (ck-qp "1.5 first two by union" "$..book[0,1]" doc "$['store']['book'][0] $['store']['book'][1]")
+      (ck-qp "1.5 first two by slice" "$..book[:2]" doc "$['store']['book'][0] $['store']['book'][1]")
+      (ck-q "1.5 books with isbn" "$..book[?@.isbn].title" doc "['Moby Dick','The Lord of the Rings']")
+      (ck-q "1.5 cheap books" "$..book[?@.price<10].title" doc "['Sayings of the Century','Moby Dick']")
+      (ck "1.5 all members count" (match (jp/jpath-query "$..*" doc) ((res/Ok vs) (fx= (len vs) 27)) ((res/Err _) nil)))
+      (ck-q "count and length in one filter" "$..book[?length(@.title) > 15 && count(@.*) == 5].title" doc
+        "['The Lord of the Rings']")
+      (ck-q "value of a singular descendant" "$[?value(@..color) == 'red'].bicycle.color" doc "['red']")
+      (ck-q "reverse slice" "$.store.book[::-1].price" doc "[22.99,8.99,12.99,8.95]"))))
+
+;; Child, wildcard, index, slice and descendant selectors with normalized paths.
+(def- t-selectors ((tl Tally)) -> Tally
+  (let ((arr (pj "['a','b','c','d','e','f','g']"))
+        (dd (pj "{'o':{'j':1,'k':2},'a':[5,3,[{'j':4},{'k':6}]]}"))
+        (odd (jp/jval-object (list (cons "'" (jp/JInt 1)) (cons "\\" (jp/JInt 2)) (cons (bytes-byte 11) (jp/JInt 3))
+                                   (cons "\n\t" (jp/JInt 4)) (cons "é😀" (jp/JInt 5)) (cons (bytes-byte 127) (jp/JInt 6))))))
+    (->> tl
+      (ck-q "2.3.4 slice 1:3" "$[1:3]" arr "['b','c']")
+      (ck-q "2.3.4 slice 5:" "$[5:]" arr "['f','g']")
+      (ck-q "2.3.4 slice 1:5:2" "$[1:5:2]" arr "['b','d']")
+      (ck-q "2.3.4 slice 5:1:-2" "$[5:1:-2]" arr "['f','d']")
+      (ck-q "2.3.4 slice ::-1" "$[::-1]" arr "['g','f','e','d','c','b','a']")
+      (ck-q "slice negative bounds" "$[-3:-1]" arr "['e','f']")
+      (ck-q "slice negative step from the end" "$[-1:-4:-1]" arr "['g','f','e']")
+      (ck-q "slice step 0 selects nothing" "$[::0]" arr "[]")
+      (ck-q "slice clamps huge bounds" "$[-9007199254740991:9007199254740991:3]" arr "['a','d','g']")
+      (ck-q "slice with blanks" "$[ 1 : 5 : 2 ]" arr "['b','d']")
+      (ck-q "index and negative index" "$[0,-1,7,-8]" arr "['a','g']")
+      (ck-q "duplicates are kept" "$[0,0,'x',*][0]" (pj "[[1]]") "[1,1,1]")
+      (ck-q "wildcard on scalar" "$.*" (pj "5") "[]")
+      (ck-qp "2.5.2.3 $..j" "$..j" dd "$['a'][2][0]['j'] $['o']['j']")
+      (ck-qp "2.5.2.3 $..[0]" "$..[0]" dd "$['a'][0] $['a'][2][0]")
+      (ck-q "2.5.2.3 $..[*]" "$..[*]" dd "[[5,3,[{'j':4},{'k':6}]],{'j':1,'k':2},5,3,[{'j':4},{'k':6}],{'j':4},{'k':6},4,6,1,2]")
+      (ck-q "2.5.2.3 $..o" "$..o" dd "[{'j':1,'k':2}]")
+      (ck-q "2.5.2.3 $.o..[*, *]" "$.o..[*, *]" dd "[1,2,1,2]")
+      (ck-q "2.5.2.3 $.a..[0, 1]" "$.a..[0, 1]" dd "[5,3,{'j':4},{'k':6}]")
+      (ck-q "descendant pre-order on nested arrays" "$..[*]" (pj "[[[1]],[2]]") "[[[1]],[2],[1],1,2]")
+      (ck-qp "2.7 normalized: index" "$[1]" (pj "[0,1]") "$[1]")
+      (ck-qp "2.7 normalized: negative index" "$[-3]" (pj "[0,1,2,3,4]") "$[2]")
+      (ck-qp "2.7 normalized: slice" "$.a.b[1:2]" (pj "{'a':{'b':[0,1,2]}}") "$['a']['b'][1]")
+      (ck-qp "2.7 normalized: escapes" "$.*" odd
+        (cat "$['\\n\\t'] $['\\u000b'] $['\\''] $['\\\\'] $['" (bytes-byte 127) "'] $['é😀']"))
+      (ck-qp "2.7 normalized: \\u0061 is a" "$['\\u0061']" (pj "{'a':1}") "$['a']")
+      (ck-qp "dot names with digits, underscores and unicode" "$.a_1.é" (pj "{'a_1':{'é':0}}") "$['a_1']['é']")
+      (ck-qp "keywords are member names" "$.true.null" (pj "{'true':{'null':1}}") "$['true']['null']")
+      (ck-q "escaped string selectors" "$['\\'', \"\\\"\", '\\u263A', '\\uD834\\uDD1E', '\\/']"
+        (jp/jval-object (list (cons "'" (jp/JInt 1)) (cons "\"" (jp/JInt 2)) (cons "☺" (jp/JInt 3)) (cons "𝄞" (jp/JInt 4))
+                              (cons "/" (jp/JInt 5))))
+        "[1,2,3,4,5]")
+      (ck-q "blanks between segments" "$ .a\n['b'] [0]" (pj "{'a':{'b':[7]}}") "[7]"))))
+
+;; Filter comparisons, logical operators, existence tests and the length, count and value functions.
+(def- t-filters ((tl Tally)) -> Tally
+  (let ((nums (pj "[{'a':1},{'a':1.0},{'a':100},{'a':'1'},{'a':true},{'a':null},{'b':1},{'a':[1]},{'a':{'x':1}}]"))
+        (strs (pj "['ab','b','a','',['a'],'é']")))
+    (->> tl
+      (ck-q "== number by value" "$[?@.a==1]" nums "[{'a':1},{'a':1.0}]")
+      (ck-q "== exponent literal" "$[?@.a==1e2]" nums "[{'a':100}]")
+      (ck-q "== -0 literal equals 0" "$[?@==-0]" (pj "[0,0.0,-0.0,1]") "[0,0.0,-0.0]")
+      (ck-q "== string" "$[?@.a=='1']" nums "[{'a':'1'}]")
+      (ck-q "== true" "$[?@.a==true]" nums "[{'a':true}]")
+      (ck-q "== null needs a present null" "$[?@.a==null]" nums "[{'a':null}]")
+      (ck-q "== deep array against a query" "$.v[?@==$.w]" (pj "{'v':[[1],[1.0],[1,2]],'w':[1]}") "[[1],[1.0]]")
+      (ck-q "== deep values via queries" "$[?@.a==@.b]" (pj "[{'a':[1,{'x':2}],'b':[1.0,{'x':2}]},{'a':[1],'b':[2]}]")
+        "[{'a':[1,{'x':2}],'b':[1.0,{'x':2}]}]")
+      (ck-q "== Nothing equals Nothing" "$[?@.x==@.y]" (pj "[{'a':1},{'x':1}]") "[{'a':1}]")
+      (ck-q "!= includes missing" "$[?@.a!=1]" nums "[{'a':100},{'a':'1'},{'a':true},{'a':null},{'b':1},{'a':[1]},{'a':{'x':1}}]")
+      (ck-q "< numbers only" "$[?@.a<2]" nums "[{'a':1},{'a':1.0}]")
+      (ck-q "<= true holds by equality" "$[?@.a<=true]" nums "[{'a':true}]")
+      (ck-q ">= mixes equality and order" "$[?@.a>=1]" nums "[{'a':1},{'a':1.0},{'a':100}]")
+      (ck-q "< strings by scalar values" "$[?@<'b']" strs "['ab','a','']")
+      (ck-q "> strings" "$[?@>'b']" strs "['é']")
+      (ck-q "big integer vs double" "$[?@>9007199254740992.0]" (pj "[9007199254740993,9007199254740992,1e300]") "[9007199254740993,1.0e+300]")
+      (ck-q "exact BigInt comparison" "$[?@==123456789012345678901234567890]" (pj "[123456789012345678901234567890,1.2345678901234568e29]")
+        "[123456789012345678901234567890]")
+      (ck-q "largest finite literal" "$[?@<1.7976931348623157e308]" (pj "[1,1e308,'x']") "[1,1.0e+308]")
+      (ck-q "existence" "$[?@.a]" nums "[{'a':1},{'a':1.0},{'a':100},{'a':'1'},{'a':true},{'a':null},{'a':[1]},{'a':{'x':1}}]")
+      (ck-q "non-existence" "$[?!@.a]" nums "[{'b':1}]")
+      (ck-q "non-singular existence" "$[?@.*]" (pj "[[],[1],{},{'k':0}]") "[[1],{'k':0}]")
+      (ck-q "and binds tighter than or" "$[?@.a==1 || @.a==100 && @.b]" nums "[{'a':1},{'a':1.0}]")
+      (ck-q "parentheses" "$[?(@.a==1 || @.a==100) && !@.b]" nums "[{'a':1},{'a':1.0},{'a':100}]")
+      (ck-q "negated parentheses" "$[?!(@.a==1)]" (pj "[{'a':1},{'a':2}]") "[{'a':2}]")
+      (ck-q "absolute query in filter" "$.v[?@==$.k]" (pj "{'k':2,'v':[1,2,3]}") "[2]")
+      (ck-q "filter over object members" "$[?@>1]" (pj "{'x':1,'y':2,'z':3}") "[2,3]")
+      (ck-q "nested filters" "$[?@[?@>1]]" (pj "[[1,2],[0],[3]]") "[[1,2],[3]]")
+      (ck-q "comparing literals" "$[?1==1.0]" (pj "[7,8]") "[7,8]")
+      (ck-q "length of strings counts scalar values" "$[?length(@)==2]" (pj "['ab','é😀','abc',[1,2],{'a':1,'b':2},2]")
+        "['ab','é😀',[1,2],{'a':1,'b':2}]")
+      (ck-q "length of a number is Nothing" "$[?length(1)>=0]" (pj "[1]") "[]")
+      (ck-q "count" "$[?count(@.*)==2]" (pj "[[1,2],{'a':1,'b':2},[1]]") "[[1,2],{'a':1,'b':2}]")
+      (ck-q "count descendants" "$[?count(@..*)>2]" (pj "[[1,[2]],[1,2]]") "[[1,[2]]]")
+      (ck-q "value of one node" "$[?value(@.*)==4]" (pj "[[4],[4,4],{'a':4}]") "[[4],{'a':4}]")
+      (ck-q "value of two nodes is Nothing" "$[?value(@.*)==value(@.zz)]" (pj "[[4,5],[4]]") "[[4,5]]")
+      (ck-q "function arguments nest" "$[?length(value(@.a))==3]" (pj "[{'a':'abc'},{'a':[1]},{'a':[1,2,3]}]")
+        "[{'a':'abc'},{'a':[1,2,3]}]")
+      (ck-q "multiple filter selectors" "$[?@>2,?@<1]" (pj "[0,1,2,3]") "[3,0]"))))
+
+;; Queries that RFC 9535 rejects as malformed or ill-typed.
+(def- t-invalid ((tl Tally)) -> Tally
+  (->> tl
+    (ck-qerr "empty query" "")
+    (ck-qerr "no root" ".a")
+    (ck-qerr "leading blank" " $")
+    (ck-qerr "trailing blank" "$ ")
+    (ck-qerr "empty brackets" "$[]")
+    (ck-qerr "bald descendant" "$..")
+    (ck-qerr "blank after dot" "$. a")
+    (ck-qerr "blank after .." "$.. a")
+    (ck-qerr "dot then digit" "$.1")
+    (ck-qerr "dash in shorthand" "$.a-b")
+    (ck-qerr "leading zero index" "$[01]")
+    (ck-qerr "negative zero index" "$[-0]")
+    (ck-qerr "index past I-JSON" "$[9007199254740992]")
+    (ck-qerr "slice step past I-JSON" "$[::-9007199254740992]")
+    (ck-qerr "unterminated string" "$['a")
+    (ck-qerr "\\' in a double-quoted string" "$[\"\\'\"]")
+    (ck-qerr "\\\" in a single-quoted string" "$['\\\"']")
+    (ck-qerr "raw control character in a string" (cat "$['" (bytes-byte 9) "']"))
+    (ck-qerr "lone high surrogate escape" "$['\\uD800']")
+    (ck-qerr "lone low surrogate escape" "$['\\uDC00']")
+    (ck-qerr "invalid UTF-8 in a string" (cat "$['" (bytes-byte 255) "']"))
+    (ck-qerr "@ outside a filter" "$[@.a]")
+    (ck-qerr "literal must be compared" "$[?true]")
+    (ck-qerr "string literal must be compared" "$[?'a']")
+    (ck-qerr "literals joined by && must be compared" "$[?true && false]")
+    (ck-qerr "negated literal" "$[?!null]")
+    (ck-qerr "capitalized True" "$[?@==True]")
+    (ck-qerr "non-singular comparison: wildcard" "$[?@.*==1]")
+    (ck-qerr "non-singular comparison: descendant" "$[?@..a==1]")
+    (ck-qerr "non-singular comparison: slice" "$[?@[0:1]==1]")
+    (ck-qerr "non-singular comparison: union" "$[?@[0,1]==1]")
+    (ck-qerr "chained comparison" "$[?@.a==1==2]")
+    (ck-qerr "array literal" "$[?@.a==[1]]")
+    (ck-qerr "object literal" "$[?@.a=={}]")
+    (ck-qerr "! before a comparison" "$[?!@.a==1]")
+    (ck-qerr "single =" "$[?@.a=1]")
+    (ck-qerr "number with leading zero" "$[?@==01]")
+    (ck-qerr "number without fraction digits" "$[?@==1.]")
+    (ck-qerr "number with a bare exponent" "$[?@==1e]")
+    (ck-qerr "plus sign" "$[?@==+1]")
+    (ck-qerr "length result must be compared" "$[?length(@.a)]")
+    (ck-qerr "count result must be compared" "$[?count(@.*)]")
+    (ck-qerr "value result must be compared" "$[?value(@.a)]")
+    (ck-qerr "count of a literal" "$[?count(1)==1]")
+    (ck-qerr "length of a non-singular query" "$[?length(@.*)==1]")
+    (ck-qerr "length with two arguments" "$[?length(@.a,@.b)==1]")
+    (ck-qerr "count without arguments" "$[?count()==1]")
+    (ck-qerr "logical argument to count" "$[?count(@.a==1)==1]")
+    (ck-qerr "unknown function" "$[?foo(@)==1]")
+    (ck-qerr "uppercase function" "$[?LENGTH(@)==1]")
+    (ck-qerr "blank before (" "$[?length (@)==1]")
+    (ck-qerr "missing ]" "$[?@.a")
+    (ck-qerr "missing )" "$[?(@.a]")
+    (ck "error names the offset" (match (jp/jpath-compile "$.a[") ((res/Err e) (fx>= (string-find e "at offset 4" 0) 0)) ((res/Ok _) nil)))))
+
+;; Caps: query size, depth, nodelists, steps, BigInt-sized values and combinatorial descendant bombs.
+(def- t-caps ((tl Tally)) -> Tally
+  (let ((big-tree (tree 4 6))
+        (deep (nest 300 (jp/JInt 1)))
+        (huge (jo 4611686018427387904 4611686018427387904 4611686018427387904 9223372036854775807))
+        (neg (jo -4611686018427387904 -4611686018427387904 -4611686018427387904 -9223372036854775808)))
+    (->> tl
+      (ck "defaults" (let ((o (jp/default-jpath-opts)))
+                       (and (fx= (jp/jpathopts-max-query-bytes o) 65536) (fx= (jp/jpathopts-max-depth o) 256)
+                            (fx= (jp/jpathopts-max-nodes o) 100000) (fx= (jp/jpathopts-max-steps o) 1000000))))
+      (ck-res-err "$..*..*..* bomb hits max-nodes" (jp/jpath-query-opts "$..*..*..*" big-tree (jo 1000 64 20000 10000000))
+        "max-nodes")
+      (ck-res-err "$..*..*..* bomb hits max-steps" (jp/jpath-query-opts "$..*..*..*" big-tree (jo 1000 64 10000000 30000))
+        "max-steps")
+      (ck-res-err "filter bomb hits max-steps" (jp/jpath-query-opts "$..[?@..*]..[?@..*]" big-tree (jo 1000 64 1000000 50000))
+        "max-steps")
+      (ck "bomb on a small document still answers" (match (jp/jpath-query "$..*..*..*" (pj "[[[1]]]")) ((res/Ok vs) (equal vs (list (jp/JInt 1)))) ((res/Err _) nil)))
+      (ck-res-err "document deeper than max-depth" (jp/jpath-query "$..*" deep) "max-depth")
+      (ck "deep document within a raised max-depth" (match (jp/jpath-query-opts "$..*" deep (jo 1000 300 1000 100000))
+                                                       ((res/Ok vs) (fx= (len vs) 300)) ((res/Err _) nil)))
+      (ck-res-err "filter nesting past max-depth" (jp/jpath-query (cat "$[?" (rep "(" 300) "@" (rep ")" 300) "]") (pj "[1]")) "max-depth")
+      (ck-res-err "query longer than max-query-bytes" (jp/jpath-query-opts "$.abcdef" (pj "{}") (jo 4 10 10 10))
+        "max-query-bytes")
+      (ck "+2^62 and 2^63-1 caps clamp safely" (match (jp/jpath-query-opts "$..*" big-tree huge) ((res/Ok vs) (fx= (len vs) 5460)) ((res/Err _) nil)))
+      (ck-res-err "-2^62 and -2^63 caps fail cleanly" (jp/jpath-query-opts "$.a" (pj "{'a':1}") neg) "max-query-bytes")
+      (ck-res-err "-2^62 node cap fails cleanly" (jp/jpath-query-opts "$.a" (pj "{'a':1}") (jo 100 10 -4611686018427387904 100))
+        "max-nodes")
+      (ck-res-err "long member names are charged per 64 bytes"
+        (jp/jpath-query-opts (cat "$..['" (rep "k" 12800) "']") (copies (pj "{'a':1}") 10 nil) (jo 100000 64 1000 1000))
+        "max-steps")
+      (ck "short member names stay cheap"
+        (match (jp/jpath-query-opts "$..['a']" (copies (pj "{'a':1}") 10 nil) (jo 100000 64 1000 1000))
+          ((res/Ok vs) (fx= (len vs) 10)) ((res/Err _) nil)))
+      (ck-res-err "long string comparisons are charged" (jp/jpath-query-opts "$[?@==$[0]]" (copies (jp/JStr (rep "s" 64000)) 20 nil)
+                                                          (jo 1000 64 1000 5000))
+        "max-steps")
+      (ck-res-err "length() of long strings is charged" (jp/jpath-query-opts "$[?length(@)>0]" (copies (jp/JStr (rep "s" 64000)) 20 nil)
+                                                          (jo 1000 64 1000 5000))
+        "max-steps")
+      (ck "normalized paths are capped at 64 MiB"
+        (match (jp/jpath-query-paths "$..*" (jp/jval-object (list (cons (rep "k" 1048576) (copies (jp/JInt 0) 70 nil)))))
+          ((res/Err e) (fx>= (string-find e "64 MiB" 0) 0))
+          ((res/Ok _) nil)))
+      (ck "diff pointers are capped at 64 MiB"
+        (match (jp/jpatch-diff (jp/jval-object (list (cons (rep "k" 1048576) (copies (jp/JInt 0) 70 nil))))
+                               (jp/jval-object (list (cons (rep "k" 1048576) (copies (jp/JInt 1) 70 nil)))))
+          ((res/Err e) (fx>= (string-find e "64 MiB" 0) 0))
+          ((res/Ok _) nil)))
+      (ck "compiled queries carry their source" (match (jp/jpath-compile "$.a") ((res/Ok q) (equal (jp/jpath-source q) "$.a")) ((res/Err _) nil)))
+      (ck "compiled queries are reusable"
+        (match (jp/jpath-compile "$[?@>1]")
+          ((res/Ok q) (and (equal (jp/jpath-select q (pj "[1,2]")) (res/Ok (list (jp/JInt 2))))
+                           (equal (jp/jpath-select q (pj "{'a':3}")) (res/Ok (list (jp/JInt 3))))))
+          ((res/Err _) nil)))
+      (ck "format-path" (equal (jp/jpath-format-path (list "a" 0 "'")) (res/Ok "$['a'][0]['\\'']"))))))
+
+;; Copies the whole document into /a0, /a1, ... k times (each copy doubles the logical size).
+(def- copy-bomb ((k i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+  (if (fx<= k 0) acc (copy-bomb (fx- k 1) (cons (jp/PCopy "" (cat "/a" (str k))) acc))))
+
+;; Object tree of depth d whose every object has "a": 1 and fanout f under "k0".."k<f-1>".
+(def- obj-tree ((f i64) (d i64)) -> jp/JVal
+  (if (fx<= d 0) (jp/JInt 1) (jp/JObj (obj-kids f d f (map "a" (jp/JInt 1))))))
+
+;; The f children of one obj-tree level.
+(def- obj-kids ((f i64) (d i64) (k i64) (acc (map str jp/JVal))) -> (map str jp/JVal)
+  (if (fx<= k 0) acc (obj-kids f d (fx- k 1) (put acc (cat "k" (str k)) (obj-tree f (fx- d 1))))))
+
+;; Regressions for the review findings: dispatch steps, cursor equality, copy bombs, 64 MiB guards, BigInt-safe options,
+;; singular-query blanks, filtered descendant bombs, non-finite literals, JBig costs and the max-nodes/bridge edge cases.
+(def- t-review ((tl Tally)) -> Tally
+  (let* ((unions (cat "$[*][" (rep "1," 30000) "1]"))
+         (x20k (copies (jp/JInt 0) 20000 nil))
+         (y20k (jp/JArr (put (match x20k ((jp/JArr xs) xs) (_ (vec))) 19999 (jp/JInt 1))))
+         (eqdoc (jp/jval-array (cons x20k (repeat-val y20k 2000 nil))))
+         (mib (rep "s" 1048576))
+         (big4k (jp/JBig (cat "1" (rep "7" 3999))))
+         (huge-int (int (cat "1" (rep "0" 4301)))))
+    (->> tl
+      ;; 1. union selectors cost one step per dispatch
+      (ck-res-err "union selector bomb stops at max-steps" (jp/jpath-query unions (copies (jp/JInt 1) 20000 nil)) "max-steps")
+      (ck "short unions still answer" (match (jp/jpath-query "$[0,0,1]" (pj "[5,6]")) ((res/Ok vs) (fx= (len vs) 3)) ((res/Err _) nil)))
+      ;; 2. equality walks arrays by cursor, one step per element
+      (ck-res-err "12-byte equality bomb stops at max-steps" (jp/jpath-query "$[?@ == $[0]]" eqdoc) "max-steps")
+      (ck "equal 20k arrays compare" (jp/jval-equal? x20k (copies (jp/JFloat 0.0) 20000 nil)))
+      (ck "arrays differing at the end" (not (jp/jval-equal? x20k y20k)))
+      ;; 3. copy bombs and nesting in patches
+      (ck "30-op copy bomb is rejected"
+        (match (jp/jpatch-apply (pj "{}") (copy-bomb 30 nil)) ((res/Err e) (fx>= (string-find e "max-nodes" 0) 0)) ((res/Ok _) nil)))
+      (ck "10-op copy chain is accepted"
+        (match (jp/jpatch-apply (pj "{}") (copy-bomb 10 nil)) ((res/Ok v) (match v ((jp/JObj m) (fx= (len m) 10)) (_ nil))) ((res/Err _) nil)))
+      (ck "patch nesting past max-depth is rejected"
+        (match (jp/jpatch-apply-opts (pj "{'a':{}}") (list (jp/PCopy "" "/a/b") (jp/PCopy "" "/a/b/a/b") (jp/PCopy "" "/a/b/a/b/a/b/a/b"))
+                                     (po 1000 8 100000))
+          ((res/Err e) (fx>= (string-find e "max-depth" 0) 0))
+          ((res/Ok _) nil)))
+      (ck "default patch depth is 128"
+        (and (match (jp/jpatch-apply (pj "{}") (list (jp/PAdd "/a" (nest 127 (jp/JNull))))) ((res/Ok _) t) ((res/Err _) nil))
+             (match (jp/jpatch-apply (pj "{}") (list (jp/PAdd "/a" (nest 128 (jp/JNull))))) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))))
+      (ck "patch step budget covers array copies"
+        (match (jp/jpatch-apply-opts (copies (jp/JInt 0) 5000 nil) (repeat-op (jp/PAdd "/0" (jp/JInt 1)) 100 nil) (po 1000 128 100000))
+          ((res/Err e) (fx>= (string-find e "max-steps" 0) 0))
+          ((res/Ok _) nil)))
+      (ck "patch opts clamp BigInts and reject non-integers"
+        (and (match (jp/jpatch-opts (int (cat "1" (rep "0" 100))) -9223372036854775808 9223372036854775807)
+               ((res/Ok o) (and (fx= (jp/jpatchopts-max-nodes o) 10000000) (fx= (jp/jpatchopts-max-depth o) 0)
+                                (fx= (jp/jpatchopts-max-steps o) 1000000000)))
+               ((res/Err _) nil))
+             (match (jp/jpatch-opts 1 "x" 3) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))))
+      ;; 4. 64 MiB guards
+      (ck "12 MiB control-byte pointer error stays small"
+        (match (jp/jptr-get (pj "{}") (cat "/" (rep (bytes-byte 1) 12582912) "~")) ((res/Err e) (fx< (len e) 1000)) ((res/Ok _) nil)))
+      (ck "12 MiB missing-member error stays small"
+        (match (jp/jptr-get (pj "{}") (cat "/" (rep (bytes-byte 1) 12582912))) ((res/Err e) (fx< (len e) 1000)) ((res/Ok _) nil)))
+      (ck "stringify past 64 MiB is Err"
+        (match (jp/jval-stringify (copies (jp/JStr mib) 70 nil)) ((res/Err e) (fx>= (string-find e "64 MiB" 0) 0)) ((res/Ok _) nil)))
+      (ck "stringify escapes are counted"
+        (match (jp/jval-stringify (copies (jp/JStr (rep (bytes-byte 1) 1048576)) 11 nil)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "stringify rejects invalid UTF-8" (match (jp/jval-stringify (jp/JStr (bytes-byte 255))) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "70 MiB diff without flattening"
+        (let ((b (copies (jp/JStr mib) 70 nil)))
+          (match (jp/jpatch-diff (pj "[0]") b)
+            ((res/Ok ops) (and (match (jp/jpatch-format ops) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))
+                               (match (jp/jpatch-apply-opts (pj "[0]") ops (po 10000 128 1000000))
+                                 ((res/Ok v) (jp/jval-identical? v b)) ((res/Err _) nil))))
+            ((res/Err _) nil))))
+      (ck "escape past 64 MiB is Err" (match (jp/jptr-escape (rep "~" 41943040)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "format past 64 MiB is Err" (match (jp/jptr-format (list (rep "/" 41943040))) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "format-path past 64 MiB is Err" (match (jp/jpath-format-path (repeat-step mib 70 nil)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      ;; 5. BigInt-safe query options
+      (ck "jpath-opts clamps +-10^100 and 2^63"
+        (match (jp/jpath-opts (int (cat "1" (rep "0" 100))) (int (cat "-1" (rep "0" 100))) 9223372036854775808 -9223372036854775809)
+          ((res/Ok o) (and (fx= (jp/jpathopts-max-query-bytes o) 16777216) (fx= (jp/jpathopts-max-depth o) 0)
+                           (fx= (jp/jpathopts-max-nodes o) 10000000) (fx= (jp/jpathopts-max-steps o) 0)))
+          ((res/Err _) nil)))
+      (ck "jpath-opts rejects non-integers"
+        (and (match (jp/jpath-opts 1.5 1 1 1) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))
+             (match (jp/jpath-opts-with-max-depth (jp/default-jpath-opts) "deep") ((res/Err e) (jp-err? e)) ((res/Ok _) nil))))
+      (ck "jpath-opts setters clamp"
+        (match (jp/jpath-opts-with-max-steps (jp/default-jpath-opts) (int (cat "9" (rep "9" 40))))
+          ((res/Ok o) (and (fx= (jp/jpathopts-max-steps o) 1000000000) (fx= (jp/jpathopts-max-nodes o) 100000)))
+          ((res/Err _) nil)))
+      ;; 6. singular queries allow no blanks inside brackets
+      (ck-qerr "blank inside a singular name bracket" "$[?@[ 'a' ] == 1]")
+      (ck-qerr "blank inside a singular index bracket" "$[?@[ 0 ] == 1]")
+      (ck-qerr "blank inside a length() argument" "$[?length(@[ 'a' ]) == 1]")
+      (ck-qerr "blank inside an absolute singular query" "$[?$[ 'a' ] == 1]")
+      (ck-qerr "trailing blank inside a singular bracket" "$[?@['a' ] == 1]")
+      (ck-q "blank between singular segments" "$[?@ ['a'] == 1]" (pj "[{'a':1},{'a':2}]") "[{'a':1}]")
+      (ck-q "blanks allowed in a plain existence test" "$[?@[ 'a' ]]" (pj "[{'a':1},{'b':2}]") "[{'a':1}]")
+      (ck-q "blanks allowed in count()" "$[?count(@[ 'a' ]) == 1]" (pj "[{'a':1},{'b':2}]") "[{'a':1}]")
+      ;; 7. filtered descendant bombs
+      (ck-res-err "constant-filter descendant bomb" (jp/jpath-query "$..[?1==1]..[?1==1]..[?1==1]" (tree 4 7)) "max-nodes")
+      (ck-res-err "member-filter descendant bomb" (jp/jpath-query "$..[?@.a==1]..[?@.a==1]..*" (obj-tree 4 7)) "max-")
+      (ck-q "constant false filter" "$[?1==2]" (pj "[1,2]") "[]")
+      (ck-q "constant true filter" "$[?'a'<'b']" (pj "{'x':1,'y':2}") "[1,2]")
+      ;; 8. non-finite literals
+      (ck-qerr "1e400 literal" "$[?@==1e400]")
+      (ck-qerr "-1e400 literal" "$[?@==-1e400]")
+      ;; 9. JBig comparisons are charged by digit count
+      (ck-res-err "JBig comparison budget" (jp/jpath-query "$[?@ == $[0]]" (copies big4k 2000 nil)) "max-steps")
+      (ck "JBig equality still works" (jp/jval-equal? big4k (jp/JBig (cat "1" (rep "7" 3999)))))
+      ;; 10. max-nodes 0, bridge checks
+      (ck-res-err "max-nodes 0 rejects $" (jp/jpath-query-opts "$" (pj "1") (jo 100 10 0 100)) "max-nodes")
+      (ck "jval-from-json rejects NaN" (match (jp/jval-from-json (f64/ 0.0 0.0)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-from-json rejects 4302-digit integers" (match (jp/jval-from-json huge-int) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-from-json keeps 4300-digit integers"
+        (match (jp/jval-from-json (int (rep "9" 4300))) ((res/Ok (jp/JBig d)) (fx= (len d) 4300)) (_ nil)))
+      (ck "jval-to-json rejects 129 nested objects (linear error path)"
+        (match (jp/jval-to-json (nest-obj 129)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-from-json rejects a 1025-level raw map chain (linear error path)"
+        (match (jp/jval-from-json (raw-chain 1025)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-from-json rejects a non-JSON leaf 60 levels down (linear error path)"
+        (match (jp/jval-from-json (raw-chain 60)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))))))
+
+;; Erases a value's static type, so raw maps of any depth can be built for the bridge checks.
+(def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; Tail-recursively wraps acc in k single-member raw maps.
+(def- (raw-chain-acc r) ((k i64) (acc r)) -> r
+  (if (fx<= k 0) acc (raw-chain-acc (fx- k 1) (erase (map "a" acc)))))
+
+;; Raw json chain of k single-member maps ending in the non-JSON symbol bad.
+(def- (raw-chain r) ((k i64)) -> r (raw-chain-acc k (erase 'bad)))
+
+;; List of k copies of v prepended to acc.
+(def- repeat-val ((v jp/JVal) (k i64) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (fx<= k 0) acc (repeat-val v (fx- k 1) (cons v acc))))
+
+;; List of k copies of op.
+(def- repeat-op ((op jp/JPatchOp) (k i64) (acc (list jp/JPatchOp))) -> (list jp/JPatchOp)
+  (if (fx<= k 0) acc (repeat-op op (fx- k 1) (cons op acc))))
+
+;; List of k copies of the path step name.
+(def- repeat-step ((name str) (k i64) (acc (list jp/JStep))) -> (list jp/JStep)
+  (if (fx<= k 0) acc (repeat-step name (fx- k 1) (cons name acc))))
+
+;; Formats failure labels separated by newlines.
+(def- join-fails ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (cat (car xs) "\n" (join-fails (cdr xs))))))
+
+;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil)
+              (t-values)
+              (t-pointer)
+              (t-patch-appendix)
+              (t-patch-rules)
+              (t-diff)
+              (t-merge)
+              (t-store)
+              (t-selectors)
+              (t-filters)
+              (t-invalid)
+              (t-caps)
+              (t-review))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
+      (error (cat "jsonpath_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
+                  (join-fails (reverse (tally-fails tl))))))))

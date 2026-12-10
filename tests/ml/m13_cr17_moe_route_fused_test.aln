@@ -1,0 +1,1087 @@
+;;; tests/ml/m13_cr17_moe_route_fused_test.aln -- CR17-W1 Fused Sparse MoE Routing & CUDA-Graph Plan tests.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * ml.cuda_moe_route_fused compiles under --caps none, contains 0 !dyn and 0 bra.uni.
+;;;   * Fail-closed config / dtype / act / E / K / cap / missing-kid / missing-ref / compile! checks.
+;;;   * ptxas -v: all 18 forward + backward kernel variants have 0 stack, 0 spill, and 0 warnings
+;;;     across sm_80 / sm_86 / sm_90 / sm_100 (using native sm_90 emit for sm_90 and sm_100).
+;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * FP64 parity for top-k routing (including exact lowest-expert-index tie-breaking!), prefix
+;;;     scan + permute, SwiGLU & ReLU FFN, weighted zero-atomic unpermute, backward dY_perm / dw /
+;;;     d_router_logits, and full end-to-end MoE layer across f32/bf16/f16:
+;;;       - odd shape (T=17, D=13, E=5, K=2, F=11), SwiGLU + ReLU,
+;;;       - aligned vectorized shape (T=32, D=64, E=8, K=2, F=128), SwiGLU + ReLU,
+;;;       - empty-expert edge case (skewed logits where experts receive 0 tokens),
+;;;       - explicit tie-breaking edge case (equal logits -> lowest expert index first),
+;;;       - capacity-factor mode (cap < T with deterministic drop handling).
+;;;   * Alternating A/B/A CUDA Graph replay verifying A2 == A1 bit-identical across all outputs.
+;;;   * Zero GPU handle leaks.
+;;;   * Live 719 trap guards (undersized buffer + undersized grid + OK controls -> ERR_SESSION_POISONED).
+;;;   * Live GPU benchmark on T=4096, D=1024, E=8, K=2, F=2048 (bf16 & f32).
+;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
+;;;   * compute-sanitizer memcheck (0 errors), racecheck --racecheck-detect-level info (0 hazards),
+;;;     initcheck (0 errors), synccheck (0 errors).
+
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_moe_route_fused :as mr)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts the test with a descriptive message when pass is nil.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr17_moe_route_fused_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m13_cr17_moe_route_fused_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with deterministic f32 values in (-scale, scale).
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-f32! v1 (fx+ i 1) n nx scale))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 19)) scale))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; True when thunk raises an error.
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Positive f64 square root via ml.math_pure/rsqrt.
+(def- my-sqrt ((x f64)) -> f64
+  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+;; Relative L2 error between f32-vec a and f64-vec ref over [0, n).
+(def- rel-l2-f64 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+    (let* ((rv (at ref i)) (diff (f64- (at a i) rv)))
+      (rel-l2-f64 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))
+
+;; True when two f32-vecs are bit-equal over [0, n).
+(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (f64= (at a i) (at b i))) nil)
+        (t (f32-bit-eq a b (fx+ i 1) n))))
+
+;; True when two i32-vecs are equal over [0, n).
+(def- i32-eq ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (at a i) (at b i))) nil)
+        (t (i32-eq a b (fx+ i 1) n))))
+
+;; True when a <= b in f64.
+(def- f64<= ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+;; Relative L2 tolerance by storage dtype.
+(def- dt-tol ((dt sym)) -> f64
+  (cond ((eq dt 'f32) 1e-4) ((eq dt 'f16) 2e-2) (t 5e-2)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: --caps none, 0 !dyn, 0 bra.uni, fail-closed, ptxas -v
+;; ---------------------------------------------------------------------------
+
+;; Strips ; comments from source lines.
+(def- strip-comments ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (i (string-find ln ";" 0))
+           (clean (if (fx< i 0) ln (sub ln 0 i))))
+      (strip-comments (cdr lines) (cons clean acc)))))
+
+;; Verifies ml.cuda_moe_route_fused compiles under --caps none with 0 !dyn and 0 bra.uni.
+(def- gate1a-caps! () -> bool (!io !fs-ro !exec !try)
+  (let* ((code (strip-comments (s/split-lines (read-file "lib/ml/cuda_moe_route_fused.aln")) nil))
+         (_nd (check "zero !dyn in cuda_moe_route_fused.aln" (fx= 0 (count-sub code "!dyn" 0 0))))
+         (_nb (check "zero bra.uni in cuda_moe_route_fused.aln" (fx= 0 (count-sub code "bra.uni" 0 0))))
+         (alien (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (r (sh/exec-cmd (list alien "--file" "lib/ml/cuda_moe_route_fused.aln"
+                               "--lib-dir" "lib" "--caps" "none" "--check-only") "")))
+    (check (cat "--caps none check-only failed: " (at r 2)) (fx= (at r 0) 0))
+    (print "[PASS] Gate 1a: ml.cuda_moe_route_fused --caps none, 0 !dyn, 0 bra.uni")
+    t))
+
+;; Populates dummy "h:1" refs for every key.
+(def- dummy-refs ((ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (dummy-refs (cdr ks) (put acc (car ks) "h:1"))))
+
+;; Populates dummy kernel ids 1..N for a spec list.
+(def- dummy-kids ((ks (list mr/MoeRouteKSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc
+    (dummy-kids (cdr ks) (fx+ i 1) (put acc (mr/moeroutekspec-name (car ks)) i))))
+
+;; Verifies fail-closed config / dtype / act / missing-kid / missing-ref / compile! checks.
+(def- gate1b-fail-closed! () -> bool (!io !try)
+  (let* ((good (mr/make-moeroutecfg 'f32 'swiglu 17 13 5 2 11 0))
+         (refs (dummy-refs (mr/moe-route-input-keys) (map)))
+         (kids (dummy-kids (mr/moe-route-kernels good) 1 (map))))
+    (check "good cfg valid" (mr/moe-cfg-ok-p good))
+    (check "bad dt rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f64 'swiglu 17 13 5 2 11 0))))
+    (check "bad act rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'gelu 17 13 5 2 11 0))))
+    (check "T=0 rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'swiglu 0 13 5 2 11 0))))
+    (check "E=0 rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'swiglu 17 13 0 1 11 0))))
+    (check "E=65 rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'swiglu 17 13 65 2 11 0))))
+    (check "K=9 rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'swiglu 17 13 16 9 11 0))))
+    (check "K>E rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'swiglu 17 13 3 4 11 0))))
+    (check "cap>T rejected" (not (mr/moe-cfg-ok-p (mr/make-moeroutecfg 'f32 'swiglu 17 13 5 2 11 18))))
+    (check "missing kid fails" (fails-p (lambda () (mr/moe-route-plan-build good (map) refs))))
+    (check "missing ref fails" (fails-p (lambda () (mr/moe-route-plan-build good kids (map)))))
+    (let* ((r-badc (mr/moe-route-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on bad cfg"))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     (mr/make-moeroutecfg 'f32 'swiglu 0 13 5 2 11 0) refs 4))
+           (r-miss (mr/moe-route-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (error "should not load on missing ref"))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     good (map) 4))
+           (r-badk (mr/moe-route-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (cons 'ok 0))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (cons 'ok 1))
+                     good refs 4)))
+      (check "compile! bad cfg returns err" (and (pairp r-badc) (eq (car r-badc) 'err)))
+      (check "compile! missing ref returns err" (and (pairp r-miss) (eq (car r-miss) 'err)))
+      (check "compile! bad kid returns err" (and (pairp r-badk) (eq (car r-badk) 'err))))
+    (print "[PASS] Gate 1b: fail-closed config / dtype / act / E / K / cap / compile! checks")
+    t))
+
+;; Locates ptxas on PATH or CUDA toolkit directories.
+(def- find-ptxas () -> str (!fs-ro !exec !try)
+  (let ((p (sh/which "ptxas")))
+    (cond ((not (null p)) p)
+          ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+          ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+          (t ""))))
+
+;; Verifies one kernel under ptxas -v for gpu-arch: 0 stack, 0 spill, 0 warnings, 0 bra.uni.
+(def- ptxas-check-one! ((ptxas str) (dir str) (gpu-arch str) (k mr/MoeRouteKSpec)) -> bool (!io !fs !exec !try)
+  (let* ((nm (mr/moeroutekspec-name k))
+         (ptx (mr/moeroutekspec-ptx k))
+         (_nb (check (cat "0 bra.uni in " nm) (not (s/contains ptx "bra.uni"))))
+         (_tr (check (cat "trap guard in " nm) (s/contains ptx "trap;")))
+         (pfile (sh/path-join dir (cat nm "_" gpu-arch ".ptx")))
+         (ofile (sh/path-join dir (cat nm "_" gpu-arch ".cubin")))
+         (_w (write-file pfile ptx))
+         (r (sh/exec-cmd (list ptxas "-v" (cat "-arch=" gpu-arch) "-o" ofile pfile) ""))
+         (out (cat (at r 1) "\n" (at r 2))))
+    (check (cat "ptxas failed " gpu-arch " " nm ": " out) (fx= (at r 0) 0))
+    (check (cat "ptxas warning " gpu-arch " " nm ": " out) (not (s/contains out "warning")))
+    (check (cat "ptxas stack " gpu-arch " " nm ": " out) (s/contains out "0 bytes stack frame"))
+    (check (cat "ptxas spill-stores " gpu-arch " " nm ": " out) (s/contains out "0 bytes spill stores"))
+    (check (cat "ptxas spill-loads " gpu-arch " " nm ": " out) (s/contains out "0 bytes spill loads"))
+    t))
+
+;; Runs ptxas-check-one! over all specs for gpu-arch.
+(def- ptxas-check-all! ((ptxas str) (dir str) (gpu-arch str) (ks (list mr/MoeRouteKSpec))) -> bool (!io !fs !exec !try)
+  (if (null ks) t
+    (progn (ptxas-check-one! ptxas dir gpu-arch (car ks))
+           (ptxas-check-all! ptxas dir gpu-arch (cdr ks)))))
+
+;; True when ptxas supports gpu-arch.
+(def- ptxas-arch-ok-p ((ptxas str) (dir str) (gpu-arch str)) -> bool (!fs !exec !try)
+  (let* ((pf (sh/path-join dir (cat "probe_" gpu-arch ".ptx")))
+         (of (sh/path-join dir (cat "probe_" gpu-arch ".cubin")))
+         (hdr (if (or (equal gpu-arch "sm_90") (equal gpu-arch "sm_100"))
+                ".version 8.0\n.target sm_90\n" ".version 7.1\n.target sm_80\n"))
+         (_w (write-file pf (cat hdr ".address_size 64\n.visible .entry _p() { ret; }\n")))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" gpu-arch) "-o" of pf) "")))
+    (fx= (at r 0) 0)))
+
+;; Verifies all 18 MoE kernel variants across sm_80, sm_86, sm_90, sm_100.
+(def- gate1c-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] Gate 1c: ptxas not found") t)
+      (let* ((ks80 (mr/moe-route-all-kernels-for "sm_80"))
+             (ks90 (mr/moe-route-all-kernels-for "sm_90")))
+        (check "18 kernel specs" (fx= (length ks80) 18))
+        (ptxas-check-all! ptxas dir "sm_80" ks80)
+        (ptxas-check-all! ptxas dir "sm_86" ks80)
+        (ptxas-check-all! ptxas dir "sm_90" ks90)
+        (if (ptxas-arch-ok-p ptxas dir "sm_100")
+          (ptxas-check-all! ptxas dir "sm_100" ks90)
+          (print "[SKIP] Gate 1c: ptxas does not support sm_100"))
+        (print "[PASS] Gate 1c: ptxas -v 0 stack / 0 spill / 0 warnings across all 18 kernels on sm_80/86/90/100")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien CPU FP64 MoE Reference (forward + backward)
+;; ---------------------------------------------------------------------------
+
+;; Computes exp(x) in f64 via ml.math_pure.
+(def- f64-exp ((x f64)) -> f64 (mp/exp x))
+
+;; Computes silu(x) = x / (1 + exp(-x)) in f64.
+(def- f64-silu ((x f64)) -> f64
+  (f64/ x (f64+ 1.0 (f64-exp (f64- 0.0 x)))))
+
+;; Picks the next top-1 expert for token t not already in picked (NaN -> -Inf, lowest index breaks ties).
+(def- pick-best-e ((logits f32-vec) (base i64) (ee i64) (picked (list i64)) (e i64) (bv f64) (be i64)) -> (pair i64 f64)
+  (if (fx>= e ee) (cons be bv)
+    (let ((used (member-i64 e picked)))
+      (if used (pick-best-e logits base ee picked (fx+ e 1) bv be)
+        (let* ((raw (at logits (fx+ base e)))
+               (v (if (f64= raw raw) raw (f64/ -1.0 0.0))))
+          (if (or (fx< be 0) (f64> v bv))
+            (pick-best-e logits base ee picked (fx+ e 1) v e)
+            (pick-best-e logits base ee picked (fx+ e 1) bv be)))))))
+
+;; True when x is in xs.
+(def- member-i64 ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-i64 x (cdr xs)))))
+
+;; Selects top-K experts (descending value, lowest expert index on tie) for token t.
+(def- pick-topk ((logits f32-vec) (base i64) (ee i64) (kk i64) (k i64) (ids (list i64)) (vals (list f64)))
+  -> (pair (list i64) (list f64))
+  (if (fx>= k kk) (cons (reverse ids) (reverse vals))
+    (let ((best (pick-best-e logits base ee ids 0 (f64/ -1.0 0.0) -1)))
+      (pick-topk logits base ee kk (fx+ k 1) (cons (car best) ids) (cons (cdr best) vals)))))
+
+;; Computes normalized softmax weights over top-K values (all -Inf -> uniform 1/K).
+(def- topk-softmax-f64 ((vals (list f64))) -> (list f64)
+  (let* ((mv (car vals))
+         (exs (map-exp vals mv nil))
+         (sm (sum-f64 exs 0.0)))
+    (scale-f64 exs (f64/ 1.0 sm) nil)))
+
+;; Maps exp(v - mv) over vals (v == mv -> 1.0 so -Inf/-Inf and +Inf/+Inf never produce NaN).
+(def- map-exp ((vs (list f64)) (mv f64) (acc (list f64))) -> (list f64)
+  (if (null vs) (reverse acc)
+    (let* ((v (car vs))
+           (ev (cond ((f64= v mv) 1.0)
+                     ((f64< (f64- v mv) -745.0) 0.0)
+                     (t (f64-exp (f64- v mv))))))
+      (map-exp (cdr vs) mv (cons ev acc)))))
+
+;; Sums a list of f64.
+(def- sum-f64 ((vs (list f64)) (acc f64)) -> f64
+  (if (null vs) acc (sum-f64 (cdr vs) (f64+ acc (car vs)))))
+
+;; Scales a list of f64 by s.
+(def- scale-f64 ((vs (list f64)) (sc f64) (acc (list f64))) -> (list f64)
+  (if (null vs) (reverse acc) (scale-f64 (cdr vs) sc (cons (f64* (car vs) sc) acc))))
+
+;; CPU FP64 routing reference: returns (ids i32-vec, ws f64-vec, cnts i32-vec, offs i32-vec, sidx i32-vec).
+(def- cpu-route-ref ((logits f32-vec) (tt i64) (ee i64) (kk i64) (cap i64)) -> (list any)
+  (let* ((tk (fx* tt kk))
+         (r1 (cpu-route-toks! logits tt ee kk 0 (i32-vec-make tk 0) (f64-vec-make tk 0.0) (i32-vec-make ee 0)))
+         (ids-f (at r1 0)) (ws-f (at r1 1)) (cnts-f (at r1 2))
+         (offs-f (cpu-prefix! cnts-f ee 0 0 (i32-vec-make (fx+ ee 1) 0)))
+         (sidx-f (cpu-slots! ids-f offs-f tk cap 0 (i32-vec-make ee 0) (i32-vec-make tk -1))))
+    (list ids-f ws-f cnts-f offs-f sidx-f)))
+
+;; Per-token loop for cpu-route-ref.
+(def- cpu-route-toks! ((logits f32-vec) (tt i64) (ee i64) (kk i64) (t0 i64)
+                       (ids i32-vec) (ws f64-vec) (cnts i32-vec)) -> (vec any)
+  (if (fx>= t0 tt) (vec ids ws cnts)
+    (let* ((pk (pick-topk logits (fx* t0 ee) ee kk 0 nil nil))
+           (eids (car pk))
+           (sw (topk-softmax-f64 (cdr pk)))
+           (r (cpu-store-tk! eids sw (fx* t0 kk) ids ws cnts)))
+      (cpu-route-toks! logits tt ee kk (fx+ t0 1) (at r 0) (at r 1) (at r 2)))))
+
+;; Stores top-K ids, weights, and increments counts for one token.
+(def- cpu-store-tk! ((eids (list i64)) (sw (list f64)) (pos i64)
+                     (ids i32-vec) (ws f64-vec) (cnts i32-vec)) -> (vec any)
+  (if (null eids) (vec ids ws cnts)
+    (let* ((e (car eids))
+           (ids1 (put ids pos e))
+           (ws1 (put ws pos (car sw)))
+           (cnts1 (put cnts e (fx+ (at cnts e) 1))))
+      (cpu-store-tk! (cdr eids) (cdr sw) (fx+ pos 1) ids1 ws1 cnts1))))
+
+;; Exclusive prefix sum over counts[0..ee) into offs[0..ee].
+(def- cpu-prefix! ((cnts i32-vec) (ee i64) (e i64) (acc i64) (offs i32-vec)) -> i32-vec
+  (if (fx>= e ee) (put offs ee acc)
+    (cpu-prefix! cnts ee (fx+ e 1) (fx+ acc (at cnts e)) (put offs e acc))))
+
+;; Deterministic slot assignment matching moe-prefix-scan-slots.
+(def- cpu-slots! ((ids i32-vec) (offs i32-vec) (tk i64) (cap i64) (i i64)
+                  (cur i32-vec) (sidx i32-vec)) -> i32-vec
+  (if (fx>= i tk)
+    sidx
+    (let* ((e (at ids i))
+           (lc (at cur e))
+           (slot
+             (cond
+               ((fx= cap 0) (fx+ (at offs e) lc))
+               ((fx< lc cap) (fx+ (fx* e cap) lc))
+               (t -1))))
+      (cpu-slots! ids offs tk cap (fx+ i 1) (put cur e (fx+ lc 1)) (put sidx i slot)))))
+
+;; Dot product of x[xoff..+n) and w[woff..+n) in f64.
+(def- dot-f32-f64 ((x f32-vec) (xoff i64) (w f32-vec) (woff i64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (dot-f32-f64 x xoff w woff (fx+ i 1) n (f64+ acc (f64* (at x (fx+ xoff i)) (at w (fx+ woff i)))))))
+
+;; Dot product of f64-vec a[aoff..+n) and f32-vec w[woff..+n).
+(def- dot-f64-f32 ((a f64-vec) (aoff i64) (w f32-vec) (woff i64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (dot-f64-f32 a aoff w woff (fx+ i 1) n (f64+ acc (f64* (at a (fx+ aoff i)) (at w (fx+ woff i)))))))
+
+;; Computes one expert's FFN output for token t into y_acc[t*D..+D) scaled by weight w.
+(def- cpu-expert-tok! ((act sym) (x f32-vec) (wu f32-vec) (wd f32-vec) (dd i64) (ff i64)
+                       (t0 i64) (e i64) (w f64) (y f64-vec)) -> f64-vec
+  (let* ((xoff (fx* t0 dd))
+         (up-n (if (eq act 'swiglu) (fx* 2 ff) ff))
+         (wu-base (fx* e (fx* up-n dd)))
+         (wd-base (fx* e (fx* dd ff)))
+         (h-f (cpu-expert-act! act x xoff wu wu-base dd ff 0 (f64-vec-make ff 0.0))))
+    (cpu-expert-down! h-f wd wd-base dd ff (fx* t0 dd) w 0 y)))
+
+;; Fills expert hidden activation h[0..ff) for SwiGLU or ReLU.
+(def- cpu-expert-act! ((act sym) (x f32-vec) (xoff i64) (wu f32-vec) (wub i64)
+                       (dd i64) (ff i64) (j i64) (h f64-vec)) -> f64-vec
+  (if (fx>= j ff)
+    h
+    (let* ((g (dot-f32-f64 x xoff wu (fx+ wub (fx* j dd)) 0 dd 0.0))
+           (v
+             (cond
+               ((eq act 'swiglu)
+                (let ((u (dot-f32-f64 x xoff wu (fx+ wub (fx* (fx+ ff j) dd)) 0 dd 0.0)))
+                  (f64* (f64-silu g) u)))
+               ((f64> g 0.0) g)
+               (t 0.0))))
+      (cpu-expert-act! act x xoff wu wub dd ff (fx+ j 1) (put h j v)))))
+
+;; Accumulates w * (h @ wd^T) into y[yoff..+dd).
+(def- cpu-expert-down! ((h f64-vec) (wd f32-vec) (wdb i64) (dd i64) (ff i64)
+                        (yoff i64) (w f64) (d i64) (y f64-vec)) -> f64-vec
+  (if (fx>= d dd) y
+    (let ((v (dot-f64-f32 h 0 wd (fx+ wdb (fx* d ff)) 0 ff 0.0)))
+      (cpu-expert-down! h wd wdb dd ff yoff w (fx+ d 1) (put y (fx+ yoff d) (f64+ (at y (fx+ yoff d)) (f64* w v)))))))
+
+;; Full CPU FP64 Sparse MoE forward reference: returns (y-f64 ids ws cnts offs sidx).
+(def- cpu-moe-fwd-ref ((c mr/MoeRouteCfg) (x f32-vec) (logits f32-vec) (wu f32-vec) (wd f32-vec)) -> (list any)
+  (let* ((tt (mr/moeroutecfg-t-tok c)) (dd (mr/moeroutecfg-d-dim c))
+         (ee (mr/moeroutecfg-n-exp c)) (kk (mr/moeroutecfg-top-k c))
+         (ff (mr/moeroutecfg-ffn-dim c)) (act (mr/moeroutecfg-act c))
+         (ec (mr/moe-eff-cap c))
+         (rr (cpu-route-ref logits tt ee kk ec))
+         (ids (car rr)) (ws (car (cdr rr))) (cnts (car (cdr (cdr rr))))
+         (offs (car (cdr (cdr (cdr rr))))) (sidx (car (cdr (cdr (cdr (cdr rr))))))
+         (y-f (cpu-moe-tok-loop! act x wu wd ids ws sidx tt dd kk ff 0 (f64-vec-make (fx* tt dd) 0.0))))
+    (list y-f ids ws cnts offs sidx)))
+
+;; Accumulates all non-dropped top-K experts for each token into y.
+(def- cpu-moe-tok-loop! ((act sym) (x f32-vec) (wu f32-vec) (wd f32-vec)
+                         (ids i32-vec) (ws f64-vec) (sidx i32-vec)
+                         (tt i64) (dd i64) (kk i64) (ff i64) (idx i64) (y f64-vec)) -> f64-vec
+  (if (fx>= idx (fx* tt kk)) y
+    (let ((slot (at sidx idx)))
+      (if (fx< slot 0)
+        (cpu-moe-tok-loop! act x wu wd ids ws sidx tt dd kk ff (fx+ idx 1) y)
+        (let ((y1 (cpu-expert-tok! act x wu wd dd ff (fx/ idx kk) (at ids idx) (at ws idx) y)))
+          (cpu-moe-tok-loop! act x wu wd ids ws sidx tt dd kk ff (fx+ idx 1) y1))))))
+
+;; CPU FP64 backward reference for moe-unpermute-bwd + moe-topk-softmax-bwd.
+;; Returns (dy-perm f64-vec, dw f64-vec, d-logits f64-vec).
+(def- cpu-moe-bwd-ref ((dy f32-vec) (yp f32-vec) (ids i32-vec) (ws f64-vec) (sidx i32-vec)
+                       (tt i64) (dd i64) (ee i64) (kk i64) (in-rows i64)) -> (list f64-vec)
+  (let* ((tk (fx* tt kk))
+         (r1 (cpu-unperm-bwd-loop! dy yp ws sidx dd kk 0 tk (f64-vec-make (fx* in-rows dd) 0.0) (f64-vec-make tk 0.0)))
+         (dyp-f (at r1 0)) (dw-f (at r1 1))
+         (dlog-f (cpu-route-bwd-loop! ids ws dw-f tt ee kk 0 (f64-vec-make (fx* tt ee) 0.0))))
+    (list dyp-f dw-f dlog-f)))
+
+;; Per-(t,k) loop for cpu-moe-bwd-ref unpermute backward.
+(def- cpu-unperm-bwd-loop! ((dy f32-vec) (yp f32-vec) (ws f64-vec) (sidx i32-vec)
+                            (dd i64) (kk i64) (idx i64) (tk i64)
+                            (dyp f64-vec) (dw f64-vec)) -> (vec f64-vec)
+  (if (fx>= idx tk) (vec dyp dw)
+    (let ((slot (at sidx idx)))
+      (if (fx< slot 0)
+        (cpu-unperm-bwd-loop! dy yp ws sidx dd kk (fx+ idx 1) tk dyp (put dw idx 0.0))
+        (let* ((t0 (fx/ idx kk))
+               (w (at ws idx))
+               (dyp1 (cpu-unperm-bwd-d! dy (fx* t0 dd) (fx* slot dd) w 0 dd dyp))
+               (dot (dot-f32-f64 dy (fx* t0 dd) yp (fx* slot dd) 0 dd 0.0)))
+          (cpu-unperm-bwd-loop! dy yp ws sidx dd kk (fx+ idx 1) tk dyp1 (put dw idx dot)))))))
+
+;; Inner D loop for unpermute backward: sets dyp[slot,d] = w * dy[t,d].
+(def- cpu-unperm-bwd-d! ((dy f32-vec) (doff i64) (poff i64) (w f64)
+                         (d i64) (dd i64) (dyp f64-vec)) -> f64-vec
+  (if (fx>= d dd) dyp
+    (cpu-unperm-bwd-d! dy doff poff w (fx+ d 1) dd (put dyp (fx+ poff d) (f64* w (at dy (fx+ doff d)))))))
+
+;; Exact top-K softmax Jacobian per token into dlog[T, E].
+(def- cpu-route-bwd-loop! ((ids i32-vec) (ws f64-vec) (dw f64-vec)
+                           (tt i64) (ee i64) (kk i64) (t0 i64) (dlog f64-vec)) -> f64-vec
+  (if (fx>= t0 tt) dlog
+    (let* ((base (fx* t0 kk))
+           (dot (cpu-wdw-dot ws dw base 0 kk 0.0))
+           (dlog1 (cpu-route-bwd-k! ids ws dw base (fx* t0 ee) dot 0 kk dlog)))
+      (cpu-route-bwd-loop! ids ws dw tt ee kk (fx+ t0 1) dlog1))))
+
+;; Computes sum_k w[t,k] * dw[t,k].
+(def- cpu-wdw-dot ((ws f64-vec) (dw f64-vec) (base i64) (k i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= k kk) acc
+    (cpu-wdw-dot ws dw base (fx+ k 1) kk (f64+ acc (f64* (at ws (fx+ base k)) (at dw (fx+ base k)))))))
+
+;; Scatters w[t,k] * (dw[t,k] - dot) into dlog[t, e_k].
+(def- cpu-route-bwd-k! ((ids i32-vec) (ws f64-vec) (dw f64-vec) (base i64) (ebase i64)
+                        (dot f64) (k i64) (kk i64) (dlog f64-vec)) -> f64-vec
+  (if (fx>= k kk) dlog
+    (let* ((e (at ids (fx+ base k)))
+           (w (at ws (fx+ base k)))
+           (g (at dw (fx+ base k))))
+      (cpu-route-bwd-k! ids ws dw base ebase dot (fx+ k 1) kk (put dlog (fx+ ebase e) (f64* w (f64- g dot)))))))
+
+;; ---------------------------------------------------------------------------
+;; GPU runtime helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns current live handle count on sess via INFO.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (ok "INFO" (rt/rt-rpc sess "INFO")))
+         (i (string-find info "live_handles=" 0)))
+    (if (fx< i 0) -1
+      (let* ((s0 (sub info (fx+ i 13) (len info)))
+             (j (string-find s0 " " 0)))
+        (int (if (fx< j 0) s0 (sub s0 0 j)))))))
+
+;; Uploads f32-vec to device and casts to dt when dt != 'f32.
+(def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((hf (ok "upload-f32" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (ok (cat "cast-" (str dt)) (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (ok "free-f32" (rt/rt-free sess hf))
+        hc))))
+
+;; Downloads device handle (any float dtype) as f32-vec.
+(def- download-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (ok "dl-f32" (rt/rt-download-f32 sess h))
+    (let* ((hf (ok "cast-f32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast-f32")))
+           (v (ok "dl-f32" (rt/rt-download-f32 sess hf))))
+      (ok "free-tmp" (rt/rt-free sess hf))
+      v)))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
+           (free-all! sess (cdr hs)))))
+
+;; Loads or reuses a PTX kernel on sess via BLOB_ALLOC + KERNEL_LOAD ptx.
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra)))
+                 (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp))
+                 (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+;; Compiles a MoeRouteHandle against sess with input refs p:0..p:3.
+(def- compile-plan! ((sess rt/RtSession) (c mr/MoeRouteCfg)) -> mr/MoeRouteHandle (!io !fs !net !try)
+  (let ((refs (put (put (put (put (map) "x" "p:0") "router_logits" "p:1") "w_up" "p:2") "w_down" "p:3")))
+    (ok "compile-plan"
+        (mr/moe-route-plan-compile!
+          (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+          (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+          c refs 4))))
+
+;; Runs a compiled MoeRouteHandle on sess.
+(def- run-plan! ((sess rt/RtSession) (h mr/MoeRouteHandle) (ins (list i64))) -> (list i64) (!io !fs !net !try)
+  (ok "run-plan"
+      (mr/moe-route-plan-run!
+        (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh))
+        h ins nil)))
+
+;; Frees a compiled MoeRouteHandle on sess.
+(def- free-plan! ((sess rt/RtSession) (h mr/MoeRouteHandle)) -> bool (!io !fs !net !try)
+  (ok "free-plan"
+      (mr/moe-route-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) h))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live GPU FP64 parity, edge cases, backward, A/B/A replay, traps, bench
+;; ---------------------------------------------------------------------------
+
+;; Verifies one full MoE forward cell against CPU FP64 reference and checks 0 handle leaks.
+(def- test-fwd-cell! ((sess rt/RtSession) (label str) (c mr/MoeRouteCfg)
+                      (x f32-vec) (logits f32-vec) (wu f32-vec) (wd f32-vec)) -> bool (!io !fs !net !try)
+  (let* ((dt (mr/moeroutecfg-dt c))
+         (tt (mr/moeroutecfg-t-tok c)) (dd (mr/moeroutecfg-d-dim c))
+         (ee (mr/moeroutecfg-n-exp c)) (kk (mr/moeroutecfg-top-k c))
+         (h0 (live-handles sess))
+         (ref (cpu-moe-fwd-ref c x logits wu wd))
+         (ry (car ref)) (rids (car (cdr ref))) (rws (car (cdr (cdr ref))))
+         (rcnts (car (cdr (cdr (cdr ref))))) (roffs (car (cdr (cdr (cdr (cdr ref))))))
+         (rsidx (car (cdr (cdr (cdr (cdr (cdr ref)))))))
+         (hx (upload-dt! sess x dt))
+         (hlog (upload-dt! sess logits 'f32))
+         (hwu (upload-dt! sess wu dt))
+         (hwd (upload-dt! sess wd dt))
+         (ph (compile-plan! sess c))
+         (outs (run-plan! sess ph (list hx hlog hwu hwd)))
+         (gy (download-f32! sess (at outs 0) dt))
+         (gids (ok "dl-ids" (rt/rt-download-i32 sess (at outs 1))))
+         (gws (download-f32! sess (at outs 2) 'f32))
+         (gcnts (ok "dl-cnts" (rt/rt-download-i32 sess (at outs 3))))
+         (goffs (ok "dl-offs" (rt/rt-download-i32 sess (at outs 4))))
+         (gsidx (ok "dl-sidx" (rt/rt-download-i32 sess (at outs 5))))
+         (ey (rel-l2-f64 gy ry 0 (fx* tt dd) 0.0 0.0))
+         (ew (rel-l2-f64 gws rws 0 (fx* tt kk) 0.0 0.0))
+         (_f1 (free-all! sess outs))
+         (_f2 (free-plan! sess ph))
+         (_f3 (free-all! sess (list hx hlog hwu hwd)))
+         (h1 (live-handles sess)))
+    (check (cat label " topk_ids exact") (i32-eq gids rids 0 (fx* tt kk)))
+    (check (cat label " counts exact") (i32-eq gcnts rcnts 0 ee))
+    (check (cat label " expert_offsets exact") (i32-eq goffs roffs 0 (fx+ ee 1)))
+    (check (cat label " scatter_idx exact") (i32-eq gsidx rsidx 0 (fx* tt kk)))
+    (check (cat label " topk_w rel_l2=" (str ew)) (f64<= ew 1e-5))
+    (check (cat label " y rel_l2=" (str ey)) (f64<= ey (dt-tol dt)))
+    (check (cat label " 0 handle leaks: " (str h0) " vs " (str h1)) (fx= h0 h1))
+    t))
+
+;; Generates logits with exact ties (multiple experts identical) and skewed empty experts.
+(def- gen-edge-logits ((tt i64) (ee i64) (mode sym)) -> f32-vec
+  (gen-edge-lp! (f32-vec-make (fx* tt ee) 0.0) tt ee mode 0 0))
+
+;; Helper loop for gen-edge-logits.
+(def- gen-edge-lp! ((v !f32-vec) (tt i64) (ee i64) (mode sym) (t0 i64) (e i64)) -> f32-vec
+  (cond ((fx>= t0 tt) v)
+        ((fx>= e ee) (gen-edge-lp! v tt ee mode (fx+ t0 1) 0))
+        (t (let* ((val (cond
+                         ;; Exact ties: experts 1, 2, 3 all tie at 2.5 -> must pick 1, then 2!
+                         ((eq mode 'tie) (if (or (fx= e 1) (fx= e 2) (fx= e 3)) 2.5 (f64* 0.1 (f64 e))))
+                         ;; Empty experts: only experts 0 and 2 get positive logits; experts 1, 3, 4 get 0 tokens!
+                         (t (if (or (fx= e 0) (fx= e 2)) (f64+ 3.0 (f64* 0.1 (f64 (fxmod t0 3)))) -5.0))))
+                  ((v1 !f32-vec) (put v (fx+ (fx* t0 ee) e) val)))
+             (gen-edge-lp! v1 tt ee mode t0 (fx+ e 1))))))
+
+;; Builds an f32-vec from a list of f64 literals.
+(def- f32-vec-of ((xs (list f64))) -> f32-vec
+  (f32-vec-of-lp! (f32-vec-make (length xs) 0.0) xs 0))
+
+;; Helper loop for f32-vec-of.
+(def- f32-vec-of-lp! ((v !f32-vec) (xs (list f64)) (i i64)) -> f32-vec
+  (if (null xs) v
+    (let (((v1 !f32-vec) (put v i (car xs))))
+      (f32-vec-of-lp! v1 (cdr xs) (fx+ i 1)))))
+
+;; Builds an i32-vec from a list of i64 literals.
+(def- i32-vec-of ((xs (list i64))) -> i32-vec
+  (i32-vec-of-lp! (i32-vec-make (length xs) 0) xs 0))
+
+;; Helper loop for i32-vec-of.
+(def- i32-vec-of-lp! ((v !i32-vec) (xs (list i64)) (i i64)) -> i32-vec
+  (if (null xs) v
+    (let (((v1 !i32-vec) (put v i (car xs))))
+      (i32-vec-of-lp! v1 (cdr xs) (fx+ i 1)))))
+
+;; Verifies one special routing cell (-Inf / NaN) against CPU FP64 ref AND explicit expected ids/counts.
+(def- test-route-special-cell! ((sess rt/RtSession) (label str) (ee i64) (kk i64)
+                                (logits f32-vec) (exp-ids (list i64)) (exp-cnts (list i64)))
+  -> bool (!io !fs !net !try)
+  (let* ((c (mr/make-moeroutecfg 'f32 'swiglu 1 8 ee kk 8 0))
+         (x (gen-f32 8 41 0.5))
+         (wu (gen-f32 (fx* ee (fx* 16 8)) 43 0.25))
+         (wd (gen-f32 (fx* ee (fx* 8 8)) 47 0.25))
+         (ref (cpu-route-ref logits 1 ee kk 1))
+         (rids (car ref)) (rws (car (cdr ref))) (rcnts (car (cdr (cdr ref)))))
+    (check (cat label " ref ids match expected") (i32-eq rids (i32-vec-of exp-ids) 0 kk))
+    (check (cat label " ref counts match expected") (i32-eq rcnts (i32-vec-of exp-cnts) 0 ee))
+    (check (cat label " ref weights finite/non-NaN") (f64-vec-non-nan rws 0 kk))
+    (test-fwd-cell! sess label c x logits wu wd)))
+
+;; True when every element of v[i..n) is non-NaN.
+(def- f64-vec-non-nan ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (f64= (at v i) (at v i))) nil)
+        (t (f64-vec-non-nan v (fx+ i 1) n))))
+
+;; Verifies -Inf masked, all -Inf, and lane-invariant NaN routing regression cells (H1 + M1).
+(def- test-fwd-special-routing! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((ninf (f64/ -1.0 0.0))
+        (nanv (f64/ 0.0 0.0)))
+    (test-route-special-cell! sess "ninf-mask" 3 2 (f32-vec-of (list 5.0 ninf ninf)) '(0 1) '(1 1 0))
+    (test-route-special-cell! sess "all-ninf" 4 3 (f32-vec-of (list ninf ninf ninf ninf)) '(0 1 2) '(1 1 1 0))
+    (test-route-special-cell! sess "nan-lane0" 4 2 (f32-vec-of (list nanv 1.0 2.0 3.0)) '(3 2) '(0 0 1 1))
+    (test-route-special-cell! sess "nan-lane1" 4 2 (f32-vec-of (list 1.0 nanv 3.0 2.0)) '(2 3) '(0 0 1 1))
+    t))
+
+;; Verifies exact top-k ids, exact per-expert counts, and softmax weights for moe-topk-softmax-route-ptx.
+(def- test-route-counts-cell! ((sess rt/RtSession) (label str) (tt i64) (ee i64) (kk i64) (seed i64))
+  -> bool (!io !fs !net !try)
+  (let* ((tk (fx* tt kk))
+         (h0 (live-handles sess))
+         (logits (gen-f32 (fx* tt ee) seed 1.5))
+         (ref (cpu-route-ref logits tt ee kk 0))
+         (rids (car ref)) (rws (car (cdr ref))) (rcnts (car (cdr (cdr ref))))
+         (k-rt (ok "krt" (load-ptx! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
+         (rtg (mr/moe-topk-softmax-route-grid tt))
+         (lines (list
+                  (cat "ALLOC i32 " (str tk) " UNINIT")
+                  (cat "ALLOC f32 " (str tk) " UNINIT")
+                  (cat "ALLOC i32 " (str ee))
+                  (cat "KERNEL_LAUNCH " (str k-rt) " " (str (car rtg)) " 1 1 256 1 1 0 7 r:f32:p:0 w:i32:r:0 w:f32:r:1 w:i32:r:2 s:u32:" (str tt) " s:u32:" (str ee) " s:u32:" (str kk))))
+         (pid (ok "rc-plan" (rt/rt-plan-create sess 1 '(0 1 2) lines)))
+         (hlog (upload-dt! sess logits 'f32))
+         (outs (ok "rc-run" (rt/rt-plan-run sess pid (list hlog) nil)))
+         (gids (ok "rc-ids" (rt/rt-download-i32 sess (at outs 0))))
+         (gws (download-f32! sess (at outs 1) 'f32))
+         (gcnts (ok "rc-cnts" (rt/rt-download-i32 sess (at outs 2))))
+         (ew (rel-l2-f64 gws rws 0 tk 0.0 0.0))
+         (_f1 (free-all! sess outs))
+         (_f2 (ok "rc-free" (rt/rt-plan-free sess pid)))
+         (_f3 (free-all! sess (list hlog)))
+         (h1 (live-handles sess)))
+    (check (cat label " exact ids") (i32-eq gids rids 0 tk))
+    (check (cat label " exact counts") (i32-eq gcnts rcnts 0 ee))
+    (check (cat label " weights rel_l2=" (str ew)) (f64<= ew 1e-5))
+    (check (cat label " 0 handle leaks") (fx= h0 h1))
+    t))
+
+;; Tests forward parity across odd/aligned/tie/empty/capacity/-Inf/NaN/route-counts shapes and f32/bf16/f16 x swiglu/relu.
+(def- test-fwd-suite! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((dts (list 'f32 'bf16 'f16))
+         (acts (list 'swiglu 'relu)))
+    ;; 1. Odd shape (T=17, D=13, E=5, K=2, F=11)
+    (test-fwd-grid! sess "odd" dts acts 17 13 5 2 11 0 'rand)
+    ;; 2. Aligned vectorized shape (T=32, D=64, E=8, K=2, F=128)
+    (test-fwd-grid! sess "aligned" dts acts 32 64 8 2 128 0 'rand)
+    ;; 3. Exact tie-breaking (experts 1, 2, 3 tied -> must select 1, 2!)
+    (test-fwd-grid! sess "tie" (list 'f32 'bf16) (list 'swiglu) 17 13 5 2 11 0 'tie)
+    ;; 4. Empty-expert edge case (experts 1, 3, 4 receive 0 tokens!)
+    (test-fwd-grid! sess "empty-exp" (list 'f32 'bf16) (list 'swiglu) 17 13 5 2 11 0 'empty)
+    ;; 5. Capacity-factor mode (cap=12 < T=32, deterministic drop handling!)
+    (test-fwd-grid! sess "cap-drop" (list 'f32 'bf16) (list 'swiglu) 32 64 8 2 64 12 'rand)
+    ;; 6. Deterministic -Inf masking, all-(-Inf), and lane-invariant NaN routing!
+    (test-fwd-special-routing! sess)
+    ;; 7. Permanent route histogram regression cells (E=64/K=8, E=1/K=1, E=33/T=1031)!
+    (test-route-counts-cell! sess "route-e64-k8" 67 64 8 401)
+    (test-route-counts-cell! sess "route-e1-k1" 257 1 1 403)
+    (test-route-counts-cell! sess "route-e33-t1031" 1031 33 2 407)
+    (print "[PASS] Gate 2a: FP64 forward parity (odd/aligned/tie-break/empty-expert/cap-drop/-Inf/NaN/E64K8/E1K1/E33T1031 x f32/bf16/f16 x swiglu/relu)")
+    t))
+
+;; Runs test-fwd-cell! across dts x acts.
+(def- test-fwd-grid! ((sess rt/RtSession) (tag str) (dts (list sym)) (acts (list sym))
+                     (tt i64) (dd i64) (ee i64) (kk i64) (ff i64) (cap i64) (lmode sym)) -> bool (!io !fs !net !try)
+  (if (null dts) t
+    (progn (test-fwd-acts! sess tag (car dts) acts tt dd ee kk ff cap lmode)
+           (test-fwd-grid! sess tag (cdr dts) acts tt dd ee kk ff cap lmode))))
+
+;; Inner loop over acts for test-fwd-grid!.
+(def- test-fwd-acts! ((sess rt/RtSession) (tag str) (dt sym) (acts (list sym))
+                      (tt i64) (dd i64) (ee i64) (kk i64) (ff i64) (cap i64) (lmode sym)) -> bool (!io !fs !net !try)
+  (if (null acts) t
+    (let* ((act (car acts))
+           (c (mr/make-moeroutecfg dt act tt dd ee kk ff cap))
+           (up-n (if (eq act 'swiglu) (fx* 2 ff) ff))
+           (x (gen-f32 (fx* tt dd) 11 0.5))
+           (logits (if (eq lmode 'rand) (gen-f32 (fx* tt ee) 23 1.5) (gen-edge-logits tt ee lmode)))
+           (wu (gen-f32 (fx* ee (fx* up-n dd)) 37 0.25))
+           (wd (gen-f32 (fx* ee (fx* dd ff)) 53 0.25)))
+      (test-fwd-cell! sess (cat tag "-" (str dt) "-" (str act)) c x logits wu wd)
+      (test-fwd-acts! sess tag dt (cdr acts) tt dd ee kk ff cap lmode))))
+
+;; Tests backward kernels (moe-unpermute-bwd + moe-topk-softmax-bwd) against CPU FP64 reference,
+;; exercising contiguous cap=0 permute + unpermute backward.
+(def- test-bwd-cell! ((sess rt/RtSession) (label str) (dt sym) (tt i64) (dd i64) (ee i64) (kk i64)) -> bool (!io !fs !net !try)
+  (let* ((tk (fx* tt kk)) (dts (str dt))
+         (h0 (live-handles sess))
+         (logits (gen-f32 (fx* tt ee) 71 1.5))
+         (dy (gen-f32 (fx* tt dd) 83 0.5))
+         (yp (gen-f32 (fx* tk dd) 97 0.5))
+         (rr (cpu-route-ref logits tt ee kk 0))
+         (rids (car rr)) (rws (car (cdr rr))) (rsidx (car (cdr (cdr (cdr (cdr rr))))))
+         (bref (cpu-moe-bwd-ref dy yp rids rws rsidx tt dd ee kk tk))
+         (rdyp (car bref)) (rdw (car (cdr bref))) (rdlog (car (cdr (cdr bref))))
+         (k-rt (ok "krt" (load-ptx! sess (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 256)))
+         (k-sc (ok "ksc" (load-ptx! sess (mr/moe-prefix-scan-slots-name) (mr/moe-prefix-scan-slots-ptx) 256)))
+         (k-ub (ok "kub" (load-ptx! sess (mr/moe-unpermute-bwd-name dt) (mr/moe-unpermute-bwd-ptx dt) 256)))
+         (k-rb (ok "krb" (load-ptx! sess (mr/moe-topk-softmax-bwd-name) (mr/moe-topk-softmax-bwd-ptx) 256)))
+         (rtg (mr/moe-topk-softmax-route-grid tt))
+         (ubg (mr/moe-unpermute-bwd-grid tt kk))
+         (rbg (mr/moe-topk-softmax-bwd-grid tt))
+         (lines (list
+                  (cat "ALLOC i32 " (str tk) " UNINIT")
+                  (cat "ALLOC f32 " (str tk) " UNINIT")
+                  (cat "ALLOC i32 " (str ee))
+                  (cat "KERNEL_LAUNCH " (str k-rt) " " (str (car rtg)) " 1 1 256 1 1 0 7 r:f32:p:0 w:i32:r:0 w:f32:r:1 w:i32:r:2 s:u32:" (str tt) " s:u32:" (str ee) " s:u32:" (str kk))
+                  (cat "ALLOC i32 " (str (fx+ ee 1)) " UNINIT")
+                  (cat "ALLOC i32 " (str tk) " UNINIT")
+                  (cat "KERNEL_LAUNCH " (str k-sc) " 1 1 1 256 1 1 0 7 r:i32:r:2 r:i32:r:0 w:i32:r:4 w:i32:r:5 s:u32:" (str tk) " s:u32:" (str ee) " s:u32:0")
+                  (cat "ALLOC " dts " " (str (fx* tk dd)))
+                  (cat "ALLOC f32 " (str tk) " UNINIT")
+                  (cat "KERNEL_LAUNCH " (str k-ub) " " (str (car ubg)) " 1 1 256 1 1 0 10 r:" dts ":p:1 r:" dts ":p:2 r:i32:r:5 r:f32:r:1 w:" dts ":r:7 w:f32:r:8 s:u32:" (str tt) " s:u32:" (str dd) " s:u32:" (str kk) " s:u32:" (str tk))
+                  (cat "ALLOC f32 " (str (fx* tt ee)) " UNINIT")
+                  (cat "KERNEL_LAUNCH " (str k-rb) " " (str (car rbg)) " 1 1 256 1 1 0 7 r:f32:r:1 r:i32:r:0 r:f32:r:8 w:f32:r:10 s:u32:" (str tt) " s:u32:" (str ee) " s:u32:" (str kk))))
+         (pid (ok "bwd-plan" (rt/rt-plan-create sess 3 '(7 8 10) lines)))
+         (hlog (upload-dt! sess logits 'f32))
+         (hdy (upload-dt! sess dy dt))
+         (hyp (upload-dt! sess yp dt))
+         (outs (ok "bwd-run" (rt/rt-plan-run sess pid (list hlog hdy hyp) nil)))
+         (gdyp (download-f32! sess (at outs 0) dt))
+         (gdw (download-f32! sess (at outs 1) 'f32))
+         (gdlog (download-f32! sess (at outs 2) 'f32))
+         (edyp (rel-l2-f64 gdyp rdyp 0 (fx* tk dd) 0.0 0.0))
+         (edw (rel-l2-f64 gdw rdw 0 tk 0.0 0.0))
+         (edlog (rel-l2-f64 gdlog rdlog 0 (fx* tt ee) 0.0 0.0))
+         (_f1 (free-all! sess outs))
+         (_f2 (ok "bwd-free" (rt/rt-plan-free sess pid)))
+         (_f3 (free-all! sess (list hlog hdy hyp)))
+         (h1 (live-handles sess)))
+    (check (cat label " dY_perm rel_l2=" (str edyp)) (f64<= edyp (dt-tol dt)))
+    (check (cat label " dw rel_l2=" (str edw)) (f64<= edw (dt-tol dt)))
+    (check (cat label " d_logits rel_l2=" (str edlog)) (f64<= edlog (dt-tol dt)))
+    (check (cat label " bwd 0 handle leaks") (fx= h0 h1))
+    t))
+
+;; Runs backward parity suite across odd and aligned shapes x f32/bf16/f16.
+(def- test-bwd-suite! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (test-bwd-cell! sess "bwd-odd-f32" 'f32 17 13 5 2)
+  (test-bwd-cell! sess "bwd-odd-bf16" 'bf16 17 13 5 2)
+  (test-bwd-cell! sess "bwd-odd-f16" 'f16 17 13 5 2)
+  (test-bwd-cell! sess "bwd-aligned-f32" 'f32 32 64 8 2)
+  (test-bwd-cell! sess "bwd-aligned-bf16" 'bf16 32 64 8 2)
+  (test-bwd-cell! sess "bwd-aligned-f16" 'f16 32 64 8 2)
+  (print "[PASS] Gate 2b: FP64 backward parity (dY_perm, dw, d_router_logits x odd/aligned x f32/bf16/f16)")
+  t)
+
+;; Verifies alternating A/B/A CUDA Graph replay produces bit-identical A2 == A1 across all 6 outputs.
+(def- test-aba-replay! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (mr/make-moeroutecfg 'bf16 'swiglu 32 64 8 2 128 0))
+         (tt 32) (dd 64) (ee 8) (kk 2) (ff 128) (tk 64)
+         (h0 (live-handles sess))
+         (ph (compile-plan! sess c))
+         (hxa (upload-dt! sess (gen-f32 (fx* tt dd) 101 0.5) 'bf16))
+         (hla (upload-dt! sess (gen-f32 (fx* tt ee) 103 1.5) 'f32))
+         (hxb (upload-dt! sess (gen-f32 (fx* tt dd) 201 0.5) 'bf16))
+         (hlb (upload-dt! sess (gen-f32 (fx* tt ee) 203 1.5) 'f32))
+         (hwu (upload-dt! sess (gen-f32 (fx* ee (fx* (fx* 2 ff) dd)) 107 0.25) 'bf16))
+         (hwd (upload-dt! sess (gen-f32 (fx* ee (fx* dd ff)) 109 0.25) 'bf16))
+         (oa1 (run-plan! sess ph (list hxa hla hwu hwd)))
+         (ya1 (download-f32! sess (at oa1 0) 'bf16))
+         (ia1 (ok "ia1" (rt/rt-download-i32 sess (at oa1 1))))
+         (wa1 (download-f32! sess (at oa1 2) 'f32))
+         (ca1 (ok "ca1" (rt/rt-download-i32 sess (at oa1 3))))
+         (fa1 (ok "fa1" (rt/rt-download-i32 sess (at oa1 4))))
+         (sa1 (ok "sa1" (rt/rt-download-i32 sess (at oa1 5))))
+         (_fa1 (free-all! sess oa1))
+         (ob (run-plan! sess ph (list hxb hlb hwu hwd)))
+         (_fb (free-all! sess ob))
+         (oa2 (run-plan! sess ph (list hxa hla hwu hwd)))
+         (ya2 (download-f32! sess (at oa2 0) 'bf16))
+         (ia2 (ok "ia2" (rt/rt-download-i32 sess (at oa2 1))))
+         (wa2 (download-f32! sess (at oa2 2) 'f32))
+         (ca2 (ok "ca2" (rt/rt-download-i32 sess (at oa2 3))))
+         (fa2 (ok "fa2" (rt/rt-download-i32 sess (at oa2 4))))
+         (sa2 (ok "sa2" (rt/rt-download-i32 sess (at oa2 5))))
+         (_fa2 (free-all! sess oa2))
+         (_fp (free-plan! sess ph))
+         (_fi (free-all! sess (list hxa hla hxb hlb hwu hwd)))
+         (h1 (live-handles sess)))
+    (check "A2==A1 y bit-identical" (f32-bit-eq ya1 ya2 0 (fx* tt dd)))
+    (check "A2==A1 topk_ids exact" (i32-eq ia1 ia2 0 tk))
+    (check "A2==A1 topk_w bit-identical" (f32-bit-eq wa1 wa2 0 tk))
+    (check "A2==A1 counts exact" (i32-eq ca1 ca2 0 ee))
+    (check "A2==A1 expert_offsets exact" (i32-eq fa1 fa2 0 (fx+ ee 1)))
+    (check "A2==A1 scatter_idx exact" (i32-eq sa1 sa2 0 tk))
+    (check "A/B/A 0 handle leaks" (fx= h0 h1))
+    (print "[PASS] Gate 2c: A/B/A CUDA Graph replay bit-identical (A2 == A1 across all 6 outputs, 0 leaks)")
+    t))
+
+;; Runs one isolated trap guard case: verifies control launch succeeds and bad launch poisons session (719).
+(def- trap-case! ((launcher str) (label str) (nm str) (ptx str) (n-in i64)
+                  (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
+                  (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
+  (let* ((s1 (ok (cat label "-s1") (rt/rt-start launcher "cuda")))
+         (k1 (ok (cat label "-k1") (load-ptx! s1 nm ptx 256)))
+         (in1 (funcall mk-ins s1))
+         (p1 (ok (cat label "-p1") (rt/rt-plan-create s1 n-in '() (list (funcall ok-line k1)))))
+         (r1 (rt/rt-plan-run s1 p1 in1 nil))
+         (_c1 (check (cat label " control OK: " (format-sexp r1)) (eq (car r1) 'ok)))
+         (_s1 (rt/rt-stop s1))
+         (s2 (ok (cat label "-s2") (rt/rt-start launcher "cuda")))
+         (k2 (ok (cat label "-k2") (load-ptx! s2 nm ptx 256)))
+         (in2 (funcall mk-ins s2))
+         (p2 (ok (cat label "-p2") (rt/rt-plan-create s2 n-in '() (list (funcall bad-line k2)))))
+         (r2 (rt/rt-plan-run s2 p2 in2 nil))
+         (r3 (rt/rt-fill s2 'f32 1 0.0))
+         (msg (cat (format-sexp r2) " " (format-sexp r3)))
+         (_s2 (rt/rt-stop s2)))
+    (check (cat label " trap poisoned (719/ERR_SESSION_POISONED): " msg)
+           (or (s/contains msg "ERR_SESSION_POISONED") (s/contains msg "719")))
+    t))
+
+;; Live 719 trap guard checks for route, prefix-scan, permute, and swiglu.
+(def- test-traps-1! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  ;; 1. route: undersized logits buffer & undersized grid
+  (trap-case! launcher "route-short-buf" (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 40 1 1.0) 'f32) (ok "i" (rt/rt-fill s 'i32 20 0))
+                      (ok "w" (rt/rt-fill s 'f32 20 0.0)) (ok "c" (rt/rt-fill s 'i32 5 0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:f32:p:0 w:i32:p:1 w:f32:p:2 w:i32:p:3 s:u32:8 s:u32:5 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:f32:p:0 w:i32:p:1 w:f32:p:2 w:i32:p:3 s:u32:9 s:u32:5 s:u32:2")))
+  (trap-case! launcher "route-small-grid" (mr/moe-topk-softmax-route-name) (mr/moe-topk-softmax-route-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 80 1 1.0) 'f32) (ok "i" (rt/rt-fill s 'i32 32 0))
+                      (ok "w" (rt/rt-fill s 'f32 32 0.0)) (ok "c" (rt/rt-fill s 'i32 5 0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:f32:p:0 w:i32:p:1 w:f32:p:2 w:i32:p:3 s:u32:16 s:u32:5 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:f32:p:0 w:i32:p:1 w:f32:p:2 w:i32:p:3 s:u32:16 s:u32:5 s:u32:2")))
+  ;; 2. prefix-scan: bad grid (!= 1 CTA), short expert_offsets buffer, and E*cap >= 2^32 overflow
+  (trap-case! launcher "scan-bad-grid" (mr/moe-prefix-scan-slots-name) (mr/moe-prefix-scan-slots-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (ok "c" (rt/rt-fill s 'i32 4 0)) (ok "i" (rt/rt-fill s 'i32 8 0))
+                      (ok "o" (rt/rt-fill s 'i32 5 0)) (ok "s" (rt/rt-fill s 'i32 8 0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:p:0 r:i32:p:1 w:i32:p:2 w:i32:p:3 s:u32:8 s:u32:4 s:u32:0"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:i32:p:0 r:i32:p:1 w:i32:p:2 w:i32:p:3 s:u32:8 s:u32:4 s:u32:0")))
+  (trap-case! launcher "scan-short-offs" (mr/moe-prefix-scan-slots-name) (mr/moe-prefix-scan-slots-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (ok "c" (rt/rt-fill s 'i32 5 0)) (ok "i" (rt/rt-fill s 'i32 8 0))
+                      (ok "o" (rt/rt-fill s 'i32 5 0)) (ok "s" (rt/rt-fill s 'i32 8 0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:p:0 r:i32:p:1 w:i32:p:2 w:i32:p:3 s:u32:8 s:u32:4 s:u32:0"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:p:0 r:i32:p:1 w:i32:p:2 w:i32:p:3 s:u32:8 s:u32:5 s:u32:0")))
+  (trap-case! launcher "scan-ecap-ovf" (mr/moe-prefix-scan-slots-name) (mr/moe-prefix-scan-slots-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (ok "c" (rt/rt-fill s 'i32 64 0)) (ok "i" (rt/rt-fill s 'i32 8 0))
+                      (ok "o" (rt/rt-fill s 'i32 65 0)) (ok "s" (rt/rt-fill s 'i32 8 0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:p:0 r:i32:p:1 w:i32:p:2 w:i32:p:3 s:u32:8 s:u32:64 s:u32:4"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:p:0 r:i32:p:1 w:i32:p:2 w:i32:p:3 s:u32:8 s:u32:64 s:u32:67108864")))
+  ;; 3. permute: undersized grid.x & short x_perm buffer
+  (trap-case! launcher "perm-small-grid" (mr/moe-permute-scatter-name 'f32) (mr/moe-permute-scatter-ptx 'f32) 3
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 64 4 1.0) 'f32) (ok "s" (rt/rt-fill s 'i32 16 0))
+                      (ok "p" (rt/rt-fill s 'f32 128 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 16 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 w:f32:p:2 s:u32:8 s:u32:8 s:u32:2 s:u32:16"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 8 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 w:f32:p:2 s:u32:8 s:u32:8 s:u32:2 s:u32:16")))
+  (trap-case! launcher "perm-short-buf" (mr/moe-permute-scatter-name 'f32) (mr/moe-permute-scatter-ptx 'f32) 3
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 64 4 1.0) 'f32) (ok "s" (rt/rt-fill s 'i32 16 0))
+                      (ok "p" (rt/rt-fill s 'f32 128 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 16 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 w:f32:p:2 s:u32:8 s:u32:8 s:u32:2 s:u32:16"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 16 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 w:f32:p:2 s:u32:8 s:u32:8 s:u32:2 s:u32:17")))
+  ;; 4. swiglu: undersized gate_up buffer & undersized grid
+  (trap-case! launcher "swiglu-short-buf" (mr/moe-swiglu-elem-name 'f32) (mr/moe-swiglu-elem-ptx 'f32) 2
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 64 2 1.0) 'f32) (ok "o" (rt/rt-fill s 'f32 32 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 4 1 1 256 1 1 0 4 r:f32:p:0 w:f32:p:1 s:u32:4 s:u32:8"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 5 1 1 256 1 1 0 4 r:f32:p:0 w:f32:p:1 s:u32:5 s:u32:8")))
+  t)
+
+;; Live 719 trap guard checks for relu, unpermute-combine, unpermute-bwd, and topk-softmax-bwd.
+(def- test-traps-2! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  ;; 5. relu: undersized grid, short buffer, and upper-bound u32 wrap grid
+  (trap-case! launcher "relu-small-grid" (mr/moe-relu-elem-name 'f32) (mr/moe-relu-elem-ptx 'f32) 2
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 2048 5 1.0) 'f32) (ok "o" (rt/rt-fill s 'f32 2048 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 3 r:f32:p:0 w:f32:p:1 s:u32:2048"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 3 r:f32:p:0 w:f32:p:1 s:u32:2048")))
+  (trap-case! launcher "relu-short-buf" (mr/moe-relu-elem-name 'f32) (mr/moe-relu-elem-ptx 'f32) 2
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 2048 5 1.0) 'f32) (ok "o" (rt/rt-fill s 'f32 2048 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 3 r:f32:p:0 w:f32:p:1 s:u32:2048"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 3 1 1 256 1 1 0 3 r:f32:p:0 w:f32:p:1 s:u32:2052")))
+  (trap-case! launcher "relu-huge-grid" (mr/moe-relu-elem-name 'f32) (mr/moe-relu-elem-ptx 'f32) 2
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 2048 5 1.0) 'f32) (ok "o" (rt/rt-fill s 'f32 2048 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 3 r:f32:p:0 w:f32:p:1 s:u32:2048"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 4194305 1 1 256 1 1 0 3 r:f32:p:0 w:f32:p:1 s:u32:2048")))
+  ;; 6. unpermute-combine: undersized grid.x
+  (trap-case! launcher "unperm-small-grid" (mr/moe-unpermute-combine-name 'f32) (mr/moe-unpermute-combine-ptx 'f32) 4
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 64 3 1.0) 'f32) (ok "s" (rt/rt-fill s 'i32 16 0))
+                      (ok "w" (rt/rt-fill s 'f32 16 0.5)) (ok "y" (rt/rt-fill s 'f32 64 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 8 1 1 256 1 1 0 8 r:f32:p:0 r:i32:p:1 r:f32:p:2 w:f32:p:3 s:u32:8 s:u32:8 s:u32:2 s:u32:8"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 4 1 1 256 1 1 0 8 r:f32:p:0 r:i32:p:1 r:f32:p:2 w:f32:p:3 s:u32:8 s:u32:8 s:u32:2 s:u32:8")))
+  ;; 7. unpermute-bwd: undersized grid.x & short y_perm buffer
+  (trap-case! launcher "unperm-bwd-small-grid" (mr/moe-unpermute-bwd-name 'f32) (mr/moe-unpermute-bwd-ptx 'f32) 6
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 64 6 1.0) 'f32) (upload-dt! s (gen-f32 128 7 1.0) 'f32)
+                      (ok "s" (rt/rt-fill s 'i32 16 0)) (ok "w" (rt/rt-fill s 'f32 16 0.5))
+                      (ok "dyp" (rt/rt-fill s 'f32 128 0.0)) (ok "dw" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 16 1 1 256 1 1 0 10 r:f32:p:0 r:f32:p:1 r:i32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:8 s:u32:8 s:u32:2 s:u32:16"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 8 1 1 256 1 1 0 10 r:f32:p:0 r:f32:p:1 r:i32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:8 s:u32:8 s:u32:2 s:u32:16")))
+  (trap-case! launcher "unperm-bwd-short-buf" (mr/moe-unpermute-bwd-name 'f32) (mr/moe-unpermute-bwd-ptx 'f32) 6
+              (lambda ((s rt/RtSession))
+                (list (upload-dt! s (gen-f32 64 6 1.0) 'f32) (upload-dt! s (gen-f32 128 7 1.0) 'f32)
+                      (ok "s" (rt/rt-fill s 'i32 16 0)) (ok "w" (rt/rt-fill s 'f32 16 0.5))
+                      (ok "dyp" (rt/rt-fill s 'f32 128 0.0)) (ok "dw" (rt/rt-fill s 'f32 16 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 16 1 1 256 1 1 0 10 r:f32:p:0 r:f32:p:1 r:i32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:8 s:u32:8 s:u32:2 s:u32:16"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 16 1 1 256 1 1 0 10 r:f32:p:0 r:f32:p:1 r:i32:p:2 r:f32:p:3 w:f32:p:4 w:f32:p:5 s:u32:8 s:u32:8 s:u32:2 s:u32:17")))
+  ;; 8. topk-softmax-bwd: undersized grid.x & short d_logits buffer
+  (trap-case! launcher "route-bwd-small-grid" (mr/moe-topk-softmax-bwd-name) (mr/moe-topk-softmax-bwd-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (ok "w" (rt/rt-fill s 'f32 32 0.5)) (ok "i" (rt/rt-fill s 'i32 32 0))
+                      (ok "dw" (rt/rt-fill s 'f32 32 0.1)) (ok "dl" (rt/rt-fill s 'f32 80 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 r:f32:p:2 w:f32:p:3 s:u32:16 s:u32:5 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 r:f32:p:2 w:f32:p:3 s:u32:16 s:u32:5 s:u32:2")))
+  (trap-case! launcher "route-bwd-short-buf" (mr/moe-topk-softmax-bwd-name) (mr/moe-topk-softmax-bwd-ptx) 4
+              (lambda ((s rt/RtSession))
+                (list (ok "w" (rt/rt-fill s 'f32 20 0.5)) (ok "i" (rt/rt-fill s 'i32 20 0))
+                      (ok "dw" (rt/rt-fill s 'f32 20 0.1)) (ok "dl" (rt/rt-fill s 'f32 40 0.0))))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 r:f32:p:2 w:f32:p:3 s:u32:8 s:u32:5 s:u32:2"))
+              (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:f32:p:0 r:i32:p:1 r:f32:p:2 w:f32:p:3 s:u32:9 s:u32:5 s:u32:2")))
+  t)
+
+;; Live 719 trap guard checks across all 8 kernel families (undersized buffer + grid + overflow + OK controls).
+(def- test-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  (test-traps-1! launcher)
+  (test-traps-2! launcher)
+  (print "[PASS] Gate 2d: live 719 trap guards across all 8 kernel families (undersized buffer/grid + overflow + OK controls -> ERR_SESSION_POISONED)")
+  t)
+
+;; Runs n timed iterations of plan ph, returning average latency in microseconds.
+(def- bench-plan-us! ((sess rt/RtSession) (ph mr/MoeRouteHandle) (ins (list i64)) (warmup i64) (iters i64)) -> f64 (!io !fs !net !try)
+  (let* ((_w (bench-loop! sess ph ins warmup))
+         (_s0 (ok "sync0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (_r (bench-loop! sess ph ins iters))
+         (_s1 (ok "sync1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns)))
+    (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 iters)))))
+
+;; Repeats plan execution n times, freeing outputs after each run.
+(def- bench-loop! ((sess rt/RtSession) (ph mr/MoeRouteHandle) (ins (list i64)) (n i64)) -> bool (!io !fs !net !try)
+  (if (fx<= n 0) t
+    (let ((outs (run-plan! sess ph ins)))
+      (free-all! sess outs)
+      (bench-loop! sess ph ins (fx- n 1)))))
+
+;; Live GPU benchmark on T=4096, D=1024, E=8, K=2, F=2048 (cap=1280 = 1.25x) for bf16 & f32.
+(def- bench-prod! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (bench-prod-dt! sess 'bf16)
+  (bench-prod-dt! sess 'f32)
+  t)
+
+;; Benchmarks one dtype on T=4096, D=1024, E=8, K=2, F=2048, cap=1280.
+(def- bench-prod-dt! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !net !try)
+  (let* ((tt 4096) (dd 1024) (ee 8) (kk 2) (ff 2048) (cap 1280)
+         (c (mr/make-moeroutecfg dt 'swiglu tt dd ee kk ff cap))
+         (hx (ok "bx" (rt/rt-fill sess dt (fx* tt dd) 0.1)))
+         (hlog (upload-dt! sess (gen-f32 (fx* tt ee) 313 1.0) 'f32))
+         (hwu (ok "bwu" (rt/rt-fill sess dt (fx* ee (fx* (fx* 2 ff) dd)) 0.02)))
+         (hwd (ok "bwd" (rt/rt-fill sess dt (fx* ee (fx* dd ff)) 0.02)))
+         (ph (compile-plan! sess c))
+         (us (bench-plan-us! sess ph (list hx hlog hwu hwd) 5 20)))
+    (free-plan! sess ph)
+    (free-all! sess (list hx hlog hwu hwd))
+    (print (cat "[BENCH] CR17-W1 MoE CGRAPH (T=4096,D=1024,E=8,K=2,F=2048,C=1280,swiglu," (str dt) "): " (str us) " us"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer (memcheck + racecheck info + initcheck + synccheck)
+;; ---------------------------------------------------------------------------
+
+;; Runs odd, aligned, empty-expert, capacity-drop, route-counts, and backward kernels under compute-sanitizer.
+(def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+  (test-fwd-grid! sess "san-odd" (list 'f32 'bf16 'f16) (list 'swiglu 'relu) 17 13 5 2 11 0 'rand)
+  (test-fwd-grid! sess "san-aln" (list 'f32 'bf16 'f16) (list 'swiglu) 32 64 8 2 64 12 'rand)
+  (test-fwd-grid! sess "san-emp" (list 'f32) (list 'swiglu) 17 13 5 2 11 0 'empty)
+  (test-route-counts-cell! sess "san-e64-k8" 67 64 8 401)
+  (test-route-counts-cell! sess "san-e1-k1" 257 1 1 403)
+  (test-route-counts-cell! sess "san-e33-t1031" 1031 33 2 407)
+  (test-bwd-cell! sess "san-bwd-odd" 'f32 17 13 5 2)
+  (test-bwd-cell! sess "san-bwd-aln" 'bf16 32 64 8 2)
+  t)
+
+;; Runs sanitize-work! under compute-sanitizer --tool <tool> with optional extra flags and ALIEN_ML_PLAN_CGRAPH=1.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str) (extra str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log")))
+         (path (sh/path-join dir (cat "cuda-" tool)))
+         (xflags (if (equal extra "") "" (cat " " extra)))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
+                                               "' --tool " tool xflags " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
+         (_b (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda")))
+         (_r (sanitize-work! sess))
+         (_s (rt/rt-stop sess))
+         (txt (read-file log)))
+    (check (cat "compute-sanitizer " tool ": " txt)
+           (if (equal tool "racecheck")
+             (s/contains txt "RACECHECK SUMMARY: 0 hazards")
+             (s/contains txt "ERROR SUMMARY: 0 errors")))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool xflags " clean (0 errors/hazards)"))
+    t))
+
+;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
+(def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((not (null p0)) p0)
+                   ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+                   (t ""))))
+    (cond ((not (equal (sh/getenv-or "ALIEN_CR17_SANITIZE" "") "1"))
+           (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR17_SANITIZE=1)"))
+          ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
+          (t (sanitize-tool! dir bin cs "memcheck" "")
+             (sanitize-tool! dir bin cs "racecheck" "--racecheck-detect-level info")
+             (sanitize-tool! dir bin cs "initcheck" "")
+             (sanitize-tool! dir bin cs "synccheck" "")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; True when CUDA is explicitly disabled via CUDA_VISIBLE_DEVICES="".
+(def- cuda-masked-p () -> bool (!fs-ro !exec !try)
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (and (stringp cvd) (equal cvd ""))))
+
+;; Returns ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Writes a launcher wrapper enabling CUDA Graph plan replay.
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cg-daemon")))
+    (check "write launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '"
+                                      (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Main test entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr17-w1"))
+         (_g1a (gate1a-caps!))
+         (_g1b (gate1b-fail-closed!))
+         (_g1c (gate1c-ptxas! dir)))
+    (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+      (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
+      (let* ((bin (daemon-bin))
+             (launcher (cg-launcher! dir bin))
+             (gpu-r (rt/rt-start launcher "cuda")))
+        (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+          (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+            (error (cat "ALIEN_ML_REQUIRE_CUDA=1 but CUDA failed: " (format-sexp gpu-r)))
+            (print "[SKIP] Gate 2 / 3: CUDA backend unavailable"))
+          (let ((sess (cdr gpu-r)))
+            (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+            (test-fwd-suite! sess)
+            (test-bwd-suite! sess)
+            (test-aba-replay! sess)
+            (bench-prod! sess)
+            (rt/rt-stop sess)
+            (test-traps! launcher)
+            (gate3! dir bin)))))
+    (sh/rm-rf dir)
+    (print "M13_CR17_MOE_ROUTE_FUSED_PASS")
+    0))

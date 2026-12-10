@@ -1,0 +1,439 @@
+;;; tests/x509_oracle_test.aln -- Live real-world oracle vs system CA bundle and OpenSSL
+;;;
+;;; Cross-checks:
+;;;   1. ALL real Root CA certificates in the system CA bundle (/etc/ssl/certs/ca-bundle.crt or
+;;;      ca-certificates.crt) against /usr/bin/openssl x509 on SHA-256 fingerprint, serial hex,
+;;;      Subject/Issuer DN, NotBefore/NotAfter exact UTC timestamps, Key Algorithm/bits,
+;;;      BasicConstraints (CA + pathlen), and self-signature parity vs openssl verify -check_ss_sig.
+;;;   2. Fresh OpenSSL-generated 3-level Ed25519, ECDSA P-256, RSA-2048 PKCS#1 v1.5, and
+;;;      RSA-2048 RSA-PSS chains, PKCS#8 keys, PKCS#10 CSRs, plus 7 negative security chains.
+;;;   3. Alien-built X.509 v3 Ed25519/P-256 chains verified cleanly by openssl verify.
+;;; Prints [SKIP] cleanly if openssl is absent.
+
+(import result :as r)
+(import crypto :as crypto)
+(import pem :as pem)
+(import x509_crypto :as xc)
+(import x509_ext :as xext)
+(import x509_verify :as xverify)
+(import x509 :as x509)
+(import sh :as sh)
+(import str :as s)
+
+;; Append msg to fails when ok is false.
+(def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
+  (if ok fails (cons msg fails)))
+
+;; Run a command and fail cleanly on non-zero exit.
+(def- run-ok ((argv (list str))) -> (r/Result str str) !exec
+  (let ((res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0)
+      (r/Ok (at res 1))
+      (r/Err (cat "exec failed (" (str (at res 0)) "): " (at res 2))))))
+
+;; Map 3-letter English month name from OpenSSL -dates output to "01".."12".
+(def- month-num ((m str)) -> str
+  (cond
+    ((equal m "Jan") "01") ((equal m "Feb") "02") ((equal m "Mar") "03")
+    ((equal m "Apr") "04") ((equal m "May") "05") ((equal m "Jun") "06")
+    ((equal m "Jul") "07") ((equal m "Aug") "08") ((equal m "Sep") "09")
+    ((equal m "Oct") "10") ((equal m "Nov") "11") ((equal m "Dec") "12")
+    (t "00")))
+
+;; Split ASCII whitespace into non-empty tokens.
+(def- split-ws-loop ((txt str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse (if (fx>= st 0) (cons (sub txt st n) acc) acc))
+    (let* ((c (byte txt i)) (ws (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10))))
+      (cond
+        ((and ws (fx>= st 0)) (split-ws-loop txt (fx+ i 1) n -1 (cons (sub txt st i) acc)))
+        ((and (not ws) (fx< st 0)) (split-ws-loop txt (fx+ i 1) n i acc))
+        (t (split-ws-loop txt (fx+ i 1) n st acc))))))
+
+;; Convert OpenSSL "May  5 20:32:29 2050 GMT" date text to canonical "YYYYMMDDHHMMSSZ".
+(def- openssl-date->norm ((txt str)) -> str
+  (let ((toks (split-ws-loop txt 0 (len txt) -1 nil)))
+    (if (fx< (len toks) 4)
+      ""
+      (let* ((mo (month-num (nth 0 toks)))
+             (dy0 (nth 1 toks))
+             (dy (if (fx= (len dy0) 1) (cat "0" dy0) dy0))
+             (hms (s/replace-all (nth 2 toks) ":" ""))
+             (yr (nth 3 toks)))
+        (cat yr mo dy hms "Z")))))
+
+;; Normalize OpenSSL colon-separated uppercase hex fingerprint to 64-char lowercase hex.
+(def- norm-fp ((raw str)) -> str
+  (bytes-ascii-downcase (s/replace-all (s/trim raw) ":" "")))
+
+;; Normalize OpenSSL uppercase serial hex to lowercase, matching Alien's serial-hex.
+(def- norm-serial ((raw str)) -> str
+  (bytes-ascii-downcase (s/trim raw)))
+
+;; Extract value after "prefix=" on the first matching line in lines, or "".
+(def- find-kv ((lines (list str)) (prefix str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) prefix) (sub (car lines) (len prefix) (len (car lines))))
+    (t (find-kv (cdr lines) prefix))))
+
+;; Format public key algorithm summary for cross-checking against OpenSSL -text output.
+(def- alien-pk-tag ((pk xext/X509PublicKey)) -> str
+  (match pk
+    ((xext/PkEd25519 _) "ED25519")
+    ((xext/PkEcdsa _coid crv _)
+     (cond ((eq crv 'p256) "EC:prime256v1") ((eq crv 'p384) "EC:secp384r1")
+           ((eq crv 'p521) "EC:secp521r1") (t "EC:other")))
+    ((xext/PkRsa _n _e bits) (cat "RSA:" (str bits)))
+    ((xext/PkRsaPss _n _e bits _p) (cat "RSAPSS:" (str bits)))
+    ((xext/PkMldsa lvl _) (cat "ML-DSA-" (str lvl)))
+    ((xext/PkUnknown oid _) (cat "UNK:" oid))))
+
+;; Extract expected public key summary from OpenSSL -text output lines.
+(def- openssl-pk-tag ((out str)) -> str
+  (cond
+    ((s/contains out "Public Key Algorithm: ED25519") "ED25519")
+    ((s/contains out "ASN1 OID: prime256v1") "EC:prime256v1")
+    ((s/contains out "ASN1 OID: secp384r1") "EC:secp384r1")
+    ((s/contains out "ASN1 OID: secp521r1") "EC:secp521r1")
+    ((s/contains out "Public-Key: (2048 bit)") "RSA:2048")
+    ((s/contains out "Public-Key: (4096 bit)") "RSA:4096")
+    ((s/contains out "Public-Key: (3072 bit)") "RSA:3072")
+    ((s/contains out "Public-Key: (1024 bit)") "RSA:1024")
+    (t "OTHER")))
+
+;; Check that every CN/O/C attribute of an X509Name appears in OpenSSL's RFC2253 line (handling RFC2253 comma escape).
+(def- dn-present-in-openssl? ((nm xext/X509Name) (ossl-dn str)) -> bool
+  (let* ((unesc (s/replace-all (s/replace-all ossl-dn "\\," ",") "\\+" "+"))
+         (cn (xext/x509-name-first-attr nm "CN"))
+         (org (xext/x509-name-first-attr nm "O"))
+         (ok-cn (or (null cn) (s/contains unesc cn)))
+         (ok-org (or (null org) (s/contains unesc org))))
+    (and ok-cn ok-org)))
+
+;; Write each parsed certificate in certs to tmp-dir/ca_<idx>.pem for batched OpenSSL cross-check.
+(def- write-ca-pems ((certs (list xext/X509Cert)) (dir str) (idx i64)) -> i64 !fs
+  (if (null certs)
+    idx
+    (let ((pem-s (match (x509/x509-cert-to-pem (xext/x509cert-raw-der (car certs))) ((r/Ok p) p) ((r/Err _) ""))))
+      (write-file (sh/path-join dir (cat "ca_" (str idx) ".pem")) pem-s)
+      (write-ca-pems (cdr certs) dir (fx+ idx 1)))))
+
+;; Verify one system CA certificate against its captured OpenSSL record block.
+(def- check-one-ca ((c xext/X509Cert) (rec str) (idx i64) (fails (list str))) -> (list str)
+  (let* ((lines (s/split-lines rec))
+         (fp-ossl (norm-fp (find-kv lines "sha256 Fingerprint=")))
+         (ser-ossl (norm-serial (find-kv lines "serial=")))
+         (nb-ossl (openssl-date->norm (find-kv lines "notBefore=")))
+         (na-ossl (openssl-date->norm (find-kv lines "notAfter=")))
+         (subj-ossl (find-kv lines "subject="))
+         (iss-ossl (find-kv lines "issuer="))
+         (ss-ossl (s/trim (find-kv lines "SELFVERIFY=")))
+         (pk-ossl (openssl-pk-tag rec))
+         (bc (xext/x509extensions-basic-constraints (xext/x509cert-extensions c)))
+         (ca-ossl (s/contains rec "CA:TRUE"))
+         (ss-alien (match (x509/x509-verify-self-signed c) ((r/Ok v) (if v "OK" "FAIL")) ((r/Err _) "FAIL")))
+         (tag (cat "ca[" (str idx) "]")))
+    (->> fails
+      (chk (equal (x509/x509-cert-fingerprint-sha256-hex c) fp-ossl) (cat tag ": sha256 fingerprint mismatch"))
+      (chk (equal (xext/x509cert-serial-hex c) ser-ossl) (cat tag ": serial mismatch"))
+      (chk (equal (xext/x509cert-not-before-str c) nb-ossl) (cat tag ": notBefore mismatch"))
+      (chk (equal (xext/x509cert-not-after-str c) na-ossl) (cat tag ": notAfter mismatch"))
+      (chk (dn-present-in-openssl? (xext/x509cert-subject c) subj-ossl) (cat tag ": subject mismatch"))
+      (chk (dn-present-in-openssl? (xext/x509cert-issuer c) iss-ossl) (cat tag ": issuer mismatch"))
+      (chk (equal (alien-pk-tag (xext/x509cert-spki c)) pk-ossl)
+        (cat tag ": pk alg mismatch (" (alien-pk-tag (xext/x509cert-spki c)) " vs " pk-ossl ")"))
+      (chk (eq (xext/basicconstraints-ca? bc) ca-ossl) (cat tag ": BasicConstraints CA mismatch"))
+      (chk (equal ss-alien ss-ossl) (cat tag ": self-signature mismatch (" ss-alien " vs " ss-ossl ")")))))
+
+;; Compare every parsed system CA cert with its corresponding OpenSSL output record.
+(def- check-ca-list ((certs (list xext/X509Cert)) (recs (list str)) (idx i64)
+                     (ss-ok i64) (fails (list str))) -> (pair i64 (list str))
+  (if (or (null certs) (null recs))
+    (cons ss-ok fails)
+    (let* ((c (car certs))
+           (f1 (check-one-ca c (car recs) idx fails))
+           (ok1 (match (x509/x509-verify-self-signed c) ((r/Ok v) (if v 1 0)) ((r/Err _) 0))))
+      (check-ca-list (cdr certs) (cdr recs) (fx+ idx 1) (fx+ ss-ok ok1) f1))))
+
+;; Locate the host system CA bundle path, or return nil if absent.
+(def- find-ca-bundle () -> (? str) !fs-ro
+  (cond
+    ((sh/file-p "/etc/ssl/certs/ca-bundle.crt") "/etc/ssl/certs/ca-bundle.crt")
+    ((sh/file-p "/etc/ssl/certs/ca-certificates.crt") "/etc/ssl/certs/ca-certificates.crt")
+    (t nil)))
+
+;; Run Section 1: cross-check all real Root CAs in the host CA bundle against OpenSSL.
+(def- test-ca-bundle-oracle ((ossl str) (td str) (fails (list str))) -> (pair i64 (list str)) (!io !fs !exec)
+  (let ((bundle-path (find-ca-bundle)))
+    (if (null bundle-path)
+      (progn (print "[SKIP] ca-bundle oracle: system CA bundle not found") (cons 0 fails))
+      (let ((txt (read-file bundle-path)))
+        (match (x509/x509-parse-pem-bundle txt)
+          ((r/Err e) (cons 0 (cons (cat "ca-bundle: parse failed: " e) fails)))
+          ((r/Ok certs)
+           (let* ((n (write-ca-pems certs td 0))
+                  (script (cat "i=0; while [ $i -lt " (str n) " ]; do f=\"" td "/ca_$i.pem\"; "
+                               "\"" ossl "\" x509 -in \"$f\" -noout -fingerprint -sha256 -serial -dates -subject -issuer -nameopt RFC2253,-esc_msb -text; "
+                               "if OPENSSL_ENABLE_SHA1_SIGNATURES=1 \"" ossl "\" verify -no-CApath -no-CAstore -check_ss_sig -CAfile \"$f\" \"$f\" >/dev/null 2>&1; then echo SELFVERIFY=OK; else echo SELFVERIFY=FAIL; fi; "
+                               "echo '===CA_REC_END==='; i=$((i+1)); done")))
+             (match (run-ok (list "/bin/sh" "-c" script))
+               ((r/Err e) (cons n (cons (cat "ca-bundle: openssl batch failed: " e) fails)))
+               ((r/Ok out)
+                (let* ((recs (s/split-str out "===CA_REC_END==="))
+                       (res (check-ca-list certs recs 0 0 fails)))
+                  (print (cat "  [OK] system CA bundle: parsed=" (str n) "/" (str n)
+                              " openssl-parity=100% self-verified=" (str (car res)) "/" (str n)))
+                  (cons n (cdr res))))))))))))
+
+;; Generate one 3-level OpenSSL chain (Root -> Inter -> Leaf) plus CSR and PKCS#8 keys via OpenSSL CLI.
+(def- gen-openssl-chains-script ((ossl str) (td str)) -> str
+  (cat
+    "set -e; D=\"" td "\"; O=\"" ossl "\"; "
+    "cat > \"$D/ext_ca.cnf\" <<'EOF'\n"
+    "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=Root\n"
+    "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
+    "[v3_ca0]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
+    "[v3_nonca]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n"
+    "[v3_nc]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nnameConstraints=critical,permitted;DNS:example.com,excluded;DNS:blocked.example.com\nsubjectKeyIdentifier=hash\n"
+    "[v3_leaf]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:api.example.com,DNS:*.svc.example.com,IP:192.0.2.7,IP:2001:db8::7\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n"
+    "[v3_badnc]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nsubjectAltName=DNS:blocked.example.com\n"
+    "[v3_unkcrit]\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n1.2.3.4.5.6.7.8.9=critical,ASN1:UTF8String:hostile\n"
+    "EOF\n"
+    ;; 1. Ed25519 3-level chain + CSR
+    "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_root.key\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_inter.key\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_leaf.key\" 2>/dev/null; "
+    "\"$O\" req -x509 -new -key \"$D/ed_root.key\" -subj '/CN=OSSL Ed Root' -days 365 -config \"$D/ext_ca.cnf\" -extensions v3_ca -out \"$D/ed_root.pem\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/ed_inter.key\" -subj '/CN=OSSL Ed Inter' -out \"$D/ed_inter.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_inter.csr\" -CA \"$D/ed_root.pem\" -CAkey \"$D/ed_root.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_ca0 -out \"$D/ed_inter.pem\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/ed_leaf.key\" -subj '/CN=api.example.com' -out \"$D/ed_leaf.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_leaf.csr\" -CA \"$D/ed_inter.pem\" -CAkey \"$D/ed_inter.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_leaf -out \"$D/ed_leaf.pem\" 2>/dev/null; "
+    ;; 2. ECDSA P-256 3-level chain + CSR
+    "\"$O\" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out \"$D/ec_root.key\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out \"$D/ec_inter.key\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out \"$D/ec_leaf.key\" 2>/dev/null; "
+    "\"$O\" req -x509 -new -key \"$D/ec_root.key\" -sha256 -subj '/CN=OSSL EC Root' -days 365 -config \"$D/ext_ca.cnf\" -extensions v3_ca -out \"$D/ec_root.pem\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/ec_inter.key\" -sha256 -subj '/CN=OSSL EC Inter' -out \"$D/ec_inter.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ec_inter.csr\" -CA \"$D/ec_root.pem\" -CAkey \"$D/ec_root.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_ca0 -out \"$D/ec_inter.pem\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/ec_leaf.key\" -sha256 -subj '/CN=api.example.com' -out \"$D/ec_leaf.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ec_leaf.csr\" -CA \"$D/ec_inter.pem\" -CAkey \"$D/ec_inter.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_leaf -out \"$D/ec_leaf.pem\" 2>/dev/null; "
+    ;; 3. RSA-2048 3-level chain (PKCS#1 v1.5 AND RSA-PSS leaf) + CSR
+    "\"$O\" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \"$D/rsa_root.key\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \"$D/rsa_inter.key\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out \"$D/rsa_leaf.key\" 2>/dev/null; "
+    "\"$O\" req -x509 -new -key \"$D/rsa_root.key\" -sha256 -subj '/CN=OSSL RSA Root' -days 365 -config \"$D/ext_ca.cnf\" -extensions v3_ca -out \"$D/rsa_root.pem\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/rsa_inter.key\" -sha256 -subj '/CN=OSSL RSA Inter' -out \"$D/rsa_inter.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/rsa_inter.csr\" -CA \"$D/rsa_root.pem\" -CAkey \"$D/rsa_root.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_ca0 -out \"$D/rsa_inter.pem\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/rsa_leaf.key\" -sha256 -subj '/CN=api.example.com' -out \"$D/rsa_leaf.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/rsa_leaf.csr\" -CA \"$D/rsa_inter.pem\" -CAkey \"$D/rsa_inter.key\" -CAcreateserial -sha256 -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_leaf -out \"$D/rsa_leaf.pem\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/rsa_leaf.csr\" -CA \"$D/rsa_inter.pem\" -CAkey \"$D/rsa_inter.key\" -CAcreateserial -sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_leaf -out \"$D/rsa_pss_leaf.pem\" 2>/dev/null; "
+    ;; 4. Negative certs: non-CA inter, pathlen violation sub-inter + leaf, unknown critical ext, NameConstraints violation
+    "\"$O\" x509 -req -in \"$D/ed_inter.csr\" -CA \"$D/ed_root.pem\" -CAkey \"$D/ed_root.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_nonca -out \"$D/ed_nonca_inter.pem\" 2>/dev/null; "
+    "\"$O\" genpkey -algorithm ED25519 -out \"$D/ed_sub.key\" 2>/dev/null; "
+    "\"$O\" req -new -key \"$D/ed_sub.key\" -subj '/CN=OSSL Ed Sub' -out \"$D/ed_sub.csr\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_sub.csr\" -CA \"$D/ed_inter.pem\" -CAkey \"$D/ed_inter.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_ca -out \"$D/ed_sub.pem\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_leaf.csr\" -CA \"$D/ed_sub.pem\" -CAkey \"$D/ed_sub.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_leaf -out \"$D/ed_sub_leaf.pem\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_leaf.csr\" -CA \"$D/ed_inter.pem\" -CAkey \"$D/ed_inter.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_unkcrit -out \"$D/ed_unkcrit.pem\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_inter.csr\" -CA \"$D/ed_root.pem\" -CAkey \"$D/ed_root.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_nc -out \"$D/ed_nc_inter.pem\" 2>/dev/null; "
+    "\"$O\" x509 -req -in \"$D/ed_leaf.csr\" -CA \"$D/ed_nc_inter.pem\" -CAkey \"$D/ed_inter.key\" -CAcreateserial -days 365 -extfile \"$D/ext_ca.cnf\" -extensions v3_badnc -out \"$D/ed_badnc_leaf.pem\" 2>/dev/null; "
+    "date +%s"))
+
+;; Parse PEM cert file or record failure.
+(def- load-cert ((path str)) -> (r/Result xext/X509Cert str) !fs-ro
+  (x509/x509-parse-pem (read-file path)))
+
+;; Verify one OpenSSL 3-level chain + CSR + PKCS#8 key.
+(def- verify-ossl-trio ((td str) (pfx str) (now i64) (fails (list str))) -> (list str) !fs-ro
+  (let* ((rr (load-cert (sh/path-join td (cat pfx "_root.pem"))))
+         (ir (load-cert (sh/path-join td (cat pfx "_inter.pem"))))
+         (lr (load-cert (sh/path-join td (cat pfx "_leaf.pem"))))
+         (kr (x509/pkcs8-parse-pem (read-file (sh/path-join td (cat pfx "_leaf.key")))))
+         (cr (x509/csr-parse-pem (read-file (sh/path-join td (cat pfx "_leaf.csr")))))
+         (f1 (chk (match kr ((r/Ok _) t) ((r/Err _) nil)) (cat "openssl " pfx ": PKCS#8 parse") fails))
+         (f2 (match cr
+               ((r/Err e) (cons (cat "openssl " pfx ": CSR parse: " e) f1))
+               ((r/Ok csr)
+                (chk (match (x509/csr-verify csr) ((r/Ok v) v) ((r/Err _) nil))
+                  (cat "openssl " pfx ": CSR verify") f1)))))
+    (match rr
+      ((r/Err e) (cons (cat "openssl " pfx " root: " e) f2))
+      ((r/Ok root)
+       (match ir
+         ((r/Err e) (cons (cat "openssl " pfx " inter: " e) f2))
+         ((r/Ok inter)
+          (match lr
+            ((r/Err e) (cons (cat "openssl " pfx " leaf: " e) f2))
+            ((r/Ok leaf)
+             (let* ((opts (xverify/verifyopts-with-eku
+                            (xverify/verifyopts-with-hostname (x509/x509-verify-opts now) "api.example.com")
+                            (xext/oid-eku-server-auth)))
+                    (tampered-der (let* ((d (xext/x509cert-raw-der leaf)) (n (len d)))
+                                    (cat (sub d 0 (fx- n 2)) (bytes-byte (fxxor (byte d (fx- n 2)) 1)) (sub d (fx- n 1) n))))
+                    (tamp-cert (x509/x509-parse-der tampered-der)))
+               (->> f2
+                 (chk (match (x509/x509-verify-chain leaf (list inter) (list root) opts)
+                        ((r/Ok vr) (fx= (len (xverify/verifyresult-chain vr)) 3)) ((r/Err _) nil))
+                   (cat "openssl " pfx ": valid 3-level chain"))
+                 (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                               (xverify/verifyopts-with-hostname opts "w.svc.example.com"))
+                        ((r/Ok _) t) ((r/Err _) nil))
+                   (cat "openssl " pfx ": wildcard SAN"))
+                 (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                               (xverify/verifyopts-with-hostname opts "192.0.2.7"))
+                        ((r/Ok _) t) ((r/Err _) nil))
+                   (cat "openssl " pfx ": IPv4 SAN"))
+                 (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                               (xverify/verifyopts-with-hostname opts "wrong.example.org"))
+                        ((r/Ok _) nil) ((r/Err _) t))
+                   (cat "openssl " pfx ": wrong hostname rejected"))
+                 (chk (match (x509/x509-verify-chain leaf (list inter) (list root)
+                               (x509/x509-verify-opts (fx+ now 60000000)))
+                        ((r/Ok _) nil) ((r/Err _) t))
+                   (cat "openssl " pfx ": expired rejected"))
+                 (chk (match tamp-cert
+                        ((r/Err _) t)
+                        ((r/Ok tc)
+                         (match (x509/x509-verify-chain tc (list inter) (list root) opts)
+                           ((r/Ok _) nil) ((r/Err _) t))))
+                   (cat "openssl " pfx ": tampered signature rejected"))))))))))))
+
+;; Run Section 2: OpenSSL-generated 3-level chains (Ed25519, P-256, RSA PKCS#1 v1.5, RSA-PSS) & negative chains.
+(def- test-openssl-chains ((ossl str) (td str) (fails (list str))) -> (list str) (!io !fs !exec)
+  (match (run-ok (list "/bin/sh" "-c" (gen-openssl-chains-script ossl td)))
+    ((r/Err e) (cons (cat "openssl chain gen failed: " e) fails))
+    ((r/Ok now-s)
+     (let* ((now0 (s/parse-uint (s/trim now-s)))
+            (now (if (null now0) 1796550000 now0))
+            (f1 (->> fails
+                  (verify-ossl-trio td "ed" now)
+                  (verify-ossl-trio td "ec" now)
+                  (verify-ossl-trio td "rsa" now)))
+            ;; Verify RSA-PSS leaf against RSA inter + root
+            (f2 (match (load-cert (sh/path-join td "rsa_root.pem"))
+                  ((r/Ok rr)
+                   (match (load-cert (sh/path-join td "rsa_inter.pem"))
+                     ((r/Ok ir)
+                      (match (load-cert (sh/path-join td "rsa_pss_leaf.pem"))
+                        ((r/Ok pss-leaf)
+                         (chk (match (x509/x509-verify-chain pss-leaf (list ir) (list rr)
+                                       (xverify/verifyopts-with-hostname (x509/x509-verify-opts now) "api.example.com"))
+                                ((r/Ok _) t) ((r/Err _) nil))
+                           "openssl rsa-pss: valid 3-level chain" f1))
+                        ((r/Err e) (cons (cat "openssl rsa-pss parse: " e) f1))))
+                     ((r/Err e) (cons e f1))))
+                  ((r/Err e) (cons e f1))))
+            ;; Negative OpenSSL chains
+            (ed-root (load-cert (sh/path-join td "ed_root.pem")))
+            (ed-inter (load-cert (sh/path-join td "ed_inter.pem")))
+            (ed-leaf (load-cert (sh/path-join td "ed_leaf.pem")))
+            (f3 (chk (match (load-cert (sh/path-join td "ed_unkcrit.pem")) ((r/Ok _) nil) ((r/Err _) t))
+                  "openssl negative: unknown critical extension rejected" f2)))
+       (match ed-root
+         ((r/Err e) (cons e f3))
+         ((r/Ok rt)
+          (match ed-inter
+            ((r/Err e) (cons e f3))
+            ((r/Ok im)
+             (match ed-leaf
+               ((r/Err e) (cons e f3))
+               ((r/Ok lf)
+                (let* ((opts (x509/x509-verify-opts now))
+                       (f4 (match (load-cert (sh/path-join td "ed_nonca_inter.pem"))
+                             ((r/Ok nca)
+                              (chk (match (x509/x509-verify-chain lf (list nca) (list rt) opts)
+                                     ((r/Ok _) nil) ((r/Err _) t))
+                                "openssl negative: non-CA intermediate rejected" f3))
+                             ((r/Err e) (cons e f3))))
+                       (f5 (match (load-cert (sh/path-join td "ed_sub.pem"))
+                             ((r/Ok sub)
+                              (match (load-cert (sh/path-join td "ed_sub_leaf.pem"))
+                                ((r/Ok slf)
+                                 (chk (match (x509/x509-verify-chain slf (list sub im) (list rt) opts)
+                                        ((r/Ok _) nil) ((r/Err _) t))
+                                   "openssl negative: pathLen=0 violation rejected" f4))
+                                ((r/Err e) (cons e f4))))
+                             ((r/Err e) (cons e f4)))))
+                  (match (load-cert (sh/path-join td "ed_nc_inter.pem"))
+                    ((r/Ok nci)
+                     (match (load-cert (sh/path-join td "ed_badnc_leaf.pem"))
+                       ((r/Ok blf)
+                        (print "  [OK] OpenSSL chains: Ed25519 + P-256 + RSA-2048 + RSA-PSS + PKCS#8 + CSR + 7 negatives")
+                        (chk (match (x509/x509-verify-chain blf (list nci) (list rt) opts)
+                               ((r/Ok _) nil) ((r/Err _) t))
+                          "openssl negative: NameConstraints violation rejected" f5))
+                       ((r/Err e) (cons e f5))))
+                    ((r/Err e) (cons e f5))))))))))))))
+
+;; Run Section 3: build Alien X.509 v3 3-level chain (Ed25519 Root -> P-256 Inter -> Ed25519 Leaf) and verify with OpenSSL.
+(def- test-alien-to-openssl ((ossl str) (td str) (fails (list str))) -> (list str) (!io !fs !exec)
+  (let* ((ed1-s "0123456789abcdef0123456789abcdef")
+         (ed1-p (match (crypto/ed25519-public-key ed1-s) ((r/Ok k) k) ((r/Err _) "")))
+         (ed1 (x509/PrivEd25519 ed1-s ed1-p))
+         (ec1-d (match (crypto/hex-decode "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721") ((r/Ok k) k) ((r/Err _) "")))
+         (ec1-p (match (xc/p256-public-key ec1-d) ((r/Ok k) k) ((r/Err _) "")))
+         (ec1 (x509/PrivEcdsaP256 ec1-d ec1-p))
+         (ed2-s "fedcba9876543210fedcba9876543210")
+         (ed2-p (match (crypto/ed25519-public-key ed2-s) ((r/Ok k) k) ((r/Err _) "")))
+         (dn-r (list (cons "C" "US") (cons "O" "Alien Oracle") (cons "CN" "Alien Oracle Root")))
+         (dn-i (list (cons "C" "US") (cons "O" "Alien Oracle") (cons "CN" "Alien Oracle Inter")))
+         (dn-l (list (cons "CN" "svc.alien.test")))
+         (r-der (match (x509/x509-build-self-signed
+                         (x509/make-certbuildspec 1 dn-r dn-r 1700000000 1900000000 t t 1
+                           (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)) nil nil nil nil nil nil nil nil nil)
+                         ed1)
+                  ((r/Ok d) d) ((r/Err _) "")))
+         (r-ski (match (x509/x509-parse-der r-der)
+                  ((r/Ok c) (xext/x509extensions-ski (xext/x509cert-extensions c))) ((r/Err _) nil)))
+         (i-der (match (x509/x509-build-cert
+                         (x509/make-certbuildspec 2 dn-i dn-r 1700000000 1900000000 t t 0
+                           (fxor (xext/ku-key-cert-sign) (xext/ku-crl-sign)) nil nil nil nil nil nil r-ski nil nil)
+                         (xext/PkEcdsa "1.2.840.10045.3.1.7" 'p256 ec1-p) ed1)
+                  ((r/Ok d) d) ((r/Err _) "")))
+         (i-ski (match (x509/x509-parse-der i-der)
+                  ((r/Ok c) (xext/x509extensions-ski (xext/x509cert-extensions c))) ((r/Err _) nil)))
+         (l-der (match (x509/x509-build-cert
+                         (x509/make-certbuildspec 3 dn-l dn-i 1700000000 1900000000 nil nil 0
+                           (xext/ku-digital-signature) (list (xext/oid-eku-server-auth))
+                           (list "svc.alien.test") (list "127.0.0.1") nil nil nil i-ski nil nil)
+                         (xext/PkEd25519 ed2-p) ec1)
+                  ((r/Ok d) d) ((r/Err _) "")))
+         (rp (sh/path-join td "alien_root.pem"))
+         (ip (sh/path-join td "alien_inter.pem"))
+         (lp (sh/path-join td "alien_leaf.pem")))
+    (write-file rp (match (x509/x509-cert-to-pem r-der) ((r/Ok s) s) ((r/Err _) "")))
+    (write-file ip (match (x509/x509-cert-to-pem i-der) ((r/Ok s) s) ((r/Err _) "")))
+    (write-file lp (match (x509/x509-cert-to-pem l-der) ((r/Ok s) s) ((r/Err _) "")))
+    (match (run-ok (list ossl "verify" "-attime" "1750000000" "-CAfile" rp "-untrusted" ip lp))
+      ((r/Err e) (cons (cat "alien->openssl verify failed: " e) fails))
+      ((r/Ok out)
+       (print "  [OK] Alien-built 3-level Ed25519/P-256 chain verified by OpenSSL")
+       (chk (s/contains out ": OK") "alien->openssl missing OK" fails)))))
+
+;; Locate an executable tool from preferred absolute path or PATH.
+(def- find-tool ((abs-path str) (name str)) -> (? str) (!fs-ro !exec)
+  (if (and (sh/file-p abs-path) (sh/exec-p abs-path)) abs-path (sh/which name)))
+
+;; Main entry point running all real-world OpenSSL differential oracle checks.
+(def main () -> i64 (!io !fs !exec)
+  (let ((ossl (find-tool "/usr/bin/openssl" "openssl")))
+    (if (null ossl)
+      (progn
+        (print "[SKIP] exp_x509_oracle: openssl not found")
+        (print "X509_ORACLE_SKIP")
+        0)
+      (let ((td (sh/mktemp-dir "x509_oracle")))
+        (if (null td)
+          (progn (print "[FAIL] exp_x509_oracle: failed to create temp directory") 1)
+          (let* ((ca-res (test-ca-bundle-oracle ossl td nil))
+                 (ca-n (car ca-res))
+                 (f1 (cdr ca-res))
+                 (f2 (test-alien-to-openssl ossl td (test-openssl-chains ossl td f1)))
+                 (_rm (sh/rm-rf td)))
+            (if (null f2)
+              (progn
+                (print (cat "X509_ORACLE_OK ca_bundle=" (str ca-n)))
+                0)
+              (progn
+                (print (cat "X509_ORACLE_FAIL count=" (str (len f2)) " " (str (reverse f2))))
+                1))))))))

@@ -1,0 +1,9 @@
+;;; Wave-T21 Pillar D positive-twin fixture (docs/WAVE-T21-DESIGN.md Section 5.3): t21_neg_dyn_offset with its false claim weakened to a true one
+;;; bench/verify/run_verify.aln extracts it live through build/alien-lean and requires Lean to accept it with 0 sorry and standard axioms only.
+(trait (Get a) (get-val ((x a)) -> i64))
+(struct One (v i64))
+(struct Two (v i64))
+(impl (Get One) (def get-val ((x One)) -> i64 (if (> (One-v x) 0) 1 0)))
+(impl (Get Two) (def get-val ((x Two)) -> i64 (if (> (Two-v x) 0) 1 -1)))
+(def run ((d (dyn Get))) -> (i64 (>= result -1)) (get-val d))
+(def main () -> (list i64) (list (run (pack-dyn Get (make-One 3))) (run (pack-dyn Get (make-Two 0)))))

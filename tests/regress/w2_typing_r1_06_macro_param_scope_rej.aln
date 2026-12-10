@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,noa64
+(module limits
+  (export def-pos)
+  (def x () 999)
+  (defmacro def-pos (nm)
+    `(def ,nm ((x i64 (> x 0))) -> i64 (+ x 1))))
+(import limits)
+(def-pos inc-pos)
+(def main () (inc-pos "wrong"))

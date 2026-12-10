@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: `put` with a non-literal key widens a literal record to `(map (K join sym) V)`, so a string
+;; key is reflected in the result type and the value stays readable through a map.
+(def add ((k str) (v i64)) -> (map any i64) (put (map ':a 1) k v))
+(def main () (let ((m (add "b" 2))) (list (len m) (get m "b"))))

@@ -1,0 +1,78 @@
+;;; Timing worker. Only computation is timed; file I/O and output verification stay outside.
+(import compress_xxh :as xx)
+(import crypto_hash :as ch)
+(import sketch :as sk)
+(import result :as r)
+
+;; Treat a failed library call as a failed sample, never a slower or faster sample.
+(def- (check a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err why) (error why))))
+
+;; Prepare packed Bloom keys once, outside the timed region.
+(def- keys ((v !i64-vec) (i i64) (n i64) (first i64)) -> !i64-vec
+  (if (fx= i n) v (keys (put v i (fx+ first i)) (fx+ i 1) n first)))
+
+;; Query the contiguous overlap of inserted keys and fresh keys.
+(def- bloom-queries ((v i64-vec) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx= i end) acc
+    (bloom-queries v (fx+ i 1) end (if (check (sk/bloom-contains? v i)) (fx+ acc 1) acc))))
+
+;; Sum all 1M queried estimates, in addition to verifying the full table later.
+(def- cms-queries ((v i64-vec) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx= i end) acc
+    (cms-queries v (fx+ i 1) end (fx+ acc (check (sk/cms-estimate v i))))))
+
+;; Time a batch for each half, the union and the complete membership query stream.
+(def- bloom ((n i64) (output str)) -> i64 (!io !fs)
+  (let* ((half (fxshr n 1)) (base (check (sk/bloom-new n 0.01 2026)))
+         (keys-a (keys (i64-vec-make half 0) 0 half 0))
+         (keys-b (keys (i64-vec-make half 0) 0 half half))
+         (start (sys-time-ns))
+         (a (check (sk/bloom-add-batch base keys-a))) (b (check (sk/bloom-add-batch base keys-b)))
+         (v (check (sk/bloom-merge a b))) (hits (bloom-queries v half (fx+ half n) 0))
+         (elapsed (fx- (sys-time-ns) start)) (wire (check (sk/bloom-serialize v))))
+    (write-file output (cat (sub wire 17 (len wire)) (bytes-u64 hits)))
+    elapsed))
+
+;; Time the half-range updates, exact table merge and point queries.
+(def- cms ((n i64) (output str)) -> i64 (!io !fs)
+  (let* ((half (fxshr n 1)) (base (check (sk/cms-new 0.01 0.05 2026))) (start (sys-time-ns))
+         (a (check (sk/cms-add-range base 0 half))) (b (check (sk/cms-add-range base half half)))
+         (v (check (sk/cms-merge a b))) (sum (cms-queries v half (fx+ half n) 0))
+         (elapsed (fx- (sys-time-ns) start)))
+    (write-file output (cat (bytes-from-tvec v 6 (fx- (len v) 6)) (bytes-u64 sum)))
+    elapsed))
+
+;; Time the sparse-to-dense additions, register union and one cardinality query.
+(def- hll ((n i64) (output str)) -> i64 (!io !fs)
+  (let* ((half (fxshr n 1)) (base (check (sk/hll-new 14 2026))) (start (sys-time-ns))
+         (a (check (sk/hll-add-range base 0 half))) (b (check (sk/hll-add-range base half half)))
+         (v (check (sk/hll-merge a b))) (count (f64->int (check (sk/hll-count v))))
+         (elapsed (fx- (sys-time-ns) start)) (wire (check (sk/hll-serialize v))))
+    (write-file output (cat (sub wire 18 (len wire)) (bytes-u64 count)))
+    elapsed))
+
+;; Time one hash of preloaded bytes, returning its canonical digest outside the clock.
+(def- hash ((work str) (input str) (output str)) -> i64 (!io !fs)
+  (let ((start (sys-time-ns)))
+    (cond
+      ((equal work "xxh32")
+       (let* ((h (xx/xxh32 input)) (elapsed (fx- (sys-time-ns) start)))
+         (write-file output (bytes-u32 h)) elapsed))
+      ((equal work "xxh64")
+       (let* ((h (xx/xxh64 input)) (elapsed (fx- (sys-time-ns) start)))
+         (write-file output (bytes-u64 h)) elapsed))
+      ((equal work "sha256")
+       (let* ((h (ch/digest input)) (elapsed (fx- (sys-time-ns) start)))
+         (write-file output h) elapsed))
+      (t (error "unknown hash workload")))))
+
+;; Shared worker protocol: print only kernel nanoseconds and write the verified payload.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (cdr (sys-argv))) (work (car args)) (input (cadr args)) (output (nth 2 args))
+         (n 1000000)
+         (ns (cond ((equal work "bloom") (bloom n output))
+                   ((equal work "cms") (cms n output))
+                   ((equal work "hll") (hll n output))
+                   (t (hash work (read-file input) output)))))
+    (print ns) 0))

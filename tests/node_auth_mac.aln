@@ -1,0 +1,18 @@
+;; node_auth_mac.aln -- helper for tests/node_auth_check.sh: answers the ALNODE02 greeting in g.bin (40 bytes) with
+;; Nc | HMAC(cookie, "ALNODE-C" | Ns | Nc) read from cookie.txt, optionally with ONE bit of byte `flip` of the MAC flipped
+;; (flip < 0: valid), writes resp.bin, and writes the server MAC a correct listener must answer with to expect.bin.
+(def flip-byte (mac i)
+  (if (< i 0)
+    mac
+    (cat (sub mac 0 i) (bytes-byte (fxxor (char-code-at mac i) 1)) (sub mac (+ i 1) (len mac)))))
+
+(def resp ((flip i64)) !fs
+  (let* ((g (read-file "g.bin"))
+         (cookie (read-file "cookie.txt"))
+         (ns (sub g 8 40))
+         (nc "ncncncncncncncncncncncncncncncnc")
+         (mac (hmac-sha256 cookie (cat "ALNODE-C" ns nc)))
+         (srv (hmac-sha256 cookie (cat "ALNODE-S" nc ns)))
+         (w1 (bytes-write-file (cat nc (flip-byte mac flip)) "resp.bin" 384))
+         (w2 (bytes-write-file srv "expect.bin" 384)))
+    (list (len g) (len cookie))))

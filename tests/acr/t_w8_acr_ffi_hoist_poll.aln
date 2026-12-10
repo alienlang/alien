@@ -1,0 +1,97 @@
+;;; tests/acr/t_w8_acr_ffi_hoist_poll.aln -- ACR preemption polls vs hoisted FFI base pointers
+;;; At -O2 LICM and FFI loop versioning hoist the raw foreign pointer of `ffi-read-u8` / `ffi-write-u8` out of a
+;;; counted loop. The ACR pass then puts a preemption poll (a GC safepoint) at every loop header, so it must
+;;; rematerialize the pointer inside the loop (AIR rule P1) instead of failing AIR verification. Exercises module
+;;; and top-level scan, reduce and store loops (lib/crypto_secret.aln shape) across O1/O2 and W=1/W=4, with
+;;; allocation-heavy actors forcing preemption and GC while the loops run.
+;;; Run: alien --acr -O2 --strict-types --lib-dir lib --file tests/acr/t_w8_acr_ffi_hoist_poll.aln
+
+(import crypto_secret :as cs)
+
+;; Abort the test with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_w8_acr_ffi_hoist_poll FAIL: " label))))
+
+;; Count of nonzero bytes of [p+i, p+n) (no early exit).
+(def- count-nonzero ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (count-nonzero p (fx+ i 1) n (fx+ acc (if (fx= (ffi-read-u8 p i) 0) 0 1)))))
+
+;; Sum of bytes of [p+i, p+n).
+(def- sum-bytes ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (sum-bytes p (fx+ i 1) n (fx+ acc (ffi-read-u8 p i)))))
+
+;; Stores (i * 7 + seed) & 255 at p+i for i in [i, n).
+(def- fill-bytes ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (progn
+      (ffi-write-u8 p i (fxand (fx+ (fx* i 7) seed) 255))
+      (fill-bytes p (fx+ i 1) n seed))))
+
+;; Expected sum of fill-bytes over [0, n).
+(def- want-sum ((i i64) (n i64) (seed i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (want-sum (fx+ i 1) n seed (fx+ acc (fxand (fx+ (fx* i 7) seed) 255)))))
+
+;; Expected nonzero count of fill-bytes over [0, n).
+(def- want-nz ((i i64) (n i64) (seed i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (want-nz (fx+ i 1) n seed (fx+ acc (if (fx= (fxand (fx+ (fx* i 7) seed) 255) 0) 0 1)))))
+
+;; Allocates garbage for rounds iterations so the scheduler preempts and the GC runs alongside the FFI loops.
+(def- churn ((rounds i64) (acc (list i64))) -> i64
+  (if (fx<= rounds 0)
+    (len acc)
+    (churn (fx- rounds 1) (if (fx> (len acc) 256) nil (cons rounds acc)))))
+
+;; One worker: fill, scan and sum a private n-byte foreign buffer reps times; sends t on success.
+(def- worker ((parent (pid (list (or sym bool)))) (n i64) (seed i64) (reps i64)) -> bool (!actors !ffi)
+  (let* ((b (ffi-alloc-buf n))
+         (_f (fill-bytes b 0 n seed))
+         (ok (scan-reps b n seed reps t)))
+    (ffi-free-buf b n)
+    (send parent (list (quote done) ok))))
+
+;; reps rounds of the scan and sum loops against the precomputed expectations.
+(def- scan-reps ((b i64) (n i64) (seed i64) (reps i64) (ok bool)) -> bool !ffi
+  (if (or (fx<= reps 0) (not ok))
+    ok
+    (scan-reps b n seed (fx- reps 1)
+      (and (fx= (sum-bytes b 0 n 0) (want-sum 0 n seed 0)) (fx= (count-nonzero b 0 n 0) (want-nz 0 n seed 0))))))
+
+;; Collect k worker results.
+(def- collect ((k i64) (ok bool)) -> bool !actors
+  (if (fx<= k 0)
+    ok
+    (recv-match
+      ((list (quote done) r) (collect (fx- k 1) (and ok (if r t nil))))
+      ((:after 60000) nil))))
+
+;; Spawn k workers plus k churn actors and wait for every worker.
+(def- spawn-all ((self (pid (list (or sym bool)))) (k i64) (i i64)) -> i64 (!actors !ffi)
+  (if (fx>= i k)
+    k
+    (progn
+      (spawn (lambda () (worker self (fx+ 4096 (fx* i 37)) (fx+ i 1) 40)) nil)
+      (spawn (lambda () (churn 200000 nil)) nil)
+      (spawn-all self k (fx+ i 1)))))
+
+;; SecretBuf scans from lib/crypto_secret.aln (module loops with hoisted foreign pointers).
+(def- test-secretbuf () -> bool (!ffi !fs-ro)
+  (let* ((s (cs/secret-new 4096))
+         (z (cs/secret-all-zero-p s))
+         (k (cs/secret-from-bytes "t_w8 hoisted ffi pointer"))
+         (nz (cs/secret-all-zero-p k)))
+    (cs/secret-free! s)
+    (cs/secret-free! k)
+    (and z (not nz))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !actors !ffi !fs-ro)
+  (let* ((_a (check "SecretBuf zero scans" (test-secretbuf)))
+         (k (spawn-all (self) 8 0))
+         (_b (check "parallel fill/scan/sum loops under preemption" (collect k t))))
+    (print "PASS t_w8_acr_ffi_hoist_poll")
+    0))

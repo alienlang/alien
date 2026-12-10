@@ -1,0 +1,928 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/alien-prop.aln -- Property-based checks of Alien's lib stdlib with automatic shrinking
+;;; Usage: tools/scripts/alien-prop.aln [--seed N] [--trials N] [--suite NAME]... [--prop NAME] [--trial N]
+;;;          [--max-size N] [--shrink-budget N] [--json] [--list] [--self-test]
+;;;
+;;; Thin imperative shell over prop: runs the built-in law suites for sjson, json, jsonl, str,
+;;; path, the S-expression reader and printer, sorting, HAMT maps and pvecs. Every evaluation is trapped by
+;;; prop_try, so a raising library call is reported, shrunk and replayable like a false law. The opt-in demo
+;;; suite holds deliberately false laws that show shrinking. Exit status: 0 all pass, 1 a failure, 2 usage error.
+
+(import prop :as p)
+(import prop_json :as pj)
+(import prop_try :as pt)
+(import sjson :as j)
+(import json :as json)
+(import jsonl :as jsonl)
+(import str :as s)
+(import path :as path)
+(import cli :as cli)
+
+;; ---------------------------------------------------------------------------
+;; Shared generators and reference models
+;; ---------------------------------------------------------------------------
+
+;; Weighted choice among generators of different value types (prop/gen-frequency on a gradual list).
+(def- choose (cs)
+  (p/gen-frequency cs))
+
+;; Exact integers including BigInts: fixnums, or products of fixnums scaled past the 61-bit range.
+(def- gen-big-int ()
+  (choose
+    (list (cons 3 (p/gen-i64))
+          (cons 1 (p/gen-map-val (lambda (pr) (* (car pr) (cdr pr) 1000000007)) (p/gen-pair (p/gen-i64) (p/gen-i64)))))))
+
+;; Short strings over a small alphabet (frequent collisions) or arbitrary valid UTF-8.
+(def- gen-key-str ()
+  (p/gen-frequency (list (cons 3 (p/gen-str-from "abc_")) (cons 1 (p/gen-utf8-str)))))
+
+;; sjson scalars: the null/true/false sentinels, exact integers, finite doubles and UTF-8 strings.
+(def- gen-sjson-atom ()
+  (choose
+    (list (cons 1 (p/gen-elements (list (j/json-null) (j/json-true) (j/json-false))))
+          (cons 3 (gen-big-int))
+          (cons 2 (p/gen-f64 nil))
+          (cons 3 (p/gen-utf8-str)))))
+
+;; JSON values for sjson nested at most d levels.
+(def- gen-sjson-depth (d)
+  (if (<= d 0)
+    (gen-sjson-atom)
+    (let ((sub (gen-sjson-depth (- d 1))))
+      (choose
+        (list (cons 3 (gen-sjson-atom))
+              (cons 1 (p/gen-map-val (lambda (xs) (apply vec xs)) (p/gen-list-range sub 0 4)))
+              (cons 1 (p/gen-map-val (lambda (ps) (map-from-pairs ps)) (p/gen-list-range (p/gen-pair (gen-key-str) sub) 0 4))))))))
+
+;; JSON values for sjson.
+(def- gen-sjson ()
+  (gen-sjson-depth 3))
+
+;; JSON values for json, whose literals are the symbols json-null, json-true and json-false.
+(def- gen-json-depth (d)
+  (if (<= d 0)
+    (choose
+      (list (cons 1 (p/gen-elements (list (json/json-null) (json/json-true) (json/json-false))))
+            (cons 3 (gen-big-int))
+            (cons 2 (p/gen-f64 nil))
+            (cons 3 (p/gen-utf8-str))))
+    (let ((sub (gen-json-depth (- d 1))))
+      (choose
+        (list (cons 3 (gen-json-depth 0))
+              (cons 1 (p/gen-map-val (lambda (xs) (apply vec xs)) (p/gen-list-range sub 0 4)))
+              (cons 1 (p/gen-map-val (lambda (ps) (map-from-pairs ps)) (p/gen-list-range (p/gen-pair (gen-key-str) sub) 0 4))))))))
+
+;; JSON values both libraries represent identically: numbers, strings, arrays and objects (no literals).
+(def- gen-shared-json-depth (d)
+  (let ((atom (choose (list (cons 3 (gen-big-int)) (cons 2 (p/gen-f64 nil)) (cons 3 (p/gen-utf8-str))))))
+    (if (<= d 0)
+      atom
+      (let ((sub (gen-shared-json-depth (- d 1))))
+        (choose
+          (list (cons 3 atom)
+                (cons 1 (p/gen-map-val (lambda (xs) (apply vec xs)) (p/gen-list-range sub 0 4)))
+                (cons 1 (p/gen-map-val (lambda (ps) (map-from-pairs ps)) (p/gen-list-range (p/gen-pair (gen-key-str) sub) 0 4)))))))))
+
+;; One random edit of text: delete, insert or replace a byte at a random offset (or keep it unchanged).
+(def- mutate (text op pos b)
+  (let ((n (len text)))
+    (if (= n 0)
+      (bytes-byte b)
+      (let ((i (mod pos n)))
+        (cond
+          ((= op 0) (cat (sub text 0 i) (sub text (+ i 1) n)))
+          ((= op 1) (cat (sub text 0 i) (bytes-byte b) (sub text i n)))
+          ((= op 2) (cat (sub text 0 i) (bytes-byte b) (sub text (+ i 1) n)))
+          (t text))))))
+
+;; Near-valid inputs for parsers: generated text with up to three random single-byte edits, or random bytes.
+(def- gen-mutated (base)
+  (choose
+    (list (cons 4 (p/gen-map-val (lambda (pr) (mutate-all (car pr) (cdr pr)))
+                                 (p/gen-pair base (p/gen-list-range (p/gen-pair (p/gen-i64-range 0 3)
+                                                                                (p/gen-pair (p/gen-i64-range 0 100000)
+                                                                                            (p/gen-i64-range 0 255)))
+                                                                    1 3))))
+          (cons 1 (p/gen-bytes)))))
+
+;; Applies a list of (op pos . byte) edits in order.
+(def- mutate-all (text edits)
+  (if (null edits)
+    text
+    (let ((e (car edits)))
+      (mutate-all (mutate text (car e) (car (cdr e)) (cdr (cdr e))) (cdr edits)))))
+
+;; True for the ASCII whitespace bytes str trims: HT, LF, VT, FF, CR and space.
+(def- ws-byte-p (b)
+  (or (= b 32) (and (>= b 9) (<= b 13))))
+
+;; Reference trim-left: index of the first non-whitespace byte at or after i.
+(def- ref-left (str-v i)
+  (if (and (< i (len str-v)) (ws-byte-p (byte str-v i))) (ref-left str-v (+ i 1)) i))
+
+;; Reference trim-right: one past the last non-whitespace byte at or before i.
+(def- ref-right (str-v i lo)
+  (if (and (> i lo) (ws-byte-p (byte str-v (- i 1)))) (ref-right str-v (- i 1) lo) i))
+
+;; Reference tokenizer: maximal runs of non-whitespace bytes.
+(def- ref-split-ws (str-v i acc)
+  (let ((a (ref-left str-v i)))
+    (if (>= a (len str-v))
+      (reverse acc)
+      (let ((e (ref-token-end str-v a)))
+        (ref-split-ws str-v e (cons (sub str-v a e) acc))))))
+
+;; End of the token starting at i.
+(def- ref-token-end (str-v i)
+  (if (and (< i (len str-v)) (not (ws-byte-p (byte str-v i)))) (ref-token-end str-v (+ i 1)) i))
+
+;; Reference left-to-right non-overlapping search: offset of needle at or after i, or -1.
+(def- ref-find (hay needle i)
+  (cond
+    ((> (+ i (len needle)) (len hay)) -1)
+    ((equal (sub hay i (+ i (len needle))) needle) i)
+    (t (ref-find hay needle (+ i 1)))))
+
+;; Reference last-index-of: the largest offset of needle, or -1.
+(def- ref-find-last (hay needle i)
+  (cond
+    ((< i 0) -1)
+    ((and (<= (+ i (len needle)) (len hay)) (equal (sub hay i (+ i (len needle))) needle)) i)
+    (t (ref-find-last hay needle (- i 1)))))
+
+;; Reference replace-all built on ref-find.
+(def- ref-replace (hay old new i acc)
+  (let ((hit (ref-find hay old i)))
+    (if (< hit 0)
+      (string-join (reverse (cons (sub hay i (len hay)) acc)) "")
+      (ref-replace hay old new (+ hit (len old)) (cons new (cons (sub hay i hit) acc))))))
+
+;; Reference ASCII downcase.
+(def- ref-downcase (str-v)
+  (string-join (map-bytes str-v 0 nil) ""))
+
+;; Lowercases each byte of str-v[i..] into acc.
+(def- map-bytes (str-v i acc)
+  (if (>= i (len str-v))
+    (reverse acc)
+    (let ((b (byte str-v i)))
+      (map-bytes str-v (+ i 1) (cons (bytes-byte (if (and (>= b 65) (<= b 90)) (+ b 32) b)) acc)))))
+
+;; Reference split-lines: pieces end at LF (a CR right before the LF is dropped), with no empty last line and nil
+;; for empty input; a CR that does not precede an LF stays in its line.
+(def- ref-split-lines (str-v)
+  (if (= (len str-v) 0)
+    nil
+    (let* ((ends-nl (s/ends-with str-v "\n"))
+           (body (if ends-nl (sub str-v 0 (- (len str-v) 1)) str-v))
+           (parts (s/split-char body "\n")))
+      (strip-crs parts ends-nl nil))))
+
+;; Drops a trailing CR from every piece that an LF followed (all of them when last-nl, else all but the last).
+(def- strip-crs (parts last-nl acc)
+  (cond
+    ((null parts) (reverse acc))
+    ((and (null (cdr parts)) (not last-nl)) (reverse (cons (car parts) acc)))
+    (t
+     (let ((ln (car parts)))
+       (strip-crs (cdr parts) last-nl (cons (if (s/ends-with ln "\r") (sub ln 0 (- (len ln) 1)) ln) acc))))))
+
+;; Maps f over xs.
+(def- map-list (f xs acc)
+  (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Stable insertion sort under le (a reference model for the merge sorts).
+(def- ref-sort (le xs)
+  (ref-sort-loop le xs nil))
+
+;; Inserts each element of xs into the sorted list acc.
+(def- ref-sort-loop (le xs acc)
+  (if (null xs) acc (ref-sort-loop le (cdr xs) (ref-insert le (car xs) acc nil))))
+
+;; Inserts x after every element e of sorted with (le e x), keeping the sort stable.
+(def- ref-insert (le x sorted pre)
+  (cond
+    ((null sorted) (append (reverse pre) (list x)))
+    ((funcall le (car sorted) x) (ref-insert le x (cdr sorted) (cons (car sorted) pre)))
+    (t (append (reverse pre) (cons x sorted)))))
+
+;; Bytewise string order.
+(def- str-le (a b)
+  (str-le-loop a b 0))
+
+;; Compares a and b from byte i.
+(def- str-le-loop (a b i)
+  (cond
+    ((>= i (len a)) t)
+    ((>= i (len b)) nil)
+    ((< (byte a i) (byte b i)) t)
+    ((> (byte a i) (byte b i)) nil)
+    (t (str-le-loop a b (+ i 1)))))
+
+;; Total f64 order with every NaN last (the order str/sort-f64s documents).
+(def- f64-le (a b)
+  (cond
+    ((not (f64= b b)) t)
+    ((not (f64= a a)) nil)
+    (t (not (f64> a b)))))
+
+;; Removes adjacent duplicates (by equal).
+(def- ref-dedup (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp acc) (equal (car acc) (car xs))) (ref-dedup (cdr xs) acc))
+    (t (ref-dedup (cdr xs) (cons (car xs) acc)))))
+
+;; True when some two positions of xs sum past 100.
+(def- has-pair-over-100 (xs)
+  (cond
+    ((null xs) nil)
+    ((pair-over-100 (car xs) (cdr xs)) t)
+    (t (has-pair-over-100 (cdr xs)))))
+
+;; True when x plus some element of ys exceeds 100.
+(def- pair-over-100 (x ys)
+  (cond
+    ((null ys) nil)
+    ((> (+ x (car ys)) 100) t)
+    (t (pair-over-100 x (cdr ys)))))
+
+;; ---------------------------------------------------------------------------
+;; Suites
+;; ---------------------------------------------------------------------------
+
+;; Shorthand: a property whose check returns a Verdict.
+(def- law (name gen check)
+  (p/prop-for-all-verdict name gen check))
+
+;; sjson laws: decode inverts encode and encode-pretty, re-encoding is stable, json-escape round-trips, and
+;; decode never raises on corrupted input.
+(def- suite-sjson ()
+  (list
+    (law "sjson/roundtrip" (gen-sjson)
+      (lambda (v) (p/verdict-equal "decode(encode v)" (cons 'ok v) (j/decode (j/encode v)))))
+    (law "sjson/pretty-roundtrip" (gen-sjson)
+      (lambda (v) (p/verdict-equal "decode(encode-pretty v)" (cons 'ok v) (j/decode (j/encode-pretty v)))))
+    (law "sjson/reencode-stable" (gen-sjson)
+      (lambda (v) (let ((e (j/encode v))) (p/verdict-equal "re-encode" e (j/encode (cdr (j/decode e)))))))
+    (law "sjson/escape-roundtrip" (p/gen-utf8-str)
+      (lambda (x) (p/verdict-equal "decode quoted json-escape" (cons 'ok x) (j/decode (cat "\"" (j/json-escape x) "\"")))))
+    (law "sjson/decode-total" (gen-mutated (p/gen-map-val (lambda (v) (j/encode v)) (gen-sjson)))
+      (lambda (text) (let ((r (j/decode text))) (p/verdict-of (or (eq (car r) 'ok) (eq (car r) 'err)) "bad tag"))))))
+
+;; json laws: parse inverts stringify, json and sjson agree on shared values, and parse is total.
+(def- suite-json ()
+  (list
+    (law "json/roundtrip" (gen-json-depth 3)
+      (lambda (v) (p/verdict-equal "parse(stringify v)" (cons t v) (json/parse (json/stringify v)))))
+    (law "json/sjson-agree" (gen-shared-json-depth 3)
+      (lambda (v)
+        (p/verdict-all (list (p/verdict-equal "json/parse(sjson/encode v)" (cons t v) (json/parse (j/encode v)))
+                             (p/verdict-equal "sjson/decode(json/stringify v)" (cons 'ok v) (j/decode (json/stringify v)))))))
+    (law "json/parse-total" (gen-mutated (p/gen-map-val (lambda (v) (json/stringify v)) (gen-json-depth 2)))
+      (lambda (text) (let ((r (json/parse text))) (p/verdict-of (pairp r) "parse returned a non-pair"))))
+    (law "json/deep-nesting-total" (p/gen-pair (p/gen-i64-range 1 3000) (p/gen-elements (list "[" "{\"k\":" "[{\"a\":")))
+      (lambda (pr)
+        (let* ((d (car pr))
+               (open (cdr pr))
+               (close (cond ((equal open "[") "]") ((equal open "{\"k\":") "}") (t "}]")))
+               (text (cat (s/repeat open d) "1" (s/repeat close d)))
+               (a (j/decode text))
+               (b (json/parse text)))
+          (p/verdict-all
+            (list (p/verdict-of (or (eq (car a) 'ok) (eq (car a) 'err)) "sjson/decode bad tag")
+                  (p/verdict-of (pairp b) "json/parse returned a non-pair")
+                  (p/verdict-of (equal (eq (car a) 'ok) (not (null (car b)))) "the two parsers disagree on depth limits"))))))
+    (law "jsonl/roundtrip" (p/gen-list (gen-json-depth 2))
+      (lambda (vs) (p/verdict-equal "parse-lines(encode-lines vs)" (cons t vs) (jsonl/parse-lines (jsonl/encode-lines vs)))))))
+
+;; str laws: split/join inverses, replace-all against split and a reference scan, trim/split/search/case
+;; against reference models, padding and truncation bounds, and integer, comma and hex round-trips.
+(def- suite-str ()
+  (list
+    (law "str/split-char-join" (p/gen-pair (p/gen-str-from "ab,;") (p/gen-str-from "ab,;"))
+      (lambda (pr)
+        (let ((sep (if (= (len (cdr pr)) 0) "," (sub (cdr pr) 0 1))))
+          (p/verdict-equal "join(split-char s c) c" (car pr) (string-join (s/split-char (car pr) sep) sep)))))
+    (law "str/split-str-join" (p/gen-pair (p/gen-str-from "ab,") (p/gen-str-from "ab,"))
+      (lambda (pr)
+        (if (= (len (cdr pr)) 0)
+          (p/Discard)
+          (p/verdict-equal "join(split-str s sep) sep" (car pr) (string-join (s/split-str (car pr) (cdr pr)) (cdr pr))))))
+    (law "str/replace-all-model" (p/gen-pair (p/gen-str-from "aab,") (p/gen-pair (p/gen-str-from "ab,") (p/gen-str-from "xy")))
+      (lambda (pr)
+        (let ((hay (car pr)) (old (car (cdr pr))) (new (cdr (cdr pr))))
+          (if (= (len old) 0)
+            (p/verdict-equal "replace-all with empty old" hay (s/replace-all hay old new))
+            (p/verdict-all
+              (list (p/verdict-equal "replace-all vs reference" (ref-replace hay old new 0 nil) (s/replace-all hay old new))
+                    (p/verdict-equal "replace-all vs split/join" (string-join (s/split-str hay old) new)
+                                     (s/replace-all hay old new))))))))
+    (law "str/trim-model"
+      (p/gen-frequency (list (cons 3 (p/gen-ascii-str))
+                             (cons 1 (p/gen-str-from (cat " \t\n\r" (bytes-byte 11) (bytes-byte 12) "a")))
+                             (cons 1 (p/gen-bytes))))
+      (lambda (x)
+        (let* ((lo (ref-left x 0)) (hi (ref-right x (len x) lo)))
+          (p/verdict-all
+            (list (p/verdict-equal "trim" (sub x lo hi) (s/trim x))
+                  (p/verdict-equal "trim-left" (sub x lo (len x)) (s/trim-left x))
+                  (p/verdict-equal "trim-right" (sub x 0 (ref-right x (len x) 0)) (s/trim-right x))
+                  (p/verdict-equal "trim idempotent" (s/trim x) (s/trim (s/trim x)))
+                  (p/verdict-of (equal (s/blank-p x) (= lo (len x))) "blank-p disagrees with trim"))))))
+    (law "str/split-ws-model" (p/gen-frequency (list (cons 3 (p/gen-ascii-str)) (cons 1 (p/gen-str-from " \t\na"))))
+      (lambda (x) (p/verdict-equal "split-ws" (ref-split-ws x 0 nil) (s/split-ws x))))
+    (law "str/split-lines-model" (p/gen-str-from "ab\n\r")
+      (lambda (x) (p/verdict-equal "split-lines" (ref-split-lines x) (s/split-lines x))))
+    (law "str/downcase-model" (p/gen-frequency (list (cons 2 (p/gen-ascii-str)) (cons 1 (p/gen-utf8-str)) (cons 1 (p/gen-bytes))))
+      (lambda (x)
+        (let ((d (string-downcase x)))
+          (p/verdict-all (list (p/verdict-equal "string-downcase" (ref-downcase x) d)
+                               (p/verdict-equal "downcase idempotent" d (string-downcase d)))))))
+    (law "str/search-model" (p/gen-pair (p/gen-str-from "aab") (p/gen-str-from "ab"))
+      (lambda (pr)
+        (let ((hay (car pr)) (needle (cdr pr)))
+          (p/verdict-all
+            (list (p/verdict-equal "index-of" (ref-find hay needle 0) (s/index-of hay needle))
+                  (p/verdict-equal "last-index-of" (ref-find-last hay needle (len hay)) (s/last-index-of hay needle))
+                  (p/verdict-equal "contains" (>= (ref-find hay needle 0) 0) (s/contains hay needle))
+                  (p/verdict-of (s/starts-with (cat needle hay) needle) "starts-with of a prefix")
+                  (p/verdict-of (s/ends-with (cat hay needle) needle) "ends-with of a suffix"))))))
+    (law "str/pad-trunc" (p/gen-pair (p/gen-ascii-str) (p/gen-i64-range 0 40))
+      (lambda (pr)
+        (let* ((x (car pr)) (w (cdr pr)) (pl (s/pad-left x w " ")) (pr2 (s/pad-right x w ".")) (tr (s/trunc x w "")))
+          (p/verdict-all
+            (list (p/verdict-equal "len pad-left" (max2 (len x) w) (len pl))
+                  (p/verdict-of (s/ends-with pl x) "pad-left keeps s as suffix")
+                  (p/verdict-equal "len pad-right" (max2 (len x) w) (len pr2))
+                  (p/verdict-of (s/starts-with pr2 x) "pad-right keeps s as prefix")
+                  (p/verdict-equal "trunc" (sub x 0 (min2 (len x) w)) tr))))))
+    (law "str/parse-int-roundtrip" (gen-big-int)
+      (lambda (n)
+        (p/verdict-all
+          (list (p/verdict-equal "parse-int-strict(str n)" n (s/parse-int-strict (str n)))
+                (p/verdict-equal "parse-uint(str |n|)" (if (< n 0) (- 0 n) n) (s/parse-uint (str (if (< n 0) (- 0 n) n))))
+                (p/verdict-of (null (s/parse-int-strict (cat (str n) "x"))) "parse-int-strict accepted a suffix")))))
+    (law "str/fmt-commas" (gen-big-int)
+      (lambda (n)
+        (let ((f (s/fmt-commas n)))
+          (p/verdict-all
+            (list (p/verdict-equal "commas removed" (str n) (s/replace-all f "," ""))
+                  (p/verdict-of (commas-grouped-p (s/split-char (if (< n 0) (sub f 1 (len f)) f) ",")) "groups of 3 digits"))))))
+    (law "str/hex-roundtrip" (p/gen-bytes)
+      (lambda (b)
+        (let ((h (s/bytes-to-hex b)))
+          (p/verdict-all
+            (list (p/verdict-equal "hex-to-bytes(bytes-to-hex b)" b (s/hex-to-bytes h))
+                  (p/verdict-equal "hex length" (* 2 (len b)) (len h))
+                  (p/verdict-equal "upper-case hex decodes too" b (s/hex-to-bytes (upcase-hex h))))))))
+    (law "str/trunc-utf8" (p/gen-pair (p/gen-utf8-str) (p/gen-i64-range 0 40))
+      (lambda (pr)
+        (let* ((x (car pr)) (n (cdr pr)) (r (s/trunc x n "")))
+          (p/verdict-all
+            (list (p/verdict-of (p/utf8-valid-p r) "trunc split a UTF-8 character")
+                  (p/verdict-of (s/starts-with x r) "trunc is not a prefix")
+                  (p/verdict-of (<= (len r) n) "trunc is too long")
+                  (p/verdict-of (or (> (len x) n) (equal r x)) "trunc changed a short string")
+                  (p/verdict-of (or (<= (len x) n) (>= (len r) (- n 3))) "trunc cut more than one character"))))))
+    (law "str/hex-decode-total" (p/gen-str-from "0123456789abcdefABCDEFxg ")
+      (lambda (h)
+        (let ((b (s/hex-to-bytes h)))
+          (p/verdict-of (or (null b) (equal (s/bytes-to-hex b) (string-downcase h))) "decoded bytes do not re-encode"))))
+    (law "str/repeat-len" (p/gen-pair (p/gen-utf8-str) (p/gen-i64-range 0 20))
+      (lambda (pr) (p/verdict-equal "len(repeat s n)" (* (len (car pr)) (cdr pr)) (len (s/repeat (car pr) (cdr pr))))))))
+
+;; Larger of two integers.
+(def- max2 (a b) (if (> a b) a b))
+
+;; Smaller of two integers.
+(def- min2 (a b) (if (< a b) a b))
+
+;; True when the first comma group has 1..3 digits and every later group exactly 3.
+(def- commas-grouped-p (groups)
+  (and (pairp groups)
+       (> (len (car groups)) 0)
+       (<= (len (car groups)) 3)
+       (all-len3-p (cdr groups))))
+
+;; True when every string has exactly 3 bytes.
+(def- all-len3-p (xs)
+  (or (null xs) (and (= (len (car xs)) 3) (all-len3-p (cdr xs)))))
+
+;; Upper-cases the hex letters a..f.
+(def- upcase-hex (h)
+  (upcase-hex-loop h 0 nil))
+
+;; Upper-cases the hex letters of h from byte i.
+(def- upcase-hex-loop (h i acc)
+  (if (>= i (len h))
+    (string-join (reverse acc) "")
+    (let ((b (byte h i)))
+      (upcase-hex-loop h (+ i 1) (cons (bytes-byte (if (and (>= b 97) (<= b 102)) (- b 32) b)) acc)))))
+
+;; S-expression laws: generated text parses to one form, format-sexp output reads back equal, and printing is
+;; stable; try-parse-lisp agrees with parse-lisp and never raises on corrupted text.
+(def- suite-sexp ()
+  (list
+    (law "sexp/generator-valid" (p/gen-sexp)
+      (lambda (text)
+        (let ((r (try-parse-lisp text)))
+          (p/verdict-of (and (eq (at r 0) 'ok) (= (length (at r 1)) 1)) (cat "not one form: " (format-sexp r))))))
+    (law "sexp/format-parse-roundtrip" (p/gen-sexp)
+      (lambda (text)
+        (let ((v (car (parse-lisp text))))
+          (p/verdict-equal "parse-lisp(format-sexp v)" (list v) (parse-lisp (format-sexp v))))))
+    (law "sexp/format-stable" (p/gen-sexp)
+      (lambda (text)
+        (let ((f (format-sexp (car (parse-lisp text)))))
+          (p/verdict-equal "format-sexp(parse-lisp(format-sexp v))" f (format-sexp (car (parse-lisp f)))))))
+    (law "sexp/deep-nesting" (p/gen-pair (p/gen-i64-range 1 3000) (p/gen-elements (list "(" "#(" "'(")))
+      (lambda (pr)
+        (let* ((text (cat (s/repeat (cdr pr) (car pr)) "x" (s/repeat ")" (car pr))))
+               (r (try-parse-lisp text)))
+          (if (not (eq (at r 0) 'ok))
+            (p/Fail (cat "try-parse-lisp rejected nesting depth " (str (car pr))))
+            (let ((f (format-sexp (car (at r 1)))))
+              (p/verdict-equal "format-sexp(parse-lisp(format-sexp v))" f (format-sexp (car (parse-lisp f)))))))))
+    (law "sexp/try-parse-agrees" (gen-mutated (p/gen-sexp))
+      (lambda (text)
+        (let ((r (try-parse-lisp text)))
+          (cond
+            ((eq (at r 0) 'ok) (p/verdict-equal "parse-lisp vs try-parse-lisp" (at r 1) (parse-lisp text)))
+            ((eq (at r 0) 'err) (p/verdict-of (stringp (at r 1)) "error message is a string"))
+            (t (p/Fail (cat "bad tag: " (format-sexp r))))))))))
+
+;; Sorting laws for str: each sort equals a stable insertion-sort model, dedup and statistics agree with it.
+(def- suite-sort ()
+  (list
+    (law "sort/ints-model" (p/gen-list (gen-big-int))
+      (lambda (xs)
+        (let ((m (ref-sort (lambda (a b) (<= a b)) xs)))
+          (p/verdict-all (list (p/verdict-equal "sort-ints" m (s/sort-ints xs))
+                               (p/verdict-equal "sort-ints idempotent" m (s/sort-ints (s/sort-ints xs)))
+                               (p/verdict-equal "uniq-sorted" (ref-dedup m nil) (s/uniq-sorted (s/sort-ints xs))))))))
+    (law "sort/strings-model" (p/gen-list (p/gen-frequency (list (cons 2 (p/gen-str-from "ab")) (cons 1 (p/gen-bytes)))))
+      (lambda (xs) (p/verdict-equal "sort-strings" (ref-sort str-le xs) (s/sort-strings xs))))
+    (law "sort/f64-model" (p/gen-list (p/gen-f64 t))
+      (lambda (xs)
+        (p/verdict-equal "sort-f64s (shown with str)" (map-list str (ref-sort f64-le xs) nil)
+                         (map-list str (s/sort-f64s xs) nil))))
+    (law "sort/stats-model" (p/gen-list (gen-big-int))
+      (lambda (xs)
+        (if (null xs)
+          (p/verdict-all (list (p/verdict-of (null (s/min-i64 xs)) "min-i64 of nil is nil")
+                               (p/verdict-of (null (s/median-i64 xs)) "median-i64 of nil is nil")))
+          (let* ((m (ref-sort (lambda (a b) (<= a b)) xs))
+                 (n (length m))
+                 (med (if (= (mod n 2) 1) (nth (/ n 2) m) (/ (+ (nth (- (/ n 2) 1) m) (nth (/ n 2) m)) 2))))
+            (p/verdict-all (list (p/verdict-equal "min-i64" (car m) (s/min-i64 xs))
+                                 (p/verdict-equal "max-i64" (nth (- n 1) m) (s/max-i64 xs))
+                                 (p/verdict-equal "median-i64" med (s/median-i64 xs))))))))))
+
+;; HAMT map keys: small ints, BigInts, finite doubles (0.0 and -0.0 are one key), short strings, symbols and lists.
+(def- gen-map-key ()
+  (choose
+    (list (cons 3 (p/gen-i64-range -20 20))
+          (cons 1 (gen-big-int))
+          (cons 1 (p/gen-elements (list 0.0 -0.0 1.5 -2.25 1.0e+300)))
+          (cons 3 (p/gen-str-from "abc"))
+          (cons 1 (p/gen-sym))
+          (cons 1 (p/gen-list-range (p/gen-i64-range 0 3) 0 3)))))
+
+;; Model lookup: the value of the last binding of k in the association list al, or the absent marker.
+(def- model-get (al k)
+  (let ((hit (assoc k al)))
+    (if (null hit) 'absent (cdr hit))))
+
+;; Applies one (put|del key . value) operation to a map and to its association-list model.
+(def- apply-op (st op)
+  (let ((m (car st)) (al (cdr st)) (k (car (cdr op))) (v (cdr (cdr op))))
+    (if (eq (car op) 'put)
+      (cons (put m k v) (cons (cons k v) (model-del al k nil)))
+      (cons (del m k) (model-del al k nil)))))
+
+;; Removes every binding of k from al.
+(def- model-del (al k acc)
+  (cond
+    ((null al) (reverse acc))
+    ((equal (car (car al)) k) (model-del (cdr al) k acc))
+    (t (model-del (cdr al) k (cons (car al) acc)))))
+
+;; Folds apply-op over ops.
+(def- apply-ops (st ops)
+  (if (null ops) st (apply-ops (apply-op st (car ops)) (cdr ops))))
+
+;; The keys of al, in order.
+(def- model-keys (al)
+  (map-list car al nil))
+
+;; Verdict that map m agrees with model al on length, has/get for probe keys, and the key set.
+(def- map-agrees (m al probes)
+  (p/verdict-all
+    (append
+      (list (p/verdict-equal "len" (length al) (len m))
+            (p/verdict-equal "map-keys is the model key set" (length al) (length (filter-in (map-keys m) (model-keys al) nil))))
+      (map-list (lambda (k)
+                  (let ((want (model-get al k)))
+                    (if (eq want 'absent)
+                      (p/verdict-of (not (has m k)) (cat "has " (format-sexp k) " after delete"))
+                      (p/verdict-equal (cat "get " (format-sexp k)) want (get m k)))))
+                probes nil))))
+
+;; Elements of xs that occur (by equal) in ys.
+(def- filter-in (xs ys acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((member (car xs) ys) (filter-in (cdr xs) ys (cons (car xs) acc)))
+    (t (filter-in (cdr xs) ys acc))))
+
+;; HAMT map laws: random put/del sequences agree with an association-list model; maps are equal and order keys
+;; canonically whatever the insertion order; map-merge lets the right map win.
+(def- suite-hamt ()
+  (let ((gen-op (p/gen-pair (p/gen-elements (list 'put 'put 'del)) (p/gen-pair (gen-map-key) (p/gen-i64-range 0 99)))))
+    (list
+      (law "hamt/model" (p/gen-pair (p/gen-list gen-op) (p/gen-list (gen-map-key)))
+        (lambda (pr)
+          (let ((st (apply-ops (cons (map) nil) (car pr))))
+            (map-agrees (car st) (cdr st) (append (model-keys (cdr st)) (cdr pr))))))
+      (law "hamt/order-independent" (p/gen-list (p/gen-pair (gen-map-key) (p/gen-i64-range 0 99)))
+        (lambda (ps)
+          (let* ((uniq (dedup-keys ps nil))
+                 (a (map-from-pairs uniq))
+                 (b (map-from-pairs (reverse uniq))))
+            (p/verdict-all (list (p/verdict-of (equal a b) "maps differ by insertion order")
+                                 (p/verdict-equal "map-keys order" (map-keys a) (map-keys b)))))))
+      (law "hamt/merge-right-wins"
+        (p/gen-pair (p/gen-map (gen-map-key) (p/gen-i64-range 0 9)) (p/gen-map (gen-map-key) (p/gen-i64-range 10 19)))
+        (lambda (pr)
+          (let ((m (map-merge (car pr) (cdr pr))))
+            (p/verdict-all
+              (map-list (lambda (k)
+                          (p/verdict-equal (cat "merge " (format-sexp k)) (if (has (cdr pr) k) (get (cdr pr) k) (get (car pr) k))
+                                           (get m k)))
+                        (append (map-keys (car pr)) (map-keys (cdr pr))) nil))))))))
+
+;; The pairs of ps keeping only the first binding of each key (by equal).
+(def- dedup-keys (ps acc)
+  (cond
+    ((null ps) (reverse acc))
+    ((assoc (car (car ps)) acc) (dedup-keys (cdr ps) acc))
+    (t (dedup-keys (cdr ps) (cons (car ps) acc)))))
+
+;; Builds a pvec by pushing every element of xs.
+(def- pvec-of (xs pv)
+  (if (null xs) pv (pvec-of (cdr xs) (pvec-push pv (car xs)))))
+
+;; Reads every element of pv back into a list.
+(def- pvec-list (pv i acc)
+  (if (< i 0) acc (pvec-list pv (- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Sets index i of the list model.
+(def- list-set (xs i v)
+  (if (= i 0) (cons v (cdr xs)) (cons (car xs) (list-set (cdr xs) (- i 1) v))))
+
+;; Persistent-vector laws: push/ref/set/len agree with a list model, across the 32 and 1024 element trie edges.
+(def- suite-pvec ()
+  (list
+    (law "pvec/model"
+      (p/gen-bind (p/gen-frequency (list (cons 2 (p/gen-i64-range 0 100))
+                                         (cons 1 (p/gen-elements (list 31 32 33 63 64 65 1023 1024 1025 1056)))))
+                  (lambda (n) (p/gen-pair (p/gen-const n) (p/gen-pair (p/gen-i64-range 0 (if (> n 0) (- n 1) 0)) (p/gen-i64)))))
+      (lambda (pr)
+        (let* ((n (car pr)) (xs (range-list n nil)) (pv (pvec-of xs (pvec-empty))) (i (car (cdr pr))) (v (cdr (cdr pr))))
+          (p/verdict-all
+            (list (p/verdict-equal "pvec-len" n (pvec-len pv))
+                  (p/verdict-equal "pvec-ref all" xs (pvec-list pv (- n 1) nil))
+                  (if (> n 0)
+                    (p/verdict-equal "pvec-set then read" (list-set xs i v) (pvec-list (pvec-set pv i v) (- n 1) nil))
+                    (p/Pass))
+                  (p/verdict-equal "pvec-get-or past the end" 'none (pvec-get-or pv n 'none)))))))))
+
+;; The list 0, 1, ..., n-1.
+(def- range-list (n acc)
+  (if (<= n 0) acc (range-list (- n 1) (cons (- n 1) acc))))
+
+;; True when the normalized path is canonical: "/" or ".", or segments without "", "." or (when absolute) "..",
+;; and with ".." only as a leading run when relative.
+(def- canonical-path-p (q)
+  (cond
+    ((or (equal q "/") (equal q ".")) t)
+    (t
+     (let* ((abs (s/starts-with q "/"))
+            (segs (s/split-char (if abs (sub q 1 (len q)) q) "/")))
+       (and (not (s/ends-with q "/")) (segs-canonical-p segs (not abs)))))))
+
+;; Checks the segment rules of canonical-path-p; lead-ok holds while ".." may still appear.
+(def- segs-canonical-p (segs lead-ok)
+  (cond
+    ((null segs) t)
+    ((or (equal (car segs) "") (equal (car segs) ".")) nil)
+    ((equal (car segs) "..") (and lead-ok (segs-canonical-p (cdr segs) lead-ok)))
+    (t (segs-canonical-p (cdr segs) nil))))
+
+;; path laws: normalize-lexical is idempotent, canonical, and ignores a trailing slash.
+(def- suite-path ()
+  (list
+    (law "path/normalize-canonical" (p/gen-str-from "a/.b")
+      (lambda (x)
+        (let ((q (path/normalize-lexical x)))
+          (p/verdict-all
+            (list (p/verdict-equal "idempotent" q (path/normalize-lexical q))
+                  (p/verdict-of (canonical-path-p q) (cat "not canonical: " q))
+                  (if (= (len x) 0)
+                    (p/Pass)
+                    (p/verdict-equal "trailing slash" q (path/normalize-lexical (cat x "/")))))))))))
+
+;; Deliberately false laws that demonstrate shrinking, replay and error trapping (not part of the default run).
+(def- suite-demo ()
+  (list
+    (p/prop-for-all "demo/no-pair-sums-over-100" (p/gen-list-n (p/gen-i64-range 0 100) 30)
+      (lambda (xs) (not (has-pair-over-100 xs))))
+    (p/prop-for-all "demo/reverse-is-identity" (p/gen-list (p/gen-i64))
+      (lambda (xs) (equal (reverse xs) xs)))
+    (p/prop-for-all "demo/never-divides-by-zero" (p/gen-i64-range 0 20)
+      (lambda (x) (> (/ 1000 (- x 7)) -2000)))
+    (p/prop-for-all "demo/sexp-text-short" (p/gen-sexp)
+      (lambda (text) (< (len text) 12)))
+    (p/prop-for-all "demo/nested-60x60-has-few-elements" (p/gen-list-n (p/gen-list-n (p/gen-i64) 60) 60)
+      (lambda (xss) (< (total-length xss 0) 10)))
+    (p/prop-for-all "demo/nested-lists-are-short" (p/gen-list (p/gen-list (p/gen-i64)))
+      (lambda (xss) (< (length xss) 70)))))
+
+;; Total number of elements in a list of lists.
+(def- total-length (xss acc)
+  (if (null xss) acc (total-length (cdr xss) (+ acc (length (car xss))))))
+
+;; The built-in suites as (name . thunk) pairs, in run order; demo is opt-in.
+(def- suites ()
+  (list (cons "sjson" suite-sjson)
+        (cons "json" suite-json)
+        (cons "str" suite-str)
+        (cons "sexp" suite-sexp)
+        (cons "sort" suite-sort)
+        (cons "hamt" suite-hamt)
+        (cons "pvec" suite-pvec)
+        (cons "path" suite-path)
+        (cons "demo" suite-demo)))
+
+;; Suite names run when no --suite is given: every suite except demo.
+(def- default-suite-names ()
+  (list "sjson" "json" "str" "sexp" "sort" "hamt" "pvec" "path"))
+
+;; ---------------------------------------------------------------------------
+;; Running, reporting and self-test
+;; ---------------------------------------------------------------------------
+
+;; Checks one property with every evaluation trapped; a generator that raises becomes a failure report as well.
+(def- run-case (pc cfg) !try
+  (let ((r (xa-try (lambda () (pt/prop-check-try pc cfg)))))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (p/make-propreport (p/propcase-name pc) 'fail (p/propconfig-seed cfg) (p/propconfig-trials cfg) 0 0 -1 -1 0 0 nil
+                         nil "" "" (cat "generator raised: " (pt/prop-error-text (str (at r 1))))))))
+
+;; Runs every property in order.
+(def- run-cases (cases cfg acc) !try
+  (if (null cases) (reverse acc) (run-cases (cdr cases) cfg (cons (run-case (car cases) cfg) acc))))
+
+;; The properties of the named suites, in order.
+(def- cases-of (names acc)
+  (if (null names)
+    acc
+    (cases-of (cdr names) (append acc (funcall (cdr (assoc (car names) (suites))))))))
+
+;; Keeps the properties called name (all of them when name is nil).
+(def- select-prop (cases name acc)
+  (cond
+    ((null cases) (reverse acc))
+    ((or (null name) (equal (p/propcase-name (car cases)) name)) (select-prop (cdr cases) name (cons (car cases) acc)))
+    (t (select-prop (cdr cases) name acc))))
+
+;; Shell-quotes a property name for the replay hint when it holds anything beyond [a-z0-9/_.-].
+(def- quote-arg (x)
+  (if (and (> (len x) 0) (safe-arg-p x 0)) x (cat "'" (s/replace-all x "'" "'\\''") "'")))
+
+;; True when x[i..] holds only bytes a shell never interprets: [A-Za-z0-9/_.-].
+(def- safe-arg-p (x i)
+  (cond
+    ((>= i (len x)) t)
+    ((let ((b (byte x i)))
+       (or (and (>= b 97) (<= b 122)) (and (>= b 65) (<= b 90)) (and (>= b 47) (<= b 57)) (= b 95) (= b 46) (= b 45)))
+     (safe-arg-p x (+ i 1)))
+    (t nil)))
+
+;; Prints each report, with a replay hint after each failure.
+(def- print-reports (reps cfg) !io
+  (if (null reps)
+    nil
+    (let ((rep (car reps)))
+      (print (p/prop-format-report rep))
+      (if (and (eq (p/propreport-status rep) 'fail) (>= (p/propreport-trial rep) 0))
+        (print (cat "  replay:   tools/scripts/alien-prop.aln --seed " (str (p/propreport-seed rep))
+                    " --prop " (quote-arg (p/propreport-name rep)) " --trial " (str (p/propreport-trial rep))
+                    " --max-size " (str (p/propconfig-max-size cfg)) " --shrink-budget "
+                    (str (p/propconfig-shrink-budget cfg))))
+        nil)
+      (print-reports (cdr reps) cfg))))
+
+;; Text output: every report, a replay hint after each failure, and a summary line.
+(def- print-text (reps cfg) !io
+  (progn
+    (print-reports reps cfg)
+    (let ((c (p/prop-suite-counts reps)))
+      (print (cat (p/prop-count-text (length reps)) " (seed " (str (p/propconfig-seed cfg)) ", " (str (p/propconfig-trials cfg))
+                  " trials): " (str (at c 0)) " passed, " (str (at c 1)) " failed, " (str (at c 2)) " gave up")))))
+
+;; One JSON object: tool, seed, trials, max-size and suites merged with the prop_json suite object.
+(def- json-text (reps cfg names)
+  (j/encode (map-merge (map "tool" "alien-prop" "seed" (p/propconfig-seed cfg) "trials" (p/propconfig-trials cfg)
+                            "max-size" (p/propconfig-max-size cfg) "suites" (apply vec names))
+                       (pj/prop-suite-json-value reps))))
+
+;; Self-test check record (label . ok).
+(def- check (label ok)
+  (cons label (not (null ok))))
+
+;; The demo property named name.
+(def- demo-case (name)
+  (car (select-prop (suite-demo) name nil)))
+
+;; Sum of a list of integers.
+(def- sum-list (xs acc)
+  (if (null xs) acc (sum-list (cdr xs) (+ acc (car xs)))))
+
+;; Checks the shrinker, replay, determinism, error trapping, discards, the shrink budget, JSON output and a short
+;; run of every default suite, returning (label . ok) records.
+(def- self-test-checks () !try
+  (let* ((cfg (p/prop-config 42 100))
+         (pair-gen (p/gen-list-n (p/gen-i64-range 0 100) 30))
+         (pair-case (demo-case "demo/no-pair-sums-over-100"))
+         (rep (run-case pair-case cfg))
+         (mini (p/prop-replay pair-gen rep))
+         (orig (car (parse-lisp (p/propreport-original rep))))
+         (rep-again (run-case pair-case cfg))
+         (rep-trial (run-case pair-case (p/propconfig-with-only-trial cfg (p/propreport-trial rep))))
+         (div (run-case (demo-case "demo/never-divides-by-zero") cfg))
+         (never (run-case (p/prop-for-all "self/unsatisfiable" (p/gen-filter (lambda (b) nil) (p/gen-bool)) (lambda (b) t))
+                          (p/propconfig-with-max-discards cfg 25)))
+         (budget (run-case (p/prop-for-all "self/sum-below-1000" (p/gen-list-n (p/gen-i64-range 0 1000000) 30)
+                                           (lambda (xs) (< (sum-list xs 0) 1000)))
+                           (p/propconfig-with-shrink-budget (p/prop-config 7 10) 10)))
+         (quick (run-cases (cases-of (default-suite-names) nil) (p/prop-config 42 20) nil))
+         (dec (j/decode (json-text (list rep div) cfg (list "demo")))))
+    (list
+      (check "splitmix64 matches the reference vector for seed 0"
+             (and (equal (p/rng-u64-hex (p/rng-from-seed 0)) "e220a8397b1dcdaf")
+                  (equal (p/rng-u64-hex (p/rng-next (p/rng-from-seed 0))) "6e789e6aa1b965f4")))
+      (check "a 30-element counterexample shrinks to 2 elements summing to 101"
+             (and (eq (p/propreport-status rep) 'fail) (= (length orig) 30) (pairp mini) (= (length (car mini)) 2)
+                  (= (sum-list (car mini) 0) 101) (> (p/propreport-shrink-steps rep) 0)))
+      (check "the same seed reproduces the exact same report" (equal rep rep-again))
+      (check "replaying the reported trial reproduces original, minimal and shrink path"
+             (and (equal (p/propreport-original rep-trial) (p/propreport-original rep))
+                  (equal (p/propreport-minimal rep-trial) (p/propreport-minimal rep))
+                  (equal (p/propreport-shrink-path rep-trial) (p/propreport-shrink-path rep))))
+      (check "the xa-try adapter reports a raised error and shrinks it to 7"
+             (and (eq (p/propreport-status div) 'fail) (equal (p/propreport-minimal div) "7")
+                  (s/starts-with (p/propreport-error div) "raised: ")))
+      (check "an unsatisfiable filter gives up after the discard limit"
+             (and (eq (p/propreport-status never) 'gave-up) (= (p/propreport-discarded never) 25)))
+      (check "the shrink budget bounds the walk"
+             (and (eq (p/propreport-status budget) 'fail) (<= (p/propreport-shrink-attempts budget) 10)
+                  (p/propreport-shrink-exhausted budget)))
+      (check "the JSON report decodes with sjson"
+             (and (eq (car dec) 'ok) (= (j/jget-int (cdr dec) "failed" -1) 2)
+                  (= (len (j/jget-vec (cdr dec) "properties" (vec))) 2)
+                  (equal (j/jget-str (at (j/jget-vec (cdr dec) "properties" (vec)) 1) "minimal" "") "7")))
+      (check "every default suite passes 20 trials" (p/prop-suite-ok-p quick)))))
+
+;; Prints the self-test results and returns the exit status.
+(def- run-self-test () (!io !try)
+  (let* ((cs (self-test-checks))
+         (bad (length (filter-failed cs nil))))
+    (print-checks cs)
+    (if (= bad 0)
+      (progn (print (cat "SELF-TEST PASSED (" (str (length cs)) " checks)")) 0)
+      (progn (print (cat "SELF-TEST FAILED (" (str bad) " of " (str (length cs)) " checks)")) 1))))
+
+;; The failed check records.
+(def- filter-failed (cs acc)
+  (cond
+    ((null cs) (reverse acc))
+    ((cdr (car cs)) (filter-failed (cdr cs) acc))
+    (t (filter-failed (cdr cs) (cons (car cs) acc)))))
+
+;; Prints one [PASS]/[FAIL] line per self-test check.
+(def- print-checks (cs) !io
+  (if (null cs)
+    nil
+    (progn
+      (print (cat (if (cdr (car cs)) "[PASS] " "[FAIL] ") (car (car cs))))
+      (print-checks (cdr cs)))))
+
+;; Prints the property names of a suite.
+(def- print-names (cases) !io
+  (if (null cases)
+    nil
+    (progn
+      (print (cat "  " (p/propcase-name (car cases))))
+      (print-names (cdr cases)))))
+
+;; Prints every suite with its property names.
+(def- print-list (sps) !io
+  (if (null sps)
+    nil
+    (progn
+      (print (cat (car (car sps)) (if (equal (car (car sps)) "demo") " (opt-in, deliberately failing)" "")))
+      (print-names (funcall (cdr (car sps))))
+      (print-list (cdr sps)))))
+
+;; Option specs for cli.
+(def- specs ()
+  (list (list "seed" 'int nil 42 "Random seed (any fixnum); the same seed replays the same trials")
+        (list "trials" 'pos-int nil 100 "Passing trials required per property")
+        (list "suite" 'multi-str nil nil "Suite to run, repeatable (default: all but demo; see --list)")
+        (list "prop" 'str nil nil "Run only the property with this exact name")
+        (list "trial" 'int nil nil "Replay one trial index from a failure report")
+        (list "max-size" 'int nil 100 "Largest generator size")
+        (list "shrink-budget" 'int nil 2000 "Maximum property evaluations while shrinking (0 disables shrinking)")
+        (list "json" 'flag nil nil "Print one JSON object instead of text")
+        (list "list" 'flag nil nil "List the suites and their properties")
+        (list "self-test" 'flag nil nil "Check the shrinker, replay, JSON output and every suite briefly")))
+
+;; Usage text.
+(def- usage ()
+  (cli/format-usage "alien-prop.aln" "Property-based tests with automatic shrinking for Alien's lib stdlib." (specs)))
+
+;; Unknown names among the requested suites.
+(def- unknown-suites (names acc)
+  (cond
+    ((null names) (reverse acc))
+    ((assoc (car names) (suites)) (unknown-suites (cdr names) acc))
+    (t (unknown-suites (cdr names) (cons (car names) acc)))))
+
+;; The requested suites in order, with "all" expanded in place to the default suites and repeats dropped; unknown
+;; names are kept so that validation reports them.
+(def- expand-suites (req acc)
+  (cond
+    ((null req) (reverse acc))
+    ((equal (car req) "all") (expand-suites (cdr req) (add-new (default-suite-names) acc)))
+    (t (expand-suites (cdr req) (add-new (list (car req)) acc)))))
+
+;; Pushes each name of names onto the reversed list acc unless it is already there.
+(def- add-new (names acc)
+  (cond
+    ((null names) acc)
+    ((member (car names) acc) (add-new (cdr names) acc))
+    (t (add-new (cdr names) (cons (car names) acc)))))
+
+;; True when n is an exact integer in the 61-bit fixnum range every prop configuration field requires.
+(def- fixnum-p (n)
+  (and (numberp n) (>= n -1152921504606846976) (<= n 1152921504606846975)))
+
+;; Runs the selected properties and prints text or JSON, returning the exit status.
+(def- run-main (opts) (!io !try)
+  (let* ((req (get opts "suite"))
+         (names (if (null req) (default-suite-names) (expand-suites req nil)))
+         (bad (unknown-suites names nil))
+         (prop-name (get opts "prop"))
+         (pool (if (and (null req) (not (null prop-name))) (append (default-suite-names) (list "demo")) names))
+         (trial (get opts "trial"))
+         (max-size (get opts "max-size")))
+    (cond
+      ((pairp bad) (progn (print-err (cat "ERROR: unknown suite: " (string-join bad ", ") " (see --list)")) 2))
+      ((not (fixnum-p (get opts "seed")))
+       (progn (print-err "ERROR: --seed must be a fixnum (-2^60 .. 2^60-1)") 2))
+      ((not (and (fixnum-p max-size) (>= max-size 0)))
+       (progn (print-err "ERROR: --max-size must be a fixnum >= 0") 2))
+      ((not (and (fixnum-p (get opts "trials")) (fixnum-p (get opts "shrink-budget"))))
+       (progn (print-err "ERROR: --trials and --shrink-budget must be fixnums") 2))
+      ((< (get opts "shrink-budget") 0) (progn (print-err "ERROR: --shrink-budget must be >= 0") 2))
+      ((and (not (null trial)) (not (and (fixnum-p trial) (>= trial 0))))
+       (progn (print-err "ERROR: --trial must be a fixnum >= 0") 2))
+      (t
+       (let ((cases (select-prop (cases-of pool nil) prop-name nil)))
+         (if (null cases)
+           (progn (print-err (cat "ERROR: no property named " prop-name " (see --list)")) 2)
+           (let* ((cfg (p/make-propconfig (get opts "seed") (get opts "trials") max-size (get opts "shrink-budget") 1000
+                                          (if (null trial) -1 trial)))
+                  (reps (run-cases cases cfg nil)))
+             (if (get opts "json") (print (json-text reps cfg pool)) (print-text reps cfg))
+             (if (p/prop-suite-ok-p reps) 0 1))))))))
+
+;; Entry point: parses options, then lists suites, runs the self-test, or runs the selected properties.
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((parsed (cli/parse-args (cdr (sys-argv)) (specs))))
+    (if (not (cli/ok-p parsed))
+      (progn
+        (print-err (cat "ERROR: " (cdr parsed)))
+        (print-err (usage))
+        2)
+      (let ((opts (cdr parsed)))
+        (cond
+          ((get opts "help") (progn (print (usage)) 0))
+          ((not (null (get opts "_pos")))
+           (progn (print-err (cat "ERROR: unexpected arguments: " (string-join (get opts "_pos") " "))) 2))
+          ((get opts "list") (progn (print-list (suites)) 0))
+          ((get opts "self-test") (run-self-test))
+          (t (run-main opts)))))))

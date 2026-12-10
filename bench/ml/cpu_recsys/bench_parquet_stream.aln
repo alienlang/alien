@@ -1,0 +1,118 @@
+#!/usr/bin/env alien-run
+;;; Interleaved wall-clock benchmark of native streaming and PyArrow/NumPy/PyTorch.
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.featprep :as fp)
+(import ml.parquet :as pq)
+(import ml.parquet_rt :as pr)
+(import ml.tensor :as ten)
+
+;; Keeps runtime failures out of timing results.
+(def- must ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+
+;; Reads an optional override with a bounded positive default.
+(def- env-positive ((name str) (default i64) (max i64)) -> i64 !exec
+  (let ((v (s/parse-int-strict (sh/getenv-or name ""))))
+    (if (and (numberp v) (> v 0) (<= v max)) v default)))
+
+;; Generates 13 dense, 16 scalar ID, 6 jagged ID, and 4 string projections in order.
+(def- project ((i i64) (cfg f64-vec) (acc (list pq/ColumnProjection))) -> (list pq/ColumnProjection)
+  (if (fx= i 39) (reverse acc)
+    (let ((p (cond
+               ((fx< i 13) (pq/project-prep (fp/make-densefeature (cat "d" (str i)) cfg)))
+               ((fx< i 29)
+                (let ((name (cat "c" (str (fx- i 13))))) (pq/project-mod name name 1048573)))
+               ((fx< i 35)
+                (let ((name (cat "j" (str (fx- i 29))))) (pq/project-mod name name 1048573)))
+               (t (let ((name (cat "s" (str (fx- i 35)))))
+                    (pq/project-hash name name (if (fx= (fxmod (fx- i 35) 2) 0) 'murmur32 'xxh64)
+                                     (cons 17 0) 1048573))))))
+      (project (fx+ i 1) cfg (cons p acc)))))
+
+;; Consumes projected batches like a trainer, releasing all handles with one epoch pop per batch.
+(def- scan! ((sess rt/RtSession) (file pr/ColumnarFile) (plan pq/ColumnarPlan) (batch i64) (row i64)) -> i64 (!io !net !try)
+  (if (fx>= row (pr/columnarfile-rows file)) row
+    (let ((n (must (rt/with-ml-epoch sess
+                     (lambda () -> i64
+                       (let* ((b (must (pr/columnar-read-batch! file plan row batch)))
+                              (d (pr/columnarbatch-dense b))
+                              (n (pr/columnarbatch-rows b)))
+                         (if (and (not (null d)) (fx> n 0) (equal (ten/tensor-shape d) (list n 13))
+                                  (fx= (len (map-keys (pr/columnarbatch-jagged b))) 26))
+                           n (error "invalid benchmark batch"))))
+                     nil))))
+      (scan! sess file plan batch (fx+ row n)))))
+
+;; Measures opening, schema projection, decoding, fused transforms and batch reclamation.
+(def- native! ((sess rt/RtSession) (root str) (format sym) (rows i64) (batch i64)) -> i64 (!io !net !try)
+  (let* ((start (sys-time-ns))
+         (file (must (pr/columnar-open! sess format (sh/path-join root (cat "rec." (str format))))))
+         (r (xa-try (lambda () -> i64
+                      (let* ((cfg (f64-vec-from-list '(0.25 0.0 100.0 1.0 1.0 0.5 0.75 0.001)))
+                             (p (must (pq/columnar-plan (pr/columnarfile-columns file) (project 0 cfg nil)))))
+                        (scan! sess file p batch 0)))))
+         (_close (must (pr/columnar-close! file)))
+         (elapsed (fx- (sys-time-ns) start)))
+    (if (and (eq (at r 0) 'ok) (fx= (at r 1) rows)) elapsed
+      (error (cat "native scan failed: " (str (at r 1)))))))
+
+;; Runs the optional oracle under a timeout, excluding startup from its measured time.
+(def- reference! ((python str) (root str) (format sym) (rows i64) (batch i64)) -> i64 (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 180 nil (list python "bench/ml/cpu_recsys/bench_parquet_ref.py" (str format) root (str batch)) ""))
+         (xs (s/split-ws (at r 1))))
+    (if (and (fx= (at r 0) 0) (fx= (len xs) 2) (equal (car xs) (str rows)))
+      (let ((ns (s/parse-int-strict (at xs 1)))) (if (and (numberp ns) (> ns 0)) ns (error "invalid reference timing")))
+      (error (cat "reference scan failed: " (at r 2))))))
+
+;; Alternates which engine runs first and reports both samples, not just the best time.
+(def- compare! ((sess rt/RtSession) (python str) (root str) (fmt sym) (rows i64) (batch i64) (iteration i64)) -> bool
+  (!io !fs-ro !net !exec !try)
+  (let* ((alien-first (fx= (fxmod iteration 2) 0))
+         (a (if alien-first (native! sess root fmt rows batch) (reference! python root fmt rows batch)))
+         (b (if alien-first (reference! python root fmt rows batch) (native! sess root fmt rows batch)))
+         (ns (if alien-first a b))
+         (ref (if alien-first b a)))
+    (print (cat (str fmt) " round=" (str (fx+ iteration 1)) " rows=" (str rows)
+                " native_ms=" (str (f64/ (f64 ns) 1000000.0))
+                " reference_ms=" (str (f64/ (f64 ref) 1000000.0))
+                " speedup=" (str (f64/ (f64 ref) (f64 ns)))))
+    t))
+
+;; Interleaves formats as well as engines, keeping the fixture identical across trials.
+(def- trials! ((sess rt/RtSession) (python str) (root str) (rows i64) (batch i64) (i i64) (total i64)) -> bool
+  (!io !fs-ro !net !exec !try)
+  (if (fx= i total) t
+    (progn (compare! sess python root 'parquet rows batch i)
+           (compare! sess python root 'arrow rows batch i)
+           (trials! sess python root rows batch (fx+ i 1) total))))
+
+;; Builds one shared fixture and runs the optional comparison against a prebuilt CPU daemon.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((python (sh/getenv-or "ALIEN_PARQUET_PYTHON" "/usr/bin/python3"))
+         (daemon (sh/getenv-or "ALIEN_PARQUET_DAEMON" "build/alien-ml-rt"))
+         (rows (env-positive "ALIEN_PARQUET_ROWS" 500000 1000000))
+         (batch (env-positive "ALIEN_PARQUET_BATCH" 8192 65536))
+         (repeats (env-positive "ALIEN_PARQUET_REPEATS" 3 10)))
+    (cond
+      ((not (sh/exec-p python)) (progn (print "[SKIP] Parquet stream benchmark: Python interpreter not found") 0))
+      ((null (sh/which "timeout")) (progn (print "[SKIP] Parquet stream benchmark: timeout not found") 0))
+      ((not (fx= (at (sh/exec-timeout 20 nil (list python "-c" "import numpy, pyarrow, torch") "") 0) 0))
+       (progn (print "[SKIP] Parquet stream benchmark: NumPy, PyArrow or PyTorch not found (set ALIEN_PARQUET_PYTHON)") 0))
+      ((not (sh/exec-p daemon)) (error "build the CPU daemon before benchmarking"))
+      (t
+       (let* ((root (sh/mktemp-dir "bench-columnar"))
+              (out (xa-try (lambda () -> bool
+                             (let ((g (sh/exec-timeout 180 nil
+                                        (list python "bench/ml/cpu_recsys/bench_parquet_ref.py" "generate" root (str rows)) "")))
+                               (if (not (fx= (at g 0) 0)) (error (at g 2))
+                                 (let* ((sess (must (rt/rt-start daemon "cpu")))
+                                        (r (xa-try (lambda () -> bool (trials! sess python root rows batch 0 repeats))))
+                                        (status (must (rt/rt-stop sess))))
+                                   (cond
+                                     ((not (eq (at r 0) 'ok)) (error (at r 1)))
+                                     ((not (fx= status 0)) (error "benchmark daemon failed"))
+                                     (t t))))))))
+              (_clean (sh/rm-rf root)))
+         (if (eq (at out 0) 'ok) 0 (error (at out 1))))))))

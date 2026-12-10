@@ -1,0 +1,104 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus-1 R5: companion of opus1_r5_gc64k_arena_mv for the in-place (FBIP) and HAMT paths, which the AIR and
+;; AArch64 modes of this corpus likewise never saw under a 64 KiB nursery (alien-test phase 23 runs them only at
+;; the default heap). The case re-executes itself with --gc-size 65536, so every mode that runs it also exercises
+;; the same work with a collection between nearly every update.
+;; Covered: in-place !vec / !map / !i64-vec update chains with an aliased snapshot that must keep the pre-update
+;; value, the same chains inside with-arena (FBIP floor clamped to the arena base) and inside a xa-try thunk
+;; (the floor clamp is saved and restored by xa-try), plus HAMT maps with fixnum, symbol and string keys, deletes
+;; and merges, and an error path whose message is built while the heap is nearly full.
+
+;; Allocates short-lived pairs and strings so a collection lands between the updates.
+(def churn (k acc) (if (<= k 0) acc (churn (- k 1) (cons (cons k (str k)) nil))))
+
+;; A fresh 16-element uniquely owned vector (`vec` is the fresh-producer form the uniqueness pass recognizes).
+(def mkvec16 () -> !vec (vec 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+
+;; In-place fill of a uniquely owned vector with freshly allocated pairs.
+(def vfill ((v !vec) (i i64) (n i64)) -> !vec
+  (if (>= i n) v (vfill (put v i (cons i (str i))) (+ i 1) n)))
+
+;; In-place HAMT build over a uniquely owned map with fixnum, string and symbol keys.
+(def mfill ((m !map) (i i64) (n i64)) -> !map
+  (if (>= i n)
+    m
+    (mfill (put (put (put m i (cons i i)) (cat "k" (str i)) i) (sym (cat "s" (str i))) i) (+ i 1) n)))
+
+;; In-place fill of a uniquely owned packed i64 vector.
+(def ifill ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (>= i n) v (ifill (put v i (* i 3)) (+ i 1) n)))
+
+;; Sums the car of every element of a vector.
+(def vsum ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc (vsum v (+ i 1) n (+ acc (car (at v i))))))
+
+;; Checks every key of a built map and totals the values; a lost or corrupted entry changes the result.
+(def msum ((m map) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n)
+    acc
+    (msum m (+ i 1) n
+      (+ acc (cdr (get m i)) (get m (cat "k" (str i))) (get m (sym (cat "s" (str i))))
+         (if (has m i) 1 0) (if (has m (cat "no" (str i))) 1000000 0)))))
+
+;; Deletes every third fixnum key of a persistent map.
+(def del3 ((m map) (i i64) (n i64)) -> map
+  (if (>= i n) m (del3 (if (= (fxmod i 3) 0) (del m i) m) (+ i 1) n)))
+
+;; One round: unique-container chains with an aliased snapshot, then persistent HAMT delete and merge.
+(def one (i)
+  (let* ((n (+ 8 (fxmod i 40)))
+         ((v1 !vec) (vfill (mkvec16) 0 16))
+         (va v1)
+         (snap (put va 0 'snap))
+         (_c (churn 30 nil))
+         ((m1 !map) (mfill (map) 0 n))
+         (ma m1)
+         (msnap (put ma 0 'snap))
+         (_d (churn 30 nil))
+         ((iv !i64-vec) (ifill (i64-vec-make (+ 4 (fxmod i 11)) 0) 0 (+ 4 (fxmod i 11))))
+         (m2 (del3 ma 0 n))
+         (m3 (map-merge m2 (mfill (map) n (+ n 7))))
+         (_e (churn 30 nil)))
+    (+ (vsum va 0 16 0) (msum ma 0 n 0) (i64-vec-sum iv) (len m2) (len (map-keys m3))
+       (if (eq (at snap 0) 'snap) 1 0)
+       (if (eq (get msnap 0) 'snap) 1 0)
+       (if (pairp (at va 0)) 1 0)
+       (if (pairp (get ma 0)) 1 0))))
+
+;; The same round inside an arena, where the FBIP floor is clamped to the arena base.
+(def one-arena (i) (with-arena (one i)))
+
+;; The same round inside a xa-try thunk, plus a failing thunk whose message is built on a nearly full heap.
+(def one-try (i) !try
+  (let* ((r (xa-try (lambda () (one i))))
+         (e (xa-try (lambda () (with-arena (error (cat "boom-" (str (one i)))))))))
+    (+ (if (eq (at r 0) 'ok) (at r 1) -1)
+       (if (eq (at e 0) 'err) (len (at e 1)) -1))))
+
+;; Sums a list of fixnums.
+(def sm (xs acc) (if (null xs) acc (sm (cdr xs) (+ acc (car xs)))))
+
+;; Runs k rounds of all three shapes, keeping every result live.
+(def round (i acc) !try
+  (if (<= i 0) acc (round (- i 1) (cons (+ (one i) (one-arena i) (one-try i)) acc))))
+
+;; Checksum of k rounds; it must not depend on the heap size or the backend.
+(def go (k) !try (sm (round k nil) 0))
+
+;; GC64K entry point of the re-execution (one count for every architecture, so the expected line is arch-independent).
+(def stress () !try (go 120))
+
+;; Re-executes this binary as `bin extra --call fn` (through qemu-aarch64 when it is an AArch64 ELF on an
+;; x86-64 host); returns (rc stdout-first-line).
+(def- run-self-args (extra fn) (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd "bin=\"$1\"; extra=\"$2\"; fn=\"$3\"; if [ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ] && [ \"$(uname -m)\" != aarch64 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" $extra --call \"$fn\"; fi; exec \"$bin\" $extra --call \"$fn\"")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin extra fn) ""))
+         (out (nth 1 r))
+         (nl (string-find out "\n" 0)))
+    (list (car r) (if (< nl 0) out (sub out 0 nl)))))
+
+;; Prints (re-exec-rc re-exec-checksum in-process-checksum).
+(def main () (!exec !io !try)
+  (let ((r (run-self-args "--gc-size 65536" "stress")))
+    (list (car r) (cadr r) (go 20))))

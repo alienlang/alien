@@ -1,0 +1,195 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus audit 78fa4136 Note #2 (Tier-1 FFI): #265 gated ffi-read-f64-vec(-into!) and the sys-fd-*-ptr builtins at
+;; runtime and took every raw-memory symbol out of rt_jit_symtab, but a sandbox may still be handed a host closure, and
+;; calling it runs host code whose other FFI builtins had no runtime check: with caps "none" (or "all") a Tier-1
+;; sandbox read and wrote host memory, copied and filled it, mapped pages and unmapped live ones. Every rt_ffi_*
+;; routine that reads, writes, copies, allocates or frees foreign memory now starts with the Tier-1 gate
+;; (sandbox == 2: rt_w1s_chk_cap 512, which no sandbox holds). A JIT trampoline to rt_apply_list runs each host closure,
+;; and the first-class builtin closures, inside the sandbox and through plain xa-jit-call: every sandboxed call is a
+;; "Capability violation" that leaves the target buffer and the page offered to ffi-free-buf untouched, while outside a
+;; sandbox (a direct call and xa-jit-call) every one still works. Pure ffi-ptr-add and non-FFI closures still run.
+
+;; Build an x86-64 JIT trampoline package that tail-jumps to a runtime entry point by address.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package that branches to a runtime entry point by address (x16).
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Trampoline package for the hooks below: forms `(name arity)` name an exported runtime entry point.
+(def- hc-pkg (forms symalist jitvbase)
+  (let ((hit (assoc (car forms) symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " (car forms))))
+      ((not (null (assoc "__xa_arch_a64" symalist))) (mk-a64-tramp-pkg (cdr hit) (cadr forms) jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) (cadr forms) jitvbase)))))
+
+;; JIT compiler hook of xa-jit-sandbox (Tier-1): the trampoline package for `(name arity)`.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (hc-pkg forms symalist jitvbase))
+
+;; JIT compiler hook of plain xa-jit-call (no sandbox): the same trampoline package.
+(def xa-jit-compile (forms symalist jitvbase)
+  (hc-pkg forms symalist jitvbase))
+
+;; Classify a sandbox result: `cap` for the runtime capability violation, `(ok value)` for a completed call, else the
+;; error text.
+(def- hc-class (r)
+  (cond
+    ((equal (at r 1) "Capability violation") 'cap)
+    ((eq (at r 0) 'ok) (list 'ok (at r 1)))
+    (t (at r 1))))
+
+;; Apply host closure `f` to `args` inside a Tier-1 sandbox granted `caps`, through a trampoline to rt_apply_list.
+(def- hc-sb (f args caps) !jit
+  (hc-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list f args) caps 1048576 100000)))
+
+;; Apply host closure `f` to `args` through the same trampoline in a plain (unsandboxed) xa-jit-call unit.
+(def- hc-jc (f args) !jit
+  (xa-jit-call (list "rt_apply_list" 2) "run" (list f args)))
+
+;; Allocate-and-release probe: a fresh mapping from ffi-alloc-buf, freed again; t when it was a real pointer.
+(def- hc-alloc-free ((n int)) -> bool !ffi
+  (let ((q (ffi-alloc-buf n)))
+    (ffi-free-buf q n)
+    (> q 0)))
+
+;; The probes as (tag closure args expected): `p` is a 4 KiB buffer laid out by hc-fill, `page` a separate mapping
+;; that the free probes may release, and `expected` the value each probe returns outside a sandbox.
+(def- hc-probes ((p int) (page int)) (!dyn !ffi)
+  (list
+    (list 'read-i64 (lambda (x) (ffi-read-i64 x 0)) (list p) 4242)
+    (list 'read-u8 (lambda (x) (ffi-read-u8 x 8)) (list p) 33)
+    (list 'read-f64 (lambda (x) (ffi-read-f64 x 24)) (list p) 2.5)
+    (list 'read-cstr (lambda (x) (ffi-read-cstr (+ x 32) 64)) (list p) "hi")
+    (list 'read-str (lambda (x) (ffi-read-str (+ x 32) 2)) (list p) "hi")
+    (list 'read-bytes (lambda (x) (u8-vec-ref (ffi-read-bytes x 9) 8)) (list p) 33)
+    (list 'read-i64-vec (lambda (x) (i64-vec-ref (ffi-read-i64-vec x 1) 0)) (list p) 4242)
+    (list 'read-f64-vec (lambda (x) (f64-vec-ref (ffi-read-f64-vec (+ x 24) 1) 0)) (list p) 2.5)
+    (list 'write-u8 (lambda (x) (ffi-write-u8 x 9 7)) (list p) nil)
+    (list 'write-i64 (lambda (x) (ffi-write-i64 x 40 99)) (list p) nil)
+    (list 'write-f64 (lambda (x) (ffi-write-f64 x 48 1.5)) (list p) nil)
+    (list 'write-bytes (lambda (x) (ffi-write-bytes (+ x 56) 4 "abcd")) (list p) 4)
+    (list 'memcpy (lambda (x) (ffi-memcpy (+ x 16) x 8)) (list p) 8)
+    (list 'memset (lambda (x) (ffi-memset (+ x 64) 9 8)) (list p) 8)
+    (list 'write-i64-vec (lambda (x) (ffi-write-i64-vec (+ x 72) 1 (i64-vec-from-list (list 5)))) (list p) 1)
+    (list 'write-f64-vec (lambda (x) (ffi-write-f64-vec (+ x 80) 1 (f64-vec-from-list (list 0.5)))) (list p) 1)
+    (list 'alloc-buf hc-alloc-free (list 4096) t)
+    (list 'clo-read-i64 ffi-read-i64 (list p 0) 4242)
+    (list 'clo-write-u8 ffi-write-u8 (list p 10 7) nil)
+    (list 'clo-memcpy ffi-memcpy (list (+ p 88) p 8) 8)
+    (list 'clo-alloc-buf ffi-alloc-buf (list 4096) 'ptr)
+    (list 'free-buf (lambda (q) (ffi-free-buf q 4096)) (list page) nil)))
+
+;; Lay out a fresh 4 KiB probe buffer: i64 4242 at 0, byte 33 at 8, f64 2.5 at 24 and "hi\0" at 32 (rest zero).
+(def- hc-fill () !ffi
+  (let ((p (ffi-alloc-buf 4096)))
+    (ffi-write-i64 p 0 4242)
+    (ffi-write-u8 p 8 33)
+    (ffi-write-f64 p 24 2.5)
+    (ffi-write-bytes (+ p 32) 2 "hi")
+    p))
+
+;; A fresh page holding i64 77 at 0, offered to the free probe.
+(def- hc-page () !ffi
+  (let ((q (ffi-alloc-buf 4096)))
+    (ffi-write-i64 q 0 77)
+    q))
+
+;; Whether an outside result matches the expectation (`ptr`: a fresh mapping, released here).
+(def- hc-match (got want) !ffi
+  (if (eq want 'ptr)
+    (and (> got 0) (null (ffi-free-buf got 4096)))
+    (equal got want)))
+
+;; Run every probe inside the sandbox with `caps`, collecting (tag class).
+(def- hc-run-sb (probes caps acc) (!jit !dyn)
+  (if (null probes)
+    (reverse acc)
+    (let ((pr (car probes)))
+      (hc-run-sb (cdr probes) caps (cons (list (nth 0 pr) (hc-sb (nth 1 pr) (nth 2 pr) caps)) acc)))))
+
+;; Run every probe outside a sandbox, `jit` selecting xa-jit-call over a direct apply; collects (tag matched-p).
+(def- hc-run-out (probes jit acc) (!jit !dyn !ffi)
+  (if (null probes)
+    (reverse acc)
+    (let* ((pr (car probes))
+           (got (if jit (hc-jc (nth 1 pr) (nth 2 pr)) (apply (nth 1 pr) (nth 2 pr)))))
+      (hc-run-out (cdr probes) jit (cons (list (nth 0 pr) (hc-match got (nth 3 pr))) acc)))))
+
+;; Every probe whose class is not `cap` (empty when every sandboxed call was refused).
+(def- hc-not-cap (rs acc)
+  (cond
+    ((null rs) (reverse acc))
+    ((eq (cadr (car rs)) 'cap) (hc-not-cap (cdr rs) acc))
+    (t (hc-not-cap (cdr rs) (cons (car rs) acc)))))
+
+;; Every probe whose outside result did not match (empty when all matched).
+(def- hc-not-ok (rs acc)
+  (cond
+    ((null rs) (reverse acc))
+    ((cadr (car rs)) (hc-not-ok (cdr rs) acc))
+    (t (hc-not-ok (cdr rs) (cons (car (car rs)) acc)))))
+
+;; Whether the sandbox target is exactly as hc-fill left it (no probe wrote it) and the free probe's page is mapped.
+(def- hc-intact ((p int) (page int)) -> bool !ffi
+  (and (= (ffi-read-i64 p 0) 4242) (= (ffi-read-u8 p 8) 33) (= (ffi-read-u8 p 9) 0) (= (ffi-read-u8 p 10) 0)
+       (= (ffi-read-i64 p 16) 0) (= (ffi-read-i64 p 40) 0) (= (ffi-read-i64 p 48) 0) (= (ffi-read-i64 p 56) 0)
+       (= (ffi-read-i64 p 64) 0) (= (ffi-read-i64 p 72) 0) (= (ffi-read-i64 p 80) 0) (= (ffi-read-i64 p 88) 0)
+       (equal (ffi-read-cstr (+ p 32) 64) "hi") (= (ffi-read-i64 page 0) 77)))
+
+;; Entry point: the sandboxed probes (caps "none", then "all") are all refused and touch nothing, pure and non-FFI
+;; closures still run in the sandbox, and every probe still works outside a sandbox, directly and via xa-jit-call.
+(def main () (!io !jit !ffi !dyn)
+  (let* ((sp (hc-fill))
+         (spage (hc-page))
+         (sprobes (hc-probes sp spage))
+         (sb-none (hc-run-sb sprobes "none" nil))
+         (sb-all (hc-run-sb sprobes "all" nil))
+         (intact (hc-intact sp spage))
+         (pure (list (hc-sb (lambda (x) (+ x 1)) (list 41) "none") (hc-sb ffi-ptr-add (list 4096 8) "none")))
+         (dp (hc-fill))
+         (direct (hc-run-out (hc-probes dp (hc-page)) nil nil))
+         (jp (hc-fill))
+         (jitcall (hc-run-out (hc-probes jp (hc-page)) t nil)))
+    (list (len sb-none) (hc-not-cap sb-none nil) (hc-not-cap sb-all nil) intact pure
+          (hc-not-ok direct nil) (hc-not-ok jitcall nil))))

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; N-03: a module struct named like a builtin type (i64) is rejected instead of hijacking importers' i64 guards
+(module a (export i64 make-i64 i64-s) (struct i64 (s str)))
+(import a)
+(def g ((n i64)) -> i64 n)
+(def main () (g (make-i64 "x")))

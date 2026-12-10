@@ -1,0 +1,685 @@
+;;; CR7-W1: CUDA forward + autograd backward pointwise fusion (lib/ml/cuda_fuse_bwd.aln).
+;;; From the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr7_bwd_fusion_test.aln --bin /tmp/cr7-w1
+;;;   /tmp/cr7-w1 --call main
+;;; Gates: (1) structure: on every graph the CR7 CUDA plan has fewer launches than the CR6 baseline
+;;; (fuse-graph-cuda-x with the extensions off), and comparison, view, broadcast, zero-padded concat and
+;;; single-use sum rt-ops are gone where the graph allows it. (2) ptxas: every fused kernel of every CR7
+;;; plan reports 0 bytes stack, 0 spill stores, 0 spill loads and no warnings on sm_80, sm_86, sm_90 and
+;;; sm_100, checked and unchecked ([SKIP] without ptxas). (3) SIMT: pointwise-only plans run kernel by
+;;; kernel in the simulator and match pure evaluation (bitwise for exact arithmetic; |d| <= 1e-6 (|ref| + 1)
+;;; where the kernel uses the approximate exp2) on adversarial data (NaN, +-Inf, signed zeros, subnormals).
+;;; (4) With ALIEN_ML_CR7_CUDA=1, inside an exclusive GPU allocation: every graph, including empty and
+;;; non-contiguous inputs, compiles through ml-compile-fast-x both ways; the CR7 outputs equal the CR6
+;;; baseline bitwise and pure evaluation within tolerance, and the daemon plan has fewer ops.
+;;; ALIEN_ML_RT_BIN selects a daemon (for example a sanitizer build); otherwise the cached build is used.
+
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.exec_rt :as xrt)
+(import ml.autograd :as ag)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as ptx)
+(import ml.simt_sim :as sim)
+(import ml.plan_opt_rt :as popt)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+
+;; One graph: feeds in input order, the graph function, whether its CR7 plan is pointwise-only (SIMT
+;; gate), the rt-ops that must vanish, and whether pure evaluation is exact (no approximate exp2).
+(struct Case (label str) (feeds (list ten/Tensor)) (f any) (sim bool) (gone (list sym)) (exact bool))
+
+;; Fails the gate with its assertion label.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR7-W1: " label))))
+
+;; Unwraps a tagged result, keeping the diagnostic.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR7-W1 " label ": " (format-sexp r)))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic adversarial data
+;; ---------------------------------------------------------------------------
+
+;; LCG step for reproducible data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Element i of an adversarial stream: mostly uniform in (-3, 3) plus NaN, +-Inf, signed zeros,
+;; subnormals, huge magnitudes and SiLU tail inputs at fixed positions.
+(def- special ((i i64) (x i64)) -> f64
+  (let ((u (f64- (f64* 6.0 (f64/ (f64 x) 2147483647.0)) 3.0)) (m (fxmod i 23)))
+    (cond
+      ((fx= m 3) (num/f64-nan))
+      ((fx= m 5) (num/f64-inf))
+      ((fx= m 7) (num/f64-ninf))
+      ((fx= m 9) 0.0)
+      ((fx= m 11) (num/f64-neg-zero))
+      ((fx= m 13) (f64* 1e-40 u))
+      ((fx= m 15) (f64* 1e30 u))
+      ((fx= m 17) -95.0)
+      ((fx= m 19) 90.0)
+      (t u))))
+
+;; Fills n values from the adversarial stream (or plain uniform values when plain is set).
+(def- vals ((n i64) (seed i64) (plain bool)) -> (list f64)
+  (vals-loop 0 n (lcg (fx+ seed 101)) plain nil))
+
+;; Tail loop of vals.
+(def- vals-loop ((i i64) (n i64) (x i64) (plain bool) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (vals-loop (fx+ i 1) n (lcg x) plain
+               (cons (if plain (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0) (special i x)) acc))))
+
+;; An f32 tensor of the given shape from the stream.
+(def- tf ((shape (list i64)) (seed i64) (plain bool)) -> ten/Tensor
+  (ten/tensor-from-f32-list shape (vals (num-of shape 1) seed plain)))
+
+;; Element count of a shape.
+(def- num-of ((shape (list i64)) (acc i64)) -> i64
+  (if (null shape) acc (num-of (cdr shape) (fx* acc (car shape)))))
+
+;; ---------------------------------------------------------------------------
+;; Graph cases
+;; ---------------------------------------------------------------------------
+
+;; Sums a tensor to a scalar.
+(def- total ((x ten/Tensor)) -> ten/Tensor
+  (ops/t-sum x nil nil))
+
+;; Loss and gradient of a single-parameter scalar loss.
+(def- loss-grad ((loss (fn (ten/Tensor) ten/Tensor)) (x ten/Tensor)) -> (list ten/Tensor)
+  (let ((vg (ag/value-and-grad (lambda (p) (funcall loss (get p "x"))) (put (map) "x" x))))
+    (list (car vg) (get (cdr vg) "x"))))
+
+;; SiLU backward: sigmoid, the zero-safe mask (eq + where), the product and the loss sum, one kernel.
+(def- silu-case ((r i64) (c i64)) -> Case
+  (make-case (cat "silu-bwd [" (str r) "," (str c) "]") (list (tf (list r c) 3 nil) (tf (list r c) 5 t))
+             (lambda (xs) (loss-grad (lambda (x) (total (ops/t-mul (ops/t-silu x) (cadr xs)))) (car xs)))
+             t '(eq expand) nil))
+
+;; ReLU and abs backward: le / ne / lt / gt masks and nested where chains.
+(def- relu-abs-case () -> Case
+  (make-case "relu+abs-bwd [9,37]" (list (tf '(9 37) 7 nil) (tf '(9 37) 9 t))
+             (lambda (xs)
+               (loss-grad (lambda (x) (ops/t-add (total (ops/t-mul (ops/t-relu x) (cadr xs)))
+                                                 (total (ops/t-mul (ops/t-abs x) (cadr xs)))))
+                          (car xs)))
+             t '(le lt gt ne eq) t))
+
+;; Three slices of one activation: the cotangents are zero-padded concats summed by an add chain.
+(def- split-case ((r i64)) -> Case
+  (make-case (cat "split/concat-bwd [" (str r) ",40]") (list (tf (list r 40) 11 nil))
+             (lambda (xs)
+               (loss-grad (lambda (x)
+                            (let ((u (ten/t-slice x 1 0 8)) (v (ten/t-slice x 1 8 24)) (w (ten/t-slice x 1 24 40)))
+                              (ops/t-add (total (ops/t-mul u u)) (total (ops/t-mul v (ops/t-mul w w))))))
+                          (car xs)))
+             t '(slice concat fill-tensor) t))
+
+;; Twenty slices of one input: their zero-padded cotangent concats exceed the 16-part read-in-place cap,
+;; so the add chain keeps reading materialized concats while every other rewrite still applies.
+(def- wide-split-case () -> Case
+  (make-case "wide-split-bwd [4,60]" (list (tf '(4 60) 25 nil))
+             (lambda (xs)
+               (loss-grad (lambda (x) (total (ops/t-mul (wide-parts x 0 nil) (ten/tensor-scalar-f32 1.5)))) (car xs)))
+             nil '(eq) t))
+
+;; Concats squared 3-column slices of x (20 parts of a 60-wide row).
+(def- wide-parts ((x ten/Tensor) (i i64) (acc (list ten/Tensor))) -> ten/Tensor
+  (if (fx>= i 20) (ops/t-concat (reverse acc) 1)
+    (let ((p (ten/t-slice x 1 (fx* 3 i) (fx* 3 (fx+ i 1))))) (wide-parts x (fx+ i 1) (cons (ops/t-mul p p) acc)))))
+
+;; Column broadcast, transposed view and bool<->f32 casts read in place by one kernel.
+(def- view-case () -> Case
+  (make-case "bcast/transpose/cast [12,20]" (list (tf '(12 20) 13 nil) (tf '(12 1) 15 t) (tf '(20 12) 17 t))
+             (lambda (xs)
+               (let* ((x (car xs)) (y (ops/t-add (ops/t-mul x (cadr xs)) (ten/t-transpose (at xs 2) 0 1)))
+                      (pos (ops/t-gt x (ten/tensor-scalar-f32 0.0)))
+                      (m (ops/t-cast pos 'f32)))
+                 ;; The comparison also escapes as a bool graph output (a bool kernel output).
+                 (list (ops/t-mul y m) pos)))
+             t '(expand transpose gt cast) t))
+
+;; Bias gradients feeding SGD: the axis sums run inside the update kernel in reduce-axis order.
+(def- sgd-case ((rows i64)) -> Case
+  (make-case (cat "bias-grad+sgd [" (str rows) ",16]") (list (tf '(16) 19 t) (tf (list rows 16) 21 t))
+             (lambda (xs)
+               (let ((g (ops/t-sum (cadr xs) 0 nil)) (g1 (ops/t-sum (cadr xs) 1 t)))
+                 (list (ops/t-sub (car xs) (ops/t-mul (ten/tensor-scalar-f32 0.1) g))
+                       (ops/t-mul g1 (ten/tensor-scalar-f32 0.5)))))
+             ;; With zero rows the [0,1] row sums are empty no-ops that no cluster can claim.
+             t (if (fx= rows 0) nil '(sum)) t))
+
+;; SiLU whose slices feed routed column sums: the SiLU kernel stores both slices (no copy launches).
+;; A lone SiLU keeps the rt-op kernel's numerics (bitwise CR6 parity), whose -Inf input yields NaN
+;; where pure evaluation gives 0, so this case uses finite data.
+(def- store-case () -> Case
+  (make-case "silu+slice-stores [64,96]" (list (tf '(64 96) 23 t))
+             (lambda (xs)
+               (let ((h (ops/t-silu (car xs))))
+                 (list (ops/t-sum (ten/t-slice h 1 0 32) 0 nil) (ops/t-sum (ten/t-slice h 0 10 40) 0 nil)
+                       (ops/t-mul (ten/t-slice h 1 32 96) (ten/tensor-scalar-f32 2.0)))))
+             t '(silu slice) nil))
+
+;; Two causal jagged HSTU layers (uvqk SiLU, four-way split, gating) on B sequences of 8..16 tokens.
+(def- hstu-case ((b i64) (train bool)) -> Case
+  (let* ((cfg (rec/make-hstucfg 32 2 16 16 2 16 t 1e-5))
+         (rev (hstu-offsets b 0 nil)) (rows (car rev))
+         (p (put (rec/init-hstu-stack cfg (cons 101 7) "hstu" (map)) "rel-bias" (tf '(2 31) 113 t)))
+         (fwd (lambda ((q (map str ten/Tensor)) (xs (list ten/Tensor)))
+                (rec/hstu-jagged-forward cfg q "hstu" (car xs) (cadr xs) (get q "rel-bias") nil)))
+         (feeds (list (tf (list rows 32) 109 t) (ten/tensor-from-i32-list (list (fx+ b 1)) (reverse rev))
+                      (tf (list rows 32) 127 t))))
+    (if train
+      (train-case (cat "hstu-train B=" (str b)) p feeds fwd '(eq))
+      (let ((keys (map-keys p)))
+        (make-case (cat "hstu-fwd B=" (str b)) (append feeds (params-in-order p keys))
+                   (lambda (xs) (list (funcall fwd (params-from keys (drop 3 xs) (map)) xs)))
+                   nil '(silu) nil)))))
+
+;; Reversed jagged offsets with lengths 8..16.
+(def- hstu-offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
+  (let ((out (cons pos acc)))
+    (if (fx= n 0) out (hstu-offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
+
+;; Uses a single ordered layout for parameter inputs and SGD outputs.
+(def- params-in-order ((p (map str ten/Tensor)) (keys (list str))) -> (list ten/Tensor)
+  (if (null keys) nil (cons (get p (car keys)) (params-in-order p (cdr keys)))))
+
+;; Rebinds named parameters from positional graph inputs.
+(def- params-from ((keys (list str)) (xs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null keys) acc (params-from (cdr keys) (cdr xs) (put acc (car keys) (car xs)))))
+
+;; Every SGD-updated parameter, so no backward work is pruned.
+(def- sgd ((keys (list str)) (p (map str ten/Tensor)) (g (map str ten/Tensor))) -> (list ten/Tensor)
+  (if (null keys) nil
+    (cons (ops/t-sub (get p (car keys)) (ops/t-mul (ten/tensor-scalar-f32 0.05) (get g (car keys))))
+          (sgd (cdr keys) p g))))
+
+;; Training step over a forward that maps (params, inputs) to a prediction; MSE loss against xs[2].
+(def- train-case ((label str) (p (map str ten/Tensor)) (feeds (list ten/Tensor))
+                  (fwd (fn ((map str ten/Tensor) (list ten/Tensor)) ten/Tensor)) (gone (list sym))) -> Case
+  (let ((keys (map-keys p)))
+    (make-case label (append feeds (params-in-order p keys))
+               (lambda (xs)
+                 (let* ((pp (params-from keys (drop 3 xs) (map)))
+                        (vg (ag/value-and-grad
+                              (lambda (q) (let ((d (ops/t-sub (funcall fwd q xs) (at xs 2))))
+                                            (ops/t-mean (ops/t-mul d d) nil nil)))
+                              pp)))
+                   (cons (car vg) (sgd keys pp (cdr vg)))))
+               nil gone nil)))
+
+;; xs without its first n elements.
+(def- drop ((n i64) (xs (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+
+;; SiLU MLP tower, concat with a dense side input, and a SiLU head (flagship dense arch).
+(def- mlp-train ((b i64)) -> Case
+  (let ((p (rec/init-mlp (cons 3 4) "c" 96 '(128 1) (rec/init-mlp (cons 1 2) "a" 64 '(128 128 64) (map)))))
+    (train-case (cat "silu-mlp-train B=" (str b)) p
+                (list (tf (list b 64) 31 t) (tf (list b 32) 33 t) (tf (list b 1) 35 t))
+                (lambda (q xs)
+                  (let ((h (rec/mlp-fwd q "a" 3 'silu t (car xs))))
+                    (rec/mlp-fwd q "c" 2 'silu nil (ops/t-concat (list h (cadr xs)) 1))))
+                '(eq slice))))
+
+;; HSTU-style uvqk split with a SiLU gate and a three-way concat (zero-padded cotangents).
+(def- split-train ((b i64)) -> Case
+  (let ((p (rec/init-mlp (cons 3 4) "c" 96 '(128 1) (rec/init-mlp (cons 1 2) "a" 64 '(128) (map)))))
+    (train-case (cat "uvqk-split-train B=" (str b)) p
+                (list (tf (list b 64) 41 t) (tf (list b 32) 43 t) (tf (list b 1) 45 t))
+                (lambda (q xs)
+                  (let* ((h (rec/mlp-fwd q "a" 1 'silu t (car xs)))
+                         (u (ten/t-slice h 1 0 32)) (v (ten/t-slice h 1 32 64))
+                         (qq (ten/t-slice h 1 64 96)) (k (ten/t-slice h 1 96 128))
+                         (z (ops/t-add (ops/t-mul u (ops/t-silu v)) (ops/t-mul qq k))))
+                    (rec/mlp-fwd q "c" 2 'silu nil (ops/t-concat (list z (cadr xs) z) 1))))
+                '(eq slice concat))))
+
+;; The pointwise-only graphs (the SIMT gate's table).
+(def- sim-cases () -> (list Case)
+  (list (silu-case 8 33) (relu-abs-case) (split-case 6) (view-case) (sgd-case 24) (sgd-case 0) (store-case)))
+
+;; Every graph, including the GEMM training steps that only the live gate runs.
+(def- all-cases () -> (list Case)
+  (append (sim-cases) (list (wide-split-case) (silu-case 256 512) (split-case 300) (mlp-train 256) (split-train 256) (mlp-train 1)
+                            (hstu-case 64 nil) (hstu-case 32 t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: structure
+;; ---------------------------------------------------------------------------
+
+;; Graph input specs in feed order.
+(def- specs ((xs (list ten/Tensor)) (i i64)) -> (list any)
+  (if (null xs) nil
+    (cons (list (cat "f" (str i)) (ten/tensor-dtype (car xs)) (ten/tensor-shape (car xs))) (specs (cdr xs) (fx+ i 1)))))
+
+;; Captures a case's graph.
+(def- capture ((c Case)) -> gr/MlGraph
+  (ok (cat "capture " (case-label c)) (gr/ml-capture (case-label c) 1 (case-f c) (specs (case-feeds c) 0) nil)))
+
+;; Fuses a captured graph for CUDA with cuBLAS epilogues, with or without the CR7 extensions.
+(def- plan ((g gr/MlGraph) (bwd bool)) -> fu/FusedPlan
+  (ok "fuse-graph-cuda-x" (fu/fuse-graph-cuda-x g t bwd)))
+
+;; Ops of the plan's remaining rt-op steps (a fill of more than one element reads as fill-tensor).
+(def- rt-ops ((steps (list fu/FusedStep)) (acc (list sym))) -> (list sym)
+  (if (null steps) acc
+    (rt-ops (cdr steps) (if (eq (fu/fusedstep-kind (car steps)) 'rt-op)
+                          (cons (rt-op-name (fu/fusedstep-rt-node (car steps))) acc) acc))))
+
+;; An rt-op step's op, distinguishing tensor fills from scalar fills.
+(def- rt-op-name ((n gr/MlNode)) -> sym
+  (if (and (eq (gr/mlnode-op n) 'fill) (fx> (num-of (gr/mlnode-shape n) 1) 1)) 'fill-tensor (gr/mlnode-op n)))
+
+;; Requires none of the listed ops to remain.
+(def- none-left ((gone (list sym)) (ops (list sym))) -> (? sym)
+  (cond ((null gone) nil) ((member (car gone) ops) (car gone)) (t (none-left (cdr gone) ops))))
+
+;; Checks one case's launch reduction and vanished rt-ops; returns (old . new) launches.
+(def- structure-case! ((c Case)) -> (pair i64 i64) !io
+  (let* ((g (capture c)) (a (plan g nil)) (b (plan g t))
+         (la (fu/fusedplan-fused-launches a)) (lb (fu/fusedplan-fused-launches b))
+         (left (none-left (case-gone c) (rt-ops (fu/fusedplan-steps b) nil))))
+    (check (cat (case-label c) ": CR7 launches " (str lb) " not below CR6 " (str la)) (fx< lb la))
+    (check (cat (case-label c) ": a CR7 kernel exceeds 64 launch arguments") (args-ok-p (fu/fusedplan-steps b)))
+    (check (cat (case-label c) ": rt-op " (str left) " survived in " (format-sexp (rt-ops (fu/fusedplan-steps b) nil)))
+           (null left))
+    (print (cat "[PASS] structure " (case-label c) ": launches " (str la) " -> " (str lb)))
+    (cons la lb)))
+
+;; True when every fused kernel takes at most 64 launch arguments (the daemon's KERNEL_LAUNCH limit).
+(def- args-ok-p ((steps (list fu/FusedStep))) -> bool
+  (or (null steps)
+      (and (or (not (eq (fu/fusedstep-kind (car steps)) 'fused-kernel))
+               (fx<= (length (ir/girkernel-params (fu/fusedstep-gir (car steps)))) 64))
+           (args-ok-p (cdr steps)))))
+
+;; Gate 1 driver over every case.
+(def- structure-gate! ((cs (list Case)) (la i64) (lb i64)) -> bool !io
+  (if (null cs)
+    (progn (print (cat "[PASS] structure: total launches " (str la) " -> " (str lb))) t)
+    (let ((r (structure-case! (car cs)))) (structure-gate! (cdr cs) (fx+ la (car r)) (fx+ lb (cdr r))))))
+
+;; A non-colred sum whose alen or alen*inner exceeds i32 must stay an rt-op rather than emit an
+;; out-of-range i32 literal in the in-place loop; the graph is captured from specs only.
+(def- huge-sum-case! ((shape (list i64))) -> bool !io
+  (let* ((label (cat "huge-sum " (format-sexp shape)))
+         (g (ok (cat "capture " label)
+                (gr/ml-capture label 1 (lambda (xs) (ops/t-relu (ops/t-sum (car xs) 1 nil)))
+                               (list (list "f0" 'f32 shape)) nil)))
+         (a (ok (cat label " CR6") (fu/fuse-graph-cuda-x g t nil)))
+         (b (ok (cat label " CR7") (fu/fuse-graph-cuda-x g t t))))
+    (check (cat label ": sum must stay an rt-op") (member 'sum (rt-ops (fu/fusedplan-steps b) nil)))
+    (check (cat label ": CR7 launches differ from CR6")
+           (fx= (fu/fusedplan-fused-launches a) (fu/fusedplan-fused-launches b)))
+    (print (cat "[PASS] structure " label ": CR7 compiles and keeps the sum materialized"))
+    t))
+
+;; Regression shapes for the i32 literal bound of rsum-loop (alen*inner and alen over i32-max).
+(def- huge-sum-gate! () -> bool !io
+  (and (huge-sum-case! (list 1 2 1100000000)) (huge-sum-case! (list 2 2147483648 1))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: ptxas
+;; ---------------------------------------------------------------------------
+
+;; Counts occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((i (s/index-of (sub hay pos (len hay)) needle)))
+    (if (fx< i 0) n (count-sub hay needle (fx+ pos (fx+ i (len needle))) (fx+ n 1)))))
+
+;; Assembles one kernel for arch and requires a clean 0-stack, 0-spill, warning-free report.
+(def- ptxas-one ((ptxas str) (dir str) (label str) (k ir/GirKernel) (arch str)) -> bool (!io !fs !exec !try)
+  (let* ((target (if (or (equal arch "sm_80") (equal arch "sm_86")) 'sm_80 'sm_90))
+         (path (sh/path-join dir (cat label "-" arch ".ptx")))
+         (_w (check "write PTX" (sh/write-atomic path (ok (cat "emit " label) (ptx/emit-ptx k target)) 420)))
+         (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) path "-o" (sh/path-join dir (cat label ".cubin"))) ""))
+         (log (cat (at r 1) (at r 2))))
+    (check (cat "ptxas " label " " arch ": " log) (fx= 0 (at r 0)))
+    (check (cat "ptxas " label " " arch " not clean: " log)
+           (and (fx= 1 (count-sub log "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0))
+                (fx= 0 (count-sub log "arning" 0 0))))
+    t))
+
+;; Assembles each kernel step checked and unchecked on every architecture; returns the build count.
+(def- ptxas-steps ((ptxas str) (dir str) (tag str) (steps (list fu/FusedStep)) (n i64)) -> i64 (!io !fs !exec !try)
+  (if (null steps) n
+    (let ((st (car steps)))
+      (if (not (eq (fu/fusedstep-kind st) 'fused-kernel))
+        (ptxas-steps ptxas dir tag (cdr steps) n)
+        (let* ((k (fu/fusedstep-gir st)) (label (cat tag "-" (str (fu/fusedstep-step-idx st)))))
+          (ptxas-archs ptxas dir label k '("sm_80" "sm_86" "sm_90" "sm_100"))
+          (ptxas-archs ptxas dir (cat label "-u") (ir/gir-with-checked k nil) '("sm_80" "sm_86" "sm_90" "sm_100"))
+          (ptxas-steps ptxas dir tag (cdr steps) (fx+ n 8)))))))
+
+;; One kernel on each architecture.
+(def- ptxas-archs ((ptxas str) (dir str) (label str) (k ir/GirKernel) (archs (list str))) -> bool (!io !fs !exec !try)
+  (if (null archs) t
+    (let ((_o (ptxas-one ptxas dir label k (car archs)))) (ptxas-archs ptxas dir label k (cdr archs)))))
+
+;; Every case's CR7 plan.
+(def- ptxas-cases ((ptxas str) (dir str) (cs (list Case)) (i i64) (n i64)) -> i64 (!io !fs !exec !try)
+  (if (null cs) n
+    (ptxas-cases ptxas dir (cdr cs) (fx+ i 1)
+                 (ptxas-steps ptxas dir (cat "c" (str i)) (fu/fusedplan-steps (plan (capture (car cs)) t)) n))))
+
+;; Gate 2 driver ([SKIP] without ptxas).
+(def- ptx-gate! ((dir str) (cs (list Case))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((p (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p p) p (sh/which "ptxas"))))
+    (if (null ptxas)
+      (print "[SKIP] CR7 ptxas 0-spill gate: ptxas not found (set ALIEN_ML_PTXAS)")
+      (print (cat "[PASS] ptxas: " (str (ptxas-cases ptxas dir cs 0 0))
+                  " kernel/arch builds (checked and unchecked), 0 bytes stack / spill stores / spill loads, 0 warnings")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: SIMT plan interpreter vs pure evaluation
+;; ---------------------------------------------------------------------------
+
+;; n copies of v.
+(def- rep ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep (fx- n 1) v (cons v acc))))
+
+;; Binds kernel params in order: inputs, outputs (zeroed buffers), then scalars.
+(def- sim-args ((ps (list ir/GirParam)) (ins (list i64)) (outs (list i64)) (scs (list any)) (vals any) (nodes vec)
+                (acc (list any))) -> (list any)
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (kind (ir/girparam-kind p)) (ty (ir/girparam-elem-ty p)))
+      (cond
+        ((eq kind 'slice-ro)
+         (sim-args (cdr ps) (cdr ins) outs scs vals nodes
+                   (cons (sim/sim-arg-slice ty (sim-buf ty (get vals (car ins)))) acc)))
+        ((eq kind 'slice-mut)
+         (let ((n (num-of (gr/mlnode-shape (at nodes (car outs))) 1)))
+           (sim-args (cdr ps) ins (cdr outs) scs vals nodes
+                     (cons (sim/sim-arg-slice ty (sim-buf ty (rep n 0.0 nil))) acc))))
+        (t (sim-args (cdr ps) ins outs (cdr scs) vals nodes (cons (sim/sim-arg-scalar ty (car scs)) acc)))))))
+
+;; A simulator buffer of f32 values, or of 0/1 elements for bool parameters.
+(def- sim-buf ((ty sym) (xs (list f64))) -> any
+  (if (eq ty 'bool)
+    (sim/make-simbuf -1 'bool (bool-pvec xs (pvec-empty)))
+    (sim/buf-f32-from-list xs)))
+
+;; 0/1 persistent vector of a 0.0/1.0 list.
+(def- bool-pvec ((xs (list f64)) (acc any)) -> any
+  (if (null xs) acc (bool-pvec (cdr xs) (pvec-push acc (if (f64= (car xs) 0.0) 0 1)))))
+
+;; Elements of a persistent vector in order.
+(def- pvec-list ((pv any) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (pvec-len pv)) (reverse acc) (pvec-list pv (fx+ i 1) (cons (pvec-ref pv i) acc))))
+
+;; Maps booleans and integers to f64 so bool outputs compare as 0.0 / 1.0.
+(def- num-list ((xs (list any))) -> (list f64)
+  (num-list-loop xs nil))
+
+;; Tail loop of num-list.
+(def- num-list-loop ((xs (list any)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc)
+    (let ((v (car xs)))
+      (num-list-loop (cdr xs) (cons (cond ((eq v t) 1.0) ((null v) 0.0) (t (f64 v))) acc)))))
+
+;; Stores each output parameter's buffer under its node index.
+(def- sim-outs ((ps (list ir/GirParam)) (outs (list i64)) (res any) (vals any)) -> any
+  (cond
+    ((null ps) vals)
+    ((eq (ir/girparam-kind (car ps)) 'slice-mut)
+     (sim-outs (cdr ps) (cdr outs) res
+               (put vals (car outs) (num-list (pvec-list (sim/simbuf-data (get res (ir/girparam-name (car ps)))) 0 nil)))))
+    (t (sim-outs (cdr ps) outs res vals))))
+
+;; Runs one fused-kernel step in the simulator.
+(def- sim-kernel ((st fu/FusedStep) (vals any) (nodes vec)) -> any
+  (let* ((k (fu/fusedstep-gir st)) (ps (ir/girkernel-params k))
+         (args (sim-args ps (fu/fusedstep-in-node-idxs st) (fu/fusedstep-out-node-idxs st)
+                         (fu/fusedstep-scalar-args st) vals nodes nil))
+         (r (ok (cat "sim " (ir/girkernel-name k)) (sim/sim-launch k (fu/fusedstep-grid-dims st) args 200000000))))
+    (check (cat "sim error flag " (ir/girkernel-name k)) (fx= 0 (car r)))
+    (sim-outs ps (fu/fusedstep-out-node-idxs st) (cadr r) vals)))
+
+;; Value of an input, const or fill node.
+(def- leaf-value ((n gr/MlNode) (feeds (list ten/Tensor))) -> (list f64)
+  (let ((k (gr/mlnode-kind n)))
+    (cond
+      ((eq k 'input) (num-list (ten/tensor-to-list (nth (gr/mlnode-attrs n) feeds))))
+      ((eq k 'const) (ten/tensor-to-list (ten/ml-eval-pure (gr/mlnode-const-tensor n))))
+      ((eq (gr/mlnode-op n) 'fill)
+       (rep (num-of (gr/mlnode-shape n) 1) (num/f32-round (f64 (car (gr/mlnode-attrs n)))) nil))
+      (t (error (cat "CR7-W1: SIMT plan has an unsupported rt-op " (str (gr/mlnode-op n))))))))
+
+;; Product of dims [lo, hi).
+(def- span ((shape (list i64)) (lo i64) (hi i64) (i i64) (acc i64)) -> i64
+  (cond ((or (null shape) (fx>= i hi)) acc)
+        ((fx< i lo) (span (cdr shape) lo hi (fx+ i 1) acc))
+        (t (span (cdr shape) lo hi (fx+ i 1) (fx* acc (car shape))))))
+
+;; Ordered f64 sum of alen elements spaced inner apart, rounded once to f32 (the reduce-axis kernel).
+(def- axis-sum ((xs vec) (pos i64) (k i64) (alen i64) (inner i64) (acc f64)) -> f64
+  (if (fx>= k alen) (num/f32-round acc)
+    (axis-sum xs (fx+ pos inner) (fx+ k 1) alen inner (f64+ acc (at xs pos)))))
+
+;; Every output of an (outer, alen, inner) reduction.
+(def- sum-outs ((xs vec) (i i64) (outer i64) (alen i64) (inner i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (fx* outer inner)) (reverse acc)
+    (sum-outs xs (fx+ i 1) outer alen inner
+              (cons (axis-sum xs (fx+ (fx* (fx/ i inner) (fx* alen inner)) (fxmod i inner)) 0 alen inner 0.0) acc))))
+
+;; Evaluates an f32 sum rt-op the way the daemon's reduce-axis kernel does.
+(def- sum-value ((n gr/MlNode) (nodes vec) (vals any)) -> (list f64)
+  (let* ((src (car (gr/mlnode-input-idxs n))) (sh0 (gr/mlnode-shape (at nodes src)))
+         (ax0 (car (gr/mlnode-attrs n))) (r (len sh0))
+         (ax (cond ((null ax0) -1) ((fx< ax0 0) (fx+ ax0 r)) (t ax0)))
+         (xs (apply vec (get vals src))))
+    (if (fx< ax 0) (sum-outs xs 0 1 (num-of sh0 1) 1 nil)
+      (sum-outs xs 0 (span sh0 0 ax 0 1) (nth ax sh0) (span sh0 (fx+ ax 1) r 0 1) nil))))
+
+;; Interprets a pointwise-only plan step by step.
+(def- sim-steps ((steps (list fu/FusedStep)) (nodes vec) (feeds (list ten/Tensor)) (vals any)) -> any
+  (if (null steps) vals
+    (let ((st (car steps)))
+      (sim-steps (cdr steps) nodes feeds
+                 (if (eq (fu/fusedstep-kind st) 'fused-kernel)
+                   (sim-kernel st vals nodes)
+                   (let* ((i (car (fu/fusedstep-out-node-idxs st))) (n (at nodes i)))
+                     (put vals i (cond
+                                   ((fx= 0 (num-of (gr/mlnode-shape n) 1)) nil)
+                                   ((and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-op n) 'sum)) (sum-value n nodes vals))
+                                   (t (leaf-value n feeds))))))))))
+
+;; Graph output values.
+(def- outputs ((idxs (list i64)) (vals any)) -> (list (list f64))
+  (if (null idxs) nil (cons (get vals (car idxs)) (outputs (cdr idxs) vals))))
+
+;; Within tolerance (rel . floor): both NaN, bitwise-equal values (signed zeros included), or
+;; |a - b| <= rel * (|b| + floor). rel 0 demands bitwise equality.
+(def- close-p ((a f64) (b f64) (tol (pair f64 f64))) -> bool
+  (cond
+    ((or (num/f64-nan-p a) (num/f64-nan-p b)) (and (num/f64-nan-p a) (num/f64-nan-p b)))
+    ((f64= a b) (fx= (num/f64-signbit a) (num/f64-signbit b)))
+    ((f64= (car tol) 0.0) nil)
+    ((or (num/f64-inf-p a) (num/f64-inf-p b)) nil)
+    (t (not (f64> (num/f64-abs (f64- a b)) (f64* (car tol) (f64+ (num/f64-abs b) (cdr tol))))))))
+
+;; Tolerance against pure evaluation: bitwise for exact graphs, else (rel . floor).
+(def- tol-of ((c Case) (rel f64) (floor f64)) -> (pair f64 f64)
+  (if (case-exact c) (cons 0.0 0.0) (cons rel floor)))
+
+;; Counts mismatching elements and remembers the first.
+(def- diff ((got (list f64)) (want (list f64)) (exact (pair f64 f64)) (i i64) (bad i64) (first str)) -> (pair i64 str)
+  (if (or (null got) (null want)) (cons bad first)
+    (let ((okp (close-p (car got) (car want) exact)))
+      (diff (cdr got) (cdr want) exact (fx+ i 1) (if okp bad (fx+ bad 1))
+            (if (or okp (not (equal first ""))) first
+              (cat "[" (str i) "] got=" (str (car got)) " want=" (str (car want))))))))
+
+;; Bitwise equality of output lists (any NaN matches any NaN; zeros must agree in sign).
+(def- same-p ((a (list (list f64))) (b (list (list f64)))) -> bool
+  (cond
+    ((or (null a) (null b)) (and (null a) (null b)))
+    ((not (fx= (len (car a)) (len (car b)))) nil)
+    (t (and (fx= 0 (car (diff (car a) (car b) (cons 0.0 0.0) 0 0 ""))) (same-p (cdr a) (cdr b))))))
+
+;; Compares output lists elementwise.
+(def- compare! ((label str) (got (list (list f64))) (want (list (list f64))) (exact (pair f64 f64))) -> bool
+  (if (or (null got) (null want))
+    (check (cat label ": output count") (and (null got) (null want)))
+    (let ((d (diff (car got) (car want) exact 0 0 "")))
+      (check (cat label ": output length") (fx= (len (car got)) (len (car want))))
+      (check (cat label ": " (str (car d)) " mismatches " (cdr d)) (fx= 0 (car d)))
+      (compare! label (cdr got) (cdr want) exact))))
+
+;; Pure evaluation of the case's outputs.
+(def- pure ((c Case)) -> (list (list f64))
+  (map-list (lambda (t) (num-list (ten/tensor-to-list (ten/ml-eval-pure t)))) (funcall (case-f c) (case-feeds c))))
+
+;; Maps f over xs in order.
+(def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Runs one case's CR7 plan in the simulator against pure evaluation.
+(def- sim-case! ((c Case)) -> bool !io
+  (let* ((p (plan (capture c) t)) (g (fu/fusedplan-graph p)) (nodes (apply vec (gr/mlgraph-nodes g)))
+         (vals (sim-steps (fu/fusedplan-steps p) nodes (case-feeds c) (map))))
+    (compare! (cat "SIMT " (case-label c)) (outputs (gr/mlgraph-output-idxs g) vals) (pure c) (tol-of c 1e-6 1.0))
+    (print (cat "[PASS] SIMT " (case-label c) ": CR7 plan matches pure evaluation"
+                (if (case-exact c) " bitwise" " (|d| <= 1e-6 (|ref| + 1))")))
+    t))
+
+;; Gate 3 driver.
+(def- sim-gate! ((cs (list Case))) -> bool !io
+  (if (null cs) t (let ((_c (sim-case! (car cs)))) (sim-gate! (cdr cs)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: live CUDA
+;; ---------------------------------------------------------------------------
+
+;; Uploads tensors in order (pure-evaluated first).
+(def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
+  (if (null xs) nil
+    (cons (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+
+;; Downloads outputs as f64 lists.
+(def- download! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (null xs) nil (cons (num-list (ok "download" (xrt/ml-to-host-list! sess (car xs)))) (download! sess (cdr xs)))))
+
+;; Frees output tensors.
+(def- release! ((sess rt/RtSession) (xs (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null xs) t (let ((_f (ok "FREE" (rt/rt-free sess (ten/tensor-rt-handle (car xs)))))) (release! sess (cdr xs)))))
+
+;; Compiles, runs twice and frees one plan; returns (outputs . plan ops).
+(def- run-plan! ((sess rt/RtSession) (c Case) (ins (list ten/Tensor)) (bwd bool)) -> (pair any i64)
+  (!io !fs !fs-ro !net !try)
+  (let* ((cg (ok (cat "compile " (case-label c)) (frt/ml-compile-fast-x sess (case-label c) 1 (case-f c)
+                                                                      (specs (case-feeds c) 0) nil bwd)))
+         (ops (popt/plan-info-int (ok "PLAN_INFO" (frt/ml-plan-info sess cg)) "ops"))
+         (o1 (ok "run" (frt/ml-exec-compiled! sess cg ins nil))) (g1 (download! sess o1))
+         (o2 (ok "rerun" (frt/ml-exec-compiled! sess cg ins nil))) (g2 (download! sess o2)))
+    (check (cat (case-label c) ": rerun differs") (same-p g1 g2))
+    (check (cat (case-label c) ": no daemon plan attached") (fx> ops 0))
+    (release! sess (append o1 o2))
+    (ok "free plan" (frt/ml-free-compiled! sess cg))
+    (cons g1 ops)))
+
+;; Runs one case live both ways.
+(def- live-case! ((sess rt/RtSession) (c Case)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ins (upload-list! sess (case-feeds c)))
+         (a (run-plan! sess c ins nil)) (b (run-plan! sess c ins t)))
+    (check (cat (case-label c) ": CR7 outputs differ bitwise from the CR6 baseline") (same-p (car a) (car b)))
+    (check (cat (case-label c) ": CR7 plan ops " (str (cdr b)) " not below " (str (cdr a))) (fx< (cdr b) (cdr a)))
+    (if (case-sim c) (compare! (cat "CUDA " (case-label c)) (car b) (pure c) (tol-of c 1e-5 1.0)) t)
+    (release! sess ins)
+    (print (cat "[PASS] CUDA " (case-label c) ": bitwise equal to CR6, plan ops " (str (cdr a)) " -> " (str (cdr b))))
+    t))
+
+;; A transposed (non-contiguous) device input feeding the view case.
+(def- noncontig-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (view-case))
+         (yt (ok "upload" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (tf '(12 20) 17 t)))))
+         (y (ten/t-transpose yt 0 1))
+         (ins (append (upload-list! sess (list (car (case-feeds c)) (cadr (case-feeds c)))) (list y)))
+         (a (run-plan! sess c ins nil)) (b (run-plan! sess c ins t)))
+    (check "non-contiguous input: CR7 differs from CR6" (same-p (car a) (car b)))
+    (release! sess (cons yt (list (car ins) (cadr ins))))
+    (print "[PASS] CUDA non-contiguous transposed input: CR7 equals CR6 bitwise")
+    t))
+
+;; Every live case.
+(def- live-all! ((sess rt/RtSession) (cs (list Case))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cs) t (let ((_c (live-case! sess (car cs)))) (live-all! sess (cdr cs)))))
+
+;; Starts the CUDA daemon with graph capture enabled and runs the live gate.
+(def- live! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((launcher (sh/path-join dir "cuda-daemon"))
+         (_l (check "launcher" (sh/write-atomic launcher
+                                                (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" bin "' \"$@\"\n") 448)))
+         (sess (ok "start cuda" (rt/rt-start launcher "cuda")))
+         (r (xa-try (lambda ()
+                      (check "daemon backend" (equal (rt/rtsession-backend sess) "cuda"))
+                      (live-all! sess (all-cases))
+                      (noncontig-case! sess))))
+         (stop (rt/rt-stop sess)))
+    (ok "daemon stop" stop)
+    (check (str (at r 1)) (eq (at r 0) 'ok))))
+
+;; Runs the CPU daemon on the same graphs: ml-compile-fast-x ignores the flag there.
+(def- cpu! ((bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok "start cpu" (rt/rt-start bin "cpu")))
+         (r (xa-try (lambda () (cpu-all! sess (sim-cases)))))
+         (stop (rt/rt-stop sess)))
+    (ok "cpu daemon stop" stop)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "[PASS] CPU daemon: ml-compile-fast-x graphs run and match pure evaluation")
+    t))
+
+;; CPU daemon runs (both flags take the CPU path) compared with pure evaluation.
+(def- cpu-all! ((sess rt/RtSession) (cs (list Case))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cs) t
+    (let* ((c (car cs)) (ins (upload-list! sess (case-feeds c)))
+           (a (run-cpu! sess c ins)))
+      (compare! (cat "CPU " (case-label c)) a (pure c) (cons 1e-4 1.0))
+      (release! sess ins)
+      (cpu-all! sess (cdr cs)))))
+
+;; One CPU compile and run.
+(def- run-cpu! ((sess rt/RtSession) (c Case) (ins (list ten/Tensor))) -> (list (list f64)) (!io !fs !fs-ro !net !try)
+  (let* ((cg (ok "compile cpu" (frt/ml-compile-fast-x sess (case-label c) 1 (case-f c) (specs (case-feeds c) 0) nil t)))
+         (o (ok "run cpu" (frt/ml-exec-compiled! sess cg ins nil))) (g (download! sess o)))
+    (release! sess o)
+    (ok "free plan" (frt/ml-free-compiled! sess cg))
+    g))
+
+;; Resolves a caller-supplied daemon or the source-fingerprinted cached build.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Runs the gates with scratch cleanup even on a failing assertion.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr7-w1"))
+         (r (xa-try (lambda ()
+                      (structure-gate! (all-cases) 0 0)
+                      (huge-sum-gate!)
+                      (ptx-gate! dir (all-cases))
+                      (sim-gate! (sim-cases))
+                      (cpu! (daemon))
+                      (if (equal (sh/getenv-or "ALIEN_ML_CR7_CUDA" "0") "1")
+                        (live! (daemon) dir)
+                        (print "[SKIP] CR7 live CUDA: set ALIEN_ML_CR7_CUDA=1 within an exclusive GPU allocation"))))))
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "M13_CR7_BWD_FUSION_PASSED")
+    0))

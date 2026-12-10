@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; A data declaration sharing a name with an earlier struct declaration must be rejected statically.
+(struct s (a i64))
+(data s (A))
+(def main () 1)

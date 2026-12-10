@@ -1,0 +1,79 @@
+;;; lib/game/core_step.aln -- Verified pure integer fixed-timestep simulation laws.
+;;;
+;;; Float-free, crypto-free, zero imports, first-order single-return fixnum logic.
+;;; Extracted into Lean 4 (`bench/verify/game/GameExtracted.lean`) and proved in
+;;; `bench/verify/game/GameProofs.lean` (obligation G-P1).
+
+(module game.core_step
+  (export ag-fixed-dt-default ag-max-dt-us ag-max-substeps ag-checkpoint-period ag-probation-ticks
+          ag-valid-fixed-dt? ag-valid-dt? ag-clamp-dt ag-step-count ag-next-accum ag-alpha-q16
+          ag-latch-edges ag-u32-delta ag-checkpoint-due? ag-step-return-code)
+
+  (def ag-fixed-dt-default () -> i64 16667)
+  (def ag-max-dt-us () -> i64 100000)
+  (def ag-max-substeps () -> i64 4)
+  (def ag-checkpoint-period () -> i64 60)
+  (def ag-probation-ticks () -> i64 120)
+
+  (def ag-valid-fixed-dt? ((fixed-dt i64)) -> bool
+    (and (fx>= fixed-dt 4167) (fx<= fixed-dt 33333)))
+
+  (def ag-valid-dt? ((dt-us i64)) -> bool
+    (and (fx>= dt-us 0) (fx<= dt-us 100000)))
+
+  (def ag-clamp-dt ((dt-us i64)) -> i64
+    (cond
+      ((fx< dt-us 0) 0)
+      ((fx> dt-us 100000) 100000)
+      (t dt-us)))
+
+  ;; Exact clamped substep count min(max-sub, (accum + dt-us) / fixed-dt).
+  (def ag-step-count ((accum i64) (dt-us i64) (fixed-dt i64) (max-sub i64)) -> i64
+    (if (or (fx< accum 0) (fx< dt-us 0) (fx<= fixed-dt 0) (fx<= max-sub 0))
+      0
+      (let ((raw (fx/ (fx+ accum dt-us) fixed-dt)))
+        (if (fx> raw max-sub) max-sub raw))))
+
+  ;; Exact next accumulator in [0, fixed-dt - 1], discarding excess past max-sub ticks.
+  (def ag-next-accum ((accum i64) (dt-us i64) (fixed-dt i64) (max-sub i64)) -> i64
+    (if (or (fx< accum 0) (fx< dt-us 0) (fx<= fixed-dt 0) (fx<= max-sub 0))
+      0
+      (let* ((total (fx+ accum dt-us))
+             (steps (ag-step-count accum dt-us fixed-dt max-sub))
+             (rem (fx- total (fx* steps fixed-dt))))
+        (if (fx>= rem fixed-dt) (fx- fixed-dt 1) rem))))
+
+  ;; Fixed-point render interpolation factor alpha_q16 in [0, 65535].
+  (def ag-alpha-q16 ((accum i64) (fixed-dt i64)) -> i64
+    (if (or (fx< accum 0) (fx<= fixed-dt 0))
+      0
+      (let ((q (fx/ (fx* accum 65536) fixed-dt)))
+        (if (fx> q 65535) 65535 q))))
+
+  ;; 16-bit deterministic edge latch across 0-step frames.
+  (def ag-latch-edges ((pending i64) (incoming i64)) -> i64
+    (fxand (fxor pending incoming) 65535))
+
+  ;; Unsigned 32-bit wrap-safe tick difference (cur - last) mod 2^32.
+  (def ag-u32-delta ((cur-tick i64) (last-tick i64)) -> i64
+    (fxand (fx- cur-tick last-tick) 4294967295))
+
+  ;; True when wrap-safe tick delta reaches or exceeds checkpoint period.
+  (def ag-checkpoint-due? ((cur-tick i64) (last-tick i64) (period i64)) -> bool
+    (and (fx> period 0) (fx>= (ag-u32-delta cur-tick last-tick) period)))
+
+  ;; Canonical ag_step return status: -2 invalid mode/dt, 0 zero steps, 1..max-sub committed,
+  ;; or 2 when single-tick mode leaves catchup_rem > 0.
+  (def ag-step-return-code ((catchup-rem i64) (single-tick i64) (dt-us i64) (steps i64)) -> i64
+    (cond
+      ((fx< catchup-rem 0) -2)
+      ((fx> catchup-rem 0)
+       (if (or (fx= single-tick 0) (not (fx= dt-us 0)))
+         -2
+         (if (fx> catchup-rem 1) 2 1)))
+      ((not (ag-valid-dt? dt-us)) -2)
+      ((fx= single-tick 0)
+       (if (fx< steps 0) -2 steps))
+      ((fx<= steps 0) 0)
+      ((fx> steps 1) 2)
+      (t 1))))

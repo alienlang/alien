@@ -1,0 +1,72 @@
+;;; Native graph benchmark entrypoints. Graph construction happens outside the timed kernels.
+(import result :as r)
+(import graph_comm :as g)
+(import graph_cent :as c)
+
+;; Fails the workload rather than benchmarking an error path.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Reads one shared little-endian edge column into packed lanes.
+(def- column ((a str) (base i64) (m i64) (i i64) (out !i32-vec)) -> i32-vec
+  (if (fx= i m) out
+    (column a base m (fx+ i 1) (put out i (bytes-u32-at a (fx+ base (fx* i 8)))))))
+
+;; Decodes shared fixtures and checks that each baseline sees the same edges in the same order.
+(def- fixture ((a str) (both bool)) -> g/AnalyticsGraph
+  (if (fx< (len a) 8) (error "short graph fixture")
+    (let ((n (bytes-u32-at a 0)) (m (bytes-u32-at a 4)))
+      (if (not (fx= (len a) (fx+ 8 (fx* m 8)))) (error "graph fixture size mismatch")
+        (ok (g/graph-build n (column a 8 m 0 (i32-vec-make m 0)) (column a 12 m 0 (i32-vec-make m 0))
+              (f64-vec-make 0 0.0) both (g/graph-default-limits)))))))
+
+;; Folds a quantized lane with 32-bit wrapping FNV-1a arithmetic.
+(def- mix ((h i64) (x int)) -> i64
+  (fxand (fx* (fxxor h (if (fixnump x) (fxand x 4294967295) (error "checksum lane too wide"))) 16777619) 4294967295))
+
+;; Uses the same half-away-from-zero quantization as the reference arms.
+(def- rounded ((x f64) (scale f64)) -> int
+  (f64->int (f64+ (f64* x scale) (if (f64< x 0.0) -0.5 0.5))))
+
+;; Hashes all floating-point scores in vertex order.
+(def- hash-f64 ((a f64-vec) (scale f64) (i i64) (h i64)) -> i64
+  (if (fx= i (len a)) h (hash-f64 a scale (fx+ i 1) (mix h (rounded (f64-vec-ref a i) scale)))))
+
+;; Hashes all integral core numbers and canonical community IDs.
+(def- hash-i32 ((a i32-vec) (i i64) (h i64)) -> i64
+  (if (fx= i (len a)) h (hash-i32 a (fx+ i 1) (mix h (i32-vec-ref a i)))))
+
+;; Includes every triangle incidence, not just the global count.
+(def- hash-i64 ((a i64-vec) (i i64) (h i64)) -> i64
+  (if (fx= i (len a)) h (hash-i64 a (fx+ i 1) (mix h (i64-vec-ref a i)))))
+
+;; Runs one native kernel with the fixed parameters in the benchmark protocol.
+(def- kernel ((a g/AnalyticsGraph) (kind sym) (workers i64)) -> i64
+  (case kind
+    (rank (hash-f64 (c/ranking-scores (ok (c/graph-pagerank a 0.85 1e-10 1000))) 1e11 0 2166136261))
+    (brandes (hash-f64 (ok (c/graph-betweenness a nil workers)) 1e5 0 2166136261))
+    (else (let* ((tri (ok (g/graph-triangles a))) (core (ok (g/graph-kcore a))) (part (ok (g/graph-louvain a 32 100 nil)))
+                 (h (hash-i64 (g/triangles-per-vertex tri) 0 (mix 2166136261 (g/triangles-total tri))))
+                 (h (hash-i32 core 0 h)) (h (hash-i32 (g/community-labels part) 0 h)))
+            (mix (mix h (g/community-count part)) (rounded (g/community-modularity part) 1e11))))))
+
+;; Warms the actual implementation and returns three timed samples in milliseconds.
+(def- run ((data str) (kind sym) (workers i64)) -> str !io
+  (let* ((a (fixture data (not (eq kind 'rank)))) (warm (kernel a kind workers))
+         (t0 (sys-time-ns)) (h1 (kernel a kind workers)) (t1 (sys-time-ns))
+         (h2 (kernel a kind workers)) (t2 (sys-time-ns)) (h3 (kernel a kind workers)) (t3 (sys-time-ns)))
+    (if (not (and (fx= warm h1) (fx= h1 h2) (fx= h2 h3))) (error "unstable Alien graph checksum")
+      (cat "CHECK " (str warm) " " (str (f64/ (f64 (- t1 t0)) 1e6)) " " (str (f64/ (f64 (- t2 t1)) 1e6))
+        " " (str (f64/ (f64 (- t3 t2)) 1e6))))))
+
+;; Directed PageRank, including dangling nodes.
+(def rank ((data str)) -> str !io (run data 'rank 1))
+
+;; Serial exact Brandes on the undirected sparse fixture.
+(def brandes1 ((data str)) -> str !io (run data 'brandes 1))
+
+;; Parallel Brandes uses eight source jobs per batch, folded in source order.
+(def brandes8 ((data str)) -> str !io (run data 'brandes 8))
+
+;; Exact triangles and cores, then deterministic multilevel Louvain on the SBM.
+(def communities ((data str)) -> str !io (run data 'communities 1))

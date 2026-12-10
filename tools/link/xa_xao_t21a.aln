@@ -1,0 +1,590 @@
+;;; tools/link/xa_xao_t21a.aln -- Wave-T21 Pillar A linker support: newtype XIF1 records, per-producer validation, and grouping.
+;;; Concatenated in `XAO_LINKER_MODULES` right after `xa_xao_t21.aln` (Pillar C). Implements Section 7.1 of docs/WAVE-T21-DESIGN.md:
+;;;   - 7-element `(__xa_newtype_meta name ntparams tparams base-raw field preds)` validation
+;;;   - Full-payload duplicate comparison (identical merge; mismatch -> `cross-unit newtype mismatch: <n>`)
+;;;   - Per-producer `t21` marker validation on metadata and signature selection (`xal-t21a-chk-producer`)
+;;;   - Per-producer `(xif-unit <idx> <t21-p>)` grouping in `xal-xif-text-of` and `xal-xif-meta-text-for`
+;;;     (active only when at least one selected producer carries Wave-T21 records or the `t21` marker;
+;;;      `(xif-ustd ...)` and ADT tag pins stay outside every group).
+
+;;; ---- Record validation
+
+;; True when every entry of a `__xa_newtype_meta` type-parameter list is a non-empty lowercase string.
+(def- xal-t21a-tparams-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (xal-t15-name-p (car xs)) (equal (car xs) (string-downcase (car xs))))
+     (xal-t21a-tparams-p (cdr xs)))
+    (t nil)))
+
+;; True when a raw base type slot is a non-boolean symbol or a non-empty proper list.
+(def- xal-t21a-raw-type-p (x) -> bool
+  (or (and (symbolp x) (not (null x)) (not (eq x t)))
+      (and (pairp x) (xal-xif-proper-list-p x))))
+
+;; Explicit-stack check that a serialized predicate list has no improper tails, no `__xa_` symbols, and <= 4096 nodes.
+(def- xal-t21a-clean-p ((stk list) (n i64)) -> bool
+  (cond
+    ((null stk) t)
+    ((fx> n 4096) nil)
+    ((pairp (car stk))
+     (if (xal-xif-proper-list-p (car stk))
+       (xal-t21a-clean-p (append (car stk) (cdr stk)) (fx+ n 1))
+       nil))
+    ((and (symbolp (car stk)) (not (null (car stk)))
+          (let ((s (string-downcase (str (car stk)))))
+            (and (fx>= (len s) 5) (equal (sub s 0 5) "__xa_"))))
+     nil)
+    (t (xal-t21a-clean-p (cdr stk) (fx+ n 1)))))
+
+;; Validates a 7-element `(__xa_newtype_meta name ntparams tparams base-raw field preds)` XIF1 record.
+(def xal-t21a-meta-p ((m str) f) -> bool
+  (and (string-eq-at m 0 "(__xa_newtype_meta ")
+       (fx= (xal-list-len f) 7)
+       (let ((nm (nth 1 f))
+             (ntp (nth 2 f))
+             (tps (nth 3 f))
+             (base (nth 4 f))
+             (fld (nth 5 f))
+             (preds (nth 6 f)))
+         (and (xal-t15-name-p nm) (equal nm (string-downcase nm))
+              (numberp ntp) (not (f64p ntp)) (>= ntp 0)
+              (xal-xif-proper-list-p tps) (fx= (xal-list-len tps) ntp) (xal-t21a-tparams-p tps)
+              (xal-t21a-raw-type-p base)
+              (xal-t21a-clean-p (list base) 0)
+              (xal-t15-name-p fld)
+              (or (null preds)
+                  (and (pairp preds) (xal-xif-proper-list-p preds) (xal-t21a-clean-p (list preds) 0)))))))
+
+;;; ---- Duplicate detection with full-payload merge for newtypes
+
+;; Duplicate-detection key `(cons "nt" <name>)` for a `__xa_newtype_meta` record, or nil if unparseable.
+(def xal-t21a-dup-key ((m str))
+  (let ((nm (xal-xif-meta-name m)))
+    (if (null nm) nil (cons "nt" nm))))
+
+;; Duplicate-walker step handling both newtype full-payload comparison and legacy unique-owner checks.
+;; Identical `__xa_newtype_meta` payloads for one name merge across units; different payloads fail with
+;; `cross-unit newtype mismatch: <n>`. Collisions between a newtype and a struct/data/type fail as duplicates.
+(def xal-t21a-dup-step ((m str) kn (idx i64) (paths xal-StrList) (seen (map str any))) -> (pair any (map str any))
+  (let* ((kind (car kn))
+         (nm (cdr kn))
+         (key (cat kind ":" nm))
+         (prev (get seen key)))
+    (cond
+      ((equal kind "nt")
+       (let ((tprev (get seen (cat "typ:" nm))))
+         (cond
+           ((and (not (null tprev)) (not (fx= tprev idx)))
+            (cons (cat "Link error: cross-unit newtype mismatch: " nm
+                       " (conflicts with type in " (nth tprev paths) " and " (nth idx paths) ")")
+                  seen))
+           ((null prev)
+            (cons nil (put seen key (cons idx m))))
+           ((equal (cdr prev) m)
+            (cons nil seen))
+           (t
+            (cons (cat "Link error: cross-unit newtype mismatch: " nm
+                       " (defined differently in " (nth (car prev) paths) " and " (nth idx paths) ")")
+                  seen)))))
+      ((and (equal kind "typ") (has seen (cat "nt:" nm)))
+       (let ((nprev (get seen (cat "nt:" nm))))
+         (if (not (fx= (car nprev) idx))
+           (cons (cat "Link error: cross-unit newtype mismatch: " nm
+                      " (conflicts with type in " (nth (car nprev) paths) " and " (nth idx paths) ")")
+                 seen)
+           (cons nil (put seen key idx)))))
+      ((and (not (null prev)) (not (fx= prev idx)))
+       (cons (cat (xal-xif-dup-kind-msg kind) nm " defined in both " (nth prev paths) " and " (nth idx paths)) seen))
+      (t
+       (cons nil (put seen key idx))))))
+
+;;; ---- Wave-T21 record detection and per-producer marker validation
+
+;; Strips a single leading `!` or `&` sigil from a lowercased type name token.
+(def- xal-t21a-strip-sigil ((s str)) -> str
+  (if (and (fx> (len s) 1) (or (fx= (at s 0) 33) (fx= (at s 0) 38)))
+    (sub s 1 (len s))
+    s))
+
+;; True for the five packed vector family base names (after sigil stripping).
+(def- xal-t21a-packed-vec-p ((s str)) -> bool
+  (or (equal s "i64-vec") (equal s "f64-vec") (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
+
+;; Collects the set of all lowercase newtype names declared by `__xa_newtype_meta` across all units in `imap`.
+(def- xal-t21a-collect-nt-metas ((ms xal-StrList) (acc xal-StrSet)) -> xal-StrSet
+  (if (null ms)
+    acc
+    (let* ((m (car ms))
+           (nm (if (equal (xal-t15-meta-head m) "__xa_newtype_meta") (xal-xif-meta-name m) nil)))
+      (xal-t21a-collect-nt-metas (cdr ms) (if nm (put acc (string-downcase nm) t) acc)))))
+
+;; Walks every unit index in `ks` to union all declared newtype names in `imap`.
+(def- xal-t21a-nt-names-loop ((ks xal-IntList) (imap xal-IdxVecMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (null ks)
+    acc
+    (let ((rec (get imap (car ks))))
+      (xal-t21a-nt-names-loop (cdr ks) imap
+        (if (null rec) acc (xal-t21a-collect-nt-metas (at rec 1) acc))))))
+
+;; Set of all lowercase newtype names declared anywhere in `imap`.
+(def xal-t21a-nt-names ((imap xal-IdxVecMap)) -> xal-StrSet
+  (xal-t21a-nt-names-loop (map-keys imap) imap (map)))
+
+;; Explicit-stack check whether any parsed type expression in `stk` mentions a known newtype or a compound vector length.
+(def- xal-t21a-type-needs-t21-p ((stk list) (nt-names xal-StrSet) (n i64)) -> bool
+  (cond
+    ((or (null stk) (fx> n 100000)) nil)
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (let ((low (xal-t21a-strip-sigil (string-downcase (str (car stk))))))
+       (if (has nt-names low) t (xal-t21a-type-needs-t21-p (cdr stk) nt-names (fx+ n 1)))))
+    ((pairp (car stk))
+     (let ((x (car stk)))
+       (if (and (xal-xif-proper-list-p x) (symbolp (car x)) (not (null (car x))))
+         (let ((hlow (xal-t21a-strip-sigil (string-downcase (str (car x)))))
+               (ln (xal-list-len x)))
+           (cond
+             ((has nt-names hlow) t)
+             ((and (equal hlow "vec") (fx= ln 3) (pairp (nth 2 x))) t)
+             ((and (xal-t21a-packed-vec-p hlow) (fx= ln 2) (pairp (nth 1 x))) t)
+             (t (xal-t21a-type-needs-t21-p (xal-xif-push-elems (cdr x) (cdr stk)) nt-names (fx+ n 1)))))
+         (xal-t21a-type-needs-t21-p (xal-xif-push-elems x (cdr stk)) nt-names (fx+ n 1)))))
+    (t (xal-t21a-type-needs-t21-p (cdr stk) nt-names (fx+ n 1)))))
+
+;; True when one XIF1 `M` metadata record requires the `t21` feature marker.
+(def xal-t21a-meta-needs-t21-p ((m str) (nt-names xal-StrSet)) -> bool
+  (let ((h (xal-t15-meta-head m)))
+    (cond
+      ((equal h "__xa_newtype_meta") t)
+      ((or (equal h "__xa_xif_feat") (equal h "__xa_mod_meta") (equal h "__xa_data_base")
+           (equal h "__xa_tgen_retry") (equal h "__xa_tgen_none"))
+       nil)
+      (t
+       (let ((r (try-parse-lisp m)))
+         (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
+           nil
+           (let ((f (car (at r 1))))
+             (cond
+               ((and (equal h "__xa_struct_meta") (fx>= (xal-list-len f) 6))
+                (xal-t21a-type-needs-t21-p (list (nth 5 f)) nt-names 0))
+               ((and (equal h "__xa_data_meta") (fx>= (xal-list-len f) 7))
+                (xal-t21a-type-needs-t21-p (list (nth 6 f)) nt-names 0))
+               ((and (equal h "__xa_type_meta") (fx>= (xal-list-len f) 5))
+                (xal-t21a-type-needs-t21-p (list (nth 4 f)) nt-names 0))
+               ((or (equal h "__xa_trait_meta") (equal h "__xa_trait_meta2")
+                    (equal h "__xa_impl_meta") (equal h "__xa_impl_meta2") (equal h "__xa_tgen_meta"))
+                (xal-t21a-type-needs-t21-p (list (cdr f)) nt-names 0))
+               (t nil)))))))))
+
+;; True when any metadata entry of a unit requires the `t21` feature marker.
+(def- xal-t21a-metas-need-t21-p ((ms xal-StrList) (nt-names xal-StrSet)) -> bool
+  (cond
+    ((null ms) nil)
+    ((xal-t21a-meta-needs-t21-p (car ms) nt-names) t)
+    (t (xal-t21a-metas-need-t21-p (cdr ms) nt-names))))
+
+;; True when one XIF1 `S` signature stub mentions a known newtype or a compound vector length in type positions.
+(def xal-t21a-sig-needs-t21-p ((stub str) (nt-names xal-StrSet)) -> bool
+  (let ((r (try-parse-lisp stub)))
+    (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
+      nil
+      (let ((f (car (at r 1))))
+        (if (and (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f))))
+          (xal-t21a-type-needs-t21-p (xal-xif-stub-param-types (nth 2 f) (list (cdr (cddr f)))) nt-names 0)
+          nil)))))
+
+;; True when any signature record of a unit requires the `t21` feature marker.
+(def- xal-t21a-sigs-need-t21-p ((sigs xal-VecList) (nt-names xal-StrSet)) -> bool
+  (cond
+    ((null sigs) nil)
+    ((xal-t21a-sig-needs-t21-p (at (car sigs) 2) nt-names) t)
+    (t (xal-t21a-sigs-need-t21-p (cdr sigs) nt-names))))
+
+;; Precomputes per-producer Wave-T21 status `(vec has-t21-marker needs-t21 err-or-nil)` for every unit in `imap`;
+;; `needs-t21` covers Pillar A newtype records and mentions and the Pillar C compound-length and `#L:` scans.
+(def- xal-t21a-build-pmap ((ks xal-IntList) (imap xal-IdxVecMap) (nt-names xal-StrSet) (acc xal-IdxVecMap)) -> xal-IdxVecMap
+  (if (null ks)
+    acc
+    (let* ((u (car ks))
+           (rec (get imap u))
+           (metas (if (null rec) nil (at rec 1)))
+           (sigs (if (null rec) nil (at rec 2)))
+           (has-mk (xal-t15-member-p "(__xa_xif_feat \"t21\")" metas))
+           (needs (or (xal-t21a-metas-need-t21-p metas nt-names)
+                      (xal-t21a-sigs-need-t21-p sigs nt-names)
+                      (xal-t21-metas-need-marker-p metas)
+                      (xal-t21-sigs-need-marker-p sigs)))
+           (err (if (and needs (not has-mk))
+                  (cat "cross-unit interface of " (str u) " uses Wave-T21 records without the t21 marker")
+                  nil)))
+      (xal-t21a-build-pmap (cdr ks) imap nt-names (put acc u (vec has-mk needs err))))))
+
+;; Builds cached Wave-T21 context `(vec nt-names pmap)` stored at slot 6 of `ictx`.
+(def xal-t21a-build-info ((imap xal-IdxVecMap)) -> vec
+  (let ((nt-names (xal-t21a-nt-names imap)))
+    (vec nt-names (xal-t21a-build-pmap (map-keys imap) imap nt-names (map)))))
+
+;; Retrieves cached Wave-T21 info from `ictx` slot 6, building on demand for contexts without slot 6.
+(def xal-t21a-info-of ((ictx vec)) -> vec
+  (let ((cached (vec-get-or ictx 6 nil)))
+    (if (null cached) (xal-t21a-build-info (at ictx 0)) cached)))
+
+;; Runs an incremental build pipeline thunk under `xa-try`, turning a Wave-T21 producer-check trap into a pipeline error.
+(def xal-t21a-run-pipe ((thunk (fn () vec (!io !fs !exec !actors !try)))) -> vec (!io !fs !exec !actors !try)
+  (let ((r (xa-try thunk)))
+    (if (eq (at r 0) 'ok) (at r 1) (vec nil nil 0 0 (str (at r 1)) nil))))
+
+;; Validates producer unit `pidx` against its own `(__xa_xif_feat "t21")` marker; traps with the exact Section 7.1
+;; diagnostic if its metadata or signatures use Wave-T21 records without the marker.
+(def xal-t21a-chk-producer ((pidx i64) (ictx vec)) -> bool
+  (let* ((pmap (at (xal-t21a-info-of ictx) 1))
+         (pinfo (get pmap pidx)))
+    (if (and pinfo (at pinfo 2))
+      (error (at pinfo 2))
+      t)))
+
+;; True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+(def- xal-t21a-pids-pending-p ((pids xal-IntList) (pmap xal-IdxVecMap)) -> bool
+  (if (null pids)
+    nil
+    (let ((pinfo (get pmap (car pids))))
+      (if (and pinfo (at pinfo 2)) t (xal-t21a-pids-pending-p (cdr pids) pmap)))))
+
+;; True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+;; own phase-2 re-derivation.
+(def xal-t21a-any-pending-p ((ictx vec)) -> bool
+  (let ((pmap (at (xal-t21a-info-of ictx) 1)))
+    (xal-t21a-pids-pending-p (map-keys pmap) pmap)))
+
+;; Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`).
+(def- xal-t21a-relax-pmap ((ks xal-IntList) (pmap xal-IdxVecMap)) -> xal-IdxVecMap
+  (if (null ks)
+    pmap
+    (let ((pinfo (get pmap (car ks))))
+      (xal-t21a-relax-pmap (cdr ks)
+        (if (and pinfo (at pinfo 2)) (put pmap (car ks) (vec t (at pinfo 1) nil)) pmap)))))
+
+;; Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+;; from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+(def xal-t21a-relax-pending ((ictx vec)) -> vec
+  (let ((info (xal-t21a-info-of ictx)))
+    (vec (at ictx 0) (at ictx 1) (at ictx 2) (at ictx 3) (vec-get-or ictx 4 nil) (vec-get-or ictx 5 nil)
+         (vec (at info 0) (xal-t21a-relax-pmap (map-keys (at info 1)) (at info 1))))))
+
+;; True when producer `pidx` carries `(__xa_xif_feat "t21")`.
+(def- xal-t21a-prod-has-marker-p ((pidx i64) (ictx vec)) -> bool
+  (let ((pinfo (get (at (xal-t21a-info-of ictx) 1) pidx)))
+    (if (null pinfo) nil (at pinfo 0))))
+
+;; True when any producer in `pids` has either Wave-T21 records or the `t21` feature marker.
+(def xal-t21a-any-t21-producer-p ((pids xal-IntList) (ictx vec)) -> bool
+  (if (null pids)
+    nil
+    (let ((pinfo (get (at (xal-t21a-info-of ictx) 1) (car pids))))
+      (if (and pinfo (or (at pinfo 0) (at pinfo 1)))
+        t
+        (xal-t21a-any-t21-producer-p (cdr pids) ictx)))))
+
+;;; ---- Interface phase-2 refinement trigger for newtypes
+
+;; True when a `__xa_newtype_meta` record's base type mentions a sibling trigger outside its own type parameters.
+(def- xal-t21a-nt-meta-needs-p ((m str) (self i64) (tmap (map str xal-IntList))) -> bool
+  (let ((r (try-parse-lisp m)))
+    (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
+      nil
+      (let ((f (car (at r 1))))
+        (if (fx= (xal-list-len f) 7)
+          (xal-xif-syms-hit-sib (xal-xif-syms-loop (list (nth 4 f)) nil) (nth 3 f) self tmap)
+          nil)))))
+
+;; Checks whether any `__xa_newtype_meta` in `metas` depends on a sibling trigger.
+(def- xal-t21a-nt-metas-refine-p ((metas xal-StrList) (self i64) (tmap (map str xal-IntList))) -> bool
+  (cond
+    ((null metas) nil)
+    ((and (string-eq-at (car metas) 0 "(__xa_newtype_meta ")
+          (xal-t21a-nt-meta-needs-p (car metas) self tmap))
+     t)
+    (t (xal-t21a-nt-metas-refine-p (cdr metas) self tmap))))
+
+;; Checks whether any signature of unit `self` mentions a newtype declared by a sibling unit (triggering phase-2 refinement).
+(def- xal-t21a-sigs-refine-p ((sigs xal-VecList) (self i64) (nt-names xal-StrSet) (tmap (map str xal-IntList))) -> bool
+  (cond
+    ((null sigs) nil)
+    ((let ((stub (at (car sigs) 2)))
+       (and (xal-t21a-sig-needs-t21-p stub nt-names)
+            (xal-xif-syms-hit-sib (xal-xif-meta-trig-syms stub) nil self tmap)))
+     t)
+    (t (xal-t21a-sigs-refine-p (cdr sigs) self nt-names tmap))))
+
+;; Phase-2 refinement gate for Wave-T21: re-derive unit `self` when its newtypes or signatures reference sibling newtypes.
+(def xal-t21a-needs-refine-p ((self i64) (rec vec) (ictx vec)) -> bool
+  (let ((nt-names (at (xal-t21a-info-of ictx) 0))
+        (tmap (at ictx 1)))
+    (or (xal-t21a-nt-metas-refine-p (at rec 1) self tmap)
+        (and (fx> (len nt-names) 0) (xal-t21a-sigs-refine-p (at rec 2) self nt-names tmap)))))
+
+;;; ---- Per-producer grouping for xal-xif-text-of and xal-xif-meta-text-for
+
+;; Adds every signature's producer index `(at (get smap nm) 0)` to producer set `acc`.
+(def- xal-t21a-sig-prods ((snames xal-StrList) (smap xal-VecMap) (acc xal-IdxSet)) -> xal-IdxSet
+  (if (null snames)
+    acc
+    (let ((rec (get smap (car snames))))
+      (xal-t21a-sig-prods (cdr snames) smap (if rec (put acc (at rec 0) t) acc)))))
+
+;; Filters sorted signature names `snames` to those produced by unit `pidx`, preserving sorted order.
+(def- xal-t21a-sigs-for-prod ((snames xal-StrList) (pidx i64) (smap xal-VecMap) (acc xal-StrList)) -> xal-StrList
+  (if (null snames)
+    (reverse acc)
+    (let ((rec (get smap (car snames))))
+      (xal-t21a-sigs-for-prod (cdr snames) pidx smap
+        (if (and rec (fx= (at rec 0) pidx)) (cons (car snames) acc) acc)))))
+
+;; Prepends `xs` onto `acc` in reverse order (so reversing `acc` yields `xs` in original order).
+(def- xal-t21a-push-rev ((xs xal-StrList) (acc xal-StrList)) -> xal-StrList
+  (if (null xs) acc (xal-t21a-push-rev (cdr xs) (cons (car xs) acc))))
+
+;; Emits per-producer `(xif-unit <idx> <t21-p>)` boundary, that producer's metadata (if in `mods`), and its signatures
+;; in sorted name order, accumulating items in reverse order into `acc`.
+(def- xal-t21a-group-items-loop ((pids xal-IntList) (mods xal-IdxSet) (snames xal-StrList) (ictx vec) (acc xal-StrList)) -> xal-StrList
+  (if (null pids)
+    acc
+    (let* ((p (car pids))
+           (_chk (xal-t21a-chk-producer p ictx))
+           (m-rev (if (has mods p) (xal-xif-meta-items-one (at (get (at ictx 0) p) 1) nil) nil))
+           (psigs (xal-t21a-sigs-for-prod snames p (at ictx 2) nil))
+           (s-rev (xal-xif-sig-items psigs (at ictx 2) nil)))
+      (if (and (null m-rev) (null s-rev))
+        (xal-t21a-group-items-loop (cdr pids) mods snames ictx acc)
+        (let ((bnd (cat "(xif-unit " (str p) " " (if (xal-t21a-prod-has-marker-p p ictx) "t" "nil") ")\n")))
+          (->> acc
+            (cons bnd)
+            (xal-t21a-push-rev (reverse m-rev))
+            (xal-t21a-push-rev (reverse s-rev))
+            (xal-t21a-group-items-loop (cdr pids) mods snames ictx)))))))
+
+;; Formats `xal-xif-meta-text-for` output: uses `(xif-unit <idx> <t21-p>)` groups when any selected producer carries
+;; Wave-T21 records or the `t21` marker, and keeps byte-identical flat output otherwise.
+(def xal-t21a-meta-text-for ((mods xal-IdxSet) (ictx vec)) -> str
+  (let ((midx (xal-xif-sort-fx (map-keys mods))))
+    (cond
+      ((null midx) "")
+      ((xal-t21a-any-t21-producer-p midx ictx)
+       (let ((items (xal-t21a-group-items-loop midx mods nil ictx nil)))
+         (if (null items) "" (bytes-concat (cons "(" (append (reverse items) (list ")\n")))))))
+      (t
+       (let ((m-items (xal-xif-meta-items midx ictx nil)))
+         (if (null m-items) "" (bytes-concat (cons "(" (append (reverse m-items) (list ")\n"))))))))))
+
+;; Formats `xal-xif-text-of` output: groups metadata and signatures per producer behind `(xif-unit <idx> <t21-p>)`
+;; when any selected producer carries Wave-T21 records or `t21`, with `(xif-ustd ...)` outside all groups after the last.
+(def xal-t21a-text-of ((mods xal-IdxSet) (snames xal-StrList) (ustd xal-StrSet) (ictx vec)) -> str
+  (let* ((p-all (xal-t21a-sig-prods snames (at ictx 2) mods))
+         (pids (xal-xif-sort-fx (map-keys p-all)))
+         (u-items (xal-xif-ustd-items (xal-sort-str-list (map-keys ustd)) nil)))
+    (if (xal-t21a-any-t21-producer-p pids ictx)
+      (let ((g-items (xal-t21a-group-items-loop pids mods snames ictx nil)))
+        (if (and (null g-items) (null u-items))
+          ""
+          (bytes-concat (cons "(" (append (reverse g-items) (append (reverse u-items) (list ")\n")))))))
+      (let* ((midx (xal-xif-sort-fx (map-keys mods)))
+             (m-items (xal-xif-meta-items midx ictx nil))
+             (s-items (xal-xif-sig-items snames (at ictx 2) nil)))
+        (if (and (null m-items) (null s-items) (null u-items))
+          ""
+          (bytes-concat (cons "(" (append (reverse m-items) (append (reverse s-items) (append (reverse u-items) (list ")\n")))))))))))
+
+;;; ---- Self-tests
+
+;; Runs a thunk under `xa-try` and verifies it traps with a message containing `needle`; returns nil on match or failure text.
+(def- xal-t21a-st-expect-err ((label str) (needle str) (thunk (fn () any))) -> (? str) !try
+  (let ((r (xa-try thunk)))
+    (cond
+      ((eq (at r 0) 'ok) (cat "Self-test failed: t21a " label ": expected error containing " needle ", got ok"))
+      ((fx>= (string-find (str (at r 1)) needle 0) 0) nil)
+      (t (cat "Self-test failed: t21a " label ": expected " needle ", got " (str (at r 1)))))))
+
+;; Checks feature marker validation, 7-element `__xa_newtype_meta` validation, scanner version, header key, and `&` triggers.
+(def- xal-t21a-st-records () -> (? str)
+  (let* ((nt1 "(__xa_newtype_meta \"userid\" 0 () i64 \"val\" nil)")
+         (nt2 "(__xa_newtype_meta \"id\" 1 (\"a\") i64 \"val\" nil)")
+         (nt3 "(__xa_newtype_meta \"cb\" 1 (\"!e\") (fn (i64) i64 !e) \"val\" nil)")
+         (nt4 "(__xa_newtype_meta \"port\" 0 () i64 \"val\" ((and (>= p 1) (<= p 65535))))")
+         (nt5 "(__xa_newtype_meta \"acct/userid\" 0 () i64 \"val\" nil)")
+         (bad (list "(__xa_xif_feat \"t99\")"
+                    "(__xa_newtype_meta \"userid\" 0 () i64 \"val\")"
+                    "(__xa_newtype_meta \"userid\" 0 () i64 \"val\" nil extra)"
+                    "(__XA_NEWTYPE_META \"userid\" 0 () i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"UserId\" 0 () i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" -1 () i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 1 () i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 1 (123) i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 1 (\"A\") i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 1 (a) i64 \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 0 () nil \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 0 () __xa_evil \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 0 () (vec __xa_evil) \"val\" nil)"
+                    "(__xa_newtype_meta \"userid\" 0 () i64 42 nil)"
+                    "(__xa_newtype_meta \"userid\" 0 () i64 \"val\" ((__xa_bad 1)))"))
+         (dh1 (at (xal-scan-sigs "(newtype UserId i64)\n") 7))
+         (dh2 (at (xal-scan-sigs "(newtype UserId f64)\n") 7))
+         (tmap (put (map) "buf" (list 0))))
+    (bind (hk1 may1) (xal-iface-header-key "(newtype UserId i64)\n" "0123456789abcdef")
+      (bind (hk2 may2) (xal-iface-header-key "(newtype UserId f64)\n" "fedcba9876543210")
+        (cond
+          ((not (equal (xal-sig-scanner-ver) "xsg8-scan-v9"))
+           "Self-test failed: t21a xal-sig-scanner-ver is not xsg8-scan-v9")
+          ((not (and (xal-xif-valid-meta-p "(__xa_xif_feat \"t21\")")
+                     (null (xal-xif-meta-dup-key "(__xa_xif_feat \"t21\")"))))
+           "Self-test failed: t21a feature marker validation or dup key")
+          ((not (and (xal-xif-valid-meta-p nt1) (xal-xif-valid-meta-p nt2) (xal-xif-valid-meta-p nt3)
+                     (xal-xif-valid-meta-p nt4) (xal-xif-valid-meta-p nt5)))
+           "Self-test failed: t21a rejected a valid 7-element __xa_newtype_meta")
+          ((xal-st-any-valid-meta-p bad)
+           "Self-test failed: t21a accepted a malformed __xa_newtype_meta or t99 marker")
+          ((or (not may1) (not may2) (fx= (len hk1) 0) (equal hk1 hk2))
+           "Self-test failed: t21a xal-iface-header-key missed declaration-only newtype")
+          ((or (fx= (len dh1) 0) (equal dh1 dh2))
+           "Self-test failed: t21a xal-scan-sigs did not hash newtype declaration")
+          ((not (and (equal (xal-xif-trig-idxs "&buf" tmap) (list 0))
+                     (equal (xal-xif-trig-idxs "!buf" tmap) (list 0))))
+           "Self-test failed: t21a xal-xif-trig-idxs did not strip leading &")
+          (t nil))))))
+
+;; Checks duplicate walker payload comparison: identical merge, conflicting payload rejection, and struct collision.
+(def- xal-t21a-st-dups () -> (? str)
+  (let* ((nt-i "(__xa_newtype_meta \"userid\" 0 () i64 \"val\" nil)")
+         (nt-f "(__xa_newtype_meta \"userid\" 0 () f64 \"val\" nil)")
+         (st-u "(__xa_struct_meta \"userid\" 1 (1) 0 (i64) nil)")
+         (paths (list "a.aln" "b.aln"))
+         (imap-same (put (put (map) 0 (vec nil (list nt-i) nil)) 1 (vec nil (list nt-i) nil)))
+         (imap-diff (put (put (map) 0 (vec nil (list nt-i) nil)) 1 (vec nil (list nt-f) nil)))
+         (imap-coll (put (put (map) 0 (vec nil (list st-u) nil)) 1 (vec nil (list nt-i) nil)))
+         (err-same (xal-xif-dup-check 0 2 imap-same paths (map)))
+         (err-diff (xal-xif-dup-check 0 2 imap-diff paths (map)))
+         (err-coll (xal-xif-dup-check 0 2 imap-coll paths (map))))
+    (cond
+      ((not (null err-same))
+       (cat "Self-test failed: t21a identical newtype metas did not merge: " (str err-same)))
+      ((or (null err-diff) (fx< (string-find err-diff "cross-unit newtype mismatch: userid" 0) 0))
+       (cat "Self-test failed: t21a conflicting newtype metas not rejected: " (str err-diff)))
+      ((or (null err-coll) (fx< (string-find err-coll "cross-unit newtype mismatch: userid" 0) 0))
+       (cat "Self-test failed: t21a newtype/struct collision not rejected: " (str err-coll)))
+      (t nil))))
+
+;; Checks per-producer `t21` marker validation on metadata, signature-only producers, compound lengths, and both unit orders.
+(def- xal-t21a-st-producers () -> (? str) !try
+  (let* ((mk "(__xa_xif_feat \"t21\")")
+         (nt "(__xa_newtype_meta \"userid\" 0 () i64 \"val\" nil)")
+         (sg-nt (vec "use-id" 1 "(def use-id ((u UserId)) -> i64 nil)"))
+         (sg-ok (vec "plain" 1 "(def plain ((x i64)) -> i64 nil)"))
+         (sg-cl (vec "grow" 1 "(def (grow N) ((v (vec i64 (+ N 1)))) -> i64 nil)"))
+         ;; Missing marker on metadata producer (unit 0)
+         (im-nomk (put (put (map) 0 (vec (list "userid") (list nt) nil)) 1 (vec nil nil nil)))
+         (ic-nomk (xal-xif-context im-nomk 2 (map)))
+         ;; Signature-only producer (unit 1) with and without marker
+         (im-sig-ok (put (put (put (map) 0 (vec (list "userid") (list mk nt) nil))
+                              1 (vec nil (list mk) (list sg-nt)))
+                         2 (vec nil nil nil)))
+         (ic-sig-ok (xal-xif-context im-sig-ok 3 (map)))
+         (im-sig-bad (put (put (put (map) 0 (vec (list "userid") (list mk nt) nil))
+                               1 (vec nil nil (list sg-nt)))
+                          2 (vec nil nil nil)))
+         (ic-sig-bad (xal-xif-context im-sig-bad 3 (map)))
+         ;; Reversed order (unit 0 lacks marker with T21 sig, unit 1 has marker with newtype)
+         (im-rev-bad (put (put (put (map) 0 (vec nil nil (list sg-nt)))
+                               1 (vec (list "userid") (list mk nt) nil))
+                          2 (vec nil nil nil)))
+         (ic-rev-bad (xal-xif-context im-rev-bad 3 (map)))
+         ;; Two producers where only A uses T21 and B has plain i64 sig (both orders accepted)
+         (im-ab-ok (put (put (put (map) 0 (vec (list "userid") (list mk nt) nil))
+                             1 (vec nil nil (list sg-ok)))
+                        2 (vec nil nil nil)))
+         (ic-ab-ok (xal-xif-context im-ab-ok 3 (map)))
+         (im-ba-ok (put (put (put (map) 0 (vec nil nil (list sg-ok)))
+                             1 (vec (list "userid") (list mk nt) nil))
+                        2 (vec nil nil nil)))
+         (ic-ba-ok (xal-xif-context im-ba-ok 3 (map)))
+         ;; Compound-length signature without marker
+         (im-cl-bad (put (put (map) 0 (vec nil nil (list sg-cl))) 1 (vec nil nil nil)))
+         (ic-cl-bad (xal-xif-context im-cl-bad 2 (map)))
+         (c-uid (bytes-concat (list (bytes-u32 6) "userid")))
+         (c-use (bytes-concat (list (bytes-u32 6) "use-id")))
+         (c-both (bytes-concat (list (bytes-u32 6) "userid" (bytes-u32 5) "plain")))
+         (c-grow (bytes-concat (list (bytes-u32 4) "grow"))))
+    (or
+      (xal-t21a-st-expect-err "meta-without-marker" "cross-unit interface of 0 uses Wave-T21 records without the t21 marker"
+        (lambda () (xal-xif-meta-text-for 1 c-uid "" "" ic-nomk)))
+      (xal-t21a-st-expect-err "sig-only-without-marker" "cross-unit interface of 1 uses Wave-T21 records without the t21 marker"
+        (lambda () (xal-xif-text-for 2 c-use "" "" ic-sig-bad)))
+      (xal-t21a-st-expect-err "two-prods-ba-rej" "cross-unit interface of 0 uses Wave-T21 records without the t21 marker"
+        (lambda () (xal-xif-text-for 2 c-use "" "" ic-rev-bad)))
+      (xal-t21a-st-expect-err "compound-len-without-marker" "cross-unit interface of 0 uses Wave-T21 records without the t21 marker"
+        (lambda () (xal-xif-text-for 1 c-grow "" "" ic-cl-bad)))
+      (let ((ok1 (xal-xif-text-for 2 c-use "" "" ic-sig-ok))
+            (ok2 (xal-xif-text-for 2 c-both "" "" ic-ab-ok))
+            (ok3 (xal-xif-text-for 2 c-both "" "" ic-ba-ok)))
+        (cond
+          ((or (fx< (string-find ok1 "(xif-unit 0 t)\n" 0) 0)
+               (fx< (string-find ok1 "(xif-unit 1 t)\n" 0) 0)
+               (fx< (string-find ok1 "(xif-sig \"use-id\"" 0) 0))
+           (cat "Self-test failed: t21a sig-only producer grouping: " ok1))
+          ((or (fx< (string-find ok2 "(xif-unit 0 t)\n" 0) 0)
+               (fx< (string-find ok2 "(xif-unit 1 nil)\n" 0) 0))
+           (cat "Self-test failed: t21a two-producers AB grouping: " ok2))
+          ((or (fx< (string-find ok3 "(xif-unit 0 nil)\n" 0) 0)
+               (fx< (string-find ok3 "(xif-unit 1 t)\n" 0) 0))
+           (cat "Self-test failed: t21a two-producers BA grouping: " ok3))
+          (t nil))))))
+
+;; Checks grouping layout: legacy units keep zero boundaries, T21 units emit per-producer groups, `xif-ustd` and pins
+;; stay outside after the last group, and `xal-xif-meta-text-for` uses the same grouped format.
+(def- xal-t21a-st-grouping () -> (? str)
+  (let* ((mk "(__xa_xif_feat \"t21\")")
+         (nt "(__xa_newtype_meta \"userid\" 0 () i64 \"val\" nil)")
+         (st "(__xa_struct_meta \"pt\" 1 (1) 0 (i64) nil)")
+         (sg-a (vec "alpha" 1 "(def alpha ((u UserId)) -> i64 nil)"))
+         (sg-b (vec "beta" 1 "(def beta ((x i64)) -> i64 nil)"))
+         ;; Legacy (no T21 records) must emit zero xif-unit boundaries
+         (im-leg (put (put (map) 0 (vec (list "pt") (list st) (list sg-b))) 1 (vec nil nil nil)))
+         (ic-leg (xal-xif-context im-leg 2 (map)))
+         (c-leg (bytes-concat (list (bytes-u32 2) "pt" (bytes-u32 4) "beta")))
+         (t-leg (xal-xif-text-for 1 c-leg "" "" ic-leg))
+         (m-leg (xal-xif-meta-text-for 1 c-leg "" "" ic-leg))
+         ;; T21 with ustd and ADT tag pin
+         (im-t21 (put (put (put (map) 0 (vec (list "userid") (list mk nt) (list sg-a)))
+                           1 (vec nil nil (list sg-b)))
+                      2 (vec nil nil nil)))
+         (ic-t21 (xal-xif-context im-t21 3 (put (map) "my-std" t)))
+         (c-t21 (bytes-concat (list (bytes-u32 6) "userid" (bytes-u32 5) "alpha" (bytes-u32 4) "beta" (bytes-u32 6) "my-std")))
+         (t-t21 (xal-xif-text-for 2 c-t21 "" "" ic-t21))
+         (t-pin (xal-xif-items-with-pins t-t21 "(xif-meta (__xa_data_base \"d\" 1000))"))
+         (m-t21 (xal-xif-meta-text-for 2 c-t21 "" "" ic-t21))
+         (p-u0 (string-find t-pin "(xif-unit 0 t)\n" 0))
+         (p-nt (string-find t-pin "(xif-meta (__xa_newtype_meta" 0))
+         (p-al (string-find t-pin "(xif-sig \"alpha\"" 0))
+         (p-u1 (string-find t-pin "(xif-unit 1 nil)\n" 0))
+         (p-be (string-find t-pin "(xif-sig \"beta\"" 0))
+         (p-us (string-find t-pin "(xif-ustd \"my-std\")" 0))
+         (p-db (string-find t-pin "(xif-meta (__xa_data_base" 0)))
+    (cond
+      ((or (fx>= (string-find t-leg "xif-unit" 0) 0) (fx>= (string-find m-leg "xif-unit" 0) 0))
+       "Self-test failed: t21a legacy non-T21 output emitted xif-unit boundary")
+      ((not (and (fx>= p-u0 0) (fx> p-nt p-u0) (fx> p-al p-nt) (fx> p-u1 p-al)
+                 (fx> p-be p-u1) (fx> p-us p-be) (fx> p-db p-us)))
+       (cat "Self-test failed: t21a grouped output order wrong: " t-pin))
+      ((or (fx< (string-find m-t21 "(xif-unit 0 t)\n" 0) 0)
+           (fx< (string-find m-t21 "(xif-meta (__xa_newtype_meta" 0) 0)
+           (fx>= (string-find m-t21 "xif-sig" 0) 0))
+       (cat "Self-test failed: t21a meta-text-for grouping wrong: " m-t21))
+      ((not (xal-t21a-needs-refine-p 1 (vec nil nil (list sg-a)) ic-t21))
+       "Self-test failed: t21a phase-2 refine gate missed signature mentioning sibling newtype")
+      (t nil))))
+
+;; Runs all Wave-T21 Pillar A linker self-tests, returning the first failure message or nil.
+(def xal-run-self-test-t21a () -> (? str) !try
+  (or (xal-t21a-st-records)
+      (xal-t21a-st-dups)
+      (xal-t21a-st-producers)
+      (xal-t21a-st-grouping)))

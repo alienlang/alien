@@ -1,0 +1,890 @@
+;;; lib/ode_stiff.aln -- L-stable stiffly accurate Rosenbrock RODAS3 integrator for stiff ODE systems
+;;;
+;;; Pure (`--caps none --strict-types`). RODAS3 (Sandu et al. 1997): 4 stages, order 3 with an embedded order 2
+;;; error estimate, gamma = 1/2, L-stable and stiffly accurate, so stiff chemical kinetics (Robertson) and
+;;; relaxation oscillators (Van der Pol, mu = 1000) take thousands of steps where explicit RK45 needs millions.
+;;; Each step forms M = I / (h gamma) - J with a finite-difference or user Jacobian, factors it once with the
+;;; partial-pivoting LU of `linalg` (systems of at most 4 equations use the same pivoting rule on one packed
+;;; buffer) and solves the 4 stage systems; non-autonomous problems get the df/dt correction. Output at t-eval
+;;; uses the cubic Hermite interpolant (third order, like the method). A singular matrix or a failed stage rejects
+;;; the step; Err is returned only for invalid arguments.
+
+(module ode_stiff
+  (export rosenbrock rosenbrock-jac stiff-max-dim)
+
+  (import result :as res)
+  (import ode_core :as oc)
+  (import linalg :as la)
+
+  ;; Largest system size for the dense Jacobian (n * n within the dense matrix element cap).
+  (def stiff-max-dim () -> i64 4096)
+
+  ;; Square root of the double-precision machine epsilon (finite-difference increment scale).
+  (def- sqrt-eps () -> f64 1.4901161193847656e-08)
+
+  ;; Local unboxed finiteness check (x - x is zero iff x is finite).
+  (def- fin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Local unboxed magnitude.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Local unboxed max (b when either is NaN, matching ode_core/maxf).
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Local unboxed min (b when either is NaN, matching ode_core/minf).
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Local unboxed min-step (10 ulp of |t|, matching ode_core/min-step).
+  (def- min-step ((t f64)) -> f64
+    (let ((u (f64* (absf t) 2.220446049250313e-16)))
+      (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
+
+  ;; Scans lanes [i, n) for non-finite values.
+  (def- scan-fin ((v &f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fin? (f64-vec-ref v i))) nil)
+      (t (scan-fin v (fx+ i 1) n))))
+
+  ;; Fast finiteness check for an n-lane vector.
+  (def- vec-fin? ((v &f64-vec) (n i64)) -> bool
+    (if (fx<= n 16) (scan-fin v 0 n) (or (fin? (f64-vec-sum v)) (scan-fin v 0 n))))
+
+  ;; Packs two finite lanes into a fresh 2-lane vector, or returns empty vector on overflow.
+  (def- pack2 ((x0 f64) (x1 f64)) -> f64-vec
+    (if (f64= (f64+ (f64- x0 x0) (f64- x1 x1)) 0.0)
+      (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 x0) 1 x1)
+      (f64-vec-make 0 0.0)))
+
+  ;; Packs three finite lanes into a fresh 3-lane vector, or returns empty vector on overflow.
+  (def- pack3 ((x0 f64) (x1 f64) (x2 f64)) -> f64-vec
+    (if (f64= (f64+ (f64+ (f64- x0 x0) (f64- x1 x1)) (f64- x2 x2)) 0.0)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 x0) 1 x1) 2 x2)
+      (f64-vec-make 0 0.0)))
+
+  ;; True iff v has length 3 and all three lanes are finite.
+  (def- ok3? ((v f64-vec)) -> bool
+    (and (fx= (f64-vec-len v) 3)
+         (let ((a (f64-vec-ref v 0)) (b (f64-vec-ref v 1)) (c (f64-vec-ref v 2)))
+           (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64- c c)) 0.0))))
+
+  ;; Invariant problem record: #(f jf jac-p cfg max-steps te te-len n); cfg holds [t1 dir rtol atol max-step].
+  (type Pb (tuple oc/OdeFn oc/JacFn bool f64-vec i64 f64-vec i64 i64))
+
+  ;; Output accumulator: #(ti nr rows ts), rebuilt only when output rows are emitted.
+  (type Out (tuple i64 i64 (list f64-vec) (list f64)))
+
+  ;; LU factors (lower data, upper data, row permutation); tiny systems share one packed buffer for both.
+  (type Lu (tuple f64-vec f64-vec i64-vec))
+
+  ;; Inline 2x2 partial-pivoting LU solve (exact match with lu-fwd + lu-bwd).
+  (defmacro with-lu2 (swap u00 u01 l10 u11 b0 b1 x0v x1v &rest body)
+    `(let* ((z0# (if ,swap ,b1 ,b0))
+            (z1# (f64- (if ,swap ,b0 ,b1) (f64* ,l10 z0#)))
+            (,x1v (f64/ z1# ,u11))
+            (,x0v (f64/ (f64- z0# (f64* ,u01 ,x1v)) ,u00)))
+       (progn ,@body)))
+
+  ;; Inline 3x3 partial-pivoting LU solve from reusable 12-lane lu3 buffer (exact match with lu-fwd + lu-bwd).
+  (defmacro with-lu3 (lu b0 b1 b2 x0v x1v x2v &rest body)
+    `(let* ((p0# (f64-vec-ref ,lu 9)) (p1# (f64-vec-ref ,lu 10)) (p2# (f64-vec-ref ,lu 11))
+            (z0# (if (f64= p0# 0.0) ,b0 (if (f64= p0# 1.0) ,b1 ,b2)))
+            (z1# (f64- (if (f64= p1# 0.0) ,b0 (if (f64= p1# 1.0) ,b1 ,b2)) (f64* (f64-vec-ref ,lu 3) z0#)))
+            (z2# (f64- (f64- (if (f64= p2# 0.0) ,b0 (if (f64= p2# 1.0) ,b1 ,b2)) (f64* (f64-vec-ref ,lu 6) z0#))
+                       (f64* (f64-vec-ref ,lu 7) z1#)))
+            (,x2v (f64/ z2# (f64-vec-ref ,lu 8)))
+            (,x1v (f64/ (f64- z1# (f64* (f64-vec-ref ,lu 5) ,x2v)) (f64-vec-ref ,lu 4)))
+            (,x0v (f64/ (f64- (f64- z0# (f64* (f64-vec-ref ,lu 1) ,x1v)) (f64* (f64-vec-ref ,lu 2) ,x2v))
+                        (f64-vec-ref ,lu 0))))
+       (progn ,@body)))
+
+  ;; Cube root of a positive finite value by Newton iteration from a power-of-two bracket.
+  (def- cbrt ((x f64)) -> f64
+    (cbrt-newton x (cbrt-seed x 1.0) 0))
+
+  ;; Brackets x by powers of 8 to seed the cube-root iteration.
+  (def- cbrt-seed ((x f64) (g f64)) -> f64
+    (cond
+      ((f64> x (f64* 8.0 (f64* g (f64* g g)))) (cbrt-seed x (f64* g 2.0)))
+      ((f64< x (f64* 0.125 (f64* g (f64* g g)))) (cbrt-seed x (f64* g 0.5)))
+      (t g)))
+
+  ;; Newton steps g <- (2 g + x / g^2) / 3 (converges in a few steps from the bracket seed).
+  (def- cbrt-newton ((x f64) (g f64) (i i64)) -> f64
+    (if (fx>= i 8) g (cbrt-newton x (f64/ (f64+ (f64* 2.0 g) (f64/ x (f64* g g))) 3.0) (fx+ i 1))))
+
+  ;; Packs the final OdeResult from output accumulator and counters.
+  (def- pack-out ((out Out) (n i64) (status i64) (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (oc/make-oderesult (f64-vec-from-list (reverse (at out 3))) (oc/rows-flatten (at out 2) (at out 1) n) n
+                       status nfev njev nlu nacc nrej))
+
+  ;; True iff the k newest output rows are finite (a Hermite output row can overflow between finite steps).
+  (def- new-rows-finite-p ((rows (list f64-vec)) (k i64) (n i64)) -> bool
+    (cond
+      ((or (fx<= k 0) (null rows)) t)
+      ((not (vec-fin? (car rows) n)) nil)
+      (t (new-rows-finite-p (cdr rows) (fx- k 1) n))))
+
+  ;; Emits Hermite dense output rows for t-eval lanes at or before tn.
+  (def- emit ((te f64-vec) (te-len i64) (ti i64) (dir f64) (ta f64) (ya f64-vec) (fa f64-vec)
+              (tn f64) (yn f64-vec) (fnew f64-vec) (rows (list f64-vec)) (ts (list f64)) (nr i64)) -> Out
+    (if (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref te ti) tn)) 0.0))
+      (vec ti nr rows ts)
+      (let* ((tv (f64-vec-ref te ti))
+             (row (if (f64= tv tn) yn (oc/hermite-eval tv ta ya fa tn yn fnew))))
+        (emit te te-len (fx+ ti 1) dir ta ya fa tn yn fnew (cons row rows) (cons tv ts) (fx+ nr 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2-equation register-resident RODAS3 fast path (zero per-step LU/stage alloc)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates the 2x2 Jacobian (user callback or forward differences) and df/dt into reusable 7-lane jbuf;
+  ;; lane 6 stores nfev delta (1.0 or 3.0) on success, or -1.0 on callback failure or overflow.
+  (def- fill-jac2 ((pb Pb) (tc f64) (y f64-vec) (f0 f64-vec) (jbuf !f64-vec)) -> !f64-vec
+    (let* ((f (at pb 0)) (jf (at pb 1)) (jac-p (at pb 2)) (cfg (at pb 3))
+           (atol (f64-vec-ref cfg 3))
+           (dt (f64* (sqrt-eps) (maxf 1.0e-5 (absf tc))))
+           (dte (f64- (f64+ tc dt) tc))
+           (y0 (f64-vec-ref y 0)) (y1 (f64-vec-ref y 1))
+           (f00 (f64-vec-ref f0 0)) (f01 (f64-vec-ref f0 1)))
+      (if jac-p
+        (let ((jv (jf tc y)))
+          (if (not (fx= (f64-vec-len jv) 4))
+            (f64-vec-set jbuf 6 -1.0)
+            (let ((j00 (f64-vec-ref jv 0)) (j01 (f64-vec-ref jv 1))
+                  (j10 (f64-vec-ref jv 2)) (j11 (f64-vec-ref jv 3)))
+              (if (not (f64= (f64+ (f64+ (f64- j00 j00) (f64- j01 j01)) (f64+ (f64- j10 j10) (f64- j11 j11))) 0.0))
+                (f64-vec-set jbuf 6 -1.0)
+                (let ((ft (f (f64+ tc dte) y)))
+                  (if (not (fx= (f64-vec-len ft) 2))
+                    (f64-vec-set jbuf 6 -1.0)
+                    (let* ((ft0 (f64-vec-ref ft 0)) (ft1 (f64-vec-ref ft 1))
+                           (inv-dte (f64/ 1.0 dte))
+                           (df0 (f64* (f64+ (f64* -1.0 f00) ft0) inv-dte))
+                           (df1 (f64* (f64+ (f64* -1.0 f01) ft1) inv-dte)))
+                      (if (and (f64= (f64+ (f64- ft0 ft0) (f64- ft1 ft1)) 0.0)
+                               (f64= (f64+ (f64- df0 df0) (f64- df1 df1)) 0.0))
+                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jbuf
+                                0 j00) 1 j01) 2 j10) 3 j11) 4 df0) 5 df1) 6 1.0)
+                        (f64-vec-set jbuf 6 -1.0)))))))))
+        (let* ((thr (maxf atol 1.0e-12))
+               (d0 (f64- (f64+ y0 (f64* (sqrt-eps) (maxf (absf y0) thr))) y0))
+               (fj0 (f tc (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64+ y0 d0)) 1 y1))))
+          (if (not (and (fx= (f64-vec-len fj0) 2) (f64= (f64+ (f64- (f64-vec-ref fj0 0) (f64-vec-ref fj0 0))
+                                                             (f64- (f64-vec-ref fj0 1) (f64-vec-ref fj0 1))) 0.0)))
+            (f64-vec-set jbuf 6 -1.0)
+            (let* ((d1 (f64- (f64+ y1 (f64* (sqrt-eps) (maxf (absf y1) thr))) y1))
+                   (fj1 (f tc (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 y0) 1 (f64+ y1 d1)))))
+              (if (not (and (fx= (f64-vec-len fj1) 2) (f64= (f64+ (f64- (f64-vec-ref fj1 0) (f64-vec-ref fj1 0))
+                                                                 (f64- (f64-vec-ref fj1 1) (f64-vec-ref fj1 1))) 0.0)))
+                (f64-vec-set jbuf 6 -1.0)
+                (let* ((j00 (f64/ (f64- (f64-vec-ref fj0 0) f00) d0))
+                       (j10 (f64/ (f64- (f64-vec-ref fj0 1) f01) d0))
+                       (j01 (f64/ (f64- (f64-vec-ref fj1 0) f00) d1))
+                       (j11 (f64/ (f64- (f64-vec-ref fj1 1) f01) d1))
+                       (ft (f (f64+ tc dte) y)))
+                  (if (not (fx= (f64-vec-len ft) 2))
+                    (f64-vec-set jbuf 6 -1.0)
+                    (let* ((ft0 (f64-vec-ref ft 0)) (ft1 (f64-vec-ref ft 1))
+                           (inv-dte (f64/ 1.0 dte))
+                           (df0 (f64* (f64+ (f64* -1.0 f00) ft0) inv-dte))
+                           (df1 (f64* (f64+ (f64* -1.0 f01) ft1) inv-dte)))
+                      (if (and (f64= (f64+ (f64- ft0 ft0) (f64- ft1 ft1)) 0.0)
+                               (f64= (f64+ (f64+ (f64- j00 j00) (f64- j01 j01)) (f64+ (f64- j10 j10) (f64- j11 j11))) 0.0)
+                               (f64= (f64+ (f64- df0 df0) (f64- df1 df1)) 0.0))
+                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jbuf
+                                0 j00) 1 j01) 2 j10) 3 j11) 4 df0) 5 df1) 6 3.0)
+                        (f64-vec-set jbuf 6 -1.0))))))))))))
+
+  ;; Cold acceptance output emission for 2-equation RODAS3 when t-eval is empty or hits (tc, tn].
+  (def- ros2-emit ((pb Pb) (out Out) (jbuf !f64-vec) (tc f64) (tn f64) (ah f64) (hn f64) (rejl bool) (rejm bool)
+                   (y f64-vec) (f0 f64-vec) (yn f64-vec) (fnew f64-vec)
+                   (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((te (at pb 5)) (te-len (at pb 6)) (cfg (at pb 3))
+           (ti (at out 0)) (nr (at out 1)) (rows (at out 2)) (ts (at out 3)))
+      (if (fx= te-len 0)
+        (let ((nr1 (fx+ nr 1)))
+          (if (fx> (fx* nr1 2) (oc/ode-max-out))
+            (pack-out out 2 4 nfev njev nlu nacc nrej)
+            (ros-loop2 pb (vec ti nr1 (cons yn rows) (cons (f64- tn 0.0) ts)) jbuf
+                       tn hn nil nil nil yn fnew nfev njev nlu (fx+ nacc 1) nrej)))
+        (let* ((em (emit te te-len ti (f64-vec-ref cfg 1) tc y f0 tn yn fnew rows ts nr))
+               (nr1 (at em 1)))
+          (cond
+            ((not (new-rows-finite-p (at em 2) (fx- nr1 nr) 2))
+             (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 nfev njev nlu nacc (fx+ nrej 1)))
+            ((fx> (fx* nr1 2) (oc/ode-max-out)) (pack-out out 2 4 nfev njev nlu nacc nrej))
+            (t (ros-loop2 pb em jbuf tn hn nil nil nil yn fnew nfev njev nlu (fx+ nacc 1) nrej)))))))
+
+  ;; Executes the 4 RODAS3 stages and acceptance/rejection for 2-equation systems completely in XMM registers.
+  (def- ros2-step ((pb Pb) (out Out) (jbuf !f64-vec) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
+                   (y f64-vec) (f0 f64-vec) (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((f (at pb 0)) (cfg (at pb 3)) (ah (absf h)) (nlu1 (fx+ nlu 1))
+           (inv-hg (f64/ 1.0 (f64* h 0.5)))
+           (m00 (f64+ (f64* (f64-vec-ref jbuf 0) -1.0) inv-hg)) (m01 (f64* (f64-vec-ref jbuf 1) -1.0))
+           (m10 (f64* (f64-vec-ref jbuf 2) -1.0)) (m11 (f64+ (f64* (f64-vec-ref jbuf 3) -1.0) inv-hg)))
+      (if (not (f64= (f64+ (f64+ (f64- m00 m00) (f64- m01 m01)) (f64+ (f64- m10 m10) (f64- m11 m11))) 0.0))
+        (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 nfev njev nlu1 nacc (fx+ nrej 1))
+        (let* ((swap (f64> (absf m10) (absf m00)))
+               (u00 (if swap m10 m00)) (u01 (if swap m11 m01))
+               (r10 (if swap m00 m10)) (r11 (if swap m01 m11)))
+          (if (f64= u00 0.0)
+            (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 nfev njev nlu1 nacc (fx+ nrej 1))
+            (let* ((l10 (f64/ r10 u00))
+                   (u11 (f64- r11 (f64* l10 u01))))
+              (if (f64= u11 0.0)
+                (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 nfev njev nlu1 nacc (fx+ nrej 1))
+                (let* ((hi (f64/ 1.0 h)) (h05 (f64* h 0.5)) (h15 (f64* h 1.5)) (hi4 (f64* 4.0 hi))
+                       (nhi (f64- 0.0 hi)) (hi83 (f64* (f64/ -8.0 3.0) hi))
+                       (df0 (f64-vec-ref jbuf 4)) (df1 (f64-vec-ref jbuf 5))
+                       (y0 (f64-vec-ref y 0)) (y1 (f64-vec-ref y 1))
+                       (f00 (f64-vec-ref f0 0)) (f01 (f64-vec-ref f0 1)))
+                  (with-lu2 swap u00 u01 l10 u11 (f64+ (f64* h05 df0) f00) (f64+ (f64* h05 df1) f01) k10 k11
+                    (with-lu2 swap u00 u01 l10 u11
+                      (f64+ (f64* h15 df0) (f64+ (f64* hi4 k10) f00))
+                      (f64+ (f64* h15 df1) (f64+ (f64* hi4 k11) f01)) k20 k21
+                      (let* ((y30 (f64+ (f64* 2.0 k10) y0)) (y31 (f64+ (f64* 2.0 k11) y1))
+                             (y3 (pack2 y30 y31)))
+                        (if (fx= (f64-vec-len y3) 0)
+                          (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 nfev njev nlu1 nacc (fx+ nrej 1))
+                          (let* ((tnh (f64+ tc h))
+                                 (f3 (f tnh y3)))
+                            (if (not (and (fx= (f64-vec-len f3) 2)
+                                          (f64= (f64+ (f64- (f64-vec-ref f3 0) (f64-vec-ref f3 0))
+                                                      (f64- (f64-vec-ref f3 1) (f64-vec-ref f3 1))) 0.0)))
+                              (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev 1) njev nlu1 nacc (fx+ nrej 1))
+                              (with-lu2 swap u00 u01 l10 u11
+                                (f64+ (f64* nhi k20) (f64+ (f64* hi k10) (f64-vec-ref f3 0)))
+                                (f64+ (f64* nhi k21) (f64+ (f64* hi k11) (f64-vec-ref f3 1))) k30 k31
+                                (let* ((y40 (f64+ (f64* 1.0 k30) y30)) (y41 (f64+ (f64* 1.0 k31) y31))
+                                       (y4 (pack2 y40 y41)))
+                                  (if (fx= (f64-vec-len y4) 0)
+                                    (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev 1) njev nlu1 nacc (fx+ nrej 1))
+                                    (let ((f4 (f tnh y4)))
+                                      (if (not (and (fx= (f64-vec-len f4) 2)
+                                                    (f64= (f64+ (f64- (f64-vec-ref f4 0) (f64-vec-ref f4 0))
+                                                                (f64- (f64-vec-ref f4 1) (f64-vec-ref f4 1))) 0.0)))
+                                        (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev 2) njev nlu1 nacc (fx+ nrej 1))
+                                        (with-lu2 swap u00 u01 l10 u11
+                                          (f64+ (f64* hi83 k30) (f64+ (f64* nhi k20) (f64+ (f64* hi k10) (f64-vec-ref f4 0))))
+                                          (f64+ (f64* hi83 k31) (f64+ (f64* nhi k21) (f64+ (f64* hi k11) (f64-vec-ref f4 1)))) k40 k41
+                                          (let* ((yn0 (f64+ (f64* 1.0 k40) y40)) (yn1 (f64+ (f64* 1.0 k41) y41))
+                                                 (nfev2 (fx+ nfev 2)))
+                                            (if (not (and (f64= (f64+ (f64- k40 k40) (f64- k41 k41)) 0.0)
+                                                          (f64= (f64+ (f64- yn0 yn0) (f64- yn1 yn1)) 0.0)))
+                                              (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 nfev2 njev nlu1 nacc (fx+ nrej 1))
+                                              (let* ((rtol (f64-vec-ref cfg 2)) (atol (f64-vec-ref cfg 3))
+                                                     (s0 (f64+ atol (f64* (maxf (absf y0) (absf yn0)) rtol)))
+                                                     (s1 (f64+ atol (f64* (maxf (absf y1) (absf yn1)) rtol)))
+                                                     (q0 (if (and (f64= k40 0.0) (f64= s0 0.0)) 0.0 (f64/ k40 s0)))
+                                                     (q1 (if (and (f64= k41 0.0) (f64= s1 0.0)) 0.0 (f64/ k41 s1)))
+                                                     (ss (f64+ (f64+ 0.0 (f64* q0 q0)) (f64* q1 q1)))
+                                                     (yn (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 yn0) 1 yn1))
+                                                     (en (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+                                                           (f64/ (f64sqrt ss) (f64sqrt 2.0))
+                                                           (oc/err-norm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 k40) 1 k41) y yn rtol atol)))
+                                                     (err (maxf 1.0e-10 en)))
+                                                (if (and (fin? err) (not (f64> err 1.0)))
+                                                  (let ((fnew (f tn yn)))
+                                                    (if (not (and (fx= (f64-vec-len fnew) 2)
+                                                                  (f64= (f64+ (f64- (f64-vec-ref fnew 0) (f64-vec-ref fnew 0))
+                                                                              (f64- (f64-vec-ref fnew 1) (f64-vec-ref fnew 1))) 0.0)))
+                                                      (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev2 1) njev nlu1 nacc (fx+ nrej 1))
+                                                      (let* ((fac (minf 6.0 (maxf 0.2 (f64/ 0.9 (cbrt err)))))
+                                                             (hn0 (f64* ah fac))
+                                                             (hn (if rejl (minf hn0 ah) hn0))
+                                                             (te-len (at pb 6)) (ti (at out 0)))
+                                                        (if (and (fx> te-len 0)
+                                                                 (or (fx>= ti te-len)
+                                                                     (f64> (f64* (f64-vec-ref cfg 1) (f64- (f64-vec-ref (at pb 5) ti) tn)) 0.0)))
+                                                          (ros-loop2 pb out jbuf tn hn nil nil nil yn fnew (fx+ nfev2 1) njev nlu1 (fx+ nacc 1) nrej)
+                                                          (ros2-emit pb out jbuf tc tn ah hn rejl rejm y f0 yn fnew (fx+ nfev2 1) njev nlu1 nacc nrej)))))
+                                                  (let ((rf (if (fin? err) (maxf 0.2 (f64/ 0.9 (cbrt err))) 0.2)))
+                                                    (ros-loop2 pb out jbuf tc (f64* ah (if rejm 0.1 rf)) t rejl t y f0 nfev2 njev nlu1 nacc (fx+ nrej 1)))))))))))))))))))))))))))
+
+  ;; Outer RODAS3 loop for 2-equation systems: checks termination, refreshes Jacobian when needed, then runs ros2-step.
+  (def- ros-loop2 ((pb Pb) (out Out) (jbuf !f64-vec) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
+                   (y f64-vec) (f0 f64-vec) (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((cfg (at pb 3)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1))
+           (mins (min-step tc))
+           (habs0 (minf h0 (f64-vec-ref cfg 4))))
+      (cond
+        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack-out out 2 0 nfev njev nlu nacc nrej))
+        ((fx>= (fx+ nacc nrej) (at pb 4)) (pack-out out 2 1 nfev njev nlu nacc nrej))
+        ((not (f64> habs0 mins)) (pack-out out 2 2 nfev njev nlu nacc nrej))
+        ((not has-j)
+         (let* (((jb1 !f64-vec) (fill-jac2 pb tc y f0 jbuf))
+                (df (f64-vec-ref jb1 6)))
+           (if (f64< df 0.0)
+             (pack-out out 2 3 nfev njev nlu nacc nrej)
+             (ros-loop2 pb out jb1 tc (f64+ h0 0.0) rejl rejm t y f0 (fx+ nfev (if (f64> df 2.0) 3 1)) (fx+ njev 1) nlu nacc nrej))))
+        (t
+         (let* ((tn0 (f64+ tc (f64* dir habs0)))
+                (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
+                (h (f64- tn tc)))
+           (ros2-step pb out jbuf tc tn h rejl rejm y f0 nfev njev nlu nacc nrej))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3-equation register-resident RODAS3 fast path (zero per-step LU/stage alloc)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes 3x3 Jacobian + df/dt into reusable 13-lane jbuf3; lane 12 stores nfev delta (1.0 or 4.0, -1.0 on error).
+  (def- store-jac3 ((jbuf !f64-vec) (f oc/OdeFn) (tc f64) (dte f64) (y f64-vec) (f0 f64-vec)
+                    (j00 f64) (j01 f64) (j02 f64) (j10 f64) (j11 f64) (j12 f64)
+                    (j20 f64) (j21 f64) (j22 f64) (nf f64)) -> !f64-vec
+    (let ((okj (f64= (f64+ (f64+ (f64+ (f64- j00 j00) (f64- j01 j01)) (f64+ (f64- j02 j02) (f64- j10 j10)))
+                           (f64+ (f64+ (f64- j11 j11) (f64- j12 j12)) (f64+ (f64- j20 j20) (f64+ (f64- j21 j21) (f64- j22 j22))))) 0.0)))
+      (if (not okj)
+        (f64-vec-set jbuf 12 -1.0)
+        (let ((ft (f (f64+ tc dte) y)))
+          (if (not (ok3? ft))
+            (f64-vec-set jbuf 12 -1.0)
+            (let* ((inv (f64/ 1.0 dte))
+                   (df0 (f64* (f64+ (f64* -1.0 (f64-vec-ref f0 0)) (f64-vec-ref ft 0)) inv))
+                   (df1 (f64* (f64+ (f64* -1.0 (f64-vec-ref f0 1)) (f64-vec-ref ft 1)) inv))
+                   (df2 (f64* (f64+ (f64* -1.0 (f64-vec-ref f0 2)) (f64-vec-ref ft 2)) inv)))
+              (if (f64= (f64+ (f64+ (f64- df0 df0) (f64- df1 df1)) (f64- df2 df2)) 0.0)
+                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set jbuf
+                    0 j00) 1 j01) 2 j02) 3 j10) 4 j11) 5 j12) 6 j20) 7 j21) 8 j22) 9 df0) 10 df1) 11 df2) 12 nf)
+                (f64-vec-set jbuf 12 -1.0))))))))
+
+  ;; Evaluates the 3x3 Jacobian (user callback or forward differences) and df/dt into reusable 13-lane jbuf3.
+  (def- fill-jac3 ((pb Pb) (tc f64) (y f64-vec) (f0 f64-vec) (jbuf !f64-vec)) -> !f64-vec
+    (let* ((f (at pb 0)) (jf (at pb 1)) (jac-p (at pb 2)) (cfg (at pb 3))
+           (dt (f64* (sqrt-eps) (maxf 1.0e-5 (absf tc))))
+           (dte (f64- (f64+ tc dt) tc)))
+      (if jac-p
+        (let ((jv (jf tc y)))
+          (if (not (fx= (f64-vec-len jv) 9))
+            (f64-vec-set jbuf 12 -1.0)
+            (store-jac3 jbuf f tc dte y f0
+                        (f64-vec-ref jv 0) (f64-vec-ref jv 1) (f64-vec-ref jv 2)
+                        (f64-vec-ref jv 3) (f64-vec-ref jv 4) (f64-vec-ref jv 5)
+                        (f64-vec-ref jv 6) (f64-vec-ref jv 7) (f64-vec-ref jv 8) 1.0)))
+        (let* ((thr (maxf (f64-vec-ref cfg 3) 1.0e-12))
+               (y0 (f64-vec-ref y 0)) (y1 (f64-vec-ref y 1)) (y2 (f64-vec-ref y 2))
+               (f00 (f64-vec-ref f0 0)) (f01 (f64-vec-ref f0 1)) (f02 (f64-vec-ref f0 2))
+               (d0 (f64- (f64+ y0 (f64* (sqrt-eps) (maxf (absf y0) thr))) y0))
+               (fj0 (f tc (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 (f64+ y0 d0)) 1 y1) 2 y2))))
+          (if (not (ok3? fj0))
+            (f64-vec-set jbuf 12 -1.0)
+            (let* ((d1 (f64- (f64+ y1 (f64* (sqrt-eps) (maxf (absf y1) thr))) y1))
+                   (fj1 (f tc (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 y0) 1 (f64+ y1 d1)) 2 y2))))
+              (if (not (ok3? fj1))
+                (f64-vec-set jbuf 12 -1.0)
+                (let* ((d2 (f64- (f64+ y2 (f64* (sqrt-eps) (maxf (absf y2) thr))) y2))
+                       (fj2 (f tc (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 y0) 1 y1) 2 (f64+ y2 d2)))))
+                  (if (not (ok3? fj2))
+                    (f64-vec-set jbuf 12 -1.0)
+                    (store-jac3 jbuf f tc dte y f0
+                                (f64/ (f64- (f64-vec-ref fj0 0) f00) d0) (f64/ (f64- (f64-vec-ref fj1 0) f00) d1) (f64/ (f64- (f64-vec-ref fj2 0) f00) d2)
+                                (f64/ (f64- (f64-vec-ref fj0 1) f01) d0) (f64/ (f64- (f64-vec-ref fj1 1) f01) d1) (f64/ (f64- (f64-vec-ref fj2 1) f01) d2)
+                                (f64/ (f64- (f64-vec-ref fj0 2) f02) d0) (f64/ (f64- (f64-vec-ref fj1 2) f02) d1) (f64/ (f64- (f64-vec-ref fj2 2) f02) d2) 4.0))))))))))
+
+  ;; Factors 3x3 M = I / (h*0.5) - J in place into reusable 12-lane lu3 with exact partial pivoting; lane 9 < 0 on singular.
+  (def- factor3 ((jbuf &f64-vec) (h f64) (lu !f64-vec)) -> !f64-vec
+    (let* ((s (f64/ 1.0 (f64* h 0.5)))
+           (m00 (f64+ (f64* (f64-vec-ref jbuf 0) -1.0) s))
+           (m01 (f64* (f64-vec-ref jbuf 1) -1.0))
+           (m02 (f64* (f64-vec-ref jbuf 2) -1.0))
+           (m10 (f64* (f64-vec-ref jbuf 3) -1.0))
+           (m11 (f64+ (f64* (f64-vec-ref jbuf 4) -1.0) s))
+           (m12 (f64* (f64-vec-ref jbuf 5) -1.0))
+           (m20 (f64* (f64-vec-ref jbuf 6) -1.0))
+           (m21 (f64* (f64-vec-ref jbuf 7) -1.0))
+           (m22 (f64+ (f64* (f64-vec-ref jbuf 8) -1.0) s))
+           (okm (f64= (f64+ (f64+ (f64+ (f64- m00 m00) (f64- m01 m01)) (f64+ (f64- m02 m02) (f64- m10 m10)))
+                            (f64+ (f64+ (f64- m11 m11) (f64- m12 m12)) (f64+ (f64- m20 m20) (f64+ (f64- m21 m21) (f64- m22 m22))))) 0.0)))
+      (if (not okm)
+        (f64-vec-set lu 9 -1.0)
+        (let* ((a0 (absf m00))
+               (a1 (absf m10))
+               (a2 (absf m20))
+               (p0
+                 (cond
+                   ((f64> a1 a0) (if (f64> a2 a1) 2 1))
+                   ((f64> a2 a0) 2)
+                   (t 0)))
+               (u00
+                 (cond
+                   ((fx= p0 0) m00)
+                   ((fx= p0 1) m10)
+                   (t m20)))
+               (u01
+                 (cond
+                   ((fx= p0 0) m01)
+                   ((fx= p0 1) m11)
+                   (t m21)))
+               (u02
+                 (cond
+                   ((fx= p0 0) m02)
+                   ((fx= p0 1) m12)
+                   (t m22)))
+               (r10 (if (fx= p0 1) m00 m10))
+               (r11 (if (fx= p0 1) m01 m11))
+               (r12 (if (fx= p0 1) m02 m12))
+               (r20 (if (fx= p0 2) m00 m20))
+               (r21 (if (fx= p0 2) m01 m21))
+               (r22 (if (fx= p0 2) m02 m22)))
+          (if (f64= u00 0.0)
+            (f64-vec-set lu 9 -1.0)
+            (let* ((l10a (f64/ r10 u00))
+                   (a11 (f64- r11 (f64* l10a u01)))
+                   (a12 (f64- r12 (f64* l10a u02)))
+                   (l20a (f64/ r20 u00))
+                   (a21 (f64- r21 (f64* l20a u01)))
+                   (a22 (f64- r22 (f64* l20a u02)))
+                   (sw (f64> (absf a21) (absf a11)))
+                   (l10 (if sw l20a l10a))
+                   (u11 (if sw a21 a11))
+                   (u12 (if sw a22 a12))
+                   (l20 (if sw l10a l20a))
+                   (b21 (if sw a11 a21))
+                   (b22 (if sw a12 a22)))
+              (if (f64= u11 0.0)
+                (f64-vec-set lu 9 -1.0)
+                (let* ((l21 (f64/ b21 u11))
+                       (u22 (f64- b22 (f64* l21 u12))))
+                  (if (f64= u22 0.0)
+                    (f64-vec-set lu 9 -1.0)
+                    (let* ((q0
+                             (cond
+                               ((fx= p0 0) 0.0)
+                               ((fx= p0 1) 1.0)
+                               (t 2.0)))
+                           (q1a (if (fx= p0 1) 0.0 1.0))
+                           (q2a (if (fx= p0 2) 0.0 2.0))
+                           (q1 (if sw q2a q1a))
+                           (q2 (if sw q1a q2a)))
+                      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set lu
+                          0 u00) 1 u01) 2 u02) 3 l10) 4 u11) 5 u12) 6 l20) 7 l21) 8 u22) 9 q0) 10 q1) 11 q2)))))))))))
+
+  ;; Cold acceptance output emission for 3-equation RODAS3 when t-eval is empty or hits (tc, tn].
+  (def- ros3-emit ((pb Pb) (out Out) (jbuf !f64-vec) (lu !f64-vec) (tc f64) (tn f64) (ah f64) (hn f64) (rejl bool) (rejm bool)
+                   (y f64-vec) (f0 f64-vec) (yn f64-vec) (fnew f64-vec)
+                   (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((te (at pb 5)) (te-len (at pb 6)) (cfg (at pb 3))
+           (ti (at out 0)) (nr (at out 1)) (rows (at out 2)) (ts (at out 3)))
+      (if (fx= te-len 0)
+        (let ((nr1 (fx+ nr 1)))
+          (if (fx> (fx* nr1 3) (oc/ode-max-out))
+            (pack-out out 3 4 nfev njev nlu nacc nrej)
+            (ros-loop3 pb (vec ti nr1 (cons yn rows) (cons (f64- tn 0.0) ts)) jbuf lu
+                       tn hn nil nil nil yn fnew nfev njev nlu (fx+ nacc 1) nrej)))
+        (let* ((em (emit te te-len ti (f64-vec-ref cfg 1) tc y f0 tn yn fnew rows ts nr))
+               (nr1 (at em 1)))
+          (cond
+            ((not (new-rows-finite-p (at em 2) (fx- nr1 nr) 3))
+             (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 nfev njev nlu nacc (fx+ nrej 1)))
+            ((fx> (fx* nr1 3) (oc/ode-max-out)) (pack-out out 3 4 nfev njev nlu nacc nrej))
+            (t (ros-loop3 pb em jbuf lu tn hn nil nil nil yn fnew nfev njev nlu (fx+ nacc 1) nrej)))))))
+
+  ;; Executes the 4 RODAS3 stages and acceptance/rejection for 3-equation systems with zero LU/stage allocation.
+  (def- ros3-step ((pb Pb) (out Out) (jbuf !f64-vec) (lu !f64-vec) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
+                   (y f64-vec) (f0 f64-vec) (nfev i64) (njev i64) (nlu1 i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((f (at pb 0)) (cfg (at pb 3)) (ah (absf h))
+           (hi (f64/ 1.0 h)) (h05 (f64* h 0.5)) (h15 (f64* h 1.5)) (hi4 (f64* 4.0 hi))
+           (nhi (f64- 0.0 hi)) (hi83 (f64* (f64/ -8.0 3.0) hi))
+           (df0 (f64-vec-ref jbuf 9)) (df1 (f64-vec-ref jbuf 10)) (df2 (f64-vec-ref jbuf 11))
+           (y0 (f64-vec-ref y 0)) (y1 (f64-vec-ref y 1)) (y2 (f64-vec-ref y 2))
+           (f00 (f64-vec-ref f0 0)) (f01 (f64-vec-ref f0 1)) (f02 (f64-vec-ref f0 2)))
+      (with-lu3 lu (f64+ (f64* h05 df0) f00) (f64+ (f64* h05 df1) f01) (f64+ (f64* h05 df2) f02) k10 k11 k12
+        (with-lu3 lu
+          (f64+ (f64* h15 df0) (f64+ (f64* hi4 k10) f00))
+          (f64+ (f64* h15 df1) (f64+ (f64* hi4 k11) f01))
+          (f64+ (f64* h15 df2) (f64+ (f64* hi4 k12) f02)) k20 k21 k22
+          (let* ((y30 (f64+ (f64* 2.0 k10) y0)) (y31 (f64+ (f64* 2.0 k11) y1)) (y32 (f64+ (f64* 2.0 k12) y2))
+                 (y3 (pack3 y30 y31 y32)))
+            (if (fx= (f64-vec-len y3) 0)
+              (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 nfev njev nlu1 nacc (fx+ nrej 1))
+              (let* ((tnh (f64+ tc h)) (f3 (f tnh y3)))
+                (if (not (ok3? f3))
+                  (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev 1) njev nlu1 nacc (fx+ nrej 1))
+                  (with-lu3 lu
+                    (f64+ (f64* nhi k20) (f64+ (f64* hi k10) (f64-vec-ref f3 0)))
+                    (f64+ (f64* nhi k21) (f64+ (f64* hi k11) (f64-vec-ref f3 1)))
+                    (f64+ (f64* nhi k22) (f64+ (f64* hi k12) (f64-vec-ref f3 2))) k30 k31 k32
+                    (let* ((y40 (f64+ (f64* 1.0 k30) y30)) (y41 (f64+ (f64* 1.0 k31) y31)) (y42 (f64+ (f64* 1.0 k32) y32))
+                           (y4 (pack3 y40 y41 y42)))
+                      (if (fx= (f64-vec-len y4) 0)
+                        (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev 1) njev nlu1 nacc (fx+ nrej 1))
+                        (let ((f4 (f tnh y4)))
+                          (if (not (ok3? f4))
+                            (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev 2) njev nlu1 nacc (fx+ nrej 1))
+                            (with-lu3 lu
+                              (f64+ (f64* hi83 k30) (f64+ (f64* nhi k20) (f64+ (f64* hi k10) (f64-vec-ref f4 0))))
+                              (f64+ (f64* hi83 k31) (f64+ (f64* nhi k21) (f64+ (f64* hi k11) (f64-vec-ref f4 1))))
+                              (f64+ (f64* hi83 k32) (f64+ (f64* nhi k22) (f64+ (f64* hi k12) (f64-vec-ref f4 2)))) k40 k41 k42
+                              (let* ((yn0 (f64+ (f64* 1.0 k40) y40)) (yn1 (f64+ (f64* 1.0 k41) y41)) (yn2 (f64+ (f64* 1.0 k42) y42))
+                                     (nfev2 (fx+ nfev 2))
+                                     (okk (f64= (f64+ (f64+ (f64- k40 k40) (f64- k41 k41)) (f64- k42 k42)) 0.0))
+                                     (yn (if okk (pack3 yn0 yn1 yn2) (f64-vec-make 0 0.0))))
+                                (if (fx= (f64-vec-len yn) 0)
+                                  (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 nfev2 njev nlu1 nacc (fx+ nrej 1))
+                                  (let* ((rtol (f64-vec-ref cfg 2)) (atol (f64-vec-ref cfg 3))
+                                         (s0 (f64+ atol (f64* (maxf (absf y0) (absf yn0)) rtol)))
+                                         (s1 (f64+ atol (f64* (maxf (absf y1) (absf yn1)) rtol)))
+                                         (s2 (f64+ atol (f64* (maxf (absf y2) (absf yn2)) rtol)))
+                                         (q0 (if (and (f64= k40 0.0) (f64= s0 0.0)) 0.0 (f64/ k40 s0)))
+                                         (q1 (if (and (f64= k41 0.0) (f64= s1 0.0)) 0.0 (f64/ k41 s1)))
+                                         (q2 (if (and (f64= k42 0.0) (f64= s2 0.0)) 0.0 (f64/ k42 s2)))
+                                         (ss (f64+ (f64+ (f64+ 0.0 (f64* q0 q0)) (f64* q1 q1)) (f64* q2 q2)))
+                                         (en (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+                                               (f64/ (f64sqrt ss) (f64sqrt 3.0))
+                                               (oc/err-norm (pack3 k40 k41 k42) y yn rtol atol)))
+                                         (err (maxf 1.0e-10 en)))
+                                    (if (and (fin? err) (not (f64> err 1.0)))
+                                      (let ((fnew (f tn yn)))
+                                        (if (not (ok3? fnew))
+                                          (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 (fx+ nfev2 1) njev nlu1 nacc (fx+ nrej 1))
+                                          (let* ((fac (minf 6.0 (maxf 0.2 (f64/ 0.9 (cbrt err)))))
+                                                 (hn0 (f64* ah fac))
+                                                 (hn (if rejl (minf hn0 ah) hn0))
+                                                 (te-len (at pb 6)) (ti (at out 0)))
+                                            (if (and (fx> te-len 0)
+                                                     (or (fx>= ti te-len)
+                                                         (f64> (f64* (f64-vec-ref cfg 1) (f64- (f64-vec-ref (at pb 5) ti) tn)) 0.0)))
+                                              (ros-loop3 pb out jbuf lu tn hn nil nil nil yn fnew (fx+ nfev2 1) njev nlu1 (fx+ nacc 1) nrej)
+                                              (ros3-emit pb out jbuf lu tc tn ah hn rejl rejm y f0 yn fnew (fx+ nfev2 1) njev nlu1 nacc nrej)))))
+                                      (let ((rf (if (fin? err) (maxf 0.2 (f64/ 0.9 (cbrt err))) 0.2)))
+                                        (ros-loop3 pb out jbuf lu tc (f64* ah (if rejm 0.1 rf)) t rejl t y f0 nfev2 njev nlu1 nacc (fx+ nrej 1)))))))))))))))))))))
+
+  ;; Outer RODAS3 loop for 3-equation systems: refreshes Jacobian/LU in reusable buffers, then runs ros3-step.
+  (def- ros-loop3 ((pb Pb) (out Out) (jbuf !f64-vec) (lu !f64-vec) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
+                   (y f64-vec) (f0 f64-vec) (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((cfg (at pb 3)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1))
+           (mins (min-step tc))
+           (habs0 (minf h0 (f64-vec-ref cfg 4))))
+      (cond
+        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack-out out 3 0 nfev njev nlu nacc nrej))
+        ((fx>= (fx+ nacc nrej) (at pb 4)) (pack-out out 3 1 nfev njev nlu nacc nrej))
+        ((not (f64> habs0 mins)) (pack-out out 3 2 nfev njev nlu nacc nrej))
+        ((not has-j)
+         (let* (((jb1 !f64-vec) (fill-jac3 pb tc y f0 jbuf))
+                (df (f64-vec-ref jb1 12)))
+           (if (f64< df 0.0)
+             (pack-out out 3 3 nfev njev nlu nacc nrej)
+             (ros-loop3 pb out jb1 lu tc (f64+ h0 0.0) rejl rejm t y f0 (fx+ nfev (if (f64> df 2.0) 4 1)) (fx+ njev 1) nlu nacc nrej))))
+        (t
+         (let* ((tn0 (f64+ tc (f64* dir habs0)))
+                (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
+                (h (f64- tn tc)) (ah (absf h)) (nlu1 (fx+ nlu 1))
+                ((lu1 !f64-vec) (factor3 jbuf h lu)))
+           (if (f64< (f64-vec-ref lu1 9) 0.0)
+             (ros-loop3 pb out jbuf lu1 tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 nfev njev nlu1 nacc (fx+ nrej 1))
+             (ros3-step pb out jbuf lu1 tc tn h rejl rejm y f0 nfev njev nlu1 nacc nrej)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; General-dimension RODAS3 (n = 1 and n >= 4; in-place small-lu & BCE LU solve)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stores (fj - f0) / d as column j of the flat row-major Jacobian.
+  (def- fd-store ((fj f64-vec) (f0 f64-vec) (d f64) (jm !f64-vec) (i i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) jm
+      (fd-store fj f0 d (f64-vec-set jm (fx+ (fx* i n) j) (f64/ (f64- (f64-vec-ref fj i) (f64-vec-ref f0 i)) d)) (fx+ i 1) j n)))
+
+  ;; Forward-difference Jacobian column j into the flat row-major matrix (one f call per column).
+  (def- fd-columns ((f oc/OdeFn) (tc f64) (y f64-vec) (f0 f64-vec) (thr f64) (j i64) (n i64) (jm !f64-vec))
+      -> (res/Option f64-vec)
+    (if (fx>= j n)
+      (res/Some jm)
+      (let* ((yj (f64-vec-ref y j))
+             (d0 (f64* (sqrt-eps) (maxf (absf yj) thr)))
+             (d (f64- (f64+ yj d0) yj))
+             (fj (f tc (f64-vec-set (f64-vec-scale y 1.0) j (f64+ yj d)))))
+        (if (and (fx= (f64-vec-len fj) n) (vec-fin? fj n))
+          (fd-columns f tc y f0 thr (fx+ j 1) n (fd-store fj f0 d jm 0 j n))
+          (res/None)))))
+
+  ;; Evaluates the Jacobian (user callback when jac-p, else forward differences) and the df/dt column.
+  (def- jacobian ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
+      -> (res/Option (tuple f64-vec f64-vec i64))
+    (let* ((dt (f64* (sqrt-eps) (maxf 1.0e-5 (absf tc))))
+           (dte (f64- (f64+ tc dt) tc))
+           (jm (if jac-p
+                 (let ((jv (jf tc y)))
+                   (if (and (fx= (f64-vec-len jv) (fx* n n)) (vec-fin? jv (fx* n n))) (res/Some jv) (res/None)))
+                 (fd-columns f tc y f0 (maxf atol 1.0e-12) 0 n (f64-vec-make (fx* n n) 0.0)))))
+      (match jm
+        ((res/None) (res/None))
+        ((res/Some j)
+         (let ((ft (f (f64+ tc dte) y)))
+           (if (not (and (fx= (f64-vec-len ft) n) (vec-fin? ft n)))
+             (res/None)
+             (let ((dfdt (f64-vec-scale (f64-vec-axpy -1.0 f0 ft) (f64/ 1.0 dte))))
+               (if (and (vec-fin? dfdt n) (vec-fin? j (fx* n n)))
+                 (res/Some (vec j dfdt (fx+ (if jac-p 0 n) 1)))
+                 (res/None)))))))))
+
+  ;; Adds s to every diagonal lane of the flat n x n matrix (step = n + 1 so #505 BCE hoists bounds checks).
+  (def- add-diag ((mv !f64-vec) (s f64) (i i64) (n i64) (step i64)) -> !f64-vec
+    (if (fx>= i n) mv
+      (let ((k (fx* i step)))
+        (add-diag (f64-vec-set mv k (f64+ (f64-vec-ref mv k) s)) s (fx+ i 1) n step))))
+
+  ;; Row of the largest |a[i, k]| for i in [i, n) (first one on ties).
+  (def- pivot-row ((a &f64-vec) (k i64) (i i64) (n i64) (best i64) (bestv f64)) -> i64
+    (if (fx>= i n) best
+      (let ((v (absf (f64-vec-ref a (fx+ (fx* i n) k)))))
+        (if (f64> v bestv) (pivot-row a k (fx+ i 1) n i v) (pivot-row a k (fx+ i 1) n best bestv)))))
+
+  ;; Swaps rows r and q of the n x n unique buffer in place.
+  (def- swap-rows! ((a !f64-vec) (r0 i64) (q0 i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let* ((ir (fx+ r0 j)) (iq (fx+ q0 j))
+             (x (f64-vec-ref a ir)) (y (f64-vec-ref a iq)))
+        (swap-rows! (f64-vec-set (f64-vec-set a ir y) iq x) r0 q0 (fx+ j 1) n))))
+
+  ;; Eliminates one row i from column k+1..n-1 in place using multiplier l (ascending j for BCE).
+  (def- elim-row! ((a !f64-vec) (l f64) (ri i64) (rk i64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) a
+      (let* ((idx (fx+ ri j))
+             (v (f64- (f64-vec-ref a idx) (f64* l (f64-vec-ref a (fx+ rk j))))))
+        (elim-row! (f64-vec-set a idx v) l ri rk (fx+ j 1) n))))
+
+  ;; Eliminates column k below the pivot in place, storing multipliers in column k.
+  (def- eliminate! ((a !f64-vec) (k i64) (rk i64) (piv f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) a
+      (let* ((ri (fx* i n))
+             (l (f64/ (f64-vec-ref a (fx+ ri k)) piv))
+             ((a1 !f64-vec) (f64-vec-set a (fx+ ri k) l)))
+        (eliminate! (elim-row! a1 l ri rk (fx+ k 1) n) k rk piv (fx+ i 1) n))))
+
+  ;; Packed partial-pivoting Doolittle LU in place for tiny systems (n <= 4); None when a pivot is zero.
+  (def- small-lu ((a !f64-vec) (piv !i64-vec) (k i64) (n i64)) -> (res/Option Lu)
+    (if (fx>= k n)
+      (let ((af a)) (res/Some (vec af af piv)))
+      (let* ((rk (fx* k n))
+             (p (pivot-row a k (fx+ k 1) n k (absf (f64-vec-ref a (fx+ rk k)))))
+             ((a1 !f64-vec) (if (fx= p k) a (swap-rows! a rk (fx* p n) 0 n)))
+             (pk (i64-vec-ref piv k))
+             ((piv1 !i64-vec) (if (fx= p k) piv (i64-vec-set (i64-vec-set piv k (i64-vec-ref piv p)) p pk)))
+             (pv (f64-vec-ref a1 (fx+ rk k))))
+        (cond
+          ((f64= pv 0.0) (res/None))
+          ((fx= n 1) (small-lu a1 piv1 (fx+ k 1) n))
+          (t (small-lu (eliminate! a1 k rk pv (fx+ k 1) n) piv1 (fx+ k 1) n))))))
+
+  ;; Identity permutation lanes.
+  (def- iota ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) v (iota (i64-vec-set v i i) (fx+ i 1) n)))
+
+  ;; True iff every pivot U[i, i] for i in [i, n) is non-zero (linalg lu accepts singular matrices).
+  (def- pivots-ok-p ((ud f64-vec) (i i64) (n i64) (step i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((f64= (f64-vec-ref ud (fx* i step)) 0.0) nil)
+      (t (pivots-ok-p ud (fx+ i 1) n step))))
+
+  ;; Factors M = I / (h gamma) - J: AVX2 negate + BCE diagonal add, in-place packed LU for n <= 4, linalg LU for n > 4.
+  (def- factor ((jm f64-vec) (h f64) (n i64)) -> (res/Option Lu)
+    (let (((mv !f64-vec) (add-diag (f64-vec-scale jm -1.0) (f64/ 1.0 (f64* h 0.5)) 0 n (fx+ n 1))))
+      (cond
+        ((not (vec-fin? mv (fx* n n))) (res/None))
+        ((fx<= n 4) (small-lu mv (iota (i64-vec-make n 0) 0 n) 0 n))
+        (t
+         (match (la/mat-new n n mv)
+           ((res/Err _e) (res/None))
+           ((res/Ok mat)
+            (match (la/lu mat)
+              ((res/Err _e) (res/None))
+              ((res/Ok lu)
+               (let ((ld (la/matrix-data (la/lufactor-l lu)))
+                     (ud (la/matrix-data (la/lufactor-u lu))))
+                 (if (and (pivots-ok-p ud 0 n (fx+ n 1)) (vec-fin? ld (fx* n n)) (vec-fin? ud (fx* n n)))
+                   (res/Some (vec ld ud (la/lufactor-piv lu)))
+                   (res/None)))))))))))
+
+  ;; Inner forward-substitution row dot acc - sum_{j < i} L[row + j] * z[j] (ascending j for #505 BCE).
+  (def- lu-fwd-row ((ld f64-vec) (z &f64-vec) (row i64) (j i64) (i i64) (acc f64)) -> f64
+    (if (fx>= j i) acc
+      (lu-fwd-row ld z row (fx+ j 1) i (f64- acc (f64* (f64-vec-ref ld (fx+ row j)) (f64-vec-ref z j))))))
+
+  ;; Forward substitution with unit lower factor L on permuted b into fresh z.
+  (def- lu-fwd ((ld f64-vec) (piv i64-vec) (b f64-vec) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) z
+      (let* ((bi (f64-vec-ref b (i64-vec-ref piv i)))
+             (zi (lu-fwd-row ld z (fx* i n) 0 i bi)))
+        (lu-fwd ld piv b (f64-vec-set z i zi) (fx+ i 1) n))))
+
+  ;; Inner back-substitution row dot acc - sum_{j = i+1..n-1} U[row + j] * x[j] (ascending j for #505 BCE).
+  (def- lu-bwd-row ((ud f64-vec) (x &f64-vec) (row i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (lu-bwd-row ud x row (fx+ j 1) n (f64- acc (f64* (f64-vec-ref ud (fx+ row j)) (f64-vec-ref x j))))))
+
+  ;; Back substitution with upper factor U in place over z (ascending k = 0..n-1 with i = top - k).
+  (def- lu-bwd ((ud f64-vec) (x !f64-vec) (k i64) (top i64) (n i64)) -> f64-vec
+    (if (fx>= k n) x
+      (let* ((i (fx- top k)) (row (fx* i n))
+             (acc (lu-bwd-row ud x row (fx+ i 1) n (f64-vec-ref x i)))
+             (xi (f64/ acc (f64-vec-ref ud (fx+ row i)))))
+        (lu-bwd ud (f64-vec-set x i xi) (fx+ k 1) top n))))
+
+  ;; Solves M x = b in place in one n-lane vector (reusing z for x; zero second allocation, #505 BCE inner loops).
+  (def- lu-apply ((lu Lu) (b f64-vec) (n i64)) -> f64-vec
+    (lu-bwd (at lu 1) (lu-fwd (at lu 0) (at lu 2) b (f64-vec-make n 0.0) 0 n) 0 (fx- n 1) n))
+
+  ;; Fused error-norm sum of squares on k4 against y and yn with zero scale-vector allocation.
+  (def- err-sq-vec ((e f64-vec) (y f64-vec) (yn f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let* ((ei (f64-vec-ref e i))
+             (yi (f64-vec-ref y i)) (ay (if (f64< yi 0.0) (f64- 0.0 yi) yi))
+             (y1i (f64-vec-ref yn i)) (ay1 (if (f64< y1i 0.0) (f64- 0.0 y1i) y1i))
+             (mx (if (f64> ay ay1) ay ay1))
+             (s (f64+ atol (f64* mx rtol)))
+             (q (if (and (f64= ei 0.0) (f64= s 0.0)) 0.0 (f64/ ei s))))
+        (err-sq-vec e y yn rtol atol (fx+ i 1) n (f64+ acc (f64* q q))))))
+
+  ;; Cold acceptance output emission for general-dimension RODAS3 when t-eval is empty or hits (tc, tn].
+  (def- ros-gen-emit ((pb Pb) (out Out) (tc f64) (tn f64) (ah f64) (hn f64) (rejl bool) (rejm bool)
+                      (y f64-vec) (f0 f64-vec) (jm f64-vec) (dfdt f64-vec) (yn f64-vec) (fnew f64-vec)
+                      (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((n (at pb 7)) (te (at pb 5)) (te-len (at pb 6)) (cfg (at pb 3))
+           (ti (at out 0)) (nr (at out 1)) (rows (at out 2)) (ts (at out 3)))
+      (if (fx= te-len 0)
+        (let ((nr1 (fx+ nr 1)))
+          (if (fx> (fx* nr1 n) (oc/ode-max-out))
+            (pack-out out n 4 nfev njev nlu nacc nrej)
+            (ros-loop-gen pb (vec ti nr1 (cons yn rows) (cons (f64- tn 0.0) ts))
+                          tn hn nil nil nil yn fnew jm dfdt nfev njev nlu (fx+ nacc 1) nrej)))
+        (let* ((em (emit te te-len ti (f64-vec-ref cfg 1) tc y f0 tn yn fnew rows ts nr))
+               (nr1 (at em 1)))
+          (cond
+            ((not (new-rows-finite-p (at em 2) (fx- nr1 nr) n))
+             (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt nfev njev nlu nacc (fx+ nrej 1)))
+            ((fx> (fx* nr1 n) (oc/ode-max-out)) (pack-out out n 4 nfev njev nlu nacc nrej))
+            (t (ros-loop-gen pb em tn hn nil nil nil yn fnew jm dfdt nfev njev nlu (fx+ nacc 1) nrej)))))))
+
+  ;; Executes the 4 RODAS3 stages for general dimensions using exact AVX2+FMA3 f64-vec-axpy and in-place lu-apply.
+  (def- ros-gen-step ((pb Pb) (out Out) (lu Lu) (tc f64) (tn f64) (h f64) (rejl bool) (rejm bool)
+                      (y f64-vec) (f0 f64-vec) (jm f64-vec) (dfdt f64-vec)
+                      (nfev i64) (njev i64) (nlu1 i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((f (at pb 0)) (cfg (at pb 3)) (n (at pb 7)) (ah (absf h))
+           (hi (f64/ 1.0 h)) (nhi (f64- 0.0 hi)) (tnh (f64+ tc h))
+           (k1 (lu-apply lu (f64-vec-axpy (f64* h 0.5) dfdt f0) n))
+           (k2 (lu-apply lu (let (((r !f64-vec) (f64-vec-axpy (f64* 4.0 hi) k1 f0))) (f64-vec-axpy (f64* h 1.5) dfdt r)) n))
+           (y3 (f64-vec-axpy 2.0 k1 y)))
+      (if (not (vec-fin? y3 n))
+        (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt nfev njev nlu1 nacc (fx+ nrej 1))
+        (let ((f3 (f tnh y3)))
+          (if (not (and (fx= (f64-vec-len f3) n) (vec-fin? f3 n)))
+            (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt (fx+ nfev 1) njev nlu1 nacc (fx+ nrej 1))
+            (let* ((k3 (lu-apply lu (let (((r !f64-vec) (f64-vec-axpy hi k1 f3))) (f64-vec-axpy nhi k2 r)) n))
+                   (y4 (f64-vec-axpy 1.0 k3 y3)))
+              (if (not (vec-fin? y4 n))
+                (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt (fx+ nfev 1) njev nlu1 nacc (fx+ nrej 1))
+                (let ((f4 (f tnh y4)))
+                  (if (not (and (fx= (f64-vec-len f4) n) (vec-fin? f4 n)))
+                    (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt (fx+ nfev 2) njev nlu1 nacc (fx+ nrej 1))
+                    (let* ((rhs4 (let* (((r1 !f64-vec) (f64-vec-axpy hi k1 f4)) ((r2 !f64-vec) (f64-vec-axpy nhi k2 r1)))
+                                   (f64-vec-axpy (f64* (f64/ -8.0 3.0) hi) k3 r2)))
+                           (k4 (lu-apply lu rhs4 n))
+                           (yn (f64-vec-axpy 1.0 k4 y4))
+                           (nfev2 (fx+ nfev 2)))
+                      (if (not (and (vec-fin? k4 n) (vec-fin? yn n)))
+                        (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt nfev2 njev nlu1 nacc (fx+ nrej 1))
+                        (let* ((rtol (f64-vec-ref cfg 2)) (atol (f64-vec-ref cfg 3))
+                               (ss (err-sq-vec k4 y yn rtol atol 0 n 0.0))
+                               (en (if (or (and (fin? ss) (f64> ss 1.0e-280)) (f64= ss 0.0))
+                                     (f64/ (f64sqrt ss) (f64sqrt (f64 n)))
+                                     (oc/err-norm k4 y yn rtol atol)))
+                               (err (maxf 1.0e-10 en)))
+                          (if (and (fin? err) (not (f64> err 1.0)))
+                            (let ((fnew (f tn yn)))
+                              (if (not (and (fx= (f64-vec-len fnew) n) (vec-fin? fnew n)))
+                                (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.25)) t rejl t y f0 jm dfdt (fx+ nfev2 1) njev nlu1 nacc (fx+ nrej 1))
+                                (let* ((fac (minf 6.0 (maxf 0.2 (f64/ 0.9 (cbrt err)))))
+                                       (hn0 (f64* ah fac))
+                                       (hn (if rejl (minf hn0 ah) hn0))
+                                       (te-len (at pb 6)) (ti (at out 0)))
+                                  (if (and (fx> te-len 0)
+                                           (or (fx>= ti te-len)
+                                               (f64> (f64* (f64-vec-ref cfg 1) (f64- (f64-vec-ref (at pb 5) ti) tn)) 0.0)))
+                                    (ros-loop-gen pb out tn hn nil nil nil yn fnew jm dfdt (fx+ nfev2 1) njev nlu1 (fx+ nacc 1) nrej)
+                                    (ros-gen-emit pb out tc tn ah hn rejl rejm y f0 jm dfdt yn fnew (fx+ nfev2 1) njev nlu1 nacc nrej)))))
+                            (let ((rf (if (fin? err) (maxf 0.2 (f64/ 0.9 (cbrt err))) 0.2)))
+                              (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 rf)) t rejl t y f0 jm dfdt nfev2 njev nlu1 nacc (fx+ nrej 1))))))))))))))))
+
+  ;; Outer RODAS3 loop for general dimensions (n = 1 and n >= 3).
+  (def- ros-loop-gen ((pb Pb) (out Out) (tc f64) (h0 f64) (rejl bool) (rejm bool) (has-j bool)
+                      (y f64-vec) (f0 f64-vec) (jm f64-vec) (dfdt f64-vec)
+                      (nfev i64) (njev i64) (nlu i64) (nacc i64) (nrej i64)) -> oc/OdeResult
+    (let* ((cfg (at pb 3)) (n (at pb 7)) (t1 (f64-vec-ref cfg 0)) (dir (f64-vec-ref cfg 1))
+           (mins (min-step tc))
+           (habs0 (minf h0 (f64-vec-ref cfg 4))))
+      (cond
+        ((not (f64< (f64* dir (f64- tc t1)) 0.0)) (pack-out out n 0 nfev njev nlu nacc nrej))
+        ((fx>= (fx+ nacc nrej) (at pb 4)) (pack-out out n 1 nfev njev nlu nacc nrej))
+        ((not (f64> habs0 mins)) (pack-out out n 2 nfev njev nlu nacc nrej))
+        ((not has-j)
+         (match (jacobian (at pb 0) (at pb 1) (at pb 2) tc y f0 (f64-vec-ref cfg 3) n)
+           ((res/None) (pack-out out n 3 nfev njev nlu nacc nrej))
+           ((res/Some jd)
+            (ros-loop-gen pb out tc (f64+ h0 0.0) rejl rejm t y f0 (at jd 0) (at jd 1)
+                          (fx+ nfev (at jd 2)) (fx+ njev 1) nlu nacc nrej))))
+        (t
+         (let* ((tn0 (f64+ tc (f64* dir habs0)))
+                (tn (if (f64> (f64* dir (f64- tn0 t1)) 0.0) t1 tn0))
+                (h (f64- tn tc)) (ah (absf h)) (nlu1 (fx+ nlu 1)))
+           (match (factor jm h n)
+             ((res/None)
+              (ros-loop-gen pb out tc (f64* ah (if rejm 0.1 0.5)) t rejl t y f0 jm dfdt nfev njev nlu1 nacc (fx+ nrej 1)))
+             ((res/Some lu)
+              (ros-gen-step pb out lu tc tn h rejl rejm y f0 jm dfdt nfev njev nlu1 nacc nrej))))))))
+
+  ;; Emits the t-eval lanes equal to t0 as copies of y0.
+  (def- emit-start ((te f64-vec) (i i64) (t0 f64) (y0 f64-vec) (rows (list f64-vec)) (ts (list f64)))
+      -> (tuple i64 (list f64-vec) (list f64))
+    (if (or (fx>= i (f64-vec-len te)) (not (f64= (f64-vec-ref te i) t0)))
+      (vec i rows ts)
+      (emit-start te (fx+ i 1) t0 y0 (cons y0 rows) (cons t0 ts))))
+
+  ;; Packs invariant f64 integration options [t1 dir rtol atol max-step] into one flat f64-vec.
+  (def- make-cfg ((t1 f64) (dir f64) (opts oc/OdeOpts)) -> f64-vec
+    (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 5 0.0)
+      0 t1) 1 dir) 2 (oc/odeopts-rtol opts)) 3 (oc/odeopts-atol opts)) 4 (oc/odeopts-max-step opts)))
+
+  ;; Shared driver for both Jacobian modes.
+  (def- run ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
+      -> (res/Result oc/OdeResult str)
+    (match (oc/check-opts opts t0 t1 y0 (stiff-max-dim))
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (match (oc/check-teval te t0 t1 n)
+         ((res/Err e) (res/Err e))
+         ((res/Ok te-len)
+          (let* ((dir (if (f64< t1 t0) -1.0 1.0))
+                 (s0 (if (fx= te-len 0) (vec 0 (list y0) (list t0)) (emit-start te 0 t0 y0 nil nil)))
+                 (nr0 (len (at s0 1)))
+                 (out0 (vec (at s0 0) nr0 (at s0 1) (at s0 2)))
+                 (pb (vec f jf jac-p (make-cfg t1 dir opts) (oc/odeopts-max-steps opts) te te-len n)))
+            (match (oc/call-rhs f t0 y0 n)
+              ((res/None) (res/Ok (pack-out out0 n 3 1 0 0 0 0)))
+              ((res/Some f0)
+               (let* ((fs (oc/odeopts-first-step opts))
+                      (hs (if (or (f64> fs 0.0) (f64= t0 t1))
+                            (cons (res/Some fs) 0)
+                            (oc/select-initial-step f t0 y0 t1 (oc/odeopts-max-step opts) f0 dir 2.0
+                                                    (oc/odeopts-rtol opts) (oc/odeopts-atol opts)))))
+                 (match (car hs)
+                   ((res/None) (res/Ok (pack-out out0 n 3 (fx+ 1 (cdr hs)) 0 0 0 0)))
+                   ((res/Some h0)
+                    (let ((h0f (f64+ h0 0.0)) (nfev0 (fx+ 1 (cdr hs))))
+                      (res/Ok (cond
+                                ((fx= n 2) (ros-loop2 pb out0 (f64-vec-make 7 0.0) t0 h0f nil nil nil y0 f0 nfev0 0 0 0 0))
+                                ((fx= n 3) (ros-loop3 pb out0 (f64-vec-make 13 0.0) (f64-vec-make 12 0.0) t0 h0f nil nil nil y0 f0 nfev0 0 0 0 0))
+                                (t (ros-loop-gen pb out0 t0 h0f nil nil nil y0 f0
+                                                 (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) nfev0 0 0 0 0))))))))))))))))
+
+  ;; Integrates a stiff system y' = f(t, y) from t0 to t1 with RODAS3, using a forward-difference Jacobian
+  ;; (n extra calls per step) and returning states at t-eval (or every accepted step when t-eval is empty).
+  (def rosenbrock ((f oc/OdeFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
+      -> (res/Result oc/OdeResult str)
+    (run f (lambda ((tc f64) (y f64-vec)) -> f64-vec y) nil t0 t1 y0 te opts))
+
+  ;; Integrates a stiff system with RODAS3 and a user Jacobian jac(t, y) (flat row-major n x n df/dy).
+  (def rosenbrock-jac ((f oc/OdeFn) (jac oc/JacFn) (t0 f64) (t1 f64) (y0 f64-vec) (te f64-vec) (opts oc/OdeOpts))
+      -> (res/Result oc/OdeResult str)
+    (run f jac t t0 t1 y0 te opts)))

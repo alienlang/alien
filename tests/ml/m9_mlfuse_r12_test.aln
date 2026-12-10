@@ -1,0 +1,560 @@
+;;; tests/ml/m9_mlfuse_r12_test.aln -- Regression & soundness suite for ML Fusion, GPU-FE, Checkpointing & Core Ops (R12)
+;;;
+;;; Covers all fixes across:
+;;;   1. gpu_ir.aln + defkernel + pytree_uniq macro sandbox coexistence & BigInt fmt-lit-val
+;;;   2. cpu_emit.aln BigInt literals, smem count <= 0 rejection, float div-ceil rejection, ident escaping
+;;;   3. ckpt.aln BigInt schema_version/meta.json/bool-pack, safetensors bounds/truncation/dups/ID parity, atomic save cleanup
+;;;   4. gpu_bank_check.aln loop back-edge div-returned & cp.async, 0-trip loop cp.async, cast bool, i32 wrap, u64 lit, neg smem
+;;;   5. bin_codec.aln IEEE-754 RNE tie/subnormal/overflow torture & vec pack/unpack parity
+;;;   6. fuse.aln, gpu_fe.aln, optim.aln, lora.aln, mixed_precision.aln, nn.aln, shape.aln, graph.aln
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.shape :as shx)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.graph :as gr)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.gpu_bank_check :as gbc)
+(import ml.cpu_emit :as ce)
+(import ml.fuse :as fu)
+(import ml.ckpt :as ckpt)
+(import ml.optim :as opt)
+(import ml.lora :as lr)
+(import ml.mixed_precision :as mp)
+(import ml.nn :as nn)
+(import ml.defkernel :as dk)
+(import ml.pytree_uniq :as pu)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises an error when cond is false.
+(def- assert-true ((msg str) (cond bool)) -> bool
+  (if cond
+    t
+    (error (cat "ASSERTION FAILED: " msg))))
+
+;; Raises an error when expected and actual are not structurally equal.
+(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED [" msg "]: expected " (format-sexp expected)
+                ", got " (format-sexp actual)))))
+
+;; Unwraps (ok . val) or raises an error.
+(def- assert-ok ((msg str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED [" msg "]: expected ok, got " (format-sexp res)))))
+
+;; Asserts that res is (err . _) and returns the error message.
+(def- assert-err ((msg str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'err))
+    (cdr res)
+    (error (cat "ASSERTION FAILED [" msg "]: expected err, got " (format-sexp res)))))
+
+;; Asserts that thunk throws an error caught by xa-try.
+(def- assert-throws! ((msg str) (thunk (fn () any))) -> bool !try
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'err))
+      t
+      (error (cat "ASSERTION FAILED [" msg "]: expected throw, got " (format-sexp r))))))
+
+;; Builds a raw .safetensors blob from header JSON string and raw payload bytes.
+(def- make-raw-st ((hdr str) (payload str)) -> str
+  (cat (bytes-u64 (len hdr)) hdr payload))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: gpu_ir + defkernel + pytree_uniq coexistence & BigInt formatting
+;; ---------------------------------------------------------------------------
+
+;; Smoke kernel using defkernel in the same compilation unit as pytree_uniq.
+(dk/defkernel k-r12-coexist
+  ((x (slice f32 global))
+   (out (slice f32 global mut))
+   (n i64))
+  (:block (32 1 1))
+  (let ((i i64 (cast i64 (tid-x))))
+    (if (< i n)
+      (put! out i (+ (at x i) 1.0)))))
+
+;; Tests gpu_ir BigInt bool formatting and defkernel + pytree_uniq coexistence.
+(def- test-section1-gpu-ir! () -> bool !io
+  (let* ((k (k-r12-coexist))
+         (_v (assert-ok "defkernel verified alongside pytree_uniq" (gv/verify-kernel k)))
+         (t1 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (fl (pu/pytree-flatten (list t1)))
+         (_rb (assert-ok "pytree_uniq unflatten" (pu/pytree-unflatten (cdr fl) (car fl))))
+         (big-nz (* 4294967296 4294967296))
+         (k-big (ir/make-girkernel
+                  "k_big_bool"
+                  nil 1 1 1 nil nil t
+                  (list (ir/s-let "b1" 'bool (ir/e-lit 'bool big-nz))
+                        (ir/s-let "b0" 'bool (ir/e-lit 'bool 0)))))
+         (fmt (ir/gir-format k-big)))
+    (assert-true "gir-format handles BigInt nonzero bool as t" (s/contains fmt "(lit bool t)"))
+    (assert-true "gir-format handles 0 bool as nil" (s/contains fmt "(lit bool nil)")))
+  (print "  [PASS] Section 1: gpu_ir BigInt fmt-lit-val & defkernel+pytree_uniq coexistence")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 2: cpu_emit BigInt literals, smem bounds, float div-ceil, escaping
+;; ---------------------------------------------------------------------------
+
+;; Tests cpu_emit edge cases for BigInts, negative/zero smem, float div-ceil, and identifier collisions.
+(def- test-section2-cpu-emit! () -> bool !io
+  (let* ((big-nz (* 4294967296 4294967296))
+         (big-u64 (+ (* 4294967296 2147483648) 7))
+         (k-big (ir/make-girkernel
+                  "k_ce_big"
+                  nil 1 1 1 nil nil t
+                  (list (ir/s-let "b" 'bool (ir/e-lit 'bool big-nz))
+                        (ir/s-let "u" 'u64 (ir/e-lit 'u64 big-u64))
+                        (ir/s-let "i" 'i64 (ir/e-lit 'i64 (- 0 big-u64))))))
+         (code (assert-ok "emit-c11 handles BigInt bool/i64/u64 literals" (ce/emit-c11 k-big))))
+    (assert-true "BigInt bool emits 1u" (s/contains code "((uint8_t)1u)"))
+    (assert-true "BigInt u64 emits exact hex" (s/contains code "0x8000000000000007ull")))
+
+  ;; Zero and negative smem counts must be rejected cleanly.
+  (let ((k-smem0 (ir/make-girkernel "k_sm0" nil 1 1 1 (list (ir/make-girsmem "s" 'f32 0)) nil t nil))
+        (k-smemn (ir/make-girkernel "k_smn" nil 1 1 1 (list (ir/make-girsmem "s" 'f32 -4)) nil t nil)))
+    (assert-err "emit-c11 rejects smem count == 0" (ce/emit-c11 k-smem0))
+    (assert-err "emit-c11 rejects smem count < 0" (ce/emit-c11 k-smemn)))
+
+  ;; Float div-ceil must be rejected cleanly.
+  (let ((k-fdc (ir/make-girkernel
+                 "k_fdc"
+                 nil 1 1 1 nil nil t
+                 (list (ir/s-let "x" 'f32 (ir/e-binop 'f32 'div-ceil (ir/e-lit 'f32 4.0) (ir/e-lit 'f32 2.0)))))))
+    (assert-err "emit-c11 rejects float div-ceil" (ce/emit-c11 k-fdc)))
+
+  ;; Colliding sanitized identifiers (a-b, a_b, a_b_0) must stay distinct in generated C11.
+  (let* ((k-esc (assert-ok "parse colliding idents"
+                  (fe/parse-kernel
+                    '(def-kernel k-esc
+                       ((a-b (slice f32 global))
+                        (a_b (slice f32 global))
+                        (a_b_0 (slice f32 global mut)))
+                       (:block (32 1 1))
+                       (let ((i i64 (cast i64 (tid-x))))
+                         (put! a_b_0 i (+ (at a-b i) (at a_b i))))))))
+         (code (assert-ok "emit-c11 colliding idents" (ce/emit-c11 k-esc))))
+    (assert-true "contains _sp_a_b" (s/contains code "_sp_a_b "))
+    (assert-true "contains _sp_a_b_0" (s/contains code "_sp_a_b_0 "))
+    (assert-true "contains _sp_a_b_0_0" (s/contains code "_sp_a_b_0_0 ")))
+  (print "  [PASS] Section 2: cpu_emit BigInt literals, smem bounds, float div-ceil, identifier escaping")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 3: ckpt BigInt traps, safetensors bounds/truncation/dups & ID parity
+;; ---------------------------------------------------------------------------
+
+;; Tests ckpt BigInt safety, all-dtype ID parity, adversarial safetensors, and atomic save validation.
+(def- test-section3-ckpt! () -> bool (!io !fs !fs-ro !exec !try)
+  ;; 3a. All-dtype roundtrip + exact 120-bit tensor-id parity + odd lengths + escapes.
+  (let* ((nanv (num/f64-nan))
+         (t-f32 (ten/tensor-from-f32-list '(5) (list -0.0 0.0 1.5 -3.25 nanv)))
+         (t-f64 (ten/tensor-from-f64-list '(4) (list -0.0 1.23456789012345 (num/f64-inf) nanv)))
+         (t-f16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) '(-2.5 0.0 1.25)) 'f16)))
+         (t-bf16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) '(-1.0 0.5 64.0)) 'bf16)))
+         (t-i32 (ten/tensor-from-i32-list '(3) '(-2147483648 0 2147483647)))
+         (t-i64 (ten/tensor-from-i64-list '(3) '(-1152921504606846976 42 1152921504606846975)))
+         (t-bool (ten/tensor-from-bool-list '(5) '(t nil t t nil)))
+         ;; Non-contiguous transposed view tests the fallback list-packing path too.
+         (t-view (ten/t-transpose (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)) 0 1))
+         ;; Bool tensor with BigInt value inside a manually crafted pure-buf pvec (no fx= trap).
+         (big-nz (* 4294967296 4294967296))
+         (t-big-bool (ten/make-tensor 1 2 'bool '(2) '(1) 0
+                                      (list 'pure-buf (pvec-push (pvec-push (pvec-empty) big-nz) 0))
+                                      (list 'const)))
+         (tmap (map "f32" t-f32 "f64" t-f64 "f16" t-f16 "bf16" t-bf16
+                    "i32" t-i32 "i64" t-i64 "b" t-bool "v" t-view "bb" t-big-bool))
+         (meta (map "plain" "ascii_only" "esc" "a\"b\\c\nd\te" "ctrl" (bytes-byte 1)))
+         (enc (assert-ok "safetensors-encode all dtypes + BigInt bool" (ckpt/safetensors-encode tmap meta)))
+         (dec (assert-ok "safetensors-decode all dtypes" (ckpt/safetensors-decode enc)))
+         (dm (car dec))
+         (dmeta (cdr dec)))
+    ;; Exact 120-bit tensor-id parity between tensor-from-*-list and direct pvec decode!
+    (assert-eq "f32 120-bit ID parity" (ten/tensor-id t-f32) (ten/tensor-id (get dm "f32")))
+    (assert-eq "f64 120-bit ID parity" (ten/tensor-id t-f64) (ten/tensor-id (get dm "f64")))
+    (assert-eq "i32 120-bit ID parity" (ten/tensor-id t-i32) (ten/tensor-id (get dm "i32")))
+    (assert-eq "i64 120-bit ID parity" (ten/tensor-id t-i64) (ten/tensor-id (get dm "i64")))
+    (assert-eq "bool 120-bit ID parity" (ten/tensor-id t-bool) (ten/tensor-id (get dm "b")))
+    (assert-eq "transposed view decoded values" '(1.0 4.0 2.0 5.0 3.0 6.0) (ten/tensor-to-list (get dm "v")))
+    (assert-eq "BigInt bool decoded values" '(t nil) (ten/tensor-to-list (get dm "bb")))
+    (assert-eq "metadata plain roundtrip" "ascii_only" (get dmeta "plain"))
+    (assert-eq "metadata escaped roundtrip" "a\"b\\c\nd\te" (get dmeta "esc"))
+    (assert-eq "metadata ctrl roundtrip" (bytes-byte 1) (get dmeta "ctrl")))
+
+  ;; 3b. Adversarial safetensors truncation, overflow, duplicate-key, and inside-span zero-tensor checks.
+  (assert-err "reject <8 bytes" (ckpt/safetensors-decode "1234567"))
+  (assert-err "reject header len 0" (ckpt/safetensors-decode (bytes-u64 0)))
+  (assert-err "reject hi != 0 header len" (ckpt/safetensors-decode (cat (bytes-u32 2) (bytes-u32 1) "{}")))
+  (assert-err "reject header len > total" (ckpt/safetensors-decode (cat (bytes-u64 100) "{}")))
+  (assert-err "reject zero-size tensor inside another tensor span"
+              (ckpt/safetensors-decode
+                (make-raw-st
+                  "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"z\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[4,4]}}"
+                  (cat (bytes-u32 0) (bytes-u32 0)))))
+  (assert-err "reject unicode-escaped duplicate key"
+              (ckpt/safetensors-decode
+                (make-raw-st
+                  "{\"a\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]},\"\\u0061\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[0,0]}}"
+                  "")))
+  (assert-err "reject I64 outside 61-bit fixnum"
+              (ckpt/safetensors-decode
+                (make-raw-st
+                  "{\"x\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[0,8]}}"
+                  (cat (bytes-u32 0) (bytes-u32 2147483648)))))
+
+  ;; 3c. ckpt-load-resumable BigInt schema_version / BigInt step / negative step / save bad opt-state key.
+  (let* ((tmp (sh/mktemp-dir "m9-r12-ckpt"))
+         (ok-params (map "w" (ten/tensor-from-f32-list '(2) '(1.0 2.0))))
+         (_bad-opt (assert-err "ckpt-save-resumable rejects non-string opt key without crashing"
+                               (ckpt/ckpt-save-resumable tmp 1 ok-params
+                                                         (map "step" 1 "m" (map 'bad-sym (ten/tensor-zeros '(2) 'f32)) "v" (map))
+                                                         '(1 . 2) 0)))
+         (_sv (assert-ok "ckpt-save-resumable valid step 5"
+                         (ckpt/ckpt-save-resumable tmp 5 ok-params nil '(11 . 22) 100)))
+         (meta-path (sh/path-join (sh/path-join tmp "ckpt-5") "meta.json"))
+         ;; Overwrite meta.json with BigInt schema_version (previously crashed with fx= trap!).
+         (_w1 (sh/write-atomic meta-path
+                "{\"data_offset\":0,\"opt_step\":0,\"rng_k0\":1,\"rng_k1\":2,\"schema_version\":9999999999999999999999999999,\"step\":5}"
+                nil))
+         (_e1 (assert-err "ckpt-load-resumable rejects BigInt schema_version cleanly"
+                          (ckpt/ckpt-load-resumable tmp)))
+         ;; Overwrite meta.json with BigInt step outside 61-bit fixnum.
+         (_w2 (sh/write-atomic meta-path
+                "{\"data_offset\":0,\"opt_step\":0,\"rng_k0\":1,\"rng_k1\":2,\"schema_version\":1,\"step\":9999999999999999999999999999}"
+                nil))
+         (_e2 (assert-err "ckpt-load-resumable rejects BigInt step cleanly"
+                          (ckpt/ckpt-load-resumable tmp)))
+         ;; Overwrite meta.json with negative step.
+         (_w3 (sh/write-atomic meta-path
+                "{\"data_offset\":0,\"opt_step\":0,\"rng_k0\":1,\"rng_k1\":2,\"schema_version\":1,\"step\":-1}"
+                nil))
+         (_e3 (assert-err "ckpt-load-resumable rejects negative step cleanly"
+                          (ckpt/ckpt-load-resumable tmp))))
+    (sh/rm-rf tmp))
+  (print "  [PASS] Section 3: ckpt BigInt traps, all-dtype ID parity, adversarial safetensors, resumable safety")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 4: gpu_bank_check soundness (back-edges, div-return, cast, i32 wrap)
+;; ---------------------------------------------------------------------------
+
+;; Parses ast (and optionally verifies uniformity via gv/verify-kernel) then runs analyze-kernel-smem-banks.
+(def- bank-check-ast ((label str) (ast any) (verify-p bool)) -> any
+  (let* ((k0 (assert-ok (cat label " parse") (fe/parse-kernel ast)))
+         (k (if verify-p (assert-ok (cat label " verify") (gv/verify-kernel k0)) k0)))
+    (assert-ok (cat label " analyze") (gbc/analyze-kernel-smem-banks k))))
+
+;; Tests all new gpu_bank_check soundness fixes.
+(def- test-section4-bank-check! () -> bool !io
+  ;; 4a. Loop back-edge divergent return deadlock: sync-threads on iter 1 deadlocks!
+  ;; Note: gpu_verify itself rejects this too, so construct the uniform s-while directly on parsed GirKernel.
+  (let* ((k-raw (assert-ok "parse loop-div-ret"
+                  (fe/parse-kernel
+                    '(def-kernel loop-div-ret
+                       ((out (slice f32 global mut)))
+                       (:block (32 1 1) :smem ((sa f32 32)))
+                       (let ((i i32 0) (tid i32 (tid-x)))
+                         (while (< i 4)
+                           (shared-put! sa tid 1.0)
+                           (sync-threads)
+                           (if (< tid 16) (return))
+                           (set! i (+ i 1)))
+                         (put! out (cast i64 tid) 0.0))))))
+         ;; Mark the outer s-while uniform (simulating a uniform loop whose body has divergent return).
+         (body (ir/girkernel-body k-raw))
+         (s0 (nth 0 body))
+         (s1 (nth 1 body))
+         (sw (nth 2 body))
+         (sw-unif (ir/s-while (nth 1 sw) (nth 2 sw) t))
+         (k-unif (ir/gir-with-body k-raw (list s0 s1 sw-unif (nth 3 body))))
+         (rep (assert-ok "analyze loop-div-ret" (gbc/analyze-kernel-smem-banks k-unif))))
+    (assert-eq "loop back-edge div-return catches barrier deadlock" nil (get rep "bar-uniform-ok"))
+    (assert-eq "pass-2 back-edge does not double-count SMEM accesses" 1 (get rep "total-accesses")))
+
+  ;; 4b. Loop back-edge leaked cp.async before sync-threads on iter 1.
+  (let* ((k-raw (assert-ok "parse loop-cp-leak"
+                  (fe/parse-kernel
+                    '(def-kernel loop-cp-leak
+                       ((a (slice f32 global)) (out (slice f32 global mut)))
+                       (:block (32 1 1) :smem ((sa f32 32)))
+                       (let ((i i32 0) (tid i32 (tid-x)))
+                         (while (< i 4)
+                           (sync-threads)
+                           (cp-async sa tid a (cast i64 tid))
+                           (set! i (+ i 1)))
+                         (cp-async-commit)
+                         (cp-async-wait 0)
+                         (put! out (cast i64 tid) (shared-at sa tid)))))))
+         (body (ir/girkernel-body k-raw))
+         (sw (nth 2 body))
+         (sw-unif (ir/s-while (nth 1 sw) (nth 2 sw) t))
+         (k-unif (ir/gir-with-body k-raw (list (nth 0 body) (nth 1 body) sw-unif
+                                               (nth 3 body) (nth 4 body) (nth 5 body))))
+         (rep (assert-ok "analyze loop-cp-leak" (gbc/analyze-kernel-smem-banks k-unif))))
+    (assert-eq "loop back-edge cp.async leak caught before sync-threads" nil (get rep "cp-async-ok")))
+
+  ;; 4c. Zero-trip loop cannot mask pre-loop leaked cp.async.
+  (let ((rep (bank-check-ast "zero-trip-cp-leak"
+               '(def-kernel zero-trip-cp-leak
+                  ((a (slice f32 global)) (out (slice f32 global mut)) (n i32))
+                  (:block (32 1 1) :smem ((sa f32 32)))
+                  (let ((i i32 0) (tid i32 (tid-x)))
+                    (cp-async sa tid a (cast i64 tid))
+                    (while (< i n)
+                      (cp-async-commit)
+                      (cp-async-wait 0)
+                      (set! i (+ i 1)))
+                    (sync-threads)
+                    (put! out (cast i64 tid) (shared-at sa tid))))
+               nil)))
+    (assert-eq "0-trip loop does not mask pre-loop cp.async leak" nil (get rep "cp-async-ok")))
+
+  ;; 4d. Valid pipelined cp.async loop still passes cleanly.
+  (let ((rep (bank-check-ast "valid-pipelined-cp"
+               '(def-kernel valid-pipelined-cp
+                  ((a (slice f32 global)) (out (slice f32 global mut)))
+                  (:block (32 1 1) :smem ((sa f32 32)))
+                  (let ((i i32 0) (tid i32 (tid-x)))
+                    (while (< i 4)
+                      (cp-async sa tid a (cast i64 tid))
+                      (cp-async-commit)
+                      (cp-async-wait 0)
+                      (sync-threads)
+                      (set! i (+ i 1)))
+                    (put! out (cast i64 tid) (shared-at sa tid))))
+               t)))
+    (assert-eq "valid cp.async loop cp-async-ok" t (get rep "cp-async-ok"))
+    (assert-eq "valid cp.async loop bar-uniform-ok" t (get rep "bar-uniform-ok"))
+    (assert-eq "valid cp.async loop oob-count == 0" 0 (get rep "oob-count")))
+
+  ;; 4e. cast bool narrowing must not allow false-negative OOB (runtime idx = 100 on smem[32]).
+  (let ((rep (bank-check-ast "cast-bool-oob"
+               '(def-kernel cast-bool-oob
+                  ((out (slice f32 global mut)))
+                  (:block (32 1 1) :smem ((sa f32 32)))
+                  (let* ((x i32 100)
+                         (b bool (cast bool x))
+                         (idx i32 (- 101 (cast i32 b))))
+                    (shared-put! sa idx 1.0)
+                    (put! out (cast i64 (tid-x)) 0.0)))
+               nil)))
+    (assert-true "cast bool OOB caught (idx=100 >= 32)" (fx> (get rep "oob-count") 0)))
+
+  ;; 4f. 32-bit signed i32 wrap-around OOB (runtime b = -2094967296, idx = -20 < 0).
+  (let ((rep (bank-check-ast "i32-wrap-oob"
+               '(def-kernel i32-wrap-oob
+                  ((out (slice f32 global mut)))
+                  (:block (32 1 1) :smem ((sa f32 32)))
+                  (let* ((a i32 2000000000)
+                         (b i32 (+ a 200000000))
+                         (idx i32 (/ b 100000000)))
+                    (shared-put! sa idx 1.0)
+                    (put! out (cast i64 (tid-x)) 0.0)))
+               nil)))
+    (assert-true "i32 wrap-around OOB caught (idx=-20 < 0)" (fx> (get rep "oob-count") 0)))
+
+  ;; 4g. Loop induction wrap-around OOB (+ i 2147483647 wraps negative!).
+  (let ((rep (bank-check-ast "loop-wrap-oob"
+               '(def-kernel loop-wrap-oob
+                  ((out (slice f32 global mut)))
+                  (:block (32 1 1) :smem ((sa f32 32)))
+                  (let ((i i32 0))
+                    (while (< i 32)
+                      (shared-put! sa i 1.0)
+                      (set! i (+ i 2147483647)))
+                    (put! out (cast i64 (tid-x)) 0.0)))
+               nil)))
+    (assert-true "loop induction i32 wrap-around OOB caught" (fx> (get rep "oob-count") 0)))
+
+  ;; 4h. Invalid counts and overflowing sizes cannot cancel or wrap to a legal total.
+  (let* ((k-neg (ir/make-girkernel
+                  "k_neg_smem"
+                  nil 32 1 1
+                  (list (ir/make-girsmem "a" 'f32 20000) (ir/make-girsmem "b" 'f32 -15000))
+                  nil t nil))
+         (rep (assert-ok "analyze neg smem" (gbc/analyze-kernel-smem-banks k-neg)))
+         (k-over (ir/girkernel-with-smem k-neg (list (ir/make-girsmem "a" 'f64 288230376151711745))))
+         (over-rep (assert-ok "analyze overflowing smem" (gbc/analyze-kernel-smem-banks k-over))))
+    (assert-eq "negative smem count rejected by smem-bytes-ok" nil (get rep "smem-bytes-ok"))
+    (assert-eq "overflowing smem size rejected by smem-bytes-ok" nil (get over-rep "smem-bytes-ok")))
+
+  (print "  [PASS] Section 4: gpu_bank_check back-edge div-ret/cp.async, cast bool, i32 wrap, neg smem")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 5: bin_codec exact IEEE-754 RNE tie/subnormal/overflow torture
+;; ---------------------------------------------------------------------------
+
+;; Verifies f32-to-bits matches hardware f32-round + f32-rounded-to-bits across every case in xs.
+(def- check-f32-parity-loop ((xs (list f64))) -> bool
+  (if (null xs)
+    t
+    (let* ((v (car xs))
+           (b1 (bc/f32-to-bits v))
+           (b2 (bc/f32-rounded-to-bits (num/f32-round v))))
+      (assert-eq (cat "f32-to-bits parity for " (str v)) b2 b1)
+      (check-f32-parity-loop (cdr xs)))))
+
+;; Verifies direct RNE f32/f16/bf16/f64 bit encoding and LE vec pack/unpack at exact IEEE corners.
+(def- test-section5-bin-codec! () -> bool !io
+  ;; Exact f32 ties and boundaries compared against hardware f32-round + f32-rounded-to-bits.
+  (let* ((p-150 (bc/bits-to-f64 (cons 0 (fxshl (fx- 1023 150) 20))))
+         (p-150-up (bc/bits-to-f64 (cons 1 (fxshl (fx- 1023 150) 20))))
+         (sub-to-norm (f64- (bc/bits-to-f64 (cons 0 (fxshl (fx- 1023 126) 20))) p-150))
+         (flt-mid 3.4028235677973366e+38)
+         (flt-below 3.4028235677973362e+38)
+         (cases (list 0.0 (num/f64-neg-zero) 1.0 -1.0 0.5 -0.5 3.141592653589793
+                      65535.9 65536.0 65536.1 1.52587890625e-5 1.5e-5
+                      p-150 p-150-up (num/f64-neg p-150) (num/f64-neg p-150-up)
+                      sub-to-norm flt-mid flt-below (num/f64-neg flt-mid)
+                      1.0e+100 -1.0e+100 1.0e-100 -1.0e-100
+                      (num/f64-inf) (num/f64-ninf) (num/f64-nan))))
+    (assert-eq "f32 exact tie 2^-150 -> +0" 0 (bc/f32-to-bits p-150))
+    (assert-eq "f32 above tie 2^-150+eps -> min subnormal" 1 (bc/f32-to-bits p-150-up))
+    (assert-eq "f32 subnormal-to-normal tie -> 0x00800000" 8388608 (bc/f32-to-bits sub-to-norm))
+    (assert-eq "f32 FLT_MAX midpoint -> +Inf" 2139095040 (bc/f32-to-bits flt-mid))
+    (assert-eq "f32 1 ULP below midpoint -> FLT_MAX" 2139095039 (bc/f32-to-bits flt-below))
+    (assert-eq "f32 -0.0 -> 0x80000000" 2147483648 (bc/f32-to-bits (num/f64-neg-zero)))
+    (check-f32-parity-loop cases)
+    ;; Pack/unpack f64-vec with subnormals, -0.0, Inf, NaN.
+    (let* ((d-sub (bc/bits-to-f64 (cons 1 0)))
+           (fv64 (f64-vec-from-list (list (num/f64-neg-zero) 0.0 d-sub (num/f64-neg d-sub) 1.5 -1.0e+200 (num/f64-inf) (num/f64-nan))))
+           (packed (bc/pack-f64-vec-le fv64))
+           (unpacked (bc/unpack-f64-vec-le packed)))
+      (assert-eq "f64-vec -0.0 bits" (bc/f64-to-bits (num/f64-neg-zero)) (bc/f64-to-bits (f64-vec-ref unpacked 0)))
+      (assert-eq "f64-vec min subnormal bits" (cons 1 0) (bc/f64-to-bits (f64-vec-ref unpacked 2)))
+      (assert-eq "f64-vec -min subnormal bits" (cons 1 2147483648) (bc/f64-to-bits (f64-vec-ref unpacked 3)))
+      (assert-eq "f64-vec -1e200 bits" (bc/f64-to-bits -1.0e+200) (bc/f64-to-bits (f64-vec-ref unpacked 5)))
+      (assert-true "f64-vec +Inf" (and (num/f64-inf-p (f64-vec-ref unpacked 6)) (f64> (f64-vec-ref unpacked 6) 0.0)))
+      (assert-true "f64-vec NaN" (num/f64-nan-p (f64-vec-ref unpacked 7)))))
+  (print "  [PASS] Section 5: bin_codec IEEE-754 RNE ties, subnormals, overflows, vec roundtrip")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 6: optim, lora, mixed_precision, nn, shape, graph, fuse regressions
+;; ---------------------------------------------------------------------------
+
+;; Tests single-pass optim, fused lora, mixed_precision/nn/shape guards, and graph fast-math.
+(def- test-section6-core-ml! () -> bool (!io !try)
+  ;; 6a. optim: SGD step 0 momentum initialization + step 1 update + nested PyTree + non-finite rejection.
+  (let* ((w0 (ten/tensor-from-f32-list '(2) '(10.0 20.0)))
+         (g0 (ten/tensor-from-f32-list '(2) '(1.0 -2.0)))
+         (tree-p (map "a" w0 "b" (list (vec w0) (cons w0 7))))
+         (tree-g (map "a" g0 "b" (list (vec g0) (cons g0 7))))
+         (s0 (opt/sgd-init tree-p))
+         (r1 (opt/sgd-step tree-p tree-g s0 0.1 0.9 0.0))
+         (r2 (opt/sgd-step (car r1) tree-g (cdr r1) 0.1 0.9 0.0))
+         (b1-a (ten/tensor-to-list (ten/ml-eval-pure (get (opt/sgdstate-bufs (cdr r1)) "a"))))
+         (b2-a (ten/tensor-to-list (ten/ml-eval-pure (get (opt/sgdstate-bufs (cdr r2)) "a"))))
+         (p2-a (ten/tensor-to-list (ten/ml-eval-pure (get (car r2) "a")))))
+    ;; step 0: buf1 = g0 = [1.0, -2.0], p1 = [9.9, 20.2]
+    ;; step 1: buf2 = 0.9*g0 + g0 = [1.9, -3.8], p2 = [9.9 - 0.19, 20.2 + 0.38] = [9.71, 20.58]
+    (assert-eq "SGD step 0 initializes momentum buf to eff-grad" '(1.0 -2.0) b1-a)
+    (assert-true "SGD step 1 updates momentum buf" (num/f64-le (num/f64-abs (f64- (car b2-a) 1.9)) 1.0e-5))
+    (assert-true "SGD step 1 updates param" (num/f64-le (num/f64-abs (f64- (car p2-a) 9.71)) 1.0e-4))
+    (assert-throws! "SGD rejects +Inf lr" (lambda () (opt/sgd-step tree-p tree-g s0 (num/f64-inf) 0.9 0.0)))
+    (assert-throws! "SGD rejects NaN momentum" (lambda () (opt/sgd-step tree-p tree-g s0 0.1 (num/f64-nan) 0.0)))
+    (assert-throws! "SGD rejects +Inf weight-decay" (lambda () (opt/sgd-step tree-p tree-g s0 0.1 0.0 (num/f64-inf))))
+    (let* ((a0 (opt/adamw-init tree-p))
+           (ar1 (opt/adamw-step tree-p tree-g a0 1.0e-2 0.9 0.999 1.0e-8 0.01))
+           (ap1 (ten/tensor-to-list (ten/ml-eval-pure (get (car ar1) "a")))))
+      (assert-eq "AdamW nested PyTree preserves non-tensor leaf" 7 (cdr (nth 1 (get (car ar1) "b"))))
+      (assert-true "AdamW nested PyTree moves weight downward for +grad" (f64< (car ap1) 10.0))
+      (assert-throws! "AdamW rejects +Inf lr" (lambda () (opt/adamw-step tree-p tree-g a0 (num/f64-inf) 0.9 0.999 1.0e-8 0.0)))
+      (assert-throws! "AdamW rejects +Inf eps" (lambda () (opt/adamw-step tree-p tree-g a0 1.0e-3 0.9 0.999 (num/f64-inf) 0.0)))
+      (assert-throws! "AdamW rejects NaN weight-decay" (lambda () (opt/adamw-step tree-p tree-g a0 1.0e-3 0.9 0.999 1.0e-8 (num/f64-nan))))
+      (assert-throws! "cosine-warmup-lr rejects +Inf max-lr" (lambda () (opt/cosine-warmup-lr 0 1 10 (num/f64-inf) 0.0)))))
+
+  ;; 6b. Check fused merges against the dense DAG, including its exact 120-bit tensor IDs.
+  ;; Lazy effective weights use lora-eff attributes and intentionally have different IDs.
+  (let* ((cfg (lr/make-loraconfig 2 3.0 '("w")))
+         (w-pure (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (w-fill (ten/tensor-full '(2 3) 'f32 2.5))
+         (a (ten/tensor-from-f32-list '(2 2) '(0.5 -1.25 2.0 0.75)))
+         (b (ten/tensor-from-f32-list '(2 3) '(1.5 0.25 -0.5 0.75 -1.0 2.0)))
+         (base (map "p.w" w-pure "f.w" w-fill "bias" (ten/tensor-ones '(3) 'f32)))
+         (adp (map "p.w.lora_A" a "p.w.lora_B" b "f.w.lora_A" a "f.w.lora_B" b))
+         (mrg (lr/lora-merge-into-base base adp cfg))
+         (lazy (lr/lora-apply-params base adp cfg))
+         (delta (ops/t-mul (ops/t-matmul a b) (ten/tensor-full '() 'f32 1.5)))
+         (ref-p (ten/ml-eval-pure (ops/t-add w-pure delta)))
+         (ref-f (ten/ml-eval-pure (ops/t-add w-fill delta))))
+    (assert-eq "lora fused merge pure-w bit-exact values" (ten/tensor-to-list ref-p) (ten/tensor-to-list (get mrg "p.w")))
+    (assert-eq "lora lazy pure weight matches fused merge" (ten/tensor-to-list (get mrg "p.w")) (ten/tensor-to-list (ten/ml-eval-pure (get lazy "p.w"))))
+    (assert-eq "lora lazy fill weight matches fused merge" (ten/tensor-to-list (get mrg "f.w")) (ten/tensor-to-list (ten/ml-eval-pure (get lazy "f.w"))))
+    (assert-eq "lora fused merge pure-w exact 120-bit ID" (ten/tensor-id ref-p) (ten/tensor-id (get mrg "p.w")))
+    (assert-eq "lora fused merge fill-w bit-exact values" (ten/tensor-to-list ref-f) (ten/tensor-to-list (get mrg "f.w")))
+    (assert-eq "lora fused merge fill-w exact 120-bit ID" (ten/tensor-id ref-f) (ten/tensor-id (get mrg "f.w"))))
+
+  ;; 6c. mixed_precision & nn guards.
+  (let ((pol (mp/make-bf16-policy))
+        (t2 (ten/tensor-zeros '(2 2) 'f32))
+        (t3 (ten/tensor-zeros '(1 2 4) 'f32))
+        (w4 (ten/tensor-zeros '(4 4) 'f32)))
+    (assert-throws! "autocast-causal-sdpa rejects rank != 4"
+                    (lambda () (mp/autocast-causal-sdpa pol t2 t2 t2)))
+    (assert-throws! "autocast-causal-mha rejects n-heads == 0"
+                    (lambda () (mp/autocast-causal-mha pol w4 w4 w4 w4 0 10000.0 t3)))
+    (assert-throws! "autocast-causal-mha rejects +Inf rope-base"
+                    (lambda () (mp/autocast-causal-mha pol w4 w4 w4 w4 2 (num/f64-inf) t3)))
+    (assert-throws! "grad-scaler-update rejects NaN scale"
+                    (lambda () (mp/grad-scaler-update (mp/make-gradscaler (num/f64-nan) 2.0 0.5 10 0 1.0 1024.0) nil)))
+    (assert-throws! "grad-scaler-update rejects min > max"
+                    (lambda () (mp/grad-scaler-update (mp/make-gradscaler 4.0 2.0 0.5 10 0 16.0 8.0) nil)))
+    (assert-true "grad-scaler-has-nonfinite-p detects NaN in pvec"
+                 (mp/grad-scaler-has-nonfinite-p (pvec-push (pvec-push (pvec-empty) 1.0) (num/f64-nan))))
+    (assert-eq "grad-scaler-has-nonfinite-p finite pvec is nil"
+               nil (mp/grad-scaler-has-nonfinite-p (pvec-push (pvec-empty) 2.5)))
+    (assert-throws! "nn minigpt rejects +Inf rope-base"
+                    (lambda () (nn/init-minigpt (nn/make-minigptcfg 8 4 2 1 8 8 (num/f64-inf) 1.0e-5) '(1 . 2))))
+    (assert-throws! "nn minigpt rejects +Inf eps"
+                    (lambda () (nn/init-minigpt (nn/make-minigptcfg 8 4 2 1 8 8 10000.0 (num/f64-inf)) '(1 . 2))))
+    (assert-throws! "nn causal-mha-fwd rejects +Inf rope-base"
+                    (lambda () (nn/causal-mha-fwd w4 w4 w4 w4 2 (num/f64-inf) t3))))
+
+  ;; 6d. shape.aln matmul/reduce negative & overflow guards.
+  (assert-err "shape-matmul rejects negative dim" (shx/shape-matmul '(-2 3) '(3 4)))
+  (assert-err "shape-matmul rejects >2^50 output overflow" (shx/shape-matmul '(1000000000 1) '(1 1000000000)))
+  (assert-err "shape-reduce rejects negative dim" (shx/shape-reduce '(-2 4) 1 nil))
+
+  ;; 6e. graph.aln fast-math const pvec shortcut & fuse.aln verification.
+  (let* ((g-fm (assert-ok "capture fast-math graph"
+                 (gr/ml-capture "fm_const" 1
+                   (lambda ((ins any)) -> any
+                     (let* ((x (car ins))
+                            (z (ten/tensor-from-f32-list '(4) '(0.0 0.0 0.0 0.0)))
+                            (nz (ten/tensor-from-f32-list '(4) '(1.0 0.0 0.0 0.0)))
+                            (y1 (ops/t-add x z))
+                            (y2 (ops/t-add y1 nz)))
+                       y2))
+                   (list (list "x" 'f32 '(4)))
+                   t)))
+         (opt-g (gr/graph-optimize g-fm)))
+    ;; add(x, 0) eliminated, add(x, [1,0,0,0]) kept -> 1 op remaining!
+    (assert-eq "fast-math eliminates all-zero add and keeps non-zero add" 1 (gr/graph-op-count opt-g)))
+
+  (print "  [PASS] Section 6: optim, lora, mixed_precision, nn, shape, graph regressions")
+  t)
+
+;; Entry point running all R12 regression sections.
+(def main () -> str (!io !fs !fs-ro !exec !try)
+  (print "=== M9 ML Fusion, GPU-FE, Checkpointing & Core Ops (R12) Suite ===")
+  (test-section1-gpu-ir!)
+  (test-section2-cpu-emit!)
+  (test-section3-ckpt!)
+  (test-section4-bank-check!)
+  (test-section5-bin-codec!)
+  (test-section6-core-ml!)
+  (print "M9_MLFUSE_R12_ALL_PASSED")
+  "M9_MLFUSE_R12_ALL_PASSED")

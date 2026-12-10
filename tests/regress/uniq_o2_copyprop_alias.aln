@@ -1,0 +1,57 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; U1: `-O2` copy propagation (also after SRA, ctor expansion, `match`, `mv-let`) must never turn a shared alias of a
+;; consumed `!T` variable back into the unique variable, which codegen would then update in place (`(99 99)`).
+(struct (Box a) (val a))
+(data (Wrap a) (MkWrap (val a)) (Empty))
+
+(def f-vec ((v (!vec i64))) -> (list i64)
+  (let* ((w v) (a (vec-set w 0 99)) (b (vec-ref w 0))) (list b (vec-ref a 0))))
+
+(def f-map ((m (!map str i64))) -> (list i64)
+  (let* ((w m) (a (map-put w "k" 99)) (b (map-get-or w "k" -1))) (list b (map-get-or a "k" -1))))
+
+(def f-clo ((v (!vec i64))) -> (list i64)
+  (let* ((w v) (g (lambda () (vec-ref w 0))) (a (vec-set w 0 99))) (list (g) (vec-ref a 0))))
+
+(def f-box ((v (!vec i64))) -> (list i64)
+  (let* ((b (make-box v))
+         (a (vec-set (box-val b) 0 99)))
+    (list (vec-ref (box-val b) 0) (vec-ref a 0))))
+
+(def f-adt ((v (!vec i64))) -> (list i64)
+  (let* ((w (MkWrap v))
+         (a (vec-set (mkwrap-val w) 0 99)))
+    (list (vec-ref (mkwrap-val w) 0) (vec-ref a 0))))
+
+(def f-pair ((v (!vec i64))) -> (list i64)
+  (let* ((p (cons v 0))
+         (a (vec-set (car p) 0 99)))
+    (list (vec-ref (car p) 0) (vec-ref a 0))))
+
+(def f-match ((v (!vec i64))) -> (list i64)
+  (match v
+    (x (let ((a (vec-set x 0 99))) (list (vec-ref x 0) (vec-ref a 0))))))
+
+(def f-i64 ((v !i64-vec)) -> (list i64)
+  (let* ((w v) (a (i64-vec-set w 0 99)) (b (i64-vec-ref w 0))) (list b (i64-vec-ref a 0))))
+
+(def f-local () -> (list i64)
+  (let* (((v (!vec i64)) (vec 1 2 3))
+         (w v)
+         (a (vec-set w 0 99)))
+    (list (vec-ref w 0) (vec-ref a 0))))
+
+(def f-mvlet ((v (!vec i64))) -> (list i64)
+  (mv-let (w k) (values v 0)
+    (let ((a (vec-set w k 99))) (list (vec-ref w 0) (vec-ref a 0)))))
+
+(def f-chain ((v (!vec i64))) -> (list i64)
+  (let* ((w v) (u w) (a (vec-set u 0 99))) (list (vec-ref w 0) (vec-ref a 0))))
+
+(def f-put ((m !map)) -> (list i64)
+  (let* ((w m) (a (put w 'k 99))) (list (map-get w 'k) (map-get a 'k))))
+
+(def main ()
+  (list (f-vec (vec 1 2 3)) (f-map (map "k" 1)) (f-clo (vec 1 2 3)) (f-box (vec 1 2)) (f-adt (vec 1 2))
+        (f-pair (vec 1 2)) (f-match (vec 1 2)) (f-i64 (i64-vec-from-list '(1 2))) (f-local) (f-mvlet (vec 1 2))
+        (f-chain (vec 1 2)) (f-put (map-put (map) 'k 1))))

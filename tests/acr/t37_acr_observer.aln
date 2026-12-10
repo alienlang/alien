@@ -1,0 +1,664 @@
+;;; tests/acr/t37_acr_observer.aln -- Comprehensive test suite for lib/acr_observer.aln
+;;; Verifies pure-Alien actor registry, automatic :DOWN crash/exit detection, supervisor topology,
+;;; bounded ring-buffer cap, JSON & HTML XSS escaping, live HTTP dashboard & JSON APIs,
+;;; live WebSocket push stream, fail-closed :allow-kill default, opt-in :allow-kill, and clean stop.
+;;; Run: build/alien --acr --strict-types --lib-dir lib --file tests/acr/t37_acr_observer.aln --bin /tmp/t37 && /tmp/t37
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_ws :as ws)
+(import acr_supervisor :as sup)
+(import acr_observer :as obs)
+
+;; ---------------------------------------------------------------------------
+;; Test Helpers & Typed Actor Protocols
+;; ---------------------------------------------------------------------------
+
+;; Messages accepted by test worker actors.
+(data WorkerMsg
+  (WorkerPing (reply-to (pid WorkerReply)) (val i64))
+  (WorkerCrash)
+  (WorkerStop))
+
+;; Replies sent by test worker actors.
+(data WorkerReply
+  (WorkerPong (val i64)))
+
+;; Abort immediately with label unless cond-ok is truthy.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok
+    t
+    (error (cat "t37_acr_observer FAIL: " label))))
+
+;; Return t iff haystack contains needle as a substring.
+(def- str-contains-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Unwrap a nullable value or abort with label.
+(def- (require-some v) ((label str) (val (? v))) -> v
+  (if (null val)
+    (error (cat "t37_acr_observer FAIL (nil): " label))
+    val))
+
+;; Extract (status . body) from a gradual acr_http client response map, or (-1 . "").
+(def- (http-resp-parts r) ((resp r)) -> (pair i64 str)
+  (let ((m (let ((k 1)) (vec-ref (vec 0 resp) k))))
+    (if (mapp m)
+      (cons (get m ':status) (get m ':body))
+      (cons -1 ""))))
+
+;; Tail-recursive worker actor supporting ping, normal stop, and intentional crash.
+(def- worker-loop () -> sym !actors
+  (recv-match
+    ((WorkerPing reply-to v)
+     (send reply-to (WorkerPong (fx+ v 1)))
+     (worker-loop))
+    ((WorkerCrash)
+     (error "t37 intentional worker crash"))
+    ((WorkerStop)
+     'normal-exit)))
+
+;; Child actor for real supervisor tree testing.
+(def- sup-child-loop () -> sym !actors
+  (let ((m (recv)))
+    (if (eq m 'stop) 'done (sup-child-loop))))
+
+;; Poll observer-process-info until target transitions to 'dead or retries are exhausted.
+(def- (wait-proc-dead m) ((o obs/Observer) (target (pid m)) (tries i64)) -> (? obs/ObsProcess) (!io !actors)
+  (let ((info (obs/observer-process-info o target)))
+    (cond
+      ((and (not (null info)) (eq (obs/obsprocess-status info) 'dead)) info)
+      ((fx<= tries 0) info)
+      (t
+       (progn
+         (recv-match ((:after 20) 'tick))
+         (wait-proc-dead o target (fx- tries 1)))))))
+
+;; Poll observer-summary until ws-clients equals target-cnt or retries are exhausted.
+(def- wait-ws-clients ((o obs/Observer) (target-cnt i64) (tries i64)) -> i64 (!io !actors)
+  (let ((cnt (obs/obssummary-ws-clients (obs/observer-summary o))))
+    (cond
+      ((fx= cnt target-cnt) cnt)
+      ((fx<= tries 0) cnt)
+      (t
+       (progn
+         (recv-match ((:after 25) 'tick))
+         (wait-ws-clients o target-cnt (fx- tries 1)))))))
+
+;; Emit n custom trace events into the observer ring buffer via tail recursion.
+(def- emit-events-loop ((o obs/Observer) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx> i n)
+    t
+    (progn
+      (obs/observer-record-event o "trace" 0 (cat "span-" (str i)) (cat "detail-" (str i)) (fx* i 10))
+      (emit-events-loop o (fx+ i 1) n))))
+
+;; Count events in evs matching both kind and name.
+(def- count-events-loop ((evs (list obs/ObsEvent)) (kind str) (name str) (acc i64)) -> i64
+  (cond
+    ((null evs) acc)
+    ((and (equal (obs/obsevent-kind (car evs)) kind)
+          (equal (obs/obsevent-name (car evs)) name))
+     (count-events-loop (cdr evs) kind name (fx+ acc 1)))
+    (t (count-events-loop (cdr evs) kind name acc))))
+
+;; Read all bytes from a TCP fd until needle appears or deadline expires.
+(def- tcp-read-until ((fd i64) (buf str) (needle str) (tries i64)) -> str !io
+  (if (or (str-contains-p buf needle) (fx<= tries 0))
+    buf
+    (let ((chunk (net/acr-tcp-read-opt fd 4096 100)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        buf
+        (tcp-read-until fd (cat buf chunk) needle (fx- tries 1))))))
+
+;; Perform a raw RFC 6455 client upgrade over TCP with custom path and optional Origin header.
+;; Returns (fd . leftover-bytes) on 101 Switching Protocols, or (-1 . "") on failure.
+(def- raw-ws-upgrade ((port i64) (path str) (origin str)) -> (pair i64 str) (!io !fs-ro)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      (cons -1 "")
+      (let* ((ws-key (ws/acr-ws-base64-encode (ws/acr-ws-rand-bytes 16)))
+             (orig-hdr (if (fx> (len origin) 0) (cat "Origin: " origin "\r\n") ""))
+             (req (cat "GET " path " HTTP/1.1\r\n"
+                       "Host: 127.0.0.1:" (str port) "\r\n"
+                       "Upgrade: websocket\r\n"
+                       "Connection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: " ws-key "\r\n"
+                       "Sec-WebSocket-Version: 13\r\n"
+                       orig-hdr "\r\n"))
+             (_w (net/acr-tcp-write-opt fd req 2000))
+             (resp (tcp-read-until fd "" "\r\n\r\n" 30))
+             (sep (string-find resp "\r\n\r\n" 0)))
+        (if (or (fx< sep 0) (not (str-contains-p (sub resp 0 sep) " 101 ")))
+          (progn
+            (net/acr-tcp-close fd)
+            (cons -1 ""))
+          (cons fd (sub resp (fx+ sep 4) (len resp))))))))
+
+;; Deliver a synthetic runtime (:DOWN ref pid reason) notice to an actor handle in strict-types tests.
+(def- (send-raw-down m u) ((dst (pid m)) (ref i64) (dead (pid u)) (reason sym)) -> bool !actors
+  (let ((erased (let ((k 1)) (vec-ref (vec 0 dst) k))))
+    (send erased (list ':DOWN ref dead reason))
+    t))
+
+;; Deliver a synthetic stale ObsReply directly to a caller's own mailbox in strict-types tests.
+(def- send-stale-reply ((rep obs/ObsReply)) -> bool !actors
+  (let ((me (self)))
+    (send me rep)
+    t))
+;; Stalled dummy WS subscriber actor that never drains its mailbox until stopped via signal.
+(def- stalled-sub-loop () -> sym !actors
+  (recv-match
+    ((:after 5000) 'done)))
+
+;; Spawn, register, and stop n short-lived actors to verify bounded dead-actor retention.
+(def- churn-dead-actors-loop ((o obs/Observer) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx> i n)
+    t
+    (let ((w (spawn worker-loop nil)))
+      (obs/observer-register o w (cat "churn-" (str i)) "worker" nil)
+      (send w (WorkerStop))
+      (churn-dead-actors-loop o (fx+ i 1) n))))
+
+;; Spawn, register, and stop k short-lived workers, returning their PIDs for batch unregistering.
+(def- spawn-stop-batch ((o obs/Observer) (k i64) (acc (list (pid WorkerMsg)))) -> (list (pid WorkerMsg)) (!io !actors)
+  (if (fx<= k 0)
+    acc
+    (let ((w (spawn worker-loop nil)))
+      (obs/observer-register o w "dead-churn" "worker" nil)
+      (send w (WorkerStop))
+      (spawn-stop-batch o (fx- k 1) (cons w acc)))))
+
+;; Wait until every worker in ws has transitioned to 'dead in observer, then unregister it.
+(def- wait-and-unreg-batch ((o obs/Observer) (ws (list (pid WorkerMsg)))) -> bool (!io !actors)
+  (if (null ws)
+    t
+    (let ((w (car ws)))
+      (wait-proc-dead o w 100)
+      (obs/observer-unregister o w)
+      (wait-and-unreg-batch o (cdr ws)))))
+
+;; Run batches of batch-sz register -> die -> unregister cycles to exercise dead-queue compaction.
+(def- churn-unreg-batches ((o obs/Observer) (batches i64) (batch-sz i64)) -> bool (!io !actors)
+  (if (fx<= batches 0)
+    t
+    (let ((ws (spawn-stop-batch o batch-sz nil)))
+      (wait-and-unreg-batch o ws)
+      (churn-unreg-batches o (fx- batches 1) batch-sz))))
+
+;; Spawn, register, and stop n short-lived supervisors to verify bounded dead-supervisor eviction.
+(def- churn-dead-sups-loop ((o obs/Observer) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx> i n)
+    t
+    (let* (((empty-specs (list (sup/ChildSpec sym sym !pure))) nil)
+           (sp (sup/start-supervisor-typed-opts 'one-for-one empty-specs 3 10)))
+      (recv-match ((list 'sup-ready p _) :when (equal p sp) 'ok) ((:after 2000) 'timeout))
+      (obs/observer-register-supervisor o sp (cat "short-sup-" (str i)) "one-for-one" 0 nil 0 "healthy")
+      (send sp 'stop)
+      (recv-match ((list 'sup-stopped p) :when (equal p sp) 'ok) ((:after 2000) 'timeout))
+      (churn-dead-sups-loop o (fx+ i 1) n))))
+
+;; Poll observer-internals until monitored-count drops to 0 or retries are exhausted.
+(def- wait-monitored-zero ((o obs/Observer) (tries i64)) -> i64 (!io !actors)
+  (let ((cnt (obs/obsinternals-monitored-count (obs/observer-internals o))))
+    (cond
+      ((fx= cnt 0) 0)
+      ((fx<= tries 0) cnt)
+      (t
+       (progn
+         (recv-match ((:after 20) 'tick))
+         (wait-monitored-zero o (fx- tries 1)))))))
+
+;; Spawn n distinct long-lived workers, registering and immediately unregistering each while still alive.
+(def- churn-live-unreg-loop ((o obs/Observer) (i i64) (n i64) (as-sup bool)
+                              (acc (list (pid WorkerMsg)))) -> (list (pid WorkerMsg)) (!io !actors)
+  (if (fx> i n)
+    acc
+    (let ((w (spawn worker-loop nil)))
+      (if as-sup
+        (progn
+          (obs/observer-register-supervisor o w (cat "live-sup-" (str i)) "one-for-one" 0 nil 0 "healthy")
+          (obs/observer-unregister-supervisor o w))
+        (progn
+          (obs/observer-register o w (cat "live-w-" (str i)) "worker" nil)
+          (obs/observer-unregister o w)))
+      (churn-live-unreg-loop o (fx+ i 1) n as-sup (cons w acc)))))
+
+;; Stop all workers in ws cleanly via WorkerStop.
+(def- stop-workers-loop ((ws (list (pid WorkerMsg)))) -> bool !actors
+  (if (null ws)
+    t
+    (progn
+      (send (car ws) (WorkerStop))
+      (stop-workers-loop (cdr ws)))))
+
+;; Return the last element of a non-empty ObsEvent list.
+(def- last-event ((evs (list obs/ObsEvent)) (cur obs/ObsEvent)) -> obs/ObsEvent
+  (if (null evs)
+    cur
+    (last-event (cdr evs) (car evs))))
+
+;; Verify whether any event in evs matches kind and name.
+(def- has-event-p ((evs (list obs/ObsEvent)) (kind str) (name str)) -> bool
+  (cond
+    ((null evs) nil)
+    ((and (equal (obs/obsevent-kind (car evs)) kind)
+          (equal (obs/obsevent-name (car evs)) name))
+     t)
+    (t (has-event-p (cdr evs) kind name))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: Pure JSON & HTML Escaping Unit Checks
+;; ---------------------------------------------------------------------------
+
+;; Verify RFC 8259 JSON string escaping and HTML XSS escaping edge cases.
+(def- test-escaping () -> bool
+  (let* ((raw-json (cat "a\"b\\c\n\r\t" (bytes-byte 8) (bytes-byte 12) (bytes-byte 0) (bytes-byte 31)))
+         (esc-json (obs/obs-json-escape raw-json))
+         (expected-json "a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0000\\u001f")
+         (raw-html "<script>alert(\"x\" & 'y')</script>")
+         (esc-html (obs/obs-html-escape raw-html))
+         (expected-html "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"))
+    (assert-ok "json-escape-exact" (equal esc-json expected-json))
+    (assert-ok "html-escape-exact" (equal esc-html expected-html))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Full Live Observer, HTTP, WebSocket, Crash Detection & Ring Buffer
+;; ---------------------------------------------------------------------------
+
+;; Exercise default fail-closed observer over real HTTP and WebSocket plus crash & ring-buffer tests.
+(def- test-live-observer () -> bool (!io !fs-ro !actors !try)
+  (let* ((opts (obs/make-obsopts 256 nil "obs-<script>&\"'" t 5000))
+         (o (require-some "observer-start" (obs/observer-start-opts 0 opts)))
+         (port (obs/observer-port o))
+         (wport (obs/observer-ws-port o)))
+    (assert-ok "ephemeral-http-port" (fx> port 0))
+    (assert-ok "ephemeral-ws-port" (fx> wport 0))
+    (assert-ok "kill-disabled-empty-token" (equal (obs/observer-kill-token o) ""))
+
+    ;; Spawn actors and a real supervisor.
+    (let* ((w-alive (spawn worker-loop nil))
+           (w-crash (spawn worker-loop nil))
+           (w-norm (spawn worker-loop nil))
+           (sp (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'kid sup-child-loop)) 3 10))
+           (_sp-ready (recv-match ((list 'sup-ready p _) :when (equal p sp) 'ok) ((:after 5000) 'timeout)))
+           (sp2 (sup/start-supervisor-typed-opts 'rest-for-one (list (sup/acr-child-spec 'kid2 sup-child-loop)) 3 10))
+           (_sp2-ready (recv-match ((list 'sup-ready p _) :when (equal p sp2) 'ok) ((:after 5000) 'timeout)))
+           (special-name "worker-\"quoted\"\\slash\nline")
+           (id-alive (obs/observer-register o w-alive special-name "worker" (list "net" "io")))
+           (id-crash (obs/observer-register o w-crash "crash-worker" "worker" (list "fault")))
+           (id-norm (obs/observer-register o w-norm "normal-worker" "worker" (list "batch")))
+           (sup-root (obs/observer-register-supervisor o sp "root-sup" "one-for-one" 0 (list id-alive id-crash) 0 "healthy"))
+           (sup-sub (obs/observer-register-supervisor o sp2 "child-sup" "rest-for-one" sup-root (list id-norm) 1 "healthy")))
+      (assert-ok "reg-ids-positive" (and (fx> id-alive 0) (fx> id-crash 0) (fx> id-norm 0)))
+      (assert-ok "sup-ids-positive" (and (fx> sup-root 0) (fx> sup-sub 0)))
+
+      ;; Record metrics, supervisor restart, and custom event.
+      (assert-ok "record-metric-1" (obs/observer-record-metric o w-alive 42 150))
+      (assert-ok "record-metric-2" (obs/observer-record-metric o w-alive 8 95))
+      (assert-ok "record-restart" (obs/observer-record-restart o sup-root "child-restarted"))
+      (let ((ev-seq (obs/observer-record-event o "span" id-alive "db-query" "SELECT 1" 320)))
+        (assert-ok "custom-event-seq" (fx> ev-seq 0)))
+
+      ;; Verify programmatic inspection APIs.
+      (let* ((ps (obs/observer-processes o))
+             (pinfo (require-some "proc-info" (obs/observer-process-info o w-alive)))
+             (sum (obs/observer-summary o))
+             (tree (obs/observer-tree o)))
+        (assert-ok "procs-len-3" (fx= (len ps) 3))
+        (assert-ok "proc-msg-count-50" (fx= (obs/obsprocess-msg-count pinfo) 50))
+        (assert-ok "proc-latency-95" (fx= (obs/obsprocess-latency-us pinfo) 95))
+        (assert-ok "summary-live-3" (fx= (obs/obssummary-live sum) 3))
+        (assert-ok "summary-dead-0" (fx= (obs/obssummary-dead sum) 0))
+        (assert-ok "summary-total-msgs-50" (fx= (obs/obssummary-total-messages sum) 50))
+        (assert-ok "tree-len" (fx>= (len tree) 1)))
+
+      ;; Verify real HTTP endpoints: GET /, /api/summary, /api/processes, /api/tree, /api/events, 404.
+      (let* ((r-html (http-resp-parts (http/acr-http-get "127.0.0.1" port "/")))
+             (r-sum (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/summary")))
+             (r-procs (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/processes")))
+             (r-tree (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/tree")))
+             (r-evs (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/events")))
+             (r-404 (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/does-not-exist"))))
+        (assert-ok "http-html-200" (fx= (car r-html) 200))
+        (assert-ok "http-html-escaped-node" (str-contains-p (cdr r-html) "obs-&lt;script&gt;&amp;&quot;&#39;"))
+        (assert-ok "http-html-no-raw-xss" (not (str-contains-p (cdr r-html) "obs-<script>")))
+        (assert-ok "http-html-has-eschtml" (str-contains-p (cdr r-html) "function escHtml"))
+        (assert-ok "http-summary-200" (fx= (car r-sum) 200))
+        (assert-ok "http-summary-live" (str-contains-p (cdr r-sum) "\"live\":3"))
+        (assert-ok "http-summary-kill-false" (str-contains-p (cdr r-sum) "\"allow_kill\":false"))
+        (assert-ok "http-procs-200" (fx= (car r-procs) 200))
+        (assert-ok "http-procs-json-escaped"
+          (str-contains-p (cdr r-procs) "worker-\\\"quoted\\\"\\\\slash\\nline"))
+        (assert-ok "http-procs-msgs" (str-contains-p (cdr r-procs) "\"msg_count\":50"))
+        (assert-ok "http-tree-200" (fx= (car r-tree) 200))
+        (assert-ok "http-tree-root" (str-contains-p (cdr r-tree) "\"name\":\"root-sup\""))
+        (assert-ok "http-tree-child-sup" (str-contains-p (cdr r-tree) "\"name\":\"child-sup\""))
+        (assert-ok "http-tree-restarts" (str-contains-p (cdr r-tree) "\"restarts\":1"))
+        (assert-ok "http-events-200" (fx= (car r-evs) 200))
+        (assert-ok "http-events-span" (str-contains-p (cdr r-evs) "\"name\":\"db-query\""))
+        (assert-ok "http-404" (fx= (car r-404) 404)))
+
+      ;; Verify fail-closed POST /api/kill default (403 Forbidden and worker remains alive).
+      (let ((r-kill (http-resp-parts
+                      (http/acr-http-post "127.0.0.1" port
+                        (cat "/api/kill?pid=" (str id-alive))
+                        (map "content-type" "text/plain") ""))))
+        (assert-ok "kill-default-403" (fx= (car r-kill) 403))
+        (assert-ok "kill-default-msg" (str-contains-p (cdr r-kill) "kill_disabled"))
+        (send w-alive (WorkerPing (self) 99))
+        (let ((pong (recv-match ((WorkerPong v) v) ((:after 2000) -1))))
+          (assert-ok "worker-still-alive-after-403" (fx= pong 100))))
+
+      ;; Verify live WebSocket stream: initial snapshot + live event push + on-demand snapshot.
+      (let ((conn (require-some "ws-connect" (ws/acr-ws-connect "127.0.0.1" wport "/ws"))))
+        (let ((m1 (require-some "ws-snap-1" (ws/acr-ws-recv-timeout conn 3000))))
+          (assert-ok "ws-snap-1-text" (eq (ws/wsmessage-kind m1) 'text))
+          (assert-ok "ws-snap-1-payload" (str-contains-p (ws/wsmessage-data m1) "\"type\":\"snapshot\"")))
+        (obs/observer-record-event o "ws-probe" id-alive "live-push" "hello-ws" 12)
+        (let ((m2 (require-some "ws-push-ev" (ws/acr-ws-recv-timeout conn 3000))))
+          (assert-ok "ws-push-text" (eq (ws/wsmessage-kind m2) 'text))
+          (assert-ok "ws-push-payload" (str-contains-p (ws/wsmessage-data m2) "\"name\":\"live-push\"")))
+        (ws/acr-ws-send-text conn "snapshot")
+        (let ((m3 (require-some "ws-snap-2" (ws/acr-ws-recv-timeout conn 3000))))
+          (assert-ok "ws-snap-2-payload" (str-contains-p (ws/wsmessage-data m3) "\"type\":\"snapshot\"")))
+        (ws/acr-ws-close conn 1000 "done"))
+
+      ;; Verify automatic :DOWN crash detection and normal exit detection.
+      (send w-crash (WorkerCrash))
+      (let ((dead-crash (require-some "dead-crash" (wait-proc-dead o w-crash 100))))
+        (assert-ok "crash-status-dead" (eq (obs/obsprocess-status dead-crash) 'dead))
+        (assert-ok "crash-reason-error" (equal (obs/obsprocess-exit-reason dead-crash) "error")))
+      (send w-norm (WorkerStop))
+      (let ((dead-norm (require-some "dead-norm" (wait-proc-dead o w-norm 100))))
+        (assert-ok "norm-status-dead" (eq (obs/obsprocess-status dead-norm) 'dead))
+        (assert-ok "norm-reason-normal" (equal (obs/obsprocess-exit-reason dead-norm) "normal")))
+      (let* ((sum2 (obs/observer-summary o))
+             (evs2 (obs/observer-events o))
+             (r-procs2 (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/processes"))))
+        (assert-ok "summary-live-1" (fx= (obs/obssummary-live sum2) 1))
+        (assert-ok "summary-dead-2" (fx= (obs/obssummary-dead sum2) 2))
+        (assert-ok "summary-crashes-1" (fx= (obs/obssummary-crashes sum2) 1))
+        (assert-ok "crash-event-logged" (has-event-p evs2 "crash" "crash-worker"))
+        (assert-ok "exit-event-logged" (has-event-p evs2 "exit" "normal-worker"))
+        (assert-ok "http-procs-crash-reason" (str-contains-p (cdr r-procs2) "\"exit_reason\":\"error\"")))
+
+      ;; Verify bounded ring buffer cap: emit 400 events with cap=256.
+      (emit-events-loop o 1 400)
+      (let* ((evs3 (obs/observer-events o))
+             (sum3 (obs/observer-summary o))
+             (first-ev (car evs3))
+             (last-ev (last-event (cdr evs3) first-ev)))
+        (assert-ok "ring-exact-cap-256" (fx= (len evs3) 256))
+        (assert-ok "ring-summary-count-256" (fx= (obs/obssummary-event-count sum3) 256))
+        (assert-ok "ring-summary-cap-256" (fx= (obs/obssummary-event-cap sum3) 256))
+        (assert-ok "ring-total-events-gt-400" (fx> (obs/obssummary-total-events sum3) 400))
+        (assert-ok "ring-latest-seq-matches-total"
+          (fx= (obs/obsevent-seq last-ev) (obs/obssummary-total-events sum3)))
+        (assert-ok "ring-oldest-seq-is-latest-minus-255"
+          (fx= (obs/obsevent-seq first-ev) (fx- (obs/obsevent-seq last-ev) 255)))
+        (assert-ok "ring-latest-name-span-400" (equal (obs/obsevent-name last-ev) "span-400")))
+
+      ;; Unregister surviving worker, stop supervisor & worker, and cleanly stop observer.
+      (assert-ok "unregister-ok" (obs/observer-unregister o w-alive))
+      (assert-ok "unregistered-is-nil" (null (obs/observer-process-info o w-alive)))
+      (send w-alive (WorkerStop))
+      (send sp 'stop)
+      (recv-match ((list 'sup-stopped p) :when (equal p sp) 'ok) ((:after 5000) 'timeout))
+      (send sp2 'stop)
+      (recv-match ((list 'sup-stopped p) :when (equal p sp2) 'ok) ((:after 5000) 'timeout))
+      (assert-ok "observer-stop-ok" (obs/observer-stop o))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: Opt-in :allow-kill Auth, CSRF, Safe PID Parsing & Target Validation
+;; ---------------------------------------------------------------------------
+
+;; Verify fail-closed bind ports, token/Origin auth, 61-bit PID overflow, duplicate query, and target checks.
+(def- test-opt-in-kill-and-security () -> bool (!io !fs-ro !actors !try)
+  ;; Negative and out-of-range ports must fail closed (never bind 0.0.0.0).
+  (assert-ok "neg-port-start-nil" (null (obs/observer-start -1)))
+  (assert-ok "neg-port-opts-nil" (null (obs/observer-start-opts -8080 (obs/observer-default-opts))))
+  (assert-ok "high-port-opts-nil" (null (obs/observer-start-opts 70000 (obs/observer-default-opts))))
+  ;; Explicit empty token with allow-kill=t must fail closed.
+  (assert-ok "empty-kill-token-nil"
+    (null (obs/observer-start-opts-with-token 0 (obs/make-obsopts 64 t "empty-tok" nil 5000) "")))
+
+  (let* ((opts (obs/make-obsopts 64 t "kill-enabled-node" nil 5000))
+         (o (require-some "kill-obs-start" (obs/observer-start-opts 0 opts)))
+         (port (obs/observer-port o))
+         (tok (obs/observer-kill-token o))
+         (auth-hdrs (map "x-observer-token" tok))
+         (victim (spawn worker-loop nil))
+         (vid (obs/observer-register o victim "victim-worker" "worker" nil))
+         (main-id (obs/observer-register o (self) "native-main" "main" nil)))
+    (assert-ok "ws-disabled-port-0" (fx= (obs/observer-ws-port o) 0))
+    (assert-ok "auto-kill-token-32-hex" (fx= (len tok) 32))
+
+    ;; Missing or wrong X-Observer-Token -> 403.
+    (let ((r-notok (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid)) nil "")))
+          (r-badtok (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
+                                       (map "x-observer-token" "00000000000000000000000000000000") "")))
+          (r-evil-orig (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
+                                          (map "x-observer-token" tok "origin" "https://evil.example") "")))
+          (r-wrong-port-orig (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
+                                                (map "x-observer-token" tok "origin" "http://127.0.0.1:9") ""))))
+      (assert-ok "kill-no-token-403" (fx= (car r-notok) 403))
+      (assert-ok "kill-bad-token-403" (fx= (car r-badtok) 403))
+      (assert-ok "kill-evil-origin-403" (fx= (car r-evil-orig) 403))
+      (assert-ok "kill-wrong-port-origin-403" (fx= (car r-wrong-port-orig) 403)))
+
+    ;; Overflowing 61-bit PID (2^61 + 1 = 2305843009213693953, 2^60 = 1152921504606846976) & duplicate pid -> 400.
+    (let ((r-missing (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill" auth-hdrs "")))
+          (r-bad (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=abc" auth-hdrs "")))
+          (r-ovf1 (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=2305843009213693953" auth-hdrs "")))
+          (r-ovf2 (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=1152921504606846976" auth-hdrs "")))
+          (r-dup (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid) "&pid=2") auth-hdrs "")))
+          (r-404 (http-resp-parts (http/acr-http-post "127.0.0.1" port "/api/kill?pid=99999" auth-hdrs "")))
+          (r-main (http-resp-parts (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str main-id)) auth-hdrs ""))))
+      (assert-ok "kill-missing-400" (fx= (car r-missing) 400))
+      (assert-ok "kill-invalid-400" (fx= (car r-bad) 400))
+      (assert-ok "kill-overflow-2p61p1-400" (fx= (car r-ovf1) 400))
+      (assert-ok "kill-overflow-2p60-400" (fx= (car r-ovf2) 400))
+      (assert-ok "kill-duplicate-pid-400" (fx= (car r-dup) 400))
+      (assert-ok "kill-unknown-404" (fx= (car r-404) 404))
+      (assert-ok "kill-main-pid1-403" (fx= (car r-main) 403))
+      (assert-ok "kill-main-err-body" (str-contains-p (cdr r-main) "cannot_kill_main")))
+
+    ;; Confirm victim is STILL alive after all rejected kill attempts (especially 2^61 + 1!).
+    (send victim (WorkerPing (self) 41))
+    (assert-ok "victim-alive-after-rejected-kills"
+      (fx= (recv-match ((WorkerPong v) v) ((:after 2000) -1)) 42))
+
+    ;; Authorized kill with valid token and valid same-origin Origin -> 200 and victim dies.
+    (let* ((same-orig (cat "http://127.0.0.1:" (str port)))
+           (r-ok (http-resp-parts
+                   (http/acr-http-post "127.0.0.1" port (cat "/api/kill?pid=" (str vid))
+                     (map "x-observer-token" tok "origin" same-orig) ""))))
+      (assert-ok "kill-opt-in-200" (fx= (car r-ok) 200))
+      (assert-ok "kill-opt-in-body" (str-contains-p (cdr r-ok) "\"ok\":true"))
+      (let ((dead-v (require-some "victim-dead" (wait-proc-dead o victim 100))))
+        (assert-ok "victim-status-dead" (eq (obs/obsprocess-status dead-v) 'dead))))
+
+    (assert-ok "kill-obs-stop" (obs/observer-stop o))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Phase 4: Resilience Regressions (WS Origin, Abrupt EOF, Slow Sub, Monitors,
+;;          Remote :DOWN, Bounded Dead Retention, Correlated RPC, HTTP 503)
+;; ---------------------------------------------------------------------------
+
+;; Verify all adversarial-review resilience and lifecycle fixes end-to-end.
+(def- test-resilience-regressions () -> bool (!io !fs-ro !actors !try)
+  (let* ((opts (obs/make-obsopts 128 nil "resilience-node" t 5000))
+         (o (require-some "res-obs-start" (obs/observer-start-opts 0 opts)))
+         (port (obs/observer-port o))
+         (wport (obs/observer-ws-port o))
+         (eng (obs/observer-pid o)))
+
+    ;; 1. WS Origin & path validation: foreign Origin and wrong path must be rejected (no snapshot, ws_clients stays 0).
+    (let ((evil-ws (raw-ws-upgrade wport "/ws" "https://evil.example")))
+      (assert-ok "evil-ws-upgraded" (fx>= (car evil-ws) 0))
+      (let ((data (tcp-read-until (car evil-ws) (cdr evil-ws) "\"type\":\"snapshot\"" 6)))
+        (assert-ok "evil-ws-no-snapshot" (not (str-contains-p data "\"type\":\"snapshot\"")))
+        (net/acr-tcp-close (car evil-ws))))
+    (let ((bad-path-ws (raw-ws-upgrade wport "/not-ws" (cat "http://127.0.0.1:" (str port)))))
+      (assert-ok "bad-path-ws-upgraded" (fx>= (car bad-path-ws) 0))
+      (let ((data (tcp-read-until (car bad-path-ws) (cdr bad-path-ws) "\"type\":\"snapshot\"" 6)))
+        (assert-ok "bad-path-ws-no-snapshot" (not (str-contains-p data "\"type\":\"snapshot\"")))
+        (net/acr-tcp-close (car bad-path-ws))))
+    (assert-ok "ws-clients-0-after-rejects" (fx= (wait-ws-clients o 0 40) 0))
+
+    ;; 2. Valid Origin WS upgrade + abrupt TCP disconnect (no Close frame) -> must detach cleanly without spinning.
+    (let ((good-ws (raw-ws-upgrade wport "/ws" (cat "http://127.0.0.1:" (str port)))))
+      (assert-ok "good-ws-upgraded" (fx>= (car good-ws) 0))
+      (let ((snap (tcp-read-until (car good-ws) (cdr good-ws) "\"type\":\"snapshot\"" 20)))
+        (assert-ok "good-ws-got-snapshot" (str-contains-p snap "\"type\":\"snapshot\""))
+        (assert-ok "ws-clients-1-attached" (fx= (wait-ws-clients o 1 40) 1))
+        ;; Abruptly close TCP fd without sending RFC 6455 Close frame.
+        (net/acr-tcp-close (car good-ws))
+        (assert-ok "abrupt-eof-detached" (fx= (wait-ws-clients o 0 80) 0))))
+
+    ;; 3. Slow/stalled WS subscriber + duplicate ObsWsAttach must NEVER crash the observer engine.
+    (let ((stalled (spawn stalled-sub-loop nil)))
+      (send eng (obs/ObsWsAttach (self) 7001 stalled))
+      (recv-match ((obs/ObsAck r _) :when (fx= r 7001) t) ((:after 2000) nil))
+      ;; Duplicate attach must be deduplicated (ws_clients remains 1).
+      (send eng (obs/ObsWsAttach (self) 7002 stalled))
+      (recv-match ((obs/ObsAck r _) :when (fx= r 7002) t) ((:after 2000) nil))
+      (assert-ok "dup-ws-attach-deduped" (fx= (obs/obssummary-ws-clients (obs/observer-summary o)) 1))
+      ;; Flood 200 events (> 64 in-flight cap) while stalled subscriber never reads.
+      (emit-events-loop o 1 200)
+      (assert-ok "engine-alive-after-slow-sub" (fx>= (obs/obssummary-total-events (obs/observer-summary o)) 200))
+      (send eng (obs/ObsWsDetach stalled))
+      (sup/exit-actor stalled 'kill)
+      (assert-ok "slow-sub-detached" (fx= (wait-ws-clients o 0 40) 0)))
+
+    ;; 4. Monitor deduplication on unregister + re-register, and re-registering an already-dead PID.
+    (let ((w-rereg (spawn worker-loop nil)))
+      (obs/observer-register o w-rereg "rereg-worker" "worker" nil)
+      (obs/observer-unregister o w-rereg)
+      (obs/observer-register o w-rereg "rereg-worker" "worker" nil)
+      (obs/observer-unregister o w-rereg)
+      (obs/observer-register o w-rereg "rereg-worker" "worker" nil)
+      (send w-rereg (WorkerStop))
+      (let ((d (require-some "rereg-dead" (wait-proc-dead o w-rereg 100))))
+        (assert-ok "rereg-dead-status" (eq (obs/obsprocess-status d) 'dead))
+        (assert-ok "rereg-single-exit-event"
+          (fx= (count-events-loop (obs/observer-events o) "exit" "rereg-worker" 0) 1)))
+      ;; Re-registering an already-dead PID must NOT overwrite status back to 'alive.
+      (obs/observer-register o w-rereg "rereg-worker-2" "worker" nil)
+      (let ((d2 (require-some "rereg-still-dead" (obs/observer-process-info o w-rereg))))
+        (assert-ok "rereg-dead-stays-dead" (eq (obs/obsprocess-status d2) 'dead))))
+
+    ;; 5. Remote (:DOWN ref pid reason) handling & observer-unregister-supervisor.
+    (let* ((w-rem (spawn worker-loop nil))
+           (_rid (obs/observer-register o w-rem "remote-sim" "worker" nil))
+           (sp (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'rkid sup-child-loop)) 3 10))
+           (_sp-ready (recv-match ((list 'sup-ready p _) :when (equal p sp) 'ok) ((:after 5000) 'timeout))))
+      (obs/observer-register-supervisor o sp "tmp-sup" "one-for-one" 0 nil 0 "healthy")
+      (assert-ok "sup-registered" (fx= (len (obs/observer-tree o)) 1))
+      (assert-ok "sup-unregistered" (obs/observer-unregister-supervisor o sp))
+      (assert-ok "sup-tree-empty" (fx= (len (obs/observer-tree o)) 0))
+      (send sp 'stop)
+      (recv-match ((list 'sup-stopped p) :when (equal p sp) 'ok) ((:after 5000) 'timeout))
+      ;; Deliver remote-format (:DOWN ref pid reason) directly to engine.
+      (send-raw-down eng 99 w-rem 'noconnection)
+      (let ((drem (require-some "remote-down-dead" (wait-proc-dead o w-rem 100))))
+        (assert-ok "remote-down-status-dead" (eq (obs/obsprocess-status drem) 'dead))
+        (assert-ok "remote-down-reason" (equal (obs/obsprocess-exit-reason drem) "noconnection")))
+      (send w-rem (WorkerStop)))
+
+    ;; 6. Correlated RPC replies: a stale ObsIdReply in mailbox must NOT corrupt a subsequent call.
+    (send-stale-reply (obs/ObsIdReply 12345 999999))
+    (let ((seq (obs/observer-record-event o "corr" 0 "corr-check" "ok" 1)))
+      (assert-ok "correlated-rpc-ignores-stale" (and (fx> seq 0) (not (fx= seq 999999))))
+      ;; Drain the injected stale reply so mailbox stays clean.
+      (recv-match ((obs/ObsIdReply r _) :when (fx= r 12345) t) ((:after 100) nil)))
+
+    ;; 7. Bounded dead actor retention: churn 530 dead actors -> retained dead <= 512.
+    (churn-dead-actors-loop o 1 530)
+    (recv-match ((:after 300) 'settle))
+    (let ((sum-bounded (obs/observer-summary o)))
+      (assert-ok "dead-retention-capped-512" (fx<= (obs/obssummary-dead sum-bounded) 512)))
+
+    ;; 8. Engine stopped/unavailable -> HTTP API returns 503 cleanly instead of crashing.
+    (send eng (obs/ObsShutdown (self) 88888))
+    (recv-match ((obs/ObsAck r _) :when (fx= r 88888) t) ((:after 2000) nil))
+    (let ((r-503 (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/summary"))))
+      (assert-ok "engine-down-http-503" (fx= (car r-503) 503))
+      (assert-ok "engine-down-503-body" (str-contains-p (cdr r-503) "engine_unavailable")))
+
+    (assert-ok "res-obs-stop" (obs/observer-stop o))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Phase 5: Bounded Lifetime Invariants (Dead-Queue Churn, Dead Sups, Monitors)
+;; ---------------------------------------------------------------------------
+
+;; Verify bounded dead-queue under 2,100 unregister cycles, 600 dead supervisors, and 1,000 live unregisters.
+(def- test-lifetime-bounds () -> bool (!io !fs-ro !actors !try)
+  (let* ((opts (obs/make-obsopts 64 nil "lifetime-node" nil 5000))
+         (o (require-some "life-obs-start" (obs/observer-start-opts 0 opts))))
+    ;; 1. Keep 1 dead actor pinned so dead-count never drops to 0, then churn 2,100 register->die->unregister cycles.
+    (let ((pinned (spawn worker-loop nil)))
+      (obs/observer-register o pinned "pinned-dead" "worker" nil)
+      (send pinned (WorkerStop))
+      (let ((pd (require-some "pinned-dead-info" (wait-proc-dead o pinned 100))))
+        (assert-ok "pinned-is-dead" (eq (obs/obsprocess-status pd) 'dead)))
+      ;; 21 batches * 100 = 2,100 cycles; dead-count peaks at 101 (<= 512) and never hits 0.
+      (churn-unreg-batches o 21 100)
+      (let ((iv1 (obs/observer-internals o))
+            (sum1 (obs/observer-summary o)))
+        (assert-ok "dead-churn-pinned-count-1" (fx= (obs/obssummary-dead sum1) 1))
+        (assert-ok "dead-queue-len-bounded-1024" (fx<= (obs/obsinternals-dead-queue-len iv1) 1024))
+        (assert-ok "dead-churn-monitored-0" (fx= (obs/obsinternals-monitored-count iv1) 0)))
+      ;; Unregistering the last dead actor must reset the dead queue immediately to 0.
+      (assert-ok "unreg-pinned-ok" (obs/observer-unregister o pinned))
+      (assert-ok "dead-queue-reset-0" (fx= (obs/obsinternals-dead-queue-len (obs/observer-internals o)) 0)))
+
+    ;; 2. 600 short-lived supervisors dying -> bounded dead supervisor history (<= 256) and bounded queue (<= 512).
+    (churn-dead-sups-loop o 1 600)
+    (assert-ok "sup-churn-monitored-0" (fx= (wait-monitored-zero o 100) 0))
+    (let ((iv2 (obs/observer-internals o))
+          (sum2 (obs/observer-summary o))
+          (tree2 (obs/observer-tree o)))
+      (assert-ok "sup-tree-bounded-256" (fx<= (len tree2) 256))
+      (assert-ok "sup-summary-bounded-256" (fx<= (obs/obssummary-supervisors sum2) 256))
+      (assert-ok "sup-dead-count-bounded-256" (fx<= (obs/obsinternals-sup-dead-count iv2) 256))
+      (assert-ok "sup-dead-q-len-bounded-512" (fx<= (obs/obsinternals-sup-dead-queue-len iv2) 512)))
+
+    ;; 3. 1,000 register/unregister cycles on distinct STILL-ALIVE targets (800 processes + 200 supervisors).
+    (let* ((live-procs (churn-live-unreg-loop o 1 800 nil nil))
+           (live-sups (churn-live-unreg-loop o 1 200 t nil))
+           (iv3 (obs/observer-internals o))
+           (sum3 (obs/observer-summary o)))
+      (assert-ok "live-unreg-monitored-0" (fx= (obs/obsinternals-monitored-count iv3) 0))
+      (assert-ok "live-unreg-procs-0" (fx= (obs/obssummary-live sum3) 0))
+      ;; Confirm unregistered live targets are still alive and responsive after unlink cleanup.
+      (send (car live-procs) (WorkerPing (self) 77))
+      (assert-ok "live-proc-still-alive"
+        (fx= (recv-match ((WorkerPong v) v) ((:after 2000) -1)) 78))
+      (send (car live-sups) (WorkerPing (self) 88))
+      (assert-ok "live-sup-still-alive"
+        (fx= (recv-match ((WorkerPong v) v) ((:after 2000) -1)) 89))
+      (stop-workers-loop live-procs)
+      (stop-workers-loop live-sups))
+
+    (assert-ok "life-obs-stop" (obs/observer-stop o))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry Point
+;; ---------------------------------------------------------------------------
+
+;; Run all ACR observer test phases and report PASS.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (test-escaping)
+  (test-live-observer)
+  (test-opt-in-kill-and-security)
+  (test-resilience-regressions)
+  (test-lifetime-bounds)
+  (print "PASS t37_acr_observer: escaping=ok http=ok ws=ok down=ok ring=256/256 kill=auth+csrf+overflow+main stop=ok resilience=ok lifetime=ok")
+  0)

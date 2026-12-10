@@ -1,0 +1,46 @@
+(import protobuf :as pb)
+(import msgpack :as mp)
+(import cbor :as cb)
+(import result :as r)
+
+;; Declares the benchmark's batch schema; no generated or specialized Alien codec is used.
+(def wire-schema () -> pb/PbSchema
+  (need (pb/pb-schema-parse
+    "syntax = \"proto3\";
+     message Header { string source = 1; bool success = 2; }
+     message Event {
+       uint32 id = 1; sint64 delta = 2; fixed32 trace = 3; fixed64 clock = 4;
+       double value = 5; repeated uint32 samples = 6; string route = 7;
+       bytes payload = 8; Header header = 9;
+     }
+     message Batch { repeated Event events = 1; }")))
+
+;; Reports an unexpected codec failure instead of timing a fast error path.
+(def- (need a) ((result (r/Result a str))) -> a
+  (match result ((r/Ok x) x) ((r/Err why) (error why))))
+
+;; Decodes and re-encodes through the public, pure codecs with their default checks.
+(def roundtrip ((codec str) (input str) (schema pb/PbSchema)) -> str
+  (cond
+    ((equal codec "protobuf") (need (pb/pb-encode-deterministic schema (need (pb/pb-decode-msg schema "Batch" input)))))
+    ((equal codec "msgpack") (need (mp/mp-encode (need (mp/mp-decode input)))))
+    ((equal codec "cbor-det") (need (cb/cbor-encode (need (cb/cbor-decode-deterministic input)))))
+    ((equal codec "cbor") (need (cb/cbor-encode (need (cb/cbor-decode input)))))
+    (t (error "unknown wire workload"))))
+
+;; Observe bytes across the complete output without including SHA-256 in timed runs.
+(def- signature ((out str) (i i64) (acc i64)) -> i64
+  (if (fx= i 64) acc
+    (signature out (fx+ i 1)
+               (fxand (fx+ (fx* acc 33) (byte out (fx/ (fx* i (fx- (len out) 1)) 63))) 2147483647))))
+
+;; Keep file I/O around the pure workload. Write full output only during verification.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let* ((args (cdr (sys-argv)))
+         (verify (cddr args))
+         (input (read-file (cadr args)))
+         (out (roundtrip (car args) input (wire-schema))))
+    (if (null verify)
+      (print (cat (str (len out)) " " (str (signature out 0 0))))
+      (write-file (car verify) out))
+    0))

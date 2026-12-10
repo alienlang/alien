@@ -1,0 +1,83 @@
+;; regress: modes=o2,noa64
+;; Zero hot-loop allocation from -O2 f64 box sinking: the binary re-runs itself under --gc-stats (through qemu-aarch64
+;; when it is an AArch64 binary on another host) and checks that each loop allocates the same number of bytes for
+;; 5,000,000 and 10,000,000 iterations up to the few rare-path boxes (under 1 KiB more, where one box per iteration
+;; would be 80 MB), so no iteration makes a box. The loops keep an f64 accumulator whose box is needed
+;; only after the loop, by an error message that never fires, by a cold call with ten f64 arguments (the ninth and
+;; tenth are passed boxed), or by a list it logs into every 2^20 iterations (its back edges then carry no box). The
+;; property is -O2 only (-O1 keeps a box per iteration), and the a64 unit always runs -O1 first, hence `noa64`;
+;; r16_air_f64_fdiv_sr_box_sink checks the same loops' values on every level and target.
+
+;; Recurrence boxed only once the loop is done (returned in a list).
+(def- exit-loop ((i i64) (n i64) (acc f64)) -> list
+  (if (fx>= i n) (list acc) (exit-loop (fx+ i 1) n (f64+ (f64/ acc 8.0) 1.0))))
+
+;; Recurrence whose accumulator only reaches an error message.
+(def- check-loop ((i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((a2 (f64+ (f64* acc 0.999) 0.5)))
+      (if (f64> a2 1.0e300) (error (cat "overflow " (str a2))) (check-loop (fx+ i 1) n a2)))))
+
+;; Ten-argument reducer, called rarely.
+(def- report10 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (k f64) (l f64)) -> f64
+  (f64+ a (f64+ b (f64+ c (f64+ d (f64+ e (f64+ f (f64+ g (f64+ h (f64+ k l))))))))))
+
+;; Recurrence passing its state to report10 every 2^20 iterations.
+(def- call-loop ((i i64) (n i64) (x f64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((x2 (f64+ (f64* x 0.5) 1.0)))
+      (if (fx= (fxand i 1048575) 1048575)
+        (call-loop (fx+ i 1) n x2 (f64+ acc (report10 x2 x2 x2 x2 x2 x2 x2 x2 x2 x2)))
+        (call-loop (fx+ i 1) n x2 (f64+ acc x2))))))
+
+;; Recurrence logging its accumulator every 2^20 iterations.
+(def- rare-loop ((i i64) (n i64) (acc f64) (log list)) -> list
+  (if (fx>= i n)
+    (cons acc log)
+    (let ((a2 (f64+ (f64* acc 0.999) 0.5)))
+      (if (fx= (fxand i 1048575) 0) (rare-loop (fx+ i 1) n a2 (cons a2 log)) (rare-loop (fx+ i 1) n a2 log)))))
+
+;; Entry of the re-run binary: runs loop k for n iterations; prints the same result for every n.
+(def probe ((k i64) (n i64)) -> bool
+  (cond
+    ((fx= k 0) (f64> (car (exit-loop 0 n 0.0)) 1.0))
+    ((fx= k 1) (f64> (check-loop 0 n 0.0) 1.0))
+    ((fx= k 2) (f64> (call-loop 0 n 0.0 0.0) 1.0))
+    (t (fx> (len (rare-loop 0 n 0.0 nil)) 1))))
+
+;; Decimal number starting at index i of s, accumulated onto acc.
+(def- r16bs-num ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57)) (r16bs-num s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
+
+;; The ALLOC_BYTES total of --gc-stats output s, or -1 when absent.
+(def- r16bs-alloc ((s str)) -> i64
+  (let ((i (string-find s "ALLOC_BYTES=" 0)))
+    (if (fx< i 0) -1 (r16bs-num s (fx+ i 12) 0))))
+
+;; Runs this binary with args (through qemu-aarch64 for an AArch64 binary on another host), returning (rc out err).
+(def- r16bs-self ((args (list str))) -> (list any) (!exec !io)
+  (let ((cmd (cat "bin=\"$1\"; shift; if [ \"$(uname -m)\" != aarch64 ] && "
+                  "[ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ]; then "
+                  "q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); "
+                  "[ -n \"$q\" ] && exec \"$q\" \"$bin\" \"$@\"; fi; exec \"$bin\" \"$@\"")))
+    (sys-exec (append (list "/bin/sh" "-c" cmd "sh" (car (sys-argv))) args) "")))
+
+;; Allocation difference between 10,000,000 and 5,000,000 iterations of loop k (0 when no iteration allocates), or -1
+;; when a run fails.
+(def- r16bs-delta ((k i64)) -> i64 (!exec !io)
+  (let* ((r1 (r16bs-self (list "--gc-stats" "--call" "probe" "--args" (cat "(" (str k) " 5000000)"))))
+         (r2 (r16bs-self (list "--gc-stats" "--call" "probe" "--args" (cat "(" (str k) " 10000000)"))))
+         (a1 (r16bs-alloc (nth 2 r1)))
+         (a2 (r16bs-alloc (nth 2 r2))))
+    (if (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx>= a1 0) (fx>= a2 0)) (fx- a2 a1) -1)))
+
+;; True when loop k's extra 5,000,000 iterations allocate under 1 KiB (only its rare-path boxes).
+(def- r16bs-flat ((k i64)) -> bool (!exec !io)
+  (let ((d (r16bs-delta k))) (and (fx>= d 0) (fx< d 1024))))
+
+;; Per-loop checks (exit, error message, cold call, rare log), each t.
+(def main () (!exec !io)
+  (list (r16bs-flat 0) (r16bs-flat 1) (r16bs-flat 2) (r16bs-flat 3)))

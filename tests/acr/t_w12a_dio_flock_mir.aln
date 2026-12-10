@@ -1,0 +1,345 @@
+;;; Runtime half of Wave 12A. The MIR policy cases run in alien-ir-verify --self-test.
+
+;; Fail with the check name instead of leaving a peer blocked on a failed assertion.
+(def- check ((label str) (ok bool))
+  (if ok t (error (cat "w12a: " label))))
+
+;; Unwrap a bounded receive for message and timeout assertions.
+(def- receive-event ((ms i64)) -> any !actors
+  (let ((r (recv-timeout ms)))
+    (if (pairp r) (cdr r) nil)))
+
+;; Hold an exclusive or shared lock until the parent asks to release it.
+(def- holder ((parent pid) (fd i64) (op i64)) (!fs !actors)
+  (check "holder lock" (= (fd-flock fd op) 0))
+  (send parent 'held)
+  (check "release command" (eq (receive-event 5000) 'release))
+  (recv-timeout 40)
+  (check "holder unlock" (= (fd-flock fd 8) 0))
+  (send parent 'released))
+
+;; Exercise the first-class lock closure as well as the direct nonblocking call.
+(def- waiter-via (lock (parent pid) (fd i64)) (!dyn !fs !actors)
+  (send parent (list 'probe (fd-flock fd 6)))
+  (let ((rc (funcall lock fd 2)))
+    (send parent (list 'acquired rc))
+    (check "waiter lock" (= rc 0))
+    (check "waiter release command" (eq (receive-event 5000) 'release))
+    (check "waiter unlock" (= (fd-flock fd 8) 0))
+    (send parent 'released)))
+
+;; Use two independent opens, so the waiter's probe cannot take the holder's existing lock.
+(def- waiter ((parent pid) (fd i64)) (!dyn !fs !actors)
+  (waiter-via fd-flock parent fd))
+
+;; Force a parked actor to exit through the ACR signal hook.
+(def- __acr_rt_exit_signal ((target pid) (reason sym)) -> bool !actors
+  (error "w12a: requires --acr"))
+
+;; Require the exclusive waiter to yield the only worker, then verify it really owns the lock.
+(def- contention ((a i64) (b i64)) (!dyn !fs !actors)
+  (let ((owner (spawn holder (list (self) a 2))))
+    (check "exclusive holder ready" (eq (receive-event 5000) 'held))
+    (let ((waiting (spawn waiter (list (self) b))))
+      (check "LOCK_EX|LOCK_NB returns -EWOULDBLOCK" (equal (receive-event 5000) (list 'probe -11)))
+      (check "waiter parks" (null (receive-event 100)))
+      (send owner 'release)
+      (let* ((first (receive-event 5000))
+             (second (receive-event 5000))
+             (events (list first second)))
+        (check "owner releases" (not (null (member 'released events))))
+        (check "waiter acquires" (not (null (member (list 'acquired 0) events)))))
+      (check "waiter owns lock" (= (fd-flock a 6) -11))
+      (send waiting 'release)
+      (check "waiter releases" (eq (receive-event 5000) 'released)))))
+
+;; Accept a second shared owner and deny a concurrent exclusive lock from a third open.
+(def- shared-locks ((a i64) (b i64) (c i64)) (!fs !actors)
+  (check "main shared lock" (= (fd-flock a 1) 0))
+  (let ((reader (spawn holder (list (self) b 1))))
+    (check "concurrent shared lock" (eq (receive-event 5000) 'held))
+    (check "unlock first reader" (= (fd-flock a 8) 0))
+    (check "second reader excludes writer" (= (fd-flock c 6) -11))
+    (send reader 'release)
+    (check "last reader releases" (eq (receive-event 5000) 'released))
+    (check "writer succeeds" (= (fd-flock c 6) 0))
+    (check "writer releases" (= (fd-flock c 8) 0))))
+
+;; Use the direct blocking call for the kill test, independently of the first-class call above.
+(def- kill-target ((parent pid) (fd i64)) (!fs !actors)
+  (send parent (list 'probe (fd-flock fd 6)))
+  (send parent (list 'unexpected-acquire (fd-flock fd 2))))
+
+;; Keep the original holder locked until DOWN, so cancellation cannot depend on the lock becoming available.
+(def- kill-waiter ((a i64) (b i64)) (!fs !actors)
+  (check "main exclusive lock" (= (fd-flock a 2) 0))
+  (let ((victim (spawn kill-target (list (self) b))))
+    (monitor victim)
+    (check "victim sees contention" (equal (receive-event 5000) (list 'probe -11)))
+    (check "victim parks" (null (receive-event 100)))
+    (__acr_rt_exit_signal victim 'kill)
+    (check "DOWN before unlock" (equal (receive-event 5000) (list 'down victim 'error)))
+    (check "holder still owns lock" (= (fd-flock b 6) -11)))
+  (check "unlock after DOWN" (= (fd-flock a 8) 0))
+  (check "no lock left on victim's open file description" (= (fd-flock a 6) 0))
+  (check "unlock after reacquiring" (= (fd-flock a 8) 0)))
+
+;; Report the return value even if the descriptor was closed and reused during the wait.
+(def- reuse-target ((parent pid) (fd i64)) (!fs !actors)
+  (send parent (list 'probe (fd-flock fd 6)))
+  (send parent (list 'reuse-result (fd-flock fd 2))))
+
+;; Reuse the parked actor's fd for a different inode and verify no lock lands on it.
+(def- p3-reuse ((a i64) (path str)) (!fs !actors)
+  (let* ((other (cat path "-unrelated"))
+         (inspect (fd-open other 14 384))
+         (b (fd-open path 2 0)))
+    (check "reuse opens" (and (>= inspect 0) (>= b 0)))
+    (check "reuse holder locks" (= (fd-flock a 2) 0))
+    (spawn reuse-target (list (self) b))
+    (check "reuse target contended" (equal (receive-event 5000) (list 'probe -11)))
+    (check "reuse target parks" (null (receive-event 100)))
+    (check "close borrowed fd" (= (fd-close b) 0))
+    (let ((replacement (fd-open other 2 0)))
+      (check "fd number reused" (= replacement b))
+      (check "release original lock" (= (fd-flock a 8) 0))
+      (check "reused fd returns EBADF" (equal (receive-event 5000) (list 'reuse-result -9)))
+      (check "unrelated file still unlocked" (= (fd-flock inspect 6) 0))
+      (check "close replacement and inspection fds" (and (= (fd-close replacement) 0) (= (fd-close inspect) 0))))
+    (sys-unlink other)))
+
+;; Contend on an independent descriptor and report when it is safe for the parent to unlock.
+(def- pool-waiter ((parent pid) (path str) (done sym)) (!fs !actors)
+  (let ((fd (fd-open path 2 0)))
+    (check "pool waiter open" (>= fd 0))
+    (check "pool waiter contended" (= (fd-flock fd 6) -11))
+    (send parent 'queued)
+    (check "pool waiter acquired" (= (fd-flock fd 2) 0))
+    (check "pool waiter unlock" (= (fd-flock fd 8) 0))
+    (check "pool waiter close" (= (fd-close fd) 0))
+    (send parent done)))
+
+;; Queue enough waits to exceed the slow lane's blocking-class cap of 56.
+(def- flood-pool ((parent pid) (path str) (n i64)) (!fs !actors)
+  (if (= n 0)
+    nil
+    (progn
+      (spawn pool-waiter (list parent path 'done))
+      (flood-pool parent path (- n 1)))))
+
+;; Drain exactly the expected number of reports without hiding a missed completion.
+(def- await-count ((event sym) (n i64)) !actors
+  (if (= n 0)
+    nil
+    (progn
+      (check (cat "expected " (str event)) (eq (receive-event 5000) event))
+      (await-count event (- n 1)))))
+
+;; Measure sys-exec inside the green actor to isolate the dirty-lane delay from spawn latency.
+(def- measure-exec ((parent pid) (exe str)) (!io !exec !actors)
+  (let* ((start (sys-time-ns))
+         (result (sys-exec (list exe) ""))
+         (elapsed (- (sys-time-ns) start)))
+    (check "slow-lane sys-exec exit code" (= (car result) 0))
+    (send parent elapsed)))
+
+;; Preflight the absolute command path before invoking sys-exec.
+(def- executable-file? ((exe str)) !fs-ro
+  (let ((st (sys-stat exe)))
+    (and (not (null st)) (= (fxand (nth 2 st) 61440) 32768) (not (= (fxand (nth 2 st) 73) 0)))))
+
+;; Validate the reply before using it as a timing sample.
+(def- lane-latency-ns ((exe str)) -> i64 (!io !exec !actors)
+  (spawn measure-exec (list (self) exe))
+  (let ((elapsed (receive-event 5000)))
+    (check "slow-lane sys-exec completion" (and (fixnump elapsed) (>= elapsed 0)))
+    elapsed))
+
+;; Require prompt execution while the lock is held; use a median to tolerate one scheduling outlier.
+(def- check-lane-latency ((cpu-mode bool)) (!io !fs-ro !exec !actors)
+  (let ((exe "/bin/true"))
+    (cond
+      ((not (executable-file? exe)) (print "[SKIP] slow-lane sys-exec latency: /bin/true not found or not executable"))
+      (cpu-mode
+       (let* ((a (lane-latency-ns exe)) (b (lane-latency-ns exe)) (c (lane-latency-ns exe))
+              (fast (+ (if (< a 20000000) 1 0) (if (< b 20000000) 1 0) (if (< c 20000000) 1 0))))
+         (print (list 'parked-flock-exec-ns a b c))
+         (check "median slow-lane sys-exec below 20 ms" (>= fast 2))))
+      (t (check "slow-lane sys-exec below 150 ms" (< (lane-latency-ns exe) 150000000))))))
+
+;; Locate the final ')' so spaces or parentheses in the kernel's comm field cannot shift the stat indices.
+(def- stat-comm-end ((stat str) (i i64)) -> i64
+  (cond
+    ((< i 0) -1)
+    ((= (byte stat i) 41) i)
+    (t (stat-comm-end stat (- i 1)))))
+
+;; Linux /proc/self/stat fields 14 and 15 count process-wide CPU in 100 Hz ticks.
+(def- process-cpu-ticks () -> i64 !fs-ro
+  (let* ((stat (read-file "/proc/self/stat"))
+         (end (stat-comm-end stat (- (len stat) 1))))
+    (check "proc stat comm field" (>= end 0))
+    (let* ((fields (parse-lisp (sub stat (+ end 1) (len stat))))
+           (user (nth 11 fields))
+           (system (nth 12 fields)))
+      (check "proc stat CPU fields" (and (fixnump user) (fixnump system)))
+      (+ user system))))
+
+;; Check the soft limit before spawning a scale cohort with one open description per waiter.
+(def- scale-fd-limit? () -> bool !fs-ro
+  (let* ((s (read-file "/proc/self/limits"))
+         (prefix "Max open files")
+         (row (string-find s prefix 0))
+         (end (if (< row 0) -1 (string-find s "\n" row))))
+    (and (>= end 0)
+      (let ((limit (car (parse-lisp (sub s (+ row (len prefix)) end)))))
+        (or (eq limit 'unlimited) (and (fixnump limit) (>= limit 4096)))))))
+
+;; Only the Linux scale case needs procfs counters or thousands of independent descriptors.
+(def- scale-cpu? () -> bool (!io !fs-ro)
+  (cond
+    ((not (equal (car (cli-args)) "cpu")) nil)
+    ((or (null (sys-stat "/proc/self/stat")) (null (sys-stat "/proc/self/limits")))
+     (print "[SKIP] parked flock CPU: procfs stat or limits unavailable") nil)
+    ((not (scale-fd-limit?)) (print "[SKIP] parked flock CPU: requires at least 4096 open files") nil)
+    (t t)))
+
+;; Gate backoff at scale. Sample only while the actors are parked, not during setup, exec or handoff.
+(def- check-parked-cpu ((n i64)) (!io !fs-ro !actors)
+  (let* ((cpu-start (process-cpu-ticks))
+         (start (sys-time-ns)))
+    (check "flock waiters stay parked during CPU sample" (null (receive-event 2500)))
+    (let* ((elapsed (- (sys-time-ns) start))
+           (ticks (- (process-cpu-ticks) cpu-start)))
+      (print (list 'parked-flock-waiters n 'cpu-ticks ticks 'wall-ns elapsed
+                   'millicores (/ (* ticks 10000000000) elapsed)))
+      (check "parked flock CPU below 0.50 cores"
+        (and (>= ticks 0) (< (* ticks 20000000) elapsed))))))
+
+;; A second lock and an unrelated slow-lane job must make progress with a full FIFO of flock retries.
+(def- pool-progress ((a i64) (b i64) (path str)) (!io !fs !exec !actors)
+  (let* ((side-path (cat path "-side"))
+         (side (fd-open side-path 14 384))
+         (me (self))
+         (cpu-mode (scale-cpu?))
+         (n (if cpu-mode 4000 200)))
+    (check "pool holder locks" (and (>= side 0) (= (fd-flock side 2) 0) (= (fd-flock a 2) 0)))
+    (flood-pool me path n)
+    (await-count 'queued n)
+    (spawn pool-waiter (list me side-path 'side-done))
+    (await-count 'queued 1)
+    (check "side waiter is parked" (null (receive-event 100)))
+    (if cpu-mode
+      (check-parked-cpu n)
+      (let ((victim (spawn kill-target (list me b))))
+        (monitor victim)
+        (check "backoff victim sees contention" (equal (receive-event 5000) (list 'probe -11)))
+        (check "backoff victim stays parked" (null (receive-event 100)))
+        (__acr_rt_exit_signal victim 'kill)
+        (check "backoff victim goes DOWN before unlock" (equal (receive-event 1000) (list 'down victim 'error)))))
+    (check-lane-latency cpu-mode)
+    (check "release side lock" (= (fd-flock side 8) 0))
+    (await-count 'side-done 1)
+    (check "release flooded lock" (= (fd-flock a 8) 0))
+    (await-count 'done n)
+    (check "close side fd" (= (fd-close side) 0))
+    (sys-unlink side-path)))
+
+;; Mark dispatch in the child, not completion: a parked flock must run before the backlog starts.
+(def- marked-exec ((parent pid) (marker str)) (!io !exec !actors)
+  (send parent 'exec-queued)
+  (check "ready-lane marker command" (= (car (sys-exec
+    (list "/bin/sh" "-c" "printf x >> \"$1\"; exec /bin/sleep 0.005" "w12a" marker) "")) 0))
+  (send parent 'exec-done))
+
+;; Create ready backlog without consuming dirty workers to hold the flock.
+(def- queue-execs ((parent pid) (marker str) (n i64)) (!io !exec !actors)
+  (if (> n 0)
+    (progn
+      (spawn marked-exec (list parent marker))
+      (queue-execs parent marker (- n 1)))
+    nil))
+
+;; Account for either exec event until all submissions or the flock completion are observed.
+(def- await-fair-event ((need i64) (done i64) (flock bool)) -> i64 !actors
+  (if (and (= need 0) (not flock))
+    done
+    (let ((event (receive-event 5000)))
+      (cond
+        ((eq event 'exec-queued) (await-fair-event (- need 1) done flock))
+        ((eq event 'exec-done) (await-fair-event need (+ done 1) flock))
+        ((and flock (eq event 'fair-flock)) done)
+        (t (error "w12a: waiting for fair ready/flock dispatch"))))))
+
+;; With one dirty worker, a due flock must not wait for a backlog of ready jobs to dispatch.
+(def- check-fair-retry ((a i64) (path str)) (!io !fs !exec !actors)
+  (cond
+    ((not (executable-file? "/bin/sh")) (print "[SKIP] fair flock retry: /bin/sh not executable"))
+    ((not (executable-file? "/bin/sleep")) (print "[SKIP] fair flock retry: /bin/sleep not executable"))
+    (t
+     (let ((marker (cat path "-execs")) (n 64))
+       (write-file marker "")
+       (check "fair retry holder locks" (= (fd-flock a 2) 0))
+       (spawn pool-waiter (list (self) path 'fair-flock))
+       (await-count 'queued 1)
+       (check "fairness waiter parks" (null (receive-event 100)))
+       (queue-execs (self) marker n)
+       (let ((before (await-fair-event n 0 nil)))
+         (check "release fair retry holder" (= (fd-flock a 8) 0))
+         (let ((done (await-fair-event 0 before t)))
+           (check "due flock runs before the ready backlog drains" (< (len (read-file marker)) (- n 8)))
+           (await-count 'exec-done (- n done))))
+       (sys-unlink marker)))))
+
+;; Occupy the only configured slow worker with a child that stays alive while the flock completes.
+(def- sleeping-exec ((parent pid)) (!io !exec !actors)
+  (send parent 'sleep-start)
+  (check "handoff sleeper exit code" (= (car (sys-exec (list "/bin/sleep" "1") "")) 0))
+  (send parent 'sleep-done))
+
+;; The timer must survive handing off to a job that blocks with no ready work left.
+(def- check-timer-handoff ((a i64) (path str)) (!io !fs !exec !actors)
+  (if (not (executable-file? "/bin/sleep"))
+    (print "[SKIP] flock timer handoff: /bin/sleep not executable")
+    (progn
+      (check "timer handoff holder locks" (= (fd-flock a 2) 0))
+      (spawn pool-waiter (list (self) path 'handoff-done))
+      (await-count 'queued 1)
+      (check "handoff waiter parks" (null (receive-event 50)))
+      (spawn sleeping-exec (list (self)))
+      (await-count 'sleep-start 1)
+      (check "exec still running" (null (receive-event 100)))
+      (check "release timer handoff holder" (= (fd-flock a 8) 0))
+      (check "flock completes before blocking exec can finish" (eq (receive-event 500) 'handoff-done))
+      (await-count 'sleep-done 1))))
+
+;; Exercise both sync wrappers inside a green actor, including first-class calls and errno returns.
+(def- sync-via (data-sync dir-sync (parent pid) (fd i64) (path str)) (!dyn !fs !actors)
+  (send parent (list (funcall data-sync fd) (funcall dir-sync "/tmp")
+                 (fd-fdatasync 4294967296) (fd-fsync-dir (cat path "/not-a-directory")))))
+
+;; Pass both builtins as values so the test fails if either closure table loses its registration.
+(def- sync-actor ((parent pid) (fd i64) (path str)) (!dyn !fs !actors)
+  (sync-via fd-fdatasync fd-fsync-dir parent fd path))
+
+;; Create three open file descriptions and retain ownership of each fd across actor exit.
+(def xa-cli-main () -> i64 (!dyn !io !fs !exec !actors)
+  (let* ((path (cat "/tmp/alien-w12a-" (str (sys-time-ns))))
+         (a (fd-open path 14 384))
+         (b (fd-open path 2 0))
+         (c (fd-open path 2 0)))
+    (check "open test file" (and (>= a 0) (>= b 0) (>= c 0)))
+    (contention a b)
+    (shared-locks a b c)
+    (kill-waiter a b)
+    (pool-progress a b path)
+    (if (equal (car (cli-args)) "fair")
+      (progn (check-timer-handoff a path) (check-fair-retry a path))
+      nil)
+    (p3-reuse a path)
+    (spawn sync-actor (list (self) a path))
+    (check "sync returns 0 or -errno" (equal (receive-event 5000) (list 0 0 -9 -20)))
+    (check "close descriptors" (and (= (fd-close a) 0) (= (fd-close b) 0) (= (fd-close c) 0)))
+    (sys-unlink path)
+    (print "PASS t_w12a_dio_flock_mir: contention, nonblocking, shared locks, kill, pool progress, fd reuse, and sync")
+    0))

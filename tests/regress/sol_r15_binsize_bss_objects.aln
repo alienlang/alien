@@ -1,0 +1,61 @@
+;; regress: modes=o1,noa64
+;; Verify that each CLI object format reserves live runtime buffers in NOBITS/ZEROFILL without file payload,
+;; and shakes unused runtime tables cleanly on minimal programs.
+
+;; Check the third section in Alien's ELF64 object layout: writable NOBITS aligned to 16 B with at least `min-sz` bytes.
+(def- elf-bss? ((obj str) (machine i64) (min-sz i64)) -> bool
+  (let* ((shoff (bytes-u64-at obj 40))
+         (entsize (byte obj 58))
+         (bss (+ shoff (* entsize 3)))
+         (size (bytes-u64-at obj (+ bss 32)))
+         (align (bytes-u64-at obj (+ bss 48))))
+    (and (string-eq-at obj 1 "ELF") (fx= (byte obj 18) machine) (fx= entsize 64)
+         (= (bytes-u32-at obj (+ bss 4)) 8) (= (bytes-u64-at obj (+ bss 8)) 3)
+         (>= size min-sz) (= align 16) (= (mod (bytes-u64-at obj (+ bss 24)) align) 0))))
+
+;; Check __DATA,__bss's zero file offset and S_ZEROFILL type in the first LC_SEGMENT_64 command with at least `min-sz` bytes.
+(def- macho-bss? ((obj str) (min-sz i64)) -> bool
+  (let* ((bss 264)
+         (addr (bytes-u64-at obj (+ bss 32))))
+    (and (= (bytes-u32-at obj 0) 4277009103) (= (bytes-u32-at obj 32) 25)
+         (string-eq-at obj bss "__bss") (string-eq-at obj (+ bss 16) "__DATA")
+         (>= (bytes-u64-at obj (+ bss 40)) min-sz) (= (bytes-u32-at obj (+ bss 48)) 0)
+         (= (bytes-u32-at obj (+ bss 52)) 4) (= (mod addr 16) 0)
+         (= (fxand (bytes-u32-at obj (+ bss 64)) 255) 1))))
+
+;; Compile a CLI object and return its binary contents for format-specific checks.
+(def- compile-obj ((alien str) (target str) (src str) (out str)) -> str (!exec !fs-ro)
+  (let ((r (sys-exec (list alien "--target" target "--file" src "--out-obj" out) "")))
+    (if (fx= (car r) 0) (mmap-file out) (error (cat target ": " (nth 2 r))))))
+
+;; Program referencing actor, unix-fd, io_uring and node tables so every large runtime buffer stays live.
+(def- buf-prog-src () -> str
+  (cat "(def- w (p) !actors (send p 1))\n"
+       "(def main () -> i64 (!io !fs !net !actors)\n"
+       "  (if (not (null (sys-argv)))\n"
+       "    0\n"
+       "    (progn (spawn w (list (self))) (unix-listen \"/tmp/sol-r15-never.sock\")\n"
+       "           (uring-open 4) (node-listen 1 0) 0)))\n"))
+
+;; Run the checks against production emitters, verifying both shaken minimal objects and live-buffer NOBITS/ZEROFILL layout.
+(def main () -> bool (!exec !fs-ro !fs-rw !try)
+  (let* ((alien (if (sys-stat "build/alien") "build/alien" "../build/alien"))
+         (r (sys-exec (list "mktemp" "-d" "/tmp/sol-r15-bss.XXXXXXXX") "")))
+    (if (not (fx= (car r) 0))
+      (error "could not create object test directory")
+      (let* ((tmp (nth 1 r))
+             (dir (sub tmp 0 (fx- (len tmp) 1)))
+             (src (cat dir "/input.aln"))
+             (src-buf (cat dir "/input_buf.aln"))
+             (out (cat dir "/output.o"))
+             (checks (xa-try (lambda ()
+                               (write-file src "(def main () -> i64 0)\n")
+                               (write-file src-buf (buf-prog-src))
+                               (and (elf-bss? (compile-obj alien "x86-64-linux" src out) 62 0)
+                                    (elf-bss? (compile-obj alien "aarch64-linux" src out) 183 0)
+                                    (macho-bss? (compile-obj alien "aarch64-apple-darwin" src out) 0)
+                                    (elf-bss? (compile-obj alien "x86-64-linux" src-buf out) 62 51000)
+                                    (elf-bss? (compile-obj alien "aarch64-linux" src-buf out) 183 51000)
+                                    (macho-bss? (compile-obj alien "aarch64-apple-darwin" src-buf out) 60000)))))
+             (cleanup (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (and (fx= (car cleanup) 0) (eq (at checks 0) 'ok) (at checks 1))))))

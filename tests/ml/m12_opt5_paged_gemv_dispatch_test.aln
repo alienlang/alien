@@ -1,0 +1,210 @@
+#!/usr/bin/env alien-run
+;;; Compare same-ISA daemons before and after the runtime changes.
+;;; Usage: build/alien-run -O2 tests/ml/m12_opt5_paged_gemv_dispatch_test.aln BASELINE CANDIDATE
+;;; Repeat with ALIEN_ML_SHM=0/1 and ALIEN_ML_THREADS=1/8. Timing is informational.
+
+(import ml.runtime :as rt)
+
+;; Unwraps runtime results while keeping the operation name in any failure.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok)
+      (cdr r)
+      (error (cat label ": " (format-sexp r)))))
+
+;; Requires exact bytes or values, not an inference tolerance.
+(def- same! ((label str) (a any) (b any)) -> bool
+  (if (equal a b) t (error (cat "Mismatch: " label))))
+
+;; Generates deterministic, non-dyadic f32 inputs with positive and negative lanes.
+(def- values-loop ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx= i n)
+      v
+      (let* ((next (fxmod (fx+ (fx* seed 48271) 1) 2147483647))
+             (x (f64/ (f64 (fx- (fxmod next 2017) 1008)) 1999.0)))
+        (values-loop (put v i x) (fx+ i 1) n next))))
+
+;; Uploads one deterministic f32 fixture.
+(def- data! ((s rt/RtSession) (n i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (ok! "upload f32" (rt/rt-upload-f32 s (values-loop (f32-vec-make n 0.0) 0 n seed))))
+
+;; Uploads exact i32 metadata for pool and attention operations.
+(def- ints! ((s rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (ok! "upload i32" (rt/rt-upload-i32 s (i32-vec-from-list xs))))
+
+;; Releases every listed test-owned handle.
+(def- free! ((s rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+      t
+      (progn
+        (ok! "free" (rt/rt-free s (car hs)))
+        (free! s (cdr hs)))))
+
+;; Reads raw output so an altered reduction or signed zero is observable.
+(def- bytes! ((s rt/RtSession) (h i64)) -> str (!io !fs !net !try)
+  (ok! "download" (rt/rt-download-bytes s h)))
+
+;; Compares both B layouts through GEMM and GEMM via inline batch register resolution.
+(def- gemv! ((s rt/RtSession) (n i64) (k i64) (trans bool)) -> str (!io !fs !net !try)
+  (let* ((a (data! s k 5))
+         (b (data! s (fx* n k) 9))
+         (y (ok! "gemv" (rt/rt-gemm s a b 1 n k nil trans)))
+         (op (cat "GEMM h:" (str a) " h:" (str b) " 1 " (str n) " " (str k) " 0 " (if trans "1" "0")))
+         (out (ok! "inline gemv" (rt/rt-batch-run s nil '(0) (list op))))
+         (raw (bytes! s y)))
+    (same! "batch and top-level GEMV" raw (bytes! s (car out)))
+    (free! s (cons a (cons b (cons y out))))
+    raw))
+
+;; Exercises a 64-column tile, its 32-column successor, vector/scalar tails, and worker sharding.
+(def- gemv-shapes! ((base rt/RtSession) (trial rt/RtSession) (shapes (list (pair i64 i64)))) -> bool (!io !fs !net !try)
+  (if (null shapes)
+      t
+      (let* ((shape (car shapes)) (n (car shape)) (k (cdr shape)))
+        (same! (cat "GEMV non-transposed N=" (str n)) (gemv! base n k nil) (gemv! trial n k nil))
+        (same! (cat "GEMV transposed N=" (str n)) (gemv! base n k t) (gemv! trial n k t))
+        (gemv-shapes! base trial (cdr shapes)))))
+
+;; Crosses the Q8 row-pair, scalar-K, and leftover-column boundaries at once.
+(def- q8! ((s rt/RtSession) (m i64) (n i64) (k i64)) -> str (!io !fs !net !try)
+  (let* ((a (data! s (fx* m k) 13))
+         (b (data! s (fx* n k) 17))
+         (w (ok! "pack Q8 weights" (rt/rt-quant-pack-w! s 'q8_0 b n k 0)))
+         (sc (ok! "pack Q8 scales" (rt/rt-quant-pack-s! s 'q8_0 b n k 0)))
+         (y (ok! "Q8 GEMM" (rt/rt-qgemm! s 'q8_0 a w sc m n k)))
+         (raw (bytes! s y)))
+    (free! s (list a b w sc y))
+    raw))
+
+;; Maps sequential tokens onto a reversed pair of physical pages.
+(def- slots-loop ((i i64) (stop i64) (size i64) (acc (list i64))) -> (list i64)
+  (if (fx= i stop)
+      (reverse acc)
+      (slots-loop (fx+ i 1) stop size (cons (fxmod i size) (cons (fx- 1 (fx/ i size)) acc)))))
+
+;; Writes a page or short append using two KV heads to exercise stride and scatter.
+(def- append-kv! ((s rt/RtSession) (kp i64) (vp i64) (d i64) (size i64) (offset i64) (count i64)) -> bool (!io !fs !net !try)
+  (let* ((n (fx* (fx* count 2) d))
+         (kn (data! s n (fx+ 29 offset)))
+         (vn (data! s n (fx+ 37 offset)))
+         (sm (ints! s (slots-loop offset (fx+ offset count) size nil))))
+    (ok! "scatter" (rt/rt-kv-pool-apply! s kp vp 0 0 kn vn sm count))
+    (free! s (list kn vn sm))))
+
+;; A duplicate or invalid late slot must block both earlier writes and any requested CoW copy.
+(def- rejects-scatter! ((s rt/RtSession) (kp i64) (vp i64) (d i64) (slots (list i64)) (code str)) -> bool (!io !fs !net !try)
+  (let* ((count (fx/ (length slots) 2))
+         (n (fx* (fx* count 2) d))
+         (kn (data! s n 41))
+         (vn (data! s n 57))
+         (sm (ints! s slots))
+         (cp (ints! s '(1 2 1)))
+         (kb (bytes! s kp)) (vb (bytes! s vp))
+         (r (rt/rt-kv-pool-apply! s kp vp cp 1 kn vn sm count)))
+    (same! "scatter rejection" 'err (car r))
+    (same! "scatter error code" t (fx>= (string-find (cdr r) code 0) 0))
+    (same! "K remains unchanged" kb (bytes! s kp))
+    (same! "V remains unchanged" vb (bytes! s vp))
+    (free! s (list kn vn sm cp))))
+
+;; Runs causal decode or verification across a page boundary with either MHA or 4:1 GQA.
+(def- paged! ((s rt/RtSession) (d i64) (size i64) (m i64) (heads i64)) -> (list str) (!io !fs !net !try)
+  (let* ((kp (ok! "alloc K" (rt/rt-kv-pool-alloc! s 'f32 3 2 size d)))
+         (vp (ok! "alloc V" (rt/rt-kv-pool-alloc! s 'f32 3 2 size d)))
+         (_p (append-kv! s kp vp d size 0 size))
+         (_a (append-kv! s kp vp d size size m))
+         (_b (rejects-scatter! s kp vp d '(0 0 0 0) "ALIAS_ERR"))
+         (_c (rejects-scatter! s kp vp d (list 0 0 0 size) "BAD_ARGS"))
+         (_d (rejects-scatter! s kp vp d '(-1 0) "BAD_ARGS"))
+         (_edge (if (and (fx= d 32) (fx= m 4))
+                    (progn
+                      (rejects-scatter! s kp vp d '(0 0 0 1 0 2 0 3 0 4 0 5 0 6 0 0) "ALIAS_ERR")
+                      (rejects-scatter! s kp vp d (list 0 0 0 1 0 2 0 3 0 4 0 5 0 6 0 size) "BAD_ARGS")
+                      (rejects-scatter! s kp vp d (list 0 0 0 1 0 2 0 3 0 4 0 5 0 0 0 size) "ALIAS_ERR"))
+                    t))
+         (q (data! s (fx* (fx* m heads) d) 81))
+         (bt (ints! s '(1 0)))
+         (ql (ints! s (list m)))
+         (sl (ints! s (list (fx+ size m))))
+         (y (ok! "attention" (rt/rt-paged-attn! s q kp vp bt ql sl 1 heads 2 2 t 0.125)))
+         (raw (list (bytes! s y) (bytes! s kp) (bytes! s vp))))
+    (free! s (list kp vp q bt ql sl y))
+    raw))
+
+;; Negative overflow in a vector or tail lane still contributes after wide scaling; zero logits tie.
+(def- edge-score! ((s rt/RtSession) (count i64) (wide bool)) -> str (!io !fs !net !try)
+  (let* ((kp (ok! "edge K" (rt/rt-kv-pool-alloc! s 'f32 1 1 32 64)))
+         (vp (ok! "edge V" (rt/rt-kv-pool-alloc! s 'f32 1 1 32 64)))
+         (kn (ok! "edge key" (rt/rt-fill s 'f32 64 (if wide -3.0e38 -0.0))))
+         (vn (ok! "nonzero V" (rt/rt-fill s 'f32 64 64.0)))
+         (sm (ints! s (list 0 (fx- count 1))))
+         (_w (ok! "scatter edge lane" (rt/rt-kv-pool-apply! s kp vp 0 0 kn vn sm 1)))
+         (q (ok! "ones query" (rt/rt-fill s 'f32 64 1.0)))
+         (bt (ints! s '(0)))
+         (ql (ints! s '(1)))
+         (sl (ints! s (list count)))
+         (y (ok! "edge logits" (rt/rt-paged-attn! s q kp vp bt ql sl 1 1 1 1 t 1.0e-40)))
+         (out (ok! "read edge result" (rt/rt-download-f32 s y)))
+         (raw (bytes! s y)))
+    (if wide
+        (same! "wide score contributes to output" t (and (f64> (at out 0) 0.4) (f64< (at out 0) 0.8)))
+        (same! "zero scores contribute equally" t (and (f64> (at out 0) 3.0) (f64< (at out 0) 3.2))))
+    (free! s (list kp vp kn vn sm q bt ql sl y))
+    raw))
+
+;; Keeps parsing, temporary register recycling and error handling on the inline wire path.
+(def- batch! ((s rt/RtSession)) -> str (!io !fs !net !try)
+  (let* ((h (ok! "inline registers" (rt/rt-batch-run s nil '(3)
+                  '("FILL f32 8 0.5" "FILL f32 8 -1" "EW_BINARY add r:0 r:1" "CPU_GELU_TANH_FWD r:2"))))
+         (raw (bytes! s (car h)))
+         (r (ok! "late batch validation" (rt/rt-raw-rpc s "V1 777 BATCH_INLINE DONATE 0;OUTPUTS 0;NOPS 2;FILL f32 0 0;FILL f32 1 r:1"))))
+    (same! "late invalid register" t (string-eq-at r 0 "ERR 777 1 ERR_INVALID_ARG "))
+    (free! s h)
+    raw))
+
+;; Requires no live slots after both successful and rejected commands.
+(def- no-handles! ((s rt/RtSession)) -> bool (!io !net !try)
+  (same! "active_handles == 0" "0" (get-or (ok! "INFO" (rt/rt-info s)) "active_handles" "missing")))
+
+;; Strips native runtime flags up to the argument separator, retaining positional daemon paths.
+(def- test-args ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (cdr xs))
+    ((and (pairp (cdr xs)) (or (equal (car xs) "--call") (equal (car xs) "--gc-size")))
+     (test-args (cddr xs)))
+    (t xs)))
+
+;; Runs byte-parity gates and prints elapsed time without a host-sensitive threshold.
+(def xa-cli-main () -> i64 (!io !fs !net !exec !try)
+  (let ((args (test-args (cdr (sys-argv)))))
+    (if (not (fx= (length args) 2))
+        (error "Expected baseline and candidate daemon paths built for the same ISA")
+        (let* ((base (ok! "start baseline" (rt/rt-start (car args) "cpu")))
+               (trial (ok! "start candidate" (rt/rt-start (cadr args) "cpu")))
+               (start (sys-time-ns))
+               (result (xa-try
+                         (lambda ()
+                           (gemv-shapes! base trial '((64 . 33) (77 . 129) (112 . 97) (769 . 769)))
+                           (same! "Q8_0 two rows" (q8! base 2 39 513) (q8! trial 2 39 513))
+                           (same! "Q8_0 pair and a lone row" (q8! base 3 257 769) (q8! trial 3 257 769))
+                           (same! "Q8_0 full tile and pair" (q8! base 7 513 517) (q8! trial 7 513 517))
+                           (same! "D17 scalar dimension tail" (paged! base 17 16 4 2) (paged! trial 17 16 4 2))
+                           (same! "D32 short scatter" (paged! base 32 16 4 2) (paged! trial 32 16 4 2))
+                           (same! "D32 multi-token tail" (paged! base 32 16 9 2) (paged! trial 32 16 9 2))
+                           (same! "D64 decode" (paged! base 64 32 1 2) (paged! trial 64 32 1 2))
+                           (same! "D64 GQA verify" (paged! base 64 64 8 8) (paged! trial 64 64 8 8))
+                           (same! "D128 GQA verify" (paged! base 128 16 4 8) (paged! trial 128 16 4 8))
+                           (same! "vector score overflow fallback" (edge-score! base 16 t) (edge-score! trial 16 t))
+                           (same! "scalar tail overflow fallback" (edge-score! base 21 t) (edge-score! trial 21 t))
+                           (same! "zero score ties across vector and tail" (edge-score! base 21 nil) (edge-score! trial 21 nil))
+                           (same! "inline dispatch" (batch! base) (batch! trial))
+                           (no-handles! base)
+                           (no-handles! trial)))))
+          (ok! "stop baseline" (rt/rt-stop base))
+          (ok! "stop candidate" (rt/rt-stop trial))
+          (if (eq (at result 0) 'ok)
+              (progn
+                (print (cat "[PASS] OPT5: bit-exact outputs, atomic scatter rejection, active_handles=0; suite ns="
+                            (str (fx- (sys-time-ns) start))))
+                0)
+              (error (format-sexp (at result 1))))))))

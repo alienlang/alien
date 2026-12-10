@@ -1,0 +1,314 @@
+;;; tests/db/w9_strict_aot_test.aln -- Wave 9 --strict-types AOT smoke test for the embedded AlienDB stack
+;;; Covers db.store snapshots, db.sql_render DDL with CHECK clauses and check-literal (rendering only),
+;;; db.aql / db.cidx AlienQL access paths and aggregates, db.fts BM25 + AFTS codec, db.jsonb
+;;; parse/operators/AJNB codec, db.vector HNSW + flat search, and the file-backed db.pager B+Tree.
+;;; Every section but the pager is pure; xa-cli-main is the shell.
+;;; Run with: build/alien --lib-dir lib --file tests/db/w9_strict_aot_test.aln --run xa-cli-main -O2 --strict-types
+;;; AArch64 (zero clang): build/alien --target aarch64-linux -O2 --strict-types --lib-dir lib
+;;;   --file tests/db/w9_strict_aot_test.aln --bin /tmp/w9_strict_aot_a64 && qemu-aarch64 /tmp/w9_strict_aot_a64
+;;; xa-cli-main returns 0 and prints W9_STRICT_AOT_OK when every check passes, else the number of failed checks.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.sql_render :as sr)
+(import db.aql :as aq)
+(import db.cidx :as cx)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.vector :as vec)
+(import db.pager :as pg)
+
+;; Failure count of one named check: 0 when ok holds, else 1 (the name documents the check; sections stay pure).
+(def- ck ((name str) (ok bool)) -> i64
+  (if (and ok (fx>= (len name) 0)) 0 1))
+
+;; Sum of the per-check failure counts of one section.
+(def- sum-fails ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+;; True when needle occurs in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Table 7 "acct" (id i64 pk, owner str with a string CHECK, bal i64 >= 0, tier i64 in [0, 3], on bool bare CHECK).
+(def- acct-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 7 "acct" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "owner" 'str nil "(!= owner \"\")")
+          (dbt/make-coldef "bal" 'i64 nil "(>= bal 0)")
+          (dbt/make-coldef "tier" 'i64 nil "(and (>= tier 0) (not (> tier 3)))")
+          (dbt/make-coldef "on" 'bool nil "on"))
+    nil 'full))
+
+;; Row pk of acct with the given owner, balance and tier (on is true).
+(def- acct-row ((pk i64) (owner str) (bal i64) (tier i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText owner) (dbt/DbInt bal) (dbt/DbInt tier) (dbt/DbBool t))))
+
+;; Snapshot of acct holding rows, or an empty snapshot when any step fails.
+(def- acct-snap ((rows (list dbt/DbRow))) -> st/DbSnap
+  (let ((s0 (res/result-unwrap-or (st/db-create-table (st/db-empty-snap "w9aot0123456789a") (acct-schema))
+                                  (st/db-empty-snap "w9aot0123456789a"))))
+    (put-rows s0 rows)))
+
+;; Puts every row into table 7 of snap, skipping rows the store rejects.
+(def- put-rows ((snap st/DbSnap) (rows (list dbt/DbRow))) -> st/DbSnap
+  (if (null rows)
+    snap
+    (put-rows (res/result-unwrap-or (st/db-snap-put snap 7 (car rows)) snap) (cdr rows))))
+
+;; Integer column i of row pk in table 7, or -1 when the row or value is absent.
+(def- int-col ((snap st/DbSnap) (pk i64) (i i64)) -> i64
+  (match (st/db-snap-get snap 7 pk)
+    ((res/Ok r) (let ((vs (dbt/dbrow-vals r)))
+                  (if (fx> (len vs) i) (match (at vs i) ((dbt/DbInt n) n) (_ -1)) -1)))
+    ((res/Err _) -1)))
+
+;; Section 1: persistent snapshot put/get/overwrite/delete/count.
+(def- test-store () -> i64
+  (let* ((s1 (acct-snap (list (acct-row 1 "ann" 10 0) (acct-row 2 "bob" 20 1) (acct-row 3 "cy" 30 2))))
+         (s2 (put-rows s1 (list (acct-row 2 "bob" 25 1))))
+         (s3 (res/result-unwrap-or (st/db-snap-del s2 7 1) s2)))
+    (sum-fails
+      (list (ck "store-count-3" (fx= (st/db-snap-count s1 7) 3))
+            (ck "store-get-bal" (fx= (int-col s1 3 2) 30))
+            (ck "store-overwrite" (and (fx= (int-col s2 2 2) 25) (fx= (int-col s1 2 2) 20)))
+            (ck "store-delete" (and (fx= (st/db-snap-count s3 7) 2) (fx= (int-col s3 1 2) -1)
+                                    (fx= (int-col s2 1 2) 10))))
+      0)))
+
+;; True when r is Ok and its text contains every needle.
+(def- ok-has-all ((r (res/Result str dbt/DbErr)) (needles (list str))) -> bool
+  (match r
+    ((res/Ok s) (all-sub s needles))
+    ((res/Err _) nil)))
+
+;; True when s contains every needle.
+(def- all-sub ((s str) (needles (list str))) -> bool
+  (cond
+    ((null needles) t)
+    ((has-sub s (car needles)) (all-sub s (cdr needles)))
+    (t nil)))
+
+;; Schema of table 8 whose single non-pk column carries CHECK text chk.
+(def- one-check-schema ((chk str)) -> dbt/TableSchema
+  (dbt/make-tableschema 8 "t8" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" 'f64 t chk))
+    nil 'full))
+
+;; True when rendering a table whose CHECK is chk fails closed.
+(def- ddl-rejects ((chk str)) -> bool
+  (match (sr/db-render-ddl (sr/DialectPostgres) (one-check-schema chk))
+    ((res/Err _) t)
+    ((res/Ok _) nil)))
+
+;; True when check-literal accepts v as exactly want.
+(def- (lit-is a) ((v a) (want dbt/DbVal)) -> bool
+  (match (sr/check-literal v)
+    ((res/Ok got) (equal got want))
+    ((res/Err _) nil)))
+
+;; True when check-literal rejects v.
+(def- (lit-rejects a) ((v a)) -> bool
+  (match (sr/check-literal v)
+    ((res/Err _) t)
+    ((res/Ok _) nil)))
+
+;; Section 2: DDL rendering with CHECK clauses in both dialects, and the check-literal domain.
+(def- test-sql-render () -> i64
+  (let* ((pg-ddl (sr/db-render-ddl (sr/DialectPostgres) (acct-schema)))
+         (sq-ddl (sr/db-render-ddl (sr/DialectSqlite) (acct-schema)))
+         (inf (f64/ 1.0 0.0)))
+    (sum-fails
+      (list (ck "ddl-pg-check-string" (ok-has-all pg-ddl (list "owner TEXT NOT NULL CHECK (owner != '')")))
+            (ck "ddl-pg-check-cmp" (ok-has-all pg-ddl (list "bal BIGINT NOT NULL CHECK (bal >= 0)")))
+            (ck "ddl-pg-check-logic" (ok-has-all pg-ddl (list "CHECK ((tier >= 0) AND (NOT (tier > 3)))")))
+            (ck "ddl-pg-check-bare-atom" (ok-has-all pg-ddl (list "BOOLEAN NOT NULL CHECK (\"on\")")))
+            (ck "ddl-sqlite-types" (ok-has-all sq-ddl (list "id INTEGER PRIMARY KEY NOT NULL" "bal INTEGER NOT NULL")))
+            (ck "ddl-f64-literal" (not (ddl-rejects "(< x 2.5)")))
+            (ck "ddl-bool-literal" (not (ddl-rejects "t")))
+            (ck "ddl-rejects-bigint" (ddl-rejects "(< x 100000000000000000000)"))
+            (ck "ddl-rejects-backslash" (ddl-rejects "(= x \"a\\\\b\")"))
+            (ck "ddl-rejects-unknown-op" (ddl-rejects "(like x \"a\")"))
+            (ck "ddl-rejects-unparsable" (ddl-rejects "(< x"))
+            (ck "ddl-rejects-vector-literal" (ddl-rejects "(= x #(1 2))"))
+            (ck "lit-nil" (lit-is nil (dbt/DbBool nil)))
+            (ck "lit-t" (lit-is t (dbt/DbBool t)))
+            (ck "lit-fixnum" (lit-is -1152921504606846976 (dbt/DbInt -1152921504606846976)))
+            (ck "lit-f64" (lit-is 2.5 (dbt/DbReal 2.5)))
+            (ck "lit-str" (lit-is "it's" (dbt/DbText "it's")))
+            (ck "lit-bigint" (lit-rejects 1152921504606846976))
+            (ck "lit-inf" (lit-rejects inf))
+            (ck "lit-nul" (lit-rejects (cat "a" (bytes-byte 0))))
+            (ck "lit-backslash" (lit-rejects "a\\b"))
+            (ck "lit-symbol" (lit-rejects 'sym)))
+      0)))
+
+;; Section 3: AlienQL (AQL) over acct: PK lookup, typed filter / order, checked aggregate, composite index seek.
+(def- test-aql () -> i64
+  (let* ((snap (acct-snap (list (acct-row 1 "ann" 100 1) (acct-row 2 "bob" 300 2) (acct-row 3 "cy" 200 2) (acct-row 4 "dee" 50 0))))
+         (rows (aq/aql-scan snap 7))
+         (rich (aq/aql-order-by (aq/aql-filter rows (aq/AqlGe 2 (dbt/DbInt 100))) (list (cons 2 t))))
+         (agg (aq/aql-agg rows 2))
+         (sum-ok (match agg ((res/Ok a) (match (aq/aql-agg-sum a) ((res/Ok (dbt/DbInt n)) (fx= n 650)) (_ nil))) ((res/Err _) nil)))
+         (ix (res/result-unwrap-or (cx/cidx-of-snap snap "tier_bal" 7 (list 3 2) nil) (cx/cidx-create "x" 7 nil nil)))
+         (seek (cx/cidx-prefix-scan ix (list (dbt/DbInt 2)) -1))
+         (hit (aq/aql-pk snap 7 3)))
+    (sum-fails
+      (list (ck "aql-pk" (and (not (null hit)) (equal (at hit 1) (dbt/DbText "cy"))))
+            (ck "aql-filter-order" (equal (len rich) 3))
+            (ck "aql-agg-sum" sum-ok)
+            (ck "aql-cidx-prefix" (equal seek (list 3 2)))
+            (ck "aql-sum-ge-simd" (match (aq/aql-sum-ge snap 7 2 100) ((res/Ok p) (and (fx= (car p) 600) (fx= (cdr p) 3))) (_ nil))))
+      0)))
+
+;; Ids of a (doc-id . score) result list.
+(def- res-ids ((xs (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (res-ids (cdr xs) (cons (car (car xs)) acc))))
+
+;; Section 4: BM25 search (AND, phrase, prefix), incremental add/delete and the CRC-checked AFTS codec.
+(def- test-fts () -> i64
+  (let* ((idx (fts/fts-build (fts/fts-config-default)
+                (vec "alien database engine fast search" "alien alien database fast" "search engine with vector index"
+                     "fast vector database search engine queries" "unrelated gardening notes")))
+         (r-top (fts/fts-search-bm25 idx "alien" 5))
+         (r-and (fts/fts-search-bm25 idx "+vector +database" 5))
+         (r-phr (fts/fts-search-bm25 idx "\"fast search\"" 5))
+         (r-pre (fts/fts-search-bm25 idx "datab*" 5))
+         (add (fts/fts-add-doc idx "delta alien"))
+         (idx2 (fts/fts-delete-doc (car add) 0))
+         (enc (fts/fts-encode idx2))
+         (dec-ok (match (fts/fts-decode enc)
+                   ((res/Ok d) (equal (res-ids (fts/fts-search-bm25 d "alien" 5) nil)
+                                      (res-ids (fts/fts-search-bm25 idx2 "alien" 5) nil)))
+                   ((res/Err _) nil)))
+         (flip (u8-vec-set enc 10 (fxxor (u8-vec-ref enc 10) 255)))
+         (bad (match (fts/fts-decode flip) ((res/Err _) t) ((res/Ok _) nil))))
+    (sum-fails
+      (list (ck "fts-top-doc" (and (not (null r-top)) (fx= (car (car r-top)) 1)))
+            (ck "fts-and" (equal (res-ids r-and nil) (list 3)))
+            (ck "fts-phrase" (equal (res-ids r-phr nil) (list 0)))
+            (ck "fts-prefix" (fx= (len r-pre) 3))
+            (ck "fts-add-id" (fx= (cdr add) 5))
+            (ck "fts-delete" (equal (res-ids (fts/fts-search-bm25 idx2 "alien" 5) nil) (list 1 5)))
+            (ck "fts-codec-roundtrip" dec-ok)
+            (ck "fts-codec-crc-reject" bad))
+      0)))
+
+;; Parsed JSONB of s, or JSON null when s does not parse.
+(def- must-jsonb ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s)
+    ((res/Ok j) j)
+    ((res/Err _) (match (jb/jsonb-parse "null") ((res/Ok n) n) ((res/Err _) (jb/make-jsonb ""))))))
+
+;; Section 5: JSONB canonical rendering, -> / #> operators, containment and the AJNB binary codec.
+(def- test-jsonb () -> i64
+  (let* ((j (must-jsonb "{\"b\":1,\"a\":{\"k\":[10,20]},\"s\":\"hi\",\"b\":3}"))
+         (canon (jb/jsonb-to-json j))
+         (u8 (jb/jsonb-to-u8-vec j))
+         (rt (match (jb/jsonb-from-u8-vec u8) ((res/Ok j2) (equal (jb/jsonb-to-json j2) canon)) ((res/Err _) nil))))
+    (sum-fails
+      (list (ck "jsonb-canon" (equal canon "{\"a\":{\"k\":[10,20]},\"b\":3,\"s\":\"hi\"}"))
+            (ck "jsonb-get-text" (equal (jb/jsonb-get-text j "s") "hi"))
+            (ck "jsonb-path" (equal (jb/jsonb-get-path-text j (list "a" "k" "1")) "20"))
+            (ck "jsonb-contains" (jb/jsonb-contains? j (must-jsonb "{\"a\":{\"k\":[20]}}")))
+            (ck "jsonb-not-contains" (not (jb/jsonb-contains? j (must-jsonb "{\"b\":1}"))))
+            (ck "jsonb-ajnb-roundtrip" rt)
+            (ck "jsonb-bad-json" (match (jb/jsonb-parse "{\"a\":") ((res/Err _) t) ((res/Ok _) nil))))
+      0)))
+
+;; Section 6: cosine HNSW and exact flat search agree on the nearest neighbour.
+(def- test-vector () -> i64
+  (let* ((vs (vec (f32-vec-from-list (list 1.0 0.0 0.0 0.0)) (f32-vec-from-list (list 0.2 0.9 0.0 0.0))
+                  (f32-vec-from-list (list 0.9 0.1 0.0 0.0)) (f32-vec-from-list (list 0.0 0.0 1.0 0.0))))
+         (hnsw (vec/hnsw-build-batch (vec/VecDistCosine) 4 8 32 vs))
+         (flat (vec/flat-vec-build (vec/VecDistCosine) 4 (i64-vec-from-list (list 0 1 2 3)) vs))
+         (q (f32-vec-from-list (list 0.0 0.1 0.95 0.0)))
+         (rh (vec/hnsw-search hnsw q 2 16))
+         (rf (vec/flat-vec-search flat q 2)))
+    (sum-fails
+      (list (ck "vec-hnsw-top" (and (not (null rh)) (fx= (car (car rh)) 3)))
+            (ck "vec-flat-top" (and (not (null rf)) (fx= (car (car rf)) 3)))
+            (ck "vec-hnsw-flat-agree" (equal (res-ids rh nil) (res-ids rf nil)))
+            (ck "vec-l2" (f64< (f64-abs (f64- (vec/vec-dist-l2sq (at vs 0) (at vs 3) 1.0 1.0) 2.0)) 1.0e-6)))
+      0)))
+
+;; Absolute value of x.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Value stored for pager key k.
+(def- pval ((k i64)) -> i64 (fx+ (fx* k 3) 1))
+
+;; Puts keys [i, n) in a scattered order, committing every 256 puts.
+(def- pager-load ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (pg/pager-commit s)
+    (let* ((k (fxmod (fx* i 7919) n))
+           ((s1 !i64-vec) (pg/pager-put s k (pval k))))
+      (pager-load (if (fx= (fxmod i 256) 255) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+
+;; Counts keys [k, n) whose lookup disagrees with pval into the scan-n register.
+(def- pager-verify ((s !i64-vec) (k i64) (n i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k n)
+    (i64-vec-set s (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (pg/pager-get s k))
+           (ok (and (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (pval k)))))
+      (pager-verify s1 (fx+ k 1) n (if ok bad (fx+ bad 1))))))
+
+;; Unlinks every entry of dir (the pager files) and returns how many unlinks failed.
+(def- unlink-all ((dir str) (names (list str)) (bad i64)) -> i64 !fs
+  (cond
+    ((null names) bad)
+    ((or (equal (car names) ".") (equal (car names) "..")) (unlink-all dir (cdr names) bad))
+    (t (unlink-all dir (cdr names) (if (null (sys-unlink (cat dir "/" (car names)))) (fx+ bad 1) bad)))))
+
+;; Section 7: 5,000-key pager load through a 16-frame pool, reopen from disk and range scan, then remove dir.
+(def- test-pager ((dir str)) -> i64 (!fs !fs-ro !try !exec)
+  (let* ((n 5000)
+         ((s0 !i64-vec) (pg/pager-open dir 16 0))
+         ((s1 !i64-vec) (pager-load s0 0 n))
+         (rows (i64-vec-ref s1 (pg/pager-ix-rows)))
+         ((s2 !i64-vec) (pager-verify s1 0 n 0))
+         (bad1 (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         (err1 (i64-vec-ref s2 (pg/pager-ix-err)))
+         (rc1 (pg/pager-close s2))
+         ((r0 !i64-vec) (pg/pager-open dir 16 0))
+         ((r1 !i64-vec) (pager-verify r0 0 n 0))
+         (bad2 (i64-vec-ref r1 (pg/pager-ix-scan-n)))
+         ((r2 !i64-vec) (pg/pager-scan-range r1 100 199 1000))
+         (scan-n (i64-vec-ref r2 (pg/pager-ix-scan-n)))
+         (k0 (i64-vec-ref r2 (pg/pager-ix-scan-key 0)))
+         (err2 (i64-vec-ref r2 (pg/pager-ix-err)))
+         (rc2 (pg/pager-close r2))
+         (leak (unlink-all dir (sys-readdir dir) 0))
+         (rmd (sys-exec (list "rmdir" "--" dir) "")))
+    (sum-fails
+      (list (ck "pager-rows" (fx= rows n))
+            (ck "pager-lookups" (and (fx= bad1 0) (fx= err1 0)))
+            (ck "pager-reopen-lookups" (and (fx= bad2 0) (fx= err2 0)))
+            (ck "pager-range-scan" (and (fx= scan-n 100) (fx= k0 100)))
+            (ck "pager-close" (and (fx= rc1 0) (fx= rc2 0)))
+            (ck "pager-cleanup" (and (fx= leak 0) (fx= (nth 0 rmd) 0) (null (sys-lstat dir)))))
+      0)))
+
+;; Prints one section verdict and returns its failure count.
+(def- report ((name str) (fails i64)) -> i64 !io
+  (let ((_ (print (if (fx= fails 0) (cat "[PASS] " name) (cat "[FAIL] " name " (" (str fails) " failed)")))))
+    fails))
+
+;; Script and ELF entry: runs every section (the pager in a fresh /tmp directory) and returns the failure count.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat "/tmp/w9_strict_aot." (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (total (sum-fails
+                  (list (report "store" (test-store))
+                        (report "sql_render" (test-sql-render))
+                        (report "aql" (test-aql))
+                        (report "fts" (test-fts))
+                        (report "jsonb" (test-jsonb))
+                        (report "vector" (test-vector))
+                        (report "pager" (test-pager dir)))
+                  0)))
+    (if (fx= total 0)
+      (let ((_ (print "W9_STRICT_AOT_OK"))) 0)
+      total)))

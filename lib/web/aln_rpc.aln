@@ -1,0 +1,844 @@
+;;; lib/web/aln_rpc.aln -- Pure ALNR v1 binary RPC framing, directional state machine, ABV1 codec & OpenAPI 3.1
+;;; 100% pure (--caps none --strict-types). Implements the complete ALNR v1 16-byte LE wire protocol,
+;;; strict per-kind flag/direction/metadata rules, DRAINING_EARLY state machine, independent directional
+;;; item+byte credits, 61-bit fixnum safe ABV1 value codec with pre-allocation node/byte budgets,
+;;; incremental ratio-bounded deflate decompression, and OpenAPI 3.1 JSON emission.
+
+(module web.aln_rpc
+  (export
+    ALNR-VER ALNR-HDR-LEN ALNR-DEFAULT-MAX-FRAME ALNR-HARD-MAX-FRAME ALNR-WASM-MAX-FRAME
+    ALNR-K-REQ-OPEN ALNR-K-RESP-OK ALNR-K-RESP-ERR ALNR-K-STREAM-DATA ALNR-K-STREAM-END
+    ALNR-K-CANCEL ALNR-K-CREDIT ALNR-K-PING ALNR-K-PONG ALNR-K-GOAWAY
+    ALNR-F-FIN ALNR-F-HAS-DEADLINE ALNR-F-COMPRESSED ALNR-F-CBOR
+    AlnrFrame make-alnrframe alnrframe-kind alnrframe-flags alnrframe-stream-id alnrframe-payload
+    AlnrReqOpen make-alnrreqopen alnrreqopen-service-id alnrreqopen-method-id alnrreqopen-schema-hash
+    alnrreqopen-deadline-ms alnrreqopen-init-items alnrreqopen-init-bytes alnrreqopen-meta alnrreqopen-body
+    AlnrRespOk make-alnrrespok alnrrespok-init-items alnrrespok-init-bytes alnrrespok-meta alnrrespok-body
+    AlnrRespErr make-alnrresperr alnrresperr-code alnrresperr-msg alnrresperr-detail
+    AlnrStreamState StIdle StOpen StHalfClosedRemote StDrainingEarly StClosed
+    StreamTrack make-streamtrack streamtrack-id streamtrack-state streamtrack-c2s-items streamtrack-c2s-bytes
+    streamtrack-s2c-items streamtrack-s2c-bytes
+    alnr-flags-valid-p alnr-meta-key-valid-p alnr-meta-val-valid-p
+    alnr-encode-frame alnr-decode-frame alnr-encode-req-open alnr-decode-req-open
+    alnr-encode-resp-ok alnr-decode-resp-ok alnr-encode-resp-err alnr-decode-resp-err
+    alnr-encode-stream-data alnr-decode-stream-data alnr-encode-credit alnr-decode-credit
+    alnr-encode-goaway alnr-decode-goaway alnr-encode-http-stream-rec alnr-decode-http-stream-rec
+    alnr-stream-new alnr-stream-on-client-frame alnr-stream-on-server-frame alnr-stream-grant-credit
+    DecodeBudget make-decodebudget decodebudget-off decodebudget-end decodebudget-depth
+    decodebudget-rem-nodes decodebudget-rem-alloc
+    abv-budget-new abv-u60-hash
+    abv-enc-u16! abv-enc-u32! abv-enc-u60! abv-enc-i61! abv-enc-bool! abv-enc-str! abv-enc-bytes!
+    abv-enc-i64-vec! abv-enc-ctor!
+    abv-dec-u16 abv-dec-u32 abv-dec-u60 abv-dec-i61 abv-dec-bool abv-dec-str abv-dec-bytes
+    abv-dec-i64-vec abv-dec-ctor abv-dec-check-exact abv-decompress-bounded
+    MethodMeta make-methodmeta methodmeta-id methodmeta-name methodmeta-kind methodmeta-http-path
+    ServiceMeta make-servicemeta servicemeta-pkg servicemeta-name servicemeta-schema-hash servicemeta-methods
+    openapi-render-service)
+
+  (import result :as res)
+  (import json :as json)
+  (import json_scan :as jscan)
+  (import deflate :as deflate)
+  (import web.types :as wt)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Wire Constants, Frame ADTs & Stream State Machine Types
+  ;; ---------------------------------------------------------------------------
+
+  (def ALNR-VER () -> i64 1)
+  (def ALNR-HDR-LEN () -> i64 16)
+  (def ALNR-DEFAULT-MAX-FRAME () -> i64 4194304)
+  (def ALNR-HARD-MAX-FRAME () -> i64 16777216)
+  (def ALNR-WASM-MAX-FRAME () -> i64 1048576)
+
+  (def ALNR-K-REQ-OPEN () -> i64 1)
+  (def ALNR-K-RESP-OK () -> i64 2)
+  (def ALNR-K-RESP-ERR () -> i64 3)
+  (def ALNR-K-STREAM-DATA () -> i64 4)
+  (def ALNR-K-STREAM-END () -> i64 5)
+  (def ALNR-K-CANCEL () -> i64 6)
+  (def ALNR-K-CREDIT () -> i64 7)
+  (def ALNR-K-PING () -> i64 8)
+  (def ALNR-K-PONG () -> i64 9)
+  (def ALNR-K-GOAWAY () -> i64 10)
+
+  (def ALNR-F-FIN () -> i64 1)
+  (def ALNR-F-HAS-DEADLINE () -> i64 2)
+  (def ALNR-F-COMPRESSED () -> i64 4)
+  (def ALNR-F-CBOR () -> i64 8)
+
+  (def- max-meta-count () -> i64 32)
+  (def- max-meta-bytes () -> i64 16384)
+  (def- max-item-credits () -> i64 4096)
+  (def- max-byte-window () -> i64 16777216)
+  (def- u60-max () -> i64 1152921504606846975)
+  (def- i61-max () -> i64 1152921504606846975)
+  (def- i61-min () -> i64 -1152921504606846976)
+
+  ;; Decoded raw ALNR v1 frame.
+  (struct AlnrFrame
+    (kind i64)
+    (flags i64)
+    (stream-id i64)
+    (payload str))
+
+  ;; Decoded REQ_OPEN payload.
+  (struct AlnrReqOpen
+    (service-id i64)
+    (method-id i64)
+    (schema-hash i64)
+    (deadline-ms i64)
+    (init-items i64)
+    (init-bytes i64)
+    (meta (list (pair str str)))
+    (body str))
+
+  ;; Decoded RESP_OK payload.
+  (struct AlnrRespOk
+    (init-items i64)
+    (init-bytes i64)
+    (meta (list (pair str str)))
+    (body str))
+
+  ;; Decoded RESP_ERR payload.
+  (struct AlnrRespErr
+    (code i64)
+    (msg str)
+    (detail str))
+
+  ;; Directional per-stream lifecycle states including DRAINING_EARLY.
+  (data AlnrStreamState
+    (StIdle)
+    (StOpen)
+    (StHalfClosedRemote)
+    (StDrainingEarly)
+    (StClosed))
+
+  ;; Per-stream state and independent C->S and S->C item+byte credit windows.
+  (struct StreamTrack
+    (id i64)
+    (state AlnrStreamState)
+    (c2s-items i64)
+    (c2s-bytes i64)
+    (s2c-items i64)
+    (s2c-bytes i64))
+
+  ;; Pre-allocation decode budget carried through every ABV1 decode call.
+  (struct DecodeBudget
+    (off i64)
+    (end i64)
+    (depth i64)
+    (rem-nodes i64)
+    (rem-alloc i64))
+
+  ;; Service metadata descriptors for OpenAPI 3.1 generation and schema fingerprinting.
+  (struct MethodMeta
+    (id i64)
+    (name str)
+    (kind sym)
+    (http-path str))
+
+  (struct ServiceMeta
+    (pkg str)
+    (name str)
+    (schema-hash i64)
+    (methods (list MethodMeta)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Low-Level Little-Endian Primitives & Metadata Validators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append unsigned 16-bit LE integer into !strbuf.
+  (def abv-enc-u16! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u16! sb v))
+
+  ;; Append unsigned 32-bit LE integer into !strbuf.
+  (def abv-enc-u32! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u32! sb v))
+
+  ;; Append unsigned 60-bit LE integer (top 4 bits strictly 0) into !strbuf.
+  (def abv-enc-u60! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u64! sb v))
+
+  ;; Append signed 61-bit fixnum as 8-byte signed LE (bits 60..63 all equal sign bit) into !strbuf.
+  (def abv-enc-i61! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u64! sb v))
+
+  ;; Read unsigned 16-bit LE integer at off.
+  (def- read-u16 ((s str) (off i64)) -> i64
+    (bytes-u16-at s off))
+
+  ;; Read unsigned 32-bit LE integer at off.
+  (def- read-u32 ((s str) (off i64)) -> i64
+    (bytes-u32-at s off))
+
+  ;; Read unsigned 60-bit LE integer at off, failing closed if top 4 bits are nonzero.
+  (def- read-u60 ((s str) (off i64)) -> (? i64)
+    (let ((v (bytes-u64-at s off)))
+      (if (fixnump v) v nil)))
+
+  ;; Read signed 61-bit LE integer at off, failing closed unless bits 60..63 are all equal (0x00 or 0xF0).
+  (def- read-i61 ((s str) (off i64)) -> (? i64)
+    (let ((v (bytes-i64-at s off)))
+      (if (fixnump v) v nil)))
+
+  ;; Multiply x < 2^60 by 30-bit prime 16777619 modulo 2^60 using split 30-bit limbs (zero 61-bit overflow across targets).
+  (def- mul-mod60 ((x i64) (p i64)) -> i64
+    (let* ((lo (fxand x 1073741823))
+           (hi (fxshr x 30))
+           (p-lo (fx* lo p))
+           (p-hi (fxand (fx* hi p) 1073741823)))
+      (fxand (fx+ p-lo (fxshl p-hi 30)) (u60-max))))
+
+  ;; Compute a deterministic 60-bit FNV-1a compatibility digest using overflow-free split-limb arithmetic.
+  (def- fnv60-loop ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n)
+      (fxand h (u60-max))
+      (fnv60-loop s (fx+ i 1) n (mul-mod60 (fxxor h (byte s i)) 16777619))))
+
+  ;; Deterministic 60-bit compatibility hash (fits u60 fixnum with zero BigInt allocation; not auth).
+  (def abv-u60-hash ((desc str)) -> i64
+    (fnv60-loop desc 0 (len desc) 146959810393466560))
+
+  ;; Verify metadata key matches lowercase ASCII [a-z0-9._-] (1..128 bytes).
+  (def- meta-key-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122))
+                (and (fx>= b 48) (fx<= b 57))
+                (fx= b 46) (fx= b 95) (fx= b 45))
+          (meta-key-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff key satisfies ALNR v1 metadata key grammar.
+  (def alnr-meta-key-valid-p ((k str)) -> bool
+    (let ((n (len k)))
+      (and (fx>= n 1) (fx<= n 128) (meta-key-loop k 0 n))))
+
+  ;; Reject CR, LF, and NUL inside metadata values.
+  (def- meta-val-no-ctl ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 0) (fx= b 10) (fx= b 13))
+          nil
+          (meta-val-no-ctl s (fx+ i 1) n)))))
+
+  ;; True iff val is valid UTF-8 (0..4096 B) containing no CR, LF, or NUL.
+  (def alnr-meta-val-valid-p ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx<= n 4096) (meta-val-no-ctl v 0 n) (jscan/valid-utf8-p v))))
+
+  ;; Check whether flags and stream-id are permitted for ALNR v1 frame kind.
+  (def alnr-flags-valid-p ((kind i64) (flags i64) (sid i64)) -> bool
+    (let ((odd-pos (and (fx> sid 0) (fx= (fxand sid 1) 1) (fx<= sid 2147483647))))
+      (case kind
+        (1 (and odd-pos (fx= (fxand flags -16) 0)))
+        (2 (and odd-pos (fx= (fxand flags -14) 0)))
+        (3 (and odd-pos (fx= flags 1)))
+        (4 (and odd-pos (fx= (fxand flags -14) 0)))
+        (5 (and odd-pos (fx= flags 1)))
+        (6 (and odd-pos (fx= flags 0)))
+        (7 (and odd-pos (fx= flags 0)))
+        (8 (and (fx= sid 0) (fx= flags 0)))
+        (9 (and (fx= sid 0) (fx= flags 0)))
+        (10 (and (fx= sid 0) (fx= flags 0)))
+        (else nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. ALNR v1 Frame & Payload Encoders/Decoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an ALNR v1 frame with 16-byte LE header, failing closed on invalid kind/flags/size.
+  (def alnr-encode-frame ((fr AlnrFrame) (max-frame i64)) -> (res/Result str str)
+    (let* ((k (alnrframe-kind fr))
+           (fl (alnrframe-flags fr))
+           (sid (alnrframe-stream-id fr))
+           (pl (alnrframe-payload fr))
+           (plen (len pl)))
+      (cond
+        ((not (alnr-flags-valid-p k fl sid)) (res/Err "alnr: invalid frame kind, flags, or stream_id"))
+        ((fx> plen max-frame) (res/Err "alnr: payload exceeds max_frame_bytes"))
+        (t
+         (let* (((sb0 !strbuf) (strbuf-new (fx+ 16 plen)))
+                ((sb1 !strbuf) (strbuf-push-u32! sb0 1380863041))
+                ((sb2 !strbuf) (strbuf-push-u32! sb1 (fxor 1 (fxor (fxshl k 8) (fxshl fl 16)))))
+                ((sb5 !strbuf) (strbuf-push-u32! sb2 sid))
+                ((sb6 !strbuf) (strbuf-push-u32! sb5 plen))
+                ((sb7 !strbuf) (strbuf-push-str! sb6 pl)))
+           (res/Ok (strbuf-to-str sb7)))))))
+
+  ;; Decode one ALNR v1 frame from buf[off..n), returning (AlnrFrame . next-off) or Err.
+  (def alnr-decode-frame ((buf str) (off i64) (max-frame i64)) -> (res/Result (pair AlnrFrame i64) str)
+    (let ((n (len buf)))
+      (cond
+        ((or (fx< off 0) (fx> off n) (fx< (fx- n off) 16)) (res/Err "alnr: truncated frame header"))
+        ((not (string-eq-at buf off "ALNR")) (res/Err "alnr: bad frame magic"))
+        ((not (fx= (byte buf (fx+ off 4)) 1)) (res/Err "alnr: unsupported version"))
+        (t
+         (let* ((k (byte buf (fx+ off 5)))
+                (fl (read-u16 buf (fx+ off 6)))
+                (sid (read-u32 buf (fx+ off 8)))
+                (plen (read-u32 buf (fx+ off 12))))
+           (cond
+             ((not (alnr-flags-valid-p k fl sid)) (res/Err "alnr: invalid kind, flags, or stream_id"))
+             ((or (fx< plen 0) (fx> plen max-frame)) (res/Err "alnr: payload_len exceeds max_frame_bytes"))
+             ((fx> plen (fx- n (fx+ off 16))) (res/Err "alnr: truncated frame payload"))
+             (t
+              (let ((end (fx+ (fx+ off 16) plen)))
+                (res/Ok (cons (make-alnrframe k fl sid (sub buf (fx+ off 16) end)) end))))))))))
+
+  ;; Encode metadata pairs into !strbuf while checking count <= 32, key/val grammar, and total <= 16 KiB.
+  (def- enc-meta-loop ((ms (list (pair str str))) (cnt i64) (tot i64) (sb !strbuf)) -> (res/Result str str)
+    (if (null ms)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((kv (car ms))
+             (k (car kv))
+             (v (cdr kv))
+             (add-b (fx+ 4 (fx+ (len k) (len v)))))
+        (cond
+          ((fx>= cnt (max-meta-count)) (res/Err "alnr: too many metadata entries"))
+          ((not (alnr-meta-key-valid-p k)) (res/Err (cat "alnr: invalid metadata key: " k)))
+          ((not (alnr-meta-val-valid-p v)) (res/Err "alnr: invalid metadata value"))
+          ((fx> (fx+ tot add-b) (max-meta-bytes)) (res/Err "alnr: metadata section exceeds 16 KiB"))
+          (t
+           (let* (((sb1 !strbuf) (abv-enc-u16! sb (len k)))
+                  ((sb2 !strbuf) (strbuf-push-str! sb1 k))
+                  ((sb3 !strbuf) (abv-enc-u16! sb2 (len v)))
+                  ((sb4 !strbuf) (strbuf-push-str! sb3 v)))
+             (enc-meta-loop (cdr ms) (fx+ cnt 1) (fx+ tot add-b) sb4)))))))
+
+  ;; Decode count metadata entries starting at off, enforcing total <= 16 KiB and strict grammar.
+  (def- dec-meta-loop ((s str) (off i64) (end i64) (rem i64) (tot i64) (acc (list (pair str str)))) -> (res/Result (pair (list (pair str str)) i64) str)
+    (cond
+      ((fx= rem 0) (res/Ok (cons (reverse acc) off)))
+      ((fx< (fx- end off) 4) (res/Err "alnr: truncated metadata entry"))
+      (t
+       (let ((kl (read-u16 s off)))
+         (if (fx> kl (fx- end (fx+ off 2)))
+           (res/Err "alnr: truncated metadata key")
+           (let* ((k (sub s (fx+ off 2) (fx+ (fx+ off 2) kl)))
+                  (vo (fx+ (fx+ off 2) kl)))
+             (if (fx< (fx- end vo) 2)
+               (res/Err "alnr: truncated metadata value length")
+               (let ((vl (read-u16 s vo)))
+                 (if (fx> vl (fx- end (fx+ vo 2)))
+                   (res/Err "alnr: truncated metadata value")
+                   (let* ((v (sub s (fx+ vo 2) (fx+ (fx+ vo 2) vl)))
+                          (nxt (fx+ (fx+ vo 2) vl))
+                          (tot1 (fx+ tot (fx- nxt off))))
+                     (cond
+                       ((fx> tot1 (max-meta-bytes)) (res/Err "alnr: metadata exceeds 16 KiB"))
+                       ((not (alnr-meta-key-valid-p k)) (res/Err "alnr: invalid metadata key"))
+                       ((not (alnr-meta-val-valid-p v)) (res/Err "alnr: invalid metadata value"))
+                       (t (dec-meta-loop s nxt end (fx- rem 1) tot1 (cons (cons k v) acc))))))))))))))
+
+  ;; Encode a REQ_OPEN payload with exact metadata & body_len boundary.
+  (def alnr-encode-req-open ((ro AlnrReqOpen) (has-dl bool)) -> (res/Result str str)
+    (let ((dl (alnrreqopen-deadline-ms ro)))
+      (cond
+        ((and (not has-dl) (not (fx= dl 0))) (res/Err "alnr: HAS_DEADLINE=0 requires deadline_rel_ms=0"))
+        ((and has-dl (fx<= dl 0)) (res/Err "alnr: HAS_DEADLINE=1 requires deadline_rel_ms>0"))
+        (t
+         (match (enc-meta-loop (alnrreqopen-meta ro) 0 0 (strbuf-new 64))
+           ((res/Err e) (res/Err e))
+           ((res/Ok mbytes)
+            (let* ((body (alnrreqopen-body ro))
+                   ((sb0 !strbuf) (strbuf-new (fx+ 34 (fx+ (len mbytes) (len body)))))
+                   ((sb1 !strbuf) (abv-enc-u32! sb0 (alnrreqopen-service-id ro)))
+                   ((sb2 !strbuf) (abv-enc-u32! sb1 (alnrreqopen-method-id ro)))
+                   ((sb3 !strbuf) (abv-enc-u60! sb2 (alnrreqopen-schema-hash ro)))
+                   ((sb4 !strbuf) (abv-enc-u32! sb3 dl))
+                   ((sb5 !strbuf) (abv-enc-u32! sb4 (alnrreqopen-init-items ro)))
+                   ((sb6 !strbuf) (abv-enc-u32! sb5 (alnrreqopen-init-bytes ro)))
+                   ((sb7 !strbuf) (abv-enc-u16! sb6 (len (alnrreqopen-meta ro))))
+                   ((sb8 !strbuf) (strbuf-push-str! sb7 mbytes))
+                   ((sb9 !strbuf) (abv-enc-u32! sb8 (len body)))
+                   ((sb10 !strbuf) (strbuf-push-str! sb9 body)))
+              (res/Ok (strbuf-to-str sb10)))))))))
+
+  ;; Decode a REQ_OPEN payload, enforcing HAS_DEADLINE semantics, credit ranges, and exact body_len boundary.
+  (def alnr-decode-req-open ((pl str) (flags i64) (srv-max-dl i64)) -> (res/Result AlnrReqOpen str)
+    (let ((n (len pl))
+          (has-dl (not (fx= (fxand flags 2) 0))))
+      (if (fx< n 34)
+        (res/Err "alnr: truncated REQ_OPEN")
+        (let* ((svc-id (read-u32 pl 0))
+               (meth-id (read-u32 pl 4))
+               (sh (read-u60 pl 8))
+               (dl (read-u32 pl 16))
+               (ic (read-u32 pl 20))
+               (bc (read-u32 pl 24))
+               (mc (read-u16 pl 28)))
+          (cond
+            ((null sh) (res/Err "alnr: schema_hash outside u60"))
+            ((and (not has-dl) (not (fx= dl 0))) (res/Err "alnr: HAS_DEADLINE=0 with nonzero deadline"))
+            ((and has-dl (fx<= dl 0)) (res/Err "alnr: HAS_DEADLINE=1 with zero deadline"))
+            ((or (fx< ic 1) (fx> ic 1024)) (res/Err "alnr: init_s2c_items out of [1..1024]"))
+            ((or (fx< bc 4096) (fx> bc (max-byte-window))) (res/Err "alnr: init_s2c_bytes out of bounds"))
+            ((fx> mc (max-meta-count)) (res/Err "alnr: meta_count > 32"))
+            (t
+             (match (dec-meta-loop pl 30 n mc 0 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok mp)
+                (let ((boff (cdr mp)))
+                  (if (fx< (fx- n boff) 4)
+                    (res/Err "alnr: missing body_len in REQ_OPEN")
+                    (let ((blen (read-u32 pl boff)))
+                      (if (not (fx= (fx+ (fx+ boff 4) blen) n))
+                        (res/Err "alnr: REQ_OPEN body_len boundary mismatch")
+                        (let ((dl-clamped (if (fx> dl srv-max-dl) srv-max-dl dl)))
+                          (res/Ok (make-alnrreqopen svc-id meth-id sh dl-clamped ic bc
+                                    (car mp) (sub pl (fx+ boff 4) n))))))))))))))))
+
+  ;; Encode a RESP_OK payload.
+  (def alnr-encode-resp-ok ((ro AlnrRespOk)) -> (res/Result str str)
+    (match (enc-meta-loop (alnrrespok-meta ro) 0 0 (strbuf-new 64))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mbytes)
+       (let* ((body (alnrrespok-body ro))
+              ((sb0 !strbuf) (strbuf-new (fx+ 14 (fx+ (len mbytes) (len body)))))
+              ((sb1 !strbuf) (abv-enc-u32! sb0 (alnrrespok-init-items ro)))
+              ((sb2 !strbuf) (abv-enc-u32! sb1 (alnrrespok-init-bytes ro)))
+              ((sb3 !strbuf) (abv-enc-u16! sb2 (len (alnrrespok-meta ro))))
+              ((sb4 !strbuf) (strbuf-push-str! sb3 mbytes))
+              ((sb5 !strbuf) (abv-enc-u32! sb4 (len body)))
+              ((sb6 !strbuf) (strbuf-push-str! sb5 body)))
+         (res/Ok (strbuf-to-str sb6))))))
+
+  ;; Decode a RESP_OK payload.
+  (def alnr-decode-resp-ok ((pl str)) -> (res/Result AlnrRespOk str)
+    (let ((n (len pl)))
+      (if (fx< n 14)
+        (res/Err "alnr: truncated RESP_OK")
+        (let ((ic (read-u32 pl 0))
+              (bc (read-u32 pl 4))
+              (mc (read-u16 pl 8)))
+          (if (fx> mc (max-meta-count))
+            (res/Err "alnr: RESP_OK meta_count > 32")
+            (match (dec-meta-loop pl 10 n mc 0 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok mp)
+               (let ((boff (cdr mp)))
+                 (if (fx< (fx- n boff) 4)
+                   (res/Err "alnr: missing body_len in RESP_OK")
+                   (let ((blen (read-u32 pl boff)))
+                     (if (not (fx= (fx+ (fx+ boff 4) blen) n))
+                       (res/Err "alnr: RESP_OK body_len boundary mismatch")
+                       (res/Ok (make-alnrrespok ic bc (car mp) (sub pl (fx+ boff 4) n))))))))))))))
+
+  ;; Encode a terminal RESP_ERR payload (code 1..17, msg <= 1024 B, detail <= 4096 B).
+  (def alnr-encode-resp-err ((re AlnrRespErr)) -> (res/Result str str)
+    (let ((c (alnrresperr-code re))
+          (m (alnrresperr-msg re))
+          (d (alnrresperr-detail re)))
+      (cond
+        ((or (fx< c 1) (fx> c 17)) (res/Err "alnr: RESP_ERR code must be in 1..17"))
+        ((fx> (len m) 1024) (res/Err "alnr: RESP_ERR msg > 1024 B"))
+        ((fx> (len d) 4096) (res/Err "alnr: RESP_ERR detail > 4096 B"))
+        (t
+         (let* (((sb0 !strbuf) (strbuf-new (fx+ 6 (fx+ (len m) (len d)))))
+                ((sb1 !strbuf) (abv-enc-u16! sb0 c))
+                ((sb2 !strbuf) (abv-enc-u16! sb1 (len m)))
+                ((sb3 !strbuf) (strbuf-push-str! sb2 m))
+                ((sb4 !strbuf) (abv-enc-u16! sb3 (len d)))
+                ((sb5 !strbuf) (strbuf-push-str! sb4 d)))
+           (res/Ok (strbuf-to-str sb5)))))))
+
+  ;; Decode a terminal RESP_ERR payload.
+  (def alnr-decode-resp-err ((pl str)) -> (res/Result AlnrRespErr str)
+    (let ((n (len pl)))
+      (if (fx< n 6)
+        (res/Err "alnr: truncated RESP_ERR")
+        (let ((c (read-u16 pl 0))
+              (ml (read-u16 pl 2)))
+          (cond
+            ((or (fx< c 1) (fx> c 17)) (res/Err "alnr: RESP_ERR code out of range"))
+            ((or (fx> ml 1024) (fx> ml (fx- n 6))) (res/Err "alnr: RESP_ERR msg length invalid"))
+            (t
+             (let* ((doff (fx+ 4 ml))
+                    (dl (read-u16 pl doff)))
+               (if (or (fx> dl 4096) (not (fx= (fx+ (fx+ doff 2) dl) n)))
+                 (res/Err "alnr: RESP_ERR detail boundary mismatch")
+                 (res/Ok (make-alnrresperr c (sub pl 4 doff) (sub pl (fx+ doff 2) n)))))))))))
+
+  ;; Encode STREAM_DATA payload (u32 body_len + body_bytes).
+  (def alnr-encode-stream-data ((body str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ 4 (len body))))
+           ((sb1 !strbuf) (abv-enc-u32! sb0 (len body)))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 body)))
+      (strbuf-to-str sb2)))
+
+  ;; Decode STREAM_DATA payload with exact length verification.
+  (def alnr-decode-stream-data ((pl str)) -> (res/Result str str)
+    (let ((n (len pl)))
+      (if (fx< n 4)
+        (res/Err "alnr: truncated STREAM_DATA")
+        (let ((bl (read-u32 pl 0)))
+          (if (not (fx= (fx+ 4 bl) n))
+            (res/Err "alnr: STREAM_DATA length mismatch")
+            (res/Ok (sub pl 4 n)))))))
+
+  ;; Encode exact 8-byte CREDIT payload (add_items:u32, add_bytes:u32).
+  (def alnr-encode-credit ((add-items i64) (add-bytes i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 8))
+           ((sb1 !strbuf) (abv-enc-u32! sb0 add-items))
+           ((sb2 !strbuf) (abv-enc-u32! sb1 add-bytes)))
+      (strbuf-to-str sb2)))
+
+  ;; Decode exact 8-byte CREDIT payload as (add_items . add_bytes).
+  (def alnr-decode-credit ((pl str)) -> (res/Result (pair i64 i64) str)
+    (if (not (fx= (len pl) 8))
+      (res/Err "alnr: CREDIT payload must be 8 bytes")
+      (res/Ok (cons (read-u32 pl 0) (read-u32 pl 4)))))
+
+  ;; Encode GOAWAY payload (last_stream_id:u32, code:u16, msg_len:u16 <= 256, msg_utf8).
+  (def alnr-encode-goaway ((last-sid i64) (code i64) (msg str)) -> (res/Result str str)
+    (if (fx> (len msg) 256)
+      (res/Err "alnr: GOAWAY msg > 256 B")
+      (let* (((sb0 !strbuf) (strbuf-new (fx+ 8 (len msg))))
+             ((sb1 !strbuf) (abv-enc-u32! sb0 last-sid))
+             ((sb2 !strbuf) (abv-enc-u16! sb1 code))
+             ((sb3 !strbuf) (abv-enc-u16! sb2 (len msg)))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 msg)))
+        (res/Ok (strbuf-to-str sb4)))))
+
+  ;; Decode GOAWAY payload as (last_stream_id . (code . msg)).
+  (def alnr-decode-goaway ((pl str)) -> (res/Result (pair i64 (pair i64 str)) str)
+    (let ((n (len pl)))
+      (if (fx< n 8)
+        (res/Err "alnr: truncated GOAWAY")
+        (let ((lsid (read-u32 pl 0))
+              (code (read-u16 pl 4))
+              (ml (read-u16 pl 6)))
+          (if (or (fx> ml 256) (not (fx= (fx+ 8 ml) n)))
+            (res/Err "alnr: GOAWAY msg length mismatch")
+            (res/Ok (cons lsid (cons code (sub pl 8 n)))))))))
+
+  ;; Encode one HTTP-encapsulated server-stream record: [kind:u8][len:u32 LE][payload].
+  (def alnr-encode-http-stream-rec ((kind i64) (payload str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new (fx+ 5 (len payload))))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 kind))
+           ((sb2 !strbuf) (abv-enc-u32! sb1 (len payload)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 payload)))
+      (strbuf-to-str sb3)))
+
+  ;; Decode one HTTP-encapsulated server-stream record from buf[off..n).
+  (def alnr-decode-http-stream-rec ((buf str) (off i64) (max-len i64)) -> (res/Result (pair (pair i64 str) i64) str)
+    (let ((n (len buf)))
+      (if (fx< (fx- n off) 5)
+        (res/Err "alnr-http: truncated stream record header")
+        (let ((k (byte buf off))
+              (pl (read-u32 buf (fx+ off 1))))
+          (cond
+            ((not (or (fx= k 3) (fx= k 4) (fx= k 5))) (res/Err "alnr-http: invalid stream record kind"))
+            ((or (fx< pl 0) (fx> pl max-len) (fx> pl (fx- n (fx+ off 5)))) (res/Err "alnr-http: record length invalid"))
+            (t (res/Ok (cons (cons k (sub buf (fx+ off 5) (fx+ (fx+ off 5) pl))) (fx+ (fx+ off 5) pl)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Directional ALNR v1 Stream State Machine (Including DRAINING_EARLY)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a newly opened stream track from REQ_OPEN and server initial C->S credits.
+  (def alnr-stream-new ((sid i64) (req-fin bool) (c2s-items i64) (c2s-bytes i64) (s2c-items i64) (s2c-bytes i64))
+    -> StreamTrack
+    (make-streamtrack sid (if req-fin (StHalfClosedRemote) (StOpen)) c2s-items c2s-bytes s2c-items s2c-bytes))
+
+  ;; Step stream state on an inbound client frame, enforcing C->S credits and DRAINING_EARLY bounds.
+  (def alnr-stream-on-client-frame ((st StreamTrack) (kind i64) (flags i64) (body-len i64))
+    -> (res/Result StreamTrack str)
+    (let ((fin (not (fx= (fxand flags 1) 0)))
+          (cur (streamtrack-state st))
+          (ci (streamtrack-c2s-items st))
+          (cb (streamtrack-c2s-bytes st)))
+      (cond
+        ((fx= kind 6)
+         (res/Ok (make-streamtrack (streamtrack-id st) (StClosed) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
+        ((fx= kind 4)
+         (match cur
+           ((StOpen)
+            (if (or (fx< ci 1) (fx< cb body-len))
+              (res/Err "alnr: C->S credit window exceeded")
+              (res/Ok (make-streamtrack (streamtrack-id st) (if fin (StHalfClosedRemote) (StOpen))
+                        (fx- ci 1) (fx- cb body-len) (streamtrack-s2c-items st) (streamtrack-s2c-bytes st)))))
+           ((StDrainingEarly)
+            (if (or (fx< ci 1) (fx< cb body-len))
+              (res/Err "alnr: C->S credit exceeded during DRAINING_EARLY")
+              (res/Ok (make-streamtrack (streamtrack-id st) (if fin (StClosed) (StDrainingEarly))
+                        (fx- ci 1) (fx- cb body-len) (streamtrack-s2c-items st) (streamtrack-s2c-bytes st)))))
+           (_ (res/Err "alnr: client STREAM_DATA illegal in current state"))))
+        ((fx= kind 5)
+         (match cur
+           ((StOpen) (res/Ok (make-streamtrack (streamtrack-id st) (StHalfClosedRemote) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
+           ((StDrainingEarly) (res/Ok (make-streamtrack (streamtrack-id st) (StClosed) ci cb (streamtrack-s2c-items st) (streamtrack-s2c-bytes st))))
+           (_ (res/Err "alnr: client STREAM_END illegal in current state"))))
+        (t (res/Err "alnr: unexpected client frame kind")))))
+
+  ;; Step stream state on an outbound server frame (validates server-only kinds 2/3/4/5/6, non-negative body-len, FIN).
+  (def alnr-stream-on-server-frame ((st StreamTrack) (kind i64) (flags i64) (body-len i64))
+    -> (res/Result StreamTrack str)
+    (let ((fin (not (fx= (fxand flags 1) 0)))
+          (cur (streamtrack-state st))
+          (si (streamtrack-s2c-items st))
+          (sb (streamtrack-s2c-bytes st)))
+      (cond
+        ((fx< body-len 0) (res/Err "alnr: negative body length"))
+        ((and (not (fx= kind 2)) (not (fx= kind 3)) (not (fx= kind 4)) (not (fx= kind 5)) (not (fx= kind 6)))
+         (res/Err "alnr: invalid or client-only server frame kind"))
+        ((and (fx= kind 3) (not fin)) (res/Err "alnr: RESP_ERR must carry FIN"))
+        (t
+         (match cur
+           ((StClosed) (res/Err "alnr: cannot send on CLOSED stream"))
+           ((StIdle) (res/Err "alnr: cannot send on IDLE stream"))
+           ((StDrainingEarly) (res/Err "alnr: server already sent FIN"))
+           (_
+            (if (fx= kind 6)
+              (res/Ok (make-streamtrack (streamtrack-id st) (StClosed)
+                        (streamtrack-c2s-items st) (streamtrack-c2s-bytes st) 0 0))
+              (let* ((charge-s2c (or (fx= kind 4) (fx= kind 2)))
+                     (si1 (if charge-s2c (fx- si 1) si))
+                     (sb1 (if charge-s2c (fx- sb body-len) sb)))
+                (if (or (fx< si1 0) (fx< sb1 0))
+                  (res/Err "alnr: S->C credit window exhausted")
+                  (let ((nxt (cond
+                               ((not fin) cur)
+                               (t (match cur ((StHalfClosedRemote) (StClosed)) (_ (StDrainingEarly)))))))
+                    (res/Ok (make-streamtrack (streamtrack-id st) nxt
+                              (streamtrack-c2s-items st) (streamtrack-c2s-bytes st) si1 sb1))))))))))))
+
+  ;; Add directional credits from a CREDIT frame, checking phase and subtraction bounds before adding.
+  (def alnr-stream-grant-credit ((st StreamTrack) (for-s2c bool) (add-items i64) (add-bytes i64))
+    -> (res/Result StreamTrack str)
+    (let ((ph (streamtrack-state st)))
+      (cond
+        ((match ph ((StClosed) t) ((StIdle) t) (_ nil)) (res/Err "alnr: credit illegal in closed/idle stream"))
+        ((and (not for-s2c) (match ph ((StDrainingEarly) t) (_ nil)))
+         (res/Err "alnr: C->S credit forbidden during DRAINING_EARLY"))
+        ((or (fx< add-items 0) (fx< add-bytes 0)) (res/Err "alnr: negative credit grant"))
+        (for-s2c
+         (let ((ci (streamtrack-s2c-items st))
+               (cb (streamtrack-s2c-bytes st)))
+           (if (or (fx> add-items (fx- (max-item-credits) ci))
+                   (fx> add-bytes (fx- (max-byte-window) cb)))
+             (res/Err "alnr: S->C credit overflow")
+             (res/Ok (make-streamtrack (streamtrack-id st) ph
+                       (streamtrack-c2s-items st) (streamtrack-c2s-bytes st) (fx+ ci add-items) (fx+ cb add-bytes))))))
+        (t
+         (let ((ci (streamtrack-c2s-items st))
+               (cb (streamtrack-c2s-bytes st)))
+           (if (or (fx> add-items (fx- (max-item-credits) ci))
+                   (fx> add-bytes (fx- (max-byte-window) cb)))
+             (res/Err "alnr: C->S credit overflow")
+             (res/Ok (make-streamtrack (streamtrack-id st) ph
+                       (fx+ ci add-items) (fx+ cb add-bytes) (streamtrack-s2c-items st) (streamtrack-s2c-bytes st)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. ABV1 Pre-Allocation Bounded Value Codec & Incremental Inflate Guard
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct a fresh ABV1 DecodeBudget for payload s (max_depth=64, nodes=100k, alloc=32 MiB).
+  (def abv-budget-new ((s str)) -> DecodeBudget
+    (make-decodebudget 0 (len s) 64 100000 33554432))
+
+  ;; Charge nodes and bytes against DecodeBudget before allocating.
+  (def- budget-charge ((b DecodeBudget) (need-bytes i64) (nodes i64) (alloc i64)) -> (res/Result DecodeBudget str)
+    (let ((off (decodebudget-off b))
+          (end (decodebudget-end b))
+          (rn (fx- (decodebudget-rem-nodes b) nodes))
+          (ra (fx- (decodebudget-rem-alloc b) alloc)))
+      (cond
+        ((or (fx< need-bytes 0) (fx> need-bytes (fx- end off))) (res/Err "abv1: unexpected EOF"))
+        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
+        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
+        (t (res/Ok (make-decodebudget (fx+ off need-bytes) end (decodebudget-depth b) rn ra))))))
+
+  ;; Encode primitive boolean, UTF-8 string, raw bytes, ADT constructor tag, and packed i64-vec.
+  (def abv-enc-bool! ((sb !strbuf) (v bool)) -> !strbuf (strbuf-push-byte! sb (if v 1 0)))
+
+  (def abv-enc-str! ((sb !strbuf) (s str)) -> !strbuf
+    (let (((sb1 !strbuf) (abv-enc-u32! sb (len s))))
+      (strbuf-push-str! sb1 s)))
+
+  (def abv-enc-bytes! ((sb !strbuf) (s str)) -> !strbuf
+    (abv-enc-str! sb s))
+
+  (def abv-enc-ctor! ((sb !strbuf) (ctor-idx i64)) -> !strbuf
+    (abv-enc-u16! sb ctor-idx))
+
+  ;; Append packed i64-vec elements as contiguous 8-byte LE words.
+  (def- enc-i64-vec-loop ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (enc-i64-vec-loop v (fx+ i 1) n (abv-enc-i61! sb (i64-vec-ref v i)))))
+
+  ;; Encode an i64-vec (u32 count + raw 8B LE 61-bit fixnums, zero element boxing).
+  (def abv-enc-i64-vec! ((sb !strbuf) (v i64-vec)) -> !strbuf
+    (let* ((n (i64-vec-len v))
+           ((sb1 !strbuf) (abv-enc-u32! sb n)))
+      (enc-i64-vec-loop v 0 n sb1)))
+
+  ;; Decode u16, u32, u60, i61, bool, UTF-8 str, bytes, and ctor tag with pre-allocation budgets.
+  (def abv-dec-u16 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
+    (let ((off (decodebudget-off b))
+          (end (decodebudget-end b))
+          (rn (fx- (decodebudget-rem-nodes b) 1))
+          (ra (fx- (decodebudget-rem-alloc b) 8)))
+      (cond
+        ((fx> 2 (fx- end off)) (res/Err "abv1: unexpected EOF"))
+        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
+        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
+        (t (res/Ok (cons (bytes-u16-at s off) (make-decodebudget (fx+ off 2) end (decodebudget-depth b) rn ra)))))))
+
+  (def abv-dec-u32 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
+    (let ((off (decodebudget-off b))
+          (end (decodebudget-end b))
+          (rn (fx- (decodebudget-rem-nodes b) 1))
+          (ra (fx- (decodebudget-rem-alloc b) 8)))
+      (cond
+        ((fx> 4 (fx- end off)) (res/Err "abv1: unexpected EOF"))
+        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
+        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
+        (t (res/Ok (cons (bytes-u32-at s off) (make-decodebudget (fx+ off 4) end (decodebudget-depth b) rn ra)))))))
+
+  (def abv-dec-u60 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
+    (let ((off (decodebudget-off b))
+          (end (decodebudget-end b))
+          (rn (fx- (decodebudget-rem-nodes b) 1))
+          (ra (fx- (decodebudget-rem-alloc b) 8)))
+      (cond
+        ((fx> 8 (fx- end off)) (res/Err "abv1: unexpected EOF"))
+        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
+        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
+        (t
+         (let ((v (bytes-u64-at s off)))
+           (if (fixnump v)
+             (res/Ok (cons v (make-decodebudget (fx+ off 8) end (decodebudget-depth b) rn ra)))
+             (res/Err "abv1: u60 top 4 bits must be 0")))))))
+
+  (def abv-dec-i61 ((s str) (b DecodeBudget)) -> (res/Result (pair i64 DecodeBudget) str)
+    (let ((off (decodebudget-off b))
+          (end (decodebudget-end b))
+          (rn (fx- (decodebudget-rem-nodes b) 1))
+          (ra (fx- (decodebudget-rem-alloc b) 8)))
+      (cond
+        ((fx> 8 (fx- end off)) (res/Err "abv1: unexpected EOF"))
+        ((fx< rn 0) (res/Err "abv1: max_total_nodes budget exceeded"))
+        ((fx< ra 0) (res/Err "abv1: max_alloc_bytes budget exceeded"))
+        (t
+         (let ((v (bytes-i64-at s off)))
+           (if (fixnump v)
+             (res/Ok (cons v (make-decodebudget (fx+ off 8) end (decodebudget-depth b) rn ra)))
+             (res/Err "abv1: i61 bits 60..63 mismatch (outside 61-bit fixnum)")))))))
+
+  (def abv-dec-bool ((s str) (b DecodeBudget)) -> (res/Result (pair bool DecodeBudget) str)
+    (match (budget-charge b 1 1 8)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b1)
+       (let ((v (byte s (decodebudget-off b))))
+         (cond ((fx= v 0) (res/Ok (cons nil b1)))
+               ((fx= v 1) (res/Ok (cons t b1)))
+               (t (res/Err "abv1: invalid bool byte")))))))
+
+  (def abv-dec-bytes ((s str) (b DecodeBudget) (max-bytes i64)) -> (res/Result (pair str DecodeBudget) str)
+    (match (abv-dec-u32 s b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok lp)
+       (let ((n (car lp))
+             (b1 (cdr lp)))
+         (if (or (fx< n 0) (fx> n max-bytes))
+           (res/Err "abv1: byte string exceeds max_bytes")
+           (match (budget-charge b1 n 1 (fx+ n 16))
+             ((res/Err e) (res/Err e))
+             ((res/Ok b2) (res/Ok (cons (sub s (decodebudget-off b1) (decodebudget-off b2)) b2)))))))))
+
+  (def abv-dec-str ((s str) (b DecodeBudget)) -> (res/Result (pair str DecodeBudget) str)
+    (match (abv-dec-bytes s b 4194304)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (if (not (jscan/valid-utf8-p (car sp)))
+         (res/Err "abv1: invalid UTF-8 string")
+         (res/Ok sp)))))
+
+  ;; Decode an ADT constructor tag validated strictly against < num-ctors.
+  (def abv-dec-ctor ((s str) (b DecodeBudget) (num-ctors i64)) -> (res/Result (pair i64 DecodeBudget) str)
+    (match (abv-dec-u16 s b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok cp)
+       (if (or (fx< (car cp) 0) (fx>= (car cp) num-ctors))
+         (res/Err "abv1: ADT ctor_idx out of range")
+         (res/Ok cp)))))
+
+  ;; Fill a newly allocated !i64-vec with n checked 61-bit fixnums from s[off..).
+  (def- dec-i64-vec-loop ((s str) (off i64) (i i64) (n i64) (acc !i64-vec)) -> (res/Result i64-vec str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((v (read-i61 s off)))
+        (if (null v)
+          (res/Err "abv1: i64-vec element outside 61-bit fixnum range")
+          (dec-i64-vec-loop s (fx+ off 8) (fx+ i 1) n (put acc i v))))))
+
+  ;; Decode packed i64-vec after verifying count <= remaining_nodes AND count * 8 <= remaining_bytes.
+  (def abv-dec-i64-vec ((s str) (b DecodeBudget) (max-items i64)) -> (res/Result (pair i64-vec DecodeBudget) str)
+    (match (abv-dec-u32 s b)
+      ((res/Err e) (res/Err e))
+      ((res/Ok lp)
+       (let* ((cnt (car lp))
+              (b1 (cdr lp))
+              (need (fx* cnt 8)))
+         (cond
+           ((or (fx< cnt 0) (fx> cnt max-items)) (res/Err "abv1: i64-vec count exceeds max_items"))
+           (t
+            (match (budget-charge b1 need cnt (fx+ need 32))
+              ((res/Err e) (res/Err e))
+              ((res/Ok b2)
+               (match (dec-i64-vec-loop s (decodebudget-off b1) 0 cnt (i64-vec-make cnt 0))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok vec-out) (res/Ok (cons vec-out b2))))))))))))
+
+  ;; Ensure exact byte consumption at end of an ABV1 message (rejecting trailing garbage).
+  (def abv-dec-check-exact ((b DecodeBudget)) -> (res/Result bool str)
+    (if (fx= (decodebudget-off b) (decodebudget-end b))
+      (res/Ok t)
+      (res/Err "abv1: trailing unconsumed bytes in payload")))
+
+  ;; Incrementally ratio-bounded deflate decompression: eff_limit = min(max_frame, compressed_len * 20).
+  (def abv-decompress-bounded ((compressed str) (max-frame i64)) -> (res/Result str str)
+    (let* ((clen (len compressed))
+           (ratio-cap (if (fx> clen 838860) max-frame (fx* clen 20)))
+           (eff-limit (if (fx< ratio-cap max-frame) ratio-cap max-frame)))
+      (deflate/deflate-decompress-limit compressed eff-limit)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. OpenAPI 3.1 JSON Generator for ServiceMeta
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit OpenAPI 3.1 path entries for all service methods into !strbuf with strict JSON string escaping.
+  (def- openapi-paths-loop ((pkg str) (svc str) (ms (list MethodMeta)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null ms)
+      sb
+      (let* ((m (car ms))
+             (path (if (fx> (len (methodmeta-http-path m)) 0)
+                     (methodmeta-http-path m)
+                     (cat "/rpc/" pkg "." svc "/" (methodmeta-name m))))
+             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str path)))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 ":{\"post\":{\"operationId\":"))
+             ((sb4 !strbuf) (strbuf-push-str! sb3 (json/quote-str (methodmeta-name m))))
+             ((sb5 !strbuf) (strbuf-push-str! sb4 ",\"x-alien-method-id\":"))
+             ((sb6 !strbuf) (strbuf-push-str! sb5 (str (methodmeta-id m))))
+             ((sb7 !strbuf) (strbuf-push-str! sb6 ",\"responses\":{\"200\":{\"description\":\"OK\"}}}}")))
+        (openapi-paths-loop pkg svc (cdr ms) nil sb7))))
+
+  ;; Generate an OpenAPI 3.1 JSON document describing ServiceMeta and its JSON-over-HTTP endpoints.
+  (def openapi-render-service ((sm ServiceMeta)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 512))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 "{\"openapi\":\"3.1.0\",\"info\":{\"title\":"))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str (cat (servicemeta-pkg sm) "." (servicemeta-name sm)))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 ",\"version\":\"1.0.0\",\"x-alien-schema-hash\":\""))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (str (servicemeta-schema-hash sm))))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 "\"},\"paths\":{"))
+           ((sb6 !strbuf) (openapi-paths-loop (servicemeta-pkg sm) (servicemeta-name sm)
+                            (servicemeta-methods sm) t sb5))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 "}}")))
+      (strbuf-to-str sb7))))

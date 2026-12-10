@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: method bar of trait foo collides with the definition of bar in module mc

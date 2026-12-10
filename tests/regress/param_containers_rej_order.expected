@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in caller-first: argument to takes-ivec expected (vec i64), got (vec str)

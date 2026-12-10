@@ -1,0 +1,335 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w4b_ffi_zerocopy_test.aln -- Regressions for the W4B zero-copy FFI deliverables:
+;;;   * Fast fixnum + inline short-span `rt_ffi_memcpy` and the new `rt_ffi_copy_at` (lengths 0..256
+;;;     with canary bytes before/after dst untouched).
+;;;   * `rt_ffi_find_json_special` scanning foreign memory for JSON specials across many offsets.
+;;;   * `rt_ffi_skip_json_ws` skipping ASCII whitespace over foreign memory.
+;;;   * `rt_ffi_span_eq` comparing foreign bytes against immutable Alien strs.
+;;;   * `ffi-write-f64` inline fast path (exact bits incl. `-0.0`, `NaN`, `Inf`) and cold fallback for ints.
+;;;   * Tier-1 sandbox refusal (`alien-eval` cannot execute any !ffi builtin).
+;;;   * x86-64 Linux live run under gcc + AArch64 Linux cross-compile.
+;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/w4b_ffi_zerocopy_test.aln
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check into a (pass . fail) counter pair and print PASS/FAIL.
+(def wz-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (cons (fx+ (car st) 1) (cdr st)))
+    (progn (print (cat "  [FAIL] " name)) (cons (car st) (fx+ (cdr st) 1)))))
+
+;; Record a skip for a missing optional tool.
+(def wz-skip ((st (pair i64 i64)) (name str) (tool str)) -> (pair i64 i64) !io
+  (progn (print (cat "  [SKIP] " name ": " tool " not found")) st))
+
+;; Final summary: return 0 on all-pass, 1 on any failure.
+(def wz-summary ((st (pair i64 i64))) -> i64 !io
+  (progn
+    (print (cat "=== w4b_ffi_zerocopy_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+    (if (fx= (cdr st) 0) 0 1)))
+
+;; Run a command; print stderr on failure; return the (rc out err) list.
+(def wz-run ((label str) (cmd (list str))) -> (list any) (!io !exec)
+  (let ((res (sys-exec cmd "")))
+    (if (not (fx= (nth 0 res) 0))
+      (print-err (cat "  [rc=" (str (nth 0 res)) "] " label "\n  stdout: " (nth 1 res) "\n  stderr: " (nth 2 res)))
+      nil)
+    res))
+
+;; Resolve a tool via `command -v`, or nil.
+(def wz-which ((tool str)) -> (? str) !exec
+  (let* ((r (sys-exec (list "sh" "-c" (cat "command -v " tool " 2>/dev/null || true")) ""))
+         (out (s/trim (nth 1 r))))
+    (if (and (fx= (nth 0 r) 0) (fx> (len out) 0)) out nil)))
+
+;; Honor $ALIEN_MT_TMPDIR, else nil.
+(def wz-user-tmp () -> (? str) !exec
+  (let ((v (sh/getenv "ALIEN_MT_TMPDIR")))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Alien --lib exporting entrypoints the C host calls. Exercises all 5 target builtins plus the
+;; fast/cold ffi-write-f64 inline paths across multiple length regimes.
+(def wz-lib-src () -> str
+  (cat
+    ;; --- memcpy / copy-at drivers over a caller-owned foreign buffer ---
+    "(def f-memcpy ((dst int) (src int) (n int)) -> int !ffi (ffi-memcpy dst src n))\n"
+    "(def f-copy-at ((dst int) (doff int) (src int) (soff int) (n int)) -> int !ffi (ffi-copy-at dst doff src soff n))\n"
+    ;; --- scan drivers ---
+    "(def f-find-js ((p int) (lo int) (hi int)) -> int !ffi (ffi-find-json-special p lo hi))\n"
+    "(def f-skip-ws ((p int) (lo int) (hi int)) -> int !ffi (ffi-skip-json-ws p lo hi))\n"
+    ;; --- span-eq against chosen literals ---
+    "(def f-span-eq-empty ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"\"))\n"
+    "(def f-span-eq-1 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"q\"))\n"
+    "(def f-span-eq-3 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"abc\"))\n"
+    "(def f-span-eq-4 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"abcd\"))\n"
+    "(def f-span-eq-7 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"abcdefg\"))\n"
+    "(def f-span-eq-8 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"abcdefgh\"))\n"
+    "(def f-span-eq-9 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"abcdefghi\"))\n"
+    "(def f-span-eq-16 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"0123456789abcdef\"))\n"
+    "(def f-span-eq-25 ((p int) (off int)) -> bool !ffi (ffi-span-eq p off \"0123456789abcdef_tail_bytes\"))\n"
+    ;; --- ffi-write-f64 fast path (f64 input) + cold fallback (int coerced) ---
+    "(def f-write-f64-fast ((p int) (v f64)) -> i64 !ffi (ffi-write-f64 p 0 v))\n"
+    "(def f-write-f64-cold ((p int) (v int)) -> i64 !ffi (ffi-write-f64 p 0 (f64 v)))\n"
+    "(def f-write-f64-int-arg ((p int) (v int)) -> i64 !ffi (ffi-write-f64 p 0 v))\n"
+    ;; --- export-c surface ---
+    "(export-c \"wz_memcpy\" f-memcpy ((dst c-ptr) (src c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"wz_copy_at\" f-copy-at ((dst c-ptr) (doff i64) (src c-ptr) (soff i64) (n i64)) -> i64)\n"
+    "(export-c \"wz_find_js\" f-find-js ((p c-ptr) (lo i64) (hi i64)) -> i64)\n"
+    "(export-c \"wz_skip_ws\" f-skip-ws ((p c-ptr) (lo i64) (hi i64)) -> i64)\n"
+    "(export-c \"wz_span_eq_empty\" f-span-eq-empty ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_1\" f-span-eq-1 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_3\" f-span-eq-3 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_4\" f-span-eq-4 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_7\" f-span-eq-7 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_8\" f-span-eq-8 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_9\" f-span-eq-9 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_16\" f-span-eq-16 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_span_eq_25\" f-span-eq-25 ((p c-ptr) (off i64)) -> bool)\n"
+    "(export-c \"wz_write_f64_fast\" f-write-f64-fast ((p c-ptr) (v f64)) -> i64)\n"
+    "(export-c \"wz_write_f64_cold\" f-write-f64-cold ((p c-ptr) (v i64)) -> i64)\n"
+    "(export-c \"wz_write_f64_int_arg\" f-write-f64-int-arg ((p c-ptr) (v i64)) -> i64)\n"))
+
+;; C host that drives every exported entry across the length sweeps the task calls out.
+(def wz-c-host () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <stdint.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n"
+    "#include <assert.h>\n"
+    "int32_t alien_lib_init(void);\n"
+    "int32_t alien_lib_shutdown(void);\n"
+    "int32_t alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "int64_t wz_memcpy(void *dst, void *src, int64_t n);\n"
+    "int64_t wz_copy_at(void *dst, int64_t doff, void *src, int64_t soff, int64_t n);\n"
+    "int64_t wz_find_js(const void *p, int64_t lo, int64_t hi);\n"
+    "int64_t wz_skip_ws(const void *p, int64_t lo, int64_t hi);\n"
+    "int32_t wz_span_eq_empty(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_1(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_3(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_4(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_7(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_8(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_9(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_16(const void *p, int64_t off);\n"
+    "int32_t wz_span_eq_25(const void *p, int64_t off);\n"
+    "int64_t wz_write_f64_fast(void *p, double v);\n"
+    "int64_t wz_write_f64_cold(void *p, int64_t v);\n"
+    "int64_t wz_write_f64_int_arg(void *p, int64_t v);\n"
+    "\n"
+    "/* Check an aligned 1024-byte 'dst' buffer: bytes [16..16+n) equal src[0..n), bytes outside remain canaries. */\n"
+    "static int check_memcpy(const char *who, int64_t n, int64_t rc, const unsigned char *dst, const unsigned char *src, const unsigned char canary) {\n"
+    "    if (rc != n) { fprintf(stderr, \"%s n=%lld rc=%lld\\n\", who, (long long)n, (long long)rc); return 1; }\n"
+    "    for (int64_t i = 0; i < 16; i++) if (dst[i] != canary) { fprintf(stderr, \"%s n=%lld lead canary at %lld = 0x%02x\\n\", who, (long long)n, (long long)i, dst[i]); return 1; }\n"
+    "    for (int64_t i = 0; i < n; i++) if (dst[16 + i] != src[i]) { fprintf(stderr, \"%s n=%lld body mismatch at %lld (0x%02x != 0x%02x)\\n\", who, (long long)n, (long long)i, dst[16+i], src[i]); return 1; }\n"
+    "    for (int64_t i = 16 + n; i < 1024; i++) if (dst[i] != canary) { fprintf(stderr, \"%s n=%lld trail canary at %lld = 0x%02x\\n\", who, (long long)n, (long long)i, dst[i]); return 1; }\n"
+    "    return 0;\n"
+    "}\n"
+    "\n"
+    "static const int64_t lens[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64, 256 };\n"
+    "\n"
+    "int main(void) {\n"
+    "    assert(alien_lib_init() == 0);\n"
+    "    /* 1024-byte payload + 1024-byte dst, both canary-filled on each iteration. */\n"
+    "    unsigned char src[1024]; for (int i = 0; i < 1024; i++) src[i] = (unsigned char)((i * 37 + 11) & 0xFF);\n"
+    "    unsigned char dst[1024];\n"
+    "    const unsigned char canary = 0x5A;\n"
+    "    /* --- ffi-memcpy sweep --- */\n"
+    "    for (size_t k = 0; k < sizeof(lens)/sizeof(lens[0]); k++) {\n"
+    "        int64_t n = lens[k];\n"
+    "        memset(dst, canary, 1024);\n"
+    "        int64_t rc = wz_memcpy(dst + 16, src, n);\n"
+    "        if (check_memcpy(\"memcpy\", n, rc, dst, src, canary)) return 10;\n"
+    "    }\n"
+    "    /* --- ffi-copy-at sweep with non-zero offsets on both sides --- */\n"
+    "    for (size_t k = 0; k < sizeof(lens)/sizeof(lens[0]); k++) {\n"
+    "        int64_t n = lens[k];\n"
+    "        memset(dst, canary, 1024);\n"
+    "        int64_t rc = wz_copy_at(dst, 16, src + 3, -3, n); /* src+3 + (-3) == src */\n"
+    "        if (check_memcpy(\"copy_at\", n, rc, dst, src, canary)) return 11;\n"
+    "    }\n"
+    "    /* --- ffi-find-json-special --- */\n"
+    "    /* Empty range returns end. */\n"
+    "    char buf[128]; memset(buf, 'a', sizeof(buf));\n"
+    "    for (int lo = 0; lo <= 80; lo++) {\n"
+    "        if (wz_find_js(buf, lo, lo) != lo) { fprintf(stderr, \"find_js empty lo=%d\\n\", lo); return 20; }\n"
+    "    }\n"
+    "    /* All non-special: returns hi. */\n"
+    "    if (wz_find_js(buf, 0, 80) != 80) return 21;\n"
+    "    /* Place every special byte (< 32 | > 127 | '\"' | '\\\\') at every offset 0..79. */\n"
+    "    const unsigned char specials[] = { 0, 1, 7, 10, 13, 31, 34, 92, 128, 200, 255 };\n"
+    "    for (int off = 0; off < 80; off++) {\n"
+    "        for (size_t s = 0; s < sizeof(specials)/sizeof(specials[0]); s++) {\n"
+    "            memset(buf, 'a', 80);\n"
+    "            buf[off] = (char)specials[s];\n"
+    "            int64_t p = wz_find_js(buf, 0, 80);\n"
+    "            if (p != off) { fprintf(stderr, \"find_js off=%d spec=0x%02x got=%lld\\n\", off, specials[s], (long long)p); return 22; }\n"
+    "            p = wz_find_js(buf, off + 1, 80);\n"
+    "            if (p != 80) { fprintf(stderr, \"find_js past: off=%d spec=0x%02x got=%lld\\n\", off, specials[s], (long long)p); return 23; }\n"
+    "        }\n"
+    "    }\n"
+    "    /* Short lengths 0..33 with the special at the last byte. */\n"
+    "    for (int len = 1; len <= 33; len++) {\n"
+    "        memset(buf, 'a', sizeof(buf));\n"
+    "        buf[len - 1] = '\"';\n"
+    "        int64_t p = wz_find_js(buf, 0, len);\n"
+    "        if (p != len - 1) { fprintf(stderr, \"find_js tail len=%d got=%lld\\n\", len, (long long)p); return 24; }\n"
+    "    }\n"
+    "    /* --- ffi-skip-json-ws --- */\n"
+    "    char wsbuf[64]; memset(wsbuf, ' ', sizeof(wsbuf));\n"
+    "    /* All whitespace: returns hi. */\n"
+    "    if (wz_skip_ws(wsbuf, 0, 64) != 64) return 30;\n"
+    "    /* Non-ws at offset 0: returns 0 immediately. */\n"
+    "    wsbuf[0] = 'x'; if (wz_skip_ws(wsbuf, 0, 64) != 0) return 31;\n"
+    "    /* Mix of space/tab/LF/CR then non-ws. */\n"
+    "    const char ws_chars[] = { ' ', '\\t', '\\n', '\\r' };\n"
+    "    for (int lead = 0; lead < 40; lead++) {\n"
+    "        memset(wsbuf, 'a', sizeof(wsbuf));\n"
+    "        for (int i = 0; i < lead; i++) wsbuf[i] = ws_chars[i & 3];\n"
+    "        int64_t p = wz_skip_ws(wsbuf, 0, 50);\n"
+    "        if (p != lead) { fprintf(stderr, \"skip_ws lead=%d got=%lld\\n\", lead, (long long)p); return 32; }\n"
+    "    }\n"
+    "    /* Empty range returns lo. */\n"
+    "    if (wz_skip_ws(wsbuf, 7, 7) != 7) return 33;\n"
+    "    /* --- ffi-span-eq --- */\n"
+    "    /* Empty literal: always t at any valid off. */\n"
+    "    char sbuf[64]; memcpy(sbuf, \"0123456789abcdef_tail_bytes_____extra\", 37);\n"
+    "    if (!wz_span_eq_empty(sbuf, 0)) return 40;\n"
+    "    if (!wz_span_eq_empty(sbuf, 20)) return 41;\n"
+    "    /* Length 1 matching and mismatching. */\n"
+    "    memset(sbuf, 'q', 64); if (!wz_span_eq_1(sbuf, 7)) return 42;\n"
+    "    sbuf[7] = 'r'; if (wz_span_eq_1(sbuf, 7)) return 43;\n"
+    "    /* Length 3. */\n"
+    "    memcpy(sbuf, \"xyzabcpqr\", 9);\n"
+    "    if (!wz_span_eq_3(sbuf, 3)) return 44; /* 'abc' at off 3 */\n"
+    "    if (wz_span_eq_3(sbuf, 0)) return 45;  /* 'xyz' */\n"
+    "    /* Length 4. */\n"
+    "    memcpy(sbuf, \"zzabcdzzz\", 9);\n"
+    "    if (!wz_span_eq_4(sbuf, 2)) return 46;\n"
+    "    sbuf[5] = 'X'; if (wz_span_eq_4(sbuf, 2)) return 47; /* trailing mismatch */\n"
+    "    /* Length 7/8/9: match + first-byte and last-byte mismatches. */\n"
+    "    memcpy(sbuf, \"QQabcdefgQQ\", 11);\n"
+    "    if (!wz_span_eq_7(sbuf, 2)) return 48;\n"
+    "    sbuf[2] = 'X'; if (wz_span_eq_7(sbuf, 2)) return 49;\n"
+    "    memcpy(sbuf, \"RRabcdefghRR\", 12);\n"
+    "    if (!wz_span_eq_8(sbuf, 2)) return 50;\n"
+    "    sbuf[5] = 'X'; if (wz_span_eq_8(sbuf, 2)) return 51; /* middle mismatch */\n"
+    "    memcpy(sbuf, \"TTabcdefghiTT\", 13);\n"
+    "    if (!wz_span_eq_9(sbuf, 2)) return 52;\n"
+    "    sbuf[10] = 'X'; if (wz_span_eq_9(sbuf, 2)) return 53; /* last-byte mismatch */\n"
+    "    /* Length 16 and 25 (exercises the 8B qword kernel). */\n"
+    "    memcpy(sbuf, \"XX0123456789abcdefYY\", 20);\n"
+    "    if (!wz_span_eq_16(sbuf, 2)) return 54;\n"
+    "    sbuf[2] = 'q'; if (wz_span_eq_16(sbuf, 2)) return 55; /* first-byte mismatch */\n"
+    "    memcpy(sbuf, \"AA0123456789abcdef_tail_bytesBB\", 31);\n"
+    "    if (!wz_span_eq_25(sbuf, 2)) return 56;\n"
+    "    sbuf[26] = 'X'; if (wz_span_eq_25(sbuf, 2)) return 57; /* last-byte mismatch */\n"
+    "    /* --- ffi-write-f64 fast path (f64 arg) + cold path via f64 built from int --- */\n"
+    "    double fcases[] = { 0.0, -0.0, 1.5, -2.25, 3.141592653589793, 1e300, -1e-300, INFINITY, -INFINITY, NAN };\n"
+    "    for (size_t i = 0; i < sizeof(fcases)/sizeof(fcases[0]); i++) {\n"
+    "        double buf = 0.0;\n"
+    "        (void)wz_write_f64_fast(&buf, fcases[i]);\n"
+    "        uint64_t a, b; memcpy(&a, &buf, 8); memcpy(&b, &fcases[i], 8);\n"
+    "        if (a != b) { fprintf(stderr, \"wf64 fast: i=%zu bits %016llx != %016llx\\n\", i, (unsigned long long)a, (unsigned long long)b); return 60; }\n"
+    "    }\n"
+    "    /* Cold fallback: int coerced to f64 before ffi-write-f64 (triggers slow unboxing path). */\n"
+    "    int64_t icases[] = { 0, 1, -1, 1000000, -1000000 };\n"
+    "    for (size_t i = 0; i < sizeof(icases)/sizeof(icases[0]); i++) {\n"
+    "        double buf = 999.0;\n"
+    "        (void)wz_write_f64_cold(&buf, icases[i]);\n"
+    "        if (buf != (double)icases[i]) { fprintf(stderr, \"wf64 cold: i=%zu got=%g\\n\", i, buf); return 61; }\n"
+    "    }\n"
+    "    /* Pass an int as an untagged value to ffi-write-f64 (exercises the runtime slow path). */\n"
+    "    {\n"
+    "        double buf = 999.0;\n"
+    "        (void)wz_write_f64_int_arg(&buf, 42);\n"
+    "        if (buf != 42.0) { fprintf(stderr, \"wf64 int-arg: got=%g\\n\", buf); return 62; }\n"
+    "    }\n"
+    "    assert(alien_lib_thread_detach() == 0);\n"
+    "    assert(alien_lib_shutdown() == 0);\n"
+    "    printf(\"W4B_FFI_ZEROCOPY_OK\\n\");\n"
+    "    return 0;\n"
+    "}\n"))
+
+;; Compile the --lib .o, link with the C host, and run it.
+(def wz-live ((alien str) (tmp str) (tag str) (opt str)) -> (list any) (!io !fs !exec)
+  (let* ((aln (cat tmp "/" tag ".aln"))
+         (obj (cat tmp "/" tag ".o"))
+         (cpath (cat tmp "/" tag "_host.c"))
+         (exe (cat tmp "/" tag "_host"))
+         (_w1 (write-file aln (wz-lib-src)))
+         (_w2 (write-file cpath (wz-c-host)))
+         (r1 (wz-run (cat "compile " tag " " opt)
+               (list alien "--target" "x86-64-linux" opt "--out-obj" obj "--lib" "--file" aln))))
+    (if (not (fx= (nth 0 r1) 0))
+      r1
+      (let ((r2 (wz-run (cat "gcc " tag) (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread"))))
+        (if (not (fx= (nth 0 r2) 0))
+          r2
+          (wz-run (cat "run " tag) (list "timeout" "120" exe)))))))
+
+;; Cross-compile for AArch64 Linux (compile-only when qemu-aarch64 is absent).
+(def wz-xcompile-a64 ((alien str) (tmp str)) -> (list any) (!io !fs !exec)
+  (let* ((aln (cat tmp "/w4b_a64.aln"))
+         (obj (cat tmp "/w4b_a64.o"))
+         (_w (write-file aln (wz-lib-src))))
+    (wz-run "aarch64 cross-compile"
+      (list alien "--target" "aarch64-linux" "-O2" "--out-obj" obj "--lib" "--file" aln))))
+
+;; alien-eval must refuse every new !ffi builtin with the standard FFI diagnostic.
+(def wz-eval-cases () -> (list (list str))
+  (list
+    (list "ffi-find-json-special" "(ffi-find-json-special 1 0 0)")
+    (list "ffi-skip-json-ws"      "(ffi-skip-json-ws 1 0 0)")
+    (list "ffi-span-eq"           "(ffi-span-eq 1 0 \"a\")")
+    (list "ffi-copy-at"           "(ffi-copy-at 1 0 1 0 0)")
+    (list "ffi-memcpy"            "(ffi-memcpy 1 1 0)")
+    (list "ffi-write-f64"         "(ffi-write-f64 1 0 1.5)")))
+
+(def wz-eval-loop ((cases (list (list str))) (st (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null cases)
+    st
+    (let* ((c (car cases))
+           (nm (nth 0 c))
+           (expr (nth 1 c))
+           (res (sys-exec (list "build/alien-eval" "--eval" expr) ""))
+           (joined (cat (nth 1 res) (nth 2 res)))
+           (ok (and (not (fx= (nth 0 res) 0))
+                    (s/contains joined "cannot execute foreign memory builtin")
+                    (s/contains joined nm))))
+      (if ok nil
+        (print-err (cat "  eval " nm " rc=" (str (nth 0 res)) " joined=" joined)))
+      (wz-eval-loop (cdr cases) (wz-check st (cat "alien-eval-" nm "-refuses") ok)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((user-tmp (wz-user-tmp))
+         (tmp (if (null user-tmp) (cat "/tmp/alien_w4b_ffi_zerocopy_" (str (sys-time-ns))) user-tmp))
+         (_mk (sys-exec (list "sh" "-c" "rm -rf -- \"$1\" && mkdir -p -- \"$1\"" "sh" tmp) ""))
+         (alien "build/alien")
+         (st0 (cons 0 0)))
+    (print "=== W4B zero-copy FFI regression (ffi-find-json-special, ffi-skip-json-ws, ffi-span-eq, ffi-copy-at, ffi-memcpy fast path, ffi-write-f64 inline) ===")
+    (let* (;; 1. alien-eval refuses every !ffi builtin (Tier-1 sandbox analogue: no ffi cap).
+           (st1 (wz-eval-loop (wz-eval-cases) st0))
+           ;; 2. Live x86-64 Linux runs at -O1 and -O2 (requires gcc).
+           (has-gcc (not (null (wz-which "gcc"))))
+           (st2 (if (not has-gcc) (wz-skip st1 "x64-live-O1" "gcc")
+                  (let ((r (wz-live alien tmp "w4b_O1" "-O1")))
+                    (wz-check st1 "x64-live-O1" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W4B_FFI_ZEROCOPY_OK"))))))
+           (st3 (if (not has-gcc) (wz-skip st2 "x64-live-O2" "gcc")
+                  (let ((r (wz-live alien tmp "w4b_O2" "-O2")))
+                    (wz-check st2 "x64-live-O2" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W4B_FFI_ZEROCOPY_OK"))))))
+           ;; 3. GC64K parity on the -O2 artifact.
+           (st4 (if (not has-gcc) (wz-skip st3 "x64-live-O2-gc64k" "gcc")
+                  (let ((r (sys-exec (list "sh" "-c" "ALIEN_GC_SIZE=65536 timeout 120 \"$1\"" "sh" (cat tmp "/w4b_O2_host")) "")))
+                    (wz-check st3 "x64-live-O2-gc64k" (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "W4B_FFI_ZEROCOPY_OK"))))))
+           ;; 4. AArch64 Linux cross-compile (0 host code runs here; qemu runs the prior builds).
+           (r-a64 (wz-xcompile-a64 alien tmp))
+           (st5 (wz-check st4 "aarch64-linux-cross-compile" (fx= (nth 0 r-a64) 0)))
+           (rc (wz-summary st5)))
+      (if (and (fx= rc 0) (null user-tmp))
+        (progn (sys-exec (list "sh" "-c" "rm -rf -- \"$1\"" "sh" tmp) "") rc)
+        rc))))

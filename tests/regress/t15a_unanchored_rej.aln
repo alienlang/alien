@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15: a fully blanket impl (every position a bare impl variable) is rejected.
+(trait (Show a) (shw ((v a)) -> str))
+(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
+(impl (Show str) (def shw ((v str)) -> str v))
+(trait (Render a b) (render ((x a) (fmt b)) -> str))
+(impl ((a Show) b) (Render a b) (def render ((x a) (fmt b)) -> str (shw x)))
+(def main () -> i64 0)

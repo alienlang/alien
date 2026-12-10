@@ -1,0 +1,139 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; The overlapped demand compile (`xa-jit-aln-overlap`): units large enough to enter the worker pool (the embedded
+;; stdlib, pulled in by `get-or`, with its typed helpers and the deferred generic type check, or 260 chained functions)
+;; run the prelude's reserved-name check, the uniqueness check, the generic type check, the parallel whole-program
+;; diagnostics lowering and the speculative compile of the kept functions in one wave, and fall back to the canonical
+;; sequential order on any raise. Errors in code the entry never reaches must still fail with the same first
+;; diagnostic line as the whole-program compile (no --call), including the canonical winner when two checks fail, and
+;; clean units (a small kept set, 40 kept functions that compile after the wave, and a unit defining an `xa-*` name
+;; whose entry reaches all 260 functions) match alien-eval and the whole-program compile on the default and a 64 KiB
+;; heap.
+
+;; Source of a program with a live `live` entry (which calls the stdlib-pulling ballast) plus the given unreachable
+;; definitions.
+(def r15o-src (dead)
+  (string-join (list "(def- r15o-ball (m) (get-or m \"k\" 1))" "(def live (x) (+ x (r15o-ball (map))))" dead "") "\n"))
+
+;; Runs ./build/alien-compiler with `pre` before --jit-aln on `src` plus the extra CLI `args`; returns `(rc stdout stderr)`.
+(def r15o-exec (tag src pre args) (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_r15o_" tag "_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p src))
+         (r (sys-exec (append (cons "./build/alien-compiler" pre) (append (list "--jit-aln" p) args)) ""))
+         (_u (sys-unlink p)))
+    r))
+
+;; First line of a string.
+(def r15o-line1 (s)
+  (let ((nl (string-find s "\n" 0)))
+    (if (fx< nl 0) s (sub s 0 nl))))
+
+;; t when the demand compile (`--call live`) and the whole-program compile of `src` both fail with the same first
+;; diagnostic line containing `want`.
+(def r15o-same-err-src (tag src want) (!io !fs !exec)
+  (let* ((rd (r15o-exec tag src nil (list "--call" "live" "--int-arg" "41")))
+         (rf (r15o-exec tag src nil nil))
+         (ld (r15o-line1 (nth 2 rd)))
+         (lf (r15o-line1 (nth 2 rf))))
+    (and (not (fx= (car rd) 0))
+         (not (fx= (car rf) 0))
+         (equal ld lf)
+         (fx>= (string-find ld want 0) 0))))
+
+;; `r15o-same-err-src` on the ballast program plus the unreachable definitions `dead`.
+(def r15o-same-err (tag dead want) (!io !fs !exec)
+  (r15o-same-err-src tag (r15o-src dead) want))
+
+;; Helper definitions `r15o-c<i>` for i in [i, n), each calling the next and the last returning its argument, newest
+;; first; `big` gives each a larger body so the unit's weight alone crosses the overlap threshold.
+(def r15o-chain (i n big acc)
+  (if (fx>= i n)
+    acc
+    (r15o-chain (fx+ i 1) n big
+      (cons (cat "(def- r15o-c" (str i) " (x) "
+                 (if (fx= (fx+ i 1) n)
+                   "x"
+                   (cat "(let ((a (+ x " (str i) ")) (b (* x 2))) "
+                        (if big "(if (> a (+ b 100000000)) (cat \"s\" (str a) (str b)) " "")
+                        "(r15o-c" (str (fx+ i 1)) " (- a " (str i) "))"
+                        (if big ")" "")
+                        ")"))
+                 ")")
+            acc))))
+
+;; Dead helpers `r15o-d<i>` for i in [i, n), newest first.
+(def r15o-dead (i n acc)
+  (if (fx>= i n)
+    acc
+    (r15o-dead (fx+ i 1) n (cons (cat "(def- r15o-d" (str i) " (s) (cat s \"!\" (str " (str i) ")))") acc))))
+
+;; Source of a 260-function program without the stdlib (its weight alone enters the overlapped path) with a live
+;; `live` entry plus the given unreachable definitions.
+(def r15o-big-src (dead)
+  (string-join (append (reverse (r15o-chain 0 260 t nil)) (list "(def live (x) (+ x (r15o-c0 0)))" dead "")) "\n"))
+
+;; Source of a clean program with entry `r15o-entry`: `nchain` chained helpers (reached from the entry), `ndead`
+;; unreachable helpers and, with `ball`, the stdlib-pulling ballast.
+(def r15o-clean-src (nchain big ndead ball)
+  (string-join
+    (append
+      (reverse (r15o-chain 0 nchain big nil))
+      (append
+        (reverse (r15o-dead 0 ndead nil))
+        (list
+          (if ball "(def- r15o-ball (m) (get-or m \"k\" 5))" "(def- r15o-ball (m) 5)\n(def xa-r15o-probe () 0)")
+          (cat "(def r15o-entry () (list (r15o-c0 7) (r15o-ball (put (map) \"j\" 2))"
+               (if ball " (get-or (put (map) \"k\" 9) \"k\" 0) (pvec-ref (pvec-push (pvec-empty) 11) 0)" "")
+               "))")
+          "")))
+    "\n"))
+
+;; Runs argv and returns `(rc stdout)`.
+(def r15o-run (argv) !exec
+  (let ((r (sys-exec argv "")))
+    (list (car r) (cadr r))))
+
+;; t when the demand compile of `src` (default and 64 KiB heap) and the whole-program compile all match alien-eval.
+(def r15o-clean-ok (tag src) (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (p (cat "/tmp/alien_r15o_" tag "_" ts ".aln"))
+         (pf (cat "/tmp/alien_r15o_" tag "_full_" ts ".aln"))
+         (_w1 (write-file p src))
+         (_w2 (write-file pf (cat src "(print (r15o-entry))\n")))
+         (rd (r15o-run (list "./build/alien-compiler" "--jit-aln" p "--call" "r15o-entry")))
+         (rg (r15o-run (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call" "r15o-entry")))
+         (re (r15o-run (list "./build/alien-eval" "--eval-file" p "--call" "r15o-entry")))
+         (rf (r15o-run (list "./build/alien-compiler" "--jit-aln" pf)))
+         (_u1 (sys-unlink p))
+         (_u2 (sys-unlink pf)))
+    (and (fx= (car re) 0) (fx> (len (cadr re)) 0) (equal rd re) (equal rg re) (equal rf re))))
+
+;; Runs the dead-code error matrix, the two-error ordering cases and the clean programs.
+(def main () (!io !fs !exec)
+  (let ((ok (r15o-exec "ok" (r15o-src "(def- dead (x) (* x 1000))\n(def- dead2 (s) (cat s \"!\"))") nil
+              (list "--call" "live" "--int-arg" "41")))
+        (ext "(extern-c c-abs \"labs\" ((x i64)) -> i64)\n")
+        (uq "(def dead ((m !map)) -> !map (put m 1 2))\n")
+        (v9 "(def- dead9 (x) (values x x x x x x x x x))\n")
+        (gt "(def dead-g ((m (map str i64))) -> str (get-or m \"k\" 0))\n"))
+    (list
+      (r15o-same-err "ty" "(def dead ((s str)) -> i64 (+ s 1))" "Type error in dead")
+      (r15o-same-err "gt" gt "Type error in dead-g: return expected str, got i64")
+      (r15o-same-err "gt2" "(def dead ((xs (list str))) -> i64 (car xs))" "return expected i64, got str")
+      (r15o-same-err "uq" uq "Uniqueness error")
+      (r15o-same-err "unb" "(def- dead (x) (no-such-function x 2))" "Unbound variable: no-such-function")
+      (r15o-same-err "v9" v9 "values: more than 8 return values")
+      (r15o-same-err "map" "(def- dead (x) (map 1 2 3))" "map literal requires even number of args")
+      (r15o-same-err "ffi" (cat ext "(def- dead () !ffi (c-abs -5))") "FFI error: extern-c requires --out-obj")
+      (r15o-same-err "qmap" "(def- dead () '(__xa_map_lit 1 . 2))" "Expected pair")
+      (r15o-same-err "uqv9" (cat v9 uq) "Uniqueness error")
+      (r15o-same-err "gtv9" (cat v9 gt) "Type error in dead-g")
+      (r15o-same-err "gtuq" (cat gt uq) "Uniqueness error")
+      (r15o-same-err-src "rsv" (r15o-big-src "(def xa-std-parse-lisp (s) s)") "Reserved internal name: xa-std-parse-lisp")
+      (r15o-same-err-src "rsvuq" (r15o-big-src (cat uq "(def xa-std-parse-lisp (s) s)")) "Reserved internal name")
+      (r15o-same-err-src "buq" (r15o-big-src uq) "Uniqueness error")
+      (r15o-same-err-src "bv9" (r15o-big-src v9) "values: more than 8 return values")
+      (car ok)
+      (cadr ok)
+      (r15o-clean-ok "small" (r15o-clean-src 6 nil 40 t))
+      (r15o-clean-ok "big" (r15o-clean-src 40 nil 10 t))
+      (r15o-clean-ok "all" (r15o-clean-src 260 t 0 nil)))))

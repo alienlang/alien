@@ -1,0 +1,1235 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w13b_mv_f64_abi_test.aln -- Wave 13 Track B end-to-end execution, GC64K, parity, XAO & Win64 gate.
+;;; Tests >8 f64 args (9, 12, 15, 16, 17, 18, 20, 32, 33 args; Tier 1 + Tier 2; def- + dual-entry def),
+;;; unboxed 2/3/4-value returns (GPR + FP + mixed + standalone raw-mv + GC-surviving val lane), B5 raw-f64-struct
+;;; return-SROA, Tier-2 tailcall demotion, closure recursion demotion, stack-guard failure in Tier-2 callee,
+;;; 0 B/call allocation assertion, Opus's exact `--xao-cache` `(xa-std-collect-list ...)` repro on x86-64 & AArch64,
+;;; real-dump negative mutations (deleted evidence & permuted Tier-2 store source on x86-64 & AArch64),
+;;; GC64K stress, -O1/-O2 parity on x86-64 & AArch64, Win64 COFF + Wasm32 compile checks.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/multi_target/w13b_mv_f64_abi_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Join directory and filename.
+(def- join-path ((dir str) (name str)) -> str (cat dir (cat "/" name)))
+
+;; Print PASS/FAIL line and return 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Generate the W13-B end-to-end Alien test program covering Tier-1/Tier-2 f64, raw-mv, B5, tailcalls, closure rec & GC.
+(def- w13b-fixture-src () -> str
+  (cat
+    ";; W13-B end-to-end fixture\n"
+    "(struct pt2 ((x f64) (y f64)))\n"
+    "(def- mk-pt2 ((a f64) (b f64)) -> pt2 (make-pt2 (f64+ a 1.0) (f64+ b 2.0)))\n"
+    "(def- sum9 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64\n"
+    "  (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) a8))))\n"
+    "(def- sum12 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64)) -> f64\n"
+    "  (f64+ (sum9 a0 a1 a2 a3 a4 a5 a6 a7 a8) (f64+ a9 (f64+ a10 a11))))\n"
+    "(def- sum15 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64)) -> f64\n"
+    "  (f64+ (sum12 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11) (f64+ a12 (f64+ a13 a14))))\n"
+    "(def- sum16 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)) -> f64\n"
+    "  (f64+ (sum15 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14) a15))\n"
+    "(def- sum17 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64)) -> f64\n"
+    "  (f64+ (sum16 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15) a16))\n"
+    "(def- sum18 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "             (a16 f64) (a17 f64)) -> f64\n"
+    "  (f64+ (sum17 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16) a17))\n"
+    "(def- sum20-mixed ((k i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                   (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "                   (a16 f64) (a17 f64) (a18 f64) (a19 f64) (tag str)) -> f64\n"
+    "  (let ((s (f64+ (sum18 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17) (f64+ a18 a19))))\n"
+    "    (if (equal tag \"ok\") (f64+ s (f64 k)) s)))\n"
+    "(def- sum32 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "             (a16 f64) (a17 f64) (a18 f64) (a19 f64) (a20 f64) (a21 f64) (a22 f64) (a23 f64)\n"
+    "             (a24 f64) (a25 f64) (a26 f64) (a27 f64) (a28 f64) (a29 f64) (a30 f64) (a31 f64)) -> f64\n"
+    "  (f64+ (sum16 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15)\n"
+    "        (sum16 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31)))\n"
+    "(def- sum33 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "             (a16 f64) (a17 f64) (a18 f64) (a19 f64) (a20 f64) (a21 f64) (a22 f64) (a23 f64)\n"
+    "             (a24 f64) (a25 f64) (a26 f64) (a27 f64) (a28 f64) (a29 f64) (a30 f64) (a31 f64) (a32 f64)) -> f64\n"
+    "  (f64+ (sum32 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15\n"
+    "               a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31) a32))\n"
+    "(def pub-sum12 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                (a8 f64) (a9 f64) (a10 f64) (a11 f64)) -> f64\n"
+    "  (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ (f64+ a4 a5) (f64+ a6 a7)) (f64+ (f64+ a8 a9) (f64+ a10 a11)))))\n"
+    "(def pub-sum18 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "                (a16 f64) (a17 f64)) -> f64\n"
+    "  (f64+ (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7)))\n"
+    "        (f64+ (f64+ (f64+ a8 a9) (f64+ a10 a11)) (f64+ (f64+ (f64+ a12 a13) (f64+ a14 a15)) (f64+ a16 a17)))))\n"
+    "(def- t2-tail-target ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                      (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "                      (a16 f64) (a17 f64)) -> f64\n"
+    "  (f64+ a0 (f64+ a8 (f64+ a15 (f64+ a16 a17)))))\n"
+    "(def- t2-tail-caller ((x f64)) -> f64\n"
+    "  (t2-tail-target x 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0))\n"
+    "(def- clo-rec ((n i64) (f (fn (i64) i64))) -> i64\n"
+    "  (if (fx<= n 0) 0 (fx+ n (funcall f (fx- n 1)))))\n"
+    "(def- clo-rec-run ((n i64)) -> i64\n"
+    "  (clo-rec n (lambda ((k i64)) -> i64 (if (fx<= k 0) 0 (clo-rec-run k)))))\n"
+    "(def- mv-if ((n i64) (x f64)) -> (values i64 f64)\n"
+    "  (values (fx+ n 3) (f64+ x 0.25)))\n"
+    "(def- mv-ord ((s str) (n i64)) -> (values i64 f64)\n"
+    "  (values (fx+ (len s) n) (f64+ (f64 n) 0.5)))\n"
+    "(def- mv-fff ((x f64) (y f64)) -> (values f64 f64 f64)\n"
+    "  (values (f64+ x y) (f64- x y) (f64* x y)))\n"
+    "(def- mv-mixed4 ((n i64) (x f64) (s str) (y f64)) -> (values i64 f64 str f64)\n"
+    "  (values (fx* n 2) (f64+ x 1.0) (cat s \"!\") (f64* y 2.0)))\n"
+    "(def- no-tc-pair ((a i64) (b i64)) -> (values i64 i64)\n"
+    "  (values (fx+ a b) (fx- a b)))\n"
+    "(def- t2-force-gc-alloc ((n i64) (acc list)) -> i64\n"
+    "  (if (fx<= n 0) (len acc) (t2-force-gc-alloc (fx- n 1) (cons n acc))))\n"
+    "(def- t2-force-gc ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "                   (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "                   (a16 f64) (a17 f64) (tag str)) -> f64\n"
+    "  (let ((n (t2-force-gc-alloc 240 nil)))\n"
+    "    (f64+ (f64+ a0 a15) (f64+ (f64+ a16 a17) (f64 (fx+ n (len tag)))))))\n"
+    "(def- b3-pos-sink ((x f64)) -> f64\n"
+    "  (if (f64= x 0.0) (f64 (fx/ 1 0)) (f64+ x 1.0)))\n"
+    "(def- b3-neg-cons ((x f64)) -> list\n"
+    "  (cons x nil))\n"
+    "(def- gc-stress-t2 ((n i64) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((tmp (list n (fx+ n 1) (fx+ n 2) (fx+ n 3)))\n"
+    "           (v (sum18 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0)))\n"
+    "      (bind (k f s g) (mv-mixed4 (car tmp) v \"hi\" 1.5)\n"
+    "        (let ((_junk (list s k)))\n"
+    "          (gc-stress-t2 (fx- n 1) (f64+ acc (f64+ f g))))))))\n"
+    "(def- alloc-loop ((n i64) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((s (sum18 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0))\n"
+    "           (p (mk-pt2 s 1.0)))\n"
+    "      (bind (a b c) (mv-fff (pt2-x p) (pt2-y p))\n"
+    "        (bind (k d) (mv-if n a)\n"
+    "          (alloc-loop (fx- n 1) (f64+ acc (f64+ b (f64+ c (f64+ d (f64 k)))))))))))\n"
+    "(def main () -> i64 (!io !try)\n"
+    "  (let* ((r9 (sum9 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0))\n"
+    "         (r12 (sum12 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0))\n"
+    "         (r15 (sum15 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0))\n"
+    "         (r16 (sum16 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0))\n"
+    "         (r17 (sum17 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0))\n"
+    "         (r18 (sum18 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0))\n"
+    "         (r20 (sum20-mixed 10 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 \"ok\"))\n"
+    "         (r32 (sum32 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0\n"
+    "                     17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0 25.0 26.0 27.0 28.0 29.0 30.0 31.0 32.0))\n"
+    "         (r33 (sum33 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0\n"
+    "                     17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0 25.0 26.0 27.0 28.0 29.0 30.0 31.0 32.0 33.0))\n"
+    "         (rp12 (pub-sum12 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0))\n"
+    "         (rp18 (pub-sum18 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0))\n"
+    "         (rt (t2-tail-caller 100.0))\n"
+    "         (rc (clo-rec-run 6))\n"
+    "         (rg (gc-stress-t2 400 0.0))\n"
+    "         (ra (alloc-loop 1000 0.0))\n"
+    "         (rfgc (t2-force-gc 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 \"gc\"))\n"
+    "         (rb3p (b3-pos-sink 5.0))\n"
+    "         (rb3e (xa-try (lambda () -> f64 (b3-pos-sink 0.0))))\n"
+    "         (rb3n (b3-neg-cons 3.5)))\n"
+    "    (bind (nt1 nt2) (no-tc-pair 30 12)\n"
+    "     (bind (m1 m2) (mv-if 7 2.5)\n"
+    "      (bind (o1 o2) (mv-ord \"abcd\" 5)\n"
+    "        (bind (f1 f2 f3) (mv-fff 10.0 3.0)\n"
+    "          (bind (k4 x4 s4 y4) (mv-mixed4 5 4.0 \"ok\" 3.5)\n"
+    "            (print (cat \"r9=\" (str r9) \" r12=\" (str r12) \" r15=\" (str r15) \" r16=\" (str r16)\n"
+    "                        \" r17=\" (str r17) \" r18=\" (str r18) \" r20=\" (str r20) \" r32=\" (str r32) \" r33=\" (str r33)\n"
+    "                        \" rp12=\" (str rp12) \" rp18=\" (str rp18) \" rt=\" (str rt) \" rc=\" (str rc)\n"
+    "                        \" mv=\" (str m1) \",\" (str m2) \",\" (str o1) \",\" (str o2) \",\" (str f1) \",\" (str f2) \",\" (str f3)\n"
+    "                        \" m4=\" (str k4) \",\" (str x4) \",\" s4 \",\" (str y4) \" nt=\" (str nt1) \",\" (str nt2)\n"
+    "                        \" rfgc=\" (str rfgc) \" b3=\" (str rb3p) \",\" (str (at rb3e 0)) \",\" (str (car rb3n))\n"
+    "                        \" rg=\" (str rg) \" ra=\" (str ra)))\n"
+    "            (if (and (f64= r9 45.0) (f64= r12 78.0) (f64= r15 120.0) (f64= r16 136.0) (f64= r17 153.0)\n"
+    "                     (f64= r18 171.0) (f64= r20 220.0) (f64= r32 528.0) (f64= r33 561.0)\n"
+    "                     (f64= rp12 78.0) (f64= rp18 171.0) (f64= rt 156.0) (fx= rc 21)\n"
+    "                     (fx= m1 10) (f64= m2 2.75) (fx= o1 9) (f64= o2 5.5)\n"
+    "                     (f64= f1 13.0) (f64= f2 7.0) (f64= f3 30.0)\n"
+    "                     (fx= k4 10) (f64= x4 5.0) (equal s4 \"ok!\") (f64= y4 7.0)\n"
+    "                     (fx= nt1 42) (fx= nt2 18) (f64= rfgc 294.0)\n"
+    "                     (f64= rb3p 6.0) (eq (at rb3e 0) 'err) (f64= (car rb3n) 3.5)\n"
+    "                     (f64= rg 70000.0) (f64= ra 1363750.0))\n"
+    "              0 1))))))))\n"
+    "(if (fx= (main) 0) nil (error \"w13b-fixture-failed\"))\n"))
+
+;; Pure 0 B/call allocation measurement program (takes iteration count `iters` to prove 0 B/call delta).
+(def- w13b-zero-alloc-src ((iters i64)) -> str
+  (cat
+    "(struct pt2 ((x f64) (y f64)))\n"
+    "(def- mk-pt2 ((a f64) (b f64)) -> pt2 (make-pt2 (f64+ a 1.0) (f64+ b 2.0)))\n"
+    "(def- sum18 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "             (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "             (a16 f64) (a17 f64)) -> f64\n"
+    "  (f64+ (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7)))\n"
+    "        (f64+ (f64+ (f64+ a8 a9) (f64+ a10 a11)) (f64+ (f64+ (f64+ a12 a13) (f64+ a14 a15)) (f64+ a16 a17)))))\n"
+    "(def- mv-if ((n i64) (x f64)) -> (values i64 f64) (values (fx+ n 3) (f64+ x 0.25)))\n"
+    "(def- mv-fff ((x f64) (y f64)) -> (values f64 f64 f64) (values (f64+ x y) (f64- x y) (f64* x y)))\n"
+    "(def- loop0 ((n i64) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((s (sum18 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0))\n"
+    "           (p (mk-pt2 s 1.0)))\n"
+    "      (bind (a b c) (mv-fff (pt2-x p) (pt2-y p))\n"
+    "        (bind (k d) (mv-if n a)\n"
+    "          (loop0 (fx- n 1) (f64+ acc (f64+ b (f64+ c (f64+ d (f64 k)))))))))))\n"
+    "(if (f64> (loop0 " (str iters) " 0.0) 0.0) nil (error \"zalloc-fail\"))\n"))
+
+;; Opus's exact Finding #1 `--xao-cache` repro: stdlib `xa-std-collect-list` + public `pair` across separate `.xao` units.
+(def- w13b-xao-repro-src () -> str
+  (cat
+    "(def pair ((x i64)) -> (values i64 i64) (values x (fx+ x 1)))\n"
+    "(def main () -> i64 !io\n"
+    "  (bind (a b) (xa-std-collect-list (cons 1 (cons 2 99)) nil)\n"
+    "    (bind (p q) (pair 7)\n"
+    "      (print (cat (str a) \" | \" (str b) \" | \" (str p) \",\" (str q)))\n"
+    "      (if (and (equal a (list 2 1)) (equal b 99) (fx= p 7) (fx= q 8)) 0 1))))\n"
+    "(if (fx= (main) 0) nil (error \"xao-repro-failed\"))\n"))
+
+;; Stack-guard failure fixture in a deeply recursive Tier-2 callee.
+(def- w13b-stack-ovf-src () -> str
+  (cat
+    "(def- deep-t2 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "               (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "               (a16 f64) (a17 f64)) -> f64\n"
+    "  (if (fx<= n 0) (f64+ a16 a17)\n"
+    "    (f64+ 1.0 (deep-t2 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17))))\n"
+    "(deep-t2 200000 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0)\n"))
+
+;; Find `qemu-aarch64` via PATH or `$HOME/bin/qemu-aarch64`, returning "" when absent.
+(def- find-qemu-a64 () -> str !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v qemu-aarch64 || (test -x \"$HOME/bin/qemu-aarch64\" && echo \"$HOME/bin/qemu-aarch64\") || true") "")))
+    (s/trim (vec-ref r 1))))
+
+;; Run both Finding #2 real-dump mutations on real x86-64 and AArch64 dumps via awk/sed, asserting `alien-ir-verify` rejects both.
+(def- check-real-dump-mutations ((irv str) (comp str) (dx str) (da str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((dx-del (join-path work "mut_x64_del_ev.airdump"))
+         (dx-perm (join-path work "mut_x64_perm_store.airdump"))
+         (da-del (join-path work "mut_a64_del_ev.airdump"))
+         (da-perm (join-path work "mut_a64_perm_store.airdump"))
+         ;; Mutation 1: delete `(ev 1 ...)` on the sum20-mixed entry
+         (_m1 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "sed 's/ (ev 1 (air-fn \"__air_lam_sum20-mixed_cwv2\") .*)/)/' '" dx "' > '" dx-del "'")) ""))
+         (_m2 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "sed 's/ (ev 1 .*(air-fn \"__air_lam_sum20-mixed_cwv2\") .*)/)/' '" da "' > '" da-del "'")) ""))
+         ;; Mutation 2: permute a Tier-2 store source in sum20-mixed (replace first `(2 11 5 -N)` load before `(3 4 0 11)` with the next slot's load)
+         (_m3 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/\\(air-fn \"__air_lam_sum20-mixed_cwv2\"\\)/{in_fn=0} in_fn && !done && /^\\(2 11 5 -[0-9]+\\)$/{if (seen==0){first=$0; seen=1} else {print first; done=1; next}} /\"__air_lam_sum20-mixed_cwv2\"/{} {print}' '" dx "' > '" dx-perm "'")) ""))
+         (_m3b (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk 'BEGIN{buf=\"\"} {lines[NR]=$0} /__air_lam_sum20-mixed_cwv2/{hit=NR} END{s=hit; while(s>1 && lines[s]!~/^\\(\"xfn_/){s--}; p=0; for(i=s;i<=hit;i++){if(lines[i]~/^\\(2 11 5 -[0-9]+\\)$/){if(p==0){p=i} else {tmp=lines[p]; lines[p]=lines[i]; lines[i]=tmp; break}}}; for(i=1;i<=NR;i++) print lines[i]}' '" dx "' > '" dx-perm "'")) ""))
+         (_m4 (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '{lines[NR]=$0} /__air_lam_sum20-mixed_cwv2/{hit=NR} END{s=hit; while(s>1 && lines[s]!~/^\\(\"xfn_/){s--}; for(i=s;i<=hit;i++){if(lines[i]~/^\\(stp-d-off 24 25 31 0\\)$/){lines[i]=\"(stp-d-off 25 24 31 0)\"; break}}; for(i=1;i<=NR;i++) print lines[i]}' '" da "' > '" da-perm "'")) ""))
+         (v1 (sh/exec-cmd (list irv "--air-file" dx-del "--compiler" comp) ""))
+         (v2 (sh/exec-cmd (list irv "--air-file" da-del "--compiler" comp) ""))
+         (v3 (sh/exec-cmd (list irv "--air-file" dx-perm "--compiler" comp) ""))
+         (v4 (sh/exec-cmd (list irv "--air-file" da-perm "--compiler" comp) ""))
+         ;; Verify x86-64 dump uses -v2 root and public pub-sum12 entry stays legacy (not raw-f64-v2/raw-mv)
+         (v5 (sh/exec-cmd (list "/bin/sh" "-c" (cat "head -n 1 '" dx "' | grep -q 'xa-air-mir-dump-v2' && grep -q '(air-fn \"pub-sum12\") (tier2-v1 (sig .* legacy)' '" dx "'")) "")))
+    (fx+ (ck (not (fx= (vec-ref v1 0) 0)) "real-dump mutation: x86-64 delete (ev 1 ...) on sum20-mixed rejected" (cat (vec-ref v1 1) (vec-ref v1 2)))
+      (fx+ (ck (not (fx= (vec-ref v2 0) 0)) "real-dump mutation: AArch64 delete (ev 1 ...) on sum20-mixed rejected" (cat (vec-ref v2 1) (vec-ref v2 2)))
+        (fx+ (ck (not (fx= (vec-ref v3 0) 0)) "real-dump mutation: x86-64 permute Tier-2 store source rejected" (cat (vec-ref v3 1) (vec-ref v3 2)))
+          (fx+ (ck (not (fx= (vec-ref v4 0) 0)) "real-dump mutation: AArch64 permute Tier-2 store source rejected" (cat (vec-ref v4 1) (vec-ref v4 2)))
+            (fx+ (ck (fx= (vec-ref v5 0) 0) "x86-64 dump uses -v2 root & public pub-sum12 wrapper stays legacy" "")
+              (check-r2-real-mutations irv comp dx da work))))))))
+
+;; R2 adversarial real-dump negative mutations (Findings #1, #2, #3, #5) + base byte-identity check (Finding #6).
+(def- check-r2-real-mutations ((irv str) (comp str) (dx str) (da str) (work str)) -> i64 (!io !exec !fs)
+  (let* (;; Finding #1: retag sum18 worker to pt2-p + swap Tier-2 entry loads on BOTH x86-64 and AArch64
+         (dx-rtg (join-path work "mut_x64_retag.airdump"))
+         (da-rtg (join-path work "mut_a64_retag.airdump"))
+         (_r1a (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "sed 's/(ev 1 (air-fn \"__air_lam_sum18_cwv2\") .*)/(ev 1 (air-fn \"pt2-p\") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))/' '" dx "' > '" dx-rtg "'")) ""))
+         (_r1b (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "sed 's/(ev 1 (air-fn \"__air_lam_sum18_cwv2\") .*)/(ev 1 (air-fn \"pt2-p\") (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))/; s/(ldp-d-off 24 25 29 2)/(ldp-d-off 25 24 29 2)/' '" da "' > '" da-rtg "'")) ""))
+         (v1a (sh/exec-cmd (list irv "--air-file" dx-rtg "--compiler" comp) ""))
+         (v1b (sh/exec-cmd (list irv "--air-file" da-rtg "--compiler" comp) ""))
+         ;; Finding #2: Opus's exact 3-way `br` function deleting `(4 2 8)` on only one branch
+         (br-src (join-path work "r2_br.aln"))
+         (br-ok (join-path work "r2_br_ok.airdump"))
+         (br-bad (join-path work "r2_br_bad.airdump"))
+         (_wb (write-file br-src
+                (cat "(def- br ((n i64) (m i64)) -> (values i64 i64)\n"
+                     "  (if (fx> n 10) (bind (x y) (br (fx- n 1) m) (values (fx+ x 1) y))\n"
+                     "    (if (fx> n 0) (values (fx+ n m) 1) (values 2 (fx* n m)))))\n"
+                     "(def main () -> i64 !io (bind (a b) (br 5 3) (print (cat (str a) \",\" (str b))) 0))\n")))
+         (_db (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" br-src "--arg" br-ok) ""))
+         (vb0 (sh/exec-cmd (list irv "--air-file" br-ok "--compiler" comp) ""))
+         (_mb (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_lam_0\"/{in_fn=1} in_fn && !done && $0 == \"(4 2 8)\"{done=1; next} {print}' '" br-ok "' > '" br-bad "'")) ""))
+         (vb1 (sh/exec-cmd (list irv "--air-file" br-bad "--compiler" comp) ""))
+         ;; Finding #3: real-dump local constant argument permutation in `main` on BOTH x86-64 and AArch64
+         (p-src (join-path work "r2_locperm.aln"))
+         (p-dx (join-path work "r2_locperm_x64.airdump"))
+         (p-da (join-path work "r2_locperm_a64.airdump"))
+         (p-dx-bad (join-path work "r2_locperm_x64_bad.airdump"))
+         (p-da-bad (join-path work "r2_locperm_a64_bad.airdump"))
+         (_wp (write-file p-src
+                (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                     "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                     "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"
+                     "(def main () -> i64 !io (if (f64> (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0) 0.0) 0 1))\n")))
+         (_dpx (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" p-src "--arg" p-dx) ""))
+         (_dpa (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" p-src "--arg" p-da) ""))
+         (_mpx (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "sed 's/(2 11 5 -16)/(2 11 5 -24_TMP)/; s/(2 11 5 -24)/(2 11 5 -16)/; s/(2 11 5 -24_TMP)/(2 11 5 -24)/' '" p-dx "' > '" p-dx-bad "'")) ""))
+         (_mpa (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "sed 's/(stp-d-off 24 25 31 0)/(stp-d-off 25 24 31 0)/' '" p-da "' > '" p-da-bad "'")) ""))
+         (v3a (sh/exec-cmd (list irv "--air-file" p-dx-bad "--compiler" comp) ""))
+         (v3b (sh/exec-cmd (list irv "--air-file" p-da-bad "--compiler" comp) ""))
+         ;; Finding #5: public user function named `__air_lam_pp_rmv` must stay `legacy` (never promoted to `raw-mv`)
+         (n-src (join-path work "r2_pub_lam_name.aln"))
+         (n-dx (join-path work "r2_pub_lam_name.airdump"))
+         (_wn (write-file n-src
+                (cat "(def __air_lam_pp_rmv ((a i64) (b i64)) -> (values i64 i64) (values (fx+ a 1) (fx+ b 2)))\n"
+                     "(def main () -> i64 !io (bind (x y) (__air_lam_pp_rmv 10 20) (if (and (fx= x 11) (fx= y 22)) 0 1)))\n")))
+         (_dn (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" n-src "--arg" n-dx) ""))
+         (vn1 (sh/exec-cmd (list "/bin/sh" "-c" (cat "grep -q '(air-fn \"__air_lam_pp_rmv\") (tier2-v1 (sig .* legacy)' '" n-dx "'")) ""))
+         (vn2 (sh/exec-cmd (list irv "--air-file" n-dx "--compiler" comp) "")))
+    (fx+ (ck (not (fx= (vec-ref v1a 0) 0)) "R2 Finding #1: x86-64 retag sum18 -> pt2-p rejected" (cat (vec-ref v1a 1) (vec-ref v1a 2)))
+      (fx+ (ck (not (fx= (vec-ref v1b 0) 0)) "R2 Finding #1: AArch64 retag sum18 -> pt2-p + swapped ldp rejected" (cat (vec-ref v1b 1) (vec-ref v1b 2)))
+        (fx+ (ck (and (fx= (vec-ref vb0 0) 0) (not (fx= (vec-ref vb1 0) 0)))
+               "R2 Finding #2: 3-way br deleting (4 2 8) on 1 branch rejected" (cat (vec-ref vb1 1) (vec-ref vb1 2)))
+          (fx+ (ck (not (fx= (vec-ref v3a 0) 0)) "R2 Finding #3: x86-64 local arg permutation in main rejected" (cat (vec-ref v3a 1) (vec-ref v3a 2)))
+            (fx+ (ck (not (fx= (vec-ref v3b 0) 0)) "R2 Finding #3: AArch64 local arg permutation in main rejected" (cat (vec-ref v3b 1) (vec-ref v3b 2)))
+              (ck (and (fx= (vec-ref vn1 0) 0) (fx= (vec-ref vn2 0) 0))
+                "R2 Finding #5: public user fn __air_lam_pp_rmv stays legacy" (cat (vec-ref vn2 1) (vec-ref vn2 2))))))))))
+
+;; Round 3 adversarial regressions: Finding #1 in-place update on undef rdx, all 4 Finding #2 value-token mutations
+;; (x86-64 movdqa 152, x86-64 wrong rodata label, AArch64 movk+fsqrt-d, AArch64 movk lane insert), Finding #3 positive
+;; computed-f64 out-slot real dumps (x86-64 & AArch64), and Finding #4 --xao-cache on user fn `__air_lam_q_f64`.
+(def- check-r3-regressions ((alien str) (irv str) (comp str) (qemu str) (work str)) -> i64 (!io !exec !fs)
+  (let* (;; Finding #1: Opus's exact `br` negative repro: (1 2 7) -> (1 11 7) before (31 2 -8) (`and rdx, -8`)
+         (br-ok (join-path work "r2_br_ok.airdump"))
+         (br-inp (join-path work "r3_br_inplace.airdump"))
+         (_m1 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_lam_0\"/{in_fn=1} in_fn && !done && $0 == \"(1 2 7)\"{print \"(1 11 7)\"; done=1; next} {print}' '"
+                     br-ok "' > '" br-inp "'")) ""))
+         (vr1 (sh/exec-cmd (list irv "--air-file" br-inp "--compiler" comp) ""))
+         ;; Finding #2: all 4 real-dump value-token forging mutations on `f18` (x86-64 & AArch64)
+         (lp-src (join-path work "r3_lp3.aln"))
+         (lp-dx (join-path work "r3_lp3_x64.airdump"))
+         (lp-da (join-path work "r3_lp3_a64.airdump"))
+         (m2a (join-path work "r3_m2a_x64_movdqa.airdump"))
+         (m2b (join-path work "r3_m2b_x64_rodata.airdump"))
+         (m2c (join-path work "r3_m2c_a64_fsqrt.airdump"))
+         (m2d (join-path work "r3_m2d_a64_movk.airdump"))
+         (_wlp (write-file lp-src
+                 (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                      "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                      "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"
+                      "(def main () -> i64 !io (if (f64> (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.5 18.5) 0.0) 0 1))\n")))
+         (_dlx (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" lp-src "--arg" lp-dx) ""))
+         (_dla (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" lp-src "--arg" lp-da) ""))
+         (_mm2a (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_192\"/{f=1} f && $0==\"(2 11 5 -16)\"{print \"(152 15 0)\"; next} f && $0==\"(3 4 0 11)\"{print \"(96 4 0 15)\"; next} {print}' '"
+                       lp-dx "' > '" m2a "'")) ""))
+         (_mm2b (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "lbl=$(sed -n 's/.*(\"\\([^\"]*\\)\" 4607182418800017408).*/\\1/p' '" lp-dx "' | head -n 1); "
+                       "test -n \"$lbl\" && awk -v lbl=\"$lbl\" '/^\\(\"xfn_192\"/{f=1} f && $0==\"(2 11 5 -16)\"{print \"(180 15 \\\"\" lbl \"\\\")\"; next} f && $0==\"(3 4 0 11)\"{print \"(96 4 0 15)\"; next} {print}' '"
+                       lp-dx "' > '" m2b "'")) ""))
+         (_mm2c (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_2\"/{f=1} f && $0==\"(movz 16 32768 2)\"{c++; if(c==2){print \"(movk 16 57344 2)\"; next}} f && $0==\"(movk 16 16434 3)\"{print \"(fmov-dx 25 16)\"; next} f && $0==\"(fmov-dx 25 16)\"{print \"(fsqrt-d 24 0)\"; next} {print}' '"
+                       lp-da "' > '" m2c "'")) ""))
+         (_mm2d (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_2\"/{f=1} f && $0==\"(movz 16 32768 2)\"{c++; if(c==2){print \"(movk 16 57344 2)\"; next}} f && $0==\"(movk 16 16434 3)\"{print \"(fmov-dx 25 16)\"; next} f && $0==\"(fmov-dx 25 16)\"{print \"(mov-rr 17 17)\"; next} {print}' '"
+                       lp-da "' > '" m2d "'")) ""))
+         (v2a (sh/exec-cmd (list irv "--air-file" m2a "--compiler" comp) ""))
+         (v2b (sh/exec-cmd (list irv "--air-file" m2b "--compiler" comp) ""))
+         (v2c (sh/exec-cmd (list irv "--air-file" m2c "--compiler" comp) ""))
+         (v2d (sh/exec-cmd (list irv "--air-file" m2d "--compiler" comp) ""))
+         ;; Finding #3: positive real-dump computed-f64 out-slot fixture (`(g 3.0)` passed to `f18`)
+         (cp-src (join-path work "r3_comp_f64.aln"))
+         (cp-dx (join-path work "r3_comp_x64.airdump"))
+         (cp-da (join-path work "r3_comp_a64.airdump"))
+         (_wcp (write-file cp-src
+                 (cat "(def- g ((x f64)) -> f64 (f64* x 2.0))\n"
+                      "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                      "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                      "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"
+                      "(def main () -> i64 !io (if (f64> (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 (g 3.0) (g 4.0) (g 5.0)) 0.0) 0 1))\n")))
+         (_dcx (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cp-src "--arg" cp-dx) ""))
+         (_dca (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cp-src "--arg" cp-da) ""))
+         (v3x (sh/exec-cmd (list irv "--air-file" cp-dx "--compiler" comp) ""))
+         (v3a (sh/exec-cmd (list irv "--air-file" cp-da "--compiler" comp) ""))
+         ;; Finding #4: real `--xao-cache` + `xal-decode-xao2` round-trip on Opus's `__air_lam_q_f64` repro (x64 & a64)
+         (u1-src (join-path work "r3_u1_xao.aln"))
+         (u1-x64 (join-path work "r3_u1_x64"))
+         (u1-a64 (join-path work "r3_u1_a64"))
+         (u1-cx (join-path work "r3_u1_xc_x64"))
+         (u1-ca (join-path work "r3_u1_xc_a64"))
+         (_wu1 (write-file u1-src
+                 (cat "(def __air_lam_q_f64 ((x f64)) -> f64 (+ x 1.5))\n"
+                      "(def main () !io (print (__air_lam_q_f64 2.0)) 0)\n(main)\n")))
+         (cu1x (sh/exec-cmd (list alien "--file" u1-src "--xao-cache" u1-cx "--out-elf" u1-x64) ""))
+         (ru1x (if (fx= (vec-ref cu1x 0) 0) (sh/exec-cmd (list u1-x64) "") (vec 1 "" "x64 xao build failed")))
+         (cu1a (sh/exec-cmd (list alien "--file" u1-src "--target" "aarch64-linux" "--xao-cache" u1-ca "--out-elf" u1-a64) ""))
+         (f4a (if (fx= (len qemu) 0)
+                (progn (print "[SKIP] R3 Finding #4 AArch64 --xao-cache execution: qemu-aarch64 not found")
+                       (ck (fx= (vec-ref cu1a 0) 0) "R3 Finding #4: AArch64 --xao-cache cross-compile on __air_lam_q_f64"
+                         (vec-ref cu1a 2)))
+                (let ((ru1a (if (fx= (vec-ref cu1a 0) 0) (sh/exec-cmd (list qemu u1-a64) "") (vec 1 "" "a64 xao build failed"))))
+                  (ck (and (fx= (vec-ref cu1a 0) 0) (fx= (vec-ref ru1a 0) 0) (s/contains (vec-ref ru1a 1) "3.5"))
+                    "R3 Finding #4: AArch64 --xao-cache + xal-decode-xao2 on __air_lam_q_f64 (qemu-aarch64)"
+                    (cat (vec-ref cu1a 2) (vec-ref ru1a 1) (vec-ref ru1a 2)))))))
+    (fx+ (ck (not (fx= (vec-ref vr1 0) 0)) "R3 Finding #1: br in-place (31 2 -8) on undef rdx rejected" (cat (vec-ref vr1 1) (vec-ref vr1 2)))
+      (fx+ (ck (not (fx= (vec-ref v2a 0) 0)) "R3 Finding #2a: x86-64 movdqa (152 15 0) token forge rejected" (cat (vec-ref v2a 1) (vec-ref v2a 2)))
+        (fx+ (ck (and (fx= (vec-ref _mm2b 0) 0) (not (fx= (vec-ref v2b 0) 0)) (s/contains (cat (vec-ref v2b 1) (vec-ref v2b 2)) "expected"))
+               "R3 Finding #2b: x86-64 dynamic 1.0 rodata label token mismatch rejected" (cat (vec-ref v2b 1) (vec-ref v2b 2)))
+          (fx+ (ck (not (fx= (vec-ref v2c 0) 0)) "R3 Finding #2c: AArch64 movk + fsqrt-d token forge rejected" (cat (vec-ref v2c 1) (vec-ref v2c 2)))
+            (fx+ (ck (not (fx= (vec-ref v2d 0) 0)) "R3 Finding #2d: AArch64 movk 16-bit lane insert forge rejected" (cat (vec-ref v2d 1) (vec-ref v2d 2)))
+              (fx+ (ck (and (fx= (vec-ref v3x 0) 0) (fx= (vec-ref v3a 0) 0))
+                     "R3 Finding #3: computed-f64 out-slot real dumps PASS (x86-64 & AArch64)"
+                     (cat (vec-ref v3x 1) (vec-ref v3x 2) (vec-ref v3a 1) (vec-ref v3a 2)))
+                (fx+ (ck (and (fx= (vec-ref cu1x 0) 0) (fx= (vec-ref ru1x 0) 0) (s/contains (vec-ref ru1x 1) "3.5"))
+                       "R3 Finding #4: x86-64 --xao-cache + xal-decode-xao2 on __air_lam_q_f64"
+                       (cat (vec-ref cu1x 2) (vec-ref ru1x 1) (vec-ref ru1x 2)))
+                  f4a)))))))))
+
+;; Round 4 adversarial regressions: Finding #1 copy-from-undef `(1 2 9)`, all 6 Finding #2 partial/overlapping/aliased
+;; store mutations (4 x86-64 + 2 AArch64), and Finding #3 `l.fsqrt` positive (x64 & a64) + `(90 15 0)->(152 15 0)`.
+(def- check-r4-regressions ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((br-ok (join-path work "r2_br_ok.airdump"))
+         (br-r9 (join-path work "r4_br_r9.airdump"))
+         (_m1 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_lam_0\"/{in_fn=1} in_fn && !done && $0 == \"(1 2 7)\"{print \"(1 2 9)\"; done=1; next} {print}' '"
+                     br-ok "' > '" br-r9 "'")) ""))
+         (vr1 (sh/exec-cmd (list irv "--air-file" br-r9 "--compiler" comp) ""))
+         ;; Finding #2: 4 x86-64 + 2 AArch64 partial/overlapping/aliased store mutations on `r3_lp3`
+         (lp-dx (join-path work "r3_lp3_x64.airdump"))
+         (lp-da (join-path work "r3_lp3_a64.airdump"))
+         (mx1 (join-path work "r4_x64_imm32.airdump"))
+         (mx2 (join-path work "r4_x64_movdqu.airdump"))
+         (mx3 (join-path work "r4_x64_ovlp.airdump"))
+         (mx4 (join-path work "r4_x64_alias.airdump"))
+         (ma1 (join-path work "r4_a64_sturw.airdump"))
+         (ma2 (join-path work "r4_a64_ovlp.airdump"))
+         (_x1 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_192\"/{f=1} f && $0==\"(3 5 -24 11)\"{print; print \"(142 5 -24 7)\"; next} "
+                     "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(35/, \"(calls (36\"); gsub(/\"l_15\" 30\\)/, \"\\\"l_15\\\" 31)\"); gsub(/\"l_16\" 32\\)/, \"\\\"l_16\\\" 33)\"); gsub(/\"l_17\" 34\\)/, \"\\\"l_17\\\" 35)\"); f=0} {print}' '"
+                     lp-dx "' > '" mx1 "'")) ""))
+         (_x2 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_192\"/{f=1} f && $0==\"(3 5 -24 11)\"{print; print \"(98 5 -32 15)\"; next} "
+                     "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(35/, \"(calls (36\"); gsub(/\"l_15\" 30\\)/, \"\\\"l_15\\\" 31)\"); gsub(/\"l_16\" 32\\)/, \"\\\"l_16\\\" 33)\"); gsub(/\"l_17\" 34\\)/, \"\\\"l_17\\\" 35)\"); f=0} {print}' '"
+                     lp-dx "' > '" mx2 "'")) ""))
+         (_x3 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_192\"/{f=1} f && $0==\"(3 5 -24 11)\"{print; print \"(96 5 -28 15)\"; next} "
+                     "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(35/, \"(calls (36\"); gsub(/\"l_15\" 30\\)/, \"\\\"l_15\\\" 31)\"); gsub(/\"l_16\" 32\\)/, \"\\\"l_16\\\" 33)\"); gsub(/\"l_17\" 34\\)/, \"\\\"l_17\\\" 35)\"); f=0} {print}' '"
+                     lp-dx "' > '" mx3 "'")) ""))
+         (_x4 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_192\"/{f=1} f && $0==\"(3 5 -24 11)\"{print; print \"(1 10 5)\"; print \"(3 10 -24 15)\"; next} "
+                     "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(35/, \"(calls (37\"); gsub(/\"l_15\" 30\\)/, \"\\\"l_15\\\" 32)\"); gsub(/\"l_16\" 32\\)/, \"\\\"l_16\\\" 34)\"); gsub(/\"l_17\" 34\\)/, \"\\\"l_17\\\" 36)\"); f=0} {print}' '"
+                     lp-dx "' > '" mx4 "'")) ""))
+         (_a1 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_2\"/{f=1} f && $0==\"(fmov-dx 25 16)\"{print; print \"(stur-d 25 29 -64)\"; print \"(stur-w 31 29 -64)\"; print \"(ldur-d 25 29 -64)\"; next} "
+                     "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(32/, \"(calls (35\"); gsub(/ 31\\)/, \" 34)\"); f=0} {print}' '"
+                     lp-da "' > '" ma1 "'")) ""))
+         (_a2 (sh/exec-cmd (list "/bin/sh" "-c"
+                (cat "awk '/^\\(\"xfn_2\"/{f=1} f && $0==\"(fmov-dx 25 16)\"{print; print \"(stur-d 25 29 -64)\"; print \"(stur-x 31 29 -60)\"; print \"(ldur-d 25 29 -64)\"; next} "
+                     "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(32/, \"(calls (35\"); gsub(/ 31\\)/, \" 34)\"); f=0} {print}' '"
+                     lp-da "' > '" ma2 "'")) ""))
+         (vx1 (sh/exec-cmd (list irv "--air-file" mx1 "--compiler" comp) ""))
+         (vx2 (sh/exec-cmd (list irv "--air-file" mx2 "--compiler" comp) ""))
+         (vx3 (sh/exec-cmd (list irv "--air-file" mx3 "--compiler" comp) ""))
+         (vx4 (sh/exec-cmd (list irv "--air-file" mx4 "--compiler" comp) ""))
+         (va1 (sh/exec-cmd (list irv "--air-file" ma1 "--compiler" comp) ""))
+         (va2 (sh/exec-cmd (list irv "--air-file" ma2 "--compiler" comp) ""))
+         ;; Finding #3: `lp4` positive (f64sqrt, negation, f64* on x64 & a64) + `(90 15 0)->(152 15 0)` negative
+         (l4-src (join-path work "r4_lp4.aln"))
+         (l4-dx (join-path work "r4_lp4_x64.airdump"))
+         (l4-da (join-path work "r4_lp4_a64.airdump"))
+         (l4-bad (join-path work "r4_lp4_bad.airdump"))
+         (_wl4 (write-file l4-src
+                 (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                      "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                      "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"
+                      "(def- h ((x f64)) -> f64\n"
+                      "  (f64+ 1.0 (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 (f64sqrt x) (f64- 0.0 x) (f64* x 0.0))))\n"
+                      "(def main () -> i64 !io (if (f64> (h 4.0) 0.0) 0 1))\n")))
+         (_dl4x (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" l4-src "--arg" l4-dx) ""))
+         (_dl4a (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" l4-src "--arg" l4-da) ""))
+         (_ml4 (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_192\"/{f=1} f && !done && $0==\"(90 15 0)\"{print \"(152 15 0)\"; done=1; next} {print}' '"
+                      l4-dx "' > '" l4-bad "'")) ""))
+         (vl4x (sh/exec-cmd (list irv "--air-file" l4-dx "--compiler" comp) ""))
+         (vl4a (sh/exec-cmd (list irv "--air-file" l4-da "--compiler" comp) ""))
+         (vl4b (sh/exec-cmd (list irv "--air-file" l4-bad "--compiler" comp) "")))
+    (fx+ (ck (not (fx= (vec-ref vr1 0) 0)) "R4 Finding #1: br copy-from-undef (1 2 9) rejected" (cat (vec-ref vr1 1) (vec-ref vr1 2)))
+      (fx+ (ck (not (fx= (vec-ref vx1 0) 0)) "R4 Finding #2a: x86-64 imm32 qword store (142 5 -24 7) rejected" (cat (vec-ref vx1 1) (vec-ref vx1 2)))
+        (fx+ (ck (not (fx= (vec-ref vx2 0) 0)) "R4 Finding #2b: x86-64 16B movdqu store (98 5 -32 15) rejected" (cat (vec-ref vx2 1) (vec-ref vx2 2)))
+          (fx+ (ck (not (fx= (vec-ref vx3 0) 0)) "R4 Finding #2c: x86-64 overlapping movsd (96 5 -28 15) rejected" (cat (vec-ref vx3 1) (vec-ref vx3 2)))
+            (fx+ (ck (not (fx= (vec-ref vx4 0) 0)) "R4 Finding #2d: x86-64 rbp-alias store (1 10 5)(3 10 -24 15) rejected" (cat (vec-ref vx4 1) (vec-ref vx4 2)))
+              (fx+ (ck (not (fx= (vec-ref va1 0) 0)) "R4 Finding #2e: AArch64 partial stur-w (stur-w 31 29 -64) rejected" (cat (vec-ref va1 1) (vec-ref va1 2)))
+                (fx+ (ck (not (fx= (vec-ref va2 0) 0)) "R4 Finding #2f: AArch64 overlapping stur-x (stur-x 31 29 -60) rejected" (cat (vec-ref va2 1) (vec-ref va2 2)))
+                  (fx+ (ck (and (fx= (vec-ref vl4x 0) 0) (fx= (vec-ref vl4a 0) 0))
+                         "R4 Finding #3a: lp4 (f64sqrt/neg/mul) out-slots PASS (x86-64 & AArch64)"
+                         (cat (vec-ref vl4x 1) (vec-ref vl4x 2) (vec-ref vl4a 1) (vec-ref vl4a 2)))
+                    (ck (and (not (fx= (vec-ref vl4b 0) 0)) (s/contains (cat (vec-ref vl4b 1) (vec-ref vl4b 2)) "(fsqrt"))
+                      "R4 Finding #3b: lp4 (90 15 0)->(152 15 0) sqrtsd forge rejected"
+                      (cat (vec-ref vl4b 1) (vec-ref vl4b 2)))))))))))))
+
+;; R5 adversarial regression checks: CFG-join negative mutations (x64 & a64), 3 positive real-dump programs
+;; (cl.aln closure-captured f64 unbox, ld.aln f64-vec-ref before bounds-check labels, lb.aln f64+ before if) on both
+;; targets, tc:* clobber, heap-store (load ...) invalidation, and raw-mv unwritten frame slot (1 2 7)->(2 2 5 -16).
+(def- check-r5-regressions ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((lp-dx (join-path work "r3_lp3_x64.airdump"))
+         (lp-da (join-path work "r3_lp3_a64.airdump"))
+         (br-ok (join-path work "r2_br_ok.airdump"))
+         (da (join-path work "w13b_a64.airdump"))
+         (mx-j (join-path work "r5_x64_cfgjoin.airdump"))
+         (ma-j (join-path work "r5_a64_cfgjoin.airdump"))
+         (br-u (join-path work "r5_br_unwritten.airdump"))
+         (ma-tc (join-path work "r5_a64_tc_clobber.airdump"))
+         (_mjx (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_192\"/{f=1} f && $0==\"(3 5 -24 11)\"{print; print \"(3 5 -24 7)\"; print \"(5 \\\"e\\\" 9999)\"; print \"(3 5 -24 11)\"; print \"(0 9999)\"; next} "
+                      "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(35/, \"(calls (39\"); gsub(/\"l_15\" 30\\)/, \"\\\"l_15\\\" 34)\"); gsub(/\"l_16\" 32\\)/, \"\\\"l_16\\\" 36)\"); gsub(/\"l_17\" 34\\)/, \"\\\"l_17\\\" 38)\"); f=0} {print}' '"
+                      lp-dx "' > '" mx-j "'")) ""))
+         (_mja (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_2\"/{f=1} f && $0==\"(fmov-dx 25 16)\"{print; print \"(stur-d 24 29 -72)\"; print \"(stur-x 31 29 -64)\"; print \"(bcond \\\"eq\\\" 777)\"; print \"(stur-d 25 29 -64)\"; print \"(lbl 777)\"; print \"(ldur-d 25 29 -64)\"; print \"(ldur-d 24 29 -72)\"; next} "
+                      "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(32/, \"(calls (39\"); gsub(/ 31\\)/, \" 38)\"); f=0} {print}' '"
+                      lp-da "' > '" ma-j "'")) ""))
+         (_mbu (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_lam_0\"/{in_fn=1} in_fn && !done && $0 == \"(1 2 7)\"{print \"(2 2 5 -16)\"; done=1; next} {print}' '"
+                      br-ok "' > '" br-u "'")) ""))
+         (_mtc (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_19\"/{f=1} f && !done && $0==\"(ldr-x 19 28 576)\"{print \"(str-x 31 28 576)\"; print; done=1; next} "
+                      "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(185/, \"(calls (186\"); gsub(/ 184\\)/, \" 185)\"); f=0} {print}' '"
+                      da "' > '" ma-tc "'")) ""))
+         (f18-hdr (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                       "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                       "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"))
+         (cl-src (join-path work "r5_cl.aln"))
+         (ld-src (join-path work "r5_ld.aln"))
+         (lb-src (join-path work "r5_lb.aln"))
+         (cl-dx (join-path work "r5_cl_x64.airdump")) (cl-da (join-path work "r5_cl_a64.airdump"))
+         (ld-dx (join-path work "r5_ld_x64.airdump")) (ld-da (join-path work "r5_ld_a64.airdump"))
+         (lb-dx (join-path work "r5_lb_x64.airdump")) (lb-da (join-path work "r5_lb_a64.airdump"))
+         (ld-heap (join-path work "r5_ld_a64_heap.airdump"))
+         (_wcl (write-file cl-src (cat f18-hdr
+                 "(def- mk ((x f64)) -> (fn () f64) (lambda () -> f64 (f64+ 1.0 (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 x x x))))\n"
+                 "(def main () -> i64 !io (if (f64> (funcall (mk 4.5)) 0.0) 0 1))\n")))
+         (_wld (write-file ld-src (cat f18-hdr
+                 "(def- h ((v f64-vec)) -> f64 (f64+ 1.0 (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 (f64-vec-ref v 0) (f64-vec-ref v 1))))\n"
+                 "(def main () -> i64 !io (if (f64> (h (f64-vec-make 2 3.5)) 0.0) 0 1))\n")))
+         (_wlb (write-file lb-src (cat f18-hdr
+                 "(def- h ((x f64) (c bool)) -> f64 (let ((y (f64+ x 1.0)) (z (if c 2.0 3.0))) (f64+ z (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 y y y))))\n"
+                 "(def main () -> i64 !io (if (f64> (h 4.0 t) 0.0) 0 1))\n")))
+         (_d1 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cl-src "--arg" cl-dx) ""))
+         (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cl-src "--arg" cl-da) ""))
+         (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ld-src "--arg" ld-dx) ""))
+         (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" ld-src "--arg" ld-da) ""))
+         (_d5 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" lb-src "--arg" lb-dx) ""))
+         (_d6 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" lb-src "--arg" lb-da) ""))
+         (_mhp (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_2\"/{f=1} f && !done && $0==\"(ldur-d 0 0 11)\"{print; print \"(stur-d 0 0 11)\"; done=1; next} "
+                      "f && /^\\) nil \\(ev 1/{gsub(/\\(calls \\(35/, \"(calls (36\"); gsub(/ 32\\)/, \" 33)\"); f=0} {print}' '"
+                      ld-da "' > '" ld-heap "'")) ""))
+         (vj1 (sh/exec-cmd (list irv "--air-file" mx-j "--compiler" comp) ""))
+         (vj2 (sh/exec-cmd (list irv "--air-file" ma-j "--compiler" comp) ""))
+         (vbu (sh/exec-cmd (list irv "--air-file" br-u "--compiler" comp) ""))
+         (vtc (sh/exec-cmd (list irv "--air-file" ma-tc "--compiler" comp) ""))
+         (vhp (sh/exec-cmd (list irv "--air-file" ld-heap "--compiler" comp) ""))
+         (vclx (sh/exec-cmd (list irv "--air-file" cl-dx "--compiler" comp) ""))
+         (vcla (sh/exec-cmd (list irv "--air-file" cl-da "--compiler" comp) ""))
+         (vldx (sh/exec-cmd (list irv "--air-file" ld-dx "--compiler" comp) ""))
+         (vlda (sh/exec-cmd (list irv "--air-file" ld-da "--compiler" comp) ""))
+         (vlbx (sh/exec-cmd (list irv "--air-file" lb-dx "--compiler" comp) ""))
+         (vlba (sh/exec-cmd (list irv "--air-file" lb-da "--compiler" comp) "")))
+    (fx+ (ck (not (fx= (vec-ref vj1 0) 0)) "R5 Finding #1a: x86-64 CFG-join je 9999 clobber rejected" (cat (vec-ref vj1 1) (vec-ref vj1 2)))
+      (fx+ (ck (not (fx= (vec-ref vj2 0) 0)) "R5 Finding #1b: AArch64 CFG-join bcond eq 777 clobber rejected" (cat (vec-ref vj2 1) (vec-ref vj2 2)))
+        (fx+ (ck (and (fx= (vec-ref vclx 0) 0) (fx= (vec-ref vcla 0) 0)) "R5 Finding #2a: cl.aln closure-captured f64 unbox PASS (x64 & a64)" (cat (vec-ref vclx 1) (vec-ref vclx 2) (vec-ref vcla 1) (vec-ref vcla 2)))
+          (fx+ (ck (and (fx= (vec-ref vldx 0) 0) (fx= (vec-ref vlda 0) 0)) "R5 Finding #2b: ld.aln f64-vec-ref before bounds-check labels PASS (x64 & a64)" (cat (vec-ref vldx 1) (vec-ref vldx 2) (vec-ref vlda 1) (vec-ref vlda 2)))
+            (fx+ (ck (and (fx= (vec-ref vlbx 0) 0) (fx= (vec-ref vlba 0) 0)) "R5 Finding #2c: lb.aln f64+ before if PASS (x64 & a64)" (cat (vec-ref vlbx 1) (vec-ref vlbx 2) (vec-ref vlba 1) (vec-ref vlba 2)))
+              (fx+ (ck (not (fx= (vec-ref vtc 0) 0)) "R5 Finding #2d: AArch64 tc:576 store invalidation rejected" (cat (vec-ref vtc 1) (vec-ref vtc 2)))
+                (fx+ (ck (not (fx= (vec-ref vhp 0) 0)) "R5 Finding #3: heap store invalidates (load ...) token" (cat (vec-ref vhp 1) (vec-ref vhp 2)))
+                  (ck (not (fx= (vec-ref vbu 0) 0)) "R5 Finding #4: br unwritten frame slot (1 2 7)->(2 2 5 -16) rejected" (cat (vec-ref vbu 1) (vec-ref vbu 2))))))))))))
+
+;; R6 adversarial regression checks: catch-handler clobber `cr3_ATK` (x64 & a64), positive `cr.aln` (catch-return +
+;; Tier-2 call) & `ldr5.aln` (pre-store f64-vec-ref + f64-vec-set + Tier-2 call) on both targets, `pop_after`
+;; (`(2 2 5 -16)` after `(19 5)`), and a real slot-0/slot-1 swap mutation on passing `r5_ld_a64.airdump` (note:
+;; post-store heap loads passed in Tier-2 slots fail closed with `unmodeled AIR value`).
+(def- check-r6-regressions ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((f18-hdr (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                       "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                       "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"))
+         (cr-src (join-path work "r6_cr.aln"))
+         (ldr5-src (join-path work "r6_ldr5.aln"))
+         (cr-dx (join-path work "r6_cr_x64.airdump")) (cr-da (join-path work "r6_cr_a64.airdump"))
+         (cr-atk-x (join-path work "r6_cr3_atk_x64.airdump")) (cr-atk-a (join-path work "r6_cr3_atk_a64.airdump"))
+         (ldr5-dx (join-path work "r6_ldr5_x64.airdump")) (ldr5-da (join-path work "r6_ldr5_a64.airdump"))
+         (ld-da (join-path work "r5_ld_a64.airdump"))
+         (ld-swap (join-path work "r6_ld_swap_a64.airdump"))
+         (br-ok (join-path work "r2_br_ok.airdump"))
+         (pop-after (join-path work "r6_pop_after.airdump"))
+         (_wcr (write-file cr-src (cat f18-hdr
+                 "(def- g ((k i64)) -> i64 (if (fx> k 3) (return-val 99) (fx+ k 1)))\n"
+                 "(def- h ((k i64) (x f64)) -> f64\n"
+                 "  (let* ((y (f64+ x 1.0)) (r (catch-return (g k))))\n"
+                 "    (f64+ (f64 r) (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 y))))\n"
+                 "(def main () -> i64 !io (if (f64> (h 5 2.0) 0.0) 0 1))\n")))
+         (_wldr5 (write-file ldr5-src (cat f18-hdr
+                   "(def- h ((v !f64-vec)) -> f64\n"
+                   "  (let* ((a (f64-vec-ref v 0)) (v2 (f64-vec-set v 0 9.0)))\n"
+                   "    (f64+ 1.0 (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 a))))\n"
+                   "(def main () -> i64 !io (if (f64> (h (f64-vec-make 2 3.5)) 0.0) 0 1))\n")))
+         (_d1 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cr-src "--arg" cr-dx) ""))
+         (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cr-src "--arg" cr-da) ""))
+         (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ldr5-src "--arg" ldr5-dx) ""))
+         (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" ldr5-src "--arg" ldr5-da) ""))
+         (_mcrx (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && /^\\(15 0 /{h=$3; sub(/\\)$/, \"\", h)} "
+                       "f && !done && h!=\"\" && $0==\"(0 \" h \")\"{print; print \"(142 5 -40 0)\"; done=1; next} "
+                       "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (79\"); gsub(/ 77\\)/, \" 78)\"); gsub(/ 75\\)/, \" 76)\"); gsub(/ 74\\)/, \" 75)\"); f=0} {print}' '"
+                       cr-dx "' > '" cr-atk-x "'")) ""))
+         (_mcra (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && /^\\(adr-lbl [0-9]+ /{h=$3; sub(/\\)$/, \"\", h)} "
+                       "f && !done && h!=\"\" && $0==\"(lbl \" h \")\"{print; print \"(stur-x 31 29 -144)\"; done=1; next} "
+                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(84/, \"(calls (85\"); gsub(/ 83\\)/, \" 84)\"); gsub(/ 81\\)/, \" 82)\"); f=0} {print}' '"
+                       cr-da "' > '" cr-atk-a "'")) ""))
+         (_mpop (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_lam_0\"/{in_fn=1} in_fn && !d1 && $0==\"(12 4 8)\"{print \"(12 4 24)\"; d1=1; next} "
+                       "in_fn && !d2 && $0==\"(1 2 7)\"{print \"(3 5 -16 7)\"; d2=1; next} "
+                       "in_fn && !d3 && $0==\"(19 5)\"{print; print \"(2 2 5 -16)\"; d3=1; next} "
+                       "in_fn && /^\\)/{in_fn=0} {print}' '" br-ok "' > '" pop-after "'")) ""))
+         (_mswp (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_2\"/{f=1} f && !done && $0==\"(stp-d-off 0 24 31 0)\"{print \"(stp-d-off 24 0 31 0)\"; done=1; next} "
+                       "f && /^\\)/{f=0} {print}' '" ld-da "' > '" ld-swap "'")) ""))
+         (vcrx (sh/exec-cmd (list irv "--air-file" cr-dx "--compiler" comp) ""))
+         (vcra (sh/exec-cmd (list irv "--air-file" cr-da "--compiler" comp) ""))
+         (vatkx (sh/exec-cmd (list irv "--air-file" cr-atk-x "--compiler" comp) ""))
+         (vatka (sh/exec-cmd (list irv "--legacy-dump" "--air-file" cr-atk-a "--compiler" comp) ""))
+         (vl5x (sh/exec-cmd (list irv "--air-file" ldr5-dx "--compiler" comp) ""))
+         (vl5a (sh/exec-cmd (list irv "--air-file" ldr5-da "--compiler" comp) ""))
+         (vpop (sh/exec-cmd (list irv "--air-file" pop-after "--compiler" comp) ""))
+         (vswp (sh/exec-cmd (list irv "--air-file" ld-swap "--compiler" comp) "")))
+    (fx+ (ck (and (not (fx= (vec-ref vatkx 0) 0)) (s/contains (cat (vec-ref vatkx 1) (vec-ref vatkx 2)) "expected '(fadd"))
+           "R6 Finding #1a: x86-64 cr3_ATK catch-handler clobber (142 5 -40 0) rejected" (cat (vec-ref vatkx 1) (vec-ref vatkx 2)))
+      (fx+ (ck (and (not (fx= (vec-ref vatka 0) 0)) (s/contains (cat (vec-ref vatka 1) (vec-ref vatka 2)) "expected '(fadd"))
+             "R6 Finding #1b: AArch64 cr3_ATK catch-handler clobber (stur-x 31 29 -144) rejected" (cat (vec-ref vatka 1) (vec-ref vatka 2)))
+        (fx+ (ck (and (fx= (vec-ref vcrx 0) 0) (fx= (vec-ref vcra 0) 0))
+               "R6 Finding #2a+b: cr.aln catch-return + Tier-2 call PASS (x64 & a64)"
+               (cat (vec-ref vcrx 1) (vec-ref vcrx 2) (vec-ref vcra 1) (vec-ref vcra 2)))
+          (fx+ (ck (and (fx= (vec-ref vl5x 0) 0) (fx= (vec-ref vl5a 0) 0))
+                 "R6 Finding #2c: ldr5.aln pre-store f64-vec-ref + f64-vec-set + Tier-2 call PASS (x64 & a64)"
+                 (cat (vec-ref vl5x 1) (vec-ref vl5x 2) (vec-ref vl5a 1) (vec-ref vl5a 2)))
+            (fx+ (ck (not (fx= (vec-ref vpop 0) 0))
+                   "R6 Finding #3: pop_after (2 2 5 -16) after (19 5) rejected" (cat (vec-ref vpop 1) (vec-ref vpop 2)))
+              (ck (and (not (fx= (vec-ref vswp 0) 0)) (s/contains (cat (vec-ref vswp 1) (vec-ref vswp 2)) "expected '(load param:v 11)'"))
+                "R6 Finding #4: swapped slot-0/slot-1 load sources on passing ld.a rejected" (cat (vec-ref vswp 1) (vec-ref vswp 2))))))))))
+
+;; R7 adversarial regression checks: aliased frame-store negatives (`al_add`, `al_sub` on x64; `a_alias` on a64),
+;; poisoned `cc:C` call-ordinal negatives (`ccatk` on x64 & a64), and immutable boxed-f64 unbox positives (`g2.aln`,
+;; `cc.aln` on both x64 & a64).
+(def- check-r7-regressions ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((f18-hdr (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                       "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                       "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"
+                       "(def c ((k i64)) -> f64 (if (fx<= k 0) 0.5 (f64+ 1.0 (c (fx- k 1)))))\n"))
+         (cr-dx (join-path work "r6_cr_x64.airdump")) (cr-da (join-path work "r6_cr_a64.airdump"))
+         (al-add (join-path work "r7_al_add.airdump")) (al-sub (join-path work "r7_al_sub.airdump"))
+         (a-alias (join-path work "r7_a_alias.airdump"))
+         (g2-src (join-path work "r7_g2.aln")) (cc-src (join-path work "r7_cc.aln"))
+         (g2-dx (join-path work "r7_g2_x64.airdump")) (g2-da (join-path work "r7_g2_a64.airdump"))
+         (cc-dx (join-path work "r7_cc_x64.airdump")) (cc-da (join-path work "r7_cc_a64.airdump"))
+         (cc-atk-x (join-path work "r7_ccatk_x64.airdump")) (cc-atk-a (join-path work "r7_ccatk_a64.airdump"))
+         (_wg2 (write-file g2-src (cat f18-hdr
+                 "(def- h ((k i64)) -> f64\n"
+                 "  (let* ((v0 (c k)) (v2 (c 2)))\n"
+                 "    (f64+ v2 (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 v0))))\n"
+                 "(def main () -> i64 !io (if (f64> (h 5) 0.0) 0 1))\n")))
+         (_wcc (write-file cc-src (cat f18-hdr
+                 "(def- h ((k i64)) -> f64\n"
+                 "  (let* ((v0 (c k)) (v1 (if (fx> k 3) (c 1) 0.0)) (v2 (c 2)))\n"
+                 "    (f64+ (f64+ v1 v2) (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 v0))))\n"
+                 "(def main () -> i64 !io (if (f64> (h 5) 0.0) 0 1))\n")))
+         (_d1 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" g2-src "--arg" g2-dx) ""))
+         (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" g2-src "--arg" g2-da) ""))
+         (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-dx) ""))
+         (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-da) ""))
+         (_madd (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -48)\"; print \"(11 0 8)\"; print \"(3 0 0 11)\"; done=1; next} "
+                       "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (81\"); gsub(/ 77\\)/, \" 80)\"); gsub(/ 75\\)/, \" 78)\"); gsub(/ 74\\)/, \" 77)\"); f=0} {print}' '"
+                       cr-dx "' > '" al-add "'")) ""))
+         (_msub (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(3 5 -56 11)\"{print; print \"(14 0 5 -32)\"; print \"(12 0 8)\"; print \"(3 0 0 11)\"; done=1; next} "
+                       "f && /^\\)/{gsub(/\\(calls \\(78/, \"(calls (81\"); gsub(/ 77\\)/, \" 80)\"); gsub(/ 75\\)/, \" 78)\"); gsub(/ 74\\)/, \" 77)\"); f=0} {print}' '"
+                       cr-dx "' > '" al-sub "'")) ""))
+         (_maal (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stur-d 30 29 -144)\"{print; print \"(movz 10 144 0)\"; print \"(sub-r 9 29 10)\"; print \"(str-x 31 9 0)\"; done=1; next} "
+                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(84/, \"(calls (87\"); gsub(/ 83\\)/, \" 86)\"); gsub(/ 81\\)/, \" 84)\"); f=0} {print}' '"
+                       cr-da "' > '" a-alias "'")) ""))
+         (_mccx (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(9 \\\"xfn_192\\\")\"{c++; if(c==3){print; print \"(1 14 0)\"; done=1; next}} "
+                       "f && /^\\)/{gsub(/\\(calls \\(57/, \"(calls (58\"); gsub(/ 56\\)/, \" 57)\"); gsub(/ 54\\)/, \" 55)\"); gsub(/ 52\\)/, \" 53)\"); f=0} {print}' '"
+                       cc-dx "' > '" cc-atk-x "'")) ""))
+         (_mcca (sh/exec-cmd (list "/bin/sh" "-c"
+                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && $0==\"(lbl 23)\"{j=1} f && j && !done && $0==\"(bl \\\"xfn_2\\\")\"{print; print \"(mov-rr 20 0)\"; done=1; next} "
+                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(50/, \"(calls (51\"); gsub(/ 49\\)/, \" 50)\"); f=0} {print}' '"
+                       cc-da "' > '" cc-atk-a "'")) ""))
+         (vadd (sh/exec-cmd (list irv "--air-file" al-add "--compiler" comp) ""))
+         (vsub (sh/exec-cmd (list irv "--air-file" al-sub "--compiler" comp) ""))
+         (vaal (sh/exec-cmd (list irv "--legacy-dump" "--air-file" a-alias "--compiler" comp) ""))
+         (vg2x (sh/exec-cmd (list irv "--air-file" g2-dx "--compiler" comp) ""))
+         (vg2a (sh/exec-cmd (list irv "--air-file" g2-da "--compiler" comp) ""))
+         (vccx (sh/exec-cmd (list irv "--air-file" cc-dx "--compiler" comp) ""))
+         (vcca (sh/exec-cmd (list irv "--air-file" cc-da "--compiler" comp) ""))
+         (vcatkx (sh/exec-cmd (list irv "--air-file" cc-atk-x "--compiler" comp) ""))
+         (vcatka (sh/exec-cmd (list irv "--legacy-dump" "--air-file" cc-atk-a "--compiler" comp) "")))
+    (fx+ (ck (and (not (fx= (vec-ref vadd 0) 0)) (s/contains (cat (vec-ref vadd 1) (vec-ref vadd 2)) "expected '(fadd"))
+           "R7 Finding #1a: x86-64 al_add aliased frame clobber rejected" (cat (vec-ref vadd 1) (vec-ref vadd 2)))
+      (fx+ (ck (and (not (fx= (vec-ref vsub 0) 0)) (s/contains (cat (vec-ref vsub 1) (vec-ref vsub 2)) "expected '(fadd"))
+             "R7 Finding #1b: x86-64 al_sub aliased frame clobber rejected" (cat (vec-ref vsub 1) (vec-ref vsub 2)))
+        (fx+ (ck (and (not (fx= (vec-ref vaal 0) 0)) (s/contains (cat (vec-ref vaal 1) (vec-ref vaal 2)) "expected '(fadd"))
+               "R7 Finding #1c: AArch64 a_alias movz+sub-r+str-x frame clobber rejected" (cat (vec-ref vaal 1) (vec-ref vaal 2)))
+          (fx+ (ck (and (not (fx= (vec-ref vcatkx 0) 0)) (s/contains (cat (vec-ref vcatkx 1) (vec-ref vcatkx 2)) "expected '(load call:c#0 3)'"))
+                 "R7 Finding #2a: x86-64 ccatk poisoned cc:C ordinal swap rejected" (cat (vec-ref vcatkx 1) (vec-ref vcatkx 2)))
+            (fx+ (ck (and (not (fx= (vec-ref vcatka 0) 0)) (s/contains (cat (vec-ref vcatka 1) (vec-ref vcatka 2)) "expected '(load call:c#0 3)'"))
+                   "R7 Finding #2b: AArch64 ccatk poisoned cc:C ordinal swap rejected" (cat (vec-ref vcatka 1) (vec-ref vcatka 2)))
+              (fx+ (ck (and (fx= (vec-ref vg2x 0) 0) (fx= (vec-ref vg2a 0) 0))
+                     "R7 Finding #3a: g2.aln immutable boxed-f64 unbox after call PASS (x64 & a64)"
+                     (cat (vec-ref vg2x 1) (vec-ref vg2x 2) (vec-ref vg2a 1) (vec-ref vg2a 2)))
+                (ck (and (fx= (vec-ref vccx 0) 0) (fx= (vec-ref vcca 0) 0))
+                  "R7 Finding #3b: cc.aln immutable boxed-f64 unbox across join PASS (x64 & a64)"
+                  (cat (vec-ref vccx 1) (vec-ref vccx 2) (vec-ref vcca 1) (vec-ref vcca 2)))))))))))
+
+;; R8 adversarial regression checks: AArch64 `add-r` reg-31=`xzr` negatives (`xzr.a`, `xzrc.a`), path-sensitive AIR
+;; call-ordinal positive (`ord.aln` on x64 & a64) + swap negatives (`ordatk.x`, `ordatk.a`), `f64clean` box-payload
+;; store negatives (`box3.x`, `box3.a`), and nested `catch-return` positive (`ncr.aln`) + inner-to-outer handler
+;; clobber negatives (`ncratk.x`, `ncratk.a`).
+(def- check-r8-regressions ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((f18-hdr (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                       "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                       "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"))
+         (g2-dx (join-path work "r7_g2_x64.airdump")) (g2-da (join-path work "r7_g2_a64.airdump"))
+         (ord-src (join-path work "r8_ord.aln")) (ncr-src (join-path work "r8_ncr.aln"))
+         (ord-dx (join-path work "r8_ord_x64.airdump")) (ord-da (join-path work "r8_ord_a64.airdump"))
+         (ord-atk-x (join-path work "r8_ordatk_x64.airdump")) (ord-atk-a (join-path work "r8_ordatk_a64.airdump"))
+         (xzr-a (join-path work "r8_xzr_a64.airdump")) (xzrc-a (join-path work "r8_xzrc_a64.airdump"))
+         (box3-x (join-path work "r8_box3_x64.airdump")) (box3-a (join-path work "r8_box3_a64.airdump"))
+         (ncr-dx (join-path work "r8_ncr_x64.airdump")) (ncr-da (join-path work "r8_ncr_a64.airdump"))
+         (ncr-atk-x (join-path work "r8_ncratk_x64.airdump")) (ncr-atk-a (join-path work "r8_ncratk_a64.airdump"))
+         (_wo (write-file ord-src (cat f18-hdr
+                "(def c ((k i64)) -> f64 (if (fx<= k 0) 0.5 (f64+ 1.0 (c (fx- k 1)))))\n"
+                "(def- h ((k i64)) -> f64\n"
+                "  (if (fx> k 3) (f64+ (c 1) 0.0)\n"
+                "    (let* ((va (c k)) (vb (c 3)))\n"
+                "      (f64+ vb (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 va)))))\n"
+                "(def main () -> i64 !io (if (f64> (h 2) 0.0) 0 1))\n")))
+         (_wn (write-file ncr-src (cat f18-hdr
+                "(def- g ((k i64)) -> i64 (if (fx> k 3) (return-val 99) (fx+ k 1)))\n"
+                "(def- h ((k i64) (x f64)) -> f64\n"
+                "  (let* ((y (f64+ x 1.0))\n"
+                "         (r (catch-return (let ((r1 (catch-return (g k)))) (fx+ r1 (g (fx+ k 1)))))))\n"
+                "    (f64+ (f64 r) (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 y))))\n"
+                "(def main () -> i64 !io (if (f64> (h 5 2.0) 0.0) 0 1))\n")))
+         (_d1 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ord-src "--arg" ord-dx) ""))
+         (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" ord-src "--arg" ord-da) ""))
+         (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ncr-src "--arg" ncr-dx) ""))
+         (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" ncr-src "--arg" ncr-da) ""))
+         (_mx1 (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stp-d-off 24 25 31 0)\"{print \"(movz 10 48 0)\"; print \"(add-r 9 31 10)\"; print \"(str-d 24 9 0)\"; print \"(ldur-d 24 29 -64)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (40\"); gsub(/ 35\\)/, \" 39)\"); f=0} {print}' '" g2-da "' > '" xzr-a "'")) ""))
+         (_mx2 (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(stp-d-off 24 25 31 0)\"{print \"(movz 10 48 0)\"; print \"(add-r 9 10 31)\"; print \"(str-d 24 9 0)\"; print \"(ldur-d 24 29 -64)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (40\"); gsub(/ 35\\)/, \" 39)\"); f=0} {print}' '" g2-da "' > '" xzrc-a "'")) ""))
+         (_mox (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(2 0 14 3)\"; done=1; next} f && /^\\)/{f=0} {print}' '" ord-dx "' > '" ord-atk-x "'")) ""))
+         (_moa (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(ldur-d 25 20 3)\"; done=1; next} f && /^\\)/{f=0} {print}' '" ord-da "' > '" ord-atk-a "'")) ""))
+         (_mbx (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(3 3 3 11)\"; print; done=1; next} "
+                      "f && /^\\)/{gsub(/\\(calls \\(42/, \"(calls (43\"); gsub(/ 37\\)/, \" 38)\"); gsub(/ 39\\)/, \" 40)\"); gsub(/ 41\\)/, \" 42)\"); f=0} {print}' '" g2-dx "' > '" box3-x "'")) ""))
+         (_mba (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" g2-da "' > '" box3-a "'")) ""))
+         (_mnx (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_193\"/{f=1} f && /^\\(15 0 /{hl=$3; sub(/\\)$/, \"\", hl)} f && hl!=\"\" && $0==\"(0 \" hl \")\"{h=1} f && h && !done && $0==\"(1 3 0)\"{print; print \"(142 5 -48 0)\"; print \"(4 7 8)\"; print \"(9 \\\"xfn_192\\\")\"; print \"(7 \" hl \")\"; done=1; next} "
+                      "f && /^\\)/{gsub(/\\(calls \\(117/, \"(calls (121\"); gsub(/ 113\\)/, \" 117)\"); gsub(/ 114\\)/, \" 118)\"); gsub(/ 116\\)/, \" 120)\"); f=0} {print}' '" ncr-dx "' > '" ncr-atk-x "'")) ""))
+         (_mna (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(lbl 15)\"{print; print \"(stur-x 31 29 -144)\"; print \"(bl \\\"xfn_2\\\")\"; print \"(b 15)\"; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(125/, \"(calls (128\"); gsub(/ 122\\)/, \" 125)\"); gsub(/ 124\\)/, \" 127)\"); f=0} {print}' '" ncr-da "' > '" ncr-atk-a "'")) ""))
+         (vx1 (sh/exec-cmd (list irv "--legacy-dump" "--air-file" xzr-a "--compiler" comp) ""))
+         (vx2 (sh/exec-cmd (list irv "--legacy-dump" "--air-file" xzrc-a "--compiler" comp) ""))
+         (vox (sh/exec-cmd (list irv "--air-file" ord-dx "--compiler" comp) ""))
+         (voa (sh/exec-cmd (list irv "--air-file" ord-da "--compiler" comp) ""))
+         (voax (sh/exec-cmd (list irv "--air-file" ord-atk-x "--compiler" comp) ""))
+         (voaa (sh/exec-cmd (list irv "--air-file" ord-atk-a "--compiler" comp) ""))
+         (vbx (sh/exec-cmd (list irv "--air-file" box3-x "--compiler" comp) ""))
+         (vba (sh/exec-cmd (list irv "--legacy-dump" "--air-file" box3-a "--compiler" comp) ""))
+         (vnx (sh/exec-cmd (list irv "--air-file" ncr-dx "--compiler" comp) ""))
+         (vna (sh/exec-cmd (list irv "--air-file" ncr-da "--compiler" comp) ""))
+         (vnax (sh/exec-cmd (list irv "--air-file" ncr-atk-x "--compiler" comp) ""))
+         (vnaa (sh/exec-cmd (list irv "--legacy-dump" "--air-file" ncr-atk-a "--compiler" comp) "")))
+    (fx+ (ck (and (not (fx= (vec-ref vx1 0) 0)) (s/contains (cat (vec-ref vx1 1) (vec-ref vx1 2)) "expected 'imm:4625478292286210048'"))
+           "R8 Finding #1a: AArch64 xzr.a (add-r 9 31 10) reg-31=xzr rejected" (cat (vec-ref vx1 1) (vec-ref vx1 2)))
+      (fx+ (ck (and (not (fx= (vec-ref vx2 0) 0)) (s/contains (cat (vec-ref vx2 1) (vec-ref vx2 2)) "expected 'imm:4625478292286210048'"))
+             "R8 Finding #1b: AArch64 xzrc.a (add-r 9 10 31) reg-31=xzr rejected" (cat (vec-ref vx2 1) (vec-ref vx2 2)))
+        (fx+ (ck (and (fx= (vec-ref vox 0) 0) (fx= (vec-ref voa 0) 0))
+               "R8 Finding #2a: ord.aln path-sensitive AIR call-ordinal positive PASS (x64 & a64)"
+               (cat (vec-ref vox 1) (vec-ref vox 2) (vec-ref voa 1) (vec-ref voa 2)))
+          (fx+ (ck (and (not (fx= (vec-ref voax 0) 0)) (s/contains (cat (vec-ref voax 1) (vec-ref voax 2)) "expected '(load call:c#0 3)'"))
+                 "R8 Finding #2b: x86-64 ordatk.x call-ordinal swap rejected" (cat (vec-ref voax 1) (vec-ref voax 2)))
+            (fx+ (ck (and (not (fx= (vec-ref voaa 0) 0)) (s/contains (cat (vec-ref voaa 1) (vec-ref voaa 2)) "expected '(load call:c#0 3)'"))
+                   "R8 Finding #2c: AArch64 ordatk.a call-ordinal swap rejected" (cat (vec-ref voaa 1) (vec-ref voaa 2)))
+              (fx+ (ck (and (not (fx= (vec-ref vbx 0) 0)) (s/contains (cat (vec-ref vbx 1) (vec-ref vbx 2)) "expected '(load call:c#0 3)'"))
+                     "R8 Finding #3a: x86-64 box3.x [base+3] store clears f64clean rejected" (cat (vec-ref vbx 1) (vec-ref vbx 2)))
+                (fx+ (ck (and (not (fx= (vec-ref vba 0) 0)) (s/contains (cat (vec-ref vba 1) (vec-ref vba 2)) "expected '(load call:c#0 3)'"))
+                       "R8 Finding #3b: AArch64 box3.a [base+3] store clears f64clean rejected" (cat (vec-ref vba 1) (vec-ref vba 2)))
+                  (fx+ (ck (and (fx= (vec-ref vnx 0) 0) (fx= (vec-ref vna 0) 0))
+                         "R8 Finding #4a: ncr.aln nested catch-return positive PASS (x64 & a64)"
+                         (cat (vec-ref vnx 1) (vec-ref vnx 2) (vec-ref vna 1) (vec-ref vna 2)))
+                    (fx+ (ck (and (not (fx= (vec-ref vnax 0) 0)) (s/contains (cat (vec-ref vnax 1) (vec-ref vnax 2)) "expected '(fadd"))
+                           "R8 Finding #4b: x86-64 nested catch-return inner->outer handler clobber rejected" (cat (vec-ref vnax 1) (vec-ref vnax 2)))
+                      (ck (and (not (fx= (vec-ref vnaa 0) 0)) (s/contains (cat (vec-ref vnaa 1) (vec-ref vnaa 2)) "expected '(fadd"))
+                        "R8 Finding #4c: AArch64 nested catch-return inner->outer handler clobber rejected" (cat (vec-ref vnaa 1) (vec-ref vnaa 2))))))))))))))
+
+;; R9 adversarial regression checks: separate `rtcall:`/`rcc:` namespace for runtime calls (`rf.aln` positive on x64 &
+;; a64 + `rfatk.x`/`rfatk.a` negatives), and `rtcall:rt_alloc` fresh-alloc gating (`rb.aln` positive + `rbatk.x`/`rbatk.a`
+;; negatives with user `rt_alloc_q`).
+(def- check-r9-regressions ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((f18-hdr (cat "(def- f18 ((n i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+                       "           (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64) (a16 f64) (a17 f64)) -> f64\n"
+                       "  (if (fx<= n 0) (f64+ a0 (f64+ a15 (f64+ a16 a17))) (f18 (fx- n 1) a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17)))\n"))
+         (rf-src (join-path work "r9_rf.aln")) (rb-src (join-path work "r9_rb.aln"))
+         (rf-dx (join-path work "r9_rf_x64.airdump")) (rf-da (join-path work "r9_rf_a64.airdump"))
+         (rf-atk-x (join-path work "r9_rfatk_x64.airdump")) (rf-atk-a (join-path work "r9_rfatk_a64.airdump"))
+         (rb-dx (join-path work "r9_rb_x64.airdump")) (rb-da (join-path work "r9_rb_a64.airdump"))
+         (rb-atk-x (join-path work "r9_rbatk_x64.airdump")) (rb-atk-a (join-path work "r9_rbatk_a64.airdump"))
+         (_wrf (write-file rf-src (cat f18-hdr
+                 "(def rt_b_str ((k i64)) -> f64 (if (fx<= k 0) 0.5 (f64+ 1.0 (rt_b_str (fx- k 1)))))\n"
+                 "(def- h ((k i64)) -> f64\n"
+                 "  (let* ((s (str k)) (va (rt_b_str k)) (vb (rt_b_str 3)))\n"
+                 "    (f64+ (f64 (len s)) (f64+ vb (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 va)))))\n"
+                 "(def main () -> i64 !io (if (f64> (h 2) 0.0) 0 1))\n")))
+         (_wrb (write-file rb-src (cat f18-hdr
+                 "(def rt_alloc_q (k) (if (fx<= k 0) 0.5 (f64+ 1.0 (rt_alloc_q (fx- k 1)))))\n"
+                 "(def- h ((k i64)) -> f64\n"
+                 "  (let* ((v0 (rt_alloc_q k)) (v1 (rt_alloc_q 1)))\n"
+                 "    (f64+ v1 (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 v0))))\n"
+                 "(def main () -> i64 !io (if (f64> (h 5) 0.0) 0 1))\n")))
+         (_d1 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" rf-src "--arg" rf-dx) ""))
+         (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" rf-src "--arg" rf-da) ""))
+         (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" rb-src "--arg" rb-dx) ""))
+         (_d4 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" rb-src "--arg" rb-da) ""))
+         (_mfx (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(2 0 14 3)\"; done=1; next} f && /^\\)/{f=0} {print}' '" rf-dx "' > '" rf-atk-x "'")) ""))
+         (_mfa (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(ldur-d 25 20 3)\"; done=1; next} f && /^\\)/{f=0} {print}' '" rf-da "' > '" rf-atk-a "'")) ""))
+         (_mbx (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk '/^\\(\"xfn_193\"/{f=1} f && !done && $0==\"(2 0 3 3)\"{print \"(3 3 3 11)\"; print; done=1; next} "
+                      "f && /^\\)/{gsub(/\\(calls \\(42/, \"(calls (43\"); gsub(/ 37\\)/, \" 38)\"); gsub(/ 39\\)/, \" 40)\"); gsub(/ 41\\)/, \" 42)\"); f=0} {print}' '" rb-dx "' > '" rb-atk-x "'")) ""))
+         (_mba (sh/exec-cmd (list "/bin/sh" "-c"
+                 (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
+                      "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" rb-da "' > '" rb-atk-a "'")) ""))
+         (vfx (sh/exec-cmd (list irv "--air-file" rf-dx "--compiler" comp) ""))
+         (vfa (sh/exec-cmd (list irv "--air-file" rf-da "--compiler" comp) ""))
+         (vfax (sh/exec-cmd (list irv "--air-file" rf-atk-x "--compiler" comp) ""))
+         (vfaa (sh/exec-cmd (list irv "--air-file" rf-atk-a "--compiler" comp) ""))
+         (vbx (sh/exec-cmd (list irv "--air-file" rb-dx "--compiler" comp) ""))
+         (vba (sh/exec-cmd (list irv "--air-file" rb-da "--compiler" comp) ""))
+         (vbax (sh/exec-cmd (list irv "--air-file" rb-atk-x "--compiler" comp) ""))
+         (vbaa (sh/exec-cmd (list irv "--legacy-dump" "--air-file" rb-atk-a "--compiler" comp) "")))
+    (fx+ (ck (and (fx= (vec-ref vfx 0) 0) (fx= (vec-ref vfa 0) 0))
+           "R9 Finding #1a: rf.aln user rt_b_str isolated from runtime rt_b_str PASS (x64 & a64)"
+           (cat (vec-ref vfx 1) (vec-ref vfx 2) (vec-ref vfa 1) (vec-ref vfa 2)))
+      (fx+ (ck (and (not (fx= (vec-ref vfax 0) 0)) (s/contains (cat (vec-ref vfax 1) (vec-ref vfax 2)) "rtcall:rt_b_str#0"))
+             "R9 Finding #1b: x86-64 rfatk.x runtime/user call-name collision swap rejected" (cat (vec-ref vfax 1) (vec-ref vfax 2)))
+        (fx+ (ck (and (not (fx= (vec-ref vfaa 0) 0)) (s/contains (cat (vec-ref vfaa 1) (vec-ref vfaa 2)) "rtcall:rt_b_str#0"))
+               "R9 Finding #1c: AArch64 rfatk.a runtime/user call-name collision swap rejected" (cat (vec-ref vfaa 1) (vec-ref vfaa 2)))
+          (fx+ (ck (and (fx= (vec-ref vbx 0) 0) (fx= (vec-ref vba 0) 0))
+                 "R9 Finding #2a: rb.aln user rt_alloc_q positive PASS (x64 & a64)"
+                 (cat (vec-ref vbx 1) (vec-ref vbx 2) (vec-ref vba 1) (vec-ref vba 2)))
+            (fx+ (ck (and (not (fx= (vec-ref vbax 0) 0)) (s/contains (cat (vec-ref vbax 1) (vec-ref vbax 2)) "expected '(load call:rt_alloc_q#0 3)'"))
+                   "R9 Finding #2b: x86-64 rbatk.x user rt_alloc_q box-store bypass rejected" (cat (vec-ref vbax 1) (vec-ref vbax 2)))
+              (ck (and (not (fx= (vec-ref vbaa 0) 0)) (s/contains (cat (vec-ref vbaa 1) (vec-ref vbaa 2)) "expected '(load call:rt_alloc_q#0 3)'"))
+                "R9 Finding #2c: AArch64 rbatk.a user rt_alloc_q box-store bypass rejected" (cat (vec-ref vbaa 1) (vec-ref vbaa 2))))))))))
+
+;; Build source exercising AArch64 raw-mv `(error ...)`, `return-val` (`h.catch-ret`) in MV, and 2 cold B3 f64 sinks.
+(def- w13b-r10-irv-src () -> str
+  (cat
+    "(def- mv-err ((n i64)) -> (values i64 i64)\n"
+    "  (if (fx< n 0) (error \"neg\") (values n (fx+ n 1))))\n"
+    "(def- mv-cret ((n i64)) -> (values i64 i64)\n"
+    "  (if (fx< n 0) (return-val (values 1 2)) (values n (fx+ n 1))))\n"
+    "(def- mv-cret1 ((n i64)) -> (values i64 i64)\n"
+    "  (if (fx< n 0) (return-val 99) (values n (fx+ n 1))))\n"
+    "(def- id-any ((v any)) -> any v)\n"
+    "(def- need-i64-a ((n i64)) -> i64 (fx+ n 1))\n"
+    "(def- need-i64-b ((n i64)) -> i64 (fx+ n 2))\n"
+    "(def- b3-dup ((a f64) (b f64) (k i64)) -> i64\n"
+    "  (let ((x (id-any (f64+ a b))))\n"
+    "    (if (fx= k 0) 10 (if (fx= k 1) (need-i64-a x) (need-i64-b x)))))\n"
+    "(def main () -> i64\n"
+    "  (mv-let (a b) (mv-err 5)\n"
+    "    (fx+ (fx+ a b)\n"
+    "      (fx+ (catch-return (mv-let (c d) (mv-cret 3) (fx+ c d)))\n"
+    "        (fx+ (catch-return (mv-let (e f) (mv-cret1 -1) (fx+ e f)))\n"
+    "             (b3-dup 1.0 2.0 0))))))\n"))
+
+;; Build source exercising `blk-ref`/`sw-arm` 8-f64 + 9th-val param safety and IPA (`ipa-ret-sroa` + `ipa-spec-hof`) >8 f64.
+(def- w13b-r10-ipa-src () -> str
+  (cat
+    "(struct pt2 ((x f64) (y f64)))\n"
+    "(def- idf ((z f64)) -> f64 (f64+ z 1.0))\n"
+    "(def- f8-bref ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (flag bool)) -> (values f64 any)\n"
+    "  (let ((s (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) (idf a8))))))\n"
+    "    (values s (if flag a8 \"hi\"))))\n"
+    "(def- f8-sw ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (k i64)) -> (values f64 any)\n"
+    "  (let ((s (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) (idf a8)))))\n"
+    "        (v (case k ((0) a8) ((1) \"a\") ((2) \"b\") (else \"c\"))))\n"
+    "    (values s v)))\n"
+    "(def- churn ((n i64) (acc list)) -> i64\n"
+    "  (if (fx<= n 0) (len acc) (churn (fx- n 1) (cons (cat \"x\" (str n)) acc))))\n"
+    "(def- mix-g9-f20\n"
+    "  ((g0 i64) (g1 str) (g2 i64) (g3 str) (g4 i64) (g5 str) (g6 i64) (g7 str) (g8 i64)\n"
+    "   (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "   (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "   (a16 f64) (a17 f64) (a18 f64) (a19 f64)) -> (values i64 f64 str f64)\n"
+    "  (let* ((junk (list g1 g3 g5 g7 (cat g1 g7)))\n"
+    "         (gs (fx+ g0 (fx+ g2 (fx+ g4 (fx+ g6 (fx+ g8 (len junk)))))))\n"
+    "         (fs1 (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7))))\n"
+    "         (fs2 (f64+ (f64+ (f64+ a8 a9) (f64+ a10 a11)) (f64+ (f64+ a12 a13) (f64+ a14 a15))))\n"
+    "         (fs3 (f64+ (f64+ a16 a17) (f64+ a18 a19))))\n"
+    "    (values gs (f64+ fs1 fs2) (cat g1 (cat \":\" g7)) fs3)))\n"
+    "(def- mk-pt10-gc ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64) (k i64)) -> pt2\n"
+    "  (let ((c (churn k nil)))\n"
+    "    (make-pt2 (f64+ (f64+ a0 a1) (f64+ a2 (f64+ a3 (f64+ a4 (f64 c)))))\n"
+    "              (f64+ (f64+ a5 a6) (f64+ a7 (f64+ a8 a9))))))\n"
+    "(def- inc ((k i64)) -> i64 (fx+ k 1))\n"
+    "(def- hof10 ((f (fn (i64) i64)) (n i64)\n"
+    "             (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64)) -> f64\n"
+    "  (if (fx<= n 0)\n"
+    "    (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) (f64+ a8 a9))))\n"
+    "    (hof10 f (fx- (funcall f n) 2) (f64+ a0 1.0) a1 a2 a3 a4 a5 a6 a7 a8 a9)))\n"
+    "(def main () -> i64 !io\n"
+    "  (mv-let (s1 v1) (f8-bref 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 t)\n"
+    "    (mv-let (s2 v2) (f8-sw 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 0)\n"
+    "      (mv-let (gs f12 tag f3)\n"
+    "        (mix-g9-f20 1 \"aa\" 2 \"bb\" 3 \"cc\" 4 \"dd\" 5\n"
+    "                    1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0)\n"
+    "        (let* ((p (mk-pt10-gc 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 10.1 80))\n"
+    "               (h (hof10 inc 5 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 10.1))\n"
+    "               (tot (f64+ (f64+ f12 f3) (f64+ (f64 (fx+ gs (len tag))) (f64+ (f64+ (pt2-x p) (pt2-y p)) h)))))\n"
+    "          (progn (print (cat \"s1=\" (str s1) \" v1=\" (str v1) \" s2=\" (str s2) \" v2=\" (str v2) \" tot=\" (str tot))) 0))))))\n"))
+
+;; Build source exercising two cold B3 f64 error sinks (portable across x86-64, AArch64, and wasm32).
+(def- w13b-r10-b3-src () -> str
+  (cat
+    "(def- id-any ((v any)) -> any v)\n"
+    "(def- need-i64-a ((n i64)) -> i64 (fx+ n 1))\n"
+    "(def- need-i64-b ((n i64)) -> i64 (fx+ n 2))\n"
+    "(def- b3-dup ((a f64) (b f64) (k i64)) -> i64\n"
+    "  (let ((x (id-any (f64+ a b))))\n"
+    "    (if (fx= k 0) 10 (if (fx= k 1) (need-i64-a x) (need-i64-b x)))))\n"
+    "(def main () -> i64 (b3-dup 1.0 2.0 0))\n"))
+
+;; Build source exercising a 10-f64 raw-f64-v2 + raw-mv IPA ret-sroa clone twinned by W13-C (`__air_u___ipa_ret_*`).
+(def- w13b-r10-twin-src () -> str
+  (cat
+    "(struct Soil4 ((a f64) (b f64) (c f64) (d f64)))\n"
+    "(def big8v (a b c d e f g h)\n"
+    "  (if (fx> a 1000000000) (big8v (fx- a 1) b c d e f g h)\n"
+    "    (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))))\n"
+    "(def- leaf-step ((x f64)) -> f64 (f64+ (f64* x 1.0001) 0.25))\n"
+    "(def- work10 ((s Soil4) (n i64) (psi f64)\n"
+    "              (q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64)\n"
+    "              (q5 f64) (q6 f64) (q7 f64) (q8 f64) (q9 f64)) -> (values f64 f64 f64)\n"
+    "  (let* ((bad (fx+ (if (= (f64->bits q0) (f64->bits psi)) 0 1)\n"
+    "                (fx+ (if (= (f64->bits q1) (f64->bits psi)) 0 1)\n"
+    "                  (fx+ (if (= (f64->bits q2) (f64->bits psi)) 0 1)\n"
+    "                    (fx+ (if (= (f64->bits q3) (f64->bits psi)) 0 1)\n"
+    "                      (fx+ (if (= (f64->bits q4) (f64->bits psi)) 0 1)\n"
+    "                        (fx+ (if (= (f64->bits q5) (f64->bits psi)) 0 1)\n"
+    "                          (fx+ (if (= (f64->bits q6) (f64->bits psi)) 0 1)\n"
+    "                            (fx+ (if (= (f64->bits q7) (f64->bits psi)) 0 1)\n"
+    "                              (fx+ (if (= (f64->bits q8) (f64->bits psi)) 0 1)\n"
+    "                                (if (= (f64->bits q9) (f64->bits psi)) 0 1)))))))))))\n"
+    "         (a (if (fx= bad 0) (soil4-a s) (error \"TWIN-MISMATCH\")))\n"
+    "         (b (soil4-b s)))\n"
+    "    (if (fx> n 0)\n"
+    "      (work10 s (fx- n 1) psi q0 q1 q2 q3 q4 q5 q6 q7 q8 q9)\n"
+    "      (let ((k (leaf-step (f64+ a (soil4-c s)))))\n"
+    "        (values (f64+ k psi) (f64+ (f64* b psi) (f64+ q8 q9)) (f64- (soil4-d s) b))))))\n"
+    "(def entry-untyped (s (psi f64))\n"
+    "  (bind (x y z) (work10 s 2 psi psi psi psi psi psi psi psi psi psi psi) (f64+ x (f64+ y z))))\n"
+    "(def entry-mid ((s Soil4) (flag bool) (psi f64)) -> f64\n"
+    "  (if flag -1.0 (bind (_x y _z) (work10 s 2 psi psi psi psi psi psi psi psi psi psi psi) y)))\n"
+    "(def entry-alt ((s Soil4) (flag bool) (psi f64)) -> f64\n"
+    "  (if flag 0.0 (f64+ (soil4-a s) psi)))\n"
+    "(def- drive ((fs vec) (s Soil4) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((z (big8v i 2 3 4 5 6 77777 88888))\n"
+    "           (f (vec-ref fs (if (fx< i 0) 1 0))))\n"
+    "      (drive fs s (fx+ i 1) n (f64+ acc (f64+ (f64* (f64 z) 0.0) (funcall f s nil (f64+ 1.0 (f64 i)))))))))\n"
+    "(def main () -> i64 (!io !dyn)\n"
+    "  (let* ((s (make-soil4 1.5 2.5 0.5 4.0))\n"
+    "         (r1 (drive (vec entry-mid entry-alt) s 0 4 0.0))\n"
+    "         (r2 (entry-untyped s 2.0)))\n"
+    "    (progn (print (cat \"r1=\" (str r1) \" r2=\" (str r2))) 0)))\n"))
+
+;; Verify R10e regression: W13-C twin of a 10-f64 raw-f64-v2 + raw-mv IPA clone keeps convention attrs on x64 & AArch64.
+(def- check-r10e-twin ((alien str) (irv str) (comp str) (qemu str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((st (join-path work "r10e_twin.aln"))
+         (_wt (write-file st (w13b-r10-twin-src)))
+         (vx (sh/exec-cmd (list irv "--arch" "x86-64" "--file" st "--compiler" comp) ""))
+         (va (sh/exec-cmd (list irv "--arch" "aarch64" "--file" st "--compiler" comp) ""))
+         (bx1 (join-path work "r10e_twin_x64_o1"))
+         (bx2 (join-path work "r10e_twin_x64_o2"))
+         (ba1 (join-path work "r10e_twin_a64_o1"))
+         (ba2 (join-path work "r10e_twin_a64_o2"))
+         (bw (join-path work "r10e_twin.wasm"))
+         (bwin (join-path work "r10e_twin.obj"))
+         (cx1 (sh/exec-cmd (list alien "--file" st "-O1" "--verify-ir" "--out-elf" bx1) ""))
+         (cx2 (sh/exec-cmd (list alien "--file" st "-O2" "--verify-ir" "--out-elf" bx2) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list bx1 "--call" "main") "") (vec 1 "" "x64 o1 failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--call" "main") "") (vec 1 "" "x64 o2 failed")))
+         (rxgc (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "x64 gc failed")))
+         (ca1 (sh/exec-cmd (list alien "--file" st "--target" "aarch64-linux" "-O1" "--verify-ir" "--out-elf" ba1) ""))
+         (ca2 (sh/exec-cmd (list alien "--file" st "--target" "aarch64-linux" "-O2" "--verify-ir" "--out-elf" ba2) ""))
+         (cw (sh/exec-cmd (list alien "--file" st "--target" "wasm32-wasi" "-O2" "--out-obj" bw) ""))
+         (cwin (sh/exec-cmd (list alien "--file" st "--target" "x86_64-pc-windows-msvc" "-O2" "--out-obj" bwin) ""))
+         (fa64 (if (fx= (len qemu) 0)
+                 (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0))
+                   "R10e AArch64 W13-C twin -O1/-O2 --verify-ir cross-compile" (cat (vec-ref ca1 2) (vec-ref ca2 2)))
+                 (let* ((ra1 (if (fx= (vec-ref ca1 0) 0) (sh/exec-cmd (list qemu ba1 "--call" "main") "") (vec 1 "" "a64 o1 failed")))
+                        (ra2 (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--call" "main") "") (vec 1 "" "a64 o2 failed")))
+                        (ragc (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "a64 gc failed"))))
+                   (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0)
+                            (fx= (vec-ref ra1 0) 0) (fx= (vec-ref ra2 0) 0) (fx= (vec-ref ragc 0) 0)
+                            (equal (vec-ref ra1 1) (vec-ref rx1 1))
+                            (equal (vec-ref ra2 1) (vec-ref rx1 1))
+                            (equal (vec-ref ragc 1) (vec-ref rx1 1)))
+                     "R10e: AArch64 W13-C 10-f64 twin -O1 == -O2 == GC64K == x86-64 parity"
+                     (cat (vec-ref ca1 2) (vec-ref ca2 2) (vec-ref ra1 1) (vec-ref ra2 1) (vec-ref ra2 2)))))))
+    (fx+ (ck (and (fx= (vec-ref vx 0) 0) (fx= (vec-ref va 0) 0))
+           "R10e: W13-C 10-f64 IPA twin alien-ir-verify (x86-64 & AArch64)"
+           (cat (vec-ref vx 1) (vec-ref vx 2) (vec-ref va 1) (vec-ref va 2)))
+      (fx+ (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref cx2 0) 0)
+                    (fx= (vec-ref rx1 0) 0) (fx= (vec-ref rx2 0) 0) (fx= (vec-ref rxgc 0) 0)
+                    (s/contains (vec-ref rx1 1) "r1=45.0 r2=14.7502")
+                    (equal (vec-ref rx1 1) (vec-ref rx2 1))
+                    (equal (vec-ref rx2 1) (vec-ref rxgc 1)))
+             "R10e: x86-64 W13-C 10-f64 twin -O1 == -O2 == GC64K parity with --verify-ir"
+             (cat (vec-ref cx1 2) (vec-ref cx2 2) (vec-ref rx1 1) (vec-ref rx2 1) (vec-ref rx2 2)))
+        (fx+ fa64
+          (ck (and (fx= (vec-ref cw 0) 0) (fx= (vec-ref cwin 0) 0))
+            "R10e: Wasm32 & Win64 COFF compile for W13-C 10-f64 twin"
+            (cat (vec-ref cw 2) (vec-ref cwin 2))))))))
+
+;; Verify R10 regressions: A64 raw-mv trap epilogue, catch-ret in raw-mv, multi-sink B3 SSA, blk-ref/sw-arm & IPA >8 f64.
+(def- check-r10-regressions ((alien str) (irv str) (comp str) (qemu str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((s1 (join-path work "r10_irv.aln"))
+         (s2 (join-path work "r10_ipa.aln"))
+         (s3 (join-path work "r10_b3.aln"))
+         (_w1 (write-file s1 (w13b-r10-irv-src)))
+         (_w2 (write-file s2 (w13b-r10-ipa-src)))
+         (_w3 (write-file s3 (w13b-r10-b3-src)))
+         (vx1 (sh/exec-cmd (list irv "--arch" "x86-64" "--file" s1 "--compiler" comp) ""))
+         (va1 (sh/exec-cmd (list irv "--arch" "aarch64" "--file" s1 "--compiler" comp) ""))
+         (vx2 (sh/exec-cmd (list irv "--arch" "x86-64" "--file" s2 "--compiler" comp) ""))
+         (va2 (sh/exec-cmd (list irv "--arch" "aarch64" "--file" s2 "--compiler" comp) ""))
+         (bx1 (join-path work "r10_ipa_x64_o1"))
+         (bx2 (join-path work "r10_ipa_x64_o2"))
+         (ba1 (join-path work "r10_ipa_a64_o1"))
+         (ba2 (join-path work "r10_ipa_a64_o2"))
+         (bw1 (join-path work "r10_b3.wasm"))
+         (bw2 (join-path work "r10_ipa.wasm"))
+         (bwin (join-path work "r10_ipa.obj"))
+         (cx1 (sh/exec-cmd (list alien "--file" s2 "-O1" "--verify-ir" "--out-elf" bx1) ""))
+         (cx2 (sh/exec-cmd (list alien "--file" s2 "-O2" "--verify-ir" "--out-elf" bx2) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list bx1 "--call" "main") "") (vec 1 "" "x64 o1 compile failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--call" "main") "") (vec 1 "" "x64 o2 compile failed")))
+         (rxgc (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "x64 gc failed")))
+         (ca1 (sh/exec-cmd (list alien "--file" s2 "--target" "aarch64-linux" "-O1" "--verify-ir" "--out-elf" ba1) ""))
+         (ca2 (sh/exec-cmd (list alien "--file" s2 "--target" "aarch64-linux" "-O2" "--verify-ir" "--out-elf" ba2) ""))
+         (cw1 (sh/exec-cmd (list alien "--file" s3 "--target" "wasm32-wasi" "-O2" "--out-obj" bw1) ""))
+         (cw2 (sh/exec-cmd (list alien "--file" s2 "--target" "wasm32-wasi" "-O2" "--out-obj" bw2) ""))
+         (cwin (sh/exec-cmd (list alien "--file" s2 "--target" "x86_64-pc-windows-msvc" "-O2" "--out-obj" bwin) ""))
+         (fa64 (if (fx= (len qemu) 0)
+                 (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0))
+                   "R10 AArch64 -O1/-O2 --verify-ir cross-compile" (cat (vec-ref ca1 2) (vec-ref ca2 2)))
+                 (let* ((ra1 (if (fx= (vec-ref ca1 0) 0) (sh/exec-cmd (list qemu ba1 "--call" "main") "") (vec 1 "" "a64 o1 failed")))
+                        (ra2 (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--call" "main") "") (vec 1 "" "a64 o2 failed")))
+                        (ragc (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "a64 gc failed"))))
+                   (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0)
+                            (fx= (vec-ref ra1 0) 0) (fx= (vec-ref ra2 0) 0) (fx= (vec-ref ragc 0) 0)
+                            (equal (vec-ref ra1 1) (vec-ref rx1 1))
+                            (equal (vec-ref ra2 1) (vec-ref rx1 1))
+                            (equal (vec-ref ragc 1) (vec-ref rx1 1)))
+                     "R10 AArch64 -O1 == -O2 == GC64K == x86-64 parity (blk-ref/sw-arm + IPA >8 f64)"
+                     (cat (vec-ref ca1 2) (vec-ref ca2 2) (vec-ref ra1 1) (vec-ref ra2 1)))))))
+    (fx+ (ck (and (fx= (vec-ref vx1 0) 0) (fx= (vec-ref va1 0) 0))
+           "R10a: A64 raw-mv error trap, h.catch-ret in raw-mv & multi-sink B3 SSA verify (x64 & a64)"
+           (cat (vec-ref vx1 1) (vec-ref vx1 2) (vec-ref va1 1) (vec-ref va1 2)))
+      (fx+ (ck (and (fx= (vec-ref vx2 0) 0) (fx= (vec-ref va2 0) 0))
+             "R10b: blk-ref/sw-arm + IPA (ipa-ret-sroa & ipa-spec-hof) >8 f64 verify (x64 & a64)"
+             (cat (vec-ref vx2 1) (vec-ref vx2 2) (vec-ref va2 1) (vec-ref va2 2)))
+        (fx+ (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref cx2 0) 0)
+                      (fx= (vec-ref rx1 0) 0) (fx= (vec-ref rx2 0) 0) (fx= (vec-ref rxgc 0) 0)
+                      (s/contains (vec-ref rx1 1) "s1=46.1 v1=9.1 s2=46.1 v2=9.1 tot=430.")
+                      (equal (vec-ref rx1 1) (vec-ref rx2 1))
+                      (equal (vec-ref rx2 1) (vec-ref rxgc 1)))
+               "R10c: x86-64 -O1 == -O2 == GC64K parity with --verify-ir (blk-ref/sw-arm + IPA >8 f64)"
+               (cat (vec-ref cx1 2) (vec-ref cx2 2) (vec-ref rx1 1) (vec-ref rx2 1) (vec-ref rxgc 1)))
+          (fx+ fa64
+            (fx+ (ck (and (fx= (vec-ref cw1 0) 0) (fx= (vec-ref cw2 0) 0) (fx= (vec-ref cwin 0) 0))
+                   "R10d: Wasm32 (B3 multi-sink + IPA >8 f64) & Win64 COFF compile"
+                   (cat (vec-ref cw1 2) (vec-ref cw2 2) (vec-ref cwin 2)))
+              (check-r10e-twin alien irv comp qemu work))))))))
+
+;; Section 6.7 byte-identity check against wave base compiler for call.rt, call.clo & boxed public 12-f64 entry.
+(def- check-base-byte-identity ((alien str) (comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((base (env-or "ALIEN_BASE_COMPILER" ""))
+         (chk (if (equal base "") (vec 1 "" "") (sh/exec-cmd (list "/bin/sh" "-c" (cat "test -x '" base "'")) ""))))
+    (if (not (fx= (vec-ref chk 0) 0))
+      (progn (print "[SKIP] wave-base byte-identity: ALIEN_BASE_COMPILER not set or not executable") 0)
+      (let* ((bsrc (join-path work "base_id.aln"))
+             (o-new (join-path work "base_id_new.o"))
+             (o-base (join-path work "base_id_base.o"))
+             (_wb (write-file bsrc
+                    (cat "(def call-clo ((f (fn (i64) i64)) (x i64)) -> i64 (funcall f x))\n"
+                         "(def pub-f12 ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64)\n"
+                         "              (a6 f64) (a7 f64) (a8 f64) (a9 f64) (a10 f64) (a11 f64)) -> f64\n"
+                         "  (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3))\n"
+                         "        (f64+ (f64+ (f64+ a4 a5) (f64+ a6 a7)) (f64+ (f64+ a8 a9) (f64+ a10 a11)))))\n"
+                         "(def main () -> i64 !io\n"
+                         "  (let* ((c (call-clo (lambda ((k i64)) -> i64 (fx+ k 1)) 41)) (p (cons c (str c)))\n"
+                         "         (g pub-f12) (s (funcall g 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))\n"
+                         "    (if (and (fx= (car p) 42) (equal (cdr p) \"42\") (f64= s 78.0)) 0 1)))\n")))
+             (cn (sh/exec-cmd (list alien "--compiler" comp "--file" bsrc "--lib" "--out-obj" o-new) ""))
+             (cb (sh/exec-cmd (list alien "--compiler" base "--file" bsrc "--lib" "--out-obj" o-base) ""))
+             (cm (if (and (fx= (vec-ref cn 0) 0) (fx= (vec-ref cb 0) 0))
+                   (sh/exec-cmd (list "cmp" o-new o-base) "")
+                   (vec 1 "" "compile failed"))))
+        (ck (and (fx= (vec-ref cn 0) 0) (fx= (vec-ref cb 0) 0) (fx= (vec-ref cm 0) 0))
+          "wave-base byte-identity for call.rt, call.clo & boxed public 12-f64 entry"
+          (cat (vec-ref cn 2) (vec-ref cb 2) (vec-ref cm 1) (vec-ref cm 2)))))))
+
+;; Run all W13-B end-to-end execution, parity, XAO, 0 B/call, stack-guard, MIR verifier, Win64 & Wasm32 checks.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car (reverse args)) (sh/mktemp-dir "w13b")))
+         (_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (src (join-path work "w13b_fix.aln"))
+         (zsrc (join-path work "w13b_zalloc.aln"))
+         (zsrc2 (join-path work "w13b_zalloc2.aln"))
+         (xsrc (join-path work "w13b_xao_repro.aln"))
+         (ssrc (join-path work "w13b_stk.aln"))
+         (_w1 (write-file src (w13b-fixture-src)))
+         (_w2 (write-file zsrc (w13b-zero-alloc-src 1000)))
+         (_w2b (write-file zsrc2 (w13b-zero-alloc-src 2000)))
+         (_w3 (write-file xsrc (w13b-xao-repro-src)))
+         (_w4 (write-file ssrc (w13b-stack-ovf-src)))
+         (bx1 (join-path work "w13b_x64_o1"))
+         (bx2 (join-path work "w13b_x64_o2"))
+         (bz (join-path work "w13b_zalloc"))
+         (bz2 (join-path work "w13b_zalloc2"))
+         (bstk (join-path work "w13b_stk"))
+         (bxao-x (join-path work "w13b_xao_x64"))
+         (bxao-a (join-path work "w13b_xao_a64"))
+         (xdir-x (join-path work "xcache_x64"))
+         (xdir-a (join-path work "xcache_a64"))
+         (ba1 (join-path work "w13b_a64_o1"))
+         (ba2 (join-path work "w13b_a64_o2"))
+         (bw64 (join-path work "w13b_win64.obj"))
+         (bwasm (join-path work "w13b_wasm32.wasm"))
+         (dx (join-path work "w13b_x64.airdump"))
+         (da (join-path work "w13b_a64.airdump"))
+         ;; x86-64 -O1 & -O2 & GC64K
+         (cx1 (sh/exec-cmd (list alien "--file" src "-O1" "--out-elf" bx1) ""))
+         (cx2 (sh/exec-cmd (list alien "--file" src "-O2" "--out-elf" bx2) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list bx1) "") (vec 1 "" "compile failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2) "") (vec 1 "" "compile failed")))
+         (rxgc (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--gc-size" "65536") "") (vec 1 "" "compile failed")))
+         (f1 (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref rx1 0) 0)) "x86-64 -O1 compile & run" (cat (vec-ref cx1 2) (vec-ref rx1 1) (vec-ref rx1 2))))
+         (f2 (ck (and (fx= (vec-ref cx2 0) 0) (fx= (vec-ref rx2 0) 0)) "x86-64 -O2 compile & run" (cat (vec-ref cx2 2) (vec-ref rx2 1) (vec-ref rx2 2))))
+         (f3 (ck (and (fx= (vec-ref rxgc 0) 0) (equal (vec-ref rx1 1) (vec-ref rx2 1)) (equal (vec-ref rx2 1) (vec-ref rxgc 1)))
+               "x86-64 -O1 == -O2 == GC64K parity" (cat (vec-ref rx1 1) " vs " (vec-ref rxgc 1))))
+         ;; 0 B/call allocation gate (--gc-stats delta between 1000 and 2000 iters must be 0 B!)
+         (cz (sh/exec-cmd (list alien "--file" zsrc "-O2" "--out-elf" bz) ""))
+         (cz2 (sh/exec-cmd (list alien "--file" zsrc2 "-O2" "--out-elf" bz2) ""))
+         (rz (if (fx= (vec-ref cz 0) 0) (sh/exec-cmd (list bz "--gc-stats") "") (vec 1 "" "zalloc compile failed")))
+         (rz2 (if (fx= (vec-ref cz2 0) 0) (sh/exec-cmd (list bz2 "--gc-stats") "") (vec 1 "" "zalloc2 compile failed")))
+         (f3b (ck (and (fx= (vec-ref cz 0) 0) (fx= (vec-ref cz2 0) 0)
+                       (fx= (vec-ref rz 0) 0) (fx= (vec-ref rz2 0) 0)
+                       (s/contains (cat (vec-ref rz 1) (vec-ref rz 2)) "ALLOC_BYTES=")
+                       (equal (cat (vec-ref rz 1) (vec-ref rz 2)) (cat (vec-ref rz2 1) (vec-ref rz2 2))))
+                "0 B/call allocation for Tier-2 + raw-mv + B5 raw-f64-struct (1000 vs 2000 iters delta = 0 B)"
+                (cat (vec-ref rz 1) (vec-ref rz 2) " vs " (vec-ref rz2 1) (vec-ref rz2 2))))
+         ;; Stack-guard failure in Tier-2 callee
+         (cstk (sh/exec-cmd (list alien "--file" ssrc "-O2" "--out-elf" bstk) ""))
+         (rstk (if (fx= (vec-ref cstk 0) 0) (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -s 2048; exec \"" bstk "\"")) "") (vec 0 "" "stk compile failed")))
+         (f3c (ck (and (fx= (vec-ref cstk 0) 0) (not (fx= (vec-ref rstk 0) 0))
+                       (s/contains (cat (vec-ref rstk 1) (vec-ref rstk 2)) "Stack overflow"))
+                "stack-guard failure in Tier-2 callee raises Stack overflow cleanly"
+                (cat (vec-ref rstk 1) (vec-ref rstk 2))))
+         ;; Finding #1: Opus's exact `--xao-cache` `(xa-std-collect-list ...)` repro on x86-64 & AArch64
+         (cxao-x (sh/exec-cmd (list alien "--file" xsrc "--xao-cache" xdir-x "--out-elf" bxao-x) ""))
+         (rxao-x (if (fx= (vec-ref cxao-x 0) 0) (sh/exec-cmd (list bxao-x) "") (vec 1 "" "xao x64 compile failed")))
+         (f3d (ck (and (fx= (vec-ref cxao-x 0) 0) (fx= (vec-ref rxao-x 0) 0)
+                       (s/contains (vec-ref rxao-x 1) "(2 1) | 99 | 7,8"))
+                "Finding #1 x86-64 --xao-cache stdlib xa-std-collect-list + public pair"
+                (cat (vec-ref cxao-x 2) (vec-ref rxao-x 1) (vec-ref rxao-x 2))))
+         ;; x86-64 & AArch64 MIR verifier dumps + Finding #2 real-dump mutations
+         (ddx (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" src "--arg" dx) ""))
+         (vx (if (fx= (vec-ref ddx 0) 0) (sh/exec-cmd (list irv "--air-file" dx "--compiler" comp) "") (vec 1 "" "dump failed")))
+         (f4 (ck (and (fx= (vec-ref ddx 0) 0) (fx= (vec-ref vx 0) 0)) "x86-64 -v2 MIR dump + tier2-v1 verifies" (cat (vec-ref ddx 2) (vec-ref vx 1) (vec-ref vx 2))))
+         (dda (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" src "--arg" da) ""))
+         (va (if (fx= (vec-ref dda 0) 0) (sh/exec-cmd (list irv "--air-file" da "--compiler" comp) "") (vec 1 "" "dump failed")))
+         (f5 (ck (and (fx= (vec-ref dda 0) 0) (fx= (vec-ref va 0) 0)) "AArch64 MIR dump + tier2-v1 verifies" (cat (vec-ref dda 2) (vec-ref va 1) (vec-ref va 2))))
+         (f5b (if (and (fx= (vec-ref vx 0) 0) (fx= (vec-ref va 0) 0))
+                (check-real-dump-mutations irv comp dx da work) 1))
+         ;; AArch64 compile & qemu-aarch64 run (-O1, -O2, GC64K, + Finding #1 --xao-cache repro)
+         (ca1 (sh/exec-cmd (list alien "--file" src "--target" "aarch64-linux" "-O1" "--out-elf" ba1) ""))
+         (ca2 (sh/exec-cmd (list alien "--file" src "--target" "aarch64-linux" "-O2" "--out-elf" ba2) ""))
+         (cxao-a (sh/exec-cmd (list alien "--file" xsrc "--target" "aarch64-linux" "--xao-cache" xdir-a "--out-elf" bxao-a) ""))
+         (qemu (find-qemu-a64))
+         (f6 (if (fx= (len qemu) 0)
+               (progn (print "[SKIP] AArch64 execution: qemu-aarch64 not found")
+                      (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0) (fx= (vec-ref cxao-a 0) 0))
+                        "AArch64 -O1, -O2 & --xao-cache cross-compile" (cat (vec-ref ca1 2) (vec-ref ca2 2) (vec-ref cxao-a 2))))
+               (let* ((ra1 (if (fx= (vec-ref ca1 0) 0) (sh/exec-cmd (list qemu ba1) "") (vec 1 "" "a64 o1 compile failed")))
+                      (ra2 (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2) "") (vec 1 "" "a64 o2 compile failed")))
+                      (ragc (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--gc-size" "65536") "") (vec 1 "" "a64 gc failed")))
+                      (rxao-a (if (fx= (vec-ref cxao-a 0) 0) (sh/exec-cmd (list qemu bxao-a) "") (vec 1 "" "a64 xao compile failed"))))
+                 (fx+ (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0)
+                               (fx= (vec-ref ra1 0) 0) (fx= (vec-ref ra2 0) 0) (fx= (vec-ref ragc 0) 0)
+                               (equal (vec-ref ra1 1) (vec-ref rx1 1))
+                               (equal (vec-ref ra2 1) (vec-ref rx1 1))
+                               (equal (vec-ref ragc 1) (vec-ref rx1 1)))
+                        "AArch64 -O1 == -O2 == GC64K == x86-64 parity (qemu-aarch64)"
+                        (cat (vec-ref ca1 2) (vec-ref ca2 2) (vec-ref ra1 1) (vec-ref ra1 2) (vec-ref ra2 2)))
+                      (ck (and (fx= (vec-ref cxao-a 0) 0) (fx= (vec-ref rxao-a 0) 0)
+                               (s/contains (vec-ref rxao-a 1) "(2 1) | 99 | 7,8"))
+                        "Finding #1 AArch64 --xao-cache stdlib xa-std-collect-list + public pair (qemu-aarch64)"
+                        (cat (vec-ref cxao-a 2) (vec-ref rxao-a 1) (vec-ref rxao-a 2)))))))
+         ;; Win64 COFF compile check + Wasm32 compile check + wave-base byte-identity check
+         (cw (sh/exec-cmd (list alien "--file" src "--target" "x86_64-pc-windows-msvc" "--out-obj" bw64) ""))
+         (f7 (ck (fx= (vec-ref cw 0) 0) "Win64 COFF compile check" (cat (vec-ref cw 1) (vec-ref cw 2))))
+         (cwasm (sh/exec-cmd (list alien "--file" zsrc "--target" "wasm32-wasi" "--out-obj" bwasm) ""))
+         (f8 (ck (fx= (vec-ref cwasm 0) 0) "Wasm32 compile check" (cat (vec-ref cwasm 1) (vec-ref cwasm 2))))
+         (f9 (check-base-byte-identity alien comp work))
+         (f10 (check-r3-regressions alien irv comp qemu work))
+         (f11 (check-r4-regressions irv comp work))
+         (f12 (check-r5-regressions irv comp work))
+         (f13 (check-r6-regressions irv comp work))
+         (f14 (check-r7-regressions irv comp work))
+         (f15 (check-r8-regressions irv comp work))
+         (f16 (check-r9-regressions irv comp work))
+         (f17 (check-r10-regressions alien irv comp qemu work))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 f17))))))))))))))))))))))
+    (print (if (fx= fails 0) "w13b_mv_f64_abi_test: PASS" (cat "w13b_mv_f64_abi_test: FAIL (" (cat (str fails) ")"))))
+    (if (fx= fails 0) 0 1)))

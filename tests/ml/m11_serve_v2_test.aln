@@ -1,0 +1,2804 @@
+;;; tests/ml/m11_serve_v2_test.aln -- Comprehensive M11 RecSys Serving v2.5 test suite.
+;;;
+;;; Verifies:
+;;;   1. --caps none purity probes for recsys_serve.aln & serve_pool.aln + binary codec negative tests;
+;;;      1b. v2.5 plan compilers: fused FP32 (TBE_FWD + GEMM_EPI + INTERACT_DOT_FWD), BF16, and INT8/INT4
+;;;      precompiled PLAN_RUN (TBE_QUANT_FWD + QGEMM + INTERACT_DOT_FWD, no BATCH_INLINE)
+;;;   2. Fused FP32 == legacy FP32 parity, BF16 / INT8 / INT4 accuracy, memory reduction, plan caching,
+;;;      sharded bundle streaming, and 50k-row ROC-AUC deltas through the shared serve_quant executor
+;;;   3. Live SHM vs AF_UNIX at W=1 and W=4 (explicit SHM at W=4), auto transport policy, in-server RPC latency
+;;;   4. Multi-daemon worker pool (--workers 4 over SHM), JSON + binary wire parity, loadgen (closed & open
+;;;      loop), and HTTP 429 backpressure
+;;;   5. Two-phase atomic /v1/reload across 4 workers under concurrent load (zero mixed versions)
+;;;   6. Crashed daemon detection (HTTP 503, never hangs) and --daemon-recovery restart recovery
+;;;   7. Live --quant int8 / int4 / bf16 and --engine fused servers (JSON + binary) and clean shutdown
+;;;   8-13. Fault recovery, HTTP reply correlation, bounded startup, readiness during reload, and mock CUDA
+;;;   14. MMoE, DCNv2 and HSTU bundles served live against offline references, cross-model atomic reload
+;;;   15. Live two-stage POST /v1/recommend: featprep + mmap HNSW top-k (bitmap filter) + ranker scoring
+;;;   16. Review round 1 regressions: empty allowlist, retriever reap-once, manifest path hardening, health
+;;;       ping reservations, retriever force-kill on shutdown, schema-following recommend, isolation faults,
+;;;       O(K log K) ranking and HSTU tail chunking
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_v2_test.aln --run main
+;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_v2_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.data :as mdata)
+(import ml.ckpt :as ckpt)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_pool :as sp)
+(import ml.serve_quant :as sq)
+(import ml.flash_hstu :as fh)
+(import ml.featprep :as fp)
+
+;; ---------------------------------------------------------------------------
+;; Assertions & numeric helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is truthy, raising a descriptive error otherwise.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts structural equality between expected and actual values.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Asserts res is (ok . val) and returns val.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts res is (err . msg) and returns msg.
+(def- assert-err ((name str) (res (pair sym any))) -> str
+  (if (and (pairp res) (eq (car res) 'err))
+    (str (cdr res))
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Returns |x| for f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts an exact integer or f64 JSON value to f64.
+(def- json-num-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Asserts two f64 values agree within tol.
+(def- assert-close ((name str) (expected f64) (actual f64) (tol f64)) -> bool
+  (let ((diff (abs-f64 (f64- expected actual))))
+    (if (not (f64> diff tol))
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected " (f64->str expected)
+                  " got " (f64->str actual) " (diff=" (f64->str diff) " > tol=" (f64->str tol) ")")))))
+
+;; Formats an f64 with 4 decimal places.
+(def- fmt4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000))
+         (f (fxmod sc 10000))
+         (fs (cond
+               ((fx< f 10) (cat "000" (str f)))
+               ((fx< f 100) (cat "00" (str f)))
+               ((fx< f 1000) (cat "0" (str f)))
+               (t (str f)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Resolves the alien-ml-rt daemon binary (respecting ALIEN_ML_RT_BIN for ASan/UBSan runs).
+(def- resolve-test-rt-bin! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-bin) (fx> (len env-bin) 0))
+      (if (sh/file-p env-bin)
+        env-bin
+        (error (cat "ALIEN_ML_RT_BIN not found: " env-bin)))
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (assert-true (cat "rt-build-daemon (tmpdir " tmpdir "): " (str (cdr r))) (eq (car r) 'ok))
+        (str (cdr r))))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien ACR HTTP/1.1 Binary + JSON + Concurrent Reload Probe
+;; ---------------------------------------------------------------------------
+
+;; Source code for a small ACR HTTP client supporting JSON, binary, and concurrent reload consistency checks.
+(def- http-probe-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(import str :as strx)\n"
+      "(def- run-reload-burst ((port i64) (body str) (n i64) (i i64) (parent pid)) -> i64 (!io !actors)\n"
+      "  (if (fx>= i n)\n"
+      "    0\n"
+      "    (let ((r (http/acr-http-post \"127.0.0.1\" port \"/v1/predict\"\n"
+      "               (map \"content-type\" \"application/json\") body)))\n"
+      "      (if (null r)\n"
+      "        (send parent (list 'resp 0 \"\"))\n"
+      "        (send parent (list 'resp (get r ':status) (get r ':body))))\n"
+      "      (run-reload-burst port body n (fx+ i 1) parent))))\n"
+      "(def- collect-burst ((rem i64)) -> i64 (!io !actors)\n"
+      "  (if (fx<= rem 0)\n"
+      "    0\n"
+      "    (let ((m (recv)))\n"
+      "      (cond\n"
+      "        ((and (pairp m) (eq (car m) 'resp))\n"
+      "         (print (cat \"RESP\\t\" (str (nth 1 m)) \"\\t\" (nth 2 m)))\n"
+      "         (collect-burst (fx- rem 1)))\n"
+      "        ((and (pairp m) (eq (car m) 'reload))\n"
+      "         (print (cat \"RELOAD\\t\" (str (nth 1 m)) \"\\t\" (nth 2 m)))\n"
+      "         (collect-burst (fx- rem 1)))\n"
+      "        ((and (pairp m) (eq (car m) 'good))\n"
+      "         (print (cat \"GOOD\\t\" (str (nth 1 m)) \"\\t\" (nth 2 m)))\n"
+      "         (collect-burst (fx- rem 1)))\n"
+      "        ((and (pairp m) (eq (car m) 'bad))\n"
+      "         (print (cat \"BAD\\t\" (str (nth 1 m)) \"\\t\" (nth 2 m)))\n"
+      "         (collect-burst (fx- rem 1)))\n"
+      "        (t (collect-burst rem))))))\n"
+      ";; Verifies a timed-out connection is discarded instead of reused for the following request.\n"
+      "(def- keepalive-pair ((port i64) (a str) (b str)) -> i64 (!io !actors)\n"
+      "  (let* ((pool (http/acr-http-pool-start 1 60000))\n"
+      "         (headers (map \"content-type\" \"application/json\"))\n"
+      "         (r1 (http/acr-http-pool-request pool \"127.0.0.1\" port \"POST\" \"/v1/predict\" headers a 40000))\n"
+      "         (r2 (http/acr-http-pool-request pool \"127.0.0.1\" port \"POST\" \"/v1/predict\" headers b 40000))\n"
+      "         (stats (http/acr-http-pool-stats pool)))\n"
+      "    (http/acr-http-pool-stop pool)\n"
+      "    (if (and (not (null r1)) (not (null r2)) (fx= (get stats 'hits) 0) (fx= (get stats 'misses) 2))\n"
+      "      (progn (print (str (get r1 ':status))) (print (get r1 ':body))\n"
+      "             (print (str (get r2 ':status))) (print (get r2 ':body)) 0)\n"
+      "      3)))\n"
+      ";; Reuses the socket only after the test has let the first worker reply arrive late.\n"
+      "(def- keepalive-late-bench ((port i64) (body str)) -> i64 (!io !actors)\n"
+      "  (let* ((pool (http/acr-http-pool-start 1 60000))\n"
+      "         (r1 (http/acr-http-pool-request pool \"127.0.0.1\" port \"GET\" \"/v1/bench-rpc?iters=1\" (map) \"\" 40000)))\n"
+      "    (if (null r1) (progn (http/acr-http-pool-stop pool) 2)\n"
+      "      (progn\n"
+      "        (print (str (get r1 ':status)))\n"
+      "        (print (get r1 ':body))\n"
+      "        (read-line)\n"
+      "        (let* ((r2 (http/acr-http-pool-request pool \"127.0.0.1\" port \"POST\" \"/v1/predict\"\n"
+      "                      (map \"content-type\" \"application/json\") body 10000))\n"
+      "               (stats (http/acr-http-pool-stats pool)))\n"
+      "          (http/acr-http-pool-stop pool)\n"
+      "          (if (and (not (null r2)) (fx= (get stats 'hits) 1) (fx= (get stats 'misses) 1))\n"
+      "            (progn (print (str (get r2 ':status))) (print (get r2 ':body)) 0)\n"
+      "            3))))))\n"
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (port (strx/parse-int-strict (nth 0 args)))\n"
+      "         (mode (nth 1 args)))\n"
+      "    (cond\n"
+      "      ((equal mode \"GET\")\n"
+      "       (let ((r (http/acr-http-get \"127.0.0.1\" port (nth 2 args))))\n"
+      "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
+      "      ((equal mode \"POST\")\n"
+      "       (let ((r (http/acr-http-post \"127.0.0.1\" port (nth 2 args)\n"
+      "                  (map \"content-type\" \"application/json\") (nth 3 args))))\n"
+      "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
+      "      ((equal mode \"POST_BIN\")\n"
+      "       (let* ((in-bytes (read-file (nth 3 args)))\n"
+      "              (out-path (nth 4 args))\n"
+      "              (r (http/acr-http-post \"127.0.0.1\" port (nth 2 args)\n"
+      "                   (map \"content-type\" \"application/x-alien-recsys\"\n"
+      "                        \"accept\" \"application/x-alien-recsys\")\n"
+      "                   in-bytes)))\n"
+      "         (if (null r)\n"
+      "           2\n"
+      "           (progn\n"
+      "             (write-file out-path (get r ':body))\n"
+      "             (print (str (get r ':status)))\n"
+      "             0))))\n"
+      "      ((equal mode \"RELOAD_RACE\")\n"
+      "       (let* ((pred-body (read-file (nth 2 args)))\n"
+      "              (reload-body (nth 3 args))\n"
+      "              (parent (self)))\n"
+      "         ;; Spawn 4 concurrent clients x 60 requests + 1 mid-flight /v1/reload.\n"
+      "         (spawn (lambda () (run-reload-burst port pred-body 60 0 parent)) nil)\n"
+      "         (spawn (lambda () (run-reload-burst port pred-body 60 0 parent)) nil)\n"
+      "         (spawn (lambda () (run-reload-burst port pred-body 60 0 parent)) nil)\n"
+      "         (spawn (lambda () (run-reload-burst port pred-body 60 0 parent)) nil)\n"
+      "         (spawn (lambda ()\n"
+      "                  (recv-timeout 4)\n"
+      "                  (let ((r (http/acr-http-post \"127.0.0.1\" port \"/v1/reload\"\n"
+      "                             (map \"content-type\" \"application/json\") reload-body)))\n"
+      "                    (if (null r)\n"
+      "                      (send parent (list 'reload 0 \"\"))\n"
+      "                      (send parent (list 'reload (get r ':status) (get r ':body))))\n"
+      "                    'done))\n"
+      "                nil)\n"
+      "         (collect-burst 241)))\n"
+      "      ((equal mode \"KEEPALIVE_PAIR\")\n"
+      "       (keepalive-pair port (read-file (nth 2 args)) (read-file (nth 3 args))))\n"
+      "      ((equal mode \"LATE_BENCH\") (keepalive-late-bench port (nth 2 args)))\n"
+      "      ((equal mode \"POISON_PAIR\")\n"
+      "       (let* ((good-body (read-file (nth 2 args)))\n"
+      "              (bad-body (read-file (nth 3 args)))\n"
+      "              (parent (self)))\n"
+      "         (spawn (lambda ()\n"
+      "                  (let ((r (http/acr-http-post \"127.0.0.1\" port \"/v1/predict\"\n"
+      "                             (map \"content-type\" \"application/json\") good-body)))\n"
+      "                    (if (null r)\n"
+      "                      (send parent (list 'good 0 \"\"))\n"
+      "                      (send parent (list 'good (get r ':status) (get r ':body))))\n"
+      "                    'done))\n"
+      "                nil)\n"
+      "         (spawn (lambda ()\n"
+      "                  (recv-timeout 15)\n"
+      "                  (let ((r (http/acr-http-post \"127.0.0.1\" port \"/v1/predict\"\n"
+      "                             (map \"content-type\" \"application/json\") bad-body)))\n"
+      "                    (if (null r)\n"
+      "                      (send parent (list 'bad 0 \"\"))\n"
+      "                      (send parent (list 'bad (get r ':status) (get r ':body))))\n"
+      "                    'done))\n"
+      "                nil)\n"
+      "         (collect-burst 2)))\n"
+      "      (t 1))))\n")))
+
+;; Compiles the embedded ACR HTTP probe binary into tmpdir.
+(def- build-http-probe! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmpdir "m11_probe.aln"))
+         (bin (sh/path-join tmpdir "m11_probe")))
+    (write-file src (http-probe-source))
+    (let ((rc (sh/exec-timeout 90 nil
+                (list "build/alien" "--acr" "-O1" "--lib-dir" "lib" "--file" src "--bin" bin) "")))
+      (assert-eq (cat "compile m11_probe: " (at rc 2)) 0 (at rc 0))
+      bin)))
+
+;; Executes one HTTP GET/POST JSON request via probe binary, returning (status . body).
+(def- http-req! ((probe str) (port i64) (method str) (path str) (body str)) -> (pair i64 str) (!fs-ro !exec !try)
+  (let* ((argv (if (equal method "GET")
+                 (list probe (str port) "GET" path)
+                 (list probe (str port) "POST" path body)))
+         (r (sh/exec-timeout 30 nil argv "")))
+    (assert-eq (cat "http-req " method " " path " stderr=" (at r 2)) 0 (at r 0))
+    (let* ((out (at r 1))
+           (nl (string-find out "\n" 0)))
+      (assert-true "probe output has newline" (fx>= nl 0))
+      (let ((code (strx/parse-int-strict (sub out 0 nl)))
+            (rbody (strx/rstrip-nl (sub out (fx+ nl 1) (len out)))))
+        (assert-true "probe status is int" (not (null code)))
+        (cons code rbody)))))
+
+;; Executes one binary POST request via probe binary, returning (status . raw-response-bytes).
+(def- http-post-bin! ((probe str) (tmpdir str) (port i64) (path str)
+                      (raw-in str)) -> (pair i64 str) (!fs !fs-ro !exec !try)
+  (let* ((in-f (sh/path-join tmpdir "bin_req.dat"))
+         (out-f (sh/path-join tmpdir "bin_resp.dat")))
+    (write-file in-f raw-in)
+    (let ((r (sh/exec-timeout 30 nil (list probe (str port) "POST_BIN" path in-f out-f) "")))
+      (assert-eq (cat "http-post-bin stderr=" (at r 2)) 0 (at r 0))
+      (let ((code (strx/parse-int-strict (strx/trim (at r 1))))
+            (rbytes (read-file out-f)))
+        (assert-true "bin status is int" (not (null code)))
+        (cons code rbytes)))))
+
+;; ---------------------------------------------------------------------------
+;; DLRM Fixture, Bundle Save, & Server Lifecycle Helpers
+;; ---------------------------------------------------------------------------
+
+;; Builds compact test DLRM configuration (4 dense, 3 sparse tables, D=8).
+(def- make-small-cfg () -> rec/DlrmCfg
+  (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx") (list 16 24 12) (list 16 8) (list 16 1) 'sum))
+
+;; Builds one deterministic small-cfg sample (dense-list . sparse-bags).
+(def- make-small-sample ((idx i64)) -> (pair (list f64) (list (list i64)))
+  (let* ((f0 (f64* (f64 (fx+ 1 (fxmod idx 7))) 0.15))
+         (f1 (f64* (f64 (fx- (fxmod idx 5) 2)) 0.25))
+         (f2 (f64* (f64 (fx+ 1 (fxmod (fx* idx 3) 9))) 0.1))
+         (f3 (f64- 0.5 (f64* (f64 (fxmod idx 4)) 0.2)))
+         (u0 (fxmod idx 16))
+         (u1 (fxmod (fx+ idx 5) 16))
+         (i0 (fxmod (fx* idx 3) 24))
+         (c0 (fxmod (fx+ idx 2) 12))
+         (c1 (fxmod (fx+ (fx* idx 2) 1) 12)))
+    (cons (list f0 f1 f2 f3)
+          (list (list u0 u1) (list i0) (list c0 c1)))))
+
+;; Formats a single-item small-cfg JSON /v1/predict request.
+(def- small-sample-json ((samp (pair (list f64) (list (list i64))))) -> str
+  (let* ((d (car samp))
+         (s (cdr samp))
+         (b0 (nth 0 s))
+         (b1 (nth 1 s))
+         (b2 (nth 2 s)))
+    (cat "{\"items\":[{\"dense\":["
+         (f64->str (nth 0 d)) "," (f64->str (nth 1 d)) ","
+         (f64->str (nth 2 d)) "," (f64->str (nth 3 d))
+         "],\"sparse\":[[" (str (nth 0 b0)) "," (str (nth 1 b0)) "],["
+         (str (nth 0 b1)) "],["
+         (str (nth 0 b2)) "," (str (nth 1 b2)) "]]}]}")))
+
+;; Flattens a DLRM parameter tree into flat safetensors map ("sparse.<t>", "dense.<k>").
+(def- flatten-dlrm-weights ((tree (map str any))) -> (map str ten/Tensor)
+  (let* ((sp-m (get tree "sparse"))
+         (dn-m (get tree "dense"))
+         (m1 (flatten-prefix-loop sp-m (map-keys sp-m) "sparse." (map))))
+    (flatten-prefix-loop dn-m (map-keys dn-m) "dense." m1)))
+
+;; Helper copying prefixed keys from src into acc.
+(def- flatten-prefix-loop ((src (map str ten/Tensor)) (ks (list str)) (pfx str)
+                           (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks)
+    acc
+    (flatten-prefix-loop src (cdr ks) pfx (put acc (cat pfx (car ks)) (get src (car ks))))))
+
+;; Saves a DLRM bundle directory with SHA-256 manifest, returning the parameter tree.
+(def- save-dlrm-bundle! ((bdir str) (cfg rec/DlrmCfg) (ver i64) (seed i64)) -> (map str any) (!fs !fs-ro !try)
+  (let* ((tree (rec/init-dlrm cfg (cons seed (fx+ seed 101))))
+         (flat (flatten-dlrm-weights tree))
+         (cfg-m (rs/dlrm-cfg-to-config-map cfg)))
+    (assert-ok "save-infer-bundle" (mdata/save-infer-bundle bdir "DLRM" ver cfg-m flat))
+    tree))
+
+;; Writes and hashes one small test shard, returning its manifest entry.
+(def- write-shard! ((dir str) (file str) (weights (map str any))) -> (map str str) !fs
+  (let ((raw (assert-ok "encode safetensors shard" (ckpt/safetensors-encode weights (map)))))
+    (write-file (sh/path-join dir file) raw)
+    (map "file" file "sha256" (strx/bytes-to-hex (sha256 raw)))))
+
+;; Writes version 2 as three sparse shards and a dense shard to exercise streaming on reload and worker sync.
+(def- save-sharded-bundle! ((dir str) (cfg rec/DlrmCfg)) -> (map str any) (!fs !exec)
+  (let* ((tree (rec/init-dlrm cfg (cons 202 303)))
+         (sp (get tree "sparse"))
+         (dn (get tree "dense")))
+    (sh/mkdir-p dir)
+    (let* ((a (write-shard! dir "user.safetensors" (map "sparse.user" (get sp "user"))))
+           (b (write-shard! dir "item.safetensors" (map "sparse.item" (get sp "item"))))
+           (c (write-shard! dir "ctx.safetensors" (map "sparse.ctx" (get sp "ctx"))))
+           (d (write-shard! dir "dense.safetensors" (flatten-prefix-loop dn (map-keys dn) "dense." (map))))
+           (m (map "format" "alien-infer-v1-sharded" "arch" "DLRM" "version" 2
+                   "config" (rs/dlrm-cfg-to-config-map cfg) "weights_shards" (vec a b c d))))
+      (write-file (sh/path-join dir "manifest.json") (sjson/encode m))
+      tree)))
+
+;; Pairs table names with CsrBags into a (map str rec/CsrBag).
+(def- bags-to-map-loop ((names (list str)) (bags (list rec/CsrBag))
+                        (acc (map str rec/CsrBag))) -> (map str rec/CsrBag)
+  (if (or (null names) (null bags))
+    acc
+    (bags-to-map-loop (cdr names) (cdr bags) (put acc (car names) (car bags)))))
+
+;; Computes offline exact reference logit for a single small-cfg sample via rec/dlrm-forward-csr.
+(def- offline-logit ((cfg rec/DlrmCfg) (tree (map str any))
+                     (samp (pair (list f64) (list (list i64))))) -> f64
+  (let* ((req (rs/make-predictrequest (list (rs/make-predictitem (car samp) (cdr samp))) ""))
+         (cb (rs/coalesce-predict-requests (list req) (rec/dlrmcfg-num-dense-features cfg)
+                                           (len (rec/dlrmcfg-table-names cfg))))
+         (dn-t (ten/tensor-from-f32-list (list 1 (rec/dlrmcfg-num-dense-features cfg)) (car samp)))
+         (bags-m (bags-to-map-loop (rec/dlrmcfg-table-names cfg) (rs/coalescedbatch-csr-bags cb) (map)))
+         (out-t (rec/dlrm-forward-csr cfg tree dn-t bags-m nil)))
+    (car (ten/tensor-to-list out-t))))
+
+;; Polls port-file until the server writes its bound TCP port (timeout ~15s).
+(def- wait-port-file! ((pfile str) (tries i64)) -> i64 (!fs-ro !exec !try)
+  (cond
+    ((fx<= tries 0) (error (cat "timed out waiting for port file: " pfile)))
+    ((sh/file-p pfile)
+     (let* ((s (strx/trim (read-file pfile)))
+            (p (strx/parse-int-strict s)))
+       (if (and (not (null p)) (fx> p 0))
+         p
+         (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-port-file! pfile (fx- tries 1))))))
+    (t
+     (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-port-file! pfile (fx- tries 1))))))
+
+;; Spawns serve_recsys with optional env prefix and returns (proc-handle . bound-port).
+(def- start-server! ((srv-bin str) (pfile str) (env-args (list str))
+                     (cli-args (list str))) -> (pair i64 i64) (!fs !fs-ro !exec !try)
+  (if (sh/file-p pfile) (xa-try (lambda () (sys-unlink pfile))) nil)
+  (let* ((env-bin (sh/sys-which "env"))
+         (argv (if (null env-args)
+                 (cons srv-bin (append cli-args (list "--port" "0" "--port-file" pfile)))
+                 (cons env-bin (append env-args (cons srv-bin (append cli-args (list "--port" "0" "--port-file" pfile)))))))
+         (ph (proc-spawn argv))
+         (port (wait-port-file! pfile 300)))
+    (cons ph port)))
+
+;; Gracefully stops a running serve_recsys instance via POST /v1/shutdown and reaps its process.
+(def- stop-server! ((probe str) (ph i64) (port i64)) -> bool (!fs-ro !exec !try)
+  (xa-try (lambda () (http-req! probe port "POST" "/v1/shutdown" "")))
+  (xa-try (lambda () (proc-wait ph)))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none Probes + Binary Wire Codec & Pool Unit Tests
+;; ---------------------------------------------------------------------------
+
+;; Tests --caps none compilation of recsys_serve & serve_pool plus binary codec and pool unit tests.
+(def- test-gate1-pure! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join tmpdir "caps_v2_probe.aln"))
+         (bin (sh/path-join tmpdir "caps_v2_probe"))
+         (code (cat "(import ml.recsys_serve :as rs)\n"
+                    "(import ml.serve_pool :as sp)\n"
+                    "(def main () -> i64\n"
+                    "  (let* ((ps (sp/pool-init 4 1 (list \"shm\" \"shm\" \"unix\" \"unix\") 1))\n"
+                    "         (reserved (sp/pool-select-worker-except ps (list 0)))\n"
+                    "         (s0 (if (and (not (null reserved)) (fx= (car reserved) 1)) (sp/pool-select-worker ps) nil))\n"
+                    "         (s1 (if (null s0) nil (sp/pool-select-worker (cdr s0))))\n"
+                    "         (q (sp/compute-lat-quantiles (list 500 100 300 900 200))))\n"
+                    "    (if (and (not (null s0)) (not (null s1)) (fx= (car s0) 0) (fx= (car s1) 1) (fx= (at q 0) 300)\n"
+                    "             (rs/content-type-binary-p \"application/x-alien-recsys; version=1\"))\n"
+                    "      0 1)))\n"))
+         (_w (write-file src code))
+         (rc (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "none"
+                                "--file" src "--out-elf" bin) ""))
+         (_c (assert-eq (cat "caps-none compile: " (at rc 2)) 0 (at rc 0)))
+         (rr (sh/exec-cmd (list bin "--call" "main") ""))
+         (_r (assert-eq (cat "caps-none run: " (at rr 2)) 0 (at rr 0)))
+         ;; Binary request round-trip & adversarial bounds checks
+         (it0 (rs/make-predictitem (list 0.25 -1.5 2.0 0.0) (list (list 1 3) (list 7) (list 0 11))))
+         (it1 (rs/make-predictitem (list -0.5 0.75 1.25 -2.0) (list nil (list 2 5 9) (list 4))))
+         (req (rs/make-predictrequest (list it0 it1) ""))
+         (raw (rs/encode-predict-binary req 4 3))
+         (dec (assert-ok "binary round-trip" (rs/decode-predict-binary raw 4 3 32 (list 16 24 12))))
+         (_len (assert-eq "binary decoded items len" 2 (len (rs/predictrequest-items dec))))
+         (_d0 (assert-close "binary dense[0][1]" -1.5 (nth 1 (rs/predictitem-dense (nth 0 (rs/predictrequest-items dec)))) 1e-6))
+         (_s1 (assert-eq "binary empty bag preserved" nil (nth 0 (rs/predictitem-sparse (nth 1 (rs/predictrequest-items dec))))))
+         ;; Negative binary codec validation
+         (_e1 (assert-err "short header" (rs/decode-predict-binary "ARECshort" 4 3 32 (list 16 24 12))))
+         (_e2 (assert-err "bad magic" (rs/decode-predict-binary (cat "BAD!" (sub raw 4 (len raw))) 4 3 32 (list 16 24 12))))
+         (_e3 (assert-err "bad version" (rs/decode-predict-binary (cat "AREC" (bytes-u32 9) (sub raw 8 (len raw))) 4 3 32 (list 16 24 12))))
+         (_e4 (assert-err "num_dense mismatch" (rs/decode-predict-binary raw 5 3 32 (list 16 24 12))))
+         (_e5 (assert-err "batch > max-items" (rs/decode-predict-binary raw 4 3 1 (list 16 24 12))))
+         (_e6 (assert-err "trailing garbage" (rs/decode-predict-binary (cat raw "X") 4 3 32 (list 16 24 12))))
+         (_e7 (assert-err "truncated payload" (rs/decode-predict-binary (sub raw 0 (fx- (len raw) 4)) 4 3 32 (list 16 24 12))))
+         (_e8 (assert-err "vocab OOB" (rs/decode-predict-binary raw 4 3 32 (list 2 24 12))))
+         ;; NaN dense f32 is rejected at decode time. Finite f32 values of any magnitude are accepted (the #230
+         ;; finite-f32 contract); an overflow inside inference is isolated per request by NON_FINITE (Gate 8 M1).
+         (nan-raw (cat (sub raw 0 20) (bytes-u32 2143289344) (sub raw 24 (len raw))))
+         (_e9 (assert-err "NaN dense f32" (rs/decode-predict-binary nan-raw 4 3 32 (list 16 24 12))))
+         (inf-raw (cat (sub raw 0 20) (bytes-u32 2139095040) (sub raw 24 (len raw))))
+         (_e10 (assert-err "+Inf dense f32 binary" (rs/decode-predict-binary inf-raw 4 3 32 (list 16 24 12))))
+         (huge-raw (cat (sub raw 0 20) (bytes-u32 2139095039) (sub raw 24 (len raw))))
+         (_h10 (assert-ok "FLT_MAX dense f32 binary is finite" (rs/decode-predict-binary huge-raw 4 3 32 (list 16 24 12))))
+         (_e11 (assert-err "dense JSON overflowing f32"
+                           (rs/parse-predict-request-opts
+                             "{\"items\":[{\"dense\":[1e39,0.0,0.0,0.0],\"sparse\":[[1],[2],[3]]}]}"
+                             4 3 32 (list 16 24 12))))
+         ;; Response binary codec round-trip
+         (resp-b (rs/encode-predict-response-binary (list 0.25 -0.75) (list 0.5621765 0.3208213) 7 8 412))
+         (resp-d (assert-ok "bin response decode" (rs/decode-predict-response-binary resp-b)))
+         (_rv (assert-eq "bin resp ver" 7 (nth 2 resp-d)))
+         (_rb (assert-eq "bin resp batch" 8 (nth 3 resp-d)))
+         (_rl (assert-eq "bin resp lat" 412 (nth 4 resp-d)))
+         ;; Pool scheduling & reload state machine unit tests
+         (p0 (sp/pool-init 2 1 (list "shm" "unix") 1))
+         (a0 (sp/pool-select-worker p0))
+         (_a0 (if (null a0) (error "select worker 0 nil") (assert-eq "select worker 0" 0 (car a0))))
+         (a1 (if (null a0) (error "unreachable") (sp/pool-select-worker (cdr a0))))
+         (_a1 (if (null a1) (error "select worker 1 nil") (assert-eq "select worker 1" 1 (car a1))))
+         (_a2 (assert-true "pool full returns nil" (if (null a1) nil (null (sp/pool-select-worker (cdr a1))))))
+         (p-upd (sp/pool-update-worker-versions p0 (list 1) 2))
+         (_pu0 (assert-eq "non-committed worker keeps v1" 1 (sp/workerslot-version (sp/pool-get-worker p-upd 0))))
+         (_pu1 (assert-eq "committed worker updated to v2" 2 (sp/workerslot-version (sp/pool-get-worker p-upd 1))))
+         (tx0 (sp/reload-begin 1 "/tmp/v2" 2 (list 0 1)))
+         (tx1 (sp/reload-record-stage-ok tx0 0))
+         (_t1 (assert-true "stage incomplete after 1/2" (not (sp/reload-stage-complete-p tx1))))
+         (tx2 (sp/reload-record-stage-ok tx1 1))
+         (_t2 (assert-true "stage complete after 2/2" (sp/reload-stage-complete-p tx2)))
+         (tx3 (sp/reload-enter-committing (sp/reload-enter-draining tx2)))
+         (tx3-rm (sp/reload-remove-expected tx3 0))
+         (_trm (assert-eq "removed expected worker 0" (list 1) (sp/reloadtxn-expected-ids tx3-rm)))
+         (tx4 (sp/reload-record-commit-ok (sp/reload-record-commit-ok tx3 0) 1))
+         (_t4 (assert-true "commit complete after 2/2" (sp/reload-commit-complete-p tx4))))
+    (print "  [OK] Gate 1: --caps none probes, binary wire codec (round-trip + 11 negative checks + finite-f32 contract), pool & reload FSM")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1b: v2.5 Plan Compilers (fused FP32, BF16, INT8/INT4 PLAN_RUN)
+;; ---------------------------------------------------------------------------
+
+;; Counts plan op lines starting with prefix.
+(def- count-ops ((ops (list any)) (prefix str) (acc i64)) -> i64
+  (if (null ops)
+    acc
+    (count-ops (cdr ops) prefix (if (strx/starts-with (car ops) prefix) (fx+ acc 1) acc))))
+
+;; Verifies the fused FP32 plan replaces the unfused interaction and MLP chains, and the quantized engines
+;; compile to one precompiled PLAN_RUN graph (no per-batch BATCH_INLINE).
+(def- test-gate1b-plans! () -> bool (!io !try)
+  (let* ((cfg (make-small-cfg))
+         (ks (list "dense_arch.0.b" "dense_arch.0.w" "dense_arch.1.b" "dense_arch.1.w"
+                   "over_arch.0.b" "over_arch.0.w" "over_arch.1.b" "over_arch.1.w"))
+         (leg (nth 2 (rs/compile-dlrm-plan-spec cfg ks 4)))
+         (fus (nth 2 (rs/compile-dlrm-tbe-plan-spec cfg ks 4)))
+         (bf (nth 2 (rs/compile-dlrm-engine-plan-spec cfg 'bf16 (rs/dlrm-resident-names 'bf16 ks) 4)))
+         (q8 (nth 2 (rs/compile-dlrm-quant-plan-spec cfg ks 8 4)))
+         (q4 (nth 2 (rs/compile-dlrm-quant-plan-spec cfg ks 4 4))))
+    (assert-true "legacy v1 plan keeps the unfused BMM interaction" (fx= (count-ops leg "BMM" 0) 1))
+    (assert-eq "fused: one TBE_FWD" 1 (count-ops fus "TBE_FWD" 0))
+    (assert-eq "fused: one INTERACT_DOT_FWD" 1 (count-ops fus "INTERACT_DOT_FWD" 0))
+    (assert-eq "fused: four GEMM_EPI layers" 4 (count-ops fus "GEMM_EPI" 0))
+    (assert-eq "fused: no BMM / CONCAT2 / GATHER / COPY_STRIDED / EW_*" 0
+               (fx+ (count-ops fus "BMM" 0)
+                    (fx+ (count-ops fus "CONCAT2" 0)
+                         (fx+ (count-ops fus "GATHER" 0)
+                              (fx+ (count-ops fus "COPY_STRIDED" 0) (count-ops fus "EW_" 0))))))
+    (assert-eq "fused: 6 ops" 6 (len fus))
+    (assert-true (cat "fused plan shorter than legacy (" (str (len fus)) " < " (str (len leg)) ")")
+                 (fx< (len fus) (len leg)))
+    (assert-eq "bf16: BF16 TBE_FWD" 1 (count-ops bf "TBE_FWD" 0))
+    (assert-eq "bf16: four BF16 GEMMs" 4 (count-ops bf "GEMM " 0))
+    (assert-eq "bf16: four bf16 activation casts" 4 (count-ops bf "CAST bf16" 0))
+    (assert-eq "bf16: fused interaction" 1 (count-ops bf "INTERACT_DOT_FWD" 0))
+    (assert-eq "int8: TBE_QUANT_FWD" 1 (count-ops q8 "TBE_QUANT_FWD" 0))
+    (assert-eq "int8: four QGEMMs" 4 (count-ops q8 "QGEMM" 0))
+    (assert-eq "int8: fused interaction" 1 (count-ops q8 "INTERACT_DOT_FWD" 0))
+    (assert-eq "int8: no BATCH_INLINE / FP32 TBE" 0 (fx+ (count-ops q8 "BATCH_INLINE" 0) (count-ops q8 "TBE_FWD" 0)))
+    (assert-eq "int4: TBE_QUANT_FWD" 1 (count-ops q4 "TBE_QUANT_FWD" 0))
+    (assert-true "int4 and int8 TBE row formats differ" (not (equal (car q4) (car q8))))
+    (print (cat "  [OK] Gate 1b: v2.5 plans: fused FP32 " (str (len fus)) " ops (TBE_FWD + 4 GEMM_EPI + INTERACT_DOT_FWD) vs legacy "
+                (str (len leg)) "; BF16 and INT8/INT4 (TBE_QUANT_FWD + QGEMM + INTERACT_DOT_FWD) PLAN_RUN graphs"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Engine Parity (fused FP32 / BF16 / INT8 / INT4 vs legacy FP32) on a 50,000-Row Eval Set
+;; ---------------------------------------------------------------------------
+
+;; Generates B synthetic evaluation items starting at base-idx for a 50k-row CTR eval set.
+;; Labels correlate smoothly with dense feature sum and sparse bucket parity for realistic ROC-AUC (~0.85).
+(def- gen-eval-batch-loop ((base i64) (i i64) (b i64)
+                            (items-acc (list rs/PredictItem)) (lbl-acc (list f64)))
+                           -> (pair (list rs/PredictItem) (list f64))
+  (if (fx>= i b)
+    (cons (reverse items-acc) (reverse lbl-acc))
+    (let* ((idx (fx+ base i))
+           (s0 (fxmod (fx+ (fx* idx 37) 11) 101))
+           (s1 (fxmod (fx+ (fx* idx 53) 29) 101))
+           (s2 (fxmod (fx+ (fx* idx 71) 7) 101))
+           (s3 (fxmod (fx+ (fx* idx 89) 17) 101))
+           (f0 (f64* (f64 (fx- s0 50)) 0.04))
+           (f1 (f64* (f64 (fx- s1 50)) 0.04))
+           (f2 (f64* (f64 (fx- s2 50)) 0.04))
+           (f3 (f64* (f64 (fx- s3 50)) 0.04))
+           (u0 (fxmod idx 16))
+           (u1 (fxmod (fx+ idx 3) 16))
+           (i0 (fxmod (fx* idx 5) 24))
+           (c0 (fxmod (fx+ idx 7) 12))
+           (it (rs/make-predictitem (list f0 f1 f2 f3) (list (list u0 u1) (list i0) (list c0))))
+           (sig (f64+ f0 (f64- f1 (f64* 0.5 f2))))
+           (lbl (if (f64> sig 0.0) 1.0 0.0)))
+      (gen-eval-batch-loop base (fx+ i 1) b (cons it items-acc) (cons lbl lbl-acc)))))
+
+;; Updates max |a - b| across two equal-length f64 lists.
+(def- max-diff-loop ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (or (null a) (null b))
+    mx
+    (let ((d (abs-f64 (f64- (car a) (car b)))))
+      (max-diff-loop (cdr a) (cdr b) (if (f64> d mx) d mx)))))
+
+;; Prepends elements of xs onto acc.
+(def- rev-prepend-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (rev-prepend-f64 (cdr xs) (cons (car xs) acc))))
+
+;; Monotonic positive V1 request ID for the test transport link.
+(def- link-req-id () -> i64 !io
+  (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+;; Classifies one framed daemon reply into the RtLink contract ((ok . payload) or (err . msg)).
+(def- link-reply ((rr (pair sym any)) (id str)) -> (pair sym any)
+  (let ((resp (if (eq (car rr) 'ok) (str (cdr rr)) "")))
+    (cond
+      ((eq (car rr) 'err) (cons 'err (cat "rts-link: " (str (cdr rr)))))
+      ((equal resp (cat "OK " id)) (cons 'ok ""))
+      ((strx/starts-with resp (cat "OK " id " ")) (cons 'ok (sub resp (fx+ 4 (len id)) (len resp))))
+      ((strx/starts-with resp (cat "ERR " id " ")) (cons 'err (cat "rts-rpc: " resp)))
+      (t (cons 'err (cat "rts-link: unexpected daemon reply: " resp))))))
+
+;; Wraps an ml.runtime session as the shared ml.serve_quant link, so this test drives the exact
+;; loader, plan compiler and executor the live server runs.
+(def- test-link ((sess rt/RtSession)) -> (sq/RtLink (!io !fs !fs-ro !net !try)) (!io !fs !fs-ro !net !try !dyn)
+  (sq/make-rtlink
+    (lambda ((cmd str) (tmo i64)) -> (pair sym any)
+      (let ((id (str (link-req-id))))
+        (link-reply (rt/rt-raw-rpc sess (cat "V1 " id " " cmd)) id)))
+    (lambda ((dtype str) (numel i64) (raw str)) -> (pair sym any)
+      (rt/rt-upload-bytes sess dtype numel raw))
+    (lambda ((h i64)) -> (pair sym any) (rt/rt-download-bytes sess h))
+    "cpu"))
+
+;; Evaluates items on every model in order, returning (models' . outputs).
+(def- eval-models-loop! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (models (list sq/ServeModel))
+                         (items (list rs/PredictItem)) (mb i64) (m-acc (list sq/ServeModel))
+                         (o-acc (list (list f64)))) -> (pair (list sq/ServeModel) (list (list f64)))
+                        (!io !fs !fs-ro !net !try)
+  (if (null models)
+    (cons (reverse m-acc) (reverse o-acc))
+    (let ((r (assert-ok "eval-batch-with!"
+                        (sq/eval-batch-with! link (car models) (list (rs/make-predictrequest items "")) mb))))
+      (eval-models-loop! link (cdr models) items mb (cons (nth 1 r) m-acc) (cons (nth 0 r) o-acc)))))
+
+;; Prepends each output list onto its accumulator.
+(def- prepend-each ((outs (list (list f64))) (accs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
+  (if (null outs)
+    (reverse acc)
+    (prepend-each (cdr outs) (cdr accs) (cons (rev-prepend-f64 (car outs) (car accs)) acc))))
+
+;; Reverses every list.
+(def- reverse-each ((xs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
+  (if (null xs) (reverse acc) (reverse-each (cdr xs) (cons (reverse (car xs)) acc))))
+
+;; Evaluates total rows in batches of bs on every model, returning (list models' outputs labels).
+(def- eval-50k-loop! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (models (list sq/ServeModel))
+                      (done i64) (total i64) (bs i64) (accs (list (list f64))) (lb-acc (list f64)))
+                     -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx>= done total)
+    (list models (reverse-each accs nil) (reverse lb-acc))
+    (let* ((rem (fx- total done))
+           (cur-b (if (fx< rem bs) rem bs))
+           (gen (gen-eval-batch-loop done 0 cur-b nil nil))
+           (r (eval-models-loop! link models (car gen) bs nil nil)))
+      (eval-50k-loop! link (car r) (fx+ done cur-b) total bs (prepend-each (cdr r) accs nil)
+                      (rev-prepend-f64 (cdr gen) lb-acc)))))
+
+;; Frees every model on the link.
+(def- free-models! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (models (list sq/ServeModel))) -> bool
+                   (!io !fs !fs-ro !net !try)
+  (if (null models) t (progn (sq/free-model-with! link (car models)) (free-models! link (cdr models)))))
+
+;; Number of cached bucket plans of a model.
+(def- plan-count ((m sq/ServeModel)) -> i64
+  (len (map-keys (sq/servemodel-plan-cache m))))
+
+;; Verifies fused-FP32 parity with legacy FP32, BF16 / INT8 / INT4 accuracy and memory reduction, plan
+;; caching, and the 50k-row ROC-AUC delta, all through the shared serve_quant loader and executor.
+(def- test-gate2-quant-50k! ((rt-bin str) (bdir str) (b-shard str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (assert-ok "start quant rt" (rt/rt-start rt-bin "cpu")))
+         (link (test-link sess))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((m-leg (assert-ok "load legacy" (sq/load-model-bundle-with! link bdir 'legacy)))
+                        (m-fus (assert-ok "load fused" (sq/load-model-bundle-with! link bdir 'fused)))
+                        (m-bf (assert-ok "load bf16" (sq/load-model-bundle-with! link bdir 'bf16)))
+                        (m-q8 (assert-ok "load int8" (sq/load-model-bundle-with! link bdir 'int8)))
+                        (m-q4 (assert-ok "load int4" (sq/load-model-bundle-with! link bdir 'int4)))
+                        ;; Sharded bundles stream into the same fused layout.
+                        (m-sh (assert-ok "load sharded fused" (sq/load-model-bundle-with! link b-shard 'fused)))
+                        (_shv (assert-eq "sharded bundle version" 2 (sq/servemodel-version m-sh)))
+                        (_shf (sq/free-model-with! link m-sh))
+                        (fp-b (sq/servemodel-fp32-bytes m-fus))
+                        (bf-b (sq/servemodel-active-bytes m-bf))
+                        (q8-b (sq/servemodel-active-bytes m-q8))
+                        (q4-b (sq/servemodel-active-bytes m-q4))
+                        (_mb (assert-true (cat "bf16 halves weight memory (" (str bf-b) " vs fp32 " (str fp-b) ")")
+                                          (fx<= (fx* bf-b 10) (fx* fp-b 6))))
+                        (_m8 (assert-true "int8 reduces memory vs fp32" (fx< q8-b fp-b)))
+                        (_m4 (assert-true "int4 reduces memory vs int8" (fx< q4-b q8-b)))
+                        (big-cfg (rec/make-dlrmcfg 13 64
+                                   (list "c0" "c1" "c2" "c3" "c4" "c5" "c6" "c7" "c8" "c9"
+                                         "c10" "c11" "c12" "c13" "c14" "c15" "c16" "c17" "c18" "c19"
+                                         "c20" "c21" "c22" "c23" "c24" "c25")
+                                   (list 1000000 1000000 1000000 1000000 1000000 1000000 1000000 1000000
+                                         1000000 1000000 1000000 1000000 1000000 1000000 1000000 1000000
+                                         1000000 1000000 1000000 1000000 1000000 1000000 1000000 1000000
+                                         1000000 1000000)
+                                   (list 512 256 64) (list 512 256 1) 'sum))
+                        (big-q8 (rs/dlrm-param-memory-bytes big-cfg 'int8))
+                        (big-bf (rs/dlrm-param-memory-bytes big-cfg 'bf16))
+                        (big-ratio (f64/ (f64 (cdr big-q8)) (f64 (car big-q8))))
+                        (big-bf-ratio (f64/ (f64 (cdr big-bf)) (f64 (car big-bf))))
+                        (_br (assert-true "26x1M INT8 < 30% of FP32" (f64< big-ratio 0.30)))
+                        (_bb (assert-true "26x1M BF16 ~ 50% of FP32" (and (f64> big-bf-ratio 0.49) (f64< big-bf-ratio 0.51))))
+                        (ev (eval-50k-loop! link (list m-leg m-fus m-bf m-q8 m-q4) 0 50000 500
+                                            (list nil nil nil nil nil) nil))
+                        (models (nth 0 ev))
+                        (outs (nth 1 ev))
+                        (lbls (nth 2 ev))
+                        (o-leg (nth 0 outs))
+                        (mx-fus (max-diff-loop o-leg (nth 1 outs) 0.0))
+                        (mx-bf (max-diff-loop o-leg (nth 2 outs) 0.0))
+                        (mx8 (max-diff-loop o-leg (nth 3 outs) 0.0))
+                        (mx4 (max-diff-loop o-leg (nth 4 outs) 0.0))
+                        (auc-fp (rm/roc-auc o-leg lbls))
+                        (auc-bf (rm/roc-auc (nth 2 outs) lbls))
+                        (auc-q8 (rm/roc-auc (nth 3 outs) lbls))
+                        (auc-q4 (rm/roc-auc (nth 4 outs) lbls))
+                        (d-aucbf (abs-f64 (f64- auc-fp auc-bf)))
+                        (d-auc8 (abs-f64 (f64- auc-fp auc-q8)))
+                        (d-auc4 (abs-f64 (f64- auc-fp auc-q4)))
+                        (_n (assert-eq "50k rows evaluated" 50000 (len o-leg)))
+                        (_cf (assert-true (cat "fused FP32 == legacy FP32 (max|diff| < 1e-5), got " (f64->str mx-fus))
+                                          (f64< mx-fus 0.00001)))
+                        (_cb (assert-true (cat "BF16 max|logit diff| < 0.05, got " (fmt4 mx-bf)) (f64< mx-bf 0.05)))
+                        (_ab (assert-true (cat "BF16 |AUC diff| < 0.01, got " (fmt4 d-aucbf)) (f64< d-aucbf 0.01)))
+                        (_c8 (assert-true (cat "INT8 max|logit diff| < 0.05, got " (fmt4 mx8)) (f64< mx8 0.05)))
+                        (_a8 (assert-true (cat "INT8 |AUC diff| < 0.01, got " (fmt4 d-auc8)) (f64< d-auc8 0.01)))
+                        (_c4 (assert-true (cat "INT4 max|logit diff| < 0.25, got " (fmt4 mx4)) (f64< mx4 0.25)))
+                        ;; Plan caching: the load-time bucket-1 plan plus one bucket-500 plan serve all 100 batches.
+                        (_pc (assert-eq "fused plan cache: bucket 1 + bucket 500" 2 (plan-count (nth 1 models))))
+                        (_pq (assert-eq "int8 plan cache: bucket 1 + bucket 500" 2 (plan-count (nth 3 models))))
+                        ;; A repeated batch reuses the cached plan and is bit-identical.
+                        (gen (gen-eval-batch-loop 123 0 7 nil nil))
+                        (r1 (eval-models-loop! link (list (nth 3 models)) (car gen) 500 nil nil))
+                        (r2 (eval-models-loop! link (car r1) (car gen) 500 nil nil))
+                        (_rd (assert-eq "int8 repeated batch identical" (car (cdr r1)) (car (cdr r2))))
+                        (_rp (assert-eq "int8 bucket-8 plan added once" 3 (plan-count (car (car r2)))))
+                        (_fr (free-models! link (list (nth 0 models) (nth 1 models) (nth 2 models) (car (car r2))
+                                                      (nth 4 models))))
+                        (info (assert-ok "info after free" (rt/rt-info sess)))
+                        (_z (assert-eq "zero leaked handles after quant eval" "0" (map-get-or info "active_handles" ""))))
+                   (print (cat "  [OK] Gate 2: 50k-row engine parity vs legacy FP32: fused max|diff|=" (f64->str mx-fus)
+                               " | BF16 max|diff|=" (fmt4 mx-bf) " |dAUC|=" (fmt4 d-aucbf)
+                               " mem=" (fmt4 (f64/ (f64* 100.0 (f64 bf-b)) (f64 fp-b))) "%"
+                               " | INT8 max|diff|=" (fmt4 mx8) " AUC_fp32=" (fmt4 auc-fp) " AUC_int8=" (fmt4 auc-q8)
+                               " |dAUC|=" (fmt4 d-auc8)
+                               " | INT4 max|diff|=" (fmt4 mx4) " |dAUC|=" (fmt4 d-auc4)
+                               " | 26x1M INT8 mem=" (fmt4 (f64* big-ratio 100.0)) "% BF16 mem="
+                               (fmt4 (f64* big-bf-ratio 100.0)) "% of FP32"))
+                   t))))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 2 failed: " (str (at tr 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3..7: Live Server v2 Tests (SHM/AF_UNIX, Pool, Binary, Loadgen, Reload, Crash, Quant)
+;; ---------------------------------------------------------------------------
+
+;; Asserts every worker of a /v1/workers JSON reports transport tr.
+(def- all-transport-p ((warr (vec any)) (i i64) (tr str)) -> bool
+  (or (fx>= i (len warr))
+      (and (equal (get (at warr i) "transport") tr) (all-transport-p warr (fx+ i 1) tr))))
+
+;; Starts a W-worker server and returns (workers-json . server); the caller stops it.
+(def- start-and-workers! ((srv-bin str) (probe str) (pfile str) (args (list str))) -> (pair (map str any) (pair i64 i64))
+                         (!fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin pfile nil args))
+         (w (http-req! probe (cdr sv) "GET" "/v1/workers" "")))
+    (cons (assert-ok "decode workers" (sjson/decode (cdr w))) sv)))
+
+;; Verifies SHM vs AF_UNIX at W=1 and W=4 (explicit SHM at W=4 works under the default ACR worker count),
+;; the auto policy (fail-closed keeps AF_UNIX, restart mode negotiates SHM), and in-server RPC latency.
+(def- test-gate3-transport! ((srv-bin str) (probe str) (rt-bin str) (bdir str) (cfg rec/DlrmCfg)
+                             (tree (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((base (list "--bundle" bdir "--rt-bin" rt-bin "--health-interval-ms" "0"))
+         (s0 (make-small-sample 5))
+         (ref0 (offline-logit cfg tree s0))
+         (pbody (small-sample-json s0))
+         ;; 1. W=1 SHM
+         (s1 (start-and-workers! srv-bin probe (sh/path-join tmpdir "p_shm.txt")
+                                 (append base (list "--workers" "1" "--transport" "shm"))))
+         (_t1 (assert-eq "W=1 worker 0 transport is shm" "shm" (get (at (get (car s1) "workers") 0) "transport")))
+         (b1 (http-req! probe (cdr (cdr s1)) "GET" "/v1/bench-rpc?iters=200" ""))
+         (shm-us (json-num-f64 (get (assert-ok "decode bench-rpc shm" (sjson/decode (cdr b1))) "us_per_rpc")))
+         (_st1 (stop-server! probe (car (cdr s1)) (cdr (cdr s1))))
+         ;; 2. W=1 AF_UNIX
+         (s2 (start-and-workers! srv-bin probe (sh/path-join tmpdir "p_unix.txt")
+                                 (append base (list "--workers" "1" "--transport" "unix"))))
+         (_t2 (assert-eq "W=1 worker 0 transport is unix" "unix" (get (at (get (car s2) "workers") 0) "transport")))
+         (b2 (http-req! probe (cdr (cdr s2)) "GET" "/v1/bench-rpc?iters=200" ""))
+         (unix-us (json-num-f64 (get (assert-ok "decode bench-rpc unix" (sjson/decode (cdr b2))) "us_per_rpc")))
+         (_st2 (stop-server! probe (car (cdr s2)) (cdr (cdr s2))))
+         ;; 3. W=4 explicit SHM with the default ACR worker count (v2 fell back to AF_UNIX here)
+         (s3 (start-and-workers! srv-bin probe (sh/path-join tmpdir "p_shm4.txt")
+                                 (append base (list "--workers" "4" "--transport" "shm"))))
+         (_t3 (assert-true "W=4 --transport shm: all 4 workers on SHM" (all-transport-p (get (car s3) "workers") 0 "shm")))
+         (_p3 (assert-all-predicts-ver-loop! probe (cdr (cdr s3)) pbody 1 ref0 8))
+         (_st3 (stop-server! probe (car (cdr s3)) (cdr (cdr s3))))
+         ;; 4. W=4 explicit AF_UNIX
+         (s4 (start-and-workers! srv-bin probe (sh/path-join tmpdir "p_unix4.txt")
+                                 (append base (list "--workers" "4" "--transport" "unix"))))
+         (_t4 (assert-true "W=4 --transport unix: all 4 workers on AF_UNIX"
+                           (all-transport-p (get (car s4) "workers") 0 "unix")))
+         (_p4 (assert-all-predicts-ver-loop! probe (cdr (cdr s4)) pbody 1 ref0 8))
+         (_st4 (stop-server! probe (car (cdr s4)) (cdr (cdr s4))))
+         ;; 5. auto policy: fail-closed keeps AF_UNIX (only AF_UNIX can hold a reply across a stall)
+         (s5 (start-and-workers! srv-bin probe (sh/path-join tmpdir "p_auto_fc.txt")
+                                 (append base (list "--workers" "4" "--transport" "auto"))))
+         (_t5 (assert-true "auto + fail-closed selects unix" (all-transport-p (get (car s5) "workers") 0 "unix")))
+         (_st5 (stop-server! probe (car (cdr s5)) (cdr (cdr s5))))
+         ;; 6. auto policy: restart mode negotiates SHM at W=4 (dirty-I/O lane parks SHM waits)
+         (s6 (start-and-workers! srv-bin probe (sh/path-join tmpdir "p_auto_rs.txt")
+                                 (append base (list "--workers" "4" "--transport" "auto" "--daemon-recovery" "restart"))))
+         (_t6 (assert-true "auto + restart selects shm at W=4" (all-transport-p (get (car s6) "workers") 0 "shm")))
+         (_p6 (assert-all-predicts-ver-loop! probe (cdr (cdr s6)) pbody 1 ref0 4))
+         (_st6 (stop-server! probe (car (cdr s6)) (cdr (cdr s6)))))
+    (print (cat "  [OK] Gate 3: In-server RPC latency: SHM=" (fmt4 shm-us) " us/rpc, AF_UNIX="
+                (fmt4 unix-us) " us/rpc; W=4 SHM and W=4 AF_UNIX serve exact logits; auto policy verified"))
+    t))
+
+;; Sums total_batches across a JSON workers array and counts how many workers served >= 1 batch.
+(def- count-worker-batches-loop ((warr (vec any)) (i i64) (n i64) (tot i64) (active i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons tot active)
+    (let ((b (get (at warr i) "total_batches")))
+      (count-worker-batches-loop warr (fx+ i 1) n (fx+ tot b) (if (fx> b 0) (fx+ active 1) active)))))
+
+;; Tests 4-worker pool, binary + JSON wire parity, closed & open loop loadgen, and 429 backpressure.
+(def- test-gate4-pool-bin-loadgen! ((srv-bin str) (lg-bin str) (probe str) (rt-bin str)
+                                    (bdir str) (cfg rec/DlrmCfg) (tree1 (map str any))
+                                    (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_pool.txt") nil
+                            (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "4"
+                                  "--threads-per-worker" "1" "--transport" "shm"
+                                  "--max-batch" "8" "--max-wait-ms" "4" "--max-queue" "128"
+                                  "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((rd (http-req! probe port "GET" "/readyz" ""))
+                        (_rc (assert-eq "readyz 200" 200 (car rd)))
+                        (rdm (assert-ok "readyz json" (sjson/decode (cdr rd))))
+                        (_hw (assert-eq "4 healthy workers" 4 (get rdm "healthy_workers")))
+                        ;; W=4 runs on SHM under the default ACR worker count (SHM waits park on the dirty-I/O lane)
+                        (wm0 (assert-ok "workers json" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (_shm (assert-true "W=4 --transport shm: every worker on SHM" (all-transport-p (get wm0 "workers") 0 "shm")))
+                        (_r404 (assert-eq "/v1/recommend without an ANN index -> 404" 404
+                                          (car (http-req! probe port "POST" "/v1/recommend" "{}"))))
+                        ;; Single JSON & Binary parity against offline rec/dlrm-forward-csr
+                        (s0 (make-small-sample 5))
+                        (ref0 (offline-logit cfg tree1 s0))
+                        (jres (http-req! probe port "POST" "/v1/predict" (small-sample-json s0)))
+                        (_jc (assert-eq "json predict 200" 200 (car jres)))
+                        (jm (assert-ok "json predict decode" (sjson/decode (cdr jres))))
+                        (jlog (json-num-f64 (at (get jm "logits") 0)))
+                        (_jp (assert-close "json vs offline" ref0 jlog 1e-5))
+                        (breq (rs/encode-predict-binary
+                                (rs/make-predictrequest (list (rs/make-predictitem (car s0) (cdr s0))) "") 4 3))
+                        (bres (http-post-bin! probe tmpdir port "/v1/predict" breq))
+                        (_bc (assert-eq "binary predict 200" 200 (car bres)))
+                        (bdec (assert-ok "binary resp decode" (rs/decode-predict-response-binary (cdr bres))))
+                        (blog (car (nth 0 bdec)))
+                        (_bp (assert-close "binary vs offline" ref0 blog 1e-5))
+                        (_jb (assert-close "binary vs json exact" jlog blog 1e-6))
+                        ;; Malformed binary payload -> HTTP 400
+                        (badb (http-post-bin! probe tmpdir port "/v1/predict" "BAD!truncated"))
+                        (_b400 (assert-eq "bad binary -> 400" 400 (car badb)))
+                        ;; Run loadgen: closed-loop JSON
+                        (lg1 (sh/exec-timeout 30 nil
+                               (list lg-bin "--port" (str port) "--mode" "closed" "--format" "json"
+                                     "--concurrency" "8" "--requests" "80" "--warmup-ms" "0"
+                                     "--num-dense" "4" "--num-sparse" "3" "--table-sizes" "16,24,12") ""))
+                        (_lg1c (assert-eq (cat "loadgen closed json: " (at lg1 2)) 0 (at lg1 0)))
+                        (lg1m (assert-ok "lg1 json" (sjson/decode (strx/trim (at lg1 1)))))
+                        (_lg1ok (assert-eq "lg1 80 ok" 80 (get lg1m "ok_requests")))
+                        (_lg1er (assert-eq "lg1 0 errors" 0 (get lg1m "errors_total")))
+                        ;; Run loadgen: closed-loop binary
+                        (lg2 (sh/exec-timeout 30 nil
+                               (list lg-bin "--port" (str port) "--mode" "closed" "--format" "binary"
+                                     "--concurrency" "8" "--requests" "80" "--warmup-ms" "0"
+                                     "--num-dense" "4" "--num-sparse" "3" "--table-sizes" "16,24,12") ""))
+                        (_lg2c (assert-eq (cat "loadgen closed bin: " (at lg2 2)) 0 (at lg2 0)))
+                        (lg2m (assert-ok "lg2 json" (sjson/decode (strx/trim (at lg2 1)))))
+                        (_lg2ok (assert-eq "lg2 80 ok" 80 (get lg2m "ok_requests")))
+                        (_lg2er (assert-eq "lg2 0 errors" 0 (get lg2m "errors_total")))
+                        (_qord (assert-true "quantiles monotonic"
+                                            (and (fx<= (get lg2m "p50_us") (get lg2m "p90_us"))
+                                                 (fx<= (get lg2m "p90_us") (get lg2m "p99_us"))
+                                                 (fx<= (get lg2m "p99_us") (get lg2m "max_us")))))
+                        ;; Run loadgen: open-loop Poisson binary (coordinated-omission-safe)
+                        (lg3 (sh/exec-timeout 30 nil
+                               (list lg-bin "--port" (str port) "--mode" "open" "--format" "binary"
+                                     "--concurrency" "8" "--qps" "200" "--requests" "60" "--warmup-ms" "0"
+                                     "--num-dense" "4" "--num-sparse" "3" "--table-sizes" "16,24,12") ""))
+                        (_lg3c (assert-eq (cat "loadgen open bin: " (at lg3 2)) 0 (at lg3 0)))
+                        (lg3m (assert-ok "lg3 json" (sjson/decode (strx/trim (at lg3 1)))))
+                        (_lg3ok (assert-eq "lg3 60 ok" 60 (get lg3m "ok_requests")))
+                        (_lg3er (assert-eq "lg3 0 errors" 0 (get lg3m "errors_total")))
+                        ;; Verify work distributed across multiple workers in the 4-worker pool
+                        (wm1 (assert-ok "workers after load" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (wcnt (count-worker-batches-loop (get wm1 "workers") 0 4 0 0))
+                        (_act (assert-true (cat "multiple workers active, got " (str (cdr wcnt))) (fx>= (cdr wcnt) 2))))
+                   (print (cat "  [OK] Gate 4a: 4-worker pool + binary/JSON parity + loadgen (closed JSON="
+                               (str (get lg1m "qps")) " qps, closed BIN=" (str (get lg2m "qps"))
+                               " qps, open BIN p50=" (str (get lg3m "p50_us")) "us p99="
+                               (str (get lg3m "p99_us")) "us; active_workers=" (str (cdr wcnt)) "/4)"))
+                   t))))
+         (_st (stop-server! probe (car sv) port))
+         (_chk (if (eq (at tr 0) 'ok) t (error (cat "Gate 4a failed: " (str (at tr 1))))))
+         ;; Gate 4b: HTTP 429 backpressure when max-queue is tiny (max-queue=1, max-wait-ms=80, C=16)
+         (sv-bp (start-server! srv-bin (sh/path-join tmpdir "p_bp.txt") nil
+                               (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                     "--max-batch" "64" "--max-wait-ms" "80" "--max-queue" "1"
+                                     "--health-interval-ms" "0")))
+         (bp-r (sh/exec-timeout 30 nil
+                 (list lg-bin "--port" (str (cdr sv-bp)) "--mode" "closed" "--format" "json"
+                       "--concurrency" "16" "--requests" "64" "--warmup-ms" "0"
+                       "--num-dense" "4" "--num-sparse" "3" "--table-sizes" "16,24,12") ""))
+         (_stbp (stop-server! probe (car sv-bp) (cdr sv-bp)))
+         (_bpc (assert-eq (cat "bp loadgen: " (at bp-r 2)) 0 (at bp-r 0)))
+         (bpm (assert-ok "bp json" (sjson/decode (strx/trim (at bp-r 1)))))
+         (_bp429 (assert-true (cat "expected HTTP 429 backpressure, got err_429=" (str (get bpm "err_429")))
+                              (fx> (get bpm "err_429") 0))))
+    (print (cat "  [OK] Gate 4b: Backpressure verified (err_429=" (str (get bpm "err_429"))
+                " ok=" (str (get bpm "ok_requests")) ")"))
+    t))
+
+;; Validates every line of RELOAD_RACE output: zero mixed versions, every v1/v2 logit exact.
+(def- verify-reload-race-lines ((lines (list str)) (ref1 f64) (ref2 f64)
+                                (v1-cnt i64) (v2-cnt i64) (reload-ok bool)) -> (list any)
+  (if (null lines)
+    (list v1-cnt v2-cnt reload-ok)
+    (let* ((ln (car lines))
+           (parts (strx/split-char ln 9)))
+      (cond
+        ((and (fx>= (len parts) 3) (equal (nth 0 parts) "RELOAD"))
+         (let ((st (strx/parse-int-strict (nth 1 parts))))
+           (assert-eq "race reload status 200" 200 st)
+           (verify-reload-race-lines (cdr lines) ref1 ref2 v1-cnt v2-cnt t)))
+        ((and (fx>= (len parts) 3) (equal (nth 0 parts) "RESP"))
+         (let* ((st (strx/parse-int-strict (nth 1 parts)))
+                (_s200 (assert-eq "race predict status 200" 200 st))
+                (m (assert-ok "race predict json" (sjson/decode (nth 2 parts))))
+                (ver (get m "bundle_version"))
+                (lg (json-num-f64 (at (get m "logits") 0))))
+           (cond
+             ((fx= ver 1)
+              (assert-close "race v1 logit exact" ref1 lg 1e-5)
+              (verify-reload-race-lines (cdr lines) ref1 ref2 (fx+ v1-cnt 1) v2-cnt reload-ok))
+             ((fx= ver 2)
+              (assert-close "race v2 logit exact" ref2 lg 1e-5)
+              (verify-reload-race-lines (cdr lines) ref1 ref2 v1-cnt (fx+ v2-cnt 1) reload-ok))
+             (t (error (cat "unexpected bundle_version during reload race: " (str ver)))))))
+        (t (verify-reload-race-lines (cdr lines) ref1 ref2 v1-cnt v2-cnt reload-ok))))))
+
+;; Verifies two-phase atomic /v1/reload across 4 workers (tamper rejection + zero mixed versions under load).
+(def- test-gate5-atomic-reload! ((srv-bin str) (probe str) (rt-bin str)
+                                 (b1 str) (b2 str) (b3-bad str)
+                                 (cfg rec/DlrmCfg) (t1 (map str any)) (t2 (map str any))
+                                 (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_rel.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "4"
+                                  "--max-batch" "4" "--max-wait-ms" "2" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((s0 (make-small-sample 9))
+                        (ref1 (offline-logit cfg t1 s0))
+                        (ref2 (offline-logit cfg t2 s0))
+                        (_diff (assert-true "v1 and v2 logits distinct" (f64> (abs-f64 (f64- ref1 ref2)) 1e-4)))
+                        (pbody (small-sample-json s0))
+                        ;; 1. Tampered v3 reload rejected with 422; all 4 workers stay at v1
+                        (bad-r (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b3-bad "\"}")))
+                        (_c422 (assert-eq "tampered reload 422" 422 (car bad-r)))
+                        (wm-bad (assert-ok "workers after bad reload" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (_v1a (assert-eq "still version 1" 1 (get wm-bad "version")))
+                        ;; 2. Concurrent /v1/predict load during atomic /v1/reload to v2
+                        (pf (sh/path-join tmpdir "race_body.json"))
+                        (_wf (write-file pf pbody))
+                        (race (sh/exec-timeout 60 nil
+                                (list probe (str port) "RELOAD_RACE" pf (cat "{\"bundle_dir\":\"" b2 "\"}")) ""))
+                        (_rc (assert-eq (cat "reload race: " (at race 2)) 0 (at race 0)))
+                        (res (verify-reload-race-lines (strx/split-lines (strx/trim (at race 1)))
+                                                       ref1 ref2 0 0 nil))
+                        (_rok (assert-true "race reload succeeded" (nth 2 res)))
+                        (_tot (assert-eq "all 240 concurrent predictions answered" 240 (fx+ (nth 0 res) (nth 1 res))))
+                        (_v2seen (assert-true "concurrent traffic saw v2 after atomic barrier" (fx> (nth 1 res) 0)))
+                        ;; 3. After reload, EVERY worker reports version 2 and serves v2
+                        (wm2 (assert-ok "workers after v2" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (warr (get wm2 "workers"))
+                        (_w0 (assert-eq "worker 0 v2" 2 (get (at warr 0) "version")))
+                        (_w1 (assert-eq "worker 1 v2" 2 (get (at warr 1) "version")))
+                        (_w2 (assert-eq "worker 2 v2" 2 (get (at warr 2) "version")))
+                        (_w3 (assert-eq "worker 3 v2" 2 (get (at warr 3) "version")))
+                        (post-r (http-req! probe port "POST" "/v1/predict" pbody))
+                        (post-m (assert-ok "post-reload json" (sjson/decode (cdr post-r))))
+                        (_pv2 (assert-eq "post-reload ver 2" 2 (get post-m "bundle_version")))
+                        (_pl2 (assert-close "post-reload logit == v2" ref2 (json-num-f64 (at (get post-m "logits") 0)) 1e-5)))
+                   (print (cat "  [OK] Gate 5: Atomic 4-worker /v1/reload verified (v1=" (str (nth 0 res))
+                               ", v2=" (str (nth 1 res)) " concurrent reqs, 0 mixed versions, all 4 workers @ v2)"))
+                   t))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 5 failed: " (str (at tr 1)))))))
+
+;; Polls /v1/workers until worker 0 shows restarts >= 1 and status == "healthy".
+(def- wait-worker0-recovered! ((probe str) (port i64) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+  (if (fx<= tries 0)
+    (error "timed out waiting for crashed worker 0 to recover")
+    (let* ((w (http-req! probe port "GET" "/v1/workers" ""))
+           (wm (assert-ok "workers poll" (sjson/decode (cdr w))))
+           (w0 (at (get wm "workers") 0)))
+      (if (and (fx>= (get w0 "restarts") 1) (equal (get w0 "status") "healthy"))
+        w0
+        (progn
+          (sh/exec-cmd (list "sleep" "0.1") "")
+          (wait-worker0-recovered! probe port (fx- tries 1)))))))
+
+;; Verifies SIGKILLing a daemon worker causes HTTP 503 (never hangs) and --daemon-recovery restart recovery.
+(def- test-gate6-crash-recovery! ((srv-bin str) (probe str) (rt-bin str) (bdir str)
+                                  (cfg rec/DlrmCfg) (t1 (map str any))
+                                  (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_crash.txt") nil
+                            (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                  "--transport" "unix" "--rpc-timeout-ms" "1000" "--daemon-recovery" "restart"
+                                  "--health-interval-ms" "0" "--max-batch" "1" "--max-wait-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((s0 (make-small-sample 3))
+                        (ref0 (offline-logit cfg t1 s0))
+                        (pbody (small-sample-json s0))
+                        (wm0 (assert-ok "workers before crash" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (old-dpid (get (at (get wm0 "workers") 0) "daemon_pid"))
+                        (_dp (assert-true (cat "daemon_pid > 0, got " (str old-dpid)) (fx> old-dpid 0)))
+                        ;; SIGKILL the underlying alien-ml-rt daemon!
+                        (kr (sh/exec-cmd (list "kill" "-9" (str old-dpid)) ""))
+                        (_kc (assert-eq "kill -9 daemon succeeded" 0 (at kr 0)))
+                        (_sl (sh/exec-cmd (list "sleep" "0.05") ""))
+                        ;; Immediate /v1/predict MUST fail promptly with HTTP 503 (never hang!)
+                        (cr (http-req! probe port "POST" "/v1/predict" pbody))
+                        (_c503 (assert-eq "crashed daemon returns HTTP 503" 503 (car cr)))
+                        ;; Worker automatically restarts with a fresh daemon_pid and healthy status
+                        (w0-rec (wait-worker0-recovered! probe port 50))
+                        (new-dpid (get w0-rec "daemon_pid"))
+                        (_nd (assert-true "new daemon_pid != old daemon_pid" (not (fx= new-dpid old-dpid))))
+                        ;; Subsequent /v1/predict succeeds with HTTP 200 and exact numerical parity!
+                        (ok-r (http-req! probe port "POST" "/v1/predict" pbody))
+                        (_c200 (assert-eq "recovered predict 200" 200 (car ok-r)))
+                        (ok-m (assert-ok "recovered json" (sjson/decode (cdr ok-r))))
+                        (_eq (assert-close "recovered logit exact" ref0 (json-num-f64 (at (get ok-m "logits") 0)) 1e-5)))
+                   (print (cat "  [OK] Gate 6: Crashed daemon (pid=" (str old-dpid)
+                               ") failed in-flight request with HTTP 503 and auto-restarted (new pid="
+                               (str new-dpid) ", restarts=" (str (get w0-rec "restarts")) ")"))
+                   t))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 6 failed: " (str (at tr 1)))))))
+
+;; Verifies live --quant int8 and --quant int4 serving E2E (JSON + binary + memory reporting).
+(def- test-gate7-quant-server! ((srv-bin str) (probe str) (rt-bin str) (bdir str)
+                                (cfg rec/DlrmCfg) (t1 (map str any))
+                                (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((s0 (make-small-sample 7))
+         (ref0 (offline-logit cfg t1 s0))
+         (pbody (small-sample-json s0))
+         (breq (rs/encode-predict-binary
+                 (rs/make-predictrequest (list (rs/make-predictitem (car s0) (cdr s0))) "") 4 3))
+         ;; 1. --quant int8 server
+         (sv8 (start-server! srv-bin (sh/path-join tmpdir "p_q8.txt") nil
+                             (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "2"
+                                   "--quant" "int8" "--max-batch" "8" "--max-wait-ms" "2"
+                                   "--health-interval-ms" "0")))
+         (tr8 (xa-try
+                (lambda ()
+                  (let* ((wm (assert-ok "q8 workers" (sjson/decode (cdr (http-req! probe (cdr sv8) "GET" "/v1/workers" "")))))
+                         (_qm (assert-eq "quant=int8" "int8" (get wm "quant")))
+                         (_mem (assert-true "int8 active_bytes < fp32_bytes" (fx< (get wm "active_bytes") (get wm "fp32_bytes"))))
+                         (jr (http-req! probe (cdr sv8) "POST" "/v1/predict" pbody))
+                         (_jc (assert-eq "q8 json 200" 200 (car jr)))
+                         (jm (assert-ok "q8 json dec" (sjson/decode (cdr jr))))
+                         (jlg (json-num-f64 (at (get jm "logits") 0)))
+                         (_jp (assert-close "q8 json vs fp32" ref0 jlg 0.05))
+                         (br (http-post-bin! probe tmpdir (cdr sv8) "/v1/predict" breq))
+                         (_bc (assert-eq "q8 bin 200" 200 (car br)))
+                         (bd (assert-ok "q8 bin dec" (rs/decode-predict-response-binary (cdr br))))
+                         (_bp (assert-close "q8 bin == json" jlg (car (nth 0 bd)) 1e-6)))
+                    t))))
+         (_st8 (stop-server! probe (car sv8) (cdr sv8)))
+         (_ck8 (if (eq (at tr8 0) 'ok) t (error (cat "Gate 7 int8 failed: " (str (at tr8 1))))))
+         ;; 2. --quant int4 server
+         (sv4 (start-server! srv-bin (sh/path-join tmpdir "p_q4.txt") nil
+                             (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "1"
+                                   "--quant" "int4" "--max-batch" "8" "--max-wait-ms" "2"
+                                   "--health-interval-ms" "0")))
+         (tr4 (xa-try
+                (lambda ()
+                  (let* ((wm (assert-ok "q4 workers" (sjson/decode (cdr (http-req! probe (cdr sv4) "GET" "/v1/workers" "")))))
+                         (_qm (assert-eq "quant=int4" "int4" (get wm "quant")))
+                         (jr (http-req! probe (cdr sv4) "POST" "/v1/predict" pbody))
+                         (_jc (assert-eq "q4 json 200" 200 (car jr)))
+                         (jm (assert-ok "q4 json dec" (sjson/decode (cdr jr))))
+                         (jlg (json-num-f64 (at (get jm "logits") 0)))
+                         (_jp (assert-close "q4 json vs fp32" ref0 jlg 0.25)))
+                    t))))
+         (_st4 (stop-server! probe (car sv4) (cdr sv4)))
+         (_ck4 (if (eq (at tr4 0) 'ok) t (error (cat "Gate 7 int4 failed: " (str (at tr4 1))))))
+         ;; 3. --quant bf16 server (BF16 TBE + native BF16 GEMM): ~2x weight memory reduction, near-FP32 logits
+         (svb (start-server! srv-bin (sh/path-join tmpdir "p_bf16.txt") nil
+                             (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "2"
+                                   "--quant" "bf16" "--max-batch" "8" "--max-wait-ms" "2"
+                                   "--health-interval-ms" "0")))
+         (bf-mem (xa-try
+                   (lambda ()
+                     (let* ((wm (assert-ok "bf16 workers" (sjson/decode (cdr (http-req! probe (cdr svb) "GET" "/v1/workers" "")))))
+                            (_qm (assert-eq "quant=bf16" "bf16" (get wm "quant")))
+                            (ab (get wm "active_bytes"))
+                            (fb (get wm "fp32_bytes"))
+                            (_mem (assert-true (cat "bf16 active_bytes " (str ab) " <= 0.6 x fp32_bytes " (str fb))
+                                               (fx<= (fx* ab 10) (fx* fb 6))))
+                            (jr (http-req! probe (cdr svb) "POST" "/v1/predict" pbody))
+                            (_jc (assert-eq "bf16 json 200" 200 (car jr)))
+                            (jlg (json-num-f64 (at (get (assert-ok "bf16 json dec" (sjson/decode (cdr jr))) "logits") 0)))
+                            (_jp (assert-close "bf16 json vs fp32" ref0 jlg 0.03))
+                            (br (http-post-bin! probe tmpdir (cdr svb) "/v1/predict" breq))
+                            (_bc (assert-eq "bf16 bin 200" 200 (car br)))
+                            (bd (assert-ok "bf16 bin dec" (rs/decode-predict-response-binary (cdr br))))
+                            (_bp (assert-close "bf16 bin == json" jlg (car (nth 0 bd)) 1e-6)))
+                       (f64/ (f64* 100.0 (f64 ab)) (f64 fb))))))
+         (_stb (stop-server! probe (car svb) (cdr svb)))
+         (_ckb (if (eq (at bf-mem 0) 'ok) t (error (cat "Gate 7 bf16 failed: " (str (at bf-mem 1))))))
+         ;; 4. --engine fused FP32 server: exact parity with the offline FP32 reference
+         (svf (start-server! srv-bin (sh/path-join tmpdir "p_fused.txt") nil
+                             (list "--bundle" bdir "--rt-bin" rt-bin "--workers" "2"
+                                   "--engine" "fused" "--max-batch" "8" "--max-wait-ms" "2"
+                                   "--health-interval-ms" "0")))
+         (trf (xa-try
+                (lambda ()
+                  (let* ((wm (assert-ok "fused workers" (sjson/decode (cdr (http-req! probe (cdr svf) "GET" "/v1/workers" "")))))
+                         (_en (assert-eq "engine=fused" "fused" (get wm "engine")))
+                         (_ap (assert-all-predicts-ver-loop! probe (cdr svf) pbody 1 ref0 3))
+                         (br (http-post-bin! probe tmpdir (cdr svf) "/v1/predict" breq))
+                         (bd (assert-ok "fused bin dec" (rs/decode-predict-response-binary (cdr br)))))
+                    (assert-close "fused bin vs fp32" ref0 (car (nth 0 bd)) 1e-5)))))
+         (_stf (stop-server! probe (car svf) (cdr svf)))
+         (_ckf (if (eq (at trf 0) 'ok) t (error (cat "Gate 7 fused failed: " (str (at trf 1)))))))
+    (print (cat "  [OK] Gate 7: Live --quant int8 / int4 / bf16 (mem=" (fmt4 (at bf-mem 1))
+                "% of FP32) and --engine fused servers verified (JSON + binary)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 8: Adversarial Review Regressions (H1, H2, M1, L1, L4)
+;; ---------------------------------------------------------------------------
+
+;; Repeats float value val n times into a list.
+(def- repeat-f64-loop ((n i64) (val f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-f64-loop (fx- n 1) val (cons val acc))))
+
+;; Parses POISON_PAIR stdout lines into (good-status good-body bad-status bad-body).
+(def- parse-poison-lines ((lines (list str)) (gs i64) (gb str) (bs i64) (bb str)) -> (list any)
+  (if (null lines)
+    (list gs gb bs bb)
+    (let ((parts (strx/split-char (car lines) 9)))
+      (cond
+        ((and (fx>= (len parts) 3) (equal (nth 0 parts) "GOOD"))
+         (let ((st (strx/parse-int-strict (nth 1 parts))))
+           (parse-poison-lines (cdr lines) (if (null st) 0 st) (nth 2 parts) bs bb)))
+        ((and (fx>= (len parts) 3) (equal (nth 0 parts) "BAD"))
+         (let ((st (strx/parse-int-strict (nth 1 parts))))
+           (parse-poison-lines (cdr lines) gs gb (if (null st) 0 st) (nth 2 parts))))
+        (t (parse-poison-lines (cdr lines) gs gb bs bb))))))
+
+;; Verifies n consecutive /v1/predict requests all return HTTP 200, expected-ver, and exact logit.
+(def- assert-all-predicts-ver-loop! ((probe str) (port i64) (pbody str) (exp-ver i64)
+                                     (exp-logit f64) (rem i64)) -> bool (!fs-ro !exec !try)
+  (if (fx<= rem 0)
+    t
+    (let* ((r (http-req! probe port "POST" "/v1/predict" pbody))
+           (_c (assert-eq "post-reload predict 200" 200 (car r)))
+           (m (assert-ok "post-reload decode" (sjson/decode (cdr r))))
+           (_v (assert-eq "post-reload version matches" exp-ver (get m "bundle_version")))
+           (_l (assert-close "post-reload logit matches" exp-logit (json-num-f64 (at (get m "logits") 0)) 1e-5)))
+      (assert-all-predicts-ver-loop! probe port pbody exp-ver exp-logit (fx- rem 1)))))
+
+;; Polls /v1/workers until worker 0 shows restarts >= 1, status == "healthy", and version == exp-ver.
+(def- wait-worker0-ver! ((probe str) (port i64) (exp-ver i64) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+  (if (fx<= tries 0)
+    (error (cat "timed out waiting for worker 0 healthy @ version " (str exp-ver)))
+    (let* ((w (http-req! probe port "GET" "/v1/workers" ""))
+           (wm (assert-ok "workers ver poll" (sjson/decode (cdr w))))
+           (w0 (at (get wm "workers") 0)))
+      (if (and (fx>= (get w0 "restarts") 1)
+               (equal (get w0 "status") "healthy")
+               (fx= (get w0 "version") exp-ver))
+        w0
+        (progn
+          (sh/exec-cmd (list "sleep" "0.1") "")
+          (wait-worker0-ver! probe port exp-ver (fx- tries 1)))))))
+
+;; H1 regression: worker restart overlapping /v1/reload must sync to v2 before re-entering rotation.
+(def- test-gate8-h1-restart-reload! ((srv-bin str) (probe str) (rt-bin str)
+                                     (b1 str) (b2 str) (cfg rec/DlrmCfg)
+                                     (t2 (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((marker (sh/path-join tmpdir "slow_restart_marker"))
+         (slow-rt (sh/path-join tmpdir "slow_rt.sh"))
+         (_ws (write-file slow-rt
+                (cat "#!/bin/sh\nif [ -f \"" marker "\" ]; then sleep 1.5; fi\nexec \"" rt-bin "\" \"$@\"\n")))
+         (_ch (assert-eq "chmod slow_rt" 0 (at (sh/exec-cmd (list "chmod" "+x" slow-rt) "") 0)))
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_h1.txt") nil
+                            (list "--bundle" b1 "--rt-bin" slow-rt "--workers" "2" "--daemon-recovery" "restart"
+                                  "--transport" "unix" "--health-interval-ms" "0"
+                                  "--max-batch" "1" "--max-wait-ms" "0" "--rpc-timeout-ms" "1000")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((s0 (make-small-sample 6))
+                        (ref2 (offline-logit cfg t2 s0))
+                        (pbody (small-sample-json s0))
+                        (wm0 (assert-ok "h1 w0" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (d0 (get (at (get wm0 "workers") 0) "daemon_pid"))
+                        (_mk (write-file marker "1"))
+                        (_kl (assert-eq "kill worker 0" 0 (at (sh/exec-cmd (list "kill" "-9" (str d0)) "") 0)))
+                        (_sl (sh/exec-cmd (list "sleep" "0.05") ""))
+                        ;; Trigger crash detection & slow restart on worker 0.
+                        (r1 (http-req! probe port "POST" "/v1/predict" pbody))
+                        (_c503 (assert-eq "h1 crashed worker 0 -> 503" 503 (car r1)))
+                        ;; Immediately reload to v2 while worker 0 is mid-restart on v1!
+                        (rel (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}")))
+                        (_rc (assert-eq "h1 reload 200" 200 (car rel)))
+                        ;; Wait for worker 0 to finish restart AND sync to version 2 before re-entering rotation.
+                        (w0 (wait-worker0-ver! probe port 2 80))
+                        (_v2 (assert-eq "h1 worker 0 synced to v2" 2 (get w0 "version")))
+                        ;; Every subsequent predict across both workers must return v2 with exact v2 logit.
+                        (_all (assert-all-predicts-ver-loop! probe port pbody 2 ref2 12)))
+                   t))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 H1 failed: " (str (at tr 1)))))))
+
+;; Polls worker 0 until a link transition becomes visible to admission.
+(def- wait-worker0-status! ((probe str) (port i64) (status str) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+  (if (fx<= tries 0)
+    (error (cat "timed out waiting for worker 0 status: " status))
+    (let* ((r (http-req! probe port "GET" "/v1/workers" ""))
+           (m (assert-ok "worker diagnostic" (sjson/decode (cdr r))))
+           (w (at (get m "workers") 0)))
+      (if (equal (get w "status") status) w
+        (progn
+          (sh/exec-cmd (list "sleep" "0.1") "")
+          (wait-worker0-status! probe port status (fx- tries 1)))))))
+
+;; Signals only the daemon child identified by the server's worker diagnostics.
+(def- signal-daemon! ((sig str) (dpid i64)) -> bool (!exec)
+  (assert-eq (cat "send " sig " to daemon") 0 (at (sh/exec-cmd (list "kill" sig (str dpid)) "") 0)))
+
+;; P1 and H2: reject new work while stalled; after resume, deliver the held request's own reply.
+(def- test-gate8-h2-sigstop-unix! ((srv-bin str) (probe str) (rt-bin str)
+                                   (b1 str) (cfg rec/DlrmCfg) (t1 (map str any))
+                                   (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_h2.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "1"
+                                  "--transport" "unix" "--health-interval-ms" "0"
+                                  "--max-batch" "1" "--max-wait-ms" "0" "--rpc-timeout-ms" "500")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((s0 (make-small-sample 4))
+                        (ref1 (offline-logit cfg t1 s0))
+                        (pbody (small-sample-json s0))
+                        (wm0 (assert-ok "h2 w0" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (old-dpid (get (at (get wm0 "workers") 0) "daemon_pid"))
+                        (_st (signal-daemon! "-STOP" old-dpid))
+                        (held (proc-spawn (list probe (str port) "POST" "/v1/predict" pbody)))
+                        (stalled (xa-try
+                                   (lambda ()
+                                     (wait-worker0-status! probe port "stalled" 60)
+                                     (let* ((rz (http-req! probe port "GET" "/readyz" ""))
+                                            (r (http-req! probe port "POST" "/v1/predict" (small-sample-json (make-small-sample 9)))))
+                                       (assert-eq "h2 stopped daemon readiness 503" 503 (car rz))
+                                       (assert-eq "h2 stopped daemon admission 503" 503 (car r))
+                                       (assert-true "h2 503 identifies a stalled link without RPC internals"
+                                         (strx/contains (cdr r) "inference runtime stalled"))))))
+                        (_ct (signal-daemon! "-CONT" old-dpid))
+                        (status (proc-read-line held))
+                        (body (proc-read-line held))
+                        (_rc (assert-eq "held predict probe exit" 0 (proc-wait held)))
+                        (_stalled (assert-eq "h2 fail-closed probe" 'ok (at stalled 0)))
+                        (w0 (wait-worker0-status! probe port "healthy" 60)))
+                   (assert-eq "h2 same daemon_pid after draining reply" old-dpid (get w0 "daemon_pid"))
+                   (assert-eq "P1 held in-flight predict gets 200 after resume" "200" status)
+                   (let ((m (assert-ok "P1 held predict json" (sjson/decode body))))
+                     (assert-close "P1 held predict gets its own logit" ref1 (json-num-f64 (at (get m "logits") 0)) 1e-5))
+                   (assert-all-predicts-ver-loop! probe port pbody 1 ref1 3)))))
+         ;; Verify graceful /v1/shutdown succeeds cleanly without hanging.
+         (sh-r (http-req! probe port "POST" "/v1/shutdown" ""))
+         (wt-st (proc-wait (car sv))))
+    (assert-eq "h2 graceful shutdown HTTP 200" 200 (car sh-r))
+    (assert-eq "h2 server exited 0" 0 wt-st)
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 H2 failed: " (str (at tr 1)))))))
+
+;; P2: a timed-out SHM ring is retired and (restart mode) its daemon replaced, unlike the AF_UNIX stall above.
+(def- test-gate8-h2-sigstop-shm! ((srv-bin str) (probe str) (rt-bin str)
+                                  (b1 str) (cfg rec/DlrmCfg) (tree (map str any)) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_h2_shm.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "1" "--daemon-recovery" "restart"
+                                  "--transport" "shm" "--health-interval-ms" "0"
+                                  "--max-batch" "1" "--rpc-timeout-ms" "500")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (wait-worker0-status! probe port "healthy" 1))
+                        (dpid (get w "daemon_pid"))
+                        (sample (make-small-sample 4))
+                        (body (small-sample-json sample)))
+                   (assert-eq "P2 ring is live" "shm" (get w "transport"))
+                   (signal-daemon! "-STOP" dpid)
+                   (let ((r (xa-try (lambda () (http-req! probe port "POST" "/v1/predict" body)))))
+                     ;; Best-effort cleanup even if the ring failed to retire the child.
+                     (sh/exec-cmd (list "kill" "-CONT" (str dpid)) "")
+                     (let ((next (wait-worker0-ver! probe port 1 60)))
+                       (assert-eq "P2 failed batch answered" 'ok (at r 0))
+                       ;; Restart mode answers a timed-out (stalled) daemon with 500 after replacing it (#230 contract).
+                       (assert-eq "P2 timed-out SHM batch gets 500 (daemon replaced)" 500 (car (at r 1)))
+                       (assert-true "P2 worker got a new daemon" (not (fx= dpid (get next "daemon_pid"))))
+                       (assert-all-predicts-ver-loop! probe port body 1 (offline-logit cfg tree sample) 3)))))))
+         (sh-r (http-req! probe port "POST" "/v1/shutdown" ""))
+         (rc (proc-wait (car sv))))
+    (assert-eq "P2 graceful shutdown HTTP 200" 200 (car sh-r))
+    (assert-eq "P2 clean shutdown exit code" 0 rc)
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 H2 SHM failed: " (str (at tr 1)))))))
+
+;; M1 regression: huge dense inputs (3.4e38) answered 400 and runtime NON_FINITE isolated per request.
+(def- test-gate8-m1-poison-isolation! ((srv-bin str) (probe str) (rt-bin str)
+                                       (b1 str) (cfg rec/DlrmCfg) (t1 (map str any))
+                                       (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((s0 (make-small-sample 2))
+         (ref0 (offline-logit cfg t1 s0))
+         (good-body (small-sample-json s0))
+         (bad-body "{\"items\":[{\"dense\":[3.4e38,3.4e38,3.4e38,3.4e38],\"sparse\":[[1],[2],[3]]}]}")
+         (gf (sh/path-join tmpdir "m1_good.json"))
+         (bf (sh/path-join tmpdir "m1_bad.json"))
+         (_wg (write-file gf good-body))
+         (_wb (write-file bf bad-body))
+         ;; M1a: FLT_MAX-scale JSON and binary inputs in --quant int8 mode fail alone with 400 (NON_FINITE isolation).
+         (sv1 (start-server! srv-bin (sh/path-join tmpdir "p_m1a.txt") nil
+                             (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "1"
+                                   "--quant" "int8" "--max-batch" "8" "--max-wait-ms" "80"
+                                   "--health-interval-ms" "0")))
+         (tr1 (xa-try
+                (lambda ()
+                  (let* ((pr (sh/exec-timeout 30 nil (list probe (str (cdr sv1)) "POISON_PAIR" gf bf) ""))
+                         (_rc (assert-eq (cat "m1a poison pair: " (at pr 2)) 0 (at pr 0)))
+                         (res (parse-poison-lines (strx/split-lines (strx/trim (at pr 1))) 0 "" 0 ""))
+                         (_g200 (assert-eq "m1a good client gets 200" 200 (nth 0 res)))
+                         (_b400 (assert-eq "m1a bad client gets 400" 400 (nth 2 res)))
+                         (gm (assert-ok "m1a good json" (sjson/decode (nth 1 res))))
+                         (_gl (assert-close "m1a good logit accurate" ref0 (json-num-f64 (at (get gm "logits") 0)) 0.05))
+                         ;; The same FLT_MAX-scale payload over the binary wire is also answered 400.
+                         (breq-huge (rs/encode-predict-binary
+                                      (rs/make-predictrequest
+                                        (list (rs/make-predictitem (list 3.4e38 3.4e38 3.4e38 3.4e38)
+                                                                   (list (list 1) (list 2) (list 3)))) "") 4 3))
+                         (br (http-post-bin! probe tmpdir (cdr sv1) "/v1/predict" breq-huge))
+                         (_b400b (assert-eq "m1a huge binary -> 400" 400 (car br))))
+                    t))))
+         (_st1 (stop-server! probe (car sv1) (cdr sv1)))
+         (_ck1 (if (eq (at tr1 0) 'ok) t (error (cat "Gate 8 M1a failed: " (str (at tr1 1))))))
+         ;; M1b: runtime NON_FINITE isolation when dense input passes <= 1e9 bound but overflows inside QGEMM.
+         (b-hi (sh/path-join tmpdir "bundle_hi_w"))
+         (tree-hi (rec/init-dlrm cfg (cons 505 606)))
+         (dn-hi (get tree-hi "dense"))
+         (big-w (ten/tensor-from-f32-list (list 16 4) (repeat-f64-loop 64 1.0e32 nil)))
+         (tree-hi2 (put tree-hi "dense" (put dn-hi "dense_arch.0.w" big-w)))
+         (_svh (assert-ok "save hi-w bundle"
+                          (mdata/save-infer-bundle b-hi "DLRM" 1 (rs/dlrm-cfg-to-config-map cfg)
+                                                   (flatten-dlrm-weights tree-hi2))))
+         (gf2 (sh/path-join tmpdir "m1b_zero.json"))
+         (bf2 (sh/path-join tmpdir "m1b_ovf.json"))
+         (_wg2 (write-file gf2 "{\"items\":[{\"dense\":[0.0,0.0,0.0,0.0],\"sparse\":[[1],[2],[3]]}]}"))
+         (_wb2 (write-file bf2 "{\"items\":[{\"dense\":[1.0e8,1.0e8,1.0e8,1.0e8],\"sparse\":[[1],[2],[3]]}]}"))
+         (sv2 (start-server! srv-bin (sh/path-join tmpdir "p_m1b.txt") nil
+                             (list "--bundle" b-hi "--rt-bin" rt-bin "--workers" "1"
+                                   "--quant" "int8" "--max-batch" "8" "--max-wait-ms" "80"
+                                   "--health-interval-ms" "0")))
+         (tr2 (xa-try
+                (lambda ()
+                  (let* ((pr (sh/exec-timeout 30 nil (list probe (str (cdr sv2)) "POISON_PAIR" gf2 bf2) ""))
+                         (_rc (assert-eq (cat "m1b poison pair: " (at pr 2)) 0 (at pr 0)))
+                         (res (parse-poison-lines (strx/split-lines (strx/trim (at pr 1))) 0 "" 0 ""))
+                         (_g200 (assert-eq "m1b innocent client gets 200 despite coalesced NON_FINITE" 200 (nth 0 res)))
+                         (_b400 (assert-eq "m1b overflowing client isolated with 400" 400 (nth 2 res)))
+                         (_nl (assert-true "m1b 400 does not leak rts-rpc"
+                                           (fx< (string-find (nth 3 res) "rts-rpc" 0) 0))))
+                    t))))
+         (_st2 (stop-server! probe (car sv2) (cdr sv2))))
+    (if (eq (at tr2 0) 'ok) t (error (cat "Gate 8 M1b failed: " (str (at tr2 1)))))))
+
+;; L1 + L4 regression: config-change reload drains ready-q cleanly, and -O2 server binary matches FP32/INT8 parity.
+(def- test-gate8-l1-l4! ((probe str) (rt-bin str) (b1 str) (cfg rec/DlrmCfg)
+                         (t1 (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((srv-o2 (sh/path-join tmpdir "serve_recsys_o2"))
+         (c-o2 (sh/exec-timeout 180 nil
+                 (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                       "--file" "examples/ml/serve_recsys.aln" "--bin" srv-o2) ""))
+         (_co2 (assert-eq (cat "compile serve_recsys -O2: " (at c-o2 2)) 0 (at c-o2 0)))
+         ;; Save smaller-vocab bundle (table sizes 8/8/8) for L1 config-change reload check.
+         (cfg-sm (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx") (list 8 8 8) (list 16 8) (list 16 1) 'sum))
+         (b-sm (sh/path-join tmpdir "bundle_small_cfg"))
+         (_tsm (save-dlrm-bundle! b-sm cfg-sm 2 404))
+         (s0 (make-small-sample 5))
+         (ref0 (offline-logit cfg t1 s0))
+         (pbody (small-sample-json s0))
+         (breq (rs/encode-predict-binary
+                 (rs/make-predictrequest (list (rs/make-predictitem (car s0) (cdr s0))) "") 4 3))
+         ;; Verify -O2 server with --quant int8 (JSON + binary + 400 + L1 reload to smaller table sizes).
+         (sv (start-server! srv-o2 (sh/path-join tmpdir "p_o2.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "2"
+                                  "--quant" "int8" "--max-batch" "4" "--max-wait-ms" "2"
+                                  "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((jr (http-req! probe port "POST" "/v1/predict" pbody))
+                        (_jc (assert-eq "o2 int8 json 200" 200 (car jr)))
+                        (jm (assert-ok "o2 int8 dec" (sjson/decode (cdr jr))))
+                        (jlg (json-num-f64 (at (get jm "logits") 0)))
+                        (_jp (assert-close "o2 int8 json vs fp32" ref0 jlg 0.05))
+                        (br (http-post-bin! probe tmpdir port "/v1/predict" breq))
+                        (_bc (assert-eq "o2 int8 bin 200" 200 (car br)))
+                        (bd (assert-ok "o2 int8 bin dec" (rs/decode-predict-response-binary (cdr br))))
+                        (_bp (assert-close "o2 int8 bin == json" jlg (car (nth 0 bd)) 1e-6))
+                        ;; Reload to smaller vocab (8,8,8) and verify ID=12 is now rejected with HTTP 400.
+                        (rl (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b-sm "\"}")))
+                        (_rlc (assert-eq "l1 smaller-vocab reload 200" 200 (car rl)))
+                        (oob (http-req! probe port "POST" "/v1/predict"
+                                        "{\"items\":[{\"dense\":[0.1,0.2,0.3,0.4],\"sparse\":[[12],[1],[2]]}]}"))
+                        (_o400 (assert-eq "l1 post-reload OOB ID -> 400" 400 (car oob)))
+                        (inb (http-req! probe port "POST" "/v1/predict"
+                                        "{\"items\":[{\"dense\":[0.1,0.2,0.3,0.4],\"sparse\":[[3],[1],[2]]}]}"))
+                        (_i200 (assert-eq "l1 post-reload in-bounds -> 200" 200 (car inb))))
+                   t))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 8 L1/L4 failed: " (str (at tr 1)))))))
+
+;; Runs all adversarial review regressions (H1, H2, M1a, M1b, L1, L4).
+(def- test-gate8-review-regressions! ((srv-bin str) (probe str) (rt-bin str)
+                                       (b1 str) (b2 str) (cfg rec/DlrmCfg)
+                                       (t1 (map str any)) (t2 (map str any))
+                                       (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (test-gate8-h1-restart-reload! srv-bin probe rt-bin b1 b2 cfg t2 tmpdir)
+  (test-gate8-h2-sigstop-unix! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+  (test-gate8-h2-sigstop-shm! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+  (test-gate8-m1-poison-isolation! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+  (test-gate8-l1-l4! probe rt-bin b1 cfg t1 tmpdir)
+  (print "  [OK] Gate 8: Review regressions verified (H1 restart+reload, H2 SIGSTOP AF_UNIX and SHM, M1 poison+NON_FINITE isolation, L1 config-change reload, L4 -O2 server)")
+  t)
+
+;; Forces A to time out before dispatch, then checks the pool drops its connection and B returns its own logits.
+;; B fills an entire batch by itself. Metrics must show that the cancelled A never ran.
+(def- test-gate9-keepalive-timeout! ((srv-bin str) (probe str) (rt-bin str) (bdir str)
+                                     (cfg rec/DlrmCfg) (tree (map str any)) (tmpdir str))
+                                    -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((a (make-small-sample 3))
+         (b (make-small-sample 9))
+         (ref-a (offline-logit cfg tree a))
+         (ref-b (offline-logit cfg tree b))
+         (_diff (assert-true "keep-alive fixture logits differ" (f64> (abs-f64 (f64- ref-a ref-b)) 1e-4)))
+         (a-file (sh/path-join tmpdir "keepalive-a.json"))
+         (b-file (sh/path-join tmpdir "keepalive-b.json"))
+         (_wa (write-file a-file (small-sample-json a)))
+         (b-one (assert-ok "sample B" (sjson/decode (small-sample-json b))))
+         (b-item (at (get b-one "items") 0))
+         (_wb (write-file b-file (sjson/encode (map "items" (vec b-item b-item)))))
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_keepalive.txt") nil
+                            (list "--bundle" bdir "--rt-bin" rt-bin "--transport" "unix"
+                                  "--rpc-timeout-ms" "500" "--health-interval-ms" "0"
+                                  "--max-batch" "2" "--max-wait-ms" "60000")))
+         (port (cdr sv))
+         (r (sh/exec-timeout 50 nil (list probe (str port) "KEEPALIVE_PAIR" a-file b-file) ""))
+         (metrics (http-req! probe port "GET" "/metrics" ""))
+         (_st (stop-server! probe (car sv) port)))
+    (assert-eq (cat "keep-alive probe (timeout requires reconnect): " (at r 2)) 0 (at r 0))
+    (let* ((lines (strx/split-lines (strx/trim (at r 1))))
+           (_ok (assert-eq (cat "second request succeeds: " (nth 3 lines)) "200" (nth 2 lines)))
+           (m (assert-ok "second keep-alive reply" (sjson/decode (nth 3 lines))))
+           (logit (json-num-f64 (at (get m "logits") 0))))
+      (assert-eq "first request timed out at HTTP deadline" "504" (nth 0 lines))
+      (assert-true "timeout reason" (strx/contains (nth 1 lines) "prediction timed out"))
+      (assert-eq "only B was in the batch" 2 (get m "batch_size"))
+      (assert-close (cat "second request gets its own logit, not " (fmt4 ref-a)) ref-b logit 1e-5)
+      (assert-eq "cancelled prediction did not run" 1
+        (get (assert-ok "timeout metrics" (sjson/decode (cdr metrics))) "total_requests"))
+      (print "  [OK] Gate 9: HTTP 504 cancels queued A, closes its connection, and B receives its own logits")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 14: Multi-Model Bundles (MMoE, DCNv2, HSTU) with Offline References
+;; ---------------------------------------------------------------------------
+
+;; Converts a list into a vec (JSON arrays, O(1) row access).
+(def- list-to-vec ((xs (list any))) -> (vec any)
+  (if (null xs) (vec) (apply vec xs)))
+
+;; Deterministic pseudo-random f32 values in [-scale, scale) from a 31-bit LCG.
+(def- lcg-f32-loop ((n i64) (state i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((s2 (fxmod (fx+ (fx* state 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 s2) 2147483648.0)))
+      (lcg-f32-loop (fx- n 1) s2 scale (cons (f64* scale (f64- (f64* 2.0 u) 1.0)) acc)))))
+
+;; Builds a deterministic f32 tensor of the given shape.
+(def- rand-tensor ((shape (list i64)) (seed i64) (scale f64)) -> ten/Tensor
+  (ten/tensor-from-f32-list shape (lcg-f32-loop (fx* (car shape) (if (null (cdr shape)) 1 (car (cdr shape))))
+                                                (fx+ seed 7) scale nil)))
+
+;; Builds the embedding tables (name -> [rows, d]) of an embedding ranker from a seed.
+(def- make-tables-loop ((names (list str)) (sizes (list i64)) (d i64) (seed i64)
+                        (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null names)
+    acc
+    (make-tables-loop (cdr names) (cdr sizes) d (fx+ seed 13)
+                      (put acc (car names) (rand-tensor (list (car sizes) d) seed 0.5)))))
+
+;; Prefixes every key of src with pfx into acc.
+(def- prefix-keys-loop ((src (map str ten/Tensor)) (ks (list str)) (pfx str)
+                        (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks)
+    acc
+    (prefix-keys-loop src (cdr ks) pfx (put acc (cat pfx (car ks)) (get src (car ks))))))
+
+;; Flattens (tables, dense params) into safetensors keys "sparse.<t>" / "dense.<k>".
+(def- flat-model-weights ((tables (map str ten/Tensor)) (dense (map str ten/Tensor))) -> (map str ten/Tensor)
+  (prefix-keys-loop dense (map-keys dense) "dense."
+                    (prefix-keys-loop tables (map-keys tables) "sparse." (map))))
+
+;; Returns the f32 rows of a [rows, d] tensor as a vec for O(1) row access.
+(def- table-vec ((t ten/Tensor)) -> (vec any)
+  (list-to-vec (ten/tensor-to-list t)))
+
+;; Adds row r of a flat table (width d) into acc element-wise.
+(def- add-row-loop ((tv (vec any)) (r i64) (d i64) (j i64) (acc (list f64)) (out (list f64))) -> (list f64)
+  (if (fx>= j d)
+    (reverse out)
+    (add-row-loop tv r d (fx+ j 1) (cdr acc) (cons (f64+ (car acc) (at tv (fx+ (fx* r d) j))) out))))
+
+;; Builds a list of n zeros.
+(def- zeros-f64 ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zeros-f64 (fx- n 1) (cons 0.0 acc))))
+
+;; Sum-pools one bag of rows from a flat table.
+(def- pool-bag ((tv (vec any)) (bag (list i64)) (d i64) (acc (list f64))) -> (list f64)
+  (if (null bag) acc (pool-bag tv (cdr bag) d (add-row-loop tv (car bag) d 0 acc nil))))
+
+;; Builds x = [dense ; pooled(bag_0) ; ... ; pooled(bag_{T-1})] for one item.
+(def- emb-input-row ((tvs (list (vec any))) (bags (list (list i64))) (d i64) (acc (list f64))) -> (list f64)
+  (if (null tvs)
+    acc
+    (emb-input-row (cdr tvs) (cdr bags) d (append acc (pool-bag (car tvs) (car bags) d (zeros-f64 d nil))))))
+
+;; Builds the flattened [B, in] reference input rows for items.
+(def- emb-input-rows ((tvs (list (vec any))) (items (list (pair (list f64) (list (list i64))))) (d i64)
+                      (acc (list f64))) -> (list f64)
+  (if (null items)
+    acc
+    (emb-input-rows tvs (cdr items) d (append acc (emb-input-row tvs (cdr (car items)) d (car (car items)))))))
+
+;; Looks up the table vecs in name order.
+(def- table-vecs ((tables (map str ten/Tensor)) (names (list str)) (acc (list (vec any)))) -> (list (vec any))
+  (if (null names) (reverse acc) (table-vecs tables (cdr names) (cons (table-vec (get tables (car names))) acc))))
+
+;; Formats one item (dense . bags) as a JSON object.
+(def- item-json ((it (pair (list f64) (list (list i64))))) -> str
+  (cat "{\"dense\":" (sjson/encode (list-to-vec (car it)))
+       ",\"sparse\":" (sjson/encode (list-to-vec (bags-to-vecs (cdr it) nil))) "}"))
+
+;; Converts bags to vecs for JSON encoding.
+(def- bags-to-vecs ((bags (list (list i64))) (acc (list (vec any)))) -> (list (vec any))
+  (if (null bags) (reverse acc) (bags-to-vecs (cdr bags) (cons (list-to-vec (car bags)) acc))))
+
+;; Formats a multi-item /v1/predict JSON body.
+(def- items-json ((items (list (pair (list f64) (list (list i64)))))) -> str
+  (cat "{\"items\":[" (string-join (map-item-json items nil) ",") "]}"))
+
+;; Formats every item.
+(def- map-item-json ((items (list (pair (list f64) (list (list i64))))) (acc (list str))) -> (list str)
+  (if (null items) (reverse acc) (map-item-json (cdr items) (cons (item-json (car items)) acc))))
+
+;; Fixed embedding-ranker test items over tables (16, 24, 12) with 4 dense features.
+(def- emb-test-items () -> (list (pair (list f64) (list (list i64))))
+  (list (cons (list 0.5 -1.0 0.25 2.0) (list (list 1 3) (list 7) (list 0 11)))
+        (cons (list -0.75 0.125 1.5 -0.5) (list (list 15) (list 2 23) (list 4)))
+        (cons (list 1.0 0.0 -2.0 0.75) (list (list 0) (list 9) (list 5 6)))))
+
+;; Saves an MMoE bundle (3 experts [16, 8], 2 tasks, tower [8]); returns (list cfg tables params).
+(def- save-mmoe-bundle! ((bdir str)) -> (list any) (!fs !fs-ro !try)
+  (let* ((names (list "user" "item" "ctx"))
+         (sizes (list 16 24 12))
+         (scfg (rs/make-mmoeservecfg 4 8 names sizes 'sum 3 (list 16 8) 2 (list 8)))
+         (mcfg (rm/make-mmoecfg 28 3 (list 16 8) 2 (list 8) 1))
+         (params (rm/init-mmoe mcfg (cons 31 32)))
+         (tables (make-tables-loop names sizes 8 401 (map))))
+    (assert-ok "save mmoe bundle"
+               (mdata/save-infer-bundle bdir "MMOE" 1 (rs/mmoe-cfg-to-config-map scfg) (flat-model-weights tables params)))
+    (list mcfg tables params)))
+
+;; Offline MMoE reference task logits for items: flat [B * num_tasks] row-major.
+(def- mmoe-ref ((mcfg rm/MmoeCfg) (tables (map str ten/Tensor)) (params (map str ten/Tensor))
+                (items (list (pair (list f64) (list (list i64)))))) -> (list f64)
+  (let* ((tvs (table-vecs tables (list "user" "item" "ctx") nil))
+         (x (ten/tensor-from-f32-list (list (len items) 28) (emb-input-rows tvs items 8 nil)))
+         (outs (rm/mmoe-forward mcfg params x))
+         (t0 (ten/tensor-to-list (car outs)))
+         (t1 (ten/tensor-to-list (car (cdr outs)))))
+    (interleave-2 t0 t1 nil)))
+
+;; Interleaves two equal-length lists [a0 b0 a1 b1 ...].
+(def- interleave-2 ((a (list any)) (b (list any)) (acc (list f64))) -> (list f64)
+  (if (null a) (reverse acc) (interleave-2 (cdr a) (cdr b) (cons (car b) (cons (car a) acc)))))
+
+;; Saves a parallel DCNv2 bundle (2 cross layers, deep [16]); returns (list cfg tables params).
+(def- save-dcn-bundle! ((bdir str)) -> (list any) (!fs !fs-ro !try)
+  (let* ((names (list "user" "item" "ctx"))
+         (sizes (list 16 24 12))
+         (scfg (rs/make-dcnservecfg 4 8 names sizes 'sum 2 (list 16) 'parallel))
+         (dcfg (rm/make-dcnv2cfg 28 2 (list 16) 'parallel 1))
+         (p0 (rm/init-dcnv2 dcfg (cons 41 42)))
+         ;; Non-zero cross biases so the fused bias epilogue is exercised.
+         (params (put (put p0 "cross.0.b" (rand-tensor (list 28) 77 0.1)) "cross.1.b" (rand-tensor (list 28) 78 0.1)))
+         (tables (make-tables-loop names sizes 8 501 (map))))
+    (assert-ok "save dcn bundle"
+               (mdata/save-infer-bundle bdir "DCNV2" 1 (rs/dcn-cfg-to-config-map scfg) (flat-model-weights tables params)))
+    (list dcfg tables params)))
+
+;; Offline DCNv2 reference logits for items.
+(def- dcn-ref ((dcfg rm/DcnV2Cfg) (tables (map str ten/Tensor)) (params (map str ten/Tensor))
+               (items (list (pair (list f64) (list (list i64)))))) -> (list f64)
+  (let* ((tvs (table-vecs tables (list "user" "item" "ctx") nil))
+         (x (ten/tensor-from-f32-list (list (len items) 28) (emb-input-rows tvs items 8 nil))))
+    (ten/tensor-to-list (rm/dcnv2-forward dcfg params x))))
+
+;; Builds HSTU layers l..n-1 under "hstu.<l>".
+(def- init-hstu-layers ((hcfg rec/HstuCfg) (l i64) (n i64) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (fx>= l n)
+    acc
+    (init-hstu-layers hcfg (fx+ l 1) n (rec/init-hstu-layer hcfg (cons (fx+ 61 l) 62) (cat "hstu." (str l)) acc))))
+
+;; Saves an HSTU ranker bundle (d=8, 2 heads x 4, 2 layers, max_seq 16, head [8], 2 dense, vocab 32);
+;; returns (list hcfg tables params).
+(def- save-hstu-bundle! ((bdir str)) -> (list any) (!fs !fs-ro !try)
+  (let* ((scfg (rs/make-hstuservecfg 2 32 8 2 4 2 16 0.00001 (list 8)))
+         (hcfg (rec/make-hstucfg 8 2 4 4 2 16 t 0.00001))
+         (p1 (init-hstu-layers hcfg 0 2 (map)))
+         (params (rec/init-mlp (cons 71 72) "head" 18 (list 8 1) p1))
+         (tables (map "item" (rand-tensor (list 32 8) 601 0.5))))
+    (assert-ok "save hstu bundle"
+               (mdata/save-infer-bundle bdir "HSTU" 1 (rs/hstu-cfg-to-config-map scfg) (flat-model-weights tables params)))
+    (list hcfg tables params)))
+
+;; Collects table rows for ids as a flat list.
+(def- gather-rows ((tv (vec any)) (ids (list i64)) (d i64) (acc (list f64))) -> (list f64)
+  (if (null ids) acc (gather-rows tv (cdr ids) d (append acc (add-row-loop tv (car ids) d 0 (zeros-f64 d nil) nil)))))
+
+;; Takes the last d values of xs.
+(def- last-row ((xs (list any)) (d i64)) -> (list f64)
+  (let ((n (len xs)))
+    (drop-n xs (fx- n d))))
+
+;; Drops the first n elements.
+(def- drop-n ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Offline HSTU reference logit for one item (dense . (history candidate)).
+(def- hstu-ref-one ((hcfg rec/HstuCfg) (tv (vec any)) (params (map str ten/Tensor))
+                    (it (pair (list f64) (list (list i64))))) -> f64
+  (let* ((hist (car (cdr it)))
+         (cand (car (car (cdr (cdr it)))))
+         (l (len hist))
+         (x0 (ten/tensor-from-f32-list (list l 8) (gather-rows tv hist 8 nil)))
+         (offs (ten/tensor-from-i64-list (list 2) (list 0 l)))
+         (enc (ten/tensor-to-list (ten/ml-eval-pure (fh/hstu-flash-stack-fwd hcfg params "hstu" x0 offs nil 0))))
+         (user (last-row enc 8))
+         (cv (add-row-loop tv cand 8 0 (zeros-f64 8 nil) nil))
+         (xin (ten/tensor-from-f32-list (list 1 18) (append user (append cv (car it)))))
+         (out (rec/mlp-fwd params "head" 2 'relu nil xin)))
+    (car (ten/tensor-to-list (ten/ml-eval-pure out)))))
+
+;; Offline HSTU reference logits for items.
+(def- hstu-ref ((hcfg rec/HstuCfg) (tables (map str ten/Tensor)) (params (map str ten/Tensor))
+                (items (list (pair (list f64) (list (list i64))))) (acc (list f64))) -> (list f64)
+  (if (null items)
+    (reverse acc)
+    (hstu-ref hcfg tables params (cdr items)
+              (cons (hstu-ref-one hcfg (table-vec (get tables "item")) params (car items)) acc))))
+
+;; Fixed HSTU items (history lengths 5, 1, 9) with 2 dense features.
+(def- hstu-test-items () -> (list (pair (list f64) (list (list i64))))
+  (list (cons (list 0.5 -0.25) (list (list 3 17 5 29 8) (list 11)))
+        (cons (list -1.0 0.75) (list (list 30) (list 2)))
+        (cons (list 0.25 1.5) (list (list 1 2 3 4 5 6 7 8 9) (list 31)))))
+
+;; Five HSTU items with max_seq_len (16) token histories, forcing a padding tail longer than max_seq_len.
+(def- hstu-long-items () -> (list (pair (list f64) (list (list i64))))
+  (list (cons (list 0.5 -0.25) (list (iota-list 0 16 nil) (list 5)))
+        (cons (list -1.0 0.75) (list (iota-list 16 32 nil) (list 6)))
+        (cons (list 0.25 1.5) (list (iota-list 1 17 nil) (list 7)))
+        (cons (list 0.0 -0.5) (list (iota-list 2 18 nil) (list 8)))
+        (cons (list 1.25 0.1) (list (iota-list 3 19 nil) (list 9)))))
+
+;; Asserts two f64 lists agree element-wise within tol.
+(def- assert-close-list ((name str) (exp (list f64)) (got (list any)) (tol f64)) -> bool
+  (assert-eq (cat name " length") (len exp) (len got))
+  (if (null exp)
+    t
+    (progn
+      (assert-close name (car exp) (json-num-f64 (car got)) tol)
+      (assert-close-list name (cdr exp) (cdr got) tol))))
+
+;; Flattens a JSON vec of per-item task rows into one list.
+(def- flatten-rows ((rows (vec any)) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (len rows)) acc (flatten-rows rows (fx+ i 1) (append acc (vec-to-list (at rows i))))))
+
+;; Converts a vec into a list.
+(def- vec-to-list ((v (vec any))) -> (list any)
+  (vec-to-list-loop v (fx- (len v) 1) nil))
+
+;; Collects v[0..i] into acc from the back.
+(def- vec-to-list-loop ((v (vec any)) (i i64) (acc (list any))) -> (list any)
+  (if (fx< i 0) acc (vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Posts a predict body and returns the decoded 200 JSON object.
+(def- predict-json! ((probe str) (port i64) (body str) (ctx str)) -> (map str any) (!fs-ro !exec !try)
+  (let ((r (http-req! probe port "POST" "/v1/predict" body)))
+    (assert-eq (cat ctx " predict 200: " (cdr r)) 200 (car r))
+    (assert-ok (cat ctx " predict json") (sjson/decode (cdr r)))))
+
+;; Serves MMoE, DCNv2 and HSTU bundles live: multi-task outputs, the fused HSTU_ATTN_FWD plan and the
+;; GEMM_EPI cross stack all match offline references; cross-model atomic reload and HSTU request checks.
+(def- test-gate14-multi-model! ((srv-bin str) (probe str) (rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((b-mm (sh/path-join tmpdir "bundle_mmoe"))
+         (b-dc (sh/path-join tmpdir "bundle_dcn"))
+         (b-hs (sh/path-join tmpdir "bundle_hstu"))
+         (mm (save-mmoe-bundle! b-mm))
+         (dc (save-dcn-bundle! b-dc))
+         (hs (save-hstu-bundle! b-hs))
+         (items (emb-test-items))
+         (body (items-json items))
+         (ref-mm (mmoe-ref (nth 0 mm) (nth 1 mm) (nth 2 mm) items))
+         (ref-dc (dcn-ref (nth 0 dc) (nth 1 dc) (nth 2 dc) items))
+         (hitems (hstu-test-items))
+         (ref-hs (hstu-ref (nth 0 hs) (nth 1 hs) (nth 2 hs) hitems nil))
+         ;; 1. MMoE (2 tasks) on 2 workers, then atomic reload to the DCNv2 bundle (same request schema).
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_mmoe.txt") nil
+                            (list "--bundle" b-mm "--rt-bin" rt-bin "--workers" "2" "--max-batch" "8"
+                                  "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((wm (assert-ok "mmoe workers" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (_mt (assert-eq "model_type mmoe" "mmoe" (get wm "model_type")))
+                        (_en (assert-eq "non-DLRM models run the fused engine" "fused" (get wm "engine")))
+                        (jm (predict-json! probe port body "mmoe"))
+                        (_nt (assert-eq "mmoe num_tasks" 2 (get jm "num_tasks")))
+                        (_tl (assert-close-list "mmoe task_logits vs offline" ref-mm (flatten-rows (get jm "task_logits") 0 nil) 1e-5))
+                        (_l0 (assert-close "mmoe logits = task 0" (nth 0 ref-mm) (json-num-f64 (at (get jm "logits") 0)) 1e-5))
+                        (rl (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b-dc "\"}")))
+                        (_rl (assert-eq (cat "mmoe -> dcnv2 reload: " (cdr rl)) 200 (car rl)))
+                        (wd (assert-ok "dcn workers" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (_md (assert-eq "model_type dcnv2 after reload" "dcnv2" (get wd "model_type")))
+                        (jd (predict-json! probe port body "dcnv2"))
+                        (_dl (assert-close-list "dcnv2 logits vs offline" ref-dc (vec-to-list (get jd "logits")) 1e-5))
+                        (_dt (assert-true "single-task response has no task_logits" (not (has jd "task_logits")))))
+                   t))))
+         (_st (stop-server! probe (car sv) port))
+         (_c1 (if (eq (at tr 0) 'ok) t (error (cat "Gate 14 MMoE/DCNv2 failed: " (str (at tr 1))))))
+         ;; 2. HSTU ranker: jagged histories (5, 1, 9 tokens), single and coalesced batches.
+         (svh (start-server! srv-bin (sh/path-join tmpdir "p_hstu.txt") nil
+                             (list "--bundle" b-hs "--rt-bin" rt-bin "--workers" "1" "--max-batch" "8"
+                                   "--max-wait-ms" "5" "--health-interval-ms" "0")))
+         (ph (cdr svh))
+         (trh (xa-try
+                (lambda ()
+                  (let* ((wm (assert-ok "hstu workers" (sjson/decode (cdr (http-req! probe ph "GET" "/v1/workers" "")))))
+                         (_mt (assert-eq "model_type hstu" "hstu" (get wm "model_type")))
+                         (jh (predict-json! probe ph (items-json hitems) "hstu batch"))
+                         (_hl (assert-close-list "hstu batch logits vs offline" ref-hs (vec-to-list (get jh "logits")) 1e-5))
+                         (j1 (predict-json! probe ph (items-json (list (nth 1 hitems))) "hstu single"))
+                         (_h1 (assert-close "hstu single item (padded bucket) vs offline" (nth 1 ref-hs)
+                                            (json-num-f64 (at (get j1 "logits") 0)) 1e-5))
+                         (long (http-req! probe ph "POST" "/v1/predict"
+                                          (cat "{\"items\":[{\"dense\":[0.0,0.0],\"sparse\":[["
+                                               "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17],[3]]}]}")))
+                         (_lg (assert-eq "hstu history > max_seq_len -> 400" 400 (car long)))
+                         (two (http-req! probe ph "POST" "/v1/predict"
+                                         "{\"items\":[{\"dense\":[0.0,0.0],\"sparse\":[[1,2],[3,4]]}]}"))
+                         (_tw (assert-eq "hstu candidate bag of 2 -> 400" 400 (car two)))
+                         (oob (http-req! probe ph "POST" "/v1/predict"
+                                         "{\"items\":[{\"dense\":[0.0,0.0],\"sparse\":[[1,32],[3]]}]}"))
+                         (_ob (assert-eq "hstu out-of-vocab history id -> 400" 400 (car oob)))
+                         ;; LOW-2: 5 x 16-token histories (max_seq_len 16) -> l_bkt 128 with a 45-token tail packed
+                         ;; into 16 + 16 + 13 + 0 padding sequences; real logits are unchanged.
+                         (titems (hstu-long-items))
+                         (jt (predict-json! probe ph (items-json titems) "hstu long tail"))
+                         (_ht (assert-close-list "hstu chunked padding tail vs offline"
+                                                 (hstu-ref (nth 0 hs) (nth 1 hs) (nth 2 hs) titems nil)
+                                                 (vec-to-list (get jt "logits")) 1e-5))
+                         (again (predict-json! probe ph (items-json hitems) "hstu after rejects"))
+                         (_ag (assert-close-list "hstu healthy after rejects" ref-hs (vec-to-list (get again "logits")) 1e-5)))
+                    t))))
+         (_sth (stop-server! probe (car svh) ph))
+         (_c2 (if (eq (at trh 0) 'ok) t (error (cat "Gate 14 HSTU failed: " (str (at trh 1))))))
+         ;; 3. Non-DLRM bundles serve FP32 only: quantized startup fails closed with a clear error.
+         (rq (sh/exec-timeout 20 nil (list srv-bin "--bundle" b-hs "--rt-bin" rt-bin "--quant" "int8" "--port" "0") "")))
+    (assert-eq "hstu --quant int8 startup fails" 1 (at rq 0))
+    (assert-true "hstu --quant int8 explains the fp32-only engine" (strx/contains (at rq 2) "fp32 engine only"))
+    (print "  [OK] Gate 14: MMoE (2 tasks), DCNv2 (GEMM_EPI cross stack) and HSTU (HSTU_ATTN_FWD, incl. a chunked > max_seq_len padding tail) bundles match offline references (< 1e-5); MMoE -> DCNv2 atomic reload; HSTU request validation")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 15: Live Two-Stage POST /v1/recommend (featprep + ANN retrieval + ranking)
+;; ---------------------------------------------------------------------------
+
+;; Fills an f32-vec from a list.
+(def- fill-f32-loop ((xs (list f64)) (i i64) (out !f32-vec)) -> !f32-vec
+  (if (null xs) out (fill-f32-loop (cdr xs) (fx+ i 1) (f32-vec-set out i (car xs)))))
+
+;; Builds an f32-vec from a list.
+(def- f32v-of ((xs (list f64))) -> f32-vec
+  (let (((o !f32-vec) (f32-vec-make (len xs) 0.0)))
+    (fill-f32-loop xs 0 o)))
+
+;; Inner product of a query with row r of a flat table (width d).
+(def- dot-row ((tv (vec any)) (r i64) (q (list f64)) (j i64) (acc f64)) -> f64
+  (if (null q) acc (dot-row tv r (cdr q) (fx+ j 1) (f64+ acc (f64* (car q) (at tv (fx+ (fx* r 8) j)))))))
+
+;; Inserts (score . id) into a descending list.
+(def- insert-desc ((x (pair f64 i64)) (xs (list (pair f64 i64)))) -> (list (pair f64 i64))
+  (cond
+    ((null xs) (list x))
+    ((f64> (car x) (car (car xs))) (cons x xs))
+    (t (cons (car xs) (insert-desc x (cdr xs))))))
+
+;; Brute-force exact inner-product top-k ids over the allowed rows (allow = nil admits all).
+(def- brute-topk ((tv (vec any)) (n i64) (q (list f64)) (allow (? (list i64))) (k i64)) -> (list i64)
+  (take-ids (brute-loop tv 0 n q allow nil) k nil))
+
+;; Scores every allowed row.
+(def- brute-loop ((tv (vec any)) (r i64) (n i64) (q (list f64)) (allow (? (list i64))) (acc (list (pair f64 i64))))
+  -> (list (pair f64 i64))
+  (if (fx>= r n)
+    acc
+    (brute-loop tv (fx+ r 1) n q allow
+                (if (or (null allow) (member-i64 r allow)) (insert-desc (cons (dot-row tv r q 0 0.0) r) acc) acc))))
+
+;; True iff x is in xs.
+(def- member-i64 ((x i64) (xs (list i64))) -> bool
+  (and (not (null xs)) (or (fx= x (car xs)) (member-i64 x (cdr xs)))))
+
+;; Takes the ids of the first k entries.
+(def- take-ids ((xs (list (pair f64 i64))) (k i64) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-ids (cdr xs) (fx- k 1) (cons (cdr (car xs)) acc))))
+
+;; Inserts an id into an ascending list.
+(def- insert-asc ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x)) ((fx< x (car xs)) (cons x xs)) (t (cons (car xs) (insert-asc x (cdr xs))))))
+
+;; Sorts ids ascending.
+(def- sort-ids ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-ids (cdr xs) (insert-asc (car xs) acc))))
+
+;; Sends one V1 command on the test link, asserting success, and returns the payload.
+(def- link-ok! ((link (sq/RtLink (!io !fs !fs-ro !net !try))) (cmd str)) -> str (!io !fs !fs-ro !net !try)
+  (str (assert-ok cmd (funcall (sq/rtlink-rpc link) cmd 0))))
+
+;; Builds an HNSW inner-product index (M=16, efConstruction=64) over the 24 item embeddings with raw
+;; ANN_* daemon verbs and saves it to path for the server's zero-copy mmap load.
+(def- build-item-index! ((rt-bin str) (tv (vec any)) (path str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (assert-ok "ann rt start" (rt/rt-start rt-bin "cpu")))
+         (link (test-link sess))
+         (r (xa-try
+              (lambda ()
+                (let* ((idx (link-ok! link "ANN_CREATE hnsw ip 8 nlist=1 m=8 nbits=8 store=0 hnsw_m=16 efc=64 seed=1234 iters=10"))
+                       (xh (assert-ok "upload items" (rt/rt-upload-f32 sess (f32v-of (vec-to-list tv)))))
+                       (nt (link-ok! link (cat "ANN_ADD " idx " h:" (str xh) " 24 none"))))
+                  (assert-eq "ANN ntotal" "24" (strx/trim nt))
+                  (link-ok! link (cat "ANN_SAVE " idx " " path))
+                  (link-ok! link (cat "ANN_FREE " idx))
+                  (link-ok! link (cat "FREE " (str xh)))
+                  t)))))
+    (rt/rt-stop sess)
+    (if (eq (at r 0) 'ok) t (error (cat "building ANN index failed: " (str (at r 1)))))))
+
+;; Offline ranker logit of one candidate given context dense and bags (candidate placed in slot 1).
+(def- cand-logit ((cfg rec/DlrmCfg) (tree (map str any)) (dense (list f64)) (bags (list (list i64))) (cand i64)) -> f64
+  (offline-logit cfg tree (cons dense (list (nth 0 bags) (list cand) (nth 2 bags)))))
+
+;; Checks every returned candidate: allowed id, exact ANN score, exact ranker score, descending order.
+(def- check-cands-loop ((cands (vec any)) (i i64) (cfg rec/DlrmCfg) (tree (map str any)) (tv (vec any))
+                        (q (list f64)) (dense (list f64)) (bags (list (list i64))) (prev f64)) -> bool
+  (if (fx>= i (len cands))
+    t
+    (let* ((c (at cands i))
+           (id (get c "id"))
+           (sc (json-num-f64 (get c "score"))))
+      (assert-close (cat "candidate " (str id) " ann_score = <q, item>") (dot-row tv id q 0 0.0)
+                    (json-num-f64 (get c "ann_score")) 1e-4)
+      (assert-close (cat "candidate " (str id) " ranker score vs offline") (cand-logit cfg tree dense bags id) sc 1e-5)
+      (assert-true "candidates sorted by ranker score (desc)" (not (f64> sc prev)))
+      (check-cands-loop cands (fx+ i 1) cfg tree tv q dense bags sc))))
+
+;; Collects the ids of a candidates vec.
+(def- cand-ids ((cands (vec any)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len cands)) acc (cand-ids cands (fx+ i 1) (cons (get (at cands i) "id") acc))))
+
+;; Posts a recommend body and returns (status . body).
+(def- recommend! ((probe str) (port i64) (body str)) -> (pair i64 str) (!fs-ro !exec !try)
+  (http-req! probe port "POST" "/v1/recommend" body))
+
+;; Adds a "recommend" block to a saved bundle manifest (weights and their digest are unchanged).
+(def- add-recommend-block! ((bdir str) (blk (map str any))) -> bool (!fs !fs-ro !try)
+  (let* ((mp (sh/path-join bdir "manifest.json"))
+         (m (assert-ok "decode manifest" (sjson/decode (read-file mp)))))
+    (write-file mp (sjson/encode (put m "recommend" blk)))
+    t))
+
+;; Live two-stage recommendation: ANN (mmap HNSW) top-k with bitmap filter, optional feature preparation
+;; (DENSE_TRANSFORM + HASH_BUCKET), then one ranked micro-batch, all inside a single HTTP request.
+(def- test-gate15-recommend! ((srv-bin str) (lg-bin str) (probe str) (rt-bin str) (cfg rec/DlrmCfg) (tmpdir str))
+  -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((b-rec (sh/path-join tmpdir "bundle_recommend"))
+         (tree (save-dlrm-bundle! b-rec cfg 1 707))
+         (tv (table-vec (get (get tree "sparse") "item")))
+         (ann-path (sh/path-join tmpdir "items_hnsw.ann"))
+         (_bi (build-item-index! rt-bin tv ann-path))
+         (q (list 0.9 -0.4 0.3 0.7 -0.2 0.5 -0.8 0.1))
+         (qs (sjson/encode (list-to-vec q)))
+         (dense (list 0.3 -0.6 1.2 0.05))
+         (bags (list (list 3 9) nil (list 4)))
+         ;; 1. --ann-index on the CLI, context dense + sparse supplied by the client.
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_rec.txt") nil
+                            (list "--bundle" b-rec "--rt-bin" rt-bin "--workers" "2" "--max-batch" "32"
+                                  "--ann-index" ann-path "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((r1 (recommend! probe port (cat "{\"request_id\":\"r1\",\"query\":" qs ",\"k\":8,\"top_n\":8,\"ef\":64,"
+                                                        "\"dense\":[0.3,-0.6,1.2,0.05],\"sparse\":[[3,9],[],[4]]}")))
+                        (_s1 (assert-eq (cat "recommend 200: " (cdr r1)) 200 (car r1)))
+                        (j1 (assert-ok "recommend json" (sjson/decode (cdr r1))))
+                        (c1 (get j1 "candidates"))
+                        (_rid (assert-eq "request_id echoed" "r1" (get j1 "request_id")))
+                        (_nr (assert-eq "num_retrieved = k" 8 (get j1 "num_retrieved")))
+                        (_n1 (assert-eq "top_n candidates" 8 (len c1)))
+                        (_set (assert-eq "HNSW top-8 == exact inner-product top-8"
+                                         (sort-ids (brute-topk tv 24 q nil 8) nil) (sort-ids (cand-ids c1 0 nil) nil)))
+                        (_ck (check-cands-loop c1 0 cfg tree tv q dense bags 1.0e300))
+                        ;; top_n < k keeps the best-ranked prefix
+                        (r2 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"top_n\":3,"
+                                                        "\"dense\":[0.3,-0.6,1.2,0.05],\"sparse\":[[3,9],[],[4]]}")))
+                        (c2 (get (assert-ok "recommend top3 json" (sjson/decode (cdr r2))) "candidates"))
+                        (_n2 (assert-eq "top_n=3" 3 (len c2)))
+                        (_p2 (assert-eq "top-3 is the prefix of the ranked top-8" (get (at c1 0) "id") (get (at c2 0) "id")))
+                        ;; Bitmap filter: only even item IDs may be retrieved.
+                        (evens (list 0 2 4 6 8 10 12 14 16 18 20 22))
+                        (r3 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4,\"filter_ids\":"
+                                                        (sjson/encode (list-to-vec evens))
+                                                        ",\"dense\":[0.3,-0.6,1.2,0.05],\"sparse\":[[3,9],[],[4]]}")))
+                        (_s3 (assert-eq (cat "filtered recommend 200: " (cdr r3)) 200 (car r3)))
+                        (c3 (get (assert-ok "filtered json" (sjson/decode (cdr r3))) "candidates"))
+                        (_f3 (assert-eq "filtered top-4 == exact top-4 among allowed IDs"
+                                        (sort-ids (brute-topk tv 24 q evens 4) nil) (sort-ids (cand-ids c3 0 nil) nil)))
+                        (_ck3 (check-cands-loop c3 0 cfg tree tv q dense bags 1.0e300))
+                        ;; Client errors are 400 and never disturb the server.
+                        (e1 (recommend! probe port "{\"query\":[1.0,2.0],\"dense\":[0.0,0.0,0.0,0.0]}"))
+                        (_e1 (assert-eq "wrong query dim -> 400" 400 (car e1)))
+                        (e2 (recommend! probe port (cat "{\"query\":" qs ",\"k\":33,\"dense\":[0.0,0.0,0.0,0.0]}")))
+                        (_e2 (assert-eq "k > k_max -> 400" 400 (car e2)))
+                        (e3 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4}")))
+                        (_e3 (assert-eq "missing dense without featprep -> 400" 400 (car e3)))
+                        (e4 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4,\"filter_ids\":[99],\"dense\":[0.0,0.0,0.0,0.0]}")))
+                        (_e4 (assert-eq "filter id beyond index -> 400" 400 (car e4)))
+                        (e5 (recommend! probe port (cat "{\"query\":" qs ",\"bogus\":1}")))
+                        (_e5 (assert-eq "unknown field -> 400" 400 (car e5)))
+                        (gp (http-req! probe port "GET" "/v1/recommend" ""))
+                        (_gp (assert-eq "GET /v1/recommend -> 405" 405 (car gp)))
+                        (ok2 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"top_n\":8,"
+                                                         "\"dense\":[0.3,-0.6,1.2,0.05],\"sparse\":[[3,9],[],[4]]}")))
+                        (_ok2 (assert-eq "recommend still healthy after rejects (identical ranking)" c1
+                                         (get (assert-ok "recommend after rejects" (sjson/decode (cdr ok2))) "candidates")))
+                        ;; Closed-loop two-stage load: every /v1/recommend request answered 200.
+                        (lg (sh/exec-timeout 60 nil
+                              (list lg-bin "--port" (str port) "--mode" "closed" "--format" "recommend"
+                                    "--query-dim" "8" "--k" "8" "--top-n" "4" "--concurrency" "4"
+                                    "--requests" "40" "--warmup-ms" "0" "--num-dense" "4" "--num-sparse" "3"
+                                    "--table-sizes" "16,24,12") ""))
+                        (_lgc (assert-eq (cat "loadgen recommend: " (at lg 2)) 0 (at lg 0)))
+                        (lgm (assert-ok "loadgen recommend json" (sjson/decode (strx/trim (at lg 1)))))
+                        (_lgo (assert-eq "loadgen recommend 40 ok" 40 (get lgm "ok_requests")))
+                        (_lge (assert-eq "loadgen recommend 0 errors" 0 (get lgm "errors_total"))))
+                   t))))
+         (_st (stop-server! probe (car sv) port))
+         (_c1 (if (eq (at tr 0) 'ok) t (error (cat "Gate 15 CLI recommend failed: " (str (at tr 1))))))
+         ;; 2. Manifest "recommend" block with feature preparation: 4 dense transforms + 1 hashed sparse slot.
+         (b-fp (sh/path-join tmpdir "bundle_recommend_fp"))
+         (tree2 (save-dlrm-bundle! b-fp cfg 1 707))
+         (_cp (sh/exec-cmd (list "cp" ann-path (sh/path-join b-fp "items.ann")) ""))
+         (dp (list 0.0 -5.0 5.0 0.0 1.0 0.5 2.0 0.000001))
+         (dpv (list-to-vec dp))
+         (blk (map "ann_index" "items.ann" "candidate_feature" 1 "k_max" 16
+                   "featprep" (map "dense" (vec (map "source" "f0" "params" dpv) (map "source" "f1" "params" dpv)
+                                                (map "source" "f2" "params" dpv) (map "source" "f3" "params" dpv))
+                                   "sparse" (vec (map "kind" "ids" "sources" (vec "ctx_id") "alg" "xxh64"
+                                                      "seed" 17 "buckets" 12))
+                                   "sparse_slots" (vec 2))))
+         (_ab (add-recommend-block! b-fp blk))
+         (fv (f64-vec-from-list dp))
+         (feats (list 1.5 -9.0 0.25 7.0))
+         (exp-dense (map-dense-ref feats fv nil))
+         (h (fp/hash-bucket-ref (fp/hash-id-ref 'xxh64 (cons 123456 0) (cons 17 0)) 12))
+         (exp-bags (list (list 3) nil (list h)))
+         (sv2 (start-server! srv-bin (sh/path-join tmpdir "p_rec_fp.txt") nil
+                             (list "--bundle" b-fp "--rt-bin" rt-bin "--workers" "1" "--max-batch" "32"
+                                   "--health-interval-ms" "0")))
+         (p2 (cdr sv2))
+         (tr2 (xa-try
+                (lambda ()
+                  (let* ((r (recommend! probe p2 (cat "{\"query\":" qs ",\"k\":6,\"top_n\":6,\"sparse\":[[3],[],[]],"
+                                                      "\"features\":{\"f0\":1.5,\"f1\":-9.0,\"f2\":0.25,\"f3\":7.0,"
+                                                      "\"ctx_id\":123456}}")))
+                         (_s (assert-eq (cat "featprep recommend 200: " (cdr r)) 200 (car r)))
+                         (c (get (assert-ok "featprep json" (sjson/decode (cdr r))) "candidates"))
+                         (_n (assert-eq "featprep top_n" 6 (len c)))
+                         (_set (assert-eq "featprep retrieval == exact top-6"
+                                          (sort-ids (brute-topk tv 24 q nil 6) nil) (sort-ids (cand-ids c 0 nil) nil)))
+                         (_ck (check-cands-loop c 0 cfg tree2 tv q exp-dense exp-bags 1.0e300))
+                         (bad (recommend! probe p2 (cat "{\"query\":" qs ",\"features\":{\"f0\":\"x\"}}")))
+                         (_b (assert-eq "non-numeric featprep input -> 400" 400 (car bad))))
+                    t))))
+         (_st2 (stop-server! probe (car sv2) p2)))
+    (if (eq (at tr2 0) 'ok)
+      (progn
+        (print (cat "  [OK] Gate 15: Live 2-stage /v1/recommend: mmap HNSW top-k == exact top-k, bitmap filter, featprep "
+                    "(DENSE_TRANSFORM + HASH_BUCKET bucket=" (str h) ") and ranker scores match offline DLRM (< 1e-5)"))
+        t)
+      (error (cat "Gate 15 featprep recommend failed: " (str (at tr2 1)))))))
+
+;; Applies the featprep dense reference transform to each raw feature.
+(def- map-dense-ref ((xs (list f64)) (fv f64-vec) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (map-dense-ref (cdr xs) fv (cons (fp/dense-transform-ref (car xs) fv) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 16: Serving v2.5 Review Round 1 Regressions (HIGH-1..4, MEDIUM-1..3, LOW-1..2)
+;; ---------------------------------------------------------------------------
+
+;; Lists PIDs of live (non-zombie) processes whose argv[0] is exactly target.
+(def- procs-of! ((target str)) -> (list i64) (!exec)
+  (let ((r (sh/exec-cmd (list "ps" "-eo" "pid=,stat=,args=") "")))
+    (if (fx= (at r 0) 0) (procs-of-loop (strx/split-lines (at r 1)) target nil) nil)))
+
+;; Collects the PIDs of matching ps lines, skipping zombies (stat "Z").
+(def- procs-of-loop ((lines (list str)) (target str) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    (reverse acc)
+    (let ((parts (strx/split-ws (strx/trim (car lines)))))
+      (procs-of-loop (cdr lines) target
+                     (if (and (fx>= (len parts) 3) (equal (nth 2 parts) target) (not (strx/starts-with (nth 1 parts) "Z")))
+                       (let ((p (strx/parse-int-strict (nth 0 parts)))) (if (null p) acc (cons p acc)))
+                       acc)))))
+
+;; Removes x from xs.
+(def- remove-i64 ((xs (list i64)) (x i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (car xs) x) (remove-i64 (cdr xs) x acc))
+    (t (remove-i64 (cdr xs) x (cons (car xs) acc)))))
+
+;; Returns the single retrieval daemon PID of a one-worker server (the target-bin process that is not the
+;; worker daemon), polling until it is visible.
+(def- retriever-pid! ((target str) (worker-dpid i64) (tries i64)) -> i64 (!exec !try)
+  (let ((others (remove-i64 (procs-of! target) worker-dpid nil)))
+    (cond
+      ((fx= (len others) 1) (car others))
+      ((fx<= tries 0) (error (cat "expected exactly one retrieval daemon, found " (format-sexp others))))
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (retriever-pid! target worker-dpid (fx- tries 1))))))
+
+;; Polls until no live process with argv[0] target has PID pid; returns t iff it is gone.
+(def- await-pid-gone! ((target str) (pid i64) (tries i64)) -> bool (!exec)
+  (cond
+    ((not (member-i64 pid (procs-of! target))) t)
+    ((fx<= tries 0) nil)
+    (t (sh/exec-cmd (list "sleep" "0.05") "") (await-pid-gone! target pid (fx- tries 1)))))
+
+;; Lists any daemon session directories still present for an OS PID.
+(def- sess-dirs-of! ((pid i64)) -> str (!exec)
+  (let ((p (str pid)))
+    (strx/trim (at (sh/exec-cmd (list "sh" "-c" (cat "ls -d /dev/shm/alien-ml-*-" p "-* /tmp/alien-ml-*-" p "-* "
+                                                     "\"${TMPDIR:-/tmp}\"/alien-ml-*-" p "-* 2>/dev/null; true")) "")
+                   1))))
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-occ hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Reads the worker-0 daemon PID from /v1/workers.
+(def- worker0-dpid! ((probe str) (port i64)) -> i64 (!fs-ro !exec !try)
+  (get (at (get (assert-ok "workers json" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))) "workers") 0)
+       "daemon_pid"))
+
+;; Copies rt-bin to a unique path so the test can find exactly that server's daemons; returns its real path.
+(def- private-rt-copy! ((rt-bin str) (tmpdir str) (name str)) -> str (!fs-ro !exec !try)
+  (let ((p (sh/path-join tmpdir name)))
+    (assert-eq (cat "copy " name) 0 (at (sh/exec-cmd (list "cp" rt-bin p) "") 0))
+    (let ((ap (sh/abs-path p))) (if (and (stringp ap) (fx> (len ap) 0)) ap p))))
+
+;; Pure checks: explicit empty allowlist flag, manifest ann_index hardening, no silent bag truncation,
+;; O(K log K) stable ranking, and HSTU trailing padding chunked to max_seq_len.
+(def- test-gate16-pure! () -> bool (!io !try)
+  (let* ((q8 "[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]")
+         (rq-none (assert-ok "recommend without filter" (rs/parse-recommend-request (cat "{\"query\":" q8 "}") 8 16)))
+         (rq-empty (assert-ok "recommend empty filter" (rs/parse-recommend-request (cat "{\"query\":" q8 ",\"filter_ids\":[]}") 8 16)))
+         (rq-some (assert-ok "recommend filter" (rs/parse-recommend-request (cat "{\"query\":" q8 ",\"filter_ids\":[2,4]}") 8 16)))
+         (_h1 (assert-true "HIGH-1 absent filter_ids -> has-filter false" (not (rs/recommendreq-has-filter rq-none))))
+         (_h2 (assert-true "HIGH-1 filter_ids [] -> has-filter true with no ids"
+                           (and (rs/recommendreq-has-filter rq-empty) (null (rs/recommendreq-filter-ids rq-empty)))))
+         (_h3 (assert-eq "HIGH-1 filter ids kept" (list 2 4) (rs/recommendreq-filter-ids rq-some)))
+         ;; HIGH-3: manifest ann_index must be wire-safe and stay inside the bundle; the CLI flag may be absolute.
+         (_p1 (assert-err "HIGH-3 manifest newline injection" (cfg-map-res "/tmp/x\nV1 99 SHUTDOWN" "")))
+         (_p2 (assert-err "HIGH-3 manifest CR/TAB injection" (cfg-map-res "x\r\tV1\t99\tSHUTDOWN" "")))
+         (_p3 (assert-err "HIGH-3 manifest '..' traversal" (cfg-map-res "../../etc/passwd" "")))
+         (_p4 (assert-err "HIGH-3 manifest inner '..' segment" (cfg-map-res "sub/../../x.ann" "")))
+         (_p5 (assert-err "HIGH-3 manifest absolute path" (cfg-map-res "/etc/passwd" "")))
+         (_p6 (assert-err "HIGH-3 manifest space" (cfg-map-res "a b.ann" "")))
+         (_p7 (assert-err "HIGH-3 CLI newline injection" (cfg-map-res "" "/tmp/x.ann\nV1 9 SHUTDOWN")))
+         (_p8 (assert-ok "HIGH-3 manifest relative path" (cfg-map-res "idx/items.ann" "")))
+         (_p9 (assert-ok "HIGH-3 manifest name containing '..' text" (cfg-map-res "items..v2.ann" "")))
+         (_p10 (assert-ok "HIGH-3 CLI absolute path" (cfg-map-res "../ignored" "/srv/idx/items.ann")))
+         ;; MEDIUM-2: extra bags are kept (the ranker rejects them) instead of being silently truncated.
+         (_m2 (assert-eq "MEDIUM-2 merge-context-bags keeps extra bags" 4
+                         (len (rs/merge-context-bags (list (list 1) nil (list 2) (list 3)) 3 nil nil))))
+         (_m2b (assert-eq "MEDIUM-2 merge-context-bags pads short" (list (list 1) nil nil)
+                          (rs/merge-context-bags (list (list 1)) 3 nil nil)))
+         ;; LOW-1: 4096 reverse-ordered candidates rank in O(K log K) with a stable tie order.
+         (n 4096)
+         (ids (iota-list 0 n nil))
+         (scores (scores-asc 0 n nil))
+         (t0 (sys-time-ns))
+         (resp (rs/format-recommend-response "big" ids scores scores 5 1 0 0))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (cands (get (assert-ok "big recommend json" (sjson/decode resp)) "candidates"))
+         (_l1 (assert-eq "LOW-1 best of 4096 first" (fx- n 1) (get (at cands 0) "id")))
+         (_l2 (assert-eq "LOW-1 descending order" (fx- n 5) (get (at cands 4) "id")))
+         (_l3 (assert-true (cat "LOW-1 4096-candidate ranking is fast (" (str ms) " ms)") (fx< ms 2000)))
+         (ties (get (assert-ok "tie json" (sjson/decode (rs/format-recommend-response "t" (list 7 3 9 1) (list 0.0 0.0 0.0 0.0)
+                                                                                       (list 1.0 2.0 1.0 2.0) 4 1 0 0)))
+                    "candidates"))
+         (_l4 (assert-eq "LOW-1 ties keep retrieval order" (list 3 1 7 9) (cand-ids-ordered ties 0 nil)))
+         ;; LOW-2: 5 histories (4,4,4,4,1) with max_seq_len 4 -> l_bkt 32, 12-token tail chunked 4+4+4+0.
+         (hitems (list (hstu-item 4 0) (hstu-item 4 4) (hstu-item 4 8) (hstu-item 4 12) (hstu-item 1 16)))
+         (pk (rs/pack-hstu-batch hitems 8 4))
+         (offs (nth 2 pk))
+         (_s0 (assert-eq "LOW-2 b_bkt" 8 (nth 6 pk)))
+         (_s1 (assert-eq "LOW-2 l_bkt" 32 (nth 7 pk)))
+         (_s2 (assert-eq "LOW-2 tail sequence count" 4 (rs/hstu-tail-seqs 32 4)))
+         (_s3 (assert-eq "LOW-2 seq offsets = b_bkt + T + 1" 13 (len offs)))
+         (_s4 (assert-eq "LOW-2 offsets end at l_bkt" 32 (nth 12 offs)))
+         (_s5 (assert-true (cat "LOW-2 every sequence <= max_seq_len: " (format-sexp offs)) (seq-lens-ok-p offs 4))))
+    (print "  [OK] Gate 16a: empty-allowlist flag, manifest ann_index hardening, no bag truncation, O(K log K) stable ranking, HSTU tail chunking")
+    t))
+
+;; Parses a recommend config with manifest ann_index p and CLI override cli (3 sparse tables, max-batch 32).
+(def- cfg-map-res ((p str) (cli str)) -> (pair sym any)
+  (rs/parse-recommend-config-map (map "ann_index" p) cli 3 32))
+
+;; Builds [lo, hi) as a list.
+(def- iota-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (iota-list (fx+ lo 1) hi (cons lo acc))))
+
+;; Builds strictly ascending scores 0.0, 1.0, ... (reverse of the ranked order).
+(def- scores-asc ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (scores-asc (fx+ i 1) n (cons (f64 i) acc))))
+
+;; Collects candidate ids in response order.
+(def- cand-ids-ordered ((cands (vec any)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len cands)) (reverse acc) (cand-ids-ordered cands (fx+ i 1) (cons (get (at cands i) "id") acc))))
+
+;; One HSTU test item with an n-token history starting at id base and candidate 1.
+(def- hstu-item ((n i64) (base i64)) -> rs/PredictItem
+  (rs/make-predictitem (list 0.0 0.0) (list (iota-list base (fx+ base n) nil) (list 1))))
+
+;; True iff consecutive offsets are monotonic with gaps of at most max-s.
+(def- seq-lens-ok-p ((offs (list i64)) (max-s i64)) -> bool
+  (or (null offs) (null (cdr offs))
+      (and (fx>= (cadr offs) (car offs)) (fx<= (fx- (cadr offs) (car offs)) max-s) (seq-lens-ok-p (cdr offs) max-s))))
+
+;; Offline ranker logit of one candidate under a 4-table model (candidate in slot 1).
+(def- cand-logit4 ((cfg rec/DlrmCfg) (tree (map str any)) (dense (list f64)) (bags (list (list i64))) (cand i64)) -> f64
+  (offline-logit cfg tree (cons dense (list (nth 0 bags) (list cand) (nth 2 bags) (nth 3 bags)))))
+
+;; Checks every candidate's ranker score against the 4-table offline model.
+(def- check-cands4-loop ((cands (vec any)) (i i64) (cfg rec/DlrmCfg) (tree (map str any)) (dense (list f64))
+                         (bags (list (list i64)))) -> bool
+  (if (fx>= i (len cands))
+    t
+    (let ((c (at cands i)))
+      (assert-close (cat "4-table candidate " (str (get c "id")) " score vs offline")
+                    (cand-logit4 cfg tree dense bags (get c "id")) (json-num-f64 (get c "score")) 1e-5)
+      (check-cands4-loop cands (fx+ i 1) cfg tree dense bags))))
+
+;; HIGH-1 + MEDIUM-2 live: "filter_ids": [] returns 0 candidates (never an unfiltered search) with the live
+;; version; /v1/recommend follows a reload that changes the sparse table count; extra bags and a wrong dense
+;; width are rejected with 400 even when no candidate is retrieved.
+(def- test-gate16-recommend-schema! ((srv-bin str) (probe str) (rt-bin str) (b-rec str) (ann-path str) (q (list f64))
+                                     (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cfg4 (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx" "extra") (list 16 24 12 10) (list 16 8) (list 16 1) 'sum))
+         (b4 (sh/path-join tmpdir "bundle_g16_4t"))
+         (tree4 (save-dlrm-bundle! b4 cfg4 2 909))
+         (qs (sjson/encode (list-to-vec q)))
+         (dj "\"dense\":[0.3,-0.6,1.2,0.05]")
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_rec.txt") nil
+                            (list "--bundle" b-rec "--rt-bin" rt-bin "--workers" "1" "--max-batch" "32"
+                                  "--ann-index" ann-path "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((e1 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"filter_ids\":[]," dj "}")))
+                        (_e1 (assert-eq (cat "HIGH-1 empty allowlist 200: " (cdr e1)) 200 (car e1)))
+                        (j1 (assert-ok "HIGH-1 json" (sjson/decode (cdr e1))))
+                        (_e1c (assert-eq "HIGH-1 empty allowlist -> 0 candidates" 0 (len (get j1 "candidates"))))
+                        (_e1n (assert-eq "HIGH-1 empty allowlist -> num_retrieved 0" 0 (get j1 "num_retrieved")))
+                        (_e1v (assert-eq "MEDIUM-2 empty result reports the live version" 1 (get j1 "bundle_version")))
+                        (e2 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"filter_ids\":[]}")))
+                        (_e2 (assert-eq "MEDIUM-2 empty allowlist without dense -> 400" 400 (car e2)))
+                        (e3 (recommend! probe port (cat "{\"query\":" qs ",\"k\":8,\"filter_ids\":[],\"dense\":[1.0,2.0]}")))
+                        (_e3 (assert-eq "MEDIUM-2 wrong dense width with 0 candidates -> 400" 400 (car e3)))
+                        (e4 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4," dj ",\"sparse\":[[1],[],[2],[3]]}")))
+                        (_e4 (assert-eq "MEDIUM-2 4 bags for a 3-table model -> 400" 400 (car e4)))
+                        (rl (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b4 "\"}")))
+                        (_rl (assert-eq (cat "MEDIUM-2 reload to a 4-table model: " (cdr rl)) 200 (car rl)))
+                        (r4 (recommend! probe port (cat "{\"query\":" qs ",\"k\":6,\"top_n\":6," dj ",\"sparse\":[[3,9],[],[4]]}")))
+                        (_r4 (assert-eq (cat "MEDIUM-2 recommend after table-count reload 200: " (cdr r4)) 200 (car r4)))
+                        (j4 (assert-ok "MEDIUM-2 json" (sjson/decode (cdr r4))))
+                        (_v4 (assert-eq "MEDIUM-2 reports reloaded version" 2 (get j4 "bundle_version")))
+                        (_n4 (assert-eq "MEDIUM-2 6 candidates" 6 (len (get j4 "candidates"))))
+                        (_c4 (check-cands4-loop (get j4 "candidates") 0 cfg4 tree4 (list 0.3 -0.6 1.2 0.05)
+                                                (list (list 3 9) nil (list 4) nil)))
+                        (r5 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4," dj ",\"sparse\":[[3],[],[4],[7]]}")))
+                        (_r5 (assert-eq "MEDIUM-2 4 bags accepted by the 4-table model" 200 (car r5)))
+                        (_c5 (check-cands4-loop (get (assert-ok "r5 json" (sjson/decode (cdr r5))) "candidates") 0 cfg4 tree4
+                                                (list 0.3 -0.6 1.2 0.05) (list (list 3) nil (list 4) (list 7))))
+                        (r6 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4," dj ",\"sparse\":[[3],[],[4],[7],[1]]}")))
+                        (_r6 (assert-eq "MEDIUM-2 5 bags for a 4-table model -> 400" 400 (car r6)))
+                        (r7 (recommend! probe port (cat "{\"query\":" qs ",\"k\":4,\"filter_ids\":[]," dj "}")))
+                        (_r7 (assert-eq "HIGH-1 empty allowlist after reload 200" 200 (car r7)))
+                        (j7 (assert-ok "r7 json" (sjson/decode (cdr r7)))))
+                   (assert-eq "HIGH-1 still 0 candidates" 0 (len (get j7 "candidates")))
+                   (assert-eq "MEDIUM-2 empty result reports version 2" 2 (get j7 "bundle_version"))))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 16 HIGH-1/MEDIUM-2 failed: " (str (at tr 1)))))))
+
+;; HIGH-2 live: a crashed retrieval daemon is killed and reaped exactly once; restarting the retrieval stage
+;; never SIGKILLs the reaped PID again (execve trace of every `kill -9`).
+(def- test-gate16-retriever-reap! ((srv-bin str) (probe str) (rt-bin str) (b-rec str) (ann-path str) (q (list f64))
+                                   (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((rt (private-rt-copy! rt-bin tmpdir "alien_ml_rt_g16_reap"))
+         (strace-bin (sh/sys-which "strace"))
+         (trace (sh/path-join tmpdir "g16_reap.trace"))
+         ;; LeakSanitizer cannot run under ptrace: an ASan daemon traced here keeps ASan/UBSan but skips leak checks.
+         (asan0 (sh/getenv "ASAN_OPTIONS"))
+         (asan (cat "ASAN_OPTIONS=" (if (and (stringp asan0) (fx> (len asan0) 0)) (cat asan0 ":") "") "detect_leaks=0"))
+         (env (if (null strace-bin) nil (list asan strace-bin "-f" "-e" "trace=execve" "-o" trace)))
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_reap.txt") env
+                            (list "--bundle" b-rec "--rt-bin" rt "--workers" "1" "--max-batch" "32" "--transport" "unix"
+                                  "--ann-index" ann-path "--health-interval-ms" "0" "--rpc-timeout-ms" "3000")))
+         (port (cdr sv))
+         (body (cat "{\"query\":" (sjson/encode (list-to-vec q)) ",\"k\":4,\"dense\":[0.3,-0.6,1.2,0.05]}"))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((_w (assert-eq "HIGH-2 warm recommend" 200 (car (recommend! probe port body))))
+                        (wd (worker0-dpid! probe port))
+                        (p0 (retriever-pid! rt wd 40))
+                        (_k0 (signal-daemon! "-9" p0))
+                        (_s0 (sh/exec-cmd (list "sleep" "0.1") ""))
+                        (_f0 (assert-eq "HIGH-2 crashed retrieval daemon -> 503" 503 (car (recommend! probe port body))))
+                        (_g0 (assert-eq "HIGH-2 retrieval restarted -> 200" 200 (car (recommend! probe port body))))
+                        (p1 (retriever-pid! rt wd 40))
+                        (_n1 (assert-true "HIGH-2 restarted retrieval daemon has a new PID" (not (fx= p0 p1))))
+                        (_k1 (signal-daemon! "-9" p1))
+                        (_s1 (sh/exec-cmd (list "sleep" "0.1") ""))
+                        (_f1 (assert-eq "HIGH-2 second crash -> 503" 503 (car (recommend! probe port body))))
+                        (_g1 (assert-eq "HIGH-2 second restart -> 200" 200 (car (recommend! probe port body)))))
+                   (list p0 p1)))))
+         (sh-r (xa-try (lambda () (http-req! probe port "POST" "/v1/shutdown" ""))))
+         (rc (proc-wait (car sv))))
+    (if (not (eq (at tr 0) 'ok)) (error (cat "Gate 16 HIGH-2 failed: " (str (at tr 1)))) nil)
+    (assert-eq "HIGH-2 shutdown answered" 'ok (at sh-r 0))
+    (assert-eq "HIGH-2 clean exit" 0 rc)
+    (assert-eq "HIGH-2 no daemon left" 0 (len (procs-of! rt)))
+    (if (null strace-bin)
+      (print "[SKIP] Gate 16 HIGH-2 kill -9 execve count: strace not found")
+      (let ((txt (read-file trace)))
+        (assert-eq "HIGH-2 crashed PID p0 SIGKILLed exactly once (by its own reap)" 1
+                   (count-occ txt (cat "\"-9\", \"" (str (nth 0 (at tr 1))) "\"") 0 0))
+        (assert-eq "HIGH-2 crashed PID p1 SIGKILLed exactly once (by its own reap)" 1
+                   (count-occ txt (cat "\"-9\", \"" (str (nth 1 (at tr 1))) "\"") 0 0))))
+    (print "  [OK] Gate 16 HIGH-2: retrieval daemon crash -> 503 -> restart -> 200 (x2); each reaped PID SIGKILLed exactly once")
+    t))
+
+;; Starts serve_recsys expecting a startup failure; returns stderr.
+(def- expect-startup-fail! ((srv-bin str) (args (list str)) (ctx str)) -> str (!fs-ro !exec !try)
+  (let ((r (sh/exec-timeout 30 nil (cons srv-bin (append args (list "--port" "0"))) "")))
+    (assert-eq (cat ctx " startup fails (stderr: " (at r 2) ")") 1 (at r 0))
+    (at r 2)))
+
+;; Writes a manifest recommend block with ann_index p and asserts startup fails with a diagnostic containing needle.
+(def- try-bad-manifest! ((srv-bin str) (bd str) (args (list str)) (p str) (ctx str) (needle str)) -> bool
+                        (!fs !fs-ro !exec !try)
+  (add-recommend-block! bd (map "ann_index" p "candidate_feature" 1))
+  (let ((err (expect-startup-fail! srv-bin args ctx)))
+    (assert-true (cat ctx " diagnosed: " err) (strx/contains err needle))))
+
+;; HIGH-3 live: manifest recommend.ann_index CR/LF/TAB command injection and path traversal fail closed at
+;; startup; an injected CLI --ann-index is rejected too.
+(def- test-gate16-manifest-path! ((srv-bin str) (rt-bin str) (cfg rec/DlrmCfg) (ann-path str) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bd (sh/path-join tmpdir "bundle_g16_badpath"))
+         (_t (save-dlrm-bundle! bd cfg 1 707))
+         (_cp (sh/exec-cmd (list "cp" ann-path (sh/path-join bd "items.ann")) ""))
+         (args (list "--bundle" bd "--rt-bin" rt-bin "--workers" "1" "--health-interval-ms" "0")))
+    (try-bad-manifest! srv-bin bd args "items.ann\nV1 99 SHUTDOWN" "HIGH-3 manifest '\\nV1 99 SHUTDOWN'" "whitespace or control")
+    (try-bad-manifest! srv-bin bd args "items.ann\nV1\t99\tSHUTDOWN" "HIGH-3 manifest LF/TAB injection" "whitespace or control")
+    (try-bad-manifest! srv-bin bd args "items.ann\r" "HIGH-3 manifest CR" "whitespace or control")
+    (try-bad-manifest! srv-bin bd args "../../etc/passwd" "HIGH-3 manifest '../../etc/passwd'" "inside the bundle")
+    (try-bad-manifest! srv-bin bd args "/etc/passwd" "HIGH-3 manifest absolute path" "inside the bundle")
+    (let ((err (expect-startup-fail! srv-bin (append args (list "--ann-index" (cat ann-path "\nV1 99 SHUTDOWN")))
+                                     "HIGH-3 CLI --ann-index newline")))
+      (assert-true (cat "HIGH-3 CLI injection diagnosed: " err) (strx/contains err "whitespace or control")))
+    (print "  [OK] Gate 16 HIGH-3: manifest ann_index LF/CR/TAB injection, '../../etc/passwd' and absolute paths, and an injected --ann-index all fail closed at startup")
+    t))
+
+;; Polls /v1/workers until worker wid reports status.
+(def- wait-worker-status! ((probe str) (port i64) (wid i64) (status str) (tries i64)) -> (map str any) (!fs-ro !exec !try)
+  (let* ((m (assert-ok "workers poll" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+         (w (at (get m "workers") wid)))
+    (cond
+      ((equal (get w "status") status) w)
+      ((fx<= tries 0) (error (cat "timed out waiting for worker " (str wid) " status " status ", last " (get w "status"))))
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-worker-status! probe port wid status (fx- tries 1))))))
+
+;; HIGH-4 live: a fail-closed periodic health ping that finds worker 0's daemon dead releases its control
+;; reservation, so /v1/reload still commits on the healthy worker 1 (no 504 wedge).
+(def- test-gate16-health-reload! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str) (cfg rec/DlrmCfg)
+                                  (t2 (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_health.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--workers" "2" "--daemon-recovery" "fail-closed"
+                                  "--transport" "unix" "--health-interval-ms" "150" "--reload-timeout-ms" "4000"
+                                  "--max-batch" "1" "--max-wait-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((d0 (worker0-dpid! probe port))
+                        (_k (signal-daemon! "-9" d0))
+                        ;; Only the periodic health ping can discover the death (no traffic is sent).
+                        (_dead (wait-worker-status! probe port 0 "dead" 100))
+                        (_h1 (wait-worker-status! probe port 1 "healthy" 20))
+                        (_sl (sh/exec-cmd (list "sleep" "0.4") ""))
+                        (t0 (sys-time-ns))
+                        (rel (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}")))
+                        (ms (/ (- (sys-time-ns) t0) 1000000))
+                        (_rc (assert-eq (cat "HIGH-4 reload on the surviving worker 200 (" (str ms) " ms): " (cdr rel)) 200 (car rel)))
+                        (s0 (make-small-sample 6)))
+                   (assert-all-predicts-ver-loop! probe port (small-sample-json s0) 2 (offline-logit cfg t2 s0) 4)
+                   ms))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print (cat "  [OK] Gate 16 HIGH-4: fail-closed health ping on a dead worker releases its reservation; /v1/reload commits on worker 1 in "
+                    (str (at tr 1)) " ms"))
+        t)
+      (error (cat "Gate 16 HIGH-4 failed: " (str (at tr 1)))))))
+
+;; MEDIUM-1 live: /v1/shutdown while the retrieval daemon is SIGSTOPped mid-request force-kills it and removes
+;; its session dir instead of orphaning it.
+(def- test-gate16-shutdown-retriever! ((srv-bin str) (probe str) (rt-bin str) (b-rec str) (ann-path str) (q (list f64))
+                                       (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((rt (private-rt-copy! rt-bin tmpdir "alien_ml_rt_g16_stop"))
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_stop.txt") nil
+                            (list "--bundle" b-rec "--rt-bin" rt "--workers" "1" "--max-batch" "32" "--transport" "unix"
+                                  "--ann-index" ann-path "--health-interval-ms" "0" "--rpc-timeout-ms" "20000"
+                                  "--predict-timeout-ms" "4000" "--shutdown-timeout-ms" "3000")))
+         (port (cdr sv))
+         (body (cat "{\"query\":" (sjson/encode (list-to-vec q)) ",\"k\":4,\"dense\":[0.3,-0.6,1.2,0.05]}"))
+         (pr (xa-try
+               (lambda ()
+                 (let* ((_w (assert-eq "MEDIUM-1 warm recommend" 200 (car (recommend! probe port body))))
+                        (p (retriever-pid! rt (worker0-dpid! probe port) 40))
+                        (_d (assert-true "MEDIUM-1 retrieval session dir exists" (fx> (len (sess-dirs-of! p)) 0))))
+                   (signal-daemon! "-STOP" p)
+                   p))))
+         (p (if (eq (at pr 0) 'ok) (at pr 1) 0))
+         (held (if (fx> p 0) (proc-spawn (list probe (str port) "POST" "/v1/recommend" body)) 0))
+         (_sl (sh/exec-cmd (list "sleep" "0.3") ""))
+         (t0 (sys-time-ns))
+         (sh-r (xa-try (lambda () (http-req! probe port "POST" "/v1/shutdown" ""))))
+         (rc (proc-wait (car sv)))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (gone (if (fx> p 0) (await-pid-gone! rt p 60) t))
+         (dirs (if (fx> p 0) (sess-dirs-of! p) "")))
+    ;; Test hygiene only: never leave a stopped daemon behind if the server orphaned it.
+    (if (and (fx> p 0) (not gone)) (sh/exec-cmd (list "kill" "-9" (str p)) "") nil)
+    (if (fx> held 0) (xa-try (lambda () (proc-wait held))) nil)
+    (if (not (eq (at pr 0) 'ok)) (error (cat "Gate 16 MEDIUM-1 setup failed: " (str (at pr 1)))) nil)
+    (assert-eq "MEDIUM-1 shutdown answered" 'ok (at sh-r 0))
+    (assert-eq "MEDIUM-1 server exits cleanly" 0 rc)
+    (assert-true "MEDIUM-1 SIGSTOPped retrieval daemon force-killed (not orphaned)" gone)
+    (assert-eq "MEDIUM-1 retrieval session dir removed" "" dirs)
+    (assert-eq "MEDIUM-1 no daemon left" 0 (len (procs-of! rt)))
+    (print (cat "  [OK] Gate 16 MEDIUM-1: /v1/shutdown with a SIGSTOPped mid-request retrieval daemon force-killed it and removed its session dir ("
+                (str ms) " ms)"))
+    t))
+
+;; Source of a fault-injecting alien-ml-rt proxy: it spawns the real daemon, relays V1 lines over its own
+;; AF_UNIX socket, and after the first NON_FINITE reply drops both connections on the second PLAN_RUN
+;; (a terminal link fault in the middle of NON_FINITE isolation).
+(def- fault-proxy-source () -> str
+  (bytes-concat
+    (list
+      "(import str :as strx)\n"
+      "(def- relay-loop ((cfd i64) (dfd i64) (armed bool) (runs i64)) -> i64 (!io !net)\n"
+      "  (let ((line (unix-read-line cfd)))\n"
+      "    (if (not (stringp line))\n"
+      "      0\n"
+      "      (let* ((cmd (strx/rstrip-nl line))\n"
+      "             (runs2 (if (and armed (fx>= (string-find cmd \" PLAN_RUN \" 0) 0)) (fx+ runs 1) runs)))\n"
+      "        (if (fx>= runs2 2)\n"
+      "          (progn (unix-close cfd) (unix-close dfd) (read-line) 3)\n"
+      "          (progn\n"
+      "            (unix-write-bounded dfd (cat cmd \"\\n\") 60000)\n"
+      "            (let ((rep (unix-read-line dfd)))\n"
+      "              (if (not (stringp rep))\n"
+      "                0\n"
+      "                (let ((r (strx/rstrip-nl rep)))\n"
+      "                  (unix-write-bounded cfd (cat r \"\\n\") 60000)\n"
+      "                  (relay-loop cfd dfd (or armed (fx>= (string-find r \"NON_FINITE\" 0) 0)) runs2))))))))))\n"
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (ph (proc-spawn args))\n"
+      "         (parts (strx/split-ws (proc-read-line ph)))\n"
+      "         (dir (nth 2 parts))\n"
+      "         (psock (cat dir \"/proxy.sock\"))\n"
+      "         (lfd (unix-listen psock))\n"
+      "         (dfd (unix-connect (nth 1 parts))))\n"
+      "    (print (cat \"READY \" psock \" \" dir \" \" (nth 3 parts)))\n"
+      "    (let ((rc (relay-loop (unix-accept lfd) dfd nil 0)))\n"
+      "      (proc-write ph nil)\n"
+      "      (proc-wait ph)\n"
+      "      rc)))\n")))
+
+;; Collects the HTTP status line of each finished probe process.
+(def- read-statuses! ((phs (list i64)) (acc (list i64))) -> (list i64) (!exec !try)
+  (if (null phs)
+    (reverse acc)
+    (let* ((line (proc-read-line (car phs)))
+           (_w (proc-wait (car phs)))
+           (code (if (stringp line) (strx/parse-int-strict (strx/trim line)) nil)))
+      (read-statuses! (cdr phs) (cons (if (null code) 0 code) acc)))))
+
+;; Counts occurrences of x in xs.
+(def- count-i64 ((xs (list i64)) (x i64) (acc i64)) -> i64
+  (if (null xs) acc (count-i64 (cdr xs) x (if (fx= (car xs) x) (fx+ acc 1) acc))))
+
+;; MEDIUM-3 live: a terminal link fault in the middle of NON_FINITE isolation answers every request the
+;; isolation pass had not reached with 503 immediately (never a 504 at the predict deadline).
+(def- test-gate16-isolation-fault! ((srv-bin str) (probe str) (rt-bin str) (cfg rec/DlrmCfg) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((psrc (sh/path-join tmpdir "g16_fault_proxy.aln"))
+         (pbin (sh/path-join tmpdir "g16_fault_proxy"))
+         (_ws (write-file psrc (fault-proxy-source)))
+         (cp (sh/exec-timeout 90 nil (list "build/alien" "-O1" "--lib-dir" "lib" "--file" psrc "--bin" pbin) ""))
+         (_cc (assert-eq (cat "compile fault proxy: " (at cp 2)) 0 (at cp 0)))
+         (wrap (sh/path-join tmpdir "g16_fault_rt.sh"))
+         (_ww (write-file wrap (cat "#!/bin/sh\nexec \"" pbin "\" \"" rt-bin "\" \"$@\"\n")))
+         (_ch (assert-eq "chmod fault wrapper" 0 (at (sh/exec-cmd (list "chmod" "+x" wrap) "") 0)))
+         ;; Bundle whose int8 QGEMM overflows for large (still finite) dense inputs.
+         (bh (sh/path-join tmpdir "bundle_g16_hi_w"))
+         (tree (rec/init-dlrm cfg (cons 505 606)))
+         (big-w (ten/tensor-from-f32-list (list 16 4) (repeat-f64-loop 64 1.0e32 nil)))
+         (_svh (assert-ok "save hi-w bundle"
+                          (mdata/save-infer-bundle bh "DLRM" 1 (rs/dlrm-cfg-to-config-map cfg)
+                                                   (flatten-dlrm-weights (put tree "dense" (put (get tree "dense") "dense_arch.0.w" big-w))))))
+         (good "{\"items\":[{\"dense\":[0.0,0.0,0.0,0.0],\"sparse\":[[1],[2],[3]]}]}")
+         (bad "{\"items\":[{\"dense\":[1.0e8,1.0e8,1.0e8,1.0e8],\"sparse\":[[1],[2],[3]]}]}")
+         (sv (start-server! srv-bin (sh/path-join tmpdir "p_g16_iso.txt") nil
+                            (list "--bundle" bh "--rt-bin" wrap "--workers" "1" "--transport" "unix" "--quant" "int8"
+                                  "--max-batch" "8" "--max-wait-ms" "500" "--predict-timeout-ms" "15000"
+                                  "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (assert-ok "iso workers" (sjson/decode (cdr (http-req! probe port "GET" "/v1/workers" "")))))
+                        (_tu (assert-eq "MEDIUM-3 proxy keeps AF_UNIX" "unix" (get (at (get w "workers") 0) "transport")))
+                        (t0 (sys-time-ns))
+                        (phs (list (proc-spawn (list probe (str port) "POST" "/v1/predict" good))
+                                   (proc-spawn (list probe (str port) "POST" "/v1/predict" bad))
+                                   (proc-spawn (list probe (str port) "POST" "/v1/predict" good))))
+                        (sts (read-statuses! phs nil))
+                        (ms (/ (- (sys-time-ns) t0) 1000000)))
+                   (assert-eq (cat "MEDIUM-3 no request waits for its 504 deadline: " (format-sexp sts)) 0 (count-i64 sts 504 0))
+                   (assert-true (cat "MEDIUM-3 every client answered promptly (" (str ms) " ms)") (fx< ms 8000))
+                   (assert-true (cat "MEDIUM-3 requests not reached by isolation get 503: " (format-sexp sts))
+                                (fx>= (count-i64 sts 503 0) 2))
+                   (assert-eq (cat "MEDIUM-3 all three answered: " (format-sexp sts)) 3
+                              (fx+ (count-i64 sts 503 0) (fx+ (count-i64 sts 200 0) (count-i64 sts 400 0))))
+                   (list sts ms)))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print (cat "  [OK] Gate 16 MEDIUM-3: link fault mid NON_FINITE isolation answered every coalesced client at once "
+                    (format-sexp (nth 0 (at tr 1))) " in " (str (nth 1 (at tr 1))) " ms (no 504)"))
+        t)
+      (error (cat "Gate 16 MEDIUM-3 failed: " (str (at tr 1)))))))
+
+;; Runs every Serving v2.5 review round 1 regression (pure + live).
+(def- test-gate16-review-fixes! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str) (cfg rec/DlrmCfg)
+                                 (t2 (map str any)) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (test-gate16-pure!)
+  (let* ((b-rec (sh/path-join tmpdir "bundle_g16_rec"))
+         (tree (save-dlrm-bundle! b-rec cfg 1 707))
+         (ann (sh/path-join tmpdir "g16_items_hnsw.ann"))
+         (_bi (build-item-index! rt-bin (table-vec (get (get tree "sparse") "item")) ann))
+         (q (list 0.9 -0.4 0.3 0.7 -0.2 0.5 -0.8 0.1)))
+    (test-gate16-recommend-schema! srv-bin probe rt-bin b-rec ann q tmpdir)
+    (print "  [OK] Gate 16 HIGH-1 + MEDIUM-2: \"filter_ids\": [] -> 0 candidates (live version), recommend follows a 3 -> 4 table reload, extra bags / wrong dense width -> 400")
+    (test-gate16-retriever-reap! srv-bin probe rt-bin b-rec ann q tmpdir)
+    (test-gate16-manifest-path! srv-bin rt-bin cfg ann tmpdir)
+    (test-gate16-health-reload! srv-bin probe rt-bin b1 b2 cfg t2 tmpdir)
+    (test-gate16-shutdown-retriever! srv-bin probe rt-bin b-rec ann q tmpdir)
+    (test-gate16-isolation-fault! srv-bin probe rt-bin cfg tmpdir))
+  (print "  [OK] Gate 16: review round 1 regressions verified (HIGH-1..4, MEDIUM-1..3, LOW-1..2)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Entry Point
+;; ---------------------------------------------------------------------------
+
+;; A runtime that never reaches READY or lies about READY must be bounded and reaped.
+(def- test-gate10-startup! ((srv-bin str) (bundle str) (tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((stub (sh/path-join tmpdir "rt-no-ready"))
+         (pid-file (sh/path-join tmpdir "rt-no-ready.pid"))
+         (argv (list srv-bin "--bundle" bundle "--rt-bin" stub "--transport" "unix"))
+         (malformed (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > '" pid-file "'\nprintf 'not-ready\\n'\nkill -STOP \"$$\"\n"))
+         (silent (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > '" pid-file "'\nkill -STOP \"$$\"\n")))
+    (write-file stub malformed)
+    (assert-eq "chmod fake runtime" 0 (at (sh/exec-cmd (list "chmod" "+x" stub) "") 0))
+    (let ((r (sh/exec-timeout 12 nil argv "")))
+      (assert-eq "malformed READY fails without hanging" 1 (at r 0))
+      (assert-true "malformed READY is diagnosed" (fx>= (string-find (at r 2) "malformed READY" 0) 0))
+      (assert-true "malformed READY child was reaped"
+        (not (fx= (at (sh/exec-cmd (list "kill" "-0" (strx/trim (read-file pid-file))) "") 0) 0))))
+    (write-file stub silent)
+    (let ((r (sh/exec-timeout 12 nil argv "")))
+      (assert-eq "silent runtime is bounded" 1 (at r 0))
+      (assert-true "silent READY is diagnosed" (fx>= (string-find (at r 2) "READY timeout or EOF" 0) 0))
+      (assert-true "silent child was reaped"
+        (not (fx= (at (sh/exec-cmd (list "kill" "-0" (strx/trim (read-file pid-file))) "") 0) 0))))
+    (print "  [OK] Gate 10: malformed and silent READY handshakes fail boundedly and reap the child")
+    t))
+
+;; Waits for bench admission to reopen, proving the held worker reply has already been sent.
+(def- wait-bench-slot! ((probe str) (port i64) (tries i64)) -> bool (!fs-ro !exec !try)
+  (let ((r (http-req! probe port "GET" "/v1/bench-rpc?iters=1" "")))
+    (cond
+      ((fx= (car r) 200) t)
+      ((fx<= tries 0) (error "bench reservation did not clear after SIGCONT"))
+      (t (sh/exec-cmd (list "sleep" "0.05") "") (wait-bench-slot! probe port (fx- tries 1))))))
+
+;; P3: a timed-out bench request keeps its socket; enqueue the stale bench reply before predict.
+(def- test-gate11-late-bench! ((srv-bin str) (probe str) (rt-bin str) (bdir str)
+                               (cfg rec/DlrmCfg) (tree (map str any)) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_late_bench.txt") nil
+                            (list "--bundle" bdir "--rt-bin" rt-bin "--transport" "unix"
+                                  "--rpc-timeout-ms" "500" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (wait-worker0-status! probe port "healthy" 1))
+                        (dpid (get w "daemon_pid"))
+                        (sample (make-small-sample 9))
+                        (_st (signal-daemon! "-STOP" dpid))
+                        (ph (proc-spawn (list probe (str port) "LATE_BENCH" (small-sample-json sample)))))
+                   (let* ((first (xa-try (lambda () (cons (proc-read-line ph) (proc-read-line ph)))))
+                          (drained (xa-try (lambda () (signal-daemon! "-CONT" dpid) (wait-bench-slot! probe port 40))))
+                          (_go (proc-write ph "go\n"))
+                          (status (proc-read-line ph))
+                          (body (proc-read-line ph))
+                          (rc (proc-wait ph)))
+                     (assert-eq "bench response received" 'ok (at first 0))
+                     (assert-eq "bench HTTP deadline returns 503" "503" (car (at first 1)))
+                     (assert-true "bench response is from the handler deadline"
+                       (strx/contains (cdr (at first 1)) "bench-rpc timed out"))
+                     (assert-eq "worker sent the late bench reply before predict" 'ok (at drained 0))
+                     (assert-eq "same connection reused (one hit and one miss)" 0 rc)
+                     (assert-eq "P3 reused connection predict status" "200" status)
+                     (let ((m (assert-ok "P3 reused connection predict JSON" (sjson/decode body))))
+                       (assert-close "P3 nonce matcher discards stale bench reply" (offline-logit cfg tree sample)
+                         (json-num-f64 (at (get m "logits") 0)) 1e-5)))))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn (print "  [OK] Gate 11: A late bench reply is discarded on the reused HTTP connection") t)
+      (error (cat "Gate 11 failed: " (str (at tr 1)))))))
+
+;; P4: probes wait behind reload, time out after five seconds, or return fresh counts for the new version.
+(def- test-gate12-reload-readiness! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin (sh/path-join tmpdir "p_reload_ready.txt") nil
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--transport" "unix"
+                                  "--rpc-timeout-ms" "500" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((w (wait-worker0-status! probe port "healthy" 1))
+                        (dpid (get w "daemon_pid"))
+                        (h0 (get (assert-ok "startup readiness" (sjson/decode (cdr (http-req! probe port "GET" "/readyz" ""))))
+                                 "active_handles"))
+                        (_st (signal-daemon! "-STOP" dpid))
+                        (rel (proc-spawn (list probe (str port) "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}"))))
+                        (checks (xa-try
+                                  (lambda ()
+                                    (wait-worker0-status! probe port "stalled" 60)
+                                    (let* ((start (sys-time-ns))
+                                           (r (http-req! probe port "GET" "/readyz" ""))
+                                           (ms (/ (- (sys-time-ns) start) 1000000)))
+                                      (assert-eq "P4 long reload readiness 503" 503 (car r))
+                                      (assert-true "P4 readiness waited for its 5 s deadline"
+                                        (and (fx>= ms 4900) (fx< ms 8000)
+                                             (strx/contains (cdr r) "readiness probe timed out")))))))
+                        (ready (proc-spawn (list probe (str port) "GET" "/readyz")))
+                        (_wait (sh/exec-cmd (list "sleep" "0.5") ""))
+                        (_ct (signal-daemon! "-CONT" dpid))
+                        (rstatus (proc-read-line rel))
+                        (rcode (proc-wait rel))
+                        (zstatus (proc-read-line ready))
+                        (zbody (proc-read-line ready))
+                        (zcode (proc-wait ready)))
+                   (assert-eq (cat "P4 timeout checks: " (str (at checks 1))) 'ok (at checks 0))
+                   (assert-eq "reload probe exits zero" 0 rcode)
+                   (assert-eq "reload succeeds after SIGCONT" "200" rstatus)
+                   (assert-eq "readiness probe exits zero" 0 zcode)
+                   (assert-eq "P4 readiness waits and succeeds after reload" "200" zstatus)
+                   (let ((m (assert-ok "post-reload readiness JSON" (sjson/decode zbody))))
+                     (assert-eq "readiness reports the committed version" 2 (get m "version"))
+                     (assert-eq "readiness reports live handles (no staged model)" h0 (get m "active_handles"))
+                     (assert-eq "readiness reports no residual blobs" 0 (get m "active_blobs")))))))
+         (_st (stop-server! probe (car sv) port)))
+    (if (eq (at tr 0) 'ok)
+      (progn (print "  [OK] Gate 12: Readiness waits behind reload, expires at 5 s, and reports live version 2 counts") t)
+      (error (cat "Gate 12 failed: " (str (at tr 1)))))))
+
+;; Compiles the repository's CUDA or cuBLAS test library with the same flags as the GPU plan suite.
+(def- build-mock-lib! ((cc str) (tmpdir str) (name str)) -> str (!fs-ro !exec !try)
+  (let* ((so (sh/path-join tmpdir (cat name ".so")))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
+                               "-Iext/ml" "-o" so (cat "ext/ml/" name ".c")) "")))
+    (assert-eq (cat "build " name ": " (at r 2)) 0 (at r 0))
+    so))
+
+;; Exercises the legacy bundle layout and reload, and checks logits when executing it on CPU.
+(def- check-legacy-server! ((srv-bin str) (probe str) (rt-bin str) (env (list str)) (port-file str)
+                             (b1 str) (b2 str) (cfg rec/DlrmCfg) (t1 (map str any)) (t2 (map str any))
+                             (predict bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sv (start-server! srv-bin port-file env
+                            (list "--bundle" b1 "--rt-bin" rt-bin "--backend" "cuda" "--health-interval-ms" "0")))
+         (port (cdr sv))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((rz (http-req! probe port "GET" "/readyz" ""))
+                        (m (assert-ok "legacy readiness JSON" (sjson/decode (cdr rz))))
+                        (sample (make-small-sample 3))
+                        (body (small-sample-json sample)))
+                   (assert-eq "legacy startup readiness" 200 (car rz))
+                   (assert-eq "separate FP32 table handles" 12 (get m "active_handles"))
+                   (if predict (assert-all-predicts-ver-loop! probe port body 1 (offline-logit cfg t1 sample) 2) nil)
+                   (let ((rel (http-req! probe port "POST" "/v1/reload" (cat "{\"bundle_dir\":\"" b2 "\"}"))))
+                     (assert-eq "legacy sharded reload" 200 (car rel)))
+                   (let* ((r (http-req! probe port "GET" "/readyz" ""))
+                          (m2 (assert-ok "legacy reload readiness JSON" (sjson/decode (cdr r)))))
+                     (assert-eq "legacy reload readiness" 200 (car r))
+                     (assert-eq "legacy model version after reload" 2 (get m2 "version"))
+                     (assert-eq "legacy reload retained only one model" 12 (get m2 "active_handles"))
+                     (assert-eq "legacy reload left no blobs" 0 (get m2 "active_blobs")))
+                   (if predict (assert-all-predicts-ver-loop! probe port body 2 (offline-logit cfg t2 sample) 2) t)))))
+         (sh-r (http-req! probe port "POST" "/v1/shutdown" ""))
+         (rc (proc-wait (car sv))))
+    (assert-eq "legacy shutdown response" 200 (car sh-r))
+    (assert-eq "legacy shutdown has no leaked handles" 0 rc)
+    (if (eq (at tr 0) 'ok) t (error (cat "Gate 13 failed: " (str (at tr 1)))))))
+
+;; P5: require CUDA startup and reload under the mock; check the legacy plan's numerical path on CPU.
+;; The base daemon rejects CPU-only plan ops (e.g. EW_BINARY) on CUDA, even with cuBLAS loaded.
+(def- test-gate13-cuda! ((srv-bin str) (probe str) (rt-bin str) (b1 str) (b2 str)
+                         (cfg rec/DlrmCfg) (t1 (map str any)) (t2 (map str any)) (tmpdir str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((args (list "--bundle" b1 "--rt-bin" rt-bin "--backend" "cuda"))
+         (r8 (sh/exec-timeout 10 nil (cons srv-bin (append args (list "--quant" "int8"))) ""))
+         (r4 (sh/exec-timeout 10 nil (cons srv-bin (append args (list "--quant" "int4"))) ""))
+         (cc (sh/sys-which "cc")))
+    (assert-eq "CUDA rejects INT8 at startup" 1 (at r8 0))
+    (assert-eq "CUDA rejects INT4 at startup" 1 (at r4 0))
+    (assert-true "CUDA INT8/INT4 errors explain FP32 requirement"
+      (and (strx/contains (at r8 2) "requires --quant none") (strx/contains (at r4 2) "requires --quant none")))
+    (if (null cc)
+      (print "[SKIP] Gate 13 mock CUDA startup: cc not found")
+      (let ((env (list "ALIEN_ML_ALLOW_MOCK=1" "ALIEN_ML_PLAN_CGRAPH=0"
+                       (cat "ALIEN_ML_CUDA_LIB=" (build-mock-lib! cc tmpdir "mock_libcuda"))
+                       (cat "ALIEN_ML_CUBLAS_LIB=" (build-mock-lib! cc tmpdir "mock_libcublas")))))
+        (check-legacy-server! srv-bin probe rt-bin env (sh/path-join tmpdir "p_cuda.txt") b1 b2 cfg t1 t2 nil)
+        (print "  [OK] Gate 13a: Mock CUDA FP32 startup, sharded reload, live counts, and clean teardown")))
+    (let ((launcher (sh/path-join tmpdir "legacy-cpu")))
+      (write-file launcher
+        (cat "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = --backend ] && [ \"$2\" = cuda ] || exit 9\n"
+             "exec \"$M11_LEGACY_CPU_RT\" --backend cpu\n"))
+      (assert-eq "chmod CPU plan launcher" 0 (at (sh/exec-cmd (list "chmod" "+x" launcher) "") 0))
+      (check-legacy-server! srv-bin probe launcher (list (cat "M11_LEGACY_CPU_RT=" rt-bin))
+                            (sh/path-join tmpdir "p_legacy_cpu.txt") b1 b2 cfg t1 t2 t)
+      (print "  [OK] Gate 13b: Legacy per-table FP32 PLAN_RUN matches reference logits on CPU")
+      t)))
+
+;; Binary requests and responses narrow f64 lanes to f32 with nearest-even rounding.
+(def- test-wire-rounding! () -> bool
+  (let* ((req (assert-ok "parse wire rounding fixture"
+                         (rs/parse-predict-request "{\"dense\":[0.1,-0.1],\"sparse\":[[]]}" 2 1)))
+         (body (rs/encode-predict-binary req 2 1))
+         (reply (rs/encode-predict-response-binary (list -0.1 -1.0e-46) (list 0.1 1.0e-45) 1 2 0)))
+    (assert-eq "binary dense +0.1 nearest f32" 1036831949 (bytes-u32-at body 20))
+    (assert-eq "binary dense -0.1 nearest f32" 3184315597 (bytes-u32-at body 24))
+    (assert-eq "binary logit nearest f32" 3184315597 (bytes-u32-at reply 32))
+    (assert-eq "binary negative underflow preserves sign" 2147483648 (bytes-u32-at reply 36))
+    (assert-eq "binary probability nearest f32" 1036831949 (bytes-u32-at reply 40))
+    (assert-eq "binary probability rounds to a subnormal" 1 (bytes-u32-at reply 44))))
+
+;; Captures the HSTU executor's first upload, stopping before sparse uploads or plan execution.
+(def- hstu-dense-upload ((mdl sq/ServeModel) (req rs/PredictRequest)) -> str
+  (let ((link (sq/make-rtlink
+                (lambda ((cmd str) (tmo i64)) -> (pair sym any) (error "unexpected HSTU RPC"))
+                (lambda ((dtype str) (numel i64) (raw str)) -> (pair sym any)
+                  (assert-eq "HSTU dense dtype" "f32" dtype)
+                  (assert-eq "HSTU dense lane count" 4 numel)
+                  (cons 'err raw))
+                (lambda ((h i64)) -> (pair sym any) (error "unexpected HSTU download"))
+                "cpu")))
+    (assert-err "capture HSTU dense upload" (sq/eval-batch-with! link mdl (list req) 1))))
+
+;; Verifies JSON and binary requests upload the same RNE bits, including ties in both directions.
+(def- test-hstu-dense-rounding! () -> bool
+  (let* ((schema (rs/make-serveschema 'hstu 4 (list "hist" "cand") (list 32 32) 16 1 8))
+         (mdl (sq/make-servemodel 1 "" 'hstu nil schema 'fused 0 0 nil nil nil 0 nil nil (map)))
+         (json (assert-ok "parse HSTU JSON rounding fixture"
+                          (rs/parse-predict-request-schema
+                            "{\"dense\":[0.1,-0.1,16777217.0,16777219.0],\"sparse\":[[1],[2]]}" schema 1)))
+         (wire (rs/encode-predict-binary json 4 2))
+         (binary (assert-ok "decode HSTU binary rounding fixture" (rs/decode-predict-binary-schema wire schema 1)))
+         ;; ±0.1, 16777216 (tie down to even), 16777220 (tie up to even).
+         (expected (cat (bytes-u32 1036831949) (bytes-u32 3184315597) (bytes-u32 1266679808) (bytes-u32 1266679810)))
+         (json-raw (hstu-dense-upload mdl json))
+         (binary-raw (hstu-dense-upload mdl binary)))
+    (assert-eq "HSTU JSON vs binary dense upload bytes" (strx/bytes-to-hex binary-raw) (strx/bytes-to-hex json-raw))
+    (assert-eq "HSTU dense upload RNE bits" (strx/bytes-to-hex expected) (strx/bytes-to-hex json-raw))))
+
+;; Runs all M11 RecSys Serving v2.5 verification gates and prints M11_SERVE_V2_ALL_PASSED.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (print "=== M11 RecSys Serving v2.5 Test Suite ===")
+  (let* ((tmpdir (sh/mktemp-dir "m11-serve-v2"))
+         (res (xa-try
+                (lambda ()
+                  (test-wire-rounding!)
+                  (test-hstu-dense-rounding!)
+                  (test-gate1-pure! tmpdir)
+                  (test-gate1b-plans!)
+                  (let* ((rt-bin (resolve-test-rt-bin! tmpdir))
+                         (cfg (make-small-cfg))
+                         (b1 (sh/path-join tmpdir "bundle_v1"))
+                         (b2 (sh/path-join tmpdir "bundle_v2"))
+                         (b3 (sh/path-join tmpdir "bundle_v3_bad"))
+                         (t1 (save-dlrm-bundle! b1 cfg 1 101))
+                         (t2 (save-sharded-bundle! b2 cfg))
+                         (_t3 (save-dlrm-bundle! b3 cfg 3 303))
+                         (_corrupt (write-file (sh/path-join b3 "weights.safetensors") "TAMPERED_DATA"))
+                         (_g2 (test-gate2-quant-50k! rt-bin b1 b2))
+                         (srv-bin (sh/path-join tmpdir "serve_recsys"))
+                         (lg-bin (sh/path-join tmpdir "loadgen_recsys"))
+                         (c1 (sh/exec-timeout 120 nil
+                               (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                     "--file" "examples/ml/serve_recsys.aln" "--bin" srv-bin) ""))
+                         (_c1 (assert-eq (cat "compile serve_recsys: " (at c1 2)) 0 (at c1 0)))
+                         (c2 (sh/exec-timeout 120 nil
+                               (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                     "--file" "examples/ml/loadgen_recsys.aln" "--bin" lg-bin) ""))
+                         (_c2 (assert-eq (cat "compile loadgen_recsys: " (at c2 2)) 0 (at c2 0)))
+                         (probe (build-http-probe! tmpdir)))
+                    (test-gate3-transport! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate4-pool-bin-loadgen! srv-bin lg-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate5-atomic-reload! srv-bin probe rt-bin b1 b2 b3 cfg t1 t2 tmpdir)
+                    (test-gate6-crash-recovery! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate7-quant-server! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate8-review-regressions! srv-bin probe rt-bin b1 b2 cfg t1 t2 tmpdir)
+                    (test-gate9-keepalive-timeout! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate10-startup! srv-bin b1 tmpdir)
+                    (test-gate11-late-bench! srv-bin probe rt-bin b1 cfg t1 tmpdir)
+                    (test-gate12-reload-readiness! srv-bin probe rt-bin b1 b2 tmpdir)
+                    (test-gate13-cuda! srv-bin probe rt-bin b1 b2 cfg t1 t2 tmpdir)
+                    (test-gate14-multi-model! srv-bin probe rt-bin tmpdir)
+                    (test-gate15-recommend! srv-bin lg-bin probe rt-bin cfg tmpdir)
+                    (test-gate16-review-fixes! srv-bin probe rt-bin b1 b2 cfg t2 tmpdir)
+                    t))))
+         (_rm (sh/rm-rf tmpdir)))
+    (if (eq (at res 0) 'ok)
+      (progn
+        (print "M11_SERVE_V2_ALL_PASSED")
+        0)
+      (error (cat "M11_SERVE_V2_FAILED: " (str (at res 1)))))))

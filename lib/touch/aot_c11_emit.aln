@@ -1,0 +1,562 @@
+;;; lib/touch/aot_c11_emit.aln -- Pure C11 AOT formatting, identifier
+;;; mangling, emitter state, string pool, and vtable/module wrapper
+;;; helpers shared by lib/touch/aot_c11.aln.
+;;;
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module touch.aot_c11_emit
+  (import touch.proto_ids :as p)
+  (import touch.fe :as fe)
+  (import result :as res)
+  (export EmitSt make-emitst emitst-sym-prefix emitst-fns emitst-stmts emitst-next-tmp
+         emitst-indent emitst-in-self-tail emitst-cur-fn-name emitst-str-pool emitst-str-count
+         LowRes LowOk LowErr d join cat-all cu32 cu64 ci64 byte-hex emit-byte-array-loop
+         emit-byte-array mangle-loop c-comment-loop c-comment-text param-cname
+         runtime-struct-tag schema-hash-c-literal byte-hex-raw str-pool-lookup intern-str
+         fresh-tmp indent-str emit-line indent+1 indent-1 with-self-tail emit-err-check
+         env-lookup fresh-cname emit-i64-get case-arms-have-self-tail?
+         match-arms-have-self-tail? progn-has-self-tail? expr-has-self-tail? init-env
+         fn-param-decls emit-const-str-decls pool-arena-bytes emit-vtable-wrappers emit-void-fns
+         emit-tail-sections any-fn-has-self-tail? emit-metering-helpers emit-forward-decls
+         c-ident-ok? c-ident-ok-loop)
+
+  (def d ((i i64)) -> str (str i))
+
+  ;; Join a list of strings with sep.
+  (def join ((xs (list str)) (sep str) (acc (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse acc)))
+      ((null (cdr xs)) (bytes-concat (reverse (cons (car xs) acc))))
+      (t (join (cdr xs) sep (cons sep (cons (car xs) acc))))))
+
+  ;; Concatenate a list of strings.
+  (def cat-all ((xs (list str))) -> str
+    (bytes-concat xs))
+
+  ;; Format a C uint32_t literal in decimal with U suffix.
+  (def cu32 ((i i64)) -> str (cat (d i) "U"))
+
+  ;; Format a C uint64_t literal with ULL suffix for byte_len of a potentially
+  ;; large payload (used for schema_hash and other fixed constants).
+  (def cu64 ((i i64)) -> str (cat (d i) "ULL"))
+
+  ;; Format a signed 64-bit C literal using INT64_C to avoid implementation-defined behavior.
+  (def ci64 ((i i64)) -> str
+    (cond
+      ((= i -9223372036854775808) "(-INT64_C(9223372036854775807) - 1)")
+      ((< i 0) (cat "-INT64_C(" (d (- 0 i)) ")"))
+      (t (cat "INT64_C(" (d i) ")"))))
+
+  ;; Format a single C byte literal 0x00..0xFF.
+  (def byte-hex ((b i64)) -> str
+    (let* ((lo (fxand b 15))
+           (hi (fxand (fxshr b 4) 15))
+           (hc (bytes-byte (if (< hi 10) (+ 48 hi) (+ 87 hi))))
+           (lc (bytes-byte (if (< lo 10) (+ 48 lo) (+ 87 lo)))))
+      (cat "0x" hc lc)))
+
+  ;; Emit a comma-joined C byte-array initializer with up to 16 bytes per line.
+  (def emit-byte-array-loop ((s str) (i i64) (n i64) (col i64) (acc (list str))) -> str
+    (if (>= i n)
+      (join (reverse acc) "" nil)
+      (let* ((b (byte s i))
+             (sep (cond ((= i 0) "    ")
+                        ((= col 0) ",\n    ")
+                        (t ", ")))
+             (hex (byte-hex b))
+             (col1 (+ col 1))
+             (col2 (if (>= col1 16) 0 col1)))
+        (emit-byte-array-loop s (+ i 1) n col2 (cons (cat sep hex) acc)))))
+
+  ;; Emit a C initializer body for a static const uint8_t array holding exact bytes of s.
+  (def emit-byte-array ((s str)) -> str
+    (let ((n (len s)))
+      (if (= n 0)
+        "    0"
+        (emit-byte-array-loop s 0 n 0 nil))))
+
+  ;; Mangle one Alien identifier byte into its injective C-identifier encoding:
+  ;;   [A-Za-z0-9]  -> byte passed through unchanged
+  ;;   '_' (0x5F)   -> "__"   (escape underscore so other escapes stay unambiguous)
+  ;;   '-' (0x2D)   -> "_d"   (short, injective, cannot alias any other escape)
+  ;;   anything else -> "_xHH_" (lowercase hex of the raw byte)
+  ;; Guarantees every distinct Alien identifier maps to a distinct C identifier;
+  ;; without this, `a-b` and `a_b` both collapsed to `v_a_b`, producing a
+  ;; duplicate-declaration C compile error (Opus M-2).
+  (def mangle-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (join (reverse acc) "" nil)
+      (let* ((b (byte s i))
+             (ch (cond
+                   ((or (and (>= b 97) (<= b 122))
+                        (and (>= b 65) (<= b 90))
+                        (and (>= b 48) (<= b 57)))
+                    (bytes-byte b))
+                   ((= b 95) "__")
+                   ((= b 45) "_d")
+                   (t (cat "_x" (byte-hex-raw b) "_")))))
+        (mangle-loop s (+ i 1) n (cons ch acc)))))
+
+  ;; Map name bytes [i, n) to C-comment-safe text: [A-Za-z0-9_-] pass through
+  ;; and every other byte becomes `_`, so no `*/`, `/*`, newline, backslash
+  ;; line splice, `??/` trigraph or preprocessor `#` can be smuggled out of a
+  ;; comment however the MIR was built (R15 C-1).
+  (def c-comment-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (join (reverse acc) "" nil)
+      (let* ((b (byte s i))
+             (ok (or (and (>= b 97) (<= b 122))
+                     (and (>= b 65) (<= b 90))
+                     (and (>= b 48) (<= b 57))
+                     (= b 95) (= b 45))))
+        (c-comment-loop s (+ i 1) n (cons (if ok (bytes-byte b) "_") acc)))))
+
+  ;; Sanitize an Alien name for interpolation inside a C `/* ... */` comment.
+  (def c-comment-text ((s str)) -> str
+    (c-comment-loop s 0 (len s) nil))
+
+  ;; Stable C identifier for a function parameter: `v_<mangled>_p<idx>`. Params
+  ;; are declared ONCE outside the for(;;) loop so self-tail-calls can rebind
+  ;; them in place; the `_p<idx>` suffix keeps the name constant across the
+  ;; entire function body while still avoiding collisions with the fresh
+  ;; `v_<mangled>_<seq>` identifiers that let*/match bindings allocate.
+  (def param-cname ((name str) (idx i64)) -> str
+    (cat "v_" (mangle-loop name 0 (len name) nil) "_p" (d idx)))
+
+  ;; Compute runtime struct type_tag = (type_id << 16) | ctor_id matching bc_emit.
+  (def runtime-struct-tag ((type-idx i64) (ctor-id i64)) -> i64
+    (let ((tid (if (or (= type-idx 32512) (= type-idx 32000))
+                 type-idx
+                 (+ type-idx 1))))
+      (+ (* tid 65536) ctor-id)))
+
+  ;; Encode the first 8 bytes of SHA-256 schema-hash as a C UINT64_C(0xXXX)
+  ;; hexadecimal literal, avoiding Alien fixnum overflow when the high bit of
+  ;; the hash is set (any u64 value > 2^60 does not fit as an fxshl'd fixnum).
+  (def schema-hash-c-literal ((bs str)) -> str
+    (cat "UINT64_C(0x"
+         (byte-hex-raw (byte bs 7))
+         (byte-hex-raw (byte bs 6))
+         (byte-hex-raw (byte bs 5))
+         (byte-hex-raw (byte bs 4))
+         (byte-hex-raw (byte bs 3))
+         (byte-hex-raw (byte bs 2))
+         (byte-hex-raw (byte bs 1))
+         (byte-hex-raw (byte bs 0))
+         ")"))
+
+  ;; Lowercase two-nibble hex string for byte b, without the 0x prefix.
+  (def byte-hex-raw ((b i64)) -> str
+    (let* ((lo (fxand b 15))
+           (hi (fxand (fxshr b 4) 15))
+           (hc (bytes-byte (if (< hi 10) (+ 48 hi) (+ 87 hi))))
+           (lc (bytes-byte (if (< lo 10) (+ 48 lo) (+ 87 lo)))))
+      (cat hc lc)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Emitter state carrying generated code lines and fresh-name counters
+  ;; ---------------------------------------------------------------------------
+
+  (struct EmitSt
+    (sym-prefix str)
+    (fns (list fe/MirFn))
+    (stmts (list str))
+    (next-tmp i64)
+    (indent i64)
+    (in-self-tail bool)
+    (cur-fn-name str)
+    (str-pool (list (pair str i64)))
+    (str-count i64))
+
+  ;; Look up string s in the module constant pool; return -1 if absent.
+  (def str-pool-lookup ((pool (list (pair str i64))) (s str)) -> i64
+    (cond
+      ((null pool) -1)
+      ((equal (car (car pool)) s) (cdr (car pool)))
+      (t (str-pool-lookup (cdr pool) s))))
+
+  ;; Intern string literal s in EmitSt's deduplicated module string pool.
+  (def intern-str ((st EmitSt) (s str)) -> (pair EmitSt i64)
+    (let ((hit (str-pool-lookup (emitst-str-pool st) s)))
+      (if (>= hit 0)
+        (cons st hit)
+        (let* ((idx (emitst-str-count st))
+               (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                                 (emitst-stmts st) (emitst-next-tmp st)
+                                 (emitst-indent st) (emitst-in-self-tail st)
+                                 (emitst-cur-fn-name st)
+                                 (cons (cons s idx) (emitst-str-pool st))
+                                 (+ idx 1))))
+          (cons st1 idx)))))
+
+  ;; Generate a fresh C identifier `tN` for a temporary.
+  (def fresh-tmp ((st EmitSt)) -> (pair EmitSt str)
+    (let* ((n (emitst-next-tmp st))
+           (nm (cat "__t" (d n)))
+           (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                             (emitst-stmts st) (+ n 1)
+                             (emitst-indent st) (emitst-in-self-tail st)
+                             (emitst-cur-fn-name st)
+                             (emitst-str-pool st) (emitst-str-count st))))
+      (cons st1 nm)))
+
+  ;; Indentation string for current depth.
+  (def indent-str ((n i64) (acc (list str))) -> str
+    (if (<= n 0)
+      (join (reverse acc) "" nil)
+      (indent-str (- n 1) (cons "    " acc))))
+
+  ;; Push one C statement line (already punctuated) onto the state in order.
+  (def emit-line ((st EmitSt) (line str)) -> EmitSt
+    (let ((prefix (indent-str (emitst-indent st) nil)))
+      (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                   (cons (cat prefix line) (emitst-stmts st))
+                   (emitst-next-tmp st)
+                   (emitst-indent st)
+                   (emitst-in-self-tail st)
+                   (emitst-cur-fn-name st)
+                   (emitst-str-pool st) (emitst-str-count st))))
+
+  ;; Increase indentation one level.
+  (def indent+1 ((st EmitSt)) -> EmitSt
+    (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                 (emitst-stmts st) (emitst-next-tmp st)
+                 (+ (emitst-indent st) 1)
+                 (emitst-in-self-tail st)
+                 (emitst-cur-fn-name st)
+                 (emitst-str-pool st) (emitst-str-count st)))
+
+  ;; Decrease indentation one level.
+  (def indent-1 ((st EmitSt)) -> EmitSt
+    (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                 (emitst-stmts st) (emitst-next-tmp st)
+                 (- (emitst-indent st) 1)
+                 (emitst-in-self-tail st)
+                 (emitst-cur-fn-name st)
+                 (emitst-str-pool st) (emitst-str-count st)))
+
+  ;; Set the in-self-tail flag for the current call context.
+  (def with-self-tail ((st EmitSt) (f bool)) -> EmitSt
+    (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                 (emitst-stmts st) (emitst-next-tmp st)
+                 (emitst-indent st) f
+                 (emitst-cur-fn-name st)
+                 (emitst-str-pool st) (emitst-str-count st)))
+
+  ;; Emit a check that propagates runtime helper errors and returns from the
+  ;; current C function. Every am_rt_* helper sets *err alongside ctx->trap on
+  ;; failure via rt_err(), and emit-fn retains a final ctx->trap guard at exit.
+  (def emit-err-check ((st EmitSt)) -> EmitSt
+    (emit-line st "if (err != 0) { am_aot_leave_fn(ctx); return err; }"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Inline per-expression lowering into a (st, c-expr-string) pair
+  ;; ---------------------------------------------------------------------------
+
+  (data LowRes
+    (LowOk (st EmitSt) (expr str))
+    (LowErr (code i64) (msg str)))
+
+  ;; Resolve the C variable name currently bound to an Alien identifier.
+  ;; env is an alist of (cons alien-name c-name) walked innermost first so let*,
+  ;; match-pattern and function-param bindings all shadow earlier bindings
+  ;; correctly. Returns (res/None) on unbound lookups so MEVar lowering can
+  ;; synthesize a verify-grade diagnostic (Opus M-3).
+  (def env-lookup ((env (list (pair str str))) (name str)) -> (res/Option str)
+    (cond
+      ((null env) (res/None))
+      ((equal (car (car env)) name) (res/Some (cdr (car env))))
+      (t (env-lookup (cdr env) name))))
+
+  ;; Allocate a fresh unique C identifier derived from `base` for a let*/match
+  ;; / struct-field pattern binding. Different textual occurrences of the SAME
+  ;; Alien name receive DISTINCT C names so shadowing and inner rebinding
+  ;; (e.g. `(let* ((x 1) (x 2)) (let* ((x (+ x 10)) (a-b x) (a_b 3)) ...))`)
+  ;; compile cleanly under `-std=c11 -Wall -Wextra -Werror -O2`. The returned
+  ;; (st1 . cname) bumps the EmitSt `next-tmp` counter, keeping every emitted
+  ;; name globally unique within the function body (Opus M-3).
+  (def fresh-cname ((st EmitSt) (base str)) -> (pair EmitSt str)
+    (let* ((n (emitst-next-tmp st))
+           (nm (cat "v_" base "_" (d n)))
+           (st1 (make-emitst (emitst-sym-prefix st) (emitst-fns st)
+                             (emitst-stmts st) (+ n 1)
+                             (emitst-indent st) (emitst-in-self-tail st)
+                             (emitst-cur-fn-name st)
+                             (emitst-str-pool st) (emitst-str-count st))))
+      (cons st1 nm)))
+
+  ;; Emit an `am_val_get_i64(val-expr, &tn-name)` extraction into a freshly
+  ;; declared `int64_t tn-name = 0`. On any non-fixnum input (raw arena heap
+  ;; pointer, pair, str, vec, struct, bool, nil) traps AM_ERR_INVALID and
+  ;; cleanly unwinds the current C function. Callers must use `tn-name` as an
+  ;; `int64_t`, never as an `AmVal`.
+  (def emit-i64-get ((val-expr str) (tn-name str) (st EmitSt)) -> EmitSt
+    (let* ((st1 (emit-line st (cat "int64_t " tn-name " = 0;")))
+           (st2 (emit-line st1 (cat "if (!am_val_get_i64(" val-expr ", &" tn-name
+                                    ")) { err = " (d (p/AM-ERR-INVALID))
+                                    "; am_ctx_fail(ctx, err); am_aot_leave_fn(ctx); return err; }"))))
+      st2))
+
+  ;; Two-phase integer operand: IntRaw holds a raw int64_t C expression
+  ;; already guaranteed to be in I_MOB (validated literal or unboxed int op);
+  ;; IntBoxed holds an evaluated AmVal C expression whose am_val_get_i64 check
+  ;; is deferred until all sibling operands have finished evaluating left to
+  ;; right, preserving exact VM == AOT trap ordering.
+
+  (def case-arms-have-self-tail? ((arms (list fe/MirCaseArm))) -> bool
+    (cond
+      ((null arms) nil)
+      ((expr-has-self-tail? (fe/mircasearm-body (car arms))) t)
+      (t (case-arms-have-self-tail? (cdr arms)))))
+
+  ;; True iff any match arm body contains a tail-position self-tail call.
+  (def match-arms-have-self-tail? ((arms (list fe/MirMatchArm))) -> bool
+    (cond
+      ((null arms) nil)
+      ((expr-has-self-tail? (fe/mirmatcharm-body (car arms))) t)
+      (t (match-arms-have-self-tail? (cdr arms)))))
+
+  ;; True iff the last expression in a progn contains a tail-position self-tail call.
+  (def progn-has-self-tail? ((es (list fe/MirExpr))) -> bool
+    (cond
+      ((null es) nil)
+      ((null (cdr es)) (expr-has-self-tail? (car es)))
+      (t (progn-has-self-tail? (cdr es)))))
+
+  ;; True iff e can emit a `continue;` via a tail-position self-tail MECall.
+  (def expr-has-self-tail? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MELet _ body) (expr-has-self-tail? body))
+      ((fe/MEIf _ te ee) (or (expr-has-self-tail? te) (expr-has-self-tail? ee)))
+      ((fe/MECase _ arms def-e) (or (case-arms-have-self-tail? arms) (expr-has-self-tail? def-e)))
+      ((fe/MEMatch _ arms) (match-arms-have-self-tail? arms))
+      ((fe/MEProgn es) (progn-has-self-tail? es))
+      ((fe/MECall _ _ _ _ is-self-tail) is-self-tail)
+      (_ nil)))
+
+  ;; Initialize the environment to (alien-name . c-name) pairs using the
+  ;; `param-cname` convention so self-tail rebinding and let*/match shadowing
+  ;; both resolve to the correct, stable C identifier.
+  (def init-env ((ps (list fe/MirParam)) (idx i64)
+                  (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ps)
+      (reverse acc)
+      (let* ((pname (fe/mirparam-name (car ps)))
+             (cn (param-cname pname idx)))
+        (init-env (cdr ps) (+ idx 1) (cons (cons pname cn) acc)))))
+
+  ;; Format the C parameter declaration list for a direct-call user function.
+  (def fn-param-decls ((env (list (pair str str))) (acc (list str))) -> str
+    (if (null env)
+      (join (reverse (cons "AmVal *out" acc)) ", " nil)
+      (fn-param-decls (cdr env) (cons (cat "AmVal " (cdr (car env))) acc))))
+
+  ;; Emit a single C static function definition from a MirFn, threading the
+  ;; module-wide interned string pool across functions.
+
+  (def emit-const-str-decls ((pool (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null pool)
+      (if (null acc) nil (append (reverse acc) (list "")))
+      (let* ((e (car pool))
+             (s (car e))
+             (idx (cdr e))
+             (n (len s))
+             (decl (cat "static const uint8_t __am_cstr_" (d idx) "["
+                        (if (= n 0) "1" (d n)) "] = {" (emit-byte-array s) " };")))
+        (emit-const-str-decls (cdr pool) (cons decl acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; VTable wrapper functions for fn_init/fn_update/fn_view/fn_render_row/fn_migrate
+  ;; ---------------------------------------------------------------------------
+
+  ;; Arena bytes am_rt_const_str interns pool into: am_arena_alloc_obj charges each literal an 8-byte header plus
+  ;; its 8-aligned payload, exactly as am_vm_load_slot allocates a VM string table of the same literals.
+  (def pool-arena-bytes ((pool (list (pair str i64))) (acc i64)) -> i64
+    (if (null pool) acc (pool-arena-bytes (cdr pool) (+ acc 8 (* 8 (/ (+ (len (car (car pool))) 7) 8))))))
+
+  ;; Emit the C wrapper calling a specific entry helper per AmAotVTable signature; fn_init first reserves the
+  ;; module's n-strs literals and their arena bytes, so registration rejects an over-budget pool like the VM loader.
+  (def emit-vtable-wrappers ((m fe/MirMod) (sym-prefix str) (n-strs i64) (arena-bytes i64)) -> (list str)
+    (let* ((e-init (fe/mirmod-entry-init m))
+           (e-upd (fe/mirmod-entry-update m))
+           (e-view (fe/mirmod-entry-view m))
+           (e-mig (fe/mirmod-entry-migrate m))
+           (e-rrow (fe/mirmod-entry-render-row m))
+           (has-mig (not (= e-mig 65535)))
+           (has-rrow (not (= e-rrow 65535))))
+      (append
+        (cons (cat "static int " sym-prefix "_init(AmExecCtx *ctx, AmVal *out_state) {")
+              (if (= n-strs 0)
+                nil
+                (list (cat "    { int __rc = am_rt_const_str_reserve(ctx, " (cu32 n-strs) ", " (cu64 arena-bytes)
+                           "); if (__rc != AM_OK) return __rc; }"))))
+        (list
+          (cat "    return " sym-prefix "_fn_" (d e-init) "(ctx, out_state);")
+          "}"
+          ""
+          (cat "static int " sym-prefix "_update(AmExecCtx *ctx, AmVal state, AmVal ev, AmVal *out_pair) {")
+          (cat "    return " sym-prefix "_fn_" (d e-upd) "(ctx, state, ev, out_pair);")
+          "}"
+          ""
+          (cat "static int " sym-prefix "_view(AmExecCtx *ctx, AmVal state, AmVal *out_vnode) {")
+          (cat "    return " sym-prefix "_fn_" (d e-view) "(ctx, state, out_vnode);")
+          "}"
+          "")
+        (if has-rrow
+          (list
+            (cat "static int " sym-prefix "_render_row(AmExecCtx *ctx, AmVal state, int64_t list_id, int64_t row_idx, AmVal *out_vnode) {")
+            (cat "    return " sym-prefix "_fn_" (d e-rrow)
+                 "(ctx, state, am_val_from_i59(list_id), am_val_from_i59(row_idx), out_vnode);")
+            "}"
+            "")
+          nil)
+        (if has-mig
+          (list
+            (cat "static int " sym-prefix "_migrate(AmExecCtx *ctx, AmVal old_amst, AmVal old_schema_hex, AmVal *out_state) {")
+            (cat "    return " sym-prefix "_fn_" (d e-mig) "(ctx, old_amst, old_schema_hex, out_state);")
+            "}"
+            "")
+          nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; VTable + schema descriptor emission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit `(void)<prefix>_fn_<idx>;` lines so dead user helper functions never
+  ;; trip `-Wunused-function -Werror` under portable ISO C11.
+  (def emit-void-fns ((fns (list fe/MirFn)) (sym-prefix str) (acc (list str))) -> (list str)
+    (if (null fns)
+      (reverse acc)
+      (emit-void-fns (cdr fns) sym-prefix
+                     (cons (cat "    (void)" sym-prefix "_fn_" (d (fe/mirfn-fn-idx (car fns))) ";")
+                           acc))))
+
+  ;; Emit the static const schema descriptor and matching AmAotVTable.
+  (def emit-tail-sections ((m fe/MirMod) (sym-prefix str)) -> (list str)
+    (let* ((desc (fe/mirmod-schema-desc m))
+           (desc-len (len desc))
+           (cap-mask (fe/mirmod-cap-mask m))
+           (schema-hash-c (schema-hash-c-literal (fe/mirmod-schema-hash-bytes m)))
+           (has-mig (not (= (fe/mirmod-entry-migrate m) 65535)))
+           (has-rrow (not (= (fe/mirmod-entry-render-row m) 65535)))
+           (desc-arr (cat "static const uint8_t " sym-prefix "_schema_desc["
+                          (if (= desc-len 0) "1" (d desc-len)) "] = {"
+                          (emit-byte-array desc) "};"))
+           (void-fns (emit-void-fns (fe/mirmod-fns m) sym-prefix nil))
+           (vtable-lines
+             (append
+               (list
+                 (cat "static const AmAotVTable " sym-prefix "_vtable_s = {")
+                 "    .abi_version = 1U,"
+                 (cat "    .cap_mask = " (cu32 cap-mask) ",")
+                 (cat "    .schema_hash = " schema-hash-c ",")
+                 (cat "    .schema_desc = " sym-prefix "_schema_desc,")
+                 (cat "    .schema_desc_len = " (cu32 desc-len) ",")
+                 "    ._pad = 0U,"
+                 (cat "    .fn_init = " sym-prefix "_init,")
+                 (cat "    .fn_update = " sym-prefix "_update,")
+                 (cat "    .fn_view = " sym-prefix "_view,")
+                 (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
+                 (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
+                 "};"
+                 ""
+                 (cat "const AmAotVTable " sym-prefix "_vtable = {")
+                 "    .abi_version = 1U,"
+                 (cat "    .cap_mask = " (cu32 cap-mask) ",")
+                 (cat "    .schema_hash = " schema-hash-c ",")
+                 (cat "    .schema_desc = " sym-prefix "_schema_desc,")
+                 (cat "    .schema_desc_len = " (cu32 desc-len) ",")
+                 "    ._pad = 0U,"
+                 (cat "    .fn_init = " sym-prefix "_init,")
+                 (cat "    .fn_update = " sym-prefix "_update,")
+                 (cat "    .fn_view = " sym-prefix "_view,")
+                 (cat "    .fn_render_row = " (if has-rrow (cat sym-prefix "_render_row") "NULL") ",")
+                 (cat "    .fn_migrate = " (if has-mig (cat sym-prefix "_migrate") "NULL") "")
+                 "};"
+                 ""
+                 (cat "const AmAotVTable *" sym-prefix "_get_vtable(void) {")
+                 (cat "    (void)" sym-prefix "_vtable_s;"))
+               (append void-fns
+                 (list
+                   (cat "    return &" sym-prefix "_vtable;")
+                   "}"
+                   "")))))
+      (append (list desc-arr "") vtable-lines)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Top-level entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff any function in fns contains a tail-position self-tail call.
+  (def any-fn-has-self-tail? ((fns (list fe/MirFn))) -> bool
+    (cond
+      ((null fns) nil)
+      ((expr-has-self-tail? (fe/mirfn-body (car fns))) t)
+      (t (any-fn-has-self-tail? (cdr fns)))))
+
+  ;; Emit inlined fuel/depth metering helpers matching am_rt_enter_fn /
+  ;; am_rt_leave_fn / am_rt_charge_fuel, omitting unused helpers so
+  ;; `-Wall -Wextra -Werror` never triggers `-Wunused-function` in .c files.
+  (def emit-metering-helpers ((fns (list fe/MirFn))) -> (list str)
+    (if (null fns)
+      nil
+      (append
+        (list
+          "/* Inlined fuel/depth metering helpers matching am_rt_enter_fn / leave_fn / charge_fuel. */"
+          "static inline int am_aot_enter_fn(AmExecCtx *ctx) {"
+          "    if (--ctx->fuel <= 0) { ctx->fuel = 0; return am_ctx_fail(ctx, AM_ERR_FUEL); }"
+          "    if (++ctx->depth > AM_MAX_CALL_DEPTH) { ctx->depth -= 1U; return am_ctx_fail(ctx, AM_ERR_STACK); }"
+          "    return AM_OK;"
+          "}"
+          "static inline void am_aot_leave_fn(AmExecCtx *ctx) {"
+          "    if (ctx->depth > 0U) ctx->depth -= 1U;"
+          "}")
+        (if (any-fn-has-self-tail? fns)
+          (list
+            "static inline int am_aot_charge_fuel(AmExecCtx *ctx, int64_t units) {"
+            "    if (ctx->fuel <= units) { ctx->fuel = 0; return am_ctx_fail(ctx, AM_ERR_FUEL); }"
+            "    ctx->fuel -= units;"
+            "    return AM_OK;"
+            "}"
+            "")
+          (list "")))))
+
+  ;; Emit a freestanding C11 translation unit for the given MirMod + sym-prefix.
+
+  (def emit-forward-decls ((fns (list fe/MirFn)) (sym-prefix str)
+                            (acc (list str))) -> (list str)
+    (if (null fns)
+      (reverse acc)
+      (let* ((f (car fns))
+             (nm (cat sym-prefix "_fn_" (d (fe/mirfn-fn-idx f))))
+             (env (init-env (fe/mirfn-params f) 0 nil))
+             (pdecl (fn-param-decls env (list "AmExecCtx *ctx")))
+             (line (cat "static int " nm "(" pdecl ");")))
+        (emit-forward-decls (cdr fns) sym-prefix (cons line acc)))))
+
+  ;; True iff s is a valid C identifier (letters, digits, underscore; no leading digit).
+  (def c-ident-ok? ((s str)) -> bool
+    (let ((n (len s)))
+      (if (= n 0)
+        nil
+        (let ((b0 (byte s 0)))
+          (if (not (or (and (>= b0 97) (<= b0 122))
+                       (and (>= b0 65) (<= b0 90))
+                       (= b0 95)))
+            nil
+            (c-ident-ok-loop s 1 n))))))
+
+  ;; True iff bytes [i, n) of s are all C identifier continuation characters.
+  (def c-ident-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (>= b 97) (<= b 122))
+                (and (>= b 65) (<= b 90))
+                (and (>= b 48) (<= b 57))
+                (= b 95))
+          (c-ident-ok-loop s (+ i 1) n)
+          nil))))
+
+  ;; Compile Touch Pure Profile source through fe.aln then emit C11.
+)

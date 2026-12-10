@@ -1,0 +1,82 @@
+#!/usr/bin/env alien-run
+(import sh :as sh)
+
+;; Explicit source list avoids linking any incidental files added under core/.
+(def- core-srcs () -> (list str)
+  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+
+;; Echo each stage's diagnostic; carry the first failure back to the caller.
+(def- run ((argv (list str))) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (out (at r 1))
+         (err (at r 2)))
+    (if (> (len out) 0) (print out) nil)
+    (if (> (len err) 0) (print-err err) nil)
+    (at r 0)))
+
+;; Build a native Alien fixture under its tested capability mask.
+(def- alien-build ((source str) (caps str) (bin str)) -> (list str)
+  (list "./build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps "--file" source "--bin" bin))
+
+;; Compile a harness and the freestanding core for the local Linux host.
+(def- c-build ((cc str) (source str) (bin str)) -> (list str)
+  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
+                source "-pthread" "-o" bin)
+          (core-srcs)))
+
+;; Capture the replay output in binary-safe form without dumping its full byte stream.
+(def- replay ((bin str) (input str) (output str)) -> i64 (!exec !io !fs)
+  (let ((r (sh/exec-cmd (list bin input) "")))
+    (if (= (at r 0) 0)
+      (progn (write-file output (at r 1)) 0)
+      (progn (print-err (at r 2)) (at r 0)))))
+
+;; Run each ordered stage only after its prerequisites have succeeded.
+(def- run-stages ((stages (list (list str)))) -> i64 (!io !exec)
+  (if (null stages) 0
+    (let ((rc (run (car stages))))
+      (if (= rc 0) (run-stages (cdr stages)) rc))))
+
+;; Exercise the freestanding C11 core, checked compiler and byte-exact parity.
+(def- smoke ((cc str) (dir str)) -> i64 (!io !exec !fs)
+  (let* ((wave1a (cat dir "/wave1a"))
+         (wave1b (cat dir "/wave1b"))
+         (diff-c (cat dir "/diff-c"))
+         (diff-alien (cat dir "/diff-alien"))
+         (corpus (cat dir "/corpus"))
+         (ali (cat dir "/alien.txt"))
+         (counter (cat dir "/counter.ambc"))
+         (test-count (cat dir "/counter-smoke"))
+         (emit (cat dir "/emit-bytecode"))
+         (rc (run-stages
+               (list (alien-build "tests/touch/test_wave1a_alien.aln" "io" wave1a)
+                     (list wave1a "--call" "main")
+                     (c-build cc "tests/touch/test_wave1b_core.c" wave1b)
+                     (list wave1b)
+                     (alien-build "examples/touch/emit_bytecode.aln" "io,fs" emit)
+                     (list emit "examples/touch/counter.aln" counter)
+                     (c-build cc "tests/touch/test_counter_smoke.c" test-count)
+                     (list test-count counter)
+                     (c-build cc "tests/touch/test_phase1_diff_fuzz_c.c" diff-c)
+                     (alien-build "tests/touch/test_phase1_diff_fuzz.aln" "io,fs-ro" diff-alien)
+                     (list diff-c "generate" corpus)))))
+    (if (not (= rc 0)) rc
+      (let ((rr (replay diff-alien corpus ali)))
+        (if (not (= rr 0)) rr
+          ;; Success/failure summary is emitted on stderr, frame records on stdout.
+          (let ((compare (sh/exec-cmd (list diff-c "compare" corpus ali) "")))
+            (print (at compare 2))
+            (at compare 0)))))))
+
+;; Require an explicit caller-owned scratch directory; never pollute the source tree.
+(def xa-cli-main () -> i64 (!exec !io !fs)
+  (let ((args (cdr (sys-argv)))
+        (cc (sh/sys-which "cc")))
+    (cond
+      ((not (= (len args) 1)) (progn (print-err "usage: run_touch_smoke.aln SCRATCH_DIR (from repository root)") 2))
+      ((not (sh/dir-p (car args))) (progn (print-err "scratch directory does not exist") 2))
+      ((not (sh/exec-p "./build/alien")) (progn (print "[SKIP] mobile smoke: build/alien not found") 77))
+      ((null cc) (progn (print "[SKIP] mobile smoke: cc not found") 77))
+      (t (smoke cc (car args))))))

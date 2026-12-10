@@ -1,0 +1,214 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-14 regression:
+;; - W14A: inline constant-length (0..64B) ffi-memcpy / ffi-copy-at via l.memcpy, 33..64B vector rt_ffi_memcpy_raw,
+;;   and frameless fast-path ffi-write-bytes (str & u8-vec, OOB/null/type traps).
+;; - W14B: zero-division SWAR8 ffi-write-i64-dec (full signed 64-bit INT64_MIN..INT64_MAX, atomic -1 on buffer full,
+;;   BigInt/overflow/null/OOB traps) and SWAR8 strbuf-push-i64! (FBIP & shared paths).
+;; - W14C: 0-trip-safe pure-prefix counted-loop sandbox peeling & inline ffi-copy-at Tier-1 sandbox parity.
+
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (doff 65536)
+         (pad (- 0 (- doff (len tbytes))))
+         (dva (+ jitvbase doff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ doff (len dbytes)) doff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (doff 65536)
+         (pad (- 0 (- doff (len tbytes))))
+         (dva (+ jitvbase doff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ doff (len dbytes)) doff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((hit (assoc (car forms) symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " (car forms))))
+      ((not (null (assoc "__xa_arch_a64" symalist))) (mk-a64-tramp-pkg (cdr hit) (cadr forms) jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) (cadr forms) jitvbase)))))
+
+(def- sb-class (r)
+  (cond
+    ((eq (at r 0) (quote ok)) (list (quote ok) (at r 1)))
+    ((equal (at r 1) "Capability violation") (quote violation))
+    (t (at r 1))))
+
+(def- fill-pat ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (let ((_ (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 11) 255))))
+      (fill-pat p (fx+ i 1) n))))
+
+(def- check-span ((dst i64) (src i64) (n i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 dst 0) 170)
+       (fx= (ffi-read-u8 dst (fx+ n 1)) 85)
+       (or (fx= n 0) (ffi-memeq dst 1 src 0 n))))
+
+(def- test-const-copies ((dst i64) (src i64)) -> bool !ffi
+  (let* ((_z (ffi-memset dst 170 96))
+         (_a0 (ffi-write-u8 dst 1 85)) (r0 (ffi-copy-at dst 1 src 0 0)) (ok0 (and (fx= r0 0) (check-span dst src 0)))
+         (_a1 (ffi-write-u8 dst 2 85)) (r1 (ffi-copy-at dst 1 src 0 1)) (ok1 (and (fx= r1 1) (check-span dst src 1)))
+         (_a2 (ffi-write-u8 dst 4 85)) (r2 (ffi-copy-at dst 1 src 0 3)) (ok2 (and (fx= r2 3) (check-span dst src 3)))
+         (_a3 (ffi-write-u8 dst 8 85)) (r3 (ffi-copy-at dst 1 src 0 7)) (ok3 (and (fx= r3 7) (check-span dst src 7)))
+         (_a4 (ffi-write-u8 dst 17 85)) (r4 (ffi-copy-at dst 1 src 0 16)) (ok4 (and (fx= r4 16) (check-span dst src 16)))
+         (_a5 (ffi-write-u8 dst 34 85)) (r5 (ffi-memcpy (ffi-ptr-add dst 1) src 33)) (ok5 (and (fx= r5 33) (check-span dst src 33)))
+         (_a6 (ffi-write-u8 dst 65 85)) (r6 (ffi-memcpy (ffi-ptr-add dst 1) src 64)) (ok6 (and (fx= r6 64) (check-span dst src 64)))
+         ;; negative offset in inline constant ffi-copy-at
+         (d2 (ffi-ptr-add dst 16))
+         (_a7 (ffi-write-u8 dst 17 85)) (r7 (ffi-copy-at d2 -15 src 0 16)) (ok7 (and (fx= r7 16) (check-span dst src 16))))
+    (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 ok7)))
+
+(def- test-dyn-copies ((dst i64) (src i64) (n i64)) -> bool !ffi
+  (if (fx> n 80)
+    t
+    (let* ((_m (ffi-memset dst 170 96))
+           (_c (ffi-write-u8 dst (fx+ n 1) 85))
+           (rc (ffi-copy-at dst 1 src 0 n))
+           (ok1 (and (fx= rc n) (check-span dst src n)))
+           (_m2 (ffi-memset dst 170 96))
+           (_c2 (ffi-write-u8 dst (fx+ n 1) 85))
+           (rm (ffi-memcpy (ffi-ptr-add dst 1) src n))
+           (ok2 (and (fx= rm n) (check-span dst src n))))
+      (if (and ok1 ok2) (test-dyn-copies dst src (fx+ n 1)) nil))))
+
+(def- test-write-bytes ((dst i64)) -> bool (!ffi !try !dyn)
+  (let* ((s0 "") (s1 "x") (s6 "{\"id\":") (s17 "0123456789abcdef!") (s40 "0123456789012345678901234567890123456789")
+         (u0 (u8-vec-make 0 0)) (u5 (u8-vec-from-list (list 65 66 67 68 69)))
+         (r0 (ffi-write-bytes dst 0 s0))
+         (r1 (ffi-write-bytes dst 1 s1)) (ok1 (and (fx= r1 1) (equal (ffi-read-str dst 1) s1)))
+         (r6 (ffi-write-bytes dst 6 s6)) (ok6 (and (fx= r6 6) (equal (ffi-read-str dst 6) s6)))
+         (r17 (ffi-write-bytes dst 17 s17)) (ok17 (and (fx= r17 17) (equal (ffi-read-str dst 17) s17)))
+         (r40 (ffi-write-bytes dst 64 s40)) (ok40 (and (fx= r40 40) (equal (ffi-read-str dst 40) s40)))
+         (ru0 (ffi-write-bytes dst 0 u0))
+         (ru5 (ffi-write-bytes dst 5 u5)) (oku5 (and (fx= ru5 5) (equal (ffi-read-str dst 5) "ABCDE")))
+         (tr-oob (eq (at (xa-try (lambda () (ffi-write-bytes dst 5 s6))) 0) (quote err)))
+         (tr-neg (eq (at (xa-try (lambda () (ffi-write-bytes dst -1 s0))) 0) (quote err)))
+         (tr-nul (eq (at (xa-try (lambda () (ffi-write-bytes 0 8 s1))) 0) (quote err)))
+         (tr-typ (eq (at (xa-try (lambda () (ffi-write-bytes dst 8 123))) 0) (quote err))))
+    (and (fx= r0 0) ok1 ok6 ok17 ok40 (fx= ru0 0) oku5 tr-oob tr-neg tr-nul tr-typ)))
+
+(def- check-dec-one ((out i64) (v any) (expect str)) -> bool !ffi
+  (let* ((el (len expect))
+         (_m (ffi-memset out 170 32))
+         (r-exact (ffi-write-i64-dec out 1 (fx+ 1 el) v))
+         (ok-exact (and (fx= r-exact (fx+ 1 el))
+                        (fx= (ffi-read-u8 out 0) 170)
+                        (fx= (ffi-read-u8 out (fx+ 1 el)) 170)
+                        (equal (ffi-read-str (ffi-ptr-add out 1) el) expect)))
+         (_m2 (ffi-memset out 170 32))
+         (r-short (ffi-write-i64-dec out 1 el v))
+         (ok-short (and (fx= r-short -1) (fx= (ffi-read-u8 out 1) 170))))
+    (and ok-exact ok-short)))
+
+(def- test-dec-cases ((out i64)) -> bool (!ffi !try !dyn)
+  (let* ((i64-max 9223372036854775807)
+         (i64-min (- 0 9223372036854775808))
+         (ok1 (and (check-dec-one out 0 "0") (check-dec-one out 1 "1") (check-dec-one out -1 "-1")
+                   (check-dec-one out 9 "9") (check-dec-one out 10 "10") (check-dec-one out -10 "-10")
+                   (check-dec-one out 99 "99") (check-dec-one out 100 "100") (check-dec-one out 999 "999")
+                   (check-dec-one out 1000 "1000") (check-dec-one out -9999 "-9999")
+                   (check-dec-one out 12345 "12345") (check-dec-one out -999999 "-999999")
+                   (check-dec-one out 9999999 "9999999") (check-dec-one out 99999999 "99999999")
+                   (check-dec-one out -99999999 "-99999999")))
+         (ok2 (and (check-dec-one out 100000000 "100000000")
+                   (check-dec-one out -100000000 "-100000000")
+                   (check-dec-one out 1234567890123456 "1234567890123456")
+                   (check-dec-one out 9999999999999999 "9999999999999999")
+                   (check-dec-one out -9999999999999999 "-9999999999999999")
+                   (check-dec-one out 10000000000000000 "10000000000000000")
+                   (check-dec-one out -10000000000000000 "-10000000000000000")
+                   (check-dec-one out i64-max "9223372036854775807")
+                   (check-dec-one out i64-min "-9223372036854775808")))
+         (tr-ovf1 (eq (at (xa-try (lambda () (ffi-write-i64-dec out 0 32 (+ i64-max 1)))) 0) (quote err)))
+         (tr-ovf2 (eq (at (xa-try (lambda () (ffi-write-i64-dec out 0 32 (- i64-min 1)))) 0) (quote err)))
+         (tr-nul (eq (at (xa-try (lambda () (ffi-write-i64-dec 0 0 32 42))) 0) (quote err)))
+         (tr-oob (eq (at (xa-try (lambda () (ffi-write-i64-dec out 5 4 42))) 0) (quote err))))
+    (and ok1 ok2 tr-ovf1 tr-ovf2 tr-nul tr-oob)))
+
+(def- test-strbuf-i64 () -> bool
+  (let* ((i64-max 9223372036854775807)
+         (i64-min (- 0 9223372036854775808))
+         (sb0 (strbuf-new 8))
+         (sb1 (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte!
+                (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte!
+                  (strbuf-push-i64! sb0 0) 44) -99999999) 44) 100000000) 44) i64-max) 44) i64-min))
+         (s-fbip (strbuf-to-str sb1))
+         ;; shared non-unique strbuf path
+         (sh0 (strbuf-new 4))
+         (sh1 (strbuf-push-i64! sh0 -123456789012345))
+         (sh2 (strbuf-push-i64! sh0 42)))
+    (and (equal s-fbip "0,-99999999,100000000,9223372036854775807,-9223372036854775808")
+         (equal (strbuf-to-str sh1) "-123456789012345")
+         (equal (strbuf-to-str sh2) "42"))))
+
+(def- byte-sum-loop ((buf i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (byte-sum-loop buf (fx+ i 1) n (fx+ acc (ffi-read-u8 buf i)))))
+
+(def- byte-sum ((buf i64) (n i64)) -> i64 !ffi
+  (byte-sum-loop buf 0 n 0))
+
+(def- copy16-loop ((dst i64) (src i64) (i i64) (n i64) (off i64)) -> i64 !ffi
+  (if (fx>= i n)
+    off
+    (let ((_ (ffi-copy-at dst off src off 16)))
+      (copy16-loop dst src (fx+ i 1) n (fx+ off 16)))))
+
+(def- copy16-n ((dst i64) (src i64) (n i64)) -> i64 !ffi
+  (copy16-loop dst src 0 n 0))
+
+(def- dec-sb-call ((out i64)) -> i64 !ffi
+  (ffi-write-i64-dec out 0 32 12345))
+
+(def main () (!io !jit !ffi !dyn !try)
+  (let* ((src (ffi-alloc-buf 256))
+         (dst (ffi-alloc-buf 256))
+         (out (ffi-alloc-buf 256))
+         (_p (fill-pat src 0 128))
+         (ok-const (test-const-copies dst src))
+         (ok-dyn (test-dyn-copies dst src 0))
+         (ok-wb (test-write-bytes dst))
+         (ok-dec (test-dec-cases out))
+         (ok-sb (test-strbuf-i64))
+         (bs0 (byte-sum src 0))
+         (bs5 (byte-sum src 5))
+         (sb-bs0 (sb-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list byte-sum (list src 0)) "none" 1048576 100000)))
+         (sb-bs1 (sb-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list byte-sum (list src 1)) "none" 1048576 100000)))
+         (sb-c0 (sb-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list copy16-n (list dst src 0)) "none" 1048576 100000)))
+         (sb-c1 (sb-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list copy16-n (list dst src 1)) "none" 1048576 100000)))
+         (sb-dec (sb-class (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list dec-sb-call (list out)) "none" 1048576 100000)))
+         (_f1 (ffi-free-buf src 256))
+         (_f2 (ffi-free-buf dst 256))
+         (_f3 (ffi-free-buf out 256)))
+    (list ok-const ok-dyn ok-wb ok-dec ok-sb bs0 bs5 sb-bs0 sb-bs1 sb-c0 sb-c1 sb-dec)))

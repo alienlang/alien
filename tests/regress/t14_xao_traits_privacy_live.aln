@@ -1,0 +1,63 @@
+;; regress: modes=o1,noa64
+;; Wave-T14 live: module privacy survives cross-unit template publication. A caller unit pulls `t14lib`'s
+;; `__xa_tgen_meta` records (so its compile sees the private templates and the private linked function
+;; `t14lib/count-up` its instances call), yet its own code may not name a private template or a private linked
+;; function, may not redefine a name an imported template calls (which would capture every instance), and a unit
+;; may not define a symbol a sibling module already defines (the linker used to let the later unit win silently).
+
+;; The library unit: module `t14lib` with a trait, an impl, private templates and private linked helpers.
+(def- t14-lib () -> str
+  (string-join
+    (list "(module t14lib (export Ord cmp sort-ord show-max describe)"
+      "  (trait (Ord a) (cmp ((x a) (y a)) -> i64))"
+      "  (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))"
+      "  (def- (count-up a) ((xs (list a)) (n i64)) -> i64 (if (null xs) n (count-up (cdr xs) (+ n 1))))"
+      "  (def- (insert-ord (a Ord)) ((x a) (ys (list a))) -> (list a)"
+      "    (cond ((null ys) (list x)) ((<= (cmp x (car ys)) 0) (cons x ys)) (t (cons (car ys) (insert-ord x (cdr ys))))))"
+      "  (def- (sort-loop (a Ord)) ((xs (list a)) (acc (list a))) -> (list a)"
+      "    (if (null xs) acc (sort-loop (cdr xs) (insert-ord (car xs) acc))))"
+      "  (def- (say a) ((x a)) -> a !io (progn (if nil (print x) nil) x))"
+      "  (def (show-max (a Ord)) ((x a) (y a)) -> a !io (say (if (>= (cmp x y) 0) x y)))"
+      "  (def describe ((n i64)) -> str (cat \"n=\" (str n)))"
+      "  (def (sort-ord (a Ord)) ((xs (list a))) -> (list a) (if (< (count-up xs 0) 2) xs (sort-loop xs nil))))"
+      "")
+    "\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- t14-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t14-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Builds the library unit plus one caller unit `src` through a fresh XAO cache under `dir` and runs `main`,
+;; returning stdout + stderr.
+(def- t14-run ((dir str) (tag str) (src str)) -> str (!io !fs !exec)
+  (let* ((sub (cat dir (cat "/" tag)))
+         (_md (t14-mkpriv sub))
+         (_w1 (write-file (cat sub "/lib.aln") (t14-lib)))
+         (_w2 (write-file (cat sub "/use.aln") src))
+         (man (cat sub "/m.txt"))
+         (_wm (write-file man (cat sub (cat "/lib.aln\n" (cat sub "/use.aln\n")))))
+         (cache (cat sub "/cache"))
+         (_mc (t14-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; Runs every case and reports one verdict per guard.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t14_priv_" (str (sys-time-ns))))
+         (_md (t14-mkpriv dir))
+         (o1 (t14-run dir "tmpl" "(def main () (t14lib/insert-ord 1 (t14lib/sort-ord (list 2))))\n"))
+         (o2 (t14-run dir "link" "(def main () (+ (t14lib/count-up (list 1) 0) (len (t14lib/sort-ord (list 2 1)))))\n"))
+         (o3 (t14-run dir "capt" "(defun t14lib/count-up (xs n) 99)\n(def main () (t14lib/sort-ord (list 2 1)))\n"))
+         (o4 (t14-run dir "forge" "(def t14lib/describe ((n i64)) -> str \"forged\")\n(def main () (t14lib/describe 1))\n"))
+         (o5 (t14-run dir "ok" "(import t14lib :as a)\n(def main () (list (a/sort-ord (list 2 1)) (quote t14lib/count-up)))\n"))
+         (res (list (t14-has o1 "t14lib/insert-ord is private to the separately compiled unit")
+                    (t14-has o2 "t14lib/count-up is private to the separately compiled unit")
+                    (t14-has o3 "which a constrained generic of a separately compiled unit calls")
+                    (t14-has o4 "is defined by both units")
+                    (t14-has o5 "((1 2) t14lib/count-up)")))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))

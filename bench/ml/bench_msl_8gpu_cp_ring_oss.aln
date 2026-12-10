@@ -1,0 +1,278 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_msl_8gpu_cp_ring_oss.aln -- 8x A100-40GB Long-Context CP Ring Benchmark
+;;;
+;;; Full-node 8-GPU Zig-Zag Ring FlashAttention-2 & Context-Parallel (CP=8, CP=4 x DP=2)
+;;; Llama-1B-class (L=16, D=2048, H=16, Hkv=8, FFN=5632, V=32000) training benchmark
+;;; spanning 16K, 32K, 64K, and 128K context on 8x NVIDIA A100-40GB GPUs.
+;;;
+;;; Cells: cp8_s16k, cp8_s32k, cp8_s64k, cp8_s128k, cp4_dp2_s32k
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.cp_train_8gpu :as cp)
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((ctx str) (r (pair sym any))) -> any !io
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Reads --flag value from argv list.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Parses decimal i64 with fallback default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> f64 !io
+  (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+;; Formats f64 to 4 decimal places.
+(def- f4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000)) (fr (fxmod sc 10000))
+         (fs (cond ((fx< fr 10) (cat "000" (str fr)))
+                   ((fx< fr 100) (cat "00" (str fr)))
+                   ((fx< fr 1000) (cat "0" (str fr)))
+                   (t (str fr)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Sorts 3 f64 values and returns median.
+(def- median3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Formats integer NCCL version code (e.g. 23207 -> "2.32.7") or "unknown".
+(def- fmt-nccl-ver ((v i64)) -> str
+  (if (fx<= v 0) "unknown"
+    (cat (str (fx/ v 10000)) "." (str (fx/ (fxmod v 10000) 100)) "." (str (fxmod v 100)))))
+
+;; Extracts nccl_version=<int> token from DIST_PG_INFO payload.
+(def- find-nccl-ver ((toks (list str))) -> str
+  (cond ((null toks) "unknown")
+        ((s/starts-with (car toks) "nccl_version=")
+         (fmt-nccl-ver (parse-i64 (sub (car toks) 13 (len (car toks))) 0)))
+        (t (find-nccl-ver (cdr toks)))))
+
+;; Queries Alien runtime's actual ncclGetVersion via DIST_PG_INFO on pg 0.
+(def- detect-nccl-ver! ((sess rt/RtSession)) -> str (!io !net !try)
+  (let* ((r (rt/rt-rpc sess "DIST_PG_INFO 0"))
+         (toks (if (eq (car r) 'ok) (s/split-ws (str (cdr r))) nil)))
+    (find-nccl-ver toks)))
+
+;; Returns active_handles count from the daemon.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1))
+
+;; Llama-1B-class 16-layer long-context model (V=32000, D=2048, L=16, H=16, Hkv=8, FFN=5632).
+(def- bench-model () -> pt/PtModel
+  (pt/make-ptmodel 'llama 32000 2048 16 16 8 5632 131072 500000.0 0.00001))
+
+;; Builds PtOpts matching PyTorch 2.8 baseline identically.
+(def- bench-opts ((b-global i64) (seq i64)) -> pt/PtOpts
+  (pt/make-ptopts 'single t b-global seq 1 1 t t t t nil
+                  0.0002 0.9 0.95 0.00000001 0.1 1.0 4242))
+
+;; Returns list of cell specs: (key cp dp b-global seq port-off).
+(def- cell-specs () -> (list (list any))
+  (list (list "cp8_s16k" 8 1 1 16384 10)
+        (list "cp8_s32k" 8 1 1 32768 20)
+        (list "cp8_s64k" 8 1 1 65536 30)
+        (list "cp8_s128k" 8 1 1 131072 40)
+        (list "cp4_dp2_s32k" 4 2 2 32768 50)))
+
+;; Finds one cell spec by key, or raises if unknown.
+(def- find-cell ((key str) (xs (list (list any)))) -> (list any)
+  (cond ((null xs) (error (cat "unknown cell: " key)))
+        ((equal (nth 0 (car xs)) key) (car xs))
+        (t (find-cell key (cdr xs)))))
+
+;; Runs n training steps advancing batch index from base-step.
+(def- run-n-steps! ((e cp/CpEngine) (base-step i64) (rem i64)) -> any (!io !fs !net !try)
+  (if (fx<= rem 0)
+    (must "sync steps" (rt/rt-sync (cp/cpengine-sess e)))
+    (progn
+      (cp/cp-set-batch! e base-step)
+      (cp/cp-step! e)
+      (run-n-steps! e (fx+ base-step 1) (fx- rem 1)))))
+
+;; Runs 3 measured trials of steps-per-trial steps each, returning list of 3 ms/step.
+(def- measure-trials! ((e cp/CpEngine) (step0 i64) (steps-per i64) (rem i64) (acc (list f64)))
+  -> (list f64) (!io !fs !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let* ((_s0 (must "pre-sync" (rt/rt-sync (cp/cpengine-sess e))))
+           (t0 (now-ms))
+           (_r (run-n-steps! e step0 steps-per))
+           (ms-per (f64/ (f64- (now-ms) t0) (f64 steps-per))))
+      (measure-trials! e (fx+ step0 steps-per) steps-per (fx- rem 1) (cons ms-per acc)))))
+
+;; Executes one benchmark cell on one rank and writes rank result line to disk.
+(def- run-worker-cell! ((sess rt/RtSession) (dir str) (rank i64) (world i64) (port i64)
+                        (spec (list any)) (warmup i64) (steps-per i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((key (nth 0 spec)) (cp-d (nth 1 spec)) (dp-d (nth 2 spec))
+         (b-glob (nth 3 spec)) (seq (nth 4 spec)) (poff (nth 5 spec))
+         (t-cold0 (now-ms))
+         (mesh (cp/cp-init-mesh! sess rank world cp-d 1 dp-d (fx+ port poff) (cat "msl4_" key)))
+         (nccl-ver (detect-nccl-ver! sess))
+         (md (bench-model))
+         (opts (bench-opts b-glob seq))
+         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+         (eng (cp/cp-engine-new! sess mesh md opts))
+         (_w (run-n-steps! eng 0 warmup))
+         (cold-s (f64/ (f64- (now-ms) t-cold0) 1000.0))
+         (loss0 (cp/cp-read-loss! eng))
+         (reps (measure-trials! eng warmup steps-per 3 nil))
+         (loss1 (cp/cp-read-loss! eng))
+         (gnorm (cp/cp-grad-norm! eng))
+         (pk (cp/cp-peak-bytes eng))
+         (pk-gib (f64/ (f64 (cdr pk)) 1073741824.0)))
+    (if (not (and (num/f64-finite-p loss0) (num/f64-finite-p loss1) (num/f64-finite-p gnorm)))
+      (error (cat "Non-finite metric in " key ": l0=" (str loss0) " l1=" (str loss1)))
+      nil)
+    (cp/cp-engine-free! eng)
+    (cp/cp-destroy-mesh! sess mesh)
+    (let ((ah (active-handles! sess)))
+      (if (not (fx= ah 0))
+        (error (cat "Handle leak in " key " rank " (str rank) ": active_handles=" (str ah)))
+        nil)
+      (write-file (cat dir "/" key "_r" (str rank) ".txt")
+                  (cat "PASS " (f4 (nth 0 reps)) " " (f4 (nth 1 reps)) " " (f4 (nth 2 reps))
+                       " " (f4 pk-gib) " " (f4 cold-s) " " (f4 loss0) " " (f4 loss1)
+                       " " (f4 gnorm) " " (str ah) " " nccl-ver "\n"))
+      t)))
+
+;; Worker entrypoint: executes the requested cell on GPU rank.
+(def- run-worker! ((rt-bin str) (dir str) (rank i64) (world i64) (port i64)
+                   (cell-key str) (warmup i64) (steps-per i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start worker" (rt/rt-start-device rt-bin "cuda" rank)))
+         (spec (find-cell cell-key (cell-specs)))
+         (res (xa-try (lambda () (run-worker-cell! sess dir rank world port spec warmup steps-per)))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok)
+      0
+      (progn
+        (write-file (cat dir "/" cell-key "_r" (str rank) ".txt")
+                    (cat "ERR " (format-sexp (at res 1)) "\n"))
+        1))))
+
+;; Spawns W worker processes for one cell with programmatic NCCL_SHM_DISABLE=0.
+(def- spawn-cell-workers! ((self str) (rt-bin str) (dir str) (port i64) (key str)
+                           (warmup i64) (steps-per i64) (w i64) (r i64) (acc (list any)))
+  -> (list any) (!io !exec !try)
+  (if (fx>= r w)
+    (reverse acc)
+    (spawn-cell-workers! self rt-bin dir port key warmup steps-per w (fx+ r 1)
+      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                              self "--role" "worker" "--rt" rt-bin "--dir" dir
+                              "--port" (str port) "--cell" key "--rank" (str r)
+                              "--world" (str w) "--warmup" (str warmup)
+                              "--steps" (str steps-per))) acc))))
+
+;; Waits for all spawned worker processes and collects exit codes.
+(def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; Reads all W rank result files, asserts exit 0 + PASS + active_handles==0, returns (max-pk max-ah nccl-ver).
+(def- collect-peak! ((dir str) (key str) (w i64) (rcs (list i64)) (r i64)
+                     (mx f64) (mah i64) (nv str))
+  -> (list any) (!io !fs-ro !try)
+  (if (fx>= r w)
+    (list mx mah nv)
+    (let* ((rc (nth r rcs))
+           (txt (sh/read-file-or (cat dir "/" key "_r" (str r) ".txt") "MISSING"))
+           (toks (s/split-ws (s/trim txt))))
+      (if (or (not (fx= rc 0)) (fx< (length toks) 11) (not (equal (nth 0 toks) "PASS")))
+        (error (cat "Cell " key " rank " (str r) " failed (rc=" (str rc) "): " txt))
+        (let* ((pk (f64 (nth 4 toks)))
+               (ah (parse-i64 (nth 9 toks) -1))
+               (rv (nth 10 toks)))
+          (if (not (fx= ah 0))
+            (error (cat "Cell " key " rank " (str r) " active_handles=" (str ah)))
+            (collect-peak! dir key w rcs (fx+ r 1)
+                           (if (f64> pk mx) pk mx)
+                           (if (fx> ah mah) ah mah)
+                           (if (fx= r 0) rv nv))))))))
+
+;; Formats one completed cell JSON fragment from rank 0 metrics + max peak VRAM and real active_handles.
+(def- format-cell-json ((spec (list any)) (dir str) (max-pk f64) (max-ah i64)) -> str (!io !fs-ro !try)
+  (let* ((key (nth 0 spec)) (cp-d (nth 1 spec)) (dp-d (nth 2 spec))
+         (b-glob (nth 3 spec)) (seq (nth 4 spec))
+         (toks (s/split-ws (s/trim (sh/read-file-or (cat dir "/" key "_r0.txt") ""))))
+         (r0 (f64 (nth 1 toks))) (r1 (f64 (nth 2 toks))) (r2 (f64 (nth 3 toks)))
+         (med (median3 r0 r1 r2))
+         (tps (f64/ (f64 (fx* b-glob seq)) (f64/ med 1000.0)))
+         (cold (f64 (nth 5 toks))) (l0 (f64 (nth 6 toks)))
+         (l1 (f64 (nth 7 toks))) (gn (f64 (nth 8 toks))))
+    (print-err (cat "METRIC " key " step_ms=" (f4 med) " tok_s=" (f4 tps)
+                    " peak_gib=" (f4 max-pk) " cold_s=" (f4 cold)
+                    " loss=" (f4 l0) "->" (f4 l1) " gn=" (f4 gn)
+                    " ah=" (str max-ah)))
+    (cat "\"" key "\":{\"cp\":" (str cp-d) ",\"dp\":" (str dp-d)
+         ",\"b_global\":" (str b-glob) ",\"seq\":" (str seq)
+         ",\"total_step_ms\":" (f4 med)
+         ",\"reps_ms\":[" (f4 r0) "," (f4 r1) "," (f4 r2) "]"
+         ",\"tok_per_s\":" (f4 tps)
+         ",\"vram_peak_gib\":" (f4 max-pk)
+         ",\"cold_start_s\":" (f4 cold)
+         ",\"loss_first\":" (f4 l0) ",\"loss_last\":" (f4 l1)
+         ",\"grad_norm\":" (f4 gn) ",\"active_handles\":" (str max-ah) ",\"oom\":false}")))
+
+;; Runs all requested cells sequentially across 8 GPUs and returns (frags . nccl-ver).
+(def- run-cells-go! ((self str) (rt-bin str) (dir str) (port i64) (warmup i64) (steps-per i64)
+                     (specs (list (list any))) (acc (list str)) (nv str))
+  -> (pair (list str) str) (!io !fs-ro !exec !try)
+  (if (null specs)
+    (cons (reverse acc) nv)
+    (let* ((sp (car specs)) (key (nth 0 sp))
+           (ps (spawn-cell-workers! self rt-bin dir port key warmup steps-per 8 0 nil))
+           (rcs (wait-all! ps nil))
+           (st (collect-peak! dir key 8 rcs 0 0.0 0 "unknown"))
+           (max-pk (nth 0 st)) (max-ah (nth 1 st)) (rv (nth 2 st))
+           (js (format-cell-json sp dir max-pk max-ah)))
+      (run-cells-go! self rt-bin dir port warmup steps-per (cdr specs) (cons js acc)
+                     (if (equal nv "unknown") rv nv)))))
+
+;; Entrypoint: dispatches worker role or 8-GPU coordinator across all 5 CP/Ring cells.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self (car argv))
+         (args (cdr argv))
+         (role (cli-get args "--role" "coord"))
+         (rt-flag (cli-get args "--rt" ""))
+         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
+                       ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
+                       (t (str (must "build" (rt/rt-build-daemon "." nil))))))
+         (dir (cli-get args "--dir" "/tmp/msl4_cp_ring_run"))
+         (port (parse-i64 (cli-get args "--port" "27600") 27600))
+         (warmup (parse-i64 (cli-get args "--warmup" "2") 2))
+         (steps-per (parse-i64 (cli-get args "--steps" "3") 3))
+         (cell-f (cli-get args "--cell" ""))
+         (out-json (cli-get args "--out-json" "")))
+    (if (equal role "worker")
+      (run-worker! rt-bin dir (parse-i64 (cli-get args "--rank" "0") 0)
+                   (parse-i64 (cli-get args "--world" "8") 8)
+                   port cell-f warmup steps-per)
+      (let* ((_mk (sys-exec (list "/bin/mkdir" "-p" dir) ""))
+             (specs (if (fx> (len cell-f) 0) (list (find-cell cell-f (cell-specs))) (cell-specs)))
+             (res (run-cells-go! self rt-bin dir port warmup steps-per specs nil "unknown"))
+             (frags (car res))
+             (nccl-ver (cdr res))
+             (payload (cat "{\"nccl_version\":\"" nccl-ver "\"," (string-join frags ",")
+                           ",\"world\":8,\"model\":\"llama_16l_d2048_h16_kv8_ff5632_v32000\"}")))
+        (if (fx> (len out-json) 0)
+          (sh/write-atomic out-json payload 420)
+          (print payload))
+        0))))

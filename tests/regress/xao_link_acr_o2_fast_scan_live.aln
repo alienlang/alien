@@ -1,0 +1,369 @@
+;; regress: modes=o1,noa64
+;; End-to-end incremental XAO linker and --xao-cache regression covering:
+;; 1) private defmacro alongside cross-unit sibling module imports,
+;; 2) per-unit prelude slicing, builtin-override invalidation, and narrow .xme cache keys on a 52-unit manifest,
+;; 3) multi-unit alien --file --strict-types/--no-typecheck --xao-cache without _bundle concatenation (plus claiming-generic fallback),
+;; 4) multi-module alien --acr -O2/--acr-coop --strict-types --xao-cache with actor spawn, loopback TCP, and private macro,
+;; 5) stdlib crypto_p256 and crypto_field25519 cross-unit private-macro pure helpers under --acr -O2 --strict-types --xao-cache,
+;; 6) mutual tail recursion and switch jump-table arms tail-calling a private sibling under --acr -O1 and --acr -O2 --xao-cache,
+;; 7) cross-unit ADT constructor patterns in macros, .xme module metas with constrained generics, and prefixed jump tables,
+;; 8) special-form/builtin/macro-colliding ADT constructor names and mixed exported/private macro units under prelude slicing.
+
+;; True when needle occurs anywhere inside hay.
+(def- xl-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Create a private 0700 directory for authenticated XAO caches.
+(def- xl-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Run a command and return combined stdout and stderr.
+(def- xl-run ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; Extract the final non-empty line from string s (trimming trailing newlines).
+(def- xl-last-line-loop ((s str) (hi i64)) -> str
+  (cond
+    ((fx<= hi 0) "")
+    ((fx= (at s (fx- hi 1)) 10) (xl-last-line-loop s (fx- hi 1)))
+    (t (xl-last-line-start s (fx- hi 1) hi))))
+
+;; Scan backward from i for the preceding newline to slice the final line s[start..hi].
+(def- xl-last-line-start ((s str) (i i64) (hi i64)) -> str
+  (cond
+    ((fx< i 0) (sub s 0 hi))
+    ((fx= (at s i) 10) (sub s (fx+ i 1) hi))
+    (t (xl-last-line-start s (fx- i 1) hi))))
+
+;; Run a command and verify exit code 0 and exact match on the last non-empty stdout line.
+(def- xl-run-expect ((argv (list str)) (want str)) -> bool !exec
+  (let* ((r (sys-exec argv ""))
+         (rc (car r))
+         (out (cadr r)))
+    (and (fx= rc 0) (equal (xl-last-line-loop out (len out)) want))))
+
+;; Check that no _bundle_*.aln file exists in cache directory dir.
+(def- xl-no-bundle-p ((dir str)) -> bool !exec
+  (fx= (car (sys-exec
+              (list "/bin/sh" "-c"
+                    "for f in \"$1\"/_bundle_*.aln; do [ ! -e \"$f\" ] || exit 1; done" "_" dir)
+              ""))
+       0))
+
+;; Check that exactly one _runtime_acr_*.xao2 object exists in cache directory dir.
+(def- xl-has-one-rt-acr-p ((dir str)) -> bool !exec
+  (fx= (car (sys-exec
+              (list "/bin/sh" "-c"
+                    "c=0; for f in \"$1\"/_runtime_acr_*.xao2; do [ -e \"$f\" ] && c=$((c+1)); done; [ \"$c\" -eq 1 ]"
+                    "_" dir)
+              ""))
+       0))
+
+;; Write the 51 chained private-macro modules m0..m50 and return their manifest lines.
+(def- xl-write-chain ((dir str) (i i64) (n i64) (acc (list str))) -> (list str) !fs
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((si (str i))
+           (p (cat dir "/m" si ".aln"))
+           (src (if (fx= i 0)
+                  "(module m0 (export f0) (defmacro id0 (x) x) (def f0 () -> i64 (id0 1)))\n"
+                  (let ((sp (str (fx- i 1))))
+                    (cat "(module m" si " (export f" si ") (import m" sp " :as prev) "
+                         "(defmacro id" si " (x) x) (def f" si " () -> i64 (id" si " (+ (prev/f" sp ") 1))))\n")))))
+      (write-file p src)
+      (xl-write-chain dir (fx+ i 1) n (cons p acc)))))
+
+;; Exercise Bug #1 and Gap #2: private defmacro + cross-unit import, multi-unit --strict-types/--no-typecheck --xao-cache,
+;; and claiming-generic whole-program fallback on --file --xao-cache.
+(def- xl-check-bug1-and-gap2 ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/g2"))
+         (dg (cat root "/g2gen"))
+         (c1 (cat root "/c1"))
+         (c2 (cat root "/c2"))
+         (c2g (cat root "/c2g"))
+         (_m1 (xl-mkpriv d))
+         (_m1g (xl-mkpriv dg))
+         (_m2 (xl-mkpriv c1))
+         (_m3 (xl-mkpriv c2))
+         (_m4 (xl-mkpriv c2g))
+         (p1 (cat d "/m1.aln"))
+         (p2 (cat d "/m2.aln"))
+         (pm (cat d "/main.aln"))
+         (man (cat d "/bug1.manifest"))
+         (elf1 (cat d "/bug1.elf"))
+         (_w1 (write-file p1 "(module m1 (export f) (def f () -> i64 42))\n"))
+         (_w2 (write-file p2 "(module m2 (export g) (import m1 :as m1) (defmacro id (x) x) (def g () -> i64 (id (m1/f))))\n"))
+         (_w3 (write-file pm "(import m2 :as m2) (def main () -> i64 (m2/g))\n"))
+         (_wm (write-file man (cat p1 "\n" p2 "\n" pm "\n")))
+         (r1 (sys-exec (list "./build/alien-link" "--manifest" man "--out-elf" elf1 "--compiler" "./build/alien-compiler" "--cache-dir" c1) ""))
+         (o1 (and (fx= (car r1) 0) (xl-run-expect (list elf1 "--call" "main") "42")))
+         (s1 (xl-run-expect (list "./build/alien" "--file" pm "--strict-types" "--xao-cache" c2 "--bin" (cat d "/s1.elf") "--run" "main") "42"))
+         (_e1 (write-file p1 "(module m1 (export f) (def f () -> i64 99))\n"))
+         (s2 (xl-run-expect (list "./build/alien" "--file" pm "--strict-types" "--xao-cache" c2 "--bin" (cat d "/s2.elf") "--run" "main") "99"))
+         (s3 (xl-run-expect (list "./build/alien" "--file" pm "--no-typecheck" "--xao-cache" c2 "--bin" (cat d "/s3.elf") "--run" "main") "99"))
+         (pg (cat dg "/g.aln"))
+         (pgm (cat dg "/main.aln"))
+         (_wg1 (write-file pg "(module g (export keep) (def (keep a) ((x a)) -> a x))\n"))
+         (_wg2 (write-file pgm "(import g) (def p3 () -> i64 3) (def main () (let (((f (fn () i64 !pure)) (g/keep p3))) (f)))\n"))
+         (sg (xl-run-expect (list "./build/alien" "--file" pgm "--xao-cache" c2g "--bin" (cat dg "/g.elf") "--run" "main") "3")))
+    (and o1 s1 s2 s3 (xl-no-bundle-p c2) sg)))
+
+;; Exercise Perf #1: 52-unit private-macro manifest with single-unit leaf edit, new leaf export, and builtin-override soundness.
+(def- xl-check-perf1 ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/p52"))
+         (c (cat root "/cp52"))
+         (do (cat root "/ovr"))
+         (co (cat root "/covr"))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (_m3 (xl-mkpriv do))
+         (_m4 (xl-mkpriv co))
+         (ps (xl-write-chain d 0 51 nil))
+         (pm (cat d "/main.aln"))
+         (_wm (write-file pm "(import m50 :as leaf) (def main () -> i64 (leaf/f50))\n"))
+         (man (cat d "/p52.manifest"))
+         (_wman (write-file man (cat (string-join (append ps (list pm)) "\n") "\n")))
+         (elf (cat d "/p52.elf"))
+         (r1 (xl-run (list "./build/alien-link" "--manifest" man "--out-elf" elf "--compiler" "./build/alien-compiler" "--cache-dir" c "--workers" "8" "--json")))
+         (o1 (xl-run-expect (list elf "--call" "main") "51"))
+         (_e1 (write-file (cat d "/m50.aln")
+                "(module m50 (export f50) (import m49 :as prev) (defmacro id50 (x) x) (def f50 () -> i64 (id50 (+ (prev/f49) 10))))\n"))
+         (r2 (xl-run (list "./build/alien-link" "--manifest" man "--out-elf" elf "--compiler" "./build/alien-compiler" "--cache-dir" c "--workers" "8" "--json")))
+         (o2 (xl-run-expect (list elf "--call" "main") "60"))
+         (_e2 (write-file (cat d "/m50.aln")
+                "(module m50 (export f50 g50) (import m49 :as prev) (defmacro id50 (x) x) (def f50 () -> i64 (id50 (+ (prev/f49) 10))) (def g50 () -> i64 777))\n"))
+         (r3 (xl-run (list "./build/alien-link" "--manifest" man "--out-elf" elf "--compiler" "./build/alien-compiler" "--cache-dir" c "--workers" "8" "--json")))
+         ;; Cross-unit builtin override (def str ...) must invalidate slice path and run full macro prelude extraction.
+         (po0 (cat do "/u0.aln"))
+         (po1 (cat do "/u1.aln"))
+         (po2 (cat do "/u2.aln"))
+         (mo (cat do "/ovr.manifest"))
+         (eo (cat do "/ovr.elf"))
+         (_wo0 (write-file po0 "(def dummy () 0)\n"))
+         (_wo1 (write-file po1 "(defmacro lbl (x) (str x))\n"))
+         (_wo2 (write-file po2 "(def main () (lbl 5))\n"))
+         (_wmo (write-file mo (cat po0 "\n" po1 "\n" po2 "\n")))
+         (ro1 (sys-exec (list "./build/alien-link" "--manifest" mo "--out-elf" eo "--compiler" "./build/alien-compiler" "--cache-dir" co) ""))
+         (oo1 (and (fx= (car ro1) 0) (xl-run-expect (list eo "--call" "main") "\"5\"")))
+         (_wo0b (write-file po0 "(def str (a) \"OVR\")\n"))
+         (ro2 (sys-exec (list "./build/alien-link" "--manifest" mo "--out-elf" eo "--compiler" "./build/alien-compiler" "--cache-dir" co) ""))
+         (oo2 (and (fx= (car ro2) 0) (xl-run-expect (list eo "--call" "main") "\"OVR\""))))
+    (and (xl-has r1 "\"user_misses\": 52,")
+         o1
+         (xl-has r2 "\"user_hits\": 51,")
+         (xl-has r2 "\"user_misses\": 1,")
+         o2
+         (xl-has r3 "\"user_hits\": 51,")
+         (xl-has r3 "\"user_misses\": 1,")
+         oo1
+         oo2)))
+
+;; Source for the ACR loopback TCP client module with a private defmacro.
+(def- xl-acr-client-src ((seed str)) -> str
+  (cat "(module client_mod\n"
+       "  (export run-client)\n"
+       "  (import acr_net :as net)\n"
+       "  (defmacro dbl (x) `(+ ,x ,x))\n"
+       "  (def run-client ((parent (pid i64)) (port i64)) -> i64 (!actors !io)\n"
+       "    (let* ((fd (net/acr-tcp-connect-opt \"127.0.0.1\" port 5000))\n"
+       "           (score (if (null fd) -2\n"
+       "                    (let* ((_w (net/acr-tcp-write-opt fd \"ping\" 5000))\n"
+       "                           (resp (net/acr-tcp-read-opt fd 16 5000))\n"
+       "                           (_c (net/acr-tcp-close fd)))\n"
+       "                      (if (and (not (null resp)) (equal resp \"pong\")) (dbl " seed ") -1)))))\n"
+       "      (send parent score)\n"
+       "      score)))\n"))
+
+;; Source for the ACR loopback TCP + actor spawn main module.
+(def- xl-acr-main-src () -> str
+  (cat "(import acr_net :as net)\n"
+       "(import client_mod :as cm)\n"
+       "(def main () -> i64 (!actors !io)\n"
+       "  (let ((lp (net/acr-tcp-listen-opt 0)))\n"
+       "    (if (null lp) -10\n"
+       "      (let* ((lfd (car lp)) (port (cdr lp)) (me (self))\n"
+       "             (_w (spawn cm/run-client (list me port)))\n"
+       "             (cfd (net/acr-tcp-accept-opt lfd 5000)))\n"
+       "        (if (null cfd) (progn (net/acr-tcp-close lfd) -11)\n"
+       "          (let* ((req (net/acr-tcp-read-opt cfd 16 5000))\n"
+       "                 (rep (if (and (not (null req)) (equal req \"ping\")) \"pong\" \"bad\"))\n"
+       "                 (_w2 (net/acr-tcp-write-opt cfd rep 5000))\n"
+       "                 (_c1 (net/acr-tcp-close cfd)) (_c2 (net/acr-tcp-close lfd))\n"
+       "                 (res (recv-match (x :when (numberp x) x) (_ -99))))\n"
+       "            res))))))\n"))
+
+;; Exercise Gap #3: multi-module --acr -O2/--acr-coop --strict-types --xao-cache with TCP, actors, and private macro.
+(def- xl-check-gap3 ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/acr"))
+         (c (cat root "/cacr"))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (pc (cat d "/client_mod.aln"))
+         (pm (cat d "/main.aln"))
+         (_wc (write-file pc (xl-acr-client-src "21")))
+         (_wm (write-file pm (xl-acr-main-src)))
+         (r1 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--lib-dir" "lib" "--xao-cache" c "--file" pm "--bin" (cat d "/a1.elf") "--run" "main") "42"))
+         (_e1 (write-file pc (xl-acr-client-src "25")))
+         (r2 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--lib-dir" "lib" "--xao-cache" c "--file" pm "--bin" (cat d "/a2.elf") "--run" "main") "50"))
+         (r3 (xl-run-expect (list "./build/alien" "--acr" "--acr-coop" "--strict-types" "--lib-dir" "lib" "--xao-cache" c "--file" pm "--bin" (cat d "/a3.elf") "--run" "main") "50")))
+    (and r1 r2 r3 (xl-has-one-rt-acr-p c))))
+
+;; Exercise cross-unit private-macro pure helpers in stdlib crypto_p256 and crypto_field25519 under --acr -O2 --strict-types --xao-cache.
+(def- xl-check-crypto-xao ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/cryp"))
+         (c (cat root "/ccryp"))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (p1 (cat d "/p256_only.aln"))
+         (p2 (cat d "/both.aln"))
+         (_w1 (write-file p1 "(import crypto_p256 :as p256)\n(def main () -> i64 0)\n"))
+         (_w2 (write-file p2 "(import crypto_p256 :as p256)\n(import crypto_field25519 :as f)\n(def main () -> i64 42)\n"))
+         (r1 (xl-run-expect (list "./build/alien" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p1 "--bin" (cat d "/c1.elf") "--run" "main") "0"))
+         (r2 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p2 "--bin" (cat d "/c2.elf") "--run" "main") "42"))
+         (_e2 (write-file p2 "(import crypto_p256 :as p256)\n(import crypto_field25519 :as f)\n(def main () -> i64 99)\n"))
+         (r3 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--lib-dir" "lib" "--file" p2 "--bin" (cat d "/c2.elf") "--run" "main") "99")))
+    (and r1 r2 r3)))
+
+;; Exercise mutual tail recursion (including jump-table switch arms tail-calling a private sibling helper)
+;; under both --acr -O1 --xao-cache and --acr -O2 --xao-cache.
+(def- xl-check-acr-mutual-tail ((root str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/mut"))
+         (c (cat root "/cmut"))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (pm (cat d "/m_mut.aln"))
+         (pe (cat d "/main.aln"))
+         (_wm (write-file pm
+                (cat "(module m_mut\n"
+                     "  (export a sw)\n"
+                     "  (def b ((n i64)) -> i64 (if (<= n 0) 0 (a (- n 1))))\n"
+                     "  (def a ((n i64)) -> i64 (if (<= n 0) 1 (b (- n 1))))\n"
+                     "  (def sw ((n i64)) -> i64\n"
+                     "    (case n\n"
+                     "      ((0) 10)\n"
+                     "      ((1) 20)\n"
+                     "      ((2) (b (- n 1)))\n"
+                     "      ((3) 30)\n"
+                     "      ((4) (b (- n 2)))\n"
+                     "      ((5) 50)\n"
+                     "      (else 99))))\n")))
+         (_we (write-file pe "(import m_mut :as m)\n(def main () -> i64 (+ (* (m/a 10) 100) (+ (* (m/sw 4) 10) (m/sw 2))))\n"))
+         (r1 (xl-run-expect (list "./build/alien" "--acr" "-O1" "--strict-types" "--xao-cache" c "--file" pe "--bin" (cat d "/o1.elf") "--run" "main") "101"))
+         (r2 (xl-run-expect (list "./build/alien" "--acr" "-O2" "--strict-types" "--xao-cache" c "--file" pe "--bin" (cat d "/o2.elf") "--run" "main") "101")))
+    (and r1 r2)))
+
+;; Exercise cross-unit ADT pattern slicing, .xme module-meta preservation with constrained generics, and ACR jump tables.
+(def- xl-check-xme-adt-jtbl-parity ((root str)) -> bool (!io !fs !exec)
+  (let* ((da (cat root "/adt"))
+         (ca (cat root "/cadt"))
+         (dl (cat root "/libs"))
+         (cl (cat root "/clibs"))
+         (dj (cat root "/jtbl"))
+         (cj (cat root "/cjtbl"))
+         (_m1 (xl-mkpriv da))
+         (_m2 (xl-mkpriv ca))
+         (_m3 (xl-mkpriv dl))
+         (_m4 (xl-mkpriv cl))
+         (_m5 (xl-mkpriv dj))
+         (_m6 (xl-mkpriv cj))
+         ;; 1) Cross-unit nullary ADT constructor pattern in direct defmacro and in a def- macro helper.
+         (pa0 (cat da "/u0.aln"))
+         (pa1 (cat da "/u1.aln"))
+         (pa2 (cat da "/u2.aln"))
+         (ma (cat da "/adt.manifest"))
+         (ea (cat da "/adt.elf"))
+         (_wa0 (write-file pa0 "(data Opt (Val i64) Empty)\n(data Color Red Blue)\n"))
+         (_wa1 (write-file pa1
+                 (cat "(defmacro test-empty (x) (match x (Empty 99) (_ 1)))\n"
+                      "(def- is-red (x) (match x (Red 99) (_ 1)))\n"
+                      "(defmacro chk-red (x) (is-red x))\n")))
+         (_wa2 (write-file pa2 "(def main () -> i64 (+ (test-empty 5) (chk-red 5)))\n"))
+         (_wma (write-file ma (cat pa0 "\n" pa1 "\n" pa2 "\n")))
+         (ra (sys-exec (list "./build/alien-link" "--manifest" ma "--out-elf" ea "--compiler" "./build/alien-compiler" "--cache-dir" ca) ""))
+         (oa (and (fx= (car ra) 0) (xl-run-expect (list ea "--call" "main") "2")))
+         ;; 2) .xme preserves __xa_mod_meta when lib/macros + lib/str (str/sort-ord) + lib/sjson coexist under --xao-cache.
+         (plm (cat dl "/app.aln"))
+         (_wlm (write-file plm
+                 (cat "(import macros)\n(import result :as r)\n(import str :as s)\n(import sjson :as j)\n"
+                      "(def main () -> (list any)\n"
+                      "  (let* ((a (r/result-unwrap-or (r/ok 40) 0))\n"
+                      "         (b (len (s/trim \"  hi  \")))\n"
+                      "         (c (j/decode \"{\\\"k\\\":42}\"))\n"
+                      "         (d (when t (+ a b))))\n"
+                      "    (list d (not (null c)) (s/sort-ord (list \"b\" \"a\")))))\n")))
+         (rl1 (xl-run-expect (list "./build/alien" "--lib-dir" "lib" "--xao-cache" cl "--file" plm "--bin" (cat dl "/l1.elf") "--run" "main") "(42 t (\"a\" \"b\"))"))
+         (rl2 (xl-run-expect (list "./build/alien" "--lib-dir" "lib" "--acr" "-O2" "--xao-cache" cl "--file" plm "--bin" (cat dl "/l2.elf") "--run" "main") "(42 t (\"a\" \"b\"))"))
+         ;; 3) Prefixed XAO jump tables (<objid>xjtbl_*/xjta_*/xjtd_*) with non-inlined mutual tail-call arm under alien-link --acr -O2.
+         (pj0 (cat dj "/sw.aln"))
+         (pj1 (cat dj "/main.aln"))
+         (mj (cat dj "/jtbl.manifest"))
+         (ej (cat dj "/jtbl.elf"))
+         (_wj0 (write-file pj0
+                 (cat "(module m_jtbl\n"
+                      "  (export a sw)\n"
+                      "  (def- b ((n i64)) -> i64 (if (<= n 0) 0 (a (- n 1))))\n"
+                      "  (def a ((n i64)) -> i64 (if (<= n 0) 1 (b (- n 1))))\n"
+                      "  (def sw ((x i64)) -> i64\n"
+                      "    (case x (0 10) (1 11) (2 (b (- x 1))) (3 13) (4 (b (- x 2))) (5 50)\n"
+                      "            (6 16) (7 17) (8 18) (9 19) (10 20) (11 21) (else -1))))\n")))
+         (_wj1 (write-file pj1
+                 (cat "(import m_jtbl :as mj)\n"
+                      "(def main () -> i64 !actors\n"
+                      "  (let ((me (self)))\n"
+                      "    (spawn (lambda () (send me (+ (mj/sw 5) (+ (* (mj/sw 4) 10) (mj/sw 2))))) nil)\n"
+                      "    (recv-match (v :when (numberp v) v) (_ -1))))\n")))
+         (_wmj (write-file mj (cat pj0 "\n" pj1 "\n")))
+         (rj (sys-exec (list "./build/alien-link" "--acr" "-O2" "--manifest" mj "--out-elf" ej "--compiler" "./build/alien-compiler" "--cache-dir" cj) ""))
+         (oj (and (fx= (car rj) 0) (xl-run-expect (list ej "--call" "main") "51"))))
+    (and oa rl1 rl2 oj)))
+
+;; Link one 3-unit manifest (sibling `data` unit, macro unit, `main` unit) in a fresh cache and expect `main` to print 1.
+(def- xl-adt-slice-one ((root str) (tag str) (src0 str) (src1 str) (src2 str)) -> bool (!io !fs !exec)
+  (let* ((d (cat root "/adtn_" tag))
+         (c (cat root "/cadtn_" tag))
+         (_m1 (xl-mkpriv d))
+         (_m2 (xl-mkpriv c))
+         (p0 (cat d "/u0.aln"))
+         (p1 (cat d "/u1.aln"))
+         (p2 (cat d "/u2.aln"))
+         (man (cat d "/m.manifest"))
+         (elf (cat d "/m.elf"))
+         (_w0 (write-file p0 src0))
+         (_w1 (write-file p1 src1))
+         (_w2 (write-file p2 src2))
+         (_wm (write-file man (cat p0 "\n" p1 "\n" p2 "\n")))
+         (r (sys-exec (list "./build/alien-link" "--manifest" man "--out-elf" elf "--compiler" "./build/alien-compiler" "--cache-dir" c) "")))
+    (and (fx= (car r) 0) (xl-run-expect (list elf "--call" "main") "1"))))
+
+;; Cross-unit constructors named like special forms/builtins/macros/local type aliases, reached directly or through a
+;; helper, and module-private macros beside exported ones must pull the sibling `data` declaration into the macro
+;; prelude (whole-program parity). Each shape gets its own manifest: one unit that forces the full prelude would mask
+;; a slicing hole in any other unit of the same manifest.
+(def- xl-check-adt-slice-names ((root str)) -> bool (!io !fs !exec)
+  (let* ((opt "(data Opt (Val i64) Empty)\n")
+         (m2 "(def main () -> i64 (tm 5))\n")
+         (a (xl-adt-slice-one root "list" "(data D List (W i64))\n" "(defmacro tm (x) (match x (List 9) (_ 1)))\n" m2))
+         (b (xl-adt-slice-one root "if" "(data D If (W i64))\n"
+              "(def- ti (x) (match x (If 9) (_ 1)))\n(defmacro tm (x) (ti x))\n" m2))
+         (c (xl-adt-slice-one root "priv" opt
+              (cat "(defmacro unrelated (x) x)\n"
+                   "(module mm (export run) (defmacro te (x) (match x (Empty 9) (_ 1))) (def run () -> i64 (te 5)))\n")
+              "(import mm)\n(def main () -> i64 (mm/run))\n"))
+         (e (xl-adt-slice-one root "mac" opt "(defmacro empty () 0)\n(defmacro tm (x) (match x (Empty 9) (_ 1)))\n" m2))
+         (f (xl-adt-slice-one root "alias" opt "(type Empty i64)\n(defmacro tm (x) (match x (Empty 9) (_ 1)))\n" m2)))
+    (and a b c e f)))
+
+;; Run all XAO linker and --xao-cache live regression checks in an isolated temp directory.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((root (cat "/tmp/alien_xao_fast_acr_" (str (sys-time-ns))))
+         (_mk (xl-mkpriv root))
+         (b12 (xl-check-bug1-and-gap2 root))
+         (p1 (xl-check-perf1 root))
+         (g3 (xl-check-gap3 root))
+         (cr (xl-check-crypto-xao root))
+         (mt (xl-check-acr-mutual-tail root))
+         (s4 (xl-check-xme-adt-jtbl-parity root))
+         (s5 (xl-check-adt-slice-names root))
+         (_rm (sys-exec (list "/bin/rm" "-rf" root) "")))
+    (list b12 p1 g3 cr mt s4 s5)))

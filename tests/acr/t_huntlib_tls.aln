@@ -1,0 +1,270 @@
+;;; tests/acr/t_huntlib_tls.aln -- Reproducer for acr_tls TLS 1.3 record/handshake & HTTPS bugs
+;;; Verifies:
+;;;   1. Valid RFC 8446 §5.2/§5.4 padded record (16384B payload + 1B CT + 32B zero pad = 16417B inner,
+;;;      16433B ciphertext <= 16640B) is accepted by acr-tls-read.
+;;;   2. Encrypted Alert with invalid AlertLevel=0 or fatal AlertLevel=2 + desc=0 is rejected (not 'eof).
+;;;   3. Plaintext dummy CCS sent BEFORE ServerHello is rejected by acr-tls-connect.
+;;;   4. Plaintext dummy CCS injected BETWEEN encrypted EE and Certificate is rejected by acr-tls-connect.
+;;;   5. ServerHello carrying the RFC 8446 §4.1.3 HelloRetryRequest magic random is rejected.
+;;;   6. acr-https-request rejects CRLF / whitespace request-line injection in path/method/host.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+
+;; Record a check failure without aborting early so every failure is visible before fixing.
+(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " label))
+      (fx+ fails 1))))
+
+;; Repeat string unit 2^k times.
+(def- rep2 ((unit str) (k i64)) -> str
+  (if (fx<= k 0) unit (rep2 (cat unit unit) (fx- k 1))))
+
+;; Encode 16-bit big-endian.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encode 24-bit big-endian.
+(def- u24-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Read 16-bit big-endian at offset i.
+(def- read-u16 ((s str) (i i64)) -> i64
+  (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+;; Decode even-length hex string to raw bytes.
+(def- hex-nib ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t 0)))
+
+;; Recursive hex-to-bytes helper.
+(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0)
+    (bytes-concat acc)
+    (hex-loop s (fx- i 2)
+      (cons (bytes-byte (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))) acc))))
+
+;; Decode hex string into raw bytes.
+(def- hex ((s str)) -> str
+  (hex-loop s (fx- (len s) 2) nil))
+
+;; XOR equal-length byte strings.
+(def- xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+  (if (fx< i 0)
+    (bytes-concat acc)
+    (xor-loop a b (fx- i 1) (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
+
+;; Build per-record nonce from 12-byte IV and small sequence number seq.
+(def- mk-nonce ((iv str) (seq i64)) -> str
+  (let ((seq12 (cat (bytes-u64 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte seq))))
+    (xor-loop iv seq12 11 nil)))
+
+;; Build 5-byte TLS record header.
+(def- rec-hdr ((ct i64) (n i64)) -> str
+  (cat (bytes-byte ct) (bytes-byte 3) (bytes-byte 3) (u16-be n)))
+
+;; Encrypt one TLS 1.3 inner plaintext (with optional zero padding) into a complete wire record.
+(def- enc-rec ((key str) (iv str) (seq i64) (ct i64) (body str) (pad-zeros i64)) -> str
+  (let* ((zpad (if (fx> pad-zeros 0) (sub (rep2 (bytes-u64 0) 6) 0 pad-zeros) ""))
+         (inner (cat body (bytes-byte ct) zpad))
+         (aad (rec-hdr 23 (fx+ (len inner) 16)))
+         (ct-tag (tls/aead-encrypt key (mk-nonce iv seq) aad inner)))
+    (cat aad ct-tag)))
+
+;; Read exactly want bytes from fd or return nil.
+(def- read-exact ((fd i64) (want i64) (tmo i64) (acc (list str))) -> (? str) !io
+  (if (fx<= want 0)
+    (bytes-concat (reverse acc))
+    (let ((chunk (net/acr-tcp-read-opt fd want tmo)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (read-exact fd (fx- want (len chunk)) tmo (cons chunk acc))))))
+
+;; Extract the client's 32-byte X25519 key share from acr_tls's ClientHello message.
+(def- extract-ch-x25519 ((ch str)) -> str
+  ;; acr_tls ClientHello puts key_share (32B pub) at the very end of the message.
+  (sub ch (fx- (len ch) 32) (len ch)))
+
+;; Build ServerHello with explicit 32-byte random and 32-byte X25519 pubkey.
+(def- mk-sh ((srv-rand str) (spub str)) -> str
+  (let* ((ext-ver (cat (u16-be 43) (u16-be 2) (bytes-byte 3) (bytes-byte 4)))
+         (ext-ks (cat (u16-be 51) (u16-be 36) (u16-be 29) (u16-be 32) spub))
+         (exts (cat ext-ver ext-ks))
+         (body (cat (bytes-byte 3) (bytes-byte 3) srv-rand (bytes-byte 0)
+                    (bytes-byte 19) (bytes-byte 3) (bytes-byte 0)
+                    (u16-be (len exts)) exts)))
+    (cat (bytes-byte 2) (u24-be (len body)) body)))
+
+;; Build minimal EncryptedExtensions message.
+(def- mk-ee () -> str
+  (cat (bytes-byte 8) (u24-be 2) (u16-be 0)))
+
+;; Build TLS 1.3 Certificate message wrapping cert-der.
+(def- mk-cert ((cert-der str)) -> str
+  (let* ((entry (cat (u24-be (len cert-der)) cert-der (u16-be 0)))
+         (clist (cat (bytes-byte 0) (u24-be (len entry)) entry)))
+    (cat (bytes-byte 11) (u24-be (len clist)) clist)))
+
+;; Build TLS 1.3 CertificateVerify message signed with Ed25519 seed over transcript hash th.
+(def- mk-cv ((seed str) (th str)) -> str
+  (let* ((ctx (cat (rep2 " " 6) "TLS 1.3, server CertificateVerify" (bytes-byte 0) th))
+         (sig (tls/ed25519-sign seed ctx))
+         (body (cat (bytes-byte 8) (bytes-byte 7) (u16-be (len sig)) sig)))
+    (cat (bytes-byte 15) (u24-be (len body)) body)))
+
+;; Build TLS 1.3 Finished message using handshake traffic secret base-key and transcript hash th.
+(def- mk-fin ((base-key str) (th str)) -> str
+  (let* ((fk (tls/hkdf-expand-label base-key "finished" "" 32))
+         (v (hmac-sha256 fk th)))
+    (cat (bytes-byte 20) (u24-be (len v)) v)))
+
+;; Custom TLS 1.3 server exercising mode: 'padded-16k, 'bad-alert-lvl0, 'bad-alert-fatal,
+;; 'ccs-before-sh, 'ccs-mid-flight, 'hrr-random.
+(def- custom-tls-server ((lfd i64) (cert-der str) (seed str) (mode sym) (parent (pid (list sym)))) -> bool (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null cfd)
+      (progn (send parent (list 'tls-srv-done mode)) nil)
+      (let ((hdr (read-exact cfd 5 2000 nil)))
+        (if (null hdr)
+          (progn (net/acr-tcp-close cfd) (send parent (list 'tls-srv-done mode)) nil)
+          (let ((ch (read-exact cfd (read-u16 hdr 3) 2000 nil)))
+            (if (null ch)
+              (progn (net/acr-tcp-close cfd) (send parent (list 'tls-srv-done mode)) nil)
+              (let* ((cpub (extract-ch-x25519 ch))
+                     (spriv (hex "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
+                     (spub (tls/x25519-base spriv))
+                     (shared (tls/x25519-scalarmult spriv cpub))
+                     (hrr-rand (hex "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"))
+                     (ok-rand (hex "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+                     (sh (mk-sh (if (eq mode 'hrr-random) hrr-rand ok-rand) spub))
+                     (z32 (rep2 (bytes-u64 0) 2))
+                     (early (tls/hkdf-extract z32 z32))
+                     (hs-sec (tls/hkdf-extract (tls/derive-secret early "derived" "") shared))
+                     (tr0 (cat ch sh))
+                     (s-hs (tls/hkdf-expand-label hs-sec "s hs traffic" (sha256 tr0) 32))
+                     (s-hs-k (tls/hkdf-expand-label s-hs "key" "" 32))
+                     (s-hs-iv (tls/hkdf-expand-label s-hs "iv" "" 12))
+                     (ee (mk-ee))
+                     (cert (mk-cert cert-der))
+                     (tr1 (cat tr0 ee cert))
+                     (cv (mk-cv seed (sha256 tr1)))
+                     (tr2 (cat tr1 cv))
+                     (fin (mk-fin s-hs (sha256 tr2)))
+                     (tr3 (cat tr2 fin))
+                     (master (tls/hkdf-extract (tls/derive-secret hs-sec "derived" "") z32))
+                     (s-ap (tls/hkdf-expand-label master "s ap traffic" (sha256 tr3) 32))
+                     (s-ap-k (tls/hkdf-expand-label s-ap "key" "" 32))
+                     (s-ap-iv (tls/hkdf-expand-label s-ap "iv" "" 12))
+                     (ccs (cat (rec-hdr 20 1) (bytes-byte 1)))
+                     (sh-rec (cat (rec-hdr 22 (len sh)) sh))
+                     (ee-rec (enc-rec s-hs-k s-hs-iv 0 22 ee 0))
+                     (cert-rec (enc-rec s-hs-k s-hs-iv 1 22 cert 0))
+                     (cv-rec (enc-rec s-hs-k s-hs-iv 2 22 cv 0))
+                     (fin-rec (enc-rec s-hs-k s-hs-iv 3 22 fin 0))
+                     (flight
+                       (cond
+                         ((eq mode 'ccs-before-sh)
+                          (cat ccs sh-rec ee-rec cert-rec cv-rec fin-rec))
+                         ((eq mode 'ccs-mid-flight)
+                          (cat sh-rec ee-rec ccs cert-rec cv-rec fin-rec))
+                         (t
+                          (cat sh-rec ee-rec cert-rec cv-rec fin-rec)))))
+                (net/acr-tcp-write-opt cfd flight 2000)
+                ;; Read client Finished record (may fail if client rejected flight)
+                (let ((cfhdr (read-exact cfd 5 1000 nil)))
+                  (if (not (null cfhdr))
+                    (let ((_cfbody (read-exact cfd (read-u16 cfhdr 3) 1000 nil)))
+                      (cond
+                        ((eq mode 'padded-16k)
+                         ;; Send valid 16384B payload + 1B CT + 32B zero padding (16417B inner, 16433B ct <= 16640B)
+                         (let ((payload (rep2 "A" 14)))
+                           (net/acr-tcp-write-opt cfd (enc-rec s-ap-k s-ap-iv 0 23 payload 32) 2000)))
+                        ((eq mode 'bad-alert-lvl0)
+                         ;; Send encrypted alert with INVALID level=0, desc=0 (close_notify)
+                         (net/acr-tcp-write-opt cfd (enc-rec s-ap-k s-ap-iv 0 21 (cat (bytes-byte 0) (bytes-byte 0)) 0) 2000))
+                        ((eq mode 'bad-alert-fatal)
+                         ;; Send encrypted alert with FATAL level=2, desc=0
+                         (net/acr-tcp-write-opt cfd (enc-rec s-ap-k s-ap-iv 0 21 (cat (bytes-byte 2) (bytes-byte 0)) 0) 2000))
+                        (t nil)))
+                    nil))
+                (net/acr-tcp-close cfd)
+                (send parent (list 'tls-srv-done mode))
+                t))))))))
+
+;; Simple HTTPS handler returning path.
+(def- https-ok-handler ((req (map sym str))) -> (map sym str)
+  (map ':status "200" ':body (get req ':path)))
+
+;; Entry point running all 6 acr_tls reproducers.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (fails 0)
+         (cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (error "t_huntlib_tls FAIL: listen failed")
+      (let* ((lfd (car lp))
+             (port (cdr lp))
+             ;; 1. Valid RFC 8446 padded 16384B record (inner=16417B, ct=16433B <= 16640B) MUST succeed
+             (_s1 (spawn custom-tls-server (list lfd cert-der seed 'padded-16k me)))
+             (c1 (tls/acr-tls-connect-insecure "127.0.0.1" port 2000))
+             (rd1 (if (null c1) nil (tls/acr-tls-read c1 2000)))
+             (_cl1 (if (null c1) nil (tls/acr-tls-close (if (null rd1) c1 (car rd1)))))
+             (_d1 (recv-match ((list 'tls-srv-done 'padded-16k) t) ((:after 3000) nil)))
+             (fails (check-ok "valid-padded-16384b-record-accepted"
+                      (and (not (null rd1)) (stringp (cdr rd1)) (fx= (len (cdr rd1)) 16384))
+                      fails))
+             ;; 2a. Encrypted alert with INVALID level=0, desc=0 MUST be rejected (nil, not 'eof)
+             (_s2a (spawn custom-tls-server (list lfd cert-der seed 'bad-alert-lvl0 me)))
+             (c2a (tls/acr-tls-connect-insecure "127.0.0.1" port 2000))
+             (rd2a (if (null c2a) nil (tls/acr-tls-read c2a 2000)))
+             (_cl2a (if (null c2a) nil (tls/acr-tls-close c2a)))
+             (_d2a (recv-match ((list 'tls-srv-done 'bad-alert-lvl0) t) ((:after 3000) nil)))
+             (fails (check-ok "reject-alert-level-0-close-notify" (null rd2a) fails))
+             ;; 2b. Encrypted alert with FATAL level=2, desc=0 MUST be rejected (nil, not 'eof)
+             (_s2b (spawn custom-tls-server (list lfd cert-der seed 'bad-alert-fatal me)))
+             (c2b (tls/acr-tls-connect-insecure "127.0.0.1" port 2000))
+             (rd2b (if (null c2b) nil (tls/acr-tls-read c2b 2000)))
+             (_cl2b (if (null c2b) nil (tls/acr-tls-close c2b)))
+             (_d2b (recv-match ((list 'tls-srv-done 'bad-alert-fatal) t) ((:after 3000) nil)))
+             (fails (check-ok "reject-alert-level-2-close-notify" (null rd2b) fails))
+             ;; 3. Plaintext CCS BEFORE ServerHello MUST be rejected
+             (_s3 (spawn custom-tls-server (list lfd cert-der seed 'ccs-before-sh me)))
+             (c3 (tls/acr-tls-connect-insecure "127.0.0.1" port 2000))
+             (_cl3 (if (null c3) nil (tls/acr-tls-close c3)))
+             (_d3 (recv-match ((list 'tls-srv-done 'ccs-before-sh) t) ((:after 3000) nil)))
+             (fails (check-ok "reject-ccs-before-server-hello" (null c3) fails))
+             ;; 4. Plaintext CCS injected BETWEEN encrypted EE and Certificate MUST be rejected
+             (_s4 (spawn custom-tls-server (list lfd cert-der seed 'ccs-mid-flight me)))
+             (c4 (tls/acr-tls-connect-insecure "127.0.0.1" port 2000))
+             (_cl4 (if (null c4) nil (tls/acr-tls-close c4)))
+             (_d4 (recv-match ((list 'tls-srv-done 'ccs-mid-flight) t) ((:after 3000) nil)))
+             (fails (check-ok "reject-ccs-mid-encrypted-flight" (null c4) fails))
+             ;; 5. ServerHello with RFC 8446 §4.1.3 HelloRetryRequest magic random MUST be rejected
+             (_s5 (spawn custom-tls-server (list lfd cert-der seed 'hrr-random me)))
+             (c5 (tls/acr-tls-connect-insecure "127.0.0.1" port 2000))
+             (_cl5 (if (null c5) nil (tls/acr-tls-close c5)))
+             (_d5 (recv-match ((list 'tls-srv-done 'hrr-random) t) ((:after 3000) nil)))
+             (fails (check-ok "reject-hrr-magic-random-in-sh" (null c5) fails))
+             (_cl-lfd (net/acr-tcp-close lfd))
+             ;; 6. acr-https-request MUST reject CRLF / space request-line injection
+             (hsrv (tls/acr-https-start 0 https-ok-handler cert-der seed))
+             (hport (tls/acr-https-port hsrv))
+             (inj (tls/acr-https-request "127.0.0.1" hport "GET" "/ok HTTP/1.1\r\nX-Evil: 1\r\n\r\nGET /smug" "" 2000))
+             (_hst (tls/acr-https-stop hsrv))
+             (fails (check-ok "reject-https-crlf-injection" (null inj) fails)))
+        (if (fx= fails 0)
+          (progn
+            (print "PASS t_huntlib_tls: padded_16k=ok alert_lvl=ok ccs_state=ok hrr_rand=ok https_crlf=ok")
+            0)
+          (error (cat "t_huntlib_tls FAIL: " (str fails) " check(s) failed")))))))

@@ -1,0 +1,97 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; HIGH-1 & LOW-1 regression: O(1) constant-stack tail calls on typed lambdas (-> any, -> bool, -> i64,
+;; -> f64, -> str, -> (values any any), -> (values i64), and type-param -> a) with compiled-vs-eval parity.
+(struct TcoBox (x i64) (s str))
+
+;; Dynamic identity helper preventing constant propagation across runtime guard checks.
+(def dyn-id ((x any)) -> any x)
+
+;; Captures ok-value vs exact error message string for runtime parity assertions.
+(def ok-err-msg ((th (fn () any))) -> any !try
+  (let ((r (xa-try th)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) (list 'err (at r 1)))))
+
+;; Generic helper returning a recursive lambda whose return type is a type parameter `a`.
+(def (run-tparam-loop a) ((n i64) (done-val a)) -> a
+  (let ((f (lambda (self (k i64)) -> a
+             (if (fx= k 0) done-val (funcall self self (fx- k 1))))))
+    (funcall f f n)))
+
+;; Generic helper verifying 2-slot unguarded `(values a any)` lambda preserves O(1) tail recursion.
+(def (run-tparam-mv2 a) ((n i64) (v1 a)) -> (values a any)
+  (let ((f (lambda (self (k i64)) -> (values a any)
+             (if (fx= k 0) (values v1 'ok) (funcall self self (fx- k 1))))))
+    (funcall f f n)))
+
+;; Exercises 3,000,000-deep tail recursion across typed lambdas plus scalar/MV truncation, mutual TCO, and error parity.
+(def main () -> any !try
+  (let* ((lam-any
+           (lambda (self (k i64)) -> any
+             (if (fx= k 0) (values 'done 99) (funcall self self (fx- k 1)))))
+         (lam-bool
+           (lambda (self (k i64)) -> bool
+             (if (fx= k 0) (values t 88) (funcall self self (fx- k 1)))))
+         (lam-mv-any
+           (lambda (self (k i64)) -> (values any any)
+             (if (fx= k 0) (values 'done 42) (funcall self self (fx- k 1)))))
+         (lam-i64
+           (lambda (self (k i64)) -> i64
+             (if (fx= k 0) (values 77 11) (funcall self self (fx- k 1)))))
+         (lam-mv1-i64
+           (lambda (self (k i64)) -> (values i64)
+             (if (fx= k 0) (values 55 22) (funcall self self (fx- k 1)))))
+         (lam-f64
+           (lambda (self (k i64)) -> f64
+             (if (fx= k 0) 3.5 (self self (fx- k 1)))))
+         (lam-str
+           (lambda (self (k i64)) -> str
+             (if (fx= k 0) "ok" (apply self (list self (fx- k 1))))))
+         (mut-i64
+           (lambda (a b (k i64)) -> i64
+             (if (fx= k 0) (values 123 456) (funcall b a b (fx- k 1)))))
+         (mut-any
+           (lambda (a b (k i64)) -> any
+             (funcall a a b k)))
+         (mk-nested
+           (lambda ((base i64)) -> (fn (i64) i64)
+             (lambda ((x i64)) -> i64
+               (let ((lp (lambda (self (k i64) (acc i64)) -> i64
+                           (if (fx= k 0) acc (funcall self self (fx- k 1) (fx+ acc 1))))))
+                 (funcall lp lp x base)))))
+         (ord-inner (lambda () -> i64 (dyn-id 1.5)))
+         (ord-outer (lambda () -> str (funcall (dyn-id ord-inner))))
+         (lam-i64-tail-bad
+           (lambda (self (k i64)) -> i64
+             (if (fx= k 0) (dyn-id "oops") (funcall self self (fx- k 1)))))
+         (lam-i64-tail-ovf
+           (lambda (self (k i64)) -> i64
+             (if (fx= k 0) (dyn-id 4611686018427387904) (funcall self self (fx- k 1)))))
+         (lam-str-tail-bad
+           (lambda (self (k i64)) -> str
+             (if (fx= k 0) (dyn-id 123) (funcall self self (fx- k 1)))))
+         (lam-nt-i64-bad (lambda () -> i64 (let ((v (dyn-id "nope"))) v)))
+         (lam-nt-mv1-bad (lambda () -> (values i64) (let ((v (dyn-id "nope"))) v)))
+         (lam-box-bad (lambda ((v any)) -> TcoBox v))
+         (lam-mv1-box-bad (lambda ((v any)) -> (values TcoBox) v)))
+    (list
+      ;; 3,000,000-deep constant-stack tail recursion for -> any, -> bool, -> (values any any), -> i64, and -> (values i64).
+      (bind (a b) (funcall lam-any lam-any 3000000) (list a b))
+      (bind (a b) (funcall lam-bool lam-bool 3000000) (list a b))
+      (bind (a b) (funcall lam-mv-any lam-mv-any 3000000) (list a b))
+      (bind (a b) (funcall lam-i64 lam-i64 3000000) (list a b))
+      (bind (a b) (funcall lam-mv1-i64 lam-mv1-i64 3000000) (list a b))
+      (funcall lam-f64 lam-f64 300000)
+      (funcall lam-str lam-str 300000)
+      (run-tparam-loop 300000 'tp-done)
+      (bind (a b) (run-tparam-mv2 300000 'tp-mv) (list a b))
+      (bind (a b) (funcall mut-i64 mut-i64 mut-any 100000) (list a b))
+      (funcall (funcall mk-nested 10) 50000)
+      ;; Inner-to-outer error ordering, tail/non-tail scalar guards, and composite 1-slot parity.
+      (ok-err-msg (lambda () (funcall ord-outer)))
+      (ok-err-msg (lambda () (funcall lam-i64-tail-bad lam-i64-tail-bad 100)))
+      (ok-err-msg (lambda () (funcall lam-i64-tail-ovf lam-i64-tail-ovf 100)))
+      (ok-err-msg (lambda () (funcall lam-str-tail-bad lam-str-tail-bad 100)))
+      (ok-err-msg (lambda () (funcall lam-nt-i64-bad)))
+      (ok-err-msg (lambda () (funcall lam-nt-mv1-bad)))
+      (ok-err-msg (lambda () (funcall lam-box-bad (dyn-id 42))))
+      (ok-err-msg (lambda () (funcall lam-mv1-box-bad (dyn-id 42)))))))

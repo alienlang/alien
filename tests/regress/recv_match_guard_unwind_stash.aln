@@ -1,0 +1,142 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; X3/X4: recv-match :when guard raises (xa-try) or escapes (catch-return), with-arena, nested RPC on
+;; duplicate eq messages, guard consuming peeked message, child crash mid-guard, and BigInt :after parity.
+(def worker-guard-try ((parent pid)) (!actors !try)
+  (let* ((r (xa-try (lambda ()
+                      (recv-match
+                        ((list 'm2 x) :when (if (= x 2) (error "guard-boom") t) x)))))
+         (a (recv-match ((list 'm1 v) v) ((:after 300) 'lost_m1)))
+         (b (recv-match ((list 'm2 v) v) ((:after 300) 'lost_m2)))
+         (c (recv-match ((list 'm3 v) v) ((:after 300) 'lost_m3))))
+    (send parent (list 'w1 (vec-ref r 0) (vec-ref r 1) a b c))))
+
+(def worker-prestashed-guard ((parent pid)) (!actors !try)
+  (let* ((g (recv-match ((list 'go x) x)))
+         (r (xa-try (lambda ()
+                      (recv-match
+                        ((list 'pre1 x) :when (error "pre-guard-boom") x)))))
+         (p2 (recv-match ((list 'pre2 v) v) ((:after 300) 'lost_pre2)))
+         (p1 (recv-match ((list 'pre1 v) v) ((:after 300) 'lost_pre1))))
+    (send parent (list 'w2 g (vec-ref r 0) (vec-ref r 1) p2 p1))))
+
+(def worker-guard-ret ((parent pid)) (!actors !try)
+  (let* ((g (recv-match ((list 'go x) x)))
+         (rv (catch-return
+               (recv-match
+                 ((list 'pre1 x) :when (return-val (list 'escaped x)) x))))
+         (p2 (recv-match ((list 'pre2 v) v) ((:after 300) 'lost_pre2)))
+         (p1 (recv-match ((list 'pre1 v) v) ((:after 300) 'lost_pre1))))
+    (send parent (list 'w3 g rv p2 p1))))
+
+(def worker-guard-arena ((parent pid)) (!actors !try)
+  (let* ((r (xa-try (lambda ()
+                      (with-arena
+                        (recv-match
+                          ((list 'a2 x) :when (error (cat "arena-" (str x))) x))))))
+         (x1 (recv))
+         (x2 (recv))
+         (x3 (recv)))
+    (send parent (list 'w4 (vec-ref r 0) (vec-ref r 1) x1 x2 x3))))
+
+(def worker-guard-inner-try ((parent pid)) (!actors !try)
+  (let* ((v (recv-match
+              ((list 'k x) :when (let ((r (xa-try (lambda () (if (= x 1) (error "inner") t)))))
+                                   (eq (vec-ref r 0) 'ok))
+               x)))
+         (k1 (recv-match ((list 'k x) x) ((:after 300) 'lost_k1))))
+    (send parent (list 'w5 v k1))))
+
+(def oracle-eq ((n i64) (hit-at i64)) !actors
+  (let ((who (recv)))
+    (send who (list 'ans (= n hit-at)))
+    (if (< n hit-at) (oracle-eq (+ n 1) hit-at) nil)))
+
+(def worker-dup-fifo ((parent pid) (orc pid)) !actors
+  (let* ((got (recv-match
+                (1 :when (progn (send orc (self))
+                                (recv-match ((list 'ans ok) ok)))
+                 1)))
+         (r1 (recv-timeout 300))
+         (r2 (recv-timeout 300)))
+    (send parent (list 'w6 got (if r1 (cdr r1) 'empty) (if r2 (cdr r2) 'empty)))))
+
+(def worker-dup-nolive ((parent pid) (orc pid)) !actors
+  (let* ((got (recv-match
+                (1 :when (progn (send orc (self))
+                                (recv-match ((list 'ans ok) ok)))
+                 'abort-livelock)
+                (99 'matched-99)))
+         (r1 (recv-timeout 300))
+         (r2 (recv-timeout 300))
+         (r3 (recv-timeout 300)))
+    (send parent (list 'w7 got (if r1 (cdr r1) 'empty) (if r2 (cdr r2) 'empty) (if r3 (cdr r3) 'empty)))))
+
+(def worker-guard-steal-nil ((parent pid)) !actors
+  (let* ((ate (recv-match
+                (10 :when (let ((v (recv))) (null v)) 'never)
+                (20 'got20)))
+         (r1 (recv-timeout 300))
+         (r2 (recv-timeout 300)))
+    (send parent (list 'w8 ate (if r1 (cdr r1) 'empty) (if r2 (cdr r2) 'empty)))))
+
+(def worker-guard-steal-ok ((parent pid)) !actors
+  (let* ((got (recv-match
+                (10 :when (= (recv) 10) 'matched-first-10)))
+         (r1 (recv-timeout 300))
+         (r2 (recv-timeout 300)))
+    (send parent (list 'w9 got (if r1 (cdr r1) 'empty) (if r2 (cdr r2) 'empty)))))
+
+(def crasher-child ((who pid)) !actors
+  (let ((_ (recv)))
+    (send who 'sync)
+    (error "child-boom")))
+
+(def worker-crash-guard ((parent pid)) !actors
+  (let* ((c (spawn crasher-child (list (self))))
+         (_m (monitor c))
+         (res (recv-match
+                ('skip-me :when (progn (send c 'go) (recv-match ('sync nil)))
+                 'never)
+                ((list 'down _ reason) (list 'outer-down reason))))
+         (left (recv-timeout 300)))
+    (send parent (list 'w10 res (if left (cdr left) 'empty)))))
+
+(def main () (!actors !try)
+  (let* ((me (self))
+         (p1 (spawn worker-guard-try (list me)))
+         (_1 (send p1 (list 'm1 1))) (_2 (send p1 (list 'm2 2))) (_3 (send p1 (list 'm3 3)))
+         (r1 (recv-timeout 5000))
+         (p2 (spawn worker-prestashed-guard (list me)))
+         (_4 (send p2 (list 'pre1 10))) (_5 (send p2 (list 'pre2 20))) (_6 (send p2 (list 'go 99)))
+         (r2 (recv-timeout 5000))
+         (p3 (spawn worker-guard-ret (list me)))
+         (_7 (send p3 (list 'pre1 100))) (_8 (send p3 (list 'pre2 200))) (_9 (send p3 (list 'go 88)))
+         (r3 (recv-timeout 5000))
+         (p4 (spawn worker-guard-arena (list me)))
+         (_10 (send p4 (list 'a1 1))) (_11 (send p4 (list 'a2 2))) (_12 (send p4 (list 'a3 3)))
+         (r4 (recv-timeout 5000))
+         (p5 (spawn worker-guard-inner-try (list me)))
+         (_13 (send p5 (list 'k 1))) (_14 (send p5 (list 'k 2)))
+         (r5 (recv-timeout 5000))
+         (o6 (spawn oracle-eq (list 1 2)))
+         (p6 (spawn worker-dup-fifo (list me o6)))
+         (_15 (send p6 1)) (_16 (send p6 2)) (_17 (send p6 1))
+         (r6 (recv-timeout 5000))
+         (o7 (spawn oracle-eq (list 1 10)))
+         (p7 (spawn worker-dup-nolive (list me o7)))
+         (_18 (send p7 1)) (_19 (send p7 2)) (_20 (send p7 1)) (_21 (send p7 99))
+         (r7 (recv-timeout 5000))
+         (p8 (spawn worker-guard-steal-nil (list me)))
+         (_22 (send p8 10)) (_23 (send p8 20))
+         (r8 (recv-timeout 5000))
+         (p9 (spawn worker-guard-steal-ok (list me)))
+         (_24 (send p9 10)) (_25 (send p9 20)) (_26 (send p9 10))
+         (r9 (recv-timeout 5000))
+         (p10 (spawn worker-crash-guard (list me)))
+         (_27 (send p10 'skip-me))
+         (r10 (recv-timeout 5000))
+         (rb1 (xa-try (lambda () (recv-match (x x) ((:after 1000000000000000000000000) 'to)))))
+         (rb2 (xa-try (lambda () (recv-match (x x) ((:after -1000000000000000000000000) 'to-neg))))))
+    (list (cdr r1) (cdr r2) (cdr r3) (cdr r4) (cdr r5)
+          (cdr r6) (cdr r7) (cdr r8) (cdr r9) (cdr r10)
+          (list 'w11 (vec-ref rb1 0) (vec-ref rb1 1) (vec-ref rb2 0) (vec-ref rb2 1)))))

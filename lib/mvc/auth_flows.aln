@@ -1,0 +1,1694 @@
+;;; lib/mvc/auth_flows.aln -- Wave 8 Track D turnkey SaaS auth flows (mvc.auth_flows)
+;;; --acr --strict-types. WebAuthn passkeys (ES256, EdDSA), TOTP MFA with step-replay protection and a lockout charged
+;;; before evaluation, generation-pinned single-use recovery codes, independent-factor MFA with assurance-aware
+;;; step-up, OIDC PKCE login and linking (never a step-up factor), privilege changes through the revoke barrier and
+;;; atomic old-sid-pinned session rotation. defauth-tables declares the seven auth tables, defauth generates the
+;;; controller over the single dependency struct, auth-flows-start returns the plain-data AuthSvc and af/auth-rt
+;;; assembles the per-request AuthRt. Subkeys live only in AuthKeys and AuthRt closures, never in a message.
+
+(module mvc.auth_flows
+  (export
+    defauth-tables defauth auth-create-tables
+    AuthCfg make-authcfg AuthTenantHook make-authtenanthook auth-cfg-default auth-cfg-with-hooks
+    authcfg-master-key authcfg-key-id authcfg-prev-master-key authcfg-prev-key-id authcfg-rp-id
+    authcfg-rp-name authcfg-origin authcfg-allow-loopback-http authcfg-uv-policy authcfg-passkey-uv-is-mfa
+    authcfg-require-mfa authcfg-att-policy authcfg-sign-count-regression authcfg-totp-issuer
+    authcfg-mfa-rate authcfg-anon-begin-rate authcfg-auth-begin-rate authcfg-max-challenge-rows
+    authcfg-max-session-rows authcfg-max-anon-revoke-rows authcfg-base-table-id authcfg-default-role
+    authcfg-providers authcfg-oidc-http authcfg-oidc-ca authcfg-oidc-timeout-ms authcfg-tenant-hosts
+    authcfg-login-tenant authcfg-app-hooks authcfg-on-revoke
+    auth-cfg-with-policy auth-cfg-with-oidc auth-cfg-with-caps auth-cfg-add-revoke-hook auth-hook-start
+    AuthKeys AuthRevokeHook AuthSvc authsvc-repo authsvc-jwks AuthRt authrt-svc authrt-cfg
+    authrt-store auth-live-key auth-keys auth-flows-start auth-flows-stop auth-rt auth-jwks-probe passkey-client-js
+    auth-compress-prefix auth-compress-routes auth-log-redact
+    auth-act-session auth-act-passkey-register-begin auth-act-passkey-register-finish auth-act-passkey-login-begin
+    auth-act-passkey-login-finish auth-act-passkey-unsuspend-begin auth-act-passkey-unsuspend-finish
+    auth-act-totp-enroll-begin auth-act-totp-enroll-confirm auth-act-mfa-verify auth-act-recovery-regenerate
+    auth-act-factor-remove auth-act-oidc-start auth-act-oidc-callback auth-act-stepup-begin auth-act-stepup-finish
+    auth-act-logout
+    auth-begin-pending auth-stepup-with-password auth-account-created! auth-set-role! auth-revoke-sid!
+    PasskeyLogin auth-passkey-login-prepare auth-passkey-login-use
+    TotpBatchA auth-totp-enroll-commit auth-totp-enroll-finish
+    auth-assurance-guard auth-step-up-fresh-p auth-step-up-class auth-step-up-pins-a2)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import crypto :as crypto)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as dbs)
+  (import web.types :as wt)
+  (import web.ratelimit_core :as rlc)
+  (import web.client_core :as cc)
+  (import web.client :as wc)
+  (import web.webhook_core :as whc)
+  (import web.compress_core :as cmpc)
+  (import web.oidc :as oidc)
+  (import mvc.core :as core)
+  (import mvc.types :as mvc)
+  (import mvc.params :as params)
+  (import mvc.session :as sess)
+  (import mvc.migrate :as mig)
+  (import mvc.model :as mdl)
+  (import mvc.schema :as schema)
+  (import mvc.controller :as ctrl)
+  (import mvc.app :as app)
+  (import mvc.auth_core :as ac)
+  (import mvc.auth_mfa_core :as mf)
+  (import mvc.auth_oidc :as ao)
+  (import mvc.auth_session :as as)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Configuration, service handle and per-request runtime
+  ;; ---------------------------------------------------------------------------
+
+  ;; Revocation hook re-exported from mvc.auth_session: the pid of an actor speaking AuthRevokeMsg.
+  (type AuthRevokeHook as/AuthRevokeHook)
+
+  ;; Opaque key schedule (never sent in a message).
+  (type AuthKeys ac/AuthKeys)
+
+  ;; Track D configuration. uv-policy is 'required, 'preferred or 'discouraged; att-policy 'none-only or 'ignore-any;
+  ;; sign-count-regression 'step-up-required or 'suspend. login-tenant is pure; the effectful app hooks (email-owner,
+  ;; create-account) and the on-revoke hooks are actors reached by plain-data messages, so no closure is stored and
+  ;; no path needs !dyn.
+  (struct AuthCfg
+    (master-key str) (key-id i64) (prev-master-key (? str)) (prev-key-id i64)
+    (rp-id str) (rp-name str) (origin str) (allow-loopback-http bool)
+    (uv-policy sym) (passkey-uv-is-mfa bool) (require-mfa bool) (att-policy sym) (sign-count-regression sym)
+    (totp-issuer str) (mfa-rate rlc/RatePolicy) (anon-begin-rate rlc/RatePolicy) (auth-begin-rate rlc/RatePolicy)
+    (max-challenge-rows i64) (max-session-rows i64) (max-anon-revoke-rows i64) (base-table-id i64) (default-role str)
+    (providers (list ao/OidcProvider)) (oidc-http cc/ClientCfg) (oidc-ca str) (oidc-timeout-ms i64)
+    (tenant-hosts (list (pair str str))) (login-tenant AuthTenantHook)
+    (app-hooks (? (pid as/AuthAppMsg))) (on-revoke (list (pid as/AuthRevokeMsg))))
+
+  ;; The app's pure login-tenant hook (wrapped so the configuration copies it as plain data).
+  (struct AuthTenantHook (f (fn (mvc/MvcCtx) (? str) !pure)))
+
+  ;; Default login-tenant hook: no tenant.
+  (def- no-tenant ((_c mvc/MvcCtx)) -> (? str) nil)
+
+  ;; Default configuration: UV preferred, passkey-uv-is-mfa, attestation none, step-up on counter regression, the
+  ;; section 5.3 rates and capacities, no providers, the hardened OIDC client limits, no app hooks.
+  (def auth-cfg-default ((master str) (kid i64) (rp-id str) (origin str) (base i64)) -> AuthCfg
+    (make-authcfg master kid nil 0 rp-id rp-id origin nil 'preferred t nil 'none-only 'step-up-required rp-id
+      (rlc/make-ratepolicy "aw8-mfa" 1 60000 5 1 1) (rlc/make-ratepolicy "aw8-anon" 50 1000 200 1 1)
+      (rlc/make-ratepolicy "aw8-auth" 200 1000 400 1 1) 81920 262144 131072 base "member" nil (cc/client-cfg-default) "" 10000
+      nil (make-authtenanthook no-tenant) nil nil))
+
+  ;; Copy of c with the tenant host allowlist, the pure login-tenant hook and the app account actor.
+  (def auth-cfg-with-hooks ((c AuthCfg) (hosts (list (pair str str))) (lt AuthTenantHook) (app (? (pid as/AuthAppMsg))))
+      -> AuthCfg
+    (make-authcfg (authcfg-master-key c) (authcfg-key-id c) (authcfg-prev-master-key c) (authcfg-prev-key-id c) (authcfg-rp-id c)
+      (authcfg-rp-name c) (authcfg-origin c) (authcfg-allow-loopback-http c) (authcfg-uv-policy c) (authcfg-passkey-uv-is-mfa c)
+      (authcfg-require-mfa c) (authcfg-att-policy c) (authcfg-sign-count-regression c) (authcfg-totp-issuer c) (authcfg-mfa-rate c)
+      (authcfg-anon-begin-rate c) (authcfg-auth-begin-rate c) (authcfg-max-challenge-rows c) (authcfg-max-session-rows c)
+      (authcfg-max-anon-revoke-rows c) (authcfg-base-table-id c) (authcfg-default-role c) (authcfg-providers c)
+      (authcfg-oidc-http c) (authcfg-oidc-ca c) (authcfg-oidc-timeout-ms c) hosts lt app (authcfg-on-revoke c)))
+
+  ;; Spawn an on-revoke hook actor around f, for example (lambda (uid sid ep) (live/live-revoke-hook reg uid sid ep)):
+  ;; it answers each revocation with f's verdict and exits with root; pass its pid to auth-cfg-add-revoke-hook.
+  (def (auth-hook-start !e) ((f (fn (i64 (? str) i64) bool !e)) (root (pid sym))) -> (pid as/AuthRevokeMsg) (!actors !try !e)
+    (as/st-hook-start f root))
+
+  ;; Append one on-revoke hook actor (pure; section 4.8): hooks run in order, each answering only after its own acks.
+  (def auth-cfg-add-revoke-hook ((c AuthCfg) (h (pid as/AuthRevokeMsg))) -> AuthCfg
+    (make-authcfg (authcfg-master-key c) (authcfg-key-id c) (authcfg-prev-master-key c) (authcfg-prev-key-id c) (authcfg-rp-id c)
+      (authcfg-rp-name c) (authcfg-origin c) (authcfg-allow-loopback-http c) (authcfg-uv-policy c) (authcfg-passkey-uv-is-mfa c)
+      (authcfg-require-mfa c) (authcfg-att-policy c) (authcfg-sign-count-regression c) (authcfg-totp-issuer c) (authcfg-mfa-rate c)
+      (authcfg-anon-begin-rate c) (authcfg-auth-begin-rate c) (authcfg-max-challenge-rows c) (authcfg-max-session-rows c)
+      (authcfg-max-anon-revoke-rows c) (authcfg-base-table-id c) (authcfg-default-role c) (authcfg-providers c)
+      (authcfg-oidc-http c) (authcfg-oidc-ca c) (authcfg-oidc-timeout-ms c) (authcfg-tenant-hosts c) (authcfg-login-tenant c)
+      (authcfg-app-hooks c) (append (authcfg-on-revoke c) (list h))))
+
+  ;; Copy of c with the assurance and passkey policy, the loopback test flag and the previous key window.
+  (def auth-cfg-with-policy ((c AuthCfg) (uv sym) (uv-mfa bool) (req-mfa bool) (regress sym) (loopback bool) (prev (? str))
+                             (prev-kid i64)) -> AuthCfg
+    (make-authcfg (authcfg-master-key c) (authcfg-key-id c) prev prev-kid (authcfg-rp-id c) (authcfg-rp-name c) (authcfg-origin c)
+      loopback uv uv-mfa req-mfa (authcfg-att-policy c) regress (authcfg-totp-issuer c) (authcfg-mfa-rate c)
+      (authcfg-anon-begin-rate c) (authcfg-auth-begin-rate c) (authcfg-max-challenge-rows c) (authcfg-max-session-rows c)
+      (authcfg-max-anon-revoke-rows c) (authcfg-base-table-id c) (authcfg-default-role c) (authcfg-providers c)
+      (authcfg-oidc-http c) (authcfg-oidc-ca c) (authcfg-oidc-timeout-ms c) (authcfg-tenant-hosts c) (authcfg-login-tenant c)
+      (authcfg-app-hooks c) (authcfg-on-revoke c)))
+
+  ;; Copy of c with OIDC providers, the client configuration (forced hardening applied at start), CA and timeout.
+  (def auth-cfg-with-oidc ((c AuthCfg) (ps (list ao/OidcProvider)) (http cc/ClientCfg) (ca str) (to-ms i64)) -> AuthCfg
+    (make-authcfg (authcfg-master-key c) (authcfg-key-id c) (authcfg-prev-master-key c) (authcfg-prev-key-id c) (authcfg-rp-id c)
+      (authcfg-rp-name c) (authcfg-origin c) (authcfg-allow-loopback-http c) (authcfg-uv-policy c) (authcfg-passkey-uv-is-mfa c)
+      (authcfg-require-mfa c) (authcfg-att-policy c) (authcfg-sign-count-regression c) (authcfg-totp-issuer c) (authcfg-mfa-rate c)
+      (authcfg-anon-begin-rate c) (authcfg-auth-begin-rate c) (authcfg-max-challenge-rows c) (authcfg-max-session-rows c)
+      (authcfg-max-anon-revoke-rows c) (authcfg-base-table-id c) (authcfg-default-role c) ps http ca to-ms
+      (authcfg-tenant-hosts c) (authcfg-login-tenant c) (authcfg-app-hooks c) (authcfg-on-revoke c)))
+
+  ;; Copy of c with capacity bands and the MFA lockout policy.
+  (def auth-cfg-with-caps ((c AuthCfg) (chal i64) (sess i64) (anon i64) (mfa rlc/RatePolicy)) -> AuthCfg
+    (make-authcfg (authcfg-master-key c) (authcfg-key-id c) (authcfg-prev-master-key c) (authcfg-prev-key-id c) (authcfg-rp-id c)
+      (authcfg-rp-name c) (authcfg-origin c) (authcfg-allow-loopback-http c) (authcfg-uv-policy c) (authcfg-passkey-uv-is-mfa c)
+      (authcfg-require-mfa c) (authcfg-att-policy c) (authcfg-sign-count-regression c) (authcfg-totp-issuer c) mfa
+      (authcfg-anon-begin-rate c) (authcfg-auth-begin-rate c) chal sess anon (authcfg-base-table-id c) (authcfg-default-role c)
+      (authcfg-providers c) (authcfg-oidc-http c) (authcfg-oidc-ca c) (authcfg-oidc-timeout-ms c) (authcfg-tenant-hosts c)
+      (authcfg-login-tenant c) (authcfg-app-hooks c) (authcfg-on-revoke c)))
+
+  ;; Plain-data service handle (pids, the repository, the OIDC client handle and validated GCRA parameters; no closure
+  ;; and no key), safe to carry in a BootCell message.
+  (struct AuthSvc (repo mdl/MvcRepo) (maint (pid as/MaintMsg)) (admit (pid as/MaintMsg)) (jwks (? (pid as/JwksMsg)))
+    (client (? wc/Client)) (mfa rlc/GcraParams))
+
+  ;; Per-request runtime assembled inside the actor that uses it.
+  (struct AuthRt (cfg AuthCfg) (keys ac/AuthKeys) (svc AuthSvc) (store as/AuthStore))
+
+  ;; The k_live subkey (D1) of the current master key, usable before boot.
+  (def auth-live-key ((cfg AuthCfg)) -> (res/Result str str)
+    (ac/auth-live-key-derive (authcfg-master-key cfg) (authcfg-key-id cfg)))
+
+  ;; Key checks and every D1 subkey, before boot (all-zero, short or equal-id keys refused).
+  (def auth-keys ((cfg AuthCfg)) -> (res/Result ac/AuthKeys str)
+    (ac/auth-keys-derive (authcfg-master-key cfg) (authcfg-key-id cfg) (authcfg-prev-master-key cfg) (authcfg-prev-key-id cfg)))
+
+  ;; Capacity bands of cfg.
+  (def- caps-of ((c AuthCfg)) -> mf/AuthCaps
+    (mf/make-authcaps (authcfg-max-challenge-rows c) (authcfg-max-session-rows c) (authcfg-max-anon-revoke-rows c)))
+
+  ;; Assemble the per-request AuthRt (pure).
+  (def auth-rt ((cfg AuthCfg) (keys ac/AuthKeys) (s AuthSvc)) -> AuthRt
+    (make-authrt cfg keys s (as/make-authstore (authsvc-repo s) (authcfg-base-table-id cfg) keys (caps-of cfg) (authcfg-default-role cfg)
+                              (authcfg-on-revoke cfg))))
+
+  ;; Store of a runtime.
+  (def- st ((a AuthRt)) -> as/AuthStore (authrt-store a))
+
+  ;; Assurance policy of a runtime.
+  (def- pol ((a AuthRt)) -> ac/AuthPolicy
+    (ac/make-authpolicy (authcfg-passkey-uv-is-mfa (authrt-cfg a)) (authcfg-require-mfa (authrt-cfg a))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Tables (defauth-tables) and boot
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create every auth table inside one migration transaction.
+  (def auth-create-tables ((tx dbs/DbTxn) (schemas (list dbt/TableSchema))) -> (res/Result dbs/DbTxn dbt/DbErr)
+    (if (null schemas) (res/Ok tx)
+      (match (dbs/db-txn-create-table tx (car schemas))
+        ((res/Err e) (res/Err e))
+        ((res/Ok t2) (auth-create-tables t2 (cdr schemas))))))
+
+  ;; Hidden column spec (no permit, never exposed, :secret when s).
+  (def- hcol (name ty s) (if s (list ':col name ty ':permit nil ':expose nil ':secret t) (list ':col name ty ':permit nil ':expose t)))
+
+  ;; (defauth-tables Name :base-table-id N): the seven auth tables (ids N..N+6, N >= 10) as defschema forms with
+  ;; :secret columns, plus Name-table-metas, Name-migration (version) and Name-base-table-id.
+  (defmacro defauth-tables (name &rest opts)
+    (let* ((tail (member ':base-table-id opts)) (base (if (null tail) 900 (nth 1 tail))) (n (str name)))
+      (if (not (and (fixnump base) (>= base 10))) (error "defauth-tables: :base-table-id must be an integer >= 10")
+        `(progn
+           (mvc.schema/defschema auth_user (:table-id ,base) (:pk uid i64 :expose t)
+             ,(hcol 'user-handle 'str t) ,(hcol 'totp-sealed 'str t) ,(hcol 'totp-gen 'i64 nil) ,(hcol 'totp-last-step 'i64 nil)
+             ,(hcol 'totp-enabled 'bool nil) ,(hcol 'fail-tat-ms 'i64 nil) ,(hcol 'factor-gen 'i64 nil) ,(hcol 'factor-count 'i64 nil)
+             ,(hcol 'rc-gen 'i64 nil) (:col dirty-gen i64 :permit () :expose t :index :ordered) ,(hcol 'enroll-only 'bool nil))
+           (mvc.schema/defschema auth_credential (:table-id ,(+ base 1)) (:pk id i64 :auto t :expose t)
+             (:col uid i64 :permit () :expose t :index :ordered) ,(hcol 'cred-hash 'str nil) ,(hcol 'cred-id 'str nil)
+             ,(hcol 'alg 'i64 nil) ,(hcol 'pubkey 'str nil) ,(hcol 'sign-count 'i64 nil) ,(hcol 'be 'bool nil) ,(hcol 'bs 'bool nil)
+             ,(hcol 'uv-init 'bool nil) ,(hcol 'suspended 'bool nil) ,(hcol 'created-at 'i64 nil) ,(hcol 'last-used-at 'i64 nil)
+             (:unique-index cred-hash))
+           (mvc.schema/defschema auth_challenge (:table-id ,(+ base 2)) (:pk id i64 :expose t)
+             ,(hcol 'owner-tag 'str t) ,(hcol 'bind-tag 'str t) ,(hcol 'nonce 'str t) ,(hcol 'purpose 'str nil) ,(hcol 'uid 'i64 nil)
+             ,(hcol 'epoch 'i64 nil) ,(hcol 'chal-hash 'str t) ,(hcol 'sealed 'str t)
+             (:col expires-at i64 :permit () :expose t :index :ordered))
+           (mvc.schema/defschema auth_recovery (:table-id ,(+ base 3)) (:pk id i64 :auto t :expose t)
+             (:col uid i64 :permit () :expose t :index :ordered) ,(hcol 'gen 'i64 nil) ,(hcol 'kid 'i64 nil) ,(hcol 'salt 'str t)
+             ,(hcol 'digest 'str t))
+           (mvc.schema/defschema auth_identity (:table-id ,(+ base 4)) (:pk id i64 :auto t :expose t)
+             ,(hcol 'id-hash 'str nil) ,(hcol 'issuer 'str nil) (:col uid i64 :permit () :expose t :index :ordered)
+             ,(hcol 'linked-at 'i64 nil) (:unique-index id-hash))
+           (mvc.schema/defschema auth_session (:table-id ,(+ base 5)) (:pk id i64 :expose t)
+             ,(hcol 'owner-tag 'str t) ,(hcol 'first-class 'str nil) ,(hcol 'first-cred 'str nil) ,(hcol 'first-uv 'bool nil)
+             ,(hcol 'first-regressed 'bool nil) ,(hcol 'revoked 'bool nil) ,(hcol 'anon-revoke 'bool nil)
+             (:col expires-at i64 :permit () :expose t :index :ordered))
+           (mvc.schema/defschema auth_counter (:table-id ,(+ base 6)) (:pk id i64 :expose t) ,(hcol 'rows 'i64 nil))
+           (def ,(sym (cat n "-base-table-id")) () -> i64 ,base)
+           (def ,(sym (cat n "-schemas")) () -> (list db.types/TableSchema)
+             (list (auth_user-schema) (auth_credential-schema) (auth_challenge-schema) (auth_recovery-schema)
+                   (auth_identity-schema) (auth_session-schema) (auth_counter-schema)))
+           (def ,(sym (cat n "-table-metas")) () -> (list mvc.model/TableMeta)
+             (list (mvc.model/make-tablemeta (auth_user-schema) (auth_user-unique-cols) nil)
+                   (mvc.model/make-tablemeta (auth_credential-schema) (auth_credential-unique-cols) nil)
+                   (mvc.model/make-tablemeta (auth_challenge-schema) (auth_challenge-unique-cols) nil)
+                   (mvc.model/make-tablemeta (auth_recovery-schema) (auth_recovery-unique-cols) nil)
+                   (mvc.model/make-tablemeta (auth_identity-schema) (auth_identity-unique-cols) nil)
+                   (mvc.model/make-tablemeta (auth_session-schema) (auth_session-unique-cols) nil)
+                   (mvc.model/make-tablemeta (auth_counter-schema) (auth_counter-unique-cols) nil)))
+           (def ,(sym (cat n "-migration")) ((version i64)) -> mvc.migrate/MigrationDef
+             (mvc.migrate/make-migrationdef version "aw8-auth-tables" ,(cat "aw8-auth-tables-v1-" (str base))
+               (lambda ((tx db.store/DbTxn)) -> (result/Result db.store/DbTxn db.types/DbErr)
+                 (mvc.auth_flows/auth-create-tables tx (,(sym (cat n "-schemas")))))))))))
+
+  ;; Expected table names, in id order.
+  (def- table-names () -> (list str)
+    (list "auth_user" "auth_credential" "auth_challenge" "auth_recovery" "auth_identity" "auth_session" "auth_counter"))
+
+  ;; nil when tables base..base+6 exist with the expected names, else the error.
+  (def- tables-error ((repo mdl/MvcRepo) (base i64) (names (list str))) -> (? str) (!io !actors)
+    (if (null names) nil
+      (match (mdl/repo-table-info repo base)
+        ((res/Err _) (cat "auth: table " (str base) " missing"))
+        ((res/Ok info)
+         (let ((sc (mdl/repotableinfo-schema info)))
+           (if (or (null sc) (not (equal (dbt/tableschema-name sc) (car names)))) (cat "auth: table " (str base) " is not " (car names))
+             (tables-error repo (fx+ base 1) (cdr names))))))))
+
+  ;; nil when every provider passes boot validation.
+  (def- providers-error ((ps (list ao/OidcProvider)) (origin str) (pol whc/SsrfPolicy) (n i64)) -> (? str)
+    (cond ((null ps) nil) ((fx> n 16) "auth: at most 16 providers")
+          (t (let ((e (ao/oidc-provider-error (car ps) origin pol))) (if (null e) (providers-error (cdr ps) origin pol (fx+ n 1)) e)))))
+
+  ;; The OIDC client configuration with the forced hardening (no redirects, no retries, 64 KiB bodies).
+  (def- oidc-http-cfg ((c AuthCfg)) -> cc/ClientCfg
+    (let ((h (authcfg-oidc-http c)))
+      (cc/make-clientcfg 0 0 (cc/clientcfg-retry-base-ms h) (cc/clientcfg-retry-cap-ms h) (authcfg-oidc-timeout-ms c)
+        (cc/clientcfg-max-header-bytes h) 65536 (cc/clientcfg-max-req-body-bytes h) (cc/clientcfg-allowed-ports h)
+        (cc/clientcfg-allow-http-for-test h) (cc/clientcfg-extra-blocked-cidrs h) (cc/clientcfg-sensitive-headers h)
+        (cc/clientcfg-breaker-threshold h) (cc/clientcfg-breaker-cooldown-ms h) (cc/clientcfg-breaker-probes h)
+        (cc/clientcfg-workers h) (cc/clientcfg-queue h) (cc/clientcfg-max-queued-bytes h) (cc/clientcfg-max-origins h)
+        (cc/clientcfg-max-origins-per-scope h) (cc/clientcfg-conns-per-origin h) (cc/clientcfg-idle-ms h))))
+
+  ;; True iff every byte of s from i is an ASCII digit.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (if (fx>= i (len s)) t (let ((b (byte s i))) (if (and (fx>= b 48) (fx<= b 57)) (digits-p s (fx+ i 1)) nil))))
+
+  ;; True iff o is exactly http://127.0.0.1 or http://127.0.0.1:<1..5 digits> (the loopback test origin).
+  (def- loopback-origin-p ((o str)) -> bool
+    (let ((pfx "http://127.0.0.1:"))
+      (or (equal o "http://127.0.0.1")
+          (and (fx> (len o) (len pfx)) (fx<= (len o) (fx+ (len pfx) 5)) (string-eq-at o 0 pfx) (digits-p o (len pfx))))))
+
+  ;; True iff every capacity band is a positive multiple of 16.
+  (def- caps-ok-p ((c AuthCfg)) -> bool
+    (let ((ch (authcfg-max-challenge-rows c)) (se (authcfg-max-session-rows c)) (an (authcfg-max-anon-revoke-rows c)))
+      (and (fx= (fxmod ch 16) 0) (fx= (fxmod se 16) 0) (fx= (fxmod an 16) 0) (fx>= ch 16) (fx>= se 16) (fx>= an 16))))
+
+  ;; nil when cfg (origin, rp-id, capacities, timeout, role, providers) is acceptable.
+  (def- cfg-error ((c AuthCfg)) -> (? str)
+    (let* ((o (authcfg-origin c)) (h (authcfg-oidc-http c))
+           (pol (whc/make-ssrfpolicy (cc/clientcfg-allow-http-for-test h) (cc/clientcfg-allowed-ports h) (cc/clientcfg-extra-blocked-cidrs h)
+                  0 (cc/clientcfg-allow-http-for-test h))))
+      (cond
+        ((not (or (string-eq-at o 0 "https://") (and (authcfg-allow-loopback-http c) (loopback-origin-p o))))
+         "auth: origin must be https:// (loopback http only under the test flag)")
+        ((not (ac/wa-origin-rp-ok-p o (authcfg-rp-id c))) "auth: origin host must equal rp-id or end with .rp-id")
+        ((not (caps-ok-p c)) "auth: capacities must be positive multiples of 16")
+        ((equal (authcfg-default-role c) "") "auth: default-role must be non-empty")
+        ((or (fx< (authcfg-oidc-timeout-ms c) 100) (fx> (authcfg-oidc-timeout-ms c) 10000)) "auth: oidc-timeout-ms must be 100..10000")
+        (t (providers-error (authcfg-providers c) o pol 1)))))
+
+  ;; GCRA parameters of one begin-admission policy.
+  (def- begin-params ((p rlc/RatePolicy)) -> (res/Result rlc/GcraParams str) (mf/auth-mfa-params p))
+
+  ;; Start Track D: validate cfg, check the seven tables, start the begin-admission and maintenance actors and (with
+  ;; providers) the OIDC client and JWKS cache; any failure stops what was started.
+  (def auth-flows-start ((cfg AuthCfg) (keys ac/AuthKeys) (repo mdl/MvcRepo) (root (pid sym)))
+      -> (res/Result AuthSvc str) (!io !actors !fs-ro !try)
+    (let ((ce (cfg-error cfg)))
+      (if (not (null ce)) (res/Err ce)
+        (let ((te (tables-error repo (authcfg-base-table-id cfg) (table-names))))
+          (if (not (null te)) (res/Err te)
+            (start-actors cfg keys repo root))))))
+
+  ;; Second half of start: the actors.
+  (def- start-actors ((cfg AuthCfg) (keys ac/AuthKeys) (repo mdl/MvcRepo) (root (pid sym))) -> (res/Result AuthSvc str)
+      (!io !actors !fs-ro !try)
+    (match (mf/auth-mfa-params (authcfg-mfa-rate cfg))
+      ((res/Err e) (res/Err e))
+      ((res/Ok mp)
+       (match (begin-params (authcfg-anon-begin-rate cfg))
+         ((res/Err e) (res/Err e))
+         ((res/Ok pa)
+          (match (begin-params (authcfg-auth-begin-rate cfg))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pu)
+             (let* ((store (as/make-authstore repo (authcfg-base-table-id cfg) keys (caps-of cfg) (authcfg-default-role cfg)
+                             (authcfg-on-revoke cfg)))
+                    (m (as/maint-start store root)) (ad (as/admit-start pa pu root)))
+               (if (null (authcfg-providers cfg)) (res/Ok (make-authsvc repo m ad nil nil mp))
+                 (match (wc/client-start (oidc-http-cfg cfg) (authcfg-oidc-ca cfg))
+                   ((res/Err e) (as/maint-stop m 1000) (as/maint-stop ad 1000) (res/Err e))
+                   ((res/Ok c) (res/Ok (make-authsvc repo m ad (as/jwks-start c (authcfg-providers cfg) (authcfg-oidc-timeout-ms cfg) root)
+                                         c mp)))))))))))))
+
+  ;; Idempotent stop of every actor and the client within deadline-ms.
+  (def auth-flows-stop ((s AuthSvc) (deadline-ms i64)) -> bool (!io !actors !try)
+    (let* ((a (as/maint-stop (authsvc-maint s) deadline-ms)) (ad (as/maint-stop (authsvc-admit s) deadline-ms))
+           (j (let ((p (authsvc-jwks s))) (if (null p) t (as/jwks-stop p deadline-ms))))
+           (c (let ((cl (authsvc-client s))) (if (null cl) t (wc/client-stop cl deadline-ms)))))
+      (and a ad j c)))
+
+  ;; JWKS slot of provider p: (state . fetcher pid) ('none without providers).
+  (def auth-jwks-probe ((s AuthSvc) (p str)) -> (pair sym (? (pid sym))) (!io !actors !try)
+    (let ((j (authsvc-jwks s))) (if (null j) (cons 'none nil) (as/jwks-probe j p))))
+
+  ;; The /auth path prefix that apps classify CompressNever in their Wave 7 route set.
+  (def auth-compress-prefix () -> str "/auth")
+
+  ;; The Wave 7 compression route for /auth: CompressNever (every /auth response is secret-bearing).
+  (def auth-compress-routes () -> (list cmpc/CompressRoute) (list (cmpc/make-compressroute (auth-compress-prefix) (cmpc/CompressNever) nil)))
+
+  ;; Access-log redaction: the path of an /auth request with code, state and secret query parameters dropped.
+  (def auth-log-redact ((path str) (query str)) -> str
+    (cond
+      ((string-eq-at path 0 "/auth") path)
+      ((equal query "") path)
+      (t (cat path "?" query))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Responses and request helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Secret-bearing JSON response (private, no-store), optionally carrying the rotated session.
+  (def- jout ((status i64) (body str) (sd (? mvc/SessionData))) -> mvc/MvcResp
+    (mvc/make-mvcresp (sess/session-cache-private (wt/resp-json status body)) sd (mvc/FlashNone)))
+
+  ;; Fixed error body {"error": code}.
+  (def- jerr ((status i64) (code str)) -> mvc/MvcResp (jout status (cat "{\"error\":" (json/quote-str code) "}") nil))
+
+  ;; Fixed error for a state-machine status.
+  (def- serr ((status i64)) -> mvc/MvcResp
+    (jerr status (cond ((fx= status 400) "bad_request") ((fx= status 401) "unauthorized") ((fx= status 403) "forbidden")
+                       ((fx= status 409) "conflict") ((fx= status 429) "locked") ((fx= status 500) "internal")
+                       ((fx= status 502) "upstream") (t "unavailable"))))
+
+  ;; {"ok":true,"rotated":true,...} carrying the new session.
+  (def- rotated ((s2 mvc/SessionData) (extra str)) -> mvc/MvcResp
+    (jout 200 (cat "{\"ok\":true,\"rotated\":true" extra "}") s2))
+
+  ;; 303 redirect to a local target carrying the new session (nil keeps the session).
+  (def- see-other ((loc str) (s2 (? mvc/SessionData))) -> mvc/MvcResp
+    (mvc/make-mvcresp (sess/session-cache-private (wt/resp-with-header (wt/resp-text 303 "") "Location" loc)) s2 (mvc/FlashNone)))
+
+  ;; Raw request body bytes.
+  (def- body-of ((ctx mvc/MvcCtx)) -> str
+    (match (wt/webreq-body (mvc/mvcctx-req ctx)) ((wt/ReqBytes b) b) (_ "")))
+
+  ;; Body parameter k ("" when absent or ambiguous).
+  (def- param ((ctx mvc/MvcCtx) (k str)) -> str
+    (match (params/ctx-body-param ctx k) ((res/Ok v) (if (null v) "" v)) ((res/Err _) "")))
+
+  ;; Session data of a request.
+  (def- sdata ((ctx mvc/MvcCtx)) -> mvc/SessionData (mvc/mvcctx-session ctx))
+
+  ;; Verified uid of a request (0 when anonymous).
+  (def- uid-of ((ctx mvc/MvcCtx)) -> i64 (if (null (mvc/mvcctx-user ctx)) 0 (mvc/sessiondata-uid (sdata ctx))))
+
+  ;; Session id of a request.
+  (def- sid-of ((ctx mvc/MvcCtx)) -> str (mvc/sessiondata-sid (sdata ctx)))
+
+  ;; Request clock (Unix seconds).
+  (def- now-of ((ctx mvc/MvcCtx)) -> i64 (wt/reqenv-now-unix (mvc/mvcctx-env ctx)))
+
+  ;; Persistent lockout uses Unix milliseconds, never the request's monotonic uptime.
+  (def- lockout-now ((ctx mvc/MvcCtx)) -> i64 (fx* (now-of ctx) 1000))
+
+  ;; True iff the configured UV policy is 'required.
+  (def- uv-req ((a AuthRt)) -> bool (eq (authcfg-uv-policy (authrt-cfg a)) 'required))
+
+  ;; Table id of offset off.
+  (def- tid ((a AuthRt) (off i64)) -> i64 (fx+ (authcfg-base-table-id (authrt-cfg a)) off))
+
+  ;; A user row with the listed fields replaced (handle and ver kept).
+  (def- u-mod ((u mf/UserRow) (totp str) (tgen i64) (tlast i64) (ton bool) (fail i64) (fgen i64) (fcount i64) (rcgen i64)
+               (dirty i64) (enroll bool)) -> mf/UserRow
+    (mf/make-userrow (mf/userrow-uid u) (mf/userrow-handle u) totp tgen tlast ton fail fgen fcount rcgen dirty enroll (mf/userrow-ver u)))
+
+  ;; u with a new failure TAT (lockout charge or refund).
+  (def- u-fail ((u mf/UserRow) (fail i64)) -> mf/UserRow
+    (u-mod u (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u) (mf/userrow-ton u) fail (mf/userrow-fgen u)
+      (mf/userrow-fcount u) (mf/userrow-rcgen u) (mf/userrow-dirty u) (mf/userrow-enroll u)))
+
+  ;; u at version v.
+  (def- u-ver ((u mf/UserRow) (v i64)) -> mf/UserRow
+    (mf/make-userrow (mf/userrow-uid u) (mf/userrow-handle u) (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u)
+      (mf/userrow-ton u) (mf/userrow-fail u) (mf/userrow-fgen u) (mf/userrow-fcount u) (mf/userrow-rcgen u) (mf/userrow-dirty u)
+      (mf/userrow-enroll u) v))
+
+  ;; u with a fresh 16-byte user handle when it has none (lazy creation), or nil on a CSPRNG failure.
+  (def- u-handle ((u mf/UserRow)) -> (? mf/UserRow) (!fs-ro !try)
+    (if (not (equal (mf/userrow-handle u) "")) u
+      (let ((h (as/st-rand 16)))
+        (if (null h) nil
+          (mf/make-userrow (mf/userrow-uid u) h (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u) (mf/userrow-ton u)
+            (mf/userrow-fail u) (mf/userrow-fgen u) (mf/userrow-fcount u) (mf/userrow-rcgen u) (mf/userrow-dirty u)
+            (mf/userrow-enroll u) (mf/userrow-ver u))))))
+
+  ;; CAS plan of the auth_user row from old's version to next.
+  (def- user-cas ((a AuthRt) (old mf/UserRow) (next mf/UserRow)) -> mf/Plan
+    (mf/plan-user-cas (mf/plan-empty) (authcfg-base-table-id (authrt-cfg a)) (mf/userrow-ver old) next))
+
+  ;; The current auth_user row of uid (503 on a read failure).
+  (def- user-of ((a AuthRt) (uid i64)) -> (res/Result mf/UserRow i64) (!io !actors)
+    (match (as/st-user (st a) uid) ((res/Ok u) (res/Ok u)) ((res/Err _) (res/Err 503))))
+
+  ;; Maximum WebAuthn passkeys registered per user (matches the 32-entry excludeCredentials/allowCredentials cap).
+  (def- MAX-PASSKEYS () -> i64 32)
+
+  ;; Rows of an ordered uid index (credentials or recovery codes), at most limit; Err 503 on storage failure.
+  (def- rows-of-uid ((a AuthRt) (off i64) (idx str) (uid i64) (limit i64)) -> (res/Result (list dbt/DbRow) i64) (!io !actors)
+    (match (as/st-index (st a) (mdl/SubIndexRangeAsc (tid a off) idx (dbt/DbInt uid) (dbt/DbInt uid) limit))
+      ((res/Ok rs) (res/Ok rs))
+      ((res/Err _) (res/Err 503))))
+
+  ;; Credential ids of a row list (suspended ones only when susp).
+  (def- cred-ids ((rs (list dbt/DbRow)) (susp bool) (acc (list str))) -> (list str)
+    (if (null rs) (reverse acc)
+      (cred-ids (cdr rs) susp (if (or (not susp) (mf/dv-bool (car rs) (mf/CC-SUSP))) (cons (mf/dv-str (car rs) (mf/CC-ID)) acc) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Recovery codes, lockout and TOTP evaluation (section 5.5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ten fresh recovery codes for uid at gen: (display codes . plan inserting their rows); nil on a CSPRNG failure.
+  (def- gen-codes ((a AuthRt) (uid i64) (gen i64) (i i64) (codes (list str)) (p mf/Plan)) -> (? (pair (list str) mf/Plan)) (!fs-ro !try)
+    (if (fx>= i 10) (cons (reverse codes) p)
+      (let ((b (as/st-rand 10)) (salt (as/st-rand 16)) (cur (ac/authkeys-cur (authrt-keys a))) (t0 (tid a (mf/T-RC))))
+        (if (or (null b) (null salt)) nil
+          (match (mf/rc-code-from-bytes b)
+            ((res/Err _) nil)
+            ((res/Ok code)
+             (let ((row (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbInt uid) (dbt/DbInt gen) (dbt/DbInt (ac/authkeyset-kid cur))
+                                              (dbt/DbText salt) (dbt/DbText (mf/rc-digest (ac/authkeyset-rc cur) uid gen salt code))
+                                              (dbt/DbInt 1)))))
+               (gen-codes a uid gen (fx+ i 1) (cons (mf/rc-display code) codes) (mf/plan-add-op p (mf/PPut t0 row t0))))))))))
+
+  ;; Pinned deletes of every recovery row of uid observed in the Writer snapshot.
+  (def- del-codes ((a AuthRt) (rs (list dbt/DbRow)) (p mf/Plan)) -> mf/Plan
+    (if (null rs) p
+      (let ((r (car rs)) (t0 (tid a (mf/T-RC))))
+        (del-codes a (cdr rs) (mf/plan-add-op (mf/plan-add-pre p (mf/make-ppre t0 (dbt/dbrow-pk r) (mf/dv-int r (mf/RK-VER)) -1 (dbt/DbNull)))
+                                (mf/PDel t0 (dbt/dbrow-pk r)))))))
+
+  ;; JSON array of display codes.
+  (def- codes-json ((cs (list str)) (acc str)) -> str
+    (if (null cs) (cat acc "]") (codes-json (cdr cs) (cat acc (if (equal acc "[") "" ",") (json/quote-str (car cs))))))
+
+  ;; Lockout steps 1..3: commit this request's GCRA charge before any evaluation; Ok (row after the charge . X), or
+  ;; Err 429 (denied without evaluation, or two lost CAS races) / 503.
+  (def- charge ((a AuthRt) (uid i64) (now-ms i64) (tries i64)) -> (res/Result (pair mf/UserRow i64) i64) (!io !actors !fs-ro !try)
+    (match (user-of a uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok u0)
+       (let ((u (u-handle u0)))
+         (if (or (null u) (not (mf/user-row-bump u))) (res/Err 503)
+           (match (mf/lockout-charge (authsvc-mfa (authrt-svc a)) (mf/userrow-fail u) now-ms)
+             ((mf/LkDeny _) (res/Err 429))
+             ((mf/LkCharge x)
+              (match (as/st-run (st a) (user-cas a u (u-fail u x)))
+                ((res/Ok _) (res/Ok (cons (u-ver (u-fail u x) (fx+ (mf/userrow-ver u) 1)) x)))
+                ((res/Err _) (if (fx< tries 2) (charge a uid now-ms (fx+ tries 1)) (res/Err 429)))))))))))
+
+  ;; Evaluate a TOTP code after the charge: Ok the success row (refund, last step, re-seal under current when the
+  ;; envelope was opened with prev); Err 401 (malformed code, no match or replay), 500 (envelope/clock error) or 503
+  ;; (a re-seal whose CSPRNG draw failed: totp-gen is never bumped over the old ciphertext, D21).
+  (def- totp-eval ((a AuthRt) (u mf/UserRow) (x i64) (code str) (now i64) (now-ms i64)) -> (res/Result mf/UserRow i64) (!fs-ro !try)
+    (if (or (not (mf/userrow-ton u)) (not (mf/totp-code-shape-p code))) (res/Err 401)
+      (match (ac/auth-totp-open (authrt-keys a) (mf/userrow-uid u) (mf/userrow-tgen u) (mf/userrow-totp u))
+        ((res/Err _) (res/Err 500))
+        ((res/Ok op)
+         (match (mf/totp-match-step (cdr op) now code)
+           ((res/Err _) (res/Err 500))
+           ((res/Ok m)
+            (if (not (mf/totp-accept-p m (mf/userrow-tlast u))) (res/Err 401)
+              (let* ((fail (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x now-ms))
+                     (n (if (car op) (as/st-rand 12) ""))
+                     (env (cond ((not (car op)) (res/Ok (mf/userrow-totp u))) ((null n) (res/Err "rng"))
+                                (t (ac/auth-totp-seal (authrt-keys a) (mf/userrow-uid u) (fx+ (mf/userrow-tgen u) 1) n (cdr op))))))
+                (match env
+                  ((res/Err _) (res/Err (if (null n) 503 500)))
+                  ((res/Ok e2)
+                   (res/Ok (u-mod u e2 (if (car op) (fx+ (mf/userrow-tgen u) 1) (mf/userrow-tgen u)) m t fail (mf/userrow-fgen u)
+                             (mf/userrow-fcount u) (mf/userrow-rcgen u) (mf/userrow-dirty u) (mf/userrow-enroll u)))))))))))))
+
+  ;; A verified second-factor attempt: its factor, the success write (CAS on the charged version) and the lockout
+  ;; step 5 retry describing that write.
+  (struct Attempt (f ac/Factor) (plan mf/Plan) (lk as/LkRetry))
+
+  ;; Evaluate a recovery code after the charge: every current-generation row compared (no early exit); Ok the refunded
+  ;; user CAS with the matched row's pinned delete; Err 401 (no match, malformed), 500 (11 rows: invariant), or 503.
+  (def- rc-eval ((a AuthRt) (u mf/UserRow) (x i64) (code str) (now-ms i64)) -> (res/Result Attempt i64) (!io !actors)
+    (let ((uid (mf/userrow-uid u)) (nc (mf/rc-normalize code)))
+      (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rs)
+         (cond
+           ((fx>= (len rs) 11) (res/Err 500))
+           ((null nc) (res/Err 401))
+           (t (let* ((rows (mf/rc-rows-of rs nil)) (pk (mf/rc-match (authrt-keys a) uid (mf/userrow-rcgen u) rows nc)))
+                (if (fx< pk 0) (res/Err 401)
+                  (res/Ok (make-attempt (ac/make-factor 'recovery "" nil nil)
+                            (mf/plan-merge (user-cas a u (u-fail u (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x now-ms)))
+                              (del-codes a (keep-pk rs pk nil) (mf/plan-empty)))
+                            (as/LkRc uid (mf/userrow-ver u) (mf/userrow-rcgen u) pk)))))))))))
+
+  ;; The rows of rs whose pk is pk.
+  (def- keep-pk ((rs (list dbt/DbRow)) (pk i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null rs) acc (keep-pk (cdr rs) pk (if (fx= (dbt/dbrow-pk (car rs)) pk) (cons (car rs) acc) acc))))
+
+  ;; A TOTP or recovery attempt for uid ("totp" or "recovery"): the charge, then the evaluation; Ok the attempt (its
+  ;; success write under the CAS on the charged version), Err the status (the charge stands).
+  (def- second-attempt ((a AuthRt) (ctx mvc/MvcCtx) (uid i64)) -> (res/Result Attempt i64) (!io !actors !fs-ro !try)
+    (let ((kind (param ctx "kind")) (code (param ctx "code")))
+      (if (not (or (equal kind "totp") (equal kind "recovery"))) (res/Err 400)
+        (match (charge a uid (lockout-now ctx) 0)
+          ((res/Err e) (res/Err e))
+          ((res/Ok cu)
+           (let ((u (car cu)))
+             (if (equal kind "totp")
+               (match (totp-eval a u (cdr cu) code (now-of ctx) (lockout-now ctx))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok n)
+                  (res/Ok (make-attempt (ac/make-factor 'totp "" nil nil) (user-cas a u n)
+                            (as/LkTotp uid (mf/userrow-ver u) (mf/userrow-tgen u) (mf/userrow-tlast n)
+                              (if (fx= (mf/userrow-tgen n) (mf/userrow-tgen u)) nil (mf/userrow-totp n)) (mf/userrow-tgen n))))))
+               (rc-eval a u (cdr cu) code (lockout-now ctx)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. The state machine glue: login, completion, step-up and the privilege-change protocol (section 5.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rotate the request's session to (uid, epoch): pin the epoch, consume pending, write the S2 rows and extra (whose
+  ;; lockout success write lk describes).
+  (def- rotate ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (epoch i64) (pending (? mf/ChalObs)) (first (? ac/Factor))
+                (specs (list (tuple str i64 i64 str i64))) (extra mf/Plan) (lk as/LkRetry)) -> (res/Result mvc/SessionData i64)
+      (!io !actors !fs-ro !try)
+    (as/st-rotate (st a) (sdata ctx) (mvc/mvcctx-entropy ctx) (now-of ctx) uid epoch t pending first specs extra lk))
+
+  ;; The enroll grace row spec of a login whose account has no second factor.
+  (def- grace-specs ((uid i64) (epoch i64) (fc i64)) -> (list (tuple str i64 i64 str i64))
+    (if (fx= fc 0) (list (vec "enroll" uid epoch "" 300)) nil))
+
+  ;; enroll-only = t write (lazy creation) for rows 1 and 3 under require-mfa, else an empty plan.
+  (def- enroll-only-plan ((a AuthRt) (u mf/UserRow) (enroll bool)) -> (? mf/Plan) (!fs-ro !try)
+    (if (not enroll) (mf/plan-empty)
+      (let ((h (u-handle u)))
+        (if (null h) nil
+          (user-cas a u (u-mod h (mf/userrow-totp h) (mf/userrow-tgen h) (mf/userrow-tlast h) (mf/userrow-ton h) (mf/userrow-fail h)
+                          (mf/userrow-fgen h) (mf/userrow-fcount h) (mf/userrow-rcgen h) (mf/userrow-dirty h) t))))))
+
+  ;; Row 1 (and row 3 through signup): a verified first factor f of uid at epoch (0 = read or install it). Row 3 is for
+  ;; a newly created account, so a signup of an account that already has a second factor is refused (409): it would
+  ;; otherwise authenticate at assurance 1 without that factor.
+  (def- login-first ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (f ac/Factor) (epoch0 i64) (ev ac/AuthEvent)) -> (res/Result mvc/MvcResp i64)
+      (!io !actors !fs-ro !try)
+    (login-first-pinned a ctx uid f epoch0 ev (mf/plan-empty)))
+
+  ;; Commit the first factor's write and authority with the pending insert or session rotation.
+  (def- login-first-pinned ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (f ac/Factor) (epoch0 i64) (ev ac/AuthEvent) (extra mf/Plan))
+      -> (res/Result mvc/MvcResp i64) (!io !actors !fs-ro !try)
+    (match (if (fx> epoch0 0) (res/Ok epoch0) (as/st-epoch-ensure (st a) uid))
+      ((res/Err _) (res/Err 503))
+      ((res/Ok epoch)
+       (match (user-of a uid)
+         ((res/Err e) (res/Err e))
+         ((res/Ok u)
+          (let ((fc (mf/userrow-fcount u)) (signup (match ev ((ac/EvSignup) t) (_ nil))))
+            (if (and signup (fx> fc 0)) (res/Err 409)
+              (match (ac/auth-transition (pol a) (ac/StAnonymous) (if signup ev (ac/EvLogin f fc)))
+                ((ac/NxAuthenticated asr enroll)
+                 (let ((x (enroll-only-plan a u enroll)))
+                   (if (null x) (res/Err 503)
+                     (match (rotate a ctx uid epoch nil f (grace-specs uid epoch fc) (mf/plan-merge extra x) (as/LkNone))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr) (if enroll ",\"enroll_only\":true" "")))))))))
+                ((ac/NxPending first) (pending-begin a ctx uid epoch first extra))
+                (_ (res/Err 401))))))))))
+
+  ;; Enter Pending under the SID and epoch fences, atomically with any first-factor write.
+  (def- pending-begin ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (epoch i64) (first ac/Factor) (extra mf/Plan)) -> (res/Result mvc/MvcResp i64)
+      (!io !actors !fs-ro !try)
+    (match (as/st-fence (st a) (sid-of ctx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok fence)
+       (let ((sealed (ac/auth-factor-encode first 1))
+             (pins (mf/plan-epoch-pin fence (mig/MVC-TBL-USER-EPOCHS) uid epoch)))
+         (match (as/st-begin (st a) "pending" (sid-of ctx) uid epoch "" (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok sealed))
+                  (fx+ (now-of ctx) 300) (mf/plan-merge pins extra))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (res/Ok (jout 200 "{\"ok\":true,\"pending\":true}" nil))))))))
+
+  ;; Pinned consume of the pending row exactly as it was read (no re-read, so a replacement is never deleted).
+  (def- drop-pending ((a AuthRt) (ctx mvc/MvcCtx) (pend mf/ChalObs)) -> bool (!io !actors)
+    (match (as/st-consume-obs (st a) "pending" (sid-of ctx) pend 0 0 (now-of ctx)) ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Row 2: complete a Pending login with f2 (pair-ok), consuming pending in the rotation batch with extra (whose
+  ;; lockout success write lk describes).
+  (def- complete ((a AuthRt) (ctx mvc/MvcCtx) (pend mf/ChalObs) (f2 ac/Factor) (extra mf/Plan) (lk as/LkRetry)) -> (res/Result mvc/MvcResp i64)
+      (!io !actors !fs-ro !try)
+    (let ((fa (ac/auth-factor-decode (mf/chalobs-sealed pend))) (uid (mf/chalobs-uid pend)))
+      (match (as/st-epoch (st a) uid)
+        ((res/Err _) (res/Err 503))
+        ((res/Ok ep)
+         (cond
+           ((or (null fa) (null ep) (not (fx= (car ep) (mf/chalobs-epoch pend))))
+            (progn (drop-pending a ctx pend) (res/Err 401)))
+           (t (match (ac/auth-transition (pol a) (ac/StPending (car fa)) (ac/EvComplete f2))
+                ((ac/NxAuthenticated asr _)
+                 (match (user-of a uid)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok u)
+                    (match (rotate a ctx uid (mf/chalobs-epoch pend) pend (car fa) (grace-specs uid (mf/chalobs-epoch pend) (mf/userrow-fcount u))
+                             extra lk)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr)))))))))
+                (_ (res/Err 401)))))))))
+
+  ;; Row 4: a fresh step-up factor f; the marker (factor-class, assurance) is written for the new sid by the rotation.
+  (def- stepup-done ((a AuthRt) (ctx mvc/MvcCtx) (f ac/Factor) (extra mf/Plan) (lk as/LkRetry)) -> (res/Result mvc/MvcResp i64)
+      (!io !actors !fs-ro !try)
+    (match (as/st-slot (st a) (sid-of ctx))
+      ((res/Err _) (res/Err 503))
+      ((res/Ok slot)
+       (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
+         (let ((rec (if (null slot) nil (mf/slotobs-first slot))) (uid (uid-of ctx)) (ep (mvc/sessiondata-epoch (sdata ctx))))
+           (match (ac/auth-transition (pol a) (ac/StAuthenticated 1) (ac/EvStepUp rec f))
+             ((ac/NxMarker asr)
+              (match (rotate a ctx uid ep nil nil (list (vec "stepup-ok" uid ep (ac/auth-factor-encode f asr) 300)) extra lk)
+                ((res/Err e) (res/Err e))
+                ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr) ",\"class\":" (json/quote-str (str (ac/factor-class f)))))))))
+             (_ (res/Err 401))))))))
+
+  ;; Privilege-change outcomes distinguish pre-commit refusal, post-commit repair failure, and a repaired change
+  ;; superseded by a concurrent epoch bump. Only a completed change can return a replacement session.
+  (data PrivOut (PrivOk (s2 (? mvc/SessionData)) (epoch i64)) (PrivPre (status i64)) (PrivPost (status i64)) (PrivSuperseded))
+
+  ;; The {"ok":true} (or rotated) response of a privilege change, else the fixed error of its status.
+  (def- priv-resp ((o PrivOut)) -> mvc/MvcResp
+    (match o
+      ((PrivOk s2 _) (if (null s2) (jout 200 "{\"ok\":true}" nil) (rotated s2 "")))
+      ((PrivPre e) (serr e))
+      ((PrivPost e) (serr e))
+      ((PrivSuperseded) (serr 401))))
+
+  ;; Privilege-change step 0 (section 5.7): the auth_user row of uid read only after an earlier dirty generation was
+  ;; repaired, so Batch A is built on the repaired row (never a stale row-ver or epoch); 503 when the repair fails
+  ;; or a dirty generation remains.
+  (def- step0 ((a AuthRt) (uid i64)) -> (res/Result mf/UserRow i64) (!io !actors !try)
+    (match (user-of a uid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok u)
+       (if (fx= (mf/userrow-dirty u) 0) (res/Ok u)
+         (match (as/st-repair (st a) uid (mf/userrow-dirty u))
+           ((res/Err _) (res/Err 503))
+           ((res/Ok _) (match (user-of a uid)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok u2) (if (fx= (mf/userrow-dirty u2) 0) (res/Ok u2) (res/Err 503))))))))))
+
+  ;; Steps 2..5 after Batch A committed generation gen for uid: Barrier B, the rotation of an authenticated actor's
+  ;; own session to e' (step 3), the hooks and Batch C. A superseding epoch bump is repaired without rotation.
+  (def- priv-change ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (gen i64) (a-epoch i64) (rotate-p bool)) -> PrivOut (!io !actors !fs-ro !try)
+    (match (as/st-privilege-barrier (st a) uid gen a-epoch)
+      ((res/Err _) (priv-fail a ctx rotate-p 503))
+      ((res/Ok e2)
+       (if (null e2) (PrivSuperseded)
+         (match (if rotate-p (rotate a ctx uid e2 nil nil nil (mf/plan-empty) (as/LkNone)) (res/Ok (sdata ctx)))
+           ((res/Err e) (priv-fail a ctx rotate-p e))
+           ((res/Ok s2)
+            (if (and (as/st-hooks (st a) uid nil e2) (as/st-clear-dirty (st a) uid gen)) (PrivOk (if rotate-p s2 nil) e2)
+              (priv-fail a ctx rotate-p 503))))))))
+
+  ;; A step after Batch A failed: the acting session's sid (an authenticated actor's own change) is revoked best
+  ;; effort, dirty-gen is left for the repair, and the request answers status.
+  (def- priv-fail ((a AuthRt) (ctx mvc/MvcCtx) (rotate-p bool) (status i64)) -> PrivOut (!io !actors !try)
+    (progn
+      (if rotate-p (match (as/st-revoke-sid (st a) (uid-of ctx) (sid-of ctx) (mvc/sessiondata-abs-exp (sdata ctx)) 0) (_ t)) t)
+      (PrivPost status)))
+
+  ;; Commit Batch A pinned to the actor's observed epoch; Ok the observed epoch, or Err the sensitive-batch status.
+  (def- priv-batch-a ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (plan mf/Plan) (rotate-p bool)) -> (res/Result i64 i64) (!io !actors)
+    (match (if rotate-p (res/Ok (cons (mvc/sessiondata-epoch (sdata ctx)) "")) (as/st-epoch (st a) uid))
+      ((res/Err _) (res/Err 503))
+      ((res/Ok observed)
+       (let* ((et (mig/MVC-TBL-USER-EPOCHS)) (ep (if (null observed) 1 (car observed)))
+              (p (if (null observed)
+                   (mf/plan-merge (mf/plan-add-op (mf/plan-add-pre (mf/plan-empty) (mf/make-ppre et uid 0 -1 (dbt/DbNull)))
+                                    (mf/PSetRole uid (authcfg-default-role (authrt-cfg a)))) plan)
+                   (mf/plan-epoch-pin plan et uid ep))))
+         (match (as/st-finish-run (st a) p)
+           ((res/Err e) (res/Err (as/st-sens-status e)))
+           ((res/Ok _) (res/Ok ep)))))))
+
+  ;; Batch A then steps 2..5 (step 0 ran in step0 before the caller read the row and built plan, which must CAS the
+  ;; user row to dirty-gen = gen). PrivPre with the sensitive-batch status (403 pins or Writer checks, 409 conflict,
+  ;; 503 capacity or availability) when Batch A did not commit.
+  (def- privileged ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (gen i64) (plan mf/Plan) (rotate-p bool)) -> PrivOut (!io !actors !fs-ro !try)
+    (match (priv-batch-a a ctx uid plan rotate-p)
+      ((res/Err e) (PrivPre e))
+      ((res/Ok ep) (priv-change a ctx uid gen ep rotate-p))))
+
+  ;; u with delta more factors (count, factor-gen, dirty-gen); enroll-only is cleared only once factor-count is
+  ;; positive, so a link or role change at factor-count 0 keeps it (section 5.7).
+  (def- u-plus-factor ((u mf/UserRow) (delta i64)) -> mf/UserRow
+    (let ((fc (fx+ (mf/userrow-fcount u) delta)))
+      (u-mod u (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u) (mf/userrow-ton u) (mf/userrow-fail u) (fx+ (mf/userrow-fgen u) 1)
+        fc (mf/userrow-rcgen u) (fx+ (mf/userrow-fgen u) 1) (if (fx> fc 0) nil (mf/userrow-enroll u)))))
+
+  ;; The authority of an enrollment: the grace row (factor-count 0; its enroll row for (sid, uid, epoch) consumed in
+  ;; the batch with the user-epoch pin, its Writer expiry check and the sid fence) or a step-up marker of the
+  ;; required assurance (its pins); Err 403.
+  (def- enroll-authority ((a AuthRt) (ctx mvc/MvcCtx) (u mf/UserRow)) -> (res/Result mf/Plan i64) (!io !actors)
+    (let* ((s (sdata ctx)) (fc (mf/userrow-fcount u)) (g (if (fx= fc 0) (as/st-marker-ok (st a) "enroll" (sid-of ctx)) nil))
+           (b (authcfg-base-table-id (authrt-cfg a))))
+      (if (and (not (null g)) (fx= (mf/chalobs-uid g) (mvc/sessiondata-uid s)) (fx= (mf/chalobs-epoch g) (mvc/sessiondata-epoch s))
+               (fx<= (now-of ctx) (mf/chalobs-exp g)))
+        (match (as/st-fence (st a) (sid-of ctx))
+          ((res/Err e) (res/Err e))
+          ((res/Ok fence)
+           (res/Ok (mf/plan-merge (mf/plan-consume (mf/plan-assert (mf/plan-epoch-pin (mf/plan-empty) (mig/MVC-TBL-USER-EPOCHS) (mvc/sessiondata-uid s)
+                                                                    (mvc/sessiondata-epoch s))
+                                                    b (mf/chalobs-pk g))
+                                    b g)
+                     fence))))
+        (match (as/st-sens-pins (st a) s (if (fx> fc 0) 2 1) (now-of ctx))
+          ((res/Ok pr) (res/Ok (car pr)))
+          ((res/Err e) (res/Err e))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Passkey ceremonies (section 5.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; The sealed flow parameters of a ceremony.
+  (def- flow ((a AuthRt) (purpose str) (uid i64) (epoch i64)) -> ac/WaFlow
+    (let ((c (authrt-cfg a))) (ac/make-waflow (authcfg-rp-id c) (authcfg-origin c) (uv-req a) (list -7 -8) purpose uid epoch)))
+
+  ;; Begin a ceremony: admission token, 32-byte challenge, the begin row sealing the flow and pinning the sid fence
+  ;; (a sid revoked meanwhile never gains a challenge row); Ok the challenge bytes.
+  (def- wa-begin ((a AuthRt) (ctx mvc/MvcCtx) (purpose str) (uid i64) (epoch i64)) -> (res/Result str i64) (!io !actors !fs-ro !try)
+    (let ((chal (as/st-rand 32)) (fl (ac/wa-flow-encode (flow a purpose uid epoch))))
+      (cond
+        ((not (as/maint-admit (authsvc-admit (authrt-svc a)) (fx= (uid-of ctx) 0))) (res/Err 503))
+        ((null chal) (res/Err 503))
+        (t (match (as/st-fence (st a) (sid-of ctx))
+             ((res/Err e) (res/Err e))
+             ((res/Ok fence)
+              (match (as/st-begin (st a) purpose (sid-of ctx) uid epoch (ac/auth-chal-hash chal)
+                       (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok fl)) (fx+ (now-of ctx) 300) fence)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _) (res/Ok chal)))))))))
+
+  ;; Finish steps 1..2: parse the body, check clientDataJSON against the flow sealed in the row read once, then the
+  ;; pinned consume of exactly that incarnation (no re-read) and the challenge comparison; Ok (flow . message).
+  (def- wa-finish-msg ((a AuthRt) (ctx mvc/MvcCtx) (purpose str) (get-p bool)) -> (res/Result (pair ac/WaFlow ac/WaMsg) i64) (!io !actors)
+    (match (ac/wa-parse-body (body-of ctx) get-p)
+      ((res/Err _) (res/Err 400))
+      ((res/Ok m)
+       (match (as/st-chal (st a) purpose (sid-of ctx))
+         ((res/Err _) (res/Err 503))
+         ((res/Ok peek)
+          (if (null peek) (res/Err 400)
+            (let ((fl (ac/wa-flow-decode (mf/chalobs-sealed peek))))
+              (if (null fl) (res/Err 400)
+                (match (ac/wa-check-client-data (ac/wamsg-client-data m) (if get-p "webauthn.get" "webauthn.create") (ac/waflow-origin fl))
+                  ((res/Err _) (res/Err 400))
+                  ((res/Ok chal)
+                   (match (as/st-consume-obs (st a) purpose (sid-of ctx) peek (uid-of ctx) (mvc/sessiondata-epoch (sdata ctx)) (now-of ctx))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok c) (if (ac/auth-chal-hash-ok-p chal (mf/chalobs-hash c)) (res/Ok (cons fl m)) (res/Err 400))))))))))))))
+
+  ;; u persisted: an absent row is created (ver 0 CAS); when a concurrent lazy creation won, the stored row is re-read
+  ;; and used (its handle), never a 503.
+  (def- ensure-user ((a AuthRt) (u mf/UserRow)) -> (res/Result mf/UserRow i64) (!io !actors)
+    (if (fx> (mf/userrow-ver u) 0) (res/Ok u)
+      (match (as/st-run (st a) (user-cas a u u))
+        ((res/Ok _) (res/Ok (u-ver u 1)))
+        ((res/Err _) (match (user-of a (mf/userrow-uid u))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok u2) (if (fx> (mf/userrow-ver u2) 0) (res/Ok u2) (res/Err 503))))))))
+
+  ;; POST /auth/passkey/register/begin: authenticated, through the grace row or a fresh step-up (refuses >= 32 passkeys).
+  (def auth-act-passkey-register-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)) (ep (mvc/sessiondata-epoch (sdata ctx))))
+      (if (fx= uid 0) (serr 401)
+        (match (user-of a uid)
+          ((res/Err e) (serr e))
+          ((res/Ok u0)
+           (let ((u (u-handle u0)))
+             (cond
+               ((null u) (serr 503))
+               ((match (enroll-authority a ctx u) ((res/Err _) t) ((res/Ok _) nil)) (serr 403))
+               (t (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
+                    ((res/Err e) (serr e))
+                    ((res/Ok creds)
+                     (if (fx>= (len creds) (MAX-PASSKEYS)) (serr 409)
+                       (match (ensure-user a u)
+                         ((res/Err e) (serr e))
+                         ((res/Ok u2)
+                          (match (wa-begin a ctx "pk-reg" uid ep)
+                            ((res/Err e) (serr e))
+                            ((res/Ok chal)
+                             (jout 200 (ac/wa-creation-options-json chal (authcfg-rp-id (authrt-cfg a)) (authcfg-rp-name (authrt-cfg a))
+                                         (mf/userrow-handle u2) (str uid) (str (authcfg-uv-policy (authrt-cfg a)))
+                                         (cred-ids creds nil nil)) nil))))))))))))))))
+
+  ;; A new auth_credential row.
+  (def- cred-row ((pk i64) (uid i64) (c ac/WaNewCred) (count i64) (bs bool) (susp bool) (created i64) (used i64) (ver i64)) -> dbt/DbRow
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt uid) (dbt/DbText (ac/auth-cred-hash (ac/wanewcred-cred-id c)))
+                            (dbt/DbText (ac/wanewcred-cred-id c)) (dbt/DbInt (ac/wanewcred-alg c)) (dbt/DbText (ac/wanewcred-pubkey c))
+                            (dbt/DbInt count) (dbt/DbBool (ac/wanewcred-be c)) (dbt/DbBool bs) (dbt/DbBool (ac/wanewcred-uv c))
+                            (dbt/DbBool susp) (dbt/DbInt created) (dbt/DbInt used) (dbt/DbInt ver))))
+
+  ;; A stored credential as a WaNewCred (for rewriting its row).
+  (def- cred-of ((r dbt/DbRow)) -> ac/WaNewCred
+    (ac/make-wanewcred (mf/dv-str r (mf/CC-ID)) (mf/dv-int r (mf/CC-ALG)) (mf/dv-str r (mf/CC-PUB)) (mf/dv-int r (mf/CC-COUNT))
+      (mf/dv-bool r (mf/CC-BE)) (mf/dv-bool r (mf/CC-BS)) (mf/dv-bool r (mf/CC-UV))))
+
+  ;; POST /auth/passkey/register/finish: steps 1..6, Batch A (credential insert, user CAS, grace consume or step-up
+  ;; pins) and the privilege-change protocol with the rotation of this session.
+  (def auth-act-passkey-register-finish ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (if (fx= uid 0) (serr 401)
+        (match (wa-finish-msg a ctx "pk-reg" nil)
+          ((res/Err e) (serr e))
+          ((res/Ok fm)
+           (let ((fl (car fm)) (m (cdr fm)))
+             (cond
+               ((or (not (fx= (ac/waflow-uid fl) uid)) (not (fx= (ac/waflow-epoch fl) (mvc/sessiondata-epoch (sdata ctx))))) (serr 403))
+               (t (match (ac/wa-check-registration fl (authcfg-att-policy (authrt-cfg a)) (ac/wamsg-raw-id m) (ac/wamsg-att-or-ad m))
+                    ((res/Err _) (serr 400))
+                    ((res/Ok nc) (register-commit a ctx uid nc)))))))))))
+
+  ;; Batch A of a registration (after step 0) and the privilege-change protocol; enforces the 32-passkey cap under auth_user CAS.
+  (def- register-commit ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (nc ac/WaNewCred)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (match (step0 a uid)
+      ((res/Err e) (serr e))
+      ((res/Ok u)
+       (match (enroll-authority a ctx u)
+         ((res/Err e) (serr e))
+         ((res/Ok auth)
+          (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
+            ((res/Err e) (serr e))
+            ((res/Ok creds)
+             (cond
+               ((fx>= (len creds) (MAX-PASSKEYS)) (serr 409))
+               ((not (mf/user-row-bump u)) (serr 503))
+               (t (let* ((n (u-plus-factor u 1)) (ct (tid a (mf/T-CRED)))
+                         (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n))
+                                 (mf/plan-add-op (mf/plan-empty) (mf/PPut ct (cred-row 0 uid nc (ac/wanewcred-sign-count nc) (ac/wanewcred-bs nc) nil
+                                                                             (now-of ctx) 0 1) ct)))))
+                    (priv-resp (privileged a ctx uid (mf/userrow-dirty n) plan t))))))))))))
+
+  ;; POST /auth/passkey/login/begin: discoverable (anonymous) or the second factor of a Pending login.
+  (def auth-act-passkey-login-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let* ((pend (as/st-marker-ok (st a) "pending" (sid-of ctx)))
+           (uid (if (null pend) 0 (mf/chalobs-uid pend))) (ep (if (null pend) 0 (mf/chalobs-epoch pend))))
+      (match (if (fx= uid 0) (res/Ok nil) (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS)))
+        ((res/Err e) (serr e))
+        ((res/Ok creds)
+         (match (wa-begin a ctx "pk-auth" uid ep)
+           ((res/Err e) (serr e))
+           ((res/Ok chal)
+            (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
+                        (if (fx= uid 0) nil (cred-ids creds nil nil))) nil)))))))
+
+  ;; Find the asserted credential by its unique hash; its observed version must be pinned when used.
+  (def- assertion-row ((a AuthRt) (m ac/WaMsg)) -> (res/Result dbt/DbRow i64) (!io !actors)
+    (match (as/st-index (st a) (mdl/SubIndexEq (tid a (mf/T-CRED)) "auth_credential_cred-hash" (dbt/DbText (ac/auth-cred-hash (ac/wamsg-raw-id m))) 1))
+      ((res/Err _) (res/Err 503))
+      ((res/Ok rs) (if (null rs) (res/Err 401) (res/Ok (car rs))))))
+
+  ;; Verify the observed credential's owner, suspension, user handle and assertion signature.
+  (def- assert-verify ((a AuthRt) (r dbt/DbRow) (fl ac/WaFlow) (m ac/WaMsg) (want-susp bool) (need-uh bool))
+      -> (res/Result ac/WaAssert i64) (!io !actors)
+    (let ((cuid (mf/dv-int r (mf/CC-UID))) (uh (ac/wamsg-user-handle m)))
+      (cond
+        ((not (eq (mf/dv-bool r (mf/CC-SUSP)) want-susp)) (res/Err 401))
+        ((and (fx> (ac/waflow-uid fl) 0) (not (fx= cuid (ac/waflow-uid fl)))) (res/Err 401))
+        ((and (null uh) (or need-uh (fx= (ac/waflow-uid fl) 0))) (res/Err 401))
+        (t (match (user-of a cuid)
+             ((res/Err e) (res/Err e))
+             ((res/Ok u)
+              (if (and (not (null uh)) (not (crypto/ct-eq uh (mf/userrow-handle u)))) (res/Err 401)
+                (match (ac/wa-check-assertion fl m (mf/dv-int r (mf/CC-ALG)) (mf/dv-str r (mf/CC-PUB)) (mf/dv-bool r (mf/CC-BE)))
+                  ((res/Err _) (res/Err 401))
+                  ((res/Ok as1) (res/Ok as1))))))))))
+
+  ;; A verified assertion's credential write: its plan, the factor record and the counter verdict (suspend under the
+  ;; 'suspend policy, reg on any regression).
+  (struct CredW (plan mf/Plan) (factor ac/Factor) (suspend bool) (reg bool))
+
+  ;; Steps 6..7 as a plan: the counter rule, then sign-count (when advanced), last-used-at, bs and row-ver + 1 pinned
+  ;; to the observed version, with suspended cleared when clear-susp (else set by a 'suspend regression); nil when
+  ;; row-ver is exhausted.
+  (def- counter-plan ((a AuthRt) (ctx mvc/MvcCtx) (r dbt/DbRow) (as1 ac/WaAssert) (clear-susp bool)) -> (? CredW)
+    (let* ((stored (mf/dv-int r (mf/CC-COUNT))) (pres (ac/waassert-sign-count as1)) (o (ac/wa-sign-count-outcome stored pres))
+           (reg (eq o 'regressed)) (suspend (and reg (eq (authcfg-sign-count-regression (authrt-cfg a)) 'suspend)))
+           (ver (mf/dv-int r (mf/CC-VER))) (ct (tid a (mf/T-CRED)))
+           (row (cred-row (dbt/dbrow-pk r) (mf/dv-int r (mf/CC-UID)) (cred-of r) (if (eq o 'advance) pres stored) (ac/waassert-bs as1)
+                  (if clear-susp nil suspend) (mf/dv-int r (mf/CC-CREATED)) (now-of ctx) (fx+ ver 1)))
+           (p (mf/plan-add-op (mf/plan-add-pre (mf/plan-empty) (mf/make-ppre ct (dbt/dbrow-pk r) -1 (mf/CC-VER) (dbt/DbInt ver)))
+                (mf/PPut ct row 0))))
+      (if (fx>= ver (dbt/DB-I61-MAX)) nil
+        (make-credw p (ac/make-factor 'passkey (mf/dv-str r (mf/CC-HASH)) (ac/waassert-uv as1) reg) suspend reg))))
+
+  ;; Assertion authority that must travel unchanged to the batch that uses the factor.
+  (struct VerifiedPasskey (uid i64) (epoch i64) (factor ac/Factor) (plan mf/Plan))
+
+  ;; Capture the user epoch before checking the signature; never acquire fresher authority for that assertion.
+  (def- assertion-proof ((a AuthRt) (ctx mvc/MvcCtx) (fl ac/WaFlow) (m ac/WaMsg) (need-uh bool)) -> (res/Result VerifiedPasskey i64)
+      (!io !actors)
+    (match (assertion-row a m)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let ((uid (mf/dv-int r (mf/CC-UID))))
+         (match (as/st-epoch-ensure (st a) uid)
+           ((res/Err _) (res/Err 503))
+           ((res/Ok ep)
+            (if (or (fx<= ep 0) (and (fx> (ac/waflow-uid fl) 0) (not (fx= ep (ac/waflow-epoch fl))))) (res/Err 401)
+              (match (assert-verify a r fl m nil need-uh)
+                ((res/Err e) (res/Err e))
+                ((res/Ok assn) (assertion-write a ctx r assn uid ep))))))))))
+
+  ;; Suspend a regressed credential without granting authority; otherwise carry the counter CAS into the final batch.
+  (def- assertion-write ((a AuthRt) (ctx mvc/MvcCtx) (r dbt/DbRow) (assn ac/WaAssert) (uid i64) (epoch i64))
+      -> (res/Result VerifiedPasskey i64) (!io !actors)
+    (let ((w (counter-plan a ctx r assn nil)))
+      (if (null w) (res/Err 503)
+        (let ((plan (mf/plan-epoch-pin (credw-plan w) (mig/MVC-TBL-USER-EPOCHS) uid epoch)))
+          (if (credw-suspend w)
+            (match (as/st-run (st a) plan) ((res/Err _) (res/Err 409)) ((res/Ok _) (res/Err 401)))
+            (res/Ok (make-verifiedpasskey uid epoch (credw-factor w) plan)))))))
+
+  ;; Opaque login authority for the request that consumed the passkey ceremony, including its original pending row.
+  (struct PasskeyLogin (sid str) (v VerifiedPasskey) (pending (? mf/ChalObs)) (uh (? str)))
+
+  ;; Consume the passkey ceremony and freeze its authority before any login state is written.
+  (def auth-passkey-login-prepare ((a AuthRt) (ctx mvc/MvcCtx)) -> (res/Result PasskeyLogin i64) (!io !actors)
+    (let* ((sid (sid-of ctx)) (pend (as/st-marker-ok (st a) "pending" sid)))
+      (match (wa-finish-msg a ctx "pk-auth" t)
+        ((res/Err e) (res/Err e))
+        ((res/Ok fm)
+         (match (assertion-proof a ctx (car fm) (cdr fm) (null pend))
+           ((res/Err e) (res/Err e))
+           ((res/Ok v) (res/Ok (make-passkeylogin sid v pend (ac/wamsg-user-handle (cdr fm))))))))))
+
+  ;; Use authority only on its original SID; the credential and epoch checks commit with the resulting login state.
+  (def auth-passkey-login-use ((a AuthRt) (ctx mvc/MvcCtx) (p PasskeyLogin)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (if (not (equal (sid-of ctx) (passkeylogin-sid p))) (serr 401)
+      (match (passkey-login a ctx (passkeylogin-v p) (passkeylogin-pending p) (passkeylogin-uh p))
+        ((res/Err e) (serr e))
+        ((res/Ok r) r))))
+
+  ;; POST /auth/passkey/login/finish: complete this SID's pending login or use a discoverable first factor.
+  (def auth-act-passkey-login-finish ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (match (auth-passkey-login-prepare a ctx)
+      ((res/Err e) (serr e))
+      ((res/Ok p) (auth-passkey-login-use a ctx p))))
+
+  ;; Use the checked credential and epoch in either the original pending completion or a discoverable login.
+  (def- passkey-login ((a AuthRt) (ctx mvc/MvcCtx) (v VerifiedPasskey) (pend (? mf/ChalObs)) (uh (? str)))
+      -> (res/Result mvc/MvcResp i64) (!io !actors !fs-ro !try)
+    (let ((uid (verifiedpasskey-uid v)) (ep (verifiedpasskey-epoch v)) (f (verifiedpasskey-factor v)) (p (verifiedpasskey-plan v)))
+      (cond
+        ((and (not (null pend)) (fx= (mf/chalobs-uid pend) uid))
+         (if (not (fx= (mf/chalobs-epoch pend) ep)) (res/Err 401) (complete a ctx pend f p (as/LkNone))))
+        ((null uh) (res/Err 401))
+        ((fx= (uid-of ctx) 0) (login-first-pinned a ctx uid f ep (ac/EvLogin f 0) p))
+        (t (res/Err 409)))))
+
+  ;; The unsuspend authority: an assurance-2 stepup-ok marker of class totp or recovery; Ok its commit-time pins.
+  (def- unsuspend-authority ((a AuthRt) (ctx mvc/MvcCtx)) -> (res/Result mf/Plan i64) (!io !actors)
+    (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pf) (if (or (eq (ac/factor-class (cdr pf)) 'totp) (eq (ac/factor-class (cdr pf)) 'recovery)) (res/Ok (car pf)) (res/Err 403)))))
+
+  ;; POST /auth/passkey/unsuspend/begin: a stepup-ok marker of class totp or recovery at assurance 2.
+  (def auth-act-passkey-unsuspend-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (match (unsuspend-authority a ctx)
+        ((res/Err e) (serr e))
+        ((res/Ok _)
+         (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
+           ((res/Err e) (serr e))
+           ((res/Ok creds)
+            (match (wa-begin a ctx "pk-unsuspend" uid (mvc/sessiondata-epoch (sdata ctx)))
+              ((res/Err e) (serr e))
+              ((res/Ok chal)
+               (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
+                           (cred-ids creds t nil)) nil)))))))))
+
+  ;; POST /auth/passkey/unsuspend/finish: a fresh assertion of the suspended credential, from the flow sealed for this
+  ;; session's (uid, epoch), clears suspended inside Batch A with the marker pins, then the privilege-change protocol.
+  (def auth-act-passkey-unsuspend-finish ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (match (unsuspend-authority a ctx)
+        ((res/Err e) (serr e))
+        ((res/Ok _)
+         (match (wa-finish-msg a ctx "pk-unsuspend" t)
+           ((res/Err e) (serr e))
+           ((res/Ok fm)
+            (if (or (fx= uid 0) (not (fx= (ac/waflow-uid (car fm)) uid)) (not (fx= (ac/waflow-epoch (car fm)) (mvc/sessiondata-epoch (sdata ctx)))))
+              (serr 403)
+              (match (assertion-row a (cdr fm))
+                ((res/Err e) (serr e))
+                ((res/Ok r)
+                 (match (assert-verify a r (car fm) (cdr fm) t nil)
+                   ((res/Err e) (serr e))
+                   ((res/Ok assn) (unsuspend-commit a ctx uid r assn))))))))))))
+
+  ;; Batch A of an unsuspend: a regressed assertion is refused (401) and the credential stays suspended; otherwise,
+  ;; after step 0, the marker pins taken at commit, the user CAS and the credential write clearing suspended commit
+  ;; together (never outside Batch A), then the privilege-change protocol.
+  (def- unsuspend-commit ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (r dbt/DbRow) (as1 ac/WaAssert)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((w (counter-plan a ctx r as1 t)))
+      (cond
+        ((null w) (serr 503))
+        ((credw-reg w) (serr 401))
+        (t (match (step0 a uid)
+             ((res/Err e) (serr e))
+             ((res/Ok u)
+              (match (unsuspend-authority a ctx)
+                ((res/Err e) (serr e))
+                ((res/Ok pins)
+                 (if (not (mf/user-row-bump u)) (serr 503)
+                   (let ((n (u-plus-factor u 0)))
+                     (priv-resp (privileged a ctx uid (mf/userrow-dirty n) (mf/plan-merge (mf/plan-merge pins (user-cas a u n)) (credw-plan w))
+                                  t))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. TOTP enrollment, MFA verification, recovery regeneration, factor removal and step-up (sections 5.5, 5.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; POST /auth/totp/enroll/begin: a 20-byte secret sealed (enrollment AAD) into the totp-enroll row; the response
+  ;; carries the base32 secret and the otpauth:// URI (algorithm=SHA256).
+  (def auth-act-totp-enroll-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)) (ep (mvc/sessiondata-epoch (sdata ctx))) (secret (as/st-rand 20)) (n12 (as/st-rand 12)))
+      (cond
+        ((fx= uid 0) (serr 401))
+        ((or (null secret) (null n12)) (serr 503))
+        (t (match (user-of a uid)
+             ((res/Err e) (serr e))
+             ((res/Ok u)
+              (match (enroll-authority a ctx u)
+                ((res/Err e) (serr e))
+                ((res/Ok _)
+                 (match (mf/totp-enroll-uri (authcfg-totp-issuer (authrt-cfg a)) (str uid) secret)
+                   ((res/Err _) (serr 500))
+                   ((res/Ok bu)
+                    (if (not (as/maint-admit (authsvc-admit (authrt-svc a)) nil)) (serr 503)
+                      (let ((ks (authrt-keys a)))
+                        (match (as/st-begin (st a) "totp-enroll" (sid-of ctx) uid ep ""
+                                 (lambda ((pk i64) (rv i64)) -> (res/Result str str) (ac/auth-totp-enroll-seal ks uid pk rv n12 secret))
+                                 (fx+ (now-of ctx) 300) (mf/plan-empty))
+                          ((res/Err e) (serr e))
+                          ((res/Ok _) (jout 200 (cat "{\"secret\":" (json/quote-str (car bu)) ",\"uri\":" (json/quote-str (cdr bu)) "}") nil)))))))))))))))
+
+  ;; Opaque state of a committed TOTP enrollment Batch A awaiting Barrier B, rotation, hooks and Batch C.
+  (struct TotpBatchA (sid str) (uid i64) (gen i64) (epoch i64) (body str))
+
+  ;; Phase 1 of TOTP enrollment confirm: consume, open, step 0, charge, verify and commit Batch A (sealed secret,
+  ;; old recovery codes deleted, ten fresh codes inserted). On error before Batch A commits, no code leaves the server.
+  (def auth-totp-enroll-commit ((a AuthRt) (ctx mvc/MvcCtx)) -> (res/Result TotpBatchA mvc/MvcResp) (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (if (fx= uid 0) (res/Err (serr 401))
+        (match (as/st-consume (st a) "totp-enroll" (sid-of ctx) (now-of ctx))
+          ((res/Err e) (res/Err (serr e)))
+          ((res/Ok c)
+           (match (ac/auth-totp-enroll-open (authrt-keys a) uid (mf/chalobs-pk c) (mf/chalobs-rv c) (mf/chalobs-sealed c))
+             ((res/Err _) (res/Err (serr 400)))
+             ((res/Ok secret)
+              (if (not (and (fx= (mf/chalobs-uid c) uid) (fx= (mf/chalobs-epoch c) (mvc/sessiondata-epoch (sdata ctx)))))
+                (res/Err (serr 403))
+                (match (step0 a uid)
+                  ((res/Err e) (res/Err (serr e)))
+                  ((res/Ok _)
+                   (match (charge a uid (lockout-now ctx) 0)
+                     ((res/Err e) (res/Err (serr e)))
+                     ((res/Ok cu)
+                      (let ((code (param ctx "code")))
+                        (if (not (mf/totp-code-shape-p code)) (res/Err (serr 401))
+                          (match (mf/totp-match-step secret (now-of ctx) code)
+                            ((res/Err _) (res/Err (serr 500)))
+                            ((res/Ok m) (if (fx< m 0) (res/Err (serr 401)) (totp-batch-a a ctx (car cu) (cdr cu) secret m))))))))))))))))))
+
+  ;; Build and commit Batch A for TOTP confirmation, returning the committed recovery-code payload only on commit.
+  (def- totp-batch-a ((a AuthRt) (ctx mvc/MvcCtx) (u mf/UserRow) (x i64) (secret str) (m i64)) -> (res/Result TotpBatchA mvc/MvcResp)
+      (!io !actors !try !fs-ro)
+    (let* ((uid (mf/userrow-uid u)) (n12 (as/st-rand 12)) (gen (fx+ (mf/userrow-rcgen u) 1))
+           (env (if (null n12) (res/Err "rng") (ac/auth-totp-seal (authrt-keys a) uid (fx+ (mf/userrow-tgen u) 1) n12 secret)))
+           (codes (gen-codes a uid gen 0 nil (mf/plan-empty))))
+      (match env
+             ((res/Err _) (res/Err (serr 503)))
+             ((res/Ok e2)
+              (match (enroll-authority a ctx u)
+                ((res/Err e) (res/Err (serr e)))
+                ((res/Ok auth)
+                 (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
+                   ((res/Err e) (res/Err (serr e)))
+                   ((res/Ok old-rcs)
+                    (if (or (null codes) (not (mf/user-row-bump u))) (res/Err (serr 503))
+                      (let* ((fg (fx+ (mf/userrow-fgen u) 1))
+                             (n (u-mod u e2 (fx+ (mf/userrow-tgen u) 1) m t (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x (lockout-now ctx)) fg
+                                  (if (mf/userrow-ton u) (mf/userrow-fcount u) (fx+ (mf/userrow-fcount u) 1)) gen fg nil))
+                             (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n)) (del-codes a old-rcs (cdr codes))))
+                             (body (cat ",\"recovery_codes\":" (codes-json (car codes) "["))))
+                        (match (priv-batch-a a ctx uid plan t)
+                          ((res/Err e) (res/Err (serr e)))
+                          ((res/Ok ep) (res/Ok (make-totpbatcha (sid-of ctx) uid fg ep body))))))))))))))
+
+  ;; Phase 2 of TOTP enrollment confirm: finish Barrier B, rotation, hooks and Batch C on the original SID; a
+  ;; superseded session or post-commit failure answers without a session while still returning the committed codes.
+  (def auth-totp-enroll-finish ((a AuthRt) (ctx mvc/MvcCtx) (ba TotpBatchA)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (if (not (equal (sid-of ctx) (totpbatcha-sid ba))) (serr 401)
+      (let ((body (totpbatcha-body ba)))
+        (match (priv-change a ctx (totpbatcha-uid ba) (totpbatcha-gen ba) (totpbatcha-epoch ba) t)
+          ((PrivOk s2 _) (if (null s2) (jout 200 (cat "{\"ok\":true" body "}") nil) (rotated s2 body)))
+          ((PrivPre e) (serr e))
+          ((PrivSuperseded) (jout 401 (cat "{\"ok\":false,\"superseded\":true" body "}") nil))
+          ((PrivPost e) (jout e (cat "{\"ok\":false,\"repair_pending\":true" body "}") nil))))))
+
+  ;; POST /auth/totp/enroll/confirm: consume, open, charge, verify against last step -1, then Batch A (sealed secret
+  ;; under totp-gen + 1, factor and recovery inventory, ten fresh codes) and the privilege-change protocol; step 0
+  ;; runs before the charge. The codes are shown once, and on a failure or supersession only when Batch A committed them.
+  (def auth-act-totp-enroll-confirm ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (match (auth-totp-enroll-commit a ctx)
+      ((res/Err resp) resp)
+      ((res/Ok ba) (auth-totp-enroll-finish a ctx ba))))
+
+  ;; POST /auth/mfa/verify: complete a Pending login with a TOTP or recovery code (charged first; a mistyped code
+  ;; keeps pending; a lockout denial deletes it and answers 429).
+  (def auth-act-mfa-verify ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((pend (as/st-marker-ok (st a) "pending" (sid-of ctx))))
+      (if (or (null pend) (fx> (now-of ctx) (mf/chalobs-exp pend))) (serr 400)
+        (match (second-attempt a ctx (mf/chalobs-uid pend))
+          ((res/Err e)
+           (if (fx= e 429) (progn (drop-pending a ctx pend) (serr 429)) (serr e)))
+          ((res/Ok at)
+           (match (complete a ctx pend (attempt-f at) (attempt-plan at) (attempt-lk at))
+             ((res/Err e) (serr e))
+             ((res/Ok r) r)))))))
+
+  ;; POST /auth/recovery/regenerate: an assurance-2 step-up; one batch CASes rc-gen + 1, deletes every row and
+  ;; inserts ten new ones under the marker pins.
+  (def auth-act-recovery-regenerate ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (if (fx= uid 0) (serr 403)
+        (match (user-of a uid)
+          ((res/Err e) (serr e))
+          ((res/Ok u)
+           (if (fx= (mf/userrow-fcount u) 0) (serr 403)
+             (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
+               ((res/Err e) (serr e))
+               ((res/Ok pf)
+                (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
+                  ((res/Err e) (serr e))
+                  ((res/Ok old-rcs)
+                   (let* ((gen (fx+ (mf/userrow-rcgen u) 1)) (codes (gen-codes a uid gen 0 nil (mf/plan-empty))))
+                     (if (or (null codes) (not (mf/user-row-bump u))) (serr 503)
+                       (let* ((n (u-mod u (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u) (mf/userrow-ton u) (mf/userrow-fail u)
+                                   (mf/userrow-fgen u) (mf/userrow-fcount u) gen (mf/userrow-dirty u) (mf/userrow-enroll u)))
+                              (plan (mf/plan-merge (mf/plan-merge (car pf) (user-cas a u n)) (del-codes a old-rcs (cdr codes)))))
+                         (match (as/st-finish-run (st a) plan)
+                           ((res/Err e) (serr (as/st-sens-status e)))
+                           ((res/Ok _) (jout 200 (cat "{\"ok\":true,\"recovery_codes\":" (codes-json (car codes) "[") "}") nil))))))))))))))))
+
+  ;; POST /auth/factor/remove (kind=totp, or kind=passkey with cred=<pk>): an assurance-2 step-up; the last factor is
+  ;; kept under require-mfa; when factor-count reaches 0 the recovery codes go in the same batch (after step 0).
+  (def auth-act-factor-remove ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)) (kind (param ctx "kind")))
+      (match (if (fx= uid 0) (res/Err 403) (step0 a uid))
+        ((res/Err e) (serr e))
+        ((res/Ok u)
+         (cond
+           ((or (fx= uid 0) (fx= (mf/userrow-fcount u) 0)) (serr 403))
+           ((and (authcfg-require-mfa (authrt-cfg a)) (fx= (mf/userrow-fcount u) 1)) (serr 409))
+           (t (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
+                ((res/Err e) (serr e))
+                ((res/Ok pf) (remove-commit a ctx u kind (car pf))))))))))
+
+  ;; Batch A of a factor removal and the privilege-change protocol.
+  (def- remove-commit ((a AuthRt) (ctx mvc/MvcCtx) (u mf/UserRow) (kind str) (pins mf/Plan)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let* ((uid (mf/userrow-uid u)) (ct (tid a (mf/T-CRED)))
+           (cr (if (equal kind "passkey") (match (as/st-get (st a) ct (str->int-or (param ctx "cred"))) ((res/Ok r) r) ((res/Err _) nil)) nil))
+           (totp (and (equal kind "totp") (mf/userrow-ton u)))
+           (fc (fx- (mf/userrow-fcount u) 1)) (fg (fx+ (mf/userrow-fgen u) 1)) (zero (fx= fc 0)))
+      (if (or (not (or totp (and (not (null cr)) (fx= (mf/dv-int cr (mf/CC-UID)) uid)))) (not (mf/user-row-bump u))) (serr 400)
+        (match (if zero (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11) (res/Ok nil))
+          ((res/Err e) (serr e))
+          ((res/Ok old-rcs)
+           (let* ((n (u-mod u (if totp "" (mf/userrow-totp u)) (if totp (fx+ (mf/userrow-tgen u) 1) (mf/userrow-tgen u)) (mf/userrow-tlast u)
+                       (if totp nil (mf/userrow-ton u)) (mf/userrow-fail u) fg fc (if zero (fx+ (mf/userrow-rcgen u) 1) (mf/userrow-rcgen u)) fg
+                       (mf/userrow-enroll u)))
+                  (p0 (mf/plan-merge pins (user-cas a u n)))
+                  (p1 (if (null cr) p0 (mf/plan-add-op (mf/plan-add-pre p0 (mf/make-ppre ct (dbt/dbrow-pk cr) (mf/dv-int cr (mf/CC-VER)) -1 (dbt/DbNull)))
+                                         (mf/PDel ct (dbt/dbrow-pk cr)))))
+                  (p2 (if zero (del-codes a old-rcs p1) p1)))
+             (priv-resp (privileged a ctx uid fg p2 t))))))))
+
+  ;; Decimal pk of a form value (0 when malformed).
+  (def- str->int-or ((s str)) -> i64
+    (if (or (fx= (len s) 0) (fx> (len s) 18)) 0 (digits-loop s 0 0)))
+
+  ;; Decimal digits of s from i (0 on a non-digit).
+  (def- digits-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc
+      (let ((b (byte s i))) (if (and (fx>= b 48) (fx<= b 57)) (digits-loop s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))) 0))))
+
+  ;; POST /auth/stepup/begin (passkey ceremonies only; TOTP, recovery and passwords need no begin).
+  (def auth-act-stepup-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (if (fx= uid 0) (serr 401)
+        (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
+          ((res/Err e) (serr e))
+          ((res/Ok creds)
+           (match (wa-begin a ctx "pk-stepup" uid (mvc/sessiondata-epoch (sdata ctx)))
+             ((res/Err e) (serr e))
+             ((res/Ok chal)
+              (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
+                          (cred-ids creds nil nil)) nil))))))))
+
+  ;; POST /auth/stepup/finish: kind=passkey (an assertion of the user's credential), totp or recovery (charged
+  ;; first); row 4 decides the marker's assurance and the rotation writes it for the new sid.
+  (def auth-act-stepup-finish ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((uid (uid-of ctx)))
+      (if (fx= uid 0) (serr 401)
+        (let ((r (if (equal (param ctx "kind") "passkey")
+                   (match (wa-finish-msg a ctx "pk-stepup" t)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok fm) (match (assertion-proof a ctx (car fm) (cdr fm) nil)
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok v) (res/Ok (make-attempt (verifiedpasskey-factor v) (verifiedpasskey-plan v) (as/LkNone)))))))
+                   (second-attempt a ctx uid))))
+          (match r
+            ((res/Err e) (serr e))
+            ((res/Ok at) (match (stepup-done a ctx (attempt-f at) (attempt-plan at) (attempt-lk at)) ((res/Err e) (serr e)) ((res/Ok resp) resp))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. OIDC Authorization Code + PKCE login and linking (section 5.6)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Assurance an identity link needs: 2 when the account has a second factor, else 1.
+  (def- need-of ((a AuthRt) (uid i64)) -> i64 (!io !actors)
+    (match (user-of a uid) ((res/Ok u) (if (fx> (mf/userrow-fcount u) 0) 2 1)) ((res/Err _) 2)))
+
+  ;; base64url(32 CSPRNG bytes), or nil.
+  (def- rand-token () -> (? str) (!fs-ro !try)
+    (let ((b (as/st-rand 32))) (if (null b) nil (crypto/base64url-nopad-encode b))))
+
+  ;; POST /auth/oidc/:provider/start (intent "" or login, or link; return_to): seal the v3 flow into the oidc:<id> row
+  ;; and answer 303 to the authorization URL. Any other intent (there is no stepup intent) is 400. link needs a fresh
+  ;; marker of the required assurance, whose incarnation is sealed and pinned again at commit. The provider, intent,
+  ;; authority and admission are checked before any CSPRNG draw.
+  (def auth-act-oidc-start ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let* ((id (or (mvc/ctx-path-param ctx "provider") "")) (p (ao/oidc-find-provider (authcfg-providers (authrt-cfg a)) id))
+           (intent (param ctx "intent")) (link (equal intent "link")) (uid (uid-of ctx)))
+      (cond
+        ((null p) (serr 404))
+        ((not (or link (equal intent "") (equal intent "login"))) (serr 400))
+        ((and (not link) (fx> uid 0)) (serr 409))
+        (t (let ((m (if link (link-marker a ctx uid) nil)))
+             (cond
+               ((and link (null m)) (serr 403))
+               ((not (as/maint-admit (authsvc-admit (authrt-svc a)) (fx= uid 0))) (serr 503))
+               (t (oidc-start-flow a ctx p link m))))))))
+
+  ;; The stepup-ok marker a link start seals: an authenticated session's marker passing the commit-time checks of the
+  ;; assurance a link needs, or nil.
+  (def- link-marker ((a AuthRt) (ctx mvc/MvcCtx) (uid i64)) -> (? mf/ChalObs) (!io !actors)
+    (let ((m (as/st-marker-ok (st a) "stepup-ok" (sid-of ctx))))
+      (cond
+        ((or (fx= uid 0) (null m)) nil)
+        (t (match (as/st-sens-pins-of (st a) (sdata ctx) m (need-of a uid) (now-of ctx)) ((res/Ok _) m) ((res/Err _) nil))))))
+
+  ;; Draw state, nonce, verifier and the envelope nonce, seal the v3 flow (with the marker's incarnation for link)
+  ;; into the oidc:<id> row pinned to the sid fence (a revoked sid never gains a flow) and answer 303 to the
+  ;; authorization URL.
+  (def- oidc-start-flow ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider) (link bool) (m (? mf/ChalObs))) -> mvc/MvcResp
+      (!io !actors !try !fs-ro)
+    (let* ((id (ao/oidcprovider-id p)) (rt0 (param ctx "return_to")) (rt (if (ctrl/mvc-safe-local-redirect-p rt0) rt0 "/"))
+           (uid (uid-of ctx)) (sd0 (sdata ctx)) (st1 (rand-token)) (no (rand-token)) (ve (rand-token)) (n12 (as/st-rand 12)))
+      (cond
+        ((or (null st1) (null no) (null ve) (null n12)) (serr 503))
+        (t (let* ((fl (ao/make-oidcflow (if link 'link 'login) uid (mvc/sessiondata-epoch sd0) (if (null m) 0 (mf/chalobs-pk m))
+                        (if (null m) 0 (mf/chalobs-rv m)) (if (null m) "" (mf/chalobs-bind m)) st1 no ve id rt))
+                  (ks (authrt-keys a)) (blob (ao/oidc-flow-encode fl)))
+             (match (ao/oidc-start-url p fl)
+               ((res/Err _) (serr 500))
+               ((res/Ok url)
+                (match (as/st-fence (st a) (sid-of ctx))
+                  ((res/Err e) (serr e))
+                  ((res/Ok fence)
+                   (match (as/st-begin (st a) (cat "oidc:" id) (sid-of ctx) uid (mvc/sessiondata-epoch sd0) (ac/auth-chal-hash st1)
+                            (lambda ((pk i64) (rv i64)) -> (res/Result str str) (ac/auth-oidc-seal ks id pk rv n12 blob))
+                            (fx+ (now-of ctx) 300) fence)
+                     ((res/Err e) (serr e))
+                     ((res/Ok _) (see-other url nil))))))))))))
+
+  ;; Callback steps 1..5: a revoked sid stops first (401: nothing is consumed, exchanged, created or linked), then
+  ;; read the row once, expiry first, its binding tag, open with the current key, validate the callback (nothing is
+  ;; consumed on a mismatch), then the consume pinned to exactly that incarnation (no re-read, so a superseded
+  ;; callback never deletes a replacement flow); Ok (flow . code).
+  (def- oidc-precheck ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider)) -> (res/Result (pair ao/OidcFlow str) i64) (!io !actors)
+    (match (as/st-fence (st a) (sid-of ctx))
+      ((res/Err e) (res/Err e))
+      ((res/Ok fence) (oidc-precheck-row a ctx p fence))))
+
+  ;; Validate the oidc:<id> row, then consume it with the observed SID fence in the same batch.
+  (def- oidc-precheck-row ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider) (fence mf/Plan)) -> (res/Result (pair ao/OidcFlow str) i64) (!io !actors)
+    (let* ((id (ao/oidcprovider-id p)) (purpose (cat "oidc:" id)) (sid (sid-of ctx)))
+      (match (as/st-chal (st a) purpose sid)
+        ((res/Err _) (res/Err 503))
+        ((res/Ok c)
+         (cond
+           ((null c) (res/Err 400))
+           ((fx> (now-of ctx) (mf/chalobs-exp c)) (res/Err 400))
+           ((not (ac/auth-chal-bind-ok-p (authrt-keys a) purpose sid (mf/chalobs-nonce c) (mf/chalobs-rv c) (mf/chalobs-bind c))) (res/Err 400))
+           (t (match (ac/auth-oidc-open (authrt-keys a) id (mf/chalobs-pk c) (mf/chalobs-rv c) (mf/chalobs-sealed c))
+                ((res/Err _) (res/Err 400))
+                ((res/Ok blob)
+                 (let ((fl (ao/oidc-flow-decode blob)))
+                   (if (null fl) (res/Err 400)
+                     (match (ao/oidc-callback-check p (wt/webreq-raw-query (mvc/mvcctx-req ctx)) fl)
+                       ((res/Err _) (res/Err 400))
+                       ((res/Ok code)
+                        (match (as/st-consume-pinned (st a) purpose sid c (uid-of ctx) (mvc/sessiondata-epoch (sdata ctx)) (now-of ctx) fence)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _) (res/Ok (cons fl code))))))))))))))))
+
+  ;; Steps 7..8: the token exchange through the dedicated client (no redirect is followed) and the ID token check
+  ;; against the JWKS cache; Ok the verified claims, Err 502 (transport, endpoint) or 401 (token).
+  (def- oidc-exchange ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider) (fl ao/OidcFlow) (code str)) -> (res/Result oidc/OidcIdTokenClaims i64)
+      (!io !actors !fs-ro !try)
+    (let ((c (authsvc-client (authrt-svc a))) (j (authsvc-jwks (authrt-svc a))) (id (ao/oidcprovider-id p)))
+      (if (or (null c) (null j)) (res/Err 503)
+        (match (ao/oidc-token-request p code (ao/oidcflow-verifier fl))
+          ((res/Err _) (res/Err 500))
+          ((res/Ok hb)
+           (let* ((cs (match (ao/oidcprovider-client-auth p) ((ao/ClientPublic) nil) (_ (cat "oidc-cred:" id))))
+                  (r (wc/client-request c (cc/make-clientreq "POST" (oidc/oidcdiscovery-token-endpoint (ao/oidcprovider-disc p)) (car hb) (cdr hb)
+                                            nil (cat "oidc:" id) cs))))
+             (match r
+               ((cc/ClientOk st _ body _ _)
+                (if (not (fx= st 200)) (res/Err 502)
+                  (match (ao/oidc-token-id-token body)
+                    ((res/Err _) (res/Err 502))
+                    ((res/Ok tok)
+                     (let ((doc (as/jwks-get j id (ao/oidc-token-kid tok) (authcfg-oidc-timeout-ms (authrt-cfg a)))))
+                       (if (null doc) (res/Err 401)
+                         (match (ao/oidc-verify-claims p tok doc (ao/oidcflow-nonce fl) (now-of ctx))
+                           ((res/Err _) (res/Err 401))
+                           ((res/Ok cl) (res/Ok cl)))))))))
+               (_ (res/Err 502)))))))))
+
+  ;; Batch A of a new identity row for uid with the user CAS (dirty-gen), plus pins.
+  (def- identity-plan ((a AuthRt) (u mf/UserRow) (h str) (iss str) (now i64) (pins mf/Plan)) -> mf/Plan
+    (let ((it (tid a (mf/T-IDENT))) (uid (mf/userrow-uid u)))
+      (mf/plan-merge (mf/plan-merge pins (user-cas a u (u-plus-factor u 0)))
+        (mf/plan-add-op (mf/plan-empty)
+          (mf/PPut it (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbText h) (dbt/DbText iss) (dbt/DbInt uid) (dbt/DbInt now) (dbt/DbInt 1))) it)))))
+
+  ;; Link h to uid through step 0, Batch A and the protocol (rotate-p for an authenticated actor, skipped for an
+  ;; anonymous login).
+  (def- link-identity ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (h str) (iss str) (pins mf/Plan) (rotate-p bool)) -> PrivOut
+      (!io !actors !fs-ro !try)
+    (match (if rotate-p (step0 a uid) (user-of a uid))
+      ((res/Err e) (PrivPre e))
+      ((res/Ok u0)
+       (let ((u (u-handle u0)))
+         (if (or (null u) (not (mf/user-row-bump u)) (fx> (mf/userrow-dirty u) 0)) (PrivPre 503)
+           (privileged a ctx uid (fx+ (mf/userrow-fgen u) 1) (identity-plan a u h iss (now-of ctx) pins) rotate-p))))))
+
+  ;; Callback step 6 (and the commit re-read of step 9) for link: the session's uid and epoch equal the sealed ones
+  ;; and the sid's unexpired stepup-ok row is exactly the sealed incarnation (pk, rv, bind-tag); that marker, or nil.
+  (def- sealed-marker ((a AuthRt) (ctx mvc/MvcCtx) (fl ao/OidcFlow)) -> (? mf/ChalObs) (!io !actors)
+    (let ((m (as/st-marker-ok (st a) "stepup-ok" (sid-of ctx))))
+      (cond
+        ((null m) nil)
+        ((or (fx= (uid-of ctx) 0) (not (fx= (uid-of ctx) (ao/oidcflow-uid fl))) (not (fx= (mvc/sessiondata-epoch (sdata ctx)) (ao/oidcflow-epoch fl)))
+             (not (fx= (mf/chalobs-pk m) (ao/oidcflow-stepup-pk fl))) (not (fx= (mf/chalobs-rv m) (ao/oidcflow-stepup-rv fl)))
+             (not (crypto/ct-eq (mf/chalobs-bind m) (ao/oidcflow-stepup-tag fl))) (fx> (now-of ctx) (mf/chalobs-exp m)))
+         nil)
+        (t m))))
+
+  ;; GET /auth/oidc/:provider/callback: prechecks, exchange, then the linking table: login into an identity, link
+  ;; to the session (commit pins on the sealed marker, epoch and sid fence), or an anonymous email link / account
+  ;; creation without the protocol's rotation followed by the single login rotation.
+  (def auth-act-oidc-callback ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((p (ao/oidc-find-provider (authcfg-providers (authrt-cfg a)) (or (mvc/ctx-path-param ctx "provider") ""))))
+      (if (null p) (serr 404)
+        (match (oidc-precheck a ctx p)
+          ((res/Err e) (serr e))
+          ((res/Ok fc)
+           (let ((fl (car fc)))
+             (if (and (eq (ao/oidcflow-intent fl) 'link) (null (sealed-marker a ctx fl)))
+               (serr 403)
+               (match (oidc-exchange a ctx p fl (cdr fc))
+                 ((res/Err e) (serr e))
+                 ((res/Ok cl)
+                  (match (as/st-fence (st a) (sid-of ctx))
+                    ((res/Err e) (serr e))
+                    ((res/Ok fence) (oidc-outcome a ctx p fl cl fence))))))))))))
+
+  ;; Apply the linking decision for verified claims.
+  (def- oidc-outcome ((a AuthRt) (ctx mvc/MvcCtx) (p ao/OidcProvider) (fl ao/OidcFlow) (cl oidc/OidcIdTokenClaims) (fence mf/Plan)) -> mvc/MvcResp
+      (!io !actors !try !fs-ro)
+    (let ((iss (oidc/oidcidtokenclaims-iss cl)) (rt (ao/oidcflow-return-to fl)))
+      (match (ac/auth-id-hash iss (oidc/oidcidtokenclaims-sub cl))
+        ((res/Err _) (serr 401))
+        ((res/Ok h)
+         (let* ((hit (match (as/st-index (st a) (mdl/SubIndexEq (tid a (mf/T-IDENT)) "auth_identity_id-hash" (dbt/DbText h) 1))
+                       ((res/Ok rs) (if (null rs) nil (mf/dv-int (car rs) (mf/IC-UID)))) ((res/Err _) -1)))
+                (em (ao/oidc-email-claims cl)) (email (car em))
+                (host (wt/webreq-authority (mvc/mvcctx-req ctx)))
+                (allowed (ao/oidc-host-tenant (authcfg-tenant-hosts (authrt-cfg a)) host))
+                (tenant (if (null allowed) nil (login-tenant-of (authrt-cfg a) ctx)))
+                (tenant-ok (and (not (null tenant)) (not (null allowed)) (equal tenant allowed)))
+                (auth (and tenant-ok (not (null email)) (ao/oidc-email-authoritative-p p (or tenant "") iss (or email ""))))
+                (dec (ao/oidc-link-decision (ao/oidcflow-intent fl) (if (and (not (null hit)) (fx< hit 0)) nil hit) (uid-of ctx)
+                       auth (cdr em) tenant-ok (not (null email)))))
+           (if (and (not (null hit)) (fx< hit 0)) (serr 503)
+             (match dec
+               ((ao/LnLogin uid)
+                (if (eq (ao/oidcflow-intent fl) 'link) (see-other rt nil) (oidc-login a ctx uid 0 rt fence)))
+               ((ao/LnLinkSession uid) (oidc-link-session a ctx fl uid h iss rt fence))
+               ((ao/LnTryEmail)
+                (oidc-anon-account a ctx (or tenant "") iss (or email "") h rt t fence))
+               ;; Only a verified email of an authoritative issuer reaches AppCreateAccount; any other claim is "".
+               ((ao/LnCreate) (oidc-anon-account a ctx (or tenant "") iss (if (and auth (cdr em)) (or email "") "") h rt nil fence))
+               ((ao/LnRefuse st) (serr st)))))))))
+
+  ;; Recheck immediately before each app hook. Account publication and identity linking both carry SID pins.
+  (def- oidc-anon-account ((a AuthRt) (ctx mvc/MvcCtx) (tenant str) (iss str) (email str) (h str) (rt str)
+                           (try-owner bool) (fence mf/Plan)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (match (as/st-fence (st a) (sid-of ctx))
+      ((res/Err e) (serr e))
+      ((res/Ok _)
+       (let* ((hooks (authcfg-app-hooks (authrt-cfg a)))
+              (uid (as/app-hook-uid hooks tenant (if try-owner "" iss) email fence)))
+         (if (and try-owner (null uid)) (oidc-anon-account a ctx tenant iss email h rt nil fence)
+           (oidc-anon-link a ctx uid h iss rt fence))))))
+
+  ;; The app's pure login-tenant hook applied to ctx.
+  (def- login-tenant-of ((c AuthCfg) (ctx mvc/MvcCtx)) -> (? str) (funcall (authtenanthook-f (authcfg-login-tenant c)) ctx))
+
+  ;; A login first factor of class oidc, answered with a 303 to return-to.
+  (def- oidc-login ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (epoch i64) (rt str) (fence mf/Plan)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((f (ac/make-factor 'oidc "" nil nil)))
+      (match (login-first-pinned a ctx uid f epoch (ac/EvLogin f 0) fence)
+      ((res/Err e) (serr e))
+      ((res/Ok r) (mvc/make-mvcresp (sess/session-cache-private (wt/resp-with-header (wt/resp-text 303 "") "Location" rt))
+                    (mvc/mvcresp-session-out r) (mvc/FlashNone))))))
+
+  ;; An anonymous email link or created account: Batch A, B, hooks and C without rotation, then the single login
+  ;; rotation to exactly Barrier B's (uid, e') (never a later re-read).
+  (def- oidc-anon-link ((a AuthRt) (ctx mvc/MvcCtx) (uid (? i64)) (h str) (iss str) (rt str) (fence mf/Plan)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (if (or (null uid) (fx<= uid 0)) (serr 403)
+      (match (link-identity a ctx uid h iss fence nil)
+        ((PrivOk _ e2) (oidc-login a ctx uid e2 rt fence))
+        ((PrivPre e) (serr e))
+        ((PrivPost e) (serr e))
+        ((PrivSuperseded) (serr 401)))))
+
+  ;; intent = link: the sealed marker read once (exact incarnation, commit margin), pinned with the epoch and the sid
+  ;; fence, then Batch A and the protocol with the rotation of this session.
+  (def- oidc-link-session ((a AuthRt) (ctx mvc/MvcCtx) (fl ao/OidcFlow) (uid i64) (h str) (iss str) (rt str) (fence mf/Plan)) -> mvc/MvcResp
+      (!io !actors !try !fs-ro)
+    (let ((m (sealed-marker a ctx fl)))
+      (if (null m) (serr 403)
+        (match (as/st-sens-pins-of (st a) (sdata ctx) m (need-of a uid) (now-of ctx))
+          ((res/Err e) (serr e))
+          ((res/Ok pf)
+           (match (link-identity a ctx uid h iss (mf/plan-merge fence (car pf)) t)
+             ((PrivOk s2 _) (see-other rt s2))
+             ((PrivPre e) (serr e))
+             ((PrivPost e) (serr e))
+             ((PrivSuperseded) (serr 401))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Session routes, logout and the exported helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; GET /auth/session: the CSRF token of the current cookie (read after every rotation) and the uid.
+  (def auth-act-session ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (jout 200 (cat "{\"csrf\":" (json/quote-str (mvc/ctx-csrf ctx)) ",\"uid\":" (str (uid-of ctx)) "}") nil))
+
+  ;; POST /auth/logout: the standalone revocation batch (markers, revoked slot, OpRevokeSid in one transaction), the
+  ;; barrier and the hooks, then a fresh anonymous session.
+  (def auth-act-logout ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (let ((sd0 (sdata ctx)))
+      (match (as/st-revoke-sid (st a) (uid-of ctx) (sid-of ctx) (mvc/sessiondata-abs-exp sd0) 0)
+        ((res/Err e) (serr e))
+        ((res/Ok _)
+         (match (sess/session-rotate-data (mvc/make-sessiondata (sid-of ctx) 0 0 (mvc/sessiondata-abs-exp sd0) (mvc/FlashNone) t)
+                  (mvc/mvcctx-entropy ctx) (now-of ctx))
+           ((res/Err _) (jout 200 "{\"ok\":true}" nil))
+           ((res/Ok s2) (rotated s2 "")))))))
+
+  ;; App-verified password first factor of uid (row 1): Authenticated with one rotation, or Pending.
+  (def auth-begin-pending ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (uid i64)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (if (or (fx<= uid 0) (fx> (uid-of ctx) 0)) (serr 409)
+      (match (login-first a ctx uid (ac/make-factor 'password "" nil nil) 0 (ac/EvLogin (ac/make-factor 'password "" nil nil) 0))
+        ((res/Err e) (serr e))
+        ((res/Ok r) r))))
+
+  ;; App-verified password step-up (row 4: always assurance 1).
+  (def auth-stepup-with-password ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (uid i64)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (if (or (fx<= uid 0) (not (fx= uid (uid-of ctx)))) (serr 401)
+      (match (stepup-done a ctx (ac/make-factor 'password "" nil nil) (mf/plan-empty) (as/LkNone)) ((res/Err e) (serr e)) ((res/Ok r) r))))
+
+  ;; Row 3 for an app-managed signup (never the OIDC path): one rotation with the grace row and, under require-mfa,
+  ;; enroll-only; the context carrying the new session (see rotated-ctx), which the action must return. An account
+  ;; that already has a second factor is refused (a signup never logs into an existing MFA account without that factor).
+  (def auth-account-created! ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (uid i64)) -> (res/Result mvc/MvcCtx str) (!io !actors !try !fs-ro)
+    (if (or (fx<= uid 0) (fx> (uid-of ctx) 0)) (res/Err "auth: signup needs an anonymous session and a positive uid")
+      (match (login-first a ctx uid (ac/make-factor 'password "" nil nil) 0 (ac/EvSignup))
+        ((res/Err e) (res/Err (cat "auth: signup failed " (str e))))
+        ((res/Ok r) (let ((s2 (mvc/mvcresp-session-out r))) (if (null s2) (res/Err "auth: signup did not rotate") (res/Ok (rotated-ctx ctx s2))))))))
+
+  ;; ctx after a rotation to s2 (mirroring mvc.session's rotated context): a changed (uid, epoch) drops the user and
+  ;; the attested principal, which this request never verified, and the CSRF token, MACed under the revoked sid, is
+  ;; cleared rather than left stale. Track D never holds the framework's CSRF key, so a form for s2 is rendered after
+  ;; the "rotated" reply makes the client refetch GET /auth/session.
+  (def- rotated-ctx ((ctx mvc/MvcCtx) (s2 mvc/SessionData)) -> mvc/MvcCtx
+    (let* ((old (sdata ctx)) (c1 (mvc/mvcctx-with-csrf-token (mvc/mvcctx-with-session ctx s2) "")))
+      (if (and (fx= (mvc/sessiondata-uid old) (mvc/sessiondata-uid s2)) (fx= (mvc/sessiondata-epoch old) (mvc/sessiondata-epoch s2))) c1
+        (let ((env (mvc/mvcctx-env ctx)))
+          (mvc/mvcctx-with-env (mvc/mvcctx-with-user c1 nil)
+            (wt/make-reqenv (wt/reqenv-now-unix env) (wt/reqenv-now-ms env) (wt/reqenv-nonce env) nil "" (wt/reqenv-tenant env)))))))
+
+  ;; Role change (A' then B', hooks, C'): OpSetUserRole and the dirty-gen record commit together under the operator's
+  ;; assurance-2 pins plus its role, after step 0 on the target; only a self change rotates the acting session, so a
+  ;; concurrent epoch bump on a non-self target still completes as Ok after Barrier B finishes repair.
+  (def auth-set-role! ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (target i64) (role str)) -> (res/Result mvc/MvcCtx str)
+      (!io !actors !try !fs-ro)
+    (let ((me (uid-of ctx)) (u0 (mvc/mvcctx-user ctx)))
+      (if (or (fx= me 0) (null u0) (fx<= target 0) (equal role "")) (res/Err "auth: forbidden")
+        (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
+          ((res/Err _) (res/Err "auth: forbidden"))
+          ((res/Ok pf)
+           (match (step0 a target)
+             ((res/Err _) (res/Err "auth: unavailable"))
+             ((res/Ok tu0)
+              (let ((tu (u-handle tu0)))
+                (if (or (null tu) (not (mf/user-row-bump tu))) (res/Err "auth: unavailable")
+                  (let* ((g (fx+ (mf/userrow-fgen tu) 1))
+                         (self-p (fx= target me))
+                         (pins (mf/plan-add-pre (car pf) (mf/make-ppre (mig/MVC-TBL-USER-EPOCHS) me -1 2 (dbt/DbText (str (mvc/authuser-role u0))))))
+                         (plan (mf/plan-add-op (mf/plan-merge pins (user-cas a tu (u-plus-factor tu 0))) (mf/PSetRole target role))))
+                    (match (privileged a ctx target g plan self-p)
+                      ((PrivOk s2 _) (res/Ok (if (null s2) ctx (rotated-ctx ctx s2))))
+                      ((PrivPre e) (res/Err (cat "auth: role change failed " (str e))))
+                      ((PrivSuperseded) (if self-p (res/Err "auth: role change superseded") (res/Ok ctx)))
+                      ((PrivPost e) (res/Err (cat "auth: role change failed " (str e)))))))))))))))
+
+  ;; Standalone revocation of a sid by the app (same batch, barrier and hooks as logout).
+  (def auth-revoke-sid! ((a AuthRt) (s app/MvcServices) (uid i64) (sid str) (abs-exp i64)) -> bool (!io !actors !try !fs-ro)
+    (match (as/st-revoke-sid (st a) uid sid abs-exp 0) ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; True iff path is exactly one of the six enrollment, session and logout routes (never a prefix match).
+  (def- enroll-route-p ((path str)) -> bool
+    (or (equal path "/auth/passkey/register/begin") (equal path "/auth/passkey/register/finish") (equal path "/auth/totp/enroll/begin")
+        (equal path "/auth/totp/enroll/confirm") (equal path "/auth/logout") (equal path "/auth/session")))
+
+  ;; Services-aware guard: 403 mfa_enrollment_required under enroll-only (except enrollment and logout routes) and
+  ;; 503 auth_repair_pending while dirty-gen > 0 (after asking the maintenance actor to repair).
+  (def auth-assurance-guard ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (!io !actors !try)
+    (let ((uid (uid-of ctx)))
+      (if (fx= uid 0) (mvc/mvc-continue ctx)
+        (match (as/st-user (st a) uid)
+          ((res/Err _) (mvc/mvc-halt (jerr 503 "auth_unavailable")))
+          ((res/Ok u)
+           (cond
+             ((fx> (mf/userrow-dirty u) 0)
+              (progn (as/maint-repair (authsvc-maint (authrt-svc a)) uid) (mvc/mvc-halt (jerr 503 "auth_repair_pending"))))
+             ((and (mf/userrow-enroll u) (not (enroll-route-p (wt/webreq-path (mvc/mvcctx-req ctx))))) (mvc/mvc-halt (jerr 403 "mfa_enrollment_required")))
+             (t (mvc/mvc-continue ctx))))))))
+
+  ;; The current sid's stepup-ok marker (uid and epoch matching, unexpired) as (factor . assurance), or nil.
+  (def- marker-of ((a AuthRt) (ctx mvc/MvcCtx)) -> (? (pair ac/Factor i64)) (!io !actors)
+    (let ((m (as/st-marker-ok (st a) "stepup-ok" (sid-of ctx))) (sd0 (sdata ctx)))
+      (if (or (null m) (not (fx= (mf/chalobs-uid m) (mvc/sessiondata-uid sd0))) (not (fx= (mf/chalobs-epoch m) (mvc/sessiondata-epoch sd0)))
+              (fx> (now-of ctx) (mf/chalobs-exp m)))
+        nil (ac/auth-factor-decode (mf/chalobs-sealed m)))))
+
+  ;; True iff a fresh marker of assurance >= need exists for the current sid.
+  (def auth-step-up-fresh-p ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (need i64)) -> bool (!io !actors)
+    (let ((m (marker-of a ctx))) (and (not (null m)) (fx>= (cdr m) need))))
+
+  ;; The marker's factor class, or nil.
+  (def auth-step-up-class ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> (? sym) (!io !actors)
+    (let ((m (marker-of a ctx))) (if (null m) nil (ac/factor-class (car m)))))
+
+  ;; The pre pins (marker incarnation, user epoch, sid fence) and Writer checks (OpAssertNotExpired) of an
+  ;; assurance-2 marker passing the commit margin, or nil.
+  (def auth-step-up-pins-a2 ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> (? (pair (list mdl/RowPrecondition) (list mdl/RepoWriteOp)))
+      (!io !actors)
+    (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
+      ((res/Err _) nil)
+      ((res/Ok pf) (let ((p (car pf))) (cons (plan-pres (mf/plan-pre p) nil) (plan-ops (mf/plan-ops p) nil))))))
+
+  ;; Planned preconditions as RowPreconditions.
+  (def- plan-pres ((xs (list mf/PPre)) (acc (list mdl/RowPrecondition))) -> (list mdl/RowPrecondition)
+    (if (null xs) (reverse acc)
+      (let ((x (car xs))) (plan-pres (cdr xs) (cons (mdl/make-rowprecondition (mf/ppre-tid x) (mf/ppre-pk x) (mf/ppre-ver x) (mf/ppre-col x) (mf/ppre-val x)) acc)))))
+
+  ;; Planned Writer checks as RepoWriteOps (only OpAssertNotExpired occurs in step-up pins).
+  (def- plan-ops ((xs (list mf/POp)) (acc (list mdl/RepoWriteOp))) -> (list mdl/RepoWriteOp)
+    (if (null xs) (reverse acc)
+      (plan-ops (cdr xs) (match (car xs) ((mf/PAssert t0 pk c) (cons (mdl/OpAssertNotExpired t0 pk c) acc)) (_ acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. defauth and the browser asset
+  ;; ---------------------------------------------------------------------------
+
+  ;; Actions generated by defauth (each calls auth-act-<action>).
+  (def- auth-action-names ()
+    '(session passkey-register-begin passkey-register-finish passkey-login-begin passkey-login-finish passkey-unsuspend-begin
+      passkey-unsuspend-finish totp-enroll-begin totp-enroll-confirm mfa-verify recovery-regenerate factor-remove oidc-start
+      oidc-callback stepup-begin stepup-finish logout))
+
+  ;; Second element of the clause headed by key, or nil.
+  (def- clause-arg (clauses key)
+    (cond ((null clauses) nil) ((and (pairp (car clauses)) (eq (car (car clauses)) key)) (nth 1 (car clauses))) (t (clause-arg (cdr clauses) key))))
+
+  ;; Forwarded :before clauses.
+  (def- before-clauses (clauses)
+    (cond ((null clauses) nil) ((and (pairp (car clauses)) (eq (car (car clauses)) ':before)) (cons (car clauses) (before-clauses (cdr clauses))))
+          (t (before-clauses (cdr clauses)))))
+
+  ;; One :action form per name, calling the module function by its qualified name; the generated context parameter
+  ;; is mvc_auth_ctx, a reserved name no (:deps (d T)) binding may take, so it never shadows the dependency.
+  (def- action-forms (names d svc auth)
+    (if (null names) nil
+      (cons `(:action ,(car names) ((mvc_auth_ctx mvc.types/MvcCtx)) -> mvc.types/MvcResp (!io !actors !try !fs-ro)
+               (,(sym (cat "mvc.auth_flows/auth-act-" (str (car names)))) (,auth ,d) (,svc ,d) mvc_auth_ctx))
+            (action-forms (cdr names) d svc auth))))
+
+  ;; (defauth Name (:deps (d T)) (:services f) (:auth g) [(:before ...)]): a defcontroller Name over the single
+  ;; dependency whose actions call auth-act-<action> with (g d), (f d) and the filtered context.
+  (defmacro defauth (name &rest clauses)
+    (let ((deps (clause-arg clauses ':deps)) (svc (clause-arg clauses ':services)) (auth (clause-arg clauses ':auth)))
+      (cond
+        ((not (and (pairp deps) (= (len deps) 2) (symbolp (car deps)))) (error "defauth: expected (:deps (d T))"))
+        ((string-eq-at (str (car deps)) 0 "mvc_") (error "defauth: the (:deps (d T)) binding d must not start with mvc_"))
+        ((not (symbolp svc)) (error "defauth: (:services f) must name an accessor function"))
+        ((not (symbolp auth)) (error "defauth: (:auth f) is required and must name an accessor function"))
+        (t `(mvc.controller/defcontroller ,name (,deps) ,@(before-clauses clauses)
+              ,@(action-forms (auth-action-names) (car deps) svc auth))))))
+
+  ;; The browser helper served as lib/web/alien_passkey.js (byte-equal, <= 2,048 bytes; zero eval and innerHTML).
+  (def passkey-client-js () -> str
+    "(function(){\"use strict\";var t=null;\nfunction b(u){var s=atob(u.split(\"-\").join(\"+\").split(\"_\").join(\"/\")),a=new Uint8Array(s.length);for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);return a.buffer}\nfunction e(x){var a=new Uint8Array(x),s=\"\";for(var i=0;i<a.length;i++)s+=String.fromCharCode(a[i]);return btoa(s).split(\"+\").join(\"-\").split(\"/\").join(\"_\").split(\"=\").join(\"\")}\nfunction csrf(){return t?Promise.resolve(t):fetch(\"/auth/session\",{credentials:\"same-origin\"}).then(function(r){return r.json()}).then(function(j){t=j.csrf;return t})}\nfunction post(p,o){return csrf().then(function(k){return fetch(p,{method:\"POST\",credentials:\"same-origin\",headers:{\"Content-Type\":\"application/json\",\"X-CSRF-Token\":k},body:JSON.stringify(o||{})})}).then(function(r){return r.json().then(function(j){if(j.rotated)t=null;if(!r.ok)throw j;return j})})}\nfunction cred(c,x){var r=c.response,o={id:c.id,rawId:e(c.rawId),type:c.type,response:{clientDataJSON:e(r.clientDataJSON)}};if(r.attestationObject)o.response.attestationObject=e(r.attestationObject);if(r.authenticatorData){o.response.authenticatorData=e(r.authenticatorData);o.response.signature=e(r.signature);if(r.userHandle&&r.userHandle.byteLength)o.response.userHandle=e(r.userHandle)}for(var k in x||{})o[k]=x[k];return o}\nfunction opts(o){o.challenge=b(o.challenge);if(o.user)o.user.id=b(o.user.id);(o.excludeCredentials||[]).concat(o.allowCredentials||[]).forEach(function(c){c.id=b(c.id)});return o}\nfunction reg(){return post(\"/auth/passkey/register/begin\").then(function(o){return navigator.credentials.create({publicKey:opts(o)})}).then(function(c){return post(\"/auth/passkey/register/finish\",cred(c))})}\nfunction get(p,x){return function(){return post(\"/auth/\"+p+\"/begin\",x).then(function(o){return navigator.credentials.get({publicKey:opts(o)})}).then(function(c){return post(\"/auth/\"+p+\"/finish\",cred(c,x))})}}\nwindow.AlienPasskey={register:reg,login:get(\"passkey/login\"),stepUp:get(\"stepup\",{kind:\"passkey\"}),unsuspend:get(\"passkey/unsuspend\"),post:post,csrf:csrf}})();\n"))

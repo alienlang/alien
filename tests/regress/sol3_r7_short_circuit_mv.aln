@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A successful non-final or operand returns just its first value; bind pads later slots with nil.
+(def- select-values (x)
+  (or (values x 2.0) (values 3.0 4.0)))
+
+;; An ordinary body-less cond clause also returns only the tested value.
+(def- select-clause (x)
+  (cond
+    ((values x 2.0))
+    (t (values 3.0 4.0))))
+
+;; Each helper has a separate proof so one unknown caller cannot mask another case.
+(def- add-or ((x f64)) -> f64
+  (f64+ x 1.0))
+
+;; A body-less cond clause must likewise prevent elision for padded values.
+(def- add-cond ((x f64)) -> f64
+  (f64+ x 1.0))
+
+;; Local bind uses the same padding rule as the function-return path.
+(def- add-local ((x f64)) -> f64
+  (f64+ x 1.0))
+
+;; Both the function-return and local-bind paths preserve type checks and valid fallback values.
+(def main () !try
+  (list (xa-try (lambda () (bind (a b) (select-values 0) (add-or b))))
+        (xa-try (lambda () (bind (a b) (select-values nil) (add-or b))))
+        (xa-try (lambda () (bind (a b) (select-clause 0) (add-cond b))))
+        (xa-try (lambda () (bind (a b) (select-clause nil) (add-cond b))))
+        (xa-try (lambda () (bind (a b) (or (values 0 2.0) (values 3.0 4.0)) (add-local b))))))

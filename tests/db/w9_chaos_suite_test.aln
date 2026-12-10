@@ -1,0 +1,356 @@
+;;; Cycle 5 corruption and deterministic SSI schedule chaos.
+;;; Compile with --lib-dir lib --strict-types -O2; preflight mktemp/rm before running.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as disk)
+(import db.pitr :as pitr)
+(import db.wal :as wal)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.ssi :as ssi)
+
+;; Stable fixture identity, shared by the live database and its WAL headers.
+(def- uuid () -> str "w9-chaos-db-0001")
+
+;; Advance the schedule/mutation generator without fixnum overflow.
+(def- rng ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+
+;; Unexpected fixture errors must never be counted as mutation rejections.
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Recognize decoder rejection without swallowing a runtime trap.
+(def- (rejected a) ((r (res/Result a dbt/DbErr))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; Keep transaction fixtures minimal so the final snapshot is exhaustively checkable.
+(def- schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "kv" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'wal))
+
+;; Encode one integer test row.
+(def- row ((k i64) (v i64)) -> dbt/DbRow
+  (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt v))))
+
+;; Read a committed cell, using -1 only for an absent row.
+(def- value ((snap st/DbSnap) (k i64)) -> i64
+  (match (st/db-snap-get snap 1 k)
+    ((res/Err _) -1)
+    ((res/Ok r) (match (at (dbt/dbrow-vals r) 1) ((dbt/DbInt x) x) (_ (error "not i64"))))))
+
+;; Replace a byte without changing any other byte in the frame.
+(def- replace-byte ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (bytes-byte v) (sub s (fx+ i 1) (len s))))
+
+;; Flip precisely one deterministic bit within the requested span.
+(def- flip ((s str) (lo i64) (hi i64) (seed i64)) -> str
+  (let ((i (fx+ lo (fxmod seed (fx- hi lo)))))
+    (replace-byte s i (fxxor (byte s i) (fxshl 1 (fxmod (rng seed) 8))))))
+
+;; Draw header flips, frame flips and strict-prefix truncations.
+(def- damage ((s str) (header i64) (seed i64) (i i64)) -> str
+  (case (fxmod i 3)
+    ((0) (flip s 0 header seed))
+    ((1) (flip s header (len s) seed))
+    (else (sub s 0 (fxmod seed (len s))))))
+
+;; Bulk-convert serialized bytes for the two typed-vector codecs.
+(def- bytes->u8 ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; Extract the wire image without elementwise conversions.
+(def- u8->bytes ((v u8-vec)) -> str
+  (bytes-from-tvec v 0 (u8-vec-len v)))
+
+;; Report the exact generator position of any accepting input.
+(def- trial ((ok bool) (name str) (i i64) (seed i64)) -> i64 !io
+  (if ok 0
+    (let ((_ (print (cat "[FAIL] " name " case=" (str i) " seed=" (str seed))))) 1)))
+
+;; Leave AJNB semantic mutations in scope only when rejection is mandated.
+;; It has no checksum: changing a valid scalar into another value is not corruption.
+(def- ajnb-damage ((s str) (seed i64) (i i64)) -> str
+  (case (fxmod i 6)
+    ((0) (flip s 0 8 seed))
+    ((1) (replace-byte s 8 (fx+ 128 (fxmod seed 128))))
+    ((2) (sub s 0 (fxmod seed (len s))))
+    ((3) (replace-byte s 16 (fx+ 128 (fxmod seed 128)))) ; object count high byte
+    ((4) (replace-byte s 20 (fx+ 128 (fxmod seed 128)))) ; first key offset high byte
+    (else (replace-byte s (fx- (len s) 1) 255)))) ; final UTF-8 continuation
+
+;; Recompute the checksum to exercise AFTS semantic validation after integrity checks.
+(def- reseal ((body str)) -> u8-vec
+  (bytes->u8 (cat body (dbt/enc-u32 (dbt/crc32c body)))))
+
+;; Also forge checksummed AFTS flags and tombstone values that v1 cannot emit.
+(def- afts-damage ((s str) (seed i64) (i i64)) -> u8-vec
+  (let ((mode (fxmod i 5)))
+    (if (fx< mode 3) (bytes->u8 (damage s 32 seed mode))
+      (let ((body (sub s 0 (fx- (len s) 4))))
+        (reseal (if (fx= mode 3) (replace-byte body 8 (fx+ 8 (fxmod seed 248)))
+                  (replace-byte body 35 (fx+ 2 (fxmod seed 254)))))))))
+
+;; Run 120 structurally invalid inputs for each of the two value codecs.
+(def- values-loop ((a str) (j str) (i i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i 120) fails
+    (let* ((fa (trial (rejected (fts/fts-decode (afts-damage a seed i))) "AFTS" i seed))
+           (fj (trial (rejected (jb/jsonb-from-u8-vec (bytes->u8 (ajnb-damage j seed i)))) "AJNB" i seed)))
+      (values-loop a j (fx+ i 1) (rng seed) (fx+ fails (fx+ fa fj))))))
+
+;; Check an entire wire image, including its length and trailer.
+(def- same-bytes ((s str) (i i64) (want (list i64))) -> bool
+  (if (null want) (fx= i (len s))
+    (and (fx< i (len s)) (fx= (byte s i) (car want))
+         (same-bytes s (fx+ i 1) (cdr want)))))
+
+;; Preserve the complete AFTS v1 wire image from before the codec split.
+(def- legacy-afts? ((s str)) -> bool
+  (same-bytes s 0
+    '(65 70 84 83 1 0 0 0 4 0 0 0 3 0 0 0 2 0 0 0 4 0 0 0 3 0 0 0 0 0 0 0
+      2 2 1 1 0 0 4 102 111 117 114 1 2 1 3 111 110 101 1 0 1 5 116 104 114 101
+      101 1 1 1 3 116 119 111 2 0 1 1 1 7 111 110 101 32 116 119 111 9 116 119
+      111 32 116 104 114 101 101 4 102 111 117 114 13 194 15 69)))
+
+;; Positive controls and a regression for non-Boolean tombstones after valid CRC.
+(def- value-cases () -> i64 !io
+  (let* ((idx (fts/fts-delete-doc (fts/fts-build (fts/fts-config-default) (vec "one two" "two three" "four")) 0))
+         (a (u8->bytes (fts/fts-encode idx)))
+         (json (must (jb/jsonb-parse "{\"list\":[1,null,false],\"x\":\"olé\"}")))
+         (j (u8->bytes (jb/jsonb-to-u8-vec json)))
+         (body (sub a 0 (fx- (len a) 4)))
+         (forged (reseal (replace-byte body 35 2)))
+         (aok (and (legacy-afts? a)
+                (equal a (u8->bytes (fts/fts-encode (must (fts/fts-decode (bytes->u8 a))))))))
+         (jok (equal (jb/jsonb-to-json json) (jb/jsonb-to-json (must (jb/jsonb-from-u8-vec (bytes->u8 j))))))
+         (reg (and (fx= (byte a 35) 1) (rejected (fts/fts-decode forged)))))
+    (fx+ (values-loop a j 0 91237 0) (trial (and aok jok reg) "codec controls/tombstone" 0 0))))
+
+;; Check that WAL replay never applies a torn row, in either replay mode.
+(def- wal-check ((base st/DbSnap) (prefix str) (frame str) (i i64) (seed i64)) -> bool
+  (let* ((torn? (fx= (fxmod i 3) 2))
+         (mut (if torn? (sub frame 0 (fx+ 1 (fxmod seed (fx- (len frame) 1))))
+                (flip frame (if (fx= (fxmod i 3) 0) 0 32)
+                  (if (fx= (fxmod i 3) 0) 32 (len frame)) seed)))
+         (blob (cat prefix mut))
+         (strict (wal/wal-replay base 1 blob))
+         (salvaged (must (wal/wal-salvage base 1 blob))))
+    (and (if torn? (match strict ((res/Ok r) (prefix-only r prefix mut)) (_ nil)) (rejected strict))
+         (prefix-only salvaged prefix mut))))
+
+;; Validate the exact durable boundary, truncation count and absence of uncommitted data.
+(def- prefix-only ((r wal/WalRecovery) (prefix str) (mut str)) -> bool
+  (let ((snap (wal/walrecovery-snap r)))
+    (and (fx= (st/dbsnap-lsn snap) 1) (fx= (st/dbsnap-tx-id snap) 1) (fx= (value snap 7) -1)
+         (fx= (len prefix) (wal/walrecovery-last-valid-off r))
+         (fx= (len mut) (wal/walrecovery-truncated-bytes r)) (wal/walrecovery-needs-rollover r))))
+
+;; Test damaged backups and archives through their disk entrypoints, plus unsealed replay.
+(def- log-loop ((backup str) (archive str) (path str) (manifest str) (segment str)
+                 (base st/DbSnap) (target i64) (wal-base st/DbSnap) (prefix str) (frame str)
+                 (i i64) (seed i64) (fails i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (fx>= i 120) fails
+    (let* ((_m (bytes-write-file (damage manifest 12 seed i) (cat backup "/manifest.apit") 384))
+           (fm (trial (rejected (pitr/pitr-verify-backup backup)) "APIT" i seed))
+           ;; In-progress APWS may discard a torn APWR, but cannot claim the exact target was reached.
+           (changed (if (fx= (fxmod i 3) 2)
+                      (sub segment 0 (fx+ 40 (fxmod seed (fx- (len segment) 40))))
+                      (flip segment (if (fx= (fxmod i 3) 0) 40 84)
+                        (if (fx= (fxmod i 3) 0) 84 (len segment)) seed)))
+           (_s (bytes-write-file changed path 384))
+           (sealed-err (rejected (pitr/pitr-verify-archive archive (uuid))))
+           (tail-err (rejected (pitr/pitr-replay-wal-tail base changed (pitr/PitrTargetLsn target))))
+           (fs (trial (and sealed-err tail-err) "APWR" i seed))
+           (fw (trial (wal-check wal-base prefix frame i seed) "ADBW" i seed)))
+      (log-loop backup archive path manifest segment base target wal-base prefix frame
+        (fx+ i 1) (rng seed) (fx+ fails (fx+ fm (fx+ fs fw)))))))
+
+;; Apply a single row put or schema registration through the actual durable writer.
+(def- disk-step ((db disk/DiskDb) (op st/TxnOp)) -> disk/DiskDb (!fs !try)
+  (car (must (disk/disk-db-exec-txn db
+        (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+          (let ((next (match op
+                        ((st/TxnSchemaReg s) (st/db-txn-create-table tx s))
+                        ((st/TxnPut tid _ r) (st/db-txn-put tx tid r))
+                        (_ (error "invalid disk fixture operation")))))
+            (res/Ok (cons (must next) t))))))))
+
+;; Count open descriptors after readdir closes its own descriptor.
+(def- fd-count () -> i64 (!fs-ro !try)
+  (len (sys-readdir "/proc/self/fd")))
+
+;; Take a hot backup, archive real WAL, then restore to the same point by LSN and time.
+(def- disk-cases ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((before (fd-count))
+         (backup (cat dir "/backup")) (archive (cat dir "/archive"))
+         (d0 (must (disk/disk-db-create (cat dir "/live") (uuid) (disk/DurableTier2Sync) 100 1048576)))
+         (d1 (disk-step d0 (st/TxnSchemaReg (schema))))
+         (d2 (disk-step d1 (st/TxnPut 1 7 (row 7 11))))
+         (base (disk/diskdb-snap d2))
+         (base-lsn (st/dbsnap-lsn base))
+         (m (must (pitr/pitr-backup-online d2 backup 10)))
+         (d3 (disk-step d2 (st/TxnPut 1 7 (row 7 22))))
+         (target (st/dbsnap-lsn (disk/diskdb-snap d3)))
+         (seg (must (pitr/pitr-archive-disk-wal d3 archive 1 base-lsn 20)))
+         (d4 (disk-step d3 (st/TxnPut 1 7 (row 7 33))))
+         (_later (must (pitr/pitr-archive-disk-wal d4 archive 2 target 30)))
+         (closed (disk/disk-db-close d4))
+         (prior (must (pitr/pitr-verify-backup backup)))
+         (good (must (pitr/pitr-restore-to-lsn backup archive target)))
+         (at-ts (must (pitr/pitr-restore-to-ts backup archive 20)))
+         (latest (must (pitr/pitr-restore backup archive (pitr/PitrTargetLatest))))
+         (path (cat archive "/" (pitr/pitrsegentry-file-name (car (pitr/pitrarchiveindex-segments seg)))))
+         (segment (read-file path))
+         (manifest (must (pitr/pitr-manifest-encode m)))
+         (empty (st/db-empty-snap (uuid)))
+         (registered (must (st/db-create-table empty (schema))))
+         (wal-head (must (wal/wal-header-encode (uuid) 1)))
+         (first (must (wal/wal-encode-txn empty 1 1 (list (st/TxnSchemaReg (schema))))))
+         (frame (must (wal/wal-encode-txn registered 2 2 (list (st/TxnPut 1 7 (row 7 42))))))
+         (prefix (cat wal-head first))
+         (wal-good (must (wal/wal-replay empty 1 (cat prefix frame))))
+         (tail (must (pitr/pitr-replay-wal-tail base segment (pitr/PitrTargetLsn target))))
+         (bad (log-loop backup archive path manifest segment base target empty prefix frame 0 77711 0))
+         (ok (and closed (fx= (value (cdr prior) 7) 11) (fx= (value good 7) 22)
+                  (fx= (value at-ts 7) 22) (fx= (value latest 7) 33)
+                  (fx= (value tail 7) 22) (fx= (value (wal/walrecovery-snap wal-good) 7) 42)
+                  (fx= before (fd-count)))))
+    (fx+ bad (trial ok "PITR/WAL controls and fd count" 0 0))))
+
+;; Build a baseline with n committed zero-valued rows for SSI schedules.
+(def- zeroes ((s st/DbSnap) (n i64)) -> st/DbSnap
+  (if (fx= n 0) s (zeroes (must (st/db-snap-put s 1 (row n 0))) (fx- n 1))))
+
+;; Start n overlapping read/write transactions at the same snapshot.
+(def- begin ((m ssi/SsiMgr) (n i64) (ids (list i64))) -> (pair ssi/SsiMgr (vec i64))
+  (if (fx= n 0) (cons m (apply vec (reverse ids)))
+    (let ((b (ssi/ssi-begin m))) (begin (car b) (fx- n 1) (cons (cdr b) ids)))))
+
+;; Preserve the SIREAD and assert the actual snapshot value before continuing.
+(def- read-val ((m ssi/SsiMgr) (tx i64) (k i64) (want i64)) -> ssi/SsiMgr
+  (match (ssi/ssi-get m tx 1 k)
+    ((res/Ok p)
+     (let ((r (cdr p)))
+       (if (and (not (null r)) (equal (at (dbt/dbrow-vals r) 1) (dbt/DbInt want)))
+         (car p) (error "unexpected SSI read value"))))
+    ((res/Err e) (error (ssi/ssi-err-msg e)))))
+
+;; Stage a write; conflicts in these schedules should be reported at commit.
+(def- put-val ((m ssi/SsiMgr) (tx i64) (k i64) (v i64)) -> ssi/SsiMgr
+  (match (ssi/ssi-put m tx 1 (row k v))
+    ((res/Ok next) next)
+    ((res/Err e) (error (ssi/ssi-err-msg e)))))
+
+;; List zero-based transaction slots before drawing an execution permutation.
+(def- slots ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (slots (fx- i 1) (cons i acc))))
+
+;; Remove the unique selected slot so every transaction is executed exactly once.
+(def- remove-slot ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) (error "missing schedule slot"))
+        ((fx= k (car xs)) (append (reverse acc) (cdr xs)))
+        (t (remove-slot (cdr xs) k (cons (car xs) acc)))))
+
+;; Sample any of the n! orders without repeating a transaction slot.
+(def- shuffle ((xs (list i64)) (seed i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc)
+    (let* ((k (nth (fxmod seed (len xs)) xs)))
+      (shuffle (remove-slot xs k nil) (rng seed) (cons k acc)))))
+
+;; Stage snapshot reads and writes in independently shuffled order, pruning between operations.
+(def- stage-ring ((m ssi/SsiMgr) (ids (vec i64)) (n i64) (order (list i64)) (v i64) (cycle? bool)) -> ssi/SsiMgr
+  (if (null order) m
+    (let* ((i (car order)) (tx (at ids i))
+           (key (fx+ 1 (if cycle? (fxmod (fx+ i 1) n) i)))
+           (did-read (read-val m tx key 0))
+           (did-put (put-val did-read tx (fx+ i 1) v)))
+      (stage-ring (ssi/ssi-gc did-put) ids n (cdr order) v cycle?))))
+
+;; Commit each transaction in seeded order and record exactly the committed write set.
+(def- finish-ring ((m ssi/SsiMgr) (ids (vec i64)) (order (list i64)) (wins i64)) -> (pair ssi/SsiMgr i64)
+  (if (null order) (cons (ssi/ssi-gc m) wins)
+    (let ((i (car order)) (next (cdr order)))
+      (match (ssi/ssi-commit m (at ids i))
+        ((res/Ok m2) (finish-ring (ssi/ssi-gc m2) ids next (fxor wins (fxshl 1 i))))
+        ((res/Err e)
+         (if (ssi/ssi-is-serialization-failure-p e)
+           (finish-ring (ssi/ssi-gc (ssi/ssi-err-mgr e m)) ids next wins)
+           (error (ssi/ssi-err-msg e))))))))
+
+;; Check every committed key against the commit return values, not just commit counts.
+(def- ring-values ((s st/DbSnap) (k i64) (mask i64) (v i64)) -> bool
+  (or (fx= k 0)
+      (and (fx= (value s k) (if (fx= (fxand mask (fxshl 1 (fx- k 1))) 0) 0 v))
+           (ring-values s (fx- k 1) mask v))))
+
+;; Ensure repeated GC leaves no active or retained transactions.
+(def- collected ((m ssi/SsiMgr)) -> bool
+  (and (fx= (ssi/ssi-active-count m) 0) (fx= (ssi/ssi-retained-count (ssi/ssi-gc m)) 0)))
+
+;; A read/write ring cannot all commit; its disjoint control must all commit.
+(def- ring ((base st/DbSnap) (n i64) (seed i64) (cycle? bool)) -> bool
+  (let* ((b (begin (ssi/ssi-mgr-from-snap base) n nil))
+         (indices (slots (fx- n 1) nil))
+         (m (stage-ring (car b) (cdr b) n (shuffle indices seed nil) seed cycle?))
+         (end (finish-ring m (cdr b) (shuffle indices (rng (fx+ seed 1)) nil) 0))
+         (wins (cdr end))
+         (all (fx- (fxshl 1 n) 1)))
+    (and (if cycle? (and (fx> wins 0) (fx< wins all)) (fx= wins all)) (collected (car end))
+         (ring-values (ssi/ssimgr-snap (car end)) n wins seed))))
+
+;; Commit an anomaly control transaction that has no reason to abort yet.
+(def- commit ((m ssi/SsiMgr) (tx i64)) -> ssi/SsiMgr
+  (match (ssi/ssi-commit m tx)
+    ((res/Ok next) next)
+    ((res/Err e) (error (ssi/ssi-err-msg e)))))
+
+;; A read-only snapshot seeing y=new, x=old completes the rw/rw/wr cycle.
+(def- read-only-cycle ((base st/DbSnap) (seed i64)) -> bool
+  (let* ((x (fx+ 1 (fxmod seed 2))) (y (fx- 3 x))
+         (a (ssi/ssi-begin (ssi/ssi-mgr-from-snap base)))
+         (b (ssi/ssi-begin (car a)))
+         (ta (cdr a)) (tb (cdr b))
+         (writes-a (put-val (car b) ta y seed))
+         (reads-b (read-val writes-a tb y 0))
+         (writes-b (put-val reads-b tb x seed))
+         (first (commit writes-b ta))
+         (c (ssi/ssi-begin-ro first)) (tc (cdr c))
+         (reads-c (read-val (read-val (ssi/ssi-gc (car c)) tc y seed) tc x 0))
+         (m (if (fx= (fxmod (rng seed) 2) 0) (ssi/ssi-gc (commit reads-c tc)) reads-c)))
+    (match (ssi/ssi-commit m tb)
+      ((res/Ok _) nil)
+      ((res/Err e)
+       (let* ((aborted (ssi/ssi-err-mgr e m))
+              (done (if (fx= (ssi/ssi-active-count aborted) 1) (commit aborted tc) aborted))
+              (snap (ssi/ssimgr-snap done)))
+         (and (ssi/ssi-is-serialization-failure-p e) (collected done)
+              (fx= (value snap x) 0) (fx= (value snap y) seed)))))))
+
+;; Alternate write skew, 3- and 4-transaction cycles, and read-only anomalies.
+(def- schedules ((base st/DbSnap) (i i64) (seed i64) (fails i64)) -> i64 !io
+  (if (fx>= i 500) fails
+    (let* ((kind (fxmod i 4))
+           (ok (if (fx= kind 3) (read-only-cycle base seed) (ring base (fx+ 2 kind) seed t))))
+      (schedules base (fx+ i 1) (rng seed) (fx+ fails (trial ok "SSI" i seed))))))
+
+;; Run disk work inside a unique temporary directory; clean up even after a trap.
+(def- scratch () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((r (sys-exec (list "mktemp" "-d" "-t" "w9-db-chaos.XXXXXX") ""))
+         ((out str) (at r 1)))
+    (if (or (not (fx= (at r 0) 0)) (fx< (len out) 2)) (error "mktemp -d failed")
+      (let* ((dir (sub out 0 (fx- (len out) 1)))
+             (attempt (xa-try (lambda () -> i64 (disk-cases dir))))
+             (removed (sys-exec (list "rm" "-rf" "--" dir) "")))
+        (cond ((or (not (fx= (at removed 0) 0)) (not (null (sys-lstat dir)))) (error "scratch cleanup failed"))
+              ((not (eq (at attempt 0) 'ok)) (error (str (at attempt 1))))
+              (t (at attempt 1)))))))
+
+;; Exercise all deterministic trials and make any unexpected rejection/acceptance fatal to the run.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((v (value-cases)) (d (scratch))
+         (base (zeroes (must (st/db-create-table (st/db-empty-snap (uuid)) (schema))) 4))
+         (s (fx+ (schedules base 0 17719 0) (trial (ring base 4 403 nil) "SSI disjoint control" 0 403))))
+    (print (cat "W9 chaos: 600 corruption cases, 500 SSI schedules; failures: value=" (str v)
+             " disk/WAL=" (str d) " SSI=" (str s)))
+    (if (fx= (fx+ v (fx+ d s)) 0) 0 1)))

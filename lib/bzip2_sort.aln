@@ -1,0 +1,146 @@
+;;; Induced suffix sorting for large Bzip2 blocks. A doubled input makes suffix order a cyclic order.
+(module bzip2_sort
+  (export suffix-order)
+
+  ;; Fills both copies with positive symbols, reserving zero for the unique final sentinel.
+  (def- repeat-text ((s str) (p i64) (n i64) (text !i32-vec)) -> !i32-vec
+    (if (fx= p n) text
+      (let* ((symbol (fx+ (byte s p) 1))
+             ((text !i32-vec) (i32-vec-set text p symbol)))
+        (repeat-text s (fx+ p 1) n (i32-vec-set text (fx+ p n) symbol)))))
+
+  ;; Stashes each suffix's S-type bit next to its symbol. Equal symbols inherit the next type.
+  (def- classify ((i i64) (next i64) (text !i32-vec)) -> i32-vec
+    (if (fx< i 0) text
+      (let* ((sym (fxshl (i32-vec-ref text i) 1)) (v (fxor sym (if (fx<= sym next) (if (fx< sym (fxand next -2)) 1 (fxand next 1)) 0))))
+        (classify (fx- i 1) v (i32-vec-set text i v)))))
+
+  ;; Histograms are reused for all induced passes at this level.
+  (def- count-symbols ((text i32-vec) (i i64) (n i64) (count !i32-vec)) -> i32-vec
+    (if (fx= i n) count
+      (let ((k (fxshr (i32-vec-ref text i) 1)))
+        (count-symbols text (fx+ i 1) n (i32-vec-set count k (fx+ (i32-vec-ref count k) 1))))))
+
+  ;; Computes either the first offset or exclusive end of each stable symbol bucket.
+  (def- offsets ((count i32-vec) (i i64) (alphabet i64) (sum i64) (ends bool) (pos !i32-vec)) -> !i32-vec
+    (if (fx= i alphabet) pos
+      (let ((next (fx+ sum (i32-vec-ref count i))))
+        (offsets count (fx+ i 1) alphabet next ends (i32-vec-set pos i (if ends next sum))))))
+
+  ;; A leftmost S-type suffix (LMS) begins where L-type changes to S-type.
+  (defmacro lms? (text i v)
+    `(and (fx= (fxand ,v 1) 1) (fx> ,i 0) (fx= (fxand (i32-vec-ref ,text (fx- ,i 1)) 1) 0)))
+
+  ;; Seeds LMS suffixes at bucket ends, initially in text order.
+  (def- seed ((text i32-vec) (i i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
+    (if (fx<= i 0) sa
+      (let ((v (i32-vec-ref text i)))
+        (if (lms? text i v)
+          (let* ((k (fxshr v 1)) (p (fx- (i32-vec-ref tails k) 1)))
+            (seed text (fx- i 1) (i32-vec-set tails k p) (i32-vec-set sa p i)))
+          (seed text (fx- i 1) tails sa)))))
+
+  ;; In text order induced by sorted reduced suffixes, seeds exactly the same LMS set again.
+  (def- seed-sorted ((text i32-vec) (ids i32-vec) (reduced i32-vec) (i i64)
+                     (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
+    (if (fx< i 0) sa
+      (let* ((j (i32-vec-ref ids (i32-vec-ref reduced i))) (k (fxshr (i32-vec-ref text j) 1))
+             (p (fx- (i32-vec-ref tails k) 1)))
+        (seed-sorted text ids reduced (fx- i 1) (i32-vec-set tails k p) (i32-vec-set sa p j)))))
+
+  ;; L suffixes precede S suffixes in each bucket; predecessor Ls are discovered left to right.
+  (def- induce-l ((text i32-vec) (i i64) (n i64) (heads !i32-vec) (sa !i32-vec)) -> !i32-vec
+    (if (fx= i n) sa
+      (let ((j (fx- (i32-vec-ref sa i) 1)))
+        (if (fx< j 0) (induce-l text (fx+ i 1) n heads sa)
+          (let ((v (i32-vec-ref text j)))
+            (if (fx= (fxand v 1) 1) (induce-l text (fx+ i 1) n heads sa)
+              (let* ((k (fxshr v 1)) (p (i32-vec-ref heads k)))
+                (induce-l text (fx+ i 1) n (i32-vec-set heads k (fx+ p 1)) (i32-vec-set sa p j)))))))))
+
+  ;; Induces S predecessors right to left, replacing the temporary LMS seeds.
+  (def- induce-s ((text i32-vec) (i i64) (tails !i32-vec) (sa !i32-vec)) -> i32-vec
+    (if (fx< i 0) sa
+      (let ((j (fx- (i32-vec-ref sa i) 1)))
+        (if (fx< j 0) (induce-s text (fx- i 1) tails sa)
+          (let ((v (i32-vec-ref text j)))
+            (if (fx= (fxand v 1) 0) (induce-s text (fx- i 1) tails sa)
+              (let* ((k (fxshr v 1)) (p (fx- (i32-vec-ref tails k) 1)))
+                (induce-s text (fx- i 1) (i32-vec-set tails k p) (i32-vec-set sa p j)))))))))
+
+  ;; Compares two LMS substrings through the next LMS, inclusive. Comparing type bits catches unequal endpoints.
+  (def- same-lms ((text i32-vec) (a i64) (b i64) (last i64)) -> bool
+    (let ((x (i32-vec-ref text a)) (y (i32-vec-ref text b)))
+      (and (fx= x y)
+           (or (and (fx= (fxand last 1) 0) (fx= (fxand x 1) 1))
+               (same-lms text (fx+ a 1) (fx+ b 1) x)))))
+
+  ;; Names LMS substrings in induced order; two spare lanes carry the reduced length and alphabet size.
+  (def- names ((text i32-vec) (sa i32-vec) (i i64) (n i64) (prev i64) (name i64) (k i64) (map !i32-vec)) -> i32-vec
+    (if (fx= i n) (i32-vec-set (i32-vec-set map n k) (fx+ n 1) (fx+ name 1))
+      (let* ((j (i32-vec-ref sa i)) (v (i32-vec-ref text j)))
+        (if (lms? text j v)
+          (let ((next (if (and (fx>= prev 0) (fx= v (i32-vec-ref text prev))
+                               (same-lms text (fx+ prev 1) (fx+ j 1) v)) name (fx+ name 1))))
+            (names text sa (fx+ i 1) n j next (fx+ k 1) (i32-vec-set map j next)))
+          (names text sa (fx+ i 1) n prev name k map)))))
+
+  ;; Compacts the named substrings in text order and keeps the source index for each reduced symbol.
+  (def- compact ((map i32-vec) (p i64) (n i64) (j i64) (text !i32-vec) (ids !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx= p n) (cons text ids)
+      (let ((v (i32-vec-ref map p)))
+        (if (fx< v 0) (compact map (fx+ p 1) n j text ids)
+          (compact map (fx+ p 1) n (fx+ j 1) (i32-vec-set text j v) (i32-vec-set ids j p))))))
+
+  ;; Reseeds uniquely named LMS positions in sorted substring order without allocating a reduced text.
+  (def- seed-unique ((text i32-vec) (order i32-vec) (i i64) (tails !i32-vec) (sa !i32-vec)) -> !i32-vec
+    (if (fx< i 0) sa
+      (let* ((j (i32-vec-ref order i)) (v (i32-vec-ref text j)))
+        (if (lms? text j v)
+          (let* ((k (fxshr v 1)) (p (fx- (i32-vec-ref tails k) 1)))
+            (seed-unique text order (fx- i 1) (i32-vec-set tails k p) (i32-vec-set sa p j)))
+          (seed-unique text order (fx- i 1) tails sa)))))
+
+  ;; Sorts LMS names recursively only if they are not distinct. The reduced input has at most half as many positions.
+  (def- sort ((text i32-vec) (n i64) (alphabet i64)) -> i32-vec
+    (let* ((count (count-symbols text 0 n (i32-vec-make alphabet 0)))
+           (last (fx- n 1))
+           ((heads !i32-vec) (offsets count 0 alphabet 0 nil (i32-vec-make alphabet 0)))
+           ((tails !i32-vec) (offsets count 0 alphabet 0 t (i32-vec-make alphabet 0)))
+           ((seeded !i32-vec) (seed text last tails (i32-vec-make n -1)))
+           (sa (induce-s text last (offsets count 0 alphabet 0 t (i32-vec-make alphabet 0)) (induce-l text 0 n heads seeded)))
+           (map (names text sa 0 n -1 -1 0 (i32-vec-make (fx+ n 2) -1)))
+           (k (i32-vec-ref map n)) (a (i32-vec-ref map (fx+ n 1)))
+           ((tails !i32-vec) (offsets count 0 alphabet 0 t (i32-vec-make alphabet 0)))
+           ((dst !i32-vec) (i32-vec-make n -1))
+           ((seeded !i32-vec)
+            (if (fx= k a) (seed-unique text sa last tails dst)
+              (let* ((reduced (compact map 0 n 0 (i32-vec-make k 0) (i32-vec-make k 0)))
+                     (r (sort (classify-reduced (car reduced) k) k a)))
+                (seed-sorted text (cdr reduced) r (fx- k 1) tails dst)))))
+      (induce-s text last (offsets count 0 alphabet 0 t (i32-vec-make alphabet 0))
+                (induce-l text 0 n (offsets count 0 alphabet 0 nil (i32-vec-make alphabet 0)) seeded))))
+
+  ;; Classifies a reduced text in fresh storage, seeding the sentinel as S-type.
+  (def- classify-copy ((src i32-vec) (i i64) (next i64) (text !i32-vec)) -> i32-vec
+    (if (fx< i 0)
+      text
+      (let* ((sym (fxshl (i32-vec-ref src i) 1))
+             (v
+               (fxor sym
+                 (cond
+                   ((fx< sym (fxand next -2)) 1)
+                   ((fx= sym (fxand next -2)) (fxand next 1))
+                   (t 0)))))
+        (classify-copy src (fx- i 1) v (i32-vec-set text i v)))))
+
+  ;; Retains the unique terminal symbol zero when constructing the next level.
+  (def- classify-reduced ((src i32-vec) (n i64)) -> i32-vec (classify-copy src (fx- n 2) 1 (i32-vec-make n 1)))
+
+  ;; Orders the suffixes of s ++ s ++ sentinel; rows starting before len(s) are the cyclic rotations.
+  (def suffix-order ((s str)) -> i32-vec
+    (let ((n (len s)))
+      (if (fx= n 0) (i32-vec-make 1 0)
+        (let* ((last (fxshl n 1)) (size (fx+ last 1))
+               (text (classify (fx- last 1) 1 (repeat-text s 0 n (i32-vec-make size 1)))))
+          (sort text size 257))))))

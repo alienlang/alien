@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "suite": "a100_recsys_fullstack_v2_9mod_vs_pytorch",
+  "provenance": {
+    "date_utc": "2026-12-10T03:56:48Z",
+    "git_commit": "1765c562f",
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_fullstack_v2.aln --out-elf /tmp/bench_fsv2 && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_fsv2 --call main > /tmp/aln_fsv2.log",
+    "reproduce_merge": "python3 bench/ml/bench_a100_recsys_fullstack_v2_pt.py --alien-log /tmp/aln_fsv2.log --out bench/ml/results_a100_recsys_fullstack_v2.json"
+  },
+  "hardware": {
+    "gpu": "NVIDIA A100-PG509-200",
+    "vram_gib": 39
+  },
+  "software": {
+    "pytorch_version": "2.8.0+cu128",
+    "cuda_version": "12.8"
+  },
+  "rows": [
+    {
+      "cell": "fullstack_v2_serve_b16_l64_hstu_swiglu",
+      "mode": "serve",
+      "b_req": 16,
+      "l_seq": 64,
+      "alien_us": 217.99,
+      "alien_p50_us": 220.662,
+      "alien_p99_us": 238.267,
+      "alien_reqs_per_s": 73397.9,
+      "pt_eager_us": 1106.282,
+      "pt_cudagraph_us": 403.781,
+      "speedup_vs_pt_eager": 5.075,
+      "speedup_vs_pt_cudagraph": 1.852
+    },
+    {
+      "cell": "fullstack_v2_serve_b64_l64_hstu_swiglu",
+      "mode": "serve",
+      "b_req": 64,
+      "l_seq": 64,
+      "alien_us": 409.102,
+      "alien_p50_us": 409.953,
+      "alien_p99_us": 502.815,
+      "alien_reqs_per_s": 156440.1,
+      "pt_eager_us": 1096.837,
+      "pt_cudagraph_us": 745.221,
+      "speedup_vs_pt_eager": 2.681,
+      "speedup_vs_pt_cudagraph": 1.822
+    },
+    {
+      "cell": "fullstack_v2_serve_b128_l64_hstu_swiglu",
+      "mode": "serve",
+      "b_req": 128,
+      "l_seq": 64,
+      "alien_us": 588.015,
+      "alien_p50_us": 591.746,
+      "alien_p99_us": 938.131,
+      "alien_reqs_per_s": 217681.7,
+      "pt_eager_us": 1334.065,
+      "pt_cudagraph_us": 1253.161,
+      "speedup_vs_pt_eager": 2.269,
+      "speedup_vs_pt_cudagraph": 2.131
+    },
+    {
+      "cell": "fullstack_v2_train_b32_l64_hstu_adamw",
+      "mode": "train",
+      "b_req": 32,
+      "l_seq": 64,
+      "alien_us": 1235.181,
+      "alien_cands_per_s": 1658056.6,
+      "pt_eager_us": 5269.942,
+      "pt_cudagraph_us": 1761.337,
+      "speedup_vs_pt_eager": 4.267,
+      "speedup_vs_pt_cudagraph": 1.426
+    },
+    {
+      "cell": "fullstack_v2_train_b64_l64_hstu_adamw",
+      "mode": "train",
+      "b_req": 64,
+      "l_seq": 64,
+      "alien_us": 2033.372,
+      "alien_cands_per_s": 2014387.9,
+      "pt_eager_us": 5693.652,
+      "pt_cudagraph_us": 2740.816,
+      "speedup_vs_pt_eager": 2.8,
+      "speedup_vs_pt_cudagraph": 1.348
+    }
+  ]
+}

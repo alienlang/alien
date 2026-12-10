@@ -1,0 +1,1 @@
+COMPILE-ERROR: Match error: &open must end a record pattern

@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k
+;; CRIT-A: a 0-capability function whose parameter is typed `(Router !pure)` is pure only under that contract, so it
+;; is no "pure higher-order" argument: `apply-it` would call it on an unchecked `any` router with no `!dyn` at all.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def pc2 ((r (Router !pure))) -> i64 (pure-call r 1))
+
+(def apply-it ((h any) (r any)) -> i64 (funcall h r))
+
+(def main () -> i64 !io (apply-it pc2 (make-Router io-fn)))

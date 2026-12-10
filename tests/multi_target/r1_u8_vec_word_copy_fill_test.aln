@@ -1,0 +1,576 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/r1_u8_vec_word_copy_fill_test.aln
+;;; End-to-end multi-target verification for Mobile Media R1 (`u8-vec` LE word loads/stores,
+;;; memmove-safe `u8-vec-copy`, and `u8-vec-fill`): x86-64 (-O1/-O2/GC64K/--verify-ir/XAO/.o),
+;;; AArch64 (qemu-aarch64), wasm32-wasi, wasm32-web (Node + Bun + --wasm-embedded + 0 B unused),
+;;; alien-eval, alien-opt non-DCE, sandbox fuel, affine in-place vs shared copy, and row microbench.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Executes argv via sys-exec and raises with stdout/stderr on non-zero exit.
+(def- run-ok ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat label " failed (rc=" (str (nth 0 r)) "): " (nth 1 r) (nth 2 r))))))
+
+;; Extracts the first trimmed output line from command stdout.
+(def- first-line ((out str)) -> str
+  (let* ((t0 (s/trim out))
+         (nl (string-find t0 "\n" 0)))
+    (if (fx< nl 0) t0 (sub t0 0 nl))))
+
+;; Pure strict-typed program checking --caps none, affine in-place FBIP (eq pointer), &u8-vec borrows, and self-copy.
+(def- src-pure-strict () -> str
+  (cat "(def- sum-bor ((v &u8-vec)) -> i64\n"
+       "  (fx+ (u8-vec-u16-at v 0) (fx+ (u8-vec-u32-at v 2) (u8-vec-u56-at v 9))))\n"
+       "(def- copy-from-bor ((d !u8-vec) (s &u8-vec)) -> !u8-vec\n"
+       "  (u8-vec-copy d 0 s 0 8))\n"
+       "(def- row-step ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) v\n"
+       "    (let* ((w (u8-vec-u32-at v i))\n"
+       "           ((v2 !u8-vec) (u8-vec-set-u32 v i (fxxor w 255))))\n"
+       "      (row-step v2 (fx+ i 4) n))))\n"
+       "(def- affine-self-fwd ((v !u8-vec)) -> !u8-vec (u8-vec-copy v 0 v 3 8))\n"
+       "(def- affine-self-bwd ((v !u8-vec)) -> !u8-vec (u8-vec-copy v 3 v 0 8))\n"
+       "(def- affine-fill-op ((v !u8-vec)) -> !u8-vec (u8-vec-fill v 2 6 -86))\n"
+       "(def- affine-set56-op ((v !u8-vec)) -> !u8-vec (u8-vec-set-u56 v 9 -1))\n"
+       "(def main () -> i64\n"
+       "  (let* (((v0 !u8-vec) (u8-vec-make 16 0))\n"
+       "         ((v1 !u8-vec) (u8-vec-set-u16 v0 0 4660))\n"
+       "         ((v2 !u8-vec) (u8-vec-set-u32 v1 2 305419896))\n"
+       "         ((v3 !u8-vec) (affine-set56-op v2))\n"
+       "         (sm (sum-bor v3))\n"
+       "         ((v4 !u8-vec) (row-step v3 0 8))\n"
+       "         ((v5 !u8-vec) (affine-self-fwd v4))\n"
+       "         ((v6 !u8-vec) (affine-self-bwd v5))\n"
+       "         ((v7 !u8-vec) (affine-fill-op v6))\n"
+       "         ((d0 !u8-vec) (u8-vec-make 16 7))\n"
+       "         ((d1 !u8-vec) (copy-from-bor d0 v7)))\n"
+       "    (if (and (fx= sm (fx+ 4660 (fx+ 305419896 72057594037927935)))\n"
+       "             (fx= (u8-vec-ref v7 2) 170) (fx= (u8-vec-ref d1 2) 170) (fx= (u8-vec-ref d1 8) 7))\n"
+       "      1 0)))\n"))
+
+;; Part 1 of cross-target parity suite: deterministic ramp, oracle slice/memmove check, and word roundtrips.
+(def- src-parity-part1 () -> str
+  (cat "(def- mk-ramp ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) v (mk-ramp (u8-vec-set v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))\n"
+       "(def- ref-le ((v u8-vec) (off i64) (k i64) (sh i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc\n"
+       "    (ref-le v (fx+ off 1) (fx- k 1) (fx+ sh 8) (fxor acc (fxshl (u8-vec-ref v off) sh)))))\n"
+       "(def- chk-loads ((v u8-vec) (off i64) (n i64)) -> i64\n"
+       "  (if (fx> (fx+ off 7) n) 1\n"
+       "    (if (and (fx= (u8-vec-u16-at v off) (ref-le v off 2 0 0))\n"
+       "             (fx= (u8-vec-u32-at v off) (ref-le v off 4 0 0))\n"
+       "             (fx= (u8-vec-u56-at v off) (ref-le v off 7 0 0)))\n"
+       "      (chk-loads v (fx+ off 1) n) 0)))\n"
+       "(def- chk-set-tail () -> i64\n"
+       "  (let* ((a (u8-vec-make 7 17))\n"
+       "         (b (u8-vec-set-u56 a 0 562949953421311))\n"
+       "         (c (u8-vec-make 9 99))\n"
+       "         (d (u8-vec-set-u56 c 1 1152921504606846975))\n"
+       "         (e (u8-vec-set-u32 d 2 -2))\n"
+       "         (f (u8-vec-set-u16 e 0 -256)))\n"
+       "    (if (and (fx= (u8-vec-u56-at b 0) 562949953421311)\n"
+       "             (fx= (u8-vec-ref a 0) 17)\n"
+       "             (fx= (u8-vec-ref d 0) 99) (fx= (u8-vec-ref d 8) 99)\n"
+       "             (fx= (u8-vec-u56-at d 1) 72057594037927935)\n"
+       "             (fx= (u8-vec-u32-at e 2) 4294967294)\n"
+       "             (fx= (u8-vec-u16-at f 0) 65280)\n"
+       "             (fx= (u8-vec-ref f 8) 99))\n"
+       "      1 0)))\n"))
+
+;; Part 2 of cross-target parity suite: exhaustive overlap memmove matrix (both directions & all gap classes) + fill.
+(def- src-parity-part2 () -> str
+  (cat "(def- oracle-copy ((dst u8-vec) (doff i64) (src u8-vec) (soff i64) (cnt i64) (i i64) (out !u8-vec)) -> u8-vec\n"
+       "  (if (fx>= i cnt) out\n"
+       "    (oracle-copy dst doff src soff cnt (fx+ i 1) (u8-vec-set out (fx+ doff i) (u8-vec-ref src (fx+ soff i))))))\n"
+       "(def- clone-u8 ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec\n"
+       "  (if (fx>= i n) out (clone-u8 src (fx+ i 1) n (u8-vec-set out i (u8-vec-ref src i)))))\n"
+       "(def- chk-one-overlap ((base u8-vec) (doff i64) (soff i64) (cnt i64)) -> i64\n"
+       "  (let* ((n (u8-vec-len base))\n"
+       "         (want (oracle-copy base doff base soff cnt 0 (clone-u8 base 0 n (u8-vec-make n 0))))\n"
+       "         (sh (u8-vec-copy base doff base soff cnt))\n"
+       "         ((af0 !u8-vec) (clone-u8 base 0 n (u8-vec-make n 0)))\n"
+       "         ((af !u8-vec) (u8-vec-copy af0 doff af0 soff cnt)))\n"
+       "    (if (and (equal sh want) (equal af want)) 1 0)))\n"
+       "(def- chk-gaps ((base u8-vec) (gaps (list i64))) -> i64\n"
+       "  (if (null gaps) 1\n"
+       "    (let* ((g (car gaps))\n"
+       "           (ok1 (chk-one-overlap base 5 (fx+ 5 g) 140))\n"
+       "           (ok2 (chk-one-overlap base (fx+ 5 g) 5 140))\n"
+       "           (ok3 (chk-one-overlap base 3 (fx+ 3 g) 17))\n"
+       "           (ok4 (chk-one-overlap base (fx+ 3 g) 3 17)))\n"
+       "      (if (and (fx= ok1 1) (fx= ok2 1) (fx= ok3 1) (fx= ok4 1)) (chk-gaps base (cdr gaps)) 0))))\n"
+       "(def- chk-fill-matrix () -> i64\n"
+       "  (let* ((v0 (mk-ramp (u8-vec-make 160 0) 0 160))\n"
+       "         (v1 (u8-vec-fill v0 13 77 -86))\n"
+       "         (v2 (u8-vec-fill v1 0 1 1152921504606846975))\n"
+       "         (v3 (u8-vec-fill v2 159 1 4660))\n"
+       "         (v4 (u8-vec-fill v3 160 0 99))\n"
+       "         (v5 (u8-vec-fill v3 0 0 99)))\n"
+       "    (if (and (fx= (u8-vec-ref v1 12) (u8-vec-ref v0 12))\n"
+       "             (fx= (u8-vec-ref v1 13) 170) (fx= (u8-vec-ref v1 89) 170)\n"
+       "             (fx= (u8-vec-ref v1 90) (u8-vec-ref v0 90))\n"
+       "             (fx= (u8-vec-ref v0 13) (fxand (fx+ (fx* 13 37) 11) 255))\n"
+       "             (fx= (u8-vec-ref v2 0) 255) (fx= (u8-vec-ref v3 159) 52)\n"
+       "             (eq v4 v3) (eq v5 v3)\n"
+       "             ;; Boundary lengths around 64-byte ERMS rep stosq/stosb threshold (63, 64, 65, 71, 72, 73)\n"
+       "             (fx= (chk-fill-lens v0 '(1 7 8 15 63 64 65 71 72 73 128)) 1)\n"
+       "             ;; u8-vec-eq-range across SIMD 16B / 8B / scalar lengths + mismatch at first/last byte\n"
+       "             (u8-vec-eq-range v0 0 v0 0 160) (u8-vec-eq-range v0 17 v0 17 0)\n"
+       "             (u8-vec-eq-range v1 13 (u8-vec-make 77 170) 0 77)\n"
+       "             (not (u8-vec-eq-range v1 12 (u8-vec-make 77 170) 0 77))\n"
+       "             (not (u8-vec-eq-range v1 13 (u8-vec-set (u8-vec-make 77 170) 76 171) 0 77))\n"
+       "             (u8-vec-eq-range v1 13 v1 29 33)\n"
+       "             (not (u8-vec-eq-range v0 0 v0 1 15)))\n"
+       "      1 0)))\n"
+       "(def- chk-fill-lens ((base u8-vec) (lens (list i64))) -> i64\n"
+       "  (if (null lens) 1\n"
+       "    (let* ((n (car lens)) (off 11) (f (u8-vec-fill base off n 165)) (ref (u8-vec-make n 165)))\n"
+       "      (if (and (fx= (u8-vec-ref f (fx- off 1)) (u8-vec-ref base (fx- off 1)))\n"
+       "               (fx= (u8-vec-ref f (fx+ off n)) (u8-vec-ref base (fx+ off n)))\n"
+       "               (u8-vec-eq-range f off ref 0 n))\n"
+       "        (chk-fill-lens base (cdr lens)) 0))))\n"))
+
+;; Part 3 of cross-target parity suite: affine in-place eq checks, arena fallback, first-class funcall/apply, and main.
+(def- src-parity-part3 () -> str
+  (cat "(def- chk-affine-eq () -> i64\n"
+       "  (let* ((s0 (u8-vec-make 32 5))\n"
+       "         (s1 (u8-vec-set-u16 s0 0 1234))\n"
+       "         (s2 (u8-vec-set-u32 s0 4 5678))\n"
+       "         (s3 (u8-vec-set-u56 s0 8 9012))\n"
+       "         (s4 (u8-vec-copy s0 0 s0 4 8))\n"
+       "         (s5 (u8-vec-fill s0 2 6 77))\n"
+       "         (se (u8-vec-copy s0 32 s0 0 0))\n"
+       "         (si (u8-vec-copy s0 4 s0 4 12))\n"
+       "         ((a0 !u8-vec) (u8-vec-make 32 3))\n"
+       "         ((a1 !u8-vec) (u8-vec-set-u16 a0 0 4660))\n"
+       "         ((a2 !u8-vec) (u8-vec-set-u32 a1 4 305419896))\n"
+       "         ((a3 !u8-vec) (u8-vec-set-u56 a2 8 72057594037927935))\n"
+       "         ((a4 !u8-vec) (u8-vec-copy a3 16 a3 0 12))\n"
+       "         ((a5 !u8-vec) (u8-vec-fill a4 28 4 222))\n"
+       "         (ar-ok (with-arena (let* ((ov (u8-vec-set-u32 s0 0 1111))) (if (and (not (eq ov s0)) (fx= (u8-vec-ref s0 0) 5)) 1 0)))))\n"
+       "    (if (and (not (eq s1 s0)) (not (eq s2 s0)) (not (eq s3 s0)) (not (eq s4 s0)) (not (eq s5 s0))\n"
+       "             (eq se s0) (eq si s0) (fx= (u8-vec-ref s0 0) 5)\n"
+       "             (fx= (u8-vec-u16-at a5 0) 4660) (fx= (u8-vec-u32-at a5 4) 305419896)\n"
+       "             (fx= (u8-vec-u56-at a5 8) 72057594037927935)\n"
+       "             (fx= (u8-vec-u32-at a5 20) 305419896) (fx= (u8-vec-ref a5 31) 222)\n"
+       "             (fx= ar-ok 1))\n"
+       "      1 0)))\n"
+       "(def- chk-first-class () -> i64\n"
+       "  (let* ((f-r16 u8-vec-u16-at) (f-r32 u8-vec-u32-at) (f-r56 u8-vec-u56-at)\n"
+       "         (f-w16 u8-vec-set-u16) (f-w32 u8-vec-set-u32) (f-w56 u8-vec-set-u56)\n"
+       "         (f-cp u8-vec-copy) (f-fl u8-vec-fill) (f-eq u8-vec-eq-range)\n"
+       "         (v0 (u8-vec-make 16 1))\n"
+       "         (v1 (funcall f-w16 v0 0 43981))\n"
+       "         (v2 (apply f-w32 (list v1 2 305419896)))\n"
+       "         (v3 (funcall f-w56 v2 9 281474976710655))\n"
+       "         (v4 (apply f-cp (list v3 0 v3 2 4)))\n"
+       "         (v5 (funcall f-fl v4 6 3 200)))\n"
+       "    (if (and (fx= (funcall f-r16 v1 0) 43981)\n"
+       "             (fx= (apply f-r32 (list v2 2)) 305419896)\n"
+       "             (fx= (funcall f-r56 v3 9) 281474976710655)\n"
+       "             (fx= (u8-vec-u32-at v4 0) 305419896)\n"
+       "             (fx= (u8-vec-ref v5 7) 200)\n"
+       "             (funcall f-eq v5 6 (u8-vec-make 3 200) 0 3)\n"
+       "             (not (apply f-eq (list v5 5 (u8-vec-make 3 200) 0 3)))\n"
+       "             (fx= (u8-vec-ref v0 0) 1))\n"
+       "      1 0)))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((base (mk-ramp (u8-vec-make 260 0) 0 260))\n"
+       "         (r1 (chk-loads base 0 260))\n"
+       "         (r2 (chk-set-tail))\n"
+       "         (r3 (chk-gaps base '(1 2 3 4 5 6 7 8 15 31 63 64 65 96)))\n"
+       "         (r4 (chk-fill-matrix))\n"
+       "         (r5 (chk-affine-eq))\n"
+       "         (r6 (chk-first-class)))\n"
+       "    (print (list r1 r2 r3 r4 r5 r6))\n"
+       "    0))\n"))
+
+;; Dynamic error/OOB/overflow/non-mutation suite run with --no-typecheck across x64, AArch64, and alien-eval.
+(def- src-errors () -> str
+  (cat "(def- must-err (th needle) !try\n"
+       "  (let ((r (xa-try th)))\n"
+       "    (if (and (eq (at r 0) 'err) (fx>= (string-find (at r 1) needle 0) 0)) 1 0)))\n"
+       "(def- chk-affine-no-mut () !try\n"
+       "  (let* ((v (u8-vec-from-list '(11 22 33 44 55 66 77 88)))\n"
+       "         (e1 (must-err (lambda () (u8-vec-set-u16 v 0 \"bad\")) \"Expected integer\"))\n"
+       "         (e2 (must-err (lambda () (u8-vec-set-u32 v 0 1152921504606846976)) \"Expected integer\"))\n"
+       "         (e3 (must-err (lambda () (u8-vec-set-u56 v 1 nil)) \"Expected integer\"))\n"
+       "         (e4 (must-err (lambda () (u8-vec-fill v 0 4 \"bad\")) \"Expected integer\"))\n"
+       "         (e5 (must-err (lambda () (u8-vec-fill v 0 0 \"bad\")) \"Expected integer\"))\n"
+       "         (e6 (must-err (lambda () (u8-vec-fill v 0 0 1152921504606846976)) \"Expected integer\"))\n"
+       "         (intact (if (equal v (u8-vec-from-list '(11 22 33 44 55 66 77 88))) 1 0)))\n"
+       "    (if (and (= e1 1) (= e2 1) (= e3 1) (= e4 1) (= e5 1) (= e6 1) (= intact 1)) 1 0)))\n"
+       "(def main () (!io !try)\n"
+       "  (let ((v (u8-vec-make 8 42))\n"
+       "        (v7 (u8-vec-make 7 42))\n"
+       "        (iv (i64-vec-make 4 0))\n"
+       "        (maxfx 1152921504606846975)\n"
+       "        (big 1152921504606846976))\n"
+       "    (print (list\n"
+       "      (must-err (lambda () (u8-vec-u16-at \"ab\" 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-u32-at iv 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-u56-at 7 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-u16-at v -1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-u16-at v 7)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-u32-at v 5)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-u56-at v7 1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-u56-at v maxfx)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-u32-at v big)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-set-u16 \"ab\" 0 1)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-set-u32 iv 0 1)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-set-u56 v7 1 1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-set-u32 v -1 1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-set-u16 v maxfx 1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-set-u56 v big 1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy \"ab\" 0 v 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 0 \"ab\" 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-copy v -1 v 0 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 0 v -1 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 0 v 0 -1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 9 v 0 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 0 v 9 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 1 v 0 maxfx)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v maxfx v 0 1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 0 v 1 maxfx)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-copy v 5 v 0 4)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-fill \"ab\" 0 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-fill v -1 0 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-fill v 9 0 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-fill v 0 -1 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-fill v 1 maxfx 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-fill v maxfx 1 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-fill v 5 4 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range \"ab\" 0 v 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 0 \"ab\" 0 0)) \"expects a u8-vec\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v -1 v 0 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 0 v -1 0)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 0 v 0 -1)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 5 v 0 4)) \"Index out of bounds\")\n"
+       "      (must-err (lambda () (u8-vec-eq-range v 1 v 0 maxfx)) \"Index out of bounds\")\n"
+       "      (chk-affine-no-mut)))\n"
+       "    0))\n"))
+
+;; Sandbox fuel exhaustion + no-mutation check under xa-jit-sandbox (AST forms).
+(def- src-sandbox () -> str
+  (cat "(def main () (!io !jit)\n"
+       "  (let* ((p1 '((def g () (let ((v (u8-vec-make 65536 1))) (u8-vec-copy v 0 v 1 65535)))))\n"
+       "         (p2 '((def g () (let ((v (u8-vec-make 65536 1))) (u8-vec-fill v 0 65536 7)))))\n"
+       "         (p3 '((def g () (let* ((v (u8-vec-make 32 5)) (v2 (u8-vec-set-u32 v 0 123456))) (list (u8-vec-ref v 0) (u8-vec-u32-at v2 0))))))\n"
+       "         (r1 (xa-jit-sandbox p1 \"g\" nil \"none\" 16777216 9000))\n"
+       "         (r2 (xa-jit-sandbox p2 \"g\" nil \"none\" 16777216 9000))\n"
+       "         (r3 (xa-jit-sandbox p3 \"g\" nil \"none\" 16777216 100000)))\n"
+       "    (print (list r1 r2 r3))\n"
+       "    0))\n"))
+
+;; Row-kernel microbenchmark comparing R1 (u8-vec-u32-at / u8-vec-set-u32 / copy / fill) vs byte-by-byte ref/set.
+(def- src-bench () -> str
+  (cat "(def- byte-row ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) dst\n"
+       "    (let* ((b0 (fxxor (u8-vec-ref src i) 90))\n"
+       "           (b1 (fxxor (u8-vec-ref src (fx+ i 1)) 165))\n"
+       "           (b2 (fxxor (u8-vec-ref src (fx+ i 2)) 60))\n"
+       "           (b3 (fxxor (u8-vec-ref src (fx+ i 3)) 195))\n"
+       "           ((d1 !u8-vec) (u8-vec-set dst i b0))\n"
+       "           ((d2 !u8-vec) (u8-vec-set d1 (fx+ i 1) b1))\n"
+       "           ((d3 !u8-vec) (u8-vec-set d2 (fx+ i 2) b2))\n"
+       "           ((d4 !u8-vec) (u8-vec-set d3 (fx+ i 3) b3)))\n"
+       "      (byte-row src d4 (fx+ i 4) n))))\n"
+       "(def- word-row ((src u8-vec) (dst !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) dst\n"
+       "    (let* ((w (fxxor (u8-vec-u32-at src i) 3275531610))\n"
+       "           ((d1 !u8-vec) (u8-vec-set-u32 dst i w)))\n"
+       "      (word-row src d1 (fx+ i 4) n))))\n"
+       "(def- loop-byte ((src u8-vec) (dst !u8-vec) (k i64)) -> !u8-vec\n"
+       "  (if (fx<= k 0) dst (loop-byte src (byte-row src dst 0 7680) (fx- k 1))))\n"
+       "(def- loop-word ((src u8-vec) (dst !u8-vec) (k i64)) -> !u8-vec\n"
+       "  (if (fx<= k 0) dst (loop-word src (word-row src dst 0 7680) (fx- k 1))))\n"
+       "(def- mk-src ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) v (mk-src (u8-vec-set v i (fxand (fx+ (fx* i 29) 7) 255)) (fx+ i 1) n)))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((src (mk-src (u8-vec-make 7680 0) 0 7680))\n"
+       "         ((b0 !u8-vec) (u8-vec-make 7680 0))\n"
+       "         ((w0 !u8-vec) (u8-vec-make 7680 0))\n"
+       "         ((b1 !u8-vec) (loop-byte src b0 200))\n"
+       "         ((w1 !u8-vec) (loop-word src w0 200))\n"
+       "         (t0 (sys-time-ns))\n"
+       "         ((b2 !u8-vec) (loop-byte src b1 2000))\n"
+       "         (t1 (sys-time-ns))\n"
+       "         ((w2 !u8-vec) (loop-word src w1 2000))\n"
+       "         (t2 (sys-time-ns))\n"
+       "         (ok (if (equal b2 w2) 1 0)))\n"
+       "    (print (list ok (fx- t1 t0) (fx- t2 t1)))\n"
+       "    0))\n"))
+
+;; Alloc-delta program verifying 0 B/iter allocation for affine set-u{16,32,56}, copy (self & distinct), and fill.
+(def- src-alloc () -> str
+  (cat "(def- spin-aff ((v !u8-vec) (s u8-vec) (k i64)) -> !u8-vec\n"
+       "  (if (fx<= k 0) v\n"
+       "    (let* (((v1 !u8-vec) (u8-vec-set-u16 v 0 k))\n"
+       "           ((v2 !u8-vec) (u8-vec-set-u32 v1 4 k))\n"
+       "           ((v3 !u8-vec) (u8-vec-set-u56 v2 8 k))\n"
+       "           ((v4 !u8-vec) (u8-vec-copy v3 64 v3 32 4096))\n"
+       "           ((v5 !u8-vec) (u8-vec-copy v4 16 s 0 1024))\n"
+       "           ((v6 !u8-vec) (u8-vec-fill v5 5000 1024 k)))\n"
+       "      (spin-aff v6 s (fx- k 1)))))\n"
+       "(def- spin-sh ((v u8-vec) (k i64) (acc i64)) -> i64\n"
+       "  (if (fx<= k 0) acc (spin-sh v (fx- k 1) (fx+ acc (u8-vec-ref (u8-vec-fill v 0 64 k) 0)))))\n"
+       "(def main () -> i64 !io\n"
+       "  (let* ((args (reverse (sys-argv))) (n (int (nth 0 args))) (w (nth 1 args))\n"
+       "         (s (u8-vec-make 1024 7)))\n"
+       "    (if (equal w \"aff\")\n"
+       "      (u8-vec-ref (spin-aff (u8-vec-make 8192 1) s n) 0)\n"
+       "      (spin-sh (u8-vec-make 8192 1) n 0))))\n"))
+
+;; Parses ALLOC_BYTES from --gc-stats output, or -1 if missing.
+(def- parse-alloc ((out str)) -> i64
+  (let ((i (string-find out "ALLOC_BYTES=" 0)))
+    (if (fx< i 0)
+      -1
+      (let ((j (string-find out " " (fx+ i 12))))
+        (int (sub out (fx+ i 12) (if (fx< j 0) (len out) j)))))))
+
+;; Measures ALLOC_BYTES for workload `w` at `n` iterations via --gc-stats.
+(def- alloc-bytes ((bin str) (w str) (n i64)) -> i64 !exec
+  (let ((r (sys-exec (list bin "--gc-stats" "--call" "main" "--" w (str n)) "")))
+    (if (fx= (nth 0 r) 0) (parse-alloc (cat (nth 1 r) (nth 2 r))) -1)))
+
+;; JS runner compatible with both Node.js and Bun for wasm32-wasi, wasm32-web, and unused tree-shaking checks.
+(def- js-runner-script () -> str
+  (cat "const fs = require('node:fs');\n"
+       "const assert = require('node:assert/strict');\n"
+       "const [,, mode, wasmPath] = process.argv;\n"
+       "const bytes = fs.readFileSync(wasmPath);\n"
+       "assert.equal(WebAssembly.validate(bytes), true, 'WebAssembly.validate failed for ' + wasmPath);\n"
+       "if (mode === 'check-unused') {\n"
+       "  const txt = bytes.toString('latin1');\n"
+       "  const bad = ['rt_b_u8_vec_u16_at', 'rt_b_u8_vec_u32_at', 'rt_b_u8_vec_u56_at',\n"
+       "               'rt_w1f_u8_set_word', 'rt_w1f_u8_copy', 'rt_w1f_u8_fill'];\n"
+       "  const hits = bad.filter(s => txt.includes(s));\n"
+       "  assert.deepEqual(hits, [], 'unused R1 symbols leaked into wasm: ' + hits.join(','));\n"
+       "  process.exit(0);\n"
+       "}\n"
+       "if (mode === 'wasi') {\n"
+       "  const { WASI } = require('node:wasi');\n"
+       "  const wasi = new WASI({ version: 'preview1' });\n"
+       "  WebAssembly.instantiate(bytes, wasi.getImportObject()).then(({ instance }) => {\n"
+       "    wasi.start(instance);\n"
+       "  }).catch(e => { console.error(e); process.exit(1); });\n"
+       "} else if (mode === 'web') {\n"
+       "  WebAssembly.instantiate(bytes, {}).then(({ instance }) => {\n"
+       "    const e = instance.exports;\n"
+       "    const rc = e.main();\n"
+       "    assert.equal(rc, 0, 'non-zero wasm32-web main exit code: ' + rc);\n"
+       "    const ptr = e.alien_out_ptr() >>> 0, len = e.alien_out_len() >>> 0;\n"
+       "    const out = Buffer.from(new Uint8Array(e.memory.buffer, ptr, len)).toString('utf8');\n"
+       "    process.stdout.write(out);\n"
+       "  }).catch(e => { console.error(e); process.exit(1); });\n"
+       "}\n"))
+
+;; Verifies x86-64 (-O1/-O2/GC64K/--caps none --strict-types --verify-ir), inline AIR-L lowering, and error matrix.
+(def- run-x64-suite ((td str) (strict-aln str) (par-aln str) (err-aln str)) -> str (!io !fs !exec)
+  (let* ((s-bin (sh/path-join td "strict_x64"))
+         (o1-bin (sh/path-join td "par_o1"))
+         (o2-bin (sh/path-join td "par_o2"))
+         (e1-bin (sh/path-join td "err_o1"))
+         (e2-bin (sh/path-join td "err_o2"))
+         (air-out (run-ok (list "./build/alien" "-O2" "--strict-types" "--emit-air-l" "--file" strict-aln) "emit air-l"))
+         (want "(1 1 1 1 1 1)")
+         (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+    ;; Confirm proven u8-vec loads lower inline (no rt_b_u8_vec_u*_at calls in sum-bor) and u56 uses i32+i16+i8.
+    (if (or (fx>= (string-find air-out "rt_b_u8_vec_u16_at" 0) 0)
+            (fx>= (string-find air-out "rt_b_u8_vec_u32_at" 0) 0)
+            (fx>= (string-find air-out "rt_b_u8_vec_u56_at" 0) 0))
+      (error "expected proven u8-vec-u{16,32,56}-at calls to lower inline without runtime call") t)
+    (if (fx< (string-find air-out "rt_w1d_vec_writable" 0) 0)
+      (error "expected affine u8-vec-set-u{16,32,56} to lower inline with rt_w1d_vec_writable") t)
+    (if (fx< (string-find air-out "pwfc-pwf_" 0) 0)
+      (error "expected pwf loop-carried writable flag in row-step") t)
+    (run-ok (list "./build/alien" "-O2" "--caps" "none" "--strict-types" "--verify-ir"
+                  "--file" strict-aln "--out-elf" s-bin) "x64 strict-types --caps none --verify-ir")
+    (if (not (equal (s/trim (run-ok (list s-bin "--call" "main") "run strict_x64")) "1"))
+      (error "strict_x64 returned unexpected result") t)
+    (run-ok (list "./build/alien" "-O1" "--strict-types" "--file" par-aln "--out-elf" o1-bin) "compile par_o1")
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--verify-ir" "--file" par-aln "--out-elf" o2-bin) "compile par_o2")
+    (run-ok (list "./build/alien" "-O1" "--no-typecheck" "--file" err-aln "--out-elf" e1-bin) "compile err_o1")
+    (run-ok (list "./build/alien" "-O2" "--no-typecheck" "--file" err-aln "--out-elf" e2-bin) "compile err_o2")
+    (let* ((oo1 (first-line (run-ok (list o1-bin "--call" "main") "run par_o1")))
+           (oo2 (first-line (run-ok (list o2-bin "--call" "main") "run par_o2")))
+           (o64 (first-line (run-ok (list o2-bin "--gc-size" "65536" "--call" "main") "run par_o2 GC64K")))
+           (eo1 (first-line (run-ok (list e1-bin "--call" "main") "run err_o1")))
+           (eo2 (first-line (run-ok (list e2-bin "--call" "main") "run err_o2")))
+           (e64 (first-line (run-ok (list e2-bin "--gc-size" "65536" "--call" "main") "run err_o2 GC64K"))))
+      (if (not (and (equal oo1 want) (equal oo2 want) (equal o64 want)))
+        (error (cat "x64 parity mismatch: O1=" oo1 " O2=" oo2 " 64K=" o64)) t)
+      (if (not (and (equal eo1 err-want) (equal eo2 err-want) (equal e64 err-want)))
+        (error (cat "x64 error matrix mismatch: O1=" eo1 " O2=" eo2 " 64K=" e64)) t)
+      (print "PASS x86-64: -O1==-O2==GC64K, inline AIR-L, --caps none --strict-types --verify-ir, 41/41 errors")
+      want)))
+
+;; Verifies XAO cache, ACR+XAO, native --out-obj, --lib --out-obj, and sandbox fuel exhaustion.
+(def- run-xao-sandbox-suite ((td str) (par-aln str) (want str)) -> bool (!io !fs !exec)
+  (let* ((xao-dir (sh/path-join td "xao_cache"))
+         (acr-dir (sh/path-join td "xao_acr_cache"))
+         (xao-bin (sh/path-join td "par_xao"))
+         (acr-bin (sh/path-join td "par_acr_xao"))
+         (obj-exe (sh/path-join td "par_x64.o"))
+         (obj-lib (sh/path-join td "par_x64_lib.o"))
+         (sb-aln (sh/path-join td "sandbox.aln"))
+         (sb-bin (sh/path-join td "sandbox_x64")))
+    (run-ok (list "/bin/mkdir" "-m" "0700" "-p" xao-dir acr-dir) "mkdir xao caches")
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--xao-cache" xao-dir "--file" par-aln "--bin" xao-bin) "compile xao")
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--acr" "--xao-cache" acr-dir "--file" par-aln "--bin" acr-bin) "compile acr xao")
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--file" par-aln "--out-obj" obj-exe) "compile --out-obj")
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--lib" "--file" par-aln "--out-obj" obj-lib) "compile --lib --out-obj")
+    (let ((ox (first-line (run-ok (list xao-bin "--call" "main") "run xao")))
+          (oa (first-line (run-ok (list acr-bin "--call" "main") "run acr xao"))))
+      (if (not (and (equal ox want) (equal oa want)))
+        (error (cat "XAO parity mismatch: xao=" ox " acr=" oa)) t))
+    (write-file sb-aln (src-sandbox))
+    (let ((osb (first-line (run-ok (list "./build/alien-compiler" "--jit-aln" sb-aln "--call" "main") "run sandbox"))))
+      (if (not (equal osb "(#(err \"Sandbox fuel limit exceeded\") #(err \"Sandbox fuel limit exceeded\") #(ok (5 123456)))"))
+        (error (cat "sandbox fuel/isolation mismatch: got=" osb)) t))
+    (print "PASS x86-64 XAO, .o & sandbox: --xao-cache, --acr, --out-obj, fuel exhaustion + copy isolation")
+    t))
+
+;; Verifies AArch64 (-O1, -O2, and 34-case error matrix) under qemu-aarch64 when installed.
+(def- run-a64-suite ((td str) (par-aln str) (err-aln str) (want str)) -> bool (!io !fs !exec)
+  (let* ((a64-o1 (sh/path-join td "par_a64_o1"))
+         (a64-o2 (sh/path-join td "par_a64_o2"))
+         (a64-err (sh/path-join td "err_a64"))
+         (qemu (or (sh/find-qemu-aarch64)
+                   (let ((h (sh/getenv "HOME")))
+                     (if (and (stringp h) (sh/exec-p (cat h "/bin/qemu-aarch64")))
+                       (cat h "/bin/qemu-aarch64") nil)))))
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O1" "--strict-types" "--file" par-aln "--out-elf" a64-o1) "compile a64 -O1")
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--strict-types" "--file" par-aln "--out-elf" a64-o2) "compile a64 -O2")
+    (run-ok (list "./build/alien" "--target" "aarch64-linux" "-O2" "--no-typecheck" "--file" err-aln "--out-elf" a64-err) "compile a64 err")
+    (if (null qemu)
+      (progn (print "[SKIP] r1_u8_vec_word_copy_fill_test aarch64 run: qemu-aarch64 not found") t)
+      (let ((o1 (first-line (run-ok (list qemu a64-o1 "--call" "main") "run a64 -O1")))
+            (o2 (first-line (run-ok (list qemu a64-o2 "--call" "main") "run a64 -O2")))
+            (oe (first-line (run-ok (list qemu a64-err "--call" "main") "run a64 err")))
+            (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+        (if (not (and (equal o1 want) (equal o2 want)))
+          (error (cat "aarch64 parity mismatch: O1=" o1 " O2=" o2)) t)
+        (if (not (equal oe err-want))
+          (error (cat "aarch64 error matrix mismatch: " oe)) t)
+        (print "PASS aarch64 (qemu-aarch64): -O1==-O2==x86-64, 41/41 errors")
+        t))))
+
+;; Verifies wasm32-wasi, wasm32-web (Node + Bun + --wasm-embedded), 0 B unused tree-shaking, and used size delta.
+(def- run-wasm-suite ((td str) (par-aln str) (want str)) -> bool (!io !fs !exec)
+  (let* ((js (sh/path-join td "runner.js"))
+         (wasi-w (sh/path-join td "par_wasi.wasm"))
+         (web-w (sh/path-join td "par_web.wasm"))
+         (emb-w (sh/path-join td "par_emb.wasm"))
+         (base-aln (sh/path-join td "base.aln"))
+         (base-w (sh/path-join td "base_emb.wasm"))
+         (r1-aln (sh/path-join td "r1_only.aln"))
+         (r1-w (sh/path-join td "r1_emb.wasm"))
+         (node-bin (sh/which "node"))
+         (bun-bin (or (sh/which "bun")
+                      (let ((h (sh/getenv "HOME")))
+                        (if (and (stringp h) (sh/exec-p (cat h "/bin/bun"))) (cat h "/bin/bun") nil)))))
+    (write-file js (js-runner-script))
+    (write-file base-aln "(def main () -> i64 42)\n")
+    (write-file r1-aln
+      (cat "(def main () -> i64\n"
+           "  (let* ((v (u8-vec-fill (u8-vec-make 16 0) 0 16 7))\n"
+           "         (v2 (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u16 v 0 1) 2 2) 8 3))\n"
+           "         (v3 (u8-vec-copy v2 0 v2 2 8)))\n"
+           "    (fx+ (u8-vec-u16-at v3 0) (fx+ (u8-vec-u32-at v3 0) (u8-vec-u56-at v3 8)))))\n"))
+    (run-ok (list "./build/alien" "--target" "wasm32-wasi" "-O2" "--strict-types" "--file" par-aln "--out-obj" wasi-w) "compile wasi")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--strict-types" "--file" par-aln "--out-obj" web-w) "compile web")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--strict-types" "--wasm-embedded" "--file" par-aln "--out-obj" emb-w) "compile emb")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-embedded" "--file" base-aln "--out-obj" base-w) "compile base emb")
+    (run-ok (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-embedded" "--file" r1-aln "--out-obj" r1-w) "compile r1 emb")
+    (let ((base-sz (len (read-file base-w)))
+          (r1-sz (len (read-file r1-w))))
+      (if (null node-bin)
+        (print "[SKIP] r1_u8_vec_word_copy_fill_test wasm32 node run: node not found")
+        (let* ((_sh (run-ok (list node-bin js "check-unused" base-w) "unused R1 shaker check"))
+               (owasi (s/trim (run-ok (list node-bin js "wasi" wasi-w) "node wasi")))
+               (oweb (s/trim (run-ok (list node-bin js "web" web-w) "node web")))
+               (oemb (s/trim (run-ok (list node-bin js "web" emb-w) "node emb"))))
+          (if (not (and (equal owasi want) (equal oweb want) (equal oemb want)))
+            (error (cat "wasm32 Node parity mismatch: wasi=" owasi " web=" oweb " emb=" oemb)) t)
+          (print (cat "PASS wasm32 (Node): wasi==web==--wasm-embedded==x86-64, 0 unused symbols, base_emb="
+                      (str base-sz) "B r1_emb=" (str r1-sz) "B delta=+" (str (fx- r1-sz base-sz)) "B"))))
+      (if (null bun-bin)
+        (progn (print "[SKIP] r1_u8_vec_word_copy_fill_test wasm32 bun run: bun not found") t)
+        (let ((ob (s/trim (run-ok (list bun-bin js "web" web-w) "bun web")))
+              (obe (s/trim (run-ok (list bun-bin js "web" emb-w) "bun emb"))))
+          (if (not (and (equal ob want) (equal obe want)))
+            (error (cat "wasm32 Bun parity mismatch: web=" ob " emb=" obe)) t)
+          (print "PASS wasm32 (Bun): web==--wasm-embedded==x86-64")
+          t)))))
+
+;; Verifies alien-eval parity, alien-opt non-DCE of partial R1 calls, and the RGBA row-kernel microbenchmark.
+(def- run-eval-opt-bench-suite ((td str) (par-aln str) (err-aln str) (want str)) -> bool (!io !fs !exec)
+  (let* ((opt-aln (sh/path-join td "opt_nondce.aln"))
+         (opt-out (sh/path-join td "opt_out.aln"))
+         (bench-aln (sh/path-join td "row_bench.aln"))
+         (bench-bin (sh/path-join td "row_bench"))
+         (ep (first-line (run-ok (list "./build/alien-eval" "--eval-file" par-aln "--call" "main") "eval par")))
+         (ee (first-line (run-ok (list "./build/alien-eval" "--eval-file" err-aln "--call" "main") "eval err")))
+         (err-want "(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)"))
+    (if (not (and (equal ep want) (equal ee err-want)))
+      (error (cat "alien-eval mismatch: par=" ep " err=" ee)) t)
+    (write-file opt-aln
+      (cat "(def keep1 ((v u8-vec)) -> i64 (car (cons 1 (u8-vec-u56-at v 99))))\n"
+           "(def keep2 ((v u8-vec)) -> i64 (if (u8-vec-set-u32 v 99 1) 1 1))\n"
+           "(def keep3 ((v u8-vec)) -> i64 (car (cons 1 (u8-vec-copy v 99 v 0 1))))\n"
+           "(def keep4 ((v u8-vec)) -> i64 (car (cons 1 (u8-vec-fill v 99 1 0))))\n"))
+    (run-ok (list "./build/alien-opt" "--file" opt-aln "--out" opt-out) "alien-opt non-DCE")
+    (let ((otxt (read-file opt-out)))
+      (if (or (fx< (string-find otxt "u8-vec-u56-at" 0) 0)
+              (fx< (string-find otxt "u8-vec-set-u32" 0) 0)
+              (fx< (string-find otxt "u8-vec-copy" 0) 0)
+              (fx< (string-find otxt "u8-vec-fill" 0) 0))
+        (error (cat "alien-opt wrongly DCE'd trapping R1 call:\n" otxt)) t))
+    (write-file bench-aln (src-bench))
+    (run-ok (list "./build/alien" "-O2" "--strict-types" "--file" bench-aln "--out-elf" bench-bin) "compile bench")
+    (let* ((alloc-aln (sh/path-join td "alloc_check.aln"))
+           (alloc-bin (sh/path-join td "alloc_check"))
+           (_wa (write-file alloc-aln (src-alloc)))
+           (_ca (run-ok (list "./build/alien" "-O2" "--strict-types" "--file" alloc-aln "--out-elf" alloc-bin) "compile alloc"))
+           (da (fx- (alloc-bytes alloc-bin "aff" 510) (alloc-bytes alloc-bin "aff" 10)))
+           (ds (fx- (alloc-bytes alloc-bin "sh" 510) (alloc-bytes alloc-bin "sh" 10)))
+           (bad-u1 (sh/path-join td "bad_u1.aln"))
+           (bad-u2 (sh/path-join td "bad_u2.aln"))
+           (_wu1 (write-file bad-u1 "(def f ((b !u8-vec)) -> !u8-vec (u8-vec-copy (u8-vec-set b 0 1) 0 b 1 2))\n(def main () 0)\n"))
+           (_wu2 (write-file bad-u2 "(def f ((b !u8-vec)) -> i64 (let ((c (u8-vec-copy b 0 b 1 2))) (u8-vec-len b)))\n(def main () 0)\n"))
+           (ru1 (sys-exec (list "./build/alien" "-O2" "--file" bad-u1 "--out-elf" (sh/path-join td "b1")) ""))
+           (ru2 (sys-exec (list "./build/alien" "-O2" "--file" bad-u2 "--out-elf" (sh/path-join td "b2")) ""))
+           (ob (first-line (run-ok (list bench-bin "--call" "main") "run bench"))))
+      (if (or (not (fx= da 0)) (fx<= ds 0))
+        (error (cat "alloc check failed: affine_500_delta=" (str da) "B shared_500_delta=" (str ds) "B")) t)
+      (if (or (fx= (nth 0 ru1) 0) (fx= (nth 0 ru2) 0))
+        (error "negative uniqueness checks for u8-vec-copy should have been rejected") t)
+      (if (not (s/starts-with ob "(1 "))
+        (error (cat "row microbench parity failed: " ob)) t)
+      (print (cat "PASS alien-eval (41/41 errors), alien-opt (non-DCE), affine alloc=0B (shared="
+                  (str ds) "B/500), uniqueness-neg=2/2, row microbench (ok byte_ns word_ns): " ob))
+      t)))
+
+;; Entry point running the full Mobile Media R1 multi-target test and microbenchmark suite.
+(def xa-cli-main () (!io !fs !exec !try)
+  (sh/with-temp-dir "r1-u8-vec-word-copy-fill"
+    (lambda ((td str)) -> i64
+      (let ((strict-aln (sh/path-join td "strict.aln"))
+            (par-aln (sh/path-join td "parity.aln"))
+            (err-aln (sh/path-join td "errors.aln")))
+        (write-file strict-aln (src-pure-strict))
+        (write-file par-aln (cat (src-parity-part1) (src-parity-part2) (src-parity-part3)))
+        (write-file err-aln (src-errors))
+        (let ((want (run-x64-suite td strict-aln par-aln err-aln)))
+          (run-xao-sandbox-suite td par-aln want)
+          (run-a64-suite td par-aln err-aln want)
+          (run-wasm-suite td par-aln want)
+          (run-eval-opt-bench-suite td par-aln err-aln want)
+          (print "PASS r1_u8_vec_word_copy_fill_test (all targets)")
+          0)))))

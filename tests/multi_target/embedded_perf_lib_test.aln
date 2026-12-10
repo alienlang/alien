@@ -1,0 +1,73 @@
+#!/usr/bin/env alien-run
+;;; Linux C-ABI regression. Uses EMBEDDED_PERF_SCRATCH when set, or a temporary directory.
+(import sh :as sh)
+
+;; Check for resident or virtual memory growth after warming up the stock 4 MiB library nursery.
+(def- harness () -> str
+  (cat "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+       "extern int alien_lib_init(void), alien_lib_shutdown(void), alien_lib_thread_detach(void);\n"
+       "extern int64_t perf_arena_repeat(int64_t), perf_arena_fail(int64_t);\n"
+       "extern const char *alien_last_error(void);\n"
+       "static long kb(const char *key) {\n"
+       "  FILE *f = fopen(\"/proc/self/status\", \"r\"); char line[256]; long result = -1;\n"
+       "  if (!f) return -1;\n"
+       "  while (fgets(line, sizeof(line), f))\n"
+       "    if (!strncmp(line, key, strlen(key))) { sscanf(line + strlen(key), \"%ld\", &result); break; }\n"
+       "  fclose(f); return result;\n"
+       "}\n"
+       "static void *worker(void *arg) {\n"
+       "  for (int i = 0; i < 12; ++i)\n"
+       "    if (perf_arena_repeat(1) != 1 || (arg && alien_lib_thread_detach() != 0)) return (void *)1;\n"
+       "  return 0;\n"
+       "}\n"
+       "static int workers(void) {\n"
+       "  pthread_t t[4]; void *rc = 0;\n"
+       "  for (int i = 0; i < 4; ++i) if (pthread_create(t+i, 0, worker, (void *)(uintptr_t)(i%2))) return 1;\n"
+       "  for (int i = 0; i < 4; ++i) if (pthread_join(t[i], &rc) || rc) return 1;\n"
+       "  return 0;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  if (alien_lib_init() || perf_arena_repeat(20) != 1 || workers()) return 1;\n"
+       "  long rss0 = kb(\"VmRSS:\"), vm0 = kb(\"VmSize:\");\n"
+       "  if (perf_arena_fail(4600000) != 0 || !alien_last_error() ||\n"
+       "      !strstr(alien_last_error(), \"Index out of bounds\")) return 2;\n"
+       "  if (perf_arena_repeat(1000) != 1 || alien_last_error() || workers()) return 2;\n"
+       "  long rss1 = kb(\"VmRSS:\"), vm1 = kb(\"VmSize:\");\n"
+       "  if (rss0 < 0 || rss1 < 0 || vm0 < 0 || vm1 < 0 || rss1 - rss0 > 32768 || vm1 - vm0 > 32768) return 3;\n"
+       "  if (alien_lib_thread_detach() || alien_lib_shutdown()) return 4;\n"
+       "  printf(\"arena RSS %ld -> %ld KiB, VmSize %ld -> %ld KiB\\n\", rss0, rss1, vm0, vm1); return 0;\n"
+       "}\n"))
+
+;; Report the failing tool invocation instead of accepting an absent or stale executable.
+(def- run ((argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (print (cat (at r 1) (at r 2)))
+    (fx= (at r 0) 0)))
+
+;; Compile and run the host fixture inside scratch directory tmp.
+(def- run-in-dir ((tmp str)) -> i64 (!fs !io !exec)
+  (let* ((src (cat tmp "/arena.aln")) (c (cat tmp "/arena.c"))
+         (obj (cat tmp "/arena.o")) (exe (cat tmp "/arena")))
+    (write-file src (cat (read-file "tests/multi_target/embedded_perf_test.aln")
+                         "\n(export-c \"perf_arena_repeat\" arena-repeat ((n i64)) -> i64)\n"
+                         "(export-c \"perf_arena_fail\" arena-fail ((i i64)) -> i64)\n"))
+    (write-file c (harness))
+    (if (and (run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--file" src "--out-obj" obj))
+             (run (list "/usr/bin/cc" "-Wall" "-Wextra" "-Werror" "-O2" c obj "-pthread" "-lm" "-o" exe))
+             (run (list exe)))
+      (progn (print "[PASS] 1000 arenas; nesting, unwind, RSS and thread detach") 0)
+      1)))
+
+;; Compile and run the host fixture with both explicit detach and pthread-destructor cleanup.
+(def xa-cli-main () -> i64 (!fs !io !exec !try)
+  (let ((env-tmp (sh/getenv "EMBEDDED_PERF_SCRATCH")))
+    (cond
+      ((not (sh/file-p "/usr/bin/cc")) (print "[SKIP] embedded arena C ABI: /usr/bin/cc not found") 0)
+      ((not (sh/file-p "build/alien")) (print "[SKIP] embedded arena C ABI: build/alien not found") 0)
+      ((and (stringp env-tmp) (fx> (len env-tmp) 0))
+       (if (sh/dir-p env-tmp)
+         (run-in-dir env-tmp)
+         (progn (print "Set EMBEDDED_PERF_SCRATCH to a writable directory.") 1)))
+      (t
+       (sh/with-temp-dir "embedded_perf_lib"
+         (lambda ((tmp str)) (run-in-dir tmp)))))))

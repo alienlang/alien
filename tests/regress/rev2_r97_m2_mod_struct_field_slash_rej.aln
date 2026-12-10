@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R96 MED-2: a module struct's field `m/pub` was checked nowhere, so module ma defined the doubly qualified helpers
+;; `ma/bx-m/pub` and `ma/bx-with-m/pub`, owned by a module `ma/bx-m` (main printed (#(__struct_ma/bx 42))). A field
+;; name never carries `/`.
+(module ma (export mk) (struct bx (m/pub i64)) (def mk () (make-bx 42)))
+(import ma)
+(def main () (list (mk)))

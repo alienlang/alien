@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a helper used by a macro only for DATA keeps its run-time value for ordinary callers (and in the quoted macro data)
+;; A module helper that returns the quoted symbol 'run (also the name of a module function) and is used by a macro
+;; ONLY to compute DATA (',(default-mode)) -- plus ordinary run-time callers.
+(module cfg
+  (export default-mode tag-mode run)
+  (def run (x) (* x 2))
+  (def default-mode () 'run)
+  (defmacro tag-mode () `(list ',(default-mode) 1)))
+(import cfg)
+(def main () (list (tag-mode) (default-mode) (eq (default-mode) 'run)))

@@ -1,0 +1,3179 @@
+// [Alien pure view (ts) | 184 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/**
+ * True when dual entries may be built: not for an `.xao` unit (other units call its names directly), `--lib`,
+ * the sandbox (its step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
+ */
+export function xaAirLDualOnP(cmod: unknown): unknown {
+  const op = xaCmodXcmobjpfx(cmod);
+  const lp = xaCmodLibPrefix(cmod);
+  return (
+    (al_bool((op === null)) || al_equal(al_len(op), 0n)) &&
+    (
+      (al_bool((lp === null)) || al_equal(al_len(lp), 0n)) &&
+      (
+        al_bool((xaCmodXcmprof(cmod) === null)) &&
+        (al_bool((!al_truthy(xaCmodSandboxP(cmod)))) && al_bool((!al_truthy(xaCmodContractsP(cmod)))))
+      )
+    )
+  );
+}
+
+/**
+ * True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib`,
+ * JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
+ */
+export function xaAirW13bModeOnP(cmod: unknown): unknown {
+  return (
+    al_truthy(xaAirLDualOnP(cmod))
+      ? (
+        al_bool((xaCmodTraceFn(cmod) === null)) &&
+        (
+          al_bool((!al_truthy(xaCmodNoTypecheckP(cmod)))) &&
+          al_bool((!al_truthy(xaAirM4bPreJitP(cmod))))
+        )
+      )
+      : null
+  );
+}
+
+/** Name of the raw worker of dual-entry function `nm`. */
+export function xaAirLDualWname(nm: unknown): unknown {
+  return ("__air_lam_" + (nm + "_f64"));
+}
+
+/** Worker the signature `sig` of a dual-entry function sends direct calls to (slots 6..7 `'dual W`), else nil. */
+export function xaAirLDualTarget(sig: unknown): unknown {
+  if (al_eq(xaAirLNthOrNil(sig, 6n), sym("dual"))) {
+    return xaAirLNthOrNil(sig, 7n);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Lambda-lifting root of definition `fname`: a dual-entry worker lifts its lambdas as its wrapper's own, so they get
+ * the wrapper's labels and backtrace name.
+ */
+export function xaAirLDualRoot(fname: unknown, fnSigs: unknown): unknown {
+  const o = (stringp(fname) ? xaAirLamOwner(fname) : null);
+  if ((stringp(o) && al_equal(xaAirLDualTarget(xaSbGetVal(o, fnSigs)), fname))) {
+    return o;
+  } else {
+    return fname;
+  }
+}
+
+/**
+ * True when definition `d` is a dual-entry candidate: visible outside its module, neither the entry, a main
+ * definition nor a runtime hook, with an `f64` parameter guard or a single `f64` return guard, string parameter names,
+ * a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
+ * parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
+ * accessor (7c inlines those instead).
+ */
+export function xaAirLDualCandP(d: unknown, locals: unknown, exports: unknown, fnSigs: unknown, cmod: unknown, tfn: unknown): unknown {
+  const nm = nth(0n, d);
+  const rg = nth(7n, d);
+  return (
+    stringp(nm)
+      ? (
+        (nth(5n, d) === null)
+          ? (
+            (!(al_equal(nm, tfn)))
+              ? (
+                al_truthy(((!(al_truthy(xaSbGetVal(nm, locals)))) ? true : xaSbHasP(nm, exports)))
+                  ? (
+                    (!al_truthy(xaAirLCwHookNameP(nm)))
+                      ? (
+                        al_truthy(al_or(
+                          xaAirLDualF64P(nth(6n, d)),
+                          () => (
+                            al_equal(nth(2n, d), 1n) &&
+                            (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "f64")))
+                          )
+                        ))
+                          ? (
+                            al_truthy(xaAirLDualNamesP(nth(9n, d), xaListLen(nth(1n, d))))
+                              ? (
+                                al_bool((!(al_truthy(xaSbHasP(xaAirLDualWname(nm), fnSigs))))) &&
+                                (
+                                  al_bool((!(al_truthy(xaSbHasP(
+                                    xaAirLDualWname(nm),
+                                    xaAirLDualBindNames(nth(9n, d), xaAirLDualBindNames(nth(1n, d), new Map()))
+                                  ))))) &&
+                                  (
+                                    al_bool((!al_truthy(xaAirLDualShadowP(d)))) &&
+                                    al_bool((!(al_truthy(xaCmodO2P(cmod)) &&
+                                      (!(xaCmodTyptbl(cmod) === null)) &&
+                                      (!(xaAirLSaccEntry(d, fnSigs, cmod) === null)))))
+                                  )
+                                )
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when `d` binds the name of an f64 builtin the unboxed convention reads as an unboxed use
+ * (xa-air-l-rcc-f64-op-class) as a parameter, a `let`/`let*`/`bind`/`mv-let`/`lambda` binder or a `match` pattern
+ * variable: a call of that local would get a raw parameter re-boxed, a new object in place of the caller's.
+ */
+export function xaAirLDualShadowP(d: unknown): unknown {
+  return al_or(
+    xaAirLDualBindersOpP(nth(9n, d)),
+    () => al_or(
+      xaAirLDualBindersOpP(nth(1n, d)),
+      () => xaAirLDualShadowScan((pairp(nth(4n, d)) ? nth(4n, d) : null))
+    )
+  );
+}
+
+/** True when a symbol or string anywhere in the worklist `stk` (a `match` pattern, deep) names an f64 builtin. */
+export function xaAirLDualOpNamesP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else if (pairp(head(stk))) {
+    return xaAirLDualOpNamesP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))));
+  } else if (al_truthy(xaAirLDualOpNameP(head(stk)))) {
+    return true;
+  } else {
+    return xaAirLDualOpNamesP(tail(stk));
+  }
+}
+
+/** True when binder `b` (a string or symbol) names an f64 builtin the unboxed convention reads as an unboxed use. */
+export function xaAirLDualOpNameP(b: unknown): unknown {
+  const h = (stringp(b) ? xaBiName(b) : ((symbolp(b) && (!(b === null))) ? xaBiName(symbolToString(b)) : null));
+  return (
+    stringp(h) &&
+    (
+      al_bool((xaAirLRccF64OpClass(h, null) > 0n)) ||
+      (
+        al_equal(h, "f64-vec-set") ||
+        (al_equal(h, "f32-vec-set") || (al_equal(h, "ffi-write-f64") || al_equal(h, "ffi-write-f32")))
+      )
+    )
+  );
+}
+
+/** True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p). */
+export function xaAirLDualShadowScan(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirLDualShadowScan(tail(stk));
+  } else {
+    const e = head(stk);
+    const h = ((symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : "");
+    if (((al_equal(h, "let") ||
+        al_equal(h, "let*") ||
+        al_equal(h, "bind") ||
+        al_equal(h, "mv-let") ||
+        al_equal(h, "lambda")) &&
+      pairp(tail(e)) &&
+      al_truthy(xaAirLDualBindersOpP(nth(1n, e))))) {
+      return true;
+    } else if ((al_equal(h, "match") &&
+      al_truthy(xaAirLDualPatternsOpP((pairp(tail(e)) ? tail(tail(e)) : null))))) {
+      return true;
+    } else {
+      return xaAirLDualShadowScan(xaAirLDualPushAll(e, tail(stk)));
+    }
+  }
+}
+
+/** True when a binder list `bs` (names, `(name init)` or `((name type) init)` forms) names an f64 builtin. */
+export function xaAirLDualBindersOpP(bs: unknown): unknown {
+  if ((!pairp(bs))) {
+    return xaAirLDualOpNameP(bs);
+  } else if (al_truthy(xaAirLDualOpNameP(((!pairp(head(bs))) ? head(bs) : (pairp(head(head(bs))) ? head(head(head(bs))) : head(head(bs))))))) {
+    return true;
+  } else {
+    return xaAirLDualBindersOpP(tail(bs));
+  }
+}
+
+/** True when the pattern of a `match` clause of `cls` holds an f64 builtin name (a pattern variable). */
+export function xaAirLDualPatternsOpP(cls: unknown): unknown {
+  if ((!pairp(cls))) {
+    return null;
+  } else if ((pairp(head(cls)) && al_truthy(xaAirLDualOpNamesP([head(head(cls))])))) {
+    return true;
+  } else {
+    return xaAirLDualPatternsOpP(tail(cls));
+  }
+}
+
+/** Worklist `stk` plus the elements of the (possibly improper) list `xs`. */
+export function xaAirLDualPushAll(xs: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xaAirLDualPushAll(tail(xs), cons(head(xs), stk));
+  } else {
+    return stk;
+  }
+}
+
+/** True when a guard list holds an `f64` scalar guard. */
+export function xaAirLDualF64P(gs: unknown): unknown {
+  if ((!pairp(gs))) {
+    return null;
+  } else if (al_equal(head(gs), "f64")) {
+    return true;
+  } else {
+    return xaAirLDualF64P(tail(gs));
+  }
+}
+
+/** True when `names` is a list of exactly `n` strings. */
+export function xaAirLDualNamesP(names: unknown, n: unknown): unknown {
+  if ((names === null)) {
+    return al_bool((n === 0n));
+  } else if (((!pairp(names)) || (!stringp(head(names))))) {
+    return null;
+  } else {
+    return xaAirLDualNamesP(tail(names), al_wrap((n - 1n)));
+  }
+}
+
+/**
+ * Dual-entry candidates of `defs` (none in `cands`, the closed-world candidates), each mapped to its guard kinds as
+ * xa-air-l-cw-cands maps a candidate. When W13-B closed-world promotion is active and `cands` is non-empty, records
+ * a `"__w13b_cw__"` sentinel carrying `cands` so `xa-air-l-dual-finish` always runs (skipped by `xa-air-l-dual-merge`).
+ */
+export function xaAirLDualCands(defs: unknown, locals: unknown, exports: unknown, fnSigs: unknown, cmod: unknown, tfn: unknown, cands: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    if ((al_truthy(xaAirW13bModeOnP(cmod)) && (al_len(cands) > 0n))) {
+      return xaSbPut("__w13b_cw__", cands, acc);
+    } else {
+      return acc;
+    }
+  } else {
+    const d = head(defs);
+    return xaAirLDualCands(tail(defs), locals, exports, fnSigs, cmod, tfn, cands, (
+      (stringp(nth(0n, d)) &&
+        (!(al_truthy(xaSbHasP(nth(0n, d), cands)))) &&
+        (!(al_truthy(xaSbHasP(nth(0n, d), acc)))) &&
+        al_truthy(xaAirLDualCandP(d, locals, exports, fnSigs, cmod, tfn)))
+        ? xaSbPut(nth(0n, d), xaAirLCwGuards(d), acc)
+        : acc
+    ));
+  }
+}
+
+/** Map `m` with the entries of `src` named by `ks` added (skipping the `"__w13b_cw__"` sentinel). */
+export function xaAirLDualMerge(ks: unknown, src: unknown, m: unknown): unknown {
+  if ((ks === null)) {
+    return m;
+  } else if (al_equal(head(ks), "__w13b_cw__")) {
+    return xaAirLDualMerge(tail(ks), src, m);
+  } else {
+    return xaAirLDualMerge(tail(ks), src, xaSbPut(head(ks), xaSbGetVal(head(ks), src), m));
+  }
+}
+
+/** Set `acc` plus each key of `ks` that set `b` holds (`in-p` true) or lacks (`in-p` nil). */
+export function xaAirLDualFilter(ks: unknown, b: unknown, inP: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirLDualFilter(tail(ks), b, inP, (
+      al_eq(al_bool((!(al_truthy(xaSbHasP(head(ks), b))))), al_bool((!al_truthy(inP))))
+        ? xaSbPut(head(ks), true, acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Closed-world context `ctx` with escaped set (slot 3) `esc`, boxed-return set (slot 13) `noraw` and set (slot 14)
+ * `skip` of the functions only ever entered from outside (xa-air-l-rcc-tail-map).
+ */
+export function xaAirLDualCtx(ctx: unknown, esc: unknown, noraw: unknown, skip: unknown): unknown {
+  return [
+    al_vec_ref(ctx, 0n),
+    al_vec_ref(ctx, 1n),
+    al_vec_ref(ctx, 2n),
+    esc,
+    al_vec_ref(ctx, 4n),
+    al_vec_ref(ctx, 5n),
+    al_vec_ref(ctx, 6n),
+    al_vec_ref(ctx, 7n),
+    al_vec_ref(ctx, 8n),
+    al_vec_ref(ctx, 9n),
+    al_vec_ref(ctx, 10n),
+    al_vec_ref(ctx, 11n),
+    al_vec_ref(ctx, 12n),
+    noraw,
+    skip
+  ];
+}
+
+/** True when context `ctx` keeps dual-entry candidate `nm` boxed-return (used as a value, or not always fresh). */
+export function xaAirLDualNorawP(nm: unknown, ctx: unknown): unknown {
+  return ((al_len(ctx) > 13n) ? xaSbHasP(nm, al_vec_ref(ctx, 13n)) : null);
+}
+
+/** The set of functions only ever entered from outside that context `ctx` carries (slot 14), else nil. */
+export function xaAirLDualSkip(ctx: unknown): unknown {
+  if ((al_len(ctx) > 14n)) {
+    return al_vec_ref(ctx, 14n);
+  } else {
+    return null;
+  }
+}
+
+/** Closed-world W13-B worker name for non-escaped `def-` function `nm` (`_rmv`, `_rmv6` on Win64, or `_cwv2`). */
+export function xaAirW13bCwWname(nm: unknown, sfx: unknown): unknown {
+  return ("__air_lam_" + (nm + sfx));
+}
+
+/**
+ * Collect closed-world `def-` functions in `cands0` (not in `esc`, not in `duals`, free worker name) eligible for
+ * W13-B `raw-mv` (`2 <= retcnt <= 8`) or `raw-f64-v2` (`> 8` raw f64 params on non-Win64), returning `nm -> wname`.
+ */
+export function xaAirW13bCwWorkers(defs: unknown, cands0: unknown, esc: unknown, duals: unknown, fs: unknown, win64P: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    const rc = nth(2n, d);
+    const rcc = (stringp(nm) ? xaAirLRccOf(nm, fs) : null);
+    const nf64 = ((pairp(rcc) && pairp(head(rcc))) ? xaAirLDualCountF64(head(rcc), 0n) : 0n);
+    const rmvP = (numberp(rc) && (al_bool((rc >= 2n)) && al_bool((rc <= 8n))));
+    const v2P = (al_bool((!al_truthy(win64P))) && al_bool((nf64 > 8n)));
+    const sfx = ((al_truthy(rmvP) && al_truthy(win64P)) ? "_rmv6" : (al_truthy(rmvP) ? "_rmv" : (al_truthy(v2P) ? "_cwv2" : null)));
+    const wn = ((sfx === null) ? null : xaAirW13bCwWname(nm, sfx));
+    const ok = (
+      (!(wn === null))
+        ? (
+          stringp(nm)
+            ? (
+              al_truthy(xaSbHasP(nm, cands0))
+                ? (
+                  al_bool((!(al_truthy(xaSbHasP(nm, esc))))) &&
+                  (
+                    al_bool((!(al_truthy(xaSbHasP(nm, duals))))) &&
+                    (
+                      al_bool((!(al_truthy(xaSbHasP(wn, fs))))) &&
+                      al_bool((!(al_truthy(xaSbHasP(wn, xaAirLDualBindNames(nth(9n, d), xaAirLDualBindNames(nth(1n, d), new Map())))))))
+                    )
+                  )
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirW13bCwWorkers(tail(defs), cands0, esc, duals, fs, win64P, (al_truthy(ok) ? xaSbPut(nm, wn, acc) : acc));
+  }
+}
+
+/** Tag a worker function's `fn-sigs` entry with internal `'w13b-worker` marker and `kind` (never set on user fns). */
+export function xaAirW13bMarkWorkerSig(sig: unknown, kind: unknown): unknown {
+  return [
+    nth(0n, sig),
+    nth(1n, sig),
+    nth(2n, sig),
+    nth(3n, sig),
+    nth(4n, sig),
+    nth(5n, sig),
+    sym("w13b-worker"),
+    kind
+  ];
+}
+
+/**
+ * Attach `"closed-world"` attribute to a lowered AIR-H function ONLY when its `fn-sigs` entry was marked by
+ * `xa-air-w13b-cw-sigs` or `xa-air-l-dual-sigs-opts` (prevents arbitrary user functions named `__air_lam_*` from promoting).
+ */
+export function xaAirW13bDefAttrs(fname: unknown, fnsigs: unknown, attrs: unknown): unknown {
+  const sig = xaSbGetVal(fname, fnsigs);
+  if ((pairp(sig) && (xaListLen(sig) > 7n) && al_eq(nth(6n, sig), sym("w13b-worker")))) {
+    return cons("closed-world", attrs);
+  } else {
+    return attrs;
+  }
+}
+
+/** Redirect `fn-sigs` entries for closed-world `def-` workers `ks` (`nm -> wn`) via `'dual wn` (no boxed wrapper). */
+export function xaAirW13bCwSigs(ks: unknown, cwm: unknown, fs: unknown): unknown {
+  if ((ks === null)) {
+    return fs;
+  } else {
+    const nm = head(ks);
+    const wn = xaSbGetVal(nm, cwm);
+    const sig = xaSbGetVal(nm, fs);
+    const kind = (al_truthy(xaAirW13bEndsWithP(wn, "_rmv6")) ? sym("rmv6") : (al_truthy(xaAirW13bEndsWithP(wn, "_rmv")) ? sym("rmv") : sym("cwv2")));
+    return xaAirW13bCwSigs(tail(ks), cwm, xaSbPut(
+      nm,
+      [nth(0n, sig), nth(1n, sig), nth(2n, sig), nth(3n, sig), nth(4n, sig), null, sym("dual"), wn],
+      xaSbPut(wn, xaAirW13bMarkWorkerSig(sig, kind), fs)
+    ));
+  }
+}
+
+/** Build a list of `n` `nil` forms for an unreachable closed-world `def-` stub body. */
+export function xaAirW13bNNils(n: unknown, acc: unknown): unknown {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAirW13bNNils(al_wrap((n - 1n)), cons(null, acc));
+  }
+}
+
+/**
+ * Tiny unreachable stub for a closed-world `def-` redirected to its worker `wn` (keeps `xfn_<fid>` defined for
+ * static `fnclos` entries without calling `wn`).
+ */
+export function xaAirW13bCwStub(d: unknown): unknown {
+  const rc = nth(2n, d);
+  const body = ((numberp(rc) && (rc >= 2n)) ? [cons(sym("values"), xaAirW13bNNils(rc, null))] : [null]);
+  return xaDwsDefKeep(
+    d,
+    [nth(0n, d), nth(1n, d), rc, 0n, body, null, null, null, nth(8n, d), nth(9n, d), null, null]
+  );
+}
+
+/** Emit the unreachable stub + closed-world worker `wn` for every definition in `rdefs` whose name is in `cwm`. */
+export function xaAirW13bCwRenameDefs(rdefs: unknown, cwm: unknown, acc: unknown): unknown {
+  if ((rdefs === null)) {
+    return reverse(acc);
+  } else {
+    const nd = head(rdefs);
+    const nm = nth(0n, nd);
+    const wn = (stringp(nm) ? xaSbGetVal(nm, cwm) : null);
+    return xaAirW13bCwRenameDefs(tail(rdefs), cwm, ((wn === null) ? cons(nd, acc) : cons(cons(wn, tail(nd)), cons(xaAirW13bCwStub(nd), acc))));
+  }
+}
+
+/**
+ * Representations and rewritten definitions for the closed-world scan result `sr` (`(ctx . body-kinds)`) with the
+ * dual-entry candidates of `dset` that have a direct call live (one only ever entered from outside gains nothing and,
+ * when fresh, constrains no raw return, xa-air-l-rcc-tail-map), each one given a raw position split into its wrapper
+ * and worker. A possibly shared definition that a candidate reaches through tail calls (`tr`) keeps a boxed return, as
+ * the boxed candidate's tail call forces without dual entries. `sqs` are the definitions' setq sets
+ * (xa-cwh-apply-defs). Returns `(fn-sigs defs)`.
+ */
+export function xaAirLDualFinish(defs: unknown, sqs: unknown, sr: unknown, dset: unknown, fnSigs: unknown, cmod: unknown, tfn: unknown): unknown {
+  const cands0 = xaSbGetVal("__w13b_cw__", dset);
+  const dset0 = ((cands0 === null) ? dset : mapDel(dset, "__w13b_cw__"));
+  const ctx = head(sr);
+  const esc = al_vec_ref(ctx, 3n);
+  const rel = xaAirLDualRelevant(defs, mapKeys(dset0));
+  const sh = xaAirLDualSharedSet(rel);
+  const tr = xaAirLDualTailReach(mapKeys(dset0), xaAirLDualTailCallees(rel, fnSigs, new Map()), new Map());
+  const eu = xaAirLDualFilter(mapKeys(dset0), esc, null, esc);
+  const live = xaAirLDualFilter(mapKeys(dset0), al_vec_ref(ctx, 12n), true, new Map());
+  const outer = xaAirLDualFilter(mapKeys(xaAirLDualFilter(mapKeys(dset0), al_vec_ref(ctx, 12n), null, new Map())), esc, null, new Map());
+  const fs0 = xaAirLRccApply(
+    defs,
+    xaAirLDualCtx(ctx, xaAirLDualFilter(mapKeys(eu), live, null, new Map()), xaAirLDualFilter(mapKeys(tr), sh, true, xaAirLDualFilter(mapKeys(live), sh, true, xaAirLDualFilter(mapKeys(esc), live, true, new Map()))), xaAirLDualFilter(mapKeys(outer), sh, null, new Map())),
+    xaAirLDualFpCap(cmod),
+    fnSigs
+  );
+  const fs = xaAirLDualDemoteT2Tails(defs, fs0, xaAirLDualT1Cap(cmod));
+  const duals = xaAirLDualChosen(mapKeys(live), fs, new Map());
+  const wctx = xaAirLDualCtx(ctx, xaAirLDualFilter(mapKeys(eu), duals, null, new Map()), new Map(), new Map());
+  const rdefs = xaCwhApplyDefs(
+    xaAirLCwRewriteDefs(defs, wctx, tail(sr), cmod, tfn, null),
+    sqs,
+    al_vec_ref(ctx, 10n),
+    null
+  );
+  const win64P = xaTgtWin64AbiP(xaCmodTargetDesc(cmod));
+  const w13bP = xaAirW13bModeOnP(cmod);
+  const cwm = (
+    ((!(cands0 === null)) && al_truthy(w13bP))
+      ? xaAirW13bCwWorkers(defs, cands0, esc, duals, fs, win64P, new Map())
+      : new Map()
+  );
+  const fs1 = ((al_len(duals) === 0n) ? fs : xaAirLDualSigsOpts(mapKeys(duals), fs, w13bP));
+  const defs1 = ((al_len(duals) === 0n) ? rdefs : xaAirLDualSplit(defs, rdefs, duals, cmod, null));
+  const fs2 = ((al_len(cwm) === 0n) ? fs1 : xaAirW13bCwSigs(mapKeys(cwm), cwm, fs1));
+  const defs2 = ((al_len(cwm) === 0n) ? defs1 : xaAirW13bCwRenameDefs(defs1, cwm, null));
+  return [fs2, defs2];
+}
+
+/** Map of each string definition name of `defs` to the set of definitions its body tail-calls (xa-air-l-rcc-tails). */
+export function xaAirLDualTailCallees(defs: unknown, fnSigs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const nm = nth(0n, head(defs));
+    return xaAirLDualTailCallees(tail(defs), fnSigs, (
+      stringp(nm)
+        ? xaSbPut(nm, xaAirLRccTails(xaAirLRccPushLast(nth(4n, head(defs)), null), fnSigs, new Map()), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Set `seen` plus the names of worklist `ks` and, transitively, the definitions they tail-call (`tm`,
+ * xa-air-l-dual-tail-callees).
+ */
+export function xaAirLDualTailReach(ks: unknown, tm: unknown, seen: unknown): unknown {
+  if ((ks === null)) {
+    return seen;
+  } else if (al_truthy(xaSbHasP(head(ks), seen))) {
+    return xaAirLDualTailReach(tail(ks), tm, seen);
+  } else {
+    const cs = xaSbGetVal(head(ks), tm);
+    return xaAirLDualTailReach(((cs === null) ? tail(ks) : xaAppendFast(mapKeys(cs), tail(ks))), tm, xaSbPut(head(ks), true, seen));
+  }
+}
+
+/** The names among `ks` that the representation table `fs` gives a raw parameter or return, as a set. */
+export function xaAirLDualChosen(ks: unknown, fs: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirLDualChosen(tail(ks), fs, ((xaAirLRccOf(head(ks), fs) === null) ? acc : xaSbPut(head(ks), true, acc)));
+  }
+}
+
+/**
+ * Signatures with each dual-entry function `nm` of `ks` boxed again, its slots 6..7 (`'dual W`) sending direct calls
+ * to the worker `W`, which carries `nm`'s representation (marked `'w13b-worker` only when `w13b-p` is true).
+ */
+export function xaAirLDualSigsOpts(ks: unknown, fs: unknown, w13bP: unknown): unknown {
+  if ((ks === null)) {
+    return fs;
+  } else {
+    const nm = head(ks);
+    const sig = xaSbGetVal(nm, fs);
+    const w = xaAirLDualWname(nm);
+    return xaAirLDualSigsOpts(tail(ks), xaSbPut(
+      nm,
+      [nth(0n, sig), nth(1n, sig), nth(2n, sig), nth(3n, sig), nth(4n, sig), null, sym("dual"), w],
+      xaSbPut(w, (al_truthy(w13bP) ? xaAirW13bMarkWorkerSig(sig, sym("dual")) : sig), fs)
+    ), w13bP);
+  }
+}
+
+/**
+ * Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
+ * its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
+ */
+export function xaAirLDualSplit(defs: unknown, rdefs: unknown, duals: unknown, cmod: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    const nd = head(rdefs);
+    return xaAirLDualSplit(tail(defs), tail(rdefs), duals, cmod, (
+      (stringp(nth(0n, d)) && al_truthy(xaSbHasP(nth(0n, d), duals)))
+        ? cons(
+          xaAirLWorkerDropGuards(cons(xaAirLDualWname(nth(0n, d)), tail(nd))),
+          cons(xaAirLDualWrapper(d, cmod), acc)
+        )
+        : cons(nd, acc)
+    ));
+  }
+}
+
+/**
+ * Boxed wrapper of dual-entry definition `d`: its parameters and scalar guards, its struct guards (field 12) around one
+ * call of the worker, and no return guard (the worker's result is checked or proven; a raw one is boxed here).
+ */
+export function xaAirLDualWrapper(d: unknown, cmod: unknown): unknown {
+  const call = [cons(stringToSymbol(xaAirLDualWname(nth(0n, d))), xaAirLDualSyms(nth(9n, d), null))];
+  const sgi = ((xaListLen(d) > 12n) ? nth(12n, d) : null);
+  const body = (
+    (sgi === null)
+      ? call
+      : xaAirLCwRewrapBody([call, nth(1n, sgi), nth(2n, sgi), nth(3n, sgi), nth(4n, sgi)], null, cmod)
+  );
+  return xaDwsDefKeep(
+    d,
+    [
+      nth(0n, d),
+      nth(1n, d),
+      nth(2n, d),
+      nth(3n, d),
+      body,
+      null,
+      nth(6n, d),
+      null,
+      nth(8n, d),
+      nth(9n, d),
+      null,
+      null
+    ]
+  );
+}
+
+/** Symbols of parameter names, in order. */
+export function xaAirLDualSyms(names: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirLDualSyms(tail(names), cons(stringToSymbol(head(names)), acc));
+  }
+}
+
+/**
+ * Set of the definitions of `defs` whose result may be an existing object (class not empty): the least fixpoint of the
+ * classes, so a cycle of definitions with fresh leaves stays fresh. When the fuel runs out every definition counts.
+ */
+export function xaAirLDualSharedSet(defs: unknown): unknown {
+  const dn = xaAirLDualDefSet(defs, new Map());
+  const lk = xaAirLDualLeakMap(defs, dn, new Map());
+  const cls = xaAirLDualClassFix(defs, dn, lk, new Map(), al_wrap((al_wrap((2n * xaListLen(defs))) + 4n)));
+  return xaAirLDualFilter(mapKeys(cls), cls, true, new Map());
+}
+
+/**
+ * The definitions of `defs` whose classes those of the definitions named `ks` can depend on: those and, transitively,
+ * every definition whose name occurs in their bodies.
+ */
+export function xaAirLDualRelevant(defs: unknown, ks: unknown): unknown {
+  const dm = xaAirLDualBodyMap(defs, new Map());
+  return xaAirLDualKeepDefs(defs, xaAirLDualReach(ks, dm, new Map()), null);
+}
+
+/** Map of each string definition name of `defs` to the list of its bodies (a name may be defined twice). */
+export function xaAirLDualBodyMap(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else if (stringp(nth(0n, head(defs)))) {
+    return xaAirLDualBodyMap(tail(defs), xaSbPut(nth(0n, head(defs)), cons(nth(4n, head(defs)), xaSbGetVal(nth(0n, head(defs)), acc)), acc));
+  } else {
+    return xaAirLDualBodyMap(tail(defs), acc);
+  }
+}
+
+/** Set `seen` plus the names of worklist `ks` and, transitively, every definition name of `dm` in their bodies. */
+export function xaAirLDualReach(ks: unknown, dm: unknown, seen: unknown): unknown {
+  if ((ks === null)) {
+    return seen;
+  } else if ((al_truthy(xaSbHasP(head(ks), seen)) || (!(al_truthy(xaSbHasP(head(ks), dm)))))) {
+    return xaAirLDualReach(tail(ks), dm, seen);
+  } else {
+    return xaAirLDualReach(xaAirLDualNamesIn(xaSbGetVal(head(ks), dm), dm, seen, tail(ks)), dm, xaSbPut(head(ks), true, seen));
+  }
+}
+
+/** Worklist `ks` plus each definition name of `dm` not yet `seen` that occurs anywhere in the forms of worklist `stk`. */
+export function xaAirLDualNamesIn(stk: unknown, dm: unknown, seen: unknown, ks: unknown): unknown {
+  if ((stk === null)) {
+    return ks;
+  } else if (pairp(head(stk))) {
+    return xaAirLDualNamesIn(xaAirLDualPushAll(head(stk), tail(stk)), dm, seen, ks);
+  } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
+    const n = symbolToString(head(stk));
+    return xaAirLDualNamesIn(tail(stk), dm, seen, ((al_truthy(xaSbHasP(n, dm)) && (!(al_truthy(xaSbHasP(n, seen))))) ? cons(n, ks) : ks));
+  } else {
+    return xaAirLDualNamesIn(tail(stk), dm, seen, ks);
+  }
+}
+
+/** The definitions of `defs` named in set `keep`, in order. */
+export function xaAirLDualKeepDefs(defs: unknown, keep: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else if ((stringp(nth(0n, head(defs))) && al_truthy(xaSbHasP(nth(0n, head(defs)), keep)))) {
+    return xaAirLDualKeepDefs(tail(defs), keep, cons(head(defs), acc));
+  } else {
+    return xaAirLDualKeepDefs(tail(defs), keep, acc);
+  }
+}
+
+/** Set of the string names of `defs`. */
+export function xaAirLDualDefSet(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else if (stringp(nth(0n, head(defs)))) {
+    return xaAirLDualDefSet(tail(defs), xaSbPut(nth(0n, head(defs)), true, acc));
+  } else {
+    return xaAirLDualDefSet(tail(defs), acc);
+  }
+}
+
+/**
+ * Iterate xa-air-l-dual-class-round over `defs` (names `dn`, leaky parameters `lk`) until no class `cls` (name ->
+ * non-empty index list or `'all`) grows.
+ */
+export function xaAirLDualClassFix(defs: unknown, dn: unknown, lk: unknown, cls: unknown, fuel: unknown): unknown {
+  const r = xaAirLDualClassRound(defs, dn, lk, cls, null);
+  if ((tail(r) === null)) {
+    return head(r);
+  } else if ((fuel <= 0n)) {
+    return xaAirLDualAllMap(mapKeys(dn), new Map());
+  } else {
+    return xaAirLDualClassFix(defs, dn, lk, head(r), al_wrap((fuel - 1n)));
+  }
+}
+
+/** Map of every name of `ks` to `'all`. */
+export function xaAirLDualAllMap(ks: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirLDualAllMap(tail(ks), xaSbPut(head(ks), sym("all"), acc));
+  }
+}
+
+/**
+ * One round: reclass each definition of `defs` from the classes `cls` (`'all` for one that binds an f64 builtin name,
+ * which the use counts of xa-air-l-dual-clear-p would misread). Returns `(cls . changed)`.
+ */
+export function xaAirLDualClassRound(defs: unknown, dn: unknown, lk: unknown, cls: unknown, changed: unknown): unknown {
+  if ((defs === null)) {
+    return cons(cls, changed);
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    const old = (stringp(nm) ? xaSbGetVal(nm, cls) : null);
+    const new_ = (((!stringp(nm)) || al_eq(old, sym("all"))) ? old : (((!(al_equal(nth(3n, d), 0n))) || al_truthy(xaAirLDualShadowP(d))) ? sym("all") : xaAirLDualUnleaked(xaAirLDualClassP(xaAirLDualTailItems(d), dn, cls, old), xaSbGetVal(nm, lk))));
+    const grew = al_bool((!(al_equal(new_, old))));
+    return xaAirLDualClassRound(tail(defs), dn, lk, (al_truthy(grew) ? xaSbPut(nm, new_, cls) : cls), (al_truthy(changed) ? changed : grew));
+  }
+}
+
+/** Class `c`, or `'all` when it may hand back a parameter of `leaky` (indices, xa-air-l-dual-leak-map). */
+export function xaAirLDualUnleaked(c: unknown, leaky: unknown): unknown {
+  if ((pairp(c) && al_truthy(xaAirLDualAnyIxP(c, leaky)))) {
+    return sym("all");
+  } else {
+    return c;
+  }
+}
+
+/** True when an index of list `xs` is in list `ys`. */
+export function xaAirLDualAnyIxP(xs: unknown, ys: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaAirLDualHasIxP(head(xs), ys))) {
+    return true;
+  } else {
+    return xaAirLDualAnyIxP(tail(xs), ys);
+  }
+}
+
+/**
+ * Map of each string definition name of `defs` to the indices of the parameters its body may keep or pass on (a use
+ * that is neither a tail result, an unboxed f64 operand nor an argument of a tail call of a definition of `dn`).
+ */
+export function xaAirLDualLeakMap(defs: unknown, dn: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    return xaAirLDualLeakMap(tail(defs), dn, (
+      stringp(nm)
+        ? xaSbPut(
+          nm,
+          xaAirLDualLeaky(nth(9n, d), (pairp(nth(4n, d)) ? nth(4n, d) : null), dn, 0n, xaSbGetVal(nm, acc)),
+          acc
+        )
+        : acc
+    ));
+  }
+}
+
+/** Indices from `i` of the names of `names` with another use in the forms `body` (xa-air-l-dual-leak-map), onto `acc`. */
+export function xaAirLDualLeaky(names: unknown, body: unknown, dn: unknown, i: unknown, acc: unknown): unknown {
+  if ((!pairp(names))) {
+    return acc;
+  } else {
+    return xaAirLDualLeaky(tail(names), body, dn, al_wrap((i + 1n)), (
+      (stringp(head(names)) &&
+        (!(xaAirLDualOcc(body, head(names), 0n) === al_wrap((xaAirLDualSafe(body, head(names), dn, 0n) + al_wrap((xaAirLDualTailc(xaAirLDualPushLast(body, null), head(names), 0n) + xaAirLDualTailargs(xaAirLDualPushLast(body, null), head(names), dn, 0n))))))))
+        ? cons(i, acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Arguments that are the symbol named `n` of the calls of definitions of `dn` in the tail positions of worklist `stk`
+ * that end the function (not a `cond` test or an `and`/`or` operand before the last), onto `acc`: such a call hands
+ * the argument back only as its callee's class says.
+ */
+export function xaAirLDualTailargs(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    const h = ((pairp(e) && symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : "");
+    const args = (pairp(e) ? tail(e) : null);
+    if ((!pairp(e))) {
+      return xaAirLDualTailargs(rem, n, dn, acc);
+    } else if (al_equal(h, "if")) {
+      return xaAirLDualTailargs(xaAirLDualPushAll((pairp(args) ? tail(args) : null), rem), n, dn, acc);
+    } else if (al_equal(h, "cond")) {
+      return xaAirLDualTailargs(xaAirLDualBodyLasts(args, rem), n, dn, acc);
+    } else if (al_equal(h, "case")) {
+      return xaAirLDualTailargs(xaAirLDualBodyLasts((pairp(args) ? tail(args) : null), rem), n, dn, acc);
+    } else if ((al_equal(h, "progn") || al_equal(h, "and") || al_equal(h, "or"))) {
+      return xaAirLDualTailargs(xaAirLDualPushLast(args, rem), n, dn, acc);
+    } else if ((al_equal(h, "when") || al_equal(h, "unless") || al_equal(h, "let") || al_equal(h, "let*"))) {
+      return xaAirLDualTailargs(xaAirLDualPushLast((pairp(args) ? tail(args) : null), rem), n, dn, acc);
+    } else if ((al_equal(h, "mv-let") || al_equal(h, "bind"))) {
+      return xaAirLDualTailargs(xaAirLDualPushLast(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), rem), n, dn, acc);
+    } else if (al_truthy(xaSbHasP(h, dn))) {
+      return xaAirLDualTailargs(rem, n, dn, xaAirLDualOccArgs(args, n, acc));
+    } else {
+      return xaAirLDualTailargs(rem, n, dn, acc);
+    }
+  }
+}
+
+/** Worklist `stk` plus the last form of each clause of `cls` that has a body (a test-only `cond` clause has none). */
+export function xaAirLDualBodyLasts(cls: unknown, stk: unknown): unknown {
+  if ((!pairp(cls))) {
+    return stk;
+  } else if ((pairp(head(cls)) && pairp(tail(head(cls))))) {
+    return xaAirLDualBodyLasts(tail(cls), cons(head(reverse(head(cls))), stk));
+  } else {
+    return xaAirLDualBodyLasts(tail(cls), stk);
+  }
+}
+
+/** Worklist `((form . bound))` of definition `d`: its last body form, with each parameter bound to `(index . guard)`. */
+export function xaAirLDualTailItems(d: unknown): unknown {
+  if (pairp(nth(4n, d))) {
+    return [
+      cons(
+        head(reverse(nth(4n, d))),
+        xaAirLDualParamGuards(nth(9n, d), nth(6n, d), 0n, xaAirLDualBindNames(nth(1n, d), new Map()))
+      )
+    ];
+  } else {
+    return null;
+  }
+}
+
+/** Map `acc` plus each parameter name of `names` (from index `i`) bound to `(i . guard)` (guard `t` when it has none). */
+export function xaAirLDualParamGuards(names: unknown, gs: unknown, i: unknown, acc: unknown): unknown {
+  if ((!pairp(names))) {
+    return acc;
+  } else {
+    return xaAirLDualParamGuards(tail(names), (pairp(gs) ? tail(gs) : null), al_wrap((i + 1n)), (
+      stringp(head(names))
+        ? xaSbPut(head(names), cons(i, ((pairp(gs) && stringp(head(gs))) ? head(gs) : true)), acc)
+        : acc
+    ));
+  }
+}
+
+/** Map `acc` plus the binder names of `xs` (strings, symbols, `(name init)` or `((name type) init)` forms) bound to `t`. */
+export function xaAirLDualBindNames(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    return xaAirLDualBindNames(tail(xs), xaAirLDualBindOne(head(xs), acc));
+  }
+}
+
+/** Map `acc` plus the name binder `b` introduces. */
+export function xaAirLDualBindOne(b: unknown, acc: unknown): unknown {
+  if (stringp(b)) {
+    return xaSbPut(b, true, acc);
+  } else if ((symbolp(b) && (!(b === null)))) {
+    return xaSbPut(symbolToString(b), true, acc);
+  } else if (pairp(b)) {
+    return xaAirLDualBindOne(head(b), acc);
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * Class of the values the worklist `stk` of `(form . bound)` items may return, joined onto `acc` (an index list, or
+ * `'all`), given the definition names `dn` and the classes `cls`; `bound` maps the names in scope (a parameter to
+ * `(index . guard)`, a clear `let` local to `('let init . bound)` (xa-air-l-dual-let-binds), any other binder to `t`),
+ * which also shadow call heads.
+ */
+export function xaAirLDualClassP(stk: unknown, dn: unknown, cls: unknown, acc: unknown): unknown {
+  if (((stk === null) || al_eq(acc, sym("all")))) {
+    return acc;
+  } else {
+    const e = head(head(stk));
+    const bd = tail(head(stk));
+    const hd = ((pairp(e) && symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : null);
+    const bn = ((hd === null) ? null : xaBiName(hd));
+    if ((numberp(e) || f64p(e))) {
+      return sym("all");
+    } else if (symbolp(e)) {
+      const v = ((e === null) ? null : xaSbGetVal(symbolToString(e), bd));
+      if ((pairp(v) && numberp(head(v)))) {
+        return xaAirLDualClassP(tail(stk), dn, cls, xaAirLDualAddIx(head(v), acc));
+      } else if ((pairp(v) && al_eq(head(v), sym("let")))) {
+        return xaAirLDualClassP(cons(tail(v), tail(stk)), dn, cls, acc);
+      } else {
+        return sym("all");
+      }
+    } else if (((hd === null) || al_truthy(xaSbHasP(hd, bd)))) {
+      return sym("all");
+    } else if (al_truthy(xaSbHasP(hd, dn))) {
+      const c = xaSbGetVal(hd, cls);
+      if (al_eq(c, sym("all"))) {
+        return sym("all");
+      } else {
+        return xaAirLDualClassP(xaAirLDualArgItems(c, tail(e), bd, tail(stk)), dn, cls, acc);
+      }
+    } else if (al_truthy(xaAirLDualFreshOpP(bn))) {
+      return xaAirLDualClassP(tail(stk), dn, cls, acc);
+    } else if (al_equal(bn, "f64")) {
+      return xaAirLDualClassP((
+        al_truthy(xaAirLDualIntP(xaAirLNthOrNil(e, 1n), bd, dn))
+          ? tail(stk)
+          : cons(cons(xaAirLNthOrNil(e, 1n), bd), tail(stk))
+      ), dn, cls, acc);
+    } else {
+      const ks = xaAirLDualTails(e, bn, bd, dn);
+      if (al_eq(ks, sym("bad"))) {
+        return sym("all");
+      } else {
+        return xaAirLDualClassP(xaAppendFast(ks, tail(stk)), dn, cls, acc);
+      }
+    }
+  }
+}
+
+/** Index list `acc` with `i` added. */
+export function xaAirLDualAddIx(i: unknown, acc: unknown): unknown {
+  if (al_truthy(xaAirLDualHasIxP(i, acc))) {
+    return acc;
+  } else {
+    return cons(i, acc);
+  }
+}
+
+/** True when index `i` is in list `xs`. */
+export function xaAirLDualHasIxP(i: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((head(xs) === i)) {
+    return true;
+  } else {
+    return xaAirLDualHasIxP(i, tail(xs));
+  }
+}
+
+/** Worklist `stk` plus an item for each argument of `args` at an index of `ix` (a callee may hand those back). */
+export function xaAirLDualArgItems(ix: unknown, args: unknown, bd: unknown, stk: unknown): unknown {
+  if ((ix === null)) {
+    return stk;
+  } else {
+    return xaAirLDualArgItems(tail(ix), args, bd, cons(cons(xaAirLNthOrNil(args, head(ix)), bd), stk));
+  }
+}
+
+/** True for a builtin whose every result is a newly boxed float, or that never returns (`error`). */
+export function xaAirLDualFreshOpP(bn: unknown): unknown {
+  return (
+    stringp(bn) &&
+    (
+      al_equal(bn, "f64+") ||
+      (
+        al_equal(bn, "f64-") ||
+        (
+          al_equal(bn, "f64*") ||
+          (
+            al_equal(bn, "f64/") ||
+            (
+              al_equal(bn, "f64sqrt") ||
+              (
+                al_equal(bn, "f64-vec-ref") ||
+                (
+                  al_equal(bn, "f32-vec-ref") ||
+                  (
+                    al_equal(bn, "f64-vec-dot") ||
+                    (
+                      al_equal(bn, "f32-vec-dot") ||
+                      (
+                        al_equal(bn, "f32-vec-dot-at") ||
+                        (
+                          al_equal(bn, "f64-vec-sum") ||
+                          (
+                            al_equal(bn, "f32-vec-sum") ||
+                            (
+                              al_equal(bn, "__xa_raw_f64_ref") ||
+                              (
+                                al_equal(bn, "bits->f64") ||
+                                (
+                                  al_equal(bn, "bytes-f64-at") ||
+                                  (
+                                    al_equal(bn, "ffi-read-f64") ||
+                                    (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
+ * parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).
+ */
+export function xaAirLDualIntP(x: unknown, bd: unknown, dn: unknown): unknown {
+  if (numberp(x)) {
+    return true;
+  } else if (symbolp(x)) {
+    const v = ((x === null) ? null : xaSbGetVal(symbolToString(x), bd));
+    return (
+      pairp(v) &&
+      (
+        numberp(head(v)) &&
+        (al_equal(tail(v), "i64") || (al_equal(tail(v), "fix") || al_equal(tail(v), "int")))
+      )
+    );
+  } else if ((pairp(x) &&
+    symbolp(head(x)) &&
+    (!(head(x) === null)) &&
+    (!(al_truthy(xaSbHasP(symbolToString(head(x)), bd)))) &&
+    (al_truthy(xaBiAliasP(symbolToString(head(x)))) ||
+      (!(al_truthy(xaSbHasP(symbolToString(head(x)), dn))))))) {
+    const h = xaBiName(symbolToString(head(x)));
+    return (
+      al_equal(h, "fx+") ||
+      (
+        al_equal(h, "fx-") ||
+        (al_equal(h, "fx*") || (al_equal(h, "fx/") || (al_equal(h, "fxmod") || al_equal(h, "len"))))
+      )
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Worklist items for the values form `e` (builtin head name `bn`, bound names `bd`, definition names `dn`) may return,
+ * or `'bad` for a form this walk does not follow.
+ */
+export function xaAirLDualTails(e: unknown, bn: unknown, bd: unknown, dn: unknown): unknown {
+  if (al_equal(bn, "if")) {
+    if ((xaListLen(e) === 4n)) {
+      return [cons(nth(2n, e), bd), cons(nth(3n, e), bd)];
+    } else {
+      return sym("bad");
+    }
+  } else if (al_equal(bn, "cond")) {
+    return xaAirLDualClauseTails(tail(e), bd, true, null);
+  } else if (al_equal(bn, "case")) {
+    return xaAirLDualClauseTails((pairp(tail(e)) ? tail(tail(e)) : null), bd, null, null);
+  } else if (al_equal(bn, "progn")) {
+    return xaAirLDualLast(tail(e), bd);
+  } else if ((al_equal(bn, "when") || al_equal(bn, "unless"))) {
+    return xaAirLDualLast((pairp(tail(e)) ? tail(tail(e)) : null), bd);
+  } else if ((al_equal(bn, "let") || al_equal(bn, "let*"))) {
+    const body = (pairp(tail(e)) ? tail(tail(e)) : null);
+    return xaAirLDualLast(body, xaAirLDualLetBinds(nth(1n, e), body, al_equal(bn, "let*"), bd, bd, dn));
+  } else if ((al_equal(bn, "mv-let") || al_equal(bn, "bind"))) {
+    return xaAirLDualLast(((xaListLen(e) >= 3n) ? tail(tail(tail(e))) : null), xaAirLDualBindNames(nth(1n, e), bd));
+  } else if ((al_equal(bn, "and") || al_equal(bn, "or"))) {
+    return xaAirLDualItems(tail(e), bd, null);
+  } else if (al_equal(bn, "->>")) {
+    if ((!pairp(tail(e)))) {
+      return sym("bad");
+    } else if ((tail(tail(e)) === null)) {
+      return [cons(nth(1n, e), bd)];
+    } else {
+      const s = head(reverse(e));
+      return [cons((symbolp(s) ? [s] : s), bd)];
+    }
+  } else {
+    return sym("bad");
+  }
+}
+
+/** Items for the last forms of `cond` (`test-p`: a clause without a body yields its test) or `case` clauses `cls`. */
+export function xaAirLDualClauseTails(cls: unknown, bd: unknown, testP: unknown, acc: unknown): unknown {
+  if ((cls === null)) {
+    return acc;
+  } else if (((!pairp(head(cls))) || ((!al_truthy(testP)) && (!pairp(tail(head(cls))))))) {
+    return sym("bad");
+  } else {
+    return xaAirLDualClauseTails(tail(cls), bd, testP, cons(cons(head(reverse(head(cls))), bd), acc));
+  }
+}
+
+/** One item for the last form of body `forms`, or `'bad` when it is empty. */
+export function xaAirLDualLast(forms: unknown, bd: unknown): unknown {
+  if (pairp(forms)) {
+    return [cons(head(reverse(forms)), bd)];
+  } else {
+    return sym("bad");
+  }
+}
+
+/** Items for every form of `xs` (each operand of `and`/`or` may be its value). */
+export function xaAirLDualItems(xs: unknown, bd: unknown, acc: unknown): unknown {
+  if (pairp(xs)) {
+    return xaAirLDualItems(tail(xs), bd, cons(cons(head(xs), bd), acc));
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * Bound map for the body `body` of a `let` (or, with `star`, a `let*`) with binders `bs`, extending `bd` (`bd0` is the
+ * map outside the form): a binder clear in its scope (xa-air-l-dual-clear-p) maps to `('let init . bound)`, so a
+ * result through it is its initial form's, any other to `t`.
+ */
+export function xaAirLDualLetBinds(bs: unknown, body: unknown, star: unknown, bd0: unknown, bd: unknown, dn: unknown): unknown {
+  if ((!pairp(bs))) {
+    return bd;
+  } else {
+    const b = head(bs);
+    const n = xaAirLDualBinderName(b);
+    const v = (
+      (stringp(n) &&
+        pairp(b) &&
+        pairp(tail(b)) &&
+        (tail(tail(b)) === null) &&
+        al_truthy(xaAirLDualClearP(n, xaAppendFast(tail(bs), body), body, dn)))
+        ? cons(sym("let"), cons(nth(1n, b), (al_truthy(star) ? bd : bd0)))
+        : true
+    );
+    return xaAirLDualLetBinds(tail(bs), body, star, bd0, (stringp(n) ? xaSbPut(n, v, bd) : bd), dn);
+  }
+}
+
+/** Name a binder (`name`, `(name init)` or `((name type) init)`) introduces, or nil. */
+export function xaAirLDualBinderName(b: unknown): unknown {
+  if (stringp(b)) {
+    return b;
+  } else if ((symbolp(b) && (!(b === null)))) {
+    return symbolToString(b);
+  } else if (pairp(b)) {
+    return xaAirLDualBinderName(head(b));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when every occurrence of the variable named `n` in the forms `scope` (the later binders and the body) is a
+ * tail result of `body` or a direct operand of an unboxed f64 builtin, so its object can leave only as the result. Any
+ * other use, a rebinding included, counts against it.
+ */
+export function xaAirLDualClearP(n: unknown, scope: unknown, body: unknown, dn: unknown): unknown {
+  return al_bool((xaAirLDualOcc(scope, n, 0n) === al_wrap((xaAirLDualSafe(scope, n, dn, 0n) + xaAirLDualTailc(xaAirLDualPushLast(body, null), n, 0n)))));
+}
+
+/** Occurrences of the symbol named `n` anywhere in the forms of worklist `stk`, onto `acc`. */
+export function xaAirLDualOcc(stk: unknown, n: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else if (pairp(head(stk))) {
+    return xaAirLDualOcc(xaAirLDualPushAll(head(stk), tail(stk)), n, acc);
+  } else if (al_truthy(xaAirLDualSymIsP(head(stk), n))) {
+    return xaAirLDualOcc(tail(stk), n, al_wrap((acc + 1n)));
+  } else {
+    return xaAirLDualOcc(tail(stk), n, acc);
+  }
+}
+
+/**
+ * Occurrences of the symbol named `n` in the forms of worklist `stk` as a direct operand of an f64 builtin that the
+ * unboxed convention consumes unboxed (xa-air-l-rcc-f64-op-class) and that neither keeps nor returns it.
+ */
+export function xaAirLDualSafe(stk: unknown, n: unknown, dn: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else if ((!pairp(head(stk)))) {
+    return xaAirLDualSafe(tail(stk), n, dn, acc);
+  } else {
+    const e = head(stk);
+    const hd = ((symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : null);
+    const k = (
+      (stringp(hd) &&
+        (!(al_truthy(xaSbHasP(hd, dn)))) &&
+        (xaAirLRccF64OpClass(xaBiName(hd), null) > 0n))
+        ? xaAirLDualOccArgs(tail(e), n, 0n)
+        : 0n
+    );
+    return xaAirLDualSafe(xaAirLDualPushAll(e, tail(stk)), n, dn, al_wrap((acc + k)));
+  }
+}
+
+/** Elements of `xs` that are the symbol named `n`, onto `acc`. */
+export function xaAirLDualOccArgs(xs: unknown, n: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    return xaAirLDualOccArgs(tail(xs), n, (al_truthy(xaAirLDualSymIsP(head(xs), n)) ? al_wrap((acc + 1n)) : acc));
+  }
+}
+
+/** True when `x` is the symbol named `n`. */
+export function xaAirLDualSymIsP(x: unknown, n: unknown): unknown {
+  return (symbolp(x) && (al_bool((!(x === null))) && al_equal(symbolToString(x), n)));
+}
+
+/**
+ * Tail results of the forms of worklist `stk` that are the symbol named `n`, onto `acc` (the tail positions of
+ * xa-air-l-dual-tails).
+ */
+export function xaAirLDualTailc(stk: unknown, n: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    const h = ((pairp(e) && symbolp(head(e)) && (!(head(e) === null))) ? symbolToString(head(e)) : "");
+    const args = (pairp(e) ? tail(e) : null);
+    if ((!pairp(e))) {
+      return xaAirLDualTailc(rem, n, (al_truthy(xaAirLDualSymIsP(e, n)) ? al_wrap((acc + 1n)) : acc));
+    } else if (al_equal(h, "if")) {
+      return xaAirLDualTailc(xaAirLDualPushAll((pairp(args) ? tail(args) : null), rem), n, acc);
+    } else if (al_equal(h, "cond")) {
+      return xaAirLDualTailc(xaAirLDualClauseLasts(args, rem), n, acc);
+    } else if (al_equal(h, "case")) {
+      return xaAirLDualTailc(xaAirLDualClauseLasts((pairp(args) ? tail(args) : null), rem), n, acc);
+    } else if (al_equal(h, "progn")) {
+      return xaAirLDualTailc(xaAirLDualPushLast(args, rem), n, acc);
+    } else if ((al_equal(h, "when") || al_equal(h, "unless") || al_equal(h, "let") || al_equal(h, "let*"))) {
+      return xaAirLDualTailc(xaAirLDualPushLast((pairp(args) ? tail(args) : null), rem), n, acc);
+    } else if ((al_equal(h, "mv-let") || al_equal(h, "bind"))) {
+      return xaAirLDualTailc(xaAirLDualPushLast(((pairp(args) && pairp(tail(args))) ? tail(tail(args)) : null), rem), n, acc);
+    } else if ((al_equal(h, "and") || al_equal(h, "or"))) {
+      return xaAirLDualTailc(xaAirLDualPushAll(args, rem), n, acc);
+    } else if ((al_equal(h, "->>") && pairp(args) && (tail(args) === null))) {
+      return xaAirLDualTailc(cons(head(args), rem), n, acc);
+    } else {
+      return xaAirLDualTailc(rem, n, acc);
+    }
+  }
+}
+
+/** Worklist `stk` plus the last form of each clause of `cls` (its test when it has no body). */
+export function xaAirLDualClauseLasts(cls: unknown, stk: unknown): unknown {
+  if ((!pairp(cls))) {
+    return stk;
+  } else if (pairp(head(cls))) {
+    return xaAirLDualClauseLasts(tail(cls), cons(head(reverse(head(cls))), stk));
+  } else {
+    return xaAirLDualClauseLasts(tail(cls), stk);
+  }
+}
+
+/** Worklist `stk` plus the last form of `forms`. */
+export function xaAirLDualPushLast(forms: unknown, stk: unknown): unknown {
+  if (pairp(forms)) {
+    return cons(head(reverse(forms)), stk);
+  } else {
+    return stk;
+  }
+}
+
+/** Raw `f64` parameter budget for dual-entry analysis: 6 on Win64, 32 (Tier 1 + Tier 2) when W13-B is active, else 8. */
+export function xaAirLDualFpCap(cmod: unknown): unknown {
+  if (al_truthy(xaTgtWin64AbiP(xaCmodTargetDesc(cmod)))) {
+    return 6n;
+  } else if (al_truthy(xaAirW13bModeOnP(cmod))) {
+    return 32n;
+  } else {
+    return 8n;
+  }
+}
+
+/** Tier-1 FP register ceiling (non-self tailcalls demote Tier-2 callees to this limit): 6 Win64, 16 AArch64, 15 SysV. */
+export function xaAirLDualT1Cap(cmod: unknown): unknown {
+  const td = xaCmodTargetDesc(cmod);
+  if (al_truthy(xaTgtWin64AbiP(td))) {
+    return 6n;
+  } else if (((!(td === null)) && al_truthy(xaTgtA64P(td)))) {
+    return 16n;
+  } else {
+    return 15n;
+  }
+}
+
+/** Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`. */
+export function xaAirLDualDemoteT2Tails(defs: unknown, fs: unknown, t1Cap: unknown): unknown {
+  const tmap = xaAirLRccTailMap(defs, fs, null, new Map());
+  const ks = mapKeys(tmap);
+  return xaAirLDualDemoteT2Loop(ks, tmap, t1Cap, fs);
+}
+
+/** Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`. */
+export function xaAirLDualDemoteT2Loop(ks: unknown, tmap: unknown, t1Cap: unknown, fs: unknown): unknown {
+  if ((ks === null)) {
+    return fs;
+  } else {
+    const nm = head(ks);
+    const callers = xaSbGetVal(nm, tmap);
+    const nonSelf = ((!(callers === null)) ? xaAirLDualHasOtherKeyP(mapKeys(callers), nm) : null);
+    const rcc = (al_truthy(nonSelf) ? xaAirLRccOf(nm, fs) : null);
+    if ((pairp(rcc) && pairp(head(rcc)) && (xaAirLDualCountF64(head(rcc), 0n) > t1Cap))) {
+      const sig = xaSbGetVal(nm, fs);
+      const nptys = xaAirLRccCapPtys(head(rcc), t1Cap, null);
+      const nrcc = cons(nptys, tail(rcc));
+      const nsig = [nth(0n, sig), nth(1n, sig), nth(2n, sig), nth(3n, sig), nth(4n, sig), nrcc];
+      return xaAirLDualDemoteT2Loop(tail(ks), tmap, t1Cap, xaSbPut(nm, nsig, fs));
+    } else {
+      return xaAirLDualDemoteT2Loop(tail(ks), tmap, t1Cap, fs);
+    }
+  }
+}
+
+/** True when list `ks` contains a name other than `self`. */
+export function xaAirLDualHasOtherKeyP(ks: unknown, self: unknown): unknown {
+  if ((ks === null)) {
+    return null;
+  } else if ((!(al_equal(head(ks), self)))) {
+    return true;
+  } else {
+    return xaAirLDualHasOtherKeyP(tail(ks), self);
+  }
+}
+
+/** Count `"f64"` entries in representation list `ptys`. */
+export function xaAirLDualCountF64(ptys: unknown, acc: unknown): unknown {
+  if ((ptys === null)) {
+    return acc;
+  } else if (al_equal(head(ptys), "f64")) {
+    return xaAirLDualCountF64(tail(ptys), al_wrap((acc + 1n)));
+  } else {
+    return xaAirLDualCountF64(tail(ptys), acc);
+  }
+}
+
+/** Audited cold-block noreturn error routines eligible for B3 box-at-sink (never store or return their argument). */
+export function xaAirDualB3Sinks(): unknown {
+  return [
+    "rt_err_expects",
+    "rt_err_len_type",
+    "rt_err_i64_val",
+    "rt_err_type",
+    "rt_err_not_num",
+    "rt_err_not_str",
+    "rt_err_not_vec",
+    "rt_err_pair",
+    "rt_err_arity",
+    "rt_err_notfn",
+    "rt_err_i64raw_ovf"
+  ];
+}
+
+/** True when `name` is in the audited B3 cold-sink table. */
+export function xaAirDualB3SinkP(name: unknown): unknown {
+  return xaAirDualStrMemP(name, xaAirDualB3Sinks());
+}
+
+/** True when string `s` appears in string list `xs`. */
+export function xaAirDualStrMemP(s: unknown, xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(s, head(xs))) {
+    return true;
+  } else {
+    return xaAirDualStrMemP(s, tail(xs));
+  }
+}
+
+/** True when single convention atom `x` (symbol or string) equals `tag`. */
+export function xaAirIntConvAtomP(x: unknown, tag: unknown): unknown {
+  if (symbolp(x)) {
+    return al_equal(symbolToString(x), tag);
+  } else if (stringp(x)) {
+    return al_equal(x, tag);
+  } else {
+    return null;
+  }
+}
+
+/** True when convention descriptor `conv` (symbol, string, or list of them) includes `tag`. */
+export function xaAirIntConvHasP(conv: unknown, tag: unknown): unknown {
+  if ((conv === null)) {
+    return null;
+  } else if (pairp(conv)) {
+    if (al_truthy(xaAirIntConvAtomP(head(conv), tag))) {
+      return true;
+    } else {
+      return xaAirIntConvHasP(tail(conv), tag);
+    }
+  } else {
+    return xaAirIntConvAtomP(conv, tag);
+  }
+}
+
+/** True when RA target `target` is AArch64. */
+export function xaAirIntA64P(target: unknown): unknown {
+  return (vecp(target) && al_equal(xaAirRaTgtName(target), "aarch64"));
+}
+
+/** True when RA target `target` is Windows x64 (`xmm0..xmm5` only). */
+export function xaAirIntWin64P(target: unknown): unknown {
+  return (
+    vecp(target) &&
+    (al_equal(xaAirRaTgtName(target), "x86-64") && al_bool((xaListLen(xaAirRaTgtFp(target)) <= 6n)))
+  );
+}
+
+/** True when any representation in `reps` is SIMD (disqualifies scalar `raw-f64-v2` layout). */
+export function xaAirIntHasSimdP(reps: unknown): unknown {
+  if ((reps === null)) {
+    return null;
+  } else if (al_eq(xaAirRaRepKind(xaAirRaNormRep(head(reps))), sym("simd"))) {
+    return true;
+  } else {
+    return xaAirIntHasSimdP(tail(reps));
+  }
+}
+
+/** GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64). */
+export function xaAirIntGprArgCount(target: unknown): unknown {
+  if (al_truthy(xaAirIntA64P(target))) {
+    return 8n;
+  } else {
+    return 6n;
+  }
+}
+
+/**
+ * FP argument registers the legacy conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+ * all of them when it has fewer (6 on Win64).
+ */
+export function xaAirIntFpArgCount(target: unknown): unknown {
+  const n = xaListLen(xaAirRaTgtFp(target));
+  if ((n < 8n)) {
+    return n;
+  } else {
+    return 8n;
+  }
+}
+
+/**
+ * FP argument register count under `raw-f64-v2`: 16 on AArch64 (`d0..d7, d16..d23`), 15 on x86-64 SysV
+ * (`xmm0..xmm14`), 6 on Win64.
+ */
+export function xaAirIntFpV2Count(target: unknown): unknown {
+  if (al_truthy(xaAirIntWin64P(target))) {
+    return 6n;
+  } else if (al_truthy(xaAirIntA64P(target))) {
+    return 16n;
+  } else {
+    const n = xaListLen(xaAirRaTgtFp(target));
+    if ((n < 15n)) {
+      return n;
+    } else {
+      return 15n;
+    }
+  }
+}
+
+/** Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps` under legacy conventions. */
+export function xaAirIntArgEntries(reps: unknown, target: unknown, gidx: unknown, fidx: unknown, eidx: unknown, acc: unknown): unknown {
+  if ((reps === null)) {
+    return acc;
+  } else {
+    const rk = xaAirRaRepKind(xaAirRaNormRep(head(reps)));
+    const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+    if ((al_truthy(fpP) && (fidx < xaAirIntFpArgCount(target)))) {
+      return xaAirIntArgEntries(tail(reps), target, gidx, al_wrap((fidx + 1n)), eidx, cons([sym("fp"), nth(fidx, xaAirRaTgtFp(target))], acc));
+    } else if (al_truthy(fpP)) {
+      return xaAirIntArgEntries(tail(reps), target, gidx, al_wrap((fidx + 1n)), al_wrap((eidx + (al_eq(rk, sym("simd")) ? 2n : 1n))), cons([sym("extra"), eidx, rk], acc));
+    } else if ((gidx < xaAirIntGprArgCount(target))) {
+      return xaAirIntArgEntries(tail(reps), target, al_wrap((gidx + 1n)), fidx, eidx, cons([sym("gpr"), gidx], acc));
+    } else {
+      return xaAirIntArgEntries(tail(reps), target, al_wrap((gidx + 1n)), fidx, al_wrap((eidx + 1n)), cons([sym("extra"), eidx, sym("gpr")], acc));
+    }
+  }
+}
+
+/** Argument entries under `raw-f64-v2`: Tier-1 FP regs up to `fcap`, Tier-2 `(tier2 J)` for `fcap..31`, `(boxed)` >= 32. */
+export function xaAirIntArgEntriesV2(reps: unknown, target: unknown, fcap: unknown, gcap: unknown, gidx: unknown, fidx: unknown, t2idx: unknown, eidx: unknown, acc: unknown): unknown {
+  if ((reps === null)) {
+    return cons(acc, t2idx);
+  } else {
+    const rk = xaAirRaRepKind(xaAirRaNormRep(head(reps)));
+    const fpP = al_eq(rk, sym("fp"));
+    if ((al_truthy(fpP) && (fidx < fcap))) {
+      return xaAirIntArgEntriesV2(tail(reps), target, fcap, gcap, gidx, al_wrap((fidx + 1n)), t2idx, eidx, cons([sym("fp"), nth(fidx, xaAirRaTgtFp(target))], acc));
+    } else if ((al_truthy(fpP) && (fidx < 32n))) {
+      return xaAirIntArgEntriesV2(tail(reps), target, fcap, gcap, gidx, al_wrap((fidx + 1n)), al_wrap((t2idx + 1n)), eidx, cons([sym("tier2"), t2idx], acc));
+    } else if (al_truthy(fpP)) {
+      return xaAirIntArgEntriesV2(tail(reps), target, fcap, gcap, gidx, al_wrap((fidx + 1n)), t2idx, eidx, cons([sym("boxed")], acc));
+    } else if ((gidx < gcap)) {
+      return xaAirIntArgEntriesV2(tail(reps), target, fcap, gcap, al_wrap((gidx + 1n)), fidx, t2idx, eidx, cons([sym("gpr"), gidx], acc));
+    } else {
+      return xaAirIntArgEntriesV2(tail(reps), target, fcap, gcap, al_wrap((gidx + 1n)), fidx, t2idx, al_wrap((eidx + 1n)), cons([sym("extra"), eidx, sym("gpr")], acc));
+    }
+  }
+}
+
+/** Result entries `(gpr R)`, `(fp REG)`, `(mv-root K)` or overflow markers of ordered result reps `reps`. */
+export function xaAirIntRetEntriesEx(reps: unknown, target: unknown, rawMvP: unknown, fretCap: unknown, gidx: unknown, fidx: unknown, acc: unknown): unknown {
+  if ((reps === null)) {
+    return acc;
+  } else {
+    const rk = xaAirRaRepKind(xaAirRaNormRep(head(reps)));
+    const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+    const trets = xaAirRaTgtRets(target);
+    if (al_truthy(fpP)) {
+      return xaAirIntRetEntriesEx(tail(reps), target, rawMvP, fretCap, gidx, al_wrap((fidx + 1n)), cons(
+        ((fidx < fretCap) ? [sym("fp"), nth(fidx, xaAirRaTgtFp(target))] : [sym("fp-overflow"), fidx]),
+        acc
+      ));
+    } else if ((gidx < xaListLen(trets))) {
+      return xaAirIntRetEntriesEx(tail(reps), target, rawMvP, fretCap, al_wrap((gidx + 1n)), fidx, cons([sym("gpr"), nth(gidx, trets)], acc));
+    } else if (al_truthy(rawMvP)) {
+      return xaAirIntRetEntriesEx(tail(reps), target, rawMvP, fretCap, al_wrap((gidx + 1n)), fidx, cons([sym("gpr-overflow"), gidx], acc));
+    } else {
+      return xaAirIntRetEntriesEx(tail(reps), target, rawMvP, fretCap, al_wrap((gidx + 1n)), fidx, cons([sym("mv-root"), al_wrap((gidx - xaListLen(trets)))], acc));
+    }
+  }
+}
+
+/** Legacy wrapper for xa-air-int-ret-entries-ex. */
+export function xaAirIntRetEntries(reps: unknown, target: unknown, gidx: unknown, fidx: unknown, acc: unknown): unknown {
+  return xaAirIntRetEntriesEx(reps, target, null, xaAirIntFpArgCount(target), gidx, fidx, acc);
+}
+
+/**
+ * Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+ * `raw-f64-v2`, `raw-mv`, or a list of conventions). SIMD params or Win64 keep legacy argument layout.
+ */
+export function xaAirIntArgLayout(target: unknown, conv: unknown, preps: unknown, rreps: unknown): unknown {
+  const v2Req = xaAirIntConvHasP(conv, "raw-f64-v2");
+  const v2P = (
+    al_truthy(v2Req)
+      ? (
+        al_bool((!al_truthy(xaAirIntWin64P(target)))) &&
+        al_bool((!al_truthy(xaAirIntHasSimdP(preps))))
+      )
+      : null
+  );
+  const rmvP = xaAirIntConvHasP(conv, "raw-mv");
+  const fcap = (al_truthy(v2P) ? xaAirIntFpV2Count(target) : xaAirIntFpArgCount(target));
+  const fretCap = xaAirIntFpArgCount(target);
+  const ares = (
+    al_truthy(v2P)
+      ? xaAirIntArgEntriesV2(preps, target, fcap, xaAirIntGprArgCount(target), 0n, 0n, 0n, 0n, null)
+      : cons(xaAirIntArgEntries(preps, target, 0n, 0n, 0n, null), 0n)
+  );
+  const arents = xaAirListToVec(reverse(head(ares)));
+  const mT2 = tail(ares);
+  const rrents = xaAirListToVec(reverse(xaAirIntRetEntriesEx(rreps, target, rmvP, fretCap, 0n, 0n, null)));
+  return [arents, rrents, [fcap, mT2, fretCap]];
+}
+
+/** Argument entry of position `pos` in layout `lay`. */
+export function xaAirIntArgSlot(lay: unknown, pos: unknown): unknown {
+  return al_vec_ref(nth(0n, lay), pos);
+}
+
+/** Result entry of position `pos` in layout `lay`. */
+export function xaAirIntRetSlot(lay: unknown, pos: unknown): unknown {
+  return al_vec_ref(nth(1n, lay), pos);
+}
+
+/** Number of Tier-2 outgoing/incoming stack slots in layout `lay` (0 when nil or legacy). */
+export function xaAirIntTier2Count(lay: unknown): unknown {
+  if ((lay === null)) {
+    return 0n;
+  } else {
+    return nth(1n, nth(2n, lay));
+  }
+}
+
+/** 16-byte aligned stack area in bytes for `m` Tier-2 8-byte slots (0 when `m <= 0`). */
+export function xaAirIntTier2Bytes(m: unknown): unknown {
+  if ((m <= 0n)) {
+    return 0n;
+  } else {
+    return al_wrap((al_wrap(al_div(al_wrap((al_wrap((m * 8n)) + 15n)), 16n)) * 16n));
+  }
+}
+
+/** True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule). */
+export function xaAirIntFpArgRegP(lay: unknown, fidx: unknown): boolean {
+  return al_bool((fidx < ((lay === null) ? 8n : nth(0n, nth(2n, lay)))));
+}
+
+/** True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule). */
+export function xaAirIntFpRetRegP(lay: unknown, fidx: unknown): boolean {
+  return al_bool((fidx < ((lay === null) ? 8n : nth(2n, nth(2n, lay)))));
+}
+
+/** Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause. */
+export function xaAirIntAbiAttr(ins: unknown): unknown {
+  const tag = (vecp(ins) ? al_vec_ref(ins, 0n) : (pairp(ins) ? head(ins) : null));
+  if ((tag === null)) {
+    return null;
+  } else {
+    const attrs = (al_eq(tag, sym("air-inst")) ? xaAirInstAttrs(ins) : (al_eq(tag, sym("air-term")) ? xaAirTermAttrs(ins) : null));
+    const av = ((attrs === null) ? null : xaAirVGetAttr(attrs, "abi"));
+    if ((pairp(av) && pairp(tail(av)))) {
+      return tail(av);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when call instruction `ins` carries a `raw-mv` ABI clause. */
+export function xaAirIntCallRawMvP(ins: unknown): unknown {
+  const abi = xaAirIntAbiAttr(ins);
+  return (pairp(abi) ? xaAirIntConvHasP(nth(0n, abi), "raw-mv") : null);
+}
+
+/** True when AIR function `air-fn` carries the `raw-mv` attribute. */
+export function xaAirIntFnRawMvP(airFn: unknown): unknown {
+  return (
+    pairp(airFn)
+      ? (al_eq(head(airFn), sym("air-fn")) ? xaAirVHasAttrP(xaAirFnAttrs(airFn), "raw-mv") : null)
+      : null
+  );
+}
+
+/** True when AIR function `air-fn` carries the `raw-f64-v2` attribute. */
+export function xaAirIntFnV2P(airFn: unknown): unknown {
+  return (
+    pairp(airFn)
+      ? (al_eq(head(airFn), sym("air-fn")) ? xaAirVHasAttrP(xaAirFnAttrs(airFn), "raw-f64-v2") : null)
+      : null
+  );
+}
+
+/**
+ * Layout a call-side consumer derives from the call instruction `ins` alone (its `(attr abi ...)` clause), or nil
+ * for today's legacy convention.
+ */
+export function xaAirIntCallLayout(ins: unknown, target: unknown): unknown {
+  const abi = xaAirIntAbiAttr(ins);
+  if (((abi === null) || (!vecp(target)))) {
+    return null;
+  } else {
+    const convs = nth(0n, abi);
+    const preps = ((pairp(nth(1n, abi)) && al_eq(head(nth(1n, abi)), sym("params"))) ? tail(nth(1n, abi)) : null);
+    const rreps = ((pairp(nth(2n, abi)) && al_eq(head(nth(2n, abi)), sym("rets"))) ? tail(nth(2n, abi)) : null);
+    return xaAirIntArgLayout(target, convs, preps, rreps);
+  }
+}
+
+/** Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed). */
+export function xaAirIntParamTypes(params: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const pty = xaAirVParamType(head(params));
+    return xaAirIntParamTypes(tail(params), cons(((pty === null) ? "val" : pty), acc));
+  }
+}
+
+/** Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`. */
+export function xaAirIntMfnParamReps(vregs: unknown, params: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const rep = xaAirRaVidRep(vregs, head(params));
+    return xaAirIntMfnParamReps(vregs, tail(params), cons(((rep === null) ? "val" : rep), acc));
+  }
+}
+
+/** Convention list derived from an AIR function's attributes (`raw-f64-v2` and/or `raw-mv`, or `'legacy`). */
+export function xaAirIntFnConv(attrs: unknown): unknown {
+  const c0 = (al_truthy(xaAirVHasAttrP(attrs, "raw-mv")) ? [sym("raw-mv")] : null);
+  const c1 = (al_truthy(xaAirVHasAttrP(attrs, "raw-f64-v2")) ? cons(sym("raw-f64-v2"), c0) : c0);
+  if ((c1 === null)) {
+    return sym("legacy");
+  } else {
+    return c1;
+  }
+}
+
+/**
+ * Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+ * parameters and function attributes from slot 6) under `target`, read by entry, return and RA-preference consumers;
+ * nil without a function or target.
+ */
+export function xaAirIntFnLayout(fn: unknown, target: unknown): unknown {
+  if ((!vecp(target))) {
+    return null;
+  } else if ((pairp(fn) && al_eq(head(fn), sym("air-fn")))) {
+    return xaAirIntArgLayout(target, xaAirIntFnConv(xaAirFnAttrs(fn)), reverse(xaAirIntParamTypes(xaAirFnParams(fn), null)), xaAirFnRets(fn));
+  } else if ((vecp(fn) && (al_len(fn) > 3n) && al_eq(al_vec_ref(fn, 0n), sym("ra-mfn")))) {
+    const blks = al_vec_ref(fn, 3n);
+    const preps = (
+      (al_len(blks) > 0n)
+        ? reverse(xaAirIntMfnParamReps(al_vec_ref(fn, 2n), al_vec_ref(al_vec_ref(blks, 0n), 3n), null))
+        : null
+    );
+    const attrs = ((al_len(fn) > 6n) ? al_vec_ref(fn, 6n) : null);
+    const conv = xaAirIntFnConv(attrs);
+    return xaAirIntArgLayout(target, conv, preps, null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+ * the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+ */
+export function xaAirIntTermLayout(tm: unknown, tmOp: unknown, fnLay: unknown, target: unknown): unknown {
+  if (al_equal(tmOp, "ret")) {
+    return fnLay;
+  } else if ((al_equal(tmOp, "tailcall") || al_equal(tmOp, "tailcall.u"))) {
+    return xaAirIntCallLayout(tm, target);
+  } else {
+    return null;
+  }
+}
+
+/** Format ordered `(POS REP CLASS LOC)` rows for parameter or result vector `svec` and rep list `reps`. */
+export function xaAirDualDescRows(reps: unknown, svec: unknown, pos: unknown, acc: unknown): unknown {
+  if (((reps === null) || (pos >= al_len(svec)))) {
+    return reverse(acc);
+  } else {
+    const slot = al_vec_ref(svec, pos);
+    const cls = head(slot);
+    const loc = (al_eq(cls, sym("extra")) ? [nth(1n, slot), nth(2n, slot)] : (pairp(tail(slot)) ? nth(1n, slot) : null));
+    return xaAirDualDescRows(tail(reps), svec, al_wrap((pos + 1n)), cons([pos, al_str(head(reps)), cls, loc], acc));
+  }
+}
+
+/** Stage-0 32-bit FNV-1a hash of string `s` starting from seed `h` (used for deterministic 16-hex worker-sym aliases). */
+export function xaAirDualFnv32(s: unknown, i: unknown, n: unknown, h: unknown): unknown {
+  if ((i >= n)) {
+    return h;
+  } else {
+    return xaAirDualFnv32(s, al_wrap((i + 1n)), n, (((h ^ al_at(s, i)) * 16777619n) & 4294967295n));
+  }
+}
+
+/** Format unsigned 32-bit integer `v` as 8 lowercase hex characters. */
+export function xaAirDualHex8(v: unknown, i: unknown, acc: unknown): unknown {
+  if ((i >= 8n)) {
+    return acc;
+  } else {
+    const d = ((v >> (al_wrap((al_wrap((7n - i)) * 4n)) & 63n)) & 15n);
+    const ch = al_sub("0123456789abcdef", d, al_wrap((d + 1n)));
+    return xaAirDualHex8(v, al_wrap((i + 1n)), (acc + ch));
+  }
+}
+
+/** Extract `(dropped-guards ...)` list recorded by `xa-air-l-worker-drop-guards` on `attrs`, or nil if none. */
+export function xaAirDualDroppedGuards(attrs: unknown): unknown {
+  if ((!pairp(attrs))) {
+    return null;
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), "dropped-guards"))) {
+    return tail(head(attrs));
+  } else {
+    return xaAirDualDroppedGuards(tail(attrs));
+  }
+}
+
+/** Extract explicit `(worker-sym "...")` attribute from `attrs`, or nil. */
+export function xaAirDualAttrWsym(attrs: unknown): unknown {
+  if ((!pairp(attrs))) {
+    return null;
+  } else if ((pairp(head(attrs)) &&
+    pairp(tail(head(attrs))) &&
+    al_equal(al_str(head(head(attrs))), "worker-sym") &&
+    stringp(nth(1n, head(attrs))))) {
+    return nth(1n, head(attrs));
+  } else {
+    return xaAirDualAttrWsym(tail(attrs));
+  }
+}
+
+/**
+ * Derive hidden global worker alias `__air_w_<h16>_<name>` from worker function `fn`, target `tgt`, reps and dropped
+ * guard set (uses explicit `(worker-sym ...)` attr when already attached).
+ */
+export function xaAirDualWorkerSym(fn: unknown, target: unknown, preps: unknown, rreps: unknown, dropped: unknown): unknown {
+  const ex = xaAirDualAttrWsym(xaAirFnAttrs(fn));
+  if (stringp(ex)) {
+    return ex;
+  } else {
+    const nm = xaAirFnName(fn);
+    const base = (
+      ((al_len(nm) >= 14n) &&
+        al_truthy(stringEqAt(nm, 0n, "__air_lam_")) &&
+        al_truthy(stringEqAt(nm, al_wrap((al_len(nm) - 4n)), "_f64")))
+        ? al_sub(nm, 10n, al_wrap((al_len(nm) - 4n)))
+        : nm
+    );
+    const tstr = ((pairp(target) && (xaListLen(target) > 0n)) ? al_str(head(target)) : "x64");
+    const canon = xaStdFormatSexp([tstr, base, preps, rreps, dropped]);
+    const n = al_len(canon);
+    const h1 = xaAirDualFnv32(canon, 0n, n, 2166136261n);
+    const h2 = xaAirDualFnv32(canon, 0n, n, 3735928559n);
+    const h16 = (xaAirDualHex8(h1, 0n, "") + xaAirDualHex8(h2, 0n, ""));
+    return ("__air_w_" + (h16 + ("_" + base)));
+  }
+}
+
+/**
+ * Build exact Section 7.4 emitter-produced `(abi-desc "<worker-sym>" (params (POS REP CLASS LOC) ...) (rets ...)
+ * (dropped-guards (I FACT) ...))` records for finalized internal `"closed-world"` workers of verified `lmod`.
+ */
+export function xaAirDualAbiDescRecords(fns: unknown, target: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    const isW = (
+      pairp(fn)
+        ? (
+          al_eq(head(fn), sym("air-fn"))
+            ? (
+              al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world"))
+                ? al_bool((al_len(xaAirFnBlocks(fn)) > 0n))
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    if ((!al_truthy(isW))) {
+      return xaAirDualAbiDescRecords(tail(fns), target, acc);
+    } else {
+      const lay = xaAirIntFnLayout(fn, target);
+      const preps = reverse(xaAirIntParamTypes(xaAirFnParams(fn), null));
+      const rreps = xaAirFnRets(fn);
+      const prows = xaAirDualDescRows(preps, nth(0n, lay), 0n, null);
+      const rrows = xaAirDualDescRows(rreps, nth(1n, lay), 0n, null);
+      const dropped = xaAirDualDroppedGuards(xaAirFnAttrs(fn));
+      const wsym = xaAirDualWorkerSym(fn, target, preps, rreps, dropped);
+      const rec = [
+        sym("abi-desc"),
+        wsym,
+        cons(sym("params"), prows),
+        cons(sym("rets"), rrows),
+        cons(sym("dropped-guards"), dropped)
+      ];
+      return xaAirDualAbiDescRecords(tail(fns), target, cons(rec, acc));
+    }
+  }
+}
+
+/** Extract the serialized `abi-desc` payload string from an XAO1 text object (XAO7 stays unmodified until W13-Z), or nil. */
+export function xaAirDualAbiDescExtract(xao7P: unknown, obj: unknown): unknown {
+  if (((!stringp(obj)) || al_truthy(xao7P))) {
+    return null;
+  } else {
+    const p = stringFind(obj, "\n;; ABI-DESC ", 0n);
+    if (((p === null) || (p < 0n))) {
+      return null;
+    } else {
+      const s = al_wrap((p + 13n));
+      const e = stringFind(obj, "\n", s);
+      if (((e === null) || (e < 0n))) {
+        return al_sub(obj, s, al_len(obj));
+      } else {
+        return al_sub(obj, s, e);
+      }
+    }
+  }
+}
+
+/**
+ * XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+ * finalized, verified `"closed-world"` worker of AIR-L module `lmod`; XAO7 is left unmodified until W13-Z adds the named
+ * section to `xal-xao7-sec-names` so `xal-decode-xao2` / `alien-link` always see valid XAO7 headers.
+ */
+export function xaAirDualAbiDesc(cmod: unknown, lmod: unknown, xao7P: unknown, obj: unknown): unknown {
+  if ((al_truthy(xao7P) ||
+    (lmod === null) ||
+    (!(pairp(lmod) && al_eq(head(lmod), sym("air-mod")))) ||
+    (!stringp(obj)))) {
+    return obj;
+  } else {
+    const td = ((cmod === null) ? null : xaCmodTargetDesc(cmod));
+    const tgt = (
+      ((!(td === null)) && al_truthy(xaTgtA64P(td)))
+        ? xaAirRaTargetA64()
+        : xaAirRaTargetForX64Td(td)
+    );
+    const recs = xaAirDualAbiDescRecords(xaAirModFuncs(lmod), tgt, null);
+    if ((recs === null)) {
+      return obj;
+    } else {
+      const vok = (
+        al_bool((!al_truthy(xaAirErrP(xaAirVerifyMod(lmod))))) &&
+        al_bool((xaAirW13bVerifyAbiMod(lmod) === null))
+      );
+      if ((!al_truthy(vok))) {
+        return obj;
+      } else {
+        return (obj + ("\n;; ABI-DESC " + (xaStdFormatSexp(recs) + "\n")));
+      }
+    }
+  }
+}
+
+/** Safe map lookup returning nil when key `k` is absent from map `m`. */
+export function xaAirW13bMget(m: unknown, k: unknown): unknown {
+  if (((!(m === null)) && m.has(k))) {
+    return (m.get(k) ?? null);
+  } else {
+    return null;
+  }
+}
+
+/** True when function `fn` has an attribute that disqualifies closed-world `raw-mv` / `raw-f64-v2` promotion. */
+export function xaAirW13bFnEscAttrP(fn: unknown): unknown {
+  const attrs = xaAirFnAttrs(fn);
+  return al_or(
+    xaAirVHasAttrP(attrs, "entry"),
+    () => al_or(
+      xaAirVHasAttrP(attrs, "ffi-export"),
+      () => al_or(
+        xaAirVHasAttrP(attrs, "prof"),
+        () => al_or(
+          xaAirVHasAttrP(attrs, "prof-id"),
+          () => al_or(
+            xaAirVHasAttrP(attrs, "no-tc"),
+            () => al_or(xaAirVHasAttrP(attrs, "isr"), () => xaAirVHasAttrP(attrs, "abi-entry"))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`. */
+export function xaAirW13bEscFlatOps(ops: unknown, fm: unknown, esc: unknown): unknown {
+  if ((ops === null)) {
+    return esc;
+  } else {
+    const op = head(ops);
+    return xaAirW13bEscFlatOps(tail(ops), fm, (
+      (al_eq(xaAirVOpTag(op), sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))
+        ? mapPut(esc, al_str(xaAirVOpArg1(op)), true)
+        : esc
+    ));
+  }
+}
+
+/** Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`. */
+export function xaAirW13bEscOps(ops: unknown, fm: unknown, esc: unknown): unknown {
+  if ((ops === null)) {
+    return esc;
+  } else {
+    const op = head(ops);
+    const tag = xaAirVOpTag(op);
+    if ((al_eq(tag, sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))) {
+      return xaAirW13bEscOps(tail(ops), fm, mapPut(esc, al_str(xaAirVOpArg1(op)), true));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirW13bEscOps(tail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(op), fm, esc));
+    } else if ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")))) {
+      return xaAirW13bEscOps(tail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc));
+    } else {
+      return xaAirW13bEscOps(tail(ops), fm, esc);
+    }
+  }
+}
+
+/**
+ * Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
+ * State `st` is `(esc nstail tedges bad-mv)`.
+ */
+export function xaAirW13bScanInsts(insts: unknown, i: unknown, n: unknown, fname: unknown, fm: unknown, st: unknown): unknown {
+  if ((i >= n)) {
+    return st;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const esc = nth(0n, st);
+    const badMv = nth(3n, st);
+    const isDir = (al_equal(op, "call") || al_equal(op, "call.u"));
+    const cname = (
+      (al_truthy(isDir) && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(args)))
+        : null
+    );
+    const esc1 = xaAirW13bEscOps((al_truthy(isDir) ? (pairp(args) ? tail(args) : null) : args), fm, esc);
+    const esc2 = (
+      ((!(cname === null)) &&
+        fm.has(cname) &&
+        (!(xaListLen(tail(args)) === xaListLen(xaAirFnParams((fm.get(cname) ?? null))))))
+        ? mapPut(esc1, cname, true)
+        : esc1
+    );
+    const bad1 = (
+      ((!(cname === null)) && fm.has(cname))
+        ? (() => {
+          const callee = (fm.get(cname) ?? null);
+          const crets = xaAirFnRets(callee);
+          const dsts = xaAirInstDsts(ins);
+          if (((xaListLen(crets) >= 2n) && (!(al_truthy(xaAirW13bDstsMatchP(dsts, crets)))))) {
+            return mapPut(badMv, cname, true);
+          } else {
+            return badMv;
+          }
+        })()
+        : badMv
+    );
+    return xaAirW13bScanInsts(insts, al_wrap((i + 1n)), n, fname, fm, [esc2, nth(1n, st), nth(2n, st), bad1]);
+  }
+}
+
+/** True when destination bindings `dsts` match return rep list `crets` in exact length and type order. */
+export function xaAirW13bDstsMatchP(dsts: unknown, crets: unknown): unknown {
+  if (((dsts === null) && (crets === null))) {
+    return true;
+  } else if (((dsts === null) || (crets === null))) {
+    return null;
+  } else if (al_equal(al_str(xaAirVDstType(head(dsts))), al_str(head(crets)))) {
+    return xaAirW13bDstsMatchP(tail(dsts), tail(crets));
+  } else {
+    return null;
+  }
+}
+
+/** Scan all blocks of function `fn` for escapes, non-self tailcalls, tailcall edges, catch/handler blocks, and MV calls. */
+export function xaAirW13bScanBlks(blks: unknown, b: unknown, nb: unknown, fname: unknown, fm: unknown, st: unknown): unknown {
+  if ((b >= nb)) {
+    return st;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const st1 = xaAirW13bScanInsts(insts, 0n, al_len(insts), fname, fm, st);
+    const tm = xaAirBlkTerm(blk);
+    const top = al_str(xaAirTermOp(tm));
+    const targs = xaAirTermArgs(tm);
+    const esc = nth(0n, st1);
+    const nstail = nth(1n, st1);
+    const tedges = nth(2n, st1);
+    const badMv = nth(3n, st1);
+    const isTc = (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"));
+    const cname = (
+      (al_truthy(isTc) && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(targs)))
+        : null
+    );
+    const esc1 = xaAirW13bEscOps((al_truthy(isTc) ? (pairp(targs) ? tail(targs) : null) : targs), fm, esc);
+    const esc2 = (
+      ((!(cname === null)) &&
+        fm.has(cname) &&
+        (!(xaListLen(tail(targs)) === xaListLen(xaAirFnParams((fm.get(cname) ?? null))))))
+        ? mapPut(esc1, cname, true)
+        : esc1
+    );
+    const nst1 = (((!(cname === null)) && (!(al_equal(cname, fname)))) ? mapPut(nstail, cname, true) : nstail);
+    const prevTe = xaAirW13bMget(tedges, fname);
+    const ted1 = (((!(cname === null)) && (!(al_equal(cname, fname)))) ? mapPut(tedges, fname, cons(cname, prevTe)) : ((al_equal(top, "tailcall.clo") || al_equal(top, "tailcall.rt")) ? mapPut(tedges, fname, cons(sym("non-direct"), prevTe)) : tedges));
+    const hasCatch = al_or(
+      xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
+      () => (al_equal(top, "h.catch.enter") || al_equal(top, "h.catch-ret"))
+    );
+    const bad1 = (al_truthy(hasCatch) ? mapPut(badMv, fname, true) : badMv);
+    return xaAirW13bScanBlks(blks, al_wrap((b + 1n)), nb, fname, fm, [esc2, nst1, ted1, bad1]);
+  }
+}
+
+/** Scan all functions of module `funcs` into `(esc nstail tedges bad-mv)`. */
+export function xaAirW13bScanMod(funcs: unknown, fm: unknown, st: unknown): unknown {
+  if ((funcs === null)) {
+    return st;
+  } else {
+    const fn = head(funcs);
+    const nm = xaAirFnName(fn);
+    const esc0 = (al_truthy(xaAirW13bFnEscAttrP(fn)) ? mapPut(nth(0n, st), nm, true) : nth(0n, st));
+    const blks = xaAirFnBlocks(fn);
+    const st1 = xaAirW13bScanBlks(blks, 0n, al_len(blks), nm, fm, [esc0, nth(1n, st), nth(2n, st), nth(3n, st)]);
+    return xaAirW13bScanMod(tail(funcs), fm, st1);
+  }
+}
+
+/** True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use). */
+export function xaAirW13bParamOnlyUnboxP(blks: unknown, b: unknown, nb: unknown, pname: unknown, seen: unknown): unknown {
+  if ((b >= nb)) {
+    return seen;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAirW13bInstsOnlyUnboxP(insts, 0n, al_len(insts), pname, seen);
+    if (al_eq(r, sym("bad"))) {
+      return null;
+    } else if (al_truthy(xaAirW13bOpsHasVarP(xaAirTermArgs(xaAirBlkTerm(blk)), pname))) {
+      return null;
+    } else {
+      return xaAirW13bParamOnlyUnboxP(blks, al_wrap((b + 1n)), nb, pname, r);
+    }
+  }
+}
+
+/** Helper for xa-air-w13b-param-only-unbox-p over one block's instructions; returns `'bad`, `t`, or `nil`. */
+export function xaAirW13bInstsOnlyUnboxP(insts: unknown, i: unknown, n: unknown, pname: unknown, seen: unknown): unknown {
+  if ((i >= n)) {
+    return seen;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    if ((!(al_truthy(xaAirW13bOpsHasVarP(args, pname))))) {
+      return xaAirW13bInstsOnlyUnboxP(insts, al_wrap((i + 1n)), n, pname, seen);
+    } else if ((al_equal(op, "h.f64.unbox") &&
+      (xaListLen(args) === 1n) &&
+      al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+      al_equal(xaAirVOpArg1(head(args)), pname))) {
+      return xaAirW13bInstsOnlyUnboxP(insts, al_wrap((i + 1n)), n, pname, true);
+    } else {
+      return sym("bad");
+    }
+  }
+}
+
+/** True when any flat operand in `ops` references SSA variable `vname`. */
+export function xaAirW13bFlatOpsHasVarP(ops: unknown, vname: unknown): unknown {
+  if ((ops === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(ops)), sym("var")) && al_equal(xaAirVOpArg1(head(ops)), vname))) {
+    return true;
+  } else {
+    return xaAirW13bFlatOpsHasVarP(tail(ops), vname);
+  }
+}
+
+/** True when any operand (including `blk-ref` and `sw-arm` arg lists) in `ops` references SSA variable `vname`. */
+export function xaAirW13bOpsHasVarP(ops: unknown, vname: unknown): unknown {
+  if ((ops === null)) {
+    return null;
+  } else {
+    const op = head(ops);
+    const tag = xaAirVOpTag(op);
+    if ((al_eq(tag, sym("var")) && al_equal(xaAirVOpArg1(op), vname))) {
+      return true;
+    } else if ((al_eq(tag, sym("blk-ref")) && al_truthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(op), vname)))) {
+      return true;
+    } else if ((al_eq(tag, sym("sw-arm")) &&
+      al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")) &&
+      al_truthy(xaAirW13bFlatOpsHasVarP(xaAirVOpArg2(xaAirVOpArg2(op)), vname)))) {
+      return true;
+    } else {
+      return xaAirW13bOpsHasVarP(tail(ops), vname);
+    }
+  }
+}
+
+/** True when entry parameter `p` carries a proven `(kind f64)` fact (so unboxing at callers never traps speculatively). */
+export function xaAirW13bParamF64FactP(p: unknown): unknown {
+  const kf = xaAirVGetFact(xaAirVParamFacts(p), "kind");
+  return (pairp(kf) && al_equal(al_str(tail(kf)), "f64"));
+}
+
+/**
+ * Select parameter indices of `fn` to promote from `"val"` to `"f64"` (up to `budget` new f64 params), returning
+ * `(idx-map . total-f64)` where `idx-map` maps promoted param index -> param name.
+ */
+export function xaAirW13bPickF64Promos(params: unknown, idx: unknown, blks: unknown, nb: unknown, budget: unknown, acc: unknown, cnt: unknown): unknown {
+  if (((params === null) || (budget <= 0n))) {
+    return cons(acc, cnt);
+  } else {
+    const p = head(params);
+    const pnm = xaAirVParamName(p);
+    const pty = al_str(xaAirVParamType(p));
+    if ((al_equal(pty, "val") &&
+      al_truthy(xaAirW13bParamF64FactP(p)) &&
+      al_truthy(xaAirW13bParamOnlyUnboxP(blks, 0n, nb, pnm, null)))) {
+      return xaAirW13bPickF64Promos(tail(params), al_wrap((idx + 1n)), blks, nb, al_wrap((budget - 1n)), mapPut(acc, idx, pnm), al_wrap((cnt + 1n)));
+    } else {
+      return xaAirW13bPickF64Promos(tail(params), al_wrap((idx + 1n)), blks, nb, budget, acc, cnt);
+    }
+  }
+}
+
+/** Count GPR (`val`/`i64`) and FP (`f64`) return lanes of `rreps`, returning `(ok ng nf)`. */
+export function xaAirW13bRetCounts(rreps: unknown, ng: unknown, nf: unknown): unknown {
+  if ((rreps === null)) {
+    return [true, ng, nf];
+  } else {
+    const r = al_str(head(rreps));
+    if ((al_equal(r, "val") || al_equal(r, "i64"))) {
+      return xaAirW13bRetCounts(tail(rreps), al_wrap((ng + 1n)), nf);
+    } else if (al_equal(r, "f64")) {
+      return xaAirW13bRetCounts(tail(rreps), ng, al_wrap((nf + 1n)));
+    } else {
+      return [null, 0n, 0n];
+    }
+  }
+}
+
+/** True when string `nm` ends with suffix `sfx`. */
+export function xaAirW13bEndsWithP(nm: unknown, sfx: unknown): unknown {
+  return (
+    stringp(nm)
+      ? ((al_len(nm) >= al_len(sfx)) ? stringEqAt(nm, al_wrap((al_len(nm) - al_len(sfx))), sfx) : null)
+      : null
+  );
+}
+
+/**
+ * Closed-world worker kind of `fn`: accepts internal `"closed-world"` workers (set ONLY by `xa-air-w13b-cw-sigs` /
+ * `xa-air-l-dual-sigs-opts`) and module-internal IPA clones (`ipa-owner`), classifying `'rmv6`/`'rmv`/`'cwv2`/`'dual`/`'ipa`.
+ */
+export function xaAirW13bWorkerKind(fn: unknown): unknown {
+  const attrs = xaAirFnAttrs(fn);
+  const ioa = xaAirVGetAttr(attrs, "ipa-owner");
+  const io = ((pairp(ioa) && stringp(tail(ioa))) ? tail(ioa) : null);
+  if (al_truthy(xaAirVHasAttrP(attrs, "closed-world"))) {
+    const nm = xaAirFnName(fn);
+    if (al_truthy(xaAirW13bEndsWithP(nm, "_rmv6"))) {
+      return sym("rmv6");
+    } else if (al_truthy(xaAirW13bEndsWithP(nm, "_rmv"))) {
+      return sym("rmv");
+    } else if (al_truthy(xaAirW13bEndsWithP(nm, "_cwv2"))) {
+      return sym("cwv2");
+    } else if (al_truthy(xaAirW13bEndsWithP(nm, "_f64"))) {
+      return sym("dual");
+    } else {
+      return sym("rmv");
+    }
+  } else if (stringp(io)) {
+    if (al_truthy(xaAirW13bEndsWithP(io, "_rmv6"))) {
+      return sym("rmv6");
+    } else if (al_truthy(xaAirW13bEndsWithP(io, "_rmv"))) {
+      return sym("rmv");
+    } else {
+      return sym("ipa");
+    }
+  } else {
+    return null;
+  }
+}
+
+/** True when fact list `facts` contains a `(fix)` or fixnum-range `(range lo hi)` proof. */
+export function xaAirW13bFactsFixP(facts: unknown): unknown {
+  if ((!pairp(facts))) {
+    return null;
+  } else if ((pairp(head(facts)) &&
+    (al_equal(al_str(head(head(facts))), "fix") ||
+      (al_equal(al_str(head(head(facts))), "range") &&
+        pairp(tail(head(facts))) &&
+        pairp(tail(tail(head(facts)))) &&
+        numberp(nth(1n, head(facts))) &&
+        numberp(nth(2n, head(facts))) &&
+        (nth(1n, head(facts)) >= -1152921504606846976n) &&
+        (nth(2n, head(facts)) <= 1152921504606846975n))))) {
+    return true;
+  } else {
+    return xaAirW13bFactsFixP(tail(facts));
+  }
+}
+
+/** True when AIR op `op` produces a proven fixed-width `i64` representation. */
+export function xaAirW13bI64OpP(op: unknown): unknown {
+  return al_or(
+    ((al_len(op) >= 2n) ? stringEqAt(op, 0n, "l.") : null),
+    () => (al_equal(op, "h.fix.unbox") || al_equal(op, "h.i64.unbox"))
+  );
+}
+
+/** Collect proven `i64` SSA variable names across function `fn` (typed `i64` params, `fix`/`range` facts, or `l.*` ops). */
+export function xaAirW13bProvenI64Set(fn: unknown): unknown {
+  const m0 = xaAirW13bProvenI64Params(xaAirFnParams(fn), new Map());
+  const blks = xaAirFnBlocks(fn);
+  return xaAirW13bProvenI64Blks(blks, 0n, al_len(blks), m0);
+}
+
+/** Seed proven `i64` set from typed `i64` function parameters. */
+export function xaAirW13bProvenI64Params(ps: unknown, acc: unknown): unknown {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const p = head(ps);
+    const ty = al_str(xaAirVParamType(p));
+    return xaAirW13bProvenI64Params(tail(ps), (al_equal(ty, "i64") ? mapPut(acc, xaAirVParamName(p), true) : acc));
+  }
+}
+
+/** Scan blocks of `fn` to record proven `i64` SSA defs. */
+export function xaAirW13bProvenI64Blks(blks: unknown, b: unknown, nb: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return acc;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const acc1 = xaAirW13bProvenI64Params(xaAirBlkParams(blk), acc);
+    const insts = xaAirBlkInsts(blk);
+    return xaAirW13bProvenI64Blks(blks, al_wrap((b + 1n)), nb, xaAirW13bProvenI64Insts(insts, 0n, al_len(insts), acc1));
+  }
+}
+
+/** Scan one block's instructions for proven `i64` defs (`fix`/`range` fact or fixed-width `l.*` op). */
+export function xaAirW13bProvenI64Insts(insts: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const dsts = xaAirInstDsts(ins);
+    const ok = al_or(xaAirW13bI64OpP(op), () => xaAirW13bFactsFixP(xaAirInstFacts(ins)));
+    return xaAirW13bProvenI64Insts(insts, al_wrap((i + 1n)), n, (
+      (al_truthy(ok) && pairp(dsts) && al_equal(al_str(xaAirVDstType(head(dsts))), "i64"))
+        ? mapPut(acc, xaAirVDstName(head(dsts)), true)
+        : acc
+    ));
+  }
+}
+
+/** True when every `ret` in `fn` has proven representations for all `"i64"` lanes (Section 6.1). */
+export function xaAirW13bRetLanesProvenP(fn: unknown, rreps: unknown): unknown {
+  const pi64 = xaAirW13bProvenI64Set(fn);
+  const blks = xaAirFnBlocks(fn);
+  return xaAirW13bRetBlksProvenP(blks, 0n, al_len(blks), rreps, pi64);
+}
+
+/** Check every `ret` terminator in `blks` against `rreps` and proven-`i64` set `pi64`. */
+export function xaAirW13bRetBlksProvenP(blks: unknown, b: unknown, nb: unknown, rreps: unknown, pi64: unknown): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const tm = xaAirBlkTerm(al_vec_ref(blks, b));
+    const top = al_str(xaAirTermOp(tm));
+    if ((al_equal(top, "ret") && (!(al_truthy(xaAirW13bRetOpsProvenP(xaAirTermArgs(tm), rreps, pi64)))))) {
+      return null;
+    } else {
+      return xaAirW13bRetBlksProvenP(blks, al_wrap((b + 1n)), nb, rreps, pi64);
+    }
+  }
+}
+
+/** Check that each `"i64"` operand in `ops` is an integer immediate or in `pi64`. */
+export function xaAirW13bRetOpsProvenP(ops: unknown, rreps: unknown, pi64: unknown): unknown {
+  if (((ops === null) && (rreps === null))) {
+    return true;
+  } else if (((ops === null) || (rreps === null))) {
+    return null;
+  } else if (al_equal(al_str(head(rreps)), "i64")) {
+    const op = head(ops);
+    const tag = xaAirVOpTag(op);
+    if ((al_eq(tag, sym("imm-i")) || (al_eq(tag, sym("var")) && pi64.has(xaAirVOpArg1(op))))) {
+      return xaAirW13bRetOpsProvenP(tail(ops), tail(rreps), pi64);
+    } else {
+      return null;
+    }
+  } else {
+    return xaAirW13bRetOpsProvenP(tail(ops), tail(rreps), pi64);
+  }
+}
+
+/**
+ * Build initial `v2-set` (`nm -> promo-idx-map` or `t`) and `rmv-set` (`nm -> rreps`) across `funcs`.
+ * Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
+ * workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
+ * `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
+ */
+export function xaAirW13bClassifyFns(funcs: unknown, esc: unknown, nstail: unknown, badMv: unknown, v2m: unknown, rmvm: unknown): unknown {
+  if ((funcs === null)) {
+    return cons(v2m, rmvm);
+  } else {
+    const fn = head(funcs);
+    const nm = xaAirFnName(fn);
+    const wk = xaAirW13bWorkerKind(fn);
+    const params = xaAirFnParams(fn);
+    const preps = reverse(xaAirIntParamTypes(params, null));
+    const rreps = xaAirFnRets(fn);
+    const nf64 = xaAirLDualCountF64(preps, 0n);
+    const noSimd = al_bool((!al_truthy(xaAirIntHasSimdP(preps))));
+    const closed = (al_bool((!(wk === null))) && al_bool((!esc.has(nm))));
+    const win64P = al_eq(wk, sym("rmv6"));
+    const v2Entry = (((!al_truthy(closed)) || al_truthy(win64P) || (!al_truthy(noSimd))) ? null : ((nf64 > 8n) ? true : (((nf64 === 8n) && (!(al_eq(wk, sym("ipa"))))) ? (() => {
+      const blks = xaAirFnBlocks(fn);
+      const cap = (nstail.has(nm) ? 15n : 32n);
+      const pr = xaAirW13bPickF64Promos(params, 0n, blks, al_len(blks), al_wrap((cap - 8n)), new Map(), 0n);
+      if ((tail(pr) > 0n)) {
+        return head(pr);
+      } else {
+        return null;
+      }
+    })() : null)));
+    const rc = xaAirW13bRetCounts(rreps, 0n, 0n);
+    const k = xaListLen(rreps);
+    const fpLim = xaBeX64RawMvFpLimit(win64P);
+    const rmvOk = (
+      al_truthy(closed)
+        ? (
+          (al_eq(wk, sym("rmv")) || al_eq(wk, sym("rmv6")))
+            ? (
+              (!badMv.has(nm))
+                ? (
+                  (k >= 2n)
+                    ? (
+                      (k <= 8n)
+                        ? (
+                          al_truthy(nth(0n, rc))
+                            ? (
+                              (nth(1n, rc) <= 4n)
+                                ? ((nth(2n, rc) <= fpLim) ? xaAirW13bRetLanesProvenP(fn, rreps) : null)
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    return xaAirW13bClassifyFns(tail(funcs), esc, nstail, badMv, ((v2Entry === null) ? v2m : mapPut(v2m, nm, v2Entry)), (al_truthy(rmvOk) ? mapPut(rmvm, nm, rreps) : rmvm));
+  }
+}
+
+/**
+ * Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
+ * `raw-mv` with the exact same return rep vector.
+ */
+export function xaAirW13bRmvFix(rmvm: unknown, tedges: unknown, fuel: unknown): unknown {
+  if (((fuel <= 0n) || (al_len(rmvm) === 0n))) {
+    return rmvm;
+  } else {
+    const r = xaAirW13bRmvPass(mapKeys(tedges), rmvm, tedges, rmvm, null);
+    if (al_truthy(tail(r))) {
+      return xaAirW13bRmvFix(head(r), tedges, al_wrap((fuel - 1n)));
+    } else {
+      return head(r);
+    }
+  }
+}
+
+/** One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`. */
+export function xaAirW13bRmvPass(ks: unknown, rmv0: unknown, tedges: unknown, rmvm: unknown, chg: unknown): unknown {
+  if ((ks === null)) {
+    return cons(rmvm, chg);
+  } else {
+    const caller = head(ks);
+    const callees = (tedges.get(caller) ?? null);
+    const r = xaAirW13bRmvCheckEdges(caller, callees, rmvm, chg);
+    return xaAirW13bRmvPass(tail(ks), rmv0, tedges, head(r), tail(r));
+  }
+}
+
+/** Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee. */
+export function xaAirW13bRmvCheckEdges(caller: unknown, callees: unknown, rmvm: unknown, chg: unknown): unknown {
+  if ((callees === null)) {
+    return cons(rmvm, chg);
+  } else {
+    const callee = head(callees);
+    const cIn = al_bool(rmvm.has(caller));
+    const gIn = (stringp(callee) && al_bool(rmvm.has(callee)));
+    const matchP = (
+      al_truthy(cIn)
+        ? (al_truthy(gIn) ? al_equal((rmvm.get(caller) ?? null), (rmvm.get(callee) ?? null)) : null)
+        : null
+    );
+    if (((!al_truthy(cIn)) && (!al_truthy(gIn)))) {
+      return xaAirW13bRmvCheckEdges(caller, tail(callees), rmvm, chg);
+    } else if (al_truthy(matchP)) {
+      return xaAirW13bRmvCheckEdges(caller, tail(callees), rmvm, chg);
+    } else {
+      const m1 = (al_truthy(cIn) ? mapDel(rmvm, caller) : rmvm);
+      const m2 = (al_truthy(gIn) ? mapDel(m1, callee) : m1);
+      return xaAirW13bRmvCheckEdges(caller, tail(callees), m2, true);
+    }
+  }
+}
+
+/** Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`. */
+export function xaAirW13bRewriteParams(params: unknown, idx: unknown, pm: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return reverse(acc);
+  } else {
+    const p = head(params);
+    return xaAirW13bRewriteParams(tail(params), al_wrap((idx + 1n)), pm, cons((pm.has(idx) ? [xaAirVParamName(p), "f64"] : p), acc));
+  }
+}
+
+/** Substitute SSA var names in a flat operand list `ops` using string map `sub`. */
+export function xaAirW13bSubstFlatOps(ops: unknown, sub: unknown, acc: unknown): unknown {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const op = head(ops);
+    return xaAirW13bSubstFlatOps(tail(ops), sub, cons(
+      (
+        (al_eq(xaAirVOpTag(op), sym("var")) && sub.has(xaAirVOpArg1(op)))
+          ? [sym("var"), (sub.get(xaAirVOpArg1(op)) ?? null)]
+          : op
+      ),
+      acc
+    ));
+  }
+}
+
+/** Substitute SSA var names in operand list `ops` (including `blk-ref` and `sw-arm` arg lists) using string map `sub`. */
+export function xaAirW13bSubstOps(ops: unknown, sub: unknown, acc: unknown): unknown {
+  if ((ops === null)) {
+    return reverse(acc);
+  } else {
+    const op = head(ops);
+    const tag = xaAirVOpTag(op);
+    if ((al_eq(tag, sym("var")) && sub.has(xaAirVOpArg1(op)))) {
+      return xaAirW13bSubstOps(tail(ops), sub, cons([sym("var"), (sub.get(xaAirVOpArg1(op)) ?? null)], acc));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaAirW13bSubstOps(tail(ops), sub, cons([sym("blk-ref"), xaAirVOpArg1(op), xaAirW13bSubstFlatOps(xaAirVOpArg2(op), sub, null)], acc));
+    } else if ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")))) {
+      const br = xaAirVOpArg2(op);
+      return xaAirW13bSubstOps(tail(ops), sub, cons(
+        [
+          sym("sw-arm"),
+          xaAirVOpArg1(op),
+          [sym("blk-ref"), xaAirVOpArg1(br), xaAirW13bSubstFlatOps(xaAirVOpArg2(br), sub, null)]
+        ],
+        acc
+      ));
+    } else {
+      return xaAirW13bSubstOps(tail(ops), sub, cons(op, acc));
+    }
+  }
+}
+
+/** Build a name set of promoted parameters from index map `pm` (`idx -> pnm`). */
+export function xaAirW13bPromoNameSet(ks: unknown, pm: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    return xaAirW13bPromoNameSet(tail(ks), pm, mapPut(acc, (pm.get(head(ks)) ?? null), true));
+  }
+}
+
+/** Collect `unbox-dst -> param-name` substitution map for promoted parameters in `blks`. */
+export function xaAirW13bCollectUnboxSub(blks: unknown, b: unknown, nb: unknown, pset: unknown, sub: unknown): unknown {
+  if ((b >= nb)) {
+    return sub;
+  } else {
+    const insts = xaAirBlkInsts(al_vec_ref(blks, b));
+    return xaAirW13bCollectUnboxSub(blks, al_wrap((b + 1n)), nb, pset, xaAirW13bCollectUnboxInsts(insts, 0n, al_len(insts), pset, sub));
+  }
+}
+
+/** Helper for xa-air-w13b-collect-unbox-sub over one block's instructions. */
+export function xaAirW13bCollectUnboxInsts(insts: unknown, i: unknown, n: unknown, pset: unknown, sub: unknown): unknown {
+  if ((i >= n)) {
+    return sub;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    if ((al_equal(op, "h.f64.unbox") &&
+      (xaListLen(args) === 1n) &&
+      pairp(dsts) &&
+      al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+      pset.has(xaAirVOpArg1(head(args))))) {
+      return xaAirW13bCollectUnboxInsts(insts, al_wrap((i + 1n)), n, pset, mapPut(sub, xaAirVDstName(head(dsts)), xaAirVOpArg1(head(args))));
+    } else {
+      return xaAirW13bCollectUnboxInsts(insts, al_wrap((i + 1n)), n, pset, sub);
+    }
+  }
+}
+
+/** Update or add an attribute `(k v)` in attribute list `attrs`. */
+export function xaAirW13bPutAttr(attrs: unknown, k: unknown, v: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(cons([k, v], acc));
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), k))) {
+    return xaAppendFast(reverse(acc), cons([k, v], tail(attrs)));
+  } else {
+    return xaAirW13bPutAttr(tail(attrs), k, v, cons(head(attrs), acc));
+  }
+}
+
+/** Drop any attribute `(k ...)` from attribute list `attrs`. */
+export function xaAirW13bDropAttr(attrs: unknown, k: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(attrs)) && al_equal(al_str(head(head(attrs))), k))) {
+    return xaAirW13bDropAttr(tail(attrs), k, acc);
+  } else {
+    return xaAirW13bDropAttr(tail(attrs), k, cons(head(attrs), acc));
+  }
+}
+
+/** Drop bare symbol/string flag `flag` from function attributes `attrs`. */
+export function xaAirW13bDropFlag(attrs: unknown, flag: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if (((!pairp(head(attrs))) && al_equal(al_str(head(attrs)), flag))) {
+    return xaAirW13bDropFlag(tail(attrs), flag, acc);
+  } else {
+    return xaAirW13bDropFlag(tail(attrs), flag, cons(head(attrs), acc));
+  }
+}
+
+/** True when any function in `funcs` already carries `raw-f64-v2` or `raw-mv` (so a demotion round must strip stale tags). */
+export function xaAirW13bAnyTaggedP(funcs: unknown): unknown {
+  if ((funcs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const attrs = xaAirFnAttrs(head(funcs));
+    return al_or(xaAirVHasAttrP(attrs, "raw-f64-v2"), () => xaAirVHasAttrP(attrs, "raw-mv"));
+  })())) {
+    return true;
+  } else {
+    return xaAirW13bAnyTaggedP(tail(funcs));
+  }
+}
+
+/** Add bare symbol/string flag `flag` to function attributes `attrs` if not already present. */
+export function xaAirW13bAddFlag(attrs: unknown, flag: unknown): unknown {
+  if (al_truthy(xaAirVHasAttrP(attrs, flag))) {
+    return attrs;
+  } else {
+    return cons(flag, attrs);
+  }
+}
+
+/** Verify call-vs-callee `(attr abi ...)` consistency across an AIR-L module `lmod`, returning nil or an error string. */
+export function xaAirW13bVerifyAbiMod(lmod: unknown): unknown {
+  if ((!(pairp(lmod) && al_eq(head(lmod), sym("air-mod"))))) {
+    return null;
+  } else {
+    const fns = xaAirModFuncs(lmod);
+    const fm = xaAirSroaFnMap(fns, new Map());
+    return xaAirW13bVerifyAbiFns(fns, fm);
+  }
+}
+
+/** Check every function in `fns` for call-vs-callee `(attr abi ...)` agreement against `fm`. */
+export function xaAirW13bVerifyAbiFns(fns: unknown, fm: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else {
+    const fn = head(fns);
+    const blks0 = xaAirFnBlocks(fn);
+    const blks = (vecp(blks0) ? blks0 : (pairp(blks0) ? xaAirListToVec(blks0) : []));
+    const err = xaAirW13bVerifyAbiBlks(blks, 0n, al_len(blks), fm);
+    if ((!(err === null))) {
+      return err;
+    } else {
+      return xaAirW13bVerifyAbiFns(tail(fns), fm);
+    }
+  }
+}
+
+/** Check all blocks of one function for `(attr abi ...)` agreement. */
+export function xaAirW13bVerifyAbiBlks(blks: unknown, b: unknown, nb: unknown, fm: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const insts0 = xaAirBlkInsts(blk);
+    const insts = (vecp(insts0) ? insts0 : (pairp(insts0) ? xaAirListToVec(insts0) : []));
+    const e1 = xaAirW13bVerifyAbiInsts(insts, 0n, al_len(insts), fm);
+    if ((!(e1 === null))) {
+      return e1;
+    } else {
+      const tm = xaAirBlkTerm(blk);
+      const top = ((!(tm === null)) ? al_str(xaAirTermOp(tm)) : "");
+      const e2 = (
+        (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"))
+          ? xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), null, fm)
+          : null
+      );
+      if ((!(e2 === null))) {
+        return e2;
+      } else {
+        return xaAirW13bVerifyAbiBlks(blks, al_wrap((b + 1n)), nb, fm);
+      }
+    }
+  }
+}
+
+/** Check all instructions of one block for `(attr abi ...)` agreement. */
+export function xaAirW13bVerifyAbiInsts(insts: unknown, i: unknown, n: unknown, fm: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const e = (
+      (al_equal(op, "call") || al_equal(op, "call.u"))
+        ? xaAirW13bVerifyAbiSite(ins, xaAirInstArgs(ins), xaAirInstDsts(ins), fm)
+        : null
+    );
+    if ((!(e === null))) {
+      return e;
+    } else {
+      return xaAirW13bVerifyAbiInsts(insts, al_wrap((i + 1n)), n, fm);
+    }
+  }
+}
+
+/** True when string/symbol rep lists `a` and `b` have identical lengths and element names. */
+export function xaAirW13bRepsEqP(a: unknown, b: unknown): unknown {
+  if (((a === null) && (b === null))) {
+    return true;
+  } else if (((a === null) || (b === null))) {
+    return null;
+  } else if (al_equal(al_str(head(a)), al_str(head(b)))) {
+    return xaAirW13bRepsEqP(tail(a), tail(b));
+  } else {
+    return null;
+  }
+}
+
+/** Verify one call or tailcall site `site` against its in-module callee's header in `fm`. */
+export function xaAirW13bVerifyAbiSite(site: unknown, args: unknown, dsts: unknown, fm: unknown): unknown {
+  if ((!(pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))))) {
+    return null;
+  } else {
+    const cname = al_str(xaAirVOpArg1(head(args)));
+    if ((!fm.has(cname))) {
+      return null;
+    } else {
+      const callee = (fm.get(cname) ?? null);
+      const fconv = xaAirIntFnConv(xaAirFnAttrs(callee));
+      const needP = al_bool((!(al_eq(fconv, sym("legacy")))));
+      const abi = xaAirIntAbiAttr(site);
+      if ((al_truthy(needP) && (abi === null))) {
+        return ("missing (abi ...) clause on call to " + cname);
+      } else if (((!al_truthy(needP)) && (!(abi === null)))) {
+        return ("unexpected (abi ...) clause on call to legacy callee " + cname);
+      } else if ((abi === null)) {
+        return null;
+      } else if ((!(pairp(abi) &&
+        pairp(tail(abi)) &&
+        pairp(tail(tail(abi))) &&
+        (tail(tail(tail(abi))) === null) &&
+        pairp(nth(1n, abi)) &&
+        al_eq(head(nth(1n, abi)), sym("params")) &&
+        pairp(nth(2n, abi)) &&
+        al_eq(head(nth(2n, abi)), sym("rets"))))) {
+        return ("malformed (abi ...) clause on call to " + cname);
+      } else {
+        const cV2 = xaAirIntConvHasP(nth(0n, abi), "raw-f64-v2");
+        const cRmv = xaAirIntConvHasP(nth(0n, abi), "raw-mv");
+        const fV2 = xaAirIntConvHasP(fconv, "raw-f64-v2");
+        const fRmv = xaAirIntConvHasP(fconv, "raw-mv");
+        const cpreps = reverse(xaAirIntParamTypes(xaAirFnParams(callee), null));
+        const crreps = xaAirFnRets(callee);
+        if (((!(al_eq(cV2, fV2))) || (!(al_eq(cRmv, fRmv))))) {
+          return ("CONVS mismatch on call to " + cname);
+        } else if ((!(al_truthy(xaAirW13bRepsEqP(tail(nth(1n, abi)), cpreps))))) {
+          return ("(abi ...) param reps mismatch on call to " + cname);
+        } else if ((!(al_truthy(xaAirW13bRepsEqP(tail(nth(2n, abi)), crreps))))) {
+          return ("(abi ...) ret reps mismatch on call to " + cname);
+        } else if ((al_truthy(fRmv) && (!(dsts === null)) && (!(al_truthy(xaAirW13bDstsMatchP(dsts, crreps)))))) {
+          return ("raw-mv destination reps mismatch on call to " + cname);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Allocate a fresh `__w13b_u_<n>` SSA name absent from `vt`, returning `(name . next-uid)`. */
+export function xaAirW13bFreshUnbox(vt: unknown, uid: unknown): unknown {
+  const nm = ("__w13b_u_" + al_str(uid));
+  if (((!(vt === null)) && vt.has(nm))) {
+    return xaAirW13bFreshUnbox(vt, al_wrap((uid + 1n)));
+  } else {
+    return cons(nm, al_wrap((uid + 1n)));
+  }
+}
+
+/**
+ * Unbox promoted call arguments `cargs` at positions in index map `pm`, returning `(pre-insts-rev new-cargs next-uid)`.
+ * Variables in `pset` were promoted to `"f64"` in this pass and are already unboxed even though `vt` predates promotion.
+ */
+export function xaAirW13bUnboxCallArgs(cargs: unknown, idx: unknown, pm: unknown, pset: unknown, vt: unknown, uid: unknown, pre: unknown, acc: unknown): unknown {
+  if ((cargs === null)) {
+    return [pre, reverse(acc), uid];
+  } else {
+    const arg = head(cargs);
+    if ((!pm.has(idx))) {
+      return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, pset, vt, uid, pre, cons(arg, acc));
+    } else {
+      const alreadyF64 = (
+        al_equal(al_str(xaAirVOpType(arg, vt)), "f64") ||
+        (al_eq(xaAirVOpTag(arg), sym("var")) && al_bool(pset.has(xaAirVOpArg1(arg))))
+      );
+      if (al_truthy(alreadyF64)) {
+        return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, pset, vt, uid, pre, cons(arg, acc));
+      } else {
+        const fr = xaAirW13bFreshUnbox(vt, uid);
+        const unm = head(fr);
+        const uins = xaAirMkInst([[unm, "f64"]], "h.f64.unbox", [arg], null, null, null);
+        return xaAirW13bUnboxCallArgs(tail(cargs), al_wrap((idx + 1n)), pm, pset, vt, tail(fr), cons(uins, pre), cons([sym("var"), unm], acc));
+      }
+    }
+  }
+}
+
+/**
+ * Rewrite one block's instructions: drop promoted-param unboxes, substitute `sub`, unbox promoted call args, and
+ * attach (or clear stale) `(attr abi ...)` on direct calls targeting `abi-m` callees.
+ */
+export function xaAirW13bRwInsts(insts: unknown, i: unknown, n: unknown, pset: unknown, sub: unknown, promoM: unknown, abiM: unknown, vt: unknown, uid: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return cons(xaAirListToVec(reverse(acc)), uid);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args0 = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    if ((al_equal(op, "h.f64.unbox") &&
+      (xaListLen(args0) === 1n) &&
+      al_eq(xaAirVOpTag(head(args0)), sym("var")) &&
+      pset.has(xaAirVOpArg1(head(args0))))) {
+      return xaAirW13bRwInsts(insts, al_wrap((i + 1n)), n, pset, sub, promoM, abiM, vt, uid, acc);
+    } else {
+      const args1 = ((al_len(sub) === 0n) ? args0 : xaAirW13bSubstOps(args0, sub, null));
+      const isCall = (al_equal(op, "call") || al_equal(op, "call.u"));
+      const cname = (
+        (al_truthy(isCall) && pairp(args1) && al_eq(xaAirVOpTag(head(args1)), sym("imm-sym")))
+          ? al_str(xaAirVOpArg1(head(args1)))
+          : null
+      );
+      const pm = ((cname === null) ? null : xaAirW13bMget(promoM, cname));
+      const abiv = ((cname === null) ? null : xaAirW13bMget(abiM, cname));
+      const ur = (
+        ((!(pm === null)) && (!(al_eq(pm, true))))
+          ? xaAirW13bUnboxCallArgs(tail(args1), 0n, pm, pset, vt, uid, null, null)
+          : [null, (pairp(args1) ? tail(args1) : null), uid]
+      );
+      const args2 = (((!(pm === null)) && (!(al_eq(pm, true)))) ? cons(head(args1), nth(1n, ur)) : args1);
+      const attrs0 = xaAirInstAttrs(ins);
+      const attrs1 = ((!(abiv === null)) ? xaAirW13bPutAttr(attrs0, "abi", abiv, null) : ((al_truthy(isCall) && (!(xaAirVGetAttr(attrs0, "abi") === null))) ? xaAirW13bDropAttr(attrs0, "abi", null) : attrs0));
+      const nins = xaAirMkInst(dsts, xaAirInstOp(ins), args2, xaAirInstFacts(ins), xaAirInstSrc(ins), attrs1);
+      const acc1 = ((nth(0n, ur) === null) ? acc : xaAppendFast(nth(0n, ur), acc));
+      return xaAirW13bRwInsts(insts, al_wrap((i + 1n)), n, pset, sub, promoM, abiM, vt, nth(2n, ur), cons(nins, acc1));
+    }
+  }
+}
+
+/** Convert vector `v` from index `i` to `n` into a list. */
+export function xaAirW13bVecToList(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return reverse(acc);
+  } else {
+    return xaAirW13bVecToList(v, al_wrap((i + 1n)), n, cons(al_vec_ref(v, i), acc));
+  }
+}
+
+/** Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging. */
+export function xaAirW13bRwBlks(blks: unknown, b: unknown, nb: unknown, pset: unknown, sub: unknown, pmSelf: unknown, promoM: unknown, abiM: unknown, vt: unknown, uid: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const bparams = (
+      ((b === 0n) && (!(pmSelf === null)) && (!(al_eq(pmSelf, true))))
+        ? xaAirW13bRewriteParams(xaAirBlkParams(blk), 0n, pmSelf, null)
+        : xaAirBlkParams(blk)
+    );
+    const ir = xaAirW13bRwInsts(insts, 0n, al_len(insts), pset, sub, promoM, abiM, vt, uid, null);
+    const tm = xaAirBlkTerm(blk);
+    const top = al_str(xaAirTermOp(tm));
+    const targs0 = xaAirTermArgs(tm);
+    const targs1 = ((al_len(sub) === 0n) ? targs0 : xaAirW13bSubstOps(targs0, sub, null));
+    const isTc = (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"));
+    const cname = (
+      (al_truthy(isTc) && pairp(targs1) && al_eq(xaAirVOpTag(head(targs1)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(targs1)))
+        : null
+    );
+    const pm = ((cname === null) ? null : xaAirW13bMget(promoM, cname));
+    const abiv = ((cname === null) ? null : xaAirW13bMget(abiM, cname));
+    const ur = (
+      ((!(pm === null)) && (!(al_eq(pm, true))))
+        ? xaAirW13bUnboxCallArgs(tail(targs1), 0n, pm, pset, vt, tail(ir), null, null)
+        : [null, (pairp(targs1) ? tail(targs1) : null), tail(ir)]
+    );
+    const targs2 = (((!(pm === null)) && (!(al_eq(pm, true)))) ? cons(head(targs1), nth(1n, ur)) : targs1);
+    const tattrs0 = xaAirTermAttrs(tm);
+    const tattrs1 = ((!(abiv === null)) ? xaAirW13bPutAttr(tattrs0, "abi", abiv, null) : ((al_truthy(isTc) && (!(xaAirVGetAttr(tattrs0, "abi") === null))) ? xaAirW13bDropAttr(tattrs0, "abi", null) : tattrs0));
+    const ntm = xaAirMkTerm(xaAirTermOp(tm), targs2, xaAirTermSrc(tm), tattrs1);
+    const ninsts = (
+      (nth(0n, ur) === null)
+        ? head(ir)
+        : xaAirListToVec(xaAppendFast(xaAirW13bVecToList(head(ir), 0n, al_len(head(ir)), null), reverse(nth(0n, ur))))
+    );
+    const nblk = xaAirMkBlk(xaAirBlkId(blk), xaAirBlkName(blk), bparams, ninsts, ntm, xaAirBlkAttrs(blk));
+    return xaAirW13bRwBlks(blks, al_wrap((b + 1n)), nb, pset, sub, pmSelf, promoM, abiM, vt, nth(2n, ur), cons(nblk, acc));
+  }
+}
+
+/** Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`. */
+export function xaAirW13bBuildAbiMap(funcs: unknown, v2m: unknown, rmvm: unknown, acc: unknown): unknown {
+  if ((funcs === null)) {
+    return acc;
+  } else {
+    const fn = head(funcs);
+    const nm = xaAirFnName(fn);
+    const v2e = xaAirW13bMget(v2m, nm);
+    const rmve = xaAirW13bMget(rmvm, nm);
+    if (((v2e === null) && (rmve === null))) {
+      return xaAirW13bBuildAbiMap(tail(funcs), v2m, rmvm, acc);
+    } else {
+      const params = (
+        ((!(v2e === null)) && (!(al_eq(v2e, true))))
+          ? xaAirW13bRewriteParams(xaAirFnParams(fn), 0n, v2e, null)
+          : xaAirFnParams(fn)
+      );
+      const preps = reverse(xaAirIntParamTypes(params, null));
+      const rreps = xaAirFnRets(fn);
+      const c0 = ((rmve === null) ? null : [sym("raw-mv")]);
+      const convs = ((v2e === null) ? c0 : cons(sym("raw-f64-v2"), c0));
+      const abiv = [convs, cons(sym("params"), preps), cons(sym("rets"), rreps)];
+      return xaAirW13bBuildAbiMap(tail(funcs), v2m, rmvm, mapPut(acc, nm, abiv));
+    }
+  }
+}
+
+/** Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses. */
+export function xaAirW13bRwFns(funcs: unknown, v2m: unknown, rmvm: unknown, abiM: unknown, acc: unknown): unknown {
+  if ((funcs === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(funcs);
+    const nm = xaAirFnName(fn);
+    const v2e = xaAirW13bMget(v2m, nm);
+    const rmve = xaAirW13bMget(rmvm, nm);
+    const blks = xaAirFnBlocks(fn);
+    const pset = (
+      ((!(v2e === null)) && (!(al_eq(v2e, true))))
+        ? xaAirW13bPromoNameSet(mapKeys(v2e), v2e, new Map())
+        : new Map()
+    );
+    const sub = (
+      (al_len(pset) === 0n)
+        ? new Map()
+        : xaAirW13bCollectUnboxSub(blks, 0n, al_len(blks), pset, new Map())
+    );
+    const nblks = xaAirW13bRwBlks(blks, 0n, al_len(blks), pset, sub, v2e, v2m, abiM, xaAirFnValtbl(fn), 0n, null);
+    const nparams = (
+      ((!(v2e === null)) && (!(al_eq(v2e, true))))
+        ? xaAirW13bRewriteParams(xaAirFnParams(fn), 0n, v2e, null)
+        : xaAirFnParams(fn)
+    );
+    const a0 = xaAirFnAttrs(fn);
+    const a1 = ((!(v2e === null)) ? xaAirW13bAddFlag(a0, "raw-f64-v2") : (al_truthy(xaAirVHasAttrP(a0, "raw-f64-v2")) ? xaAirW13bDropFlag(a0, "raw-f64-v2", null) : a0));
+    const a2 = ((!(rmve === null)) ? xaAirW13bAddFlag(xaAirW13bAddFlag(a1, "closed-world"), "raw-mv") : (al_truthy(xaAirVHasAttrP(a1, "raw-mv")) ? xaAirW13bDropFlag(a1, "raw-mv", null) : a1));
+    const fn1 = xaAirMkFn(
+      nm,
+      nparams,
+      xaAirFnRets(fn),
+      xaAirFnEffects(fn),
+      xaAirFnCaps(fn),
+      nblks,
+      xaAirFnValtbl(fn),
+      xaAirFnValord(fn),
+      xaAirFnBlkidx(fn),
+      a2
+    );
+    const fn2 = xaAirOptRebuildFn(fn1, nblks);
+    return xaAirW13bRwFns(tail(funcs), v2m, rmvm, abiM, cons(fn2, acc));
+  }
+}
+
+/**
+ * Module-wide AIR-H W13-B promotion pass: promotes closed-world `>8 f64` (`raw-f64-v2`, Tier 1/Tier 2) and
+ * direct-only multi-value (`raw-mv`) functions, and attaches `(attr abi ...)` to every direct call targeting them.
+ */
+export function xaAirW13bPromoteMod(funcs: unknown, dataKinds: unknown): unknown {
+  if ((funcs === null)) {
+    return funcs;
+  } else {
+    const fm = xaAirSroaFnMap(funcs, new Map());
+    const sc = xaAirW13bScanMod(funcs, fm, [new Map(), new Map(), new Map(), new Map()]);
+    const cl = xaAirW13bClassifyFns(funcs, nth(0n, sc), nth(1n, sc), nth(3n, sc), new Map(), new Map());
+    const v2m = head(cl);
+    const rmvm = xaAirW13bRmvFix(tail(cl), nth(2n, sc), al_wrap((al_len(tail(cl)) + 2n)));
+    if (((al_len(v2m) === 0n) && (al_len(rmvm) === 0n) && (!al_truthy(xaAirW13bAnyTaggedP(funcs))))) {
+      return funcs;
+    } else {
+      const abiM = xaAirW13bBuildAbiMap(funcs, v2m, rmvm, new Map());
+      return xaAirW13bRwFns(funcs, v2m, rmvm, abiM, null);
+    }
+  }
+}
+
+/**
+ * Audit one runtime AIR function `fn` for B3 cold-sink eligibility from its actual AIR-L body:
+ * (1) returns `()` (noreturn error routine), (2) never stores any parameter (or alias) into heap memory via
+ * `l.store` / `l.store.wb`, (3) never returns a parameter via `ret`.
+ */
+export function xaAirW13bAuditSinkFn(fn: unknown): unknown {
+  if ((!(pairp(fn) && al_eq(head(fn), sym("air-fn")) && (xaAirFnRets(fn) === null)))) {
+    return null;
+  } else {
+    const pnames = xaAirW13bParamNameSet(xaAirFnParams(fn), new Map());
+    const blks = xaAirFnBlocks(fn);
+    return xaAirW13bAuditSinkBlks(blks, 0n, al_len(blks), pnames);
+  }
+}
+
+/** Collect parameter names of `params` into a map. */
+export function xaAirW13bParamNameSet(params: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return acc;
+  } else {
+    return xaAirW13bParamNameSet(tail(params), mapPut(acc, al_str(xaAirVParamName(head(params))), true));
+  }
+}
+
+/** Check all blocks of a candidate B3 sink AIR function: no heap store of a param/alias, no non-empty `ret`. */
+export function xaAirW13bAuditSinkBlks(blks: unknown, b: unknown, nb: unknown, pset: unknown): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blks, b);
+    const insts = xaAirBlkInsts(blk);
+    const tm = xaAirBlkTerm(blk);
+    const top = al_str(xaAirTermOp(tm));
+    if ((al_equal(top, "ret") && pairp(xaAirTermArgs(tm)))) {
+      return null;
+    } else if ((!(al_truthy(xaAirW13bAuditSinkInsts(insts, 0n, al_len(insts), pset))))) {
+      return null;
+    } else {
+      return xaAirW13bAuditSinkBlks(blks, al_wrap((b + 1n)), nb, pset);
+    }
+  }
+}
+
+/** Check one block's instructions for heap stores of any variable in `pset` (propagating aliases). */
+export function xaAirW13bAuditSinkInsts(insts: unknown, i: unknown, n: unknown, pset: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    const isStore = (al_equal(op, "l.store") || al_equal(op, "l.store.wb"));
+    const valOp = (
+      (al_truthy(isStore) && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))
+        ? nth(al_wrap((xaListLen(args) - 1n)), args)
+        : null
+    );
+    const badStore = (
+      al_bool((!(valOp === null))) &&
+      (al_eq(xaAirVOpTag(valOp), sym("var")) && al_bool(pset.has(al_str(xaAirVOpArg1(valOp)))))
+    );
+    const isAlias = (
+      (al_equal(op, "l.bitcast") || (al_equal(op, "l.val.bits") || al_equal(op, "h.refine"))) &&
+      (
+        pairp(args) &&
+        (
+          al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+          al_bool(pset.has(al_str(xaAirVOpArg1(head(args)))))
+        )
+      )
+    );
+    const pset1 = (
+      (al_truthy(isAlias) && pairp(dsts))
+        ? mapPut(pset, al_str(xaAirVDstName(head(dsts))), true)
+        : pset
+    );
+    if (al_truthy(badStore)) {
+      return null;
+    } else {
+      return xaAirW13bAuditSinkInsts(insts, al_wrap((i + 1n)), n, pset1);
+    }
+  }
+}
+
+/** Audit every routine in `sinks` against its real AIR-L body in `rt-fm`, returning list of failing names. */
+export function xaAirW13bAuditSinkList(sinks: unknown, rtFm: unknown, errs: unknown): unknown {
+  if ((sinks === null)) {
+    return errs;
+  } else {
+    const s = head(sinks);
+    const fn = (rtFm.has(s) ? (rtFm.get(s) ?? null) : null);
+    return xaAirW13bAuditSinkList(tail(sinks), rtFm, (
+      ((!(fn === null)) && al_truthy(xaAirW13bAuditSinkFn(fn)))
+        ? errs
+        : cons(("b3-sink-air-audit-failed:" + s), errs)
+    ));
+  }
+}
+

@@ -1,0 +1,68 @@
+
+;; Return the single-line CLI usage string for alien-link.
+(def xal-usage-line () -> str
+  "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help")
+
+;; Check whether the leading CLI argument requests help (--help or -h).
+(def xal-help-arg-p ((cli-args xal-StrList)) -> bool
+  (let ((arg0 (list-head-or cli-args "")))
+    (or (equal arg0 "--help") (equal arg0 "-h"))))
+
+;; Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((argv (sys-argv))
+         (cli-args (if (null argv) nil (cdr argv))))
+    (if (xal-help-arg-p cli-args)
+      (progn (print (xal-usage-line)) 0)
+      (bind (opts perr) (xal-parse-cli cli-args (xal-default-cli-opts))
+        (cond
+          (perr (progn (print (cat "ERROR: " perr)) 1))
+          ((eq opts 'help) (progn (print (xal-usage-line)) 0))
+          ((and (at opts 7) (at opts 10))
+           (progn (print "ERROR: --verify-ir cannot be combined with --self-test") 1))
+          ((at opts 7)
+           (bind (stats serr) (xal-run-self-test-all (at opts 2))
+             (if serr
+               (progn (print (cat "FAIL: " serr)) 1)
+               (progn
+                 (print
+                   (bytes-concat
+                     (list
+                       "[PASS] xa_xao_linker self-test: linked ELF64 ("
+                       (str (at stats 1)) " B, code="
+                       (str (at stats 2)) " B, data="
+                       (str (at stats 3)) " B, rel32="
+                       (str (at stats 7)) ", rel64="
+                       (str (at stats 8)) ", exports="
+                       (str (at stats 6)) ") executed with exit code 42!")))
+                 0))))
+          (t
+           (let* ((man (at opts 0))
+                  (out-elf (at opts 1))
+                  (comp (at opts 2))
+                  (cdir0 (at opts 3))
+                  (workers (at opts 4))
+                  (bss-sz (at opts 5))
+                  (as-json (at opts 6))
+                  (a64-lse (vec-get-or opts 14 ""))
+                  (mode (xal-compiler-build-mode-ex (at opts 9) (at opts 10) (vec-get-or opts 11 "")
+                          (vec-get-or opts 12 nil) (vec-get-or opts 13 "") a64-lse))
+                  (target (at opts 8)))
+             (cond
+               ((and (not (equal a64-lse "")) (not (equal target "aarch64-linux")))
+                (progn
+                  (print (cat "ERROR: " (if (equal a64-lse "off") "--no-a64-lse" "--a64-lse")
+                              " is only supported on --target aarch64-linux"))
+                  1))
+               ((or (equal man "") (equal out-elf "") (equal comp ""))
+                (progn
+                  (print "ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
+                  1))
+               (t
+                (let ((cdir (if (equal cdir0 "") (xal-path-join (xal-path-dirname out-elf) ".xao_cache") cdir0)))
+                  (bind (st berr) (xal-build-manifest-target-tc man out-elf comp cdir (cons workers bss-sz) target mode)
+                    (if berr
+                      (progn (print (cat "ERROR: " berr)) 1)
+                      (progn
+                        (if as-json (xal-print-build-json st) (xal-print-build-text st))
+                        0)))))))))))))

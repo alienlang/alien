@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T21 Pillar C H2L BCE negative control (S3-H1): wrapping fx arithmetic and fx/eq comparisons never justify BCE.
+(def hide (x) x)
+
+(def wrap-fxadd ((v (vec i64)) (a (vec i64)) (b (vec i64)) (i i64)) -> i64
+  (if (= (len v) (fx+ (len a) (len b)))
+    (if (and (>= i 0) (< i (len a))) (vec-ref v i) 0)
+    (error "Runtime type error\n")))
+
+(def wrap-fxsub ((v (vec i64)) (a (vec i64)) (i i64)) -> i64
+  (if (= (len v) (fx- (len a) 0))
+    (if (and (>= i 0) (< i (len a))) (vec-ref v i) 0)
+    (error "Runtime type error\n")))
+
+(def wrap-fxmul ((v (vec i64)) (a (vec i64)) (i i64)) -> i64
+  (if (= (len v) (fx* 2 (len a)))
+    (if (and (>= i 0) (< i (len a))) (vec-ref v i) 0)
+    (error "Runtime type error\n")))
+
+(def wrap-fxeq ((v (vec i64)) (a (vec i64)) (b (vec i64)) (i i64)) -> i64
+  (if (fx= (len v) (+ (len a) (len b)))
+    (if (and (>= i 0) (< i (len a))) (vec-ref v i) 0)
+    (error "Runtime type error\n")))
+
+(def wrap-fxge ((v (vec i64)) (a (vec i64)) (b (vec i64)) (i i64)) -> i64
+  (if (fx>= (len v) (+ (len a) (len b)))
+    (if (and (>= i 0) (< i (len a))) (vec-ref v i) 0)
+    (error "Runtime type error\n")))
+
+(def wrap-eq ((v (vec i64)) (a (vec i64)) (b (vec i64)) (i i64)) -> i64
+  (if (eq (len v) (+ (len a) (len b)))
+    (if (and (>= i 0) (< i (len a))) (vec-ref v i) 0)
+    (error "Runtime type error\n")))
+
+(def main ()
+  (let ((a (vec 1 2)) (b (vec 3)) (v3 (vec 10 20 30)) (v2 (vec 10 20)) (v4 (vec 10 20 30 40)))
+    (list (wrap-fxadd v3 a b (hide 1))
+          (wrap-fxsub v2 a (hide 1))
+          (wrap-fxmul v4 a (hide 1))
+          (wrap-fxeq v3 a b (hide 1))
+          (wrap-fxge v3 a b (hide 1))
+          (wrap-eq v3 a b (hide 1)))))

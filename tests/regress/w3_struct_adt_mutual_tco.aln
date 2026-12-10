@@ -1,0 +1,81 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; W3 Part A: self and mutually recursive tail calls returning boxed structs (subtag 104),
+;; raw-f64 structs (120), raw-i64 structs (152), and ADTs stay proper O(1)-stack tail calls
+;; on legacy and AIR backends while preserving return type checks and MV truncation.
+(defstruct bpair (k sym) (v any))
+(defstruct sbox (v i64))
+(defstruct rfpt (x f64) (y f64))
+(defstruct ri2 (a i64) (b i64))
+(data optw3 (somew3 (v i64)) (nonew3))
+
+(def dyn-id (x) x)
+(def dyn-bpair () (make-bpair 'ok 11))
+(def dyn-sbox () (make-sbox 17))
+(def dyn-mv-bpair () (values (make-bpair 'mv 19) 999))
+
+;; Mutual recursion returning TRUE boxed struct (vec subtag 104, mixed sym+any fields)
+(def bp-ping ((n i64)) -> bpair (if (= n 0) (make-bpair 'hi 5) (bp-pong (- n 1))))
+(def bp-pong ((n i64)) -> bpair (bp-ping n))
+
+;; Mutual recursion returning boxed struct with untyped base helper (forces retguard on bp-uping)
+(def bp-uping ((n i64)) -> bpair (if (= n 0) (dyn-bpair) (bp-upong (- n 1))))
+(def bp-upong ((n i64)) -> bpair (bp-uping n))
+
+;; Mutual recursion returning raw-i64 struct (typed and untyped base)
+(def sb-ping ((n i64)) -> sbox (if (= n 0) (make-sbox 7) (sb-pong (- n 1))))
+(def sb-pong ((n i64)) -> sbox (sb-ping n))
+(def sb-uping ((n i64)) -> sbox (if (= n 0) (dyn-sbox) (sb-upong (- n 1))))
+(def sb-upong ((n i64)) -> sbox (sb-uping n))
+
+;; Direct funcall / apply of known same-struct callee
+(def sb-fc-a ((n i64)) -> sbox (if (= n 0) (make-sbox 23) (funcall sb-fc-b (- n 1))))
+(def sb-fc-b ((n i64)) -> sbox (apply sb-fc-a (list n)))
+
+;; Raw f64 struct mutual recursion
+(def rf-ping ((n i64)) -> rfpt (if (= n 0) (make-rfpt 1.5 2.5) (rf-pong (- n 1))))
+(def rf-pong ((n i64)) -> rfpt (rf-ping n))
+
+;; Raw i64 struct mutual recursion
+(def ri-ping ((n i64)) -> ri2 (if (= n 0) (make-ri2 10 32) (ri-pong (- n 1))))
+(def ri-pong ((n i64)) -> ri2 (ri-ping n))
+
+;; ADT mutual recursion
+(def adt-ping ((n i64)) -> optw3 (if (= n 0) (somew3 42) (adt-pong (- n 1))))
+(def adt-pong ((n i64)) -> optw3 (adt-ping n))
+
+;; Negative checks: wrong return types MUST still raise a runtime type error
+(def bad-bpair-int () -> bpair (dyn-id 123))
+(def bad-bpair-vec () -> bpair (dyn-id (vec 'wrong 'a 1)))
+(def bad-sbox-int () -> sbox (dyn-id 123))
+(def bad-sbox-vec () -> sbox (dyn-id (vec 'wrong 1)))
+(def bad-rfpt-vec () -> rfpt (dyn-id (vec 'wrong 1.5 2.5)))
+(def bad-ri2-vec () -> ri2 (dyn-id (vec 'wrong 10 32)))
+(def bad-adt-int () -> optw3 (dyn-id 99))
+(def bad-adt-vec () -> optw3 (dyn-id (vec 999 1)))
+(def trunc-bpair () -> bpair (dyn-mv-bpair))
+
+(def ok-or-err (th) !try
+  (let ((r (xa-try th)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) 'ok 'err)))
+
+(def main () !try
+  (let* ((r0 (bpair-v (bp-ping 3000000)))
+         (r0u (bpair-v (bp-uping 500000)))
+         (r1 (sbox-v (sb-ping 500000)))
+         (r2 (sbox-v (sb-uping 500000)))
+         (r3 (sbox-v (sb-fc-a 500000)))
+         (rf (rf-ping 500000))
+         (r4 (f64+ (rfpt-x rf) (rfpt-y rf)))
+         (ri (ri-ping 500000))
+         (r5 (+ (ri2-a ri) (ri2-b ri)))
+         (r6 (match (adt-ping 500000) ((somew3 v) v) ((nonew3) -1)))
+         (r7 (mv-let (a b) (trunc-bpair) (list (bpair-v a) b)))
+         (errs (list (ok-or-err bad-bpair-int)
+                     (ok-or-err bad-bpair-vec)
+                     (ok-or-err bad-sbox-int)
+                     (ok-or-err bad-sbox-vec)
+                     (ok-or-err bad-rfpt-vec)
+                     (ok-or-err bad-ri2-vec)
+                     (ok-or-err bad-adt-int)
+                     (ok-or-err bad-adt-vec))))
+    (list r0 r0u r1 r2 r3 r4 r5 r6 r7 errs)))

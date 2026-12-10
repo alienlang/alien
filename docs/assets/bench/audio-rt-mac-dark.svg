@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 444" width="390" height="444" role="img" aria-label="Alien Audio DSP Apple M4 Pro Direct NEON vs JUCE 8.0.6">
+  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>
+  <rect x="0" y="0" width="390" height="444" rx="12" fill="#0d1117" stroke="#30363d"/>
+  <text x="16" y="30" font-size="18.0" font-weight="700" fill="#f0f6fc">Alien Audio DSP: Apple M4 Pro [MAC]</text>
+  <text x="16" y="51" font-size="13.5" fill="#8b949e">Direct NEON Mach-O vs JUCE 8.0.6 (48 kHz, 128 fr)</text>
+  <text x="16" y="69" font-size="13.5" fill="#8b949e">Lower us/block is faster; 0-ULP vs reference</text>
+  <text x="16" y="103" font-size="15.0" font-weight="700" fill="#f0f6fc">W1 Biquad8 (8-sec IIR)</text>
+  <rect x="246" y="87" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="102" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">1.84x vs JUCE</text>
+  <rect x="16" y="112" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="112" width="100" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="126" font-size="14.5" font-weight="700" fill="#f0f6fc">NEON: 1.95 us</text>
+  <rect x="16" y="136" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="136" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="149" font-size="14.5" fill="#8b949e">JUCE: 3.59 us</text>
+  <text x="16" y="185" font-size="15.0" font-weight="700" fill="#f0f6fc">W2 SVF16 (16 filters)</text>
+  <rect x="246" y="169" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="184" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">2.10x vs JUCE</text>
+  <rect x="16" y="194" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="194" width="88" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="208" font-size="14.5" font-weight="700" fill="#f0f6fc">NEON: 0.98 us</text>
+  <rect x="16" y="218" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="218" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="231" font-size="14.5" fill="#8b949e">JUCE: 2.06 us</text>
+  <text x="16" y="267" font-size="15.0" font-weight="700" fill="#f0f6fc">W6 Comp + Limiter</text>
+  <rect x="246" y="251" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="266" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">1.30x vs JUCE</text>
+  <rect x="16" y="276" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="276" width="142" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="290" font-size="14.5" font-weight="700" fill="#f0f6fc">NEON: 3.64 us</text>
+  <rect x="16" y="300" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="300" width="185" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="313" font-size="14.5" fill="#8b949e">JUCE: 4.75 us</text>
+  <text x="16" y="349" font-size="15.0" font-weight="700" fill="#f0f6fc">W3 Synth64 (64-voice)</text>
+  <rect x="246" y="333" width="128" height="22" rx="11" fill="#1f3d2b"/>
+  <text x="310" y="348" text-anchor="middle" font-size="13.5" font-weight="700" fill="#56d364">98.77x RT</text>
+  <rect x="16" y="358" width="204" height="18" rx="4" fill="#21262d"/>
+  <rect x="16" y="358" width="185" height="18" rx="4" fill="#3fb950"/>
+  <text x="228" y="372" font-size="14.5" font-weight="700" fill="#f0f6fc">NEON: 27.00 us</text>
+  <rect x="16" y="382" width="204" height="16" rx="4" fill="#21262d"/>
+  <rect x="16" y="382" width="119" height="16" rx="4" fill="#58a6ff"/>
+  <text x="228" y="395" font-size="14.5" fill="#8b949e">JUCE: 17.38 us</text>
+  <text x="16" y="428" font-size="13.5" fill="#8b949e">Source: bench/audio_rt/results_mac_a64.json</text>
+</svg>

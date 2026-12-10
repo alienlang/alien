@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T20 Track 3: a dyn spec binding an associated type may name the element type through it, so a receiver with an
+;; unconstrained type variable does not pack through the generic instance for such a spec and stays refused.
+(trait (Seq c) (:type Elem) (first ((x c)) -> (Elem c)))
+(struct (Box a) (v a))
+(impl (a) (Seq (Box a)) (:type Elem a) (def first ((x (Box a))) -> a (Box-v x)))
+(def (mk a) ((v a)) -> (dyn (Seq (= (Elem) i64))) (pack-dyn (Seq (= (Elem) i64)) (make-Box v)))
+(def main () -> i64 (first (mk "not an i64")))

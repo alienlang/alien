@@ -1,0 +1,81 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R1-07: module macros wrapping effectful builtins (read-file, mmap-file, write-file, sys-exec, xa-try, error)
+;; shield unshadowed builtins via __xa_b_* so caller locals cannot hijack them, while module-defined functions
+;; of the same name still resolve to the module definition.
+
+(module r107_res
+  (export Result Ok Err ok-p err-p ok-val from-try)
+  (data (Result ok err) (Ok (val ok)) (Err (err err)))
+  ;; Predicate returning t for Ok values.
+  (def ok-p ((r (Result any any))) -> bool
+    (match r ((Ok _) t) ((Err _) nil)))
+  ;; Predicate returning t for Err values.
+  (def err-p ((r (Result any any))) -> bool
+    (match r ((Ok _) nil) ((Err _) t)))
+  ;; Unwraps an Ok payload, raising on Err.
+  (def (ok-val ok err) ((r (Result ok err))) -> ok
+    (match r ((Ok v) v) ((Err _) (error "ok-val on Err"))))
+  ;; Converts a raw xa-try result vector into Ok or Err.
+  (def from-try (r) -> (Result any str)
+    (if (and (vecp r) (= (vec-len r) 2))
+      (let ((tag (vec-ref r 0))
+            (payload (vec-ref r 1)))
+        (cond
+          ((eq tag 'ok) (Ok payload))
+          ((eq tag 'err) (Err (if (stringp payload) payload (format-sexp payload))))
+          (t (Err "from-try: invalid try result"))))
+      (Err "from-try: invalid try result"))))
+
+(module r107_rio
+  (import r107_res)
+  (export try-read-file try-mmap-file try-write-file try-sys-exec)
+  ;; Hygienic try-read-file macro mirroring lib/result_io.aln.
+  (defmacro try-read-file (path)
+    `(let (((rio-path# str) ,path))
+       (let (((rio-res# (Result str str)) (from-try (xa-try (lambda () (read-file rio-path#))))))
+         rio-res#)))
+  ;; Hygienic try-mmap-file macro mirroring lib/result_io.aln.
+  (defmacro try-mmap-file (path)
+    `(let (((rio-path# str) ,path))
+       (let (((rio-res# (Result str str)) (from-try (xa-try (lambda () (mmap-file rio-path#))))))
+         rio-res#)))
+  ;; Hygienic try-write-file macro mirroring lib/result_io.aln.
+  (defmacro try-write-file (path data)
+    `(let (((rio-path# str) ,path)
+           ((rio-data# str) ,data))
+       (let (((rio-res# (Result bool str)) (from-try (xa-try (lambda () (write-file rio-path# rio-data#))))))
+         rio-res#)))
+  ;; Hygienic try-sys-exec macro mirroring lib/result_io.aln.
+  (defmacro try-sys-exec (argv stdin-str)
+    `(let (((rio-argv# (list str)) ,argv)
+           ((rio-stdin# str) ,stdin-str))
+       (let (((rio-res# (Result list str)) (from-try (xa-try (lambda () (sys-exec rio-argv# rio-stdin#))))))
+         rio-res#))))
+
+(module r107_local_override
+  (export call-mod-rf read-file)
+  ;; Module function intentionally named read-file (must NOT be rewritten to __xa_b_read-file).
+  (def read-file ((p str)) -> str (cat "mod:" p))
+  ;; Macro invoking the module's own read-file function.
+  (defmacro call-mod-rf (p)
+    `(read-file ,p)))
+
+(import r107_res)
+(import r107_rio)
+(import r107_local_override :as lo)
+
+;; Verify shadowed caller locals cannot capture result_io builtins while module-defined overrides stay intact.
+(def main () (!fs !exec !try)
+  (let ((read-file (lambda (p) "CAPTURED-RF"))
+        (mmap-file (lambda (p) "CAPTURED-MM"))
+        (write-file (lambda (p d) t))
+        (sys-exec (lambda (a s) (list 99 "CAPTURED-EX" "")))
+        (xa-try (lambda (th) (vec 'ok "CAPTURED-TRY")))
+        (rio-path "/nonexistent/neon-r3-missing"))
+    (let ((r1 (try-read-file rio-path))
+          (r2 (try-mmap-file rio-path))
+          (r3 (try-write-file "/nonexistent/neon-r3-dir/x" "hi"))
+          (r4 (try-sys-exec nil ""))
+          (r5 (try-sys-exec (list "/bin/echo" "r107-ok") ""))
+          (r6 (lo/call-mod-rf "abc")))
+      (list (err-p r1) (err-p r2) (err-p r3) (err-p r4) (ok-p r5) (ok-val r5) r6))))

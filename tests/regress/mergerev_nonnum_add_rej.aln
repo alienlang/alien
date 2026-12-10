@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Rev1-H5: arithmetic rejects statically typed non-numeric parameter.
+(def bad ((s str)) (+ s 1))
+(def main () (bad "a"))

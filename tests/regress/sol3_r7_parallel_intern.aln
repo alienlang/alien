@@ -1,0 +1,59 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Build a list long enough to use multiple pool chunks.
+(def- inputs (n acc)
+  (if (= n 0) acc (inputs (- n 1) (cons n acc))))
+
+;; Check pool reuse after a failing list task, vector task, and repeated force.
+(def- stress (i xs vs) (!actors !try)
+  (let* ((f (future (list i (+ i 18446744073709551615))))
+         (ef (future (/ i 0)))
+         (pairs (pmap (lambda (x) (cons x (* x x))) xs))
+         (squares (pmap-vec (lambda (x) (* x x)) vs))
+         (sum (pfold (lambda (x) (* x x)) (lambda (a b) (+ a b)) 0 xs))
+         (checks (par-let ((saved (force f)) (sum-copy (pfold (lambda (x) (* x x)) (lambda (a b) (+ a b)) 0 xs)))
+                   (list saved sum-copy)))
+         (bad-map (xa-try (lambda () (pmap (lambda (x) (/ x (- x 71))) xs))))
+         (bad-vec (xa-try (lambda () (pmap-vec (lambda (x) (/ x (- x 71))) vs))))
+         (bad-f1 (xa-try (lambda () (force ef))))
+         (bad-f2 (xa-try (lambda () (force ef)))))
+    (and (= (len pairs) 128)
+         (= (vec-ref squares 70) 5041)
+         (= sum 707264)
+         (equal (car checks) (force f))
+         (= (nth 1 checks) sum)
+         (eq (vec-ref bad-map 0) 'err)
+         (eq (vec-ref bad-vec 0) 'err)
+         (eq (vec-ref bad-f1 0) 'err)
+         (equal bad-f1 bad-f2))))
+
+;; Echo an interned byte range; actors receive fresh mixed-case names in each round.
+(def- echo (p n) !actors
+  (let ((name (recv)))
+    (send p (list n (sym (slice name 1 (- (len name) 1)))))))
+
+;; Check that both actor threads intern the same name, independent of arrival order.
+(def- round (i xs vs) (!actors !try)
+  (let* ((p (self))
+         (a (spawn echo (list p 1)))
+         (b (spawn echo (list p 2)))
+         (salt (str i))
+         (lower (cat "race-symbol-abcdefghijklmnopqrstuvwxyz-" salt)))
+    (send a (cat "_RaCe-SyMbOl-AbCdEfGhIjKlMnOpQrStUvWxYz-" salt "_"))
+    (send b (cat "_" lower "_"))
+    (let* ((r (recv-timeout 3000))
+           (s (recv-timeout 3000))
+           (y (sym lower))
+           (rm (cdr r))
+           (sm (cdr s)))
+      (and (eq (car r) 'ok) (eq (car s) 'ok) (not (equal (car rm) (car sm)))
+           (eq (nth 1 rm) y) (eq (nth 1 sm) y)
+           (stress i xs vs)))))
+
+;; Run enough rounds to exercise GC64K while results stay live across task boundaries.
+(def- rounds (i xs vs) (!actors !try)
+  (if (= i 0) t (and (round i xs vs) (rounds (- i 1) xs vs))))
+
+;; Actors and the pool must agree on symbols, boxed values, and unwinding.
+(def main () (!actors !try)
+  (let ((xs (inputs 128 nil)))
+    (rounds 10 xs (apply vec xs))))

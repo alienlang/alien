@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 168" width="360" height="168" role="img" aria-label="Nebula Drop: Cosmic orbital gravity well with stacked Alien planet tiers and radiant supernova core">
+  <defs>
+    <clipPath id="card-nebula-clip">
+      <rect x="1" y="1" width="358" height="166" rx="11"/>
+    </clipPath>
+    <linearGradient id="card-nebula-bg" x1="180" y1="0" x2="180" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#050816"/>
+      <stop offset="55%" stop-color="#0b152c"/>
+      <stop offset="100%" stop-color="#0c2334"/>
+    </linearGradient>
+    <radialGradient id="card-nebula-nova" cx="144" cy="116" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fef08a"/>
+      <stop offset="28%" stop-color="#f59e0b" stop-opacity="0.92"/>
+      <stop offset="60%" stop-color="#22d3ee" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="card-nebula-titan" cx="222" cy="116" r="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="45%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#92400e"/>
+    </radialGradient>
+    <radialGradient id="card-nebula-europa" cx="192" cy="78" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#cffafe"/>
+      <stop offset="50%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#0e7490"/>
+    </radialGradient>
+    <radialGradient id="card-nebula-zorp" cx="177" cy="24" r="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="55%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </radialGradient>
+    <radialGradient id="card-nebula-twin" cx="102" cy="96" r="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e9d5ff"/>
+      <stop offset="55%" stop-color="#a855f7"/>
+      <stop offset="100%" stop-color="#581c87"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#card-nebula-clip)">
+    <rect x="0" y="0" width="360" height="168" fill="url(#card-nebula-bg)"/>
+    <!-- Background starfield & soft nebula haze -->
+    <circle cx="30" cy="28" r="1.3" fill="#e0f2fe" opacity="0.7"/>
+    <circle cx="54" cy="112" r="1.1" fill="#a7f3d0" opacity="0.55"/>
+    <circle cx="322" cy="34" r="1.4" fill="#fde68a" opacity="0.65"/>
+    <circle cx="306" cy="128" r="1.2" fill="#67e8f9" opacity="0.6"/>
+    <circle cx="42" cy="68" r="0.9" fill="#c084fc" opacity="0.55"/>
+    <circle cx="332" cy="82" r="1.1" fill="#34d399" opacity="0.5"/>
+    <!-- Glowing gravity basin U-container -->
+    <path d="M 74 28 L 74 142 C 74 150 80 154 88 154 L 272 154 C 280 154 286 150 286 142 L 286 28" fill="#071322" fill-opacity="0.7" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/>
+    <line x1="78" y1="44" x2="282" y2="44" stroke="#fb7185" stroke-width="1" stroke-dasharray="5 5" opacity="0.45"/>
+    <!-- Dropper aim laser + poised Mini-Zorp orb -->
+    <line x1="180" y1="36" x2="180" y2="62" stroke="#34d399" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.78"/>
+    <circle cx="180" cy="24" r="12" fill="url(#card-nebula-zorp)" stroke="#a7f3d0" stroke-width="1.4"/>
+    <circle cx="176" cy="22.5" r="2" fill="#041217"/>
+    <circle cx="184" cy="22.5" r="2" fill="#041217"/>
+    <circle cx="176.6" cy="21.9" r="0.7" fill="#ffffff"/>
+    <circle cx="184.6" cy="21.9" r="0.7" fill="#ffffff"/>
+    <path d="M 176 28 Q 180 30.5 184 28" fill="none" stroke="#041217" stroke-width="1.3" stroke-linecap="round"/>
+    <!-- Cosmic Supernova Core starburst + merge shockwave -->
+    <circle cx="144" cy="116" r="46" fill="url(#card-nebula-nova)"/>
+    <circle cx="144" cy="116" r="34" fill="none" stroke="#fde68a" stroke-width="1.2" stroke-dasharray="4 4" opacity="0.55"/>
+    <circle cx="144" cy="116" r="27" fill="#f59e0b" stroke="#fef08a" stroke-width="2"/>
+    <polygon points="144,96 149,110 163,116 149,122 144,136 139,122 125,116 139,110" fill="#fef9c3" opacity="0.92"/>
+    <circle cx="144" cy="116" r="6" fill="#ffffff"/>
+    <!-- Ringed Titan planet (back ring, body, front ring) -->
+    <path d="M 192 125 C 202 108 248 99 258 108" fill="none" stroke="#67e8f9" stroke-width="3" opacity="0.6"/>
+    <circle cx="225" cy="118" r="24" fill="url(#card-nebula-titan)" stroke="#fde68a" stroke-width="1.6"/>
+    <path d="M 192 125 C 204 134 248 124 258 108" fill="none" stroke="#a5f3fc" stroke-width="3.2" stroke-linecap="round"/>
+    <!-- Europa Ice Giant -->
+    <circle cx="195" cy="82" r="19" fill="url(#card-nebula-europa)" stroke="#cffafe" stroke-width="1.5"/>
+    <path d="M 183 78 Q 195 72 207 79 M 185 88 Q 197 84 208 89" fill="none" stroke="#ecfeff" stroke-width="1.3" opacity="0.65" stroke-linecap="round"/>
+    <!-- Twin Moon & Jelly & Spore smaller tiers -->
+    <circle cx="101" cy="100" r="15" fill="url(#card-nebula-twin)" stroke="#e9d5ff" stroke-width="1.4"/>
+    <circle cx="100" cy="136" r="12" fill="#0d9488" stroke="#5eead4" stroke-width="1.4"/>
+    <circle cx="261" cy="134" r="13" fill="#fb7185" stroke="#fecdd3" stroke-width="1.4"/>
+    <circle cx="255" cy="100" r="10" fill="#34d399" stroke="#a7f3d0" stroke-width="1.3"/>
+    <circle cx="122" cy="74" r="9" fill="#38bdf8" stroke="#bae6fd" stroke-width="1.3"/>
+    <circle cx="230" cy="79" r="8" fill="#fbbf24" stroke="#fef3c7" stroke-width="1.2"/>
+    <!-- Merge sparkle accents -->
+    <path d="M 164 88 L 164 96 M 160 92 L 168 92" stroke="#fef08a" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M 118 118 L 118 124 M 115 121 L 121 121" stroke="#67e8f9" stroke-width="1.4" stroke-linecap="round"/>
+  </g>
+  <rect x="1" y="1" width="358" height="166" rx="11" fill="none" stroke="#a855f7" stroke-opacity="0.38" stroke-width="1.2"/>
+</svg>

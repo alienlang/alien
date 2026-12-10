@@ -1,0 +1,540 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/mt_fuzz_oracle.aln
+;;; Section 8 Lane 2: Seeded FFI signature fuzzer (export-c + ffi-callback at -O1/-O2 vs gcc -O2 -fomit-frame-pointer
+;;; [-fsanitize=undefined]), standalone -O1 == -O2 == GC64K parity plus alien-ir-verify / alien-air-eval on every
+;;; generated program, cross-target structural validator (llvm-readobj / WebAssembly.validate), and a native vs wasm32
+;;; differential, with automatic reproducer freezing into a bounded ring.
+;;; Usage: mt_fuzz_oracle.aln [--seed N] [--iters N] [--repro-dir DIR]
+;;; Env: ALIEN_REPO (checkout), MT_FUZZ_SCRATCH (parent of the per-run private temp dir; default ${TMPDIR:-/tmp}).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Deterministic LCG PRNG step (31-bit positive state).
+(def rng-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Find an optional tool in PATH or fallback absolute paths.
+(def find-tool ((name str) (extras (list str))) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (not (null w))
+      w
+      (find-tool-in extras))))
+
+;; Scan candidate executable paths.
+(def find-tool-in ((paths (list str))) -> (? str) !fs-ro
+  (cond
+    ((null paths) nil)
+    ((sh/exec-p (car paths)) (car paths))
+    (t (find-tool-in (cdr paths)))))
+
+;; Quote one argv word for a copy-pasteable POSIX shell command line (single quotes, embedded quotes escaped).
+(def sh-quote ((w str)) -> str
+  (cat "'" (s/replace-all w "'" "'\\''") "'"))
+
+;; Render an argv list as a quoted shell command line for command.txt in repro bundles.
+(def argv-line ((argv (list str))) -> str
+  (argv-line-loop argv nil))
+
+;; Quote and join argv words left to right.
+(def argv-line-loop ((argv (list str)) (acc (list str))) -> str
+  (if (null argv)
+    (string-join (reverse acc) " ")
+    (argv-line-loop (cdr argv) (cons (sh-quote (car argv)) acc))))
+
+;; True iff s equals some element of xs.
+(def str-member-p ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (str-member-p s (cdr xs)))))
+
+;; Return the effective numeric uid as a string via `id -u` (empty when unavailable).
+(def current-uid () -> str !exec
+  (let ((r (sh/exec-cmd (list "id" "-u") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Create dir if needed and require it to be a real directory (lstat, no symlink) owned by uid with mode 0700.
+(def ensure-private-dir ((dir str) (uid str)) -> bool (!fs !exec)
+  (sh/exec-cmd (list "mkdir" "-p" "-m" "700" "--" dir) "")
+  (let* ((r (sh/exec-cmd (list "stat" "-c" "%u %a %F" "--" dir) ""))
+         (parts (s/split-ws (s/trim (at r 1)))))
+    (and (fx= (at r 0) 0)
+         (fx>= (length parts) 3)
+         (equal (nth 0 parts) uid)
+         (equal (nth 1 parts) "700")
+         (equal (nth 2 parts) "directory"))))
+
+;; Remove all but the max-keep newest seed_* bundles from repro-root so the repro ring stays bounded.
+(def prune-repro-ring ((repro-root str) (max-keep i64)) -> i64 (!fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "ls" "-1t" "--" repro-root) ""))
+         (names (seed-names (s/split-lines (at r 1)) nil)))
+    (prune-drop names 0 max-keep repro-root 0)))
+
+;; Keep only seed_* entries, preserving order (newest first from `ls -1t`).
+(def seed-names ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((s/starts-with (car xs) "seed_") (seed-names (cdr xs) (cons (car xs) acc)))
+    (t (seed-names (cdr xs) acc))))
+
+;; Delete list entries past index max-keep and return how many were removed.
+(def prune-drop ((names (list str)) (i i64) (max-keep i64) (root str) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((null names) n)
+    ((fx< i max-keep) (prune-drop (cdr names) (fx+ i 1) max-keep root n))
+    (t (progn
+         (sh/rm-rf (cat root "/" (car names)))
+         (prune-drop (cdr names) (fx+ i 1) max-keep root (fx+ n 1))))))
+
+;; Freeze a fresh reproducer bundle on failure and print the stable FAILURE_SIG (tag only, no seed) and REPRO_DIR.
+(def freeze-repro ((repro-root str) (seed i64) (tag str) (aln-src str) (c-src str) (cmd-str str) (out-s str) (err-s str)) -> str (!io !fs-ro !fs !exec)
+  (let ((rdir (cat repro-root "/seed_" (str seed) "_" tag)))
+    (sh/rm-rf rdir)
+    (sh/mkdir-p rdir)
+    (write-file (cat rdir "/seed.txt") (cat (str seed) "\n"))
+    (write-file (cat rdir "/signature.txt") (cat tag "\n"))
+    (write-file (cat rdir "/input.aln") aln-src)
+    (write-file (cat rdir "/driver.c") c-src)
+    (write-file (cat rdir "/command.txt") (cat cmd-str "\n"))
+    (write-file (cat rdir "/stdout.txt") out-s)
+    (write-file (cat rdir "/stderr.txt") err-s)
+    (print-err (cat "FAILURE_SIG=" tag))
+    (print-err (cat "REPRO_DIR=" rdir))
+    (print (cat "  [FAIL] " tag " (seed " (str seed) ", repro " rdir ")"))
+    rdir))
+
+;; Generate (name ffi-type alien-type val-int) parameter specs; about 1/3 are f64, or 5/6 when fp-heavy (FP stack spills).
+(def gen-params-loop ((st i64) (idx i64) (n i64) (max-gpr i64) (max-fpr i64) (fp-heavy bool) (gpr i64) (fpr i64) (acc any)) -> (pair i64 any)
+  (if (fx>= idx n)
+    (cons st (reverse acc))
+    (let* ((st1 (rng-next st))
+           (pick (fxmod (fx/ st1 65536) 6))
+           (st2 (rng-next st1))
+           (raw-v (fx- (fxmod (fx/ st2 65536) 200) 100))
+           (want-fp (if fp-heavy (not (fx= pick 5)) (or (fx= pick 3) (fx= pick 4))))
+           (can-fp (fx< fpr max-fpr))
+           (can-gpr (fx< gpr max-gpr)))
+      (cond
+        ((and want-fp can-fp)
+         (gen-params-loop st2 (fx+ idx 1) n max-gpr max-fpr fp-heavy gpr (fx+ fpr 1)
+                          (cons (list (cat "p" (str idx)) "f64" "f64" raw-v) acc)))
+        (can-gpr
+         (let* ((fty (cond ((fx= pick 0) "i64")
+                           ((fx= pick 1) "i32")
+                           ((fx= pick 2) "u32")
+                           (t "bool")))
+                (aty (if (equal fty "bool") "bool" "i64"))
+                (v (cond ((equal fty "u32") (if (fx< raw-v 0) (fx- 0 raw-v) raw-v))
+                         ((equal fty "bool") (if (fx= (fxmod raw-v 2) 0) 0 1))
+                         (t raw-v))))
+           (gen-params-loop st2 (fx+ idx 1) n max-gpr max-fpr fp-heavy (fx+ gpr 1) fpr
+                            (cons (list (cat "p" (str idx)) fty aty v) acc))))
+        (can-fp
+         (gen-params-loop st2 (fx+ idx 1) n max-gpr max-fpr fp-heavy gpr (fx+ fpr 1)
+                          (cons (list (cat "p" (str idx)) "f64" "f64" raw-v) acc)))
+        (t (cons st2 (reverse acc)))))))
+
+;; Build Alien def parameter list string: ((p0 i64) (p1 f64) ...).
+(def fmt-alien-params ((ps any) (acc any)) -> str
+  (if (null ps)
+    (string-join (reverse acc) " ")
+    (let ((p (car ps)))
+      (fmt-alien-params (cdr ps) (cons (cat "(" (nth 0 p) " " (nth 2 p) ")") acc)))))
+
+;; Build Alien export-c / ffi-callback parameter list string: ((p0 i32) (p1 f64) ...).
+(def fmt-export-params ((ps any) (acc any)) -> str
+  (if (null ps)
+    (string-join (reverse acc) " ")
+    (let ((p (car ps)))
+      (fmt-export-params (cdr ps) (cons (cat "(" (nth 0 p) " " (nth 1 p) ")") acc)))))
+
+;; Build Alien weighted checksum body expression summing (idx+1) * param_i -> i64.
+(def fmt-alien-body ((ps any) (idx i64) (expr str)) -> str
+  (if (null ps)
+    expr
+    (let* ((p (car ps))
+           (nm (nth 0 p))
+           (fty (nth 1 p))
+           (w (str (fx+ idx 1)))
+           (term (cond
+                   ((equal fty "f64") (cat "(* " w " (int " nm "))"))
+                   ((equal fty "bool") (cat "(if " nm " " w " 0)"))
+                   (t (cat "(* " w " " nm ")")))))
+      (fmt-alien-body (cdr ps) (fx+ idx 1) (cat "(+ " expr " " term ")")))))
+
+;; Build Alien literal call arguments for the standalone GC64K / AIR-eval program.
+(def fmt-alien-args ((ps any) (acc any)) -> str
+  (if (null ps)
+    (string-join (reverse acc) " ")
+    (let* ((p (car ps))
+           (fty (nth 1 p))
+           (v (nth 3 p))
+           (arg (cond
+                  ((equal fty "f64") (cat (str v) ".0"))
+                  ((equal fty "bool") (if (fx= v 0) "nil" "t"))
+                  (t (str v)))))
+      (fmt-alien-args (cdr ps) (cons arg acc)))))
+
+;; Build C prototype parameter list string.
+(def fmt-c-proto-params ((ps any) (acc any)) -> str
+  (if (null ps)
+    (if (null acc) "void" (string-join (reverse acc) ", "))
+    (let* ((p (car ps))
+           (fty (nth 1 p))
+           (cty (cond
+                  ((equal fty "i64") "int64_t")
+                  ((equal fty "i32") "int32_t")
+                  ((equal fty "u32") "uint32_t")
+                  ((equal fty "f64") "double")
+                  (t "bool"))))
+      (fmt-c-proto-params (cdr ps) (cons cty acc)))))
+
+;; Build C call arguments string.
+(def fmt-c-call-args ((ps any) (acc any)) -> str
+  (if (null ps)
+    (string-join (reverse acc) ", ")
+    (let* ((p (car ps))
+           (fty (nth 1 p))
+           (v (nth 3 p))
+           (arg (cond
+                  ((equal fty "f64") (cat (str v) ".0"))
+                  ((equal fty "bool") (if (fx= v 0) "false" "true"))
+                  ((equal fty "u32") (cat (str v) "U"))
+                  ((equal fty "i64") (cat (str v) "LL"))
+                  (t (str v)))))
+      (fmt-c-call-args (cdr ps) (cons arg acc)))))
+
+;; Count f64 parameters in a spec list (more than 8 exercises the SysV FP stack spill).
+(def count-f64 ((ps any) (n i64)) -> i64
+  (cond
+    ((null ps) n)
+    ((equal (nth 1 (car ps)) "f64") (count-f64 (cdr ps) (fx+ n 1)))
+    (t (count-f64 (cdr ps) n))))
+
+;; Compute expected weighted checksum in Alien directly to cross-check C and Alien native.
+(def expected-checksum ((ps any) (idx i64) (acc i64)) -> i64
+  (if (null ps)
+    acc
+    (let* ((p (car ps))
+           (v (nth 3 p)))
+      (expected-checksum (cdr ps) (fx+ idx 1) (fx+ acc (fx* (fx+ idx 1) v))))))
+
+;; Probe whether the compiler supports >6 GPR export-c stack spill (FFI v2).
+(def compiler-supports-ffi-v2-p ((alien-bin str) (scratch str)) -> bool (!fs !exec)
+  (let ((p (cat scratch "/probe_v2.aln"))
+        (o (cat scratch "/probe_v2.o")))
+    (write-file p
+      (cat "(def f7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64 (+ a g))\n"
+           "(export-c \"p_f7\" f7 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)\n"))
+    (fx= (at (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" o "--lib" "-O1" "--file" p) "") 0) 0)))
+
+;; Probe whether gcc supports linking with -fsanitize=undefined on this host.
+(def gcc-has-ubsan-p ((gcc-bin str) (scratch str)) -> bool (!fs !exec)
+  (let ((c-p (cat scratch "/probe_ubsan.c"))
+        (b-p (cat scratch "/probe_ubsan_bin")))
+    (write-file c-p "int main(void){return 0;}\n")
+    (fx= (at (sh/exec-cmd (list gcc-bin "-O2" "-fsanitize=undefined" c-p "-o" b-p) "") 0) 0)))
+
+;; Compile the export-c + ffi-callback library at one opt level, link with gcc, and run; true iff all succeed.
+(def run-ffi-opt-level ((alien-bin str) (gcc-bin str) (has-ubsan bool) (scratch str) (repro-root str) (seed i64) (opt str)
+                        (aln-p str) (aln-src str) (c-p str) (c-src str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((opt-tag (sub opt 1 (len opt)))
+         (obj-p (cat scratch "/fuzz_" (str seed) "_" opt-tag ".o"))
+         (bin-p (cat scratch "/fuzz_" (str seed) "_" opt-tag "_bin"))
+         (_rm (progn (sh/rm-rf obj-p) (sh/rm-rf bin-p)))
+         (c-cmd (list alien-bin "--target" "x86-64-linux" "--out-obj" obj-p "--lib" opt "--file" aln-p))
+         (cr (sh/exec-cmd c-cmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn
+        (freeze-repro repro-root seed (cat "ffi_compile_" opt-tag) aln-src c-src (argv-line c-cmd) (at cr 1) (at cr 2))
+        nil)
+      (let* ((l-cmd (if has-ubsan
+                      (list gcc-bin "-O2" "-fomit-frame-pointer" "-fsanitize=undefined" "-fno-sanitize-recover=all"
+                            c-p obj-p "-lpthread" "-o" bin-p)
+                      (list gcc-bin "-O2" "-fomit-frame-pointer" c-p obj-p "-lpthread" "-o" bin-p)))
+             (lr (sh/exec-cmd l-cmd "")))
+        (if (not (fx= (at lr 0) 0))
+          (progn
+            (freeze-repro repro-root seed (cat "ffi_link_" opt-tag) aln-src c-src (argv-line l-cmd) (at lr 1) (at lr 2))
+            nil)
+          (let ((rr (sh/exec-cmd (list bin-p) "")))
+            (if (not (fx= (at rr 0) 0))
+              (progn
+                (freeze-repro repro-root seed (cat "ffi_exec_" opt-tag) aln-src c-src (argv-line (list bin-p)) (at rr 1) (at rr 2))
+                nil)
+              t)))))))
+
+;; Run the standalone program at -O1 and -O2 plus -O2 under --gc-size 65536 and require all three to print want.
+(def run-parity ((alien-bin str) (scratch str) (repro-root str) (seed i64) (m-p str) (m-src str) (want str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((b1 (cat scratch "/fuzz_" (str seed) "_main_O1"))
+         (b2 (cat scratch "/fuzz_" (str seed) "_main_O2"))
+         (_rm (progn (sh/rm-rf b1) (sh/rm-rf b2)))
+         (c1 (list alien-bin "--file" m-p "-O1" "--bin" b1))
+         (c2 (list alien-bin "--file" m-p "-O2" "--bin" b2))
+         (r1 (sh/exec-cmd c1 ""))
+         (r2 (if (fx= (at r1 0) 0) (sh/exec-cmd c2 "") r1)))
+    (if (not (fx= (at r2 0) 0))
+      (progn
+        (freeze-repro repro-root seed "parity_compile" m-src "" (cat (argv-line c1) " && " (argv-line c2)) (at r2 1) (at r2 2))
+        nil)
+      (let* ((e1 (sh/exec-cmd (list b1 "--call" "fuzz-main") ""))
+             (e2 (sh/exec-cmd (list b2 "--call" "fuzz-main") ""))
+             (eg (sh/exec-cmd (list b2 "--gc-size" "65536" "--call" "fuzz-main") ""))
+             (o1 (s/trim (at e1 1)))
+             (o2 (s/trim (at e2 1)))
+             (og (s/trim (at eg 1))))
+        (if (and (fx= (at e1 0) 0) (fx= (at e2 0) 0) (fx= (at eg 0) 0)
+                 (equal o1 want) (equal o2 want) (equal og want))
+          t
+          (progn
+            (freeze-repro repro-root seed "parity_O1_O2_GC64K" m-src ""
+              (cat (argv-line (list b2 "--gc-size" "65536" "--call" "fuzz-main")))
+              (cat "want=" want " O1=" o1 " O2=" o2 " GC64K=" og "\n")
+              (cat (at e1 2) (at e2 2) (at eg 2)))
+            nil))))))
+
+;; Run alien-ir-verify and --emit-air + alien-air-eval over the generated standalone program (want = checksum).
+(def run-ir-checks ((alien-bin str) (ir-verify str) (air-eval str) (scratch str) (repro-root str) (seed i64)
+                    (m-p str) (m-src str) (want str)) -> bool (!io !fs-ro !fs !exec)
+  (let* ((ir-cmd (list ir-verify "--file" m-p))
+         (ir (sh/exec-cmd ir-cmd ""))
+         (ir-ok (fx= (at ir 0) 0))
+         (_f1 (if ir-ok nil (freeze-repro repro-root seed "ir_verify" m-src "" (argv-line ir-cmd) (at ir 1) (at ir 2))))
+         (air-p (cat scratch "/fuzz_" (str seed) ".air"))
+         (_rm (sh/rm-rf air-p))
+         (em-cmd (list alien-bin "--emit-air" "--file" m-p "--out" air-p))
+         (ev-cmd (list air-eval "--file" air-p "--call" "fuzz-main" "--args" "()"))
+         (em (sh/exec-cmd em-cmd ""))
+         (ae (if (fx= (at em 0) 0) (sh/exec-cmd ev-cmd "") em))
+         (ae-ok (and (fx= (at ae 0) 0) (equal (s/trim (at ae 1)) want))))
+    (if ae-ok
+      nil
+      (freeze-repro repro-root seed "air_eval" m-src "" (cat (argv-line em-cmd) " && " (argv-line ev-cmd))
+        (cat "want=" want " got=" (at ae 1)) (at ae 2)))
+    (and ir-ok ae-ok)))
+
+;; Fuzz `iters` random signatures: FFI export + callback at -O1/-O2 (when gcc exists) and standalone parity/IR checks.
+(def fuzz-loop ((cfg any) (st i64) (i i64) (iters i64) (pass i64) (fail i64)) -> (pair i64 i64) (!io !fs-ro !fs !exec)
+  (if (fx>= i iters)
+    (cons pass fail)
+    (let* ((alien-bin (get cfg "alien"))
+           (gcc-bin (get cfg "gcc"))
+           (has-v2 (get cfg "v2"))
+           (scratch (get cfg "scratch"))
+           (repro-root (get cfg "repros"))
+           (seed st)
+           (st1 (rng-next st))
+           (n-args (fxmod (fx/ st1 65536) (if has-v2 17 15)))
+           (fp-heavy (and has-v2 (fx= (fxmod i 3) 1)))
+           (gp (gen-params-loop st1 0 (if fp-heavy (fx+ 9 (fxmod n-args 8)) n-args) (if has-v2 16 6) (if has-v2 16 8) fp-heavy 0 0 nil))
+           (st2 (car gp))
+           (ps (cdr gp))
+           (want (str (expected-checksum ps 0 17)))
+           (ex-ps (fmt-export-params ps nil))
+           (def-src (cat "(def fuzz-fn (" (fmt-alien-params ps nil) ") -> i64\n  " (fmt-alien-body ps 0 "17") ")\n"))
+           (cb-src (if has-v2
+                     (cat "(extern-c c-drive \"c_drive\" ((f (c-fn (" ex-ps ") -> i64))) -> i64)\n"
+                          "(def run-cb () -> i64 !ffi (c-drive (ffi-callback fuzz-fn (" ex-ps ") -> i64)))\n"
+                          "(export-c \"run_cb\" run-cb () -> i64)\n")
+                     ""))
+           (aln-src (cat def-src "(export-c \"fuzz_fn\" fuzz-fn (" ex-ps ") -> i64)\n" cb-src))
+           (proto (fmt-c-proto-params ps nil))
+           (args (fmt-c-call-args ps nil))
+           (c-src (cat
+                    "#include <stdio.h>\n#include <stdint.h>\n#include <stdbool.h>\n"
+                    "extern int alien_lib_init(void); extern int alien_lib_shutdown(void);\n"
+                    "extern int64_t fuzz_fn(" proto ");\n"
+                    (if has-v2
+                      (cat "extern int64_t run_cb(void);\n"
+                           "int64_t c_drive(int64_t (*f)(" proto ")){ return f(" args "); }\n")
+                      "")
+                    "int main(void){\n"
+                    "  if(alien_lib_init()!=0)return 2;\n"
+                    "  int64_t want = " want "LL;\n"
+                    "  int64_t got = fuzz_fn(" args ");\n"
+                    "  if(got != want){ fprintf(stderr, \"export mismatch: got=%lld want=%lld\\n\", (long long)got, (long long)want); return 3; }\n"
+                    (if has-v2
+                      "  got = run_cb();\n  if(got != want){ fprintf(stderr, \"callback mismatch: got=%lld want=%lld\\n\", (long long)got, (long long)want); return 4; }\n"
+                      "")
+                    "  alien_lib_shutdown();\n"
+                    "  return 0;\n}\n"))
+           (m-src (cat def-src "(def fuzz-main () -> i64 (fuzz-fn " (fmt-alien-args ps nil) "))\n"))
+           (aln-p (cat scratch "/fuzz_" (str seed) ".aln"))
+           (c-p (cat scratch "/fuzz_" (str seed) ".c"))
+           (m-p (cat scratch "/fuzz_" (str seed) "_main.aln")))
+      (print (cat "  case seed=" (str seed) " args=" (str (length ps)) " f64=" (str (count-f64 ps 0))
+                  " callback=" (if (and has-v2 (not (null gcc-bin))) "yes" "no")))
+      (write-file aln-p aln-src)
+      (write-file c-p c-src)
+      (write-file m-p m-src)
+      (let* ((ffi-ok (if (null gcc-bin)
+                       t
+                       (let ((ok1 (run-ffi-opt-level alien-bin gcc-bin (get cfg "ubsan") scratch repro-root seed "-O1" aln-p aln-src c-p c-src)))
+                         (if ok1 (run-ffi-opt-level alien-bin gcc-bin (get cfg "ubsan") scratch repro-root seed "-O2" aln-p aln-src c-p c-src) nil))))
+             (par-ok (run-parity alien-bin scratch repro-root seed m-p m-src want))
+             (ir-ok (if (get cfg "ir")
+                      (run-ir-checks alien-bin (get cfg "ir-verify") (get cfg "air-eval") scratch repro-root seed m-p m-src want)
+                      t))
+             (ok (and ffi-ok par-ok ir-ok)))
+        (fuzz-loop cfg st2 (fx+ i 1) iters (if ok (fx+ pass 1) pass) (if ok fail (fx+ fail 1)))))))
+
+;; Return the targets that must compile (all 10 are integrated); any compile failure on them is a FAIL.
+(def required-targets () -> (list str)
+  (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios"
+        "aarch64-apple-ios-sim" "aarch64-linux-android" "x86-64-linux-android"
+        "x86-64-pc-windows-msvc" "wasm32-unknown-unknown" "wasm32-wasi"))
+
+;; True iff a compile failure is the CLI's documented unknown-target diagnostic for exactly this triple.
+(def unsupported-target-msg-p ((tgt str) (err-s str)) -> bool
+  (s/contains err-s (cat "invalid --target value: " tgt " ")))
+
+;; Validate one target's object with llvm-readobj (ELF/Mach-O/COFF) or WebAssembly.validate; returns pass/fail/skip symbol.
+(def validate-one ((cfg any) (src-p str) (aln-src str) (seed i64) (tgt str)) -> sym (!io !fs-ro !fs !exec)
+  (let* ((alien-bin (get cfg "alien"))
+         (readobj (get cfg "readobj"))
+         (node-bin (get cfg "node"))
+         (scratch (get cfg "scratch"))
+         (repro-root (get cfg "repros"))
+         (is-wasm (s/starts-with tgt "wasm32"))
+         (ext (cond (is-wasm ".wasm") ((s/contains tgt "windows") ".obj") (t ".o")))
+         (out-p (cat scratch "/xval_" tgt ext))
+         (_rm (sh/rm-rf out-p))
+         (c-cmd (list alien-bin "--target" tgt "--out-obj" out-p "--lib" "-O2" "--file" src-p))
+         (cr (sh/exec-cmd c-cmd ""))
+         (required (str-member-p tgt (get cfg "required"))))
+    (cond
+      ((or (not (fx= (at cr 0) 0)) (not (sh/file-p out-p)))
+       (if (and (not required) (unsupported-target-msg-p tgt (at cr 2)))
+         (progn (print (cat "  [SKIP] structural " tgt ": target not supported by this compiler")) 'skip)
+         (progn
+           (freeze-repro (get cfg "repros") seed (cat "struct_compile_" tgt) aln-src "" (argv-line c-cmd) (at cr 1) (at cr 2))
+           'fail)))
+      (is-wasm
+       (if (null node-bin)
+         (progn (print (cat "  [SKIP] wasm validate " tgt ": node not found")) 'skip)
+         (let* ((v-cmd (list node-bin "-e" "if(!WebAssembly.validate(require('fs').readFileSync(process.argv[1]))) process.exit(1);" out-p))
+                (vr (sh/exec-cmd v-cmd "")))
+           (if (fx= (at vr 0) 0)
+             (progn (print (cat "  [PASS] WebAssembly.validate " tgt)) 'pass)
+             (progn (freeze-repro repro-root seed (cat "wasm_val_" tgt) aln-src "" (argv-line v-cmd) (at vr 1) (at vr 2)) 'fail)))))
+      ((null readobj)
+       (progn (print (cat "  [SKIP] llvm-readobj " tgt ": llvm-readobj not found")) 'skip))
+      (t
+       (let* ((r-cmd (list readobj "--file-headers" "--sections" "--relocations" out-p))
+              (rr (sh/exec-cmd r-cmd "")))
+         (if (fx= (at rr 0) 0)
+           (progn (print (cat "  [PASS] llvm-readobj " tgt)) 'pass)
+           (progn (freeze-repro repro-root seed (cat "readobj_" tgt) aln-src "" (argv-line r-cmd) (at rr 1) (at rr 2)) 'fail)))))))
+
+;; Validate every target, returning (pass fail skip wasm-built) where wasm-built means this run produced a valid wasm32 object.
+(def validate-targets-loop ((cfg any) (src-p str) (aln-src str) (seed i64) (tgts (list str)) (pass i64) (fail i64) (skip i64) (wasm-ok bool)) -> any (!io !fs-ro !fs !exec)
+  (if (null tgts)
+    (list pass fail skip wasm-ok)
+    (let* ((tgt (car tgts))
+           (r (validate-one cfg src-p aln-src seed tgt))
+           (w (if (and (equal tgt "wasm32-unknown-unknown") (eq r 'pass)) t wasm-ok)))
+      (validate-targets-loop cfg src-p aln-src seed (cdr tgts)
+                             (if (eq r 'pass) (fx+ pass 1) pass)
+                             (if (eq r 'fail) (fx+ fail 1) fail)
+                             (if (eq r 'skip) (fx+ skip 1) skip)
+                             w))))
+
+;; Parse flag value from CLI args.
+(def parse-flag ((args (list str)) (flag str) (default-val str)) -> str
+  (cond
+    ((null args) default-val)
+    ((and (equal (car args) flag) (pairp (cdr args))) (car (cdr args)))
+    (t (parse-flag (cdr args) flag default-val))))
+
+;; Return the user's temp base: $TMPDIR when set and non-empty, else /tmp.
+(def tmp-base () -> str !exec
+  (let ((t0 (sh/getenv "TMPDIR")))
+    (if (or (null t0) (equal t0 "")) "/tmp" t0)))
+
+;; Main entrypoint for mt_fuzz_oracle.aln.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (uid (current-uid))
+         (base (cat (tmp-base) "/alien-mt-" uid))
+         (seed0 (int (parse-flag args "--seed" "42")))
+         (seed (if (numberp seed0) seed0 42))
+         (iters0 (int (parse-flag args "--iters" "5")))
+         (iters (if (and (numberp iters0) (fx> iters0 0)) iters0 5))
+         (repro-arg (parse-flag args "--repro-dir" ""))
+         (repro-root (if (equal repro-arg "") (cat base "/fuzz-repros") repro-arg))
+         (cwd-opt (sh/cwd))
+         (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd-opt) "." cwd-opt)))
+         (alien-bin (cat repo "/build/alien"))
+         (scr-parent (sh/getenv-or "MT_FUZZ_SCRATCH" (tmp-base)))
+         (_mp (sh/mkdir-p scr-parent))
+         (mk (sh/exec-cmd (list "mktemp" "-d" "-p" scr-parent (cat "alien-mt-fuzz-" uid ".XXXXXX")) ""))
+         (scratch (s/trim (at mk 1)))
+         (gcc-bin (sh/which "gcc"))
+         (readobj (find-tool "llvm-readobj" (list "/opt/llvm/bin/llvm-readobj" "/usr/bin/llvm-readobj")))
+         (node-bin (find-tool "node" (list "/usr/local/bin/node" "/usr/bin/node")))
+         (ir-verify (cat repo "/build/alien-ir-verify"))
+         (air-eval (cat repo "/build/alien-air-eval")))
+    (cond
+      ((or (equal uid "") (not (fx= (at mk 0) 0)) (equal scratch ""))
+       (progn (print-err (cat "[FAIL] cannot create private scratch dir under " scr-parent ": " (at mk 2))) 2))
+      ((and (equal repro-arg "") (not (ensure-private-dir base uid)))
+       (progn (print-err (cat "[FAIL] " base " is not a real 0700 directory owned by uid " uid)) 2))
+      (t
+       (progn
+         (sh/mkdir-p repro-root)
+         (print (cat "=== Multi-Target Fuzz & Structural Oracle (seed=" (str seed) ", iters=" (str iters) ") ==="))
+         (let* ((has-v2 (compiler-supports-ffi-v2-p alien-bin scratch))
+                (_sk (if (not has-v2)
+                       (print "  [SKIP] >6-GPR/>8-FPR FFI and ffi-callback fuzzing: FFI v2 not integrated")
+                       nil))
+                (has-ubsan (if (null gcc-bin) nil (gcc-has-ubsan-p gcc-bin scratch)))
+                (_sk2 (if (and (not (null gcc-bin)) (not has-ubsan))
+                        (print "  [SKIP] gcc -fsanitize=undefined: libubsan not found (running gcc -O2 -fomit-frame-pointer)")
+                        nil))
+                (_sk3 (if (null gcc-bin) (print "  [SKIP] FFI export/callback fuzzing: gcc not found") nil))
+                (has-ir (and (sh/exec-p ir-verify) (sh/exec-p air-eval)))
+                (_sk4 (if has-ir nil (print "  [SKIP] alien-ir-verify / alien-air-eval: build/alien-ir-verify or build/alien-air-eval not found")))
+                (cfg (map-from-pairs
+                       (list (cons "alien" alien-bin) (cons "gcc" gcc-bin) (cons "v2" has-v2) (cons "ubsan" has-ubsan)
+                             (cons "scratch" scratch) (cons "repros" repro-root) (cons "ir" has-ir)
+                             (cons "ir-verify" ir-verify) (cons "air-eval" air-eval)
+                             (cons "readobj" readobj) (cons "node" node-bin)
+                             (cons "required" (required-targets)))))
+                (fz (fuzz-loop cfg seed 0 iters 0 0))
+                (fz-pass (car fz))
+                (fz-fail (cdr fz))
+                (_p1 (print (cat "  Fuzz (" (if (null gcc-bin) "" "FFI export+callback -O1/-O2 x gcc, ")
+                                 "standalone -O1 == -O2 == GC64K" (if has-ir ", ir-verify, air-eval" "")
+                                 "): PASS=" (str fz-pass) " FAIL=" (str fz-fail))))
+                (x-src (cat "(def xval-add ((a i64) (b i64)) -> i64 (+ a b))\n"
+                            "(export-c \"xval_add\" xval-add ((a i64) (b i64)) -> i64)\n"))
+                (x-path (cat scratch "/xval.aln"))
+                (_wx (write-file x-path x-src))
+                (x-res (validate-targets-loop cfg x-path x-src seed (required-targets) 0 0 0 nil))
+                (x-pass (nth 0 x-res))
+                (x-fail (nth 1 x-res))
+                (x-skip (nth 2 x-res))
+                (wasm-built (nth 3 x-res))
+                (wasm-p (cat scratch "/xval_wasm32-unknown-unknown.wasm"))
+                (w-fail
+                  (cond
+                    ((null node-bin) (progn (print "  [SKIP] native vs wasm32 differential: node not found") 0))
+                    ((not wasm-built) (progn (print "  [FAIL] native vs wasm32 differential: no valid wasm32 object was built in this run") 1))
+                    (t
+                     (let* ((d-cmd (list node-bin "-e"
+                                         "WebAssembly.instantiate(require('fs').readFileSync(process.argv[1]),{}).then(r=>{const v=r.instance.exports.xval_add(19n,23n); if(v!==42n) process.exit(1);}).catch(e=>{console.error(e);process.exit(2);});"
+                                         wasm-p))
+                            (dr (sh/exec-cmd d-cmd "")))
+                       (if (fx= (at dr 0) 0)
+                         (progn (print "  [PASS] native vs wasm32 differential") 0)
+                         (progn (freeze-repro repro-root seed "wasm_diff" x-src "" (argv-line d-cmd) (at dr 1) (at dr 2)) 1))))))
+                (tot-fail (fx+ fz-fail (fx+ x-fail w-fail)))
+                (pruned (prune-repro-ring repro-root 50)))
+           (print (cat "=== FUZZ ORACLE SUMMARY: FUZZ_PASS=" (str fz-pass)
+                       " STRUCT_PASS=" (str x-pass) " STRUCT_SKIP=" (str x-skip)
+                       " TOTAL_FAIL=" (str tot-fail) " PRUNED=" (str pruned) " ==="))
+           (if (fx= tot-fail 0)
+             (sh/rm-rf scratch)
+             (print (cat "  scratch kept for inspection: " scratch)))
+           (if (fx= tot-fail 0) 0 1)))))))

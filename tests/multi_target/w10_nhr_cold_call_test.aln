@@ -1,0 +1,67 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/w10_nhr_cold_call_test.aln -- Wave-10 r12/r13 unlock next to cold-block call safepoints:
+;;;   1. tests/regress/w10_nhr_cold_call.aln compiles at -O1 and -O2 with no "counted GC frame" error.
+;;;   2. Its frameless no-heap-regs loop (xfn_2) and the same loop with a cold-block call (xfn_3, whose cold calls stay
+;;;      ordinary calls) both save r12 into their frame and carry the no-heap-regs frame tag (r12/r13 unlocked), while
+;;;      the allocating xfn_4 keeps r12/r13 pinned (objdump; [SKIP] when absent).
+;;;   3. `alien-ir-verify --file` accepts it.
+;;; Usage: ./tests/multi_target/w10_nhr_cold_call_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; The regression source whose functions this test inspects (xfn_N numbers its definitions in order).
+(def- w10t-src () -> str "tests/regress/w10_nhr_cold_call.aln")
+
+;; Body text of function `fname` in `objdump -d` output (after its "<fname>:" header, up to the next blank line).
+(def- w10t-body ((dis str) (fname str)) -> str
+  (let ((p (string-find dis (cat "<" fname ">:\n") 0)))
+    (if (fx< p 0)
+      ""
+      (let* ((b (sub dis p (len dis)))
+             (e (string-find b "\n\n" 0)))
+        (if (fx< e 0) b (sub b 0 e))))))
+
+;; Prints one PASS/FAIL line and returns `ok`.
+(def- w10t-check ((label str) (ok bool)) -> bool !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label))
+  ok)
+
+;; True when function `fname` unlocks r12/r13: it saves r12 into its frame and pushes the no-heap-regs frame tag
+;; (mnemonic spelling differs across objdump versions, so only the operands are matched).
+(def- w10t-unlocked-p ((dis str) (fname str)) -> bool
+  (let ((b (w10t-body dis fname)))
+    (and (s/contains b "%r12,-0x") (s/contains b "$0x5a5a5a5"))))
+
+;; Compile the source at `opt` to an object, then check the unlock pattern of xfn_2, xfn_3 and xfn_4.
+(def- w10t-lane ((opt str) (tmp str) (od (? str))) -> bool (!io !exec)
+  (let* ((obj (cat tmp "/w10c" opt ".o"))
+         (c (sh/exec-cmd (list "./build/alien" opt "--file" (w10t-src) "--out-obj" obj) ""))
+         (built (w10t-check (cat "w10 nhr + cold call: " opt " compiles with no counted-frame error")
+                  (and (= (at c 0) 0) (not (s/contains (at c 2) "counted GC frame"))))))
+    (cond
+      ((not built) (progn (print-err (at c 2)) nil))
+      ((null od) (progn (print (cat "[SKIP] w10 nhr + cold call: " opt " r12/r13 unlock: objdump not found")) t))
+      (t
+       (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
+              (dis (at d 1))
+              (a (w10t-check (cat "w10 nhr: " opt " frameless no-heap-regs loop unlocks r12/r13")
+                   (and (= (at d 0) 0) (w10t-unlocked-p dis "xfn_2"))))
+              (b (w10t-check (cat "w10 nhr: " opt " no-heap-regs loop with a cold-block call unlocks r12/r13")
+                   (w10t-unlocked-p dis "xfn_3")))
+              (p (w10t-check (cat "w10 nhr: " opt " allocating function keeps r12/r13 pinned")
+                   (let ((b4 (w10t-body dis "xfn_4")))
+                     (and (fx> (len b4) 0) (not (s/contains b4 "%r12,-0x")))))))
+         (and a b p))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] w10 nhr cold-call test requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "w10_nhr_cold_call"))
+           (od (sh/which "objdump"))
+           (o1 (w10t-lane "-O1" tmp od))
+           (o2 (w10t-lane "-O2" tmp od))
+           (iv (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" (w10t-src)) "")))
+                 (w10t-check "w10 nhr + cold call: alien-ir-verify --file" (= (at r 0) 0)))))
+      (sh/rm-rf tmp)
+      (if (and o1 o2 iv) 0 1))))

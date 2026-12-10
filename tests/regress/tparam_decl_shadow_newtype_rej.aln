@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Next to a declared struct A, the generic newtype (Wrap a) still checks its instantiation: a (Wrap str) where a
+;; (Wrap i64) is expected is the usual static type error.
+(newtype (Wrap a) a)
+(struct A ((x i64)))
+
+;; Accepts only a wrapped i64.
+(def f ((w (Wrap i64))) -> i64 (Wrap-val w))
+
+;; Passes a wrapped string.
+(def main () -> i64 (+ (A-x (make-A 1)) (f (make-Wrap "x"))))

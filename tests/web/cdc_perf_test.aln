@@ -1,0 +1,386 @@
+;;; tests/web/cdc_perf_test.aln -- CdcBroker dense in-place subscriber table stress suite
+;;; Exercises rapid subscribe / crash / re-subscribe churn, capacity growth, swap-remove slot reuse, credit
+;;; exhaustion with sticky CdcGap, stale and duplicate resync acks, forged acks, pre-column resync baselines,
+;;; the 1024-subscriber cap, multi-shard columns, and per-pass fan-out constants across a relayout, checking
+;;; that the sid -> slot map never corrupts.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
+;;;   ALIEN_ACR_SIM_SEED=12345 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
+
+(import web.live_acr :as lacr)
+
+;; Observation forwarded by a probe subscriber to the test driver for every CDC event it receives.
+(data Obs
+  (ObsBatch (sid i64) (shard i64) (tx i64))
+  (ObsGap (sid i64) (shard i64) (last i64) (target i64))
+  (ObsCtl (sid i64) (ctl (pid Ctl))))
+
+;; Commands the driver sends to a probe; acks must come from the probe itself (caller-authenticated).
+(data Ctl
+  (CtlCredits (n i64))
+  (CtlResync (shard i64) (snap i64))
+  (CtlForge (victim i64))
+  (CtlCrash))
+
+;; Fail the suite with a labelled error when a check does not hold.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Probe loop: forward CDC events to the driver and execute driver commands as the subscribed PID.
+(def- probe-loop ((sid i64) (brk (pid lacr/CdcCmd)) (drv (pid Obs))) -> bool (!actors !io)
+  (recv-match
+    ((lacr/CdcBatch b)
+     (progn
+       (send drv (ObsBatch sid (lacr/dbcommitbatch-shard b) (lacr/dbcommitbatch-tx b)))
+       (probe-loop sid brk drv)))
+    ((lacr/CdcGap sh ls tgt)
+     (progn (send drv (ObsGap sid sh ls tgt)) (probe-loop sid brk drv)))
+    ((CtlCredits n) (progn (lacr/cdc-ack-credits brk sid n) (probe-loop sid brk drv)))
+    ((CtlResync sh snap) (progn (lacr/cdc-ack-resync brk sid sh snap) (probe-loop sid brk drv)))
+    ((CtlForge victim)
+     (progn
+       (lacr/cdc-ack-credits brk victim 1024)
+       (lacr/cdc-ack-resync brk victim 0 1000000)
+       (probe-loop sid brk drv)))
+    ((CtlCrash) (error "probe crash requested"))))
+
+;; Probe loop backed by a sharded CDC broker (routes acks/resyncs via cdc-sharded-*).
+(def- sprobe-loop ((sid i64) (sb lacr/CdcShardedBroker) (drv (pid Obs))) -> bool (!actors !io)
+  (recv-match
+    ((lacr/CdcBatch b)
+     (progn
+       (send drv (ObsBatch sid (lacr/dbcommitbatch-shard b) (lacr/dbcommitbatch-tx b)))
+       (sprobe-loop sid sb drv)))
+    ((lacr/CdcGap sh ls tgt)
+     (progn (send drv (ObsGap sid sh ls tgt)) (sprobe-loop sid sb drv)))
+    ((CtlCredits n) (progn (lacr/cdc-sharded-ack-credits sb sid n) (sprobe-loop sid sb drv)))
+    ((CtlResync sh snap) (progn (lacr/cdc-sharded-ack-resync sb sid sh snap) (sprobe-loop sid sb drv)))
+    ((CtlForge victim)
+     (progn
+       (lacr/cdc-sharded-ack-credits sb victim 1024)
+       (lacr/cdc-sharded-ack-resync sb victim 0 1000000)
+       (sprobe-loop sid sb drv)))
+    ((CtlCrash) (error "sprobe crash requested"))))
+
+;; Sharded probe entry: announce control PID to driver, then run forwarding loop.
+(def- sprobe ((sid i64) (sb lacr/CdcShardedBroker) (drv (pid Obs))) -> bool (!actors !io)
+  (let (((me (pid Ctl)) (self)))
+    (send drv (ObsCtl sid me))
+    (sprobe-loop sid sb drv)))
+
+;; Spawn a sharded probe for sid and subscribe it to sb with cr initial credits.
+(def- add-sprobe ((sb lacr/CdcShardedBroker) (sid i64) (cr i64)) -> (pair (pid Ctl) bool) (!io !actors)
+  (let* (((drv (pid Obs)) (self))
+         ((p (pid lacr/CdcEvent)) (spawn (lambda () (sprobe sid sb drv)) nil))
+         ((ctl (pid Ctl)) (recv-match ((ObsCtl s c) :when (fx= s sid) c))))
+    (cons ctl (lacr/cdc-sharded-subscribe sb sid p cr))))
+
+;; Spawn sharded probes sid..sid+n-1 and return their control PIDs (sid -> ctl).
+(def- add-sprobes ((sb lacr/CdcShardedBroker) (sid i64) (n i64) (cr i64) (acc (map i64 (pid Ctl))))
+  -> (map i64 (pid Ctl)) (!io !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((r (add-sprobe sb sid cr)))
+      (if (cdr r)
+        (add-sprobes sb (fx+ sid 1) (fx- n 1) cr (put acc sid (car r)))
+        (error (cat "FAIL: sharded subscribe rejected for sid " (str sid)))))))
+
+;; Publish one commit (prev = tx - 1) on shard across a sharded broker.
+(def- spub ((sb lacr/CdcShardedBroker) (shard i64) (tx i64)) -> bool !actors
+  (lacr/cdc-sharded-publish-commit sb (lacr/make-dbcommitbatch shard tx (fx- tx 1) (list (cat "r" (str tx))))))
+
+;; Publish commits from..to (inclusive) on shard across a sharded broker.
+(def- spub-range ((sb lacr/CdcShardedBroker) (shard i64) (from i64) (to i64)) -> bool !actors
+  (if (fx> from to) t (progn (spub sb shard from) (spub-range sb shard (fx+ from 1) to))))
+
+;; Probe entry: announce the control PID to the driver, then run the forwarding loop.
+(def- probe ((sid i64) (brk (pid lacr/CdcCmd)) (drv (pid Obs))) -> bool (!actors !io)
+  (let (((me (pid Ctl)) (self)))
+    (send drv (ObsCtl sid me))
+    (probe-loop sid brk drv)))
+
+;; Spawn a probe for sid, wait for its control PID, and subscribe it with cr initial credits.
+(def- add-probe ((brk (pid lacr/CdcCmd)) (sid i64) (cr i64)) -> (pair (pid Ctl) bool) (!io !actors)
+  (let* (((drv (pid Obs)) (self))
+         ((p (pid lacr/CdcEvent)) (spawn (lambda () (probe sid brk drv)) nil))
+         ((ctl (pid Ctl)) (recv-match ((ObsCtl s c) :when (fx= s sid) c))))
+    (cons ctl (lacr/cdc-subscribe brk sid p cr))))
+
+;; Spawn probes sid..sid+n-1 and return their control PIDs (sid -> ctl), all subscribed with cr credits.
+(def- add-probes ((brk (pid lacr/CdcCmd)) (sid i64) (n i64) (cr i64) (acc (map i64 (pid Ctl)))) -> (map i64 (pid Ctl))
+  (!io !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((r (add-probe brk sid cr)))
+      (if (cdr r)
+        (add-probes brk (fx+ sid 1) (fx- n 1) cr (put acc sid (car r)))
+        (error (cat "FAIL: subscribe rejected for sid " (str sid)))))))
+
+;; Publish one commit (prev = tx - 1) on shard.
+(def- pub ((brk (pid lacr/CdcCmd)) (shard i64) (tx i64)) -> bool !actors
+  (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch shard tx (fx- tx 1) (list (cat "r" (str tx))))))
+
+;; Publish commits from..to (inclusive) on shard.
+(def- pub-range ((brk (pid lacr/CdcCmd)) (shard i64) (from i64) (to i64)) -> bool !actors
+  (if (fx> from to) t (progn (pub brk shard from) (pub-range brk shard (fx+ from 1) to))))
+
+;; Wait for sid's batch tx on shard; nil on timeout or on any other observation for sid first.
+(def- want-batch ((sid i64) (shard i64) (tx i64)) -> bool !actors
+  (recv-match
+    ((ObsBatch s sh t0) :when (fx= s sid) (and (fx= sh shard) (fx= t0 tx)))
+    ((ObsGap s _ _ _) :when (fx= s sid) nil)
+    ((:after 3000) nil)))
+
+;; Wait for sid's CdcGap; nil on timeout or on a batch first.
+(def- want-gap ((sid i64) (shard i64) (last i64) (target i64)) -> bool !actors
+  (recv-match
+    ((ObsGap s sh ls tgt) :when (fx= s sid) (and (fx= sh shard) (fx= ls last) (fx= tgt target)))
+    ((ObsBatch s _ _) :when (fx= s sid) nil)
+    ((:after 3000) nil)))
+
+;; True when no observation for sid arrives within ms (sticky gap / ignored ack checks).
+(def- quiet ((sid i64) (ms i64)) -> bool !actors
+  (recv-match
+    ((ObsBatch s _ _) :when (fx= s sid) nil)
+    ((ObsGap s _ _ _) :when (fx= s sid) nil)
+    ((:after ms) t)))
+
+;; Every sid in [from, to] receives batch tx on shard.
+(def- all-batch ((from i64) (to i64) (skip (map i64 bool)) (shard i64) (tx i64)) -> bool (!io !actors)
+  (cond
+    ((fx> from to) t)
+    ((has skip from) (all-batch (fx+ from 1) to skip shard tx))
+    ((want-batch from shard tx) (all-batch (fx+ from 1) to skip shard tx))
+    (t (progn (print (cat "missing batch sid=" (str from) " tx=" (str tx))) nil))))
+
+;; Every sid in [from, to] receives every batch tx in [t0, t1] on shard, in order.
+(def- all-range ((from i64) (to i64) (skip (map i64 bool)) (shard i64) (t0 i64) (t1 i64)) -> bool (!io !actors)
+  (if (fx> t0 t1)
+    t
+    (and (all-batch from to skip shard t0) (all-range from to skip shard (fx+ t0 1) t1))))
+
+;; Send CtlCrash to every sid in ks and wait until the broker has had time to process the DOWN notices.
+(def- crash-all ((ks (list i64)) (ctls (map i64 (pid Ctl)))) -> bool !actors
+  (if (null ks)
+    t
+    (let ((c (get ctls (car ks))))
+      (if (null c) nil (progn (send c (CtlCrash)) (crash-all (cdr ks) ctls))))))
+
+;; Mark every sid in ks in the skip map.
+(def- skip-of ((ks (list i64)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null ks) m (skip-of (cdr ks) (put m (car ks) t))))
+
+;; Churn: 40 subscribers (capacity 16 -> 64), crash a scattered third mid-stream, verify survivors stay
+;; contiguous, then re-subscribe crashed sids (slot reuse) and check they start from a clean baseline.
+(def- test-churn () -> bool (!io !actors !try)
+  (let* ((brk (lacr/cdc-broker-start))
+         (ctls (add-probes brk 1 40 1024 (map)))
+         (_p1 (pub-range brk 0 1 5))
+         (ok1 (all-range 1 40 (map) 0 1 5))
+         (dead (list 1 2 7 13 20 21 33 39 40))
+         (_c (crash-all dead ctls))
+         (_w (quiet 0 300))
+         (_p2 (pub-range brk 0 6 10))
+         (ok2 (all-range 1 40 (skip-of dead (map)) 0 6 10))
+         ;; Re-subscribe crashed sids into recycled slots: their baseline is 0, so tx 11 (prev 10) is a gap.
+         (_re (add-probes brk 1 2 1024 (map)))
+         (_re2 (add-probes brk 39 2 1024 (map)))
+         (_p3 (pub brk 0 11))
+         (g1 (want-gap 1 0 0 11))
+         (g40 (want-gap 40 0 0 11))
+         (ok3 (all-batch 3 38 (skip-of (list 7 13 20 21 33) (map)) 0 11))
+         (_s (lacr/cdc-stop brk)))
+    (and (chk "churn-initial-fanout" ok1)
+         (chk "churn-survivors-contiguous-after-swap-remove" ok2)
+         (chk "churn-reused-slot-fresh-baseline-sid1" g1)
+         (chk "churn-reused-slot-fresh-baseline-sid40" g40)
+         (chk "churn-survivors-after-reuse" ok3))))
+
+;; Credits (sids 101..106): exhaustion raises exactly one sticky gap; acks are owner-authenticated (checked on
+;; sid 106, which swap-remove moved into slot 0) and a resync plus credits resumes delivery.
+(def- test-credits () -> bool (!io !actors !try)
+  (let* ((brk (lacr/cdc-broker-start))
+         (ctls (add-probes brk 101 6 2 (map)))
+         (c6 (get ctls 106))
+         (c4 (get ctls 104))
+         (_crash (crash-all (list 101 102) ctls))
+         (_w (quiet 0 300))
+         (_p1 (pub-range brk 0 1 2))
+         (b6 (and (want-batch 106 0 1) (want-batch 106 0 2)))
+         (_p2 (pub brk 0 3))
+         (g6 (want-gap 106 0 2 3))
+         (_p3 (pub-range brk 0 4 6))
+         (sticky (quiet 106 300))
+         ;; sid 104 forges credit and resync acks for sid 106: both must be ignored.
+         (_f (if (null c4) nil (send c4 (CtlForge 106))))
+         (forged-ignored (quiet 106 300))
+         ;; Stale resync (snap 4 < target 6) re-advertises CdcGap(0, 4, 6); a forged resync would have cleared it.
+         (_r1 (if (null c6) nil (send c6 (CtlResync 0 4))))
+         (stale (want-gap 106 0 4 6))
+         (_r2 (if (null c6) nil (send c6 (CtlResync 0 6))))
+         (_cr (if (null c6) nil (send c6 (CtlCredits 5))))
+         (_w2 (quiet 106 200))
+         (_p4 (pub brk 0 7))
+         (resumed (want-batch 106 0 7))
+         ;; Duplicate/late resync ack with no gap pending only fast-forwards: never a spurious gap.
+         (_r3 (if (null c6) nil (send c6 (CtlResync 0 5))))
+         (dup-quiet (quiet 106 300))
+         (_p5 (pub brk 0 8))
+         (after-dup (want-batch 106 0 8))
+         (_s (lacr/cdc-stop brk)))
+    (and (chk "credits-delivered-until-exhausted" b6)
+         (chk "credits-exhausted-gap" g6)
+         (chk "credits-gap-is-sticky" sticky)
+         (chk "credits-forged-acks-ignored" forged-ignored)
+         (chk "credits-stale-resync-readvertises" stale)
+         (chk "credits-resume-after-resync-and-credits" resumed)
+         (chk "credits-duplicate-resync-no-spurious-gap" dup-quiet)
+         (chk "credits-delivery-after-duplicate-resync" after-dup))))
+
+;; Shards (sids 201..203): a resync acked before a shard has a column seeds its baseline, sweeps open columns,
+;; and per-shard columns stay independent across table relayouts.
+(def- test-shards () -> bool (!io !actors !try)
+  (let* ((brk (lacr/cdc-broker-start))
+         (ctls (add-probes brk 201 3 1024 (map)))
+         (c2 (get ctls 202))
+         (_r (if (null c2) nil (send c2 (CtlResync 7 40))))
+         (_w (quiet 202 200))
+         (_p1 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 7 41 40 (list "x"))))
+         (seeded (want-batch 202 7 41))
+         (unseeded1 (want-gap 201 7 0 41))
+         (unseeded3 (want-gap 203 7 0 41))
+         (_p2 (pub-range brk 0 1 3))
+         (shard0 (all-range 201 203 (map) 0 1 3))
+         (_sw (lacr/cdc-watermark-sweep brk 9 5))
+         (sweep-new (and (want-gap 201 9 0 5) (want-gap 202 9 0 5) (want-gap 203 9 0 5)))
+         (_p3 (pub brk 0 4))
+         (shard0b (all-batch 201 203 (map) 0 4))
+         (_s (lacr/cdc-stop brk)))
+    (and (chk "shards-pre-column-resync-seeds-baseline" seeded)
+         (chk "shards-unseeded-first-gap" unseeded1)
+         (chk "shards-unseeded-last-gap" unseeded3)
+         (chk "shards-independent-column-0" shard0)
+         (chk "shards-sweep-opens-column" sweep-new)
+         (chk "shards-column-0-after-growth" shard0b))))
+
+;; Cap (sids 1001..2024, 3000): 1024 subscribers fill the table, the 1025th and duplicate sids are rejected,
+;; and a crash frees a slot that a newcomer reuses with a fresh baseline.
+(def- test-cap () -> bool (!io !actors !try)
+  (let* ((brk (lacr/cdc-broker-start))
+         (ctls (add-probes brk 1001 1024 1024 (map)))
+         (over (add-probe brk 3000 1024))
+         (dup (add-probe brk 1005 1024))
+         (_p1 (pub brk 0 1))
+         (full (all-batch 1001 2024 (map) 0 1))
+         (_c (crash-all (list 1512) ctls))
+         (_w (quiet 0 300))
+         (again (add-probe brk 3001 1024))
+         (_p2 (pub brk 0 2))
+         (rest (all-batch 1001 2024 (skip-of (list 1512) (map)) 0 2))
+         (newcomer (want-gap 3001 0 0 2))
+         (_s (lacr/cdc-stop brk)))
+    (and (chk "cap-1025th-rejected" (not (cdr over)))
+         (chk "cap-duplicate-sid-rejected" (not (cdr dup)))
+         (chk "cap-full-fanout" full)
+         (chk "cap-slot-freed-by-crash" (cdr again))
+         (chk "cap-fanout-after-reuse" rest)
+         (chk "cap-newcomer-fresh-baseline" newcomer))))
+
+;; Sharded fanout: 4 relay shards, 32 subscribers spanning negative and zero sids, churn, reuse, and sweep.
+(def- test-sharded-fanout () -> bool (!io !actors !try)
+  (let* ((sb (lacr/cdc-broker-start-sharded 4))
+         (ctls (add-sprobes sb -31 32 1024 (map)))
+         (_p1 (spub-range sb 0 1 5))
+         (ok1 (all-range -31 0 (map) 0 1 5))
+         (dead (list -31 -23 -15 -7 -1 0))
+         (_c (crash-all dead ctls))
+         (_w (quiet 9999 300))
+         (_p2 (spub-range sb 0 6 10))
+         (ok2 (all-range -31 0 (skip-of dead (map)) 0 6 10))
+         (_re (add-sprobe sb -31 1024))
+         (_re2 (add-sprobe sb 0 1024))
+         (_p3 (spub sb 0 11))
+         (g-neg (want-gap -31 0 0 11))
+         (g-zero (want-gap 0 0 0 11))
+         (ok3 (all-batch -30 -2 (skip-of (list -23 -15 -7) (map)) 0 11))
+         (_sw (lacr/cdc-sharded-watermark-sweep sb 5 7))
+         (g-sw (and (want-gap -31 5 0 7) (want-gap 0 5 0 7)))
+         (_s (lacr/cdc-sharded-stop sb)))
+    (and (chk "sharded-initial-fanout" ok1)
+         (chk "sharded-survivors-after-churn" ok2)
+         (chk "sharded-reused-neg-sid-gap" g-neg)
+         (chk "sharded-reused-zero-sid-gap" g-zero)
+         (chk "sharded-survivors-after-reuse" ok3)
+         (chk "sharded-watermark-sweep" g-sw))))
+
+;; Sharded slow-consumer resync: credit exhaustion, forged-ack rejection, stale resync, and clean resumption.
+(def- test-sharded-resync () -> bool (!io !actors !try)
+  (let* ((sb (lacr/cdc-broker-start-sharded 4))
+         (ctls (add-sprobes sb 501 8 2 (map)))
+         (c5 (get ctls 505))
+         (c2 (get ctls 502))
+         (_p1 (spub-range sb 0 1 2))
+         (b5 (and (want-batch 505 0 1) (want-batch 505 0 2)))
+         (_p2 (spub sb 0 3))
+         (g5 (want-gap 505 0 2 3))
+         (_p3 (spub-range sb 0 4 6))
+         (sticky (quiet 505 200))
+         (_f (if (null c2) nil (send c2 (CtlForge 505))))
+         (forged (quiet 505 200))
+         (_r1 (if (null c5) nil (send c5 (CtlResync 0 4))))
+         (stale (want-gap 505 0 4 6))
+         (_r2 (if (null c5) nil (send c5 (CtlResync 0 6))))
+         (_cr (if (null c5) nil (send c5 (CtlCredits 4))))
+         (_w (quiet 505 150))
+         (_p4 (spub sb 0 7))
+         (resumed (want-batch 505 0 7))
+         (_s (lacr/cdc-sharded-stop sb)))
+    (and (chk "sharded-resync-initial" b5)
+         (chk "sharded-resync-gap" g5)
+         (chk "sharded-resync-sticky" sticky)
+         (chk "sharded-resync-forged-ignored" forged)
+         (chk "sharded-resync-stale-readvertised" stale)
+         (chk "sharded-resync-resumed" resumed))))
+
+;; Every sid in [from, to] receives CdcGap(shard, last, target).
+(def- all-gap ((from i64) (to i64) (shard i64) (last i64) (target i64)) -> bool (!io !actors)
+  (cond
+    ((fx> from to) t)
+    ((want-gap from shard last target) (all-gap (fx+ from 1) to shard last target))
+    (t (progn (print (cat "missing gap sid=" (str from) " shard=" (str shard))) nil))))
+
+;; Fan-out pass constants (sids 401..430): the shared event, per-pass column and credit row offsets of shard
+;; column 1, and the capacity they derive from stay exact when a relayout (16 -> 32 slots) lands between commits,
+;; on both columns: old slots keep their baselines, newcomers gap from 0, and only sid 411's credits run out.
+(def- test-fan-pass () -> bool (!io !actors !try)
+  (let* ((brk (lacr/cdc-broker-start))
+         (_a (add-probes brk 401 10 1024 (map)))
+         (_b (add-probe brk 411 3))
+         (_p1 (pub brk 0 1))
+         (c0 (all-batch 401 411 (map) 0 1))
+         (_p2 (pub brk 5 1))
+         (c1 (all-batch 401 411 (map) 5 1))
+         (_grow (add-probes brk 412 19 1024 (map)))
+         (_p3 (pub brk 5 2))
+         (old1 (all-batch 401 411 (map) 5 2))
+         (new1 (all-gap 412 430 5 0 2))
+         (_p4 (pub brk 0 2))
+         (old0 (all-batch 401 410 (map) 0 2))
+         (dry (want-gap 411 0 1 2))
+         (new0 (all-gap 412 430 0 0 2))
+         (_s (lacr/cdc-stop brk)))
+    (and (chk "fan-pass-column-0" c0)
+         (chk "fan-pass-column-1-opened" c1)
+         (chk "fan-pass-column-1-after-relayout" old1)
+         (chk "fan-pass-column-1-newcomers-gap" new1)
+         (chk "fan-pass-column-0-after-relayout" old0)
+         (chk "fan-pass-credits-exhausted-after-relayout" dry)
+         (chk "fan-pass-column-0-newcomers-gap" new0))))
+
+;; Run every CdcBroker stress scenario; exit code 42 on success.
+(def main () -> i64 (!io !actors !try)
+  (if (and (test-churn) (test-credits) (test-shards) (test-cap)
+           (test-sharded-fanout) (test-sharded-resync) (test-fan-pass))
+    (progn (print "ALL CDC PERF TABLE TESTS PASSED!") 42)
+    1))

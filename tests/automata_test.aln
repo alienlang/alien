@@ -1,0 +1,248 @@
+;;; Deterministic independent oracles for all four library byte automata.
+(import result :as r)
+(import suffix_array :as sa)
+(import fm_index :as fm)
+(import aho_corasick :as ac)
+(import fst :as fst)
+
+;; Treats a rejection of a valid fixture as a test failure, not an oracle result.
+(def (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Includes the case identifier in any first mismatch.
+(def- check ((pass bool) (area str) (i i64)) -> bool
+  (if pass t (error (cat area " case " (str i)))))
+
+;; Fixed-width PRNG, identical on both architectures and independent of GC mode.
+(def- next-rng ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Biasing the alphabet lets random fixtures also exercise long repeated prefixes.
+(def- random-bytes ((x i64) (n i64) (alphabet i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((y (next-rng x)))
+      (random-bytes y (fx- n 1) alphabet (strbuf-push-byte! out (fxmod (fxshr y 16) alphabet))))))
+
+;; Generates the requested periodic worst case without repeated concatenation.
+(def- periodic ((pattern str) (n i64) (i i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (periodic pattern n (fx+ i 1) (strbuf-push-byte! out (byte pattern (fxmod i (len pattern)))))))
+
+;; Includes every possible byte exactly once, in increasing order.
+(def- all-bytes ((i i64) (out !strbuf)) -> str
+  (if (fx= i 256) (strbuf-to-str out) (all-bytes (fx+ i 1) (strbuf-push-byte! out i))))
+
+;; Fibonacci words force repeated LMS names and exercise the reduced recursion.
+(def- fib-word ((a str) (b str) (steps i64)) -> str
+  (if (fx= steps 0) a (fib-word b (cat b a) (fx- steps 1))))
+
+;; Direct oracle LCP comparison never reuses the preceding pair's result.
+(def- naive-lcp ((s str) (a i64) (b i64) (h i64)) -> i64
+  (if (and (fx< a (len s)) (fx< b (len s)) (fx= (byte s a) (byte s b)))
+    (naive-lcp s (fx+ a 1) (fx+ b 1) (fx+ h 1)) h))
+
+;; The oracle compares complete suffixes, with the shorter suffix first on ties.
+(def- suffix-before ((s str) (a i64) (b i64)) -> bool
+  (let* ((h (naive-lcp s a b 0)) (i (fx+ a h)) (j (fx+ b h)))
+    (or (fx= i (len s)) (and (fx< j (len s)) (fx< (byte s i) (byte s j))))))
+
+;; Plain insertion sort is independent of buckets, LMS names and induced sorting.
+(def- insert-suffix ((s str) (i i64) (xs (list i64)) (seen (list i64))) -> (list i64)
+  (if (or (null xs) (suffix-before s i (car xs))) (append (reverse seen) (cons i xs))
+    (insert-suffix s i (cdr xs) (cons (car xs) seen))))
+
+;; Inserts every offset, including the sentinel, once to pin permutation as well as order.
+(def- naive-sa ((s str) (i i64) (xs (list i64))) -> (list i64)
+  (if (fx< i 0) xs (naive-sa s (fx- i 1) (insert-suffix s i xs nil))))
+
+;; Compares every row and its independently computed LCP.
+(def- sa-rows ((s str) (expected (list i64)) (order i32-vec) (lcp i32-vec) (i i64) (prior i64)) -> bool
+  (if (null expected) (fx= i (len order))
+    (and (fx= (i32-vec-ref order i) (car expected))
+         (fx= (i32-vec-ref lcp i) (if (fx= i 0) 0 (naive-lcp s (car expected) prior 0)))
+         (sa-rows s (cdr expected) order lcp (fx+ i 1) (car expected)))))
+
+;; SA and LCP must agree with the naive result at every row.
+(def- sa-case ((s str) (id i64)) -> bool
+  (let ((idx (ok (sa/sa-build s)))) (check (sa-rows s (naive-sa s (len s) nil) (sa/sa-order idx) (sa/sa-lcp idx) 0 0) "SA/LCP" id)))
+
+;; Long periodic inputs have a closed-form suffix order and LCP, avoiding a quadratic test itself.
+(def- periodic-rows ((a i32-vec) (lcp i32-vec) (i i64) (n i64) (step i64)) -> bool
+  (if (fx> i n) t
+    (let* ((first (fx/ n step))
+           (p (cond ((fx= i 0) n) ((fx<= i first) (fx- n (fx* i step))) (t (fx- (fx- n 1) (fx* 2 (fx- i (fx+ first 1)))))))
+           (h (cond ((fx<= i 1) 0) ((fx<= i first) (fx* (fx- i 1) step)) ((fx= i (fx+ first 1)) 0)
+                    (t (fx- (fx* 2 (fx- i (fx+ first 1))) 1)))))
+      (and (fx= p (i32-vec-ref a i)) (fx= h (i32-vec-ref lcp i)) (periodic-rows a lcp (fx+ i 1) n step)))))
+
+;; Pins scale on repeated data, where direct suffix comparison is most expensive.
+(def- sa-scale ((p str)) -> bool
+  (let* ((n 10000) (idx (ok (sa/sa-build (periodic p n 0 (strbuf-new n))))))
+    (check (periodic-rows (sa/sa-order idx) (sa/sa-lcp idx) 0 n (len p)) "periodic SA/LCP" (len p))))
+
+;; Compares short randomized strings across both small and full-byte alphabets.
+(def- sa-random ((i i64)) -> bool
+  (if (fx= i 600) t
+    (let* ((n (fxmod (fx* i 39) 97)) (alphabet (if (fx= (fxand i 1) 0) 3 256)))
+      (and (sa-case (random-bytes i n alphabet (strbuf-new n)) i) (sa-random (fx+ i 1))))))
+
+;; Brute-force exact matching enumerates text offsets, independent of either index.
+(def- exact-offsets ((s str) (p str) (i i64) (end i64) (out (list i64))) -> (list i64)
+  (if (fx< i end) out
+    (exact-offsets s p (fx- i 1) end (if (string-eq-at s i p) (cons i out) out))))
+
+;; The explicit row comparison also checks ascending order and no extra offsets.
+(def- offset-equal ((v i32-vec) (xs (list i64)) (i i64)) -> bool
+  (if (null xs) (fx= i (len v))
+    (and (fx< i (len v)) (fx= (i32-vec-ref v i) (car xs)) (offset-equal v (cdr xs) (fx+ i 1)))))
+
+;; Query variants include empty, sampled literal, random bytes, and queries beyond the text.
+(def- exact-queries ((s str) (a sa/SuffixArray) (f fm/FmIndex) (g fm/FmIndex) (seed i64) (q i64)) -> bool
+  (if (fx= q 20) t
+    (let* ((n (len s)) (p (fxmod (fxshr (next-rng (fx+ seed q)) 9) (fx+ n 1)))
+           (width (fxmod (fx+ seed q) 11)) (end (if (fx< (fx+ p width) n) (fx+ p width) n))
+           (key (cond ((fx= q 0) "") ((fx= q 1) (cat s "x")) ((fx= (fxand q 1) 0) (sub s p end))
+                      (t (random-bytes (fx+ seed q) width 7 (strbuf-new width)))))
+           (xs (exact-offsets s key (fx- n (len key)) 0 nil)) (count (len xs)))
+      (and (check (and (fx= count (fm/fm-count f key)) (fx= count (fm/fm-count g key)) (fx= count (sa/sa-count a key))
+                       (offset-equal (ok (fm/fm-locate f key)) xs 0) (offset-equal (ok (fm/fm-locate g key)) xs 0)
+                       (offset-equal (ok (sa/sa-locate a key)) xs 0)) "FM search" (fx+ (fx* seed 20) q))
+           (exact-queries s a f g seed (fx+ q 1))))))
+
+;; Exercise both sides of the primary row, checkpoint boundaries, and samples beyond the first block.
+(def- fm-cases ((i i64)) -> bool
+  (if (fx= i 128) t
+    (let* ((n (fxmod (fx* i 131) 581))
+           (s (random-bytes i n (if (fx= (fxand i 3) 0) 256 7) (strbuf-new n)))
+           (a (ok (sa/sa-build s))) (f (ok (fm/fm-build s))) (blob (ok (fm/fm-encode f))) (g (ok (fm/fm-decode blob))))
+      (and (check (equal blob (ok (fm/fm-encode g))) "FM canonical snapshot" i)
+           (exact-queries s a f g i 0) (fm-cases (fx+ i 1))))))
+
+;; Pins exact tuples, not just aggregate counts, without depending on the AcMatch struct layout.
+(def- ac-span ((hit ac/AcMatch) (start i64) (end i64) (id i64)) -> bool
+  (and (fx= start (ac/acmatch-start hit)) (fx= end (ac/acmatch-end hit)) (fx= id (ac/acmatch-pat-id hit))))
+
+;; Checks every pattern at this (end,length), in ID order, against the actual next tuple.
+(def- ac-width ((s str) (patterns (list str)) (end i64) (width i64) (id i64) (hits (list ac/AcMatch))) -> (list ac/AcMatch)
+  (if (null patterns) hits
+    (let* ((p (car patterns)) (start (fx- end width))
+           (hit (and (fx= width (len p)) (fx>= start 0) (string-eq-at s start p))))
+      (if hit
+        (if (and (not (null hits)) (ac-span (car hits) start end id))
+          (ac-width s (cdr patterns) end width (fx+ id 1) (cdr hits)) (error "AC missing or misordered overlapping tuple"))
+        (ac-width s (cdr patterns) end width (fx+ id 1) hits)))))
+
+;; Brute force all ends and nonempty lengths; each case's longest input pattern is six bytes.
+(def- ac-ends ((s str) (patterns (list str)) (i i64) (width i64) (hits (list ac/AcMatch))) -> bool
+  (cond ((fx> i (len s)) (null hits))
+        ((fx= width 0) (ac-ends s patterns (fx+ i 1) 6 hits))
+        (t (ac-ends s patterns i (fx- width 1) (ac-width s patterns i width 0 hits)))))
+
+;; Finds the longest pattern at one start by scanning the unsorted source list.
+(def- naive-best ((s str) (p (list str)) (start i64) (i i64) (best i64) (width i64)) -> i64
+  (if (null p) (fxor (fxshl width 16) best)
+    (let ((n (len (car p))))
+      (if (and (fx> n width) (fx<= (fx+ start n) (len s)) (string-eq-at s start (car p)))
+        (naive-best s (cdr p) start (fx+ i 1) i n) (naive-best s (cdr p) start (fx+ i 1) best width)))))
+
+;; A separate greedy oracle skips only the two endpoints proven by the winning pattern.
+(def- ac-left ((s str) (p (list str)) (i i64) (hits (list ac/AcMatch))) -> bool
+  (if (fx= i (len s)) (null hits)
+    (let* ((w (naive-best s p i 0 0 0)) (n (fxshr w 16)) (end (fx+ i n)))
+      (if (fx= n 0) (ac-left s p (fx+ i 1) hits)
+        (and (not (null hits)) (ac-span (car hits) i end (fxand w 65535)) (ac-left s p end (cdr hits)))))))
+
+;; Perturbs pattern topology along with corpora while keeping a permanent overlap/duplicate/empty nucleus.
+(def- ac-cases ((i i64)) -> bool
+  (if (fx= i 1024) t
+    (let* ((n (fxmod (fx* i 17) 65)) (s (random-bytes i n 3 (strbuf-new n)))
+           (p (list "a" "ab" "bc" "abc" "b" "ab" "" "aaaaaa" (sub s 0 (if (fx< n 6) n 6))
+                    (random-bytes (fx+ i 334) 2 3 (strbuf-new 2)) (bytes-byte (fxand i 255))))
+           (text (cat "ababccabc" s "aaaaaabc")) (m (ok (ac/ac-compile p))) (hits (ok (ac/ac-find-all m text))))
+      (and (check (and (ac-ends text p 1 6 hits) (fx= (len hits) (ok (ac/ac-count m text)))
+                       (ac-left text p 0 (ok (ac/ac-find-leftmost-longest m text)))) "AC" i)
+           (ac-cases (fx+ i 1))))))
+
+;; Numeric IDs and unsigned-byte key order coincide in this fixed-width dictionary.
+(def- word ((i i64)) -> str
+  (cat (bytes-byte (fx+ 97 (fxand (fxshr i 12) 15))) (bytes-byte (fx+ 97 (fxand (fxshr i 8) 15)))
+       (bytes-byte (fx+ 97 (fxand (fxshr i 4) 15))) (bytes-byte (fx+ 97 (fxand i 15)))))
+
+;; Builds a 5,000-word dictionary without depending on implementation sorting.
+(def- words ((i i64) (out (!vec (pair str i64)))) -> (vec (pair str i64))
+  (if (fx= i (len out)) out (words (fx+ i 1) (put out i (cons (word i) i)))))
+
+;; The oracle stores the entire DP row in a fixnum with four bits per column; it never prunes.
+(def- dp-cols ((p str) (b i64) (row i64) (j i64) (left i64) (out i64)) -> i64
+  (if (fx> j (len p)) out
+    (let* ((shift (fxshl j 2)) (up (fx+ 1 (fxand (fxshr row shift) 15)))
+           (diag (fx+ (fxand (fxshr row (fx- shift 4)) 15) (if (fx= b (byte p (fx- j 1))) 0 1)))
+           (ins (fx+ left 1)) (y (if (fx< up diag) up diag)) (d (if (fx< y ins) y ins)))
+      (dp-cols p b row (fx+ j 1) d (fxor out (fxshl d shift))))))
+
+;; Unbanded Wagner-Fischer recurrence visits every row and every column.
+(def- dp-rows ((s str) (p str) (i i64) (row i64)) -> i64
+  (if (fx= i (len s)) (fxand (fxshr row (fxshl (len p) 2)) 15)
+    (let ((k (fx+ i 1))) (dp-rows s p k (dp-cols p (byte s i) row 1 k k)))))
+
+;; Initial row is D(0,j)=j for j=0..6, enough for all generated queries.
+(def- edit-distance ((s str) (p str)) -> i64 (dp-rows s p 0 106181136))
+
+;; Drops an expected matching head; a candidate with a wrong distance is also a failure.
+(def- hit-next ((hits (list (fst/FstHit i64))) (e (pair str i64)) (dist i64)) -> (list (fst/FstHit i64))
+  (if (null hits) (error "FST omitted fuzzy hit")
+    (let ((h (car hits)))
+      (if (and (equal (fst/fsthit-key h) (car e)) (fx= (fst/fsthit-value h) (cdr e)) (fx= (fst/fsthit-distance h) dist))
+        (cdr hits) (error "FST fuzzy hit differs from full DP")))))
+
+;; One complete dictionary scan checks all radii, independent of trie topology and pruning.
+(def- dp-scan ((xs (vec (pair str i64))) (p str) (i i64) (h0 (list (fst/FstHit i64))) (h1 (list (fst/FstHit i64)))
+                (h2 (list (fst/FstHit i64)))) -> bool
+  (if (fx= i (len xs)) (and (null h0) (null h1) (null h2))
+    (let* ((e (at xs i)) (d (edit-distance (car e) p)))
+      (dp-scan xs p (fx+ i 1) (if (fx= d 0) (hit-next h0 e d) h0)
+        (if (fx<= d 1) (hit-next h1 e d) h1) (if (fx<= d 2) (hit-next h2 e d) h2)))))
+
+;; Compares the complete sorted prefix result to a literal predicate on every dictionary entry.
+(def- prefix-scan ((xs (vec (pair str i64))) (p str) (i i64) (hits (list (pair str i64)))) -> bool
+  (if (fx= i (len xs)) (null hits)
+    (let ((e (at xs i)))
+      (if (string-eq-at (car e) 0 p)
+        (and (not (null hits)) (equal (car hits) e) (prefix-scan xs p (fx+ i 1) (cdr hits)))
+        (prefix-scan xs p (fx+ i 1) hits)))))
+
+;; Verifies the complete exact map, including payloads and a non-key sharing a live path.
+(def- exact-map ((m (fst/Fst i64)) (i i64)) -> bool
+  (if (fx= i 5000) (match (fst/fst-get m "aaa") ((r/None) t) ((r/Some _) nil))
+    (match (fst/fst-get m (word i)) ((r/None) nil) ((r/Some v) (and (fx= i v) (exact-map m (fx+ i 1)))))))
+
+;; Generates exact, insertion, deletion, substitution and adjacent transposition queries.
+(def- fuzzy-query ((w str) (i i64)) -> str
+  (case (fxmod i 7)
+    ((0) w) ((1) (cat (sub w 0 2) "z" (sub w 2 4))) ((2) (sub w 1 4))
+    ((3) (cat (bytes-byte 255) (sub w 1 4))) ((4) (cat (sub w 1 2) (sub w 0 1) (sub w 2 4)))
+    ((5) "") (else (cat "xy" w))))
+
+;; Validates 500 queries over all 5,000 keys, with three radii and a full prefix oracle each time.
+(def- fst-cases ((m (fst/Fst i64)) (xs (vec (pair str i64))) (i i64)) -> bool
+  (if (fx= i 500) t
+    (let* ((key (word (fxmod (fx* i 73) 5000))) (p (fuzzy-query key i)) (prefix (sub key 0 (fxmod i 5))))
+      (and (check (dp-scan xs p 0 (ok (fst/fst-fuzzy-search m p 0)) (ok (fst/fst-fuzzy-search m p 1))
+                    (ok (fst/fst-fuzzy-search m p 2))) "FST full DP" i)
+           (check (prefix-scan xs prefix 0 (ok (fst/fst-prefix m prefix))) "FST prefix" i)
+           (fst-cases m xs (fx+ i 1))))))
+
+;; Provides exact parity output after each independent result has been checked.
+(def main () -> str
+  (let* ((xs (words 0 (vec-make 5000 (cons "" 0)))) (m (ok (fst/fst-build xs))))
+    (if (and (sa-case "" 600) (sa-case "a" 601) (sa-case "banana" 602)
+             (sa-case (fib-word "a" "ab" 10) 603) (sa-case (all-bytes 0 (strbuf-new 256)) 604)
+             (sa-case "ACGTTGCAACGGGAGTTAACCGT" 605) (sa-case "(def main () (append (list 1) nil))" 606)
+             (sa-scale "a") (sa-scale "ab") (sa-random 0)
+             (check (equal (ok (sa/sa-longest-repeated-substring (ok (sa/sa-build "banana")))) "ana") "longest repeat" 0)
+             (fm-cases 0) (ac-cases 0)
+             (check (equal (ok (ac/ac-replace-all (ok (ac/ac-compile (list "a" "ab" "ab" "" "bc" "abc")))
+                                  "a-abc-ab-bc" (vec "A" "B" "C" "!" "D" "E"))) "A-E-B-D") "AC replace" 0)
+             (check (exact-map m 0) "FST exact" 0) (fst-cases m xs 0))
+      "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED"
+      (error "automata: unexpected false oracle"))))

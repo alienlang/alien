@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12 merge review Core-C1: closed-world guard elision rebuilds a `def-` body from the struct guard
+;; info stored in def field 12. That slot used to hold the body BEFORE the return guard was wrapped around
+;; it, so eliding a proven struct parameter guard silently erased the singleton / `(? 'sym)` / `(or ...)`
+;; RETURN guard with it and a wrong symbol flowed out unchecked. Every shape must still trap on `'delete`.
+(struct Box (v i64))
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def dyn ((x any)) -> any x)
+(def- m1 ((b Box) (s any)) -> 'get (dyn s))
+(def- m2 ((b Box) (s any)) -> (? 'get) (dyn s))
+(def- m3 ((b Box) (s any)) -> (or 'get 'post) (dyn s))
+(def main () !try
+  (let ((b (make-Box 1)))
+    (list (m1 b 'get) (rt-msg (xa-try (lambda () (m1 b 'delete))))
+          (m2 b nil) (rt-msg (xa-try (lambda () (m2 b 'delete))))
+          (m3 b 'post) (rt-msg (xa-try (lambda () (m3 b 'delete)))))))

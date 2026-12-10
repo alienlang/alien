@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B review: pack-dyn inside a template checks that the operand's type variable carries the trait.
+
+(trait (Show s) (show-v ((x s)) -> i64))
+(trait (Source s !e) (read-v ((x s)) -> i64 !e))
+(def (bad-pack a :where (Show a)) ((x a)) -> (dyn Source) (pack-dyn Source x))
+(def main () -> i64 0)

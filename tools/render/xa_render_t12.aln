@@ -1,0 +1,422 @@
+;;; xa_render_t12.aln -- Wave-T12 surface types shared by every render target
+;;;
+;;; Three features whose recognition must be identical in all eight views:
+;;;   #4 singleton symbol literal types   'ok, (or 'get 'post 'put 'delete)
+;;;   #5 polymorphic length-indexed vecs  (def (dot N) ((a (f64-vec N)) ...) ...)
+;;;   #6 refinement types                 (type Port (i64 p (and (>= p 1) (<= p 65535))))
+
+;;; ============================================================================
+;;; Wave-T12 #4: singleton symbol literal types
+;;; ============================================================================
+
+;; Recognize a singleton symbol literal in type position (the reader delivers `'ok` as `(quote ok)`),
+;; the type whose only inhabitant is that symbol; `'nil` and `'t` stay literals, never types.
+(def xar-t12-sym-lit-p (ty) -> bool
+  (and (pairp ty) (xar-proper-list-p ty) (pairp (cdr ty)) (null (cddr ty))
+       (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
+       (equal (str (car ty)) "quote")
+       (symbolp (cadr ty)) (not (null (cadr ty))) (not (eq (cadr ty) t))))
+
+;; Case-normalized member name of a singleton symbol literal, since Alien symbols are
+;; case-insensitive and every target spells the member in one canonical casing.
+(def xar-t12-sym-lit-name (ty) -> str
+  (string-downcase (str (cadr ty))))
+
+;; Walk a flattened union's alternatives, giving up as soon as one is not a singleton symbol literal
+;; so a mixed union such as `(or 'ok str)` still renders member by member.
+(def- xar-t12-sym-names-loop (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp xs) (xar-t12-sym-lit-p (car xs)))
+     (xar-t12-sym-names-loop (cdr xs) (cons (xar-t12-sym-lit-name (car xs)) acc)))
+    (t nil)))
+
+;; Member names of a closed union whose every alternative is a singleton, nil otherwise.
+(def xar-t12-sym-union-names (xs)
+  (if (xar-proper-list-p xs) (xar-t12-sym-names-loop xs nil) nil))
+
+;; Join member names back into their Alien spelling (`'get | 'post`) for the targets that keep the
+;; closed member list in a provenance comment.
+(def- xar-t12-sym-tick-join (names acc)
+  (if (null names)
+    (string-join (reverse acc) " | ")
+    (xar-t12-sym-tick-join (cdr names) (cons (cat "'" (car names)) acc))))
+
+;; `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
+(def xar-t12-sym-cmt (names) -> str
+  (cat " /* " (xar-sanitize-comment (xar-t12-sym-tick-join names nil) t) " */"))
+
+;; Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
+;; TypeScript/JavaScript literal unions both need.
+(def- xar-t12-sym-quoted-join (names (sep str) acc)
+  (if (null names)
+    (string-join (reverse acc) sep)
+    (xar-t12-sym-quoted-join (cdr names) sep (cons (xar-escape-str (car names)) acc))))
+
+;; Render a closed singleton union for Python (`Literal[...]`), TypeScript and JavaScript (literal
+;; string unions, matching how both already spell `sym`) or Rust (`Symbol` plus the member comment).
+(def xar-t12-sym-union-str (names (lang str)) -> str
+  (cond
+    ((equal lang "py") (cat "Literal[" (xar-t12-sym-quoted-join names ", " nil) "]"))
+    ((equal lang "ts") (xar-t12-sym-quoted-join names " | " nil))
+    ((equal lang "js")
+     (if (null (cdr names))
+       (xar-t12-sym-quoted-join names " | " nil)
+       (cat "(" (xar-t12-sym-quoted-join names " | " nil) ")")))
+    (t (cat "Symbol" (xar-t12-sym-cmt names)))))
+
+;; Go and C++20 both model an Alien symbol as `AlSym`, so a closed singleton union keeps that type
+;; and carries its member list in a comment.
+(def xar-t12-sym-union-alsym (names) -> str
+  (cat "AlSym" (xar-t12-sym-cmt names)))
+
+;; Erlang is the one target whose type language carries singleton symbols natively: a closed union of
+;; singletons is an atom union in its `-type` / `-spec`.
+(def xar-t12-sym-union-erl (names kw acc) -> str
+  (if (null names)
+    (string-join (reverse acc) " | ")
+    (xar-t12-sym-union-erl (cdr names) kw (cons (xar-erl-atom-ident (car names) kw) acc))))
+
+;;; ============================================================================
+;;; Wave-T12 #5: polymorphic length-indexed vectors
+;;; ============================================================================
+
+;; Recognize a declared header length variable in a vector annotation's length slot: a bare symbol
+;; the enclosing generic header introduced, as opposed to today's integer literal length.
+(def xar-t12-len-var-p (x stbl tpset) -> bool
+  (and (symbolp x) (not (null x)) (not (eq x t))
+       (let ((nm (string-downcase (str x))))
+         (or (and (not (null tpset)) (has tpset nm))
+             (xar-all-tparams-has-p nm stbl)))))
+
+;; Symbolic or compound linear length of `(vec T L)` / `(pvec T L)`, or "" when none.
+(def xar-t12-vec-tail-len-sym (args stbl tpset) -> str
+  (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
+    (let ((slot (cadr args)))
+      (cond
+        ((xar-t12-len-var-p slot stbl tpset) (str slot))
+        ((xar-t21-compound-len-p slot stbl tpset) (xar-t21-len-raw-str slot))
+        (t "")))
+    ""))
+
+;; Symbolic or compound linear length of a packed `(f64-vec L)`-style annotation, or "" when none.
+(def xar-t12-prim-vec-len-sym (args stbl tpset) -> str
+  (if (and (pairp args) (null (cdr args)))
+    (let ((slot (car args)))
+      (cond
+        ((xar-t12-len-var-p slot stbl tpset) (str slot))
+        ((xar-t21-compound-len-p slot stbl tpset) (xar-t21-len-raw-str slot))
+        (t "")))
+    ""))
+
+;; `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
+(def xar-t12-len-cmt-s ((s str)) -> str
+  (cat " /* len=" (xar-sanitize-comment s t) " */"))
+
+;; Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
+(def xar-t12-len-ident ((s str) kw) -> str
+  (xar-t21-len-ident s kw))
+
+;; Python, JavaScript, TypeScript and Rust spelling of a vector whose length is a header length
+;; variable: erasable everywhere, so only the provenance tag each target can carry survives.
+(def xar-t12-sym-len-str ((base str) (elem str) (ts-arr str) (slen str) (lang str) (packed bool)) -> str
+  (let ((unsized (if packed base (cat "Vec<" elem ">"))))
+    (cond
+      ((equal lang "py")
+       (cat "Annotated[" (if packed base (cat "list[" elem "]")) ", " (xar-escape-str slen) "]"))
+      ((equal lang "js") (if packed base (cat "Array<" elem ">")))
+      ((equal lang "ts") (cat (if packed base ts-arr) (xar-t12-len-cmt-s slen)))
+      (t (cat unsized (xar-t12-len-cmt-s slen))))))
+
+;; Signature forms of a declaration (its parameter list and any `-> R`), the only places a length
+;; variable may be used, so a same-named body local can never be mistaken for one.
+(def- xar-t12-sig-forms (form)
+  (if (not (and (pairp (cdr form)) (pairp (cddr form))))
+    nil
+    (let* ((params (car (cddr form)))
+           (rest (cdr (cddr form)))
+           (has-ret (and (pairp rest) (symbolp (car rest)) (eq (car rest) '->) (pairp (cdr rest)))))
+      (if has-ret (list params (cadr rest)) (list params)))))
+
+;; Split a form into its length slot (nil when it is not a length-indexed vector) and the subforms
+;; still to walk, so `(f64-vec N)` and `(f64-vec (+ M N))` never file length variables as ordinary type uses.
+(def- xar-t12-split-len-slot (f)
+  (bind (_isb hn) (xar-strip-bang (string-downcase (str (car f))))
+    (let ((args (cdr f)))
+      (cond
+        ((and (xar-prim-vec-head-p hn) (pairp args) (null (cdr args))
+              (or (symbolp (car args)) (xar-t21-len-shape-p (car args))))
+         (values (car args) nil))
+        ((and (or (equal hn "vec") (equal hn "pvec"))
+              (pairp args) (pairp (cdr args)) (null (cddr args))
+              (or (symbolp (cadr args)) (xar-t21-len-shape-p (cadr args))))
+         (values (cadr args) (list (car args))))
+        (t (values nil f))))))
+
+;; Collect the lowercased symbols a signature uses as a vector length and the ones it uses anywhere
+;; else, the two sets that separate a length variable from an ordinary type variable.
+(def- xar-t12-scan-loop (stk lens others)
+  (if (null stk)
+    (values lens others)
+    (let ((f (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp f) (not (null f)) (not (eq f t)))
+         (xar-t12-scan-loop rem lens (put others (string-downcase (str f)) t)))
+        ((not (and (pairp f) (xar-proper-list-p f) (symbolp (car f)) (not (null (car f))) (not (eq (car f) t))))
+         (xar-t12-scan-loop (if (pairp f) (xar-push-list-rev f rem) rem) lens others))
+        (t
+         (bind (lslot subs) (xar-t12-split-len-slot f)
+           (xar-t12-scan-loop (xar-push-list-rev subs rem)
+             (cond
+               ((null lslot) lens)
+               ((symbolp lslot) (put lens (string-downcase (str lslot)) t))
+               (t (xar-t21-collect-len-vars lslot lens)))
+             others)))))))
+
+;; Keep the header parameters that occur only in length slots, in declaration order.
+(def- xar-t12-pick-len-tps (tps lens others acc)
+  (cond
+    ((null tps) (reverse acc))
+    ((and (has lens (car tps)) (not (has others (car tps))))
+     (xar-t12-pick-len-tps (cdr tps) lens others (cons (car tps) acc)))
+    (t (xar-t12-pick-len-tps (cdr tps) lens others acc))))
+
+;; Drop a declaration's length variables from the generic parameter list a target renders.
+(def xar-t12-strip-len-tps (tps lens acc)
+  (cond
+    ((null tps) (reverse acc))
+    ((xar-str-in-list-p (car tps) lens) (xar-t12-strip-len-tps (cdr tps) lens acc))
+    (t (xar-t12-strip-len-tps (cdr tps) lens (cons (car tps) acc)))))
+
+;; Length variables of a declaration: the value type parameters it uses only as a vector length, an
+;; erasable annotation Rust and Go could never infer at a call site if it stayed a generic parameter.
+(def xar-t12-len-tparams (form tps)
+  (if (null tps)
+    nil
+    (bind (lens others) (xar-t12-scan-loop (xar-t12-sig-forms form) (map) (map))
+      (xar-t12-pick-len-tps tps lens others nil))))
+
+;; Re-admit erased length variables to the scoped type-parameter set, so `(f64-vec N)` still resolves
+;; its length while no target declares `N` as a generic parameter.
+(def- xar-t12-tpset-lens-loop (lens m)
+  (if (null lens)
+    m
+    (xar-t12-tpset-lens-loop (cdr lens) (if (has m (car lens)) m (put m (car lens) (car lens))))))
+
+;; Scoped type-parameter set extended with a declaration's erased length variables.
+(def xar-t12-tpset-with-lens (tpset lens)
+  (if (null lens)
+    tpset
+    (xar-t12-tpset-lens-loop lens (if (null tpset) (map) tpset))))
+
+;;; ============================================================================
+;;; Wave-T12 #6: refinement type aliases and struct/ADT field invariants
+;;; ============================================================================
+
+;; Atomic bases a refinement may constrain: the primitive types that take no type arguments.
+(def xar-t12-atomic-base-p ((nm str)) -> bool
+  (or (equal nm "i64") (equal nm "int") (equal nm "fixnum")
+      (equal nm "num") (equal nm "number")
+      (equal nm "f64") (equal nm "float")
+      (equal nm "bool") (equal nm "boolean")
+      (equal nm "str") (equal nm "string")
+      (equal nm "sym") (equal nm "symbol")
+      (equal nm "slice") (equal nm "any") (equal nm "val")))
+
+;; A refinement base names a non-parameterized type: an atomic type, a 0-arity user type, or another
+;; refinement alias.
+(def xar-t12-refine-base-ok-p ((nm str) stbl mod-ctx) -> bool
+  (or (xar-t12-atomic-base-p nm)
+      (xar-has-zero-type-in-ctx-p nm stbl mod-ctx)))
+
+;; Every element of a list is a pair: the shape that tells a refinement's predicates apart from the
+;; length of `(vec T N)` and from a parameterized constructor's type arguments.
+(def- xar-t12-all-pairs-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (pairp (car xs))) (xar-t12-all-pairs-p (cdr xs)))
+    (t nil)))
+
+;; Recognize a refinement type expression `(Base b p1 p2 ...)`: at least three elements, a fresh
+;; symbol binder, and pair predicates over it read as an implicit conjunction.
+(def xar-t12-refine-p (ty stbl mod-ctx) -> bool
+  (and (pairp ty) (xar-proper-list-p ty)
+       (fx>= (xar-proper-list-len ty) 3)
+       (symbolp (car ty)) (not (null (car ty))) (not (eq (car ty) t))
+       (symbolp (cadr ty)) (not (null (cadr ty))) (not (eq (cadr ty) t))
+       (xar-t12-all-pairs-p (cddr ty))
+       (xar-t12-refine-base-ok-p (string-downcase (str (car ty))) stbl mod-ctx)))
+
+;; Base type a refinement constrains, the type every target actually represents.
+(def xar-t12-refine-base (ty)
+  (car ty))
+
+;; Print one predicate back in Alien spelling, so each target's refinement note reads identically and
+;; needs no target expression renderer.
+(def xar-t12-sexp-str (x) -> str
+  (cond
+    ((null x) "nil")
+    ((eq x t) "t")
+    ((stringp x) (xar-escape-str x))
+    ((symbolp x) (str x))
+    ((pairp x) (cat "(" (xar-t12-sexp-items x nil) ")"))
+    (t (str x))))
+
+;; Print the elements of a (possibly dotted) predicate list separated by single spaces.
+(def xar-t12-sexp-items (xs acc)
+  (cond
+    ((null xs) (string-join (reverse acc) " "))
+    ((pairp xs) (xar-t12-sexp-items (cdr xs) (cons (xar-t12-sexp-str (car xs)) acc)))
+    (t (string-join (reverse (cons (cat ". " (xar-t12-sexp-str xs)) acc)) " "))))
+
+;; Join a refinement's predicates with commas, the implicit conjunction spelled out.
+(def- xar-t12-preds-join (xs acc)
+  (if (null xs)
+    (string-join (reverse acc) ", ")
+    (xar-t12-preds-join (cdr xs) (cons (xar-t12-sexp-str (car xs)) acc))))
+
+;; Human-readable refinement note (`refine p: (>= p 1), (<= p 65535)`) every target carries in the
+;; form its syntax allows.
+(def xar-t12-refine-note (ty) -> str
+  (cat "refine " (str (cadr ty)) ": " (xar-t12-preds-join (cddr ty) nil)))
+
+;; Attach a refinement note to its rendered base type: a Python `Annotated` tag, a block comment for
+;; TypeScript, Rust, Go and C++20, and the bare base for JavaScript (its types live inside JSDoc,
+;; which a nested block comment would close) and Erlang (which has no block comment at all).
+(def xar-t12-refine-decorate ((base str) (note str) (lang str)) -> str
+  (cond
+    ((equal lang "py") (cat "Annotated[" base ", " (xar-escape-str note) "]"))
+    ((or (equal lang "js") (equal lang "erl")) base)
+    (t (cat base " /* " (xar-sanitize-comment note t) " */"))))
+
+;;; ============================================================================
+;;; Wave-T12 shared union rendering and typing-import pre-scan
+;;; ============================================================================
+
+;; Render a closed union for Python, JavaScript, TypeScript or Rust: an all-singleton union becomes
+;; the target's own literal union, anything else keeps the existing member-by-member spelling.
+(def xar-t12-or-str (args (lang str) kw env stbl) -> str
+  (let* ((mems (xar-flatten-or-args args))
+         (sn (xar-t12-sym-union-names mems)))
+    (if (not (null sn))
+      (xar-t12-sym-union-str sn lang)
+      (let ((ts (xar-dedup-strs (xar-render-type-list-in mems lang kw env stbl nil))))
+        (cond
+          ((null ts) (xar-render-type-in 'any lang kw env stbl))
+          ((null (cdr ts)) (car ts))
+          ((equal lang "py") (string-join ts " | "))
+          ((equal lang "js") (cat "(" (string-join ts " | ") ")"))
+          ((equal lang "ts") (string-join ts " | "))
+          (t (cat "AlienVal<(" (string-join ts ", ") ")>")))))))
+
+;; Value a non-exhaustive `case` chain falls back to: Rust's `None` cannot stand in for the arms' own
+;; type, so a Rust chain ends in a diverging `unreachable!()` the way the Go view already panics.
+(def xar-t12-case-fallback ((lang str)) -> str
+  (if (equal lang "rust") "unreachable!(\"non-exhaustive case\")" (xar-lit-nil lang)))
+
+;; Record which typing names a Python view must import for one annotation: `Literal` for a singleton
+;; symbol union, `Annotated` for a refinement.
+(def- xar-t12-ty-flags (ty stbl mod-ctx has-sym has-ref)
+  (cond
+    ((xar-t12-sym-lit-p ty) (values t has-ref))
+    ((xar-t12-refine-p ty stbl mod-ctx) (values has-sym t))
+    ((and (pairp ty) (xar-proper-list-p ty))
+     (xar-t12-ty-flags-list (cdr ty) stbl mod-ctx has-sym has-ref))
+    (t (values has-sym has-ref))))
+
+;; Fold the typing-import scan across a type expression's arguments.
+(def xar-t12-ty-flags-list (tys stbl mod-ctx has-sym has-ref)
+  (if (not (pairp tys))
+    (values has-sym has-ref)
+    (bind (s1 r1) (xar-t12-ty-flags (car tys) stbl mod-ctx has-sym has-ref)
+      (xar-t12-ty-flags-list (cdr tys) stbl mod-ctx s1 r1))))
+
+;; Annotated type positions of one declaration (parameter and field types, `-> R`, alias targets),
+;; the only places Wave-T12 types may appear, so a quoted value never triggers a typing import.
+(def- xar-t12-decl-tys (f acc)
+  (let ((hn (string-downcase (str (car f)))))
+    (cond
+      ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
+       (xar-t12-item-tys (xar-t12-sig-forms f) acc))
+      ((or (equal hn "struct") (equal hn "defstruct"))
+       (if (pairp (cddr f)) (xar-t12-item-tys (cddr f) acc) acc))
+      ((equal hn "data") (xar-t12-variant-tys (cddr f) acc))
+      ((or (equal hn "lambda") (equal hn "bind"))
+       (if (pairp (cdr f)) (xar-t12-item-tys (list (cadr f)) acc) acc))
+      ((equal hn "type")
+       (if (and (pairp (cdr f)) (pairp (cddr f))) (cons (car (cddr f)) acc) acc))
+      (t acc))))
+
+;; Harvest the annotated type of each `(name Type)` item, descending one level into parameter and
+;; field lists while leaving a bare `(x)` or untyped binder alone.
+(def xar-t12-item-tys (items acc)
+  (cond
+    ((not (pairp items)) acc)
+    ((and (pairp (car items)) (xar-proper-list-p (car items)))
+     (xar-t12-item-tys (cdr items) (xar-t12-item-tys (car items) acc)))
+    ((and (pairp (car items)) (symbolp (car (car items)))) (xar-t12-item-tys (cdr items) acc))
+    (t (xar-t12-item-tys (cdr items) (cons (car items) acc)))))
+
+;; Harvest every `data` variant's field types.
+(def xar-t12-variant-tys (vars acc)
+  (if (not (pairp vars))
+    acc
+    (xar-t12-variant-tys (cdr vars)
+      (if (and (pairp (car vars)) (pairp (cdr (car vars))))
+        (xar-t12-item-tys (cdr (car vars)) acc)
+        acc))))
+
+;; Walk every form for Wave-T12 annotations, so the Python view imports `Literal` and `Annotated`
+;; exactly when a singleton union or a refinement needs the name.
+(def- xar-t12-flags-loop (stk stbl has-sym has-ref)
+  (if (not (pairp stk))
+    (values has-sym has-ref)
+    (let ((f (car stk))
+          (rem (cdr stk)))
+      (if (not (pairp f))
+        (xar-t12-flags-loop rem stbl has-sym has-ref)
+        (let ((tys (if (and (symbolp (car f)) (not (null (car f))) (not (eq (car f) t)))
+                     (xar-t12-decl-tys f nil)
+                     nil)))
+          (bind (s1 r1) (xar-t12-ty-flags-list tys stbl (map) has-sym has-ref)
+            (xar-t12-flags-loop (xar-push-list-rev f rem) stbl s1 r1)))))))
+
+;; Flag a program that annotates a singleton symbol union or a refinement anywhere, the two
+;; Wave-T12 shapes whose Python spelling needs a `typing` import.
+(def xar-t12-prescan-flags (forms stbl)
+  (bind (has-sym has-ref) (xar-t12-flags-loop (list forms) stbl nil nil)
+    (let ((s1 (if has-sym (put stbl "__has_sym_lit" t) stbl)))
+      (if has-ref (put s1 "__has_refine" t) s1))))
+
+;; True when any field in `fields` has a different lowercase key than `klow` that sanitizes to the same `kstem`.
+(def xar-t15-kstem-coll-p (fields (klow str) (kstem str) kw) -> bool
+  (cond
+    ((not (pairp fields)) nil)
+    ((let ((k2 (str (car (car fields)))))
+       (and (not (equal (string-downcase k2) klow))
+            (equal (xar-pascal-ident (sub k2 1 (len k2)) kw) kstem)))
+     t)
+    (t (xar-t15-kstem-coll-p (cdr fields) klow kstem kw))))
+
+;; Bind `match` pattern variables into `st`, using ADT variant field types when known and shadowing outer bindings.
+(def xar-t15-match-pat-st (pat st)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)))
+     (let ((low (string-downcase (str pat))))
+       (if (or (equal low "_") (equal low "else")) st (xar-t15-var st pat nil))))
+    ((and (pairp pat) (symbolp (car pat)) (not (null (car pat))))
+     (let ((sig (xar-t15-find (get st "registry") "sig/" (car pat) (get st "scope") (get st "imports"))))
+       (xar-t15-match-pat-fields (cdr pat) (if sig (cadr sig) nil) st)))
+    (t st)))
+
+;; Bind constructor pattern field variables to their variant field types (or nil when untyped/nested).
+(def- xar-t15-match-pat-fields (ps ftys st)
+  (if (not (pairp ps))
+    st
+    (let ((p (car ps))
+          (ft (if (pairp ftys) (car ftys) nil)))
+      (xar-t15-match-pat-fields (cdr ps) (if (pairp ftys) (cdr ftys) nil)
+        (if (and (symbolp p) (not (null p)) (not (eq p t)) (not (equal (string-downcase (str p)) "_")))
+          (xar-t15-var st p ft)
+          (xar-t15-match-pat-st p st))))))

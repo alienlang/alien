@@ -1,0 +1,44 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-8 evaluator parity (AdvRev-B 3 & 4): typed lambda return-guard wording distinct from def wording,
+;; and the exact 512-link structural `equal` recursion boundary on nested car and vec chains.
+
+;; Erases static types so the return guards and depth checks run at runtime instead of at compile time.
+(def id (x) x)
+
+;; Typed def returning the wrong type, supplying the def-vs-lambda return-wording contrast.
+(def d-1 () -> i64 (id "bad"))
+
+;; Typed def with a 1-slot (values T) return, which truncates without any runtime slot guard.
+(def d-v1 () -> (values i64) (id "bad"))
+
+;; Builds a left-nested car chain of depth n to probe the structural-equal recursion limit.
+(def mk-car ((n i64) acc)
+  (if (= n 0) acc (mk-car (- n 1) (cons acc nil))))
+
+;; Builds a nested 1-element vector chain of depth n to probe the same limit on vectors.
+(def mk-vec ((n i64) acc)
+  (if (= n 0) acc (mk-vec (- n 1) (vec acc))))
+
+;; Reports ok or err for structural equality of two independent car chains of depth n.
+(def eq-car ((n i64)) !try
+  (at (xa-try (lambda () (equal (mk-car n 1) (mk-car n 1)))) 0))
+
+;; Reports ok or err for structural equality of two independent nested-vector chains of depth n.
+(def eq-vec ((n i64)) !try
+  (at (xa-try (lambda () (equal (mk-vec n 1) (mk-vec n 1)))) 0))
+
+;; Exercises AdvRev-B findings 3 and 4 in one tuple: return-guard wording plus both depth boundaries.
+(def main () !try
+  (let ((l-1 (id (lambda () -> i64 (id "bad"))))
+        (l-v1 (id (lambda () -> (values i64) (id "bad"))))
+        (l-v2 (id (lambda () -> (values i64 str) (values (id "bad") (id 99)))))
+        (l-v1-mv (id (lambda () -> (values i64) (funcall (id (lambda () (values "bad" 20))))))))
+    (list
+      (list (xa-try (lambda () (funcall (id d-v1))))
+            (xa-try (lambda () (funcall (id d-1))))
+            (xa-try (lambda () (funcall l-1)))
+            (xa-try (lambda () (funcall l-v1)))
+            (xa-try (lambda () (funcall l-v2)))
+            (xa-try (lambda () (funcall l-v1-mv))))
+      (list (eq-car 511) (eq-car 512) (eq-car 513))
+      (list (eq-vec 511) (eq-vec 512) (eq-vec 513)))))

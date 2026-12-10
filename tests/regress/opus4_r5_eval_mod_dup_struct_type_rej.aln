@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A module declaring the same struct twice is rejected by both the compiler and the evaluator.
+(module mm
+  (export make-foo)
+  (struct Foo a)
+  (struct Foo b))
+(import mm)
+
+;; Never reached: the declaration must be rejected.
+(def main () (make-foo 1))

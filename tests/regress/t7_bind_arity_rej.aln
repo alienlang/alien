@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+(def pair-v () -> (values i64 str) (values 1 "hi"))
+(def main () -> i64
+  (bind (a b c) (pair-v) a))

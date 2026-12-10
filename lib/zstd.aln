@@ -1,0 +1,260 @@
+;;; Pure RFC 8878 Zstandard decompression; no syscall or foreign library dependencies.
+(module zstd
+  (export decompress decompress-limits decompress-dict decompress-budgets xxh64
+    decompress-frame-budget decompress-stream-budget
+    ZstdErr ZstdOutputLimit ZstdWorkBudget ZstdUnsupported ZstdCorrupt ZstdTrailing)
+  (import result :as res)
+  (import compress_bytes :as b)
+  (import compress_output :as out)
+  (import compress_xxh :as xx)
+  (import zstd_fse :as f)
+  (import zstd_huff :as h)
+  (import zstd_seq :as seq)
+
+  ;; Returns the unsigned seed-zero XXH64 hash as an exact integer.
+  (def xxh64 ((s str)) -> int (xx/xxh64 s))
+
+  ;; Out-of-band dictionary content and starting entropy, shared across concatenated frames.
+  (struct Dictionary (id i64) (content str) (entropy seq/Entropy))
+
+  ;; Validates dictionary repeat offsets against the actual dictionary content.
+  (def- dictionary-tail ((s str) (p i64) (tree h/Huff) (of f/Fse) (ml f/Fse) (ll f/Fse)) -> (res/Result Dictionary str)
+    (if (fx> (fx+ p 12) (len s)) (res/Err "zstd: truncated dictionary repeat offsets")
+      (let* ((start (fx+ p 12)) (n (fx- (len s) start)) (id (bytes-u32-at s 4))
+             (a (bytes-u32-at s p)) (c (bytes-u32-at s (fx+ p 4))) (d (bytes-u32-at s (fx+ p 8))))
+        (if (or (fx= id 0) (fx= a 0) (fx= c 0) (fx= d 0) (fx> a n) (fx> c n) (fx> d n))
+          (res/Err "zstd: invalid dictionary ID or repeat offset")
+          (res/Ok (make-dictionary id (sub s start (len s)) (seq/make-entropy tree ll of ml a c d)))))))
+
+  ;; Parses entropy tables in formatted dictionary wire order (Huffman, OF, ML, LL).
+  (def- formatted-dictionary ((s str)) -> (res/Result Dictionary str)
+    (let ((end (len s)))
+      (bind ((tree h/Huff) (p i64)) (h/read-huff s 8 end)
+        (if (fx< p 0) (res/Err "zstd: invalid dictionary Huffman tree")
+          (bind ((of f/Fse) (q i64)) (f/read-fse s p end 32 8)
+            (if (fx< q 0) (res/Err "zstd: invalid dictionary offset table")
+              (bind ((ml f/Fse) (r i64)) (f/read-coded-fse s q end 53 9 2)
+                (if (fx< r 0) (res/Err "zstd: invalid dictionary match-length table")
+                  (bind ((ll f/Fse) (start i64)) (f/read-coded-fse s r end 36 9 0)
+                    (if (fx< start 0) (res/Err "zstd: invalid dictionary literal-length table")
+                      (dictionary-tail s start tree of ml ll)))))))))))
+
+  ;; Zero length disables dictionary decoding; a nonempty unformatted dictionary needs eight bytes.
+  (def- dict-of ((s str)) -> (res/Result Dictionary str)
+    (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" (seq/empty-entropy))))
+          ((fx< (len s) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
+          ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
+          (t (res/Ok (make-dictionary 0 s (seq/empty-entropy))))))
+
+  ;; Stores validated sizes and checksum mode for one frame, with -1 for no content size.
+  (struct Header (window i64) (content-size i64) (cap i64) (message str) (checksum bool)
+    (empty (? i64)) (caller-cap i64))
+
+  ;; Typed single-frame failures are consumed by the HTTP request body decoder.
+  (data ZstdErr (ZstdOutputLimit) (ZstdWorkBudget) (ZstdUnsupported (reason str)) (ZstdCorrupt (reason str)) (ZstdTrailing))
+
+  ;; A completed raw/RLE block and the last-literals step have the same next position semantics.
+  (def- after-block ((last bool) (end i64) (entropy seq/Entropy) (budget i64)) -> seq/Cursor
+    (if last (seq/Finish end budget) (seq/AtBlock end entropy budget)))
+
+  ;; Validates both encoded and regenerated block sizes before allowing any writes.
+  (def- block-step ((s str) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
+    (if (fx> (fx+ p 3) (len s)) (out/Fail "zstd: truncated block header")
+      (let* ((word (b/le s p 3)) (kind (fxand (fxshr word 1) 3)) (n (fxshr word 3))
+             (last (fx= (fxand word 1) 1)) (q (fx+ p 3)) (end (fx+ q (if (fx= kind 1) 1 n)))
+             (max (b/min-size (header-window hd) 131072)) (cap (b/min-size (fx+ o max) (header-cap hd)))
+             (msg (if (fx< (fx+ o max) (header-cap hd)) "zstd: block exceeds maximum size" (header-message hd)))
+             (typed (not (null (header-empty hd))))
+             (output-limit (and typed (fx= cap (header-caller-cap hd)))))
+        (cond ((fx= kind 3) (out/Fail "zstd: reserved block type"))
+              ((or (fx> n max) (fx> end (len s))) (out/Fail "zstd: invalid block size"))
+              ((fx< kind 2)
+               (if (fx> (fx+ o n) cap) (if output-limit (out/Stop (out/OutputLimit)) (out/Fail msg))
+                 (let ((next (after-block last end entropy budget)))
+                   (cond ((or (fx= kind 0) (fx= n 0)) (out/Sequence next s q n 0 0))
+                         (typed (out/Sequence next s q 1 1 (fx- n 1)))
+                         (t (out/Sequence next (b/repeat-byte (byte s q) n) 0 n 0 0))))))
+              (t (bind ((err str) (start i64) (tree h/Huff) (lit str) (lp i64) (k i64))
+                   (h/literals-budget s q end (seq/entropy-huff entropy) (fx- cap o) msg)
+                   (if (fx> (len err) 0) (if (and output-limit (fx< start 0)) (out/Stop (out/OutputLimit)) (out/Fail err))
+                     (seq/start-sequences-budget s start end last o cap msg lit lp k entropy tree budget typed output-limit))))))))
+
+  ;; Checks the frame trailer, using the low 32 bits of XXH64 as specified in RFC 8878.
+  (def- trailer ((s str) (p i64) (hd Header) (data str)) -> out/BudgetEmit
+    (cond ((and (fx>= (header-content-size hd) 0) (not (fx= (len data) (header-content-size hd))))
+           (out/BInvalid "zstd: content size mismatch"))
+          ((not (header-checksum hd)) (out/BDecoded data p))
+          ((fx> (fx+ p 4) (len s)) (out/BInvalid "zstd: truncated content checksum"))
+          ((not (fx= (xx/xxh64-low data) (bytes-u32-at s p))) (out/BInvalid "zstd: content checksum mismatch"))
+          (t (out/BDecoded data (fx+ p 4)))))
+
+  ;; Decodes one frame after the caller's window and content limits have been checked.
+  (def- body ((s str) (p i64) (hd Header) (dict Dictionary) (budget i64)) -> out/BudgetEmit
+    (let* ((content (dictionary-content dict)) (declared (header-content-size hd)) (empty (header-empty hd))
+           (hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- (len s) p) 8)))))
+           (open (lambda ((q i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
+                   (block-step s q o hd e left))) (cap (header-caller-cap hd)) (win (header-window hd)))
+      (match (if (null empty) (seq/expand-frame s content win open p (dictionary-entropy dict) hint budget)
+               (seq/expand-budget s win open p (dictionary-entropy dict)
+                 (b/min-size cap (if (fx< (len s) 16) 64 (fx* 4 (len s)))) budget (fx+ 1 (fx/ cap 1024)) empty))
+        ((out/BDecoded data next) (trailer s next hd data))
+        (failure failure))))
+
+  ;; Reads the window descriptor into a fixnum without allocating the advertised window.
+  (def- window-size ((wd i64)) -> i64
+    (let ((base (fxshl 1 (fx+ 10 (fxshr wd 3))))) (fx+ base (fx* (fxshr base 3) (fxand wd 7)))))
+
+  ;; Parses optional fields and enforces the aggregate output and per-frame window budgets.
+  (def- frame ((s str) (p i64) (cap i64) (window-cap i64) (msg str) (dict Dictionary) (budget i64) (empty (? i64))) -> out/BudgetEmit
+    (if (fx>= p (len s)) (out/BInvalid "zstd: missing frame descriptor")
+      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
+             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
+             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+        (cond ((fx> (fxand flags 8) 0) (out/BInvalid "zstd: reserved frame descriptor bit"))
+              ((fx> end (len s)) (out/BInvalid "zstd: truncated frame header"))
+              (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                                  ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
+                        (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids)))
+                   (cond ((and (not (null empty)) (not (fx= id 0))) (out/Stopped (out/Unsupported "zstd: dictionary frame")))
+                         ((and one (fx> n cap)) (if (null empty) (out/BInvalid msg) (out/Stopped (out/OutputLimit))))
+                         ((and (not (null empty)) (fx> win window-cap)) (out/Stopped (out/Unsupported "zstd: window exceeds limit")))
+                         ((fx> n cap) (if (null empty) (out/BInvalid msg) (out/Stopped (out/OutputLimit))))
+                         ((fx> win window-cap) (out/BInvalid "zstd: window exceeds limit"))
+                         ((and (not (fx= id 0)) (not (fx= id (dictionary-id dict)))) (out/BInvalid "zstd: missing or mismatched dictionary ID"))
+                         (t (body s end (make-header win n (if (fx< n 0) cap n)
+                                                     (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
+                                                     (fx> (fxand flags 4) 0) empty cap) dict budget)))))))))
+
+  ;; Joins frames once and skips metadata frames without reading their payloads. A lone nonempty frame is returned
+  ;; uncopied; once a second one arrives, outputs go to one builder instead of a list cell and string per frame.
+  (def- frames ((s str) (p i64) (cap i64) (win i64) (msg str) (dict Dictionary) (budget i64)
+                (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
+    (cond ((fx= p (len s)) (res/Ok (if (fx= k 1) first (strbuf-to-str acc))))
+          ((fx> (fx+ p 4) (len s)) (res/Err "zstd: truncated frame magic"))
+          (t (let ((magic (bytes-u32-at s p)))
+               (cond ((fx= magic 4247762216)
+                      (match (frame s (fx+ p 4) cap win msg dict budget nil)
+                        ((out/BInvalid err) (res/Err err))
+                        ((out/Stopped _) (res/Err "zstd: unexpected resource refusal"))
+                        ((out/BDecoded data q)
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (frames s q cap win msg dict budget first k acc))
+                                 ((fx= k 0) (frames s q left win msg dict budget data 1 acc))
+                                 ((fx= k 1) (frames s q left win msg dict budget "" 2
+                                                    (strbuf-push-str! (strbuf-push-str! acc first) data)))
+                                 (t (frames s q left win msg dict budget "" k (strbuf-push-str! acc data))))))))
+                     ((fx= (fxand magic 4294967280) 407710288)
+                      (let ((q (b/skip-frame s p)))
+                        (if (fx< q 0) (res/Err "zstd: truncated skippable frame") (frames s q cap win msg dict budget first k acc))))
+                     (t (res/Err "zstd: invalid frame magic")))))))
+
+  ;; Decodes with a per-frame sequence ceiling, charged before executing a compressed block.
+  (def decompress-budgets ((s str) (dictionary str) (output-limit i64) (window-limit i64) (sequence-limit i64)) -> (res/Result str str)
+    (let* ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
+           (budget (if (fx< sequence-limit 0) 0 (b/min-size sequence-limit 22369621))))
+      (if (fx= (len s) 0) (res/Err "zstd: missing frame")
+        (match (dict-of dictionary)
+          ((res/Err err) (res/Err err))
+          ((res/Ok dict) (frames s 0 cap win (b/limit-message cap) dict budget "" 0 (strbuf-new 0)))))))
+
+  ;; Decode only one non-skippable, dictionary-free frame. Do not call inside with-arena.
+  (def decompress-frame-budget ((s str) (cap i64) (window i64) (sequences i64) (empty-blocks i64))
+    -> (res/Result str ZstdErr)
+    (cond ((fx< (len s) 4) (res/Err (ZstdCorrupt "zstd: truncated frame magic")))
+          ((fx= (fxand (bytes-u32-at s 0) 4294967280) 407710288) (res/Err (ZstdCorrupt "zstd: skippable frame")))
+          ((not (fx= (bytes-u32-at s 0) 4247762216)) (res/Err (ZstdCorrupt "zstd: invalid frame magic")))
+          (t (let ((limit (b/clamp-output cap)))
+               (match (frame s 4 limit window (b/limit-message limit) (make-dictionary 0 "" (seq/empty-entropy))
+                        sequences (if (fx< empty-blocks 0) 0 empty-blocks))
+                 ((out/BDecoded bytes end) (if (fx= end (len s)) (res/Ok bytes) (res/Err (ZstdTrailing))))
+                 ((out/BInvalid err) (res/Err (ZstdCorrupt err)))
+                 ((out/Stopped fault) (match fault
+                    ((out/OutputLimit) (res/Err (ZstdOutputLimit)))
+                    ((out/WorkLimit) (res/Err (ZstdWorkBudget)))
+                    ((out/Unsupported reason) (res/Err (ZstdUnsupported reason))))))))))
+
+  ;; Checks the frame trailer while carrying remaining sequence and empty-block budgets.
+  (def- trailer-stream ((s str) (p i64) (hd Header) (data str) (sleft i64) (eleft i64)) -> seq/StreamEmit
+    (cond ((and (fx>= (header-content-size hd) 0) (not (fx= (len data) (header-content-size hd))))
+           (seq/SInvalid "zstd: content size mismatch"))
+          ((not (header-checksum hd)) (seq/SDecoded data p sleft eleft))
+          ((fx> (fx+ p 4) (len s)) (seq/SInvalid "zstd: truncated content checksum"))
+          ((not (fx= (xx/xxh64-low data) (bytes-u32-at s p))) (seq/SInvalid "zstd: content checksum mismatch"))
+          (t (seq/SDecoded data (fx+ p 4) sleft eleft))))
+
+  ;; Decodes one dictionary-free budgeted frame and returns remaining sequence and empty-block budgets.
+  (def- frame-stream ((s str) (p i64) (cap i64) (window-cap i64) (msg str) (budget i64) (empty i64) (lead bool)) -> seq/StreamEmit
+    (if (fx>= p (len s)) (seq/SInvalid "zstd: missing frame descriptor")
+      (let* ((flags (byte s p)) (one (fx> (fxand flags 32) 0)) (size-code (fxshr flags 6))
+             (id-code (fxand flags 3)) (ids (if (fx= id-code 3) 4 id-code))
+             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+             (q (fx+ p (if one 1 2))) (r (fx+ q ids)) (end (fx+ r fs)))
+        (cond ((fx> (fxand flags 8) 0) (seq/SInvalid "zstd: reserved frame descriptor bit"))
+              ((fx> end (len s)) (seq/SInvalid "zstd: truncated frame header"))
+              (t (let* ((n (cond ((fx= fs 0) -1) ((fx= fs 8) (b/fcs64 s r))
+                                  ((fx= fs 2) (fx+ (b/le16 s r) 256)) (t (b/le s r fs))))
+                        (win (if one n (window-size (byte s (fx+ p 1))))) (id (b/le s q ids)))
+                   (cond ((not (fx= id 0)) (seq/SStopped (out/Unsupported "zstd: dictionary frame")))
+                         ((and one (fx> n cap)) (seq/SStopped (out/OutputLimit)))
+                         ((fx> win window-cap) (seq/SStopped (out/Unsupported "zstd: window exceeds limit")))
+                         ((fx> n cap) (seq/SStopped (out/OutputLimit)))
+                         (t (let* ((hd (make-header win n (if (fx< n 0) cap n)
+                                                    (if (and (fx>= n 0) (fx< n cap)) "zstd: content size mismatch" msg)
+                                                    (fx> (fxand flags 4) 0) empty cap))
+                                   (open (lambda ((q0 i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
+                                           (block-step s q0 o hd e left)))
+                                   (hint (if (fx< n 0) (if lead (b/min-size 2097152 (b/min-size cap (fx* 4 (fx- (len s) p)))) 64) (b/min-size n (b/min-size cap (fx* 4 (len s)))))))
+                              (match (seq/expand-stream-budget s win open end (seq/empty-entropy) hint budget -1 empty)
+                                ((seq/SDecoded data next sleft eleft) (trailer-stream s next hd data sleft eleft))
+                                (failure failure)))))))))))
+
+  ;; Joins dictionary-free frames under shared aggregate output, sequence, empty-block, and frame-count budgets.
+  (def- stream-frames ((s str) (p i64) (cap i64) (win i64) (msg str) (seqs i64) (empty i64) (fleft i64)
+                       (first str) (k i64) (acc !strbuf)) -> (res/Result str ZstdErr)
+    (cond ((fx= p (len s)) (res/Ok (if (fx= k 1) first (strbuf-to-str acc))))
+          ((fx<= fleft 0) (res/Err (ZstdWorkBudget)))
+          ((fx> (fx+ p 4) (len s)) (res/Err (ZstdCorrupt "zstd: truncated frame magic")))
+          (t (let ((magic (bytes-u32-at s p)))
+               (cond ((fx= magic 4247762216)
+                      (match (frame-stream s (fx+ p 4) cap win msg seqs empty (fx= k 0))
+                        ((seq/SInvalid err) (res/Err (ZstdCorrupt err)))
+                        ((seq/SStopped fault) (match fault
+                           ((out/OutputLimit) (res/Err (ZstdOutputLimit)))
+                           ((out/WorkLimit) (res/Err (ZstdWorkBudget)))
+                           ((out/Unsupported reason) (res/Err (ZstdUnsupported reason)))))
+                        ((seq/SDecoded data q sleft eleft)
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (stream-frames s q cap win msg sleft eleft (fx- fleft 1) first k acc))
+                                 ((fx= k 0) (stream-frames s q left win msg sleft eleft (fx- fleft 1) data 1 acc))
+                                 ((fx= k 1) (stream-frames s q left win msg sleft eleft (fx- fleft 1) "" 2
+                                                           (strbuf-push-str! (strbuf-push-str! acc first) data)))
+                                 (t (stream-frames s q left win msg sleft eleft (fx- fleft 1) "" k (strbuf-push-str! acc data))))))))
+                     ((fx= (fxand magic 4294967280) 407710288)
+                      (let ((q (b/skip-frame s p)))
+                        (if (fx< q 0) (res/Err (ZstdCorrupt "zstd: truncated skippable frame"))
+                          (stream-frames s q cap win msg seqs empty (fx- fleft 1) first k acc))))
+                     (t (res/Err (ZstdCorrupt "zstd: invalid frame magic"))))))))
+
+  ;; Decode one or more dictionary-free frames under shared aggregate output, window, sequence, empty-block, and frame budgets.
+  (def decompress-stream-budget ((s str) (cap i64) (window i64) (sequences i64) (empty-blocks i64) (max-frames i64))
+    -> (res/Result str ZstdErr)
+    (if (fx= (len s) 0)
+      (res/Err (ZstdCorrupt "zstd: missing frame"))
+      (let ((limit (b/clamp-output cap))
+            (win (if (fx< window 0) 0 (b/min-size window 134217728)))
+            (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621)))
+            (emp (if (fx< empty-blocks 0) 0 empty-blocks))
+            (mf (if (fx< max-frames 1) 1 max-frames)))
+        (stream-frames s 0 limit win (b/limit-message limit) seqs emp mf "" 0 (strbuf-new 0)))))
+
+  ;; Decodes standard and skippable frames with one optional raw or formatted dictionary.
+  (def decompress-dict ((s str) (dictionary str) (output-limit i64) (window-limit i64)) -> (res/Result str str)
+    (decompress-budgets s dictionary output-limit window-limit 4194304))
+
+  ;; Decodes without a dictionary, using custom output and window caps in bytes.
+  (def decompress-limits ((s str) (output-limit i64) (window-limit i64)) -> (res/Result str str)
+    (decompress-dict s "" output-limit window-limit))
+
+  ;; Defaults to a 64 MiB aggregate output ceiling and an 8 MiB per-frame window.
+  (def decompress ((s str)) -> (res/Result str str) (decompress-limits s 67108864 8388608)))

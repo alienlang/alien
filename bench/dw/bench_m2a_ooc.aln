@@ -1,0 +1,233 @@
+;;; bench/dw/bench_m2a_ooc.aln -- Wave 2 (M2a) 20M-Row Out-of-Core Streaming & Live HTAP CDC Benchmark
+;;; Generates a 20,000,000-row (160 stripes x 125,000 rows, ~640 MB raw) ALNDWC1 LOCK-MODE-M2 table on disk
+;;; and benchmarks bounded-memory mmap + persistent io_uring streaming queries (T=1 & T=8) plus live
+;;; Zero-ETL AlienDB HTAP CDC freshness latency.
+
+(import result)
+(import db.types)
+(import db.store)
+(import dw.schema)
+(import dw.column)
+(import dw.format)
+(import dw.storage)
+(import dw.db_bridge)
+(import dw.exec_stream)
+(import dw.db_cdc_actor)
+
+;; Fill one 2,048-row (or tail) chunk of synthetic 20M-row benchmark data deterministically.
+(def- fill-chunk ((base i64) (i i64) (n i64)
+                  (ts !i64-vec) (uid !i64-vec) (reg !i32-vec) (amt !f64-vec) (qty !i32-vec))
+                  -> (tuple i64-vec i64-vec i32-vec f64-vec i32-vec)
+  (if (fx>= i n)
+    (vec ts uid reg amt qty)
+    (let* ((g (fx+ base i))
+           (u (fxmod (fxand (fx* g 2654435761) 2147483647) 200000))
+           (r (fxand g 15))
+           (a (f64+ 10.0 (f64* (f64 (fxmod (fx* g 17) 1000)) 0.25)))
+           (q (fx+ 1 (fxmod g 20))))
+      (fill-chunk base (fx+ i 1) n
+                  (i64-vec-set ts i g) (i64-vec-set uid i u) (i32-vec-set reg i r)
+                  (f64-vec-set amt i a) (i32-vec-set qty i q)))))
+
+;; Build chunks for one 125,000-row stripe (using 2,048-row canonical ALNDW1 chunks).
+(def- build-stripe-chunks ((base i64) (off i64) (tot i64)
+                           (acc (pvec dw.column/DwChunk)))
+                           -> (pvec dw.column/DwChunk)
+  (if (fx>= off tot)
+    acc
+    (let* ((k (if (fx< (fx+ off 2048) tot) 2048 (fx- tot off)))
+           (vs (fill-chunk (fx+ base off) 0 k
+                           (i64-vec-make k 0) (i64-vec-make k 0) (i32-vec-make k 0)
+                           (dw.schema/dw-make-f64-vec-mut k 0.0) (i32-vec-make k 0)))
+           (row-cs (dw.schema/dw-pvec-from-list
+                     (list (dw.column/ChunkI64 (vec-ref vs 0) nil)
+                           (dw.column/ChunkI64 (vec-ref vs 1) nil)
+                           (dw.column/ChunkI32 (vec-ref vs 2) nil)
+                           (dw.column/ChunkF64 (vec-ref vs 3) nil)
+                           (dw.column/ChunkI32 (vec-ref vs 4) nil)))))
+      (build-stripe-chunks base (fx+ off k) tot (pvec-push acc (dw.column/make-dwchunk k row-cs))))))
+
+;; Generate and commit n-stripes (in batches of 8 stripes per commit) into ALNDWC1 M2 table.
+(def- gen-stripes-batch ((sbbf-t i64-vec) (sc dw.schema/DwSchema) (si i64) (se i64)
+                         (rows-per-stripe i64) (acc (pvec dw.column/DwStripe)))
+                         -> (pvec dw.column/DwStripe)
+  (if (fx>= si se)
+    acc
+    (let* ((chs (build-stripe-chunks (fx* si rows-per-stripe) 0 rows-per-stripe (pvec-empty)))
+           (st (dw.column/dw-stripe-from-chunks sbbf-t sc chs 0)))
+      (gen-stripes-batch sbbf-t sc (fx+ si 1) se rows-per-stripe (pvec-push acc st)))))
+
+;; Commit all 320 stripes (20,000,000 rows = 320 x 62,500) in batches of 16 so peak generation RSS stays tiny!
+(def- gen-table-loop ((wdir str) (tdir str) (sbbf-t i64-vec) (sc dw.schema/DwSchema)
+                      (si i64) (n-stripes i64) (rows-per-stripe i64) (codec i64)) -> i64
+                      (!fs !fs-ro !io !try)
+  (if (fx>= si n-stripes)
+    0
+    (let* ((se (if (fx< (fx+ si 16) n-stripes) (fx+ si 16) n-stripes))
+           (batch (gen-stripes-batch sbbf-t sc si se rows-per-stripe (pvec-empty))))
+      (match (dw.storage/dw-commit-append-codec! wdir tdir (dw.format/LOCK-MODE-M2) -1 batch codec)
+        ((result/Err e) (error (dw.schema/dw-err-msg e)))
+        ((result/Ok _) (gen-table-loop wdir tdir sbbf-t sc se n-stripes rows-per-stripe codec))))))
+
+;; Insertion-sort helper for p50/p90 latency reporting.
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((f64< x (car xs)) (cons x xs))
+    (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+;; Sort a list of f64 timings ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Timed loop for streaming mmap Q1 (T=nw), collecting ms timings & last checksum.
+(def- loop-q1-mmap ((tdir str) (lo i64) (hi i64) (min-a f64) (nw i64) (rem i64)
+                    (ts (list f64)) (chk str)) -> (pair (list f64) str) (!io !fs !fs-ro !actors !try)
+  (if (fx<= rem 0)
+    (cons ts chk)
+    (let* ((t0 (sys-time-ns))
+           (r (match (dw.exec_stream/dw-stream-q1-mmap tdir (dw.format/LOCK-MODE-M2)
+                       0 2 3 4 lo hi 3 min-a nw)
+                ((result/Ok x) x) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+      (loop-q1-mmap tdir lo hi min-a nw (fx- rem 1) (cons ms ts) (q1-chk r)))))
+
+;; Timed loop for persistent io_uring streaming Q1.
+(def- loop-q1-uring ((tdir str) (lo i64) (hi i64) (min-a f64) (rem i64)
+                     (ts (list f64)) (chk str)) -> (pair (list f64) str) (!io !fs !fs-ro !try)
+  (if (fx<= rem 0)
+    (cons ts chk)
+    (let* ((t0 (sys-time-ns))
+           (r (match (dw.exec_stream/dw-stream-q1-uring tdir (dw.format/LOCK-MODE-M2)
+                       0 2 3 4 lo hi 3 min-a)
+                ((result/Ok x) x) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+      (loop-q1-uring tdir lo hi min-a (fx- rem 1) (cons ms ts) (q1-chk r)))))
+
+;; Timed loop for streaming GROUP BY SUM TOP-10 (T=nw).
+(def- loop-topn ((tdir str) (nw i64) (rem i64) (ts (list f64)) (chk str))
+                 -> (pair (list f64) str) (!io !fs !fs-ro !actors !try)
+  (if (fx<= rem 0)
+    (cons ts chk)
+    (let* ((t0 (sys-time-ns))
+           (xs (match (dw.exec_stream/dw-stream-group-topn-mmap tdir (dw.format/LOCK-MODE-M2) 1 3 10 nw)
+                 ((result/Ok x) x) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+           (c (cat (str (length xs)) "," (str (car (car xs))) "," (topn-chk xs 0.0))))
+      (loop-topn tdir nw (fx- rem 1) (cons ms ts) c))))
+
+;; Print median p50_ms and checksum for a completed timing run.
+(def- report-bench ((name str) (pr (pair (list f64) str))) -> i64 (!io)
+  (let* ((st (sort-f64 (car pr) nil))
+         (p50 (nth (fx/ (length st) 2) st)))
+    (print "BENCH|" name "|p50_ms=" p50 "|chk=" (cdr pr))
+    0))
+
+;; Format Q1 streaming result checksum matching rival harness identically.
+(def- q1-chk ((r dw.exec_stream/DwStreamQ1Res)) -> str
+  (cat (str (dw.exec_stream/dwstreamq1res-cnt r)) ","
+       (str (dw.exec_stream/dwstreamq1res-sum-amt r)) ","
+       (str (dw.exec_stream/dwstreamq1res-sum-qty r))))
+
+;; Format Top-10 group-sum checksum matching rival harness identically.
+(def- topn-chk ((xs (list (pair i64 f64))) (s f64)) -> str
+  (if (null xs)
+    (str s)
+    (topn-chk (cdr xs) (f64+ s (cdr (car xs))))))
+
+;; Run 200 live HTAP CDC transactions + immediate live queries measuring OLTP-to-OLAP freshness latency (us).
+(def- bench-htap-loop ((apid (pid dw.db_cdc_actor/DwHtapCmd)) (cur-tx i64) (i i64) (n i64)
+                       (acc (list f64))) -> (list f64) (!io !fs-ro !actors)
+  (if (fx>= i n)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (ntx (fx+ cur-tx 1))
+           (tx (dw.db_bridge/make-dwcdctx cur-tx ntx
+                 (list (dw.db_bridge/make-dwcdcevent ntx 1
+                         (dw.db_bridge/CdcPut (dw.schema/dw-pvec-from-list
+                           (list (dw.schema/DwValI64 (fx+ 1000 i))
+                                 (dw.schema/DwValI64 (fxmod i 10))
+                                 (dw.schema/DwValF64 12.5))))))))
+           (_p (dw.db_cdc_actor/dw-htap-durable-push-tx apid tx))
+           (_q (dw.db_cdc_actor/dw-htap-durable-query-count apid 1 0 9))
+           (us (f64/ (f64 (fx- (sys-time-ns) t0)) 1000.0)))
+      (bench-htap-loop apid ntx (fx+ i 1) n (cons us acc)))))
+
+;; Extract VmHWM (peak RSS in KiB) from /proc/self/status.
+(def- read-peak-rss-kb () -> str (!fs-ro !try)
+  (match (result/from-try (xa-try (lambda () -> str (read-file "/proc/self/status"))))
+    ((result/Err _) "unknown")
+    ((result/Ok s)
+     (let ((p (string-find s "VmHWM:" 0)))
+       (if (fx< p 0)
+         "unknown"
+         (let ((e (bytes-find-byte s p 10)))
+           (if (fx< e p) "unknown" (sub s p e))))))))
+
+;; Entry point: generate or reuse 20M-row ALNDWC1 table and benchmark all Wave 2 (M2a) workloads.
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((wdir "/tmp/alien-dw-6ad9f1d1/ooc_20m_aln")
+         (tdir (cat wdir "/events_20m"))
+         (sc (match (dw.schema/dw-make-schema "events_20m"
+                      (dw.schema/dw-pvec-from-list
+                        (list (dw.schema/make-dwcoldef "ts" (dw.schema/DwI64) nil)
+                              (dw.schema/make-dwcoldef "uid" (dw.schema/DwI64) nil)
+                              (dw.schema/make-dwcoldef "reg" (dw.schema/DwI32) nil)
+                              (dw.schema/make-dwcoldef "amt" (dw.schema/DwF64) nil)
+                              (dw.schema/make-dwcoldef "qty" (dw.schema/DwI32) nil)))
+                      (pvec-empty))
+               ((result/Ok x) x) ((result/Err _) (error "sc"))))
+         (_gen
+           (if (null (sys-stat tdir))
+             (let* ((_mk (if (null (sys-stat wdir)) (sys-mkdir wdir) t))
+                    (t0 (sys-time-ns))
+                    (_ct (dw.storage/dw-create-table! wdir "events_20m" sc (dw.format/LOCK-MODE-M2)))
+                    (sbbf-t (dw.schema/dw-sbbf-make-table))
+                    (_gl (gen-table-loop wdir tdir sbbf-t sc 0 320 62500 (dw.format/CODEC-NONE)))
+                    (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+               (print "GEN_20M_ALNDWC1_MS=" ms)
+               0)
+             0)))
+    ;; 1. OOC_Q1_PRUNED T=1 & T=8 (zone-map prunes 140/160 stripes!)
+    (let ((_w (loop-q1-mmap tdir 5000000 7499999 100.0 1 1 nil "")))
+      (report-bench "OOC_Q1_PRUNED_T1" (loop-q1-mmap tdir 5000000 7499999 100.0 1 5 nil "")))
+    (let ((_w (loop-q1-mmap tdir 5000000 7499999 100.0 8 1 nil "")))
+      (report-bench "OOC_Q1_PRUNED_T8" (loop-q1-mmap tdir 5000000 7499999 100.0 8 5 nil "")))
+    ;; 2. OOC_Q1_URING T=1 (persistent io_uring ring handle!)
+    (let ((_w (loop-q1-uring tdir 5000000 7499999 100.0 1 nil "")))
+      (report-bench "OOC_Q1_URING_T1" (loop-q1-uring tdir 5000000 7499999 100.0 5 nil "")))
+    ;; 3. OOC_Q2_FULL T=1 & T=8 (all 160 stripes, 20M rows = 640 MB streamed out-of-core!)
+    (let ((_w (loop-q1-mmap tdir 0 19999999 150.0 1 1 nil "")))
+      (report-bench "OOC_Q2_FULL_T1" (loop-q1-mmap tdir 0 19999999 150.0 1 3 nil "")))
+    (let ((_w (loop-q1-mmap tdir 0 19999999 150.0 8 1 nil "")))
+      (report-bench "OOC_Q2_FULL_T8" (loop-q1-mmap tdir 0 19999999 150.0 8 5 nil "")))
+    ;; 4. OOC_Q3_TOPN T=1 & T=8 (20M rows GROUP BY 200K distinct keys TOP-10!)
+    (let ((_w (loop-topn tdir 1 1 nil "")))
+      (report-bench "OOC_Q3_TOPN_T1" (loop-topn tdir 1 3 nil "")))
+    (let ((_w (loop-topn tdir 8 1 nil "")))
+      (report-bench "OOC_Q3_TOPN_T8" (loop-topn tdir 8 3 nil "")))
+    ;; 5. Live Zero-ETL AlienDB HTAP CDC freshness latency (OLTP commit -> OLAP query visible!)
+    (let* ((hwdir (cat "/tmp/alien-dw-6ad9f1d1/htap_bench_" (str (sys-time-ns))))
+           (_mk (sys-mkdir hwdir))
+           (dbsc (db.types/make-tableschema 1 "htap_live" 1 "id"
+                   (list (db.types/make-coldef "id" 'i64 nil "")
+                         (db.types/make-coldef "grp" 'i64 nil "")
+                         (db.types/make-coldef "amt" 'f64 nil ""))
+                   nil 'sync))
+           (s0 (match (db.store/db-create-table (db.store/db-empty-snap "htap-bench") dbsc)
+                 ((result/Ok x) x) ((result/Err _) (error "db-c"))))
+           (s1 (match (db.store/db-snap-put s0 1 (db.types/make-dbrow 1
+                         (vec (db.types/DbInt 1) (db.types/DbInt 0) (db.types/DbReal 100.0))))
+                 ((result/Ok x) x) ((result/Err _) (error "db-p"))))
+           (apid (match (dw.db_cdc_actor/dw-htap-durable-start hwdir "htap_live" s1 1 7 1 500)
+                   ((result/Ok p) p) ((result/Err e) (error (dw.schema/dw-err-msg e)))))
+           (uss (sort-f64 (bench-htap-loop apid (db.store/dbsnap-tx-id s1) 0 200 nil) nil))
+           (p50-us (nth 100 uss))
+           (p95-us (nth 190 uss))
+           (tf0 (sys-time-ns))
+           (_fl (dw.db_cdc_actor/dw-htap-durable-flush apid))
+           (fl-ms (f64/ (f64 (fx- (sys-time-ns) tf0)) 1000000.0))
+           (_st (dw.db_cdc_actor/dw-htap-durable-stop apid)))
+      (print "BENCH| HTAP_CDC_FRESHNESS |p50_us=" p50-us "|p95_us=" p95-us "|m2_flush_ms=" fl-ms)
+      (print "ALIENDW_PEAK_RSS=" (read-peak-rss-kb))
+      0)))

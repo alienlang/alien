@@ -1,0 +1,872 @@
+;;; tests/ml/m13_cr10_plan_lt_gemm_test.aln -- CR10-W1 POP_LT_GEMM plan op and plan-level epilogue fusion.
+;;;
+;;; Gate 0 (pure, cc-free): ml.plan_lt_fuse builds and fuses under --caps none; fuse-plan-lines rewrites the
+;;;   explicit-verb chains (f32, the CAST-bracketed bf16 / f16 mixed-precision form, bias-free activations,
+;;;   transposed B) and the declared bias + activation KERNEL_LAUNCH form (the Flagship stack's 10 ops -> 8)
+;;;   with exact renumbered lines, and refuses multi-use or output intermediates, residual adds, GELU, a buffer
+;;;   read before its kernel, non-FP FILLs, chains spanning an in-place update and opaque CPU_FUSED plans;
+;;;   lt-collect finds the same chains in Tensor DAGs (plain, t-linear, autocast) and only the bias part of a
+;;;   multi-use activation input.
+;;; Gate 1 (CPU daemon): LT_GEMM ops (and the pass output) bit-identical to the unfused GEMM -> [CAST] -> ADD ->
+;;;   act -> [CAST] plans for f32 / bf16 / f16, every forward epilogue, ta / tb and an explicit result dtype;
+;;;   gelu_bias equal to GEMM_EPI gelu_tanh; malformed LT_GEMM lines rejected; zero leaked handles.
+;;; Gate 2 (live CUDA, opt-in with ALIEN_ML_CR10_GPU=1 inside an exclusive GPU allocation):
+;;;   * LT_GEMM (cuBLASLt, fused sm_80 SiLU mma and, with ALIEN_ML_PLAN_LT_GEMM_NO_LT=1, the cuBLAS + epilogue
+;;;     route; both again with ALIEN_ML_CUDA_CAST=0) against the CPU daemon within f32 / bf16 / f16 tolerance;
+;;;     ALIEN_ML_PLAN_LT_GEMM_NO_LT=0 keeps the cuBLASLt route;
+;;;   * a fresh ALIEN_ML_PLAN_CGRAPH=1 daemon captures an LT_GEMM plan on its very first run (captures=1, no
+;;;     eager fallback) and every replay is bit-identical to the first result;
+;;;   * ml-plan-compile! fuses DAG chains (fewer plan ops than with LT fusion off) and matches the CPU daemon;
+;;;   * the Flagship BF16 infer stack fuses 10 ops -> 8 and matches the unfused plan; zero leaked handles;
+;;;   * CR11-W8 huge-K / unaligned (align1, align2) bf16 / f16 weight-gradient GEMM and LT_GEMM: within tolerance of
+;;;     the strict f32 GEMM, bit-identical repeats and CUDA Graph replays, 2x faster than f32 (split-K reductions),
+;;;     FP32 split-K partials under ALIEN_ML_GEMM_FP32_REDUCTION=1, and strict IEEE f32 (no TF32) against f64.
+;;;
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr10_plan_lt_gemm_test.aln --bin /tmp/t
+;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
+
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mp)
+(import ml.exec_rt :as xr)
+(import ml.plan_lt_fuse :as plf)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test with a diagnostic message.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr10_plan_lt_gemm_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr10_plan_lt_gemm_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale).
+(def- rnd ((seed i64) (n i64) (scale f64)) -> f32-vec
+  (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; Uploads values as dt.
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok (cat "upload " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v)) ((eq dt 'f16) (rt/rt-upload-f16 sess v)) (t (rt/rt-upload-f32 sess v)))))
+
+;; Downloads a dt handle widened to f32.
+(def- dn! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (ok (cat "download " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h)) ((eq dt 'f16) (rt/rt-download-f16 sess h)) (t (rt/rt-download-f32 sess h)))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Active handle count of the daemon.
+(def- live ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
+
+;; Largest |a[i] - b[i]| / max(1, |b[i]|); 1e30 on a length mismatch.
+(def- max-rel ((a f32-vec) (b f32-vec)) -> f64
+  (if (not (fx= (len a) (len b))) 1.0e30 (max-rel-loop a b 0 0.0)))
+
+;; Tail loop of max-rel.
+(def- max-rel-loop ((a f32-vec) (b f32-vec) (i i64) (m f64)) -> f64
+  (if (fx>= i (len b))
+    m
+    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64- x y)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+           (ay (if (f64< y 0.0) (f64- 0.0 y) y)) (r (f64/ ad (if (f64> ay 1.0) ay 1.0))))
+      (max-rel-loop a b (fx+ i 1) (if (or (f64> r m) (not (f64= r r))) (if (f64= r r) r 1.0e30) m)))))
+
+;; Creates a plan, runs it once on ins and frees it; returns the single output handle.
+(def- run-plan! ((sess rt/RtSession) (nin i64) (outs (list i64)) (lines (list str)) (ins (list i64))) -> i64 (!io !fs !net !try)
+  (let* ((p (ok (cat "PLAN_CREATE " (car lines)) (rt/rt-plan-create sess nin outs lines)))
+         (r (ok "PLAN_RUN" (rt/rt-plan-run sess p ins nil))))
+    (ok "PLAN_FREE" (rt/rt-plan-free sess p))
+    (car r)))
+
+;; PLAN_INFO field value (integer) of a plan.
+(def- plan-field ((sess rt/RtSession) (plan i64) (field str)) -> i64 (!io !net !try)
+  (let* ((info (ok "PLAN_INFO" (rt/rt-plan-info sess plan))) (i (string-find info (cat field "=") 0)))
+    (if (fx< i 0) -1
+      (let ((v (s/parse-int-strict (car (s/split-ws (sub info (fx+ i (fx+ (len field) 1)) (len info))))))) (if (null v) -1 v)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 0: pure passes
+;; ---------------------------------------------------------------------------
+
+;; Asserts fuse-plan-lines output (lines, output registers and fusion count).
+(def- expect-fuse ((label str) (lines (list str)) (outs (list i64)) (hints (list any))
+                   (want (list str)) (want-outs (list i64)) (want-n i64)) -> bool !io
+  (let ((r (plf/fuse-plan-lines lines outs hints)))
+    (check (cat label ": got " (format-sexp (plf/ltfused-lines r)) " outs " (format-sexp (plf/ltfused-out-regs r)))
+           (and (equal (plf/ltfused-lines r) want) (equal (plf/ltfused-out-regs r) want-outs)
+                (fx= (plf/ltfused-n-fused r) want-n)))
+    (print (cat "[PASS] fuse-plan-lines " label))
+    t))
+
+;; Asserts fuse-plan-lines-typed output (lines, output registers and fusion count) with explicit operand dtypes.
+(def- expect-fuse-typed ((label str) (lines (list str)) (outs (list i64)) (hints (list any)) (dtypes (list any))
+                         (want (list str)) (want-outs (list i64)) (want-n i64)) -> bool !io
+  (let ((r (plf/fuse-plan-lines-typed lines outs hints dtypes)))
+    (check (cat label ": got " (format-sexp (plf/ltfused-lines r)) " outs " (format-sexp (plf/ltfused-out-regs r)))
+           (and (equal (plf/ltfused-lines r) want) (equal (plf/ltfused-out-regs r) want-outs)
+                (fx= (plf/ltfused-n-fused r) want-n)))
+    (print (cat "[PASS] fuse-plan-lines-typed " label))
+    t))
+
+;; The unfused explicit-verb chain GEMM -> [CAST f32] -> COPY_STRIDED bias + ADD -> act -> [CAST dt].
+(def- verb-chain ((m i64) (n i64) (k i64) (tb bool) (dt str) (act str) (bias bool)) -> (list str)
+  (let* ((wide (not (equal dt "f32")))
+         (g (cat "GEMM p:0 p:1 " (str m) " " (str n) " " (str k) " 0 " (if tb "1" "0")))
+         (c (if wide (list "CAST f32 r:0") nil))
+         (r0 (if wide 1 0))
+         (b (if bias (list (cat "COPY_STRIDED p:2 2 0 " (str m) "," (str n) " 0,1 " (str (fx* m n)) " 0 " (str n) ",1")
+                           (cat "EW_BINARY add r:" (str r0) " r:" (str (fx+ r0 1))))
+              nil))
+         (r1 (if bias (fx+ r0 2) r0))
+         (a (if (equal act "") nil (list (cat "EW_UNARY " act " r:" (str r1)))))
+         (r2 (if (equal act "") r1 (fx+ r1 1)))
+         (o (if wide (list (cat "CAST " dt " r:" (str r2))) nil)))
+    (cons g (append c (append b (append a o))))))
+
+;; Verifies lt-small-f32-fma-p boundary values and 61-bit fixnum wraparound resistance.
+(def- gate-fma-bound! () -> bool !io
+  (check "lt-small-f32-fma-p 512x512x511 true" (plf/lt-small-f32-fma-p 512 512 511))
+  (check "lt-small-f32-fma-p 512x512x512 false" (not (plf/lt-small-f32-fma-p 512 512 512)))
+  (check "lt-small-f32-fma-p 134217727x1x1 true" (plf/lt-small-f32-fma-p 134217727 1 1))
+  (check "lt-small-f32-fma-p 134217728x1x1 false" (not (plf/lt-small-f32-fma-p 134217728 1 1)))
+  (check "lt-small-f32-fma-p 1x1x134217727 true" (plf/lt-small-f32-fma-p 1 1 134217727))
+  (check "lt-small-f32-fma-p 1x1x134217728 false" (not (plf/lt-small-f32-fma-p 1 1 134217728)))
+  (check "lt-small-f32-fma-p 2^30x2^30x1 no wraparound" (not (plf/lt-small-f32-fma-p 1073741824 1073741824 1)))
+  (check "lt-small-f32-fma-p INT_MAXxINT_MAXx1 false" (not (plf/lt-small-f32-fma-p 2147483647 2147483647 1)))
+  (check "lt-small-f32-fma-p 65536^3 false" (not (plf/lt-small-f32-fma-p 65536 65536 65536)))
+  (check "lt-small-f32-fma-p non-positive false" (not (plf/lt-small-f32-fma-p 0 4 4)))
+  (print "[PASS] lt-small-f32-fma-p exact boundaries and overflow-free wraparound guard")
+  t)
+
+;; Line-pass known answers.
+(def- gate-lines! () -> bool !io
+  (gate-fma-bound!)
+  (expect-fuse "bf16 cast-bracketed silu_bias" (verb-chain 64 256 128 nil "bf16" "silu" t) '(5) nil
+               '("LT_GEMM silu_bias p:0 p:1 p:2 64 256 128 0 0 bf16") '(0) 1)
+  (expect-fuse "f32 relu_bias tb" (verb-chain 8 16 4 t "f32" "relu" t) '(3) nil
+               '("LT_GEMM relu_bias p:0 p:1 p:2 8 16 4 0 1") '(0) 1)
+  (expect-fuse-typed "f32 bias-free silu (typed)" (verb-chain 8 16 4 nil "f32" "silu" nil) '(1) nil
+                     (list (cons "p:0" "f32"))
+                     '("LT_GEMM silu p:0 p:1 none 8 16 4 0 0") '(0) 1)
+  (expect-fuse-typed "f32 silu_bias -> CAST bf16 (typed)"
+                     (append (verb-chain 8 16 4 nil "f32" "silu" t) (list "CAST bf16 r:3")) '(4) nil
+                     (list (cons "p:0" "f32"))
+                     '("LT_GEMM silu_bias p:0 p:1 p:2 8 16 4 0 0 bf16") '(0) 1)
+  (expect-fuse-typed "typed reg prop: CAST f32 A fuses silu"
+                     '("CAST f32 p:0" "GEMM r:0 p:1 8 16 4 0 0" "EW_UNARY silu r:1") '(2) nil
+                     (list (cons "p:0" "bf16"))
+                     '("CAST f32 p:0" "LT_GEMM silu r:0 p:1 none 8 16 4 0 0") '(1) 1)
+  (expect-fuse-typed "typed reg prop: CAST bf16 A does not fuse silu"
+                     '("CAST bf16 p:0" "GEMM r:0 p:1 8 16 4 0 0" "EW_UNARY silu r:1") '(2) nil
+                     (list (cons "p:0" "f32"))
+                     '("CAST bf16 p:0" "GEMM r:0 p:1 8 16 4 0 0" "EW_UNARY silu r:1") '(2) 0)
+  (expect-fuse-typed "typed reg prop: EW_TERNARY where takes value dtype (bf16 != f32 cond)"
+                     '("EW_TERNARY where p:0 p:1 p:2" "GEMM r:0 p:3 13 24 40 0 0" "EW_UNARY silu r:1" "CAST f16 r:2") '(3) nil
+                     (list (cons "p:0" "f32") (cons "p:1" "bf16") (cons "p:2" "bf16"))
+                     '("EW_TERNARY where p:0 p:1 p:2" "GEMM r:0 p:3 13 24 40 0 0" "EW_UNARY silu r:1" "CAST f16 r:2") '(3) 0)
+  (expect-fuse-typed "typed reg prop: EW_TERNARY where with f32 values fuses silu"
+                     '("EW_TERNARY where p:0 p:1 p:2" "GEMM r:0 p:3 13 24 40 0 0" "EW_UNARY silu r:1" "CAST f16 r:2") '(3) nil
+                     (list (cons "p:0" "bf16") (cons "p:1" "f32") (cons "p:2" "f32"))
+                     '("EW_TERNARY where p:0 p:1 p:2" "LT_GEMM silu r:0 p:3 none 13 24 40 0 0 f16") '(1) 1)
+  (expect-fuse-typed "typed reg prop: REDUCE_AXIS propagates input dtype"
+                     '("REDUCE_AXIS sum p:0 8 2 4" "GEMM r:0 p:1 8 16 4 0 0" "EW_UNARY silu r:1") '(2) nil
+                     (list (cons "p:0" "f32"))
+                     '("REDUCE_AXIS sum p:0 8 2 4" "LT_GEMM silu r:0 p:1 none 8 16 4 0 0") '(1) 1)
+  (expect-fuse-typed "typed reg prop: EW_CHAIN propagates input dtype"
+                     '("EW_CHAIN p:0 1 relu" "GEMM r:0 p:1 8 16 4 0 0" "EW_UNARY silu r:1") '(2) nil
+                     (list (cons "p:0" "f32"))
+                     '("EW_CHAIN p:0 1 relu" "LT_GEMM silu r:0 p:1 none 8 16 4 0 0") '(1) 1)
+  (expect-fuse-typed "typed reg prop: EW_BINARY cmp yields bool, not f32"
+                     '("EW_BINARY gt p:0 p:1" "GEMM r:0 p:2 8 16 4 0 0" "EW_UNARY silu r:1") '(2) nil
+                     (list (cons "p:0" "f32") (cons "p:1" "f32"))
+                     '("EW_BINARY gt p:0 p:1" "GEMM r:0 p:2 8 16 4 0 0" "EW_UNARY silu r:1") '(2) 0)
+  (expect-fuse "f16 widen + bias, f32 result" (butlast (verb-chain 8 16 4 nil "f16" "" t)) '(3) nil
+               '("LT_GEMM bias p:0 p:1 p:2 8 16 4 0 0 f32") '(0) 1)
+  (expect-fuse "renumbered consumers" (append (verb-chain 8 16 4 nil "f32" "relu" t) (list "GEMM r:3 p:3 8 2 16 0 1" "EW_UNARY exp r:4"))
+               '(5) nil '("LT_GEMM relu_bias p:0 p:1 p:2 8 16 4 0 0" "GEMM r:0 p:3 8 2 16 0 1" "EW_UNARY exp r:1") '(2) 1)
+  (expect-fuse "multi-use GEMM output" (append (verb-chain 8 16 4 nil "f32" "relu" t) (list "EW_UNARY exp r:0")) '(3 4) nil
+               (append (verb-chain 8 16 4 nil "f32" "relu" t) (list "EW_UNARY exp r:0")) '(3 4) 0)
+  (expect-fuse "output intermediate ends the chain" (verb-chain 8 16 4 nil "f32" "relu" t) '(2 3) nil
+               '("LT_GEMM bias p:0 p:1 p:2 8 16 4 0 0" "EW_UNARY relu r:0") '(0 1) 1)
+  (expect-fuse "residual add is not a bias" '("GEMM p:0 p:1 8 16 4 0 0" "EW_BINARY add r:0 p:2" "EW_UNARY relu r:1") '(2) nil
+               '("GEMM p:0 p:1 8 16 4 0 0" "EW_BINARY add r:0 p:2" "EW_UNARY relu r:1") '(2) 0)
+  (expect-fuse "gelu (erf) stays unfused" (verb-chain 8 16 4 nil "f32" "gelu" t) '(3) nil
+               '("LT_GEMM bias p:0 p:1 p:2 8 16 4 0 0" "EW_UNARY gelu r:0") '(1) 1)
+  (expect-fuse "opaque CPU_FUSED plan" (append (verb-chain 8 16 4 nil "f32" "relu" t) (list "CPU_FUSED 1 r:3")) '(4) nil
+               (append (verb-chain 8 16 4 nil "f32" "relu" t) (list "CPU_FUSED 1 r:3")) '(4) 0)
+  (expect-fuse "untyped non-widened silu -> CAST f32 stays unfused"
+               '("GEMM p:0 p:1 8 16 4 0 0" "EW_UNARY silu r:0" "CAST f32 r:1") '(2) nil
+               '("GEMM p:0 p:1 8 16 4 0 0" "EW_UNARY silu r:0" "CAST f32 r:1") '(2) 0)
+  (expect-fuse "untyped non-widened relu -> CAST f16 keeps CAST unfused"
+               '("GEMM p:0 p:1 8 16 4 0 0" "EW_UNARY relu r:0" "CAST f16 r:1") '(2) nil
+               '("LT_GEMM relu p:0 p:1 none 8 16 4 0 0" "CAST f16 r:0") '(1) 1)
+  (expect-fuse "untyped non-widened bias + silu fuses only bias"
+               (verb-chain 8 16 4 nil "f32" "silu" t) '(3) nil
+               '("LT_GEMM bias p:0 p:1 p:2 8 16 4 0 0" "EW_UNARY silu r:0") '(1) 1)
+  (expect-fuse "BigInt GEMM dim stays unfused without raising"
+               '("GEMM p:0 p:1 99999999999999999999 4 4 0 0" "EW_UNARY relu r:0") '(1) nil
+               '("GEMM p:0 p:1 99999999999999999999 4 4 0 0" "EW_UNARY relu r:0") '(1) 0)
+  (expect-fuse "GEMM dim > INT_MAX stays unfused"
+               '("GEMM p:0 p:1 3000000000 4 4 0 0" "EW_UNARY relu r:0") '(1) nil
+               '("GEMM p:0 p:1 3000000000 4 4 0 0" "EW_UNARY relu r:0") '(1) 0)
+  (expect-fuse "GEMM M*N > 2^60-1 stays unfused"
+               '("GEMM p:0 p:1 1073741824 1073741824 1 0 0" "EW_UNARY relu r:0") '(1) nil
+               '("GEMM p:0 p:1 1073741824 1073741824 1 0 0" "EW_UNARY relu r:0") '(1) 0)
+  (expect-fuse "BigInt reg token stays unfused without raising"
+               '("GEMM p:0 p:1 4 4 4 0 0" "EW_UNARY relu r:99999999999999999999") '(1) nil
+               '("GEMM p:0 p:1 4 4 4 0 0" "EW_UNARY relu r:99999999999999999999") '(1) 0)
+  (gate-barrier-lines!)
+  (gate-hint-lines!))
+
+;; In-place update barriers: a fusion never moves the GEMM / bias reads across a line that may mutate memory.
+(def- gate-barrier-lines! () -> bool !io
+  (let ((kw '("GEMM p:0 h:1 16 32 8 0 0" "KERNEL_LAUNCH 99 1 1 1 32 1 1 0 1 w:f32:h:1" "EW_UNARY relu r:0"))
+        (ad '("GEMM p:0 p:1 8 16 4 0 0" "ROWWISE_ADAGRAD_PARAM p:1 p:3 p:4 8 16 0.1" "EW_UNARY silu r:0"))
+        (bw '("GEMM p:0 p:1 8 16 4 0 0" "COPY_STRIDED p:2 2 0 8,16 0,1 128 0 16,1" "TBE_BWD_ADAGRAD p:2 p:3 p:4 1 1 1 0.1 1"
+              "EW_BINARY add r:0 r:1" "EW_UNARY relu r:3")))
+    (expect-fuse "KERNEL_LAUNCH w:f32:h:1 between GEMM and relu blocks fusion" kw '(2) nil kw '(2) 0)
+    (expect-fuse "in-place ROWWISE_ADAGRAD_PARAM between GEMM and silu blocks fusion" ad '(2) nil ad '(2) 0)
+    (expect-fuse "TBE_BWD_ADAGRAD between bias broadcast and add blocks fusion" bw '(4) nil bw '(4) 0)
+    (expect-fuse "pure op between GEMM and relu still fuses" '("GEMM p:0 p:1 8 16 4 0 0" "EW_UNARY exp p:3" "EW_UNARY relu r:0")
+                 '(2) nil '("EW_UNARY exp p:3" "LT_GEMM relu p:0 p:1 none 8 16 4 0 0") '(1) 1)
+    t))
+
+;; Every element but the last.
+(def- butlast ((xs (list str))) -> (list str)
+  (if (or (null xs) (null (cdr xs))) nil (cons (car xs) (butlast (cdr xs)))))
+
+;; The Flagship-shaped stack lines with symbolic handles (kernels 1 = cast, 2 = LayerNorm, 3 = bias + SiLU).
+(def- flagship-lines ((read-early bool)) -> (list str)
+  (list "TBE_FWD h:11 h:12 p:0 p:1 none 32768 1 256 0" "FILL bf16 8388608 0.0"
+        "KERNEL_LAUNCH 1 16384 1 1 256 1 1 0 3 r:f32:r:0 w:bf16:r:1 s:i64:4194304"
+        "HSTU_ATTN_FWD r:1 r:1 r:1 p:2 none 256 32768 4 64 128 0 0.125 0 1" "FILL bf16 8388608 0.0"
+        "KERNEL_LAUNCH 2 4096 1 1 32 1 1 0 5 r:bf16:r:3 r:bf16:h:13 r:bf16:h:14 w:bf16:r:4 s:i32:256"
+        "GEMM r:4 h:15 32768 1024 256 0 0" "FILL bf16 33554432 0.0"
+        (if read-early "EW_UNARY exp r:7" "KERNEL_LAUNCH 3 65536 1 1 256 1 1 0 5 r:bf16:r:6 r:bf16:h:16 w:bf16:r:7 s:i64:16777216 s:i64:512")
+        (if read-early "KERNEL_LAUNCH 3 65536 1 1 256 1 1 0 5 r:bf16:r:6 r:bf16:h:16 w:bf16:r:7 s:i64:16777216 s:i64:512"
+          "GEMM r:7 h:17 32768 256 1024 0 0")))
+
+;; Kernel-hint fusion: the Flagship stack's 10 ops -> 8, and the refusal when the result buffer is read first.
+(def- gate-hint-lines! () -> bool !io
+  (let ((fl (flagship-lines nil)))
+    (expect-fuse "Flagship BF16 infer stack 10 ops -> 8 (LT_GEMM silu_bias)" fl '(9) (list (cons 3 "silu_bias"))
+                 (append (butlast (butlast (butlast (butlast fl))))
+                         (list "LT_GEMM silu_bias r:4 h:15 h:16 32768 1024 256 0 0 bf16" "GEMM r:6 h:17 32768 256 1024 0 0"))
+                 '(7) 1)
+    (expect-fuse "undeclared kernel stays unfused" fl '(9) (list (cons 2 "relu_bias")) fl '(9) 0)
+    (expect-fuse "result buffer read before its kernel" (flagship-lines t) '(8) (list (cons 3 "silu_bias")) (flagship-lines t) '(8) 0)
+    (expect-fuse "hinted kernel fuses" (hint-lines "bf16" "" "") '(1) (list (cons 7 "relu_bias"))
+                 '("LT_GEMM relu_bias p:0 p:1 p:2 4 8 2 0 0 bf16") '(0) 1)
+    (expect-fuse "in-place write between FILL and hinted kernel blocks fusion" (hint-lines "bf16" "KERNEL_LAUNCH 9 1 1 1 1 1 1 0 1 w:bf16:p:2" "")
+                 '(1) (list (cons 7 "relu_bias")) (hint-lines "bf16" "KERNEL_LAUNCH 9 1 1 1 1 1 1 0 1 w:bf16:p:2" "") '(1) 0)
+    (expect-fuse "non-FP FILL stays unfused" (hint-lines "i32" "" "") '(1) (list (cons 7 "relu_bias")) (hint-lines "i32" "" "") '(1) 0)
+    (expect-fuse "hinted kernel with an extra write arg stays unfused" (hint-lines "bf16" "" " w:f32:h:5") '(1)
+                 (list (cons 7 "relu_bias")) (hint-lines "bf16" "" " w:f32:h:5") '(1) 0)
+    (expect-fuse "hinted kernel with bias-free epilogue stays unfused" (hint-lines "bf16" "" "") '(1)
+                 (list (cons 7 "relu")) (hint-lines "bf16" "" "") '(1) 0)
+    (expect-fuse "hinted kernel with extra read of FILL reg stays unfused" (hint-lines "bf16" "" " r:bf16:r:1") '(1)
+                 (list (cons 7 "relu_bias")) (hint-lines "bf16" "" " r:bf16:r:1") '(1) 0)
+    (let ((f64x '("GEMM p:0 p:1 4 8 2 0 0" "FILL f32 32 0.0"
+                  "KERNEL_LAUNCH 7 1 1 1 32 1 1 0 3 r:f64:r:0 r:f32:p:2 w:f32:r:1"))
+          (f64b '("GEMM p:0 p:1 4 8 2 0 0" "FILL f32 32 0.0"
+                  "KERNEL_LAUNCH 7 1 1 1 32 1 1 0 3 r:f32:r:0 r:f64:p:2 w:f32:r:1")))
+      (expect-fuse "hinted kernel with f64 x arg stays unfused" f64x '(1) (list (cons 7 "relu_bias")) f64x '(1) 0)
+      (expect-fuse "hinted kernel with f64 bias arg stays unfused" f64b '(1) (list (cons 7 "relu_bias")) f64b '(1) 0))))
+
+;; GEMM -> FILL dt -> [mid] -> hinted bias + activation kernel 7 (extra appended to its args).
+(def- hint-lines ((dt str) (mid str) (extra str)) -> (list str)
+  (let ((kl (cat "KERNEL_LAUNCH 7 1 1 1 32 1 1 0 " (if (equal extra "") "3" "4") " r:" dt ":r:0 r:" dt ":p:2 w:" dt ":r:1" extra)))
+    (append (list "GEMM p:0 p:1 4 8 2 0 0" (cat "FILL " dt " 32 0.0")) (if (equal mid "") (list kl) (list mid kl)))))
+
+;; DAG chain: (ep m n k odt flat) of the single lt-collect match of outputs, or nil.
+(def- dag-match ((outputs (list ten/Tensor))) -> any
+  (let ((ms (plf/lt-collect outputs (fz/fz-use-counts outputs) (map))))
+    (if (fx= (length ms) 1)
+      (let ((mt (car ms))) (list (plf/ltmatch-ep mt) (plf/ltmatch-m mt) (plf/ltmatch-n mt) (plf/ltmatch-k mt) (plf/ltmatch-odt mt) (plf/ltmatch-flat mt)))
+      (length ms))))
+
+;; Asserts the lt-collect result of outputs.
+(def- expect-dag ((label str) (outputs (list ten/Tensor)) (want any)) -> bool !io
+  (let ((got (dag-match outputs)))
+    (check (cat "lt-collect " label ": got " (format-sexp got)) (equal got want))
+    (print (cat "[PASS] lt-collect " label))
+    t))
+
+;; DAG matcher known answers.
+(def- gate-dag! () -> bool !io
+  (let* ((x (ten/tensor-symbolic "x" 'f32 '(4 6 8))) (w (ten/tensor-symbolic "w" 'f32 '(8 16)))
+         (wl (ten/tensor-symbolic "wl" 'f32 '(16 8))) (b (ten/tensor-symbolic "b" 'f32 '(16)))
+         (xb (ten/tensor-symbolic "xb" 'bf16 '(24 8))) (wb (ten/tensor-symbolic "wb" 'bf16 '(16 8)))
+         (h (ops/t-add (ops/t-matmul x w) b)))
+    (expect-dag "relu(x @ w + b), batched A" (list (ops/t-relu h)) '("relu_bias" 24 16 8 f32 t))
+    (expect-dag "silu(t-linear) f32" (list (ops/t-silu (ops/t-linear (ten/tensor-symbolic "x2" 'f32 '(24 8)) wl b)))
+                '("silu_bias" 24 16 8 f32 nil))
+    (expect-dag "bf16 autocast relu -> cast bf16"
+                (list (ops/t-cast (ops/t-relu (mp/autocast-linear (mp/make-bf16-policy) xb wb b)) 'bf16))
+                '("relu_bias" 24 16 8 bf16 nil))
+    (expect-dag "multi-use activation input fuses only the bias" (list (ops/t-add (ops/t-relu h) h)) '("bias" 24 16 8 f32 t))
+    (expect-dag "gelu stays unfused" (list (ops/t-gelu (ops/t-matmul x w))) 0)
+    (expect-dag "graph-output GEMM stays unfused" (list (ops/t-matmul x w) (ops/t-relu (ops/t-matmul x w))) 0)
+    (let ((bb (ten/tensor-symbolic "bb" 'bf16 '(16))))
+      (expect-dag "non-widened bf16 silu -> cast f32 stays unfused"
+                  (list (ops/t-cast (ops/t-silu (ops/t-matmul xb (ten/t-transpose wb 0 1))) 'f32)) 0)
+      (expect-dag "non-widened bf16 bias + silu fuses only bias"
+                  (list (ops/t-silu (ops/t-add (ops/t-matmul xb (ten/t-transpose wb 0 1)) bb)))
+                  '("bias" 24 16 8 bf16 nil))
+      (expect-dag "non-widened bf16 relu -> cast f16 does not peel cast"
+                  (list (ops/t-cast (ops/t-relu (ops/t-matmul xb (ten/t-transpose wb 0 1))) 'f16))
+                  '("relu" 24 16 8 bf16 nil)))))
+
+;; Builds and runs a probe that fuses plan lines under --caps none: ml.plan_lt_fuse needs no effect or !dyn.
+(def- purity-gate! ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((src (sh/path-join dir "probe_cr10_caps.aln")) (bin (sh/path-join dir "probe_cr10_caps"))
+         (code (cat "(import ml.plan_lt_fuse :as plf)\n(def xa-cli-main ()\n"
+                    "  (let ((r (plf/fuse-plan-lines (list \"GEMM p:0 p:1 2 4 3 0 0\" \"EW_UNARY relu r:0\") '(1) nil)))\n"
+                    "    (if (equal (plf/ltfused-lines r) (list \"LT_GEMM relu p:0 p:1 none 2 4 3 0 0\")) 0 1)))\n"))
+         (_w (check "write probe" (sh/write-atomic src code 420)))
+         (rb (sh/exec-cmd (list "./build/alien" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
+         (_b (check (cat "--caps none build of ml.plan_lt_fuse: " (at rb 2)) (fx= 0 (at rb 0))))
+         (rr (sh/exec-cmd (list bin) "")))
+    (check "--caps none probe fuses GEMM -> relu into LT_GEMM relu" (fx= 0 (at rr 0)))
+    (print "[PASS] purity: ml.plan_lt_fuse builds and fuses under --caps none")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: CPU daemon exactness
+;; ---------------------------------------------------------------------------
+
+;; Uploads A [m, k] (or [k, m] when ta), B [k, n] (or [n, k] when tb) in dt and an f32 bias [n].
+(def- operands! ((sess rt/RtSession) (dt sym) (m i64) (n i64) (k i64) (seed i64)) -> (list i64) (!io !fs !net !try)
+  (list (up! sess dt (rnd seed (fx* m k) 1.0)) (up! sess dt (rnd (fx+ seed 1) (fx* k n) 0.3)) (up! sess 'f32 (rnd (fx+ seed 2) n 0.5))))
+
+;; One CPU exactness case: the unfused chain vs the pass output, bit for bit.
+(def- cpu-chain-case! ((sess rt/RtSession) (dt sym) (act str) (bias bool) (tb bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 13) (n 24) (k 40) (ops (operands! sess dt m n k (fx+ 30 (len act))))
+         (lines (verb-chain m n k tb (str dt) act bias))
+         (outs (list (fx- (length lines) 1)))
+         (fl (plf/fuse-plan-lines-typed lines outs nil (list (cons "p:0" (str dt)))))
+         (_f (check (cat "cpu " (str dt) " " act " fused") (fx= (plf/ltfused-n-fused fl) 1)))
+         (yu (run-plan! sess 3 outs lines ops))
+         (yf (run-plan! sess 3 (plf/ltfused-out-regs fl) (plf/ltfused-lines fl) ops))
+         (err (max-rel (dn! sess dt yf) (dn! sess dt yu))))
+    (check (cat "cpu " (str dt) " " act (if bias " +bias" "") (if tb " tb" "") " bit-identical (err " (str err) ")") (f64= err 0.0))
+    (free-all! sess (cons yu (cons yf ops)))
+    (print (cat "[PASS] CPU LT_GEMM " (car (plf/ltfused-lines fl)) " == unfused chain bit for bit"))
+    t))
+
+;; LT_GEMM gelu_bias (tanh GELU, the cuBLASLt form) equals GEMM_EPI gelu_tanh on f32, with ta.
+(def- cpu-gelu-case! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ops (operands! sess 'f32 9 20 12 50))
+         (ye (run-plan! sess 3 '(0) '("GEMM_EPI gelu_tanh p:0 p:1 p:2 none 9 20 12 1 0") ops))
+         (yl (run-plan! sess 3 '(0) '("LT_GEMM gelu_bias p:0 p:1 p:2 9 20 12 1 0") ops))
+         (err (max-rel (dn! sess 'f32 yl) (dn! sess 'f32 ye))))
+    (check (cat "cpu gelu_bias == GEMM_EPI gelu_tanh (err " (str err) ")") (f64= err 0.0))
+    (free-all! sess (cons ye (cons yl ops)))
+    (print "[PASS] CPU LT_GEMM gelu_bias (ta=1) == GEMM_EPI gelu_tanh bit for bit")
+    t))
+
+;; Malformed LT_GEMM plan lines are refused at PLAN_CREATE.
+(def- cpu-reject! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((bad (list "LT_GEMM relu_aux_bias p:0 p:1 p:2 2 2 2 0 0" "LT_GEMM relu_bias p:0 p:1 none 2 2 2 0 0"
+                   "LT_GEMM relu p:0 p:1 p:2 2 2 2 0 0" "LT_GEMM bias p:0 p:1 p:2 2 2 2 2 0" "LT_GEMM bias p:0 p:1 p:2 0 2 2 0 0"
+                   "LT_GEMM bias p:0 p:1 p:2 2 2 2 0 0 i32" "LT_GEMM bias p:0 p:1 p:2 2 2 2 0" "LT_GEMM bias p:0 r:0 p:2 2 2 2 0 0")))
+    (reject-loop! sess bad)
+    (print (cat "[PASS] " (str (length bad)) " malformed LT_GEMM lines rejected at PLAN_CREATE"))
+    t))
+
+;; Tail loop of cpu-reject!.
+(def- reject-loop! ((sess rt/RtSession) (ls (list str))) -> bool (!io !fs !net !try)
+  (if (null ls) t
+    (let ((r (rt/rt-plan-create sess 3 '(0) (list (car ls)))))
+      (check (cat "rejected: " (car ls)) (eq (car r) 'err))
+      (reject-loop! sess (cdr ls)))))
+
+;; Runs one explicit plan through untyped fuse-plan-lines and asserts bit-for-bit CPU parity against unfused.
+(def- cpu-exact-case! ((sess rt/RtSession) (label str) (adt sym) (bdt sym) (odt sym)
+                       (lines (list str)) (outs (list i64)) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ops (list (up! sess adt (rnd seed (fx* 13 40) 1.5)) (up! sess adt (rnd (fx+ seed 1) (fx* 40 24) 0.7))
+                    (up! sess bdt (rnd (fx+ seed 2) 24 0.9))))
+         (fl (plf/fuse-plan-lines lines outs nil))
+         (yu (run-plan! sess 3 outs lines ops))
+         (yf (run-plan! sess 3 (plf/ltfused-out-regs fl) (plf/ltfused-lines fl) ops))
+         (err (max-rel (dn! sess odt yf) (dn! sess odt yu))))
+    (check (cat "cpu " label " bit-identical (err " (str err) ")") (f64= err 0.0))
+    (free-all! sess (cons yu (cons yf ops)))
+    (print (cat "[PASS] CPU " label " == fused plan bit for bit"))
+    t))
+
+;; Non-widened 16-bit chains (cross-precision casts, bias + silu, f16 silu) stay bit-identical to unfused plans.
+(def- cpu-quant-cases! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((bc "COPY_STRIDED p:2 2 0 13,24 0,1 312 0 24,1"))
+    (cpu-exact-case! sess "non-widened bf16 silu -> CAST f32" 'bf16 'f32 'f32
+                     '("GEMM p:0 p:1 13 24 40 0 0" "EW_UNARY silu r:0" "CAST f32 r:1") '(2) 77)
+    (cpu-exact-case! sess "non-widened bf16 silu -> CAST f16" 'bf16 'f32 'f16
+                     '("GEMM p:0 p:1 13 24 40 0 0" "EW_UNARY silu r:0" "CAST f16 r:1") '(2) 78)
+    (cpu-exact-case! sess "non-widened f16 silu -> CAST bf16" 'f16 'f32 'bf16
+                     '("GEMM p:0 p:1 13 24 40 0 0" "EW_UNARY silu r:0" "CAST bf16 r:1") '(2) 79)
+    (cpu-exact-case! sess "non-widened bf16 + bias + silu" 'bf16 'bf16 'bf16
+                     (list "GEMM p:0 p:1 13 24 40 0 0" bc "EW_BINARY add r:0 r:1" "EW_UNARY silu r:2") '(3) 80)
+    (cpu-exact-case! sess "non-widened f16 + bias + silu" 'f16 'f16 'f16
+                     (list "GEMM p:0 p:1 13 24 40 0 0" bc "EW_BINARY add r:0 r:1" "EW_UNARY silu r:2") '(3) 81)
+    (cpu-exact-case! sess "non-widened bf16 + bias -> CAST f16" 'bf16 'bf16 'f16
+                     (list "GEMM p:0 p:1 13 24 40 0 0" bc "EW_BINARY add r:0 r:1" "CAST f16 r:2") '(3) 82)
+    t))
+
+;; Gate 1 driver.
+(def- gate-cpu! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((h0 (live sess)))
+    (cpu-chain-case! sess 'f32 "relu" t nil)
+    (cpu-chain-case! sess 'f32 "silu" t t)
+    (cpu-chain-case! sess 'f32 "relu" nil nil)
+    (cpu-chain-case! sess 'f32 "" t t)
+    (cpu-chain-case! sess 'bf16 "silu" t nil)
+    (cpu-chain-case! sess 'bf16 "relu" t t)
+    (cpu-chain-case! sess 'f16 "silu" nil t)
+    (cpu-quant-cases! sess)
+    (cpu-gelu-case! sess)
+    (cpu-reject! sess)
+    (check (cat "CPU handle leak: " (str h0) " -> " (str (live sess))) (fx= h0 (live sess)))
+    (print "[PASS] CPU gate: zero leaked handles")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: live CUDA
+;; ---------------------------------------------------------------------------
+
+;; Tolerance of a result dtype.
+(def- tol ((dt sym)) -> f64
+  (cond ((eq dt 'bf16) 2.0e-2) ((eq dt 'f16) 4.0e-3) (t 2.0e-4)))
+
+;; One LT_GEMM line on the GPU against the CPU daemon.
+(def- gpu-lt-case! ((gpu rt/RtSession) (cpu rt/RtSession) (label str) (dt sym) (ep str) (m i64) (n i64) (k i64)
+                    (ta bool) (tb bool) (odt str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bias (not (or (equal ep "none") (equal ep "relu") (equal ep "silu") (equal ep "gelu"))))
+         (line (plf/lt-line ep "p:0" "p:1" (if bias "p:2" "") m n k ta tb odt))
+         (rdt (if (equal odt "") dt (sym odt)))
+         (seed (fx+ (fx* m 3) n))
+         (og (operands! gpu dt m n k seed)) (oc (operands! cpu dt m n k seed))
+         (yg (run-plan! gpu 3 '(0) (list line) og)) (yc (run-plan! cpu 3 '(0) (list line) oc))
+         (err (max-rel (dn! gpu rdt yg) (dn! cpu rdt yc))))
+    (check (cat label " " line ": GPU vs CPU max rel err " (str err)) (f64< err (tol (if (equal odt "") dt 'bf16))))
+    (free-all! gpu (cons yg og))
+    (free-all! cpu (cons yc oc))
+    (print (cat "[PASS] " label " " line ": GPU vs CPU max rel err " (str err)))
+    t))
+
+;; LT_GEMM routes against the CPU reference.
+(def- gate-gpu-ops! ((gpu rt/RtSession) (cpu rt/RtSession) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (gpu-lt-case! gpu cpu label 'f32 "relu_bias" 96 160 72 nil nil "")
+  (gpu-lt-case! gpu cpu label 'f32 "silu" 64 96 48 t nil "")
+  (gpu-lt-case! gpu cpu label 'f32 "gelu_bias" 40 64 32 nil t "")
+  (gpu-lt-case! gpu cpu label 'bf16 "silu_bias" 256 512 512 nil nil "")
+  (gpu-lt-case! gpu cpu label 'bf16 "silu_bias" 256 512 512 nil t "f32")
+  (gpu-lt-case! gpu cpu label 'bf16 "relu_bias" 128 256 64 nil t "")
+  (gpu-lt-case! gpu cpu label 'bf16 "gelu" 64 128 64 nil nil "")
+  (gpu-lt-case! gpu cpu label 'f16 "bias" 64 128 96 t t "")
+  (gpu-lt-case! gpu cpu label 'f16 "silu_bias" 128 64 32 nil nil "bf16"))
+
+;; The CUDA Graph plan: f32 relu_bias -> bf16 cast -> fused silu_bias mma -> gelu_bias with an f32 result.
+(def- graph-lines () -> (list str)
+  (list "LT_GEMM relu_bias p:0 p:1 p:2 128 256 96 0 0" "CAST bf16 r:0" "LT_GEMM silu_bias r:1 p:3 p:4 128 256 256 0 1"
+        "LT_GEMM gelu_bias r:2 p:3 p:4 128 256 256 0 1 f32"))
+
+;; Fresh ALIEN_ML_PLAN_CGRAPH=1 daemon: captured on the first run, replays bit-identical, PLAN_FREE leak-free.
+(def- gate-graph! ((cg rt/RtSession) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (live cg))
+         (ins (list (up! cg 'f32 (rnd 81 (fx* 128 96) 1.0)) (up! cg 'f32 (rnd 82 (fx* 96 256) 0.2)) (up! cg 'f32 (rnd 83 256 0.5))
+                    (up! cg 'bf16 (rnd 84 (fx* 256 256) 0.1)) (up! cg 'bf16 (rnd 85 256 0.5))))
+         (p (ok "PLAN_CREATE" (rt/rt-plan-create cg 5 '(3) (graph-lines))))
+         (y1 (car (ok "run 1" (rt/rt-plan-run cg p ins nil)))) (v1 (dn! cg 'f32 y1))
+         (_c (check (cat "LT_GEMM plan captured on its first run: " (format-sexp (rt/rt-plan-info cg p)))
+                    (and (fx= (plan-field cg p "captures") 1) (fx= (plan-field cg p "cgraph") 1))))
+         (_r (replay-check! cg p ins v1 4)))
+    (check (cat "LT_GEMM graph: " (format-sexp (rt/rt-plan-info cg p))) (and (fx= (plan-field cg p "captures") 1) (fx>= (plan-field cg p "replays") 4)))
+    (ok "PLAN_FREE" (rt/rt-plan-free cg p))
+    (free-all! cg (cons y1 ins))
+    (check (cat "CUDA Graph daemon handle leak: " (str h0) " -> " (str (live cg))) (fx= h0 (live cg)))
+    (print "[PASS] CUDA Graph: LT_GEMM plan captured on the first run (no eager fallback), 4 replays bit-identical, 0 leaks")
+    t))
+
+;; Runs the plan n more times; every result must equal v1 bit for bit.
+(def- replay-check! ((cg rt/RtSession) (p i64) (ins (list i64)) (v1 f32-vec) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0) t
+    (let* ((y (car (ok "replay" (rt/rt-plan-run cg p ins nil)))) (err (max-rel (dn! cg 'f32 y) v1)))
+      (free-all! cg (list y))
+      (check (cat "replay bit-identical (err " (str err) ")") (f64= err 0.0))
+      (replay-check! cg p ins v1 (fx- n 1)))))
+
+;; Symbolic autocast MLP inputs (x, w_i bf16, b_i f32) with uploads on both daemons.
+(struct Mlp (ins (list ten/Tensor)) (hg (list i64)) (hc (list i64)) (y ten/Tensor))
+
+;; Layers of y = cast_bf16(act(autocast-linear(x, w_i, b_i))).
+(def- mlp-fwd ((ws (list ten/Tensor)) (bs (list ten/Tensor)) (act sym) (x ten/Tensor)) -> ten/Tensor
+  (if (null ws) x
+    (let ((z (mp/autocast-linear (mp/make-bf16-policy) x (car ws) (car bs))))
+      (mlp-fwd (cdr ws) (cdr bs) act (ops/t-cast (if (eq act 'silu) (ops/t-silu z) (ops/t-relu z)) 'bf16)))))
+
+;; A 3-layer bf16 autocast MLP (M 96, width 128) plus an f32 multi-use branch, uploaded on both daemons.
+(def- mlp-make! ((gpu rt/RtSession) (cpu rt/RtSession) (act sym)) -> Mlp (!io !fs !net !try)
+  (let* ((x (ten/tensor-symbolic "x" 'bf16 '(96 128)))
+         (ws (list (ten/tensor-symbolic "w0" 'bf16 '(128 128)) (ten/tensor-symbolic "w1" 'bf16 '(128 128)) (ten/tensor-symbolic "w2" 'bf16 '(128 128))))
+         (bs (list (ten/tensor-symbolic "b0" 'f32 '(128)) (ten/tensor-symbolic "b1" 'f32 '(128)) (ten/tensor-symbolic "b2" 'f32 '(128))))
+         (vals (list (rnd 91 (fx* 96 128) 1.0) (rnd 92 16384 0.1) (rnd 93 16384 0.1) (rnd 94 16384 0.1)
+                     (rnd 95 128 0.3) (rnd 96 128 0.3) (rnd 97 128 0.3)))
+         (dts '(bf16 bf16 bf16 bf16 f32 f32 f32)))
+    (make-mlp (cons x (append ws bs)) (up-list! gpu dts vals nil) (up-list! cpu dts vals nil) (mlp-fwd ws bs act x))))
+
+;; Uploads parallel dtype / value lists.
+(def- up-list! ((sess rt/RtSession) (dts (list sym)) (vals (list f32-vec)) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (null dts) (reverse acc) (up-list! sess (cdr dts) (cdr vals) (cons (up! sess (car dts) (car vals)) acc))))
+
+;; ml-plan-compile! fusion on the GPU: fewer ops than with LT fusion off, results within bf16 of the CPU daemon.
+(def- gate-dag-gpu! ((gpu rt/RtSession) (cpu rt/RtSession) (act sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((mm (mlp-make! gpu cpu act))
+         (pf (ok "compile LT" (xr/ml-plan-compile-opts! gpu (mlp-ins mm) (list (mlp-y mm)) t t)))
+         (pu (ok "compile no LT" (xr/ml-plan-compile-opts! gpu (mlp-ins mm) (list (mlp-y mm)) t nil)))
+         (pc (ok "compile CPU" (xr/ml-plan-compile! cpu (mlp-ins mm) (list (mlp-y mm)))))
+         (nf (plan-field gpu (xr/rtplan-plan-id pf) "ops")) (nu (plan-field gpu (xr/rtplan-plan-id pu) "ops"))
+         (yg (car (ok "run" (rt/rt-plan-run gpu (xr/rtplan-plan-id pf) (mlp-hg mm) nil))))
+         (yc (car (ok "run" (rt/rt-plan-run cpu (xr/rtplan-plan-id pc) (mlp-hc mm) nil))))
+         (err (max-rel (dn! gpu 'bf16 yg) (dn! cpu 'bf16 yc))))
+    (check (cat "DAG " (str act) " MLP: LT plan " (str nf) " ops < " (str nu) " ops") (and (fx= nf 3) (fx< nf nu)))
+    (check (cat "DAG " (str act) " MLP GPU LT vs CPU max rel err " (str err)) (f64< err 3.0e-2))
+    (map-free! gpu (list pf pu))
+    (ok "free" (xr/ml-plan-free! cpu pc))
+    (free-all! gpu (cons yg (mlp-hg mm)))
+    (free-all! cpu (cons yc (mlp-hc mm)))
+    (print (cat "[PASS] ml-plan-compile! " (str act) " autocast MLP: " (str nu) " ops -> " (str nf) " LT_GEMM ops, GPU vs CPU err " (str err)))
+    t))
+
+;; Frees compiled plans.
+(def- map-free! ((sess rt/RtSession) (ps (list xr/RtPlan))) -> bool (!io !net !try)
+  (if (null ps) t (let ((_f (ok "free" (xr/ml-plan-free! sess (car ps))))) (map-free! sess (cdr ps)))))
+
+;; f32 relu(x @ w + b) where h = x @ w + b also feeds the output: only the bias part fuses, results match the CPU.
+(def- gate-multi-use! ((gpu rt/RtSession) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (ten/tensor-symbolic "x" 'f32 '(48 64))) (w (ten/tensor-symbolic "w" 'f32 '(64 80))) (b (ten/tensor-symbolic "b" 'f32 '(80)))
+         (h (ops/t-add (ops/t-matmul x w) b)) (y (ops/t-add (ops/t-relu h) h))
+         (vals (list (rnd 101 (fx* 48 64) 1.0) (rnd 102 (fx* 64 80) 0.2) (rnd 103 80 0.5))) (dts '(f32 f32 f32))
+         (hg (up-list! gpu dts vals nil)) (hc (up-list! cpu dts vals nil))
+         (pf (ok "compile" (xr/ml-plan-compile-opts! gpu (list x w b) (list y) t t)))
+         (pc (ok "compile CPU" (xr/ml-plan-compile! cpu (list x w b) (list y))))
+         (yg (car (ok "run" (rt/rt-plan-run gpu (xr/rtplan-plan-id pf) hg nil))))
+         (yc (car (ok "run" (rt/rt-plan-run cpu (xr/rtplan-plan-id pc) hc nil))))
+         (err (max-rel (dn! gpu 'f32 yg) (dn! cpu 'f32 yc))))
+    (check (cat "multi-use h: GPU vs CPU max rel err " (str err)) (f64< err 2.0e-4))
+    (ok "free" (xr/ml-plan-free! gpu pf))
+    (ok "free" (xr/ml-plan-free! cpu pc))
+    (free-all! gpu (cons yg hg))
+    (free-all! cpu (cons yc hc))
+    (print (cat "[PASS] multi-use intermediate: relu(h) + h keeps h materialized, GPU vs CPU err " (str err)))
+    t))
+
+;; Parses, verifies and loads one kernel.
+(def- kload! ((sess rt/RtSession) (label str) (ast any)) -> i64 (!io !fs !net !try)
+  (let ((pk (ok (cat label " parse") (fe/parse-kernel ast))))
+    (ok (cat "load " label) (rt/rt-kernel-load sess (ir/gir-with-checked (ok label (gv/verify-kernel pk)) nil)))))
+
+;; y = SiLU(x + b[column]) over packed bf16 words.
+(def- bias-silu-ast () -> any
+  '(def-kernel cr10t_bias_silu_bf16 ((x (slice u32 global)) (b (slice u32 global)) (y (slice u32 global mut)) (n i64) (fw i64))
+     (:block (256 1 1))
+     (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+       (if (< i n)
+         (let* ((xw u32 (at x i)) (bw u32 (at b (% i fw)))
+                (a f32 (+ (bf16-u32-to-f32 xw) (bf16-u32-to-f32 bw)))
+                (c f32 (+ (bf16-u32-to-f32 (shr xw (cast u32 16))) (bf16-u32-to-f32 (shr bw (cast u32 16))))))
+           (put! y i (bit-or (f32-to-bf16-u32 (/ a (+ 1.0 (exp2-approx (* (- 0.0 a) 1.4426950408889634)))))
+                             (shl (f32-to-bf16-u32 (/ c (+ 1.0 (exp2-approx (* (- 0.0 c) 1.4426950408889634))))) (cast u32 16)))))))))
+
+;; Flagship-shaped BF16 infer stack (B 64 x T 128, D 256, MLP 256 -> 1024 -> 256): 10 ops -> 8, fused == unfused.
+(def- gate-flagship! ((gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 8192) (d 256) (f 1024) (r 5000) (nd (fx* n d)) (nf (fx* n f))
+         (tw (up! gpu 'bf16 (rnd 111 (fx* r d) 0.8))) (ro (ok "ro" (rt/rt-upload-i64 gpu (i64-vec-from-list (list 0 r)))))
+         (lnw (up! gpu 'bf16 (rnd 112 d 1.0))) (lnb (up! gpu 'bf16 (rnd 113 d 0.2)))
+         (w1 (up! gpu 'bf16 (rnd 114 (fx* d f) 0.06))) (b1 (up! gpu 'bf16 (rnd 115 f 0.3))) (w2 (up! gpu 'bf16 (rnd 116 (fx* f d) 0.03)))
+         (kl (kload! gpu "ln" (lw/ln-warp-fwd-ast-dt t 'bf16))) (ks (kload! gpu "act" (bias-silu-ast)))
+         (rpb (lw/ln-warp-fwd-rows-per-block-dt 'bf16 n d)) (hh (lambda ((h i64)) -> str (cat "h:" (str h))))
+         (lines (list (cat "TBE_FWD " (funcall hh tw) " " (funcall hh ro) " p:0 p:1 none " (str n) " 1 " (str d) " 0")
+                      "CAST bf16 r:0"
+                      (cat "HSTU_ATTN_FWD r:1 r:1 r:1 p:2 none 64 " (str n) " 4 64 128 0 0.125 0 1")
+                      (cat "FILL bf16 " (str nd) " 0.0")
+                      (fru/fmt-cuda-launch kl (list (fx/ (fx+ n (fx- rpb 1)) rpb) 1 1) '(32 1 1)
+                                           (list "r:bf16:r:2" (cat "r:bf16:" (funcall hh lnw)) (cat "r:bf16:" (funcall hh lnb))
+                                                 "w:bf16:r:3" (cat "s:i32:" (str d)) (cat "s:f64:" (cdr (fru/format-wire-scalar 'f64 1.0e-5)))
+                                                 (cat "s:i32:" (str n)) (cat "s:i32:" (str rpb)) (cat "s:i32:" (str (lw/ln-warp-fwd-lanes-dt 'bf16 d)))))
+                      (cat "GEMM r:3 " (funcall hh w1) " " (str n) " " (str f) " " (str d) " 0 0")
+                      (cat "FILL bf16 " (str nf) " 0.0")
+                      (fru/fmt-cuda-launch ks (list (fx/ (fx+ (fx/ nf 2) 255) 256) 1 1) '(256 1 1)
+                                           (list "r:bf16:r:5" (cat "r:bf16:" (funcall hh b1)) "w:bf16:r:6"
+                                                 (cat "s:i64:" (str (fx/ nf 2))) (cat "s:i64:" (str (fx/ f 2)))))
+                      (cat "GEMM r:6 " (funcall hh w2) " " (str n) " " (str d) " " (str f) " 0 0")))
+         (fl (plf/fuse-plan-lines lines '(8) (list (cons ks "silu_bias"))))
+         (ins (list (ok "ids" (rt/rt-upload-i64 gpu (i64-vec-from-list (ids-list (fx* 4 n) r 17 nil))))
+                    (ok "bags" (rt/rt-upload-i64 gpu (i64-vec-from-list (step-list (fx+ n 1) 4 0 nil))))
+                    (ok "seqs" (rt/rt-upload-i64 gpu (i64-vec-from-list (step-list 65 128 0 nil))))))
+         (yu (run-plan! gpu 3 '(8) lines ins))
+         (yf (run-plan! gpu 3 (plf/ltfused-out-regs fl) (plf/ltfused-lines fl) ins))
+         (err (max-rel (dn! gpu 'bf16 yf) (dn! gpu 'bf16 yu))))
+    (check (cat "Flagship: " (str (length lines)) " ops -> " (str (length (plf/ltfused-lines fl))))
+           (and (fx= (length lines) 9) (fx= (length (plf/ltfused-lines fl)) 7) (fx= (plf/ltfused-n-fused fl) 1)))
+    (check (cat "Flagship fused vs unfused max rel err " (str err)) (f64< err 3.0e-2))
+    (free-all! gpu (append (list yu yf tw ro lnw lnb w1 b1 w2) ins))
+    (print (cat "[PASS] Flagship BF16 infer stack: " (str (length lines)) " ops -> " (str (length (plf/ltfused-lines fl)))
+                " (LT_GEMM silu_bias), fused vs unfused max rel err " (str err)))
+    t))
+
+;; n LCG ids below m.
+(def- ids-list ((n i64) (m i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (ids-list (fx- n 1) m (lcg x) (cons (fxmod (fxshr x 5) m) acc))))
+
+;; (0, step, 2 step, ..) of n values.
+(def- step-list ((n i64) (step i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (step-list n step (fx+ i 1) (cons (fx* i step) acc))))
+
+;; Writes a launcher wrapper exporting env before execing the daemon binary.
+(def- launcher! ((dir str) (bin str) (name str) (env str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (check (cat "write " name " launcher")
+           (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; INFO cuda_launches counter of a daemon.
+(def- launches ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "cuda_launches")))) (if (null v) -1 v)))
+
+;; Kernel launches counted by one f32 LT_GEMM relu_bias 64x64x64 plan run (cuBLASLt counts none, the classic
+;; route launches its epilogue kernel).
+(def- route-launches! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (let* ((ops (operands! sess 'f32 64 64 64 7)) (l0 (launches sess))
+         (y (run-plan! sess 3 '(0) '("LT_GEMM relu_bias p:0 p:1 p:2 64 64 64 0 0") ops)) (l1 (launches sess)))
+    (free-all! sess (cons y ops))
+    (fx- l1 l0)))
+
+;; ALIEN_ML_PLAN_LT_GEMM_NO_LT=0 keeps the cuBLASLt route (same launches as the default daemon), =1 forces classic.
+(def- gate-route-env! ((dir str) (bin str) (gpu rt/RtSession)) -> bool (!io !fs !net !exec !try)
+  (let* ((d0 (route-launches! gpu))
+         (s0 (ok "NO_LT=0 daemon" (rt/rt-start (launcher! dir bin "cuda-nolt0" "ALIEN_ML_PLAN_LT_GEMM_NO_LT=0") "cuda")))
+         (dz (route-launches! s0)) (_a (rt/rt-stop s0))
+         (s1 (ok "NO_LT=1 daemon" (rt/rt-start (launcher! dir bin "cuda-nolt1" "ALIEN_ML_PLAN_LT_GEMM_NO_LT=1") "cuda")))
+         (d1 (route-launches! s1)) (_b (rt/rt-stop s1)))
+    (check (cat "route launches default " (str d0) " NO_LT=0 " (str dz) " NO_LT=1 " (str d1))
+           (and (fx= dz d0) (fx> d1 d0)))
+    (print (cat "[PASS] ALIEN_ML_PLAN_LT_GEMM_NO_LT=0 keeps cuBLASLt (" (str dz) " launches), =1 classic (" (str d1) ")"))
+    t))
+
+;; Gate 2 driver (CUDA daemons: default, classic route only, NO_LT=0 / =1 route probes, ALIEN_ML_CUDA_CAST=0 on both
+;; routes, CUDA Graph auto-capture).
+(def- gate-gpu! ((dir str) (bin str) (gpu rt/RtSession) (cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((h0 (live gpu))
+         (_o (gate-gpu-ops! gpu cpu "cuBLASLt"))
+         (_d (list (gate-dag-gpu! gpu cpu 'relu) (gate-dag-gpu! gpu cpu 'silu) (gate-multi-use! gpu cpu)))
+         (_f (gate-flagship! gpu))
+         (h1 (live gpu))
+         (cl (ok "classic daemon" (rt/rt-start (launcher! dir bin "cuda-classic" "ALIEN_ML_PLAN_LT_GEMM_NO_LT=1") "cuda")))
+         (_c (gate-gpu-ops! cl cpu "classic"))
+         (_s1 (rt/rt-stop cl))
+         (_r (gate-route-env! dir bin gpu))
+         (c0 (ok "cast0 daemon" (rt/rt-start (launcher! dir bin "cuda-cast0" "ALIEN_ML_CUDA_CAST=0") "cuda")))
+         (_k (gate-gpu-ops! c0 cpu "cuBLASLt ALIEN_ML_CUDA_CAST=0"))
+         (_s3 (rt/rt-stop c0))
+         (c1 (ok "cast0 classic daemon"
+                 (rt/rt-start (launcher! dir bin "cuda-cast0-classic" "ALIEN_ML_CUDA_CAST=0 ALIEN_ML_PLAN_LT_GEMM_NO_LT=1") "cuda")))
+         (_k1 (gate-gpu-ops! c1 cpu "classic ALIEN_ML_CUDA_CAST=0"))
+         (_s4 (rt/rt-stop c1))
+         (cg (ok "cgraph daemon" (rt/rt-start (launcher! dir bin "cuda-cgraph" "ALIEN_ML_PLAN_CGRAPH=1") "cuda")))
+         (_g (gate-graph! cg cpu))
+         (_s2 (rt/rt-stop cg))
+         (_h (gate-hugek! dir bin gpu)))
+    (check (cat "GPU handle leak: " (str h0) " -> " (str h1)) (fx= h0 h1))
+    (print "[PASS] GPU gate: zero leaked handles")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b (CR11-W8): huge-K and unaligned bf16 / f16 weight-gradient GEMMs (cuBLASLt split-K reductions)
+;; ---------------------------------------------------------------------------
+
+;; rows x cols operand of dt built on the device: silu(U @ V) of uploaded random rank-16 factors (no huge upload).
+(def- dev-operand! ((sess rt/RtSession) (rows i64) (cols i64) (seed i64) (dt sym)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((u (up! sess 'f32 (rnd seed (fx* rows 16) 1.0))) (v (up! sess 'f32 (rnd (fx+ seed 1) (fx* 16 cols) 1.0)))
+         (lines (cons (cat "GEMM p:0 p:1 " (str rows) " " (str cols) " 16 0 0")
+                      (cons "EW_UNARY silu r:0" (if (eq dt 'f32) nil (list (cat "CAST " (str dt) " r:1"))))))
+         (y (run-plan! sess 2 (list (if (eq dt 'f32) 1 2)) lines (list u v))))
+    (free-all! sess (list u v))
+    y))
+
+;; (max |a - b| / max |b|, cosine similarity) of a result against its reference.
+(def- parity ((a f32-vec) (b f32-vec)) -> (list f64)
+  (if (not (fx= (len a) (len b))) (list 1.0e30 0.0) (parity-loop a b 0 0.0 0.0 0.0 0.0 0.0)))
+
+;; Tail loop of parity.
+(def- parity-loop ((a f32-vec) (b f32-vec) (i i64) (md f64) (mr f64) (ab f64) (aa f64) (bb f64)) -> (list f64)
+  (if (fx>= i (len b))
+    (list (if (f64> mr 0.0) (f64/ md mr) 1.0e30) (f64/ ab (f64sqrt (f64* aa bb))))
+    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d0 (f64- x y)) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)) (ay (if (f64< y 0.0) (f64- 0.0 y) y)))
+      (parity-loop a b (fx+ i 1) (if (or (f64> d md) (not (f64= d d))) (if (f64= d d) d 1.0e30) md) (if (f64> ay mr) ay mr)
+                   (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+
+;; Runs reps GEMMs after four warm-up calls (lazy setup and the hot-call tuning window) and returns their mean wall
+;; milliseconds between two SYNCs.
+(def- gemm-ms! ((sess rt/RtSession) (a i64) (b i64) (m i64) (n i64) (k i64) (ta bool) (reps i64)) -> f64 (!io !net !try)
+  (let* ((_w (gemm-loop! sess a b m n k ta 4)) (_s (ok "SYNC" (rt/rt-sync sess))) (t0 (sys-time-ns)) (_l (gemm-loop! sess a b m n k ta reps))
+         (_e (ok "SYNC" (rt/rt-sync sess))))
+    (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* 1.0e6 (f64 reps)))))
+
+;; Tail loop of gemm-ms!.
+(def- gemm-loop! ((sess rt/RtSession) (a i64) (b i64) (m i64) (n i64) (k i64) (ta bool) (i i64)) -> bool (!io !net !try)
+  (if (fx<= i 0) t
+    (let ((c (ok "GEMM" (rt/rt-gemm sess a b m n k ta nil)))) (ok "free" (rt/rt-free sess c)) (gemm-loop! sess a b m n k ta (fx- i 1)))))
+
+;; One plain dt GEMM op(A)[M,K] @ B[K,N] (ta: A stored [K,M], the weight-gradient layout) against the strict f32
+;; GEMM of the same rounded operands: within tol, cosine > 0.9999, bit-identical repeats after the hot-call tuning
+;; window and, with speed, at least 2x faster than the f32 GEMM (the 16x16-tile kernels of a COMPUTE_TYPE-only
+;; cuBLASLt search were up to 12x slower than strict f32 on these shapes).
+(def- hugek-case! ((gpu rt/RtSession) (label str) (dt sym) (m i64) (n i64) (k i64) (ta bool) (tol f64) (speed bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (if ta (dev-operand! gpu k m 11 dt) (dev-operand! gpu m k 11 dt))) (b (dev-operand! gpu k n 23 dt))
+         (af (ok "CAST f32 A" (rt/rt-cast gpu "f32" a))) (bf (ok "CAST f32 B" (rt/rt-cast gpu "f32" b)))
+         (ms (gemm-ms! gpu a b m n k ta 6)) (ms32 (if speed (gemm-ms! gpu af bf m n k ta 3) 0.0))
+         (y1 (ok "GEMM" (rt/rt-gemm gpu a b m n k ta nil))) (y2 (ok "GEMM" (rt/rt-gemm gpu a b m n k ta nil)))
+         (r (ok "f32 GEMM" (rt/rt-gemm gpu af bf m n k ta nil)))
+         (v1 (dn! gpu dt y1)) (p (parity v1 (dn! gpu 'f32 r)))
+         (tag (cat label " " (str dt) " " (str m) "x" (str n) "x" (str k) (if ta " ta=1" " ta=0") ": " (str ms) " ms (f32 "
+                   (str ms32) " ms), norm err " (str (car p)) ", cos " (str (at p 1)))))
+    (check (cat tag " within tolerance") (and (f64< (car p) tol) (f64> (at p 1) 0.9999)))
+    (check (cat tag " deterministic") (equal v1 (dn! gpu dt y2)))
+    (check (cat tag " faster than strict f32") (or (not speed) (f64< (f64* 2.0 ms) ms32)))
+    (free-all! gpu (list a b af bf y1 y2 r))
+    (print (cat "[PASS] " tag))
+    t))
+
+;; The LT_GEMM epilogue route (heuristic prepare over every reduction scheme) on a huge-K weight-gradient shape
+;; against the strict f32 GEMM of the same rounded operands.
+(def- lt-hugek-case! ((gpu rt/RtSession) (dt sym) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (dev-operand! gpu k m 41 dt)) (b (dev-operand! gpu k n 43 dt))
+         (af (ok "CAST f32 A" (rt/rt-cast gpu "f32" a))) (bf (ok "CAST f32 B" (rt/rt-cast gpu "f32" b)))
+         (line (plf/lt-line "none" "p:0" "p:1" "" m n k t nil ""))
+         (y (run-plan! gpu 2 '(0) (list line) (list a b))) (r (ok "f32 GEMM" (rt/rt-gemm gpu af bf m n k t nil)))
+         (p (parity (dn! gpu dt y) (dn! gpu 'f32 r))))
+    (check (cat line ": norm err " (str (car p)) " cos " (str (at p 1)))
+           (and (f64< (car p) (if (eq dt 'bf16) 2.0e-2 4.0e-3)) (f64> (at p 1) 0.9999)))
+    (free-all! gpu (list a b af bf y r))
+    (print (cat "[PASS] huge-K " (str dt) " " line ": norm err " (str (car p)) ", cos " (str (at p 1))))
+    t))
+
+;; An ALIEN_ML_PLAN_CGRAPH=1 daemon captures a huge-K bf16 LT_GEMM plan (split-K kernels with workspace counters)
+;; on its first run; every replay is bit-identical to the first result and within tolerance of strict f32.
+(def- lt-hugek-graph! ((cg rt/RtSession) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (dev-operand! cg k m 51 'bf16)) (b (dev-operand! cg k n 53 'bf16))
+         (af (ok "CAST f32 A" (rt/rt-cast cg "f32" a))) (bf (ok "CAST f32 B" (rt/rt-cast cg "f32" b)))
+         (p (ok "PLAN_CREATE" (rt/rt-plan-create cg 2 '(0) (list (plf/lt-line "none" "p:0" "p:1" "" m n k t nil "")))))
+         (y1 (car (ok "run 1" (rt/rt-plan-run cg p (list a b) nil)))) (v1 (dn! cg 'bf16 y1))
+         (_c (check (cat "huge-K LT_GEMM plan captured on its first run: " (format-sexp (rt/rt-plan-info cg p)))
+                    (and (fx= (plan-field cg p "captures") 1) (fx= (plan-field cg p "cgraph") 1))))
+         (y2 (car (ok "run 2" (rt/rt-plan-run cg p (list a b) nil)))) (y3 (car (ok "run 3" (rt/rt-plan-run cg p (list a b) nil))))
+         (r (ok "f32 GEMM" (rt/rt-gemm cg af bf m n k t nil))) (q (parity v1 (dn! cg 'f32 r))))
+    (check "huge-K LT_GEMM graph replays bit-identical" (and (equal v1 (dn! cg 'bf16 y2)) (equal v1 (dn! cg 'bf16 y3))))
+    (check (cat "huge-K LT_GEMM graph norm err " (str (car q))) (and (f64< (car q) 2.0e-2) (f64> (at q 1) 0.9999)))
+    (ok "PLAN_FREE" (rt/rt-plan-free cg p))
+    (free-all! cg (list a b af bf y1 y2 y3 r))
+    (print (cat "[PASS] CUDA Graph: huge-K bf16 LT_GEMM " (str m) "x" (str n) "x" (str k)
+                " captured on the first run, 2 replays bit-identical, norm err " (str (car q))))
+    t))
+
+;; Widens (or, with narrow, rounds) one vector to the other float width; the tail loops of widen / narrow.
+(def- widen ((v f32-vec)) -> f64-vec (widen-loop v (f64-vec-make (len v) 0.0) 0))
+
+;; Tail loop of widen.
+(def- widen-loop ((v f32-vec) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i (len v)) out (widen-loop v (put out i (f64 (at v i))) (fx+ i 1))))
+
+;; Rounds an f64 vector to f32.
+(def- narrow ((v f64-vec)) -> f32-vec (narrow-loop v (f32-vec-make (len v) 0.0) 0))
+
+;; Tail loop of narrow.
+(def- narrow-loop ((v f64-vec) (out !f32-vec) (i i64)) -> f32-vec
+  (if (fx>= i (len v)) out (narrow-loop v (put out i (at v i)) (fx+ i 1))))
+
+;; Strict FP32 keeps IEEE products (no TF32): the f32 GEMM of zero-mean data against the f64 GEMM of the same values.
+(def- strict-f32-case! ((gpu rt/RtSession) (label str) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((av (rnd 31 (fx* k m) 1.0)) (bv (rnd 37 (fx* k n) 1.0))
+         (a (up! gpu 'f32 av)) (b (up! gpu 'f32 bv))
+         (ad (ok "upload f64 A" (rt/rt-upload-f64 gpu (widen av)))) (bd (ok "upload f64 B" (rt/rt-upload-f64 gpu (widen bv))))
+         (y (ok "f32 GEMM" (rt/rt-gemm gpu a b m n k t nil))) (yd (ok "f64 GEMM" (rt/rt-gemm gpu ad bd m n k t nil)))
+         (p (parity (dn! gpu 'f32 y) (narrow (ok "download f64" (rt/rt-download-f64 gpu yd))))))
+    (check (cat label " strict f32 vs f64 norm err " (str (car p))) (f64< (car p) 1.0e-5))
+    (free-all! gpu (list a b ad bd y yd))
+    (print (cat "[PASS] " label " strict f32 " (str m) "x" (str n) "x" (str k) " ta=1 vs f64: norm err " (str (car p))))
+    t))
+
+;; Default daemon: PyTorch-equivalent split-K reductions (bf16 partials) on huge-K align2 / align1 shapes; an
+;; ALIEN_ML_GEMM_FP32_REDUCTION=1 daemon keeps every partial in FP32 (single-rounding accuracy) and stays fast.
+(def- gate-hugek! ((dir str) (bin str) (gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((h0 (live gpu)))
+    (hugek-case! gpu "huge-K align2" 'bf16 96 6270 131072 t 2.0e-2 t)
+    (hugek-case! gpu "huge-K align1" 'bf16 95 6271 65536 t 2.0e-2 nil)
+    (hugek-case! gpu "huge-K align1" 'f16 95 6271 65536 t 4.0e-3 nil)
+    (hugek-case! gpu "huge-K" 'bf16 160 6400 32768 t 2.0e-2 nil)
+    (hugek-case! gpu "standard" 'bf16 2048 1024 4096 nil 2.0e-2 nil)
+    (lt-hugek-case! gpu 'bf16 96 6270 131072)
+    (lt-hugek-case! gpu 'f16 95 6271 65536)
+    (strict-f32-case! gpu "default" 96 640 4096)
+    (check (cat "huge-K handle leak: " (str h0) " -> " (str (live gpu))) (fx= h0 (live gpu)))
+    (let ((cg (ok "cgraph daemon" (rt/rt-start (launcher! dir bin "cuda-cgraph-hugek" "ALIEN_ML_PLAN_CGRAPH=1") "cuda"))))
+      (lt-hugek-graph! cg 96 6270 131072)
+      (rt/rt-stop cg))
+    (let ((f (ok "FP32 reduction daemon" (rt/rt-start (launcher! dir bin "cuda-fp32red" "ALIEN_ML_GEMM_FP32_REDUCTION=1") "cuda"))))
+      (hugek-case! f "ALIEN_ML_GEMM_FP32_REDUCTION=1" 'bf16 96 6270 131072 t 6.0e-3 t)
+      (hugek-case! f "ALIEN_ML_GEMM_FP32_REDUCTION=1" 'bf16 95 6271 65536 t 6.0e-3 nil)
+      (strict-f32-case! f "ALIEN_ML_GEMM_FP32_REDUCTION=1" 96 640 4096)
+      (rt/rt-stop f))
+    (print "[PASS] huge-K gate: zero leaked handles")
+    t))
+
+;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr10-lt"))
+         (_p (list (gate-lines!) (gate-dag!) (purity-gate! dir)))
+         (bin (resolve-daemon!))
+         (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
+         (_c (gate-cpu! cpu))
+         (want-gpu (equal (sh/getenv-or "ALIEN_ML_CR10_GPU" "") "1"))
+         (sess-r (if want-gpu (rt/rt-start bin "cuda") (cons 'skip "ALIEN_ML_CR10_GPU != 1"))))
+    (if (and (pairp sess-r) (eq (car sess-r) 'ok))
+      (let ((_g (gate-gpu! dir bin (cdr sess-r) cpu))) (rt/rt-stop (cdr sess-r)))
+      (print (cat "[SKIP] live CUDA gate: " (format-sexp sess-r))))
+    (rt/rt-stop cpu)
+    (sh/rm-rf dir)
+    (print "M13_CR10_PLAN_LT_GEMM_PASSED")
+    0))
+
+;; CLI entrypoint for alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,425 @@
+;;; lib/browser/render_rich.aln -- Inline SVG, Bounded Canvas2D (Gradients/Shadows), Inline Rich Text Runs,
+;;; Auto-Sized Table Layout & Z-Index Stacking Contexts for AlienBrowser.
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Security invariants:
+;;;   1. Inline SVG runs `sec_validate/svg-has-external-ref?` BEFORE invoking `svg`, blocking all
+;;;      `<script>`, `<foreignObject>`, `href`, `url()`, `data:`, and external schemes fail-closed.
+;;;   2. Canvas2D enforces strict command count (<= 2048) and `BrowserLimits.max_viewport_pixels` budgets.
+;;;   3. Inline runs, tables, and z-layers clamp geometry/counts deterministically in Q4/px integers.
+
+(module browser.render_rich
+  (export svg-render-to-bitmap
+          Canvas2DCmd C2Clear C2FillRect C2StrokeRect C2FillCircle C2Line C2LinearGrad C2BoxShadow C2Text
+          canvas2d-render-to-bitmap
+          InlineSpan make-inlinespan inlinespan-p
+          inlinespan-text inlinespan-rgba inlinespan-bg-rgba inlinespan-size-q4
+          inlinespan-underline inlinespan-link-idx
+          layout-inline-runs
+          TableSpec make-tablespec tablespec-p
+          tablespec-headers tablespec-rows tablespec-header-bg tablespec-row-bg
+          tablespec-alt-bg tablespec-border-rgba tablespec-fg-rgba
+          layout-table-cmds
+          ZLayer make-zlayer zlayer-p zlayer-z-index zlayer-cmds
+          compose-z-layers)
+
+  (import result :as res)
+  (import raster :as r)
+  (import svg :as svg)
+  (import ttf :as ttf)
+  (import browser.limits :as lim)
+  (import browser.sec_validate :as sv)
+  (import browser.layout :as lay)
+  (import browser.paint :as pt)
+  (import browser.glyph_atlas :as ga)
+
+  ;; ===========================================================================
+  ;; 1. Zero-Cap Native Inline <svg> Rendering -> Verified BitmapAsset
+  ;; ===========================================================================
+
+  ;; Sanitize and rasterize an inline SVG string via svg under BrowserLimits into a BitmapAsset.
+  ;; Rejects external refs, scripts, foreignObject, and oversized viewports fail-closed!
+  (def svg-render-to-bitmap ((svg-xml str) (w-px i64) (h-px i64) (asset-id i64)
+                             (owner-dom str) (owner-gen i64) (limits lim/BrowserLimits))
+      -> (res/Result pt/BitmapAsset str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (cond
+        ((or (fx<= w-px 0) (fx<= h-px 0)
+             (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l))))
+         (res/Err "ERR_SVG_LIMIT: SVG dimensions exceed max_viewport_pixels"))
+        ((fx> (len svg-xml) (lim/browserlimits-max-doc-bytes l))
+         (res/Err "ERR_SVG_LIMIT: SVG XML exceeds max_doc_bytes"))
+        ((sv/svg-has-external-ref? svg-xml)
+         (res/Err "ERR_SVG_EXT_REF: blocked external reference, script, or foreignObject in inline SVG"))
+        (t
+         (let ((slim (svg/svg-limits (lim/browserlimits-max-doc-bytes l) 32 512
+                       w-px h-px (lim/browserlimits-max-viewport-pixels l) 4096 16384 16)))
+           (match (svg/svg-render-opts svg-xml w-px h-px slim nil)
+             ((res/Err e) (res/Err (cat "ERR_SVG_RENDER: " e)))
+             ((res/Ok cv)
+              (res/Ok (pt/make-bitmapasset asset-id owner-dom owner-gen
+                        (r/canvas-width cv) (r/canvas-height cv) (r/canvas-pixels cv))))))))))
+
+  ;; ===========================================================================
+  ;; 2. Bounded Zero-Cap Canvas2D (Rects, Circles, Lines, Linear Gradients, Box Shadows, Text)
+  ;; ===========================================================================
+
+  (data Canvas2DCmd
+    (C2Clear (rgba i64))
+    (C2FillRect (x i64) (y i64) (w i64) (h i64) (rgba i64))
+    (C2StrokeRect (x i64) (y i64) (w i64) (h i64) (bw i64) (rgba i64))
+    (C2FillCircle (cx i64) (cy i64) (rad i64) (rgba i64))
+    (C2Line (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rgba i64))
+    (C2LinearGrad (x i64) (y i64) (w i64) (h i64) (c0 i64) (c1 i64) (horiz bool))
+    (C2BoxShadow (x i64) (y i64) (w i64) (h i64) (dx i64) (dy i64) (blur i64) (rgba i64))
+    (C2Text (x i64) (y i64) (scale i64) (rgba i64) (txt str)))
+
+  (def- blend-px! ((buf !u8-vec) (w i64) (h i64) (x i64) (y i64) (rgba i64)) -> !u8-vec
+    (if (or (fx< x 0) (fx>= x w) (fx< y 0) (fx>= y h))
+      buf
+      (let ((aa (fxand rgba 255)))
+        (if (fx= aa 0)
+          buf
+          (let* ((off (fxshl (fx+ (fx* y w) x) 2))
+                 (rr (fxand (fxshr rgba 24) 255))
+                 (gg (fxand (fxshr rgba 16) 255))
+                 (bb (fxand (fxshr rgba 8) 255)))
+            (if (fx= aa 255)
+              (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg) (fx+ off 2) bb) (fx+ off 3) 255)
+              (let* ((inv (fx- 255 aa))
+                     (nr (fxshr (fx+ (fx* rr aa) (fx* (u8-vec-ref buf off) inv)) 8))
+                     (ng (fxshr (fx+ (fx* gg aa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 8))
+                     (nb (fxshr (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8)))
+                (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb) (fx+ off 3) 255))))))))
+
+  ;; Replacing (non-blending) clear of full canvas for C2Clear (correctly clears alpha=0 & translucent backgrounds!).
+  (def- c2-clear-loop! ((buf !u8-vec) (off i64) (end i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
+    (if (fx>= off end)
+      buf
+      (let* (((b1 !u8-vec) (u8-vec-set buf off rr))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) gg))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) bb))
+             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) aa)))
+        (c2-clear-loop! b4 (fx+ off 4) end rr gg bb aa))))
+
+  (def- c2-clear-buf! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
+    (c2-clear-loop! buf 0 (fxshl (fx* w h) 2)
+      (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+      (fxand (fxshr rgba 8) 255) (fxand rgba 255)))
+
+  (def- c2-rect-row! ((buf !u8-vec) (w i64) (h i64) (x i64) (x1 i64) (y i64) (rgba i64)) -> !u8-vec
+    (if (fx>= x x1) buf (c2-rect-row! (blend-px! buf w h x y rgba) w h (fx+ x 1) x1 y rgba)))
+
+  (def- c2-rect! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y i64) (x1 i64) (y1 i64) (rgba i64)) -> !u8-vec
+    (let* ((ax0 (if (fx< x0 0) 0 x0)) (ax1 (if (fx> x1 w) w x1))
+           (ay0 (if (fx< y 0) 0 y)) (ay1 (if (fx> y1 h) h y1)))
+      (if (or (fx>= ax0 ax1) (fx>= ay0 ay1))
+        buf
+        (c2-rect! (c2-rect-row! buf w h ax0 ax1 ay0 rgba) w h ax0 (fx+ ay0 1) ax1 ay1 rgba))))
+
+  ;; Clamped pixel-area estimate for cumulative Canvas2D pixel-work metering (blocks C2BoxShadow CPU DoS!).
+  (def- clamped-area ((w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
+    (let* ((ax0 (if (fx< x0 0) 0 x0)) (ax1 (if (fx> x1 w) w x1))
+           (ay0 (if (fx< y0 0) 0 y0)) (ay1 (if (fx> y1 h) h y1)))
+      (if (or (fx>= ax0 ax1) (fx>= ay0 ay1)) 0 (fx* (fx- ax1 ax0) (fx- ay1 ay0)))))
+
+  (def- lerp-chan ((a i64) (b i64) (num i64) (den i64)) -> i64
+    (if (fx<= den 0) a (fx+ a (fx/ (fx* (fx- b a) num) den))))
+
+  (def- lerp-rgba ((c0 i64) (c1 i64) (num i64) (den i64)) -> i64
+    (let* ((r0 (fxand (fxshr c0 24) 255)) (g0 (fxand (fxshr c0 16) 255))
+           (b0 (fxand (fxshr c0 8) 255)) (a0 (fxand c0 255))
+           (r1 (fxand (fxshr c1 24) 255)) (g1 (fxand (fxshr c1 16) 255))
+           (b1 (fxand (fxshr c1 8) 255)) (a1 (fxand c1 255))
+           (rr (lerp-chan r0 r1 num den)) (gg (lerp-chan g0 g1 num den))
+           (bb (lerp-chan b0 b1 num den)) (aa (lerp-chan a0 a1 num den)))
+      (fxor (fxshl rr 24) (fxor (fxshl gg 16) (fxor (fxshl bb 8) aa)))))
+
+  (def- c2-grad-v! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                    (row i64) (c0 i64) (c1 i64)) -> !u8-vec
+    (if (fx>= row rh)
+      buf
+      (let* ((col (lerp-rgba c0 c1 row (if (fx> rh 1) (fx- rh 1) 1)))
+             ((b1 !u8-vec) (c2-rect! buf w h x0 (fx+ y0 row) (fx+ x0 rw) (fx+ (fx+ y0 row) 1) col)))
+        (c2-grad-v! b1 w h x0 y0 rw rh (fx+ row 1) c0 c1))))
+
+  (def- c2-grad-h! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                    (col-i i64) (c0 i64) (c1 i64)) -> !u8-vec
+    (if (fx>= col-i rw)
+      buf
+      (let* ((col (lerp-rgba c0 c1 col-i (if (fx> rw 1) (fx- rw 1) 1)))
+             ((b1 !u8-vec) (c2-rect! buf w h (fx+ x0 col-i) y0 (fx+ (fx+ x0 col-i) 1) (fx+ y0 rh) col)))
+        (c2-grad-h! b1 w h x0 y0 rw rh (fx+ col-i 1) c0 c1))))
+
+  ;; Soft multi-ring drop shadow (bounded to blur <= 16 rings).
+  (def- c2-shadow-rings! ((buf !u8-vec) (w i64) (h i64) (sx i64) (sy i64) (sw i64) (sh i64)
+                          (ring i64) (rings i64) (base-rgb i64) (base-a i64)) -> !u8-vec
+    (if (fx< ring 0)
+      buf
+      (let* ((a-step (let ((v (fx/ base-a (fx+ rings 1)))) (if (fx< v 1) 1 v)))
+             (col (fxor base-rgb (fxand a-step 255)))
+             ((b1 !u8-vec) (c2-rect! buf w h (fx- sx ring) (fx- sy ring)
+                             (fx+ (fx+ sx sw) ring) (fx+ (fx+ sy sh) ring) col)))
+        (c2-shadow-rings! b1 w h sx sy sw sh (fx- ring 1) rings base-rgb base-a))))
+
+  (def- c2-circle-loop! ((buf !u8-vec) (w i64) (h i64) (cx i64) (cy i64) (rad i64) (dy i64) (rgba i64)) -> !u8-vec
+    (if (fx> dy rad)
+      buf
+      (let* ((rem (fx- (fx* rad rad) (fx* dy dy)))
+             (dx (c2-isqrt rem 0 rad))
+             ((b1 !u8-vec) (c2-rect! buf w h (fx- cx dx) (fx+ cy dy) (fx+ (fx+ cx dx) 1) (fx+ (fx+ cy dy) 1) rgba)))
+        (c2-circle-loop! b1 w h cx cy rad (fx+ dy 1) rgba))))
+
+  (def- c2-isqrt ((n i64) (lo i64) (hi i64)) -> i64
+    (if (fx> lo hi)
+      hi
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (sq (fx* mid mid)))
+        (cond
+          ((fx= sq n) mid)
+          ((fx< sq n) (c2-isqrt n (fx+ mid 1) hi))
+          (t (c2-isqrt n lo (fx- mid 1)))))))
+
+  (def- c2-line-loop! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (dx i64) (dy i64)
+                       (sx i64) (sy i64) (err i64) (steps i64) (rgba i64)) -> !u8-vec
+    (if (fx<= steps 0)
+      buf
+      (let* (((b1 !u8-vec) (blend-px! buf w h x0 y0 rgba))
+             (e2 (fxshl err 1))
+             (nx (if (fx>= e2 dy) (fx+ x0 sx) x0))
+             (ne1 (if (fx>= e2 dy) (fx+ err dy) err))
+             (ny (if (fx<= e2 dx) (fx+ y0 sy) y0))
+             (ne2 (if (fx<= e2 dx) (fx+ ne1 dx) ne1)))
+        (c2-line-loop! b1 w h nx ny dx dy sx sy ne2 (fx- steps 1) rgba))))
+
+  ;; Estimate pixel operations of one Canvas2D command for cumulative DoS metering.
+  (def- c2-cmd-cost ((cmd Canvas2DCmd) (w i64) (h i64)) -> i64
+    (match cmd
+      ((C2Clear _) (fx* w h))
+      ((C2FillRect x y rw rh _) (clamped-area w h x y (fx+ x rw) (fx+ y rh)))
+      ((C2StrokeRect x y rw rh bw _)
+       (if (or (fx<= rw 0) (fx<= rh 0))
+         1
+         (let* ((t0 (let* ((v (if (fx< bw 1) 1 bw)) (v1 (if (fx> v rw) rw v))) (if (fx> v1 rh) rh v1)))
+                (a-top (clamped-area w h x y (fx+ x rw) (fx+ y t0)))
+                (a-bot (clamped-area w h x (fx- (fx+ y rh) t0) (fx+ x rw) (fx+ y rh)))
+                (a-lft (clamped-area w h x y (fx+ x t0) (fx+ y rh)))
+                (a-rgt (clamped-area w h (fx- (fx+ x rw) t0) y (fx+ x rw) (fx+ y rh))))
+           (fx+ (fx+ a-top a-bot) (fx+ a-lft a-rgt)))))
+      ((C2FillCircle _ _ rad _) (let ((rc (cond ((fx< rad 0) 0) ((fx> rad 512) 512) (t rad)))) (fx* (fxshl rc 1) (fxshl rc 1))))
+      ((C2Line x0 y0 x1 y1 _) (let ((dx (if (fx>= x1 x0) (fx- x1 x0) (fx- x0 x1))) (dy (if (fx>= y1 y0) (fx- y1 y0) (fx- y0 y1)))) (fx+ (if (fx> dx dy) dx dy) 1)))
+      ((C2LinearGrad x y rw rh _ _ _) (clamped-area w h x y (fx+ x rw) (fx+ y rh)))
+      ((C2BoxShadow x y rw rh dx dy blur rgba)
+       (if (fx= (fxand rgba 255) 0) 1
+         (let ((bl (cond ((fx< blur 0) 0) ((fx> blur 16) 16) (t blur))))
+           (fx* (fx+ bl 1) (clamped-area w h (fx- (fx+ x dx) bl) (fx- (fx+ y dy) bl) (fx+ (fx+ (fx+ x dx) rw) bl) (fx+ (fx+ (fx+ y dy) rh) bl))))))
+      ((C2Text _ _ sc _ txt) (fx* (fx* (len txt) 15) (fx* (if (fx< sc 1) 1 sc) (if (fx< sc 1) 1 sc))))))
+
+  (def- c2-run-cmds! ((cmds (list Canvas2DCmd)) (buf !u8-vec) (w i64) (h i64)
+                      (clip r/ClipRect) (lut i64-vec) (rem i64) (px-budget i64)) -> !u8-vec
+    (if (or (null cmds) (fx<= rem 0) (fx<= px-budget 0))
+      buf
+      (let* ((cmd (car cmds))
+             (cost (let ((c (c2-cmd-cost cmd w h))) (if (fx< c 1) 1 c))))
+        (if (fx> cost px-budget)
+          buf
+          (let (((b1 !u8-vec)
+                  (match cmd
+                    ((C2Clear rgba) (c2-clear-buf! buf w h rgba))
+                    ((C2FillRect x y rw rh rgba) (c2-rect! buf w h x y (fx+ x rw) (fx+ y rh) rgba))
+                    ((C2StrokeRect x y rw rh bw rgba)
+                     (if (or (fx<= rw 0) (fx<= rh 0))
+                       buf
+                       (let* ((t0 (let* ((v (if (fx< bw 1) 1 bw))
+                                         (v1 (if (fx> v rw) rw v)))
+                                    (if (fx> v1 rh) rh v1)))
+                              ((a1 !u8-vec) (c2-rect! buf w h x y (fx+ x rw) (fx+ y t0) rgba))
+                              ((a2 !u8-vec) (c2-rect! a1 w h x (fx- (fx+ y rh) t0) (fx+ x rw) (fx+ y rh) rgba))
+                              ((a3 !u8-vec) (c2-rect! a2 w h x y (fx+ x t0) (fx+ y rh) rgba)))
+                         (c2-rect! a3 w h (fx- (fx+ x rw) t0) y (fx+ x rw) (fx+ y rh) rgba))))
+                    ((C2FillCircle cx cy rad rgba)
+                      (let ((rc
+                              (cond
+                                ((fx> rad 512) 512)
+                                ((fx< rad 0) 0)
+                                (t rad))))
+                        (c2-circle-loop! buf w h cx cy rc (fx- 0 rc) rgba)))
+                    ((C2Line x0 y0 x1 y1 rgba)
+                     (let* ((adx (if (fx>= x1 x0) (fx- x1 x0) (fx- x0 x1)))
+                            (ady (if (fx>= y1 y0) (fx- y1 y0) (fx- y0 y1)))
+                            (sx (if (fx< x0 x1) 1 -1))
+                            (sy (if (fx< y0 y1) 1 -1))
+                            (steps (let ((s (fx+ (if (fx> adx ady) adx ady) 1))) (if (fx> s 4096) 4096 s))))
+                       (c2-line-loop! buf w h x0 y0 adx (fx- 0 ady) sx sy (fx- adx ady) steps rgba)))
+                    ((C2LinearGrad x y rw rh c0 c1 horiz)
+                      (let ((rwc (if (fx> rw w) w rw))
+                            (rhc (if (fx> rh h) h rh)))
+                        (cond
+                          ((or (fx<= rwc 0) (fx<= rhc 0)) buf)
+                          (horiz (c2-grad-h! buf w h x y rwc rhc 0 c0 c1))
+                          (t (c2-grad-v! buf w h x y rwc rhc 0 c0 c1)))))
+                    ((C2BoxShadow x y rw rh dx dy blur rgba)
+                     (let ((ba (fxand rgba 255)))
+                       (if (or (fx= ba 0) (fx<= rw 0) (fx<= rh 0))
+                         buf
+                         (let ((bl (cond ((fx< blur 0) 0) ((fx> blur 16) 16) (t blur))))
+                           (c2-shadow-rings! buf w h (fx+ x dx) (fx+ y dy) rw rh bl bl (fxand rgba -256) ba)))))
+                    ((C2Text x y sc rgba txt)
+                     (let ((scc (cond ((fx< sc 1) 1) ((fx> sc 6) 6) (t sc))))
+                       (ga/draw-text-fast-buf! buf w h clip lut txt x y scc rgba))))))
+            (c2-run-cmds! (cdr cmds) b1 w h clip lut (fx- rem 1) (fx- px-budget cost)))))))
+
+  ;; Execute bounded declarative Canvas2D draw list into a verified BitmapAsset (<= 2048 cmds, <= 16M pixel ops).
+  (def canvas2d-render-to-bitmap ((cmds (list Canvas2DCmd)) (w-px i64) (h-px i64)
+                                  (asset-id i64) (owner-dom str) (owner-gen i64)
+                                  (limits lim/BrowserLimits)) -> (res/Result pt/BitmapAsset str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (cond
+        ((or (fx<= w-px 0) (fx<= h-px 0)
+             (not (lim/budget-pixel-ok? w-px h-px (lim/browserlimits-max-viewport-pixels l))))
+         (res/Err "ERR_CANVAS_LIMIT: Canvas2D dimensions exceed max_viewport_pixels"))
+        ((fx> (len cmds) 2048)
+         (res/Err "ERR_CANVAS_LIMIT: Canvas2D command list exceeds 2048 commands"))
+        (t
+         (let* (((b0 !u8-vec) (u8-vec-make (fxshl (fx* w-px h-px) 2) 0))
+                (lut (ga/make-glyph3x5-lut))
+                (px-cap (let ((p4 (fxshl (fx* w-px h-px) 2))) (if (fx> p4 16777216) 16777216 p4)))
+                ((b1 !u8-vec) (c2-run-cmds! cmds b0 w-px h-px (r/clip-full w-px h-px) lut 2048 px-cap)))
+           (res/Ok (pt/make-bitmapasset asset-id owner-dom owner-gen w-px h-px b1)))))))
+
+  ;; ===========================================================================
+  ;; 3. Inline Rich Text Run Layout (<span>, <a>, <strong>, <code>) w/ TrueType Metrics
+  ;; ===========================================================================
+
+  (struct InlineSpan
+    (text str)
+    (rgba i64)
+    (bg-rgba i64)
+    (size-q4 i64)
+    (underline bool)
+    (link-idx i64))
+
+  (def- measure-run-q4 ((txt str) (sz-q4 i64) (atlas (? ga/GlyphAtlas)) (font (? ttf/TtfFont))) -> i64
+    (if (and (not (null atlas)) (not (null font)))
+      (ga/glyph-atlas-measure-q4 atlas font (fxshr (fx+ sz-q4 15) 4) txt)
+      (fx* (len txt) (fx/ (fx* sz-q4 6) 10))))
+
+  ;; Flow mixed inline spans horizontally across wrapped lines within max-w-q4 (capped at 2048 spans!).
+  (def- inline-flow-loop ((spans (list InlineSpan)) (x0-q4 i64) (cur-x i64) (cur-y i64)
+                          (max-w-q4 i64) (line-h-q4 i64) (atlas (? ga/GlyphAtlas)) (font (? ttf/TtfFont))
+                          (rem i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (or (null spans) (fx<= rem 0))
+      (reverse acc)
+      (let* ((sp (car spans))
+             (txt (inlinespan-text sp))
+             (sz (let ((v (inlinespan-size-q4 sp))) (if (fx< v 128) 224 v)))
+             (tw (measure-run-q4 txt sz atlas font))
+             (wrap? (and (fx> cur-x x0-q4) (fx> (fx+ (fx- cur-x x0-q4) tw) max-w-q4)))
+             (rx (if wrap? x0-q4 cur-x))
+             (ry (if wrap? (fx+ cur-y line-h-q4) cur-y))
+             (rc (lay/make-rectq4 rx ry tw line-h-q4))
+             (a1 (if (not (fx= (inlinespan-bg-rgba sp) 0))
+                   (cons (pt/DFillRect rc (inlinespan-bg-rgba sp)) acc)
+                   acc))
+             (a2 (cons (pt/DDrawText rx (fx+ ry sz) sz (inlinespan-rgba sp) txt) a1))
+             (a3 (if (inlinespan-underline sp)
+                   (cons (pt/DFillRect (lay/make-rectq4 rx (fx+ (fx+ ry sz) 16) tw 16) (inlinespan-rgba sp)) a2)
+                   a2))
+             (a4 (if (fx>= (inlinespan-link-idx sp) 0)
+                   (cons (pt/DHitRegion rc (fx+ 10000 (inlinespan-link-idx sp)) (pt/HIT-LINK) (inlinespan-link-idx sp)) a3)
+                   a3)))
+        (inline-flow-loop (cdr spans) x0-q4 (fx+ (fx+ rx tw) 64) ry max-w-q4 line-h-q4 atlas font (fx- rem 1) a4))))
+
+  (def layout-inline-runs ((spans (list InlineSpan)) (x0-q4 i64) (y0-q4 i64) (max-w-q4 i64)
+                           (line-h-q4 i64) (atlas (? ga/GlyphAtlas)) (font (? ttf/TtfFont))) -> (list pt/DisplayCmd)
+    (let ((mw (if (fx< max-w-q4 256) 256 max-w-q4))
+          (lh (if (fx< line-h-q4 160) 320 line-h-q4)))
+      (inline-flow-loop spans x0-q4 x0-q4 y0-q4 mw lh atlas font 2048 nil)))
+
+  ;; ===========================================================================
+  ;; 4. Auto-Sized Multi-Column <table> Layout
+  ;; ===========================================================================
+
+  (struct TableSpec
+    (headers (list str))
+    (rows (list (list str)))
+    (header-bg i64)
+    (row-bg i64)
+    (alt-bg i64)
+    (border-rgba i64)
+    (fg-rgba i64))
+
+  (def- tbl-row-cmds ((cells (list str)) (x-q4 i64) (y-q4 i64) (col-w i64) (row-h i64)
+                      (bg i64) (brd i64) (fg i64) (ci i64) (ncols i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (or (null cells) (fx>= ci ncols))
+      acc
+      (let* ((cx (fx+ x-q4 (fx* ci col-w)))
+             (rc (lay/make-rectq4 cx y-q4 col-w row-h))
+             (a1 (cons (pt/DFillRect rc bg) acc))
+             (a2 (cons (pt/DStrokeRect rc 16 brd) a1))
+             (a3 (cons (pt/DDrawText (fx+ cx 96) (fx+ y-q4 256) 192 fg (car cells)) a2)))
+        (tbl-row-cmds (cdr cells) x-q4 y-q4 col-w row-h bg brd fg (fx+ ci 1) ncols a3))))
+
+  (def- tbl-body-loop ((rows (list (list str))) (x-q4 i64) (y-q4 i64) (col-w i64) (row-h i64)
+                       (bg0 i64) (bg1 i64) (brd i64) (fg i64) (ri i64) (ncols i64)
+                       (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (or (null rows) (fx>= ri 256))
+      (reverse acc)
+      (let* ((rbg (if (fx= (fxand ri 1) 0) bg0 bg1))
+             (a1 (tbl-row-cmds (car rows) x-q4 y-q4 col-w row-h rbg brd fg 0 ncols acc)))
+        (tbl-body-loop (cdr rows) x-q4 (fx+ y-q4 row-h) col-w row-h bg0 bg1 brd fg (fx+ ri 1) ncols a1))))
+
+  ;; Emit DisplayCmds for a bounded auto-sized table (<= 32 columns, <= 256 rows).
+  (def layout-table-cmds ((spec TableSpec) (x0-q4 i64) (y0-q4 i64) (total-w-q4 i64) (row-h-q4 i64)) -> (list pt/DisplayCmd)
+    (let* ((hs (tablespec-headers spec))
+           (nc0 (len hs))
+           (ncols (cond ((fx<= nc0 0) 1) ((fx> nc0 32) 32) (t nc0)))
+           (col-w (let ((w (fx/ total-w-q4 ncols))) (if (fx< w 320) 320 w)))
+           (rh (if (fx< row-h-q4 256) 384 row-h-q4))
+           (a1 (tbl-row-cmds hs x0-q4 y0-q4 col-w rh (tablespec-header-bg spec)
+                 (tablespec-border-rgba spec) (tablespec-fg-rgba spec) 0 ncols nil)))
+      (tbl-body-loop (tablespec-rows spec) x0-q4 (fx+ y0-q4 rh) col-w rh
+        (tablespec-row-bg spec) (tablespec-alt-bg spec)
+        (tablespec-border-rgba spec) (tablespec-fg-rgba spec) 0 ncols a1)))
+
+  ;; ===========================================================================
+  ;; 5. Positioned Z-Index Stacking Context Composer
+  ;; ===========================================================================
+
+  (struct ZLayer
+    (z-index i64)
+    (cmds (list pt/DisplayCmd)))
+
+  (def- clamp-z ((z i64)) -> i64
+    (cond ((fx< z -1000) -1000) ((fx> z 1000) 1000) (t z)))
+
+  ;; Tail-recursive bounded z-layer insertion (Neon R1 H4 fix: <= 256 layers, <= 16384 cmds, 100% tail-recursive!).
+  (def- zlayer-rev-append ((rev-pref (list ZLayer)) (tail (list ZLayer))) -> (list ZLayer)
+    (if (null rev-pref) tail (zlayer-rev-append (cdr rev-pref) (cons (car rev-pref) tail))))
+
+  (def- zlayer-insert-tr ((x ZLayer) (rem (list ZLayer)) (pref (list ZLayer))) -> (list ZLayer)
+    (cond
+      ((null rem) (reverse (cons x pref)))
+      ((fx< (clamp-z (zlayer-z-index x)) (clamp-z (zlayer-z-index (car rem))))
+       (zlayer-rev-append pref (cons x rem)))
+      (t (zlayer-insert-tr x (cdr rem) (cons (car rem) pref)))))
+
+  (def- zlayer-sort ((xs (list ZLayer)) (rem i64) (acc (list ZLayer))) -> (list ZLayer)
+    (if (or (null xs) (fx<= rem 0))
+      acc
+      (zlayer-sort (cdr xs) (fx- rem 1) (zlayer-insert-tr (car xs) acc nil))))
+
+  (def- push-cmds-capped ((cs (list pt/DisplayCmd)) (rem i64) (acc (list pt/DisplayCmd)))
+      -> (pair (list pt/DisplayCmd) i64)
+    (if (or (null cs) (fx<= rem 0))
+      (cons acc rem)
+      (push-cmds-capped (cdr cs) (fx- rem 1) (cons (car cs) acc))))
+
+  (def- zlayer-flatten-tr ((xs (list ZLayer)) (rem i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+    (if (or (null xs) (fx<= rem 0))
+      (reverse acc)
+      (let ((pr (push-cmds-capped (zlayer-cmds (car xs)) rem acc)))
+        (zlayer-flatten-tr (cdr xs) (cdr pr) (car pr)))))
+
+  ;; Stably sort positioned layers by clamped z-index (-1000..1000), capped at <= 256 layers and <= 16384 cmds.
+  (def compose-z-layers ((layers (list ZLayer))) -> (list pt/DisplayCmd)
+    (zlayer-flatten-tr (zlayer-sort layers 256 nil) 16384 nil)))

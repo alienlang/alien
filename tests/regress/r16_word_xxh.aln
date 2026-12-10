@@ -1,0 +1,56 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; bytes-xxh32, bytes-xxh64 and bytes-xxh64-low against upstream xxHash v0.8.3 (values from the C reference): every
+;; range of up to 70 bytes at 8 start offsets (stripe loops, word and byte tails, unaligned starts), every length
+;; 0..40, 32-bit and 64-bit seeds (negative and BigInt seeds count modulo 2^32 or 2^64), a BigInt XXH64 result, typed,
+;; untyped and first-class calls and every error in the checked order (string, then integers, then bounds).
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; The 300-byte corpus: byte i is (37i + 13i^2 + 7) mod 256.
+(def- corpus ((i i64) (sb !strbuf)) -> str
+  (if (fx= i 300) (strbuf-to-str sb)
+    (corpus (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx+ (fx* i 37) (fx* (fx* i i) 13)) 7) 255)))))
+
+;; Typed calls with proven fixnum bounds.
+(def- h32 ((s str) (a i64) (b i64) (k i64)) -> i64 (bytes-xxh32 s a b k))
+(def- low ((s str) (a i64) (b i64) (k i64)) -> i64 (bytes-xxh64-low s a b k))
+
+;; Over every range [a, b) with a < 8 and b <= a + 70, seed 7a: the XXH32 sum, the xor and the sum of the XXH64 low
+;; words, and the exact XXH64 sum.
+(def- folds ((s str) (a i64) (b i64) (s32 i64) (lx i64) (ls i64) (sum int)) -> (list int)
+  (cond
+    ((fx= a 8) (list s32 lx ls sum))
+    ((fx> b (fx+ a 70)) (folds s (fx+ a 1) (fx+ a 1) s32 lx ls sum))
+    (t (let ((k (fx* a 7)))
+         (folds s a (fx+ b 1) (fx+ s32 (h32 s a b k)) (fxxor lx (low s a b k)) (fx+ ls (low s a b k))
+                (+ sum (bytes-xxh64 s a b k)))))))
+
+;; Lengths 0..40 from offset 5 with seed 9, folded as t = 31t + h modulo 2^60 (XXH32 and the XXH64 low word).
+(def- tails ((s str) (n i64) (t32 i64) (t64 i64)) -> (list i64)
+  (if (fx> n 40) (list t32 t64)
+    (tails s (fx+ n 1) (fxand (fx+ (fx* t32 31) (bytes-xxh32 s 5 (fx+ 5 n) 9)) 1152921504606846975)
+           (fxand (fx+ (fx* t64 31) (bytes-xxh64-low s 5 (fx+ 5 n) 9)) 1152921504606846975))))
+
+(def main () !try
+  (let ((s (corpus 0 (strbuf-new 300))))
+    (list (folds s 0 0 0 0 0 0) (tails s 0 0 0)
+          (bytes-xxh32 s 3 203 1) (bytes-xxh32 s 3 203 4294967295) (bytes-xxh32 s 3 203 -1)
+          (bytes-xxh32 s 3 203 4294967296) (bytes-xxh32 s 3 203 (dyn 18446744073709551621))
+          (bytes-xxh64 s 3 203 1) (bytes-xxh64 s 3 203 -1) (bytes-xxh64 s 3 203 18446744073709551621)
+          (bytes-xxh64 s 3 203 -9223372036854775808)
+          (bytes-xxh32 s 0 300 0) (bytes-xxh64 s 0 300 0) (bytes-xxh64-low s 0 300 0)
+          (bytes-xxh32 "" 0 0 0) (bytes-xxh64 "" 0 0 0)
+          (bytes-xxh32 (dyn s) (dyn 0) (dyn 300) (dyn 0)) (bytes-xxh64 (dyn s) (dyn 0) (dyn 300) (dyn 0))
+          (funcall (dyn bytes-xxh32) s 0 300 0) (funcall (dyn bytes-xxh64) s 0 300 0)
+          (funcall (dyn bytes-xxh64-low) s 0 300 0)
+          (xa-try (lambda () (bytes-xxh32 (dyn 7) 0 0 0)))
+          (xa-try (lambda () (bytes-xxh32 (dyn 'sym) (dyn 1.5) 0 0)))
+          (xa-try (lambda () (bytes-xxh64 s (dyn 1.0) 2 0)))
+          (xa-try (lambda () (bytes-xxh32 s 0 2 (dyn 'k))))
+          (xa-try (lambda () (bytes-xxh32 s (dyn 400) 2 (dyn "x"))))
+          (xa-try (lambda () (bytes-xxh64-low s (dyn 5) (dyn 4) 0)))
+          (xa-try (lambda () (bytes-xxh32 s 0 (dyn 301) 0)))
+          (xa-try (lambda () (bytes-xxh32 s (dyn -1) 2 0)))
+          (xa-try (lambda () (bytes-xxh64 s (dyn 1152921504606846976) 2 0)))
+          (xa-try (lambda () (bytes-xxh64-low s 0 (dyn 18446744073709551616) 0))))))

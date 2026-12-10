@@ -1,0 +1,607 @@
+;;; lib/mvc/auth_core.aln -- Wave 8 Track D pure auth core (mvc.auth_core)
+;;; 100% pure (--caps none --strict-types, --target wasm32). The key schedule (D1), the versioned AES-256-GCM-SIV
+;;; envelope (D13, D17), single-use challenge slots and binding tags (D2..D4), index keys (D11), WebAuthn
+;;; registration and assertion verification (D5..D10, D12) over the closed CBOR subset, the options JSON, the
+;;; executable assurance table (auth-transition, pair-ok) and the factor and flow encodings stored in challenge and
+;;; session rows. Every composition uses only the public crypto APIs of the co-sign table; no primitive lives here.
+
+(module mvc.auth_core
+  (export make-wanewcred
+    AuthKeySet authkeyset-kid authkeyset-rc AuthKeys authkeys-cur authkeys-prev auth-keys-derive auth-live-key-derive
+    auth-key-set-for auth-zero-key-p
+    u8be u16be u64be lp8 lp16 lp-read u64be-at
+    auth-env-header auth-env-seal auth-env-open auth-env-kid
+    auth-totp-aad auth-totp-enroll-aad auth-oidc-aad auth-totp-seal auth-totp-open auth-totp-enroll-seal
+    auth-totp-enroll-open auth-oidc-seal auth-oidc-open
+    auth-chal-pk auth-chal-pk-for auth-chal-owner auth-chal-owner-for auth-chal-bind auth-chal-bind-ok-p auth-rv-from-bytes auth-chal-hash
+    auth-chal-hash-ok-p auth-shard auth-id-hash auth-cred-hash
+    WaFlow make-waflow waflow-rp-id waflow-origin waflow-uv-required waflow-algs waflow-purpose waflow-uid
+    waflow-epoch wa-flow-encode wa-flow-decode wa-origin-rp-ok-p
+    WaMsg wamsg-raw-id wamsg-client-data wamsg-att-or-ad wamsg-sig wamsg-user-handle wa-parse-body
+    wa-check-client-data WaNewCred wanewcred-cred-id wanewcred-alg wanewcred-pubkey wanewcred-sign-count
+    wanewcred-be wanewcred-bs wanewcred-uv wa-check-registration WaAssert waassert-sign-count waassert-uv
+    waassert-bs wa-check-assertion wa-sign-count-outcome wa-cose-parse wa-creation-options-json
+    wa-request-options-json
+    Factor make-factor factor-class factor-cred factor-uv factor-regressed auth-factor-encode auth-factor-decode
+    auth-class-sym-p AuthPolicy make-authpolicy authpolicy-uv-is-mfa authpolicy-require-mfa
+    auth-a1 auth-second-p auth-pair-ok-p
+    AuthState StAnonymous StPending StAuthenticated AuthEvent EvLogin EvComplete EvSignup EvStepUp
+    AuthNext NxAuthenticated NxPending NxMarker NxRefused auth-transition)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import crypto_safe :as cs)
+  (import x509_crypto :as x509)
+  (import json :as json)
+  (import mvc.auth_cbor :as cb)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Byte encodings (length-prefixed, big-endian)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One byte holding the low 8 bits of n.
+  (def u8be ((n i64)) -> str (bytes-byte (fxand n 255)))
+
+  ;; Two big-endian bytes of n (0 <= n < 2^16).
+  (def u16be ((n i64)) -> str (cat (u8be (fxshr n 8)) (u8be n)))
+
+  ;; Eight big-endian bytes of a non-negative fixnum n.
+  (def u64be ((n i64)) -> str
+    (cat (u8be (fxshr n 56)) (u8be (fxshr n 48)) (u8be (fxshr n 40)) (u8be (fxshr n 32))
+         (u8be (fxshr n 24)) (u8be (fxshr n 16)) (u8be (fxshr n 8)) (u8be n)))
+
+  ;; Big-endian value of the 8 bytes at off (callers only store values below 2^60).
+  (def u64be-at ((s str) (off i64)) -> i64
+    (fxor (fxshl (bytes-u32be-at s off) 32) (bytes-u32be-at s (fx+ off 4))))
+
+  ;; u8(n) || s[0..n) with n clamped to 255 so oversized inputs never wrap modulo 256 across field boundaries.
+  (def lp8 ((s str)) -> str
+    (let ((n (if (fx> (len s) 255) 255 (len s))))
+      (cat (u8be n) (if (fx= n (len s)) s (sub s 0 n)))))
+
+  ;; u16be(n) || s[0..n) with n clamped to 65,535 so oversized inputs never wrap modulo 65,536 across field boundaries.
+  (def lp16 ((s str)) -> str
+    (let ((n (if (fx> (len s) 65535) 65535 (len s))))
+      (cat (u16be n) (if (fx= n (len s)) s (sub s 0 n)))))
+
+  ;; Read a u16be-prefixed field at off: (field . next-off), or nil when out of bounds or truncated.
+  (def lp-read ((s str) (off i64)) -> (? (pair str i64))
+    (let ((n (len s)))
+      (if (or (fx< off 0) (fx> off n) (fx< (fx- n off) 2)) nil
+        (let ((k (bytes-u16be-at s off)) (p (fx+ off 2)))
+          (if (fx> k (fx- n p)) nil (cons (sub s p (fx+ p k)) (fx+ p k)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Key schedule (D1): six domain-separated 32-byte subkeys per live master key
+  ;; ---------------------------------------------------------------------------
+
+  ;; The subkeys of one master key; the two AEAD keys are wrapped once as GcmSiv256Key.
+  (struct AuthKeySet (kid i64) (pk str) (bind str) (totp cs/GcmSiv256Key) (rc str) (oidc cs/GcmSiv256Key) (live str))
+
+  ;; Opaque key schedule: the current set and the optional previous set of the [current, prev] window.
+  (struct AuthKeys (cur AuthKeySet) (prev (? AuthKeySet)))
+
+  ;; True iff k is 32 zero bytes (compared in constant time).
+  (def auth-zero-key-p ((k str)) -> bool (crypto/ct-eq k (bytes-concat (list (u64be 0) (u64be 0) (u64be 0) (u64be 0)))))
+
+  ;; HKDF-SHA256 subkey of master for label (salt "alienweb/wave8/auth/v1", 32 bytes).
+  (def- subkey ((master str) (label str)) -> (res/Result str str)
+    (crypto/hkdf-sha256 "alienweb/wave8/auth/v1" master label 32))
+
+  ;; Unwrap a Result into its value, or the fallback on Err (used after all Errs were checked).
+  (def- (ok-or a) ((r (res/Result a str)) (d a)) -> a
+    (match r ((res/Ok v) v) ((res/Err _) d)))
+
+  ;; Derive the six subkeys of one validated master key into an AuthKeySet.
+  (def- derive-set ((master str) (kid i64)) -> (res/Result AuthKeySet str)
+    (let* ((a (subkey master "aw8/chal-pk")) (b (subkey master "aw8/chal-bind")) (c (subkey master "aw8/totp-aead"))
+           (d (subkey master "aw8/rc-mac")) (e (subkey master "aw8/oidc-aead")) (f (subkey master "aw8/live-mac")))
+      (if (not (all-ok-p (list a b c d e f))) (res/Err "auth: subkey derivation failed")
+        (let ((ks (vec (ok-or a "") (ok-or b "") (ok-or c "") (ok-or d "") (ok-or e "") (ok-or f ""))))
+          (match (cs/gcm-siv256-key (at ks 2))
+            ((res/Err _) (res/Err "auth: aead key wrap failed"))
+            ((res/Ok tk)
+             (match (cs/gcm-siv256-key (at ks 4))
+               ((res/Err _) (res/Err "auth: aead key wrap failed"))
+               ((res/Ok ok) (res/Ok (make-authkeyset kid (at ks 0) (at ks 1) tk (at ks 3) ok (at ks 5)))))))))))
+
+  ;; True iff every result is Ok.
+  (def- all-ok-p ((rs (list (res/Result str str)))) -> bool
+    (or (null rs) (and (match (car rs) ((res/Ok _) t) ((res/Err _) nil)) (all-ok-p (cdr rs)))))
+
+  ;; Error text for an unacceptable master key (nil when acceptable).
+  (def- master-error ((k str) (kid i64)) -> (? str)
+    (cond
+      ((not (fx= (len k) 32)) "auth: master key must be exactly 32 bytes")
+      ((auth-zero-key-p k) "auth: master key must not be all zero")
+      ((or (fx< kid 1) (fx> kid 255)) "auth: key id must be 1..255")
+      (t nil)))
+
+  ;; Validate the master keys and derive both key sets; any failure is Err (boot fails closed).
+  (def auth-keys-derive ((master str) (kid i64) (prev (? str)) (prev-kid i64)) -> (res/Result AuthKeys str)
+    (let ((e1 (master-error master kid))
+          (e2 (if (null prev) nil (master-error prev prev-kid))))
+      (cond
+        ((not (null e1)) (res/Err e1))
+        ((not (null e2)) (res/Err e2))
+        ((and (not (null prev)) (fx= kid prev-kid)) (res/Err "auth: key ids must differ"))
+        (t (match (derive-set master kid)
+             ((res/Err e) (res/Err e))
+             ((res/Ok cur)
+              (if (null prev) (res/Ok (make-authkeys cur nil))
+                (match (derive-set prev prev-kid)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok p) (res/Ok (make-authkeys cur p)))))))))))
+
+  ;; The k_live subkey (label aw8/live-mac) of the current master key, usable before boot.
+  (def auth-live-key-derive ((master str) (kid i64)) -> (res/Result str str)
+    (let ((e (master-error master kid)))
+      (if (null e) (subkey master "aw8/live-mac") (res/Err e))))
+
+  ;; Key set whose id is kid within the [current, prev] window, or nil.
+  (def auth-key-set-for ((ks AuthKeys) (kid i64)) -> (? AuthKeySet)
+    (let ((cur (authkeys-cur ks)) (p (authkeys-prev ks)))
+      (cond
+        ((fx= (authkeyset-kid cur) kid) cur)
+        ((and (not (null p)) (fx= (authkeyset-kid p) kid)) p)
+        (t nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Versioned envelope "AW8E" || u8(1) || u8(kid) || nonce12 || ct-and-tag (D13, D17)
+  ;; ---------------------------------------------------------------------------
+
+  ;; The 6-byte authenticated header of an envelope under key id kid.
+  (def auth-env-header ((kid i64)) -> str (cat "AW8E" (u8be 1) (u8be kid)))
+
+  ;; Seal pt under key (id kid) with nonce12; the AAD is the header followed by aad-tail.
+  (def auth-env-seal ((key cs/GcmSiv256Key) (kid i64) (nonce12 str) (aad-tail str) (pt str)) -> (res/Result str str)
+    (let ((h (auth-env-header kid)))
+      (match (cs/aes256-gcm-siv-seal key nonce12 (cat h aad-tail) pt)
+        ((res/Err _) (res/Err "auth: seal failed"))
+        ((res/Ok ct) (res/Ok (cat h nonce12 ct))))))
+
+  ;; Key id of a well-formed envelope header, or -1.
+  (def auth-env-kid ((env str)) -> i64
+    (if (and (fx>= (len env) 34) (string-eq-at env 0 "AW8E") (fx= (byte env 4) 1)) (byte env 5) -1))
+
+  ;; Open env with key (id kid) and aad-tail; any header, length or tag failure is Err with no fallback.
+  (def auth-env-open ((key cs/GcmSiv256Key) (kid i64) (env str) (aad-tail str)) -> (res/Result str str)
+    (if (not (fx= (auth-env-kid env) kid)) (res/Err "auth: envelope header")
+      (match (cs/aes256-gcm-siv-open key (sub env 6 18) (cat (sub env 0 6) aad-tail) (sub env 18 (len env)))
+        ((res/Err _) (res/Err "auth: envelope open failed"))
+        ((res/Ok pt) (res/Ok pt)))))
+
+  ;; TOTP secret AAD tail bound to the dedicated totp-gen (Q-D5).
+  (def auth-totp-aad ((uid i64) (gen i64)) -> str (cat "aw8/totp/v2" (u64be uid) (u64be gen)))
+
+  ;; TOTP enrollment AAD tail bound to the challenge incarnation.
+  (def auth-totp-enroll-aad ((uid i64) (pk i64) (rv i64)) -> str (cat "aw8/totp-enroll/v2" (u64be uid) (u64be pk) (u64be rv)))
+
+  ;; OIDC flow blob AAD tail (current key only, aw8/oidc/v3).
+  (def auth-oidc-aad ((provider str) (pk i64) (rv i64)) -> str (cat "aw8/oidc/v3" (lp8 provider) (u64be pk) (u64be rv)))
+
+  ;; Seal a TOTP secret under the current key.
+  (def auth-totp-seal ((ks AuthKeys) (uid i64) (gen i64) (nonce12 str) (secret str)) -> (res/Result str str)
+    (let ((c (authkeys-cur ks))) (auth-env-seal (authkeyset-totp c) (authkeyset-kid c) nonce12 (auth-totp-aad uid gen) secret)))
+
+  ;; Open a TOTP envelope under the current or previous key: (opened-with-prev . secret).
+  (def auth-totp-open ((ks AuthKeys) (uid i64) (gen i64) (env str)) -> (res/Result (pair bool str) str)
+    (let* ((kid (auth-env-kid env)) (set (auth-key-set-for ks kid)))
+      (if (null set) (res/Err "auth: unknown key id")
+        (match (auth-env-open (authkeyset-totp set) kid env (auth-totp-aad uid gen))
+          ((res/Err e) (res/Err e))
+          ((res/Ok pt) (res/Ok (cons (not (fx= kid (authkeyset-kid (authkeys-cur ks)))) pt)))))))
+
+  ;; Seal an enrollment secret under the current key.
+  (def auth-totp-enroll-seal ((ks AuthKeys) (uid i64) (pk i64) (rv i64) (nonce12 str) (secret str)) -> (res/Result str str)
+    (let ((c (authkeys-cur ks))) (auth-env-seal (authkeyset-totp c) (authkeyset-kid c) nonce12 (auth-totp-enroll-aad uid pk rv) secret)))
+
+  ;; Open an enrollment secret (current key only).
+  (def auth-totp-enroll-open ((ks AuthKeys) (uid i64) (pk i64) (rv i64) (env str)) -> (res/Result str str)
+    (let ((c (authkeys-cur ks))) (auth-env-open (authkeyset-totp c) (authkeyset-kid c) env (auth-totp-enroll-aad uid pk rv))))
+
+  ;; Seal an OIDC flow blob under the current key.
+  (def auth-oidc-seal ((ks AuthKeys) (provider str) (pk i64) (rv i64) (nonce12 str) (pt str)) -> (res/Result str str)
+    (let ((c (authkeys-cur ks))) (auth-env-seal (authkeyset-oidc c) (authkeyset-kid c) nonce12 (auth-oidc-aad provider pk rv) pt)))
+
+  ;; Open an OIDC flow blob with the current key only.
+  (def auth-oidc-open ((ks AuthKeys) (provider str) (pk i64) (rv i64) (env str)) -> (res/Result str str)
+    (let ((c (authkeys-cur ks))) (auth-env-open (authkeyset-oidc c) (authkeyset-kid c) env (auth-oidc-aad provider pk rv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Challenge slots, binding tags and index keys (D2, D3, D4, D11)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Length-prefixed purpose and sid (purpose clamped at 255 bytes, sid clamped at 65,535 bytes by lp8/lp16).
+  (def- slot-input ((p str) (sid str)) -> str (cat (lp8 p) (lp16 sid)))
+
+  ;; Slot primary key 1 + u56(HMAC(k_pk, "aw8/chal-pk/v1" || lp8 p || lp16 sid)) under key set set, in [1, 2^56].
+  (def auth-chal-pk-for ((set AuthKeySet) (p str) (sid str)) -> i64
+    (let ((m (crypto/hmac-sha256 (authkeyset-pk set) (cat "aw8/chal-pk/v1" (slot-input p sid)))))
+      (fx+ 1 (fxor (fxshl (bytes-u32be-at m 0) 24) (fxor (fxshl (bytes-u16be-at m 4) 8) (byte m 6))))))
+
+  ;; Slot primary key 1 + u56(HMAC(k_pk, "aw8/chal-pk/v1" || lp8 p || lp16 sid)), in [1, 2^56].
+  (def auth-chal-pk ((ks AuthKeys) (p str) (sid str)) -> i64
+    (auth-chal-pk-for (authkeys-cur ks) p sid))
+
+  ;; Owner tag HMAC(k_bind, "aw8/chal-own/v1" || lp8 p || lp16 sid) under key set set, stable per (sid, purpose).
+  (def auth-chal-owner-for ((set AuthKeySet) (p str) (sid str)) -> str
+    (crypto/hmac-sha256 (authkeyset-bind set) (cat "aw8/chal-own/v1" (slot-input p sid))))
+
+  ;; Owner tag HMAC(k_bind, "aw8/chal-own/v1" || lp8 p || lp16 sid), stable per (sid, purpose).
+  (def auth-chal-owner ((ks AuthKeys) (p str) (sid str)) -> str
+    (auth-chal-owner-for (authkeys-cur ks) p sid))
+
+  ;; Binding tag HMAC(k_bind, "aw8/chal-bind/v2" || lp8 p || lp16 sid || nonce16 || u64be rv) of one incarnation.
+  (def auth-chal-bind ((ks AuthKeys) (p str) (sid str) (nonce str) (rv i64)) -> str
+    (crypto/hmac-sha256 (authkeyset-bind (authkeys-cur ks)) (cat "aw8/chal-bind/v2" (slot-input p sid) nonce (u64be rv))))
+
+  ;; Defense in depth: recompute the binding tag and compare in constant time.
+  (def auth-chal-bind-ok-p ((ks AuthKeys) (p str) (sid str) (nonce str) (rv i64) (tag str)) -> bool
+    (crypto/ct-eq (auth-chal-bind ks p sid nonce rv) tag))
+
+  ;; Row incarnation 1 + (u56(b7) mod (2^56 - 1)) from 7 CSPRNG bytes, so rv > 0 (0 on a short input).
+  (def auth-rv-from-bytes ((b7 str)) -> i64
+    (if (fx< (len b7) 7) 0
+      (fx+ 1 (fxmod (fxor (fxshl (bytes-u32be-at b7 0) 24) (fxor (fxshl (bytes-u16be-at b7 4) 8) (byte b7 6)))
+                    72057594037927935))))
+
+  ;; SHA-256 of a presented challenge, stored at rest.
+  (def auth-chal-hash ((challenge str)) -> str (crypto/sha256 challenge))
+
+  ;; True iff SHA-256(presented) equals the stored digest (constant time).
+  (def auth-chal-hash-ok-p ((presented str) (stored str)) -> bool (crypto/ct-eq (crypto/sha256 presented) stored))
+
+  ;; Counter shard 1 + (pk mod 16) of a challenge or session slot.
+  (def auth-shard ((pk i64)) -> i64 (fx+ 1 (fxmod pk 16)))
+
+  ;; Identity index key SHA-256(u16be(len iss) || iss || u16be(len sub) || sub); Err beyond 65,535 bytes.
+  (def auth-id-hash ((iss str) (sub str)) -> (res/Result str str)
+    (if (or (fx> (len iss) 65535) (fx> (len sub) 65535) (fx= (len iss) 0) (fx= (len sub) 0))
+      (res/Err "auth: identity component length")
+      (res/Ok (crypto/sha256 (cat (lp16 iss) (lp16 sub))))))
+
+  ;; Credential index key SHA-256(credId).
+  (def auth-cred-hash ((cred-id str)) -> str (crypto/sha256 cred-id))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. WebAuthn flow parameters sealed in the begin row
+  ;; ---------------------------------------------------------------------------
+
+  ;; Flow parameters fixed at begin and used by the finish (never the live configuration).
+  (struct WaFlow (rp-id str) (origin str) (uv-required bool) (algs (list i64)) (purpose str) (uid i64) (epoch i64))
+
+  ;; Algorithm list as bytes (-7 -> 7, -8 -> 8).
+  (def- algs-bytes ((xs (list i64)) (acc str)) -> str
+    (if (null xs) acc (algs-bytes (cdr xs) (cat acc (u8be (fx- 0 (car xs)))))))
+
+  ;; Algorithm list from bytes.
+  (def- bytes-algs ((s str) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len s)) (reverse acc) (bytes-algs s (fx+ i 1) (cons (fx- 0 (byte s i)) acc))))
+
+  ;; Byte encoding of a WaFlow (version byte 1, length-prefixed fields).
+  (def wa-flow-encode ((f WaFlow)) -> str
+    (cat (u8be 1) (lp16 (waflow-rp-id f)) (lp16 (waflow-origin f)) (u8be (if (waflow-uv-required f) 1 0))
+         (lp16 (algs-bytes (waflow-algs f) "")) (lp16 (waflow-purpose f)) (u64be (waflow-uid f)) (u64be (waflow-epoch f))))
+
+  ;; Decode a WaFlow, or nil when malformed.
+  (def wa-flow-decode ((s str)) -> (? WaFlow)
+    (if (or (fx< (len s) 1) (not (fx= (byte s 0) 1))) nil
+      (let* ((a (lp-read s 1)) (b (if (null a) nil (lp-read s (cdr a)))))
+        (if (or (null a) (null b) (fx>= (cdr b) (len s))) nil
+          (let* ((uv (fx= (byte s (cdr b)) 1)) (c (lp-read s (fx+ (cdr b) 1))) (d (if (null c) nil (lp-read s (cdr c)))))
+            (if (or (null c) (null d) (not (fx= (fx+ (cdr d) 16) (len s)))) nil
+              (make-waflow (car a) (car b) uv (bytes-algs (car c) 0 nil) (car d)
+                (u64be-at s (cdr d)) (u64be-at s (fx+ (cdr d) 8)))))))))
+
+  ;; True iff every byte of s is an ASCII digit and 1 <= len s <= 5 (an origin port).
+  (def- port-p ((s str) (i i64)) -> bool
+    (cond ((or (fx= (len s) 0) (fx> (len s) 5)) nil) ((fx>= i (len s)) t)
+          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (port-p s (fx+ i 1))) (t nil)))
+
+  ;; True iff origin is scheme://host[:port] with no path, userinfo, query or fragment, a numeric port, and a host
+  ;; equal to rp-id or ending with "." || rp-id (WebAuthn L2 registrable suffix rule).
+  (def wa-origin-rp-ok-p ((origin str) (rp-id str)) -> bool
+    (let* ((p (string-find origin "://" 0)) (h0 (if (fx< p 0) "" (sub origin (fx+ p 3) (len origin))))
+           (c (bytes-find-byte h0 0 58)) (host (if (fx< c 0) h0 (sub h0 0 c))) (n (len host)) (r (len rp-id)))
+      (and (fx> r 0) (fx< (bytes-find-byte h0 0 47) 0) (fx< (bytes-find-byte h0 0 64) 0) (fx< (bytes-find-byte h0 0 63) 0)
+           (fx< (bytes-find-byte h0 0 35) 0) (or (fx< c 0) (port-p (sub h0 (fx+ c 1) (len h0)) 0))
+           (or (equal host rp-id)
+               (and (fx> n (fx+ r 1)) (string-eq-at host (fx- n r) rp-id) (fx= (byte host (fx- (fx- n r) 1)) 46))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. WebAuthn wire parsing (D5) and clientDataJSON
+  ;; ---------------------------------------------------------------------------
+
+  ;; Erase the declared type of a raw JSON node already narrowed by a runtime predicate.
+  (def- (erase a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; String member k of a raw JSON object, or nil.
+  (def- (obj-str v) ((obj (map str v)) (k str)) -> (? str)
+    (let ((x (get obj k))) (if (stringp x) (erase x) nil)))
+
+  ;; Canonical base64url-nopad decode: Ok only when the input re-encodes to itself.
+  (def- b64u ((s (? str))) -> (? str)
+    (if (null s) nil
+      (match (crypto/base64url-nopad-decode s)
+        ((res/Ok b) (if (equal (crypto/base64url-nopad-encode b) s) b nil))
+        ((res/Err _) nil))))
+
+  ;; Decoded fields of a credential response: rawId, clientDataJSON, attestationObject (create) or
+  ;; authenticatorData (get), signature and userHandle (get only; "" when absent).
+  (struct WaMsg (raw-id str) (client-data str) (att-or-ad str) (sig str) (user-handle (? str)))
+
+  ;; Parse a PublicKeyCredential JSON body (step 1): <= 64 KiB, unique members, type public-key, canonical rawId
+  ;; equal to id; get = t reads authenticatorData, signature and the optional userHandle.
+  (def wa-parse-body ((body str) (get-p bool)) -> (res/Result WaMsg str)
+    (if (fx> (len body) 65536) (res/Err "webauthn: body too large")
+      (let ((parsed (json/parse-unique body)))
+        (if (or (not (car parsed)) (not (mapp (cdr parsed)))) (res/Err "webauthn: body is not a JSON object")
+          (let* ((obj (cdr parsed)) (rid (obj-str obj "rawId")) (raw (b64u rid)) (rsp (get obj "response")))
+            (cond
+              ((not (equal (obj-str obj "type") "public-key")) (res/Err "webauthn: type"))
+              ((or (null raw) (not (equal (obj-str obj "id") rid))) (res/Err "webauthn: rawId"))
+              ((not (mapp rsp)) (res/Err "webauthn: response"))
+              (t (parse-response raw (erase rsp) get-p))))))))
+
+  ;; Decode the binary members of a response object.
+  (def- (parse-response v) ((raw str) (r (map str v)) (get-p bool)) -> (res/Result WaMsg str)
+    (let ((cdj (b64u (obj-str r "clientDataJSON")))
+          (ao (b64u (obj-str r (if get-p "authenticatorData" "attestationObject"))))
+          (sig (if get-p (b64u (obj-str r "signature")) ""))
+          (uh-raw (obj-str r "userHandle")))
+      (cond
+        ((or (null cdj) (null ao) (null sig)) (res/Err "webauthn: response fields"))
+        ((and get-p (has r "userHandle") (not (json/json-null-p (get r "userHandle"))) (null (b64u uh-raw)))
+         (res/Err "webauthn: userHandle"))
+        ;; An empty userHandle (a 0-byte ArrayBuffer from a non-discoverable credential) is absent, never a handle.
+        (t (res/Ok (make-wamsg raw cdj ao sig (if (and get-p (not (null uh-raw)) (fx> (len uh-raw) 0)) (b64u uh-raw) nil)))))))
+
+  ;; Check clientDataJSON (step 2): <= 4 KiB, unique members, exact type and origin, crossOrigin absent or false,
+  ;; topOrigin absent; returns the decoded challenge bytes.
+  (def wa-check-client-data ((cdj str) (typ str) (origin str)) -> (res/Result str str)
+    (if (fx> (len cdj) 4096) (res/Err "webauthn: clientDataJSON too large")
+      (let ((parsed (json/parse-unique cdj)))
+        (if (or (not (car parsed)) (not (mapp (cdr parsed)))) (res/Err "webauthn: clientDataJSON")
+          (let* ((obj (cdr parsed)) (chal (b64u (obj-str obj "challenge"))))
+            (cond
+              ((not (equal (obj-str obj "type") typ)) (res/Err "webauthn: clientData type"))
+              ((not (equal (obj-str obj "origin") origin)) (res/Err "webauthn: origin"))
+              ((and (has obj "crossOrigin") (not (json/json-false-p (get obj "crossOrigin")))) (res/Err "webauthn: crossOrigin"))
+              ((has obj "topOrigin") (res/Err "webauthn: topOrigin"))
+              ((null chal) (res/Err "webauthn: challenge"))
+              (t (res/Ok chal))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. authenticatorData, COSE keys and signatures (D6..D10)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validated public key: ES256 SEC1 uncompressed point or Ed25519 32-byte key.
+  (data WaKey (WaEs256 (sec1 str)) (WaEd25519 (pk str)))
+
+  ;; Parse a COSE key with an exact label set (D7, D9); returns (alg . public key bytes).
+  (def wa-cose-parse ((v cb/CborV)) -> (res/Result (pair i64 str) str)
+    (let ((kvs (cb/cbor-sub-entries v)))
+      (if (null kvs) (res/Err "webauthn: COSE key is not a map")
+        (let ((kty (cb/cbor-sub-int-of (cb/cbor-sub-get-int kvs 1))) (alg (cb/cbor-sub-int-of (cb/cbor-sub-get-int kvs 3)))
+              (crv (cb/cbor-sub-int-of (cb/cbor-sub-get-int kvs -1))) (x (cb/cbor-sub-bytes-of (cb/cbor-sub-get-int kvs -2))))
+          (cond
+            ((and (equal kty 2) (equal alg -7) (equal crv 1) (cb/cbor-sub-int-keys-p kvs (list 1 3 -1 -2 -3)))
+             (let ((y (cb/cbor-sub-bytes-of (cb/cbor-sub-get-int kvs -3))))
+               (if (or (null x) (null y) (not (fx= (len x) 32)) (not (fx= (len y) 32))) (res/Err "webauthn: EC2 coordinates")
+                 (let ((sec1 (cat (u8be 4) x y)))
+                   (match (x509/p256-verify-digest sec1 (bytes-concat (list (u64be 0) (u64be 0) (u64be 0) (u64be 0))) 1 1)
+                     ((res/Ok _) (res/Ok (cons -7 sec1)))
+                     ((res/Err _) (res/Err "webauthn: invalid P-256 point")))))))
+            ((and (equal kty 1) (equal alg -8) (equal crv 6) (cb/cbor-sub-int-keys-p kvs (list 1 3 -1 -2)))
+             (if (and (not (null x)) (fx= (len x) 32) (eq (crypto/ed25519-point-status x) 'valid))
+               (res/Ok (cons -8 x)) (res/Err "webauthn: invalid Ed25519 key")))
+            (t (res/Err "webauthn: unsupported COSE key")))))))
+
+  ;; Parsed authenticatorData: flags, signCount, attested credential id and key (registration only).
+  (struct WaAd (flags i64) (sign-count i64) (cred-id str) (key (? (pair i64 str))))
+
+  ;; True iff flag bit m is set in f.
+  (def- flag-p ((f i64) (m i64)) -> bool (not (fx= (fxand f m) 0)))
+
+  ;; Parse the optional extensions map at off (present iff ED) and require the input to end exactly there.
+  (def- ad-tail ((ad str) (off i64) (ed bool)) -> bool
+    (if (not ed) (fx= off (len ad))
+      (match (cb/cbor-sub-decode-prefix ad off 4096)
+        ((res/Ok st) (and (cb/cbor-sub-map-p (cb/cborstep-val st)) (fx= (cb/cborstep-off st) (len ad))))
+        ((res/Err _) nil))))
+
+  ;; Parse authenticatorData with the rpIdHash, UP, UV, AT and BS-implies-BE checks (step 4 of both ceremonies).
+  (def- parse-ad ((ad str) (rp-id str) (uv-required bool) (want-at bool)) -> (res/Result WaAd str)
+    (if (fx< (len ad) 37) (res/Err "webauthn: authenticatorData too short")
+      (let* ((f (byte ad 32)) (cnt (bytes-u32be-at ad 33)) (ed (flag-p f 128)))
+        (cond
+          ((not (crypto/ct-eq (sub ad 0 32) (crypto/sha256 rp-id))) (res/Err "webauthn: rpIdHash"))
+          ((not (flag-p f 1)) (res/Err "webauthn: UP not set"))
+          ((and uv-required (not (flag-p f 4))) (res/Err "webauthn: UV required"))
+          ((and (flag-p f 16) (not (flag-p f 8))) (res/Err "webauthn: BS without BE"))
+          ((not (eq (flag-p f 64) want-at)) (res/Err "webauthn: AT flag"))
+          ((not want-at) (if (ad-tail ad 37 ed) (res/Ok (make-waad f cnt "" nil)) (res/Err "webauthn: trailing bytes")))
+          ((fx< (len ad) 55) (res/Err "webauthn: attested data too short"))
+          (t (parse-attested ad f cnt ed))))))
+
+  ;; Parse aaguid, credIdLen (1..1023), credId and the COSE key (<= 1 KiB) of attested credential data.
+  (def- parse-attested ((ad str) (f i64) (cnt i64) (ed bool)) -> (res/Result WaAd str)
+    (let ((l (bytes-u16be-at ad 53)))
+      (if (or (fx< l 1) (fx> l 1023) (fx> l (fx- (len ad) 55))) (res/Err "webauthn: credIdLen")
+        (let ((cid (sub ad 55 (fx+ 55 l))))
+          (match (cb/cbor-sub-decode-prefix ad (fx+ 55 l) 1024)
+            ((res/Err e) (res/Err (cat "webauthn: COSE key: " e)))
+            ((res/Ok st)
+             (match (wa-cose-parse (cb/cborstep-val st))
+               ((res/Err e) (res/Err e))
+               ((res/Ok k) (if (ad-tail ad (cb/cborstep-off st) ed) (res/Ok (make-waad f cnt cid k))
+                             (res/Err "webauthn: trailing bytes"))))))))))
+
+  ;; A verified new credential (registration step 6 inputs).
+  (struct WaNewCred (cred-id str) (alg i64) (pubkey str) (sign-count i64) (be bool) (bs bool) (uv bool))
+
+  ;; Check the attestation statement under the policy ('none-only or 'ignore-any).
+  (def- att-ok-p ((kvs (list (pair cb/CborV cb/CborV))) (policy sym)) -> bool
+    (let ((fmt (cb/cbor-sub-text-of (cb/cbor-sub-get-text kvs "fmt"))) (st (cb/cbor-sub-get-text kvs "attStmt")))
+      (and (cb/cbor-sub-text-keys-p kvs (list "fmt" "attStmt" "authData")) (not (null fmt)) (not (null st))
+           (cb/cbor-sub-map-p st)
+           (if (eq policy 'ignore-any)
+             (and (fx>= (len fmt) 1) (fx<= (len fmt) 32))
+             (and (equal fmt "none") (null (cb/cbor-sub-entries st)))))))
+
+  ;; Registration steps 3..5: attestationObject (<= 16 KiB), authData, credId == rawId, COSE key and offered alg.
+  (def wa-check-registration ((flow WaFlow) (policy sym) (raw-id str) (att str)) -> (res/Result WaNewCred str)
+    (if (fx> (len att) 16384) (res/Err "webauthn: attestationObject too large")
+      (match (cb/cbor-sub-decode att 16384)
+        ((res/Err e) (res/Err (cat "webauthn: attestationObject: " e)))
+        ((res/Ok v)
+         (let* ((kvs (or (cb/cbor-sub-entries v) nil)) (ad (cb/cbor-sub-bytes-of (cb/cbor-sub-get-text kvs "authData"))))
+           (cond
+             ((or (null ad) (not (att-ok-p kvs policy))) (res/Err "webauthn: attestation statement"))
+             (t (match (parse-ad ad (waflow-rp-id flow) (waflow-uv-required flow) t)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok d)
+                   (let ((k (waad-key d)) (f (waad-flags d)))
+                     (cond
+                       ((not (equal (waad-cred-id d) raw-id)) (res/Err "webauthn: credId differs from rawId"))
+                       ((or (null k) (not (member (car k) (waflow-algs flow)))) (res/Err "webauthn: algorithm not offered"))
+                       (t (res/Ok (make-wanewcred raw-id (car k) (cdr k) (waad-sign-count d) (flag-p f 8) (flag-p f 16)
+                                    (flag-p f 4)))))))))))))))
+
+  ;; A verified assertion: presented counter and flags.
+  (struct WaAssert (sign-count i64) (uv bool) (bs bool))
+
+  ;; Assertion steps 4..5: authData (AT clear, stored BE), then the signature over authData || SHA-256(cdj).
+  (def wa-check-assertion ((flow WaFlow) (m WaMsg) (alg i64) (pubkey str) (stored-be bool)) -> (res/Result WaAssert str)
+    (match (parse-ad (wamsg-att-or-ad m) (waflow-rp-id flow) (waflow-uv-required flow) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok d)
+       (let ((f (waad-flags d)) (msg (cat (wamsg-att-or-ad m) (crypto/sha256 (wamsg-client-data m)))))
+         (cond
+           ((not (eq (flag-p f 8) stored-be)) (res/Err "webauthn: BE changed"))
+           ((not (sig-ok-p alg pubkey msg (wamsg-sig m))) (res/Err "webauthn: bad signature"))
+           (t (res/Ok (make-waassert (waad-sign-count d) (flag-p f 4) (flag-p f 16)))))))))
+
+  ;; ES256 (DER, p256-verify = Ok t) or EdDSA (64-byte signature, ed25519-verify = t).
+  (def- sig-ok-p ((alg i64) (pubkey str) (msg str) (sig str)) -> bool
+    (cond
+      ((fx= alg -7)
+       (match (x509/ecdsa-sig-decode-der sig)
+         ((res/Err _) nil)
+         ((res/Ok rs) (match (x509/p256-verify pubkey 'sha256 msg (car rs) (cdr rs)) ((res/Ok ok) (eq ok t)) ((res/Err _) nil)))))
+      ((fx= alg -8) (and (fx= (len sig) 64) (eq (crypto/ed25519-verify pubkey msg sig) t)))
+      (t nil)))
+
+  ;; Counter rule (step 6): 'ok when both are 0, 'advance when presented > stored, else 'regressed.
+  (def wa-sign-count-outcome ((stored i64) (presented i64)) -> sym
+    (cond ((and (fx= stored 0) (fx= presented 0)) 'ok) ((fx> presented stored) 'advance) (t 'regressed)))
+
+  ;; JSON array of {"type":"public-key","id":...} descriptors.
+  (def- descs-json ((ids (list str)) (acc str)) -> str
+    (if (null ids) (cat acc "]")
+      (descs-json (cdr ids) (cat acc (if (equal acc "[") "" ",") "{\"type\":\"public-key\",\"id\":"
+                                 (json/quote-str (crypto/base64url-nopad-encode (car ids))) "}"))))
+
+  ;; PublicKeyCredentialCreationOptions JSON (ES256 then EdDSA, attestation none, residentKey preferred).
+  (def wa-creation-options-json ((chal str) (rp-id str) (rp-name str) (user-handle str) (name str) (uv str)
+                                 (exclude (list str))) -> str
+    (cat "{\"challenge\":" (json/quote-str (crypto/base64url-nopad-encode chal))
+         ",\"rp\":{\"id\":" (json/quote-str rp-id) ",\"name\":" (json/quote-str rp-name) "}"
+         ",\"user\":{\"id\":" (json/quote-str (crypto/base64url-nopad-encode user-handle)) ",\"name\":" (json/quote-str name)
+         ",\"displayName\":" (json/quote-str name) "}"
+         ",\"pubKeyCredParams\":[{\"type\":\"public-key\",\"alg\":-7},{\"type\":\"public-key\",\"alg\":-8}]"
+         ",\"timeout\":300000,\"attestation\":\"none\",\"authenticatorSelection\":{\"residentKey\":\"preferred\","
+         "\"userVerification\":" (json/quote-str uv) "},\"excludeCredentials\":" (descs-json exclude "[") "}"))
+
+  ;; PublicKeyCredentialRequestOptions JSON (allowCredentials only when the uid is known).
+  (def wa-request-options-json ((chal str) (rp-id str) (uv str) (allow (list str))) -> str
+    (cat "{\"challenge\":" (json/quote-str (crypto/base64url-nopad-encode chal)) ",\"rpId\":" (json/quote-str rp-id)
+         ",\"timeout\":300000,\"userVerification\":" (json/quote-str uv)
+         (if (null allow) "" (cat ",\"allowCredentials\":" (descs-json allow "["))) "}"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Factor records and the executable assurance table (section 5.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A factor record: class ('password 'oidc 'passkey 'totp 'recovery), credential hash ("" unless passkey), UV and
+  ;; the counter-regression downgrade mark.
+  (struct Factor (class sym) (cred str) (uv bool) (regressed bool))
+
+  ;; True iff c is a known factor class.
+  (def auth-class-sym-p ((c sym)) -> bool (not (null (member c (list 'password 'oidc 'passkey 'totp 'recovery)))))
+
+  ;; Byte encoding of a factor record with an assurance (stored unencrypted; no secret).
+  (def auth-factor-encode ((f Factor) (assurance i64)) -> str
+    (cat (u8be 1) (lp16 (str (factor-class f))) (lp16 (factor-cred f)) (u8be (if (factor-uv f) 1 0))
+         (u8be (if (factor-regressed f) 1 0)) (u8be assurance)))
+
+  ;; Decode (factor . assurance), or nil when malformed or of an unknown class.
+  (def auth-factor-decode ((s str)) -> (? (pair Factor i64))
+    (if (or (fx< (len s) 1) (not (fx= (byte s 0) 1))) nil
+      (let* ((a (lp-read s 1)) (b (if (null a) nil (lp-read s (cdr a)))))
+        (if (or (null a) (null b) (not (fx= (fx+ (cdr b) 3) (len s)))) nil
+          (let ((c (sym (car a))))
+            (if (not (auth-class-sym-p c)) nil
+              (cons (make-factor c (car b) (fx= (byte s (cdr b)) 1) (fx= (byte s (fx+ (cdr b) 1)) 1)) (byte s (fx+ (cdr b) 2)))))))))
+
+  ;; The policy flags the table reads.
+  (struct AuthPolicy (uv-is-mfa bool) (require-mfa bool))
+
+  ;; a1: 2 iff a non-regressed UV passkey under passkey-uv-is-mfa, else 1.
+  (def auth-a1 ((p AuthPolicy) (f Factor)) -> i64
+    (if (and (eq (factor-class f) 'passkey) (factor-uv f) (not (factor-regressed f)) (authpolicy-uv-is-mfa p)) 2 1))
+
+  ;; second: a non-regressed passkey, TOTP or recovery factor.
+  (def auth-second-p ((f Factor)) -> bool
+    (and (not (factor-regressed f)) (not (null (member (factor-class f) (list (quote passkey) (quote totp) (quote recovery)))))))
+
+  ;; pair-ok: f2 is a second factor of a different class, or a distinct UV passkey after a clean first passkey.
+  (def auth-pair-ok-p ((first Factor) (f2 Factor)) -> bool
+    (and (auth-second-p f2)
+         (or (not (eq (factor-class f2) (factor-class first)))
+             (and (eq (factor-class first) 'passkey) (not (factor-regressed first)) (factor-uv f2)
+                  (not (crypto/ct-eq (factor-cred f2) (factor-cred first)))))))
+
+  ;; Per-session login state.
+  (data AuthState (StAnonymous) (StPending (first Factor)) (StAuthenticated (assurance i64)))
+
+  ;; Table inputs: login first factor (fc = factor-count), Pending completion, signup, step-up (rec = login record).
+  (data AuthEvent (EvLogin (f Factor) (fc i64)) (EvComplete (f2 Factor)) (EvSignup) (EvStepUp (rec (? Factor)) (f Factor)))
+
+  ;; Table outputs.
+  (data AuthNext
+    (NxAuthenticated (assurance i64) (enroll-only bool))
+    (NxPending (first Factor))
+    (NxMarker (assurance i64))
+    (NxRefused (why str)))
+
+  ;; The single executable assurance table (rows 1..4 of section 5.7); total over every state and event.
+  (def auth-transition ((p AuthPolicy) (state AuthState) (ev AuthEvent)) -> AuthNext
+    (match ev
+      ((EvLogin f fc)
+       (match state
+         ((StAnonymous)
+          (cond ((fx= (auth-a1 p f) 2) (NxAuthenticated 2 nil))
+                ((fx> fc 0) (NxPending f))
+                ((factor-regressed f) (NxRefused "regressed"))
+                (t (NxAuthenticated 1 (authpolicy-require-mfa p)))))
+         (_ (NxRefused "login requires an anonymous session"))))
+      ((EvComplete f2)
+       (match state
+         ((StPending first) (if (auth-pair-ok-p first f2) (NxAuthenticated 2 nil) (NxPending first)))
+         (_ (NxRefused "no pending login"))))
+      ((EvSignup)
+       (match state
+         ((StAnonymous) (NxAuthenticated 1 (authpolicy-require-mfa p)))
+         (_ (NxRefused "signup requires an anonymous session"))))
+      ((EvStepUp rec f)
+       (match state
+         ((StAuthenticated _)
+          (cond ((factor-regressed f) (NxRefused "regressed"))
+                ((eq (factor-class f) 'oidc) (NxRefused "oidc is not a step-up factor"))
+                ((fx= (auth-a1 p f) 2) (NxMarker 2))
+                ((and (not (null rec)) (auth-pair-ok-p rec f)) (NxMarker 2))
+                (t (NxMarker 1))))
+         (_ (NxRefused "step-up requires an authenticated session")))))))

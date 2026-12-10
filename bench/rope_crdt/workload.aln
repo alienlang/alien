@@ -1,0 +1,168 @@
+;;; bench/rope_crdt/workload.aln -- Alien arm of the rope / crdt_rga head-to-head benchmark
+;;; Usage: <bin> --call rope-main | --call rga-main  (built with --lib-dir lib -O2 by bench/rope_crdt/run.aln)
+;;;
+;;; rope: builds a ~1 MiB UTF-8 document (xorshift32 word stream with 2-4 byte code points, LF and CRLF), then runs
+;;; 100,000 random edits on the persistent rope: 45% inserts at a random char position, 45% deletes of 1-8 chars and
+;;; 10% fetches of a random line, keeping a snapshot every 10,000 ops. rga: 3 replicas each make 25 local edits per
+;;; round (60% inserts of 1-3 code points, 40% deletes of 1-2) until 50,000 edits, receiving the other replicas'
+;;; previous-round ops in a shuffled order (so ops wait for their predecessors), then deliver the rest and must
+;;; converge. Both print "ms=<kernel ms> sha256=<final text digest> ..." for the cross-language parity check.
+
+(import result :as r)
+(import rope :as rp)
+(import crdt_rga :as rga)
+
+;; Next xorshift32 state.
+(def- xs ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295)) (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Document word k.
+(def- word ((k i64)) -> str
+  (case k (0 "the ") (1 "quick ") (2 "brown ") (3 "fox ") (4 "jumps\n") (5 "é") (6 "€") (7 "😀") (8 "over ") (9 "lazy ")
+    (10 "dog\n") (11 "\r\n") (12 "λ ") (13 "data ") (14 "rope ") (t "ok\n")))
+
+;; Insert snippet k.
+(def- snip ((k i64)) -> str
+  (case k (0 "a") (1 "hello ") (2 "\n") (3 "é") (4 "€x") (5 "😀\n") (6 "line\r\n") (t "zz")))
+
+;; Document of at most target bytes from words drawn with seed x.
+(def- gen-doc ((x i64) (target i64) (sb !strbuf)) -> str
+  (let* ((x1 (xs x)) (w (word (fxmod x1 16))))
+    (if (fx> (fx+ (strbuf-len sb) (len w)) target) (strbuf-to-str sb) (gen-doc x1 target (strbuf-push-str! sb w)))))
+
+;; Lowercase hex of s.
+(def- hex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr b 4))) (byte "0123456789abcdef" (fxand b 15)))))))
+
+;; Payload of an Ok rope.
+(def- okr ((x (r/Result rp/Rope str))) -> rp/Rope
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Payload of an Ok integer.
+(def- oki ((x (r/Result i64 str))) -> i64
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Rope loop state: rope, generator, line checksum and snapshots.
+(struct RS (rope rp/Rope) (x i64) (sum i64) (snaps (list rp/Rope)))
+
+;; One rope op.
+(def- rope-op ((st RS) (i i64)) -> RS
+  (let* ((rp0 (rs-rope st)) (x1 (xs (rs-x st))) (x2 (xs x1)) (x3 (xs x2)) (op (fxmod x1 100)) (nc (rp/rope-char-len rp0))
+         (snaps (if (fx= (fxmod i 10000) 0) (cons rp0 (rs-snaps st)) (rs-snaps st))))
+    (cond
+      ((fx< op 45)
+       (make-rs (okr (rp/rope-insert rp0 (oki (rp/rope-char->byte rp0 (fxmod x2 (fx+ nc 1)))) (snip (fxmod x3 8)))) x3 (rs-sum st) snaps))
+      ((fx< op 90)
+       (if (fx= nc 0)
+         (make-rs rp0 x3 (rs-sum st) snaps)
+         (let* ((ci (fxmod x2 nc)) (cj0 (fx+ ci (fx+ 1 (fxmod x3 8)))) (cj (if (fx> cj0 nc) nc cj0)))
+           (make-rs (okr (rp/rope-delete rp0 (oki (rp/rope-char->byte rp0 ci)) (oki (rp/rope-char->byte rp0 cj)))) x3 (rs-sum st) snaps))))
+      (t (let* ((ln (match (rp/rope-line rp0 (fxmod x2 (rp/rope-line-count rp0))) ((r/Ok v) v) ((r/Err e) (error e))))
+                (h (fxand (fx+ (fx* (rs-sum st) 31) (fx+ (len ln) (if (fx> (len ln) 0) (byte ln 0) 0))) 4294967295)))
+           (make-rs rp0 x3 h snaps))))))
+
+;; Runs ops i..n.
+(def- rope-loop ((st RS) (i i64) (n i64)) -> RS
+  (if (fx>= i n) st (rope-loop (rope-op st i) (fx+ i 1) n)))
+
+;; Sum of the snapshot lengths.
+(def- snap-sum ((xs0 (list rp/Rope)) (acc i64)) -> i64
+  (if (null xs0) acc (snap-sum (cdr xs0) (fx+ acc (rp/rope-len (car xs0))))))
+
+;; Rope workload entry.
+(def rope-main () -> i64 !io
+  (let* ((doc (gen-doc 2463534242 1048576 (strbuf-new 1048577)))
+         (t0 (sys-time-ns))
+         (st (rope-loop (make-rs (okr (rp/rope-from-str doc)) 88172645 0 nil) 0 100000))
+         (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+         (txt (rp/rope-to-str (rs-rope st))))
+    (print (cat "ms=" (str ms) " sha256=" (hex (sha256 txt) 0 (strbuf-new 65)) " checksum=" (str (rs-sum st)) " snapsum="
+                (str (snap-sum (rs-snaps st) 0)) " len=" (str (len txt))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; RGA workload
+;; ---------------------------------------------------------------------------
+
+;; Three replicas, generator state, ops made this round and last round per replica, edits made.
+(struct GS (a rga/RgaText) (b rga/RgaText) (c rga/RgaText) (x i64) (cur (vec (list rga/RgaOp))) (prev (vec (list rga/RgaOp))) (edits i64))
+
+;; Replica i of g.
+(def- rep-of ((g GS) (i i64)) -> rga/RgaText
+  (case i (0 (gs-a g)) (1 (gs-b g)) (t (gs-c g))))
+
+;; g with replica i replaced.
+(def- with-rep ((g GS) (i i64) (d rga/RgaText)) -> GS
+  (case i (0 (gs-with-a g d)) (1 (gs-with-b g d)) (t (gs-with-c g d))))
+
+;; RGA insert snippet k (1-3 code points).
+(def- rsnip ((k i64)) -> str
+  (case k (0 "a") (1 "bc") (2 "é") (3 "😀z") (4 "\n") (t "xyz")))
+
+;; One local edit at replica i: its ops are appended (newest first) to the replica's current-round list.
+(def- local-edit ((g GS) (i i64)) -> GS
+  (let* ((d (rep-of g i)) (x1 (xs (gs-x g))) (x2 (xs x1)) (x3 (xs x2)) (n (rga/rga-len d)))
+    (if (or (fx= n 0) (fx< (fxmod x1 100) 60))
+      (match (rga/rga-insert d (fxmod x2 (fx+ n 1)) (rsnip (fxmod x3 6)))
+        ((r/Ok p) (gs-with-x (gs-with-cur (with-rep g i (car p)) (vec-set (gs-cur g) i (cons (cdr p) (vec-ref (gs-cur g) i)))) x3))
+        ((r/Err e) (error e)))
+      (let* ((p (fxmod x2 n)) (k (if (fx> (fx+ p 2) n) 1 (fx+ 1 (fxmod x3 2)))))
+        (match (rga/rga-delete d p k)
+          ((r/Ok q) (gs-with-x (gs-with-cur (with-rep g i (car q)) (vec-set (gs-cur g) i (append (reverse (cdr q)) (vec-ref (gs-cur g) i)))) x3))
+          ((r/Err e) (error e)))))))
+
+;; k local edits at replica i.
+(def- edits ((g GS) (i i64) (k i64)) -> GS
+  (if (fx<= k 0) g (edits (gs-with-edits (local-edit g i) (fx+ (gs-edits g) 1)) i (fx- k 1))))
+
+;; Fisher-Yates shuffle of v from index i down, drawing from x; returns the list and the next state.
+(def- shuffle ((v (vec rga/RgaOp)) (i i64) (x i64)) -> (pair (list rga/RgaOp) i64)
+  (if (fx<= i 0)
+    (cons (vec-list v (fx- (len v) 1) nil) x)
+    (let* ((x1 (xs x)) (j (fxmod x1 (fx+ i 1))) (a (vec-ref v i)) (b (vec-ref v j)))
+      (shuffle (vec-set (vec-set v i b) j a) (fx- i 1) x1))))
+
+;; v[0..i] as a list.
+(def- vec-list ((v (vec rga/RgaOp)) (i i64) (acc (list rga/RgaOp))) -> (list rga/RgaOp)
+  (if (fx< i 0) acc (vec-list v (fx- i 1) (cons (vec-ref v i) acc))))
+
+;; Payload of an Ok document.
+(def- okd ((x (r/Result rga/RgaText str))) -> rga/RgaText
+  (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Delivers to replica i the other replicas' previous-round ops (each replica's in creation order, then the whole
+;; batch shuffled).
+(def- deliver ((g GS) (i i64)) -> GS
+  (let* ((ops (append (reverse (vec-ref (gs-prev g) (fxmod (fx+ i 1) 3))) (reverse (vec-ref (gs-prev g) (fxmod (fx+ i 2) 3)))))
+         (sh (shuffle (apply vec ops) (fx- (length ops) 1) (gs-x g))))
+    (gs-with-x (with-rep g i (okd (rga/rga-apply-ops (rep-of g i) (car sh)))) (cdr sh))))
+
+;; Rounds until 50,000 edits: 25 edits per replica, then every replica receives the previous round's ops.
+(def- rounds ((g GS)) -> GS
+  (if (fx>= (gs-edits g) 50000)
+    g
+    (let* ((g1 (edits (edits (edits g 0 25) 1 25) 2 25))
+           (g2 (deliver (deliver (deliver g1 0) 1) 2)))
+      (rounds (gs-with-cur (gs-with-prev g2 (gs-cur g2)) (vec nil nil nil))))))
+
+;; RGA workload entry.
+(def rga-main () -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (g0 (make-gs (okd (rga/rga-new 1)) (okd (rga/rga-new 2)) (okd (rga/rga-new 3)) 2463534242 (vec nil nil nil) (vec nil nil nil) 0))
+         (g1 (rounds g0))
+         (g2 (deliver (deliver (deliver (gs-with-prev g1 (gs-prev g1)) 0) 1) 2))
+         (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+         (ta (rga/rga-text (gs-a g2))))
+    (print (cat "ms=" (str ms) " sha256=" (hex (sha256 ta) 0 (strbuf-new 65)) " converged="
+                (if (and (equal ta (rga/rga-text (gs-b g2))) (equal ta (rga/rga-text (gs-c g2)))) "1" "0")
+                " chars=" (str (rga/rga-len (gs-a g2))) " elems=" (str (rga/rga-element-count (gs-a g2))) " edits=" (str (gs-edits g2))))
+    0))
+
+;; CLI entry: `--call main -- rope` or `--call main -- rga`.
+(def main () -> i64 !io
+  (let ((args (cli-args)))
+    (if (and (pairp args) (equal (car args) "rga")) (rga-main) (rope-main))))

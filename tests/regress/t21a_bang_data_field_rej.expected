@@ -1,0 +1,1 @@
+COMPILE-ERROR: !userid is not a unique type: newtype userid erases to i64, which has no unique form

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 2: an effect parameter reached only through covariant containers (`(list T)`,
+;; `(vec T)`, `(map K V)` values, `(? T)`, `(tuple ...)`, `(pair A B)`) stays covariant, and so does one
+;; reached through the covariant slot of another nominal.
+(struct (Holder !e)
+  (hs (list (fn (i64) i64 !e)))
+  (vs (vec (fn (i64) i64 !e)))
+  (ms (map str (fn (i64) i64 !e)))
+  (opt (? (fn (i64) i64 !e)))
+  (tup (tuple i64 (fn (i64) i64 !e)))
+  (pr (pair i64 (fn (i64) i64 !e))))
+
+(struct (Outer !e) (inner (Holder !e)))
+
+(def widen-holder ((h (Holder !pure))) -> (Holder !io) h)
+(def widen-outer ((o (Outer !pure))) -> (Outer !io) o)
+
+(def main () -> i64 0)

@@ -1,0 +1,2849 @@
+// [Alien pure view (js) | 106 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+
+/** Pushes a sequence onto the FBIP linear-spine verifier stack, passing `tail` only to the final expression. */
+function xaO2LinPushSeq(xs, tail_2, active, shad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if ((tail(xs) === null)) {
+    return cons([head(xs), tail_2, active, shad], stk);
+  } else {
+    return xaO2LinPushSeq(tail(xs), tail_2, active, shad, cons([head(xs), null, active, shad], stk));
+  }
+}
+
+/** Pushes non-tail expressions onto the FBIP linear-spine verifier stack. */
+function xaO2LinPushAllNontail(xs, active, shad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaO2LinPushAllNontail(tail(xs), active, shad, cons([head(xs), null, active, shad], stk));
+  }
+}
+
+/** Validates and pushes `cond` tests (non-tail) and clause bodies onto the FBIP linear-spine verifier stack. */
+function xaO2LinPushCond(cls, tail_2, active, shad, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else if ((tail(cl) === null)) {
+      return xaO2LinPushCond(tail(cls), tail_2, active, shad, cons([head(cl), null, active, shad], stk));
+    } else {
+      return xaO2LinPushCond(tail(cls), tail_2, active, shad, cons([head(cl), null, active, shad], xaO2LinPushSeq(tail(cl), tail_2, active, shad, stk)));
+    }
+  }
+}
+
+/** Validates and pushes `case` clause bodies onto the FBIP linear-spine verifier stack. */
+function xaO2LinPushCase(cls, tail_2, active, shad, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      return xaO2LinPushCase(tail(cls), tail_2, active, shad, xaO2LinPushSeq(tail(cl), tail_2, active, shad, stk));
+    }
+  }
+}
+
+/** Finds a `let` binding `(tl (cdr active))` that transfers linear-spine ownership from `active` to `tl`. */
+function xaO2LinFindCdrAlias(bnds, active, shad, idx) {
+  if (((bnds === null) || (!(xaSbHasP("cdr", shad) === null)))) {
+    return null;
+  } else {
+    const b = head(bnds);
+    if (al_truthy(xaO2IsCdrOfP(nth(1n, b), active))) {
+      return cons(idx, al_str(xaMacBndVar(b)));
+    } else {
+      return xaO2LinFindCdrAlias(tail(bnds), active, shad, (idx + 1n));
+    }
+  }
+}
+
+/** Collects all `let` RHSs other than the `cdr`-transfer binding for non-tail linearity checking. */
+function xaO2LinOtherRhss(bnds, skip, idx, acc) {
+  if ((bnds === null)) {
+    return reverse(acc);
+  } else if (al_equal(idx, skip)) {
+    return xaO2LinOtherRhss(tail(bnds), skip, (idx + 1n), acc);
+  } else {
+    return xaO2LinOtherRhss(tail(bnds), skip, (idx + 1n), cons(nth(1n, head(bnds)), acc));
+  }
+}
+
+/** FBIP linear-spine step for `let`: handles ownership transfer via `(tl (cdr active))` when `active` is dead afterward. */
+function xaO2LinLet(args, tail_2, active, shad, rem) {
+  if (((pairp(args) === null) ||
+    (pairp(tail(args)) === null) ||
+    (xaO2ScLetBndsOkP(head(args)) === null))) {
+    return null;
+  } else {
+    const bnds = head(args);
+    const lbody = tail(args);
+    const nshad = xaSymSetAddList(xaO2LetBndNames(bnds, null), shad);
+    const ahit = (al_truthy(active) ? xaO2LinFindCdrAlias(bnds, active, shad, 0n) : null);
+    if ((ahit === null)) {
+      const isshad = (al_truthy(active) ? xaO2BndNamesHasP(bnds, active) : null);
+      const nact = (al_truthy(isshad) ? null : active);
+      const s1 = xaO2LinPushSeq(lbody, tail_2, nact, nshad, rem);
+      return cons(true, xaO2LinPushAllNontail(xaO2CollectRhss(bnds, null), active, shad, s1));
+    } else {
+      const aidx = head(ahit);
+      const aname = tail(ahit);
+      if (al_truthy(xaO2LetOtherBindsP(bnds, aidx, 0n, aname))) {
+        return null;
+      } else if (((!(al_equal(aname, active))) && al_truthy(xaExprsUseVarP(lbody, active)))) {
+        return null;
+      } else {
+        const orhs = xaO2LinOtherRhss(bnds, aidx, 0n, null);
+        const s1 = xaO2LinPushSeq(lbody, tail_2, aname, nshad, rem);
+        return cons(true, xaO2LinPushAllNontail(orhs, active, shad, s1));
+      }
+    }
+  }
+}
+
+/** FBIP linear-spine step for `let*`: tracks sequential `cdr` ownership transfer and variable shadowing. */
+function xaO2LinLetstar(args, tail_2, active, shad, rem) {
+  if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+    return null;
+  } else {
+    const bnds = head(args);
+    const lbody = tail(args);
+    if ((bnds === null)) {
+      return cons(true, xaO2LinPushSeq(lbody, tail_2, active, shad, rem));
+    } else {
+      const b0 = head(bnds);
+      if (((pairp(b0) === null) || (pairp(tail(b0)) === null) || (symbolp(xaMacBndVar(b0)) === null))) {
+        return null;
+      } else {
+        const v0 = al_str(xaMacBndVar(b0));
+        const rhs0 = nth(1n, b0);
+        const rest = tail(bnds);
+        const rscope = ((rest === null) ? lbody : [cons(sym("let*"), cons(rest, lbody))]);
+        const nshad = xaAvlPut(v0, true, shad);
+        if ((al_truthy(active) && (xaSbHasP("cdr", shad) === null) && al_truthy(xaO2IsCdrOfP(rhs0, active)))) {
+          if (((!(al_equal(v0, active))) && al_truthy(xaExprsUseVarP(rscope, active)))) {
+            return null;
+          } else {
+            return cons(true, xaO2LinPushSeq(rscope, tail_2, v0, nshad, rem));
+          }
+        } else {
+          const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
+          const s1 = xaO2LinPushSeq(rscope, tail_2, nact, nshad, rem);
+          return cons(true, cons([rhs0, null, active, shad], s1));
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Classifies parameter `k` in a self-TCO call as pass-through (`0`), `(cons e active)` (`1`), or reusable
+ * `(cons e (cdr active))` (`2`).
+ */
+function xaO2LinSelfArgK(ak, active, shad) {
+  if (al_truthy(xaO2IsVarP(ak, active))) {
+    return cons(0n, null);
+  } else if (((xaSbHasP("cdr", shad) === null) && al_truthy(xaO2IsCdrOfP(ak, active)))) {
+    return cons(0n, null);
+  } else if ((pairp(ak) &&
+    symbolp(head(ak)) &&
+    al_equal(al_str(head(ak)), "cons") &&
+    (xaSbHasP("cons", shad) === null) &&
+    al_equal(xaListLen(tail(ak)), 2n))) {
+    const e = nth(1n, ak);
+    const tl = nth(2n, ak);
+    if (al_truthy(xaO2IsVarP(tl, active))) {
+      return cons(1n, e);
+    } else if (((xaSbHasP("cdr", shad) === null) && al_truthy(xaO2IsCdrOfP(tl, active)))) {
+      return cons(2n, e);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Pushes all self-TCO call arguments other than linear parameter `k` as non-tail escape checks. */
+function xaO2LinPushOtherArgs(args, idx, k, active, shad, stk) {
+  if ((args === null)) {
+    return stk;
+  } else if (al_equal(idx, k)) {
+    return xaO2LinPushOtherArgs(tail(args), (idx + 1n), k, active, shad, stk);
+  } else {
+    return xaO2LinPushOtherArgs(tail(args), (idx + 1n), k, active, shad, cons([head(args), null, active, shad], stk));
+  }
+}
+
+/**
+ * Explicit-stack FBIP linear-spine checker proving a list parameter never escapes and has at least one
+ * reusable `(cons e (cdr xs))` self-TCO.
+ */
+function xaO2LinLoop(stk, fname, arity, k, hasReuse) {
+  if ((stk === null)) {
+    return hasReuse;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, it);
+    const tail_2 = nth(1n, it);
+    const active = nth(2n, it);
+    const shad = nth(3n, it);
+    if (symbolp(expr)) {
+      if ((al_truthy(active) && al_equal(al_str(expr), active))) {
+        return null;
+      } else {
+        return xaO2LinLoop(rem, fname, arity, k, hasReuse);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2LinLoop(rem, fname, arity, k, hasReuse);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2LinLoop(xaO2LinPushAllNontail(expr, active, shad, rem), fname, arity, k, hasReuse);
+      } else {
+        const hn = al_str(hd);
+        if ((al_truthy(active) && al_equal(hn, active))) {
+          return null;
+        } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2LinLoop(rem, fname, arity, k, hasReuse);
+        } else if (al_equal(hn, "with-arena")) {
+          if ((al_truthy(active) && al_truthy(xaExprsUseVarP(args, active)))) {
+            return null;
+          } else {
+            return xaO2LinLoop(xaO2LinPushAllNontail(args, null, shad, rem), fname, arity, k, hasReuse);
+          }
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaO2LinLoop((pairp(tail(args)) ? cons([nth(1n, args), tail_2, active, shad], rem) : rem), fname, arity, k, hasReuse);
+        } else if (al_equal(hn, "if")) {
+          return xaO2LinIf(args, tail_2, active, shad, rem, fname, arity, k, hasReuse);
+        } else if ((al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn"))) {
+          return xaO2LinLoop(xaO2LinPushSeq(args, tail_2, active, shad, rem), fname, arity, k, hasReuse);
+        } else if (al_equal(hn, "cond")) {
+          const cr = xaO2LinPushCond(args, tail_2, active, shad, rem);
+          if ((cr === null)) {
+            return null;
+          } else {
+            return xaO2LinLoop(tail(cr), fname, arity, k, hasReuse);
+          }
+        } else if (al_equal(hn, "case")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const cr = xaO2LinPushCase(tail(args), tail_2, active, shad, cons([head(args), null, active, shad], rem));
+            if ((cr === null)) {
+              return null;
+            } else {
+              return xaO2LinLoop(tail(cr), fname, arity, k, hasReuse);
+            }
+          }
+        } else if (al_equal(hn, "let")) {
+          const lr = xaO2LinLet(args, tail_2, active, shad, rem);
+          if ((lr === null)) {
+            return null;
+          } else {
+            return xaO2LinLoop(tail(lr), fname, arity, k, hasReuse);
+          }
+        } else if (al_equal(hn, "let*")) {
+          const lr = xaO2LinLetstar(args, tail_2, active, shad, rem);
+          if ((lr === null)) {
+            return null;
+          } else {
+            return xaO2LinLoop(tail(lr), fname, arity, k, hasReuse);
+          }
+        } else if (al_equal(hn, "mv-let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (pairp(tail(tail(args))) === null) ||
+            (xaO2ScAllSymsP(head(args)) === null))) {
+            return null;
+          } else {
+            const vars = head(args);
+            const nact = ((al_truthy(active) && al_truthy(xaEuvSymInListP(vars, active))) ? null : active);
+            const nshad = xaSymSetAddList(vars, shad);
+            const s1 = xaO2LinPushSeq(tail(tail(args)), tail_2, nact, nshad, rem);
+            return xaO2LinLoop(cons([nth(1n, args), null, active, shad], s1), fname, arity, k, hasReuse);
+          }
+        } else if (al_equal(hn, "lambda")) {
+          if (((pairp(args) === null) || (xaO2ScAllSymsP(head(args)) === null))) {
+            return null;
+          } else if ((al_truthy(active) &&
+            (!(al_truthy(xaEuvSymInListP(head(args), active)))) &&
+            al_truthy(xaExprsUseVarP(tail(args), active)))) {
+            return null;
+          } else {
+            const nshad = xaSymSetAddList(head(args), shad);
+            return xaO2LinLoop(xaO2LinPushAllNontail(tail(args), null, nshad, rem), fname, arity, k, hasReuse);
+          }
+        } else if (al_equal(hn, "__xa_setq")) {
+          if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else if ((al_truthy(active) && al_equal(al_str(head(args)), active))) {
+            return null;
+          } else {
+            return xaO2LinLoop(cons([nth(1n, args), null, active, shad], rem), fname, arity, k, hasReuse);
+          }
+        } else if ((al_truthy(active) && al_truthy(xaO2LinSafeReadP(hn, args, active, shad)))) {
+          return xaO2LinLoop(rem, fname, arity, k, hasReuse);
+        } else if ((al_equal(hn, fname) && (xaSbHasP(hn, shad) === null))) {
+          if (((tail_2 === null) || (active === null) || (!(al_equal(xaListLen(args), arity))))) {
+            return null;
+          } else {
+            const akres = xaO2LinSelfArgK(nth(k, args), active, shad);
+            if ((akres === null)) {
+              return null;
+            } else {
+              const kind = head(akres);
+              const nreuse = (al_equal(kind, 2n) ? true : hasReuse);
+              const s1 = xaO2LinPushOtherArgs(args, 0n, k, active, shad, rem);
+              const s2 = (al_equal(kind, 0n) ? s1 : cons([tail(akres), null, active, shad], s1));
+              return xaO2LinLoop(s2, fname, arity, k, nreuse);
+            }
+          }
+        } else {
+          return xaO2LinLoop(xaO2LinPushAllNontail(args, active, shad, rem), fname, arity, k, hasReuse);
+        }
+      }
+    }
+  }
+}
+
+/** FBIP linear-spine step for 2- and 3-arg `if`, keeping condition non-tail and propagating `tail` to branches. */
+function xaO2LinIf(args, tail_2, active, shad, rem, fname, arity, k, hasReuse) {
+  const argc = xaListLen(args);
+  if (al_equal(argc, 2n)) {
+    const s1 = cons([nth(1n, args), tail_2, active, shad], rem);
+    return xaO2LinLoop(cons([head(args), null, active, shad], s1), fname, arity, k, hasReuse);
+  } else if (al_equal(argc, 3n)) {
+    const s1 = cons([nth(2n, args), tail_2, active, shad], rem);
+    const s2 = cons([nth(1n, args), tail_2, active, shad], s1);
+    return xaO2LinLoop(cons([head(args), null, active, shad], s2), fname, arity, k, hasReuse);
+  } else {
+    return xaO2LinLoop(xaO2LinPushAllNontail(args, active, shad, rem), fname, arity, k, hasReuse);
+  }
+}
+
+/** Whitelist of non-escaping reads (`car`, `null`, `pairp`) permitted on an active FBIP linear-spine variable. */
+function xaO2LinSafeReadP(hn, args, active, shad) {
+  if (((!(xaSbHasP(hn, shad) === null)) || (!(al_equal(xaListLen(args), 1n))))) {
+    return null;
+  } else {
+    const a0 = head(args);
+    if (al_equal(hn, "car")) {
+      return xaO2IsVarP(a0, active);
+    } else if ((al_equal(hn, "null") || al_equal(hn, "pairp"))) {
+      return al_or(
+        xaO2IsVarP(a0, active),
+        () => ((xaSbHasP("cdr", shad) === null) ? xaO2IsCdrOfP(a0, active) : null)
+      );
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Verifies whether parameter `k` of a function satisfies FBIP linear-spine ownership across its body. */
+function xaO2CheckLinearBody(fname, arity, k, pname, params, body) {
+  const shad0 = xaSymSetAddList(params, null);
+  return xaO2LinLoop(xaO2LinPushSeq(body, true, pname, shad0, null), fname, arity, k, null);
+}
+
+/** Ensures `car`, `cdr`, `null`, and `pairp` are unshadowed before certifying a function for FBIP linear-spine reuse. */
+function xaO2LinReadsUnshadowedP(bs) {
+  return (
+    al_bool((xaO2ShadowedP("car", bs) === null)) &&
+    (
+      al_bool((xaO2ShadowedP("cdr", bs) === null)) &&
+      (
+        al_bool((xaO2ShadowedP("null", bs) === null)) &&
+        al_bool((xaO2ShadowedP("pairp", bs) === null))
+      )
+    )
+  );
+}
+
+/** Computes initial per-parameter FBIP linear-spine candidate flags for unmutated, uncaptured parameters. */
+function xaO2LinInitFlags(fname, arity, params, idx, allparams, body, mset, cset, has1, acc, bs) {
+  if ((params === null)) {
+    if (al_truthy(has1)) {
+      return cons(true, reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const pn = al_str(head(params));
+    const ok = (
+      (xaSbHasP(pn, mset) === null)
+        ? (
+          (xaSbHasP(pn, cset) === null)
+            ? (
+              al_truthy(xaO2LinReadsUnshadowedP(bs))
+                ? xaO2CheckLinearBody(fname, arity, idx, pn, allparams, body)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const flg = (al_truthy(ok) ? 1n : 0n);
+    const nh = (al_truthy(ok) ? true : has1);
+    return xaO2LinInitFlags(fname, arity, tail(params), (idx + 1n), allparams, body, mset, cset, nh, cons(flg, acc), bs);
+  }
+}
+
+/** Spine-walking step for `xa-o2-body-mentions-tbl-loop` pushing only nested compound subforms onto `stk`. */
+function xaO2BodyMentionsSpine(e, stk, tbl) {
+  if (pairp(e)) {
+    const hd = head(e);
+    if (symbolp(hd)) {
+      if (al_truthy(xaSbHasP(al_str(hd), tbl))) {
+        return true;
+      } else {
+        return xaO2BodyMentionsSpine(tail(e), stk, tbl);
+      }
+    } else if (pairp(hd)) {
+      return xaO2BodyMentionsSpine(tail(e), cons(hd, stk), tbl);
+    } else {
+      return xaO2BodyMentionsSpine(tail(e), stk, tbl);
+    }
+  } else if ((symbolp(e) && al_truthy(xaSbHasP(al_str(e), tbl)))) {
+    return true;
+  } else {
+    return xaO2BodyMentionsTblLoop(stk, tbl);
+  }
+}
+
+/** Fast O(AST) membership scan returning true if any symbol in `stk` appears as a key in `tbl`. */
+function xaO2BodyMentionsTblLoop(stk, tbl) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if (pairp(e)) {
+      return xaO2BodyMentionsSpine(e, rem, tbl);
+    } else if (symbolp(e)) {
+      if (al_truthy(xaSbHasP(al_str(e), tbl))) {
+        return true;
+      } else {
+        return xaO2BodyMentionsTblLoop(rem, tbl);
+      }
+    } else {
+      return xaO2BodyMentionsTblLoop(rem, tbl);
+    }
+  }
+}
+
+/**
+ * Explicit-stack single-pass bitmask scan of a function body for FBIP eligibility:
+ * bit 0 = self-call `fname`, bit 1 = `cons`, bit 2 = vector-set/`put`/`axpy`, bit 3 = `map-put`/`put`, bit 4 = `reverse`.
+ * Walks all sub-forms without skipping `quote`/`__xa_vec_lit` heads so executable `(case k (quote ...))` /
+ * `(let ((quote ...)))` forms are never missed; exact FBIP verifiers run next on matching candidates.
+ */
+function xaO2FbipBodyMaskLoop(stk, fname, mask) {
+  if (((stk === null) || (mask === 31n))) {
+    return mask;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if ((pairp(e) === null)) {
+      return xaO2FbipBodyMaskLoop(rem, fname, mask);
+    } else {
+      const hd = head(e);
+      if (symbolp(hd)) {
+        const hn = al_str(hd);
+        const m1 = (al_equal(hn, fname) ? (mask | 1n) : mask);
+        const m2 = (al_equal(hn, "cons") ? (m1 | 2n) : (al_equal(hn, "put") ? (m1 | 12n) : (al_equal(hn, "map-put") ? (m1 | 8n) : (al_equal(hn, "reverse") ? (m1 | 16n) : ((al_equal(hn, "i64-vec-set") ||
+          al_equal(hn, "vec-set") ||
+          al_equal(hn, "f64-vec-set") ||
+          al_equal(hn, "f32-vec-set") ||
+          al_equal(hn, "i32-vec-set") ||
+          al_equal(hn, "u8-vec-set") ||
+          al_equal(hn, "u8-vec-set-u16") ||
+          al_equal(hn, "u8-vec-set-u32") ||
+          al_equal(hn, "u8-vec-set-u56") ||
+          al_equal(hn, "f64-vec-axpy")) ? (m1 | 4n) : m1)))));
+        return xaO2FbipBodyMaskLoop(cons(tail(e), rem), fname, m2);
+      } else {
+        return xaO2FbipBodyMaskLoop(cons(hd, cons(tail(e), rem)), fname, mask);
+      }
+    }
+  }
+}
+
+/**
+ * Verifies an external call-site argument builds a freshly owned list spine (`nil`, `list`, or nested
+ * `cons` ending in fresh spine).
+ */
+function xaO2FreshSpineP(expr, shad, mod) {
+  if ((expr === null)) {
+    return true;
+  } else if (symbolp(expr)) {
+    return (al_equal(al_str(expr), "nil") && al_bool((xaSbHasP("nil", shad) === null)));
+  } else if ((pairp(expr) === null)) {
+    return null;
+  } else {
+    const hd = head(expr);
+    if ((symbolp(hd) === null)) {
+      return null;
+    } else {
+      const hn = al_str(hd);
+      if (al_equal(hn, "list")) {
+        return (
+          al_bool((xaSbHasP("list", shad) === null)) &&
+          al_bool((xaSbGet("list", xaCmodXcmfuns(mod)) === null))
+        );
+      } else if (al_equal(hn, "cons")) {
+        if (((xaSbHasP("cons", shad) === null) &&
+          (xaSbGet("cons", xaCmodXcmfuns(mod)) === null) &&
+          pairp(tail(expr)) &&
+          pairp(tail(tail(expr))) &&
+          (tail(tail(tail(expr))) === null))) {
+          return xaO2FreshSpineP(nth(2n, expr), shad, mod);
+        } else {
+          return null;
+        }
+      } else if (al_equal(hn, "quote")) {
+        return (
+          pairp(tail(expr)) &&
+          (al_bool((nth(1n, expr) === null)) && al_bool((tail(tail(expr)) === null)))
+        );
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Intersects an external call site's fresh-spine proofs against a callee's FBIP linear-spine parameter flags. */
+function xaO2LinMergeExt(args, flags, shad, mod, acc) {
+  if ((flags === null)) {
+    return reverse(acc);
+  } else {
+    const flg = head(flags);
+    if (al_equal(flg, 0n)) {
+      return xaO2LinMergeExt(tail(args), tail(flags), shad, mod, cons(0n, acc));
+    } else if (al_truthy(xaO2FreshSpineP(head(args), shad, mod))) {
+      return xaO2LinMergeExt(tail(args), tail(flags), shad, mod, cons(1n, acc));
+    } else {
+      return xaO2LinMergeExt(tail(args), tail(flags), shad, mod, cons(0n, acc));
+    }
+  }
+}
+
+/**
+ * Records a direct call site against the FBIP linear-spine table, marking escape on arity mismatch and
+ * skipping self-calls.
+ */
+function xaO2LinRecordCall(hname, args, curfn, shad, mod, tbl) {
+  const hit = xaSbGet(hname, tbl);
+  if ((hit === null)) {
+    return tbl;
+  } else {
+    const ent = tail(hit);
+    if (al_equal(nth(1n, ent), 1n)) {
+      return tbl;
+    } else {
+      const frec = tail(xaSbGet(hname, xaCmodXcmfuns(mod)));
+      if ((!(al_equal(xaListLen(args), nth(1n, frec))))) {
+        return xaFpMarkEscape(hname, tbl);
+      } else if (al_equal(hname, curfn)) {
+        return tbl;
+      } else {
+        const nflags = xaO2LinMergeExt(args, nth(2n, ent), shad, mod, null);
+        return xaSbPut(hname, [1n, 0n, nflags], tbl);
+      }
+    }
+  }
+}
+
+/**
+ * Explicit-stack call-site and escape scanner verifying all external callers pass fresh spines to FBIP
+ * linear-spine callees.
+ */
+function xaO2LinScanLoop(stk, curfn, mod, tbl) {
+  if ((stk === null)) {
+    return tbl;
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const expr = head(top);
+    const shad = tail(top);
+    if (symbolp(expr)) {
+      const nm = al_str(expr);
+      if ((xaSbHasP(nm, shad) === null)) {
+        return xaO2LinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
+      } else {
+        return xaO2LinScanLoop(rem, curfn, mod, tbl);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2LinScanLoop(rem, curfn, mod, tbl);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2LinScanLoop(xaPushExprsWith(shad, rem, expr), curfn, mod, tbl);
+      } else {
+        const hn = al_str(hd);
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2LinScanLoop(rem, curfn, mod, tbl);
+        } else if (al_equal(hn, "case")) {
+          return xaO2LinScanLoop(cons(cons(head(args), shad), xaPushCaseClauses(tail(args), shad, rem)), curfn, mod, tbl);
+        } else if (al_equal(hn, "let")) {
+          const bnds = head(args);
+          const s1 = xaPushLetRhss(bnds, shad, rem);
+          const nshad = xaSymSetAddList(xaO2LetBndNames(bnds, null), shad);
+          return xaO2LinScanLoop(xaPushExprsWith(nshad, s1, tail(args)), curfn, mod, tbl);
+        } else if (al_equal(hn, "let*")) {
+          const res = xaO2OrdPushLetstar(head(args), shad, rem);
+          return xaO2LinScanLoop(xaPushExprsWith(head(res), tail(res), tail(args)), curfn, mod, tbl);
+        } else if (al_equal(hn, "mv-let")) {
+          const s1 = cons(cons(nth(1n, args), shad), rem);
+          const nshad = xaSymSetAddList(head(args), shad);
+          return xaO2LinScanLoop(xaPushExprsWith(nshad, s1, tail(tail(args))), curfn, mod, tbl);
+        } else if (al_equal(hn, "lambda")) {
+          const nshad = xaSymSetAddList(head(args), shad);
+          return xaO2LinScanLoop(xaPushExprsWith(nshad, rem, tail(args)), curfn, mod, tbl);
+        } else if (al_equal(hn, "cond")) {
+          return xaO2LinScanLoop(xaPushCondClauses(args, shad, rem), curfn, mod, tbl);
+        } else if (al_equal(hn, "__xa_setq")) {
+          return xaO2LinScanLoop(cons(cons(nth(1n, args), shad), rem), curfn, mod, tbl);
+        } else {
+          const tbl2 = ((xaSbHasP(hn, shad) === null) ? xaO2LinRecordCall(hn, args, curfn, shad, mod, tbl) : tbl);
+          return xaO2LinScanLoop(xaPushExprsWith(shad, rem, args), curfn, mod, tbl2);
+        }
+      }
+    }
+  }
+}
+
+/** Scans every function body in the module to validate external callers of FBIP linear-spine candidates. */
+function xaO2LinScanDefuns(names, mod, tbl) {
+  if ((names === null)) {
+    return tbl;
+  } else {
+    const fn = head(names);
+    const frec = tail(xaSbGet(fn, xaCmodXcmfuns(mod)));
+    const body = nth(3n, frec);
+    if ((xaO2BodyMentionsTblLoop(body, tbl) === null)) {
+      return xaO2LinScanDefuns(tail(names), mod, tbl);
+    } else {
+      const shad0 = xaSymSetAddList(nth(2n, frec), null);
+      const stk0 = xaPushExprsWith(shad0, null, body);
+      const tbl2 = xaO2LinScanLoop(stk0, fn, mod, tbl);
+      return xaO2LinScanDefuns(tail(names), mod, tbl2);
+    }
+  }
+}
+
+/**
+ * Rejects FBIP linear-spine analysis module-wide if any user function redefines `car`, `cdr`, `cons`,
+ * `null`, or `pairp`.
+ */
+function xaO2LinOpsShadowedP(funs) {
+  return (
+    al_bool((!(xaSbGet("car", funs) === null))) ||
+    (
+      al_bool((!(xaSbGet("cdr", funs) === null))) ||
+      (
+        al_bool((!(xaSbGet("cons", funs) === null))) ||
+        (al_bool((!(xaSbGet("null", funs) === null))) || al_bool((!(xaSbGet("pairp", funs) === null))))
+      )
+    )
+  );
+}
+
+/** Collects parameter names whose finalized FBIP linear-ownership flag remained `1`. */
+function xaO2LinCollectNames(params, flags, acc) {
+  if ((params === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(flags), 1n)) {
+    return xaO2LinCollectNames(tail(params), tail(flags), cons(al_str(head(params)), acc));
+  } else {
+    return xaO2LinCollectNames(tail(params), tail(flags), acc);
+  }
+}
+
+/** Extracts proven linear-spine parameter name lists for called, non-escaped functions into the FBIP table. */
+function xaO2LinFinalize(names, funs, rawtbl, out) {
+  if ((names === null)) {
+    return out;
+  } else {
+    const fn = head(names);
+    const hit = xaSbGet(fn, rawtbl);
+    if ((hit === null)) {
+      return xaO2LinFinalize(tail(names), funs, rawtbl, out);
+    } else {
+      const ent = tail(hit);
+      if ((al_equal(nth(0n, ent), 1n) && al_equal(nth(1n, ent), 0n))) {
+        const params = nth(2n, tail(xaSbGet(fn, funs)));
+        const pnames = xaO2LinCollectNames(params, nth(2n, ent), null);
+        if ((pnames === null)) {
+          return xaO2LinFinalize(tail(names), funs, rawtbl, out);
+        } else {
+          return xaO2LinFinalize(tail(names), funs, rawtbl, xaSbPut(fn, pnames, out));
+        }
+      } else {
+        return xaO2LinFinalize(tail(names), funs, rawtbl, out);
+      }
+    }
+  }
+}
+
+/**
+ * Verifies an external argument expression allocates a fresh, unaliased vector (`vec`, `vec-make`, `(apply vec ...)`,
+ * `*-vec-make`/`from-list`/`set`/`add`/`scale`/`axpy`).
+ */
+function xaO2FreshVecP(expr, shad, mod) {
+  const uexpr = (
+    (pairp(expr) &&
+      symbolp(head(expr)) &&
+      al_equal(al_str(head(expr)), "__xa_uniq") &&
+      pairp(tail(tail(expr))))
+      ? nth(2n, expr)
+      : expr
+  );
+  if (((pairp(uexpr) === null) || (symbolp(head(uexpr)) === null))) {
+    return null;
+  } else {
+    const hn = al_str(head(uexpr));
+    const funs = xaCmodXcmfuns(mod);
+    if (((!(xaSbHasP(hn, shad) === null)) || (!(xaSbGet(hn, funs) === null)))) {
+      return null;
+    } else {
+      const argc = xaListLen(tail(uexpr));
+      if (al_equal(hn, "vec")) {
+        return true;
+      } else if ((al_equal(hn, "apply") && (argc >= 2n) && symbolp(nth(1n, uexpr)))) {
+        const fnm = al_str(nth(1n, uexpr));
+        return (
+          al_equal(fnm, "__xa_b_vec") ||
+          (
+            al_equal(fnm, "vec") &&
+            (al_bool((xaSbHasP(fnm, shad) === null)) && al_bool((xaSbGet(fnm, funs) === null)))
+          )
+        );
+      } else if (al_equal(argc, 1n)) {
+        return xaStrIn(
+          hn,
+          "i64-vec-from-list",
+          "f64-vec-from-list",
+          "f32-vec-from-list",
+          "i32-vec-from-list",
+          "u8-vec-from-list"
+        );
+      } else if (al_equal(argc, 2n)) {
+        return xaStrIn(
+          hn,
+          "vec-make",
+          "i64-vec-make",
+          "f64-vec-make",
+          "f64-vec-add",
+          "f64-vec-mul",
+          "f64-vec-scale",
+          "f32-vec-make",
+          "f32-vec-add",
+          "f32-vec-scale",
+          "i32-vec-make",
+          "i32-vec-add",
+          "u8-vec-make"
+        );
+      } else if (al_equal(argc, 3n)) {
+        return xaStrIn(
+          hn,
+          "i64-vec-set",
+          "vec-set",
+          "f64-vec-set",
+          "f64-vec-axpy",
+          "f32-vec-set",
+          "i32-vec-set",
+          "u8-vec-set",
+          "u8-vec-set-u16",
+          "u8-vec-set-u32",
+          "u8-vec-set-u56"
+        );
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Pushes a sequence onto the FBIP flat-vector linear-ownership stack, forwarding `tail` only to the last form. */
+function xaO2VlinPushSeq(xs, tail_2, active, shad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if ((tail(xs) === null)) {
+    return cons([head(xs), tail_2, active, shad], stk);
+  } else {
+    return xaO2VlinPushSeq(tail(xs), tail_2, active, shad, cons([head(xs), null, active, shad], stk));
+  }
+}
+
+/** Pushes non-tail expressions onto the FBIP flat-vector linear-ownership stack. */
+function xaO2VlinPushNontail(xs, active, shad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaO2VlinPushNontail(tail(xs), active, shad, cons([head(xs), null, active, shad], stk));
+  }
+}
+
+/** Pushes all self-TCO arguments except flat-vector parameter `k` as non-tail non-escape checks. */
+function xaO2VlinPushOtherArgs(args, idx, k, active, shad, stk) {
+  if ((args === null)) {
+    return stk;
+  } else if (al_equal(idx, k)) {
+    return xaO2VlinPushOtherArgs(tail(args), (idx + 1n), k, active, shad, stk);
+  } else {
+    return xaO2VlinPushOtherArgs(tail(args), (idx + 1n), k, active, shad, cons([head(args), null, active, shad], stk));
+  }
+}
+
+/** Validates and pushes `cond` tests (non-tail) and clause bodies onto the FBIP flat-vector linearity stack. */
+function xaO2VlinPushCond(cls, tail_2, active, shad, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      const s1 = (pairp(tail(cl)) ? xaO2VlinPushSeq(tail(cl), tail_2, active, shad, stk) : stk);
+      return xaO2VlinPushCond(tail(cls), tail_2, active, shad, cons([head(cl), null, active, shad], s1));
+    }
+  }
+}
+
+/** Validates and pushes `case` clause bodies onto the FBIP flat-vector linearity stack. */
+function xaO2VlinPushCase(cls, tail_2, active, shad, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      return xaO2VlinPushCase(tail(cls), tail_2, active, shad, xaO2VlinPushSeq(tail(cl), tail_2, active, shad, stk));
+    }
+  }
+}
+
+/** Verifies `let` bindings have bare symbol binders before FBIP flat-vector linearity analysis. */
+function xaO2VlinLetBndsOkP(bnds) {
+  if ((bnds === null)) {
+    return true;
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) && symbolp(head(b)) && pairp(tail(b)))) {
+      return xaO2VlinLetBndsOkP(tail(bnds));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Sequentially queues `let*` RHSs and tracks shadowing of the active FBIP flat-vector variable. */
+function xaO2VlinLetstarStep(bnds, lbody, tail_2, active, shad, rem) {
+  if ((bnds === null)) {
+    return cons(true, xaO2VlinPushSeq(lbody, tail_2, active, shad, rem));
+  } else {
+    const b0 = head(bnds);
+    if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
+      return null;
+    } else {
+      const v0 = al_str(head(b0));
+      const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
+      const nshad = xaAvlPut(v0, true, shad);
+      return xaO2VlinLetstarStep(tail(bnds), lbody, tail_2, nact, nshad, cons([nth(1n, b0), null, active, shad], rem));
+    }
+  }
+}
+
+/**
+ * Whitelist of non-escaping vector reads (`*-vec-len`/`sum`/`ref`/`dot`/`find`/`p`, `at`, `len`) allowed on
+ * an active FBIP vector.
+ */
+function xaO2VlinSafeReadPush(hn, args, active, shad, funs, rem) {
+  if (((!(xaSbHasP(hn, shad) === null)) || (!(xaSbGet(hn, funs) === null)))) {
+    return null;
+  } else {
+    const argc = xaListLen(args);
+    if (al_equal(argc, 1n)) {
+      if ((al_truthy(xaStrIn(
+          hn,
+          "i64-vec-len",
+          "i64-vec-sum",
+          "vec-len",
+          "f64-vec-len",
+          "f64-vec-sum",
+          "f64-vecp",
+          "f32-vec-len",
+          "f32-vec-sum",
+          "f32-vecp",
+          "i32-vec-len",
+          "i32-vec-sum",
+          "i32-vecp",
+          "u8-vec-len",
+          "u8-vec-sum",
+          "u8-vecp",
+          "len",
+          "vecp",
+          "i64-vecp"
+        )) &&
+        al_truthy(xaO2IsVarP(head(args), active)))) {
+        return cons(true, rem);
+      } else {
+        return null;
+      }
+    } else if (al_equal(argc, 2n)) {
+      if (al_truthy(xaStrIn(
+        hn,
+        "i64-vec-ref",
+        "vec-ref",
+        "f64-vec-ref",
+        "f32-vec-ref",
+        "i32-vec-ref",
+        "u8-vec-ref",
+        "u8-vec-u16-at",
+        "u8-vec-u32-at",
+        "u8-vec-u56-at",
+        "at"
+      ))) {
+        if (al_truthy(xaO2IsVarP(head(args), active))) {
+          return cons(true, cons([nth(1n, args), null, active, shad], rem));
+        } else {
+          return null;
+        }
+      } else if (al_truthy(xaStrIn(hn, "f64-vec-dot", "f32-vec-dot", "i32-vec-dot"))) {
+        const a0 = head(args);
+        const a1 = nth(1n, args);
+        if (al_truthy(xaO2IsVarP(a0, active))) {
+          if (al_truthy(xaO2IsVarP(a1, active))) {
+            return cons(true, rem);
+          } else {
+            return cons(true, cons([a1, null, active, shad], rem));
+          }
+        } else if (al_truthy(xaO2IsVarP(a1, active))) {
+          return cons(true, cons([a0, null, active, shad], rem));
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((al_equal(argc, 3n) && al_equal(hn, "u8-vec-find") && al_truthy(xaO2IsVarP(head(args), active)))) {
+      return cons(
+        true,
+        cons([nth(1n, args), null, active, shad], cons([nth(2n, args), null, active, shad], rem))
+      );
+    } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-eq-range"))) {
+      const a0 = head(args);
+      const a2 = nth(2n, args);
+      const o1 = [nth(1n, args), null, active, shad];
+      const o3 = [nth(3n, args), null, active, shad];
+      const o4 = [nth(4n, args), null, active, shad];
+      const base = cons(o1, cons(o3, cons(o4, rem)));
+      if (al_truthy(xaO2IsVarP(a0, active))) {
+        if (al_truthy(xaO2IsVarP(a2, active))) {
+          return cons(true, base);
+        } else {
+          return cons(true, cons([a2, null, active, shad], base));
+        }
+      } else if (al_truthy(xaO2IsVarP(a2, active))) {
+        return cons(true, cons([a0, null, active, shad], base));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Recognizes pass-through (`0`) or in-place updatable (`1`: `*-vec-set`, `put`, `f64-vec-axpy`) self-TCO
+ * arguments for flat-vector FBIP.
+ */
+function xaO2VlinSelfArgK(ak, active, shad, funs) {
+  if (al_truthy(xaO2IsVarP(ak, active))) {
+    return cons(0n, null);
+  } else if (((pairp(ak) === null) || (symbolp(head(ak)) === null))) {
+    return null;
+  } else {
+    const op = al_str(head(ak));
+    const args = tail(ak);
+    if (((!(xaSbHasP(op, shad) === null)) || (!(xaSbGet(op, funs) === null)))) {
+      return null;
+    } else if ((!(al_equal(xaListLen(args), 3n)))) {
+      return null;
+    } else if ((al_equal(op, "i64-vec-set") ||
+      al_equal(op, "vec-set") ||
+      al_equal(op, "f64-vec-set") ||
+      al_equal(op, "put") ||
+      al_equal(op, "f32-vec-set") ||
+      al_equal(op, "i32-vec-set") ||
+      al_equal(op, "u8-vec-set") ||
+      al_equal(op, "u8-vec-set-u16") ||
+      al_equal(op, "u8-vec-set-u32") ||
+      al_equal(op, "u8-vec-set-u56"))) {
+      if (al_truthy(xaO2IsVarP(head(args), active))) {
+        return cons(1n, [nth(1n, args), nth(2n, args)]);
+      } else {
+        return null;
+      }
+    } else if ((al_equal(op, "f64-vec-axpy") && al_truthy(xaO2IsVarP(nth(2n, args), active)))) {
+      return cons(1n, [head(args), nth(1n, args)]);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Explicit-stack FBIP flat-vector linearity checker proving a vector parameter never escapes and has an
+ * in-place self-TCO update.
+ */
+function xaO2VlinLoop(stk, fname, arity, k, funs, hasReuse) {
+  if ((stk === null)) {
+    return hasReuse;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, it);
+    const tail_2 = nth(1n, it);
+    const active = nth(2n, it);
+    const shad = nth(3n, it);
+    if (symbolp(expr)) {
+      if ((al_truthy(active) && al_equal(al_str(expr), active))) {
+        if (al_truthy(tail_2)) {
+          return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse);
+        } else {
+          return null;
+        }
+      } else {
+        return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2VlinLoop(xaO2VlinPushNontail(expr, active, shad, rem), fname, arity, k, funs, hasReuse);
+      } else {
+        const hn = al_str(hd);
+        if ((al_truthy(active) && al_equal(hn, active))) {
+          return null;
+        } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2VlinLoop(rem, fname, arity, k, funs, hasReuse);
+        } else if (al_equal(hn, "with-arena")) {
+          if ((al_truthy(active) && al_truthy(xaExprsUseVarP(args, active)))) {
+            return null;
+          } else {
+            return xaO2VlinLoop(xaO2VlinPushNontail(args, null, shad, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaO2VlinLoop((pairp(tail(args)) ? cons([nth(1n, args), tail_2, active, shad], rem) : rem), fname, arity, k, funs, hasReuse);
+        } else if (al_equal(hn, "if")) {
+          const argc = xaListLen(args);
+          if (al_equal(argc, 2n)) {
+            const s1 = cons([nth(1n, args), tail_2, active, shad], rem);
+            return xaO2VlinLoop(cons([head(args), null, active, shad], s1), fname, arity, k, funs, hasReuse);
+          } else if (al_equal(argc, 3n)) {
+            const s1 = cons([nth(2n, args), tail_2, active, shad], rem);
+            const s2 = cons([nth(1n, args), tail_2, active, shad], s1);
+            return xaO2VlinLoop(cons([head(args), null, active, shad], s2), fname, arity, k, funs, hasReuse);
+          } else {
+            return xaO2VlinLoop(xaO2VlinPushNontail(args, active, shad, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if ((al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn"))) {
+          return xaO2VlinLoop(xaO2VlinPushSeq(args, tail_2, active, shad, rem), fname, arity, k, funs, hasReuse);
+        } else if (al_equal(hn, "cond")) {
+          const cr = xaO2VlinPushCond(args, tail_2, active, shad, rem);
+          if ((cr === null)) {
+            return null;
+          } else {
+            return xaO2VlinLoop(tail(cr), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "case")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const cr = xaO2VlinPushCase(tail(args), tail_2, active, shad, cons([head(args), null, active, shad], rem));
+            if ((cr === null)) {
+              return null;
+            } else {
+              return xaO2VlinLoop(tail(cr), fname, arity, k, funs, hasReuse);
+            }
+          }
+        } else if (al_equal(hn, "let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (xaO2VlinLetBndsOkP(head(args)) === null))) {
+            return null;
+          } else {
+            const bnds = head(args);
+            const nact = ((al_truthy(active) && al_truthy(xaEuvBndsHasP(bnds, active))) ? null : active);
+            const nshad = xaSymSetAddList(xaLetBindNames(bnds, null), shad);
+            const s1 = xaO2VlinPushSeq(tail(args), tail_2, nact, nshad, rem);
+            return xaO2VlinLoop(xaO2VlinPushNontail(xaO2CollectRhss(bnds, null), active, shad, s1), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "let*")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const lr = xaO2VlinLetstarStep(head(args), tail(args), tail_2, active, shad, rem);
+            if ((lr === null)) {
+              return null;
+            } else {
+              return xaO2VlinLoop(tail(lr), fname, arity, k, funs, hasReuse);
+            }
+          }
+        } else if (al_equal(hn, "mv-let")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null) || (pairp(tail(tail(args))) === null))) {
+            return null;
+          } else {
+            const nact = ((al_truthy(active) && al_truthy(xaEuvSymInListP(head(args), active))) ? null : active);
+            const nshad = xaSymSetAddList(head(args), shad);
+            const s1 = xaO2VlinPushSeq(tail(tail(args)), tail_2, nact, nshad, rem);
+            return xaO2VlinLoop(cons([nth(1n, args), null, active, shad], s1), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "lambda")) {
+          if (((pairp(args) === null) ||
+            (al_truthy(active) &&
+              (!(al_truthy(xaEuvSymInListP(head(args), active)))) &&
+              al_truthy(xaExprsUseVarP(tail(args), active))))) {
+            return null;
+          } else {
+            const nshad = xaSymSetAddList(head(args), shad);
+            return xaO2VlinLoop(xaO2VlinPushNontail(tail(args), null, nshad, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "__xa_setq")) {
+          if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else if ((al_truthy(active) && al_equal(al_str(head(args)), active))) {
+            return null;
+          } else {
+            return xaO2VlinLoop(cons([nth(1n, args), null, active, shad], rem), fname, arity, k, funs, hasReuse);
+          }
+        } else {
+          const sr = (al_truthy(active) ? xaO2VlinSafeReadPush(hn, args, active, shad, funs, rem) : null);
+          if ((al_bool((sr === null)) === null)) {
+            return xaO2VlinLoop(tail(sr), fname, arity, k, funs, hasReuse);
+          } else if ((al_equal(hn, fname) && (xaSbHasP(hn, shad) === null))) {
+            if (((tail_2 === null) || (active === null) || (!(al_equal(xaListLen(args), arity))))) {
+              return null;
+            } else {
+              const akres = xaO2VlinSelfArgK(nth(k, args), active, shad, funs);
+              if ((akres === null)) {
+                return null;
+              } else {
+                const kind = head(akres);
+                const nreuse = (al_equal(kind, 1n) ? true : hasReuse);
+                const s1 = xaO2VlinPushOtherArgs(args, 0n, k, active, shad, rem);
+                const s2 = (al_equal(kind, 0n) ? s1 : xaO2VlinPushNontail(tail(akres), active, shad, s1));
+                return xaO2VlinLoop(s2, fname, arity, k, funs, nreuse);
+              }
+            }
+          } else {
+            return xaO2VlinLoop(xaO2VlinPushNontail(args, active, shad, rem), fname, arity, k, funs, hasReuse);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Verifies whether parameter `k` of a function satisfies FBIP flat-vector linear ownership across its body. */
+function xaO2CheckVlinBody(fname, arity, k, pname, params, body, funs) {
+  const shad0 = xaSymSetAddList(params, null);
+  return xaO2VlinLoop(xaO2VlinPushSeq(body, true, pname, shad0, null), fname, arity, k, funs, null);
+}
+
+/** Computes initial per-parameter FBIP flat-vector candidate flags for unmutated, uncaptured parameters. */
+function xaO2VlinInitFlags(fname, arity, params, idx, allparams, body, mset, cset, has1, funs, acc) {
+  if ((params === null)) {
+    if (al_truthy(has1)) {
+      return cons(true, reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const pn = al_str(head(params));
+    const ok = (
+      (xaSbHasP(pn, mset) === null)
+        ? (
+          (xaSbHasP(pn, cset) === null)
+            ? xaO2CheckVlinBody(fname, arity, idx, pn, allparams, body, funs)
+            : null
+        )
+        : null
+    );
+    const flg = (al_truthy(ok) ? 1n : 0n);
+    const nh = (al_truthy(ok) ? true : has1);
+    return xaO2VlinInitFlags(fname, arity, tail(params), (idx + 1n), allparams, body, mset, cset, nh, funs, cons(flg, acc));
+  }
+}
+
+/** Intersects an external call site's fresh-vector proofs against a callee's flat-vector FBIP parameter flags. */
+function xaO2VlinMergeExt(args, flags, shad, mod, acc) {
+  if ((flags === null)) {
+    return reverse(acc);
+  } else {
+    const flg = head(flags);
+    if (al_equal(flg, 0n)) {
+      return xaO2VlinMergeExt(tail(args), tail(flags), shad, mod, cons(0n, acc));
+    } else if (al_truthy(xaO2FreshVecP(head(args), shad, mod))) {
+      return xaO2VlinMergeExt(tail(args), tail(flags), shad, mod, cons(1n, acc));
+    } else {
+      return xaO2VlinMergeExt(tail(args), tail(flags), shad, mod, cons(0n, acc));
+    }
+  }
+}
+
+/**
+ * Intersects self-call arguments against flat-vector FBIP flags, accepting fresh vectors or unshadowed
+ * parameter pass-through/in-place updates.
+ */
+function xaO2VlinMergeSelf(args, params, flags, shad, lshad, mod, acc) {
+  if ((flags === null)) {
+    return reverse(acc);
+  } else {
+    const flg = head(flags);
+    const a0 = head(args);
+    const pn = al_str(head(params));
+    if (al_equal(flg, 0n)) {
+      return xaO2VlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
+    } else if ((al_truthy(xaO2FreshVecP(a0, shad, mod)) ||
+      ((xaSbHasP(pn, lshad) === null) &&
+        (!(xaO2VlinSelfArgK(a0, pn, shad, xaCmodXcmfuns(mod)) === null))))) {
+      return xaO2VlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(1n, acc));
+    } else {
+      return xaO2VlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
+    }
+  }
+}
+
+/**
+ * Records a direct call site against the flat-vector FBIP table, marking escape on arity mismatch and
+ * validating both external and self-calls.
+ */
+function xaO2VlinRecordCall(hname, args, curfn, shad, lshad, mod, tbl) {
+  const hit = xaSbGet(hname, tbl);
+  if ((hit === null)) {
+    return tbl;
+  } else {
+    const ent = tail(hit);
+    if (al_equal(nth(1n, ent), 1n)) {
+      return tbl;
+    } else {
+      const frec = tail(xaSbGet(hname, xaCmodXcmfuns(mod)));
+      if ((!(al_equal(xaListLen(args), nth(1n, frec))))) {
+        return xaFpMarkEscape(hname, tbl);
+      } else if (al_equal(hname, curfn)) {
+        const nflags = xaO2VlinMergeSelf(args, nth(2n, frec), nth(2n, ent), shad, lshad, mod, null);
+        return xaSbPut(hname, [nth(0n, ent), 0n, nflags], tbl);
+      } else {
+        const nflags = xaO2VlinMergeExt(args, nth(2n, ent), shad, mod, null);
+        return xaSbPut(hname, [1n, 0n, nflags], tbl);
+      }
+    }
+  }
+}
+
+/**
+ * Explicit-stack call-site and escape scanner verifying all callers pass fresh or linear vectors to
+ * flat-vector FBIP callees.
+ */
+function xaO2VlinScanLoop(stk, curfn, mod, tbl) {
+  if ((stk === null)) {
+    return tbl;
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, top);
+    const shad = nth(1n, top);
+    const lshad = nth(2n, top);
+    if (symbolp(expr)) {
+      const nm = al_str(expr);
+      if ((xaSbHasP(nm, shad) === null)) {
+        return xaO2VlinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
+      } else {
+        return xaO2VlinScanLoop(rem, curfn, mod, tbl);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2VlinScanLoop(rem, curfn, mod, tbl);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2VlinScanLoop(xaO2RlinPush3(expr, shad, lshad, rem), curfn, mod, tbl);
+      } else {
+        switch (hd) {
+          case sym("quote"):
+          {
+            return xaO2VlinScanLoop(rem, curfn, mod, tbl);
+          }
+          case sym("case"):
+          {
+            return xaO2VlinScanLoop(cons([head(args), shad, lshad], xaO2RlinPushCase3(tail(args), shad, lshad, rem)), curfn, mod, tbl);
+          }
+          case sym("let"):
+          {
+            const bnds = head(args);
+            const s1 = xaO2RlinPushRhss3(bnds, shad, lshad, rem);
+            const bnames = xaO2LetBndNames(bnds, null);
+            const nshad = xaSymSetAddList(bnames, shad);
+            const nlshad = xaSymSetAddList(bnames, lshad);
+            return xaO2VlinScanLoop(xaO2RlinPush3(tail(args), nshad, nlshad, s1), curfn, mod, tbl);
+          }
+          case sym("let*"):
+          {
+            const res = xaO2RlinScanLetstar(head(args), shad, lshad, rem);
+            return xaO2VlinScanLoop(xaO2RlinPush3(tail(args), nth(0n, res), nth(1n, res), nth(2n, res)), curfn, mod, tbl);
+          }
+          case sym("mv-let"):
+          {
+            const s1 = cons([nth(1n, args), shad, lshad], rem);
+            const nshad = xaSymSetAddList(head(args), shad);
+            const nlshad = xaSymSetAddList(head(args), lshad);
+            return xaO2VlinScanLoop(xaO2RlinPush3(tail(tail(args)), nshad, nlshad, s1), curfn, mod, tbl);
+          }
+          case sym("lambda"):
+          {
+            const nshad = xaSymSetAddList(head(args), shad);
+            const nlshad = xaSymSetAddList(head(args), lshad);
+            return xaO2VlinScanLoop(xaO2RlinPush3(tail(args), nshad, nlshad, rem), curfn, mod, tbl);
+          }
+          case sym("cond"):
+          {
+            return xaO2VlinScanLoop(xaO2RlinPushCond3(args, shad, lshad, rem), curfn, mod, tbl);
+          }
+          default:
+          {
+            const hn = al_str(hd);
+            if (((al_len(hn) > 0n) && (al_at(hn, 0n) === 95n))) {
+              if (al_equal(hn, "__xa_vec_lit")) {
+                return xaO2VlinScanLoop(rem, curfn, mod, tbl);
+              } else if (al_equal(hn, "__xa_setq")) {
+                return xaO2VlinScanLoop(cons([nth(1n, args), shad, lshad], rem), curfn, mod, tbl);
+              } else {
+                const tbl2 = (
+                  (xaSbHasP(hn, shad) === null)
+                    ? xaO2VlinRecordCall(hn, args, curfn, shad, lshad, mod, tbl)
+                    : tbl
+                );
+                return xaO2VlinScanLoop(xaO2RlinPush3(args, shad, lshad, rem), curfn, mod, tbl2);
+              }
+            } else {
+              const tbl2 = (
+                (xaSbHasP(hn, shad) === null)
+                  ? xaO2VlinRecordCall(hn, args, curfn, shad, lshad, mod, tbl)
+                  : tbl
+              );
+              return xaO2VlinScanLoop(xaO2RlinPush3(args, shad, lshad, rem), curfn, mod, tbl2);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Scans every function body in the module to validate callers of flat-vector FBIP candidates. */
+function xaO2VlinScanDefuns(names, mod, tbl) {
+  if ((names === null)) {
+    return tbl;
+  } else {
+    const fn = head(names);
+    const frec = tail(xaSbGet(fn, xaCmodXcmfuns(mod)));
+    const body = nth(3n, frec);
+    if ((xaO2BodyMentionsTblLoop(body, tbl) === null)) {
+      return xaO2VlinScanDefuns(tail(names), mod, tbl);
+    } else {
+      const shad0 = xaSymSetAddList(nth(2n, frec), null);
+      const stk0 = xaO2RlinPush3(body, shad0, null, null);
+      const tbl2 = xaO2VlinScanLoop(stk0, fn, mod, tbl);
+      return xaO2VlinScanDefuns(tail(names), mod, tbl2);
+    }
+  }
+}
+
+/** Extracts the FBIP linear-spine (cons-list) ownership map from slot 0 of `lintbl`. */
+function xaLintblCons(ltbl) {
+  if (pairp(ltbl)) {
+    return head(ltbl);
+  } else {
+    return null;
+  }
+}
+
+/** Extracts the FBIP flat-vector ownership map from slot 1 of `lintbl`. */
+function xaLintblVec(ltbl) {
+  if ((pairp(ltbl) && pairp(tail(ltbl)))) {
+    return head(tail(ltbl));
+  } else {
+    return null;
+  }
+}
+
+/** Extracts the FBIP HAMT map ownership map from slot 2 of `lintbl`. */
+function xaLintblMap(ltbl) {
+  if ((pairp(ltbl) && pairp(tail(ltbl)) && pairp(tail(tail(ltbl))))) {
+    return head(tail(tail(ltbl)));
+  } else {
+    return null;
+  }
+}
+
+/** Extracts the FBIP in-place `reverse` ownership map (`rlin`) from slot 3 of `lintbl`. */
+function xaLintblRev(ltbl) {
+  if ((pairp(ltbl) && pairp(tail(ltbl)) && pairp(tail(tail(ltbl))) && pairp(tail(tail(tail(ltbl)))))) {
+    return head(tail(tail(tail(ltbl))));
+  } else {
+    return null;
+  }
+}
+
+/** Extracts the non-allocating function set (`noalloc`) from slot 4 of `lintbl`. */
+function xaLintblNoalloc(ltbl) {
+  if ((pairp(ltbl) &&
+    pairp(tail(ltbl)) &&
+    pairp(tail(tail(ltbl))) &&
+    pairp(tail(tail(tail(ltbl)))) &&
+    pairp(tail(tail(tail(tail(ltbl))))))) {
+    return head(tail(tail(tail(tail(ltbl)))));
+  } else {
+    return null;
+  }
+}
+
+/** Extracts the total/trap-free pure function set (`totaltbl`) from slot 5 of `lintbl`. */
+function xaLintblTotal(lt) {
+  return xaNthSafe(5n, lt);
+}
+
+/** Extracts the inter-procedural bounds-check-elimination table (`bcetbl`) from slot 6 of `lintbl`. */
+function xaLintblBce(lt) {
+  return xaNthSafe(6n, lt);
+}
+
+/**
+ * Extracts proven linear-ownership parameter name lists for called, non-escaped functions (shared by `vlin`
+ * and `rlin`).
+ */
+function xaO2VlinFinalize(names, funs, rawtbl, out) {
+  if ((names === null)) {
+    return out;
+  } else {
+    const fn = head(names);
+    const hit = xaSbGet(fn, rawtbl);
+    if ((hit === null)) {
+      return xaO2VlinFinalize(tail(names), funs, rawtbl, out);
+    } else {
+      const ent = tail(hit);
+      if ((al_equal(nth(0n, ent), 1n) && al_equal(nth(1n, ent), 0n))) {
+        const params = nth(2n, tail(xaSbGet(fn, funs)));
+        const pnames = xaO2LinCollectNames(params, nth(2n, ent), null);
+        if ((pnames === null)) {
+          return xaO2VlinFinalize(tail(names), funs, rawtbl, out);
+        } else {
+          return xaO2VlinFinalize(tail(names), funs, rawtbl, xaSbPut(fn, pnames, out));
+        }
+      } else {
+        return xaO2VlinFinalize(tail(names), funs, rawtbl, out);
+      }
+    }
+  }
+}
+
+/** Verifies an external call-site argument allocates a fresh empty map (`make-map` or `map`). */
+function xaO2FreshMapP(expr, shad, mod) {
+  const uexpr = (
+    (pairp(expr) &&
+      symbolp(head(expr)) &&
+      al_equal(al_str(head(expr)), "__xa_uniq") &&
+      pairp(tail(tail(expr))))
+      ? nth(2n, expr)
+      : expr
+  );
+  if (((pairp(uexpr) === null) || (symbolp(head(uexpr)) === null) || (!(tail(uexpr) === null)))) {
+    return null;
+  } else {
+    const hn = al_str(head(uexpr));
+    const funs = xaCmodXcmfuns(mod);
+    if (((!(xaSbHasP(hn, shad) === null)) || (!(xaSbGet(hn, funs) === null)))) {
+      return null;
+    } else {
+      return (al_equal(hn, "make-map") || al_equal(hn, "map"));
+    }
+  }
+}
+
+/** Pushes a sequence onto the FBIP HAMT map linearity stack, forwarding `tail` only to the final expression. */
+function xaO2MlinPushSeq(xs, tail_2, active, shad, canread, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if ((tail(xs) === null)) {
+    return cons([head(xs), tail_2, active, shad, canread], stk);
+  } else {
+    return xaO2MlinPushSeq(tail(xs), tail_2, active, shad, canread, cons([head(xs), null, active, shad, canread], stk));
+  }
+}
+
+/** Pushes non-tail expressions onto the FBIP HAMT map linearity stack. */
+function xaO2MlinPushNontail(xs, active, shad, canread, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaO2MlinPushNontail(tail(xs), active, shad, canread, cons([head(xs), null, active, shad, canread], stk));
+  }
+}
+
+/** Allows returning the active HAMT map at most once inside a tail `(values ...)` form without aliasing. */
+function xaO2MlinPushValues(args, active, shad, stk, seen) {
+  if ((args === null)) {
+    return stk;
+  } else {
+    const a = head(args);
+    if (((seen === null) && al_truthy(xaO2IsVarP(a, active)))) {
+      return xaO2MlinPushValues(tail(args), active, shad, cons([a, true, active, shad, true], stk), true);
+    } else {
+      return xaO2MlinPushValues(tail(args), active, shad, cons([a, null, active, shad, true], stk), seen);
+    }
+  }
+}
+
+/** Pushes non-linear self-TCO arguments with `canread=nil` so the map cannot be read or leaked in sibling args. */
+function xaO2MlinPushOtherArgs(args, idx, k, active, shad, stk) {
+  if ((args === null)) {
+    return stk;
+  } else if (al_equal(idx, k)) {
+    return xaO2MlinPushOtherArgs(tail(args), (idx + 1n), k, active, shad, stk);
+  } else {
+    return xaO2MlinPushOtherArgs(tail(args), (idx + 1n), k, active, shad, cons([head(args), null, active, shad, null], stk));
+  }
+}
+
+/** Validates and pushes `cond` tests (non-tail) and clause bodies onto the FBIP HAMT map linearity stack. */
+function xaO2MlinPushCond(cls, tail_2, active, shad, canread, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      const s1 = (pairp(tail(cl)) ? xaO2MlinPushSeq(tail(cl), tail_2, active, shad, canread, stk) : stk);
+      return xaO2MlinPushCond(tail(cls), tail_2, active, shad, canread, cons([head(cl), null, active, shad, canread], s1));
+    }
+  }
+}
+
+/** Validates and pushes `case` clause bodies onto the FBIP HAMT map linearity stack. */
+function xaO2MlinPushCase(cls, tail_2, active, shad, canread, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      return xaO2MlinPushCase(tail(cls), tail_2, active, shad, canread, xaO2MlinPushSeq(tail(cl), tail_2, active, shad, canread, stk));
+    }
+  }
+}
+
+/** Sequentially queues `let*` RHSs and tracks shadowing of the active FBIP HAMT map parameter. */
+function xaO2MlinLetstarStep(bnds, lbody, tail_2, active, shad, canread, rem) {
+  if ((bnds === null)) {
+    return cons(true, xaO2MlinPushSeq(lbody, tail_2, active, shad, canread, rem));
+  } else {
+    const b0 = head(bnds);
+    if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
+      return null;
+    } else {
+      const v0 = al_str(head(b0));
+      const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
+      const nshad = xaAvlPut(v0, true, shad);
+      return xaO2MlinLetstarStep(tail(bnds), lbody, tail_2, nact, nshad, canread, cons([nth(1n, b0), null, active, shad, canread], rem));
+    }
+  }
+}
+
+/**
+ * Whitelist of non-escaping map reads (`map-len`, `len`, `map-get`, `get`, `map-has`, `has`) allowed when
+ * `canread` is true.
+ */
+function xaO2MlinSafeReadPush(hn, args, active, shad, funs, canread, rem) {
+  if (((canread === null) || (!(xaSbHasP(hn, shad) === null)) || (!(xaSbGet(hn, funs) === null)))) {
+    return null;
+  } else {
+    const argc = xaListLen(args);
+    if (al_equal(argc, 1n)) {
+      if (((al_equal(hn, "map-len") || al_equal(hn, "len")) && al_truthy(xaO2IsVarP(head(args), active)))) {
+        return cons(true, rem);
+      } else {
+        return null;
+      }
+    } else if ((al_equal(argc, 2n) &&
+      (al_equal(hn, "map-get") ||
+        al_equal(hn, "get") ||
+        al_equal(hn, "map-has") ||
+        al_equal(hn, "has")) &&
+      al_truthy(xaO2IsVarP(head(args), active)))) {
+      return cons(true, cons([nth(1n, args), null, active, shad, null], rem));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Explicit-stack walk of a self-call argument of an `-O2` linear candidate `active` over `(expr . shad)` items:
+ * accepts the parameter itself, an update chain on it (`mode` `'m`: `put`/`map-put` target slot 0; `'r`: the `cons`
+ * tail) and joins of those (`if`, catch-all `cond`/`case`, `let`/`let*`, `progn`, diverging arms). Returns
+ * `(kind . checks)`, kind 1 when some arm updates and 0 when every arm passes the parameter through, `checks` every
+ * other subexpression (tests, keys, values, binder right-hand sides, diverging arms) the caller's linearity scan
+ * proves never mentions `active`; nil when the argument has any other shape.
+ */
+function xaO2JoinArgWalk(stk, mode, active, funs, upd, checks) {
+  if ((stk === null)) {
+    return cons((al_truthy(upd) ? 1n : 0n), checks);
+  } else {
+    const e = head(head(stk));
+    const sh = tail(head(stk));
+    if (symbolp(e)) {
+      if (al_truthy(xaO2IsVarP(e, active))) {
+        return xaO2JoinArgWalk(tail(stk), mode, active, funs, upd, checks);
+      } else {
+        return null;
+      }
+    } else if ((!(pairp(e) && symbolp(head(e)) && (!(head(e) === null)) && al_truthy(xaProperListP(e))))) {
+      return null;
+    } else {
+      const r = xaO2JoinFormStep(al_str(head(e)), tail(e), sh, mode, active, funs);
+      if ((r === null)) {
+        return null;
+      } else {
+        return xaO2JoinArgWalk(xaAppendFast(head(r), tail(stk)), mode, active, funs, (al_truthy(upd) ? upd : nth(1n, r)), xaAppendFast(nth(2n, r), checks));
+      }
+    }
+  }
+}
+
+/**
+ * One xa-o2-join-arg-walk step for the form `(hn . args)`: `(arms upd-p checks)`, or nil for a shape it rejects (a
+ * two-armed `if` or a `cond`/`case` without a catch-all falls through to nil, which is no linear value). `funs` is the
+ * module function table, or `'none` when unknown, in which case a shadowable `error` never counts as diverging.
+ */
+function xaO2JoinFormStep(hn, args, sh, mode, active, funs) {
+  const argc = xaListLen(args);
+  if (al_equal(hn, "if")) {
+    if (al_equal(argc, 3n)) {
+      return [[cons(nth(1n, args), sh), cons(nth(2n, args), sh)], null, [head(args)]];
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "progn")) {
+    if ((argc > 0n)) {
+      return [[cons(xaO2JoinLast(args), sh)], null, xaO2JoinButlast(args, null)];
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "cond")) {
+    return xaO2JoinCond(args, sh, funs, null, null);
+  } else if (al_equal(hn, "case")) {
+    if ((argc > 1n)) {
+      return xaO2JoinCase(tail(args), sh, null, [head(args)]);
+    } else {
+      return null;
+    }
+  } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+    return xaO2JoinLet(args, sh, active);
+  } else if ((al_equal(hn, "return-val") || al_equal(hn, "__xa_b_error"))) {
+    return [null, null, args];
+  } else if ((al_truthy(xaSbHasP(hn, sh)) || al_eq(funs, sym("none")) || (!(xaSbGet(hn, funs) === null)))) {
+    if ((al_eq(mode, sym("r")) &&
+      al_equal(hn, "cons") &&
+      al_equal(argc, 2n) &&
+      (xaSbHasP(hn, sh) === null))) {
+      return [[cons(nth(1n, args), sh)], true, [head(args)]];
+    } else {
+      return null;
+    }
+  } else if ((al_equal(hn, "error") || al_equal(hn, "__xa_contract_fail"))) {
+    return [null, null, args];
+  } else if ((al_eq(mode, sym("m")) &&
+    al_equal(argc, 3n) &&
+    (al_equal(hn, "put") || al_equal(hn, "map-put")))) {
+    return [[cons(head(args), sh)], true, tail(args)];
+  } else if ((al_eq(mode, sym("r")) && al_equal(argc, 2n) && al_equal(hn, "cons"))) {
+    return [[cons(nth(1n, args), sh)], true, [head(args)]];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `cond` step: every clause needs a body and the last test must be a catch-all, else nil. Returns the last body forms
+ * as arms and the tests plus the other body forms as checks.
+ */
+function xaO2JoinCond(cls, sh, funs, arms, checks) {
+  if ((!(pairp(cls) &&
+    pairp(head(cls)) &&
+    al_truthy(xaProperListP(head(cls))) &&
+    pairp(tail(head(cls)))))) {
+    return null;
+  } else if (pairp(tail(cls))) {
+    return xaO2JoinCond(tail(cls), sh, funs, cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms), cons(head(head(cls)), xaO2JoinButlast(tail(head(cls)), checks)));
+  } else if (al_truthy(xaTypCondCatchAllP(head(head(cls)), sh, (al_eq(funs, sym("none")) ? null : funs)))) {
+    return [
+      cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms),
+      null,
+      xaO2JoinButlast(tail(head(cls)), checks)
+    ];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `case` step: every clause needs a body and the last head must be a `t`/`else` default, else nil. Clause keys are
+ * data, so only the key expression (already in `checks`) and the non-final body forms are checks.
+ */
+function xaO2JoinCase(cls, sh, arms, checks) {
+  if ((!(pairp(cls) &&
+    pairp(head(cls)) &&
+    al_truthy(xaProperListP(head(cls))) &&
+    pairp(tail(head(cls)))))) {
+    return null;
+  } else if (pairp(tail(cls))) {
+    return xaO2JoinCase(tail(cls), sh, cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms), xaO2JoinButlast(tail(head(cls)), checks));
+  } else if (al_truthy(xaCaseIsDefHeadP(head(head(cls))))) {
+    return [
+      cons(cons(xaO2JoinLast(tail(head(cls))), sh), arms),
+      null,
+      xaO2JoinButlast(tail(head(cls)), checks)
+    ];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `let`/`let*` step: the body's last form is the arm (its binders shadow operator names), the right-hand sides and
+ * the other body forms are checks; nil for a malformed binding or one that rebinds `active`.
+ */
+function xaO2JoinLet(args, sh, active) {
+  if ((pairp(args) &&
+    pairp(tail(args)) &&
+    al_truthy(xaProperListP(head(args))) &&
+    al_truthy(xaO2JoinBndsOkP(head(args), active)))) {
+    const nsh = xaSymSetAddList(xaO2LetBndNames(head(args), null), sh);
+    return [
+      [cons(xaO2JoinLast(tail(args)), nsh)],
+      null,
+      xaO2CollectRhss(head(args), xaO2JoinButlast(tail(args), null))
+    ];
+  } else {
+    return null;
+  }
+}
+
+/** True when every binding of a walked `let` is `(name rhs)` with a symbol name other than `active`. */
+function xaO2JoinBndsOkP(bnds, active) {
+  if ((bnds === null)) {
+    return true;
+  } else if ((pairp(head(bnds)) &&
+    symbolp(head(head(bnds))) &&
+    (!(head(head(bnds)) === null)) &&
+    pairp(tail(head(bnds))) &&
+    (tail(tail(head(bnds))) === null) &&
+    (!(al_truthy(xaO2IsVarP(head(head(bnds)), active)))))) {
+    return xaO2JoinBndsOkP(tail(bnds), active);
+  } else {
+    return null;
+  }
+}
+
+/** Last element of a non-empty proper list. */
+function xaO2JoinLast(xs) {
+  if (pairp(tail(xs))) {
+    return xaO2JoinLast(tail(xs));
+  } else {
+    return head(xs);
+  }
+}
+
+/** Every element but the last of a non-empty proper list, prepended in reverse onto `acc`. */
+function xaO2JoinButlast(xs, acc) {
+  if (pairp(tail(xs))) {
+    return xaO2JoinButlast(tail(xs), cons(head(xs), acc));
+  } else {
+    return acc;
+  }
+}
+
+/**
+ * Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
+ * FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
+ * mention the map, or nil.
+ */
+function xaO2MlinSelfArgK(ak, active, shad, funs) {
+  return xaO2JoinArgWalk([cons(ak, shad)], sym("m"), active, funs, null, null);
+}
+
+/**
+ * Explicit-stack FBIP HAMT map linearity checker proving a map parameter never aliases and has an in-place
+ * `map-put` self-TCO.
+ */
+function xaO2MlinLoop(stk, fname, arity, k, funs, hasReuse) {
+  if ((stk === null)) {
+    return hasReuse;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, it);
+    const tail_2 = nth(1n, it);
+    const active = nth(2n, it);
+    const shad = nth(3n, it);
+    const canread = nth(4n, it);
+    if (symbolp(expr)) {
+      if ((al_truthy(active) && al_equal(al_str(expr), active))) {
+        if ((al_truthy(tail_2) && al_truthy(canread))) {
+          return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse);
+        } else {
+          return null;
+        }
+      } else {
+        return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2MlinLoop(xaO2MlinPushNontail(expr, active, shad, canread, rem), fname, arity, k, funs, hasReuse);
+      } else {
+        const hn = al_str(hd);
+        if ((al_truthy(active) && al_equal(hn, active))) {
+          return null;
+        } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2MlinLoop(rem, fname, arity, k, funs, hasReuse);
+        } else if (al_equal(hn, "with-arena")) {
+          if ((al_truthy(active) && al_truthy(xaExprsUseVarP(args, active)))) {
+            return null;
+          } else {
+            return xaO2MlinLoop(xaO2MlinPushNontail(args, null, shad, canread, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaO2MlinLoop((pairp(tail(args)) ? cons([nth(1n, args), tail_2, active, shad, canread], rem) : rem), fname, arity, k, funs, hasReuse);
+        } else if (al_equal(hn, "if")) {
+          const argc = xaListLen(args);
+          if (al_equal(argc, 2n)) {
+            const s1 = cons([nth(1n, args), tail_2, active, shad, canread], rem);
+            return xaO2MlinLoop(cons([head(args), null, active, shad, canread], s1), fname, arity, k, funs, hasReuse);
+          } else if (al_equal(argc, 3n)) {
+            const s1 = cons([nth(2n, args), tail_2, active, shad, canread], rem);
+            const s2 = cons([nth(1n, args), tail_2, active, shad, canread], s1);
+            return xaO2MlinLoop(cons([head(args), null, active, shad, canread], s2), fname, arity, k, funs, hasReuse);
+          } else {
+            return xaO2MlinLoop(xaO2MlinPushNontail(args, active, shad, canread, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if ((al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn"))) {
+          return xaO2MlinLoop(xaO2MlinPushSeq(args, tail_2, active, shad, canread, rem), fname, arity, k, funs, hasReuse);
+        } else if (al_equal(hn, "values")) {
+          if ((al_truthy(tail_2) && al_truthy(active) && al_truthy(canread))) {
+            return xaO2MlinLoop(xaO2MlinPushValues(args, active, shad, rem, null), fname, arity, k, funs, hasReuse);
+          } else {
+            return xaO2MlinLoop(xaO2MlinPushNontail(args, active, shad, canread, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "cond")) {
+          const cr = xaO2MlinPushCond(args, tail_2, active, shad, canread, rem);
+          if ((cr === null)) {
+            return null;
+          } else {
+            return xaO2MlinLoop(tail(cr), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "case")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const cr = xaO2MlinPushCase(tail(args), tail_2, active, shad, canread, cons([head(args), null, active, shad, canread], rem));
+            if ((cr === null)) {
+              return null;
+            } else {
+              return xaO2MlinLoop(tail(cr), fname, arity, k, funs, hasReuse);
+            }
+          }
+        } else if (al_equal(hn, "let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (xaO2VlinLetBndsOkP(head(args)) === null))) {
+            return null;
+          } else {
+            const bnds = head(args);
+            const nact = ((al_truthy(active) && al_truthy(xaEuvBndsHasP(bnds, active))) ? null : active);
+            const nshad = xaSymSetAddList(xaLetBindNames(bnds, null), shad);
+            const s1 = xaO2MlinPushSeq(tail(args), tail_2, nact, nshad, canread, rem);
+            return xaO2MlinLoop(xaO2MlinPushNontail(xaO2CollectRhss(bnds, null), active, shad, canread, s1), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "let*")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const lr = xaO2MlinLetstarStep(head(args), tail(args), tail_2, active, shad, canread, rem);
+            if ((lr === null)) {
+              return null;
+            } else {
+              return xaO2MlinLoop(tail(lr), fname, arity, k, funs, hasReuse);
+            }
+          }
+        } else if (al_equal(hn, "mv-let")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null) || (pairp(tail(tail(args))) === null))) {
+            return null;
+          } else {
+            const nact = ((al_truthy(active) && al_truthy(xaEuvSymInListP(head(args), active))) ? null : active);
+            const nshad = xaSymSetAddList(head(args), shad);
+            const s1 = xaO2MlinPushSeq(tail(tail(args)), tail_2, nact, nshad, canread, rem);
+            return xaO2MlinLoop(cons([nth(1n, args), null, active, shad, canread], s1), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "lambda")) {
+          if (((pairp(args) === null) ||
+            (al_truthy(active) &&
+              (!(al_truthy(xaEuvSymInListP(head(args), active)))) &&
+              al_truthy(xaExprsUseVarP(tail(args), active))))) {
+            return null;
+          } else {
+            const nshad = xaSymSetAddList(head(args), shad);
+            return xaO2MlinLoop(xaO2MlinPushNontail(tail(args), null, nshad, canread, rem), fname, arity, k, funs, hasReuse);
+          }
+        } else if (al_equal(hn, "__xa_setq")) {
+          if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else if ((al_truthy(active) && al_equal(al_str(head(args)), active))) {
+            return null;
+          } else {
+            return xaO2MlinLoop(cons([nth(1n, args), null, active, shad, canread], rem), fname, arity, k, funs, hasReuse);
+          }
+        } else {
+          const sr = (al_truthy(active) ? xaO2MlinSafeReadPush(hn, args, active, shad, funs, canread, rem) : null);
+          if ((al_bool((sr === null)) === null)) {
+            return xaO2MlinLoop(tail(sr), fname, arity, k, funs, hasReuse);
+          } else if ((al_equal(hn, fname) && (xaSbHasP(hn, shad) === null))) {
+            if (((tail_2 === null) ||
+              (active === null) ||
+              (canread === null) ||
+              (!(al_equal(xaListLen(args), arity))))) {
+              return null;
+            } else {
+              const akres = xaO2MlinSelfArgK(nth(k, args), active, shad, funs);
+              if ((akres === null)) {
+                return null;
+              } else {
+                const kind = head(akres);
+                const nreuse = (al_equal(kind, 1n) ? true : hasReuse);
+                const s1 = xaO2MlinPushOtherArgs(args, 0n, k, active, shad, rem);
+                const s2 = xaO2MlinPushNontail(tail(akres), active, shad, null, s1);
+                return xaO2MlinLoop(s2, fname, arity, k, funs, nreuse);
+              }
+            }
+          } else {
+            return xaO2MlinLoop(xaO2MlinPushNontail(args, active, shad, canread, rem), fname, arity, k, funs, hasReuse);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Verifies whether parameter `k` of a function satisfies FBIP HAMT map linear ownership across its body. */
+function xaO2CheckMlinBody(fname, arity, k, pname, params, body, funs) {
+  const shad0 = xaSymSetAddList(params, null);
+  return xaO2MlinLoop(xaO2MlinPushSeq(body, true, pname, shad0, true, null), fname, arity, k, funs, null);
+}
+
+/** Computes initial per-parameter FBIP HAMT map candidate flags for unmutated, uncaptured parameters. */
+function xaO2MlinInitFlags(fname, arity, params, idx, allparams, body, mset, cset, has1, funs, acc) {
+  if ((params === null)) {
+    if (al_truthy(has1)) {
+      return cons(true, reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const pn = al_str(head(params));
+    const ok = (
+      (xaSbHasP(pn, mset) === null)
+        ? (
+          (xaSbHasP(pn, cset) === null)
+            ? xaO2CheckMlinBody(fname, arity, idx, pn, allparams, body, funs)
+            : null
+        )
+        : null
+    );
+    const flg = (al_truthy(ok) ? 1n : 0n);
+    const nh = (al_truthy(ok) ? true : has1);
+    return xaO2MlinInitFlags(fname, arity, tail(params), (idx + 1n), allparams, body, mset, cset, nh, funs, cons(flg, acc));
+  }
+}
+
+/** Intersects an external call site's fresh-map proofs against a callee's HAMT map FBIP parameter flags. */
+function xaO2MlinMergeExt(args, flags, shad, mod, acc) {
+  if ((flags === null)) {
+    return reverse(acc);
+  } else {
+    const flg = head(flags);
+    if (al_equal(flg, 0n)) {
+      return xaO2MlinMergeExt(tail(args), tail(flags), shad, mod, cons(0n, acc));
+    } else if (al_truthy(xaO2FreshMapP(head(args), shad, mod))) {
+      return xaO2MlinMergeExt(tail(args), tail(flags), shad, mod, cons(1n, acc));
+    } else {
+      return xaO2MlinMergeExt(tail(args), tail(flags), shad, mod, cons(0n, acc));
+    }
+  }
+}
+
+/**
+ * Intersects self-call arguments against HAMT map FBIP flags, accepting fresh maps or unshadowed
+ * parameter pass-through/`map-put`/`put` updates.
+ */
+function xaO2MlinMergeSelf(args, params, flags, shad, lshad, mod, acc) {
+  if ((flags === null)) {
+    return reverse(acc);
+  } else {
+    const flg = head(flags);
+    const a0 = head(args);
+    const pn = al_str(head(params));
+    if (al_equal(flg, 0n)) {
+      return xaO2MlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
+    } else if ((al_truthy(xaO2FreshMapP(a0, shad, mod)) ||
+      ((xaSbHasP(pn, lshad) === null) &&
+        (!(xaO2MlinSelfArgK(a0, pn, shad, xaCmodXcmfuns(mod)) === null))))) {
+      return xaO2MlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(1n, acc));
+    } else {
+      return xaO2MlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
+    }
+  }
+}
+
+/**
+ * Records a direct call site against the HAMT map FBIP table, marking escape on arity mismatch and
+ * validating both external and self-calls.
+ */
+function xaO2MlinRecordCall(hname, args, curfn, shad, lshad, mod, tbl) {
+  const hit = xaSbGet(hname, tbl);
+  if ((hit === null)) {
+    return tbl;
+  } else {
+    const ent = tail(hit);
+    if (al_equal(nth(1n, ent), 1n)) {
+      return tbl;
+    } else {
+      const frec = tail(xaSbGet(hname, xaCmodXcmfuns(mod)));
+      if ((!(al_equal(xaListLen(args), nth(1n, frec))))) {
+        return xaFpMarkEscape(hname, tbl);
+      } else if (al_equal(hname, curfn)) {
+        const nflags = xaO2MlinMergeSelf(args, nth(2n, frec), nth(2n, ent), shad, lshad, mod, null);
+        return xaSbPut(hname, [nth(0n, ent), 0n, nflags], tbl);
+      } else {
+        const nflags = xaO2MlinMergeExt(args, nth(2n, ent), shad, mod, null);
+        return xaSbPut(hname, [1n, 0n, nflags], tbl);
+      }
+    }
+  }
+}
+
+/** Explicit-stack call-site and escape scanner verifying all callers pass fresh or linear maps to HAMT map FBIP callees. */
+function xaO2MlinScanLoop(stk, curfn, mod, tbl) {
+  if ((stk === null)) {
+    return tbl;
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, top);
+    const shad = nth(1n, top);
+    const lshad = nth(2n, top);
+    if (symbolp(expr)) {
+      const nm = al_str(expr);
+      if ((xaSbHasP(nm, shad) === null)) {
+        return xaO2MlinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
+      } else {
+        return xaO2MlinScanLoop(rem, curfn, mod, tbl);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2MlinScanLoop(rem, curfn, mod, tbl);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2MlinScanLoop(xaO2RlinPush3(expr, shad, lshad, rem), curfn, mod, tbl);
+      } else {
+        const hn = al_str(hd);
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2MlinScanLoop(rem, curfn, mod, tbl);
+        } else if (al_equal(hn, "case")) {
+          return xaO2MlinScanLoop(cons([head(args), shad, lshad], xaO2RlinPushCase3(tail(args), shad, lshad, rem)), curfn, mod, tbl);
+        } else if (al_equal(hn, "let")) {
+          const bnds = head(args);
+          const s1 = xaO2RlinPushRhss3(bnds, shad, lshad, rem);
+          const bnames = xaO2LetBndNames(bnds, null);
+          const nshad = xaSymSetAddList(bnames, shad);
+          const nlshad = xaSymSetAddList(bnames, lshad);
+          return xaO2MlinScanLoop(xaO2RlinPush3(tail(args), nshad, nlshad, s1), curfn, mod, tbl);
+        } else if (al_equal(hn, "let*")) {
+          const res = xaO2RlinScanLetstar(head(args), shad, lshad, rem);
+          return xaO2MlinScanLoop(xaO2RlinPush3(tail(args), nth(0n, res), nth(1n, res), nth(2n, res)), curfn, mod, tbl);
+        } else if (al_equal(hn, "mv-let")) {
+          const s1 = cons([nth(1n, args), shad, lshad], rem);
+          const nshad = xaSymSetAddList(head(args), shad);
+          const nlshad = xaSymSetAddList(head(args), lshad);
+          return xaO2MlinScanLoop(xaO2RlinPush3(tail(tail(args)), nshad, nlshad, s1), curfn, mod, tbl);
+        } else if (al_equal(hn, "lambda")) {
+          const nshad = xaSymSetAddList(head(args), shad);
+          const nlshad = xaSymSetAddList(head(args), lshad);
+          return xaO2MlinScanLoop(xaO2RlinPush3(tail(args), nshad, nlshad, rem), curfn, mod, tbl);
+        } else if (al_equal(hn, "cond")) {
+          return xaO2MlinScanLoop(xaO2RlinPushCond3(args, shad, lshad, rem), curfn, mod, tbl);
+        } else if (al_equal(hn, "__xa_setq")) {
+          return xaO2MlinScanLoop(cons([nth(1n, args), shad, lshad], rem), curfn, mod, tbl);
+        } else {
+          const tbl2 = (
+            (xaSbHasP(hn, shad) === null)
+              ? xaO2MlinRecordCall(hn, args, curfn, shad, lshad, mod, tbl)
+              : tbl
+          );
+          return xaO2MlinScanLoop(xaO2RlinPush3(args, shad, lshad, rem), curfn, mod, tbl2);
+        }
+      }
+    }
+  }
+}
+
+/** Scans every function body in the module to validate callers of HAMT map FBIP candidates. */
+function xaO2MlinScanDefuns(names, mod, tbl) {
+  if ((names === null)) {
+    return tbl;
+  } else {
+    const fn = head(names);
+    const frec = tail(xaSbGet(fn, xaCmodXcmfuns(mod)));
+    const body = nth(3n, frec);
+    if ((xaO2BodyMentionsTblLoop(body, tbl) === null)) {
+      return xaO2MlinScanDefuns(tail(names), mod, tbl);
+    } else {
+      const shad0 = xaSymSetAddList(nth(2n, frec), null);
+      const stk0 = xaO2RlinPush3(body, shad0, null, null);
+      const tbl2 = xaO2MlinScanLoop(stk0, fn, mod, tbl);
+      return xaO2MlinScanDefuns(tail(names), mod, tbl2);
+    }
+  }
+}
+
+/** Extracts proven HAMT map linear-ownership parameter lists for called, non-escaped functions. */
+function xaO2MlinFinalize(names, funs, rawtbl, out) {
+  if ((names === null)) {
+    return out;
+  } else {
+    const fn = head(names);
+    const hit = xaSbGet(fn, rawtbl);
+    if ((hit === null)) {
+      return xaO2MlinFinalize(tail(names), funs, rawtbl, out);
+    } else {
+      const ent = tail(hit);
+      if ((al_equal(nth(0n, ent), 1n) && al_equal(nth(1n, ent), 0n))) {
+        const params = nth(2n, tail(xaSbGet(fn, funs)));
+        const pnames = xaO2LinCollectNames(params, nth(2n, ent), null);
+        if ((pnames === null)) {
+          return xaO2MlinFinalize(tail(names), funs, rawtbl, out);
+        } else {
+          return xaO2MlinFinalize(tail(names), funs, rawtbl, xaSbPut(fn, pnames, out));
+        }
+      } else {
+        return xaO2MlinFinalize(tail(names), funs, rawtbl, out);
+      }
+    }
+  }
+}
+
+/**
+ * Disables FBIP in-place `reverse` analysis module-wide if any user function shadows `cons`, `reverse`,
+ * `null`, `pairp`, `list`, or `values`.
+ */
+function xaO2RlinOpsShadowedP(funs) {
+  return (
+    al_bool((!(xaSbGet("cons", funs) === null))) ||
+    (
+      al_bool((!(xaSbGet("reverse", funs) === null))) ||
+      (
+        al_bool((!(xaSbGet("null", funs) === null))) ||
+        (
+          al_bool((!(xaSbGet("pairp", funs) === null))) ||
+          (al_bool((!(xaSbGet("list", funs) === null))) || al_bool((!(xaSbGet("values", funs) === null))))
+        )
+      )
+    )
+  );
+}
+
+/** Pushes a sequence onto the FBIP `rlin` stack, passing `tail` only to the last expression. */
+function xaO2RlinPushSeq(xs, tail_2, active, shad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else if ((tail(xs) === null)) {
+    return cons([head(xs), tail_2, active, shad], stk);
+  } else {
+    return xaO2RlinPushSeq(tail(xs), tail_2, active, shad, cons([head(xs), null, active, shad], stk));
+  }
+}
+
+/** Pushes non-tail expressions onto the FBIP `rlin` stack. */
+function xaO2RlinPushNontail(xs, active, shad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaO2RlinPushNontail(tail(xs), active, shad, cons([head(xs), null, active, shad], stk));
+  }
+}
+
+/** Collects all arguments of a self-TCO call except the accumulator at parameter index `k`. */
+function xaO2RlinOtherArgs(args, idx, k, acc) {
+  if ((args === null)) {
+    return reverse(acc);
+  } else if (al_equal(idx, k)) {
+    return xaO2RlinOtherArgs(tail(args), (idx + 1n), k, acc);
+  } else {
+    return xaO2RlinOtherArgs(tail(args), (idx + 1n), k, cons(head(args), acc));
+  }
+}
+
+/** Validates and pushes `cond` tests (non-tail) and clause bodies onto the FBIP `rlin` stack. */
+function xaO2RlinPushCond(cls, tail_2, active, shad, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      const s1 = (pairp(tail(cl)) ? xaO2RlinPushSeq(tail(cl), tail_2, active, shad, stk) : stk);
+      return xaO2RlinPushCond(tail(cls), tail_2, active, shad, cons([head(cl), null, active, shad], s1));
+    }
+  }
+}
+
+/** Validates and pushes `case` clause bodies onto the FBIP `rlin` stack. */
+function xaO2RlinPushCase(cls, tail_2, active, shad, stk) {
+  if ((cls === null)) {
+    return cons(true, stk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) === null)) {
+      return null;
+    } else {
+      return xaO2RlinPushCase(tail(cls), tail_2, active, shad, xaO2RlinPushSeq(tail(cl), tail_2, active, shad, stk));
+    }
+  }
+}
+
+/** Sequentially queues `let*` RHSs and tracks shadowing of the active FBIP `rlin` accumulator. */
+function xaO2RlinLetstarStep(bnds, lbody, tail_2, active, shad, rem) {
+  if ((bnds === null)) {
+    return cons(true, xaO2RlinPushSeq(lbody, tail_2, active, shad, rem));
+  } else {
+    const b0 = head(bnds);
+    if (((pairp(b0) === null) || (symbolp(head(b0)) === null) || (pairp(tail(b0)) === null))) {
+      return null;
+    } else {
+      const v0 = al_str(head(b0));
+      const nact = ((al_truthy(active) && al_equal(v0, active)) ? null : active);
+      const nshad = xaAvlPut(v0, true, shad);
+      return xaO2RlinLetstarStep(tail(bnds), lbody, tail_2, nact, nshad, cons([nth(1n, b0), null, active, shad], rem));
+    }
+  }
+}
+
+/** Recognizes `(reverse active)` in tail position for in-place destructive list reversal. */
+function xaO2RlinRevOfP(expr, active, shad) {
+  return (
+    pairp(expr)
+      ? (
+        symbolp(head(expr))
+          ? (
+            al_equal(al_str(head(expr)), "reverse")
+              ? (
+                (xaSbHasP("reverse", shad) === null)
+                  ? (al_equal(xaListLen(tail(expr)), 1n) ? xaO2IsVarP(nth(1n, expr), active) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Splits a tail `(values ...)` arg list to verify `(reverse active)` occurs at most once alongside
+ * non-aliasing siblings.
+ */
+function xaO2RlinValuesSplit(args, active, shad, revseen, others) {
+  if ((args === null)) {
+    return cons(revseen, reverse(others));
+  } else {
+    const a = head(args);
+    if (((revseen === null) && al_truthy(xaO2RlinRevOfP(a, active, shad)))) {
+      return xaO2RlinValuesSplit(tail(args), active, shad, true, others);
+    } else {
+      return xaO2RlinValuesSplit(tail(args), active, shad, revseen, cons(a, others));
+    }
+  }
+}
+
+/** Whitelist of non-escaping predicates (`null`, `pairp`) permitted on an active `rlin` accumulator. */
+function xaO2RlinSafePredP(hn, args, active, shad) {
+  return (
+    (xaSbHasP(hn, shad) === null)
+      ? (
+        al_equal(xaListLen(args), 1n)
+          ? ((al_equal(hn, "null") || al_equal(hn, "pairp")) ? xaO2IsVarP(head(args), active) : null)
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Explicit-stack FBIP `rlin` verifier proving an accumulator is only extended via `cons`, never escapes,
+ * and ends in tail `reverse`.
+ */
+function xaO2RlinLoop(stk, fname, arity, k, hasRev) {
+  if ((stk === null)) {
+    return hasRev;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, it);
+    const tail_2 = nth(1n, it);
+    const active = nth(2n, it);
+    const shad = nth(3n, it);
+    if ((active === null)) {
+      return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+    } else if (symbolp(expr)) {
+      if (al_equal(al_str(expr), active)) {
+        return null;
+      } else {
+        return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2RlinLoop(xaO2RlinPushNontail(expr, active, shad, rem), fname, arity, k, hasRev);
+      } else {
+        const hn = al_str(hd);
+        if (al_equal(hn, active)) {
+          return null;
+        } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+        } else if (al_equal(hn, "with-arena")) {
+          if (al_truthy(xaExprsUseVarP(args, active))) {
+            return null;
+          } else {
+            return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+          }
+        } else if (al_equal(hn, "__xa_uniq")) {
+          return xaO2RlinLoop((pairp(tail(args)) ? cons([nth(1n, args), tail_2, active, shad], rem) : rem), fname, arity, k, hasRev);
+        } else if (al_equal(hn, "if")) {
+          const argc = xaListLen(args);
+          if (al_equal(argc, 2n)) {
+            const s1 = cons([nth(1n, args), tail_2, active, shad], rem);
+            return xaO2RlinLoop(cons([head(args), null, active, shad], s1), fname, arity, k, hasRev);
+          } else if (al_equal(argc, 3n)) {
+            const s1 = cons([nth(2n, args), tail_2, active, shad], rem);
+            const s2 = cons([nth(1n, args), tail_2, active, shad], s1);
+            return xaO2RlinLoop(cons([head(args), null, active, shad], s2), fname, arity, k, hasRev);
+          } else {
+            return null;
+          }
+        } else if (al_equal(hn, "progn")) {
+          return xaO2RlinLoop(xaO2RlinPushSeq(args, tail_2, active, shad, rem), fname, arity, k, hasRev);
+        } else if (al_equal(hn, "cond")) {
+          const cr = xaO2RlinPushCond(args, tail_2, active, shad, rem);
+          if ((cr === null)) {
+            return null;
+          } else {
+            return xaO2RlinLoop(tail(cr), fname, arity, k, hasRev);
+          }
+        } else if (al_equal(hn, "case")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const cr = xaO2RlinPushCase(tail(args), tail_2, active, shad, cons([head(args), null, active, shad], rem));
+            if ((cr === null)) {
+              return null;
+            } else {
+              return xaO2RlinLoop(tail(cr), fname, arity, k, hasRev);
+            }
+          }
+        } else if (al_equal(hn, "let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (xaO2VlinLetBndsOkP(head(args)) === null))) {
+            return null;
+          } else {
+            const bnds = head(args);
+            const bnames = xaO2LetBndNames(bnds, null);
+            const nact = (al_truthy(xaEuvSymInListP(bnames, active)) ? null : active);
+            const nshad = xaSymSetAddList(bnames, shad);
+            const s1 = xaO2RlinPushSeq(tail(args), tail_2, nact, nshad, rem);
+            return xaO2RlinLoop(xaO2RlinPushNontail(xaO2CollectRhss(bnds, null), active, shad, s1), fname, arity, k, hasRev);
+          }
+        } else if (al_equal(hn, "let*")) {
+          if (((pairp(args) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else {
+            const lr = xaO2RlinLetstarStep(head(args), tail(args), tail_2, active, shad, rem);
+            if ((lr === null)) {
+              return null;
+            } else {
+              return xaO2RlinLoop(tail(lr), fname, arity, k, hasRev);
+            }
+          }
+        } else if (al_equal(hn, "mv-let")) {
+          if (((pairp(args) === null) ||
+            (pairp(tail(args)) === null) ||
+            (pairp(tail(tail(args))) === null) ||
+            (xaO2ScAllSymsP(head(args)) === null))) {
+            return null;
+          } else {
+            const vars = head(args);
+            const nact = (al_truthy(xaEuvSymInListP(vars, active)) ? null : active);
+            const nshad = xaSymSetAddList(vars, shad);
+            const s1 = xaO2RlinPushSeq(tail(tail(args)), tail_2, nact, nshad, rem);
+            return xaO2RlinLoop(cons([nth(1n, args), null, active, shad], s1), fname, arity, k, hasRev);
+          }
+        } else if (al_equal(hn, "lambda")) {
+          if (((pairp(args) === null) || (xaO2ScAllSymsP(head(args)) === null))) {
+            return null;
+          } else if (((!(al_truthy(xaEuvSymInListP(head(args), active)))) &&
+            al_truthy(xaExprsUseVarP(tail(args), active)))) {
+            return null;
+          } else {
+            return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+          }
+        } else if (al_equal(hn, "__xa_setq")) {
+          if (((pairp(args) === null) || (symbolp(head(args)) === null) || (pairp(tail(args)) === null))) {
+            return null;
+          } else if (al_equal(al_str(head(args)), active)) {
+            return null;
+          } else {
+            return xaO2RlinLoop(cons([nth(1n, args), null, active, shad], rem), fname, arity, k, hasRev);
+          }
+        } else if (al_equal(hn, "__xa_while")) {
+          if (al_truthy(xaExprsUseVarP(args, active))) {
+            return null;
+          } else {
+            return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+          }
+        } else if (al_truthy(xaO2RlinSafePredP(hn, args, active, shad))) {
+          return xaO2RlinLoop(rem, fname, arity, k, hasRev);
+        } else if (al_truthy(xaO2RlinRevOfP(expr, active, shad))) {
+          if ((tail_2 === null)) {
+            return null;
+          } else {
+            return xaO2RlinLoop(rem, fname, arity, k, true);
+          }
+        } else if ((al_equal(hn, "values") && al_truthy(tail_2) && (xaSbHasP("values", shad) === null))) {
+          const vr = xaO2RlinValuesSplit(args, active, shad, null, null);
+          if (al_truthy(head(vr))) {
+            if (al_truthy(xaExprsUseVarP(tail(vr), active))) {
+              return null;
+            } else {
+              return xaO2RlinLoop(xaO2RlinPushNontail(tail(vr), active, shad, rem), fname, arity, k, true);
+            }
+          } else {
+            return xaO2RlinLoop(xaO2RlinPushNontail(args, active, shad, rem), fname, arity, k, hasRev);
+          }
+        } else if ((al_equal(hn, fname) && (xaSbHasP(hn, shad) === null))) {
+          if (((tail_2 === null) || (!(al_equal(xaListLen(args), arity))))) {
+            return null;
+          } else {
+            const chk = xaO2RlinSelfChecks(nth(k, args), xaO2RlinOtherArgs(args, 0n, k, null), active, shad);
+            if (al_eq(chk, sym("bad"))) {
+              return null;
+            } else {
+              return xaO2RlinLoop(xaO2RlinPushNontail(chk, active, shad, rem), fname, arity, k, hasRev);
+            }
+          }
+        } else {
+          return xaO2RlinLoop(xaO2RlinPushNontail(args, active, shad, rem), fname, arity, k, hasRev);
+        }
+      }
+    }
+  }
+}
+
+/** Verifies whether parameter `k` qualifies for FBIP in-place `reverse` across its function body. */
+function xaO2CheckRlinBody(fname, arity, k, pname, params, body) {
+  const shad0 = xaSymSetAddList(params, null);
+  return xaO2RlinLoop(xaO2RlinPushSeq(body, true, pname, shad0, null), fname, arity, k, null);
+}
+
+/** Counts occurrences of a parameter name to reject duplicate parameter names in `rlin` candidates. */
+function xaO2RlinCountSym(pn, params, cnt) {
+  if ((params === null)) {
+    return cnt;
+  } else if (al_equal(al_str(head(params)), pn)) {
+    return xaO2RlinCountSym(pn, tail(params), (cnt + 1n));
+  } else {
+    return xaO2RlinCountSym(pn, tail(params), cnt);
+  }
+}
+
+/** Computes initial per-parameter `rlin` candidate flags for unique, unmutated, uncaptured parameters. */
+function xaO2RlinInitFlags(fname, arity, params, idx, allparams, body, mset, cset, has1, acc) {
+  if ((params === null)) {
+    if (al_truthy(has1)) {
+      return cons(true, reverse(acc));
+    } else {
+      return null;
+    }
+  } else {
+    const pn = al_str(head(params));
+    const ok = (
+      (!(al_equal(pn, "nil")))
+        ? (
+          (!(al_equal(pn, "t")))
+            ? (
+              (xaSbHasP(pn, mset) === null)
+                ? (
+                  (xaSbHasP(pn, cset) === null)
+                    ? (
+                      al_equal(xaO2RlinCountSym(pn, allparams, 0n), 1n)
+                        ? xaO2CheckRlinBody(fname, arity, idx, pn, allparams, body)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const flg = (al_truthy(ok) ? 1n : 0n);
+    const nh = (al_truthy(ok) ? true : has1);
+    return xaO2RlinInitFlags(fname, arity, tail(params), (idx + 1n), allparams, body, mset, cset, nh, cons(flg, acc));
+  }
+}
+
+/** Pushes expressions paired with `(shad lshad)` onto the `rlin` call-site scanner stack. */
+function xaO2RlinPush3(xs, shad, lshad, stk) {
+  if ((xs === null)) {
+    return stk;
+  } else {
+    return xaO2RlinPush3(tail(xs), shad, lshad, cons([head(xs), shad, lshad], stk));
+  }
+}
+
+/** Pushes `let` initializer RHSs paired with `(shad lshad)` onto the `rlin` call-site scanner stack. */
+function xaO2RlinPushRhss3(bnds, shad, lshad, stk) {
+  if ((bnds === null)) {
+    return stk;
+  } else {
+    const b = head(bnds);
+    if ((pairp(b) && pairp(tail(b)))) {
+      return xaO2RlinPushRhss3(tail(bnds), shad, lshad, cons([nth(1n, b), shad, lshad], stk));
+    } else {
+      return xaO2RlinPushRhss3(tail(bnds), shad, lshad, stk);
+    }
+  }
+}
+
+/** Pushes all `cond` clause expressions paired with `(shad lshad)` onto the `rlin` call-site scanner stack. */
+function xaO2RlinPushCond3(cls, shad, lshad, stk) {
+  if ((cls === null)) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    if (pairp(cl)) {
+      return xaO2RlinPushCond3(tail(cls), shad, lshad, xaO2RlinPush3(cl, shad, lshad, stk));
+    } else {
+      return xaO2RlinPushCond3(tail(cls), shad, lshad, stk);
+    }
+  }
+}
+
+/** Pushes all `case` clause bodies paired with `(shad lshad)` onto the `rlin` call-site scanner stack. */
+function xaO2RlinPushCase3(cls, shad, lshad, stk) {
+  if ((cls === null)) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    if (pairp(cl)) {
+      return xaO2RlinPushCase3(tail(cls), shad, lshad, xaO2RlinPush3(tail(cl), shad, lshad, stk));
+    } else {
+      return xaO2RlinPushCase3(tail(cls), shad, lshad, stk);
+    }
+  }
+}
+
+/** Queues `let*` RHSs while extending both `shad` and local-shadow `lshad` for `rlin` call-site scanning. */
+function xaO2RlinScanLetstar(bnds, shad, lshad, stk) {
+  if ((bnds === null)) {
+    return [shad, lshad, stk];
+  } else {
+    const b = head(bnds);
+    if (((pairp(b) === null) || (pairp(tail(b)) === null))) {
+      return xaO2RlinScanLetstar(tail(bnds), shad, lshad, stk);
+    } else {
+      const s1 = cons([nth(1n, b), shad, lshad], stk);
+      const vn = al_str(xaMacBndVar(b));
+      return xaO2RlinScanLetstar(tail(bnds), xaAvlPut(vn, true, shad), xaAvlPut(vn, true, lshad), s1);
+    }
+  }
+}
+
+/**
+ * Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
+ * (xa-o2-join-arg-walk).
+ */
+function xaO2RlinSelfPassP(arg, pn, shad) {
+  return al_bool((!(xaO2JoinArgWalk([cons(arg, shad)], sym("r"), pn, sym("none"), null, null) === null)));
+}
+
+/**
+ * Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the
+ * accumulator argument's join checks), or `'bad` when the accumulator argument has another shape or one mentions it.
+ */
+function xaO2RlinSelfChecks(ak, others, active, shad) {
+  const jr = xaO2JoinArgWalk([cons(ak, shad)], sym("r"), active, sym("none"), null, null);
+  if ((jr === null)) {
+    return sym("bad");
+  } else {
+    const chk = xaAppendFast(tail(jr), others);
+    if (al_truthy(xaExprsUseVarP(chk, active))) {
+      return sym("bad");
+    } else {
+      return chk;
+    }
+  }
+}
+
+/**
+ * Intersects self-call arguments against `rlin` flags, accepting fresh spines or unshadowed `pn`/`(cons _
+ * pn)` pass-through.
+ */
+function xaO2RlinMergeSelf(args, params, flags, shad, lshad, mod, acc) {
+  if ((flags === null)) {
+    return reverse(acc);
+  } else {
+    const flg = head(flags);
+    const a0 = head(args);
+    const pn = al_str(head(params));
+    if (al_equal(flg, 0n)) {
+      return xaO2RlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
+    } else if ((al_truthy(xaO2FreshSpineP(a0, shad, mod)) ||
+      ((xaSbHasP(pn, lshad) === null) && al_truthy(xaO2RlinSelfPassP(a0, pn, shad))))) {
+      return xaO2RlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(1n, acc));
+    } else {
+      return xaO2RlinMergeSelf(tail(args), tail(params), tail(flags), shad, lshad, mod, cons(0n, acc));
+    }
+  }
+}
+
+/**
+ * Records a direct call site against the `rlin` table, verifying fresh spines on external calls and
+ * pass-through on self-calls.
+ */
+function xaO2RlinRecordCall(hname, args, curfn, shad, lshad, mod, tbl) {
+  const hit = xaSbGet(hname, tbl);
+  if ((hit === null)) {
+    return tbl;
+  } else {
+    const ent = tail(hit);
+    if (al_equal(nth(1n, ent), 1n)) {
+      return tbl;
+    } else {
+      const frec = tail(xaSbGet(hname, xaCmodXcmfuns(mod)));
+      if ((!(al_equal(xaListLen(args), nth(1n, frec))))) {
+        return xaFpMarkEscape(hname, tbl);
+      } else if (al_equal(hname, curfn)) {
+        const nflags = xaO2RlinMergeSelf(args, nth(2n, frec), nth(2n, ent), shad, lshad, mod, null);
+        return xaSbPut(hname, [nth(0n, ent), 0n, nflags], tbl);
+      } else {
+        const nflags = xaO2LinMergeExt(args, nth(2n, ent), shad, mod, null);
+        return xaSbPut(hname, [1n, 0n, nflags], tbl);
+      }
+    }
+  }
+}
+
+/** Explicit-stack call-site and escape scanner verifying all callers supply freshly owned spines to `rlin` callees. */
+function xaO2RlinScanLoop(stk, curfn, mod, tbl) {
+  if ((stk === null)) {
+    return tbl;
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    const expr = nth(0n, top);
+    const shad = nth(1n, top);
+    const lshad = nth(2n, top);
+    if (symbolp(expr)) {
+      const nm = al_str(expr);
+      if ((xaSbHasP(nm, shad) === null)) {
+        return xaO2RlinScanLoop(rem, curfn, mod, xaFpMarkEscape(nm, tbl));
+      } else {
+        return xaO2RlinScanLoop(rem, curfn, mod, tbl);
+      }
+    } else if ((pairp(expr) === null)) {
+      return xaO2RlinScanLoop(rem, curfn, mod, tbl);
+    } else {
+      const hd = head(expr);
+      const args = tail(expr);
+      if ((symbolp(hd) === null)) {
+        return xaO2RlinScanLoop(xaO2RlinPush3(expr, shad, lshad, rem), curfn, mod, tbl);
+      } else {
+        const hn = al_str(hd);
+        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+          return xaO2RlinScanLoop(rem, curfn, mod, tbl);
+        } else if (al_equal(hn, "case")) {
+          return xaO2RlinScanLoop(cons([head(args), shad, lshad], xaO2RlinPushCase3(tail(args), shad, lshad, rem)), curfn, mod, tbl);
+        } else if (al_equal(hn, "let")) {
+          const bnds = head(args);
+          const s1 = xaO2RlinPushRhss3(bnds, shad, lshad, rem);
+          const bnames = xaO2LetBndNames(bnds, null);
+          const nshad = xaSymSetAddList(bnames, shad);
+          const nlshad = xaSymSetAddList(bnames, lshad);
+          return xaO2RlinScanLoop(xaO2RlinPush3(tail(args), nshad, nlshad, s1), curfn, mod, tbl);
+        } else if (al_equal(hn, "let*")) {
+          const res = xaO2RlinScanLetstar(head(args), shad, lshad, rem);
+          return xaO2RlinScanLoop(xaO2RlinPush3(tail(args), nth(0n, res), nth(1n, res), nth(2n, res)), curfn, mod, tbl);
+        } else if (al_equal(hn, "mv-let")) {
+          const s1 = cons([nth(1n, args), shad, lshad], rem);
+          const nshad = xaSymSetAddList(head(args), shad);
+          const nlshad = xaSymSetAddList(head(args), lshad);
+          return xaO2RlinScanLoop(xaO2RlinPush3(tail(tail(args)), nshad, nlshad, s1), curfn, mod, tbl);
+        } else if (al_equal(hn, "lambda")) {
+          const nshad = xaSymSetAddList(head(args), shad);
+          const nlshad = xaSymSetAddList(head(args), lshad);
+          return xaO2RlinScanLoop(xaO2RlinPush3(tail(args), nshad, nlshad, rem), curfn, mod, tbl);
+        } else if (al_equal(hn, "cond")) {
+          return xaO2RlinScanLoop(xaO2RlinPushCond3(args, shad, lshad, rem), curfn, mod, tbl);
+        } else if (al_equal(hn, "__xa_setq")) {
+          return xaO2RlinScanLoop(cons([nth(1n, args), shad, lshad], rem), curfn, mod, tbl);
+        } else {
+          const tbl2 = (
+            (xaSbHasP(hn, shad) === null)
+              ? xaO2RlinRecordCall(hn, args, curfn, shad, lshad, mod, tbl)
+              : tbl
+          );
+          return xaO2RlinScanLoop(xaO2RlinPush3(args, shad, lshad, rem), curfn, mod, tbl2);
+        }
+      }
+    }
+  }
+}
+
+/** Scans every function body in the module to validate callers of FBIP `rlin` candidates. */
+function xaO2RlinScanDefuns(names, mod, tbl) {
+  if ((names === null)) {
+    return tbl;
+  } else {
+    const fn = head(names);
+    const frec = tail(xaSbGet(fn, xaCmodXcmfuns(mod)));
+    const body = nth(3n, frec);
+    if ((xaO2BodyMentionsTblLoop(body, tbl) === null)) {
+      return xaO2RlinScanDefuns(tail(names), mod, tbl);
+    } else {
+      const shad0 = xaSymSetAddList(nth(2n, frec), null);
+      const stk0 = xaO2RlinPush3(body, shad0, null, null);
+      const tbl2 = xaO2RlinScanLoop(stk0, fn, mod, tbl);
+      return xaO2RlinScanDefuns(tail(names), mod, tbl2);
+    }
+  }
+}
+
+/** Explicit-stack scan checking whether an AST constructs any unboxed `__xa_raw_f64_struct` or `__xa_raw_i64_struct`. */
+function xaO2HasRawStructLoop(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if (symbolp(e)) {
+      const nm = al_str(e);
+      if ((al_equal(nm, "__xa_raw_f64_struct") || al_equal(nm, "__xa_raw_i64_struct"))) {
+        return true;
+      } else {
+        return xaO2HasRawStructLoop(rem);
+      }
+    } else if (pairp(e)) {
+      if ((symbolp(head(e)) &&
+        (al_equal(al_str(head(e)), "quote") || al_equal(al_str(head(e)), "__xa_vec_lit")))) {
+        return xaO2HasRawStructLoop(rem);
+      } else {
+        return xaO2HasRawStructLoop(cons(head(e), cons(tail(e), rem)));
+      }
+    } else {
+      return xaO2HasRawStructLoop(rem);
+    }
+  }
+}
+

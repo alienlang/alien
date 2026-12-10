@@ -1,0 +1,390 @@
+#!/usr/bin/env alien-run
+;;; Wave 6: Llama-3 70B W4A16 tensor-parallel serving on W = 4 or 8 CUDA ranks (default 8).
+;;; Two modes, both spawning one native rank process per GPU from the same executable:
+;;;   --mode gen   --weights DIR --spec SPEC.json --out OUT.json
+;;;       Greedy generation of every prompt in SPEC (bench/ml/w6/w6_tok.py encode) on a B = 1 whole-step graph
+;;;       model. Every rank records its sampled IDs; the coordinator requires bit-exact rank consensus and rank 0
+;;;       writes OUT.json (load time, peak device bytes, per-prompt prefill / decode times and IDs).
+;;;   --mode bench --weights DIR|fixture --batches 1,4,16 --contexts 512,2048 --steps 20 --warmup 5
+;;;       Decode throughput. Each batch opens one model whose capacity covers the largest context that fits the
+;;;       KV budget (--kv-gib per rank), then each context is preseeded with LLAMA3_RESET (a checkpoint needs
+;;;       ALIEN_ML_LLAMA3_ALLOW_PRESEED=1: the KV history is synthetic, the weights are real).
+;;;   (gen mode, Wave 7) --pf R: prompts prefill R positions per step on a spec=R share twin of the B = 1 decode
+;;;       engine (same weights and KV pools; l3-aux-swap! / l3-resume!), then decode on the B = 1 graph as before.
+;;;   --mode prefill --weights DIR --contexts 512,2048,8192 [--pf R]: one synthetic prompt per context through the gen
+;;;       path (TTFT + 16 decode steps), printing L70_PREFILL rank ctx prefill_ms prefill_tok_s decode_tok_s.
+;;;   (all modes, Wave 7) --am local: open every engine with INIT option am=local (sharded greedy argmax: per-row records
+;;;       and one tiny all-reduce instead of the [W][B][V / W] logits gather).
+;;;   (gen / prefill modes, W7 R2) --pp 1 with --pf R: the twin is the pipeline-parallel prefill twin (INIT
+;;;       "spec=R,pp", graph mode 0: rank r runs full-width layers [r L / W, (r + 1) L / W) on R-row chunks, no
+;;;       all-reduce, then hands the KV heads to the TP ranks); rank 0 prints L70_PP ctx pipeline_us handoff_us.
+;;;   (all modes, W7 R2) --mb 2: open every engine with INIT option mb=2 (two-half compute / all-reduce ping-pong in
+;;;       the step graph from B = 16, or B = 8 on 8 ranks; the B = 1 gen engine keeps the plain step, the --pf twin
+;;;       takes it).
+;;; Compile from the repository root, then run under every GPU lock:
+;;;   build/alien --lib-dir lib --file bench/ml/w6/bench_llama3_70b_tp8.aln --out-elf /tmp/b70
+;;;   /tmp/b70 --call main -- --mode gen --weights /abs/ckpt --spec spec.json --out out.json
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+
+;; Unwraps an (ok . v) reply or raises with the phase name.
+(def- must ((what str) (answer (pair sym any))) -> any
+  (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
+
+;; Value after `flag`, or `default`.
+(def- option ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((equal (car args) flag)
+     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
+    (t (option (cdr args) flag default))))
+
+;; Strict integer in [lo, hi].
+(def- number ((text str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict text)))
+    (if (or (null n) (fx< n lo) (fx> n hi)) (error (cat "invalid integer: " text)) n)))
+
+;; Parses strict integers of `xs` in [lo, hi] onto acc (reversed).
+(def- parse-ints ((xs (list str)) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (parse-ints (cdr xs) lo hi (cons (number (car xs) lo hi) acc))))
+
+;; Parses a comma-separated integer list.
+(def- int-list ((text str) (lo i64) (hi i64)) -> (list i64)
+  (parse-ints (s/split-char text 44) lo hi nil))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Formats integers as a JSON array.
+(def- ints-json ((xs (list i64))) -> str
+  (cat "[" (string-join (int-strs xs nil) ",") "]"))
+
+;; The car (json record) or cdr (ids line) of every result pair.
+(def- res-part ((rs (list any)) (first bool) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (res-part (cdr rs) first (cons (if first (car (car rs)) (cdr (car rs))) acc))))
+
+;; Elements i..n-1 of a decoded JSON vector as integers.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; True when tok is one of the stop IDs.
+(def- stop-p ((tok i64) (stops (list i64))) -> bool
+  (cond ((null stops) nil) ((fx= tok (car stops)) t) (t (stop-p tok (cdr stops)))))
+
+;; Milliseconds since t0 (ns).
+(def- ms-since ((t0 i64)) -> f64 !io
+  (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+
+;; Greedy decode loop after prefill: returns the generated IDs including `first`.
+(def- decode-loop! ((sess rt/RtSession) (rem i64) (stops (list i64)) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (or (fx<= rem 0) (stop-p (car acc) stops))
+    (reverse acc)
+    (let ((st (must "decode" (l3/l3-run! sess 1))))
+      (decode-loop! sess (fx- rem 1) stops (cons (nth 4 st) acc)))))
+
+;; W7 R2: true with --pp 1 (the --pf R twin is the pipeline-parallel prefill twin instead of the share twin).
+(def- pp-mode () -> bool !io
+  (equal (option (cdr (sys-argv)) "--pp" "0") "1"))
+
+;; Chunked prefill on the parked twin: the share twin's spec chunks, or (--pp 1) one LLAMA3_PP_FILL through the layer
+;; pipeline plus its KV hand-off (rank 0 prints L70_PP ctx pipeline_us handoff_us). Returns the first token.
+(def- twin-prefill! ((sess rt/RtSession) (ids (list i64)) (pf i64) (lead bool)) -> i64 (!io !fs !net !try)
+  (if (pp-mode)
+    (let ((r (must "pp prefill" (l3/l3-pp-prefill! sess ids))))
+      (if lead
+        (print (cat "L70_PP " (str (length ids)) " " (str (nth 2 r)) " " (str (nth 3 r))))
+        nil)
+      (nth 1 r))
+    (must "spec prefill" (l3/l3-spec-prefill! sess lead pf ids))))
+
+;; First generated token of ids: token-by-token on the B = 1 engine (pf 0), or chunked on the parked twin
+;; (pf = R: swap to the twin, prefill, swap back, resume the decode engine after the prompt).
+(def- prefill! ((sess rt/RtSession) (ids (list i64)) (pf i64) (lead bool)) -> i64 (!io !fs !net !try)
+  (if (fx= pf 0)
+    (must "prefill" (l3/l3-prefill-tokens! sess ids))
+    (let* ((_s (must "swap to twin" (l3/l3-aux-swap! sess)))
+           (first (twin-prefill! sess ids pf lead))
+           (_b (must "swap to decode" (l3/l3-aux-swap! sess))))
+      (must "resume" (l3/l3-resume! sess (length ids) (list first)))
+      first)))
+
+;; Runs one prompt: (json-record . ids-line).
+(def- gen-prompt! ((sess rt/RtSession) (item any) (stops (list i64)) (pf i64) (lead bool)) -> (pair str str)
+  (!io !fs !net !try)
+  (let* ((pid (sj/jget-str item "id" "p"))
+         (pv (sj/jget-vec item "prompt_ids" (vec)))
+         (ids (vec-ints pv 0 (len pv) nil))
+         (max-new (sj/jget-int item "max_new" 32))
+         (t0 (sys-time-ns))
+         (first (prefill! sess ids pf lead))
+         (prefill-ms (ms-since t0))
+         (t1 (sys-time-ns))
+         (gen (decode-loop! sess (fx- max-new 1) stops (list first)))
+         (gen-ms (ms-since t1))
+         (ndec (fx- (length gen) 1)))
+    (cons (cat "{\"id\":\"" pid "\",\"prompt_len\":" (str (length ids)) ",\"prefill_ms\":" (s/fmt-f64-1 prefill-ms)
+               ",\"prefill_tok_s\":" (s/fmt-f64-1 (f64/ (f64* 1000.0 (f64 (length ids))) prefill-ms))
+               ",\"decode_ms\":" (s/fmt-f64-1 gen-ms)
+               ",\"decode_tok_s\":" (s/fmt-f64-1 (if (fx> ndec 0) (f64/ (f64* 1000.0 (f64 ndec)) gen-ms) 0.0))
+               ",\"gen_ids\":" (ints-json gen) "}")
+          (cat pid ":" (ints-json gen)))))
+
+;; Runs every prompt of the spec in order.
+(def- gen-all! ((sess rt/RtSession) (pv any) (i i64) (stops (list i64)) (pf i64) (lead bool) (acc (list any))) -> (list any)
+  (!io !fs !net !try)
+  (if (fx>= i (len pv))
+    (reverse acc)
+    (gen-all! sess pv (fx+ i 1) stops pf lead (cons (gen-prompt! sess (at pv i) stops pf lead) acc))))
+
+;; INIT options of every engine: "am=local" with --am local, else the defaults.
+(def- am-opts () -> str !io
+  (if (equal (option (cdr (sys-argv)) "--am" "full") "local") "am=local" ""))
+
+;; Joins two INIT option lists (either may be empty).
+(def- join-opts ((a str) (b str)) -> str
+  (cond ((equal a "") b) ((equal b "") a) (t (cat a "," b))))
+
+;; W7 R2: the INIT options of a batch-b engine on w ranks: am-opts plus "mb=2" with --mb 2 when b is even and >= 16,
+;; or >= 8 on 8 ranks (measured on 70B: B = 8 loses 14% at TP = 4 but gains 9% at TP = 8; B = 16 +4% at TP = 4, B = 32
+;; +31% and B = 64 +43%).
+(def- batch-opts ((b i64) (w i64)) -> str !io
+  (join-opts (am-opts)
+             (if (and (equal (option (cdr (sys-argv)) "--mb" "1") "2") (fx= (fxmod b 2) 0)
+                      (or (fx>= b 16) (and (fx>= b 8) (fx>= w 8))))
+               "mb=2"
+               "")))
+
+;; opts of a batch-b engine on w ranks joined with extra.
+(def- with-opts ((extra str) (b i64) (w i64)) -> str !io
+  (join-opts extra (batch-opts b w)))
+
+;; Opens the B = 1 decode engine and, with pf = R, parks it and opens its spec=R share twin, then makes the decode
+;; engine current again (the twin stays parked). Returns open ms.
+(def- open-gen! ((sess rt/RtSession) (pg i64) (cap i64) (weights str) (pf i64)) -> f64 (!io !net !try)
+  (let* ((t0 (sys-time-ns)) (_o (must "open" (l3/l3-open-opts! sess pg "full" 1 (fx+ cap pf) 1 weights (am-opts)))))
+    (if (fx> pf 0)
+      (progn (must "park decode" (l3/l3-aux-swap! sess))
+             (must "open twin" (if (pp-mode)
+                                 (l3/l3-open-opts! sess pg "full" pf (fx+ cap pf) 0 weights (cat "spec=" (str pf) ",pp"))
+                                 (l3/l3-open-opts! sess pg "full" pf (fx+ cap pf) 1 weights
+                                                   (with-opts (cat "spec=" (str pf) ",share") pf 8))))
+             (must "unpark decode" (l3/l3-aux-swap! sess)))
+      nil)
+    (ms-since t0)))
+
+;; Closes the decode engine and its parked twin (twin first).
+(def- close-gen! ((sess rt/RtSession) (pf i64)) -> bool (!io !net !try)
+  (if (fx> pf 0)
+    (progn (must "swap to twin" (l3/l3-aux-swap! sess)) (must "close twin" (l3/l3-close! sess))
+           (must "swap to decode" (l3/l3-aux-swap! sess)))
+    nil)
+  (must "close" (l3/l3-close! sess))
+  t)
+
+;; Longest prompt + max_new over the spec (the model capacity).
+(def- spec-capacity ((pv any) (i i64) (best i64)) -> i64
+  (if (fx>= i (len pv))
+    best
+    (let* ((it (at pv i))
+           (need (fx+ 8 (fx+ (len (sj/jget-vec it "prompt_ids" (vec))) (sj/jget-int it "max_new" 32)))))
+      (spec-capacity pv (fx+ i 1) (if (fx> need best) need best)))))
+
+;; Generation worker for one rank.
+(def- gen-rank! ((sess rt/RtSession) (pg i64) (rank i64) (weights str) (spec str) (out str) (dir str) (pf i64))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((dec (must "spec" (sj/decode (read-file spec))))
+         (pv (sj/jget-vec dec "prompts" (vec)))
+         (sv (sj/jget-vec dec "stop_ids" (vec)))
+         (stops (vec-ints sv 0 (len sv) nil))
+         (cap (spec-capacity pv 0 64))
+         (open-ms (open-gen! sess pg cap weights pf))
+         (info (must "info" (rt/rt-info sess)))
+         (layout (must "layout" (l3/l3-info! sess)))
+         (res (gen-all! sess pv 0 stops pf (fx= rank 0) nil))
+         (st (must "post stats" (l3/l3-run! sess 1))))
+    (sh/write-atomic (sh/path-join dir (cat "gen-rank-" (str rank) ".txt"))
+                     (string-join (res-part res nil nil) "\n") 384)
+    (if (fx= rank 0)
+      (sh/write-atomic out (cat "{\"open_ms\":" (s/fmt-f64-1 open-ms)
+                                ",\"load_ms\":" (get-or info "llama3_load_ms" "0") ",\"weight_bytes\":" (str (nth 0 layout))
+                                ",\"kv_bytes\":" (str (nth 1 layout)) ",\"peak_vram_bytes\":" (str (nth 2 st))
+                                ",\"mode\":\"" (get-or info "llama3_mode" "") "\",\"gemm\":\"" (get-or info "llama3_gemm" "")
+                                "\",\"rope\":\"" (get-or info "llama3_rope_scaling" "") "\",\"results\":["
+                                (string-join (res-part res t nil) ",") "]}")
+                       420)
+      nil)
+    (print (cat "W6_L70_GEN_RANK " (str rank) " open_ms=" (s/fmt-f64-1 open-ms) " peak=" (str (nth 2 st))))
+    (close-gen! sess pf)
+    0))
+
+;; Deterministic synthetic prompt of n tokens (IDs in [1000, 121000)).
+(def- synth ((p i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= p n) (reverse acc) (synth (fx+ p 1) n (cons (fx+ 1000 (fxmod (fx* p 7919) 120000)) acc))))
+
+;; Prefill worker (Wave 7): one engine (plus twin) sized for the largest context, one synthetic prompt per context.
+(def- prefill-rank! ((sess rt/RtSession) (pg i64) (rank i64) (weights str) (ctxs (list i64)) (pf i64)) -> i64
+  (!io !fs !fs-ro !net !try)
+  (let* ((top (fold-max ctxs 0))
+         (open-ms (open-gen! sess pg (fx+ top 32) weights pf)))
+    (if (fx= rank 0) (print (cat "L70_OPEN pf=" (str pf) " open_ms=" (s/fmt-f64-1 open-ms))) nil)
+    (prefill-points! sess rank ctxs pf)
+    (close-gen! sess pf)
+    0))
+
+;; Largest element of xs (or best).
+(def- fold-max ((xs (list i64)) (best i64)) -> i64
+  (if (null xs) best (fold-max (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+;; One L70_PREFILL line per context (TTFT, then 16 greedy decode steps on the B = 1 graph).
+(def- prefill-points! ((sess rt/RtSession) (rank i64) (ctxs (list i64)) (pf i64)) -> bool (!io !fs !net !try)
+  (if (null ctxs)
+    t
+    (let* ((ids (synth 0 (car ctxs) nil))
+           (t0 (sys-time-ns)) (first (prefill! sess ids pf (fx= rank 0))) (pms (ms-since t0))
+           (t1 (sys-time-ns)) (gen (decode-loop! sess 16 nil (list first))) (dms (ms-since t1)))
+      (print (cat "L70_PREFILL " (str rank) " " (str (car ctxs)) " " (s/fmt-f64-1 pms) " "
+                  (s/fmt-f64-1 (f64/ (f64* 1000.0 (f64 (car ctxs))) pms)) " "
+                  (s/fmt-f64-1 (f64/ (f64* 1000.0 (f64 (fx- (length gen) 1))) dms)) " ids=" (ints-json gen)))
+      (prefill-points! sess rank (cdr ctxs) pf))))
+
+;; Initial token IDs 1..n.
+(def- initial-tokens ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (initial-tokens (fx- n 1) (cons n acc))))
+
+;; Largest context of `ctxs` whose KV fits `kv-bytes` at batch b (80 layers, kv bytes per token per layer).
+(def- fit-ctx ((ctxs (list i64)) (b i64) (per-tok i64) (kv-bytes i64) (best i64)) -> i64
+  (cond
+    ((null ctxs) best)
+    ((and (fx<= (fx* b (fx* (car ctxs) per-tok)) kv-bytes) (fx> (car ctxs) best))
+     (fit-ctx (cdr ctxs) b per-tok kv-bytes (car ctxs)))
+    (t (fit-ctx (cdr ctxs) b per-tok kv-bytes best))))
+
+;; One timed context point on an open model: prints a LLAMA3_TP8_ROW.
+(def- ctx-point! ((sess rt/RtSession) (rank i64) (b i64) (ctx i64) (steps i64) (warmup i64)) -> bool (!io !net !try)
+  (let* ((toks (initial-tokens b nil))
+         (_r0 (must "warm reset" (l3/l3-reset! sess ctx toks)))
+         (_w (must "warm" (l3/l3-run! sess warmup)))
+         (_r1 (must "timed reset" (l3/l3-reset! sess ctx toks)))
+         (i0 (must "info" (rt/rt-info sess)))
+         (tm (must "timed" (l3/l3-run! sess steps)))
+         (i1 (must "info" (rt/rt-info sess)))
+         (pf (must "profile" (l3/l3-profile! sess)))
+         (os (fx- (number (get-or i1 "dist_oneshot_replay_colls" "0") 0 1000000000000000)
+                  (number (get-or i0 "dist_oneshot_replay_colls" "0") 0 1000000000000000))))
+    (print (cat "LLAMA3_TP8_ROW " (str rank) " " (str b) " " (str ctx) " " (str steps) " " (str (nth 0 tm))
+                " " (str (nth 0 pf)) " " (str (nth 1 pf)) " " (str (nth 2 tm)) " " (str os)
+                " " (get-or i1 "llama3_oneshot_bytes" "-") " " (get-or i1 "dist_oneshot_twoshot_bytes" "-")))
+    t))
+
+;; All contexts <= cap for one batch on one open model.
+(def- ctx-points! ((sess rt/RtSession) (rank i64) (b i64) (ctxs (list i64)) (cap i64) (steps i64) (warmup i64))
+  -> bool (!io !net !try)
+  (cond
+    ((null ctxs) t)
+    ((fx> (car ctxs) cap)
+     (progn (print (cat "LLAMA3_TP8_SKIP " (str rank) " " (str b) " " (str (car ctxs)) " kv_budget"))
+            (ctx-points! sess rank b (cdr ctxs) cap steps warmup)))
+    (t (progn (ctx-point! sess rank b (car ctxs) steps warmup)
+              (ctx-points! sess rank b (cdr ctxs) cap steps warmup)))))
+
+;; Throughput worker for one rank: one model per batch.
+(def- bench-rank! ((sess rt/RtSession) (pg i64) (rank i64) (world i64) (weights str) (bs (list i64)) (ctxs (list i64))
+                   (steps i64) (warmup i64) (kv-gib i64)) -> i64 (!io !net !try)
+  (if (null bs)
+    0
+    (let* ((b (car bs))
+           (per-tok (fx* 80 (fx* 4 (fx/ 1024 world))))
+           (top (fit-ctx ctxs b per-tok (fx* kv-gib 1073741824) 0)))
+      (if (fx= top 0)
+        (print (cat "LLAMA3_TP8_SKIP " (str rank) " " (str b) " all kv_budget"))
+        (let* ((cap (fx+ top (fx+ 2 (if (fx> steps warmup) steps warmup))))
+               (t0 (sys-time-ns))
+               (_o (must "open" (l3/l3-open-opts! sess pg "full" b cap 1 weights (batch-opts b world))))
+               (_p (if (fx= rank 0) (print (cat "LLAMA3_TP8_OPEN " (str b) " cap=" (str cap) " open_ms="
+                                                (s/fmt-f64-1 (ms-since t0)))) nil)))
+          (ctx-points! sess rank b ctxs top steps warmup)
+          (must "close" (l3/l3-close! sess))))
+      (bench-rank! sess pg rank world weights (cdr bs) ctxs steps warmup kv-gib))))
+
+;; One rank: starts its daemon, joins the NCCL group, runs the requested mode.
+(def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (option args "--rt" "build/alien-ml-rt"))
+         (mode (option args "--mode" "bench"))
+         (weights (option args "--weights" "fixture"))
+         (sess (must "start CUDA rank" (rt/rt-start-device rt-bin "cuda" rank)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port
+                                                (cat "w6-l70-" (str port)) 600000)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pf (number (option args "--pf" "0") 0 64))
+         (rc (cond
+               ((equal mode "gen")
+                (gen-rank! sess pg rank weights (option args "--spec" "") (option args "--out" "/tmp/w6_l70_gen.json")
+                           (option args "--dir" "/tmp") pf))
+               ((equal mode "prefill")
+                (prefill-rank! sess pg rank weights (int-list (option args "--contexts" "512,2048") 1 32000) pf))
+               (t (bench-rank! sess pg rank world weights (int-list (option args "--batches" "1,4,16") 1 64)
+                            (int-list (option args "--contexts" "512,2048") 0 32760)
+                            (number (option args "--steps" "20") 1 128) (number (option args "--warmup" "5") 1 128)
+                            (number (option args "--kv-gib" "60") 1 75))))))
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))
+
+;; Spawns `world` rank processes.
+(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
+  (if (fx= rank world)
+    (reverse out)
+    (spawn! exe args world port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir)
+                                      args))
+                  out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff gen-rank-R.txt equals rank 0's for every R.
+(def- consensus ((dir str) (r i64) (world i64)) -> bool (!fs-ro !try)
+  (cond
+    ((fx>= r world) t)
+    ((sh/files-equal-p (sh/path-join dir "gen-rank-0.txt") (sh/path-join dir (cat "gen-rank-" (str r) ".txt")))
+     (consensus dir (fx+ r 1) world))
+    (t nil)))
+
+;; Coordinator: spawns the ranks and checks consensus in generation mode.
+(def- coordinator ((args (list str)) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "w6-l70"
+    (lambda (dir)
+      (let ((ps (spawn! (car (sys-argv)) args world port dir 0 nil)))
+        (print "LLAMA3_TP8_COLUMNS rank batch context steps wall_us gpu_us comm_us peak_bytes oneshot_colls oneshot_req twoshot_bytes")
+        (if (not (collect! ps nil)) (error "a CUDA rank failed") nil)
+        (if (equal (option args "--mode" "bench") "gen")
+          (if (consensus dir 1 world)
+            (print (cat "W6_L70_CONSENSUS PASS ranks=" (str world) " (sampled IDs bit-identical)"))
+            (error "W6_L70_CONSENSUS FAIL: ranks sampled different IDs"))
+          nil)
+        (print "W6_L70_TP8_PASS")
+        0))))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (world (number (option args "--world" "8") 2 8))
+         (rank (number (option args "--rank" "-1") -1 7))
+         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+    (if (fx>= rank 0)
+      (rank-main args rank world port)
+      (coordinator args world port))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

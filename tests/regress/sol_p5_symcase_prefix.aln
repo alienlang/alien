@@ -1,0 +1,41 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Check prefix-bucket collisions, exact identity, and the remaining case partitions.
+
+;; Several overlapping names land in the same bounded bucket but select different bodies.
+(def dispatch (key)
+  (case key
+    (if 1)
+    (+ 2)
+    (* 3)
+    (- 4)
+    (cond 5)
+    (car 6)
+    (cdr 7)
+    (eq 8)
+    (mod 9)
+    (>= 10)
+    (<= 11)
+    (= 12)
+    (< 13)
+    (> 14)
+    (numberp 15)
+    (symbolp 16)
+    (equal 17)
+    (quote 18)
+    (cadr 19)
+    (nth 20)
+    (|| 'empty)
+    (|éclair| 'non-ascii)
+    (|IFF| 'escaped-key)
+    ((nil) 'nil-key)
+    ((t) 'true-key)
+    ((-1 0 1 2) 'fixnum-key)
+    ("if" 'string-key)
+    (else 'miss)))
+
+;; Runtime interning and same-bucket nonmembers exercise the guards, not just static literals.
+(def main ()
+  (list (dispatch (sym "IF")) (dispatch '+) (dispatch '-) (dispatch 'car) (dispatch 'cdr)
+        (dispatch 'cond) (dispatch 'cadr) (dispatch 'ix) (dispatch 'czz) (dispatch (sym ""))
+        (dispatch (sym "éclair")) (dispatch nil) (dispatch t) (dispatch 2) (dispatch 3)
+        (dispatch "if") (dispatch "ix")))

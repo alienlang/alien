@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Feature 3: typed lambda params/return + shadow-proof inline runtime guards.
+(def apply-i64 ((f (fn (i64) i64)) (x i64)) -> i64 (f x))
+
+(def (make-id a) ((x a)) -> (fn (a) a)
+  (lambda ((y a)) -> a y))
+
+(def dyn-call (f x) (f x))
+
+(def main () !try
+  (let* ((add1 (lambda ((x i64)) -> i64 (+ x 1)))
+         (mk-mv (lambda ((x i64) s) -> (values i64 str) (values (+ x 10) s)))
+         (id-i (make-id 0))
+         (v1 (apply-i64 add1 41))
+         (v2 (id-i 7))
+         (v3 (bind ((a i64) (b str)) (mk-mv 5 "hi") (+ a (string-length b))))
+         ;; Shadow builtin names to verify inline lambda guards are shadow-proof
+         (rt-param-err
+           (let ((numberp (lambda (v) t))
+                 (f64p (lambda (v) nil))
+                 (error (lambda (m) 'not-error)))
+             (at (xa-try (lambda () (dyn-call add1 "bad"))) 0)))
+         (bad-ret-fn (lambda ((x any)) -> i64 x))
+         (rt-ret-err
+           (at (xa-try (lambda () (dyn-call bad-ret-fn "nope"))) 0)))
+    (list v1 v2 v3 rt-param-err rt-ret-err)))

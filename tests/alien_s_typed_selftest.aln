@@ -1,0 +1,857 @@
+;; Appended to the compiler by tests/run_alien_s_selftest.aln. The generated leaf is
+;; called directly from a tiny native test ELF, with just the thread context
+;; the current AIR calling convention uses to clear its multiple-value count.
+;; Lower, AIR-verify (unoptimized and AIR-L optimized), and check effects/caps/ABI/shaker refs for a typed routine.
+(def xa-sys-t-typed-s-check-fn (routine target want-refs want-nparams)
+  (let* ((m (xa-air-rt-lower-mod "typed_s_test" (list routine) target))
+         (fn (car (xa-air-mod-funcs m)))
+         (verified (xa-air-verify-mod-opts m t))
+         (opt-r (xa-air-opt-l-mod m))
+         (verified-opt (if (xa-air-err-p opt-r)
+                         (cons nil (cdr opt-r))
+                         (xa-air-verify-mod-opts (cdr opt-r) t)))
+         (hdr (xa-air-rt-parse-routine-hdr routine))
+         (refs (xa-air-rt-raw-scan-body (nth 4 hdr) target (map) nil)))
+    (cond
+      ((null (car verified)) (error (str (cdr verified))))
+      ((null (car verified-opt)) (error (cat "opt verify failed: " (str (cdr verified-opt)))))
+      ((or (not (fx= 0 (fxand (xa-air-fn-effects fn) 28)))
+           (not (fx= (xa-air-fn-caps fn) 0))
+           (xa-sys-t-typed-s-boxed (xa-air-fn-valord fn) (xa-air-fn-valtbl fn)))
+       (error "typed Alien-S unexpectedly uses tagged values, GC or capabilities"))
+      ((not (fx= (xa-list-len (nth 1 hdr)) want-nparams))
+       (error "typed Alien-S ABI parameter count mismatch"))
+      ((not (equal refs want-refs))
+       (error (cat "typed Alien-S runtime shaker refs mismatch: " (format-sexp refs))))
+      (t m))))
+
+;; Emits a standalone native ELF invoking a typed Alien-S checked byte read with len and idx.
+(def xa-sys-t-typed-s-native (target len idx out) !fs-rw
+  (let* ((routine (xa-air-rt-s-expand '(def checked_byte ((bytes (slice u8)) (i i64)) -> i64
+                    (return (if (= (at bytes (+ i 1)) 255) 42 1)))))
+         (m (xa-sys-t-typed-s-check-fn routine target '("rt_prim_oob") 3))
+         (labels (xa-sb-put "checked_byte" (list "checked_byte" nil 3) (map)))
+         (data (list (list 0 "test_bytes") (list 48 (bytes-byte 255))
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (packed (if (equal target "x86-64")
+                   (xa-sys-t-typed-s-elf-x64 m labels len idx data)
+                   (xa-sys-t-typed-s-elf-a64 m labels len idx data))))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Returns true if any SSA value in the function value table has boxed type "val".
+(def xa-sys-t-typed-s-boxed (names tbl)
+  (cond
+    ((null names) nil)
+    ((equal (xa-air-v-val-type (car names) tbl) "val") t)
+    (t (xa-sys-t-typed-s-boxed (cdr names) tbl))))
+
+;; Flatten a list of per-function backend instruction lists into one linear instruction sequence.
+(def xa-sys-t-typed-s-flatten-ir (fn-irs acc)
+  (if (null fn-irs)
+    acc
+    (xa-sys-t-typed-s-flatten-ir (cdr fn-irs) (xa-append-fast acc (car fn-irs)))))
+
+;; Extracts flattened backend instructions from a compile-mod result or raises on error.
+(def xa-sys-t-typed-s-code (result)
+  (if (xa-air-err-p result)
+    (error (cdr result))
+    (xa-sys-t-typed-s-flatten-ir (nth 0 (cdr result)) nil)))
+
+;; Compile a verified AIR-L module into a standalone x86-64 or AArch64 test ELF with rt_prim_oob exit-99 stub.
+(def xa-sys-t-typed-s-emit-elf (target m labels entry-x64 entry-a64 data)
+  (if (equal target "x86-64")
+    (let ((ir (xa-sys-t-typed-s-code (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t)))
+          (trap (reverse (xa-asm nil
+                           (label "rt_prim_oob") (mov-ri 7 99) (mov-ri 0 60) (syscall)))))
+      (xa-emit-elf-packed (append entry-x64 ir trap) data 0))
+    (let ((ir (xa-sys-t-typed-s-code (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t)))
+          (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0))))
+      (xa-be-a64-emit-elf (append entry-a64 ir trap) (xa-be-a64-x86data-to-a64-loop data nil) 0))))
+
+;; Builds the x86-64 _start harness and ELF for the checked_byte typed Alien-S probe (64-bit return check).
+(def xa-sys-t-typed-s-elf-x64 (m labels len idx data)
+  (let ((entry (reverse (xa-asm nil
+                          (label "_start")
+                          ;; arch_prctl(ARCH_SET_GS, &test_tc)
+                          (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                          (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                          (lea-rip 7 "test_bytes") (mov-ri 6 len) (mov-ri 2 idx)
+                          (call "checked_byte")
+                          (mov-ri 11 42) (cmp-rr 0 11) (jcc "ne" "test_ret_mismatch")
+                          (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                          (label "test_ret_mismatch") (mov-ri 7 97) (mov-ri 0 60) (syscall)
+                          (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall)))))
+    (xa-sys-t-typed-s-emit-elf "x86-64" m labels entry nil data)))
+
+;; Builds the AArch64 _start harness and ELF for the checked_byte typed Alien-S probe (64-bit return check).
+(def xa-sys-t-typed-s-elf-a64 (m labels len idx data)
+  (let ((entry (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "test_bytes"))
+                 (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 len nil))
+                   (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 idx nil))
+                     '((bl "checked_byte") (movz 11 42 0) (cmp-r 0 11) (bcond "ne" "test_ret_mismatch")
+                       (movz 0 42 0) (movz 8 93 0) (svc 0)
+                       (lbl "test_ret_mismatch") (movz 0 97 0) (movz 8 93 0) (svc 0)))))))
+    (xa-sys-t-typed-s-emit-elf "aarch64" m labels nil entry data)))
+
+;; Bitwise (bit-and/bit-or/bit-xor) and 64-bit shifts (shl/shr/sar, count mod 64)
+(def xa-sys-t-typed-s-bits-native (target x s out) !fs-rw
+  (let* ((routine (xa-air-rt-s-expand
+                    '(def bit_shift_ops ((x i64) (s i64)) -> i64
+                       ;; Bitwise ops on 64-bit values including sign bit
+                       (if (!= (bit-and -1 255) 255) (return 1))
+                       (if (!= (bit-and -9223372036854775808 -9223372036854775808) -9223372036854775808) (return 2))
+                       (if (!= (bit-or -9223372036854775808 1) -9223372036854775807) (return 3))
+                       (if (!= (bit-xor -1 -9223372036854775808) 9223372036854775807) (return 4))
+                       (if (!= (bit-xor (bit-or (bit-and 170 240) 15) 255) 80) (return 5))
+                       ;; Constant shifts: 64-bit width, count masked mod 64
+                       (if (!= (shl 1 63) -9223372036854775808) (return 6))
+                       (if (!= (shl 1 64) 1) (return 7))
+                       (if (!= (shl 1 -1) -9223372036854775808) (return 8))
+                       (if (!= (shl 1 9223372036854775807) -9223372036854775808) (return 9))
+                       (if (!= (shl 1 -9223372036854775808) 1) (return 10))
+                       (if (!= (shr -9223372036854775808 63) 1) (return 11))
+                       (if (!= (shr -1 1) 9223372036854775807) (return 12))
+                       (if (!= (shr -1 64) -1) (return 13))
+                       (if (!= (shr -1 -1) 1) (return 14))
+                       (if (!= (sar -9223372036854775808 63) -1) (return 15))
+                       (if (!= (sar -8 1) -4) (return 16))
+                       (if (!= (sar -9223372036854775808 64) -9223372036854775808) (return 17))
+                       (if (!= (sar -9223372036854775808 -1) -1) (return 18))
+                       ;; Local-bound negative shift count (exercises non-literal mask)
+                       (let ((c i64 -1))
+                         (if (!= (shr x c) 1) (return 19))
+                         (if (!= (sar x c) -1) (return 20)))
+                       ;; Dynamic runtime shift counts passed as i64 parameter s
+                       (let ((m i64 (bit-and s 63)))
+                         (if (= m 0)
+                           (progn
+                             (if (!= (shl x s) x) (return 21))
+                             (if (!= (shr x s) x) (return 22))
+                             (if (!= (sar x s) x) (return 23))))
+                         (if (= m 63)
+                           (progn
+                             (if (!= (shl 1 s) -9223372036854775808) (return 24))
+                             (if (!= (shr x s) 1) (return 25))
+                             (if (!= (sar x s) -1) (return 26))))
+                         (if (= m 33)
+                           (progn
+                             (if (!= (shr x s) 1073741824) (return 27))
+                             (if (!= (sar x s) -1073741824) (return 28)))))
+                       (return 42))))
+         (m (xa-sys-t-typed-s-check-fn routine target nil 2))
+         (labels (xa-sb-put "bit_shift_ops" (list "bit_shift_ops" nil 2) (map)))
+         (data (list (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                               (mov-ri 7 x) (mov-ri 6 s)
+                               (call "bit_shift_ops")
+                               (mov-ri 11 42) (cmp-rr 0 11) (jcc "ne" "test_ret_mismatch")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                               (label "test_ret_mismatch") (mov-ri 7 97) (mov-ri 0 60) (syscall)
+                               (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 0 x nil))
+                        (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 s nil))
+                          '((bl "bit_shift_ops") (movz 11 42 0) (cmp-r 0 11) (bcond "ne" "test_ret_mismatch")
+                            (movz 0 42 0) (movz 8 93 0) (svc 0)
+                            (lbl "test_ret_mismatch") (movz 0 97 0) (movz 8 93 0) (svc 0))))))
+         (packed (xa-sys-t-typed-s-emit-elf target m labels entry-x64 entry-a64 data)))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Parallel let vs sequential let*, lexical scoping, loop shadowing, slice shadowing
+(def xa-sys-t-typed-s-let-native (target x y out) !fs-rw
+  (let* ((routine (xa-air-rt-s-expand
+                    '(def let_lex_ops ((bytes (slice u8)) (x i64) (y i64)) -> i64
+                       ;; 1. Parallel let swap vs sequential let* overwrite (x=10, y=3)
+                       (let ((x i64 y)
+                             (y i64 x))
+                         (if (!= (+ (* x 100) y) 310) (return 1)))
+                       (let* ((x i64 y)
+                              (y i64 x))
+                         (if (!= (+ (* x 100) y) 303) (return 2)))
+                       (if (!= x 10) (return 3))
+                       (if (!= y 3) (return 4))
+                       ;; 2. Parallel sibling sees outer x vs let* sibling sees updated x
+                       (let ((x i64 (+ x 1))
+                             (z i64 x))
+                         (if (!= (+ (* x 100) z) 1110) (return 5)))
+                       (let* ((x i64 (+ x 1))
+                              (z i64 x))
+                         (if (!= (+ (* x 100) z) 1111) (return 6)))
+                       ;; 3. Shadowed loop counter + shadowed outer param inside while:
+                       ;;    inner set! must stay local, outer acc mutation must persist
+                       (let* ((acc i64 0)
+                              (i i64 0))
+                         (while (< i 3)
+                           (let ((x i64 (+ x i))
+                                 (i i64 (+ i 20)))
+                             (set! x (+ x 1))
+                             (set! acc (+ acc (+ x i))))
+                           (set! i (+ i 1)))
+                         (if (!= acc 99) (return 7))
+                         (if (!= i 3) (return 8))
+                         (if (!= x 10) (return 9)))
+                       ;; 4. Parallel let shadowing slice param: sibling sees outer slice,
+                       ;;    and outer slice is restored after let exits (also tests at-unchecked)
+                       (let ((bytes i64 (at bytes 0))
+                             (n i64 (len bytes)))
+                         (if (!= (+ bytes n) 173) (return 10)))
+                       (if (!= (at bytes 1) 205) (return 11))
+                       (if (< 1 (len bytes))
+                         (progn
+                           (if (!= (at-unchecked bytes 0) 171) (return 13))
+                           (if (!= (at-unchecked bytes 1) 205) (return 14))))
+                       ;; 5. Empty binding lists for both let and let*
+                       (let ()
+                         (let* ()
+                           (if (!= (+ x y) 13) (return 12))))
+                       (return 42))))
+         (m (xa-sys-t-typed-s-check-fn routine target '("rt_prim_oob" "rt_prim_oob") 4))
+         (labels (xa-sb-put "let_lex_ops" (list "let_lex_ops" nil 4) (map)))
+         (data (list (list 0 "test_bytes")
+                     (list 48 (bytes-concat (list (bytes-byte 171) (bytes-byte 205))))
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                               (lea-rip 7 "test_bytes") (mov-ri 6 2) (mov-ri 2 x) (mov-ri 1 y)
+                               (call "let_lex_ops")
+                               (mov-ri 11 42) (cmp-rr 0 11) (jcc "ne" "test_ret_mismatch")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                               (label "test_ret_mismatch") (mov-ri 7 97) (mov-ri 0 60) (syscall)
+                               (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "test_bytes"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 2 nil))
+                        (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 x nil))
+                          (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 y nil))
+                            '((bl "let_lex_ops") (movz 11 42 0) (cmp-r 0 11) (bcond "ne" "test_ret_mismatch")
+                              (movz 0 42 0) (movz 8 93 0) (svc 0)
+                              (lbl "test_ret_mismatch") (movz 0 97 0) (movz 8 93 0) (svc 0)))))))
+         (packed (xa-sys-t-typed-s-emit-elf target m labels entry-x64 entry-a64 data)))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Mutable (slice u8 mut) + checked put! with cross-call caller memory verification
+(def xa-sys-t-typed-s-put-native (target len idx val out) !fs-rw
+  (let* ((put-r (xa-air-rt-s-expand
+                  '(def put_only ((out (slice u8 mut)) (idx i64) (val i64)) -> i64
+                     (put! out idx val)
+                     (return 1))))
+         (chk-r (xa-air-rt-s-expand
+                  '(def check_buf ((buf (slice u8)) (idx i64) (want i64)) -> i64
+                     (let ((b0 i64 (if (= idx 0) want 17))
+                           (b1 i64 (if (= idx 1) want 34))
+                           (b2 i64 (if (= idx 2) want 51))
+                           (b3 i64 (if (= idx 3) want 68)))
+                       (if (!= (at buf 0) b0) (return 71))
+                       (if (!= (at buf 1) b1) (return 72))
+                       (if (!= (at buf 2) b2) (return 73))
+                       (if (!= (at buf 3) b3) (return 74)))
+                     (return 42))))
+         (chk-put (xa-sys-t-typed-s-check-fn put-r target '("rt_prim_oob") 4))
+         (chk-rd (xa-sys-t-typed-s-check-fn chk-r target '("rt_prim_oob" "rt_prim_oob" "rt_prim_oob" "rt_prim_oob") 4))
+         (m (xa-air-rt-lower-mod "typed_s_put_test" (list put-r chk-r) target))
+         (verified (xa-air-verify-mod-opts m t))
+         (ok-v (if (car verified) t (error (str (cdr verified)))))
+         (labels (xa-sb-put "put_only" (list "put_only" nil 4)
+                   (xa-sb-put "check_buf" (list "check_buf" nil 4) (map))))
+         (data (list (list 0 "test_bytes")
+                     (list 48 (bytes-concat (list (bytes-byte 17) (bytes-byte 34)
+                                                  (bytes-byte 51) (bytes-byte 68))))
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                               (lea-rip 7 "test_bytes") (mov-ri 6 len) (mov-ri 2 idx) (mov-ri 1 val)
+                               (call "put_only")
+                               (mov-ri 11 1) (cmp-rr 0 11) (jcc "ne" "test_ret_mismatch")
+                               (lea-rip 7 "test_bytes") (mov-ri 6 4) (mov-ri 2 idx) (mov-ri 1 val)
+                               (call "check_buf")
+                               (mov-ri 11 42) (cmp-rr 0 11) (jcc "ne" "test_ret_mismatch")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                               (label "test_ret_mismatch") (mov-ri 7 97) (mov-ri 0 60) (syscall)
+                               (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "test_bytes"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 len nil))
+                        (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 idx nil))
+                          (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 val nil))
+                            (xa-append-fast '((bl "put_only") (movz 11 1 0) (cmp-r 0 11) (bcond "ne" "test_ret_mismatch")
+                                              (adr-lbl 0 "test_bytes"))
+                              (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 4 nil))
+                                (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 idx nil))
+                                  (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 val nil))
+                                    '((bl "check_buf") (movz 11 42 0) (cmp-r 0 11) (bcond "ne" "test_ret_mismatch")
+                                      (movz 0 42 0) (movz 8 93 0) (svc 0)
+                                      (lbl "test_ret_mismatch") (movz 0 97 0) (movz 8 93 0) (svc 0)))))))))))
+         (packed (xa-sys-t-typed-s-emit-elf target m labels entry-x64 entry-a64 data)))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; End-to-end loop combining (slice u8), (slice u8 mut), let, let*, bitwise, shifts, at, put!
+(def xa-sys-t-typed-s-put-loop-native (target mask out) !fs-rw
+  (let* ((xf-r (xa-air-rt-s-expand
+                 '(def xor_transform ((src (slice u8)) (dst (slice u8 mut)) (mask i64)) -> i64
+                    (let ((n i64 (len src))
+                          (m i64 (len dst)))
+                      (let* ((lim i64 (if (< n m) n m))
+                             (i i64 0)
+                             (sum i64 0))
+                        (while (< i lim)
+                          (let ((b i64 (bit-xor (at src i) (bit-and (shr mask (shl i 3)) 255))))
+                            ;; Exercise put! in both two-armed if and one-armed if
+                            (if (= (bit-and i 1) 0)
+                              (put! dst i b)
+                              (progn (put! dst i 0) (if (!= b 0) (put! dst i b))))
+                            (set! sum (+ sum (at dst i))))
+                          (set! i (+ i 1)))
+                        (return sum))))))
+         (chk-r (xa-air-rt-s-expand
+                  '(def check_dst ((dst (slice u8)) (sum i64)) -> i64
+                     ;; src = [0x10, 0x20, 0x30, 0x40], mask = 0x04030201
+                     ;; dst = [0x11=17, 0x22=34, 0x33=51, 0x44=68], sum = 170
+                     (if (!= sum 170) (return 81))
+                     (if (!= (at dst 0) 17) (return 82))
+                     (if (!= (at dst 1) 34) (return 83))
+                     (if (!= (at dst 2) 51) (return 84))
+                     (if (!= (at dst 3) 68) (return 85))
+                     (return 42))))
+         ;; i < lim = min(len src, len dst) and i >= 0 prove both reads and the put! indices; literal (put! dst i 0) elides its value check, leaving the two dynamic-value put! checks.
+         (chk-xf (xa-sys-t-typed-s-check-fn xf-r target '("rt_prim_oob" "rt_prim_oob") 5))
+         (chk-rd (xa-sys-t-typed-s-check-fn chk-r target '("rt_prim_oob" "rt_prim_oob" "rt_prim_oob" "rt_prim_oob") 3))
+         (m (xa-air-rt-lower-mod "typed_s_put_loop" (list xf-r chk-r) target))
+         (verified (xa-air-verify-mod-opts m t))
+         (ok-v (if (car verified) t (error (str (cdr verified)))))
+         (labels (xa-sb-put "xor_transform" (list "xor_transform" nil 5)
+                   (xa-sb-put "check_dst" (list "check_dst" nil 3) (map))))
+         (data (list (list 0 "src_bytes")
+                     (list 48 (bytes-concat (list (bytes-byte 16) (bytes-byte 32)
+                                                  (bytes-byte 48) (bytes-byte 64))))
+                     (list 0 "dst_bytes")
+                     (list 48 (bytes-concat (list (bytes-byte 0) (bytes-byte 0)
+                                                  (bytes-byte 0) (bytes-byte 0))))
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                               (lea-rip 7 "src_bytes") (mov-ri 6 4)
+                               (lea-rip 2 "dst_bytes") (mov-ri 1 4) (mov-ri 8 mask)
+                               (call "xor_transform")
+                               (mov-rr 2 0) (lea-rip 7 "dst_bytes") (mov-ri 6 4)
+                               (call "check_dst")
+                               (mov-ri 11 42) (cmp-rr 0 11) (jcc "ne" "test_ret_mismatch")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                               (label "test_ret_mismatch") (mov-ri 7 97) (mov-ri 0 60) (syscall)
+                               (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "src_bytes"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 4 nil))
+                        (xa-append-fast '((adr-lbl 2 "dst_bytes"))
+                          (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 4 nil))
+                            (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 4 mask nil))
+                              (xa-append-fast '((bl "xor_transform") (mov-rr 2 0) (adr-lbl 0 "dst_bytes"))
+                                (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 4 nil))
+                                  '((bl "check_dst") (movz 11 42 0) (cmp-r 0 11) (bcond "ne" "test_ret_mismatch")
+                                    (movz 0 42 0) (movz 8 93 0) (svc 0)
+                                    (lbl "test_ret_mismatch") (movz 0 97 0) (movz 8 93 0) (svc 0))))))))))
+         (packed (xa-sys-t-typed-s-emit-elf target m labels entry-x64 entry-a64 data)))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Literal out-of-range byte value in put! must still trap at runtime
+(def xa-sys-t-typed-s-put-lit-native (target which out) !fs-rw
+  (let* ((form (if (fx= which 0)
+                 '(def put_lit ((out (slice u8 mut))) -> i64 (put! out 0 256) (return 1))
+                 '(def put_lit ((out (slice u8 mut))) -> i64 (put! out 0 -1) (return 1))))
+         (routine (xa-air-rt-s-expand form))
+         (m (xa-sys-t-typed-s-check-fn routine target '("rt_prim_oob") 2))
+         (labels (xa-sb-put "put_lit" (list "put_lit" nil 2) (map)))
+         (data (list (list 0 "test_bytes") (list 48 (bytes-byte 0))
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                               (lea-rip 7 "test_bytes") (mov-ri 6 1)
+                               (call "put_lit")
+                               (mov-ri 7 97) (mov-ri 0 60) (syscall)
+                               (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "test_bytes"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 1 nil))
+                        '((bl "put_lit") (movz 0 97 0) (movz 8 93 0) (svc 0)))))
+         (packed (xa-sys-t-typed-s-emit-elf target m labels entry-x64 entry-a64 data)))
+    (xa-write-elf-raw out packed)
+    "ok"))
+
+;; Checks that every malformed typed Alien-S case raises the expected diagnostic substring, returning failures.
+(def xa-sys-t-typed-s-reject (cases acc) !try
+  (if (null cases) (reverse acc)
+    (let* ((item (car cases))
+           (want (nth 1 item))
+           (r (xa-try (lambda ()
+                (xa-air-rt-lower-routine (xa-air-rt-s-expand (nth 2 item)) "x86-64")))))
+      (xa-sys-t-typed-s-reject (cdr cases)
+        (let ((msg (at r 1)))
+          (if (and (eq (at r 0) 'err) (stringp msg) (fx>= (string-find msg want 0) 0))
+            acc (cons (list (car item) want r) acc)))))))
+
+;; Runs the negative compile-time rejection matrix for the typed Alien-S frontend.
+(def xa-sys-t-typed-s-negative () !try
+  (xa-sys-t-typed-s-reject
+    '((wrong-byte-type "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+        (def f ((a (slice i64))) -> i64 (return (at a 0))))
+      (scalars-have-no-length "Alien-S: expected a (slice u8) parameter"
+        (def f ((a i64)) -> i64 (return (len a))))
+      (at-unchecked-on-scalar "Alien-S: expected a (slice u8) parameter"
+        (def f ((a i64)) -> i64 (return (at-unchecked a 0))))
+      (slices-are-not-numbers "Alien-S: a slice isn't a scalar; use len or at"
+        (def f ((a (slice u8))) -> i64 (return (+ a 1))))
+      (write-to-slice "Alien-S: slice parameters cannot be assigned"
+        (def f ((a (slice u8))) -> i64 (set! a 1) (return 0)))
+      (shadowed-slice "Alien-S: expected a (slice u8) parameter"
+        (def f ((a (slice u8))) -> i64 (let* ((a i64 0)) (return (at a 0)))))
+      (boolean-index "Alien-S: expected i64, got bool"
+        (def f ((a (slice u8))) -> i64 (return (at a (= 0 0)))))
+      (boolean-local "Alien-S: expected i64, got bool"
+        (def f () -> i64 (let* ((a i64 (= 0 0))) (return a))))
+      (forged-base "Alien-S: names beginning with xa-s- are reserved"
+        (def f ((a (slice u8))) -> i64 (return xa-s-base-a)))
+      (empty-parameter "Alien-S: empty identifier"
+        (def f ((|| i64)) -> i64 (return ||)))
+      (nil-param-name "Alien-S: expected an identifier"
+        (def f ((nil i64)) -> i64 (return 0)))
+      (t-param-name "Alien-S: expected an identifier"
+        (def f ((t i64)) -> i64 (return 0)))
+      (parameter-collision "Alien-S: duplicate parameter a"
+        (def f ((a (slice u8)) (a i64)) -> i64 (return 0)))
+      (extra-operand "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a (slice u8))) -> i64 (return (at a 0 0))))
+      (if-expr-two-arg "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (return (if (= a 0) 1))))
+      (dotted-bindings "Alien-S: unsupported statement or wrong operand count"
+        (def f () -> i64 (let* ((a i64 0) . foo) (return a))))
+      (forbidden-call "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (return (call "rt_alloc" 8))))
+      (forbidden-raw "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (return (xa-s-byte-at 0 1 0))))
+      (out-of-range-i64 "Alien-S: i64 literal out of range"
+        (def f () -> i64 (return 9223372036854775808)))
+      (out-of-range-i64-min "Alien-S: i64 literal out of range"
+        (def f () -> i64 (return -9223372036854775809)))
+      (fallthrough "xa-air-rt: missing ret in non-void routine f"
+        (def f ((a i64)) -> i64 (if (= a 0) (return 0))))
+      ;; Bitwise & shift negative tests
+      (bit-and-unary "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (return (bit-and a))))
+      (bit-or-ternary "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (return (bit-or a 1 2))))
+      (bit-xor-bool "Alien-S: expected i64, got bool"
+        (def f ((a i64)) -> i64 (return (bit-xor (= a 0) 1))))
+      (bit-and-slice "Alien-S: a slice isn't a scalar; use len or at"
+        (def f ((a (slice u8))) -> i64 (return (bit-and a 1))))
+      (bit-and-as-cond "Alien-S: expected bool, got i64"
+        (def f ((a i64)) -> i64 (if (bit-and a 1) (return 1) (return 0))))
+      (shl-unary "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (return (shl a))))
+      (shr-ternary "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (return (shr a 1 2))))
+      (sar-bool-count "Alien-S: expected i64, got bool"
+        (def f ((a i64)) -> i64 (return (sar a (= a 0)))))
+      (shl-slice "Alien-S: a slice isn't a scalar; use len or at"
+        (def f ((a (slice u8))) -> i64 (return (shl a 1))))
+      (shl-as-cond "Alien-S: expected bool, got i64"
+        (def f ((a i64)) -> i64 (if (shl a 1) (return 1) (return 0))))
+      ;; Parallel let vs sequential let* negative tests
+      (let-sibling-ref "Alien-S: unbound name x"
+        (def f () -> i64 (let ((x i64 1) (y i64 x)) (return y))))
+      (let-duplicate-name "Alien-S: duplicate let binding x"
+        (def f () -> i64 (let ((x i64 1) (x i64 2)) (return x))))
+      (let-shadowed-slice-body "Alien-S: expected a (slice u8) parameter"
+        (def f ((a (slice u8))) -> i64 (let ((a i64 (len a))) (return (at a 0)))))
+      (let*-shadowed-slice-init "Alien-S: expected a (slice u8) parameter"
+        (def f ((a (slice u8))) -> i64 (let* ((a i64 (len a)) (b i64 (at a 0))) (return b))))
+      (let-dotted-bindings "Alien-S: unsupported statement or wrong operand count"
+        (def f () -> i64 (let ((a i64 0) . foo) (return a))))
+      (let-missing-body "Alien-S: unsupported statement or wrong operand count"
+        (def f () -> i64 (let ((a i64 0)))))
+      (let-in-expr "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (return (let ((a i64 1)) a))))
+      (let-non-i64-slice "Alien-S: expected (name i64 initializer)"
+        (def f ((a (slice u8))) -> i64 (let ((b (slice u8) a)) (return 0))))
+      (let-bool-init "Alien-S: expected i64, got bool"
+        (def f () -> i64 (let ((a i64 (= 0 0))) (return a))))
+      (let-reserved-name "Alien-S: names beginning with xa-s- are reserved"
+        (def f () -> i64 (let ((xa-s-foo i64 0)) (return 0))))
+      (let-nonlist-bindings "Alien-S: unsupported statement or wrong operand count"
+        (def f () -> i64 (let 42 (return 0))))
+      ;; Mutable slice & put! negative tests
+      (put-readonly-slice "Alien-S: put! requires a (slice u8 mut) parameter"
+        (def f ((a (slice u8))) -> i64 (put! a 0 1) (return 0)))
+      (put-scalar "Alien-S: put! requires a (slice u8 mut) parameter"
+        (def f ((a i64)) -> i64 (put! a 0 1) (return 0)))
+      (set-mut-slice "Alien-S: slice parameters cannot be assigned"
+        (def f ((a (slice u8 mut))) -> i64 (set! a 0) (return 0)))
+      (mut-slice-as-scalar "Alien-S: a slice isn't a scalar; use len or at"
+        (def f ((a (slice u8 mut))) -> i64 (return (+ a 1))))
+      (mut-slice-reserved-name "Alien-S: names beginning with xa-s- are reserved"
+        (def f ((xa-s-out (slice u8 mut))) -> i64 (return 0)))
+      (put-shadowed-mut-slice "Alien-S: put! requires a (slice u8 mut) parameter"
+        (def f ((a (slice u8 mut))) -> i64 (let ((a i64 0)) (put! a 0 1)) (return 0)))
+      (bad-slice-ro "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+        (def f ((a (slice u8 ro))) -> i64 (return (len a))))
+      (bad-slice-i64-mut "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+        (def f ((a (slice i64 mut))) -> i64 (return (len a))))
+      (bad-slice-extra "Alien-S: expected i64, (slice u8), or (slice u8 mut) parameter"
+        (def f ((a (slice u8 mut extra))) -> i64 (return (len a))))
+      (put-in-expr "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a (slice u8 mut))) -> i64 (return (put! a 0 1))))
+      (put-too-few "Alien-S: unsupported statement or wrong operand count"
+        (def f ((a (slice u8 mut))) -> i64 (put! a 0) (return 0)))
+      (put-too-many "Alien-S: unsupported statement or wrong operand count"
+        (def f ((a (slice u8 mut))) -> i64 (put! a 0 1 2) (return 0)))
+      (put-bool-idx "Alien-S: expected i64, got bool"
+        (def f ((a (slice u8 mut))) -> i64 (put! a (= 0 0) 1) (return 0)))
+      (put-bool-val "Alien-S: expected i64, got bool"
+        (def f ((a (slice u8 mut))) -> i64 (put! a 0 (= 0 0)) (return 0)))
+      (put-f64-val "Alien-S: expected an i64 expression"
+        (def f ((a (slice u8 mut))) -> i64 (put! a 0 1.5) (return 0)))
+      (forbidden-raw-put-stmt "Alien-S: unsupported statement or wrong operand count"
+        (def f () -> i64 (xa-s-byte-put 0 1 0 0) (return 0)))
+      (forbidden-raw-put-expr "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (return (xa-s-byte-put 0 1 0 0))))
+      ;; Unsigned compares, ctz, load-u64, break, and/or/not negative tests
+      (break-outside-while "Alien-S: break outside while"
+        (def f () -> i64 (break) (return 0)))
+      (break-in-if-outside-while "Alien-S: break outside while"
+        (def f ((a i64)) -> i64 (if (= a 0) (break)) (return 0)))
+      (break-with-operand "Alien-S: unsupported statement or wrong operand count"
+        (def f () -> i64 (while (= 1 1) (break 1)) (return 0)))
+      (break-as-expr "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (while (= 1 1) (return (break)))))
+      (ctz-unary-only "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (return (ctz a a))))
+      (ctz-bool "Alien-S: expected i64, got bool"
+        (def f ((a i64)) -> i64 (return (ctz (= a 0)))))
+      (ctz-as-cond "Alien-S: expected bool, got i64"
+        (def f ((a i64)) -> i64 (if (ctz a) (return 1)) (return 0)))
+      (load-u64-scalar "Alien-S: expected a (slice u8) parameter"
+        (def f ((a i64)) -> i64 (return (load-u64 a 0))))
+      (load-u64-arity "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a (slice u8))) -> i64 (return (load-u64 a))))
+      (load-u64-bool-idx "Alien-S: expected i64, got bool"
+        (def f ((a (slice u8))) -> i64 (return (load-u64 a (= 0 0)))))
+      (unsigned-bool-operand "Alien-S: expected i64, got bool"
+        (def f ((a i64)) -> i64 (if (u< (= a 0) 1) (return 1)) (return 0)))
+      (unsigned-as-value "Alien-S: expected i64, got bool"
+        (def f ((a i64)) -> i64 (return (u<= a 1))))
+      (and-empty "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (if (and) (return 1)) (return 0)))
+      (and-i64-operand "Alien-S: expected bool, got i64"
+        (def f ((a i64)) -> i64 (if (and (= a 0) a) (return 1)) (return 0)))
+      (or-as-value "Alien-S: expected i64, got bool"
+        (def f ((a i64)) -> i64 (return (or (= a 0)))))
+      (not-i64 "Alien-S: expected bool, got i64"
+        (def f ((a i64)) -> i64 (if (not a) (return 1)) (return 0)))
+      (not-binary "Alien-S: unsupported expression or wrong operand count"
+        (def f ((a i64)) -> i64 (if (not (= a 0) (= a 1)) (return 1)) (return 0)))
+      (forbidden-raw-load-u64 "Alien-S: unsupported expression or wrong operand count"
+        (def f () -> i64 (return (xa-s-load-u64 both 0 8 0)))))
+    nil))
+
+;; Collects the residual bounds checks of an expanded typed routine as (head mode) pairs in source order.
+(def xa-sys-t-typed-s-checks (stk acc)
+  (cond
+    ((null stk) (reverse acc))
+    ((not (pairp (car stk))) (xa-sys-t-typed-s-checks (cdr stk) acc))
+    ((xa-air-rt-in-list-p (car (car stk)) '(xa-s-byte-at xa-s-load-u64 xa-s-byte-put))
+     (xa-sys-t-typed-s-checks (xa-append-fast (cdr (cdr (car stk))) (cdr stk))
+       (cons (list (car (car stk)) (nth 1 (car stk))) acc)))
+    (t (xa-sys-t-typed-s-checks (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))))
+
+;; Expands each (name want-checks typed-def) case and returns the cases whose residual checks differ.
+;; Cases cover facts that must NOT elide a check (off-by-one, post-increment, decrement, other slices, params,
+;; i + k that may wrap (i <= len only), shadowing, reassigned length aliases, break paths, overflow-prone bounds)
+;; and proofs that must (loop conditions, clamps, early returns, and/or/not refinement, unsigned compares).
+(def xa-sys-t-typed-s-elision-loop (cases acc)
+  (if (null cases) (reverse acc)
+    (let* ((item (car cases))
+           (got (xa-sys-t-typed-s-checks (list (xa-air-rt-s-expand (nth 2 item))) nil)))
+      (xa-sys-t-typed-s-elision-loop (cdr cases)
+        (if (equal got (nth 1 item)) acc (cons (list (car item) 'want (nth 1 item) 'got got) acc))))))
+
+;; Runs the typed Alien-S bounds-check elision matrix (nil means every case matched).
+(def xa-sys-t-typed-s-elision ()
+  (xa-sys-t-typed-s-elision-loop
+    '((counted-loop ()
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (le-bound-overflow-keeps-both ((xa-s-byte-at end))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (<= i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (le-bound-overflow-pre-inc-keeps-both ((xa-s-byte-at both))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (<= i (len s)) (set! i (+ i 1)) (set! acc (+ acc (at s i))))
+            (return acc))))
+      (read-after-increment ((xa-s-byte-at end))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i (len s)) (set! i (+ i 1)) (set! acc (+ acc (at s i))))
+            (return acc))))
+      (unclamped-start ((xa-s-byte-at neg))
+        (def f ((s (slice u8)) (start i64)) -> i64
+          (let* ((i i64 start) (acc i64 0))
+            (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (decrement ((xa-s-byte-at neg))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (- i 1)))
+            (return acc))))
+      (other-slice ((xa-s-byte-at end))
+        (def f ((a (slice u8)) (b (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i (len a)) (set! acc (+ acc (at b i))) (set! i (+ i 1)))
+            (return acc))))
+      (param-bound ((xa-s-byte-at end))
+        (def f ((s (slice u8)) (n i64)) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i n) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (shadowed-index ((xa-s-byte-at both))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i (len s))
+              (let* ((i i64 (+ i 5))) (set! acc (+ acc (at s i))))
+              (set! i (+ i 1)))
+            (return acc))))
+      (reassigned-len-alias ((xa-s-byte-at end))
+        (def f ((s (slice u8))) -> i64
+          (let* ((n i64 (len s)) (i i64 0) (acc i64 0))
+            (set! n 100)
+            (while (< i n) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (break-path ((xa-s-byte-at both))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0))
+            (while (< i (len s)) (set! i -5) (break))
+            (return (at s i)))))
+      (break-inside-shadow ((xa-s-byte-at both))
+        (def f ((s (slice u8))) -> i64
+          (let* ((j i64 0) (i i64 0))
+            (while (< i (len s))
+              (set! j 1000)
+              (let* ((j i64 0)) (break)))
+            (return (at s j)))))
+      (parallel-let-reads-outer ((xa-s-byte-at both))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 -5))
+            (let ((i i64 0) (c i64 (at s i))) (return c)))))
+      (u64-needs-eight ((xa-s-load-u64 end))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (< i (len s)) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 1)))
+            (return acc))))
+      (u64-overflowing-bound ((xa-s-load-u64 end))
+        (def f ((s (slice u8))) -> i64
+          (let* ((i i64 0) (acc i64 0))
+            (while (<= (+ i 8) (len s)) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 8)))
+            (return acc))))
+      (u64-unguarded-subtraction ((xa-s-load-u64 end))
+        (def f ((s (slice u8))) -> i64
+          (let* ((last i64 (- (len s) 8)) (i i64 0) (acc i64 0))
+            (while (<= i last) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 8)))
+            (return acc))))
+      (u64-word-loop ()
+        (def f ((s (slice u8))) -> i64
+          (let* ((n i64 (len s)) (i i64 0) (acc i64 0))
+            (if (>= n 8)
+              (let* ((last i64 (- n 8)))
+                (while (<= i last) (set! acc (bit-xor acc (load-u64 s i))) (set! i (+ i 8)))
+                (set! acc (bit-xor acc (load-u64 s last)))))
+            (return acc))))
+      (unsigned-needs-nonneg-len ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (u< i (len s)) (return (at s i)))
+          (return 0)))
+      (unsigned-single-compare ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (>= (len s) 0) (if (u< i (len s)) (return (at s i))))
+          (return 0)))
+      (and-guard ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (and (>= i 0) (< i (len s)) (= (at s i) 32)) (return 1))
+          (return 0)))
+      (or-early-return ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (or (< i 0) (>= i (len s))) (return 0))
+          (return (at s i))))
+      (or-short-circuit-keeps-end ((xa-s-byte-at end))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (or (< i 0) (= (at s i) 32)) (return 0))
+          (return 1)))
+      (not-guard ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (not (or (< i 0) (>= i (len s)))) (return (at s i)))
+          (return 0)))
+      (guard-then-let-init-read ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (or (< i 0) (>= i (len s))) (return 0))
+          (let* ((c i64 (at s i))) (return c))))
+      (const-index-len-alias ()
+        (def f ((s (slice u8))) -> i64
+          (let* ((n i64 (len s))) (if (>= n 1) (return (at s 0))))
+          (return 0)))
+      (forward-alias-guard ()
+        (def f ((s (slice u8)) (x i64)) -> i64
+          (let* ((a i64 x)) (if (and (>= a 0) (< a (len s))) (return (at s x))))
+          (return 0)))
+      (contradiction-shadow-keeps ((xa-s-byte-at end))
+        (def f ((s (slice u8)) (x i64)) -> i64
+          (if (<= x (len s))
+            (if (< x x)
+              (let* ((x i64 100)) (return (at s x)))))
+          (return 0)))
+      (expr-if-guard ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (return (if (< i (len s)) (if (>= i 0) (at s i) 0) 0))))
+      (clamped-start ()
+        (def f ((s (slice u8)) (start i64)) -> i64
+          (let* ((i i64 (if (< start 0) 0 start)) (acc i64 0))
+            (while (< i (len s)) (set! acc (+ acc (at s i))) (set! i (+ i 1)))
+            (return acc))))
+      (equal-length-transfer ()
+        (def f ((a (slice u8)) (b (slice u8))) -> i64
+          (let* ((n i64 (len a)) (i i64 0))
+            (if (!= n (len b)) (return 0))
+            (while (< i n) (if (!= (at a i) (at b i)) (return 0)) (set! i (+ i 1)))
+            (return 1))))
+      (checked-read-dominates ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((a i64 (at s i))) (return (+ a (at s i))))))
+      (wide-store-proves-minimum-length ((xa-s-load-u64 range))
+        (def f ((s (slice u8 mut)) (i i64) (j i64)) -> i64
+          (put-u64! s i 0)
+          (return (load-u64 s j))))
+      (checked-read-too-narrow ((xa-s-byte-at both) (xa-s-load-u64 end))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let* ((a i64 (at s i))) (return (+ a (load-u64 s i))))))
+      (checked-read-other-slice ((xa-s-byte-at both) (xa-s-byte-at end))
+        (def f ((s (slice u8)) (b (slice u8)) (i i64)) -> i64
+          (let* ((a i64 (at s i))) (return (+ a (at b i))))))
+      (checked-read-in-comparison ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (= (at s i) 0) (return 0))
+          (return (at s i))))
+      (parallel-let-does-not-teach-shadow ((xa-s-byte-at both) (xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((i i64 -1) (a i64 (at s i))) (return (+ a (at s i))))))
+      (conditional-read-does-not-dominate ((xa-s-byte-at both) (xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64) (flag i64)) -> i64
+          (let ((a i64 (if (= flag 0) 0 (at s i)))) (return (+ a (at s i))))))
+      (unchecked-read-does-not-teach ((xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((a i64 (at-unchecked s i))) (return (+ a (at s i))))))
+      (checked-read-reassigned-index ((xa-s-byte-at both) (xa-s-byte-at both))
+        (def f ((s (slice u8)) (i i64) (j i64)) -> i64
+          (let ((a i64 (at s i))) (set! i j) (return (+ a (at s i))))))
+      (nonnegative-scaled-index ()
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (< (len s) 8) (return -1))
+          (let* ((w i64 (shr i 6)) (off i64 (* w 8)))
+            (if (> off (- (len s) 8)) (return -1))
+            (return (load-u64 s off)))))
+      (scale-can-wrap ((xa-s-load-u64 neg))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (if (< (len s) 8) (return -1))
+          (let* ((w i64 (shr i 1)) (off i64 (* w 8)))
+            (if (> off (- (len s) 8)) (return -1))
+            (return (load-u64 s off)))))
+      (shift-count-mod64-can-be-zero ((xa-s-byte-at neg))
+        (def f ((s (slice u8)) (i i64)) -> i64
+          (let ((off i64 (shr i -64)))
+            (if (>= off (len s)) (return -1))
+            (return (at s off)))))
+      (put-index-proven ()
+        (def f ((d (slice u8 mut))) -> i64
+          (let* ((i i64 0))
+            (while (< i (len d)) (put! d i 0) (set! i (+ i 1)))
+            (return 0))))
+      (put-index-proven-dynamic-val ((xa-s-byte-put none))
+        (def f ((d (slice u8 mut)) (v i64)) -> i64
+          (let* ((i i64 0))
+            (while (< i (len d)) (put! d i v) (set! i (+ i 1)))
+            (return 0))))
+      (put-index-unproven ((xa-s-byte-put both))
+        (def f ((d (slice u8 mut)) (i i64)) -> i64
+          (put! d i 0)
+          (return 0))))
+    nil))
+
+;; Exercises unsigned compares, ctz, short-circuit and/or/not, break, and a checked load-u64 at (len, idx):
+;; returns 42 when every probe holds (traps to the exit-99 rt_prim_oob stub when idx + 8 is out of bounds).
+(def xa-sys-t-typed-s-ops-native (target len idx x out) !fs-rw
+  (let* ((routine (xa-air-rt-s-expand
+                    '(def s_ops ((bytes (slice u8)) (i i64) (x i64)) -> i64
+                       (if (not (u< 1 x)) (return 1))
+                       (if (u< x 1) (return 2))
+                       (if (not (u<= x x)) (return 3))
+                       (if (not (u> x 9223372036854775807)) (return 4))
+                       (if (u>= 0 x) (return 5))
+                       (if (!= (ctz (bit-and x 0)) 64) (return 6))
+                       (if (!= (ctz x) 0) (return 7))
+                       (if (!= (ctz (shl x 63)) 63) (return 8))
+                       (if (!= (ctz (bit-and x 96)) 5) (return 9))
+                       (if (and (u< i (len bytes)) (= 1 0) (= (at bytes 9223372036854775807) 0)) (return 10))
+                       (if (not (or (= 1 1) (= (at bytes 9223372036854775807) 0))) (return 11))
+                       (let* ((k i64 0) (hit i64 -1))
+                         (while (< k 100)
+                           (if (= k 37) (progn (set! hit k) (break)))
+                           (set! k (+ k 1)))
+                         (if (!= hit 37) (return 12))
+                         (if (!= k 37) (return 13)))
+                       (let* ((w i64 (load-u64 bytes i))
+                              (want i64 0)
+                              (k i64 7))
+                         (while (>= k 0)
+                           (set! want (bit-or (shl want 8) (at bytes (+ i k))))
+                           (set! k (- k 1)))
+                         (if (!= w want) (return 14)))
+                       (return 42))))
+         (m (xa-sys-t-typed-s-check-fn routine target '("rt_prim_oob" "rt_prim_oob" "rt_prim_oob" "rt_prim_oob") 4))
+         (labels (xa-sb-put "s_ops" (list "s_ops" nil 4) (map)))
+         (data (list (list 0 "ops_bytes")
+                     (list 48 (bytes-concat (list (bytes-byte 1) (bytes-byte 128) (bytes-byte 255) (bytes-byte 127)
+                                                  (bytes-byte 0) (bytes-byte 254) (bytes-byte 16) (bytes-byte 129)
+                                                  (bytes-byte 34) (bytes-byte 51) (bytes-byte 68) (bytes-byte 85)
+                                                  (bytes-byte 102) (bytes-byte 119) (bytes-byte 136) (bytes-byte 153))))
+                     (list 50) (list 0 "test_tc") (list 49 512)))
+         (entry-x64 (reverse (xa-asm nil
+                               (label "_start")
+                               (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                               (test-rr 0 0) (jcc "ne" "test_setup_failure")
+                               (lea-rip 7 "ops_bytes") (mov-ri 6 len) (mov-ri 2 idx) (mov-ri 1 x)
+                               (call "s_ops")
+                               (cmp-ri 0 42) (jcc "ne" "test_ret_mismatch")
+                               (mov-ri 7 42) (mov-ri 0 60) (syscall)
+                               (label "test_ret_mismatch") (mov-rr 7 0) (mov-ri 0 60) (syscall)
+                               (label "test_setup_failure") (mov-ri 7 98) (mov-ri 0 60) (syscall))))
+         (entry-a64 (xa-append-fast '((lbl "_start") (adr-lbl 28 "test_tc") (adr-lbl 0 "ops_bytes"))
+                      (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 1 len nil))
+                        (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 2 idx nil))
+                          (xa-append-fast (reverse (xa-be-a64-emit-imm64-onto 3 x nil))
+                            '((bl "s_ops") (cmp-i 0 42) (bcond "ne" "test_ret_mismatch")
+                              (movz 0 42 0) (movz 8 93 0) (svc 0)
+                              (lbl "test_ret_mismatch") (movz 8 93 0) (svc 0)))))))
+         (packed (xa-sys-t-typed-s-emit-elf target m labels entry-x64 entry-a64 data)))
+    (xa-write-elf-raw out packed)
+    "ok"))

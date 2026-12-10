@@ -1,0 +1,91 @@
+;; Wave-T18 Pillar B Stage-0 parse and runtime smoke test (docs/WAVE-T18-DESIGN.md Sections 3.1, 4.1, 10.3):
+;; verifies effect-parameterized traits, method effect validation, trailing impl effect arguments (without
+;; incrementing target arity or polluting forwarders), parameterized impl !e/:where headers, (dyn ...) type
+;; annotations, and pack-dyn rejection on evaluation.
+;; Run: stage0_vm tests/stage0_t18b_parse.aln '(main)'
+
+;; Section 3.1: effect-parameterized trait with declared !e, capability list, and default method.
+(trait (Store s !e)
+  (store-get ((x s) (k str)) -> (? str) !e)
+  (store-put ((x s) (k str) (v str)) -> s (!e !fs))
+  (def store-has ((x s) (k str)) -> bool !e (not (null (store-get x k)))))
+
+;; Supertrait passing an effect parameter.
+(trait (SubStore s !e) :super (Store s !e)
+  (sub-tag ((x s)) -> str !e))
+
+;; Concrete impl with omitted effect (pure).
+(impl (Store i64)
+  (def store-get ((x i64) (k str)) -> (? str) (cat (number-to-string x) (cat ":" k)))
+  (def store-put ((x i64) (k str) (v str)) -> i64 !fs x))
+
+;; Concrete impl with single trailing effect arg !fs (single target: Wave-T9C lowered name).
+(impl (Store str !fs)
+  (def store-get ((x str) (k str)) -> (? str) !fs (cat x (cat "/" k)))
+  (def store-put ((x str) (k str) (v str)) -> str !fs v))
+
+;; Concrete impl with list trailing effect arg (!io !fs).
+(impl (Store vec (!io !fs))
+  (def store-get ((x vec) (k str)) -> (? str) (!io !fs) (cat "vec:" k))
+  (def store-put ((x vec) (k str) (v str)) -> vec (!io !fs) x))
+
+;; Parameterized impl with !e and :where tail plus trailing effect argument.
+(impl (s !e :where (Store s !e)) (Store (pair s s) !e)
+  (def store-get ((x (pair s s)) (k str)) -> (? str) !e (store-get (car x) k))
+  (def store-put ((x (pair s s)) (k str) (v str)) -> (pair s s) (!e !fs) x))
+
+;; Multi-parameter effect trait: trailing !fs must not turn a 2-target impl into a 3-target impl.
+(trait (PairStore a b !e)
+  (pget ((x a) (y b)) -> str !e))
+
+(impl (PairStore i64 str !fs)
+  (def pget ((x i64) (y str)) -> str !fs (cat (number-to-string x) (cat "+" y))))
+
+;; Constrained generic headers with !e and list effect arguments in :where.
+(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e
+  (let ((v (store-get st k))) (if v v "")))
+
+(def (lookup-iofs a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs)
+  (let ((v (store-get st k))) (if v v "")))
+
+;; Section 4.1: object-safe trait, (dyn ...) type annotations, and pack-dyn (parses in def, errors when reached).
+(trait (Source s !e)
+  (read-key ((x s) (k str)) -> (? str) !e))
+
+(impl (Source i64)
+  (def read-key ((x i64) (k str)) -> (? str) (number-to-string x)))
+
+(impl (Source str !fs)
+  (def read-key ((x str) (k str)) -> (? str) !fs (cat x k)))
+
+(def total ((xs (list (dyn (Source !fs)))) (k str) (acc i64)) -> i64 !fs
+  (if (null xs) acc (total (cdr xs) k (+ acc (len k)))))
+
+(def dyn-assoc-annot ((x (dyn Source))) -> (? (dyn (Source !pure (= (Item) str))))
+  nil)
+
+(def mk-dyn-wrap ((x str)) -> (dyn (Source !fs))
+  (pack-dyn (Source !fs) x))
+
+;; Runs a quoted Stage-0 rejection check inside a fresh sandbox and returns the error tag and message.
+(def chk-sb-err (forms)
+  (let ((r (xa-jit-sandbox forms "run" '() "none" 67108864 10000000)))
+    (list (at r 0) (at r 1))))
+
+(def main ()
+  (list
+    (__xat_impl_store_i64_store_get 7 "a")
+    (__xat_impl_store_str_store_get "dir" "b")
+    (__xat_impl_store_vec_store_get #(1 2) "c")
+    (__xat_impl_store_pair_store_get (cons 9 0) "p")
+    (__xat_impl_9xpairstore__3xi64__3xstr__4xpget 3 "z")
+    (store-get "d" "k")
+    (pget 4 "q")
+    (lookup 5 "m")
+    (lookup-iofs #(1) "n")
+    (total nil "k" 11)
+    (dyn-assoc-annot nil)
+    (at (xa-try (lambda () (mk-dyn-wrap "d"))) 1)
+    (chk-sb-err '((trait (BadT s) (bm ((x s)) -> i64 !x)) (def run () 0)))
+    (chk-sb-err '((trait (BadT2 s !e) (bm ((x s)) -> i64 (!e !y))) (def run () 0)))
+    (chk-sb-err '((def run () (->> 1 (pack-dyn (Source !fs))))))))

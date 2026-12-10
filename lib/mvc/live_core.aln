@@ -1,0 +1,1004 @@
+;;; lib/mvc/live_core.aln -- AlienLive pure core: live tree, one HTML grammar, event schema, channels and wire bytes
+;;; 100% pure (--caps none --strict-types), wasm32-compatible. A LiveTree is a list of keyed regions holding keyed
+;;; slot fragments whose bodies are web.html SafeHtml. live-snapshot validates a tree against the closed live
+;;; grammar (the same tag, parent/child, ancestor, attribute and structural-id rules the browser applier enforces)
+;;; and renders it once into a LiveSnap that mvc.live_diff diffs. Events are checked against a compile-time
+;;; schema before any actor sees them; channels are HMAC-tagged per (uid, sid, mount, inst).
+
+(module mvc.live_core
+  (export
+    LIVE-MAX-REGIONS LIVE-MAX-SLOTS LIVE-MAX-SLOT-BYTES LIVE-MAX-REGION-BYTES LIVE-MAX-RENDER-BYTES
+    LIVE-MAX-PATCH-OPS LIVE-MAX-PATCH-BYTES LIVE-MAX-EVENT-BYTES LIVE-MAX-EVENT-FIELDS LIVE-DEFAULT-STATE-BYTES
+    LIVE-MAX-STATE-BYTES LIVE-DEFAULT-RENDER-BYTES LIVE-INT-MAX
+    LiveAttr LAttr LUrl LData LAria LFlag LOn LField
+    LiveFragment make-livefragment livefragment-key livefragment-tag livefragment-attrs livefragment-body
+    LiveRegion make-liveregion liveregion-key liveregion-tag liveregion-attrs liveregion-slots
+    LiveTree make-livetree livetree-regions
+    LiveBinding make-livebinding livebinding-tenant livebinding-uid livebinding-auth-epoch livebinding-inst livebinding-with-inst
+    livebinding-same-p
+    SnapSlot snapslot-key snapslot-tag snapslot-attrs snapslot-shell snapslot-body snapslot-doc snapslot-frag
+    SnapRegion snapregion-key snapregion-tag snapregion-attrs snapregion-shell snapregion-slots snapregion-doc
+    LiveSnap livesnap-regions livesnap-bytes livesnap-root livesnap-html live-snap-empty
+    LiveState make-livestate livestate-seq livestate-ev livestate-published livestate-snap livestate-bind livestate-aids
+    livestate-with-published
+    live-state-commit
+    LiveOp PatchReplace PatchAppend PatchPrepend PatchRemove PatchSetAttr PatchRegion LivePatchOp
+    LivePatch LivePatchOps LivePatchResync
+    LiveEvent make-liveevent liveevent-inst liveevent-aid liveevent-seq liveevent-action liveevent-fields
+    LiveReqCtx make-livereqctx livereqctx-uid livereqctx-role livereqctx-tenant livereqctx-auth-epoch livereqctx-now-unix
+    LiveFieldTy LStr LInt LBool LEnum
+    LiveActionSpec make-liveactionspec liveactionspec-name liveactionspec-fields
+    LiveSchema make-liveschema liveschema-actions live-schema-check
+    LiveErr LiveErrUnknownAction LiveErrField LiveErrTooLarge LiveErrStale LiveErrRate LiveErrTree LiveErrBinding
+    LiveErrExhausted LiveErrBad live-err-status live-err-msg
+    LiveAdmit AdmitRun AdmitCached AdmitStale AdmitWrongInst
+    live-key-valid-p live-mount-id live-mount-valid-p live-name-valid-p live-hex16-p live-target
+    live-tag-ok-p live-void-tag-p live-container-tag-p live-child-ok-p live-p-closing-p live-attr-ok-p live-raw-attr-ok-p
+    live-body-scan
+    live-render-slot live-render-shell live-render-region live-render-root live-tree-validate live-snapshot live-snapshot-from
+    live-region-content-frag live-shell-frag
+    live-event-parse live-event-check live-event-admit live-ev-str live-ev-int live-ev-bool
+    live-channel live-channel-ok-p live-gcra live-op->stream-op live-op-target
+    live-wire-event-body live-render-json live-framed-bytes live-ops-framed live-client-js live-client-ev-js)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import json :as json)
+  (import json_scan :as scan)
+  (import uri :as uri)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.ratelimit_core :as rlc)
+  (import mvc.core :as core)
+  (import mvc.types :as mt)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Budgets (per-mount overrides may only lower them)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most regions per tree.
+  (def LIVE-MAX-REGIONS () -> i64 16)
+  ;; Most slots per tree.
+  (def LIVE-MAX-SLOTS () -> i64 512)
+  ;; Largest rendered slot element.
+  (def LIVE-MAX-SLOT-BYTES () -> i64 65536)
+  ;; Largest rendered region element.
+  (def LIVE-MAX-REGION-BYTES () -> i64 262144)
+  ;; Largest render (the safehtml-to-fragment cap, so a top-container update always fits a fragment).
+  (def LIVE-MAX-RENDER-BYTES () -> i64 262144)
+  ;; Most ops of one committed patch.
+  (def LIVE-MAX-PATCH-OPS () -> i64 64)
+  ;; Largest aggregate framed (SSE data line) bytes of one patch.
+  (def LIVE-MAX-PATCH-BYTES () -> i64 262144)
+  ;; Largest event form body.
+  (def LIVE-MAX-EVENT-BYTES () -> i64 4096)
+  ;; Most payload fields of one event.
+  (def LIVE-MAX-EVENT-FIELDS () -> i64 8)
+  ;; Default per-mount :max-state-bytes.
+  (def LIVE-DEFAULT-STATE-BYTES () -> i64 32768)
+  ;; Largest per-mount :max-state-bytes.
+  (def LIVE-MAX-STATE-BYTES () -> i64 262144)
+  ;; Default per-mount :max-render-bytes.
+  (def LIVE-DEFAULT-RENDER-BYTES () -> i64 65536)
+  ;; 2^53 - 1: every LInt bound and every JavaScript-visible counter.
+  (def LIVE-INT-MAX () -> i64 9007199254740991)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed wrapper attribute. id, name and for are not expressible on wrappers (the key is the id). LOn renders
+  ;; data-lv-<kind>=action and LField data-lv-f-<field with _ mapped to -> = val.
+  (data LiveAttr (LAttr (name sym) (val str)) (LUrl (name sym) (url str)) (LData (suffix str) (val str))
+    (LAria (suffix str) (val str)) (LFlag (name sym) (on bool)) (LOn (kind sym) (action str)) (LField (field str) (val str)))
+
+  ;; One keyed element: rendered as <tag id="u-lv-<key>" attrs...>body</tag>.
+  (struct LiveFragment (key str) (tag sym) (attrs (list LiveAttr)) (body html/SafeHtml))
+
+  ;; A keyed container of ordered keyed fragments (a table region renders its slots inside one bare tbody).
+  (struct LiveRegion (key str) (tag sym) (attrs (list LiveAttr)) (slots (list LiveFragment)))
+
+  ;; The whole view: regions inside one implicit top container <div id="u-lv--top">.
+  (struct LiveTree (regions (list LiveRegion)))
+
+  ;; Authoritative binding of a session, re-checked at mount, event, render, grant and attach.
+  (struct LiveBinding (tenant str) (uid i64) (auth-epoch i64) (inst str))
+
+  ;; Rendered slot and the inputs that validated it. Keep the source SafeHtml, not just its bytes, for reuse:
+  ;; SafeHtml carries composition metadata that can affect the builder's embed checks.
+  (struct SnapSlot (key str) (tag sym) (attrs (list LiveAttr)) (shell str) (body str) (doc html/SafeHtml)
+    (frag html/SafeHtmlFragment) (parent sym) (source html/SafeHtml) (source-bounded bool) (ids (list str)))
+
+  ;; One rendered region: key, tag, attributes, canonical shell bytes, rendered slots and the region element.
+  (struct SnapRegion (key str) (tag sym) (attrs (list LiveAttr)) (shell str) (slots (list SnapSlot)) (doc html/SafeHtml))
+
+  ;; Committed regions and their total bytes. The root is assembled on demand; the schema guards slot reuse.
+  (struct LiveSnap (regions (list SnapRegion)) (bytes i64) (schema (? LiveSchema)))
+
+  ;; Framework envelope kept beside the app's typed state in the session actor; aids holds the last <= 16 committed
+  ;; action ids with their (ev, seq), newest first.
+  (struct LiveState (seq i64) (ev i64) (published i64) (snap LiveSnap) (bind LiveBinding)
+    (aids (list (pair str (pair i64 i64)))))
+
+  ;; Closed patch grammar: every payload is a SafeHtmlFragment; a key of "" names the top container.
+  (data LiveOp
+    (PatchReplace (key str) (frag html/SafeHtmlFragment))
+    (PatchAppend (region str) (frag html/SafeHtmlFragment))
+    (PatchPrepend (region str) (frag html/SafeHtmlFragment))
+    (PatchRemove (key str))
+    (PatchSetAttr (key str) (shell html/SafeHtmlFragment))
+    (PatchRegion (key str) (frag html/SafeHtmlFragment)))
+
+  ;; Alias of the op grammar.
+  (type LivePatchOp LiveOp)
+
+  ;; A bounded op list with its aggregate framed bytes, or a deterministic resync (publish nothing, advance seq).
+  (data LivePatch (LivePatchOps (ops (list LiveOp)) (framed-bytes i64)) (LivePatchResync))
+
+  ;; Raw inbound event: incarnation, action id, sequence, action name and payload fields.
+  (struct LiveEvent (inst str) (aid str) (seq i64) (action str) (fields (list (pair str str))))
+
+  ;; Read-only request snapshot handed to :handle (from the fresh per-request MvcCtx).
+  (struct LiveReqCtx (uid i64) (role sym) (tenant str) (auth-epoch i64) (now-unix i64))
+
+  ;; Field type of the compile-time event schema.
+  (data LiveFieldTy (LStr (max-bytes i64)) (LInt (lo i64) (hi i64)) (LBool) (LEnum (choices (list str))))
+
+  ;; One action of the schema with its ordered typed fields.
+  (struct LiveActionSpec (name str) (fields (list (pair str LiveFieldTy))))
+
+  ;; The whole event whitelist of a view.
+  (struct LiveSchema (actions (list LiveActionSpec)))
+
+  ;; Typed live failure (live-err-status gives its HTTP status).
+  (data LiveErr (LiveErrUnknownAction) (LiveErrField (name str)) (LiveErrTooLarge) (LiveErrStale (ev i64))
+    (LiveErrRate (retry-after-s i64)) (LiveErrTree (why str)) (LiveErrBinding) (LiveErrExhausted) (LiveErrBad (why str)))
+
+  ;; Outcome of the session's ordered incarnation, action-id and sequence checks.
+  (data LiveAdmit (AdmitRun) (AdmitCached (ev i64) (seq i64)) (AdmitStale (ev i64)) (AdmitWrongInst))
+
+  ;; HTTP status of a live error.
+  (def live-err-status ((e LiveErr)) -> i64
+    (match e
+      ((LiveErrUnknownAction) 422) ((LiveErrField _) 422) ((LiveErrTooLarge) 413) ((LiveErrStale _) 409)
+      ((LiveErrRate _) 429) ((LiveErrTree _) 500) ((LiveErrBinding) 404) ((LiveErrExhausted) 503) ((LiveErrBad _) 400)))
+
+  ;; Short diagnostic text of a live error.
+  (def live-err-msg ((e LiveErr)) -> str
+    (match e
+      ((LiveErrUnknownAction) "unknown action") ((LiveErrField n) (cat "bad field " n)) ((LiveErrTooLarge) "too large")
+      ((LiveErrStale v) (cat "stale ev " (str v))) ((LiveErrRate s) (cat "rate " (str s))) ((LiveErrTree w) w)
+      ((LiveErrBinding) "binding") ((LiveErrExhausted) "exhausted") ((LiveErrBad w) w)))
+
+  ;; True iff two bindings agree on tenant, uid and epoch (the incarnation is checked by the session).
+  (def livebinding-same-p ((a LiveBinding) (b LiveBinding)) -> bool
+    (and (equal (livebinding-tenant a) (livebinding-tenant b)) (fx= (livebinding-uid a) (livebinding-uid b))
+         (fx= (livebinding-auth-epoch a) (livebinding-auth-epoch b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Names, keys and ids
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s[i..n) holds only bytes accepted by kind: 0 [a-z0-9_], 1 [a-z0-9_-], 2 [0-9a-f], 3 [a-z0-9-].
+  (def- bytes-ok-p ((s str) (i i64) (n i64) (kind i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((b (byte s i)) (lo (and (fx>= b 97) (fx<= b 122))) (dg (and (fx>= b 48) (fx<= b 57))))
+        (and (cond ((fx= kind 2) (or dg (and (fx>= b 97) (fx<= b 102))))
+                   ((fx= kind 3) (or lo dg (fx= b 45)))
+                   (t (or lo dg (fx= b 95) (and (fx= kind 1) (fx= b 45)))))
+             (bytes-ok-p s (fx+ i 1) n kind)))))
+
+  ;; True iff key matches ^[a-z0-9_]{1,48}$ (its wire id u-lv-<key> never equals u-lv--top).
+  (def live-key-valid-p ((k str)) -> bool
+    (and (fx>= (len k) 1) (fx<= (len k) 48) (bytes-ok-p k 0 (len k) 0)))
+
+  ;; True iff a mount id matches ^[a-z0-9_]{1,16}$.
+  (def live-mount-valid-p ((m str)) -> bool
+    (and (fx>= (len m) 1) (fx<= (len m) 16) (bytes-ok-p m 0 (len m) 0)))
+
+  ;; True iff s matches ^[a-z][a-z0-9_]{0,31}$ (action, field and control names).
+  (def live-name-valid-p ((s str)) -> bool
+    (and (fx>= (len s) 1) (fx<= (len s) 32) (fx>= (byte s 0) 97) (fx<= (byte s 0) 122) (bytes-ok-p s 1 (len s) 0)))
+
+  ;; True iff s is exactly 16 lowercase hex characters.
+  (def live-hex16-p ((s str)) -> bool (and (fx= (len s) 16) (bytes-ok-p s 0 16 2)))
+
+  ;; Lowercase byte of b with - mapped to _ (the mount-id rule).
+  (def- mount-byte ((b i64)) -> i64
+    (cond ((and (fx>= b 65) (fx<= b 90)) (fx+ b 32)) ((fx= b 45) 95) (t b)))
+
+  ;; Mount id of a view name: lowercase with - mapped to _ (mvc.router applies the same rule).
+  (def live-mount-id ((name str)) -> str (mount-loop name 0 (strbuf-new (len name))))
+
+  ;; Byte loop of live-mount-id.
+  (def- mount-loop ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s)) (strbuf-to-str sb) (mount-loop s (fx+ i 1) (strbuf-push-byte! sb (mount-byte (byte s i))))))
+
+  ;; Wire id of a key: u-lv-<key>, or u-lv--top for the top container ("").
+  (def live-target ((key str)) -> str (if (equal key "") "u-lv--top" (cat "u-lv-" key)))
+
+  ;; True iff v matches ^u-[a-z0-9_-]{1,64}$ and does not start with u-lv- (app ids, label for values).
+  (def- app-id-p ((v str)) -> bool
+    (and (fx>= (len v) 3) (fx<= (len v) 66) (string-eq-at v 0 "u-") (bytes-ok-p v 2 (len v) 1) (not (string-eq-at v 0 "u-lv-"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. The live HTML grammar (one grammar, server and browser)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Body tags: html-tag-allowed-p minus html, head, body, title, meta and link (the browser's G).
+  (def live-tag-ok-p ((t0 sym)) -> bool
+    (and (html/html-tag-allowed-p t0) (case t0 ((html head body title meta link) nil) (else t))))
+
+  ;; Void body tags (never pushed by the scanner, never wrappers).
+  (def live-void-tag-p ((t0 sym)) -> bool (case t0 ((input img br hr) t) (else nil)))
+
+  ;; Region container tags (the top container is always div); a table region renders a bare tbody content node.
+  (def live-container-tag-p ((t0 sym)) -> bool
+    (and (live-tag-ok-p t0)
+         (case t0 ((div section article aside nav main header footer ul ol dl select fieldset details table) t) (else nil))))
+
+  ;; The HTML Standard's p-closing start tags (in-body insertion mode), refused below an open p or heading.
+  (def live-p-closing-p ((t0 sym)) -> bool
+    (case t0
+      ((address article aside blockquote center details dialog dir div dl fieldset figcaption figure footer header
+        hgroup main menu nav ol p search section summary ul h1 h2 h3 h4 h5 h6 pre listing form plaintext table hr
+        xmp li dd dt) t)
+      (else nil)))
+
+  ;; True iff tag is p or a heading.
+  (def- phrasing-closer-p ((t0 sym)) -> bool (case t0 ((p h1 h2 h3 h4 h5 h6) t) (else nil)))
+
+  ;; Canonical parent and child tags: child-requires-parent and parent-restricts-children, one table everywhere.
+  (def live-child-ok-p ((parent sym) (child sym)) -> bool
+    (and (case child
+           ((tr) (case parent ((tbody thead tfoot) t) (else nil)))
+           ((td th) (eq parent 'tr))
+           ((tbody thead tfoot caption) (eq parent 'table))
+           ((li) (case parent ((ul ol) t) (else nil)))
+           ((option) (case parent ((select optgroup) t) (else nil)))
+           ((optgroup) (eq parent 'select))
+           ((dt dd) (eq parent 'dl))
+           (else t))
+         (case parent
+           ((table) (case child ((caption thead tbody tfoot) t) (else nil)))
+           ((tbody thead tfoot) (eq child 'tr))
+           ((tr) (case child ((td th) t) (else nil)))
+           ((select) (case child ((option optgroup) t) (else nil)))
+           ((optgroup) (eq child 'option))
+           ((option) nil)
+           (else (not (or (live-void-tag-p parent) (html/html-rcdata-tag-p parent)))))))
+
+  ;; True iff non-whitespace text directly under tag would be foster-parented or dropped by the parser.
+  (def- text-strict-p ((t0 sym)) -> bool (case t0 ((table thead tbody tfoot tr select optgroup) t) (else nil)))
+
+  ;; Plain attribute names of the live set A (a subset of the SSR set without id, name, for, charset, content and the
+  ;; navigation-only target, rel, method, autocomplete, loading, width, height and autofocus) plus booleans.
+  (def- plain-attr-p ((a sym)) -> bool
+    (case a
+      ((class role title alt type value placeholder colspan rowspan scope min max step maxlength rows cols lang
+        disabled checked selected readonly required multiple open) t)
+      (else nil)))
+
+  ;; True iff u is a URL html-safe-url keeps unchanged (no javascript:, data:, // or control bytes).
+  (def- url-ok-p ((u str)) -> bool (and (fx> (len u) 0) (equal (html/html-safe-url u) u)))
+
+  ;; True iff a data- suffix starting with lv- names a framework event or field attribute.
+  (def- lv-data-ok-p ((suf str)) -> bool
+    (or (equal suf "lv-click") (equal suf "lv-change") (equal suf "lv-submit")
+        (and (fx>= (len suf) 6) (fx<= (len suf) 37) (string-eq-at suf 0 "lv-f-")
+             (fx>= (byte suf 5) 97) (fx<= (byte suf 5) 122) (bytes-ok-p suf 6 (len suf) 3))))
+
+  ;; True iff raw attribute name=val is legal on tag inside a slot body or (structural) on a framework wrapper.
+  (def live-raw-attr-ok-p ((tag sym) (name str) (val str) (structural bool)) -> bool
+    (cond
+      ((equal name "id")
+       (if structural (and (string-eq-at val 0 "u-lv-") (or (equal val "u-lv--top") (live-key-valid-p (sub val 5 (len val)))))
+         (app-id-p val)))
+      ((equal name "name")
+       (and (case tag ((input select textarea button) t) (else nil)) (fx>= (len val) 3) (string-eq-at val 0 "u-")
+            (live-name-valid-p (sub val 2 (len val)))))
+      ((equal name "for") (and (eq tag 'label) (app-id-p val)))
+      ((equal name "href") (and (eq tag 'a) (url-ok-p val)))
+      ((equal name "src") (and (eq tag 'img) (url-ok-p val)))
+      ((string-eq-at name 0 "data-")
+       (let ((suf (sub name 5 (len name))))
+         (if (string-eq-at name 0 "data-lv-") (and structural (lv-data-ok-p suf)) (html/html-safe-suffix-p suf))))
+      ((string-eq-at name 0 "aria-") (html/html-safe-suffix-p (sub name 5 (len name))))
+      (t (and (plain-attr-p (sym name)) (html/html-patch-attr-ok-p tag name val)))))
+
+  ;; True iff a typed wrapper attribute is legal on tag (schema membership of LOn and LField is checked by the tree).
+  (def live-attr-ok-p ((tag sym) (a LiveAttr)) -> bool
+    (match a
+      ((LAttr n v) (and (plain-attr-p n) (not (html/html-bool-attr-p n)) (html/html-patch-attr-ok-p tag (str n) v)))
+      ((LUrl n u) (or (and (eq n 'href) (eq tag 'a) (url-ok-p u)) (and (eq n 'src) (eq tag 'img) (url-ok-p u))))
+      ((LData s _) (and (html/html-safe-suffix-p s) (not (string-eq-at s 0 "lv-")) (not (equal s "lv"))))
+      ((LAria s _) (html/html-safe-suffix-p s))
+      ((LFlag n _) (and (plain-attr-p n) (html/html-bool-attr-p n) (html/html-patch-attr-ok-p tag (str n) "")))
+      ((LOn k act) (and (case k ((click change submit) t) (else nil)) (live-name-valid-p act)))
+      ((LField f _) (live-name-valid-p f))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Slot-body scan (open-element stack over canonical SSR markup)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scanner state: open elements (seeded with the slot wrapper), open p/heading, a, button and form counts, and the
+  ;; app ids seen so far.
+  (struct ScanSt (stack (list sym)) (ph i64) (na i64) (nb i64) (nf i64) (ids (list str)))
+
+  ;; Counter delta of opening (d = 1) or closing (d = -1) tag t0.
+  (def- scan-count ((st ScanSt) (t0 sym) (d i64)) -> ScanSt
+    (make-scanst (scanst-stack st) (if (phrasing-closer-p t0) (fx+ (scanst-ph st) d) (scanst-ph st))
+      (if (eq t0 'a) (fx+ (scanst-na st) d) (scanst-na st)) (if (eq t0 'button) (fx+ (scanst-nb st) d) (scanst-nb st))
+      (if (eq t0 'form) (fx+ (scanst-nf st) d) (scanst-nf st)) (scanst-ids st)))
+
+  ;; True iff s[i..e) is entirely ASCII whitespace.
+  (def- ws-only-p ((s str) (i i64) (e i64)) -> bool
+    (if (fx>= i e) t (let ((b (byte s i))) (and (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12)) (ws-only-p s (fx+ i 1) e)))))
+
+  ;; True iff b is [a-z0-9] (or - when dash is set).
+  (def- name-byte-p ((b i64) (dash bool)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (and dash (fx= b 45))))
+
+  ;; End of the run of bytes of kind (0 tag-name [a-z0-9], 3 attribute-name [a-z0-9-]) starting at i.
+  (def- run-end ((s str) (i i64) (n i64) (kind i64)) -> i64
+    (if (and (fx< i n) (name-byte-p (byte s i) (fx= kind 3))) (run-end s (fx+ i 1) n kind) i))
+
+  ;; Attributes of the start tag of tag at i: (index after ">" . ids) or Err; structural selects the wrapper rules.
+  (def- scan-attrs ((s str) (i i64) (n i64) (tag sym) (ids (list str)) (structural bool)) -> (res/Result (pair i64 (list str)) str)
+    (cond
+      ((fx>= i n) (res/Err "live-body: unterminated start tag"))
+      ((fx= (byte s i) 62) (res/Ok (cons (fx+ i 1) ids)))
+      ((not (fx= (byte s i) 32)) (res/Err "live-body: malformed start tag"))
+      (t
+       (let* ((ns (fx+ i 1)) (ne (run-end s ns n 3)) (name (sub s ns ne)))
+         (cond
+           ((fx= ne ns) (res/Err "live-body: malformed attribute"))
+           ((and (fx< (fx+ ne 1) n) (fx= (byte s ne) 61) (fx= (byte s (fx+ ne 1)) 34))
+            (let ((q (bytes-find-byte s (fx+ ne 2) 34)))
+              (if (fx< q 0) (res/Err "live-body: unterminated attribute")
+                (let ((val (sub s (fx+ ne 2) q)))
+                  (if (not (live-raw-attr-ok-p tag name val structural)) (res/Err (cat "live-body: attribute " name " refused on " (str tag)))
+                    (scan-attrs s (fx+ q 1) n tag (if (and (equal name "id") (not structural)) (cons val ids) ids) structural))))))
+           ((and (html/html-bool-attr-p (sym name)) (live-raw-attr-ok-p tag name "" structural))
+            (scan-attrs s ne n tag ids structural))
+           (t (res/Err (cat "live-body: attribute " name " refused on " (str tag)))))))))
+
+  ;; Start tag t0 under the current stack: tag, parent/child and ancestor rules.
+  (def- start-ok ((st ScanSt) (t0 sym)) -> str
+    (let ((parent (car (scanst-stack st))))
+      (cond
+        ((not (live-tag-ok-p t0)) (cat "live-body: tag " (str t0) " refused"))
+        ((not (live-child-ok-p parent t0)) (cat "live-body: " (str t0) " under " (str parent)))
+        ((and (fx> (scanst-ph st) 0) (live-p-closing-p t0)) (cat "live-body: " (str t0) " below an open p or heading"))
+        ((and (eq t0 'a) (fx> (fx+ (scanst-na st) (scanst-nb st)) 0)) "live-body: nested a")
+        ((and (eq t0 'button) (fx> (scanst-nb st) 0)) "live-body: nested button")
+        ((and (eq t0 'form) (fx> (scanst-nf st) 0)) "live-body: nested form")
+        ((fx>= (len (scanst-stack st)) 120) "live-body: depth")
+        (t ""))))
+
+  ;; The scan loop: text runs, end tags (must close the innermost element, never the wrapper) and start tags.
+  (def- scan-loop ((s str) (i i64) (n i64) (st ScanSt)) -> (res/Result ScanSt str)
+    (cond
+      ((fx>= i n) (if (null (cdr (scanst-stack st))) (res/Ok st) (res/Err "live-body: unclosed element")))
+      ((not (fx= (byte s i) 60))
+       (let* ((j (bytes-find-byte s i 60)) (e (if (fx< j 0) n j)))
+         (if (and (text-strict-p (car (scanst-stack st))) (not (ws-only-p s i e))) (res/Err "live-body: text inside table or select structure")
+           (scan-loop s e n st))))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+       (let* ((ne (run-end s (fx+ i 2) n 0)) (top (car (scanst-stack st))))
+         (if (or (null (cdr (scanst-stack st))) (fx>= ne n) (not (fx= (byte s ne) 62)) (not (equal (sub s (fx+ i 2) ne) (str top))))
+           (res/Err "live-body: mismatched end tag")
+           (scan-loop s (fx+ ne 1) n (scan-count (scanst-with-stack st (cdr (scanst-stack st))) top -1)))))
+      (t
+       (let* ((ne (run-end s (fx+ i 1) n 0)) (t0 (sym (sub s (fx+ i 1) ne))) (why (if (fx= ne (fx+ i 1)) "live-body: markup refused" (start-ok st t0))))
+         (if (not (equal why "")) (res/Err why)
+           (match (scan-attrs s ne n t0 (scanst-ids st) nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r)
+              (let ((st1 (scanst-with-ids st (cdr r))))
+                (scan-loop s (car r) n (if (live-void-tag-p t0) st1 (scan-count (scanst-with-stack st1 (cons t0 (scanst-stack st1))) t0 1)))))))))))
+
+  ;; Scan a serialized slot body rendered inside a wrapper element of tag wrapper: Ok with the app ids it declares,
+  ;; or Err naming the first violation of the live grammar.
+  (def live-body-scan ((wrapper sym) (bytes str)) -> (res/Result (list str) str)
+    (match (scan-loop bytes 0 (len bytes) (scan-count (make-scanst (list wrapper) 0 0 0 0 nil) wrapper 1))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st) (res/Ok (scanst-ids st)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Rendering and validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Data suffix of an LField: lv-f-<field with _ mapped to ->.
+  (def- field-suffix ((f str)) -> str (cat "lv-f-" (dash-loop f 0 (strbuf-new (len f)))))
+
+  ;; f with _ mapped to -.
+  (def- dash-loop ((f str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len f)) (strbuf-to-str sb) (dash-loop f (fx+ i 1) (strbuf-push-byte! sb (if (fx= (byte f i) 95) 45 (byte f i))))))
+
+  ;; Emit typed wrapper attributes on the pending start tag.
+  (def- emit-attrs ((b html/SafeHtmlBuilder) (as (list LiveAttr))) -> html/SafeHtmlBuilder
+    (if (null as) b
+      (emit-attrs
+        (match (car as)
+          ((LAttr n v) (html/html-sb-attr b n v)) ((LUrl n u) (html/html-sb-attr-url b n u))
+          ((LData s v) (html/html-sb-data b s v)) ((LAria s v) (html/html-sb-aria b s v)) ((LFlag n on) (html/html-sb-bool b n on))
+          ((LOn k act) (html/html-sb-data b (cat "lv-" (str k)) act)) ((LField f v) (html/html-sb-data b (field-suffix f) v)))
+        (cdr as))))
+
+  ;; Builder opened at <tag id="u-lv-<key>" attrs>.
+  (def- open-keyed ((b html/SafeHtmlBuilder) (tag sym) (key str) (attrs (list LiveAttr))) -> html/SafeHtmlBuilder
+    (html/html-sb-end-open (emit-attrs (html/html-sb-attr-id (html/html-sb-open b tag) (cat "lv-" key)) attrs)))
+
+  ;; Finished document or LiveErrTree.
+  (def- finish ((b html/SafeHtmlBuilder) (what str)) -> (res/Result html/SafeHtml LiveErr)
+    (match (html/html-sb-finish-checked b) ((res/Ok d) (res/Ok d)) ((res/Err e) (res/Err (LiveErrTree (cat what ": " e))))))
+
+  ;; Fragment of a document or LiveErrTree.
+  (def- to-frag ((d html/SafeHtml)) -> (res/Result html/SafeHtmlFragment LiveErr)
+    (match (html/safehtml-to-fragment d) ((res/Ok f) (res/Ok f)) ((res/Err e) (res/Err (LiveErrTree e)))))
+
+  ;; <tag id="u-lv-<key>" attrs>body</tag> within the slot byte cap.
+  (def live-render-slot ((f LiveFragment)) -> (res/Result html/SafeHtml LiveErr)
+    (let ((b (open-keyed (html/html-builder-new-with-limit (LIVE-MAX-SLOT-BYTES)) (livefragment-tag f) (livefragment-key f) (livefragment-attrs f))))
+      (match (html/html-sb-embed-checked b (livefragment-body f))
+        ((res/Err e) (res/Err (LiveErrTree (cat "slot " (livefragment-key f) ": " e))))
+        ((res/Ok b1) (finish (html/html-sb-close b1) (cat "slot " (livefragment-key f)))))))
+
+  ;; Shell <tag id="u-lv-<key>" attrs></tag> (the PatchSetAttr payload and the canonical attribute string).
+  (def live-render-shell ((tag sym) (key str) (attrs (list LiveAttr))) -> (res/Result html/SafeHtml LiveErr)
+    (finish (html/html-sb-close (open-keyed (html/html-builder-new-with-limit 65536) tag key attrs)) (cat "shell " key)))
+
+  ;; Builder with every document of docs embedded in order.
+  (def- embed-all ((b html/SafeHtmlBuilder) (docs (list html/SafeHtml))) -> (res/Result html/SafeHtmlBuilder LiveErr)
+    (if (null docs) (res/Ok b)
+      (match (html/html-sb-embed-checked b (car docs))
+        ((res/Err e) (res/Err (LiveErrTree (cat "embed: " e))))
+        ((res/Ok b1) (embed-all b1 (cdr docs))))))
+
+  ;; Embed validated slot documents in order without allocating an intermediate list of documents.
+  (def- embed-slots ((b html/SafeHtmlBuilder) (slots (list SnapSlot))) -> (res/Result html/SafeHtmlBuilder LiveErr)
+    (if (null slots) (res/Ok b)
+      (match (html/html-sb-embed-checked b (snapslot-doc (car slots)))
+        ((res/Err e) (res/Err (LiveErrTree (cat "embed: " e))))
+        ((res/Ok b1) (embed-slots b1 (cdr slots))))))
+
+  ;; Region element: <tag id attrs>[<tbody>]slot docs[</tbody>]</tag> within the region byte cap.
+  (def- region-doc ((tag sym) (key str) (attrs (list LiveAttr)) (slots (list SnapSlot))) -> (res/Result html/SafeHtml LiveErr)
+    (let* ((b0 (open-keyed (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) tag key attrs))
+           (b1 (if (eq tag 'table) (html/html-sb-end-open (html/html-sb-open b0 'tbody)) b0)))
+      (match (embed-slots b1 slots)
+        ((res/Err e) (res/Err e))
+        ((res/Ok b2) (finish b2 (cat "region " key))))))
+
+  ;; The content of a region update: its slot elements concatenated (a table region's rows).
+  (def live-region-content-frag ((r SnapRegion)) -> (res/Result html/SafeHtmlFragment LiveErr)
+    (match (embed-slots (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) (snapregion-slots r))
+      ((res/Err e) (res/Err e))
+      ((res/Ok b) (match (finish b "region content") ((res/Err e) (res/Err e)) ((res/Ok d) (to-frag d))))))
+
+  ;; Fragment of the shell of tag/key/attrs.
+  (def live-shell-frag ((tag sym) (key str) (attrs (list LiveAttr))) -> (res/Result html/SafeHtmlFragment LiveErr)
+    (match (live-render-shell tag key attrs) ((res/Err e) (res/Err e)) ((res/Ok d) (to-frag d))))
+
+  ;; True iff action name a is in schema s.
+  (def- action-in-p ((as (list LiveActionSpec)) (a str)) -> bool
+    (and (not (null as)) (or (equal (liveactionspec-name (car as)) a) (action-in-p (cdr as) a))))
+
+  ;; True iff field f belongs to some action of the schema.
+  (def- field-in-p ((as (list LiveActionSpec)) (f str)) -> bool
+    (and (not (null as)) (or (not (null (assoc-ty (liveactionspec-fields (car as)) f))) (field-in-p (cdr as) f))))
+
+  ;; Type of field f in fs, or nil.
+  (def- assoc-ty ((fs (list (pair str LiveFieldTy))) (f str)) -> (? LiveFieldTy)
+    (cond ((null fs) nil) ((equal (car (car fs)) f) (cdr (car fs))) (t (assoc-ty (cdr fs) f))))
+
+  ;; "" when every wrapper attribute of as is legal on tag and names the schema, else the reason.
+  (def- attrs-why ((tag sym) (as (list LiveAttr)) (s LiveSchema)) -> str
+    (if (null as) ""
+      (let ((a (car as)) (acts (liveschema-actions s)))
+        (cond
+          ((not (live-attr-ok-p tag a)) (cat "attribute refused on " (str tag)))
+          ((match a ((LOn _ act) (not (action-in-p acts act))) ((LField f _) (not (field-in-p acts f))) (_ nil))
+           "attribute names an action or field outside the schema")
+          (t (attrs-why tag (cdr as) s))))))
+
+  ;; Claims for this render, with an index of old slots only if the positional lookup has missed.
+  (struct VAcc (keys (map str bool)) (ids (map str bool)) (slots i64) (bytes i64)
+    (old-index (? (map str SnapSlot))))
+
+  ;; acc with every app id of ids added, or nil when one repeats.
+  (def- add-ids ((acc VAcc) (ids (list str))) -> (? VAcc)
+    (cond ((null ids) acc) ((has (vacc-ids acc) (car ids)) nil)
+          (t (add-ids (vacc-with-ids acc (put (vacc-ids acc) (car ids) t)) (cdr ids)))))
+
+  ;; acc with key k claimed, or nil when invalid or repeated.
+  (def- add-key ((acc VAcc) (k str)) -> (? VAcc)
+    (if (or (not (live-key-valid-p k)) (has (vacc-keys acc) k)) nil (vacc-with-keys acc (put (vacc-keys acc) k t))))
+
+  ;; Capture the shell from the slot's render, whose checked body was embedded verbatim between the two tags.
+  (def- slot-shell ((d html/SafeHtml) (tag sym) (body str)) -> str
+    (let ((bytes (html/safehtml-bytes d)))
+      (if (fx= (len body) 0) bytes
+        (let* ((end (len bytes)) (close (fx- end (fx+ 3 (len (str tag))))))
+          (cat (sub bytes 0 (fx- close (len body))) (sub bytes close end))))))
+
+  ;; Render a validated slot once and retain its app ids for the next render's uniqueness check.
+  (def- snap-slot-render ((f LiveFragment) (parent sym) (body str) (ids (list str))) -> (res/Result SnapSlot LiveErr)
+    (match (live-render-slot f)
+      ((res/Err e) (res/Err e))
+      ((res/Ok d)
+       (match (to-frag d)
+         ((res/Err e) (res/Err e))
+         ((res/Ok fr)
+          (let ((tag (livefragment-tag f)) (src (livefragment-body f)))
+            ;; A checked live body has no script ids or deferred page. Its only potentially deep field is chunks.
+            (res/Ok (make-snapslot (livefragment-key f) tag (livefragment-attrs f) (slot-shell d tag body)
+                                  body d fr parent src (fx<= (len (html/safehtml-chunks-list src)) 500) ids))))))))
+
+  ;; Check local grammar before claiming app ids or rendering a new slot.
+  (def- check-slot ((f LiveFragment) (parent sym) (s LiveSchema) (body str)) -> (res/Result (list str) LiveErr)
+    (let* ((tag (livefragment-tag f)) (k (livefragment-key f)) (why (attrs-why tag (livefragment-attrs f) s)))
+      (cond
+        ((or (not (live-tag-ok-p tag)) (live-void-tag-p tag) (html/html-rcdata-tag-p tag) (not (live-child-ok-p parent tag)))
+         (res/Err (LiveErrTree (cat "slot tag " (str tag) " refused under " (str parent)))))
+        ((not (equal why "")) (res/Err (LiveErrTree (cat "slot " k ": " why))))
+        ((fx> (len body) (LIVE-MAX-SLOT-BYTES)) (res/Err (LiveErrTree (cat "slot " k " too large"))))
+        (t (match (live-body-scan tag body)
+             ((res/Err e) (res/Err (LiveErrTree (cat "slot " k ": " e))))
+             ((res/Ok ids) (res/Ok ids)))))))
+
+  ;; Compare the fixed-size fields of a wrapper attribute without a generic structural comparison.
+  (def- same-attr-p ((a LiveAttr) (b LiveAttr)) -> bool
+    (or (eq a b)
+        (match a
+          ((LAttr n v) (match b ((LAttr m w) (and (eq n m) (equal v w))) (_ nil)))
+          ((LUrl n v) (match b ((LUrl m w) (and (eq n m) (equal v w))) (_ nil)))
+          ((LData n v) (match b ((LData m w) (and (equal n m) (equal v w))) (_ nil)))
+          ((LAria n v) (match b ((LAria m w) (and (equal n m) (equal v w))) (_ nil)))
+          ((LFlag n v) (match b ((LFlag m w) (and (eq n m) (eq v w))) (_ nil)))
+          ((LOn n v) (match b ((LOn m w) (and (eq n m) (equal v w))) (_ nil)))
+          ((LField n v) (match b ((LField m w) (and (equal n m) (equal v w))) (_ nil))))))
+
+  ;; Walk the attribute list explicitly so even very long lists of non-emitting attributes are safe to compare.
+  (def- same-attrs-p ((as (list LiveAttr)) (bs (list LiveAttr))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs)) (same-attr-p (car as) (car bs)) (same-attrs-p (cdr as) (cdr bs)))))
+
+  ;; Match a key from the same schema only if its render and validation inputs still agree.
+  (def- reuse-slot-p ((o SnapSlot) (f LiveFragment) (parent sym)) -> bool
+    (let ((body (livefragment-body f)) (old-body (snapslot-source o)))
+      (and (eq parent (snapslot-parent o)) (eq (livefragment-tag f) (snapslot-tag o))
+           (same-attrs-p (livefragment-attrs f) (snapslot-attrs o))
+           (or (eq body old-body) (and (snapslot-source-bounded o) (equal body old-body))))))
+
+  ;; Same-key reuse still claims all keys and ids in the new tree and counts against its slot limit.
+  (def- snap-slot ((f LiveFragment) (parent sym) (s LiveSchema) (o (? SnapSlot)) (acc VAcc))
+      -> (res/Result (pair SnapSlot VAcc) LiveErr)
+    (let ((k (livefragment-key f)) (keys (vacc-keys acc)))
+      (cond
+        ((fx>= (vacc-slots acc) (LIVE-MAX-SLOTS)) (res/Err (LiveErrTree "more than 512 slots")))
+        ((and (null o) (not (live-key-valid-p k))) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
+        (t (let ((next-keys (put keys k t)))
+             ;; Every processed region or slot claims exactly one key. An overwrite does not grow the map.
+             (if (fx= (len keys) (len next-keys)) (res/Err (LiveErrTree (cat "invalid or duplicate key " k)))
+               (let ((acc1 (make-vacc next-keys (vacc-ids acc) (fx+ (vacc-slots acc) 1)
+                                      (vacc-bytes acc) (vacc-old-index acc))))
+                 (if (and (not (null o)) (reuse-slot-p o f parent))
+                   (let ((acc2 (add-ids acc1 (snapslot-ids o))))
+                     (if (null acc2) (res/Err (LiveErrTree "duplicate u- id")) (res/Ok (cons o acc2))))
+                   (new-slot f parent s acc1)))))))))
+
+  ;; A changed slot must pass its local grammar, claim its app ids, and render within the slot byte cap.
+  (def- new-slot ((f LiveFragment) (parent sym) (s LiveSchema) (acc VAcc)) -> (res/Result (pair SnapSlot VAcc) LiveErr)
+    (let ((body (html/safehtml-bytes (livefragment-body f))))
+      (match (check-slot f parent s body)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ids)
+         (let ((acc1 (add-ids acc ids)))
+           (if (null acc1) (res/Err (LiveErrTree "duplicate u- id"))
+             (match (snap-slot-render f parent body ids)
+               ((res/Err e) (res/Err e))
+               ((res/Ok sl) (res/Ok (cons sl acc1))))))))))
+
+  ;; Index rendered slots by globally unique key for reuse after an insertion, reorder or move.
+  (def- index-slots ((ss (list SnapSlot)) (m (map str SnapSlot))) -> (map str SnapSlot)
+    (if (null ss) m (index-slots (cdr ss) (put m (snapslot-key (car ss)) (car ss)))))
+
+  ;; Build the fallback index only when the old slot cursor misses.
+  (def- index-regions ((rs (list SnapRegion)) (m (map str SnapSlot))) -> (map str SnapSlot)
+    (if (null rs) m (index-regions (cdr rs) (index-slots (snapregion-slots (car rs)) m))))
+
+  ;; The old region's ordered slots are the cheap lookup for the common stable layout.
+  (def- prior-slots ((rs (list SnapRegion)) (k str)) -> (list SnapSlot)
+    (cond ((null rs) nil) ((equal k (snapregion-key (car rs))) (snapregion-slots (car rs)))
+          (t (prior-slots (cdr rs) k))))
+
+  ;; Validate slots in order. A positional miss switches to the shared index, not a quadratic search.
+  (def- snap-slots ((fs (list LiveFragment)) (parent sym) (s LiveSchema) (prior (list SnapRegion))
+                   (os (list SnapSlot)) (acc VAcc) (out (list SnapSlot)))
+      -> (res/Result (pair (list SnapSlot) VAcc) LiveErr)
+    (if (null fs) (res/Ok (cons (reverse out) acc))
+      (let* ((f (car fs)) (k (livefragment-key f))
+             (aligned (and (not (null os)) (or (eq k (snapslot-key (car os))) (equal k (snapslot-key (car os)))))))
+        (if (and (not aligned) (not (null prior)) (null (vacc-old-index acc)))
+          (snap-slots fs parent s nil nil (vacc-with-old-index acc (index-regions prior (map))) out)
+          (let* ((idx (vacc-old-index acc)) ((old (? SnapSlot)) (cond (aligned (car os)) ((not (null idx)) (get idx k)) (t nil))))
+            (match (snap-slot f parent s old acc)
+              ((res/Err e) (res/Err e))
+              ((res/Ok r) (snap-slots (cdr fs) parent s prior (if aligned (cdr os) nil) (cdr r) (cons (car r) out)))))))))
+
+  ;; Validate and render one region, failing early if the cumulative render exceeds lim.
+  (def- snap-region ((r LiveRegion) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc))
+      -> (res/Result (pair SnapRegion VAcc) LiveErr)
+    (let* ((tag (liveregion-tag r)) (k (liveregion-key r)) (acc1 (add-key acc k)) (why (attrs-why tag (liveregion-attrs r) s)))
+      (cond
+        ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
+        ((not (live-container-tag-p tag)) (res/Err (LiveErrTree (cat "region tag " (str tag) " refused"))))
+        ((not (equal why "")) (res/Err (LiveErrTree (cat "region " k ": " why))))
+        (t (match (snap-slots (liveregion-slots r) (if (eq tag 'table) 'tbody tag) s prior (prior-slots prior k) acc1 nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sr)
+              (match (region-doc tag k (liveregion-attrs r) (car sr))
+                ((res/Err e) (res/Err e))
+                ((res/Ok d)
+                 (let* ((acc2 (cdr sr)) (nb (fx+ (vacc-bytes acc2) (html/safehtml-byte-len d))))
+                   (if (fx> nb lim) (res/Err (LiveErrTree "render larger than the mount's cap"))
+                     (match (live-render-shell tag k (liveregion-attrs r))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok sh)
+                        (res/Ok (cons (make-snapregion k tag (liveregion-attrs r) (html/safehtml-bytes sh) (car sr) d)
+                                      (vacc-with-bytes acc2 nb)))))))))))))))
+
+  ;; Validate and render regions in order.
+  (def- snap-regions ((rs (list LiveRegion)) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc) (out (list SnapRegion)))
+      -> (res/Result (pair (list SnapRegion) VAcc) LiveErr)
+    (if (null rs) (res/Ok (cons (reverse out) acc))
+      (match (snap-region (car rs) s lim prior acc)
+        ((res/Err e) (res/Err e))
+        ((res/Ok r) (snap-regions (cdr rs) s lim prior (cdr r) (cons (car r) out))))))
+
+  ;; Documents of rendered regions, in order.
+  (def- region-docs ((rs (list SnapRegion)) (acc (list html/SafeHtml))) -> (list html/SafeHtml)
+    (if (null rs) (reverse acc) (region-docs (cdr rs) (cons (snapregion-doc (car rs)) acc))))
+
+  ;; Validate and render every region with the current tree's budgets and uniqueness claims.
+  (def- snapshot ((prior (list SnapRegion)) (t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
+    (let ((rs (livetree-regions t0)) (lim (if (or (fx< cap 1) (fx> cap (LIVE-MAX-RENDER-BYTES))) (LIVE-MAX-RENDER-BYTES) cap)))
+      (if (fx> (len rs) (LIVE-MAX-REGIONS)) (res/Err (LiveErrTree "more than 16 regions"))
+        (match (snap-regions rs s lim prior (make-vacc (map) (map) 0 0 nil) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok r) (res/Ok (make-livesnap (car r) (vacc-bytes (cdr r)) s)))))))
+
+  ;; Validate the grammar and schema, enforce all caps and uniqueness, and render a fresh snapshot.
+  (def live-snapshot ((t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
+    (snapshot nil t0 s cap))
+
+  ;; The wrapper grammar only depends on field names, not the types of the event payloads.
+  (def- same-field-names-p ((as (list (pair str LiveFieldTy))) (bs (list (pair str LiveFieldTy)))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs)) (equal (car (car as)) (car (car bs)))
+                        (same-field-names-p (cdr as) (cdr bs)))))
+
+  ;; Reuse across independently built schemas with the same ordered action and field names.
+  (def- same-action-names-p ((as (list LiveActionSpec)) (bs (list LiveActionSpec))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs))
+                        (equal (liveactionspec-name (car as)) (liveactionspec-name (car bs)))
+                        (same-field-names-p (liveactionspec-fields (car as)) (liveactionspec-fields (car bs)))
+                        (same-action-names-p (cdr as) (cdr bs)))))
+
+  ;; Reuse locally validated slots from a same-schema snapshot, with fresh global validation for the new tree.
+  (def live-snapshot-from ((prior LiveSnap) (t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
+    (let* ((old-schema (livesnap-schema prior))
+           (same (or (eq old-schema s) (and (not (null old-schema))
+                                            (same-action-names-p (liveschema-actions old-schema) (liveschema-actions s))))))
+      (snapshot (if same (livesnap-regions prior) nil) t0 s cap)))
+
+  ;; Materialize the top container's children only for a render or a top update. Region docs already fit in sum
+  ;; and contain no doc/live roots or script ids, because every embedded slot passed the live scan and to-frag.
+  (def livesnap-root ((s LiveSnap)) -> html/SafeHtml
+    (match (embed-all (html/html-builder-new-with-limit (fx+ (livesnap-bytes s) 1)) (region-docs (livesnap-regions s) nil))
+      ((res/Err _) (error "invalid live snapshot root"))
+      ((res/Ok b) (html/html-sb-finish b))))
+
+  ;; live-snapshot at the default render cap, returning the tree.
+  (def live-tree-validate ((t0 LiveTree) (s LiveSchema)) -> (res/Result LiveTree LiveErr)
+    (match (live-snapshot t0 s (LIVE-DEFAULT-RENDER-BYTES)) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok t0))))
+
+  ;; Region element of r (validated by live-snapshot first).
+  (def live-render-region ((r SnapRegion)) -> html/SafeHtml (snapregion-doc r))
+
+  ;; The top container's children of a tree (validated against s at the default cap).
+  (def live-render-root ((t0 LiveTree) (s LiveSchema)) -> (res/Result html/SafeHtml LiveErr)
+    (match (live-snapshot t0 s (LIVE-DEFAULT-RENDER-BYTES)) ((res/Err e) (res/Err e)) ((res/Ok sn) (res/Ok (livesnap-root sn)))))
+
+  ;; The empty snapshot (no regions).
+  (def live-snap-empty () -> LiveSnap (make-livesnap nil 0 nil))
+
+  ;; Serialized top container children of a snapshot.
+  (def livesnap-html ((s LiveSnap)) -> str (html/safehtml-bytes (livesnap-root s)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Event whitelist and payload schema
+  ;; ---------------------------------------------------------------------------
+
+  ;; "" when one field type is well formed, else the reason.
+  (def- ty-why ((ty LiveFieldTy)) -> str
+    (match ty
+      ((LStr m) (if (and (fx>= m 1) (fx<= m 1024)) "" "str bound outside 1..1024"))
+      ((LInt lo hi) (if (and (fx>= lo (fx- 0 (LIVE-INT-MAX))) (fx<= hi (LIVE-INT-MAX)) (fx<= lo hi)) "" "i64 bounds outside +-(2^53 - 1)"))
+      ((LBool) "")
+      ((LEnum cs) (if (and (not (null cs)) (fx<= (len cs) 16) (choices-ok-p cs)) "" "enum needs 1..16 choices of <= 32 bytes"))))
+
+  ;; True iff every choice is 1..32 bytes.
+  (def- choices-ok-p ((cs (list str))) -> bool
+    (or (null cs) (and (fx>= (len (car cs)) 1) (fx<= (len (car cs)) 32) (choices-ok-p (cdr cs)))))
+
+  ;; "" when every field of fs is well named, unique, not _lv_* and well typed.
+  (def- fields-why ((fs (list (pair str LiveFieldTy))) (seen (list str))) -> str
+    (if (null fs) ""
+      (let ((n (car (car fs))) (w (ty-why (cdr (car fs)))))
+        (cond ((not (live-name-valid-p n)) (cat "bad field name " n)) ((not (null (member n seen))) (cat "duplicate field " n))
+              ((not (equal w "")) (cat n ": " w)) (t (fields-why (cdr fs) (cons n seen)))))))
+
+  ;; "" when every action of as is valid (the expansion-time rules, re-checked at boot).
+  (def- actions-why ((as (list LiveActionSpec)) (seen (list str))) -> str
+    (if (null as) ""
+      (let* ((a (car as)) (n (liveactionspec-name a)) (fs (liveactionspec-fields a)) (w (fields-why fs nil)))
+        (cond ((not (live-name-valid-p n)) (cat "bad action name " n)) ((not (null (member n seen))) (cat "duplicate action " n))
+              ((fx> (len fs) (LIVE-MAX-EVENT-FIELDS)) (cat n ": more than 8 fields")) ((not (equal w "")) w)
+              (t (actions-why (cdr as) (cons n seen)))))))
+
+  ;; Ok s when the schema obeys the deflive expansion rules (<= 32 actions, <= 8 fields, bounded types).
+  (def live-schema-check ((s LiveSchema)) -> (res/Result LiveSchema str)
+    (let ((as (liveschema-actions s)))
+      (if (fx> (len as) 32) (res/Err "live-schema: more than 32 actions")
+        (let ((w (actions-why as nil))) (if (equal w "") (res/Ok s) (res/Err (cat "live-schema: " w)))))))
+
+  ;; Signed strict decimal with an optional leading -, or nil.
+  (def- parse-int ((v str)) -> (? i64)
+    (if (and (fx>= (len v) 2) (fx= (byte v 0) 45))
+      (let ((m (wt/parse-nonneg-i64-strict (sub v 1 (len v))))) (if (null m) nil (fx- 0 m)))
+      (wt/parse-nonneg-i64-strict v)))
+
+  ;; True iff value v satisfies field type ty.
+  (def- value-ok-p ((ty LiveFieldTy) (v str)) -> bool
+    (match ty
+      ((LStr m) (and (fx<= (len v) m) (fx< (bytes-find-byte v 0 0) 0) (scan/valid-utf8-p v)))
+      ((LInt lo hi) (let ((x (parse-int v))) (and (not (null x)) (fx>= x lo) (fx<= x hi))))
+      ((LBool) (or (equal v "true") (equal v "false")))
+      ((LEnum cs) (not (null (member v cs))))))
+
+  ;; Action spec named a, or nil.
+  (def- find-action ((as (list LiveActionSpec)) (a str)) -> (? LiveActionSpec)
+    (cond ((null as) nil) ((equal (liveactionspec-name (car as)) a) (car as)) (t (find-action (cdr as) a))))
+
+  ;; Value of field f among event fields, or nil.
+  (def- ev-field ((fs (list (pair str str))) (f str)) -> (? str)
+    (cond ((null fs) nil) ((equal (car (car fs)) f) (cdr (car fs))) (t (ev-field (cdr fs) f))))
+
+  ;; nil when every event field is known, unique and valid for spec fields sfs, else the bad field's name.
+  (def- fields-bad ((fs (list (pair str str))) (sfs (list (pair str LiveFieldTy))) (seen (list str))) -> (? str)
+    (if (null fs) nil
+      (let* ((k (car (car fs))) (ty (assoc-ty sfs k)))
+        (if (or (null ty) (not (null (member k seen))) (not (value-ok-p ty (cdr (car fs))))) k
+          (fields-bad (cdr fs) sfs (cons k seen))))))
+
+  ;; nil when every spec field is present, else the missing field's name.
+  (def- fields-missing ((sfs (list (pair str LiveFieldTy))) (fs (list (pair str str)))) -> (? str)
+    (cond ((null sfs) nil) ((null (ev-field fs (car (car sfs)))) (car (car sfs))) (t (fields-missing (cdr sfs) fs))))
+
+  ;; The stateless gate run in the controller: known action, exactly its fields, each value valid.
+  (def live-event-check ((s LiveSchema) (ev LiveEvent)) -> (res/Result LiveEvent LiveErr)
+    (let ((spec (find-action (liveschema-actions s) (liveevent-action ev))) (fs (liveevent-fields ev)))
+      (if (null spec) (res/Err (LiveErrUnknownAction))
+        (let ((bad (fields-bad fs (liveactionspec-fields spec) nil)) (miss (fields-missing (liveactionspec-fields spec) fs)))
+          (cond ((not (null bad)) (res/Err (LiveErrField bad))) ((not (null miss)) (res/Err (LiveErrField miss))) (t (res/Ok ev)))))))
+
+  ;; Payload fields of form keys ks (each present exactly once), or the first duplicated key.
+  (def- form-fields ((form core/RawParams) (ks (list str)) (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (if (null ks) (res/Ok (reverse acc))
+      (let ((vs (core/rawparams-get-list form (car ks))) (k (car ks)))
+        (cond ((not (fx= (len vs) 1)) (res/Err (cat "field repeated: " k)))
+              ((string-eq-at k 0 "_lv_")
+               (if (or (equal k "_lv_inst") (equal k "_lv_aid") (equal k "_lv_seq") (equal k "_lv_a")) (form-fields form (cdr ks) acc)
+                 (res/Err (cat "unknown framework field " k))))
+              (t (form-fields form (cdr ks) (cons (cons k (car vs)) acc)))))))
+
+  ;; Single value of framework field k, or "".
+  (def- fw-field ((form core/RawParams) (k str)) -> str
+    (let ((vs (core/rawparams-get-list form k))) (if (fx= (len vs) 1) (car vs) "")))
+
+  ;; Build and check a LiveEvent from a form body of body-len bytes: <= 4 KiB, <= 8 payload fields plus the four
+  ;; framework fields each exactly once, 16-hex _lv_inst and _lv_aid, strict decimal _lv_seq, then live-event-check.
+  (def live-event-parse ((s LiveSchema) (form core/RawParams) (body-len i64)) -> (res/Result LiveEvent LiveErr)
+    (if (fx> body-len (LIVE-MAX-EVENT-BYTES)) (res/Err (LiveErrBad "event body larger than 4 KiB"))
+      (match (form-fields form (core/rawparams-keys form) nil)
+        ((res/Err e) (res/Err (LiveErrBad e)))
+        ((res/Ok fs)
+         (let ((inst (fw-field form "_lv_inst")) (aid (fw-field form "_lv_aid")) (sq (wt/parse-nonneg-i64-strict (fw-field form "_lv_seq")))
+               (a (fw-field form "_lv_a")))
+           (cond
+             ((fx> (len fs) (LIVE-MAX-EVENT-FIELDS)) (res/Err (LiveErrBad "more than 8 payload fields")))
+             ((not (and (live-hex16-p inst) (live-hex16-p aid))) (res/Err (LiveErrBad "bad _lv_inst or _lv_aid")))
+             ((or (null sq) (fx> sq (LIVE-INT-MAX))) (res/Err (LiveErrBad "bad _lv_seq")))
+             ((equal a "") (res/Err (LiveErrBad "missing _lv_a")))
+             (t (live-event-check s (make-liveevent inst aid sq a fs)))))))))
+
+  ;; Cached (ev . seq) of action id aid, or nil.
+  (def- aid-get ((as (list (pair str (pair i64 i64)))) (aid str)) -> (? (pair i64 i64))
+    (cond ((null as) nil) ((equal (car (car as)) aid) (cdr (car as))) (t (aid-get (cdr as) aid))))
+
+  ;; The session's ordered checks: incarnation (ct-eq), the 16-entry action-id replay cache, then _lv_seq = ev + 1.
+  (def live-event-admit ((st LiveState) (inst str) (ev LiveEvent)) -> LiveAdmit
+    (let ((hit (aid-get (livestate-aids st) (liveevent-aid ev))))
+      (cond
+        ((not (crypto/ct-eq (liveevent-inst ev) inst)) (AdmitWrongInst))
+        ((not (null hit)) (AdmitCached (car hit) (cdr hit)))
+        ((not (fx= (liveevent-seq ev) (fx+ (livestate-ev st) 1))) (AdmitStale (livestate-ev st)))
+        (t (AdmitRun)))))
+
+  ;; First n entries of xs.
+  (def- take-aids ((xs (list (pair str (pair i64 i64)))) (n i64) (acc (list (pair str (pair i64 i64))))) -> (list (pair str (pair i64 i64)))
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (take-aids (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; State after committing action aid at (ev, seq) with snapshot snap (the oldest of 16 cached ids evicted).
+  (def live-state-commit ((st LiveState) (snap LiveSnap) (seq i64) (ev i64) (aid str)) -> LiveState
+    (make-livestate seq ev (livestate-published st) snap (livestate-bind st)
+      (take-aids (cons (cons aid (cons ev seq)) (livestate-aids st)) 16 nil)))
+
+  ;; String field f of a checked event ("" if absent).
+  (def live-ev-str ((ev LiveEvent) (f str)) -> str (or (ev-field (liveevent-fields ev) f) ""))
+
+  ;; Integer field f of a checked event (0 if absent).
+  (def live-ev-int ((ev LiveEvent) (f str)) -> i64 (or (parse-int (or (ev-field (liveevent-fields ev) f) "")) 0))
+
+  ;; Boolean field f of a checked event.
+  (def live-ev-bool ((ev LiveEvent) (f str)) -> bool (equal (ev-field (liveevent-fields ev) f) "true"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Channels, GCRA and wire bytes
+  ;; ---------------------------------------------------------------------------
+
+  ;; Big-endian bytes of non-negative v in n bytes.
+  (def- be-bytes ((v i64) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (be-bytes (fx/ v 256) (fx- n 1) (cat (bytes-byte (fxmod v 256)) acc))))
+
+  ;; 24 lowercase hex characters (12 bytes) of HMAC-SHA256(k_live, "aw8/live/v2" || u64be uid || u16be len sid || sid
+  ;; || u8 len mount || mount || u8 len inst || inst).
+  (def- channel-tag ((key str) (mount str) (inst str) (uid i64) (sid str)) -> str
+    (let ((msg (cat "aw8/live/v2" (be-bytes (if (fx< uid 0) 0 uid) 8 "") (be-bytes (fxmod (len sid) 65536) 2 "") sid
+                    (be-bytes (len mount) 1 "") mount (be-bytes (len inst) 1 "") inst)))
+      (sub (crypto/hex-encode (crypto/hmac-sha256 key msg)) 0 24)))
+
+  ;; Channel lv:<mount>:<inst>:<tag> of one incarnation (at most 61 bytes); the tag binds (uid, sid, mount, inst).
+  (def live-channel ((key str) (mount str) (inst str) (uid i64) (sid str)) -> str
+    (cat "lv:" mount ":" inst ":" (channel-tag key mount inst uid sid)))
+
+  ;; True iff ch parses as lv:<mount>:<inst>:<tag> and its tag, recomputed for (uid, sid), matches under ct-eq.
+  (def live-channel-ok-p ((key str) (ch str) (uid i64) (sid str)) -> bool
+    (let* ((n (len ch)) (c1 (if (string-eq-at ch 0 "lv:") (bytes-find-byte ch 3 58) -1)) (c2 (if (fx< c1 0) -1 (bytes-find-byte ch (fx+ c1 1) 58))))
+      (and (fx>= uid 0) (fx> (len sid) 0) (fx> c2 0) (fx= (fx- n c2) 25) (fx< (len sid) 65536)
+           (let ((mount (sub ch 3 c1)) (inst (sub ch (fx+ c1 1) c2)))
+             (and (live-mount-valid-p mount) (live-hex16-p inst)
+                  (crypto/ct-eq (sub ch (fx+ c2 1) n) (channel-tag key mount inst uid sid)))))))
+
+  ;; GCRA admission of one event at now-ns: the new TAT, or LiveErrRate with the decision's Retry-After.
+  (def live-gcra ((p rlc/GcraParams) (tat i64) (now-ns i64)) -> (res/Result i64 LiveErr)
+    (match (rlc/gcra-decide p tat now-ns 1)
+      ((rlc/GcraDecided d) (if (rlc/gcradecision-allowed d) (res/Ok (rlc/gcradecision-new-tat d))
+                             (res/Err (LiveErrRate (rlc/gcradecision-retry-after-s d)))))
+      ((rlc/GcraInvalid _) (res/Err (LiveErrRate 1)))))
+
+  ;; Wire target of an op.
+  (def live-op-target ((op LiveOp)) -> str
+    (match op
+      ((PatchReplace k _) (live-target k)) ((PatchAppend k _) (live-target k)) ((PatchPrepend k _) (live-target k))
+      ((PatchRemove k) (live-target k)) ((PatchSetAttr k _) (live-target k)) ((PatchRegion k _) (live-target k))))
+
+  ;; Payload bytes of an op ("" for remove).
+  (def- op-html ((op LiveOp)) -> str
+    (match op
+      ((PatchReplace _ f) (html/safehtml-fragment-bytes f)) ((PatchAppend _ f) (html/safehtml-fragment-bytes f))
+      ((PatchPrepend _ f) (html/safehtml-fragment-bytes f)) ((PatchRemove _) "")
+      ((PatchSetAttr _ f) (html/safehtml-fragment-bytes f)) ((PatchRegion _ f) (html/safehtml-fragment-bytes f))))
+
+  ;; Validated StreamOp of op at (channel, seq) through mt/stream-op-make.
+  (def live-op->stream-op ((channel str) (seq i64) (op LiveOp)) -> (res/Result mt/StreamOp str)
+    (let ((t0 (live-op-target op)))
+      (match op
+        ((PatchReplace _ f) (mt/stream-op-make channel seq (mt/StreamReplace) t0 f))
+        ((PatchAppend _ f) (mt/stream-op-make channel seq (mt/StreamAppend) t0 f))
+        ((PatchPrepend _ f) (mt/stream-op-make channel seq (mt/StreamPrepend) t0 f))
+        ((PatchRemove _) (mt/stream-op-make channel seq (mt/StreamRemove) t0 nil))
+        ((PatchSetAttr _ f) (mt/stream-op-make channel seq (mt/StreamSetAttrs) t0 f))
+        ((PatchRegion _ f) (mt/stream-op-make channel seq (mt/StreamUpdate) t0 f)))))
+
+  ;; Upper bound of the exact SSE data-line bytes of an op: JSON-escaped payload and target plus a 160-byte envelope
+  ;; (channel <= 61, seq and gen <= 16 digits, keys and action name), always above the lane's frame charge.
+  (def live-framed-bytes ((op LiveOp)) -> i64
+    (fx+ 160 (fx+ (len (json/quote-str (op-html op))) (len (live-op-target op)))))
+
+  ;; Summed framed bytes of ops.
+  (def live-ops-framed ((ops (list LiveOp)) (acc i64)) -> i64
+    (if (null ops) acc (live-ops-framed (cdr ops) (fx+ acc (live-framed-bytes (car ops))))))
+
+  ;; The form body the browser sends for an event (framework fields first, then the payload fields in order).
+  (def live-wire-event-body ((inst str) (aid str) (seq i64) (action str) (fields (list (pair str str)))) -> str
+    (match (uri/uri-query-encode (append (list (cons "_lv_inst" inst) (cons "_lv_aid" aid) (cons "_lv_seq" (str seq)) (cons "_lv_a" action)) fields) 'form)
+      ((res/Ok s) s)
+      ((res/Err _) "")))
+
+  ;; Render reply JSON {"inst","seq","ev","h"} (canonical json/quote-str escaping).
+  (def live-render-json ((inst str) (seq i64) (ev i64) (h str)) -> str
+    (cat "{\"inst\":" (json/quote-str inst) ",\"seq\":" (str seq) ",\"ev\":" (str ev) ",\"h\":" (json/quote-str h) "}"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Browser assets (the same grammar as sections 4 and 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; The browser applier served as /static/alien_live.js (<= 4,096 bytes; byte-equal to lib/web/alien_live.js): one
+  ;; template parse site, an allowlist clone walk over the live grammar, contiguous live-patch frames, render resync
+  ;; and a fresh grant before every EventSource connect.
+  (def live-client-js () -> str
+    (cat
+      "(()=>{var D=document,I=i=>D.getElementById(i),R=I('aw-live-root'),V=i=>JSON.parse(I(i).textContent),c=V('"
+      "aw-live'),T=V('aw-csrf'),B=c.base,N=c.inst,H=c.ch,Q=+c.seq,E=+c.ev,X=I('u-lv--top'),es,gn=0,W=500,tm,fb=0"
+      ",G=/^(header|footer|nav|main|section|article|aside|div|span|p|h[1-6]|[uo]l|li|d[ltd]|t(able|head|body|foo"
+      "t|[rhd]|ime|extarea)|form|fieldset|legend|label|input|button|select|option|a|img|pre|code|strong|em|small"
+      "|blockquote|fig(ure|caption)|[bh]r)$/,P=/^(article|aside|blockquote|div|dl|fieldset|fig(caption|ure)|foot"
+      "er|header|main|nav|[uo]l|p|section|h[1-6]|pre|form|table|hr|li|d[dt])$/,A=/^(class|role|title|alt|type|va"
+      "lue|placeholder|(col|row)span|scope|min|max|step|maxlength|rows|cols|lang|disabled|checked|selected|reado"
+      "nly|required|multiple|open|(aria-|data-(?!lv-))[a-z0-9-]{1,64})$/,RP=/^(t(able|head|body|foot|r)|select)$"
+      "/,CP=/^(t(body|head|foot)>tr|tr>t[dh]|table>t(body|head|foot)|[uo]l>li|select>option|dl>d[td])$/,F=v=>/^u"
+      "-(?!lv-)[a-z0-9_-]{1,64}$/.test(v),g=(o,n)=>Object.getOwnPropertyDescriptor(o.prototype,n).get,ga=g(Eleme"
+      "nt,'attributes'),fc=g(Node,'firstChild'),ns=g(Node,'nextSibling'),tp=self.trustedTypes?.createPolicy('ali"
+      "en-live',{createHTML:s=>s}),at=(t,x,v,z)=>x=='id'?z?/^u-lv-[a-z0-9_]{1,48}$/.test(v):F(v):x=='name'?/^(in"
+      "put|select|textarea|button)$/.test(t)&&/^u-[a-z][a-z0-9_]{0,31}$/.test(v):x=='for'?t=='label'&&F(v):x=='h"
+      "ref'|x=='src'?t+x=='ahref'|t+x=='imgsrc'&&!/[\\0-\\x1f\\x7f\\\\]/.test(v)&&/^(https?:\\/\\/|mailto:|\\/(?!\\/)|\\.\\"
+      ".?\\/|#|\\?)/i.test(v):A.test(x)||z&&/^data-lv-(c(lick|hange)|submit|f-[a-z][a-z0-9-]*)$/.test(x),cp=(n,d,p"
+      ",z,b)=>{var t=n.localName,e,x,v,k,y=0;if(n.nodeType==3){if(RP.test(p)&&/\\S/.test(n.data))throw 0;return n"
+      ".cloneNode()}if(d>128||!(n instanceof HTMLElement)||!G.test(t)||/^(t([rdh]|body|head|foot)|li|option|d[td"
+      "])$/.test(t)|RP.test(p)&&!CP.test(p+'>'+t)||b&1&&P.test(t)||b&((k=t=='a'?2:t=='button'?4:t=='form'?8:0)&2"
+      "?6:k))throw 0;e=D.createElement(t);for({name:x,value:v}of ga.call(n)){if(!at(t,x,v,z>0))throw 0;y+=x=='id"
+      "'||2;e.setAttribute(x,v)}if(z>0&&((v=t=='tbody'&&p=='table')?y:!(y&1)))throw 0;b|=/^(p|h\\d)$/.test(t)|k;f"
+      "or(x=fc.call(n);x;x=ns.call(x))e.append(cp(x,d+1,t,v===!0?z:z-1,b));return e},pf=(s,p,z)=>{var r=new Docu"
+      "mentFragment(),x,t=D.implementation.createHTMLDocument('').createElement('template');t.innerHTML=tp?tp.cr"
+      "eateHTML(s):s;for(x=fc.call(t.content);x;x=ns.call(x))r.append(cp(x,1,p,z,0));return r},ap=m=>{var a=m.a,"
+      "s=+m.seq,x,y,e;if(m.ch!=H||!(s>Q)||Object.keys(m)+''!='ch,seq,gen,a,t,h')return;if(s!=Q+1||!/^(a(ppend|tt"
+      "rs)|prepend|re(place|move)|update)$/.test(a)||!/^u-lv-[a-z0-9_-]{1,59}$/.test(m.t)||(x=R.querySelectorAll"
+      "('#'+m.t)).length!=1||(x=x[0])==X&&/^re/.test(a))throw 0;if(a=='remove')x.remove();else{y=/^(replace|attr"
+      "s)$/.test(a)?x.parentNode:x.localName=='table'?x.firstChild:x;e=pf(m.h,y.localName,x==X?2:1);if(a=='attrs"
+      "'){y=e.firstChild;if(e.childNodes.length!=1||y.localName!=x.localName)throw 0;for(e of[...x.getAttributeN"
+      "ames(),...y.getAttributeNames()])e=='id'|e=='name'||x[(a=y.getAttribute(e))==null?'removeAttribute':'setA"
+      "ttribute'](e,a)}else if(a=='replace')x.replaceWith(e);else y[a=='update'?'replaceChildren':a](e)}Q=s},Z=("
+      ")=>{clearTimeout(tm);gn++;es&&es.close(es=0)},K=f=>{Z();tm=setTimeout(f,W);W=W<15e3?W*2:3e4},J=r=>(r.stat"
+      "us==404&&location.reload(),r.ok?r.json():Promise.reject()),rr=j=>{if(j.inst!=N||!(+j.seq>=Q))throw 0;X.re"
+      "placeChildren(pf(j.h,'div',2));Q=+j.seq;E=+j.ev},M=(u,f,h,o)=>{Z();var g=gn;fetch(B+u,{redirect:'error',."
+      "..o}).then(J).then(j=>g==gn&&f(j,g)).catch(()=>g==gn&&K(h))},Y=()=>M('/render?inst='+N,j=>(rr(j),go()),Y)"
+      ",go=()=>M('/grant',(j,g)=>{var l=(n,f)=>es.addEventListener(n,e=>g==gn&&f(e));es=new EventSource('/mvc/st"
+      "ream?grant='+j.grant+'&channel='+H);l('live-patch',e=>{try{ap(JSON.parse(e.data))}catch{Y()}});l('mvc-res"
+      "ync',Y);l('mvc-revoked',Y);es.onopen=()=>W=500+(fb=0);es.onerror=()=>g==gn&&K(go,fb=1)},go,{method:'POST'"
+      ",headers:{'Content-Type':'application/json','X-CSRF-Token':T},body:JSON.stringify({inst:N,after_seq:Q})})"
+      ";R.awLive={b:B,n:N,t:T,e:()=>E,s:v=>E=v,f:()=>fb,q:()=>Q,r:rr,y:Y};Q<0?Y():go()})()"))
+
+  ;; The event queue served as /static/alien_live_ev.js (<= 2,048 bytes; byte-equal to lib/web/alien_live_ev.js):
+  ;; delegated click, change and submit listeners, field collection, one event in flight with frozen retry bodies,
+  ;; and the fifth-tab after=Q render probe.
+  (def live-client-ev-js () -> str
+    (cat
+      "(()=>{var R=document.getElementById('aw-live-root'),L=R&&R.awLive,q=[],bz=0,W=500;if(!L)return;var bd=x=>"
+      "{var p=new URLSearchParams({_lv_inst:L.n,_lv_aid:x.id,_lv_seq:L.e()+1,_lv_a:x.a}),n;for(n in x.f)p.append"
+      "(n,x.f[n]);return p+''},dr=()=>{q.shift();L.y()},pu=()=>{if(bz||!q.length)return;var x=q[0],s,j;x.b=x.b||"
+      "bd(x);bz=1;fetch(L.b+'/event',{redirect:'error',method:'POST',headers:{'Content-Type':'application/x-www-"
+      "form-urlencoded','X-CSRF-Token':L.t},body:x.b}).then(async r=>{s=r.status;j=s==200||s==409?await r.json()"
+      ":r.headers.get('Retry-After');bz=0;if(s==200){q.shift();L.s(+j.ev);L.f()&&+j.seq>L.q()&&L.y()}else if(s=="
+      "409)x.u||x.r?dr():(L.s(+j.ev),x.r=1,x.b=bd(x));else if(s==404)return location.reload();else if(s==429)ret"
+      "urn bz=1,setTimeout(()=>(bz=0,pu()),1e3*(+j||1));else if(s==503)throw 0;else q.shift();pu()}).catch(()=>{"
+      "x.u=1;++x.n<3?(bz=1,setTimeout(()=>(bz=0,pu()),W*x.n)):(bz=0,dr(),pu())})},fl=e=>{var f={},y,n;for(y of e"
+      ".attributes)/^data-lv-f-/.test(n=y.name)&&(f[n.slice(10).replace(/-/g,'_')]=y.value);for(y of e.querySele"
+      "ctorAll('input,select,textarea,button'))/^u-[a-z][a-z0-9_]{0,31}$/.test(n=y.name)&&n!='u-_csrf'&&(!/^(che"
+      "ckbox|radio)$/.test(y.type)||y.checked)&&(f[n.slice(2)]=y.value);return f};for(let n of['click','change',"
+      "'submit'])R.addEventListener(n,e=>{n=='submit'&&e.preventDefault();var el=e.target.closest('[data-lv-'+n+"
+      "']');if(el&&R.contains(el)){q.length>7&&(q.splice(1,1),L.y());q.push({a:el.getAttribute('data-lv-'+n),f:f"
+      "l(el),id:Array.from(crypto.getRandomValues(new Uint8Array(8)),x=>(x+256).toString(16).slice(1)).join(''),"
+      "n:0});pu()}});setInterval(()=>L.f()&&!document.hidden&&fetch(L.b+'/render?inst='+L.n+'&after='+L.q(),{red"
+      "irect:'error'}).then(r=>r.status==200&&r.json()).then(j=>j&&L.r(j)).catch(()=>0),15e3)})()")))

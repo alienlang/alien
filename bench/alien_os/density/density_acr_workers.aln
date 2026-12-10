@@ -1,0 +1,380 @@
+;;; Benchmark-only worker account and one-for-one ACR supervision adapters.
+(module density_acr_workers
+  (export measure-density measure-density-one measure-density-four measure-storm)
+  (import acr_supervisor :as sup)
+  (import str :as s)
+
+  ;; Reject incomplete or duplicate barrier events rather than reporting partial timings.
+  (def- check ((condition bool) (message str)) -> nil
+    (if condition nil (error message)))
+
+  ;; Qualify the mailbox grant by worker ID and generation, never reusing an old grant.
+  (def- grant ((id i64) (gen i64)) -> i64
+    (fx+ (fxshl gen 10) (fx+ id 1)))
+
+  ;; Tag each sweep above the grant bits so a late or duplicate reply can't satisfy another wave.
+  (def- token ((cap i64) (phase i64)) -> i64
+    (fx+ cap (fxshl phase 12)))
+
+  ;; Keep the installed grant in actor-local state and answer only on the fixed return route.
+  (def- listen ((owner pid) (cap i64)) -> nil !actors
+    (let ((msg (recv)))
+      (cond ((eq msg 'stop) (send owner (token cap 6)) nil)
+            ((not (fixnump msg)) (error "invalid worker message"))
+            ((fx= msg (fx- 0 cap)) (error "injected domain fault"))
+            (t (send owner (if (and (fx> msg 4095) (fx= (fxand msg 4095) cap)) msg
+                            (fx- 0 (token cap (fxshr msg 12)))))
+               (listen owner cap)))))
+
+  ;; A restarted actor blocks until the coordinator installs its new grant.
+  (def- worker ((owner pid) (id i64)) -> nil !actors
+    (let ((cap (grant id (recv))))
+      (send owner cap)
+      (listen owner cap)))
+
+  ;; Start a direct worker with its initial generation grant.
+  (def- start-worker ((owner pid) (i i64)) -> pid !actors
+    (let ((p (spawn worker (list owner i))))
+      (send p 1)
+      p))
+
+  ;; Keep the steady-state density endpoint on its fixed grant and return route.
+  (def- density-listen ((owner pid) (expected i64)) -> nil !actors
+    (let ((msg (recv)))
+      (if (eq msg expected)
+        (progn (send owner msg) (density-listen owner (fx+ expected 4096)))
+        (error "wrong density request token"))))
+
+  ;; A new density endpoint acknowledges its installed grant before accepting pings.
+  (def- density-worker ((owner pid) (id i64)) -> nil !actors
+    (let ((gen (recv)))
+      (check (eq gen 1) "wrong initial density grant generation")
+      (let ((cap (grant id gen)))
+        (send owner cap)
+        (density-listen owner (token cap 1)))))
+
+  ;; Spawn every endpoint independently and keep grant installation on its mailbox.
+  (def- launch-density-worker ((owner pid) (id i64)) -> pid !actors
+    (let ((p (spawn density-worker (list owner id))))
+      (send p 1)
+      p))
+
+  ;; Fill the dense mailbox slots before draining readiness in the single-dispatcher modes.
+  (def- launch-dense ((owner pid) (handles (!vec pid)) (i i64) (handoff bool)) -> (!vec pid) !actors
+    (if (fx= i (len handles)) handles
+      (let ((p (if handoff (launch-density-worker owner i) (start-worker owner i))))
+        (launch-dense owner (put handles i p) (fx+ i 1) handoff))))
+
+  ;; Keep the storm's direct workers in the same table as its independently rebound workers.
+  (def- launch ((owner pid) (handles (map i64 pid)) (i i64) (n i64)) -> (map i64 pid) !actors
+    (if (fx= i n) handles
+      (launch owner (put handles i (start-worker owner i)) (fx+ i 1) n)))
+
+  ;; Send the full-batch control's checked ping wave without hashing worker IDs.
+  (def- ping-direct ((handles (vec pid)) (i i64) (phase i64)) -> nil !actors
+    (if (fx= i (len handles)) nil
+      (progn (send (at handles i) (token (grant i 1) phase))
+             (ping-direct handles (fx+ i 1) phase))))
+
+  ;; Enqueue a supervised wave before draining. Negative injects a fault; zero shuts down workers.
+  (def- dispatch ((handles (map i64 pid)) (lo i64) (hi i64) (gen i64) (phase i64)) -> nil !actors
+    (if (fx= lo hi) nil
+      (let ((cap (grant lo gen)))
+        (send (get handles lo) (cond ((fx< phase 0) (fx- 0 cap))
+                                    ((fx= phase 0) 'stop)
+                                    (t (token cap phase))))
+        (dispatch handles (fx+ lo 1) hi gen phase))))
+
+  ;; During storms, leave other waves' replies and supervisor messages queued.
+  (def- wave-reply ((low i64) (high i64) (sign i64) (selective bool)) -> i64 !actors
+    (if selective
+      (recv-match
+        (x :when (and (fixnump x) (fx>= (fx* x sign) low) (fx< (fx* x sign) high)) (fx* x sign))
+        ((list 'sup-max-restarts _ _ _) (error "supervisor restart budget exhausted"))
+        ((list 'child-done _ _) (error "supervised worker stopped during a reply wave"))
+        ((:after 15000) (error "missing worker reply")))
+      (let ((msg (recv)))
+        (if (fixnump msg) (fx* msg sign) (error "wrong density reply token")))))
+
+  ;; Track exact endpoint and wave membership, not just an aggregate sum.
+  (def- collect-wave ((seen !i64-vec) (lo i64) (hi i64) (base i64) (left i64) (sign i64) (selective bool)) -> nil !actors
+    (if (fx= left 0) nil
+      (let ((id (fx- (wave-reply (fx+ base lo) (fx+ base hi) sign selective) base)))
+        (check (and (fx>= id lo) (fx< id hi) (fx= (i64-vec-ref seen id) 0)) "bad or duplicate worker reply")
+        (collect-wave (i64-vec-set seen id 1) lo hi base (fx- left 1) sign selective))))
+
+  ;; Each token identifies one endpoint in this wave, independent of arrival order.
+  ;; At generation 1, grant(id + k, 1) = grant(id, 1) + k, also used by shard-sum.
+  (def- receive-wave ((seen !i64-vec) (base i64) (width i64) (left i64)) -> nil !actors
+    (if (fx= left 0) nil
+      (let ((msg (recv)))
+        (if (and (fixnump msg) (fx>= msg base) (fx< msg (fx+ base width)))
+          (let ((id (fx- msg base)))
+            (if (fx= (i64-vec-ref seen id) 0)
+              (receive-wave (i64-vec-set seen id 1) base width (fx- left 1))
+              (error "duplicate density reply")))
+          (error "wrong density reply token")))))
+
+  ;; Keep exactly one request in flight per shard so same-worker recv handoff can run.
+  (def- ping-handoff ((handles (vec pid)) (n i64) (i i64) (base i64) (sum i64)) -> i64 !actors
+    (if (fx= i n) sum
+      (let ((expected (fx+ base i)))
+        (send (at handles i) expected)
+        (let ((msg (recv)))
+          (if (eq msg expected)
+            (ping-handoff handles n (fx+ i 1) base (fx+ sum msg))
+            (error "wrong handoff reply"))))))
+
+  ;; Every storm phase leaves supervisor notices queued and accepts only its signed token range.
+  (def- receive-storm-wave ((lo i64) (hi i64) (base i64) (sign i64)) -> nil !actors
+    (collect-wave (i64-vec-make 1000 0) lo hi base (fx- hi lo) sign t))
+
+  ;; Find the exact rollup metric; Pss_Anon and Shared_* are not substitutes for Pss.
+  (def- rollup-kib ((lines (list str)) (key str)) -> i64
+    (if (null lines) (error (cat "missing smaps_rollup metric " key))
+      (let ((parts (s/split-ws (car lines))))
+        (if (and (fx= (length parts) 3) (equal (car parts) key) (equal (nth 2 parts) "kB"))
+          (let ((value (s/parse-pos-int (cadr parts))))
+            (if value value (error (cat "invalid smaps_rollup metric " key))))
+          (rollup-kib (cdr lines) key)))))
+
+  ;; Snapshot live memory without lazily starting a dirty-I/O pool just to read one procfs record.
+  (def- live-memory () -> (pair i64 i64) (!fs !fs-ro)
+    (let ((fd (fd-open "/proc/self/smaps_rollup" 0 0)))
+      (check (fx>= fd 0) "cannot open smaps_rollup")
+      (let* ((data (fd-pread fd 4096 0)) (rc (fd-close fd)))
+        (check (and (fx= rc 0) (fx< (len data) 4096) (s/ends-with data "\n")) "cannot read complete smaps_rollup")
+        (let ((rows (s/split-lines data)))
+          (cons (rollup-kib rows "Pss:") (rollup-kib rows "Rss:"))))))
+
+  ;; Append the measured checksum only for the matched software arms.
+  (def- density-result ((launch-ns i64) (ping-ns i64) (memory (pair i64 i64)) (sum (? i64))) -> str
+    (let ((p (str (car memory))) (r (str (cdr memory))))
+      (cat (str launch-ns) " " (str ping-ns) " " p " " r " " p " " r " 0"
+           (if sum (cat " " (str sum)) ""))))
+
+  ;; Preserve the memory-first batched control and its per-reply checks.
+  (def measure-density () -> str (!actors !io !fs !fs-ro)
+    (let* ((start (sys-time-ns)) (owner (self)) (base (grant 0 1))
+           ((empty (!vec pid)) (vec-make 1000 owner))
+           (handles (launch-dense owner empty 0 nil)))
+      (collect-wave (i64-vec-make 1000 0) 0 1000 base 1000 1 nil)
+      (let* ((launch-ns (fx- (sys-time-ns) start)) (memory (live-memory)))
+        (ping-direct handles 0 1)
+        (collect-wave (i64-vec-make 1000 0) 0 1000 (token base 1) 1000 1 nil)
+        (let* (((seen !i64-vec) (i64-vec-make 1000 0)) (ping-start (sys-time-ns)))
+          (ping-direct handles 0 2)
+          (collect-wave seen 0 1000 (token base 2) 1000 1 nil)
+          (density-result launch-ns (fx- (sys-time-ns) ping-start) memory nil)))))
+
+  ;; A single-worker handoff sweep needs no intermediate dispatcher.
+  (def measure-density-one () -> str (!actors !io !fs !fs-ro)
+    (let* ((start (sys-time-ns)) (owner (self))
+           ((empty (!vec pid)) (vec-make 1000 owner))
+           (handles (launch-dense owner empty 0 t)))
+      (receive-wave (i64-vec-make 1000 0) (grant 0 1) 1000 1000)
+      (let* ((launch-ns (fx- (sys-time-ns) start)) (memory (live-memory)))
+        (ping-handoff handles 1000 0 (token (grant 0 1) 1) 0)
+        (let* ((ping-start (sys-time-ns)) (sum (ping-handoff handles 1000 0 (token (grant 0 1) 2) 0)))
+          (density-result launch-ns (fx- (sys-time-ns) ping-start) memory sum)))))
+
+  ;; Sum 250 consecutive tokens: 250 times the base plus 250*249/2.
+  (def- shard-sum ((shard i64) (phase i64)) -> i64
+    (fx+ (fx* (token (grant (fx* shard 250) 1) phase) 250) 31125))
+
+  ;; Submit one window without a round trip per spawn; each child still receives its grant.
+  (def- spawn-window ((owner pid) (handles (!vec pid)) (lo i64) (i i64) (end i64)) -> (!vec pid) !actors
+    (if (fx= i end) handles
+      (spawn-window owner (put handles i (launch-density-worker owner (fx+ lo i))) lo (fx+ i 1) end)))
+
+  ;; Drain each bounded READY wave before admitting more children to the shard's run queue.
+  (def- launch-shard ((owner pid) (handles (!vec pid)) (lo i64) (i i64)) -> (!vec pid) !actors
+    (let ((n (len handles)))
+      (if (fx= i n) handles
+        (let* ((end (if (fx< (fx+ i 32) n) (fx+ i 32) n))
+               (width (fx- end i)) ((next (!vec pid)) (spawn-window owner handles lo i end)))
+          (receive-wave (i64-vec-make width 0) (grant (fx+ lo i) 1) width width)
+          (launch-shard owner next lo end)))))
+
+  ;; Open thread-self on the calling scheduler thread. High-level file I/O is offloaded in ACR.
+  (def- scheduler-tid () -> i64 (!fs !fs-ro)
+    (let ((fd (fd-open "/proc/thread-self/stat" 0 0)))
+      (check (fx>= fd 0) "cannot inspect density scheduler thread")
+      (let* ((stat (fd-pread fd 32 0)) (rc (fd-close fd)) (end (string-find stat " " 0))
+             (tid (if (fx> end 0) (s/parse-pos-int (sub stat 0 end)) nil)))
+        (if (and (fx= rc 0) tid) tid (error "invalid density scheduler thread ID")))))
+
+  ;; Shards own disjoint endpoints and report only after checking all local responses.
+  (def- density-shard ((root pid) (shard i64)) -> nil (!actors !fs !fs-ro)
+    (let* ((lo (fx* shard 250)) (owner (self))
+           ((empty (!vec pid)) (vec-make 250 owner))
+           (handles (launch-shard owner empty lo 0)))
+      (send root (shard-sum shard 0))
+      (check (eq (recv) 'warm) "missing density warmup command")
+      (let* ((tid (scheduler-tid)) (sum (ping-handoff handles 250 0 (token (grant lo 1) 1) 0)))
+        (send root (list 'placement shard tid sum)))
+      (check (eq (recv) 'timed) "missing density timed command")
+      (send root (ping-handoff handles 250 0 (token (grant lo 1) 2) 0))
+      (check (eq (recv) 'placement) "missing density placement command")
+      (send root (list 'placement shard (scheduler-tid) 0))
+      (check (eq (recv) 'stop) "unexpected reply after timed sweep"))
+    nil)
+
+  ;; Adjacent sums differ by 250*250. Fail early on a shard exit, bad sum or duplicate.
+  (def- density-barrier ((phase i64) (left i64) (seen i64) (sum i64)) -> i64 !actors
+    (if (fx= left 0) sum
+      (recv-match
+        ((list 'down _ reason) (error "density shard exited before barrier:" reason))
+        (msg
+          (let ((base (shard-sum 0 phase)))
+            (check (and (fixnump msg) (fx>= msg base) (fx<= msg (shard-sum 3 phase))) "wrong density barrier checksum")
+            (let* ((shard (fx/ (fx- msg base) 62500)) (bit (fxshl 1 shard)))
+              (check (and (fx= msg (shard-sum shard phase)) (fx= (fxand seen bit) 0)) "bad or duplicate density shard")
+              (density-barrier phase (fx- left 1) (fxor seen bit) (fx+ sum msg)))))
+        ((:after 15000) (error "missing density shard")))))
+
+  ;; Remove the exiting PID from the at most four outstanding monitor targets.
+  (def- drop-shard ((p pid) (pending (list pid))) -> (list pid)
+    (cond ((null pending) nil)
+          ((equal p (car pending)) (cdr pending))
+          (t (cons (car pending) (drop-shard p (cdr pending))))))
+
+  ;; Drain one normal exit per monitored shard before publishing the sample.
+  (def- reap-shards ((pending (list pid))) -> nil !actors
+    (if (null pending) nil
+      (recv-match
+        ((list 'down p reason)
+         (check (member p pending) "unexpected density shard exit")
+         (if (not (eq reason 'normal)) (error "density shard failed during stop:" reason)
+           (reap-shards (drop-shard p pending))))
+        (_ (error "unexpected message while stopping density shards"))
+        ((:after 15000) (error "density shard did not stop")))))
+
+  ;; Check every shard report; strict locality samples also require four distinct worker threads.
+  (def- placement-barrier ((strict bool) (warm bool) (left i64) (tids (list i64)) (out (map i64 i64))) -> (map i64 i64) !actors
+    (if (fx= left 0) out
+      (recv-match
+        ((list 'down _ reason) (error "density shard exited during placement probe:" reason))
+        ((list 'placement shard tid sum)
+         (check (and (fixnump shard) (fx>= shard 0) (fx< shard 4) (not (has out shard))
+                     (fixnump tid) (fx> tid 0)) "invalid density placement report")
+         (check (or (not strict) (not (member tid tids))) "density shards require four distinct scheduler threads")
+         (check (eq sum (if warm (shard-sum shard 1) 0)) "wrong density placement checksum")
+         (placement-barrier strict warm (fx- left 1) (cons tid tids) (put out shard tid)))
+        (_ (error "unexpected density placement message"))
+        ((:after 15000) (error "missing density placement report")))))
+
+  ;; Native main sends without pulling parked shards onto its own worker.
+  (def- probe-placement ((a pid) (b pid) (c pid) (d pid) (strict bool)) -> (map i64 i64) !actors
+    (send a 'placement) (send b 'placement) (send c 'placement) (send d 'placement)
+    (placement-barrier strict nil 4 nil (map)))
+
+  ;; Count observed distinct shard threads without assuming four configured workers all ran a shard.
+  (def- distinct-threads ((placement (map i64 i64)) (shard i64) (tids (list i64))) -> i64
+    (if (fx= shard 4) (len tids)
+      (let ((tid (get placement shard)))
+        (distinct-threads placement (fx+ shard 1) (if (member tid tids) tids (cons tid tids))))))
+
+  ;; Keep the main runner's strict wire record; migratory probes append their observed thread counts.
+  (def- placed-result ((strict bool) (output str) (before (map i64 i64)) (after (map i64 i64))) -> str
+    (if strict output
+      (cat output " " (str (distinct-threads before 0 nil)) " " (str (distinct-threads after 0 nil)))))
+
+  ;; The pinned-locality control requires stable placement; the work-stealing control permits migration.
+  (def measure-density-four ((strict bool)) -> str (!actors !io !fs-ro !fs)
+    (let* ((start (sys-time-ns)) (owner (self))
+           (a (spawn density-shard (list owner 0))) (b (spawn density-shard (list owner 1)))
+           (c (spawn density-shard (list owner 2))) (d (spawn density-shard (list owner 3))))
+      (monitor a) (monitor b) (monitor c) (monitor d)
+      (density-barrier 0 4 0 0)
+      (let* ((launch-ns (fx- (sys-time-ns) start)) (memory (live-memory)))
+        (send a 'warm) (send b 'warm) (send c 'warm) (send d 'warm)
+        (let* ((placement (placement-barrier strict t 4 nil (map))) (ping-start (sys-time-ns)))
+          (send a 'timed) (send b 'timed) (send c 'timed) (send d 'timed)
+          (let* ((sum (density-barrier 2 4 0 0)) (ping-ns (fx- (sys-time-ns) ping-start))
+                 (after (probe-placement a b c d strict)))
+            (check (or (not strict) (equal placement after)) "density shard placement changed")
+            (send a 'stop) (send b 'stop) (send c 'stop) (send d 'stop)
+            (reap-shards (list a b c d))
+            (placed-result strict (density-result launch-ns ping-ns memory sum) placement after))))))
+
+  ;; Expose a uniform typed thunk result for the supervisor, even on graceful stop.
+  (def- supervised-worker ((owner pid) (id i64)) -> sym !actors
+    (worker owner id)
+    'stopped)
+
+  ;; Construct real one-for-one specs for exactly the 100 fault targets.
+  (def- specs ((owner pid) (i i64) (acc (list (sup/ChildSpec sym sym !actors))))
+      -> (list (sup/ChildSpec sym sym !actors)) !actors
+    (if (fx= i 1000) acc
+      (specs owner (fx+ i 1)
+        (cons (sup/acr-child-spec (sym (cat "worker-" (str i)))
+                (lambda () (supervised-worker owner i))) acc))))
+
+  ;; Resolve only the supervisor's numbered child names into the bounded capability table.
+  (def- child-id ((name sym)) -> i64
+    (let* ((text (str name))
+           (i (if (s/starts-with text "worker-") (s/parse-pos-int (sub text 7 (len text))) nil)))
+      (if (and i (fx>= i 900) (fx< i 1000) (equal text (cat "worker-" (str i))))
+        i (error "unexpected supervisor child ID"))))
+
+  ;; Install the initial grants only after the supervisor has linked every child.
+  (def- register ((initial (list any)) (handles (map i64 pid))) -> (map i64 pid) !actors
+    (if (null initial) handles
+      (let* ((entry (car initial)) (id (child-id (car entry))) (p (cadr entry)))
+        (check (and (pidp p) (not (has handles id))) "invalid initial child handle")
+        (send p 1)
+        (register (cdr initial) (put handles id p)))))
+
+  ;; Validate a real supervisor exit/restart notice before installing a new mailbox grant.
+  (def- rebind ((handles (map i64 pid)) (replaced !i64-vec) (left i64)) -> (map i64 pid) !actors
+    (if (fx= left 0) handles
+      (let* ((notice (recv-match
+                       ((list 'child-restarted name old fresh _) (vec (child-id name) old fresh))
+                       ((list 'sup-max-restarts _ _ _) (error "supervisor restart budget exhausted"))
+                       ((:after 15000) (error "missing supervisor restart notice"))))
+             (id (at notice 0)) (old (at notice 1)) (fresh (at notice 2)))
+        (check (and (equal old (get handles id)) (pidp fresh) (not (equal fresh old))
+                    (fx= (i64-vec-ref replaced id) 0)) "bad replacement identity")
+        (send fresh 2)
+        (rebind (put handles id fresh) (i64-vec-set replaced id 1) (fx- left 1)))))
+
+  ;; Drain both halves of healthy work around recovery; use fresh grant IDs for denials and health.
+  (def- recover-wave ((handles (map i64 pid))) -> nil !actors
+    (dispatch handles 900 1000 1 -1)
+    (dispatch handles 0 450 1 3)
+    (receive-storm-wave 0 450 (token (grant 0 1) 3) 1)
+    (let ((next (rebind handles (i64-vec-make 1000 0) 100)))
+      (receive-storm-wave 900 1000 (grant 0 2) 1)
+      (dispatch next 450 900 1 3)
+      (receive-storm-wave 450 900 (token (grant 0 1) 3) 1)
+      (dispatch next 900 1000 1 4)
+      (receive-storm-wave 900 1000 (token (grant 0 2) 4) -1)
+      (dispatch next 900 1000 2 5)
+      (receive-storm-wave 900 1000 (token (grant 0 2) 5) 1)))
+
+  ;; Quiesce all senders outside the timer before checking for duplicate or stray messages.
+  (def- stop-storm ((handles (map i64 pid)) (manager pid)) -> nil !actors
+    (dispatch handles 0 900 1 0)
+    (receive-storm-wave 0 900 (token (grant 0 1) 6) 1)
+    (send manager 'stop)
+    (recv-match ((list 'sup-stopped p) :when (equal p manager) nil)
+                ((:after 15000) (error "supervisor did not stop")))
+    (recv-match (_ (error "unmatched storm message")) ((:after 0) nil)))
+
+  ;; Keep all 900 healthy endpoints active while the independent supervisor handles queued faults.
+  (def measure-storm () -> str (!actors !io)
+    (let* ((owner (self))
+           (manager (sup/start-supervisor-typed-opts 'one-for-one (specs owner 900 nil) 100 60))
+           (direct (launch owner (map) 0 900))
+           (initial (recv-match ((list 'sup-ready p items) :when (equal p manager) items)
+                                ((:after 15000) (error "supervisor unavailable"))))
+           (handles (register initial direct)))
+      (receive-storm-wave 0 1000 (grant 0 1) 1)
+      (dispatch handles 0 1000 1 1)
+      (receive-storm-wave 0 1000 (token (grant 0 1) 1) 1)
+      (let ((start (sys-time-ns)))
+        (recover-wave handles)
+        (let ((ns (fx- (sys-time-ns) start)))
+          (stop-storm handles manager)
+          (cat (str ns) " 100 900"))))))

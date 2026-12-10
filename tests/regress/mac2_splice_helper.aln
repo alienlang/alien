@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a plain function used as a macro helper checks its own ,@ operand
+(def helper (x) `(list 1 ,@x))
+(defmacro m (x) (helper x))
+(def main () (m 5))

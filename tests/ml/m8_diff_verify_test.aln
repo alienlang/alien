@@ -1,0 +1,1550 @@
+;;; tests/ml/m8_diff_verify_test.aln -- M8 4-way GPU-IR differential fuzzer,
+;;; certified fusion translation validation, and exhaustive autograd gradcheck.
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m8_diff_verify_test.aln --run main
+
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.shape :as shx)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.cpu_emit :as ce)
+(import ml.flash_attn :as fa)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
+(import ml.lora :as lora)
+(import ml.mixed_precision :as mp)
+(import ml.math_pure :as mathp)
+(import ml.exec_rt :as xrt)
+(import ml.graph :as gr)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+
+;; ---------------------------------------------------------------------------
+;; 0. Shared assertion, numeric, and tool-resolution helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts that expected equals actual structurally, raising an error otherwise.
+(def assert-eq (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts that result pair res is (ok . val) and returns val.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts that haystack string contains needle substring.
+(def assert-contains (name haystack needle)
+  (if (and (stringp haystack) (strx/contains haystack needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
+
+;; Converts an Alien number to f64.
+(def to-f64 (v)
+  (if (f64p v) v (f64 v)))
+
+;; Returns |a - b| for f64 values.
+(def f64-abs-diff (a b)
+  (let ((d (f64- a b)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Checks elementwise allclose between two flat numeric lists within absolute tolerance tol.
+(def allclose-loop (name xs ys tol idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch at index " (str idx))))
+    (t
+     (let* ((a (to-f64 (car xs)))
+            (b (to-f64 (car ys)))
+            (d (f64-abs-diff a b)))
+       (if (and (not (num/f64-nan-p a))
+                (not (num/f64-nan-p b))
+                (num/f64-le d tol))
+         (allclose-loop name (cdr xs) (cdr ys) tol (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": expected " (str a) " got " (str b) " diff " (str d) " tol " (str tol))))))))
+
+;; Asserts two flat numeric lists are elementwise close within tol.
+(def assert-allclose (name expected actual tol)
+  (allclose-loop name expected actual tol 0))
+
+;; Checks bit-exact IEEE-754 f32 equality between two flat f64 lists.
+(def f32-bits-eq-loop (name xs ys idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch at index " (str idx))))
+    (t
+     (let* ((ba (bc/f32-to-bits (to-f64 (car xs))))
+            (bb (bc/f32-to-bits (to-f64 (car ys)))))
+       (if (fx= ba bb)
+         (f32-bits-eq-loop name (cdr xs) (cdr ys) (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": f32 bits mismatch expected " (str (car xs)) " (" (str ba) ") got "
+                     (str (car ys)) " (" (str bb) ")")))))))
+
+;; Asserts two flat numeric lists have identical IEEE-754 f32 bit patterns.
+(def assert-f32-bits-eq (name expected actual)
+  (f32-bits-eq-loop name expected actual 0))
+
+;; Advances a deterministic 31-bit LCG state.
+(def lcg-next (st)
+  (fxmod (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Generates a deterministic list of n f32-rounded values in [-scale, scale].
+(def gen-f32-list-loop (n st scale acc)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((st1 (lcg-next st))
+           (r (fxmod st1 2001))
+           (v (num/f32-round (f64* scale (f64/ (f64 (fx- r 1000)) 1000.0)))))
+      (gen-f32-list-loop (fx- n 1) st1 scale (cons v acc)))))
+
+;; Generates a deterministic list of n f32-rounded values in [-scale, scale].
+(def gen-f32-list (n seed scale)
+  (gen-f32-list-loop n seed scale nil))
+
+;; Generates a deterministic list of n f64 values in [offset - scale, offset + scale].
+(def gen-f64-list-loop (n st scale offset acc)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((st1 (lcg-next st))
+           (r (fxmod st1 2001))
+           (v (f64+ offset (f64* scale (f64/ (f64 (fx- r 1000)) 1000.0)))))
+      (gen-f64-list-loop (fx- n 1) st1 scale offset (cons v acc)))))
+
+;; Generates a deterministic list of n f64 values in [offset - scale, offset + scale].
+(def gen-f64-list (n seed scale offset)
+  (gen-f64-list-loop n seed scale offset nil))
+
+;; Generates a deterministic f32 Tensor of given shape, seed, scale, and offset.
+(def make-seeded-f32 (shape seed scale offset)
+  (let* ((n (shx/shape-numel shape))
+         (xs (gen-f64-list n seed scale offset)))
+    (ten/tensor-from-f32-list shape xs)))
+
+;; Generates a deterministic f64 Tensor of given shape, seed, scale, and offset.
+(def make-seeded-f64 (shape seed scale offset)
+  (let* ((n (shx/shape-numel shape))
+         (xs (gen-f64-list n seed scale offset)))
+    (ten/tensor-from-f64-list shape xs)))
+
+;; Converts a persistent vector into a list in reverse accumulation order.
+(def pvec-to-list-rev (pv i acc)
+  (if (fx< i 0)
+    acc
+    (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Converts a persistent vector to a list.
+(def pvec-to-list (pv)
+  (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
+
+;; Converts a vector into a list in index order.
+(def vec-to-list-loop (v i acc)
+  (if (fx< i 0)
+    acc
+    (vec-to-list-loop v (fx- i 1) (cons (at v i) acc))))
+
+;; Converts a vector to a list.
+(def vec-to-list (v)
+  (vec-to-list-loop v (fx- (len v) 1) nil))
+
+;; Populates an f32-vec from a list of f64 values.
+(def list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
+  (if (null xs)
+    out
+    (let (((out1 !f32-vec) (put out i (car xs))))
+      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
+
+;; Converts a list of f64 values into an f32-vec.
+(def list->f32-vec ((xs (list f64))) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
+    (list->f32-vec-loop xs out 0)))
+
+;; Populates a persistent vector from a list of f32-rounded values.
+(def list->f32-pvec-loop (xs pv)
+  (if (null xs)
+    pv
+    (list->f32-pvec-loop (cdr xs) (pvec-push pv (num/f32-round (to-f64 (car xs)))))))
+
+;; Creates an f32 SimBuf from a list of numbers.
+(def buf-f32-from-list (xs)
+  (sim/make-simbuf -1 'f32 (list->f32-pvec-loop xs (pvec-empty))))
+
+;; Extracts all elements of an f32 SimBuf as a list.
+(def buf-f32-to-list (buf)
+  (pvec-to-list (sim/simbuf-data buf)))
+
+;; Looks up a named output SimBuf from a simulator output map.
+(def get-out-buf (label out-map pname)
+  (if (has out-map pname)
+    (get out-map pname)
+    (error (cat label ": missing output buffer " pname))))
+
+;; Returns t iff bin is an executable file path.
+(def exe-path-p (bin) !fs-ro
+  (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
+
+;; Use an explicit assembler when configured; an invalid override is an error, not a skip.
+(def resolve-ptxas-path () (!fs-ro !exec)
+  (let ((override (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (from-path (sh/which "ptxas")))
+    (cond
+      ((fx> (len override) 0)
+       (if (exe-path-p override) override (error "ALIEN_ML_PTXAS must name an executable ptxas")))
+      ((exe-path-p from-path) from-path)
+      (t nil))))
+
+;; Compile the daemon from this checkout so stale ext/ml/build binaries cannot affect parity.
+(def build-fresh-rt-bin (tmpdir) (!fs !fs-ro !exec)
+  (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
+         (cc (sh/which "cc"))
+         (_cc (assert-true "cc is required to build the C11 runtime" (exe-path-p cc)))
+         (res (sh/exec-cmd (list cc "-O2" "-std=c11" "-pthread" "-Iext/ml"
+                                 "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl") "")))
+    (if (not (fx= (at res 0) 0))
+      (error (cat "Failed to build alien-ml-rt: " (at res 1) "\n" (at res 2)))
+      out-bin)))
+
+;; Returns the active_handles count from daemon INFO on sess.
+(def get-active-handles! (sess) (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (s (get info "active_handles")))
+    (strx/parse-int-strict s)))
+
+;; Builds a read-only slice kernel argument descriptor for rt-kernel-launch.
+(def arg-ro (dtype handle)
+  (list 'ro dtype handle))
+
+;; Builds a mutable slice kernel argument descriptor for rt-kernel-launch.
+(def arg-mut (dtype handle)
+  (list 'mut dtype handle))
+
+;; Builds a scalar kernel argument descriptor for rt-kernel-launch.
+(def arg-scalar (dtype val)
+  (list 'scalar dtype val))
+
+;; Assembles one PTX file with ptxas --verbose, asserting rc == 0 and 0 register spills.
+(def run-ptxas-one! (ptxas-bin gpu-name tmpdir ident ptx-str) (!fs !exec)
+  (let* ((base (cat ident "_" gpu-name))
+         (ptx-path (sh/path-join tmpdir (cat base ".ptx")))
+         (cubin-path (sh/path-join tmpdir (cat base ".cubin")))
+         (_wr (bytes-write-file ptx-str ptx-path 420))
+         (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" gpu-name) "--verbose" ptx-path "-o" cubin-path) ""))
+         (rc (at res 0))
+         (out-s (at res 1))
+         (err-s (at res 2))
+         (combined (cat out-s "\n" err-s)))
+    (cond
+      ((not (fx= rc 0))
+       (error (cat "ptxas FAILED for " base " (rc=" (str rc) "):\n" combined)))
+      ((not (strx/contains combined "0 bytes spill stores, 0 bytes spill loads"))
+       (error (cat "ptxas SPILL DETECTED for " base ":\n" combined)))
+      (t t))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Suite 1: 4-Way GPU-IR Differential Fuzzer (26 diverse GirKernels)
+;;    simt_sim == ptx_interp (sm_80 & sm_90) == cpu_emit == ptxas (0 spills)
+;; ---------------------------------------------------------------------------
+
+;; Builds the 25 uniform-signature (a, b, out, n) diverse GirKernel AST specs.
+(def make-suite1-uniform-kernels ()
+  (list
+    ;; 1. Elementwise arithmetic chain
+    (list "fuzz-ew-add-mul"
+      '(def-kernel fuzz-ew-add-mul
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (+ (* va vb) (- va vb))))))))
+
+    ;; 2. Elementwise Horner FMA polynomial
+    (list "fuzz-ew-fma-poly"
+      '(def-kernel fuzz-ew-fma-poly
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (fma (fma va 0.5 vb) va (+ -0.25 vb))))))))
+
+    ;; 3. Elementwise exp2 + log2 chain
+    (list "fuzz-ew-exp2-log2"
+      '(def-kernel fuzz-ew-exp2-log2
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (+ (exp2-approx (* va 0.5)) (log2-approx (+ (abs vb) 1.0)))))))))
+
+    ;; 4. Elementwise sqrt * rsqrt-approx chain
+    (list "fuzz-ew-sqrt-rsqrt"
+      '(def-kernel fuzz-ew-sqrt-rsqrt
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (* (sqrt (+ (abs va) 0.5)) (rsqrt-approx (+ (abs vb) 1.0)))))))))
+
+    ;; 5. Elementwise silu + sigmoid via exp2-approx
+    (list "fuzz-ew-silu-sig"
+      '(def-kernel fuzz-ew-silu-sig
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i)))
+                   (l2e f32 1.4426950408889634))
+               (put! out (cast i64 i)
+                 (+ (/ va (+ 1.0 (exp2-approx (* (neg va) l2e))))
+                    (/ 1.0 (+ 1.0 (exp2-approx (* (neg vb) l2e)))))))))))
+
+    ;; 6. Elementwise min/max clamp + abs
+    (list "fuzz-ew-min-max-clamp"
+      '(def-kernel fuzz-ew-min-max-clamp
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (+ (min (max va -0.5) 0.5) (abs vb))))))))
+
+    ;; 7. Elementwise division + negation
+    (list "fuzz-ew-div-neg"
+      '(def-kernel fuzz-ew-div-neg
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (+ (/ (neg va) (+ (abs vb) 1.0)) (* va 0.25))))))))
+
+    ;; 8. Elementwise value-if select + fma
+    (list "fuzz-ew-select-fma"
+      '(def-kernel fuzz-ew-select-fma
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i)
+                 (if (>= va 0.0) (fma va vb 0.5) (fma vb 0.5 (neg va)))))))))
+
+    ;; 9. Conditional if branch
+    (list "fuzz-if-branch"
+      '(def-kernel fuzz-if-branch
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i)))
+                   (res f32 0.0))
+               (if (> va vb)
+                 (set! res (+ (* va 2.0) vb))
+                 (set! res (- (* vb 2.0) va)))
+               (put! out (cast i64 i) res))))))
+
+    ;; 10. Nested if classification
+    (list "fuzz-if-nested"
+      '(def-kernel fuzz-if-nested
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i)))
+                   (res f32 0.0))
+               (if (< va -0.25)
+                 (set! res (- va vb))
+                 (if (> va 0.25)
+                   (set! res (+ va (* vb 0.5)))
+                   (set! res (* (+ va vb) 0.25))))
+               (put! out (cast i64 i) res))))))
+
+    ;; 11. Loop recurrence accumulator
+    (list "fuzz-for-acc"
+      '(def-kernel fuzz-for-acc
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i)))
+                   (acc f32 0.0)
+                   (k i32 0))
+               (while (< k 5)
+                 (set! acc (+ (* acc 0.5) (+ va (* vb (* 0.1 (cast f32 k))))))
+                 (set! k (+ k 1)))
+               (put! out (cast i64 i) acc))))))
+
+    ;; 12. Loop with inner if branch
+    (list "fuzz-for-if-comb"
+      '(def-kernel fuzz-for-if-comb
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i)))
+                   (acc f32 0.0)
+                   (k i32 0))
+               (while (< k 6)
+                 (if (< k 3)
+                   (set! acc (+ acc (* va 0.25)))
+                   (set! acc (- acc (* vb 0.25))))
+                 (set! k (+ k 1)))
+               (put! out (cast i64 i) acc))))))
+
+    ;; 13. Nested loop bilinear accumulation
+    (list "fuzz-for-nested"
+      '(def-kernel fuzz-for-nested
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i)))
+                   (acc f32 0.0)
+                   (r i32 0))
+               (while (< r 2)
+                 (let ((c i32 0))
+                   (while (< c 3)
+                     (set! acc (+ acc (* (+ va (* 0.1 (cast f32 r))) (+ vb (* 0.1 (cast f32 c))))))
+                     (set! c (+ c 1))))
+                 (set! r (+ r 1)))
+               (put! out (cast i64 i) acc))))))
+
+    ;; 14. Shared memory + sync-threads reverse exchange
+    (list "fuzz-smem-bar-rev"
+      '(def-kernel fuzz-smem-bar-rev
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1) :smem ((sa f32 32)))
+         (let ((i i32 (tid-x)))
+           (shared-put! sa i (if (< i n) (at a (cast i64 i)) 0.0))
+           (sync-threads)
+           (if (< i n)
+             (let ((rev f32 (shared-at sa (- 31 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (put! out (cast i64 i) (+ rev vb)))))))
+
+    ;; 15. Shared memory + sync-threads 3-point stencil
+    (list "fuzz-smem-bar-stencil"
+      '(def-kernel fuzz-smem-bar-stencil
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1) :smem ((sa f32 32)))
+         (let ((i i32 (tid-x)))
+           (shared-put! sa i (if (< i n) (at a (cast i64 i)) 0.0))
+           (sync-threads)
+           (if (< i n)
+             (let ((l i32 (if (> i 0) (- i 1) 0))
+                   (r i32 (if (< i 31) (+ i 1) 31)))
+               (put! out (cast i64 i)
+                 (+ (* (+ (+ (shared-at sa l) (* 2.0 (shared-at sa i))) (shared-at sa r)) 0.25)
+                    (at b (cast i64 i)))))))))
+
+    ;; 16. Shared memory + sync-threads tree sum reduction
+    (list "fuzz-smem-reduce-sum"
+      '(def-kernel fuzz-smem-reduce-sum
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1) :smem ((s f32 32)))
+         (let ((i i32 (tid-x)))
+           (shared-put! s i (if (< i n) (+ (at a (cast i64 i)) (at b (cast i64 i))) 0.0))
+           (sync-threads)
+           (if (< i 16) (shared-put! s i (+ (shared-at s i) (shared-at s (+ i 16)))))
+           (sync-threads)
+           (if (< i 8) (shared-put! s i (+ (shared-at s i) (shared-at s (+ i 8)))))
+           (sync-threads)
+           (if (< i 4) (shared-put! s i (+ (shared-at s i) (shared-at s (+ i 4)))))
+           (sync-threads)
+           (if (< i 2) (shared-put! s i (+ (shared-at s i) (shared-at s (+ i 2)))))
+           (sync-threads)
+           (if (= i 0) (shared-put! s 0 (+ (shared-at s 0) (shared-at s 1))))
+           (sync-threads)
+           (if (< i n)
+             (put! out (cast i64 i) (shared-at s 0))))))
+
+    ;; 17. Shared memory + sync-threads tree max reduction
+    (list "fuzz-smem-reduce-max"
+      '(def-kernel fuzz-smem-reduce-max
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1) :smem ((s f32 32)))
+         (let ((i i32 (tid-x)))
+           (shared-put! s i (if (< i n) (max (at a (cast i64 i)) (at b (cast i64 i))) -1000.0))
+           (sync-threads)
+           (if (< i 16) (shared-put! s i (max (shared-at s i) (shared-at s (+ i 16)))))
+           (sync-threads)
+           (if (< i 8) (shared-put! s i (max (shared-at s i) (shared-at s (+ i 8)))))
+           (sync-threads)
+           (if (< i 4) (shared-put! s i (max (shared-at s i) (shared-at s (+ i 4)))))
+           (sync-threads)
+           (if (< i 2) (shared-put! s i (max (shared-at s i) (shared-at s (+ i 2)))))
+           (sync-threads)
+           (if (= i 0) (shared-put! s 0 (max (shared-at s 0) (shared-at s 1))))
+           (sync-threads)
+           (if (< i n)
+             (put! out (cast i64 i) (shared-at s 0))))))
+
+    ;; 18. Warp shfl-xor butterfly sum reduction
+    (list "fuzz-shfl-xor-sum"
+      '(def-kernel fuzz-shfl-xor-sum
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let* ((i i32 (tid-x))
+                (v f32 (if (< i n) (+ (at a (cast i64 i)) (at b (cast i64 i))) 0.0)))
+           (set! v (+ v (warp-shfl-xor v 16)))
+           (set! v (+ v (warp-shfl-xor v 8)))
+           (set! v (+ v (warp-shfl-xor v 4)))
+           (set! v (+ v (warp-shfl-xor v 2)))
+           (set! v (+ v (warp-shfl-xor v 1)))
+           (if (< i n)
+             (put! out (cast i64 i) v)))))
+
+    ;; 19. Warp shfl-xor butterfly max reduction
+    (list "fuzz-shfl-xor-max"
+      '(def-kernel fuzz-shfl-xor-max
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let* ((i i32 (tid-x))
+                (v f32 (if (< i n) (at a (cast i64 i)) -1000.0)))
+           (set! v (max v (warp-shfl-xor v 16)))
+           (set! v (max v (warp-shfl-xor v 8)))
+           (set! v (max v (warp-shfl-xor v 4)))
+           (set! v (max v (warp-shfl-xor v 2)))
+           (set! v (max v (warp-shfl-xor v 1)))
+           (if (< i n)
+             (put! out (cast i64 i) (+ v (at b (cast i64 i))))))))
+
+    ;; 20. Warp shfl-down tree sum reduction
+    (list "fuzz-shfl-down-sum"
+      '(def-kernel fuzz-shfl-down-sum
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let* ((i i32 (tid-x))
+                (v f32 (if (< i n) (at a (cast i64 i)) 0.0)))
+           (set! v (+ v (warp-shfl-down v 16)))
+           (set! v (+ v (warp-shfl-down v 8)))
+           (set! v (+ v (warp-shfl-down v 4)))
+           (set! v (+ v (warp-shfl-down v 2)))
+           (set! v (+ v (warp-shfl-down v 1)))
+           (if (< i n)
+             (put! out (cast i64 i) (+ v (at b (cast i64 i))))))))
+
+    ;; 21. Combined warp shfl-down + shfl-xor neighbor mix
+    (list "fuzz-shfl-down-xor-mix"
+      '(def-kernel fuzz-shfl-down-xor-mix
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let* ((i i32 (tid-x))
+                (va f32 (if (< i n) (at a (cast i64 i)) 0.0))
+                (vb f32 (if (< i n) (at b (cast i64 i)) 0.0)))
+           (let ((d1 f32 (warp-shfl-down va 1))
+                 (x1 f32 (warp-shfl-xor vb 1)))
+             (if (< i n)
+               (put! out (cast i64 i) (+ d1 x1)))))))
+
+    ;; 22. f32 <-> bf16 roundtrip conversion
+    (list "fuzz-cvt-bf16-rt"
+      '(def-kernel fuzz-cvt-bf16-rt
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (let ((q u32 (f32-to-bf16-u32 va)))
+                 (put! out (cast i64 i) (+ (bf16-u32-to-f32 q) vb))))))))
+
+    ;; 23. f32 <-> f16 roundtrip conversion
+    (list "fuzz-cvt-f16-rt"
+      '(def-kernel fuzz-cvt-f16-rt
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((va f32 (at a (cast i64 i)))
+                   (vb f32 (at b (cast i64 i))))
+               (let ((q u32 (f32-to-f16-u32 va)))
+                 (put! out (cast i64 i) (+ (f16-u32-to-f32 q) vb))))))))
+
+    ;; 24. Mixed bf16 + f16 conversion pipeline
+    (list "fuzz-cvt-bf16-f16-mix"
+      '(def-kernel fuzz-cvt-bf16-f16-mix
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1))
+         (let ((i i32 (tid-x)))
+           (if (< i n)
+             (let ((qa u32 (f32-to-bf16-u32 (at a (cast i64 i))))
+                   (qb u32 (f32-to-f16-u32 (at b (cast i64 i)))))
+               (put! out (cast i64 i) (* (bf16-u32-to-f32 qa) (f16-u32-to-f32 qb))))))))
+
+    ;; 25. cp.async + commit + wait 0 + sync-threads shared cross-add
+    (list "fuzz-cp-async-add"
+      '(def-kernel fuzz-cp-async-add
+         ((a (slice f32 global)) (b (slice f32 global))
+          (out (slice f32 global mut)) (n i32))
+         (:block (32 1 1) :smem ((sa f32 32) (sb f32 32)))
+         (let ((i i32 (tid-x)))
+           (cp-async sa i a (cast i64 i))
+           (cp-async sb i b (cast i64 i))
+           (cp-async-commit)
+           (cp-async-wait 0)
+           (sync-threads)
+           (if (< i n)
+             (put! out (cast i64 i) (+ (shared-at sa i) (shared-at sb (- 31 i))))))))))
+
+;; Runs 4-way differential verification on one uniform (a, b, out, n) GirKernel.
+(def run-4way-uniform-one! (sess ptxas-bin tmpdir name ast a-list b-list) (!io !fs !fs-ro !net !exec !try)
+  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+         (k (assert-ok (cat name " gpu_verify") (gv/verify-kernel k0)))
+         (ptx-80 (assert-ok (cat name " emit-ptx sm_80") (pe/emit-ptx k 'sm_80)))
+         (ptx-90 (assert-ok (cat name " emit-ptx sm_90") (pe/emit-ptx k 'sm_90)))
+         (_p80 (assert-ok (cat name " ptx-parse sm_80") (pi/ptx-parse ptx-80)))
+         (_p90 (assert-ok (cat name " ptx-parse sm_90") (pi/ptx-parse ptx-90)))
+         (c11 (assert-ok (cat name " cpu_emit") (ce/emit-c11 k)))
+         (_cchk (assert-contains (cat name " c11 block") c11 "alien_kernel_block"))
+         (grid (list 1 1 1))
+         (blk (list 32 1 1))
+         (n 32)
+         (args-sim (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                         (sim/sim-arg-scalar 'i32 n)))
+         (args-p80 (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                         (sim/sim-arg-scalar 'i32 n)))
+         (args-p90 (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                         (sim/sim-arg-scalar 'i32 n)))
+         (r-sim (assert-ok (cat name " simt_sim") (sim/sim-launch k grid args-sim 500000)))
+         (r-p80 (assert-ok (cat name " ptx_interp sm_80") (pi/ptx-launch-for-kernel ptx-80 k grid args-p80 500000)))
+         (r-p90 (assert-ok (cat name " ptx_interp sm_90") (pi/ptx-launch-for-kernel ptx-90 k grid args-p90 500000)))
+         (out-sim (buf-f32-to-list (get-out-buf (cat name " sim") (cadr r-sim) "out")))
+         (out-p80 (buf-f32-to-list (get-out-buf (cat name " ptx80") (cadr r-p80) "out")))
+         (out-p90 (buf-f32-to-list (get-out-buf (cat name " ptx90") (cadr r-p90) "out")))
+         (_ef0 (assert-eq (cat name " sim err-flag") 0 (car r-sim)))
+         (_ef1 (assert-eq (cat name " ptx80 err-flag") 0 (car r-p80)))
+         (_ef2 (assert-eq (cat name " ptx90 err-flag") 0 (car r-p90)))
+         (_be1 (assert-f32-bits-eq (cat name " ptx80 == simt") out-sim out-p80))
+         (_be2 (assert-f32-bits-eq (cat name " ptx90 == simt") out-sim out-p90))
+         ;; cpu_emit native execution on alien-ml-rt
+         (kid (assert-ok (cat name " rt-kernel-load") (rt/rt-kernel-load sess k)))
+         (ha (assert-ok (cat name " up a") (rt/rt-upload-f32 sess (list->f32-vec a-list))))
+         (hb (assert-ok (cat name " up b") (rt/rt-upload-f32 sess (list->f32-vec b-list))))
+         (ho (assert-ok (cat name " alloc out") (rt/rt-fill sess "f32" n 0.0)))
+         (ef-cpu (assert-ok (cat name " rt-launch")
+                   (rt/rt-kernel-launch sess kid grid blk nil
+                     (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-mut 'f32 ho) (arg-scalar 'i32 n)))))
+         (out-cpu (vec-to-list (assert-ok (cat name " dl out") (rt/rt-download-f32 sess ho))))
+         (_fa (assert-ok (cat name " free a") (rt/rt-free sess ha)))
+         (_fb (assert-ok (cat name " free b") (rt/rt-free sess hb)))
+         (_fo (assert-ok (cat name " free out") (rt/rt-free sess ho)))
+         (_ef3 (assert-eq (cat name " cpu err-flag") 0 ef-cpu))
+         (_cp (assert-allclose (cat name " cpu_emit == simt") out-sim out-cpu 1.0e-5))
+         ;; ptxas sm_80 & sm_90 (0 spills)
+         (ident (pe/ptx-ident name))
+         (_px (if (exe-path-p ptxas-bin)
+                (progn
+                  (run-ptxas-one! ptxas-bin "sm_80" tmpdir ident ptx-80)
+                  (run-ptxas-one! ptxas-bin "sm_90" tmpdir ident ptx-90)
+                  t)
+                nil)))
+    t))
+
+;; Iterates 4-way differential verification over all uniform kernels.
+(def run-4way-uniform-loop! (sess ptxas-bin tmpdir specs seed count) (!io !fs !fs-ro !net !exec !try)
+  (if (null specs)
+    count
+    (let* ((spec (car specs))
+           (name (car spec))
+           (ast (cadr spec))
+           (a-list (gen-f32-list 32 (fx+ seed (fx* count 17)) 1.5))
+           (b-list (gen-f32-list 32 (fx+ seed (fx+ (fx* count 31) 7)) 1.5))
+           (_ok (run-4way-uniform-one! sess ptxas-bin tmpdir name ast a-list b-list)))
+      (run-4way-uniform-loop! sess ptxas-bin tmpdir (cdr specs) seed (fx+ count 1)))))
+
+;; Runs 4-way differential verification on mma-bf16-gemm-kernel (cp.async + bf16 + mma-bf16-m16n8k16!).
+(def run-4way-mma! (sess ptxas-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (let* ((name "mma-bf16-gemm-16x8x16")
+         (k0 (assert-ok (cat name " parse") (fe/parse-kernel (fa/mma-bf16-gemm-kernel))))
+         (k (assert-ok (cat name " gpu_verify") (gv/verify-kernel k0)))
+         (ptx-80 (assert-ok (cat name " emit-ptx sm_80") (pe/emit-ptx k 'sm_80)))
+         (ptx-90 (assert-ok (cat name " emit-ptx sm_90") (pe/emit-ptx k 'sm_90)))
+         (_p80 (assert-ok (cat name " ptx-parse sm_80") (pi/ptx-parse ptx-80)))
+         (_p90 (assert-ok (cat name " ptx-parse sm_90") (pi/ptx-parse ptx-90)))
+         (c11 (assert-ok (cat name " cpu_emit") (ce/emit-c11 k)))
+         (_cchk (assert-contains (cat name " c11 block") c11 "alien_kernel_block"))
+         (a-list (gen-f32-list 256 101 1.5))
+         (b-list (gen-f32-list 128 202 1.5))
+         (c-list (gen-f32-list 128 303 2.0))
+         (grid (list 1 1 1))
+         (blk (list 32 1 1))
+         (args-sim (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list c-list))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 128 0.0))))
+         (args-p80 (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list c-list))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 128 0.0))))
+         (args-p90 (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                         (sim/sim-arg-slice 'f32 (buf-f32-from-list c-list))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make 128 0.0))))
+         (r-sim (assert-ok (cat name " simt_sim") (sim/sim-launch k grid args-sim 500000)))
+         (r-p80 (assert-ok (cat name " ptx_interp sm_80") (pi/ptx-launch-for-kernel ptx-80 k grid args-p80 500000)))
+         (r-p90 (assert-ok (cat name " ptx_interp sm_90") (pi/ptx-launch-for-kernel ptx-90 k grid args-p90 500000)))
+         (out-sim (buf-f32-to-list (get-out-buf (cat name " sim") (cadr r-sim) "d")))
+         (out-p80 (buf-f32-to-list (get-out-buf (cat name " ptx80") (cadr r-p80) "d")))
+         (out-p90 (buf-f32-to-list (get-out-buf (cat name " ptx90") (cadr r-p90) "d")))
+         (_ef0 (assert-eq (cat name " sim err-flag") 0 (car r-sim)))
+         (_ef1 (assert-eq (cat name " ptx80 err-flag") 0 (car r-p80)))
+         (_ef2 (assert-eq (cat name " ptx90 err-flag") 0 (car r-p90)))
+         (_be1 (assert-f32-bits-eq (cat name " ptx80 == simt") out-sim out-p80))
+         (_be2 (assert-f32-bits-eq (cat name " ptx90 == simt") out-sim out-p90))
+         ;; cpu_emit native execution on alien-ml-rt
+         (kid (assert-ok (cat name " rt-kernel-load") (rt/rt-kernel-load sess k)))
+         (ha (assert-ok (cat name " up a") (rt/rt-upload-f32 sess (list->f32-vec a-list))))
+         (hb (assert-ok (cat name " up b") (rt/rt-upload-f32 sess (list->f32-vec b-list))))
+         (hc (assert-ok (cat name " up c") (rt/rt-upload-f32 sess (list->f32-vec c-list))))
+         (hd (assert-ok (cat name " alloc d") (rt/rt-fill sess "f32" 128 0.0)))
+         (ef-cpu (assert-ok (cat name " rt-launch")
+                   (rt/rt-kernel-launch sess kid grid blk nil
+                     (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-ro 'f32 hc) (arg-mut 'f32 hd)))))
+         (out-cpu (vec-to-list (assert-ok (cat name " dl d") (rt/rt-download-f32 sess hd))))
+         (_fa (assert-ok (cat name " free a") (rt/rt-free sess ha)))
+         (_fb (assert-ok (cat name " free b") (rt/rt-free sess hb)))
+         (_fc (assert-ok (cat name " free c") (rt/rt-free sess hc)))
+         (_fd (assert-ok (cat name " free d") (rt/rt-free sess hd)))
+         (_ef3 (assert-eq (cat name " cpu err-flag") 0 ef-cpu))
+         (_cp (assert-allclose (cat name " cpu_emit == simt") out-sim out-cpu 1.0e-5))
+         (ident (pe/ptx-ident name))
+         (_px (if (exe-path-p ptxas-bin)
+                (progn
+                  (run-ptxas-one! ptxas-bin "sm_80" tmpdir ident ptx-80)
+                  (run-ptxas-one! ptxas-bin "sm_90" tmpdir ident ptx-90)
+                  t)
+                nil)))
+    t))
+
+;; Runs Suite 1: 26 diverse GirKernels verified 4 ways (simt_sim == ptx_interp == cpu_emit == ptxas).
+(def run-suite1-gpu-diff-fuzzer! (sess ptxas-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "[Suite 1] 4-Way GPU-IR Differential Fuzzer (simt_sim == ptx_interp == cpu_emit == ptxas)...")
+  (let* ((specs (make-suite1-uniform-kernels))
+         (n-u (run-4way-uniform-loop! sess ptxas-bin tmpdir specs 42 0))
+         (_mma (run-4way-mma! sess ptxas-bin tmpdir))
+         (total (fx+ n-u 1)))
+    (assert-true "Suite 1 kernel count >= 24" (fx>= total 24))
+    (assert-eq "Suite 1 active_handles == 0" 0 (get-active-handles! sess))
+    (if (exe-path-p ptxas-bin)
+      (print (cat "  [OK] " (str total) " GirKernels verified 4-way: gpu_verify + bit-exact simt==ptx_interp(sm_80/90) + cpu_emit + ptxas 0 spills"))
+      (print (cat "  [SKIP] ptxas not found; " (str total) " GirKernels verified 3-way (simt==ptx_interp==cpu_emit)")))
+    total))
+
+;; ---------------------------------------------------------------------------
+;; 2. Suite 2: Certified Fusion Translation Validation (fuse.aln + alien-verify)
+;; ---------------------------------------------------------------------------
+
+;; Downloads and frees a list of runtime output tensors, returning a list of f64 value lists.
+(def download-and-free-loop! (sess ts acc) (!io !fs !net !try)
+  (if (null ts)
+    (reverse acc)
+    (let* ((t0 (car ts))
+           (xs (assert-ok "dl rt out" (xrt/ml-to-host-list! sess t0)))
+           (_f (assert-ok "free rt out" (rt/rt-free sess (ten/tensor-rt-handle t0)))))
+      (download-and-free-loop! sess (cdr ts) (cons xs acc)))))
+
+;; Checks allclose pairwise across lists of output value lists.
+(def check-outs-allclose-loop (name exp-lists act-lists tol idx)
+  (if (null exp-lists)
+    t
+    (let ((_c (assert-allclose (cat name " out[" (str idx) "]") (car exp-lists) (car act-lists) tol)))
+      (check-outs-allclose-loop name (cdr exp-lists) (cdr act-lists) tol (fx+ idx 1)))))
+
+;; Validates one non-donate DAG: eager (exec_rt) == fused (fuse_rt) within 1e-4, launches reduced, active_handles == 0.
+(def validate-fusion-dag! (sess name f specs inputs) (!io !fs !fs-ro !net !try)
+  (let* ((cg (assert-ok (cat name " ml-compile-plan") (frt/ml-compile-plan sess name 1 f specs nil)))
+         (plan (frt/compiled-graph-plan cg))
+         (unfused-ops (fu/fusedplan-unfused-ops plan))
+         (fused-launches (fu/fusedplan-fused-launches plan))
+         (_red (assert-true (cat name " launch count reduced (" (str fused-launches) " < " (str unfused-ops) ")")
+                            (fx< fused-launches unfused-ops)))
+         (fused-outs (assert-ok (cat name " ml-exec-compiled!") (frt/ml-exec-compiled! sess cg inputs nil)))
+         (fused-vals (download-and-free-loop! sess fused-outs nil))
+         (eager-raw (f inputs))
+         (eager-list (if (ten/tensor-p eager-raw) (list eager-raw) eager-raw))
+         (eager-outs (assert-ok (cat name " ml-run!") (xrt/ml-run! sess eager-list nil)))
+         (eager-vals (download-and-free-loop! sess eager-outs nil))
+         (_eqc (assert-eq (cat name " output count") (len eager-vals) (len fused-vals)))
+         (_cls (check-outs-allclose-loop name eager-vals fused-vals 1.0e-4 0))
+         (_fcg (assert-ok (cat name " ml-free-compiled!") (frt/ml-free-compiled! sess cg)))
+         (_ah (assert-eq (cat name " active_handles == 0") 0 (get-active-handles! sess))))
+    t))
+
+;; Validates one :donate DAG where input 0 is uploaded and donated to both fused and eager paths.
+(def validate-fusion-donate-dag! (sess name f specs x-host rest-inputs) (!io !fs !fs-ro !net !try)
+  (let* ((cg (assert-ok (cat name " ml-compile-plan") (frt/ml-compile-plan sess name 1 f specs nil)))
+         (plan (frt/compiled-graph-plan cg))
+         (unfused-ops (fu/fusedplan-unfused-ops plan))
+         (fused-launches (fu/fusedplan-fused-launches plan))
+         (_red (assert-true (cat name " launch count reduced (" (str fused-launches) " < " (str unfused-ops) ")")
+                            (fx< fused-launches unfused-ops)))
+         ;; Fused execution with donated x
+         (x-rt-fused (assert-ok (cat name " upload x fused") (xrt/ml-upload-tensor! sess x-host)))
+         (fused-outs (assert-ok (cat name " ml-exec-compiled! donate")
+                       (frt/ml-exec-compiled! sess cg (cons x-rt-fused rest-inputs) (list x-rt-fused))))
+         (fused-vals (download-and-free-loop! sess fused-outs nil))
+         ;; Eager execution with donated x
+         (x-rt-eager (assert-ok (cat name " upload x eager") (xrt/ml-upload-tensor! sess x-host)))
+         (eager-raw (f (cons x-rt-eager rest-inputs)))
+         (eager-list (if (ten/tensor-p eager-raw) (list eager-raw) eager-raw))
+         (eager-outs (assert-ok (cat name " ml-run! donate") (xrt/ml-run! sess eager-list (list x-rt-eager))))
+         (eager-vals (download-and-free-loop! sess eager-outs nil))
+         (_eqc (assert-eq (cat name " output count") (len eager-vals) (len fused-vals)))
+         (_cls (check-outs-allclose-loop name eager-vals fused-vals 1.0e-4 0))
+         (_fcg (assert-ok (cat name " ml-free-compiled!") (frt/ml-free-compiled! sess cg)))
+         (_ah (assert-eq (cat name " active_handles == 0") 0 (get-active-handles! sess))))
+    t))
+
+;; Runs 20 diverse seeded multi-op fusion translation validation DAGs.
+(def run-suite2-fusion-dags! (sess) (!io !fs !fs-ro !net !try)
+  ;; DAG 1: 4-op elementwise chain
+  (validate-fusion-dag! sess "dag01_ew_chain4"
+    (lambda (ins)
+      (ops/t-add (ops/t-relu (ops/t-neg (ops/t-exp (ops/t-mul (nth 0 ins) (ten/tensor-scalar-f32 0.25))))) (nth 1 ins)))
+    (list (list "x" 'f32 '(4 16)) (list "y" 'f32 '(4 16)))
+    (list (make-seeded-f32 '(4 16) 101 0.8 0.0) (make-seeded-f32 '(4 16) 102 0.8 0.0)))
+
+  ;; DAG 2: 6-op elementwise chain
+  (validate-fusion-dag! sess "dag02_ew_chain6"
+    (lambda (ins)
+      (let* ((h1 (ops/t-add (ops/t-mul (nth 0 ins) (nth 1 ins)) (nth 2 ins)))
+             (h2 (ops/t-silu (ops/t-tanh h1))))
+        (ops/t-mul (ops/t-sub h2 (nth 0 ins)) (nth 1 ins))))
+    (list (list "x" 'f32 '(4 16)) (list "y" 'f32 '(4 16)) (list "z" 'f32 '(4 16)))
+    (list (make-seeded-f32 '(4 16) 103 0.6 0.0)
+          (make-seeded-f32 '(4 16) 104 0.6 0.1)
+          (make-seeded-f32 '(4 16) 105 0.5 -0.1)))
+
+  ;; DAG 3: Diamond add/sub -> mul
+  (validate-fusion-dag! sess "dag03_diamond_add_mul"
+    (lambda (ins)
+      (let ((h (ops/t-silu (nth 0 ins))))
+        (ops/t-mul (ops/t-add h (nth 1 ins)) (ops/t-sub h (nth 1 ins)))))
+    (list (list "x" 'f32 '(6 12)) (list "y" 'f32 '(6 12)))
+    (list (make-seeded-f32 '(6 12) 106 0.7 0.0) (make-seeded-f32 '(6 12) 107 0.7 0.0)))
+
+  ;; DAG 4: 3-branch diamond
+  (validate-fusion-dag! sess "dag04_diamond_3branch"
+    (lambda (ins)
+      (let* ((x (nth 0 ins))
+             (a (ops/t-exp (ops/t-mul x (ten/tensor-scalar-f32 0.2))))
+             (b (ops/t-tanh x))
+             (c (ops/t-gelu x)))
+        (ops/t-mul (ops/t-add a b) c)))
+    (list (list "x" 'f32 '(4 20)))
+    (list (make-seeded-f32 '(4 20) 108 0.9 0.0)))
+
+  ;; DAG 5: Residual bias + gelu + res
+  (validate-fusion-dag! sess "dag05_res_bias_gelu"
+    (lambda (ins)
+      (ops/t-add (ops/t-gelu (ops/t-add (nth 0 ins) (nth 1 ins))) (nth 2 ins)))
+    (list (list "x" 'f32 '(4 24)) (list "b" 'f32 '(24)) (list "r" 'f32 '(4 24)))
+    (list (make-seeded-f32 '(4 24) 109 0.6 0.0)
+          (make-seeded-f32 '(24) 110 0.2 0.05)
+          (make-seeded-f32 '(4 24) 111 0.5 -0.1)))
+
+  ;; DAG 6: Double residual chain
+  (validate-fusion-dag! sess "dag06_res_double"
+    (lambda (ins)
+      (let* ((x (nth 0 ins))
+             (b (nth 1 ins))
+             (y (nth 2 ins))
+             (h (ops/t-add (ops/t-silu (ops/t-add x b)) x)))
+        (ops/t-add (ops/t-gelu (ops/t-mul h y)) h)))
+    (list (list "x" 'f32 '(4 16)) (list "b" 'f32 '(16)) (list "y" 'f32 '(4 16)))
+    (list (make-seeded-f32 '(4 16) 112 0.5 0.0)
+          (make-seeded-f32 '(16) 113 0.2 0.0)
+          (make-seeded-f32 '(4 16) 114 0.5 0.1)))
+
+  ;; DAG 7: 2D row/col broadcast
+  (validate-fusion-dag! sess "dag07_bcast_row_col"
+    (lambda (ins)
+      (let ((h (ops/t-tanh (ops/t-mul (ops/t-add (nth 0 ins) (nth 1 ins)) (nth 2 ins)))))
+        (ops/t-add h (nth 1 ins))))
+    (list (list "x" 'f32 '(6 10)) (list "r" 'f32 '(1 10)) (list "c" 'f32 '(6 1)))
+    (list (make-seeded-f32 '(6 10) 115 0.6 0.0)
+          (make-seeded-f32 '(1 10) 116 0.3 0.0)
+          (make-seeded-f32 '(6 1) 117 0.4 0.5)))
+
+  ;; DAG 8: 3D broadcast + relu + mul
+  (validate-fusion-dag! sess "dag08_bcast_3d"
+    (lambda (ins)
+      (ops/t-mul (ops/t-relu (ops/t-add (nth 0 ins) (nth 1 ins))) (nth 2 ins)))
+    (list (list "x" 'f32 '(2 4 8)) (list "a" 'f32 '(1 4 1)) (list "b" 'f32 '(2 1 8)))
+    (list (make-seeded-f32 '(2 4 8) 118 0.7 0.1)
+          (make-seeded-f32 '(1 4 1) 119 0.3 0.0)
+          (make-seeded-f32 '(2 1 8) 120 0.5 0.2)))
+
+  ;; DAG 9: RMSNorm + SiLU + mul + add
+  (validate-fusion-dag! sess "dag09_rmsnorm_silu_mul_add"
+    (lambda (ins)
+      (let* ((x (nth 0 ins))
+             (w (nth 1 ins))
+             (y (nth 2 ins))
+             (rn (ops/t-rmsnorm x w 1.0e-5)))
+        (ops/t-add (ops/t-mul (ops/t-silu rn) y) x)))
+    (list (list "x" 'f32 '(4 24)) (list "w" 'f32 '(24)) (list "y" 'f32 '(4 24)))
+    (list (make-seeded-f32 '(4 24) 121 0.6 0.1)
+          (make-seeded-f32 '(24) 122 0.2 1.0)
+          (make-seeded-f32 '(4 24) 123 0.5 0.0)))
+
+  ;; DAG 10: RMSNorm + GELU + add (D > 32)
+  (validate-fusion-dag! sess "dag10_rmsnorm_gelu_add"
+    (lambda (ins)
+      (let* ((x (nth 0 ins))
+             (w (nth 1 ins))
+             (r (nth 2 ins))
+             (rn (ops/t-rmsnorm x w 1.0e-5)))
+        (ops/t-add (ops/t-gelu rn) r)))
+    (list (list "x" 'f32 '(4 48)) (list "w" 'f32 '(48)) (list "r" 'f32 '(4 48)))
+    (list (make-seeded-f32 '(4 48) 124 0.5 0.05)
+          (make-seeded-f32 '(48) 125 0.15 1.0)
+          (make-seeded-f32 '(4 48) 126 0.4 -0.1)))
+
+  ;; DAG 11: LayerNorm + ReLU + mul + residual
+  (validate-fusion-dag! sess "dag11_layernorm_relu_mul"
+    (lambda (ins)
+      (let* ((x (nth 0 ins))
+             (w (nth 1 ins))
+             (b (nth 2 ins))
+             (y (nth 3 ins))
+             (ln (ops/t-layernorm x w b 1.0e-5)))
+        (ops/t-add (ops/t-mul (ops/t-relu ln) y) x)))
+    (list (list "x" 'f32 '(4 20)) (list "w" 'f32 '(20)) (list "b" 'f32 '(20)) (list "y" 'f32 '(4 20)))
+    (list (make-seeded-f32 '(4 20) 127 0.7 0.0)
+          (make-seeded-f32 '(20) 128 0.2 1.0)
+          (make-seeded-f32 '(20) 129 0.1 0.0)
+          (make-seeded-f32 '(4 20) 130 0.5 0.1)))
+
+  ;; DAG 12: Softmax + mul + add
+  (validate-fusion-dag! sess "dag12_softmax_mul_add"
+    (lambda (ins)
+      (ops/t-add (ops/t-mul (ops/t-softmax (nth 0 ins) -1) (nth 1 ins)) (nth 2 ins)))
+    (list (list "x" 'f32 '(4 16)) (list "y" 'f32 '(4 16)) (list "z" 'f32 '(4 16)))
+    (list (make-seeded-f32 '(4 16) 131 0.8 0.0)
+          (make-seeded-f32 '(4 16) 132 0.5 0.2)
+          (make-seeded-f32 '(4 16) 133 0.3 -0.1)))
+
+  ;; DAG 13: Elementwise chain -> sum reduction
+  (validate-fusion-dag! sess "dag13_reduce_sum_chain"
+    (lambda (ins)
+      (ops/t-sum (ops/t-silu (ops/t-add (ops/t-mul (nth 0 ins) (nth 1 ins)) (nth 2 ins))) -1 nil))
+    (list (list "x" 'f32 '(4 16)) (list "y" 'f32 '(4 16)) (list "b" 'f32 '(16)))
+    (list (make-seeded-f32 '(4 16) 134 0.6 0.0)
+          (make-seeded-f32 '(4 16) 135 0.6 0.1)
+          (make-seeded-f32 '(16) 136 0.2 0.0)))
+
+  ;; DAG 14: Elementwise chain -> mean reduction (keepdim=t)
+  (validate-fusion-dag! sess "dag14_reduce_mean_chain"
+    (lambda (ins)
+      (ops/t-mean (ops/t-mul (ops/t-gelu (ops/t-add (nth 0 ins) (nth 1 ins))) (nth 2 ins)) -1 t))
+    (list (list "x" 'f32 '(4 16)) (list "y" 'f32 '(4 16)) (list "z" 'f32 '(4 16)))
+    (list (make-seeded-f32 '(4 16) 137 0.5 0.0)
+          (make-seeded-f32 '(4 16) 138 0.5 0.05)
+          (make-seeded-f32 '(4 16) 139 0.4 0.2)))
+
+  ;; DAG 15: Matmul + bias + GELU
+  (validate-fusion-dag! sess "dag15_matmul_bias_gelu"
+    (lambda (ins)
+      (ops/t-gelu (ops/t-add (ops/t-matmul (nth 0 ins) (nth 1 ins)) (nth 2 ins))))
+    (list (list "x" 'f32 '(4 8)) (list "w" 'f32 '(8 12)) (list "b" 'f32 '(12)))
+    (list (make-seeded-f32 '(4 8) 140 0.5 0.0)
+          (make-seeded-f32 '(8 12) 141 0.4 0.0)
+          (make-seeded-f32 '(12) 142 0.2 0.0)))
+
+  ;; DAG 16: Matmul + bias + SiLU + residual
+  (validate-fusion-dag! sess "dag16_matmul_bias_silu_res"
+    (lambda (ins)
+      (ops/t-add (ops/t-silu (ops/t-add (ops/t-matmul (nth 0 ins) (nth 1 ins)) (nth 2 ins))) (nth 3 ins)))
+    (list (list "x" 'f32 '(4 8)) (list "w" 'f32 '(8 8)) (list "b" 'f32 '(8)) (list "r" 'f32 '(4 8)))
+    (list (make-seeded-f32 '(4 8) 143 0.5 0.0)
+          (make-seeded-f32 '(8 8) 144 0.4 0.0)
+          (make-seeded-f32 '(8) 145 0.2 0.0)
+          (make-seeded-f32 '(4 8) 146 0.4 -0.1)))
+
+  ;; DAG 17: 2-layer MLP with GELU
+  (validate-fusion-dag! sess "dag17_mlp_2layer"
+    (lambda (ins)
+      (let ((h (ops/t-gelu (ops/t-add (ops/t-matmul (nth 0 ins) (nth 1 ins)) (nth 2 ins)))))
+        (ops/t-add (ops/t-matmul h (nth 3 ins)) (nth 4 ins))))
+    (list (list "x" 'f32 '(4 8)) (list "w1" 'f32 '(8 16)) (list "b1" 'f32 '(16))
+          (list "w2" 'f32 '(16 8)) (list "b2" 'f32 '(8)))
+    (list (make-seeded-f32 '(4 8) 147 0.5 0.0)
+          (make-seeded-f32 '(8 16) 148 0.35 0.0)
+          (make-seeded-f32 '(16) 149 0.1 0.0)
+          (make-seeded-f32 '(16 8) 150 0.35 0.0)
+          (make-seeded-f32 '(8) 151 0.1 0.0)))
+
+  ;; DAG 18: SwiGLU block
+  (validate-fusion-dag! sess "dag18_swiglu_block"
+    (lambda (ins)
+      (let* ((x (nth 0 ins))
+             (g (ops/t-silu (ops/t-matmul x (nth 1 ins))))
+             (u (ops/t-matmul x (nth 2 ins))))
+        (ops/t-matmul (ops/t-mul g u) (nth 3 ins))))
+    (list (list "x" 'f32 '(4 8)) (list "w1" 'f32 '(8 12)) (list "w2" 'f32 '(8 12)) (list "w3" 'f32 '(12 8)))
+    (list (make-seeded-f32 '(4 8) 152 0.5 0.0)
+          (make-seeded-f32 '(8 12) 153 0.35 0.0)
+          (make-seeded-f32 '(8 12) 154 0.35 0.0)
+          (make-seeded-f32 '(12 8) 155 0.35 0.0)))
+
+  ;; DAG 19: :donate elementwise residual chain
+  (validate-fusion-donate-dag! sess "dag19_donate_ew_chain"
+    (lambda (ins)
+      (let ((x (nth 0 ins)) (y (nth 1 ins)) (b (nth 2 ins)))
+        (ops/t-add (ops/t-silu (ops/t-add (ops/t-mul x y) b)) x)))
+    (list (list "x" 'f32 '(4 16)) (list "y" 'f32 '(4 16)) (list "b" 'f32 '(16)))
+    (make-seeded-f32 '(4 16) 156 0.6 0.0)
+    (list (make-seeded-f32 '(4 16) 157 0.5 0.1) (make-seeded-f32 '(16) 158 0.2 0.0)))
+
+  ;; DAG 20: :donate RMSNorm + GELU + residual
+  (validate-fusion-donate-dag! sess "dag20_donate_rmsnorm_gelu"
+    (lambda (ins)
+      (let ((x (nth 0 ins)) (w (nth 1 ins)))
+        (ops/t-add (ops/t-gelu (ops/t-rmsnorm x w 1.0e-5)) x)))
+    (list (list "x" 'f32 '(4 24)) (list "w" 'f32 '(24)))
+    (make-seeded-f32 '(4 24) 159 0.6 0.05)
+    (list (make-seeded-f32 '(24) 160 0.2 1.0)))
+
+  (print "  [OK] 20 seeded fusion DAGs validated (eager == fused within 1e-4, launches reduced, active_handles == 0)")
+  20)
+
+;; Invokes ./build/alien-verify --equiv-orig on pure algebraic fusion rewrite pairs from verify_fusion_laws.aln.
+(def run-suite2-equiv-orig! (tmpdir) (!io !fs !fs-ro !exec)
+  (let* ((orig-path (sh/path-join tmpdir "fusion_laws_orig.aln"))
+         (fused-path (sh/path-join tmpdir "fusion_laws_fused.aln"))
+         (orig-src
+           (cat
+             "(def fuse-identity-elim ((x i64)) -> i64\n"
+             "  (requires (and (>= x -1000000) (<= x 1000000)))\n"
+             "  (ensures (= result x))\n"
+             "  (+ (* (+ x 0) 1) 0))\n\n"
+             "(def fuse-scale-bias ((x i64) (b i64)) -> i64\n"
+             "  (requires (and (>= x -100000) (<= x 100000) (>= b -100000) (<= b 100000)))\n"
+             "  (ensures (= result (+ (* 3 x) (* 3 b))))\n"
+             "  (+ (* 3 x) (* 3 b)))\n\n"
+             "(def fuse-two-affine ((b1 i64) (b2 i64) (x i64)) -> i64\n"
+             "  (requires (and (>= b1 -10000) (<= b1 10000) (>= b2 -10000) (<= b2 10000) (>= x -10000) (<= x 10000)))\n"
+             "  (ensures (= result (+ (* 6 x) (+ (* 3 b1) b2))))\n"
+             "  (+ (* 3 (+ (* 2 x) b1)) b2))\n\n"
+             "(def fuse-bias-residual ((wx i64) (b1 i64) (b2 i64) (r i64)) -> i64\n"
+             "  (requires (and (>= wx -100000) (<= wx 100000) (>= b1 -100000) (<= b1 100000)\n"
+             "                 (>= b2 -100000) (<= b2 100000) (>= r -100000) (<= r 100000)))\n"
+             "  (ensures (= result (+ wx (+ (+ b1 b2) r))))\n"
+             "  (+ (+ (+ wx b1) b2) r))\n\n"
+             "(def fuse-double-scale ((x i64)) -> i64\n"
+             "  (requires (and (>= x -100000) (<= x 100000)))\n"
+             "  (ensures (= result (* 8 x)))\n"
+             "  (* 4 (* 2 x)))\n\n"
+             "(def fuse-scale-two ((x i64)) -> i64\n"
+             "  (requires (and (>= x -1000000) (<= x 1000000)))\n"
+             "  (ensures (= result (+ x x)))\n"
+             "  (* x 2))\n"))
+         (fused-src
+           (cat
+             "(def fuse-identity-elim ((x i64)) -> i64\n"
+             "  (requires (and (>= x -1000000) (<= x 1000000)))\n"
+             "  (ensures (= result x))\n"
+             "  x)\n\n"
+             "(def fuse-scale-bias ((x i64) (b i64)) -> i64\n"
+             "  (requires (and (>= x -100000) (<= x 100000) (>= b -100000) (<= b 100000)))\n"
+             "  (ensures (= result (+ (* 3 x) (* 3 b))))\n"
+             "  (* 3 (+ x b)))\n\n"
+             "(def fuse-two-affine ((b1 i64) (b2 i64) (x i64)) -> i64\n"
+             "  (requires (and (>= b1 -10000) (<= b1 10000) (>= b2 -10000) (<= b2 10000) (>= x -10000) (<= x 10000)))\n"
+             "  (ensures (= result (+ (* 6 x) (+ (* 3 b1) b2))))\n"
+             "  (+ (* 6 x) (+ (* 3 b1) b2)))\n\n"
+             "(def fuse-bias-residual ((wx i64) (b1 i64) (b2 i64) (r i64)) -> i64\n"
+             "  (requires (and (>= wx -100000) (<= wx 100000) (>= b1 -100000) (<= b1 100000)\n"
+             "                 (>= b2 -100000) (<= b2 100000) (>= r -100000) (<= r 100000)))\n"
+             "  (ensures (= result (+ wx (+ (+ b1 b2) r))))\n"
+             "  (+ wx (+ (+ b1 b2) r)))\n\n"
+             "(def fuse-double-scale ((x i64)) -> i64\n"
+             "  (requires (and (>= x -100000) (<= x 100000)))\n"
+             "  (ensures (= result (* 8 x)))\n"
+             "  (* 8 x))\n\n"
+             "(def fuse-scale-two ((x i64)) -> i64\n"
+             "  (requires (and (>= x -1000000) (<= x 1000000)))\n"
+             "  (ensures (= result (+ x x)))\n"
+             "  (+ x x))\n"))
+         (_w1 (bytes-write-file orig-src orig-path 420))
+         (_w2 (bytes-write-file fused-src fused-path 420))
+         (vbin "./build/alien-verify")
+         (_chk (assert-true "alien-verify binary exists" (exe-path-p vbin)))
+         (res (sh/exec-cmd (list vbin "--file" fused-path "--equiv-orig" orig-path "--json") ""))
+         (rc (at res 0)))
+    (assert-eq "alien-verify --equiv-orig exit code" 0 rc)
+    (let ((report (assert-ok "alien-verify --equiv-orig JSON" (sjson/decode (strx/trim (at res 1))))))
+      (assert-true "alien-verify --equiv-orig certified" (sjson/json-true-p (get report "ok")))
+      (assert-eq "alien-verify --equiv-orig function count" 6 (get report "defuns"))
+      (assert-eq "alien-verify --equiv-orig proved each rewrite" 6 (get report "rewritten"))
+      (assert-true "alien-verify --equiv-orig nonzero kernel certs" (fx> (get report "kernel_certs") 0)))
+    (print "  [OK] ./build/alien-verify --equiv-orig kernel-certified 6 algebraic fusion rewrite pairs")
+    t))
+
+;; Runs Suite 2: 20 fusion translation validation DAGs + alien-verify --equiv-orig certification.
+(def run-suite2-fusion-validation! (sess tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "[Suite 2] Certified Fusion Translation Validation (fuse.aln + alien-verify --equiv-orig)...")
+  (let ((n-dags (run-suite2-fusion-dags! sess)))
+    (run-suite2-equiv-orig! tmpdir)
+    n-dags))
+
+;; ---------------------------------------------------------------------------
+;; 3. Suite 3: Exhaustive Autograd Gradcheck (Central Finite Differences)
+;; ---------------------------------------------------------------------------
+
+;; Replaces element at index idx in list xs with new-val.
+(def list-set-idx (xs idx new-val)
+  (if (fx= idx 0)
+    (cons new-val (cdr xs))
+    (cons (car xs) (list-set-idx (cdr xs) (fx- idx 1) new-val))))
+
+;; Evaluates a scalar Tensor purely and extracts its f64 value.
+(def eval-scalar-f64 (t-expr)
+  (to-f64 (car (ten/tensor-to-list (ten/ml-eval-pure t-expr)))))
+
+;; Builds a float tensor (f64 or f32) from dtype, shape, and flat f64 list.
+(def make-float-tensor-dt (dt shape xs)
+  (if (eq dt 'f32)
+    (ten/tensor-from-f32-list shape xs)
+    (ten/tensor-from-f64-list shape xs)))
+
+;; Computes central finite difference gradient for every element of xs for pure scalar loss f.
+(def numeric-grad-loop (dt shape xs f eps idx n acc)
+  (if (fx>= idx n)
+    (reverse acc)
+    (let* ((v (nth idx xs))
+           (tp (make-float-tensor-dt dt shape (list-set-idx xs idx (f64+ v eps))))
+           (tm (make-float-tensor-dt dt shape (list-set-idx xs idx (f64- v eps))))
+           (lp (eval-scalar-f64 (f tp)))
+           (lm (eval-scalar-f64 (f tm)))
+           (g (f64/ (f64- lp lm) (f64* 2.0 eps))))
+      (numeric-grad-loop dt shape xs f eps (fx+ idx 1) n (cons g acc)))))
+
+;; Returns max |a - b| between two flat numeric lists, or 1.0e9 on length mismatch / NaN.
+(def max-abs-diff-loop (xs ys acc)
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) 1.0e9)
+    (t
+     (let* ((a (to-f64 (car xs)))
+            (b (to-f64 (car ys))))
+       (if (or (num/f64-nan-p a) (num/f64-nan-p b))
+         1.0e9
+         (let ((d (f64-abs-diff a b)))
+           (max-abs-diff-loop (cdr xs) (cdr ys) (if (f64> d acc) d acc))))))))
+
+;; Checks analytical VJP against central finite differences for one tensor input; returns t on pass.
+(def gradcheck-1 (name x-tensor f eps tol) !io
+  (let* ((dt (ten/tensor-dtype x-tensor))
+         (shape (ten/tensor-shape x-tensor))
+         (xs (ten/tensor-to-list (ten/ml-eval-pure x-tensor)))
+         (vg (ag/value-and-grad f x-tensor))
+         (ana-g (ten/tensor-to-list (ten/ml-eval-pure (cdr vg))))
+         (num-g (numeric-grad-loop dt shape xs f eps 0 (len xs) nil))
+         (md (max-abs-diff-loop ana-g num-g 0.0)))
+    (if (num/f64-le md tol)
+      t
+      (progn
+        (print (cat "  [FAIL] gradcheck " name ": max-diff=" (str md) " > tol=" (str tol)))
+        nil))))
+
+;; Computes weighted scalar loss sum(y * w) for tensor output y.
+(def weighted-loss (y w)
+  (ops/t-sum (ops/t-mul y w) nil nil))
+
+;; Computes dot product of two rows inside flat f64 lists.
+(def row-dot-f64-loop (a a-off b b-off d k acc)
+  (if (fx>= k d)
+    acc
+    (row-dot-f64-loop a a-off b b-off d (fx+ k 1)
+                      (f64+ acc (f64* (nth (fx+ a-off k) a) (nth (fx+ b-off k) b))))))
+
+;; Computes max score over j in [0, j-end) for SDPA reference row.
+(def sdpa-max-j-loop (q k q-off bh-off d scale j j-end m)
+  (if (fx>= j j-end)
+    m
+    (let ((s (f64* (row-dot-f64-loop q q-off k (fx+ bh-off (fx* j d)) d 0 0.0) scale)))
+      (sdpa-max-j-loop q k q-off bh-off d scale (fx+ j 1) j-end (if (f64> s m) s m)))))
+
+;; Computes unnormalized exp(s - m) weights and their sum for one SDPA row.
+(def sdpa-exp-j-loop (q k q-off bh-off d scale m j j-end acc-sum acc-ps)
+  (if (fx>= j j-end)
+    (cons acc-sum (reverse acc-ps))
+    (let* ((s (f64* (row-dot-f64-loop q q-off k (fx+ bh-off (fx* j d)) d 0 0.0) scale))
+           (p (mathp/exp (f64- s m))))
+      (sdpa-exp-j-loop q k q-off bh-off d scale m (fx+ j 1) j-end (f64+ acc-sum p) (cons p acc-ps)))))
+
+;; Accumulates weighted scalar loss sum(O[i, :] * dO[i, :]) for one SDPA row.
+(def sdpa-row-loss-loop (probs sum-p v dov bh-off q-off d j acc)
+  (if (null probs)
+    acc
+    (let* ((w (f64/ (car probs) sum-p))
+           (v-off (fx+ bh-off (fx* j d)))
+           (dot-v-do (row-dot-f64-loop v v-off dov q-off d 0 0.0)))
+      (sdpa-row-loss-loop (cdr probs) sum-p v dov bh-off q-off d (fx+ j 1) (f64+ acc (f64* w dot-v-do))))))
+
+;; Computes exact f64 SDPA scalar loss L(Q, K, V) = sum(SDPA(Q, K, V) * dO).
+(def ref-sdpa-loss-rows (q k v dov bh seq-len d scale causal-p b i acc)
+  (cond
+    ((fx>= b bh) acc)
+    ((fx>= i seq-len) (ref-sdpa-loss-rows q k v dov bh seq-len d scale causal-p (fx+ b 1) 0 acc))
+    (t
+     (let* ((bh-off (fx* (fx* b seq-len) d))
+            (q-off (fx+ bh-off (fx* i d)))
+            (j-end (if causal-p (fx+ i 1) seq-len))
+            (m (sdpa-max-j-loop q k q-off bh-off d scale 0 j-end -1.0e30))
+            (ep (sdpa-exp-j-loop q k q-off bh-off d scale m 0 j-end 0.0 nil))
+            (row-l (sdpa-row-loss-loop (cdr ep) (car ep) v dov bh-off q-off d 0 0.0)))
+       (ref-sdpa-loss-rows q k v dov bh seq-len d scale causal-p b (fx+ i 1) (f64+ acc row-l))))))
+
+;; Computes central finite difference gradient for one of Q, K, or V in ref-sdpa-loss-rows.
+(def sdpa-num-grad-loop (which q k v dov bh seq-len d scale causal-p eps idx n acc)
+  (if (fx>= idx n)
+    (reverse acc)
+    (let* ((src (cond ((eq which 'q) q) ((eq which 'k) k) (t v)))
+           (val (nth idx src))
+           (sp (list-set-idx src idx (f64+ val eps)))
+           (sm (list-set-idx src idx (f64- val eps)))
+           (lp (cond
+                 ((eq which 'q) (ref-sdpa-loss-rows sp k v dov bh seq-len d scale causal-p 0 0 0.0))
+                 ((eq which 'k) (ref-sdpa-loss-rows q sp v dov bh seq-len d scale causal-p 0 0 0.0))
+                 (t (ref-sdpa-loss-rows q k sp dov bh seq-len d scale causal-p 0 0 0.0))))
+           (lm (cond
+                 ((eq which 'q) (ref-sdpa-loss-rows sm k v dov bh seq-len d scale causal-p 0 0 0.0))
+                 ((eq which 'k) (ref-sdpa-loss-rows q sm v dov bh seq-len d scale causal-p 0 0 0.0))
+                 (t (ref-sdpa-loss-rows q k sm dov bh seq-len d scale causal-p 0 0 0.0))))
+           (g (f64/ (f64- lp lm) (f64* 2.0 eps))))
+      (sdpa-num-grad-loop which q k v dov bh seq-len d scale causal-p eps (fx+ idx 1) n (cons g acc)))))
+
+;; Gradchecks flash-attn-bwd-kernel (via simt_sim) against central finite differences of SDPA forward.
+(def gradcheck-flash-attn-bwd (causal-p) !io
+  (let* ((lbl (if causal-p "flash-attn-bwd-causal" "flash-attn-bwd"))
+         (bh 1)
+         (seq-len 4)
+         (br 2)
+         (bc 2)
+         (d 4)
+         (n (fx* (fx* bh seq-len) d))
+         (scale 0.5)
+         (q-list (gen-f32-list n 501 0.6))
+         (k-list (gen-f32-list n 502 0.6))
+         (v-list (gen-f32-list n 503 0.6))
+         (do-list (gen-f32-list n 504 0.6))
+         (kf (assert-ok (cat lbl " fwd verify") (gv/verify-kernel (assert-ok "fwd parse" (fe/parse-kernel (fa/flash-attn-fwd-kernel br bc d causal-p))))))
+         (kb (assert-ok (cat lbl " bwd verify") (gv/verify-kernel (assert-ok "bwd parse" (fe/parse-kernel (fa/flash-attn-bwd-kernel br bc d causal-p))))))
+         (rf (assert-ok (cat lbl " fwd sim")
+               (sim/sim-launch kf (fa/flash-attn-fwd-grid bh seq-len br)
+                 (list (sim/sim-arg-slice 'f32 (buf-f32-from-list q-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list k-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list v-list))
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* bh seq-len) 0.0))
+                       (sim/sim-arg-scalar 'i32 seq-len)
+                       (sim/sim-arg-scalar 'f32 scale))
+                 500000)))
+         (_ef-fwd (assert-eq (cat lbl " fwd SIMT error flag") 0 (car rf)))
+         (o-list (buf-f32-to-list (get-out-buf lbl (cadr rf) "out")))
+         (lse-list (buf-f32-to-list (get-out-buf lbl (cadr rf) "lse")))
+         (rb (assert-ok (cat lbl " bwd sim")
+               (sim/sim-launch kb (fa/flash-attn-bwd-grid bh seq-len bc)
+                 (list (sim/sim-arg-slice 'f32 (buf-f32-from-list q-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list k-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list v-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list o-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list do-list))
+                       (sim/sim-arg-slice 'f32 (buf-f32-from-list lse-list))
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                       (sim/sim-arg-scalar 'i32 seq-len)
+                       (sim/sim-arg-scalar 'f32 scale))
+                 1000000)))
+         (_ef-bwd (assert-eq (cat lbl " bwd SIMT error flag") 0 (car rb)))
+         (dq-ana (buf-f32-to-list (get-out-buf lbl (cadr rb) "dq")))
+         (dk-ana (buf-f32-to-list (get-out-buf lbl (cadr rb) "dk")))
+         (dv-ana (buf-f32-to-list (get-out-buf lbl (cadr rb) "dv")))
+         (dq-num (sdpa-num-grad-loop 'q q-list k-list v-list do-list bh seq-len d scale causal-p 1.0e-6 0 n nil))
+         (dk-num (sdpa-num-grad-loop 'k q-list k-list v-list do-list bh seq-len d scale causal-p 1.0e-6 0 n nil))
+         (dv-num (sdpa-num-grad-loop 'v q-list k-list v-list do-list bh seq-len d scale causal-p 1.0e-6 0 n nil))
+         (md-q (max-abs-diff-loop dq-ana dq-num 0.0))
+         (md-k (max-abs-diff-loop dk-ana dk-num 0.0))
+         (md-v (max-abs-diff-loop dv-ana dv-num 0.0))
+         (tol 1.0e-3))
+    (if (and (num/f64-le md-q tol) (num/f64-le md-k tol) (num/f64-le md-v tol))
+      t
+      (progn
+        (print (cat "  [FAIL] gradcheck " lbl ": md-q=" (str md-q) " md-k=" (str md-k) " md-v=" (str md-v)))
+        nil))))
+
+;; Tallies one boolean gradcheck result into a (pass . fail) pair.
+(def tally-gc (acc ok-p)
+  (if ok-p
+    (cons (fx+ (car acc) 1) (cdr acc))
+    (cons (car acc) (fx+ (cdr acc) 1))))
+
+;; Runs Suite 3: exhaustive central-difference gradcheck across ops, nn, flash_attn, lora, mixed_precision.
+(def run-suite3-autograd-gradcheck! () !io
+  (print "[Suite 3] Exhaustive Autograd Gradcheck (Central Finite Differences)...")
+  (let* ((eps 1.0e-6)
+         (tol 1.0e-5)
+         (x23 (make-seeded-f64 '(2 3) 201 0.8 0.0))
+         (y23 (make-seeded-f64 '(2 3) 202 0.8 0.0))
+         (w23 (make-seeded-f64 '(2 3) 203 0.7 0.0))
+         (xp23 (make-seeded-f64 '(2 3) 204 0.5 1.2))
+         (yp23 (make-seeded-f64 '(2 3) 205 0.4 1.3))
+         (b3 (make-seeded-f64 '(3) 206 0.6 0.0))
+         (bp3 (make-seeded-f64 '(3) 207 0.3 1.4))
+         (a0 (cons 0 0))
+
+         ;; Binary ops (same shape + broadcast)
+         (a1 (tally-gc a0 (and (gradcheck-1 "t-add-lhs" x23 (lambda (a) (weighted-loss (ops/t-add a y23) w23)) eps tol)
+                               (gradcheck-1 "t-add-rhs" y23 (lambda (b) (weighted-loss (ops/t-add x23 b) w23)) eps tol)
+                               (gradcheck-1 "t-add-bcast" b3 (lambda (b) (weighted-loss (ops/t-add x23 b) w23)) eps tol))))
+         (a2 (tally-gc a1 (and (gradcheck-1 "t-sub-lhs" x23 (lambda (a) (weighted-loss (ops/t-sub a y23) w23)) eps tol)
+                               (gradcheck-1 "t-sub-rhs" y23 (lambda (b) (weighted-loss (ops/t-sub x23 b) w23)) eps tol)
+                               (gradcheck-1 "t-sub-bcast" b3 (lambda (b) (weighted-loss (ops/t-sub x23 b) w23)) eps tol))))
+         (a3 (tally-gc a2 (and (gradcheck-1 "t-mul-lhs" x23 (lambda (a) (weighted-loss (ops/t-mul a y23) w23)) eps tol)
+                               (gradcheck-1 "t-mul-rhs" y23 (lambda (b) (weighted-loss (ops/t-mul x23 b) w23)) eps tol)
+                               (gradcheck-1 "t-mul-bcast" b3 (lambda (b) (weighted-loss (ops/t-mul x23 b) w23)) eps tol))))
+         (a4 (tally-gc a3 (and (gradcheck-1 "t-div-lhs" x23 (lambda (a) (weighted-loss (ops/t-div a yp23) w23)) eps tol)
+                               (gradcheck-1 "t-div-rhs" yp23 (lambda (b) (weighted-loss (ops/t-div x23 b) w23)) eps tol)
+                               (gradcheck-1 "t-div-bcast" bp3 (lambda (b) (weighted-loss (ops/t-div x23 b) w23)) eps tol))))
+
+         ;; Unary ops: neg, exp, log, sqrt, tanh, relu, gelu, silu, sigmoid
+         (a5 (tally-gc a4 (gradcheck-1 "t-neg" x23 (lambda (a) (weighted-loss (ops/t-neg a) w23)) eps tol)))
+         (a6 (tally-gc a5 (gradcheck-1 "t-exp" x23 (lambda (a) (weighted-loss (ops/t-exp a) w23)) eps tol)))
+         (a7 (tally-gc a6 (gradcheck-1 "t-log" xp23 (lambda (a) (weighted-loss (ops/t-log a) w23)) eps tol)))
+         (a8 (tally-gc a7 (gradcheck-1 "t-sqrt" xp23 (lambda (a) (weighted-loss (ops/t-sqrt a) w23)) eps tol)))
+         (a9 (tally-gc a8 (gradcheck-1 "t-tanh" x23 (lambda (a) (weighted-loss (ops/t-tanh a) w23)) eps tol)))
+         (x-relu (ten/tensor-from-f64-list '(2 3) '(-0.7 0.4 -0.3 0.9 -0.5 0.6)))
+         (a10 (tally-gc a9 (gradcheck-1 "t-relu" x-relu (lambda (a) (weighted-loss (ops/t-relu a) w23)) eps tol)))
+         (a11 (tally-gc a10 (gradcheck-1 "t-gelu" x23 (lambda (a) (weighted-loss (ops/t-gelu a) w23)) eps tol)))
+         (a12 (tally-gc a11 (gradcheck-1 "t-silu" x23 (lambda (a) (weighted-loss (ops/t-silu a) w23)) eps tol)))
+         (a13 (tally-gc a12 (gradcheck-1 "t-sigmoid" x23 (lambda (a) (weighted-loss (ops/t-sigmoid a) w23)) eps tol)))
+
+         ;; Reductions: sum, mean, softmax, log-softmax
+         (w2 (make-seeded-f64 '(2) 208 0.7 0.0))
+         (a14 (tally-gc a13 (and (gradcheck-1 "t-sum-axis" x23 (lambda (a) (weighted-loss (ops/t-sum a -1 nil) w2)) eps tol)
+                                 (gradcheck-1 "t-sum-all" x23 (lambda (a) (ops/t-sum a nil nil)) eps tol))))
+         (a15 (tally-gc a14 (and (gradcheck-1 "t-mean-axis" x23 (lambda (a) (weighted-loss (ops/t-mean a -1 nil) w2)) eps tol)
+                                 (gradcheck-1 "t-mean-all" x23 (lambda (a) (ops/t-mean a nil nil)) eps tol))))
+         (a16 (tally-gc a15 (gradcheck-1 "t-softmax" x23 (lambda (a) (weighted-loss (ops/t-softmax a -1) w23)) eps tol)))
+         (a17 (tally-gc a16 (gradcheck-1 "t-log-softmax" x23 (lambda (a) (weighted-loss (ops/t-log-softmax a -1) w23)) eps tol)))
+
+         ;; Views & indexing: reshape, transpose, slice, concat, embedding
+         (w32 (make-seeded-f64 '(3 2) 209 0.7 0.0))
+         (w22 (make-seeded-f64 '(2 2) 210 0.7 0.0))
+         (w26 (make-seeded-f64 '(2 6) 211 0.7 0.0))
+         (a18 (tally-gc a17 (gradcheck-1 "t-reshape" x23 (lambda (a) (weighted-loss (ten/t-reshape a '(3 2)) w32)) eps tol)))
+         (a19 (tally-gc a18 (gradcheck-1 "t-transpose" x23 (lambda (a) (weighted-loss (ten/t-transpose a 0 1) w32)) eps tol)))
+         (a20 (tally-gc a19 (gradcheck-1 "t-slice" x23 (lambda (a) (weighted-loss (ten/t-slice a 1 0 2) w22)) eps tol)))
+         (a21 (tally-gc a20 (and (gradcheck-1 "t-concat-0" x23 (lambda (a) (weighted-loss (ops/t-concat (list a y23) 1) w26)) eps tol)
+                                 (gradcheck-1 "t-concat-1" y23 (lambda (b) (weighted-loss (ops/t-concat (list x23 b) 1) w26)) eps tol))))
+         (emb-tbl (make-seeded-f64 '(4 3) 212 0.7 0.0))
+         (emb-ids (ten/tensor-from-i32-list '(3) '(2 0 2)))
+         (w-emb (make-seeded-f64 '(3 3) 213 0.7 0.0))
+         (a22 (tally-gc a21 (gradcheck-1 "t-embedding" emb-tbl (lambda (e) (weighted-loss (ops/t-embedding e emb-ids) w-emb)) eps tol)))
+
+         ;; Linalg & layers: matmul, bmm, linear, layernorm, rmsnorm, cross-entropy, rope, causal-sdpa
+         (mm-a (make-seeded-f64 '(2 3) 214 0.6 0.0))
+         (mm-b (make-seeded-f64 '(3 4) 215 0.6 0.0))
+         (w-mm (make-seeded-f64 '(2 4) 216 0.6 0.0))
+         (a23 (tally-gc a22 (and (gradcheck-1 "t-matmul-a" mm-a (lambda (a) (weighted-loss (ops/t-matmul a mm-b) w-mm)) eps tol)
+                                 (gradcheck-1 "t-matmul-b" mm-b (lambda (b) (weighted-loss (ops/t-matmul mm-a b) w-mm)) eps tol))))
+
+         (bm-a (make-seeded-f64 '(2 2 3) 217 0.6 0.0))
+         (bm-b (make-seeded-f64 '(2 3 2) 218 0.6 0.0))
+         (w-bm (make-seeded-f64 '(2 2 2) 219 0.6 0.0))
+         (a24 (tally-gc a23 (and (gradcheck-1 "t-bmm-a" bm-a (lambda (a) (weighted-loss (ops/t-bmm a bm-b) w-bm)) eps tol)
+                                 (gradcheck-1 "t-bmm-b" bm-b (lambda (b) (weighted-loss (ops/t-bmm bm-a b) w-bm)) eps tol))))
+
+         (lin-x (make-seeded-f64 '(2 3) 220 0.6 0.0))
+         (lin-w (make-seeded-f64 '(4 3) 221 0.6 0.0))
+         (lin-b (make-seeded-f64 '(4) 222 0.5 0.0))
+         (w-lin (make-seeded-f64 '(2 4) 223 0.6 0.0))
+         (a25 (tally-gc a24 (and (gradcheck-1 "t-linear-x" lin-x (lambda (x) (weighted-loss (ops/t-linear x lin-w lin-b) w-lin)) eps tol)
+                                 (gradcheck-1 "t-linear-w" lin-w (lambda (w) (weighted-loss (ops/t-linear lin-x w lin-b) w-lin)) eps tol)
+                                 (gradcheck-1 "t-linear-b" lin-b (lambda (b) (weighted-loss (ops/t-linear lin-x lin-w b) w-lin)) eps tol))))
+
+         (ln-x (make-seeded-f64 '(2 4) 224 0.7 0.1))
+         (ln-w (make-seeded-f64 '(4) 225 0.3 1.0))
+         (ln-b (make-seeded-f64 '(4) 226 0.3 0.0))
+         (w-ln (make-seeded-f64 '(2 4) 227 0.6 0.0))
+         (a26 (tally-gc a25 (and (gradcheck-1 "t-layernorm-x" ln-x (lambda (x) (weighted-loss (ops/t-layernorm x ln-w ln-b 1.0e-5) w-ln)) eps tol)
+                                 (gradcheck-1 "t-layernorm-w" ln-w (lambda (w) (weighted-loss (ops/t-layernorm ln-x w ln-b 1.0e-5) w-ln)) eps tol)
+                                 (gradcheck-1 "t-layernorm-b" ln-b (lambda (b) (weighted-loss (ops/t-layernorm ln-x ln-w b 1.0e-5) w-ln)) eps tol))))
+
+         (a27 (tally-gc a26 (and (gradcheck-1 "t-rmsnorm-x" ln-x (lambda (x) (weighted-loss (ops/t-rmsnorm x ln-w 1.0e-5) w-ln)) eps tol)
+                                 (gradcheck-1 "t-rmsnorm-w" ln-w (lambda (w) (weighted-loss (ops/t-rmsnorm ln-x w 1.0e-5) w-ln)) eps tol))))
+
+         (ce-logits (make-seeded-f64 '(3 4) 228 0.8 0.0))
+         (ce-targets (ten/tensor-from-i32-list '(3) '(1 -100 3)))
+         (a28 (tally-gc a27 (gradcheck-1 "t-cross-entropy" ce-logits (lambda (lg) (ops/t-cross-entropy lg ce-targets -100)) eps tol)))
+
+         (rope-x (make-seeded-f64 '(1 2 3 4) 229 0.7 0.0))
+         (w-rope (make-seeded-f64 '(1 2 3 4) 230 0.7 0.0))
+         (a29 (tally-gc a28 (gradcheck-1 "t-rope" rope-x (lambda (x) (weighted-loss (ops/t-rope x 10000.0) w-rope)) eps tol)))
+
+         (sdpa-q (make-seeded-f64 '(1 1 3 4) 231 0.6 0.0))
+         (sdpa-k (make-seeded-f64 '(1 1 3 4) 232 0.6 0.0))
+         (sdpa-v (make-seeded-f64 '(1 1 3 4) 233 0.6 0.0))
+         (w-sdpa (make-seeded-f64 '(1 1 3 4) 234 0.6 0.0))
+         (a30 (tally-gc a29 (and (gradcheck-1 "t-causal-sdpa-q" sdpa-q (lambda (q) (weighted-loss (ops/t-causal-sdpa q sdpa-k sdpa-v) w-sdpa)) eps tol)
+                                 (gradcheck-1 "t-causal-sdpa-k" sdpa-k (lambda (k) (weighted-loss (ops/t-causal-sdpa sdpa-q k sdpa-v) w-sdpa)) eps tol)
+                                 (gradcheck-1 "t-causal-sdpa-v" sdpa-v (lambda (v) (weighted-loss (ops/t-causal-sdpa sdpa-q sdpa-k v) w-sdpa)) eps tol))))
+
+         ;; FlashAttention-2 backward (non-causal & causal)
+         (a31 (tally-gc a30 (and (gradcheck-flash-attn-bwd nil)
+                                 (gradcheck-flash-attn-bwd t))))
+
+         ;; LoRA linear (lora-apply-params + nn/linear-fwd)
+         (base-w (make-seeded-f64 '(4 3) 235 0.5 0.0))
+         (base-b (make-seeded-f64 '(4) 236 0.3 0.0))
+         (base-p (put (put (map) "proj.w" base-w) "proj.b" base-b))
+         (lora-cfg (lora/make-loraconfig 2 4.0 (list ".w")))
+         (lora-a (make-seeded-f64 '(4 2) 237 0.5 0.0))
+         (lora-b (make-seeded-f64 '(2 3) 238 0.5 0.0))
+         (lora-x (make-seeded-f64 '(2 3) 239 0.6 0.0))
+         (w-lora (make-seeded-f64 '(2 4) 240 0.6 0.0))
+         (a32 (tally-gc a31
+                (and (gradcheck-1 "lora-linear-A" lora-a
+                       (lambda (ta)
+                         (let* ((ad (put (put (map) "proj.w.lora_A" ta) "proj.w.lora_B" lora-b))
+                                (eff (lora/lora-apply-params base-p ad lora-cfg)))
+                           (weighted-loss (nn/linear-fwd (get eff "proj.w") (get eff "proj.b") lora-x) w-lora)))
+                       eps tol)
+                     (gradcheck-1 "lora-linear-B" lora-b
+                       (lambda (tb)
+                         (let* ((ad (put (put (map) "proj.w.lora_A" lora-a) "proj.w.lora_B" tb))
+                                (eff (lora/lora-apply-params base-p ad lora-cfg)))
+                           (weighted-loss (nn/linear-fwd (get eff "proj.w") (get eff "proj.b") lora-x) w-lora)))
+                       eps tol))))
+
+         ;; Mixed-precision autocast-linear (bf16 & f16 with dyadic step eps = 0.0625)
+         (ac-x (ten/tensor-from-f32-list '(2 3) '(0.5 -0.25 0.75 -0.5 0.25 0.5)))
+         (ac-w (ten/tensor-from-f32-list '(2 3) '(0.25 0.5 -0.25 0.5 -0.5 0.25)))
+         (ac-b (ten/tensor-from-f32-list '(2) '(0.125 -0.25)))
+         (w-ac (ten/tensor-from-f32-list '(2 2) '(0.5 -0.5 0.25 0.75)))
+         (pol-bf16 (mp/make-bf16-policy))
+         (pol-f16 (mp/make-f16-policy))
+         (a33 (tally-gc a32
+                (and (gradcheck-1 "autocast-linear-bf16-x" ac-x
+                       (lambda (x) (weighted-loss (mp/autocast-linear pol-bf16 x ac-w ac-b) w-ac)) 0.0625 2.0e-2)
+                     (gradcheck-1 "autocast-linear-bf16-w" ac-w
+                       (lambda (w) (weighted-loss (mp/autocast-linear pol-bf16 ac-x w ac-b) w-ac)) 0.0625 2.0e-2)
+                     (gradcheck-1 "autocast-linear-bf16-b" ac-b
+                       (lambda (b) (weighted-loss (mp/autocast-linear pol-bf16 ac-x ac-w b) w-ac)) 0.0625 2.0e-2)
+                     (gradcheck-1 "autocast-linear-f16-x" ac-x
+                       (lambda (x) (weighted-loss (mp/autocast-linear pol-f16 x ac-w ac-b) w-ac)) 0.0625 5.0e-3)
+                     (gradcheck-1 "autocast-linear-f16-w" ac-w
+                       (lambda (w) (weighted-loss (mp/autocast-linear pol-f16 ac-x w ac-b) w-ac)) 0.0625 5.0e-3)
+                     (gradcheck-1 "autocast-linear-f16-b" ac-b
+                       (lambda (b) (weighted-loss (mp/autocast-linear pol-f16 ac-x ac-w b) w-ac)) 0.0625 5.0e-3))))
+
+         (passed (car a33))
+         (failed (cdr a33)))
+    (assert-eq "Suite 3 autograd gradcheck failed ops == 0" 0 failed)
+    (print (cat "  [OK] " (str passed) "/" (str (fx+ passed failed)) " differentiable op families passed central-diff gradcheck (0 failed)"))
+    passed))
+
+;; ---------------------------------------------------------------------------
+;; 4. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Runs all 3 M8 differential verification suites in a cleaned-up temporary directory.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== M8 Differential Verification Suite ===")
+  (let* ((tmpdir (sh/mktemp-dir "m8-diff-verify"))
+         (_tchk (assert-true "mktemp-dir succeeded" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((ptxas-bin (resolve-ptxas-path))
+                        (rt-bin (build-fresh-rt-bin tmpdir))
+                        (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+                        (checks (xa-try
+                                  (lambda ()
+                                    (run-suite1-gpu-diff-fuzzer! sess ptxas-bin tmpdir)
+                                    (run-suite2-fusion-validation! sess tmpdir)
+                                    (run-suite3-autograd-gradcheck!)
+                                    t)))
+                        (stop-res (rt/rt-stop sess)))
+                   (if (eq (at checks 0) 'ok)
+                     (assert-eq "rt-stop cpu exit code" 0 (assert-ok "rt-stop cpu" stop-res))
+                     (error (str (at checks 1))))))))
+         (_rm (sh/rm-rf tmpdir)))
+    (if (and (vecp tr) (eq (at tr 0) 'ok))
+      (progn
+        (print "=== ALL M8 DIFFERENTIAL VERIFICATION SUITES PASSED ===")
+        (print "M8_DIFF_VERIFY_ALL_PASSED")
+        0)
+      (error (cat "M8 differential verification failed: " (format-sexp tr))))))

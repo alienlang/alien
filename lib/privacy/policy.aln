@@ -1,0 +1,608 @@
+;;; lib/privacy/policy.aln -- Pure Verified Privacy Policy Kernel & Lean 4 Cert Emitter
+;;; 100% pure (--caps none --strict-types), wasm32-web clean, zero !dyn, Wave R0 compliant.
+;;; Core decision and list-projection functions are mechanically extracted by build/alien-lean
+;;; into bench/verify/privacy/PrivacyPolicyExtracted.lean so Lean 4 proofs run directly on the
+;;; exact executable Alien runtime checker (proofs free as a byproduct of checks).
+
+(module privacy.policy
+  (export
+    ;; Range bounds and closed visibility / purpose constants
+    PRIVACY-MAX-ID PRIVACY-MAX-PURP-MASK PRIVACY-MAX-ROLE-MASK
+    VIS-PUBLIC VIS-AUTH VIS-OWNER VIS-OWNER-OR-ROLE VIS-ROLE VIS-DENY
+    PURP-CORE PURP-ANALYTICS PURP-ML-RANKING PURP-ML-TRAINING PURP-AI-ASSIST PURP-SECURITY
+    ;; Extracted pure decision & projection kernel (11 alien-lean roots)
+    privacy-single-purpose-p privacy-valid-id-p
+    privacy-valid-purp-mask-p privacy-valid-role-mask-p
+    privacy-vis-code-ok privacy-purpose-ok privacy-consent-ok
+    privacy-field-allowed-core privacy-public-sink-allowed-core privacy-shared-export-allowed-core
+    privacy-filter-field-pairs
+    ;; Policy structs & constructors
+    FieldPrivacyRule make-fieldprivacyrule fieldprivacyrule-p
+    fieldprivacyrule-name fieldprivacyrule-vis fieldprivacyrule-purposes
+    fieldprivacyrule-req-roles fieldprivacyrule-req-consent
+    PrivacyPolicy privacypolicy-p privacypolicy-name privacypolicy-table-id
+    privacypolicy-owner-field privacypolicy-rules
+    ViewerAuth make-viewerauth viewerauth-p viewerauth-viewer-id viewerauth-viewer-roles
+    SubjectMeta make-subjectmeta subjectmeta-p subjectmeta-owner-id
+    subjectmeta-consent-mask subjectmeta-consent-epoch subjectmeta-erased
+    privacy-rule-new privacy-policy-new privacy-policy-find-rule
+    privacy-policy-encode-rules privacy-sha256-hex privacy-policy-fingerprint
+    ;; High-level checks, canonical ID parsing & row projection
+    privacy-parse-canonical-id privacy-extract-owner-id
+    privacy-can-read-field privacy-can-public-sink privacy-can-shared-export
+    privacy-project-map privacy-any-field-requires-consent-p
+    ;; Zero-boilerplate per-app Lean 4 certificate emitter
+    privacy-lean-ident-valid-p privacy-emit-lean-cert)
+
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants (2^52 - 1 ID ceiling aligned with mvc.universal & fix61)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unified authenticated principal/owner ID ceiling (2^52 - 1).
+  (def PRIVACY-MAX-ID () -> i64 4503599627370495)
+  ;; Maximum valid 6-bit purpose bitmask (0b111111 = 63).
+  (def PRIVACY-MAX-PURP-MASK () -> i64 63)
+  ;; Maximum valid 30-bit role bitmask (2^30 - 1 = 1073741823).
+  (def PRIVACY-MAX-ROLE-MASK () -> i64 1073741823)
+
+  ;; Closed visibility lattice codes (unknown codes fail closed).
+  (def VIS-PUBLIC () -> i64 0)
+  (def VIS-AUTH () -> i64 1)
+  (def VIS-OWNER () -> i64 2)
+  (def VIS-OWNER-OR-ROLE () -> i64 3)
+  (def VIS-ROLE () -> i64 4)
+  (def VIS-DENY () -> i64 5)
+
+  ;; Closed single-purpose bit flags (powers of 2 in 1..32).
+  (def PURP-CORE () -> i64 1)
+  (def PURP-ANALYTICS () -> i64 2)
+  (def PURP-ML-RANKING () -> i64 4)
+  (def PURP-ML-TRAINING () -> i64 8)
+  (def PURP-AI-ASSIST () -> i64 16)
+  (def PURP-SECURITY () -> i64 32)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Mechanically Extracted Pure Kernel (11 alien-lean roots)
+  ;;    Uses ONLY fx* ops + structural recursion so alien-lean emits exact
+  ;;    _typed Lean 4 companions verified by bench/verify/privacy/PrivacySafety.lean.
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff p is exactly one valid purpose bit in {1, 2, 4, 8, 16, 32}.
+  (def privacy-single-purpose-p ((p i64)) -> bool
+    (or (fx= p 1) (fx= p 2) (fx= p 4) (fx= p 8) (fx= p 16) (fx= p 32)))
+
+  ;; True iff id is a valid authenticated principal/owner ID in [1, 2^52 - 1].
+  (def privacy-valid-id-p ((id i64)) -> bool
+    (and (fx>= id 1) (fx<= id 4503599627370495)))
+
+  ;; True iff m is a valid non-negative 6-bit purpose/consent mask in [0, 63].
+  (def privacy-valid-purp-mask-p ((m i64)) -> bool
+    (and (fx>= m 0) (fx<= m 63)))
+
+  ;; True iff m is a valid non-negative 30-bit role mask in [0, 1073741823].
+  (def privacy-valid-role-mask-p ((m i64)) -> bool
+    (and (fx>= m 0) (fx<= m 1073741823)))
+
+  ;; Closed visibility decision with unconditional role-mask bounds validation.
+  (def privacy-vis-code-ok ((vis i64) (viewer-id i64) (owner-id i64)
+                            (viewer-roles i64) (req-roles i64)) -> bool
+    (cond
+      ((not (and (privacy-valid-role-mask-p viewer-roles)
+                 (privacy-valid-role-mask-p req-roles)))
+       nil)
+      ((fx= vis 0) t)
+      ((fx= vis 1) (privacy-valid-id-p viewer-id))
+      ((fx= vis 2)
+       (and (privacy-valid-id-p viewer-id)
+            (privacy-valid-id-p owner-id)
+            (fx= viewer-id owner-id)))
+      ((fx= vis 3)
+       (and (privacy-valid-id-p viewer-id)
+            (or (and (privacy-valid-id-p owner-id) (fx= viewer-id owner-id))
+                (and (fx> req-roles 0) (fx= (fxand viewer-roles req-roles) req-roles)))))
+      ((fx= vis 4)
+       (and (privacy-valid-id-p viewer-id)
+            (fx> req-roles 0)
+            (fx= (fxand viewer-roles req-roles) req-roles)))
+      (t nil)))
+
+  ;; Purpose check: valid allowed-purposes mask, valid single req-purpose, bit present.
+  (def privacy-purpose-ok ((allowed-purposes i64) (req-purpose i64)) -> bool
+    (and (privacy-valid-purp-mask-p allowed-purposes)
+         (privacy-single-purpose-p req-purpose)
+         (fx= (fxand allowed-purposes req-purpose) req-purpose)))
+
+  ;; Consent check: unconditional mask/flag validation; PURP-CORE (1) and PURP-SECURITY (32)
+  ;; are exempt from opt-in consent so core operation and erasure never deadlock.
+  (def privacy-consent-ok ((req-consent i64) (consent-mask i64) (req-purpose i64)) -> bool
+    (cond
+      ((not (and (privacy-single-purpose-p req-purpose)
+                 (privacy-valid-purp-mask-p consent-mask)
+                 (or (fx= req-consent 0) (fx= req-consent 1))))
+       nil)
+      ((or (fx= req-consent 0) (fx= req-purpose 1) (fx= req-purpose 32)) t)
+      (t (fx= (fxand consent-mask req-purpose) req-purpose))))
+
+  ;; Core per-field read decision (mechanically extracted to Lean 4).
+  (def privacy-field-allowed-core ((vis i64) (allowed-purposes i64) (req-roles i64)
+                                   (req-consent i64) (viewer-id i64) (owner-id i64)
+                                   (viewer-roles i64) (req-purpose i64)
+                                   (subject-consent-mask i64)) -> bool
+    (and (privacy-vis-code-ok vis viewer-id owner-id viewer-roles req-roles)
+         (privacy-purpose-ok allowed-purposes req-purpose)
+         (privacy-consent-ok req-consent subject-consent-mask req-purpose)))
+
+  ;; Public sink gate (public views, public Sync channels): strictly VIS-PUBLIC (0) only.
+  (def privacy-public-sink-allowed-core ((vis i64) (allowed-purposes i64) (req-consent i64)
+                                         (req-purpose i64) (subject-consent-mask i64)) -> bool
+    (and (fx= vis 0)
+         (privacy-purpose-ok allowed-purposes req-purpose)
+         (privacy-consent-ok req-consent subject-consent-mask req-purpose)))
+
+  ;; Shared bulk export gate (AlienDW CDC stripes, offline ML training): strictly VIS-PUBLIC (0)
+  ;; or VIS-AUTH (1); NEVER admits VIS-OWNER (2), VIS-OWNER-OR-ROLE (3), VIS-ROLE (4), or VIS-DENY (5).
+  (def privacy-shared-export-allowed-core ((vis i64) (allowed-purposes i64) (req-consent i64)
+                                           (req-purpose i64) (subject-consent-mask i64)) -> bool
+    (and (or (fx= vis 0) (fx= vis 1))
+         (privacy-purpose-ok allowed-purposes req-purpose)
+         (privacy-consent-ok req-consent subject-consent-mask req-purpose)))
+
+  ;; Look up encoded rule (name . (vis . (purposes . (req-roles . req-consent-i64)))) and evaluate core gate.
+  (def- rule-enc-allows-key ((rules-enc (list (pair str (pair i64 (pair i64 (pair i64 i64)))))) (k str)
+                             (viewer-id i64) (owner-id i64) (viewer-roles i64)
+                             (req-purpose i64) (subject-consent-mask i64)) -> bool
+    (if (null rules-enc)
+      nil
+      (let* ((r (car rules-enc))
+             (rname (car r))
+             (d1 (cdr r))
+             (d2 (cdr d1))
+             (d3 (cdr d2)))
+        (if (equal rname k)
+          (privacy-field-allowed-core (car d1) (car d2) (car d3) (cdr d3)
+                                      viewer-id owner-id viewer-roles req-purpose subject-consent-mask)
+          (rule-enc-allows-key (cdr rules-enc) k viewer-id owner-id viewer-roles
+                               req-purpose subject-consent-mask)))))
+
+  ;; Pure extracted list projection: keeps ONLY (k . v) pairs admitted by rules-enc (deny-by-default).
+  (def privacy-filter-field-pairs ((rules-enc (list (pair str (pair i64 (pair i64 (pair i64 i64))))))
+                                   (pairs (list (pair str str)))
+                                   (viewer-id i64) (owner-id i64) (viewer-roles i64)
+                                   (req-purpose i64) (subject-consent-mask i64)) -> (list (pair str str))
+    (if (null pairs)
+      nil
+      (let* ((kv (car pairs))
+             (rest (privacy-filter-field-pairs rules-enc (cdr pairs) viewer-id owner-id
+                                               viewer-roles req-purpose subject-consent-mask)))
+        (if (rule-enc-allows-key rules-enc (car kv) viewer-id owner-id viewer-roles
+                                 req-purpose subject-consent-mask)
+          (cons kv rest)
+          rest))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Ergonomic Policy Structs, Constructors & Canonical Owner Parsing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-field declarative privacy policy rule.
+  (struct FieldPrivacyRule
+    (name str)
+    (vis i64)
+    (purposes i64)
+    (req-roles i64)
+    (req-consent bool))
+
+  ;; Validated table-level privacy policy (single validated rules list; deny-by-default).
+  (struct PrivacyPolicy
+    (name str)
+    (table-id i64)
+    (owner-field str)
+    (rules (list FieldPrivacyRule)))
+
+  ;; Authenticated viewer identity from session/JWT ONLY (never holds purpose or subject consent).
+  (struct ViewerAuth
+    (viewer-id i64)
+    (viewer-roles i64))
+
+  ;; Authoritative row-subject privacy metadata loaded from DB snapshot.
+  (struct SubjectMeta
+    (owner-id i64)
+    (consent-mask i64)
+    (consent-epoch i64)
+    (erased bool))
+
+  ;; Construct one FieldPrivacyRule cleanly.
+  (def privacy-rule-new ((name str) (vis i64) (purposes i64)
+                         (req-roles i64) (req-consent bool)) -> FieldPrivacyRule
+    (make-fieldprivacyrule name vis purposes req-roles req-consent))
+
+  ;; True iff s contains any ASCII control byte (< 32, including CR/LF/NUL).
+  (def- has-ctrl-byte-p ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (or (fx< (byte s i) 32) (has-ctrl-byte-p s (fx+ i 1) n))))
+
+  ;; Check whether a rule name already exists in seen list.
+  (def- seen-name-p ((seen (list str)) (k str)) -> bool
+    (and (not (null seen)) (or (equal (car seen) k) (seen-name-p (cdr seen) k))))
+
+  ;; Validate every rule in a policy (range bounds, unique names, non-zero role mask for role modes).
+  (def- validate-rules-loop ((rs (list FieldPrivacyRule)) (seen (list str))) -> (res/Result bool str)
+    (if (null rs)
+      (res/Ok t)
+      (let* ((r (car rs))
+             (nm (fieldprivacyrule-name r))
+             (vis (fieldprivacyrule-vis r))
+             (purp (fieldprivacyrule-purposes r))
+             (rr (fieldprivacyrule-req-roles r)))
+        (cond
+          ((or (fx= (len nm) 0) (has-ctrl-byte-p nm 0 (len nm))) (res/Err "privacy-policy: empty or control-char field name"))
+          ((seen-name-p seen nm) (res/Err (cat "privacy-policy: duplicate field '" nm "'")))
+          ((or (fx< vis 0) (fx> vis 5)) (res/Err (cat "privacy-policy: invalid vis for '" nm "'")))
+          ((not (privacy-valid-purp-mask-p purp))
+           (res/Err (cat "privacy-policy: invalid purposes mask for '" nm "'")))
+          ((not (privacy-valid-role-mask-p rr))
+           (res/Err (cat "privacy-policy: invalid req-roles mask for '" nm "'")))
+          ((and (or (fx= vis 3) (fx= vis 4)) (fx<= rr 0))
+           (res/Err (cat "privacy-policy: role-gated field '" nm "' requires req-roles > 0")))
+          (t (validate-rules-loop (cdr rs) (cons nm seen)))))))
+
+  ;; Construct and validate a PrivacyPolicy (fail-closed on any malformed or duplicate rule).
+  (def privacy-policy-new ((name str) (table-id i64) (owner-field str)
+                           (rules (list FieldPrivacyRule))) -> (res/Result PrivacyPolicy str)
+    (cond
+      ((or (fx= (len name) 0) (has-ctrl-byte-p name 0 (len name))) (res/Err "privacy-policy: empty or control-char policy name"))
+      ((fx< table-id 0) (res/Err "privacy-policy: table-id must be >= 0"))
+      ((or (fx= (len owner-field) 0) (has-ctrl-byte-p owner-field 0 (len owner-field))) (res/Err "privacy-policy: empty or control-char owner-field"))
+      ((null rules) (res/Err "privacy-policy: rules list must be non-empty"))
+      (t
+       (match (validate-rules-loop rules nil)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _) (res/Ok (make-privacypolicy name table-id owner-field rules)))))))
+
+  ;; Linear lookup of a rule by field name (returns nil if undeclared -> deny by default).
+  (def- find-rule-loop ((rs (list FieldPrivacyRule)) (k str)) -> (? FieldPrivacyRule)
+    (cond
+      ((null rs) nil)
+      ((equal (fieldprivacyrule-name (car rs)) k) (car rs))
+      (t (find-rule-loop (cdr rs) k))))
+
+  ;; Look up the declared FieldPrivacyRule for field k (nil if undeclared).
+  (def privacy-policy-find-rule ((pol PrivacyPolicy) (k str)) -> (? FieldPrivacyRule)
+    (find-rule-loop (privacypolicy-rules pol) k))
+
+  ;; Encode PrivacyPolicy rules into pure nested pairs consumed by extracted privacy-filter-field-pairs.
+  (def- encode-rules-loop ((rs (list FieldPrivacyRule)))
+      -> (list (pair str (pair i64 (pair i64 (pair i64 i64)))))
+    (if (null rs)
+      nil
+      (let ((r (car rs)))
+        (cons (cons (fieldprivacyrule-name r)
+                    (cons (fieldprivacyrule-vis r)
+                          (cons (fieldprivacyrule-purposes r)
+                                (cons (fieldprivacyrule-req-roles r)
+                                      (if (fieldprivacyrule-req-consent r) 1 0)))))
+              (encode-rules-loop (cdr rs))))))
+
+  ;; Exported encoder from PrivacyPolicy to extracted kernel pair representation.
+  (def privacy-policy-encode-rules ((pol PrivacyPolicy))
+      -> (list (pair str (pair i64 (pair i64 (pair i64 i64)))))
+    (encode-rules-loop (privacypolicy-rules pol)))
+
+  ;; Build a canonical SHA-256 fingerprint over policy identity and every rule.
+  (def- rules-canon-str ((rs (list FieldPrivacyRule)) (acc str)) -> str
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (nm (fieldprivacyrule-name r)))
+        (rules-canon-str
+          (cdr rs)
+          (cat acc "|" (str (len nm)) ":" nm ":"
+               (str (fieldprivacyrule-vis r)) ":"
+               (str (fieldprivacyrule-purposes r)) ":"
+               (str (fieldprivacyrule-req-roles r)) ":"
+               (if (fieldprivacyrule-req-consent r) "1" "0"))))))
+
+  ;; Lowercase hex-encode a byte string (used for SHA-256 digests so outputs are pure ASCII).
+  (def- hex-nib ((n i64)) -> str
+    (sub "0123456789abcdef" n (fx+ n 1)))
+
+  (def- bytes->hex-loop ((raw str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n)
+      acc
+      (let ((b (byte raw i)))
+        (bytes->hex-loop raw (fx+ i 1) n
+                         (cat acc (hex-nib (fxshr b 4)) (hex-nib (fxand b 15)))))))
+
+  ;; Compute lowercase 64-char ASCII hex SHA-256 digest of s.
+  (def privacy-sha256-hex ((s str)) -> str
+    (let ((d (sha256 s)))
+      (bytes->hex-loop d 0 (len d) "")))
+
+  ;; Deterministic SHA-256 provenance digest of a PrivacyPolicy.
+  (def privacy-policy-fingerprint ((pol PrivacyPolicy)) -> str
+    (let ((pn (privacypolicy-name pol)) (of (privacypolicy-owner-field pol)))
+      (privacy-sha256-hex
+        (cat "priv-pol-v2|" (str (len pn)) ":" pn "|"
+             (str (privacypolicy-table-id pol)) "|"
+             (str (len of)) ":" of
+             (rules-canon-str (privacypolicy-rules pol) "")))))
+
+  ;; Strict canonical positive decimal ID parser in [1, 2^52 - 1] (rejects "0", "007", "+7", spaces).
+  (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      (if (privacy-valid-id-p acc) acc nil)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          nil
+          (let ((d (fx- b 48)))
+            (if (fx> acc 450359962737049)
+              nil
+              (let ((next (fx+ (fx* acc 10) d)))
+                (if (not (privacy-valid-id-p next))
+                  nil
+                  (parse-dec-loop s (fx+ i 1) n next)))))))))
+
+  ;; Parse a strictly canonical positive integer ID in [1, 2^52 - 1] (nil on any malformed form).
+  (def privacy-parse-canonical-id ((s str)) -> (? i64)
+    (let ((n (len s)))
+      (cond
+        ((or (fx<= n 0) (fx> n 16)) nil)
+        ;; Reject leading zero ("0", "007") and signs ("+7", "-1")
+        ((or (fx< (byte s 0) 49) (fx> (byte s 0) 57)) nil)
+        (t (parse-dec-loop s 0 n 0)))))
+
+  ;; Authoritatively extract owner-id from row-map[policy.owner-field] (returns 0 if absent/malformed).
+  (def privacy-extract-owner-id ((pol PrivacyPolicy) (row-map (map str str))) -> i64
+    (let ((of (privacypolicy-owner-field pol)))
+      (if (not (has row-map of))
+        0
+        (let ((v (privacy-parse-canonical-id (get-or row-map of ""))))
+          (if (null v) 0 v)))))
+
+  ;; High-level field read decision delegating directly to extracted privacy-field-allowed-core.
+  (def privacy-can-read-field ((pol PrivacyPolicy) (field str) (viewer ViewerAuth)
+                               (owner-id i64) (req-purpose i64) (subject-consent-mask i64)) -> bool
+    (let ((r (privacy-policy-find-rule pol field)))
+      (if (null r)
+        nil
+        (privacy-field-allowed-core
+          (fieldprivacyrule-vis r)
+          (fieldprivacyrule-purposes r)
+          (fieldprivacyrule-req-roles r)
+          (if (fieldprivacyrule-req-consent r) 1 0)
+          (viewerauth-viewer-id viewer)
+          owner-id
+          (viewerauth-viewer-roles viewer)
+          req-purpose
+          subject-consent-mask))))
+
+  ;; High-level public sink gate delegating directly to extracted privacy-public-sink-allowed-core.
+  (def privacy-can-public-sink ((pol PrivacyPolicy) (field str) (req-purpose i64)
+                                (subject-consent-mask i64)) -> bool
+    (let ((r (privacy-policy-find-rule pol field)))
+      (if (null r)
+        nil
+        (privacy-public-sink-allowed-core
+          (fieldprivacyrule-vis r)
+          (fieldprivacyrule-purposes r)
+          (if (fieldprivacyrule-req-consent r) 1 0)
+          req-purpose
+          subject-consent-mask))))
+
+  ;; High-level shared export gate delegating directly to extracted privacy-shared-export-allowed-core.
+  (def privacy-can-shared-export ((pol PrivacyPolicy) (field str) (req-purpose i64)
+                                  (subject-consent-mask i64)) -> bool
+    (let ((r (privacy-policy-find-rule pol field)))
+      (if (null r)
+        nil
+        (privacy-shared-export-allowed-core
+          (fieldprivacyrule-vis r)
+          (fieldprivacyrule-purposes r)
+          (if (fieldprivacyrule-req-consent r) 1 0)
+          req-purpose
+          subject-consent-mask))))
+
+  ;; Convert a (map str str) into deterministic key-value pairs for extracted privacy-filter-field-pairs.
+  (def- map->pairs-loop ((ks (list str)) (m (map str str))) -> (list (pair str str))
+    (if (null ks)
+      nil
+      (let ((k (car ks)))
+        (cons (cons k (get-or m k "")) (map->pairs-loop (cdr ks) m)))))
+
+  ;; Convert filtered (pair str str) list back into a (map str str).
+  (def- pairs->map-loop ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null ps)
+      acc
+      (pairs->map-loop (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
+
+  ;; Project row-map using ONLY the authoritative owner-id derived from row-map[policy.owner-field].
+  (def privacy-project-map ((pol PrivacyPolicy) (viewer ViewerAuth) (req-purpose i64)
+                            (subject-consent-mask i64) (row-map (map str str))) -> (map str str)
+    (let* ((owner-id (privacy-extract-owner-id pol row-map))
+           (renc (privacy-policy-encode-rules pol))
+           (ps (map->pairs-loop (map-keys row-map) row-map))
+           (kept (privacy-filter-field-pairs
+                   renc ps (viewerauth-viewer-id viewer) owner-id
+                   (viewerauth-viewer-roles viewer) req-purpose subject-consent-mask)))
+      (pairs->map-loop kept (map))))
+
+  ;; True iff any field in fields has req-consent = true in pol.
+  (def privacy-any-field-requires-consent-p ((pol PrivacyPolicy) (fields (list str))) -> bool
+    (if (null fields)
+      nil
+      (let ((r (privacy-policy-find-rule pol (car fields))))
+        (if (and (not (null r)) (fieldprivacyrule-req-consent r))
+          t
+          (privacy-any-field-requires-consent-p pol (cdr fields))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Zero-Boilerplate Per-App Lean 4 Certificate Emitter
+  ;;    Generates Init-only Lean 4 theorems directly instantiating PrivacySafety
+  ;;    over the app's exact policy rules (free proofs as a byproduct of checks).
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff byte b is ASCII [A-Za-z0-9_].
+  (def- ident-char-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95)))
+
+  ;; True iff byte b is ASCII [A-Za-z_].
+  (def- ident-start-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)))
+
+  ;; Loop validating Lean identifier characters.
+  (def- ident-loop-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (ident-char-p (byte s i)) (ident-loop-p s (fx+ i 1) n))))
+
+  ;; True iff s is a safe ASCII Lean 4 identifier ([A-Za-z_][A-Za-z0-9_]*, len 1..64).
+  (def privacy-lean-ident-valid-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n 64) (ident-start-p (byte s 0)) (ident-loop-p s 1 n))))
+
+  ;; Sanitize policy/field name into a safe lowercase/underscore Lean identifier segment.
+  (def- sanitize-ident-loop ((s str) (i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (sanitize-ident-loop
+          s (fx+ i 1) n
+          (cat acc (if (ident-char-p b) (sub s i (fx+ i 1)) "_"))))))
+
+  ;; Emit Lean theorems for one FieldPrivacyRule inside policy pslug.
+  (def- emit-rule-theorems ((pslug str) (r FieldPrivacyRule)) -> str
+    (let* ((fslug (sanitize-ident-loop (fieldprivacyrule-name r) 0 (len (fieldprivacyrule-name r)) ""))
+           (vis (fieldprivacyrule-vis r))
+           (ap (fieldprivacyrule-purposes r))
+           (rr (fieldprivacyrule-req-roles r))
+           (rc (if (fieldprivacyrule-req-consent r) 1 0))
+           (t-owner
+             (if (fx= vis 2)
+               (cat "theorem " pslug "_" fslug "_only_owner\n"
+                    "    (vid oid vroles purp cm : Int)\n"
+                    "    (hvid : PrivacySafety.inFix61 vid) (hoid : PrivacySafety.inFix61 oid)\n"
+                    "    (h : privacy_policy_privacy_field_allowed_core_typed 2 " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles purp cm = true) :\n"
+                    "    vid = oid ∧ 1 ≤ vid ∧ vid ≤ 4503599627370495 :=\n"
+                    "  PrivacySafety.P1_owner_only_requires_owner " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles purp cm hvid hoid h\n"
+                    "#print axioms " pslug "_" fslug "_only_owner\n\n"
+                    "theorem " pslug "_" fslug "_blocks_non_owner\n"
+                    "    (vid oid vroles purp cm : Int)\n"
+                    "    (hvid : PrivacySafety.inFix61 vid) (hoid : PrivacySafety.inFix61 oid) (hne : vid ≠ oid) :\n"
+                    "    privacy_policy_privacy_field_allowed_core_typed 2 " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles purp cm = false :=\n"
+                    "  PrivacySafety.P3_owner_only_blocks_non_owner " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles purp cm hvid hoid hne\n"
+                    "#print axioms " pslug "_" fslug "_blocks_non_owner\n\n"
+                    "theorem " pslug "_" fslug "_never_in_warehouse_or_ml_train\n"
+                    "    (purp cm : Int) :\n"
+                    "    privacy_policy_privacy_shared_export_allowed_core_typed 2 " (str ap) " " (str rc) " purp cm = false :=\n"
+                    "  PrivacySafety.P4_owner_only_never_shared_export " (str ap) " " (str rc) " purp cm\n"
+                    "#print axioms " pslug "_" fslug "_never_in_warehouse_or_ml_train\n\n"
+                    "theorem " pslug "_" fslug "_never_in_public_sync\n"
+                    "    (purp cm : Int) :\n"
+                    "    privacy_policy_privacy_public_sink_allowed_core_typed 2 " (str ap) " " (str rc) " purp cm = false :=\n"
+                    "  PrivacySafety.P4_owner_only_never_public_sink " (str ap) " " (str rc) " purp cm\n"
+                    "#print axioms " pslug "_" fslug "_never_in_public_sync\n\n")
+               ""))
+           (t-no-wh
+             (if (and (not (fx= vis 2)) (not (fx= (fxand ap 2) 2)))
+               (cat "theorem " pslug "_" fslug "_never_in_warehouse (cm : Int) :\n"
+                    "    privacy_policy_privacy_shared_export_allowed_core_typed " (str vis) " " (str ap) " " (str rc) " 2 cm = false :=\n"
+                    "  PrivacySafety.cert_purpose_absent_shared " (str vis) " " (str ap) " " (str rc) " 2 cm (by decide)\n"
+                    "#print axioms " pslug "_" fslug "_never_in_warehouse\n\n")
+               ""))
+           (t-restricted
+             (if (fx>= vis 3)
+               (cat "theorem " pslug "_" fslug "_restricted_never_shared_export (purp cm : Int) :\n"
+                    "    privacy_policy_privacy_shared_export_allowed_core_typed " (str vis) " " (str ap) " " (str rc) " purp cm = false :=\n"
+                    "  PrivacySafety.P4_restricted_vis_never_shared_export " (str vis) " " (str ap) " " (str rc) " purp cm (by unfold PrivacySafety.inFix61; omega) (by omega)\n"
+                    "#print axioms " pslug "_" fslug "_restricted_never_shared_export\n\n")
+               ""))
+           (t-no-ml
+             (if (not (fx= (fxand ap 4) 4))
+               (cat "theorem " pslug "_" fslug "_never_in_ml_ranking_read (vid oid vroles cm : Int) :\n"
+                    "    privacy_policy_privacy_field_allowed_core_typed " (str vis) " " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles 4 cm = false :=\n"
+                    "  PrivacySafety.cert_purpose_absent_read " (str vis) " " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles 4 cm (by decide)\n"
+                    "#print axioms " pslug "_" fslug "_never_in_ml_ranking_read\n\n"
+                    "theorem " pslug "_" fslug "_never_in_ml_ranking_shared (cm : Int) :\n"
+                    "    privacy_policy_privacy_shared_export_allowed_core_typed " (str vis) " " (str ap) " " (str rc) " 4 cm = false :=\n"
+                    "  PrivacySafety.cert_purpose_absent_shared " (str vis) " " (str ap) " " (str rc) " 4 cm (by decide)\n"
+                    "#print axioms " pslug "_" fslug "_never_in_ml_ranking_shared\n\n")
+               ""))
+           (t-no-ai
+             (if (not (fx= (fxand ap 16) 16))
+               (cat "theorem " pslug "_" fslug "_never_in_ai_prompt (vid oid vroles cm : Int) :\n"
+                    "    privacy_policy_privacy_field_allowed_core_typed " (str vis) " " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles 16 cm = false :=\n"
+                    "  PrivacySafety.cert_purpose_absent_read " (str vis) " " (str ap) " " (str rr) " " (str rc)
+                    " vid oid vroles 16 cm (by decide)\n"
+                    "#print axioms " pslug "_" fslug "_never_in_ai_prompt\n\n")
+               "")))
+      (cat t-owner t-restricted t-no-wh t-no-ml t-no-ai)))
+
+  ;; Emit all rules for one policy, failing closed on sanitized field-slug collisions.
+  (def- emit-policy-theorems ((pslug str) (rs (list FieldPrivacyRule)) (seen (list str)) (acc str))
+      -> (res/Result str str)
+    (if (null rs)
+      (res/Ok acc)
+      (let* ((r (car rs))
+             (fslug (sanitize-ident-loop (fieldprivacyrule-name r) 0 (len (fieldprivacyrule-name r)) "")))
+        (cond
+          ((not (privacy-lean-ident-valid-p fslug))
+           (res/Err (cat "privacy-emit-lean-cert: invalid field ident '" fslug "'")))
+          ((seen-name-p seen fslug)
+           (res/Err (cat "privacy-emit-lean-cert: colliding sanitized field slug '" fslug "'")))
+          (t (emit-policy-theorems pslug (cdr rs) (cons fslug seen)
+                                   (cat acc (emit-rule-theorems pslug r))))))))
+
+  ;; Emit all policies into Lean certificate body (rejecting duplicate policy/field slugs & raw newlines).
+  (def- emit-policies-loop ((pols (list PrivacyPolicy)) (seen (list str)) (acc str)) -> (res/Result str str)
+    (if (null pols)
+      (res/Ok acc)
+      (let* ((pol (car pols))
+             (pslug (sanitize-ident-loop (privacypolicy-name pol) 0 (len (privacypolicy-name pol)) ""))
+             (oslug (sanitize-ident-loop (privacypolicy-owner-field pol) 0 (len (privacypolicy-owner-field pol)) "")))
+        (cond
+          ((not (privacy-lean-ident-valid-p pslug))
+           (res/Err (cat "privacy-emit-lean-cert: invalid policy ident '" pslug "'")))
+          ((seen-name-p seen pslug)
+           (res/Err (cat "privacy-emit-lean-cert: duplicate policy slug '" pslug "'")))
+          (t
+           (match (emit-policy-theorems pslug (privacypolicy-rules pol) nil "")
+             ((res/Err e) (res/Err e))
+             ((res/Ok body)
+              (let ((hdr (cat "-- Policy: " pslug
+                              " (table_id=" (str (privacypolicy-table-id pol))
+                              ", owner_field=" oslug
+                              ", sha256=" (privacy-policy-fingerprint pol) ")\n\n")))
+                (emit-policies-loop (cdr pols) (cons pslug seen) (cat acc hdr body))))))))))
+
+  ;; Emit a standalone, Init-only Lean 4 proof certificate for a list of app PrivacyPolicies.
+  (def privacy-emit-lean-cert ((module-name str) (policies (list PrivacyPolicy))) -> (res/Result str str)
+    (cond
+      ((not (privacy-lean-ident-valid-p module-name))
+       (res/Err "privacy-emit-lean-cert: invalid Lean module name"))
+      ((null policies)
+       (res/Err "privacy-emit-lean-cert: policies list must be non-empty"))
+      (t
+       (match (emit-policies-loop policies nil "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok body)
+          (res/Ok
+            (cat "import PrivacyPolicyExtracted\n"
+                 "import PrivacySafety\n\n"
+                 "-- Auto-generated per-app Lean 4 privacy certificate (Init-only, 0 sorry).\n"
+                 "-- Generated directly from runtime PrivacyPolicy definitions (proofs free as a byproduct of checks).\n"
+                 "-- Scope: certifies policy decision properties directly over the extracted Alien kernel.\n\n"
+                 "namespace " module-name "\n\n"
+                 "open AlienPrelude\n"
+                 "open PrivacyPolicyExtracted\n\n"
+                 body
+                 "end " module-name "\n"))))))))

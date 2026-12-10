@@ -1,0 +1,1 @@
+COMPILE-ERROR: if-some: expected (var expr) or ((var expr) ...) with valid variable symbols

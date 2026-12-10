@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Exercise accumulator immediates, one-bit shifts, and an MV-to-single-value transition.
+
+;; Drive both immediate-width boundaries and both short-branch directions in the caller's loop.
+(def r16-size-mix ((n i64)) -> i64
+  (let ((shifted (fxshl n 1)))
+    (cond
+      ((fx< shifted -129) (fx+ shifted 2147483647))
+      ((fx= shifted 128) (fx- shifted 128))
+      (t (fxor (fxshr shifted 1) 65536)))))
+
+;; Returning a single raw zero must clear the previous dynamic multiple-value marker.
+(def r16-size-values ((n i64))
+  (if (fx= n 0) 0 (values (r16-size-mix n) (fx+ n 129))))
+
+;; Consume dynamic results repeatedly so stale secondary values cannot hide behind a static arity proof.
+(def r16-size-collect (f (ns (list i64)) (acc list)) -> list
+  (if (null ns)
+    (reverse acc)
+    (mv-let (a b c) (funcall f (car ns))
+      (r16-size-collect f (cdr ns) (cons (list a b c) acc)))))
+
+;; Run a multiple-value call, the zero result, and both remaining branch outcomes in that order.
+(def main () -> list
+  (r16-size-collect r16-size-values '(64 0 -129 3) nil))

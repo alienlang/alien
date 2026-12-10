@@ -1,0 +1,784 @@
+;;; lib/acr_otp.aln -- Pure-Alien OTP behavior library for ACR green actors
+;;; Zero external dependencies: gen-server, dynamic-supervisor, task-pool, and pub-sub
+;;; built on ACR spawn, send, recv-match, monitor, link, trap-exit, and exit-actor primitives.
+;;; Local monitors cannot be cancelled by the runtime, so long-lived peers are watched through
+;;; links (removable) or short-lived proxies instead of one monitor per request.
+;;; Usage:
+;;;   (import acr_otp :as otp)
+;;;   Compile with: build/alien --acr --strict-types --lib-dir lib --file app.aln ...
+
+(module acr_otp
+  (export
+    GenMsg GenReply
+    gen-start gen-call gen-cast gen-stop
+    DynSupCmd DynSupReply
+    dyn-sup-start dyn-sup-start-child dyn-sup-terminate-child
+    dyn-sup-which-children dyn-sup-stop
+    TaskPoolCmd TaskPoolReply TpWorkerCmd TpDone
+    task-pool-start task-pool-start-opts task-pool-submit task-pool-stop
+    PubSubCmd PubSubReply PubSubSubMsg PsEvent PsCtrl
+    pubsub-start pubsub-subscribe pubsub-unsubscribe
+    pubsub-publish pubsub-stop
+    acr-otp-self-check)
+  (import acr_supervisor :as sup)
+
+  ;; ================================================================
+  ;; Runtime Hook: demonitor
+  ;; ================================================================
+
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_demonitor) ref).
+  (def- __acr_rt_demonitor ((ref i64)) -> bool !actors
+    (let ((_s (self)))
+      (if (pidp _s) (fx>= ref 0) nil)))
+
+  ;; Cancel an active remote monitor by reference to avoid stale down messages.
+  (def- otp-demonitor ((ref i64)) -> bool !actors
+    (__acr_rt_demonitor ref))
+
+  ;; Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
+  (defmacro recv-match-opt (neg-expr after-expr default-expr &rest clauses)
+    (list 'if (list 'fx< neg-expr 0)
+      (cons 'recv-match clauses)
+      (cons 'recv-match (append clauses (list (list (list ':after after-expr) default-expr))))))
+
+  ;; ================================================================
+  ;; 1. gen-server
+  ;; ================================================================
+
+  ;; Reply messages sent by a gen-server (or a call proxy) back to a synchronous caller.
+  (data (GenReply r)
+    (GenCallReply (ref i64) (val r))
+    (GenCallFailed (ref i64))
+    (GenStopped (ref i64)))
+
+  ;; Command messages accepted by a gen-server actor.
+  (data (GenMsg q r k)
+    (GenCall (ref i64) (reply-to (pid (GenReply r))) (req q))
+    (GenCast (msg k))
+    (GenStop (ref i64) (reply-to (pid (GenReply r)))))
+
+  ;; Main gen-server recv-match TCO loop dispatching calls, casts, and stop requests.
+  (def- (gen-srv-loop s q r k !ec !ek) ((state s)
+                                        (handle-call (fn (s q) (pair s r) !ec))
+                                        (handle-cast (fn (s k) s !ek))) -> sym (!actors !ec !ek)
+    (recv-match
+      ((GenCall ref from req)
+       (let* ((result (funcall handle-call state req))
+              (new-state (car result))
+              (reply (cdr result)))
+         (send from (GenCallReply ref reply))
+         (gen-srv-loop new-state handle-call handle-cast)))
+      ((GenCast msg)
+       (let ((new-state (funcall handle-cast state msg)))
+         (gen-srv-loop new-state handle-call handle-cast)))
+      ((GenStop ref from)
+       (send from (GenStopped ref))
+       'stopped)
+      (_ (gen-srv-loop state handle-call handle-cast))))
+
+  ;; Spawn a typed gen-server actor with initial state and synchronous call / async cast handlers.
+  (def (gen-start s q r k !ec !ek) ((init-state s)
+                                    (handle-call (fn (s q) (pair s r) !ec))
+                                    (handle-cast (fn (s k) s !ek))) -> (pid (GenMsg q r k)) (!actors !ec !ek)
+    (spawn (lambda () (gen-srv-loop init-state handle-call handle-cast)) nil))
+
+  ;; Discard gen-server replies left over from earlier timed-out calls (calls are synchronous).
+  (def- (gen-flush-stale r) () -> bool !actors
+    (recv-match
+      ((GenCallReply _ _) (gen-flush-stale))
+      ((GenCallFailed _) (gen-flush-stale))
+      ((GenStopped _) (gen-flush-stale))
+      ((:after 0) t)))
+
+  ;; Wait in a call proxy for the reply, the server's exit (link or remote monitor), or the timeout.
+  (def- (gen-proxy-wait q r k) ((srv (pid (GenMsg q r k))) (ref i64) (mref i64)
+                                (timeout-ms i64)) -> (? (pair bool r)) (!io !actors)
+    (recv-match-opt timeout-ms timeout-ms nil
+      ((GenCallReply r2 reply) :when (fx= r2 ref) (cons t reply))
+      ((list 'exit p _) :when (equal p srv) nil)
+      ((list ':DOWN mr _ _) :when (and (fx> mref 0) (equal mr mref)) nil)))
+
+  ;; One-shot call proxy: watches srv through a removable link (or a cancellable remote monitor),
+  ;; forwards exactly one outcome to the caller, and exits so late replies are dropped with it.
+  (def- (gen-call-proxy q r k) ((srv (pid (GenMsg q r k))) (req q) (ref i64)
+                                (caller (pid (GenReply r))) (timeout-ms i64)) -> sym (!io !actors)
+    (sup/trap-exit t)
+    (sup/link srv)
+    (let* (((me (pid (GenReply r))) (self))
+           ;; 0 = linked local server, positive = remote monitor ref, -1 = local server already gone.
+           (mref (recv-match
+                   ((list 'exit p why) :when (and (equal p srv) (eq why 'noproc))
+                    (let ((m (monitor srv)))
+                      (if (numberp m) (fx+ m 0) -1)))
+                   ((:after 0) 0))))
+      (if (fx< mref 0)
+        (progn
+          (send caller (GenCallFailed ref))
+          'noproc)
+        (progn
+          (send srv (GenCall ref me req))
+          (let ((got (gen-proxy-wait srv ref mref timeout-ms)))
+            (if (fx> mref 0) (otp-demonitor mref) (sup/unlink srv))
+            (if (null got)
+              (send caller (GenCallFailed ref))
+              (send caller (GenCallReply ref (cdr got))))
+            'done)))))
+
+  ;; Synchronous call with crash fast-fail and timeout; a one-shot proxy keeps the server's monitor
+  ;; list bounded (no per-call monitor) and absorbs replies that arrive after the timeout.
+  (def (gen-call q r k) ((srv (pid (GenMsg q r k))) (req q) (timeout-ms i64)) -> (? r) (!io !actors)
+    (gen-flush-stale)
+    (let* (((me (pid (GenReply r))) (self))
+           (ref (sys-time-ns))
+           (_p (spawn (lambda () (gen-call-proxy srv req ref me timeout-ms)) nil)))
+      (recv-match-opt timeout-ms (fx+ timeout-ms 2000) nil
+        ((GenCallReply r2 reply) :when (fx= r2 ref) reply)
+        ((GenCallFailed r2) :when (fx= r2 ref) nil))))
+
+  ;; Asynchronous fire-and-forget cast to a gen-server.
+  (def (gen-cast q r k) ((srv (pid (GenMsg q r k))) (msg k)) -> bool !actors
+    (send srv (GenCast msg)))
+
+  ;; Cleanly stop a gen-server, returning t on stop or already-down and nil on timeout.
+  ;; The single monitor it installs is released when the server exits.
+  (def (gen-stop q r k) ((srv (pid (GenMsg q r k))) (timeout-ms i64)) -> bool (!io !actors)
+    (gen-flush-stale)
+    (let* (((me (pid (GenReply r))) (self))
+           (ref (sys-time-ns))
+           (mref (monitor srv)))
+      (send srv (GenStop ref me))
+      (let ((how (recv-match
+                   ((GenStopped r2) :when (fx= r2 ref) 'stopped)
+                   ((list 'down p _) :when (and (pidp p) (equal p srv)) 'down)
+                   ((list ':DOWN mr _ _) :when (and (numberp mref) (equal mr mref)) 'down)
+                   ((:after timeout-ms) nil))))
+        (if (numberp mref) (otp-demonitor (fx+ mref 0)) nil)
+        (cond
+          ((null how) nil)
+          ((and (eq how 'stopped) (not (numberp mref)))
+           ;; Consume the local down notice of the exiting server so it is not left stashed.
+           (recv-match
+             ((list 'down p _) :when (and (pidp p) (equal p srv)) t)
+             ((:after 1000) t)))
+          (t t)))))
+
+  ;; ================================================================
+  ;; 2. dynamic-supervisor
+  ;; ================================================================
+
+  ;; Reply messages sent by a dynamic supervisor back to callers.
+  (data (DynSupReply m)
+    (DynSupStarted (ref i64) (cpid (? (pid m))))
+    (DynSupTermed (ref i64) (ok bool))
+    (DynSupChildren (ref i64) (items (list (pair sym (pid m)))))
+    (DynSupStopped (ref i64)))
+
+  ;; Command messages accepted by a dynamic supervisor actor.
+  (data (DynSupCmd m)
+    (DynSupStartChild (ref i64) (reply-to (pid (DynSupReply m))) (id sym))
+    (DynSupTermChild (ref i64) (reply-to (pid (DynSupReply m))) (id sym))
+    (DynSupWhichChildren (ref i64) (reply-to (pid (DynSupReply m))))
+    (DynSupStop (ref i64) (reply-to (pid (DynSupReply m)))))
+
+  ;; Supervisor bookkeeping: live children by id, children whose kill was not yet confirmed, and
+  ;; the restart timestamps inside the sliding intensity window.
+  (struct (DsupState m)
+    (children (map sym (pid m)))
+    (zombies (map sym (pid m)))
+    (restart-ts (list i64))
+    (max-restarts i64)
+    (max-seconds i64))
+
+  ;; Prune restart timestamps older than the sliding window cutoff.
+  (def- dsup-prune-ts ((ts (list i64)) (cutoff i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ts) (reverse acc))
+      ((>= (car ts) cutoff) (dsup-prune-ts (cdr ts) cutoff (cons (car ts) acc)))
+      (t (dsup-prune-ts (cdr ts) cutoff acc))))
+
+  ;; Spawn a child that links itself to the supervisor before running its body, so a fast
+  ;; normal exit can never race the link into a spurious noproc crash report.
+  (def- (dsup-spawn-child m r !ef) ((sup-self (pid (DynSupCmd m))) (body (fn (sym) r !ef))
+                                    (cid sym)) -> (pid m) (!actors !ef)
+    (let (((c (pid m)) (spawn (lambda ()
+                                (sup/link sup-self)
+                                (funcall body cid))
+                         nil)))
+      c))
+
+  ;; Await 'down for every pid in the map until the shared deadline; returns the pids still alive.
+  (def- (dsup-await-downs m) ((waiting (map (pid m) bool)) (deadline-ns i64)) -> (map (pid m) bool) (!io !actors)
+    (if (fx= (len waiting) 0)
+      waiting
+      (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          waiting
+          (recv-match
+            ((list 'down p _) :when (and (pidp p) (has waiting p))
+             (dsup-await-downs (del waiting p) deadline-ns))
+            ((:after rem-ms) waiting))))))
+
+  ;; Monitor and kill every child pid without waiting, collecting the pids that owe a 'down.
+  (def- (dsup-kill-pids m) ((pids (list (pid m))) (acc (map (pid m) bool))) -> (map (pid m) bool) !actors
+    (if (null pids)
+      acc
+      (let ((p (car pids)))
+        (monitor p)
+        (sup/exit-actor p 'kill)
+        (dsup-kill-pids (cdr pids) (put acc p t)))))
+
+  ;; Collect the pid values of a children map.
+  (def- (dsup-pids-of m) ((ks (list sym)) (ch (map sym (pid m))) (acc (list (pid m)))) -> (list (pid m))
+    (if (null ks)
+      acc
+      (dsup-pids-of (cdr ks) ch (cons (get ch (car ks)) acc))))
+
+  ;; Kill all children concurrently and wait for them under one shared deadline; t when all died.
+  (def- (dsup-kill-all m) ((ch (map sym (pid m))) (timeout-ms i64)) -> bool (!io !actors)
+    (let* ((waiting (dsup-kill-pids (dsup-pids-of (map-keys ch) ch nil) (map)))
+           (left (dsup-await-downs waiting (+ (sys-time-ns) (* timeout-ms 1000000)))))
+      (fx= (len left) 0)))
+
+  ;; Collect (pair id pid) entries from the children map tail-recursively.
+  (def- (dsup-children-list m) ((ks (list sym)) (ch (map sym (pid m)))
+                                (acc (list (pair sym (pid m))))) -> (list (pair sym (pid m)))
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (dsup-children-list (cdr ks) ch (cons (cons k (get ch k)) acc)))))
+
+  ;; Find the child id whose pid matches dead-pid, or nil.
+  (def- (dsup-find-id-by-pid m) ((ks (list sym)) (ch (map sym (pid m))) (dead-pid (pid m))) -> (? sym)
+    (cond
+      ((null ks) nil)
+      ((equal (get ch (car ks)) dead-pid) (car ks))
+      (t (dsup-find-id-by-pid (cdr ks) ch dead-pid))))
+
+  ;; Copy a supervisor state with new children and zombie maps.
+  (def- (dsup-with m) ((st (DsupState m)) (ch (map sym (pid m))) (zs (map sym (pid m)))) -> (DsupState m)
+    (make-dsupstate ch zs (dsupstate-restart-ts st) (dsupstate-max-restarts st) (dsupstate-max-seconds st)))
+
+  ;; Forget a zombie child once its exit or down notice proves it is gone.
+  (def- (dsup-reap-zombie m) ((st (DsupState m)) (dead (pid m))) -> (DsupState m)
+    (let* ((zs (dsupstate-zombies st))
+           (zid (dsup-find-id-by-pid (map-keys zs) zs dead)))
+      (if (null zid) st (dsup-with st (dsupstate-children st) (del zs zid)))))
+
+  ;; Dynamic supervisor loop with captured child body closure for child (re)spawning.
+  (def- (dsup-loop m r !ef) ((body (fn (sym) r !ef)) (st (DsupState m))) -> sym (!io !actors !ef)
+    (let (((me (pid (DynSupCmd m))) (self))
+          (children (dsupstate-children st))
+          (zombies (dsupstate-zombies st)))
+      (recv-match
+        ((DynSupStartChild ref from cid)
+         (if (or (has children cid) (has zombies cid))
+           (progn
+             (send from (DynSupStarted ref nil))
+             (dsup-loop body st))
+           (let ((cpid (dsup-spawn-child me body cid)))
+             (send from (DynSupStarted ref cpid))
+             (dsup-loop body (dsup-with st (put children cid cpid) zombies)))))
+        ((DynSupTermChild ref from cid)
+         (if (not (has children cid))
+           (progn
+             (send from (DynSupTermed ref nil))
+             (dsup-loop body st))
+           (let* ((cpid (get children cid))
+                  (dead (dsup-kill-all (put (map) cid cpid) 5000)))
+             (send from (DynSupTermed ref dead))
+             (dsup-loop body (dsup-with st (del children cid)
+                               (if dead zombies (put zombies cid cpid)))))))
+        ((DynSupWhichChildren ref from)
+         (send from (DynSupChildren ref (dsup-children-list (map-keys children) children nil)))
+         (dsup-loop body st))
+        ((DynSupStop ref from)
+         (dsup-kill-all children 5000)
+         (send from (DynSupStopped ref))
+         'stopped)
+        ((list 'down dead-pid _)
+         (dsup-loop body (if (pidp dead-pid) (dsup-reap-zombie st dead-pid) st)))
+        ((list 'exit dead-pid reason)
+         (let ((cid (if (pidp dead-pid)
+                      (dsup-find-id-by-pid (map-keys children) children dead-pid)
+                      nil)))
+           (cond
+             ((null cid)
+              (dsup-loop body (if (pidp dead-pid) (dsup-reap-zombie st dead-pid) st)))
+             ((eq reason 'normal)
+              (dsup-loop body (dsup-with st (del children cid) zombies)))
+             (t
+              (let* ((now (sys-time-ns))
+                     (window-ns (* (dsupstate-max-seconds st) 1000000000))
+                     (cutoff (- now window-ns))
+                     (recent (cons now (dsup-prune-ts (dsupstate-restart-ts st) cutoff nil))))
+                (if (> (len recent) (dsupstate-max-restarts st))
+                  (progn
+                    (dsup-kill-all (del children cid) 5000)
+                    'max-restarts)
+                  (let ((new-pid (dsup-spawn-child me body cid)))
+                    (dsup-loop body (make-dsupstate (put children cid new-pid) zombies recent
+                                      (dsupstate-max-restarts st) (dsupstate-max-seconds st))))))))))
+        (_ (dsup-loop body st)))))
+
+  ;; Spawn a dynamic supervisor whose children run child-body (given the child id) under a sliding
+  ;; restart-intensity window; each child is linked to the supervisor before its body starts.
+  (def (dyn-sup-start m r !ef) ((max-restarts i64) (max-seconds i64)
+                                (child-body (fn (sym) r !ef))) -> (pid (DynSupCmd m)) (!io !actors !ef)
+    (spawn (lambda ()
+      (sup/trap-exit t)
+      (dsup-loop child-body (make-dsupstate (map) (map) nil max-restarts max-seconds)))
+      nil))
+
+  ;; Discard dynamic-supervisor replies left over from earlier timed-out calls.
+  (def- (dsup-flush-stale m) () -> bool !actors
+    (recv-match
+      ((DynSupStarted _ _) (dsup-flush-stale))
+      ((DynSupTermed _ _) (dsup-flush-stale))
+      ((DynSupChildren _ _) (dsup-flush-stale))
+      ((DynSupStopped _) (dsup-flush-stale))
+      ((:after 0) t)))
+
+  ;; Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+  (defmacro dsup-rpc (sup-pid msg-ctor msg-args reply-ctor has-val)
+    (let ((reply-pat (if has-val (list reply-ctor 'r2 'val) (list reply-ctor 'r2)))
+          (reply-res (if has-val 'val 't)))
+      (list 'progn
+        (list 'dsup-flush-stale)
+        (list 'let* (list (list (list 'me (list 'pid (list 'DynSupReply 'm))) '(self)) '(ref (sys-time-ns)))
+          (list 'send sup-pid (cons msg-ctor (cons 'ref (cons 'me msg-args))))
+          (list 'recv-match
+            (list reply-pat ':when '(fx= r2 ref) reply-res)
+            '((:after 10000) nil))))))
+
+  ;; Request the dynamic supervisor to start a new child by id; nil if the id is taken or still dying.
+  (def (dyn-sup-start-child m) ((sup-pid (pid (DynSupCmd m))) (id sym)) -> (? (pid m)) (!io !actors)
+    (dsup-rpc sup-pid DynSupStartChild (id) DynSupStarted t))
+
+  ;; Terminate a child by id; t only when its death was confirmed, nil if unknown or not yet dead.
+  (def (dyn-sup-terminate-child m) ((sup-pid (pid (DynSupCmd m))) (id sym)) -> bool (!io !actors)
+    (dsup-rpc sup-pid DynSupTermChild (id) DynSupTermed t))
+
+  ;; Query the dynamic supervisor for the current list of children as (list (pair sym pid)).
+  (def (dyn-sup-which-children m) ((sup-pid (pid (DynSupCmd m)))) -> (list (pair sym (pid m))) (!io !actors)
+    (dsup-rpc sup-pid DynSupWhichChildren () DynSupChildren t))
+
+  ;; Cleanly stop the dynamic supervisor, killing all children concurrently (5 s shared deadline).
+  (def (dyn-sup-stop m) ((sup-pid (pid (DynSupCmd m)))) -> bool (!io !actors)
+    (dsup-rpc sup-pid DynSupStop () DynSupStopped nil))
+
+  ;; ================================================================
+  ;; 3. task-pool
+  ;; ================================================================
+
+  ;; Reply messages sent from a task pool back to a submitter (TpFull: queue at max-pending).
+  (data (TaskPoolReply r)
+    (TpResult (ref i64) (val r))
+    (TpError (ref i64))
+    (TpFull (ref i64)))
+
+  ;; Pending task entry waiting in the pool queue; deadline is absolute sys-time-ns (0 = none).
+  (struct (TpPending a r)
+    (ref i64)
+    (caller (pid (TaskPoolReply r)))
+    (arg a)
+    (deadline i64))
+
+  ;; In-flight task metadata tracked per busy worker for crash fast-fail and completion checks.
+  (struct (TpInFlight r)
+    (ref i64)
+    (caller (pid (TaskPoolReply r))))
+
+  ;; Command messages accepted by a task-pool worker actor.
+  (data (TpWorkerCmd a r)
+    (TpRunTask (ref i64) (caller (pid (TaskPoolReply r))) (arg a))
+    (TpWorkerStop))
+
+  ;; Command messages accepted by a task-pool dispatcher actor.
+  (data (TaskPoolCmd a r)
+    (TpSubmit (ref i64) (caller (pid (TaskPoolReply r))) (arg a) (deadline i64))
+    (TpDone (ref i64) (caller (pid (TaskPoolReply r))) (val r) (worker (pid (TpWorkerCmd a r))))
+    (TpPoolStop))
+
+  ;; Dispatcher state: idle and all workers, busy assignments, and a bounded two-list FIFO queue.
+  (struct (TpState a r)
+    (idle (list (pid (TpWorkerCmd a r))))
+    (all (list (pid (TpWorkerCmd a r))))
+    (busy (map (pid (TpWorkerCmd a r)) (TpInFlight r)))
+    (front (list (TpPending a r)))
+    (back (list (TpPending a r)))
+    (npend i64)
+    (max-pend i64))
+
+  ;; Emit a make-tpstate expression replacing only the specified (:field expr) pairs on st.
+  (defmacro upd-tpstate (st &rest updates)
+    (let* ((sv (if (symbolp st) st '__tp_st))
+           (fields (list (cons ':idle 'tpstate-idle)
+                         (cons ':all 'tpstate-all)
+                         (cons ':busy 'tpstate-busy)
+                         (cons ':front 'tpstate-front)
+                         (cons ':back 'tpstate-back)
+                         (cons ':npend 'tpstate-npend)
+                         (cons ':max-pend 'tpstate-max-pend)))
+           (find-upd (lambda (self f acc-fn us)
+                       (cond
+                         ((null us) (list acc-fn sv))
+                         ((eq (car (car us)) f) (car (cdr (car us))))
+                         (t (self self f acc-fn (cdr us))))))
+           (args (lambda (self fs acc)
+                   (if (null fs)
+                     (reverse acc)
+                     (self self (cdr fs) (cons (find-upd find-upd (car (car fs)) (cdr (car fs)) updates) acc)))))
+           (form (cons 'make-tpstate (args args fields nil))))
+      (if (symbolp st) form (list 'let (list (list sv st)) form))))
+
+  ;; Worker actor loop: executes captured worker-fn on submitted args and reports results to the pool.
+  (def- (tp-worker-loop a r !e) ((pool (pid (TaskPoolCmd a r)))
+                                 (worker-fn (fn (a) r !e))) -> sym (!actors !e)
+    (let (((me (pid (TpWorkerCmd a r))) (self)))
+      (recv-match
+        ((TpRunTask ref caller arg)
+         (let ((result (funcall worker-fn arg)))
+           (send pool (TpDone ref caller result me)))
+         (tp-worker-loop pool worker-fn))
+        ((TpWorkerStop) 'stopped)
+        (_ (tp-worker-loop pool worker-fn)))))
+
+  ;; Send stop signal to all workers.
+  (def- (tp-stop-workers a r) ((ws (list (pid (TpWorkerCmd a r))))) -> bool !actors
+    (if (null ws)
+      t
+      (progn
+        (send (car ws) (TpWorkerStop))
+        (tp-stop-workers (cdr ws)))))
+
+  ;; Remove a specific worker pid from a worker list.
+  (def- (tp-remove-worker a r) ((ws (list (pid (TpWorkerCmd a r))))
+                                (target (pid (TpWorkerCmd a r)))
+                                (acc (list (pid (TpWorkerCmd a r))))) -> (list (pid (TpWorkerCmd a r)))
+    (cond
+      ((null ws) (reverse acc))
+      ((equal (car ws) target) (tp-remove-worker (cdr ws) target acc))
+      (t (tp-remove-worker (cdr ws) target (cons (car ws) acc)))))
+
+  ;; True when pid is a member of the worker list.
+  (def- (tp-member a r) ((ws (list (pid (TpWorkerCmd a r)))) (target (pid (TpWorkerCmd a r)))) -> bool
+    (cond
+      ((null ws) nil)
+      ((equal (car ws) target) t)
+      (t (tp-member (cdr ws) target))))
+
+  ;; Spawn one worker linked to the (exit-trapping) pool, so worker death reaches the pool as an
+  ;; exit message and pool death takes its workers down; links leave no residue on the pool.
+  (def- (tp-spawn-worker a r !e) ((pool (pid (TaskPoolCmd a r)))
+                                  (worker-fn (fn (a) r !e))) -> (pid (TpWorkerCmd a r)) (!actors !e)
+    (let (((w (pid (TpWorkerCmd a r))) (spawn (lambda () (tp-worker-loop pool worker-fn)) nil)))
+      (sup/link w)
+      w))
+
+  ;; Spawn n linked worker actors, collecting their typed pids.
+  (def- (tp-spawn-workers a r !e) ((pool (pid (TaskPoolCmd a r)))
+                                   (worker-fn (fn (a) r !e))
+                                   (n i64)
+                                   (acc (list (pid (TpWorkerCmd a r))))) -> (list (pid (TpWorkerCmd a r))) (!actors !e)
+    (if (fx<= n 0)
+      acc
+      (tp-spawn-workers pool worker-fn (fx- n 1) (cons (tp-spawn-worker pool worker-fn) acc))))
+
+  ;; Pop the next pending task whose caller has not given up, dropping expired ones; returns
+  ;; (pair task-or-nil state).
+  (def- (tp-pop-live a r) ((st (TpState a r))) -> (pair (? (TpPending a r)) (TpState a r)) !io
+    (let ((front (tpstate-front st))
+          (back (tpstate-back st)))
+      (cond
+        ((and (null front) (null back)) (cons nil st))
+        ((null front) (tp-pop-live (upd-tpstate st (:front (reverse back)) (:back nil))))
+        (t
+         (let* ((task (car front))
+                (dl (tppending-deadline task))
+                (st1 (upd-tpstate st (:front (cdr front)) (:npend (fx- (tpstate-npend st) 1)))))
+           (if (and (fx> dl 0) (fx> (sys-time-ns) dl))
+             (tp-pop-live st1)
+             (cons task st1)))))))
+
+  ;; Give worker w the next live pending task, or return it to the idle list when the queue is empty.
+  (def- (tp-assign a r) ((st (TpState a r)) (w (pid (TpWorkerCmd a r)))) -> (TpState a r) (!io !actors)
+    (let* ((popped (tp-pop-live st))
+           (task (car popped))
+           (st1 (cdr popped)))
+      (if (null task)
+        (upd-tpstate st1 (:idle (cons w (tpstate-idle st1))))
+        (progn
+          (send w (TpRunTask (tppending-ref task) (tppending-caller task) (tppending-arg task)))
+          (upd-tpstate st1
+            (:busy (put (tpstate-busy st1) w (make-tpinflight (tppending-ref task) (tppending-caller task)))))))))
+
+  ;; Reply TpError to every queued caller.
+  (def- (tp-fail-pending a r) ((ps (list (TpPending a r)))) -> bool !actors
+    (if (null ps)
+      t
+      (progn
+        (send (tppending-caller (car ps)) (TpError (tppending-ref (car ps))))
+        (tp-fail-pending (cdr ps)))))
+
+  ;; Reply TpError to every caller with a task in flight.
+  (def- (tp-fail-busy a r) ((ks (list (pid (TpWorkerCmd a r))))
+                            (busy (map (pid (TpWorkerCmd a r)) (TpInFlight r)))) -> bool !actors
+    (if (null ks)
+      t
+      (let ((inf (get busy (car ks))))
+        (send (tpinflight-caller inf) (TpError (tpinflight-ref inf)))
+        (tp-fail-busy (cdr ks) busy))))
+
+  ;; Pool dispatcher recv-match TCO loop: bounded admission, validated completions, and replacement
+  ;; of any dead worker (busy or idle) so capacity is never lost.
+  (def- (tp-pool-loop a r !e) ((pool-self (pid (TaskPoolCmd a r)))
+                               (worker-fn (fn (a) r !e))
+                               (st (TpState a r))) -> sym (!io !actors !e)
+    (let ((idle (tpstate-idle st))
+          (busy (tpstate-busy st)))
+      (recv-match
+        ((TpSubmit ref caller arg dl)
+         (cond
+           ((not (null idle))
+            (let ((w (car idle)))
+              (send w (TpRunTask ref caller arg))
+              (tp-pool-loop pool-self worker-fn
+                (upd-tpstate st (:idle (cdr idle)) (:busy (put busy w (make-tpinflight ref caller)))))))
+           ((fx>= (tpstate-npend st) (tpstate-max-pend st))
+            (send caller (TpFull ref))
+            (tp-pool-loop pool-self worker-fn st))
+           (t
+            (tp-pool-loop pool-self worker-fn
+              (upd-tpstate st
+                (:back (cons (make-tppending ref caller arg dl) (tpstate-back st)))
+                (:npend (fx+ (tpstate-npend st) 1)))))))
+        ((TpDone ref caller result worker-pid)
+         (if (and (has busy worker-pid)
+                  (fx= (tpinflight-ref (get busy worker-pid)) ref)
+                  (equal (tpinflight-caller (get busy worker-pid)) caller))
+           (progn
+             (send caller (TpResult ref result))
+             (tp-pool-loop pool-self worker-fn (tp-assign (upd-tpstate st (:busy (del busy worker-pid))) worker-pid)))
+           (tp-pool-loop pool-self worker-fn st)))
+        ((list 'exit dead-w _)
+         (if (and (pidp dead-w) (tp-member (tpstate-all st) dead-w))
+           (let* ((busy1 (if (has busy dead-w)
+                           (let ((inf (get busy dead-w)))
+                             (send (tpinflight-caller inf) (TpError (tpinflight-ref inf)))
+                             (del busy dead-w))
+                           busy))
+                  (idle1 (tp-remove-worker idle dead-w nil))
+                  (all1 (tp-remove-worker (tpstate-all st) dead-w nil))
+                  (new-w (tp-spawn-worker pool-self worker-fn)))
+             (tp-pool-loop pool-self worker-fn
+               (tp-assign (upd-tpstate st (:idle idle1) (:all (cons new-w all1)) (:busy busy1)) new-w)))
+           (tp-pool-loop pool-self worker-fn st)))
+        ((TpPoolStop)
+         (tp-fail-busy (map-keys busy) busy)
+         (tp-fail-pending (tpstate-front st))
+         (tp-fail-pending (reverse (tpstate-back st)))
+         (tp-stop-workers (tpstate-all st))
+         'stopped)
+        (_
+         (tp-pool-loop pool-self worker-fn st)))))
+
+  ;; Start a task pool with at least 1 worker and at most max-pending queued tasks (>= 1);
+  ;; submissions beyond the bound are rejected immediately instead of growing the queue.
+  (def (task-pool-start-opts a r !e) ((workers i64) (max-pending i64)
+                                      (worker-fn (fn (a) r !e))) -> (pid (TaskPoolCmd a r)) (!io !actors !e)
+    (let ((n (if (fx< workers 1) 1 workers))
+          (cap (if (fx< max-pending 1) 1 max-pending)))
+      (spawn (lambda ()
+        (sup/trap-exit t)
+        (let* (((me (pid (TaskPoolCmd a r))) (self))
+               (ws (tp-spawn-workers me worker-fn n nil)))
+          (tp-pool-loop me worker-fn (make-tpstate ws ws (map) nil nil 0 cap))))
+        nil)))
+
+  ;; Start a task pool with at least 1 worker green actor and the default 1024-task queue bound.
+  (def (task-pool-start a r !e) ((workers i64) (worker-fn (fn (a) r !e))) -> (pid (TaskPoolCmd a r)) (!io !actors !e)
+    (task-pool-start-opts workers 1024 worker-fn))
+
+  ;; Discard task-pool replies left over from earlier timed-out submissions (submits are synchronous).
+  (def- (tp-flush-stale r) () -> bool !actors
+    (recv-match
+      ((TpResult _ _) (tp-flush-stale))
+      ((TpError _) (tp-flush-stale))
+      ((TpFull _) (tp-flush-stale))
+      ((:after 0) t)))
+
+  ;; Submit a serializable argument and block until result, worker crash, full queue, or timeout
+  ;; (nil for all failures); a task still queued at its deadline is dropped unexecuted.
+  (def (task-pool-submit a r) ((pool (pid (TaskPoolCmd a r)))
+                               (arg a)
+                               (timeout-ms i64)) -> (? r) (!io !actors)
+    (tp-flush-stale)
+    (let* (((me (pid (TaskPoolReply r))) (self))
+           (ref (sys-time-ns))
+           (dl (if (fx< timeout-ms 0) 0 (fx+ ref (fx* timeout-ms 1000000)))))
+      (send pool (TpSubmit ref me arg dl))
+      (recv-match-opt timeout-ms timeout-ms nil
+        ((TpResult r2 result) :when (fx= r2 ref) result)
+        ((TpError r2) :when (fx= r2 ref) nil)
+        ((TpFull r2) :when (fx= r2 ref) nil))))
+
+  ;; Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
+  (def (task-pool-stop a r) ((pool (pid (TaskPoolCmd a r)))) -> bool !actors
+    (send pool (TpPoolStop)))
+
+  ;; ================================================================
+  ;; 4. pub-sub
+  ;; ================================================================
+
+  ;; Message protocol accepted by pub-sub subscribers: published events or control tags.
+  (data (PubSubSubMsg q)
+    (PsEvent (topic sym) (payload q))
+    (PsCtrl (tag sym)))
+
+  ;; Reply messages sent by a pub-sub actor back to callers.
+  (data PubSubReply
+    (PubSubStopped (ref i64)))
+
+  ;; Command messages accepted by a pub-sub actor.
+  (data (PubSubCmd q)
+    (PsSubscribe (topic sym) (sub (pid (PubSubSubMsg q))))
+    (PsUnsubscribe (topic sym) (sub (pid (PubSubSubMsg q))))
+    (PsPublish (topic sym) (payload q))
+    (PsStop (ref i64) (reply-to (pid PubSubReply))))
+
+  ;; Remove a subscriber pid from all topics in the topic map.
+  (def- (ps-evict-from-all p) ((topics (map sym (map p bool)))
+                               (ks (list sym))
+                               (dead p)) -> (map sym (map p bool))
+    (if (null ks)
+      topics
+      (let* ((k (car ks))
+             (subs (get topics k))
+             (subs1 (if (has subs dead) (del subs dead) subs))
+             (topics1 (if (fx= (len subs1) 0) (del topics k) (put topics k subs1))))
+        (ps-evict-from-all topics1 (cdr ks) dead))))
+
+  ;; True when pid is still subscribed to any topic.
+  (def- (ps-subscribed-p p) ((topics (map sym (map p bool))) (ks (list sym)) (who p)) -> bool
+    (cond
+      ((null ks) nil)
+      ((has (get topics (car ks)) who) t)
+      (t (ps-subscribed-p topics (cdr ks) who))))
+
+  ;; Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
+  ;; (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
+  (def- (ps-try-send q) ((sub (pid (PubSubSubMsg q))) (msg (PubSubSubMsg q))) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send sub msg) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Send a message to each subscriber pid for a topic (lossy only for overloaded subscribers).
+  (def- (ps-fanout q) ((ks (list (pid (PubSubSubMsg q)))) (topic sym) (payload q)) -> bool (!actors !try)
+    (if (null ks)
+      t
+      (progn
+        (ps-try-send (car ks) (PsEvent topic payload))
+        (ps-fanout (cdr ks) topic payload))))
+
+  ;; Cancel and forget the remote monitor of a subscriber that left its last topic. A local monitor (ref 0)
+  ;; cannot be cancelled, so its entry stays until the subscriber's 'down and a re-subscribe reuses it
+  ;; instead of stacking one more uncancellable monitor per subscribe/unsubscribe cycle.
+  (def- (ps-prune q) ((topics (map sym (map (pid (PubSubSubMsg q)) bool)))
+                      (monitored (map (pid (PubSubSubMsg q)) i64))
+                      (who (pid (PubSubSubMsg q)))) -> (map (pid (PubSubSubMsg q)) i64) !actors
+    (if (and (has monitored who) (fx> (get monitored who) 0) (not (ps-subscribed-p topics (map-keys topics) who)))
+      (progn
+        (otp-demonitor (get monitored who))
+        (del monitored who))
+      monitored))
+
+  ;; Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
+  (def- ps-ack-stop ((to (pid PubSubReply)) (reply PubSubReply) (retries i64)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () (send to reply)))))
+      (cond
+        ((eq (at r 0) 'ok) t)
+        ((fx<= retries 0) nil)
+        (t (recv-match ((:after 10) (ps-ack-stop to reply (fx- retries 1))))))))
+
+  ;; Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
+  ;; monitored set after leaving its last topic, since its runtime monitor cannot be cancelled and a new one
+  ;; per re-subscribe would leak, and a subscriber still in another topic keeps its local or remote entry.
+  (def acr-otp-self-check () -> bool !actors
+    (let* (((who (pid (PubSubSubMsg str))) (self))
+           (topics (put (map) 'other (put (map) who t)))
+           (local (put (map) who 0))
+           (remote (put (map) who 7)))
+      (and (has (ps-prune (map) local who) who)
+           (has (ps-prune topics local who) who)
+           (has (ps-prune topics remote who) who))))
+
+  ;; Pub-sub actor main recv-match TCO loop managing topics, subscribers, and monitors; monitored maps each
+  ;; watched subscriber to its remote monitor ref (pruned on its last unsubscribe) or 0 for a local monitor
+  ;; (kept until its 'down, since the runtime cannot cancel it).
+  ;;   Runtime monitor delivery is best effort when the broker mailbox fills;
+  ;;   an explicit unsubscribe does not depend on a monitor notice.
+  (def- (ps-loop q) ((topics (map sym (map (pid (PubSubSubMsg q)) bool)))
+                     (monitored (map (pid (PubSubSubMsg q)) i64))) -> sym (!actors !try)
+    (recv-match
+      ((PsSubscribe topic subscriber)
+       (let* ((subs (if (has topics topic) (get topics topic) (map)))
+              (subs1 (put subs subscriber t))
+              (topics1 (put topics topic subs1))
+              (monitored1 (if (has monitored subscriber)
+                            monitored
+                            (let ((mr (monitor subscriber)))
+                              (put monitored subscriber (if (numberp mr) (fx+ mr 0) 0))))))
+         (ps-loop topics1 monitored1)))
+      ((PsUnsubscribe topic subscriber)
+       (if (has topics topic)
+         (let* ((subs (get topics topic))
+                (subs1 (if (has subs subscriber) (del subs subscriber) subs))
+                (topics1 (if (fx= (len subs1) 0) (del topics topic) (put topics topic subs1))))
+           (ps-loop topics1 (ps-prune topics1 monitored subscriber)))
+         (ps-loop topics monitored)))
+      ((PsPublish topic payload)
+       (if (has topics topic)
+         (let ((subs (get topics topic)))
+           (ps-fanout (map-keys subs) topic payload)
+           (ps-loop topics monitored))
+         (ps-loop topics monitored)))
+      ((list 'down dead-pid _)
+       (if (and (pidp dead-pid) (has monitored dead-pid))
+         (ps-loop (ps-evict-from-all topics (map-keys topics) dead-pid)
+                  (del monitored dead-pid))
+         (ps-loop topics monitored)))
+      ((list ':DOWN mr dead-pid _)
+       (if (and (pidp dead-pid) (has monitored dead-pid) (equal (get monitored dead-pid) mr))
+         (ps-loop (ps-evict-from-all topics (map-keys topics) dead-pid)
+                  (del monitored dead-pid))
+         (ps-loop topics monitored)))
+      ((PsStop ref from)
+       (ps-ack-stop from (PubSubStopped ref) 50)
+       'stopped)
+      (_
+       (ps-loop topics monitored))))
+
+  ;; Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
+  ;; !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+  (def (pubsub-start q) () -> (pid (PubSubCmd q)) (!actors !try)
+    (spawn (lambda () (ps-loop (map) (map))) nil))
+
+  ;; Subscribe a pid to a topic on the pub-sub actor.
+  (def (pubsub-subscribe q) ((ps (pid (PubSubCmd q))) (topic sym) (subscriber (pid (PubSubSubMsg q)))) -> bool !actors
+    (send ps (PsSubscribe topic subscriber)))
+
+  ;; Unsubscribe a pid from a topic on the pub-sub actor.
+  (def (pubsub-unsubscribe q) ((ps (pid (PubSubCmd q))) (topic sym) (subscriber (pid (PubSubSubMsg q)))) -> bool !actors
+    (send ps (PsUnsubscribe topic subscriber)))
+
+  ;; Publish a message to all subscribers of a topic.
+  (def (pubsub-publish q) ((ps (pid (PubSubCmd q))) (topic sym) (msg q)) -> bool !actors
+    (send ps (PsPublish topic msg)))
+
+  ;; Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
+  (def (pubsub-stop q) ((ps (pid (PubSubCmd q)))) -> bool (!io !actors)
+    (let* (((me (pid PubSubReply)) (self))
+           (ref (sys-time-ns)))
+      (send ps (PsStop ref me))
+      (recv-match
+        ((PubSubStopped r2) :when (fx= r2 ref) t)
+        ((:after 5000) nil)))))

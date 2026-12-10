@@ -1,0 +1,1312 @@
+;;; tests/mvc/mvc_p2a_test.aln -- AlienMVC Phase 2A comprehensive live ACR integration suite:
+;;; forward-only migrations (on-disk close+reopen, drift, out-of-order, dup, fence),
+;;; delta-replicated data-only MvcRepo + defmodel + AmortizedLease + RevokeBarrier + FK verify,
+;;; and expiry-fenced durable background jobs + atomic cron + supervised worker pool.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_p2a_test.aln --run main
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_p2a_test.aln --run main
+;;; main returns 42 when every check passes (any failure raises "FAIL: <label>").
+
+(import result :as res)
+(import acr_net :as net)
+(import db.types :as dbt)
+(import db.store :as st)
+(import mvc.core :as core)
+(import mvc.changeset :as chg)
+(import mvc.schema :as schema)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.rowpack :as rpk)
+(import mvc.job :as job)
+(import mvc.app :as app)
+(import mvc.router :as router)
+(import mvc.types :as mvc)
+(import web.proxy :as proxy)
+
+;; ---------------------------------------------------------------------------
+;; 1. Test Models & Migrations
+;; ---------------------------------------------------------------------------
+
+(mdl/defmodel Comment
+  (:table-id 12)
+  (:pk id i64 :auto t :expose t)
+  (:col post-id i64 :permit () :expose t :index :ordered)
+  (:col body str :permit (create update) :expose t :validate ((required) (length 1 500)))
+  (:belongs-to post Post :fk post-id))
+
+(mdl/defmodel Post
+  (:table-id 10)
+  (:pk id i64 :auto t :expose t)
+  (:col title str :permit (create update) :expose t :validate ((required) (length 1 140)))
+  (:col body str :permit (create update) :expose t :validate ((required) (length 1 4096)))
+  (:col user-id i64 :permit () :expose t :index :ordered)
+  (:col created-at i64 :permit () :expose t :index :ordered)
+  (:unique-index title)
+  (:has-many comments Comment :fk post-id))
+
+;; Child table deliberately lacking an ordered FK index on post-id (to prove fail-closed verify).
+(mdl/defmodel UnindexedNote
+  (:table-id 13)
+  (:pk id i64 :auto t :expose t)
+  (:col post-id i64 :permit () :expose t)
+  (:col text str :permit (create) :expose t))
+
+;; Parent model declaring :has-many over UnindexedNote (must fail closed at mvc-repo-start!).
+(mdl/defmodel BadParent
+  (:table-id 14)
+  (:pk id i64 :auto t :expose t)
+  (:col name str :permit (create) :expose t)
+  (:has-many notes UnindexedNote :fk post-id))
+
+(mig/defmigration m-001-posts
+  (:version 1)
+  (:schema-key "posts:v1")
+  (:up (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+         (st/db-txn-create-table tx (post-schema)))))
+
+(mig/defmigration m-002-comments
+  (:version 2)
+  (:schema-key "comments:v1")
+  (:up (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+         (res/result-and-then (st/db-txn-create-table tx (comment-schema))
+           (lambda ((tx2 st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+             (st/db-txn-create-table tx2 (unindexednote-schema)))))))
+
+(mig/defmigration m-003-extra
+  (:version 3)
+  (:schema-key "extra:v1")
+  (:up (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (res/Ok tx))))
+
+;; Same version 1 with different schema-key (must produce a different SHA-256 checksum).
+(mig/defmigration m-001-posts-drifted
+  (:version 1)
+  (:schema-key "posts:v2-drifted")
+  (:up (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+         (st/db-txn-create-table tx (post-schema)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Helpers
+;; ---------------------------------------------------------------------------
+
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+(def- is-conflict-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrConflict _) t) (_ nil)))
+(def- is-notfound-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrNotFound _) t) (_ nil)))
+(def- is-fenced-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrFenced _) t) (_ nil)))
+(def- is-validation-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrValidation _) t) (_ nil)))
+(def- is-timeout-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrTimeout _) t) (_ nil)))
+
+(def- must-db ((r (res/Result mig/DiskDb dbt/DbErr))) -> mig/DiskDb
+  (match r ((res/Ok d) d) ((res/Err e) (error (cat "FAIL: db " (dbt/db-err-msg e))))))
+
+(def- must-repo ((r (res/Result mdl/MvcRepo core/RepoErr))) -> mdl/MvcRepo
+  (match r ((res/Ok rp) rp) ((res/Err e) (error (cat "FAIL: repo " (core/repo-err-msg e))))))
+
+(def- mk-post-cs ((title str) (body str) (uid i64) (ts i64)) -> (core/Changeset Post)
+  (let* ((raw (core/rawparams-from-pairs (list (cons "title" title) (cons "body" body))))
+         (p (match (post-permit-create raw) ((res/Ok x) x) ((res/Err _) (core/permitted-empty)))))
+    (post-changeset-create p uid ts)))
+
+(def- mk-comment-cs ((pid i64) (body str)) -> (core/Changeset Comment)
+  (let* ((raw (core/rawparams-from-pairs (list (cons "body" body))))
+         (p (match (comment-permit-create raw) ((res/Ok x) x) ((res/Err _) (core/permitted-empty)))))
+    (comment-changeset-create p pid)))
+
+(def- must-post ((r (res/Result Post core/RepoErr))) -> Post
+  (match r ((res/Ok p) p) ((res/Err e) (error (cat "FAIL: post " (core/repo-err-msg e))))))
+
+(def- must-comment ((r (res/Result Comment core/RepoErr))) -> Comment
+  (match r ((res/Ok c) c) ((res/Err e) (error (cat "FAIL: comment " (core/repo-err-msg e))))))
+
+(def- must-ji ((q str) (nm str) (pl str) (idem str) (ma i64) (rat i64)) -> mdl/JobInsert
+  (match (job/make-job-insert q nm pl idem ma rat)
+    ((res/Ok j) j)
+    ((res/Err e) (error (cat "FAIL: ji " (core/repo-err-msg e))))))
+
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+(def- cleanup-epochs ((dir str) (ep i64)) -> bool (!fs !try)
+  (if (fx> ep 12)
+    t
+    (let ((_1 (xa-try (lambda () (sys-unlink (cat dir "/ckpt." (str ep) ".adbc")))))
+          (_2 (xa-try (lambda () (sys-unlink (cat dir "/wal." (str ep) ".adbw"))))))
+      (cleanup-epochs dir (fx+ ep 1)))))
+
+(def- cleanup-dir ((dir str)) -> bool (!fs !try)
+  (let ((_1 (xa-try (lambda () (sys-unlink (cat dir "/MANIFEST")))))
+        (_2 (xa-try (lambda () (sys-unlink (cat dir "/MANIFEST.tmp")))))
+        (_3 (cleanup-epochs dir 1))
+        (_5 (xa-try (lambda () (sys-unlink (cat dir "/LOCK"))))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Suite A: Forward-Only Migrations & On-Disk Persistence
+;; ---------------------------------------------------------------------------
+
+(def- test-migrations-core () -> bool (!fs !fs-ro !try)
+  (let* ((m1 (m-001-posts)) (m2 (m-002-comments)) (m3 (m-003-extra)) (m1d (m-001-posts-drifted))
+         (ddb0 (must-db (mig/disk-db-create "" "0123456789abcdef" (mig/DurableMemory) 0)))
+         ;; Status before running anything.
+         (st0 (mig/migrate-status ddb0 (list m2 m1)))
+         ;; Pass out-of-order list (m3 m1) -> must sort ascending & apply 1 then 3.
+         (r1 (mig/migrate-up! ddb0 (list m3 m1) 1700000100))
+         (db1 (car r1))
+         ;; Idempotent re-run applies nothing.
+         (r2 (mig/migrate-up! db1 (list m1 m3) 1700000200))
+         (db2 (car r2))
+         ;; Duplicate version rejected.
+         (rdup (mig/migrate-up! db2 (list m1 m1) 1700000300))
+         ;; Checksum drift rejected fail-closed.
+         (rdrift (mig/migrate-up! db2 (list m1d m3) 1700000300))
+         ;; Out-of-order version 2 < max-applied 3 rejected unconditionally!
+         (rooo (mig/migrate-up! db2 (list m1 m2 m3) 1700000300))
+         ;; Status reflects applied + drift detection.
+         (st1 (mig/migrate-status db2 (list m1 m3)))
+         (st-drift (mig/migrate-status db2 (list m1d)))
+         ;; Fenced DiskDb rejected fail-closed.
+         (rfenced (mig/migrate-up! (mig/disk-db-fence db2) (list m1 m3) 1700000400)))
+    (and
+      (chk "mig-sha256-len" (fx= (len (mig/migrationdef-checksum m1)) 64))
+      (chk "mig-sha256-distinct" (not (equal (mig/migrationdef-checksum m1) (mig/migrationdef-checksum m1d))))
+      (chk "mig-status-initial" (and (fx= (len st0) 2) (fx= (mig/migrationstatus-version (car st0)) 1)
+                                     (not (mig/migrationstatus-applied (car st0)))))
+      (chk "mig-up-sorted" (match (cdr r1) ((res/Ok vs) (equal vs (list 1 3))) ((res/Err _) nil)))
+      (chk "mig-sys-tables-exist" (and (has (st/dbsnap-tables (mig/diskdb-snap db1)) 1)
+                                       (has (st/dbsnap-tables (mig/diskdb-snap db1)) 8)
+                                       (has (st/dbsnap-tables (mig/diskdb-snap db1)) 10)))
+      (chk "mig-idempotent" (match (cdr r2) ((res/Ok vs) (null vs)) ((res/Err _) nil)))
+      (chk "mig-dup-reject" (match (cdr rdup) ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "mig-drift-reject" (match (cdr rdrift) ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "mig-ooo-reject" (match (cdr rooo) ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "mig-status-applied" (and (mig/migrationstatus-applied (car st1))
+                                     (fx= (mig/migrationstatus-applied-at (car st1)) 1700000100)
+                                     (mig/migrationstatus-checksum-ok (car st1))))
+      (chk "mig-status-drift-flag" (and (mig/migrationstatus-applied (car st-drift))
+                                        (not (mig/migrationstatus-checksum-ok (car st-drift)))))
+      (chk "mig-fenced-reject" (match (cdr rfenced) ((res/Err e) (is-fenced-p e)) ((res/Ok _) nil))))))
+
+;; On-disk persistence across close + reopen on a real temporary directory (Tier 2 sync).
+(def- test-migrations-disk-reopen () -> bool (!fs !fs-ro !io !try)
+  (let* ((dir (cat "/tmp/alienmvc_p2a_mig_" (str (net/acr-monotonic-ns))))
+         (ddb0 (must-db (mig/disk-db-create dir "fedcba9876543210" (mig/DurableTier2Sync) 0)))
+         (r1 (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700000500))
+         (_c1 (mig/disk-db-close (car r1)))
+         (ddb1 (must-db (mig/disk-db-open-mode dir 0 (mig/DurableTier2Sync))))
+         (st1 (mig/migrate-status ddb1 (list (m-001-posts) (m-002-comments) (m-003-extra))))
+         (r2 (mig/migrate-up! ddb1 (list (m-001-posts) (m-002-comments)) 1700000600))
+         (rdrift (mig/migrate-up! (car r2) (list (m-001-posts-drifted) (m-002-comments)) 1700000600))
+         (r3 (mig/migrate-up! (car r2) (list (m-001-posts) (m-002-comments) (m-003-extra)) 1700000700))
+         (_c2 (mig/disk-db-close (car r3)))
+         (_cl (cleanup-dir dir)))
+    (and
+      (chk "disk-mig1-ok" (match (cdr r1) ((res/Ok vs) (equal vs (list 1 2))) ((res/Err _) nil)))
+      (chk "disk-reopen-status" (and (fx= (len st1) 3)
+                                     (mig/migrationstatus-applied (nth 0 st1))
+                                     (mig/migrationstatus-applied (nth 1 st1))
+                                     (not (mig/migrationstatus-applied (nth 2 st1)))))
+      (chk "disk-reopen-idempotent" (match (cdr r2) ((res/Ok vs) (null vs)) ((res/Err _) nil)))
+      (chk "disk-reopen-drift-reject" (match (cdr rdrift) ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "disk-reopen-apply-v3" (match (cdr r3) ((res/Ok vs) (equal vs (list 3))) ((res/Err _) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Suite B: defmodel + Delta-Replicated MvcRepo (R=2 & R=0) + RevokeBarrier
+;; ---------------------------------------------------------------------------
+
+;; Mock StreamRevoke listener actor recording events and acking synchronously.
+(def- mock-stream-revoke-loop ((log (list (tuple i64 i64 (? str)))) (query-pid (? (pid (list (tuple i64 i64 (? str)))))))
+    -> bool !actors
+  (recv-match
+    ((mdl/StreamRevokeReq ref uid min-ep rsid reply-to)
+     (send reply-to (mdl/make-streamrevokeack ref t))
+     (mock-stream-revoke-loop (cons (vec uid min-ep rsid) log) query-pid))
+    ((list 'get-log rto)
+     (send rto (reverse log))
+     (mock-stream-revoke-loop log query-pid))
+    ('stop t)))
+
+;; Paginate all posts with limit = 1 verifying strict forward progress on every page.
+(def- paginate-all-by-1 ((repo mdl/MvcRepo) (after i64) (acc (list i64)) (guard i64)) -> (list i64) (!io !actors)
+  (if (fx<= guard 0)
+    (error "FAIL: paginate-by-1 did not terminate")
+    (match (post-paginate-after repo after 1)
+      ((res/Err e) (error (cat "FAIL: paginate " (core/repo-err-msg e))))
+      ((res/Ok ps)
+       (if (null ps)
+         (reverse acc)
+         (let ((pk (post-id (car ps))))
+           (if (fx<= pk after)
+             (error "FAIL: paginate-by-1 failed to advance")
+             (paginate-all-by-1 repo pk (cons pk acc) (fx- guard 1)))))))))
+
+(def- check-reader-stats-loop ((stats (list mdl/ReaderStat)) (min-deltas i64)) -> bool
+  (if (null stats)
+    t
+    (let ((s (car stats)))
+      (and (fx>= (mdl/readerstat-deltas s) min-deltas)
+           (fx= (mdl/readerstat-full-snaps s) 1)
+           (check-reader-stats-loop (cdr stats) min-deltas)))))
+
+(def- sum-lease-hits ((stats (list mdl/ReaderStat)) (acc i64)) -> i64
+  (if (null stats) acc (sum-lease-hits (cdr stats) (fx+ acc (mdl/readerstat-lease-hits (car stats))))))
+
+;; Full MvcRepo + defmodel CRUD, CAS, uniqueness, preload, RevokeBarrier & fence test.
+(def- test-model-repo-r2 () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "1122334455667788" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700001000))
+         (sr-pid (spawn (lambda () -> bool (mock-stream-revoke-loop nil nil)) nil))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) (list (post-table-meta) (comment-table-meta)) 2 sr-pid)))
+         ;; Create 4 posts.
+         (p1 (must-post (post-create! repo (mk-post-cs "Alpha" "B1" 10 100))))
+         (p2 (must-post (post-create! repo (mk-post-cs "Beta" "B2" 10 200))))
+         (p3 (must-post (post-create! repo (mk-post-cs "Gamma" "B3" 20 300))))
+         (p4 (must-post (post-create! repo (mk-post-cs "Delta" "B4" 10 400))))
+         ;; Duplicate unique title rejected by writer-derived check!
+         (dup-r (post-create! repo (mk-post-cs "Alpha" "dup" 10 500)))
+         ;; Keyset pagination limit = 1 advances every page + DB-I61-MAX guard.
+         (pg-ids (paginate-all-by-1 repo 0 nil 10))
+         (pg-max (post-paginate-after repo (dbt/DB-I61-MAX) 5))
+         ;; Ordered index find-by, range asc, range desc.
+         (by-u10 (post-find-by-user-id repo 10 50))
+         (rng-asc (post-range-created-at repo 150 350 50))
+         (rng-desc (post-range-created-at-desc repo 150 350 50))
+         (by-title (post-find-by-title repo "Gamma" 10))
+         ;; Optimistic row-ver CAS update + stale row-ver conflict!
+         (u1-raw (core/rawparams-from-pairs (list (cons "title" "Alpha-v2") (cons "body" "B1-v2"))))
+         (u1-perm (match (post-permit-update u1-raw) ((res/Ok x) x) ((res/Err _) (core/permitted-empty))))
+         (u1-cs (post-changeset-update p1 u1-perm))
+         (p1-v2 (must-post (post-update! repo (post-id p1) u1-cs)))
+         ;; Re-applying stale u1-cs (expected-ver=1 when row is now ver=2) -> RepoErrConflict!
+         (stale-u (post-update! repo (post-id p1) u1-cs))
+         ;; Updating p2's title to collide with p3's "Gamma" -> RepoErrConflict!
+         (u2-dup-raw (core/rawparams-from-pairs (list (cons "title" "Gamma"))))
+         (u2-dup-p (match (post-permit-update u2-dup-raw) ((res/Ok x) x) ((res/Err _) (core/permitted-empty))))
+         (u2-dup-r (post-update! repo (post-id p2) (post-changeset-update p2 u2-dup-p)))
+         ;; Destroy p4: stale ver -> Conflict; valid ver -> Ok; find -> NotFound.
+         (del-stale (post-destroy! repo (post-id p4) 99))
+         (del-ok (post-destroy! repo (post-id p4) (post-row-ver p4)))
+         (find-del (post-find repo (post-id p4)))
+         ;; Comments + batch preload (has-many & belongs-to) + startup FK index verify!
+         (c1 (must-comment (comment-create! repo (mk-comment-cs (post-id p1-v2) "c1"))))
+         (c2 (must-comment (comment-create! repo (mk-comment-cs (post-id p1-v2) "c2"))))
+         (c3 (must-comment (comment-create! repo (mk-comment-cs (post-id p2) "c3"))))
+         (pre-hm (post-preload-comments repo (list p1-v2 p2 p3)))
+         (pre-bt (comment-preload-post repo (list c1 c2 c3)))
+         (fk-ok (post-verify-comments-fk-index repo))
+         (fk-bad (mdl/repo-verify-fk-index repo (unindexednote-table-id) "post-id"))
+         ;; Compound read (parent scan + count + preload in ONE snapshot!).
+         (comp (mdl/repo-compound-read repo
+                 (list (mdl/SubPkScanAsc (post-table-id) 0 10)
+                       (mdl/SubCount (post-table-id))
+                       (mdl/SubPreloadByFk (comment-table-id) "comment_post-id" (list (post-id p1-v2)) 10))))
+         ;; Async write + read-your-writes with min-tx-id!
+         (aw (mdl/repo-write-batch repo nil (list (mdl/OpBumpStreamWatermark "board:1"))))
+         (aw-tx (match aw ((res/Ok w) (mdl/writebatchresult-tx-id w)) ((res/Err _) 0)))
+         (ryw (mdl/repo-get-at repo (post-table-id) (post-id p2) aw-tx))
+         ;; Repeat reads to drive AmortizedLease local hits!
+         (_r1 (post-find repo (post-id p1-v2))) (_r2 (post-find repo (post-id p1-v2)))
+         (_r3 (post-find repo (post-id p1-v2))) (_r4 (post-find repo (post-id p1-v2)))
+         (rstats (mdl/repo-reader-stats repo))
+         ;; Synchronous RevokeBarrier + session auth + pruning!
+         (_setr (mdl/repo-set-user-role! repo 42 "member"))
+         (auth1 (mdl/repo-check-session-auth repo 42 1 "sid-1" 1700001100))
+         (rev1 (mdl/repo-revoke-sid! repo 42 "sid-1" 1700002000))
+         (auth-rev (mdl/repo-check-session-auth repo 42 1 "sid-1" 1700001100))
+         (auth-other (mdl/repo-check-session-auth repo 42 1 "sid-2" 1700001100))
+         (bump1 (mdl/repo-bump-user-epoch! repo 42 "admin"))
+         (auth-old-ep (mdl/repo-check-session-auth repo 42 1 "sid-2" 1700001100))
+         (auth-new-ep (mdl/repo-check-session-auth repo 42 2 "sid-2" 1700001100))
+         ;; Revoke old + live sids and prune expired only.
+         (_r-old (mdl/repo-revoke-sid! repo 42 "sid-expired" 1000))
+         (_r-live (mdl/repo-revoke-sid! repo 42 "sid-live" 5000))
+         (pruned (mdl/repo-prune-revoked-sids! repo 2000 100))
+         (auth-live-still (mdl/repo-check-session-auth repo 42 2 "sid-live" 2000))
+         ;; Inspect mock StreamRevoke log.
+         (sr-log (let (((me (pid (list (tuple i64 i64 (? str))))) (self)))
+                   (send sr-pid (list 'get-log me))
+                   (recv-match (xs xs) ((:after 2000) nil))))
+         ;; Fence injection -> subsequent write fails closed with RepoErrFenced!
+         (_f1 (mdl/repo-inject-fence-for-test! repo))
+         (after-fence (post-create! repo (mk-post-cs "AfterFence" "B" 10 999)))
+         (_sstop (send sr-pid 'stop))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "create-auto-pks" (and (fx= (post-id p1) 1) (fx= (post-id p2) 2) (fx= (post-id p3) 3) (fx= (post-id p4) 4)))
+      (chk "unique-create-conflict" (match dup-r ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "paginate-by-1" (equal pg-ids (list 1 2 3 4)))
+      (chk "paginate-max-i64" (match pg-max ((res/Ok xs) (null xs)) ((res/Err _) nil)))
+      (chk "find-by-ordered" (match by-u10 ((res/Ok xs) (fx= (len xs) 3)) ((res/Err _) nil)))
+      (chk "range-asc" (match rng-asc ((res/Ok xs) (and (fx= (len xs) 2) (fx= (post-created-at (car xs)) 200))) ((res/Err _) nil)))
+      (chk "range-desc" (match rng-desc ((res/Ok xs) (and (fx= (len xs) 2) (fx= (post-created-at (car xs)) 300))) ((res/Err _) nil)))
+      (chk "find-by-hash" (match by-title ((res/Ok xs) (and (fx= (len xs) 1) (fx= (post-id (car xs)) 3))) ((res/Err _) nil)))
+      (chk "update-cas-ok" (and (fx= (post-row-ver p1-v2) 2) (equal (post-title p1-v2) "Alpha-v2")))
+      (chk "update-cas-stale" (match stale-u ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "update-unique-conflict" (match u2-dup-r ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "destroy-stale-conflict" (match del-stale ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "destroy-ok" (match del-ok ((res/Ok b) b) ((res/Err _) nil)))
+      (chk "find-deleted-404" (match find-del ((res/Err e) (is-notfound-p e)) ((res/Ok _) nil)))
+      (chk "preload-has-many" (match pre-hm
+                                ((res/Ok m) (and (fx= (len (get-or m 1 nil)) 2)
+                                                 (fx= (len (get-or m 2 nil)) 1)
+                                                 (fx= (len (get-or m 3 nil)) 0)))
+                                ((res/Err _) nil)))
+      (chk "preload-belongs-to" (match pre-bt
+                                  ((res/Ok m) (and (not (null (get m 1))) (not (null (get m 2)))))
+                                  ((res/Err _) nil)))
+      (chk "fk-verify-ok" (match fk-ok ((res/Ok ix) (equal ix "comment_post-id")) ((res/Err _) nil)))
+      (chk "fk-verify-fail-closed" (match fk-bad ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "compound-read-3" (match comp ((res/Ok vs) (fx= (len vs) 3)) ((res/Err _) nil)))
+      (chk "ryw-min-tx" (and (fx> aw-tx 0) (match ryw ((res/Ok r) (not (null r))) ((res/Err _) nil))))
+      (chk "delta-not-fullsnap" (and (fx= (len rstats) 2) (check-reader-stats-loop rstats 5)))
+      (chk "amortized-lease-hits" (fx> (sum-lease-hits rstats 0) 0))
+      (chk "auth-ok-initial" (match auth1 ((res/Ok a) (and (fx= (mdl/sessionauthok-epoch a) 1) (equal (mdl/sessionauthok-role a) "member"))) ((res/Err _) nil)))
+      (chk "revoke-sid-ok" (res/ok-p rev1))
+      (chk "auth-revoked-sid-rejected" (match auth-rev ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "auth-other-sid-ok" (res/ok-p auth-other))
+      (chk "bump-epoch-ok" (res/ok-p bump1))
+      (chk "auth-old-epoch-rejected" (match auth-old-ep ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "auth-new-epoch-live-role" (match auth-new-ep
+                                        ((res/Ok a) (and (fx= (mdl/sessionauthok-epoch a) 2) (equal (mdl/sessionauthok-role a) "admin")))
+                                        ((res/Err _) nil)))
+      (chk "prune-expired-sids" (match pruned ((res/Ok cnt) (fx= cnt 1)) ((res/Err _) nil)))
+      (chk "live-sid-still-revoked" (match auth-live-still ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "stream-revoke-sync-notified" (and (fx>= (len sr-log) 2)
+                                              (fx= (vec-ref (nth 0 sr-log) 0) 42)
+                                              (equal (vec-ref (nth 0 sr-log) 2) "sid-1")
+                                              (fx= (vec-ref (nth 1 sr-log) 1) 2)))
+      (chk "fenced-writer-rejects" (match after-fence ((res/Err e) (is-fenced-p e)) ((res/Ok _) nil)))
+      (chk "repo-stop-clean" _stop))))
+
+;; Sanity test for R=0 mode (reads routed directly to Writer Actor).
+(def- test-model-repo-r0 () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "2233445566778899" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700001000))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) (list (post-table-meta) (comment-table-meta)) 0 nil)))
+         (p1 (must-post (post-create! repo (mk-post-cs "ZeroR" "Body" 1 10))))
+         (f1 (post-find repo (post-id p1)))
+         (cnt (post-count repo))
+         (st0 (mdl/repo-reader-stats repo))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and (chk "r0-find" (match f1 ((res/Ok p) (equal (post-title p) "ZeroR")) ((res/Err _) nil)))
+         (chk "r0-count" (match cnt ((res/Ok c) (fx= c 1)) ((res/Err _) nil)))
+         (chk "r0-no-readers" (null st0))
+         (chk "r0-stop" _stop))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Suite C: Durable Jobs (Outbox, Expiry/Reclaim Fencing, DLQ, Cron, Pool)
+;; ---------------------------------------------------------------------------
+
+(def- test-jobs-outbox-and-fencing () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "33445566778899aa" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700002000))
+         (cfg (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) (list (post-table-meta) (comment-table-meta)) cfg)))
+         ;; Payload cap > 65536 rejected.
+         (big-pl (rep-str "a" 65537 (strbuf-new 65537)))
+         (big-r (job/make-job-insert "q1" "send" big-pl "" 3 0))
+         ;; Transactional outbox: atomic Post + JobInsert in ONE RepoWriteBatch!
+         (p1-row (post->dbrow (make-post 0 "OutboxPost" "B" 1 100 1)))
+         (oj (must-ji "emails" "welcome" "{\"post\":1}" "idem-welcome-1" 3 1000))
+         (ob-r (mdl/repo-write-batch repo nil
+                 (list (mdl/OpPutRow (post-table-id) p1-row (post-table-id))
+                       (mdl/OpInsertOutboxJob oj))))
+         ;; Duplicate idempotency-key rejected with RepoErrConflict!
+         (idem-dup (job/enqueue-job! repo oj))
+         ;; Claim at authoritative writer clock t=1000 with lease=500 -> attempts=1, lease-epoch=1, lease-until=1500.
+         (c1 (job/job-claim-next! repo "emails" 500))
+         (j1 (match c1 ((res/Ok x) x) ((res/Err _) nil)))
+         (jid (if (null j1) 0 (job/mvcjob-id j1)))
+         ;; Renew AT exact boundary t=1500 (<= 1500) succeeds -> lease-until=2000!
+         (_t1 (mdl/repo-set-test-clock-ms! repo 1500))
+         (ren-ok (job/job-renew-lease! repo jid 1 500))
+         ;; Stale-lease fencing AT expiry (t=2001 > 2000) EVEN BEFORE RECLAIM!
+         (_t2 (mdl/repo-set-test-clock-ms! repo 2001))
+         (ren-exp (job/job-renew-lease! repo jid 1 500))
+         (cmp-exp (job/job-complete! repo jid 1))
+         (fail-exp (job/job-fail-or-retry! repo jid 1 "late" 100))
+         ;; Worker B reclaims at t=2001 -> attempts=2, lease-epoch=2, lease-until=2501!
+         (c2 (job/job-claim-next! repo "emails" 500))
+         (j2 (match c2 ((res/Ok x) x) ((res/Err _) nil)))
+         ;; Worker A's stale epoch=1 rejected even at t=2100 <= 2501!
+         (_t3 (mdl/repo-set-test-clock-ms! repo 2100))
+         (cmp-stale-ep (job/job-complete! repo jid 1))
+         (ren-stale-ep (job/job-renew-lease! repo jid 1 500))
+         ;; Worker B completes cleanly with epoch=2 at t=2100 (deleted from _mvc_jobs)!
+         (cmp-b (job/job-complete! repo jid 2))
+         (j-done (job/job-get repo jid))
+         ;; max-attempts = 1 poison job: crash/expiry archives directly to DLQ (zero 2nd run!).
+         (_t4 (mdl/repo-set-test-clock-ms! repo 1000))
+         (pj-id (match (job/enqueue-job! repo (must-ji "poison" "crash" "p1" "" 1 1000)) ((res/Ok i) i) ((res/Err _) 0)))
+         (pc1 (job/job-claim-next! repo "poison" 500))
+         ;; Worker crashes -> lease expires at 1501 -> claim-next archives directly to DLQ!
+         (_t5 (mdl/repo-set-test-clock-ms! repo 1501))
+         (pc2 (job/job-claim-next-detailed! repo "poison" 500))
+         (pj-gone (job/job-get repo pj-id))
+         (dlq1 (job/job-list-dlq repo "poison" 10))
+         ;; Retry with capped backoff (max-attempts=3): fail attempt 1 -> pending with future run-at.
+         (_t6 (mdl/repo-set-test-clock-ms! repo 1000))
+         (rj-id (match (job/enqueue-job! repo (must-ji "retryq" "flaky" "r1" "" 3 1000)) ((res/Ok i) i) ((res/Err _) 0)))
+         (_rc1 (job/job-claim-next! repo "retryq" 500))
+         (_t7 (mdl/repo-set-test-clock-ms! repo 1100))
+         (rf1 (job/job-fail-or-retry! repo rj-id 1 "boom1" 200))
+         ;; Backoff = 200 * 2^1 = 400 -> run-at = 1500; not claimable at 1499, claimable at 1500!
+         (_t8 (mdl/repo-set-test-clock-ms! repo 1499))
+         (rc-early (job/job-claim-next! repo "retryq" 500))
+         (_t9 (mdl/repo-set-test-clock-ms! repo 1500))
+         (rc-due (job/job-claim-next! repo "retryq" 500))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "job-payload-cap" (match big-r ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "outbox-atomic-ok" (match ob-r ((res/Ok w) (fx= (len (mdl/writebatchresult-allocated-ids w)) 2)) ((res/Err _) nil)))
+      (chk "idem-dup-conflict" (match idem-dup ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "claim1-state" (and (not (null j1)) (fx= (job/mvcjob-attempts j1) 1) (fx= (job/mvcjob-lease-epoch j1) 1)
+                               (equal (job/mvcjob-status j1) "running") (fx= (job/mvcjob-lease-until-unix-ms j1) 1500)))
+      (chk "renew-boundary-ok" (res/ok-p ren-ok))
+      (chk "fence-renew-at-expiry" (match ren-exp ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "fence-complete-at-expiry" (match cmp-exp ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "fence-fail-at-expiry" (match fail-exp ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "reclaim-b-epoch2" (and (not (null j2)) (fx= (job/mvcjob-attempts j2) 2) (fx= (job/mvcjob-lease-epoch j2) 2)))
+      (chk "fence-stale-epoch-complete" (match cmp-stale-ep ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "fence-stale-epoch-renew" (match ren-stale-ep ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "worker-b-complete-ok" (res/ok-p cmp-b))
+      (chk "job-completed-deleted" (match j-done ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "poison-claim1" (match pc1 ((res/Ok j) (and (not (null j)) (fx= (job/mvcjob-attempts j) 1))) ((res/Err _) nil)))
+      (chk "poison-to-dlq-on-reclaim" (match pc2 ((res/Ok pr) (and (null (car pr)) (fx= (cdr pr) 1))) ((res/Err _) nil)))
+      (chk "poison-removed-from-jobs" (match pj-gone ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "poison-in-dlq" (match dlq1 ((res/Ok ds) (and (fx= (len ds) 1) (fx= (job/mvcdlqjob-attempts (car ds)) 1))) ((res/Err _) nil)))
+      (chk "retry-ok" (res/ok-p rf1))
+      (chk "retry-not-before-backoff" (match rc-early ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "retry-due-at-backoff" (match rc-due ((res/Ok j) (and (not (null j)) (fx= (job/mvcjob-attempts j) 2))) ((res/Err _) nil)))
+      (chk "jobs-stop" _stop))))
+
+;; Cron atomic watermark + max-catchup=1 + supervised worker pool with xa-try crash isolation.
+(def- test-cron-and-worker-pool () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "445566778899aabb" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700003000))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+         ;; Invalid cron rejected fail-closed.
+         (bad-cron (job/cron-schedule-make "bad" "not a cron" "cronq" "tick" "{}" 3))
+         (sched (match (job/cron-schedule-make "every5m" "*/5 * * * *" "cronq" "tick" "p" 2)
+                  ((res/Ok s) s) ((res/Err m) (error (cat "FAIL: cron " m)))))
+         ;; Tick 1 at 1700000100 -> fires once.
+         (t1 (job/cron-tick-schedule! repo sched 1700000100))
+         ;; Tick 2 in same 5m window (1700000120) -> not due (nil).
+         (t2 (job/cron-tick-schedule! repo sched 1700000120))
+         ;; Tick 3 after 30m outage (1700001900, 6 missed intervals) -> max-catchup=1 (only 1 new job!).
+         (t3 (job/cron-tick-schedule! repo sched 1700001900))
+         (cron-cnt (mdl/repo-count repo (mig/MVC-TBL-JOBS)))
+         ;; Supervised worker pool executing live job + isolating crashing handler via xa-try!
+         ((me (pid str)) (self))
+         (pool (job/job-pool-start repo "liveq" 2 5000 10 100 3
+                 (lambda ((j job/MvcJob)) -> (res/Result bool str)
+                   (cond
+                     ((equal (job/mvcjob-job-name j) "work")
+                      (send me (cat "done:" (job/mvcjob-payload j)))
+                      (res/Ok t))
+                     ((equal (job/mvcjob-job-name j) "boom")
+                      (error "kaboom"))
+                     (t (res/Err "unknown"))))))
+         (wid (match (job/enqueue-job! repo (must-ji "liveq" "work" "task-42" "live-1" 2 0)) ((res/Ok i) i) ((res/Err _) 0)))
+         (_bid (job/enqueue-job! repo (must-ji "liveq" "boom" "bad-1" "live-2" 1 0)))
+         (msg (recv-match (s s) ((:after 3000) "timeout")))
+         ;; Give worker a moment to finish completing/DLQ-ing both jobs.
+         (_wait (recv-match ((:after 80) t)))
+         (wjob (job/job-get repo wid))
+         (live-dlq (job/job-list-dlq repo "liveq" 10))
+         (pstop (job/job-pool-stop pool))
+         (rstop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "cron-invalid-rejected" (res/err-p bad-cron))
+      (chk "cron-tick1-fired" (match t1 ((res/Ok b) b) ((res/Err _) nil)))
+      (chk "cron-tick2-noop" (match t2 ((res/Ok b) (not b)) ((res/Err _) nil)))
+      (chk "cron-tick3-max-catchup-1" (match t3 ((res/Ok b) b) ((res/Err _) nil)))
+      (chk "cron-total-jobs-2" (match cron-cnt ((res/Ok c) (fx= c 2)) ((res/Err _) nil)))
+      (chk "pool-executed-work" (equal msg "done:task-42"))
+      (chk "pool-work-completed-removed" (match wjob ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "pool-crash-isolated-to-dlq" (match live-dlq
+                                          ((res/Ok ds) (and (fx= (len ds) 1)
+                                                            (fx>= (string-find (job/mvcdlqjob-last-err (car ds)) "kaboom" 0) 0)))
+                                          ((res/Err _) nil)))
+      (chk "pool-stop-clean" pstop)
+      (chk "pool-repo-stop-clean" rstop))))
+
+;; Stalled StreamRevoke actor (never acks) to prove RevokeBarrier fails closed on 500ms timeout.
+(def- stalled-stream-revoke-loop () -> bool !actors
+  (recv-match
+    ('stop t)
+    (_ (stalled-stream-revoke-loop))))
+
+;; Extra hardening: atomic outbox rollback, ownership precondition, RevokeBarrier 500ms timeout,
+;; anti-IDOR mismatch, invalid changeset rejection, explicit max-attempts=1 DLQ, idle lease refresh.
+(def- test-edge-cases () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "5566778899aabbcc" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700004000))
+         (stalled (spawn (lambda () -> bool (stalled-stream-revoke-loop)) nil))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) (list (post-table-meta) (comment-table-meta)) 2 stalled)))
+         ;; Invalid changeset rejected by post-create! without touching DB.
+         (bad-cs (mk-post-cs "" "B" 1 10))
+         (bad-cr (post-create! repo bad-cs))
+         ;; Valid post owned by user-id=77 (col 3 in Post schema).
+         (p1 (must-post (post-create! repo (mk-post-cs "Owned" "B" 77 10))))
+         ;; Anti-IDOR: post-update! with mismatched id vs changeset PK -> RepoErrValidation.
+         (u-perm (match (post-permit-update (core/rawparams-from-pairs (list (cons "body" "B2"))))
+                   ((res/Ok x) x) ((res/Err _) (core/permitted-empty))))
+         (idor-r (post-update! repo 999 (post-changeset-update p1 u-perm)))
+         ;; Ownership RowPrecondition + atomic outbox rollback: wrong owner (user 88 != 77) must fail
+         ;; AND NOT insert the outbox job!
+         (bad-pre (mdl/make-rowprecondition (post-table-id) (post-id p1) 1 3 (dbt/DbInt 88)))
+         (rb-job (must-ji "rbq" "notify" "never" "rb-1" 2 0))
+         (rb-r (mdl/repo-write-batch repo (list bad-pre)
+                 (list (mdl/OpDelRow (post-table-id) (post-id p1))
+                       (mdl/OpInsertOutboxJob rb-job))))
+         (rb-jobs-cnt (mdl/repo-count repo (mig/MVC-TBL-JOBS)))
+         ;; Matching owner precondition (user 77 == 77) succeeds!
+         (ok-pre (mdl/make-rowprecondition (post-table-id) (post-id p1) 1 3 (dbt/DbInt 77)))
+         (ok-own (mdl/repo-write-batch repo (list ok-pre)
+                   (list (mdl/OpPutRow (post-table-id) (post->dbrow (post-with-row-ver (post-with-body p1 "B-owned") 2)) 0))))
+         ;; Explicit job-fail-or-retry! with max-attempts=1 moves directly to DLQ!
+         (ef-id (match (job/enqueue-job! repo (must-ji "efq" "one" "x" "" 1 0)) ((res/Ok i) i) ((res/Err _) 0)))
+         (_efc (job/job-claim-next! repo "efq" 5000))
+         (eff (job/job-fail-or-retry! repo ef-id 1 "hard-fail" 100))
+         (ef-gone (job/job-get repo ef-id))
+         (ef-dlq (job/job-list-dlq repo "efq" 10))
+         ;; Idle > 250ms lets Reader :after 200 AmortizedLease refresh tick run cleanly.
+         (_idle (recv-match ((:after 260) t)))
+         (after-idle (post-find repo (post-id p1)))
+         ;; RevokeBarrier with stalled StreamRevoke actor fails closed within 500ms with RepoErrTimeout,
+         ;; AND revocation watermark still ensures repo-check-session-auth rejects the revoked SID!
+         (_setr (mdl/repo-set-user-role! repo 77 "member"))
+         (t0 (fx/ (net/acr-monotonic-ns) 1000000))
+         (rev-to (mdl/repo-revoke-sid! repo 77 "sid-timeout" 9999999))
+         (dt (fx- (fx/ (net/acr-monotonic-ns) 1000000) t0))
+         (wm (mdl/repo-revoke-watermark repo))
+         (auth-after-to (mdl/repo-check-session-auth repo 77 1 "sid-timeout" 1700005000))
+         (auth-bad-clock (mdl/repo-check-session-auth repo 77 1 "sid-other" 0))
+         (_sstop (send stalled 'stop))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "invalid-cs-rejected" (match bad-cr ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "anti-idor-mismatch" (match idor-r ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "owner-precond-conflict" (match rb-r ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "outbox-rolled-back" (match rb-jobs-cnt ((res/Ok c) (fx= c 0)) ((res/Err _) nil)))
+      (chk "owner-precond-match-ok" (res/ok-p ok-own))
+      (chk "explicit-fail-ma1-ok" (res/ok-p eff))
+      (chk "explicit-fail-ma1-removed" (match ef-gone ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "explicit-fail-ma1-dlq" (match ef-dlq ((res/Ok ds) (and (fx= (len ds) 1) (equal (job/mvcdlqjob-last-err (car ds)) "hard-fail"))) ((res/Err _) nil)))
+      (chk "idle-lease-refresh-ok" (match after-idle ((res/Ok p) (equal (post-body p) "B-owned")) ((res/Err _) nil)))
+      (chk "revoke-barrier-timeout" (and (match rev-to ((res/Err e) (is-timeout-p e)) ((res/Ok _) nil)) (fx>= dt 450) (fx<= dt 2500)))
+      (chk "revoke-wm-advanced" (fx> (mdl/revokewmsnap-min-tx wm) 0))
+      (chk "revoke-timeout-still-rejects" (match auth-after-to ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "auth-bad-clock-rejected" (match auth-bad-clock ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "edge-stop-clean" _stop))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Suite D: Audit Regression Tests (CRITICAL-1..2, HIGH-1..3, MEDIUM-1..7)
+;; ---------------------------------------------------------------------------
+
+(def- put-post-row ((ddb mig/DiskDb) (pk i64) (title str)) -> mig/DiskDb (!fs !fs-ro !try)
+  (let ((row (post->dbrow (make-post pk title "body" 1 100 1))))
+    (match (mig/disk-db-exec-txn-checked ddb
+             (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+               (res/result-map (st/db-txn-put tx (post-table-id) row)
+                 (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn bool) (cons t2 t)))))
+      ((mig/DiskTxnOk db1 _) db1)
+      ((mig/DiskTxnErr _ e) (error (cat "FAIL: put-post-row " (dbt/db-err-msg e)))))))
+
+;; CRITICAL-1: torn WAL tail rollover (commit 2 rows -> truncate 40B -> reopen -> commit row 3 -> reopen) + auto-ckpt.
+(def- test-audit-critical1-wal-rollover-and-ckpt () -> bool (!fs !fs-ro !io !try)
+  (let* ((dir (cat "/tmp/alienmvc_p2a_c1_" (str (net/acr-monotonic-ns))))
+         (ddb0 (must-db (mig/disk-db-create dir "a1b2c3d4e5f60718" (mig/DurableTier2Sync) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts)) 1700005000))
+         (ddb1 (put-post-row (car mr) 1 "Row-1"))
+         (ddb2 (put-post-row ddb1 2 "Row-2"))
+         (_c1 (mig/disk-db-close ddb2))
+         ;; Truncate last 40 bytes of wal.1.adbw to simulate crash mid-write of Row-2.
+         (w1-path (cat dir "/wal.1.adbw"))
+         (w1-raw (read-file w1-path))
+         (_tr (bytes-write-file (sub w1-raw 0 (fx- (len w1-raw) 40)) w1-path 420))
+         ;; Reopen: Row-1 recovered, epoch MUST roll 1 -> 2 BEFORE opening wal.2.adbw!
+         (ddb3 (must-db (mig/disk-db-open-mode dir 0 (mig/DurableTier2Sync))))
+         (ep3 (mig/diskdb-epoch ddb3))
+         (r1-after-torn (st/db-snap-get (mig/diskdb-snap ddb3) (post-table-id) 1))
+         (r2-after-torn (st/db-snap-get (mig/diskdb-snap ddb3) (post-table-id) 2))
+         ;; Commit Row-3 on epoch 2, close, reopen again -> BOTH Row-1 AND Row-3 survive with zero CRC error!
+         (ddb4 (put-post-row ddb3 3 "Row-3"))
+         (_c2 (mig/disk-db-close ddb4))
+         (ddb5 (must-db (mig/disk-db-open-mode dir 0 (mig/DurableTier2Sync))))
+         (r1-final (st/db-snap-get (mig/diskdb-snap ddb5) (post-table-id) 1))
+         (r3-final (st/db-snap-get (mig/diskdb-snap ddb5) (post-table-id) 3))
+         ;; Auto-checkpoint with small ckpt-thresh (200 bytes): committing rows triggers E -> E+1 cleanly!
+         (ddb6 (mig/disk-db-with-ckpt-thresh ddb5 200))
+         (ddb7 (put-post-row (put-post-row (put-post-row ddb6 4 "Row-4") 5 "Row-5") 6 "Row-6"))
+         (ep-auto (mig/diskdb-epoch ddb7))
+         (_c3 (mig/disk-db-close ddb7))
+         (ddb8 (must-db (mig/disk-db-open-mode dir 0 (mig/DurableTier2Sync))))
+         (r6-final (st/db-snap-get (mig/diskdb-snap ddb8) (post-table-id) 6))
+         (_c4 (mig/disk-db-close ddb8))
+         (_cl (cleanup-dir dir)))
+    (and
+      (chk "c1-rollover-epoch-2" (fx= ep3 2))
+      (chk "c1-row1-recovered" (res/ok-p r1-after-torn))
+      (chk "c1-row2-discarded" (res/err-p r2-after-torn))
+      (chk "c1-row1-survives-reopen2" (res/ok-p r1-final))
+      (chk "c1-row3-survives-reopen2" (res/ok-p r3-final))
+      (chk "c1-auto-ckpt-rolled" (fx> ep-auto 2))
+      (chk "c1-auto-ckpt-row6-survives" (res/ok-p r6-final)))))
+
+(def- enqueue-n-jobs ((repo mdl/MvcRepo) (q str) (i i64) (n i64) (rat i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (match (job/enqueue-job! repo (must-ji q "bulk" (str i) "" 2 rat))
+      ((res/Ok _) (enqueue-n-jobs repo q (fx+ i 1) n rat))
+      ((res/Err e) (error (cat "FAIL: enqueue-n " (core/repo-err-msg e)))))))
+
+(def- drain-jobs-loop ((repo mdl/MvcRepo) (q str) (cnt i64) (guard i64)) -> i64 (!io !actors)
+  (if (fx<= guard 0)
+    cnt
+    (match (job/job-claim-next! repo q 5000)
+      ((res/Err e) (error (cat "FAIL: drain-claim " (core/repo-err-msg e))))
+      ((res/Ok opt)
+       (if (null opt)
+         cnt
+         (match (job/job-complete! repo (job/mvcjob-id opt) (job/mvcjob-lease-epoch opt))
+           ((res/Err e) (error (cat "FAIL: drain-complete " (core/repo-err-msg e))))
+           ((res/Ok _) (drain-jobs-loop repo q (fx+ cnt 1) (fx- guard 1)))))))))
+
+;; CRITICAL-2: 250/250 jobs claimed & completed + 210 future-scheduled jobs do not block 5 due jobs!
+(def- test-audit-critical2-jobs-no-ceiling () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "b2c3d4e5f6071829" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700005100))
+         (cfg (mdl/make-mvcrepocfg 2 nil nil 0 t 10000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil cfg)))
+         (_enq250 (enqueue-n-jobs repo "q250" 0 250 1000))
+         (done250 (drain-jobs-loop repo "q250" 0 300))
+         (rem250 (mdl/repo-count repo (mig/MVC-TBL-JOBS)))
+         ;; 210 future-scheduled pending jobs + 5 immediately-due jobs -> all 5 due jobs claimed!
+         (_enq-fut (enqueue-n-jobs repo "qfut" 0 210 999999999))
+         (_enq-due (enqueue-n-jobs repo "qfut" 0 5 5000))
+         (done-due (drain-jobs-loop repo "qfut" 0 20))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "c2-250-of-250-claimed-completed" (fx= done250 250))
+      (chk "c2-completed-deleted-0-left" (match rem250 ((res/Ok c) (fx= c 0)) ((res/Err _) nil)))
+      (chk "c2-future210-allows-5-due" (fx= done-due 5)))))
+
+(def- idle-claim-loop ((repo mdl/MvcRepo) (q str) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (match (job/job-claim-next! repo q 5000)
+      ((res/Ok j) (if (null j) (idle-claim-loop repo q (fx- n 1)) (error "FAIL: unexpected job claimed")))
+      ((res/Err e) (error (cat "FAIL: idle-claim " (core/repo-err-msg e)))))))
+
+;; HIGH-1 (auto-PK collision) + HIGH-2 (200 idle job polls = 0 WAL bytes & 0 tx-id bump) + HIGH-3 / MEDIUM-2 / MEDIUM-3 / MEDIUM-4.
+(def- test-audit-high-and-ryw () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((dir (cat "/tmp/alienmvc_p2a_h2_" (str (net/acr-monotonic-ns))))
+         (ddb0 (must-db (mig/disk-db-create dir "c3d4e5f60718293a" (mig/DurableTier2Sync) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700005200))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) (list (post-table-meta) (comment-table-meta)) 2 nil)))
+         ;; MEDIUM-4: test clock override MUST fail closed in production config!
+         (tc-denied (mdl/repo-set-test-clock-ms! repo 12345))
+         (now1 (mdl/repo-now-ms repo))
+         ;; HIGH-1: explicitly insert pk=1 -> auto-PK post-create! MUST fail closed with RepoErrConflict (never overwrite pk=1)!
+         (exp-row (post->dbrow (make-post 1 "ExplicitPK1" "KeepMe" 1 100 1)))
+         (_ins1 (mdl/repo-write-batch repo nil (list (mdl/OpPutRow (post-table-id) exp-row 0))))
+         (auto-coll (post-create! repo (mk-post-cs "AutoOverwrite" "Bad" 1 200)))
+         (pk1-intact (post-find repo 1))
+         ;; Sync sequence past explicit pk=1, then verify MEDIUM-2 -create-tx! (allocates pk=2) and -update-tx! with -find-at!
+         (_sync-seq (mdl/repo-write-batch repo nil (list (mdl/OpAllocSeq (post-table-id)))))
+         (cr-tx (post-create-tx! repo (mk-post-cs "RywPost" "Body1" 1 300)))
+         (p2 (match cr-tx ((res/Ok pr) (car pr)) ((res/Err e) (error (cat "FAIL: create-tx " (core/repo-err-msg e))))))
+         (tx2 (match cr-tx ((res/Ok pr) (cdr pr)) ((res/Err _) 0)))
+         (found-cr (post-find-at repo (post-id p2) tx2))
+         (u-perm (match (post-permit-update (core/rawparams-from-pairs (list (cons "title" "RywPost-v2"))))
+                   ((res/Ok x) x) ((res/Err _) (core/permitted-empty))))
+         (up-tx (post-update-tx! repo (post-id p2) (post-changeset-update p2 u-perm)))
+         (tx3 (match up-tx ((res/Ok pr) (cdr pr)) ((res/Err _) 0)))
+         (found-up (post-find-at repo (post-id p2) tx3))
+         ;; HIGH-2: 200 idle job-claim-next! calls on Tier-2 WAL DB -> 0 WAL bytes added & tx-id unchanged!
+         (wal-p (cat dir "/wal.1.adbw"))
+         (wal-sz-before (len (read-file wal-p)))
+         (st-before (mdl/repo-reader-stats repo))
+         (tx-before (if (null st-before) -1 (mdl/readerstat-tx-id (car st-before))))
+         (_idle200 (idle-claim-loop repo "emptyq" 200))
+         (wal-sz-after (len (read-file wal-p)))
+         (st-after (mdl/repo-reader-stats repo))
+         (tx-after (if (null st-after) -2 (mdl/readerstat-tx-id (car st-after))))
+         (_stop (mdl/mvc-repo-stop repo))
+         (_cl (cleanup-dir dir)))
+    (and
+      (chk "m4-prod-test-clock-denied" (match tc-denied ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "m4-prod-now-ms-utc" (match now1 ((res/Ok ms) (fx> ms 1700000000000)) ((res/Err _) nil)))
+      (chk "h1-auto-pk-collision-conflict" (match auto-coll ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
+      (chk "h1-pk1-not-overwritten" (match pk1-intact ((res/Ok p) (equal (post-title p) "ExplicitPK1")) ((res/Err _) nil)))
+      (chk "m2-create-tx-find-at" (and (fx> tx2 0) (match found-cr ((res/Ok p) (equal (post-title p) "RywPost")) ((res/Err _) nil))))
+      (chk "m2-update-tx-find-at" (and (fx> tx3 tx2) (match found-up ((res/Ok p) (and (equal (post-title p) "RywPost-v2") (fx= (post-row-ver p) 2))) ((res/Err _) nil))))
+      (chk "h2-idle-200-zero-wal-growth" (fx= wal-sz-before wal-sz-after))
+      (chk "h2-idle-200-zero-tx-bump" (fx= tx-before tx-after)))))
+
+;; Steady sub-200ms traffic loop (MEDIUM-3) so :after 200 never fires while deltas arrive continuously.
+(def- steady-traffic-loop ((repo mdl/MvcRepo) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let ((_w (mdl/repo-write-batch repo nil (list (mdl/OpBumpStreamWatermark "steady"))))
+          (_s (recv-match ((:after 25) t))))
+      (steady-traffic-loop repo (fx+ i 1) n))))
+
+;; MEDIUM-3 (steady traffic lease keepalive) + MEDIUM-5 (long-running job heartbeat > lease-ms) + MEDIUM-6 (Vixie */2).
+(def- test-audit-heartbeat-cron-and-lease () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "d4e5f60718293a4b" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700005300))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) (list (post-table-meta) (comment-table-meta)) 2 nil)))
+         ;; MEDIUM-3: steady sub-200ms traffic drives inline AmortizedLease keepalive!
+         (_st (steady-traffic-loop repo 0 12))
+         (rstats (mdl/repo-reader-stats repo))
+         (refreshes (if (null rstats) 0 (mdl/readerstat-lease-refreshes (car rstats))))
+         ;; MEDIUM-5: handler sleeping 280ms with lease-ms=120 completes cleanly via heartbeat renewal (attempts==1)!
+         ((me (pid i64)) (self))
+         (pool (job/job-pool-start repo "hbq" 2 120 20 100 2
+                 (lambda ((j job/MvcJob)) -> (res/Result bool str)
+                   (recv-match ((:after 280) nil))
+                   (send me (job/mvcjob-attempts j))
+                   (res/Ok t))))
+         (hb-jid (match (job/enqueue-job! repo (must-ji "hbq" "slow" "ok" "" 2 0)) ((res/Ok i) i) ((res/Err _) 0)))
+         (got-att (recv-match (a a) ((:after 4000) -1)))
+         (_w (recv-match ((:after 80) t)))
+         (hb-after (job/job-get repo hb-jid))
+         (hb-dlq (job/job-list-dlq repo "hbq" 10))
+         (_pstop (job/job-pool-stop pool))
+         (_rstop (mdl/mvc-repo-stop repo))
+         ;; MEDIUM-6: Vixie cron "0 0 */2 * 1" -> */2 is unrestricted so DOM AND DOW (odd Mondays only)!
+         (c-and (match (job/cron-parse "0 0 */2 * 1") ((res/Ok x) x) ((res/Err m) (error (cat "FAIL: cron " m)))))
+         (c-or (match (job/cron-parse "0 0 1 * 1") ((res/Ok x) x) ((res/Err m) (error (cat "FAIL: cron " m)))))
+         ;; 2024-01-01 Mon (1704067200), 2024-01-03 Wed (1704240000), 2024-01-08 Mon (1704672000), 2024-01-15 Mon (1705276800).
+         (nxt-and (job/cron-next c-and 1704067200))
+         (nxt-or (job/cron-next c-or 1704067200)))
+    (and
+      (chk "m3-steady-traffic-refreshed-lease" (fx> refreshes 0))
+      (chk "m5-heartbeat-ran-once" (fx= got-att 1))
+      (chk "m5-heartbeat-job-completed" (match hb-after ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "m5-heartbeat-zero-dlq" (match hb-dlq ((res/Ok ds) (null ds)) ((res/Err _) nil)))
+      (chk "m6-vixie-star-step-matches-odd-mon" (job/cron-matches-p c-and 1704067200))
+      (chk "m6-vixie-star-step-rejects-wed" (not (job/cron-matches-p c-and 1704240000)))
+      (chk "m6-vixie-star-step-rejects-even-mon" (not (job/cron-matches-p c-and 1704672000)))
+      (chk "m6-vixie-star-step-next-jan15" (match nxt-and ((res/Ok ts) (fx= ts 1705276800)) ((res/Err _) nil)))
+      (chk "m6-vixie-explicit-dom-dow-uses-or" (match nxt-or ((res/Ok ts) (fx= ts 1704672000)) ((res/Err _) nil))))))
+
+;; MEDIUM-7: startup FK enforcement, custom-named FK index column lookup, and system-table 1..9 write guard!
+(def- test-audit-medium7-fk-and-sys-guard () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "e5f60718293a4b5c" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 (list (m-001-posts) (m-002-comments)) 1700005400))
+         ;; Startup with BadParent (:has-many UnindexedNote :fk post-id) MUST fail closed!
+         (bad-start (mdl/mvc-repo-start (car mr) (list (badparent-table-meta)) 2 nil))
+         ;; Create table 15 with a CUSTOM-NAMED ordered FK index "idx_custom_post_fk" on column "post-id".
+         (custom-sc (dbt/make-tableschema 15 "custom_child" 1 "id"
+                      (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "post-id" 'i64 nil "")
+                            (dbt/make-coldef "val" 'str nil ""))
+                      (list (dbt/make-indexdef "idx_custom_post_fk" "post-id" t)) 'raft))
+         (ddb1 (match (mig/disk-db-exec-txn-checked (car mr)
+                        (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                          (res/result-map (st/db-txn-create-table tx custom-sc)
+                            (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn bool) (cons t2 t)))))
+                 ((mig/DiskTxnOk d _) d)
+                 ((mig/DiskTxnErr _ e) (error (cat "FAIL: custom-sc " (dbt/db-err-msg e))))))
+         (cfg (mdl/make-mvcrepocfg 2 nil (list (cons 15 "post-id")) 0 nil 0))
+         (repo (must-repo (mdl/mvc-repo-start-cfg ddb1 (list (post-table-meta) (comment-table-meta)) cfg)))
+         ;; Insert 2 rows into table 15 for post-id=42 and preload using column name "post-id" (NOT hardcoded index name)!
+         (_c1 (mdl/repo-write-batch repo nil
+                (list (mdl/OpPutRow 15 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 42) (dbt/DbText "a"))) 0)
+                      (mdl/OpPutRow 15 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 42) (dbt/DbText "b"))) 0))))
+         (pre-custom (mdl/repo-compound-read repo (list (mdl/SubPreloadByFk 15 "post-id" (list 42) 50))))
+         ;; System table write guard: OpPutRow / OpDelRow targeting reserved system tables 1..9 MUST fail with RepoErrValidation!
+         (sys-put1 (mdl/repo-write-batch repo nil
+                     (list (mdl/OpPutRow 1 (dbt/make-dbrow 99 (vec (dbt/DbInt 99) (dbt/DbText "x") (dbt/DbText "y") (dbt/DbInt 0))) 0))))
+         (sys-put6 (mdl/repo-write-batch repo nil
+                     (list (mdl/OpPutRow 6 (dbt/make-dbrow 99 (vec (dbt/DbInt 99) (dbt/DbText "s") (dbt/DbInt 0))) 0))))
+         (sys-put9 (mdl/repo-write-batch repo nil
+                     (list (mdl/OpPutRow 9 (dbt/make-dbrow 1 (vec (dbt/DbInt 1))) 0))))
+         (sys-del3 (mdl/repo-write-batch repo nil (list (mdl/OpDelRow 3 1))))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "m7-startup-fk-missing-fails-closed" (match bad-start ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "m7-custom-fk-index-preload-ok"
+        (match pre-custom
+          ((res/Ok vs)
+           (match (car vs)
+             ((mdl/ValGroupedRows gm) (fx= (len (get-or gm 42 nil)) 2))
+             (_ nil)))
+          ((res/Err _) nil)))
+      (chk "m7-sys-tbl-1-put-rejected" (match sys-put1 ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "m7-sys-tbl-6-put-rejected" (match sys-put6 ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "m7-sys-tbl-9-put-rejected" (match sys-put9 ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "m7-sys-tbl-3-del-rejected" (match sys-del3 ((res/Err e) (is-validation-p e)) ((res/Ok _) nil))))))
+
+;; Round-2 audit regressions:
+;; 1) Stock default-config mvc-repo-start uses real UTC wall-clock ms (> 1700000000000),
+;;    so cron-tick-schedule! jobs are immediately claimable and completable.
+;; 2) O(log N) per-queue composite indexes (_mvc_jobs_q_due / _mvc_jobs_q_exp):
+;;    500 due jobs in queue "other" do not slow down or block idle polls on "empty" or claims on "fast".
+(def- test-audit-r2-wall-clock-and-composite-idx () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "f60718293a4b5c6d" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700006000))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+         (now-ms (match (mdl/repo-now-ms repo)
+                   ((res/Ok ms) ms)
+                   ((res/Err e) (error (cat "FAIL: r2-now-ms " (core/repo-err-msg e))))))
+         (now-s (fx/ now-ms 1000))
+         ;; 1) Live cron tick + claim + complete on stock default-config mvc-repo-start.
+         (sched (match (job/cron-schedule-make "r2-every-min" "* * * * *" "r2cron" "cron-job" "ok" 2)
+                  ((res/Ok s) s)
+                  ((res/Err m) (error (cat "FAIL: r2-sched " m)))))
+         (tick-r (job/cron-tick-schedule! repo sched now-s))
+         (cl-r (job/job-claim-next! repo "r2cron" 5000))
+         (cj (match cl-r ((res/Ok j) j) ((res/Err _) nil)))
+         (cj-id (if (null cj) 0 (job/mvcjob-id cj)))
+         (cj-ep (if (null cj) 0 (job/mvcjob-lease-epoch cj)))
+         (cmp-r (if (null cj) (res/Err (core/RepoErrNotFound "no cron job")) (job/job-complete! repo cj-id cj-ep)))
+         (after-r (if (null cj) (res/Ok cj) (job/job-get repo cj-id)))
+         ;; Pipe character rejected fail-closed in queue names to guarantee composite key isolation.
+         (bad-q (job/make-job-insert "bad|queue" "work" "{}" "" 1 0))
+         ;; 2) O(log N) composite index isolation with 500 due jobs in queue "other".
+         (_enq500 (enqueue-n-jobs repo "other" 0 500 1000))
+         (_enq-fast (job/enqueue-job! repo (must-ji "fast" "quick" "p-fast" "fast-1" 2 1000)))
+         (t0 (fx/ (net/acr-monotonic-ns) 1000000))
+         (_idle50 (idle-claim-loop repo "empty" 50))
+         (dt-idle (fx- (fx/ (net/acr-monotonic-ns) 1000000) t0))
+         (t1 (fx/ (net/acr-monotonic-ns) 1000000))
+         (fast-cl (job/job-claim-next! repo "fast" 5000))
+         (dt-fast (fx- (fx/ (net/acr-monotonic-ns) 1000000) t1))
+         (fj (match fast-cl ((res/Ok j) j) ((res/Err _) nil)))
+         (fast-cmp (if (null fj)
+                     (res/Err (core/RepoErrNotFound "no fast job"))
+                     (job/job-complete! repo (job/mvcjob-id fj) (job/mvcjob-lease-epoch fj))))
+         (fast-empty (job/job-claim-next! repo "fast" 5000))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r2-default-now-ms-is-utc" (fx> now-ms 1700000000000))
+      (chk "r2-cron-tick-enqueued" (match tick-r ((res/Ok b) b) ((res/Err _) nil)))
+      (chk "r2-cron-claimed-on-default-clock"
+        (and (not (null cj))
+             (equal (job/mvcjob-job-name cj) "cron-job")
+             (fx= (job/mvcjob-attempts cj) 1)
+             (fx= (job/mvcjob-lease-epoch cj) 1)
+             (fx> (job/mvcjob-lease-until-unix-ms cj) 1700000000000)))
+      (chk "r2-cron-completed" (res/ok-p cmp-r))
+      (chk "r2-cron-deleted-after-complete" (match after-r ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r2-pipe-in-queue-rejected" (match bad-q ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r2-idle50-empty-fast" (and _idle50 (fx< dt-idle 1000)))
+      (chk "r2-claim-fast-under-500-backlog"
+        (and (not (null fj)) (equal (job/mvcjob-payload fj) "p-fast") (fx< dt-fast 500)))
+      (chk "r2-fast-completed" (res/ok-p fast-cmp))
+      (chk "r2-fast-now-empty" (match fast-empty ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r2-stop-clean" _stop))))
+
+;; ---------------------------------------------------------------------------
+;; 6b. Audit: hostile packed read replies (mvc.rowpack and the packed typed decoders)
+;; ---------------------------------------------------------------------------
+
+;; True iff e is RepoErrInternal (the packed decoders' verdict on malformed reply framing).
+(def- is-internal-p ((e core/RepoErr)) -> bool (match e ((core/RepoErrInternal _) t) (_ nil)))
+;; True iff a row-level decode returned a diagnostic instead of a value (it must never trap).
+(def- (err-p a) ((r (res/Result a str))) -> bool (match r ((res/Err _) t) ((res/Ok _) nil)))
+;; True iff a typed reply decode failed with RepoErrInternal.
+(def- (internal-p a) ((r (res/Result a core/RepoErr))) -> bool (match r ((res/Err e) (is-internal-p e)) ((res/Ok _) nil)))
+;; Little-endian u32 bytes of v.
+(def- u32s ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+;; s with the bytes at offset o overwritten by b.
+(def- patch ((s str) (o i64) (b str)) -> str (cat (sub s 0 o) b (sub s (fx+ o (len b)) (len s))))
+;; One packed row r at offset 0.
+(def- pack-one ((r dbt/DbRow)) -> str (strbuf-to-str (rpk/rowpack-push-row! (strbuf-new 128) r)))
+;; A packed one-ReadSubVal reply of kind 2 holding rs (its first row starts at offset 9).
+(def- pack-list-reply ((rs (list dbt/DbRow))) -> str
+  (strbuf-to-str (rpk/rowpack-push-rows! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 256) 1) 2) rs)))
+
+;; Truncated, corrupt or hostile packed bytes yield a diagnostic: never a trap, over-read, stalled walk or huge
+;; allocation. Post row layout: header [0,16), offsets [16,40), id [40,49), title [49,65) with its u32 length at 50, body
+;; [65,71), user-id [71,80), created-at [80,89), row-ver [89,98) (high u32 at 94).
+(def- test-audit-rowpack-hostile-bytes () -> bool
+  (let* ((row (post->dbrow (make-post 7 "hello world" "B" 1 100 1)))
+         (s (pack-one row))
+         (big (u32s 2147483647))
+         (wide (cat (u32s 1) (u32s 0) (u32s 1000000) (u32s 16)))
+         (bool-row (pack-one (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool t)))))
+         (lst (pack-list-reply (list row row)))
+         (stall (patch lst 21 (u32s 9))))
+    (and
+      (chk "rp-valid-row-decodes" (match (packed->post s 0) ((res/Ok p) (equal (post-title p) "hello world")) ((res/Err _) nil)))
+      (chk "rp-valid-generic-row" (not (err-p (rpk/rowpack-read-row s 0))))
+      (chk "rp-text-len-9999-rejected" (err-p (packed->post (patch s 50 (u32s 9999)) 0)))
+      (chk "rp-text-len-9999-generic-rejected" (err-p (rpk/rowpack-read-row (patch s 50 (u32s 9999)) 0)))
+      (chk "rp-empty-and-tiny-rejected" (and (err-p (packed->post "" 0)) (err-p (packed->post "ab" 0))
+                                             (err-p (rpk/rowpack-read-row "" 0)) (err-p (rpk/rowpack-read-rows "ab" 0))))
+      (chk "rp-negative-offset-rejected" (and (err-p (packed->post s -4)) (err-p (rpk/rowpack-read-row s -4))))
+      (chk "rp-truncated-header-rejected" (err-p (packed->post (sub s 0 10) 0)))
+      (chk "rp-truncated-col-offsets-rejected" (err-p (packed->post (sub s 0 30) 0)))
+      (chk "rp-truncated-payload-rejected" (and (err-p (packed->post (sub s 0 60) 0)) (err-p (packed->post (sub s 0 97) 0))))
+      (chk "rp-payload-past-row-end-rejected" (err-p (packed->post (patch s 12 (u32s 60)) 0)))
+      (chk "rp-col-offset-oob-rejected"
+        (and (err-p (packed->post (patch s 24 (u32s 5000)) 0)) (err-p (packed->post (patch s 24 (u32s 8)) 0))))
+      (chk "rp-61-bit-overflow-col-rejected" (err-p (packed->post (patch s 94 big) 0)))
+      (chk "rp-61-bit-overflow-pk-rejected"
+        (and (err-p (packed->post (patch s 4 big) 0)) (err-p (rpk/rowpack-read-row (patch s 4 big) 0))))
+      (chk "rp-ncols-1000000-rejected" (and (err-p (packed->post wide 0)) (err-p (rpk/rowpack-read-row wide 0))))
+      (chk "rp-bool-byte-2-rejected"
+        (and (not (err-p (rpk/rowpack-read-row bool-row 0))) (err-p (rpk/rowpack-read-row (patch bool-row 34 (bytes-byte 2)) 0))))
+      (chk "rp-list-decodes" (match (mdl/mvc__decode-packed-list (res/Ok lst) packed->post) ((res/Ok ps) (fx= (len ps) 2)) ((res/Err _) nil)))
+      (chk "rp-zero-progress-row-end-rejected"
+        (and (internal-p (mdl/mvc__decode-packed-list (res/Ok stall) packed->post))
+             (internal-p (mdl/mvc__decode-packed-map (res/Ok stall) packed->post))
+             (internal-p (mdl/mvc__decode-packed-list (res/Ok (patch (patch lst 5 (u32s 4294967295)) 21 (u32s 9))) packed->post))))
+      (chk "rp-list-count-past-rows-rejected" (internal-p (mdl/mvc__decode-packed-list (res/Ok (patch lst 5 (u32s 3))) packed->post)))
+      (chk "rp-list-truncated-count-rejected" (internal-p (mdl/mvc__decode-packed-list (res/Ok (sub lst 0 7)) packed->post)))
+      (chk "rp-groups-ab-internal" (internal-p (mdl/mvc__decode-packed-groups (res/Ok "ab") packed->post)))
+      (chk "rp-groups-empty-reply-ok"
+        (match (mdl/mvc__decode-packed-groups (res/Ok (u32s 0)) packed->post) ((res/Ok m) (fx= (len m) 0)) ((res/Err _) nil)))
+      (chk "rp-groups-truncated-internal"
+        (and (internal-p (mdl/mvc__decode-packed-groups (res/Ok (u32s 1)) packed->post))
+             (internal-p (mdl/mvc__decode-packed-groups (res/Ok (cat (u32s 0) "x")) packed->post))
+             (internal-p (mdl/mvc__decode-packed-groups (res/Ok (cat (u32s 1) (bytes-byte 4) "ab")) packed->post))
+             (internal-p (mdl/mvc__decode-packed-groups (res/Ok (cat (u32s 1) (bytes-byte 4) (u32s 1) "abc")) packed->post)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; True iff a claim result holds the named job at the given attempt count.
+(def- claimed-name-p ((r (res/Result (? job/MvcJob) core/RepoErr)) (name str) (attempts i64)) -> bool
+  (match r
+    ((res/Ok j) (and (not (null j)) (equal (job/mvcjob-job-name j) name) (fx= (job/mvcjob-attempts j) attempts)))
+    ((res/Err _) nil)))
+
+;; R64: an abandoned lease is reclaimed (or dead-lettered) in actionable-time order instead of starving behind a
+;; continuous backlog of later-due pending jobs; a pending job that became due before the expiry still goes first.
+(def- test-r64-expired-lease-not-starved () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "7788990011223344" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700007000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+         ;; Worker A claims "crashed" at t=1000 (lease-until 1100) and dies; "early" is due at 1050.
+         (_cr (job/enqueue-job! repo (must-ji "starveq" "crashed" "c" "" 3 1000)))
+         (c0 (job/job-claim-next! repo "starveq" 100))
+         (_early (job/enqueue-job! repo (must-ji "starveq" "early" "e" "" 3 1050)))
+         ;; A max-attempts=1 job whose worker also dies (lease-until 1100).
+         (_po (job/enqueue-job! repo (must-ji "poisonq" "poison" "p" "" 1 1000)))
+         (p0 (job/job-claim-next! repo "poisonq" 100))
+         (_t (mdl/repo-set-test-clock-ms! repo 5000))
+         ;; Backlog that became due long after both leases expired.
+         (_f1 (job/enqueue-job! repo (must-ji "starveq" "fresh-1" "f" "" 3 4000)))
+         (_f2 (job/enqueue-job! repo (must-ji "starveq" "fresh-2" "f" "" 3 4100)))
+         (_pf (job/enqueue-job! repo (must-ji "poisonq" "fresh" "f" "" 3 4000)))
+         (c1 (job/job-claim-next! repo "starveq" 100))
+         (c2 (job/job-claim-next! repo "starveq" 100))
+         (c3 (job/job-claim-next! repo "starveq" 100))
+         (pd (job/job-claim-next-detailed! repo "poisonq" 100))
+         (pdlq (job/job-list-dlq repo "poisonq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r64-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r64-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r64-due-before-expiry-first" (claimed-name-p c1 "early" 1))
+      (chk "r64-expired-lease-before-later-backlog" (claimed-name-p c2 "crashed" 2))
+      (chk "r64-backlog-after-reclaim" (claimed-name-p c3 "fresh-1" 1))
+      (chk "r64-exhausted-lease-dead-lettered-under-backlog"
+        (match pd
+          ((res/Ok pr) (and (fx= (cdr pr) 1) (claimed-name-p (res/Ok (car pr)) "fresh" 1)))
+          ((res/Err _) nil)))
+      (chk "r64-poison-in-dlq" (match pdlq ((res/Ok ds) (fx= (len ds) 1)) ((res/Err _) nil)))
+      (chk "r64-stop" _stop))))
+
+;; R64: a lease longer than 2^40 ms is rejected on claim, renew and the idle fast path instead of wrapping its
+;; deadline negative (instantly reclaimable by a second worker while the first can never complete).
+(def- test-r64-lease-bound () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "8899001122334455" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700008000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+         (huge 1152921504606846975)
+         (idle-huge (job/job-claim-next! repo "leaseq" huge))
+         (_e (job/enqueue-job! repo (must-ji "leaseq" "long" "l" "" 3 1000)))
+         (busy-huge (job/job-claim-next! repo "leaseq" huge))
+         (max-ok (job/job-claim-next! repo "leaseq" 1099511627776))
+         (j (match max-ok ((res/Ok x) x) ((res/Err _) nil)))
+         (jid (if (null j) 0 (job/mvcjob-id j)))
+         (ep (if (null j) 0 (job/mvcjob-lease-epoch j)))
+         (again (job/job-claim-next! repo "leaseq" 100))
+         (renew-huge (job/job-renew-lease! repo jid ep huge))
+         (renew-ok (job/job-renew-lease! repo jid ep 100))
+         (done (job/job-complete! repo jid ep))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r64-lease-huge-idle-rejected" (match idle-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-huge-claim-rejected" (match busy-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-max-claimed"
+        (and (claimed-name-p max-ok "long" 1) (not (null j)) (fx= (job/mvcjob-lease-until-unix-ms j) 1099511632776)))
+      (chk "r64-lease-max-not-reclaimable" (match again ((res/Ok x) (null x)) ((res/Err _) nil)))
+      (chk "r64-lease-huge-renew-rejected" (match renew-huge ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+      (chk "r64-lease-renew-ok" (res/ok-p renew-ok))
+      (chk "r64-lease-complete-ok" (res/ok-p done))
+      (chk "r64-lease-stop" _stop))))
+
+;; Enqueue a job and return its id (0 when rejected).
+(def- enq-id ((repo mdl/MvcRepo) (ji mdl/JobInsert)) -> i64 (!io !actors)
+  (match (job/enqueue-job! repo ji) ((res/Ok i) i) ((res/Err _) 0)))
+
+;; Stored run-at of a job (-1 when the job is gone or the read fails).
+(def- run-at-of ((repo mdl/MvcRepo) (jid i64)) -> i64 (!io !actors)
+  (match (job/job-get repo jid) ((res/Ok j) (if (null j) -1 (job/mvcjob-run-at-unix-ms j))) ((res/Err _) -1)))
+
+;; Lease deadline of a claimed job (0 when the claim failed or found nothing).
+(def- claim-until ((r (res/Result (? job/MvcJob) core/RepoErr))) -> i64
+  (match r ((res/Ok j) (if (null j) 0 (job/mvcjob-lease-until-unix-ms j))) ((res/Err _) 0)))
+
+;; True iff a detailed claim dead-lettered exactly dlq jobs, then claimed the named job at the given attempt count.
+(def- claimed-after-dlq-p ((r (res/Result (pair (? job/MvcJob) i64) core/RepoErr)) (dlq i64) (name str) (attempts i64))
+    -> bool
+  (match r
+    ((res/Ok pr) (and (fx= (cdr pr) dlq) (claimed-name-p (res/Ok (car pr)) name attempts)))
+    ((res/Err _) nil)))
+
+;; True iff the queue's DLQ holds exactly one job, with the given name.
+(def- dlq-holds-only-p ((r (res/Result (list job/MvcDlqJob) core/RepoErr)) (name str)) -> bool
+  (match r ((res/Ok ds) (and (fx= (len ds) 1) (equal (job/mvcdlqjob-job-name (car ds)) name))) ((res/Err _) nil)))
+
+;; True iff a write result is a RepoErrValidation.
+(def- (rejected-p a) ((r (res/Result a core/RepoErr))) -> bool
+  (match r ((res/Err e) (is-validation-p e)) ((res/Ok _) nil)))
+
+;; Sleep in 5 ms steps until the Writer clock passes target-ms; bounded, so a stalled clock fails the test.
+(def- await-writer-ms ((repo mdl/MvcRepo) (target-ms i64) (guard i64)) -> bool (!io !actors)
+  (match (mdl/repo-now-ms repo)
+    ((res/Ok ms)
+     (cond ((fx> ms target-ms) t)
+           ((fx<= guard 0) nil)
+           (t (recv-match ((:after 5) nil)) (await-writer-ms repo target-ms (fx- guard 1)))))
+    ((res/Err _) nil)))
+
+;; R66: the immediate-job idiom (run-at = 0) must not starve abandoned leases on the test clock. A run-at before the
+;; Writer clock is stored as the insertion time, so an expired lease is reclaimed or dead-lettered first.
+(def- test-r66-immediate-backlog-test-clock () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff01" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009000))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 2 nil nil 0 t 1000))))
+         ;; Both workers claim at t=1000 with lease 100 (lease-until 1100) and die.
+         (_cr (job/enqueue-job! repo (must-ji "imq" "crashed" "c" "" 3 0)))
+         (_po (job/enqueue-job! repo (must-ji "impq" "poison" "p" "" 1 0)))
+         (c0 (job/job-claim-next! repo "imq" 100))
+         (p0 (job/job-claim-next! repo "impq" 100))
+         ;; Immediate jobs enqueued at t=5000, long after both leases expired (a negative run-at is immediate too).
+         (_t (mdl/repo-set-test-clock-ms! repo 5000))
+         (f1 (enq-id repo (must-ji "imq" "fresh-1" "f" "" 3 0)))
+         (f2 (enq-id repo (must-ji "imq" "fresh-2" "f" "" 3 -7)))
+         (fut (enq-id repo (must-ji "imq" "future" "f" "" 3 9000)))
+         (_fp (enq-id repo (must-ji "impq" "fresh-p" "f" "" 3 0)))
+         (f1-rat (run-at-of repo f1))
+         (f2-rat (run-at-of repo f2))
+         (fut-rat (run-at-of repo fut))
+         (c1 (job/job-claim-next! repo "imq" 100))
+         (c2 (job/job-claim-next! repo "imq" 100))
+         (c3 (job/job-claim-next! repo "imq" 100))
+         (c4 (job/job-claim-next! repo "imq" 100))
+         (pd (job/job-claim-next-detailed! repo "impq" 100))
+         (pdlq (job/job-list-dlq repo "impq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r66-tc-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r66-tc-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r66-tc-expired-lease-before-immediate-backlog" (claimed-name-p c1 "crashed" 2))
+      (chk "r66-tc-exhausted-lease-dead-lettered-before-immediate" (claimed-after-dlq-p pd 1 "fresh-p" 1))
+      (chk "r66-tc-poison-in-dlq" (dlq-holds-only-p pdlq "poison"))
+      (chk "r66-tc-immediate-backlog-in-order" (and (claimed-name-p c2 "fresh-1" 1) (claimed-name-p c3 "fresh-2" 1)))
+      (chk "r66-tc-future-job-not-due" (match c4 ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r66-tc-past-run-at-stored-as-insert-time" (and (fx= f1-rat 5000) (fx= f2-rat 5000)))
+      (chk "r66-tc-future-run-at-kept" (fx= fut-rat 9000))
+      (chk "r66-tc-stop" _stop))))
+
+;; R66: the same order on the stock real-UTC Writer clock (mvc-repo-start). An expired lease is reclaimed, and an
+;; exhausted one dead-lettered, before immediate (run-at = 0) jobs enqueued after the expiry.
+(def- test-r66-immediate-backlog-real-clock () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff02" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009100))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 2 nil)))
+         (_cr (job/enqueue-job! repo (must-ji "rtq" "crashed" "c" "" 3 0)))
+         (_po (job/enqueue-job! repo (must-ji "rtq" "poison" "p" "" 1 0)))
+         ;; Both workers die holding 20 ms leases; wait on the Writer clock until both have expired.
+         (c0 (job/job-claim-next! repo "rtq" 20))
+         (p0 (job/job-claim-next! repo "rtq" 20))
+         (until (if (fx> (claim-until c0) (claim-until p0)) (claim-until c0) (claim-until p0)))
+         (expired (await-writer-ms repo (fx+ until 1) 2000))
+         (f1 (enq-id repo (must-ji "rtq" "fresh-1" "f" "" 3 0)))
+         (_f2 (enq-id repo (must-ji "rtq" "fresh-2" "f" "" 3 0)))
+         (f1-rat (run-at-of repo f1))
+         ;; Long leases from here on, so no reclaimed job can expire again under host load.
+         (c1 (job/job-claim-next-detailed! repo "rtq" 60000))
+         (c2 (job/job-claim-next-detailed! repo "rtq" 60000))
+         (c3 (job/job-claim-next-detailed! repo "rtq" 60000))
+         (dlq (job/job-list-dlq repo "rtq" 10))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r66-utc-crashed-claimed" (claimed-name-p c0 "crashed" 1))
+      (chk "r66-utc-poison-claimed" (claimed-name-p p0 "poison" 1))
+      (chk "r66-utc-leases-expired" (and (fx> until 1700000000000) expired))
+      (chk "r66-utc-expired-lease-before-immediate-backlog" (claimed-after-dlq-p c1 0 "crashed" 2))
+      (chk "r66-utc-exhausted-lease-dead-lettered-before-immediate" (claimed-after-dlq-p c2 1 "fresh-1" 1))
+      (chk "r66-utc-immediate-backlog-continues" (claimed-after-dlq-p c3 0 "fresh-2" 1))
+      (chk "r66-utc-poison-in-dlq" (dlq-holds-only-p dlq "poison"))
+      (chk "r66-utc-immediate-run-at-is-insert-time" (fx> f1-rat until))
+      (chk "r66-utc-stop" _stop))))
+
+;; True iff a claim with lease-ms is rejected (RepoErrValidation) both standalone, where the Writer's fast path
+;; validates it, and inside a two-op batch, where the transaction validates it (and rolls the batch back).
+(def- claim-rejected-p ((repo mdl/MvcRepo) (q str) (lease-ms i64)) -> bool (!io !actors)
+  (and (rejected-p (job/job-claim-next! repo q lease-ms))
+       (rejected-p (mdl/repo-write-batch repo nil (list (mdl/OpBumpStreamWatermark "r66") (mdl/OpJobClaimNext q lease-ms))))))
+
+;; True iff claim-rejected-p holds for every lease in ls.
+(def- claims-rejected-p ((repo mdl/MvcRepo) (q str) (ls (list i64))) -> bool (!io !actors)
+  (or (null ls) (and (claim-rejected-p repo q (car ls)) (claims-rejected-p repo q (cdr ls)))))
+
+;; True iff every lease in ls is rejected (RepoErrValidation) by a renew of the running job jid at epoch ep.
+(def- renews-rejected-p ((repo mdl/MvcRepo) (jid i64) (ep i64) (ls (list i64))) -> bool (!io !actors)
+  (or (null ls) (and (rejected-p (job/job-renew-lease! repo jid ep (car ls))) (renews-rejected-p repo jid ep (cdr ls)))))
+
+;; R66: claim and renew reject lease-ms outside 1..2^40 on every path, and reject a Writer clock at which
+;; now-ms + lease-ms would leave 0..DB-I61-MAX (negative or near overflow), so lease-until can never wrap negative.
+;; The exact boundary (lease-until = DB-I61-MAX) is still accepted.
+(def- test-r66-lease-and-clock-bounds () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff03" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009200))
+         (repo (must-repo (mdl/mvc-repo-start-cfg (car mr) nil (mdl/make-mvcrepocfg 1 nil nil 0 t 5000))))
+         (bad (list 0 -1 1099511627777 1152921504606846975 (dbt/DB-I61-MIN)))
+         (idle-rej (claims-rejected-p repo "boundq" bad))
+         (_e (job/enqueue-job! repo (must-ji "boundq" "b" "b" "" 3 0)))
+         (busy-rej (claims-rejected-p repo "boundq" bad))
+         ;; The rejections left the job untouched: the smallest valid lease claims it at attempt 1.
+         (c1 (job/job-claim-next! repo "boundq" 1))
+         (jid (match c1 ((res/Ok j) (if (null j) 0 (job/mvcjob-id j))) ((res/Err _) 0)))
+         (renew-rej (renews-rejected-p repo jid 1 bad))
+         (renew-max (job/job-renew-lease! repo jid 1 1099511627776))
+         (until-max (match (job/job-get repo jid) ((res/Ok j) (if (null j) 0 (job/mvcjob-lease-until-unix-ms j))) ((res/Err _) 0)))
+         ;; Writer clock 10 ms below DB-I61-MAX: a lease of 100 (idle queue) or 11 (busy queue) would wrap past
+         ;; DB-I61-MAX and is rejected, while 10 reaches DB-I61-MAX exactly and is accepted.
+         (near (fx- (dbt/DB-I61-MAX) 10))
+         (_mx (mdl/repo-set-test-clock-ms! repo near))
+         (mid (enq-id repo (must-ji "maxq" "m" "m" "" 3 0)))
+         (mx-idle (claim-rejected-p repo "maxidleq" 100))
+         (mx-busy (claim-rejected-p repo "maxq" 11))
+         (mx-ok (job/job-claim-next! repo "maxq" 10))
+         (mx-again (job/job-claim-next! repo "maxq" 1))
+         (mx-renew-bad (job/job-renew-lease! repo mid 1 11))
+         (mx-renew-ok (job/job-renew-lease! repo mid 1 10))
+         ;; Retry backoff (200 ms) saturates at DB-I61-MAX instead of wrapping into an immediately due run-at.
+         (mx-fail (job/job-fail-or-retry! repo mid 1 "boom" 100))
+         (mx-rat (run-at-of repo mid))
+         (mx-not-due (job/job-claim-next! repo "maxq" 5))
+         ;; Negative Writer clock: renew of a job claimed at a valid time, and claim, are both rejected.
+         (_t0 (mdl/repo-set-test-clock-ms! repo 5000))
+         (nid (enq-id repo (must-ji "negq" "n" "n" "" 3 0)))
+         (_nc (job/job-claim-next! repo "negq" 100000))
+         (_tn (mdl/repo-set-test-clock-ms! repo -1000))
+         (neg-renew (job/job-renew-lease! repo nid 1 500))
+         (neg-claim (claim-rejected-p repo "negq" 500))
+         (neg-idle (claim-rejected-p repo "negidleq" 500))
+         (_stop (mdl/mvc-repo-stop repo)))
+    (and
+      (chk "r66-lease-bad-idle-and-batch-rejected" idle-rej)
+      (chk "r66-lease-bad-busy-and-batch-rejected" busy-rej)
+      (chk "r66-lease-min-claimed" (and (claimed-name-p c1 "b" 1) (fx= (claim-until c1) 5001)))
+      (chk "r66-lease-bad-renew-rejected" renew-rej)
+      (chk "r66-lease-max-renewed" (and (res/ok-p renew-max) (fx= until-max 1099511632776)))
+      (chk "r66-near-max-idle-claim-rejected" mx-idle)
+      (chk "r66-near-max-claim-rejected" mx-busy)
+      (chk "r66-near-max-exact-deadline" (and (claimed-name-p mx-ok "m" 1) (fx= (claim-until mx-ok) (dbt/DB-I61-MAX))))
+      (chk "r66-near-max-not-reclaimable" (match mx-again ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r66-near-max-renew-rejected" (rejected-p mx-renew-bad))
+      (chk "r66-near-max-renew-exact-ok" (res/ok-p mx-renew-ok))
+      (chk "r66-near-max-backoff-saturates" (and (res/ok-p mx-fail) (fx= mx-rat (dbt/DB-I61-MAX))))
+      (chk "r66-near-max-retry-not-due" (match mx-not-due ((res/Ok j) (null j)) ((res/Err _) nil)))
+      (chk "r66-negative-clock-renew-rejected" (rejected-p neg-renew))
+      (chk "r66-negative-clock-claim-rejected" (and neg-claim neg-idle))
+      (chk "r66-bounds-stop" _stop))))
+
+;; True iff job-pool-start raises its settings diagnostic for every (queue . lease-ms) case.
+(def- pool-starts-rejected-p ((repo mdl/MvcRepo) (cases (list (pair str i64)))) -> bool (!io !actors !try)
+  (or (null cases)
+      (and (match (res/from-try (xa-try (lambda () -> job/JobPool
+                    (job/job-pool-start repo (car (car cases)) 1 (cdr (car cases)) 10 100 1
+                      (lambda ((j job/MvcJob)) -> (res/Result bool str) (res/Ok t))))))
+             ((res/Err m) (fx>= (string-find m "mvc: job pool " 0) 0))
+             ((res/Ok p) (job/job-pool-stop p) nil))
+           (pool-starts-rejected-p repo (cdr cases)))))
+
+;; Empty route table: app boot validation runs before routes or actions are used.
+(def- r66-routes () -> router/MvcRoutes
+  (match (router/mvc__build-routes nil (router/mvc__bearer-scopes nil))
+    ((res/Ok r) r)
+    ((res/Err _) (error "FAIL: r66 empty routes"))))
+
+;; Inert action for the boot-validation app.
+(def- r66-action ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (router/mvc__no-route))
+
+;; Boot error of a volatile app whose job pool uses queue q and lease-ms. The inert job factory makes a boot that
+;; passes validation fail later with "mvc: job supervisor did not start" (an unexpected success is stopped).
+(def- app-jobs-boot-err ((q str) (lease-ms i64)) -> str (!io !actors !try !fs-ro !fs)
+  (let ((cfg (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "" t "" nil 1 1 nil nil nil nil nil
+               (proxy/trusted-proxy-empty-cfg) nil (app/make-mvcjobscfg q 1 lease-ms 5) nil)))
+    (match (app/mvc-serve-with-jobs cfg (r66-routes) r66-action app/mvc-no-jobs)
+      ((res/Err e) e)
+      ((res/Ok h) (app/mvc-drain-stop h 5000) "unexpected boot"))))
+
+;; True iff app boot rejects every (queue . lease-ms) job pool setting before startup.
+(def- app-jobs-rejected-p ((cases (list (pair str i64)))) -> bool (!io !actors !try !fs-ro !fs)
+  (or (null cases)
+      (and (equal (app-jobs-boot-err (car (car cases)) (cdr (car cases))) "mvc: invalid job pool settings")
+           (app-jobs-rejected-p (cdr cases)))))
+
+;; R66: a job pool that could never claim fails fast. Direct job-pool-start raises for an empty or '|' queue and a
+;; lease outside 1..2^40; app boot rejects a '|' queue and a lease outside 60..2^40 before opening anything.
+(def- test-r66-pool-config () -> bool (!fs !fs-ro !io !actors !try)
+  (let* ((ddb0 (must-db (mig/disk-db-create "" "99aabbccddeeff04" (mig/DurableMemory) 0)))
+         (mr (mig/migrate-up! ddb0 nil 1700009300))
+         (repo (must-repo (mdl/mvc-repo-start (car mr) nil 1 nil)))
+         (direct-rej (pool-starts-rejected-p repo
+                       (list (cons "" 5000) (cons "bad|q" 5000) (cons "poolq" 0) (cons "poolq" -1)
+                             (cons "poolq" 1099511627777) (cons "poolq" 1152921504606846975))))
+         (max-pool (job/job-pool-start repo "poolq" 1 1099511627776 10 100 1
+                     (lambda ((j job/MvcJob)) -> (res/Result bool str) (res/Ok t))))
+         (max-stop (job/job-pool-stop max-pool))
+         (_stop (mdl/mvc-repo-stop repo))
+         (app-rej (app-jobs-rejected-p
+                    (list (cons "bad|q" 500) (cons "" 500) (cons "appq" 59) (cons "appq" 0) (cons "appq" -1)
+                          (cons "appq" 1099511627777) (cons "appq" 1152921504606846975))))
+         (app-min (app-jobs-boot-err "appq" 60))
+         (app-max (app-jobs-boot-err "appq" 1099511627776)))
+    (and
+      (chk "r66-pool-direct-invalid-raises" direct-rej)
+      (chk "r66-pool-direct-max-lease-starts" max-stop)
+      (chk "r66-app-invalid-jobs-rejected" app-rej)
+      (chk "r66-app-lease-bounds-valid" (and (equal app-min "mvc: job supervisor did not start")
+                                             (equal app-max "mvc: job supervisor did not start")))
+      (chk "r66-pool-repo-stop" _stop))))
+
+(def main () -> i64 (!fs !fs-ro !io !actors !try)
+  (if (and (test-migrations-core)
+           (test-migrations-disk-reopen)
+           (test-model-repo-r2)
+           (test-model-repo-r0)
+           (test-jobs-outbox-and-fencing)
+           (test-cron-and-worker-pool)
+           (test-edge-cases)
+           (test-audit-critical1-wal-rollover-and-ckpt)
+           (test-audit-critical2-jobs-no-ceiling)
+           (test-audit-high-and-ryw)
+           (test-audit-heartbeat-cron-and-lease)
+           (test-audit-medium7-fk-and-sys-guard)
+           (test-audit-r2-wall-clock-and-composite-idx)
+           (test-r64-expired-lease-not-starved)
+           (test-r64-lease-bound)
+           (test-r66-immediate-backlog-test-clock)
+           (test-r66-immediate-backlog-real-clock)
+           (test-r66-lease-and-clock-bounds)
+           (test-r66-pool-config)
+           (test-audit-rowpack-hostile-bytes))
+    42
+    1))

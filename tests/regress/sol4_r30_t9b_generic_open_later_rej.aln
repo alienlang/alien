@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k
+;; A generic instantiated with an empty `(vec)` prototype is re-checked once a later use binds its element type to
+;; `(Router !pure)`, so `decode-into` cannot return an `any` vector as a vector of pure routers.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (decode-into A) ((proto A) (y any)) -> A y)
+
+(def run-all-vec ((rs (vec (Router !pure)))) -> i64 (if (= (len rs) 0) 0 (pure-call (at rs 0) 1)))
+
+(def launder ((y any)) -> i64 (let ((v (decode-into (vec) y))) (run-all-vec v)))
+
+(def main () -> i64 !io (launder (vec (make-Router io-fn))))

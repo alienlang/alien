@@ -1,0 +1,176 @@
+#!/usr/bin/env alien-run
+;;; x86-64 FFI no-GC regression: inspect module codegen and run the C ABI at O1, O2 and GC64K.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Compile this complete AIR-L call graph together so direct-call GC facts can cross functions.
+(def- w5c-air () -> str
+  "(air-module w5c (attrs privileged)
+    (func scan_top ((p val) (d val) (n i64)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps ffi))
+      (block entry ((p val) (d val) (n i64))
+        (= (i val) (call (sym scan_a) p d n))
+        (= (c val) (call.rt (sym rt_ffi_read_u8) d i))
+        (ret c)))
+    (func scan_a ((p val) (d val) (n i64)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps ffi))
+      (block entry ((p val) (d val) (n i64))
+        (= (stop b1) (l.eq n (i 0)))
+        (= (m i64) (l.sub n (i 1)))
+        (br stop (scan) (again)))
+      (block scan ()
+        (= (z val) (h.const (i 0)))
+        (= (end val) (h.const (i 4)))
+        (tailcall.rt (sym rt_ffi_find_json_special) p z end))
+      (block again () (tailcall (sym scan_b) p d m)))
+    (func scan_b ((p val) (d val) (n i64)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps ffi))
+      (block entry ((p val) (d val) (n i64))
+        (= (stop b1) (l.eq n (i 0)))
+        (= (m i64) (l.sub n (i 1)))
+        (br stop (copy) (again)))
+      (block copy ()
+        (= (z val) (h.const (i 0)))
+        (= (end val) (h.const (i 4)))
+        (tailcall.rt (sym rt_ffi_copy_at) d z p z end))
+      (block again () (tailcall.u (sym scan_a) p d m)))
+    (func alloc_caller ((p val) (n val) (saved val)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps ffi))
+      (block entry ((p val) (n val) (saved val))
+        (= (r val) (call.u (sym alloc_bridge) p n))
+        (ret saved)))
+    (func alloc_bridge ((p val) (n val)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps ffi))
+      (block entry ((p val) (n val)) (tailcall (sym alloc_leaf) p n)))
+    (func alloc_leaf ((p val) (n val)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps ffi))
+      (block entry ((p val) (n val)) (tailcall.rt (sym rt_ffi_read_str) p n)))
+    (func external_caller ((saved val)) -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps dyn))
+      (block entry ((saved val))
+        (= (r val) (call.u (sym external_bridge)))
+        (ret saved)))
+    (func external_bridge () -> (val)
+      (attrs noguard (effects read write alloc move hp trap div sync) (caps dyn))
+      (block entry () (tailcall.u (sym external_leaf)))))")
+
+;; Exercise the same scan/copy cycle and keep a fresh C string live across an allocating callee.
+(def- w5c-lib () -> str
+  "(def scan-top ((p int) (d int) (n i64)) -> int !ffi
+     (let ((i (scan-a p d n))) (ffi-read-u8 d i)))
+   (def scan-a ((p int) (d int) (n i64)) -> int !ffi
+     (if (fx<= n 0) (ffi-find-json-special p 0 4) (scan-b p d (fx- n 1))))
+   (def scan-b ((p int) (d int) (n i64)) -> int !ffi
+     (if (fx<= n 0) (ffi-copy-at d 0 p 0 4) (scan-a p d (fx- n 1))))
+   (def read-alloc ((p int) (n i64)) -> str !ffi (ffi-read-str p n))
+   (def keep-live ((p int) (n i64) (saved str)) -> i64 !ffi
+     (let ((s (read-alloc p n)))
+       (if (and (equal saved \"preserve-me\") (fx= (len s) n)) (byte s 0) 0)))
+   (export-c \"scan_top\" scan-top ((p c-ptr) (d c-ptr) (n i64)) -> i64)
+   (export-c \"keep_live\" keep-live ((p c-ptr) (n i64) (saved c-str)) -> i64)")
+
+;; Verify register preservation, data-dependent results, fault containment, and a subsequent successful call.
+(def- w5c-host () -> str
+  "#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+int32_t alien_lib_init(void);
+int32_t alien_lib_thread_detach(void);
+int32_t alien_lib_shutdown(void);
+const char *alien_last_error(void);
+int64_t scan_top(const void *, void *, int64_t);
+int64_t keep_live(const void *, int64_t, const char *);
+int main(void) {
+    unsigned char src[4096] = {'x', 'y', 34, 'z'};
+    unsigned char dst[8] = {0, 0, 19, 0, 37};
+    assert(alien_lib_init() == 0);
+    assert(scan_top(src, dst, 20000) == 19);
+    assert(scan_top(src, dst, 20001) == 37);
+    assert(memcmp(src, dst, 4) == 0);
+    assert(scan_top(NULL, dst, 0) == 0);
+    const char *err = alien_last_error();
+    assert(err && strstr(err, \"null\"));
+    assert(scan_top(src, dst, 0) == 34);
+    for (int i = 0; i < 2048; ++i) {
+        src[0] = (unsigned char)(1 + (i % 126));
+        assert(keep_live(src, sizeof(src), \"preserve-me\") == src[0]);
+    }
+    assert(alien_lib_thread_detach() == 0);
+    assert(alien_lib_shutdown() == 0);
+    puts(\"W5C_NOGC_OK\");
+    return 0;
+}")
+
+;; Report failures with both streams so compiler, disassembly and runtime errors are distinguishable.
+(def- w5c-run ((argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (nth 0 r) 0)
+      (nth 1 r)
+      (error (cat (format-sexp argv) "\n" (nth 1 r) "\n" (nth 2 r))))))
+
+;; Recognize positive immediate pushes (the zero-slot uncounted header is allowed).
+(def- w5c-counted-p ((xs (list str))) -> bool
+  (and (pairp xs)
+       (or (and (s/contains (car xs) "push") (s/contains (car xs) "$0x")
+                (not (s/contains (car xs) "$0x0")))
+           (w5c-counted-p (cdr xs)))))
+
+;; Find root initialization stores, not comparisons against tagged nil.
+(def- w5c-root-init-p ((xs (list str))) -> bool
+  (and (pairp xs)
+       (or (and (s/contains (car xs) "movq") (s/contains (car xs) "$0x7,-0x")
+                (s/contains (car xs) "(%rbp)"))
+           (w5c-root-init-p (cdr xs)))))
+
+;; Check actual bytes, requiring the allocating caller to keep a counted frame as a positive control.
+(def- w5c-disasm ((od str) (obj str) (name str) (counted bool)) -> bool (!io !exec)
+  (let* ((label (cat "xfn_" name))
+         (out (w5c-run (list od "-d" "--no-show-raw-insn" (cat "--disassemble=" label) obj)))
+         (lines (s/split-lines out)))
+    (if (and (s/contains out (cat "<" label ">:"))
+             (equal (w5c-counted-p lines) counted)
+             (or counted (not (w5c-root-init-p lines))))
+      (progn (print (cat "[PASS] disassembly " name)) t)
+      (error (cat "unexpected frame in " name ":\n" out)))))
+
+;; Build a C ABI library with the requested compile-time nursery size and exercise it under a timeout.
+(def- w5c-live ((cc str) (lim str) (dir str) (opt str) (gc str)) -> bool (!io !exec)
+  (let ((obj (cat dir "/ffi.o")) (exe (cat dir "/host")))
+    (w5c-run (list "build/alien" "--target" "x86-64-linux" opt "--lib" "--gc-size" gc
+                   "--out-obj" obj "--file" (cat dir "/ffi.aln")))
+    (w5c-run (list cc "-std=c11" "-O2" "-o" exe (cat dir "/host.c") obj "-lm" "-pthread"))
+    (if (equal (s/trim (w5c-run (list lim "120" exe))) "W5C_NOGC_OK")
+      (progn (print (cat "[PASS] C ABI " opt " nursery=" gc)) t)
+      (error "unexpected C host output"))))
+
+;; Keep codegen and live checks independent so optional host tools do not hide fixture compilation errors.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (sh/mktemp-dir "w5c_"))
+         (air (cat dir "/fixture.air"))
+         (obj (cat dir "/fixture.o"))
+         (od (sh/which "objdump"))
+         (cc (sh/which "cc"))
+         (lim (sh/which "timeout")))
+    (write-file air (w5c-air))
+    (w5c-run (list "build/alien-compiler" "--call" "xa-be-x64-nogc-fixture-cli" "--" air obj))
+    (if (null od)
+      (print "[SKIP] frame disassembly: objdump not found")
+      (progn
+        (w5c-disasm od obj "scan_top" nil)
+        (w5c-disasm od obj "scan_a" nil)
+        (w5c-disasm od obj "scan_b" nil)
+        (w5c-disasm od obj "alloc_caller" t)
+        (w5c-disasm od obj "external_caller" t)))
+    (cond
+      ((null cc) (print "[SKIP] live C ABI: cc not found"))
+      ((null lim) (print "[SKIP] live C ABI: timeout not found"))
+      (t
+       (write-file (cat dir "/ffi.aln") (w5c-lib))
+       (write-file (cat dir "/host.c") (w5c-host))
+       (w5c-live cc lim dir "-O1" "33554432")
+       (w5c-live cc lim dir "-O2" "33554432")
+       (w5c-live cc lim dir "-O2" "65536")))
+    (sh/rm-rf dir)
+    0))

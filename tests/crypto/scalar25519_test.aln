@@ -1,0 +1,203 @@
+;;; tests/crypto/scalar25519_test.aln -- Exact BigInt differential & edge-case suite for crypto_scalar25519
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
+;;; Checks ed-reduce64-ct, ed-scalar-muladd-ct, and ed-scalar-lt-l-ct against exact arbitrary-precision
+;;; BigInt references on boundary values (0, 1, L-1, L, L+1, 2L-1, 2L, 2^256-1, 2^512-1, 2^512-L,
+;;; (L-1)*(L-1)+(L-1), (2^256-1)*(2^256-1)+(2^256-1)) plus 1,000 randomized 64-byte and 32x32+32 cases.
+
+(import crypto :as c)
+(import crypto_scalar25519 :as sc)
+(import result :as res)
+
+;; Tally of checks executed and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one boolean assertion into tally tl.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Assert string equality between want and got.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (record (equal want got)
+    (cat label ": want " (c/hex-encode want) " got " (c/hex-encode got))
+    tl))
+
+;; Assert boolean equality between want and got.
+(def- ckb ((label str) (want bool) (got bool) (tl Tally)) -> Tally
+  (record (equal want got)
+    (cat label ": want " (if want "t" "nil") " got " (if got "t" "nil"))
+    tl))
+
+;; Decode a hex literal fixture, aborting only on malformed test input.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "scalar25519_test: bad hex: " e)))))
+
+;; Pad a byte string with trailing zero bytes to exact length n.
+(def- pad-zeros ((s str) (n i64)) -> str
+  (if (fx>= (len s) n)
+    (sub s 0 n)
+    (pad-zeros (cat s (bytes-byte 0)) n)))
+
+;; Exact BigInt reference for 64-byte little-endian h mod L -> 32 little-endian bytes.
+(def- ref-reduce64 ((h str)) -> str
+  (let* ((r 18446744073709551616)
+         (l 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+         (x (+ (bytes-u64-at h 0)
+               (* r (+ (bytes-u64-at h 8)
+                       (* r (+ (bytes-u64-at h 16)
+                               (* r (+ (bytes-u64-at h 24)
+                                       (* r (+ (bytes-u64-at h 32)
+                                               (* r (+ (bytes-u64-at h 40)
+                                                       (* r (+ (bytes-u64-at h 48)
+                                                               (* r (bytes-u64-at h 56))))))))))))))))
+         (m (mod x l))
+         (h1 (/ m r))
+         (h2 (/ h1 r)))
+    (cat (bytes-u64 (mod m r)) (bytes-u64 (mod h1 r))
+         (bytes-u64 (mod h2 r)) (bytes-u64 (/ h2 r)))))
+
+;; Exact BigInt reference for (r-sc + k-sc * a-sc) mod L -> 32 little-endian bytes.
+(def- ref-muladd ((r-sc str) (k-sc str) (a-sc str)) -> str
+  (let* ((r 18446744073709551616)
+         (l 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+         (rv (+ (bytes-u64-at r-sc 0)
+                (* r (+ (bytes-u64-at r-sc 8) (* r (+ (bytes-u64-at r-sc 16) (* r (bytes-u64-at r-sc 24))))))))
+         (kv (+ (bytes-u64-at k-sc 0)
+                (* r (+ (bytes-u64-at k-sc 8) (* r (+ (bytes-u64-at k-sc 16) (* r (bytes-u64-at k-sc 24))))))))
+         (av (+ (bytes-u64-at a-sc 0)
+                (* r (+ (bytes-u64-at a-sc 8) (* r (+ (bytes-u64-at a-sc 16) (* r (bytes-u64-at a-sc 24))))))))
+         (m (mod (+ rv (* kv av)) l))
+         (h1 (/ m r))
+         (h2 (/ h1 r)))
+    (cat (bytes-u64 (mod m r)) (bytes-u64 (mod h1 r))
+         (bytes-u64 (mod h2 r)) (bytes-u64 (/ h2 r)))))
+
+;; Exact BigInt reference for 32-byte little-endian s < L.
+(def- ref-lt-l ((s str)) -> bool
+  (let* ((r 18446744073709551616)
+         (l 7237005577332262213973186563042994240857116359379907606001950938285454250989)
+         (v (+ (bytes-u64-at s 0)
+               (* r (+ (bytes-u64-at s 8) (* r (+ (bytes-u64-at s 16) (* r (bytes-u64-at s 24)))))))))
+    (< v l)))
+
+;; Advance a deterministic 48-bit PRNG state via LCG step (pure fixnum arithmetic).
+(def- rng-step ((st i64)) -> i64
+  (fxand (fx+ (fx* st 25214903917) 11) 281474976710655))
+
+;; Generate n pseudorandom bytes from seed state st, returning (bytes . next-state).
+(def- rng-bytes-loop ((st i64) (n i64) (buf !strbuf)) -> (pair str i64)
+  (if (fx<= n 0)
+    (cons (strbuf-to-str buf) st)
+    (let* ((st2 (rng-step st))
+           (b (fxand (fxshr st2 24) 255))
+           ((buf !strbuf) (strbuf-push-byte! buf b)))
+      (rng-bytes-loop st2 (fx- n 1) buf))))
+
+;; Generate an n-byte pseudorandom string and next PRNG state.
+(def- rng-bytes ((st i64) (n i64)) -> (pair str i64)
+  (rng-bytes-loop st n (strbuf-new n)))
+
+;; Check one 64-byte ed-reduce64-ct edge case against exact BigInt reference.
+(def- ck-red ((label str) (h str) (tl Tally)) -> Tally
+  (let ((got (sc/ed-reduce64-ct h))
+        (want (ref-reduce64 h)))
+    (->> tl
+      (ck label want got)
+      (ckb (cat label " canonical") t (sc/ed-scalar-lt-l-ct got)))))
+
+;; Check one 32x32+32 ed-scalar-muladd-ct case against exact BigInt reference.
+(def- ck-mul ((label str) (r str) (k str) (a str) (tl Tally)) -> Tally
+  (let ((got (sc/ed-scalar-muladd-ct r k a))
+        (want (ref-muladd r k a)))
+    (->> tl
+      (ck label want got)
+      (ckb (cat label " canonical") t (sc/ed-scalar-lt-l-ct got)))))
+
+;; Test boundary values for ed-reduce64-ct, ed-scalar-muladd-ct, and ed-scalar-lt-l-ct.
+(def- t-edge-cases ((tl Tally)) -> Tally
+  (let* ((z32 (pad-zeros "" 32))
+         (one32 (pad-zeros (bytes-byte 1) 32))
+         (lm1 (hx "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (l0 (hx "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (lp1 (hx "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (l2m1 (hx "d9a7ebb934c624b0ad39ef45bdf3bd2900000000000000000000000000000020"))
+         (l2 (hx "daa7ebb934c624b0ad39ef45bdf3bd2900000000000000000000000000000020"))
+         (p252m1 (hx "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0f"))
+         (p252 (hx "0000000000000000000000000000000000000000000000000000000000000010"))
+         (ff32 (hx "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"))
+         (ff64 (cat ff32 ff32))
+         (p512-minus-l
+           (cat (hx "132c0aa3e59ceda72963085d210621ebffffffffffffffffffffffffffffffef") ff32))
+         (p512-minus-l-m1
+           (cat (hx "122c0aa3e59ceda72963085d210621ebffffffffffffffffffffffffffffffef") ff32)))
+    (->> tl
+      (ck-red "red 0" (pad-zeros z32 64))
+      (ck-red "red 1" (pad-zeros one32 64))
+      (ck-red "red L-1" (pad-zeros lm1 64))
+      (ck-red "red L" (pad-zeros l0 64))
+      (ck-red "red L+1" (pad-zeros lp1 64))
+      (ck-red "red 2L-1" (pad-zeros l2m1 64))
+      (ck-red "red 2L" (pad-zeros l2 64))
+      (ck-red "red 2^252-1" (pad-zeros p252m1 64))
+      (ck-red "red 2^252" (pad-zeros p252 64))
+      (ck-red "red 2^256-1" (pad-zeros ff32 64))
+      (ck-red "red 2^512-1" ff64)
+      (ck-red "red 2^512-L" p512-minus-l)
+      (ck-red "red 2^512-L-1" p512-minus-l-m1)
+      (ck-mul "muladd 0+0*0" z32 z32 z32)
+      (ck-mul "muladd 1+0*0" one32 z32 z32)
+      (ck-mul "muladd (L-1)+(L-1)*(L-1)" lm1 lm1 lm1)
+      (ck-mul "muladd L+L*L" l0 l0 l0)
+      (ck-mul "muladd (2^256-1)+(2^256-1)*(2^256-1)" ff32 ff32 ff32)
+      (ck-mul "muladd (L-1)+1*(2^256-1)" lm1 one32 ff32)
+      (ckb "lt-l 0" t (sc/ed-scalar-lt-l-ct z32))
+      (ckb "lt-l 1" t (sc/ed-scalar-lt-l-ct one32))
+      (ckb "lt-l 2^252-1" t (sc/ed-scalar-lt-l-ct p252m1))
+      (ckb "lt-l 2^252" t (sc/ed-scalar-lt-l-ct p252))
+      (ckb "lt-l L-1" t (sc/ed-scalar-lt-l-ct lm1))
+      (ckb "lt-l L" nil (sc/ed-scalar-lt-l-ct l0))
+      (ckb "lt-l L+1" nil (sc/ed-scalar-lt-l-ct lp1))
+      (ckb "lt-l 2^256-1" nil (sc/ed-scalar-lt-l-ct ff32))
+      (ckb "lt-l short" nil (sc/ed-scalar-lt-l-ct (sub z32 0 31))))))
+
+;; Run n randomized 64-byte reduction cases against exact BigInt reference.
+(def- t-rand-reduce ((i i64) (n i64) (st i64) (tl Tally)) -> (pair Tally i64)
+  (if (fx>= i n)
+    (cons tl st)
+    (let* ((p (rng-bytes st 64))
+           (h (car p))
+           (st2 (cdr p))
+           (got (sc/ed-reduce64-ct h))
+           (want (ref-reduce64 h))
+           (tl2 (ck (cat "rand-red-" (str i)) want got tl)))
+      (t-rand-reduce (fx+ i 1) n st2 tl2))))
+
+;; Run n randomized 32x32+32 muladd and lt-l cases against exact BigInt reference.
+(def- t-rand-muladd ((i i64) (n i64) (st i64) (tl Tally)) -> (pair Tally i64)
+  (if (fx>= i n)
+    (cons tl st)
+    (let* ((p1 (rng-bytes st 32))
+           (p2 (rng-bytes (cdr p1) 32))
+           (p3 (rng-bytes (cdr p2) 32))
+           (r (car p1))
+           (k (car p2))
+           (a (car p3))
+           (st2 (cdr p3))
+           (got (sc/ed-scalar-muladd-ct r k a))
+           (want (ref-muladd r k a)))
+      (->> tl
+        (ck (cat "rand-mul-" (str i)) want got)
+        (ckb (cat "rand-lt-" (str i)) (ref-lt-l r) (sc/ed-scalar-lt-l-ct r))
+        (t-rand-muladd (fx+ i 1) n st2)))))
+
+;; Pure test entrypoint returning ALL_TESTS_PASSED count or failure summary.
+(def main () -> str
+  (let* ((tl0 (t-edge-cases (make-tally 0 nil)))
+         (p1 (t-rand-reduce 0 1000 1337 tl0))
+         (p2 (t-rand-muladd 0 1000 (cdr p1) (car p1)))
+         (tl (car p2)))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
+      (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

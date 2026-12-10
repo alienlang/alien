@@ -1,0 +1,242 @@
+;;; lib/dw/codec_csv.aln -- Pure RFC-4180 CSV/TSV parser & emitter
+;;; 100% pure (--caps none --strict-types, 0 !dyn). Tier 2 legacy text codec (Section 1 & 10).
+
+(module dw.codec_csv
+  (export
+    dw-csv-parse-line
+    dw-csv-parse-table
+    dw-csv-emit-table)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.ref_eval :as re)
+
+  ;; Parse quoted RFC-4180 CSV field starting right after opening '"'.
+  (def- parse-quoted-field ((st str) (i i64) (n i64) (acc (list str))) -> (res/Result (pair str i64) s/DwErr)
+    (cond
+      ((fx>= i n) (res/Err (s/DwErrCorrupt "unterminated quoted CSV field")))
+      ((fx= (byte st i) 34)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte st (fx+ i 1)) 34))
+         (parse-quoted-field st (fx+ i 2) n (cons "\"" acc))
+         (res/Ok (cons (bytes-concat (reverse acc)) (fx+ i 1)))))
+      (t
+       (let ((q (bytes-find-byte st i 34)))
+         (if (fx< q 0)
+           (res/Err (s/DwErrCorrupt "unterminated quoted CSV field"))
+           (parse-quoted-field st q n (cons (sub st i q) acc)))))))
+
+  ;; Find end of unquoted CSV field up to delim, CR, LF, or EOF.
+  (def- scan-unquoted ((st str) (i i64) (n i64) (delim i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte st i)))
+        (if (or (fx= b delim) (fx= b 10) (fx= b 13)) i (scan-unquoted st (fx+ i 1) n delim)))))
+
+  ;; Parse fields of one CSV record from st[i..n), returning ((pvec str) . next-line-offset).
+  (def- parse-fields-loop ((st str) (i i64) (n i64) (delim i64) (acc (pvec str)))
+                          -> (res/Result (pair (pvec str) i64) s/DwErr)
+    (if (fx>= i n)
+      (res/Ok (cons (pvec-push acc "") n))
+      (let ((fres (if (fx= (byte st i) 34)
+                    (parse-quoted-field st (fx+ i 1) n nil)
+                    (let ((e (scan-unquoted st i n delim)))
+                      (res/Ok (cons (sub st i e) e))))))
+        (match fres
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (let ((acc1 (pvec-push acc (car pr)))
+                 (p (cdr pr)))
+             (cond
+               ((fx>= p n) (res/Ok (cons acc1 n)))
+               ((fx= (byte st p) delim) (parse-fields-loop st (fx+ p 1) n delim acc1))
+               ((fx= (byte st p) 13)
+                (res/Ok (cons acc1 (if (and (fx< (fx+ p 1) n) (fx= (byte st (fx+ p 1)) 10)) (fx+ p 2) (fx+ p 1)))))
+               ((fx= (byte st p) 10) (res/Ok (cons acc1 (fx+ p 1))))
+               (t (res/Err (s/DwErrCorrupt "unexpected character after quoted CSV field"))))))))))
+
+  ;; Parse a single CSV/TSV line with byte delimiter delim (44=comma, 9=tab).
+  (def dw-csv-parse-line ((line str) (delim i64)) -> (res/Result (pvec str) s/DwErr)
+    (match (parse-fields-loop line 0 (len line) delim (pvec-empty))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Parse signed decimal integer string into i64.
+  (def- parse-i64-str ((st str)) -> (res/Result i64 s/DwErr)
+    (let ((n (len st)))
+      (if (fx= n 0)
+        (res/Err (s/DwErrTypeError "empty integer cell"))
+        (let* ((neg (fx= (byte st 0) 45))
+               (start (if (or neg (fx= (byte st 0) 43)) 1 0)))
+          (if (fx>= start n)
+            (res/Err (s/DwErrTypeError (cat "invalid integer: " st)))
+            (parse-i64-digits st start n 0 neg))))))
+
+  ;; Accumulate signed decimal digits with 61-bit fixnum overflow checking (accumulates negative to cover DW-I61-MIN).
+  (def- parse-i64-digits ((st str) (i i64) (n i64) (acc i64) (neg bool)) -> (res/Result i64 s/DwErr)
+    (if (fx>= i n)
+      (res/Ok (if neg acc (fx- 0 acc)))
+      (let ((b (byte st i)))
+        (if (or (fx< b 48) (fx> b 57))
+          (res/Err (s/DwErrTypeError (cat "non-digit in integer: " st)))
+          (let ((d (fx- b 48))
+                (lim-q -115292150460684697)
+                (lim-r (if neg 6 5)))
+            (if (or (fx< acc lim-q) (and (fx= acc lim-q) (fx> d lim-r)))
+              (res/Err (s/DwErrOverflow (cat "integer overflow: " st)))
+              (parse-i64-digits st (fx+ i 1) n (fx- (fx* acc 10) d) neg)))))))
+
+  ;; Validate strict decimal float grammar: [+-]?(digits(.digits?)?|.digits)([eE][+-]?digits)?.
+  (def- valid-f64-str-p ((st str) (i i64) (n i64) (digits bool) (dot bool)
+                         (exp bool) (exp-digits bool) (allow-sign bool)) -> bool
+    (if (fx>= i n)
+      (and digits (or (not exp) exp-digits))
+      (let ((c (byte st i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (valid-f64-str-p st (fx+ i 1) n t dot exp (if exp t exp-digits) nil))
+          ((and (fx= c 46) (not dot) (not exp))
+           (valid-f64-str-p st (fx+ i 1) n digits t exp exp-digits nil))
+          ((and (or (fx= c 101) (fx= c 69)) digits (not exp))
+           (valid-f64-str-p st (fx+ i 1) n digits dot t nil t))
+          ((and (or (fx= c 43) (fx= c 45)) allow-sign)
+           (valid-f64-str-p st (fx+ i 1) n digits dot exp exp-digits nil))
+          (t nil)))))
+
+  ;; Parse validated decimal float string into exact IEEE-754 f64 (handles arbitrary leading fractional zeros & exponents).
+  (def- parse-f64-str ((st str)) -> (res/Result f64 s/DwErr)
+    (let ((n (len st)))
+      (cond
+        ((fx= n 0) (res/Err (s/DwErrTypeError "empty float cell")))
+        ((not (valid-f64-str-p st 0 n nil nil nil nil t))
+         (res/Err (s/DwErrTypeError (cat "invalid float: " st))))
+        (t
+         (let ((v (f64 st)))
+           (if (f64= (f64- v v) 0.0)
+             (res/Ok v)
+             (res/Err (s/DwErrTypeError (cat "invalid or non-finite float: " st)))))))))
+
+  ;; Parse signed decimal integer cell and enforce 32-bit signed range [-2147483648, 2147483647].
+  (def- parse-i32-cell ((cell str)) -> (res/Result s/DwVal s/DwErr)
+    (match (parse-i64-str cell)
+      ((res/Err e) (res/Err e))
+      ((res/Ok x)
+       (if (or (fx< x -2147483648) (fx> x 2147483647))
+         (res/Err (s/DwErrOverflow (cat "i32 out of range: " cell)))
+         (res/Ok (s/DwValI32 x))))))
+
+  ;; Parse one CSV cell according to DwColDef.
+  (def- parse-cell ((cd s/DwColDef) (cell str)) -> (res/Result s/DwVal s/DwErr)
+    (if (and (s/dwcoldef-nullable cd) (or (fx= (len cell) 0) (equal cell "NULL") (equal cell "\\N")))
+      (res/Ok (s/DwValNull))
+      (match (s/dwcoldef-type cd)
+        (s/DwI64 (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
+        (s/DwTsUs (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
+        ((s/DwDec64 sc) (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValDec64 x sc)))))
+        (s/DwI32 (parse-i32-cell cell))
+        (s/DwDate32 (parse-i32-cell cell))
+        (s/DwF64 (match (parse-f64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValF64 x)))))
+        (s/DwF32 (match (parse-f64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValF32 x)))))
+        (s/DwBool
+         (let ((lo (string-downcase cell)))
+           (cond
+             ((or (equal lo "true") (equal lo "1") (equal lo "t")) (res/Ok (s/DwValBool t)))
+             ((or (equal lo "false") (equal lo "0") (equal lo "f")) (res/Ok (s/DwValBool nil)))
+             (t (res/Err (s/DwErrTypeError (cat "invalid bool: " cell)))))))
+        (s/DwStrDict (res/Ok (s/DwValStr cell)))
+        (s/DwStrView (res/Ok (s/DwValStr cell)))
+        (s/DwBytes (res/Ok (s/DwValBytes cell)))
+        (_ (res/Err (s/DwErrUnsupported "CSV unsupported for composite ML column"))))))
+
+  ;; Convert string fields into typed row (pvec DwVal).
+  (def- parse-row-cells ((cols (pvec s/DwColDef)) (fields (pvec str)) (i i64) (n i64) (acc (pvec s/DwVal)))
+                        -> (res/Result (pvec s/DwVal) s/DwErr)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (match (parse-cell (pvec-ref cols i) (pvec-ref fields i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (parse-row-cells cols fields (fx+ i 1) n (pvec-push acc v))))))
+
+  ;; Parse all CSV rows from csv-str[pos..n) into a pvec of rows.
+  (def- parse-csv-rows-loop ((sc s/DwSchema) (csv-str str) (pos i64) (n i64) (delim i64)
+                             (acc (pvec (pvec s/DwVal)))) -> (res/Result (pvec (pvec s/DwVal)) s/DwErr)
+    (if (fx>= pos n)
+      (res/Ok acc)
+      (match (parse-fields-loop csv-str pos n delim (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((fields (car pr))
+               (nxt (cdr pr))
+               (ncols (s/dw-schema-col-count sc)))
+           (if (not (fx= (pvec-len fields) ncols))
+             (res/Err (s/DwErrCorrupt "CSV column count mismatch"))
+             (match (parse-row-cells (s/dwschema-cols sc) fields 0 ncols (pvec-empty))
+               ((res/Err e) (res/Err e))
+               ((res/Ok row) (parse-csv-rows-loop sc csv-str nxt n delim (pvec-push acc row))))))))))
+
+  ;; Parse RFC-4180 CSV/TSV text into a columnar DwTable according to schema sc.
+  (def dw-csv-parse-table ((sbbf-t i64-vec) (sc s/DwSchema) (csv-str str) (has-header bool) (delim i64))
+                          -> (res/Result c/DwTable s/DwErr)
+    (let* ((n (len csv-str))
+           (start-res (if (and has-header (fx> n 0))
+                        (match (parse-fields-loop csv-str 0 n delim (pvec-empty))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pr) (res/Ok (cdr pr))))
+                        (res/Ok 0))))
+      (match start-res
+        ((res/Err e) (res/Err e))
+        ((res/Ok p0)
+         (match (parse-csv-rows-loop sc csv-str p0 n delim (pvec-empty))
+           ((res/Err e) (res/Err e))
+           ((res/Ok rows) (res/Ok (c/dw-build-table-from-rows sbbf-t sc rows 0))))))))
+
+  ;; Escape a CSV cell if it contains delim, quotes, CR, or LF.
+  (def- csv-escape-cell ((st str) (delim i64)) -> str
+    (if (or (fx>= (bytes-find-byte st 0 delim) 0)
+            (fx>= (bytes-find-byte st 0 34) 0)
+            (fx>= (bytes-find-byte st 0 10) 0)
+            (fx>= (bytes-find-byte st 0 13) 0))
+      (cat "\"" (csv-double-quotes st 0 (len st) nil) "\"")
+      st))
+
+  ;; Double any '"' characters inside st.
+  (def- csv-double-quotes ((st str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((q (bytes-find-byte st i 34)))
+        (if (fx< q 0)
+          (bytes-concat (reverse (cons (sub st i n) acc)))
+          (csv-double-quotes st (fx+ q 1) n (cons "\"\"" (cons (sub st i q) acc)))))))
+
+  ;; Format header line from DwSchema.
+  (def- emit-header-loop ((cols (pvec s/DwColDef)) (i i64) (n i64) (dstr str) (delim i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons "\n" acc)))
+      (let* ((cell (csv-escape-cell (s/dwcoldef-name (pvec-ref cols i)) delim))
+             (acc1 (if (fx= i 0) (cons cell acc) (cons cell (cons dstr acc)))))
+        (emit-header-loop cols (fx+ i 1) n dstr delim acc1))))
+
+  ;; Format one row as CSV line.
+  (def- emit-row-loop ((row (pvec s/DwVal)) (i i64) (n i64) (dstr str) (delim i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons "\n" acc)))
+      (let* ((v (pvec-ref row i))
+             (raw (if (s/dw-val-null-p v) "" (s/dw-val-to-str v)))
+             (cell (csv-escape-cell raw delim))
+             (acc1 (if (fx= i 0) (cons cell acc) (cons cell (cons dstr acc)))))
+        (emit-row-loop row (fx+ i 1) n dstr delim acc1))))
+
+  ;; Format all rows into CSV string.
+  (def- emit-rows-loop ((rows (list (pvec s/DwVal))) (dstr str) (delim i64) (acc (list str))) -> str
+    (if (null rows)
+      (bytes-concat (reverse acc))
+      (emit-rows-loop (cdr rows) dstr delim
+                      (cons (emit-row-loop (car rows) 0 (pvec-len (car rows)) dstr delim nil) acc))))
+
+  ;; Emit a DwTable as RFC-4180 CSV/TSV text.
+  (def dw-csv-emit-table ((tbl c/DwTable) (with-header bool) (delim i64)) -> str
+    (let* ((sc (c/dwtable-schema tbl))
+           (dstr (bytes-byte delim))
+           (hdr (if with-header (emit-header-loop (s/dwschema-cols sc) 0 (s/dw-schema-col-count sc) dstr delim nil) ""))
+           (body (emit-rows-loop (re/dw-table->rows tbl) dstr delim nil)))
+      (cat hdr body))))

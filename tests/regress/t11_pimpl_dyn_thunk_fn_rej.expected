@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: pack-dyn receivers (t3 (fn (bool) list) list bool) and (t3 fn |(bool)| (list (list bool))) both generate __xat_dyn_w_t3z5ffnz5fzz28boolzz29z5flistz5flistz5fbool_w

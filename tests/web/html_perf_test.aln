@@ -1,0 +1,585 @@
+;;; tests/web/html_perf_test.aln -- Bit-exact equivalence suite for the fast web.html escapers, URL gate,
+;;; streaming SafeHtmlBuilder, direct-streaming table page renderer and part-by-part SafeHtml streaming
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/html_perf_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/html_perf_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --gc-size 65536 --file tests/web/html_perf_test.aln --run main
+;;; Every fast path is compared against byte-at-a-time reference escapers defined here, against the HtmlNode tree
+;;; renderer, and against the unchanged html-safe-url allowlist. main returns 42 when every check passes.
+
+(import web.html :as wh)
+(import web.html_escape :as whe)
+
+;; Fail loudly with a descriptive message if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; ---------------------------------------------------------------------------
+;; Byte-at-a-time reference escapers (independent of the module's fast paths)
+;; ---------------------------------------------------------------------------
+
+;; Reference entity for byte b in text/attribute context, or "" when b is not special.
+(def- ref-entity ((b i64)) -> str
+  (cond
+    ((fx= b 38) "&amp;")
+    ((fx= b 60) "&lt;")
+    ((fx= b 62) "&gt;")
+    ((fx= b 34) "&quot;")
+    ((fx= b 39) "&#x27;")
+    (t "")))
+
+;; Reference text escaper: one byte per step, entity or the byte itself.
+(def- ref-text-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (e (ref-entity b)))
+      (if (fx> (len e) 0)
+        (ref-text-loop s (fx+ i 1) (strbuf-push-str! sb e))
+        (ref-text-loop s (fx+ i 1) (strbuf-push-byte! sb b))))))
+
+;; Reference text escaping of s.
+(def- ref-text ((s str)) -> str
+  (ref-text-loop s 0 (strbuf-new 16)))
+
+;; Reference attribute escaper: drops C0/DEL bytes, escapes the 5 specials, copies everything else.
+(def- ref-attr-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (let* ((b (byte s i))
+           (e (ref-entity b)))
+      (cond
+        ((or (fx<= b 31) (fx= b 127)) (ref-attr-loop s (fx+ i 1) sb))
+        ((fx> (len e) 0) (ref-attr-loop s (fx+ i 1) (strbuf-push-str! sb e)))
+        (t (ref-attr-loop s (fx+ i 1) (strbuf-push-byte! sb b)))))))
+
+;; Reference attribute escaping of s.
+(def- ref-attr ((s str)) -> str
+  (ref-attr-loop s 0 (strbuf-new 16)))
+
+;; Reference href value: the unchanged html-safe-url allowlist, then attribute escaping.
+(def- ref-href ((u str)) -> str
+  (ref-attr (wh/html-safe-url u)))
+
+;; ---------------------------------------------------------------------------
+;; Input generators
+;; ---------------------------------------------------------------------------
+
+;; String made of the given byte values (string literals cannot spell raw non-ASCII or control bytes).
+(def- bs ((xs (list i64))) -> str
+  (strbuf-to-str (bs-loop xs (strbuf-new 8))))
+
+;; Push each byte of xs.
+(def- bs-loop ((xs (list i64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (bs-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; UTF-8 sample: e-acute, U+2028, an emoji and i-diaeresis.
+(def- utf8-sample () -> str
+  (cat "caf" (bs (list 195 169)) " " (bs (list 226 128 168)) " " (bs (list 240 159 152 128)) " na" (bs (list 195 175)) "ve"))
+
+;; n copies of string s.
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Deterministic pseudo-random string of n bytes drawn from alphabet a (LCG seeded by seed).
+(def- rand-str ((a str) (seed i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((nx (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (rand-str a nx (fx- n 1) (strbuf-push-byte! sb (byte a (fxmod (fxshr nx 8) (len a))))))))
+
+;; All 256 byte values in order.
+(def- all-bytes ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 256) (strbuf-to-str sb) (all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+;; Hand-picked edge cases: empty, every special alone/doubled/alternating, UTF-8, controls, XSS payloads, long spans.
+(def- edge-cases () -> (list str)
+  (list "" "&" "<" ">" "\"" "'" "&&" "<<>>" "a&b<c>d\"e'f" "&<>\"'" "x&y" "&x" "x&"
+        "plain ascii text" (utf8-sample) "tab\tnew\nline\rcr" (cat "del" (bs (list 127)) "byte")
+        "<script>alert(1)</script>" "\"><img src=x onerror=alert(1)>" "'-alert(1)-'" "</title><script>x</script>"
+        "javascript:alert(1)" "java\tscript:alert(1)" "JaVaScRiPt:alert(1)" "data:text/html,<b>x</b>"
+        "User <301> & \"quote\" 'x'" (rep-str "abcdefgh" 1250 (strbuf-new 10000))
+        (rep-str "&<" 500 (strbuf-new 4500)) (cat (rep-str "z" 4095 (strbuf-new 4096)) "&")
+        (cat "<" (rep-str "q" 63 (strbuf-new 64))) (all-bytes 0 (strbuf-new 256))))
+
+;; URL edge cases for the href gate.
+(def- url-cases () -> (list str)
+  (list "" "https://example.com/u/1" "HTTPS://EXAMPLE.COM/" "http://x.test/a?b=1&c=<2>" "mailto:a@b.test"
+        "/local/path" "/" "//evil.test/x" "/\\evil.test" "./rel" "../up" "#frag" "?q=1&r='x'"
+        "javascript:alert(1)" "java\tscript:alert(1)" "JAVASCRIPT:alert(1)" " javascript:alert(1)"
+        "data:text/html,x" "vbscript:x" (cat "https://ex.test/" (bs (list 127))) "https://ex.test/a\\b" (cat "https://ex.test/" (bs (list 0)))
+        (cat "https://ex.test/" (utf8-sample)) "https://ex.test/\"onmouseover=x" "https://ex.test/'><svg>" "relative/path"
+        (cat "https://example.com/" (rep-str "abc" 400 (strbuf-new 1200)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Escapers versus the byte-at-a-time references
+;; ---------------------------------------------------------------------------
+
+;; Every string in xs escapes identically through the fast and reference text/attribute escapers.
+(def- escapes-match-p ((xs (list str))) -> bool
+  (if (null xs)
+    t
+    (let ((s (car xs)))
+      (and (chk (cat "text-escape: " (wh/html-escape-text s)) (equal (wh/html-escape-text s) (ref-text s)))
+           (chk (cat "attr-escape: " (wh/html-escape-attr s)) (equal (wh/html-escape-attr s) (ref-attr s)))
+           (chk "strbuf-text" (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-new 0) s)) (ref-text s)))
+           (escapes-match-p (cdr xs))))))
+
+;; Random strings over a special-heavy alphabet and over all 256 bytes, n strings of growing length.
+(def- random-cases ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (random-cases (fx+ i 1) n
+      (cons (rand-str (cat "ab&<>\"' \t" (bs (list 127 195 169)) "z0") (fx+ i 7) (fx* i 3) (strbuf-new 8))
+            (cons (rand-str (all-bytes 0 (strbuf-new 256)) (fx+ i 99) (fx* i 5) (strbuf-new 8)) acc)))))
+
+;; Escapers: edge cases plus 400 random strings.
+(def- test-escapers () -> bool
+  (and (escapes-match-p (edge-cases))
+       (escapes-match-p (random-cases 0 200 nil))
+       (chk "clean-identity" (equal (wh/html-escape-text "hello world") "hello world"))
+       (chk "all-five" (equal (wh/html-escape-text "&<>\"'") "&amp;&lt;&gt;&quot;&#x27;"))))
+
+;; Lowercase filler of n bytes cycling over "abcdefghij".
+(def- filler ((n i64)) -> str
+  (rand-str "abcdefghij" n n (strbuf-new 8)))
+
+;; Strings of every length 0..23 with byte c at every position (and once more at the end), covering each 7-byte
+;; word offset, the overlapped tail re-read and the output-word spill of the word-at-a-time escaper.
+(def- placed-cases ((c str) (n i64) (pos i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx> n 23) acc)
+    ((fx> pos n) (placed-cases c (fx+ n 1) 0 acc))
+    (t
+     (let ((s (cat (filler pos) c (filler (fx- n pos)))))
+       (placed-cases c n (fx+ pos 1) (cons s (cons (cat s c) acc)))))))
+
+;; Clean runs of 0..40 bytes between specials, so bulk-copied word runs (3+ clean words) start and end at every
+;; alignment and after every pending output-word length.
+(def- run-cases ((k i64) (acc (list str))) -> (list str)
+  (if (fx> k 40)
+    acc
+    (run-cases (fx+ k 1)
+      (cons (cat "<" (filler k) "&" (filler (fx+ k 3)) "\"")
+            (cons (cat (filler k) "#" (filler k) "'" (filler (fx* k 2)))
+                  (cons (cat "&quot;" (filler k) "#" (rep-str "#" (fxmod k 9) (strbuf-new 8)) (filler k)) acc))))))
+
+;; SIMD boundary cases (15/16/17/23/24/25/31/32/33/63/64/65 B) covering UTF-8 skip fallback, NUL, C0, DEL,
+;; backslash, "#", and leading/trailing/adjacent HTML specials in all relative orders.
+(def- simd-boundary-cases () -> (list str)
+  (let ((u8 (rep-str (bs (list 195 169)) 6 (strbuf-new 16)))
+        (del (bs (list 127)))
+        (nul (bs (list 0)))
+        (c0 (bs (list 1 9 31))))
+    (list (cat nul (filler 40)) (cat del (filler 40)) (cat (filler 31) nul) (cat (filler 31) del)
+          (cat (filler 32) nul) (cat (filler 32) del) (cat (filler 63) "<") (cat (filler 64) ">")
+          (cat (filler 65) "&") (cat u8 (filler 32)) (cat u8 (filler 32) nul (filler 8) del)
+          (cat u8 (filler 32) del (filler 8) nul) (cat (filler 20) u8 del "<" c0 u8 (filler 20))
+          (cat (filler 15) "&#<'\"" (filler 15)) (cat (filler 16) "\"'&<>" (filler 16))
+          (cat (filler 24) "<>&\"'" (filler 24)) (cat (filler 32) "####" del "####" c0 "####<" (filler 32))
+          (cat (rep-str "\\" 6 (strbuf-new 8)) (filler 40) del)
+          (cat (rep-str "\\" 6 (strbuf-new 8)) (filler 40) nul))))
+
+;; Word-at-a-time and SIMD escaper corner cases: every special, NUL, DEL, and "#" at every position of short
+;; strings, clean runs of every length, SIMD boundary spans, and appends after existing builder content.
+(def- test-escaper-words () -> bool
+  (and (escapes-match-p (placed-cases "&" 0 0 nil))
+       (escapes-match-p (placed-cases "<" 0 0 nil))
+       (escapes-match-p (placed-cases ">" 0 0 nil))
+       (escapes-match-p (placed-cases "\"" 0 0 nil))
+       (escapes-match-p (placed-cases "'" 0 0 nil))
+       (escapes-match-p (placed-cases "#" 0 0 nil))
+       (escapes-match-p (placed-cases (bs (list 0)) 0 0 nil))
+       (escapes-match-p (placed-cases (bs (list 127)) 0 0 nil))
+       (escapes-match-p (placed-cases (bs (list 195 169)) 0 0 nil))
+       (escapes-match-p (run-cases 0 nil))
+       (escapes-match-p (simd-boundary-cases))
+       (chk "hash-only" (equal (wh/html-escape-text "########") "########"))
+       (chk "after-prefix"
+            (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 4) "pre:") "a<b"))
+                   "pre:a&lt;b"))))
+
+;; Linear-scaling regression for dense DEL (0x7F) and C0 (<= 31) attribute spans (64 KB and 512 KB, plus UTF-8 SWAR fallback).
+(def- test-attr-linear-scaling () -> bool
+  (let* ((a32 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (del-blk (rep-str (cat "a" (bs (list 127))) 32 (strbuf-new 64)))
+         (c0-blk (rep-str (cat "a" (bs (list 1))) 32 (strbuf-new 64)))
+         (alt-blk (rep-str (cat "a" (bs (list 127)) "b" (bs (list 1))) 16 (strbuf-new 64)))
+         (ab32 (rep-str "ab" 16 (strbuf-new 32)))
+         (u8-ch (bs (list 195 169)))
+         (u8-blk (rep-str u8-ch 16 (strbuf-new 32)))
+         (u8-del-blk (rep-str (cat u8-ch (bs (list 127))) 16 (strbuf-new 48)))
+         (u8-c0-blk (rep-str (cat u8-ch (bs (list 1))) 16 (strbuf-new 48)))
+         (del-64k (rep-str del-blk 1024 (strbuf-new 65536)))
+         (del-512k (rep-str del-blk 8192 (strbuf-new 524288)))
+         (c0-64k (rep-str c0-blk 1024 (strbuf-new 65536)))
+         (c0-512k (rep-str c0-blk 8192 (strbuf-new 524288)))
+         (want-32k (rep-str a32 1024 (strbuf-new 32768)))
+         (want-256k (rep-str a32 8192 (strbuf-new 262144)))
+         (u8-del-64k (rep-str u8-del-blk 1366 (strbuf-new 65568)))
+         (u8-c0-64k (rep-str u8-c0-blk 1366 (strbuf-new 65568)))
+         (want-u8 (rep-str u8-blk 1366 (strbuf-new 43712)))
+         (alt-64k (cat (rep-str alt-blk 1024 (strbuf-new 65536)) "<"))
+         (want-alt (cat (rep-str ab32 1024 (strbuf-new 32768)) "&lt;")))
+    (and (chk "attr-del-64k" (equal (wh/html-escape-attr del-64k) want-32k))
+         (chk "attr-del-512k" (equal (wh/html-escape-attr del-512k) want-256k))
+         (chk "sb-attr-del-512k" (equal (strbuf-to-str (wh/strbuf-push-html-attr! (strbuf-new 262144) del-512k)) want-256k))
+         (chk "uid-del-64k" (equal (strbuf-to-str (whe/strbuf-push-user-id! (strbuf-new 32770) del-64k)) (cat "u-" want-32k)))
+         (chk "attr-c0-64k" (equal (wh/html-escape-attr c0-64k) want-32k))
+         (chk "attr-c0-512k" (equal (wh/html-escape-attr c0-512k) want-256k))
+         (chk "sb-attr-c0-512k" (equal (strbuf-to-str (wh/strbuf-push-html-attr! (strbuf-new 262144) c0-512k)) want-256k))
+         (chk "attr-u8-del-64k" (equal (wh/html-escape-attr u8-del-64k) want-u8))
+         (chk "attr-u8-c0-64k" (equal (wh/html-escape-attr u8-c0-64k) want-u8))
+         (chk "attr-alt-special-64k" (equal (wh/html-escape-attr alt-64k) want-alt)))))
+
+;; Scheme word compares and SIMD URL boundary checks (UTF-8 skips + DEL/C0/backslash + "#" + specials).
+(def- test-url-schemes () -> bool
+  (let ((u8 (rep-str (bs (list 195 169)) 6 (strbuf-new 16)))
+        (del (bs (list 127)))
+        (nul (bs (list 0))))
+    (urls-match-p (list "http" "http:" "http:/" "http://" "https" "https:" "https:/" "https://" "https:/x"
+                        "http:/x" "httpx://y" "httpsx://y" "http//x" "https//x" "hTtp://x" "HTTPS://x"
+                        "http://x" "https://x" "http:///" "https:///" "mailto:" "MAILTO:x"
+                        (cat "https://example.com/" u8 "/" (filler 32) "#frag&a=1")
+                        (cat "https://example.com/" u8 "/" (filler 32) del)
+                        (cat "https://example.com/" u8 "/" (filler 32) nul)
+                        (cat "https://example.com/" u8 "/" (filler 32) "\\x")))))
+
+;; ---------------------------------------------------------------------------
+;; 2. URL gate versus html-safe-url + attribute escaping
+;; ---------------------------------------------------------------------------
+
+;; Every URL renders as href exactly like the reference gate.
+(def- urls-match-p ((us (list str))) -> bool
+  (if (null us)
+    t
+    (let* ((u (car us))
+           (got (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) u)))
+           (tree (wh/html-render (wh/h-el 'a (list (wh/AUrl 'href u)) nil))))
+      (and (chk (cat "safe-url: " got) (equal got (ref-href u)))
+           (chk (cat "tree-href: " tree) (equal tree (cat "<a href=\"" (ref-href u) "\"></a>")))
+           (urls-match-p (cdr us))))))
+
+;; Prefix every string in xs with p (order is not significant).
+(def- prefix-all ((p str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (prefix-all p (cdr xs) (cons (cat p (car xs)) acc))))
+
+;; URL gate cases, including javascript: blocking and random URLs with an https:// prefix.
+(def- test-urls () -> bool
+  (and (urls-match-p (url-cases))
+       (urls-match-p (prefix-all "https://e.test/" (random-cases 0 120 nil) nil))
+       (chk "js-blocked" (equal (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) "javascript:alert(1)"))
+                                "#blocked-url"))
+       (chk "tab-js-blocked" (equal (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) "java\tscript:x"))
+                                    "#blocked-url"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Table page versus the HtmlNode tree
+;; ---------------------------------------------------------------------------
+
+;; Tree rows for uids base+i .. base+count-1, mirroring the streaming renderer.
+(def- tree-rows ((i i64) (count i64) (base i64) (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+                 (link-text str) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
+  (if (fx>= i count)
+    (reverse acc)
+    (let ((uid (fx+ base i)))
+      (tree-rows (fx+ i 1) count base name-fn url-fn link-text
+        (cons (wh/h-el 'tr nil
+                (list (wh/h-el 'td nil (list (wh/h-text (str uid))))
+                      (wh/h-el 'td nil (list (wh/h-text (funcall name-fn uid))))
+                      (wh/h-el 'td nil (list (wh/h-el 'a (list (wh/AUrl 'href (funcall url-fn uid)))
+                                               (list (wh/h-text link-text)))))))
+              acc)))))
+
+;; The same page as an HtmlNode tree, prefixed with the doctype.
+(def- tree-page ((title str) (base i64) (count i64) (name-fn (fn (i64) str !pure)) (url-fn (fn (i64) str !pure))
+                 (link-text str)) -> str
+  (cat "<!doctype html>"
+       (wh/html-render
+         (wh/h-el 'html nil
+           (list (wh/h-el 'head nil (list (wh/h-el 'title nil (list (wh/h-text title)))))
+                 (wh/h-el 'body nil
+                   (list (wh/h-el 'table nil
+                           (list (wh/h-el 'tbody nil (tree-rows 0 count base name-fn url-fn link-text nil)))))))))))
+
+;; W4 benchmark page pg: streaming output equals the tree output and the known first row.
+(def- w4-page-ok-p ((pg i64)) -> bool
+  (let* ((base (fx* pg 100))
+         (title (cat "Page " (str pg)))
+         (fast (wh/safehtml-bytes
+                 (wh/html-render-table-page-safe title base 100
+                   (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+                   (lambda ((uid i64)) -> str
+                     (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+                   "profile")))
+         (slow (tree-page title base 100
+                 (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+                 (lambda ((uid i64)) -> str
+                   (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+                 "profile")))
+    (chk (cat "w4-page-" (str pg)) (equal fast slow))))
+
+;; Adversarial table page: hostile title, names, URLs and link text, negative uids, 0 and 1 rows.
+(def- adversarial-page-ok-p ((count i64) (base i64)) -> bool
+  (let* ((title "</title><script>alert('t')</script>&")
+         (link "<b>\"go\"</b> & 'x'")
+         (fast (wh/safehtml-bytes
+                 (wh/html-render-table-page-safe title base count
+                   (lambda ((uid i64)) -> str (cat "\"><img src=x onerror=alert(" (str uid) ")> " (utf8-sample)))
+                   (lambda ((uid i64)) -> str
+                     (if (fx= (fxand uid 1) 0) "JaVaScRiPt:alert(1)" (cat "/u/" (str uid) "?a=1&b='<x>'")))
+                   link)))
+         (slow (tree-page title base count
+                 (lambda ((uid i64)) -> str (cat "\"><img src=x onerror=alert(" (str uid) ")> " (utf8-sample)))
+                 (lambda ((uid i64)) -> str
+                   (if (fx= (fxand uid 1) 0) "JaVaScRiPt:alert(1)" (cat "/u/" (str uid) "?a=1&b='<x>'")))
+                 link)))
+    (chk (cat "adversarial-page-" (str count) "-" (str base)) (equal fast slow))))
+
+;; Table page checks.
+(def- test-table () -> bool
+  (let ((p3 (wh/safehtml-bytes
+              (wh/html-render-table-page-safe "Page 3" 300 1
+                (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+                (lambda ((uid i64)) -> str "java\tscript:alert(1)")
+                "profile"))))
+    (and (w4-page-ok-p 0) (w4-page-ok-p 3) (w4-page-ok-p 99) (w4-page-ok-p 12345)
+         (adversarial-page-ok-p 0 0) (adversarial-page-ok-p 1 5) (adversarial-page-ok-p 37 -20)
+         (adversarial-page-ok-p -3 0)
+         (chk "w4-known-row"
+              (equal p3 (cat "<!doctype html><html><head><title>Page 3</title></head><body><table><tbody>"
+                             "<tr><td>300</td><td>User &lt;300&gt; &amp; &quot;quote&quot; &#x27;x&#x27;</td>"
+                             "<td><a href=\"#blocked-url\">profile</a></td></tr></tbody></table></body></html>"))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. SafeHtmlBuilder versus the HtmlNode tree
+;; ---------------------------------------------------------------------------
+
+;; One SafeHtmlBuilder call, so builder scripts can be written as plain lists.
+(data Op
+  (OpOpen (tag sym))
+  (OpAttr (name sym) (val str))
+  (OpUrl (name sym) (url str))
+  (OpId (val str))
+  (OpEnd)
+  (OpText (s str))
+  (OpInt (i i64))
+  (OpClose))
+
+;; Apply one op to the builder.
+(def- run-op ((b wh/SafeHtmlBuilder) (op Op)) -> wh/SafeHtmlBuilder
+  (match op
+    ((OpOpen t0) (wh/html-sb-open b t0))
+    ((OpAttr n v) (wh/html-sb-attr b n v))
+    ((OpUrl n u) (wh/html-sb-attr-url b n u))
+    ((OpId v) (wh/html-sb-attr-id b v))
+    ((OpEnd) (wh/html-sb-end-open b))
+    ((OpText t1) (wh/html-sb-text b t1))
+    ((OpInt i) (wh/html-sb-int b i))
+    ((OpClose) (wh/html-sb-close b))))
+
+;; Apply ops in order.
+(def- run-ops ((b wh/SafeHtmlBuilder) (ops (list Op))) -> wh/SafeHtmlBuilder
+  (if (null ops) b (run-ops (run-op b (car ops)) (cdr ops))))
+
+;; A builder script renders exactly like the tree rendering of the same structure.
+(def- same-p ((label str) (ops (list Op)) (tree wh/HtmlNode)) -> bool
+  (let ((got (wh/safehtml-bytes (wh/html-sb-finish (run-ops (wh/html-builder-new) ops))))
+        (want (wh/html-render tree)))
+    (chk (cat "builder-" label ": " got " vs " want) (equal got want))))
+
+;; URL used in row i of the builder table.
+(def- row-url ((i i64)) -> str
+  (if (fx= (fxand i 3) 0) "javascript:alert(1)" (cat "https://e.test/" (str i))))
+
+;; Builder ops for W4-style table rows i..n-1 (built back to front).
+(def- builder-rows ((i i64) (n i64) (acc (list Op))) -> (list Op)
+  (if (fx>= i n)
+    acc
+    (builder-rows i (fx- n 1)
+      (append (list (OpOpen 'tr) (OpOpen 'td) (OpInt (fx- n 1)) (OpClose)
+                    (OpOpen 'td) (OpText (cat "User <" (str (fx- n 1)) "> & \"q\" 'x'")) (OpClose)
+                    (OpOpen 'td) (OpOpen 'a) (OpUrl 'href (row-url (fx- n 1))) (OpText "profile") (OpClose) (OpClose)
+                    (OpClose))
+              acc))))
+
+;; Tree rows matching builder-rows.
+(def- builder-tree-rows ((i i64) (n i64) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
+  (if (fx>= i n)
+    (reverse acc)
+    (builder-tree-rows (fx+ i 1) n
+      (cons (wh/h-el 'tr nil
+              (list (wh/h-el 'td nil (list (wh/h-text (str i))))
+                    (wh/h-el 'td nil (list (wh/h-text (cat "User <" (str i) "> & \"q\" 'x'"))))
+                    (wh/h-el 'td nil (list (wh/h-el 'a (list (wh/AUrl 'href (row-url i))) (list (wh/h-text "profile")))))))
+            acc))))
+
+;; Attribute rules: escaping, u- ids, dropped event/style attributes, DOM-clobbering names.
+(def- test-builder-attrs () -> bool
+  (and
+    (same-p "attrs"
+            (list (OpOpen 'div) (OpAttr 'class "a\"b<c>'d&e") (OpId "main") (OpAttr 'onclick "alert(1)") (OpAttr 'style "x")
+                  (OpText "hi & bye") (OpClose))
+            (wh/h-el 'div (list (wh/AAttr 'class "a\"b<c>'d&e") (wh/AAttr 'id "main") (wh/AAttr 'onclick "alert(1)")
+                                (wh/AAttr 'style "x"))
+              (list (wh/h-text "hi & bye"))))
+    (same-p "id-clobber"
+            (list (OpOpen 'form) (OpAttr 'name (cat "location" (bs (list 1)))) (OpId "aw-x") (OpClose))
+            (wh/h-el 'form (list (wh/AAttr 'name (cat "location" (bs (list 1)))) (wh/AAttr 'id "aw-x")) nil))
+    (same-p "url-attrs"
+            (list (OpOpen 'a) (OpUrl 'href "java\tscript:alert(1)") (OpUrl 'onclick "/x") (OpText "x") (OpClose)
+                  (OpOpen 'a) (OpUrl 'href "/ok?a=1&b='2'") (OpClose))
+            (wh/h-frag (list (wh/h-el 'a (list (wh/AUrl 'href "java\tscript:alert(1)") (wh/AUrl 'onclick "/x"))
+                               (list (wh/h-text "x")))
+                             (wh/h-el 'a (list (wh/AUrl 'href "/ok?a=1&b='2'")) nil))))
+    (same-p "uppercase-tag"
+            (list (OpOpen 'DIV) (OpAttr 'CLASS "k") (OpClose))
+            (wh/h-el 'DIV (list (wh/AAttr 'CLASS "k")) nil))))
+
+;; Structure rules: void and RCDATA elements, dropped tags, auto-close, stray closes and a 50-row table.
+(def- test-builder-structure () -> bool
+  (and
+    (same-p "void"
+            (list (OpOpen 'p) (OpText "a") (OpOpen 'br) (OpClose) (OpOpen 'img) (OpUrl 'src "/i.png") (OpAttr 'alt "<x>") (OpEnd)
+                  (OpText "b") (OpClose))
+            (wh/h-el 'p nil (list (wh/h-text "a") (wh/h-el 'br nil nil)
+                                  (wh/h-el 'img (list (wh/AUrl 'src "/i.png") (wh/AAttr 'alt "<x>")) nil)
+                                  (wh/h-text "b"))))
+    (same-p "rcdata"
+            (list (OpOpen 'title) (OpText "</title><script>") (OpOpen 'b) (OpText "dropped") (OpClose) (OpText "&end") (OpClose))
+            (wh/h-el 'title nil (list (wh/h-text "</title><script>") (wh/h-el 'b nil (list (wh/h-text "dropped")))
+                                      (wh/h-text "&end"))))
+    (same-p "dropped-tag"
+            (list (OpOpen 'div) (OpOpen 'script) (OpAttr 'class "x") (OpText "alert(1)") (OpOpen 'span) (OpClose) (OpClose)
+                  (OpText "after") (OpClose))
+            (wh/h-el 'div nil (list (wh/h-el 'script nil (list (wh/h-text "alert(1)") (wh/h-el 'span nil nil)))
+                                    (wh/h-text "after"))))
+    (same-p "auto-close"
+            (list (OpOpen 'ul) (OpOpen 'li) (OpText "x") (OpOpen 'em))
+            (wh/h-el 'ul nil (list (wh/h-el 'li nil (list (wh/h-text "x") (wh/h-el 'em nil nil))))))
+    (same-p "table-50"
+            (append (list (OpOpen 'table) (OpOpen 'tbody)) (builder-rows 0 50 nil))
+            (wh/h-el 'table nil (list (wh/h-el 'tbody nil (builder-tree-rows 0 50 nil)))))
+    (same-p "stray-close" (list (OpClose) (OpText "<&>") (OpClose)) (wh/h-text "<&>"))
+    (chk "builder-empty" (equal (wh/safehtml-bytes (wh/html-sb-finish (wh/html-builder-new))) ""))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Part-by-part streaming (safehtml-part-count / safehtml-push-part!)
+;; ---------------------------------------------------------------------------
+
+;; Append parts k..n-1 of doc one call at a time, the way a streaming serializer does.
+(def- push-parts ((doc wh/SafeHtml) (k i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= k n) (strbuf-to-str sb) (push-parts doc (fx+ k 1) n (wh/safehtml-push-part! sb doc k))))
+
+;; Streamed parts of doc, appended after a non-empty prefix (so parts never assume an empty buffer), equal the
+;; complete document; out-of-range parts append nothing.
+(def- parts-ok-p ((label str) (doc wh/SafeHtml)) -> bool
+  (let* ((n (wh/safehtml-part-count doc))
+         (whole (wh/safehtml-bytes doc))
+         (pre "PRE")
+         (got (push-parts doc 0 n (strbuf-push-str! (strbuf-new 8) pre))))
+    (and (chk (cat label "-concat") (equal got (cat pre whole)))
+         (chk (cat label "-stable") (equal (wh/safehtml-bytes doc) whole))
+         (chk (cat label "-oob-neg") (equal (strbuf-to-str (wh/safehtml-push-part! (strbuf-new 4) doc -1)) ""))
+         (chk (cat label "-oob-n") (equal (strbuf-to-str (wh/safehtml-push-part! (strbuf-new 4) doc n)) "")))))
+
+;; Table page with count rows of the W4 cell functions.
+(def- w4-doc ((count i64) (base i64)) -> wh/SafeHtml
+  (wh/html-render-table-page-safe (cat "Page <" (str base) ">") base count
+    (lambda ((uid i64)) -> str (cat "User <" (str uid) "> & \"quote\" 'x'"))
+    (lambda ((uid i64)) -> str
+      (if (fx= (fxand (fx- uid base) 7) 0) "java\tscript:alert(1)" (cat "https://example.com/u/" (str uid))))
+    "pro<file>"))
+
+;; Part counts and concatenation for 0..9 rows (every group remainder), W4 and large pages, plus finished documents.
+(def- test-parts () -> bool
+  (and (parts-ok-p "rows-0" (w4-doc 0 0)) (parts-ok-p "rows-1" (w4-doc 1 7)) (parts-ok-p "rows-2" (w4-doc 2 7))
+       (parts-ok-p "rows-3" (w4-doc 3 7)) (parts-ok-p "rows-4" (w4-doc 4 7)) (parts-ok-p "rows-5" (w4-doc 5 7))
+       (parts-ok-p "rows-8" (w4-doc 8 7)) (parts-ok-p "rows-9" (w4-doc 9 7)) (parts-ok-p "rows-100" (w4-doc 100 300))
+       (parts-ok-p "rows-401" (w4-doc 401 -50)) (parts-ok-p "rows-neg" (w4-doc -5 0))
+       (chk "parts-count-0" (fx= (wh/safehtml-part-count (w4-doc 0 0)) 2))
+       (chk "parts-count-4" (fx= (wh/safehtml-part-count (w4-doc 4 0)) 3))
+       (chk "parts-count-5" (fx= (wh/safehtml-part-count (w4-doc 5 0)) 4))
+       (chk "parts-count-100" (fx= (wh/safehtml-part-count (w4-doc 100 0)) 27))
+       (chk "parts-count-tree" (fx= (wh/safehtml-part-count (wh/html-render-safe (wh/h-text "<x>"))) 1))
+       (parts-ok-p "tree" (wh/html-render-safe (wh/h-el 'p nil (list (wh/h-text "a<b>&")))))
+       (parts-ok-p "builder-empty" (wh/html-sb-finish (wh/html-builder-new)))
+       (parts-ok-p "builder" (wh/html-sb-finish (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'b) "x&y")))))
+
+;; ---------------------------------------------------------------------------
+;; Direct documents: html-dx-render against the builder fold on adversarial programs
+;; ---------------------------------------------------------------------------
+
+;; Program code character of tag or attribute code c.
+(def- pc ((c i64)) -> str (wh/html-prog-char c))
+
+;; Direct-program "o" T opening tag t0.
+(def- dx-o ((t0 sym)) -> str (cat "o" (pc (wh/html-prog-tag-code t0))))
+
+;; Direct-program "a" A H plain attribute nm = strs[h].
+(def- dx-a ((nm sym) (h i64)) -> str (cat "a" (pc (wh/html-prog-attr-code nm)) (pc h)))
+
+;; Bytes of direct program prog rendered over one root frame.
+(def- dx-run ((prog str) (strs (vec str)) (kids (vec wh/DxKid))) -> str
+  (wh/safehtml-bytes (wh/html-dx-render prog (wh/html-dx-frame strs kids) 512)))
+
+;; Bytes of the sealed builder fold b.
+(def- fold ((b wh/SafeHtmlBuilder)) -> str (wh/safehtml-bytes (wh/html-sb-finish b)))
+
+;; A frame nested d repeats deep around inner (kid 0 of every outer frame repeats its body once).
+(def- dx-nest-frame ((d i64) (inner wh/DxFrame)) -> wh/DxFrame
+  (if (fx<= d 0) inner (dx-nest-frame (fx- d 1) (wh/html-dx-frame (vec) (vec (wh/DxRep (list inner)))))))
+
+;; d nested "[" 0 repeats around the inline text "x".
+(def- dx-nest-prog ((d i64)) -> str
+  (cat (rep-str "[#" d (strbuf-new (fx* 2 d))) "x#$x" (rep-str "]" d (strbuf-new d))))
+
+;; Bytes of the d-deep nested repeat program over its matching nested frames.
+(def- dx-nest-run ((d i64)) -> str
+  (wh/safehtml-bytes (wh/html-dx-render (dx-nest-prog d) (dx-nest-frame d (wh/html-dx-frame (vec) (vec))) 512)))
+
+;; Embed refusal/acceptance on a pending start tag, out-of-range attribute operands outside a pending tag and the
+;; repeat nesting cap all match the builder fold (or fail closed to the empty document).
+(def- test-dx-adversarial () -> bool
+  (let* ((root (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-open (wh/html-builder-new) 'html))))
+         (frag (wh/html-sb-finish (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'span) "ok")))
+         (br (wh/html-sb-open (wh/html-builder-new) 'br))
+         (div (wh/html-sb-open (wh/html-builder-new) 'div))
+         (p1 (cat (dx-o 'br) "m#" (dx-a 'class 0) "e"))
+         (p2 (cat (dx-o 'div) "m#" (dx-a 'class 0) "s" (pc (wh/html-prog-attr-code 'title)) "#$y" "t$" "c"))
+         (p3 (cat (dx-o 'div) "m#m$" (dx-a 'class 0) "e"))
+         (oob (cat (dx-o 'div) "e" (dx-a 'class 0) "c"))
+         (two (vec "x" "hi")))
+    (and
+      (chk "dx-refused-embed-keeps-pending-br"
+        (and (equal (dx-run p1 (vec "x") (vec (wh/DxDoc root))) "<br class=\"x\">")
+             (equal (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed br root) 'class "x"))) "<br class=\"x\">")))
+      (chk "dx-accepted-embed-seals-pending-br"
+        (equal (dx-run p1 (vec "x") (vec (wh/DxDoc frag)))
+               (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed br frag) 'class "x")))))
+      (chk "dx-refused-embed-pending-div"
+        (equal (dx-run p2 two (vec (wh/DxDoc root)))
+               (fold (wh/html-sb-close (wh/html-sb-text (wh/html-sb-attr (wh/html-sb-attr (wh/html-sb-embed div root) 'class "x")
+                                                                         'title "y") "hi")))))
+      (chk "dx-accepted-embed-pending-div"
+        (equal (dx-run p2 two (vec (wh/DxDoc frag)))
+               (fold (wh/html-sb-close (wh/html-sb-text (wh/html-sb-attr (wh/html-sb-attr (wh/html-sb-embed div frag) 'class "x")
+                                                                         'title "y") "hi")))))
+      (chk "dx-refused-then-accepted-embed"
+        (equal (dx-run p3 two (vec (wh/DxDoc root) (wh/DxDoc frag)))
+               (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed (wh/html-sb-embed div root) frag) 'class "x")))))
+      (chk "dx-close-after-embed-on-void-fails-closed" (equal (dx-run (cat (dx-o 'br) "m#c") (vec) (vec (wh/DxDoc frag))) ""))
+      (chk "dx-close-after-embed-on-pending-div"
+        (equal (dx-run (cat (dx-o 'div) "m#c") (vec) (vec (wh/DxDoc frag))) (fold (wh/html-sb-close (wh/html-sb-embed div frag)))))
+      (chk "dx-oob-attr-outside-pending-tag-fails-closed"
+        (and (equal (dx-run oob (vec) (vec)) "") (equal (fold (wh/html-sb-run (wh/html-builder-new) oob (vec))) "")))
+      (chk "dx-in-range-attr-outside-pending-tag" (equal (dx-run oob (vec "x") (vec)) "<div></div>"))
+      (chk "dx-128-nested-repeats" (equal (dx-nest-run 128) "x"))
+      (chk "dx-140-nested-repeats-fail-closed" (equal (dx-nest-run 140) "")))))
+
+;; Entry point: 42 when every check passes (any failure raises a FAIL error).
+(def main () -> i64
+  (if (and (test-escapers) (test-escaper-words) (test-attr-linear-scaling) (test-urls) (test-url-schemes) (test-table)
+           (test-builder-attrs) (test-builder-structure) (test-parts) (test-dx-adversarial))
+    42
+    1))

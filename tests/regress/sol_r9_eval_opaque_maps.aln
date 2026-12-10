@@ -1,0 +1,21 @@
+;; regress: modes=eval
+
+;; Raw keys can arrive from another evaluator environment without a local type declaration.
+;; The packed native regression binaries do not embed a JIT compiler.
+(def main () (!jit !dyn)
+  (let* ((call xa-jit-call)
+         (forms (parse-lisp "(struct r9-raw (x i64)) (def produce () (make-r9-raw 7))"))
+         (raw (funcall call forms "produce" nil))
+         (box (vec (sym (cat "__struct_" "r9-raw")) 7))
+         (raw-key (vec (cons raw nil) 42))
+         (box-key (vec (cons box nil) 42))
+         (m (put (map) raw-key 11))
+         (n (put m box-key 12)))
+    (list (equal raw-key box-key)
+          (get m box-key)
+          (map-get m box-key)
+          (get-or m box-key -1)
+          (has m box-key)
+          (len n)
+          (get-or n raw-key -1)
+          (len (del m box-key)))))

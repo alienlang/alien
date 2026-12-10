@@ -1,0 +1,166 @@
+;;; examples/alien_os/desktop/apps/app_ui.aln -- Form-factor-agnostic responsive layout &
+;;; compact display-list helpers shared by AlienOS shell apps (mobile portrait & desktop wide).
+;;;
+;;; Pure (--caps none --strict-types), zero imports (ZERO TCB modules, ZERO image/font parsers).
+;;; Adapts automatically to any surface viewport (w, h): compact stacked layout with >= 44 px touch
+;;; targets for narrow viewports (w < 540), multi-column/split layout for wider viewports (w >= 540).
+
+(module app_ui
+  (export
+    UI-COMPACT-BP UI-TOUCH-MIN-H UI-COMPACT-MAX-CMDS
+    UiRect make-uirect uirect-p uirect-x uirect-y uirect-w uirect-h
+    UiSplit make-uisplit uisplit-p uisplit-compact uisplit-header uisplit-primary uisplit-secondary uisplit-toolbar
+    ui-compact-p ui-clamp ui-max ui-min ui-hit-rect-p
+    ui-grid-cols ui-grid-cell ui-responsive-split
+    ui-rgba ui-json-esc ui-cmd-rect ui-cmd-rrect ui-cmd-stroke ui-cmd-text ui-compact-frame)
+
+  ;; Breakpoint separating compact portrait/mobile viewports from wide viewports (px).
+  (def UI-COMPACT-BP () -> i64 540)
+  ;; Minimum touch-friendly interactive target height across mobile and desktop (px).
+  (def UI-TOUCH-MIN-H () -> i64 44)
+  ;; Maximum commands emitted per CompactDisplayFrame (matches mvc.display / os_display).
+  (def UI-COMPACT-MAX-CMDS () -> i64 48)
+
+  ;; Viewport-relative rectangle in logical pixels.
+  (struct UiRect
+    (x i64)
+    (y i64)
+    (w i64)
+    (h i64))
+
+  ;; Responsive shell layout splitting any viewport into header, primary, secondary and action bar.
+  (struct UiSplit
+    (compact bool)
+    (header UiRect)
+    (primary UiRect)
+    (secondary UiRect)
+    (toolbar UiRect))
+
+  ;; True when viewport width uses compact/portrait mobile layout instead of wide side-by-side layout.
+  (def ui-compact-p ((w i64) (h i64)) -> bool
+    (or (fx< w (UI-COMPACT-BP)) (and (fx< w 640) (fx> h w))))
+
+  ;; Maximum of two integers.
+  (def ui-max ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Minimum of two integers.
+  (def ui-min ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Clamp v into [lo, hi].
+  (def ui-clamp ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Unified pointer/touch hit test against half-open rect [x, x+w) x [y, y+h).
+  (def ui-hit-rect-p ((px i64) (py i64) (rc UiRect)) -> bool
+    (and (fx>= px (uirect-x rc)) (fx< px (fx+ (uirect-x rc) (uirect-w rc)))
+         (fx>= py (uirect-y rc)) (fx< py (fx+ (uirect-y rc) (uirect-h rc)))))
+
+  ;; Compute responsive tile grid column count for available width w, gap and minimum tile width.
+  (def ui-grid-cols ((w i64) (gap i64) (min-tile-w i64)) -> i64
+    (let* ((eff-w (ui-max 1 (fx- w gap)))
+           (step (ui-max 1 (fx+ min-tile-w gap)))
+           (c (fx/ eff-w step)))
+      (ui-clamp c 1 6)))
+
+  ;; Compute tile cell rectangle for zero-based index idx inside container rc with cols columns.
+  (def ui-grid-cell ((rc UiRect) (idx i64) (cols i64) (gap i64) (cell-h i64)) -> UiRect
+    (let* ((c (ui-max 1 cols))
+           (col (fxmod idx c))
+           (row (fx/ idx c))
+           (cw (ui-max 32 (fx/ (fx- (uirect-w rc) (fx* gap (fx+ c 1))) c)))
+           (x (fx+ (uirect-x rc) (fx+ gap (fx* col (fx+ cw gap)))))
+           (y (fx+ (uirect-y rc) (fx+ gap (fx* row (fx+ cell-h gap))))))
+      (make-uirect x y cw cell-h)))
+
+  ;; Compute form-factor-agnostic layout regions for any surface size (w, h):
+  ;; compact (mobile/portrait or short) stacks cleanly without overlap even at 320x120 minimum;
+  ;; wide (tablet/desktop/landscape) places header, bottom toolbar, primary left and secondary right.
+  (def ui-responsive-split ((w i64) (h i64) (hdr-h i64) (side-w i64)) -> UiSplit
+    (let* ((cmp (ui-compact-p w h))
+           (short-p (fx< h 200))
+           (hh (ui-clamp hdr-h (if short-p 20 28) (if short-p 28 56)))
+           (tbh (if short-p (ui-clamp (fx/ h 4) 24 36) (UI-TOUCH-MIN-H)))
+           (pad (if (or cmp short-p) 6 12))
+           (hdr (make-uirect 0 0 w hh))
+           (tb-y (ui-max (fx+ hh pad) (fx- h (fx+ tbh pad))))
+           (tb (make-uirect pad tb-y (ui-max 64 (fx- w (fx* pad 2))) (ui-max 20 (fx- h (fx+ tb-y pad)))))
+           (body-y (fx+ hh pad))
+           (body-h (ui-max 24 (fx- tb-y (fx+ body-y pad)))))
+      (if (or cmp short-p)
+        (if (fx< body-h 120)
+          (let ((pri (make-uirect pad body-y (ui-max 64 (fx- w (fx* pad 2))) body-h))
+                (sec (make-uirect pad (fx+ body-y body-h) 0 0)))
+            (make-uisplit t hdr pri sec tb))
+          (let* ((sec-h (ui-clamp (fx/ body-h 3) 44 160))
+                 (pri-h (ui-max 48 (fx- body-h (fx+ sec-h pad))))
+                 (pri (make-uirect pad body-y (ui-max 64 (fx- w (fx* pad 2))) pri-h))
+                 (sec (make-uirect pad (fx+ body-y (fx+ pri-h pad)) (ui-max 64 (fx- w (fx* pad 2))) sec-h)))
+            (make-uisplit t hdr pri sec tb)))
+        (let* ((sw (ui-clamp side-w 160 (fx/ w 3)))
+               (pw (ui-max 160 (fx- w (fx+ sw (fx* pad 3)))))
+               (pri (make-uirect pad body-y pw body-h))
+               (sec (make-uirect (fx+ pad (fx+ pw pad)) body-y sw body-h)))
+          (make-uisplit nil hdr pri sec tb)))))
+
+  ;; Pack RGBA8 channels (0..255 each) into u32 color word used by CompactDisplayFrame.
+  (def ui-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor (fxshl (fxand r 255) 24)
+          (fxor (fxshl (fxand g 255) 16)
+                (fxor (fxshl (fxand b 255) 8) (fxand a 255)))))
+
+  ;; Escape ASCII string for safe JSON embedding (maps non-printable / non-ASCII bytes to '?').
+  (def- esc-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (cond
+          ((or (fx< c 32) (fx> c 126)) (esc-loop src (fx+ i 1) n (strbuf-push-byte! sb 63)))
+          ((or (fx= c 34) (fx= c 92))
+           (let (((s1 !strbuf) (strbuf-push-byte! sb 92)))
+             (esc-loop src (fx+ i 1) n (strbuf-push-byte! s1 c))))
+          (t (esc-loop src (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Public safe ASCII JSON string escaper bounded to 128 bytes.
+  (def ui-json-esc ((src str)) -> str
+    (let ((lim (ui-min (len src) 128)))
+      (esc-loop src 0 lim (strbuf-new (fx+ lim 8)))))
+
+  ;; Build FillRect compact command JSON with clamped coordinates (`["r", x16, y16, w16, h16, rgba]`).
+  (def ui-cmd-rect ((x i64) (y i64) (w i64) (h i64) (rgba i64)) -> str
+    (cat "[\"r\"," (str (fxshl (ui-clamp x 0 16384) 4)) "," (str (fxshl (ui-clamp y 0 16384) 4))
+         "," (str (fxshl (ui-clamp w 0 16384) 4)) "," (str (fxshl (ui-clamp h 0 16384) 4)) "," (str rgba) "]"))
+
+  ;; Build FillRoundedRect compact command JSON with clamped coordinates.
+  (def ui-cmd-rrect ((x i64) (y i64) (w i64) (h i64) (rad i64) (rgba i64)) -> str
+    (cat "[\"rr\"," (str (fxshl (ui-clamp x 0 16384) 4)) "," (str (fxshl (ui-clamp y 0 16384) 4))
+         "," (str (fxshl (ui-clamp w 0 16384) 4)) "," (str (fxshl (ui-clamp h 0 16384) 4))
+         "," (str (fxshl (ui-clamp rad 0 256) 4)) "," (str rgba) "]"))
+
+  ;; Build StrokeRect compact command JSON with clamped coordinates.
+  (def ui-cmd-stroke ((x i64) (y i64) (w i64) (h i64) (bw i64) (rgba i64)) -> str
+    (cat "[\"s\"," (str (fxshl (ui-clamp x 0 16384) 4)) "," (str (fxshl (ui-clamp y 0 16384) 4))
+         "," (str (fxshl (ui-clamp w 0 16384) 4)) "," (str (fxshl (ui-clamp h 0 16384) 4))
+         "," (str (fxshl (ui-clamp bw 1 64) 4)) "," (str rgba) "]"))
+
+  ;; Build DrawText compact command JSON with clamped coordinates and font size.
+  (def ui-cmd-text ((x i64) (y i64) (fs i64) (rgba i64) (txt str)) -> str
+    (let ((cfs (ui-clamp fs 8 64)))
+      (cat "[\"t\"," (str (fxshl (ui-clamp x 0 16384) 4)) "," (str (fxshl (ui-clamp y 0 16384) 4))
+           "," (str (fxshl cfs 4)) "," (str rgba) ",\"" (ui-json-esc txt) "\"]")))
+
+  ;; Join up to UI-COMPACT-MAX-CMDS command strings while staying strictly under 3,780 body bytes (total <= 3,900 B).
+  (def- join-cmds ((cs (list str)) (n i64) (used i64) (first bool) (sb !strbuf)) -> str
+    (if (or (null cs) (fx>= n (UI-COMPACT-MAX-CMDS)))
+      (strbuf-to-str sb)
+      (let* ((c (car cs))
+             (need (fx+ (len c) (if first 0 1))))
+        (if (fx> (fx+ used need) 3780)
+          (strbuf-to-str sb)
+          (let (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44))))
+            (join-cmds (cdr cs) (fx+ n 1) (fx+ used need) nil (strbuf-push-str! s1 c)))))))
+
+  ;; Assemble a complete validated CompactDisplayFrame JSON string (strictly <= 48 cmds and <= 3,900 B).
+  (def ui-compact-frame ((seq i64) (w i64) (h i64) (bg-rgba i64) (cmds (list str))) -> str
+    (cat "{\"v\":1,\"seq\":" (str seq) ",\"w\":" (str w) ",\"h\":" (str h)
+         ",\"bg\":" (str bg-rgba) ",\"mh\":0,\"c\":[" (join-cmds cmds 0 0 t (strbuf-new 512)) "]}")))

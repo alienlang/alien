@@ -1,0 +1,120 @@
+;;; Internal allocation-free JSON shape guard for the model's largest directories.
+;;; The authoritative JSON parser still validates escaping, numbers and duplicate keys afterward.
+(module bpe_hf_guard
+  (export preflight)
+  (import bpe_model :as m)
+  (import json :as json)
+
+  ;; Finds the next quote while stepping over any escaped byte; the full parser checks escape syntax.
+  (def- string-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (case (byte s i)
+        (34 (fx+ i 1)) (92 (string-end s (fx+ i 2) n)) (else (string-end s (fx+ i 1) n)))))
+
+  ;; Skips one JSON scalar span without converting it or making a substring.
+  (def- primitive-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) i
+      (let ((c (byte s i)))
+        (if (or (fx= c 44) (fx= c 93) (fx= c 125) (fx<= c 32)) i
+          (primitive-end s (fx+ i 1) n)))))
+
+  ;; Skips balanced containers with a depth cap. Shape/slot consistency is the full parser's job.
+  (def- compound-end ((s str) (i i64) (n i64) (d i64)) -> i64
+    (cond ((fx= d 0) i) ((or (fx< i 0) (fx>= i n) (fx> d 128)) -1)
+          (t (case (byte s i)
+               (34 (compound-end s (string-end s (fx+ i 1) n) n d))
+               (91 (compound-end s (fx+ i 1) n (fx+ d 1))) (123 (compound-end s (fx+ i 1) n (fx+ d 1)))
+               (93 (compound-end s (fx+ i 1) n (fx- d 1))) (125 (compound-end s (fx+ i 1) n (fx- d 1)))
+               (else (compound-end s (fx+ i 1) n d))))))
+
+  ;; Returns the end of the one value starting at i, or a negative error sentinel.
+  (def- value-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) -1
+      (case (byte s i)
+        (34 (string-end s (fx+ i 1) n)) (91 (compound-end s (fx+ i 1) n 1))
+        (123 (compound-end s (fx+ i 1) n 1)) (else (primitive-end s i n)))))
+
+  ;; Counts one byte-alphabet scalar per source character or escape, without materializing the key.
+  ;; Only U+0021..U+0143 are admitted later, so even valid surrogate pairs cannot be legal keys.
+  (def- token-width ((s str) (i i64) (end i64) (out i64) (max i64)) -> i64
+    (cond ((or (fx> out max) (fx> i end)) -1) ((fx= i end) out)
+          (t (let ((c (byte s i)))
+               (cond ((fx= c 92)
+                      (if (fx>= (fx+ i 1) end) -1
+                        (token-width s (fx+ i (if (fx= (byte s (fx+ i 1)) 117) 6 2)) end (fx+ out 1) max)))
+                     ((fx= (fxand c 192) 128) (token-width s (fx+ i 1) end out max))
+                     (t (token-width s (fx+ i 1) end (fx+ out 1) max)))))))
+
+  ;; Counts direct array elements and limits their allocation before parsing the complete JSON tree.
+  (def- array-count ((s str) (i i64) (n i64) (left i64)) -> i64
+    (let ((j (bytes-skip-ws s i)))
+      (cond ((fx>= j n) -1) ((fx= (byte s j) 93) (fx+ j 1)) ((fx= left 0) -1)
+            (t (let ((k (value-end s j n)))
+                 (if (fx<= k j) -1
+                   (let ((z (bytes-skip-ws s k)))
+                     (cond ((fx>= z n) -1) ((fx= (byte s z) 93) (fx+ z 1))
+                           ((fx= (byte s z) 44) (array-count s (fx+ z 1) n (fx- left 1))) (t -1)))))))))
+
+  ;; Enforces vocabulary entry count, rank, and cumulative mapped-byte budget without node allocation.
+  (def- vocab-count ((s str) (i i64) (n i64) (left i64) (max-token i64) (total i64) (max-id i64)) -> i64
+    (let ((j (bytes-skip-ws s i)))
+      (cond ((fx>= j n) -1) ((fx= (byte s j) 125) (fx+ j 1))
+            ((or (fx= left 0) (not (fx= (byte s j) 34))) -1)
+            (t (let* ((k (string-end s (fx+ j 1) n)) (w (token-width s (fx+ j 1) (fx- k 1) 0 max-token)))
+                 (if (or (fx<= w 0) (fx> w total)) -1
+                   (let ((colon (bytes-skip-ws s k)))
+                     (if (or (fx>= colon n) (not (fx= (byte s colon) 58))) -1
+                       (vocab-rank s (bytes-skip-ws s (fx+ colon 1)) n left max-token (fx- total w) max-id 0 nil)))))))))
+
+  ;; Rejects huge/non-integral IDs without constructing a JSON number first.
+  (def- vocab-rank ((s str) (i i64) (n i64) (left i64) (max-token i64) (total i64) (max-id i64)
+                    (acc i64) (seen bool)) -> i64
+    (if (fx>= i n) -1
+      (let* ((d (fx- (byte s i) 48)) (x (fx+ (fx* acc 10) d)))
+        (cond ((and (fx>= d 0) (fx<= d 9))
+               (if (fx> x max-id) -1 (vocab-rank s (fx+ i 1) n left max-token total max-id x t)))
+              ((not seen) -1)
+              (t (let ((z (bytes-skip-ws s i)))
+                   (cond ((fx>= z n) -1) ((fx= (byte s z) 125) (fx+ z 1))
+                         ((fx= (byte s z) 44) (vocab-count s (fx+ z 1) n (fx- left 1) max-token total max-id)) (t -1))))))))
+
+  ;; Recognizes long-directory keys. An escaped spelling is decoded only if it could be one of these keys.
+  (def- key-code ((s str) (i i64) (j i64) (model bool)) -> i64
+    (let ((size (fx- j i)))
+      (if (or (fx< size 7) (fx> size 74)) 0
+        (let* ((v (json/parse (sub s i j))) (key (cdr v)))
+          (cond ((not (car v)) 0)
+                (model (cond ((equal key "vocab") 2) ((equal key "merges") 3) (t 0)))
+                ((equal key "model") 1) ((equal key "added_tokens") 4) (t 0))))))
+
+  ;; Walks root/model objects and applies smaller budgets to their known long directories.
+  (def- fields ((s str) (i i64) (n i64) (l m/BpeLimits) (model bool)) -> i64
+    (let ((j (bytes-skip-ws s i)))
+      (cond ((fx>= j n) -1) ((fx= (byte s j) 125) (fx+ j 1)) ((not (fx= (byte s j) 34)) -1)
+            (t (let ((end (string-end s (fx+ j 1) n)))
+                 (if (fx< end 0) -1
+                   (let ((colon (bytes-skip-ws s end)))
+                     (if (or (fx>= colon n) (not (fx= (byte s colon) 58))) -1
+                       (field-value s (bytes-skip-ws s (fx+ colon 1)) n l model (key-code s j end model))))))))))
+
+  ;; Resumes the shallow object walk after one checked value.
+  (def- field-value ((s str) (i i64) (n i64) (l m/BpeLimits) (model bool) (kind i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((c (byte s i)) (j (fx+ i 1))
+             (end (cond ((and (fx= kind 1) (fx= c 123)) (fields s j n l t))
+                        ((and (fx= kind 2) (fx= c 123))
+                         (vocab-count s j n (m/bpelimits-entries l) (m/bpelimits-token l) (m/bpelimits-table l) (m/bpelimits-id l)))
+                        ((and (fx= kind 3) (fx= c 91)) (array-count s j n (m/bpelimits-entries l)))
+                        ((and (fx= kind 4) (fx= c 91)) (array-count s j n (m/bpelimits-specials l)))
+                        (t (value-end s i n)))))
+        (if (fx<= end i) -1
+          (let ((z (bytes-skip-ws s end)))
+            (cond ((fx>= z n) -1) ((fx= (byte s z) 125) (fx+ z 1))
+                  ((fx= (byte s z) 44) (fields s (fx+ z 1) n l model)) (t -1)))))))
+
+  ;; Rejects over-budget vocabulary/merge/added-token directories before allocating the full JSON AST.
+  (def preflight ((s str) (l m/BpeLimits)) -> bool
+    (let ((i (bytes-skip-ws s 0)) (n (len s)))
+      (and (fx< i n) (fx= (byte s i) 123)
+           (let ((end (fields s (fx+ i 1) n l nil)))
+             (and (fx>= end 0) (fx= (bytes-skip-ws s end) n)))))))

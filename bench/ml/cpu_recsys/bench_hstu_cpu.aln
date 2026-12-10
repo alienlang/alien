@@ -1,0 +1,553 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/cpu_recsys/bench_hstu_cpu.aln -- CPU HSTU ranker: Alien ml-compile-fast PLAN_RUN (new vs BASE)
+;;; vs PyTorch 2.5.1 eager, interleaved, with same-run parity.
+;;;
+;;; Model (open-source synthetic generative-recommenders style ranker): item embedding -> 2 HSTU layers
+;;; with a dense [1, 1, S, S] additive attention bias on ragged jagged sequences -> per-row linear head
+;;; -> BCE-with-logits -> AdamW (lr 1e-3, wd 0.01). Every tensor comes from one integer LCG spec shared
+;;; with bench_hstu_cpu_ref_pt.py, so all variants see bit-identical inputs and initial weights.
+;;;   small: B=16 S=32 D=64 H=4 dq=dv=16 V=1000, lengths 8..32 (mean ~20)
+;;;   large: B=64 S=256 D=256 H=8 dq=dv=32 V=4096, lengths 64..256 (mean ~160)
+;;;
+;;; Variants (each a long-lived worker process, driven block by block in A B C A B C ... order):
+;;;   new   : this tree's lib + daemon (jagged no-pad stack, fused dense-bias HSTU attention)
+;;;   base  : --base-repo lib + daemon built from its ext/ml (padded composed HSTU)
+;;;   torch : PyTorch eager padded composed HSTU (bench_hstu_cpu_ref_pt.py)
+;;;
+;;; Usage (from the repo root):
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/cpu_recsys/bench_hstu_cpu.aln --bin /tmp/bh && \
+;;;   /tmp/bh [--cfg small|large|all] [--threads 1,8] [--reps 9] [--warmup 2]
+;;;           [--base-repo <path>] [--python <python-with-torch>] [--alien build/alien]
+;;; A missing optional baseline prints [SKIP] and is left out of the table.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as js)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as ex)
+(import ml.fuse_rt :as frt)
+
+;; ---------------------------------------------------------------------------
+;; Shared deterministic model / data spec (mirrors bench_hstu_cpu_ref_pt.py)
+;; ---------------------------------------------------------------------------
+
+;; Benchmark geometry: (B S D H dq dv layers V len-min len-span).
+(def- cfg-geom ((name str)) -> (list i64)
+  (if (equal name "large")
+    (list 64 256 256 8 32 32 2 4096 64 193)
+    (list 16 32 64 4 16 16 2 1000 8 25)))
+
+;; Integer LCG stream s' = (s * 1103515245 + 12345) mod 2^31 (exact in Alien and NumPy).
+(def- det-ints ((seed i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (det-ints s1 (fx- n 1) (cons s1 acc)))))
+
+;; Maps LCG states to f32 values (((s >> 8) & 0xffff) / 32768 - 1) * amp.
+(def- ints-to-f32 ((xs (list i64)) (amp f64) (acc (list f64))) -> (list f64)
+  (if (null xs)
+    (reverse acc)
+    (let ((u (f64- (f64/ (f64 (fxand (fxshr (car xs) 8) 65535)) 32768.0) 1.0)))
+      (ints-to-f32 (cdr xs) amp (cons (num/f32-round (f64* u amp)) acc)))))
+
+;; Product of integers.
+(def- prod ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (prod (cdr xs) (fx* acc (car xs)))))
+
+;; Deterministic f32 tensor of shape sh from seed and amplitude.
+(def- det-tensor ((sh (list i64)) (seed i64) (amp f64)) -> ten/Tensor
+  (ten/tensor-from-f32-list sh (ints-to-f32 (det-ints seed (prod sh 1) nil) amp nil)))
+
+;; Maps every element of xs to (x mod m).
+(def- mod-list ((xs (list i64)) (m i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (mod-list (cdr xs) m (cons (fxmod (car xs) m) acc))))
+
+;; Adds c to every element of xs.
+(def- add-list ((xs (list i64)) (c i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (add-list (cdr xs) c (cons (fx+ (car xs) c) acc))))
+
+;; Sum of integers.
+(def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+;; Converts integer 0/1 labels to f64.
+(def- to-f64-list ((xs (list i64)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (to-f64-list (cdr xs) (cons (f64 (car xs)) acc))))
+
+;; CSR offsets [0, l0, l0+l1, ...] from lengths.
+(def- offsets-of ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
+  (if (null lens) (reverse (cons cur acc)) (offsets-of (cdr lens) (fx+ cur (car lens)) (cons cur acc))))
+
+;; Adds one HSTU layer's parameters (seeds 100 + 10 * li) to m.
+(def- add-layer-params ((m (map str ten/Tensor)) (li i64) (g (list i64))) -> (map str ten/Tensor)
+  (let* ((d (at g 2)) (h (at g 3)) (dq (at g 4)) (dv (at g 5))
+         (uvqk (fx* h (fx+ (fx* 2 dv) (fx* 2 dq))))
+         (hdv (fx* h dv))
+         (pf (cat "hstu." (str li)))
+         (base (fx+ 100 (fx* 10 li))))
+    (put-all m (list (cons (cat pf ".norm1.w") (ten/tensor-ones (list d) 'f32))
+                     (cons (cat pf ".norm1.b") (ten/tensor-zeros (list d) 'f32))
+                     (cons (cat pf ".uvqk.w") (det-tensor (list uvqk d) (fx+ base 1) (f64/ 1.0 (f64sqrt (f64 d)))))
+                     (cons (cat pf ".uvqk.b") (ten/tensor-zeros (list uvqk) 'f32))
+                     (cons (cat pf ".norm2.w") (ten/tensor-ones (list hdv) 'f32))
+                     (cons (cat pf ".norm2.b") (ten/tensor-zeros (list hdv) 'f32))
+                     (cons (cat pf ".out.w") (det-tensor (list d hdv) (fx+ base 2) (f64/ 1.0 (f64sqrt (f64 hdv)))))
+                     (cons (cat pf ".out.b") (ten/tensor-zeros (list d) 'f32))))))
+
+;; Inserts every (key . tensor) pair into m.
+(def- put-all ((m (map str ten/Tensor)) (kvs (list (pair str ten/Tensor)))) -> (map str ten/Tensor)
+  (if (null kvs) m (put-all (put m (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+;; Adds layers li..n-1.
+(def- add-layers ((m (map str ten/Tensor)) (li i64) (n i64) (g (list i64))) -> (map str ten/Tensor)
+  (if (fx>= li n) m (add-layers (add-layer-params m li g) (fx+ li 1) n g)))
+
+;; Full parameter map: embedding table, HSTU stack ("hstu.<l>.*"), and the linear head.
+(def- model-params ((g (list i64))) -> (map str ten/Tensor)
+  (let* ((d (at g 2)) (v (at g 7))
+         (m0 (put (map) "emb" (det-tensor (list v d) 19 0.5)))
+         (m1 (add-layers m0 0 (at g 6) g)))
+    (put (put m1 "head.w" (det-tensor (list 1 d) 23 (f64/ 1.0 (f64sqrt (f64 d)))))
+         "head.b" (ten/tensor-zeros '(1) 'f32))))
+
+;; Host data (lens offsets ids labels bias) for geometry g.
+(def- model-data ((g (list i64))) -> (list any)
+  (let* ((b (at g 0)) (sq (at g 1))
+         (lens2 (add-list (mod-list (det-ints 7 b nil) (at g 9) nil) (at g 8) nil))
+         (offl (offsets-of lens2 0 nil))
+         (l (sum-i64 lens2 0)))
+    (list lens2 offl
+          (ten/tensor-from-i64-list (list l) (mod-list (det-ints 11 l nil) (at g 7) nil))
+          (ten/tensor-from-f32-list (list l) (to-f64-list (mod-list (det-ints 13 l nil) 2 nil) nil))
+          (det-tensor (list 1 1 sq sq) 17 0.2))))
+
+;; ---------------------------------------------------------------------------
+;; Alien worker: compiled PLAN_RUN inference and train step behind a stdin line protocol
+;; ---------------------------------------------------------------------------
+
+;; HSTU ranker logits (L) for ids on jagged CSR offsets with a dense (1, 1, S, S) bias.
+(def- ranker-logits ((cfg rec/HstuCfg) (p (map str ten/Tensor)) (ids ten/Tensor) (offs ten/Tensor)
+                     (bias ten/Tensor)) -> ten/Tensor
+  (let* ((x (ops/t-embedding (get p "emb") ids))
+         (y (rec/hstu-jagged-forward cfg p "hstu" x offs bias nil))
+         (z (ops/t-linear y (get p "head.w") (get p "head.b"))))
+    (ten/t-reshape z (list (car (ten/tensor-shape ids))))))
+
+;; Zips keys with tensors into a map.
+(def- zip-map ((ks (list str)) (vs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Map values for keys ks in order.
+(def- map-vals ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (map-vals m (cdr ks)))))
+
+;; Drops the first n list elements.
+(def- drop-n ((xs (list ten/Tensor)) (n i64)) -> (list ten/Tensor)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Uniquely named (pfx<key> dtype shape) input specs.
+(def- specs-of ((m (map str ten/Tensor)) (ks (list str)) (pfx str)) -> (list any)
+  (if (null ks)
+    nil
+    (cons (list (cat pfx (car ks)) 'f32 (ten/tensor-shape (get m (car ks)))) (specs-of m (cdr ks) pfx))))
+
+;; One BCE + AdamW train step on (ids offs labels bias . p ++ m ++ v): returns loss, p', m', v'.
+;; The AdamW step count is a trace-time constant (0) of the compiled PLAN, so every replay applies the
+;; step-1 bias correction (PyTorch increments it); cost is identical and parity is checked after step 1.
+(def- train-step ((cfg rec/HstuCfg) (ks (list str)) (xs (list ten/Tensor))) -> (list ten/Tensor)
+  (let* ((n (length ks))
+         (ids (at xs 0)) (offs (at xs 1)) (labels (at xs 2)) (bias (at xs 3))
+         (rest (drop-n xs 4))
+         (pm (zip-map ks rest (map)))
+         (st (optim/make-adamstate 0 (zip-map ks (drop-n rest n) (map)) (zip-map ks (drop-n rest (fx* 2 n)) (map))))
+         (vg (ag/value-and-grad
+               (lambda (p) (rec/bce-with-logits (ranker-logits cfg p ids offs bias) labels nil 'mean))
+               pm))
+         (upd (optim/adamw-step pm (cdr vg) st 0.001 0.9 0.999 1e-8 0.01))
+         (no (cdr upd)))
+    (cons (car vg) (append (map-vals (car upd) ks)
+                           (append (map-vals (optim/adamstate-m no) ks) (map-vals (optim/adamstate-v no) ks))))))
+
+;; Converts an integer or float to f64.
+(def- as-f64 ((x any)) -> f64
+  (if (f64p x) x (f64 x)))
+
+;; Unwraps (ok . v) or aborts with context.
+(def- must ((r any) (ctx str)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat ctx ": " (format-sexp r)))))
+
+;; Uploads host tensors in order.
+(def- upload-all! ((sess rt/RtSession) (xs (list ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
+  (if (null xs)
+    (reverse acc)
+    (upload-all! sess (cdr xs) (cons (must (ex/ml-upload-tensor! sess (car xs)) "upload") acc))))
+
+;; Frees daemon tensors.
+(def- free-all! ((sess rt/RtSession) (xs (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null xs) t (progn (rt/rt-free sess (ten/tensor-rt-handle (car xs))) (free-all! sess (cdr xs)))))
+
+;; Formats f64 values as a JSON array.
+(def- json-list ((xs (list any))) -> str
+  (cat "[" (string-join (num-strs xs nil) ",") "]"))
+
+;; Formats numbers as strings.
+(def- num-strs ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (num-strs (cdr xs) (cons (str (as-f64 (car xs))) acc))))
+
+;; Worker session state (compiled graphs and live input handles).
+(struct WState
+  (sess rt/RtSession)
+  (cg-i any)
+  (cg-t any)
+  (inf-ins (list ten/Tensor))
+  (trn-ins (list ten/Tensor))
+  (nk i64))
+
+;; Runs n timed inference PLAN_RUNs (exec + output free), returning per-iteration ms.
+(def- time-inf! ((w WState) (n i64) (acc (list f64))) -> (list f64) (!io !fs !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((t0 (sys-time-ns))
+           (outs (must (frt/ml-exec-compiled! (wstate-sess w) (wstate-cg-i w) (wstate-inf-ins w) nil) "inf"))
+           (_f (free-all! (wstate-sess w) outs))
+           (t1 (sys-time-ns)))
+      (time-inf! w (fx- n 1) (cons (f64/ (f64 (fx- t1 t0)) 1.0e6) acc)))))
+
+;; Runs n timed train steps feeding outputs back (donating the previous params/moments).
+(def- time-trn! ((w WState) (n i64) (acc (list f64))) -> (pair WState (list f64)) (!io !fs !net !try)
+  (if (fx<= n 0)
+    (cons w (reverse acc))
+    (let* ((ins (wstate-trn-ins w))
+           (data (list (at ins 0) (at ins 1) (at ins 2) (at ins 3)))
+           (t0 (sys-time-ns))
+           (outs (must (frt/ml-exec-compiled! (wstate-sess w) (wstate-cg-t w) ins (drop-n ins 4)) "train"))
+           (_f (free-all! (wstate-sess w) (list (car outs))))
+           (t1 (sys-time-ns))
+           (w1 (make-wstate (wstate-sess w) (wstate-cg-i w) (wstate-cg-t w) (wstate-inf-ins w)
+                            (append data (cdr outs)) (wstate-nk w))))
+      (time-trn! w1 (fx- n 1) (cons (f64/ (f64 (fx- t1 t0)) 1.0e6) acc)))))
+
+;; Serves CHECK / INF n / TRN n / QUIT lines on stdin until QUIT or EOF.
+(def- worker-loop! ((w WState)) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((line (read-line)))
+    (if (or (null line) (equal (s/trim line) "QUIT"))
+      0
+      (let* ((parts (s/split-ws line))
+             (cmd (car parts)))
+        (cond
+          ((equal cmd "CHECK")
+           (let* ((sess (wstate-sess w))
+                  (lo (must (frt/ml-exec-compiled! sess (wstate-cg-i w) (wstate-inf-ins w) nil) "check inf"))
+                  (to (must (frt/ml-exec-compiled! sess (wstate-cg-t w) (wstate-trn-ins w) nil) "check train"))
+                  (lv (must (ex/ml-to-host-list! sess (car to)) "dl loss"))
+                  (zv (must (ex/ml-to-host-list! sess (car lo)) "dl logits")))
+             (free-all! sess (append lo to))
+             (print (cat "CHECK " (json-list (append lv zv))))
+             (worker-loop! w)))
+          ((equal cmd "INF")
+           (print (cat "T " (json-list (time-inf! w (s/parse-int-strict (car (cdr parts))) nil))))
+           (worker-loop! w))
+          ((equal cmd "TRN")
+           (let ((r (time-trn! w (s/parse-int-strict (car (cdr parts))) nil)))
+             (print (cat "T " (json-list (cdr r))))
+             (worker-loop! (car r))))
+          (t (error (cat "bench worker: unknown command " line))))))))
+
+;; Worker entry: builds the model, compiles both plans, prints READY, then serves commands.
+(def- run-worker! ((cfg-name str) (rt-bin str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((g (cfg-geom cfg-name))
+         (cfg (rec/make-hstucfg (at g 2) (at g 3) (at g 4) (at g 5) (at g 6) (at g 1) t 1.0e-5))
+         (params (model-params g))
+         (ks (map-keys params))
+         (ost (optim/adamw-init params))
+         (dat (model-data g))
+         (offl (at dat 1))
+         (l (car (ten/tensor-shape (at dat 2))))
+         (sq (at g 1))
+         (sess (must (rt/rt-start rt-bin "cpu") "rt-start"))
+         (dspecs (list (list "ids" 'i64 (list l)) (list "offs" 'i64 (list (length offl)))
+                       (list "labels" 'f32 (list l)) (list "bias" 'f32 (list 1 1 sq sq))))
+         (tspecs (append dspecs (append (specs-of params ks "p.")
+                                        (append (specs-of params ks "m.") (specs-of params ks "v.")))))
+         (ispecs (append dspecs (specs-of params ks "p.")))
+         (nk (length ks))
+         (cg-i (must (frt/ml-compile-fast sess "hstu_bench_inf" 1
+                                          (lambda (xs) (list (ranker-logits cfg (zip-map ks (drop-n xs 4) (map))
+                                                                            (at xs 0) (at xs 1) (at xs 3))))
+                                          ispecs nil)
+                     "compile inf"))
+         (cg-t (must (frt/ml-compile-fast sess "hstu_bench_train" 1 (lambda (xs) (train-step cfg ks xs)) tspecs nil)
+                     "compile train"))
+         (pi (must (frt/ml-plan-info sess cg-i) "plan-info"))
+         (pt (must (frt/ml-plan-info sess cg-t) "plan-info"))
+         (dev-data (upload-all! sess (list (at dat 2) (ten/tensor-from-i64-list (list (length offl)) offl)
+                                           (at dat 3) (at dat 4))
+                                nil))
+         (inf-p (upload-all! sess (map-vals params ks) nil))
+         (trn-s (upload-all! sess (append (map-vals params ks)
+                                          (append (map-vals (optim/adamstate-m ost) ks)
+                                                  (map-vals (optim/adamstate-v ost) ks)))
+                             nil))
+         (w (make-wstate sess cg-i cg-t (append dev-data inf-p) (append dev-data trn-s) nk)))
+    (print (cat "READY L=" (str l) " inf_plan=[" pi "] train_plan=[" pt "]"))
+    (let ((rc (worker-loop! w)))
+      (rt/rt-stop sess)
+      rc)))
+
+;; ---------------------------------------------------------------------------
+;; Orchestrator
+;; ---------------------------------------------------------------------------
+
+;; One spawned variant worker.
+(struct Worker
+  (name str)
+  (ph i64))
+
+;; Reads one line from a worker, aborting on EOF.
+(def- read-reply! ((w Worker)) -> str (!exec)
+  (let ((ln (proc-read-line (worker-ph w))))
+    (if (null ln) (error (cat "bench: worker " (worker-name w) " exited unexpectedly")) ln)))
+
+;; Sends a command line and returns the reply payload after its tag.
+(def- ask! ((w Worker) (cmd str) (tag str)) -> str (!exec)
+  (let* ((_w (proc-write (worker-ph w) (cat cmd "\n")))
+         (ln (read-reply! w)))
+    (if (s/starts-with ln (cat tag " "))
+      (sub ln (fx+ (len tag) 1) (len ln))
+      (error (cat "bench: bad reply from " (worker-name w) ": " ln)))))
+
+;; Decodes a JSON number array into an f64 list.
+(def- json-f64s ((txt str)) -> (list f64)
+  (let ((v (must (js/decode txt) "json")))
+    (vec-f64s v (fx- (len v) 1) nil)))
+
+;; Converts vec elements [0, i] to an f64 list.
+(def- vec-f64s ((v any) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (vec-f64s v (fx- i 1) (cons (as-f64 (at v i)) acc))))
+
+;; Spawns a worker, waiting for its READY line; returns nil (after printing [SKIP]) on failure.
+(def- spawn-worker! ((name str) (argv (list str))) -> (? Worker) (!io !exec !try)
+  (let ((sp (xa-try (lambda () (proc-spawn argv)))))
+    (if (not (eq (at sp 0) 'ok))
+      (progn (print (cat "[SKIP] " name ": spawn failed: " (format-sexp (at sp 1)))) nil)
+      (let* ((w (make-worker name (at sp 1)))
+             (ln (xa-try (lambda () (read-reply! w)))))
+        (if (and (eq (at ln 0) 'ok) (s/starts-with (at ln 1) "READY"))
+          (progn (print (cat "  [" name "] " (at ln 1))) w)
+          (progn (print (cat "[SKIP] " name ": no READY (" (format-sexp (at ln 1)) ")")) nil))))))
+
+;; Stops a worker.
+(def- stop-worker! ((w Worker)) -> any (!exec !try)
+  (xa-try (lambda () (proc-write (worker-ph w) "QUIT\n") (proc-write (worker-ph w) nil) (proc-wait (worker-ph w)))))
+
+;; Returns the p-quantile (nearest rank) of xs.
+(def- quantile ((xs (list f64)) (p f64)) -> f64
+  (let* ((sv (s/sort-f64s xs))
+         (n (length sv))
+         (i (int (f64* p (f64 (fx- n 1))))))
+    (at sv
+      (cond
+        ((fx< i 0) 0)
+        ((fx>= i n) (fx- n 1))
+        (t i)))))
+
+;; Inf-norm relative error max|a-b| / max|b|.
+(def- rel-err ((xs (list f64)) (ys (list f64))) -> f64
+  (rel-err-loop xs ys 0.0 0.0))
+
+;; Folds (max |a-b|, max |b|) and returns their ratio.
+(def- rel-err-loop ((xs (list f64)) (ys (list f64)) (md f64) (mr f64)) -> f64
+  (cond
+    ((and (null xs) (null ys)) (if (f64> mr 0.0) (f64/ md mr) md))
+    ((or (null xs) (null ys)) (error "bench: parity length mismatch"))
+    (t
+     (let ((d (f64-abs (f64- (car xs) (car ys))))
+           (r (f64-abs (car ys))))
+       (rel-err-loop (cdr xs) (cdr ys) (if (f64> d md) d md) (if (f64> r mr) r mr))))))
+
+;; Absolute value.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Sends one timed block command to every worker, appending samples under "<name>:<kind>" after warmup.
+(def- block-all! ((ws (list Worker)) (cmd str) (kind str) (keep-p bool) (acc (map str (list f64))))
+  -> (map str (list f64)) (!exec)
+  (if (null ws)
+    acc
+    (let* ((w (car ws))
+           (ts (json-f64s (ask! w cmd "T")))
+           (k (cat (worker-name w) ":" kind)))
+      (block-all! (cdr ws) cmd kind keep-p (if keep-p (put acc k (append (map-get-or acc k nil) ts)) acc)))))
+
+;; Runs warmup+reps interleaved rounds (INF block over all workers, then TRN block).
+(def- interleave! ((ws (list Worker)) (rep i64) (nrep i64) (warm i64) (ni i64) (nt i64)
+                   (acc (map str (list f64)))) -> (map str (list f64)) (!exec)
+  (if (fx>= rep (fx+ warm nrep))
+    acc
+    (let ((keep (fx>= rep warm)))
+      (->> acc
+        (block-all! ws (cat "INF " (str ni)) "inf" keep)
+        (block-all! ws (cat "TRN " (str nt)) "trn" keep)
+        (interleave! ws (fx+ rep 1) nrep warm ni nt)))))
+
+;; Formats median [p10, p90] of samples.
+(def- fmt-stats ((xs (list f64))) -> str
+  (cat (s/fmt-f64-2 (quantile xs 0.5)) " [" (s/fmt-f64-2 (quantile xs 0.1)) ", " (s/fmt-f64-2 (quantile xs 0.9)) "]"))
+
+;; Writes an executable wrapper running a daemon with ALIEN_ML_THREADS fixed.
+(def- thread-wrapper! ((dir str) (tag str) (rt-bin str) (nt i64)) -> str (!fs !exec)
+  (let ((p (sh/path-join dir (cat "rt_" tag "_" (str nt) ".sh"))))
+    (write-file p (cat "#!/bin/sh\nALIEN_ML_THREADS=" (str nt) " exec " rt-bin " \"$@\"\n"))
+    (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
+    p))
+
+;; Keeps the non-nil workers.
+(def- live-workers ((xs (list any)) (acc (list Worker))) -> (list Worker)
+  (cond
+    ((null xs) (reverse acc))
+    ((null (car xs)) (live-workers (cdr xs) acc))
+    (t (live-workers (cdr xs) (cons (car xs) acc)))))
+
+;; Checks each non-new worker's CHECK reply against the new worker's (base 1e-5, torch 1e-4).
+(def- parity-all! ((ws (list Worker)) (ref (list f64))) -> bool (!io !exec)
+  (if (null ws)
+    t
+    (let ((w (car ws)))
+      (if (equal (worker-name w) "new")
+        (parity-all! (cdr ws) ref)
+        (let* ((got (json-f64s (ask! w "CHECK" "CHECK")))
+               (e-loss (rel-err (list (car got)) (list (car ref))))
+               (e-log (rel-err (cdr got) (cdr ref)))
+               (tol (if (equal (worker-name w) "base") 1.0e-5 1.0e-4))
+               (ok (and (not (f64> e-loss tol)) (not (f64> e-log tol)))))
+          (print (cat "  parity new vs " (worker-name w) ": loss rel=" (str e-loss) " logits rel=" (str e-log)
+                      " over " (str (length (cdr got))) " logits (tol " (str tol) ") "
+                      (if ok "PARITY_OK" "PARITY_FAIL")))
+          (if ok (parity-all! (cdr ws) ref) (error "bench: parity failure")))))))
+
+;; Prints median [p10, p90] rows per worker.
+(def- print-rows! ((ws (list Worker)) (res (map str (list f64)))) -> bool !io
+  (if (null ws)
+    t
+    (let ((nm (worker-name (car ws))))
+      (print (cat "  " (s/pad-right nm 6 " ") " inf ms " (fmt-stats (get res (cat nm ":inf")))
+                  "  train ms " (fmt-stats (get res (cat nm ":trn")))))
+      (print-rows! (cdr ws) res))))
+
+;; Prints median speedups of new over each named baseline that ran.
+(def- print-speedups! ((nms (list str)) (res (map str (list f64)))) -> bool !io
+  (if (null nms)
+    t
+    (let ((nm (car nms)))
+      (if (has res (cat nm ":inf"))
+        (print (cat "  speedup new vs " nm " (median): inf "
+                    (s/fmt-f64-2 (f64/ (quantile (get res (cat nm ":inf")) 0.5) (quantile (get res "new:inf") 0.5)))
+                    "x  train "
+                    (s/fmt-f64-2 (f64/ (quantile (get res (cat nm ":trn")) 0.5) (quantile (get res "new:trn") 0.5)))
+                    "x"))
+        nil)
+      (print-speedups! (cdr nms) res))))
+
+;; Stops every worker.
+(def- stop-all! ((ws (list Worker))) -> bool (!exec !try)
+  (if (null ws) t (progn (stop-worker! (car ws)) (stop-all! (cdr ws)))))
+
+;; Benchmarks one (config, threads) cell: spawns workers, checks parity, interleaves, prints the table.
+(def- bench-cell! ((cfg-name str) (nt i64) (bins (map str str)) (py (? str)) (tmp str)
+                   (nrep i64) (warm i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ni (if (equal cfg-name "large") 3 20))
+         (ntr (if (equal cfg-name "large") 2 10))
+         (_h (print (cat "== cfg=" cfg-name " threads=" (str nt) " reps=" (str nrep) " (+" (str warm)
+                         " warmup) iters/block inf=" (str ni) " train=" (str ntr))))
+         (w-new (spawn-worker! "new" (list (get bins "new-worker") "--worker" cfg-name
+                                           (thread-wrapper! tmp "new" (get bins "new-rt") nt))))
+         (w-base (if (has bins "base-worker")
+                   (spawn-worker! "base" (list (get bins "base-worker") "--worker" cfg-name
+                                               (thread-wrapper! tmp "base" (get bins "base-rt") nt)))
+                   nil))
+         (w-pt (if (null py) nil (spawn-worker! "torch" (list py (get bins "pt-script") cfg-name (str nt)))))
+         (ws (live-workers (list w-new w-base w-pt) nil)))
+    (if (null w-new)
+      (error "bench: new worker failed to start")
+      (let* ((ref (json-f64s (ask! w-new "CHECK" "CHECK")))
+             (_p (parity-all! ws ref))
+             (res (interleave! ws 0 nrep warm ni ntr (map))))
+        (print-rows! ws res)
+        (print-speedups! (list "base" "torch") res)
+        (stop-all! ws)))))
+
+;; Runs every (config, threads) cell.
+(def- bench-all! ((cfgs (list str)) (threads (list i64)) (all-threads (list i64)) (bins (map str str)) (py (? str))
+                  (tmp str) (nrep i64) (warm i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (cond
+    ((null cfgs) t)
+    ((null threads) (bench-all! (cdr cfgs) all-threads all-threads bins py tmp nrep warm))
+    (t
+     (bench-cell! (car cfgs) (car threads) bins py tmp nrep warm)
+     (bench-all! cfgs (cdr threads) all-threads bins py tmp nrep warm))))
+
+;; Parses a comma-separated integer list.
+(def- parse-int-list ((xs (list str)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (parse-int-list (cdr xs) (cons (s/parse-int-strict (car xs)) acc))))
+
+;; Parses "--flag value" style options into a map.
+(def- parse-opts ((args (list str)) (acc (map str str))) -> (map str str)
+  (if (or (null args) (null (cdr args)))
+    acc
+    (parse-opts (cdr (cdr args)) (put acc (car args) (car (cdr args))))))
+
+;; Compiles a worker binary for lib-dir into out.
+(def- build-worker! ((alien str) (lib str) (script str) (out str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list alien "-O1" "--lib-dir" lib "--file" script "--bin" out) "")))
+    (if (fx= (at r 0) 0) t (progn (print (cat "[SKIP] worker build failed for " lib ": " (at r 2))) nil))))
+
+;; Builds the BASE daemon from <base>/ext/ml with the rt-build-daemon release flags.
+(def- build-base-rt! ((base str) (out str)) -> bool (!io !fs-ro !exec)
+  (let ((cc (sh/which "gcc")))
+    (if (null cc)
+      (progn (print "[SKIP] base daemon: gcc not found") nil)
+      (let ((r (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                  (sh/path-join base "ext/ml/alien_ml_rt.c") "-o" out "-pthread" "-ldl" "-lm")
+                            "")))
+        (if (fx= (at r 0) 0) t (progn (print (cat "[SKIP] base daemon build failed: " (at r 2))) nil))))))
+
+;; Orchestrator entry (or --worker <cfg> <rt-bin> worker entry).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--worker"))
+      (run-worker! (car (cdr args)) (car (cdr (cdr args))))
+      (let* ((o (parse-opts args (map)))
+             (alien (map-get-or o "--alien" "build/alien"))
+             (script "bench/ml/cpu_recsys/bench_hstu_cpu.aln")
+             (tmp (sh/mktemp-dir "bench-hstu-cpu"))
+             (new-rt (must (rt/rt-build-daemon "." nil) "rt-build-daemon"))
+             (_b1 (if (build-worker! alien "lib" script (sh/path-join tmp "worker_new")) t (error "bench: new worker build failed")))
+             (base (map-get-or o "--base-repo" nil))
+             (base-ok (and (stringp base)
+                           (build-worker! alien (sh/path-join base "lib") script (sh/path-join tmp "worker_base"))
+                           (build-base-rt! base (sh/path-join tmp "rt_base"))))
+             (_sb (if (null base) (print "[SKIP] base variant: --base-repo not given") nil))
+             (py (map-get-or o "--python" nil))
+             (py-ok (and (stringp py)
+                         (fx= (at (sh/exec-cmd (list py "-c" "import torch") "") 0) 0)))
+             (_sp (if py-ok nil (print "[SKIP] torch variant: --python with torch not given/usable")))
+             (bins0 (put (put (put (map) "new-worker" (sh/path-join tmp "worker_new")) "new-rt" (sh/abs-path new-rt))
+                         "pt-script" "bench/ml/cpu_recsys/bench_hstu_cpu_ref_pt.py"))
+             (bins (if base-ok
+                     (put (put bins0 "base-worker" (sh/path-join tmp "worker_base")) "base-rt" (sh/path-join tmp "rt_base"))
+                     bins0))
+             (cfgs (let ((c (map-get-or o "--cfg" "all"))) (if (equal c "all") (list "small" "large") (list c))))
+             (threads (parse-int-list (s/split-char (map-get-or o "--threads" "1,8") ",") nil))
+             (nrep (s/parse-int-strict (map-get-or o "--reps" "9")))
+             (warm (s/parse-int-strict (map-get-or o "--warmup" "2"))))
+        (bench-all! cfgs threads threads bins (if py-ok py nil) tmp nrep warm)
+        (sh/rm-rf tmp)
+        (print "BENCH_HSTU_CPU_DONE")
+        0))))

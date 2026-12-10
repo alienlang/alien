@@ -1,0 +1,56 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Quoted constants totalling over 64 KiB force a collection during init on a 64 KiB heap, so rt_freeze_const_globals
+;; cannot retire the init prefix and deep-copies them through rt_w1s_freeze_val_nolock. Its cdr-chain fast path copies
+;; each pair's car/cdr words with one 16-byte move (57e9886); every chain mixes fixnum, dotted-pair and list cars and
+;; ends in a fixnum tail. Each quote stays under 1,024 cons cells so it is not shipped as a static quote image.
+
+;; Expand to a quoted improper list of n items ending in seed: every third item is (i . seed), the next (i i+1).
+(defmacro big-quote (n seed)
+  (let ((gen (lambda (self i acc)
+               (if (fx<= i 0)
+                 acc
+                 (self self
+                   (fx- i 1)
+                   (cons (cond
+                           ((fx= (fxmod i 3) 0) (cons i seed))
+                           ((fx= (fxmod i 3) 1) (list i (fx+ i 1)))
+                           (t i))
+                     acc))))))
+    (list 'quote (append (gen gen n nil) seed))))
+
+;; Eight 600-cell constants (about 117 KiB of heap at init).
+(def- k1 () (big-quote 300 1001))
+;; Second constant.
+(def- k2 () (big-quote 300 1002))
+;; Third constant.
+(def- k3 () (big-quote 300 1003))
+;; Fourth constant.
+(def- k4 () (big-quote 300 1004))
+;; Fifth constant.
+(def- k5 () (big-quote 300 1005))
+;; Sixth constant.
+(def- k6 () (big-quote 300 1006))
+;; Seventh constant.
+(def- k7 () (big-quote 300 1007))
+;; Eighth constant.
+(def- k8 () (big-quote 300 1008))
+
+;; Fold a chain: pair cars add both words, fixnum cars add themselves, the fixnum tail adds 1000x itself, and any
+;; other tail (a lost cdr) adds a large marker.
+(def- walk ((x any) (acc i64)) -> i64
+  (cond
+    ((pairp x)
+     (let ((a (car x)))
+       (walk (cdr x)
+         (fx+ acc
+           (cond
+             ((pairp a) (fx+ (car a) (if (pairp (cdr a)) (car (cdr a)) (cdr a))))
+             ((numberp a) a)
+             (t 0))))))
+    ((numberp x) (fx+ acc (fx* x 1000)))
+    (t (fx+ acc 77777777))))
+
+;; Fold every frozen constant; a lost or misplaced cdr word changes its sum.
+(def main ()
+  (list (walk (k1) 0) (walk (k2) 0) (walk (k3) 0) (walk (k4) 0) (walk (k5) 0) (walk (k6) 0) (walk (k7) 0)
+        (walk (k8) 0)))

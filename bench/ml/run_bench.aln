@@ -1,0 +1,940 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/run_bench.aln -- Pure Alien runner for Alien-ML vs PyTorch benchmarks
+;;;
+;;; Builds bench/ml/bench_ml.aln (-O2), runs the Alien-ML JSON benchmark, optionally
+;;; runs bench/ml/bench_pytorch.py, parses both JSON artifacts with sjson, and
+;;; prints the side-by-side Markdown comparison and Peak Memory & Handle Hygiene tables.
+
+(import str :as s)
+(import cli :as cli)
+(import sjson :as j)
+(import sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; Repository and binary discovery helpers
+;; ---------------------------------------------------------------------------
+
+;; Returns the non-empty value of environment variable name, or nil when unset or empty.
+(def- env-nonempty-nil ((name str)) -> (? str) !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+;; Walks upward from dir looking for a directory containing marker-rel, or returns nil.
+(def- find-repo-up ((dir (? str)) (marker-rel str)) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (fx= (len dir) 0)) nil)
+    ((sh/file-p (sh/path-join dir marker-rel)) dir)
+    (t
+     (let ((parent (sh/dirname dir)))
+       (if (equal parent dir) nil (find-repo-up parent marker-rel))))))
+
+;; Resolves a candidate file path and searches upward from its parent directory for marker-rel.
+(def- find-repo-from-file ((path (? str)) (marker-rel str)) -> (? str) (!fs-ro !exec)
+  (if (or (null path) (not (stringp path)) (fx= (len path) 0))
+    nil
+    (let* ((rp (sh/realpath path))
+           (ap (if (not (null rp)) rp (sh/abs-path path))))
+      (if (null ap) nil (find-repo-up (sh/dirname ap) marker-rel)))))
+
+;; Locates the repository root containing bench/ml/bench_ml.aln.
+(def- resolve-repo-dir ((argv0 str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((marker "bench/ml/bench_ml.aln")
+         (source-root (find-repo-from-file (env-nonempty-nil "ALIEN_SCRIPT_PATH") marker)))
+    (if (not (null source-root))
+      source-root
+      (let* ((wd (sh/cwd))
+             (cwd-root (if (null wd) nil (find-repo-up wd marker))))
+        (if (not (null cwd-root))
+          cwd-root
+          (let ((r3 (find-repo-from-file argv0 marker)))
+            (if (not (null r3))
+              r3
+              (let ((r4 (find-repo-from-file (env-nonempty-nil "ALIEN_BIN") marker)))
+                (if (not (null r4))
+                  r4
+                  (let ((r5 (find-repo-from-file (env-nonempty-nil "ALIEN") marker)))
+                    (if (not (null r5))
+                      r5
+                      (find-repo-from-file (sh/which "alien") marker))))))))))))
+
+;; Resolves an executable alien CLI binary from ALIEN_BIN, ALIEN, <repo>/build/alien, or PATH.
+(def- resolve-alien-bin ((repo-dir str)) -> (? str) (!fs-ro !exec)
+  (let* ((e1 (env-nonempty-nil "ALIEN_BIN"))
+         (e2 (if (not (null e1)) e1 (env-nonempty-nil "ALIEN")))
+         (cand (if (not (null e2)) e2 (sh/path-join repo-dir "build/alien")))
+         (cand-repo (sh/path-join repo-dir cand)))
+    (cond
+      ((and (sh/file-p cand) (sh/exec-p cand))
+       (let ((ap (sh/abs-path cand))) (if (null ap) cand ap)))
+      ((and (sh/file-p cand-repo) (sh/exec-p cand-repo))
+       (let ((ap (sh/abs-path cand-repo))) (if (null ap) cand-repo ap)))
+      (t (sh/which "alien")))))
+
+;; Searches a colon-separated PATH list for the first executable binary named name.
+(def- find-in-path-loop ((dirs (list str)) (name str)) -> (? str) !fs-ro
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (fx> (len d) 0)
+        (let ((cand (sh/path-join d name)))
+          (if (and (sh/file-p cand) (sh/exec-p cand))
+            cand
+            (find-in-path-loop (cdr dirs) name)))
+        (find-in-path-loop (cdr dirs) name)))))
+
+;; Resolves python3 respecting PYTHON3/PYTHON env vars and PATH (for venvs/conda) before system dirs.
+(def- resolve-python3 () -> (? str) (!fs-ro !exec)
+  (let* ((e1 (env-nonempty-nil "PYTHON3"))
+         (e2 (if (not (null e1)) e1 (env-nonempty-nil "PYTHON"))))
+    (cond
+      ((and (not (null e2)) (sh/file-p e2) (sh/exec-p e2)) e2)
+      (t
+       (let* ((p (env-nonempty-nil "PATH"))
+              (hit (if (null p) nil (find-in-path-loop (s/split-str p ":") "python3"))))
+         (if (not (null hit)) hit (sh/which "python3")))))))
+
+;; ---------------------------------------------------------------------------
+;; Numeric and Markdown table formatting helpers
+;; ---------------------------------------------------------------------------
+
+;; Formats a finite f64 value with exactly 1 decimal place.
+(def- fmt-f64-1 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (scaled (int (f64+ (f64* ax 10.0) 0.5)))
+         (whole (fx/ scaled 10))
+         (frac (fxmod scaled 10)))
+    (cat (if neg "-" "") (str whole) "." (str frac))))
+
+;; Formats a finite f64 value with exactly 2 decimal places.
+(def- fmt-f64-2 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (scaled (int (f64+ (f64* ax 100.0) 0.5)))
+         (whole (fx/ scaled 100))
+         (frac (fxmod scaled 100))
+         (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+    (cat (if neg "-" "") (str whole) "." fstr)))
+
+;; Formats a finite f64 value with exactly 3 decimal places.
+(def- fmt-f64-3 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (scaled (int (f64+ (f64* ax 1000.0) 0.5)))
+         (whole (fx/ scaled 1000))
+         (frac (fxmod scaled 1000))
+         (fstr (cond
+                 ((fx< frac 10) (cat "00" (str frac)))
+                 ((fx< frac 100) (cat "0" (str frac)))
+                 (t (str frac)))))
+    (cat (if neg "-" "") (str whole) "." fstr)))
+
+;; Formats an optional f64 latency in milliseconds, or "N/A" when absent.
+(def- fmt-ms ((v (? f64))) -> str
+  (if (null v) "N/A" (cat (fmt-f64-3 v) " ms")))
+
+;; Formats the ratio pt-val / al-val as "X.XXx", or "N/A" when either value is absent or non-positive.
+(def- fmt-ratio ((pt-val (? f64)) (al-val (? f64))) -> str
+  (if (or (null pt-val) (null al-val) (not (f64> pt-val 0.0)) (not (f64> al-val 0.0)))
+    "N/A"
+    (cat (fmt-f64-2 (f64/ pt-val al-val)) "x")))
+
+;; Formats an optional byte count as megabytes ("X.XX MB"), or "N/A" when absent.
+(def- fmt-mb ((b (? f64))) -> str
+  (if (null b)
+    "N/A"
+    (cat (fmt-f64-2 (f64/ b 1048576.0)) " MB")))
+
+;; Reads a fresh child report, refusing incomplete summaries instead of fabricating zero measurements.
+(def- read-json-map ((path str) (iters i64) (warmup i64)) -> (pair sym any) (!fs-ro !try)
+  (let ((raw (sh/read-file-or path nil)))
+    (if (null raw)
+      (cons 'err (cat "benchmark did not write JSON: " path))
+      (let* ((dec (j/decode raw))
+             (data (cdr dec))
+             (backend (j/jget-str data "backend" "")))
+        (cond
+          ((not (eq (car dec) 'ok)) dec)
+          ((not (and (or (equal backend "cpu") (equal backend "cuda"))
+                     (equal (j/jget-int data "iters" nil) iters)
+                     (equal (j/jget-int data "warmup" nil) warmup)
+                     (j/jget-map data "workloads" nil)))
+           (cons 'err (cat "invalid benchmark report: " path)))
+          (t dec))))))
+
+;; Returns the non-empty trimmed value after ':' on the first "model name" line in /proc/cpuinfo.
+(def- parse-cpuinfo-model-loop ((lines (list str))) -> (? str)
+  (if (null lines)
+    nil
+    (let ((line (car lines)))
+      (if (s/starts-with line "model name")
+        (let ((colon (s/index-of line ":")))
+          (if (fx>= colon 0)
+            (let ((val (s/trim (sub line (fx+ colon 1) (len line)))))
+              (if (fx> (len val) 0) val nil))
+            nil))
+        (parse-cpuinfo-model-loop (cdr lines))))))
+
+;; Reads the host CPU model string from /proc/cpuinfo, falling back to "unknown".
+(def- detect-host-cpu () -> str (!fs-ro !try)
+  (let ((raw (sh/read-file-or "/proc/cpuinfo" nil)))
+    (if (null raw)
+      "unknown"
+      (let ((hit (parse-cpuinfo-model-loop (s/split-lines raw))))
+        (if (null hit) "unknown" hit)))))
+
+;; Captures the current UTC timestamp in ISO-8601 format, falling back to "unknown".
+(def- detect-utc-timestamp () -> str (!fs-ro !exec)
+  (let ((date-bin (sh/which "date")))
+    (if (null date-bin)
+      "unknown"
+      (let ((res (sh/exec-cmd (list date-bin "-u" "+%Y-%m-%dT%H:%M:%SZ") "")))
+        (if (fx= (at res 0) 0)
+          (let ((ts (s/trim (s/rstrip-nl (at res 1)))))
+            (if (fx> (len ts) 0) ts "unknown"))
+          "unknown")))))
+
+;; Captures the short git commit SHA for repo-dir, falling back to "unknown".
+(def- detect-git-commit ((repo-dir str)) -> str (!fs-ro !exec)
+  (let ((git-bin (sh/which "git")))
+    (if (null git-bin)
+      "unknown"
+      (let ((res (sh/exec-cmd (list git-bin "-C" repo-dir "rev-parse" "--short" "HEAD") "")))
+        (if (fx= (at res 0) 0)
+          (let ((sha (s/trim (s/rstrip-nl (at res 1)))))
+            (if (fx> (len sha) 0) sha "unknown"))
+          "unknown")))))
+
+;; Validates a single typed field in a decoded JSON map, failing closed on missing or wrong-typed values.
+(def- infer-field-valid-p ((m (map str any)) (key str) (kind sym)) -> bool
+  (cond
+    ((eq kind 'str)
+     (let ((v (j/jget-str m key nil)))
+       (and (stringp v) (fx> (len v) 0))))
+    ((eq kind 'int)
+     (let ((v (j/jget-int m key nil)))
+       (and (not (null v)) (>= v 0))))
+    ((eq kind 'f64)
+     (let ((v (j/jget-f64 m key nil)))
+       (and (not (null v)) (not (f64< v 0.0)))))
+    ((eq kind 'bool)
+     (and (has m key) (j/json-bool-p (get m key))))
+    (t nil)))
+
+;; Returns the dotted name of the first missing or invalid field in m, or nil when all checks pass.
+(def- first-missing-field ((prefix str) (m (map str any)) (checks (list (pair str sym)))) -> (? str)
+  (if (null checks)
+    nil
+    (let* ((chk (car checks))
+           (k (car chk))
+           (kind (cdr chk)))
+      (cond
+        ((infer-field-valid-p m k kind)
+         (first-missing-field prefix m (cdr checks)))
+        ((fx> (len prefix) 0) (cat prefix "." k))
+        (t k)))))
+
+;; Validates that section exists as a map in data and contains every required typed field.
+(def- check-infer-section ((data (map str any)) (section str) (checks (list (pair str sym)))) -> (? str)
+  (let ((subm (j/jget-map data section nil)))
+    (if (null subm)
+      section
+      (first-missing-field section subm checks))))
+
+;; Validates every required quantization mode entry in modes against mode-checks.
+(def- check-infer-modes ((modes (map str any)) (mkeys (list str)) (mode-checks (list (pair str sym)))) -> (? str)
+  (if (null mkeys)
+    nil
+    (let* ((mk (car mkeys))
+           (prefix (cat "modes." mk))
+           (entry (j/jget-map modes mk nil)))
+      (if (null entry)
+        prefix
+        (let ((miss (first-missing-field prefix entry mode-checks)))
+          (if (not (null miss))
+            miss
+            (check-infer-modes modes (cdr mkeys) mode-checks)))))))
+
+;; Returns the dotted path of the first missing or malformed inference field, or nil when complete.
+(def- infer-report-missing-field ((data any)) -> (? str)
+  (if (not (mapp data))
+    "root"
+    (let* ((modes (j/jget-map data "modes" nil))
+           (mode-checks (list (cons "label" 'str)
+                              (cons "linear_bytes" 'int)
+                              (cons "fp32_baseline_bytes" 'int)
+                              (cons "compression_x" 'f64)
+                              (cons "median_ttft_ms" 'f64)
+                              (cons "p95_ttft_ms" 'f64)
+                              (cons "median_tpot_ms" 'f64)
+                              (cons "decode_tok_per_sec" 'f64)))
+           (model-checks (list (cons "arch" 'str)
+                               (cons "n_layers" 'int)
+                               (cons "d_model" 'int)))
+           (top-checks (list (cons "peak_bytes" 'int)
+                             (cons "active_handles" 'int)))
+           (radix-checks (list (cons "cold_ttft_ms" 'f64)
+                               (cons "warm_ttft_ms" 'f64)
+                               (cons "speedup" 'f64)
+                               (cons "prefix_tokens" 'int)
+                               (cons "cached_tokens" 'int)))
+           (fork-checks (list (cons "fork_ms" 'f64)
+                              (cons "indep_ms" 'f64)
+                              (cons "speedup" 'f64)
+                              (cons "group_size" 'int)
+                              (cons "max_new_tokens" 'int)
+                              (cons "shared_tokens" 'int)))
+           (spec-checks (list (cons "exact_parity" 'bool)
+                              (cons "spec_ms" 'f64)
+                              (cons "fp32_ref_ms" 'f64)
+                              (cons "speedup" 'f64)
+                              (cons "draft_mode" 'str)
+                              (cons "target_mode" 'str)
+                              (cons "draft_k" 'int)
+                              (cons "tokens" 'int))))
+      (or (check-infer-section data "model" model-checks)
+          (first-missing-field "" data top-checks)
+          (if (null modes)
+            "modes"
+            (check-infer-modes modes (list "fp32" "q8_0" "q8_vnni" "q4_g32") mode-checks))
+          (check-infer-section data "radix_prefix_cache" radix-checks)
+          (check-infer-section data "fork_rollouts" fork-checks)
+          (check-infer-section data "speculative_decode" spec-checks)))))
+
+;; Validates that a decoded inference report contains every field required by bench docs generation.
+(def- infer-report-complete-p ((data (map str any))) -> bool
+  (null (infer-report-missing-field data)))
+
+;; Reads and validates a bench_infer.aln JSON report from path, failing closed with the missing field name.
+(def- read-infer-json-map ((path str)) -> (pair sym any) (!fs-ro !try)
+  (let ((raw (sh/read-file-or path nil)))
+    (if (null raw)
+      (cons 'err (cat "inference benchmark JSON not found: " path))
+      (let* ((dec (j/decode raw))
+             (data (cdr dec)))
+        (if (not (eq (car dec) 'ok))
+          dec
+          (let ((missing (infer-report-missing-field data)))
+            (if (not (null missing))
+              (cons 'err (cat "invalid inference benchmark report (" path "): missing or invalid field '" missing "'"))
+              dec)))))))
+
+;; Builds and runs bench/ml/bench_infer.aln in scratch to capture structured quantized inference metrics.
+(def- run-infer-bench ((repo-dir str) (alien-bin str) (threads (? i64))
+                       (infer-bin str) (json-path str))
+  -> (pair sym i64) (!io !fs-ro !exec)
+  (print "")
+  (print (cat "==> Step 3b: Build and run Alien-ML quantized inference benchmark"
+              (if (null threads) "" (cat " (threads=" (str threads) ")"))))
+  (let* ((bres (sh/exec-in-dir repo-dir nil
+                 (list alien-bin "--file" "bench/ml/bench_infer.aln"
+                       "-O2" "--lib-dir" "lib" "--bin" infer-bin) ""))
+         (brc (at bres 0)))
+    (print-child-output (at bres 1) (at bres 2))
+    (if (not (fx= brc 0))
+      (cons 'err brc)
+      (let* ((infer-env (if (null threads) nil (list (cons "ALIEN_ML_THREADS" (str threads)))))
+             (args (list infer-bin "--call" "xa-cli-main" "--" "--json" json-path))
+             (res (sh/exec-in-dir repo-dir infer-env args ""))
+             (rc (at res 0)))
+        (print-child-output (at res 1) (at res 2))
+        (if (fx= rc 0) (cons 'ok 0) (cons 'err rc))))))
+
+;; Assembles the self-describing combined results.json object from training and optional inference reports.
+(def- build-combined-results ((repo-dir str) (actual-backend str) (iters i64) (warmup i64)
+                              (threads (? i64)) (alien (map str any))
+                              (pt (? (map str any))) (infer (? (map str any))))
+  -> (map str any) (!fs-ro !exec !try)
+  (let* ((pt-ver (if (null pt) (j/json-null) (j/jget-str pt "torch_version" "unknown")))
+         (eff-threads (cond
+                        ((not (null threads)) threads)
+                        ((not (null pt)) (j/jget-int pt "torch_threads" (j/json-null)))
+                        (t (j/json-null))))
+         (meta (put (put (put (put (put (put (put (put (make-map)
+                                                       "timestamp_utc" (detect-utc-timestamp))
+                                                  "alien_commit" (detect-git-commit repo-dir))
+                                             "backend" actual-backend)
+                                        "threads" eff-threads)
+                                   "iters" iters)
+                              "warmup" warmup)
+                         "pytorch_version" pt-ver)
+                    "host_cpu" (detect-host-cpu)))
+         (training (put (put (make-map) "alien" alien)
+                        "pytorch" (if (null pt) (j/json-null) pt)))
+         (root (put (put (put (make-map) "meta" meta) "training" training)
+                    "inference" (if (null infer) (j/json-null) infer))))
+    root))
+
+;; Atomically encodes and publishes the combined results JSON, creating parent directories if needed.
+(def- publish-combined-json ((destination str) (payload (map str any))) -> bool (!fs !fs-ro !try)
+  (let ((parent (sh/dirname destination)))
+    (and (or (fx= (len parent) 0) (sh/mkdir-p parent))
+         (sh/write-atomic destination (cat (j/encode-pretty payload) "\n") 420))))
+
+;; Publishes validated fresh JSON without changing an existing result when the child fails.
+(def- publish-report ((staged str) (destination str)) -> bool (!fs !fs-ro !try)
+  (let ((raw (sh/read-file-or staged nil)))
+    (and (not (null raw)) (sh/write-atomic destination raw 420))))
+
+;; Prints a child process's non-empty stdout and stderr without duplicating trailing newlines.
+(def- print-child-output ((out str) (err-out str)) -> bool !io
+  (if (fx> (len out) 0)
+    (print (s/rstrip-nl out))
+    nil)
+  (if (fx> (len err-out) 0)
+    (print-err (s/rstrip-nl err-out))
+    nil)
+  t)
+
+;; Prints one Markdown row of the Peak Memory & Handle Hygiene table for workload key.
+(def- print-mem-row ((key str) (aw (map str any)) (pw (? (map str any)))) -> bool !io
+  (let* ((a-entry (j/jget-map aw key nil))
+         (p-entry (if (null pw) nil (j/jget-map pw key nil)))
+         (a-peak (if (null a-entry) nil (j/jget-f64 a-entry "peak_bytes" nil)))
+         (a-handles-i (if (null a-entry) nil (j/jget-int a-entry "active_handles" nil)))
+         (a-handles (if (null a-handles-i) "N/A" (str a-handles-i)))
+         (p-str (if (null p-entry) "SKIP" (fmt-mb (j/jget-f64 p-entry "peak_bytes" nil)))))
+    (print (cat "| `" key "` | " (fmt-mb a-peak) " | " a-handles " | " p-str " |"))
+    t))
+
+;; Prints all rows of the Peak Memory & Handle Hygiene table.
+(def- print-mem-rows-loop ((keys (list str)) (aw (map str any)) (pw (? (map str any)))) -> bool !io
+  (if (null keys)
+    t
+    (progn
+      (print-mem-row (car keys) aw pw)
+      (print-mem-rows-loop (cdr keys) aw pw))))
+
+;; Prints the side-by-side Alien-ML vs PyTorch Markdown comparison and Peak Memory & Handle Hygiene tables.
+(def- print-comparison-markdown ((alien (map str any)) (pt (? (map str any)))
+                                 (alien-path str) (pt-path str) (threads (? i64))) -> bool !io
+  (let* ((aw (j/jget-map alien "workloads" (map)))
+         (pw (if (null pt) nil (j/jget-map pt "workloads" nil)))
+         (backend-s (j/jget-str alien "backend" "unknown"))
+         (warmup-i (j/jget-int alien "warmup" 0))
+         (iters-i (j/jget-int alien "iters" 0))
+         (thread-bit (if (null threads) "" (cat ", threads=" (str threads))))
+         (pt-bit (if (null pt)
+                   "PyTorch=SKIP"
+                   (cat "torch=`" (j/jget-str pt "torch_version" "unknown")
+                        "` (" (j/jget-str pt "device_name" "unknown") ")")))
+         (ag (j/jget-map aw "gemm_f32_256" (map)))
+         (pg (if (null pw) nil (j/jget-map pw "gemm_f32_256" nil)))
+         (ag-med (j/jget-f64 ag "median_ms" 0.0))
+         (ag-gf (j/jget-f64 ag "gflops" 0.0))
+         (ag-bmed (j/jget-f64 ag "batch_median_ms" 0.0))
+         (ag-bgf (j/jget-f64 ag "batch_gflops" 0.0))
+         (pg-med (if (null pg) nil (j/jget-f64 pg "median_ms" nil)))
+         (pg-gf (if (null pg) nil (j/jget-f64 pg "gflops" nil)))
+         (pg-bmed (if (null pg) nil (j/jget-f64 pg "batch_median_ms" nil)))
+         (pg-bgf (if (null pg) nil (j/jget-f64 pg "batch_gflops" nil)))
+         (pg-single (if (or (null pg-med) (null pg-gf))
+                      "SKIP"
+                      (cat (fmt-f64-3 pg-med) " ms (" (fmt-f64-2 pg-gf) " GF/s)")))
+         (pg-batch (if (or (null pg-bmed) (null pg-bgf))
+                     "SKIP"
+                     (cat (fmt-f64-3 pg-bmed) " ms (" (fmt-f64-2 pg-bgf) " GF/s)")))
+         (am (j/jget-map aw "minigpt_step_small" (map)))
+         (pm (if (null pw) nil (j/jget-map pw "minigpt_step_small" nil)))
+         (am-med (j/jget-f64 am "median_ms" 0.0))
+         (am-tps (j/jget-f64 am "tok_per_sec" 0.0))
+         (pm-med (if (null pm) nil (j/jget-f64 pm "median_ms" nil)))
+         (pm-tps (if (null pm) nil (j/jget-f64 pm "tok_per_sec" nil)))
+         (pm-str (if (or (null pm-med) (null pm-tps))
+                   "SKIP"
+                   (cat (fmt-f64-3 pm-med) " ms (" (fmt-f64-1 pm-tps) " tok/s)")))
+         (af (j/jget-map aw "fused_rmsnorm_gelu_block" (map)))
+         (pf (if (null pw) nil (j/jget-map pw "fused_rmsnorm_gelu_block" nil)))
+         (af-eager (j/jget-f64 af "eager_median_ms" 0.0))
+         (af-fused (j/jget-f64 af "fused_median_ms" 0.0))
+         (af-spd (j/jget-f64 af "speedup" 0.0))
+         (af-unfused (j/jget-int af "unfused_ops" 0))
+         (af-launches (j/jget-int af "fused_launches" 0))
+         (af-comp (j/jget-f64 af "compile_ms" 0.0))
+         (pf-eager (if (null pf) nil (j/jget-f64 pf "eager_median_ms" nil)))
+         (pf-comp-ok (if (null pf) nil (j/jget-bool pf "compile_available" nil)))
+         (pf-fused-val (if pf-comp-ok (j/jget-f64 pf "fused_median_ms" nil) nil))
+         (pf-spd-val (if pf-comp-ok (j/jget-f64 pf "speedup" nil) nil))
+         (pf-c-val (if pf-comp-ok (j/jget-f64 pf "compile_ms" nil) nil))
+         (pf-fused-str (cond
+                         ((and pf-comp-ok (not (null pf-fused-val)) (not (null pf-spd-val)))
+                          (cat (fmt-f64-3 pf-fused-val) " ms (" (fmt-f64-2 pf-spd-val) "x vs eager)"))
+                         ((not (null pf))
+                          (cat "SKIP (" (j/jget-str pf "compile_skip_reason" "unavailable") ")"))
+                         (t "SKIP")))
+         (pf-c-str (if (and pf-comp-ok (not (null pf-c-val))) (fmt-ms pf-c-val) "SKIP"))
+         (ak (j/jget-map aw "gpt2_kv_decode" (map)))
+         (pk (if (null pw) nil (j/jget-map pw "gpt2_kv_decode" nil)))
+         (ak-kv-ms (j/jget-f64 ak "kv_ms_per_tok" 0.0))
+         (ak-kv-tps (j/jget-f64 ak "kv_tok_per_sec" 0.0))
+         (ak-rc-ms (j/jget-f64 ak "recompute_ms_per_tok" 0.0))
+         (ak-rc-tps (j/jget-f64 ak "recompute_tok_per_sec" 0.0))
+         (pk-kv-ms (if (null pk) nil (j/jget-f64 pk "kv_ms_per_tok" nil)))
+         (pk-kv-tps (if (null pk) nil (j/jget-f64 pk "kv_tok_per_sec" nil)))
+         (pk-rc-ms (if (null pk) nil (j/jget-f64 pk "recompute_ms_per_tok" nil)))
+         (pk-rc-tps (if (null pk) nil (j/jget-f64 pk "recompute_tok_per_sec" nil)))
+         (pk-kv-str (if (or (null pk-kv-ms) (null pk-kv-tps))
+                      "SKIP"
+                      (cat (fmt-f64-3 pk-kv-ms) " ms/tok (" (fmt-f64-1 pk-kv-tps) " tok/s)")))
+         (pk-rc-str (if (or (null pk-rc-ms) (null pk-rc-tps))
+                      "SKIP"
+                      (cat (fmt-f64-3 pk-rc-ms) " ms/tok (" (fmt-f64-1 pk-rc-tps) " tok/s)")))
+         (ac (j/jget-map aw "cold_compile_plan" (map)))
+         (pc (if (null pw) nil (j/jget-map pw "cold_compile_plan" nil)))
+         (ac-first (j/jget-f64 ac "first_cold_ms" 0.0))
+         (ac-med (j/jget-f64 ac "median_ms" 0.0))
+         (ac-unfused (j/jget-int ac "unfused_ops" 0))
+         (ac-launches (j/jget-int ac "fused_launches" 0))
+         (pc-comp-ok (if (null pc) nil (j/jget-bool pc "compile_available" nil)))
+         (pc-first-v (if pc-comp-ok (j/jget-f64 pc "first_cold_ms" nil) nil))
+         (pc-med-v (if pc-comp-ok (j/jget-f64 pc "median_ms" nil) nil))
+         (pc-first-str (cond
+                         ((and pc-comp-ok (not (null pc-first-v))) (fmt-ms pc-first-v))
+                         ((not (null pc))
+                          (cat "SKIP (" (j/jget-str pc "compile_skip_reason" "unavailable") ")"))
+                         (t "SKIP")))
+         (pc-med-str (if (and pc-comp-ok (not (null pc-med-v))) (fmt-ms pc-med-v) "SKIP")))
+    (print (cat "### Alien-ML vs PyTorch Baseline (backend=`" backend-s
+                "`, warmup=" (str warmup-i) ", iters=" (str iters-i)
+                thread-bit ", " pt-bit ")"))
+    (print "")
+    (print "| Workload | Metric | Alien-ML | PyTorch | Alien-ML vs PyTorch (PT/Alien) |")
+    (print "|---|---|---:|---:|---:|")
+    (print (cat "| `gemm_f32_256` (256x256) | Median latency (GFLOP/s) | "
+                (fmt-f64-3 ag-med) " ms (" (fmt-f64-2 ag-gf) " GF/s) | "
+                pg-single " | " (fmt-ratio pg-med ag-med) " |"))
+    (print (cat "| `gemm_f32_256` (batch 8x256x256) | Median latency (GFLOP/s) | "
+                (fmt-f64-3 ag-bmed) " ms (" (fmt-f64-2 ag-bgf) " GF/s) | "
+                pg-batch " | " (fmt-ratio pg-bmed ag-bmed) " |"))
+    (print (cat "| `minigpt_step_small` (fwd+bwd+AdamW) | Median ms/step (tok/s) | "
+                (fmt-f64-3 am-med) " ms (" (fmt-f64-1 am-tps) " tok/s) | "
+                pm-str " | " (fmt-ratio pm-med am-med) " |"))
+    (print (cat "| `fused_rmsnorm_gelu_block` (eager) | Median latency | "
+                (fmt-f64-3 af-eager) " ms | "
+                (if (null pf) "SKIP" (fmt-ms pf-eager)) " | "
+                (fmt-ratio pf-eager af-eager) " |"))
+    (print (cat "| `fused_rmsnorm_gelu_block` (fused / compile) | Median latency (speedup) | "
+                (fmt-f64-3 af-fused) " ms (" (fmt-f64-2 af-spd) "x, "
+                (str af-unfused) "->" (str af-launches) " ops) | "
+                pf-fused-str " | " (fmt-ratio pf-fused-val af-fused) " |"))
+    (print (cat "| `fused_rmsnorm_gelu_block` (plan compile) | Cold compile time | "
+                (fmt-f64-3 af-comp) " ms | " pf-c-str " | "
+                (fmt-ratio pf-c-val af-comp) " |"))
+    (print (cat "| `gpt2_kv_decode` (16-tok KV-cache) | ms/tok (tok/s) | "
+                (fmt-f64-3 ak-kv-ms) " ms/tok (" (fmt-f64-1 ak-kv-tps) " tok/s) | "
+                pk-kv-str " | " (fmt-ratio pk-kv-ms ak-kv-ms) " |"))
+    (print (cat "| `gpt2_kv_decode` (16-tok recompute) | ms/tok (tok/s) | "
+                (fmt-f64-3 ak-rc-ms) " ms/tok (" (fmt-f64-1 ak-rc-tps) " tok/s) | "
+                pk-rc-str " | " (fmt-ratio pk-rc-ms ak-rc-ms) " |"))
+    (print (cat "| `cold_compile_plan` (first cold) | Cold compile time | "
+                (fmt-f64-3 ac-first) " ms (" (str ac-unfused) "->" (str ac-launches) " ops) | "
+                pc-first-str " | " (fmt-ratio pc-first-v ac-first) " |"))
+    (print (cat "| `cold_compile_plan` (median) | Median compile time | "
+                (fmt-f64-3 ac-med) " ms | " pc-med-str " | "
+                (fmt-ratio pc-med-v ac-med) " |"))
+    (print "")
+    (print "#### Peak Memory & Handle Hygiene")
+    (print "")
+    (print "| Workload | Alien-ML Peak Tensor Mem | Alien-ML Leaked Handles | PyTorch Peak Mem (CPU RSS / CUDA Alloc) |")
+    (print "|---|---:|---:|---:|")
+    (print-mem-rows-loop
+      (list "gemm_f32_256" "minigpt_step_small" "fused_rmsnorm_gelu_block"
+            "gpt2_kv_decode" "cold_compile_plan")
+      aw pw)
+    (print "")
+    (print (cat "JSON artifacts: Alien-ML=`" alien-path
+                "`, PyTorch=`" (if (null pt) "SKIP" pt-path) "`"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; CLI specification and benchmark orchestration
+;; ---------------------------------------------------------------------------
+
+;; Returns the declarative cli option specification list for run_bench.aln.
+(def- bench-cli-specs () -> (list any)
+  (list
+    (list "backend" 'str nil "cpu" "Execution backend: cpu|cuda|auto")
+    (list "device" 'int nil nil "Optional CUDA ordinal (setting one requires CUDA with --backend auto)")
+    (list "iters" 'pos-int nil 5 "Timed iterations per workload")
+    (list "warmup" 'int nil 2 "Warmup iterations per workload (>= 0)")
+    (list "threads" 'pos-int nil nil "Optional CPU thread count (sets ALIEN_ML_THREADS and OMP/MKL_NUM_THREADS)")
+    (list "out-dir" 'str nil nil "Artifact directory (default: a fresh directory under TMPDIR)")
+    (list "skip-pytorch" 'flag nil nil "Run Alien-ML benchmark only and skip PyTorch comparison")
+    (list "bin" 'str nil "" "Optional explicit output path for compiled bench_ml binary")
+    (list "alien-json" 'str nil "" "Optional explicit output path for Alien-ML JSON results")
+    (list "pytorch-json" 'str nil "" "Optional explicit output path for PyTorch JSON results")
+    (list "out-json" 'str nil "" "Optional explicit output path for combined ML results JSON")
+    (list "with-infer" 'flag nil nil "Also run bench/ml/bench_infer.aln and include inference metrics in --out-json")
+    (list "infer-json" 'str nil "" "Optional path to pre-computed bench_infer.aln --json output to merge into --out-json")
+    (list "skip-build" 'flag nil nil "Reuse existing --bin binary instead of recompiling")))
+
+;; Returns t iff backend is one of cpu, cuda, or auto.
+(def- valid-backend-p ((b str)) -> bool
+  (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
+
+;; Runs the optional PyTorch baseline on the same resolved backend as Alien-ML.
+(def- run-pytorch ((repo-dir str) (backend str) (device i64) (iters i64) (warmup i64)
+                   (threads (? i64)) (json-path str) (skip-pytorch bool)) -> (pair sym i64) (!io !fs-ro !exec)
+  (print "")
+  (print (cat "==> Step 3: Run PyTorch benchmark (backend=" backend ", device=" (str device)
+              ", iters=" (str iters) ", warmup=" (str warmup)
+              (if (null threads) "" (cat ", threads=" (str threads))) ")"))
+  (if skip-pytorch
+    (progn
+      (print "[SKIP] bench_pytorch.py: skipped via --skip-pytorch")
+      (cons 'skip 0))
+    (let ((py (resolve-python3)))
+      (if (null py)
+        (progn
+          (print "[SKIP] bench_pytorch.py: python3 not found")
+          (cons 'skip 0))
+        (let* ((py-bin (sh/abs-path py))
+               (probe (sh/exec-cmd (list py-bin "-c" "import torch") "")))
+          (if (not (fx= (at probe 0) 0))
+            (progn
+              (print "[SKIP] bench_pytorch.py: python3 torch package not found")
+              (cons 'skip 0))
+            (let* ((pt-env (if (null threads) nil
+                             (list (cons "OMP_NUM_THREADS" (str threads))
+                                   (cons "MKL_NUM_THREADS" (str threads)))))
+                   (res (sh/exec-in-dir repo-dir pt-env
+                          (list py-bin "bench/ml/bench_pytorch.py" "--backend" backend
+                                "--device" (str device) "--iters" (str iters)
+                                "--warmup" (str warmup) "--json" json-path) ""))
+                   (rc (at res 0)))
+              (print-child-output (at res 1) (at res 2))
+              (if (fx= rc 0) (cons 'ok 0) (cons 'err rc)))))))))
+
+;; Returns true only when every requested benchmark measurement is present and numeric.
+(def- has-metrics ((m any) (keys (list str))) -> bool
+  (or (null keys)
+      (and (not (null (j/jget-f64 m (car keys) nil))) (has-metrics m (cdr keys)))))
+
+;; Checks the exact integer launch counts consumed by the Markdown formatter, not just numeric fields.
+(def- has-launch-counts ((m any)) -> bool
+  (let ((unfused (j/jget-int m "unfused_ops" nil))
+        (fused (j/jget-int m "fused_launches" nil)))
+    (and (not (null unfused)) (>= unfused 0) (not (null fused)) (>= fused 0))))
+
+;; Prevents missing or malformed Alien measurements from being printed as fabricated zeroes.
+(def- alien-report-complete-p ((data (map str any))) -> bool
+  (let* ((w (j/jget-map data "workloads" nil))
+         (fused (j/jget-map w "fused_rmsnorm_gelu_block" nil))
+         (cold (j/jget-map w "cold_compile_plan" nil)))
+    (and (has-metrics (j/jget-map w "gemm_f32_256" nil)
+                      '("median_ms" "gflops" "batch_median_ms" "batch_gflops"))
+         (has-metrics (j/jget-map w "minigpt_step_small" nil) '("median_ms" "tok_per_sec"))
+         (has-metrics fused '("eager_median_ms" "fused_median_ms" "speedup" "compile_ms"))
+         (has-launch-counts fused)
+         (has-metrics (j/jget-map w "gpt2_kv_decode" nil)
+                      '("kv_ms_per_tok" "kv_tok_per_sec" "recompute_ms_per_tok" "recompute_tok_per_sec"))
+         (has-metrics cold '("first_cold_ms" "median_ms"))
+         (has-launch-counts cold))))
+
+;; Resolves optional quantized inference metrics by running bench_infer.aln or reading --infer-json.
+(def- resolve-infer-report ((repo-dir str) (alien-bin (? str)) (threads (? i64))
+                            (with-infer bool) (infer-json str) (staged-infer-bin str) (staged-infer str))
+  -> (pair sym any) (!io !fs-ro !exec !try)
+  (cond
+    (with-infer
+     (if (null alien-bin)
+       (cons 'err "alien binary required for --with-infer")
+       (let ((status (run-infer-bench repo-dir alien-bin threads staged-infer-bin staged-infer)))
+         (if (not (eq (car status) 'ok))
+           (cons 'err (cat "inference benchmark failed (rc=" (str (cdr status)) ")"))
+           (read-infer-json-map staged-infer)))))
+    ((fx> (len infer-json) 0)
+     (read-infer-json-map infer-json))
+    (t (cons 'ok nil))))
+
+;; Resolves path canonically via realpath, falling back to lexical normalization.
+(def- canonical-path ((p str)) -> str (!fs-ro !exec)
+  (let ((rp (sh/realpath p)))
+    (if (and (stringp rp) (fx> (len rp) 0)) rp (normalize-cli-path p))))
+
+;; Resolves alien-run from <repo>/build/alien-run, PATH, or standard system directories.
+(def- resolve-alien-run ((repo-dir str) (cur-path str)) -> (? str) (!fs-ro !exec)
+  (let ((cand (sh/path-join repo-dir "build/alien-run")))
+    (if (and (sh/file-p cand) (sh/exec-p cand))
+      cand
+      (let ((in-path (if (fx> (len cur-path) 0)
+                       (find-in-path-loop (s/split-str cur-path ":") "alien-run")
+                       nil)))
+        (if (not (null in-path)) in-path (sh/which "alien-run"))))))
+
+;; Auto-invokes tools/scripts/update-bench-docs.aln after writing the canonical bench/ml/results.json, unless disabled.
+(def- maybe-update-bench-docs ((repo-dir str) (out-json str)) -> i64 (!io !fs-ro !exec)
+  (let* ((upd-env (sh/getenv-or "UPDATE_BENCH_DOCS" "1"))
+         (default-out (sh/path-join repo-dir "bench/ml/results.json"))
+         (out-canon (canonical-path out-json))
+         (default-canon (canonical-path default-out))
+         (aln-script (sh/path-join repo-dir "tools/scripts/update-bench-docs.aln")))
+    (cond
+      ((equal upd-env "0")
+       (print "[SKIP] Update Benchmark Charts & Docs: skipped via UPDATE_BENCH_DOCS=0")
+       0)
+      ((not (equal out-canon default-canon))
+       (print (cat "[SKIP] Update Benchmark Charts & Docs: non-default --out-json path (" out-json ")"))
+       0)
+      ((not (sh/file-p aln-script))
+       (print "[SKIP] Update Benchmark Charts & Docs: tools/scripts/update-bench-docs.aln not found")
+       0)
+      (t
+       (let* ((cur-path (sh/getenv-or "PATH" ""))
+              (build-dir (sh/path-join repo-dir "build"))
+              (child-path (if (fx> (len cur-path) 0) (cat build-dir ":" cur-path) build-dir))
+              (runner (resolve-alien-run repo-dir cur-path))
+              (cmd (if (not (null runner))
+                     (list runner aln-script "--root" repo-dir)
+                     (list aln-script "--root" repo-dir))))
+         (print "")
+         (print "==> Step 5: Update Benchmark Charts & Docs")
+         (let* ((res (sh/exec-in-dir repo-dir (list (cons "PATH" child-path)) cmd ""))
+                (rc (at res 0)))
+           (print-child-output (at res 1) (at res 2))
+           (if (not (fx= rc 0))
+             (print-err (cat "Error: update-bench-docs.aln failed (rc=" (str rc) ")"))
+             nil)
+           rc))))))
+
+;; Validates all child reports before publishing files or printing measured comparisons.
+(def- finish-bench ((repo-dir str) (alien-bin (? str)) (backend str) (device i64)
+                    (iters i64) (warmup i64) (threads (? i64)) (skip-pytorch bool)
+                    (with-infer bool) (infer-json str) (out-json str)
+                    (staged-alien str) (staged-pt str) (staged-infer-bin str) (staged-infer str)
+                    (alien-json str) (pytorch-json str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((al (read-json-map staged-alien iters warmup))
+         (actual-backend (j/jget-str (cdr al) "backend" "")))
+    (cond
+      ((not (eq (car al) 'ok))
+       (print-err (cat "Error: Alien-ML: " (str (cdr al))))
+       1)
+      ((not (alien-report-complete-p (cdr al)))
+       (print-err "Error: incomplete Alien-ML workload measurements")
+       1)
+      ((not (or (equal backend "auto") (equal backend actual-backend)))
+       (print-err "Error: Alien-ML backend does not match the requested backend")
+       1)
+      (t
+       (let* ((status (run-pytorch repo-dir actual-backend device iters warmup threads staged-pt skip-pytorch))
+              (pt (if (eq (car status) 'ok) (read-json-map staged-pt iters warmup) (cons 'ok nil))))
+         (cond
+           ((eq (car status) 'err)
+            (print-err (cat "Error: PyTorch benchmark failed (rc=" (str (cdr status)) ")"))
+            (cdr status))
+           ((not (eq (car pt) 'ok))
+            (print-err (cat "Error: PyTorch: " (str (cdr pt))))
+            1)
+           ((and (cdr pt) (not (equal actual-backend (j/jget-str (cdr pt) "backend" ""))))
+            (print-err "Error: Alien-ML and PyTorch ran on different backends")
+            1)
+           (t
+            (let ((inf (resolve-infer-report repo-dir alien-bin threads with-infer infer-json
+                                             staged-infer-bin staged-infer)))
+              (cond
+                ((not (eq (car inf) 'ok))
+                 (print-err (cat "Error: Inference: " (str (cdr inf))))
+                 1)
+                ((not (publish-report staged-alien alien-json))
+                 (print-err (cat "Error: could not publish benchmark report: " alien-json))
+                 1)
+                ((and (cdr pt) (not (publish-report staged-pt pytorch-json)))
+                 (print-err (cat "Error: could not publish benchmark report: " pytorch-json))
+                 1)
+                ((and (fx> (len out-json) 0)
+                      (not (publish-combined-json
+                             out-json
+                             (build-combined-results
+                               repo-dir actual-backend iters warmup threads
+                               (cdr al) (cdr pt) (cdr inf)))))
+                 (print-err (cat "Error: could not publish combined benchmark report: " out-json))
+                 1)
+                (t
+                 (print "")
+                 (print "==> Step 4: Side-by-Side Markdown Comparison")
+                 (print "")
+                 (print-comparison-markdown (cdr al) (cdr pt) alien-json pytorch-json threads)
+                 (if (fx> (len out-json) 0)
+                   (progn
+                     (print (cat "Combined JSON artifact: `" out-json "`"))
+                     (maybe-update-bench-docs repo-dir out-json))
+                   0)))))))))))
+
+;; Builds or reuses the benchmark, then stages child output in per-invocation scratch.
+(def- run-bench-pipeline ((repo-dir str) (alien-bin (? str))
+                          (backend str) (device (? i64)) (iters i64) (warmup i64)
+                          (threads (? i64)) (out-dir str) (skip-pytorch bool)
+                          (skip-build bool) (with-infer bool) (infer-json str)
+                          (out-json str) (bench-bin str)
+                          (alien-json str) (pytorch-json str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((or (equal bench-bin alien-json)
+         (and (not skip-pytorch) (or (equal bench-bin pytorch-json) (equal alien-json pytorch-json))))
+     (print-err "Error: benchmark binary and JSON paths must be distinct")
+     2)
+    ((and (fx> (len out-json) 0)
+          (or (equal out-json bench-bin)
+              (equal out-json alien-json)
+              (and (not skip-pytorch) (equal out-json pytorch-json))
+              (and (fx> (len infer-json) 0) (equal out-json infer-json))))
+     (print-err "Error: --out-json path must be distinct from other artifact paths")
+     2)
+    ((and skip-build (not (and (sh/file-p bench-bin) (sh/exec-p bench-bin))))
+     (print-err (cat "Error: --skip-build requires an existing executable: " bench-bin))
+     1)
+    ((and (or (not skip-build) with-infer) (null alien-bin))
+     (print-err "Error: ./build/alien not found or not executable. Build the compiler first.")
+     1)
+    ((not (sh/mkdir-p out-dir))
+     (print-err (cat "Error: failed to create output directory: " out-dir))
+     1)
+    (t
+     (print "==> Step 1: Build bench/ml/bench_ml.aln (-O2)")
+     (let ((build-rc (if skip-build
+                       (progn (print (cat "    Reusing existing binary: " bench-bin)) 0)
+                       (let ((res (sh/exec-in-dir repo-dir nil
+                                    (list alien-bin "--file" "bench/ml/bench_ml.aln"
+                                          "-O2" "--lib-dir" "lib" "--bin" bench-bin) "")))
+                         (print-child-output (at res 1) (at res 2))
+                         (at res 0)))))
+       (if (not (fx= build-rc 0))
+         (progn
+           (print-err (cat "Error: failed to build bench/ml/bench_ml.aln (rc=" (str build-rc) ")"))
+           build-rc)
+         (sh/with-temp-dir "alien-ml-bench-json"
+           (lambda ((dir str)) -> i64
+             (let* ((scratch (sh/abs-path dir))
+                    (staged-alien (sh/path-join scratch "alien.json"))
+                    (staged-pt (sh/path-join scratch "pytorch.json"))
+                    (staged-infer-bin (sh/path-join scratch "bench_infer_bin"))
+                    (staged-infer (sh/path-join scratch "infer.json"))
+                    ;; An explicit ordinal forces CUDA in the runtime, even with backend=auto.
+                    (device-args (if (null device) nil (list "--device" (str device))))
+                    (alien-env (append (if (null device) (list (cons "ALIEN_ML_DEVICE_ID" nil)) nil)
+                                       (if (null threads) nil (list (cons "ALIEN_ML_THREADS" (str threads)))))))
+               (print "")
+               (print (cat "==> Step 2: Run Alien-ML benchmark (backend=" backend
+                           (if (null device) "" (cat ", device=" (str device)))
+                           ", iters=" (str iters) ", warmup=" (str warmup)
+                           (if (null threads) "" (cat ", threads=" (str threads))) ")"))
+               (let* ((args (append (list bench-bin "--call" "main" "--" "--backend" backend)
+                                    (append device-args (list "--iters" (str iters) "--warmup" (str warmup)
+                                                              "--json" staged-alien))))
+                      (res (sh/exec-in-dir repo-dir alien-env args ""))
+                      (rc (at res 0)))
+                 (print-child-output (at res 1) (at res 2))
+                 (if (not (fx= rc 0))
+                   (progn
+                     (print-err (cat "Error: Alien-ML benchmark failed (rc=" (str rc) ")"))
+                     rc)
+                   (finish-bench repo-dir alien-bin backend (if (null device) 0 device)
+                                 iters warmup threads skip-pytorch with-infer infer-json out-json
+                                 staged-alien staged-pt staged-infer-bin staged-infer alien-json pytorch-json)))))))))))
+
+;; Resolve a CLI path relative to the caller's working directory to an absolute path.
+(def- normalize-cli-path ((p str)) -> str !fs-ro
+  (let ((ap (sh/abs-path p)))
+    (if (null ap) p ap)))
+
+;; Runs the CLI request, keeping successful artifacts but cleaning any failed implicit output directory.
+(def- run-with-output-paths ((repo-dir str) (opts (map str any))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((backend (get opts "backend"))
+         (requested-dir (get opts "out-dir"))
+         (implicit-dir (null requested-dir))
+         (out-dir (if implicit-dir (sh/mktemp-dir "alien-ml-bench") requested-dir)))
+    (if (null out-dir)
+      (progn (print-err "Error: could not create a temporary benchmark directory") 1)
+      (let* ((out-dir-abs (normalize-cli-path out-dir))
+             (bin-opt (get opts "bin"))
+             (al-json-opt (get opts "alien-json"))
+             (pt-json-opt (get opts "pytorch-json"))
+             (out-json-opt (get opts "out-json"))
+             (infer-json-opt (get opts "infer-json"))
+             (bench-bin (normalize-cli-path (if (fx> (len bin-opt) 0) bin-opt
+                                              (sh/path-join out-dir-abs "bench_ml_bin"))))
+             (alien-json (normalize-cli-path (if (fx> (len al-json-opt) 0) al-json-opt
+                                               (sh/path-join out-dir-abs (cat "alien_ml_" backend ".json")))))
+             (pytorch-json (normalize-cli-path (if (fx> (len pt-json-opt) 0) pt-json-opt
+                                                 (sh/path-join out-dir-abs (cat "pytorch_ml_" backend ".json")))))
+             (out-json (if (fx> (len out-json-opt) 0) (normalize-cli-path out-json-opt) ""))
+             (infer-json (if (fx> (len infer-json-opt) 0) (normalize-cli-path infer-json-opt) ""))
+             (skip-build (not (null (get opts "skip-build"))))
+             (with-infer (not (null (get opts "with-infer"))))
+             (alien-bin (if (and skip-build (not with-infer)) nil (resolve-alien-bin repo-dir)))
+             (res (xa-try
+                    (lambda ()
+                      (run-bench-pipeline repo-dir alien-bin
+                                          backend (get opts "device") (get opts "iters") (get opts "warmup")
+                                          (get opts "threads") out-dir-abs (not (null (get opts "skip-pytorch")))
+                                          skip-build with-infer infer-json out-json
+                                          bench-bin alien-json pytorch-json))))
+             (rc (if (eq (at res 0) 'ok)
+                   (at res 1)
+                   (progn (print-err (cat "Error: " (str (at res 1)))) 1))))
+        (if (and implicit-dir (not (fx= rc 0)) (not (sh/rm-rf out-dir-abs)))
+          (print-err (cat "Error: failed to remove temporary benchmark directory: " out-dir-abs))
+          nil)
+        rc))))
+
+;; CLI entry point for the pure Alien ML benchmark runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv))
+         (argv0 (if (pairp argv) (car argv) "bench/ml/run_bench.aln"))
+         (args (if (pairp argv) (cdr argv) nil))
+         (specs (bench-cli-specs))
+         (usage (cli/format-usage "bench/ml/run_bench.aln"
+                                  "Build and run Alien-ML vs PyTorch benchmarks side by side."
+                                  specs))
+         (pr (cli/parse-args args specs)))
+    (cond
+      ((not (cli/ok-p pr))
+       (progn
+         (print-err (cat "Error: " (str (cdr pr))))
+         (print-err usage)
+         2))
+      ((get (cdr pr) "help")
+       (progn
+         (print usage)
+         0))
+      ((pairp (get (cdr pr) "_pos"))
+       (progn
+         (print-err (cat "Error: unexpected positional argument: " (car (get (cdr pr) "_pos"))))
+         (print-err usage)
+         2))
+      (t
+       (let* ((opts (cdr pr))
+              (backend (get opts "backend"))
+              (device (get opts "device"))
+              (warmup (get opts "warmup"))
+              (out-dir (get opts "out-dir")))
+         (cond
+           ((not (valid-backend-p backend))
+            (print-err (cat "Error: --backend must be one of cpu, cuda, auto (got: " backend ")"))
+            2)
+           ((and (not (null device)) (fx< device 0))
+            (print-err (cat "Error: --device must be >= 0 (got: " (str device) ")"))
+            2)
+           ((and (not (null device)) (fx> device 2147483647))
+            (print-err "Error: --device must be <= 2147483647")
+            2)
+           ((fx< warmup 0)
+            (print-err (cat "Error: --warmup must be >= 0 (got: " (str warmup) ")"))
+            2)
+           ((and (not (null out-dir)) (fx= (len out-dir) 0))
+            (print-err "Error: --out-dir must be non-empty")
+            2)
+           ((and (not (null (get opts "with-infer"))) (fx> (len (get opts "infer-json")) 0))
+            (print-err "Error: --with-infer and --infer-json cannot be used together")
+            2)
+           ((and (or (not (null (get opts "with-infer"))) (fx> (len (get opts "infer-json")) 0))
+                 (fx= (len (get opts "out-json")) 0))
+            (print-err "Error: --with-infer and --infer-json require --out-json")
+            (print-err usage)
+            2)
+           (t
+            (let ((repo-dir (resolve-repo-dir argv0)))
+              (if (null repo-dir)
+                (progn
+                  (print-err "Error: could not locate repository root (missing bench/ml/bench_ml.aln)")
+                  1)
+                (run-with-output-paths repo-dir opts))))))))))

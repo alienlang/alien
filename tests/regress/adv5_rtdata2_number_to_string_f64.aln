@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; rtdata-2: number-to-string is integer-only; an f64 raises "Expected integer"
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) 'err)) (at e 1) e))
+(def id (x) x)
+(def main () !try
+  (list (rt-msg (xa-try (lambda () (number-to-string (id 1.5)))))
+        (number-to-string (id 42))
+        (number-to-string (id -7))))

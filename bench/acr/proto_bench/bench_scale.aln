@@ -1,0 +1,85 @@
+;;; Live green actors held at a barrier before any worker is released.
+
+;; Announce readiness, then return a unique ID only after the barrier opens.
+(def- worker ((parent (pid i64)) (id i64)) -> bool !actors
+  (send parent 0)
+  (recv-match
+    ('go (send parent id) t)))
+
+;; Keep every PID so the driver can release precisely the actors it spawned.
+(def- spawn-all ((parent (pid i64)) (i i64) (n i64) (pids (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx> i n) pids
+    (spawn-all parent (fx+ i 1) n (cons (spawn worker (list parent i)) pids))))
+
+;; Consume exactly one readiness message per actor before opening the barrier.
+(def- await-ready ((remaining i64)) -> bool !actors
+  (if (fx= remaining 0) t
+    (recv-match
+      (0 (await-ready (fx- remaining 1)))
+      ((:after 15000) (error "scale: ready timeout")))))
+
+;; Release the whole cohort only after the last worker has checked in.
+(def- release ((pids (list (pid sym)))) -> bool !actors
+  (if (null pids) t
+    (progn (send (car pids) 'go) (release (cdr pids)))))
+
+;; Count and sum the reported IDs, rejecting messages outside the cohort.
+(def- collect ((remaining i64) (n i64) (sum i64)) -> i64 !actors
+  (if (fx= remaining 0) sum
+    (recv-match
+      (id (if (and (fx> id 0) (fx<= id n))
+            (collect (fx- remaining 1) n (fx+ sum id))
+            (error "scale: invalid worker ID")))
+      ((:after 15000) (error "scale: reply timeout")))))
+
+;; Parse the decimal field at the start of s (leading blanks skipped); 0 when there is none.
+(def- leading-int ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s)) acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (leading-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        ((and (not seen) (or (fx= c 32) (fx= c 9))) (leading-int s (fx+ i 1) acc nil))
+        (t acc)))))
+
+;; Scheduler run time (ns, user plus system) summed over this process's live threads, as the other arms report.
+(def- cpu-ns-loop ((tids (list str)) (acc i64)) -> i64 !fs-ro
+  (if (null tids) acc
+    (let ((path (cat "/proc/self/task/" (car tids) "/schedstat")))
+      (cpu-ns-loop (cdr tids) (if (null (sys-stat path)) acc (fx+ acc (leading-int (read-file path) 0 0 nil)))))))
+
+;; Sample the process CPU time in nanoseconds.
+(def- cpu-ns () -> i64 !fs-ro
+  (cpu-ns-loop (sys-readdir "/proc/self/task") 0))
+
+;; Read the process-wide high-water mark, failing rather than recording a missing metric.
+(def- peak-rss () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (at (string-find s "\nVmHWM:" 0))
+         (kb (if (fx< at 0) 0 (leading-int s (fx+ at 7) 0 nil))))
+    (if (fx> kb 0) kb (error "scale: missing or zero VmHWM"))))
+
+;; Time spawn-to-ready and release-to-sum separately, then verify the result.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors)
+  (let* ((args (cli-args))
+         (n (if (null args) 100000 (int (car args)))))
+    (if (not (or (fx= n 100000) (fx= n 250000) (fx= n 500000)))
+      (error "scale: N must be 100000, 250000 or 500000")
+      (let* ((c0 (cpu-ns))
+             (t0 (sys-time-ns))
+             (pids (spawn-all (self) 1 n nil))
+             (_ready (await-ready n))
+             (t1 (sys-time-ns))
+             (_go (release pids))
+             (sum (collect n n 0))
+             (t2 (sys-time-ns))
+             (c2 (cpu-ns))
+             (kb (peak-rss)))
+        (if (not (fx= sum (fx/ (fx* n (fx+ n 1)) 2)))
+          (error "scale: checksum mismatch")
+          (progn
+            (print (cat "RESULT workload=scale n=" (str n)
+                        " elapsed_ns=" (str (fx- t2 t0))
+                        " spawn_ns=" (str (fx- t1 t0))
+                        " barrier_sum_ns=" (str (fx- t2 t1))
+                        " vmhwm_kb=" (str kb) " checksum=" (str sum) " cpu_ns=" (str (fx- c2 c0))))
+            0))))))

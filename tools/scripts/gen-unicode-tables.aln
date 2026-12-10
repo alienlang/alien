@@ -1,0 +1,1711 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/gen-unicode-tables.aln -- Generates the unicode data modules and trimmed conformance files
+;;;
+;;; Usage:
+;;;   tools/scripts/gen-unicode-tables.aln --ucd <dir> [--root <repo>] [--check]
+;;;
+;;; <dir> holds the Unicode 16.0.0 UCD files under their unicode.org names, as fetched by
+;;;   for f in UnicodeData.txt DerivedNormalizationProps.txt NormalizationTest.txt SpecialCasing.txt \
+;;;            CaseFolding.txt DerivedCoreProperties.txt EastAsianWidth.txt Scripts.txt PropertyValueAliases.txt \
+;;;            auxiliary/GraphemeBreakProperty.txt auxiliary/WordBreakProperty.txt \
+;;;            auxiliary/SentenceBreakProperty.txt auxiliary/GraphemeBreakTest.txt auxiliary/WordBreakTest.txt \
+;;;            auxiliary/SentenceBreakTest.txt emoji/emoji-data.txt; do
+;;;     mkdir -p "$dir/$(dirname "$f")" && curl -fsS -o "$dir/$f" "https://www.unicode.org/Public/16.0.0/ucd/$f"
+;;;   done
+;;; Every input must match the SHA-256 pinned in ucd-inputs below, so the output is reproducible byte for byte.
+;;;
+;;; Writes lib/unicode_data_{norm,case,seg,prop}.aln (compact base-91 string tables, see unicode) and the
+;;; comment-free conformance files tests/data/unicode/*.txt. --check regenerates in memory and exits 1 when any
+;;; output differs from the file on disk. The UCD is (c) Unicode, Inc., used under the Unicode License v3, whose
+;;; verbatim text is tests/data/unicode/LICENSE (pinned below and checked on every run, from
+;;; https://www.unicode.org/license.txt); the raw UCD files are not committed.
+
+(import str :as s)
+(import sh :as sh)
+
+;; ---------------------------------------------------------------------------
+;; Pinned inputs
+;; ---------------------------------------------------------------------------
+
+;; The Unicode version every table and conformance file is generated from.
+(def- ucd-version () -> str "16.0.0")
+
+;; Each UCD input path (relative to --ucd) with its pinned SHA-256.
+(def- ucd-inputs () -> (list (pair str str))
+  (list (cons "UnicodeData.txt" "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f")
+        (cons "DerivedNormalizationProps.txt" "4d4c03892dea9146d674b686e495df2d55a28d071ac474041d73518f887abddc")
+        (cons "NormalizationTest.txt" "d811971453e7075e1ad56fb1b301eece5aa80757b81f6156e74a1bfb3ae5ceb1")
+        (cons "SpecialCasing.txt" "8d5de354eef79f2395a54c9c7dcebbaf3d30fc962d0f85611ea97aa973a0c451")
+        (cons "CaseFolding.txt" "6f1f9c588eb4a5c718d9e8f93b782685e5c7fec872cf05e8e6878053599e09bb")
+        (cons "DerivedCoreProperties.txt" "39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd")
+        (cons "EastAsianWidth.txt" "43adc76c0686a42cb370764eb8cfe2b2a45b10b855e5572a2db4a0eecce15d5b")
+        (cons "Scripts.txt" "9e88f0a677df47311106340be8ede2ecdacd9c1c931831218d2be6d5508e0039")
+        (cons "PropertyValueAliases.txt" "440fd3e5460b9bfe31da67b6f923992e1989d31fe2ed91e091c4b8f8e2620bf9")
+        (cons "auxiliary/GraphemeBreakProperty.txt" "c29360bd6f7132811d701d29069541e827eb44bfc4c8fbde8c370d6982689dc1")
+        (cons "auxiliary/WordBreakProperty.txt" "476464e71a4b7b779b8ba7c5671f4338fea77da8e6b6b05fb82b3fdd14603779")
+        (cons "auxiliary/SentenceBreakProperty.txt" "20aab5eca3842c7a27cc6756d74488a4a5f744c8dca2948ec1128f26a60d1f79")
+        (cons "auxiliary/GraphemeBreakTest.txt" "ee2b9354d270ac061b29f09662cafea06341d77e704b8cc6bd72aaeeda363cb5")
+        (cons "auxiliary/WordBreakTest.txt" "ad985d5721f3fa6b45495663dfe44180f2f68976100dee0ea7451ef1a8f838e8")
+        (cons "auxiliary/SentenceBreakTest.txt" "0aef84034ee1789eb71021454fac384e83080b05922272d63cf297f4bf08150e")
+        (cons "emoji/emoji-data.txt" "f1365a5173eee18e1f98b240cdc492e84a25f1ce7e0c9d1094eb29c41a22696a")))
+
+;; The vendored verbatim Unicode License v3 text (relative to --root) and its pinned SHA-256.
+(def- license-file () -> (pair str str)
+  (cons "tests/data/unicode/LICENSE" "e7a93b009565cfce55919a381437ac4db883e9da2126fa28b91d12732bc53d96"))
+
+;; "" when the license file under root is the pinned verbatim text, else an error message.
+(def- license-error ((root str)) -> str (!fs-ro !try)
+  (let* ((rel (car (license-file))) (want (cdr (license-file))) (text (sh/read-file-or (sh/path-join root rel) nil)))
+    (cond
+      ((not (stringp text)) (cat "cannot read " rel " (the verbatim Unicode License v3 from https://www.unicode.org/license.txt)"))
+      ((not (equal (s/bytes-to-hex (sha256 text)) want)) (cat rel ": SHA-256 does not match the pinned " want))
+      (t ""))))
+
+;; Reads every pinned input into a map from relative path to contents, or returns an error message.
+(def- load-inputs ((dir str) (xs (list (pair str str))) (acc (map str str))) -> (or (map str str) str) (!fs-ro !try)
+  (if (null xs)
+    acc
+    (let* ((rel (car (car xs)))
+           (want (cdr (car xs)))
+           (path (sh/path-join dir rel))
+           (text (sh/read-file-or path nil)))
+      (cond
+        ((not (stringp text)) (cat "cannot read " path))
+        ((not (equal (s/bytes-to-hex (sha256 text)) want))
+         (cat path ": SHA-256 " (s/bytes-to-hex (sha256 text)) " does not match the pinned " want))
+        (t (load-inputs dir (cdr xs) (put acc rel text)))))))
+
+;; ---------------------------------------------------------------------------
+;; UCD text parsing
+;; ---------------------------------------------------------------------------
+
+;; Number of code points, U+0000..U+10FFFF.
+(def- ncp () -> i64 1114112)
+
+;; Value of one ASCII hex digit, or -1.
+(def- hex-digit ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t -1)))
+
+;; Accumulates the hex digits of s[i..n) onto acc; -1 when a byte is not a hex digit.
+(def- hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (hex-digit (byte s i))))
+      (if (fx< d 0) -1 (hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+
+;; Parses a 1..6 digit hex code point, or -1.
+(def- parse-hex ((s str)) -> i64
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 6)) -1 (hex-loop s 0 n 0))))
+
+;; Parses a space-separated list of hex code points ("0044 0307"), raising on malformed input.
+(def- parse-cps ((s str)) -> (list i64)
+  (map-hex (s/split-ws s) nil))
+
+;; Converts hex tokens to code points in order.
+(def- map-hex ((xs (list str)) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    (reverse acc)
+    (let ((v (parse-hex (car xs))))
+      (if (fx< v 0) (error "gen-unicode-tables: bad hex token" (car xs)) (map-hex (cdr xs) (cons v acc))))))
+
+;; Parses "XXXX" or "XXXX..YYYY" into a (lo . hi) pair, raising on malformed input.
+(def- parse-range ((s str)) -> (pair i64 i64)
+  (let ((dots (string-find s ".." 0)))
+    (if (fx< dots 0)
+      (let ((v (parse-hex s))) (if (fx< v 0) (error "gen-unicode-tables: bad code point" s) (cons v v)))
+      (let ((a (parse-hex (sub s 0 dots))) (b (parse-hex (sub s (fx+ dots 2) (len s)))))
+        (if (or (fx< a 0) (fx< b a)) (error "gen-unicode-tables: bad range" s) (cons a b))))))
+
+;; The text of a line before any "#" comment.
+(def- strip-comment ((line str)) -> str
+  (let ((h (bytes-find-byte line 0 35))) (if (fx< h 0) line (sub line 0 h))))
+
+;; Trimmed ";"-separated fields of every non-empty, non-comment line, in file order.
+(def- data-rows ((text str)) -> (list (list str))
+  (rows-loop (s/split-lines text) nil))
+
+;; Collects the field lists of data lines.
+(def- rows-loop ((lines (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null lines)
+    (reverse acc)
+    (let ((body (s/trim (strip-comment (car lines)))))
+      (rows-loop (cdr lines) (if (fx= (len body) 0) acc (cons (trim-all (s/split-char body ";") nil) acc))))))
+
+;; Trims every field.
+(def- trim-all ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (trim-all (cdr xs) (cons (s/trim (car xs)) acc))))
+
+;; The nth field of a row, or "" when the row is shorter.
+(def- field ((row (list str)) (k i64)) -> str
+  (cond ((null row) "") ((fx= k 0) (car row)) (t (field (cdr row) (fx- k 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Per-code-point arrays
+;; ---------------------------------------------------------------------------
+
+;; Writes x into v[a..b].
+(def- fill-range ((v !i64-vec) (a i64) (b i64) (x i64)) -> !i64-vec
+  (if (fx> a b) v (fill-range (i64-vec-set v a x) (fx+ a 1) b x)))
+
+;; Position of name in names (0-based), or -1.
+(def- name-index ((names (list str)) (name str) (k i64)) -> i64
+  (cond ((null names) -1) ((equal (car names) name) k) (t (name-index (cdr names) name (fx+ k 1)))))
+
+;; Index of a property value name, raising when the UCD uses a value the generator does not know.
+(def- value-index ((names (list str)) (name str)) -> i64
+  (let ((k (name-index names name 0)))
+    (if (fx< k 0) (error "gen-unicode-tables: unknown property value" name) k)))
+
+;; Fills v from rows whose field 1 (or field 2 when prop is a string naming field 1) holds a value name.
+(def- fill-rows ((v !i64-vec) (rows (list (list str))) (prop (? str)) (names (list str))) -> !i64-vec
+  (if (null rows)
+    v
+    (let* ((row (car rows))
+           (hit (or (null prop) (equal (field row 1) prop)))
+           (vname (if (null prop) (field row 1) (field row 2))))
+      (if (not hit)
+        (fill-rows v (cdr rows) prop names)
+        (let ((r (parse-range (field row 0))))
+          (fill-rows (fill-range v (car r) (cdr r) (value-index names vname)) (cdr rows) prop names))))))
+
+;; Sets v[cp] = 1 for every code point of rows whose field 1 equals prop (binary properties).
+(def- fill-flag ((v !i64-vec) (rows (list (list str))) (prop str)) -> !i64-vec
+  (if (null rows)
+    v
+    (let ((row (car rows)))
+      (if (equal (field row 1) prop)
+        (let ((r (parse-range (field row 0)))) (fill-flag (fill-range v (car r) (cdr r) 1) (cdr rows) prop))
+        (fill-flag v (cdr rows) prop)))))
+
+;; A property array: every code point gets value 0, then the rows are applied.
+(def- prop-array ((rows (list (list str))) (prop (? str)) (names (list str))) -> i64-vec
+  (fill-rows (i64-vec-make (ncp) 0) rows prop names))
+
+;; A 0/1 array of a binary property.
+(def- flag-array ((rows (list (list str))) (prop str)) -> i64-vec
+  (fill-flag (i64-vec-make (ncp) 0) rows prop))
+
+;; ---------------------------------------------------------------------------
+;; UnicodeData.txt
+;; ---------------------------------------------------------------------------
+
+;; General_Category abbreviations in table order; unassigned code points (Cn) are 0.
+(def- gc-names () -> (list str)
+  (list "Cn" "Cc" "Cf" "Co" "Cs" "Ll" "Lm" "Lo" "Lt" "Lu" "Mc" "Me" "Mn" "Nd" "Nl" "No" "Pc" "Pd" "Pe" "Pf" "Pi"
+        "Po" "Ps" "Sc" "Sk" "Sm" "So" "Zl" "Zp" "Zs"))
+
+;; One decomposition mapping: compat is set for a tagged (<font>, <compat>, ...) mapping.
+(struct Dmap (compat bool) (cps (list i64)))
+
+;; The UnicodeData.txt columns the tables need.
+(struct Ud (gc i64-vec) (ccc i64-vec) (dec (map i64 Dmap)) (upper (map i64 i64)) (lower (map i64 i64))
+           (title (map i64 i64)))
+
+;; Parses a decomposition field ("<compat> 0020 0301" or "0041 0300"), or nil when empty.
+(def- parse-dmap ((f str)) -> (? Dmap)
+  (cond ((fx= (len f) 0) nil)
+        ((fx= (byte f 0) 60)
+         (let ((close (bytes-find-byte f 0 62))) (make-dmap t (parse-cps (sub f (fx+ close 1) (len f))))))
+        (t (make-dmap nil (parse-cps f)))))
+
+;; Adds a simple case mapping field to m when present.
+(def- put-map ((m (map i64 i64)) (cp i64) (f str)) -> (map i64 i64)
+  (if (fx= (len f) 0) m (put m cp (parse-hex f))))
+
+;; Applies UnicodeData.txt rows; first is the start of an open "<..., First>" range or -1.
+(def- ud-loop ((rows (list (list str))) (gc !i64-vec) (ccc !i64-vec) (dec (map i64 Dmap)) (up (map i64 i64))
+               (lo (map i64 i64)) (ti (map i64 i64)) (first i64)) -> Ud
+  (if (null rows)
+    (make-ud gc ccc dec up lo ti)
+    (let* ((row (car rows))
+           (cp (parse-hex (field row 0)))
+           (nm (field row 1))
+           (g (value-index (gc-names) (field row 2)))
+           (c (s/parse-uint (field row 3))))
+      (cond
+        ((s/ends-with nm ", First>") (ud-loop (cdr rows) gc ccc dec up lo ti cp))
+        ((s/ends-with nm ", Last>")
+         (ud-loop (cdr rows) (fill-range gc first cp g) (fill-range ccc first cp c) dec up lo ti -1))
+        (t (let ((d (parse-dmap (field row 5))))
+             (ud-loop (cdr rows) (i64-vec-set gc cp g) (i64-vec-set ccc cp c) (if (null d) dec (put dec cp d))
+                      (put-map up cp (field row 12)) (put-map lo cp (field row 13)) (put-map ti cp (field row 14))
+                      -1)))))))
+
+;; Parses UnicodeData.txt.
+(def- parse-ud ((text str)) -> Ud
+  (ud-loop (data-rows text) (i64-vec-make (ncp) 0) (i64-vec-make (ncp) 0) (map) (map) (map) (map) -1))
+
+;; ---------------------------------------------------------------------------
+;; Base-91 string tables
+;; ---------------------------------------------------------------------------
+
+;; Character code of base-91 digit d: 0..56 -> '#'..'[', 57..90 -> ']'..'~' (never '"' or backslash).
+(def- b91-code ((d i64)) -> i64
+  (if (fx< d 57) (fx+ d 35) (fx+ d 36)))
+
+;; Digit value of a base-91 character code (the inverse of b91-code).
+(def- b91-digit ((c i64)) -> i64
+  (fx- (fx- c 35) (fxshr (fx+ c 35) 7)))
+
+;; 91^w.
+(def- b91-pow ((w i64)) -> i64
+  (if (fx= w 0) 1 (fx* 91 (b91-pow (fx- w 1)))))
+
+;; Number of base-91 digits needed to store every value in 0..maxv.
+(def- b91-width ((maxv i64)) -> i64
+  (cond ((fx< maxv 91) 1) ((fx< maxv 8281) 2) ((fx< maxv 753571) 3) (t 4)))
+
+;; Appends the w low base-91 digits of v, most significant first.
+(def- push-digits ((sb !strbuf) (v i64) (w i64)) -> !strbuf
+  (if (fx= w 0) sb (strbuf-push-byte! (push-digits sb (fx/ v 91) (fx- w 1)) (b91-code (fxmod v 91)))))
+
+;; Appends v as w base-91 digits, raising when v is negative or does not fit.
+(def- push-b91 ((sb !strbuf) (v i64) (w i64)) -> !strbuf
+  (if (or (fx< v 0) (fx>= v (b91-pow w)))
+    (error "gen-unicode-tables: value does not fit in base-91 width" v w)
+    (push-digits sb v w)))
+
+;; Reads a w-digit base-91 value at character offset i of s.
+(def- read-b91 ((s str) (i i64) (w i64) (acc i64)) -> i64
+  (if (fx= w 0) acc (read-b91 s (fx+ i 1) (fx- w 1) (fx+ (fx* acc 91) (b91-digit (byte s i))))))
+
+;; Offset added to signed values stored in 3 digits (range -376785..376785).
+(def- sbias () -> i64 376785)
+
+;; Largest value of v[lo..hi).
+(def- vec-max ((v i64-vec) (i i64) (hi i64) (m i64)) -> i64
+  (if (fx>= i hi) m (vec-max v (fx+ i 1) hi (let ((x (i64-vec-ref v i))) (if (fx> x m) x m)))))
+
+;; Encodes v[lo..hi) as one string of w-digit values.
+(def- enc-vec ((v i64-vec) (lo i64) (hi i64) (w i64)) -> str
+  (strbuf-to-str (enc-loop v lo hi w (strbuf-new (fx* (fx- hi lo) w)))))
+
+;; Pushes v[i..hi) onto sb.
+(def- enc-loop ((v i64-vec) (i i64) (hi i64) (w i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i hi) sb (enc-loop v (fx+ i 1) hi w (push-b91 sb (i64-vec-ref v i) w))))
+
+;; Encodes a list of values as w-digit entries.
+(def- enc-list ((xs (list i64)) (w i64)) -> str
+  (strbuf-to-str (enc-list-loop xs w (strbuf-new 64))))
+
+;; Pushes the values of xs onto sb.
+(def- enc-list-loop ((xs (list i64)) (w i64) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (enc-list-loop (cdr xs) w (push-b91 sb (car xs) w))))
+
+;; ---------------------------------------------------------------------------
+;; Two-stage BMP / three-stage supplementary tries
+;; ---------------------------------------------------------------------------
+
+;; A trie over U+0000..U+10FFFF. Leaf blocks hold 2^b values of vw digits and are shared by both halves; bmp
+;; indexes them by cp >> b (iw digits each); the supplementary half maps (cp - 0x10000) >> (b + s) through top
+;; (tw digits) to mid blocks of 2^s leaf indexes (iw digits each).
+(struct Trie (b i64) (s i64) (vw i64) (iw i64) (tw i64) (bmp str) (top str) (mid str) (leaf str))
+
+;; Result of deduplicating fixed-size blocks: per-block indexes, the concatenated unique blocks and their count.
+(struct Dedup (idx i64-vec) (table str) (count i64))
+
+;; Encodes block k (size bs, from vals offset lo) as its key string.
+(def- block-key ((vals i64-vec) (start i64) (bs i64) (w i64)) -> str
+  (enc-vec vals start (fx+ start bs) w))
+
+;; Deduplicates the blocks of vals[lo..hi) of size bs, encoding entries with w digits.
+(def- dedup-loop ((vals i64-vec) (lo i64) (hi i64) (bs i64) (w i64) (k i64) (seen (map str i64)) (idx !i64-vec)
+                  (table !strbuf) (count i64)) -> Dedup
+  (let ((start (fx+ lo (fx* k bs))))
+    (if (fx>= start hi)
+      (make-dedup idx (strbuf-to-str table) count)
+      (let* ((key (block-key vals start bs w))
+             (hit (get seen key)))
+        (if (null hit)
+          (dedup-loop vals lo hi bs w (fx+ k 1) (put seen key count) (i64-vec-set idx k count)
+                      (strbuf-push-str! table key) (fx+ count 1))
+          (dedup-loop vals lo hi bs w (fx+ k 1) seen (i64-vec-set idx k hit) table count))))))
+
+;; Deduplicates the size-bs blocks of vals[lo..hi).
+(def- dedup ((vals i64-vec) (lo i64) (hi i64) (bs i64) (w i64)) -> Dedup
+  (dedup-loop vals lo hi bs w 0 (map) (i64-vec-make (fx/ (fx- hi lo) bs) 0) (strbuf-new 4096) 0))
+
+;; Total encoded size of a trie.
+(def- trie-size ((t Trie)) -> i64
+  (fx+ (fx+ (len (trie-bmp t)) (len (trie-top t))) (fx+ (len (trie-mid t)) (len (trie-leaf t)))))
+
+;; Builds the trie of vals with leaf block bits b and mid block bits s.
+(def- trie-with ((vals i64-vec) (vw i64) (b i64) (leaves Dedup) (s i64)) -> Trie
+  (let* ((iw (b91-width (fx- (dedup-count leaves) 1)))
+         (nbmp (fxshr 65536 b))
+         (li (dedup-idx leaves))
+         (mids (dedup li nbmp (i64-vec-len li) (fxshl 1 s) iw))
+         (tw (b91-width (fx- (dedup-count mids) 1))))
+    (make-trie b s vw iw tw (enc-vec li 0 nbmp iw) (enc-vec (dedup-idx mids) 0 (i64-vec-len (dedup-idx mids)) tw)
+               (dedup-table mids) (dedup-table leaves))))
+
+;; Picks the smaller of two tries.
+(def- smaller ((a (? Trie)) (b Trie)) -> Trie
+  (if (and (not (null a)) (fx<= (trie-size a) (trie-size b))) a b))
+
+;; Tries mid block bits 3..6 for one leaf size, keeping the smallest.
+(def- best-s ((vals i64-vec) (vw i64) (b i64) (leaves Dedup) (s i64) (best (? Trie))) -> Trie
+  (let ((t (smaller best (trie-with vals vw b leaves s))))
+    (if (fx>= s 6) t (best-s vals vw b leaves (fx+ s 1) t))))
+
+;; Tries leaf block bits 4..6, keeping the smallest trie.
+(def- best-b ((vals i64-vec) (vw i64) (b i64) (best (? Trie))) -> Trie
+  (let ((t (best-s vals vw b (dedup vals 0 (ncp) (fxshl 1 b) vw) 3 best)))
+    (if (fx>= b 6) t (best-b vals vw (fx+ b 1) t))))
+
+;; Looks cp up exactly as the emitted lookup function does.
+(def- trie-get ((t Trie) (cp i64)) -> i64
+  (let* ((b (trie-b t)) (s (trie-s t)) (iw (trie-iw t)) (mb (fx- (fxshl 1 b) 1))
+         (blk (if (fx< cp 65536)
+                (read-b91 (trie-bmp t) (fx* (fxshr cp b) iw) iw 0)
+                (let* ((c (fx- cp 65536))
+                       (m (read-b91 (trie-top t) (fx* (fxshr c (fx+ b s)) (trie-tw t)) (trie-tw t) 0)))
+                  (read-b91 (trie-mid t) (fx* (fx+ (fxshl m s) (fxand (fxshr c b) (fx- (fxshl 1 s) 1))) iw) iw 0)))))
+    (read-b91 (trie-leaf t) (fx* (fx+ (fxshl blk b) (fxand cp mb)) (trie-vw t)) (trie-vw t) 0)))
+
+;; Checks every code point of the trie against vals, raising on the first difference.
+(def- trie-verify ((t Trie) (vals i64-vec) (cp i64)) -> Trie
+  (cond ((fx>= cp (ncp)) t)
+        ((fx= (trie-get t cp) (i64-vec-ref vals cp)) (trie-verify t vals (fx+ cp 1)))
+        (t (error "gen-unicode-tables: trie mismatch at" cp))))
+
+;; Builds, size-optimizes and verifies the trie of a per-code-point value array.
+(def- build-trie ((vals i64-vec)) -> Trie
+  (let ((vw (b91-width (vec-max vals 0 (ncp) 0))))
+    (trie-verify (best-b vals vw 4 nil) vals 0)))
+
+;; ---------------------------------------------------------------------------
+;; Normalization data (UAX #15)
+;; ---------------------------------------------------------------------------
+
+;; Quick-check values in table order.
+(def- qc-names () -> (list str) (list "Y" "M" "N"))
+
+;; True for a precomposed Hangul syllable U+AC00..U+D7A3.
+(def- hangul? ((cp i64)) -> bool (and (fx>= cp 44032) (fx<= cp 55203)))
+
+;; Appends the algorithmic decomposition of Hangul syllable cp (L V, or L V T) to the reversed list acc.
+(def- hangul-dec ((cp i64) (acc (list i64))) -> (list i64)
+  (let* ((si (fx- cp 44032))
+         (l (fx+ 4352 (fx/ si 588)))
+         (v (fx+ 4449 (fx/ (fxmod si 588) 28)))
+         (tt (fx+ 4519 (fxmod si 28))))
+    (if (fx= tt 4519) (cons v (cons l acc)) (cons tt (cons v (cons l acc))))))
+
+;; Appends the full (recursive) decomposition of cp to the reversed list acc; compat also applies tagged mappings.
+(def- full-dec ((dec (map i64 Dmap)) (cp i64) (compat bool) (acc (list i64))) -> (list i64)
+  (if (hangul? cp)
+    (hangul-dec cp acc)
+    (let ((d (get dec cp)))
+      (if (or (null d) (and (dmap-compat d) (not compat))) (cons cp acc) (full-dec-list dec (dmap-cps d) compat acc)))))
+
+;; Appends the full decompositions of cps in order.
+(def- full-dec-list ((dec (map i64 Dmap)) (cps (list i64)) (compat bool) (acc (list i64))) -> (list i64)
+  (if (null cps) acc (full-dec-list dec (cdr cps) compat (full-dec dec (car cps) compat acc))))
+
+;; The full decomposition of cp in order (just cp when it has none).
+(def- decompose ((dec (map i64 Dmap)) (cp i64) (compat bool)) -> (list i64)
+  (reverse (full-dec dec cp compat nil)))
+
+;; Primary composites: maps each first code point to its (second . composite) pairs, sorted by second.
+(def- comp-pairs ((dec (map i64 Dmap)) (fce i64-vec)) -> (map i64 (list (pair i64 i64)))
+  (comp-loop (sort-keys dec) dec fce (map)))
+
+;; The keys of a decomposition map in ascending order.
+(def- sort-keys ((dec (map i64 Dmap))) -> (list i64)
+  (msort (map-keys dec)))
+
+;; Merges two ascending lists.
+(def- merge-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((null a) (append (reverse acc) b))
+        ((null b) (append (reverse acc) a))
+        ((fx<= (car a) (car b)) (merge-asc (cdr a) b (cons (car a) acc)))
+        (t (merge-asc a (cdr b) (cons (car b) acc)))))
+
+;; Splits xs into its first k elements (reversed) and the rest.
+(def- take-rev ((xs (list i64)) (k i64) (acc (list i64))) -> (pair (list i64) (list i64))
+  (if (or (fx= k 0) (null xs)) (cons acc xs) (take-rev (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Sorts a list of fixnums ascending (merge sort).
+(def- msort ((xs (list i64))) -> (list i64)
+  (let ((n (length xs)))
+    (if (fx< n 2)
+      xs
+      (let ((halves (take-rev xs (fx/ n 2) nil)))
+        (merge-asc (msort (reverse (car halves))) (msort (cdr halves)) nil)))))
+
+;; Collects canonical two-code-point mappings whose source is not excluded from composition.
+(def- comp-loop ((cps (list i64)) (dec (map i64 Dmap)) (fce i64-vec) (acc (map i64 (list (pair i64 i64)))))
+                -> (map i64 (list (pair i64 i64)))
+  (if (null cps)
+    acc
+    (let* ((cp (car cps)) (d (get dec cp)))
+      (if (and (not (dmap-compat d)) (fx= (length (dmap-cps d)) 2) (fx= (i64-vec-ref fce cp) 0))
+        (let* ((a (car (dmap-cps d))) (b (cadr (dmap-cps d))) (old (get-or acc a nil)))
+          (comp-loop (cdr cps) dec fce (put acc a (insert-pair (cons b cp) old))))
+        (comp-loop (cdr cps) dec fce acc)))))
+
+;; Inserts p into a list of pairs sorted by car.
+(def- insert-pair ((p (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond ((null xs) (list p)) ((fx< (car p) (car (car xs))) (cons p xs)) (t (cons (car xs) (insert-pair p (cdr xs))))))
+
+;; Normalization inputs: canonical combining classes, quick checks (NFC, NFD, NFKC, NFKD) and exclusions.
+(struct Nprops (ccc i64-vec) (nfc i64-vec) (nfd i64-vec) (nfkc i64-vec) (nfkd i64-vec) (fce i64-vec))
+
+;; Reads DerivedNormalizationProps.txt.
+(def- parse-nprops ((ud Ud) (text str)) -> Nprops
+  (let ((rows (data-rows text)))
+    (make-nprops (ud-ccc ud) (prop-array rows "NFC_QC" (qc-names)) (prop-array rows "NFD_QC" (qc-names))
+                 (prop-array rows "NFKC_QC" (qc-names)) (prop-array rows "NFKD_QC" (qc-names))
+                 (flag-array rows "Full_Composition_Exclusion"))))
+
+;; Combined key of the normalization properties of cp.
+(def- nkey ((np Nprops) (cp i64)) -> i64
+  (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (i64-vec-ref (nprops-ccc np) cp) 3) (i64-vec-ref (nprops-nfc np) cp)) 3)
+                                (i64-vec-ref (nprops-nfd np) cp)) 3)
+                      (i64-vec-ref (nprops-nfkc np) cp)) 3)
+       (i64-vec-ref (nprops-nfkd np) cp)))
+
+;; Quick bits of cp: bit f set when cp has combining class 0 and quick check Yes under form f.
+(def- norm-bits ((np Nprops) (cp i64)) -> i64
+  (if (fx> (i64-vec-ref (nprops-ccc np) cp) 0)
+    0
+    (fxor (fxor (if (fx= (i64-vec-ref (nprops-nfc np) cp) 0) 1 0) (if (fx= (i64-vec-ref (nprops-nfd np) cp) 0) 2 0))
+          (fxor (if (fx= (i64-vec-ref (nprops-nfkc np) cp) 0) 4 0) (if (fx= (i64-vec-ref (nprops-nfkd np) cp) 0) 8 0)))))
+
+;; Normalization classes: per-code-point class array and the key of each class in order.
+(struct Nclasses (arr i64-vec) (keys (list i64)))
+
+;; Numbers distinct normalization keys in code point order (class 0 = combining class 0, Yes in every form).
+(def- nclass-loop ((np Nprops) (cp i64) (arr !i64-vec) (seen (map i64 i64)) (keys (list i64)) (k i64)) -> Nclasses
+  (if (fx>= cp (ncp))
+    (make-nclasses arr (reverse keys))
+    (let* ((key (nkey np cp)) (hit (get seen key)))
+      (if (null hit)
+        (nclass-loop np (fx+ cp 1) (i64-vec-set arr cp k) (put seen key k) (cons key keys) (fx+ k 1))
+        (nclass-loop np (fx+ cp 1) (i64-vec-set arr cp hit) seen keys k)))))
+
+;; Splits a normalization key back into (ccc nfc nfd nfkc nfkd).
+(def- nkey-parts ((key i64)) -> (list i64)
+  (list (fx/ key 81) (fxmod (fx/ key 27) 3) (fxmod (fx/ key 9) 3) (fxmod (fx/ key 3) 3) (fxmod key 3)))
+
+;; Packed ccc * 4 + quick check of every class for one form (field 1..4 of nkey-parts).
+(def- form-info ((keys (list i64)) (form i64) (acc (list i64))) -> (list i64)
+  (if (null keys)
+    (reverse acc)
+    (let ((p (nkey-parts (car keys))))
+      (form-info (cdr keys) form (cons (fx+ (fx* (car p) 4) (nth form p)) acc)))))
+
+;; Normalization side data of one code point: an offset into the aux record string (0 = the empty record).
+(struct Aux (arr i64-vec) (data str))
+
+;; Appends cps as 3-digit values.
+(def- push-cps ((sb !strbuf) (cps (list i64))) -> !strbuf
+  (if (null cps) sb (push-cps (push-b91 sb (car cps) 3) (cdr cps))))
+
+;; Appends (second, composite) pairs as 3-digit values.
+(def- push-pairs ((sb !strbuf) (ps (list (pair i64 i64)))) -> !strbuf
+  (if (null ps) sb (push-pairs (push-b91 (push-b91 sb (car (car ps)) 3) (cdr (car ps)) 3) (cdr ps))))
+
+;; Appends the aux record of cp: canonical length, compat length (0 = same as canonical), pair count, then the
+;; canonical decomposition, the compat decomposition and the composition pairs.
+(def- push-aux ((sb !strbuf) (dec (map i64 Dmap)) (cp i64) (ps (list (pair i64 i64)))) -> !strbuf
+  (let* ((d (get dec cp))
+         (canon (if (and (not (null d)) (not (dmap-compat d))) (decompose dec cp nil) nil))
+         (kd (if (null d) nil (decompose dec cp t)))
+         (compat (if (and (not (null canon)) (equal kd canon)) nil kd)))
+    (push-pairs (push-cps (push-cps (push-b91 (push-b91 (push-b91 sb (length canon) 1) (length compat) 1)
+                                              (length ps) 1)
+                                    canon)
+                          compat)
+                ps)))
+
+;; Builds the aux records of every code point with a decomposition or composition pairs.
+(def- aux-loop ((dec (map i64 Dmap)) (comps (map i64 (list (pair i64 i64)))) (cp i64) (arr !i64-vec) (sb !strbuf))
+               -> Aux
+  (if (fx>= cp (ncp))
+    (make-aux arr (strbuf-to-str sb))
+    (let ((ps (get-or comps cp nil)))
+      (if (and (null (get dec cp)) (null ps))
+        (aux-loop dec comps (fx+ cp 1) arr sb)
+        (aux-loop dec comps (fx+ cp 1) (i64-vec-set arr cp (strbuf-len sb)) (push-aux sb dec cp ps))))))
+
+;; ---------------------------------------------------------------------------
+;; NFD fast path data
+;; ---------------------------------------------------------------------------
+
+;; Appends the UTF-8 encoding of the scalar cp.
+(def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+    ((fx< cp 65536)
+     (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))) (fxor 128 (fxand (fxshr cp 6) 63)))
+                        (fxor 128 (fxand cp 63))))
+    (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                                                                (fxor 128 (fxand (fxshr cp 12) 63)))
+                                             (fxor 128 (fxand (fxshr cp 6) 63)))
+                          (fxor 128 (fxand cp 63))))))
+
+;; Appends the UTF-8 encodings of cps in order.
+(def- push-utf8s ((sb !strbuf) (cps (list i64))) -> !strbuf
+  (if (null cps) sb (push-utf8s (push-utf8 sb (car cps)) (cdr cps))))
+
+;; True when every code point of ds is a non-starter of class at least last (canonical order, no starter).
+(def- marks-ordered? ((ccc i64-vec) (ds (list i64)) (last i64)) -> bool
+  (cond ((null ds) t)
+        ((fx< (i64-vec-ref ccc (car ds)) last) nil)
+        (t (marks-ordered? ccc (cdr ds) (i64-vec-ref ccc (car ds))))))
+
+;; True when the starter cp has a canonical decomposition ds that NFD can write as is: not a Hangul syllable, ds
+;; starts with a starter and the rest are non-starters in canonical order (none can contain '"', '\' or U+2014).
+(def- nfd-fast? ((ccc i64-vec) (cp i64) (ds (list i64))) -> bool
+  (and (not (hangul? cp)) (not (equal ds (list cp))) (fx= (i64-vec-ref ccc cp) 0) (fx= (i64-vec-ref ccc (car ds)) 0)
+       (marks-ordered? ccc (cdr ds) 1) (null (member 34 ds)) (null (member 92 ds)) (null (member 8212 ds))))
+
+;; NFD fast path tables: per code point (offset << 5) | byte length of its decomposition in the UTF-8 blob (0 when
+;; it has none that can be written as is), and the blob.
+(struct Nfdf (arr i64-vec) (blob str))
+
+;; Builds the NFD fast path tables for the code points from cp.
+(def- nfd-fast-loop ((ud Ud) (cp i64) (arr !i64-vec) (sb !strbuf)) -> Nfdf
+  (cond
+    ((fx>= cp (ncp)) (make-nfdf arr (strbuf-to-str sb)))
+    ((null (get (ud-dec ud) cp)) (nfd-fast-loop ud (fx+ cp 1) arr sb))
+    (t
+     (let ((ds (decompose (ud-dec ud) cp nil)))
+       (if (nfd-fast? (ud-ccc ud) cp ds)
+         (nfd-fast-loop ud (fx+ cp 1) (i64-vec-set arr cp (fxor (fxshl (strbuf-len sb) 5) (utf8-size ds 0))) (push-utf8s sb ds))
+         (nfd-fast-loop ud (fx+ cp 1) arr sb))))))
+
+;; Total UTF-8 size of cps.
+(def- utf8-size ((cps (list i64)) (acc i64)) -> i64
+  (if (null cps)
+    acc
+    (utf8-size (cdr cps) (fx+ acc (cond ((fx< (car cps) 128) 1) ((fx< (car cps) 2048) 2) ((fx< (car cps) 65536) 3) (t 4))))))
+
+;; The UTF-8 of every Hangul L V pair (399 pairs of 6 bytes, index (cp - U+AC00) / 28).
+(def- hangul-lv ((k i64) (sb !strbuf)) -> str
+  (if (fx>= k 399)
+    (strbuf-to-str sb)
+    (hangul-lv (fx+ k 1) (push-utf8 (push-utf8 sb (fx+ 4352 (fx/ k 21))) (fx+ 4449 (fxmod k 21))))))
+
+;; The UTF-8 of every Hangul T jamo (index 1..27; index 0 is a 3-byte filler).
+(def- hangul-t ((k i64) (sb !strbuf)) -> str
+  (cond ((fx>= k 28) (strbuf-to-str sb))
+        ((fx= k 0) (hangul-t 1 (strbuf-push-str! sb "###")))
+        (t (hangul-t (fx+ k 1) (push-utf8 sb (fx+ 4519 k))))))
+
+;; Source lines of the NFD fast path data and accessors.
+(def- nfd-fast-defs ((ud Ud)) -> (list str)
+  (let ((nf (nfd-fast-loop ud 0 (i64-vec-make (ncp) 0) (strbuf-new 16384))))
+    (append
+      (trie-defs "nfd-fast" "NFD fast path: (offset << 5) | byte length of the decomposition of cp in nfd-utf8, 0 when none."
+                 (build-trie (nfdf-arr nf)))
+      (append
+        (pub-lit-def "nfd-utf8" "UTF-8 of every canonical decomposition that NFD writes as is (see nfd-fast)." (nfdf-blob nf))
+        (append
+          (list "")
+          (append
+            (pub-lit-def "nfd-lv" "UTF-8 of the Hangul L V jamo pair of each syllable index (cp - U+AC00) / 28, 6 bytes each."
+                         (hangul-lv 0 (strbuf-new 2400)))
+            (append (list "")
+                    (append (pub-lit-def "nfd-t" "UTF-8 of each Hangul T jamo by index 1..27 (index 0 is a filler), 3 bytes each."
+                                         (hangul-t 0 (strbuf-new 84)))
+                            (list "")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Case data (Unicode 16.0 section 3.13, SpecialCasing.txt, CaseFolding.txt)
+;; ---------------------------------------------------------------------------
+
+;; Full mappings of one code point: lower, upper, title and case folding.
+(struct Full (lower (list i64)) (upper (list i64)) (title (list i64)) (fold (list i64)))
+
+;; Unconditional SpecialCasing.txt entries as code point -> (lower upper title) code point lists.
+(def- special-loop ((rows (list (list str))) (acc (map i64 (list (list i64))))) -> (map i64 (list (list i64)))
+  (if (null rows)
+    acc
+    (let ((row (car rows)))
+      (special-loop (cdr rows)
+                    (if (fx= (len (field row 4)) 0)
+                      (put acc (parse-hex (field row 0))
+                           (list (parse-cps (field row 1)) (parse-cps (field row 3)) (parse-cps (field row 2))))
+                      acc)))))
+
+;; The conditional SpecialCasing.txt entries unicode implements in code: Final_Sigma and the tr/az rules.
+(def- expected-conditional () -> (list str)
+  (list "03A3|03C2|03A3|03A3|Final_Sigma" "0130|0069|0130|0130|tr" "0130|0069|0130|0130|az"
+        "0307||0307|0307|tr After_I" "0307||0307|0307|az After_I" "0049|0131|0049|0049|tr Not_Before_Dot"
+        "0049|0131|0049|0049|az Not_Before_Dot" "0069|0069|0130|0130|tr" "0069|0069|0130|0130|az"))
+
+;; Conditional entries other than Lithuanian (lt), in file order, as "cp|lower|title|upper|condition".
+(def- conditional-loop ((rows (list (list str))) (acc (list str))) -> (list str)
+  (if (null rows)
+    (reverse acc)
+    (let* ((row (car rows)) (c (field row 4)))
+      (conditional-loop (cdr rows)
+                        (if (or (fx= (len c) 0) (s/starts-with c "lt"))
+                          acc
+                          (cons (string-join (list (field row 0) (field row 1) (field row 2) (field row 3) c) "|")
+                                acc))))))
+
+;; Folding rows of one status ("C", "F", "S" or "T") as code point -> code point list.
+(def- fold-loop ((rows (list (list str))) (status str) (acc (map i64 (list i64)))) -> (map i64 (list i64))
+  (if (null rows)
+    acc
+    (let ((row (car rows)))
+      (fold-loop (cdr rows) status
+                 (if (equal (field row 1) status) (put acc (parse-hex (field row 0)) (parse-cps (field row 2))) acc)))))
+
+;; Case inputs: simple mappings, flags, unconditional full mappings and foldings.
+(struct Cprops (ud Ud) (cased i64-vec) (ignorable i64-vec) (lower i64-vec) (upper i64-vec)
+               (special (map i64 (list (list i64)))) (fc (map i64 (list i64))) (ff (map i64 (list i64)))
+               (fs (map i64 (list i64))))
+
+;; Simple mapping of cp in m (cp itself when absent).
+(def- simple ((m (map i64 i64)) (cp i64)) -> i64 (get-or m cp cp))
+
+;; Simple titlecase mapping: the title field, else the uppercase field (UAX #44), else cp.
+(def- simple-title ((ud Ud) (cp i64)) -> i64
+  (get-or (ud-title ud) cp (get-or (ud-upper ud) cp cp)))
+
+;; Simple case folding: status C or S, else cp.
+(def- simple-fold ((cp-props Cprops) (cp i64)) -> i64
+  (let ((c (get (cprops-fc cp-props) cp)))
+    (if (null c) (let ((s (get (cprops-fs cp-props) cp))) (if (null s) cp (car s))) (car c))))
+
+;; Full mappings of cp: unconditional SpecialCasing entries, folding status F, else the simple mappings.
+(def- full-of ((cp-props Cprops) (cp i64)) -> Full
+  (let* ((ud (cprops-ud cp-props))
+         (sp (get (cprops-special cp-props) cp))
+         (f (get (cprops-ff cp-props) cp))
+         (fold (if (null f) (list (simple-fold cp-props cp)) f)))
+    (if (null sp)
+      (make-full (list (simple (ud-lower ud) cp)) (list (simple (ud-upper ud) cp)) (list (simple-title ud cp)) fold)
+      (make-full (car sp) (cadr sp) (nth 2 sp) fold))))
+
+;; True when some full mapping of cp is not its one-code-point simple mapping.
+(def- special? ((cp-props Cprops) (cp i64)) -> bool
+  (let* ((ud (cprops-ud cp-props)) (fm (full-of cp-props cp)))
+    (not (and (equal (full-lower fm) (list (simple (ud-lower ud) cp)))
+              (equal (full-upper fm) (list (simple (ud-upper ud) cp)))
+              (equal (full-title fm) (list (simple-title ud cp)))
+              (equal (full-fold fm) (list (simple-fold cp-props cp)))))))
+
+;; Case flags of cp: 1 Cased, 2 Case_Ignorable, 4 Lowercase, 8 Uppercase.
+(def- case-flags ((cp-props Cprops) (cp i64)) -> i64
+  (fx+ (fx+ (i64-vec-ref (cprops-cased cp-props) cp) (fx* 2 (i64-vec-ref (cprops-ignorable cp-props) cp)))
+       (fx+ (fx* 4 (i64-vec-ref (cprops-lower cp-props) cp)) (fx* 8 (i64-vec-ref (cprops-upper cp-props) cp)))))
+
+;; Quick bits of cp: 1 lower, 2 upper, 4 full fold and 8 simple fold map cp to itself; 16 cp is not Cased.
+(def- case-bits ((cp-props Cprops) (cp i64)) -> i64
+  (let* ((fm (full-of cp-props cp)) (me (list cp)))
+    (fxor (fxor (fxor (if (equal (full-lower fm) me) 1 0) (if (equal (full-upper fm) me) 2 0))
+                (fxor (if (equal (full-fold fm) me) 4 0) (if (fx= (simple-fold cp-props cp) cp) 8 0)))
+          (if (fx= (i64-vec-ref (cprops-cased cp-props) cp) 0) 16 0))))
+
+;; Case tables: per-code-point record index, fixed 16-digit records and the full-mapping string.
+(struct Case (arr i64-vec) (recs str) (nrecs i64) (special str))
+
+;; Appends the four full mappings of cp (lengths first) to the special string.
+(def- push-full ((sb !strbuf) (fm Full)) -> !strbuf
+  (push-cps (push-cps (push-cps (push-cps (push-b91 (push-b91 (push-b91 (push-b91 sb (length (full-lower fm)) 1)
+                                                                        (length (full-upper fm)) 1)
+                                                              (length (full-title fm)) 1)
+                                                    (length (full-fold fm)) 1)
+                                          (full-lower fm))
+                                (full-upper fm))
+                      (full-title fm))
+            (full-fold fm)))
+
+;; The record of cp as a string: flags, simple lower/upper/title/fold deltas and the special offset (0 = none).
+(def- case-rec ((cp-props Cprops) (cp i64) (sp i64)) -> str
+  (let ((ud (cprops-ud cp-props)) (b (sbias)))
+    (strbuf-to-str
+      (push-b91 (push-b91 (push-b91 (push-b91 (push-b91 (push-b91 (strbuf-new 16) (case-flags cp-props cp) 1)
+                                                        (fx+ b (fx- (simple (ud-lower ud) cp) cp)) 3)
+                                              (fx+ b (fx- (simple (ud-upper ud) cp) cp)) 3)
+                                    (fx+ b (fx- (simple-title ud cp) cp)) 3)
+                          (fx+ b (fx- (simple-fold cp-props cp) cp)) 3)
+                sp 3))))
+
+;; Numbers distinct case records in code point order (record 0 = no case data).
+(def- case-loop ((cp-props Cprops) (cp i64) (arr !i64-vec) (seen (map str i64)) (recs !strbuf) (n i64) (sp !strbuf))
+                -> Case
+  (if (fx>= cp (ncp))
+    (make-case arr (strbuf-to-str recs) n (strbuf-to-str sp))
+    (let* ((spec (special? cp-props cp))
+           (off (if spec (strbuf-len sp) 0))
+           (rec (case-rec cp-props cp off))
+           (hit (get seen rec)))
+      (if (null hit)
+        (case-loop cp-props (fx+ cp 1) (i64-vec-set arr cp n) (put seen rec n) (strbuf-push-str! recs rec) (fx+ n 1)
+                   (if spec (push-full sp (full-of cp-props cp)) sp))
+        (case-loop cp-props (fx+ cp 1) (i64-vec-set arr cp hit) seen recs n
+                   (if spec (push-full sp (full-of cp-props cp)) sp))))))
+
+;; Reads the case inputs, checking the conditional SpecialCasing.txt and Turkic CaseFolding.txt rules that
+;; unicode hard-codes.
+(def- parse-case ((ud Ud) (m (map str str))) -> Cprops
+  (let* ((sc (data-rows (get m "SpecialCasing.txt")))
+         (cf (data-rows (get m "CaseFolding.txt")))
+         (dcp (data-rows (get m "DerivedCoreProperties.txt")))
+         (turkic (fold-loop cf "T" (map))))
+    (cond
+      ((not (equal (conditional-loop sc nil) (expected-conditional)))
+       (error "gen-unicode-tables: conditional SpecialCasing.txt entries changed" (conditional-loop sc nil)))
+      ((not (and (fx= (map-len turkic) 2) (equal (get turkic 73) (list 305)) (equal (get turkic 304) (list 105))))
+       (error "gen-unicode-tables: Turkic CaseFolding.txt entries changed"))
+      (t (make-cprops ud (flag-array dcp "Cased") (flag-array dcp "Case_Ignorable") (flag-array dcp "Lowercase")
+                      (flag-array dcp "Uppercase") (special-loop sc (map)) (fold-loop cf "C" (map))
+                      (fold-loop cf "F" (map)) (fold-loop cf "S" (map)))))))
+
+;; Builds the case tables (special offset 0 is a dummy so that 0 means none).
+(def- build-case ((cp-props Cprops)) -> Case
+  (case-loop cp-props 0 (i64-vec-make (ncp) 0) (map) (strbuf-new 16384) 0 (push-b91 (strbuf-new 8192) 0 4)))
+
+;; ---------------------------------------------------------------------------
+;; Segmentation data (UAX #29)
+;; ---------------------------------------------------------------------------
+
+;; Grapheme_Cluster_Break values in table order (Other = 0).
+(def- gcb-names () -> (list str)
+  (list "Other" "CR" "LF" "Control" "Extend" "ZWJ" "Regional_Indicator" "Prepend" "SpacingMark" "L" "V" "T" "LV"
+        "LVT"))
+
+;; Word_Break values in table order (Other = 0).
+(def- wb-names () -> (list str)
+  (list "Other" "CR" "LF" "Newline" "Extend" "ZWJ" "Regional_Indicator" "Format" "Katakana" "Hebrew_Letter"
+        "ALetter" "Single_Quote" "Double_Quote" "MidNumLet" "MidLetter" "MidNum" "Numeric" "ExtendNumLet"
+        "WSegSpace"))
+
+;; Sentence_Break values in table order (Other = 0).
+(def- sb-names () -> (list str)
+  (list "Other" "CR" "LF" "Extend" "Sep" "Format" "Sp" "Lower" "Upper" "OLetter" "Numeric" "ATerm" "SContinue"
+        "STerm" "Close"))
+
+;; Indic_Conjunct_Break values in table order (None = 0).
+(def- incb-names () -> (list str) (list "None" "Consonant" "Extend" "Linker"))
+
+;; Segmentation inputs.
+(struct Sprops (gcb i64-vec) (wb i64-vec) (sb i64-vec) (ep i64-vec) (incb i64-vec))
+
+;; Reads the break property files, Extended_Pictographic and Indic_Conjunct_Break.
+(def- parse-seg ((m (map str str))) -> Sprops
+  (make-sprops (prop-array (data-rows (get m "auxiliary/GraphemeBreakProperty.txt")) nil (gcb-names))
+               (prop-array (data-rows (get m "auxiliary/WordBreakProperty.txt")) nil (wb-names))
+               (prop-array (data-rows (get m "auxiliary/SentenceBreakProperty.txt")) nil (sb-names))
+               (flag-array (data-rows (get m "emoji/emoji-data.txt")) "Extended_Pictographic")
+               (prop-array (data-rows (get m "DerivedCoreProperties.txt")) "InCB" (incb-names))))
+
+;; Quick bits of cp: 1 plain for graphemes, 2 plain for words, 4 Sentence_Break OLetter.
+(def- seg-bits ((sp Sprops) (cp i64)) -> i64
+  (let ((ep (i64-vec-ref (sprops-ep sp) cp)))
+    (fxor (fxor (if (and (fx= (i64-vec-ref (sprops-gcb sp) cp) 0) (fx= ep 0) (fx= (i64-vec-ref (sprops-incb sp) cp) 0)) 1 0)
+                (if (and (fx= (i64-vec-ref (sprops-wb sp) cp) 0) (fx= ep 0)) 2 0))
+          (if (fx= (i64-vec-ref (sprops-sb sp) cp) 9) 4 0))))
+
+;; Combined segmentation key of cp: gcb + 16 * (wb + 32 * (sb + 16 * (extpict + 2 * incb))).
+(def- skey ((sp Sprops) (cp i64)) -> i64
+  (fx+ (i64-vec-ref (sprops-gcb sp) cp)
+       (fx* 16 (fx+ (i64-vec-ref (sprops-wb sp) cp)
+                    (fx* 32 (fx+ (i64-vec-ref (sprops-sb sp) cp)
+                                 (fx* 16 (fx+ (i64-vec-ref (sprops-ep sp) cp) (fx* 2 (i64-vec-ref (sprops-incb sp) cp))))))))))
+
+;; Per-code-point class array of a combined key function, with the key of each class in order of first use.
+(struct Classes (arr i64-vec) (keys (list i64)))
+
+;; Numbers the distinct segmentation keys in code point order.
+(def- sclass-loop ((sp Sprops) (cp i64) (arr !i64-vec) (seen (map i64 i64)) (keys (list i64)) (k i64)) -> Classes
+  (if (fx>= cp (ncp))
+    (make-classes arr (reverse keys))
+    (let* ((key (skey sp cp)) (hit (get seen key)))
+      (if (null hit)
+        (sclass-loop sp (fx+ cp 1) (i64-vec-set arr cp k) (put seen key k) (cons key keys) (fx+ k 1))
+        (sclass-loop sp (fx+ cp 1) (i64-vec-set arr cp hit) seen keys k)))))
+
+;; Field of every segmentation key: (key / div) mod modulus.
+(def- key-field ((keys (list i64)) (div i64) (modulus i64) (acc (list i64))) -> (list i64)
+  (if (null keys) (reverse acc) (key-field (cdr keys) div modulus (cons (fxmod (fx/ (car keys) div) modulus) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Property data: General_Category, Script, East_Asian_Width, widths and flags
+;; ---------------------------------------------------------------------------
+
+;; East_Asian_Width values in table order (N = 0, the default).
+(def- eaw-names () -> (list str) (list "N" "A" "F" "H" "Na" "W"))
+
+;; (short long) aliases of one property from PropertyValueAliases.txt, in file order.
+(def- alias-loop ((rows (list (list str))) (prop str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null rows)
+    (reverse acc)
+    (let ((row (car rows)))
+      (alias-loop (cdr rows) prop (if (equal (field row 0) prop) (cons (cons (field row 1) (field row 2)) acc) acc)))))
+
+;; The short alias whose long name is name (or name itself when name is short).
+(def- short-of ((aliases (list (pair str str))) (name str)) -> str
+  (cond ((null aliases) (error "gen-unicode-tables: no alias for" name))
+        ((or (equal (cdr (car aliases)) name) (equal (car (car aliases)) name)) (car (car aliases)))
+        (t (short-of (cdr aliases) name))))
+
+;; The long name of a short alias.
+(def- long-of ((aliases (list (pair str str))) (short str)) -> str
+  (cond ((null aliases) (error "gen-unicode-tables: no alias for" short))
+        ((equal (car (car aliases)) short) (cdr (car aliases)))
+        (t (long-of (cdr aliases) short))))
+
+;; Script long names in table order: Unknown first, then the names of Scripts.txt sorted by ISO 15924 code.
+(def- script-names ((aliases (list (pair str str))) (rows (list (list str)))) -> (list str)
+  (cons "Unknown" (map-longs aliases (sort-strs (uniq-codes aliases rows (map) nil)) nil)))
+
+;; The distinct ISO 15924 codes used in Scripts.txt, in first-use order.
+(def- uniq-codes ((aliases (list (pair str str))) (rows (list (list str))) (seen (map str bool)) (acc (list str)))
+                 -> (list str)
+  (if (null rows)
+    (reverse acc)
+    (let ((code (short-of aliases (field (car rows) 1))))
+      (if (has seen code)
+        (uniq-codes aliases (cdr rows) seen acc)
+        (uniq-codes aliases (cdr rows) (put seen code t) (cons code acc))))))
+
+;; Maps short codes to long names.
+(def- map-longs ((aliases (list (pair str str))) (codes (list str)) (acc (list str))) -> (list str)
+  (if (null codes) (reverse acc) (map-longs aliases (cdr codes) (cons (long-of aliases (car codes)) acc))))
+
+;; Sorts strings ascending by bytes (insertion into a sorted list; the inputs have under 200 entries).
+(def- sort-strs ((xs (list str))) -> (list str)
+  (sort-strs-loop xs nil))
+
+;; Inserts each string into the sorted accumulator.
+(def- sort-strs-loop ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-strs-loop (cdr xs) (insert-str (car xs) acc))))
+
+;; Byte-wise string comparison: true when a sorts before b.
+(def- str<? ((a str) (b str) (i i64)) -> bool
+  (cond ((fx>= i (len a)) (fx< i (len b)))
+        ((fx>= i (len b)) nil)
+        ((fx= (byte a i) (byte b i)) (str<? a b (fx+ i 1)))
+        (t (fx< (byte a i) (byte b i)))))
+
+;; Inserts x into a sorted list.
+(def- insert-str ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) (list x)) ((str<? x (car xs) 0) (cons x xs)) (t (cons (car xs) (insert-str x (cdr xs))))))
+
+;; Property inputs.
+(struct Pprops (gc i64-vec) (script i64-vec) (snames (list str)) (scodes (list str)) (eaw i64-vec) (misc i64-vec)
+               (gcl (list (pair str str))))
+
+;; Terminal width class of cp: 0 zero width, 1 narrow, 2 wide, 3 East Asian ambiguous.
+(def- width-of ((gc str) (eaw str) (di bool) (gcb str) (cp i64)) -> i64
+  (cond ((fx= cp 173) 1)
+        ((or (equal gc "Cc") (equal gc "Mn") (equal gc "Me") (equal gc "Cf") (equal gc "Zl") (equal gc "Zp") di
+             (equal gcb "V") (equal gcb "T")) 0)
+        ((or (equal eaw "W") (equal eaw "F")) 2)
+        ((equal eaw "A") 3)
+        (t 1)))
+
+;; Fills the misc array: width class + 4 * Default_Ignorable_Code_Point + 8 * Emoji.
+(def- misc-loop ((ud Ud) (eaw i64-vec) (di i64-vec) (emoji i64-vec) (gcb i64-vec) (cp i64) (arr !i64-vec)) -> i64-vec
+  (if (fx>= cp (ncp))
+    arr
+    (let ((w (width-of (nth (i64-vec-ref (ud-gc ud) cp) (gc-names)) (nth (i64-vec-ref eaw cp) (eaw-names))
+                       (fx= (i64-vec-ref di cp) 1) (nth (i64-vec-ref gcb cp) (gcb-names)) cp)))
+      (misc-loop ud eaw di emoji gcb (fx+ cp 1)
+                 (i64-vec-set arr cp (fx+ w (fx+ (fx* 4 (i64-vec-ref di cp)) (fx* 8 (i64-vec-ref emoji cp)))))))))
+
+;; Reads Scripts.txt, EastAsianWidth.txt and the flag properties.
+(def- parse-props ((ud Ud) (sp Sprops) (m (map str str))) -> Pprops
+  (let* ((pva (data-rows (get m "PropertyValueAliases.txt")))
+         (sca (alias-loop pva "sc" nil))
+         (srows (data-rows (get m "Scripts.txt")))
+         (snames (script-names sca srows))
+         (eaw (prop-array (data-rows (get m "EastAsianWidth.txt")) nil (eaw-names)))
+         (di (flag-array (data-rows (get m "DerivedCoreProperties.txt")) "Default_Ignorable_Code_Point"))
+         (emoji (flag-array (data-rows (get m "emoji/emoji-data.txt")) "Emoji")))
+    (make-pprops (ud-gc ud) (prop-array srows nil snames) snames (map-shorts sca snames nil) eaw
+                 (misc-loop ud eaw di emoji (sprops-gcb sp) 0 (i64-vec-make (ncp) 0)) (alias-loop pva "gc" nil))))
+
+;; Maps long names to short codes.
+(def- map-shorts ((aliases (list (pair str str))) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (map-shorts aliases (cdr names) (cons (short-of aliases (car names)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Module emission
+;; ---------------------------------------------------------------------------
+
+;; Appends the lines of xs, each followed by a newline.
+(def- push-lines ((sb !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs) sb (push-lines (strbuf-push-byte! (strbuf-push-str! sb (car xs)) 10) (cdr xs))))
+
+;; Greedily wraps the words of text into ";; " comment lines of at most 112 characters.
+(def- wrap-words ((ws (list str)) (line str) (acc (list str))) -> (list str)
+  (cond ((null ws) (reverse (if (fx= (len line) 0) acc (cons (cat "  ;; " line) acc))))
+        ((fx= (len line) 0) (wrap-words (cdr ws) (car ws) acc))
+        ((fx> (fx+ (fx+ (len line) 1) (len (car ws))) 107) (wrap-words (cdr ws) (car ws) (cons (cat "  ;; " line) acc)))
+        (t (wrap-words (cdr ws) (cat line " " (car ws)) acc))))
+
+;; The docblock lines of doc.
+(def- doc-lines ((doc str)) -> (list str)
+  (wrap-words (s/split-ws doc) "" nil))
+
+;; A docblocked private definition returning a string literal (never holds '"' or a backslash).
+(def- lit-def ((name str) (doc str) (text str)) -> (list str)
+  (append (doc-lines doc) (list (cat "  (def- " name " () -> str") (cat "    \"" text "\")"))))
+
+;; Source text of an integer literal.
+(def- num ((v i64)) -> str (str v))
+
+;; Expression reading a w-digit entry at index expression ix of table expression tb.
+(def- read-expr ((tb str) (ix str) (w i64)) -> str
+  (cond ((fx= w 1) (cat "(d1 " tb " " ix ")"))
+        ((fx= w 2) (cat "(d2 " tb " (fxshl " ix " 1))"))
+        (t (cat "(d" (num w) " " tb " (fx* " ix " " (num w) "))"))))
+
+;; The private base-91 readers every data module carries.
+(def- reader-defs () -> (list str)
+  (list "  ;; Base-91 digit of the character code c: '#'..'[' are 0..56 and ']'..'~' are 57..90."
+        "  (defmacro digit (c)"
+        "    `(let ((c# ,c)) (fx- (fx- c# 35) (fxshr (fx+ c# 35) 7))))"
+        ""
+        "  ;; Base-91 digit at offset i of s (inline, so table reads cost no call)."
+        "  (defmacro d1 (s i)"
+        "    `(digit (byte ,s ,i)))"
+        ""
+        "  ;; Two-digit base-91 value at offset i of s."
+        "  (defmacro d2 (s i)"
+        "    `(let ((s# ,s) (i# ,i)) (fx+ (fx* (digit (byte s# i#)) 91) (digit (byte s# (fx+ i# 1))))))"
+        ""
+        "  ;; Three-digit base-91 value at offset i of s."
+        "  (defmacro d3 (s i)"
+        "    `(let ((s# ,s) (i# ,i))"
+        "       (fx+ (fx* (fx+ (fx* (digit (byte s# i#)) 91) (digit (byte s# (fx+ i# 1)))) 91) (digit (byte s# (fx+ i# 2))))))"
+        ""))
+
+;; Source lines of a trie: its four string tables and the exported lookup function nm.
+(def- trie-defs ((nm str) (doc str) (t Trie)) -> (list str)
+  (let* ((b (trie-b t)) (s (trie-s t)) (mb (num (fx- (fxshl 1 b) 1))) (ms (num (fx- (fxshl 1 s) 1)))
+         (leaf (cat "(" nm "-leaf)")))
+    (append
+      (lit-def (cat nm "-bmp") (cat "Trie of " nm ", BMP index: a " (num (trie-iw t)) "-digit leaf block per "
+                                    (num (fxshl 1 b)) " code points.") (trie-bmp t))
+      (append
+        (list "")
+        (append
+          (lit-def (cat nm "-top") (cat "Trie of " nm ", supplementary index: a " (num (trie-tw t))
+                                        "-digit mid block per " (num (fxshl 1 (fx+ b s))) " code points from U+10000.")
+                   (trie-top t))
+          (append
+            (list "")
+            (append
+              (lit-def (cat nm "-mid") (cat "Trie of " nm ", mid blocks of " (num (fxshl 1 s)) " " (num (trie-iw t))
+                                            "-digit leaf block numbers.") (trie-mid t))
+              (append
+                (list "")
+                (append
+                  (lit-def (cat nm "-leaf") (cat "Trie of " nm ", leaf blocks of " (num (fxshl 1 b)) " "
+                                                 (num (trie-vw t)) "-digit values.") (trie-leaf t))
+                  (append (list "") (append (doc-lines doc) (list
+                        (cat "  (def " nm " ((cp i64)) -> i64")
+                        "    (if (fx< cp 65536)"
+                        (cat "      " (read-expr leaf (cat "(fx+ (fxshl " (read-expr (cat "(" nm "-bmp)")
+                                                                                  (cat "(fxshr cp " (num b) ")")
+                                                                                  (trie-iw t))
+                                                  " " (num b) ") (fxand cp " mb "))") (trie-vw t)))
+                        "      (let* ((c (fx- cp 65536))"
+                        (cat "             (m " (read-expr (cat "(" nm "-top)") (cat "(fxshr c " (num (fx+ b s)) ")")
+                                                           (trie-tw t)) ")")
+                        (cat "             (l " (read-expr (cat "(" nm "-mid)")
+                                                           (cat "(fx+ (fxshl m " (num s) ") (fxand (fxshr c " (num b) ") "
+                                                                ms "))")
+                                                           (trie-iw t)) "))")
+                        (cat "        " (read-expr leaf (cat "(fx+ (fxshl l " (num b) ") (fxand cp " mb "))") (trie-vw t))
+                             ")))")
+                        ""))))))))))))
+
+;; The standard header of a generated module.
+(def- header ((path str) (what str)) -> (list str)
+  (list (cat ";;; " path " -- GENERATED by tools/scripts/gen-unicode-tables.aln from UCD " (ucd-version)
+             "; do not edit.")
+        (cat ";;; " what)
+        ";;; Tables are base-91 strings (see digit); the UCD is (c) Unicode, Inc., Unicode License v3 (text in"
+        ";;; tests/data/unicode/LICENSE)."
+        ""))
+
+;; Concatenates a list of line lists.
+(def- concat-lines ((xs (list (list str)))) -> (list str)
+  (concat-rev (reverse xs) nil))
+
+;; Prepends each line list of the reversed list rev onto acc.
+(def- concat-rev ((rev (list (list str))) (acc (list str))) -> (list str)
+  (if (null rev) acc (concat-rev (cdr rev) (append (car rev) acc))))
+
+;; Renders source lines into one string.
+(def- render ((xs (list str))) -> str
+  (strbuf-to-str (push-lines (strbuf-new 65536) xs)))
+
+;; Drops trailing empty lines and closes the module form on the last line.
+(def- close-last ((rev (list str))) -> (list str)
+  (cond ((null rev) (list ")"))
+        ((fx= (len (car rev)) 0) (close-last (cdr rev)))
+        (t (reverse (cons (cat (car rev) ")") (cdr rev))))))
+
+;; Renders the lines of a module whose (module ...) form is still open.
+(def- render-module ((xs (list str))) -> str
+  (render (close-last (reverse xs))))
+
+;; A string of the names concatenated, with an offsets table of n + 1 three-digit entries.
+(def- name-table ((names (list str))) -> (pair str str)
+  (cons (string-join names "") (enc-list (name-offsets names 0 nil) 3)))
+
+;; Cumulative offsets of names (n + 1 entries).
+(def- name-offsets ((names (list str)) (off i64) (acc (list i64))) -> (list i64)
+  (if (null names) (reverse (cons off acc)) (name-offsets (cdr names) (fx+ off (len (car names))) (cons off acc))))
+
+;; Source lines of an exported accessor returning name k of a name-table pair.
+(def- name-defs ((nm str) (doc str) (names (list str))) -> (list str)
+  (let ((tb (name-table names)))
+    (append (lit-def (cat nm "-text") (cat "Concatenated values of " nm ".") (car tb))
+            (append (list "")
+                    (append (lit-def (cat nm "-offs") (cat "Three-digit offsets of each value of " nm " in " nm
+                                                           "-text.") (cdr tb))
+                            (append (list "") (append (doc-lines doc) (list
+                                  (cat "  (def " nm " ((k i64)) -> str")
+                                  (cat "    (let ((o (fx* k 3)))")
+                                  (cat "      (sub (" nm "-text) (d3 (" nm "-offs) o) (d3 (" nm "-offs) (fx+ o 3)))))")
+                                  ""))))))))
+
+;; Source lines of an exported accessor reading entry k of a table of w-digit values.
+(def- table-defs ((nm str) (doc str) (vals (list i64)) (w i64)) -> (list str)
+  (append (lit-def (cat nm "-tbl") (cat "Entries of " nm ", " (num w) (if (fx= w 1) " digit" " digits") " each.")
+                   (enc-list vals w))
+          (append (list "")
+                  (append (doc-lines doc)
+                          (list (cat "  (def " nm " ((k i64)) -> i64")
+                                (cat "    " (read-expr (cat "(" nm "-tbl)") "k" w) ")")
+                                "")))))
+
+;; Source of lib/unicode_data_norm.aln.
+(def- emit-norm ((ud Ud) (np Nprops)) -> str
+  (let* ((comps (comp-pairs (ud-dec ud) (nprops-fce np)))
+         (nc (nclass-loop np 0 (i64-vec-make (ncp) 0) (map) nil 0))
+         (keys (nclasses-keys nc))
+         (k (length keys))
+         (aux (aux-loop (ud-dec ud) comps 0 (i64-vec-make (ncp) 0) (push-b91 (strbuf-new 65536) 0 3)))
+         (info (append (form-info keys 1 nil) (append (form-info keys 2 nil) (append (form-info keys 3 nil)
+                                                                                     (form-info keys 4 nil))))))
+    (render-module
+      (concat-lines
+        (list
+          (header "lib/unicode_data_norm.aln"
+                  "Internal to unicode: UAX #15 normalization classes, decompositions and primary composites.")
+          (list "(module unicode_data_norm"
+                "  (export norm-class norm-info norm-qbits norm-qbits-idx norm-qbits-leaf nfc-clean-w2 nfc-clean-w3 nfc-clean-w4 nfc-clean-t2"
+                "          nfc-clean-i3 nfc-clean-l3 nfd-clean-w2 nfd-clean-w3 nfd-clean-w4 nfd-clean-t2 nfd-clean-i3 nfd-clean-l3"
+                "          starter-w2 starter-w3 starter-w4 starter-t2 starter-i3 starter-l3 nfd-fast nfd-utf8 nfd-lv nfd-t"
+                "          aux-of decomp-len decomp-cp comp-count"
+                "          comp-second comp-composite)"
+                "")
+          (reader-defs)
+          (trie-defs "norm-class" (cat "Normalization class of cp (0 = combining class 0 and Yes in every form; "
+                                       (num k) " classes).") (build-trie (nclasses-arr nc)))
+          (lit-def "norm-info-tbl" "Per form (NFC, NFD, NFKC, NFKD) and class: ccc * 4 + quick check, 2 digits."
+                   (enc-list info 2))
+          (list ""
+                "  ;; Canonical combining class * 4 + quick check (0 Yes, 1 Maybe, 2 No) of class k under form f"
+                "  ;; (0 NFC, 1 NFD, 2 NFKC, 3 NFKD)."
+                "  (def norm-info ((f i64) (k i64)) -> i64"
+                (cat "    (d2 (norm-info-tbl) (fxshl (fx+ (fx* f " (num k) ") k) 1)))")
+                "")
+          (bitset-defs "nfc-clean" "combining class 0 and NFC_QC Yes"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (norm-bits np cp) 1) 1)))
+          (bitset-defs "nfd-clean" "combining class 0 and NFD_QC Yes"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (norm-bits np cp) 2) 2)))
+          (bitset-defs "starter" "combining class 0" (lambda ((cp i64)) -> bool (fx= (i64-vec-ref (nprops-ccc np) cp) 0)))
+          (nfd-fast-defs ud)
+          (qbits-defs "norm-qbits" (cat "Quick bits of the BMP scalar cp: bit f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD) is set when cp "
+                                        "has combining class 0 and quick check Yes under f.")
+                      (lambda ((cp i64)) -> i64 (norm-bits np cp)) 15)
+          (trie-defs "aux-of" "Offset of the aux record of cp in aux-data (0 = the empty record)."
+                     (build-trie (aux-arr aux)))
+          (lit-def "aux-data" (cat "Aux records: canonical length, compat length (0 = same), pair count, the "
+                                   "decompositions, then (second, composite) pairs; 3-digit code points.")
+                   (aux-data aux))
+          (aux-accessors))))))
+
+;; The exported readers of aux records.
+(def- aux-accessors () -> (list str)
+  (list ""
+        "  ;; Length of the full canonical (compat nil) or compatibility decomposition of record o (0 = none)."
+        "  (def decomp-len ((o i64) (compat bool)) -> i64"
+        "    (let ((lk (d1 (aux-data) (fx+ o 1))))"
+        "      (if (and compat (fx> lk 0)) lk (d1 (aux-data) o))))"
+        ""
+        "  ;; Code point i of the decomposition of record o selected by compat."
+        "  (def decomp-cp ((o i64) (compat bool) (i i64)) -> i64"
+        "    (let* ((lk (d1 (aux-data) (fx+ o 1)))"
+        "           (start (if (and compat (fx> lk 0)) (fx+ (fx+ o 3) (fx* 3 (d1 (aux-data) o))) (fx+ o 3))))"
+        "      (d3 (aux-data) (fx+ start (fx* 3 i)))))"
+        ""
+        "  ;; Number of primary composites whose first code point owns record o."
+        "  (def comp-count ((o i64)) -> i64"
+        "    (d1 (aux-data) (fx+ o 2)))"
+        ""
+        "  ;; Offset of the composition pairs of record o."
+        "  (def- pairs-at ((o i64)) -> i64"
+        "    (fx+ (fx+ o 3) (fx* 3 (fx+ (d1 (aux-data) o) (d1 (aux-data) (fx+ o 1))))))"
+        ""
+        "  ;; Second code point of composition pair i of record o (pairs are sorted by it)."
+        "  (def comp-second ((o i64) (i i64)) -> i64"
+        "    (d3 (aux-data) (fx+ (pairs-at o) (fx* 6 i))))"
+        ""
+        "  ;; Composite of composition pair i of record o."
+        "  (def comp-composite ((o i64) (i i64)) -> i64"
+        "    (d3 (aux-data) (fx+ (fx+ (pairs-at o) (fx* 6 i)) 3)))"))
+
+;; Source of lib/unicode_data_case.aln.
+;; Two-byte mapping table of full lowercasing (sel 0), uppercasing (1) or folding (3): at 2 * ((c6 << 5) | b5) the
+;; UTF-8 of the single two-byte code point that the two-byte code point (b5 << 6) | c6 maps to, else "##" (no
+;; mapping of that shape; U+03A3 when lowercasing, whose mapping depends on context).
+(def- map2-table ((cp-props Cprops) (sel i64) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p 2048)
+    (strbuf-to-str sb)
+    (let* ((cp (fxor (fxshl (fxand p 31) 6) (fxshr p 5)))
+           (m (if (fx< cp 128)
+                nil
+                (let ((f (full-of cp-props cp))) (case sel (0 (full-lower f)) (1 (full-upper f)) (else (full-fold f))))))
+           (ok (and (pairp m) (null (cdr m)) (fx>= (car m) 128) (fx< (car m) 2048) (not (fx= (car m) cp))
+                    (not (and (fx= sel 0) (fx= cp 931))))))
+      (map2-table cp-props sel (fx+ p 1) (if ok (push-utf8 sb (car m)) (strbuf-push-str! sb "##"))))))
+
+(def- emit-case ((cp-props Cprops)) -> str
+  (let ((c (build-case cp-props)))
+    (render-module
+      (concat-lines
+        (list
+          (header "lib/unicode_data_case.aln"
+                  "Internal to unicode: simple and full case mappings, case folding and casing flags.")
+          (list "(module unicode_data_case"
+                "  (export case-rec case-flags case-lower-delta case-upper-delta case-title-delta case-fold-delta"
+                "          case-special special-len special-cp case-qbits case-qbits-idx case-qbits-leaf fold-same-w2"
+                "          fold-same-w3 fold-same-w4 fold-same-t2 fold-same-i3 fold-same-l3 lower-same-w2 lower-same-w3"
+                "          lower-same-w4 lower-same-t2 lower-same-i3 lower-same-l3 upper-same-w2 upper-same-w3 upper-same-w4"
+                "          upper-same-t2 upper-same-i3 upper-same-l3 lower2 upper2 fold2)"
+                "")
+          (reader-defs)
+          (trie-defs "case-rec" (cat "Case record of cp (0 = no case data; " (num (case-nrecs c)) " records).")
+                     (build-trie (case-arr c)))
+          (bitset-defs "fold-same" "full case folding maps the code point to itself"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (case-bits cp-props cp) 4) 4)))
+          (bitset-defs "lower-same" "full lowercasing maps the code point to itself"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (case-bits cp-props cp) 1) 1)))
+          (bitset-defs "upper-same" "full uppercasing maps the code point to itself"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (case-bits cp-props cp) 2) 2)))
+          (pub-lit-def "lower2" (cat "Full lowercasing of two-byte code points that map to one two-byte code point: its "
+                                     "UTF-8 at 2 * (((c & 63) << 5) | (b & 31)) for lead b and continuation c, else ##.")
+                       (map2-table cp-props 0 0 (strbuf-new 4096)))
+          (list "")
+          (pub-lit-def "upper2" (cat "Full uppercasing of two-byte code points that map to one two-byte code point: its "
+                                     "UTF-8 at 2 * (((c & 63) << 5) | (b & 31)) for lead b and continuation c, else ##.")
+                       (map2-table cp-props 1 0 (strbuf-new 4096)))
+          (list "")
+          (pub-lit-def "fold2" (cat "Full case folding of two-byte code points that fold to one two-byte code point: its "
+                                    "UTF-8 at 2 * (((c & 63) << 5) | (b & 31)) for lead b and continuation c, else ##.")
+                       (map2-table cp-props 3 0 (strbuf-new 4096)))
+          (list "")
+          (qbits-defs "case-qbits" (cat "Quick bits of the BMP scalar cp: 1 lowercasing, 2 uppercasing, 4 full and 8 simple "
+                                        "folding leave cp unchanged; 16 cp is not Cased.")
+                      (lambda ((cp i64)) -> i64 (case-bits cp-props cp)) 31)
+          (lit-def "case-recs" "Case records of 16 digits: flags, lower, upper, title and fold deltas, special offset."
+                   (case-recs c))
+          (lit-def "special-data" "Full mappings: lower, upper, title and fold lengths, then their code points."
+                   (case-special c))
+          (case-accessors))))))
+
+;; The exported readers of case records and full mappings.
+(def- case-accessors () -> (list str)
+  (list ""
+        "  ;; Flags of record r: 1 Cased, 2 Case_Ignorable, 4 Lowercase, 8 Uppercase."
+        "  (def case-flags ((r i64)) -> i64"
+        "    (d1 (case-recs) (fxshl r 4)))"
+        ""
+        "  ;; Signed delta at digit offset k of record r."
+        "  (def- delta ((r i64) (k i64)) -> i64"
+        (cat "    (fx- (d3 (case-recs) (fx+ (fxshl r 4) k)) " (num (sbias)) "))")
+        ""
+        "  ;; Simple lowercase mapping of a code point with record r, minus the code point."
+        "  (def case-lower-delta ((r i64)) -> i64"
+        "    (delta r 1))"
+        ""
+        "  ;; Simple uppercase mapping minus the code point."
+        "  (def case-upper-delta ((r i64)) -> i64"
+        "    (delta r 4))"
+        ""
+        "  ;; Simple titlecase mapping minus the code point."
+        "  (def case-title-delta ((r i64)) -> i64"
+        "    (delta r 7))"
+        ""
+        "  ;; Simple case folding (status C or S) minus the code point."
+        "  (def case-fold-delta ((r i64)) -> i64"
+        "    (delta r 10))"
+        ""
+        "  ;; Offset of the full mappings of record r in special-data (0 = the simple mappings are complete)."
+        "  (def case-special ((r i64)) -> i64"
+        "    (d3 (case-recs) (fx+ (fxshl r 4) 13)))"
+        ""
+        "  ;; Length of full mapping kind (0 lower, 1 upper, 2 title, 3 fold) at offset o."
+        "  (def special-len ((o i64) (kind i64)) -> i64"
+        "    (d1 (special-data) (fx+ o kind)))"
+        ""
+        "  ;; Sum of the lengths of the mappings before kind."
+        "  (def- before ((o i64) (kind i64) (acc i64)) -> i64"
+        "    (if (fx= kind 0) acc (before o (fx- kind 1) (fx+ acc (d1 (special-data) (fx+ o (fx- kind 1)))))))"
+        ""
+        "  ;; Code point i of full mapping kind at offset o."
+        "  (def special-cp ((o i64) (kind i64) (i i64)) -> i64"
+        "    (d3 (special-data) (fx+ (fx+ o 4) (fx* 3 (fx+ (before o kind 0) i)))))"))
+
+;; Source of lib/unicode_data_seg.aln.
+(def- emit-seg ((sp Sprops)) -> str
+  (let* ((sc (sclass-loop sp 0 (i64-vec-make (ncp) 0) (map) nil 0))
+         (keys (classes-keys sc)))
+    (render-module
+      (concat-lines
+        (list
+          (header "lib/unicode_data_seg.aln"
+                  "Internal to unicode: UAX #29 Grapheme_Cluster_Break, Word_Break and Sentence_Break classes.")
+          (list "(module unicode_data_seg"
+                "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain-w2 g-plain-w3 g-plain-w4"
+                "          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii)"
+                "")
+          (reader-defs)
+          (trie-defs "seg-class" (cat "Segmentation class of cp (" (num (length keys)) " classes).")
+                     (build-trie (classes-arr sc)))
+          (pub-lit-def "seg-ascii" "Segmentation class of each ASCII code point, one digit each."
+                       (enc-vec (classes-arr sc) 0 128 1))
+          (list "")
+          (bitset-defs "g-plain" "Grapheme_Cluster_Break Other, not Extended_Pictographic and Indic_Conjunct_Break None"
+                       (lambda ((cp i64)) -> bool (fx= (fxand (seg-bits sp cp) 1) 1)))
+          (qbits-defs "seg-qbits" (cat "Quick bits of the BMP scalar cp: 1 Grapheme_Cluster_Break Other, not "
+                                       "Extended_Pictographic and Indic_Conjunct_Break None; 2 Word_Break Other and not "
+                                       "Extended_Pictographic; 4 Sentence_Break OLetter.")
+                      (lambda ((cp i64)) -> i64 (seg-bits sp cp)) 7)
+          (table-defs "seg-gcb" (cat "Grapheme_Cluster_Break of class k, in the order " (string-join (gcb-names) " ")
+                                     ".") (key-field keys 1 16 nil) 1)
+          (table-defs "seg-wb" (cat "Word_Break of class k, in the order " (string-join (wb-names) " ") ".")
+                      (key-field keys 16 32 nil) 1)
+          (table-defs "seg-sb" (cat "Sentence_Break of class k, in the order " (string-join (sb-names) " ") ".")
+                      (key-field keys 512 16 nil) 1)
+          (table-defs "seg-x" "Extended_Pictographic (bit 0) + 2 * Indic_Conjunct_Break (None Consonant Extend Linker)."
+                      (key-field keys 8192 8 nil) 1))))))
+
+;; Source of lib/unicode_data_prop.aln.
+(def- emit-prop ((pp Pprops)) -> str
+  (let* ((mc (misc-classes (pprops-misc pp) (pprops-eaw pp) 0 (i64-vec-make (ncp) 0) (map) nil 0))
+         (keys (classes-keys mc)))
+    (render-module
+      (concat-lines
+        (list
+          (header "lib/unicode_data_prop.aln"
+                  "Internal to unicode: General_Category, Script, East_Asian_Width, widths and flag properties.")
+          (list "(module unicode_data_prop"
+                "  (export gc-of gc-abbrev gc-long-name script-of script-code script-long-name misc-of misc-eaw"
+                "          misc-width misc-flags eaw-abbrev)"
+                "")
+          (reader-defs)
+          (trie-defs "gc-of" "General_Category index of cp (see gc-abbrev)." (build-trie (pprops-gc pp)))
+          (name-defs "gc-abbrev" "Short General_Category alias of index k (\"Cn\" is 0)." (gc-names))
+          (name-defs "gc-long-name" "Long General_Category name of index k."
+                     (map-longs (pprops-gcl pp) (gc-names) nil))
+          (trie-defs "script-of" "Script index of cp (see script-code; 0 is Unknown)." (build-trie (pprops-script pp)))
+          (name-defs "script-code" "ISO 15924 code of script index k." (pprops-scodes pp))
+          (name-defs "script-long-name" "Long Script name of index k." (pprops-snames pp))
+          (trie-defs "misc-of" (cat "Width and flag class of cp (" (num (length keys)) " classes).")
+                     (build-trie (classes-arr mc)))
+          (table-defs "misc-eaw" "East_Asian_Width index of class k (see eaw-abbrev)." (key-field keys 1 8 nil) 1)
+          (table-defs "misc-width" "Terminal width class of class k: 0 zero, 1 narrow, 2 wide, 3 ambiguous."
+                      (key-field keys 8 4 nil) 1)
+          (table-defs "misc-flags" "Flags of class k: 1 Default_Ignorable_Code_Point, 2 Emoji."
+                      (key-field keys 32 4 nil) 1)
+          (name-defs "eaw-abbrev" "East_Asian_Width alias of index k." (eaw-names)))))))
+
+;; Numbers the distinct (East_Asian_Width, width, flags) keys in code point order: eaw + 8 * misc.
+(def- misc-classes ((misc i64-vec) (eaw i64-vec) (cp i64) (arr !i64-vec) (seen (map i64 i64)) (keys (list i64)) (k i64))
+                   -> Classes
+  (if (fx>= cp (ncp))
+    (make-classes arr (reverse keys))
+    (let* ((key (fx+ (i64-vec-ref eaw cp) (fx* 8 (i64-vec-ref misc cp)))) (hit (get seen key)))
+      (if (null hit)
+        (misc-classes misc eaw (fx+ cp 1) (i64-vec-set arr cp k) (put seen key k) (cons key keys) (fx+ k 1))
+        (misc-classes misc eaw (fx+ cp 1) (i64-vec-set arr cp hit) seen keys k)))))
+
+;; ---------------------------------------------------------------------------
+;; Trimmed conformance files
+;; ---------------------------------------------------------------------------
+
+;; The comment-free data lines of a UCD file (a NormalizationTest.txt "@PartN" line keeps only its part name).
+(def- trim-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((body (s/trim-right (strip-comment (car lines)))))
+      (trim-lines (cdr lines) (if (fx= (len body) 0) acc (cons body acc))))))
+
+;; A trimmed copy of input rel under a two-line provenance header.
+(def- trimmed ((m (map str str)) (rel str) (name str)) -> str
+  (render (append (list (cat "# " name "-" (ucd-version) ".txt with comments removed by tools/scripts/gen-unicode-tables.aln.")
+                        (cat "# Source SHA-256 " (s/bytes-to-hex (sha256 (get m rel)))
+                             "; (c) Unicode, Inc., Unicode License v3 (text in tests/data/unicode/LICENSE)."))
+                  (trim-lines (s/split-lines (get m rel)) nil))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Every generated output as (repo-relative path . contents).
+(def- outputs ((m (map str str))) -> (list (pair str str))
+  (let* ((ud (parse-ud (get m "UnicodeData.txt")))
+         (np (parse-nprops ud (get m "DerivedNormalizationProps.txt")))
+         (sp (parse-seg m)))
+    (list (cons "lib/unicode_data_norm.aln" (emit-norm ud np))
+          (cons "lib/unicode_data_case.aln" (emit-case (parse-case ud m)))
+          (cons "lib/unicode_data_seg.aln" (emit-seg sp))
+          (cons "lib/unicode_data_prop.aln" (emit-prop (parse-props ud sp m)))
+          (cons "tests/data/unicode/NormalizationTest.txt" (trimmed m "NormalizationTest.txt" "NormalizationTest"))
+          (cons "tests/data/unicode/GraphemeBreakTest.txt"
+                (trimmed m "auxiliary/GraphemeBreakTest.txt" "GraphemeBreakTest"))
+          (cons "tests/data/unicode/WordBreakTest.txt" (trimmed m "auxiliary/WordBreakTest.txt" "WordBreakTest"))
+          (cons "tests/data/unicode/SentenceBreakTest.txt"
+                (trimmed m "auxiliary/SentenceBreakTest.txt" "SentenceBreakTest"))
+          (cons "tests/data/unicode/CaseFolding.txt" (trimmed m "CaseFolding.txt" "CaseFolding"))
+          (cons "tests/data/unicode/SpecialCasing.txt" (trimmed m "SpecialCasing.txt" "SpecialCasing")))))
+
+;; Compares every output with the file on disk, printing each stale path; returns the number of stale files.
+(def- check-outputs ((root str) (outs (list (pair str str))) (stale i64)) -> i64 (!io !fs-ro !try)
+  (if (null outs)
+    stale
+    (let* ((rel (car (car outs))) (have (sh/read-file-or (sh/path-join root rel) nil)))
+      (if (equal have (cdr (car outs)))
+        (check-outputs root (cdr outs) stale)
+        (progn (print (cat "[STALE] " rel)) (check-outputs root (cdr outs) (fx+ stale 1)))))))
+
+;; Writes every output under root, creating directories as needed.
+(def- write-outputs ((root str) (outs (list (pair str str)))) -> i64 (!io !fs !try)
+  (if (null outs)
+    0
+    (let ((path (sh/path-join root (car (car outs)))))
+      (sh/mkdir-p (sh/dirname path))
+      (if (sh/write-atomic path (cdr (car outs)) 420)
+        (progn (print (cat "wrote " (car (car outs)) " (" (str (len (cdr (car outs)))) " bytes)"))
+               (write-outputs root (cdr outs)))
+        (progn (print-err (cat "gen-unicode-tables: cannot write " path)) 1)))))
+
+;; Value following flag in args, or nil.
+(def- arg-value ((args (list str)) (flag str)) -> (? str)
+  (cond ((or (null args) (null (cdr args))) nil)
+        ((equal (car args) flag) (cadr args))
+        (t (arg-value (cdr args) flag))))
+
+;; Parses the command line, generates the tables and writes or checks them.
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let* ((args (cdr (sys-argv)))
+         (ucd (arg-value args "--ucd"))
+         (root (let ((r (arg-value args "--root"))) (if (null r) "." r)))
+         (check (not (null (member "--check" args)))))
+    (if (null ucd)
+      (progn (print-err "usage: tools/scripts/gen-unicode-tables.aln --ucd <dir> [--root <repo>] [--check]") 2)
+      (let ((m (load-inputs ucd (ucd-inputs) (map))) (lic (license-error root)))
+        (cond
+          ((stringp m) (progn (print-err (cat "gen-unicode-tables: " m)) 2))
+          ((fx> (len lic) 0) (progn (print-err (cat "gen-unicode-tables: " lic)) 2))
+          (t
+          (let ((outs (outputs m)))
+            (if check
+              (let ((stale (check-outputs root outs 0)))
+                (if (fx= stale 0) (progn (print "unicode tables are up to date") 0) 1))
+              (write-outputs root outs)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Quick bits
+;; ---------------------------------------------------------------------------
+;; Per-code-point flag bits for the BMP, as a two-level table: one index digit (or two) per 32-code-point block,
+;; 0 for a block whose code points all have every bit set, else 1 + a leaf block of 32 one-digit values. A hot loop
+;; decides most characters with one or two byte reads through the exported <name> macro.
+
+;; Encodes the bits of the code points b*32 .. b*32+31 as a leaf block key.
+(def- qbits-key ((bits-of (fn (i64) i64)) (cp i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= cp end) (strbuf-to-str sb) (qbits-key bits-of (fx+ cp 1) end (push-b91 sb (funcall bits-of cp) 1))))
+
+;; Quick bits tables: per-block index values and the concatenated leaf blocks.
+(struct Qbits (idx (list i64)) (leaves str) (nleaves i64))
+
+;; Builds the index and leaves of blocks b.. of bits-of; full is the all-bits value.
+(def- qbits-loop ((bits-of (fn (i64) i64)) (full str) (b i64) (seen (map str i64)) (idx (list i64)) (leaves !strbuf)
+                  (k i64)) -> Qbits
+  (if (fx>= b 2048)
+    (make-qbits (reverse idx) (strbuf-to-str leaves) k)
+    (let* ((key (qbits-key bits-of (fxshl b 5) (fxshl (fx+ b 1) 5) (strbuf-new 32))) (hit (get seen key)))
+      (cond
+        ((equal key full) (qbits-loop bits-of full (fx+ b 1) seen (cons 0 idx) leaves k))
+        ((null hit) (qbits-loop bits-of full (fx+ b 1) (put seen key k) (cons (fx+ k 1) idx) (strbuf-push-str! leaves key) (fx+ k 1)))
+        (t (qbits-loop bits-of full (fx+ b 1) seen (cons (fx+ hit 1) idx) leaves k))))))
+
+;; The value the emitted quick bits macro reads for the BMP code point cp.
+(def- qbits-get ((idx str) (iw i64) (leaf str) (full i64) (cp i64)) -> i64
+  (let ((k (read-b91 idx (fx* (fxshr cp 5) iw) iw 0)))
+    (if (fx= k 0) full (b91-digit (byte leaf (fxor (fxshl (fx- k 1) 5) (fxand cp 31)))))))
+
+;; Raises unless the encoded quick bits reproduce bits-of for every BMP code point from cp.
+(def- qbits-verify ((idx str) (iw i64) (leaf str) (full i64) (bits-of (fn (i64) i64)) (cp i64)) -> bool
+  (cond
+    ((fx>= cp 65536) t)
+    ((fx= (qbits-get idx iw leaf full cp) (funcall bits-of cp)) (qbits-verify idx iw leaf full bits-of (fx+ cp 1)))
+    (t (error "gen-unicode-tables: quick bits mismatch at" cp))))
+
+;; Source lines of a quick bits table nm (verified for every BMP code point): its index and leaves and the
+;; exported inline lookup macro nm.
+(def- qbits-defs ((nm str) (doc str) (bits-of (fn (i64) i64)) (full i64)) -> (list str)
+  (let* ((fk (strbuf-to-str (push-digits-n (strbuf-new 32) full 32)))
+         (q (qbits-loop bits-of fk 0 (map) nil (strbuf-new 4096) 0))
+         (iw (b91-width (qbits-nleaves q)))
+         (idx (enc-list (qbits-idx q) iw))
+         (ok (qbits-verify idx iw (qbits-leaves q) full bits-of 0)))
+    (append
+      (pub-lit-def (cat nm "-idx") (cat "Quick bits index: per 32-code-point BMP block, 0 when every code point has all "
+                                        "bits (" (num full) "), else 1 + a leaf block of " nm "-leaf; " (num iw)
+                                        (if (fx= iw 1) " digit" " digits") " each.")
+                   (if ok idx ""))
+      (append
+        (list "")
+        (append
+          (pub-lit-def (cat nm "-leaf") (cat "Quick bits leaf blocks of " nm ": 32 one-digit values each.") (qbits-leaves q))
+          (append (list "")
+                  (append (doc-lines doc)
+                          (list (cat "  (defmacro " nm " (cp)")
+                                (cat "    `(let* ((cp# ,cp) (k# " (read-expr (cat "(" nm "-idx)") "(fxshr cp# 5)" iw) "))")
+                                (cat "       (if (fx= k# 0) " (num full) " (d1 (" nm "-leaf) (fxor (fxshl (fx- k# 1) 5) (fxand cp# 31))))))")
+                                ""))))))))
+
+;; ---------------------------------------------------------------------------
+;; UTF-8 word bit sets
+;; ---------------------------------------------------------------------------
+;; One predicate over the two- and three-byte UTF-8 sequences, tested straight from a little-endian word w that
+;; holds the sequence in its low bytes (the caller checks the lead and continuation bit patterns). Two-byte
+;; sequences index a 2048-entry table by ((w >> 3) & 0x7E0) | (w & 31); three-byte sequences a transposed index of
+;; 2^bits-code-point blocks ('#' for a block where the predicate always holds), then a leaf block at (r - 36) << bits
+;; for an index byte r (the leaf table has a filler block where r would be 92, so no base-91 decode is needed).
+;; Lead masks skip every table read for leads whose whole range holds. Overlong forms (leads C0 and C1, E0 below A0)
+;; and surrogates never hold, so the fast path needs no further well-formedness check.
+
+;; True when the three-byte code point cp is encodable (not a surrogate, not overlong) and pred holds.
+(def- bitset-pred3 ((pred (fn (i64) bool)) (cp i64)) -> bool
+  (and (fx>= cp 2048) (not (and (fx>= cp 55296) (fx<= cp 57343))) (funcall pred cp)))
+
+;; True when pred holds for every code point in lo..hi under bitset-pred3.
+(def- bitset-all ((pred (fn (i64) bool)) (lo i64) (hi i64)) -> bool
+  (cond ((fx>= lo hi) t) ((bitset-pred3 pred lo) (bitset-all pred (fx+ lo 1) hi)) (t nil)))
+
+;; The two-byte table: position (c6 << 5) | b5 holds '$' when the code point (b5 << 6) | c6 is at least U+0080
+;; and pred holds.
+(def- bitset-t2 ((pred (fn (i64) bool)) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p 2048)
+    (strbuf-to-str sb)
+    (let ((cp (fxor (fxshl (fxand p 31) 6) (fxshr p 5))))
+      (bitset-t2 pred (fx+ p 1) (push-b91 sb (if (and (fx>= cp 128) (funcall pred cp)) 1 0) 1)))))
+
+;; Lead mask over the two-byte leads (bit b5 for lead C0 | b5) whose 64 code points all hold; C0 and C1 never.
+(def- bitset-mask2 ((pred (fn (i64) bool)) (b5 i64) (m i64)) -> i64
+  (cond
+    ((fx>= b5 32) m)
+    ((and (fx>= b5 2) (bitset-all-2 pred (fxshl b5 6) (fx+ (fxshl b5 6) 64))) (bitset-mask2 pred (fx+ b5 1) (fxor m (fxshl 1 b5))))
+    (t (bitset-mask2 pred (fx+ b5 1) m))))
+
+;; True when pred holds for every (two-byte) code point in lo..hi.
+(def- bitset-all-2 ((pred (fn (i64) bool)) (lo i64) (hi i64)) -> bool
+  (cond ((fx>= lo hi) t) ((funcall pred lo) (bitset-all-2 pred (fx+ lo 1) hi)) (t nil)))
+
+;; Lead mask over the three-byte leads (bit b4 for lead E0 | b4) whose 4096 code points all hold; E0 (overlong
+;; forms) and ED (surrogates) never.
+(def- bitset-mask3 ((pred (fn (i64) bool)) (b4 i64) (m i64)) -> i64
+  (cond
+    ((fx>= b4 16) m)
+    ((and (fx> b4 0) (not (fx= b4 13)) (bitset-all pred (fxshl b4 12) (fx+ (fxshl b4 12) 4096)))
+     (bitset-mask3 pred (fx+ b4 1) (fxor m (fxshl 1 b4))))
+    (t (bitset-mask3 pred (fx+ b4 1) m))))
+
+;; Mask over the 4096-code-point regions 16..47 (U+10000..U+2FFFF; bit r - 16 for region r = cp >> 12) in which pred
+;; holds for every code point.
+(def- bitset-mask4 ((pred (fn (i64) bool)) (r i64) (m i64)) -> i64
+  (cond
+    ((fx>= r 48) m)
+    ((bitset-all-2 pred (fxshl r 12) (fx+ (fxshl r 12) 4096)) (bitset-mask4 pred (fx+ r 1) (fxor m (fxshl 1 (fx- r 16)))))
+    (t (bitset-mask4 pred (fx+ r 1) m))))
+
+;; What the emitted four-byte macro answers for the word w (any lead): true only inside a region of mask m4.
+(def- bitset-sim4 ((m4 i64) (w i64)) -> bool
+  (let ((r (fxor (fxshl (fxand w 7) 6) (fxand (fxshr w 8) 63))))
+    (and (fx>= r 16) (fx< r 48) (fx> (fxand (fxshr m4 (fx- r 16)) 1) 0))))
+
+;; Raises unless the four-byte macro implies pred for every lead F0..F7 and second byte (the region decides; the
+;; low continuation bytes do not matter), and never answers true for an overlong or out-of-range lead.
+(def- bitset-check4 ((pred (fn (i64) bool)) (m4 i64) (p i64)) -> bool
+  (if (fx>= p 512)
+    t
+    (let* ((b3 (fxand p 7)) (c6 (fxshr p 3)) (r (fxor (fxshl b3 6) c6)) (w (fxor (fxor 240 b3) (fxshl (fxor 128 c6) 8))))
+      (cond
+        ((not (bitset-sim4 m4 w)) (bitset-check4 pred m4 (fx+ p 1)))
+        ((and (fx>= r 16) (fx< r 48) (bitset-all-2 pred (fxshl r 12) (fx+ (fxshl r 12) 4096))) (bitset-check4 pred m4 (fx+ p 1)))
+        (t (error "gen-unicode-tables: four-byte bit set mismatch at region" r))))))
+
+;; The digits ('$' holds, '#' not) of the three-byte code points cp..end.
+(def- bitset-key3 ((pred (fn (i64) bool)) (cp i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= cp end) (strbuf-to-str sb) (bitset-key3 pred (fx+ cp 1) end (push-b91 sb (if (bitset-pred3 pred cp) 1 0) 1))))
+
+;; Leaf slot of the k-th distinct leaf block (0-based): slot 56 is the filler, since index byte 92 is not used.
+(def- leaf-slot ((k i64)) -> i64
+  (if (fx< k 56) k (fx+ k 1)))
+
+;; Index byte of leaf slot t: 36 + t (never 92, which is the filler slot).
+(def- leaf-char ((t i64)) -> i64
+  (fx+ 36 t))
+
+;; The three-byte tables of pred for 2^bits-code-point blocks: (index . leaves), the index in block order (block B
+;; covers B << bits .. +2^bits), or nil when more than 90 distinct leaf blocks are needed.
+(def- bitset-blocks ((pred (fn (i64) bool)) (bits i64) (b i64) (seen (map str i64)) (idx (list i64)) (leaves (list str))
+                     (k i64)) -> (? (pair (list i64) (list str)))
+  (cond
+    ((fx> k 90) nil)
+    ((fx>= b (fxshr 65536 bits)) (cons (reverse idx) (reverse leaves)))
+    (t (let* ((lo (fxshl b bits)) (hi (fx+ lo (fxshl 1 bits))) (key (bitset-key3 pred lo hi (strbuf-new 128))) (hit (get seen key)))
+         (cond
+           ((fx< (string-find key "#" 0) 0) (bitset-blocks pred bits (fx+ b 1) seen (cons 35 idx) leaves k))
+           ((null hit) (bitset-blocks pred bits (fx+ b 1) (put seen key k) (cons (leaf-char (leaf-slot k)) idx) (cons key leaves) (fx+ k 1)))
+           (t (bitset-blocks pred bits (fx+ b 1) seen (cons (leaf-char (leaf-slot hit)) idx) leaves k)))))))
+
+;; The leaf table of the distinct leaf blocks ls (in order), with the filler block of width w at slot 56.
+(def- bitset-leaf-text ((ls (list str)) (k i64) (w i64) (sb !strbuf)) -> str
+  (cond
+    ((null ls) (strbuf-to-str sb))
+    ((fx= k 56) (bitset-leaf-text ls (fx+ k 1) w (push-digits-n sb 0 w)))
+    (t (bitset-leaf-text (cdr ls) (fx+ k 1) w (strbuf-push-str! sb (car ls))))))
+
+;; The transposed index text: position ((c6 >> (bits - 6)) << 4) | b4 holds the index byte of block
+;; (b4 << (12 - bits)) | (c6 >> (bits - 6)).
+(def- bitset-idx-text ((iv i64-vec) (bits i64) (p i64) (sb !strbuf)) -> str
+  (if (fx>= p (i64-vec-len iv))
+    (strbuf-to-str sb)
+    (let* ((b4 (fxand p 15)) (hi (fxshr p 4)) (blk (fxor (fxshl b4 (fx- 12 bits)) hi)))
+      (bitset-idx-text iv bits (fx+ p 1) (strbuf-push-byte! sb (i64-vec-ref iv blk))))))
+
+;; What the emitted two-byte macro answers for the word w (mask2, two-byte table t2).
+(def- bitset-sim2 ((m2 i64) (t2 str) (w i64)) -> bool
+  (or (fx> (fxand (fxshr m2 (fxand w 31)) 1) 0)
+      (fx= (byte t2 (fxor (fxand (fxshr w 3) 2016) (fxand w 31))) 36)))
+
+;; Transposed index position of the three-byte word w for 2^bits blocks.
+(def- idx3-pos ((w i64) (bits i64)) -> i64
+  (if (fx= bits 6) (fxor (fxand (fxshr w 4) 1008) (fxand w 15)) (fxor (fxand (fxshr w 5) 496) (fxand w 15))))
+
+;; Leaf offset within a block of the three-byte word w for 2^bits blocks.
+(def- leaf3-pos ((w i64) (bits i64)) -> i64
+  (if (fx= bits 6) (fxand (fxshr w 16) 63) (fxor (fxand (fxshr w 2) 64) (fxand (fxshr w 16) 63))))
+
+;; What the emitted three-byte macro answers for the word w (mask3, transposed index i3, leaf table l3).
+(def- bitset-sim3 ((m3 i64) (i3 str) (l3 str) (bits i64) (w i64)) -> bool
+  (or (fx> (fxand (fxshr m3 (fxand w 15)) 1) 0)
+      (let ((r (byte i3 (idx3-pos w bits))))
+        (or (fx= r 35) (fx= (byte l3 (fxor (fxshl (fx- r 36) bits) (leaf3-pos w bits))) 36)))))
+
+;; Raises unless the two-byte macro agrees with pred for every lead C0..DF and continuation byte.
+(def- bitset-check2 ((pred (fn (i64) bool)) (m2 i64) (t2 str) (p i64)) -> bool
+  (if (fx>= p 2048)
+    t
+    (let* ((b5 (fxand p 31)) (c6 (fxshr p 5)) (cp (fxor (fxshl b5 6) c6)) (w (fxor (fxor 192 b5) (fxshl (fxor 128 c6) 8))))
+      (if (eq (bitset-sim2 m2 t2 w) (and (fx>= cp 128) (funcall pred cp)))
+        (bitset-check2 pred m2 t2 (fx+ p 1))
+        (error "gen-unicode-tables: two-byte bit set mismatch at" cp)))))
+
+;; Raises unless the three-byte macro agrees with bitset-pred3 for every lead E0..EF and two continuation bytes.
+(def- bitset-check3 ((pred (fn (i64) bool)) (m3 i64) (i3 str) (l3 str) (bits i64) (cp i64)) -> bool
+  (if (fx>= cp 65536)
+    t
+    (let ((w (fxor (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8)) (fxshl (fxor 128 (fxand cp 63)) 16))))
+      (if (eq (bitset-sim3 m3 i3 l3 bits w) (bitset-pred3 pred cp))
+        (bitset-check3 pred m3 i3 l3 bits (fx+ cp 1))
+        (error "gen-unicode-tables: three-byte bit set mismatch at" cp)))))
+
+;; Source lines of the word bit set nm of pred (verified for every two- and three-byte sequence): its tables, lead
+;; masks and the exported macros nm-w2 and nm-w3.
+(def- bitset-defs ((nm str) (doc str) (pred (fn (i64) bool))) -> (list str)
+  (let* ((b6 (bitset-blocks pred 6 0 (map) nil nil 0))
+         (bits (if (null b6) 7 6))
+         (bl (if (null b6) (bitset-blocks pred 7 0 (map) nil nil 0) b6))
+         (iv (if (null bl) (error "gen-unicode-tables: more than 90 leaf blocks in" nm) (i64-vec-from-list (car bl))))
+         (i3 (bitset-idx-text iv bits 0 (strbuf-new 1024)))
+         (l3 (bitset-leaf-text (cdr bl) 0 (fxshl 1 bits) (strbuf-new 8192)))
+         (t2 (bitset-t2 pred 0 (strbuf-new 2048)))
+         (m2 (bitset-mask2 pred 0 0))
+         (m3 (bitset-mask3 pred 0 0))
+         (m4 (bitset-mask4 pred 16 0))
+         (ok (and (bitset-check2 pred m2 t2 0) (bitset-check3 pred m3 i3 l3 bits 0) (bitset-check4 pred m4 0))))
+    (append
+      (pub-lit-def (cat nm "-t2") (cat "Word bit set " nm ", two-byte sequences: '$' at ((c & 63) << 5) | (b & 31) where " doc
+                                       " holds for the code point of lead b and continuation c.")
+                   (if ok t2 ""))
+      (append
+        (list "")
+        (append
+          (pub-lit-def (cat nm "-i3") (cat "Word bit set " nm ", three-byte index (transposed): '#' for a block of "
+                                           (num (fxshl 1 bits)) " code points where " doc " always holds, else 36 + its leaf slot.")
+                       i3)
+          (append
+            (list "")
+            (append
+              (pub-lit-def (cat nm "-l3") (cat "Word bit set " nm ", three-byte leaf blocks of " (num (fxshl 1 bits))
+                                               " digits ('$' where it holds; slot 56 is a filler).")
+                           l3)
+              (append (list "") (bitset-macros nm doc m2 m3 m4 bits)))))))))
+
+;; Source lines of the exported macros nm-w2 and nm-w3 (masks m2 and m3, 2^bits leaf blocks).
+(def- bitset-macros ((nm str) (doc str) (m2 i64) (m3 i64) (m4 i64) (bits i64)) -> (list str)
+  (append
+    (doc-lines (cat "True when " doc " holds for the two-byte sequence in the low bytes of word w (the caller checked "
+                    "110xxxxx 10xxxxxx; overlong leads give false)."))
+    (list
+        (cat "  (defmacro " nm "-w2 (w)")
+        "    `(let ((w# ,w))"
+        (cat "       (or (fx> (fxand (fxshr " (num m2) " (fxand w# 31)) 1) 0)")
+        (cat "           (fx= (byte (" nm "-t2) (fxor (fxand (fxshr w# 3) 2016) (fxand w# 31))) 36))))")
+        "")
+    (doc-lines (cat "True when " doc " holds for the three-byte sequence in the low bytes of word w (the caller "
+                    "checked 1110xxxx 10xxxxxx 10xxxxxx; overlong forms and surrogates give false)."))
+    (list
+        (cat "  (defmacro " nm "-w3 (w)")
+        "    `(let ((w# ,w))"
+        (cat "       (or (fx> (fxand (fxshr " (num m3) " (fxand w# 15)) 1) 0)")
+        (cat "           (let ((r# (byte (" nm "-i3) "
+             (if (fx= bits 6) "(fxor (fxand (fxshr w# 4) 1008) (fxand w# 15))" "(fxor (fxand (fxshr w# 5) 496) (fxand w# 15))")
+             ")))")
+        (cat "             (or (fx= r# 35) (fx= (byte (" nm "-l3) (fxor (fxshl (fx- r# 36) " (num bits) ") "
+             (if (fx= bits 6) "(fxand (fxshr w# 16) 63)" "(fxor (fxand (fxshr w# 2) 64) (fxand (fxshr w# 16) 63))")
+             ")) 36))))))")
+        "")
+    (doc-lines (cat "True when " doc " holds for every code point of the 4096-code-point region of the four-byte "
+                    "sequence in the low bytes of word w (planes 1 and 2 only; the caller checked the bit pattern, "
+                    "and an overlong or out-of-range lead gives false)."))
+    (list
+        (cat "  (defmacro " nm "-w4 (w)")
+        "    `(let ((r# (fxor (fxshl (fxand ,w 7) 6) (fxand (fxshr ,w 8) 63))))"
+        (cat "       (and (fx>= r# 16) (fx< r# 48) (fx> (fxand (fxshr " (num m4) " (fx- r# 16)) 1) 0))))")
+        "")))
+
+;; A docblocked exported definition returning a string literal.
+(def- pub-lit-def ((name str) (doc str) (text str)) -> (list str)
+  (append (doc-lines doc) (list (cat "  (def " name " () -> str") (cat "    \"" text "\")"))))
+
+;; Appends k copies of the one-digit value v.
+(def- push-digits-n ((sb !strbuf) (v i64) (k i64)) -> !strbuf
+  (if (fx= k 0) sb (push-digits-n (push-b91 sb v 1) v (fx- k 1))))
+

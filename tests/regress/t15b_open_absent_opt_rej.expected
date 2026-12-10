@@ -1,0 +1,1 @@
+COMPILE-ERROR: open record may hold key :t at another type

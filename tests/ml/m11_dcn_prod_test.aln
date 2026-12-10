@@ -1,0 +1,906 @@
+;;; tests/ml/m11_dcn_prod_test.aln -- Live-GPU test of ml.cuda_dcn_prod (fused DCNv2 / DIN / multi-task)
+;;;
+;;; Compile and run on a CUDA host:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_dcn_prod_test.aln --out-elf /tmp/m11 && \
+;;;   PYTHON3=/tmp/torch_python /tmp/m11 --call main -- [--require-gpu] [--rt <alien-ml-rt path>]
+;;; Every kernel (f32 and bf16, vector and scalar paths) is checked against a host f64 reference and,
+;;; when $PYTHON3 imports torch, against PyTorch with TF32 disabled (tests/ml/m11_dcn_prod_ref.py
+;;; regenerates the same hashed inputs). Tolerances: f32 <= 1e-5, bf16 <= 1e-2 (|a-r| / max(1, |r|)).
+;;; Also checks a two-layer low-rank DCNv2 chain built on cuBLASLt, CUDA Graph replay bit-equality,
+;;; argument validation, malformed jagged offsets, and that no runtime handles leak.
+;;; Without a GPU it prints a skip notice unless --require-gpu (or ALIEN_ML_REQUIRE_GPU=1) is given.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as js)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.cuda_dcn_prod :as dp)
+(import ml.cuda_streams :as cs)
+(import ml.math_pure :as mp)
+
+;; Unwraps an (ok . v) result or raises a labelled failure.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Raises unless the condition holds; prints a PASS line otherwise.
+(def check! (name ok) !io
+  (if ok
+    (print (cat "[PASS] " name))
+    (error (cat "FAILED [" name "]"))))
+
+;; Asserts that a result is an error (or a raw "ERR ..." reply line) whose text contains substr.
+(def check-err! (name res substr) !io
+  (check! name (and (pairp res)
+                    (or (eq (car res) 'err) (s/starts-with (str (cdr res)) "ERR "))
+                    (s/contains (str (cdr res)) substr))))
+
+;; ---------------------------------------------------------------------------
+;; Shared deterministic inputs (mirrors gen() in m11_dcn_prod_ref.py exactly)
+;; ---------------------------------------------------------------------------
+
+;; Fills v[i..n) with hashed values (k / 2^(bits-1) - 1) * scale; exact in f32, and in bf16 for bits = 8.
+(def gen-go ((v !f64-vec) (i i64) (n i64) (seed i64) (scale f64) (bits i64) (den f64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let* ((h (fxmod (fx+ (fx* i 2654435761) (fx+ (fx* seed 97531) 12345)) 4294967296))
+           (h2 (fxmod (fx+ (fx* h 739982445) 7) 4294967296))
+           (k (fxshr h2 (fx- 32 bits)))
+           (x (f64* (f64- (f64/ (f64 k) den) 1.0) scale))
+           ((v1 !f64-vec) (put v i x)))
+      (gen-go v1 (fx+ i 1) n seed scale bits den))))
+
+;; n zeros as a list (f64-vec-from-list is the fresh unique f64-vec producer).
+(def zeros ((n i64) (acc (list f64))) -> (list f64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0.0 acc))))
+
+;; Fresh zero-filled unique f64-vec of n lanes.
+(def fresh-f64 ((n i64)) -> !f64-vec (f64-vec-from-list (zeros n nil)))
+
+;; Returns n hashed values for seed, scaled by a power of two.
+(def gen-vals ((n i64) (seed i64) (scale f64) (bits i64)) -> f64-vec
+  (let (((v !f64-vec) (fresh-f64 n)))
+    (gen-go v 0 n seed scale bits (f64 (fxshl 1 (fx- bits 1))))))
+
+;; Hash bits per dtype: bf16 inputs use 8 significant bits so both sides hold identical values.
+(def bits-of (dt) (if (equal dt "bf16") 8 24))
+
+;; Copies an f64-vec into a fresh f32-vec.
+(def to-f32-go ((src f64-vec) (v !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) v (let (((v1 !f32-vec) (put v i (f64-vec-ref src i)))) (to-f32-go src v1 (fx+ i 1) n))))
+
+;; Converts an f64-vec to an f32-vec (exact for generated inputs).
+(def to-f32 ((src f64-vec)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (f64-vec-len src) 0.0)))
+    (to-f32-go src v 0 (f64-vec-len src))))
+
+;; Uploads values in the given dtype ("f32" or "bf16") and returns the slot handle.
+(def up (sess dt xs) (!io !fs !net !try)
+  (if (equal dt "bf16")
+    (must "upload bf16" (rt/rt-upload-bf16 sess xs))
+    (must "upload f32" (rt/rt-upload-f32 sess (to-f32 xs)))))
+
+;; Downloads a slot of the given dtype as an f32-vec.
+(def down (sess dt h) (!io !fs-ro !net !try)
+  (if (equal dt "bf16")
+    (must "download bf16" (rt/rt-download-bf16 sess h))
+    (must "download f32" (rt/rt-download-f32 sess h))))
+
+;; Writes the i64 list xs into the mutable i32-vec v starting at index i.
+(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Converts an i64 list to an i32-vec.
+(def i32v ((xs (list i64))) -> i32-vec
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0))) (fill-i32 xs v 0)))
+
+;; ---------------------------------------------------------------------------
+;; Error metrics
+;; ---------------------------------------------------------------------------
+
+;; NaN-safe a <= b and a >= b (nil when either is NaN).
+(def f64le (a b) (or (f64< a b) (f64= a b)))
+(def f64ge (a b) (or (f64> a b) (f64= a b)))
+
+;; Absolute value of an f64.
+(def absd (x) (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Max of |a - r| / max(1, |r|) over a[aoff + i] vs r[i] for i < n (r is an f64-vec).
+(def err-go ((a f32-vec) (r f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((rv (f64-vec-ref r i))
+           (den (if (f64> (absd rv) 1.0) (absd rv) 1.0))
+           (e (f64/ (absd (f64- (f32-vec-ref a i) rv)) den)))
+      (err-go a r (fx+ i 1) n (if (or (f64> e acc) (not (f64= e e))) e acc)))))
+
+;; Max mixed abs/rel error between a GPU f32-vec and a reference f64-vec (lengths must match).
+(def max-err ((a f32-vec) (r f64-vec)) -> f64
+  (if (not (fx= (f32-vec-len a) (f64-vec-len r)))
+    1.0e30
+    (err-go a r 0 (f64-vec-len r) 0.0)))
+
+;; Converts a decoded JSON array of numbers into an f64-vec.
+(def jv-go ((jv any) (v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (let (((v1 !f64-vec) (put v i (f64 (at jv i))))) (jv-go jv v1 (fx+ i 1) n))))
+
+;; Decoded JSON number array -> f64-vec.
+(def jvec->f64 (jv)
+  (let* ((n (len jv)) ((v !f64-vec) (fresh-f64 n))) (jv-go jv v 0 n)))
+
+;; Extracts the [B, D] window at column off of a [B, ld] f32-vec.
+(def win-go ((src f32-vec) (v !f32-vec) (r i64) (c i64) (b i64) (ld i64) (off i64) (d i64)) -> !f32-vec
+  (cond ((fx>= r b) v)
+        ((fx>= c d) (win-go src v (fx+ r 1) 0 b ld off d))
+        (t (let (((v1 !f32-vec) (put v (fx+ (fx* r d) c) (f32-vec-ref src (fx+ (fx* r ld) (fx+ off c))))))
+             (win-go src v1 r (fx+ c 1) b ld off d)))))
+
+;; Returns the [B, D] window of a [B, ld] buffer as a fresh f32-vec.
+(def window ((src f32-vec) (b i64) (ld i64) (off i64) (d i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (fx* b d) 0.0))) (win-go src v 0 0 b ld off d)))
+
+;; ---------------------------------------------------------------------------
+;; Case manifest (association lists) and PyTorch reference driver
+;; ---------------------------------------------------------------------------
+
+;; Looks up key in an association-list case.
+(def cget (c key)
+  (let ((p (assoc-str key c))) (if (null p) (error (cat "case key missing: " key)) (cdr p))))
+
+;; Association lookup by string key.
+(def assoc-str (key al)
+  (cond ((null al) nil) ((equal (car (car al)) key) (car al)) (t (assoc-str key (cdr al)))))
+
+;; Encodes a case as a JSON object (strings quoted, numbers verbatim).
+(def case-json (c)
+  (cat "{" (string-join (case-json-go c nil) ",") "}"))
+
+;; Accumulates "key":value JSON members.
+(def case-json-go (c acc)
+  (if (null c)
+    (reverse acc)
+    (let* ((k (car (car c))) (v (cdr (car c)))
+           (vs (if (stringp v) (cat "\"" v "\"") (str v))))
+      (case-json-go (cdr c) (cons (cat "\"" k "\":" vs) acc)))))
+
+;; Runs the PyTorch reference on the manifest; returns the decoded "cases" map or nil when unavailable.
+(def torch-ref (cases tmp) (!io !fs !fs-ro !exec !try)
+  (let ((py (sh/getenv "PYTHON3")))
+    (if (or (not (stringp py)) (fx= (len py) 0))
+      (progn (print "[SKIP] PyTorch parity: PYTHON3 not set") nil)
+      (let* ((man (sh/path-join tmp "m11_manifest.json"))
+             (out (sh/path-join tmp "m11_torch_ref.json"))
+             (_w (write-file man (cat "{\"cases\":[" (string-join (lmap case-json cases) ",") "]}")))
+             (res (sh/exec-cmd (list py "tests/ml/m11_dcn_prod_ref.py" man out) "")))
+        (if (not (fx= (at res 0) 0))
+          (progn (print (cat "[SKIP] PyTorch parity: reference failed: " (at res 2))) nil)
+          (let* ((doc (must "decode torch ref" (js/decode (read-file out)))))
+            (print (cat "[INFO] PyTorch reference " (get doc "torch") " on " (get doc "device")
+                        " (tf32=" (format-sexp (get doc "tf32")) ")"))
+            (get doc "cases")))))))
+
+;; Applies f to every element of xs (list map; `map` builds hash maps in Alien).
+(def lmap (f xs) (reverse (lmap-acc f xs nil)))
+
+;; Accumulates (f x) for x in xs onto acc in reverse order.
+(def lmap-acc (f xs acc) (if (null xs) acc (lmap-acc f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Parity bookkeeping: each check compares against host f64 and (optionally) torch.
+;; ---------------------------------------------------------------------------
+
+;; Formats an error value in scientific notation with 2 digits.
+(def fmt-e (x)
+  (if (f64= x 0.0)
+    "0"
+    (let* ((ex (exp10-go x 0))
+           (m (f64/ x (pow10 ex)))
+           (mi (f64->int (f64+ (f64* m 100.0) 0.5))))
+      (cat (str (fx/ mi 100)) "." (pad2 (fxmod mi 100)) "e" (str ex)))))
+
+;; Finds the decimal exponent e with 1 <= x / 10^e < 10.
+(def exp10-go (x e)
+  (cond ((f64ge x 10.0) (exp10-go (f64/ x 10.0) (fx+ e 1)))
+        ((f64< x 1.0) (exp10-go (f64* x 10.0) (fx- e 1)))
+        (t e)))
+
+;; 10^e for integer e.
+(def pow10 (e)
+  (cond
+    ((fx= e 0) 1.0)
+    ((fx> e 0) (f64* 10.0 (pow10 (fx- e 1))))
+    (t (f64/ (pow10 (fx+ e 1)) 10.0))))
+
+;; Two-digit zero padding.
+(def pad2 (n) (if (fx< n 10) (cat "0" (str n)) (str n)))
+
+;; Checks GPU output gpu against the host f64 reference and the torch reference (key in the case result).
+(def parity! (name dt gpu host-ref tref key) (!io)
+  (let* ((tol (if (equal dt "bf16") 0.01 0.00001))
+         (eh (max-err gpu host-ref))
+         (et (if (null tref) -1.0 (max-err gpu (jvec->f64 (get tref key))))))
+    (print (cat "[PARITY] " name " " key " dtype=" dt " host_f64=" (fmt-e eh)
+                " torch=" (if (f64< et 0.0) "skip" (fmt-e et)) " tol=" (fmt-e tol)))
+    (check! (cat name " " key " parity") (and (f64le eh tol) (f64le et tol)))))
+
+;; Torch result map for a case name, or nil without a reference.
+(def tcase (tref name) (if (null tref) nil (get tref name)))
+
+;; ---------------------------------------------------------------------------
+;; Host f64 references
+;; ---------------------------------------------------------------------------
+
+;; Element-wise map over f64-vecs a, b, c (same length) with f, writing a fresh f64-vec.
+(def ew3-go ((f any) (a f64-vec) (b f64-vec) (c f64-vec) (v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f64-vec) (put v i (funcall f (f64-vec-ref a i) (f64-vec-ref b i) (f64-vec-ref c i) i))))
+      (ew3-go f a b c v1 (fx+ i 1) n))))
+
+;; Builds f(a_i, b_i, c_i, i) over n elements.
+(def ew3 (f a b c n)
+  (let (((v !f64-vec) (fresh-f64 n))) (ew3-go f a b c v 0 n)))
+
+;; Column sums of an [rows, cols] f64-vec.
+(def colsum (m rows cols)
+  (let (((v !f64-vec) (fresh-f64 cols))) (colsum-go m rows cols v 0)))
+
+;; Accumulates m[r, c] into v[c] for every element index e.
+(def colsum-go ((m f64-vec) (rows i64) (cols i64) (v !f64-vec) (e i64)) -> !f64-vec
+  (if (fx>= e (fx* rows cols))
+    v
+    (let* ((c (fxmod e cols))
+           (old (f64-vec-ref v c))
+           ((v1 !f64-vec) (put v c (f64+ old (f64-vec-ref m e)))))
+      (colsum-go m rows cols v1 (fx+ e 1)))))
+
+;; Rounds an f64 to the nearest bf16 value (RNE) as f64, for bf16 output references.
+(def round-bf16 (x)
+  (if (f64= x 0.0)
+    x
+    (let* ((ax (absd x))
+           (e (exp2-go ax 0))
+           (ulp (pow2 (fx- e 7)))
+           (q (f64/ ax ulp))
+           (fl (f64 (f64->int q)))
+           (fr (f64- q fl))
+           (r (cond ((f64> fr 0.5) (f64+ fl 1.0))
+                    ((f64< fr 0.5) fl)
+                    ((fx= (fxmod (f64->int fl) 2) 0) fl)
+                    (t (f64+ fl 1.0))))
+           (y (f64* r ulp)))
+      (if (f64< x 0.0) (f64- 0.0 y) y))))
+
+;; Binary exponent e with 2^e <= x < 2^(e+1).
+(def exp2-go (x e)
+  (cond ((f64ge x 2.0) (exp2-go (f64/ x 2.0) (fx+ e 1)))
+        ((f64< x 1.0) (exp2-go (f64* x 2.0) (fx- e 1)))
+        (t e)))
+
+;; 2^e for integer e.
+(def pow2 (e)
+  (cond
+    ((fx= e 0) 1.0)
+    ((fx> e 0) (f64* 2.0 (pow2 (fx- e 1))))
+    (t (f64/ (pow2 (fx+ e 1)) 2.0))))
+
+;; Rounds every element to bf16 when dt is "bf16".
+(def maybe-bf16 (dt v)
+  (if (equal dt "bf16") (ew3 (lambda (a b c i) (round-bf16 a)) v v v (f64-vec-len v)) v))
+
+;; log1p in f64 (cancellation-free for the |x| >= 2^-23 inputs used here).
+(def log1p64 (x) (mp/log (f64+ 1.0 x)))
+
+;; ---------------------------------------------------------------------------
+;; Kernel cases
+;; ---------------------------------------------------------------------------
+
+;; DCNV2_CROSS_FWD against out = x0 * (h + b) + xl.
+(def run-cross-fwd! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((dt (cget c "dtype")) (b (cget c "B")) (dx (cget c "Dx")) (sd (cget c "seed")) (bits (bits-of dt))
+         (n (fx* b dx))
+         (x0 (gen-vals n sd 1.0 bits)) (xl (gen-vals n (fx+ sd 1) 1.0 bits))
+         (h (gen-vals n (fx+ sd 2) 1.0 bits)) (bias (gen-vals dx (fx+ sd 3) 0.5 bits))
+         (out (must "alloc out" (cg/cg-alloc! sess dt n))))
+    (must "cross fwd" (dp/dp-cross-fwd! sess (up sess dt x0) (up sess dt xl) (up sess dt h) (up sess dt bias) out b dx))
+    (let ((ref (maybe-bf16 dt (ew3 (lambda (a hh l i) (f64+ (f64* a (f64+ hh (f64-vec-ref bias (fxmod i dx)))) l))
+                                   x0 h xl n))))
+      (parity! (cget c "name") dt (down sess dt out) ref (tcase tref (cget c "name")) "out"))))
+
+;; DCNV2_CROSS_BWD (gp/gout/accum variants; single- and multi-chunk bias reduction).
+(def run-cross-bwd! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((dt (cget c "dtype")) (b (cget c "B")) (dx (cget c "Dx")) (sd (cget c "seed")) (bits (bits-of dt))
+         (gp-p (fx= (cget c "gp") 1)) (acc-p (fx= (cget c "accum") 1)) (n (fx* b dx))
+         (gres (gen-vals n sd 1.0 bits)) (gpv (gen-vals n (fx+ sd 1) 1.0 bits))
+         (x0 (gen-vals n (fx+ sd 2) 1.0 bits)) (h (gen-vals n (fx+ sd 3) 1.0 bits))
+         (bias (gen-vals dx (fx+ sd 4) 0.5 bits)) (dx0i (gen-vals n (fx+ sd 5) 1.0 24))
+         (g (if gp-p (ew3 (lambda (a p z i) (f64+ a p)) gres gpv gpv n) gres))
+         (dh-ref (ew3 (lambda (gg a z i) (f64* gg a)) g x0 x0 n))
+         (dx0-ref (ew3 (lambda (gg hh d i) (f64+ (if acc-p d 0.0) (f64* gg (f64+ hh (f64-vec-ref bias (fxmod i dx))))))
+                       g h dx0i n))
+         (gout (must "alloc gout" (cg/cg-alloc! sess dt n)))
+         (dh (must "alloc dh" (cg/cg-alloc! sess dt n)))
+         (dx0 (if acc-p (must "up dx0" (rt/rt-upload-f32 sess (to-f32 dx0i))) (must "alloc dx0" (cg/cg-alloc! sess "f32" n))))
+         (db (must "alloc db" (cg/cg-alloc! sess "f32" dx)))
+         (gp-h (if gp-p (up sess dt gpv) 0)))
+    (must "cross bwd" (dp/dp-cross-bwd! sess (up sess dt gres) gp-h (up sess dt x0) (up sess dt h) (up sess dt bias)
+                                        gout dh dx0 db b dx acc-p))
+    (let ((name (cget c "name")) (tc (tcase tref (cget c "name"))))
+      (parity! name dt (down sess dt gout) (maybe-bf16 dt g) tc "gout")
+      (parity! name dt (down sess dt dh) (maybe-bf16 dt dh-ref) tc "dh")
+      (parity! name dt (down sess "f32" dx0) dx0-ref tc "dx0")
+      (parity! name dt (down sess "f32" db) (colsum dh-ref b dx) tc "db"))))
+
+;; DCN_ADD3 (f32, bf16 and bf16 with f32 accumulator; with and without c).
+(def run-add3! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((dt (cget c "dtype")) (n (cget c "n")) (sd (cget c "seed")) (bits (bits-of dt))
+         (af32 (fx= (cget c "af32") 1)) (has-c (fx= (cget c "has_c") 1))
+         (a (gen-vals n sd 1.0 (if af32 24 bits))) (bv (gen-vals n (fx+ sd 1) 1.0 bits))
+         (cv (gen-vals n (fx+ sd 2) 1.0 bits))
+         (ah (up sess (if af32 "f32" dt) a))
+         (out (must "alloc out" (cg/cg-alloc! sess dt n))))
+    (must "add3" (dp/dp-add3! sess ah (up sess dt bv) (if has-c (up sess dt cv) 0) out n))
+    (parity! (cget c "name") dt (down sess dt out)
+             (maybe-bf16 dt (ew3 (lambda (x y z i) (f64+ (f64+ x y) (if has-c z 0.0))) a bv cv n))
+             (tcase tref (cget c "name")) "out")))
+
+;; Per-task (weight pos_weight gamma alpha) rows, identical to task_params() in the reference.
+(def task-rows (k i acc)
+  (if (fx>= i k)
+    (reverse acc)
+    (task-rows k (fx+ i 1)
+               (cons (list (f64+ 0.25 (f64* 0.25 (f64 (fxmod i 4))))
+                           (if (fx= (fxmod i 3) 0) 3.0 1.0)
+                           (nth (fxmod i 4) (list 0.0 0.0 2.0 1.5))
+                           (nth (fxmod i 4) (list -1.0 0.25 0.25 -1.0)))
+                     acc))))
+
+;; Host f64 multi-task BCE/focal loss: returns (per-task losses ++ total) and dlogits [B, K].
+(def mt-host (z lab m params b k)
+  (let* ((per (mt-tasks z lab m params b k 0 nil))
+         (losses (lmap car per))
+         (tot (mt-total losses params 0 0.0))
+         (cols (lmap (lambda (p) (f64-vec-from-list (cdr p))) per)))
+    (cons (append losses (list tot))
+          (f64-vec-from-list (lmap (lambda (e) (f64-vec-ref (nth (fxmod e k) cols) (fx/ e k))) (range 0 (fx* b k)))))))
+
+;; Weighted total sum_k w_k * L_k.
+(def mt-total (losses params i acc)
+  (if (null losses) acc
+    (mt-total (cdr losses) params (fx+ i 1) (f64+ acc (f64* (car (nth i params)) (car losses))))))
+
+;; Per-task (loss . gradient-list) pairs.
+(def mt-tasks (z lab m params b k t acc)
+  (if (fx>= t k)
+    (reverse acc)
+    (mt-tasks z lab m params b k (fx+ t 1) (cons (mt-one z lab m (nth t params) b k t) acc))))
+
+;; One task: masked mean loss and its per-sample gradients.
+(def mt-one (z lab m prm b k t)
+  (let* ((w (nth 0 prm)) (pw (nth 1 prm)) (gam (nth 2 prm)) (alpha (nth 3 prm))
+         (cpos (f64* (if (f64ge alpha 0.0) alpha 1.0) pw))
+         (cneg (if (f64ge alpha 0.0) (f64- 1.0 alpha) 1.0))
+         (cnt (mt-count m b k t 0 0.0))
+         (den (if (f64> cnt 1.0) cnt 1.0))
+         (terms (mt-terms z lab m b k t cpos cneg gam 0 nil))
+         (lsum (mt-sum-l terms 0.0)))
+    (cons (f64/ lsum den) (lmap (lambda (p) (f64/ (f64* w (cdr p)) den)) terms))))
+
+;; Sum of masks for task t.
+(def mt-count (m b k t r acc)
+  (if (fx>= r b) acc (mt-count m b k t (fx+ r 1) (f64+ acc (f64-vec-ref m (fx+ (fx* r k) t))))))
+
+;; Sum of masked losses.
+(def mt-sum-l (terms acc) (if (null terms) acc (mt-sum-l (cdr terms) (f64+ acc (car (car terms))))))
+
+;; Per-sample (masked loss . masked dloss/dz) pairs for task t.
+(def mt-terms (z lab m b k t cpos cneg gam r acc)
+  (if (fx>= r b)
+    (reverse acc)
+    (let* ((i (fx+ (fx* r k) t))
+           (zz (f64-vec-ref z i)) (y (f64-vec-ref lab i)) (mm (f64-vec-ref m i))
+           (p (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 zz)))))
+           (q (f64- 1.0 p))
+           (spp (f64- 0.0 (mp/log p))) (spn (f64- 0.0 (mp/log q)))
+           (ty (f64* cpos y)) (tn (f64* cneg (f64- 1.0 y)))
+           (fpos (mp/exp (f64* (f64- 0.0 gam) spn))) (fneg (mp/exp (f64* (f64- 0.0 gam) spp)))
+           (l (f64+ (f64* (f64* ty fpos) spp) (f64* (f64* tn fneg) spn)))
+           (g (f64+ (f64* (f64* ty fpos) (f64- (f64* (f64* (f64- 0.0 gam) p) spp) q))
+                    (f64* (f64* tn fneg) (f64+ p (f64* (f64* gam q) spn))))))
+      (mt-terms z lab m b k t cpos cneg gam (fx+ r 1) (cons (cons (f64* mm l) (f64* mm g)) acc)))))
+
+;; MULTITASK_BCE_FWD_BWD vs host f64 and torch autograd.
+(def run-mt! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((dt (cget c "dtype"))
+         (b (cget c "B"))
+         (k (cget c "K"))
+         (sd (cget c "seed"))
+         (bits (bits-of dt))
+         (mask-p (fx= (cget c "mask") 1))
+         (n (fx* b k))
+         (z (gen-vals n sd 4.0 bits))
+         (lab0 (gen-vals n (fx+ sd 1) 1.0 24))
+         (soft (gen-vals b (fx+ sd 2) 0.5 24))
+         (lab
+           (ew3
+             (lambda (v u w i)
+               (cond
+                 ((fx= (fxmod i k) (fx- k 1))
+                  (f64+ (f64-vec-ref soft (fx/ i k)) 0.5))
+                 ((f64> v 0.0) 1.0)
+                 (t 0.0)))
+             lab0
+             lab0
+             lab0
+             n))
+         (m0 (gen-vals n (fx+ sd 3) 1.0 24))
+         (m (ew3 (lambda (v u w i) (if (or (not mask-p) (f64> v -0.4)) 1.0 0.0)) m0 m0 m0 n))
+         (rows (task-rows k 0 nil))
+         (pv (f64-vec-from-list (dp/dp-task-params rows)))
+         (dl (must "alloc dl" (cg/cg-alloc! sess dt n)))
+         (loss (must "alloc loss" (cg/cg-alloc! sess "f32" (fx+ k 1))))
+         (host (mt-host z lab m rows b k)))
+    (must "mt bce" (dp/dp-multitask-bce! sess (up sess dt z) (up sess "f32" lab) (if mask-p (up sess "f32" m) 0)
+                                         (up sess "f32" pv) dl loss b k))
+    (let ((name (cget c "name")) (tc (tcase tref (cget c "name"))))
+      (parity! name dt (down sess "f32" loss) (f64-vec-from-list (car host)) tc "loss")
+      (parity! name dt (down sess dt dl) (maybe-bf16 dt (cdr host)) tc "dlogits")
+      ;; Inference-only call (dlogits absent) must still produce identical losses.
+      (must "mt bce no-grad" (dp/dp-multitask-bce! sess (up sess dt z) (up sess "f32" lab)
+                                                   (if mask-p (up sess "f32" m) 0) (up sess "f32" pv) 0 loss b k))
+      (parity! (cat name "-nograd") dt (down sess "f32" loss) (f64-vec-from-list (car host)) tc "loss"))))
+
+;; DENSE_PREPROC_FWD (log/clamp/scale/shift combinations, f32/bf16 in and out).
+(def run-preproc! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((din (cget c "in"))
+         (dout (cget c "out"))
+         (b (cget c "B"))
+         (f (cget c "F"))
+         (sd (cget c "seed"))
+         (log-p (fx= (cget c "log") 1))
+         (clamp-p (fx= (cget c "clamp") 1))
+         (sc-p (fx= (cget c "scale") 1))
+         (sh-p (fx= (cget c "shift") 1))
+         (lo (cget c "lo"))
+         (hi (cget c "hi"))
+         (n (fx* b f))
+         (x (gen-vals n sd 8.0 (bits-of din)))
+         (scv (gen-vals f (fx+ sd 1) 2.0 24))
+         (shv (gen-vals f (fx+ sd 2) 1.0 24))
+         (out (must "alloc out" (cg/cg-alloc! sess dout n)))
+         (ref
+           (ew3
+             (lambda (xx u w i)
+               (let* ((y0 (if log-p (if (f64< xx 0.0) (f64- 0.0 (log1p64 (f64- 0.0 xx))) (log1p64 xx)) xx))
+                      (y1
+                        (if clamp-p
+                          (cond
+                            ((f64< y0 lo) lo)
+                            ((f64> y0 hi) hi)
+                            (t y0))
+                          y0))
+                      (y2 (if sc-p (f64* y1 (f64-vec-ref scv (fxmod i f))) y1)))
+                 (if sh-p (f64+ y2 (f64-vec-ref shv (fxmod i f))) y2)))
+             x
+             x
+             x
+             n)))
+    (must "preproc" (dp/dp-dense-preproc! sess (up sess din x) (if sc-p (up sess "f32" scv) 0)
+                                          (if sh-p (up sess "f32" shv) 0) out b f lo hi log-p clamp-p))
+    (parity! (cget c "name") (if (or (equal din "bf16") (equal dout "bf16")) "bf16" "f32")
+             (down sess dout out) (maybe-bf16 dout ref) (tcase tref (cget c "name")) "out")))
+
+;; History lengths per sample (mirrors seq_lengths() in the reference): empty, 1, 32/33, 64, 70, 96 rows.
+(def seq-lens (b sd)
+  (let ((pat (list 0 1 33 70 5 32 64 2 31 17 0 96)))
+    (lmap (lambda (i) (nth (fxmod (fx+ i sd) 12) pat)) (range 0 b))))
+
+;; Integers lo..hi-1 as a list.
+(def range (lo hi) (range-acc lo (fx- hi 1) nil))
+
+;; Accumulates i..lo downward into acc.
+(def range-acc (lo i acc) (if (fx< i lo) acc (range-acc lo (fx- i 1) (cons i acc))))
+
+;; Exclusive prefix sums with total appended: (0 l0 l0+l1 ...).
+(def cumsum (xs acc tot) (if (null xs) (reverse (cons tot acc)) (cumsum (cdr xs) (cons tot acc) (fx+ tot (car xs)))))
+
+;; Host f64 DIN attention forward + backward for every sample.
+;; Returns (out [B,D], lse [B], dq [B,D], dk [N,D], dv [N,D]) as f64-vecs (dq excludes accumulation).
+(def attn-host (qbuf qld qoff k v dout dld doff cu b d scale)
+  (let ((rs (lmap (lambda (i) (attn-sample qbuf qld qoff k v dout dld doff (nth i cu) (fx- (nth (fx+ i 1) cu) (nth i cu)) i d scale))
+                  (range 0 b))))
+    (list (f64-vec-from-list (flatten (lmap (lambda (r) (nth 0 r)) rs)))
+          (f64-vec-from-list (lmap (lambda (r) (nth 1 r)) rs))
+          (f64-vec-from-list (flatten (lmap (lambda (r) (nth 2 r)) rs)))
+          (f64-vec-from-list (flatten (lmap (lambda (r) (nth 3 r)) rs)))
+          (f64-vec-from-list (flatten (lmap (lambda (r) (nth 4 r)) rs))))))
+
+;; Concatenates a list of lists.
+(def flatten (xss) (reverse (flatten-go xss nil)))
+
+;; Reverse-accumulates every element of every list.
+(def flatten-go (xss acc)
+  (if (null xss) acc (flatten-go (cdr xss) (rev-onto (car xss) acc))))
+
+;; Pushes xs onto acc in order (acc ends reversed).
+(def rev-onto (xs acc) (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+;; Last cons cell of a list.
+(def last-pair (xs) (if (null (cdr xs)) xs (last-pair (cdr xs))))
+
+;; dot(x[xo..xo+d), y[yo..yo+d)) in f64.
+(def dotv ((x f64-vec) (xo i64) (y f64-vec) (yo i64) (d i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j d) acc (dotv x xo y yo d (fx+ j 1) (f64+ acc (f64* (f64-vec-ref x (fx+ xo j)) (f64-vec-ref y (fx+ yo j)))))))
+
+;; One sample: (out-row lse dq-row dk-rows dv-rows); empty histories pool to zeros.
+(def attn-sample (qbuf qld qoff k v dout dld doff s0 L i d scale)
+  (if (fx= L 0)
+    (list (zeros d nil) 0.0 (zeros d nil) nil nil)
+    (let* ((qo (fx+ (fx* i qld) qoff)) (go (fx+ (fx* i dld) doff))
+           (sc (lmap (lambda (t) (f64* scale (dotv qbuf qo k (fx* (fx+ s0 t) d) d 0 0.0))) (range 0 L)))
+           (mx (fold-max sc -1.0e300))
+           (ex (lmap (lambda (x) (mp/exp (f64- x mx))) sc))
+           (sum (fold-sum ex 0.0))
+           (p (lmap (lambda (x) (f64/ x sum)) ex))
+           (ov (lmap (lambda (j) (wsum p v s0 d j 0 0.0)) (range 0 d)))
+           (delta (fold-sum (lmap (lambda (j) (f64* (f64-vec-ref dout (fx+ go j)) (nth j ov))) (range 0 d)) 0.0))
+           (dpv (lmap (lambda (t) (dotv dout go v (fx* (fx+ s0 t) d) d 0 0.0)) (range 0 L)))
+           (ds (map2 (lambda (pp dd) (f64* pp (f64- dd delta))) p dpv))
+           (qrow (lmap (lambda (j) (f64* scale (f64-vec-ref qbuf (fx+ qo j)))) (range 0 d)))
+           (grow (lmap (lambda (j) (f64-vec-ref dout (fx+ go j))) (range 0 d))))
+      (list ov
+            (f64+ mx (mp/log sum))
+            (lmap (lambda (j) (f64* scale (wsum ds k s0 d j 0 0.0))) (range 0 d))
+            (flatten (lmap (lambda (w) (lmap (lambda (x) (f64* w x)) qrow)) ds))
+            (flatten (lmap (lambda (w) (lmap (lambda (x) (f64* w x)) grow)) p))))))
+
+;; sum_t w_t * m[(s0 + t) * d + j].
+(def wsum (ws m s0 d j t acc)
+  (if (null ws) acc (wsum (cdr ws) m s0 d j (fx+ t 1) (f64+ acc (f64* (car ws) (f64-vec-ref m (fx+ (fx* (fx+ s0 t) d) j)))))))
+
+;; Pairwise map over two lists.
+(def map2 (f xs ys) (if (or (null xs) (null ys)) nil (cons (funcall f (car xs) (car ys)) (map2 f (cdr xs) (cdr ys)))))
+
+;; Max and sum folds over f64 lists.
+(def fold-max (xs acc) (if (null xs) acc (fold-max (cdr xs) (if (f64> (car xs) acc) (car xs) acc))))
+(def fold-sum (xs acc) (if (null xs) acc (fold-sum (cdr xs) (f64+ acc (car xs)))))
+
+;; SEQ_ATTN_POOL_FWD/BWD: separate or shared slots, shared or separate k/v, f32 and bf16, vector and scalar.
+(def run-seq-attn! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((dt (cget c "dtype")) (b (cget c "B")) (d (cget c "D")) (sd (cget c "seed")) (bits (bits-of dt))
+         (qld (cget c "q_ld")) (qoff (cget c "q_off")) (old (cget c "out_ld")) (ooff (cget c "out_off"))
+         (shared (fx= (cget c "shared") 1)) (skv (fx= (cget c "shared_kv") 1)) (acc-p (fx= (cget c "accum") 1))
+         (lens (seq-lens b sd)) (cu (cumsum lens nil 0)) (n-tot (car (last-pair cu)))
+         (scale (f64/ 1.0 (mp/pow (f64 d) 0.5)))
+         (qv (gen-vals (fx* b qld) sd 1.0 bits))
+         (kv (gen-vals (fx* n-tot d) (fx+ sd 1) 1.0 bits))
+         (vv (if skv kv (gen-vals (fx* n-tot d) (fx+ sd 2) 1.0 bits)))
+         (gv (gen-vals (fx* b old) (fx+ sd 3) 1.0 bits))
+         (dqi (gen-vals (fx* b d) (fx+ sd 4) 1.0 bits))
+         (host (attn-host qv qld qoff kv vv gv old ooff cu b d scale))
+         (qh (up sess dt qv)) (kh (up sess dt kv)) (vh (if skv kh (up sess dt vv)))
+         (cuh (must "up cu" (rt/rt-upload-i32 sess (i32v cu))))
+         (outh (if shared qh (must "alloc out" (cg/cg-alloc! sess dt (fx* b old)))))
+         (lse (must "alloc lse" (cg/cg-alloc! sess "f32" b)))
+         (gh (up sess dt gv))
+         (dqh (cond (shared gh) (acc-p (up sess dt dqi)) (t (must "alloc dq" (cg/cg-alloc! sess dt (fx* b d))))))
+         (dqld (if shared old d)) (dqoff (if shared qoff 0))
+         (dkh (must "alloc dk" (cg/cg-alloc! sess dt (fx* n-tot d))))
+         (dvh (if skv dkh (must "alloc dv" (cg/cg-alloc! sess dt (fx* n-tot d)))))
+         (name (cget c "name")) (tc (tcase tref (cget c "name"))))
+    (must "attn fwd" (dp/dp-seq-attn-fwd! sess qh qld qoff kh vh cuh outh old ooff lse b d scale))
+    (let ((outv (down sess dt outh)))
+      (parity! name dt (window outv b old ooff d) (maybe-bf16 dt (nth 0 host)) tc "out")
+      (if shared
+        (check! (cat name " q window untouched by shared-slot output")
+                (f64= (max-err (window outv b qld qoff d) (window-f64 qv b qld qoff d)) 0.0))
+        nil))
+    (parity! name dt (down sess "f32" lse) (nth 1 host) tc "lse")
+    (must "attn bwd" (dp/dp-seq-attn-bwd! sess qh qld qoff kh vh cuh outh old ooff gh old ooff lse
+                                          dqh dqld dqoff dkh dvh b d scale (or shared acc-p)))
+    (let* ((dq-base (cond (shared (window-f64 gv b old qoff d)) (acc-p dqi) (t nil)))
+           (dq-ref (if (null dq-base) (nth 2 host)
+                     (ew3 (lambda (x y z i) (f64+ x y)) (nth 2 host) dq-base dq-base (fx* b d))))
+           (dk-ref (if skv (ew3 (lambda (x y z i) (f64+ x y)) (nth 3 host) (nth 4 host) (nth 4 host) (fx* n-tot d))
+                     (nth 3 host))))
+      (parity! name dt (window (down sess dt dqh) b dqld dqoff d) (maybe-bf16 dt dq-ref) tc "dq")
+      (parity! name dt (down sess dt dkh) (maybe-bf16 dt dk-ref) tc "dk")
+      (if skv nil (parity! name dt (down sess dt dvh) (maybe-bf16 dt (nth 4 host)) tc "dv"))
+      (if shared
+        (check! (cat name " dout window untouched by shared-slot dq")
+                (f64le (max-err (window (down sess dt gh) b old ooff d) (window-f64 gv b old ooff d)) 0.0))
+        nil))))
+
+;; [B, D] window of a [B, ld] f64-vec as an f64-vec.
+(def window-f64 (src b ld off d)
+  (ew3 (lambda (x y z i) (f64-vec-ref src (fx+ (fx* (fx/ i d) ld) (fx+ off (fxmod i d)))))
+       src src src (fx* b d)))
+
+;; ---------------------------------------------------------------------------
+;; Two-layer low-rank DCNv2 chain on cuBLASLt (+ CUDA Graph replay bit-equality)
+;; ---------------------------------------------------------------------------
+
+;; Emits forward + backward of x2 = cross(x0, cross(x0, x0)) with low-rank (V [Dx,r], U [r,Dx]) weights.
+(def chain-emit! (sess hs b dx r) (!io !fs !net !try)
+  (let ((x0 (get hs "x0")) (g (get hs "g")))
+    ;; Layer 0: t0 = x0 V0; h0 = t0 U0; x1 = x0 * (h0 + b0) + x0.
+    (must "t0" (lt/lt-gemm! sess x0 (get hs "V0") (get hs "t0") b r dx nil nil))
+    (must "h0" (lt/lt-gemm! sess (get hs "t0") (get hs "U0") (get hs "h0") b dx r nil nil))
+    (must "x1" (dp/dp-cross-fwd! sess x0 x0 (get hs "h0") (get hs "b0") (get hs "x1") b dx))
+    ;; Layer 1.
+    (must "t1" (lt/lt-gemm! sess (get hs "x1") (get hs "V1") (get hs "t1") b r dx nil nil))
+    (must "h1" (lt/lt-gemm! sess (get hs "t1") (get hs "U1") (get hs "h1") b dx r nil nil))
+    (must "x2" (dp/dp-cross-fwd! sess x0 (get hs "x1") (get hs "h1") (get hs "b1") (get hs "x2") b dx))
+    ;; Backward layer 1 (G2 = g): dh1, dx0acc = G2 * (h1 + b1), db1; then the low-rank GEMM grads.
+    (must "bwd1" (dp/dp-cross-bwd! sess g 0 x0 (get hs "h1") (get hs "b1") 0 (get hs "dh1") (get hs "dx0a")
+                                   (get hs "db1") b dx nil))
+    (must "dU1" (lt/lt-gemm! sess (get hs "t1") (get hs "dh1") (get hs "dU1") r dx b t nil))
+    (must "dt1" (lt/lt-gemm! sess (get hs "dh1") (get hs "U1") (get hs "dt1") b r dx nil t))
+    (must "dV1" (lt/lt-gemm! sess (get hs "x1") (get hs "dt1") (get hs "dV1") dx r b t nil))
+    (must "gp1" (lt/lt-gemm! sess (get hs "dt1") (get hs "V1") (get hs "gp1") b dx r nil t))
+    ;; Backward layer 0: G1 = G2 + gp1 (materialized), dx0acc += G1 * (h0 + b0).
+    (must "bwd0" (dp/dp-cross-bwd! sess g (get hs "gp1") x0 (get hs "h0") (get hs "b0") (get hs "G1") (get hs "dh0")
+                                   (get hs "dx0a") (get hs "db0") b dx t))
+    (must "dU0" (lt/lt-gemm! sess (get hs "t0") (get hs "dh0") (get hs "dU0") r dx b t nil))
+    (must "dt0" (lt/lt-gemm! sess (get hs "dh0") (get hs "U0") (get hs "dt0") b r dx nil t))
+    (must "dV0" (lt/lt-gemm! sess x0 (get hs "dt0") (get hs "dV0") dx r b t nil))
+    (must "gp0" (lt/lt-gemm! sess (get hs "dt0") (get hs "V0") (get hs "gp0") b dx r nil t))
+    ;; dX0 = dx0acc + G1 + gp0 (x0 is also layer 0's xl).
+    (must "dX0" (dp/dp-add3! sess (get hs "dx0a") (get hs "G1") (get hs "gp0") (get hs "dX0") (fx* b dx)))))
+
+;; Downloads every chain output as name -> f32-vec.
+(def chain-read (sess hs names) (!io !fs-ro !net !try)
+  (if (null names) nil
+    (cons (cons (car names) (down sess "f32" (get hs (car names)))) (chain-read sess hs (cdr names)))))
+
+;; True when two f32-vecs are bit-identical (value equality incl. sign of zero is enough here).
+(def same-f32 ((a f32-vec) (b f32-vec) (i i64)) -> bool
+  (cond ((not (fx= (f32-vec-len a) (f32-vec-len b))) nil)
+        ((fx>= i (f32-vec-len a)) t)
+        ((not (f64= (f32-vec-ref a i) (f32-vec-ref b i))) nil)
+        (t (same-f32 a b (fx+ i 1)))))
+
+;; Two-layer chain parity vs torch autograd plus CUDA Graph replay equality with the eager run.
+(def run-dcn-chain! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let* ((b (cget c "B")) (dx (cget c "Dx")) (r (cget c "r")) (sd (cget c "seed")) (n (fx* b dx))
+         (ups (list (cons "x0" (up sess "f32" (gen-vals n sd 1.0 24)))
+                    (cons "V0" (up sess "f32" (gen-vals (fx* dx r) (fx+ sd 1) 0.125 24)))
+                    (cons "U0" (up sess "f32" (gen-vals (fx* r dx) (fx+ sd 2) 0.125 24)))
+                    (cons "b0" (up sess "f32" (gen-vals dx (fx+ sd 3) 0.25 24)))
+                    (cons "V1" (up sess "f32" (gen-vals (fx* dx r) (fx+ sd 11) 0.125 24)))
+                    (cons "U1" (up sess "f32" (gen-vals (fx* r dx) (fx+ sd 12) 0.125 24)))
+                    (cons "b1" (up sess "f32" (gen-vals dx (fx+ sd 13) 0.25 24)))
+                    (cons "g" (up sess "f32" (gen-vals n (fx+ sd 50) 1.0 24)))))
+         (bufs (list (alloc-named sess "t0" (fx* b r)) (alloc-named sess "h0" n) (alloc-named sess "x1" n)
+                     (alloc-named sess "t1" (fx* b r)) (alloc-named sess "h1" n) (alloc-named sess "x2" n)
+                     (alloc-named sess "dh1" n) (alloc-named sess "dx0a" n) (alloc-named sess "db1" dx)
+                     (alloc-named sess "dU1" (fx* r dx)) (alloc-named sess "dt1" (fx* b r)) (alloc-named sess "dV1" (fx* dx r))
+                     (alloc-named sess "gp1" n) (alloc-named sess "G1" n) (alloc-named sess "dh0" n) (alloc-named sess "db0" dx)
+                     (alloc-named sess "dU0" (fx* r dx)) (alloc-named sess "dt0" (fx* b r)) (alloc-named sess "dV0" (fx* dx r))
+                     (alloc-named sess "gp0" n) (alloc-named sess "dX0" n)))
+         (hs (alist->map (append ups bufs) (map)))
+         (outs (list "x2" "dX0" "dV0" "dU0" "db0" "dV1" "dU1" "db1"))
+         (tkeys (list "x2" "dx0" "dV0" "dU0" "db0" "dV1" "dU1" "db1"))
+         (name (cget c "name")) (tc (tcase tref name)))
+    (chain-emit! sess hs b dx r)
+    (let ((eager (chain-read sess hs outs)))
+      (if (null tc)
+        (print "[SKIP] dcn chain torch parity: no PyTorch reference")
+        (chain-parity! name eager tkeys tc))
+      ;; Capture the whole fwd+bwd chain, replay twice, and require bit-identical results.
+      (must "cg begin" (cg/cg-begin! sess))
+      (chain-emit! sess hs b dx r)
+      (let ((gid (must "cg end" (cg/cg-end! sess))))
+        (must "cg run 1" (cg/cg-run! sess gid t 1))
+        (let ((rep1 (chain-read sess hs outs)))
+          (must "cg run 2" (cg/cg-run! sess gid t 3))
+          (let ((rep2 (chain-read sess hs outs)))
+            (check! (cat name " CUDA Graph replay == eager (bitwise, all outputs)") (all-same eager rep1))
+            (check! (cat name " CUDA Graph replays are deterministic (bitwise)") (all-same rep1 rep2))))
+        (must "cg free" (cg/cg-free! sess gid))))))
+
+;; Allocates an f32 scratch slot and pairs it with its name.
+(def alloc-named (sess nm cnt) (!io !net !try)
+  (cons nm (must (cat "alloc " nm) (cg/cg-alloc! sess "f32" cnt))))
+
+;; Builds a map from an association list.
+(def alist->map (al m) (if (null al) m (alist->map (cdr al) (put m (car (car al)) (cdr (car al))))))
+
+;; Pairwise bitwise equality over (name . f32-vec) lists.
+(def all-same (xs ys)
+  (cond ((null xs) t)
+        ((not (same-f32 (cdr (car xs)) (cdr (car ys)) 0)) nil)
+        (t (all-same (cdr xs) (cdr ys)))))
+
+;; Torch parity for each chain output (f32 tolerance).
+(def chain-parity! (name eager tkeys tc) (!io)
+  (if (null eager) nil
+    (let* ((gpu (cdr (car eager))) (key (car tkeys))
+           (e (max-err gpu (jvec->f64 (get tc key)))))
+      (print (cat "[PARITY] " name " " key " dtype=f32 torch=" (fmt-e e) " tol=1.00e-5"))
+      (check! (cat name " " key " torch parity") (f64le e 0.00001))
+      (chain-parity! name (cdr eager) (cdr tkeys) tc))))
+
+;; ---------------------------------------------------------------------------
+;; Validation, malformed offsets, leak checks
+;; ---------------------------------------------------------------------------
+
+;; Argument validation and robustness against malformed jagged offsets.
+(def test-validation! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((a (up sess "f32" (gen-vals 64 1 1.0 24)))
+         (bh (up sess "bf16" (gen-vals 64 2 1.0 8)))
+         (o (must "alloc o" (cg/cg-alloc! sess "f32" 64)))
+         (bias (up sess "f32" (gen-vals 8 3 1.0 24))))
+    (check-err! "cross fwd rejects mixed dtypes" (dp/dp-cross-fwd! sess a a bh bias o 8 8) "ERR_INVALID_ARG")
+    (check-err! "cross fwd rejects output aliasing an input" (dp/dp-cross-fwd! sess a o a bias o 8 8) "ERR_INVALID_ARG")
+    (check-err! "cross fwd rejects undersized slots" (dp/dp-cross-fwd! sess a a a bias o 16 8) "ERR_INVALID_ARG")
+    (check-err! "cross bwd rejects bf16 dx0 accumulator"
+                (dp/dp-cross-bwd! sess a 0 a a bias 0 o bh (must "db" (cg/cg-alloc! sess "f32" 8)) 8 8 nil)
+                "ERR_INVALID_ARG")
+    (check-err! "attn fwd rejects overlapping shared-slot windows"
+                (dp/dp-seq-attn-fwd! sess a 8 0 a a (must "cu" (rt/rt-upload-i32 sess (i32v (list 0 1 2))))
+                                     a 8 2 0 2 4 0.5)
+                "ERR_INVALID_ARG")
+    (check-err! "attn fwd rejects D > 256" (dp/dp-seq-attn-fwd! sess a 512 0 a a a o 512 0 0 1 300 0.5) "ERR_INVALID_ARG")
+    (check-err! "multitask rejects K > 1024" (dp/dp-multitask-bce! sess a a 0 a 0 o 1 2000) "ERR_INVALID_ARG")
+    (check-err! "preproc rejects unknown flags"
+                (rt/rt-raw-rpc sess (cat "V1 77 DENSE_PREPROC_FWD " (str a) " 0 0 " (str o) " 8 8 0 1 4")) "ERR_INVALID_ARG")
+    (check-err! "wrong token count is a parse error"
+                (rt/rt-raw-rpc sess (cat "V1 78 DCNV2_CROSS_FWD " (str a))) "ERR_PARSE")
+    ;; Malformed offsets (negative, past the end, decreasing) are clamped on device: no fault, valid rows only.
+    (let* ((k (up sess "f32" (gen-vals 32 4 1.0 24)))
+           (q (up sess "f32" (gen-vals 32 5 1.0 24)))
+           (cu (must "bad cu" (rt/rt-upload-i32 sess (i32v (list -5 3 1000000 2 4)))))
+           (out (must "alloc out" (cg/cg-alloc! sess "f32" 32)))
+           (lse (must "alloc lse" (cg/cg-alloc! sess "f32" 4))))
+      (must "attn fwd malformed cu" (dp/dp-seq-attn-fwd! sess q 8 0 k k cu out 8 0 lse 4 8 0.35))
+      (must "sync after malformed cu" (rt/rt-sync sess))
+      (check! "malformed jagged offsets are clamped (session healthy)" (eq (car (rt/rt-ping sess)) 'ok)))))
+
+;; Review regressions: NULL loss handle, per-stream last-CTA workspaces, all -inf softmax prefix.
+(def test-review-regressions! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((b 16384) (k 64) (n (fx* b k))
+         (z1 (up sess "f32" (gen-vals n 81 4.0 24))) (z2 (up sess "f32" (gen-vals n 82 4.0 24)))
+         (lab0 (gen-vals n 83 1.0 24))
+         (lab (up sess "f32" (ew3 (lambda (v u w i) (if (f64> v 0.0) 1.0 0.0)) lab0 lab0 lab0 n)))
+         (pv (up sess "f32" (f64-vec-from-list (dp/dp-task-params (task-rows k 0 nil)))))
+         (l1 (must "l1" (cg/cg-alloc! sess "f32" (fx+ k 1)))) (l2 (must "l2" (cg/cg-alloc! sess "f32" (fx+ k 1))))
+         (d1 (must "d1" (cg/cg-alloc! sess "f32" n))) (d2 (must "d2" (cg/cg-alloc! sess "f32" n))))
+    (check-err! "multitask rejects an absent loss handle (no NULL dereference)"
+                (rt/rt-raw-rpc sess (cat "V1 79 MULTITASK_BCE_FWD_BWD " (str z1) " " (str lab) " 0 " (str pv) " " (str d1) " 0 "
+                                         (str b) " " (str k)))
+                "ERR_INVALID_ARG")
+    ;; Serialized reference runs, then the same two launches overlapped on two streams without a sync.
+    (must "mt ref 1" (dp/dp-multitask-bce! sess z1 lab 0 pv d1 l1 b k))
+    (must "mt ref 2" (dp/dp-multitask-bce! sess z2 lab 0 pv d2 l2 b k))
+    (let* ((r1 (down sess "f32" l1)) (r2 (down sess "f32" l2))
+           (sid (must "stream create" (cs/stream-create! sess 0))))
+      (must "mt default stream" (dp/dp-multitask-bce! sess z1 lab 0 pv d1 l1 b k))
+      (must "switch stream" (cs/stream-set! sess sid))
+      (must "mt side stream" (dp/dp-multitask-bce! sess z2 lab 0 pv d2 l2 b k))
+      (must "sync side" (cs/stream-sync! sess sid))
+      (must "back to default" (cs/stream-set! sess 0))
+      (must "sync default" (rt/rt-sync sess))
+      (check! "concurrent multi-stream multitask launches match serialized results (bitwise)"
+              (and (same-f32 (down sess "f32" l1) r1 0) (same-f32 (down sess "f32" l2) r2 0)))
+      ;; Counters stay healthy afterwards: a fresh serialized launch reproduces the reference.
+      (must "mt after" (dp/dp-multitask-bce! sess z1 lab 0 pv d1 l1 b k))
+      (check! "per-stream counters left clean after concurrent use" (same-f32 (down sess "f32" l1) r1 0))
+      (must "stream free" (cs/stream-free! sess sid))))
+  ;; Attention: the first 32-token chunk scores -inf (f32 overflow), token 32 scores 0, so out = v[32].
+  (let* ((d 8) (big 1.0e30)
+         (q (up sess "f32" (f64-vec-from-list (lmap (lambda (i) big) (range 0 d)))))
+         (kl (append (lmap (lambda (i) (f64- 0.0 big)) (range 0 (fx* 32 d))) (lmap (lambda (i) 0.0) (range 0 d))))
+         (vl (lmap (lambda (i) (f64* 0.125 (f64 (fxmod i 7)))) (range 0 (fx* 33 d))))
+         (kh (up sess "f32" (f64-vec-from-list kl))) (vh (up sess "f32" (f64-vec-from-list vl)))
+         (cu (must "cu" (rt/rt-upload-i32 sess (i32v (list 0 33)))))
+         (out (must "out" (cg/cg-alloc! sess "f32" d))))
+    (must "attn -inf prefix" (dp/dp-seq-attn-fwd! sess q d 0 kh vh cu out d 0 0 1 d 1.0))
+    (check! "all -inf leading chunk does not poison the online softmax (no NaN)"
+            (f64= (max-err (down sess "f32" out) (f64-vec-from-list (lmap (lambda (j) (nth (fx+ (fx* 32 d) j) vl)) (range 0 d)))) 0.0))))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Builds an association-list case.
+(def mk (kvs) kvs)
+
+;; Every kernel case: names are unique and keyed into the torch reference.
+(def all-cases ()
+  (list
+    (mk (list (cons "op" "cross_fwd") (cons "name" "cross_fwd_f32_vec") (cons "dtype" "f32") (cons "B" 64) (cons "Dx" 256) (cons "seed" 11)))
+    (mk (list (cons "op" "cross_fwd") (cons "name" "cross_fwd_f32_scalar") (cons "dtype" "f32") (cons "B" 37) (cons "Dx" 50) (cons "seed" 12)))
+    (mk (list (cons "op" "cross_fwd") (cons "name" "cross_fwd_bf16_vec") (cons "dtype" "bf16") (cons "B" 64) (cons "Dx" 256) (cons "seed" 13)))
+    (mk (list (cons "op" "cross_fwd") (cons "name" "cross_fwd_bf16_scalar") (cons "dtype" "bf16") (cons "B" 33) (cons "Dx" 36) (cons "seed" 14)))
+    (mk (list (cons "op" "cross_bwd") (cons "name" "cross_bwd_f32_vec_multichunk") (cons "dtype" "f32") (cons "B" 512) (cons "Dx" 320) (cons "seed" 21) (cons "gp" 1) (cons "accum" 1)))
+    (mk (list (cons "op" "cross_bwd") (cons "name" "cross_bwd_f32_scalar") (cons "dtype" "f32") (cons "B" 40) (cons "Dx" 50) (cons "seed" 22) (cons "gp" 0) (cons "accum" 0)))
+    (mk (list (cons "op" "cross_bwd") (cons "name" "cross_bwd_f32_onechunk") (cons "dtype" "f32") (cons "B" 8) (cons "Dx" 128) (cons "seed" 23) (cons "gp" 1) (cons "accum" 0)))
+    (mk (list (cons "op" "cross_bwd") (cons "name" "cross_bwd_bf16_vec") (cons "dtype" "bf16") (cons "B" 256) (cons "Dx" 512) (cons "seed" 24) (cons "gp" 1) (cons "accum" 1)))
+    (mk (list (cons "op" "cross_bwd") (cons "name" "cross_bwd_bf16_scalar") (cons "dtype" "bf16") (cons "B" 24) (cons "Dx" 36) (cons "seed" 25) (cons "gp" 1) (cons "accum" 0)))
+    (mk (list (cons "op" "add3") (cons "name" "add3_f32_vec") (cons "dtype" "f32") (cons "n" 1000) (cons "seed" 31) (cons "af32" 1) (cons "has_c" 1)))
+    (mk (list (cons "op" "add3") (cons "name" "add3_f32_scalar_noc") (cons "dtype" "f32") (cons "n" 1001) (cons "seed" 32) (cons "af32" 1) (cons "has_c" 0)))
+    (mk (list (cons "op" "add3") (cons "name" "add3_bf16_accf32") (cons "dtype" "bf16") (cons "n" 1024) (cons "seed" 33) (cons "af32" 1) (cons "has_c" 1)))
+    (mk (list (cons "op" "add3") (cons "name" "add3_bf16") (cons "dtype" "bf16") (cons "n" 1030) (cons "seed" 34) (cons "af32" 0) (cons "has_c" 1)))
+    (mk (list (cons "op" "mt_bce") (cons "name" "mt_bce_f32_mask") (cons "dtype" "f32") (cons "B" 300) (cons "K" 8) (cons "seed" 41) (cons "mask" 1)))
+    (mk (list (cons "op" "mt_bce") (cons "name" "mt_bce_bf16_mask") (cons "dtype" "bf16") (cons "B" 256) (cons "K" 8) (cons "seed" 42) (cons "mask" 1)))
+    (mk (list (cons "op" "mt_bce") (cons "name" "mt_bce_f32_nomask_b2048") (cons "dtype" "f32") (cons "B" 2048) (cons "K" 5) (cons "seed" 43) (cons "mask" 0)))
+    (mk (list (cons "op" "preproc") (cons "name" "preproc_f32_all") (cons "in" "f32") (cons "out" "f32") (cons "dtype" "f32") (cons "B" 64) (cons "F" 96) (cons "seed" 51)
+              (cons "log" 1) (cons "clamp" 1) (cons "scale" 1) (cons "shift" 1) (cons "lo" -1.5) (cons "hi" 2.0)))
+    (mk (list (cons "op" "preproc") (cons "name" "preproc_f32_to_bf16_scalar") (cons "in" "f32") (cons "out" "bf16") (cons "dtype" "bf16") (cons "B" 30) (cons "F" 50) (cons "seed" 52)
+              (cons "log" 1) (cons "clamp" 0) (cons "scale" 1) (cons "shift" 0) (cons "lo" 0.0) (cons "hi" 0.0)))
+    (mk (list (cons "op" "preproc") (cons "name" "preproc_bf16_to_f32") (cons "in" "bf16") (cons "out" "f32") (cons "dtype" "bf16") (cons "B" 48) (cons "F" 64) (cons "seed" 53)
+              (cons "log" 1) (cons "clamp" 1) (cons "scale" 0) (cons "shift" 1) (cons "lo" -0.75) (cons "hi" 1.25)))
+    (mk (list (cons "op" "seq_attn") (cons "name" "seq_attn_f32_d64_sharedkv") (cons "dtype" "f32") (cons "B" 24) (cons "D" 64) (cons "seed" 61)
+              (cons "q_ld" 64) (cons "q_off" 0) (cons "out_ld" 64) (cons "out_off" 0) (cons "shared" 0) (cons "shared_kv" 1) (cons "accum" 0)))
+    (mk (list (cons "op" "seq_attn") (cons "name" "seq_attn_f32_d40_scalar_accum") (cons "dtype" "f32") (cons "B" 13) (cons "D" 40) (cons "seed" 62)
+              (cons "q_ld" 40) (cons "q_off" 0) (cons "out_ld" 40) (cons "out_off" 0) (cons "shared" 0) (cons "shared_kv" 0) (cons "accum" 1)))
+    (mk (list (cons "op" "seq_attn") (cons "name" "seq_attn_bf16_d64_x0_layout") (cons "dtype" "bf16") (cons "B" 20) (cons "D" 64) (cons "seed" 63)
+              (cons "q_ld" 192) (cons "q_off" 64) (cons "out_ld" 192) (cons "out_off" 128) (cons "shared" 1) (cons "shared_kv" 1) (cons "accum" 1)))
+    (mk (list (cons "op" "seq_attn") (cons "name" "seq_attn_bf16_d32_sepkv") (cons "dtype" "bf16") (cons "B" 12) (cons "D" 32) (cons "seed" 64)
+              (cons "q_ld" 32) (cons "q_off" 0) (cons "out_ld" 32) (cons "out_off" 0) (cons "shared" 0) (cons "shared_kv" 0) (cons "accum" 0)))
+    (mk (list (cons "op" "seq_attn") (cons "name" "seq_attn_f32_d256_x0_layout") (cons "dtype" "f32") (cons "B" 6) (cons "D" 256) (cons "seed" 65)
+              (cons "q_ld" 768) (cons "q_off" 0) (cons "out_ld" 768) (cons "out_off" 512) (cons "shared" 1) (cons "shared_kv" 1) (cons "accum" 1)))
+    (mk (list (cons "op" "dcn_chain") (cons "name" "dcn_lowrank_chain_f32") (cons "dtype" "f32") (cons "B" 64) (cons "Dx" 256) (cons "r" 32) (cons "seed" 71)))))
+
+;; Dispatches one case by op.
+(def run-case! (sess c tref) (!io !fs !fs-ro !net !try)
+  (let ((op (cget c "op")))
+    (cond ((equal op "cross_fwd") (run-cross-fwd! sess c tref))
+          ((equal op "cross_bwd") (run-cross-bwd! sess c tref))
+          ((equal op "add3") (run-add3! sess c tref))
+          ((equal op "mt_bce") (run-mt! sess c tref))
+          ((equal op "preproc") (run-preproc! sess c tref))
+          ((equal op "seq_attn") (run-seq-attn! sess c tref))
+          ((equal op "dcn_chain") (run-dcn-chain! sess c tref))
+          (t (error (cat "unknown op " op))))))
+
+;; Runs all cases in order.
+(def run-cases! (sess cases tref) (!io !fs !fs-ro !net !try)
+  (if (null cases) nil (progn (run-case! sess (car cases) tref) (run-cases! sess (cdr cases) tref))))
+
+;; Reads the runtime's active handle count.
+(def active-handles (sess) (!io !net !try)
+  (s/parse-int-strict (get (must "info" (rt/rt-info sess)) "active_handles")))
+
+;; Resolves the alien-ml-rt binary from --rt <path>, ALIEN_ML_RT, or build/alien-ml-rt.
+(def rt-bin-path () (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (tail (member "--rt" args))
+         (env-v (sh/getenv "ALIEN_ML_RT")))
+    (cond ((and (not (null tail)) (not (null (cdr tail)))) (car (cdr tail)))
+          ((and (stringp env-v) (fx> (len env-v) 0)) env-v)
+          (t (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
+
+;; Runs every check on a live CUDA session; prints M11_ALL_TESTS_PASSED.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (env-v (sh/getenv "ALIEN_ML_REQUIRE_GPU"))
+         (require-gpu (or (not (null (member "--require-gpu" args))) (and (stringp env-v) (equal env-v "1"))))
+         (r (rt/rt-start-device (rt-bin-path) "cuda" 0)))
+    (if (eq (car r) 'err)
+      (if require-gpu
+        (error (cat "M11 FAILED (--require-gpu, no CUDA session): " (str (cdr r))))
+        (progn (print "[SKIP] m11 dcn_prod: no CUDA device / runtime") 0))
+      (let* ((sess (cdr r))
+             (tmp (s/trim (at (sh/exec-cmd (list "/usr/bin/mktemp" "-d" "/tmp/m11_dcn_prod.XXXXXX") "") 1)))
+             (cases (all-cases))
+             (res (xa-try (lambda ()
+                            (let* ((tref (torch-ref cases tmp))
+                                   (h0 (active-handles sess)))
+                              (must "epoch push" (rt/rt-epoch-push sess))
+                              (run-cases! sess cases tref)
+                              (test-validation! sess)
+                              (test-review-regressions! sess)
+                              (must "epoch pop" (rt/rt-epoch-pop sess nil))
+                              (check! "no leaked runtime handles after epoch pop" (equal (active-handles sess) h0))
+                              (if (null tref) 'host-only 'torch))))))
+        (rt/rt-stop sess)
+        (if (and (vecp res) (eq (at res 0) 'ok))
+          (progn
+            (print (if (eq (at res 1) 'torch) "M11_TORCH_PARITY_VERIFIED" "[SKIP] M11 torch parity (host f64 only)"))
+            (print "M11_ALL_TESTS_PASSED")
+            0)
+          (error (cat "M11 FAILED: " (format-sexp res))))))))

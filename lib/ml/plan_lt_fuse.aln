@@ -1,0 +1,567 @@
+;;; lib/ml/plan_lt_fuse.aln -- Pure plan-level GEMM epilogue fusion into POP_LT_GEMM
+;;;
+;;; Two pure passes (no effect tags, checked with --caps none) turn GEMM + bias + activation sequences
+;;; into one "LT_GEMM ep A B bias|none M N K ta tb [odt]" plan op (cuBLASLt epilogues and the fused
+;;; sm_80 mma GEMM + bias + SiLU kernels on CUDA, an exact reference on CPU):
+;;;   * fuse-plan-lines rewrites explicit PLAN_CREATE lines, GEMM -> [CAST f32] -> [COPY_STRIDED bias
+;;;     broadcast + EW_BINARY add] -> [EW_UNARY relu|silu] -> [CAST], and GEMM -> FILL -> a bias +
+;;;     activation KERNEL_LAUNCH the caller declares, then renumbers every register reference;
+;;;   * lt-collect finds matmul -> [cast f32] -> [add broadcast bias] -> [relu|silu] -> [cast] chains in
+;;;     a lazy Tensor DAG so exec_rt lowers each one as a single LT_GEMM line.
+;;; Every intermediate must have exactly one consumer and must not be an output. GELU is never fused: the
+;;; eager op is the erf form while the cuBLASLt epilogue is the tanh form. A plan-line fusion moves the GEMM,
+;;; bias and activation reads to one line, so it is refused when any line between the first and last line it
+;;; touches may update memory in place (a KERNEL_LAUNCH write arg or a verb outside the pure allowlist).
+
+(module ml.plan_lt_fuse
+  (import str :as s)
+  (import ml.tensor :as ten)
+  (export LtFused make-ltfused ltfused-p ltfused-lines ltfused-out-regs ltfused-n-fused fuse-plan-lines
+          fuse-plan-lines-typed lt-small-f32-fma-p
+          LtMatch ltmatch-p ltmatch-root ltmatch-a ltmatch-b ltmatch-bias ltmatch-ep ltmatch-m ltmatch-n
+          ltmatch-k ltmatch-odt ltmatch-flat lt-collect lt-ep-name lt-line)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; The LT_GEMM epilogue for an activation name ("" = none) with or without a bias operand.
+  (def lt-ep-name ((act str) (has-bias bool)) -> str
+    (cond
+      ((equal act "") (if has-bias "bias" "none"))
+      (has-bias (cat act "_bias"))
+      (t act)))
+
+  ;; Formats one LT_GEMM plan line; odt "" keeps the result in A's dtype.
+  (def lt-line ((ep str) (a str) (b str) (bias str) (m i64) (n i64) (k i64) (ta bool) (tb bool) (odt str)) -> str
+    (cat "LT_GEMM " ep " " a " " b " " (if (equal bias "") "none" bias) " " (str m) " " (str n) " " (str k)
+         (if ta " 1" " 0") (if tb " 1" " 0") (if (equal odt "") "" (cat " " odt))))
+
+  ;; True for the dtypes an LT_GEMM operand or result may have.
+  (def- lt-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when positive m * n * k <= lim, computed with floor divisions so 61-bit fixnums never overflow.
+  (def- fma-le-p ((m i64) (n i64) (k i64) (lim i64)) -> bool
+    (and (fx> m 0) (fx> n 0) (fx> k 0)
+         (let ((q (fx/ lim k)))
+           (and (fx> q 0) (fx<= n q) (fx<= m (fx/ q n))))))
+
+  ;; Strict-f32 LT_GEMM epilogue gate (exec_rt lt-filter): positive m * n * k < 2^27 (134217728). CR13-W3 re-measured
+  ;; it on A100 after the CR12-W2 autotuner (PLAN_RUN ABBA, DLRM B=4096 f32 infer): lifting it fuses 26 -> 10 ops but
+  ;; runs 0.97x of the LT-free plan, a 2^27..2^31 window (14 ops) 0.96x of this gate, and thin-K wide GEMMs
+  ;; (4096 x 164 x 1024) 0.89x, so GEMMs at or above 2^27 multiply-adds keep the GEMM verb + epilogue kernel.
+  (def lt-small-f32-fma-p ((m i64) (n i64) (k i64)) -> bool
+    (fma-le-p m n k 134217727))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Plan-line pass
+  ;; ---------------------------------------------------------------------------
+
+  ;; Result of fuse-plan-lines: rewritten lines, remapped output registers, LT_GEMM ops formed.
+  (struct LtFused (lines (list str)) (out-regs (list i64)) (n-fused i64))
+
+  ;; Tokenized plan with per-register use counts (outputs count 1000000), last consumer lines, hints and known dtypes.
+  (struct Lc (tab any) (cnt any) (cons any) (n i64) (hints any) (dts any))
+
+  ;; One fusion: the line index that takes the LT_GEMM, its text and the lines it deletes.
+  (struct Lf (at i64) (line str) (dead (list i64)))
+
+  ;; Partial explicit-verb chain: current tail line, deleted lines, bias ref, activation and result dtype.
+  (struct Ch (cur i64) (dead (list i64)) (bias str) (act str) (odt str))
+
+  ;; Splits a register token into (prefix . index): "r:N" or a KERNEL_LAUNCH arg "k:dt:r:N"; nil otherwise.
+  (def- tok-reg-split ((tok str)) -> any
+    (let* ((n (len tok))
+           (kl (if (and (fx> n 4) (or (s/starts-with tok "r:") (s/starts-with tok "w:"))) (string-find tok ":r:" 1) -1))
+           (i (cond ((fx>= kl 0) (fx+ kl 3)) ((s/starts-with tok "r:") 2) (t -1)))
+           (v (if (or (fx< i 0) (fx>= i n)) nil (s/parse-int-strict (sub tok i n)))))
+      (if (or (null v) (not (fixnump v)) (fx< v 0)) nil (cons (sub tok 0 i) v))))
+
+  ;; Register index of a plain "r:N" token, or -1.
+  (def- plain-reg ((tok str)) -> i64
+    (let ((r (tok-reg-split tok)))
+      (if (and (not (null r)) (equal (car r) "r:")) (cdr r) -1)))
+
+  ;; Indexes the tokenized lines by register.
+  (def- index-lines ((lines (list str)) (i i64) (acc any)) -> any
+    (if (null lines) acc (index-lines (cdr lines) (fx+ i 1) (put acc i (s/split-ws (car lines))))))
+
+  ;; Adds one use per register token after the verb, recording line i as the last consumer.
+  (def- count-toks ((toks (list str)) (i i64) (cnt any) (cm any)) -> (pair any any)
+    (if (null toks)
+      (cons cnt cm)
+      (let ((r (tok-reg-split (car toks))))
+        (if (null r)
+          (count-toks (cdr toks) i cnt cm)
+          (count-toks (cdr toks) i (put cnt (cdr r) (fx+ (map-get-or cnt (cdr r) 0) 1)) (put cm (cdr r) i))))))
+
+  ;; Counts the uses of every line in [i, n).
+  (def- count-lines ((tab any) (i i64) (n i64) (acc (pair any any))) -> (pair any any)
+    (if (fx>= i n)
+      acc
+      (count-lines tab (fx+ i 1) n (count-toks (cdr (map-get-or tab i nil)) i (car acc) (cdr acc)))))
+
+  ;; Marks the output registers as never fusable intermediates.
+  (def- bump-outs ((regs (list i64)) (cnt any)) -> any
+    (if (null regs) cnt (bump-outs (cdr regs) (put cnt (car regs) (fx+ (map-get-or cnt (car regs) 0) 1000000)))))
+
+  ;; Token list of line i.
+  (def- ln ((c Lc) (i i64)) -> (list str)
+    (map-get-or (lc-tab c) i nil))
+
+  ;; The only consumer of register i, or -1 when it has none, several, or is an output.
+  (def- sole ((c Lc) (i i64)) -> i64
+    (if (fx= (map-get-or (lc-cnt c) i 0) 1) (map-get-or (lc-cons c) i -1) -1))
+
+  ;; "r:i".
+  (def- rref ((i i64)) -> str
+    (cat "r:" (str i)))
+
+  ;; True when line j is exactly the token list want.
+  (def- line-is ((c Lc) (j i64) (want (list str))) -> bool
+    (and (fx>= j 0) (equal (ln c j) want)))
+
+  ;; Absorbs a widening "CAST f32 r:cur".
+  (def- step-widen ((c Lc) (h Ch)) -> Ch
+    (let ((j (sole c (ch-cur h))))
+      (if (line-is c j (list "CAST" "f32" (rref (ch-cur h))))
+        (make-ch j (cons (ch-cur h) (ch-dead h)) (ch-bias h) (ch-act h) "f32")
+        h)))
+
+  ;; Bias source of line e when it is the row broadcast COPY_STRIDED src 2 0 M,N 0,1 MN 0 N,1, else "".
+  (def- bcast-src ((c Lc) (e i64) (m i64) (n i64)) -> str
+    (let ((tk (ln c e)))
+      (if (and
+            (equal (cdr (cdr tk)) (list "2" "0" (cat (str m) "," (str n)) "0,1" (str (fx* m n)) "0" (cat (str n) ",1")))
+            (equal (car tk) "COPY_STRIDED"))
+        (cadr tk)
+        "")))
+
+  ;; Absorbs "EW_BINARY add r:cur r:e" (either order) over a single-use row broadcast of a bias.
+  (def- step-bias ((c Lc) (h Ch) (m i64) (n i64)) -> Ch
+    (let* ((j (sole c (ch-cur h)))
+           (tk (if (fx>= j 0) (ln c j) nil))
+           (me (rref (ch-cur h)))
+           (ok (and (fx= (length tk) 4) (equal (car tk) "EW_BINARY") (equal (cadr tk) "add")))
+           (other (cond ((not ok) "") ((equal (at tk 2) me) (at tk 3)) ((equal (at tk 3) me) (at tk 2)) (t "")))
+           (e (plain-reg other))
+           (src (if (and (fx>= e 0) (fx= (sole c e) j)) (bcast-src c e m n) "")))
+      (if (equal src "")
+        h
+        (make-ch j (cons (ch-cur h) (cons e (ch-dead h))) src (ch-act h) (ch-odt h)))))
+
+  ;; Absorbs "EW_UNARY relu r:cur", or "EW_UNARY silu r:cur" when the epilogue evaluates in f32.
+  (def- step-act ((c Lc) (h Ch) (ep-f32 bool)) -> Ch
+    (let* ((j (sole c (ch-cur h)))
+           (tk (if (fx>= j 0) (ln c j) nil))
+           (act (if (and (fx= (length tk) 3) (equal (car tk) "EW_UNARY") (equal (at tk 2) (rref (ch-cur h)))) (cadr tk) "")))
+      (if (or (equal act "relu") (and ep-f32 (equal act "silu")))
+        (make-ch j (cons (ch-cur h) (ch-dead h)) (ch-bias h) act (ch-odt h))
+        h)))
+
+  ;; Absorbs a final "CAST f32|bf16|f16 r:cur" into the result dtype only when the epilogue evaluates in f32.
+  (def- step-narrow ((c Lc) (h Ch) (ep-f32 bool)) -> Ch
+    (if (not ep-f32)
+      h
+      (let* ((j (sole c (ch-cur h)))
+             (tk (if (fx>= j 0) (ln c j) nil))
+             (dt (if (and (fx= (length tk) 3) (equal (car tk) "CAST") (equal (at tk 2) (rref (ch-cur h)))) (cadr tk) "")))
+        (if (or (equal dt "f32") (equal dt "bf16") (equal dt "f16"))
+          (make-ch j (cons (ch-cur h) (ch-dead h)) (ch-bias h) (ch-act h) dt)
+          h))))
+
+  ;; GEMM line g as (A B M N K ta tb), or nil when g is not a plain 2-D GEMM with positive INT_MAX-bounded dims.
+  (def- gemm-parts ((c Lc) (g i64)) -> any
+    (let ((tk (ln c g)))
+      (if (and (fx= (length tk) 8) (equal (car tk) "GEMM"))
+        (let ((m (s/parse-int-strict (at tk 3))) (n (s/parse-int-strict (at tk 4))) (k (s/parse-int-strict (at tk 5))))
+          (if (and (fixnump m) (fixnump n) (fixnump k)
+                   (fx> m 0) (fx> n 0) (fx> k 0)
+                   (fx<= m 2147483647) (fx<= n 2147483647) (fx<= k 2147483647)
+                   (fx<= m (fx/ 1152921504606846975 n))
+                   (or (equal (at tk 6) "0") (equal (at tk 6) "1")) (or (equal (at tk 7) "0") (equal (at tk 7) "1")))
+            (list (at tk 1) (at tk 2) m n k (equal (at tk 6) "1") (equal (at tk 7) "1"))
+            nil))
+        nil)))
+
+  ;; Explicit-verb chain starting at GEMM line g, or nil.
+  (def- match-verbs ((c Lc) (g i64) (gp (list any))) -> (? Lf)
+    (let* ((m (at gp 2)) (n (at gp 3))
+           (a-f32 (equal (map-get-or (lc-dts c) (at gp 0) "") "f32"))
+           (h0 (make-ch g nil "" "" ""))
+           (hw (step-widen c h0))
+           (ep-f32 (or a-f32 (equal (ch-odt hw) "f32")))
+           (h1 (step-act c (step-bias c hw m n) ep-f32))
+           (h2 (step-narrow c h1 ep-f32)))
+      (if (and (equal (ch-bias h2) "") (equal (ch-act h2) ""))
+        nil
+        (make-lf (ch-cur h2)
+                 (lt-line (lt-ep-name (ch-act h2) (not (equal (ch-bias h2) ""))) (at gp 0) (at gp 1) (ch-bias h2)
+                          m n (at gp 4) (at gp 5) (at gp 6) (ch-odt h2))
+                 (ch-dead h2)))))
+
+  ;; True when a token list names register r.
+  (def- toks-ref-p ((toks (list str)) (r i64)) -> bool
+    (cond
+      ((null toks) nil)
+      ((let ((x (tok-reg-split (car toks)))) (and (not (null x)) (fx= (cdr x) r))) t)
+      (t (toks-ref-p (cdr toks) r))))
+
+  ;; True when some line in [lo, hi) names register r.
+  (def- used-in-p ((c Lc) (r i64) (lo i64) (hi i64)) -> bool
+    (cond ((fx>= lo hi) nil) ((toks-ref-p (ln c lo) r) t) (t (used-in-p c r (fx+ lo 1) hi))))
+
+  ;; Ref of a KERNEL_LAUNCH read arg "r:dt:ref", or "".
+  (def- karg-ref ((tok str)) -> str
+    (let ((i (if (s/starts-with tok "r:") (string-find tok ":" 2) -1)))
+      (if (fx< i 0) "" (sub tok (fx+ i 1) (len tok)))))
+
+  ;; True when ref is not a register at or after line lim.
+  (def- before-p ((ref str) (lim i64)) -> bool
+    (fx< (plain-reg ref) lim))
+
+  ;; True when some token is a KERNEL_LAUNCH write arg "w:...", which updates its buffer in place.
+  (def- write-tok-p ((toks (list str))) -> bool
+    (cond ((null toks) nil) ((s/starts-with (car toks) "w:") t) (t (write-tok-p (cdr toks)))))
+
+  ;; Tokens after the first n.
+  (def- drop-toks ((toks (list str)) (n i64)) -> (list str)
+    (if (or (null toks) (fx<= n 0)) toks (drop-toks (cdr toks) (fx- n 1))))
+
+  ;; True when v is one of the strings in vs.
+  (def- str-in-p ((v str) (vs (list str))) -> bool
+    (cond ((null vs) nil) ((equal v (car vs)) t) (t (str-in-p v (cdr vs)))))
+
+  ;; Plan verbs that only read their operands and write a fresh result register. Anything else (TBE_BWD_ADAGRAD,
+  ;; ROWWISE_ADAGRAD_*, PAGED_ATTN_APPEND, TOPK_F32, SCATTER_ADD, backward ops, unknown verbs) is a barrier.
+  ;; LT_GEMM with in-place epilogues (bgradb, drelu_bgrad, dgelu_bgrad) is also treated as a barrier in barrier-line-p.
+  (def- pure-verb-p ((v str)) -> bool
+    (str-in-p v '("FILL" "ARANGE" "EW_UNARY" "EW_BINARY" "EW_TERNARY" "EW_CHAIN" "CAST" "COPY_STRIDED" "CONCAT2"
+                  "GEMM" "BMM" "QGEMM" "GEMM_EPI" "LT_GEMM" "LT_GEMM_ACC" "REDUCE_AXIS" "GATHER" "QGATHER"
+                  "EMBEDDING_BAG" "JAGGED_TO_PADDED" "PADDED_TO_JAGGED" "ARGSORT" "BUCKETIZE" "UNIQUE_CONSECUTIVE"
+                  "HSTU_ATTN_FWD" "TBE_FWD" "TBE_QUANT_FWD" "INTERACT_DOT_FWD" "LAYERNORM_FWD" "KERNEL_LAUNCH"
+                  "ALLOC")))
+
+  ;; True when an LT_GEMM epilogue token writes dbias in place (bgradb, drelu_bgrad, dgelu_bgrad, incl. _tf32).
+  (def- lt-inplace-ep-p ((ep str)) -> bool
+    (or (s/starts-with ep "bgradb") (s/starts-with ep "drelu_bgrad") (s/starts-with ep "dgelu_bgrad")))
+
+  ;; True when line j may update memory in place (non-pure verb, in-place LT_GEMM epilogue, or KERNEL_LAUNCH write).
+  (def- barrier-line-p ((c Lc) (j i64)) -> bool
+    (let ((tk (ln c j)))
+      (or (null tk)
+          (not (pure-verb-p (car tk)))
+          (and (equal (car tk) "LT_GEMM") (fx>= (length tk) 2) (lt-inplace-ep-p (cadr tk)))
+          (write-tok-p (cdr tk)))))
+
+  ;; True when a line strictly between lo and hi that is not one of the fusion's own lines is a barrier.
+  (def- barrier-in-p ((c Lc) (is (list i64)) (j i64) (hi i64)) -> bool
+    (cond
+      ((fx>= j hi) nil)
+      ((and (not (has-int-p is j)) (barrier-line-p c j)) t)
+      (t (barrier-in-p c is (fx+ j 1) hi))))
+
+  ;; True when j is in is.
+  (def- has-int-p ((is (list i64)) (j i64)) -> bool
+    (cond ((null is) nil) ((fx= (car is) j) t) (t (has-int-p (cdr is) j))))
+
+  ;; Smallest (or, with big, largest) line index of a non-empty list.
+  (def- extreme ((is (list i64)) (big bool) (acc i64)) -> i64
+    (cond
+      ((null is) acc)
+      ((if big (fx> (car is) acc) (fx< (car is) acc)) (extreme (cdr is) big (car is)))
+      (t (extreme (cdr is) big acc))))
+
+  ;; True when moving the fusion's reads to its LT_GEMM line could cross an in-place update: some barrier line lies
+  ;; between the first and last line the fusion touches.
+  (def- crosses-barrier-p ((c Lc) (is (list i64))) -> bool
+    (barrier-in-p c is (fx+ (extreme is nil (car is)) 1) (extreme is t (car is))))
+
+  ;; True when a KERNEL_LAUNCH read arg "r:dt:ref" carries an LT_GEMM-supported floating dtype (f32 / bf16 / f16).
+  (def- karg-fp-p ((tok str)) -> bool
+    (let ((i (if (s/starts-with tok "r:") (string-find tok ":" 2) -1)))
+      (if (fx< i 0) nil
+        (let ((dt (sub tok 2 i)))
+          (or (equal dt "f32") (equal dt "bf16") (equal dt "f16"))))))
+
+  ;; True when ep is a forward bias-taking LT_GEMM epilogue (optionally with _tf32).
+  (def- bias-hint-ep-p ((ep str)) -> bool
+    (str-in-p ep '("bias" "relu_bias" "gelu_bias" "silu_bias"
+                   "bias_tf32" "relu_bias_tf32" "gelu_bias_tf32" "silu_bias_tf32")))
+
+  ;; GEMM g -> FILL f -> declared bias + activation KERNEL_LAUNCH k (args x = r:g, bias, y = w:r:f), or nil. The
+  ;; LT_GEMM takes line f (later readers of r:f see the same values); nothing may read r:f before or inside the kernel.
+  (def- match-hint ((c Lc) (g i64) (gp (list any))) -> (? Lf)
+    (let* ((k (sole c g))
+           (tk (if (fx>= k 0) (ln c k) nil))
+           (ep (if (and (fx>= (length tk) 13) (equal (car tk) "KERNEL_LAUNCH") (equal (at tk 8) "0"))
+                 (map-get-or (lc-hints c) (at tk 1) "") ""))
+           (ep-ok (bias-hint-ep-p ep))
+           (x (if ep-ok (tok-reg-split (at tk 10)) nil))
+           (y (if ep-ok (tok-reg-split (at tk 12)) nil))
+           (f (if (or (null y) (not (s/starts-with (car y) "w:"))) -1 (cdr y)))
+           (ft (if (fx>= f 0) (ln c f) nil))
+           (bias (if (and ep-ok (karg-fp-p (at tk 10)) (karg-fp-p (at tk 11))) (karg-ref (at tk 11)) ""))
+           (extra (drop-toks tk 13))
+           (m (at gp 2)) (n (at gp 3)))
+      (if (and (not (null x)) (s/starts-with (car x) "r:") (fx= (cdr x) g) (fx>= f 0) (fx< f k)
+               (not (used-in-p c f (fx+ f 1) k)) (not (toks-ref-p extra f)) (fx= (map-get-or (lc-cnt c) k 0) 0)
+               (not (write-tok-p extra))
+               (fx= (length ft) 4) (equal (car ft) "FILL") (equal (at ft 2) (str (fx* m n)))
+               (or (equal (at ft 1) "f32") (equal (at ft 1) "bf16") (equal (at ft 1) "f16"))
+               (not (equal bias "")) (before-p bias f) (before-p (at gp 0) f) (before-p (at gp 1) f))
+        (make-lf f (lt-line ep (at gp 0) (at gp 1) bias m n (at gp 4) (at gp 5) (at gp 6) (at ft 1)) (list g k))
+        nil)))
+
+  ;; True when any of the lines is already claimed by an earlier fusion.
+  (def- claimed-p ((claimed any) (is (list i64))) -> bool
+    (cond ((null is) nil) ((has claimed (car is)) t) (t (claimed-p claimed (cdr is)))))
+
+  ;; Claims every line.
+  (def- claim-all ((claimed any) (is (list i64))) -> any
+    (if (null is) claimed (claim-all (put claimed (car is) t) (cdr is))))
+
+  ;; Scans GEMM lines g in [g, n) and collects non-overlapping fusions.
+  (def- scan-fusions ((c Lc) (g i64) (claimed any) (acc (list Lf))) -> (list Lf)
+    (if (fx>= g (lc-n c))
+      (reverse acc)
+      (let* ((gp (if (has claimed g) nil (gemm-parts c g)))
+             (lh (if (null gp) nil (match-hint c g gp)))
+             (lf (cond ((not (null lh)) lh) ((null gp) nil) (t (match-verbs c g gp))))
+             (is (if (null lf) nil (cons (lf-at lf) (lf-dead lf)))))
+        (if (or (null lf) (claimed-p claimed is) (crosses-barrier-p c is))
+          (scan-fusions c (fx+ g 1) claimed acc)
+          (scan-fusions c (fx+ g 1) (claim-all claimed is) (cons lf acc))))))
+
+  ;; Maps old -> new register indices of the kept lines in [i, n).
+  (def- renumber ((dead any) (i i64) (n i64) (next i64) (acc any)) -> any
+    (cond
+      ((fx>= i n) acc)
+      ((has dead i) (renumber dead (fx+ i 1) n next acc))
+      (t (renumber dead (fx+ i 1) n (fx+ next 1) (put acc i next)))))
+
+  ;; Rewrites register tokens through nm; nil when a token names a deleted line.
+  (def- remap-toks ((toks (list str)) (nm any) (acc (list str))) -> any
+    (if (null toks)
+      (reverse acc)
+      (let ((r (tok-reg-split (car toks))))
+        (cond
+          ((null r) (remap-toks (cdr toks) nm (cons (car toks) acc)))
+          ((has nm (cdr r)) (remap-toks (cdr toks) nm (cons (cat (car r) (str (get nm (cdr r)))) acc)))
+          (t nil)))))
+
+  ;; Emits the kept (or replaced) lines in [i, n) with remapped registers; nil on a dangling reference.
+  (def- emit-lines ((c Lc) (dead any) (repl any) (nm any) (i i64) (acc (list str))) -> any
+    (cond
+      ((fx>= i (lc-n c)) (reverse acc))
+      ((has dead i) (emit-lines c dead repl nm (fx+ i 1) acc))
+      (t (let ((t2 (remap-toks (if (has repl i) (s/split-ws (get repl i)) (ln c i)) nm nil)))
+           (if (null t2) nil (emit-lines c dead repl nm (fx+ i 1) (cons (string-join t2 " ") acc)))))))
+
+  ;; Remaps output registers; nil when one was deleted.
+  (def- remap-outs ((regs (list i64)) (nm any) (acc (list i64))) -> any
+    (cond ((null regs) (reverse acc)) ((has nm (car regs)) (remap-outs (cdr regs) nm (cons (get nm (car regs)) acc))) (t nil)))
+
+  ;; Collects the deleted-line set and the replacement texts of the fusions.
+  (def- fusion-maps ((fs (list Lf)) (dead any) (repl any)) -> (pair any any)
+    (if (null fs)
+      (cons dead repl)
+      (fusion-maps (cdr fs) (claim-all dead (lf-dead (car fs))) (put repl (lf-at (car fs)) (lf-line (car fs))))))
+
+  ;; True when some line uses a verb whose operands this pass cannot renumber safely.
+  (def- opaque-p ((lines (list str))) -> bool
+    (cond ((null lines) nil) ((s/starts-with (car lines) "CPU_FUSED") t) (t (opaque-p (cdr lines)))))
+
+  ;; Hints as a map from the KERNEL_LAUNCH kernel id string to the LT_GEMM epilogue it computes.
+  (def- hint-map ((hints (list any)) (acc any)) -> any
+    (if (null hints) acc (hint-map (cdr hints) (put acc (str (car (car hints))) (cdr (car hints))))))
+
+  ;; Seeds a ref->dtype map from caller-supplied (ref . dtype) pairs.
+  (def- dt-map ((dts (list any)) (acc any)) -> any
+    (if (null dts) acc (dt-map (cdr dts) (put acc (str (car (car dts))) (str (cdr (car dts)))))))
+
+  ;; Result dtype string of tokenized line tk given already-inferred dtypes dm, or "" when unknown.
+  (def- line-dt ((tk (list str)) (dm any)) -> str
+    (let ((v (if (null tk) "" (car tk)))
+          (k (length tk)))
+      (cond
+        ((and (fx>= k 3) (equal v "CAST")) (cadr tk))
+        ((and (fx>= k 2) (or (equal v "FILL") (equal v "ARANGE") (equal v "ALLOC"))) (cadr tk))
+        ((and (fx>= k 3) (or (equal v "GEMM") (equal v "BMM"))) (map-get-or dm (cadr tk) ""))
+        ((and (fx>= k 4) (equal v "GEMM_EPI")) (map-get-or dm (at tk 2) ""))
+        ((and (fx>= k 10) (equal v "LT_GEMM"))
+         (cond
+           ((s/starts-with (cadr tk) "drelu_bgrad")
+            (if (fx>= k 12) (at tk 11) (map-get-or dm (at tk 2) "")))
+           ((fx>= k 11) (at tk 10))
+           (t (map-get-or dm (at tk 2) ""))))
+        ((and (fx>= k 11) (equal v "LT_GEMM_ACC"))
+         (if (fx>= k 12) (at tk 11) (map-get-or dm (at tk 2) "")))
+        ((and (fx>= k 3) (or (equal v "EW_UNARY") (equal v "REDUCE_AXIS"))) (map-get-or dm (at tk 2) ""))
+        ((and (fx>= k 4) (equal v "EW_BINARY"))
+         (if (str-in-p (cadr tk) '("eq" "ne" "lt" "le" "gt" "ge")) "bool" (map-get-or dm (at tk 2) "")))
+        ((and (fx>= k 5) (equal v "EW_TERNARY")) (map-get-or dm (at tk 3) ""))
+        ((and (fx>= k 2) (or (equal v "COPY_STRIDED") (equal v "CONCAT2") (equal v "GATHER") (equal v "LAYERNORM_FWD") (equal v "EW_CHAIN")))
+         (map-get-or dm (cadr tk) ""))
+        (t ""))))
+
+  ;; Propagates known register dtypes forward across lines [i, n).
+  (def- infer-dts ((tab any) (i i64) (n i64) (dm any)) -> any
+    (if (fx>= i n)
+      dm
+      (let ((dt (line-dt (map-get-or tab i nil) dm)))
+        (infer-dts tab (fx+ i 1) n (if (equal dt "") dm (put dm (rref i) dt))))))
+
+  ;; Fuses GEMM + bias + activation plan-line chains into LT_GEMM ops with known operand dtypes (ref . dt-str) pairs.
+  ;; When a GEMM operand dtype is known to be f32 (or widened via CAST f32), silu and trailing CASTs fuse bit-exactly;
+  ;; otherwise only bias/relu/relu_bias (no trailing CAST) fuse so 16-bit rounding semantics are always preserved.
+  (def fuse-plan-lines-typed ((lines (list str)) (out-regs (list i64)) (hints (list any)) (dtypes (list any))) -> LtFused
+    (let* ((n (length lines))
+           (opaque (opaque-p lines))
+           (tab (index-lines lines 0 (map)))
+           (uses (if opaque (cons (map) (map)) (count-lines tab 0 n (cons (map) (map)))))
+           (dm (if opaque (map) (infer-dts tab 0 n (dt-map dtypes (map)))))
+           (c (make-lc tab (bump-outs out-regs (car uses)) (cdr uses) (if opaque 0 n) (hint-map hints (map)) dm))
+           (fs (scan-fusions c 0 (map) nil)))
+      (if (null fs)
+        (make-ltfused lines out-regs 0)
+        (let* ((mp (fusion-maps fs (map) (map)))
+               (nm (renumber (car mp) 0 n 0 (map)))
+               (new-lines (emit-lines c (car mp) (cdr mp) nm 0 nil))
+               (new-outs (remap-outs out-regs nm nil)))
+          (if (or (null new-lines) (and (null new-outs) (not (null out-regs))))
+            (make-ltfused lines out-regs 0)
+            (make-ltfused new-lines new-outs (length fs)))))))
+
+  ;; Fuses GEMM + bias + activation plan-line chains into LT_GEMM ops (see fuse-plan-lines-typed). hints is a
+  ;; list of (kernel-id . epilogue) pairs naming KERNEL_LAUNCH kernels y[i] = act(x[i] + bias[i % N]) with
+  ;; args (x, bias, y, ...). Returns the input unchanged (n-fused 0) when nothing fuses or a line is opaque.
+  (def fuse-plan-lines ((lines (list str)) (out-regs (list i64)) (hints (list any))) -> LtFused
+    (fuse-plan-lines-typed lines out-regs hints nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tensor-DAG matcher
+  ;; ---------------------------------------------------------------------------
+
+  ;; One DAG chain lowered as a single LT_GEMM: the chain's last node, the matmul operands, the [N] bias
+  ;; (or nil), the epilogue, GEMM dims (M flattened over leading batch dims when flat) and the result dtype.
+  (struct LtMatch (root ten/Tensor) (a ten/Tensor) (b ten/Tensor) (bias any) (ep str)
+    (m i64) (n i64) (k i64) (odt sym) (flat bool))
+
+  ;; Walk cursor: current node, activation name and bias tensor absorbed so far.
+  (struct Lw (x ten/Tensor) (act str) (bias any))
+
+  ;; Op symbol of a lazy op node, or nil.
+  (def- node-op ((tn ten/Tensor)) -> any
+    (let ((nd (ten/tensor-node tn)))
+      (if (and (pairp nd) (eq (car nd) 'op)) (cadr nd) nil)))
+
+  ;; Inputs of an op node.
+  (def- node-ins ((tn ten/Tensor)) -> (list ten/Tensor)
+    (at (ten/tensor-node tn) 2))
+
+  ;; True when x is a lazy op node with exactly one consumer, no graph-output occurrence and no lowered ref.
+  (def- inner-p ((x ten/Tensor) (ctx any) (memo any)) -> bool
+    (let ((id (ten/tensor-id x)))
+      (and (null (ten/tensor-storage x)) (not (null (node-op x))) (not (has memo id))
+           (fx= (map-get-or (car ctx) id 0) 1) (fx= (map-get-or (cdr ctx) id 0) 0))))
+
+  ;; Product of a shape.
+  (def- numel ((sh (list i64)) (acc i64)) -> i64
+    (if (null sh) acc (numel (cdr sh) (fx* acc (car sh)))))
+
+  ;; Last element of a non-empty shape.
+  (def- last-dim ((sh (list i64))) -> i64
+    (if (null (cdr sh)) (car sh) (last-dim (cdr sh))))
+
+  ;; Bias source of an add operand that is the row broadcast (expand view) of an [N] / [1, .., N] tensor.
+  (def- bias-src ((e ten/Tensor) (n i64)) -> any
+    (if (eq (node-op e) 'expand)
+      (let* ((src (car (node-ins e))) (sh (ten/tensor-shape src)))
+        (if (and (pairp sh) (fx= (last-dim sh) n) (fx= (numel sh 1) n)) src nil))
+      nil))
+
+  ;; Peels an activation node.
+  (def- walk-act ((w Lw) (ctx any) (memo any)) -> Lw
+    (let* ((x (lw-x w)) (op (node-op x)) (y (if (or (eq op 'relu) (eq op 'silu)) (car (node-ins x)) nil)))
+      (if (and (not (null y)) (inner-p y ctx memo)) (make-lw y (str op) (lw-bias w)) w)))
+
+  ;; Peels an add of a broadcast bias (either operand order).
+  (def- walk-bias ((w Lw) (ctx any) (memo any)) -> Lw
+    (let* ((x (lw-x w)) (ins (if (eq (node-op x) 'add) (node-ins x) nil))
+           (sh (ten/tensor-shape x)) (n (if (pairp sh) (last-dim sh) 0))
+           (p (if (fx= (length ins) 2) (car ins) nil)) (q (if (fx= (length ins) 2) (cadr ins) nil))
+           (bq (if (null q) nil (bias-src q n))) (bp (if (or (null p) (not (null bq))) nil (bias-src p n)))
+           (y (cond ((not (null bq)) p) ((not (null bp)) q) (t nil))))
+      (if (and (not (null y)) (equal (ten/tensor-shape y) sh) (inner-p y ctx memo))
+        (make-lw y (lw-act w) (if (null bq) bp bq))
+        w)))
+
+  ;; Peels a widening cast of a 16-bit matmul to f32.
+  (def- walk-widen ((w Lw) (ctx any) (memo any)) -> Lw
+    (let* ((x (lw-x w)) (y (if (and (eq (node-op x) 'cast) (eq (ten/tensor-dtype x) 'f32)) (car (node-ins x)) nil)))
+      (if (and (not (null y)) (not (eq (ten/tensor-dtype y) 'f32)) (eq (node-op y) 'matmul) (inner-p y ctx memo))
+        (make-lw y (lw-act w) (lw-bias w))
+        w)))
+
+  ;; (a b m n k flat) of a matmul node [.., M, K] @ [K, N] in f32 / bf16 / f16, else nil.
+  (def- mm-parts ((x ten/Tensor)) -> any
+    (let* ((ins (if (eq (node-op x) 'matmul) (node-ins x) nil))
+           (a (if (fx= (length ins) 2) (car ins) nil)) (b (if (null a) nil (cadr ins)))
+           (sa (if (null a) nil (ten/tensor-shape a))) (sb (if (null b) nil (ten/tensor-shape b))))
+      (if (and (not (null a)) (fx>= (length sa) 2) (fx= (length sb) 2) (lt-dtype-p (ten/tensor-dtype x))
+               (eq (ten/tensor-dtype a) (ten/tensor-dtype x)) (eq (ten/tensor-dtype b) (ten/tensor-dtype x))
+               (fx= (last-dim sa) (car sb)) (fx> (car sb) 0) (fx> (cadr sb) 0) (fx> (numel sa 1) 0)
+               (fx< (numel sa 1) 2147483648) (fx< (cadr sb) 2147483648) (fx< (car sb) 2147483648))
+        (list a b (fx/ (numel sa 1) (car sb)) (cadr sb) (car sb) (fx> (length sa) 2))
+        nil)))
+
+  ;; LtMatch rooted at tn, or nil. ctx is cuda_fuse_lower's (use-counts . output-counts), memo the lowering memo.
+  (def- lt-match ((tn ten/Tensor) (ctx any) (memo any)) -> (? LtMatch)
+    (let* ((c0 (if (eq (node-op tn) 'cast) (car (node-ins tn)) nil))
+           (peel (and (not (null c0)) (eq (ten/tensor-dtype c0) 'f32) (inner-p c0 ctx memo)))
+           (w0 (make-lw (if peel c0 tn) "" nil))
+           (w3 (walk-widen (walk-bias (walk-act w0 ctx memo) ctx memo) ctx memo))
+           (ep-f32 (eq (ten/tensor-dtype (lw-x w0)) 'f32))
+           (mm (lw-x w3))
+           (pp (if (and (or (not (equal (lw-act w3) "")) (not (null (lw-bias w3))))
+                        (or ep-f32 (not (equal (lw-act w3) "silu")))
+                        (inner-p mm ctx memo))
+                 (mm-parts mm) nil)))
+      (if (and (not (null pp)) (lt-dtype-p (ten/tensor-dtype tn)))
+        (make-ltmatch tn (at pp 0) (at pp 1) (lw-bias w3) (lt-ep-name (lw-act w3) (not (null (lw-bias w3))))
+                      (at pp 2) (at pp 3) (at pp 4) (ten/tensor-dtype tn) (at pp 5))
+        nil)))
+
+  ;; Operands a matched chain depends on (its intermediates are never visited).
+  (def- match-operands ((mt LtMatch)) -> (list ten/Tensor)
+    (if (null (ltmatch-bias mt))
+      (list (ltmatch-a mt) (ltmatch-b mt))
+      (list (ltmatch-a mt) (ltmatch-b mt) (ltmatch-bias mt))))
+
+  ;; Wraps nodes as walk entry frames.
+  (def- enter-frames ((ts (list ten/Tensor)) (rest (list any))) -> (list any)
+    (if (null ts) rest (cons (cons 'enter (car ts)) (enter-frames (cdr ts) rest))))
+
+  ;; Post-order DFS with explicit (enter . node) / (exit . match) frames: a match is recorded after every
+  ;; match its operands depend on, so lowering in that order never lowers a fusable chain op by op first.
+  (def- collect-walk ((stack (list any)) (seen any) (ctx any) (memo any) (acc (list LtMatch))) -> (list LtMatch)
+    (if (null stack)
+      (reverse acc)
+      (let ((fr (car stack)))
+        (if (eq (car fr) 'exit)
+          (collect-walk (cdr stack) seen ctx memo (cons (cdr fr) acc))
+          (let* ((tn (cdr fr)) (id (ten/tensor-id tn)))
+            (if (or (has seen id) (has memo id) (null (node-op tn)))
+              (collect-walk (cdr stack) (put seen id t) ctx memo acc)
+              (let ((mt (lt-match tn ctx memo)))
+                (if (null mt)
+                  (collect-walk (enter-frames (node-ins tn) (cdr stack)) (put seen id t) ctx memo acc)
+                  (collect-walk (enter-frames (match-operands mt) (cons (cons 'exit mt) (cdr stack)))
+                                (put seen id t) ctx memo acc)))))))))
+
+  ;; Every fusable chain reachable from outputs, inner chains first (the order exec_rt lowers them in).
+  ;; ctx is cuda_fuse_lower's (use-counts . output-counts) context and memo the lowering memo.
+  (def lt-collect ((outputs (list ten/Tensor)) (ctx any) (memo any)) -> (list LtMatch)
+    (collect-walk (enter-frames outputs nil) (map) ctx memo nil)))

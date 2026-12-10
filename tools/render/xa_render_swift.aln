@@ -1,0 +1,1048 @@
+;;; xa_render_swift.aln -- Swift backend (--lang swift)
+;;;
+;;; Swift identifier mangling, gradual type rendering, literals, and expressions.
+
+;;; ============================================================================
+;;; Section 8f: Swift Renderer (--lang swift)
+;;; ============================================================================
+
+;; ---- Indentation, Swift String Escaping & UTF-8 Hygiene ----
+
+;; Return 4-space indentation for a Swift nesting level, fast-pathing depths 0..6.
+(def xar-sw-indent ((lvl i64)) -> str
+  (xar-indent lvl))
+
+;; Format a byte as a Swift `\u{NN}` scalar escape for ASCII control bytes or invalid UTF-8 bytes.
+(def- xar-sw-u-byte ((cc i64)) -> str
+  (cat "\\u{"
+    (xar-hex-nibble (fxand (fxshr cc 4) 15))
+    (xar-hex-nibble (fxand cc 15))
+    "}"))
+
+;; Map ASCII control characters, quotes, and backslashes to canonical Swift string escapes.
+(def- xar-sw-esc-ascii ((cc i64)) -> str
+  (case cc
+    (0 "\\0")
+    (9 "\\t")
+    (10 "\\n")
+    (13 "\\r")
+    (34 "\\\"")
+    (92 "\\\\")
+    (else (xar-sw-u-byte cc))))
+
+;; Tail-recursively build a Swift double-quoted string literal preserving valid UTF-8 and escaping control/raw bytes.
+(def- xar-sw-escape-str-loop ((s str) (i i64) (n i64) (seg i64) acc) -> str
+  (if (fx>= i n)
+    (bytes-concat (cons "\"" (reverse (cons "\"" (xar-cge-flush s seg i acc)))))
+    (let ((cc (at s i)))
+      (if (fx< cc 128)
+        (if (or (fx= cc 34) (fx= cc 92) (fx< cc 32) (fx= cc 127))
+          (xar-sw-escape-str-loop s (fx+ i 1) n (fx+ i 1)
+            (cons (xar-sw-esc-ascii cc) (xar-cge-flush s seg i acc)))
+          (xar-sw-escape-str-loop s (fx+ i 1) n seg acc))
+        (let ((k (xar-utf8-seq-len s i n)))
+          (if (fx> k 0)
+            (xar-sw-escape-str-loop s (fx+ i k) n seg acc)
+            (xar-sw-escape-str-loop s (fx+ i 1) n (fx+ i 1)
+              (cons (xar-sw-u-byte cc) (xar-cge-flush s seg i acc)))))))))
+
+;; Wrap a byte string in a Swift double-quoted string literal safe against interpolation and raw bytes.
+(def xar-sw-escape-str ((s str)) -> str
+  (xar-sw-escape-str-loop s 0 (len s) 0 nil))
+
+;; Neutralize both `*/` and `/*` (plus NUL/newlines/bad UTF-8) inside nested Swift/Kotlin block comments.
+(def- xar-sk-sanitize-blk-loop ((s str) (i i64) (n i64) (seg i64) acc) -> str
+  (if (fx>= i n)
+    (if (and (null acc) (fx= seg 0)) s (bytes-concat (reverse (xar-cge-flush s seg i acc))))
+    (let ((cc (at s i)))
+      (cond
+        ((or (fx= cc 0) (fx= cc 10) (fx= cc 13))
+         (xar-sk-sanitize-blk-loop s (fx+ i 1) n (fx+ i 1) (cons " " (xar-cge-flush s seg i acc))))
+        ((and (fx< (fx+ i 1) n)
+              (let ((d (at s (fx+ i 1)))) (or (and (fx= cc 42) (fx= d 47)) (and (fx= cc 47) (fx= d 42)))))
+         (xar-sk-sanitize-blk-loop s (fx+ i 1) n (fx+ i 1) (cons " " (xar-cge-flush s seg (fx+ i 1) acc))))
+        ((fx>= cc 128)
+         (let ((k (xar-utf8-seq-len s i n)))
+           (if (fx> k 0)
+             (xar-sk-sanitize-blk-loop s (fx+ i k) n seg acc)
+             (xar-sk-sanitize-blk-loop s (fx+ i 1) n (fx+ i 1) (cons "?" (xar-cge-flush s seg i acc))))))
+        (t (xar-sk-sanitize-blk-loop s (fx+ i 1) n seg acc))))))
+
+;; Make text safe inside a Swift or Kotlin block comment (where `/*` nests).
+(def xar-sk-sanitize-blk-cmt ((s str)) -> str
+  (xar-sk-sanitize-blk-loop s 0 (len s) 0 nil))
+
+;; Skip a Swift/Kotlin nested `/* ... */` block comment starting right after its opening `/*`.
+(def- xar-sk-skip-blk-cmt ((s str) (i i64) (n i64) (cdepth i64)) -> i64
+  (cond
+    ((or (fx<= cdepth 0) (fx>= i n)) i)
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "/*"))
+     (xar-sk-skip-blk-cmt s (fx+ i 2) n (fx+ cdepth 1)))
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "*/"))
+     (xar-sk-skip-blk-cmt s (fx+ i 2) n (fx- cdepth 1)))
+    (t (xar-sk-skip-blk-cmt s (fx+ i 1) n cdepth))))
+
+;; Index of the first top-level ` /* ` trailing comment outside every `[...]`, `<...>`, and `(...)`
+;; of rendered Swift/Kotlin type `s` (ignoring `->` and nested `/* ... */`), or -1.
+(def- xar-sk-top-cmt ((s str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((and (fx= depth 0) (fx<= (fx+ i 4) n) (string-eq-at s i " /* ")) i)
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "/*"))
+     (xar-sk-top-cmt s (xar-sk-skip-blk-cmt s (fx+ i 2) n 1) n depth))
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "->"))
+     (xar-sk-top-cmt s (fx+ i 2) n depth))
+    ((let ((c (at s i))) (or (fx= c 91) (fx= c 60) (fx= c 40)))
+     (xar-sk-top-cmt s (fx+ i 1) n (fx+ depth 1)))
+    ((let ((c (at s i))) (or (fx= c 93) (fx= c 62) (fx= c 41)))
+     (xar-sk-top-cmt s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0)))
+    (t (xar-sk-top-cmt s (fx+ i 1) n depth))))
+
+;; True when `->` appears at top level (outside `[...]`, `<...>`, `(...)`, and `/* ... */`) in Swift/Kotlin type `s`.
+(def- xar-sk-top-arrow-p ((s str) (i i64) (n i64) (depth i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "/*"))
+     (xar-sk-top-arrow-p s (xar-sk-skip-blk-cmt s (fx+ i 2) n 1) n depth))
+    ((and (fx<= (fx+ i 2) n) (string-eq-at s i "->"))
+     (if (fx= depth 0) t (xar-sk-top-arrow-p s (fx+ i 2) n depth)))
+    ((let ((c (at s i))) (or (fx= c 91) (fx= c 60) (fx= c 40)))
+     (xar-sk-top-arrow-p s (fx+ i 1) n (fx+ depth 1)))
+    ((let ((c (at s i))) (or (fx= c 93) (fx= c 62) (fx= c 41)))
+     (xar-sk-top-arrow-p s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0)))
+    (t (xar-sk-top-arrow-p s (fx+ i 1) n depth))))
+
+;; Insert `?` on a rendered Swift/Kotlin type before any top-level trailing ` /* ... */` comment, avoiding `??`.
+(def xar-sk-make-optional ((inner str)) -> str
+  (let* ((n (len inner))
+         (cp (xar-sk-top-cmt inner 0 n 0))
+         (base (if (fx>= cp 0) (sub inner 0 cp) inner))
+         (tail (if (fx>= cp 0) (sub inner cp n) ""))
+         (blen (len base))
+         (opt (cond
+                ((xar-sk-top-arrow-p base 0 blen 0) (cat "(" base ")?"))
+                ((and (fx> blen 0) (fx= (at base (fx- blen 1)) 63)) base)
+                (t (cat base "?")))))
+    (cat opt tail)))
+
+;; Format a Swift/Kotlin `/* 'a | 'b */` singleton symbol comment with nested `/*` and `*/` neutralized.
+(def xar-sk-sym-cmt (names) -> str
+  (let ((joined (string-join (xar-map-list names (lambda (n) (cat "'" n))) " | ")))
+    (cat " /* " (xar-sk-sanitize-blk-cmt joined) " */")))
+
+;; Pre-scan an AST form list to collect every `(setq sym ...)` target symbol string into a map for mutability checks.
+(def xar-sk-collect-muts (forms acc) -> map
+  (if (not (pairp forms))
+    acc
+    (let ((a (car forms)))
+      (cond
+        ((symbolp a)
+         (cond
+           ((eq a 'quote) acc)
+           ((and (eq a 'setq) (pairp (cdr forms)) (symbolp (cadr forms)))
+            (let* ((s (str (cadr forms)))
+                   (acc1 (if (has acc s) acc (put acc s t))))
+              (xar-sk-collect-muts (cddr forms) acc1)))
+           (t (xar-sk-collect-muts (cdr forms) acc))))
+        ((pairp a)
+         (xar-sk-collect-muts (cdr forms) (xar-sk-collect-muts a acc)))
+        (t (xar-sk-collect-muts (cdr forms) acc))))))
+
+;; Check whether a local symbol is mutated by `setq` in `scope-forms`, using `stbl[key]` as an O(1) fast-path filter.
+(def xar-sk-sym-mut-p (sym scope-forms (key str) stbl) -> bool
+  (if (not (symbolp sym))
+    nil
+    (let ((m (if (null stbl) nil (get stbl key))))
+      (if (null m)
+        (has (xar-sk-collect-muts scope-forms (map)) (str sym))
+        (and (has m (str sym))
+             (has (xar-sk-collect-muts scope-forms (map)) (str sym)))))))
+
+;; ---- Swift Keywords, Identifier Mangling & Scope Helpers ----
+
+;; Return the set of Swift reserved keywords escaped with backticks when used as identifiers.
+(def xar-sw-kw-map () -> map
+  (xar-list-to-set
+    (list "associatedtype" "await" "class" "deinit" "enum" "extension" "fileprivate" "func"
+          "import" "init" "inout" "internal" "let" "open" "operator" "private" "precedencegroup"
+          "protocol" "public" "rethrows" "static" "struct" "subscript" "typealias" "var"
+          "break" "case" "catch" "continue" "default" "defer" "do" "else" "fallthrough"
+          "for" "guard" "if" "in" "repeat" "return" "throw" "switch" "where" "while"
+          "Any" "as" "false" "is" "nil" "self" "Self" "super" "throws" "true" "try")))
+
+;; Ensure a Swift identifier is non-empty, not underscore-only, does not start with a digit, and backtick-escapes keywords.
+(def- xar-sw-fix-head ((s str) kw) -> str
+  (let* ((s1 (if (or (fx= (len s) 0) (xar-go-all-under-p s 0 (len s))) "v_" s))
+         (c0 (at s1 0))
+         (s2 (if (and (fx>= c0 48) (fx<= c0 57)) (cat "_" s1) s1)))
+    (if (has kw s2) (cat "`" s2 "`") s2)))
+
+;; Sanitize each dot-separated segment of a module path into Swift PascalCase namespace segments.
+(def- xar-sw-mod-pascal-segs (segs kw acc) -> str
+  (if (null segs)
+    (bytes-concat (reverse acc))
+    (xar-sw-mod-pascal-segs (cdr segs) kw (cons (xar-sw-pascal-ident (car segs) kw) acc))))
+
+;; Convert a dotted Alien module name into its Swift PascalCase enum namespace identifier.
+(def xar-sw-mod-ns ((mlow str) kw) -> str
+  (xar-sw-mod-pascal-segs (xar-split-dot-loop mlow 0 (len mlow) 0 nil) kw nil))
+
+;; Compute the base lowerCamelCase Swift identifier for a raw symbol, preserving qualified `mod/member` paths.
+(def- xar-sw-sanitize-ident-base ((raw str) kw) -> str
+  (if (equal raw "_")
+    "_"
+    (let* ((n (len raw))
+           (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/")
+                       (fx< (bytes-find-byte raw 0 47) 0))
+                 -1
+                 (xar-last-slash-loop raw 0 n -1))))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
+        (let ((pfx (sub raw 0 sl))
+              (mem (sub raw (fx+ sl 1) n)))
+          (cat (xar-sw-mod-ns (string-downcase pfx) kw) "." (xar-sw-sanitize-ident mem kw)))
+        (xar-sw-fix-head (xar-go-san-loop raw 0 n nil nil) kw)))))
+
+;; Look up the injective mangled Swift identifier via `scache`, `mg:` override, or base camelCase sanitization.
+(def xar-sw-sanitize-ident ((raw str) kw) -> str
+  (if (equal raw "_")
+    "_"
+    (let* ((sc (get kw 'scache))
+           (hit (if (null sc) nil (get sc raw))))
+      (if (not (null hit))
+        hit
+        (let ((mg (get kw (cat "mg: " raw))))
+          (if (not (null mg))
+            mg
+            (xar-sw-sanitize-ident-base raw kw)))))))
+
+;; Convert a raw Alien name into a keyword-safe PascalCase Swift type or generic parameter name.
+(def xar-sw-pascal-ident ((raw str) kw) -> str
+  (xar-sw-fix-head (xar-pascal-loop raw 0 (len raw) t nil) kw))
+
+;; Convert a raw Alien identifier into a clean lowerCamelCase Swift enum case or field name.
+(def xar-sw-member-ident ((raw str) kw) -> str
+  (let ((s (xar-go-san-loop (string-downcase raw) 0 (len raw) nil nil)))
+    (xar-sw-fix-head s kw)))
+
+;; Strip surrounding backticks from a Swift identifier before appending a numeric disambiguation suffix.
+(def- xar-sw-unquote-ident ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx>= n 2) (fx= (at s 0) 96) (fx= (at s (fx- n 1)) 96))
+      (sub s 1 (fx- n 1))
+      s)))
+
+;; Precompute base Swift identifiers and a raw-to-base map in one pass for collision assignment.
+(def- xar-sw-mangle-bases (names kw bases bmap)
+  (if (null names)
+    (values bases bmap)
+    (let* ((raw (car names))
+           (b (xar-sw-sanitize-ident-base raw kw)))
+      (xar-sw-mangle-bases (cdr names) kw (put bases b t) (put bmap raw b)))))
+
+;; Assign unique Swift identifiers across all program symbols while populating the `scache` memo table.
+(def- xar-sw-mangle-assign (names kw bases bmap taken ov scache)
+  (if (null names)
+    (values taken ov scache)
+    (let* ((raw (car names))
+           (b (get bmap raw))
+           (cacheable (fx< (bytes-find-byte raw 0 47) 0)))
+      (if (or (equal raw "_") (not (has taken b)))
+        (xar-sw-mangle-assign (cdr names) kw bases bmap (put taken b raw) ov
+          (if cacheable (put scache raw b) scache))
+        (let* ((stem (xar-sw-unquote-ident b))
+               (cand (xar-mangle-fresh stem 2 taken bases)))
+          (xar-sw-mangle-assign (cdr names) kw bases bmap (put taken cand raw)
+            (put ov (cat "mg: " raw) cand)
+            (if cacheable (put scache raw cand) scache)))))))
+
+;; Build the per-program Swift keyword, `scache`, and injective mangling table.
+(def xar-sw-build-mangle (forms stbl) -> map
+  (let* ((kw00 (put (xar-sw-kw-map) "qm-on" t))
+         (kw0 (xar-top-slash-marks stbl (xar-merge-map kw00 (xar-qual-mods-loop forms (map)))))
+         (names (xar-collect-syms forms nil (map) nil))
+         (taken0 (put (map) "_" t)))
+    (bind (bases bmap) (xar-sw-mangle-bases names kw0 (map) (map))
+      (bind (taken ov scache) (xar-sw-mangle-assign names kw0 bases bmap taken0 (map) (map))
+        (put (xar-mangle-marks (map-keys taken) (xar-merge-map kw0 ov)) 'scache scache)))))
+
+;; Fetch the prebuilt Swift mangling/keyword table from `stbl`, falling back to the base keyword set.
+(def xar-sw-stbl-kw (stbl) -> map
+  (let ((k (if (null stbl) nil (get stbl "__kw_swift"))))
+    (if (null k) (xar-sw-kw-map) k)))
+
+;; Create a fresh Swift lexical scope environment backed by the symbol table's mangling map.
+(def xar-sw-env-empty (stbl)
+  (vec (map) (map) (xar-sw-stbl-kw stbl) nil (map) (map)))
+
+;; Allocate a collision-free Swift local variable name, appending numeric suffixes on shadowing collisions.
+(def xar-sw-env-alloc (raw-sym env)
+  (let* ((raw (if (symbolp raw-sym) (str raw-sym) "_v"))
+         (kw (xar-env-kw env))
+         (base (xar-sw-sanitize-ident raw kw))
+         (rmap (xar-env-rmap env))
+         (used (xar-env-used env))
+         (chosen (if (has used base)
+                   (xar-env-fresh-loop (xar-sw-unquote-ident base) 2 used kw)
+                   base))
+         (nrmap (put rmap raw chosen))
+         (nused (put used chosen t)))
+    (values chosen (vec nrmap nused kw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env)))))
+
+;; Allocate a fresh Swift local name while preserving `_` as the discard wildcard.
+(def xar-sw-env-alloc-wild (raw-sym env)
+  (let ((raw (if (symbolp raw-sym) (str raw-sym) "_")))
+    (if (equal raw "_")
+      (values "_" env)
+      (xar-sw-env-alloc raw-sym env))))
+
+;; Mark sanitized imported symbol names as used in the Swift scope environment.
+(def- xar-sw-add-used-idents (ks kw used)
+  (if (null ks)
+    used
+    (xar-sw-add-used-idents (cdr ks) kw (put used (xar-sw-sanitize-ident (car ks) kw) t))))
+
+;; Update Swift scope aliases and unqualified imports from an `(import ...)` form.
+(def xar-sw-env-apply-import (env f stbl)
+  (if (not (and (pairp (cdr f)) (symbolp (cadr f))))
+    env
+    (let ((tm (string-downcase (str (cadr f)))))
+      (bind (has-al alias has-on onlys)
+        (xar-parse-import-opts (cddr f) nil nil nil nil)
+        (let* ((apfx (if has-al (string-downcase (str alias)) tm))
+               (al0 (xar-env-aliases env))
+               (al1 (put (if (null al0) (map) al0) apfx tm))
+               (uq0 (let ((m (xar-env-unqual env))) (if (null m) (map) m)))
+               (uq1
+                 (cond
+                   ((and has-on (xar-proper-list-p onlys)) (xar-env-add-only uq0 tm onlys))
+                   (has-al uq0)
+                   (t
+                    (let* ((exp-all (if (null stbl) nil (get stbl (cat "__mod_exp_all_" tm))))
+                           (exps (if (null stbl) nil (get stbl (cat "__mod_exps_" tm)))))
+                      (if (and (not exp-all) (not (null exps)))
+                        (xar-env-add-keys uq0 tm (map-keys exps))
+                        (let ((defs (if (null stbl) nil (get stbl (cat "__mod_defs_" tm)))))
+                          (if (null defs) uq0 (xar-env-add-keys uq0 tm (map-keys defs)))))))))
+               (kw (xar-env-kw env))
+               (u1 (xar-sw-add-used-idents (map-keys uq1) kw (xar-env-used env))))
+          (xar-env-with-mod (xar-env-with-used env u1) (xar-env-curmod env) al1 uq1))))))
+
+;; Seed top-level or module-local function names into the Swift rename map so calls resolve cleanly.
+(def- xar-sw-seed-def-names (forms rmap kw)
+  (if (null forms)
+    rmap
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (fx>= (xar-proper-list-len f) 3)
+               (or (and (or (eq (car f) 'def) (eq (car f) 'defun)
+                            (eq (car f) 'def-) (eq (car f) 'defun-local))
+                        (xar-fn-hdr-p (cadr f)))
+                   (and (eq (car f) 'defmacro) (symbolp (cadr f)))))
+        (bind (_fsym raw _tps) (xar-split-fn-hdr (cadr f))
+          (xar-sw-seed-def-names (cdr forms) (put rmap raw (xar-sw-sanitize-ident raw kw)) kw))
+        (xar-sw-seed-def-names (cdr forms) rmap kw)))))
+
+;; Seed a Swift scope environment with definition names in the current top-level or module scope.
+(def xar-sw-env-seed-top-defs (forms env stbl)
+  (let* ((kw (xar-env-kw env))
+         (rm (xar-sw-seed-def-names forms (xar-env-rmap env) kw)))
+    (vec rm (xar-env-used env) kw (xar-env-curmod env) (xar-env-aliases env) (xar-env-unqual env))))
+
+;; Resolve a type or ADT name to its Swift PascalCase identifier, qualifying cross-module references with `ModNs.`.
+(def xar-sw-lookup-pascal ((raw str) env stbl kw) -> str
+  (bind (tmod mem) (xar-resolve-mod-sym raw t env stbl)
+    (if (not (null tmod))
+      (let* ((qlow (cat tmod "/" (string-downcase mem)))
+             (hit (if (null stbl) nil (get stbl (cat "__pascal_" qlow))))
+             (mbase (xar-sw-fix-head (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit) kw))
+             (cm (xar-env-curmod env)))
+        (if (and (not (null cm)) (equal cm tmod))
+          mbase
+          (cat (xar-sw-mod-ns tmod kw) "." mbase)))
+      (let* ((n (len raw))
+             (sl (if (or (equal raw "/") (equal raw "fx/") (equal raw "f64/"))
+                   -1
+                   (xar-last-slash-loop raw 0 n -1))))
+        (if (and (fx> sl 0) (fx< (fx+ sl 1) n)
+                 (xar-qual-prefix-ok raw (sub raw 0 sl) kw)
+                 (not (xar-top-type-p raw stbl)))
+          (let* ((pfx (sub raw 0 sl))
+                 (mem (sub raw (fx+ sl 1) n))
+                 (hit (if (null stbl) nil (get stbl (cat "__pascal_" (string-downcase raw)))))
+                 (mbase (xar-sw-fix-head (if (null hit) (xar-pascal-loop mem 0 (len mem) t nil) hit) kw)))
+            (cat (xar-sw-mod-ns (string-downcase pfx) kw) "." mbase))
+          (let* ((low (string-downcase raw))
+                 (hit (if (null stbl) nil (get stbl (cat "__pascal_" low))))
+                 (base (if (null hit) (xar-pascal-loop raw 0 (len raw) t nil) hit)))
+            (xar-sw-fix-head base kw)))))))
+
+;; Resolve a value/function symbol reference in Swift, honoring locals, module qualifiers, and mangling.
+(def xar-sw-env-lookup ((raw str) env stbl) -> str
+  (let ((hit (get (xar-env-rmap env) raw)))
+    (if hit
+      hit
+      (let ((kw (xar-env-kw env))
+            (cm (xar-env-curmod env)))
+        (bind (tmod mem) (xar-resolve-mod-sym raw nil env stbl)
+          (if (not (null tmod))
+            (if (and (not (null cm)) (equal cm tmod))
+              (xar-sw-sanitize-ident mem kw)
+              (cat (xar-sw-mod-ns tmod kw) "." (xar-sw-sanitize-ident mem kw)))
+            (xar-sw-sanitize-ident raw kw)))))))
+
+;; ---- Swift Gradual Type Translation ----
+
+;; Map a packed Alien primitive vector head name to its Swift element type.
+(def- xar-sw-prim-vec-elem ((hn str)) -> str
+  (cond
+    ((equal hn "f64-vec") "Double")
+    ((equal hn "i64-vec") "Int64")
+    ((equal hn "f32-vec") "Float")
+    ((equal hn "i32-vec") "Int32")
+    ((equal hn "u8-vec") "UInt8")
+    (t "Any")))
+
+;; Translate a list of Alien type expressions into Swift type strings.
+(def xar-sw-render-type-list (tys kw env stbl tpset acc)
+  (if (null tys)
+    (reverse acc)
+    (xar-sw-render-type-list (cdr tys) kw env stbl tpset
+      (cons (xar-sw-render-type-tp (car tys) kw env stbl tpset) acc))))
+
+;; Translate an atomic Alien type symbol into its idiomatic Swift type spelling.
+(def- xar-sw-render-atom-type (ty kw env stbl eff-tp) -> str
+  (bind (isb nm) (xar-strip-bang (string-downcase (str ty)))
+    (let ((raw-sym (if isb (sub (str ty) 1 (len (str ty))) (str ty))))
+      (cond
+        ((and (not (null eff-tp)) (has eff-tp nm))
+         (let ((hit (get eff-tp nm)))
+           (if (stringp hit) hit (xar-sw-pascal-ident nm kw))))
+        ((xar-str-eq2 nm "i64" "fixnum") "Int64")
+        ((equal nm "int") "Int")
+        ((xar-str-eq2 nm "f64" "float") "Double")
+        ((equal nm "f32") "Float")
+        ((xar-str-eq2 nm "bool" "boolean") "Bool")
+        ((or (equal nm "str") (equal nm "string") (equal nm "slice")) "String")
+        ((xar-str-eq2 nm "sym" "symbol") "String")
+        ((equal nm "f64-vec") "[Double]")
+        ((equal nm "i64-vec") "[Int64]")
+        ((equal nm "f32-vec") "[Float]")
+        ((equal nm "i32-vec") "[Int32]")
+        ((equal nm "u8-vec") "[UInt8]")
+        ((or (equal nm "any") (equal nm "val") (equal nm "t") (equal nm "num") (equal nm "number")) "Any")
+        ((or (equal nm "list") (equal nm "vec") (equal nm "vector") (equal nm "pvec") (equal nm "tuple")) "[Any]")
+        ((equal nm "map") "[AnyHashable: Any]")
+        ((equal nm "pair") "(Any, Any)")
+        ((equal nm "pid") "Any /* pid */")
+        ((equal nm "future") "Any /* future */")
+        (t (xar-sw-lookup-pascal raw-sym env stbl kw))))))
+
+;; Translate a compound Alien type form (optional, array, dictionary, tuple, function, union, generic) into Swift.
+(def- xar-sw-render-compound-type (ty kw env stbl tpset eff-tp) -> str
+  (bind (_isb hn) (xar-strip-bang (string-downcase (str (car ty))))
+    (let ((args (xar-strip-eff-type-args (cdr ty) hn stbl (xar-env-to-mod-ctx env))))
+      (cond
+        ((equal hn "?")
+         (let ((inner (if (pairp args) (xar-sw-render-type-tp (car args) kw env stbl tpset) "Any?")))
+           (xar-sk-make-optional inner)))
+        ((or (equal hn "list") (equal hn "vec") (equal hn "pvec"))
+         (let ((elem (if (pairp args) (xar-sw-render-type-tp (car args) kw env stbl tpset) "Any"))
+               (vlen (if (equal hn "list") -1 (xar-vec-tail-len args)))
+               (slen (xar-t12-len-ident
+                       (if (equal hn "list") "" (xar-t12-vec-tail-len-sym args stbl eff-tp)) kw)))
+           (cond
+             ((fx> (len slen) 0) (cat "[" elem "]" (xar-t12-len-cmt-s slen)))
+             ((fx< vlen 0) (cat "[" elem "]"))
+             (t (cat "[" elem "]" (xar-len-cmt vlen))))))
+        ((xar-prim-vec-head-p hn)
+         (let ((vlen (xar-prim-vec-len args))
+               (slen (xar-t12-len-ident (xar-t12-prim-vec-len-sym args stbl eff-tp) kw)))
+           (cond
+             ((fx> (len slen) 0) (cat "[" (xar-sw-prim-vec-elem hn) "]" (xar-t12-len-cmt-s slen)))
+             ((fx< vlen 0) (cat "[" (xar-sw-prim-vec-elem hn) "]"))
+             (t (cat "[" (xar-sw-prim-vec-elem hn) "]" (xar-len-cmt vlen))))))
+        ((equal hn "map")
+         (let ((kt (if (pairp args) (xar-sw-render-type-tp (car args) kw env stbl tpset) "AnyHashable"))
+               (vt (if (and (pairp args) (pairp (cdr args))) (xar-sw-render-type-tp (cadr args) kw env stbl tpset) "Any")))
+           (cat "[" kt ": " vt "]")))
+        ((equal hn "pair")
+         (let ((at (if (pairp args) (xar-sw-render-type-tp (car args) kw env stbl tpset) "Any"))
+               (bt (if (and (pairp args) (pairp (cdr args))) (xar-sw-render-type-tp (cadr args) kw env stbl tpset) "Any")))
+           (cat "(" at ", " bt ")")))
+        ((or (equal hn "tuple") (equal hn "values"))
+         (let ((ts (xar-sw-render-type-list args kw env stbl tpset nil)))
+           (cond
+             ((null ts) "Void")
+             ((null (cdr ts)) (car ts))
+             (t (cat "(" (string-join ts ", ") ")")))))
+        ((xar-str-eq2 hn "fn" "function")
+         (let* ((ps (if (and (pairp args) (xar-proper-list-p (car args)))
+                      (xar-sw-render-type-list (car args) kw env stbl tpset nil)
+                      nil))
+                (rt (if (and (pairp args) (pairp (cdr args)))
+                      (xar-sw-render-type-tp (cadr args) kw env stbl tpset)
+                      "Any")))
+           (cat "(" (string-join ps ", ") ") -> " rt)))
+        ((equal hn "or")
+         (let ((sn (xar-t12-sym-union-names (xar-flatten-or-args args))))
+           (if (not (null sn))
+             (cat "String" (xar-sk-sym-cmt sn))
+             (let ((ts (xar-dedup-strs
+                         (xar-strip-blk-cmts-list
+                           (xar-sw-render-type-list (xar-flatten-or-args args) kw env stbl tpset nil) nil))))
+               (cond
+                 ((null ts) "Any?")
+                 ((null (cdr ts)) (car ts))
+                 (t (cat "Any /* " (xar-sk-sanitize-blk-cmt (string-join ts " | ")) " */")))))))
+        ((equal hn "struct")
+         (if (and (pairp args) (null (cdr args)))
+           (xar-sw-render-type-tp (car args) kw env stbl tpset)
+           "Any?"))
+        ((xar-str-eq2 hn "pid" "future")
+         (if (pairp args)
+           (let ((inner (xar-sk-sanitize-blk-cmt (xar-strip-blk-cmts (xar-sw-render-type-tp (car args) kw env stbl tpset)))))
+             (cat "Any /* " hn "<" inner "> */"))
+           (cat "Any /* " hn " */")))
+        (t
+         (let* ((cname (xar-sw-lookup-pascal (str (car ty)) env stbl kw))
+                (ts (xar-sw-render-type-list args kw env stbl eff-tp nil)))
+           (if (null ts) cname (cat cname "<" (string-join ts ", ") ">"))))))))
+
+;; Translate any Alien gradual type expression into Swift type syntax, preserving Wave-T12/T15 refinements, singletons, records, and projections.
+(def xar-sw-render-type-tp (ty0 kw env stbl tpset) -> str
+  (let ((ty (xar-canon-or-nil-ty ty0))
+        (eff-tp (xar-eff-tpset tpset stbl)))
+    (cond
+      ((xar-t15-record-p ty) (xar-t15-render-record ty "swift" kw env stbl eff-tp))
+      ((xar-t18b-dyn-type-p ty) (xar-t18b-render-dyn-type ty "swift" kw env stbl eff-tp))
+      ((xar-t15-projection-trait ty stbl) (xar-t15-sw-render-projection ty kw env stbl eff-tp))
+      ((xar-t12-sym-lit-p ty) (cat "String" (xar-sk-sym-cmt (list (xar-t12-sym-lit-name ty)))))
+      ((xar-t12-refine-p ty stbl (xar-env-to-mod-ctx env))
+       (cat (xar-sw-render-type-tp (xar-t12-refine-base ty) kw env stbl tpset)
+            " /* " (xar-sk-sanitize-blk-cmt (xar-t12-refine-note ty)) " */"))
+      ((symbolp ty) (xar-sw-render-atom-type ty kw env stbl eff-tp))
+      ((and (pairp ty) (symbolp (car ty))) (xar-sw-render-compound-type ty kw env stbl tpset eff-tp))
+      (t "Any?"))))
+
+;; Translate an Alien type expression into Swift without active generic type parameters.
+(def xar-sw-render-type (ty kw env stbl) -> str
+  (xar-sw-render-type-tp ty kw env stbl nil))
+
+;; ---- Swift Literals, Quotes, Conditions, Operators & Expressions ----
+
+;; Render a Swift integer literal, preserving large values with a comment when outside 64-bit signed range.
+(def xar-sw-int-lit (q) -> str
+  (if (or (> q 9223372036854775807) (< q -9223372036854775808))
+    (cat "\"" (str q) "\" /* BigInt */")
+    (str q)))
+
+;; Render a Swift floating-point literal, mapping NaN and +/-Inf to standard Swift `Double` properties.
+(def xar-sw-f64-lit (x) -> str
+  (let ((t0 (str x)))
+    (cond
+      ((not (f64= x x)) "Double.nan")
+      ((equal t0 "inf") "Double.infinity")
+      ((equal t0 "-inf") "-Double.infinity")
+      (t t0))))
+
+;; Fold reversed element expressions into nested Swift 2-tuples for dotted quoted lists.
+(def- xar-sw-fold-cons (ritems tail-str) -> str
+  (if (null ritems)
+    tail-str
+    (xar-sw-fold-cons (cdr ritems) (cat "(" (car ritems) ", " tail-str ")"))))
+
+;; Render a quoted list as a Swift array literal `[...]`, falling back to nested tuples on dotted tails.
+(def- xar-sw-render-quote-list (xs acc) -> str
+  (cond
+    ((null xs) (xar-fmt-delim "[" "]" (reverse acc) "    " nil 96))
+    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
+     (xar-sw-render-quote-list (cdr xs) (cons (xar-sw-render-quote (car xs)) acc)))
+    (t (xar-sw-fold-cons acc (xar-sw-render-quote xs)))))
+
+;; Render quoted Alien data into idiomatic Swift literals (`nil`, `true`, numbers, strings, arrays).
+(def xar-sw-render-quote (q) -> str
+  (cond
+    ((null q) "nil")
+    ((eq q t) "true")
+    ((numberp q) (xar-sw-int-lit q))
+    ((f64p q) (xar-sw-f64-lit q))
+    ((stringp q) (xar-sw-escape-str q))
+    ((symbolp q) (xar-sw-escape-str (str q)))
+    ((vecp q) (xar-sw-render-quote-list (xar-vec-to-list q) nil))
+    ((pairp q)
+     (if (and (symbolp (car q)) (eq (car q) '__xa_vec_lit))
+       (xar-sw-render-quote-list (cdr q) nil)
+       (xar-sw-render-quote-list q nil)))
+    (t (xar-sw-escape-str (format-sexp q)))))
+
+;; Parenthesize a Swift subexpression when spaces or a leading unary minus could change operator precedence.
+(def xar-sw-wrap-recv ((s str)) -> str
+  (let ((n (len s)))
+    (if (fx= n 0)
+      "nil"
+      (let ((c0 (at s 0))
+            (c1 (at s (fx- n 1))))
+        (if (or (fx= c0 45)
+                (and (xar-str-contains-p s " ")
+                     (not (and (fx= c0 40) (fx= c1 41)))
+                     (not (and (fx= c0 91) (fx= c1 93)))))
+          (cat "(" s ")")
+          s)))))
+
+;; Render a list of expressions into Swift expression strings.
+(def xar-sw-render-expr-list (xs env stbl acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((pairp xs) (xar-sw-render-expr-list (cdr xs) env stbl (cons (xar-sw-render-expr (car xs) env stbl) acc)))
+    (t (reverse (cons (xar-sw-render-expr xs env stbl) acc)))))
+
+;; Render each operand of a Swift boolean condition chain.
+(def- xar-sw-render-cond-list (xs env stbl acc)
+  (if (null xs)
+    (reverse acc)
+    (xar-sw-render-cond-list (cdr xs) env stbl (cons (xar-sw-render-cond (car xs) env stbl) acc))))
+
+;; Check whether an expression statically produces a Swift `Bool` (so conditions avoid bogus `!= nil`).
+(def xar-sw-bool-expr-p (expr env stbl) -> bool
+  (cond
+    ((xar-static-bool-p expr env) t)
+    ((symbolp expr)
+     (and (not (null stbl))
+          (let ((bm (get stbl "__sw_lbools")))
+            (and (not (null bm)) (has bm (xar-sw-env-lookup (str expr) env stbl))))))
+    ((and (pairp expr) (symbolp (car expr)))
+     (let ((hn (str (car expr)))
+           (args (cdr expr)))
+       (cond
+         ((and (equal hn "__xar_t15_call") (pairp args))
+          (let ((rt (nth 5 (car args))))
+            (and (symbolp rt) (xar-str-eq2 (string-downcase (str rt)) "bool" "boolean"))))
+         ((and (xar-str-eq2 hn "has" "map-has") (fx= (xar-proper-list-len args) 2)) t)
+         ((or (equal hn "progn") (equal hn "with-arena"))
+          (and (pairp args) (xar-sw-bool-expr-p (xar-list-last args) env stbl)))
+         ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp args) (pairp (cdr args)))
+          (xar-sw-bool-expr-p (xar-list-last (cdr args)) env stbl))
+         ((and (xar-str-eq2 hn "mv-let" "bind") (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+          (xar-sw-bool-expr-p (xar-list-last (cddr args)) env stbl))
+         ((and (equal hn "if") (fx>= (xar-proper-list-len args) 3))
+          (and (xar-sw-bool-expr-p (cadr args) env stbl) (xar-sw-bool-expr-p (car (cddr args)) env stbl)))
+         ((and (fx= (xar-proper-list-len args) 1) (not (null (xar-sw-prescan-lookup "__sw_preds" hn env stbl))))
+          t)
+         ((not (null (xar-sw-prescan-lookup "__sw_bfns" hn env stbl))) t)
+         (t nil))))
+    (t nil)))
+
+;; Render an expression in Swift boolean context using native `!`, `&&`, `||`, and `!= nil` only for non-booleans.
+(def xar-sw-render-cond (expr env stbl) -> str
+  (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
+         (local (not (null (get (xar-env-rmap env) hn))))
+         (args (if (pairp expr) (cdr expr) nil))
+         (n (xar-proper-list-len args)))
+    (cond
+      ((xar-t18-predicate-p expr) (xar-t18-expr expr env stbl "swift"))
+      ((and (not local) (equal hn "not") (fx= n 1))
+       (let ((inner (car args)))
+         (if (and (pairp inner) (symbolp (car inner)) (equal (str (car inner)) "null")
+                  (fx= (xar-proper-list-len (cdr inner)) 1)
+                  (null (get (xar-env-rmap env) "null")))
+           (cat (xar-sw-wrap-recv (xar-sw-render-expr (cadr inner) env stbl)) " != nil")
+           (cat "!" (xar-sw-wrap-recv (xar-sw-render-cond inner env stbl))))))
+      ((and (not local) (xar-str-eq2 hn "and" "or") (fx>= n 2))
+       (xar-fmt-bin-chain (xar-sw-render-cond-list args env stbl nil)
+         (if (equal hn "and") "&&" "||") "    " 96))
+      (t
+       (let ((s (xar-sw-render-expr expr env stbl)))
+         (if (xar-sw-bool-expr-p expr env stbl) s (cat s " != nil")))))))
+
+;; Map Alien arithmetic, bitwise, and comparison primitives to Swift infix operators.
+(def- xar-sw-infix-op ((hn str))
+  (cond
+    ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")) "+")
+    ((or (equal hn "-") (equal hn "fx-") (equal hn "f64-")) "-")
+    ((or (equal hn "*") (equal hn "fx*") (equal hn "f64*")) "*")
+    ((or (equal hn "/") (equal hn "fx/") (equal hn "f64/")) "/")
+    ((or (equal hn "mod") (equal hn "fxmod")) "%")
+    ((equal hn "fxand") "&")
+    ((equal hn "fxor") "|")
+    ((equal hn "fxxor") "^")
+    ((equal hn "fxshl") "<<")
+    ((equal hn "fxshr") ">>")
+    ((or (equal hn "<") (equal hn "fx<") (equal hn "f64<")) "<")
+    ((or (equal hn "<=") (equal hn "fx<=") (equal hn "f64<=")) "<=")
+    ((or (equal hn ">") (equal hn "fx>") (equal hn "f64>")) ">")
+    ((or (equal hn ">=") (equal hn "fx>=") (equal hn "f64>=")) ">=")
+    ((or (equal hn "=") (equal hn "fx=") (equal hn "f64=") (equal hn "eq") (equal hn "equal")) "==")
+    (t nil)))
+
+;; Check whether a Swift infix operator is a comparison requiring chained `&&` for 3+ operands.
+(def- xar-sw-cmp-op-p ((op str)) -> bool
+  (or (equal op "<") (equal op "<=") (equal op ">") (equal op ">=") (equal op "==")))
+
+;; Expand variadic comparisons into pairwise Swift `&&` conjunctions.
+(def- xar-sw-render-cmp-chain ((op str) vals acc) -> str
+  (if (or (null vals) (null (cdr vals)))
+    (string-join (reverse acc) " && ")
+    (xar-sw-render-cmp-chain op (cdr vals)
+      (cons (cat (car vals) " " op " " (cadr vals)) acc))))
+
+;; Render an infix operand in Swift, parenthesizing nested binary or ternary subexpressions for safe precedence.
+(def- xar-sw-render-infix-arg (arg env stbl) -> str
+  (let ((s (xar-sw-render-expr arg env stbl)))
+    (if (and (pairp arg) (symbolp (car arg))
+             (let ((h (str (car arg))))
+               (or (not (null (xar-sw-infix-op h)))
+                   (xar-str-eq2 h "and" "or")
+                   (equal h "if")
+                   (equal h "null"))))
+      (cat "(" s ")")
+      s)))
+
+;; Render a list of infix operands in Swift with precedence-safe parenthesization.
+(def- xar-sw-render-infix-args (xs env stbl acc)
+  (if (null xs)
+    (reverse acc)
+    (xar-sw-render-infix-args (cdr xs) env stbl (cons (xar-sw-render-infix-arg (car xs) env stbl) acc))))
+
+;; Render an Alien infix call in Swift, handling 0-ary identities, unary negation, and comparison chains.
+(def- xar-sw-render-infix ((hn str) args env stbl) -> str
+  (let ((op (xar-sw-infix-op hn))
+        (n (xar-proper-list-len args)))
+    (cond
+      ((fx= n 0)
+       (cond
+         ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")) "0")
+         ((or (equal hn "*") (equal hn "fx*") (equal hn "f64*")) "1")
+         (t (cat (xar-sw-sanitize-ident hn (xar-env-kw env)) "()"))))
+      ((fx= n 1)
+       (let ((a0 (xar-sw-render-expr (car args) env stbl)))
+         (cond
+           ((or (equal hn "-") (equal hn "fx-") (equal hn "f64-")) (cat "-" (xar-sw-wrap-recv a0)))
+           ((or (equal hn "+") (equal hn "fx+") (equal hn "f64+")
+                (equal hn "*") (equal hn "fx*") (equal hn "f64*")) a0)
+           (t (cat (xar-sw-sanitize-ident hn (xar-env-kw env)) "(" a0 ")")))))
+      ((and (xar-sw-cmp-op-p op) (fx>= n 3))
+       (xar-sw-render-cmp-chain op (xar-sw-render-infix-args args env stbl nil) nil))
+      (t
+       (let ((vals (xar-sw-render-infix-args args env stbl nil)))
+         (string-join vals (cat " " op " ")))))))
+
+;; Pair alternating key/value expressions into Swift `k: v` dictionary literal entries, boxing `nil` for `[AnyHashable: Any]`.
+(def- xar-sw-map-pairs (vals acc)
+  (if (null vals)
+    (reverse acc)
+    (let* ((k (car vals))
+           (v0 (list-head-or (cdr vals) "nil"))
+           (v (if (equal v0 "nil") "Optional<Any>.none as Any" v0))
+           (rem (if (pairp (cdr vals)) (cddr vals) nil)))
+      (xar-sw-map-pairs rem (cons (cat k ": " v) acc)))))
+
+;; Render `(map k1 v1 ...)` as a Swift dictionary literal `[:]` or `[k1: v1, ...]`.
+(def- xar-sw-render-map-expr (args env stbl) -> str
+  (if (null args)
+    "[:]"
+    (xar-fmt-delim "[" "]" (xar-sw-map-pairs (xar-sw-render-expr-list args env stbl nil) nil) "    " nil 96)))
+
+;; Format labeled Swift memberwise struct initializer arguments (`field: value`).
+(def- xar-sw-labeled-args (fnames vals acc) -> str
+  (if (or (null fnames) (null vals))
+    (string-join (reverse acc) ", ")
+    (xar-sw-labeled-args (cdr fnames) (cdr vals) (cons (cat (car fnames) ": " (car vals)) acc))))
+
+;; Build a Swift struct constructor call replacing a single field for `S-with-field` pure updates.
+(def- xar-sw-updater-args (fnames (recv str) (target str) (new-val str) acc) -> str
+  (if (null fnames)
+    (string-join (reverse acc) ", ")
+    (let* ((fn (car fnames))
+           (v (if (equal fn target) new-val (cat recv "." fn))))
+      (xar-sw-updater-args (cdr fnames) recv target new-val (cons (cat fn ": " v) acc)))))
+
+;; Look up a prescanned Swift helper table entry using both module-resolved and bare lowercase keys.
+(def xar-sw-prescan-lookup ((tbl str) (hn str) env stbl)
+  (if (null stbl)
+    nil
+    (let ((m (get stbl tbl)))
+      (if (null m)
+        nil
+        (bind (tmod mem) (xar-resolve-mod-sym hn nil env stbl)
+          (let* ((k1 (if (null tmod) (string-downcase hn) (cat tmod "/" (string-downcase mem))))
+                 (h1 (get m k1)))
+            (if (not (null h1))
+              h1
+              (let* ((cm (xar-env-curmod env))
+                     (h2 (if (null cm) nil (get m (cat cm "/" (string-downcase hn))))))
+                (if (not (null h2)) h2 (get m (string-downcase hn)))))))))))
+
+;; Qualify a prescanned Swift type name with its module enum prefix when referenced from outside that module.
+(def xar-sw-qual-type ((owner-mod any) (tname str) env kw) -> str
+  (let ((cm (xar-env-curmod env)))
+    (if (or (null owner-mod) (and (not (null cm)) (equal cm owner-mod)))
+      tname
+      (cat (xar-sw-mod-ns owner-mod kw) "." tname))))
+
+;; Try rendering a prescanned struct constructor, field accessor, updater, predicate, or ADT constructor in Swift.
+(def- xar-sw-try-struct-or-adt-call ((hn str) args (n i64) env stbl)
+  (let* ((kw (xar-env-kw env))
+         (ctor (xar-sw-prescan-lookup "__sw_ctors" hn env stbl))
+         (acc (if (and (null ctor) (fx= n 1)) (xar-sw-prescan-lookup "__sw_accs" hn env stbl) nil))
+         (upd (if (and (null ctor) (null acc) (fx= n 2)) (xar-sw-prescan-lookup "__sw_upds" hn env stbl) nil))
+         (pred (if (and (null ctor) (null acc) (null upd) (fx= n 1)) (xar-sw-prescan-lookup "__sw_preds" hn env stbl) nil))
+         (vinfo (if (and (null ctor) (null acc) (null upd) (null pred)) (xar-sw-prescan-lookup "__sw_adts" hn env stbl) nil)))
+    (cond
+      ((not (null ctor))
+       (let* ((sname (xar-sw-qual-type (at ctor 0) (at ctor 1) env kw))
+              (fnames (at ctor 2))
+              (vals (xar-sw-render-expr-list args env stbl nil)))
+         (if (fx= (xar-proper-list-len vals) (xar-proper-list-len fnames))
+           (cat sname "(" (xar-sw-labeled-args fnames vals nil) ")")
+           (cat sname "(" (string-join vals ", ") ")"))))
+      ((not (null acc))
+       (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) "." acc))
+      ((not (null upd))
+       (let* ((sname (xar-sw-qual-type (at upd 0) (at upd 1) env kw))
+              (fnames (at upd 2))
+              (target (at upd 3))
+              (recv (xar-sw-render-expr (car args) env stbl))
+              (nval (xar-sw-render-expr (cadr args) env stbl)))
+         (if (and (symbolp (car args)) (fx<= (xar-proper-list-len fnames) 4))
+           (cat sname "(" (xar-sw-updater-args fnames (xar-sw-wrap-recv recv) target nval nil) ")")
+           (cat (xar-sw-env-lookup hn env stbl) "(" recv ", " nval ")"))))
+      ((not (null pred))
+       (cat "(" (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) " is "
+            (xar-sw-qual-type (at pred 0) (at pred 1) env kw) ")"))
+      ((not (null vinfo))
+       (let* ((owner (xar-sw-qual-type (at vinfo 0) (at vinfo 1) env kw))
+              (cname (at vinfo 2))
+              (vals (xar-sw-render-expr-list args env stbl nil)))
+         (if (null vals)
+           (cat owner "." cname)
+           (cat owner "." cname "(" (string-join vals ", ") ")"))))
+      (t nil))))
+
+;; Render a quasiquoted list into a Swift array literal or tuple chain while threading quasiquote depth.
+(def- xar-sw-render-qq-list (xs env stbl (depth i64) acc) -> str
+  (cond
+    ((null xs) (xar-fmt-delim "[" "]" (reverse acc) "    " nil 96))
+    ((pairp xs) (xar-sw-render-qq-list (cdr xs) env stbl depth (cons (xar-sw-render-qq (car xs) env stbl depth) acc)))
+    (t (xar-sw-fold-cons acc (xar-sw-render-qq xs env stbl depth)))))
+
+;; Render a quasiquoted template into Swift data expressions, evaluating `,x` / `,@x` only at depth 1.
+(def xar-sw-render-qq (q env stbl (depth i64)) -> str
+  (cond
+    ((null q) "nil")
+    ((eq q t) "true")
+    ((numberp q) (xar-sw-int-lit q))
+    ((f64p q) (xar-sw-f64-lit q))
+    ((stringp q) (xar-sw-escape-str q))
+    ((symbolp q) (xar-sw-escape-str (str q)))
+    ((vecp q) (xar-sw-render-qq-list (xar-vec-to-list q) env stbl depth nil))
+    ((pairp q)
+     (cond
+       ((and (symbolp (car q)) (eq (car q) 'unquote) (pairp (cdr q)))
+        (if (fx= depth 1)
+          (xar-sw-render-expr (cadr q) env stbl)
+          (cat "[\"unquote\", " (xar-sw-render-qq (cadr q) env stbl (fx- depth 1)) "]")))
+       ((and (symbolp (car q)) (eq (car q) 'unquote-splicing) (pairp (cdr q)))
+        (if (fx= depth 1)
+          (cat "alUnquoteSplice(" (xar-sw-render-expr (cadr q) env stbl) ")")
+          (cat "[\"unquote-splicing\", " (xar-sw-render-qq (cadr q) env stbl (fx- depth 1)) "]")))
+       ((and (symbolp (car q)) (eq (car q) 'quasiquote) (pairp (cdr q)))
+        (cat "[\"quasiquote\", " (xar-sw-render-qq (cadr q) env stbl (fx+ depth 1)) "]"))
+       ((and (symbolp (car q)) (eq (car q) '__xa_vec_lit))
+        (xar-sw-render-qq-list (cdr q) env stbl depth nil))
+       (t (xar-sw-render-qq-list q env stbl depth nil))))
+    (t (xar-sw-escape-str (format-sexp q)))))
+
+;; Wrap a statement-oriented Alien form in a parenthesized Swift immediately invoked closure `({ ... }())`.
+(def xar-sw-render-iife (expr env stbl) -> str
+  (let ((bstr (xar-sw-render-stmts (list expr) "ret" 1 env stbl nil)))
+    (cat "({\n" bstr "}())")))
+
+;; Render a Swift closure expression `{ (params) -> Ret in ... }`, keeping simple 1-expression lambdas inline.
+(def- xar-sw-render-lambda-expr (params rest env stbl) -> str
+  (bind (has-ret raw-ret body) (xar-split-defun-body rest)
+    (bind (pnames ptypes _hr _preqs _uniqs env2) (xar-sw-bind-params params nil env stbl)
+      (bind (ret-ty-expr _hrp _rpred)
+        (if has-ret
+          (xar-split-ret-refinement-tp raw-ret stbl (xar-eff-tpset nil stbl) (xar-env-to-mod-ctx env))
+          (values nil nil nil))
+        (let* ((kw (xar-env-kw env))
+               (pstr (xar-sw-fmt-closure-params pnames ptypes nil))
+               (ret-s (if has-ret (cat " -> " (xar-sw-render-type ret-ty-expr kw env2 stbl)) ""))
+               (hdr (if (and (null pnames) (fx= (len ret-s) 0)) "" (cat "(" pstr ")" ret-s " in")))
+               (b1 (if (null body) (list nil) body)))
+          (if (and (null (cdr b1)) (not (xar-go-compound-form-p (car b1))))
+            (let ((es (xar-sw-render-expr (car b1) env2 stbl)))
+              (if (and (fx< (string-find es "\n" 0) 0) (fx<= (fx+ (len hdr) (len es)) 84))
+                (if (fx= (len hdr) 0) (cat "{ " es " }") (cat "{ " hdr " " es " }"))
+                (cat "{" (if (fx= (len hdr) 0) "" (cat " " hdr)) "\n"
+                     (xar-sw-render-stmts b1 "ret" 1 env2 stbl nil) "}")))
+            (cat "{" (if (fx= (len hdr) 0) "" (cat " " hdr)) "\n"
+                 (xar-sw-render-stmts b1 "ret" 1 env2 stbl nil) "}")))))))
+
+;; Format closure parameter signatures for Swift (`x: Int64, y: String` or bare `x, y` when all untyped).
+(def- xar-sw-fmt-closure-params (pnames ptypes acc) -> str
+  (if (null pnames)
+    (string-join (reverse acc) ", ")
+    (let* ((nm (car pnames))
+           (ty (car ptypes))
+           (entry (if (or (equal ty "Any") (equal ty "Any?")) nm (cat nm ": " ty))))
+      (xar-sw-fmt-closure-params (cdr pnames) (cdr ptypes) (cons entry acc)))))
+
+;; Render Swift collection, string, and conversion builtin expressions, returning nil if unhandled.
+(def- xar-sw-render-std-builtin ((hn str) args (n i64) env stbl)
+  (cond
+    ((xar-str-eq2 hn "and" "or")
+     (cond
+       ((fx= n 0) (if (equal hn "and") "true" "false"))
+       ((fx= n 1) (xar-sw-render-expr (car args) env stbl))
+       (t (xar-fmt-bin-chain (xar-sw-render-cond-list args env stbl nil)
+            (if (equal hn "and") "&&" "||") "    " 96))))
+    ((and (equal hn "not") (fx= n 1)) (xar-sw-render-cond (cons 'not args) env stbl))
+    ((and (equal hn "null") (fx= n 1)) (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) " == nil"))
+    ((or (equal hn "string-append") (equal hn "cat") (equal hn "str-cat"))
+     (let ((vals (xar-sw-render-expr-list args env stbl nil)))
+       (cond ((null vals) "\"\"") ((null (cdr vals)) (car vals)) (t (string-join vals " + ")))))
+    ((and (or (equal hn "str") (equal hn "int->str") (equal hn "number-to-string")) (fx= n 1))
+     (cat "String(" (xar-sw-render-expr (car args) env stbl) ")"))
+    ((and (equal hn "string-to-number") (fx= n 1))
+     (cat "(Int64(" (xar-sw-render-expr (car args) env stbl) ") ?? 0)"))
+    ((and (equal hn "int") (fx= n 1))
+     (cat "Int64(" (xar-sw-render-expr (car args) env stbl) ")"))
+    ((and (equal hn "f64") (fx= n 1))
+     (cat "Double(" (xar-sw-render-expr (car args) env stbl) ")"))
+    ((and (equal hn "cons") (fx= n 2))
+     (cat "(" (xar-sw-render-expr (car args) env stbl) ", " (xar-sw-render-expr (cadr args) env stbl) ")"))
+    ((and (equal hn "car") (fx= n 1)) (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".0"))
+    ((and (equal hn "cdr") (fx= n 1)) (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".1"))
+    ((and (equal hn "list") (fx= n 0)) "[]")
+    ((or (equal hn "list") (equal hn "vec") (equal hn "__xa_vec_lit"))
+     (xar-fmt-delim "[" "]" (xar-sw-render-expr-list args env stbl nil) "    " nil 96))
+    ((and (equal hn "make-map") (fx= n 0)) "[:]")
+    ((equal hn "map") (xar-sw-render-map-expr args env stbl))
+    ((and (or (equal hn "vec-ref") (equal hn "at") (equal hn "i64-vec-ref") (equal hn "f64-vec-ref")
+              (equal hn "i32-vec-ref") (equal hn "f32-vec-ref") (equal hn "u8-vec-ref"))
+          (fx= n 2))
+     (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) "[" (xar-sw-render-expr (cadr args) env stbl) "]"))
+    ((and (or (equal hn "map-get") (equal hn "get")) (fx= n 2))
+     (or (xar-t15-sw-record-get (car args) (cadr args) env stbl)
+         (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) "[" (xar-sw-render-expr (cadr args) env stbl) "]")))
+    ((and (or (equal hn "map-get-or") (equal hn "get-or")) (fx= n 3))
+     (or (xar-t15-sw-record-get-or (car args) (cadr args) (car (cddr args)) env stbl)
+         (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) "[" (xar-sw-render-expr (cadr args) env stbl)
+              ", default: " (xar-sw-render-expr (car (cddr args)) env stbl) "]")))
+    ((and (xar-str-eq2 hn "has" "map-has") (fx= n 2))
+     (cat "(" (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".index(forKey: "
+          (xar-sw-render-expr (cadr args) env stbl) ") != nil)"))
+    ((and (xar-str-eq2 hn "put" "map-put") (fx= n 3))
+     (let* ((v0 (xar-sw-render-expr (car (cddr args)) env stbl))
+            (v (if (equal v0 "nil") "Optional<Any>.none as Any" v0)))
+       (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".merging(["
+            (xar-sw-render-expr (cadr args) env stbl) ": " v "]) { _, new in new }")))
+    ((and (xar-str-eq2 hn "del" "map-del") (fx= n 2))
+     (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".filter { $0.key != "
+          (xar-sw-render-expr (cadr args) env stbl) " }"))
+    ((and (equal hn "map-fold") (fx= n 3))
+     (bind (fn-nm e1) (xar-sw-env-alloc 'mf_fn env)
+       (bind (init-nm e2) (xar-sw-env-alloc 'mf_init e1)
+         (bind (map-nm e3) (xar-sw-env-alloc 'mf_map e2)
+           (bind (acc-nm e4) (xar-sw-env-alloc 'mf_acc e3)
+             (bind (kv-nm _e5) (xar-sw-env-alloc 'mf_kv e4)
+               (cat "({ let " fn-nm " = " (xar-sw-render-expr (car args) env stbl)
+                    "; let " init-nm " = " (xar-sw-render-expr (cadr args) env stbl)
+                    "; let " map-nm " = " (xar-sw-render-expr (car (cddr args)) env stbl)
+                    "; return " map-nm ".reduce(" init-nm ") { " acc-nm ", " kv-nm " in "
+                    fn-nm "(" acc-nm ", " kv-nm ".key, " kv-nm ".value) } }())")))))))
+    ((and (or (equal hn "string-length") (equal hn "vec-len") (equal hn "map-len") (equal hn "length")
+              (equal hn "i64-vec-len") (equal hn "f64-vec-len") (equal hn "i32-vec-len")
+              (equal hn "f32-vec-len") (equal hn "u8-vec-len") (equal hn "len"))
+          (fx= n 1))
+     (cat "Int64(" (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl)) ".count)"))
+    ((and (equal hn "print") (fx>= n 1))
+     (cat "print(" (string-join (xar-sw-render-expr-list args env stbl nil) ", ") ")"))
+    (t nil)))
+
+;; Dispatch symbol-headed call expressions to Swift special forms, builtins, struct/ADT ops, or user calls.
+(def- xar-sw-render-builtin-expr (expr env stbl) -> str
+  (let* ((hd (car expr))
+         (args (cdr expr))
+         (hn (str hd))
+         (n (xar-proper-list-len args)))
+    (cond
+      ((equal hn "__xar_t15_call") (xar-t15-sw-render-call args env stbl))
+      ((equal hn "__xar_t15_generic") (xar-t15-sw-render-generic-call args env stbl))
+      ((equal hn "__xar_t18b_dyn_pack") (xar-t18b-sw-dyn-pack args env stbl))
+      ((equal hn "__xar_t18b_dyn_call") (xar-t18b-sw-dyn-call args env stbl))
+      ((equal hn "__xar_t21_vecop") (xar-t21-render-swift args env stbl))
+      ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
+       (xar-fmt-delim (cat (xar-sw-env-lookup hn env stbl) "(") ")" (xar-sw-render-expr-list args env stbl nil) "    " nil 96))
+      ((equal hn "quote") (if (pairp args) (xar-sw-render-quote (car args)) "nil"))
+      ((equal hn "quasiquote") (if (pairp args) (xar-sw-render-qq (car args) env stbl 1) "nil"))
+      ((and (equal hn "unquote") (fx= n 1)) (xar-sw-render-expr (car args) env stbl))
+      ((and (equal hn "unquote-splicing") (fx= n 1)) (cat "alUnquoteSplice(" (xar-sw-render-expr (car args) env stbl) ")"))
+      ((equal hn "catch-return")
+       (cat "alCatchReturn({\n" (xar-sw-render-stmts (if (null args) (list nil) args) "ret" 1 env stbl nil) "})"))
+      ((equal hn "return-val")
+       (cat "alReturnVal(" (if (null args) "nil" (xar-sw-render-expr (car args) env stbl)) ")"))
+      ((equal hn "->>") (xar-sw-render-expr (xar-desugar-thread args env) env stbl))
+      ((xar-sw-infix-op hn) (xar-sw-render-infix hn args env stbl))
+      ((and (equal hn "if") (fx>= n 2))
+       (let ((c (xar-sw-render-cond (car args) env stbl))
+             (th (xar-sw-render-expr (cadr args) env stbl))
+             (el (if (fx>= n 3) (xar-sw-render-expr (car (cddr args)) env stbl) "nil")))
+         (if (or (xar-str-contains-p c "\n") (xar-str-contains-p th "\n") (xar-str-contains-p el "\n"))
+           (xar-sw-render-iife expr env stbl)
+           (cat "(" c " ? " th " : " el ")"))))
+      ((and (equal hn "funcall") (fx>= n 1))
+       (cat (xar-sw-wrap-recv (xar-sw-render-expr (car args) env stbl))
+            "(" (string-join (xar-sw-render-expr-list (cdr args) env stbl nil) ", ") ")"))
+      ((equal hn "values")
+       (let ((vals (xar-sw-render-expr-list args env stbl nil)))
+         (cond ((null vals) "()") ((null (cdr vals)) (car vals)) (t (cat "(" (string-join vals ", ") ")")))))
+      ((equal hn "lambda")
+       (if (pairp args)
+         (xar-sw-render-lambda-expr (car args) (cdr args) env stbl)
+         (xar-sw-render-lambda-expr nil nil env stbl)))
+      ((equal hn "error")
+       (let ((vals (xar-sw-render-expr-list args env stbl nil)))
+         (cat "fatalError(" (list-head-or vals "\"error\"") ")")))
+      ((or (equal hn "let") (equal hn "par-let") (equal hn "let*")
+           (equal hn "mv-let") (equal hn "bind") (equal hn "progn")
+           (equal hn "with-arena") (equal hn "cond") (equal hn "case")
+           (equal hn "match") (equal hn "recv-match") (equal hn "setq") (equal hn "while"))
+       (xar-sw-render-iife expr env stbl))
+      (t
+       (let ((std (xar-sw-render-std-builtin hn args n env stbl)))
+         (cond
+           ((not (null std)) std)
+           ((xar-t21a-call-p hn env stbl) (xar-t21a-sw-call hn args env stbl))
+           (t
+            (let ((sa (xar-sw-try-struct-or-adt-call hn args n env stbl)))
+              (if (not (null sa))
+                sa
+                (xar-fmt-delim (cat (xar-sw-env-lookup hn env stbl) "(") ")"
+                  (xar-sw-render-expr-list args env stbl nil) "    " nil 96))))))))))
+
+;; Render any Alien expression in value position to an idiomatic Swift expression string.
+(def xar-sw-render-expr (expr env stbl) -> str
+  (cond
+    ((xar-t18-marker-p expr) (xar-t18-expr expr env stbl "swift"))
+    ((null expr) "nil")
+    ((and (eq expr t) (null (get (xar-env-rmap env) "t"))) "true")
+    ((numberp expr) (xar-sw-int-lit expr))
+    ((f64p expr) (xar-sw-f64-lit expr))
+    ((stringp expr) (xar-sw-escape-str expr))
+    ((symbolp expr)
+     (let ((raw (str expr)))
+       (if (null (get (xar-env-rmap env) raw))
+         (let ((vinfo (xar-sw-prescan-lookup "__sw_adts" raw env stbl)))
+           (if (and (not (null vinfo)) (at vinfo 3))
+             (cat (xar-sw-qual-type (at vinfo 0) (at vinfo 1) env (xar-env-kw env)) "." (at vinfo 2))
+             (xar-sw-env-lookup raw env stbl)))
+         (xar-sw-env-lookup raw env stbl))))
+    ((vecp expr)
+     (xar-fmt-delim "[" "]" (xar-sw-render-expr-list (xar-vec-to-list expr) env stbl nil) "    " nil 96))
+    ((pairp expr)
+     (if (symbolp (car expr))
+       (xar-sw-render-builtin-expr expr env stbl)
+       (xar-fmt-delim (cat (xar-sw-wrap-recv (xar-sw-render-expr (car expr) env stbl)) "(") ")"
+         (xar-sw-render-expr-list (cdr expr) env stbl nil) "    " nil 96)))
+    (t "nil")))

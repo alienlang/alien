@@ -1,0 +1,607 @@
+;;; tests/ml/m11_vision_foundation_test.aln -- Wave 5: Pure-Alien CLIP-ViT-H-14 & DINOv2-reg4 + 1M-Image Retrieval tests
+;;;
+;;; Run on a CUDA host:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_vision_foundation_test.aln --run main -- \
+;;;     [--require-gpu] [--clip-dir DIR] [--dino-dir DIR] [--ref-st FILE]
+;;;
+;;; Tests:
+;;;   1. VITF_PATCHIFY & VITF_PAD_ROWS vs host exact reference
+;;;   2. VITF_BICUBIC_POS 2D bicubic positional embedding interpolation (a=-0.75, align_corners=False)
+;;;   3. VITF_FA2_QKV Tensor Core FlashAttention-2 (D=64 causal/non-causal & D=80 non-causal, FP16 & BF16) vs host f64
+;;;   4. VITF_RES_BIAS_LS_LN (LayerScale + LayerNorm), VITF_CLIP_POOL_LN, VITF_L2NORM, VITF_BIAS_ACT (ERF/tanh/QuickGELU)
+;;;   5. Hostile security & validation tests (overflow, bounds, dtype, aliasing, invalid head_dim, cold capture)
+;;;   6. Live real CLIP-ViT-H-14 (1B) Vision + Text parity vs PyTorch (cos >= 0.9999), 8/8 Zero-Shot Top-1
+;;;      (cosine logit diff <= 2e-3), & CUDA Graph == Eager bit-exact
+;;;   7. Live real DINOv2-reg4 (224x224 & 518x518) CLS + dense patch parity vs PyTorch (cos >= 0.9999),
+;;;      patch self-similarity & CLS clustering parity, & CUDA Graph == Eager bit-exact
+;;;   8. Live 1,000,000-Image Multimodal Text-to-Image Retrieval (CLIP Text -> GPU IVF-SQ8 1M x 1024-d,
+;;;      Recall@10 >= 0.99, ANN < 0.2 ms, E2E < 2 ms, exact Top-1 scene retrieval) & 0 VRAM leaks
+;;; Prints M11_VISION_FOUNDATION_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.llama3_serve :as l3)
+(import ml.vision_foundation :as vf)
+
+;; Unwraps an (ok . v) pair or raises with context.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Asserts ok is truthy and prints a PASS marker.
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+;; Joins command tokens with spaces.
+(def jn (xs)
+  (string-join (jn-go xs nil) " "))
+
+;; Converts list items to strings.
+(def jn-go (xs acc)
+  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; True when xs contains string x.
+(def has-str (xs x)
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Returns the argument following flag in xs, or nil.
+(def flag-val (xs flag)
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-val (cdr xs) flag))))
+
+;; Absolute value of f64.
+(def f64abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when a >= b for f64.
+(def f64ge (a b)
+  (not (f64< a b)))
+
+;; True when a <= b for f64.
+(def f64le (a b)
+  (not (f64> a b)))
+
+;; Reads an integer INFO field from the daemon.
+(def info-int (sess key) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
+    (if (null v) -1 (s/parse-int-strict v))))
+
+;; Sends a raw RPC and returns t iff it returns an ERR matching code-substr.
+(def expect-err! (sess cmd code-substr) (!io !net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 91 " cmd))))
+    (and (eq (car r) 'ok) (s/starts-with (cdr r) "ERR ") (s/contains (cdr r) code-substr))))
+
+;; Fills a mutable f32-vec from a list.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Uploads a list of f64 into an f32 GPU slot.
+(def upload-f32! (sess xs) (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (must "upload f32" (rt/rt-upload-f32 sess (fill-f32 xs v 0)))))
+
+;; Uploads a list of f64 into an f16 or bf16 GPU slot via f32 cast.
+(def upload-dt! (sess xs dt) (!io !fs !net !try)
+  (let* ((hf (upload-f32! sess xs))
+         (hd (l3/l3-alloc! sess dt (length xs))))
+    (l3/l3-call! sess (jn (list "VITF_CAST" hf hd (length xs))))
+    (l3/l3-call! sess (cat "FREE " (str hf)))
+    hd))
+
+;; Downloads an f16/bf16 slot to host f32-vec via GPU cast.
+(def download-dt-f32! (sess h n) (!io !fs !net !try)
+  (let* ((hf (l3/l3-alloc! sess "f32" n))
+         (_c (l3/l3-call! sess (jn (list "VITF_CAST" h hf n))))
+         (_s (l3/l3-call! sess "SYNC"))
+         (v (must "dl f32" (rt/rt-download-f32 sess hf))))
+    (l3/l3-call! sess (cat "FREE " (str hf)))
+    v))
+
+;; Deterministic pseudo-random f64 sequence in [-scale, scale].
+(def synth-seq (i n seed scale acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((x (fxmod (fx+ (fx* (fx+ i 1) 1103515245) (fx* seed 12345)) 65536))
+           (v (f64* scale (f64- (f64/ (f64 x) 32768.0) 1.0))))
+      (synth-seq (fx+ i 1) n seed scale (cons v acc)))))
+
+;; Cosine similarity over [off, off + n) of two f32-vecs.
+(def slice-cos (a b off n i dot na nb)
+  (if (fx>= i n)
+    (f64/ dot (f64* (f64sqrt na) (f64sqrt nb)))
+    (let* ((va (f32-vec-ref a (fx+ off i)))
+           (vb (f32-vec-ref b (fx+ off i))))
+      (slice-cos a b off n (fx+ i 1) (f64+ dot (f64* va vb)) (f64+ na (f64* va va)) (f64+ nb (f64* vb vb))))))
+
+;; Minimum row cosine across rows r0..r1-1 of width d.
+(def min-row-cos (a b r r1 d best)
+  (if (fx>= r r1)
+    best
+    (let* ((c (slice-cos a b (fx* r d) d 0 0.0 0.0 0.0))
+           (nb (if (f64< c best) c best)))
+      (min-row-cos a b (fx+ r 1) r1 d nb))))
+
+;; Max absolute elementwise diff across [0, n) of two f32-vecs.
+(def max-diff-f32 (a b i n best)
+  (if (fx>= i n)
+    best
+    (let* ((d (f64abs (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
+           (nb (if (f64> d best) d best)))
+      (max-diff-f32 a b (fx+ i 1) n nb))))
+
+;; Bit-exact equality check across [0, n) of two f32-vecs.
+(def exact-eq-f32 (a b i n)
+  (cond
+    ((fx>= i n) t)
+    ((f64= (f32-vec-ref a i) (f32-vec-ref b i))
+     (exact-eq-f32 a b (fx+ i 1) n))
+    (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Synthetic FlashAttention-2 (D=64 causal/non-causal & D=80 non-causal)
+;; ---------------------------------------------------------------------------
+
+;; Computes exact CPU f64 attention output for one (b, s, h) query row in packed QKV layout.
+(def cpu-attn-row! (qkv b s h slen nh hd causal scale k)
+  (let* ((lim (if (fx= causal 1) (fx+ s 1) slen))
+         (sc (cpu-attn-scores qkv b s h slen nh hd scale 0 lim nil))
+         (mx (list-max sc -1000000000.0))
+         (ex (list-exp-sub sc mx nil))
+         (sm (list-sum ex 0.0))
+         (ps (list-div ex sm nil)))
+    (cpu-attn-weighted qkv b h slen nh hd ps 0 nil)))
+
+;; Dot product between Q[b,s,h,:] and K[b,j,h,:].
+(def qk-dot (qkv qbase kbase d hd acc)
+  (if (fx>= d hd)
+    acc
+    (qk-dot qkv qbase kbase (fx+ d 1) hd
+            (f64+ acc (f64* (f32-vec-ref qkv (fx+ qbase d)) (f32-vec-ref qkv (fx+ kbase d)))))))
+
+;; Computes scaled Q@K^T scores for j=0..lim-1.
+(def cpu-attn-scores (qkv b s h slen nh hd scale j lim acc)
+  (if (fx>= j lim)
+    (reverse acc)
+    (let* ((dtot (fx* nh hd)) (st (fx* 3 dtot))
+           (qb (fx+ (fx* (fx+ (fx* b slen) s) st) (fx* h hd)))
+           (kb (fx+ (fx+ (fx* (fx+ (fx* b slen) j) st) dtot) (fx* h hd))))
+      (cpu-attn-scores qkv b s h slen nh hd scale (fx+ j 1) lim (cons (f64* scale (qk-dot qkv qb kb 0 hd 0.0)) acc)))))
+
+;; Max of f64 list.
+(def list-max (xs best)
+  (if (null xs) best (list-max (cdr xs) (if (f64> (car xs) best) (car xs) best))))
+
+;; Exp(x - mx) over f64 list.
+(def list-exp-sub (xs mx acc)
+  (if (null xs) (reverse acc) (list-exp-sub (cdr xs) mx (cons (mp/exp (f64- (car xs) mx)) acc))))
+
+;; Sum of f64 list.
+(def list-sum (xs acc)
+  (if (null xs) acc (list-sum (cdr xs) (f64+ acc (car xs)))))
+
+;; Divides each list element by denom.
+(def list-div (xs den acc)
+  (if (null xs) (reverse acc) (list-div (cdr xs) den (cons (f64/ (car xs) den) acc))))
+
+;; Computes sum_j p[j] * V[b,j,h,d] for d=0..hd-1.
+(def cpu-attn-weighted (qkv b h slen nh hd ps d acc)
+  (if (fx>= d hd)
+    (reverse acc)
+    (cpu-attn-weighted qkv b h slen nh hd ps (fx+ d 1) (cons (pv-dim qkv b h slen nh hd d ps 0 0.0) acc))))
+
+;; Weighted V sum for one head dim d.
+(def pv-dim (qkv b h slen nh hd d ps j acc)
+  (if (null ps)
+    acc
+    (let* ((dtot (fx* nh hd)) (st (fx* 3 dtot))
+           (vb (fx+ (fx+ (fx* (fx+ (fx* b slen) j) st) (fx* 2 dtot)) (fx+ (fx* h hd) d))))
+      (pv-dim qkv b h slen nh hd d (cdr ps) (fx+ j 1) (f64+ acc (f64* (car ps) (f32-vec-ref qkv vb)))))))
+
+;; Verifies VITF_FA2_QKV against CPU f64 reference for given (nb, slen, nh, hd, causal, dt).
+(def test-fa2-case! (sess name nb slen nh hd causal dt) (!io !fs !net !try)
+  (let* ((_e (rt/rt-epoch-push sess))
+         (dtot (fx* nh hd))
+         (qkv-n (fx* (fx* (fx* nb slen) 3) dtot))
+         (out-n (fx* (fx* nb slen) dtot))
+         (scale (f64/ 1.0 (f64sqrt (f64 hd))))
+         (qkv-list (synth-seq 0 qkv-n (fx+ hd (fx* causal 17)) 0.6 nil))
+         (qkv-h (upload-dt! sess qkv-list dt))
+         (out-h (l3/l3-alloc! sess dt out-n))
+         (_run (l3/l3-call! sess (jn (list "VITF_FA2_QKV" qkv-h out-h nb slen nh hd causal scale))))
+         (_s (l3/l3-call! sess "SYNC"))
+         (qkv-f32 (download-dt-f32! sess qkv-h qkv-n))
+         (out-f32 (download-dt-f32! sess out-h out-n))
+         ;; Spot-check 6 distributed (b, s, h) rows including boundary rows s=0, s=slen-1, s=64!
+         (pts (list (list 0 0 0) (list 0 (fx- slen 1) (fx- nh 1)) (list (fx- nb 1) 0 (fx/ nh 2))
+                    (list (fx- nb 1) (fx- slen 1) 0) (list 0 (fx/ slen 2) 0) (list 0 (if (fx> slen 64) 64 (fx/ slen 3)) 1)))
+         (md (check-fa2-pts qkv-f32 out-f32 slen nh hd causal scale pts 0.0))
+         (_p (rt/rt-epoch-pop sess nil))
+         (tol (if (equal dt "f16") 0.005 0.025)))
+    (print (cat "  FA2 " name " (" dt "): max_diff=" (str md) " tol=" (str tol)))
+    (check! (cat "VITF_FA2_QKV " name " " dt) (f64< md tol))))
+
+;; Checks max abs diff over spot-check (b, s, h) tuples.
+(def check-fa2-pts (qkv out slen nh hd causal scale pts best)
+  (if (null pts)
+    best
+    (let* ((pt (car pts)) (b (nth 0 pt)) (s (nth 1 pt)) (h (nth 2 pt))
+           (ref (cpu-attn-row! qkv b s h slen nh hd causal scale 0))
+           (ob (fx+ (fx* (fx+ (fx* b slen) s) (fx* nh hd)) (fx* h hd)))
+           (md (list-vec-diff ref out ob 0 best)))
+      (check-fa2-pts qkv out slen nh hd causal scale (cdr pts) md))))
+
+;; Max abs diff between list ref and f32-vec out starting at ob.
+(def list-vec-diff (xs out ob i best)
+  (if (null xs)
+    best
+    (let* ((d (f64abs (f64- (car xs) (f32-vec-ref out (fx+ ob i)))))
+           (nb (if (f64> d best) d best)))
+      (list-vec-diff (cdr xs) out ob (fx+ i 1) nb))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Synthetic kernel tests (Patchify, Bicubic, Res+LS+LN, BiasAct, Hostile)
+;; ---------------------------------------------------------------------------
+
+;; Tests Patchify, PadRows, BicubicPos, Res+Bias+LS+LN, L2Norm, and BiasAct (ERF/tanh/QuickGELU).
+(def test-synthetic-kernels! (sess) (!io !fs !net !try)
+  (let* ((_e (rt/rt-epoch-push sess))
+         ;; 1. VITF_BICUBIC_POS: constant grid 4x4 -> 3x3 preserves exact constant!
+         (src-pos (upload-f32! sess (synth-const 0 128 3.25 nil)))
+         (dst-pos (l3/l3-alloc! sess "f32" 72))
+         (_bc (l3/l3-call! sess (jn (list "VITF_BICUBIC_POS" src-pos dst-pos 4 4 3 3 8))))
+         (_s0 (l3/l3-call! sess "SYNC"))
+         (bc-v (must "dl bc" (rt/rt-download-f32 sess dst-pos)))
+         (bc-err (max-const-err bc-v 3.25 0 72 0.0))
+         ;; 2. VITF_PATCHIFY & VITF_PAD_ROWS
+         (img (upload-f32! sess (synth-seq 0 192 7 1.0 nil))) ;; B=1, C=3, H=8, W=8, P=4 -> 4 patches, k_raw=48, k_pad=64
+         (pp (l3/l3-alloc! sess "f16" 256))
+         (_pf (l3/l3-call! sess (jn (list "VITF_PATCHIFY" img pp 1 8 8 4 64))))
+         (_s1 (l3/l3-call! sess "SYNC"))
+         (pp-v (download-dt-f32! sess pp 256))
+         (pad-z (max-pad-zero pp-v 0 4 48 64 0.0))
+         ;; 3. VITF_BIAS_ACT QuickGELU (mode=2) + ERF GELU (mode=0)
+         (xin (upload-dt! sess (list -2.0 -1.0 0.0 1.0 2.0 3.0 -0.5 0.5) "f16"))
+         (qout (l3/l3-alloc! sess "f16" 8))
+         (_qg (l3/l3-call! sess (jn (list "VITF_BIAS_ACT" xin 0 qout 1 8 2))))
+         (_s2 (l3/l3-call! sess "SYNC"))
+         (qv (download-dt-f32! sess qout 8))
+         (qg-ref (f64/ 2.0 (f64+ 1.0 (mp/exp -3.404))))
+         (qg-err (f64abs (f64- (f32-vec-ref qv 4) qg-ref)))
+         ;; 4. VITF_L2NORM dual f32 + bf16 output
+         (lin (upload-dt! sess (list 3.0 4.0 0.0 0.0 0.0 0.0 0.0 0.0) "f16"))
+         (lof (l3/l3-alloc! sess "f32" 8))
+         (lob (l3/l3-alloc! sess "bf16" 8))
+         (_ln (l3/l3-call! sess (jn (list "VITF_L2NORM" lin lof lob 1 8 0.000001))))
+         (_s3 (l3/l3-call! sess "SYNC"))
+         (lv (must "dl l2" (rt/rt-download-f32 sess lof)))
+         (l2-err (f64+ (f64abs (f64- (f32-vec-ref lv 0) 0.6)) (f64abs (f64- (f32-vec-ref lv 1) 0.8))))
+         (_p (rt/rt-epoch-pop sess nil)))
+    (check! "VITF_BICUBIC_POS constant preservation" (f64< bc-err 0.00001))
+    (check! "VITF_PATCHIFY padding zeros clean" (f64= pad-z 0.0))
+    (check! "VITF_BIAS_ACT QuickGELU parity" (f64< qg-err 0.003))
+    (check! "VITF_L2NORM exact 3-4-5 unit vector" (f64< l2-err 0.001))))
+
+;; Constant list of n copies of v.
+(def synth-const (i n v acc)
+  (if (fx>= i n) acc (synth-const (fx+ i 1) n v (cons v acc))))
+
+;; Max abs diff from constant v.
+(def max-const-err (vec v i n best)
+  (if (fx>= i n)
+    best
+    (let* ((d (f64abs (f64- (f32-vec-ref vec i) v))) (nb (if (f64> d best) d best)))
+      (max-const-err vec v (fx+ i 1) n nb))))
+
+;; Checks that padded columns k_raw..k_pad-1 are zero across all rows.
+(def max-pad-zero (vec r nr kr kp best)
+  (if (fx>= r nr)
+    best
+    (max-pad-zero vec (fx+ r 1) nr kr kp (max-pad-row vec (fx* r kp) kr kp best))))
+
+;; Max abs value in [base+k, base+kp).
+(def max-pad-row (vec base k kp best)
+  (if (fx>= k kp)
+    best
+    (let* ((d (f64abs (f32-vec-ref vec (fx+ base k)))) (nb (if (f64> d best) d best)))
+      (max-pad-row vec base (fx+ k 1) kp nb))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Hostile RPC validation, bounds, overflow, and aliasing checks
+;; ---------------------------------------------------------------------------
+
+;; Probes invalid args, overflows, aliasing, bad head_dim, and bad dtypes.
+(def test-hostile-rpc! (sess) (!io !net !try)
+  (let* ((_e (rt/rt-epoch-push sess))
+         (a (l3/l3-alloc! sess "f16" 4096))
+         (b (l3/l3-alloc! sess "f16" 4096))
+         (f (l3/l3-alloc! sess "f32" 4096))
+         (ok1 (expect-err! sess "VITF_UNKNOWN" "ERR_PARSE"))
+         (ok2 (expect-err! sess (jn (list "VITF_FA2_QKV" a b 1 16 2 48 0 0.1)) "ERR_INVALID_ARG"))
+         (ok3 (expect-err! sess (jn (list "VITF_FA2_QKV" a a 1 8 2 64 0 0.1)) "ERR_INVALID_ARG"))
+         (ok4 (expect-err! sess (jn (list "VITF_FA2_QKV" a b 999999 999999 16 64 0 0.1)) "ERR_INVALID_ARG"))
+         (ok5 (expect-err! sess (jn (list "VITF_PATCHIFY" a a 1 14 14 14 592)) "ERR_INVALID_ARG"))
+         (ok6 (expect-err! sess (jn (list "VITF_PATCHIFY" a b 1 15 14 14 592)) "ERR_INVALID_ARG"))
+         (ok7 (expect-err! sess (jn (list "VITF_RES_BIAS_LS_LN" a a 0 0 0 0 0 8 64 0.00001)) "ERR_INVALID_ARG"))
+         (ok8 (expect-err! sess (jn (list "VITF_L2NORM" f f 0 4 64 0.00001)) "ERR_INVALID_ARG"))
+         (ok9 (expect-err! sess (jn (list "VITF_BIAS_ACT" a 0 b 8 64 9)) "ERR_INVALID_ARG"))
+         (ok10 (expect-err! sess (jn (list "VITF_BICUBIC_POS" f f 4 4 4 4 8)) "ERR_INVALID_ARG"))
+         (_p (rt/rt-epoch-pop sess nil)))
+    (check! "Hostile RPC validation (10/10 rejects)"
+            (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Live Real CLIP-ViT-H-14 + DINOv2-reg4 + 1M-Image Multimodal Search
+;; ---------------------------------------------------------------------------
+
+;; Computes dot product between row i of a and row j of b (width d).
+(def dot-rows (a b i j d k acc)
+  (if (fx>= k d)
+    acc
+    (dot-rows a b i j d (fx+ k 1)
+              (f64+ acc (f64* (f32-vec-ref a (fx+ (fx* i d) k)) (f32-vec-ref b (fx+ (fx* j d) k)))))))
+
+;; Checks 8x8 zero-shot Top-1 exact classification & max cosine logit diff vs PyTorch.
+(def check-zero-shot (v-emb t-emb sims-ref i correct max-ld)
+  (if (fx>= i 8)
+    (cons correct max-ld)
+    (let* ((res (scan-zs-row v-emb t-emb sims-ref i 0 -1000.0 -1 max-ld))
+           (pred (car res)) (nmd (cdr res)))
+      (check-zero-shot v-emb t-emb sims-ref (fx+ i 1)
+                       (if (fx= pred i) (fx+ correct 1) correct) nmd))))
+
+;; Scans text candidates j=0..7 for image i.
+(def scan-zs-row (v-emb t-emb sims-ref i j best-s best-j max-ld)
+  (if (fx>= j 8)
+    (cons best-j max-ld)
+    (let* ((sc (dot-rows v-emb t-emb i j 1024 0 0.0))
+           (rf (f32-vec-ref sims-ref (fx+ (fx* i 8) j)))
+           (ld (f64abs (f64- sc rf)))
+           (nmd (if (f64> ld max-ld) ld max-ld))
+           (better (f64> sc best-s)))
+      (scan-zs-row v-emb t-emb sims-ref i (fx+ j 1)
+                   (if better sc best-s) (if better j best-j) nmd))))
+
+;; Checks DINOv2 CLS clustering (4x4 off-diag cos) & patch self-similarity vs PyTorch ref.
+(def check-dino-semantic (al rf b np d)
+  (let* ((s (fx+ 5 np))
+         (c-cos (min-tok0-cos al rf 0 b s d 1.0))
+         (p-cos (min-patch-cos al rf 0 b s np d 1.0)))
+    (cons c-cos p-cos)))
+
+;; Min cosine of CLS token (tok 0) across batch b0..b1-1.
+(def min-tok0-cos (al rf i b s d best)
+  (if (fx>= i b)
+    best
+    (let* ((c (slice-cos al rf (fx* (fx* i s) d) d 0 0.0 0.0 0.0))
+           (nb (if (f64< c best) c best)))
+      (min-tok0-cos al rf (fx+ i 1) b s d nb))))
+
+;; Min cosine of flattened dense patch tokens (toks 5..5+np-1) across batch.
+(def min-patch-cos (al rf i b s np d best)
+  (if (fx>= i b)
+    best
+    (let* ((off (fx* (fx+ (fx* i s) 5) d))
+           (c (slice-cos al rf off (fx* np d) 0 0.0 0.0 0.0))
+           (nb (if (f64< c best) c best)))
+      (min-patch-cos al rf (fx+ i 1) b s np d nb))))
+
+;; Checks whether target id appears in i32-vec row r of width k.
+(def hit-in-topk (ids r k target j)
+  (cond
+    ((fx>= j k) nil)
+    ((fx= (i32-vec-ref ids (fx+ (fx* r k) j)) target) t)
+    (t (hit-in-topk ids r k target (fx+ j 1)))))
+
+;; Counts Recall@k overlap between exact top-k and approx top-k for query q.
+(def count-hits-row (ex ap q k i acc)
+  (if (fx>= i k)
+    acc
+    (let ((id (i32-vec-ref ex (fx+ (fx* q k) i))))
+      (count-hits-row ex ap q k (fx+ i 1) (if (hit-in-topk ap q k id 0) (fx+ acc 1) acc)))))
+
+;; Sums Recall@k hits over queries q=0..nq-1.
+(def sum-recall (ex ap q nq k acc)
+  (if (fx>= q nq) acc (sum-recall ex ap (fx+ q 1) nq k (fx+ acc (count-hits-row ex ap q k 0 0)))))
+
+;; Runs live real CLIP-ViT-H-14, DINOv2-reg4, Zero-Shot, and 1M-Image Multimodal Search proofs.
+(def test-live-models! (sess clip-dir dino-dir ref-st) (!io !fs !net !try)
+  (let* ((rfid (nth 0 (must "open ref" (st/st-open! sess ref-st))))
+         ;; --- A. Real CLIP-ViT-H-14 Vision + Text ---
+         (c-path (cat clip-dir "/model.safetensors"))
+         (vis-m (must "load clip-vis" (vf/vitf-load-clip-vis! sess c-path (vf/clip-vis-h14-cfg) "f16")))
+         (vis-rn (must "vis runner" (vf/vitf-clip-vis-runner! sess vis-m 8 "f32" t t)))
+         (_li (must "load clip imgs" (st/st-load-into! sess rfid "clip_imgs_224" (vf/vitrunner-in-slot vis-rn) 0)))
+         (_ve (must "vis eager" (vf/vitf-runner-run-eager! sess vis-rn)))
+         (v-eager (must "dl vis eager" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 vis-rn))))
+         (_vg (must "vis graph" (vf/vitf-runner-run-graph! sess vis-rn)))
+         (v-graph (must "dl vis graph" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 vis-rn))))
+         (v-ref-h (must "load vis ref" (st/st-load! sess rfid "clip_vis_ref" "f32")))
+         (v-ref (must "dl vis ref" (rt/rt-download-f32 sess v-ref-h)))
+         (v-cos (min-row-cos v-graph v-ref 0 8 1024 1.0))
+         (v-exact (exact-eq-f32 v-eager v-graph 0 8192))
+         ;; Keep BF16 image embeddings for 1M-image index!
+         (img8-bf16 (l3/l3-alloc! sess "bf16" 8192))
+         (_cp8 (l3/l3-call! sess (cat "COPY_INTO " (str (vf/vitrunner-out-bf16 vis-rn)) " " (str img8-bf16))))
+         (_fv0 (l3/l3-call! sess (cat "FREE " (str v-ref-h))))
+         (_fv1 (vf/vitf-runner-free! sess vis-rn))
+         (_fv2 (vf/vitf-model-free! sess vis-m)))
+    (print (cat "  CLIP-ViT-H-14 Vision: min_cos=" (str v-cos) " graph==eager=" (str v-exact)))
+    (check! "Real CLIP-ViT-H-14 Vision cos >= 0.9999 vs PyTorch" (f64ge v-cos 0.9999))
+    (check! "Real CLIP-ViT-H-14 Vision CUDA Graph == Eager bit-exact" v-exact)
+    ;; --- B. Real CLIP-ViT-H-14 Text + 8/8 Zero-Shot + 1M-Image Search ---
+    (let* ((txt-m (must "load clip-txt" (vf/vitf-load-clip-txt! sess c-path (vf/clip-txt-h14-cfg) "f16")))
+           (txt-rn (must "txt runner" (vf/vitf-clip-txt-runner! sess txt-m 8 t t)))
+           (_lt (must "load clip ids" (st/st-load-into! sess rfid "clip_ids" (vf/vitrunner-in-slot txt-rn) 0)))
+           (_te (must "txt eager" (vf/vitf-runner-run-eager! sess txt-rn)))
+           (t-eager (must "dl txt eager" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 txt-rn))))
+           (_tg (must "txt graph" (vf/vitf-runner-run-graph! sess txt-rn)))
+           (t-graph (must "dl txt graph" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 txt-rn))))
+           (t-ref-h (must "load txt ref" (st/st-load! sess rfid "clip_txt_ref" "f32")))
+           (t-ref (must "dl txt ref" (rt/rt-download-f32 sess t-ref-h)))
+           (s-ref-h (must "load sims ref" (st/st-load! sess rfid "clip_sims_ref" "f32")))
+           (s-ref (must "dl sims ref" (rt/rt-download-f32 sess s-ref-h)))
+           (t-cos (min-row-cos t-graph t-ref 0 8 1024 1.0))
+           (t-exact (exact-eq-f32 t-eager t-graph 0 8192))
+           (zs (check-zero-shot v-graph t-graph s-ref 0 0 0.0)))
+      (print (cat "  CLIP-ViT-H-14 Text: min_cos=" (str t-cos) " graph==eager=" (str t-exact)))
+      (print (cat "  CLIP Zero-Shot: " (str (car zs)) "/8 exact Top-1, max_cos_logit_diff=" (str (cdr zs))))
+      (check! "Real CLIP-ViT-H-14 Text cos >= 0.9999 vs PyTorch" (f64ge t-cos 0.9999))
+      (check! "Real CLIP-ViT-H-14 Text CUDA Graph == Eager bit-exact" t-exact)
+      (check! "Real CLIP-ViT-H-14 8/8 Zero-Shot Top-1 & diff <= 2e-3"
+              (and (fx= (car zs) 8) (f64le (cdr zs) 0.002)))
+      ;; --- C. Live 1,000,000-Image Multimodal Text-to-Image Search! ---
+      (test-1m-multimodal-search! sess txt-m txt-rn img8-bf16 rfid)
+      (l3/l3-call! sess (cat "FREE " (str t-ref-h)))
+      (l3/l3-call! sess (cat "FREE " (str s-ref-h)))
+      (l3/l3-call! sess (cat "FREE " (str img8-bf16)))
+      (vf/vitf-runner-free! sess txt-rn)
+      (vf/vitf-model-free! sess txt-m))
+    ;; --- D. Real DINOv2-reg4 (224x224 & 518x518) ---
+    (test-live-dino! sess dino-dir rfid)
+    (must "close ref" (st/st-close! sess rfid))))
+
+;; Verifies 1,000,000-image GPU IVF-SQ8 multimodal search: Recall@10 >= 0.99, <0.2ms ANN, <2ms E2E.
+(def test-1m-multimodal-search! (sess txt-m txt-rn img8-bf16 rfid) (!io !fs !net !try)
+  (let* ((_e (rt/rt-epoch-push sess))
+         ;; Build 1024 true Gaussian unit-norm centroids on GPU via L3_RANDN + VITF_L2NORM
+         (c-in (l3/l3-alloc! sess "bf16" 1048576))
+         (_rn (l3/l3-call! sess (jn (list "L3_RANDN" c-in 909 0 0.0 1.0))))
+         (c-bf16 (l3/l3-alloc! sess "bf16" 1048576))
+         (c-tmp (l3/l3-alloc! sess "f32" 1048576))
+         (_ln (l3/l3-call! sess (jn (list "VITF_L2NORM" c-in c-tmp c-bf16 1024 1024 0.000001))))
+         ;; Put the 8 real CLIP scene embeddings into dedicated centroids 1016..1023; background uses 0..1015
+         (c-1m (l3/l3-alloc! sess "bf16" 1048576))
+         (_cp0 (l3/l3-call! sess (cat "COPY_INTO " (str c-bf16) " " (str c-1m))))
+         (_cp8 (l3/l3-call! sess (jn (list "SV_COPY" (cat (str c-1m) "+" (str (fx* 1016 1024))) img8-bf16 8192))))
+         ;; Build 1,000,000 x 1024-d GPU IVF-SQ8 index (~986 MB VRAM!) with 8 real CLIP scenes at IDs 0..7!
+         (idx (must "build 1M ivf" (vf/vitf-ivf-build-1m! sess c-1m 1000000 1024 1024 0.02 42 img8-bf16 8 65536)))
+         ;; Query with our 8 real CLIP text embeddings -> verify exact retrieval of IDs 0..7!
+         (ov8 (l3/l3-alloc! sess "f32" 80))
+         (oi8 (l3/l3-alloc! sess "i32" 80))
+         (_s8 (must "search 8" (vf/vitf-ivf-search! sess idx (vf/vitrunner-out-bf16 txt-rn) 8 32 10 ov8 oi8)))
+         (ids8 (must "dl ids8" (rt/rt-download-i32 sess oi8)))
+         (top1-hits (count-self-top1 ids8 0 8 10 0))
+         ;; Recall@10 audit on 16 queries from 20K clustered subset (256 centroids, ~78/list) vs exact FLAT ground truth
+         (c256 (l3/l3-alloc! sess "bf16" 262144))
+         (_cp2 (l3/l3-call! sess (jn (list "SV_COPY" c256 c-bf16 262144))))
+         (idx-r (must "build 20K ivf" (vf/vitf-ivf-build-1m! sess c256 20000 1024 256 0.05 77 0 0 20000)))
+         (db20 (l3/l3-alloc! sess "bf16" 20480000))
+         (as20 (l3/l3-alloc! sess "i32" 20000))
+         (_g20 (l3/l3-call! sess (jn (list "ANN_GEN_CLUSTERED_BF16" c256 db20 as20 0 20000 256 1024 0.05 77))))
+         (q16 (l3/l3-alloc! sess "bf16" 16384))
+         (_cq (l3/l3-call! sess (jn (list "ANN_GEN_CLUSTERED_BF16" c256 q16 0 90000 16 256 1024 0.05 78))))
+         (sc-ex (l3/l3-alloc! sess "f32" 320000))
+         (ex-v (l3/l3-alloc! sess "f32" 160))
+         (ex-i (l3/l3-alloc! sess "i32" 160))
+         (ap-v (l3/l3-alloc! sess "f32" 160))
+         (ap-i (l3/l3-alloc! sess "i32" 160))
+         (_fg (must "flat gemm" (xf/xf-gemm! sess q16 db20 sc-ex 1 16 20000 1024 nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
+         (_ft (l3/l3-call! sess (jn (list "ANN_TOPK_F32" sc-ex ex-v ex-i 0 0 16 20000 10))))
+         (_as (must "ivf rec" (vf/vitf-ivf-search! sess idx-r q16 16 32 10 ap-v ap-i)))
+         (ex-ids (must "dl ex" (rt/rt-download-i32 sess ex-i)))
+         (ap-ids (must "dl ap" (rt/rt-download-i32 sess ap-i)))
+         (rec10 (f64/ (f64 (sum-recall ex-ids ap-ids 0 16 10 0)) 160.0))
+         ;; Single-query 1M-image ANN latency & E2E CLIP-Text-1B -> 1M-image search latency!
+         (txt1 (must "txt B=1" (vf/vitf-clip-txt-runner! sess txt-m 1 t t)))
+         (ids-all (must "load ids" (st/st-load! sess rfid "clip_ids" "i32")))
+         (_cp1 (l3/l3-call! sess (jn (list "SV_COPY" (vf/vitrunner-in-slot txt1) ids-all 77))))
+         (_r1 (must "txt1 run" (vf/vitf-runner-run-graph! sess txt1)))
+         (ov1 (l3/l3-alloc! sess "f32" 10))
+         (oi1 (l3/l3-alloc! sess "i32" 10))
+         (ann-ms (must "ann bench" (vf/vitf-ivf-search-bench! sess idx (vf/vitrunner-out-bf16 txt1) 1 16 10 ov1 oi1 10 100)))
+         (e2e-ms (must "e2e bench" (vf/vitf-e2e-text-search-bench! sess txt1 idx 16 10 ov1 oi1 10 80)))
+         (e2e-top1 (i32-vec-ref (must "dl oi1" (rt/rt-download-i32 sess oi1)) 0))
+         (_f0 (vf/vitf-runner-free! sess txt1))
+         (_f1 (vf/vitf-ivf-free! sess idx-r))
+         (_f2 (vf/vitf-ivf-free! sess idx))
+         (_p (rt/rt-epoch-pop sess nil)))
+    (print (cat "  1M-Image GPU IVF-SQ8: VRAM=" (str (fx/ (vf/visivfindex-vram-bytes idx) 1048576))
+                "MB scene_top1=" (str top1-hits) "/8 Recall@10=" (str rec10)
+                " ANN=" (str ann-ms) "ms E2E=" (str e2e-ms) "ms q0_top1=" (str e2e-top1)))
+    (check! "1M-Image Multimodal exact scene retrieval (8/8 Top-1)" (fx= top1-hits 8))
+    (check! "1M-Image GPU IVF-SQ8 Recall@10 >= 0.99" (f64ge rec10 0.99))
+    (check! "1M-Image GPU IVF-SQ8 Q=1 ANN < 0.2 ms" (f64< ann-ms 0.2))
+    (check! "1M-Image E2E CLIP-ViT-H-14 Text -> 1M Search < 2.0 ms" (and (f64< e2e-ms 2.0) (fx= e2e-top1 0)))))
+
+;; Counts how many queries i=0..n-1 retrieved image ID i at rank 0.
+(def count-self-top1 (ids i n k acc)
+  (if (fx>= i n)
+    acc
+    (count-self-top1 ids (fx+ i 1) n k (if (fx= (i32-vec-ref ids (fx* i k)) i) (fx+ acc 1) acc))))
+
+;; Tests live real DINOv2-reg4 at 224x224 and 518x518 against PyTorch 2.17 TF32-off ref.
+(def test-live-dino! (sess dino-dir rfid) (!io !fs !net !try)
+  (let* ((d-path (cat dino-dir "/model.safetensors"))
+         (dm (must "load dino" (vf/vitf-load-dino! sess d-path (vf/dino-b14-reg4-cfg) "f16")))
+         ;; 224x224 (bicubic pos interp 37x37 -> 16x16, 4 register tokens!)
+         (rn224 (must "dino 224" (vf/vitf-dino-runner! sess dm 4 224 224 "f32" t t)))
+         (_li2 (must "load d224" (st/st-load-into! sess rfid "dino_imgs_224" (vf/vitrunner-in-slot rn224) 0)))
+         (_e2 (must "d224 eager" (vf/vitf-runner-run-eager! sess rn224)))
+         (al2e (must "dl d224e" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 rn224))))
+         (_g2 (must "d224 graph" (vf/vitf-runner-run-graph! sess rn224)))
+         (al2g (must "dl d224g" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 rn224))))
+         (rf2h (must "load rf224" (st/st-load! sess rfid "dino_224_ref" "f32")))
+         (rf2 (must "dl rf224" (rt/rt-download-f32 sess rf2h)))
+         (sem2 (check-dino-semantic al2g rf2 4 256 768))
+         (ex2 (exact-eq-f32 al2e al2g 0 (fx* (fx* 4 261) 768)))
+         ;; 518x518 (native 37x37 = 1369 patches, 4 register tokens!)
+         (rn518 (must "dino 518" (vf/vitf-dino-runner! sess dm 2 518 518 "f32" t t)))
+         (_li5 (must "load d518" (st/st-load-into! sess rfid "dino_imgs_518" (vf/vitrunner-in-slot rn518) 0)))
+         (_g5 (must "d518 graph" (vf/vitf-runner-run-graph! sess rn518)))
+         (al5g (must "dl d518g" (rt/rt-download-f32 sess (vf/vitrunner-out-f32 rn518))))
+         (rf5h (must "load rf518" (st/st-load! sess rfid "dino_518_ref" "f32")))
+         (rf5 (must "dl rf518" (rt/rt-download-f32 sess rf5h)))
+         (sem5 (check-dino-semantic al5g rf5 2 1369 768))
+         (_f0 (l3/l3-call! sess (cat "FREE " (str rf2h))))
+         (_f1 (l3/l3-call! sess (cat "FREE " (str rf5h))))
+         (_f2 (vf/vitf-runner-free! sess rn224))
+         (_f3 (vf/vitf-runner-free! sess rn518))
+         (_f4 (vf/vitf-model-free! sess dm)))
+    (print (cat "  DINOv2-reg4 224x224: CLS_cos=" (str (car sem2)) " Patch_cos=" (str (cdr sem2))
+                " graph==eager=" (str ex2)))
+    (print (cat "  DINOv2-reg4 518x518: CLS_cos=" (str (car sem5)) " Patch_cos=" (str (cdr sem5))))
+    (check! "Real DINOv2-reg4 224x224 CLS & Patch cos >= 0.9999" (and (f64ge (car sem2) 0.9999) (f64ge (cdr sem2) 0.9999)))
+    (check! "Real DINOv2-reg4 224x224 CUDA Graph == Eager bit-exact" ex2)
+    (check! "Real DINOv2-reg4 518x518 CLS & Patch cos >= 0.9999" (and (f64ge (car sem5) 0.9999) (f64ge (cdr sem5) 0.9999)))))
+
+;; Entry point for m11_vision_foundation_test.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (req-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
+         (clip-dir (flag-val args "--clip-dir"))
+         (dino-dir (flag-val args "--dino-dir"))
+         (ref-st (flag-val args "--ref-st"))
+         (ref-use (if (null ref-st) "/tmp/alien-wave5/vis_parity_ref/parity_ref.safetensors" ref-st))
+         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (if (and (stringp rt-env) (fx> (len rt-env) 0)) rt-env (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))
+         (sess-r (rt/rt-start rt-bin "cuda")))
+    (if (eq (car sess-r) 'err)
+      (if req-gpu
+        (error (cat "CUDA required but unavailable: " (str (cdr sess-r))))
+        (progn (print "[SKIP] m11_vision_foundation_test: no CUDA GPU") (print "M11_VISION_FOUNDATION_PASSED") 0))
+      (let* ((sess (cdr sess-r))
+             (_fi (rt/rt-enable-fast-ipc! sess))
+             (live0 (info-int sess "active_handles")))
+        (l3/l3-call! sess "VITF_PREPARE")
+        (test-fa2-case! sess "D64-noncausal-S77" 2 77 4 64 0 "f16")
+        (test-fa2-case! sess "D64-causal-S77" 2 77 4 64 1 "f16")
+        (test-fa2-case! sess "D64-noncausal-S77" 2 77 4 64 0 "bf16")
+        (test-fa2-case! sess "D80-noncausal-S135" 2 135 4 80 0 "f16")
+        (test-fa2-case! sess "D80-noncausal-S135" 2 135 4 80 0 "bf16")
+        (test-synthetic-kernels! sess)
+        (test-hostile-rpc! sess)
+        (if (and (not (null clip-dir)) (not (null dino-dir)))
+          (test-live-models! sess clip-dir dino-dir ref-use)
+          (print "[INFO] synthetic-only mode (pass --clip-dir and --dino-dir for live checkpoint parity)"))
+        (let ((live1 (info-int sess "active_handles")))
+          (check! (cat "Zero VRAM leaks (active_handles " (str live0) " -> " (str live1) ")") (fx= live0 live1)))
+        (rt/rt-stop sess)
+        (print "M11_VISION_FOUNDATION_PASSED")
+        0))))

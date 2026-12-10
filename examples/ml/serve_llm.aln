@@ -1,0 +1,703 @@
+;;; examples/ml/serve_llm.aln -- Supervised green-actor HTTP/1.1 + SSE LLM server with
+;;; OpenAI-subset endpoints driven by a real Coordinator Actor: bounded FCFS waiting queue
+;;; (HTTP 429 when full), per-token SSE deltas through the UTF-8 stop-string buffer, idempotent
+;;; acknowledged cancel on client disconnect or stop match, monitor-based cleanup when a handler
+;;; actor dies, live /health counters, and graceful shutdown. A deterministic seeded byte-level
+;;; generator stands in for the model so the self-test needs no alien-ml-rt daemon.
+;;;
+;;; Compile: build/alien --acr -O1 --lib-dir lib --file examples/ml/serve_llm.aln --run xa-cli-main
+
+(import acr_http :as http)
+(import acr_net :as net)
+(import str :as strx)
+(import sjson :as j)
+(import sse :as sse)
+(import ml.sampling :as samp)
+(import ml.infer_openai :as oai)
+
+;; ---------------------------------------------------------------------------
+;; Deterministic byte-level generator (simulates model output)
+;; ---------------------------------------------------------------------------
+
+;; Generates a deterministic pseudo-random token in [3, vocab) given a seed and step.
+(def- det-next-token ((seed i64) (step i64) (vocab i64)) -> i64
+  (let* ((h (fxxor (fx* (fx+ seed step) 2654435761) 1013904223))
+         (h2 (fxxor h (fx/ h 65536)))
+         (tok (fxmod (if (fx< h2 0) (fx- 0 h2) h2) vocab)))
+    (if (fx< tok 3) 3 tok)))
+
+;; Byte-level detokenizer: token id t in [0, 256) is the raw byte t (BPE-style, may split UTF-8).
+(def- byte-detokenize ((ids (list i64))) -> str
+  (byte-detok-loop ids nil))
+
+;; Iterates token ids to build the raw output byte string.
+(def- byte-detok-loop ((ids (list i64)) (acc (list str))) -> str
+  (if (null ids) (bytes-concat (reverse acc))
+    (byte-detok-loop (cdr ids) (cons (bytes-byte (fxand (car ids) 255)) acc))))
+
+;; Returns t iff tok appears in ids.
+(def- member-i64 ((tok i64) (ids (list i64))) -> bool
+  (cond ((null ids) nil) ((fx= tok (car ids)) t) (t (member-i64 tok (cdr ids)))))
+
+;; Deterministic generate: produces up to max-new tokens from a seed, stopping before any eos id.
+(def- generate-tokens ((seed i64) (vocab i64) (eos-ids (list i64)) (max-new i64)
+                       (step i64) (acc (list i64))) -> (pair (list i64) sym)
+  (if (fx>= step max-new)
+    (cons (reverse acc) 'length)
+    (let ((tok (det-next-token seed step vocab)))
+      (if (member-i64 tok eos-ids)
+        (cons (reverse acc) 'stop)
+        (generate-tokens seed vocab eos-ids max-new (fx+ step 1) (cons tok acc))))))
+
+;; ---------------------------------------------------------------------------
+;; Coordinator actor: bounded queue, decode steps, cancel, crash cleanup, stats
+;; ---------------------------------------------------------------------------
+
+;; One generation job owned by the coordinator; reply is the HTTP handler actor streaming it.
+(struct Job
+  (rid i64) (reply pid) (seed i64) (max-new i64) (step i64))
+
+;; Coordinator scheduling state. Counts are always derived from active/waiting, so a duplicate
+;; cancel, a cancel racing completion, or a handler crash can never double-decrement them.
+(struct Coord
+  (active (map i64 Job)) (waiting (list Job)) (monitored (map pid bool))
+  (next-rid i64) (paused bool) (max-active i64) (max-waiting i64)
+  (vocab i64) (eos-ids (list i64)) (completed i64) (cancelled i64) (rejected i64))
+
+;; Returns c with the given scheduling fields replaced and every counter preserved.
+(def- coord-with ((c Coord) (active (map i64 Job)) (waiting (list Job)) (monitored (map pid bool))
+                  (next-rid i64) (paused bool)) -> Coord
+  (make-coord active waiting monitored next-rid paused (coord-max-active c) (coord-max-waiting c)
+              (coord-vocab c) (coord-eos-ids c) (coord-completed c) (coord-cancelled c) (coord-rejected c)))
+
+;; Returns c with its completed/cancelled/rejected counters advanced by the given deltas.
+(def- coord-count ((c Coord) (dc i64) (dx i64) (dr i64)) -> Coord
+  (make-coord (coord-active c) (coord-waiting c) (coord-monitored c) (coord-next-rid c) (coord-paused c)
+              (coord-max-active c) (coord-max-waiting c) (coord-vocab c) (coord-eos-ids c)
+              (fx+ (coord-completed c) dc) (fx+ (coord-cancelled c) dx) (fx+ (coord-rejected c) dr)))
+
+;; Removes the job with rid from a waiting list, returning (found . rest).
+(def- waiting-remove ((ws (list Job)) (rid i64) (acc (list Job))) -> (pair bool (list Job))
+  (cond
+    ((null ws) (cons nil (reverse acc)))
+    ((fx= (job-rid (car ws)) rid) (cons t (append (reverse acc) (cdr ws))))
+    (t (waiting-remove (cdr ws) rid (cons (car ws) acc)))))
+
+;; Keeps the waiting jobs not owned by dead handler pid p.
+(def- waiting-drop-pid ((ws (list Job)) (p pid) (acc (list Job))) -> (list Job)
+  (cond
+    ((null ws) (reverse acc))
+    ((equal (job-reply (car ws)) p) (waiting-drop-pid (cdr ws) p acc))
+    (t (waiting-drop-pid (cdr ws) p (cons (car ws) acc)))))
+
+;; Removes active jobs owned by dead handler pid p, returning (removed-count . active).
+(def- active-drop-pid ((ks (list i64)) (active (map i64 Job)) (p pid) (n i64)) -> (pair i64 (map i64 Job))
+  (cond
+    ((null ks) (cons n active))
+    ((equal (job-reply (get active (car ks))) p)
+     (active-drop-pid (cdr ks) (del active (car ks)) p (fx+ n 1)))
+    (t (active-drop-pid (cdr ks) active p n))))
+
+;; Promotes waiting jobs FCFS into free active slots.
+(def- coord-admit ((c Coord)) -> Coord
+  (let ((ws (coord-waiting c)))
+    (if (or (null ws) (fx>= (len (coord-active c)) (coord-max-active c)))
+      c
+      (coord-admit (coord-with c (put (coord-active c) (job-rid (car ws)) (car ws)) (cdr ws)
+                               (coord-monitored c) (coord-next-rid c) (coord-paused c))))))
+
+;; Accepts a submit into a free slot or the bounded queue (monitoring its handler once), else rejects.
+(def- coord-submit ((c Coord) (reply pid) (seed i64) (max-new i64)) -> Coord (!actors)
+  (let* ((n-active (len (coord-active c)))
+         (n-waiting (length (coord-waiting c))))
+    (if (and (fx>= n-active (coord-max-active c)) (fx>= n-waiting (coord-max-waiting c)))
+      (progn
+        (send reply (list 'rejected))
+        (coord-count c 0 0 1))
+      (let* ((rid (coord-next-rid c))
+             (job (make-job rid reply seed max-new 0))
+             (mon (if (has (coord-monitored c) reply)
+                    (coord-monitored c)
+                    (progn (monitor reply) (put (coord-monitored c) reply t))))
+             (c2 (if (fx< n-active (coord-max-active c))
+                   (coord-with c (put (coord-active c) rid job) (coord-waiting c) mon (fx+ rid 1) (coord-paused c))
+                   (coord-with c (coord-active c) (append (coord-waiting c) (list job)) mon (fx+ rid 1)
+                               (coord-paused c)))))
+        (send reply (list 'accepted rid))
+        c2))))
+
+;; Idempotently cancels rid (running or queued) and acks so the handler can drain stale tokens.
+(def- coord-cancel ((c Coord) (rid i64) (reply pid)) -> Coord (!actors)
+  (let* ((in-active (has (coord-active c) rid))
+         (wr (waiting-remove (coord-waiting c) rid nil))
+         (c2 (coord-admit (coord-with c (if in-active (del (coord-active c) rid) (coord-active c)) (cdr wr)
+                                      (coord-monitored c) (coord-next-rid c) (coord-paused c)))))
+    (send reply (list 'cancel-ack rid))
+    (if (or in-active (car wr)) (coord-count c2 0 1 0) c2)))
+
+;; Drops every job of a handler actor that died (crash, kill, or exit) and frees its slots.
+(def- coord-drop-pid ((c Coord) (p pid)) -> Coord
+  (let* ((ra (active-drop-pid (map-keys (coord-active c)) (coord-active c) p 0))
+         (ws (coord-waiting c))
+         (ws2 (waiting-drop-pid ws p nil))
+         (n (fx+ (car ra) (fx- (length ws) (length ws2))))
+         (mon (if (has (coord-monitored c) p) (del (coord-monitored c) p) (coord-monitored c))))
+    (coord-count (coord-admit (coord-with c (cdr ra) ws2 mon (coord-next-rid c) (coord-paused c))) 0 n 0)))
+
+;; Generates one token for one active job, returning the job's next state or nil once done.
+(def- step-job ((c Coord) (job Job)) -> (? Job) (!actors)
+  (let ((s (job-step job)))
+    (if (fx>= s (job-max-new job))
+      (progn (send (job-reply job) (list 'done (job-rid job) 'length)) nil)
+      (let ((tok (det-next-token (job-seed job) s (coord-vocab c))))
+        (if (member-i64 tok (coord-eos-ids c))
+          (progn (send (job-reply job) (list 'done (job-rid job) 'stop)) nil)
+          (progn
+            (send (job-reply job) (list 'token (job-rid job) tok))
+            (if (fx>= (fx+ s 1) (job-max-new job))
+              (progn (send (job-reply job) (list 'done (job-rid job) 'length)) nil)
+              (make-job (job-rid job) (job-reply job) (job-seed job) (job-max-new job) (fx+ s 1)))))))))
+
+;; Runs one decode step over every active job (one token each), retiring finished jobs.
+(def- coord-step-loop ((c Coord) (ks (list i64)) (active (map i64 Job)) (done i64)) -> Coord (!actors)
+  (if (null ks)
+    (coord-count (coord-admit (coord-with c active (coord-waiting c) (coord-monitored c)
+                                          (coord-next-rid c) (coord-paused c)))
+                 done 0 0)
+    (if-some (nj (step-job c (get active (car ks))))
+      (coord-step-loop c (cdr ks) (put active (car ks) nj) done)
+      (coord-step-loop c (cdr ks) (del active (car ks)) (fx+ done 1)))))
+
+;; Replies to the control message msg, returning the next state or nil after a graceful shutdown.
+(def- coord-handle ((c Coord) msg) -> (? Coord) (!actors)
+  (let ((tag (if (pairp msg) (car msg) nil)))
+    (cond
+      ((eq tag 'submit) (coord-submit c (nth 1 msg) (nth 2 msg) (nth 3 msg)))
+      ((eq tag 'cancel) (coord-cancel c (nth 1 msg) (nth 2 msg)))
+      ((eq tag 'down) (coord-drop-pid c (nth 1 msg)))
+      ((eq tag 'stats)
+       (progn
+         (send (nth 1 msg) (list 'stats (len (coord-active c)) (length (coord-waiting c))
+                                 (coord-completed c) (coord-cancelled c) (coord-rejected c)
+                                 (coord-max-active c)))
+         c))
+      ((or (eq tag 'pause) (eq tag 'resume))
+       (progn
+         (send (nth 1 msg) (list 'ack tag))
+         (coord-with c (coord-active c) (coord-waiting c) (coord-monitored c) (coord-next-rid c)
+                     (eq tag 'pause))))
+      ((eq tag 'shutdown)
+       (progn
+         (shutdown-notify (map-vals-list (coord-active c) (map-keys (coord-active c)) (coord-waiting c)))
+         (send (nth 1 msg) (list 'shutdown-ok (fx+ (len (coord-active c)) (length (coord-waiting c)))))
+         nil))
+      (t c))))
+
+;; Collects the active jobs (in key order) ahead of the waiting jobs.
+(def- map-vals-list ((m (map i64 Job)) (ks (list i64)) (tail (list Job))) -> (list Job)
+  (if (null ks) tail (cons (get m (car ks)) (map-vals-list m (cdr ks) tail))))
+
+;; Tells every handler its job was cancelled by shutdown so no stream hangs open.
+(def- shutdown-notify ((jobs (list Job))) -> bool (!actors)
+  (if (null jobs) t
+    (progn
+      (send (job-reply (car jobs)) (list 'done (job-rid (car jobs)) 'cancelled))
+      (shutdown-notify (cdr jobs)))))
+
+;; Coordinator main loop: while jobs run, drain control messages without blocking before each
+;; decode step; when idle or paused, block on the mailbox.
+(def- coord-loop ((c Coord)) -> sym (!actors)
+  (if (and (not (coord-paused c)) (fx> (len (coord-active c)) 0))
+    (if-some (m (recv-timeout 0))
+      (if-some (c2 (coord-handle c (cdr m))) (coord-loop c2) 'stopped)
+      (coord-loop (coord-step-loop c (map-keys (coord-active c)) (coord-active c) 0)))
+    (if-some (c2 (coord-handle c (recv))) (coord-loop c2) 'stopped)))
+
+;; Spawns a coordinator with max-active decode slots and a max-waiting bounded queue.
+(def- start-coordinator ((max-active i64) (max-waiting i64) (vocab i64) (eos-ids (list i64))) -> pid (!actors)
+  (spawn (lambda () (coord-loop (make-coord (map) nil (map) 1 nil max-active max-waiting vocab eos-ids 0 0 0)))
+         nil))
+
+;; Requests coordinator counters: (list active waiting completed cancelled rejected max-active), or nil.
+(def- coord-stats ((coord pid)) -> (? (list i64)) (!actors)
+  (send coord (list 'stats (self)))
+  (recv-match
+    ((list 'stats a w d x r m) (list a w d x r m))
+    ((:after 5000) nil)))
+
+;; Sends a control message expecting an (ack tag) reply.
+(def- coord-ctl ((coord pid) (tag sym)) -> bool (!actors)
+  (send coord (list tag (self)))
+  (recv-match
+    ((list 'ack tg) :when (eq tg tag) t)
+    ((:after 5000) nil)))
+
+;; ---------------------------------------------------------------------------
+;; HTTP handler side of the coordinator protocol
+;; ---------------------------------------------------------------------------
+
+;; Submits a job, returning its rid, 'full when the bounded queue rejects it, or 'unavailable.
+(def- submit-job ((coord pid) (seed i64) (max-new i64)) -> any (!actors)
+  (send coord (list 'submit (self) seed max-new))
+  (recv-match
+    ((list 'accepted rid) rid)
+    ((list 'rejected) 'full)
+    ((:after 10000) 'unavailable)))
+
+;; Cancels rid and drains its stale token/done messages up to the coordinator's ack, so a
+;; keep-alive connection never carries one request's tokens into the next.
+(def- cancel-and-drain ((coord pid) (rid i64)) -> bool (!actors)
+  (send coord (list 'cancel rid (self)))
+  (drain-job rid))
+
+;; Discards queued messages for rid until the coordinator's cancel ack arrives.
+(def- drain-job ((rid i64)) -> bool (!actors)
+  (recv-match
+    ((list 'token r _tk) :when (fx= r rid) (drain-job rid))
+    ((list 'done r _rs) :when (fx= r rid) (drain-job rid))
+    ((list 'cancel-ack r) :when (fx= r rid) t)
+    ((:after 5000) nil)))
+
+;; Writes one non-empty text delta as an OpenAI SSE chunk; non-streaming (nil st) always succeeds.
+(def- emit-delta ((st any) (kind sym) (rid-str str) (model str) (delta str)) -> bool (!io !actors)
+  (cond
+    ((or (null st) (fx= (len delta) 0)) t)
+    ((eq kind 'chat)
+     (http/acr-http-stream-chunk st (oai/format-chat-sse-chunk rid-str 0 model nil delta nil)))
+    (t (http/acr-http-stream-chunk st (oai/format-completions-sse-chunk rid-str 0 model delta nil)))))
+
+;; Drives one accepted job: feeds each token through the UTF-8 stop buffer, emits safe deltas,
+;; and returns (list text reason completion-tokens); reason is 'disconnect when a write failed.
+(def- run-job ((coord pid) (rid i64) (sb oai/StopBufferState) (st any) (kind sym)
+               (rid-str str) (model str) (acc (list str)) (ctoks i64)) -> (list any) (!io !actors)
+  (recv-match
+    ((list 'token r tok) :when (fx= r rid)
+     (let* ((pr (oai/stop-buffer-push sb (byte-detokenize (list tok))))
+            (sb2 (car pr))
+            (delta (cdr pr))
+            (acc2 (cons delta acc)))
+       (cond
+         ((not (emit-delta st kind rid-str model delta))
+          (progn
+            (cancel-and-drain coord rid)
+            (list (bytes-concat (reverse acc2)) 'disconnect (fx+ ctoks 1))))
+         ((oai/stopbufferstate-stopped sb2)
+          (progn
+            (cancel-and-drain coord rid)
+            (list (bytes-concat (reverse acc2)) 'stop (fx+ ctoks 1))))
+         (t (run-job coord rid sb2 st kind rid-str model acc2 (fx+ ctoks 1))))))
+    ((list 'done r reason) :when (fx= r rid)
+     (let* ((delta (cdr (oai/stop-buffer-flush sb)))
+            (ok (emit-delta st kind rid-str model delta)))
+       (list (bytes-concat (reverse (cons delta acc))) (if ok reason 'disconnect) ctoks)))
+    ((:after 30000)
+     (cancel-and-drain coord rid)
+     (list (bytes-concat (reverse acc)) 'timeout ctoks))))
+
+;; Structural record types for acr_http server and client boundaries.
+(type HttpReq http/HttpReq)
+(type HttpResp (record (:status i64) (:headers (map str str)) (:body str)))
+(type HttpStreamResp http/HttpStreamDone)
+(type HttpHandlerResp (or HttpResp HttpStreamResp))
+(type HttpClientResp (record (:status i64) (:body str) &open))
+(type ServerOpts (record (:read-timeout-ms i64)))
+
+;; Finalizes a chunked stream and returns the acr_http stream-done record.
+(def- stream-end-resp ((st http/HttpStreamHandle)) -> HttpStreamResp (!io !actors)
+  (http/acr-http-stream-end st))
+
+;; Builds a JSON HTTP response record with Content-Type: application/json; charset=utf-8.
+(def- json-resp ((status i64) (body str)) -> HttpResp
+  (map ':status status ':headers (map "content-type" "application/json; charset=utf-8") ':body body))
+
+;; Builds a plain-text HTTP response record with Content-Type: text/plain; charset=utf-8.
+(def- text-resp ((status i64) (body str)) -> HttpResp
+  (map ':status status ':headers (map "content-type" "text/plain; charset=utf-8") ':body body))
+
+;; Writes the remaining SSE frames, stopping at the first failed write and handing the server a
+;; close-only marker, so a broken or partially written stream is never terminated or kept alive.
+(def- send-sse! ((st http/HttpStreamHandle) (frames (list str))) -> HttpStreamResp (!io !actors)
+  (cond
+    ((null frames) (stream-end-resp st))
+    ((http/acr-http-stream-chunk st (car frames)) (send-sse! st (cdr frames)))
+    (t (stream-end-resp (put st ':ok nil)))))
+
+;; Formats a structured OpenAI error response.
+(def- error-resp ((status i64) (msg str) (etype str) (code str)) -> HttpResp
+  (json-resp status (oai/format-error-json msg etype code)))
+
+;; Validates the served model, adapter pin, and response format before any inference or SSE
+;; headers, returning nil or the error response to send (the byte generator cannot honor JSON mode).
+(def- check-model-adapter ((oai-req oai/OpenAiReq) (model-name str)) -> (? HttpResp)
+  (cond
+    ((not (equal (oai/openaireq-model oai-req) model-name))
+     (error-resp 404 (cat "model '" (oai/openaireq-model oai-req) "' does not exist")
+                 "invalid_request_error" "model_not_found"))
+    ((fx> (len (oai/openaireq-adapter-id oai-req)) 0)
+     (error-resp 400 (cat "adapter '" (oai/openaireq-adapter-id oai-req) "' is not loaded")
+                 "invalid_request_error" "adapter_not_found"))
+    ((oai/openaireq-json-mode oai-req)
+     (error-resp 400 "the demo does not support JSON mode" "invalid_request_error" ""))
+    (t nil)))
+
+;; Serves one validated chat or completions request through the coordinator (stream or not).
+(def- serve-completion ((req HttpReq) (coord pid) (model-name str) (kind sym) (oai-req oai/OpenAiReq)
+                        (prompt-str str)) -> HttpHandlerResp (!io !actors)
+  (let* ((max-new (oai/openaireq-max-tokens oai-req))
+         (seed (samp/samplingconfig-seed (oai/openaireq-sampling-cfg oai-req)))
+         (sub (submit-job coord seed max-new)))
+    (cond
+      ((eq sub 'full)
+       (error-resp 429 "server is at capacity: waiting queue full" "rate_limit_exceeded" "queue_full"))
+      ((not (numberp sub))
+       (error-resp 503 "coordinator unavailable" "server_error" "unavailable"))
+      (t
+       (let* ((rid sub)
+              (rid-str (cat (if (eq kind 'chat) "chatcmpl-" "cmpl-") (str rid)))
+              (sb (oai/stop-buffer-init (oai/openaireq-stop-strings oai-req)))
+              (ptoks (len prompt-str)))
+         (if (oai/openaireq-stream oai-req)
+           (let* ((st (http/acr-http-stream-start req 200
+                        (map "content-type" "text/event-stream; charset=utf-8"
+                             "cache-control" "no-cache" "connection" "close")))
+                  (role-ok (if (eq kind 'chat)
+                             (http/acr-http-stream-chunk st
+                               (oai/format-chat-sse-chunk rid-str 0 model-name "assistant" nil nil))
+                             t))
+                  (res (if role-ok
+                         (run-job coord rid sb st kind rid-str model-name nil 0)
+                         (progn (cancel-and-drain coord rid) (list "" 'disconnect 0))))
+                  (reason (car (cdr res))))
+             (if (eq reason 'disconnect)
+               ;; A failed (possibly partial) write: close without a chunk terminator.
+               (stream-end-resp (put st ':ok nil))
+               (let* ((fr (oai/finish-reason-to-str reason))
+                      (done (list (oai/format-sse-done)))
+                      (tail (if (oai/openaireq-include-usage oai-req)
+                              (cons (oai/format-sse-usage-chunk rid-str 0 model-name (eq kind 'chat)
+                                                                ptoks (car (cdr (cdr res))))
+                                    done)
+                              done)))
+                 (send-sse! st (cons (if (eq kind 'chat)
+                                       (oai/format-chat-sse-chunk rid-str 0 model-name nil nil fr)
+                                       (oai/format-completions-sse-chunk rid-str 0 model-name "" fr))
+                                     tail)))))
+           (let* ((res (run-job coord rid sb nil kind rid-str model-name nil 0))
+                  (text (car res))
+                  (fr (oai/finish-reason-to-str (car (cdr res))))
+                  (ctoks (car (cdr (cdr res)))))
+             (if (eq (car (cdr res)) 'timeout)
+               (error-resp 504 "generation timed out" "server_error" "timeout")
+               (json-resp 200
+                 (if (eq kind 'chat)
+                   (oai/format-chat-response-json rid-str 0 model-name text fr ptoks ctoks)
+                   (oai/format-completions-response-json rid-str 0 model-name text fr ptoks ctoks)))))))))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP route handlers
+;; ---------------------------------------------------------------------------
+
+;; Handles GET /health with live coordinator counters (simulated KV blocks are decode slots).
+(def- handle-health ((coord pid)) -> HttpResp (!actors)
+  (if-some (s (coord-stats coord))
+    (json-resp 200 (oai/format-health-json "ok" 1 (nth 0 s) (nth 1 s)
+                                           (fx- (nth 5 s) (nth 0 s)) (nth 5 s)))
+    (error-resp 503 "coordinator unavailable" "server_error" "unavailable")))
+
+;; Handles GET /v1/models returning the model list.
+(def- handle-models ((model-name str)) -> HttpResp
+  (json-resp 200 (oai/format-models-json (list model-name) 0)))
+
+;; Handles POST /v1/chat/completions (non-streaming and streaming).
+(def- handle-chat ((req HttpReq) (body str) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
+  (let ((rp (oai/parse-chat-request body model-name eos-ids)))
+    (if (not (and (pairp rp) (eq (car rp) 'ok)))
+      (error-resp 400 (str (cdr rp)) "invalid_request_error" "")
+      (if-some (bad (check-model-adapter (cdr rp) model-name))
+        bad
+        (serve-completion req coord model-name 'chat (cdr rp)
+                          (oai/format-chat-template 'chatml (oai/openaireq-messages (cdr rp))))))))
+
+;; Handles POST /v1/completions (non-streaming and streaming).
+(def- handle-completions ((req HttpReq) (body str) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
+  (let ((rp (oai/parse-completions-request body model-name eos-ids)))
+    (if (not (and (pairp rp) (eq (car rp) 'ok)))
+      (error-resp 400 (str (cdr rp)) "invalid_request_error" "")
+      (if-some (bad (check-model-adapter (cdr rp) model-name))
+        bad
+        (serve-completion req coord model-name 'completions (cdr rp) (oai/openaireq-prompt (cdr rp)))))))
+
+;; ---------------------------------------------------------------------------
+;; Server setup
+;; ---------------------------------------------------------------------------
+
+;; Dispatches one validated HTTP request record to the matching OpenAI-subset endpoint.
+(def- route-req ((req HttpReq) (coord pid) (model-name str) (eos-ids (list i64))) -> HttpHandlerResp (!io !actors)
+  (match req
+    ((record (:method "GET") (:path "/health") &open)
+     (handle-health coord))
+    ((record (:method "GET") (:path "/v1/models") &open)
+     (handle-models model-name))
+    ((record (:method "POST") (:path "/v1/chat/completions") (:body body) &open)
+     (handle-chat req body coord model-name eos-ids))
+    ((record (:method "POST") (:path "/v1/completions") (:body body) &open)
+     (handle-completions req body coord model-name eos-ids))
+    (_ (text-resp 404 "Not Found"))))
+
+;; ---------------------------------------------------------------------------
+;; Self-test mode
+;; ---------------------------------------------------------------------------
+
+;; Asserts condition is truthy.
+(def- assert-st ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "SELF-TEST FAILED: " name))))
+
+;; GETs path, returning a validated client response record or nil.
+(def- get-http ((port i64) (path str)) -> (? HttpClientResp) !io
+  (http/acr-http-get "127.0.0.1" port path))
+
+;; POSTs body to path, returning a validated client response record or nil.
+(def- post-json ((port i64) (path str) (body str)) -> (? HttpClientResp) !io
+  (http/acr-http-post "127.0.0.1" port path (map "Content-Type" "application/json") body))
+
+;; Returns the HTTP status of a client response record, or -1 when the request failed.
+(def- status-of ((r (? HttpClientResp))) -> i64
+  (match r
+    ((record (:status s) &open) s)
+    (nil -1)))
+
+;; Returns the body of a client response record, or "" when the request failed.
+(def- body-of ((r (? HttpClientResp))) -> str
+  (match r
+    ((record (:body b) &open) b)
+    (nil "")))
+
+;; Reads a nested JSON field path from a raw JSON body (nil on any mismatch).
+(def- json-path ((body str) (path (list any))) -> any
+  (let ((d (j/decode body)))
+    (if (not (eq (car d) 'ok)) nil (json-path-loop (cdr d) path))))
+
+;; Walks path segments (string keys or vector indices) into a decoded JSON value.
+(def- json-path-loop ((v any) (path (list any))) -> any
+  (cond
+    ((null path) v)
+    ((and (stringp (car path)) (mapp v)) (json-path-loop (get-or v (car path) nil) (cdr path)))
+    ((and (numberp (car path)) (vecp v) (fx< (car path) (len v))) (json-path-loop (at v (car path)) (cdr path)))
+    (t nil)))
+
+;; Polls coordinator stats every 20 ms until active/waiting match and the rejected/cancelled counters
+;; reach the given minimums (or attempts run out), returning the last stats seen.
+(def- await-stats ((coord pid) (want-active i64) (want-waiting i64) (min-rejected i64) (min-cancelled i64)
+                   (attempts i64)) -> (? (list i64)) (!actors)
+  (let ((s (coord-stats coord)))
+    (cond
+      ((and (not (null s)) (fx= (nth 0 s) want-active) (fx= (nth 1 s) want-waiting)
+            (fx>= (nth 4 s) min-rejected) (fx>= (nth 3 s) min-cancelled))
+       s)
+      ((fx<= attempts 0) s)
+      (t (progn
+           (recv-timeout 20)
+           (await-stats coord want-active want-waiting min-rejected min-cancelled (fx- attempts 1)))))))
+
+;; Client actor: POSTs body and reports (list 'client-done status body) to parent.
+(def- client-actor ((parent pid) (port i64) (path str) (body str)) -> bool (!io !actors)
+  (let ((r (post-json port path body)))
+    (send parent (list 'client-done (status-of r) (body-of r)))
+    t))
+
+;; Collects n client results as a list of (status . body).
+(def- collect-clients ((n i64) (acc (list any))) -> (list any) (!actors)
+  (if (fx<= n 0) acc
+    (recv-match
+      ((list 'client-done s b) (collect-clients (fx- n 1) (cons (cons s b) acc)))
+      ((:after 20000) (error "SELF-TEST FAILED: client results timed out")))))
+
+;; Counts results with the given status.
+(def- count-status ((rs (list any)) (s i64)) -> i64
+  (cond ((null rs) 0) ((fx= (car (car rs)) s) (fx+ 1 (count-status (cdr rs) s))) (t (count-status (cdr rs) s))))
+
+;; Spawns n client actors POSTing body to path.
+(def- spawn-clients ((n i64) (port i64) (path str) (body str)) -> bool (!io !actors)
+  (if (fx<= n 0) t
+    (let ((me (self)))
+      (spawn (lambda () (client-actor me port path body)) nil)
+      (spawn-clients (fx- n 1) port path body))))
+
+;; Computes the reference (sanitized) completion text for seed/max-new, cut before the first stop.
+(def- reference-text ((seed i64) (max-new i64) (vocab i64) (eos-ids (list i64)) (stop (? str))) -> str
+  (let* ((raw (byte-detokenize (car (generate-tokens seed vocab eos-ids max-new 0 nil))))
+         (idx (if-some (s stop) (string-find raw s 0) -1)))
+    (oai/utf8-sanitize (if (fx>= idx 0) (sub raw 0 idx) raw))))
+
+;; Returns the first lowercase ASCII letter (JSON-safe one-byte stop string) of raw at index >= from, or nil.
+(def- first-printable ((raw str) (from i64)) -> (? str)
+  (cond
+    ((fx>= from (len raw)) nil)
+    ((and (fx>= (byte raw from) 97) (fx<= (byte raw from) 122)) (sub raw from (fx+ from 1)))
+    (t (first-printable raw (fx+ from 1)))))
+
+;; Concatenates choices[0].text across a /v1/completions SSE body; nil when [DONE] never arrived.
+(def- completions-sse-text ((body str)) -> (? str)
+  (completions-sse-loop (strx/split-str body "\n\n") nil nil))
+
+;; Folds "data:" events into the completion text, tracking whether the [DONE] sentinel was seen.
+(def- completions-sse-loop ((evs (list str)) (acc (list str)) (done bool)) -> (? str)
+  (if (null evs)
+    (if done (bytes-concat (reverse acc)) nil)
+    (let ((e (car evs)))
+      (cond
+        ((equal e "data: [DONE]") (completions-sse-loop (cdr evs) acc t))
+        ((strx/starts-with e "data: ")
+         (let ((tx (json-path (sub e 6 (len e)) (list "choices" 0 "text"))))
+           (completions-sse-loop (cdr evs) (if (stringp tx) (cons tx acc) acc) done)))
+        (t (completions-sse-loop (cdr evs) acc done))))))
+
+;; Raw-socket client: sends a streaming request, reads the first bytes, then drops the connection.
+(def- disconnecting-client ((port i64) (body str)) -> bool !io
+  (when-some (fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000))
+    (let* ((wire (cat "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      "Content-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n\r\n" body))
+           (_w (net/acr-tcp-write-opt fd wire 5000))
+           (_r (net/acr-tcp-read-opt fd 512 5000)))
+      (net/acr-tcp-close fd))))
+
+;; Runs the self-test suite on an ephemeral port against a real coordinator.
+(def- run-self-test! () -> i64 (!io !fs !net !actors !exec !try)
+  (print "serve_llm self-test: starting coordinator + HTTP/SSE server on ephemeral port...")
+  (let* ((model-name "test-model")
+         (vocab 256)
+         (eos-ids (list 2))
+         (max-active 2)
+         (max-waiting 2)
+         (coord (start-coordinator max-active max-waiting vocab eos-ids))
+         ((opts ServerOpts) (map ':read-timeout-ms 5000))
+         (srv (http/acr-http-start 0
+                (lambda ((req HttpReq)) -> HttpHandlerResp
+                  (route-req req coord model-name eos-ids))
+                opts))
+         (port (http/acr-http-port srv)))
+    (print (cat "  listening on port " (str port)))
+    ;; /health (200 JSON with live counters)
+    (let ((r1 (get-http port "/health")))
+      (assert-st "health 200" (fx= (status-of r1) 200))
+      (assert-st "health has free_kv_blocks" (strx/contains (body-of r1) "free_kv_blocks"))
+      (print "  [OK] /health"))
+    ;; /v1/models
+    (let ((r2 (get-http port "/v1/models")))
+      (assert-st "models 200" (and (fx= (status-of r2) 200) (strx/contains (body-of r2) "test-model")))
+      (print "  [OK] /v1/models"))
+    ;; /v1/completions byte-matches the deterministic reference
+    (let* ((r3 (post-json port "/v1/completions"
+                 "{\"model\":\"test-model\",\"prompt\":\"hello world\",\"max_tokens\":24,\"seed\":42}"))
+           (txt (json-path (body-of r3) (list "choices" 0 "text"))))
+      (assert-st "completions 200" (fx= (status-of r3) 200))
+      (assert-st "completions text == reference" (equal txt (reference-text 42 24 vocab eos-ids nil)))
+      (assert-st "completions usage" (fx= (json-path (body-of r3) (list "usage" "completion_tokens")) 24))
+      (print "  [OK] /v1/completions (non-streaming, reference byte-match)"))
+    ;; chat non-streaming vs streaming byte-match over raw byte tokens (UTF-8 never split)
+    (let* ((chat-body "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":40,\"seed\":7}")
+           (stream-body "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"max_tokens\":40,\"seed\":7,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+           (r4 (post-json port "/v1/chat/completions" chat-body))
+           (r5 (post-json port "/v1/chat/completions" stream-body))
+           (ns-text (json-path (body-of r4) (list "choices" 0 "message" "content")))
+           (rsse (sse/parse-openai-stream (body-of r5))))
+      (assert-st "chat 200" (fx= (status-of r4) 200))
+      (assert-st "stream 200" (fx= (status-of r5) 200))
+      (assert-st "SSE parse ok ([DONE] seen)" (car rsse))
+      (assert-st "SSE content byte-matches non-streaming" (equal (car (cdr rsse)) ns-text))
+      (assert-st "chat text == reference" (equal ns-text (reference-text 7 40 vocab eos-ids nil)))
+      (assert-st "SSE usage chunk" (strx/contains (body-of r5) "\"completion_tokens\":40"))
+      (assert-st "unique ids" (not (equal (json-path (body-of r4) (list "id"))
+                                          (json-path (body-of r5) (list "id")))))
+      (print "  [OK] /v1/chat/completions (streaming SSE byte-match + usage, unique ids)"))
+    ;; stop strings are honored (stripped, finish_reason stop) in both modes
+    (let* ((raw (byte-detokenize (car (generate-tokens 11 vocab eos-ids 64 0 nil))))
+           (stop-opt (first-printable raw 4))
+           (_s (assert-st "stop candidate exists" (not (null stop-opt))))
+           (stop (if (null stop-opt) "" stop-opt))
+           (expect (reference-text 11 64 vocab eos-ids stop))
+           ;; One byte per token: the stop completes on token string-find + 1, which usage must count.
+           (stop-toks (fx+ (string-find raw stop 0) 1))
+           (cbody (cat "{\"model\":\"test-model\",\"prompt\":\"p\",\"max_tokens\":64,\"seed\":11,\"stop\":[\"" stop "\"]"))
+           (hbody (cat "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"p\"}],\"max_tokens\":64,\"seed\":11,\"stop\":[\"zz\",\"" stop "\"]"))
+           (r6 (post-json port "/v1/completions" (cat cbody "}")))
+           (r7 (post-json port "/v1/completions" (cat cbody ",\"stream\":true,\"stream_options\":{\"include_usage\":true}}")))
+           (r8 (post-json port "/v1/chat/completions" (cat hbody ",\"stream\":true}")))
+           (s8 (sse/parse-openai-stream (body-of r8))))
+      (assert-st "stop 200" (and (fx= (status-of r6) 200) (fx= (status-of r7) 200) (fx= (status-of r8) 200)))
+      (assert-st "stop text stripped" (equal (json-path (body-of r6) (list "choices" 0 "text")) expect))
+      (assert-st "stop finish_reason" (equal (json-path (body-of r6) (list "choices" 0 "finish_reason")) "stop"))
+      (assert-st "completions stop stream byte-match" (equal (completions-sse-text (body-of r7)) expect))
+      (assert-st "completions stop stream finish_reason" (strx/contains (body-of r7) "\"finish_reason\":\"stop\""))
+      (assert-st "completions stop stream usage" (strx/contains (body-of r7) (cat "\"completion_tokens\":" (str stop-toks))))
+      (assert-st "chat stop stream parse" (car s8))
+      (assert-st "chat stop stream byte-match" (equal (car (cdr s8)) expect))
+      (print "  [OK] stop strings stripped with finish_reason stop and usage (streaming + non-streaming)"))
+    ;; hostile requests: 400/404, never a dropped connection
+    (assert-st "bad json 400" (fx= (status-of (post-json port "/v1/chat/completions" "{bad json}")) 400))
+    (assert-st "n:2 400" (fx= (status-of (post-json port "/v1/chat/completions"
+                                           "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":2}")) 400))
+    (assert-st "bigint max_tokens 400" (fx= (status-of (post-json port "/v1/completions"
+                                                         "{\"prompt\":\"hi\",\"max_tokens\":99999999999999999999999}")) 400))
+    (assert-st "bigint seed 400" (fx= (status-of (post-json port "/v1/completions"
+                                                   "{\"prompt\":\"hi\",\"seed\":-99999999999999999999999}")) 400))
+    (assert-st "unknown model 404" (fx= (status-of (post-json port "/v1/completions"
+                                                     "{\"model\":\"../../etc/passwd\",\"prompt\":\"hi\"}")) 404))
+    (assert-st "adapter traversal 400" (fx= (status-of (post-json port "/v1/completions"
+                                                         "{\"prompt\":\"hi\",\"adapter_id\":\"../x\"}")) 400))
+    (assert-st "unloaded adapter 400" (fx= (status-of (post-json port "/v1/completions"
+                                                        "{\"prompt\":\"hi\",\"adapter_id\":\"tenant-b\"}")) 400))
+    (assert-st "JSON mode 400" (fx= (status-of (post-json port "/v1/completions"
+                                                 "{\"prompt\":\"hi\",\"response_format\":{\"type\":\"json_object\"}}")) 400))
+    (assert-st "usage without stream 400" (fx= (status-of (post-json port "/v1/completions"
+                                                            "{\"prompt\":\"hi\",\"stream_options\":{\"include_usage\":true}}")) 400))
+    (print "  [OK] hostile 400/404 (bad JSON, n:2, BigInt params, unknown model, adapter traversal/unloaded, JSON mode, usage without stream)")
+    ;; bounded queue: exactly max-active + max-waiting accepted, the next request gets 429
+    (let* ((cap (fx+ max-active max-waiting))
+           (_p (assert-st "pause" (coord-ctl coord 'pause)))
+           (body "{\"prompt\":\"q\",\"max_tokens\":8,\"seed\":5}")
+           (_c (spawn-clients cap port "/v1/completions" body))
+           (s1 (await-stats coord max-active max-waiting 0 0 250))
+           (_q (assert-st "queue filled to capacity" (and (not (null s1)) (fx= (nth 0 s1) max-active)
+                                                          (fx= (nth 1 s1) max-waiting))))
+           (r429 (post-json port "/v1/completions" body))
+           (_r (assert-st "429 when queue full" (fx= (status-of r429) 429)))
+           (_u (assert-st "resume" (coord-ctl coord 'resume)))
+           (rs (collect-clients cap nil)))
+      (assert-st "all queued requests complete 200" (fx= (count-status rs 200) cap))
+      (print (cat "  [OK] bounded queue: " (str cap) " accepted, request " (str (fx+ cap 1)) " -> 429")))
+    ;; client disconnect mid-stream cancels the job (no leaked slot)
+    (let* ((stats0 (coord-stats coord))
+           (_d (disconnecting-client port "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":60000,\"seed\":3,\"stream\":true}"))
+           (s2 (await-stats coord 0 0 0 (fx+ (nth 3 stats0) 1) 500)))
+      (assert-st "disconnect cancelled job" (and (not (null s2)) (fx= (nth 0 s2) 0) (fx= (nth 1 s2) 0)
+                                                 (fx>= (nth 3 s2) (fx+ (nth 3 stats0) 1))))
+      (print "  [OK] client disconnect mid-stream -> :cancel, active_reqs back to 0"))
+    ;; /health reports live counters back at zero
+    (let* ((rh (get-http port "/health")))
+      (assert-st "post-test health 200" (fx= (status-of rh) 200))
+      (assert-st "active_reqs == 0" (fx= (json-path (body-of rh) (list "active_requests")) 0))
+      (assert-st "waiting == 0" (fx= (json-path (body-of rh) (list "waiting_requests")) 0))
+      (print "  [OK] /health reports active_requests == 0, waiting_requests == 0"))
+    ;; a handler actor killed mid-request (server stop) is cleaned up via its monitor
+    (let* ((_p2 (assert-st "pause2" (coord-ctl coord 'pause)))
+           (_c2 (spawn-clients 1 port "/v1/completions" "{\"prompt\":\"q\",\"max_tokens\":8,\"seed\":9}"))
+           (s3 (await-stats coord 1 0 0 0 250))
+           (_a (assert-st "job active before stop" (and (not (null s3)) (fx= (nth 0 s3) 1))))
+           (_st (http/acr-http-stop srv))
+           (s4 (await-stats coord 0 0 0 0 250)))
+      (assert-st "killed handler's job dropped" (and (not (null s4)) (fx= (nth 0 s4) 0) (fx= (nth 1 s4) 0)))
+      (print "  [OK] handler actor killed mid-request -> monitor cleanup, active_reqs 0"))
+    ;; graceful coordinator shutdown
+    (send coord (list 'shutdown (self)))
+    (assert-st "coordinator shutdown" (recv-match ((list 'shutdown-ok _n) t) ((:after 5000) nil)))
+    (print "SERVE_LLM_SELF_TEST_PASSED")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; ACR entrypoint: always runs self-test (no extra CLI flags needed).
+(def xa-cli-main () -> i64 (!io !fs !net !actors !exec !try)
+  (run-self-test!))

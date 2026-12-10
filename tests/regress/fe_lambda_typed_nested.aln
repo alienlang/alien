@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; typed lambda nested in lambda in let is accepted
+(def main () (let ((f (lambda (x) (lambda ((y i64)) y)))) 1))

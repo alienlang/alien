@@ -1,0 +1,312 @@
+#!/usr/bin/env alien-run
+;;; Build the verified AlienOS K3 multi-domain kernel image and standalone KVM VMM.
+;;; Usage: kvm_md_build.aln ABS_SCRATCH_WORKDIR | kvm_md_build.aln --check-mir WORKDIR [VERIFIER]
+(import elf :as elf)
+(import sh :as sh)
+(import str :as s)
+(import result :as r)
+
+;; Every file written into the scratch build directory so failed or reused builds leave no stale outputs.
+(def- k3-outputs () -> (list str)
+  (list "kmd_emit.aln" "kmd_emit" "aos.elf" "aos.elf.x64.mir" "aos.elf.a64.mir"
+        "aos.elf.map" "aos.elf.S" "aos_leaves.o" "offsets.txt" "aos_layout.bin"
+        "kvm_md_embedded.S" "kvm_md_bench"))
+
+;; Exact sorted inventory of the 20 Verified-MIR K3 leaves emitted for both x86-64 and AArch64.
+(def- expected-leaves () -> (list str)
+  (list "chan_pop" "chan_push" "dom_respawn" "ipi_smp_serve" "ipi_tlb_ack"
+        "kmd_alloc" "kmd_dom_reserve" "kmd_dom_teardown" "kmd_ep_push" "kmd_free"
+        "kmd_probe_u32" "pf_demand" "smp_poll_serve" "sys_blk" "sys_blk_init"
+        "sys_ep_recv" "sys_ep_send" "sys_smp_call" "sys_tlb_shootdown" "sys_unmap"))
+
+;; Unlink regular files and dangling symlinks across all build outputs, attempting every entry even if one fails.
+(def- rm-stale ((work str) (names (list str)) (ok bool)) -> bool (!fs-ro !fs !io)
+  (if (null names) ok
+    (let* ((path (cat work "/" (car names)))
+           (removed (or (null (sys-lstat path)) (eq (sys-unlink path) t))))
+      (if (not removed) (print-err (cat "FAIL: cannot remove stale build output " path)))
+      (rm-stale work (cdr names) (and ok removed)))))
+
+;; Check a fixed proper-list length without trusting arbitrary parsed S-expressions.
+(def- list-size-p ((value any) (n i64)) -> bool
+  (if (fx= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (fx- n 1)))))
+
+;; Extract sorted unique function names from parsed MIR dump entries, rejecting wrong prefixes or duplicates.
+(def- mir-names ((entries any) (prefix str) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (s/sort-strings acc))
+    ((not (pairp entries)) nil)
+    (t
+     (let ((entry (car entries)))
+       (if (and (pairp entry) (stringp (car entry)) (s/starts-with (car entry) prefix))
+         (let ((name (sub (car entry) (len prefix) (len (car entry)))))
+           (if (or (equal name "") (member name acc)) nil
+             (mir-names (cdr entries) prefix (cons name acc))))
+         nil)))))
+
+;; Parse a single MIR dump file and return its sorted function names, or nil on malformed structure.
+(def- dump-names ((path str) (x64 bool)) -> (list str) !fs-ro
+  (if (not (sh/file-p path)) nil
+    (let* ((parsed (try-parse-lisp (read-file path)))
+           (forms (at parsed 1))
+           (form (if (pairp forms) (car forms) nil)))
+      (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
+               (if x64 (eq (car form) 'xa-air-mir-dump) (member (car form) '(xa-air-a64-mir-dump xa-air-a64-mir-dump-v2)))
+               (list-size-p form 5))
+        (mir-names (nth 4 form) (if x64 "xfn_" "") nil)
+        nil))))
+
+;; Collect trimmed lines starting with prefix and strip the prefix from each hit.
+(def- wrapper-fields ((lines (list str)) (prefix str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (wrapper-fields (cdr lines) prefix
+        (if (s/starts-with ln prefix) (cons (s/trim (sub ln (len prefix) (len ln))) acc) acc)))))
+
+;; Collect symbol names in declaration order from a parsed (name . offset) leaf map alist.
+(def- map-keys-list ((entries (list pair)) (acc (list str))) -> (list str)
+  (if (null entries) (reverse acc) (map-keys-list (cdr entries) (cons (car (car entries)) acc))))
+
+;; Look up an exact symbol offset in the parsed aos.elf.map alist, or -1 if absent.
+(def- map-lookup ((entries (list pair)) (sym str)) -> i64
+  (cond
+    ((null entries) -1)
+    ((equal (car (car entries)) sym) (cdr (car entries)))
+    (t (map-lookup (cdr entries) sym))))
+
+;; Parse aos.elf.map lines requiring unique, strictly increasing in-blob offsets.
+(def- parse-leaf-map-loop ((lines (list str)) (blob-sz i64) (prev-off i64) (acc (list pair))) -> (list pair)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-leaf-map-loop (cdr lines) blob-sz prev-off acc)
+        (let* ((parts (s/split-ws ln))
+               (name (if (fx= (length parts) 2) (car parts) ""))
+               (off (if (fx= (length parts) 2) (s/parse-uint (cadr parts)) nil)))
+          (if (and (fx> (len name) 0) off (fx> off prev-off) (fx< off blob-sz))
+            (parse-leaf-map-loop (cdr lines) blob-sz off (cons (cons name off) acc))
+            nil))))))
+
+;; Validate aos.elf.map holds the exact 20 expected K3 leaves with strictly increasing offsets.
+(def- parse-leaf-map ((text str) (blob-sz i64) (mir-syms (list str))) -> (list pair)
+  (let* ((entries (parse-leaf-map-loop (s/split-lines text) blob-sz 0 nil))
+         (names (s/sort-strings (map-keys-list entries nil))))
+    (if (and (fx= (length entries) 20) (equal names mir-syms)) entries nil)))
+
+;; Reconstruct exact .globl/.type/.set stanzas verifying map parity and strictly increasing offsets.
+(def- wrapper-stanzas ((syms (list str)) (lines (list str)) (lmap (list pair)) (blob-sz i64) (prev-off i64) (acc str)) -> (? str)
+  (if (null syms) acc
+    (let* ((sym (car syms))
+           (pfx (cat ".set " sym ", .Lkmd_typed_blob + "))
+           (offs (wrapper-fields lines pfx nil))
+           (off (if (fx= (length offs) 1) (s/parse-uint (car offs)) nil))
+           (moff (map-lookup lmap sym)))
+      (if (and off (fx> off prev-off) (fx< off blob-sz) (fx= off moff))
+        (wrapper-stanzas (cdr syms) lines lmap blob-sz off
+          (cat acc ".globl " sym "\n.type " sym ", @function\n" pfx (str off) "\n"))
+        nil))))
+
+;; Verify aos.elf.S matches aos.elf.map, 20/20 leaf exports, and strictly increasing in-blob offsets.
+(def- wrapper-valid-p ((wrapper str) (map-text str) (blob-sz i64) (mir-syms (list str))) -> bool
+  (let* ((lmap (parse-leaf-map map-text blob-sz mir-syms))
+         (lines (s/split-lines wrapper))
+         (globl-syms (wrapper-fields lines ".globl " nil))
+         (global-syms (wrapper-fields lines ".global " nil)))
+    (if (or (null lmap) (not (null global-syms)) (not (fx= (length globl-syms) 20))
+            (not (equal (s/sort-strings globl-syms) mir-syms))
+            (not (equal globl-syms (map-keys-list lmap nil))))
+      nil
+      (let ((body (wrapper-stanzas globl-syms lines lmap blob-sz 0 "")))
+        (and body
+             (equal wrapper
+               (cat ".section .kmd_typed,\"ax\",@progbits\n.p2align 5\n.Lkmd_typed_blob:\n"
+                    ".incbin \"aos.elf\"\n" body
+                    ".section .note.GNU-stack,\"\",@progbits\n")))))))
+
+;; Run alien-ir-verify --strict-unpriv on one dump and require an anchored 20/20 leaf PASS at offset 0 of raw stdout.
+(def- verify-dump ((verifier str) (path str) (label str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 120 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+         (raw-out (at r 1))
+         (out (s/trim raw-out))
+         (err (s/trim (at r 2)))
+         (want-meta (cat " air-file=" path " air_fns=0 mir_fns=20 mir_insts=")))
+    (if (and (fx= (at r 0) 0) (s/starts-with raw-out "IR-VERIFY PASS (") (s/contains raw-out want-meta))
+      ""
+      (cat label " --strict-unpriv did not pass 20/20 leaves: rc=" (str (at r 0)) " " out " " err))))
+
+;; Enforce fail-closed 20/20 x86-64 and 20/20 AArch64 --strict-unpriv MIR verification and .globl/map parity.
+(def- mir-gate ((work str) (verifier str)) -> bool (!fs-ro !exec !io)
+  (let* ((xp (cat work "/aos.elf.x64.mir"))
+         (ap (cat work "/aos.elf.a64.mir"))
+         (wp (cat work "/aos.elf.S"))
+         (mp (cat work "/aos.elf.map"))
+         (ep (cat work "/aos.elf"))
+         (want (expected-leaves))
+         (xs (dump-names xp t))
+         (as (dump-names ap nil)))
+    (cond
+      ((not (and (fx> (len verifier) 0) (sh/exec-p verifier)))
+       (print-err (cat "FAIL: MIR gate: executable verifier not found: " verifier)) nil)
+      ((or (null xs) (null as))
+       (print-err "FAIL: MIR gate: missing or malformed x86-64 or AArch64 MIR dump") nil)
+      ((not (and (equal xs want) (equal as want)))
+       (print-err "FAIL: MIR gate: x86-64 and AArch64 MIR dumps do not hold the exact 20 K3 leaves") nil)
+      ((not (and (sh/file-p wp) (sh/file-p mp) (sh/file-p ep) (fx> (sh/file-size ep) 0)
+                 (wrapper-valid-p (read-file wp) (read-file mp) (sh/file-size ep) want)))
+       (print-err "FAIL: MIR gate: aos.elf.S wrapper export parity or leaf-map offset mismatch") nil)
+      (t
+       (let ((vx (verify-dump verifier xp "K3 leaves x86-64")))
+         (if (fx> (len vx) 0)
+           (progn (print-err (cat "FAIL: MIR gate: " vx)) nil)
+           (let ((va (verify-dump verifier ap "K3 leaves AArch64")))
+             (if (fx> (len va) 0)
+               (progn (print-err (cat "FAIL: MIR gate: " va)) nil)
+               (progn (print "MIR-GATE PASS x64=20/20 a64=20/20 exports=20/20 parity=ok") t)))))))))
+
+;; Compute unsigned 64-bit FNV-1a as two little-endian u32 words to match C host hashing identically.
+(def- fnv1a-loop ((buf str) (i i64) (n i64) (lo i64) (hi i64)) -> (vec i64)
+  (if (fx>= i n) (vec lo hi)
+    (let* ((lo1 (fxxor lo (byte buf i)))
+           (p (fx* lo1 435))
+           (nlo (fxand p 4294967295))
+           (nhi (fxand (fx+ (fxshr p 32) (fx+ (fx* hi 435) (fxshl (fxand lo1 16777215) 8))) 4294967295)))
+      (fnv1a-loop buf (fx+ i 1) n nlo nhi))))
+
+;; Encode the 64-bit FNV-1a digest of buf as 8 little-endian bytes.
+(def- fnv1a-u64-bytes ((buf str)) -> str
+  (let ((h (fnv1a-loop buf 0 (len buf) 2216829733 3421674724)))
+    (cat (bytes-u32 (at h 0)) (bytes-u32 (at h 1)))))
+
+;; Parse the trailing end trap offset from offsets.txt, or -1 if absent or malformed.
+(def- parse-trap-off ((lines (list str))) -> i64
+  (if (null lines) -1
+    (let ((parts (s/split-ws (s/trim (car lines)))))
+      (if (and (fx= (length parts) 2) (equal (car parts) "end"))
+        (or (s/parse-uint (cadr parts)) -1)
+        (parse-trap-off (cdr lines))))))
+
+;; Verify strict ELF64 PHDR and 4 KiB page-level W^X invariants on aos.elf, returning #(entry rx-lo rx-fsz rx-pg-hi rw-lo).
+(def- verify-aos-phdrs ((phdrs (vec elf/ElfPhdr)) (entry int) (file-sz i64)) -> (? (vec int)) !io
+  (if (not (fx= (len phdrs) 2))
+    (progn (print-err "FAIL: K3 aos.elf must have exactly 2 PT_LOAD program headers") nil)
+    (let* ((p0 (at phdrs 0)) (p1 (at phdrs 1))
+           (va0 (elf/elfphdr-vaddr p0)) (pa0 (elf/elfphdr-paddr p0)) (off0 (elf/elfphdr-offset p0))
+           (fsz0 (elf/elfphdr-filesz p0)) (msz0 (elf/elfphdr-memsz p0)) (al0 (elf/elfphdr-align p0))
+           (va1 (elf/elfphdr-vaddr p1)) (pa1 (elf/elfphdr-paddr p1)) (off1 (elf/elfphdr-offset p1))
+           (fsz1 (elf/elfphdr-filesz p1)) (msz1 (elf/elfphdr-memsz p1)) (al1 (elf/elfphdr-align p1))
+           (pg-hi (* (/ (+ (+ va0 msz0) 4095) 4096) 4096))
+           (padded (- pg-hi va0)))
+      (if (and (fx= (elf/elfphdr-type p0) 1) (fx= (elf/elfphdr-flags p0) 5) (= al0 4096)
+               (= off0 0) (= va0 4194304) (= pa0 va0) (= fsz0 msz0) (> fsz0 176)
+               (>= entry (+ va0 176)) (< entry (+ va0 fsz0))
+               (fx= (elf/elfphdr-type p1) 1) (fx= (elf/elfphdr-flags p1) 6) (= al1 4096)
+               (= fsz1 0) (= msz1 0) (= off1 padded) (= va1 pg-hi) (= pa1 va1)
+               (= file-sz padded) (<= padded 4194304))
+        (vec entry va0 fsz0 pg-hi va1)
+        (progn (print-err "FAIL: K3 aos.elf PT_LOAD headers violate W^X or packed layout policy") nil)))))
+
+;; Parse aos.elf, verify ELF64 invariants, and emit authoritative aos_layout.bin metadata.
+(def- verify-and-emit-layout ((work str)) -> bool (!fs-ro !fs !io)
+  (let* ((elf-bytes (read-file (cat work "/aos.elf")))
+         (off-bytes (read-file (cat work "/offsets.txt")))
+         (trap-off (parse-trap-off (s/split-lines off-bytes))))
+    (match (elf/elf-parse elf-bytes)
+      ((r/Err e) (print-err (cat "FAIL: K3 aos.elf parse failed: " e)) nil)
+      ((r/Ok ef)
+       (let ((eh (elf/elffile-ehdr ef)))
+         (if (not (and (fx= (elf/elfehdr-class eh) 2) (fx= (elf/elfehdr-data eh) 1)
+                       (fx= (elf/elfehdr-type eh) 2) (fx= (elf/elfehdr-machine eh) 62)))
+           (progn (print-err "FAIL: K3 aos.elf header mismatch (expected ELF64 x86-64 ET_EXEC)") nil)
+           (let ((info (verify-aos-phdrs (elf/elffile-phdrs ef) (elf/elfehdr-entry eh) (len elf-bytes))))
+             (if (or (null info) (<= trap-off 176) (>= trap-off (at info 2)))
+               (progn (print-err "FAIL: K3 aos_layout.bin metadata or trap offset invalid") nil)
+               (let ((blob (bytes-concat
+                             (list (bytes-u64 5418758620211795284) (bytes-u64 1)
+                                   (bytes-u64 (at info 0)) (bytes-u64 (at info 1))
+                                   (bytes-u64 (at info 2)) (bytes-u64 (at info 3))
+                                   (bytes-u64 (at info 4)) (bytes-u64 (len elf-bytes))
+                                   (bytes-u64 trap-off) (bytes-u64 20)
+                                   (fnv1a-u64-bytes elf-bytes) (fnv1a-u64-bytes off-bytes)))))
+                 (write-file (cat work "/aos_layout.bin") blob)
+                 t)))))))))
+
+;; Run a bounded command inside work with deterministic environment variables.
+(def- run-ok ((work str) (argv (list str))) -> bool (!fs-ro !exec !io)
+  (let* ((timeout (sh/sys-which "timeout"))
+         (vars (list (cons "TMPDIR" work) (cons "ALIEN_NO_MACRO_CACHE" "1")))
+         (r (if timeout (sh/exec-in-dir work vars (append (list timeout "-k" "2" "300") argv) nil)
+              (vec 127 "" "timeout not found"))))
+    (if (fx= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: K3 build command failed: " (str argv) "\n" (at r 1) (at r 2))) nil))))
+
+;; Run a bounded command in work and require an exact trimmed stdout match.
+(def- run-expect ((work str) (argv (list str)) (want str)) -> bool (!fs-ro !exec !io)
+  (let* ((timeout (sh/sys-which "timeout"))
+         (vars (list (cons "TMPDIR" work) (cons "ALIEN_NO_MACRO_CACHE" "1")))
+         (r (if timeout (sh/exec-in-dir work vars (append (list timeout "-k" "2" "300") argv) nil)
+              (vec 127 "" "timeout not found"))))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) t
+      (progn (print-err (cat "FAIL: unexpected K3 emitter output: " (at r 1) (at r 2))) nil))))
+
+;; Emit verified Typed Alien-S K3 kernel image, leaf map/wrapper, and enforce the 20/20 MIR gate.
+(def- emitter ((work str) (compiler str) (verifier str) (src str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((combined (bytes-concat
+                    (list (read-file "src/xa_compiler_all.aln") "\n"
+                          (read-file "tests/alien_s_os_selftest.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                          (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                          (read-file (cat src "/kvm_md_kernels.aln")) "\n")))
+        (args (str (list (cat work "/aos.elf") (cat work "/offsets.txt") "inline-opt-align" verifier))))
+    (write-file (cat work "/kmd_emit.aln") combined)
+    (and (run-ok work (list compiler "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" "kmd_emit.aln" "--out-elf" "kmd_emit"))
+         (run-expect work (list (cat work "/kmd_emit") "--call" "xa-os-kmd-emit-verified" "--args" args) "\"ok\"")
+         (mir-gate work verifier)
+         (verify-and-emit-layout work))))
+
+;; Assemble aos.elf.S, embed aos.elf + offsets.txt + aos_layout.bin into host .rodata, and build kvm_md_bench.
+(def- host ((work str) (src str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
+  (write-file (cat work "/kvm_md_embedded.S")
+    (cat ".section .rodata.kmd_aos,\"a\",@progbits\n.balign 16\n"
+         ".globl kmd_embedded_aos_start, kmd_embedded_aos_end\n"
+         ".globl kmd_embedded_offsets_start, kmd_embedded_offsets_end\n"
+         ".globl kmd_embedded_layout, kmd_embedded_layout_end\n"
+         "kmd_embedded_aos_start:\n.incbin \"aos.elf\"\nkmd_embedded_aos_end:\n"
+         ".balign 8\nkmd_embedded_offsets_start:\n.incbin \"offsets.txt\"\nkmd_embedded_offsets_end:\n"
+         ".balign 8\nkmd_embedded_layout:\n.incbin \"aos_layout.bin\"\nkmd_embedded_layout_end:\n"
+         ".section .note.GNU-stack,\"\",@progbits\n"))
+  (and (run-ok work (list gcc "-m64" "-c" "aos.elf.S" "-o" "aos_leaves.o"))
+       (run-ok work (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie"
+                          "-fno-stack-protector" "-pthread" "-DKMD_HAVE_EMBEDDED_AOS=1"
+                          "-I" src (cat src "/kvm_md_bench.c") (cat src "/kvm_md_linux.c")
+                          (cat src "/kvm_md_stubs.S") "kvm_md_embedded.S" "-o" "kvm_md_bench"))))
+
+;; Resolve a work directory argument to an absolute path.
+(def- abs-work ((path str)) -> str !fs-ro
+  (if (s/starts-with path "/") path (cat (sys-getcwd) "/" path)))
+
+;; Build cleanly after removing stale outputs; unlink every partial artifact if any step fails.
+(def- build-clean ((work str)) -> i64 (!fs-ro !fs !exec !io)
+  (let ((gcc (sh/which "gcc"))
+        (compiler (sh/realpath-existing "./build/alien-compiler"))
+        (verifier (sh/realpath-existing "./build/alien-ir-verify"))
+        (src (sh/realpath-existing "bench/alien_os/kvm_md")))
+    (cond
+      ((not (rm-stale work (k3-outputs) t)) 1)
+      ((not (and gcc src compiler (sh/exec-p compiler)))
+       (print-err "[SKIP] K3 KVM build: gcc or alien-compiler not found") 2)
+      ((not (and verifier (sh/exec-p verifier)))
+       (print-err "FAIL: MIR gate: K3 KVM build requires executable ./build/alien-ir-verify") 1)
+      ((and (emitter work compiler verifier src) (host work src gcc)) 0)
+      (t (rm-stale work (k3-outputs) t) 1))))
+
+;; Dispatch either gate-only --check-mir WORKDIR [VERIFIER] or a full gated scratch build.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv))) (n (length args)))
+    (cond
+      ((and (or (fx= n 2) (fx= n 3)) (equal (car args) "--check-mir"))
+       (let ((v (if (fx= n 3) (nth 2 args) (or (sh/realpath-existing "./build/alien-ir-verify") ""))))
+         (if (mir-gate (abs-work (cadr args)) v) 0 1)))
+      ((not (and (fx= n 1) (s/starts-with (car args) "/") (not (equal (car args) "/")) (sh/dir-p (car args))))
+       (print-err "usage from repo root: kvm_md_build.aln ABS_SCRATCH_WORKDIR | kvm_md_build.aln --check-mir WORKDIR [VERIFIER]") 2)
+      (t (build-clean (car args))))))

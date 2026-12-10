@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-1 R42 LOW-1 (opus-1-r21): through `funcall` a heterogeneous literal still fits only when EVERY element is a union
+;; member, so a stray symbol is rejected at the call site.
+(def tally ((xs (list (or i64 str)))) -> i64 (len xs))
+
+(def main () -> i64 (funcall tally (list 1 "a" (quote stray))))

@@ -1,0 +1,208 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t2_native.aln -- T2 native-vmm UDP + DNS-over-UDP root (Section 2.4, 7.3).
+;;;
+;;; Executable T2 native profile root linking ONLY the T2 native closure:
+;;; T1 closure + os_net_core_pipe, os_net_native_loop, os_net_dns, dns, os_net_cert,
+;;; crypto_hash, and os_net_entropy_hal
+;;; (ZERO os_net_http1, ZERO os_net_flow, ZERO os_net_tls_host, ZERO os_net_host_loop,
+;;; ZERO crypto_secret, ZERO acr_*, ZERO os_net_wasm, ZERO os_net_mock).
+;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md Sections 2.4, 5.3, 6.6, 7.1, 7.3, 13.2.
+
+(import result :as res)
+(import os_sys :as sys)
+(import os_net_abi :as abi)
+(import os_access :as acc-fs)
+(import os_net_access :as acc-net)
+(import os_net_profiles :as prof)
+(import os_net_cert :as cert)
+(import crypto_hash :as chash)
+(import os_net_url :as url)
+(import dns :as dns)
+(import os_net_dns :as ndns)
+(import os_net_l2l3 :as l2)
+(import os_net_core_state :as cs)
+(import os_net_core :as core)
+(import os_net_core_ifc :as ifc)
+(import os_net_core_t1 :as t1)
+(import os_net_core_pipe :as pipe)
+(import os_net_entropy_hal :as ent)
+(import os_net_virtio :as vio)
+(import os_net_native_loop :as nloop)
+(import os_fs_store :as fss)
+(import os_fs_core :as fsc)
+
+;; Build a string of n copies of byte b.
+(def- repeat-byte-loop ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte-loop b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Return a string of n bytes each equal to b.
+(def- repeat-byte ((b i64) (n i64)) -> str
+  (repeat-byte-loop b n (strbuf-new n)))
+
+;; Find first slot ID owned by dom-id with cap-kind in broker slot table.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord))
+                      (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks)) (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom)
+               (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Return first slot ID owned by dom-id with cap-kind.
+(def- find-slot ((st cs/NetBrokerState) (dom i64) (kind i64)) -> i64
+  (find-slot-loop (map-keys (cs/netbrokerstate-slots st)) (cs/netbrokerstate-slots st) dom kind))
+
+;; Unwrap an optional VirtioDesc or return a zero dummy descriptor on nil.
+(def- unwrap-desc ((d (? vio/VirtioDesc))) -> vio/VirtioDesc
+  (if (null d) (vio/make-virtiodesc 0 0 -1 0 0 0 "") d))
+
+;; Build a valid T2 native-vmm policy with one LAN interface and one DNS-over-UDP resolver (Section 7.3, 9.2).
+(def- build-t2-native-vmm-policy () -> prof/NetPolicy
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec (prof/DOM-COUNTER) nil t)))
+         (ifcs (list (prof/make-netinterfacespec
+                       1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                       (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (resvs (list (prof/make-netresolverspec
+                        1 2 0 0 0 "dns.example.net" 53 ""
+                        (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 53))))))
+         (grants (list (prof/make-netgrantspec
+                         (prof/DOM-COUNTER) 1 (cs/NET-CAP-KIND-ENDPOINT) (cs/NET-OP-REQUEST)
+                         16 2 32 0 0 0 1 0 0 9000 9000 4 0 4096 4096 0 63 0 ""
+                         "sensor.example.net"))))
+    (prof/make-netpolicy
+      (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM) 2 z32 z32
+      doms ifcs resvs nil nil grants)))
+
+;; Build an RFC 1035 compressed DNS A-record response matching (qid, qname -> ip4-bytes).
+(def- build-dns-a-reply ((qid i64) (qname str) (ip4 str)) -> str
+  (let* ((qmsg (res/ok-val (dns/dns-make-query qid qname (dns/dns-type-a) (dns/dns-class-in))))
+         (rd (res/ok-val (dns/dns-rdata-a-bytes ip4)))
+         (rr (res/ok-val (dns/dns-rr qname (dns/dns-type-a) (dns/dns-class-in) 60 rd)))
+         (resp (res/ok-val (dns/dns-make-response qmsg (dns/dns-rcode-noerror) nil (list rr) nil nil))))
+    (res/ok-val (dns/dns-encode-compressed resp))))
+
+;; Stub HW-HAL / virtio-rng reader returning n deterministic bytes for the offline T2 demo shell.
+(def- stub-hw-rng-read ((n i64)) -> (res/Result str str)
+  (let* ((seed (cat "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+                    (cat "11223344556677889900AABBCCDDEEFF"
+                         (cat "0F1E2D3C4B5A69788796A5B4C3D2E1F0"
+                              "55AA55AA123456789ABCDEF0F0E1D2C3")))))
+    (if (or (fx< n 1) (fx> n (len seed)))
+      (res/Err "ERR_STATE")
+      (res/Ok (sub seed 0 n)))))
+
+;; Run the T2 native-vmm demo: 66-page aperture check, AOSN1 policy digest, HW-HAL entropy refill,
+;; DNS-over-UDP resolution, ARP warm-up, zero-padded UDP TX, RX delivery, recv, and clean close.
+(def- run-t2-native-demo () -> bool !io
+  (let* ((pol (build-t2-native-vmm-policy))
+         (dig-r (cert/os-net-cert-policy-digest-raw pol))
+         (own-hw (l2/l2l3-mac-bytes 82 84 0 101 67 33))
+         (resv-hw (l2/l2l3-mac-bytes 82 84 0 17 34 51))
+         (peer-hw (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (own-ip (l2/l2l3-ipv4-bytes 192 168 1 20))
+         (resv-ip (l2/l2l3-ipv4-bytes 192 168 1 53))
+         (peer-ip (l2/l2l3-ipv4-bytes 192 168 1 10))
+         (plat (vio/make-platformconfig
+                 (vio/DRIVER-ROW-RING3) (prof/PROFILE-T2) (prof/BACKEND-NATIVE-VMM)
+                 nil nil nil 32 nil t t nil nil nil nil t t t nil nil))
+         (ap-base (vio/NATIVE-VMM-APERTURE-BASE))
+         (ap-regs (vio/virtio-build-vmm-regions ap-base))
+         (ent0 (res/ok-val (ent/hal-entropy-hw-refill (ent/hal-entropy-hw-new t t) 128 stub-hw-rng-read))))
+    (cond
+      ((res/err-p dig-r) (progn (print-err (cat "[FAIL] policy digest: " (res/err-err dig-r))) nil))
+      ((not (fx= (len (chash/digest "t2-native")) 32)) nil)
+      (t
+       (match (nloop/os-net-native-loop-boot
+               1 1000 pol plat own-hw ent0 nil ap-base ap-regs
+               (vio/BACKEND-KIND-VIRTIO) nil nil nil (cs/net-boot-prereqs-ok) nil)
+        ((res/Err e) (progn (print-err (cat "[FAIL] T2 native boot: " e)) nil))
+        ((res/Ok lp0)
+         (let* ((st0 (pipe/netpipestate-broker (nloop/nativeloopstate-pipe lp0)))
+                (caller9 (cs/make-netcaller 1 (prof/DOM-COUNTER) 1))
+                (ep-slot (find-slot st0 (prof/DOM-COUNTER) (cs/NET-CAP-KIND-ENDPOINT)))
+                ;; 1. Open udp://sensor.example.net:9000 -> cold ARP miss for resolver 192.168.1.53.
+                (op1 (nloop/os-net-native-open-udp lp0 caller9 ep-slot "udp://sensor.example.net:9000"))
+                (lp1 (nloop/nativeopenresult-loop op1))
+                (h (nloop/nativeopenresult-handle op1))
+                (hgen (nloop/nativeopenresult-handle-gen op1))
+                (rid (nloop/nativeopenresult-res-id op1))
+                (arp-d1 (unwrap-desc (nloop/nativeopenresult-tx-desc op1)))
+                (tc1 (nloop/os-net-native-on-tx-complete lp1 1 (vio/virtiodesc-buf-id arp-d1)
+                                                        (vio/virtiodesc-gen arp-d1) 0))
+                (lp2 (nloop/nativetxresult-loop tc1))
+                ;; 2. Deliver ARP reply for resolver 192.168.1.53.
+                (arp-r1 (res/ok-val (l2/l2l3-arp-build-payload
+                                      (l2/ARP-OP-REPLY) resv-hw resv-ip own-hw own-ip)))
+                (arp-f1 (res/ok-val (l2/l2l3-eth-build-padded own-hw resv-hw (l2/ETH-TYPE-ARP) arp-r1)))
+                (arp-dma1 (cat (repeat-byte 0 12) arp-f1))
+                (rx1 (nloop/os-net-native-on-rx-complete lp2 1 0 1 (len arp-dma1) arp-dma1))
+                (lp3 (nloop/nativerxresult-loop rx1))
+                ;; 3. Send pending DNS-over-UDP query for sensor.example.net.
+                (op2 (nloop/os-net-native-send-pending-dns lp3 rid))
+                (lp4 (nloop/nativeopenresult-loop op2))
+                (dns-d (unwrap-desc (nloop/nativeopenresult-tx-desc op2)))
+                (pd (get (nloop/nativeloopstate-pending-dns lp4) rid))
+                (tc2 (nloop/os-net-native-on-tx-complete lp4 1 (vio/virtiodesc-buf-id dns-d)
+                                                        (vio/virtiodesc-gen dns-d) 0))
+                (lp5 (nloop/nativetxresult-loop tc2))
+                ;; 4. Deliver DNS-over-UDP A-record reply -> 192.168.1.10 (validates K11 -> S3 -> S4 READY).
+                (dns-rep-wire (build-dns-a-reply (nloop/nativependingdns-query-id pd)
+                                                 "sensor.example.net" peer-ip))
+                (dns-rep-fr (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                          own-hw resv-hw resv-ip own-ip 53
+                                          (nloop/nativependingdns-src-port pd) 101 dns-rep-wire 1500)))
+                (dns-rep-dma (cat (repeat-byte 0 12) dns-rep-fr))
+                (rx2 (nloop/os-net-native-on-rx-complete lp5 1 1 1 (len dns-rep-dma) dns-rep-dma))
+                (lp6 (nloop/nativerxresult-loop rx2))
+                (cid (nloop/nativerxresult-resolved-conn-id rx2))
+                ;; 5. First send -> cold ARP miss for 192.168.1.10 -> deliver ARP reply -> warm send!
+                (s1 (nloop/os-net-native-send-udp lp6 caller9 h hgen "PING-T2"))
+                (lp7 (nloop/nativesendresult-loop s1))
+                (arp-d2 (unwrap-desc (nloop/nativesendresult-tx-desc s1)))
+                (tc3 (nloop/os-net-native-on-tx-complete lp7 1 (vio/virtiodesc-buf-id arp-d2)
+                                                        (vio/virtiodesc-gen arp-d2) 0))
+                (lp8 (nloop/nativetxresult-loop tc3))
+                (arp-r2 (res/ok-val (l2/l2l3-arp-build-payload
+                                      (l2/ARP-OP-REPLY) peer-hw peer-ip own-hw own-ip)))
+                (arp-f2 (res/ok-val (l2/l2l3-eth-build-padded own-hw peer-hw (l2/ETH-TYPE-ARP) arp-r2)))
+                (arp-dma2 (cat (repeat-byte 0 12) arp-f2))
+                (rx3 (nloop/os-net-native-on-rx-complete lp8 1 2 1 (len arp-dma2) arp-dma2))
+                (lp9 (nloop/nativerxresult-loop rx3))
+                (s2 (nloop/os-net-native-send-udp lp9 caller9 h hgen "HELLO-T2-NATIVE"))
+                (lp10 (nloop/nativesendresult-loop s2))
+                (udp-d (unwrap-desc (nloop/nativesendresult-tx-desc s2)))
+                (tc4 (nloop/os-net-native-on-tx-complete lp10 1 (vio/virtiodesc-buf-id udp-d)
+                                                        (vio/virtiodesc-gen udp-d) 0))
+                (lp11 (nloop/nativetxresult-loop tc4))
+                ;; 6. Deliver inbound UDP reply from 192.168.1.10:9000 and recv it.
+                (lport (get (nloop/nativeloopstate-conn-local-ports lp11) cid))
+                (udp-rx-fr (res/ok-val (l2/l2l3-udp-build-eth-frame
+                                         own-hw peer-hw peer-ip own-ip 9000 lport 202 "PONG-T2" 1500)))
+                (udp-rx-dma (cat (repeat-byte 0 12) udp-rx-fr))
+                (rx4 (nloop/os-net-native-on-rx-complete lp11 1 3 1 (len udp-rx-dma) udp-rx-dma))
+                (lp12 (nloop/nativerxresult-loop rx4))
+                (rv (nloop/os-net-native-recv-udp lp12 caller9 h hgen 64))
+                (lp13 (car rv))
+                (rv-bytes (cdr (cdr rv)))
+                (cl (nloop/os-net-native-close-udp lp13 caller9 h hgen)))
+           (and (equal (nloop/nativeopenresult-code op1) "dns_arp_sent")
+                (equal (nloop/nativerxresult-kind rx1) "arp_reply")
+                (equal (nloop/nativeopenresult-code op2) "dns_query_sent")
+                (equal (nloop/nativerxresult-kind rx2) "dns_resolved")
+                (fx> cid 0)
+                (equal (nloop/nativerxresult-kind rx3) "arp_reply")
+                (nloop/nativesendresult-ok s2)
+                (equal (nloop/nativerxresult-kind rx4) "udp_delivered")
+                (equal rv-bytes "PONG-T2")
+                (not (has (nloop/nativeloopstate-conn-handles (car cl)) cid))))))))))
+
+;; Entry point for the T2 native-vmm root.
+(def xa-cli-main () -> i64 !io
+  (if (run-t2-native-demo)
+    (progn (print "[PASS] net_t2_native") 0)
+    (progn (print-err "[FAIL] net_t2_native") 1)))

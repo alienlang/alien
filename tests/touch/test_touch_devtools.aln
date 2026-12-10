@@ -1,0 +1,92 @@
+;;; tests/touch/test_touch_devtools.aln -- Wave 12E verification for lib/touch/devtools.aln
+;;; (JSON escaping, 120 Hz telemetry budget, 64-turn AmDevTape scrubber, .aln regression export,
+;;; and self-contained HTML companion emission via touch_dev_daemon --inspect).
+
+(import touch.devtools :as dt)
+
+(def- has-sub-at ((hay str) (needle str) (i i64) (nh i64) (nn i64)) -> bool
+  (cond
+    ((> (+ i nn) nh) nil)
+    ((equal (sub hay i (+ i nn)) needle) t)
+    (t (has-sub-at hay needle (+ i 1) nh nn))))
+
+(def- has-sub ((hay str) (needle str)) -> bool
+  (has-sub-at hay needle 0 (len hay) (len needle)))
+
+(def- need ((ok bool) (msg str)) -> i64 !io
+  (if ok
+    0
+    (progn
+      (print-err (cat "[FAIL] test_touch_devtools: " msg))
+      (error msg)
+      1)))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((ws (list (dt/make-devwidgetbox 1 "VSTACK" "root" 0 0 6240 13504 0)
+                   (dt/make-devwidgetbox 2 "LAZY_LIST" "feed" 0 960 6240 11200 1)
+                   (dt/make-devwidgetbox 3 "IMAGE" "hero\"0</script>" 160 1120 5920 5920 2)))
+         (fs (list (dt/make-devframesample 1 225 2 104 "FAST")
+                   (dt/make-devframesample 2 131 0 136 "FAST")))
+         (ds (list (dt/make-devstatediff "zoom" "240" "240" (dt/DEV-STATE-PRESERVED))
+                   (dt/make-devstatediff "filter" "-" "0" (dt/DEV-STATE-DEFAULTED))
+                   (dt/make-devstatediff "legacy_flag" "1" "-" (dt/DEV-STATE-DROPPED))))
+         (ts (list (dt/make-devtapeturn 0 15 3 614 0 120)
+                   (dt/make-devtapeturn 1 17 3 180 220 340)))
+         (snap (dt/make-devsnapshot "AlienPic" 7 ws fs ds ts))
+         (js (dt/devtools-snapshot-json snap))
+         (reg (dt/devtools-export-tape-test "AlienPic" ts))
+         (reg-empty (dt/devtools-export-tape-test "App\"X\nY" nil))
+         (html (dt/devtools-inspector-html snap)))
+    ;; 1. 64-turn scrubber clamping
+    (need (= (dt/devtools-clamp-tape-idx -5 10) 0) "clamp negative")
+    (need (= (dt/devtools-clamp-tape-idx 0 0) 0) "clamp empty")
+    (need (= (dt/devtools-clamp-tape-idx 99 10) 9) "clamp upper")
+    (need (= (dt/devtools-clamp-tape-idx 99 100) 63) "clamp 64-turn cap")
+    ;; 2. 120 Hz budget tenth-of-percent math
+    (need (= (dt/devtools-frame-budget-x10 8333) 1000) "100.0% at 8333 us")
+    (need (= (dt/devtools-frame-budget-x10 225) 27) "2.7% at 225 us")
+    ;; 3. Strict JSON escaping (quotes & </script> safety)
+    (need (has-sub js "\"hero\\\"0\\u003c/script>\"") "escaped quote and </script> in widget key")
+    (need (not (has-sub html "hero\"0</script>")) "raw </script> neutralized in inline JSON")
+    (need (has-sub js "\"schema\":\"alien.touch.devtools.v1\"") "schema tag")
+    (need (has-sub js "\"status\":\"preserved\"") "preserved diff status")
+    (need (has-sub js "\"status\":\"defaulted\"") "defaulted diff status")
+    (need (has-sub js "\"status\":\"dropped\"") "dropped diff status")
+    ;; 4. Exported .aln regression test structure (non-empty + empty turns + escaped app-name)
+    (need (has-sub reg "(def tape-regression-turns () -> (list (list i64))") "regression fn")
+    (need (has-sub reg "(list 15 3 614 0 120)") "turn 0 payload")
+    (need (has-sub reg-empty "\n  nil)") "empty turns exports nil, not (list nil)")
+    (need (has-sub reg-empty "App\\\"X\\nY") "app-name escaped cleanly")
+    ;; 5. Self-contained zero-CDN HTML companion
+    (need (has-sub html "<!doctype html>") "html doctype")
+    (need (has-sub html "AmDevTape Scrubber") "scrubber tab")
+    (need (not (has-sub html "https://")) "zero external CDN URLs")
+    (need (not (has-sub html "http://")) "zero external HTTP URLs")
+    ;; 6. Hardening regressions: depth clamping, RFC 8259 control & U+2028/U+2029 escaping, Alien literal export, esc(')
+    (let* ((u2028 (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+           (u2029 (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 169)))
+           (ctrl-str (cat (bytes-byte 0) (bytes-byte 31) u2028 u2029))
+           (ws-deep (list (dt/make-devwidgetbox 10 "BOX" ctrl-str 0 0 160 160 100000000)
+                          (dt/make-devwidgetbox 11 "BOX" "neg" 0 0 160 160 -7)))
+           (snap-deep (dt/make-devsnapshot "App<1>\"X" 1 ws-deep nil nil nil))
+           (js-deep (dt/devtools-snapshot-json snap-deep))
+           (html-deep (dt/devtools-inspector-html snap-deep))
+           (reg-lt (dt/devtools-export-tape-test "App<1>\"X\n(error 1)" nil)))
+      (need (has-sub js-deep "\"depth\":64}") "huge depth clamped to 64 in JSON")
+      (need (has-sub js-deep "\"depth\":0}") "negative depth clamped to 0 in JSON")
+      (need (has-sub js-deep "\\u0000\\u001f\\u2028\\u2029") "RFC 8259 control + U+2028/2029 JSON escapes")
+      (need (has-sub html-deep "Math.min(32,Math.max(0,") "JS render clamps widget depth repeat")
+      (need (has-sub html-deep "&#39;") "JS esc() escapes single quotes")
+      (need (has-sub reg-lt "App<1>\\\"X\\n(error 1)") "exported .aln preserves '<' verbatim without \\u003c corruption")
+      (need (not (has-sub reg-lt "\\u003c")) "exported .aln contains no invalid Alien \\u003c escape")
+      (need (not (has-sub html-deep "</script>\"")) "embedded REG_ALN still JSON-escapes '<' inside HTML script"))
+    ;; 7. Wave 13D Live Streaming DevTools HUD HTML checks (SVG overlay + /api/snapshot + /api/scrub + zero CDN)
+    (let ((live-html (dt/devtools-live-inspector-html snap)))
+      (need (has-sub live-html "AlienTouch Live DevTools") "live HUD title")
+      (need (has-sub live-html "/api/snapshot") "live snapshot polling endpoint")
+      (need (has-sub live-html "/api/scrub?turn=") "live AmDevTape scrub POST endpoint")
+      (need (has-sub live-html "viewBox=\"0 0 390 844\"") "q4 flexbox SVG overlay")
+      (need (not (has-sub live-html "hero\"0</script>")) "live HTML neutralizes raw </script>")
+      (need (not (has-sub live-html "https://")) "live HTML zero external CDN"))
+    (print "[PASS] Touch devtools: JSON snapshot + live HUD + 120 Hz telemetry + State diff + 64-turn AmDevTape scrubber + .aln export")
+    0))

@@ -1,0 +1,190 @@
+;;; Native pure conformance for response compression policies and representation selection.
+(import result :as res)
+(import compress_bytes :as b)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.mw :as mw)
+(import web.http_cond :as hc)
+(import web.compress_core :as cc)
+(import web.conditional :as cnd)
+(import web.compress :as cmp)
+
+;; Fail with a useful label without granting the test IO capabilities.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Construct pure fixtures that exercise the same WebReq and ReqEnv records as transports.
+(def- req ((method str) (path str) (hs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoLocal) method path "" "localhost" hs (vec) body "" "" 0 "test"))
+
+;; Read the first matching response field.
+(def- hd ((r wt/WebResp) (k str)) -> (? str)
+  (let ((xs (hc/header-values (wt/webresp-headers r) k))) (if (null xs) nil (car xs))))
+
+;; Build a test plan through the same validated API as callers.
+(def- plan-at-level ((mode cc/EtagMode) (level i64)) -> cc/CompressPlan
+  (match (cc/compress-cfg-validate (cc/make-compresscfg level 0 4096 (list (hc/CodingGzip)) mode nil))
+    ((res/Ok p) p) ((res/Err e) (error e))))
+
+;; Use the default test level unless the test compares selected wire representations.
+(def- plan ((mode cc/EtagMode)) -> cc/CompressPlan (plan-at-level mode 1))
+
+;; Verify that every exported quote/case marker blocks even an explicit Tier 2 override.
+(def- markers ((xs (list str)) (p cc/CompressPlan) (g wt/WebReq) (env wt/ReqEnv)) -> bool
+  (or (null xs)
+    (and (chk (car xs) (match (cc/compress-decide p (cc/CompressExplicitOptInNoSecrets "audited") g env
+         (wt/resp-text 200 (cat "prefix " (bytes-ascii-upcase (car xs)) " suffix")))
+          ((cc/CompressSkip why eligible) (and (not eligible) (match why ((cc/SkipFloor) t) (_ nil)))) (_ nil)))
+      (markers (cdr xs) p g env))))
+
+;; Check head certification, method qualification, and non-overridable sensitivity.
+(def- test-policy () -> bool
+  (let* ((env (wt/make-reqenv 0 0 "" nil "" "")) (p (plan (cc/EtagWeaken)))
+         (g (req "GET" "/a/x" (list (cons "Accept-Encoding" "gzip")) (wt/ReqEmpty)))
+         (k (hc/make-routekey "GET" "/a/:id")) (h (hc/make-routekey "HEAD" "/a/:id"))
+         (exact (hc/make-routekey "GET" "/a/x"))
+         (rs (list (cc/make-compressroute "/a" (cc/CompressPublic "cross-client identical") (list k exact))))
+         (shadowed (cons (cc/make-compressroute "/a/x" (cc/CompressNever) nil) rs))
+         (r (wt/resp-text 200 (b/repeat-byte 65 1024)))
+         (private (wt/resp-with-header r "Cache-Control" "max-age=30, PrIvAtE=\"field\"")))
+    (and (markers (cc/COMPRESS-SECRET-MARKERS) p g env)
+         (chk "method audit" (match (cc/compress-routes-validate rs (list k h) nil nil) ((res/Err _) t) (_ nil)))
+         (chk "explicit HEAD forbids certificate" (match (cc/compress-routes-validate nil (list k h) (list k) nil) ((res/Err _) t) (_ nil)))
+         (chk "session forbids certificate" (match (cc/compress-routes-validate nil (list k) (list k) (list k)) ((res/Err _) t) (_ nil)))
+         (chk "classified GET forbids certificate" (match (cc/compress-routes-validate rs (list k) (list k) nil) ((res/Err _) t) (_ nil)))
+         (chk "a longer Never prefix covers literal routes but not sibling parameter paths"
+           (and (match (cc/compress-routes-validate shadowed (list exact) (list exact) nil) ((res/Ok _) t) (_ nil))
+                (match (cc/compress-routes-validate shadowed (list k) (list k) nil) ((res/Err _) t) (_ nil))))
+         (chk "inventory uses methods and mount" (fx= (len (cc/route-inventory (list (wr/make-routespec "GET" "/a/:id" 1)
+                                                           (wr/make-routespec "HEAD" "/a/:id" 2)) t)) 3))
+         (chk "Tier 2 can be overridden" (match (cc/compress-decide p (cc/CompressExplicitOptInNoSecrets "audited") g env private)
+           ((cc/CompressApply _) t) (_ nil)))
+         (chk "legacy sensitivity remains the floor" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Set-Cookie" "x=1")))
+         (chk "no-transform is never overridden" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Cache-Control" "PUBLIC, NO-TRANSFORM"))))))
+
+;; Construct one encoder for a literal route, optionally certifying its metadata.
+(def- encoder-with-plan ((p cc/CompressPlan) (policy cc/CompressPolicy) (cert bool) (gen (? hc/EtagGen))) -> cmp/CompressEncoder
+  (let* ((k (hc/make-routekey "GET" "/a"))
+         (bindings (list (cc/make-compressroute "/a" policy (list k))))
+         (rs (match (cc/compress-routes-validate bindings (list k) (if cert (list k) nil) nil)
+               ((res/Ok r) r) ((res/Err e) (error e)))))
+    (cmp/compress-encoder-make p rs gen)))
+
+;; Use the usual validated plan for policy and precondition fixtures.
+(def- encoder ((mode cc/EtagMode) (policy cc/CompressPolicy) (cert bool) (gen (? hc/EtagGen))) -> cmp/CompressEncoder
+  (encoder-with-plan (plan mode) policy cert gen))
+
+;; Operate on a full handler response with its original request.
+(def- selection ((e cmp/CompressEncoder) (route (? hc/RouteKey)) (q wt/WebReq) (r wt/WebResp)) -> wt/WebResp
+  (cmp/compress-result-apply (cmp/compress-select e route nil q (wt/make-reqenv 0 0 "" nil "" "") r) r))
+
+;; Pin Vary, identity and byte-hashed validators, conditional ownership, and safe HEAD behavior.
+(def- test-selection () -> bool
+  (let* ((body (b/repeat-byte 88 1024)) (r (wt/resp-with-header (wt/resp-text 200 body) "etag" "\"x\""))
+         (weaken (encoder (cc/EtagWeaken) (cc/CompressPublic "public") nil nil))
+         (hash (encoder (cc/EtagVariantHash) (cc/CompressPublic "public") nil nil))
+         (ne (encoder (cc/EtagWeaken) (cc/CompressNever) t (hc/EtagGenStrong 4096)))
+         (ae (list (cons "Accept-Encoding" "gzip"))) (inm (cons "If-None-Match" "\"x\""))
+         (get (req "GET" "/a" ae (wt/ReqEmpty))) (head (req "HEAD" "/a" (cons inm ae) (wt/ReqEmpty)))
+         (empty (wt/resp-with-header (wt/resp-empty 200) "etag" "\"x\""))
+         (ident (selection weaken nil (req "GET" "/a" nil (wt/ReqEmpty)) r))
+         (gz (selection weaken nil get r)) (hashed (selection hash nil get r))
+         (h304 (selection weaken nil head r)) (h200 (selection hash nil head empty))
+         (key (hc/make-routekey "GET" "/a"))
+         (c304 (selection ne key head empty))
+         (nt (wt/resp-with-header empty "cache-control" "no-transform"))
+         (unknown (cmp/compress-result-apply (cmp/compress-select ne nil t head (wt/make-reqenv 0 0 "" nil "" "") nt) nt))
+         (untagged (selection weaken nil (req "GET" "/a" (list (cons "If-None-Match" "*")) (wt/ReqEmpty)) (wt/resp-text 200 body)))
+         (mismatch (req "GET" "/a" (list (cons "If-Match" "\"bad\"")) (wt/ReqEmpty)))
+         (cookie (wt/make-webresp 200 (list (cons "Cache-Control" "private, no-store") (cons "ETag" "\"x\""))
+                   (list (cons "Set-Cookie" "x=1")) (wt/RespBytes body) nil))
+         (failed (selection weaken nil mismatch cookie)))
+    (and (chk "identity and encoded weak tags agree" (and (equal (hd ident "etag") "W/\"x\"") (equal (hd gz "etag") (hd ident "etag"))
+          (equal (hd gz "content-encoding") "gzip") (equal (hd ident "vary") "Accept-Encoding")))
+         (chk "strong hash covers actual encoded payload" (match (wt/webresp-body hashed) ((wt/RespBytes s) (equal (hd hashed "etag") (cnd/etag-strong s))) (_ nil)))
+         (chk "body-bearing HEAD can revalidate" (and (fx= (wt/webresp-status h304) 304) (null (hd h304 "content-encoding"))))
+         (chk "uncertified bodyless HEAD cannot revalidate" (and (fx= (wt/webresp-status h200) 200) (null (hd h200 "etag")) (null (hd h200 "content-encoding"))))
+         (chk "certified HEAD retains valid validator" (fx= (wt/webresp-status c304) 304))
+         (chk "response-side refusal cannot certify a HEAD" (and (fx= (wt/webresp-status unknown) 200) (null (hd unknown "etag"))))
+         (chk "startup recheck uses the actual session keys and filter"
+           (and (match (cmp/compress-encoder-validate-routes ne (list key) (list key) nil) ((res/Err _) t) (_ nil))
+                (match (cmp/compress-encoder-validate-routes ne (list key) nil t) ((res/Err _) t) (_ nil))))
+         (chk "untagged present resource" (fx= (wt/webresp-status untagged) 304))
+         (chk "cookie trailer prevents 304" (fx= (wt/webresp-status (selection weaken nil (req "GET" "/a" (list inm) (wt/ReqEmpty)) cookie)) 200))
+         (chk "412 retains cache directives and trailer cookies" (and (fx= (wt/webresp-status failed) 412)
+           (equal (hd failed "cache-control") "private, no-store") (equal (wt/webresp-trailers failed) (wt/webresp-trailers cookie))
+           (null (hd failed "content-encoding")))))))
+
+;; Pin why only one conditional evaluator and one compressor may be installed.
+(def- test-forbidden-stacks () -> bool
+  (let* ((env (wt/make-reqenv 0 0 "" nil "" ""))
+         (e (encoder (cc/EtagVariantHash) (cc/CompressPublic "public") nil nil))
+         (body (cat "<input name=\"u-_csrf\">" (b/repeat-byte 65 2048)))
+         (leaf (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) (wt/resp-text 200 body)))
+         (alone (funcall (cmp/mw-compress e) leaf))
+         (bad-gzip (funcall (cmp/mw-compress e) (funcall (mw/mw-gzip 1) leaf)))
+         (gen (hc/EtagGenStrong 4096)) (bad-cond (funcall (cnd/mw-conditional gen) alone))
+         (gzip (req "GET" "/a" (list (cons "Accept-Encoding" "gzip")) (wt/ReqEmpty)))
+         (tagged (req "GET" "/a" (list (cons "If-None-Match" (cnd/etag-strong body))) (wt/ReqEmpty))))
+    (and (chk "legacy gzip hides a CSRF marker from the new floor"
+           (and (null (hd (funcall alone gzip env) "content-encoding"))
+                (equal (hd (funcall bad-gzip gzip env) "content-encoding") "gzip")))
+         (chk "an outer conditional layer would re-evaluate the compressor's 200"
+           (and (fx= 200 (wt/webresp-status (funcall alone tagged env)))
+                (fx= 304 (wt/webresp-status (funcall bad-cond tagged env))))))))
+
+;; A response carrying identity representation metadata in both HTTP field sections.
+(def- response-with-stale-metadata () -> wt/WebResp
+  (let ((stale (list (cons "CoNtEnT-DiGeSt" "old") (cons "Repr-Digest" "old") (cons "Content-Length" "1024"))))
+    (wt/make-webresp 200 (cons (cons "Content-Type" "text/plain") stale)
+      (append stale (list (cons "X-Keep-Trailer" "yes"))) (wt/RespBytes (b/repeat-byte 88 1024)) nil)))
+
+;; Encoding invalidates representation metadata but must not overwrite a different response.
+(def- test-apply () -> bool
+  (let* ((e (encoder (cc/EtagWeaken) (cc/CompressPublic "public") nil nil))
+         (q (req "GET" "/a" (list (cons "Accept-Encoding" "gzip")) (wt/ReqEmpty)))
+         (r (response-with-stale-metadata)) (env (wt/make-reqenv 0 0 "" nil "" ""))
+         (decision (cmp/compress-select e nil nil q env r)) (encoded (cmp/compress-result-apply decision r))
+         (other-status (wt/resp-text 201 (b/repeat-byte 88 1024)))
+         (other-length (wt/resp-text 200 (b/repeat-byte 88 1023))))
+    (and (chk "encoded response omits identity digest and length in both sections"
+           (and (equal (hd encoded "content-encoding") "gzip") (equal (hd encoded "content-type") "text/plain")
+                (null (hd encoded "content-length")) (null (hd encoded "content-digest")) (null (hd encoded "repr-digest"))
+                (equal (wt/webresp-trailers encoded) (list (cons "X-Keep-Trailer" "yes")))))
+         (chk "selection refuses different status at the same length" (equal (cmp/compress-result-apply decision other-status) other-status))
+         (chk "selection refuses different length at the same status" (equal (cmp/compress-result-apply decision other-length) other-length)))))
+
+;; The selected strong tag must track a compression-level change in the wire representation.
+(def- test-level-tags () -> bool
+  (let* ((mode (cc/EtagVariantHash)) (policy (cc/CompressPublic "public"))
+         (lo (encoder-with-plan (plan-at-level mode 1) policy nil nil))
+         (hi (encoder-with-plan (plan-at-level mode 6) policy nil nil))
+         (q (req "GET" "/a" (list (cons "Accept-Encoding" "gzip")) (wt/ReqEmpty)))
+         (r (wt/resp-text 200 (b/repeat-pattern "public variant bytes\n" 3072)))
+         (one (selection lo nil q r)) (six (selection hi nil q r)))
+    (chk "compression level changes the selected bytes and their strong tags"
+      (match (wt/webresp-body one)
+        ((wt/RespBytes a) (match (wt/webresp-body six)
+          ((wt/RespBytes b6) (and (equal (hd one "content-encoding") "gzip") (equal (hd six "content-encoding") "gzip")
+            (not (equal a b6)) (equal (hd one "etag") (cnd/etag-strong a))
+            (equal (hd six "etag") (cnd/etag-strong b6)) (not (equal (hd one "etag") (hd six "etag"))))) (_ nil)))
+        (_ nil)))))
+
+;; Static gates count actual codec entry traces for 0=decision, 1=early 304 and 2=encoded positive control.
+(def encoder-call-probe ((scenario i64)) -> bool
+  (let* ((policy (cc/CompressPublic "public")) (p (plan (cc/EtagWeaken)))
+         (e (encoder-with-plan p policy nil nil)) (env (wt/make-reqenv 0 0 "" nil "" ""))
+         (ae (list (cons "Accept-Encoding" "gzip"))) (q (req "GET" "/a" ae (wt/ReqEmpty)))
+         (r (wt/resp-with-header (wt/resp-text 200 (b/repeat-byte 65 1024)) "ETag" "\"x\"")))
+    (cond ((fx= scenario 0) (chk "decide chooses gzip" (match (cc/compress-decide p policy q env r)
+             ((cc/CompressApply (hc/CodingGzip)) t) (_ nil))))
+          ((fx= scenario 1) (let* ((conditional (req "GET" "/a" (cons (cons "If-None-Match" "W/\"x\"") ae) (wt/ReqEmpty)))
+                                   (out (selection e nil conditional r)))
+             (chk "weak 304 needs no wire bytes" (and (fx= (wt/webresp-status out) 304) (equal (hd out "etag") "W/\"x\"")))))
+          ((fx= scenario 2) (chk "positive control encodes" (equal (hd (selection e nil q r) "content-encoding") "gzip")))
+          (t (error "unknown encoder-call-probe scenario")))))
+
+;; Pure entry point compiled independently at both optimization levels.
+(def main () -> str
+  (if (and (test-policy) (test-selection) (test-forbidden-stacks) (test-apply) (test-level-tags)
+           (encoder-call-probe 0) (encoder-call-probe 1) (encoder-call-probe 2))
+    "PASS w7_compress_pure_test" (error "FAIL w7_compress_pure_test")))

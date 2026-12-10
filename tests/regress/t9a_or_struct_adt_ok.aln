@@ -1,0 +1,35 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9A Feature 3: struct, ADT, `(pid M)`, and container members inside closed unions, with
+;; `<Struct>-p` / `<Data>-p` partition narrowing.
+(struct Pt (x i64) (y i64))
+
+(data Shape (Circle i64) (Square i64))
+
+;; A genuine generated struct predicate partitions the union.
+(def pt-or-str ((v (or Pt str))) -> i64
+  (if (Pt-p v) (Pt-x v) (string-length v)))
+
+;; An ADT predicate partitions the union the same way.
+(def shape-or-i ((v (or Shape i64))) -> i64
+  (if (Shape-p v) 100 v))
+
+;; `(pid M)` is an ordinary union member and `pidp` selects it.
+(def pid-or-str ((v (or (pid i64) str))) -> i64
+  (if (pidp v) 1 (string-length v)))
+
+;; Container members keep their element types through narrowing.
+(def list-or-map ((v (or (list i64) (map str i64)))) -> i64
+  (if (mapp v) (map-len v) (xa-list-len-local v)))
+
+(def xa-list-len-local ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ 1 (xa-list-len-local (cdr xs)))))
+
+(def main () -> (list i64) !net
+  (list (pt-or-str (make-Pt 11 2))
+        (pt-or-str "abc")
+        (shape-or-i (Circle 1))
+        (shape-or-i 42)
+        (pid-or-str (make-pid 1 0))
+        (pid-or-str "zz")
+        (list-or-map (list 1 2 3))
+        (list-or-map (map-put (make-map) "a" 1))))

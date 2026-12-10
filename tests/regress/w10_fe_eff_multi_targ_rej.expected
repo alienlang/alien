@@ -1,0 +1,1 @@
+COMPILE-ERROR: calling run-spec requires effect (!io !actors) not declared on bad

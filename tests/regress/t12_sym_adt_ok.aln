@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: an ADT variant field may carry a singleton symbol type.
+(data Ev (Done (s 'ok)) (Fail (c i64)))
+(def code ((e Ev)) -> i64 (match e ((Done s) (if (eq s 'ok) 1 0)) ((Fail c) c)))
+(def main () -> i64 (+ (* 10 (code (Done 'ok))) (code (Fail 5))))

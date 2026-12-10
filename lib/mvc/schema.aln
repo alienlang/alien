@@ -1,0 +1,1079 @@
+;;; lib/mvc/schema.aln -- AlienMVC pure defschema macro and its checked mvc__ runtime support
+;;; 100% pure (--caps none --strict-types); imports ONLY result, mvc.core, mvc.changeset, mvc.rowpack,
+;;; db.types and json / json_scan (zero web.* / acr_*), so schemas compile for native, AOT mobile and
+;;; wasm32 targets. defschema expands at compile time into a typed struct with an automatic row-ver CAS column,
+;;; TableSchema metadata, DbRow codecs, a direct typed decoder of mvc.rowpack-packed rows (zero intermediate
+;;; DbRow/DbVal allocation), mandatory opt-in :permit allowlists (separate create/update), Changeset builders running
+;;; the declared validators, and mandatory opt-in :expose JSON serializers. Every emitted reference is fully qualified
+;;; (no generated imports).
+
+(module mvc.schema
+  (export
+    defschema
+    mvc__permit mvc__p-i64 mvc__p-bool mvc__chk-i64 mvc__chk-bool
+    mvc__row-check mvc__row-i64 mvc__row-str mvc__row-bool
+    mvc__pk-check mvc__pk-err mvc__pk-i64 mvc__pk-str mvc__pk-bool
+    mvc__jv-i64! mvc__jv-str! mvc__jv-strq-open!
+    mvc__jv-str-slice-open! mvc__jv-bool!
+    mvc__json-list mvc__json-cap mvc__chunk-kind2-p mvc__chunks-json-cap
+    mvc__col-name-error mvc__schema-symbols mvc__collision-error mvc__col-in-p)
+
+  (import result :as res)
+  (import mvc.core :as core)
+  (import mvc.changeset :as chg)
+  (import db.types :as dbt)
+  (import mvc.rowpack :as rp)
+  (import json :as json)
+  (import json_scan :as scan)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Runtime support referenced by expansions (exported with the mvc__ prefix)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fold allowlisted keys into acc, failing closed on the first key with more than one value.
+  (def- permit-loop ((raw core/RawParams) (keys (list str)) (acc (map str str)))
+      -> (res/Result core/PermittedParams core/ParamErr)
+    (if (null keys)
+      (res/Ok (core/make-permittedparams acc (map)))
+      (match (core/rawparams-get-scalar raw (car keys))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (permit-loop raw (cdr keys) (if (null v) acc (put acc (car keys) v)))))))
+
+  ;; Strong parameters: keep only the allowlisted keys of raw (others are ignored), rejecting any allowlisted key
+  ;; supplied more than once with Err 'ambiguous-key (a 400 at the controller).
+  (def mvc__permit ((raw core/RawParams) (keys (list str))) -> (res/Result core/PermittedParams core/ParamErr)
+    (permit-loop raw keys (map)))
+
+  ;; Permitted integer k, or dflt when absent or malformed (mvc__chk-i64 records the malformed case).
+  (def mvc__p-i64 ((p core/PermittedParams) (k str) (dflt i64)) -> i64
+    (match (core/permitted-get-i64 p k)
+      ((res/Ok v) (if (null v) dflt v))
+      ((res/Err _) dflt)))
+
+  ;; Permitted boolean k, or dflt when absent or malformed (mvc__chk-bool records the malformed case).
+  (def mvc__p-bool ((p core/PermittedParams) (k str) (dflt bool)) -> bool
+    (match (core/permitted-get-bool p k dflt)
+      ((res/Ok v) v)
+      ((res/Err _) dflt)))
+
+  ;; Record a "type" error on k when its permitted value is present but not a strict decimal integer.
+  (def (mvc__chk-i64 a) ((cs (core/Changeset a)) (p core/PermittedParams) (k str)) -> (core/Changeset a)
+    (match (core/permitted-get-i64 p k)
+      ((res/Ok _) cs)
+      ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid integer"))))
+
+  ;; Record a "type" error on k when its permitted value is present but not a recognized boolean.
+  (def (mvc__chk-bool a) ((cs (core/Changeset a)) (p core/PermittedParams) (k str)) -> (core/Changeset a)
+    (match (core/permitted-get-bool p k nil)
+      ((res/Ok _) cs)
+      ((res/Err _) (chg/cs-add-error cs k "type" "is not a valid boolean"))))
+
+  ;; True iff v is a DbVal of column type ty ('i64, 'str or 'bool).
+  (def- dbval-of-type-p ((v dbt/DbVal) (ty sym)) -> bool
+    (match v
+      ((dbt/DbInt _) (eq ty 'i64))
+      ((dbt/DbText _) (eq ty 'str))
+      ((dbt/DbBool _) (eq ty 'bool))
+      (_ nil)))
+
+  ;; "" iff vals[i..] match types positionally, else a decode diagnostic.
+  (def- row-types-loop ((vs (vec dbt/DbVal)) (i i64) (types (list sym))) -> str
+    (cond
+      ((null types) (if (fx= i (len vs)) "" "dbrow: too many columns"))
+      ((fx>= i (len vs)) "dbrow: too few columns")
+      ((dbval-of-type-p (at vs i) (car types)) (row-types-loop vs (fx+ i 1) (cdr types)))
+      (t (cat "dbrow: column " (str i) " is not " (str (car types))))))
+
+  ;; Decode precheck for dbrow-><name>: exact arity, per-column types, and column 0 equal to the row's pk.
+  (def mvc__row-check ((r dbt/DbRow) (types (list sym))) -> str
+    (let* ((vs (dbt/dbrow-vals r))
+           (why (row-types-loop vs 0 types)))
+      (cond
+        ((not (equal why "")) why)
+        ((fx= (len vs) 0) "dbrow: no columns")
+        (t (match (at vs 0)
+             ((dbt/DbInt n) (if (fx= n (dbt/dbrow-pk r)) "" "dbrow: pk column disagrees with row pk"))
+             (_ "dbrow: pk column is not an integer"))))))
+
+  ;; Integer at column i of a prechecked row (0 if not an integer).
+  (def mvc__row-i64 ((r dbt/DbRow) (i i64)) -> i64
+    (match (at (dbt/dbrow-vals r) i)
+      ((dbt/DbInt n) n)
+      (_ 0)))
+
+  ;; String at column i of a prechecked row ("" if not text).
+  (def mvc__row-str ((r dbt/DbRow) (i i64)) -> str
+    (match (at (dbt/dbrow-vals r) i)
+      ((dbt/DbText s) s)
+      (_ "")))
+
+  ;; Boolean at column i of a prechecked row (nil if not a bool).
+  (def mvc__row-bool ((r dbt/DbRow) (i i64)) -> bool
+    (match (at (dbt/dbrow-vals r) i)
+      ((dbt/DbBool b) b)
+      (_ nil)))
+
+  ;; Decode precheck for packed-><name>: the row at p of packed bytes s against rowpack column tags.
+  (def mvc__pk-check ((s str) (p i64) (tags str)) -> str (rp/rowpack-row-check s p tags))
+
+  ;; Produce the canonical rowpack diagnostic Err when an inlined packed-><name> fast check fails.
+  (def (mvc__pk-err a) ((s str) (p i64) (tags str)) -> (res/Result a str)
+    (let ((why (rp/rowpack-row-check s p tags)))
+      (res/Err (if (equal why "") "rowpack: malformed row" why))))
+
+  ;; Integer at column i of the prechecked packed row at p.
+  (def mvc__pk-i64 ((s str) (p i64) (i i64)) -> i64 (rp/rowpack-col-i64 s p i))
+
+  ;; String at column i of the prechecked packed row at p.
+  (def mvc__pk-str ((s str) (p i64) (i i64)) -> str (rp/rowpack-col-str s p i))
+
+  ;; Boolean at column i of the prechecked packed row at p.
+  (def mvc__pk-bool ((s str) (p i64) (i i64)) -> bool (rp/rowpack-col-bool s p i))
+
+  ;; Static 200-byte ASCII digit-pair lookup table ("00".."99") for fast two-digit integer formatting.
+  (def- dec-pairs () -> str
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899")
+
+  ;; Push a zero-padded 4-digit integer (0..9999) as one inline u32 store.
+  (def- push-4d! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+    (let ((hi (fx/ v 100)))
+      (strbuf-push-u32! sb
+        (fxor (bytes-u16-at tbl (fxshl hi 1))
+              (fxshl (bytes-u16-at tbl (fxshl (fx- v (fx* hi 100)) 1)) 16)))))
+
+  ;; Push a positive integer (0..9999) without leading zeros using inline u8/u16 stores.
+  (def- push-small! ((sb !strbuf) (v i64) (tbl str)) -> !strbuf
+    (cond
+      ((fx< v 10) (strbuf-push-byte! sb (fx+ 48 v)))
+      ((fx< v 100) (strbuf-push-u16! sb (bytes-u16-at tbl (fxshl v 1))))
+      ((fx< v 1000)
+       (let ((d0 (fx/ v 100)))
+         (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 d0)) (bytes-u16-at tbl (fxshl (fx- v (fx* d0 100)) 1)))))
+      (t (push-4d! sb v tbl))))
+
+  ;; Append a pre-rendered JSON member prefix ({"k": or ,"k":) and an integer value using fast inline u8/u16 digits.
+  (def mvc__jv-i64! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
+    (let (((sb1 !strbuf) (strbuf-push-str! sb prefix)))
+      (cond
+        ((fx< v 0) (strbuf-push-i64! sb1 v))
+        ((fx< v 10) (strbuf-push-byte! sb1 (fx+ 48 v)))
+        ((fx< v 100) (strbuf-push-u16! sb1 (bytes-u16-at (dec-pairs) (fxshl v 1))))
+        ((fx< v 10000) (push-small! sb1 v (dec-pairs)))
+        ((fx< v 100000000)
+         (let* ((tbl (dec-pairs)) (hi (fx/ v 10000)) (lo (fx- v (fx* hi 10000))))
+           (push-4d! (push-small! sb1 hi tbl) lo tbl)))
+        ((fx< v 1000000000000)
+         (let* ((tbl (dec-pairs)) (hi (fx/ v 100000000)) (r1 (fx- v (fx* hi 100000000)))
+                (mid (fx/ r1 10000)) (lo (fx- r1 (fx* mid 10000))))
+           (push-4d! (push-4d! (push-small! sb1 hi tbl) mid tbl) lo tbl)))
+        (t (strbuf-push-i64! sb1 v)))))
+
+  ;; Lowercase hex digit of nibble v.
+  (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Append the JSON escape of byte b using inline u16 stores for the seven 2-byte escapes, and u00XX for controls/invalid UTF-8.
+  (def- push-json-esc! ((sb !strbuf) (b i64)) -> !strbuf
+    (case b
+      (34 (strbuf-push-u16! sb 8796))
+      (92 (strbuf-push-u16! sb 23644))
+      (8 (strbuf-push-u16! sb 25180))
+      (12 (strbuf-push-u16! sb 26204))
+      (10 (strbuf-push-u16! sb 28252))
+      (13 (strbuf-push-u16! sb 29276))
+      (9 (strbuf-push-u16! sb 29788))
+      (else (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (hex-digit (fxand (fxshr b 4) 15)))
+              (hex-digit (fxand b 15))))))
+
+  ;; Append s[i..n) JSON-escaped using direct SIMD bytes-find-json-special with a 1-byte tail fast path.
+  (def- push-json-body! ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (cond
+      ((fx>= i n) sb)
+      ((fx= (fx+ i 1) n)
+       (let ((b (byte s i)))
+         (if (and (fx>= b 32) (fx< b 128) (not (fx= b 34)) (not (fx= b 92)))
+           (strbuf-push-byte! sb b)
+           (push-json-esc! sb b))))
+      (t
+       (let ((j0 (bytes-find-json-special s i n)))
+         (if (fx>= j0 n)
+           (strbuf-push-slice! sb s i n)
+           (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 n)))
+                  ((sb1 !strbuf) (cond
+                                   ((fx> j (fx+ i 1)) (strbuf-push-slice! sb s i j))
+                                   ((fx> j i) (strbuf-push-byte! sb (byte s i)))
+                                   (t sb))))
+             (if (fx>= j n) sb1 (push-json-body! (push-json-esc! sb1 (byte s j)) s (fx+ j 1) n))))))))
+
+  ;; Append JSON-escaped body of string v without closing quote onto sb1 (which already ends with opening quote).
+  (def- push-quoted-str-open! ((sb1 !strbuf) (v str)) -> !strbuf
+    (let* ((n (len v))
+           (j0 (bytes-find-json-special v 0 n)))
+      (cond
+        ((fx>= j0 n) (strbuf-push-str! sb1 v))
+        ((fx< (byte v j0) 128)
+         (let* (((sb2 !strbuf) (if (fx> j0 0) (strbuf-push-slice! sb1 v 0 j0) sb1))
+                ((sb3 !strbuf) (push-json-esc! sb2 (byte v j0))))
+           (push-json-body! sb3 v (fx+ j0 1) n)))
+        (t
+         (let* ((j (scan/scan-plain v j0 n))
+                ((sb2 !strbuf) (if (fx> j 0) (strbuf-push-slice! sb1 v 0 j) sb1)))
+           (if (fx>= j n) sb2 (push-json-body! (push-json-esc! sb2 (byte v j)) v (fx+ j 1) n)))))))
+
+  ;; Append prefix-q (ending with opening quote) and JSON-escaped body of v without closing quote (fused into next prefix).
+  (def mvc__jv-strq-open! ((sb !strbuf) (prefix-q str) (v str)) -> !strbuf
+    (push-quoted-str-open! (strbuf-push-str! sb prefix-q) v))
+
+  ;; Append a pre-rendered JSON member prefix and an RFC 8259 quoted string value (the bytes of json/quote-str v),
+  ;; streamed with no intermediate string.
+  (def mvc__jv-str! ((sb !strbuf) (prefix str) (v str)) -> !strbuf
+    (strbuf-push-byte! (push-quoted-str-open! (strbuf-push-byte! (strbuf-push-str! sb prefix) 34) v) 34))
+
+  ;; Append prefix-q (ending with opening quote) and JSON-escaped slice s[lo..hi) without closing quote (fused into next prefix).
+  (def mvc__jv-str-slice-open! ((sb !strbuf) (prefix-q str) (s str) (lo i64) (hi i64)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb prefix-q))
+           (j0 (bytes-find-json-special s lo hi)))
+      (cond
+        ((fx>= j0 hi) (if (fx> hi lo) (strbuf-push-slice! sb1 s lo hi) sb1))
+        ((fx< (byte s j0) 128)
+         (let* (((sb2 !strbuf) (if (fx> j0 lo) (strbuf-push-slice! sb1 s lo j0) sb1))
+                ((sb3 !strbuf) (push-json-esc! sb2 (byte s j0))))
+           (push-json-body! sb3 s (fx+ j0 1) hi)))
+        (t
+         (let* ((j (scan/scan-plain s j0 hi))
+                ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb1 s lo j) sb1)))
+           (if (fx>= j hi) sb2 (push-json-body! (push-json-esc! sb2 (byte s j)) s (fx+ j 1) hi)))))))
+
+  ;; Initial capacity for the JSON array of n serialized records, sized to avoid regrowth while staying nursery-friendly.
+  (def mvc__json-cap ((n i64)) -> i64 (if (fx> n 6144) 1048576 (fx+ 64 (fx* 160 n))))
+
+  ;; True iff s is a valid kind-2 packed row-list chunk ([u32=1, u8=2, u32=cnt, ...]).
+  (def mvc__chunk-kind2-p ((s str)) -> bool
+    (and (fx>= (len s) 9) (fx= (bytes-u32-at s 0) 1) (fx= (byte s 4) 2)))
+
+  ;; Sum encoded row counts across kind-2 chunks in cs.
+  (def- chunks-row-count ((cs (list str)) (acc i64)) -> i64
+    (if (null cs)
+      acc
+      (let ((s (car cs)))
+        (chunks-row-count (cdr cs) (if (mvc__chunk-kind2-p s) (fx+ acc (bytes-u32-at s 5)) acc)))))
+
+  ;; Upfront JSON !strbuf capacity for streaming packed kind-2 row chunks cs.
+  (def mvc__chunks-json-cap ((cs (list str))) -> i64
+    (mvc__json-cap (chunks-row-count cs 0)))
+
+  ;; Append a pre-rendered JSON member prefix and a boolean value.
+  (def mvc__jv-bool! ((sb !strbuf) (prefix str) (v bool)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-str! sb prefix) (if v "true" "false")))
+
+  ;; Append f of each element, comma separated.
+  (def- (json-list-loop a !e) ((sb !strbuf) (xs (list a)) (f (fn (a) str !e)) (first bool)) -> !strbuf !e
+    (if (null xs)
+      sb
+      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (funcall f (car xs)))))
+        (json-list-loop sb2 (cdr xs) f nil))))
+
+  ;; JSON array of f applied to every element of xs, in one buffer.
+  (def (mvc__json-list a !e) ((xs (list a)) (f (fn (a) str !e))) -> str !e
+    (strbuf-to-str (strbuf-push-byte! (json-list-loop (strbuf-push-byte! (strbuf-new 256) 91) xs f t) 93)))
+
+  ;; True iff s[i..n) is lowercase [a-z0-9-].
+  (def- ident-tail-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))
+       (ident-tail-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; defschema column-name rule ("" when allowed): a lowercase [a-z][a-z0-9-]* identifier other than t/nil and never
+  ;; u-* or _* (so the single "u-" strip of form keys stays injective and control keys like _csrf never collide).
+  (def mvc__col-name-error ((s str)) -> str
+    (let ((n (len s)))
+      (cond
+        ((and (fx>= n 2) (string-eq-at s 0 "u-")) (cat "defschema: column " s " must not start with u-"))
+        ((and (fx>= n 1) (fx= (byte s 0) 95)) (cat "defschema: column " s " must not start with _"))
+        ((or (fx= n 0) (fx< (byte s 0) 97) (fx> (byte s 0) 122) (not (ident-tail-p s 1 n)) (equal s "t") (equal s "nil"))
+         (cat "defschema: column " s " must be a lowercase [a-z][a-z0-9-]* identifier"))
+        (t ""))))
+
+  ;; Names generated for a struct named n with field names fs: constructor, predicate, getters and updaters.
+  (def- struct-names ((n str) (fs (list str)) (acc (list str))) -> (list str)
+    (if (null fs)
+      (cons (cat "make-" n) (cons (cat n "-p") acc))
+      (struct-names n (cdr fs) (cons (cat n "-" (car fs)) (cons (cat n "-with-" (car fs)) acc)))))
+
+  ;; First string of xs occurring again later in xs, or "".
+  (def- first-dup ((xs (list str))) -> str
+    (cond
+      ((null xs) "")
+      ((not (null (member (car xs) (cdr xs)))) (car xs))
+      (t (first-dup (cdr xs)))))
+
+  ;; Every symbol name a (defschema n ...) expansion with column names fs defines or binds: the columns themselves
+  ;; (create parameters), the struct's generated names and the generated functions.
+  (def mvc__schema-symbols ((n str) (fs (list str))) -> (list str)
+    (append fs (struct-names n fs
+                 (list (cat n "-table-id") (cat n "-schema") (cat n "-unique-cols") (cat n "->dbrow") (cat "dbrow->" n)
+                       (cat "packed->" n) (cat "packed->" n "-json!")
+                       (cat "packed->" n "-json-at!")
+                       (cat "packed->" n "-rows-json!") (cat "packed->" n "-chunks-json")
+                       (cat n "-permit-create") (cat n "-permit-update") (cat n "-changeset-create")
+                       (cat n "-changeset-update") (cat n "->json") (cat n "s->json") (cat n "->json!")
+                       (cat n "s->json!") (cat n "-api-name") (cat n "-api-fields") (cat n "-api-secret-names")
+                       (cat n "-changeset-update-only") (cat n "-pk-auto-p")))))
+
+  ;; defschema collision rule ("" when allowed): no symbol of mvc__schema-symbols may repeat (catching, e.g., a
+  ;; with-title column next to title, a schema column, or a user row-ver column).
+  (def mvc__collision-error ((n str) (fs (list str))) -> str
+    (let ((d (first-dup (mvc__schema-symbols n fs))))
+      (if (equal d "") "" (cat "defschema: generated symbol collision on " d))))
+
+  ;; True iff column name c is listed in cols (the runtime gate of <n>-changeset-update-only).
+  (def mvc__col-in-p ((cols (list str)) (c str)) -> bool
+    (cond ((null cols) nil) ((equal (car cols) c) t) (t (mvc__col-in-p (cdr cols) c))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Macro-time clause parsing & checks (expansion only)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Symbol from concatenated string parts.
+  (def- mksym (&rest parts)
+    (sym (apply cat parts)))
+
+  ;; (found . value) for key in a flat :key value option list, or nil; odd lists are macro errors.
+  (def- opt-find (opts key ctx)
+    (cond
+      ((null opts) nil)
+      ((null (cdr opts)) (error (cat "defschema: option without value in " ctx)))
+      ((eq (car opts) key) (cons t (car (cdr opts))))
+      (t (opt-find (cdr (cdr opts)) key ctx))))
+
+  ;; Reject option keys outside allowed and reject duplicate option keys.
+  (def- opt-check-keys-loop (opts allowed seen ctx)
+    (cond
+      ((null opts) t)
+      ((null (cdr opts)) (error (cat "defschema: option without value in " ctx)))
+      ((not (member (car opts) allowed)) (error (cat "defschema: unknown option " (str (car opts)) " in " ctx)))
+      ((member (car opts) seen) (error (cat "defschema: duplicate option " (str (car opts)) " in " ctx)))
+      (t (opt-check-keys-loop (cdr (cdr opts)) allowed (cons (car opts) seen) ctx))))
+
+  (def- opt-check-keys (opts allowed ctx)
+    (opt-check-keys-loop opts allowed nil ctx))
+
+  ;; Strictly validate a boolean schema option (:expose, :auto); reject non-boolean tokens like false or 0.
+  (def- check-bool-opt (v key cname)
+    (cond
+      ((eq v 't) t)
+      ((null v) nil)
+      (t (error (cat "defschema: option " (str key) " in " cname " must be t or nil (got " (format-sexp v) ")")))))
+
+  ;; Validate a column name symbol through mvc__col-name-error (macro error on failure).
+  (def- check-col-name (nm)
+    (if (not (symbolp nm))
+      (error "defschema: column name must be a symbol")
+      (let* ((s (str nm))
+             (why (mvc__col-name-error s)))
+        (if (equal why "") s (error why)))))
+
+  ;; Validate a column type symbol.
+  (def- check-col-type (ty cname)
+    (if (member ty '(i64 str bool))
+      ty
+      (error (cat "defschema: column " cname " has unsupported type " (str ty) " (use i64, str or bool)"))))
+
+  ;; Column record: (name-sym name-str type pk auto permit-create permit-update expose validators index default
+  ;; has-default secret).
+  (def- mk-col (nm s ty pk auto pc pu ex vals idx dflt hasd secret)
+    (list nm s ty pk auto pc pu ex vals idx dflt hasd secret))
+
+  ;; Column name symbol (struct field and create parameter name).
+  (def- col-sym (c) (nth 0 c))
+  ;; Column name string (ColDef name, params key and JSON key).
+  (def- col-str (c) (nth 1 c))
+  ;; Column type symbol ('i64, 'str or 'bool).
+  (def- col-type (c) (nth 2 c))
+  ;; True for the primary key column.
+  (def- col-pk (c) (nth 3 c))
+  ;; True for an :auto primary key (assigned by the repository, 0 in create changesets).
+  (def- col-auto (c) (nth 4 c))
+  ;; True iff :permit lists create.
+  (def- col-pc (c) (nth 5 c))
+  ;; True iff :permit lists update.
+  (def- col-pu (c) (nth 6 c))
+  ;; True iff the column is serialized by <name>->json.
+  (def- col-expose (c) (nth 7 c))
+  ;; Checked :validate specs.
+  (def- col-vals (c) (nth 8 c))
+  ;; Index kind ('ordered, 'hash or nil).
+  (def- col-index (c) (nth 9 c))
+  ;; :default literal (meaningful only when col-has-default).
+  (def- col-default (c) (nth 10 c))
+  ;; True iff :default was given.
+  (def- col-has-default (c) (nth 11 c))
+  ;; True iff the column is forbidden in all API schemas.
+  (def- col-secret (c) (nth 12 c))
+
+  ;; Check a :permit list holds only create / update.
+  (def- check-permit (ps cname)
+    (cond
+      ((null ps) t)
+      ((not (pairp ps)) (error (cat "defschema: :permit of " cname " must be a list such as (create update)")))
+      ((member (car ps) '(create update)) (check-permit (cdr ps) cname))
+      (t (error (cat "defschema: :permit of " cname " allows only create and update")))))
+
+  ;; Check a :default literal matches the column type.
+  (def- check-default (d ty cname)
+    (cond
+      ((and (eq ty 'str) (stringp d)) d)
+      ((and (eq ty 'i64) (fixnump d)) d)
+      ((and (eq ty 'bool) (or (eq d 't) (null d))) d)
+      (t (error (cat "defschema: :default of " cname " does not match type " (str ty))))))
+
+  ;; Check one :validate spec against the column type (including exact arity).
+  (def- check-validator (v ty cname)
+    (let ((k (if (pairp v) (car v) nil))
+          (n (if (pairp v) (len v) 0)))
+      (cond
+        ((and (member k '(required length utf8-length inclusion format)) (not (eq ty 'str)))
+         (error (cat "defschema: validator " (str k) " needs a str column: " cname)))
+        ((and (eq k 'range) (not (eq ty 'i64))) (error (cat "defschema: validator range needs an i64 column: " cname)))
+        ((and (eq k 'required) (not (= n 1)))
+         (error (cat "defschema: required takes no arguments in column: " cname)))
+        ((and (member k '(length utf8-length range)) (not (and (= n 3) (fixnump (nth 1 v)) (fixnump (nth 2 v)))))
+         (error (cat "defschema: validator " (str k) " needs exactly two integer bounds: " cname)))
+        ((and (eq k 'format) (not (and (= n 2) (stringp (nth 1 v)) (<= (len (nth 1 v)) 256))))
+         (error (cat "defschema: format needs one pattern string of at most 256 bytes: " cname)))
+        ((and (eq k 'custom) (not (and (= n 4) (symbolp (nth 1 v)) (stringp (nth 2 v)) (stringp (nth 3 v))
+                                       (not (string-eq-at (str (nth 1 v)) 0 "mvc_")))))
+         (error (cat "defschema: custom needs (custom pred-fn \"code\" \"msg\"): " cname)))
+        ((member k '(required length utf8-length inclusion format range custom)) v)
+        (t (error (cat "defschema: unknown validator in column " cname))))))
+
+  ;; Check every :validate spec.
+  (def- check-validators (vs ty cname)
+    (cond
+      ((null vs) nil)
+      ((not (pairp vs)) (error (cat "defschema: :validate of " cname " must be a list of specs")))
+      (t (cons (check-validator (car vs) ty cname) (check-validators (cdr vs) ty cname)))))
+
+  ;; Check an :index option value.
+  (def- check-index (ix cname)
+    (cond
+      ((null ix) nil)
+      ((eq ix ':ordered) 'ordered)
+      ((eq ix ':hash) 'hash)
+      (t (error (cat "defschema: :index of " cname " must be :ordered or :hash")))))
+
+  ;; Parse (:col name type :permit (...) :expose t|nil [:validate (...)] [:index k] [:default v]).
+  (def- parse-col (cl)
+    (if (< (len cl) 3)
+      (error "defschema: (:col name type ...) needs a name and a type")
+      (let* ((s (check-col-name (nth 1 cl)))
+             (ty (check-col-type (nth 2 cl) s))
+             (opts (cdr (cdr (cdr cl))))
+             (ok (opt-check-keys opts '(:permit :expose :secret :validate :index :default) s))
+             (pm (opt-find opts ':permit s))
+             (ex (opt-find opts ':expose s))
+             (secret (opt-find opts ':secret s))
+             (vs (opt-find opts ':validate s))
+             (ix (opt-find opts ':index s))
+             (df (opt-find opts ':default s)))
+        (cond
+          ((null pm) (error (cat "defschema: column " s " needs an explicit :permit (...) allowlist")))
+          ((null ex) (error (cat "defschema: column " s " needs an explicit :expose t or :expose nil")))
+          (t
+           (let ((expose (check-bool-opt (cdr ex) ':expose s))
+                 (hidden (if (null secret) nil (check-bool-opt (cdr secret) ':secret s))))
+             (if (and expose hidden) (error (cat "defschema: :secret t conflicts with :expose t in " s))
+               (progn
+                 (check-permit (cdr pm) s)
+                 (mk-col (nth 1 cl) s ty nil nil (not (null (member 'create (cdr pm))))
+                   (not (null (member 'update (cdr pm)))) expose
+                   (check-validators (if (null vs) nil (cdr vs)) ty s) (check-index (if (null ix) nil (cdr ix)) s)
+                   (if (null df) nil (check-default (cdr df) ty s)) (not (null df)) hidden)))))))))
+
+  ;; Parse (:pk name i64 [:auto t|nil] [:expose t|nil]); :expose defaults to t.
+  (def- parse-pk (cl)
+    (if (< (len cl) 3)
+      (error "defschema: (:pk name i64 ...) needs a name and a type")
+      (let* ((s (check-col-name (nth 1 cl)))
+             (opts (cdr (cdr (cdr cl))))
+             (ok (opt-check-keys opts '(:auto :expose) s))
+             (au (opt-find opts ':auto s))
+             (ex (opt-find opts ':expose s)))
+        (if (not (eq (nth 2 cl) 'i64))
+          (error "defschema: the :pk column must be i64")
+          (mk-col (nth 1 cl) s 'i64 t (if (null au) nil (check-bool-opt (cdr au) ':auto s)) nil nil
+            (if (null ex) t (check-bool-opt (cdr ex) ':expose s))
+            nil nil nil nil nil)))))
+
+  ;; Append symbols in xs to acc while skipping duplicates.
+  (def- add-uniq-syms (xs acc)
+    (cond
+      ((null xs) acc)
+      ((member (car xs) acc) (add-uniq-syms (cdr xs) acc))
+      (t (add-uniq-syms (cdr xs) (append acc (list (car xs)))))))
+
+  ;; Partition clauses into (table-id version pk cols unique-cols).
+  (def- parse-clauses (cls tid ver pk cols uniq)
+    (if (null cls)
+      (list tid (if (null ver) 1 ver) pk (reverse cols) uniq)
+      (let* ((cl (car cls))
+             (tag (if (pairp cl) (car cl) nil)))
+        (cond
+          ((eq tag ':table-id)
+           (if (null tid)
+             (parse-clauses (cdr cls) (nth 1 cl) ver pk cols uniq)
+             (error "defschema: duplicate :table-id clause")))
+          ((eq tag ':version)
+           (if (null ver)
+             (parse-clauses (cdr cls) tid (nth 1 cl) pk cols uniq)
+             (error "defschema: duplicate :version clause")))
+          ((eq tag ':pk)
+           (if (null pk)
+             (parse-clauses (cdr cls) tid ver (parse-pk cl) cols uniq)
+             (error "defschema: duplicate :pk clause")))
+          ((eq tag ':col) (parse-clauses (cdr cls) tid ver pk (cons (parse-col cl) cols) uniq))
+          ((eq tag ':unique-index) (parse-clauses (cdr cls) tid ver pk cols (add-uniq-syms (cdr cl) uniq)))
+          (t (error (cat "defschema: unknown clause " (format-sexp cl))))))))
+
+  ;; Reject duplicate symbols among everything the expansion defines or binds (macro error on failure).
+  (def- check-collisions (n fs)
+    (let ((why (mvc__collision-error n fs)))
+      (if (equal why "") t (error why))))
+
+  ;; Check every unique-index column exists.
+  (def- check-uniques (us fs)
+    (cond
+      ((null us) t)
+      ((member (str (car us)) fs) (check-uniques (cdr us) fs))
+      (t (error (cat "defschema: :unique-index names unknown column " (str (car us)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Macro-time code generation (expansion only)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Struct field specs.
+  (def- gen-fields (cols)
+    (if (null cols) nil (cons (list (col-sym (car cols)) (col-type (car cols))) (gen-fields (cdr cols)))))
+
+  ;; Accessor call (<n>-<col> x).
+  (def- acc-call (n c x)
+    (list (mksym n "-" (col-str c)) x))
+
+  ;; ColDef constructor forms.
+  (def- gen-coldefs (cols)
+    (if (null cols)
+      nil
+      (cons `(db.types/make-coldef ,(col-str (car cols)) (quote ,(col-type (car cols))) nil "")
+            (gen-coldefs (cdr cols)))))
+
+  ;; IndexDef forms: declared indexes plus a hash index for every otherwise unindexed unique column.
+  (def- gen-indexdefs (n cols us)
+    (if (null cols)
+      nil
+      (let* ((c (car cols))
+             (ix (col-index c))
+             (kind (cond ((not (null ix)) ix) ((member (col-sym c) us) 'hash) (t nil)))
+             (rest (gen-indexdefs n (cdr cols) us)))
+        (if (null kind)
+          rest
+          (cons `(db.types/make-indexdef ,(cat n "_" (col-str c)) ,(col-str c) ,(eq kind 'ordered)) rest)))))
+
+  ;; DbVal wrapper forms for x's columns.
+  (def- gen-dbvals (n cols x)
+    (if (null cols)
+      nil
+      (let* ((c (car cols))
+             (ty (col-type c))
+             (ctor (cond ((eq ty 'i64) 'db.types/DbInt) ((eq ty 'str) 'db.types/DbText) (t 'db.types/DbBool))))
+        (cons (list ctor (acc-call n c x)) (gen-dbvals n (cdr cols) x)))))
+
+  ;; Positional column readers for a prechecked row r.
+  (def- gen-row-reads (cols r i)
+    (if (null cols)
+      nil
+      (let* ((ty (col-type (car cols)))
+             (rd (cond ((eq ty 'i64) 'mvc.schema/mvc__row-i64) ((eq ty 'str) 'mvc.schema/mvc__row-str)
+                       (t 'mvc.schema/mvc__row-bool))))
+        (cons (list rd r i) (gen-row-reads (cdr cols) r (+ i 1))))))
+
+  ;; Generate offset bindings ((mvc_o0 (bytes-u32-at s (+ p 16))) ...) for packed-><name> fast path.
+  (def- gen-packed-offs (cols s p i)
+    (if (null cols)
+      nil
+      (cons (list (mksym "mvc_o" (str i)) `(bytes-u32-at ,s (fx+ ,p ,(+ 16 (* 4 i)))))
+            (gen-packed-offs (cdr cols) s p (+ i 1)))))
+
+  ;; Single-column inline validation expression for column i at bound offset o inside [hdr, end).
+  (def- gen-packed-col-ok (ty s o hdr end)
+    (cond
+      ((eq ty 'i64)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 9) ,end) (fx= (byte ,s ,o) 1)
+             (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
+      ((eq ty 'str)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 5) ,end) (fx= (byte ,s ,o) 3)
+             (fx<= (fx+ (fx+ ,o 5) (bytes-u32-at ,s (fx+ ,o 1))) ,end)))
+      (t
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 2) ,end) (fx= (byte ,s ,o) 4) (fx<= (byte ,s (fx+ ,o 1)) 1)))))
+
+  ;; Conjunction of inline validation checks for all columns of a packed row.
+  (def- gen-packed-checks (cols s hdr end i)
+    (if (null cols)
+      nil
+      (cons (gen-packed-col-ok (col-type (car cols)) s (mksym "mvc_o" (str i)) hdr end)
+            (gen-packed-checks (cdr cols) s hdr end (+ i 1)))))
+
+  ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
+  (def- gen-packed-reads (cols s p i)
+    (if (null cols) nil
+      (let* ((ty (col-type (car cols)))
+             (rd (cond ((eq ty (quote i64)) (quote mvc.schema/mvc__pk-i64))
+                       ((eq ty (quote str)) (quote mvc.schema/mvc__pk-str))
+                       (t (quote mvc.schema/mvc__pk-bool)))))
+        (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
+
+  ;; Direct field read expressions using already-validated offset bindings mvc_o<i>.
+  (def- gen-packed-direct-reads (cols s i)
+    (if (null cols)
+      nil
+      (let* ((ty (col-type (car cols)))
+             (o (mksym "mvc_o" (str i)))
+             (rd (cond
+                   ((eq ty 'i64) `(bytes-i64-at ,s (fx+ ,o 1)))
+                   ((eq ty 'str) `(sub ,s (fx+ ,o 5) (fx+ (fx+ ,o 5) (bytes-u32-at ,s (fx+ ,o 1)))))
+                   (t `(fx= (byte ,s (fx+ ,o 1)) 1)))))
+        (cons rd (gen-packed-direct-reads (cdr cols) s (+ i 1))))))
+
+  ;; mvc.rowpack column tag digit string (1 int, 3 text, 4 bool), in column order.
+  (def- packed-tags (cols)
+    (if (null cols) ""
+      (let ((ty (col-type (car cols))))
+        (cat (cond ((eq ty 'i64) "1") ((eq ty 'str) "3") (t "4")) (packed-tags (cdr cols))))))
+
+  ;; Quoted column type symbols, in column order.
+  (def- quoted-types (cols)
+    (if (null cols) nil (cons (list 'quote (col-type (car cols))) (quoted-types (cdr cols)))))
+
+  ;; Column name strings, in column order.
+  (def- col-strs (cols)
+    (if (null cols) nil (cons (col-str (car cols)) (col-strs (cdr cols)))))
+
+  ;; Symbol names as strings.
+  (def- syms->strs (xs)
+    (if (null xs) nil (cons (str (car xs)) (syms->strs (cdr xs)))))
+
+  ;; True iff column c is permitted for op ('create or 'update).
+  (def- col-permits-p (c op)
+    (if (eq op 'create) (col-pc c) (col-pu c)))
+
+  ;; Names (strings) of columns permitted for op.
+  (def- permitted-names (cols sel)
+    (cond
+      ((null cols) nil)
+      ((col-permits-p (car cols) sel) (cons (col-str (car cols)) (permitted-names (cdr cols) sel)))
+      (t (permitted-names (cdr cols) sel))))
+
+  ;; Zero value for a column type without :default.
+  (def- type-zero (ty)
+    (cond ((eq ty 'i64) 0) ((eq ty 'str) "") (t nil)))
+
+  ;; Value form for column c read from permitted params p with fallback form dflt.
+  (def- permitted-read (c p dflt)
+    (let ((ty (col-type c))
+          (k (col-str c)))
+      (cond
+        ((eq ty 'i64) `(mvc.schema/mvc__p-i64 ,p ,k ,dflt))
+        ((eq ty 'str) `(mvc.core/permitted-get-or ,p ,k ,dflt))
+        (t `(mvc.schema/mvc__p-bool ,p ,k ,dflt)))))
+
+  ;; Constructor argument for column c on create: 0 for an :auto pk, permitted value, parameter, or default.
+  (def- create-arg (c p)
+    (let ((dflt (if (col-has-default c) (col-default c) (type-zero (col-type c)))))
+      (cond
+        ((and (col-pk c) (col-auto c)) 0)
+        ((col-pk c) (col-sym c))
+        ((col-pc c) (permitted-read c p dflt))
+        ((col-has-default c) dflt)
+        (t (col-sym c)))))
+
+  ;; Explicit typed parameters of <n>-changeset-create: a non-auto pk and every non-create-permitted column
+  ;; without :default.
+  (def- create-params (cols)
+    (cond
+      ((null cols) nil)
+      ((let ((c (car cols)))
+         (or (and (col-pk c) (not (col-auto c))) (and (not (col-pk c)) (not (col-pc c)) (not (col-has-default c)))))
+       (cons (list (col-sym (car cols)) (col-type (car cols))) (create-params (cdr cols))))
+      (t (create-params (cdr cols)))))
+
+  ;; Validator call forms for column c against changeset symbol cs (value read from the candidate data).
+  (def- validator-form (n c v cs)
+    (let* ((f (col-str c))
+           (val `(,(mksym n "-" f) (mvc.changeset/cs-data ,cs)))
+           (k (car v)))
+      (cond
+        ((eq k 'required) `(mvc.changeset/validate-required ,cs ,f ,val))
+        ((eq k 'length) `(mvc.changeset/validate-length ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
+        ((eq k 'utf8-length) `(mvc.changeset/validate-utf8-length ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
+        ((eq k 'range) `(mvc.changeset/validate-range-i64 ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
+        ((eq k 'inclusion) `(mvc.changeset/validate-inclusion ,cs ,f ,val (quote ,(cdr v))))
+        ((eq k 'format) `(mvc.changeset/validate-format ,cs ,f ,val ,(nth 1 v)))
+        (t `(mvc.changeset/validate-custom ,cs ,f ,(nth 2 v) ,(nth 3 v)
+              (lambda ((mvc_d ,(sym n))) -> bool (,(nth 1 v) (,(mksym n "-" f) mvc_d))))))))
+
+  ;; Flat validation steps: (stage-form ...) for type checks of permitted i64/bool columns, then every validator.
+  (def- check-steps (n cols p sel)
+    (if (null cols)
+      nil
+      (let* ((c (car cols))
+             (ty (col-type c))
+             (tchk (cond
+                     ((not (col-permits-p c sel)) nil)
+                     ((eq ty 'i64) (list (list 'mvc.schema/mvc__chk-i64 p (col-str c))))
+                     ((eq ty 'bool) (list (list 'mvc.schema/mvc__chk-bool p (col-str c))))
+                     (t nil)))
+             (vs (map-validators n c (col-vals c))))
+        (append tchk (append vs (check-steps n (cdr cols) p sel))))))
+
+  ;; Validator step templates for column c (the changeset argument is filled in by thread-steps).
+  (def- map-validators (n c vs)
+    (if (null vs) nil (cons (cons 'mvc_validator (cons c (car vs))) (map-validators n c (cdr vs)))))
+
+  ;; let* bindings threading changeset symbols mvc_cs0 -> mvc_cs<k> through steps; returns (bindings . last-sym).
+  ;; When gate names a (list str) symbol, each step runs only if its column is listed there.
+  (def- thread-steps (n steps i acc gate)
+    (if (null steps)
+      (cons (reverse acc) (mksym "mvc_cs" (str i)))
+      (let* ((st (car steps))
+             (prev (mksym "mvc_cs" (str i)))
+             (vstep (eq (car st) 'mvc_validator))
+             (form0 (if vstep
+                      (validator-form n (nth 1 st) (cdr (cdr st)) prev)
+                      (cons (car st) (cons prev (cdr st)))))
+             (form (if (null gate)
+                     form0
+                     `(if (mvc.schema/mvc__col-in-p ,gate ,(if vstep (col-str (nth 1 st)) (nth 2 st))) ,form0 ,prev))))
+        (thread-steps n (cdr steps) (+ i 1) (cons (list (mksym "mvc_cs" (str (+ i 1))) form) acc) gate))))
+
+  ;; <n>-changeset-create and <n>-changeset-update definitions.
+  (def- gen-changesets (name n cols)
+    (let* ((tyname name)
+           (ctor (mksym "make-" n))
+           (cargs (map-create-args cols 'mvc_p))
+           (uargs (map-update-args n cols 'mvc_p 'mvc_old))
+           (cthread (thread-steps n (check-steps n cols 'mvc_p 'create) 0 nil nil))
+           (uthread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil nil)))
+      `((def ,(mksym n "-changeset-create") ((mvc_p mvc.core/PermittedParams) ,@(create-params cols))
+            -> (mvc.core/Changeset ,tyname)
+          (let* ((mvc_cs0 (mvc.changeset/cs-for-create (quote ,(sym n)) (,ctor ,@cargs)))
+                 ,@(car cthread))
+            ,(cdr cthread)))
+        (def ,(mksym n "-changeset-update") ((mvc_old ,tyname) (mvc_p mvc.core/PermittedParams))
+            -> (mvc.core/Changeset ,tyname)
+          (let* ((mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old)
+                            (,ctor ,@uargs)))
+                 ,@(car uthread))
+            ,(cdr uthread))))))
+
+  ;; <n>-changeset-update-only: <n>-changeset-update restricted to the listed columns. Only listed update-permitted
+  ;; columns are read from mvc_p (every other column keeps mvc_old), and only their type checks and validators run.
+  (def- gen-changeset-only (name n cols)
+    (let ((oargs (map-update-only-args n cols 'mvc_p 'mvc_old 'mvc_cols))
+          (othread (thread-steps n (check-steps n cols 'mvc_p 'update) 0 nil 'mvc_cols)))
+      `((def ,(mksym n "-changeset-update-only") ((mvc_old ,name) (mvc_p mvc.core/PermittedParams) (mvc_cols (list str)))
+            -> (mvc.core/Changeset ,name)
+          (let* ((mvc_cs0 (mvc.changeset/cs-for-update (quote ,(sym n)) (,(mksym n "-row-ver") mvc_old)
+                            (,(mksym "make-" n) ,@oargs)))
+                 ,@(car othread))
+            ,(cdr othread))))))
+
+  ;; Constructor arguments for update-only: a listed update-permitted column from p (falling back to old), else old.
+  (def- map-update-only-args (n cols p old gate)
+    (if (null cols)
+      nil
+      (let* ((c (car cols)) (o (acc-call n c old)))
+        (cons (if (col-pu c) `(if (mvc.schema/mvc__col-in-p ,gate ,(col-str c)) ,(permitted-read c p o) ,o) o)
+              (map-update-only-args n (cdr cols) p old gate)))))
+
+  ;; Constructor arguments for create.
+  (def- map-create-args (cols p)
+    (if (null cols) nil (cons (create-arg (car cols) p) (map-create-args (cdr cols) p))))
+
+  ;; Constructor arguments for update: update-permitted columns from p (falling back to old), the rest from old.
+  (def- map-update-args (n cols p old)
+    (if (null cols)
+      nil
+      (let ((c (car cols)))
+        (cons (if (col-pu c) (permitted-read c p (acc-call n c old)) (acc-call n c old))
+              (map-update-args n (cdr cols) p old)))))
+
+  ;; let* bindings appending every exposed column as a JSON member, fusing any trailing str quote into the next prefix.
+  ;; Returns (bindings . (count . last-was-str)).
+  (def- json-binds (n cols x i first prev-str acc)
+    (cond
+      ((null cols) (cons (reverse acc) (cons i prev-str)))
+      ((not (col-expose (car cols))) (json-binds n (cdr cols) x i first prev-str acc))
+      (t
+       (let* ((c (car cols))
+              (ty (col-type c))
+              (is-str (eq ty 'str))
+              (w (cond ((eq ty 'i64) 'mvc.schema/mvc__jv-i64!) (is-str 'mvc.schema/mvc__jv-strq-open!)
+                       (t 'mvc.schema/mvc__jv-bool!)))
+              (lead (cond (first "{\"") (prev-str "\",\"") (t ",\"")))
+              (prefix (cat lead (col-str c) (if is-str "\":\"" "\":")))
+              (prev (mksym "mvc_sb" (str i))))
+         (json-binds n (cdr cols) x (+ i 1) nil is-str
+           (cons (list (list (mksym "mvc_sb" (str (+ i 1))) '!strbuf) (list w prev prefix (acc-call n c x))) acc))))))
+
+  ;; Generate length bindings ((mvc_l<i> (bytes-u32-at s (fx+ mvc_o<i> 1))) ...) for str columns inside validated range.
+  (def- gen-packed-str-lens (cols s i)
+    (if (null cols)
+      nil
+      (let ((rest (gen-packed-str-lens (cdr cols) s (+ i 1))))
+        (if (eq (col-type (car cols)) 'str)
+          (let ((o (mksym "mvc_o" (str i))))
+            (cons (list (mksym "mvc_l" (str i)) `(if (and (fx>= ,o mvc_hdr) (fx<= (fx+ ,o 5) mvc_end)) (bytes-u32-at ,s (fx+ ,o 1)) 0)) rest))
+          rest))))
+
+  ;; Single-column inline validation expression using pre-bound mvc_l<i> for str columns.
+  (def- gen-packed-col-ok-fast (ty s o lsym hdr end)
+    (cond
+      ((eq ty 'i64)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 9) ,end) (fx= (byte ,s ,o) 1)
+             (let ((mvc_b7 (byte ,s (fx+ ,o 8)))) (or (fx<= mvc_b7 15) (fx>= mvc_b7 240)))))
+      ((eq ty 'str)
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 5) ,end) (fx= (byte ,s ,o) 3) (fx<= (fx+ (fx+ ,o 5) ,lsym) ,end)))
+      (t
+       `(and (fx>= ,o ,hdr) (fx<= (fx+ ,o 2) ,end) (fx= (byte ,s ,o) 4) (fx<= (byte ,s (fx+ ,o 1)) 1)))))
+
+  ;; Conjunction of inline validation checks using pre-bound mvc_l<i> for str columns.
+  (def- gen-packed-checks-fast (cols s hdr end i)
+    (if (null cols)
+      nil
+      (cons (gen-packed-col-ok-fast (col-type (car cols)) s (mksym "mvc_o" (str i)) (mksym "mvc_l" (str i)) hdr end)
+            (gen-packed-checks-fast (cdr cols) s hdr end (+ i 1)))))
+
+  ;; Build let* bindings streaming every exposed column from validated packed-row offsets mvc_o<col-i>, fusing str closing quotes.
+  ;; When row-first-sym is non-nil, the first exposed column conditionally emits "{" (first row) or ",{" (subsequent rows).
+  ;; Returns (bindings . (count . last-was-str)).
+  (def- packed-json-binds (cols s col-i sb-i first prev-str row-first-sym acc)
+    (cond
+      ((null cols) (cons (reverse acc) (cons sb-i prev-str)))
+      ((not (col-expose (car cols))) (packed-json-binds (cdr cols) s (+ col-i 1) sb-i first prev-str row-first-sym acc))
+      (t
+       (let* ((c (car cols))
+              (ty (col-type c))
+              (is-str (eq ty 'str))
+              (o (mksym "mvc_o" (str col-i)))
+              (lsym (mksym "mvc_l" (str col-i)))
+              (prev (mksym "mvc_sb" (str sb-i)))
+              (tail (cat (col-str c) (if is-str "\":\"" "\":")))
+              (prefix (if (and first (not (null row-first-sym)))
+                        `(if ,row-first-sym ,(cat "{\"" tail) ,(cat ",{\"" tail))
+                        (cat (cond (first "{\"") (prev-str "\",\"") (t ",\"")) tail)))
+              (expr (cond
+                      ((eq ty 'i64) `(mvc.schema/mvc__jv-i64! ,prev ,prefix (bytes-i64-at ,s (fx+ ,o 1))))
+                      (is-str
+                       `(let ((mvc_lo (fx+ ,o 5)))
+                          (mvc.schema/mvc__jv-str-slice-open! ,prev ,prefix ,s mvc_lo (fx+ mvc_lo ,lsym))))
+                      (t `(mvc.schema/mvc__jv-bool! ,prev ,prefix (fx= (byte ,s (fx+ ,o 1)) 1))))))
+         (packed-json-binds (cdr cols) s (+ col-i 1) (+ sb-i 1) nil is-str row-first-sym
+           (cons (list (list (mksym "mvc_sb" (str (+ sb-i 1))) '!strbuf) expr) acc))))))
+
+  ;; Close a JSON object buffer after the last exposed column (32034 = '"}' as little-endian u16 when last was str).
+  (def- json-close-expr (cnt last-str)
+    (if (= cnt 0)
+      '(strbuf-push-str! mvc_sb0 "{}")
+      (let ((last-sb (mksym "mvc_sb" (str cnt))))
+        (if last-str `(strbuf-push-u16! ,last-sb 32034) `(strbuf-push-byte! ,last-sb 125)))))
+
+  ;; <n>->json!, <n>->json, <n>s->json! and <n>s->json definitions (ONLY :expose t columns). The ! forms append
+  ;; to a caller buffer, so a list serializes into one pre-sized buffer with no per-record or per-field strings.
+  (def- gen-json (name n cols)
+    (let* ((jb (json-binds n cols 'mvc_x 0 t nil nil))
+           (cnt (car (cdr jb)))
+           (last-str (cdr (cdr jb)))
+           (body (if (= cnt 0)
+                   '(strbuf-push-str! mvc_sb0 "{}")
+                   `(let* ,(car jb) ,(json-close-expr cnt last-str)))))
+      `((def ,(mksym n "->json!") ((mvc_sb0 !strbuf) (mvc_x ,name)) -> !strbuf ,body)
+        (def ,(mksym n "->json") ((mvc_x ,name)) -> str (strbuf-to-str (,(mksym n "->json!") (strbuf-new 128) mvc_x)))
+        (def ,(mksym n "s->json!") ((mvc_sb !strbuf) (mvc_xs (list ,name)) (mvc_first bool)) -> !strbuf
+          (if (null mvc_xs) mvc_sb
+            (,(mksym n "s->json!") (,(mksym n "->json!") (if mvc_first mvc_sb (strbuf-push-byte! mvc_sb 44)) (car mvc_xs))
+              (cdr mvc_xs) nil)))
+        (def ,(mksym n "s->json") ((mvc_xs (list ,name))) -> str
+          (strbuf-to-str (strbuf-push-byte! (,(mksym n "s->json!")
+            (strbuf-push-byte! (strbuf-new (mvc.schema/mvc__json-cap (len mvc_xs))) 91) mvc_xs t) 93))))))
+
+  ;; Metadata, codec and permit definitions.
+  (def- gen-meta (name n tid ver cols us)
+    (let ((pkc (car cols)))
+      `((def ,(mksym n "-table-id") () -> i64 ,tid)
+        (def ,(mksym n "-pk-auto-p") () -> bool ,(if (col-auto pkc) t nil))
+        (def ,(mksym n "-schema") () -> db.types/TableSchema
+          (db.types/make-tableschema ,tid ,n ,ver ,(col-str pkc) (list ,@(gen-coldefs cols))
+            (list ,@(gen-indexdefs n cols us)) (quote raft)))
+        (def ,(mksym n "-unique-cols") () -> (list str)
+          (list ,@(syms->strs us)))
+        (def ,(mksym n "->dbrow") ((mvc_x ,name)) -> db.types/DbRow
+          (db.types/make-dbrow ,(acc-call n pkc 'mvc_x) (vec ,@(gen-dbvals n cols 'mvc_x))))
+        (def ,(mksym "dbrow->" n) ((mvc_r db.types/DbRow)) -> (result/Result ,name str)
+          (let ((mvc_why (mvc.schema/mvc__row-check mvc_r (list ,@(quoted-types cols)))))
+            (if (equal mvc_why "")
+              (result/Ok (,(mksym "make-" n) ,@(gen-row-reads cols 'mvc_r 0)))
+              (result/Err mvc_why))))
+        (def ,(mksym "packed->" n) ((mvc_s str) (mvc_p i64)) -> (result/Result ,name str)
+          ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+             `(let ((mvc_end (mvc.rowpack/rowpack-row-next mvc_s mvc_p)))
+                (if (or (fx< mvc_end 0) (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols))))
+                  (mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))
+                  (let ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                        ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0))
+                    (if (and ,@(gen-packed-checks cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                             (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                      (result/Ok (,(mksym "make-" n) ,@(gen-packed-direct-reads cols 'mvc_s 0)))
+                      (mvc.schema/mvc__pk-err mvc_s mvc_p ,(packed-tags cols))))))
+             `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                (if (equal mvc_why "")
+                  (result/Ok (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
+                  (result/Err mvc_why)))))
+        (def ,(mksym "packed->" n "-json-at!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_end i64)) -> !strbuf
+          ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+             (let* ((pjb (packed-json-binds cols 'mvc_s 0 0 t nil nil nil))
+                    (pcnt (car (cdr pjb)))
+                    (plast-str (cdr (cdr pjb)))
+                    (pbody (if (= pcnt 0)
+                             '(strbuf-push-str! mvc_sb0 "{}")
+                             `(let* ,(car pjb) ,(json-close-expr pcnt plast-str)))))
+               `(if (or (fx< mvc_p 0) (fx< mvc_end (fx+ mvc_p ,(+ 16 (* 4 (len cols))))) (fx> mvc_end (len mvc_s))
+                        (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+                        (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
+                  mvc_sb0
+                  (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                         ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
+                         ,@(gen-packed-str-lens cols 'mvc_s 0))
+                    (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                             (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                      ,pbody
+                      mvc_sb0))))
+             `(let ((mvc_why (mvc.schema/mvc__pk-check mvc_s mvc_p ,(packed-tags cols))))
+                (if (equal mvc_why "")
+                  (,(mksym n "->json!") mvc_sb0 (,(mksym "make-" n) ,@(gen-packed-reads cols 'mvc_s 'mvc_p 0)))
+                  mvc_sb0))))
+        (def ,(mksym "packed->" n "-json!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64)) -> !strbuf
+          (,(mksym "packed->" n "-json-at!") mvc_sb0 mvc_s mvc_p (mvc.rowpack/rowpack-row-next mvc_s mvc_p)))
+        (def ,(mksym "packed->" n "-rows-json!") ((mvc_sb0 !strbuf) (mvc_s str) (mvc_p i64) (mvc_k i64)
+                                                  (mvc_first bool) (mvc_rest (list str)))
+            -> (result/Result str mvc.core/RepoErr)
+          (let ((mvc_slen (len mvc_s)))
+            (if (fx<= mvc_k 0)
+              (if (fx= mvc_p mvc_slen)
+                (if (null mvc_rest)
+                  (result/Ok (strbuf-to-str (strbuf-push-byte! mvc_sb0 93)))
+                  (let ((mvc_ns (car mvc_rest)))
+                    (if (not (mvc.schema/mvc__chunk-kind2-p mvc_ns))
+                      (result/Err (mvc.core/RepoErrInternal "bad rows"))
+                      (,(mksym "packed->" n "-rows-json!") mvc_sb0 mvc_ns 9 (bytes-u32-at mvc_ns 5) mvc_first (cdr mvc_rest)))))
+                (result/Err (mvc.core/RepoErrInternal "trailing packed row bytes")))
+              (let ((mvc_end (if (or (fx< mvc_p 0) (fx> (fx+ mvc_p 16) mvc_slen)) -1
+                               (let ((mvc_e0 (bytes-u32-at mvc_s (fx+ mvc_p 12))))
+                                 (if (and (fx> mvc_e0 mvc_p) (fx<= mvc_e0 mvc_slen)) mvc_e0 -1)))))
+                (if (fx< mvc_end 0)
+                  (result/Err (mvc.core/RepoErrInternal "truncated packed row"))
+                  ,(if (and (pairp cols) (eq (col-type (car cols)) 'i64))
+                     (let* ((rjb (packed-json-binds cols 'mvc_s 0 0 t nil 'mvc_first nil))
+                            (rcnt (car (cdr rjb)))
+                            (rlast-str (cdr (cdr rjb)))
+                            (rbody (if (= rcnt 0)
+                                     '(strbuf-push-str! mvc_sb0 (if mvc_first "{}" ",{}"))
+                                     `(let* ,(car rjb) ,(json-close-expr rcnt rlast-str)))))
+                       `(if (or (fx< mvc_end (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                                (not (fx= (bytes-u32-at mvc_s (fx+ mvc_p 8)) ,(len cols)))
+                                (let ((mvc_pb7 (byte mvc_s (fx+ mvc_p 7)))) (and (fx> mvc_pb7 15) (fx< mvc_pb7 240))))
+                          (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))
+                          (let* ((mvc_hdr (fx+ mvc_p ,(+ 16 (* 4 (len cols)))))
+                                 ,@(gen-packed-offs cols 'mvc_s 'mvc_p 0)
+                                 ,@(gen-packed-str-lens cols 'mvc_s 0))
+                            (if (and ,@(gen-packed-checks-fast cols 'mvc_s 'mvc_hdr 'mvc_end 0)
+                                     (fx= (bytes-i64-at mvc_s (fx+ mvc_o0 1)) (bytes-i64-at mvc_s mvc_p)))
+                              (,(mksym "packed->" n "-rows-json!") ,rbody mvc_s mvc_end (fx- mvc_k 1) nil mvc_rest)
+                              (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))))))
+                     `(let* (((mvc_sb1 !strbuf) (if mvc_first mvc_sb0 (strbuf-push-byte! mvc_sb0 44)))
+                             (mvc_n0 (strbuf-len mvc_sb1))
+                             ((mvc_sb2 !strbuf) (,(mksym "packed->" n "-json-at!") mvc_sb1 mvc_s mvc_p mvc_end)))
+                        (if (fx= (strbuf-len mvc_sb2) mvc_n0)
+                          (result/Err (mvc.core/RepoErrDecode "rowpack: malformed row"))
+                          (,(mksym "packed->" n "-rows-json!") mvc_sb2 mvc_s mvc_end (fx- mvc_k 1) nil mvc_rest)))))))))
+        (def ,(mksym "packed->" n "-chunks-json") ((mvc_r (result/Result (list str) mvc.core/RepoErr)))
+            -> (result/Result str mvc.core/RepoErr)
+          (result/result-and-then mvc_r
+            (lambda ((mvc_cs (list str))) -> (result/Result str mvc.core/RepoErr)
+              (if (null mvc_cs)
+                (result/Ok "[]")
+                (let ((mvc_s0 (car mvc_cs)))
+                  (if (not (mvc.schema/mvc__chunk-kind2-p mvc_s0))
+                    (result/Err (mvc.core/RepoErrInternal "bad rows"))
+                    (,(mksym "packed->" n "-rows-json!")
+                      (strbuf-push-byte! (strbuf-new (mvc.schema/mvc__chunks-json-cap mvc_cs)) 91)
+                      mvc_s0 9 (bytes-u32-at mvc_s0 5) t (cdr mvc_cs))))))))
+        (def ,(mksym n "-permit-create") ((mvc_raw mvc.core/RawParams))
+            -> (result/Result mvc.core/PermittedParams mvc.core/ParamErr)
+          (mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'create))))
+        (def ,(mksym n "-permit-update") ((mvc_raw mvc.core/RawParams))
+            -> (result/Result mvc.core/PermittedParams mvc.core/ParamErr)
+          (mvc.schema/mvc__permit mvc_raw (list ,@(permitted-names cols 'update)))))))
+
+  ;; Collect literal field descriptors and a separate name-only audit list at expansion time.
+  (def- api-projection (cols fields secrets)
+    (if (null cols) (cons (reverse fields) (reverse secrets))
+      (let ((c (car cols)))
+        (cond
+          ((col-secret c) (api-projection (cdr cols) fields (cons (col-str c) secrets)))
+          ((equal (col-str c) "row-ver") (api-projection (cdr cols) fields secrets))
+          (t (api-projection (cdr cols)
+               (cons `(mvc.core/make-apifieldmeta ,(col-str c) (quote ,(col-type c)) ,(col-pk c)
+                        ,(col-expose c) ,(col-pc c) ,(col-pu c) ,(not (null (member '(required) (col-vals c))))) fields)
+               secrets))))))
+
+  ;; Generate pure metadata accessors without emitting defaults or validator literals.
+  (def- gen-api (n cols)
+    (let ((p (api-projection cols nil nil)))
+      `((def ,(mksym n "-api-name") () -> str ,n)
+        (def ,(mksym n "-api-fields") () -> (list mvc.core/ApiFieldMeta) (list ,@(car p)))
+        (def ,(mksym n "-api-secret-names") () -> (list str) (list ,@(cdr p))))))
+
+  ;; Full expansion of (defschema Name clauses...).
+  (def- expand-schema (name clauses)
+    (let* ((parsed (parse-clauses clauses nil nil nil nil nil))
+           (tid (nth 0 parsed))
+           (pk (nth 2 parsed))
+           (n (str name))
+           (rv (mk-col 'row-ver "row-ver" 'i64 nil nil nil nil nil nil nil 1 t nil))
+           (cols (if (null pk) (error "defschema: missing (:pk name i64 ...) clause") (cons pk (append (nth 3 parsed) (list rv)))))
+           (fs (col-strs cols)))
+      (cond
+        ((not (fixnump tid)) (error "defschema: missing (:table-id N) clause"))
+        ((< tid 10) (error "defschema: :table-id must be >= 10 (1..9 are reserved for AlienMVC system tables)"))
+        ((not (and (fixnump (nth 1 parsed)) (>= (nth 1 parsed) 1))) (error "defschema: :version must be a positive integer"))
+        (t
+         (progn
+           (check-collisions n fs)
+           (check-uniques (nth 4 parsed) fs)
+           `(progn
+              (struct ,name ,@(gen-fields cols))
+              ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed))
+              ,@(gen-api n cols)
+              ,@(gen-changesets name n cols)
+              ,@(gen-changeset-only name n cols)
+              ,@(gen-json name n cols)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. defschema
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compile-time model schema: typed struct (+ automatic row-ver), table metadata, DbRow codecs, mandatory :permit
+  ;; strong parameters, validating Changeset builders and mandatory :expose JSON, all statically typed.
+  (defmacro defschema (name &rest clauses)
+    (expand-schema name clauses)))

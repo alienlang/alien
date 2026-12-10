@@ -1,0 +1,764 @@
+;;; lib/ml/infer_openai.aln -- Pure OpenAI-subset JSON/SSE codec, chat templates,
+;;; UTF-8 stop-string trailing buffer, and safe adapter path sanitization.
+;;;
+;;; 100% pure (--caps none, 0 !dyn). Parses and validates OpenAI-compatible
+;;; /v1/chat/completions, /v1/completions, and /v1/adapters payloads, formats
+;;; Llama-3 and ChatML chat prompts, maintains a UTF-8-aware stop-string
+;;; trailing buffer that never splits multi-byte codepoints across SSE deltas,
+;;; and emits OpenAI JSON responses and SSE chunks compatible with sse.
+
+(module ml.infer_openai
+  (import str :as strx)
+  (import sjson :as j)
+  (import ml.num :as num)
+  (import ml.sampling :as samp)
+  (export ChatMessage make-chatmessage chatmessage-p
+          chatmessage-role chatmessage-content
+          OpenAiReq make-openaireq openaireq-p
+          openaireq-endpoint openaireq-model openaireq-messages openaireq-prompt
+          openaireq-max-tokens openaireq-sampling-cfg openaireq-stream
+          openaireq-include-usage openaireq-json-mode openaireq-adapter-id
+          openaireq-stop-strings
+          StopBufferState make-stopbufferstate stopbufferstate-p
+          stopbufferstate-pending stopbufferstate-max-stop-bytes
+          stopbufferstate-stop-strings stopbufferstate-stopped
+          stopbufferstate-matched-stop
+          AdapterRegReq make-adapterregreq adapterregreq-p
+          adapterregreq-adapter-id adapterregreq-rel-path
+          adapterregreq-rank adapterregreq-alpha adapterregreq-target-suffixes
+          parse-chat-request parse-completions-request parse-adapter-register-request
+          format-chat-template
+          stop-buffer-init stop-buffer-push stop-buffer-flush
+          sanitize-adapter-relpath utf8-sanitize
+          finish-reason-to-str
+          format-error-json format-models-json format-health-json
+          format-chat-response-json format-completions-response-json
+          format-chat-sse-chunk format-completions-sse-chunk
+          format-sse-usage-chunk format-sse-error-chunk format-sse-done)
+
+  ;; Single chat turn with role ("system", "user", or "assistant") and text content.
+  (struct ChatMessage
+    (role str)
+    (content str))
+
+  ;; Validated OpenAI-subset chat or text completion request parameters.
+  (struct OpenAiReq
+    (endpoint sym)
+    (model str)
+    (messages (list ChatMessage))
+    (prompt str)
+    (max-tokens i64)
+    (sampling-cfg samp/SamplingConfig)
+    (stream bool)
+    (include-usage bool)
+    (json-mode bool)
+    (adapter-id str)
+    (stop-strings (list str)))
+
+  ;; UTF-8-aware trailing byte buffer holding potential partial stop-string prefixes.
+  (struct StopBufferState
+    (pending str)
+    (max-stop-bytes i64)
+    (stop-strings (list str))
+    (stopped bool)
+    (matched-stop str))
+
+  ;; Validated payload for POST /v1/adapters LoRA registration requests.
+  (struct AdapterRegReq
+    (adapter-id str)
+    (rel-path str)
+    (rank i64)
+    (alpha f64)
+    (target-suffixes (list str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal UTF-8, validation, and JSON extraction helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff v is an exact integer inside the 61-bit fixnum range; JSON BigInts are rejected
+  ;; here so fx comparisons downstream can never trap on an attacker-supplied huge integer.
+  (def- exact-int-p ((v any)) -> bool
+    (and (numberp v) (not (f64p v))
+         (>= v -1152921504606846976) (<= v 1152921504606846975)))
+
+  ;; Returns t iff v is absent or JSON null.
+  (def- json-absent-or-null-p ((obj (map str any)) (key str)) -> bool
+    (or (not (has obj key))
+        (let ((v (get obj key)))
+          (or (null v) (j/json-null-p v)))))
+
+  ;; Leaves missing and null fields at their default; validates a present value in the caller's binding.
+  (defmacro parse-optional-field (obj key fallback value validate)
+    `(if (json-absent-or-null-p ,obj ,key)
+       (cons 'ok ,fallback)
+       (let ((,value (get ,obj ,key))) ,validate)))
+
+  ;; Reject non-finite numbers uniformly, including after promotion from an exact integer.
+  (def- finite-field-result ((key str) (v f64)) -> (pair sym any)
+    (if (num/f64-finite-p v)
+      (cons 'ok v)
+      (cons 'err (cat "parameter '" key "' must be a finite number"))))
+
+  ;; Extracts an optional finite f64 field from obj, rejecting wrong types or non-finite values.
+  (def- parse-opt-f64 ((obj (map str any)) (key str) (default-val f64)) -> (pair sym any)
+    (parse-optional-field obj key default-val v
+      (cond
+        ((f64p v) (finite-field-result key v))
+        ((exact-int-p v) (finite-field-result key (f64 v)))
+        (t (cons 'err (cat "parameter '" key "' must be a number"))))))
+
+  ;; Extracts an optional integer representable by the engine's fixnum fields.
+  (def- parse-opt-int ((obj (map str any)) (key str) (default-val i64)) -> (pair sym any)
+    (parse-optional-field obj key default-val v
+      (if (exact-int-p v)
+        (cons 'ok v)
+        (cons 'err (cat "parameter '" key "' must be a supported integer")))))
+
+  ;; Extracts an optional boolean field from obj, rejecting non-booleans.
+  (def- parse-opt-bool ((obj (map str any)) (key str) (default-val bool)) -> (pair sym any)
+    (parse-optional-field obj key default-val v
+      (cond
+        ((or (j/sjtrue-p v) (eq v t)) (cons 'ok t))
+        ((j/sjfalse-p v) (cons 'ok nil))
+        (t (cons 'err (cat "parameter '" key "' must be a boolean"))))))
+
+  ;; Extracts an optional string field from obj, rejecting non-strings.
+  (def- parse-opt-str ((obj (map str any)) (key str) (default-val str)) -> (pair sym any)
+    (parse-optional-field obj key default-val v
+      (if (stringp v)
+        (cons 'ok v)
+        (cons 'err (cat "parameter '" key "' must be a string")))))
+
+  ;; Rejects unsupported OpenAI parameters (n != 1, logprobs, top_logprobs, tools, functions).
+  (def- check-unsupported-fields ((obj (map str any))) -> (pair sym any)
+    (cond
+      ((and (not (json-absent-or-null-p obj "n"))
+            (let ((nv (get obj "n")))
+              (or (not (exact-int-p nv)) (not (= nv 1)))))
+       (cons 'err "unsupported parameter: n must be 1"))
+      ((and (not (json-absent-or-null-p obj "logprobs"))
+            (not (j/sjfalse-p (get obj "logprobs"))))
+       (cons 'err "unsupported parameter: logprobs"))
+      ((not (json-absent-or-null-p obj "top_logprobs"))
+       (cons 'err "unsupported parameter: top_logprobs"))
+      ((not (json-absent-or-null-p obj "tools"))
+       (cons 'err "unsupported parameter: tools"))
+      ((not (json-absent-or-null-p obj "functions"))
+       (cons 'err "unsupported parameter: functions"))
+      ((not (json-absent-or-null-p obj "tool_choice"))
+       (cons 'err "unsupported parameter: tool_choice"))
+      ((and (not (json-absent-or-null-p obj "best_of"))
+            (let ((bv (get obj "best_of")))
+              (or (not (exact-int-p bv)) (not (= bv 1)))))
+       (cons 'err "unsupported parameter: best_of must be 1"))
+      (t (cons 'ok t))))
+
+  ;; Parses a vector of up to 4 non-empty stop strings.
+  (def- parse-stop-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((item (at v i)))
+        (cond
+          ((not (stringp item))
+           (cons 'err "parameter 'stop' entries must be strings"))
+          ((fx= (len item) 0)
+           (cons 'err "parameter 'stop' entries must be non-empty"))
+          (t (parse-stop-vec-loop v (fx+ i 1) n (cons item acc)))))))
+
+  ;; Parses optional OpenAI stop field (null, single non-empty string, or array of <= 4 strings).
+  (def- parse-stop-field ((obj (map str any))) -> (pair sym any)
+    (if (json-absent-or-null-p obj "stop")
+      (cons 'ok nil)
+      (let ((sv (get obj "stop")))
+        (cond
+          ((stringp sv)
+           (if (fx= (len sv) 0)
+             (cons 'err "parameter 'stop' must be non-empty")
+             (cons 'ok (list sv))))
+          ((vecp sv)
+           (let ((n (len sv)))
+             (if (fx> n 4)
+               (cons 'err "parameter 'stop' supports at most 4 sequences")
+               (parse-stop-vec-loop sv 0 n nil))))
+          (t (cons 'err "parameter 'stop' must be a string or array of strings"))))))
+
+  ;; Parses optional stream_options object returning include_usage boolean.
+  (def- parse-stream-options ((obj (map str any))) -> (pair sym any)
+    (if (json-absent-or-null-p obj "stream_options")
+      (cons 'ok nil)
+      (let ((so (get obj "stream_options")))
+        (if (not (mapp so))
+          (cons 'err "parameter 'stream_options' must be an object")
+          (parse-opt-bool so "include_usage" nil)))))
+
+  ;; Parses optional response_format object, returning t for json_object and nil for text/absent.
+  (def- parse-response-format ((obj (map str any))) -> (pair sym any)
+    (if (json-absent-or-null-p obj "response_format")
+      (cons 'ok nil)
+      (let ((rf (get obj "response_format")))
+        (if (not (mapp rf))
+          (cons 'err "parameter 'response_format' must be an object")
+          (let ((rt (get-or rf "type" nil)))
+            (cond
+              ((equal rt "text") (cons 'ok nil))
+              ((equal rt "json_object") (cons 'ok t))
+              (t (cons 'err "parameter 'response_format.type' must be 'text' or 'json_object'"))))))))
+
+  ;; Parses and validates all shared OpenAI sampling, stream, stop, and adapter fields.
+  (def- parse-common-fields ((obj (map str any)) (default-model str) (eos-ids (list i64))) -> (pair sym any)
+    (let ((ru (check-unsupported-fields obj)))
+      (if (eq (car ru) 'err)
+        ru
+        (let ((rm (parse-opt-str obj "model" default-model))
+              (rmax (parse-opt-int obj "max_tokens" 128))
+              (rtemp (parse-opt-f64 obj "temperature" 1.0))
+              (rtopp (parse-opt-f64 obj "top_p" 1.0))
+              (rtopk (parse-opt-int obj "top_k" 0))
+              (rminp (parse-opt-f64 obj "min_p" 0.0))
+              (rrep (parse-opt-f64 obj "repetition_penalty" 1.0))
+              (rfreq (parse-opt-f64 obj "frequency_penalty" 0.0))
+              (rpres (parse-opt-f64 obj "presence_penalty" 0.0))
+              (rseed (parse-opt-int obj "seed" 42))
+              (rstream (parse-opt-bool obj "stream" nil))
+              (rusage (parse-stream-options obj))
+              (rjson (parse-response-format obj))
+              (radapt (parse-opt-str obj "adapter_id" ""))
+              (rstop (parse-stop-field obj)))
+          (cond
+            ((eq (car rm) 'err) rm)
+            ((fx= (len (cdr rm)) 0) (cons 'err "parameter 'model' must be non-empty"))
+            ((eq (car rmax) 'err) rmax)
+            ((or (fx< (cdr rmax) 1) (fx> (cdr rmax) 65536))
+             (cons 'err "parameter 'max_tokens' must be in [1, 65536]"))
+            ((eq (car rtemp) 'err) rtemp)
+            ((f64> (cdr rtemp) 2.0) (cons 'err "parameter 'temperature' must be in [0, 2]"))
+            ((eq (car rtopp) 'err) rtopp)
+            ((eq (car rtopk) 'err) rtopk)
+            ((eq (car rminp) 'err) rminp)
+            ((eq (car rrep) 'err) rrep)
+            ((eq (car rfreq) 'err) rfreq)
+            ((eq (car rpres) 'err) rpres)
+            ((eq (car rseed) 'err) rseed)
+            ((eq (car rstream) 'err) rstream)
+            ((eq (car rusage) 'err) rusage)
+            ((and (cdr rusage) (not (cdr rstream)))
+             (cons 'err "stream_options.include_usage requires stream=true"))
+            ((eq (car rjson) 'err) rjson)
+            ((eq (car radapt) 'err) radapt)
+            ((and (fx> (len (cdr radapt)) 0) (not (valid-adapter-id-p (cdr radapt))))
+             (cons 'err "parameter 'adapter_id' must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
+            ((eq (car rstop) 'err) rstop)
+            (t
+             (let* ((scfg (samp/make-samplingconfig
+                            (cdr rtemp)
+                            (cdr rtopk)
+                            (cdr rtopp)
+                            (cdr rminp)
+                            (cdr rrep)
+                            (cdr rfreq)
+                            (cdr rpres)
+                            (cdr rseed)
+                            eos-ids
+                            (cdr rstop)))
+                    (vc (samp/sampling-validate-config scfg)))
+               (if (eq (car vc) 'err)
+                 vc
+                 (cons 'ok (vec (cdr rm) (cdr rmax) scfg (cdr rstream)
+                                (cdr rusage) (cdr rjson) (cdr radapt) (cdr rstop)))))))))))
+
+  ;; Validates and converts the JSON messages array into a list of ChatMessage structs.
+  (def- parse-messages-loop ((mv (vec any)) (i i64) (n i64) (acc (list ChatMessage))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((item (at mv i)))
+        (if (not (mapp item))
+          (cons 'err "messages entries must be JSON objects")
+          (let ((role (get-or item "role" nil))
+                (content (get-or item "content" nil)))
+            (cond
+              ((not (stringp role))
+               (cons 'err "message.role must be a string"))
+              ((not (or (equal role "system") (equal role "user") (equal role "assistant")))
+               (cons 'err (cat "unsupported message.role: " role)))
+              ((not (stringp content))
+               (cons 'err "message.content must be a string"))
+              (t
+               (parse-messages-loop mv (fx+ i 1) n (cons (make-chatmessage role content) acc)))))))))
+
+  ;; Parses and validates a POST /v1/chat/completions JSON body into ('ok . OpenAiReq) or ('err . msg).
+  (def parse-chat-request ((raw-body str) (default-model str) (eos-ids (list i64))) -> (pair sym any)
+    (let ((dec (j/decode raw-body)))
+      (cond
+        ((not (eq (car dec) 'ok))
+         (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
+        ((not (mapp (cdr dec)))
+         (cons 'err "request body must be a JSON object"))
+        (t
+         (let* ((obj (cdr dec))
+                (rc (parse-common-fields obj default-model eos-ids)))
+           (cond
+             ((eq (car rc) 'err) rc)
+             ((json-absent-or-null-p obj "messages")
+              (cons 'err "missing required parameter 'messages'"))
+             (t
+              (let ((mv (get obj "messages")))
+                (cond
+                  ((not (vecp mv))
+                   (cons 'err "parameter 'messages' must be an array"))
+                  ((fx= (len mv) 0)
+                   (cons 'err "parameter 'messages' must be non-empty"))
+                  (t
+                   (let ((rms (parse-messages-loop mv 0 (len mv) nil)))
+                     (if (eq (car rms) 'err)
+                       rms
+                       (let ((c (cdr rc)))
+                         (cons 'ok (make-openaireq
+                                     'chat
+                                     (at c 0)
+                                     (cdr rms)
+                                     ""
+                                     (at c 1)
+                                     (at c 2)
+                                     (at c 3)
+                                     (at c 4)
+                                     (at c 5)
+                                     (at c 6)
+                                     (at c 7))))))))))))))))
+
+  ;; Parses and validates a POST /v1/completions JSON body into ('ok . OpenAiReq) or ('err . msg).
+  (def parse-completions-request ((raw-body str) (default-model str) (eos-ids (list i64))) -> (pair sym any)
+    (let ((dec (j/decode raw-body)))
+      (cond
+        ((not (eq (car dec) 'ok))
+         (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
+        ((not (mapp (cdr dec)))
+         (cons 'err "request body must be a JSON object"))
+        (t
+         (let* ((obj (cdr dec))
+                (rc (parse-common-fields obj default-model eos-ids)))
+           (cond
+             ((eq (car rc) 'err) rc)
+             ((json-absent-or-null-p obj "prompt")
+              (cons 'err "missing required parameter 'prompt'"))
+             (t
+              (let ((pv (get obj "prompt")))
+                (cond
+                  ((not (stringp pv))
+                   (cons 'err "parameter 'prompt' must be a string"))
+                  ((fx= (len pv) 0)
+                   (cons 'err "parameter 'prompt' must be non-empty"))
+                  (t
+                   (let ((c (cdr rc)))
+                     (cons 'ok (make-openaireq
+                                 'completions
+                                 (at c 0)
+                                 nil
+                                 pv
+                                 (at c 1)
+                                 (at c 2)
+                                 (at c 3)
+                                 (at c 4)
+                                 (at c 5)
+                                 (at c 6)
+                                 (at c 7))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Chat prompt templates (Llama-3 and ChatML)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats chat turns using Llama-3 header delimiters.
+  (def- format-llama3-loop ((msgs (list ChatMessage)) (acc (list str))) -> str
+    (if (null msgs)
+      (bytes-concat (reverse (cons "<|start_header_id|>assistant<|end_header_id|>\n\n" acc)))
+      (let* ((m (car msgs))
+             (piece (cat "<|start_header_id|>" (chatmessage-role m)
+                         "<|end_header_id|>\n\n" (chatmessage-content m) "<|eot_id|>")))
+        (format-llama3-loop (cdr msgs) (cons piece acc)))))
+
+  ;; Formats chat turns using ChatML im_start/im_end delimiters.
+  (def- format-chatml-loop ((msgs (list ChatMessage)) (acc (list str))) -> str
+    (if (null msgs)
+      (bytes-concat (reverse (cons "<|im_start|>assistant\n" acc)))
+      (let* ((m (car msgs))
+             (piece (cat "<|im_start|>" (chatmessage-role m) "\n"
+                         (chatmessage-content m) "<|im_end|>\n")))
+        (format-chatml-loop (cdr msgs) (cons piece acc)))))
+
+  ;; Formats chat messages into a prompt string using 'llama3 or 'chatml template style.
+  (def format-chat-template ((style sym) (messages (list ChatMessage))) -> str
+    (if (eq style 'llama3)
+      (format-llama3-loop messages (list "<|begin_of_text|>"))
+      (format-chatml-loop messages nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; UTF-8 validation and stop-string trailing byte buffer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the maximum byte length across a list of stop strings.
+  (def- max-str-len-loop ((xs (list str)) (best i64)) -> i64
+    (if (null xs)
+      best
+      (let ((n (len (car xs))))
+        (max-str-len-loop (cdr xs) (if (fx> n best) n best)))))
+
+  ;; Finds the earliest byte offset in buf where any stop string matches, returning (idx . stop) or nil.
+  (def- find-earliest-stop-loop ((buf str) (stops (list str))
+                                 (best-idx i64) (best-stop str)) -> (? (pair i64 str))
+    (if (null stops)
+      (if (fx>= best-idx 0) (cons best-idx best-stop) nil)
+      (let* ((st (car stops))
+             (idx (if (fx> (len st) 0) (string-find buf st 0) -1)))
+        (if (and (fx>= idx 0) (or (fx< best-idx 0) (fx< idx best-idx)))
+          (find-earliest-stop-loop buf (cdr stops) idx st)
+          (find-earliest-stop-loop buf (cdr stops) best-idx best-stop)))))
+
+  ;; Returns t iff byte b is a UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Returns the expected total UTF-8 byte width for lead byte b, or 0 if invalid.
+  (def- utf8-lead-width ((b i64)) -> i64
+    (cond
+      ((fx< b 128) 1)
+      ((and (fx>= b 194) (fx<= b 223)) 2)
+      ((and (fx>= b 224) (fx<= b 239)) 3)
+      ((and (fx>= b 240) (fx<= b 244)) 4)
+      (t 0)))
+
+  ;; Steps cut backwards while s[cut] is a UTF-8 continuation byte so cut lands on a codepoint boundary.
+  (def- step-back-cont ((s str) (cut i64) (steps i64)) -> i64
+    (if (or (fx<= cut 0) (fx>= steps 4) (not (utf8-cont-p (byte s cut))))
+      cut
+      (step-back-cont s (fx- cut 1) (fx+ steps 1))))
+
+  ;; Steps cut backwards if s[0..cut) ends with an incomplete multi-byte UTF-8 sequence.
+  (def- trim-incomplete-utf8-tail ((s str) (cut i64)) -> i64
+    (if (fx<= cut 0)
+      0
+      (let ((last-b (byte s (fx- cut 1))))
+        (if (fx< last-b 128)
+          cut
+          (let* ((start (step-back-cont s (fx- cut 1) 0))
+                 (lead (byte s start))
+                 (w (utf8-lead-width lead))
+                 (avail (fx- cut start)))
+            (if (and (fx> w 1) (fx< avail w))
+              start
+              cut))))))
+
+  ;; Advances past valid UTF-8 starting at pos, returning the first invalid byte index or n.
+  (def- utf8-valid-end ((s str) (pos i64) (n i64)) -> i64
+    (if (fx>= pos n)
+      n
+      (let* ((b0 (byte s pos))
+             (w (utf8-lead-width b0)))
+        (cond
+          ((fx= w 1) (utf8-valid-end s (fx+ pos 1) n))
+          ((or (fx= w 0) (fx> (fx+ pos w) n)) pos)
+          ((fx= w 2)
+           (if (utf8-cont-p (byte s (fx+ pos 1)))
+             (utf8-valid-end s (fx+ pos 2) n)
+             pos))
+          ((fx= w 3)
+           (let ((b1 (byte s (fx+ pos 1)))
+                 (b2 (byte s (fx+ pos 2)))
+                 (lo (if (fx= b0 224) 160 128))
+                 (hi (if (fx= b0 237) 159 191)))
+             (if (and (fx>= b1 lo) (fx<= b1 hi) (utf8-cont-p b2))
+               (utf8-valid-end s (fx+ pos 3) n)
+               pos)))
+          (t
+           (let ((b1 (byte s (fx+ pos 1)))
+                 (b2 (byte s (fx+ pos 2)))
+                 (b3 (byte s (fx+ pos 3)))
+                 (lo (if (fx= b0 240) 144 128))
+                 (hi (if (fx= b0 244) 143 191)))
+             (if (and (fx>= b1 lo) (fx<= b1 hi) (utf8-cont-p b2) (utf8-cont-p b3))
+               (utf8-valid-end s (fx+ pos 4) n)
+               pos)))))))
+
+  ;; Replaces ill-formed UTF-8 bytes in s[pos..n) with U+FFFD so sjson/encode never traps on raw BPE bytes.
+  (def- utf8-sanitize-loop ((s str) (pos i64) (n i64) (fffd str) (acc (list str))) -> str
+    (let ((j (utf8-valid-end s pos n)))
+      (if (fx>= j n)
+        (if (null acc)
+          s
+          (bytes-concat (reverse (if (fx> j pos) (cons (sub s pos j) acc) acc))))
+        (let ((acc1 (if (fx> j pos) (cons (sub s pos j) acc) acc)))
+          (utf8-sanitize-loop s (fx+ j 1) n fffd (cons fffd acc1))))))
+
+  ;; Replaces any invalid UTF-8 bytes in s with U+FFFD, returning s zero-copy when already valid.
+  (def utf8-sanitize ((s str)) -> str
+    (let* ((n (len s))
+           (j (utf8-valid-end s 0 n)))
+      (if (fx>= j n)
+        s
+        (let ((fffd (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))))
+          (utf8-sanitize-loop s 0 n fffd nil)))))
+
+  ;; Initializes an empty UTF-8-aware stop-string trailing byte buffer for stop-strings.
+  (def stop-buffer-init ((stop-strings (list str))) -> StopBufferState
+    (make-stopbufferstate "" (max-str-len-loop stop-strings 0) stop-strings nil ""))
+
+  ;; Appends decoded token bytes into st, returning (next-state . safe-utf8-delta-to-emit).
+  ;; Holds up to max_stop_bytes - 1 trailing bytes and never splits a multi-byte UTF-8 sequence.
+  (def stop-buffer-push ((st StopBufferState) (chunk str)) -> (pair StopBufferState str)
+    (if (stopbufferstate-stopped st)
+      (cons st "")
+      (let* ((buf (cat (stopbufferstate-pending st) chunk))
+             (stops (stopbufferstate-stop-strings st))
+             (max-sb (stopbufferstate-max-stop-bytes st))
+             (hit (if (null stops) nil (find-earliest-stop-loop buf stops -1 ""))))
+        (if (not (null hit))
+          (let* ((hit-idx (car hit))
+                 (emit-raw (if (fx> hit-idx 0) (sub buf 0 hit-idx) ""))
+                 (next-st (make-stopbufferstate "" max-sb stops t (cdr hit))))
+            (cons next-st (utf8-sanitize emit-raw)))
+          (let* ((blen (len buf))
+                 (hold (if (fx> max-sb 1) (fx- max-sb 1) 0))
+                 (raw-cut (if (fx> blen hold) (fx- blen hold) 0))
+                 (cut1 (if (and (fx> raw-cut 0) (fx< raw-cut blen))
+                         (step-back-cont buf raw-cut 0)
+                         raw-cut))
+                 (cut (trim-incomplete-utf8-tail buf cut1))
+                 (emit (if (fx> cut 0) (sub buf 0 cut) ""))
+                 (rem (if (fx< cut blen) (sub buf cut blen) ""))
+                 (next-st (make-stopbufferstate rem max-sb stops nil "")))
+            (cons next-st (utf8-sanitize emit)))))))
+
+  ;; Flushes any remaining buffered text on stream completion, replacing orphaned incomplete UTF-8 bytes.
+  (def stop-buffer-flush ((st StopBufferState)) -> (pair StopBufferState str)
+    (if (or (stopbufferstate-stopped st) (fx= (len (stopbufferstate-pending st)) 0))
+      (cons (make-stopbufferstate "" (stopbufferstate-max-stop-bytes st)
+                                  (stopbufferstate-stop-strings st)
+                                  (stopbufferstate-stopped st)
+                                  (stopbufferstate-matched-stop st))
+            "")
+      (let ((out (utf8-sanitize (stopbufferstate-pending st))))
+        (cons (make-stopbufferstate "" (stopbufferstate-max-stop-bytes st)
+                                    (stopbufferstate-stop-strings st)
+                                    (stopbufferstate-stopped st)
+                                    (stopbufferstate-matched-stop st))
+              out))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Adapter path sanitizer and /v1/adapters request parser
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff string s contains NUL, backslash, or any ASCII control byte (< 32 or 127).
+  (def- has-bad-path-byte-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127) (fx= b 92))
+          t
+          (has-bad-path-byte-loop s (fx+ i 1) n)))))
+
+  ;; Checks every slash-separated segment of rel-path, rejecting empty, ".", and ".." segments.
+  (def- check-relpath-segs-loop ((segs (list str))) -> bool
+    (if (null segs)
+      t
+      (let ((seg (car segs)))
+        (if (or (fx= (len seg) 0) (equal seg ".") (equal seg ".."))
+          nil
+          (check-relpath-segs-loop (cdr segs))))))
+
+  ;; Strips trailing '/' characters from dir while preserving root "/".
+  (def- rstrip-slashes ((dir str)) -> str
+    (let ((n (len dir)))
+      (if (and (fx> n 1) (fx= (byte dir (fx- n 1)) 47))
+        (rstrip-slashes (sub dir 0 (fx- n 1)))
+        dir)))
+
+  ;; Validates rel-path against traversal/escapes and joins it under base-dir.
+  ;; Rejects leading '/', backslashes, NUL/control bytes, empty segments, '.', and '..'.
+  (def sanitize-adapter-relpath ((base-dir str) (rel-path str)) -> (pair sym any)
+    (cond
+      ((fx= (len base-dir) 0)
+       (cons 'err "adapter base directory is empty"))
+      ((fx= (len rel-path) 0)
+       (cons 'err "adapter path must be non-empty"))
+      ((or (has-bad-path-byte-loop base-dir 0 (len base-dir))
+           (has-bad-path-byte-loop rel-path 0 (len rel-path)))
+       (cons 'err "adapter path contains illegal control or backslash byte"))
+      ((fx= (byte rel-path 0) 47)
+       (cons 'err "adapter path must be relative to --adapter-dir"))
+      ((not (check-relpath-segs-loop (strx/split-str rel-path "/")))
+       (cons 'err "adapter path traversal rejected"))
+      (t
+       (let ((clean-base (rstrip-slashes base-dir)))
+         (cons 'ok (if (equal clean-base "/")
+                     (cat "/" rel-path)
+                     (cat clean-base "/" rel-path)))))))
+
+  ;; Returns t iff adapter-id contains only safe identifier characters [A-Za-z0-9._-].
+  (def- valid-adapter-id-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57))
+                (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122))
+                (fx= b 45) (fx= b 46) (fx= b 95))
+          (valid-adapter-id-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Returns t iff id is 1..128 safe identifier characters and not the path segments "." or "..".
+  (def- valid-adapter-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx> n 0) (fx<= n 128) (not (equal id ".")) (not (equal id ".."))
+           (valid-adapter-id-loop id 0 n))))
+
+  ;; Parses optional target_suffixes array of strings for adapter registration.
+  (def- parse-suffixes-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (pair sym any)
+    (if (fx>= i n)
+      (cons 'ok (reverse acc))
+      (let ((item (at v i)))
+        (if (and (stringp item) (fx> (len item) 0))
+          (parse-suffixes-vec-loop v (fx+ i 1) n (cons item acc))
+          (cons 'err "target_suffixes entries must be non-empty strings")))))
+
+  ;; Parses and validates a POST /v1/adapters JSON payload into ('ok . AdapterRegReq) or ('err . msg).
+  (def parse-adapter-register-request ((raw-body str)) -> (pair sym any)
+    (let ((dec (j/decode raw-body)))
+      (cond
+        ((not (eq (car dec) 'ok))
+         (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
+        ((not (mapp (cdr dec)))
+         (cons 'err "request body must be a JSON object"))
+        (t
+         (let* ((obj (cdr dec))
+                (raid (parse-opt-str obj "adapter_id" ""))
+                (rpath (parse-opt-str obj "path" ""))
+                (rrank (parse-opt-int obj "rank" 4))
+                (ralpha (parse-opt-f64 obj "alpha" 8.0))
+                (def-sufs (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight"))
+                (rsufs (if (json-absent-or-null-p obj "target_suffixes")
+                         (cons 'ok def-sufs)
+                         (let ((sv (get obj "target_suffixes")))
+                           (if (and (vecp sv) (fx> (len sv) 0))
+                             (parse-suffixes-vec-loop sv 0 (len sv) nil)
+                             (cons 'err "target_suffixes must be a non-empty array of strings"))))))
+           (cond
+             ((eq (car raid) 'err) raid)
+             ((not (valid-adapter-id-p (cdr raid)))
+              (cons 'err "adapter_id must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
+             ((eq (car rpath) 'err) rpath)
+             ((fx= (len (cdr rpath)) 0)
+              (cons 'err "missing required parameter 'path'"))
+             ((eq (car rrank) 'err) rrank)
+             ((fx<= (cdr rrank) 0)
+              (cons 'err "parameter 'rank' must be >= 1"))
+             ((eq (car ralpha) 'err) ralpha)
+             ((f64< (cdr ralpha) 0.0)
+              (cons 'err "parameter 'alpha' must be >= 0.0"))
+             ((eq (car rsufs) 'err) rsufs)
+             (t
+              (cons 'ok (make-adapterregreq (cdr raid) (cdr rpath) (cdr rrank)
+                                            (cdr ralpha) (cdr rsufs))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; OpenAI JSON response and SSE chunk formatters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Converts an internal finish-reason symbol into its OpenAI string ("stop" or "length").
+  (def finish-reason-to-str ((fr sym)) -> str
+    (cond
+      ((eq fr 'length) "length")
+      ((eq fr 'stop) "stop")
+      (t "stop")))
+
+  ;; Formats a structured OpenAI JSON error response body.
+  (def format-error-json ((msg str) (err-type str) (code str)) -> str
+    (j/encode
+      (map "error" (map "message" (utf8-sanitize msg)
+                        "type" err-type
+                        "code" code))))
+
+  ;; Collects model descriptor maps for GET /v1/models in reverse order.
+  (def- build-model-entries-loop ((ms (list str)) (created i64) (acc (list any))) -> (list any)
+    (if (null ms)
+      (reverse acc)
+      (let ((entry (map "id" (car ms)
+                        "object" "model"
+                        "created" created
+                        "owned_by" "alien-ml")))
+        (build-model-entries-loop (cdr ms) created (cons entry acc)))))
+
+  ;; Formats a GET /v1/models JSON response listing the base model and loaded adapters.
+  (def format-models-json ((models (list str)) (created i64)) -> str
+    (j/encode
+      (map "object" "list"
+           "data" (apply vec (build-model-entries-loop models created nil)))))
+
+  ;; Formats a GET /health JSON payload reporting engine snapshot and KV pool status.
+  (def format-health-json ((status str) (weight-ver i64) (active-reqs i64)
+                           (waiting-reqs i64) (free-blocks i64) (total-blocks i64)) -> str
+    (j/encode
+      (map "status" status
+           "weight_version" weight-ver
+           "active_requests" active-reqs
+           "waiting_requests" waiting-reqs
+           "free_kv_blocks" free-blocks
+           "total_kv_blocks" total-blocks)))
+
+  ;; Emits the completion envelope, shared by ordinary responses and the final SSE usage frame.
+  (def- openai-response-envelope ((req-id str) (created i64) (model str) (obj-type str)
+                                    (choices (vec any)) (prompt-toks i64) (comp-toks i64)) -> str
+    (let ((usage (map "prompt_tokens" prompt-toks "completion_tokens" comp-toks
+                      "total_tokens" (fx+ prompt-toks comp-toks))))
+      (j/encode (map "id" req-id "object" obj-type "created" created "model" model
+                     "choices" choices "usage" usage))))
+
+  ;; Formats a non-streaming /v1/chat/completions JSON response.
+  (def format-chat-response-json ((req-id str) (created i64) (model str) (content str)
+                                  (finish-reason str) (prompt-toks i64) (comp-toks i64)) -> str
+    (let* ((msg (map "role" "assistant" "content" (utf8-sanitize content)))
+           (choice (map "index" 0 "message" msg "finish_reason" finish-reason)))
+      (openai-response-envelope req-id created model "chat.completion" (vec choice) prompt-toks comp-toks)))
+
+  ;; Formats a non-streaming /v1/completions JSON response.
+  (def format-completions-response-json ((req-id str) (created i64) (model str) (text str)
+                                         (finish-reason str) (prompt-toks i64) (comp-toks i64)) -> str
+    (let ((choice (map "index" 0 "text" (utf8-sanitize text) "finish_reason" finish-reason)))
+      (openai-response-envelope req-id created model "text_completion" (vec choice) prompt-toks comp-toks)))
+
+  ;; Quotes a possibly absent SSE field without allocating a JSON null sentinel.
+  (def- sse-json-field ((v (? str))) -> str
+    (if (null v) "null" (j/encode v)))
+
+  ;; Formats a chat delta directly in the generic JSON encoder's sorted-key order.
+  (def format-chat-sse-chunk ((req-id str) (created i64) (model str)
+                              (role (? str)) (content (? str)) (finish-reason (? str))) -> str
+    (let ((role-field (if (null role) "" (cat "\"role\":" (j/encode role))))
+          (text-field (if (null content) "" (cat "\"content\":" (j/encode (utf8-sanitize content))))))
+      (bytes-concat (list "data: {\"choices\":[{\"delta\":{" text-field
+        (if (and (not (null role)) (not (null content))) "," "") role-field
+        "},\"finish_reason\":" (sse-json-field finish-reason) ",\"index\":0}],\"created\":"
+        (str created) ",\"id\":" (j/encode req-id) ",\"model\":" (j/encode model)
+        ",\"object\":\"chat.completion.chunk\"}\n\n"))))
+
+  ;; Formats a text-completion SSE chunk without building or sorting temporary JSON objects.
+  (def format-completions-sse-chunk ((req-id str) (created i64) (model str)
+                                     (text str) (finish-reason (? str))) -> str
+    (bytes-concat (list "data: {\"choices\":[{\"finish_reason\":" (sse-json-field finish-reason)
+      ",\"index\":0,\"text\":" (j/encode (utf8-sanitize text)) "}],\"created\":" (str created)
+      ",\"id\":" (j/encode req-id) ",\"model\":" (j/encode model) ",\"object\":\"text_completion\"}\n\n")))
+
+  ;; Formats an optional final OpenAI SSE usage chunk when stream_options.include_usage is true.
+  (def format-sse-usage-chunk ((req-id str) (created i64) (model str) (is-chat bool)
+                               (prompt-toks i64) (comp-toks i64)) -> str
+    (let* ((obj-type (if is-chat "chat.completion.chunk" "text_completion"))
+           (payload (openai-response-envelope req-id created model obj-type (vec) prompt-toks comp-toks)))
+      (cat "data: " payload "\n\n")))
+
+  ;; Formats an in-stream OpenAI SSE error event when a failure occurs after headers are sent.
+  (def format-sse-error-chunk ((msg str) (err-type str)) -> str
+    (let ((payload (j/encode
+                     (map "error" (map "message" (utf8-sanitize msg)
+                                       "type" err-type)))))
+      (cat "data: " payload "\n\n")))
+
+  ;; Returns the terminal OpenAI SSE sentinel frame ("data: [DONE]\n\n").
+  (def format-sse-done () -> str
+    "data: [DONE]\n\n"))

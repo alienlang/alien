@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A malformed fn member of an (or ...) impl parameter annotation is a signature mismatch in every mode.
+(trait (Show a) (show ((x a)) -> str))
+(impl (Show i64) (def show ((x (or (fn i64 str) str))) -> str "i"))
+(def main () (show 1))

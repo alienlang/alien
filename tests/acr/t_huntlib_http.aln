@@ -1,0 +1,183 @@
+;;; tests/acr/t_huntlib_http.aln -- Reproducer for acr_http protocol, framing, and concurrency bugs
+;;; Verifies:
+;;;   1. Cross-actor acr-http-stop completes promptly without hanging 5s waiting for sup-stopped.
+;;;   2. Oversized Content-Length body returns 413 (not 431).
+;;;   3. Streaming handler on last keep-alive request advertises connection: close (not keep-alive).
+;;;   4. Handler returning Connection: close terminates keep-alive loop instead of serving pipelined req #2.
+;;;   5. acr-http-request with Transfer-Encoding: chunked does not inject conflicting Content-Length.
+;;;   6. acr-http-get skips 100 Continue informational response and parses the final 200 OK response.
+;;;   7. Oversized chunked body returns 413 Content Too Large (not 400).
+;;;   8. Connection: xclose, closefoo keeps keep-alive open while comma-separated Close closes it.
+;;;   9. Streaming handler setting Connection: close terminates keep-alive pipeline after streaming.
+
+(import acr_net :as net)
+(import acr_http :as http)
+
+;; Record a check failure without aborting early so every failure is visible before fixing.
+(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " label))
+      (fx+ fails 1))))
+
+;; Read all bytes from fd until EOF or timeout.
+(def- read-all-eof ((fd i64) (tmo i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 tmo)))
+    (cond
+      ((or (null chunk) (fx= (len chunk) 0)) (bytes-concat (reverse acc)))
+      (t (read-all-eof fd tmo (cons chunk acc))))))
+
+;; Send raw HTTP request wire bytes over a fresh TCP connection and return full raw response.
+(def- raw-exchange ((port i64) (wire str) (tmo i64)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+             (resp (read-all-eof fd tmo nil)))
+        (net/acr-tcp-close fd)
+        resp))))
+
+;; Simple streaming handler for test #3.
+(def- sse-handler ((req map)) -> map (!io !actors)
+  (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/event-stream"))))
+    (http/acr-http-stream-chunk st "data: hi\n\n")
+    (http/acr-http-stream-end st)))
+
+;; Streaming handler setting Connection: close for test #9.
+(def- sse-close-handler ((req map)) -> map (!io !actors)
+  (let ((st (http/acr-http-stream-start req 200
+              (map "content-type" "text/event-stream" " Connection " "close"))))
+    (http/acr-http-stream-chunk st "data: bye\n\n")
+    (http/acr-http-stream-end st)))
+
+;; Handler that explicitly sends Connection: close for test #4.
+(def- close-handler ((req map)) -> map
+  (http/acr-http-response 200 (map "Connection" "close") "bye"))
+
+;; Handler with non-close tokens containing substring "close" for test #8.
+(def- xclose-handler ((req map)) -> map
+  (http/acr-http-response 200 (map "Connection" "xclose, closefoo") "keep"))
+
+;; Handler with comma-separated case-insensitive Close token for test #8.
+(def- comma-close-handler ((req map)) -> map
+  (http/acr-http-response 200 (map "Connection" "keep-alive, Close") "cbye"))
+
+;; Echo handler for tests #2, #5.
+(def- echo-handler ((req map)) -> map
+  (http/acr-http-text 200 (get req ':body)))
+
+;; Raw server sending 100 Continue followed by 200 OK for test #6.
+(def- continue-server ((lfd i64) (parent pid)) -> bool (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (not (null cfd))
+      (let ((_req (net/acr-tcp-read-opt cfd 4096 2000)))
+        (net/acr-tcp-write-opt cfd
+          "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
+          2000)
+        (net/acr-tcp-close cfd))
+      nil)
+    (send parent 'cont-done)
+    t))
+
+;; Entry point executing all 6 acr_http bug reproducers.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (let* ((me (self))
+         (fails 0)
+         (router (http/acr-http-router
+                   (list (list "POST" "/echo" echo-handler)
+                         (list "GET" "/sse" sse-handler)
+                         (list "GET" "/sse-close" sse-close-handler)
+                         (list "GET" "/close" close-handler)
+                         (list "GET" "/xclose" xclose-handler)
+                         (list "GET" "/comma-close" comma-close-handler)
+                         (list "GET" "/ping" (lambda (req) (http/acr-http-text 200 "pong"))))))
+         ;; Server with small max-body-bytes=16 for tests 2, 4, 5, 7, 8, 9
+         (srv (http/acr-http-start 0 router (map ':max-body-bytes 16 ':read-timeout-ms 1500)))
+         (port (http/acr-http-port srv))
+         ;; 2. Oversized Content-Length body MUST return 413 Content Too Large (not 431)
+         (r-cl (raw-exchange port
+                 "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\nConnection: close\r\n\r\n01234567890123456789012345678901"
+                 2000))
+         (fails (check-ok (cat "oversized-cl-must-be-413-got:" (sub r-cl 0 (if (fx< (len r-cl) 24) (len r-cl) 24)))
+                  (fx= (string-find r-cl "HTTP/1.1 413 " 0) 0) fails))
+         ;; 7. Oversized chunked body MUST return 413 Content Too Large (not 400)
+         (r-chk (raw-exchange port
+                  "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\na\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n"
+                  2000))
+         (fails (check-ok (cat "oversized-chunked-must-be-413-got:" (sub r-chk 0 (if (fx< (len r-chk) 24) (len r-chk) 24)))
+                  (fx= (string-find r-chk "HTTP/1.1 413 " 0) 0) fails))
+         ;; 4. Handler returning Connection: close MUST close connection (must NOT serve pipelined 2nd req)
+         (r-pipe (raw-exchange port
+                   "GET /close HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                   2000))
+         (fails (check-ok "handler-conn-close-stops-pipeline"
+                  (and (fx>= (string-find r-pipe "bye" 0) 0)
+                       (fx< (string-find r-pipe "pong" 0) 0))
+                  fails))
+         ;; 8. Connection: xclose, closefoo MUST keep alive; comma-separated Close MUST close
+         (r-xcl (raw-exchange port
+                  "GET /xclose HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                  2000))
+         (fails (check-ok "handler-conn-xclose-keeps-alive"
+                  (and (fx>= (string-find r-xcl "keep" 0) 0)
+                       (fx>= (string-find r-xcl "pong" 0) 0))
+                  fails))
+         (r-ccl (raw-exchange port
+                  "GET /comma-close HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                  2000))
+         (fails (check-ok "handler-conn-comma-close-stops-pipeline"
+                  (and (fx>= (string-find r-ccl "cbye" 0) 0)
+                       (fx< (string-find r-ccl "pong" 0) 0))
+                  fails))
+         ;; 9. Streaming handler setting Connection: close MUST close connection (not serve pipelined 2nd req)
+         (r-ssec (raw-exchange port
+                   "GET /sse-close HTTP/1.1\r\nHost: localhost\r\n\r\nGET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                   2000))
+         (fails (check-ok "stream-conn-close-stops-pipeline"
+                  (and (fx>= (string-find r-ssec "data: bye" 0) 0)
+                       (fx< (string-find r-ssec "pong" 0) 0))
+                  fails))
+         ;; 5. acr-http-request with Transfer-Encoding: chunked MUST NOT inject Content-Length
+         (r-te (http/acr-http-request "127.0.0.1" port "POST" "/echo"
+                 (map "Transfer-Encoding " "chunked") "5\r\nhello\r\n0\r\n\r\n" 2000))
+         (fails (check-ok (cat "client-te-chunked-no-cl-conflict-got:" (if (mapp r-te) (str (get r-te ':status)) "nil"))
+                  (and (mapp r-te) (fx= (get r-te ':status) 200) (equal (get r-te ':body) "hello"))
+                  fails))
+         ;; 1. Cross-actor acr-http-stop MUST finish promptly (< 1500ms, not hang 5000ms)
+         (_stopper (spawn (lambda ()
+                            (let ((t0 (sys-time-ns)))
+                              (http/acr-http-stop srv)
+                              (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                                (send me (list 'stop-ms ms)))))
+                          nil))
+         (stop-ms (recv-match ((list 'stop-ms ms) ms) ((:after 8000) 9999)))
+         (fails (check-ok (cat "cross-actor-http-stop-fast-ms=" (str stop-ms))
+                  (fx< stop-ms 1500) fails))
+         ;; 3. Streaming handler on max-keep-alive-requests=1 MUST advertise connection: close
+         (srv2 (http/acr-http-start 0 router (map ':max-keep-alive-requests 1 ':read-timeout-ms 1500)))
+         (port2 (http/acr-http-port srv2))
+         (r-sse (raw-exchange port2 "GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n" 2000))
+         (_st2 (http/acr-http-stop srv2))
+         (fails (check-ok "sse-last-req-advertises-conn-close"
+                  (and (fx>= (string-find r-sse "connection: close" 0) 0)
+                       (fx< (string-find r-sse "connection: keep-alive" 0) 0))
+                  fails))
+         ;; 6. Client MUST skip 100 Continue and return the final 200 OK response
+         (lp (net/acr-tcp-listen-opt 0))
+         (fails (if (null lp)
+                  (check-ok "cont-listen" nil fails)
+                  (let* ((lfd (car lp))
+                         (cport (cdr lp))
+                         (_csrv (spawn continue-server (list lfd me)))
+                         (r-cont (http/acr-http-get "127.0.0.1" cport "/"))
+                         (_cd (recv-match ('cont-done t) ((:after 3000) nil)))
+                         (_cl (net/acr-tcp-close lfd)))
+                    (check-ok (cat "client-100-continue-got:" (if (mapp r-cont) (cat (str (get r-cont ':status)) "/" (get r-cont ':body)) "nil"))
+                      (and (mapp r-cont) (fx= (get r-cont ':status) 200) (equal (get r-cont ':body) "done"))
+                      fails)))))
+    (if (fx= fails 0)
+      (progn
+        (print "PASS t_huntlib_http: cross_stop=ok status_413=ok chunk_413=ok sse_close=ok hdr_close=ok xclose_ka=ok stream_close=ok client_te=ok client_100=ok")
+        0)
+      (error (cat "t_huntlib_http FAIL: " (str fails) " check(s) failed")))))

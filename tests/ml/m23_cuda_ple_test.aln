@@ -1,0 +1,535 @@
+;;; tests/ml/m23_cuda_ple_test.aln -- Pure-Alien GPU PLE PTX & CUDA-Graph test suite.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * lib/ml/cuda_ple.aln has 0 !dyn and 0 bra.uni and compiles cleanly under --caps none.
+;;;   * Fail-closed PleCudaCfg / ple-spec-col-offsets / missing-kid / missing-ref / arch checks.
+;;;   * ptxas -v (when installed): all 12 kernels x 4 arches (sm_80/sm_86/sm_90/sm_100) have
+;;;     0 bytes stack frame, 0 bytes spill stores/loads, and 0 warnings.
+;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * Exact FP64 parity for forward (pure PLE + fused PLE+Zero/One Atoms) and zero-atomic
+;;;     backward (grad_x, grad_lo, grad_inv_w) across f32, bf16, f16, odd/empty-col/large
+;;;     shapes, boundary clamps, exact zero/one atoms, and NaN propagation.
+;;;   * Alternating A/B/A CUDA-Graph replay (ALIEN_ML_PLAN_CGRAPH=1) verifying bit-identical
+;;;     A2 == A1 on fwd & bwd with zero handle leaks.
+;;;   * Live 719 trap guard on out-of-bounds col_idx -> ERR_SESSION_POISONED.
+;;; Gate 3 (ALIEN_PLE_SANITIZE=1):
+;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
+
+(import ml.runtime :as rt)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.cuda_ple :as cp)
+(import sh :as sh)
+(import str :as s)
+
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m23_cuda_ple_test: " label))))
+
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m23_cuda_ple_test " label ": " (format-sexp r)))))
+
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+(def- fails-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+(def- my-sqrt ((x f64)) -> f64
+  (if (not (f64> x 0.0)) 0.0 (f64/ 1.0 (mp/rsqrt x))))
+
+(def- f64<= ((a f64) (b f64)) -> bool (and (f64= a a) (not (f64> a b))))
+
+(def- max-abs-diff ((a f32-vec) (ref f64-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((av (at a i)) (rv (at ref i)))
+      (cond
+        ((and (num/f64-nan-p av) (num/f64-nan-p rv))
+         (max-abs-diff a ref (fx+ i 1) n mx))
+        ((or (num/f64-nan-p av) (num/f64-nan-p rv))
+         (num/f64-nan))
+        (t
+         (let ((d (num/f64-abs (f64- av rv))))
+           (max-abs-diff a ref (fx+ i 1) n (if (f64> d mx) d mx))))))))
+
+(def- rel-l2 ((a f32-vec) (ref f64-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (if (f64= r2 0.0) (my-sqrt d2) (f64/ (my-sqrt d2) (my-sqrt r2)))
+    (let ((av (at a i)) (rv (at ref i)))
+      (if (and (num/f64-nan-p av) (num/f64-nan-p rv))
+        (rel-l2 a ref (fx+ i 1) n d2 r2)
+        (let ((diff (f64- av rv)))
+          (rel-l2 a ref (fx+ i 1) n (f64+ d2 (f64* diff diff)) (f64+ r2 (f64* rv rv))))))))
+
+(def- f32-bit-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((and (num/f64-nan-p (at a i)) (num/f64-nan-p (at b i)))
+         (f32-bit-eq a b (fx+ i 1) n))
+        ((not (f64= (at a i) (at b i))) nil)
+        (t (f32-bit-eq a b (fx+ i 1) n))))
+
+(def- fill-f32! ((v !f32-vec) (i i64) (n i64) (seed i64) (lo f64) (hi f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed))
+           (u (f64/ (f64 nx) 2147483647.0))
+           ((v1 !f32-vec) (put v i (f64+ lo (f64* u (f64- hi lo))))))
+      (fill-f32! v1 (fx+ i 1) n nx lo hi))))
+
+(def- gen-f32 ((n i64) (seed i64) (lo f64) (hi f64)) -> f32-vec
+  (fill-f32! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) lo hi))
+
+(def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) dst (copy-f32-loop src (put dst i (at src i)) (fx+ i 1) n)))
+
+;; Builds variable-bins-per-column PleSpec metadata (skipping column 1 to test empty CSR range).
+(def- fill-col-bins ((c i64) (d-in i64) (j i64) (k i64) (nb i64)
+                     (ci !i32-vec) (lo !f32-vec) (iw !f32-vec) (d-ple i64)) -> vec
+  (if (fx>= k nb)
+    (build-spec-loop (fx+ c 1) d-in j ci lo iw d-ple)
+    (let* ((e0 (f64+ -1.5 (f64* 3.0 (f64/ (f64 k) (f64 nb)))))
+           (e1 (f64+ -1.5 (f64* 3.0 (f64/ (f64 (fx+ k 1)) (f64 nb)))))
+           (invw (f64/ 1.0 (f64- e1 e0)))
+           ((ci1 !i32-vec) (put ci j c))
+           ((lo1 !f32-vec) (put lo j e0))
+           ((iw1 !f32-vec) (put iw j invw)))
+      (fill-col-bins c d-in (fx+ j 1) (fx+ k 1) nb ci1 lo1 iw1 d-ple))))
+
+(def- build-spec-loop ((c i64) (d-in i64) (j i64)
+                       (ci !i32-vec) (lo !f32-vec) (iw !f32-vec) (d-ple i64)) -> vec
+  (cond
+    ((or (fx>= c d-in) (fx>= j d-ple)) (vec ci lo iw j))
+    ((and (fx> d-in 2) (fx= c 1))
+     (build-spec-loop (fx+ c 1) d-in j ci lo iw d-ple))
+    (t
+     (let* ((rem-cols (if (and (fx> d-in 2) (fx< c 1)) (fx- d-in 1) (fx- d-in c)))
+            (rem-bins (fx- d-ple j))
+            (nb0 (fx/ (fx+ rem-bins (fx- rem-cols 1)) rem-cols))
+            (nb (if (fx> nb0 rem-bins) rem-bins nb0)))
+       (fill-col-bins c d-in j 0 nb ci lo iw d-ple)))))
+
+(def- make-spec ((d-in i64) (d-ple i64)) -> vec
+  (build-spec-loop 0 d-in 0 (i32-vec-make d-ple 0) (f32-vec-make d-ple 0.0)
+                   (f32-vec-make d-ple 0.0) d-ple))
+
+;; ---------------------------------------------------------------------------
+;; Pure FP64 Reference for Forward (PLE & PLE+Atoms) and Backward (dX, dLo, dIw)
+;; ---------------------------------------------------------------------------
+
+(def- clamp01-nan ((u f64)) -> f64
+  (cond
+    ((num/f64-nan-p u) u)
+    ((f64< u 0.0) 0.0)
+    ((f64> u 1.0) 1.0)
+    (t u)))
+
+(def- ref-fwd-ple-row ((x f32-vec) (ci i32-vec) (lo f32-vec) (iw f32-vec)
+                       (out !f64-vec) (b i64) (di i64) (dp i64) (dout i64) (j i64)) -> !f64-vec
+  (if (fx>= j dp) out
+    (let* ((c (at ci j))
+           (xv (at x (fx+ (fx* b di) c)))
+           (u (f64* (f64- xv (at lo j)) (at iw j)))
+           (v (f64- (clamp01-nan u) 0.5))
+           ((o1 !f64-vec) (put out (fx+ (fx* b dout) j) v)))
+      (ref-fwd-ple-row x ci lo iw o1 b di dp dout (fx+ j 1)))))
+
+(def- ref-fwd-atom-row ((x f32-vec) (out !f64-vec) (b i64) (di i64) (dp i64)
+                        (dout i64) (eps f64) (c i64)) -> !f64-vec
+  (if (fx>= c di) out
+    (let* ((xv (at x (fx+ (fx* b di) c)))
+           (z0 (if (and (not (num/f64-nan-p xv)) (f64<= (num/f64-abs xv) eps)) 1.0 0.0))
+           (z1 (if (and (not (num/f64-nan-p xv)) (f64<= (num/f64-abs (f64- xv 1.0)) eps)) 1.0 0.0))
+           ((o1 !f64-vec) (put out (fx+ (fx* b dout) (fx+ dp c)) z0))
+           ((o2 !f64-vec) (put o1 (fx+ (fx* b dout) (fx+ (fx+ dp di) c)) z1)))
+      (ref-fwd-atom-row x o2 b di dp dout eps (fx+ c 1)))))
+
+(def- ref-fwd-loop ((x f32-vec) (ci i32-vec) (lo f32-vec) (iw f32-vec)
+                    (out !f64-vec) (b i64) (bb i64) (di i64) (dp i64) (dout i64)
+                    (atoms bool) (eps f64)) -> !f64-vec
+  (if (fx>= b bb) out
+    (let* (((o1 !f64-vec) (ref-fwd-ple-row x ci lo iw out b di dp dout 0))
+           ((o2 !f64-vec) (if atoms (ref-fwd-atom-row x o1 b di dp dout eps 0) o1)))
+      (ref-fwd-loop x ci lo iw o2 (fx+ b 1) bb di dp dout atoms eps))))
+
+(def- ref-bwd-loop ((go f32-vec) (x f32-vec) (ci i32-vec) (lo f32-vec) (iw f32-vec)
+                    (gx !f64-vec) (glo !f64-vec) (giw !f64-vec)
+                    (b i64) (bb i64) (di i64) (dp i64) (dout i64) (j i64)) -> vec
+  (cond
+    ((fx>= b bb) (vec gx glo giw))
+    ((fx>= j dp) (ref-bwd-loop go x ci lo iw gx glo giw (fx+ b 1) bb di dp dout 0))
+    (t
+     (let* ((c (at ci j))
+            (xi (fx+ (fx* b di) c))
+            (xv (at x xi))
+            (lv (at lo j))
+            (iv (at iw j))
+            (u (f64* (f64- xv lv) iv))
+            (active (and (not (num/f64-nan-p u)) (f64> u 0.0) (f64< u 1.0))))
+       (if (not active)
+         (ref-bwd-loop go x ci lo iw gx glo giw b bb di dp dout (fx+ j 1))
+         (let* ((g (at go (fx+ (fx* b dout) j)))
+                ((gx1 !f64-vec) (put gx xi (f64+ (at gx xi) (f64* g iv))))
+                ((glo1 !f64-vec) (put glo j (f64- (at glo j) (f64* g iv))))
+                ((giw1 !f64-vec) (put giw j (f64+ (at giw j) (f64* g (f64- xv lv))))))
+           (ref-bwd-loop go x ci lo iw gx1 glo1 giw1 b bb di dp dout (fx+ j 1))))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Source hygiene, fail-closed checks, and ptxas -v (48/48 0-spill)
+;; ---------------------------------------------------------------------------
+
+(def- strip-comments ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (let* ((ln (car lines))
+           (idx (string-find ln ";" 0))
+           (clean (if (fx< idx 0) ln (sub ln 0 idx))))
+      (strip-comments (cdr lines) (cons clean acc)))))
+
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+(def- test-gate1-pure! () -> bool (!fs !try)
+  (let* ((src (read-file "lib/ml/cuda_ple.aln"))
+         (code (strip-comments (s/split-lines src) nil))
+         (c-ok (cp/make-plecudacfg 'bf16 2048 64 512 t (cp/ple-default-eps-bits)))
+         (c-bad-dt (cp/make-plecudacfg 'i8 16 4 8 nil (cp/ple-default-eps-bits)))
+         (c-bad-b (cp/make-plecudacfg 'f32 0 4 8 nil (cp/ple-default-eps-bits)))
+         (c-bad-eps (cp/make-plecudacfg 'f32 16 4 8 t 2139095040))
+         (off (cp/ple-spec-col-offsets (i32-vec-from-list '(0 0 2 2 2)) 4)))
+    (check "zero !dyn in cuda_ple.aln" (fx= (count-sub code "!dyn" 0 0) 0))
+    (check "zero bra.uni in cuda_ple.aln" (fx= (count-sub code "bra.uni" 0 0) 0))
+    (check "valid cfg accepted" (cp/ple-cfg-ok-p c-ok))
+    (check "ple-out-dim with atoms" (fx= (cp/ple-out-dim c-ok) 640))
+    (check "bad dt rejected" (not (cp/ple-cfg-ok-p c-bad-dt)))
+    (check "bad B rejected" (not (cp/ple-cfg-ok-p c-bad-b)))
+    (check "bad eps-bits (Inf/NaN) rejected" (not (cp/ple-cfg-ok-p c-bad-eps)))
+    (check "csr offsets exact"
+      (and (fx= (at off 0) 0) (fx= (at off 1) 2) (fx= (at off 2) 2)
+           (fx= (at off 3) 5) (fx= (at off 4) 5)))
+    (check "unsorted col_idx fails closed"
+      (fails-p (lambda () (cp/ple-spec-col-offsets (i32-vec-from-list '(1 0)) 2))))
+    (check "oob col_idx fails closed"
+      (fails-p (lambda () (cp/ple-spec-col-offsets (i32-vec-from-list '(0 2)) 2))))
+    (check "bad arch fails closed" (fails-p (lambda () (cp/ple-all-kernels-for "sm_70"))))
+    (check "missing kid fails closed"
+      (fails-p (lambda ()
+                 (cp/ple-fwd-plan-build c-ok (map)
+                   (put (put (put (put (map) "x" "p:0") "col_idx" "p:1") "bin_lo" "p:2") "bin_inv_w" "p:3")))))
+    (check "missing ref fails closed"
+      (fails-p (lambda () (cp/ple-fwd-plan-build c-ok (put (map) (cp/ple-atoms-fwd-name 'bf16) 1) (map)))))
+    (check "12 kernels per arch" (fx= (length (cp/ple-all-kernels-for "sm_80")) 12))
+    (check-ple-ptx-guards (cp/ple-all-kernels-for "sm_80"))
+    t))
+
+;; Returns index of sub in ptx, or (len ptx) if absent.
+(def- ple-idx-or-end ((ptx str) (sub str)) -> i64
+  (let ((i (string-find ptx sub 0))) (if (fx>= i 0) i (len ptx))))
+
+;; Audits fail-closed trap ordering, pointer alignment, grid coverage/wrap caps, and 2^31-1 bounds for all PLE kernels.
+(def- check-ple-ptx-guards ((ks (list cp/PleKSpec))) -> bool
+  (if (null ks) t
+    (let* ((k (car ks))
+           (nm (cp/plekspec-name k))
+           (ptx (cp/plekspec-ptx k))
+           (tpos (string-find ptx "trap;" 0)))
+      (check (cat nm ": has trap;") (fx>= tpos 0))
+      (check (cat nm ": trap before ld.global") (fx< tpos (ple-idx-or-end ptx "ld.global")))
+      (check (cat nm ": trap before st.global") (fx< tpos (ple-idx-or-end ptx "st.global")))
+      (check (cat nm ": guards 4B ptr align before trap") (fx< (ple-idx-or-end ptx "and.b64 %rd30, %rd30, 3;") tpos))
+      (check (cat nm ": guards %nctaid.x before trap") (fx< (ple-idx-or-end ptx "%nctaid.x") tpos))
+      (check (cat nm ": guards %nctaid.y before trap") (fx< (ple-idx-or-end ptx "%nctaid.y") tpos))
+      (check (cat nm ": guards 2^31-1 ceiling before trap") (fx< (ple-idx-or-end ptx "2147483647") tpos))
+      (if (s/contains nm "atoms")
+        (check (cat nm ": guards eps_bits < 0x7F800000 before trap")
+               (fx< (ple-idx-or-end ptx "2139095040") tpos))
+        t)
+      (check-ple-ptx-guards (cdr ks)))))
+
+(def- find-ptxas () -> str (!fs !exec !try)
+  (let ((p0 (sh/which "ptxas")))
+    (cond
+      ((and (not (null p0)) (fx> (len p0) 0)) p0)
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t ""))))
+
+(def- check-ptxas-one! ((ptxas str) (arch str) (k cp/PleKSpec) (dir str)) -> bool (!fs !exec !try)
+  (let* ((nm (cp/plekspec-name k))
+         (ptx-p (sh/path-join dir (cat nm "_" arch ".ptx")))
+         (cub-p (sh/path-join dir (cat nm "_" arch ".cubin")))
+         (_w (write-file ptx-p (cp/plekspec-ptx k)))
+         (r (sh/exec-cmd (list ptxas "-v" "-O3" (cat "--gpu-name=" arch) ptx-p "-o" cub-p) ""))
+         (rc (at r 0))
+         (out (cat (at r 1) (at r 2))))
+    (check (cat "ptxas exit=0 " arch " " nm ": " out) (fx= rc 0))
+    (check (cat "ptxas stack=0 " arch " " nm ": " out) (s/contains out "0 bytes stack frame"))
+    (check (cat "ptxas spill-st=0 " arch " " nm ": " out) (s/contains out "0 bytes spill stores"))
+    (check (cat "ptxas spill-ld=0 " arch " " nm ": " out) (s/contains out "0 bytes spill loads"))
+    (check (cat "ptxas 0 warnings " arch " " nm ": " out) (not (s/contains out "warning")))
+    t))
+
+(def- check-ptxas-list! ((ptxas str) (arch str) (ks (list cp/PleKSpec)) (dir str)) -> bool (!fs !exec !try)
+  (if (null ks) t
+    (progn (check-ptxas-one! ptxas arch (car ks) dir)
+           (check-ptxas-list! ptxas arch (cdr ks) dir))))
+
+(def- test-gate1-ptxas! ((dir str)) -> bool (!fs !io !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (fx= (len ptxas) 0)
+      (progn (print "[SKIP] Gate 1 ptxas: ptxas not found") t)
+      (let ((k80 (cp/ple-all-kernels-for "sm_80"))
+            (k90 (cp/ple-all-kernels-for "sm_90")))
+        (check-ptxas-list! ptxas "sm_80" k80 dir)
+        (check-ptxas-list! ptxas "sm_86" k80 dir)
+        (check-ptxas-list! ptxas "sm_90" k90 dir)
+        (check-ptxas-list! ptxas "sm_100" k90 dir)
+        (print "[PASS] Gate 1 ptxas -v: 48/48 kernels (sm_80/86/90/100) 0 stack, 0 spill, 0 warnings")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2 & Gate 3: Live CUDA FP64 parity, A/B/A CUDA-Graph replay, 719 trap
+;; ---------------------------------------------------------------------------
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((hf (ok "up-f32" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) hf
+      (let ((hc (ok (cat "cast-" (str dt)) (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (ok "free-f32" (rt/rt-free sess hf))
+        hc))))
+
+(def- download-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (ok "dl-f32" (rt/rt-download-f32 sess h))
+    (let* ((hf (ok "cast-f32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast-f32")))
+           (v (ok "dl-cast" (rt/rt-download-f32 sess hf))))
+      (ok "free-cast" (rt/rt-free sess hf))
+      v)))
+
+(def- free-list! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t
+    (progn (if (fx> (car hs) 0) (ok "free" (rt/rt-free sess (car hs))) nil)
+           (free-list! sess (cdr hs)))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra)))
+                 (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp))
+                 (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- test-cell! ((sess rt/RtSession) (lbl str) (dt sym) (bb i64) (di i64) (dp i64)
+                  (atoms bool) (inject-special bool)) -> bool (!io !fs !net !try)
+  (let* ((c (cp/make-plecudacfg dt bb di dp atoms (cp/ple-default-eps-bits)))
+         (dout (cp/ple-out-dim c))
+         (sp (make-spec di dp))
+         (ci (at sp 0)) (lo (at sp 1)) (iw (at sp 2))
+         (coff (cp/ple-spec-col-offsets ci di))
+         (x0 (gen-f32 (fx* bb di) 101 -2.0 2.0))
+         (x (if (and inject-special (fx>= bb 4) (fx>= di 3))
+              (let* (((xm0 !f32-vec) (copy-f32-loop x0 (f32-vec-make (fx* bb di) 0.0) 0 (fx* bb di)))
+                     ((xm1 !f32-vec) (put xm0 0 0.0))
+                     ((xm2 !f32-vec) (put xm1 1 1.0))
+                     ((xm3 !f32-vec) (put xm2 2 1.0000005))
+                     ((xm4 !f32-vec) (put xm3 di (num/f64-nan))))
+                xm4)
+              x0))
+         (go (gen-f32 (fx* bb dout) 209 -0.8 0.8))
+         (hx (upload-dt! sess x dt))
+         (xq (download-f32! sess hx dt))
+         (hgo (upload-dt! sess go dt))
+         (goq (download-f32! sess hgo dt))
+         (hci (ok "up-ci" (rt/rt-upload-i32 sess ci)))
+         (hco (ok "up-co" (rt/rt-upload-i32 sess coff)))
+         (hlo (ok "up-lo" (rt/rt-upload-f32 sess lo)))
+         (hiw (ok "up-iw" (rt/rt-upload-f32 sess iw)))
+         (ref-out (ref-fwd-loop xq ci lo iw (f64-vec-make (fx* bb dout) 0.0)
+                                0 bb di dp dout atoms 1e-6))
+         (ref-bwd (ref-bwd-loop goq xq ci lo iw
+                                (f64-vec-make (fx* bb di) 0.0)
+                                (f64-vec-make dp 0.0) (f64-vec-make dp 0.0)
+                                0 bb di dp dout 0))
+         (hfwd (ok "comp-fwd"
+                   (cp/ple-fwd-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     c (param-refs (cp/ple-fwd-input-keys) 0 (map)) 4)))
+         (hbwd (ok "comp-bwd"
+                   (cp/ple-bwd-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     c (param-refs (cp/ple-bwd-input-keys) 0 (map)) 6)))
+         (fouts (ok "run-fwd"
+                    (cp/ple-plan-run!
+                      (lambda ((pid i64) (ins (list i64)) (don (list i64))) (rt/rt-plan-run sess pid ins don))
+                      hfwd (list hx hci hlo hiw) nil)))
+         (bouts (ok "run-bwd"
+                    (cp/ple-plan-run!
+                      (lambda ((pid i64) (ins (list i64)) (don (list i64))) (rt/rt-plan-run sess pid ins don))
+                      hbwd (list hgo hx hci hco hlo hiw) nil)))
+         (g-out (download-f32! sess (at fouts 0) dt))
+         (g-gx (download-f32! sess (at bouts 0) dt))
+         (g-glo (ok "dl-glo" (rt/rt-download-f32 sess (at bouts 1))))
+         (g-giw (ok "dl-giw" (rt/rt-download-f32 sess (at bouts 2))))
+         (tol-out (cond ((eq dt 'f32) 1e-5) ((eq dt 'f16) 2e-3) (t 8e-3)))
+         (tol-bwd (cond ((eq dt 'f32) 2e-5) ((eq dt 'f16) 5e-3) (t 2e-2)))
+         (e-out (max-abs-diff g-out ref-out 0 (fx* bb dout) 0.0))
+         (e-gx (rel-l2 g-gx (at ref-bwd 0) 0 (fx* bb di) 0.0 0.0))
+         (e-glo (rel-l2 g-glo (at ref-bwd 1) 0 dp 0.0 0.0))
+         (e-giw (rel-l2 g-giw (at ref-bwd 2) 0 dp 0.0 0.0)))
+    (check (cat lbl " fwd max_abs=" (str e-out)) (f64<= e-out tol-out))
+    (check (cat lbl " bwd gx rel_l2=" (str e-gx)) (f64<= e-gx tol-bwd))
+    (check (cat lbl " bwd glo rel_l2=" (str e-glo)) (f64<= e-glo 1e-4))
+    (check (cat lbl " bwd giw rel_l2=" (str e-giw)) (f64<= e-giw 1e-4))
+    ;; Alternating A/B/A CUDA-Graph replay: verify A2 == A1 bit-identical!
+    (let* ((hx-b (upload-dt! sess (gen-f32 (fx* bb di) 777 -1.0 1.0) dt))
+           (f-b (ok "run-fwd-b" (rt/rt-plan-run sess (cp/plehandle-pid hfwd) (list hx-b hci hlo hiw) nil)))
+           (f-a2 (ok "run-fwd-a2" (rt/rt-plan-run sess (cp/plehandle-pid hfwd) (list hx hci hlo hiw) nil)))
+           (b-b (ok "run-bwd-b" (rt/rt-plan-run sess (cp/plehandle-pid hbwd) (list hgo hx-b hci hco hlo hiw) nil)))
+           (b-a2 (ok "run-bwd-a2" (rt/rt-plan-run sess (cp/plehandle-pid hbwd) (list hgo hx hci hco hlo hiw) nil)))
+           (g-out2 (download-f32! sess (at f-a2 0) dt))
+           (g-gx2 (download-f32! sess (at b-a2 0) dt))
+           (g-glo2 (ok "dl-glo2" (rt/rt-download-f32 sess (at b-a2 1))))
+           (g-giw2 (ok "dl-giw2" (rt/rt-download-f32 sess (at b-a2 2)))))
+      (check (cat lbl " A/B/A fwd bit-exact") (f32-bit-eq g-out g-out2 0 (fx* bb dout)))
+      (check (cat lbl " A/B/A bwd gx bit-exact") (f32-bit-eq g-gx g-gx2 0 (fx* bb di)))
+      (check (cat lbl " A/B/A bwd glo bit-exact") (f32-bit-eq g-glo g-glo2 0 dp))
+      (check (cat lbl " A/B/A bwd giw bit-exact") (f32-bit-eq g-giw g-giw2 0 dp))
+      (free-list! sess (append f-b (append f-a2 (append b-b b-a2))))
+      (ok "free-hxb" (rt/rt-free sess hx-b)))
+    (free-list! sess (append fouts bouts))
+    (ok "free-hfwd" (cp/ple-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hfwd))
+    (ok "free-hbwd" (cp/ple-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hbwd))
+    (free-list! sess (list hx hgo hci hco hlo hiw))
+    t))
+
+(def- test-trap-719! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (ok "trap-start" (rt/rt-start launcher "cuda")))
+         (c (cp/make-plecudacfg 'f32 4 3 4 nil (cp/ple-default-eps-bits)))
+         (hx (ok "up-x" (rt/rt-upload-f32 sess (f32-vec-make 12 0.0))))
+         ;; Out-of-bounds col_idx = 3 (>= D_in = 3) must trigger PTX trap (719).
+         (hci (ok "up-ci-bad" (rt/rt-upload-i32 sess (i32-vec-from-list '(0 1 2 3)))))
+         (hlo (ok "up-lo" (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+         (hiw (ok "up-iw" (rt/rt-upload-f32 sess (f32-vec-make 4 1.0))))
+         (hfwd (ok "comp-trap"
+                   (cp/ple-fwd-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     c (param-refs (cp/ple-fwd-input-keys) 0 (map)) 4)))
+         (r1 (rt/rt-plan-run sess (cp/plehandle-pid hfwd) (list hx hci hlo hiw) nil))
+         (r2 (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+    (check "oob col_idx traps cleanly" (and (pairp r1) (eq (car r1) 'err)))
+    (check "session poisoned after 719 trap" (and (pairp r2) (eq (car r2) 'err)))
+    (rt/rt-stop sess)
+    t))
+
+(def- test-bwd-trap-719! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (ok "bwd-trap-start" (rt/rt-start launcher "cuda")))
+         (c (cp/make-plecudacfg 'f32 4 3 4 nil (cp/ple-default-eps-bits)))
+         (hgo (ok "up-go" (rt/rt-upload-f32 sess (f32-vec-make 16 0.0))))
+         (hx (ok "up-x" (rt/rt-upload-f32 sess (f32-vec-make 12 0.0))))
+         (hci (ok "up-ci" (rt/rt-upload-i32 sess (i32-vec-from-list '(0 0 1 2)))))
+         ;; Non-monotonic CSR offset [0, 3, 2, 4] (s0=3 > s1=2) must trigger PTX trap (719).
+         (hco (ok "up-co-bad" (rt/rt-upload-i32 sess (i32-vec-from-list '(0 3 2 4)))))
+         (hlo (ok "up-lo" (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+         (hiw (ok "up-iw" (rt/rt-upload-f32 sess (f32-vec-make 4 1.0))))
+         (hbwd (ok "comp-bwd-trap"
+                   (cp/ple-bwd-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                     c (param-refs (cp/ple-bwd-input-keys) 0 (map)) 6)))
+         (r1 (rt/rt-plan-run sess (cp/plehandle-pid hbwd) (list hgo hx hci hco hlo hiw) nil))
+         (r2 (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+    (check "non-monotonic col_off traps cleanly" (and (pairp r1) (eq (car r1) 'err)))
+    (check "session poisoned after bwd 719 trap" (and (pairp r2) (eq (car r2) 'err)))
+    (rt/rt-stop sess)
+    t))
+
+(def- daemon-bin () -> str (!fs !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((and (fx> (len env) 0) (sh/exec-p env)) env)
+      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
+      (t "ext/ml/build/alien-ml-rt"))))
+
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !exec !try)
+  (let* ((p (sh/path-join dir "ple_cg_rt.sh"))
+         (q (s/replace-all bin "'" "'\"'\"'")))
+    (sh/write-atomic p (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" q "' \"$@\"\n") 448)
+    p))
+
+(def- run-sanitizer-tool! ((dir str) (bin str) (tool str) (ok-marker str)) -> bool (!io !fs !net !exec !try)
+  (let ((cs
+          (let ((p (sh/which "compute-sanitizer")))
+            (cond
+              ((and (not (null p)) (fx> (len p) 0)) p)
+              ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer")
+               "/usr/local/cuda/bin/compute-sanitizer")
+              (t "")))))
+    (if (fx= (len cs) 0)
+      (progn (print (cat "[SKIP] Gate 3 compute-sanitizer " tool " not found")) t)
+      (let* ((log (sh/path-join dir (cat tool ".log")))
+             (wrap (sh/path-join dir (cat "san_" tool ".sh")))
+             (q (s/replace-all bin "'" "'\"'\"'"))
+             (_w (sh/write-atomic wrap
+                   (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs "' --tool " tool
+                        " --log-file '" log "' '" q "' \"$@\"\n") 448))
+             (sess (ok (cat tool " start") (rt/rt-start wrap "cuda"))))
+        (check (cat tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda"))
+        (test-cell! sess (cat tool "_f32_ple") 'f32 37 13 57 nil t)
+        (test-cell! sess (cat tool "_bf16_atoms") 'bf16 37 13 57 t t)
+        (rt/rt-stop sess)
+        (let ((txt (read-file log)))
+          (check (cat "compute-sanitizer " tool " clean: " txt) (s/contains txt ok-marker))
+          (print (cat "[PASS] Gate 3 compute-sanitizer " tool ": " ok-marker))
+          t)))))
+
+(def- test-gate2-and-3! ((dir str)) -> bool (!io !fs !net !exec !try)
+  (let* ((bin (daemon-bin))
+         (req (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+    (if (not (sh/exec-p bin))
+      (if req
+        (error (cat "m23_cuda_ple_test: ALIEN_ML_REQUIRE_CUDA=1 but missing " bin))
+        (progn (print "[SKIP] Gate 2/3 live CUDA: alien-ml-rt not built") t))
+      (let* ((launcher (cg-launcher! dir bin))
+             (sr (rt/rt-start launcher "cuda")))
+        (if (or (not (and (pairp sr) (eq (car sr) 'ok)))
+                (not (equal (rt/rtsession-backend (cdr sr)) "cuda")))
+          (if req
+            (error (cat "m23_cuda_ple_test: CUDA required but failed: " (format-sexp sr)))
+            (progn (if (and (pairp sr) (eq (car sr) 'ok)) (rt/rt-stop (cdr sr)) nil)
+                   (print "[SKIP] Gate 2/3 live CUDA unavailable") t))
+          (let ((sess (cdr sr)))
+            (test-cell! sess "f32_odd_ple" 'f32 19 13 57 nil t)
+            (test-cell! sess "f32_odd_atoms" 'f32 19 13 57 t t)
+            (test-cell! sess "bf16_odd_ple" 'bf16 19 13 57 nil t)
+            (test-cell! sess "bf16_odd_atoms" 'bf16 19 13 57 t t)
+            (test-cell! sess "f16_odd_ple" 'f16 19 13 57 nil t)
+            (test-cell! sess "f16_odd_atoms" 'f16 19 13 57 t t)
+            (test-cell! sess "f32_ads_tower_ple" 'f32 512 64 512 nil nil)
+            (test-cell! sess "bf16_ads_tower_atoms" 'bf16 512 64 512 t nil)
+            (rt/rt-stop sess)
+            (test-trap-719! launcher)
+            (test-bwd-trap-719! launcher)
+            (print "[PASS] Gate 2 live CUDA: 8 cells (f32/bf16/f16 x PLE/Atoms x fwd+bwd + A/B/A bit-exact + 719 trap)")
+            (if (equal (sh/getenv-or "ALIEN_PLE_SANITIZE" "") "1")
+              (progn
+                (run-sanitizer-tool! dir bin "memcheck" "ERROR SUMMARY: 0 errors")
+                (run-sanitizer-tool! dir bin "racecheck" "RACECHECK SUMMARY: 0 hazards")
+                (run-sanitizer-tool! dir bin "initcheck" "ERROR SUMMARY: 0 errors")
+                t)
+              t)))))))
+
+(def main () -> str (!io !fs !net !exec !try)
+  (let ((dir (s/trim (at (sh/exec-cmd (list "mktemp" "-d" "/tmp/m23_cuda_ple.XXXXXX") "") 1))))
+    (test-gate1-pure!)
+    (test-gate1-ptxas! dir)
+    (test-gate2-and-3! dir)
+    (sh/exec-cmd (list "rm" "-rf" dir) "")
+    "M23_CUDA_PLE_PASS"))

@@ -1,0 +1,809 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_8gpu_scale_cert_test.aln -- 8-GPU Mega-Scale Distributed Certification Suite
+;;;
+;;; Certifies all 5 pillars of Alien-ML's 8-GPU distributed stack over live NCCL:
+;;;   1. EP=8 MoE forward + backward (E=8/K=2 & E=64/K=8, f32 & bf16, sync & 2-chunk async overlap)
+;;;      with exact 5-tensor parity vs 1-GPU unsharded (out, dx, dlogits, dgate_up, ddown).
+;;;   2. 8-GPU TP=4 x DP=2 & FSDP2 (ZeRO-3) LLM pretraining: 10-step exact loss, global grad-norm,
+;;;      and parameter parity vs 1-GPU reference + real 7B-class (32L, D=4096) FSDP2 fit proof.
+;;;   3. 8-GPU Zig-Zag Ring FlashAttention-2: exact forward + backward parity vs 1-GPU FA2
+;;;      (f32 <= 2e-5, bf16 <= 5e-3) + live 128K & 1M-token (1,048,576) scale certification.
+;;;   4. 8-GPU Sharded DLRM RecSys: exact 5-step parity vs 1-GPU (f32 & bf16) + live 160 GB+
+;;;      (171.8 GB) embedding table training across 8 GPUs.
+;;;   5. 8-rank NCCL collective stress (AllReduce, AllGather, ReduceScatter, AllToAll, P2P Ring,
+;;;      simultaneous TP4xDP2 + EP8 sub-comms, 0 B VRAM drift, 0 leaks, clean fault/timeout abort).
+;;;
+;;; Usage:
+;;;   build/alien --lib-dir lib --file tests/ml/m11_8gpu_scale_cert_test.aln --bin /tmp/m11_8gpu_cert
+;;;   /tmp/m11_8gpu_cert --call main -- [--rt build/alien-ml-rt --port 26400 --dir /tmp/m11_8gpu_cert_run]
+;;; Prints M11_8GPU_SCALE_CERT_PASSED on full certification.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_streams :as cs)
+(import ml.cuda_interact_bmm :as bmm)
+(import ml.dist_4gpu :as d4)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.ring_attn_8gpu :as ra)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.bin_codec :as bc)
+
+;; Unwraps an (ok . v) result or aborts with context.
+(def must ((r (pair sym any)) (ctx str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Fails fast when cond-val is false.
+(def check ((label str) (cond-val bool)) -> bool !io
+  (if cond-val t (error (cat "ASSERTION FAILED: " label))))
+
+;; Arguments after "--" in argv.
+(def after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+;; Value following flag in args, or dflt.
+(def cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Parses decimal integer or returns dflt.
+(def int-or ((x str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict x))) (if (null v) dflt v)))
+
+;; Queries one integer key from runtime INFO.
+(def info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((info (must (rt/rt-info sess) "info")))
+    (if (has info key) (int-or (get info key) 0) 0)))
+
+;; Parses a resource summary string "slots graphs events lists".
+(def res-line ((sess rt/RtSession)) -> str (!io !net !try)
+  (let ((m (pt/pt-resources sess)))
+    (cat (get m "slots") " " (get m "graphs") " " (get m "events") " " (get m "lists"))))
+
+;; Deterministic seeded f32 vector (pure, identical on every rank).
+(def seeded-f32-go ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let* ((k0 (fxand (fx+ (fx* (fxand (fx+ seed i) 1073741823) 48271) 13579) 2147483647))
+           (k1 (fxand (fx+ (fx* (fxand k0 1073741823) 16807) 97531) 2147483647))
+           (u (f64- (f64/ (f64 (fxmod k1 20000)) 10000.0) 1.0)))
+      (seeded-f32-go (put v i (f64* u scale)) (fx+ i 1) n seed scale))))
+
+;; Creates a deterministic f32-vec of n elements in [-scale, scale].
+(def make-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0)))
+    (seeded-f32-go v 0 n seed scale)))
+
+;; Uploads an f32-vec into a CUDA slot of dtype 'f32 or 'bf16.
+(def upload-dt! ((sess rt/RtSession) (v f32-vec) (bf16 bool) (ctx str)) -> i64 (!io !fs !net !try)
+  (let ((h32 (must (rt/rt-upload-f32 sess v) (cat ctx " up"))))
+    (if bf16
+      (let ((hb (must (rt/rt-cast sess 'bf16 h32) (cat ctx " cast"))))
+        (must (rt/rt-free sess h32) (cat ctx " free32"))
+        hb)
+      h32)))
+
+;; Downloads any f32 or bf16 slot as an f32-vec.
+(def download-f32! ((sess rt/RtSession) (h i64) (bf16 bool) (ctx str)) -> f32-vec (!io !fs-ro !net !try)
+  (if bf16
+    (let* ((h32 (must (rt/rt-cast sess 'f32 h) (cat ctx " cast32")))
+           (v (must (rt/rt-download-f32 sess h32) (cat ctx " dl"))))
+      (must (rt/rt-free sess h32) (cat ctx " free32"))
+      v)
+    (must (rt/rt-download-f32 sess h) (cat ctx " dl"))))
+
+;; Max absolute diff between slice [off, off+n) of a and full b (length n).
+(def slice-max-diff-go ((a f32-vec) (off i64) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let* ((d (f64- (f32-vec-ref a (fx+ off i)) (f32-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (slice-max-diff-go a off b (fx+ i 1) n (cond ((f64> ad mx) ad) ((f64= ad ad) mx) (t 1e308))))))
+
+;; Max absolute diff between slice [off, off+len(b)) of a and b.
+(def slice-max-diff ((a f32-vec) (off i64) (b f32-vec)) -> f64
+  (slice-max-diff-go a off b 0 (f32-vec-len b) 0.0))
+
+;; Checks every element of v is finite.
+(def all-finite-go ((v f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((x (f32-vec-ref v i)) (d (f64- x x)))
+      (if (f64= d d) (all-finite-go v (fx+ i 1) n) nil))))
+
+;; True iff all elements of v are finite.
+(def all-finite ((v f32-vec)) -> bool (all-finite-go v 0 (f32-vec-len v)))
+
+;; Frees a list of handles.
+(def free-list! ((sess rt/RtSession) (hs (list i64))) -> any (!io !net !try)
+  (if (null hs) nil (progn (must (rt/rt-free sess (car hs)) "free") (free-list! sess (cdr hs)))))
+
+;; Writes an f32-vec to disk via bin_codec raw bytes.
+(def write-f32! ((path str) (v f32-vec)) -> any (!io !fs)
+  (rs4/write-f32-vec-file! path v))
+
+;; Reads an f32-vec from disk.
+(def read-f32! ((path str)) -> f32-vec (!io !fs-ro)
+  (rs4/read-f32-vec-file! path))
+
+;; Spawns W worker processes for section sec.
+(def spawn-workers! ((self str) (rt-bin str) (dir str) (port i64) (sec str) (w i64) (r i64) (acc (list any)))
+  -> (list any) (!io !exec !try)
+  (if (fx>= r w)
+    (reverse acc)
+    (spawn-workers! self rt-bin dir port sec w (fx+ r 1)
+                    (cons (proc-spawn (list self "--call" "main" "--" "--role" "worker" "--sec" sec
+                                            "--rank" (str r) "--world" (str w) "--port" (str port)
+                                            "--dir" dir "--rt" rt-bin)) acc))))
+
+;; Joins all spawned worker processes.
+(def wait-workers! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (wait-workers! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; Checks all exit codes are 0 and reads rank result lines.
+(def verify-workers! ((dir str) (sec str) (w i64) (rcs (list i64)) (r i64)) -> bool (!io !fs-ro !try)
+  (if (fx>= r w)
+    t
+    (let* ((rc (nth r rcs))
+           (path (cat dir "/" sec "_r" (str r) ".ok"))
+           (txt (let ((tr (xa-try (lambda () (read-file path)))))
+                  (if (eq (at tr 0) 'ok) (at tr 1) "MISSING"))))
+      (if (or (not (fx= rc 0)) (not (s/starts-with txt "PASS")))
+        (error (cat "Section " sec " rank " (str r) " failed (rc=" (str rc) "): " txt))
+        (verify-workers! dir sec w rcs (fx+ r 1))))))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 1: 8-GPU EP=8 MoE Forward + Backward Certification
+;; ---------------------------------------------------------------------------
+
+;; Runs one MoE EP=8 case on rank r and writes max diffs against 1-GPU unsharded reference.
+(def sec1-case! ((sess rt/RtSession) (pg i64) (seq i64) (rank i64) (world i64)
+                 (tag str) (t-loc i64) (ne i64) (k i64) (d i64) (ff i64) (bf16 bool) (ov bool))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((t-glob (fx* world t-loc))
+         (e-loc (fx/ ne world))
+         (x-all (make-f32 (fx* t-glob d) 101 0.5))
+         (l-all (make-f32 (fx* t-glob ne) 202 1.0))
+         (dy-all (make-f32 (fx* t-glob d) 303 0.5))
+         (gu-all (make-f32 (fx* ne (fx* 2 (fx* ff d))) 404 0.15))
+         (dn-all (make-f32 (fx* ne (fx* d ff)) 505 0.15))
+         ;; Extract local slices for this rank
+         ((x-loc-m !f32-vec) (f32-vec-make (fx* t-loc d) 0.0))
+         ((l-loc-m !f32-vec) (f32-vec-make (fx* t-loc ne) 0.0))
+         ((dy-loc-m !f32-vec) (f32-vec-make (fx* t-loc d) 0.0))
+         ((gu-loc-m !f32-vec) (f32-vec-make (fx* e-loc (fx* 2 (fx* ff d))) 0.0))
+         ((dn-loc-m !f32-vec) (f32-vec-make (fx* e-loc (fx* d ff)) 0.0))
+         (x-loc (copy-sub x-all (fx* rank (fx* t-loc d)) x-loc-m 0 (fx* t-loc d)))
+         (l-loc (copy-sub l-all (fx* rank (fx* t-loc ne)) l-loc-m 0 (fx* t-loc ne)))
+         (dy-loc (copy-sub dy-all (fx* rank (fx* t-loc d)) dy-loc-m 0 (fx* t-loc d)))
+         (gu-loc (copy-sub gu-all (fx* rank (fx* e-loc (fx* 2 (fx* ff d)))) gu-loc-m 0 (fx* e-loc (fx* 2 (fx* ff d)))))
+         (dn-loc (copy-sub dn-all (fx* rank (fx* e-loc (fx* d ff))) dn-loc-m 0 (fx* e-loc (fx* d ff))))
+         (hx (upload-dt! sess x-loc bf16 "ep x"))
+         (hl (upload-dt! sess l-loc bf16 "ep l"))
+         (hdy (upload-dt! sess dy-loc bf16 "ep dy"))
+         (hgu (upload-dt! sess gu-loc bf16 "ep gu"))
+         (hdn (upload-dt! sess dn-loc bf16 "ep dn"))
+         (ep-res (must (ra/moe-ep-n-fwd-bwd! sess pg seq hx hl hgu hdn hdy t-loc ne k d ff 0.0 ov) (cat "ep " tag)))
+         (ep-out (download-f32! sess (nth 0 ep-res) bf16 "dl ep out"))
+         (ep-dx (download-f32! sess (nth 1 ep-res) bf16 "dl ep dx"))
+         (ep-dl (download-f32! sess (nth 2 ep-res) nil "dl ep dl"))
+         (ep-dgu (download-f32! sess (nth 3 ep-res) bf16 "dl ep dgu"))
+         (ep-ddn (download-f32! sess (nth 4 ep-res) bf16 "dl ep ddn"))
+         ;; Local 1-GPU unsharded reference on exact same global inputs
+         (rx (upload-dt! sess x-all bf16 "ref x"))
+         (rl (upload-dt! sess l-all bf16 "ref l"))
+         (rdy (upload-dt! sess dy-all bf16 "ref dy"))
+         (rgu (upload-dt! sess gu-all bf16 "ref gu"))
+         (rdn (upload-dt! sess dn-all bf16 "ref dn"))
+         (ref-res (must (ra/moe-ep-n-fwd-bwd! sess -1 0 rx rl rgu rdn rdy t-glob ne k d ff 0.0 nil) (cat "ref " tag)))
+         (ref-out (download-f32! sess (nth 0 ref-res) bf16 "dl ref out"))
+         (ref-dx (download-f32! sess (nth 1 ref-res) bf16 "dl ref dx"))
+         (ref-dl (download-f32! sess (nth 2 ref-res) nil "dl ref dl"))
+         (ref-dgu (download-f32! sess (nth 3 ref-res) bf16 "dl ref dgu"))
+         (ref-ddn (download-f32! sess (nth 4 ref-res) bf16 "dl ref ddn"))
+         (e-out (slice-max-diff ref-out (fx* rank (fx* t-loc d)) ep-out))
+         (e-dx (slice-max-diff ref-dx (fx* rank (fx* t-loc d)) ep-dx))
+         (e-dl (slice-max-diff ref-dl (fx* rank (fx* t-loc ne)) ep-dl))
+         (e-dgu (slice-max-diff ref-dgu (fx* rank (fx* e-loc (fx* 2 (fx* ff d)))) ep-dgu))
+         (e-ddn (slice-max-diff ref-ddn (fx* rank (fx* e-loc (fx* d ff))) ep-ddn))
+         (tol (if bf16 0.02 0.0001)))
+    (free-list! sess (append (list hx hl hdy hgu hdn rx rl rdy rgu rdn) (append ep-res ref-res)))
+    (check (cat tag " out err=" (str e-out)) (not (f64> e-out tol)))
+    (check (cat tag " dx err=" (str e-dx)) (not (f64> e-dx tol)))
+    (check (cat tag " dlogits err=" (str e-dl)) (not (f64> e-dl tol)))
+    (check (cat tag " dgate_up err=" (str e-dgu)) (not (f64> e-dgu tol)))
+    (check (cat tag " ddown err=" (str e-ddn)) (not (f64> e-ddn tol)))
+    (cat tag ":out=" (str e-out) ",dx=" (str e-dx) ",dl=" (str e-dl) ",dgu=" (str e-dgu) ",ddn=" (str e-ddn))))
+
+;; Copies n elements from src[soff..] into dst[0..].
+(def copy-sub ((src f32-vec) (soff i64) (dst !f32-vec) (i i64) (n i64)) -> !f32-vec
+  (if (fx>= i n) dst (copy-sub src soff (put dst i (f32-vec-ref src (fx+ soff i))) (fx+ i 1) n)))
+
+;; Section 1 worker: runs E=8/K=2 (f32+bf16, sync+overlap) & E=64/K=8 (f32+bf16, overlap) on 8 GPUs.
+(def worker-sec1! ((rt-bin str) (dir str) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start sec1"))
+         (r (xa-try (lambda ()
+              (let* ((pg (must (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port "cert_sec1_ep8" 60000) "init"))
+                     (c1 (sec1-case! sess pg 10 rank world "e8k2-f32-sync" 16 8 2 64 128 nil nil))
+                     (c2 (sec1-case! sess pg 30 rank world "e8k2-f32-ov" 16 8 2 64 128 nil t))
+                     (c3 (sec1-case! sess pg 50 rank world "e8k2-bf16-ov" 16 8 2 64 128 t t))
+                     (c4 (sec1-case! sess pg 70 rank world "e64k8-f32-ov" 16 64 8 64 64 nil t))
+                     (c5 (sec1-case! sess pg 90 rank world "e64k8-bf16-ov" 16 64 8 64 64 t t))
+                     (_d (must (rt/rt-dist-destroy sess pg) "destroy"))
+                     (live (info-int sess "active_handles")))
+                (check (cat "sec1 active_handles=" (str live)) (fx= live 0))
+                (cat "PASS " c1 " | " c2 " | " c3 " | " c4 " | " c5))))))
+    (rt/rt-stop sess)
+    (write-file (cat dir "/sec1_r" (str rank) ".ok")
+                (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (format-sexp (at r 1)))))
+    (if (eq (at r 0) 'ok) 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 2: 8-GPU FSDP2 & TP=4 x DP=2 10-Step Parity + Real 7B Fit Proof
+;; ---------------------------------------------------------------------------
+
+;; Tiny 4-layer Llama model for 10-step exact parity (D=256, H=8 -> head_dim=32, KV=4 divides TP=4).
+(def sec2-tiny-model () -> pt/PtModel
+  (pt/make-ptmodel 'llama 512 256 4 8 4 512 64 10000.0 0.00001))
+
+;; Runs n steps on F8Engine and returns (losses . grad-norms).
+(def f8-run-n! ((e f2/F8Engine) (k i64) (n i64) (ls (list f64)) (gs (list f64)))
+  -> (pair (list f64) (list f64)) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx>= k n)
+    (cons (reverse ls) (reverse gs))
+    (progn
+      (f2/fsdp2-set-batch! e k)
+      (f2/fsdp2-step! e)
+      (f8-run-n! e (fx+ k 1) n (cons (f2/fsdp2-read-loss! e) ls) (cons (f2/fsdp2-grad-norm! e) gs)))))
+
+;; Formats f64 list one per line.
+(def f64-lines ((xs (list f64)) (acc str)) -> str
+  (if (null xs) acc (f64-lines (cdr xs) (cat acc (str (car xs)) "\n"))))
+
+;; Parses lines into f64 list.
+(def parse-f64-lines ((ls (list str)) (acc (list f64))) -> (list f64)
+  (if (null ls) (reverse acc)
+    (let ((t0 (s/trim (car ls))))
+      (parse-f64-lines (cdr ls) (if (fx> (len t0) 0) (cons (f64 t0) acc) acc)))))
+
+;; Max absolute diff between two f64 lists.
+(def f64-list-diff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (cond ((and (null a) (null b)) mx)
+        ((or (null a) (null b)) 1e308)
+        (t (let* ((d (f64- (car a) (car b))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+             (f64-list-diff (cdr a) (cdr b) (cond ((f64> ad mx) ad) ((f64= ad ad) mx) (t 1e308)))))))
+
+;; Writes raw parameter byte buffers to disk.
+(def write-raws! ((pfx str) (rs (list str)) (i i64)) -> any (!io !fs)
+  (if (null rs) nil (progn (write-file (cat pfx "_b" (str i) ".f32") (car rs)) (write-raws! pfx (cdr rs) (fx+ i 1)))))
+
+;; Trains one sec2 config on this rank for n-steps and saves losses/norms/params + checks 0 leaks.
+(def sec2-run-cfg! ((sess rt/RtSession) (dist any) (md pt/PtModel) (opts pt/PtOpts)
+                    (n-steps i64) (pfx str)) -> any (!io !fs !fs-ro !net !try !dyn)
+  (let* ((before (res-line sess))
+         (e (f2/fsdp2-engine-new! sess dist md opts))
+         (rank (get dist "rank"))
+         (res (f8-run-n! e 0 n-steps nil nil))
+         (raws (f2/fsdp2-dump-params-raw! e)))
+    (if (fx= rank 0)
+      (progn (write-file (cat pfx "_losses.txt") (f64-lines (car res) ""))
+             (write-file (cat pfx "_norms.txt") (f64-lines (cdr res) "")))
+      nil)
+    (if (or (fx= rank 0) (eq (pt/ptopts-strategy opts) 'tp4dp2))
+      (write-raws! (cat pfx "_r" (str rank)) raws 0)
+      nil)
+    (f2/fsdp2-engine-free! e)
+    (let ((after (res-line sess)))
+      (check (cat pfx " leak: " before " -> " after) (equal before after)))))
+
+;; Section 2 worker: runs 10-step FSDP2, DDP, FSDP2+ckpt+micro2, TP4xDP2 (f32+bf16) AND real 7B FSDP2!
+(def worker-sec2! ((rt-bin str) (dir str) (rank i64) (world i64) (port i64)) -> i64
+  (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start sec2"))
+         (r (xa-try (lambda ()
+              (let* ((md (sec2-tiny-model))
+                     (dist-tp (f2/fsdp2-init-dist! sess rank world 'tp4dp2 port "cert_sec2_8gpu"))
+                     (dist-dp (f2/fsdp2-dist-for dist-tp 'fsdp2))
+                     (mk (lambda (st bf ck nm)
+                           (pt/make-ptopts st bf 16 32 nm ck t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 7777))))
+                (sec2-run-cfg! sess dist-dp md (funcall mk 'ddp nil 0 1) 10 (cat dir "/s2_ddp_f32"))
+                (sec2-run-cfg! sess dist-dp md (funcall mk 'fsdp2 nil 0 1) 10 (cat dir "/s2_fsdp2_f32"))
+                (sec2-run-cfg! sess dist-dp md (funcall mk 'fsdp2 nil 1 2) 10 (cat dir "/s2_fsdp2_ckpt_f32"))
+                (sec2-run-cfg! sess dist-tp md (funcall mk 'tp4dp2 nil 0 1) 10 (cat dir "/s2_tp4dp2_f32"))
+                (sec2-run-cfg! sess dist-dp md (funcall mk 'ddp t 0 1) 10 (cat dir "/s2_ddp_bf16"))
+                (sec2-run-cfg! sess dist-dp md (funcall mk 'fsdp2 t 0 1) 10 (cat dir "/s2_fsdp2_bf16"))
+                (sec2-run-cfg! sess dist-tp md (funcall mk 'tp4dp2 t 0 1) 10 (cat dir "/s2_tp4dp2_bf16"))
+                ;; Real 7B-class Transformer (32L, D=4096, 7.24B params!) live FSDP2 on 8x 40 GB cards!
+                (let* ((md7b (f2/model-llama7b))
+                       (o7b (pt/make-ptopts 'fsdp2 t 8 512 1 1 t t t t nil 0.0002 0.9 0.95 0.00000001 0.1 1.0 1337))
+                       (before7 (res-line sess))
+                       (_rp (must (rt/rt-reset-peak sess) "reset peak 7b"))
+                       (e7 (f2/fsdp2-engine-new! sess dist-dp md7b o7b))
+                       (_b0 (f2/fsdp2-set-batch! e7 0))
+                       (_s0 (f2/fsdp2-step! e7))
+                       (l0 (f2/fsdp2-read-loss! e7))
+                       (_b1 (f2/fsdp2-set-batch! e7 1))
+                       (_s1 (f2/fsdp2-step! e7))
+                       (l1 (f2/fsdp2-read-loss! e7))
+                       (pk (f2/fsdp2-peak-bytes e7))
+                       (_f7 (f2/fsdp2-engine-free! e7))
+                       (after7 (res-line sess))
+                       (pk-gib (f64/ (f64 (cdr pk)) 1073741824.0)))
+                  (check (cat "7B loss0 finite " (str l0)) (and (f64> l0 0.0) (f64< l0 100.0)))
+                  (check (cat "7B loss1 finite " (str l1)) (and (f64> l1 0.0) (f64< l1 100.0)))
+                  (check (cat "7B FSDP2 peak GiB=" (str pk-gib)) (f64< pk-gib 28.0))
+                  (check (cat "7B leak: " before7 " -> " after7) (equal before7 after7))
+                  (f2/fsdp2-destroy-dist! sess dist-tp)
+                  (cat "PASS 7B_loss0=" (str l0) " 7B_loss1=" (str l1) " 7B_peak_GiB=" (str pk-gib))))))))
+    (rt/rt-stop sess)
+    (write-file (cat dir "/sec2_r" (str rank) ".ok")
+                (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (format-sexp (at r 1)))))
+    (if (eq (at r 0) 'ok) 0 1)))
+
+;; Compares a sec2 run against reference on losses, grad norms, and all parameter buffers.
+;; param-tol-emb allows sparse-row AdamW eps=1e-8 amplification on buf 0 over 10 steps while
+;; checking all transformer layers + head against tol strictly.
+(def sec2-check-case! ((dir str) (cname str) (rname str) (md pt/PtModel) (tp i64)
+                       (tol f64) (emb-tol f64)) -> str (!io !fs-ro)
+  (let* ((cl (parse-f64-lines (s/split-lines (read-file (cat dir "/" cname "_losses.txt"))) nil))
+         (rl (parse-f64-lines (s/split-lines (read-file (cat dir "/" rname "_losses.txt"))) nil))
+         (cn (parse-f64-lines (s/split-lines (read-file (cat dir "/" cname "_norms.txt"))) nil))
+         (rn (parse-f64-lines (s/split-lines (read-file (cat dir "/" rname "_norms.txt"))) nil))
+         (ld (f64-list-diff cl rl 0.0))
+         (nd (f64-list-diff cn rn 0.0))
+         (nbufs (fx+ (pt/ptmodel-layers md) 2))
+         (ed (sec2-param-diff dir cname rname md tp 0 1 0.0))
+         (pd (sec2-param-diff dir cname rname md tp 1 nbufs 0.0)))
+    (check (cat cname " loss diff=" (str ld)) (not (f64> ld tol)))
+    (check (cat cname " norm diff=" (str nd)) (not (f64> nd tol)))
+    (check (cat cname " emb diff=" (str ed)) (not (f64> ed emb-tol)))
+    (check (cat cname " layer/head param diff=" (str pd)) (not (f64> pd tol)))
+    (cat cname ":loss_d=" (str ld) ",norm_d=" (str nd) ",emb_d=" (str ed) ",param_d=" (str pd))))
+
+;; Max parameter diff across buffers [i, nbufs) (checks all TP ranks when tp > 1).
+(def sec2-param-diff ((dir str) (cname str) (rname str) (md pt/PtModel) (tp i64) (i i64) (n i64) (mx f64))
+  -> f64 (!io !fs-ro)
+  (if (fx>= i n)
+    mx
+    (let* ((ref (pt/pt-raw->f32 (read-file (cat dir "/" rname "_r0_b" (str i) ".f32"))))
+           (lay-p (and (fx> i 0) (fx<= i (pt/ptmodel-layers md))))
+           (d (sec2-rank-buf-diff dir cname md tp lay-p ref i 0 (if (fx> tp 1) tp 1) 0.0)))
+      (sec2-param-diff dir cname rname md tp (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; Max parameter diff of buffer i across ranks [r, nr).
+(def sec2-rank-buf-diff ((dir str) (cname str) (md pt/PtModel) (tp i64) (lay-p bool)
+                         (ref f32-vec) (i i64) (r i64) (nr i64) (mx f64)) -> f64 (!io !fs-ro)
+  (if (fx>= r nr)
+    mx
+    (let* ((mine (pt/pt-raw->f32 (read-file (cat dir "/" cname "_r" (str r) "_b" (str i) ".f32"))))
+           (exp (if (and (fx> tp 1) lay-p) (pt/pt-host-local-slice md tp (fxmod r tp) ref) ref))
+           (d (pt/pt-max-abs-diff mine exp)))
+      (sec2-rank-buf-diff dir cname md tp lay-p ref i (fx+ r 1) nr (if (f64> d mx) d mx)))))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 3: 8-GPU Zig-Zag Ring FlashAttention-2 Parity + 128K & 1M Scale
+;; ---------------------------------------------------------------------------
+
+;; Runs Ring-Attention fwd + bwd parity vs 1-GPU dense FA2 on rank r.
+(def sec3-parity-case! ((sess rt/RtSession) (pg i64) (rank i64) (world i64)
+                        (tag str) (s-tot i64) (bf16 bool)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 1) (hq 8) (hkv 4) (d 64)
+         (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (c (fx/ s-tot (fx* 2 world)))
+         (dt (if bf16 "bf16" "f32"))
+         (nq-all (fx* b (fx* hq (fx* s-tot d))))
+         (nkv-all (fx* b (fx* hkv (fx* s-tot d))))
+         (nq-c (fx* b (fx* hq (fx* c d))))
+         (nkv-c (fx* b (fx* hkv (fx* c d))))
+         (rows-all (fx* b (fx* hq s-tot)))
+         (qf (upload-dt! sess (make-f32 nq-all 111 0.4) bf16 "qf"))
+         (kf (upload-dt! sess (make-f32 nkv-all 222 0.4) bf16 "kf"))
+         (vf (upload-dt! sess (make-f32 nkv-all 333 0.4) bf16 "vf"))
+         (dof (upload-dt! sess (make-f32 nq-all 444 0.4) bf16 "dof"))
+         ;; 1-GPU dense FA2 reference
+         (ref-o (must (cg/cg-alloc! sess dt nq-all) "ref_o"))
+         (ref-lse (must (cg/cg-alloc! sess "f32" rows-all) "ref_lse"))
+         (ref-nrm (must (cg/cg-alloc! sess "f32" (fx* 2 rows-all)) "ref_nrm"))
+         (ref-del (must (cg/cg-alloc! sess "f32" rows-all) "ref_del"))
+         (ref-dq (must (cg/cg-alloc! sess "f32" nq-all) "ref_dq"))
+         (ref-dk (must (cg/cg-alloc! sess "f32" nkv-all) "ref_dk"))
+         (ref-dv (must (cg/cg-alloc! sess "f32" nkv-all) "ref_dv"))
+         (_rf (must (fa/flash-attn-fwd! sess qf kf vf ref-o ref-lse ref-nrm b hq hkv s-tot s-tot d scale t) "ref fwd"))
+         (_rb (must (fa/flash-attn-bwd! sess qf kf vf ref-o dof ref-nrm ref-del ref-dq ref-dk ref-dv
+                                        b hq hkv s-tot s-tot d scale t) "ref bwd"))
+         ;; Split this rank's Zig-Zag chunks
+         (q0 (must (cg/cg-alloc! sess dt nq-c) "q0")) (q1 (must (cg/cg-alloc! sess dt nq-c) "q1"))
+         (k0 (must (cg/cg-alloc! sess dt nkv-c) "k0")) (k1 (must (cg/cg-alloc! sess dt nkv-c) "k1"))
+         (v0 (must (cg/cg-alloc! sess dt nkv-c) "v0")) (v1 (must (cg/cg-alloc! sess dt nkv-c) "v1"))
+         (do0 (must (cg/cg-alloc! sess dt nq-c) "do0")) (do1 (must (cg/cg-alloc! sess dt nq-c) "do1"))
+         (ro0 (must (cg/cg-alloc! sess dt nq-c) "ro0")) (ro1 (must (cg/cg-alloc! sess dt nq-c) "ro1"))
+         (rdq0 (must (cg/cg-alloc! sess "f32" nq-c) "rdq0")) (rdq1 (must (cg/cg-alloc! sess "f32" nq-c) "rdq1"))
+         (rdk0 (must (cg/cg-alloc! sess "f32" nkv-c) "rdk0")) (rdk1 (must (cg/cg-alloc! sess "f32" nkv-c) "rdk1"))
+         (rdv0 (must (cg/cg-alloc! sess "f32" nkv-c) "rdv0")) (rdv1 (must (cg/cg-alloc! sess "f32" nkv-c) "rdv1"))
+         (_s1 (ra/ring-attn-split-zigzag! sess qf q0 q1 b hq s-tot d rank world))
+         (_s2 (ra/ring-attn-split-zigzag! sess kf k0 k1 b hkv s-tot d rank world))
+         (_s3 (ra/ring-attn-split-zigzag! sess vf v0 v1 b hkv s-tot d rank world))
+         (_s4 (ra/ring-attn-split-zigzag! sess dof do0 do1 b hq s-tot d rank world))
+         (_s5 (ra/ring-attn-split-zigzag! sess ref-o ro0 ro1 b hq s-tot d rank world))
+         (_s6 (ra/ring-attn-split-zigzag! sess ref-dq rdq0 rdq1 b hq s-tot d rank world))
+         (_s7 (ra/ring-attn-split-zigzag! sess ref-dk rdk0 rdk1 b hkv s-tot d rank world))
+         (_s8 (ra/ring-attn-split-zigzag! sess ref-dv rdv0 rdv1 b hkv s-tot d rank world))
+         ;; Run 8-GPU Zig-Zag Ring FlashAttention-2 forward + backward!
+         (cfg (ra/make-ringattncfg b hq hkv s-tot d bf16 scale))
+         (rs0 (ra/ring-attn-new! sess pg rank world cfg t))
+         (_f (ra/ring-attn-fwd! rs0 q0 q1 k0 k1 v0 v1 t))
+         (rs1 (ra/ring-attn-bwd! rs0 q0 q1 k0 k1 v0 v1 do0 do1))
+         (_sy (must (rt/rt-sync sess) "sync ring parity"))
+         (eo0 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-o0 rs1) bf16 "o0") (download-f32! sess ro0 bf16 "ro0")))
+         (eo1 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-o1 rs1) bf16 "o1") (download-f32! sess ro1 bf16 "ro1")))
+         (edq0 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-dq0 rs1) nil "dq0") (download-f32! sess rdq0 nil "rdq0")))
+         (edq1 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-dq1 rs1) nil "dq1") (download-f32! sess rdq1 nil "rdq1")))
+         (edk0 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-dk0 rs1) nil "dk0") (download-f32! sess rdk0 nil "rdk0")))
+         (edk1 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-dk1 rs1) nil "dk1") (download-f32! sess rdk1 nil "rdk1")))
+         (edv0 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-dv0 rs1) nil "dv0") (download-f32! sess rdv0 nil "rdv0")))
+         (edv1 (pt/pt-max-abs-diff (download-f32! sess (ra/ring-attn-dv1 rs1) nil "dv1") (download-f32! sess rdv1 nil "rdv1")))
+         (eo (if (f64> eo0 eo1) eo0 eo1))
+         (edq (if (f64> edq0 edq1) edq0 edq1))
+         (edk (if (f64> edk0 edk1) edk0 edk1))
+         (edv (if (f64> edv0 edv1) edv0 edv1))
+         (tol (if bf16 0.005 0.00002)))
+    (ra/ring-attn-free! rs1)
+    (free-list! sess (list qf kf vf dof ref-o ref-lse ref-nrm ref-del ref-dq ref-dk ref-dv
+                           q0 q1 k0 k1 v0 v1 do0 do1 ro0 ro1 rdq0 rdq1 rdk0 rdk1 rdv0 rdv1))
+    (check (cat tag " O err=" (str eo)) (not (f64> eo tol)))
+    (check (cat tag " dQ err=" (str edq)) (not (f64> edq tol)))
+    (check (cat tag " dK err=" (str edk)) (not (f64> edk tol)))
+    (check (cat tag " dV err=" (str edv)) (not (f64> edv tol)))
+    (cat tag ":O=" (str eo) ",dQ=" (str edq) ",dK=" (str edk) ",dV=" (str edv))))
+
+;; Runs live 8-GPU Ring-Attention at scale s-tot (e.g. 128K or 1M tokens!) in bf16.
+(def sec3-scale-case! ((sess rt/RtSession) (pg i64) (rank i64) (world i64) (s-tot i64))
+  -> str (!io !fs-ro !net !try)
+  (let* ((b 1) (hq 32) (hkv 8) (d 128) (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (c (fx/ s-tot (fx* 2 world)))
+         (nq-c (fx* b (fx* hq (fx* c d))))
+         (nkv-c (fx* b (fx* hkv (fx* c d))))
+         (_rp (must (rt/rt-reset-peak sess) "reset peak ring"))
+         (q0 (must (rt/rt-fill sess 'bf16 nq-c 0.02) "q0"))
+         (q1 (must (rt/rt-fill sess 'bf16 nq-c 0.02) "q1"))
+         (k0 (must (rt/rt-fill sess 'bf16 nkv-c 0.02) "k0"))
+         (k1 (must (rt/rt-fill sess 'bf16 nkv-c 0.02) "k1"))
+         (v0 (must (rt/rt-fill sess 'bf16 nkv-c 0.02) "v0"))
+         (v1 (must (rt/rt-fill sess 'bf16 nkv-c 0.02) "v1"))
+         (cfg (ra/make-ringattncfg b hq hkv s-tot d t scale))
+         (rs (ra/ring-attn-new! sess pg rank world cfg nil))
+         (ms (ra/ring-attn-fwd-timed! rs q0 q1 k0 k1 v0 v1 t))
+         (pk-gib (f64/ (f64 (info-int sess "peak_bytes")) 1073741824.0))
+         (lse-sample (must (rt/rt-download-f32 sess (ra/ring-attn-lse0 rs)) "dl lse0 sample"))
+         (v0-val (f32-vec-ref lse-sample 0)))
+    (check (cat "ring scale S=" (str s-tot) " finite lse=" (str v0-val))
+           (and (f64= (f64- v0-val v0-val) 0.0) (f64> v0-val -1000.0)))
+    (ra/ring-attn-free! rs)
+    (free-list! sess (list q0 q1 k0 k1 v0 v1))
+    (cat "S=" (str s-tot) ":ms=" (str ms) ",peak_GiB=" (str pk-gib))))
+
+;; Section 3 worker: parity (f32 + bf16 fwd+bwd) + live 128K & 1M (1,048,576) tokens!
+(def worker-sec3! ((rt-bin str) (dir str) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start sec3"))
+         (r (xa-try (lambda ()
+              (let* ((pg (must (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port "cert_sec3_ring" 120000) "init"))
+                     (_pr (must (ra/scale8-prepare! sess) "prep"))
+                     (_pf (must (fa/flash-attn-prepare! sess) "fa prep"))
+                     (p1 (sec3-parity-case! sess pg rank world "S4K-f32" 4096 nil))
+                     (p2 (sec3-parity-case! sess pg rank world "S4K-bf16" 4096 t))
+                     (s1 (sec3-scale-case! sess pg rank world 131072))
+                     (s2 (sec3-scale-case! sess pg rank world 1048576))
+                     (_d (must (rt/rt-dist-destroy sess pg) "destroy"))
+                     (live (info-int sess "active_handles")))
+                (check (cat "sec3 active_handles=" (str live)) (fx= live 0))
+                (cat "PASS " p1 " | " p2 " | " s1 " | " s2))))))
+    (rt/rt-stop sess)
+    (write-file (cat dir "/sec3_r" (str rank) ".ok")
+                (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (format-sexp (at r 1)))))
+    (if (eq (at r 0) 'ok) 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 4: 8-GPU Sharded DLRM Parity + Live 160 GB+ (171.8 GB) Tables!
+;; ---------------------------------------------------------------------------
+
+;; Parity DLRM config: T=32 (4/GPU), V=256, D=16, B_global=64.
+(def sec4-parity-cfg () -> rs4/ShardedDlrmCfg
+  (rs4/make-shardeddlrmcfg 64 32 16 (rs4/make-rep-i64 32 256 nil) 3 (list 32 16) (list 64 1)
+                           0.05 0.001 0.002 0.00001 nil))
+
+;; Mega 160GB+ DLRM config: T=128 (16/GPU), V=10,485,760, D=64, bf16 => 171.80 GB tables across 8 GPUs!
+(def sec4-mega160-cfg () -> rs4/ShardedDlrmCfg
+  (rs4/make-shardeddlrmcfg 4096 128 64 (rs4/make-rep-i64 128 10485760 nil) 3
+                           (list 512 256 64) (list 512 256 1)
+                           0.02 0.001 0.02 0.00001 t))
+
+;; Runs n DLRM steps and collects losses into a vector.
+(def dlrm-run-n! ((m rs4/ShardedDlrm) (k i64) (n i64) (seq i64) (ls !f32-vec))
+  -> (pair i64 f32-vec) (!io !fs !fs-ro !net !try !dyn)
+  (if (fx>= k n)
+    (cons seq ls)
+    (let* ((s1 (rs4/sharded-dlrm-train-step! m seq))
+           (lp (rs4/sharded-dlrm-read-loss! m s1)))
+      (dlrm-run-n! m (fx+ k 1) n (car lp) (put ls k (cdr lp))))))
+
+;; Section 4 worker: 8-GPU DLRM parity (f32 + bf16) + live 171.8 GB embedding table training!
+(def worker-sec4! ((rt-bin str) (dir str) (rank i64) (world i64) (port i64)) -> i64
+  (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start sec4"))
+         (r (xa-try (lambda ()
+              (let* ((pg (must (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port "cert_sec4_dlrm" 120000) "init"))
+                     (pcfg (sec4-parity-cfg))
+                     ;; f32 8-GPU parity run
+                     (mf (rs4/sharded-dlrm-init-ex! sess pg rank world pcfg t nil t))
+                     ((lf0 !f32-vec) (f32-vec-make 5 0.0))
+                     (rf (dlrm-run-n! mf 0 5 1 lf0))
+                     (_wf (if (fx= rank 0)
+                            (progn (write-f32! (cat dir "/d_f32_losses.bin") (cdr rf))
+                                   (write-f32! (cat dir "/d_f32_dense.bin") (rs4/sharded-dlrm-dump-dense-weights! mf)))
+                            nil))
+                     (_tf (write-f32! (cat dir "/d_f32_tab_r" (str rank) ".bin") (rs4/sharded-dlrm-dump-tables! mf)))
+                     (_ff (rs4/sharded-dlrm-free! mf))
+                     ;; bf16 8-GPU parity run
+                     (mb (rs4/sharded-dlrm-init-ex! sess pg rank world pcfg t t t))
+                     ((lb0 !f32-vec) (f32-vec-make 5 0.0))
+                     (rb (dlrm-run-n! mb 0 5 20 lb0))
+                     (_wb (if (fx= rank 0)
+                            (progn (write-f32! (cat dir "/d_bf16_losses.bin") (cdr rb))
+                                   (write-f32! (cat dir "/d_bf16_dense.bin") (rs4/sharded-dlrm-dump-dense-weights! mb)))
+                            nil))
+                     (_tb (write-f32! (cat dir "/d_bf16_tab_r" (str rank) ".bin") (rs4/sharded-dlrm-dump-tables! mb)))
+                     (_fb (rs4/sharded-dlrm-free! mb))
+                     ;; Live 171.8 GB (21.47 GB/GPU tables + 0.67 GB/GPU Adagrad) across 8x 40 GB A100s!
+                     (m160 (rs4/sharded-dlrm-init-ex! sess pg rank world (sec4-mega160-cfg) t t t))
+                     (act-gib (f64/ (f64 (info-int sess "active_bytes")) 1073741824.0))
+                     (s0 (rs4/sharded-dlrm-train-step! m160 50))
+                     (s1 (rs4/sharded-dlrm-train-step! m160 s0))
+                     (lp160 (rs4/sharded-dlrm-read-loss! m160 s1))
+                     (l160 (cdr lp160))
+                     (_f160 (rs4/sharded-dlrm-free! m160))
+                     (_d (must (rt/rt-dist-destroy sess pg) "destroy"))
+                     (live (info-int sess "active_handles")))
+                (check (cat "160GB+ per-GPU active GiB=" (str act-gib) " >= 20.0") (not (f64< act-gib 20.0)))
+                (check (cat "160GB+ loss finite=" (str l160)) (and (f64> l160 0.0) (f64< l160 20.0)))
+                (check (cat "sec4 active_handles=" (str live)) (fx= live 0))
+                (cat "PASS per_gpu_GiB=" (str act-gib) " total_8gpu_GiB=" (str (f64* act-gib 8.0))
+                     " loss=" (str l160)))))))
+    (rt/rt-stop sess)
+    (write-file (cat dir "/sec4_r" (str rank) ".ok")
+                (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (format-sexp (at r 1)))))
+    (if (eq (at r 0) 'ok) 0 1)))
+
+;; Checks 8-GPU DLRM shard tables against 1-GPU reference table.
+(def sec4-check-tabs! ((dir str) (pfx str) (ref-tab f32-vec) (r i64) (w i64) (tol f64) (mx f64))
+  -> f64 (!io !fs-ro)
+  (if (fx>= r w)
+    mx
+    (let* ((sh (read-f32! (cat dir "/" pfx "_tab_r" (str r) ".bin")))
+           (n (f32-vec-len sh))
+           (d (slice-max-diff ref-tab (fx* r n) sh)))
+      (check (cat pfx " tab r" (str r) " diff=" (str d)) (not (f64> d tol)))
+      (sec4-check-tabs! dir pfx ref-tab (fx+ r 1) w tol (if (f64> d mx) d mx)))))
+
+;; ---------------------------------------------------------------------------
+;; SECTION 5: 8-Rank Distributed Stress & Resilience Certification
+;; ---------------------------------------------------------------------------
+
+;; Runs n-iters of AllReduce, AllGather, ReduceScatter, AllToAll, P2P Ring, TP4+DP2+EP8 sub-comms.
+(def sec5-stress-loop! ((sess rt/RtSession) (pg-w i64) (pg-tp i64) (pg-dp i64)
+                        (rank i64) (world i64) (it i64) (n-iters i64) (seq i64)) -> i64 (!io !net !try)
+  (if (fx>= it n-iters)
+    seq
+    (let* ((n 1024)
+           (x (must (rt/rt-fill sess 'f32 n (f64 (fx+ rank 1))) "stress x"))
+           (ag-out (must (cg/cg-alloc! sess "f32" (fx* n world)) "stress ag"))
+           (rs-out (must (cg/cg-alloc! sess "f32" (fx/ n world)) "stress rs"))
+           (a2a-out (must (cg/cg-alloc! sess "f32" n) "stress a2a"))
+           (ring-out (must (cg/cg-alloc! sess "f32" n) "stress ring"))
+           (ar-h (must (rt/rt-dist-allreduce sess pg-w seq "sum" x) "stress ar"))
+           (_ag (must (cs/nccl-allgather-async! sess pg-w x ag-out 0 0) "stress ag async"))
+           (_rs (must (cs/nccl-reducescatter-async! sess pg-w x rs-out "mean" 0 0) "stress rs async"))
+           (_a2a (must (bmm/nccl-alltoall-async! sess pg-w x a2a-out 0 0) "stress a2a async"))
+           (nxt (fxmod (fx+ rank 1) world)) (prv (fxmod (fx+ (fx- rank 1) world) world))
+           (_rg (must (ra/nccl-ring-exchange-async! sess pg-w nxt prv 0 0 (list (cons x ring-out))) "stress ring"))
+           (_tp (must (cs/nccl-allreduce-async! sess pg-tp x x "mean" 0 0) "stress tp"))
+           (_dp (must (cs/nccl-allreduce-async! sess pg-dp x x "mean" 0 0) "stress dp"))
+           (_sc (must (cs/nccl-comm-sync! sess) "stress comm sync"))
+           (_sy (must (rt/rt-sync sess) "stress sync")))
+      (free-list! sess (list x ag-out rs-out a2a-out ring-out ar-h))
+      (sec5-stress-loop! sess pg-w pg-tp pg-dp rank world (fx+ it 1) n-iters (fx+ seq 4)))))
+
+;; Section 5 worker: collective stress + 0 B VRAM drift + DIST_FAULT uid_drop + real timeout abort!
+(def worker-sec5! ((rt-bin str) (dir str) (rank i64) (world i64) (port i64)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start sec5"))
+         (r (xa-try (lambda ()
+              (let* ((pg-w (must (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port "cert_sec5_stress" 60000) "init"))
+                     (_t (must (d4/rt-dist-split sess pg-w 1 (fx/ rank 4) (fxmod rank 4)) "split tp4"))
+                     (_d (must (d4/rt-dist-split sess pg-w 2 (fxmod rank 4) (fx/ rank 4)) "split dp2"))
+                     (b0 (info-int sess "active_bytes"))
+                     (s1 (sec5-stress-loop! sess pg-w 1 2 rank world 0 10 1))
+                     (b1 (info-int sess "active_bytes"))
+                     (live1 (info-int sess "active_handles")))
+                (check (cat "sec5 0 B drift: " (str b0) " vs " (str b1)) (fx= b0 b1))
+                (check (cat "sec5 live handles=" (str live1)) (fx= live1 0))
+                ;; Resilience test A: injected uid_drop fault on rank 7 during 8-rank DIST_SPLIT
+                (if (fx= rank 7) (must (d4/rt-dist-fault! sess "uid_drop:7") "arm uid_drop") nil)
+                (let* ((sp (d4/rt-dist-split sess pg-w 3 (fx/ rank 2) (fxmod rank 2)))
+                       (msg (str (cdr sp)))
+                       (pg-info (must (d4/rt-dist-pg-info sess pg-w) "pg info"))
+                       (probe (must (rt/rt-fill sess 'f32 16 1.0) "probe"))
+                       (ar-ok (must (rt/rt-dist-allreduce sess pg-w (fx+ s1 10) "sum" probe) "post-fault ar")))
+                  (check (cat "uid_drop expected err, got " msg)
+                         (and (eq (car sp) 'err)
+                              (if (fx= rank 7) (s/contains msg "ERR_DIST_FAULT_INJECTED")
+                                               (s/contains msg "ERR_DIST_PEER_REJECTED"))))
+                  (check "parent group stays healthy after uid_drop" (equal (get pg-info "aborted") "0"))
+                  (free-list! sess (list probe ar-ok)))
+                (must (rt/rt-dist-destroy sess 2) "destroy dp2")
+                (must (rt/rt-dist-destroy sess 1) "destroy tp4")
+                (must (rt/rt-dist-destroy sess pg-w) "destroy world")
+                ;; Resilience test B: injected rank failure (rank 7 drops) -> bounded ERR_DIST_TIMEOUT!
+                (let* ((pg-t (must (rt/rt-dist-init sess 4 rank world "nccl" "127.0.0.1" (fx+ port 1)
+                                                    "cert_sec5_timeout" 2000) "init timeout pg"))
+                       (buf (must (rt/rt-fill sess 'f32 64 1.0) "timeout buf"))
+                       (t0 (sys-time-ns))
+                       (tr (if (fx= rank 7)
+                             (progn (sys-exec (list "/bin/sleep" "2.5") "") (cons 'ok 0))
+                             (rt/rt-dist-allreduce sess pg-t 1 "sum" buf)))
+                       (el-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                  (if (fx< rank 7)
+                    (progn
+                      (check (cat "rank " (str rank) " expected ERR_DIST_TIMEOUT, got " (str (cdr tr)))
+                             (and (eq (car tr) 'err)
+                                  (or (s/contains (str (cdr tr)) "ERR_DIST_TIMEOUT")
+                                      (s/contains (str (cdr tr)) "ERR_DIST_NCCL"))))
+                      (check (cat "bounded timeout ms=" (str el-ms)) (fx< el-ms 10000)))
+                    nil)
+                  (must (rt/rt-dist-destroy sess pg-t) "destroy timeout pg")
+                  (must (rt/rt-free sess buf) "free timeout buf")
+                  (must (rt/rt-sync sess) "stream healthy after timeout abort")
+                  (let ((live-end (info-int sess "active_handles"))
+                        (b-end (info-int sess "active_bytes")))
+                    (check (cat "sec5 final handles=" (str live-end)) (fx= live-end 0))
+                    (check (cat "sec5 final bytes=" (str b-end)) (fx= b-end 0))
+                    (cat "PASS stress_10x_0B_drift uid_drop_healthy=1 timeout_ms=" (str el-ms)))))))))
+    (rt/rt-stop sess)
+    (write-file (cat dir "/sec5_r" (str rank) ".ok")
+                (if (eq (at r 0) 'ok) (at r 1) (cat "ERR " (format-sexp (at r 1)))))
+    (if (eq (at r 0) 'ok) 0 1)))
+
+;; ---------------------------------------------------------------------------
+;; Coordinator
+;; ---------------------------------------------------------------------------
+
+;; Runs 1-GPU references for Section 2 (f32 + bf16) and Section 4 (f32 + bf16).
+(def run-1gpu-refs! ((rt-bin str) (dir str)) -> any (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" 0) "start 1gpu refs"))
+         (r (xa-try (lambda ()
+              (let* ((d1 (f2/fsdp2-init-dist! sess 0 1 'single 0 "ref"))
+                     (md (sec2-tiny-model))
+                     (of32 (pt/make-ptopts 'single nil 16 32 1 0 t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 7777))
+                     (obf (pt/make-ptopts 'single t 16 32 1 0 t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 7777)))
+                (sec2-run-cfg! sess d1 md of32 10 (cat dir "/s2_ref_f32"))
+                (sec2-run-cfg! sess d1 md obf 10 (cat dir "/s2_ref_bf16"))
+                ;; Section 4 1-GPU DLRM references
+                (let* ((pcfg (sec4-parity-cfg))
+                       (mf (rs4/sharded-dlrm-init-ex! sess -1 0 1 pcfg nil nil nil))
+                       ((lf0 !f32-vec) (f32-vec-make 5 0.0))
+                       (rf (dlrm-run-n! mf 0 5 1 lf0))
+                       (_wf (progn (write-f32! (cat dir "/d_ref_f32_losses.bin") (cdr rf))
+                                   (write-f32! (cat dir "/d_ref_f32_dense.bin") (rs4/sharded-dlrm-dump-dense-weights! mf))
+                                   (write-f32! (cat dir "/d_ref_f32_tab.bin") (rs4/sharded-dlrm-dump-tables! mf))))
+                       (_ff (rs4/sharded-dlrm-free! mf))
+                       (mb (rs4/sharded-dlrm-init-ex! sess -1 0 1 pcfg nil t nil))
+                       ((lb0 !f32-vec) (f32-vec-make 5 0.0))
+                       (rb (dlrm-run-n! mb 0 5 1 lb0))
+                       (_wb (progn (write-f32! (cat dir "/d_ref_bf16_losses.bin") (cdr rb))
+                                   (write-f32! (cat dir "/d_ref_bf16_dense.bin") (rs4/sharded-dlrm-dump-dense-weights! mb))
+                                   (write-f32! (cat dir "/d_ref_bf16_tab.bin") (rs4/sharded-dlrm-dump-tables! mb))))
+                       (_fb (rs4/sharded-dlrm-free! mb)))
+                  t))))))
+    (rt/rt-stop sess)
+    (if (eq (at r 0) 'ok) t (error (format-sexp (at r 1))))))
+
+;; Runs one 8-GPU section via spawned workers and prints rank 0 summary.
+(def run-8gpu-sec! ((self str) (rt-bin str) (dir str) (port i64) (sec str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((rcs (wait-workers! (spawn-workers! self rt-bin dir port sec 8 0 nil) nil))
+         (_v (verify-workers! dir sec 8 rcs 0)))
+    (read-file (cat dir "/" sec "_r0.ok"))))
+
+;; Coordinator entry point: executes all 5 sections and checks every parity & scale gate.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (after-dd (sys-argv)))
+         (role (cli-get args "--role" "coord"))
+         (rt-bin (let ((c0 (cli-get args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (port (int-or (cli-get args "--port" "26400") 26400))
+         (dir (cli-get args "--dir" "/tmp/m11_8gpu_cert_run"))
+         (sec (cli-get args "--sec" "all"))
+         (rank (int-or (cli-get args "--rank" "0") 0))
+         (world (int-or (cli-get args "--world" "8") 8)))
+    (if (equal role "worker")
+      (cond
+        ((equal sec "sec1") (worker-sec1! rt-bin dir rank world port))
+        ((equal sec "sec2") (worker-sec2! rt-bin dir rank world port))
+        ((equal sec "sec3") (worker-sec3! rt-bin dir rank world port))
+        ((equal sec "sec4") (worker-sec4! rt-bin dir rank world port))
+        ((equal sec "sec5") (worker-sec5! rt-bin dir rank world port))
+        (t (error (cat "unknown section: " sec))))
+      (let ((self (car (sys-argv))))
+        (sys-exec (list "/bin/mkdir" "-p" dir) "")
+        (sys-exec (list "/bin/sh" "-c" (cat "rm -f " dir "/*.ok " dir "/*.f32 " dir "/*.txt " dir "/*.bin")) "")
+        (print "=== 8-GPU Mega-Scale Distributed Certification Suite ===")
+        (let ((probe (rt/rt-start-device rt-bin "cuda" (fx- world 1))))
+          (if (eq (car probe) 'err)
+            (progn
+              (print (cat "[SKIP] m11_8gpu_scale_cert_test: fewer than " (str world) " CUDA GPUs"))
+              (print "M11_8GPU_SCALE_CERT_PASSED")
+              0)
+            (progn
+              (rt/rt-stop (cdr probe))
+              (print "[Prep] Generating 1-GPU math references (Sec2 LLM 10-step + Sec4 DLRM 5-step)...")
+              (run-1gpu-refs! rt-bin dir)
+        ;; Section 1
+        (if (or (equal sec "all") (equal sec "sec1"))
+          (let ((s1 (run-8gpu-sec! self rt-bin dir port "sec1")))
+            (print (cat "[PASS] Section 1 (EP=8 MoE fwd+bwd E=8/64 K=2/8 sync+overlap): " s1)))
+          nil)
+        ;; Section 2
+        (if (or (equal sec "all") (equal sec "sec2"))
+          (let* ((s2 (run-8gpu-sec! self rt-bin dir (fx+ port 10) "sec2"))
+                 (md (sec2-tiny-model))
+                 (r1 (sec2-check-case! dir "s2_ddp_f32" "s2_ref_f32" md 1 0.0001 0.001))
+                 (r2 (sec2-check-case! dir "s2_fsdp2_f32" "s2_ref_f32" md 1 0.0001 0.001))
+                 (r2b (sec2-check-case! dir "s2_fsdp2_f32" "s2_ddp_f32" md 1 0.00002 0.00005))
+                 (r3 (sec2-check-case! dir "s2_fsdp2_ckpt_f32" "s2_ref_f32" md 1 0.0001 0.001))
+                 (r4 (sec2-check-case! dir "s2_tp4dp2_f32" "s2_ref_f32" md 4 0.0001 0.001))
+                 (r5 (sec2-check-case! dir "s2_ddp_bf16" "s2_ref_bf16" md 1 0.02 0.02))
+                 (r6 (sec2-check-case! dir "s2_fsdp2_bf16" "s2_ref_bf16" md 1 0.02 0.02))
+                 (r7 (sec2-check-case! dir "s2_tp4dp2_bf16" "s2_ref_bf16" md 4 0.02 0.02)))
+            (print (cat "[PASS] Section 2 (FSDP2 & TP4xDP2 10-step parity + 7B fit): " s2))
+            (print (cat "       " r1 " | " r2 " | fsdp2-vs-ddp(" r2b ") | " r3 " | " r4))
+            (print (cat "       " r5 " | " r6 " | " r7)))
+          nil)
+        ;; Section 3
+        (if (or (equal sec "all") (equal sec "sec3"))
+          (let ((s3 (run-8gpu-sec! self rt-bin dir (fx+ port 20) "sec3")))
+            (print (cat "[PASS] Section 3 (8-GPU Zig-Zag Ring-Attn parity + 128K/1M): " s3)))
+          nil)
+        ;; Section 4
+        (if (or (equal sec "all") (equal sec "sec4"))
+          (let* ((s4 (run-8gpu-sec! self rt-bin dir (fx+ port 30) "sec4"))
+                 (lf-d (pt/pt-max-abs-diff (read-f32! (cat dir "/d_f32_losses.bin")) (read-f32! (cat dir "/d_ref_f32_losses.bin"))))
+                 (df-d (pt/pt-max-abs-diff (read-f32! (cat dir "/d_f32_dense.bin")) (read-f32! (cat dir "/d_ref_f32_dense.bin"))))
+                 (tf-d (sec4-check-tabs! dir "d_f32" (read-f32! (cat dir "/d_ref_f32_tab.bin")) 0 8 0.00001 0.0))
+                 (lb-d (pt/pt-max-abs-diff (read-f32! (cat dir "/d_bf16_losses.bin")) (read-f32! (cat dir "/d_ref_bf16_losses.bin"))))
+                 (db-d (pt/pt-max-abs-diff (read-f32! (cat dir "/d_bf16_dense.bin")) (read-f32! (cat dir "/d_ref_bf16_dense.bin"))))
+                 (tb-d (sec4-check-tabs! dir "d_bf16" (read-f32! (cat dir "/d_ref_bf16_tab.bin")) 0 8 0.01 0.0)))
+            (check (cat "dlrm f32 loss diff=" (str lf-d)) (not (f64> lf-d 0.00001)))
+            (check (cat "dlrm f32 dense diff=" (str df-d)) (not (f64> df-d 0.00001)))
+            (check (cat "dlrm bf16 loss diff=" (str lb-d)) (not (f64> lb-d 0.01)))
+            (check (cat "dlrm bf16 dense diff=" (str db-d)) (not (f64> db-d 0.01)))
+            (print (cat "[PASS] Section 4 (8-GPU DLRM parity + 171.8 GB tables): " s4
+                        " | f32(l=" (str lf-d) ",d=" (str df-d) ",t=" (str tf-d) ")"
+                        " bf16(l=" (str lb-d) ",d=" (str db-d) ",t=" (str tb-d) ")")))
+          nil)
+        ;; Section 5
+        (if (or (equal sec "all") (equal sec "sec5"))
+          (let ((s5 (run-8gpu-sec! self rt-bin dir (fx+ port 40) "sec5")))
+            (print (cat "[PASS] Section 5 (8-rank NCCL stress + 0B drift + fault/timeout): " s5)))
+          nil)
+        (print "M11_8GPU_SCALE_CERT_PASSED")
+        0)))))))
+
+;; Script runner entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn) (main))

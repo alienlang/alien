@@ -1,0 +1,1551 @@
+;;; Storage-adapter binary record codecs (ADMK/ADMT/ADMD/ADMF), edition classifier, destruction gate, quarantine
+;;; registries, bounded handle/early-flush cache, and deterministic edition-scoped two-layer crash/fault simulator
+;;; for AlienDB Mobile (docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3.2, 3.3, 3.4, 5.1, 5.2, 5.3, 6.4).
+;;; Pure (--caps none --strict-types); zero generic (str x) calls; 100% tail-recursive.
+(module db_mobile.store
+  (export STORE-REC-VERSION STORE-MAX-ENC-NAME-BYTES STORE-MAX-BOOT-BYTES STORE-QUAR-CAP STORE-HANDLE-CACHE-CAP
+    STORE-EARLY-FLUSH-CAP
+    StoreErr StoreBadArg StoreBadRecord StoreNotFound StoreExists StoreBusy StoreCorrupt StorePersistFailed
+    StoreDurabilityUnavailable StoreDurabilityDegraded StoreQuotaFull store-err-msg store-err-code
+    CreationRec make-creationrec creationrec-mode creationrec-cls creationrec-heap-budget creationrec-ed-id
+    creationrec-enc-name
+    DestroyRec make-destroyrec destroyrec-mode destroyrec-cls destroyrec-ed-id destroyrec-enc-name
+    WriteFailedRec make-writefailedrec writefailedrec-boot-known writefailedrec-boot-id writefailedrec-ed-id
+    writefailedrec-enc-name
+    ReadVal ReadAbsent ReadOk ReadUnreadable
+    StatVal StatAbsent StatSize StatUnreadable
+    ListVal ListOk ListUnreadable
+    EdState EdDestroying EdUnreadableMeta EdStable EdUnstable EdCorrupt EdGarbage ed-state-code
+    GateSpec make-gatespec gatespec-mode gatespec-cls
+    QuarReg quar-empty quar-mark quar-has-p quar-latched-p quar-count
+    HandleCache hcache-empty hcache-open hcache-mark-dirty hcache-explicit-flush hcache-delete-file
+    hcache-poisoned-p hcache-open-count hcache-early-count
+    edition-id-valid-p edition-dir-valid-p enc-name-valid-p boot-id-valid-p engine-file-name-p
+    admk-encode admk-decode admt-encode admt-decode admd-encode admd-decode admf-encode admf-decode
+    intent-failed-filename intent-failed-active-p write-failed-quarantined-p
+    classify-edition destroy-gate-class
+    SimFs sim-fs-new sim-set-unreadable sim-set-fail-flush sim-set-fail-write sim-set-crash-after
+    sim-set-data-quar sim-set-intent-quar sim-put-raw sim-del-raw
+    sim-read sim-stat sim-list sim-write sim-unlink-step sim-flush-data sim-classify sim-can-stabilize-unstable-p
+    sim-get-pending sim-get-durable sim-flushes sim-probes sim-editions-for-name sim-crash sim-reboot
+    SimOpenRes make-simopenres simopenres-fs simopenres-writable simopenres-degraded simopenres-ed-id
+    sim-create-edition sim-open-name sim-destroy-name)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+
+  ;; Adapter binary record format version (storage design section 3.2).
+  (def STORE-REC-VERSION () -> i64 1)
+
+  ;; Maximum encoded DB name length in bytes (120 uppercase chars encoded as +lower = 240 B).
+  (def STORE-MAX-ENC-NAME-BYTES () -> i64 240)
+
+  ;; Maximum boot identifier length in bytes (storage design section 6.4).
+  (def STORE-MAX-BOOT-BYTES () -> i64 128)
+
+  ;; Fixed capacity of the data-quarantine and native intent-quarantine registries before latching (section 6.4).
+  (def STORE-QUAR-CAP () -> i64 64)
+
+  ;; Maximum cached non-pinned file handles per open database (section 3.3).
+  (def STORE-HANDLE-CACHE-CAP () -> i64 16)
+
+  ;; Maximum entries in the per-handle succeeded early-flush table (matching 448-segment limit, section 3.3).
+  (def STORE-EARLY-FLUSH-CAP () -> i64 448)
+
+  ;; Typed storage-adapter errors with constant messages and stable integer codes (1..10).
+  (data StoreErr
+    (StoreBadArg)
+    (StoreBadRecord)
+    (StoreNotFound)
+    (StoreExists)
+    (StoreBusy)
+    (StoreCorrupt)
+    (StorePersistFailed)
+    (StoreDurabilityUnavailable)
+    (StoreDurabilityDegraded)
+    (StoreQuotaFull))
+
+  ;; Constant error text (no value is formatted).
+  (def store-err-msg ((e StoreErr)) -> str
+    (match e
+      ((StoreBadArg) "adms: invalid storage argument")
+      ((StoreBadRecord) "adms: invalid adapter record")
+      ((StoreNotFound) "adms: database not found")
+      ((StoreExists) "adms: database already exists")
+      ((StoreBusy) "adms: database busy")
+      ((StoreCorrupt) "adms: database corrupt")
+      ((StorePersistFailed) "adms: persist failed")
+      ((StoreDurabilityUnavailable) "adms: durability unavailable")
+      ((StoreDurabilityDegraded) "adms: durability degraded")
+      ((StoreQuotaFull) "adms: storage quota full")))
+
+  ;; Stable integer code (1..10) for a storage error.
+  (def store-err-code ((e StoreErr)) -> i64
+    (match e
+      ((StoreBadArg) 1) ((StoreBadRecord) 2) ((StoreNotFound) 3) ((StoreExists) 4) ((StoreBusy) 5)
+      ((StoreCorrupt) 6) ((StorePersistFailed) 7) ((StoreDurabilityUnavailable) 8)
+      ((StoreDurabilityDegraded) 9) ((StoreQuotaFull) 10)))
+
+  ;; Creation/stability record payload (.created ADMK and .stable ADMT).
+  (struct CreationRec (mode i64) (cls i64) (heap-budget i64) (ed-id str) (enc-name str))
+
+  ;; Destruction intent record payload (.destroying ADMD).
+  (struct DestroyRec (mode i64) (cls i64) (ed-id str) (enc-name str))
+
+  ;; Failed-flush quarantine record payload (.write-failed ADMF).
+  (struct WriteFailedRec (boot-known bool) (boot-id str) (ed-id str) (enc-name str))
+
+  ;; Three-way outcome of reading a file or slot (storage design section 3.2).
+  (data ReadVal (ReadAbsent) (ReadOk (bytes str)) (ReadUnreadable))
+
+  ;; Three-way outcome of stating a file's byte length.
+  (data StatVal (StatAbsent) (StatSize (size i64)) (StatUnreadable))
+
+  ;; Two-way outcome of listing an edition directory's filenames.
+  (data ListVal (ListOk (files (list str))) (ListUnreadable))
+
+  ;; Six edition lifecycle states in strict priority order (storage design section 3.2).
+  (data EdState
+    (EdDestroying (rec DestroyRec))
+    (EdUnreadableMeta)
+    (EdStable (rec CreationRec))
+    (EdUnstable (rec CreationRec))
+    (EdCorrupt)
+    (EdGarbage))
+
+  ;; Integer tag (1..6) for an EdState.
+  (def ed-state-code ((s EdState)) -> i64
+    (match s
+      ((EdDestroying _) 1) ((EdUnreadableMeta) 2) ((EdStable _) 3)
+      ((EdUnstable _) 4) ((EdCorrupt) 5) ((EdGarbage) 6)))
+
+  ;; Required durability mode and class resolved by the destruction gate (storage design section 5.3).
+  (struct GateSpec (mode i64) (cls i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validators (Edition ID, Encoded DB Name, Boot ID, Engine Filenames)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff byte c is lowercase ASCII hex [0-9a-f].
+  (def- lower-hex-p ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+  ;; Check s[i..end) are all lowercase hex digits.
+  (def- hex-range-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (lower-hex-p (char-code-at s i))) nil)
+      (t (hex-range-p s (fx+ i 1) end))))
+
+  ;; True iff s is a valid 16-byte lowercase hex edition identifier.
+  (def edition-id-valid-p ((s str)) -> bool (and (fx= (len s) 16) (hex-range-p s 0 16)))
+
+  ;; True iff s is a valid edition directory name "ed-<16 lowercase hex>".
+  (def edition-dir-valid-p ((s str)) -> bool
+    (and (fx= (len s) 19) (string-eq-at s 0 "ed-") (hex-range-p s 3 19)))
+
+  ;; Validate `+`-encoded DB name bytes (lowercase/digit/_/- or `+` followed by lowercase letter, <= 120 decoded chars).
+  (def- enc-name-loop ((s str) (i i64) (n i64) (dec-len i64)) -> bool
+    (cond
+      ((fx> dec-len 120) nil)
+      ((fx>= i n) (fx>= dec-len 1))
+      (t (let ((c (char-code-at s i)))
+           (cond
+             ((fx= c 43)
+              (if (and (fx< (fx+ i 1) n)
+                       (let ((c2 (char-code-at s (fx+ i 1)))) (and (fx>= c2 97) (fx<= c2 122))))
+                (enc-name-loop s (fx+ i 2) n (fx+ dec-len 1))
+                nil))
+             ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45))
+              (enc-name-loop s (fx+ i 1) n (fx+ dec-len 1)))
+             (t nil))))))
+
+  ;; True iff s is a canonical `+`-encoded DB name (1..240 bytes, 1..120 decoded characters).
+  (def enc-name-valid-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n (STORE-MAX-ENC-NAME-BYTES)) (enc-name-loop s 0 n 0))))
+
+  ;; Check boot-id bytes are safe ASCII [A-Za-z0-9._:-] (no path separators or NUL).
+  (def- boot-id-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (char-code-at s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95))
+          (boot-id-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True iff s is a valid boot identifier (1..128 bytes of [A-Za-z0-9._:-], excluding "."/".." and reserved "unknown"
+  ;; in any ASCII case, which a case-insensitive filesystem would alias with the `.intent-failed-unknown` sentinel).
+  (def boot-id-valid-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n (STORE-MAX-BOOT-BYTES))
+           (not (equal s ".")) (not (equal s "..")) (not (equal (string-downcase s) "unknown"))
+           (boot-id-loop s 0 n))))
+
+  ;; Compare 19-digit decimal string s[off..off+19) against DB-U60-MAX ("1152921504606846975").
+  (def- dec19-le-u60-p ((s str) (off i64) (idx i64)) -> bool
+    (if (fx>= idx 19)
+      t
+      (let ((a (char-code-at s (fx+ off idx))) (b (char-code-at "1152921504606846975" idx)))
+        (cond ((fx< a b) t) ((fx> a b) nil) (t (dec19-le-u60-p s off (fx+ idx 1)))))))
+
+  ;; Check s[i..end) are all ASCII digits '0'..'9'.
+  (def- all-digits-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((or (fx< (char-code-at s i) 48) (fx> (char-code-at s i) 57)) nil)
+      (t (all-digits-p s (fx+ i 1) end))))
+
+  ;; True iff s[off..end) is a valid canonical positive decimal u60 (`>= 1`).
+  (def- pos-u60-dec-p ((s str) (off i64) (end i64)) -> bool
+    (let ((n (fx- end off)))
+      (cond
+        ((or (fx< n 1) (fx> n 19)) nil)
+        ((fx= (char-code-at s off) 48) nil)
+        ((not (all-digits-p s off end)) nil)
+        ((fx< n 19) t)
+        (t (dec19-le-u60-p s off 0)))))
+
+  ;; True iff fname matches `log-<seq>.adml` for any canonical positive u60 sequence number.
+  (def- any-log-filename-p ((fname str)) -> bool
+    (let ((n (len fname)))
+      (and (fx>= n 10) (fx<= n 28) (string-eq-at fname 0 "log-")
+           (string-eq-at fname (fx- n 5) ".adml") (pos-u60-dec-p fname 4 (fx- n 5)))))
+
+  ;; True iff fname matches one of the engine's file naming patterns (storage design section 3.2 / S1).
+  (def engine-file-name-p ((fname str)) -> bool
+    (or (equal fname "manifest.0") (equal fname "manifest.1") (equal fname "genesis.adms")
+        (any-log-filename-p fname) (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname)))
+
+  ;; True iff fname is an engine file that initial creation NEVER writes (evidence of use).
+  (def- post-create-engine-file-p ((fname str)) -> bool
+    (and (engine-file-name-p fname)
+         (not (equal fname "manifest.0"))
+         (not (equal fname "manifest.1"))
+         (not (equal fname "genesis.adms"))
+         (not (equal fname "log-1.adml"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Adapter Binary Record Codecs (ADMK, ADMT, ADMD, ADMF) & Intent Markers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read u16 little-endian at off.
+  (def- u16-at ((s str) (off i64)) -> i64
+    (fxor (char-code-at s off) (fxshl (char-code-at s (fx+ off 1)) 8)))
+
+  ;; Push u16 little-endian into sb.
+  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+
+  ;; Read u60 from an 8-byte LE lane; returns -1 if top 4 bits are non-zero.
+  (def- u60-at ((s str) (off i64)) -> i64
+    (let ((lo (bytes-u32-at s off)) (hi (bytes-u32-at s (fx+ off 4))))
+      (if (fx> hi 268435455) -1 (fxor lo (fxshl hi 32)))))
+
+  ;; True iff bytes[off..end) are all 0.
+  (def- zero-range-p ((s str) (off i64) (end i64)) -> bool
+    (cond ((fx>= off end) t) ((not (fx= (char-code-at s off) 0)) nil) (t (zero-range-p s (fx+ off 1) end))))
+
+  ;; Encode a creation/stability record with magic ("ADMK" or "ADMT"):
+  ;; magic(4) ver(4) mode(1) cls(1) pad(2) heap-budget(8) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
+  (def- enc-creation-rec ((magic str) (rec CreationRec)) -> (res/Result str StoreErr)
+    (let ((m (creationrec-mode rec))
+          (c (creationrec-cls rec))
+          (hb (creationrec-heap-budget rec))
+          (ed (creationrec-ed-id rec))
+          (nm (creationrec-enc-name rec)))
+      (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (fx> hb (dbt/DB-U60-MAX))
+              (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm)))
+        (res/Err (StoreBadArg))
+        (let* ((nl (len nm))
+               (body-len (fx+ 38 nl))
+               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) magic)
+                                               (STORE-REC-VERSION)))
+               ((s1 !strbuf) (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0))
+               ((s2 !strbuf) (push-u16! (strbuf-push-u64! s1 hb) nl))
+               ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 ed) nm))
+               (body (strbuf-to-str s3))
+               (crc (bytes-crc32c body 0 body-len)))
+          (res/Ok (strbuf-to-str (strbuf-push-u32! s3 crc)))))))
+
+  ;; Decode and validate a creation/stability record against expected magic, ed-id, and enc-name.
+  (def- dec-creation-rec ((magic str) (b str) (exp-ed str) (exp-name str)) -> (res/Result CreationRec StoreErr)
+    (let ((n (len b)))
+      (if (fx< n 43)
+        (res/Err (StoreBadRecord))
+        (let ((nl (u16-at b 20)))
+          (cond
+            ((not (fx= n (fx+ 42 nl))) (res/Err (StoreBadRecord)))
+            ((not (string-eq-at b 0 magic)) (res/Err (StoreBadRecord)))
+            ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
+            ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
+            ((not (fx= (u16-at b 10) 0)) (res/Err (StoreBadRecord)))
+            (t (let ((m (char-code-at b 8))
+                     (c (char-code-at b 9))
+                     (hb (u60-at b 12))
+                     (ed (sub b 22 38))
+                     (nm (sub b 38 (fx+ 38 nl))))
+                 (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (not (edition-id-valid-p ed))
+                         (not (enc-name-valid-p nm)) (not (equal ed exp-ed)) (not (equal nm exp-name)))
+                   (res/Err (StoreBadRecord))
+                   (res/Ok (make-creationrec m c hb ed nm))))))))))
+
+  ;; Encode a `.created` record (magic ADMK).
+  (def admk-encode ((rec CreationRec)) -> (res/Result str StoreErr) (enc-creation-rec "ADMK" rec))
+
+  ;; Decode and validate a `.created` record (magic ADMK) against expected ed-id and enc-name.
+  (def admk-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result CreationRec StoreErr)
+    (dec-creation-rec "ADMK" b exp-ed exp-name))
+
+  ;; Encode a `.stable` record (magic ADMT).
+  (def admt-encode ((rec CreationRec)) -> (res/Result str StoreErr) (enc-creation-rec "ADMT" rec))
+
+  ;; Decode and validate a `.stable` record (magic ADMT) against expected ed-id and enc-name.
+  (def admt-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result CreationRec StoreErr)
+    (dec-creation-rec "ADMT" b exp-ed exp-name))
+
+  ;; Encode .destroying record (magic ADMD):
+  ;; magic(4) ver(4) mode(1) cls(1) pad(2) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
+  (def admd-encode ((rec DestroyRec)) -> (res/Result str StoreErr)
+    (let ((m (destroyrec-mode rec)) (c (destroyrec-cls rec))
+          (ed (destroyrec-ed-id rec)) (nm (destroyrec-enc-name rec)))
+      (if (or (not (sg/durability-valid-p m c)) (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm)))
+        (res/Err (StoreBadArg))
+        (let* ((nl (len nm))
+               (body-len (fx+ 30 nl))
+               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) "ADMD")
+                                               (STORE-REC-VERSION)))
+               ((s1 !strbuf) (push-u16! (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0) nl))
+               ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 ed) nm))
+               (body (strbuf-to-str s2))
+               (crc (bytes-crc32c body 0 body-len)))
+          (res/Ok (strbuf-to-str (strbuf-push-u32! s2 crc)))))))
+
+  ;; Decode and validate .destroying (ADMD) against expected ed-id and enc-name.
+  (def admd-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result DestroyRec StoreErr)
+    (let ((n (len b)))
+      (if (fx< n 35)
+        (res/Err (StoreBadRecord))
+        (let ((nl (u16-at b 12)))
+          (cond
+            ((not (fx= n (fx+ 34 nl))) (res/Err (StoreBadRecord)))
+            ((not (string-eq-at b 0 "ADMD")) (res/Err (StoreBadRecord)))
+            ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
+            ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
+            ((not (fx= (u16-at b 10) 0)) (res/Err (StoreBadRecord)))
+            (t (let ((m (char-code-at b 8)) (c (char-code-at b 9))
+                     (ed (sub b 14 30)) (nm (sub b 30 (fx+ 30 nl))))
+                 (if (or (not (sg/durability-valid-p m c)) (not (edition-id-valid-p ed))
+                         (not (enc-name-valid-p nm)) (not (equal ed exp-ed)) (not (equal nm exp-name)))
+                   (res/Err (StoreBadRecord))
+                   (res/Ok (make-destroyrec m c ed nm))))))))))
+
+  ;; Encode .write-failed record (magic ADMF):
+  ;; magic(4) ver(4) boot-known(1) pad(3) name-len(2) boot-len(2) ed-id(16) enc-name(nl) boot-id(bl) crc32c(4).
+  (def admf-encode ((rec WriteFailedRec)) -> (res/Result str StoreErr)
+    (let ((bk (writefailedrec-boot-known rec))
+          (bid (writefailedrec-boot-id rec))
+          (ed (writefailedrec-ed-id rec))
+          (nm (writefailedrec-enc-name rec)))
+      (if (or (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm))
+              (if bk (not (boot-id-valid-p bid)) (not (fx= (len bid) 0))))
+        (res/Err (StoreBadArg))
+        (let* ((nl (len nm))
+               (bl (len bid))
+               (body-len (fx+ 32 (fx+ nl bl)))
+               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) "ADMF")
+                                               (STORE-REC-VERSION)))
+               ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                                                                     (strbuf-push-byte! s0 (if bk 1 0)) 0) 0) 0))
+               ((s2 !strbuf) (push-u16! (push-u16! s1 nl) bl))
+               ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 ed) nm) bid))
+               (body (strbuf-to-str s3))
+               (crc (bytes-crc32c body 0 body-len)))
+          (res/Ok (strbuf-to-str (strbuf-push-u32! s3 crc)))))))
+
+  ;; Decode and validate .write-failed (ADMF) against expected ed-id and enc-name.
+  (def admf-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result WriteFailedRec StoreErr)
+    (let ((n (len b)))
+      (if (fx< n 37)
+        (res/Err (StoreBadRecord))
+        (let ((nl (u16-at b 12)) (bl (u16-at b 14)))
+          (cond
+            ((not (fx= n (fx+ 36 (fx+ nl bl)))) (res/Err (StoreBadRecord)))
+            ((not (string-eq-at b 0 "ADMF")) (res/Err (StoreBadRecord)))
+            ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
+            ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
+            ((not (zero-range-p b 9 12)) (res/Err (StoreBadRecord)))
+            (t (let ((bkb (char-code-at b 8))
+                     (ed (sub b 16 32))
+                     (nm (sub b 32 (fx+ 32 nl)))
+                     (bid (sub b (fx+ 32 nl) (fx+ 32 (fx+ nl bl)))))
+                 (cond
+                   ((and (not (fx= bkb 0)) (not (fx= bkb 1))) (res/Err (StoreBadRecord)))
+                   ((or (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm))
+                        (not (equal ed exp-ed)) (not (equal nm exp-name))) (res/Err (StoreBadRecord)))
+                   ((and (fx= bkb 0) (not (fx= bl 0))) (res/Err (StoreBadRecord)))
+                   ((and (fx= bkb 1) (not (boot-id-valid-p bid))) (res/Err (StoreBadRecord)))
+                   (t (res/Ok (make-writefailedrec (fx= bkb 1) bid ed nm)))))))))))
+
+  ;; Build the atomic zero-byte native intent-failure marker filename for boot-known / boot-id (section 6.4).
+  (def intent-failed-filename ((boot-known bool) (boot-id str)) -> (res/Result str StoreErr)
+    (if boot-known
+      (if (boot-id-valid-p boot-id) (res/Ok (cat ".intent-failed-" boot-id)) (res/Err (StoreBadArg)))
+      (res/Ok ".intent-failed-unknown")))
+
+  ;; True iff entry fname is a native `.intent-failed-*` marker that is active for the current boot (section 5/6.4):
+  ;; any `.intent-failed-*` entry (including bare `".intent-failed-"` with empty suffix) NOT proven to name a
+  ;; different known boot from current-boot fails closed (t).
+  (def intent-failed-active-p ((fname str) (cur-boot-known bool) (cur-boot-id str)) -> bool
+    (let ((n (len fname)))
+      (if (or (fx< n 15) (not (string-eq-at fname 0 ".intent-failed-")))
+        nil
+        (let ((suffix (sub fname 15 n)))
+          (cond
+            ((not cur-boot-known) t)
+            ((not (boot-id-valid-p cur-boot-id)) t)
+            ((equal suffix "unknown") t)
+            ((not (boot-id-valid-p suffix)) t)
+            ((equal suffix cur-boot-id) t)
+            (t nil))))))
+
+  ;; True iff a `.write-failed` ReadVal quarantines an open in the current boot (storage design section 6.4):
+  ;; absent -> nil; unreadable or invalid -> t; unknown/Web -> t; known -> t unless proven different from cur-boot.
+  (def write-failed-quarantined-p ((wf ReadVal) (exp-ed str) (exp-name str) (cur-boot-known bool)
+                                   (cur-boot-id str)) -> bool
+    (match wf
+      ((ReadAbsent) nil)
+      ((ReadUnreadable) t)
+      ((ReadOk bytes)
+       (match (admf-decode bytes exp-ed exp-name)
+         ((res/Err _) t)
+         ((res/Ok rec)
+          (cond
+            ((not (writefailedrec-boot-known rec)) t)
+            ((or (not cur-boot-known) (not (boot-id-valid-p cur-boot-id))) t)
+            ((equal (writefailedrec-boot-id rec) cur-boot-id) t)
+            (t nil)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Evidence of Use, Edition Classifier, and Destruction Gate (sections 3.2, 5.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff two CreationRecs agree on mode, class, and heap-budget.
+  (def- creation-rec-eq-p ((a CreationRec) (b CreationRec)) -> bool
+    (and (fx= (creationrec-mode a) (creationrec-mode b))
+         (fx= (creationrec-cls a) (creationrec-cls b))
+         (fx= (creationrec-heap-budget a) (creationrec-heap-budget b))))
+
+  ;; True iff any filename in files is a post-creation engine file.
+  (def- any-post-create-file-p ((files (list str))) -> bool
+    (cond
+      ((null files) nil)
+      ((post-create-engine-file-p (car files)) t)
+      (t (any-post-create-file-p (cdr files)))))
+
+  ;; True iff a ReadVal is ReadUnreadable.
+  (def- read-unreadable-p ((rv ReadVal)) -> bool (match rv ((ReadUnreadable) t) (_ nil)))
+
+  ;; Classify one edition in exact storage design section 3.2 priority order:
+  ;; destroying > unreadable-metadata > stable > unstable > corrupt > garbage.
+  (def classify-edition ((exp-ed str) (exp-name str) (dest-rv ReadVal) (cre-rv ReadVal) (stb-rv ReadVal)
+                         (slot0-rv ReadVal) (slot1-rv ReadVal) (log1-st StatVal) (files-lv ListVal)) -> EdState
+    (let ((dest-ok (match dest-rv
+                     ((ReadOk b) (match (admd-decode b exp-ed exp-name) ((res/Ok r) r) ((res/Err _) nil)))
+                     (_ nil))))
+      (if (not (null dest-ok))
+        (EdDestroying dest-ok)
+        (let ((unr (or (read-unreadable-p dest-rv) (read-unreadable-p cre-rv) (read-unreadable-p stb-rv)
+                       (read-unreadable-p slot0-rv) (read-unreadable-p slot1-rv)
+                       (match log1-st ((StatUnreadable) t) (_ nil))
+                       (match files-lv ((ListUnreadable) t) (_ nil)))))
+          (if unr
+            (EdUnreadableMeta)
+            (let* ((cre-ok (match cre-rv
+                             ((ReadOk b) (match (admk-decode b exp-ed exp-name) ((res/Ok r) r) ((res/Err _) nil)))
+                             (_ nil)))
+                   (stb-ok (match stb-rv
+                             ((ReadOk b) (match (admt-decode b exp-ed exp-name) ((res/Ok r) r) ((res/Err _) nil)))
+                             (_ nil)))
+                   (s0-hdr (match slot0-rv
+                             ((ReadOk b) (match (sg/admn-slot-header b) ((res/Ok h) h) ((res/Err _) nil)))
+                             (_ nil)))
+                   (s1-hdr (match slot1-rv
+                             ((ReadOk b) (match (sg/admn-slot-header b) ((res/Ok h) h) ((res/Err _) nil)))
+                             (_ nil)))
+                   (log1-used (match log1-st ((StatSize sz) (fx> sz (lg/ADML-HEADER-BYTES))) (_ nil)))
+                   (extra-files (match files-lv ((ListOk fs) (any-post-create-file-p fs)) ((ListUnreadable) nil)))
+                   (ev-use (or (not (null s1-hdr))
+                               (and (not (null s0-hdr)) (fx>= (sg/slotheader-generation s0-hdr) 2))
+                               log1-used
+                               extra-files)))
+              (cond
+                ((and (not (null cre-ok)) (not (null stb-ok)))
+                 (if (creation-rec-eq-p cre-ok stb-ok) (EdStable cre-ok) (EdCorrupt)))
+                ((and (not (null cre-ok)) (not ev-use)) (EdUnstable cre-ok))
+                ((or (not (null cre-ok)) (not (null stb-ok)) ev-use) (EdCorrupt))
+                (t (EdGarbage)))))))))
+
+  ;; Strengthen two (mode, cls) pairs under `none (0) < term-safe (1) < power-safe (2)` (taking max class and,
+  ;; on equal class, stronger mode `none < normal < full`).
+  (def- strengthen-gate ((a GateSpec) (b GateSpec)) -> GateSpec
+    (let ((ca (gatespec-cls a)) (cb (gatespec-cls b))
+          (ma (gatespec-mode a)) (mb (gatespec-mode b)))
+      (cond
+        ((fx> cb ca) b)
+        ((fx> ca cb) a)
+        ((fx> mb ma) b)
+        (t a))))
+
+  ;; Fold an optional GateSpec into an accumulator (? GateSpec) via strengthen-gate.
+  (def- fold-gate ((acc (? GateSpec)) (cand (? GateSpec))) -> (? GateSpec)
+    (cond ((null cand) acc) ((null acc) cand) (t (strengthen-gate acc cand))))
+
+  ;; Resolve the required destruction gate mode and class for a non-garbage edition (storage design section 5.3 step 2).
+  ;; Unreadable `.destroying` fails closed with StorePersistFailed (zero probes, zero mutations).
+  (def destroy-gate-class ((exp-ed str) (exp-name str) (adapter-cls i64) (strongest-cls i64)
+                           (dest-rv ReadVal) (cre-rv ReadVal) (stb-rv ReadVal)
+                           (slot0-rv ReadVal) (slot1-rv ReadVal)) -> (res/Result GateSpec StoreErr)
+    (if (or (fx< adapter-cls (sg/DUR-CLASS-TERM)) (fx> adapter-cls (sg/DUR-CLASS-POWER))
+            (fx< strongest-cls adapter-cls) (fx> strongest-cls (sg/DUR-CLASS-POWER)))
+      (res/Err (StoreBadArg))
+      (match dest-rv
+        ((ReadUnreadable) (res/Err (StorePersistFailed)))
+        ((ReadOk b)
+         (match (admd-decode b exp-ed exp-name)
+           ((res/Ok dr) (res/Ok (make-gatespec (destroyrec-mode dr) (destroyrec-cls dr))))
+           ((res/Err _)
+            (destroy-gate-fresh exp-ed exp-name adapter-cls strongest-cls cre-rv stb-rv slot0-rv slot1-rv))))
+        ((ReadAbsent)
+         (destroy-gate-fresh exp-ed exp-name adapter-cls strongest-cls cre-rv stb-rv slot0-rv slot1-rv)))))
+
+  ;; Fresh-destruction gate resolution when `.destroying` is absent or invalid (storage design section 5.3 step 2).
+  (def- destroy-gate-fresh ((exp-ed str) (exp-name str) (adapter-cls i64) (strongest-cls i64)
+                            (cre-rv ReadVal) (stb-rv ReadVal) (slot0-rv ReadVal) (slot1-rv ReadVal))
+      -> (res/Result GateSpec StoreErr)
+    (let* ((cre-g (match cre-rv
+                    ((ReadOk b) (match (admk-decode b exp-ed exp-name)
+                                  ((res/Ok r) (make-gatespec (creationrec-mode r) (creationrec-cls r)))
+                                  ((res/Err _) nil)))
+                    (_ nil)))
+           (stb-g (match stb-rv
+                    ((ReadOk b) (match (admt-decode b exp-ed exp-name)
+                                  ((res/Ok r) (make-gatespec (creationrec-mode r) (creationrec-cls r)))
+                                  ((res/Err _) nil)))
+                    (_ nil)))
+           (s0-unr (read-unreadable-p slot0-rv))
+           (s1-unr (read-unreadable-p slot1-rv))
+           (s0-h (match slot0-rv
+                   ((ReadOk b) (match (sg/admn-slot-header b) ((res/Ok h) h) ((res/Err _) nil)))
+                   (_ nil)))
+           (s1-h (match slot1-rv
+                   ((ReadOk b) (match (sg/admn-slot-header b) ((res/Ok h) h) ((res/Err _) nil)))
+                   (_ nil)))
+           (s0-g (if (null s0-h) nil (make-gatespec (sg/slotheader-dur-mode s0-h) (sg/slotheader-dur-class s0-h))))
+           (s1-g (if (null s1-h) nil (make-gatespec (sg/slotheader-dur-mode s1-h) (sg/slotheader-dur-class s1-h))))
+           (rec-g (fold-gate cre-g stb-g))
+           (all-g (fold-gate (fold-gate rec-g s0-g) s1-g)))
+      (cond
+        ((and (not s0-unr) (not s1-unr) (null s0-g) (null s1-g))
+         (if (and (not (null rec-g)) (fx= (gatespec-mode rec-g) (sg/DUR-MODE-NONE)))
+           (res/Ok rec-g)
+           (res/Ok (make-gatespec (sg/DUR-MODE-FULL) adapter-cls))))
+        ((and (not s0-unr) (not s1-unr))
+         (res/Ok (or all-g (make-gatespec (sg/DUR-MODE-FULL) adapter-cls))))
+        ((not (null all-g)) (res/Ok all-g))
+        (t (res/Ok (make-gatespec (sg/DUR-MODE-FULL) strongest-cls))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded 64-Entry Quarantine Registry (section 6.4) & 16-Handle / 448-Entry Early-Flush Cache (section 3.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fixed-capacity 64-entry quarantine registry with fail-closed overflow latch (used for data & intent quarantines).
+  (struct QuarReg (entries (map str bool)) (count i64) (latched bool))
+
+  ;; Create an empty quarantine registry.
+  (def quar-empty () -> QuarReg (make-quarreg (map) 0 nil))
+
+  ;; Number of recorded distinct keys (capped at 64).
+  (def quar-count ((q QuarReg)) -> i64 (quarreg-count q))
+
+  ;; True iff the registry overflow latch is engaged.
+  (def quar-latched-p ((q QuarReg)) -> bool (quarreg-latched q))
+
+  ;; Mark an edition key as quarantined; inserting a 65th distinct key engages the fail-closed latch without evicting.
+  (def quar-mark ((q QuarReg) (key str)) -> QuarReg
+    (cond
+      ((has (quarreg-entries q) key) q)
+      ((fx>= (quarreg-count q) (STORE-QUAR-CAP)) (make-quarreg (quarreg-entries q) (quarreg-count q) t))
+      (t (make-quarreg (put (quarreg-entries q) key t) (fx+ (quarreg-count q) 1) (quarreg-latched q)))))
+
+  ;; True iff key is quarantined or the registry overflow latch is engaged.
+  (def quar-has-p ((q QuarReg) (key str)) -> bool
+    (or (quarreg-latched q) (has (quarreg-entries q) key)))
+
+  ;; Bounded 16-handle LRU cache + 448-entry succeeded early-flush table (storage design section 3.3).
+  (struct HandleCache
+    (mode i64)
+    (lru (list str))
+    (dirty (map str bool))
+    (early (list str))
+    (early-set (map str bool))
+    (poisoned bool))
+
+  ;; Empty handle cache for a DB operating in durability mode (0=none, 1=normal, 2=full).
+  (def hcache-empty ((mode i64)) -> HandleCache (make-handlecache mode nil (map) nil (map) nil))
+
+  ;; True iff the handle cache was poisoned by a failed early flush.
+  (def hcache-poisoned-p ((hc HandleCache)) -> bool (handlecache-poisoned hc))
+
+  ;; Current number of open cached non-pinned handles (<= 16).
+  (def hcache-open-count ((hc HandleCache)) -> i64 (len (handlecache-lru hc)))
+
+  ;; Current number of recorded succeeded early flushes (<= 448).
+  (def hcache-early-count ((hc HandleCache)) -> i64 (len (handlecache-early hc)))
+
+  ;; True iff target is a member of xs (100% tail-recursive).
+  (def- list-mem-p ((xs (list str)) (target str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) target) t)
+      (t (list-mem-p (cdr xs) target))))
+
+  ;; Remove target from a string list, preserving order (100% tail-recursive).
+  (def- list-rm-loop ((xs (list str)) (target str) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) target) (list-rm-loop (cdr xs) target acc))
+      (t (list-rm-loop (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Split off the last element of a non-empty list, returning (init . last) (100% tail-recursive).
+  (def- split-last-loop ((xs (list str)) (acc (list str))) -> (pair (list str) str)
+    (if (null (cdr xs))
+      (cons (reverse acc) (car xs))
+      (split-last-loop (cdr xs) (cons (car xs) acc))))
+
+  ;; Record a succeeded early flush in the 448-entry table, evicting the oldest clean entry if full.
+  (def- early-add ((early (list str)) (eset (map str bool)) (fname str)) -> (pair (list str) (map str bool))
+    (let ((e1 (if (has eset fname) (list-rm-loop early fname nil) early))
+          (es1 (put eset fname t)))
+      (if (fx< (len e1) (STORE-EARLY-FLUSH-CAP))
+        (cons (cons fname e1) es1)
+        (let ((pr (split-last-loop e1 nil)))
+          (cons (cons fname (car pr)) (del es1 (cdr pr)))))))
+
+  ;; Return a poisoned copy of hc (all subsequent cache operations fail with StorePersistFailed).
+  (def- hcache-poison ((hc HandleCache)) -> HandleCache
+    (make-handlecache (handlecache-mode hc) (handlecache-lru hc) (handlecache-dirty hc)
+                      (handlecache-early hc) (handlecache-early-set hc) t))
+
+  ;; Access (open or touch) fname in the 16-handle LRU cache. Strictly enforces the 16-handle cap using LRU membership;
+  ;; if evicting a dirty handle in normal/full mode and flush-fails is true, immediately poisons the cache and returns
+  ;; `(Err (cons poisoned-cache StorePersistFailed))` (the Wave 2 shell pairs this error with edition data quarantine
+  ;; per storage design section 3.3). Returns `(Ok (cons next-cache did-early-flush?))`.
+  (def hcache-open ((hc HandleCache) (fname str) (flush-fails bool))
+      -> (res/Result (pair HandleCache bool) (pair HandleCache StoreErr))
+    (if (handlecache-poisoned hc)
+      (res/Err (cons hc (StorePersistFailed)))
+      (let ((lru (handlecache-lru hc)))
+        (cond
+          ((list-mem-p lru fname)
+           (res/Ok (cons (make-handlecache (handlecache-mode hc) (cons fname (list-rm-loop lru fname nil))
+                                           (handlecache-dirty hc) (handlecache-early hc)
+                                           (handlecache-early-set hc) nil)
+                         nil)))
+          ((fx< (len lru) (STORE-HANDLE-CACHE-CAP))
+           (res/Ok (cons (make-handlecache (handlecache-mode hc) (cons fname lru) (handlecache-dirty hc)
+                                           (handlecache-early hc) (handlecache-early-set hc) nil)
+                         nil)))
+          (t (let* ((pr (split-last-loop lru nil))
+                    (ev-name (cdr pr))
+                    (ev-dirty (has (handlecache-dirty hc) ev-name))
+                    (need-fl (and ev-dirty (not (fx= (handlecache-mode hc) (sg/DUR-MODE-NONE))))))
+               (if (and need-fl flush-fails)
+                 (res/Err (cons (hcache-poison hc) (StorePersistFailed)))
+                 (let* ((d1 (del (handlecache-dirty hc) ev-name))
+                        (ep (if need-fl
+                              (early-add (handlecache-early hc) (handlecache-early-set hc) ev-name)
+                              (cons (handlecache-early hc) (handlecache-early-set hc)))))
+                   (res/Ok (cons (make-handlecache (handlecache-mode hc) (cons fname (car pr)) d1
+                                                   (car ep) (cdr ep) nil)
+                                 need-fl))))))))))
+
+  ;; Mark an open cached file dirty (ignores files not currently in the LRU cache so the 16-handle cap holds;
+  ;; invalidates any earlier succeeded early-flush entry for fname).
+  (def hcache-mark-dirty ((hc HandleCache) (fname str)) -> HandleCache
+    (if (not (list-mem-p (handlecache-lru hc) fname))
+      hc
+      (let ((e1 (if (has (handlecache-early-set hc) fname)
+                  (list-rm-loop (handlecache-early hc) fname nil)
+                  (handlecache-early hc)))
+            (es1 (del (handlecache-early-set hc) fname)))
+        (make-handlecache (handlecache-mode hc) (handlecache-lru hc) (put (handlecache-dirty hc) fname t)
+                          e1 es1 (handlecache-poisoned hc)))))
+
+  ;; Handle an explicit flush request for fname: if covered by a clean succeeded early-flush entry, retires the entry
+  ;; and reports `(Ok (cons next-cache nil))` (no OS flush needed); else runs OS flush (if flush-fails, poisons cache
+  ;; and fails with StorePersistFailed) and reports `(Ok (cons next-cache t))`.
+  (def hcache-explicit-flush ((hc HandleCache) (fname str) (flush-fails bool))
+      -> (res/Result (pair HandleCache bool) (pair HandleCache StoreErr))
+    (cond
+      ((handlecache-poisoned hc) (res/Err (cons hc (StorePersistFailed))))
+      ((fx= (handlecache-mode hc) (sg/DUR-MODE-NONE))
+       (res/Ok (cons (make-handlecache (handlecache-mode hc) (handlecache-lru hc)
+                                       (del (handlecache-dirty hc) fname) (handlecache-early hc)
+                                       (handlecache-early-set hc) nil)
+                     nil)))
+      ((and (not (has (handlecache-dirty hc) fname)) (has (handlecache-early-set hc) fname))
+       (res/Ok (cons (make-handlecache (handlecache-mode hc) (handlecache-lru hc) (handlecache-dirty hc)
+                                       (list-rm-loop (handlecache-early hc) fname nil)
+                                       (del (handlecache-early-set hc) fname) nil)
+                     nil)))
+      (flush-fails (res/Err (cons (hcache-poison hc) (StorePersistFailed))))
+      (t (res/Ok (cons (make-handlecache (handlecache-mode hc) (handlecache-lru hc)
+                                         (del (handlecache-dirty hc) fname) (handlecache-early hc)
+                                         (handlecache-early-set hc) nil)
+                       t)))))
+
+  ;; Close handle and retire early-flush entry before deleting fname (storage design section 3.3).
+  (def hcache-delete-file ((hc HandleCache) (fname str)) -> HandleCache
+    (make-handlecache (handlecache-mode hc) (list-rm-loop (handlecache-lru hc) fname nil)
+                      (del (handlecache-dirty hc) fname)
+                      (list-rm-loop (handlecache-early hc) fname nil)
+                      (del (handlecache-early-set hc) fname)
+                      (handlecache-poisoned hc)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic Edition-Scoped Two-Layer Crash/Fault Simulator (sections 5.1-5.3, 6.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pure two-layer filesystem simulator: `durable` survives power loss; `pending` holds unflushed changes scoped
+  ;; per edition; `lost` marks keys whose write-back failed on a flush so they stay visible in `pending` as "clean"
+  ;; cached pages that subsequent flushes cannot promote to `durable` (reproducing section 6.4's lost-writeback hazard).
+  (struct SimFs
+    (durable (map str str))
+    (pending (map str str))
+    (lost (map str bool))
+    (unreadable (map str bool))
+    (adapter-cls i64)
+    (strongest-cls i64)
+    (is-web bool)
+    (boot-known bool)
+    (boot-id str)
+    (data-quar QuarReg)
+    (intent-quar QuarReg)
+    (flushes i64)
+    (probes i64)
+    (fail-flush-at i64)
+    (fail-write-at i64)
+    (crash-after-op i64))
+
+  ;; Result of `sim-open-name`.
+  (struct SimOpenRes (fs SimFs) (writable bool) (degraded bool) (ed-id str))
+
+  ;; Construct an empty simulator for a native or Web adapter.
+  (def sim-fs-new ((adapter-cls i64) (strongest-cls i64) (is-web bool) (boot-known bool) (boot-id str)) -> SimFs
+    (make-simfs (map) (map) (map) (map) adapter-cls strongest-cls is-web boot-known boot-id
+                (quar-empty) (quar-empty) 0 0 0 0 0))
+
+  ;; Full path key inside the simulator: "<enc-name>/<ed-id>/<fname>".
+  (def- sim-key ((nm str) (ed str) (fnm str)) -> str (cat nm (cat "/" (cat ed (cat "/" fnm)))))
+
+  ;; Edition prefix "<enc-name>/<ed-id>/".
+  (def- ed-pref ((nm str) (ed str)) -> str (cat nm (cat "/" (cat ed "/"))))
+
+  ;; Edition key for quarantine registries: "<enc-name>/<ed-id>".
+  (def- ed-key ((nm str) (ed str)) -> str (cat nm (cat "/" ed)))
+
+  ;; Inject an unreadable-file fault on "<enc-name>/<ed-id>/<fname>" (use "." for directory listing).
+  (def sim-set-unreadable ((fs SimFs) (nm str) (ed str) (fnm str) (flag bool)) -> SimFs
+    (let ((u (if flag (put (simfs-unreadable fs) (sim-key nm ed fnm) t)
+               (del (simfs-unreadable fs) (sim-key nm ed fnm)))))
+      (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) u (simfs-adapter-cls fs)
+                  (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs)
+                  (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                  (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+
+  ;; Configure the Nth subsequent flush (1-based; 0 disables) to fail with StorePersistFailed.
+  (def sim-set-fail-flush ((fs SimFs) (nth i64)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
+                (simfs-probes fs) nth (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+
+  ;; Configure the Nth subsequent write (1-based; 0 disables) to fail with StoreQuotaFull.
+  (def sim-set-fail-write ((fs SimFs) (nth i64)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
+                (simfs-probes fs) (simfs-fail-flush-at fs) nth (simfs-crash-after-op fs)))
+
+  ;; Configure an abrupt step-boundary interruption after the Nth storage step (write/unlink/flush; 0 disables).
+  (def sim-set-crash-after ((fs SimFs) (nth i64)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
+                (simfs-probes fs) (simfs-fail-flush-at fs) (simfs-fail-write-at fs) nth))
+
+  ;; Replace the in-memory data-quarantine registry on fs (for direct registry and overflow-latch testing).
+  (def sim-set-data-quar ((fs SimFs) (dq QuarReg)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) dq (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+
+  ;; Replace the in-memory native intent-quarantine registry on fs (for direct registry testing).
+  (def sim-set-intent-quar ((fs SimFs) (iq QuarReg)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) iq (simfs-flushes fs) (simfs-probes fs)
+                (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+
+  ;; Clear fail-flush-at after a one-shot flush fault has fired.
+  (def- sim-clear-ff ((fs SimFs)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
+                (simfs-probes fs) 0 (simfs-fail-write-at fs) (simfs-crash-after-op fs)))
+
+  ;; Clear fail-write-at after a one-shot write fault has fired.
+  (def- sim-clear-fw ((fs SimFs)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
+                (simfs-probes fs) (simfs-fail-flush-at fs) 0 (simfs-crash-after-op fs)))
+
+  ;; Increment the durability-probe counter on fs (skipped for `none` databases and unreadable `.destroying`).
+  (def- sim-inc-probe ((fs SimFs)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs) (simfs-flushes fs)
+                (fx+ (simfs-probes fs) 1) (simfs-fail-flush-at fs) (simfs-fail-write-at fs)
+                (simfs-crash-after-op fs)))
+
+  ;; Directly seed or corrupt raw bytes in pending (and optionally durable) for adversarial crash/corruption setup.
+  (def sim-put-raw ((fs SimFs) (nm str) (ed str) (fnm str) (bytes str) (durable-too bool)) -> SimFs
+    (let* ((k (sim-key nm ed fnm))
+           (p (put (simfs-pending fs) k bytes))
+           (d (if durable-too (put (simfs-durable fs) k bytes) (simfs-durable fs))))
+      (make-simfs d p (del (simfs-lost fs) k) (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
+                  (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
+                  (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                  (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+
+  ;; Directly delete a key from pending (and optionally durable) for adversarial crash/corruption setup.
+  (def sim-del-raw ((fs SimFs) (nm str) (ed str) (fnm str) (durable-too bool)) -> SimFs
+    (let* ((k (sim-key nm ed fnm))
+           (p (del (simfs-pending fs) k))
+           (d (if durable-too (del (simfs-durable fs) k) (simfs-durable fs))))
+      (make-simfs d p (del (simfs-lost fs) k) (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
+                  (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
+                  (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                  (simfs-fail-flush-at fs) (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+
+  ;; Inspect pending raw bytes for "<nm>/<ed>/<fnm>" (returns "" if absent).
+  (def sim-get-pending ((fs SimFs) (nm str) (ed str) (fnm str)) -> str
+    (let ((k (sim-key nm ed fnm))) (if (has (simfs-pending fs) k) (get (simfs-pending fs) k) "")))
+
+  ;; Inspect durable raw bytes for "<nm>/<ed>/<fnm>" (returns "" if absent).
+  (def sim-get-durable ((fs SimFs) (nm str) (ed str) (fnm str)) -> str
+    (let ((k (sim-key nm ed fnm))) (if (has (simfs-durable fs) k) (get (simfs-durable fs) k) "")))
+
+  ;; Total flush barrier count observed on fs.
+  (def sim-flushes ((fs SimFs)) -> i64 (simfs-flushes fs))
+
+  ;; Total durability-class probe count observed on fs.
+  (def sim-probes ((fs SimFs)) -> i64 (simfs-probes fs))
+
+  ;; Extract distinct edition IDs under "<nm>/" from a list of map keys (100% tail-recursive).
+  (def- collect-ed-ids ((ks (list str)) (pref str) (plen i64) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (and (fx> (len k) (fx+ plen 17)) (string-eq-at k 0 pref)
+                 (fx= (char-code-at k (fx+ plen 16)) 47))
+          (let ((ed (sub k plen (fx+ plen 16))))
+            (if (or (not (edition-id-valid-p ed)) (has seen ed))
+              (collect-ed-ids (cdr ks) pref plen seen acc)
+              (collect-ed-ids (cdr ks) pref plen (put seen ed t) (cons ed acc))))
+          (collect-ed-ids (cdr ks) pref plen seen acc)))))
+
+  ;; Return all distinct valid edition IDs currently present in pending (or unreadable) under name nm.
+  (def sim-editions-for-name ((fs SimFs) (nm str)) -> (list str)
+    (let* ((pref (cat nm "/"))
+           (plen (len pref))
+           (from-p (collect-ed-ids (map-keys (simfs-pending fs)) pref plen (map) nil))
+           (seen (collect-ed-ids-set from-p (map))))
+      (append-rev (reverse from-p) (collect-ed-ids (map-keys (simfs-unreadable fs)) pref plen seen nil))))
+
+  ;; Build a membership set from a string list (100% tail-recursive).
+  (def- collect-ed-ids-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (collect-ed-ids-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Prepend rev in reverse onto tail (100% tail-recursive).
+  (def- append-rev ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (append-rev (cdr rev) (cons (car rev) tail))))
+
+  ;; Simulate a crash: power-loss=t discards all unflushed pending changes (reverts to durable, clearing lost);
+  ;; power-loss=nil (process termination) retains pending page-cache state AND lost-writeback marks. Registries clear.
+  (def sim-crash ((fs SimFs) (power-loss bool)) -> SimFs
+    (let ((p (if power-loss (simfs-durable fs) (simfs-pending fs)))
+          (l (if power-loss (map) (simfs-lost fs))))
+      (make-simfs (simfs-durable fs) p l (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
+                  (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (quar-empty) (quar-empty)
+                  (simfs-flushes fs) (simfs-probes fs) 0 0 0)))
+
+  ;; Simulate a device reboot to a new boot identifier: keeps durable state, clears pending/lost and registries.
+  (def sim-reboot ((fs SimFs) (boot-known bool) (boot-id str)) -> SimFs
+    (make-simfs (simfs-durable fs) (simfs-durable fs) (map) (simfs-unreadable fs) (simfs-adapter-cls fs)
+                (simfs-strongest-cls fs) (simfs-is-web fs) boot-known boot-id (quar-empty) (quar-empty)
+                (simfs-flushes fs) (simfs-probes fs) 0 0 0))
+
+  ;; Read one file from pending as ReadVal.
+  (def sim-read ((fs SimFs) (nm str) (ed str) (fnm str)) -> ReadVal
+    (let ((k (sim-key nm ed fnm)))
+      (cond
+        ((has (simfs-unreadable fs) k) (ReadUnreadable))
+        ((has (simfs-pending fs) k) (ReadOk (get (simfs-pending fs) k)))
+        (t (ReadAbsent)))))
+
+  ;; Stat one file's length from pending as StatVal.
+  (def sim-stat ((fs SimFs) (nm str) (ed str) (fnm str)) -> StatVal
+    (match (sim-read fs nm ed fnm)
+      ((ReadAbsent) (StatAbsent))
+      ((ReadUnreadable) (StatUnreadable))
+      ((ReadOk b) (StatSize (len b)))))
+
+  ;; List all filenames currently present in pending under `<nm>/<ed>/` (100% tail-recursive).
+  (def- collect-ed-files ((ks (list str)) (pref str) (plen i64) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) (reverse acc))
+      (t (let ((k (car ks)))
+           (if (and (fx> (len k) plen) (string-eq-at k 0 pref))
+             (collect-ed-files (cdr ks) pref plen (cons (sub k plen (len k)) acc))
+             (collect-ed-files (cdr ks) pref plen acc))))))
+
+  ;; List files inside `<nm>/<ed>/` (respecting directory-level unreadable injection at key `"."`).
+  (def sim-list ((fs SimFs) (nm str) (ed str)) -> ListVal
+    (if (has (simfs-unreadable fs) (sim-key nm ed "."))
+      (ListUnreadable)
+      (let ((pref (ed-pref nm ed)))
+        (ListOk (collect-ed-files (map-keys (simfs-pending fs)) pref (len pref) nil)))))
+
+  ;; Write file bytes to pending (checking crash-after-op and fail-write-at; clears lost mark on fresh write).
+  (def sim-write ((fs SimFs) (nm str) (ed str) (fnm str) (bytes str)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (let ((ca (simfs-crash-after-op fs))
+          (fw (simfs-fail-write-at fs)))
+      (cond
+        ((fx= ca 1)
+         (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed))))
+        ((fx= fw 1)
+         (res/Err (cons (sim-clear-fw fs) (StoreQuotaFull))))
+        (t (let ((ca1 (if (fx> ca 1) (fx- ca 1) 0))
+                 (fw1 (if (fx> fw 1) (fx- fw 1) 0))
+                 (k (sim-key nm ed fnm)))
+             (res/Ok (make-simfs (simfs-durable fs) (put (simfs-pending fs) k bytes) (del (simfs-lost fs) k)
+                                 (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
+                                 (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs)
+                                 (simfs-data-quar fs) (simfs-intent-quar fs)
+                                 (simfs-flushes fs) (simfs-probes fs) (simfs-fail-flush-at fs) fw1 ca1)))))))
+
+  ;; Unlink a file from pending (clearing any lost mark so a deliberate unlink updates pending).
+  (def- sim-unlink ((fs SimFs) (nm str) (ed str) (fnm str)) -> SimFs
+    (let ((k (sim-key nm ed fnm)))
+      (make-simfs (simfs-durable fs) (del (simfs-pending fs) k) (del (simfs-lost fs) k) (simfs-unreadable fs)
+                  (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                  (simfs-boot-id fs) (simfs-data-quar fs) (simfs-intent-quar fs)
+                  (simfs-flushes fs) (simfs-probes fs) (simfs-fail-flush-at fs) (simfs-fail-write-at fs)
+                  (simfs-crash-after-op fs))))
+
+  ;; Crash-steppable unlink: interrupts with StorePersistFailed when crash-after-op == 1, else decrements and unlinks.
+  (def sim-unlink-step ((fs SimFs) (nm str) (ed str) (fnm str)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (let ((ca (simfs-crash-after-op fs)))
+      (if (fx= ca 1)
+        (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
+        (let ((ca1 (if (fx> ca 1) (fx- ca 1) 0))
+              (f1 (sim-unlink fs nm ed fnm)))
+          (res/Ok (sim-set-crash-after f1 ca1))))))
+
+  ;; Crash-steppable bulk unlink of every file in files except `keep-fn` (100% tail-recursive).
+  (def- sim-unlink-except-step ((fs SimFs) (nm str) (ed str) (files (list str)) (keep-fn str))
+      -> (res/Result SimFs (pair SimFs StoreErr))
+    (cond
+      ((null files) (res/Ok fs))
+      ((equal (car files) keep-fn) (sim-unlink-except-step fs nm ed (cdr files) keep-fn))
+      (t (match (sim-unlink-step fs nm ed (car files))
+           ((res/Err pr) (res/Err pr))
+           ((res/Ok f1) (sim-unlink-except-step f1 nm ed (cdr files) keep-fn))))))
+
+  ;; Promote pending keys matching `pref` (excluding keys in `lost`) into durable (100% tail-recursive).
+  (def- flush-copy-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (lost (map str bool))
+                         (dur (map str str))) -> (map str str)
+    (if (null ks)
+      dur
+      (let ((k (car ks)))
+        (if (and (fx> (len k) plen) (string-eq-at k 0 pref) (not (has lost k)))
+          (flush-copy-pref (cdr ks) pref plen pend lost (put dur k (get pend k)))
+          (flush-copy-pref (cdr ks) pref plen pend lost dur)))))
+
+  ;; Remove durable keys matching `pref` that were unlinked from pending (excluding keys in `lost`, 100% tail-rec).
+  (def- flush-del-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (lost (map str bool))
+                        (dur (map str str))) -> (map str str)
+    (if (null ks)
+      dur
+      (let ((k (car ks)))
+        (if (and (fx> (len k) plen) (string-eq-at k 0 pref) (not (has pend k)) (not (has lost k)))
+          (flush-del-pref (cdr ks) pref plen pend lost (del dur k))
+          (flush-del-pref (cdr ks) pref plen pend lost dur)))))
+
+  ;; Mark every dirty (pending != durable) key matching `pref` as lost write-back (section 6.4 hazard).
+  (def- mark-lost-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (dur (map str str))
+                        (lost (map str bool))) -> (map str bool)
+    (if (null ks)
+      lost
+      (let ((k (car ks)))
+        (if (and (fx> (len k) plen) (string-eq-at k 0 pref))
+          (let ((dirty (cond
+                         ((and (has pend k) (has dur k)) (not (equal (get pend k) (get dur k))))
+                         (t t))))
+            (mark-lost-pref (cdr ks) pref plen pend dur (if dirty (put lost k t) lost)))
+          (mark-lost-pref (cdr ks) pref plen pend dur lost)))))
+
+  ;; Edition-scoped durability flush barrier for `<nm>/<ed>/` (skipped with 0 flushes when mode == none).
+  ;; On flush failure, marks dirty keys under `<nm>/<ed>/` in `lost` so subsequent flushes cannot persist them
+  ;; (reproducing section 6.4's lost-writeback hazard), and clears the one-shot fail-flush-at fault.
+  (def- sim-flush-ed ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (fx= mode (sg/DUR-MODE-NONE))
+      (res/Ok fs)
+      (let ((ca (simfs-crash-after-op fs))
+            (ff (simfs-fail-flush-at fs))
+            (pref (ed-pref nm ed)))
+        (cond
+          ((fx= ca 1) (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed))))
+          ((fx= ff 1)
+           (let* ((l1 (mark-lost-pref (map-keys (simfs-pending fs)) pref (len pref)
+                                      (simfs-pending fs) (simfs-durable fs) (simfs-lost fs)))
+                  (l2 (mark-lost-pref (map-keys (simfs-durable fs)) pref (len pref)
+                                      (simfs-pending fs) (simfs-durable fs) l1))
+                  (f-lost (make-simfs (simfs-durable fs) (simfs-pending fs) l2 (simfs-unreadable fs)
+                                      (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs)
+                                      (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
+                                      (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                                      0 (simfs-fail-write-at fs) (simfs-crash-after-op fs))))
+             (res/Err (cons f-lost (StorePersistFailed)))))
+          (t (let* ((ca1 (if (fx> ca 1) (fx- ca 1) 0))
+                    (ff1 (if (fx> ff 1) (fx- ff 1) 0))
+                    (d1 (flush-copy-pref (map-keys (simfs-pending fs)) pref (len pref)
+                                         (simfs-pending fs) (simfs-lost fs) (simfs-durable fs)))
+                    (d2 (flush-del-pref (map-keys d1) pref (len pref) (simfs-pending fs) (simfs-lost fs) d1)))
+               (res/Ok (make-simfs d2 (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                                   (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs)
+                                   (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs)
+                                   (simfs-intent-quar fs) (fx+ (simfs-flushes fs) 1) (simfs-probes fs)
+                                   ff1 (simfs-fail-write-at fs) ca1))))))))
+
+  ;; Edition-scoped flush with data-quarantine on an actual flush fault (ff=1), but NOT on an abrupt crash (ca=1).
+  (def sim-flush-data ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (and (not (fx= mode (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op fs) 1))
+      (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
+      (match (sim-flush-ed fs nm ed mode)
+        ((res/Ok f1) (res/Ok f1))
+        ((res/Err pr) (res/Err (cons (sim-record-data-quar (car pr) nm ed) (cdr pr)))))))
+
+  ;; Edition-scoped flush with native intent-quarantine on an actual flush fault (ff=1), but NOT on abrupt crash (ca=1).
+  (def- sim-flush-intent ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (and (not (fx= mode (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op fs) 1))
+      (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
+      (match (sim-flush-ed fs nm ed mode)
+        ((res/Ok f1) (res/Ok f1))
+        ((res/Err pr) (res/Err (cons (sim-record-intent-quar (car pr) nm ed) (cdr pr)))))))
+
+  ;; Record a data-flush quarantine in data-quar AND persist `.write-failed` unless already valid for current boot
+  ;; (falls back to unknown-boot when boot-id is invalid; never rewrites a valid current-boot `.write-failed`).
+  (def- sim-record-data-quar ((fs SimFs) (nm str) (ed str)) -> SimFs
+    (let* ((dq (quar-mark (simfs-data-quar fs) (ed-key nm ed)))
+           (bk (and (not (simfs-is-web fs)) (simfs-boot-known fs) (boot-id-valid-p (simfs-boot-id fs))))
+           (bid (if bk (simfs-boot-id fs) ""))
+           (already-ok (match (sim-read fs nm ed ".write-failed")
+                         ((ReadOk bytes)
+                          (match (admf-decode bytes ed nm)
+                            ((res/Err _) nil)
+                            ((res/Ok r) (and (eq (writefailedrec-boot-known r) bk)
+                                             (equal (writefailedrec-boot-id r) bid)))))
+                         (_ nil))))
+      (if already-ok
+        (make-simfs (simfs-durable fs) (simfs-pending fs) (simfs-lost fs) (simfs-unreadable fs)
+                    (simfs-adapter-cls fs) (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs)
+                    (simfs-boot-id fs) dq (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                    0 (simfs-fail-write-at fs) (simfs-crash-after-op fs))
+        (let* ((wf-r (admf-encode (make-writefailedrec bk bid ed nm)))
+               (k (sim-key nm ed ".write-failed"))
+               (p1 (match wf-r ((res/Ok b) (put (simfs-pending fs) k b)) ((res/Err _) (simfs-pending fs))))
+               (d1 (match wf-r ((res/Ok b) (put (simfs-durable fs) k b)) ((res/Err _) (simfs-durable fs)))))
+          (make-simfs d1 p1 (del (simfs-lost fs) k) (simfs-unreadable fs) (simfs-adapter-cls fs)
+                      (simfs-strongest-cls fs) (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) dq
+                      (simfs-intent-quar fs) (simfs-flushes fs) (simfs-probes fs)
+                      0 (simfs-fail-write-at fs) (simfs-crash-after-op fs))))))
+
+  ;; Record a native destruction intent-flush quarantine (marker `.intent-failed-*` + intent-quar; on Web clears
+  ;; the fired flush fault without recording any intent quarantine).
+  (def- sim-record-intent-quar ((fs SimFs) (nm str) (ed str)) -> SimFs
+    (if (simfs-is-web fs)
+      (sim-clear-ff fs)
+      (let* ((iq (quar-mark (simfs-intent-quar fs) (ed-key nm ed)))
+             (bk (and (simfs-boot-known fs) (boot-id-valid-p (simfs-boot-id fs))))
+             (bid (if bk (simfs-boot-id fs) ""))
+             (fn-r (intent-failed-filename bk bid))
+             (p1 (match fn-r ((res/Ok fnm) (put (simfs-pending fs) (sim-key nm ed fnm) ""))
+                        ((res/Err _) (simfs-pending fs))))
+             (d1 (match fn-r ((res/Ok fnm) (put (simfs-durable fs) (sim-key nm ed fnm) ""))
+                        ((res/Err _) (simfs-durable fs)))))
+        (make-simfs d1 p1 (simfs-lost fs) (simfs-unreadable fs) (simfs-adapter-cls fs) (simfs-strongest-cls fs)
+                    (simfs-is-web fs) (simfs-boot-known fs) (simfs-boot-id fs) (simfs-data-quar fs) iq
+                    (simfs-flushes fs) (simfs-probes fs) 0 (simfs-fail-write-at fs) (simfs-crash-after-op fs)))))
+
+  ;; True iff any filename in files is an active native `.intent-failed-*` marker for current boot.
+  (def- any-intent-failed-active-p ((files (list str)) (bk bool) (bid str)) -> bool
+    (cond
+      ((null files) nil)
+      ((intent-failed-active-p (car files) bk bid) t)
+      (t (any-intent-failed-active-p (cdr files) bk bid))))
+
+  ;; Classify edition `<nm>/<ed>` inside fs.
+  (def sim-classify ((fs SimFs) (nm str) (ed str)) -> EdState
+    (classify-edition ed nm (sim-read fs nm ed ".destroying") (sim-read fs nm ed ".created")
+                      (sim-read fs nm ed ".stable") (sim-read fs nm ed "manifest.0")
+                      (sim-read fs nm ed "manifest.1") (sim-stat fs nm ed "log-1.adml") (sim-list fs nm ed)))
+
+  ;; Delete every file in files except `keep-fn` from `<nm>/<ed>/` (100% tail-recursive).
+  (def- sim-unlink-except ((fs SimFs) (nm str) (ed str) (files (list str)) (keep-fn str)) -> SimFs
+    (cond
+      ((null files) fs)
+      ((equal (car files) keep-fn) (sim-unlink-except fs nm ed (cdr files) keep-fn))
+      (t (sim-unlink-except (sim-unlink fs nm ed (car files)) nm ed (cdr files) keep-fn))))
+
+  ;; Remove all garbage files in every edition listed in eds (100% tail-recursive).
+  (def- remove-garbage-eds ((fs SimFs) (nm str) (eds (list str))) -> SimFs
+    (if (null eds)
+      fs
+      (let ((ed (car eds)))
+        (match (sim-list fs nm ed)
+          ((ListUnreadable) (remove-garbage-eds fs nm (cdr eds)))
+          ((ListOk fls) (remove-garbage-eds (sim-unlink-except fs nm ed fls "") nm (cdr eds)))))))
+
+  ;; Partition all editions under `nm` into (non-garbage-pairs . garbage-ids) (100% tail-recursive).
+  (def- partition-name-eds ((fs SimFs) (nm str) (eds (list str)) (non-g (list (pair str EdState)))
+                            (garb (list str))) -> (pair (list (pair str EdState)) (list str))
+    (if (null eds)
+      (cons (reverse non-g) (reverse garb))
+      (let* ((ed (car eds)) (st (sim-classify fs nm ed)))
+        (match st
+          ((EdGarbage) (partition-name-eds fs nm (cdr eds) non-g (cons ed garb)))
+          (_ (partition-name-eds fs nm (cdr eds) (cons (cons ed st) non-g) garb))))))
+
+  ;; Check whether any non-garbage edition is EdUnreadableMeta or blocking creation (stable/unstable/corrupt).
+  (def- create-check-existing ((ng (list (pair str EdState)))) -> (? StoreErr)
+    (if (null ng)
+      nil
+      (match (cdr (car ng))
+        ((EdUnreadableMeta) (StorePersistFailed))
+        ((EdDestroying _) (create-check-existing (cdr ng)))
+        (_ (StoreExists)))))
+
+  ;; Execute the 6-step edition creation protocol (storage design section 5.1) with name-level single-edition
+  ;; enforcement, upfront class check (`cls <= adapter-cls`, permitting weaker-class test fixtures) before mutating
+  ;; any destroying sibling, edition-scoped flushes, zero flushes/probes for `none`, and post-`.created` write errors
+  ;; translated to `StorePersistFailed`.
+  (def sim-create-edition ((fs SimFs) (nm str) (ed str) (mode i64) (cls i64) (heap-budget i64)
+                           (genesis-bytes str) (log1-bytes str) (slot0-bytes str))
+      -> (res/Result SimFs (pair SimFs StoreErr))
+    (cond
+      ((or (not (enc-name-valid-p nm)) (not (edition-id-valid-p ed)) (not (sg/durability-valid-p mode cls))
+           (fx< heap-budget 1) (fx> heap-budget (dbt/DB-U60-MAX)))
+       (res/Err (cons fs (StoreBadArg))))
+      ;; Step 1: check class BEFORE touching any existing destroying/garbage edition!
+      ((and (not (fx= mode (sg/DUR-MODE-NONE))) (fx> cls (simfs-adapter-cls fs)))
+       (res/Err (cons fs (StoreDurabilityUnavailable))))
+      (t
+       (let* ((eds (sim-editions-for-name fs nm))
+              (part (partition-name-eds fs nm eds nil nil))
+              (ng (car part))
+              (garb (cdr part))
+              (blk (if (any-unreadable-ed-p ng) (StorePersistFailed) (create-check-existing ng))))
+         (if (not (null blk))
+           (res/Err (cons fs blk))
+           ;; Finish any destroying edition(s) under nm first, then clean garbage and create ed.
+           (let ((clean-r (if (null ng)
+                            (res/Ok (remove-garbage-eds fs nm garb))
+                            (sim-destroy-name fs nm))))
+             (match clean-r
+               ((res/Err pr) (res/Err pr))
+               ((res/Ok f-cl) (sim-create-fresh f-cl nm ed mode cls heap-budget genesis-bytes log1-bytes
+                                                slot0-bytes)))))))))
+
+  ;; Steps 4-6 of creation after name-level preflight and cleanup succeeded.
+  (def- sim-create-fresh ((fs SimFs) (nm str) (ed str) (mode i64) (cls i64) (heap-budget i64)
+                          (genesis-bytes str) (log1-bytes str) (slot0-bytes str))
+      -> (res/Result SimFs (pair SimFs StoreErr))
+    (let* ((cre (make-creationrec mode cls heap-budget ed nm))
+           (mk-r (admk-encode cre))
+           (mt-r (admt-encode cre)))
+      (match mk-r
+        ((res/Err e) (res/Err (cons fs e)))
+        ((res/Ok mk-b)
+         (match mt-r
+           ((res/Err e) (res/Err (cons fs e)))
+           ((res/Ok mt-b)
+            (let ((f0 (if (fx= mode (sg/DUR-MODE-NONE)) fs (sim-inc-probe fs))))
+              (match (sim-write f0 nm ed "genesis.adms" genesis-bytes)
+                ((res/Err pr) (res/Err pr))
+                ((res/Ok f1)
+                 (match (sim-write f1 nm ed "log-1.adml" log1-bytes)
+                   ((res/Err pr) (res/Err pr))
+                   ((res/Ok f2)
+                    (match (sim-write f2 nm ed "manifest.0" slot0-bytes)
+                      ((res/Err pr) (res/Err pr))
+                      ((res/Ok f3)
+                       (match (sim-flush-data f3 nm ed mode)
+                         ((res/Err pr) (res/Err pr))
+                         ((res/Ok f4)
+                          ;; Step 5: write .created + creation barrier BEFORE .stable.
+                          (match (sim-write f4 nm ed ".created" mk-b)
+                            ((res/Err pr) (res/Err pr))
+                            ((res/Ok f5)
+                             (match (sim-flush-data f5 nm ed mode)
+                               ((res/Err pr) (res/Err pr))
+                               ((res/Ok f6)
+                                ;; Step 6: write .stable (any failure after .created reports persist-failed) + flush.
+                                (match (sim-write f6 nm ed ".stable" mt-b)
+                                  ((res/Err pr) (res/Err (cons (car pr) (StorePersistFailed))))
+                                  ((res/Ok f7)
+                                   (match (sim-flush-data f7 nm ed mode)
+                                     ((res/Err pr) (res/Err pr))
+                                     ((res/Ok f8) (res/Ok f8))))))))))))))))))))))))
+
+  ;; Run real `sg/admn-select` on manifest.0 and manifest.1 and verify mode, class, and heap-budget agree with rec
+  ;; (storage design section 5.2 step 3).
+  (def- sim-slot-matches-rec-p ((fs SimFs) (nm str) (ed str) (rec CreationRec)) -> bool
+    (let ((s0 (match (sim-read fs nm ed "manifest.0") ((ReadOk b) b) (_ "")))
+          (s1 (match (sim-read fs nm ed "manifest.1") ((ReadOk b) b) (_ ""))))
+      (match (sg/admn-select s0 s1)
+        ((res/Err _) nil)
+        ((res/Ok pick)
+         (let ((m (sg/slotpick-manifest pick)))
+           (and (fx= (sg/manifest-dur-mode m) (creationrec-mode rec))
+                (fx= (sg/manifest-dur-class m) (creationrec-cls rec))
+                (fx= (sg/manifest-heap-budget m) (creationrec-heap-budget rec))))))))
+
+  ;; True iff any pair in ng has state EdUnreadableMeta.
+  (def- any-unreadable-ed-p ((ng (list (pair str EdState)))) -> bool
+    (cond
+      ((null ng) nil)
+      ((match (cdr (car ng)) ((EdUnreadableMeta) t) (_ nil)) t)
+      (t (any-unreadable-ed-p (cdr ng)))))
+
+  ;; Execute the name-level edition open protocol (storage design section 5.2): enforces single non-garbage edition
+  ;; ("At most one"), checks destroying class BEFORE read-only short-circuit, runs real sg/admn-select, probes
+  ;; non-`none` adapters, gates `none` past data-quarantine, flushes invalid `.stable` unlink before writing `.stable`,
+  ;; deletes stale different-boot `.write-failed` on BOTH stable and unstable paths, and mutates nothing on RO opens.
+  (def sim-open-name ((fs SimFs) (nm str) (read-only-req bool) (require-writable bool))
+      -> (res/Result SimOpenRes (pair SimFs StoreErr))
+    (if (or (not (enc-name-valid-p nm)) (and read-only-req require-writable))
+      (res/Err (cons fs (StoreBadArg)))
+      (let* ((eds (sim-editions-for-name fs nm))
+             (part (partition-name-eds fs nm eds nil nil))
+             (ng (car part))
+             (garb (cdr part)))
+        (cond
+          ((any-unreadable-ed-p ng) (res/Err (cons fs (StorePersistFailed))))
+          ((null ng)
+           (if read-only-req
+             (res/Err (cons fs (StoreNotFound)))
+             (res/Err (cons (remove-garbage-eds fs nm garb) (StoreNotFound)))))
+          ((not (null (cdr ng))) (res/Err (cons fs (StoreCorrupt))))
+          (t (let ((ed (car (car ng))) (st (cdr (car ng))))
+               (match st
+                 ((EdUnreadableMeta) (res/Err (cons fs (StorePersistFailed))))
+                 ((EdGarbage) (res/Err (cons fs (StoreNotFound))))
+                 ((EdCorrupt) (res/Err (cons fs (StoreCorrupt))))
+                 ((EdDestroying dr)
+                  ;; Check durability class FIRST (even when read-only-req=t, section 5.2 step 2 & S9)!
+                  ;; An eligible read-only open refuses to mutate (StoreDurabilityUnavailable); an eligible writable
+                  ;; open delegates to sim-destroy-name (counting a single durability probe for the whole open).
+                  (let* ((m (destroyrec-mode dr))
+                         (c (destroyrec-cls dr))
+                         (is-none (fx= m (sg/DUR-MODE-NONE))))
+                    (cond
+                      ((and (not is-none) (fx> c (simfs-adapter-cls fs)))
+                       (res/Err (cons (sim-inc-probe fs) (StoreDurabilityUnavailable))))
+                      (read-only-req
+                       (res/Err (cons (if is-none fs (sim-inc-probe fs)) (StoreDurabilityUnavailable))))
+                      (t (match (sim-destroy-name fs nm)
+                           ((res/Err pr) (res/Err pr))
+                           ((res/Ok f-cl) (res/Err (cons f-cl (StoreNotFound)))))))))
+                 ((EdStable rec) (sim-open-live fs nm ed rec t garb read-only-req require-writable))
+                 ((EdUnstable rec) (sim-open-live fs nm ed rec nil garb read-only-req require-writable)))))))))
+
+  ;; Pure read-only section 5.2 step-4 gate check for an EdUnstable edition (no disk writes, no probe increment):
+  ;; returns nil if slot metadata mismatches rec, adapter class is weaker than rec, or edition is data-quarantined.
+  (def sim-can-stabilize-unstable-p ((fs SimFs) (nm str) (ed str) (rec CreationRec)) -> bool
+    (if (not (sim-slot-matches-rec-p fs nm ed rec))
+      nil
+      (let* ((mode (creationrec-mode rec))
+             (cls (creationrec-cls rec))
+             (is-none (fx= mode (sg/DUR-MODE-NONE)))
+             (weaker (and (not is-none) (fx> cls (simfs-adapter-cls fs))))
+             (wf-rv (sim-read fs nm ed ".write-failed"))
+             (quar (and (not is-none)
+                        (or (quar-has-p (simfs-data-quar fs) (ed-key nm ed))
+                            (write-failed-quarantined-p wf-rv ed nm
+                                                        (and (not (simfs-is-web fs)) (simfs-boot-known fs))
+                                                        (simfs-boot-id fs))))))
+        (and (not weaker) (not quar)))))
+
+  ;; Complete opening a stable or unstable edition with creation record rec.
+  (def- sim-open-live ((fs SimFs) (nm str) (ed str) (rec CreationRec) (is-stable bool) (garb (list str))
+                       (read-only-req bool) (require-writable bool))
+      -> (res/Result SimOpenRes (pair SimFs StoreErr))
+    (if (not (sim-slot-matches-rec-p fs nm ed rec))
+      (res/Err (cons fs (StoreCorrupt)))
+      (let* ((mode (creationrec-mode rec))
+             (cls (creationrec-cls rec))
+             (is-none (fx= mode (sg/DUR-MODE-NONE)))
+             (fp (if is-none fs (sim-inc-probe fs)))
+             (weaker (and (not is-none) (fx> cls (simfs-adapter-cls fp))))
+             (wf-rv (sim-read fp nm ed ".write-failed"))
+             (quar (and (not is-none)
+                        (or (quar-has-p (simfs-data-quar fp) (ed-key nm ed))
+                            (write-failed-quarantined-p wf-rv ed nm
+                                                        (and (not (simfs-is-web fp)) (simfs-boot-known fp))
+                                                        (simfs-boot-id fp))))))
+        (cond
+          ((and (not is-stable) (or read-only-req weaker quar))
+           (res/Err (cons fp (StoreDurabilityUnavailable))))
+          (read-only-req (res/Ok (make-simopenres fp nil (or weaker quar) ed)))
+          ((or weaker quar)
+           (if require-writable
+             (res/Err (cons fp (StoreDurabilityUnavailable)))
+             (res/Ok (make-simopenres fp nil t ed))))
+          ;; Abrupt step-boundary crash BEFORE creation barrier never converts into degraded Ok:
+          ((and (not is-none) (fx= (simfs-crash-after-op fp) 1))
+           (res/Err (cons (sim-set-crash-after fp 0) (StorePersistFailed))))
+          ;; Step 6: creation barrier; if unstable, unlink invalid .stable (+ flush), write .stable (+ flush);
+          ;; then delete any stale different-boot .write-failed and remove garbage editions!
+          (t (match (sim-flush-data fp nm ed mode)
+               ((res/Err pr)
+                (if is-stable
+                  (if require-writable
+                    (res/Err pr)
+                    (res/Ok (make-simopenres (car pr) nil t ed)))
+                  (res/Err pr)))
+               ((res/Ok f1)
+                (if is-stable
+                  (let* ((f2 (match wf-rv ((ReadAbsent) f1) (_ (sim-unlink f1 nm ed ".write-failed"))))
+                         (f3 (remove-garbage-eds f2 nm garb)))
+                    (res/Ok (make-simopenres f3 t nil ed)))
+                  (sim-stabilize-unstable f1 nm ed rec wf-rv garb)))))))))
+
+  ;; Stabilize an unstable edition after its creation barrier succeeded (section 5.2 step 6):
+  ;; unlinks invalid `.stable` + flushes the unlink, writes fresh `.stable` + flushes, then deletes stale
+  ;; different-boot `.write-failed` and removes garbage editions.
+  (def- sim-stabilize-unstable ((f1 SimFs) (nm str) (ed str) (rec CreationRec) (wf-rv ReadVal) (garb (list str)))
+      -> (res/Result SimOpenRes (pair SimFs StoreErr))
+    (let* ((mode (creationrec-mode rec))
+           (stb-rv (sim-read f1 nm ed ".stable"))
+           (unlink-r (match stb-rv
+                       ((ReadOk _)
+                        (match (sim-unlink-step f1 nm ed ".stable")
+                          ((res/Err pr) (res/Err pr))
+                          ((res/Ok fu) (sim-flush-data fu nm ed mode))))
+                       (_ (res/Ok f1)))))
+      (match unlink-r
+        ((res/Err pr) (res/Err pr))
+        ((res/Ok f2)
+         (match (admt-encode rec)
+           ((res/Err e) (res/Err (cons f2 e)))
+           ((res/Ok mt-b)
+            (match (sim-write f2 nm ed ".stable" mt-b)
+              ((res/Err pr) (res/Err (cons (car pr) (StorePersistFailed))))
+              ((res/Ok f3)
+               (match (sim-flush-data f3 nm ed mode)
+                 ((res/Err pr) (res/Err pr))
+                 ((res/Ok f4)
+                  (let* ((f5 (match wf-rv ((ReadAbsent) f4) (_ (sim-unlink f4 nm ed ".write-failed"))))
+                         (f6 (remove-garbage-eds f5 nm garb)))
+                    (res/Ok (make-simopenres f6 t nil ed)))))))))))))
+
+  ;; Preflight record for one non-garbage edition during name-level destruction (section 5.3 step 2).
+  (struct DestPlan (ed str) (already-dest bool) (gate GateSpec))
+
+  ;; Step 2a: resolve destroy-gate-class for every non-garbage edition; records unreadable `.destroying` in
+  ;; had-unr without aborting early so sibling durability classes are still checked first (section 5.3 step 2).
+  (def- build-dest-plans ((fs SimFs) (nm str) (ng (list (pair str EdState))) (acc (list DestPlan)) (had-unr bool))
+      -> (res/Result (pair (list DestPlan) bool) StoreErr)
+    (if (null ng)
+      (res/Ok (cons (reverse acc) had-unr))
+      (let* ((ed (car (car ng)))
+             (st (cdr (car ng)))
+             (already (match st ((EdDestroying _) t) (_ nil)))
+             (gr (destroy-gate-class ed nm (simfs-adapter-cls fs) (simfs-strongest-cls fs)
+                                     (sim-read fs nm ed ".destroying") (sim-read fs nm ed ".created")
+                                     (sim-read fs nm ed ".stable") (sim-read fs nm ed "manifest.0")
+                                     (sim-read fs nm ed "manifest.1"))))
+        (match gr
+          ((res/Err e)
+           (match e
+             ((StorePersistFailed) (build-dest-plans fs nm (cdr ng) acc t))
+             (_ (res/Err e))))
+          ((res/Ok g) (build-dest-plans fs nm (cdr ng) (cons (make-destplan ed already g) acc) had-unr))))))
+
+  ;; True iff any plan in plans requires a non-`none` durability probe.
+  (def- plans-need-probe-p ((ps (list DestPlan))) -> bool
+    (cond
+      ((null ps) nil)
+      ((not (fx= (gatespec-mode (destplan-gate (car ps))) (sg/DUR-MODE-NONE))) t)
+      (t (plans-need-probe-p (cdr ps)))))
+
+  ;; Step 2b: check durability class compatibility across ALL plans BEFORE native intent quarantine (section 5.3).
+  (def- plans-check-class ((fs SimFs) (ps (list DestPlan))) -> (? StoreErr)
+    (if (null ps)
+      nil
+      (let* ((g (destplan-gate (car ps)))
+             (m (gatespec-mode g))
+             (c (gatespec-cls g)))
+        (if (and (not (fx= m (sg/DUR-MODE-NONE))) (fx> c (simfs-adapter-cls fs)))
+          (StoreDurabilityUnavailable)
+          (plans-check-class fs (cdr ps))))))
+
+  ;; Step 2c: check native intent quarantine across ALL already-destroying plans BEFORE writing any sibling intent.
+  (def- plans-check-intent-quar ((fs SimFs) (nm str) (ps (list DestPlan))) -> (? StoreErr)
+    (if (or (null ps) (simfs-is-web fs))
+      nil
+      (let* ((p (car ps))
+             (ed (destplan-ed p))
+             (m (gatespec-mode (destplan-gate p))))
+        (if (and (destplan-already-dest p) (not (fx= m (sg/DUR-MODE-NONE)))
+                 (or (quar-has-p (simfs-intent-quar fs) (ed-key nm ed))
+                     (match (sim-list fs nm ed)
+                       ((ListUnreadable) t)
+                       ((ListOk fls) (any-intent-failed-active-p fls (simfs-boot-known fs) (simfs-boot-id fs))))))
+          (StorePersistFailed)
+          (plans-check-intent-quar fs nm (cdr ps))))))
+
+  ;; Step 3: write and flush fresh `.destroying` for every non-destroying plan (flushing invalid `.destroying` unlink
+  ;; first WITHOUT intent quarantine on failure; Web flush failure best-effort unlinks `.destroying` and clears fault).
+  (def- plans-write-intents ((fs SimFs) (nm str) (ps (list DestPlan))) -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (null ps)
+      (res/Ok fs)
+      (let* ((p (car ps))
+             (ed (destplan-ed p))
+             (g (destplan-gate p))
+             (gm (gatespec-mode g))
+             (gc (gatespec-cls g)))
+        (if (destplan-already-dest p)
+          (plans-write-intents fs nm (cdr ps))
+          ;; If an invalid `.destroying` exists, unlink it and flush BEFORE writing the fresh `.destroying`
+          ;; (pre-intent unlink flush failure returns persist-failed without writing `.intent-failed-*`, section 5.3).
+          (let* ((drv (sim-read fs nm ed ".destroying"))
+                 (ul-r (match drv
+                         ((ReadOk _)
+                          (match (sim-unlink-step fs nm ed ".destroying")
+                            ((res/Err pr) (res/Err pr))
+                            ((res/Ok fu) (sim-flush-ed fu nm ed gm))))
+                         (_ (res/Ok fs)))))
+            (match ul-r
+              ((res/Err pr) (res/Err pr))
+              ((res/Ok f1)
+               (match (admd-encode (make-destroyrec gm gc ed nm))
+                 ((res/Err e) (res/Err (cons f1 e)))
+                 ((res/Ok md-b)
+                  (match (sim-write f1 nm ed ".destroying" md-b)
+                    ((res/Err pr) (res/Err pr))
+                    ((res/Ok f2)
+                     (match (if (and (not (fx= gm (sg/DUR-MODE-NONE))) (fx= (simfs-crash-after-op f2) 1))
+                              (res/Err (cons (sim-set-crash-after f2 0) (StorePersistFailed)))
+                              (match (sim-flush-ed f2 nm ed gm)
+                                ((res/Ok f3) (res/Ok f3))
+                                ((res/Err pr)
+                                 (if (simfs-is-web (car pr))
+                                   (res/Err (cons (sim-clear-ff (sim-unlink (car pr) nm ed ".destroying")) (cdr pr)))
+                                   (res/Err (cons (sim-record-intent-quar (car pr) nm ed) (cdr pr)))))))
+                       ((res/Err pr) (res/Err pr))
+                       ((res/Ok f3) (plans-write-intents f3 nm (cdr ps)))))))))))))))
+
+  ;; Crash-steppable unlink of `.created` first (when present), followed by all other entries except `.destroying`
+  ;; (storage design section 5: `.created` is deleted first while `.destroying` stands).
+  (def- unlink-dest-files-step ((fs SimFs) (nm str) (ed str) (files (list str)))
+      -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (list-mem-p files ".created")
+      (match (sim-unlink-step fs nm ed ".created")
+        ((res/Err pr) (res/Err pr))
+        ((res/Ok f1) (sim-unlink-except-step f1 nm ed (list-rm-loop files ".created" nil) ".destroying")))
+      (sim-unlink-except-step fs nm ed files ".destroying")))
+
+  ;; Step 4: finish destruction of every planned edition (inherited destruction barrier -> crash-steppable unlink of
+  ;; `.created` then remaining files except `.destroying` -> flush edition dir BEFORE unlinking `.destroying` ->
+  ;; unlink `.destroying` -> flush).
+  (def- plans-finish-dest ((fs SimFs) (nm str) (ps (list DestPlan))) -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (null ps)
+      (res/Ok fs)
+      (let* ((p (car ps))
+             (ed (destplan-ed p))
+             (gm (gatespec-mode (destplan-gate p)))
+             (bar-r (if (destplan-already-dest p)
+                      (sim-flush-intent fs nm ed gm)
+                      (res/Ok fs))))
+        (match bar-r
+          ((res/Err pr) (res/Err pr))
+          ((res/Ok f3)
+           (match (sim-list f3 nm ed)
+             ((ListUnreadable) (res/Err (cons f3 (StorePersistFailed))))
+             ((ListOk fls)
+              (match (unlink-dest-files-step f3 nm ed fls)
+                ((res/Err pr) (res/Err pr))
+                ((res/Ok f4)
+                 (match (sim-flush-intent f4 nm ed gm)
+                   ((res/Err pr) (res/Err pr))
+                   ((res/Ok f5)
+                    (match (sim-unlink-step f5 nm ed ".destroying")
+                      ((res/Err pr) (res/Err pr))
+                      ((res/Ok f6)
+                       (match (sim-flush-ed f6 nm ed gm)
+                         ((res/Err pr) (res/Err pr))
+                         ((res/Ok f7) (plans-finish-dest f7 nm (cdr ps)))))))))))))))))
+
+  ;; Execute the name-level multi-edition destruction protocol (storage design section 5.3):
+  ;; - `.write-failed` NEVER blocks destroy;
+  ;; - preflight resolves every edition's gate, checks class across all resolved editions BEFORE failing on
+  ;;   unreadable `.destroying` or native intent quarantine BEFORE mutating any sibling;
+  ;; - pre-intent invalid-`.destroying` unlink flush failure writes NO `.intent-failed-*`;
+  ;; - Web flush failures clear the fired fault without intent quarantine; native failures record `.intent-failed-*`.
+  (def sim-destroy-name ((fs SimFs) (nm str)) -> (res/Result SimFs (pair SimFs StoreErr))
+    (if (not (enc-name-valid-p nm))
+      (res/Err (cons fs (StoreBadArg)))
+      (let* ((eds (sim-editions-for-name fs nm))
+             (part (partition-name-eds fs nm eds nil nil))
+             (ng (car part))
+             (garb (cdr part)))
+        (if (null ng)
+          (res/Ok (remove-garbage-eds fs nm garb))
+          (match (build-dest-plans fs nm ng nil nil)
+            ((res/Err e) (res/Err (cons fs e)))
+            ((res/Ok pr-p)
+             (let* ((plans (car pr-p))
+                    (had-unr (cdr pr-p))
+                    (fp (if (plans-need-probe-p plans) (sim-inc-probe fs) fs))
+                    (cls-err (plans-check-class fp plans)))
+               (cond
+                 ((not (null cls-err)) (res/Err (cons fp cls-err)))
+                 (had-unr (res/Err (cons fp (StorePersistFailed))))
+                 (t (let ((iq-err (plans-check-intent-quar fp nm plans)))
+                      (if (not (null iq-err))
+                        (res/Err (cons fp iq-err))
+                        (match (plans-write-intents fp nm plans)
+                          ((res/Err pr) (res/Err pr))
+                          ((res/Ok f-int)
+                           (match (plans-finish-dest f-int nm plans)
+                             ((res/Err pr) (res/Err pr))
+                             ((res/Ok f-done) (res/Ok (remove-garbage-eds f-done nm garb)))))))))))))))))
+)

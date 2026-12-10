@@ -1,0 +1,1350 @@
+;;; tests/acr/t36_acr_h2.aln -- Comprehensive RFC 9113 HTTP/2 + RFC 7541 HPACK test suite
+;;; Verifies HPACK static/dynamic/integer/Huffman RFC 7541 vectors, framing & protocol error
+;;; rejection (GOAWAY/RST_STREAM), 16-stream non-HOL-blocking multiplexing with out-of-order
+;;; completion, >100 KiB WINDOW_UPDATE flow control, PING/PONG, RST_STREAM, and graceful GOAWAY,
+;;; plus raw-socket and scripted fake-peer regressions for every adversarial review finding
+;;; (header validation, content-length/trailers, concurrency limits, body bounds, fd closing,
+;;; idle streams, reset tracking, window overflow, preface SETTINGS, PING correlation, shutdown).
+
+(import acr_net :as net)
+(import acr_h2 :as h2)
+
+;; Abort with a diagnostic message if ok is nil.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t36_acr_h2 FAIL: " label))))
+
+;; Parse one ASCII hex nibble character into 0..15.
+(def- hex-nibble ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t 0)))
+
+;; Convert an even-length hex string into raw bytes.
+(def- hex-to-bytes-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((hi (hex-nibble (byte s i)))
+          (lo (hex-nibble (byte s (fx+ i 1)))))
+      (hex-to-bytes-loop s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc)))))
+
+;; Decode hex literal string s into a raw byte string.
+(def- hex-bytes ((s str)) -> str
+  (hex-to-bytes-loop s 0 (len s) nil))
+
+;; Build a deterministic byte string containing all 256 byte values 0..255.
+(def- all-256-bytes-loop ((i i64) (acc (list str))) -> str
+  (if (fx>= i 256)
+    (bytes-concat (reverse acc))
+    (all-256-bytes-loop (fx+ i 1) (cons (bytes-byte i) acc))))
+
+;; Repeat string chunk k times via bytes-concat.
+(def- repeat-str-loop ((chunk str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (bytes-concat acc)
+    (repeat-str-loop chunk (fx- k 1) (cons chunk acc))))
+
+;; -----------------------------------------------------------------------------
+;; 1. HPACK Unit Tests (RFC 7541 Appendix C Vectors, Huffman, Eviction, Overflow)
+;; -----------------------------------------------------------------------------
+
+;; Test RFC 7541 integer coding, Huffman codec, static/dynamic table, and eviction.
+(def- test-hpack () -> bool
+  ;; C.1.1: 10 with 5-bit prefix -> 0x0a
+  (let ((e1 (h2/acr-h2-hpack-int-encode 10 0 5)))
+    (check "hpack int C.1.1 encode" (equal e1 (hex-bytes "0a")))
+    (match (h2/acr-h2-hpack-int-decode e1 0 5)
+      ((h2/HpackIntOk v p) (check "hpack int C.1.1 decode" (and (fx= v 10) (fx= p 1))))
+      (_ (check "hpack int C.1.1 decode" nil))))
+
+  ;; C.1.2: 1337 with 5-bit prefix -> 0x1f 0x9a 0x0a
+  (let ((e2 (h2/acr-h2-hpack-int-encode 1337 0 5)))
+    (check "hpack int C.1.2 encode" (equal e2 (hex-bytes "1f9a0a")))
+    (match (h2/acr-h2-hpack-int-decode e2 0 5)
+      ((h2/HpackIntOk v p) (check "hpack int C.1.2 decode" (and (fx= v 1337) (fx= p 3))))
+      (_ (check "hpack int C.1.2 decode" nil))))
+
+  ;; C.1.3: 42 with 8-bit prefix -> 0x2a
+  (let ((e3 (h2/acr-h2-hpack-int-encode 42 0 8)))
+    (check "hpack int C.1.3 encode" (equal e3 (hex-bytes "2a")))
+    (match (h2/acr-h2-hpack-int-decode e3 0 8)
+      ((h2/HpackIntOk v p) (check "hpack int C.1.3 decode" (and (fx= v 42) (fx= p 1))))
+      (_ (check "hpack int C.1.3 decode" nil))))
+
+  ;; Integer overflow & truncation rejection
+  (match (h2/acr-h2-hpack-int-decode (hex-bytes "1fffffffffff7f") 0 5)
+    ((h2/HpackIntErr _) (check "hpack int overflow rejected" t))
+    (_ (check "hpack int overflow rejected" nil)))
+  (match (h2/acr-h2-hpack-int-decode (hex-bytes "1f80") 0 5)
+    ((h2/HpackIntErr _) (check "hpack int truncated rejected" t))
+    (_ (check "hpack int truncated rejected" nil)))
+
+  ;; RFC 7541 Appendix B/C Huffman vectors (encode & decode)
+  (check "huff C.4.1 www.example.com enc"
+    (equal (h2/acr-h2-huffman-encode "www.example.com") (hex-bytes "f1e3c2e5f23a6ba0ab90f4ff")))
+  (check "huff C.4.1 www.example.com dec"
+    (equal (h2/acr-h2-huffman-decode (hex-bytes "f1e3c2e5f23a6ba0ab90f4ff")) "www.example.com"))
+  (check "huff C.4.2 no-cache enc"
+    (equal (h2/acr-h2-huffman-encode "no-cache") (hex-bytes "a8eb10649cbf")))
+  (check "huff C.4.2 no-cache dec"
+    (equal (h2/acr-h2-huffman-decode (hex-bytes "a8eb10649cbf")) "no-cache"))
+  (check "huff C.4.3 custom-key enc"
+    (equal (h2/acr-h2-huffman-encode "custom-key") (hex-bytes "25a849e95ba97d7f")))
+  (check "huff C.4.3 custom-value enc"
+    (equal (h2/acr-h2-huffman-encode "custom-value") (hex-bytes "25a849e95bb8e8b4bf")))
+  (check "huff C.6.1 https://www.example.com enc"
+    (equal (h2/acr-h2-huffman-encode "https://www.example.com")
+           (hex-bytes "9d29ad171863c78f0b97c8e9ae82ae43d3")))
+  (check "huff C.6.1 https://www.example.com dec"
+    (equal (h2/acr-h2-huffman-decode (hex-bytes "9d29ad171863c78f0b97c8e9ae82ae43d3"))
+           "https://www.example.com"))
+
+  ;; All 256 byte values round-trip through Huffman encode/decode
+  (let* ((all256 (all-256-bytes-loop 0 nil))
+         (enc256 (h2/acr-h2-huffman-encode all256))
+         (dec256 (h2/acr-h2-huffman-decode enc256)))
+    (check "huff all 256 bytes roundtrip" (equal dec256 all256)))
+
+  ;; Invalid Huffman padding & EOS rejection
+  (check "huff bad zero padding rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "f1e3c2e5f23a6ba0ab90f4fe"))))
+  (check "huff >7 bit padding rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "ff"))))
+  (check "huff EOS symbol rejected" (null (h2/acr-h2-huffman-decode (hex-bytes "ffffffff"))))
+
+  ;; RFC 7541 C.4.1 / C.4.2 / C.4.3 Request Examples with Huffman Coding
+  (let ((ctx0 (h2/acr-h2-hpack-new 4096))
+        (c41 (hex-bytes "828684418cf1e3c2e5f23a6ba0ab90f4ff"))
+        (c42 (hex-bytes "828684be5886a8eb10649cbf"))
+        (c43 (hex-bytes "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")))
+    (match (h2/acr-h2-hpack-decode ctx0 c41)
+      ((h2/HpackOk h1 ctx1)
+       (check "hpack C.4.1 headers"
+         (equal h1 (list (cons ":method" "GET") (cons ":scheme" "http")
+                         (cons ":path" "/") (cons ":authority" "www.example.com"))))
+       (check "hpack C.4.1 dyn size" (fx= (h2/hpackctx-size ctx1) 57))
+       (match (h2/acr-h2-hpack-decode ctx1 c42)
+         ((h2/HpackOk h2l ctx2)
+          (check "hpack C.4.2 headers"
+            (equal h2l (list (cons ":method" "GET") (cons ":scheme" "http")
+                             (cons ":path" "/") (cons ":authority" "www.example.com")
+                             (cons "cache-control" "no-cache"))))
+          (check "hpack C.4.2 dyn size" (fx= (h2/hpackctx-size ctx2) 110))
+          (match (h2/acr-h2-hpack-decode ctx2 c43)
+            ((h2/HpackOk h3 ctx3)
+             (check "hpack C.4.3 headers"
+               (equal h3 (list (cons ":method" "GET") (cons ":scheme" "https")
+                               (cons ":path" "/index.html") (cons ":authority" "www.example.com")
+                               (cons "custom-key" "custom-value"))))
+             (check "hpack C.4.3 dyn size" (fx= (h2/hpackctx-size ctx3) 164)))
+            (_ (check "hpack C.4.3 decode" nil))))
+         (_ (check "hpack C.4.2 decode" nil))))
+      (_ (check "hpack C.4.1 decode" nil))))
+
+  ;; Dynamic table eviction with max-size = 100
+  (let* ((ectx0 (h2/acr-h2-hpack-new 100))
+         ;; entry1: "x-a" (3) + "1234567890" (10) + 32 = 45
+         ;; entry2: "x-b" (3) + "1234567890" (10) + 32 = 45 -> total 90
+         ;; entry3: "x-c" (3) + "1234567890" (10) + 32 = 45 -> evicts entry1, total 90
+         (enc1 (h2/acr-h2-hpack-encode ectx0
+                 (list (cons "x-a" "1234567890")
+                       (cons "x-b" "1234567890")
+                       (cons "x-c" "1234567890"))
+                 t))
+         (wire1 (car enc1))
+         (ectx1 (cdr enc1)))
+    (check "hpack eviction size == 90" (fx= (h2/hpackctx-size ectx1) 90))
+    (check "hpack eviction len == 2" (fx= (len (h2/hpackctx-entries ectx1)) 2))
+    (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 100) wire1)
+      ((h2/HpackOk dec1 dctx1)
+       (check "hpack eviction decode headers"
+         (equal dec1 (list (cons "x-a" "1234567890")
+                           (cons "x-b" "1234567890")
+                           (cons "x-c" "1234567890"))))
+       (check "hpack eviction decoder size == 90" (fx= (h2/hpackctx-size dctx1) 90)))
+      (_ (check "hpack eviction decode" nil))))
+
+  ;; Dynamic table size update after header field must fail, and > proto-max must fail
+  (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 256) (hex-bytes "8220"))
+    ((h2/HpackErr _) (check "hpack size update after header rejected" t))
+    (_ (check "hpack size update after header rejected" nil)))
+  (match (h2/acr-h2-hpack-decode (h2/acr-h2-hpack-new 256) (hex-bytes "3fe201"))
+    ((h2/HpackErr _) (check "hpack size update > proto-max rejected" t))
+    (_ (check "hpack size update > proto-max rejected" nil)))
+
+  ;; Peer shrinking SETTINGS_HEADER_TABLE_SIZE makes the encoder emit a size update (RFC 7541 4.2)
+  (let* ((ectx (h2/acr-h2-hpack-new 4096))
+         (dctx (h2/acr-h2-hpack-new 4096))
+         (e1 (h2/acr-h2-hpack-encode ectx (list (cons "x-keep" "v1")) nil))
+         (d1 (h2/acr-h2-hpack-decode dctx (car e1)))
+         (shr (h2/acr-h2-hpack-set-proto-max (cdr e1) 0))
+         (e2 (h2/acr-h2-hpack-encode shr (list (cons "x-keep" "v1")) nil))
+         (e3 (h2/acr-h2-hpack-encode (cdr e2) (list (cons "x-keep" "v1")) nil)))
+    (check "hpack shrink evicts encoder table" (fx= (h2/hpackctx-size shr) 0))
+    (check "hpack shrink emits 0x20 size update" (fx= (byte (car e2) 0) 32))
+    (check "hpack size update emitted only once" (not (fx= (byte (car e3) 0) 32)))
+    (match d1
+      ((h2/HpackOk _h dctx1)
+       (match (h2/acr-h2-hpack-decode dctx1 (car e2))
+         ((h2/HpackOk h2l dctx2)
+          (check "hpack shrink decode headers" (equal h2l (list (cons "x-keep" "v1"))))
+          (check "hpack decoder table emptied" (fx= (h2/hpackctx-size dctx2) 0))
+          (check "hpack decoder max-size 0" (fx= (h2/hpackctx-max-size dctx2) 0)))
+         (_ (check "hpack shrink decode" nil))))
+      (_ (check "hpack pre-shrink decode" nil))))
+  t)
+
+;; -----------------------------------------------------------------------------
+;; 2. RFC 9113 Framing & Protocol Validation Unit Tests
+;; -----------------------------------------------------------------------------
+
+;; Test frame header encode/decode, reserved bit masking, and strict protocol error rejection.
+(def- test-framing () -> bool
+  ;; Exact 9-byte header + reserved bit masked on stream ID
+  (let ((w (h2/acr-h2-encode-frame 0 1 2147483653 "hello")))
+    (check "frame wire len 9+5" (fx= (len w) 14))
+    (match (h2/acr-h2-decode-frame w 16384)
+      ((h2/H2FrameOk f rest)
+       (check "frame ftype DATA" (fx= (h2/h2frame-ftype f) 0))
+       (check "frame flags END_STREAM" (fx= (h2/h2frame-flags f) 1))
+       (check "frame sid masked to 5" (fx= (h2/h2frame-stream-id f) 5))
+       (check "frame payload" (equal (h2/h2frame-payload f) "hello"))
+       (check "frame rest empty" (equal rest "")))
+      (_ (check "frame decode ok" nil))))
+
+  ;; MAX_FRAME_SIZE enforcement -> FRAME_SIZE_ERROR (6)
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 0 0 1 "0123456789") 8)
+    ((h2/H2FrameErr code _) (check "max frame size error code 6" (fx= code 6)))
+    (_ (check "max frame size rejected" nil)))
+
+  ;; Invalid stream IDs -> PROTOCOL_ERROR (1)
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 0 0 0 "x") 16384)
+    ((h2/H2FrameErr code _) (check "DATA on stream 0 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "DATA on stream 0 rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 1 4 0 "") 16384)
+    ((h2/H2FrameErr code _) (check "HEADERS on stream 0 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "HEADERS on stream 0 rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 4 0 1 "") 16384)
+    ((h2/H2FrameErr code _) (check "SETTINGS on stream 1 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "SETTINGS on stream 1 rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 6 0 1 "12345678") 16384)
+    ((h2/H2FrameErr code _) (check "PING on stream 1 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "PING on stream 1 rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 7 0 1 "12345678") 16384)
+    ((h2/H2FrameErr code _) (check "GOAWAY on stream 1 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "GOAWAY on stream 1 rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 9 4 0 "") 16384)
+    ((h2/H2FrameErr code _) (check "CONTINUATION on stream 0 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "CONTINUATION on stream 0 rejected" nil)))
+
+  ;; WINDOW_UPDATE increment == 0 -> PROTOCOL_ERROR (1)
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-frame-window-update 0 0) 16384)
+    ((h2/H2FrameErr code _) (check "WINDOW_UPDATE 0 -> PROTOCOL_ERROR" (fx= code 1)))
+    (_ (check "WINDOW_UPDATE 0 rejected" nil)))
+
+  ;; Frame size errors for SETTINGS ACK, PING, RST_STREAM
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 4 1 0 "123456") 16384)
+    ((h2/H2FrameErr code _) (check "SETTINGS ACK non-empty -> FRAME_SIZE_ERROR" (fx= code 6)))
+    (_ (check "SETTINGS ACK non-empty rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 6 0 0 "1234") 16384)
+    ((h2/H2FrameErr code _) (check "PING len != 8 -> FRAME_SIZE_ERROR" (fx= code 6)))
+    (_ (check "PING len != 8 rejected" nil)))
+  (match (h2/acr-h2-decode-frame (h2/acr-h2-encode-frame 3 0 1 "12") 16384)
+    ((h2/H2FrameErr code _) (check "RST_STREAM len != 4 -> FRAME_SIZE_ERROR" (fx= code 6)))
+    (_ (check "RST_STREAM len != 4 rejected" nil)))
+  t)
+
+;; -----------------------------------------------------------------------------
+;; 3. Multiplexed Server Handler & Live End-to-End Integration Tests
+;; -----------------------------------------------------------------------------
+
+;; Test HTTP/2 server handler supporting /slow, /fast/*, /echo, and /large-download.
+(def- test-h2-handler ((req h2/H2ReqMap)) -> h2/H2RespMap !actors
+  (let ((path (h2/acr-h2-req-path req))
+        (method (h2/acr-h2-req-method req))
+        (body (h2/acr-h2-req-body req)))
+    (cond
+      ((equal path "/slow")
+       (recv-match ((:after 400) nil))
+       (h2/acr-h2-response 200 (map "x-kind" "slow") "slow-done"))
+      ((equal path "/cancel-me")
+       (recv-match ((:after 500) nil))
+       (h2/acr-h2-response 200 (map) "never-needed"))
+      ((equal path "/echo-trailer")
+       (h2/acr-h2-response 200 (map) (cat body "|" (get-or (h2/acr-h2-req-trailers req) "x-trailer" ""))))
+      ((equal path "/echo-auth")
+       (let ((hs (h2/acr-h2-req-headers req))
+             (ts (h2/acr-h2-req-trailers req)))
+         (h2/acr-h2-response 200 (map)
+           (cat (get-or hs "authorization" "") "|" (get-or ts "authorization" "") "|"
+                (get-or hs "content-length" "") "|" body))))
+      ((equal path "/echo-hdrs")
+       (let ((hs (h2/acr-h2-req-headers req)))
+         (h2/acr-h2-response 200 (map) (cat (get-or hs "cookie" "") "|" (get-or hs "x-dup" "")))))
+      ((equal path "/hint-empty")
+       (h2/acr-h2-response 200 (map ":early-hints" "") "eh-empty"))
+      ((equal path "/hint-one")
+       (h2/acr-h2-response 200 (map ":early-hints" "</a.css>; rel=preload") "eh-one"))
+      ((equal path "/set-cookies")
+       (h2/acr-h2-response 200 (map "set-cookie" "a=1\nb=2") "cookies"))
+      ((equal path "/echo")
+       (h2/acr-h2-response 200 (map "x-method" method "x-len" (str (len body))) body))
+      ((equal path "/echo-hdr")
+       (let ((hv (get-or (h2/acr-h2-req-headers req) "x-big" "")))
+         (h2/acr-h2-response 200 (map "x-big-len" (str (len hv))) (cat "hdr-len:" (str (len hv))))))
+      ((equal path "/large-download")
+       (let ((big (repeat-str-loop "0123456789abcdef" 8192 nil)))
+         (h2/acr-h2-response 200 (map "content-type" "application/octet-stream") big)))
+      (t
+       (h2/acr-h2-response 200 (map "x-kind" "fast") (cat "fast:" path))))))
+
+;; Read raw frames from fd until a GOAWAY frame is observed, returning its error code or -1.
+(def- read-until-goaway ((fd i64) (buf str) (iters i64)) -> i64 !io
+  (if (fx<= iters 0)
+    -1
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (if (fx= (h2/h2frame-ftype f) 7)
+         (let ((p (h2/h2frame-payload f)))
+           (fxor (fxshl (byte p 4) 24)
+                 (fxor (fxshl (byte p 5) 16)
+                       (fxor (fxshl (byte p 6) 8)
+                             (byte p 7)))))
+         (read-until-goaway fd rest (fx- iters 1))))
+      ((h2/H2FrameNeedMore)
+       (let ((chunk (net/acr-tcp-read-opt fd 4096 3000)))
+         (if (or (null chunk) (fx= (len chunk) 0))
+           -1
+           (read-until-goaway fd (cat buf chunk) (fx- iters 1)))))
+      (_ -1))))
+
+;; Verify server sends GOAWAY(PROTOCOL_ERROR) when a raw client sends unexpected CONTINUATION.
+(def- test-server-goaway-proto-err ((port i64)) -> bool !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (check "raw connect for proto-err" (not (null fd)))
+    (if (null fd)
+      nil
+      (let* ((bad-wire (cat (h2/acr-h2-preface)
+                            (h2/acr-h2-frame-settings nil)
+                            ;; Unexpected CONTINUATION on stream 1 with no preceding HEADERS
+                            (h2/acr-h2-encode-frame 9 4 1 "abc")))
+             (_w (net/acr-tcp-write-opt fd bad-wire 5000))
+             (ecode (read-until-goaway fd "" 10)))
+        (net/acr-tcp-close fd)
+        (check "server sent GOAWAY(PROTOCOL_ERROR=1)" (fx= ecode 1))))))
+
+;; Open a raw TCP connection to port (failing the test on error) and write raw bytes.
+(def- raw-connect ((port i64) (bytes str)) -> i64 !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd)
+      (error "t36_acr_h2 FAIL: raw connect")
+      (progn
+        (net/acr-tcp-write-opt fd bytes 5000)
+        fd))))
+
+;; Open a raw connection and write the client preface, empty SETTINGS, and extra frames.
+(def- raw-open ((port i64) (frames str)) -> i64 !io
+  (raw-connect port (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil) frames)))
+
+;; Read raw frames until stream 1 ends, returning its concatenated DATA payload or nil on GOAWAY/EOF.
+(def- raw-collect-stream1 ((fd i64) (buf str) (iters i64) (acc str)) -> (? str) !io
+  (if (fx<= iters 0)
+    nil
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (let* ((ft (h2/h2frame-ftype f))
+              (on1 (fx= (h2/h2frame-stream-id f) 1))
+              (acc1 (if (and on1 (fx= ft 0)) (cat acc (h2/h2frame-payload f)) acc))
+              (es (and on1 (or (fx= ft 0) (fx= ft 1)) (not (fx= (fxand (h2/h2frame-flags f) 1) 0)))))
+         (cond
+           ((fx= ft 7) nil)
+           (es acc1)
+           (t (raw-collect-stream1 fd rest (fx- iters 1) acc1)))))
+      ((h2/H2FrameNeedMore)
+       (let ((chunk (net/acr-tcp-read-opt fd 4096 3000)))
+         (if (or (null chunk) (fx= (len chunk) 0))
+           nil
+           (raw-collect-stream1 fd (cat buf chunk) (fx- iters 1) acc))))
+      (_ nil))))
+
+;; Count HEADERS frames on stream 1 until it ends (an interim 103 adds one), or -1 on GOAWAY, EOF or a bad frame.
+(def- raw-count-headers1 ((fd i64) (buf str) (iters i64) (n i64)) -> i64 !io
+  (if (fx<= iters 0)
+    -1
+    (match (h2/acr-h2-decode-frame buf 16384)
+      ((h2/H2FrameOk f rest)
+       (let* ((ft (h2/h2frame-ftype f))
+              (on1 (fx= (h2/h2frame-stream-id f) 1))
+              (n1 (if (and on1 (fx= ft 1)) (fx+ n 1) n))
+              (es (and on1 (or (fx= ft 0) (fx= ft 1)) (not (fx= (fxand (h2/h2frame-flags f) 1) 0)))))
+         (cond
+           ((fx= ft 7) -1)
+           (es n1)
+           (t (raw-count-headers1 fd rest (fx- iters 1) n1)))))
+      ((h2/H2FrameNeedMore)
+       (let ((chunk (net/acr-tcp-read-opt fd 4096 3000)))
+         (if (or (null chunk) (fx= (len chunk) 0)) -1 (raw-count-headers1 fd (cat buf chunk) (fx- iters 1) n))))
+      (_ -1))))
+
+;; HEADERS frames a GET of path on stream 1 produces over a fresh raw connection.
+(def- raw-headers-of ((port i64) (path str)) -> i64 !io
+  (let* ((blk (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                     (list (cons ":method" "GET") (cons ":path" path) (cons ":scheme" "http") (cons ":authority" "raw"))
+                     nil)))
+         (fd (raw-open port (h2/acr-h2-encode-frame 1 5 1 blk)))
+         (n (raw-count-headers1 fd "" 40 0)))
+    (net/acr-tcp-close fd)
+    n))
+
+;; Build n empty CONTINUATION frames on stream 1 without END_HEADERS.
+(def- empty-continuations ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (empty-continuations (fx- n 1) (cons (h2/acr-h2-encode-frame 9 0 1 "") acc))))
+
+;; Raw-socket protocol checks: request trailers, CONTINUATION flood, WINDOW_UPDATE overflow, bad preface.
+(def- test-server-raw-edges ((port i64)) -> bool !io
+  (let* ((hdrs (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                      (list (cons ":method" "POST") (cons ":path" "/echo-trailer")
+                            (cons ":scheme" "http") (cons ":authority" "raw"))
+                      t)))
+         (trl (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+                     (list (cons "x-trailer" "tv")) nil)))
+         (fd1 (raw-open port (cat (h2/acr-h2-encode-frame 1 4 1 hdrs)
+                                  (h2/acr-h2-encode-frame 0 0 1 "abc")
+                                  (h2/acr-h2-encode-frame 1 5 1 trl)))))
+    (check "request trailers merged into headers" (equal (raw-collect-stream1 fd1 "" 20 "") "abc|tv"))
+    (net/acr-tcp-close fd1)
+    (check "non-empty :early-hints -> interim 103 then final HEADERS" (fx= (raw-headers-of port "/hint-one") 2))
+    (check "empty :early-hints -> no 103 frame" (fx= (raw-headers-of port "/hint-empty") 1))
+    (let ((fd2 (raw-open port (cat (h2/acr-h2-encode-frame 1 0 1 hdrs) (empty-continuations 70 nil)))))
+      (check "CONTINUATION flood -> GOAWAY(ENHANCE_YOUR_CALM=11)" (fx= (read-until-goaway fd2 "" 100) 11))
+      (net/acr-tcp-close fd2))
+    (let ((fd3 (raw-open port (h2/acr-h2-frame-window-update 0 2147483647))))
+      (check "conn WINDOW_UPDATE overflow -> GOAWAY(FLOW_CONTROL_ERROR=3)" (fx= (read-until-goaway fd3 "" 20) 3))
+      (net/acr-tcp-close fd3))
+    (let ((fd4 (raw-connect port "GET / HTTP/1.1\r\nHost: x\r\n\r\n")))
+      (let ((r (net/acr-tcp-read-opt fd4 4096 3000)))
+        (check "bad preface -> connection closed" (or (null r) (fx= (len r) 0))))
+      (net/acr-tcp-close fd4))
+    t))
+
+;; Launch 15 fast async requests after slow stream 1 and return handles in reverse order.
+(def- launch-fast-streams ((client h2/H2Client) (i i64) (n i64) (acc (list h2/H2StreamHandle))) -> (list h2/H2StreamHandle) !actors
+  (if (fx> i n)
+    (reverse acc)
+    (let ((h (h2/acr-h2-request-async client "GET" (cat "/fast/" (str i)) (map "x-idx" (str i)) "")))
+      (launch-fast-streams client (fx+ i 1) n (cons h acc)))))
+
+;; Await all 15 fast stream handles and verify status 200 and matching bodies.
+(def- await-fast-streams ((handles (list h2/H2StreamHandle)) (i i64)) -> bool !actors
+  (if (null handles)
+    t
+    (match (h2/acr-h2-await (car handles) 5000)
+      ((h2/H2Ok status hdrs body _sid _trl)
+       (check (cat "fast stream " (str i) " status") (fx= status 200))
+       (check (cat "fast stream " (str i) " body") (equal body (cat "fast:/fast/" (str i))))
+       (check (cat "fast stream " (str i) " header") (equal (get-or hdrs "x-kind" "") "fast"))
+       (await-fast-streams (cdr handles) (fx+ i 1)))
+      (_ (check (cat "fast stream " (str i) " ok") nil)))))
+
+;; Run full multiplexed client/server test suite: 16 streams, >100 KiB flow control, PING, RST_STREAM, GOAWAY.
+(def- test-multiplexed-e2e () -> bool (!io !actors !dyn)
+  (let ((srv (h2/acr-h2-serve 0 test-h2-handler)))
+    (check "server started" (not (null srv)))
+    (if (null srv)
+      nil
+      (let* ((port (h2/acr-h2-port srv))
+             (_pe (test-server-goaway-proto-err port))
+             (_re (test-server-raw-edges port))
+             (_rr (test-review-regressions port))
+             (client (h2/acr-h2-connect "127.0.0.1" port)))
+        (check "client connected" (not (null client)))
+        (if (null client)
+          (progn (h2/acr-h2-stop srv) nil)
+          (progn
+            ;; 1. PING / PONG round-trip
+            (let ((pong (h2/acr-h2-ping client "PING1234" 5000)))
+              (check "ping/pong exact 8 bytes" (equal pong "PING1234")))
+
+            ;; 2. 16 concurrent multiplexed streams over 1 connection with out-of-order completion!
+            ;; Stream 1 is /slow (400ms), streams 3..31 are /fast/1..15 (instant).
+            ;; All 15 fast streams must finish BEFORE slow stream 1 completes.
+            (let* ((t0 (sys-time-ns))
+                   (h-slow (h2/acr-h2-request-async client "GET" "/slow" (map) ""))
+                   (h-fasts (launch-fast-streams client 1 15 nil))
+                   (_ok-fast (await-fast-streams h-fasts 1))
+                   (t-fast-done (sys-time-ns))
+                   (slow-pending (match (h2/acr-h2-await h-slow 0)
+                                   ((h2/H2Err d) (equal d "request timeout"))
+                                   (_ nil)))
+                   (res-slow (h2/acr-h2-await h-slow 5000))
+                   (t-slow-done (sys-time-ns)))
+              (match res-slow
+                ((h2/H2Ok status _hdrs body _sid _trl)
+                 (check "slow stream status 200" (fx= status 200))
+                 (check "slow stream body" (equal body "slow-done")))
+                (_ (check "slow stream completed ok" nil)))
+              ;; Fast streams finished while slow stream was still running (out-of-order completion)
+              (check "slow stream still pending after 15 fast streams completed" slow-pending)
+              (check "out-of-order completion (fast before slow)" (fx< (fx- t-fast-done t0) (fx- t-slow-done t0))))
+
+            ;; 3. Large > 100 KiB upload (120 KiB POST /echo -> 120 KiB response) exercising WINDOW_UPDATE both ways!
+            (let* ((big-up (repeat-str-loop "ABCDEFGHIJKLMNOP" 7680 nil))
+                   (res-up (h2/acr-h2-request client "POST" "/echo" (map "content-type" "application/octet-stream") big-up)))
+              (check "big-up len == 122880" (fx= (len big-up) 122880))
+              (match res-up
+                ((h2/H2Ok status hdrs body _sid _trl)
+                 (check "large echo status 200" (fx= status 200))
+                 (check "large echo x-len header" (equal (get-or hdrs "x-len" "") "122880"))
+                 (check "large echo exact 120 KiB body" (equal body big-up)))
+                (_ (check "large echo ok" nil))))
+
+            ;; 4. Large > 128 KiB download (GET /large-download -> 131072 bytes) exercising client WINDOW_UPDATE
+            (match (h2/acr-h2-request client "GET" "/large-download" (map) "")
+              ((h2/H2Ok status _hdrs body _sid _trl)
+               (check "large download status 200" (fx= status 200))
+               (check "large download exact 128 KiB" (fx= (len body) 131072))
+               (check "large download prefix" (equal (sub body 0 16) "0123456789abcdef"))
+               (check "large download suffix" (equal (sub body 131056 131072) "0123456789abcdef")))
+              (_ (check "large download ok" nil)))
+
+            ;; 5. CONTINUATION multi-frame header block (> 16 KiB header split across HEADERS + CONTINUATION)
+            (let ((big-hdr (repeat-str-loop "header-value-0123456789abcdef---" 600 nil)))
+              (match (h2/acr-h2-request client "GET" "/echo-hdr" (map "x-big" big-hdr) "")
+                ((h2/H2Ok status hdrs body _sid _trl)
+                 (check "continuation hdr status 200" (fx= status 200))
+                 (check "continuation hdr exact len 19200" (equal (get-or hdrs "x-big-len" "") "19200"))
+                 (check "continuation hdr body" (equal body "hdr-len:19200")))
+                (_ (check "continuation hdr request ok" nil))))
+
+            ;; 6. RST_STREAM cancellation of an in-flight stream, followed by healthy request
+            (let* ((h-cancel (h2/acr-h2-request-async client "GET" "/cancel-me" (map) ""))
+                   (ok-rst (h2/acr-h2-reset-stream client (h2/h2streamhandle-stream-id h-cancel) 8)))
+              (check "rst_stream sent" ok-rst)
+              (match (h2/acr-h2-request client "GET" "/after-cancel" (map) "")
+                ((h2/H2Ok status _hdrs body _sid _trl)
+                 (check "post-cancel status 200" (fx= status 200))
+                 (check "post-cancel body" (equal body "fast:/after-cancel")))
+                (_ (check "post-cancel request ok" nil))))
+
+            ;; 7. Pluggable actor-backed transport test (ready for TLS 1.3 ALPN h2)
+            (let ((fd2 (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+              (check "custom transport tcp connect" (not (null fd2)))
+              (if (null fd2)
+                nil
+                (let* ((tr2 (h2/acr-h2-make-transport
+                              (lambda ((mb i64) (tmo i64)) -> (? str)
+                                (net/acr-tcp-read-opt fd2 mb tmo))
+                              (lambda ((d str) (tmo i64)) -> (? i64)
+                                (net/acr-tcp-write-opt fd2 d tmo))
+                              (lambda () -> bool
+                                (net/acr-tcp-close fd2))))
+                       (cli2 (h2/acr-h2-connect-transport tr2 (cat "127.0.0.1:" (str port)) "https")))
+                  (check "custom transport client connected" (not (null cli2)))
+                  (if (null cli2)
+                    nil
+                    (progn
+                      (match (h2/acr-h2-request cli2 "GET" "/pluggable" (map) "")
+                        ((h2/H2Ok status _hdrs body _sid _trl)
+                         (check "custom transport status 200" (fx= status 200))
+                         (check "custom transport body" (equal body "fast:/pluggable")))
+                        (_ (check "custom transport request ok" nil)))
+                      (check "custom transport close" (h2/acr-h2-close cli2)))))))
+
+            ;; 8. Graceful GOAWAY client close and server stop
+            (check "client graceful close" (h2/acr-h2-close client))
+            (check "server graceful stop" (h2/acr-h2-stop srv))
+            t))))))
+
+;; -----------------------------------------------------------------------------
+;; 4. Adversarial Review Regressions (HIGH #1-#8, MEDIUM #9-#16)
+;; -----------------------------------------------------------------------------
+
+;; Report message sent by fake peers, hammer actors, and transport closures to the test actor.
+(data FakeMsg
+  (FakeRep (tag sym) (val i64)))
+
+;; Summary of the first terminal event observed for one stream on a raw connection.
+(struct RawEv
+  (kind sym)
+  (code i64)
+  (body str)
+  (status str)
+  (ncookies i64)
+  (rest str))
+
+;; Result of reading one frame on a fake peer connection (frame is a dummy when ok is nil).
+(struct FakeRd
+  (ok bool)
+  (frame h2/H2Frame)
+  (rest str))
+
+;; Return the current time in milliseconds.
+(def- now-ms () -> i64 !io
+  (fx/ (sys-time-ns) 1000000))
+
+;; Sleep the calling actor for ms milliseconds.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Read a 32-bit big-endian integer from payload p at off.
+(def- raw-u32 ((p str) (off i64)) -> i64
+  (fxor (fxshl (byte p off) 24)
+        (fxor (fxshl (byte p (fx+ off 1)) 16)
+              (fxor (fxshl (byte p (fx+ off 2)) 8)
+                    (byte p (fx+ off 3))))))
+
+;; Encode a 32-bit big-endian integer.
+(def- raw-be32 ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Return the :status value from decoded header pairs, or fallback.
+(def- raw-status ((pairs (list (pair str str))) (fallback str)) -> str
+  (cond
+    ((null pairs) fallback)
+    ((equal (car (car pairs)) ":status") (cdr (car pairs)))
+    (t (raw-status (cdr pairs) fallback))))
+
+;; Count header pairs named name.
+(def- raw-count-name ((pairs (list (pair str str))) (name str) (acc i64)) -> i64
+  (cond
+    ((null pairs) acc)
+    ((equal (car (car pairs)) name) (raw-count-name (cdr pairs) name (fx+ acc 1)))
+    (t (raw-count-name (cdr pairs) name acc))))
+
+;; Read frames until stream sid ends, is reset, a GOAWAY arrives, watch-sid carries HEADERS/DATA
+;; ('leak), EOF, or the deadline passes ('timeout); unconsumed bytes are returned in rest.
+(def- raw-await-loop ((fd i64) (buf str) (sid i64) (watch i64) (hctx h2/HpackCtx) (body str)
+                      (status str) (nsc i64) (deadline i64) (iters i64)) -> RawEv !io
+  (if (fx<= iters 0)
+    (make-rawev 'iters 0 body status nsc buf)
+    (match (h2/acr-h2-decode-frame buf 16777215)
+      ((h2/H2FrameOk f rest)
+       (let* ((ft (h2/h2frame-ftype f))
+              (fs (h2/h2frame-stream-id f))
+              (p (h2/h2frame-payload f))
+              (es (not (fx= (fxand (h2/h2frame-flags f) 1) 0))))
+         (cond
+           ((fx= ft 7) (make-rawev 'goaway (raw-u32 p 4) body status nsc rest))
+           ((and (fx> watch 0) (fx= fs watch) (or (fx= ft 0) (fx= ft 1))) (make-rawev 'leak 0 body status nsc rest))
+           ((and (fx= ft 3) (fx= fs sid)) (make-rawev 'rst (raw-u32 p 0) body status nsc rest))
+           ((fx= ft 1)
+            (match (h2/acr-h2-hpack-decode hctx p)
+              ((h2/HpackOk pairs hctx1)
+               (let ((st1 (if (fx= fs sid) (raw-status pairs status) status))
+                     (n1 (if (fx= fs sid) (raw-count-name pairs "set-cookie" nsc) nsc)))
+                 (if (and (fx= fs sid) es)
+                   (make-rawev 'done 0 body st1 n1 rest)
+                   (raw-await-loop fd rest sid watch hctx1 body st1 n1 deadline (fx- iters 1)))))
+              (_ (raw-await-loop fd rest sid watch hctx body status nsc deadline (fx- iters 1)))))
+           ((and (fx= ft 0) (fx= fs sid))
+            (let ((b1 (cat body p)))
+              (if es
+                (make-rawev 'done 0 b1 status nsc rest)
+                (raw-await-loop fd rest sid watch hctx b1 status nsc deadline (fx- iters 1)))))
+           (t (raw-await-loop fd rest sid watch hctx body status nsc deadline (fx- iters 1))))))
+      ((h2/H2FrameNeedMore)
+       (let ((rem (fx- deadline (now-ms))))
+         (if (fx<= rem 0)
+           (make-rawev 'timeout 0 body status nsc buf)
+           (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 3000) rem 3000))))
+             (cond
+               ((null chunk) (raw-await-loop fd buf sid watch hctx body status nsc deadline (fx- iters 1)))
+               ((fx= (len chunk) 0) (make-rawev 'eof 0 body status nsc buf))
+               (t (raw-await-loop fd (cat buf chunk) sid watch hctx body status nsc deadline (fx- iters 1))))))))
+      (_ (make-rawev 'badframe 0 body status nsc "")))))
+
+;; Wait up to ms for stream sid's terminal event, starting from buffered bytes buf.
+(def- raw-await-buf ((fd i64) (buf str) (sid i64) (watch i64) (ms i64)) -> RawEv !io
+  (raw-await-loop fd buf sid watch (h2/acr-h2-hpack-new 4096) "" "" 0 (fx+ (now-ms) ms) 100000))
+
+;; Wait up to ms for stream sid's terminal event on a raw connection, flagging frames on watch.
+(def- raw-await ((fd i64) (sid i64) (watch i64) (ms i64)) -> RawEv !io
+  (raw-await-buf fd "" sid watch ms))
+
+;; HPACK-encode a header list with a fresh encoder (static/literal references only, safe to reuse).
+(def- hblk ((pairs (list (pair str str)))) -> str
+  (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) pairs nil)))
+
+;; Build a HEADERS frame on sid with flags carrying the header list pairs.
+(def- hfr ((sid i64) (flags i64) (pairs (list (pair str str)))) -> str
+  (h2/acr-h2-encode-frame 1 flags sid (hblk pairs)))
+
+;; Build a DATA frame on sid.
+(def- dfr ((sid i64) (flags i64) (data str)) -> str
+  (h2/acr-h2-encode-frame 0 flags sid data))
+
+;; Return a well-formed request pseudo-header list for method and path.
+(def- rq ((method str) (path str)) -> (list (pair str str))
+  (list (cons ":method" method) (cons ":path" path) (cons ":scheme" "http") (cons ":authority" "raw")))
+
+;; Describe a RawEv for failure labels.
+(def- ev-desc ((ev RawEv)) -> str
+  (cat " (got " (str (rawev-kind ev)) " code=" (str (rawev-code ev)) " body=" (rawev-body ev) ")"))
+
+;; Open a raw connection with frames, then expect stream sid to be reset with code.
+(def- srv-expect-rst ((port i64) (label str) (frames str) (sid i64) (code i64)) -> bool !io
+  (let* ((fd (raw-open port frames))
+         (ev (raw-await fd sid 0 3000)))
+    (net/acr-tcp-close fd)
+    (check (cat label (ev-desc ev)) (and (eq (rawev-kind ev) 'rst) (fx= (rawev-code ev) code)))))
+
+;; Open a raw connection with pre (full preface) bytes, then expect a GOAWAY with code.
+(def- srv-expect-goaway-raw ((port i64) (label str) (bytes str) (code i64)) -> bool !io
+  (let* ((fd (raw-connect port bytes))
+         (ev (raw-await fd 1 0 3000)))
+    (net/acr-tcp-close fd)
+    (check (cat label (ev-desc ev)) (and (eq (rawev-kind ev) 'goaway) (fx= (rawev-code ev) code)))))
+
+;; Open a raw connection with frames, then expect stream sid to complete with body.
+(def- srv-expect-body ((port i64) (label str) (frames str) (sid i64) (body str)) -> bool !io
+  (let* ((fd (raw-open port frames))
+         (ev (raw-await fd sid 0 3000)))
+    (net/acr-tcp-close fd)
+    (check (cat label (ev-desc ev)) (and (eq (rawev-kind ev) 'done) (equal (rawev-body ev) body)))))
+
+;; HIGH #1: strict pseudo-header, field-name, connection-specific header, and CR/LF/NUL validation.
+(def- test-h1-header-validation ((port i64)) -> bool !io
+  (let ((base (list (cons ":scheme" "http") (cons ":authority" "raw"))))
+    (srv-expect-body port "H1 baseline request" (hfr 1 5 (rq "GET" "/base")) 1 "fast:/base")
+    (srv-expect-rst port "H1 duplicate :method rejected"
+      (hfr 1 5 (append (list (cons ":method" "GET") (cons ":method" "POST") (cons ":path" "/")) base)) 1 1)
+    (srv-expect-rst port "H1 pseudo-header after regular header rejected"
+      (hfr 1 5 (list (cons ":method" "GET") (cons ":scheme" "http") (cons "x-a" "1") (cons ":path" "/"))) 1 1)
+    (srv-expect-rst port "H1 missing :scheme rejected"
+      (hfr 1 5 (list (cons ":method" "GET") (cons ":path" "/") (cons ":authority" "raw"))) 1 1)
+    (srv-expect-rst port "H1 missing :path rejected"
+      (hfr 1 5 (list (cons ":method" "GET") (cons ":scheme" "http"))) 1 1)
+    (srv-expect-rst port "H1 connection: keep-alive rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "connection" "keep-alive")))) 1 1)
+    (srv-expect-rst port "H1 transfer-encoding rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "transfer-encoding" "chunked")))) 1 1)
+    (srv-expect-rst port "H1 keep-alive rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "keep-alive" "5")))) 1 1)
+    (srv-expect-rst port "H1 proxy-connection rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "proxy-connection" "x")))) 1 1)
+    (srv-expect-rst port "H1 upgrade rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "upgrade" "h2c")))) 1 1)
+    (srv-expect-rst port "H1 te: chunked rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "te" "chunked")))) 1 1)
+    (srv-expect-body port "H1 te: trailers accepted"
+      (hfr 1 5 (append (rq "GET" "/te") (list (cons "te" "trailers")))) 1 "fast:/te")
+    (srv-expect-rst port "H1 CRLF in value rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-inj" "a\r\nx-evil: 1")))) 1 1)
+    (srv-expect-rst port "H1 NUL in value rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-nul" (cat "a" (bytes-byte 0) "b"))))) 1 1)
+    (srv-expect-rst port "H1 LF in name rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "x-a\nb" "1")))) 1 1)
+    (srv-expect-rst port "H1 uppercase header name rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons "X-Upper" "1")))) 1 1)
+    (srv-expect-rst port "H1 unknown pseudo-header rejected"
+      (hfr 1 5 (append (rq "GET" "/") (list (cons ":foo" "1")))) 1 1)
+    (srv-expect-rst port "H1 :status in request rejected"
+      (hfr 1 5 (append (list (cons ":status" "200")) (rq "GET" "/"))) 1 1)
+    t))
+
+;; HIGH #2: content-length verification and trailers stored apart from the initial headers.
+(def- test-h2-content-length-trailers ((port i64)) -> bool !io
+  (srv-expect-rst port "H2 content-length 0 with DATA rejected"
+    (cat (hfr 1 4 (append (rq "POST" "/echo") (list (cons "content-length" "0")))) (dfr 1 1 "abc")) 1 1)
+  (srv-expect-rst port "H2 content-length larger than DATA rejected"
+    (cat (hfr 1 4 (append (rq "POST" "/echo") (list (cons "content-length" "5")))) (dfr 1 1 "abc")) 1 1)
+  (srv-expect-rst port "H2 content-length with END_STREAM HEADERS and no DATA rejected"
+    (hfr 1 5 (append (rq "POST" "/echo") (list (cons "content-length" "3")))) 1 1)
+  (srv-expect-rst port "H2 conflicting duplicate content-length rejected"
+    (cat (hfr 1 4 (append (rq "POST" "/echo") (list (cons "content-length" "3") (cons "content-length" "4"))))
+         (dfr 1 1 "abc")) 1 1)
+  (srv-expect-body port "H2 identical duplicate content-length accepted"
+    (cat (hfr 1 4 (append (rq "POST" "/echo") (list (cons "content-length" "3") (cons "content-length" "3"))))
+         (dfr 1 1 "abc")) 1 "abc")
+  (srv-expect-rst port "H2 pseudo-header in trailers rejected"
+    (cat (hfr 1 4 (rq "POST" "/echo")) (dfr 1 0 "abc") (hfr 1 5 (list (cons ":path" "/x")))) 1 1)
+  (srv-expect-rst port "H2 trailers without END_STREAM rejected"
+    (cat (hfr 1 4 (rq "POST" "/echo")) (dfr 1 0 "abc") (hfr 1 4 (list (cons "x-t" "1")))) 1 1)
+  (srv-expect-rst port "H2 content-length mismatch at trailers rejected"
+    (cat (hfr 1 4 (append (rq "POST" "/echo") (list (cons "content-length" "0")))) (dfr 1 0 "abc")
+         (hfr 1 5 (list (cons "content-length" "3")))) 1 1)
+  (srv-expect-body port "H2 trailers never overwrite initial headers"
+    (cat (hfr 1 4 (append (rq "POST" "/echo-auth") (list (cons "authorization" "orig") (cons "content-length" "3"))))
+         (dfr 1 0 "abc")
+         (hfr 1 5 (list (cons "authorization" "evil") (cons "content-length" "99"))))
+    1 "orig|evil|3|abc")
+  t)
+
+;; Build HEADERS (no END_STREAM) frames for odd stream IDs sid..last.
+(def- open-streams-frames ((sid i64) (last i64) (blk str) (acc (list str))) -> str
+  (if (fx> sid last)
+    (bytes-concat (reverse acc))
+    (open-streams-frames (fx+ sid 2) last blk (cons (h2/acr-h2-encode-frame 1 4 sid blk) acc))))
+
+;; Build HEADERS (no END_STREAM) + RST_STREAM(CANCEL) pairs for odd stream IDs sid..last.
+(def- open-reset-frames ((sid i64) (last i64) (blk str) (acc (list str))) -> str
+  (if (fx> sid last)
+    (bytes-concat (reverse acc))
+    (open-reset-frames (fx+ sid 2) last blk
+      (cons (h2/acr-h2-frame-rst-stream sid 8) (cons (h2/acr-h2-encode-frame 1 4 sid blk) acc)))))
+
+;; Build END_STREAM requests to path plus an immediate RST_STREAM(CANCEL) for odd IDs sid..last.
+(def- req-reset-frames ((sid i64) (last i64) (blk str) (acc (list str))) -> str
+  (if (fx> sid last)
+    (bytes-concat (reverse acc))
+    (req-reset-frames (fx+ sid 2) last blk
+      (cons (h2/acr-h2-frame-rst-stream sid 8) (cons (h2/acr-h2-encode-frame 1 5 sid blk) acc)))))
+
+;; Launch n async requests to path and return their handles.
+(def- launch-n ((client h2/H2Client) (path str) (n i64) (acc (list h2/H2StreamHandle))) -> (list h2/H2StreamHandle) !actors
+  (if (fx<= n 0)
+    (reverse acc)
+    (launch-n client path (fx- n 1) (cons (h2/acr-h2-request-async client "GET" path (map) "") acc))))
+
+;; Await every handle and count H2Ok results with status 200.
+(def- count-ok ((hs (list h2/H2StreamHandle)) (acc i64)) -> i64 !actors
+  (if (null hs)
+    acc
+    (match (h2/acr-h2-await (car hs) 5000)
+      ((h2/H2Ok status _h _b _s _t) (count-ok (cdr hs) (if (fx= status 200) (fx+ acc 1) acc)))
+      (_ (count-ok (cdr hs) acc)))))
+
+;; HIGH #3 + #7: MAX_CONCURRENT_STREAMS enforced on the server (including reset streams whose
+;; handlers still run) and honoured by the client; cancelled responses are never emitted.
+(def- test-h3-h7-concurrency ((port i64) (port2 i64)) -> bool (!io !actors)
+  (let ((blk (hblk (rq "POST" "/echo"))))
+    ;; 129 open streams against the default 128 limit: stream 257 is refused (REFUSED_STREAM=7).
+    (srv-expect-rst port "H3 129th concurrent stream refused" (open-streams-frames 1 257 blk nil) 257 7)
+    ;; Rapid reset on srv2 (max 4): 4 slow handlers reset at once still hold their slots.
+    (let* ((slow (hblk (rq "GET" "/slow")))
+           (fd (raw-open port2 (cat (req-reset-frames 1 7 slow nil) (hfr 9 5 (rq "GET" "/fast/r"))))))
+      (let ((ev (raw-await fd 9 0 3000)))
+        (check (cat "H3/H7 reset streams with live handlers still count" (ev-desc ev))
+          (and (eq (rawev-kind ev) 'rst) (fx= (rawev-code ev) 7)))
+        (sleep-ms 700)
+        (net/acr-tcp-write-opt fd (hfr 11 5 (rq "GET" "/fast/after")) 3000)
+        (let ((ev2 (raw-await-buf fd (rawev-rest ev) 11 1 3000)))
+          (check (cat "H3/H7 slot released once handlers finish, no late response on reset streams" (ev-desc ev2))
+            (and (eq (rawev-kind ev2) 'done) (equal (rawev-body ev2) "fast:/fast/after")))))
+      (net/acr-tcp-close fd))
+    ;; HIGH #7: reset a delayed handler, then reset 1100 more streams; its late response must stay suppressed.
+    (let* ((fd (raw-open port (cat (hfr 1 5 (rq "GET" "/slow")) (h2/acr-h2-frame-rst-stream 1 8)
+                                   (open-reset-frames 3 2201 blk nil)
+                                   (hfr 2203 5 (rq "GET" "/fast/late")))))
+           (ev (raw-await fd 2203 1 3000)))
+      (check (cat "H7 request after 1100 resets served" (ev-desc ev)) (eq (rawev-kind ev) 'done))
+      (let ((ev2 (raw-await-buf fd (rawev-rest ev) -1 1 700)))
+        (check (cat "H7 cancelled stream 1 response never emitted" (ev-desc ev2)) (eq (rawev-kind ev2) 'timeout)))
+      (net/acr-tcp-close fd))
+    ;; Client honours srv2's MAX_CONCURRENT_STREAMS=4: 8 slow requests all succeed (queued, not refused).
+    (let ((cli (h2/acr-h2-connect "127.0.0.1" port2)))
+      (check "H3 client connect srv2" (not (null cli)))
+      (if (null cli)
+        nil
+        (progn
+          (check "H3 client ping before requests" (equal (h2/acr-h2-ping cli "MAXSTRMS" 3000) "MAXSTRMS"))
+          (let* ((t0 (now-ms))
+                 (n-ok (count-ok (launch-n cli "/slow" 8 nil) 0))
+                 (el (fx- (now-ms) t0)))
+            (check (cat "H3 client queues past peer MAX_CONCURRENT_STREAMS (ok=" (str n-ok) ")") (fx= n-ok 8))
+            (check (cat "H3 client ran at most 4 at once (" (str el) " ms)") (fx>= el 750)))
+          (h2/acr-h2-close cli))))
+    t))
+
+;; HIGH #4: bounded receive bodies on the server (srv2 max-body 1000) and client (max-body 1000).
+(def- test-h4-max-body ((port i64) (port2 i64)) -> bool (!io !actors)
+  (let ((k (repeat-str-loop "x" 1000 nil)))
+    (srv-expect-rst port2 "H4 server body past max-body reset (CANCEL=8)"
+      (cat (hfr 1 4 (rq "POST" "/echo")) (dfr 1 0 k) (dfr 1 0 k) (dfr 1 1 k)) 1 8)
+    (srv-expect-rst port2 "H4 server content-length past max-body reset"
+      (hfr 1 4 (append (rq "POST" "/echo") (list (cons "content-length" "5000")))) 1 8)
+    (srv-expect-body port2 "H4 server body within max-body accepted"
+      (cat (hfr 1 4 (rq "POST" "/echo")) (dfr 1 1 k)) 1 k)
+    (let ((cli (h2/acr-h2-connect-opts "127.0.0.1" port 1000)))
+      (check "H4 client connect" (not (null cli)))
+      (if (null cli)
+        nil
+        (progn
+          (match (h2/acr-h2-request cli "GET" "/large-download" (map) "")
+            ((h2/H2Err d) (check "H4 client response past max-body fails" (equal d "response body exceeds max-body")))
+            (_ (check "H4 client response past max-body fails" nil)))
+          (match (h2/acr-h2-request cli "GET" "/fast/small" (map) "")
+            ((h2/H2Ok status _h body _s _t) (check "H4 client healthy after reset" (equal body "fast:/fast/small")))
+            (_ (check "H4 client healthy after reset" nil)))
+          (h2/acr-h2-close cli))))
+    t))
+
+;; Wait up to ms for a FakeRep tagged tag, returning its value or -1.
+(def- await-rep ((tag sym) (ms i64)) -> i64 !actors
+  (recv-match
+    ((FakeRep tg v) :when (eq tg tag) v)
+    ((:after ms) -1)))
+
+;; HIGH #5: a write failure closes the transport exactly once and wakes the reader, failing
+;; requests promptly instead of leaking the descriptor or hanging until timeout.
+(def- test-h5-write-failure ((port i64)) -> bool (!io !actors !dyn)
+  (let* ((me (self))
+         (fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (check "H5 connect" (not (null fd)))
+    (if (null fd)
+      nil
+      (let* ((tr (h2/acr-h2-make-transport
+                   (lambda ((mb i64) (tmo i64)) -> (? str)
+                     (net/acr-tcp-read-opt fd mb tmo))
+                   (lambda ((d str) (tmo i64)) -> (? i64)
+                     (if (and (fx>= (len d) 3) (equal (sub d 0 3) "PRI"))
+                       (net/acr-tcp-write-opt fd d tmo)
+                       nil))
+                   (lambda () -> bool
+                     (send me (FakeRep 'tr-closed 1))
+                     (net/acr-tcp-close fd))))
+             (cli (h2/acr-h2-connect-transport tr "raw" "http")))
+        (check "H5 client connected" (not (null cli)))
+        (if (null cli)
+          nil
+          (let ((t0 (now-ms)))
+            (match (h2/acr-h2-request-timeout cli "GET" "/fast/wf" (map) "" 20000)
+              ((h2/H2Err d) (check (cat "H5 request fails promptly on write failure: " d) (not (equal d "request timeout"))))
+              (_ (check "H5 request fails on write failure" nil)))
+            (check "H5 transport closed once" (fx= (await-rep 'tr-closed 3000) 1))
+            (h2/acr-h2-close cli)
+            (check "H5 transport never closed twice" (fx= (await-rep 'tr-closed 500) -1))
+            (check "H5 failure observed before timeout" (fx< (fx- (now-ms) t0) 15000))))))))
+
+;; HIGH #6, #8, MEDIUM #9, #11 (server), #12 (server): idle-stream frames, SETTINGS window overflow,
+;; pre-response WINDOW_UPDATE credit, connection preface SETTINGS, and writer-side stream overflow.
+(def- test-h6-h8-m9-m11-m12-server ((port i64)) -> bool !io
+  (let ((pre (h2/acr-h2-preface))
+        (s0 (h2/acr-h2-frame-settings (list (cons 4 0)))))
+    (srv-expect-goaway-raw port "H6 WINDOW_UPDATE on idle stream -> GOAWAY(PROTOCOL_ERROR)"
+      (cat pre (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-window-update 1 1)) 1)
+    (srv-expect-goaway-raw port "H6 WINDOW_UPDATE on idle even stream -> GOAWAY(PROTOCOL_ERROR)"
+      (cat pre (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-window-update 2 1)) 1)
+    (srv-expect-goaway-raw port "H6 RST_STREAM on idle stream -> GOAWAY(PROTOCOL_ERROR)"
+      (cat pre (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-rst-stream 1 8)) 1)
+    (srv-expect-goaway-raw port "H6 DATA on idle stream -> GOAWAY(PROTOCOL_ERROR)"
+      (cat pre (h2/acr-h2-frame-settings nil) (dfr 1 1 "x")) 1)
+    (srv-expect-goaway-raw port "H8 INITIAL_WINDOW_SIZE delta overflow -> GOAWAY(FLOW_CONTROL_ERROR)"
+      (cat pre s0 (hfr 1 5 (rq "GET" "/large-download")) (h2/acr-h2-frame-window-update 1 2147483647)
+           (h2/acr-h2-frame-settings (list (cons 4 2147483647)))) 3)
+    (srv-expect-goaway-raw port "M11 request before client SETTINGS -> GOAWAY(PROTOCOL_ERROR)"
+      (cat pre (hfr 1 5 (rq "GET" "/fast/nosettings"))) 1)
+    (srv-expect-goaway-raw port "M11 SETTINGS ACK as first frame -> GOAWAY(PROTOCOL_ERROR)"
+      (cat pre (h2/acr-h2-frame-settings-ack) (h2/acr-h2-frame-settings nil)) 1)
+    (let* ((fd (raw-connect port (cat pre s0 (hfr 1 5 (rq "GET" "/slow")) (h2/acr-h2-frame-window-update 1 100))))
+           (ev (raw-await fd 1 0 3000)))
+      (net/acr-tcp-close fd)
+      (check (cat "M9 pre-response WINDOW_UPDATE credit preserved" (ev-desc ev))
+        (and (eq (rawev-kind ev) 'done) (equal (rawev-body ev) "slow-done"))))
+    (let* ((fd (raw-open port (cat (hfr 1 5 (rq "GET" "/slow")) (h2/acr-h2-frame-window-update 1 2147483647))))
+           (ev (raw-await fd 1 0 3000)))
+      (check (cat "M12 stream window overflow -> RST_STREAM(FLOW_CONTROL_ERROR)" (ev-desc ev))
+        (and (eq (rawev-kind ev) 'rst) (fx= (rawev-code ev) 3)))
+      (net/acr-tcp-write-opt fd (hfr 3 5 (rq "GET" "/fast/m12")) 3000)
+      (let ((ev2 (raw-await-buf fd (rawev-rest ev) 3 1 3000)))
+        (check (cat "M12 connection healthy after stream overflow" (ev-desc ev2)) (eq (rawev-kind ev2) 'done))
+        (let ((ev3 (raw-await-buf fd (rawev-rest ev2) -1 1 700)))
+          (check (cat "M12 delayed response never written onto reset stream" (ev-desc ev3))
+            (eq (rawev-kind ev3) 'timeout))))
+      (net/acr-tcp-close fd))
+    t))
+
+;; MEDIUM #16 (server): repeated cookie and regular fields combined; set-cookie emitted as separate fields.
+(def- test-m16-server ((port i64)) -> bool !io
+  (srv-expect-body port "M16 cookie joined with '; ' and repeated fields with ', '"
+    (hfr 1 5 (append (rq "GET" "/echo-hdrs")
+                     (list (cons "cookie" "a=1") (cons "x-dup" "1") (cons "cookie" "b=2") (cons "x-dup" "2"))))
+    1 "a=1; b=2|1, 2")
+  (let* ((fd (raw-open port (hfr 1 5 (rq "GET" "/set-cookies"))))
+         (ev (raw-await fd 1 0 3000)))
+    (net/acr-tcp-close fd)
+    (check (cat "M16 set-cookie values emitted as 2 fields (" (str (rawev-ncookies ev)) ")")
+      (and (eq (rawev-kind ev) 'done) (fx= (rawev-ncookies ev) 2))))
+  t)
+
+;; Read until need bytes are buffered, returning the remainder after them (nil on EOF/timeout).
+(def- fake-read-exact ((fd i64) (buf str) (need i64)) -> (? str) !io
+  (if (fx>= (len buf) need)
+    (sub buf need (len buf))
+    (let ((chunk (net/acr-tcp-read-opt fd 65536 3000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (fake-read-exact fd (cat buf chunk) need)))))
+
+;; Read the next client frame on a fake peer connection.
+(def- fake-next ((fd i64) (buf str)) -> FakeRd !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest) (make-fakerd t f rest))
+    ((h2/H2FrameNeedMore)
+     (let ((chunk (net/acr-tcp-read-opt fd 65536 3000)))
+       (if (or (null chunk) (fx= (len chunk) 0))
+         (make-fakerd nil (h2/make-h2frame 0 0 0 "") "")
+         (fake-next fd (cat buf chunk)))))
+    (_ (make-fakerd nil (h2/make-h2frame 0 0 0 "") ""))))
+
+;; Read client frames until one of ftype on sid arrives.
+(def- fake-wait ((fd i64) (buf str) (ftype i64) (sid i64) (iters i64)) -> FakeRd !io
+  (let ((r (fake-next fd buf)))
+    (cond
+      ((or (not (fakerd-ok r)) (fx<= iters 0)) (make-fakerd nil (h2/make-h2frame 0 0 0 "") ""))
+      ((and (fx= (h2/h2frame-ftype (fakerd-frame r)) ftype) (fx= (h2/h2frame-stream-id (fakerd-frame r)) sid)) r)
+      (t (fake-wait fd (fakerd-rest r) ftype sid (fx- iters 1))))))
+
+;; Wait for the client's terminal reaction: RST_STREAM on stream 1 (300 + code) or GOAWAY (700 + code).
+(def- fake-wait-term ((fd i64) (buf str) (iters i64)) -> i64 !io
+  (let ((r (fake-next fd buf)))
+    (if (or (not (fakerd-ok r)) (fx<= iters 0))
+      -1
+      (let* ((f (fakerd-frame r))
+             (ft (h2/h2frame-ftype f))
+             (p (h2/h2frame-payload f)))
+        (cond
+          ((and (fx= ft 3) (fx= (h2/h2frame-stream-id f) 1)) (fx+ 300 (raw-u32 p 0)))
+          ((fx= ft 7) (fx+ 700 (raw-u32 p 4)))
+          (t (fake-wait-term fd (fakerd-rest r) (fx- iters 1))))))))
+
+;; Count DATA payload bytes on sid until the deadline.
+(def- fake-count-data ((fd i64) (buf str) (sid i64) (deadline i64) (acc i64)) -> i64 !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest)
+     (fake-count-data fd rest sid deadline
+       (if (and (fx= (h2/h2frame-ftype f) 0) (fx= (h2/h2frame-stream-id f) sid))
+         (fx+ acc (len (h2/h2frame-payload f)))
+         acc)))
+    ((h2/H2FrameNeedMore)
+     (let ((rem (fx- deadline (now-ms))))
+       (if (fx<= rem 0)
+         acc
+         (let ((chunk (net/acr-tcp-read-opt fd 65536 rem)))
+           (if (or (null chunk) (fx= (len chunk) 0))
+             (if (fx<= (fx- deadline (now-ms)) 0) acc (fake-count-data fd buf sid deadline acc))
+             (fake-count-data fd (cat buf chunk) sid deadline acc))))))
+    (_ acc)))
+
+;; Keep a fake connection open until the client closes it or ms of silence pass.
+(def- fake-hold ((fd i64) (iters i64)) -> bool !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0) (fx<= iters 0))
+      t
+      (fake-hold fd (fx- iters 1)))))
+
+;; Answer up to n client PINGs, each after a 300 ms delay.
+(def- fake-late-pings ((fd i64) (buf str) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (let ((r (fake-wait fd buf 6 0 200)))
+      (if (not (fakerd-ok r))
+        nil
+        (progn
+          (sleep-ms 300)
+          (net/acr-tcp-write-opt fd (h2/acr-h2-frame-ping (h2/h2frame-payload (fakerd-frame r)) t) 3000)
+          (fake-late-pings fd (fakerd-rest r) (fx- n 1)))))))
+
+;; Write bytes to a fake peer connection, returning t on success.
+(def- fake-write ((fd i64) (bytes str)) -> bool !io
+  (not (null (net/acr-tcp-write-opt fd bytes 3000))))
+
+;; Scripted misbehaving HTTP/2 server peer for client-side regressions.
+(def- fake-behave ((fd i64) (buf str) (kind sym) (parent (pid FakeMsg))) -> bool (!io !actors)
+  (let ((s (h2/acr-h2-frame-settings nil)))
+    (cond
+      ((eq kind 'ping-late)
+       (fake-write fd s)
+       (fake-late-pings fd buf 3))
+      ((eq kind 'hang-max1)
+       (fake-write fd (h2/acr-h2-frame-settings (list (cons 3 1))))
+       (let* ((r1 (fake-wait fd buf 1 1 200))
+              (r2 (fake-wait fd (fakerd-rest r1) 3 1 200)))
+         (send parent (FakeRep 'rst (if (fakerd-ok r2) (raw-u32 (h2/h2frame-payload (fakerd-frame r2)) 0) -1)))
+         (let ((r3 (fake-wait fd (fakerd-rest r2) 1 3 200)))
+           (send parent (FakeRep 'next (if (fakerd-ok r3) 3 -1)))
+           (fake-write fd (hfr 3 5 (list (cons ":status" "204")))))))
+      (t
+       (let ((r (fake-wait fd buf 1 1 200)))
+         (if (not (fakerd-ok r))
+           nil
+           (fake-behave-script fd r kind parent)))))))
+
+;; Send the response script for kind after the client's request HEADERS on stream 1, then report the
+;; client's terminal reaction (FakeRep 'term) for the malformed-response scripts.
+(def- fake-behave-script ((fd i64) (r FakeRd) (kind sym) (parent (pid FakeMsg))) -> bool (!io !actors)
+  (let ((s (h2/acr-h2-frame-settings nil)))
+    (cond
+      ((or (eq kind 'trailers-ok) (eq kind 'interim-8-ok) (eq kind 'stream-overflow) (eq kind 'goaway-upload))
+       (fake-behave-ok fd r kind parent))
+      (t
+       (cond
+             ((eq kind 'data-first) (fake-write fd (cat s (dfr 1 1 "x"))))
+             ((eq kind 'empty-headers) (fake-write fd (cat s (h2/acr-h2-encode-frame 1 5 1 ""))))
+             ((eq kind 'bad-status) (fake-write fd (cat s (hfr 1 5 (list (cons ":status" "20"))))))
+             ((eq kind 'interim-es) (fake-write fd (cat s (hfr 1 5 (list (cons ":status" "103"))))))
+             ((eq kind 'interim-9-err)
+              (let ((i103 (hfr 1 4 (list (cons ":status" "103")))))
+                (fake-write fd (cat s (repeat-str-loop i103 9 nil) (hfr 1 4 (list (cons ":status" "200"))) (dfr 1 1 "no")))))
+             ((eq kind 'bad-trailers)
+              (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200"))) (hfr 1 4 (list (cons "x-t" "1")))
+                              (dfr 1 1 "abc"))))
+             ((eq kind 'ping-first) (fake-write fd (h2/acr-h2-frame-ping "PINGPING" nil)))
+             ((eq kind 'push)
+              (fake-write fd (cat s (h2/acr-h2-encode-frame 5 4 1 (cat (raw-be32 2) (hblk (rq "GET" "/pushed")))))))
+             ((eq kind 'clen-mismatch)
+              (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200") (cons "content-length" "5"))) (dfr 1 1 "abc"))))
+             ((or (eq kind 'body-head) (eq kind 'body-204) (eq kind 'body-304))
+              (let ((status (cond ((eq kind 'body-204) "204") ((eq kind 'body-304) "304") (t "200"))))
+                (fake-write fd (cat s (hfr 1 4 (list (cons ":status" status) (cons "content-length" "3"))) (dfr 1 1 "abc")))))
+             (t nil))
+       (send parent (FakeRep 'term (fake-wait-term fd (fakerd-rest r) 200)))))))
+
+;; Scripts whose outcome is a successful response, a writer-side reset, or a GOAWAY-cancelled upload.
+(def- fake-behave-ok ((fd i64) (r FakeRd) (kind sym) (parent (pid FakeMsg))) -> bool (!io !actors)
+  (let ((s (h2/acr-h2-frame-settings nil)))
+    (cond
+             ((eq kind 'trailers-ok)
+              (fake-write fd (cat s (hfr 1 4 (list (cons ":status" "200") (cons "content-length" "3")
+                                               (cons "set-cookie" "a=1") (cons "set-cookie" "b=2")))
+                              (dfr 1 0 "abc")
+                              (hfr 1 5 (list (cons "x-t" "tv") (cons "content-length" "99"))))))
+             ((eq kind 'interim-8-ok)
+              (let ((i103 (hfr 1 4 (list (cons ":status" "103")))))
+                (fake-write fd (cat s (repeat-str-loop i103 8 nil) (hfr 1 4 (list (cons ":status" "200"))) (dfr 1 1 "ok8")))))
+             ((eq kind 'stream-overflow)
+              (fake-write fd (cat s (h2/acr-h2-frame-window-update 1 2147483647) (h2/acr-h2-frame-window-update 1 1)))
+              (let ((r2 (fake-wait fd (fakerd-rest r) 3 1 2000)))
+                (send parent (FakeRep 'rst (if (fakerd-ok r2) (raw-u32 (h2/h2frame-payload (fakerd-frame r2)) 0) -1)))))
+             ((eq kind 'goaway-upload)
+              (fake-write fd (cat s (h2/acr-h2-frame-goaway 0 0 "")
+                              (h2/acr-h2-frame-window-update 0 100000) (h2/acr-h2-frame-window-update 1 100000)))
+              (send parent (FakeRep 'count (fake-count-data fd (fakerd-rest r) 1 (fx+ (now-ms) 600) 0))))
+             (t nil))))
+
+;; Fake peer actor: accept one client, consume its preface, run the script, then hold the connection.
+(def- fake-run ((lfd i64) (kind sym) (parent (pid FakeMsg))) -> sym (!io !actors)
+  (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null cfd)
+      (progn
+        (net/acr-tcp-close lfd)
+        'noconn)
+      (let ((rest (fake-read-exact cfd "" 24)))
+        (if (not (null rest)) (fake-behave cfd rest kind parent) nil)
+        (fake-hold cfd 50)
+        (net/acr-tcp-close cfd)
+        (net/acr-tcp-close lfd)
+        'done))))
+
+;; Start a fake peer running script kind and connect a client to it.
+(def- fake-client ((kind sym) (parent (pid FakeMsg))) -> (? h2/H2Client) (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      nil
+      (let ((lfd (car lp))
+            (port (cdr lp)))
+        (spawn (lambda () (fake-run lfd kind parent)) nil)
+        (h2/acr-h2-connect "127.0.0.1" port)))))
+
+;; Run one request against fake peer kind and expect an H2Err (malformed or illegal server behavior).
+(def- expect-cli-err ((kind sym) (label str) (term i64) (parent (pid FakeMsg))) -> bool (!io !actors)
+  (let ((cli (fake-client kind parent)))
+    (check (cat label ": connect") (not (null cli)))
+    (if (null cli)
+      nil
+      (let ((r (h2/acr-h2-request-timeout cli (if (eq kind 'body-head) "HEAD" "GET") "/" (map) "" 5000)))
+        (match r
+          ((h2/H2Err d)
+           (check (cat label ": " d) (and (not (equal d "request timeout")) (not (equal d "connection closed")))))
+          ((h2/H2Ok st _h _b _s _t) (check (cat label " (got H2Ok status " (str st) ")") nil))
+          (_ (check (cat label " (got non-H2Err result)") nil)))
+        (let ((got (await-rep 'term 4000)))
+          (check (cat label ": client sent " (if (fx= term 701) "GOAWAY" "RST_STREAM") "(PROTOCOL_ERROR) (got "
+                      (str got) ")")
+            (fx= got term)))
+        (h2/acr-h2-close cli)))))
+
+;; MEDIUM #10-#16 client side plus HIGH #2 client trailers against scripted fake peers.
+(def- test-client-fake-peers () -> bool (!io !actors)
+  (let ((me (self)))
+    (expect-cli-err 'data-first "M10 DATA before response HEADERS rejected" 301 me)
+    (expect-cli-err 'empty-headers "M10 response without :status rejected" 301 me)
+    (expect-cli-err 'bad-status "M10 2-digit :status rejected" 301 me)
+    (expect-cli-err 'interim-es "M10 1xx with END_STREAM rejected" 301 me)
+    (expect-cli-err 'interim-9-err "C2-M1 9th interim 1xx rejected" 311 me)
+    (expect-cli-err 'bad-trailers "M10 trailers without END_STREAM rejected" 301 me)
+    (expect-cli-err 'ping-first "M11 non-SETTINGS first server frame rejected" 701 me)
+    (expect-cli-err 'push "M11 PUSH_PROMISE with ENABLE_PUSH=0 rejected" 701 me)
+    (expect-cli-err 'clen-mismatch "H2 client content-length mismatch rejected" 301 me)
+    (expect-cli-err 'body-head "H2 rejects DATA on HEAD despite matching content-length" 301 me)
+    (expect-cli-err 'body-204 "H2 rejects DATA on 204 despite matching content-length" 301 me)
+    (expect-cli-err 'body-304 "H2 rejects DATA on 304 despite matching content-length" 301 me)
+    ;; HIGH #2 / MEDIUM #16: trailers kept apart, content-length kept, set-cookie values preserved.
+    (let ((cli (fake-client 'trailers-ok me)))
+      (if (null cli)
+        (check "H2 client trailers connect" nil)
+        (progn
+          (match (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 5000)
+            ((h2/H2Ok status hdrs body _s trl)
+             (check "H2 client trailers status" (fx= status 200))
+             (check "H2 client trailers body" (equal body "abc"))
+             (check "H2 client content-length not overwritten by trailer" (equal (get-or hdrs "content-length" "") "3"))
+             (check "H2 client trailers stored separately" (equal (get-or trl "x-t" "") "tv"))
+             (check "H2 client trailer not merged into headers" (not (has hdrs "x-t")))
+             (check "M16 client keeps both set-cookie values" (equal (get-or hdrs "set-cookie" "") "a=1\nb=2")))
+            (_ (check "H2 client trailers response ok" nil)))
+          (h2/acr-h2-close cli))))
+    ;; C2-M1: 8 interim 1xx HEADERS followed by 200 OK succeeds cleanly.
+    (let ((cli (fake-client 'interim-8-ok me)))
+      (if (null cli)
+        (check "H2 client 8 interim 1xx connect" nil)
+        (progn
+          (match (h2/acr-h2-request-timeout cli "GET" "/" (map) "" 5000)
+            ((h2/H2Ok status _h body _s _t)
+             (check "C2-M1 8 interim 1xx status 200" (fx= status 200))
+             (check "C2-M1 8 interim 1xx body" (equal body "ok8")))
+            (_ (check "C2-M1 8 interim 1xx response ok" nil)))
+          (h2/acr-h2-close cli))))
+    ;; MEDIUM #12 client: writer-side stream window overflow fails the request with RST_STREAM.
+    (let ((cli (fake-client 'stream-overflow me))
+          (big (repeat-str-loop "0123456789" 7000 nil)))
+      (if (null cli)
+        (check "M12 client connect" nil)
+        (progn
+          (match (h2/acr-h2-request-timeout cli "POST" "/up" (map) big 5000)
+            ((h2/H2StreamReset sid code) (check "M12 client stream overflow -> H2StreamReset(3)" (and (fx= sid 1) (fx= code 3))))
+            (_ (check "M12 client stream overflow -> H2StreamReset" nil)))
+          (check "M12 client sent RST_STREAM(FLOW_CONTROL_ERROR)" (fx= (await-rep 'rst 3000) 3))
+          (h2/acr-h2-close cli))))
+    ;; MEDIUM #13: GOAWAY cancels blocked uploads (only the initial 65535 bytes ever hit the wire).
+    (let ((cli (fake-client 'goaway-upload me))
+          (big (repeat-str-loop "0123456789" 7000 nil)))
+      (if (null cli)
+        (check "M13 client connect" nil)
+        (progn
+          (match (h2/acr-h2-request-timeout cli "POST" "/up" (map) big 5000)
+            ((h2/H2GoAwayErr lsid _c _d) (check "M13 client GOAWAY fails request" (fx= lsid 0)))
+            (_ (check "M13 client GOAWAY fails request" nil)))
+          (let ((n (await-rep 'count 3000)))
+            (check (cat "M13 upload cancelled after GOAWAY (" (str n) " bytes)") (fx= n 65535)))
+          (h2/acr-h2-close cli))))
+    ;; MEDIUM #14: late PING ACKs never satisfy a later ping; stale waiters block reuse until absorbed.
+    (let ((cli (fake-client 'ping-late me)))
+      (if (null cli)
+        (check "M14 client connect" nil)
+        (progn
+          (check "M14 ping times out" (null (h2/acr-h2-ping cli "AAAAAAAA" 100)))
+          (let ((t0 (now-ms)))
+            (check "M14 same payload refused while stale ping outstanding" (null (h2/acr-h2-ping cli "AAAAAAAA" 1000)))
+            (check "M14 refusal is immediate" (fx< (fx- (now-ms) t0) 500)))
+          (sleep-ms 400)
+          (check "M14 fresh ping answered after stale ACK absorbed" (equal (h2/acr-h2-ping cli "AAAAAAAA" 2000) "AAAAAAAA"))
+          (h2/acr-h2-close cli))))
+    ;; MEDIUM #14 + HIGH #3: request timeout cancels its stream (RST_STREAM CANCEL) and frees the
+    ;; single MAX_CONCURRENT_STREAMS slot for the queued request.
+    (let ((cli (fake-client 'hang-max1 me)))
+      (if (null cli)
+        (check "M14 timeout client connect" nil)
+        (let ((c cli))
+          (sleep-ms 100)
+          (spawn (lambda ()
+                   (let ((r (h2/acr-h2-request-timeout c "GET" "/hang" (map) "" 200)))
+                     (send me (FakeRep 'a-res (match r ((h2/H2Err d) (if (equal d "request timeout") 1 0)) (_ 0))))))
+                 nil)
+          (sleep-ms 50)
+          (let ((hb (h2/acr-h2-request-async c "GET" "/queued" (map) "")))
+            (check "M14 timed-out request reported timeout" (fx= (await-rep 'a-res 3000) 1))
+            (check "M14 timed-out stream cancelled with RST_STREAM(CANCEL)" (fx= (await-rep 'rst 3000) 8))
+            (check "H3 queued request sent only after slot freed" (fx= (await-rep 'next 3000) 3))
+            (match (h2/acr-h2-await hb 3000)
+              ((h2/H2Ok status _h _b _s _t) (check "H3 queued request completed" (fx= status 204)))
+              (_ (check "H3 queued request completed" nil))))
+          (h2/acr-h2-close c))))
+    t))
+
+;; Wait until a raw connection is closed by the server (EOF or reset) within ~3 s.
+(def- hammer-wait-close ((fd i64) (iters i64)) -> bool !io
+  (let* ((t0 (now-ms))
+         (chunk (net/acr-tcp-read-opt fd 65536 3000)))
+    (cond
+      ((fx<= iters 0) nil)
+      ((null chunk) (fx< (fx- (now-ms) t0) 2900))
+      ((fx= (len chunk) 0) t)
+      (t (hammer-wait-close fd (fx- iters 1))))))
+
+;; Keep opening connections (each sending the client preface) until connects fail or n are open.
+(def- hammer-open ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 500)))
+      (if (null fd)
+        acc
+        (progn
+          (net/acr-tcp-write-opt fd (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)) 1000)
+          (hammer-open port (fx- n 1) (cons fd acc)))))))
+
+;; Count connections in fds that the server never closed, closing every fd afterwards.
+(def- hammer-count-open ((fds (list i64)) (acc i64)) -> i64 !io
+  (if (null fds)
+    acc
+    (let ((closed (hammer-wait-close (car fds) 50)))
+      (net/acr-tcp-close (car fds))
+      (hammer-count-open (cdr fds) (if closed acc (fx+ acc 1))))))
+
+;; Open connections continuously across the server stop and report how many were left open.
+(def- hammer-actor ((port i64) (parent (pid FakeMsg))) -> sym (!io !actors)
+  (let ((fds (hammer-open port 60 nil)))
+    (send parent (FakeRep 'hammer (hammer-count-open fds 0)))
+    'done))
+
+;; Spawn n hammer actors against port.
+(def- spawn-hammers ((port i64) (n i64) (parent (pid FakeMsg))) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn (lambda () (hammer-actor port parent)) nil)
+      (spawn-hammers port (fx- n 1) parent))))
+
+;; Collect n hammer reports, summing connections left open (-1 reports count as leaks).
+(def- collect-hammers ((n i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0)
+    acc
+    (let ((v (await-rep 'hammer 60000)))
+      (collect-hammers (fx- n 1) (fx+ acc (if (fx< v 0) 1 v))))))
+
+;; MEDIUM #15: stop under concurrent accepts closes every accepted descriptor and the listener.
+(def- test-m15-listener-stop () -> bool (!io !actors)
+  (let ((srv3 (h2/acr-h2-serve 0 test-h2-handler))
+        (me (self)))
+    (check "M15 server started" (not (null srv3)))
+    (if (null srv3)
+      nil
+      (let ((port3 (h2/acr-h2-port srv3)))
+        (spawn-hammers port3 8 me)
+        (sleep-ms 40)
+        (check "M15 stop under accept load" (h2/acr-h2-stop srv3))
+        (let ((n (collect-hammers 8 0)))
+          (check (cat "M15 no accepted connection left open after stop (" (str n) " open)") (fx= n 0)))
+        (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port3 1000)))
+          (check "M15 listener closed after stop" (null fd))
+          (if (null fd) nil (net/acr-tcp-close fd)))
+        t))))
+
+;; Run every adversarial-review regression against the main server (default bounds) and srv2
+;; (max-body 1000, max-streams 4).
+(def- test-review-regressions ((port i64)) -> bool (!io !actors !dyn)
+  (let ((srv2 (h2/acr-h2-start-opts 0 test-h2-handler 1000 4)))
+    (check "srv2 started" (not (null srv2)))
+    (if (null srv2)
+      nil
+      (let ((port2 (h2/acr-h2-port srv2)))
+        (test-h1-header-validation port)
+        (test-h2-content-length-trailers port)
+        (test-h3-h7-concurrency port port2)
+        (test-h4-max-body port port2)
+        (test-h5-write-failure port)
+        (test-h6-h8-m9-m11-m12-server port)
+        (test-m16-server port)
+        (test-client-fake-peers)
+        (test-m15-listener-stop)
+        (check "srv2 stop" (h2/acr-h2-stop srv2))))))
+
+;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (test-hpack)
+  (test-framing)
+  (test-multiplexed-e2e)
+  (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16")
+  0)

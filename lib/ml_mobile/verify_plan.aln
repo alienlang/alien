@@ -1,0 +1,248 @@
+;;; lib/ml_mobile/verify_plan.aln -- Extracted Lean 4 PLAN/MEMPLAN arithmetic and region-layout contracts
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 4.1, Section 6.3 and Appendix B). Extracted by build/alien-lean to
+;;; bench/verify/ml_mobile/MlMobilePlanContracts.lean.
+
+(module ml_mobile.verify_plan
+  (export bounds-check-no-overflow align-up-correct regions-fit context-guard scratch-fits
+          encoder-kv-index-bound)
+  ;; B27 [E] W1: Subtraction-form span check `(size <= limit) && (off <= limit - size)` under Section 4.1's
+  ;; `< 2^48` value limits: evaluating `limit - size` stays strictly non-negative and inside `[0, 2^48)` (well
+  ;; inside 61-bit fixnum range `[-2^60, 2^60)`), and `off <= limit - size` is equivalent to `off + size <= limit < 2^48`.
+  (def bounds-check-no-overflow ((off i64) (size i64) (limit i64)) -> i64
+    (requires
+      (and (>= off 0) (< off 281474976710656)
+           (>= size 0) (< size 281474976710656)
+           (>= limit 0) (< limit 281474976710656)
+           (<= size limit)
+           (<= off (- limit size))))
+    (ensures
+      (and (>= (- limit size) 0)
+           (< (- limit size) 281474976710656)
+           (>= result 0)
+           (<= result limit)
+           (< result 281474976710656)))
+    (+ off size))
+
+  ;; B28 [E] W1: Power-of-two align-up for every Section 4.1 alignment `2^k` (`k in 6..16`, i.e., `64..65536`).
+  ;; Computes `(v + a - 1) - ((v + a - 1) mod a)` directly (identical to `(v + a - 1) & ~(a - 1)` for powers of two)
+  ;; and proves it is the least multiple of `a` not below `v` (for any multiple `m >= v`, `result <= m`), without
+  ;; overflow below `2^48` when `v <= 2^48 - a`.
+  (def align-up-correct ((v i64) (a i64) (m i64)) -> i64
+    (requires
+      (and (>= v 0)
+           (>= a 64)
+           (or (= a 64) (= a 128) (= a 256) (= a 512) (= a 1024) (= a 2048)
+               (= a 4096) (= a 8192) (= a 16384) (= a 32768) (= a 65536))
+           (<= v (- 281474976710656 a))
+           (>= m v)
+           (= (mod m a) 0)))
+    (ensures
+      (and (>= result v)
+           (< result (+ v a))
+           (= (mod result a) 0)
+           (<= result m)
+           (< result 281474976710656)))
+    (- (+ v (- a 1)) (mod (+ v (- a 1)) a)))
+
+  ;; B29 [E] W1 + W6: Static six-region slab layout matching Section 6.3 and `ampk_compute_layout` in
+  ;; `ext/ml_mobile/ampk_run.c` over `model_kind in {1=text, 2=whisper, 3=vad, 4=vision}`, `eff_ctx <= t_max` (with
+  ;; `eff_ctx = t_max = 0` and `kv_per_tok = 0` for VAD and vision, and `1 <= eff_ctx <= t_max` for text and Whisper),
+  ;; `eff_threads <= max_threads`, and vision `max_input <= 4096`.
+  ;; Exact Section 6.3 regions:
+  ;;   Region 0: header/descriptors (`s0`, pad0 < 64)
+  ;;   Region 1: plan/workspace (`s1`, pad1 < 64)
+  ;;   Region 2: activation buffers (`s2`, up to 16 KiB aligned: pad2 < 16384)
+  ;;   Region 3: KV cache (`s3_eff = eff_ctx * kv_per_tok <= s3_max = t_max * kv_per_tok`, empty for VAD/vision)
+  ;;   Region 4: per-thread scratch (`s4_eff = eff_threads * per_thread <= s4_max = max_threads * per_thread`), then
+  ;;             for vision the AMPK-RS1 resize workspace (`ampk_vis_ws(image_size)`, at most 192,832 bytes, after a
+  ;;             64-byte alignment pad < 64; 0 otherwise), then the WebAssembly image ingress (`3 * max_input^2 <=
+  ;;             50,331,648` for vision, 0 otherwise, after a pad < 64), then the region pad4 < 65536
+  ;;   Region 5: weights copy / staging (`s5`, 64 KiB aligned: pad5 < 65536)
+  (def regions-fit
+       ((kind i64) (eff-ctx i64) (t-max i64) (eff-threads i64) (max-threads i64) (max-input i64)
+        (s0 i64) (s1 i64) (s2 i64) (kv-per-tok i64) (per-thread i64) (s5 i64)
+        (pad0 i64) (pad1 i64) (pad2 i64) (pad3 i64) (pad4 i64) (pad5 i64)
+        (s3-eff i64) (s3-max i64) (s4-scr-eff i64) (s4-scr-max i64) (s4-ingress i64)
+        (s4-vis-ws i64) (pad-vis i64) (pad-ing i64)) -> i64
+    (requires
+      (and (>= kind 1) (<= kind 4)
+           (>= eff-ctx 0) (<= eff-ctx t-max) (<= t-max 131072)
+           (or (= kind 3) (= kind 4) (>= eff-ctx 1))
+           (or (= kind 1) (= kind 2) (and (= eff-ctx 0) (= t-max 0) (= kv-per-tok 0)))
+           (>= eff-threads 1) (<= eff-threads max-threads) (<= max-threads 64)
+           (>= max-input 0) (<= max-input 4096)
+           (or (= kind 4) (= max-input 0))
+           (>= s0 0) (>= s1 0) (>= s2 0) (>= kv-per-tok 0) (>= per-thread 64) (>= s5 0)
+           (>= pad0 0) (< pad0 64) (>= pad1 0) (< pad1 64) (>= pad2 0) (< pad2 16384)
+           (>= pad3 0) (< pad3 64) (>= pad4 0) (< pad4 65536) (>= pad5 0) (< pad5 65536)
+           (>= pad-vis 0) (< pad-vis 64) (>= pad-ing 0) (< pad-ing 64)
+           (= s3-eff (* eff-ctx kv-per-tok))
+           (= s3-max (* t-max kv-per-tok))
+           (>= s3-eff 0) (<= s3-eff s3-max)
+           (= s4-scr-eff (* eff-threads per-thread))
+           (= s4-scr-max (* max-threads per-thread))
+           (>= s4-scr-eff 0) (<= s4-scr-eff s4-scr-max)
+           (= s4-ingress (if (= kind 4) (* 3 (* max-input max-input)) 0))
+           (>= s4-ingress 0) (<= s4-ingress 50331648)
+           (>= s4-vis-ws 0) (<= s4-vis-ws 192832)
+           (or (= kind 4) (and (= s4-vis-ws 0) (= pad-vis 0) (= pad-ing 0)))
+           (< (+ (+ (+ (+ (+ (+ s0 pad0) (+ s1 pad1)) (+ s2 pad2)) (+ s3-max pad3))
+                    (+ (+ (+ (+ s4-scr-max pad-vis) (+ s4-vis-ws pad-ing)) s4-ingress) pad4))
+                 (+ s5 pad5))
+              281474976710656)))
+    (ensures
+      (let* ((o0 0)
+             (o1 (+ o0 (+ s0 pad0)))
+             (o2 (+ o1 (+ s1 pad1)))
+             (o3 (+ o2 (+ s2 pad2)))
+             (o4 (+ o3 (+ s3-max pad3)))
+             (ov (+ o4 (+ s4-scr-max pad-vis)))
+             (oi (+ ov (+ s4-vis-ws pad-ing)))
+             (o5 (+ oi (+ s4-ingress pad4))))
+        (and (<= (+ o0 s0) o1)
+             (<= (+ o1 s1) o2)
+             (<= (+ o2 s2) o3)
+             (<= (+ o3 s3-eff) o4)
+             (<= (+ o4 s4-scr-eff) ov)
+             (<= (+ ov s4-vis-ws) oi)
+             (<= (+ oi s4-ingress) o5)
+             (<= (+ o5 s5) result)
+             (or (= kind 1) (= kind 2) (= s3-eff 0))
+             (or (= kind 4) (and (= s4-ingress 0) (= s4-vis-ws 0)))
+             (<= s4-ingress 50331648)
+             (<= s4-vis-ws 192832)
+             (< result 281474976710656))))
+    (+ (+ (+ (+ (+ (+ s0 pad0) (+ s1 pad1)) (+ s2 pad2)) (+ s3-max pad3))
+          (+ (+ (+ (+ s4-scr-max pad-vis) (+ s4-vis-ws pad-ing)) s4-ingress) pad4))
+       (+ s5 pad5)))
+
+  ;; B31 [E] W1: Context-guard invariant composed with Region 3 KV-row byte bounds: `n <= eff_ctx - pos` and
+  ;; `n <= p_cap` imply every token index `pos + tok` in `[pos, pos + n)` satisfies `0 <= pos + tok < eff_ctx`
+  ;; and its Region 3 row write `[base + (pos + tok) * kv_row_bytes, + kv_row_bytes)` stays inside Region 3 `< 2^48`.
+  (def context-guard
+       ((pos i64) (n i64) (tok i64) (eff-ctx i64) (p-cap i64)
+        (kv-row-bytes i64) (kv-head-stride i64) (base-off i64) (region3-bytes i64)) -> i64
+    (requires
+      (and (>= eff-ctx 1) (<= eff-ctx 131072)
+           (>= p-cap 1) (<= p-cap 512)
+           (>= pos 0) (<= pos eff-ctx)
+           (>= n 1) (<= n p-cap) (<= n (- eff-ctx pos))
+           (>= tok 0) (< tok n)
+           (>= kv-row-bytes 34) (<= kv-row-bytes 512)
+           (= kv-head-stride (* eff-ctx kv-row-bytes))
+           (>= base-off 0)
+           (<= (+ base-off kv-head-stride) region3-bytes)
+           (< region3-bytes 281474976710656)
+           (>= (* (+ pos tok) kv-row-bytes) 0)
+           (<= (+ (* (+ pos tok) kv-row-bytes) kv-row-bytes) kv-head-stride)))
+    (ensures
+      (and (>= (+ pos tok) 0)
+           (< (+ pos tok) eff-ctx)
+           (>= result base-off)
+           (<= (+ result kv-row-bytes) region3-bytes)
+           (< (+ result kv-row-bytes) 281474976710656)))
+    (+ base-off (* (+ pos tok) kv-row-bytes)))
+
+  ;; B34 [E] W1 + W6: Per-thread scratch formula matching `ampk_per_thread_scratch` in `ext/ml_mobile/ampk_plan_ops.c`
+  ;; (and `per-thread-scratch` in `lib/ml_mobile/ampk_plan_ops_check.aln`) across the full META caps of
+  ;; `ext/ml_mobile/ampk_validate.c`: `emb in [0, 32768]` (0 for VAD, >= 1 otherwise), `vad_ch0..3, vad_kw0..3 in
+  ;; [0, 1024]` with `vad_c_j = 4 * vad_ch_j * vad_kw_j <= 4,194,304`, the vision `patch_size in [1, 32]` with the
+  ;; PATCH_EMBED gathered patch `pe_scr = 12 * patch_size^2 <= 12,288` (patch_size 0 otherwise), and
+  ;; `need <= 4,194,304`. Computes `align64(need)` and proves every op's scratch demand within META's caps is
+  ;; `<= result`, 64-byte aligned, `>= 64`, and `< 2^48`.
+  (def scratch-fits
+       ((kind i64) (qpk i64) (head-dim i64) (attn i64) (emb i64) (fft-bins i64) (mel-bins i64)
+        (vad-stft i64)
+        (vad-ch0 i64) (vad-kw0 i64) (vad-c0 i64)
+        (vad-ch1 i64) (vad-kw1 i64) (vad-c1 i64)
+        (vad-ch2 i64) (vad-kw2 i64) (vad-c2 i64)
+        (vad-ch3 i64) (vad-kw3 i64) (vad-c3 i64)
+        (patch-size i64) (pe-scr i64)
+        (need i64) (op-scratch i64)) -> i64
+    (requires
+      (and (>= kind 1) (<= kind 4)
+           (>= qpk 0) (<= qpk 256)
+           (>= head-dim 0) (<= head-dim 256)
+           (or (= kind 3) (and (>= qpk 1) (>= head-dim 32)))
+           (= attn (* qpk (+ 264 (* 4 head-dim))))
+           (>= attn 0) (<= attn 330752)
+           (>= emb 0) (<= emb 32768)
+           (>= fft-bins 0) (<= fft-bins 4096)
+           (>= mel-bins 0) (<= mel-bins 1024)
+           (>= vad-stft 0) (<= vad-stft 4096)
+           (>= vad-ch0 0) (<= vad-ch0 1024) (>= vad-kw0 0) (<= vad-kw0 1024)
+           (= vad-c0 (* 4 (* vad-ch0 vad-kw0))) (>= vad-c0 0) (<= vad-c0 4194304)
+           (>= vad-ch1 0) (<= vad-ch1 1024) (>= vad-kw1 0) (<= vad-kw1 1024)
+           (= vad-c1 (* 4 (* vad-ch1 vad-kw1))) (>= vad-c1 0) (<= vad-c1 4194304)
+           (>= vad-ch2 0) (<= vad-ch2 1024) (>= vad-kw2 0) (<= vad-kw2 1024)
+           (= vad-c2 (* 4 (* vad-ch2 vad-kw2))) (>= vad-c2 0) (<= vad-c2 4194304)
+           (>= vad-ch3 0) (<= vad-ch3 1024) (>= vad-kw3 0) (<= vad-kw3 1024)
+           (= vad-c3 (* 4 (* vad-ch3 vad-kw3))) (>= vad-c3 0) (<= vad-c3 4194304)
+           (>= patch-size 0) (<= patch-size 32) (or (= kind 4) (= patch-size 0)) (or (not (= kind 4)) (>= patch-size 1))
+           (= pe-scr (* 12 (* patch-size patch-size))) (>= pe-scr 0) (<= pe-scr 12288)
+           (>= need 64) (<= need 4194304)
+           (or (= kind 3) (and (>= need attn) (>= need (* (/ (+ emb 31) 32) 36))))
+           (or (not (= kind 2))
+               (and (>= need (* 4 fft-bins)) (>= need 1600) (>= need (* 12 emb)) (>= need (* 12 mel-bins))))
+           (or (not (= kind 3))
+               (and (>= need (* 4 vad-stft)) (>= need 1024)
+                    (>= need vad-c0) (>= need vad-c1) (>= need vad-c2) (>= need vad-c3)))
+           (or (not (= kind 4)) (>= need pe-scr))
+           (>= op-scratch 0)
+           (or (<= op-scratch 64)
+               (and (or (= kind 1) (= kind 2) (= kind 4))
+                    (or (<= op-scratch attn) (<= op-scratch (* (/ (+ emb 31) 32) 36))))
+               (and (= kind 2)
+                    (or (<= op-scratch (* 4 fft-bins)) (<= op-scratch 1600)
+                        (<= op-scratch (* 12 emb)) (<= op-scratch (* 12 mel-bins))))
+               (and (= kind 3)
+                    (or (<= op-scratch (* 4 vad-stft)) (<= op-scratch 1024)
+                        (<= op-scratch vad-c0) (<= op-scratch vad-c1)
+                        (<= op-scratch vad-c2) (<= op-scratch vad-c3)))
+               (and (= kind 4) (<= op-scratch pe-scr)))))
+    (ensures
+      (and (>= result 64)
+           (= (mod result 64) 0)
+           (>= result need)
+           (<= op-scratch result)
+           (< result 281474976710656)))
+    (- (+ need 63) (mod (+ need 63) 64)))
+
+  ;; B35 [E] W5: ENCODER_KV role offset formula (Appendix A.6, Section 6.2 and Predicate 6).
+  ;; Proves from the role-size multiplicative equations (`kv_head_stride = t_src * kv_row_bytes`,
+  ;; `side_stride = n_kv * kv_head_stride`, `layer_stride = 2 * side_stride`,
+  ;; `role_bytes = n_layers * layer_stride`) that for any decoder `layer < n_layers`,
+  ;; `kv_side in {0, 1}`, `kv_head < n_kv`, `src_pos < t_src`, and any `eff_ctx` (completely
+  ;; independent of `eff_ctx`), `[off, off + kv_row_bytes)` stays inside `ENCODER_KV` `< 2^48`.
+  (def encoder-kv-index-bound
+       ((layer i64) (kv-side i64) (kv-head i64) (src-pos i64) (n-layers i64) (n-kv i64) (t-src i64)
+        (eff-ctx i64) (kv-row-bytes i64) (kv-head-stride i64) (side-stride i64) (layer-stride i64)
+        (role-bytes i64)) -> i64
+    (requires
+      (and (>= n-layers 1) (<= n-layers 256)
+           (>= n-kv 1) (<= n-kv 256)
+           (>= t-src 1) (<= t-src 4096)
+           (>= eff-ctx 0) (<= eff-ctx 131072)
+           (>= kv-row-bytes 34) (<= kv-row-bytes 512)
+           (>= layer 0) (< layer n-layers)
+           (>= kv-side 0) (< kv-side 2)
+           (>= kv-head 0) (< kv-head n-kv)
+           (>= src-pos 0) (< src-pos t-src)
+           (= kv-head-stride (* t-src kv-row-bytes))
+           (= side-stride (* n-kv kv-head-stride))
+           (= layer-stride (* 2 side-stride))
+           (= role-bytes (* n-layers layer-stride))
+           (< role-bytes 281474976710656)
+           (<= (+ (* src-pos kv-row-bytes) kv-row-bytes) kv-head-stride)
+           (<= (+ (* kv-head kv-head-stride) kv-head-stride) side-stride)
+           (<= (+ (* kv-side side-stride) side-stride) layer-stride)
+           (<= (+ (* layer layer-stride) layer-stride) role-bytes)
+           (>= (* src-pos kv-row-bytes) 0)
+           (>= (* kv-head kv-head-stride) 0)
+           (>= (* kv-side side-stride) 0)
+           (>= (* layer layer-stride) 0)))
+    (ensures
+      (and (>= result 0)
+           (<= (+ result kv-row-bytes) role-bytes)
+           (< (+ result kv-row-bytes) 281474976710656)))
+    (+ (+ (+ (* layer layer-stride) (* kv-side side-stride)) (* kv-head kv-head-stride)) (* src-pos kv-row-bytes))))

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 audit F3 follow-up: splitting a `num` local on a failed `f64p` yields the exact `int`, so adding an `f64`
+;; to it in that branch is still rejected by the exactness rule.
+(def bad ((x num)) -> num (if (f64p x) 0.0 (* x 1.5)))
+
+(def main () -> i64 0)

@@ -1,0 +1,839 @@
+;;; tests/ml/m12_opt7_gemm_bwd_fused_test.aln -- Transposed GEMM/BMM & fused CPU backward parity/perf gate
+;;;
+;;; Verifies the ML-OPT7 optimizations on 1-thread and 8-thread daemons:
+;;;   1. Transposed GEMM / BMM (NN == NT == TN == TT bitwise, 1T == 8T bitwise) across odd tails,
+;;;      partial last column panels, multi-K blocks, pooled 2-D grids, and B < nthreads batches;
+;;;      compiled-plan parity; CPU_LINEAR_BIAS (with & without bias) bitwise parity; GEMM_EPI
+;;;      (none/relu/silu/gelu/gelu_tanh/sigmoid) across all 4 transpose modes bitwise == unfused.
+;;;   2. CPU_SDPA_BWD_Q / CPU_SDPA_BWD_KV (dK & dV) across D <= 64, 64 < D <= 128, D > 128,
+;;;      Sk > 64, BH*Sq > 512 (heap f32 stats), Sk < Sq masked rows, single-key rows, NaN rows,
+;;;      and odd-D (1/15/17/65) v[0]=+Inf under live FE_INVALID trap: 1T == 8T bitwise & == VJP.
+;;;   3. CPU_LAYERNORM_BWD_DX (with/without weight) and CPU_RMSNORM_BWD_DX: 1T == 8T bitwise and
+;;;      close to pure f64 autograd VJP across odd/aligned widths and pooled shapes.
+;;;   4. EW_CHAIN maxs/mins including +-0.0, NaN, +-Inf, odd tails and pooled sizes: bitwise ==
+;;;      eager EW_BINARY max/min and 1T == 8T bitwise.
+;;;   5. Multi-thread scaling gates for transposed BMM 2 x 256^3 (NT & TN) and SDPA_BWD_KV
+;;;      (skipped when ALIEN_M12_NO_PERF=1 or fewer than 4 pool threads).
+;;;   6. Zero leaked handles (active_handles == 0) on both daemons.
+;;;
+;;; Run from repo root (ALIEN_ML_RT_BIN=<daemon> tests a prebuilt, scalar or sanitized daemon;
+;;; set ALIEN_M12_NO_PERF=1 for sanitized daemons):
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_opt7_gemm_bwd_fused_test.aln --run main
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and deterministic generators
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . val) pair or raises with label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "M12_OPT7 FAIL [" label "]: " (format-sexp res)))))
+
+;; Raises with label unless cond-val is truthy.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M12_OPT7 FAIL [" label "]"))))
+
+;; Absolute value for f64.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; First byte offset where two equal-length strings differ, or -1.
+(def- first-byte-diff ((a str) (b str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (byte a i) (byte b i)) (first-byte-diff a b (fx+ i 1) n))
+    (t i)))
+
+;; Asserts raw f32 byte strings are identical, reporting the first differing element index.
+(def- assert-bytes-eq! ((label str) (want str) (got str)) -> bool
+  (if (equal want got)
+    t
+    (let ((d (if (fx= (len want) (len got)) (first-byte-diff want got 0 (len want)) 0)))
+      (error (cat "M12_OPT7 BIT MISMATCH [" label "] at f32 element " (str (fx/ d 4))
+                  " (byte lens " (str (len want)) " vs " (str (len got)) ")")))))
+
+;; First index where two f32 vectors disagree in bits (treating NaN == NaN), or -1.
+(def- f32-bits-diff ((a any) (b any) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((x (f32-vec-ref a i))
+          (y (f32-vec-ref b i)))
+      (if (or (and (num/f64-nan-p x) (num/f64-nan-p y))
+              (fx= (bc/f32-to-bits x) (bc/f32-to-bits y)))
+        (f32-bits-diff a b (fx+ i 1) n)
+        i))))
+
+;; Asserts two f32 vectors match bit for bit (canonical NaN matches NaN).
+(def- assert-f32-bits! ((label str) (want any) (got any)) -> bool
+  (progn
+    (assert-true (cat label " len mismatch") (fx= (f32-vec-len want) (f32-vec-len got)))
+    (let ((d (f32-bits-diff want got 0 (f32-vec-len want))))
+      (if (fx< d 0)
+        t
+        (error (cat "M12_OPT7 BIT MISMATCH [" label "] at " (str d) ": "
+                    (str (f32-vec-ref want d)) " vs " (str (f32-vec-ref got d))))))))
+
+;; First index where f32 vector actual deviates from f64 list expected beyond tol * max(1, |e|).
+(def- f32-close-diff ((actual any) (expected (list any)) (i i64) (tol f64)) -> i64
+  (if (null expected)
+    -1
+    (let ((a (f32-vec-ref actual i))
+          (b (f64 (car expected))))
+      (cond
+        ((and (num/f64-nan-p a) (num/f64-nan-p b))
+         (f32-close-diff actual (cdr expected) (fx+ i 1) tol))
+        ((and (not (num/f64-nan-p a)) (not (num/f64-nan-p b))
+              (num/f64-le (fabs (f64- a b)) (f64* tol (if (f64> (fabs b) 1.0) (fabs b) 1.0))))
+         (f32-close-diff actual (cdr expected) (fx+ i 1) tol))
+        (t i)))))
+
+;; Asserts f32 vector actual matches expected list within tol.
+(def- assert-f32-close! ((label str) (actual any) (expected (list any)) (tol f64)) -> bool
+  (progn
+    (assert-true (cat label " len mismatch") (fx= (f32-vec-len actual) (length expected)))
+    (let ((d (f32-close-diff actual expected 0 tol)))
+      (if (fx< d 0)
+        t
+        (error (cat "M12_OPT7 CLOSE FAIL [" label "] at " (str d) ": got "
+                    (str (f32-vec-ref actual d)) " expected " (str (nth d expected))))))))
+
+;; Accumulates n deterministic f32-representable values in [-scale, scale].
+(def- gen-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((sd (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+           (u (f64/ (f64 (fxmod (fxshr sd 4) 1000003)) 1000003.0))
+           (v (num/f32-round (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+      (gen-loop (fx+ i 1) n sd scale (cons v acc)))))
+
+;; Deterministic pseudo-random f32-rounded values for test tensors.
+(def- gen ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-loop 0 n (fx+ (fx* seed 7919) 17) scale nil))
+
+;; Accumulates transposed element idx = c * rows + r downward from rows * cols - 1.
+(def- transpose-loop ((v any) (rows i64) (cols i64) (idx i64) (acc (list f64))) -> (list f64)
+  (if (fx< idx 0)
+    acc
+    (let ((c (fx/ idx rows))
+          (r (fxmod idx rows)))
+      (transpose-loop v rows cols (fx- idx 1) (cons (f32-vec-ref v (fx+ (fx* r cols) c)) acc)))))
+
+;; Returns row-major (cols, rows) transpose of a (rows, cols) f32 vector.
+(def- transpose-f32 ((v any) (rows i64) (cols i64)) -> (list f64)
+  (transpose-loop v rows cols (fx- (fx* rows cols) 1) nil))
+
+;; Extracts elements [lo, hi) of f32 vector v as a list.
+(def- vec-slice-loop ((v any) (i i64) (lo i64) (acc (list f64))) -> (list f64)
+  (if (fx< i lo) acc (vec-slice-loop v (fx- i 1) lo (cons (f32-vec-ref v i) acc))))
+
+;; Returns per-batch transposes of nb stacked (rows, cols) matrices in v.
+(def- batch-transpose-loop ((v any) (bi i64) (rows i64) (cols i64) (acc (list f64))) -> (list f64)
+  (if (fx< bi 0)
+    acc
+    (let* ((sz (fx* rows cols))
+           (sl (vec-slice-loop v (fx- (fx* (fx+ bi 1) sz) 1) (fx* bi sz) nil))
+           (one (transpose-f32 (f32-vec-from-list sl) rows cols)))
+      (batch-transpose-loop v (fx- bi 1) rows cols (append one acc)))))
+
+;; Transposes each of nb (rows, cols) matrices in f32 vector v.
+(def- batch-transpose-f32 ((v any) (nb i64) (rows i64) (cols i64)) -> (list f64)
+  (batch-transpose-loop v (fx- nb 1) rows cols nil))
+
+;; ---------------------------------------------------------------------------
+;; Daemon plumbing (ALIEN_ML_RT_BIN or rt/rt-build-daemon, no hardcoded paths)
+;; ---------------------------------------------------------------------------
+
+;; Resolves the daemon binary via ALIEN_ML_RT_BIN or the cached repo build.
+(def- resolve-daemon-bin! () -> str (!fs !fs-ro !exec)
+  (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-bin) (fx> (len env-bin) 0))
+      env-bin
+      (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Starts a CPU daemon through a wrapper script that pins ALIEN_ML_THREADS.
+(def- start-session! ((tmpdir str) (bin str) (threads i64)) -> rt/RtSession (!io !fs !net !exec !try)
+  (let* ((wrap (sh/path-join tmpdir (cat "opt7_rt_" (str threads) ".sh")))
+         (script (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec \"" bin "\" \"$@\"\n"))
+         (_w (assert-true (cat "write " wrap) (sh/write-atomic wrap script 448))))
+    (assert-ok (cat "rt-start threads=" (str threads)) (rt/rt-start wrap "cpu"))))
+
+;; Reads an integer INFO field from sess, or -1 if absent.
+(def- info-int! ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (v (s/parse-int-strict (map-get-or info key ""))))
+    (if (null v) -1 v)))
+
+;; Formats a handle reference for V1 batch lines.
+(def- hr ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; Uploads an f32 list to sess and returns its handle.
+(def- up-f32! ((sess rt/RtSession) (vals (list f64))) -> i64 (!io !fs !net !try)
+  (assert-ok "upload f32" (rt/rt-upload-f32 sess (f32-vec-from-list vals))))
+
+;; Frees every handle in hs on sess.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (let ((_f (assert-ok "free" (rt/rt-free sess (car hs)))))
+      (free-all! sess (cdr hs)))))
+
+;; Sends one V1 command whose reply is "OK <id> <handle>" and returns the handle.
+(def- rpc-handle! ((sess rt/RtSession) (cmd str)) -> i64 (!io !net !try)
+  (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+         (reply (assert-ok cmd (rt/rt-raw-rpc sess (cat "V1 " id " " cmd))))
+         (pfx (cat "OK " id " "))
+         (_p (assert-true (cat cmd ": " reply) (s/starts-with reply pfx)))
+         (h (s/parse-int-strict (s/trim (sub reply (len pfx) (len reply))))))
+    (if (null h) (error (cat "M12_OPT7 FAIL [" cmd "]: malformed reply " reply)) h)))
+
+;; Downloads h as raw f32 bytes and frees h.
+(def- take-bytes! ((sess rt/RtSession) (h i64)) -> str (!io !fs-ro !net !try)
+  (let ((b (assert-ok "download bytes" (rt/rt-download-bytes sess h))))
+    (free-all! sess (list h))
+    b))
+
+;; Runs one batch line on sess, downloads its output as raw bytes, and frees it.
+(def- run1-bytes! ((sess rt/RtSession) (line str)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line)))))
+    (take-bytes! sess (car hs))))
+
+;; Runs one batch line on sess, downloads its output as an f32-vec, and frees it.
+(def- run1-f32! ((sess rt/RtSession) (line str)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line))))
+         (v (assert-ok "download f32" (rt/rt-download-f32 sess (car hs)))))
+    (free-all! sess hs)
+    v))
+
+;; Builds a deterministic daemon-side f32 tensor sin/cos(arange(n) + shift) without Alien heap bloat.
+(def- wave! ((sess rt/RtSession) (fn str) (n i64) (shift i64)) -> i64 (!io !net !try)
+  (let* ((ar (rpc-handle! sess (cat "ARANGE f32 " (str n))))
+         (sh (rpc-handle! sess (cat "FILL f32 1 " (str shift))))
+         (mv (assert-ok "wave add" (rt/rt-ew-binary sess "add" ar sh)))
+         (out (assert-ok (cat "wave " fn) (rt/rt-ew-unary sess fn mv))))
+    (free-all! sess (list ar sh mv))
+    out))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Transposed GEMM, BMM, CPU_LINEAR_BIAS, GEMM_EPI, PLAN_RUN
+;; ---------------------------------------------------------------------------
+
+;; Checks NN == NT == TN == TT, CPU_LINEAR_BIAS, and 1T == 8T bitwise for one GEMM shape.
+(def- check-gemm-4trans! ((s1 rt/RtSession) (s8 rt/RtSession) (m i64) (n i64) (k i64) (seed i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((as (gen (fx* m k) seed 0.7))
+         (bs (gen (fx* k n) (fx+ seed 1) 0.7))
+         (bis (gen n (fx+ seed 2) 0.5))
+         (ats (transpose-f32 (f32-vec-from-list as) m k))
+         (bts (transpose-f32 (f32-vec-from-list bs) k n))
+         (ha1 (up-f32! s1 as)) (hat1 (up-f32! s1 ats))
+         (hb1 (up-f32! s1 bs)) (hbt1 (up-f32! s1 bts)) (hbi1 (up-f32! s1 bis))
+         (ha8 (up-f32! s8 as)) (hat8 (up-f32! s8 ats))
+         (hb8 (up-f32! s8 bs)) (hbt8 (up-f32! s8 bts)) (hbi8 (up-f32! s8 bis))
+         (dims (cat (str m) " " (str n) " " (str k)))
+         (tag (cat "GEMM " (str m) "x" (str n) "x" (str k)))
+         (nn1 (run1-bytes! s1 (cat "GEMM " (hr ha1) " " (hr hb1) " " dims " 0 0")))
+         (nt1 (run1-bytes! s1 (cat "GEMM " (hr ha1) " " (hr hbt1) " " dims " 0 1")))
+         (tn1 (run1-bytes! s1 (cat "GEMM " (hr hat1) " " (hr hb1) " " dims " 1 0")))
+         (tt1 (run1-bytes! s1 (cat "GEMM " (hr hat1) " " (hr hbt1) " " dims " 1 1")))
+         (nn8 (run1-bytes! s8 (cat "GEMM " (hr ha8) " " (hr hb8) " " dims " 0 0")))
+         (nt8 (run1-bytes! s8 (cat "GEMM " (hr ha8) " " (hr hbt8) " " dims " 0 1")))
+         (tn8 (run1-bytes! s8 (cat "GEMM " (hr hat8) " " (hr hb8) " " dims " 1 0")))
+         (tt8 (run1-bytes! s8 (cat "GEMM " (hr hat8) " " (hr hbt8) " " dims " 1 1")))
+         (lb0-1 (run1-bytes! s1 (cat "CPU_LINEAR_BIAS " (hr ha1) " " (hr hbt1) " 0 " dims)))
+         (lb0-8 (run1-bytes! s8 (cat "CPU_LINEAR_BIAS " (hr ha8) " " (hr hbt8) " 0 " dims)))
+         (lbb-1 (run1-bytes! s1 (cat "CPU_LINEAR_BIAS " (hr ha1) " " (hr hbt1) " " (hr hbi1) " " dims)))
+         (lbb-8 (run1-bytes! s8 (cat "CPU_LINEAR_BIAS " (hr ha8) " " (hr hbt8) " " (hr hbi8) " " dims)))
+         ;; Reference GEMM + broadcast bias via COPY_STRIDED + EW_BINARY add on 1T
+         (g1h (rpc-handle! s1 (cat "GEMM " (str ha1) " " (str hb1) " " dims " 0 0")))
+         (bb1 (rpc-handle! s1 (cat "COPY_STRIDED " (str hbi1) " 2 0 " (str m) "," (str n)
+                                   " 0,1 " (str (fx* m n)) " 0 " (str n) ",1")))
+         (ref-b (take-bytes! s1 (assert-ok "bias add" (rt/rt-ew-binary s1 "add" g1h bb1)))))
+    (assert-bytes-eq! (cat tag " 1T NN == NT") nn1 nt1)
+    (assert-bytes-eq! (cat tag " 1T NN == TN") nn1 tn1)
+    (assert-bytes-eq! (cat tag " 1T NN == TT") nn1 tt1)
+    (assert-bytes-eq! (cat tag " 8T NN == 1T NN") nn1 nn8)
+    (assert-bytes-eq! (cat tag " 8T NT == 1T NN") nn1 nt8)
+    (assert-bytes-eq! (cat tag " 8T TN == 1T NN") nn1 tn8)
+    (assert-bytes-eq! (cat tag " 8T TT == 1T NN") nn1 tt8)
+    (assert-bytes-eq! (cat tag " 1T LINEAR_BIAS(0) == NN") nn1 lb0-1)
+    (assert-bytes-eq! (cat tag " 8T LINEAR_BIAS(0) == NN") nn1 lb0-8)
+    (assert-bytes-eq! (cat tag " 1T LINEAR_BIAS(b) == NN+b") ref-b lbb-1)
+    (assert-bytes-eq! (cat tag " 8T LINEAR_BIAS(b) == NN+b") ref-b lbb-8)
+    (free-all! s1 (list ha1 hat1 hb1 hbt1 hbi1 g1h bb1))
+    (free-all! s8 (list ha8 hat8 hb8 hbt8 hbi8))))
+
+;; Checks BMM NN == NT == TN == TT and 1T == 8T bitwise for one batched shape.
+(def- check-bmm-4trans! ((s1 rt/RtSession) (s8 rt/RtSession) (nb i64) (m i64) (n i64) (k i64) (seed i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((as (gen (fx* nb (fx* m k)) seed 0.6))
+         (bs (gen (fx* nb (fx* k n)) (fx+ seed 1) 0.6))
+         (ats (batch-transpose-f32 (f32-vec-from-list as) nb m k))
+         (bts (batch-transpose-f32 (f32-vec-from-list bs) nb k n))
+         (ha1 (up-f32! s1 as)) (hat1 (up-f32! s1 ats))
+         (hb1 (up-f32! s1 bs)) (hbt1 (up-f32! s1 bts))
+         (ha8 (up-f32! s8 as)) (hat8 (up-f32! s8 ats))
+         (hb8 (up-f32! s8 bs)) (hbt8 (up-f32! s8 bts))
+         (dims (cat (str nb) " " (str m) " " (str n) " " (str k)))
+         (tag (cat "BMM " (str nb) "x" (str m) "x" (str n) "x" (str k)))
+         (nn1 (run1-bytes! s1 (cat "BMM " (hr ha1) " " (hr hb1) " " dims " 0 0")))
+         (nt1 (run1-bytes! s1 (cat "BMM " (hr ha1) " " (hr hbt1) " " dims " 0 1")))
+         (tn1 (run1-bytes! s1 (cat "BMM " (hr hat1) " " (hr hb1) " " dims " 1 0")))
+         (tt1 (run1-bytes! s1 (cat "BMM " (hr hat1) " " (hr hbt1) " " dims " 1 1")))
+         (nn8 (run1-bytes! s8 (cat "BMM " (hr ha8) " " (hr hb8) " " dims " 0 0")))
+         (nt8 (run1-bytes! s8 (cat "BMM " (hr ha8) " " (hr hbt8) " " dims " 0 1")))
+         (tn8 (run1-bytes! s8 (cat "BMM " (hr hat8) " " (hr hb8) " " dims " 1 0")))
+         (tt8 (run1-bytes! s8 (cat "BMM " (hr hat8) " " (hr hbt8) " " dims " 1 1")))
+         ;; Also check PLAN_RUN matches standalone verb for NT and TN on 8T
+         (pnt (assert-ok "plan NT" (rt/rt-plan-create s8 2 (list 0) (list (cat "BMM p:0 p:1 " dims " 0 1")))))
+         (ptn (assert-ok "plan TN" (rt/rt-plan-create s8 2 (list 0) (list (cat "BMM p:0 p:1 " dims " 1 0")))))
+         (rnt (assert-ok "run plan NT" (rt/rt-plan-run s8 pnt (list ha8 hbt8) nil)))
+         (rtn (assert-ok "run plan TN" (rt/rt-plan-run s8 ptn (list hat8 hb8) nil)))
+         (bnt (take-bytes! s8 (car rnt)))
+         (btn (take-bytes! s8 (car rtn))))
+    (assert-ok "free plan NT" (rt/rt-plan-free s8 pnt))
+    (assert-ok "free plan TN" (rt/rt-plan-free s8 ptn))
+    (assert-bytes-eq! (cat tag " 1T NN == NT") nn1 nt1)
+    (assert-bytes-eq! (cat tag " 1T NN == TN") nn1 tn1)
+    (assert-bytes-eq! (cat tag " 1T NN == TT") nn1 tt1)
+    (assert-bytes-eq! (cat tag " 8T NN == 1T NN") nn1 nn8)
+    (assert-bytes-eq! (cat tag " 8T NT == 1T NN") nn1 nt8)
+    (assert-bytes-eq! (cat tag " 8T TN == 1T NN") nn1 tn8)
+    (assert-bytes-eq! (cat tag " 8T TT == 1T NN") nn1 tt8)
+    (assert-bytes-eq! (cat tag " 8T plan NT == NN") nn1 bnt)
+    (assert-bytes-eq! (cat tag " 8T plan TN == NN") nn1 btn)
+    (free-all! s1 (list ha1 hat1 hb1 hbt1))
+    (free-all! s8 (list ha8 hat8 hb8 hbt8))))
+
+;; Checks one GEMM_EPI activation across all 4 transpose modes (NN/NT/TN/TT) 1T == 8T == unfused.
+(def- check-gemm-epi-act! ((s1 rt/RtSession) (s8 rt/RtSession) (act str) (m i64) (n i64) (k i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a1 (wave! s1 "sin" (fx* m k) 1)) (b1 (wave! s1 "cos" (fx* k n) 3))
+         (bi1 (wave! s1 "sin" n 5)) (re1 (wave! s1 "cos" (fx* m n) 7))
+         (a8 (wave! s8 "sin" (fx* m k) 1)) (b8 (wave! s8 "cos" (fx* k n) 3))
+         (bi8 (wave! s8 "sin" n 5)) (re8 (wave! s8 "cos" (fx* m n) 7))
+         (bb1 (rpc-handle! s1 (cat "COPY_STRIDED " (str bi1) " 2 0 " (str m) "," (str n)
+                                   " 0,1 " (str (fx* m n)) " 0 " (str n) ",1"))))
+    (check-gemm-epi-mode! s1 s8 act a1 b1 bi1 re1 bb1 a8 b8 bi8 re8 m n k 0 0)
+    (check-gemm-epi-mode! s1 s8 act a1 b1 bi1 re1 bb1 a8 b8 bi8 re8 m n k 0 1)
+    (check-gemm-epi-mode! s1 s8 act a1 b1 bi1 re1 bb1 a8 b8 bi8 re8 m n k 1 0)
+    (check-gemm-epi-mode! s1 s8 act a1 b1 bi1 re1 bb1 a8 b8 bi8 re8 m n k 1 1)
+    (free-all! s1 (list a1 b1 bi1 re1 bb1))
+    (free-all! s8 (list a8 b8 bi8 re8))))
+
+;; Checks one (ta, tb) transpose mode of GEMM_EPI against unfused GEMM + bias + res + act on 1T & 8T.
+(def- check-gemm-epi-mode! ((s1 rt/RtSession) (s8 rt/RtSession) (act str)
+                            (a1 i64) (b1 i64) (bi1 i64) (re1 i64) (bb1 i64)
+                            (a8 i64) (b8 i64) (bi8 i64) (re8 i64)
+                            (m i64) (n i64) (k i64) (ta i64) (tb i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dims (cat (str m) " " (str n) " " (str k) " " (str ta) " " (str tb)))
+         (tag (cat "GEMM_EPI " act " t=" (str ta) (str tb)))
+         (g1 (rpc-handle! s1 (cat "GEMM " (str a1) " " (str b1) " " dims)))
+         (ab1 (assert-ok "epi ref +b" (rt/rt-ew-binary s1 "add" g1 bb1)))
+         (ar1 (assert-ok "epi ref +r" (rt/rt-ew-binary s1 "add" ab1 re1)))
+         (e1 (run1-bytes! s1 (cat "GEMM_EPI " act " " (hr a1) " " (hr b1) " " (hr bi1) " " (hr re1) " " dims)))
+         (e8 (run1-bytes! s8 (cat "GEMM_EPI " act " " (hr a8) " " (hr b8) " " (hr bi8) " " (hr re8) " " dims))))
+    (assert-bytes-eq! (cat tag " 1T == 8T") e1 e8)
+    (if (not (equal act "gelu_tanh"))
+      (let* ((ref-h (if (equal act "none") ar1 (assert-ok (cat "epi ref " act) (rt/rt-ew-unary s1 act ar1))))
+             (ref-b (assert-ok "dl epi ref" (rt/rt-download-bytes s1 ref-h))))
+        (assert-bytes-eq! (cat tag " 1T == unfused") ref-b e1)
+        (if (not (fx= ref-h ar1)) (free-all! s1 (list ref-h)) t))
+      t)
+    (free-all! s1 (list g1 ab1 ar1))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: SDPA_BWD_Q / SDPA_BWD_KV parity (1T == 8T bitwise + vs pure VJP)
+;; ---------------------------------------------------------------------------
+
+;; Masked pure f64 SDPA reference for autograd VJP verification.
+(def- sdpa-pure-ref ((q any) (k any) (v any) (sq i64) (sk i64) (causal bool) (scale f64)) -> any
+  (let* ((scores (ops/t-mul (ops/t-bmm q (ten/t-transpose k 1 2))
+                            (ten/tensor-full '() 'f64 scale)))
+         (masked (if causal
+                   (let* ((off (fx- sk sq))
+                          (mask (ten/tensor-from-bool-list (list 1 sq sk)
+                                  (sdpa-mask-vals 0 0 sq sk off nil))))
+                     (ops/t-where mask (ten/tensor-full '() 'f64 (num/f64-ninf)) scores))
+                   scores))
+         (probs (ops/t-softmax masked -1)))
+    (ops/t-bmm probs v)))
+
+;; Builds the causal boolean mask (t for masked keys j > i + off) for (sq, sk).
+(def- sdpa-mask-vals ((i i64) (j i64) (sq i64) (sk i64) (off i64) (acc (list bool))) -> (list bool)
+  (cond
+    ((fx>= i sq) (reverse acc))
+    ((fx>= j sk) (sdpa-mask-vals (fx+ i 1) 0 sq sk off acc))
+    (t (sdpa-mask-vals i (fx+ j 1) sq sk off
+                       (cons (fx> j (fx+ i off)) acc)))))
+
+;; Checks SDPA_BWD_Q and SDPA_BWD_KV (dK & dV) 1T == 8T bitwise and vs pure f64 VJP.
+(def- check-sdpa-bwd-vjp! ((s1 rt/RtSession) (s8 rt/RtSession) (bh i64) (sq i64) (sk i64)
+                           (d i64) (causal bool) (scale f64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nq (fx* (fx* bh sq) d))
+         (nk (fx* (fx* bh sk) d))
+         (qs (gen nq seed 0.6))
+         (ks (gen nk (fx+ seed 1) 0.6))
+         (vs (gen nk (fx+ seed 2) 0.6))
+         (dos (gen nq (fx+ seed 3) 0.6))
+         (hq1 (up-f32! s1 qs)) (hk1 (up-f32! s1 ks)) (hv1 (up-f32! s1 vs)) (hdo1 (up-f32! s1 dos))
+         (hq8 (up-f32! s8 qs)) (hk8 (up-f32! s8 ks)) (hv8 (up-f32! s8 vs)) (hdo8 (up-f32! s8 dos))
+         (cf (if causal "1" "0"))
+         (dims (cat (str bh) " " (str sq) " " (str sk) " " (str d) " " cf " " (str scale)))
+         (tag (cat "SDPA_BWD " (str bh) "x" (str sq) "x" (str sk) "x" (str d) " c=" cf))
+         (ho1 (car (assert-ok "fwd 1T" (rt/rt-batch-run s1 nil (list 0)
+                                         (list (cat "CPU_SDPA_FWD " (hr hq1) " " (hr hk1) " " (hr hv1) " " dims))))))
+         (ho8 (car (assert-ok "fwd 8T" (rt/rt-batch-run s8 nil (list 0)
+                                         (list (cat "CPU_SDPA_FWD " (hr hq8) " " (hr hk8) " " (hr hv8) " " dims))))))
+         (a1 (cat (hr hdo1) " " (hr hq1) " " (hr hk1) " " (hr hv1) " " (hr ho1) " " dims))
+         (a8 (cat (hr hdo8) " " (hr hq8) " " (hr hk8) " " (hr hv8) " " (hr ho8) " " dims))
+         (dq1 (run1-f32! s1 (cat "CPU_SDPA_BWD_Q " a1)))
+         (dq8 (run1-f32! s8 (cat "CPU_SDPA_BWD_Q " a8)))
+         (dk1 (run1-f32! s1 (cat "CPU_SDPA_BWD_KV " a1 " 0")))
+         (dk8 (run1-f32! s8 (cat "CPU_SDPA_BWD_KV " a8 " 0")))
+         (dv1 (run1-f32! s1 (cat "CPU_SDPA_BWD_KV " a1 " 1")))
+         (dv8 (run1-f32! s8 (cat "CPU_SDPA_BWD_KV " a8 " 1")))
+         (qt (ten/tensor-from-f64-list (list bh sq d) qs))
+         (kt (ten/tensor-from-f64-list (list bh sk d) ks))
+         (vt (ten/tensor-from-f64-list (list bh sk d) vs))
+         (dot (ten/tensor-from-f64-list (list bh sq d) dos))
+         (vg (ag/value-and-vjp (lambda (p) (sdpa-pure-ref (car p) (car (cdr p)) (cdr (cdr p)) sq sk causal scale))
+                               (cons qt (cons kt vt)) dot))
+         (grads (cdr vg)))
+    (assert-f32-bits! (cat tag " dq 1T == 8T") dq1 dq8)
+    (assert-f32-bits! (cat tag " dk 1T == 8T") dk1 dk8)
+    (assert-f32-bits! (cat tag " dv 1T == 8T") dv1 dv8)
+    (assert-f32-close! (cat tag " dq vs VJP") dq1 (ten/tensor-to-list (car grads)) 1.0e-4)
+    (assert-f32-close! (cat tag " dk vs VJP") dk1 (ten/tensor-to-list (car (cdr grads))) 1.0e-4)
+    (assert-f32-close! (cat tag " dv vs VJP") dv1 (ten/tensor-to-list (cdr (cdr grads))) 1.0e-4)
+    (free-all! s1 (list hq1 hk1 hv1 hdo1 ho1))
+    (free-all! s8 (list hq8 hk8 hv8 hdo8 ho8))))
+
+;; Checks large SDPA_BWD (heap f32 stats BH*Sq > 512, Sk > 64, D=64/96/144) 1T == 8T bitwise.
+(def- check-sdpa-bwd-large! ((s1 rt/RtSession) (s8 rt/RtSession) (bh i64) (sq i64) (sk i64)
+                             (d i64) (causal i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nq (fx* (fx* bh sq) d))
+         (nk (fx* (fx* bh sk) d))
+         (hq1 (wave! s1 "sin" nq 1)) (hk1 (wave! s1 "cos" nk 3))
+         (hv1 (wave! s1 "sin" nk 5)) (hdo1 (wave! s1 "cos" nq 7))
+         (hq8 (wave! s8 "sin" nq 1)) (hk8 (wave! s8 "cos" nk 3))
+         (hv8 (wave! s8 "sin" nk 5)) (hdo8 (wave! s8 "cos" nq 7))
+         (dims (cat (str bh) " " (str sq) " " (str sk) " " (str d) " " (str causal) " 0.125"))
+         (tag (cat "SDPA_BWD large " (str bh) "x" (str sq) "x" (str sk) "x" (str d)))
+         (ho1 (car (assert-ok "lfwd 1T" (rt/rt-batch-run s1 nil (list 0)
+                                          (list (cat "CPU_SDPA_FWD " (hr hq1) " " (hr hk1) " " (hr hv1) " " dims))))))
+         (ho8 (car (assert-ok "lfwd 8T" (rt/rt-batch-run s8 nil (list 0)
+                                          (list (cat "CPU_SDPA_FWD " (hr hq8) " " (hr hk8) " " (hr hv8) " " dims))))))
+         (a1 (cat (hr hdo1) " " (hr hq1) " " (hr hk1) " " (hr hv1) " " (hr ho1) " " dims))
+         (a8 (cat (hr hdo8) " " (hr hq8) " " (hr hk8) " " (hr hv8) " " (hr ho8) " " dims))
+         (dq1 (run1-bytes! s1 (cat "CPU_SDPA_BWD_Q " a1)))
+         (dq8 (run1-bytes! s8 (cat "CPU_SDPA_BWD_Q " a8)))
+         (dk1 (run1-bytes! s1 (cat "CPU_SDPA_BWD_KV " a1 " 0")))
+         (dk8 (run1-bytes! s8 (cat "CPU_SDPA_BWD_KV " a8 " 0")))
+         (dv1 (run1-bytes! s1 (cat "CPU_SDPA_BWD_KV " a1 " 1")))
+         (dv8 (run1-bytes! s8 (cat "CPU_SDPA_BWD_KV " a8 " 1"))))
+    (assert-bytes-eq! (cat tag " dq 1T == 8T") dq1 dq8)
+    (assert-bytes-eq! (cat tag " dk 1T == 8T") dk1 dk8)
+    (assert-bytes-eq! (cat tag " dv 1T == 8T") dv1 dv8)
+    (free-all! s1 (list hq1 hk1 hv1 hdo1 ho1))
+    (free-all! s8 (list hq8 hk8 hv8 hdo8 ho8))))
+
+;; Checks SDPA_BWD edge cases: Sk < Sq fully masked rows and NaN row propagation.
+(def- check-sdpa-bwd-edges! ((s8 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* (;; Sk=2 < Sq=4 causal: query rows 0, 1 see 0 keys -> dq[0..1] == 0; row 2 sees 1 key -> dq[2] == 0
+         (qs (gen 128 91 0.5)) (ks (gen 64 92 0.5)) (vs (gen 64 93 0.5)) (dos (gen 128 94 0.5))
+         (hq (up-f32! s8 qs)) (hk (up-f32! s8 ks)) (hv (up-f32! s8 vs)) (hdo (up-f32! s8 dos))
+         (dims "1 4 2 32 1 0.25")
+         (ho (car (assert-ok "edge fwd" (rt/rt-batch-run s8 nil (list 0)
+                                          (list (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) " " dims))))))
+         (args (cat (hr hdo) " " (hr hq) " " (hr hk) " " (hr hv) " " (hr ho) " " dims))
+         (dq (run1-f32! s8 (cat "CPU_SDPA_BWD_Q " args)))
+         (dk (run1-f32! s8 (cat "CPU_SDPA_BWD_KV " args " 0")))
+         (dv (run1-f32! s8 (cat "CPU_SDPA_BWD_KV " args " 1")))
+         ;; NaN in Q row 0 propagates NaN into dq row 0 and dk/dv
+         (qnan (cons (num/f64-nan) (cdr qs)))
+         (hqn (up-f32! s8 qnan))
+         (hon (car (assert-ok "nan fwd" (rt/rt-batch-run s8 nil (list 0)
+                                          (list (cat "CPU_SDPA_FWD " (hr hqn) " " (hr hk) " " (hr hv) " 1 4 2 32 0 0.25"))))))
+         (an (cat (hr hdo) " " (hr hqn) " " (hr hk) " " (hr hv) " " (hr hon) " 1 4 2 32 0 0.25"))
+         (dqn (run1-f32! s8 (cat "CPU_SDPA_BWD_Q " an)))
+         (dkn (run1-f32! s8 (cat "CPU_SDPA_BWD_KV " an " 0")))
+         (dvn (run1-f32! s8 (cat "CPU_SDPA_BWD_KV " an " 1"))))
+    (assert-true "SDPA Sk<Sq row 0 masked dq==0" (f64= (f32-vec-ref dq 0) 0.0))
+    (assert-true "SDPA Sk<Sq row 1 masked dq==0" (f64= (f32-vec-ref dq 32) 0.0))
+    (assert-true "SDPA Sk<Sq row 2 single-key dq==0" (f64= (f32-vec-ref dq 64) 0.0))
+    (assert-true "SDPA Sk<Sq dk finite" (not (num/f64-nan-p (f32-vec-ref dk 0))))
+    (assert-true "SDPA Sk<Sq dv finite" (not (num/f64-nan-p (f32-vec-ref dv 0))))
+    (assert-true "SDPA NaN row dq[0] is NaN" (num/f64-nan-p (f32-vec-ref dqn 0)))
+    (assert-true "SDPA NaN row dk[0] is NaN" (num/f64-nan-p (f32-vec-ref dkn 0)))
+    (assert-true "SDPA NaN row dv[0] is NaN" (num/f64-nan-p (f32-vec-ref dvn 0)))
+    (free-all! s8 (list hq hk hv hdo ho hqn hon))))
+
+;; Generates n strictly positive f32-exact values so active lanes never form 0 * Inf.
+(def- pos-f32-loop ((i i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0)
+    acc
+    (pos-f32-loop (fx- i 1) seed
+                  (cons (f64+ 0.25 (f64* 0.125 (f64 (fxmod (fx+ (fx* i 7) (fx* seed 3)) 5)))) acc))))
+
+;; Builds a daemon wrapper that enables SIGFPE on FE_INVALID before rt_daemon_main runs.
+(def- build-fe-invalid-daemon! ((tmpdir str)) -> any (!fs !fs-ro !exec !try)
+  (let* ((env-cc (sh/getenv "ALIEN_ML_TRAP_CC"))
+         (cc
+           (cond
+             ((and (not (null env-cc)) (fx> (len env-cc) 0)) env-cc)
+             ((sh/which "gcc") "gcc")
+             ((sh/which "clang") "clang")
+             (t nil))))
+    (if (null cc)
+      nil
+      (let* ((src (sh/path-join tmpdir "opt7_fptrap.c"))
+             (out (sh/path-join tmpdir "opt7_rt_fptrap"))
+             (code (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
+                        "#include <fenv.h>\nint feenableexcept(int);\n"
+                        "int main(int argc, char **argv) {\n"
+                        "    feenableexcept(FE_INVALID);\n"
+                        "    return rt_daemon_main(argc, argv);\n}\n"))
+             (_w (assert-true "write trap src" (sh/write-atomic src code 420)))
+             (rc (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off"
+                                    "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                    "-I" (sh/abs-path "ext/ml") src "-o" out "-pthread" "-ldl" "-lm")
+                              "")))
+        (assert-true (cat "build FE_INVALID daemon failed: " (at rc 2)) (fx= (at rc 0) 0))
+        out))))
+
+;; Runs odd-D SDPA_BWD_Q and SDPA_BWD_KV (dK & dV) with v[0]=+Inf on sess and trap-sess.
+(def- check-sdpa-inf-odd-d! ((s1 rt/RtSession) (st rt/RtSession) (d i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((sq 3) (sk 3) (n (fx* sq d))
+         (qs (pos-f32-loop (fx- n 1) 1 nil))
+         (ks (pos-f32-loop (fx- n 1) 2 nil))
+         (vs (cons (num/f64-inf) (cdr (pos-f32-loop (fx- n 1) 3 nil))))
+         (dos (pos-f32-loop (fx- n 1) 4 nil))
+         (os (pos-f32-loop (fx- n 1) 5 nil))
+         (dims (cat "1 " (str sq) " " (str sk) " " (str d) " 0 0.25"))
+         (hq1 (up-f32! s1 qs)) (hk1 (up-f32! s1 ks)) (hv1 (up-f32! s1 vs))
+         (hdo1 (up-f32! s1 dos)) (ho1 (up-f32! s1 os))
+         (hqt (up-f32! st qs)) (hkt (up-f32! st ks)) (hvt (up-f32! st vs))
+         (hdot (up-f32! st dos)) (hot (up-f32! st os))
+         (a1 (cat (hr hdo1) " " (hr hq1) " " (hr hk1) " " (hr hv1) " " (hr ho1) " " dims))
+         (at (cat (hr hdot) " " (hr hqt) " " (hr hkt) " " (hr hvt) " " (hr hot) " " dims))
+         (dq1 (run1-bytes! s1 (cat "CPU_SDPA_BWD_Q " a1)))
+         (dqt (run1-bytes! st (cat "CPU_SDPA_BWD_Q " at)))
+         (dk1 (run1-bytes! s1 (cat "CPU_SDPA_BWD_KV " a1 " 0")))
+         (dkt (run1-bytes! st (cat "CPU_SDPA_BWD_KV " at " 0")))
+         (dv1 (run1-f32! s1 (cat "CPU_SDPA_BWD_KV " a1 " 1")))
+         (dvt (run1-f32! st (cat "CPU_SDPA_BWD_KV " at " 1"))))
+    (assert-bytes-eq! (cat "SDPA v[0]=+Inf D=" (str d) " dq trap == normal") dq1 dqt)
+    (assert-bytes-eq! (cat "SDPA v[0]=+Inf D=" (str d) " dk trap == normal") dk1 dkt)
+    (if (fx< d 16)
+      (assert-f32-bits! (cat "SDPA v[0]=+Inf D=" (str d) " dv trap == normal") dv1 dvt)
+      (assert-true (cat "SDPA v[0]=+Inf D=" (str d) " dv finite")
+                   (and (not (num/f64-nan-p (f32-vec-ref dvt 0)))
+                        (not (num/f64-inf-p (f32-vec-ref dvt 0))))))
+    (free-all! s1 (list hq1 hk1 hv1 hdo1 ho1))
+    (free-all! st (list hqt hkt hvt hdot hot))))
+
+;; Verifies one odd-N (M, N, K) GEMM or BMM with A=+Inf and B=1.0 raises 0 FE_INVALID across all 4 transpose modes.
+(def- check-gemm-inf-shape! ((s1 rt/RtSession) (st rt/RtSession) (dtype str) (bmm bool)
+                             (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((mult (if bmm 2 1))
+         (ha1 (rpc-handle! s1 (cat "FILL " dtype " " (str (fx* mult (fx* m k))) " inf")))
+         (hb1 (rpc-handle! s1 (cat "FILL " dtype " " (str (fx* mult (fx* k n))) " 1.0")))
+         (hat (rpc-handle! st (cat "FILL " dtype " " (str (fx* mult (fx* m k))) " inf")))
+         (hbt (rpc-handle! st (cat "FILL " dtype " " (str (fx* mult (fx* k n))) " 1.0")))
+         (verb (if bmm "BMM " "GEMM "))
+         (bstr (if bmm "2 " ""))
+         (dims (cat bstr (str m) " " (str n) " " (str k) " " (str ta) " " (str tb)))
+         (c1 (run1-bytes! s1 (cat verb (hr ha1) " " (hr hb1) " " dims)))
+         (ct (run1-bytes! st (cat verb (hr hat) " " (hr hbt) " " dims))))
+    (assert-bytes-eq! (cat verb dtype " A=+Inf " dims " trap == normal") c1 ct)
+    (free-all! s1 (list ha1 hb1))
+    (free-all! st (list hat hbt))))
+
+;; Runs all 4 transpose combinations for one (dtype, bmm, M, N, K) shape under the FE_INVALID trap daemon.
+(def- check-gemm-inf-4t! ((s1 rt/RtSession) (st rt/RtSession) (dtype str) (bmm bool)
+                          (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (check-gemm-inf-shape! s1 st dtype bmm m n k 0 0)
+  (check-gemm-inf-shape! s1 st dtype bmm m n k 0 1)
+  (check-gemm-inf-shape! s1 st dtype bmm m n k 1 0)
+  (check-gemm-inf-shape! s1 st dtype bmm m n k 1 1))
+
+;; Covers all four AVX-512 f32 GEMM/BMM kernels (GEMV M=1, small-M transb M=2, tile/kernel M=3/N=17, gemm2 M=16/N=65)
+;; plus the f64 AVX-512 tail kernel under live FE_INVALID traps.
+(def- check-gemm-inf-grid! ((s1 rt/RtSession) (st rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (check-gemm-inf-4t! s1 st "f32" nil 1 17 1)
+  (check-gemm-inf-4t! s1 st "f32" nil 2 33 16)
+  (check-gemm-inf-4t! s1 st "f32" nil 3 65 17)
+  (check-gemm-inf-4t! s1 st "f32" nil 16 17 16)
+  (check-gemm-inf-4t! s1 st "f32" nil 16 65 16)
+  (check-gemm-inf-4t! s1 st "f32" t 1 17 1)
+  (check-gemm-inf-4t! s1 st "f32" t 2 33 16)
+  (check-gemm-inf-4t! s1 st "f32" t 3 65 17)
+  (check-gemm-inf-4t! s1 st "f32" t 16 65 16)
+  (check-gemm-inf-4t! s1 st "f64" nil 16 13 8))
+
+;; Verifies odd-D (1, 15, 17, 65) v[0]=+Inf raises no FE_INVALID in SDPA_BWD_Q / SDPA_BWD_KV,
+;; and odd-N A=+Inf GEMM/BMM across all 4 AVX-512 f32 kernels + f64 tail raises 0 FE_INVALID traps.
+(def- check-sdpa-bwd-inf-trap! ((tmpdir str) (s1 rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((tbin (build-fe-invalid-daemon! tmpdir)))
+    (if (null tbin)
+      (progn (print "[SKIP] Gate 2b FE_INVALID odd-D SDPA trap: gcc/clang not found") t)
+      (let* ((st (start-session! tmpdir (str tbin) 1))
+             (r (xa-try
+                  (lambda ()
+                    (check-sdpa-inf-odd-d! s1 st 1)
+                    (check-sdpa-inf-odd-d! s1 st 15)
+                    (check-sdpa-inf-odd-d! s1 st 17)
+                    (check-sdpa-inf-odd-d! s1 st 65)
+                    (check-gemm-inf-grid! s1 st)
+                    (assert-true "trap daemon active_handles == 0" (fx= (info-int! st "active_handles") 0))
+                    t)))
+             (_stop (rt/rt-stop st)))
+        (if (eq (at r 0) 'ok)
+          (progn
+            (print "[PASS] Gate 2b: odd-D SDPA_BWD_Q/KV & odd-N GEMM/BMM (all 4 f32 kernels + f64, 4 transposes) raise 0 FE_INVALID")
+            t)
+          (error (cat "M12_OPT7 FAIL [Gate 2b FE_INVALID trap]: " (format-sexp (at r 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: CPU_LAYERNORM_BWD_DX & CPU_RMSNORM_BWD_DX parity
+;; ---------------------------------------------------------------------------
+
+;; Checks LayerNorm dx (with & without w) and RMSNorm dx: 1T == 8T bitwise and vs pure f64 VJP.
+(def- check-norm-bwd! ((s1 rt/RtSession) (s8 rt/RtSession) (rows i64) (cols i64) (seed i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (xs (gen n seed 1.5))
+         (dys (gen n (fx+ seed 1) 1.0))
+         (ws (gen cols (fx+ seed 2) 1.2))
+         (hx1 (up-f32! s1 xs)) (hdy1 (up-f32! s1 dys)) (hw1 (up-f32! s1 ws))
+         (hx8 (up-f32! s8 xs)) (hdy8 (up-f32! s8 dys)) (hw8 (up-f32! s8 ws))
+         (dims (cat (str rows) " " (str cols) " 1e-5"))
+         (tag (cat "NORM_BWD " (str rows) "x" (str cols)))
+         (rdx1 (run1-f32! s1 (cat "CPU_RMSNORM_BWD_DX " (hr hdy1) " " (hr hx1) " " (hr hw1) " " dims)))
+         (rdx8 (run1-f32! s8 (cat "CPU_RMSNORM_BWD_DX " (hr hdy8) " " (hr hx8) " " (hr hw8) " " dims)))
+         (ldxw1 (run1-f32! s1 (cat "CPU_LAYERNORM_BWD_DX " (hr hdy1) " " (hr hx1) " " (hr hw1) " " dims)))
+         (ldxw8 (run1-f32! s8 (cat "CPU_LAYERNORM_BWD_DX " (hr hdy8) " " (hr hx8) " " (hr hw8) " " dims)))
+         (ldxn1 (run1-f32! s1 (cat "CPU_LAYERNORM_BWD_DX " (hr hdy1) " " (hr hx1) " 0 " dims)))
+         (ldxn8 (run1-f32! s8 (cat "CPU_LAYERNORM_BWD_DX " (hr hdy8) " " (hr hx8) " 0 " dims)))
+         (xt (ten/tensor-from-f64-list (list rows cols) xs))
+         (dyt (ten/tensor-from-f64-list (list rows cols) dys))
+         (wt (ten/tensor-from-f64-list (list cols) ws))
+         (ot (ten/tensor-full (list cols) 'f64 1.0))
+         (rvg (ag/value-and-vjp (lambda (x) (ops/t-rmsnorm x wt 1.0e-5)) xt dyt))
+         (lwvg (ag/value-and-vjp (lambda (x) (ops/t-layernorm x wt nil 1.0e-5)) xt dyt))
+         (lnvg (ag/value-and-vjp (lambda (x) (ops/t-layernorm x ot nil 1.0e-5)) xt dyt)))
+    (assert-f32-bits! (cat tag " RMS dx 1T == 8T") rdx1 rdx8)
+    (assert-f32-bits! (cat tag " LN(w) dx 1T == 8T") ldxw1 ldxw8)
+    (assert-f32-bits! (cat tag " LN(0) dx 1T == 8T") ldxn1 ldxn8)
+    (assert-f32-close! (cat tag " RMS dx vs VJP") rdx1 (ten/tensor-to-list (cdr rvg)) 1.0e-4)
+    (assert-f32-close! (cat tag " LN(w) dx vs VJP") ldxw1 (ten/tensor-to-list (cdr lwvg)) 1.0e-4)
+    (assert-f32-close! (cat tag " LN(0) dx vs VJP") ldxn1 (ten/tensor-to-list (cdr lnvg)) 1.0e-4)
+    (free-all! s1 (list hx1 hdy1 hw1))
+    (free-all! s8 (list hx8 hdy8 hw8))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: EW_CHAIN maxs / mins edge-lane & pooled bit-identity
+;; ---------------------------------------------------------------------------
+
+;; Checks EW_CHAIN maxs/mins with +-0.0, NaN, +-Inf, odd tail and pooled size bitwise == eager.
+(def- check-ew-chain-maxmin! ((s1 rt/RtSession) (s8 rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((edges (list -0.0 0.0 (num/f64-nan) (num/f64-inf) (num/f64-ninf)
+                      -1.5 1.5 -0.25 0.25 1.0e-30 -1.0e-30 3.0 -3.0 0.0 -0.0 0.5
+                      -0.0 0.0 (num/f64-nan)))
+         (he1 (up-f32! s1 edges)) (he8 (up-f32! s8 edges))
+         ;; Test maxs:-0.0 (hex 0x80000000), mins:+0.0 (0x00000000), maxs:-0.25, mins:0.25
+         (c1 (run1-bytes! s1 (cat "EW_CHAIN " (hr he1) " 2 maxs:0x80000000 mins:0x00000000")))
+         (c8 (run1-bytes! s8 (cat "EW_CHAIN " (hr he8) " 2 maxs:0x80000000 mins:0x00000000")))
+         (hnz (rpc-handle! s1 "FILL f32 1 0x80000000"))
+         (hpz (rpc-handle! s1 "FILL f32 1 0x00000000"))
+         (r0 (assert-ok "eager max -0.0" (rt/rt-ew-binary s1 "max" he1 hnz)))
+         (r1 (take-bytes! s1 (assert-ok "eager min +0.0" (rt/rt-ew-binary s1 "min" r0 hpz))))
+         ;; Pooled size (70001 elements with odd tail)
+         (hp1 (wave! s1 "sin" 70001 2)) (hp8 (wave! s8 "sin" 70001 2))
+         (p1 (run1-bytes! s1 (cat "EW_CHAIN " (hr hp1) " 2 maxs:-0.25 mins:0.25")))
+         (p8 (run1-bytes! s8 (cat "EW_CHAIN " (hr hp8) " 2 maxs:-0.25 mins:0.25")))
+         (hlo (rpc-handle! s1 "FILL f32 1 -0.25"))
+         (hhi (rpc-handle! s1 "FILL f32 1 0.25"))
+         (pr0 (assert-ok "eager max -0.25" (rt/rt-ew-binary s1 "max" hp1 hlo)))
+         (pr1 (take-bytes! s1 (assert-ok "eager min 0.25" (rt/rt-ew-binary s1 "min" pr0 hhi)))))
+    (assert-bytes-eq! "EW_CHAIN edge maxs(-0.0)/mins(+0.0) 1T == eager" r1 c1)
+    (assert-bytes-eq! "EW_CHAIN edge maxs(-0.0)/mins(+0.0) 8T == eager" r1 c8)
+    (assert-bytes-eq! "EW_CHAIN 70001 clamp 1T == eager" pr1 p1)
+    (assert-bytes-eq! "EW_CHAIN 70001 clamp 8T == eager" pr1 p8)
+    (free-all! s1 (list he1 hnz hpz r0 hp1 hlo hhi pr0))
+    (free-all! s8 (list he8 hp8))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: Multi-thread scaling checks (interleaved 1T vs 8T)
+;; ---------------------------------------------------------------------------
+
+;; Inserts x into an ascending i64 list.
+(def- insert-sorted ((x i64) (xs (list i64)) (rev (list i64))) -> (list i64)
+  (cond
+    ((null xs) (append (reverse rev) (list x)))
+    ((fx<= x (car xs)) (append (reverse rev) (cons x xs)))
+    (t (insert-sorted x (cdr xs) (cons (car xs) rev)))))
+
+;; Sorts a list of i64 ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (insert-sorted (car xs) acc nil))))
+
+;; Formats ns as milliseconds with 3 decimals.
+(def- ms-str ((ns i64)) -> str
+  (let ((us (fx/ ns 1000)))
+    (cat (str (fx/ us 1000)) "." (s/pad-left (str (fxmod us 1000)) 3 "0") " ms")))
+
+;; Times reps executions of one batch op line on sess, returning ns list.
+(def- time-batch-loop! ((sess rt/RtSession) (line str) (reps i64) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (fx<= reps 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (hs (assert-ok line (rt/rt-batch-run sess nil (list 0) (list line))))
+           (t1 (sys-time-ns)))
+      (free-all! sess hs)
+      (time-batch-loop! sess line (fx- reps 1) (cons (fx- t1 t0) acc)))))
+
+;; Median wall time (ns) of reps runs after 2 warmups.
+(def- median-batch-ns! ((sess rt/RtSession) (line str) (reps i64)) -> i64 (!io !fs !net !try)
+  (let* ((_w (time-batch-loop! sess line 2 nil))
+         (ts (sort-i64 (time-batch-loop! sess line reps nil) nil)))
+    (nth (fx/ reps 2) ts)))
+
+;; Runs interleaved rounds of 1T vs 8T timing, returning best medians as (t1 . t8).
+(def- best-1v8! ((s1 rt/RtSession) (l1 str) (s8 rt/RtSession) (l8 str)
+                 (rounds i64) (b1 i64) (b8 i64)) -> (pair i64 i64) (!io !fs !net !try)
+  (if (fx<= rounds 0)
+    (cons b1 b8)
+    (let* ((a1 (median-batch-ns! s1 l1 7))
+           (a8 (median-batch-ns! s8 l8 7)))
+      (best-1v8! s1 l1 s8 l8 (fx- rounds 1) (if (fx< a1 b1) a1 b1) (if (fx< a8 b8) a8 b8)))))
+
+;; Verifies 8T scaling on transposed BMM 2 x 256^3 (NT & TN) and SDPA_BWD_KV (8 x 128 x 64).
+(def- check-scaling! ((s1 rt/RtSession) (s8 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((a1 (wave! s1 "sin" 131072 1)) (b1 (wave! s1 "cos" 131072 2))
+         (a8 (wave! s8 "sin" 131072 1)) (b8 (wave! s8 "cos" 131072 2))
+         (bnt (best-1v8! s1 (cat "BMM " (hr a1) " " (hr b1) " 2 256 256 256 0 1")
+                         s8 (cat "BMM " (hr a8) " " (hr b8) " 2 256 256 256 0 1")
+                         5 1000000000000000 1000000000000000))
+         (btn (best-1v8! s1 (cat "BMM " (hr a1) " " (hr b1) " 2 256 256 256 1 0")
+                         s8 (cat "BMM " (hr a8) " " (hr b8) " 2 256 256 256 1 0")
+                         5 1000000000000000 1000000000000000))
+         (q1 (wave! s1 "sin" 65536 3)) (k1 (wave! s1 "cos" 65536 4))
+         (v1 (wave! s1 "sin" 65536 5)) (do1 (wave! s1 "cos" 65536 6))
+         (o1 (car (assert-ok "sdpa perf fwd 1"
+                    (rt/rt-batch-run s1 nil (list 0)
+                      (list (cat "CPU_SDPA_FWD " (hr q1) " " (hr k1) " " (hr v1) " 8 128 128 64 1 0.125"))))))
+         (q8 (wave! s8 "sin" 65536 3)) (k8 (wave! s8 "cos" 65536 4))
+         (v8 (wave! s8 "sin" 65536 5)) (do8 (wave! s8 "cos" 65536 6))
+         (o8 (car (assert-ok "sdpa perf fwd 8"
+                    (rt/rt-batch-run s8 nil (list 0)
+                      (list (cat "CPU_SDPA_FWD " (hr q8) " " (hr k8) " " (hr v8) " 8 128 128 64 1 0.125"))))))
+         (bdk (best-1v8! s1 (cat "CPU_SDPA_BWD_KV " (hr do1) " " (hr q1) " " (hr k1) " " (hr v1) " " (hr o1)
+                                 " 8 128 128 64 1 0.125 0")
+                         s8 (cat "CPU_SDPA_BWD_KV " (hr do8) " " (hr q8) " " (hr k8) " " (hr v8) " " (hr o8)
+                                 " 8 128 128 64 1 0.125 0")
+                         5 1000000000000000 1000000000000000)))
+    (print (cat "  BMM 2x256^3 NT best median: 1T " (ms-str (car bnt)) ", 8T " (ms-str (cdr bnt))))
+    (print (cat "  BMM 2x256^3 TN best median: 1T " (ms-str (car btn)) ", 8T " (ms-str (cdr btn))))
+    (print (cat "  SDPA_BWD_DK 8x128x64 best median: 1T " (ms-str (car bdk)) ", 8T " (ms-str (cdr bdk))))
+    (free-all! s1 (list a1 b1 q1 k1 v1 do1 o1))
+    (free-all! s8 (list a8 b8 q8 k8 v8 do8 o8))
+    (assert-true "BMM 2x256^3 NT 8T <= 0.6 x 1T" (fx<= (fx* (cdr bnt) 10) (fx* (car bnt) 6)))
+    (assert-true "BMM 2x256^3 TN 8T <= 0.6 x 1T" (fx<= (fx* (cdr btn) 10) (fx* (car btn) 6)))
+    (assert-true "SDPA_BWD_DK 8x128x64 8T <= 0.6 x 1T" (fx<= (fx* (cdr bdk) 10) (fx* (car bdk) 6)))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs all ML-OPT7 parity, edge, scaling and handle-leak gates on 1T and 8T daemons.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (sh/abs-path (resolve-daemon-bin!)))
+         (tmpdir (sh/mktemp-dir "m12-opt7"))
+         (_td (assert-true "mktemp-dir" (stringp tmpdir)))
+         (s1 (start-session! tmpdir bin 1))
+         (s8 (start-session! tmpdir bin 8))
+         (res (xa-try
+                (lambda ()
+                  ;; Gate 1: Transposed GEMM, BMM, CPU_LINEAR_BIAS, GEMM_EPI
+                  (check-gemm-4trans! s1 s8 64 64 64 11)
+                  (check-gemm-4trans! s1 s8 64 128 64 12)
+                  (check-gemm-4trans! s1 s8 4 65 17 13)
+                  (check-gemm-4trans! s1 s8 5 129 33 14)
+                  (check-gemm-4trans! s1 s8 77 100 65 15)
+                  (check-gemm-4trans! s1 s8 131 199 133 16)
+                  (check-gemm-4trans! s1 s8 256 256 256 17)
+                  (print "[PASS] Gate 1a: GEMM NN==NT==TN==TT & CPU_LINEAR_BIAS (0/b) 1T==8T bitwise (7 shapes)")
+                  (check-bmm-4trans! s1 s8 2 64 96 48 21)
+                  (check-bmm-4trans! s1 s8 4 37 100 33 22)
+                  (check-bmm-4trans! s1 s8 2 256 256 256 23)
+                  (check-bmm-4trans! s1 s8 8 64 64 64 24)
+                  (print "[PASS] Gate 1b: BMM NN==NT==TN==TT & PLAN_RUN 1T==8T bitwise (4 batched shapes)")
+                  (check-gemm-epi-act! s1 s8 "none" 256 256 128)
+                  (check-gemm-epi-act! s1 s8 "relu" 256 256 128)
+                  (check-gemm-epi-act! s1 s8 "silu" 131 199 133)
+                  (check-gemm-epi-act! s1 s8 "gelu" 131 199 133)
+                  (check-gemm-epi-act! s1 s8 "gelu_tanh" 131 199 133)
+                  (check-gemm-epi-act! s1 s8 "sigmoid" 131 199 133)
+                  (print "[PASS] Gate 1c: GEMM_EPI (none/relu/silu/gelu/gelu_tanh/sigmoid) NN/NT/TN/TT 1T==8T==unfused bitwise")
+
+                  ;; Gate 2: SDPA_BWD_Q & SDPA_BWD_KV
+                  (check-sdpa-bwd-vjp! s1 s8 2 16 16 13 t 0.25 31)
+                  (check-sdpa-bwd-vjp! s1 s8 2 20 24 16 nil 0.25 32)
+                  (check-sdpa-bwd-vjp! s1 s8 2 18 18 37 t 0.16 33)
+                  (check-sdpa-bwd-vjp! s1 s8 2 16 16 64 t 0.125 34)
+                  (check-sdpa-bwd-vjp! s1 s8 1 12 12 96 t 0.1 35)
+                  (check-sdpa-bwd-vjp! s1 s8 1 10 10 144 nil 0.08 36)
+                  (check-sdpa-bwd-large! s1 s8 8 70 70 64 1)
+                  (check-sdpa-bwd-large! s1 s8 4 64 64 128 1)
+                  (check-sdpa-bwd-edges! s8)
+                  (print "[PASS] Gate 2a: CPU_SDPA_BWD_Q/KV (D=13..144, Sk=70, BH*Sq=560 heap stats, edges) 1T==8T bitwise & == VJP")
+                  (check-sdpa-bwd-inf-trap! tmpdir s1)
+
+                  ;; Gate 3: LAYERNORM_BWD_DX & RMSNORM_BWD_DX
+                  (check-norm-bwd! s1 s8 1 19 41)
+                  (check-norm-bwd! s1 s8 17 64 42)
+                  (check-norm-bwd! s1 s8 32 133 43)
+                  (check-norm-bwd! s1 s8 64 256 44)
+                  (print "[PASS] Gate 3: CPU_LAYERNORM_BWD_DX & CPU_RMSNORM_BWD_DX 1T==8T bitwise & == VJP")
+
+                  ;; Gate 4: EW_CHAIN maxs/mins
+                  (check-ew-chain-maxmin! s1 s8)
+                  (print "[PASS] Gate 4: EW_CHAIN maxs/mins (edges +-0/NaN/Inf & pooled 70001) 1T==8T==eager bitwise")
+
+                  ;; Gate 5: Scaling
+                  (cond
+                    ((equal (sh/getenv "ALIEN_M12_NO_PERF") "1")
+                     (print "[SKIP] Gate 5 scaling: ALIEN_M12_NO_PERF=1 (sanitized daemon)"))
+                    ((fx< (info-int! s8 "cpu_threads") 4)
+                     (print "[SKIP] Gate 5 scaling: fewer than 4 pool threads on this host"))
+                    (t
+                     (progn
+                       (check-scaling! s1 s8)
+                       (print "[PASS] Gate 5: 8T scaling verified for transposed BMM 2x256^3 (NT/TN) & SDPA_BWD_DK"))))
+
+                  ;; Gate 6: Zero leaked handles
+                  (assert-true "1T active_handles == 0" (fx= (info-int! s1 "active_handles") 0))
+                  (assert-true "8T active_handles == 0" (fx= (info-int! s8 "active_handles") 0))
+                  (print "[PASS] Gate 6: 0 leaked handles on both daemons")
+                  t)))
+         (_st1 (rt/rt-stop s1))
+         (_st8 (rt/rt-stop s8)))
+    (sh/rm-rf tmpdir)
+    (if (eq (at res 0) 'ok)
+      (progn
+        (print "M12_OPT7_GEMM_BWD_FUSED_PASSED")
+        0)
+      (error (cat "M12_OPT7_GEMM_BWD_FUSED FAILED: " (format-sexp (at res 1)))))))

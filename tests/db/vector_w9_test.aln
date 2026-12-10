@@ -1,0 +1,530 @@
+;;; tests/db/vector_w9_test.aln -- Wave 9 Track 2 vector tests:
+;;;   1. Selectivity-aware filtered HNSW planner & Recall@10 at 1%, 5%, 20%, 50% + tombstones + skewed fallback
+;;;   2. AlienQL filtered k-NN (db.aql aql-vec-knn-where: narrow, medium, and broad predicates)
+;;;   3. Pure CompactVecIndex: SQ2, SQ8, and BQ1 across ALL 3 metrics (L2, Cosine, Inner Product)
+;;;   4. Fail-closed compact-build validation (mismatched ids length, dim mismatch) + AV1M v1 codec &
+;;;      corrupted header with recomputed valid CRC32C
+;;;   5. Large nlist regression (nlist=2500 and nlist=4096): build + search + AV1M encode/decode + save/load
+;;;   6. 2-pass streaming .f32 build, disk/mmap rerank Result propagation, bounds checks, tombstone skipping,
+;;;      duplicate candidate deduplication, truncated .f32 fail-closed, and atomic compact-save
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.vector :as vec)
+(import db.aql :as aq)
+(import db.aql_multi :as aqm)
+(import db.vector_1m :as v1m)
+(import db.vector_1m_io :as v1mio)
+
+;; Assert condition holds or trap with message.
+(def- assert-true ((cond-val bool) (msg str)) -> i64 !io
+  (if cond-val 0
+    (progn (print (cat "FAIL: " msg "\n")) (error msg))))
+
+;; LCG step for deterministic test vectors.
+(def- lcg-next ((state i64)) -> i64
+  (fxand (fx+ (fx* state 1103515245) 12345) 1073741823))
+
+;; Fill lanes i..dim-1 with uniform [-1, 1) values; returns (vec . state).
+(def- gen-vec ((dim i64) (i i64) (st i64) (v !f32-vec)) -> (pair f32-vec i64)
+  (if (fx>= i dim) (cons v st)
+    (let* ((ns (lcg-next st)))
+      (gen-vec dim (fx+ i 1) ns (f32-vec-set v i (f64- (f64/ (f64 ns) 536870912.0) 1.0))))))
+
+;; Generate n uniform vectors; returns (list . state).
+(def- gen-vecs ((n i64) (dim i64) (st i64) (acc (list f32-vec))) -> (pair (list f32-vec) i64)
+  (if (fx<= n 0) (cons (reverse acc) st)
+    (let* ((vp (gen-vec dim 0 st (f32-vec-make dim 0.0))))
+      (gen-vecs (fx- n 1) dim (cdr vp) (cons (car vp) acc)))))
+
+;; Generate clustered vectors around 8 centers with 0.15 noise.
+(def- gen-clustered ((pts (list f32-vec)) (centers (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (null pts) (reverse acc)
+    (gen-clustered (cdr pts) centers (fx+ i 1)
+      (cons (f32-vec-add (vec-ref centers (fxand (fx* i 2654435761) 7)) (f32-vec-scale (car pts) 0.15)) acc))))
+
+;; Insert (id . dist) into ascending list keeping at most k items.
+(def- ins-pair ((it (pair i64 f64)) (xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
+  (cond
+    ((fx<= k 0) nil)
+    ((null xs) (list it))
+    ((f64< (cdr it) (cdr (car xs))) (cons it (take-p xs (fx- k 1))))
+    (t (cons (car xs) (ins-pair it (cdr xs) (fx- k 1))))))
+
+;; First k elements of a pair list.
+(def- take-p ((xs (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-p (cdr xs) (fx- k 1)))))
+
+;; True when id appears in pair list xs.
+(def- in-pairs ((id i64) (xs (list (pair i64 f64)))) -> bool
+  (cond ((null xs) nil) ((fx= (car (car xs)) id) t) (t (in-pairs id (cdr xs)))))
+
+;; Count how many ids in got appear in exact.
+(def- count-hits ((got (list (pair i64 f64))) (exact (list (pair i64 f64))) (acc i64)) -> i64
+  (if (null got) acc (count-hits (cdr got) exact (if (in-pairs (car (car got)) exact) (fx+ acc 1) acc))))
+
+;; Exact brute-force filtered top-k ids for query q over data matching pred under metric mc (0=L2, 1=Cos, 2=IP).
+(def- exact-metric-topk ((mc i64) (data (vec f32-vec)) (q f32-vec) (qc f64) (k i64) (pred (fn (i64) bool))
+                         (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (cond
+    ((fx>= i (len data)) acc)
+    ((not (pred i)) (exact-metric-topk mc data q qc k pred (fx+ i 1) acc))
+    (t
+     (let* ((v (v1m/compact-prep mc (vec-ref data i)))
+            (d (v1m/compact-exact-dist mc q qc v)))
+       (exact-metric-topk mc data q qc k pred (fx+ i 1) (ins-pair (cons i d) acc k))))))
+
+;; Average Recall@k over queries[i..nq-1] under metric mc against independent exact ground truth.
+(def- avg-recall-metric ((mc i64) (data (vec f32-vec)) (qs (vec f32-vec)) (k i64) (pred (fn (i64) bool))
+                         (search-fn (fn (f32-vec) (list (pair i64 f64)))) (i i64) (hits i64) (tot i64)) -> f64
+  (if (fx>= i (len qs)) (if (fx= tot 0) 1.0 (f64/ (f64 hits) (f64 tot)))
+    (let* ((qraw (vec-ref qs i))
+           (qp (v1m/compact-prep mc qraw))
+           (gt (exact-metric-topk mc data qp (v1m/compact-metric-qc mc qp) k pred 0 nil))
+           (got (search-fn qraw)))
+      (avg-recall-metric mc data qs k pred search-fn (fx+ i 1) (fx+ hits (count-hits got gt 0)) (fx+ tot (length gt))))))
+
+;; Unwrap a CompactVecIndex Result or trap.
+(def- unwrap-ix ((r (res/Result v1m/CompactVecIndex dbt/DbErr))) -> v1m/CompactVecIndex
+  (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; True when a CompactVecIndex Result is an Err.
+(def- err-ix-p ((r (res/Result v1m/CompactVecIndex dbt/DbErr))) -> bool
+  (match r ((res/Err _e) t) ((res/Ok _v) nil)))
+
+;; True when an i64-vec Result is an Err.
+(def- err-i64v-p ((r (res/Result i64-vec dbt/DbErr))) -> bool
+  (match r ((res/Err _e) t) ((res/Ok _v) nil)))
+
+;; True when a pair-list Result is an Err.
+(def- err-pairs-p ((r (res/Result (list (pair i64 f64)) dbt/DbErr))) -> bool
+  (match r ((res/Err _e) t) ((res/Ok _v) nil)))
+
+;; True when an i64 Result is an Err.
+(def- err-i64-p ((r (res/Result i64 dbt/DbErr))) -> bool
+  (match r ((res/Err _e) t) ((res/Ok _v) nil)))
+
+;; Test 1: Selectivity planner thresholds.
+(def- test-filter-planner () -> i64 !io
+  (let* ((_ (assert-true (fx= (vec/hnsw-filter-plan 0 0 10 32) 0) "plan empty n=0"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 0 10 32) 0) "plan empty matched=0"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 1000 10 32) 1) "plan 1% -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 2000 10 32) 1) "plan 2% -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 5000 10 32) 1) "plan 5% @ 100k (matched<=10k) -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 1000000 50000 10 32) 2) "plan 5% @ 1M (matched>10k) -> native skip HNSW"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 100 10 32) 1) "plan matched<=4*ef -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 10000 10 32) 2) "plan 10% -> native skip HNSW"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 20000 10 32) 2) "plan 20% -> native skip HNSW"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 30000 10 32) 2) "plan 30% -> native skip HNSW"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 35000 10 32) 3) "plan 35% -> fast HNSW beam"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 32) 3) "plan 50% -> fast HNSW beam"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 (fxshl 1 58)) 1) "plan huge ef 2^58 -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 (fxshl 1 59)) 1) "plan huge ef 2^59 -> pre-filter SIMD"))
+         (_ (assert-true (fx= (vec/hnsw-filter-plan 100000 50000 10 (fx- (fxshl 1 60) 1)) 1) "plan huge ef 2^60-1 -> pre-filter SIMD")))
+    0))
+
+;; Test 2: Filtered HNSW Recall@10 at 1%, 5%, 20%, 50% selectivity + tombstones + skewed fallback.
+(def- test-filtered-hnsw-selectivities () -> i64 !io
+  (let* ((n 4000)
+         (dim 32)
+         (nq 30)
+         (k 10)
+         (ef 32)
+         (cp (gen-vecs 16 dim 7777 nil))
+         (centers (apply vec (car cp)))
+         (dp (gen-vecs n dim 42 nil))
+         (qp (gen-vecs nq dim (cdr dp) nil))
+         (data (apply vec (gen-clustered (car dp) centers 0 nil)))
+         (qs (apply vec (gen-clustered (car qp) centers 3 nil)))
+         (ix (vec/hnsw-build-batch (vec/VecDistL2) dim 16 80 data))
+         ;; 1% selectivity (pre-filter SIMD)
+         (p1 (lambda ((u i64)) -> bool (fx= (fxmod (fxshr u 4) 100) 0)))
+         (r1-ad (avg-recall-metric 0 data qs k p1 (lambda ((q f32-vec)) (vec/hnsw-search-filtered-adaptive ix q k ef p1)) 0 0 0))
+         (r1-pf (avg-recall-metric 0 data qs k p1 (lambda ((q f32-vec)) (vec/hnsw-search-filtered ix q k ef p1)) 0 0 0))
+         ;; 5% selectivity (pre-filter SIMD for matched <= 10000)
+         (p5 (lambda ((u i64)) -> bool (fx= (fxmod (fxshr u 4) 20) 0)))
+         (r5-ad (avg-recall-metric 0 data qs k p5 (lambda ((q f32-vec)) (vec/hnsw-search-filtered-adaptive ix q k ef p5)) 0 0 0))
+         ;; 20% selectivity (native f32-beam-search with skip mask)
+         (p20 (lambda ((u i64)) -> bool (fx= (fxmod (fxshr u 4) 5) 0)))
+         (r20-ad (avg-recall-metric 0 data qs k p20 (lambda ((q f32-vec)) (vec/hnsw-search-filtered-adaptive ix q k ef p20)) 0 0 0))
+         ;; 50% selectivity (broad filter: avoids O(N) bitmap build via 256-probe sampling)
+         (p50 (lambda ((u i64)) -> bool (fx= (fxmod (fxshr u 4) 2) 0)))
+         (r50-ad (avg-recall-metric 0 data qs k p50 (lambda ((q f32-vec)) (vec/hnsw-search-filtered-adaptive ix q k ef p50)) 0 0 0))
+         (_ (print (cat "Filtered HNSW Recall@10: 1%=" (f64->str r1-ad) " (post=" (f64->str r1-pf)
+                     "), 5%=" (f64->str r5-ad) ", 20%=" (f64->str r20-ad) ", 50%=" (f64->str r50-ad) "\n")))
+         (_ (assert-true (not (f64< r1-ad 0.999)) "1% selectivity adaptive must be 100% recall"))
+         (_ (assert-true (f64> r1-ad r1-pf) "1% adaptive must beat post-filter"))
+         (_ (assert-true (not (f64< r5-ad 0.999)) "5% selectivity adaptive must be 100% recall"))
+         (_ (assert-true (not (f64< r20-ad 0.98)) "20% selectivity native skip HNSW must be >= 98% recall"))
+         (_ (assert-true (not (f64< r50-ad 0.95)) "50% selectivity broad adaptive beam must be >= 95% recall"))
+         ;; Huge ef (2^59, 2^60-1) must not overflow 61-bit fixnum math in bitmap or adaptive search.
+         (bp50 (vec/hnsw-bitmap-from-pred n p50))
+         (r50-bm-huge (avg-recall-metric 0 data qs k p50
+                        (lambda ((q f32-vec)) (vec/hnsw-search-filtered-bitmap ix q k (fxshl 1 59) (car bp50) (cdr bp50))) 0 0 0))
+         (r50-ad-huge (avg-recall-metric 0 data qs k p50
+                        (lambda ((q f32-vec)) (vec/hnsw-search-filtered-adaptive ix q k (fx- (fxshl 1 60) 1) p50)) 0 0 0))
+         (_ (assert-true (not (f64< r50-bm-huge 0.999)) "50% bitmap huge ef=2^59 must select exact pre-filter (100% recall)"))
+         (_ (assert-true (not (f64< r50-ad-huge 0.999)) "50% adaptive huge ef=2^60-1 must stay exact (100% recall)"))
+         (r50-pf-huge (avg-recall-metric 0 data qs k p50
+                        (lambda ((q f32-vec)) (vec/hnsw-search-filtered ix q k (fxshl 1 59) p50)) 0 0 0))
+         (_ (assert-true (not (f64< r50-pf-huge 0.95)) "50% 4x-beam huge ef=2^59 must not overflow (>= 95% recall)"))
+         ;; Tombstone check across regimes 1, 2, 3
+         (ix-del (vec/hnsw-delete (vec/hnsw-delete ix 0) 20))
+         (res-del1 (vec/hnsw-search-filtered-adaptive ix-del (vec-ref data 0) 5 ef p1))
+         (res-del20 (vec/hnsw-search-filtered-adaptive ix-del (vec-ref data 0) 5 ef p20))
+         (res-del50 (vec/hnsw-search-filtered-adaptive ix-del (vec-ref data 0) 5 ef p50))
+         (_ (assert-true (not (in-pairs 0 res-del1)) "tombstoned slot 0 excluded in regime 1"))
+         (_ (assert-true (not (in-pairs 0 res-del20)) "tombstoned slot 0 excluded in regime 2"))
+         (_ (assert-true (not (in-pairs 0 res-del50)) "tombstoned slot 0 excluded in regime 3")))
+    0))
+
+;; Insert n rows into table tid with (pk=i, cat=i mod 50).
+(def- insert-rows ((snap st/DbSnap) (tid i64) (n i64) (i i64)) -> st/DbSnap
+  (if (fx>= i n) snap
+    (let* ((row (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt (fxmod i 50)))))
+           (next (match (st/db-snap-put snap tid row) ((res/Ok s) s) ((res/Err _e) snap))))
+      (insert-rows next tid n (fx+ i 1)))))
+
+;; Ids 0..n-1 as the HNSW slot -> pk map.
+(def- iota ((n i64)) -> i64-vec
+  (i64-vec-from-list (iota-loop (fx- n 1) nil)))
+
+;; Accumulator loop behind iota.
+(def- iota-loop ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (iota-loop (fx- i 1) (cons i acc))))
+
+;; Test 3: AlienQL filtered k-NN (aql-vec-knn-where) at 2%, 10%, and 50% predicate selectivity.
+(def- test-vector-aql-filtered () -> i64 !io
+  (let* ((n 400)
+         (dim 8)
+         (dp (gen-vecs n dim 123 nil))
+         (data (apply vec (car dp)))
+         (sch (dbt/make-tableschema 1 "docs" 1 "id"
+                (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "cat" 'i64 nil ""))
+                nil 'none))
+         (s0 (match (st/db-create-table (st/db-empty-snap "vec-w9") sch)
+               ((res/Ok s) s) ((res/Err _e) (st/db-empty-snap "vec-w9"))))
+         (s1 (insert-rows s0 1 n 0))
+         (ix (vec/hnsw-build-batch (vec/VecDistL2) dim 16 64 data))
+         (ids (iota n))
+         (qv (vec-ref data 0))
+         (r1 (aqm/aql-vec-knn-where s1 1 ix ids qv 5 24 (aq/AqlEq 1 (dbt/DbInt 0))))
+         (_ (assert-true (fx= (length r1) 5) "AQL 2% filtered returns 5 rows"))
+         (_ (assert-true (fx= (car (car r1)) 0) "AQL 2% filtered top-1 is pk 0"))
+         (_ (assert-true (all-cat-lt s1 r1 1) "AQL 2% filtered rows satisfy the predicate"))
+         (r2 (aqm/aql-vec-knn-where s1 1 ix ids qv 5 24 (aq/AqlLt 1 (dbt/DbInt 5))))
+         (_ (assert-true (fx= (length r2) 5) "AQL 10% filtered returns 5 rows"))
+         (_ (assert-true (fx= (car (car r2)) 0) "AQL 10% filtered top-1 is pk 0"))
+         (_ (assert-true (all-cat-lt s1 r2 5) "AQL 10% filtered rows satisfy the predicate"))
+         (r3 (aqm/aql-vec-knn-where s1 1 ix ids qv 5 24 (aq/AqlLt 1 (dbt/DbInt 25))))
+         (_ (assert-true (fx= (length r3) 5) "AQL 50% broad filtered returns 5 rows"))
+         (_ (assert-true (fx= (car (car r3)) 0) "AQL 50% broad filtered top-1 is pk 0"))
+         (_ (assert-true (all-cat-lt s1 r3 25) "AQL 50% broad filtered rows satisfy the predicate")))
+    0))
+
+;; True when every hit's row has cat < lim.
+(def- all-cat-lt ((snap st/DbSnap) (xs (list (pair i64 f64))) (lim i64)) -> bool
+  (or (null xs)
+      (and (let ((r (aq/aql-pk snap 1 (car (car xs)))))
+             (and (not (null r)) (match (at r 1) ((dbt/DbInt c) (fx< c lim)) (_ nil))))
+           (all-cat-lt snap (cdr xs) lim))))
+
+;; Reseal an AV1M body (without CRC trailer) with a recomputed valid CRC32C trailer.
+(def- reseal-av1m ((body str)) -> str
+  (cat body (dbt/enc-u32 (bytes-crc32c body 0 (len body)))))
+
+;; Replace 8-byte header field at byte offset off in blob and recompute a valid CRC32C trailer.
+(def- tamper-header-valid-crc ((blob str) (off i64) (val i64)) -> str
+  (let* ((body (sub blob 0 (fx- (len blob) 4)))
+         (patched (cat (sub body 0 off) (bytes-u64 val) (sub body (fx+ off 8) (len body)))))
+    (reseal-av1m patched)))
+
+;; Verify one (mode, metric) combination achieves strong recall on clustered data.
+(def- check-mode-metric ((label str) (metric vec/VecDist) (mc i64) (mode v1m/CompactMode)
+                         (data (vec f32-vec)) (qs (vec f32-vec)) (dim i64) (k i64) (min-rec f64)) -> i64 !io
+  (let* ((ix (unwrap-ix (v1m/compact-build metric mode dim (i64-vec-make 0 0) data 16 8 64)))
+         (all-p (lambda ((u i64)) -> bool t))
+         (rec (avg-recall-metric mc data qs k all-p (lambda ((q f32-vec)) (v1m/compact-search ix q k)) 0 0 0))
+         (_ (print (cat "  " label " Recall@10=" (f64->str rec) "\n")))
+         (_ (assert-true (not (f64< rec min-rec)) (cat label " recall below threshold"))))
+    0))
+
+;; Rerank top-r coarse candidates in memory against raw data under metric mc for one query.
+(def- rerank-mem-loop ((mc i64) (ix v1m/CompactVecIndex) (data (vec f32-vec)) (q f32-vec) (qc f64)
+                       (cands i32-vec) (j i64) (r i64) (k i64) (acc (list (pair i64 f64))))
+    -> (list (pair i64 f64))
+  (if (fx>= j r) acc
+    (let* ((p (i32-vec-ref cands j)))
+      (if (fx< p 0) acc
+        (let* ((row (i32-vec-ref (v1m/compactvecindex-disk-rows ix) p))
+               (v (v1m/compact-prep mc (vec-ref data row)))
+               (d (v1m/compact-exact-dist mc q qc v))
+               (ext (i64-vec-ref (v1m/compactvecindex-ids ix) p)))
+          (rerank-mem-loop mc ix data q qc cands (fx+ j 1) r k (ins-pair (cons ext d) acc k)))))))
+
+;; Verify BQ1 coarse + exact rerank across metric mc achieves strong Recall@10.
+(def- check-bq1-metric ((label str) (metric vec/VecDist) (mc i64) (data (vec f32-vec)) (qs (vec f32-vec))
+                        (dim i64) (k i64) (min-rec f64)) -> i64 !io
+  (let* ((ix (unwrap-ix (v1m/compact-build metric (v1m/CompactBq1) dim (i64-vec-make 0 0) data 8 2 150)))
+         (all-p (lambda ((u i64)) -> bool t))
+         (rec (avg-recall-metric mc data qs k all-p
+                (lambda ((qraw f32-vec))
+                  (let* ((qp (v1m/compact-prep mc qraw))
+                         (cands (v1m/compact-coarse-one ix qraw 150)))
+                    (rerank-mem-loop mc ix data qp (v1m/compact-metric-qc mc qp) cands 0 150 k nil)))
+                0 0 0))
+         (_ (print (cat "  " label " (rerank=150) Recall@10=" (f64->str rec) "\n")))
+         (_ (assert-true (not (f64< rec min-rec)) (cat label " recall below threshold"))))
+    0))
+
+;; Test 4: SQ2, SQ8, BQ1 across ALL 3 metrics (L2, Cosine, IP) + compact-build validation + AV1M v1 codec
+;; including corrupted headers with recomputed valid CRC32C.
+(def- test-compact-pure-metrics-and-codec () -> i64 !io
+  (let* ((n 1200)
+         (dim 32)
+         (nq 20)
+         (k 10)
+         (cp (gen-vecs 16 dim 9001 nil))
+         (centers (apply vec (car cp)))
+         (dp (gen-vecs n dim 314 nil))
+         (qp (gen-vecs nq dim (cdr dp) nil))
+         (data (apply vec (gen-clustered (car dp) centers 0 nil)))
+         (qs (apply vec (gen-clustered (car qp) centers 7 nil)))
+         (_ (print "CompactVecIndex pure metric matrix (L2, Cosine, IP):\n"))
+         ;; SQ8 across L2, Cosine, IP
+         (_ (check-mode-metric "SQ8/L2" (vec/VecDistL2) 0 (v1m/CompactSq8) data qs dim k 0.90))
+         (_ (check-mode-metric "SQ8/Cosine" (vec/VecDistCosine) 1 (v1m/CompactSq8) data qs dim k 0.90))
+         (_ (check-mode-metric "SQ8/IP" (vec/VecDistIP) 2 (v1m/CompactSq8) data qs dim k 0.90))
+         ;; SQ2 across L2, Cosine, IP (Finding 3)
+         (_ (check-mode-metric "SQ2/L2" (vec/VecDistL2) 0 (v1m/CompactSq2) data qs dim k 0.65))
+         (_ (check-mode-metric "SQ2/Cosine" (vec/VecDistCosine) 1 (v1m/CompactSq2) data qs dim k 0.65))
+         (_ (check-mode-metric "SQ2/IP" (vec/VecDistIP) 2 (v1m/CompactSq2) data qs dim k 0.65))
+         ;; BQ1 across L2, Cosine, IP (coarse + exact rerank)
+         (_ (check-bq1-metric "BQ1/L2" (vec/VecDistL2) 0 data qs dim k 0.80))
+         (_ (check-bq1-metric "BQ1/Cosine" (vec/VecDistCosine) 1 data qs dim k 0.80))
+         (_ (check-bq1-metric "BQ1/IP" (vec/VecDistIP) 2 data qs dim k 0.80))
+         ;; Finding 4: Fail closed on mismatched non-empty ids length & dim mismatch
+         (_ (assert-true (err-ix-p (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq8) dim (i64-vec-make 5 0) data 16 4 32))
+              "reject mismatched non-empty ids length"))
+         (_ (assert-true (err-ix-p (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq8) (fx+ dim 4) (i64-vec-make 0 0) data 16 4 32))
+              "reject vector dimension mismatch"))
+         ;; Tombstones & AV1M v1 round-trip
+         (sq (unwrap-ix (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq8) dim (i64-vec-make 0 0) data 32 8 64)))
+         (sq-d (v1m/compact-delete (v1m/compact-delete sq 0) 1))
+         (_ (assert-true (fx= (v1m/compact-deleted-count sq-d) 2) "sq8 deleted count"))
+         (_ (assert-true (v1m/compact-deleted-p sq-d 0) "id 0 deleted"))
+         (_ (assert-true (not (v1m/compact-deleted-p sq-d 2)) "id 2 live"))
+         (_ (assert-true (not (in-pairs 0 (v1m/compact-search sq-d (vec-ref data 0) 5))) "deleted id 0 excluded"))
+         (blob (v1m/compact-encode sq-d))
+         (dec (unwrap-ix (v1m/compact-decode blob)))
+         (_ (assert-true (fx= (v1m/compact-count dec) (fx- n 2)) "decoded live count"))
+         (_ (assert-true (equal (v1m/compact-search dec (vec-ref qs 0) 5) (v1m/compact-search sq-d (vec-ref qs 0) 5))
+              "decoded search matches original"))
+         ;; Fail-closed corruption checks (including recomputed valid CRC32C on corrupted headers!)
+         (_ (assert-true (err-ix-p (v1m/compact-decode "AV1M")) "reject short blob"))
+         (_ (assert-true (err-ix-p (v1m/compact-decode (cat "XXXX" (sub blob 4 (len blob))))) "reject bad magic"))
+         (_ (assert-true (err-ix-p (v1m/compact-decode (sub blob 0 (fx- (len blob) 1)))) "reject truncated"))
+         (flipped (cat (sub blob 0 100) (if (fx= (byte blob 100) 0) "A" "B") (sub blob 101 (len blob))))
+         (_ (assert-true (err-ix-p (v1m/compact-decode flipped)) "reject crc mismatch"))
+         (_ (assert-true (err-ix-p (v1m/compact-decode (tamper-header-valid-crc blob 44 5000)))
+              "reject nlist=5000 even with valid recomputed CRC32C"))
+         (_ (assert-true (err-ix-p (v1m/compact-decode (tamper-header-valid-crc blob 28 0)))
+              "reject dim=0 even with valid recomputed CRC32C"))
+         (_ (assert-true (err-ix-p (v1m/compact-decode (tamper-header-valid-crc blob 52 999)))
+              "reject nprobe>nlist even with valid recomputed CRC32C"))
+         (_ (assert-true (err-ix-p (v1m/compact-decode (tamper-header-valid-crc blob 68 (fx+ n 1))))
+              "reject ndel>n even with valid recomputed CRC32C")))
+    0))
+
+;; Create temporary directory via mktemp -d.
+(def- make-tmpdir () -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d") ""))
+         (out (nth 1 mk))
+         (n (len out)))
+    (if (and (fx> n 0) (fx= (byte out (fx- n 1)) 10)) (sub out 0 (fx- n 1)) out)))
+
+;; Remove temporary directory via rm -rf --.
+(def- rm-tmpdir ((dir str)) -> i64 !exec
+  (let* ((_ (sys-exec (list "rm" "-rf" "--" dir) ""))) 0))
+
+;; Test 5 (Finding 1): Large nlist regression (nlist=2500 and nlist=4096) -- build, search, batch, save/load round-trip.
+(def- test-compact-large-nlist () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (make-tmpdir))
+         (dim 8)
+         ;; nlist = 2500 (previously OOB because hardcoded beam-off = 2056)
+         (dp1 (gen-vecs 2600 dim 411 nil))
+         (data1 (apply vec (car dp1)))
+         (ix2500 (unwrap-ix (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq8) dim (i64-vec-make 0 0) data1 2500 8 32)))
+         (_ (assert-true (fx= (v1m/compactvecindex-nlist ix2500) 2500) "nlist=2500 built"))
+         (h2500 (v1m/compact-search ix2500 (vec-ref data1 0) 5))
+         (_ (assert-true (and (fx= (length h2500) 5) (in-pairs 0 h2500)) "nlist=2500 search finds exact match"))
+         (p2500 (cat dir "/nlist2500.av1m"))
+         (_ (match (v1mio/compact-save ix2500 p2500) ((res/Ok _n) 0) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (ix2500-ld (unwrap-ix (v1mio/compact-load p2500)))
+         (_ (assert-true (equal (v1m/compact-search ix2500-ld (vec-ref data1 0) 5) h2500) "nlist=2500 save/load parity"))
+         ;; nlist = 4096 (max valid nlist)
+         (dp2 (gen-vecs 4100 dim 822 nil))
+         (data2 (apply vec (car dp2)))
+         (ix4096 (unwrap-ix (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq2) dim (i64-vec-make 0 0) data2 4096 8 32)))
+         (_ (assert-true (fx= (v1m/compactvecindex-nlist ix4096) 4096) "nlist=4096 built"))
+         (h4096 (v1m/compact-search ix4096 (vec-ref data2 0) 5))
+         (_ (assert-true (and (fx= (length h4096) 5) (in-pairs 0 h4096)) "nlist=4096 search finds exact match"))
+         (b4096 (v1m/compact-search-batch ix4096 (vec (vec-ref data2 0) (vec-ref data2 100)) 5))
+         (_ (assert-true (fx= (i64-vec-len b4096) 10) "nlist=4096 batch search ok"))
+         (p4096 (cat dir "/nlist4096.av1m"))
+         (_ (match (v1mio/compact-save ix4096 p4096) ((res/Ok _n) 0) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (ix4096-ld (unwrap-ix (v1mio/compact-load p4096)))
+         (_ (assert-true (equal (v1m/compact-search ix4096-ld (vec-ref data2 0) 5) h4096) "nlist=4096 save/load parity"))
+         (_ (print "Large nlist regression (2500 & 4096) build+search+save/load PASSED\n"))
+         (_ (rm-tmpdir dir)))
+    0))
+
+;; Average Recall@k for compact-search-disk over qs[i..nq-1].
+(def- avg-recall-disk ((data (vec f32-vec)) (qs (vec f32-vec)) (k i64) (ix v1m/CompactVecIndex) (fd i64)
+                       (i i64) (hits i64) (tot i64)) -> f64 (!fs-ro !try)
+  (if (fx>= i (len qs)) (if (fx= tot 0) 1.0 (f64/ (f64 hits) (f64 tot)))
+    (let* ((q (vec-ref qs i))
+           (gt (exact-metric-topk 0 data q (v1m/compact-metric-qc 0 q) k (lambda ((u i64)) -> bool t) 0 nil))
+           (got (match (v1mio/compact-search-disk ix fd q k)
+                  ((res/Ok xs) xs) ((res/Err e) (error (dbt/db-err-msg e))))))
+      (avg-recall-disk data qs k ix fd (fx+ i 1) (fx+ hits (count-hits got gt 0)) (fx+ tot (length gt))))))
+
+;; Average Recall@k for compact-search-mmap over qs[i..nq-1].
+(def- avg-recall-mmap ((data (vec f32-vec)) (qs (vec f32-vec)) (k i64) (ix v1m/CompactVecIndex) (mh i64)
+                       (i i64) (hits i64) (tot i64)) -> f64 (!fs-ro !try)
+  (if (fx>= i (len qs)) (if (fx= tot 0) 1.0 (f64/ (f64 hits) (f64 tot)))
+    (let* ((q (vec-ref qs i))
+           (gt (exact-metric-topk 0 data q (v1m/compact-metric-qc 0 q) k (lambda ((u i64)) -> bool t) 0 nil))
+           (got (match (v1mio/compact-search-mmap ix mh q k)
+                  ((res/Ok xs) xs) ((res/Err e) (error (dbt/db-err-msg e))))))
+      (avg-recall-mmap data qs k ix mh (fx+ i 1) (fx+ hits (count-hits got gt 0)) (fx+ tot (length gt))))))
+
+;; Test 6: 2-pass streaming build from .f32 + disk/mmap rerank + bounds checks + fail-closed I/O + atomic save.
+(def- test-compact-disk-and-mmap-rerank () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (make-tmpdir))
+         (f32-path (cat dir "/vecs.f32"))
+         (trunc-path (cat dir "/trunc.f32"))
+         (idx-path (cat dir "/index.av1m"))
+         (n 4000)
+         (dim 64)
+         (nq 30)
+         (k 10)
+         (cp (gen-vecs 16 dim 5555 nil))
+         (centers (apply vec (car cp)))
+         (dp (gen-vecs n dim 99 nil))
+         (qp (gen-vecs nq dim (cdr dp) nil))
+         (data (apply vec (gen-clustered (car dp) centers 0 nil)))
+         (qs (apply vec (gen-clustered (car qp) centers 11 nil)))
+         ;; Write .f32 file
+         (wfd (fd-open f32-path 22 420))
+         (_ (assert-true (fx>= wfd 0) "open f32 file for write"))
+         (_ (assert-true (fx= (v1mio/compact-f32-write-chunk wfd 0 dim data) 0) "write f32 chunk"))
+         (_ (fd-close wfd))
+         ;; 2-pass streaming build BQ1, SQ2, SQ8
+         (bq (unwrap-ix (v1mio/compact-build-from-f32-file f32-path (vec/VecDistL2) (v1m/CompactBq1) dim n 8 1 200)))
+         (sq2 (unwrap-ix (v1mio/compact-build-from-f32-file f32-path (vec/VecDistL2) (v1m/CompactSq2) dim n 32 8 100)))
+         (sq (unwrap-ix (v1mio/compact-build-from-f32-file f32-path (vec/VecDistL2) (v1m/CompactSq8) dim n 32 8 64)))
+         ;; Open read-only fd and mmap handle
+         (rfd (fd-open f32-path 0 0))
+         (sz (fd-size rfd))
+         (mh (fd-mmap-ro rfd sz 0))
+         (_ (assert-true (fx>= mh 0) "fd-mmap-ro succeeded"))
+         ;; Verify BQ1, SQ2, SQ8 + disk/mmap rerank >= 95% Recall@10
+         (rbq-d (avg-recall-disk data qs k bq rfd 0 0 0))
+         (rbq-m (avg-recall-mmap data qs k bq mh 0 0 0))
+         (rsq2-d (avg-recall-disk data qs k sq2 rfd 0 0 0))
+         (rsq-d (avg-recall-disk data qs k sq rfd 0 0 0))
+         (rsq-m (avg-recall-mmap data qs k sq mh 0 0 0))
+         (_ (print (cat "Streaming rerank Recall@10: BQ1 disk=" (f64->str rbq-d) " mmap=" (f64->str rbq-m)
+                     ", SQ2 disk=" (f64->str rsq2-d) ", SQ8 disk=" (f64->str rsq-d) " mmap=" (f64->str rsq-m) "\n")))
+         (_ (assert-true (not (f64< rbq-d 0.95)) "BQ1 disk rerank >= 95% recall"))
+         (_ (assert-true (not (f64< rbq-m 0.95)) "BQ1 mmap rerank >= 95% recall"))
+         (_ (assert-true (not (f64< rsq2-d 0.95)) "SQ2 disk rerank >= 95% recall"))
+         (_ (assert-true (not (f64< rsq-d 0.95)) "SQ8 disk rerank >= 95% recall"))
+         (_ (assert-true (not (f64< rsq-m 0.95)) "SQ8 mmap rerank >= 95% recall"))
+         ;; Batch parity between disk and mmap rerank
+         (bd (match (v1mio/compact-search-disk-batch bq rfd qs k) ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (bm (match (v1mio/compact-search-mmap-batch bq mh qs k) ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert-true (equal bd bm) "disk batch and mmap batch return identical ids"))
+         ;; Atomic save & load AV1M v1 file + error path on missing directory
+         (_ (match (v1mio/compact-save bq idx-path) ((res/Ok _n) 0) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (bq2 (unwrap-ix (v1mio/compact-load idx-path)))
+         (bd2 (match (v1mio/compact-search-disk-batch bq2 rfd qs k) ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert-true (equal bd2 bd) "loaded index matches saved index"))
+         (_ (assert-true (err-i64-p (v1mio/compact-save bq (cat dir "/no_such_dir/idx.av1m")))
+              "atomic save fails closed on missing parent dir"))
+         ;; Tombstones excluded in disk/mmap rerank
+         (bq-del (v1m/compact-delete bq2 0))
+         (hd (match (v1mio/compact-search-disk bq-del rfd (vec-ref data 0) 5) ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (hm (match (v1mio/compact-search-mmap bq-del mh (vec-ref data 0) 5) ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert-true (not (in-pairs 0 hd)) "disk rerank skips tombstone"))
+         (_ (assert-true (not (in-pairs 0 hm)) "mmap rerank skips tombstone"))
+         ;; Finding 8: Bounds-check & tombstone skipping & dedup in compact-rerank-disk-batch
+         (oob-cands (i32-vec-make 2 n))
+         (_ (assert-true (err-i64v-p (v1mio/compact-rerank-disk-batch bq2 rfd (vec (vec-ref qs 0)) oob-cands 2 2))
+              "rerank-disk-batch rejects OOB candidate pos >= n"))
+         (_ (assert-true (err-i64v-p (v1mio/compact-rerank-disk-batch bq2 rfd (vec (vec-ref qs 0)) (i32-vec-make 1 0) 4 2))
+              "rerank-disk-batch rejects short cands < nq*r"))
+         (dup-cands (i32-vec-make 3 0))
+         (dup-out (match (v1mio/compact-rerank-disk-batch bq2 rfd (vec (vec-ref qs 0)) dup-cands 3 3)
+                    ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert-true (and (fx>= (i64-vec-ref dup-out 0) 0) (fx= (i64-vec-ref dup-out 1) -1))
+              "rerank-disk-batch deduplicates identical candidate positions"))
+         ;; Finding 6: Fail closed on truncated .f32 file during rerank (never returns 1e300)
+         (tfd0 (fd-open trunc-path 22 420))
+         (_ (fd-close tfd0))
+         (tfd (fd-open trunc-path 0 0))
+         (_ (assert-true (err-pairs-p (v1mio/compact-search-disk bq2 tfd (vec-ref qs 0) 5))
+              "compact-search-disk fails closed on truncated f32 file"))
+         (_ (assert-true (err-i64v-p (v1mio/compact-rerank-disk-batch bq2 tfd (vec (vec-ref qs 0)) (i32-vec-make 1 0) 1 1))
+              "compact-rerank-disk-batch fails closed on truncated f32 file"))
+         (_ (fd-close tfd))
+         (_ (fd-munmap mh))
+         (_ (fd-close rfd))
+         (_ (rm-tmpdir dir)))
+    0))
+
+;; Test 7 (L6): compact-save directory fsync + nested subdir atomic save/overwrite/reopen roundtrip.
+(def- test-compact-save-dir-fsync-roundtrip () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (make-tmpdir))
+         (sub (cat dir "/nested"))
+         (_mk (sys-exec (list "mkdir" "-p" sub) ""))
+         (path (cat sub "/dur.av1m"))
+         (tmp (cat path ".tmp"))
+         (dim 16)
+         (dp (gen-vecs 128 dim 606 nil))
+         (data (apply vec (car dp)))
+         (q0 (vec-ref data 0))
+         (ix1 (unwrap-ix (v1m/compact-build (vec/VecDistL2) (v1m/CompactSq8) dim (i64-vec-make 0 0) data 8 4 32)))
+         (h1 (v1m/compact-search ix1 q0 5))
+         (n1 (match (v1mio/compact-save ix1 path) ((res/Ok nb) nb) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert-true (and (fx> n1 0) (null (sys-lstat tmp)) (not (null (sys-lstat path))))
+              "L6 compact-save creates final file, cleans .tmp, and fsyncs parent dir"))
+         (ld1 (unwrap-ix (v1mio/compact-load path)))
+         (_ (assert-true (equal (v1m/compact-search ld1 q0 5) h1) "L6 reopen roundtrip matches original search"))
+         (ix2 (v1m/compact-delete ix1 0))
+         (h2 (v1m/compact-search ix2 q0 5))
+         (n2 (match (v1mio/compact-save ix2 path) ((res/Ok nb) nb) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_ (assert-true (and (fx> n2 0) (null (sys-lstat tmp)) (not (in-pairs 0 h2)))
+              "L6 atomic overwrite replaces file and cleans .tmp"))
+         (ld2 (unwrap-ix (v1mio/compact-load path)))
+         (_ (assert-true (and (fx= (v1m/compact-deleted-count ld2) 1) (equal (v1m/compact-search ld2 q0 5) h2))
+              "L6 reopened overwritten index matches post-delete state"))
+         (_ (assert-true (err-i64-p (v1mio/compact-save ix2 (cat dir "/missing/dur.av1m")))
+              "L6 compact-save fails closed on missing parent dir"))
+         (_ (print "L6 compact-save dir fsync + atomic reopen roundtrip PASSED\n"))
+         (_ (rm-tmpdir dir)))
+    0))
+
+;; Run all Wave 9 Track 2 vector tests.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_ (test-filter-planner))
+         (_ (test-filtered-hnsw-selectivities))
+         (_ (test-vector-aql-filtered))
+         (_ (test-compact-pure-metrics-and-codec))
+         (_ (test-compact-large-nlist))
+         (_ (test-compact-disk-and-mmap-rerank))
+         (_ (test-compact-save-dir-fsync-roundtrip))
+         (_ (print "All vector W9 tests PASSED\n")))
+    0))

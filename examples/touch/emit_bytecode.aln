@@ -1,0 +1,11 @@
+#!/usr/bin/env alien-run
+(import touch.bc_emit :as bc)
+
+;; Compile a checked app and write AMBC only after successful validation.
+(def xa-cli-main () -> i64 (!fs !io)
+  (let ((args (cdr (sys-argv))))
+    (if (not (= (len args) 2))
+      (progn (print "usage: emit_bytecode.aln APP.aln OUTPUT.ambc") 2)
+      (match (bc/bc-compile-src (read-file (car args)))
+        ((bc/BcErr code msg) (progn (print (cat "compile failed (" (str code) "): " msg)) 1))
+        ((bc/BcOk bytes) (progn (write-file (car (cdr args)) bytes) 0))))))

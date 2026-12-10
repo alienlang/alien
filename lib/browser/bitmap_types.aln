@@ -1,0 +1,124 @@
+;;; lib/browser/bitmap_types.aln -- Lightweight codec-free BitmapAsset struct, RGBA buffer helpers,
+;;; and clipped nearest-neighbor RGBA bitmap blitting for AlienBrowser cold Wasm32 (Diet Wave 6).
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero PNG/Deflate/AML/Paint imports, Wasm32-clean.
+
+(module browser.bitmap_types
+  (export BitmapAsset make-bitmapasset bitmapasset-p
+          bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen
+          bitmapasset-w bitmapasset-h bitmapasset-rgba
+          buf-make buf-clear-rgba! rrect-inset blit-bitmap-xy!)
+
+  (import raster_scan :as sc)
+
+  ;; Verified decoded RGBA bitmap asset (re-exported identically by browser.paint).
+  (struct BitmapAsset
+    (asset-id i64)
+    (owner-dom str)
+    (owner-gen i64)
+    (w i64)
+    (h i64)
+    (rgba u8-vec))
+
+  ;; Allocate a zeroed affine RGBA buffer of w*h*4 bytes (empty if dimensions invalid or > 64M px).
+  (def buf-make ((w i64) (h i64)) -> !u8-vec
+    (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864))
+      (u8-vec-make 0 0)
+      (u8-vec-make (fx* (fx* w h) 4) 0)))
+
+  ;; Fill an affine RGBA buffer with solid (r, g, b, a) in place using fast str-repeat row blit.
+  (def- fill-rows-go! ((buf !u8-vec) (row str) (row-b i64) (off i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      buf
+      (let (((b1 !u8-vec) (u8-vec-copy-str buf off row)))
+        (fill-rows-go! b1 row row-b (fx+ off row-b) (fx- rem 1)))))
+
+  (def- build-px-row ((px str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (build-px-row px (fx- n 1) (strbuf-push-str! sb px))))
+
+  ;; Clear affine RGBA buffer `buf` (expected length >= w*h*4) to packed 0xRRGGBBAA color `rgba`.
+  (def buf-clear-rgba! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
+    (let ((n (u8-vec-len buf)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx> w 65536) (fx> h 65536) (fx> (fx* w h) 67108864) (fx< n (fxshl (fx* w h) 2)))
+        buf
+        (let* ((sb0 (strbuf-new 4))
+               (sb1 (strbuf-push-byte! sb0 (fxand (fxshr rgba 24) 255)))
+               (sb2 (strbuf-push-byte! sb1 (fxand (fxshr rgba 16) 255)))
+               (sb3 (strbuf-push-byte! sb2 (fxand (fxshr rgba 8) 255)))
+               (sb4 (strbuf-push-byte! sb3 (fxand rgba 255)))
+               (row (build-px-row (strbuf-to-str sb4) w (strbuf-new (fxshl w 2)))))
+          (fill-rows-go! buf row (fxshl w 2) 0 h)))))
+
+  ;; Integer square root for rounded-corner inset math.
+  (def- isqrt-go ((n i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ (fx+ lo hi) 1) 1)))
+        (if (fx<= (fx* mid mid) n)
+          (isqrt-go n mid hi)
+          (isqrt-go n lo (fx- mid 1))))))
+
+  ;; Horizontal pixel inset for rounded corner of radius `rad` at vertical offset `row` from corner edge.
+  (def rrect-inset ((rad i64) (row i64)) -> i64
+    (if (or (fx<= rad 0) (fx>= row rad) (fx< row 0))
+      0
+      (let* ((dy (fx- rad row))
+             (sq (fx- (fx* rad rad) (fx* dy dy))))
+        (if (fx<= sq 0)
+          rad
+          (let ((dx (isqrt-go sq 0 rad)))
+            (if (fx> rad dx) (fx- rad dx) 0))))))
+
+  ;; Nearest-neighbor RGBA row blit with straight-alpha over opaque destination.
+  (def- blit-row-xy! ((buf !u8-vec) (w i64) (dst-y i64) (x i64) (x1 i64) (rx0 i64) (rw i64)
+                      (src u8-vec) (sw i64) (src-y i64)) -> !u8-vec
+    (if (fx>= x x1)
+      buf
+      (let* ((sx (if (fx<= rw 0) 0 (fx/ (fx* (fx- x rx0) sw) rw)))
+             (sxc (cond ((fx< sx 0) 0) ((fx>= sx sw) (fx- sw 1)) (t sx)))
+             (soff (fxshl (fx+ (fx* src-y sw) sxc) 2))
+             (sa (u8-vec-ref src (fx+ soff 3))))
+        (if (fx= sa 0)
+          (blit-row-xy! buf w dst-y (fx+ x 1) x1 rx0 rw src sw src-y)
+          (let* ((doff (fxshl (fx+ (fx* dst-y w) x) 2))
+                 (sr (u8-vec-ref src soff))
+                 (sg (u8-vec-ref src (fx+ soff 1)))
+                 (sb (u8-vec-ref src (fx+ soff 2)))
+                 (dr (u8-vec-ref buf doff))
+                 (dg (u8-vec-ref buf (fx+ doff 1)))
+                 (db (u8-vec-ref buf (fx+ doff 2)))
+                 (or0 (if (fx>= sa 255) sr (let ((t0 (fx+ (fx+ (fx* sr sa) (fx* dr (fx- 255 sa))) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8))))
+                 (og0 (if (fx>= sa 255) sg (let ((t0 (fx+ (fx+ (fx* sg sa) (fx* dg (fx- 255 sa))) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8))))
+                 (ob0 (if (fx>= sa 255) sb (let ((t0 (fx+ (fx+ (fx* sb sa) (fx* db (fx- 255 sa))) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8))))
+                 ((b1 !u8-vec) (u8-vec-set buf doff or0))
+                 ((b2 !u8-vec) (u8-vec-set b1 (fx+ doff 1) og0))
+                 ((b3 !u8-vec) (u8-vec-set b2 (fx+ doff 2) ob0))
+                 ((b4 !u8-vec) (u8-vec-set b3 (fx+ doff 3) 255)))
+            (blit-row-xy! b4 w dst-y (fx+ x 1) x1 rx0 rw src sw src-y))))))
+
+  (def- blit-rows-xy! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (x1 i64)
+                       (rx0 i64) (ry0 i64) (rw i64) (rh i64) (src u8-vec) (sw i64) (sh i64)) -> !u8-vec
+    (if (fx>= y y1)
+      buf
+      (let* ((sy (if (fx<= rh 0) 0 (fx/ (fx* (fx- y ry0) sh) rh)))
+             (syc (cond ((fx< sy 0) 0) ((fx>= sy sh) (fx- sh 1)) (t sy)))
+             ((b1 !u8-vec) (blit-row-xy! buf w y x0 x1 rx0 rw src sw syc)))
+        (blit-rows-xy! b1 w (fx+ y 1) y1 x0 x1 rx0 ry0 rw rh src sw sh))))
+
+  ;; Clipped nearest-neighbor RGBA bitmap blit from raw u8-vec into integer pixel rect [rx0, rx0+rw) x [ry0, ry0+rh).
+  (def blit-bitmap-xy! ((buf !u8-vec) (w i64) (h i64) (clip sc/ClipRect)
+                        (rx0 i64) (ry0 i64) (rw i64) (rh i64)
+                        (src u8-vec) (sw i64) (sh i64)) -> !u8-vec
+    (let* ((rx1 (fx+ rx0 rw)) (ry1 (fx+ ry0 rh))
+           (x0 (if (fx> rx0 (sc/cliprect-x0 clip)) rx0 (sc/cliprect-x0 clip)))
+           (y0 (if (fx> ry0 (sc/cliprect-y0 clip)) ry0 (sc/cliprect-y0 clip)))
+           (x1 (if (fx< rx1 (sc/cliprect-x1 clip)) rx1 (sc/cliprect-x1 clip)))
+           (y1 (if (fx< ry1 (sc/cliprect-y1 clip)) ry1 (sc/cliprect-y1 clip)))
+           (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
+           (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
+      (if (or (fx<= w 0) (fx<= h 0) (fx< (u8-vec-len buf) (fxshl (fx* w h) 2))
+              (fx>= x0c x1c) (fx>= y0c y1c) (fx<= sw 0) (fx<= sh 0)
+              (fx> sw 16384) (fx> sh 16384) (fx< (u8-vec-len src) (fxshl (fx* sw sh) 2)))
+        buf
+        (blit-rows-xy! buf w y0c y1c x0c x1c rx0 ry0 rw rh src sw sh)))))

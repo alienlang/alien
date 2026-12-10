@@ -1,0 +1,83 @@
+;; regress: modes=o1,noa64
+;; Wave-T18D cross-unit refinement preservation live gate: the regress harness builds one unit at a time, so this
+;; case drives `./build/alien --aln-manifest ... --xao-cache` itself. A refined alias declared in unit A crosses
+;; into units B and C with its predicate (slot 5 of `__xa_type_meta`): a chained alias and a plain alias written in
+;; B over A's `Port`, and a container alias `(type Ports (vec Port))` from A, all keep the predicate on the always-on
+;; `lambda` binder check in C, while satisfying values pass.
+(def- t18x-dir () -> str (!io !fs)
+  (let ((d (cat "/tmp/alien_t18d_xunit_" (str (sys-time-ns)))))
+    (progn (sys-mkdir d) d)))
+
+;; Joins a directory and a file name with one separator.
+(def- t18x-join ((d str) (name str)) -> str (cat d (cat "/" name)))
+
+;; Writes one unit into `d` and returns its path.
+(def- t18x-unit ((d str) (name str) (src str)) -> str (!io !fs)
+  (let ((p (t18x-join d name)))
+    (progn (write-file p src) p)))
+
+;; Writes every `(name . source)` unit into `d`, accumulating one manifest line per unit.
+(def- t18x-write ((d str) (units (list (pair str str))) (acc str)) -> str (!io !fs)
+  (if (null units)
+    acc
+    (t18x-write d (cdr units) (cat acc (cat (t18x-unit d (car (car units)) (cdr (car units))) "\n")))))
+
+;; stdout plus stderr of one separately compiled build of `units`, run at `main`.
+(def- t18x-case ((root str) (tag str) (units (list (pair str str)))) -> str (!io !fs !exec)
+  (let* ((d (t18x-join root tag))
+         (_m (sys-mkdir d))
+         (man (t18x-unit d "manifest" (t18x-write d units "")))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" (t18x-join d "xc") "--run" "main") "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; True when `needle` occurs in `hay`.
+(def- t18x-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Unit C: one probe per alias, each a `(value-or-error ...)` list entry.
+(def- t18x-c () -> str
+  (cat "(def probe (f) !try (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) 'rej)))\n"
+    (cat "(def main () -> (list any) !try (list (probe (lambda () (funcall (lambda ((x Port)) x) 80)))"
+      (cat " (probe (lambda () (funcall (lambda ((x Port)) x) 0)))"
+        (cat " (probe (lambda () (funcall (lambda ((x PrivPort)) x) 22)))"
+          (cat " (probe (lambda () (funcall (lambda ((x PrivPort)) x) 0)))"
+            (cat " (probe (lambda () (funcall (lambda ((x PrivPort)) x) 8080)))"
+              (cat " (probe (lambda () (funcall (lambda ((x MyPort)) x) 0)))"
+                (cat " (probe (lambda () (len (funcall (lambda ((xs Ports)) xs) (vec 1 2)))))"
+                  (cat " (probe (lambda () (funcall (lambda ((xs Ports)) xs) (vec 1 0))))"
+                    " (probe (lambda () (funcall (lambda ((xs (list Port))) xs) (list 0))))))\n"))))))))))
+
+;; Builds the three-unit program and checks every probe.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((root (t18x-dir))
+         (out (t18x-case root "abc"
+                (list (cons "a.aln" "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n(type Ports (vec Port))\n")
+                      (cons "b.aln" "(type PrivPort (Port q (<= q 1023)))\n(type MyPort Port)\n")
+                      (cons "c.aln" (t18x-c)))))
+         (rev (t18x-review root))
+         (_rm (xa-try (lambda () (sys-exec (list "/bin/sh" "-c" (cat "rm -rf -- " root)) "")))))
+    (list (t18x-has out "(80 rej 22 rej rej rej 2 rej rej)") rev)))
+
+;; Review regressions: a predicate calling a helper of the declaring unit (its stub and extern travel with the
+;; mark), a container alias written in a middle unit over a first unit's refined alias, nullable and record aliases,
+;; and an `f64` predicate with a float literal.
+(def- t18x-review ((root str)) -> bool (!io !fs !exec)
+  (let ((out (t18x-case root "rev"
+               (list (cons "a.aln" (cat "(def valid-port-p ((p i64)) -> bool (and (>= p 1) (<= p 65535)))\n"
+                                     (cat "(type Port (i64 p (valid-port-p p)))\n(type OptPort (? Port))\n"
+                                       "(type RecRef (record (:p Port)))\n(type PosF (f64 x (> x 0.0)))\n")))
+                     (cons "b.aln" "(type Ports (vec Port))\n(type MorePorts Ports)\n")
+                     (cons "c.aln" (t18x-rev-c))))))
+    (t18x-has out "(80 rej rej rej rej rej 1.5 rej)")))
+
+;; Unit C of the review case.
+(def- t18x-rev-c () -> str
+  (cat "(def probe (f) !try (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) 'rej)))\n"
+    (cat "(def main () -> (list any) !try (list (probe (lambda () (funcall (lambda ((x Port)) x) 80)))"
+      (cat " (probe (lambda () (funcall (lambda ((x Port)) x) 0)))"
+        (cat " (probe (lambda () (funcall (lambda ((x OptPort)) x) 0)))"
+          (cat " (probe (lambda () (funcall (lambda ((r RecRef)) (get r ':p)) (map ':p 0))))"
+            (cat " (probe (lambda () (funcall (lambda ((xs Ports)) xs) (vec 0))))"
+              (cat " (probe (lambda () (funcall (lambda ((xs MorePorts)) xs) (vec 0))))"
+                (cat " (probe (lambda () (funcall (lambda ((x PosF)) x) 1.5)))"
+                  " (probe (lambda () (funcall (lambda ((x PosF)) x) -1.5)))))\n")))))))))

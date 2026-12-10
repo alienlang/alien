@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; An impl parameter of the malformed type (fn i64) for (fn (i64) str) is the signature mismatch, not a later type error.
+(trait (Show a) (show ((x a) (f (fn (i64) str))) -> str))
+(impl (Show i64) (def show ((x i64) (f (fn i64))) -> str "i"))
+(def main () (show 1 (lambda ((n i64)) -> str "i")))

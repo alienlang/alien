@@ -1,0 +1,1208 @@
+;;; lib/ml/runtime_ffi.aln -- In-process Alien-ML runtime client over the C ABI of
+;;; libalien_ml_rt.so (ext/ml/rt_ffi_api.h), with zero AF_UNIX / SHM IPC.
+;;;
+;;; The library is the daemon translation unit itself, so every call runs the same RtState,
+;;; V1 dispatcher, BATCH/PLAN executors and kernels as `alien-ml-rt`, in this process. The
+;;; session lifecycle and op wrappers mirror lib/ml/runtime.aln (`rt-*` -> `rtf-*`), and
+;;; every wrapper returns the same (ok . value) / (err . "ERR ...") results.
+;;;
+;;; Requires `!ffi`, so programs link natively instead of running under alien-run:
+;;;   build/alien --lib-dir lib --file app.aln --link-exe app \
+;;;     --link-lib alien_ml_rt --link-dir ext/ml/build
+;;;   LD_LIBRARY_PATH=ext/ml/build ./app
+;;; See ext/ml/alien_ml_rt_lib.c for the library build command.
+
+(module ml.runtime_ffi
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.cuda_jagged_attn :as ja)
+  (export RtFfiSession rtffisession-p rtffisession-st rtffisession-backend rtffisession-dir rtffisession-has-cpu-fused
+          rtf-jagged-attn-fwd! rtf-jagged-attn-bwd! rtf-jagged-bmm!
+          rtf-abi-version rtf-start rtf-stop rtf-raw-rpc rtf-rpc rtf-stats rtf-active-handles
+          rtf-ping rtf-info rtf-sync rtf-reset-peak rtf-set-deterministic
+          rtf-epoch-push rtf-epoch-pop rtf-epoch-keep! rtf-free
+          rtf-upload-bytes rtf-download-bytes rtf-download-u8
+          rtf-upload-f32 rtf-download-f32 rtf-upload-f32-from-f64 rtf-download-f32-as-f64
+          rtf-upload-f64 rtf-download-f64 rtf-upload-i32 rtf-download-i32
+          rtf-upload-i64 rtf-download-i64
+          rtf-tensor-view rtf-op rtf-fill rtf-arange rtf-ew-unary rtf-ew-binary rtf-cast
+          rtf-gemm rtf-bmm rtf-bmm-ex rtf-rmsnorm-fwd rtf-batch-run
+          rtf-plan-create rtf-plan-run rtf-plan-run-direct rtf-plan-run-handles rtf-plan-run-repeat
+          rtf-pinned-alloc rtf-pinned-free rtf-plan-free rtf-plan-info
+          rtf-quant-pack-w! rtf-quant-pack-s! rtf-qgemm! rtf-qgemm-step rtf-quant-matmul
+          rtf-kv-pool-alloc! rtf-kv-pool-apply! rtf-paged-attn! rtf-paged-attn-step)
+
+  ;; ---------------------------------------------------------------------------
+  ;; C ABI imports (ext/ml/rt_ffi_api.h) and libc scratch allocation
+  ;; ---------------------------------------------------------------------------
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-rt-ffi-abi-version "alien_ml_ffi_abi_version" () -> u32)
+  (extern-c c-rt-ffi-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c c-rt-ffi-session-id "alien_ml_ffi_session_id" ((st c-ptr)) -> u64)
+  (extern-c c-rt-ffi-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+  (extern-c c-rt-ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c c-rt-ffi-rpc "alien_ml_ffi_rpc"
+            ((st c-ptr) (cmd c-ptr) (cmd-len u64) (out c-ptr) (out-cap u64) (out-len c-ptr)) -> i32)
+  (extern-c c-rt-ffi-upload "alien_ml_ffi_upload"
+            ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+  (extern-c c-rt-ffi-upload-f32-from-f64 "alien_ml_ffi_upload_f32_from_f64"
+            ((st c-ptr) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
+  ;; Tensor handles cross as i64 bit patterns although C takes uint64_t (one 64-bit integer register either
+  ;; way): a negative Alien value then reaches the library's handle check and fails as a stale handle, where a
+  ;; u64 parameter would make the FFI raise "integer out of range" instead of returning (err . msg).
+  (extern-c c-rt-ffi-download "alien_ml_ffi_download"
+            ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+  (extern-c c-rt-ffi-download-f32-as-f64 "alien_ml_ffi_download_f32_as_f64"
+            ((st c-ptr) (h i64) (dst c-ptr) (n i64) (out-n c-ptr)) -> i32)
+  (extern-c c-rt-ffi-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h i64) (out c-ptr)) -> i32)
+  (extern-c c-rt-ffi-free "alien_ml_ffi_free" ((st c-ptr) (h i64)) -> i32)
+  (extern-c c-rt-ffi-stats "alien_ml_ffi_stats"
+            ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32)
+  (extern-c c-rt-ffi-plan-run "alien_ml_ffi_plan_run"
+            ((st c-ptr) (plan-id i64) (ins c-ptr) (n-in i32) (don c-ptr) (n-don i32)
+             (outs c-ptr) (out-cap i32) (n-out c-ptr)) -> i32)
+  (extern-c c-rt-ffi-plan-run-handles "alien_ml_ffi_plan_run_handles"
+            ((st c-ptr) (plan-id i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32)
+             (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-rt-ffi-plan-run-repeat "alien_ml_ffi_plan_run_repeat"
+            ((st c-ptr) (plan-id i32) (n-steps i32) (ins-tab c-ptr) (n-in i32) (per-step i32)
+             (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c c-rt-ffi-pinned-alloc "alien_ml_ffi_pinned_alloc" ((st c-ptr) (nbytes u64) (out-ptr c-ptr)) -> i32)
+  (extern-c c-rt-ffi-pinned-free "alien_ml_ffi_pinned_free" ((st c-ptr) (ptr c-ptr)) -> i32)
+  (extern-c c-rt-ffi-paged-attn-step "alien_ml_ffi_paged_attn_step"
+            ((st c-ptr) (hs c-ptr) (n-new i64) (batch i64) (n-heads i64) (n-kv i64)
+             (max-blocks i64) (causal i32) (scale f64) (out-h c-ptr)) -> i32)
+  (extern-c c-rt-ffi-qgemm-step "alien_ml_ffi_qgemm_step"
+            ((st c-ptr) (mode c-str) (a i64) (qw i64) (sc i64) (m i64) (n i64) (k i64) (out-h c-ptr)) -> i32)
+  (extern-c c-rt-ffi-quant-matmul "alien_ml_ffi_quant_matmul"
+            ((st c-ptr) (mode u32) (a i64) (w i64) (ws i64) (as i64) (bias i64)
+             (m i64) (n i64) (k i64) (out-dt i32) (out-h c-ptr)) -> i32)
+  (extern-c c-rt-ffi-scratch-cas "alien_ml_ffi_scratch_cas" ((word c-ptr) (expected u32) (desired u32)) -> u32)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session struct and constants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Live in-process session: the opaque runtime handle, its never-reused session id (wrappers check it
+  ;; first, so a stopped session fails cleanly), and reusable C scratch buffers (request line, response
+  ;; line, out-parameter cell, bulk tensor data, handle arrays). A session value may be shared by
+  ;; concurrent actors: a call uses the scratch only after claiming it through the gate word, and any
+  ;; call that finds it claimed uses private per-call buffers, so no two calls ever share a buffer.
+  (struct RtFfiSession
+    (st i64)
+    (sid i64)
+    (gate i64)
+    (cmd i64)
+    (cmd-cap i64)
+    (resp i64)
+    (resp-cap i64)
+    (cell i64)
+    (data i64)
+    (data-cap i64)
+    (hbuf i64)
+    (backend str)
+    (dir str)
+    (has-cpu-fused bool))
+
+  ;; Request scratch: covers every op line; longer lines use a temporary malloc.
+  (def- cmd-cap-bytes () -> i64 1048576)
+
+  ;; Response scratch: matches the daemon's 4 MiB default SHM ring so both transports fit the same replies.
+  (def- resp-cap-bytes () -> i64 4194304)
+
+  ;; Bulk tensor scratch; larger transfers use a temporary malloc of the exact size.
+  (def- data-cap-bytes () -> i64 4194304)
+
+  ;; Handle-array scratch: 3 x 4096 handles, matching RT_PLAN_MAX_IO (inputs, donations, outputs).
+  (def- hbuf-slots () -> i64 4096)
+
+  ;; Out-parameter cell: 64 bytes of out-parameters (an RtFfiTensorView is exactly 64), then an inline
+  ;; buffer for small private transfers.
+  (def- cell-bytes () -> i64 256)
+
+  ;; Offset and capacity of the inline buffer inside a private cell.
+  (def- cell-inline-off () -> i64 64)
+
+  (def- cell-inline-cap () -> i64 192)
+
+  ;; Converts a symbol or string value to its string representation.
+  (def- sym-or-str ((x any)) -> str
+    (cond
+      ((stringp x) x)
+      ((symbolp x) (symbol-to-string x))
+      (t (str x))))
+
+  ;; Maps a V1 dtype name to its RT_FFI dtype code, or -1 when unknown.
+  (def- dtype-code ((dt-s str)) -> i64
+    (cond
+      ((equal dt-s "f32") 0)
+      ((equal dt-s "f64") 1)
+      ((equal dt-s "i32") 2)
+      ((equal dt-s "u32") 3)
+      ((equal dt-s "i64") 4)
+      ((equal dt-s "u64") 5)
+      ((equal dt-s "bool") 6)
+      ((equal dt-s "f16") 7)
+      ((equal dt-s "bf16") 8)
+      ((equal dt-s "u8") 9)
+      (t -1)))
+
+  ;; Element byte width of an RT_FFI dtype code (codes are validated by dtype-code first).
+  (def- dtype-bytes ((code i64)) -> i64
+    (cond
+      ((or (fx= code 1) (fx= code 4) (fx= code 5)) 8)
+      ((or (fx= code 6) (fx= code 9)) 1)
+      ((or (fx= code 7) (fx= code 8)) 2)
+      (t 4)))
+
+  ;; Maps a dtype code back to its V1 name (the inverse of dtype-code).
+  (def- dtype-name ((code i64)) -> str
+    (cond
+      ((fx= code 0) "f32")
+      ((fx= code 1) "f64")
+      ((fx= code 2) "i32")
+      ((fx= code 3) "u32")
+      ((fx= code 4) "i64")
+      ((fx= code 5) "u64")
+      ((fx= code 6) "bool")
+      ((fx= code 7) "f16")
+      ((fx= code 8) "bf16")
+      ((fx= code 9) "u8")
+      (t "unknown")))
+
+  ;; Returns t iff s contains NUL, LF or CR (a framing byte that would split one V1 line).
+  (def- has-ctl-char-p ((s str)) -> bool
+    (or (fx>= (string-find s "\n" 0) 0)
+        (fx>= (string-find s "\r" 0) 0)
+        (fx>= (string-find s (bytes-byte 0) 0) 0)))
+
+  ;; Formats an i64 list with its count prefix: "<pfx> <n> x0 x1 ...".
+  (def- format-prefixed-ints-loop ((xs (list i64)) (n i64) (acc (list str))) -> (pair i64 (list str))
+    (if (null xs)
+      (cons n (reverse acc))
+      (format-prefixed-ints-loop (cdr xs) (fx+ n 1) (cons (str (car xs)) acc))))
+
+  ;; Formats a prefix and integer list for V1 batch and plan headers.
+  (def- format-prefixed-ints ((pfx str) (xs (list i64))) -> str
+    (if (null xs)
+      (cat pfx " 0")
+      (let ((res (format-prefixed-ints-loop xs 0 nil)))
+        (string-join (cons pfx (cons (str (car res)) (cdr res))) " "))))
+
+  ;; Parses a single strict base-10 integer, returning (ok . n) or (err . msg).
+  (def- parse-i64-res ((tok str) (ctx str)) -> (pair sym any)
+    (let ((v (s/parse-int-strict (s/trim tok))))
+      (if (null v)
+        (cons 'err (cat ctx ": expected integer, got '" tok "'"))
+        (cons 'ok v))))
+
+  ;; Parses whitespace-separated integer tokens into (ok . (list i64)) or (err . msg).
+  (def- parse-i64-list-loop ((toks (list str)) (ctx str) (acc (list i64))) -> (pair sym any)
+    (if (null toks)
+      (cons 'ok (reverse acc))
+      (let ((r (parse-i64-res (car toks) ctx)))
+        (if (eq (car r) 'err)
+          r
+          (parse-i64-list-loop (cdr toks) ctx (cons (cdr r) acc))))))
+
+  ;; Parses key=val tokens of an INFO payload into a map (path fields are split off first).
+  (def- parse-kv-loop ((toks (list str)) (m (map str str))) -> (map str str)
+    (if (null toks)
+      m
+      (let* ((tok (car toks))
+             (eq-pos (s/index-of tok "=")))
+        (if (fx> eq-pos 0)
+          (parse-kv-loop (cdr toks) (put m (sub tok 0 eq-pos) (sub tok (fx+ eq-pos 1) (len tok))))
+          (parse-kv-loop (cdr toks) m)))))
+
+  ;; Parses INFO keeping the trailing session_dir= / cache_dir= path fields intact, like runtime.aln.
+  (def- parse-info ((payload str)) -> (map str str)
+    (let* ((n (len payload))
+           (cache-pos (string-find payload " cache_dir=" 0))
+           (cache-bound (if (fx>= cache-pos 0) cache-pos n))
+           (session-pos (string-find payload " session_dir=" 0))
+           (has-session (and (fx>= session-pos 0) (fx< session-pos cache-bound)))
+           (head-end (if has-session session-pos cache-bound))
+           (m (parse-kv-loop (s/split-ws (sub payload 0 head-end)) (map)))
+           (with-session (if has-session (put m "session_dir" (sub payload (fx+ session-pos 13) cache-bound)) m)))
+      (if (fx>= cache-pos 0)
+        (put with-session "cache_dir" (sub payload (fx+ cache-pos 11) n))
+        with-session)))
+
+  ;; Converts a bool flag to "1" or "0" for the V1 wire protocol.
+  (def- bool-flag ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; Formats an unsigned 32-bit value as 8 lowercase hex digits.
+  (def- u32-to-hex8 ((v i64)) -> str
+    (let ((u (num/u32-mask v)))
+      (s/bytes-to-hex (cat (bytes-byte (fxand (fxshr u 24) 255)) (bytes-byte (fxand (fxshr u 16) 255))
+                           (bytes-byte (fxand (fxshr u 8) 255)) (bytes-byte (fxand u 255))))))
+
+  ;; Formats a float scalar as the V1 0x-prefixed IEEE bit pattern for its dtype, or a decimal integer.
+  (def- format-scalar-val ((dt str) (val any)) -> (pair sym any)
+    (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
+      (cond
+        ((equal dt "f32")
+         (if (null fv)
+           (cons 'err (cat "invalid f32 scalar value: " (str val)))
+           (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits fv))))))
+        ((equal dt "f64")
+         (if (null fv)
+           (cons 'err (cat "invalid f64 scalar value: " (str val)))
+           (let ((bits (bc/f64-to-bits fv)))
+             (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))))
+        ((equal dt "f16")
+         (if (null fv)
+           (cons 'err (cat "invalid f16 scalar value: " (str val)))
+           (cons 'ok (cat "0x" (sub (u32-to-hex8 (bc/f16-to-bits fv)) 4 8)))))
+        ((equal dt "bf16")
+         (if (null fv)
+           (cons 'err (cat "invalid bf16 scalar value: " (str val)))
+           (cons 'ok (cat "0x" (sub (u32-to-hex8 (bc/bf16-to-bits fv)) 4 8)))))
+        ((equal dt "bool") (cons 'ok (if (or (null val) (and (numberp val) (fx= val 0))) "0" "1")))
+        ((numberp val) (cons 'ok (str val)))
+        (t (cons 'err (cat "invalid scalar value for " dt ": " (str val)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session lifecycle and raw V1 transport
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the ABI version of the loaded libalien_ml_rt.so (RT_FFI_ABI_VERSION).
+  (def rtf-abi-version () -> i64 !ffi
+    (c-rt-ffi-abi-version))
+
+  ;; Reads this thread's alien_ml_ffi_last_error() message.
+  (def- last-error () -> str !ffi
+    (let ((m (ffi-read-cstr (c-rt-ffi-last-error) 4096)))
+      (if (null m) "" m)))
+
+  ;; Wraps a failed C status as (err . "<ctx>: <rc> <last_error>").
+  (def- ffi-err ((ctx str) (rc i64)) -> (pair sym any) !ffi
+    (cons 'err (cat ctx ": rt_ffi status " (str rc) " " (last-error))))
+
+  ;; Frees every non-zero pointer in ps (scratch cleanup on failure paths and rtf-stop).
+  (def- free-all ((ps (list i64))) -> bool !ffi
+    (if (null ps)
+      t
+      (progn
+        (if (fx= (car ps) 0) nil (c-free (car ps)))
+        (free-all (cdr ps)))))
+
+  ;; True when sess is no longer the live runtime (stopped, or replaced by a later rtf-start).
+  (def- dead-p ((sess RtFfiSession)) -> bool !ffi
+    (not (fx= (c-rt-ffi-session-id (rtffisession-st sess)) (rtffisession-sid sess))))
+
+  ;; The error every wrapper returns for a stopped session, before any scratch buffer is touched.
+  (def- dead-err ((ctx str)) -> (pair sym any)
+    (cons 'err (cat ctx ": ERR_CLOSED session was stopped")))
+
+  ;; Maps a requested worker cap onto the C int32_t parameter: negative means the daemon default (0) and
+  ;; anything above INT32_MAX means no cap (the library bounds it by the CPU budget), so the FFI never raises.
+  (def- clamp-threads ((threads i64)) -> i64
+    (cond
+      ((fx< threads 0) 0)
+      ((fx> threads 2147483647) 2147483647)
+      (t threads)))
+
+  ;; Creates the C runtime, or returns 0 without calling it for a backend holding NUL, LF or CR (a C string
+  ;; cannot carry NUL, and the FFI would raise instead of letting rtf-start return an error).
+  (def- create-runtime ((backend str) (threads i64)) -> i64 !ffi
+    (if (has-ctl-char-p backend) 0 (c-rt-ffi-create backend (clamp-threads threads))))
+
+  ;; The rtf-start failure text: the control-byte refusal of create-runtime, else the library's last error.
+  (def- start-error ((backend str)) -> str !ffi
+    (if (has-ctl-char-p backend) "ERR_INVALID_ARG invalid backend: control byte" (last-error)))
+
+  ;; Creates the in-process runtime for backend ("cpu", "cuda", "vulkan" or "auto"; threads <= 0 keeps the daemon
+  ;; default) and allocates the session scratch, returning (ok . RtFfiSession) or (err . msg).
+  (def rtf-start ((backend str) (threads i64)) -> (pair sym any) !ffi
+    (let ((st (create-runtime backend threads)))
+      (if (fx= st 0)
+        (cons 'err (cat "rtf-start: " (start-error backend)))
+        (let* ((gate (c-malloc 64))
+               (cmd (c-malloc (cmd-cap-bytes)))
+               (resp (c-malloc (resp-cap-bytes)))
+               (cell (c-malloc (cell-bytes)))
+               (data (c-malloc (data-cap-bytes)))
+               (hbuf (c-malloc (fx* 24 (hbuf-slots)))))
+          (if (or (fx= gate 0) (fx= cmd 0) (fx= resp 0) (fx= cell 0) (fx= data 0) (fx= hbuf 0))
+            (progn
+              (free-all (list gate cmd resp cell data hbuf))
+              (c-rt-ffi-destroy st)
+              (cons 'err "rtf-start: scratch allocation failed"))
+            (let* ((_g (ffi-write-i64 gate 0 0))
+                   (sid (c-rt-ffi-session-id st))
+                   (sess0 (make-rtffisession st sid gate cmd (cmd-cap-bytes) resp (resp-cap-bytes) cell data
+                                             (data-cap-bytes) hbuf backend "" nil))
+                   (info (rtf-info sess0)))
+              (if (eq (car info) 'err)
+                (progn
+                  (rtf-stop sess0)
+                  (cons 'err (cat "rtf-start: INFO failed: " (str (cdr info)))))
+                (let ((kv (cdr info)))
+                  (cons 'ok (make-rtffisession st sid gate cmd (cmd-cap-bytes) resp (resp-cap-bytes) cell data
+                                               (data-cap-bytes) hbuf (map-get-or kv "backend" backend)
+                                               (map-get-or kv "session_dir" "")
+                                               (equal (map-get-or kv "cpu_fused" "0") "1")))))))))))
+
+  ;; Destroys the runtime (freeing every tensor, plan and pool thread) and retires the session scratch.
+  ;; A second rtf-stop (or one on a replaced session) returns (err . ...) and frees nothing.
+  (def rtf-stop ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-stop")
+      (let ((rc (c-rt-ffi-destroy (rtffisession-st sess))))
+        (if (fx= rc 0)
+          (progn (retire-scratch sess) (cons 'ok 0))
+          (ffi-err "rtf-stop" rc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scratch ownership: one call at a time owns the session scratch, others use private buffers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Gate word states: 0 = scratch free, 1 = one call owns it, 2 = rtf-stop ran while a call owned it
+  ;; (that call frees the scratch when it lets go), 3 = scratch freed. The 64-byte gate block itself is
+  ;; never freed, so a stale copy of the session can always test it.
+  (def- claim-scratch ((sess RtFfiSession)) -> bool !ffi
+    (fx= (c-rt-ffi-scratch-cas (rtffisession-gate sess) 0 1) 0))
+
+  ;; Frees the scratch buffers (never the gate block).
+  (def- free-scratch ((sess RtFfiSession)) -> bool !ffi
+    (free-all (list (rtffisession-cmd sess) (rtffisession-resp sess) (rtffisession-cell sess)
+                    (rtffisession-data sess) (rtffisession-hbuf sess))))
+
+  ;; Lets go of a claimed scratch; when rtf-stop ran meanwhile, frees it on stop's behalf.
+  (def- release-scratch ((sess RtFfiSession)) -> bool !ffi
+    (if (fx= (c-rt-ffi-scratch-cas (rtffisession-gate sess) 1 0) 1)
+      t
+      (progn
+        (free-scratch sess)
+        (c-rt-ffi-scratch-cas (rtffisession-gate sess) 2 3)
+        t)))
+
+  ;; After destroy: frees the scratch now when no call owns it (0 -> 3), else leaves that to the owner
+  ;; (1 -> 2), retrying when the owner lets go in between.
+  (def- retire-scratch ((sess RtFfiSession)) -> bool !ffi
+    (let ((old (c-rt-ffi-scratch-cas (rtffisession-gate sess) 0 3)))
+      (cond
+        ((fx= old 0) (free-scratch sess))
+        ((fx= old 1) (if (fx= (c-rt-ffi-scratch-cas (rtffisession-gate sess) 1 2) 1) t (retire-scratch sess)))
+        (t nil))))
+
+  ;; Opens the out-parameter cell of one call: (t . session cell) when the call claimed the scratch, else
+  ;; (nil . private 256-byte cell); the cell is 0 when that allocation failed.
+  (def- open-cell ((sess RtFfiSession)) -> (pair bool i64) !ffi
+    (if (claim-scratch sess)
+      (cons t (rtffisession-cell sess))
+      (cons nil (c-malloc (cell-bytes)))))
+
+  ;; Releases what open-cell took.
+  (def- close-cell ((sess RtFfiSession) (oc (pair bool i64))) -> bool !ffi
+    (cond
+      ((car oc) (release-scratch sess))
+      ((fx= (cdr oc) 0) nil)
+      (t (progn (c-free (cdr oc)) t))))
+
+  ;; A bulk buffer of at least n bytes for a call holding oc: the session data scratch when owned and n
+  ;; fits, the private cell's inline buffer when n fits there, else a fresh malloc the caller frees
+  ;; (second element t). The pointer is 0 when that allocation failed.
+  (def- bulk-for ((sess RtFfiSession) (oc (pair bool i64)) (n i64)) -> (pair i64 bool) !ffi
+    (cond
+      ((and (car oc) (fx<= n (rtffisession-data-cap sess))) (cons (rtffisession-data sess) nil))
+      ((and (not (car oc)) (fx<= n (cell-inline-cap))) (cons (fx+ (cdr oc) (cell-inline-off)) nil))
+      (t (cons (c-malloc (if (fx< n 1) 1 n)) t))))
+
+  ;; Capacity of the buffer bulk-for returns when sized for the default transfer (the first download try).
+  (def- bulk-cap ((sess RtFfiSession) (oc (pair bool i64))) -> i64
+    (if (car oc) (rtffisession-data-cap sess) (cell-inline-cap)))
+
+  ;; Releases a bulk buffer when it was a fresh malloc.
+  (def- bulk-done ((b (pair i64 bool))) -> bool !ffi
+    (if (and (cdr b) (not (fx= (car b) 0))) (progn (c-free (car b)) t) nil))
+
+  ;; Sends one raw V1 line in-process and returns (ok . response line without its LF). Status
+  ;; RT_FFI_SHUTDOWN (1) still returns the BYE line; transport failures return (err . msg).
+  (def rtf-raw-rpc ((sess RtFfiSession) (line str)) -> (pair sym any) !ffi
+    (if (dead-p sess) (dead-err "rtf-raw-rpc") (raw-rpc-live sess line)))
+
+  ;; rtf-raw-rpc body for a session already checked live: the request, response and out-parameter
+  ;; buffers are the session scratch when this call owns it, else private to the call.
+  (def- raw-rpc-live ((sess RtFfiSession) (line str)) -> (pair sym any) !ffi
+    (let* ((n (len line))
+           (oc (open-cell sess))
+           (own (car oc))
+           (cell (cdr oc))
+           (cap (resp-cap-bytes))
+           (resp (cond ((fx= cell 0) 0) (own (rtffisession-resp sess)) (t (c-malloc cap))))
+           (big (or (not own) (fx> n (rtffisession-cmd-cap sess))))
+           (buf (cond ((fx= resp 0) 0) (big (c-malloc (if (fx= n 0) 1 n))) (t (rtffisession-cmd sess))))
+           (res (if (fx= buf 0)
+                  (cons 'err "rtf-raw-rpc: buffer allocation failed")
+                  (rpc-into sess line n buf resp cap cell))))
+      (if (and big (not (fx= buf 0))) (c-free buf) nil)
+      (if (and (not own) (not (fx= resp 0))) (c-free resp) nil)
+      (close-cell sess oc)
+      res))
+
+  ;; Copies line into buf, runs it with the response captured into resp (cap bytes), and reads at most
+  ;; cap response bytes back.
+  (def- rpc-into ((sess RtFfiSession) (line str) (n i64) (buf i64) (resp i64) (cap i64) (cell i64)) -> (pair sym any) !ffi
+    (let* ((_w (if (fx> n 0) (ffi-write-bytes buf n line) 0))
+           (_z (ffi-write-i64 cell 0 0))
+           (rc (c-rt-ffi-rpc (rtffisession-st sess) buf n resp cap cell))
+           (rlen (ffi-read-i64 cell 0)))
+      (cond
+        ((or (fx< rlen 0) (fx> rlen cap)) (cons 'err "rtf-raw-rpc: response length exceeds its buffer"))
+        ((or (fx= rc 0) (fx= rc 1) (and (fx= rc -4) (fx> rlen 0)))
+         (let ((m (if (and (fx> rlen 0) (fx= (ffi-read-u8 resp (fx- rlen 1)) 10)) (fx- rlen 1) rlen)))
+           (cons 'ok (if (fx= m 0) "" (ffi-read-str resp m)))))
+        (t (ffi-err "rtf-raw-rpc" rc)))))
+
+  ;; Sends a pre-framed clean line and returns the payload after "OK <id>", or (err . "ERR ...").
+  (def- rtf-rpc-framed ((sess RtFfiSession) (line str)) -> (pair sym any) !ffi
+    (let ((rr (rtf-raw-rpc sess line)))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((resp (cdr rr))
+               (n (len resp)))
+          (cond
+            ((string-eq-at resp 0 "OK 1")
+             (cond
+               ((fx= n 4) (cons 'ok ""))
+               ((fx= (byte resp 4) 32) (cons 'ok (sub resp 5 n)))
+               (t (cons 'err (cat "rtf-rpc: req-id mismatch: " resp)))))
+            ((string-eq-at resp 0 "ERR ") (cons 'err resp))
+            (t (cons 'err (cat "rtf-rpc: unexpected response: " resp))))))))
+
+  ;; Frames cmd as "V1 1 <cmd>" (in-process calls are synchronous, so one request id suffices).
+  (def rtf-rpc ((sess RtFfiSession) (cmd str)) -> (pair sym any) !ffi
+    (if (has-ctl-char-p cmd)
+      (cons 'err "rtf-rpc: invalid control character in command")
+      (rtf-rpc-framed sess (cat "V1 1 " cmd))))
+
+  ;; Sends a command and parses its single integer handle/value payload.
+  (def- rtf-rpc-i64 ((sess RtFfiSession) (cmd str) (ctx str)) -> (pair sym any) !ffi
+    (let ((r (rtf-rpc sess cmd)))
+      (if (eq (car r) 'err) r (parse-i64-res (cdr r) ctx))))
+
+  ;; Sends a command whose success payload is ignored, returning (ok . t).
+  (def- rtf-rpc-unit ((sess RtFfiSession) (cmd str)) -> (pair sym any) !ffi
+    (let ((r (rtf-rpc sess cmd)))
+      (if (eq (car r) 'err) r (cons 'ok t))))
+
+  ;; Dispatches a shared jagged command only after its wire tokens are validated.
+  (def- jagged-rpc! ((sess RtFfiSession) (cmd (pair sym any))) -> (pair sym any) !ffi
+    (if (eq (car cmd) 'err) cmd (rtf-rpc-unit sess (cdr cmd))))
+
+  ;; Runs eager BF16 or FP8 jagged attention forward (modes 0/1 softmax, 2/3 HSTU).
+  (def rtf-jagged-attn-fwd! ((sess RtFfiSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64)
+                             (out i64) (lse i64) (in-fmt sym) (out-fmt sym) (h i64) (hkv i64) (d i64)
+                             (mode i64) (eff-scale f64) (out-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-fwd-cmd q k v cu-q cu-k out lse in-fmt out-fmt h hkv d mode eff-scale out-scale)))
+
+  ;; Runs eager BF16 or FP8 jagged attention backward into preallocated BF16 gradients.
+  (def rtf-jagged-attn-bwd! ((sess RtFfiSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64) (out i64) (lse i64)
+                             (dout i64) (delta i64) (dq i64) (dk i64) (dv i64) (in-fmt sym) (h i64) (hkv i64) (d i64)
+                             (mode i64) (qk-scale f64) (dp-scale f64) (dq-scale f64) (dk-scale f64) (dv-scale f64)
+                             (o-do-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-bwd-cmd q k v cu-q cu-k out lse dout delta dq dk dv in-fmt h hkv d mode
+                                       qk-scale dp-scale dq-scale dk-scale dv-scale o-do-scale)))
+
+  ;; Multiplies packed jagged rows by one dense matrix per segment on CUDA.
+  (def rtf-jagged-bmm! ((sess RtFfiSession) (x i64) (y i64) (offsets i64) (out i64)
+                        (in-fmt sym) (out-fmt sym) (k i64) (n i64) (trans-y bool) (silu bool)
+                        (ab-scale f64) (out-inv-scale f64)) -> (pair sym any) !ffi
+    (jagged-rpc! sess (ja/ja-tc-dense-bmm-cmd x y offsets out in-fmt out-fmt k n trans-y silu ab-scale out-inv-scale)))
+
+  ;; Returns (ok . (list active_handles active_bytes active_blobs)) straight from the RtState counters.
+  (def rtf-stats ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-stats")
+      (let* ((oc (open-cell sess))
+             (cell (cdr oc))
+             (res (if (fx= cell 0)
+                    (cons 'err "rtf-stats: buffer allocation failed")
+                    (let ((rc (c-rt-ffi-stats (rtffisession-st sess) cell (fx+ cell 8) (fx+ cell 16))))
+                      (if (fx= rc 0)
+                        (cons 'ok (list (ffi-read-i64 cell 0) (ffi-read-i64 cell 8) (ffi-read-i64 cell 16)))
+                        (ffi-err "rtf-stats" rc))))))
+        (close-cell sess oc)
+        res)))
+
+  ;; Returns the live tensor handle count, or -1 when the session is closed.
+  (def rtf-active-handles ((sess RtFfiSession)) -> i64 !ffi
+    (let ((r (rtf-stats sess)))
+      (if (eq (car r) 'ok) (car (cdr r)) -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session control verbs and epochs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Round-trips PING and returns (ok . "PONG").
+  (def rtf-ping ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (rtf-rpc sess "PING"))
+
+  ;; Returns (ok . map) of INFO key=value fields.
+  (def rtf-info ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (let ((r (rtf-rpc sess "INFO")))
+      (if (eq (car r) 'err) r (cons 'ok (parse-info (cdr r))))))
+
+  ;; Waits for queued device work (SYNC).
+  (def rtf-sync ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess "SYNC"))
+
+  ;; Resets the peak_bytes high-water mark.
+  (def rtf-reset-peak ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess "RESET_PEAK"))
+
+  ;; Toggles fixed-order (atomic-free) reductions.
+  (def rtf-set-deterministic ((sess RtFfiSession) (on bool)) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess (cat "SET_DETERMINISTIC " (bool-flag on))))
+
+  ;; Opens a nested allocation epoch and returns (ok . depth).
+  (def rtf-epoch-push ((sess RtFfiSession)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess "EPOCH_PUSH" "rtf-epoch-push"))
+
+  ;; Closes the innermost epoch, freeing its tensors except keep-handles (promoted to the parent).
+  (def rtf-epoch-pop ((sess RtFfiSession) (keep-handles (list i64))) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess (format-prefixed-ints "EPOCH_POP" keep-handles)))
+
+  ;; Promotes handle h to the root epoch so later EPOCH_POPs keep it.
+  (def rtf-epoch-keep! ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess (cat "EPOCH_KEEP " (str h))))
+
+  ;; Frees tensor h through the direct C fast path (same checks as the FREE verb).
+  (def rtf-free ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-free")
+      (let ((rc (c-rt-ffi-free (rtffisession-st sess) h)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "rtf-free" rc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct tensor transfer (one memcpy each way, no hex or blob encoding)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Uploads numel elements of dtype code from the n bytes that fill writes into a C buffer (C narrows
+  ;; f64 to f32 when narrow), returning (ok . handle). Callers check dead-p first.
+  (def- upload-with ((sess RtFfiSession) (code i64) (numel i64) (n i64) (narrow bool) (fill (fn (i64) i64 !ffi))
+                     (ctx str)) -> (pair sym any) !ffi
+    (let* ((oc (open-cell sess))
+           (cell (cdr oc))
+           (b (if (fx= cell 0) (cons 0 nil) (bulk-for sess oc n)))
+           (res (if (fx= (car b) 0)
+                  (cons 'err (cat ctx ": buffer allocation failed"))
+                  (let* ((_w (if (fx> n 0) (fill (car b)) 0))
+                         (st (rtffisession-st sess))
+                         (rc (if narrow
+                               (c-rt-ffi-upload-f32-from-f64 st (car b) numel cell)
+                               (c-rt-ffi-upload st code (car b) numel cell))))
+                    (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err ctx rc))))))
+      (bulk-done b)
+      (close-cell sess oc)
+      res))
+
+  ;; Uploads raw little-endian bytes (str or u8-vec) as a numel-element tensor of dtype.
+  (def rtf-upload-bytes ((sess RtFfiSession) (dtype any) (numel i64) (raw any)) -> (pair sym any) !ffi
+    (let* ((dt-s (sym-or-str dtype))
+           (code (dtype-code dt-s)))
+      (cond
+        ((dead-p sess) (dead-err "rtf-upload-bytes"))
+        ((fx< code 0) (cons 'err (cat "rtf-upload-bytes: unknown dtype " dt-s)))
+        ((not (or (stringp raw) (u8-vecp raw))) (cons 'err "rtf-upload-bytes: expected str or u8-vec"))
+        ((or (fx< numel 0)
+             (not (fx= (fxmod (len raw) (dtype-bytes code)) 0))
+             (not (fx= (fx/ (len raw) (dtype-bytes code)) numel)))
+         (cons 'err "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch"))
+        (t
+         (let ((n (len raw)))
+           (upload-with sess code numel n nil (lambda ((p i64)) -> i64 (ffi-write-bytes p n raw)) "rtf-upload-bytes"))))))
+
+  ;; Downloads tensor h into a C buffer and passes (ptr . nbytes) to reader, retrying once with an exact
+  ;; temporary buffer when the tensor exceeds the call's buffer.
+  (def- (download-with r) ((sess RtFfiSession) (h i64) (reader (fn (i64 i64) r !ffi)) (ctx str)) -> (pair sym any) !ffi
+    (if (dead-p sess) (dead-err ctx) (download-live sess h reader ctx)))
+
+  ;; download-with body for a session already checked live: the first try uses the session data scratch
+  ;; when this call owns it, else the private cell's inline buffer.
+  (def- (download-live r) ((sess RtFfiSession) (h i64) (reader (fn (i64 i64) r !ffi)) (ctx str)) -> (pair sym any) !ffi
+    (let* ((oc (open-cell sess))
+           (cell (cdr oc))
+           (res (if (fx= cell 0)
+                  (cons 'err (cat ctx ": buffer allocation failed"))
+                  (download-into sess h reader ctx cell (car (bulk-for sess oc 0)) (bulk-cap sess oc)))))
+      (close-cell sess oc)
+      res))
+
+  ;; Downloads h into buf (cap bytes), or into an exact temporary when the tensor is larger, and never
+  ;; reads more bytes than the buffer it reads from holds.
+  (def- (download-into r) ((sess RtFfiSession) (h i64) (reader (fn (i64 i64) r !ffi)) (ctx str) (cell i64) (buf i64)
+                           (cap i64)) -> (pair sym any) !ffi
+    (let* ((st (rtffisession-st sess))
+           (rc (c-rt-ffi-download st h buf cap cell))
+           (n (ffi-read-i64 cell 0)))
+      (cond
+        ((and (fx= rc 0) (fx>= n 0) (fx<= n cap)) (cons 'ok (reader buf n)))
+        ((fx= rc 0) (cons 'err (cat ctx ": download size exceeds its buffer")))
+        ((and (fx= rc -4) (fx> n cap))
+         (let ((tmp (c-malloc n)))
+           (if (fx= tmp 0)
+             (cons 'err (cat ctx ": buffer allocation failed"))
+             (let* ((rc2 (c-rt-ffi-download st h tmp n cell))
+                    (n2 (ffi-read-i64 cell 0))
+                    (r2 (cond
+                          ((and (fx= rc2 0) (fx>= n2 0) (fx<= n2 n)) (cons 'ok (reader tmp n2)))
+                          ((fx= rc2 0) (cons 'err (cat ctx ": download size exceeds its buffer")))
+                          (t (ffi-err ctx rc2)))))
+               (c-free tmp)
+               r2))))
+        (t (ffi-err ctx rc)))))
+
+  ;; Reads n bytes at p as a binary-safe string.
+  (def- read-str-at ((p i64) (n i64)) -> str !ffi
+    (if (fx= n 0) "" (ffi-read-str p n)))
+
+  ;; Reads n bytes at p as a u8-vec.
+  (def- read-u8-at ((p i64) (n i64)) -> u8-vec !ffi
+    (ffi-read-bytes p n))
+
+  ;; Downloads tensor h as a binary-safe byte string.
+  (def rtf-download-bytes ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (download-with sess h read-str-at "rtf-download-bytes"))
+
+  ;; Downloads tensor h as a u8-vec (no intermediate string).
+  (def rtf-download-u8 ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (download-with sess h read-u8-at "rtf-download-u8"))
+
+  ;; Uploads an f32-vec as an f32 tensor.
+  (def rtf-upload-f32 ((sess RtFfiSession) (fv f32-vec)) -> (pair sym any) !ffi
+    (rtf-upload-bytes sess "f32" (f32-vec-len fv) (bc/pack-f32-vec-le fv)))
+
+  ;; Downloads an f32 tensor into an f32-vec.
+  (def rtf-download-f32 ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (let ((rb (rtf-download-u8 sess h)))
+      (cond
+        ((eq (car rb) 'err) rb)
+        ((not (fx= (fxand (u8-vec-len (cdr rb)) 3) 0)) (cons 'err "rtf-download-f32: byte length not divisible by 4"))
+        (t (cons 'ok (bc/unpack-f32-vec-le (cdr rb)))))))
+
+  ;; Uploads an f64-vec narrowed to an f32 tensor in C (bulk memcpy in, no per-element Alien packing).
+  (def rtf-upload-f32-from-f64 ((sess RtFfiSession) (fv f64-vec)) -> (pair sym any) !ffi
+    (let ((n (f64-vec-len fv)))
+      (if (dead-p sess)
+        (dead-err "rtf-upload-f32-from-f64")
+        (upload-with sess 0 n (fx* n 8) t (lambda ((p i64)) -> i64 (ffi-write-f64-vec p n fv)) "rtf-upload-f32-from-f64"))))
+
+  ;; Downloads an f32 tensor widened to an f64-vec in C (exact), then one bulk copy into Alien.
+  (def rtf-download-f32-as-f64 ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (let* ((view (rtf-tensor-view sess h)))
+      (cond
+        ((eq (car view) 'err) view)
+        ((not (equal (nth 1 (cdr view)) "f32")) (cons 'err "rtf-download-f32-as-f64: ERR_BAD_DTYPE tensor is not f32"))
+        (t
+         (let* ((numel (nth 2 (cdr view)))
+                (oc (open-cell sess))
+                (cell (cdr oc))
+                (b (if (fx= cell 0) (cons 0 nil) (bulk-for sess oc (fx* numel 8))))
+                (res (if (fx= (car b) 0)
+                       (cons 'err "rtf-download-f32-as-f64: buffer allocation failed")
+                       (let ((rc (c-rt-ffi-download-f32-as-f64 (rtffisession-st sess) h (car b) numel cell)))
+                         (if (fx= rc 0)
+                           (cons 'ok (ffi-read-f64-vec (car b) numel))
+                           (ffi-err "rtf-download-f32-as-f64" rc))))))
+           (bulk-done b)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Uploads an f64-vec as an f64 tensor (bulk memcpy).
+  (def rtf-upload-f64 ((sess RtFfiSession) (fv f64-vec)) -> (pair sym any) !ffi
+    (let ((n (f64-vec-len fv)))
+      (if (dead-p sess)
+        (dead-err "rtf-upload-f64")
+        (upload-with sess 1 n (fx* n 8) nil (lambda ((p i64)) -> i64 (ffi-write-f64-vec p n fv)) "rtf-upload-f64"))))
+
+  ;; Reads n bytes at p as an f64-vec, or nil when n is not a multiple of 8.
+  (def- read-f64-at ((p i64) (n i64)) -> (? f64-vec) !ffi
+    (if (fx= (fxand n 7) 0) (ffi-read-f64-vec p (fxshr n 3)) nil))
+
+  ;; Maps a nil reader result (byte length not a multiple of the element size) to an error.
+  (def- require-whole ((r (pair sym any)) (ctx str) (eb i64)) -> (pair sym any)
+    (if (and (eq (car r) 'ok) (null (cdr r)))
+      (cons 'err (cat ctx ": byte length not divisible by " (str eb)))
+      r))
+
+  ;; Downloads an f64 tensor into an f64-vec (bulk memcpy).
+  (def rtf-download-f64 ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (require-whole (download-with sess h read-f64-at "rtf-download-f64") "rtf-download-f64" 8))
+
+  ;; Packs i32-vec lanes [i, n) as little-endian 4-byte chunks.
+  (def- pack-i32-loop ((iv i32-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (pack-i32-loop iv (fx+ i 1) n (cons (bytes-u32 (num/i32-to-u32 (i32-vec-ref iv i))) acc))))
+
+  ;; Unpacks little-endian signed 32-bit integers into affine !i32-vec out.
+  (def- unpack-i32-loop ((raw str) (out !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      out
+      (let (((out1 !i32-vec) (put out i (num/u32-to-i32 (bytes-u32-at raw (fx* i 4))))))
+        (unpack-i32-loop raw out1 (fx+ i 1) n))))
+
+  ;; Uploads an i32-vec as an i32 tensor.
+  (def rtf-upload-i32 ((sess RtFfiSession) (iv i32-vec)) -> (pair sym any) !ffi
+    (let ((n (i32-vec-len iv)))
+      (rtf-upload-bytes sess "i32" n (pack-i32-loop iv 0 n nil))))
+
+  ;; Downloads an i32 tensor into an i32-vec.
+  (def rtf-download-i32 ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (let ((rb (rtf-download-bytes sess h)))
+      (cond
+        ((eq (car rb) 'err) rb)
+        ((not (fx= (fxand (len (cdr rb)) 3) 0)) (cons 'err "rtf-download-i32: byte length not divisible by 4"))
+        (t
+        (let* ((raw (cdr rb))
+               (n (fx/ (len raw) 4))
+               ((out !i32-vec) (i32-vec-make n 0)))
+          (cons 'ok (unpack-i32-loop raw out 0 n)))))))
+
+  ;; Uploads an i64-vec as an i64 tensor (bulk memcpy).
+  (def rtf-upload-i64 ((sess RtFfiSession) (iv i64-vec)) -> (pair sym any) !ffi
+    (let ((n (i64-vec-len iv)))
+      (if (dead-p sess)
+        (dead-err "rtf-upload-i64")
+        (upload-with sess 4 n (fx* n 8) nil (lambda ((p i64)) -> i64 (ffi-write-i64-vec p n iv)) "rtf-upload-i64"))))
+
+  ;; Reads n bytes at p as an i64-vec, or nil when n is not a multiple of 8.
+  (def- read-i64-at ((p i64) (n i64)) -> (? i64-vec) !ffi
+    (if (fx= (fxand n 7) 0) (ffi-read-i64-vec p (fxshr n 3)) nil))
+
+  ;; Downloads an i64 tensor into an i64-vec (bulk memcpy).
+  (def rtf-download-i64 ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (require-whole (download-with sess h read-i64-at "rtf-download-i64") "rtf-download-i64" 8))
+
+  ;; Returns (ok . (list host-ptr dtype-name numel nbytes device-type)) for a live tensor: a validated,
+  ;; zero-copy view (host-ptr is 0 for CUDA tensors) for ffi-read-* or C/PyTorch interop.
+  (def rtf-tensor-view ((sess RtFfiSession) (h i64)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-tensor-view")
+      (let* ((oc (open-cell sess))
+             (cell (cdr oc))
+             (rc (if (fx= cell 0) -6 (c-rt-ffi-tensor-view (rtffisession-st sess) h cell)))
+             (res (cond
+                    ((fx= cell 0) (cons 'err "rtf-tensor-view: buffer allocation failed"))
+                    ((fx= rc 0)
+                     (cons 'ok (list (ffi-read-i64 cell 0) (dtype-name (fxand (ffi-read-i64 cell 40) 4294967295))
+                                     (ffi-read-i64 cell 24) (ffi-read-i64 cell 32)
+                                     (fxand (ffi-read-i64 cell 48) 4294967295))))
+                    ((fx= rc -3) (dead-err "rtf-tensor-view"))
+                    (t (ffi-err "rtf-tensor-view" rc)))))
+        (close-cell sess oc)
+        res)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compute verbs (same wire lines as runtime.aln, dispatched in-process)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs any single-output op line (for example "EW_UNARY relu 42") and returns (ok . handle).
+  (def rtf-op ((sess RtFfiSession) (line str)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess line "rtf-op"))
+
+  ;; Allocates numel elements of dtype filled with val.
+  (def rtf-fill ((sess RtFfiSession) (dtype any) (numel i64) (val any)) -> (pair sym any) !ffi
+    (let* ((dt (sym-or-str dtype))
+           (rv (format-scalar-val dt val)))
+      (if (eq (car rv) 'err) rv (rtf-rpc-i64 sess (cat "FILL " dt " " (str numel) " " (cdr rv)) "rtf-fill"))))
+
+  ;; Allocates the range [0, n) of dtype.
+  (def rtf-arange ((sess RtFfiSession) (dtype any) (n i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess (cat "ARANGE " (sym-or-str dtype) " " (str n)) "rtf-arange"))
+
+  ;; Applies a unary elementwise op.
+  (def rtf-ew-unary ((sess RtFfiSession) (op any) (in-h i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess (cat "EW_UNARY " (sym-or-str op) " " (str in-h)) "rtf-ew-unary"))
+
+  ;; Applies a binary elementwise op.
+  (def rtf-ew-binary ((sess RtFfiSession) (op any) (a-h i64) (b-h i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess (cat "EW_BINARY " (sym-or-str op) " " (str a-h) " " (str b-h)) "rtf-ew-binary"))
+
+  ;; Casts a tensor to dst-dtype.
+  (def rtf-cast ((sess RtFfiSession) (dst-dtype any) (in-h i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess (cat "CAST " (sym-or-str dst-dtype) " " (str in-h)) "rtf-cast"))
+
+  ;; Computes GEMM(a, b) of shape (m, n, k) with optional transposes.
+  (def rtf-gemm ((sess RtFfiSession) (a-h i64) (b-h i64) (m i64) (n i64) (k i64) (trans-a bool) (trans-b bool)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess
+                 (cat "GEMM " (str a-h) " " (str b-h) " " (str m) " " (str n) " " (str k) " "
+                      (bool-flag trans-a) " " (bool-flag trans-b))
+                 "rtf-gemm"))
+
+  ;; Computes batched GEMM of shape (batch, m, n, k).
+  (def rtf-bmm ((sess RtFfiSession) (a-h i64) (b-h i64) (batch i64) (m i64) (n i64) (k i64) (trans-a bool) (trans-b bool)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess
+                 (cat "BMM " (str a-h) " " (str b-h) " " (str batch) " " (str m) " " (str n) " " (str k) " "
+                      (bool-flag trans-a) " " (bool-flag trans-b))
+                 "rtf-bmm"))
+
+  ;; Computes extended batched GEMM of shape (batch, m, n, k) for bf16/f16 inputs with explicit output dtype and f32 alpha.
+  (def rtf-bmm-ex ((sess RtFfiSession) (a-h i64) (b-h i64) (batch i64) (m i64) (n i64) (k i64) (trans-a bool)
+                   (trans-b bool) (out-dtype any) (alpha f64)) -> (pair sym any) !ffi
+    (let ((ra (format-scalar-val "f32" alpha)))
+      (if (eq (car ra) 'err)
+        ra
+        (rtf-rpc-i64 sess
+                     (cat "BMM_EX " (str a-h) " " (str b-h) " " (str batch) " " (str m) " " (str n) " " (str k) " "
+                          (bool-flag trans-a) " " (bool-flag trans-b) " " (sym-or-str out-dtype) " " (cdr ra))
+                     "rtf-bmm-ex"))))
+
+  ;; Runs the fused CPU RMSNorm forward (CPU_RMSNORM_FWD x w rows cols eps).
+  (def rtf-rmsnorm-fwd ((sess RtFfiSession) (x-h i64) (w-h i64) (rows i64) (cols i64) (eps f64)) -> (pair sym any) !ffi
+    (let ((re (format-scalar-val "f64" eps)))
+      (if (eq (car re) 'err)
+        re
+        (rtf-rpc-i64 sess
+                     (cat "CPU_RMSNORM_FWD " (str x-h) " " (str w-h) " " (str rows) " " (str cols) " " (cdr re))
+                     "rtf-rmsnorm-fwd"))))
+
+  ;; True when any op line holds a framing byte or ';' (which BATCH_INLINE uses as its separator).
+  (def- ops-need-blob-p ((ops (list str))) -> bool
+    (cond
+      ((null ops) nil)
+      ((fx>= (string-find (car ops) ";" 0) 0) t)
+      (t (ops-need-blob-p (cdr ops)))))
+
+  ;; True when any op line holds LF, CR or NUL.
+  (def- ops-have-framing-p ((ops (list str))) -> bool
+    (cond
+      ((null ops) nil)
+      ((has-ctl-char-p (car ops)) t)
+      (t (ops-have-framing-p (cdr ops)))))
+
+  ;; Runs a multi-line command through a session blob (BLOB_ALLOC + write + <verb> <blob-id>), the path
+  ;; runtime.aln takes for op lines that cannot travel inline.
+  (def- blob-rpc ((sess RtFfiSession) (verb str) (lines (list str))) -> (pair sym any) (!ffi !fs)
+    (let* ((raw (cat (string-join lines "\n") "\n"))
+           (ra (rtf-rpc sess (cat "BLOB_ALLOC " (str (len raw))))))
+      (if (eq (car ra) 'err)
+        ra
+        (let* ((payload (cdr ra))
+               (sp (s/index-of payload " ")))
+          (if (fx<= sp 0)
+            (cons 'err (cat "BLOB_ALLOC: malformed response: " payload))
+            (let* ((blob-id (sub payload 0 sp))
+                   (_wr (write-file (sub payload (fx+ sp 1) (len payload)) raw))
+                   (rr (rtf-rpc sess (cat verb " " blob-id))))
+              (if (eq (car rr) 'err)
+                (let ((_ack (rtf-rpc sess (cat "BLOB_ACK " blob-id)))) rr)
+                rr)))))))
+
+  ;; Sends header + op lines inline joined by ';' when possible, else through a blob.
+  (def- ops-rpc ((sess RtFfiSession) (ctx str) (inline-verb str) (blob-verb str) (lines (list str)) (ops (list str))) -> (pair sym any) (!ffi !fs)
+    (cond
+      ((ops-have-framing-p ops) (cons 'err (cat ctx ": invalid control character in op line")))
+      ((ops-need-blob-p ops) (blob-rpc sess blob-verb lines))
+      (t (rtf-rpc-framed sess (cat "V1 1 " inline-verb " " (string-join lines ";"))))))
+
+  ;; Parses a space-separated handle list payload.
+  (def- parse-handles ((rr (pair sym any)) (ctx str)) -> (pair sym any)
+    (if (eq (car rr) 'err)
+      rr
+      (let ((payload (s/trim (cdr rr))))
+        (if (equal payload "") (cons 'ok nil) (parse-i64-list-loop (s/split-ws payload) ctx nil)))))
+
+  ;; Runs op lines as one batch (BATCH_INLINE) with donated handles, returning (ok . output handles).
+  (def rtf-batch-run ((sess RtFfiSession) (donate-hs (list i64)) (out-regs (list i64)) (op-lines (list str))) -> (pair sym any) (!ffi !fs)
+    (let ((lines (cons (format-prefixed-ints "DONATE" donate-hs)
+                       (cons (format-prefixed-ints "OUTPUTS" out-regs)
+                             (cons (cat "NOPS " (str (length op-lines))) op-lines)))))
+      (parse-handles (ops-rpc sess "rtf-batch-run" "BATCH_INLINE" "BATCH_RUN" lines op-lines) "rtf-batch-run")))
+
+  ;; Compiles op lines with p:<idx> inputs into a reusable plan, returning (ok . plan-id).
+  (def rtf-plan-create ((sess RtFfiSession) (n-inputs i64) (out-regs (list i64)) (op-lines (list str))) -> (pair sym any) (!ffi !fs)
+    (let* ((lines (cons (cat "INPUTS " (str n-inputs))
+                        (cons (format-prefixed-ints "OUTPUTS" out-regs)
+                              (cons (cat "NOPS " (str (length op-lines))) op-lines))))
+           (rr (ops-rpc sess "rtf-plan-create" "PLAN_CREATE_INLINE" "PLAN_CREATE" lines op-lines)))
+      (if (eq (car rr) 'err) rr (parse-i64-res (cdr rr) "rtf-plan-create"))))
+
+  ;; Runs a compiled plan through the V1 PLAN_RUN line, returning (ok . output handles).
+  (def rtf-plan-run ((sess RtFfiSession) (plan-id i64) (in-hs (list i64)) (donate-hs (list i64))) -> (pair sym any) !ffi
+    (let* ((ins (format-prefixed-ints-loop in-hs 0 nil))
+           (ds (format-prefixed-ints-loop donate-hs 0 nil))
+           (toks (cons "V1 1 PLAN_RUN"
+                       (cons (str plan-id) (cons (str (car ins)) (append (cdr ins) (cons (str (car ds)) (cdr ds))))))))
+      (parse-handles (rtf-rpc-framed sess (string-join toks " ")) "rtf-plan-run")))
+
+  ;; Writes handles xs into C memory at p from slot i on, returning the count written.
+  (def- write-handles ((p i64) (xs (list i64)) (i i64)) -> i64 !ffi
+    (if (null xs)
+      i
+      (progn
+        (ffi-write-i64 p (fx* i 8) (car xs))
+        (write-handles p (cdr xs) (fx+ i 1)))))
+
+  ;; Reads n handles from C memory at p (slot i on) into a list, in order.
+  (def- read-handles ((p i64) (i i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx< i 0) acc (read-handles p (fx- i 1) (cons (ffi-read-i64 p (fx* i 8)) acc))))
+
+  ;; Runs a compiled plan through the typed C helper alien_ml_ffi_plan_run (handles passed as C arrays).
+  (def rtf-plan-run-direct ((sess RtFfiSession) (plan-id i64) (in-hs (list i64)) (donate-hs (list i64))) -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (n-in (length in-hs))
+           (n-don (length donate-hs)))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-direct"))
+        ((or (fx> n-in cap) (fx> n-don cap)) (cons 'err "rtf-plan-run-direct: too many handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (hb (cond ((fx= cell 0) 0) ((car oc) (rtffisession-hbuf sess)) (t (c-malloc (fx* 24 cap)))))
+                (res (if (fx= hb 0)
+                       (cons 'err "rtf-plan-run-direct: buffer allocation failed")
+                       (plan-run-into sess plan-id in-hs donate-hs hb cell))))
+           (if (and (not (car oc)) (not (fx= hb 0))) (c-free hb) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; rtf-plan-run-direct body over a handle buffer of 3 x hbuf-slots handles and an out-parameter cell.
+  (def- plan-run-into ((sess RtFfiSession) (plan-id i64) (in-hs (list i64)) (donate-hs (list i64)) (hb i64) (cell i64)) -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (dons (fx+ hb (fx* 8 cap)))
+           (outs (fx+ hb (fx* 16 cap)))
+           (_i (write-handles hb in-hs 0))
+           (_d (write-handles dons donate-hs 0))
+           (_z (ffi-write-i64 cell 0 0))
+           (rc (c-rt-ffi-plan-run (rtffisession-st sess) plan-id hb (length in-hs) dons (length donate-hs) outs cap cell))
+           (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+      (cond
+        ((not (fx= rc 0)) (ffi-err "rtf-plan-run-direct" rc))
+        ((fx> cnt cap) (cons 'err "rtf-plan-run-direct: output count exceeds its buffer"))
+        (t (cons 'ok (read-handles outs (fx- cnt 1) nil))))))
+
+  ;; Zeroes handle slots [i..n) in a C u64 handle array so stale handles from prior calls cannot leak in.
+  (def- zero-handles ((p i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-i64 p (fx* 8 i) 0) (zero-handles p (fx+ i 1) n))))
+
+  ;; Runs compiled plan plan-id via alien_ml_ffi_plan_run_handles (zero ASCII, optional CG_PATCH / REUSE_OUTS).
+  (def rtf-plan-run-handles ((sess RtFfiSession) (plan-id i64) (in-hs (list i64)) (reuse-outs (list i64))
+                             (max-outs i64) (flags i64)) -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (ni (length in-hs))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-handles"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647)) (cons 'err "rtf-plan-run-handles: invalid plan id"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "rtf-plan-run-handles: invalid flags"))
+        ((or (fx> ni cap) (fx> ocap cap)) (cons 'err "rtf-plan-run-handles: too many handles"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "rtf-plan-run-handles: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (hb (cond ((fx= cell 0) 0) ((car oc) (rtffisession-hbuf sess)) (t (c-malloc (fx* 24 cap)))))
+                (res (if (fx= hb 0)
+                       (cons 'err "rtf-plan-run-handles: buffer allocation failed")
+                       (let* ((outs (fx+ hb (fx* 16 cap)))
+                              (_wi (write-handles hb in-hs 0))
+                              (_wo (if (not (null reuse-outs)) (write-handles outs reuse-outs 0) 0))
+                              (_zo (zero-handles outs nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-rt-ffi-plan-run-handles (rtffisession-st sess) plan-id hb ni outs ocap cell flags))
+                              (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+                         (if (fx= rc 0)
+                           (cons 'ok (read-handles outs (fx- cnt 1) nil))
+                           (ffi-err "rtf-plan-run-handles" rc))))))
+           (if (and (not (car oc)) (not (fx= hb 0))) (c-free hb) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Runs compiled plan plan-id n-steps times asynchronously via alien_ml_ffi_plan_run_repeat.
+  (def rtf-plan-run-repeat ((sess RtFfiSession) (plan-id i64) (n-steps i64) (ins-table (list i64)) (n-in i64)
+                            (per-step bool) (reuse-outs (list i64)) (max-outs i64) (flags i64))
+    -> (pair sym any) !ffi
+    (let* ((cap (hbuf-slots))
+           (ntab (length ins-table))
+           (nr (length reuse-outs))
+           (reuse-p (not (fx= (fxand flags 4) 0)))
+           (ocap (cond ((fx> nr max-outs) nr) ((fx< max-outs 1) 1) (t max-outs))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-plan-run-repeat"))
+        ((or (fx<= plan-id 0) (fx> plan-id 2147483647) (fx<= n-steps 0) (fx> n-steps 1000000))
+         (cons 'err "rtf-plan-run-repeat: invalid plan id or n-steps"))
+        ((or (fx< flags 0) (fx> flags 7)) (cons 'err "rtf-plan-run-repeat: invalid flags"))
+        ((or (fx< n-in 0) (fx> n-in cap) (fx> ocap cap) (not (fx= ntab (if per-step (fx* n-steps n-in) n-in))))
+         (cons 'err "rtf-plan-run-repeat: handle count or table length mismatch"))
+        ((and reuse-p (fx< nr max-outs))
+         (cons 'err "rtf-plan-run-repeat: REUSE_OUTS requires at least max-outs reuse handles"))
+        (t
+         (let* ((oc (open-cell sess))
+                (own (car oc))
+                (cell (cdr oc))
+                (big-in (or (not own) (fx> ntab cap)))
+                (in-p (cond ((fx= cell 0) 0) ((fx= ntab 0) 0) (big-in (c-malloc (fx* 8 ntab))) (t (rtffisession-hbuf sess))))
+                (out-p (cond ((fx= cell 0) 0) (own (fx+ (rtffisession-hbuf sess) (fx* 16 cap))) (t (c-malloc (fx* 8 ocap)))))
+                (res (if (or (fx= cell 0) (fx= out-p 0) (and (fx> ntab 0) (fx= in-p 0)))
+                       (cons 'err "rtf-plan-run-repeat: buffer allocation failed")
+                       (let* ((_wi (if (fx> ntab 0) (write-handles in-p ins-table 0) 0))
+                              (_wo (if (not (null reuse-outs)) (write-handles out-p reuse-outs 0) 0))
+                              (_zo (zero-handles out-p nr ocap))
+                              (_z (ffi-write-i64 cell 0 0))
+                              (rc (c-rt-ffi-plan-run-repeat (rtffisession-st sess) plan-id n-steps in-p n-in
+                                                            (if per-step 1 0) out-p ocap cell flags))
+                              (cnt (fxand (ffi-read-i64 cell 0) 4294967295)))
+                         (if (fx= rc 0)
+                           (cons 'ok (read-handles out-p (fx- cnt 1) nil))
+                           (ffi-err "rtf-plan-run-repeat" rc))))))
+           (if (and big-in (not (fx= in-p 0))) (c-free in-p) nil)
+           (if (and (not own) (not (fx= out-p 0))) (c-free out-p) nil)
+           (close-cell sess oc)
+           res)))))
+
+  ;; Allocates page-locked host memory via alien_ml_ffi_pinned_alloc, returning (ok . ptr-i64).
+  (def rtf-pinned-alloc ((sess RtFfiSession) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p sess) (dead-err "rtf-pinned-alloc"))
+      ((fx<= nbytes 0) (cons 'err "rtf-pinned-alloc: nbytes must be positive"))
+      (t
+       (let* ((oc (open-cell sess))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "rtf-pinned-alloc: buffer allocation failed")
+                     (let* ((_z (ffi-write-i64 cell 0 0))
+                            (rc (c-rt-ffi-pinned-alloc (rtffisession-st sess) nbytes cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-pinned-alloc" rc))))))
+         (close-cell sess oc)
+         res))))
+
+  ;; Frees a host buffer returned by rtf-pinned-alloc.
+  (def rtf-pinned-free ((sess RtFfiSession) (ptr i64)) -> (pair sym any) !ffi
+    (if (dead-p sess)
+      (dead-err "rtf-pinned-free")
+      (let ((rc (c-rt-ffi-pinned-free (rtffisession-st sess) ptr)))
+        (if (fx= rc 0) (cons 'ok t) (ffi-err "rtf-pinned-free" rc)))))
+
+  ;; Releases a compiled plan.
+  (def rtf-plan-free ((sess RtFfiSession) (plan-id i64)) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess (cat "PLAN_FREE " (str plan-id))))
+
+  ;; Returns the PLAN_INFO diagnostic payload.
+  (def rtf-plan-info ((sess RtFfiSession) (plan-id i64)) -> (pair sym any) !ffi
+    (rtf-rpc sess (cat "PLAN_INFO " (str plan-id))))
+
+  ;; Quantizes f32 weights [n, k] into packed weights for scheme (q8_0, q4_g*).
+  (def rtf-quant-pack-w! ((sess RtFfiSession) (scheme sym) (src-h i64) (n i64) (k i64) (group-size i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess
+                 (cat "QUANT_PACK_W " (symbol-to-string scheme) " " (str src-h) " " (str n) " " (str k) " " (str group-size))
+                 "rtf-quant-pack-w!"))
+
+  ;; Extracts the f32 quantization scales for f32 weights [n, k].
+  (def rtf-quant-pack-s! ((sess RtFfiSession) (scheme sym) (src-h i64) (n i64) (k i64) (group-size i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess
+                 (cat "QUANT_PACK_S " (symbol-to-string scheme) " " (str src-h) " " (str n) " " (str k) " " (str group-size))
+                 "rtf-quant-pack-s!"))
+
+  ;; Computes C = A @ dequant(QW, S)^T for mode through the QGEMM line.
+  (def rtf-qgemm! ((sess RtFfiSession) (mode sym) (a-h i64) (qw-h i64) (s-h i64) (m i64) (n i64) (k i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess
+                 (cat "QGEMM " (symbol-to-string mode) " " (str a-h) " " (str qw-h) " " (str s-h) " "
+                      (str m) " " (str n) " " (str k))
+                 "rtf-qgemm!"))
+
+  ;; Computes the same QGEMM through the typed C helper alien_ml_ffi_qgemm_step (a mode holding NUL, LF or CR
+  ;; is refused here, since a C string cannot carry it and the FFI would raise).
+  (def rtf-qgemm-step ((sess RtFfiSession) (mode sym) (a-h i64) (qw-h i64) (s-h i64) (m i64) (n i64) (k i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p sess) (dead-err "rtf-qgemm-step"))
+      ((has-ctl-char-p (symbol-to-string mode)) (cons 'err "rtf-qgemm-step: ERR_INVALID_ARG QGEMM mode has a control byte"))
+      (t
+       (let* ((oc (open-cell sess))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "rtf-qgemm-step: buffer allocation failed")
+                     (let ((rc (c-rt-ffi-qgemm-step (rtffisession-st sess) (symbol-to-string mode) a-h qw-h s-h m n k cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-qgemm-step" rc))))))
+         (close-cell sess oc)
+         res))))
+
+  ;; Maps a quantized matmul mode symbol ('w8a16, 'w8a8 / 'w8a8_static, 'w8a8_dyn / 'w8a8_dynamic) to its C enum.
+  (def- quant-matmul-mode-code ((mode-s str)) -> i64
+    (cond
+      ((equal mode-s "w8a16") 0)
+      ((or (equal mode-s "w8a8") (equal mode-s "w8a8_static")) 1)
+      ((or (equal mode-s "w8a8_dyn") (equal mode-s "w8a8_dynamic")) 2)
+      (t -1)))
+
+  ;; Computes INT8 quantized matmul C[M,N] = dequant(A[M,K] @ W[N,K]^T) + optional bias[N] via
+  ;; alien_ml_ffi_quant_matmul. Pass 0 for a-scale-h in w8a16/w8a8_dyn and 0 for bias-h when absent.
+  (def rtf-quant-matmul ((sess RtFfiSession) (mode sym) (a-h i64) (w-h i64) (w-scale-h i64)
+                         (a-scale-h i64) (bias-h i64) (m i64) (n i64) (k i64)
+                         (out-dtype sym)) -> (pair sym any) !ffi
+    (let* ((mc (quant-matmul-mode-code (symbol-to-string mode)))
+           (dc (dtype-code (symbol-to-string out-dtype))))
+      (cond
+        ((dead-p sess) (dead-err "rtf-quant-matmul"))
+        ((fx< mc 0) (cons 'err (cat "rtf-quant-matmul: ERR_INVALID_ARG unknown mode " (symbol-to-string mode))))
+        ((fx< dc 0) (cons 'err (cat "rtf-quant-matmul: ERR_DTYPE unknown out-dtype " (symbol-to-string out-dtype))))
+        (t
+         (let* ((oc (open-cell sess))
+                (cell (cdr oc))
+                (res (if (fx= cell 0)
+                       (cons 'err "rtf-quant-matmul: buffer allocation failed")
+                       (let ((rc (c-rt-ffi-quant-matmul (rtffisession-st sess) mc a-h w-h w-scale-h
+                                                        a-scale-h bias-h m n k dc cell)))
+                         (if (fx= rc 0)
+                           (cons 'ok (ffi-read-i64 cell 0))
+                           (ffi-err "rtf-quant-matmul" rc))))))
+           (close-cell sess oc)
+           res)))))
+
+  ;; Allocates a zeroed KV pool [num-blocks, n-kv-heads, block-size, head-dim].
+  (def rtf-kv-pool-alloc! ((sess RtFfiSession) (dtype sym) (num-blocks i64) (n-kv-heads i64) (block-size i64) (head-dim i64)) -> (pair sym any) !ffi
+    (rtf-rpc-i64 sess
+                 (cat "KV_POOL_ALLOC " (symbol-to-string dtype) " " (str num-blocks) " " (str n-kv-heads) " "
+                      (str block-size) " " (str head-dim))
+                 "rtf-kv-pool-alloc!"))
+
+  ;; Applies CoW block copies and ragged K/V token writes to the pools.
+  (def rtf-kv-pool-apply! ((sess RtFfiSession) (k-pool-h i64) (v-pool-h i64) (copy-ops-h i64) (num-copies i64)
+                           (k-new-h i64) (v-new-h i64) (slot-map-h i64) (num-tokens i64)) -> (pair sym any) !ffi
+    (rtf-rpc-unit sess
+                  (cat "KV_POOL_APPLY " (str k-pool-h) " " (str v-pool-h) " " (str copy-ops-h) " " (str num-copies) " "
+                       (str k-new-h) " " (str v-new-h) " " (str slot-map-h) " " (str num-tokens))))
+
+  ;; Runs ragged GQA paged attention over the pools through the PAGED_ATTN line.
+  (def rtf-paged-attn! ((sess RtFfiSession) (q-h i64) (k-pool-h i64) (v-pool-h i64) (bt-h i64) (qlens-h i64) (seqlens-h i64)
+                        (batch i64) (n-heads i64) (n-kv-heads i64) (max-blocks i64) (causal-p bool) (scale f64)) -> (pair sym any) !ffi
+    (let ((rs (format-scalar-val "f32" scale)))
+      (if (eq (car rs) 'err)
+        rs
+        (rtf-rpc-i64 sess
+                     (cat "PAGED_ATTN " (str q-h) " " (str k-pool-h) " " (str v-pool-h) " " (str bt-h) " "
+                          (str qlens-h) " " (str seqlens-h) " " (str batch) " " (str n-heads) " "
+                          (str n-kv-heads) " " (str max-blocks) " " (bool-flag causal-p) " " (cdr rs))
+                     "rtf-paged-attn!"))))
+
+  ;; One decode step through alien_ml_ffi_paged_attn_step: hs lists (q k-pool v-pool block-table q-lens seq-lens
+  ;; k-new v-new slot-map); num-new > 0 first appends the new K/V rows, then attention runs.
+  (def rtf-paged-attn-step ((sess RtFfiSession) (hs (list i64)) (num-new i64) (batch i64) (n-heads i64) (n-kv-heads i64)
+                            (max-blocks i64) (causal-p bool) (scale f64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p sess) (dead-err "rtf-paged-attn-step"))
+      ((not (fx= (length hs) 9)) (cons 'err "rtf-paged-attn-step: expected 9 handles"))
+      (t
+       (let* ((oc (open-cell sess))
+              (cell (cdr oc))
+              (hb (cond ((fx= cell 0) 0) ((car oc) (rtffisession-hbuf sess)) (t (fx+ cell (cell-inline-off)))))
+              (res (if (fx= hb 0)
+                     (cons 'err "rtf-paged-attn-step: buffer allocation failed")
+                     (let* ((_w (write-handles hb hs 0))
+                            (rc (c-rt-ffi-paged-attn-step (rtffisession-st sess) hb num-new batch n-heads n-kv-heads
+                                                          max-blocks (if causal-p 1 0) scale cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "rtf-paged-attn-step" rc))))))
+         (close-cell sess oc)
+         res)))))

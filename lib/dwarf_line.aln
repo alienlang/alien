@@ -1,0 +1,983 @@
+;;; lib/dwarf_line.aln -- Pure DWARF 2/3/4/5 .debug_line parser and O(log N) addr2line resolver
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies, zero raises on corrupt or hostile inputs.
+;;; Reads DWARF 2, 3, 4, and 5 line-number programs (32-bit and 64-bit DWARF, little-endian and big-endian),
+;;; including DWARF 5 directory/file tables with interned DW_FORM_line_strp (.debug_line_str) and DW_FORM_strp
+;;; (.debug_str), strict string-byte and header-work budgets, O(1) DW_LNE_define_file via pvec, trailing zero
+;;; padding tolerance, per-CU range isolation, and max-segment-tree O(log N) range resolution.
+
+(module dwarf_line
+  (import result :as r)
+  (import binfmt_wire :as w)
+  (export DwarfLineEntry make-dwarflineentry dwarflineentry-p
+          dwarflineentry-addr dwarflineentry-file dwarflineentry-dir dwarflineentry-file-idx
+          dwarflineentry-line dwarflineentry-column dwarflineentry-is-stmt dwarflineentry-end-seq
+          dwarflineentry-prologue-end dwarflineentry-epilogue-begin dwarflineentry-isa dwarflineentry-discriminator
+          DwarfLineRange make-dwarflinerange dwarflinerange-p
+          dwarflinerange-start dwarflinerange-end dwarflinerange-file dwarflinerange-line
+          dwarflinerange-column dwarflinerange-is-stmt
+          DwarfLineTable make-dwarflinetable dwarflinetable-p
+          dwarflinetable-rows dwarflinetable-ranges dwarflinetable-max-ends dwarflinetable-unit-count
+          dwarf-line-parse dwarf-line-parse-with-strs dwarf-line-lookup dwarf-addr2line)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public data structures
+  ;; ---------------------------------------------------------------------------
+
+  ;; One row emitted by the DWARF line-number state machine.
+  (struct DwarfLineEntry
+    (addr int)
+    (file str)
+    (dir str)
+    (file-idx i64)
+    (line i64)
+    (column i64)
+    (is-stmt bool)
+    (end-seq bool)
+    (prologue-end bool)
+    (epilogue-begin bool)
+    (isa i64)
+    (discriminator i64))
+
+  ;; Half-open address range [start, end) resolved to a source file, 1-based line, and column.
+  (struct DwarfLineRange
+    (start int)
+    (end int)
+    (file str)
+    (line i64)
+    (column i64)
+    (is-stmt bool))
+
+  ;; Decoded .debug_line table with raw rows, sorted ranges, and a max segment tree over their ends (heap order,
+  ;; root at index 1) for O(log N) lookup.
+  (struct DwarfLineTable
+    (rows (vec DwarfLineEntry))
+    (ranges (vec DwarfLineRange))
+    (max-ends (vec int))
+    (unit-count i64))
+
+  ;; Internal parsed file entry (path + directory index) in a single CU header.
+  (struct FileRec (name str) (dir-idx i64))
+
+  ;; Internal cumulative string-byte budget, work budget, and cross-CU external string interning caches.
+  (struct DwBudget
+    (rem-str i64)
+    (rem-work i64)
+    (lstr-cache (map i64 str))
+    (dstr-cache (map i64 str)))
+
+  ;; Internal parsed CU line-program header with pre-resolved files and O(1) pvec for DW_LNE_define_file.
+  (struct LineHdr
+    (version i64)
+    (is64 bool)
+    (be bool)
+    (addr-size i64)
+    (min-inst i64)
+    (max-ops i64)
+    (def-stmt bool)
+    (line-base i64)
+    (line-range i64)
+    (op-base i64)
+    (std-lens i64-vec)
+    (dirs (vec str))
+    (rfiles (vec str))
+    (rdirs (vec str))
+    (dyn-files (pvec str))
+    (dyn-dirs (pvec str))
+    (join-cache (map i64 (map str str)))
+    (prog-start i64)
+    (unit-end i64))
+
+  ;; Context bundling input buffers and limits for DWARF parsing.
+  (struct LineCtx
+    (dl str)
+    (line-str str)
+    (dbg-str str)
+    (be bool)
+    (addr-size i64)
+    (lim w/BinfmtLimits))
+
+  ;; Result of executing one CU line program.
+  (struct ProgRes
+    (rows (list DwarfLineEntry))
+    (rcnt i64)
+    (bud DwBudget))
+
+  ;; Result of parsing all units across .debug_line.
+  (struct UnitsRes
+    (rows (list DwarfLineEntry))
+    (ranges (list DwarfLineRange))
+    (units i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Budgeted string readers and path pre-resolution with interning
+  ;; ---------------------------------------------------------------------------
+
+  ;; Charge nbytes against DwBudget's remaining decoded string budget.
+  (def- charge-str ((bud DwBudget) (nbytes i64)) -> (r/Result DwBudget str)
+    (cond
+      ((fx<= nbytes 0) (r/Ok bud))
+      ((fx> nbytes (dwbudget-rem-str bud)) (r/Err "dwarf: decoded string bytes exceed limit"))
+      (t (r/Ok (dwbudget-with-rem-str bud (fx- (dwbudget-rem-str bud) nbytes))))))
+
+  ;; Charge units against DwBudget's remaining header work budget.
+  (def- charge-work ((bud DwBudget) (units i64)) -> (r/Result DwBudget str)
+    (cond
+      ((fx<= units 0) (r/Ok bud))
+      ((fx> units (dwbudget-rem-work bud)) (r/Err "dwarf: header work budget exceeded"))
+      (t (r/Ok (dwbudget-with-rem-work bud (fx- (dwbudget-rem-work bud) units))))))
+
+  ;; Read an inline NUL-terminated string at p within [p, end), charging DwBudget before allocation.
+  (def- read-inline-cstr ((s str) (p i64) (end i64) (max-str i64) (bud DwBudget)) -> (r/Result (tuple str i64 DwBudget) str)
+    (cond
+      ((or (fx< p 0) (fx>= p end) (fx> end (len s)))
+       (r/Err "dwarf: string offset out of bounds"))
+      ((fx= (byte s p) 0) (r/Ok (vec "" (fx+ p 1) bud)))
+      (t
+       (let* ((room (fx- end p))
+              (lim (if (fx> room (fx+ max-str 1)) (fx+ p (fx+ max-str 1)) end))
+              (nul (w/find-nul-bounded s p lim)))
+         (if (fx< nul 0)
+           (r/Err "dwarf: unterminated or oversized string")
+           (let ((slen (fx- nul p)))
+             (match (charge-str bud slen)
+               ((r/Err e) (r/Err e))
+               ((r/Ok bud2) (r/Ok (vec (sub s p nul) (fx+ nul 1) bud2))))))))))
+
+  ;; Read and intern a string from .debug_line_str (is-lstr = t) or .debug_str (is-lstr = nil).
+  (def- read-ext-str-intern ((tbl str) (off i64) (max-str i64) (is-lstr bool) (bud DwBudget))
+    -> (r/Result (pair str DwBudget) str)
+    (let ((tlen (len tbl)))
+      (cond
+        ((fx= tlen 0) (r/Ok (cons "" bud)))
+        ((or (fx< off 0) (fx>= off tlen)) (r/Err "dwarf: external string offset out of bounds"))
+        ((fx= (byte tbl off) 0) (r/Ok (cons "" bud)))
+        (t
+         (let* ((cache (if is-lstr (dwbudget-lstr-cache bud) (dwbudget-dstr-cache bud)))
+                (hit (get cache off)))
+           (if (not (null hit))
+             (r/Ok (cons hit bud))
+             (let* ((room (fx- tlen off))
+                    (lim (if (fx> room (fx+ max-str 1)) (fx+ off (fx+ max-str 1)) tlen))
+                    (nul (w/find-nul-bounded tbl off lim)))
+               (if (fx< nul 0)
+                 (r/Err "dwarf: unterminated or oversized external string")
+                 (let ((slen (fx- nul off)))
+                   (match (charge-str bud slen)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok bud2)
+                      (let* ((st (sub tbl off nul))
+                             (c2 (put cache off st))
+                             (bud3 (if is-lstr (dwbudget-with-lstr-cache bud2 c2) (dwbudget-with-dstr-cache bud2 c2))))
+                        (r/Ok (cons st bud3))))))))))))))
+
+  ;; Compute joined path byte length without allocating.
+  (def- joined-path-len ((dir str) (name str)) -> i64
+    (let ((dl (len dir))
+          (nl (len name)))
+      (cond
+        ((fx= nl 0) 0)
+        ((fx= (byte name 0) 47) 0)
+        ((fx= dl 0) 0)
+        ((fx= (byte dir (fx- dl 1)) 47) (fx+ dl nl))
+        (t (fx+ (fx+ dl nl) 1)))))
+
+  ;; Join directory and file name into a normalized path (preserving absolute file names).
+  (def- join-path ((dir str) (name str)) -> str
+    (cond
+      ((fx= (len name) 0) dir)
+      ((fx= (byte name 0) 47) name)
+      ((fx= (len dir) 0) name)
+      ((fx= (byte dir (fx- (len dir) 1)) 47) (cat dir name))
+      (t (cat dir "/" name))))
+
+  ;; Join and intern (dir, name) keyed by (di, name), charging new allocations against DwBudget.
+  (def- join-path-cached ((di i64) (dir str) (nm str) (jcache (map i64 (map str str))) (bud DwBudget))
+    -> (r/Result (tuple str (map i64 (map str str)) DwBudget) str)
+    (let* ((sub-m (get-or jcache di (map)))
+           (hit (get sub-m nm)))
+      (if (not (null hit))
+        (r/Ok (vec hit jcache bud))
+        (let ((alloc-len (joined-path-len dir nm)))
+          (match (charge-str bud alloc-len)
+            ((r/Err e) (r/Err e))
+            ((r/Ok bud2)
+             (let* ((joined (join-path dir nm))
+                    (jc2 (put jcache di (put sub-m nm joined))))
+               (r/Ok (vec joined jc2 bud2)))))))))
+
+  ;; Pre-resolve all CU file entries into parallel vectors using cached path joins and byte budgeting.
+  (def- preresolve-files ((ver i64) (dirs (vec str)) (files (vec FileRec)) (i i64)
+                          (jcache (map i64 (map str str))) (bud DwBudget)
+                          (pacc (list str)) (dacc (list str)))
+    -> (r/Result (tuple (vec str) (vec str) (map i64 (map str str)) DwBudget) str)
+    (if (fx>= i (len files))
+      (r/Ok (vec (w/list-to-vec (reverse pacc)) (w/list-to-vec (reverse dacc)) jcache bud))
+      (let* ((fr (at files i))
+             (nm (filerec-name fr))
+             (di-raw (filerec-dir-idx fr))
+             (di (if (fx>= ver 5) di-raw (fx- di-raw 1)))
+             (dir (if (and (fx>= di 0) (fx< di (len dirs))) (at dirs di) "")))
+        (match (join-path-cached di dir nm jcache bud)
+          ((r/Err e) (r/Err e))
+          ((r/Ok t3)
+           (preresolve-files ver dirs files (fx+ i 1) (at t3 1) (at t3 2)
+             (cons (at t3 0) pacc) (cons dir dacc)))))))
+
+  ;; O(1) lookup of pre-resolved full file path (supporting both header files and O(1) pvec dynamic files).
+  (def- lookup-rfile ((hdr LineHdr) (fidx i64)) -> str
+    (let* ((rf (linehdr-rfiles hdr))
+           (fi (if (fx>= (linehdr-version hdr) 5) fidx (fx- fidx 1)))
+           (nr (len rf)))
+      (cond
+        ((fx< fi 0) "")
+        ((fx< fi nr) (at rf fi))
+        (t
+         (let ((df (linehdr-dyn-files hdr))
+               (di (fx- fi nr)))
+           (if (fx< di (pvec-len df)) (pvec-ref df di) ""))))))
+
+  ;; O(1) lookup of pre-resolved directory name for file register fidx ("" if out of range).
+  (def- lookup-rdir ((hdr LineHdr) (fidx i64)) -> str
+    (let* ((rd (linehdr-rdirs hdr))
+           (fi (if (fx>= (linehdr-version hdr) 5) fidx (fx- fidx 1)))
+           (nr (len rd)))
+      (cond
+        ((fx< fi 0) "")
+        ((fx< fi nr) (at rd fi))
+        (t
+         (let ((dd (linehdr-dyn-dirs hdr))
+               (di (fx- fi nr)))
+           (if (fx< di (pvec-len dd)) (pvec-ref dd di) ""))))))
+
+  ;; Advance (addr, op-idx) by op-adv operations for VLIW (max_ops > 1) or arbitrary-width int.
+  (def- advance-pc-slow ((hdr LineHdr) (addr int) (op-idx i64) (op-adv int)) -> (pair int i64)
+    (let ((mi (linehdr-min-inst hdr))
+          (mo (linehdr-max-ops hdr)))
+      (if (fx= mo 1)
+        (cons (+ addr (* op-adv mi)) 0)
+        (let* ((tot (+ op-idx op-adv))
+               (q (/ tot mo))
+               (rem (int (mod tot mo))))
+          (cons (+ addr (* q mi)) rem)))))
+
+  ;; Read an offset field of 4 bytes (DWARF32) or 8 bytes (DWARF64).
+  (def- read-dw-off ((s str) (off i64) (end i64) (is64 bool) (be bool)) -> (r/Result (pair i64 i64) str)
+    (cond
+      (is64
+       (if (not (w/fits? off 8 end))
+         (r/Err "dwarf: truncated 64-bit offset")
+         (let ((v (w/u64-fit-at s off be)))
+           (if (fx< v 0) (r/Err "dwarf: 64-bit offset exceeds fixnum") (r/Ok (cons v (fx+ off 8)))))))
+      ((not (w/fits? off 4 end)) (r/Err "dwarf: truncated 32-bit offset"))
+      (t (r/Ok (cons (w/u32-at s off be) (fx+ off 4))))))
+
+  ;; Read a byte-length-bounded standard opcode length array of count bytes.
+  (def- read-std-lens ((s str) (off i64) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n) out (read-std-lens s off (fx+ i 1) n (i64-vec-set out i (byte s (fx+ off i))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DWARF 2 / 3 / 4 directory and file table parsers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse NUL-terminated include directory list (ended by an empty string) in DWARF 2-4.
+  (def- parse-dirs-v4 ((s str) (p i64) (end i64) (max-str i64) (max-ent i64) (cnt i64)
+                       (bud DwBudget) (acc (list str))) -> (r/Result (tuple (vec str) i64 DwBudget) str)
+    (cond
+      ((fx>= p end) (r/Err "dwarf: truncated directory table"))
+      ((fx= (byte s p) 0) (r/Ok (vec (w/list-to-vec (reverse acc)) (fx+ p 1) bud)))
+      ((fx>= cnt max-ent) (r/Err "dwarf: directory table exceeds limit"))
+      (t
+       (match (read-inline-cstr s p end max-str bud)
+         ((r/Err e) (r/Err e))
+         ((r/Ok t3) (parse-dirs-v4 s (at t3 1) end max-str max-ent (fx+ cnt 1) (at t3 2) (cons (at t3 0) acc)))))))
+
+  ;; Parse one DWARF 2-4 file entry (name, dir_idx, mtime, size) starting at p.
+  (def- parse-file-v4-one ((s str) (p i64) (end i64) (max-str i64) (bud DwBudget))
+    -> (r/Result (tuple FileRec i64 DwBudget) str)
+    (match (read-inline-cstr s p end max-str bud)
+      ((r/Err e) (r/Err e))
+      ((r/Ok nt)
+       (match (w/read-uleb128-u32 s (at nt 1) end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok dpr)
+          (match (w/read-uleb128 s (cdr dpr) end)
+            ((r/Err e) (r/Err e))
+            ((r/Ok mpr)
+             (match (w/read-uleb128 s (cdr mpr) end)
+               ((r/Err e) (r/Err e))
+               ((r/Ok spr) (r/Ok (vec (make-filerec (at nt 0) (car dpr)) (cdr spr) (at nt 2))))))))))))
+
+  ;; Parse the NUL-terminated DWARF 2-4 file name table starting at p.
+  (def- parse-files-v4 ((s str) (p i64) (end i64) (max-str i64) (max-ent i64) (cnt i64)
+                        (bud DwBudget) (acc (list FileRec))) -> (r/Result (tuple (vec FileRec) i64 DwBudget) str)
+    (cond
+      ((fx>= p end) (r/Err "dwarf: truncated file table"))
+      ((fx= (byte s p) 0) (r/Ok (vec (w/list-to-vec (reverse acc)) (fx+ p 1) bud)))
+      ((fx>= cnt max-ent) (r/Err "dwarf: file table exceeds limit"))
+      (t
+       (match (parse-file-v4-one s p end max-str bud)
+         ((r/Err e) (r/Err e))
+         ((r/Ok t3) (parse-files-v4 s (at t3 1) end max-str max-ent (fx+ cnt 1) (at t3 2) (cons (at t3 0) acc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DWARF 5 entry format and directory/file table parsers (interned + work-budgeted)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse count (content_type, form) ULEB128 pairs describing a DWARF 5 directory or file entry.
+  (def- parse-v5-fmt ((s str) (p i64) (end i64) (rem i64) (acc (list (pair i64 i64))))
+    -> (r/Result (pair (list (pair i64 i64)) i64) str)
+    (if (fx<= rem 0)
+      (r/Ok (cons (reverse acc) p))
+      (match (w/read-uleb128-u32 s p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok cpr)
+         (match (w/read-uleb128-u32 s (cdr cpr) end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok fpr)
+            (parse-v5-fmt s (cdr fpr) end (fx- rem 1) (cons (cons (car cpr) (car fpr)) acc))))))))
+
+  ;; Skip a DWARF 5 block form (DW_FORM_block / block1 / block2 / block4).
+  (def- read-v5-block ((s str) (p i64) (end i64) (be bool) (form i64) (bud DwBudget))
+    -> (r/Result (tuple str i64 i64 DwBudget) str)
+    (cond
+      ((fx= form 10)
+       (if (not (w/fits? p 1 end)) (r/Err "dwarf: truncated block1")
+         (let ((n (byte s p)))
+           (if (not (w/fits? (fx+ p 1) n end)) (r/Err "dwarf: block1 OOB")
+             (r/Ok (vec "" 0 (fx+ (fx+ p 1) n) bud))))))
+      ((fx= form 3)
+       (if (not (w/fits? p 2 end)) (r/Err "dwarf: truncated block2")
+         (let ((n (w/u16-at s p be)))
+           (if (not (w/fits? (fx+ p 2) n end)) (r/Err "dwarf: block2 OOB")
+             (r/Ok (vec "" 0 (fx+ (fx+ p 2) n) bud))))))
+      ((fx= form 4)
+       (if (not (w/fits? p 4 end)) (r/Err "dwarf: truncated block4")
+         (let ((n (w/u32-at s p be)))
+           (if (not (w/fits? (fx+ p 4) n end)) (r/Err "dwarf: block4 OOB")
+             (r/Ok (vec "" 0 (fx+ (fx+ p 4) n) bud))))))
+      (t
+       (match (w/read-uleb128-u32 s p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok pr)
+          (if (not (w/fits? (cdr pr) (car pr) end)) (r/Err "dwarf: block OOB")
+            (r/Ok (vec "" 0 (fx+ (cdr pr) (car pr)) bud))))))))
+
+  ;; Decode one DWARF 5 form value at p, returning #(str-val int-val next-p updated-bud).
+  (def- read-v5-form ((ctx LineCtx) (p i64) (end i64) (is64 bool) (form i64) (bud DwBudget))
+    -> (r/Result (tuple str i64 i64 DwBudget) str)
+    (let ((s (linectx-dl ctx))
+          (be (linectx-be ctx))
+          (ms (w/binfmtlimits-max-str-len (linectx-lim ctx))))
+      (case form
+        ((8)
+         (match (read-inline-cstr s p end ms bud)
+           ((r/Err e) (r/Err e))
+           ((r/Ok t3) (r/Ok (vec (at t3 0) 0 (at t3 1) (at t3 2))))))
+        ((31)
+         (match (read-dw-off s p end is64 be)
+           ((r/Err e) (r/Err e))
+           ((r/Ok opr)
+            (match (read-ext-str-intern (linectx-line-str ctx) (car opr) ms t bud)
+              ((r/Err e) (r/Err e))
+              ((r/Ok spr) (r/Ok (vec (car spr) 0 (cdr opr) (cdr spr))))))))
+        ((14)
+         (match (read-dw-off s p end is64 be)
+           ((r/Err e) (r/Err e))
+           ((r/Ok opr)
+            (match (read-ext-str-intern (linectx-dbg-str ctx) (car opr) ms nil bud)
+              ((r/Err e) (r/Err e))
+              ((r/Ok spr) (r/Ok (vec (car spr) 0 (cdr opr) (cdr spr))))))))
+        ((11 12)
+         (if (not (w/fits? p 1 end)) (r/Err "dwarf: truncated data1")
+           (r/Ok (vec "" (byte s p) (fx+ p 1) bud))))
+        ((5)
+         (if (not (w/fits? p 2 end)) (r/Err "dwarf: truncated data2")
+           (r/Ok (vec "" (w/u16-at s p be) (fx+ p 2) bud))))
+        ((6)
+         (if (not (w/fits? p 4 end)) (r/Err "dwarf: truncated data4")
+           (r/Ok (vec "" (w/u32-at s p be) (fx+ p 4) bud))))
+        ((7)
+         (if (not (w/fits? p 8 end)) (r/Err "dwarf: truncated data8")
+           (r/Ok (vec "" (w/u64-fit-at s p be) (fx+ p 8) bud))))
+        ((30)
+         (if (not (w/fits? p 16 end)) (r/Err "dwarf: truncated data16")
+           (r/Ok (vec "" 0 (fx+ p 16) bud))))
+        ((15)
+         (match (w/read-uleb128-u32 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr) (r/Ok (vec "" (car pr) (cdr pr) bud)))))
+        ((13)
+         (match (w/read-sleb128 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr)
+            (let ((v (car pr)))
+              (r/Ok (vec "" (if (fixnump v) (int v) 0) (cdr pr) bud))))))
+        ((23)
+         (match (read-dw-off s p end is64 be)
+           ((r/Err e) (r/Err e))
+           ((r/Ok opr) (r/Ok (vec "" (car opr) (cdr opr) bud)))))
+        ((25) (r/Ok (vec "" 1 p bud)))
+        ((9 10 3 4) (read-v5-block s p end be form bud))
+        (else (r/Err (cat "dwarf: unsupported DWARF5 form " (str form)))))))
+
+  ;; Read all fields of one DWARF 5 directory or file entry, returning #(FileRec next-p bud).
+  (def- read-v5-entry ((ctx LineCtx) (p i64) (end i64) (is64 bool) (fmts (list (pair i64 i64)))
+                       (path str) (dir-idx i64) (bud DwBudget)) -> (r/Result (tuple FileRec i64 DwBudget) str)
+    (if (null fmts)
+      (r/Ok (vec (make-filerec path dir-idx) p bud))
+      (let* ((f (car fmts))
+             (ct (car f))
+             (fm (cdr f)))
+        (match (read-v5-form ctx p end is64 fm bud)
+          ((r/Err e) (r/Err e))
+          ((r/Ok t4)
+           (let ((p2 (if (fx= ct 1) (at t4 0) path))
+                 (d2 (if (fx= ct 2) (at t4 1) dir-idx)))
+             (read-v5-entry ctx (at t4 2) end is64 (cdr fmts) p2 d2 (at t4 3))))))))
+
+  ;; Read count DWARF 5 entries into a list of FileRecs.
+  (def- read-v5-entries ((ctx LineCtx) (p i64) (end i64) (is64 bool) (fmts (list (pair i64 i64)))
+                         (rem i64) (bud DwBudget) (acc (list FileRec)))
+    -> (r/Result (tuple (list FileRec) i64 DwBudget) str)
+    (if (fx<= rem 0)
+      (r/Ok (vec (reverse acc) p bud))
+      (match (read-v5-entry ctx p end is64 fmts "" 0 bud)
+        ((r/Err e) (r/Err e))
+        ((r/Ok t3) (read-v5-entries ctx (at t3 1) end is64 fmts (fx- rem 1) (at t3 2) (cons (at t3 0) acc))))))
+
+  ;; Extract path strings from a FileRec list (for the DWARF 5 directories table).
+  (def- filerecs-to-strs ((xs (list FileRec)) (acc (list str))) -> (vec str)
+    (if (null xs) (w/list-to-vec (reverse acc)) (filerecs-to-strs (cdr xs) (cons (filerec-name (car xs)) acc))))
+
+  ;; Parse one DWARF 5 table, charging max(1, format_count) * entry_count against DwBudget work cap BEFORE iterating.
+  (def- parse-v5-table ((ctx LineCtx) (p i64) (end i64) (is64 bool) (max-ent i64) (bud DwBudget))
+    -> (r/Result (tuple (list FileRec) i64 DwBudget) str)
+    (let ((s (linectx-dl ctx)))
+      (if (not (w/fits? p 1 end))
+        (r/Err "dwarf: truncated DWARF5 format count")
+        (let ((fcnt (byte s p)))
+          (match (parse-v5-fmt s (fx+ p 1) end fcnt nil)
+            ((r/Err e) (r/Err e))
+            ((r/Ok fpr)
+             (match (w/read-uleb128-u32 s (cdr fpr) end)
+               ((r/Err e) (r/Err e))
+               ((r/Ok cpr)
+                (let* ((cnt (car cpr))
+                       (step (if (fx> fcnt 0) fcnt 1))
+                       (wrem (dwbudget-rem-work bud)))
+                  (cond
+                    ((fx> cnt max-ent) (r/Err "dwarf: DWARF5 directory/file table exceeds limit"))
+                    ((and (fx> cnt 0) (fx> cnt (fx/ wrem step)))
+                     (r/Err "dwarf: header work budget exceeded"))
+                    (t
+                     (match (charge-work bud (fx* cnt step))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok bud2)
+                        (read-v5-entries ctx (cdr cpr) end is64 (car fpr) cnt bud2 nil))))))))))))))
+
+  ;; Result of parsing DWARF 5 directory and file tables alongside the updated DwBudget.
+  (struct V5Tables (dirs (vec str)) (files (vec FileRec)) (bud DwBudget))
+
+  ;; Parse both DWARF 5 directory and file tables starting at p.
+  (def- parse-tables-v5 ((ctx LineCtx) (p i64) (end i64) (is64 bool) (bud DwBudget))
+    -> (r/Result V5Tables str)
+    (let ((max-ent (w/binfmtlimits-max-imports (linectx-lim ctx))))
+      (match (parse-v5-table ctx p end is64 max-ent bud)
+        ((r/Err e) (r/Err e))
+        ((r/Ok dt)
+         (match (parse-v5-table ctx (at dt 1) end is64 max-ent (at dt 2))
+           ((r/Err e) (r/Err e))
+           ((r/Ok ft) (r/Ok (make-v5tables (filerecs-to-strs (at dt 0) nil) (w/list-to-vec (at ft 0)) (at ft 2)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Unit header parser (DWARF 2, 3, 4, and 5)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct LineHdr with cached pre-resolved file paths and empty dynamic pvec tables.
+  (def- make-resolved-hdr ((ver i64) (is64 bool) (be bool) (addr-sz i64) (min-inst i64) (max-ops i64)
+                           (def-stmt bool) (line-base i64) (line-range i64) (op-base i64)
+                           (std-lens i64-vec) (dirs (vec str)) (files (vec FileRec))
+                           (prog-start i64) (unit-end i64) (bud DwBudget)) -> (r/Result (pair LineHdr DwBudget) str)
+    (match (preresolve-files ver dirs files 0 (map) bud nil nil)
+      ((r/Err e) (r/Err e))
+      ((r/Ok t4)
+       (r/Ok (cons (make-linehdr ver is64 be addr-sz min-inst max-ops def-stmt line-base line-range op-base
+                     std-lens dirs (at t4 0) (at t4 1) (pvec-empty) (pvec-empty) (at t4 2) prog-start unit-end)
+                   (at t4 3))))))
+
+  ;; Parse the fixed and table portions of a CU line header after unit_length and version.
+  (def- parse-hdr-body ((ctx LineCtx) (p i64) (unit-end i64) (ver i64) (is64 bool) (addr-sz i64) (bud DwBudget))
+    -> (r/Result (pair LineHdr DwBudget) str)
+    (let ((s (linectx-dl ctx))
+          (be (linectx-be ctx))
+          (lim (linectx-lim ctx)))
+      (match (read-dw-off s p unit-end is64 be)
+        ((r/Err e) (r/Err e))
+        ((r/Ok hpr)
+         (let* ((hlen (car hpr))
+                (after-hl (cdr hpr))
+                (prog-start (fx+ after-hl hlen))
+                (fixed-n (if (fx>= ver 4) 6 5)))
+           (cond
+             ((not (w/fits? after-hl hlen unit-end)) (r/Err "dwarf: header_length exceeds unit"))
+             ((not (w/fits? after-hl fixed-n prog-start)) (r/Err "dwarf: truncated line header fields"))
+             (t
+              (let* ((min-inst (byte s after-hl))
+                     (max-ops (if (fx>= ver 4) (byte s (fx+ after-hl 1)) 1))
+                     (off-ds (if (fx>= ver 4) (fx+ after-hl 2) (fx+ after-hl 1)))
+                     (def-stmt (not (fx= (byte s off-ds) 0)))
+                     (lb-raw (byte s (fx+ off-ds 1)))
+                     (line-base (if (fx>= lb-raw 128) (fx- lb-raw 256) lb-raw))
+                     (line-range (byte s (fx+ off-ds 2)))
+                     (op-base (byte s (fx+ off-ds 3)))
+                     (std-off (fx+ off-ds 4))
+                     (std-n (if (fx> op-base 0) (fx- op-base 1) 0))
+                     (tab-off (fx+ std-off std-n)))
+                (cond
+                  ((or (fx<= min-inst 0) (fx<= max-ops 0) (fx<= line-range 0) (fx<= op-base 0))
+                   (r/Err "dwarf: invalid zero parameter in line header"))
+                  ((not (w/fits? std-off std-n prog-start))
+                   (r/Err "dwarf: standard opcode lengths exceed header"))
+                  (t
+                   (let ((std-lens (read-std-lens s std-off 0 std-n (i64-vec-make std-n 0))))
+                     (if (fx>= ver 5)
+                       (match (parse-tables-v5 ctx tab-off prog-start is64 bud)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok dt)
+                          (make-resolved-hdr ver is64 be addr-sz min-inst max-ops def-stmt line-base
+                            line-range op-base std-lens (v5tables-dirs dt) (v5tables-files dt)
+                            prog-start unit-end (v5tables-bud dt))))
+                       (let ((ms (w/binfmtlimits-max-str-len lim))
+                             (me (w/binfmtlimits-max-imports lim)))
+                         (match (parse-dirs-v4 s tab-off prog-start ms me 0 bud nil)
+                           ((r/Err e) (r/Err e))
+                           ((r/Ok dt)
+                            (match (parse-files-v4 s (at dt 1) prog-start ms me 0 (at dt 2) nil)
+                              ((r/Err e) (r/Err e))
+                              ((r/Ok ft)
+                               (make-resolved-hdr ver is64 be addr-sz min-inst max-ops def-stmt line-base
+                                 line-range op-base std-lens (at dt 0) (at ft 0) prog-start unit-end (at ft 2)))))))))))))))))))
+
+  ;; Parse one CU .debug_line unit header starting at off.
+  (def- parse-unit-hdr ((ctx LineCtx) (off i64) (bud DwBudget)) -> (r/Result (pair LineHdr DwBudget) str)
+    (let* ((s (linectx-dl ctx))
+           (n (len s))
+           (be (linectx-be ctx)))
+      (if (not (w/fits? off 4 n))
+        (r/Err "dwarf: truncated unit length")
+        (let ((raw-len (w/u32-at s off be)))
+          (if (and (fx>= raw-len 4294967280) (not (fx= raw-len 4294967295)))
+            (r/Err "dwarf: reserved DWARF unit length")
+            (let* ((is64 (fx= raw-len 4294967295))
+                   (ulen (if is64
+                           (if (w/fits? (fx+ off 4) 8 n) (w/u64-fit-at s (fx+ off 4) be) -1)
+                           raw-len))
+                   (body-off (if is64 (fx+ off 12) (fx+ off 4))))
+              (if (or (fx< ulen 2) (not (w/fits? body-off ulen n)))
+                (r/Err "dwarf: unit length out of bounds")
+                (let ((ver (w/u16-at s body-off be))
+                      (unit-end (fx+ body-off ulen)))
+                  (cond
+                    ((or (fx< ver 2) (fx> ver 5))
+                     (r/Err (cat "dwarf: unsupported .debug_line version " (str ver))))
+                    ((fx= ver 5)
+                     (if (not (w/fits? (fx+ body-off 2) 2 unit-end))
+                       (r/Err "dwarf: truncated DWARF5 header")
+                       (let ((asz (byte s (fx+ body-off 2)))
+                             (ssz (byte s (fx+ body-off 3))))
+                         (cond
+                           ((not (or (fx= asz 4) (fx= asz 8)))
+                            (r/Err "dwarf: unsupported DWARF5 address_size"))
+                           ((not (fx= ssz 0))
+                            (r/Err "dwarf: non-zero segment_selector_size unsupported"))
+                           (t (parse-hdr-body ctx (fx+ body-off 4) unit-end ver is64 asz bud))))))
+                    (t (parse-hdr-body ctx (fx+ body-off 2) unit-end ver is64 (linectx-addr-size ctx) bud)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Register-carried line-number program interpreter (O(1) DW_LNE_define_file)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Skip k ULEB128 operands for an unknown standard opcode.
+  (def- skip-ulebs ((s str) (p i64) (end i64) (k i64)) -> (r/Result i64 str)
+    (if (fx<= k 0)
+      (r/Ok p)
+      (match (w/read-uleb128 s p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok pr) (skip-ulebs s (cdr pr) end (fx- k 1))))))
+
+  ;; Guarded line increment preventing silent 61-bit fixnum wraparound.
+  (def- safe-add-line ((line i64) (delta i64)) -> (r/Result i64 str)
+    (let ((nl (+ line delta)))
+      (if (or (not (fixnump nl)) (> nl 1152921504606846000) (< nl -1152921504606846000))
+        (r/Err "dwarf: line number overflow")
+        (r/Ok (int nl)))))
+
+  ;; Append a dynamically defined file (DW_LNE_define_file) to hdr's O(1) pvec tables with cached path join.
+  (def- add-defined-file ((hdr LineHdr) (fr FileRec) (bud DwBudget)) -> (r/Result (pair LineHdr DwBudget) str)
+    (let* ((dirs (linehdr-dirs hdr))
+           (di (fx- (filerec-dir-idx fr) 1))
+           (dir (if (and (fx>= di 0) (fx< di (len dirs))) (at dirs di) "")))
+      (match (join-path-cached di dir (filerec-name fr) (linehdr-join-cache hdr) bud)
+        ((r/Err e) (r/Err e))
+        ((r/Ok t3)
+         (let* ((h1 (linehdr-with-dyn-files hdr (pvec-push (linehdr-dyn-files hdr) (at t3 0))))
+                (h2 (linehdr-with-dyn-dirs h1 (pvec-push (linehdr-dyn-dirs h1) dir)))
+                (h3 (linehdr-with-join-cache h2 (at t3 1))))
+           (r/Ok (cons h3 (at t3 2))))))))
+
+  ;; Handle extended opcodes (op == 0), rejecting DW_LNE_define_file in DWARF 5.
+  (def- exec-ext ((ctx LineCtx) (hdr LineHdr) (p i64) (end i64) (addr int) (op-idx i64)
+                  (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
+                  (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
+    -> (r/Result ProgRes str)
+    (let ((s (linectx-dl ctx))
+          (lim (linectx-lim ctx)))
+      (match (w/read-uleb128-u32 s p end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok lpr)
+         (let ((elen (car lpr))
+               (ep (cdr lpr)))
+           (if (or (fx<= elen 0) (not (w/fits? ep elen end)))
+             (r/Err "dwarf: extended opcode out of bounds")
+             (let ((eop (byte s ep))
+                   (eend (fx+ ep elen))
+                   (arg-p (fx+ ep 1))
+                   (arg-n (fx- elen 1)))
+               (case eop
+                 ((1)
+                  (if (fx>= rcnt (w/binfmtlimits-max-line-rows lim))
+                    (r/Err "dwarf: line row limit exceeded")
+                    (let ((row (make-dwarflineentry addr (lookup-rfile hdr file) (lookup-rdir hdr file)
+                                 file line col is-stmt t pro-end epi-beg isa disc)))
+                      (exec-prog ctx hdr eend end 0 0 1 1 0 (linehdr-def-stmt hdr) nil nil 0 0
+                        (cons row rows) (fx+ rcnt 1) bud))))
+                 ((2)
+                  (cond
+                    ((fx= arg-n 8)
+                     (exec-prog ctx hdr eend end (w/u64-at s arg-p (linehdr-be hdr)) 0
+                       file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+                    ((fx= arg-n 4)
+                     (exec-prog ctx hdr eend end (w/u32-at s arg-p (linehdr-be hdr)) 0
+                       file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+                    (t (r/Err "dwarf: unsupported DW_LNE_set_address width"))))
+                 ((3)
+                  (if (fx>= (linehdr-version hdr) 5)
+                    (r/Err "dwarf: DW_LNE_define_file is not valid in DWARF 5")
+                    (let ((total-f (fx+ (len (linehdr-rfiles hdr)) (pvec-len (linehdr-dyn-files hdr)))))
+                      (if (fx>= total-f (w/binfmtlimits-max-imports lim))
+                        (r/Err "dwarf: file table exceeds limit")
+                        (match (parse-file-v4-one s arg-p eend (w/binfmtlimits-max-str-len lim) bud)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok ft)
+                           (match (add-defined-file hdr (at ft 0) (at ft 2))
+                             ((r/Err e) (r/Err e))
+                             ((r/Ok hpr)
+                              (exec-prog ctx (car hpr) eend end addr op-idx
+                                file line col is-stmt pro-end epi-beg isa disc rows rcnt (cdr hpr))))))))))
+                 ((4)
+                  (match (w/read-uleb128-u32 s arg-p eend)
+                    ((r/Err e) (r/Err e))
+                    ((r/Ok dpr)
+                     (exec-prog ctx hdr eend end addr op-idx file line col is-stmt pro-end epi-beg
+                       isa (car dpr) rows rcnt bud))))
+                 (else
+                  (exec-prog ctx hdr eend end addr op-idx file line col is-stmt pro-end epi-beg
+                    isa disc rows rcnt bud))))))))))
+
+  ;; Handle multi-byte or cold standard opcodes (op in 1..op_base-1), tail-continuing into exec-prog.
+  (def- exec-std-slow ((ctx LineCtx) (hdr LineHdr) (op i64) (p i64) (end i64) (addr int) (op-idx i64)
+                       (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
+                       (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
+    -> (r/Result ProgRes str)
+    (let ((s (linectx-dl ctx)))
+      (case op
+        ((2)
+         (match (w/read-uleb128 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr)
+            (let ((ao (advance-pc-slow hdr addr op-idx (car pr))))
+              (exec-prog ctx hdr (cdr pr) end (car ao) (cdr ao) file line col is-stmt pro-end epi-beg
+                isa disc rows rcnt bud)))))
+        ((3)
+         (match (w/read-sleb128 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr)
+            (let ((nl (+ line (car pr))))
+              (if (or (not (fixnump nl)) (> nl 1152921504606846000) (< nl -1152921504606846000))
+                (r/Err "dwarf: line number overflow")
+                (exec-prog ctx hdr (cdr pr) end addr op-idx file (int nl) col is-stmt pro-end epi-beg
+                  isa disc rows rcnt bud))))))
+        ((4)
+         (match (w/read-uleb128-u32 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr)
+            (exec-prog ctx hdr (cdr pr) end addr op-idx (car pr) line col is-stmt pro-end epi-beg
+              isa disc rows rcnt bud))))
+        ((5)
+         (match (w/read-uleb128-u32 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr)
+            (exec-prog ctx hdr (cdr pr) end addr op-idx file line (car pr) is-stmt pro-end epi-beg
+              isa disc rows rcnt bud))))
+        ((9)
+         (if (not (w/fits? p 2 end))
+           (r/Err "dwarf: truncated DW_LNS_fixed_advance_pc")
+           (exec-prog ctx hdr (fx+ p 2) end (+ addr (w/u16-at s p (linehdr-be hdr))) 0
+             file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
+        ((12)
+         (match (w/read-uleb128-u32 s p end)
+           ((r/Err e) (r/Err e))
+           ((r/Ok pr)
+            (exec-prog ctx hdr (cdr pr) end addr op-idx file line col is-stmt pro-end epi-beg
+              (car pr) disc rows rcnt bud))))
+        (else
+         (let* ((sl (linehdr-std-lens hdr))
+                (idx (fx- op 1))
+                (nargs (if (and (fx>= idx 0) (fx< idx (i64-vec-len sl))) (i64-vec-ref sl idx) 0)))
+           (match (skip-ulebs s p end nargs)
+             ((r/Err e) (r/Err e))
+             ((r/Ok np)
+              (exec-prog ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg
+                isa disc rows rcnt bud))))))))
+
+  ;; Hot tail-recursive state-machine interpreter (zero LineState/path allocations per opcode).
+  (def- exec-prog ((ctx LineCtx) (hdr LineHdr) (p i64) (end i64) (addr int) (op-idx i64)
+                   (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
+                   (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
+    -> (r/Result ProgRes str)
+    (if (fx>= p end)
+      (r/Ok (make-progres rows rcnt bud))
+      (let* ((s (linectx-dl ctx))
+             (op (byte s p))
+             (np (fx+ p 1))
+             (ob (linehdr-op-base hdr)))
+        (cond
+          ((fx>= op ob)
+           (if (fx>= rcnt (w/binfmtlimits-max-line-rows (linectx-lim ctx)))
+             (r/Err "dwarf: line row limit exceeded")
+             (let* ((adj (fx- op ob))
+                    (lr (linehdr-line-range hdr))
+                    (op-adv (fx/ adj lr))
+                    (linc (fx+ (linehdr-line-base hdr) (fxmod adj lr)))
+                    (mi (linehdr-min-inst hdr)))
+               (match (safe-add-line line linc)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok l2)
+                  (if (fx= (linehdr-max-ops hdr) 1)
+                    (let* ((a2 (if (and (fixnump addr) (fx< addr 576460752303423488))
+                                 (fx+ addr (fx* op-adv mi))
+                                 (+ addr (* op-adv mi))))
+                           (row (make-dwarflineentry a2 (lookup-rfile hdr file) (lookup-rdir hdr file)
+                                  file l2 col is-stmt nil pro-end epi-beg isa disc)))
+                      (exec-prog ctx hdr np end a2 0 file l2 col is-stmt nil nil isa 0
+                        (cons row rows) (fx+ rcnt 1) bud))
+                    (let* ((ao (advance-pc-slow hdr addr op-idx op-adv))
+                           (row (make-dwarflineentry (car ao) (lookup-rfile hdr file) (lookup-rdir hdr file)
+                                  file l2 col is-stmt nil pro-end epi-beg isa disc)))
+                      (exec-prog ctx hdr np end (car ao) (cdr ao) file l2 col is-stmt nil nil isa 0
+                        (cons row rows) (fx+ rcnt 1) bud))))))))
+          ((fx= op 0)
+           (exec-ext ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+          ((fx= op 1)
+           (if (fx>= rcnt (w/binfmtlimits-max-line-rows (linectx-lim ctx)))
+             (r/Err "dwarf: line row limit exceeded")
+             (let ((row (make-dwarflineentry addr (lookup-rfile hdr file) (lookup-rdir hdr file)
+                          file line col is-stmt nil pro-end epi-beg isa disc)))
+               (exec-prog ctx hdr np end addr op-idx file line col is-stmt nil nil isa 0
+                 (cons row rows) (fx+ rcnt 1) bud))))
+          ((and (fx= op 2) (fx< np end) (fx< (byte s np) 128) (fx= (linehdr-max-ops hdr) 1))
+           (let* ((adv (byte s np))
+                  (mi (linehdr-min-inst hdr))
+                  (a2 (if (and (fixnump addr) (fx< addr 576460752303423488))
+                        (fx+ addr (fx* adv mi)) (+ addr (* adv mi)))))
+             (exec-prog ctx hdr (fx+ np 1) end a2 0 file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
+          ((and (fx= op 3) (fx< np end) (fx< (byte s np) 128))
+           (let* ((b (byte s np))
+                  (d (if (fx>= b 64) (fx- b 128) b)))
+             (match (safe-add-line line d)
+               ((r/Err e) (r/Err e))
+               ((r/Ok l2)
+                (exec-prog ctx hdr (fx+ np 1) end addr op-idx file l2 col is-stmt pro-end epi-beg isa disc rows rcnt bud)))))
+          ((and (fx= op 4) (fx< np end) (fx< (byte s np) 128))
+           (exec-prog ctx hdr (fx+ np 1) end addr op-idx (byte s np) line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+          ((and (fx= op 5) (fx< np end) (fx< (byte s np) 128))
+           (exec-prog ctx hdr (fx+ np 1) end addr op-idx file line (byte s np) is-stmt pro-end epi-beg isa disc rows rcnt bud))
+          ((fx= op 6)
+           (exec-prog ctx hdr np end addr op-idx file line col (not is-stmt) pro-end epi-beg isa disc rows rcnt bud))
+          ((fx= op 7)
+           (exec-prog ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+          ((fx= op 8)
+           (let ((adv (fx/ (fx- 255 ob) (linehdr-line-range hdr))))
+             (if (fx= (linehdr-max-ops hdr) 1)
+               (let* ((mi (linehdr-min-inst hdr))
+                      (a2 (if (and (fixnump addr) (fx< addr 576460752303423488))
+                            (fx+ addr (fx* adv mi)) (+ addr (* adv mi)))))
+                 (exec-prog ctx hdr np end a2 0 file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
+               (let ((ao (advance-pc-slow hdr addr op-idx adv)))
+                 (exec-prog ctx hdr np end (car ao) (cdr ao) file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))))
+          ((fx= op 10)
+           (exec-prog ctx hdr np end addr op-idx file line col is-stmt t epi-beg isa disc rows rcnt bud))
+          ((fx= op 11)
+           (exec-prog ctx hdr np end addr op-idx file line col is-stmt pro-end t isa disc rows rcnt bud))
+          (t
+           (exec-std-slow ctx hdr op np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Multi-unit driver, per-CU range construction, and max-segment-tree O(log N) search
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every byte in s[p..end) is 0x00 (used to tolerate trailing zero padding after valid CUs).
+  (def- all-zeros? ((s str) (p i64) (end i64)) -> bool
+    (cond
+      ((fx>= p end) t)
+      ((fx> (fx- end p) 6)
+       (if (fx= (bytes-u56-at s p) 0) (all-zeros? s (fx+ p 7) end) nil))
+      ((fx= (byte s p) 0) (all-zeros? s (fx+ p 1) end))
+      (t nil)))
+
+  ;; Convert one CU's sequential DwarfLineEntry rows into half-open address ranges (resetting at CU end).
+  (def- build-cu-ranges ((xs (list DwarfLineEntry)) (prev (r/Option DwarfLineEntry)) (acc (list DwarfLineRange)))
+    -> (list DwarfLineRange)
+    (if (null xs)
+      acc
+      (let* ((cur (car xs))
+             (acc2 (match prev
+                     ((r/None) acc)
+                     ((r/Some p)
+                      (if (> (dwarflineentry-addr cur) (dwarflineentry-addr p))
+                        (cons (make-dwarflinerange (dwarflineentry-addr p) (dwarflineentry-addr cur)
+                                (dwarflineentry-file p) (dwarflineentry-line p) (dwarflineentry-column p)
+                                (dwarflineentry-is-stmt p))
+                              acc)
+                        acc))))
+             (next-prev (if (dwarflineentry-end-seq cur) (r/None) (r/Some cur))))
+        (build-cu-ranges (cdr xs) next-prev acc2))))
+
+  ;; Prepend elements of xs onto tail (reversing xs onto tail).
+  (def- rev-prepend-rows ((xs (list DwarfLineEntry)) (tail (list DwarfLineEntry))) -> (list DwarfLineEntry)
+    (if (null xs) tail (rev-prepend-rows (cdr xs) (cons (car xs) tail))))
+
+  ;; Parse all contiguous .debug_line CU units starting at off, tolerating trailing zero padding after >= 1 CU.
+  (def- parse-units ((ctx LineCtx) (off i64) (units i64) (rows (list DwarfLineEntry))
+                     (ranges (list DwarfLineRange)) (rcnt i64) (bud DwBudget)) -> (r/Result UnitsRes str)
+    (let* ((dl (linectx-dl ctx))
+           (n (len dl)))
+      (cond
+        ((fx>= off n) (r/Ok (make-unitsres (reverse rows) (reverse ranges) units)))
+        ((and (fx> units 0) (fx= (byte dl off) 0) (all-zeros? dl off n))
+         (r/Ok (make-unitsres (reverse rows) (reverse ranges) units)))
+        ((fx>= units (w/binfmtlimits-max-shdrs (linectx-lim ctx)))
+         (r/Err "dwarf: compilation unit count exceeds limit"))
+        (t
+         (match (parse-unit-hdr ctx off bud)
+           ((r/Err e) (r/Err e))
+           ((r/Ok hpr)
+            (let* ((hdr (car hpr))
+                   (uend (linehdr-unit-end hdr)))
+              (if (fx<= uend off)
+                (r/Err "dwarf: non-advancing unit")
+                (match (exec-prog ctx hdr (linehdr-prog-start hdr) uend 0 0 1 1 0 (linehdr-def-stmt hdr)
+                         nil nil 0 0 nil rcnt (cdr hpr))
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok pr)
+                   (let* ((cu-rows-fwd (reverse (progres-rows pr)))
+                          (ranges2 (build-cu-ranges cu-rows-fwd (r/None) ranges))
+                          (rows2 (rev-prepend-rows cu-rows-fwd rows)))
+                     (parse-units ctx uend (fx+ units 1) rows2 ranges2 (progres-rcnt pr) (progres-bud pr)))))))))))))
+
+  ;; Ordering comparator for DwarfLineRange (ascending start, then ascending end).
+  (def- range-le? ((a DwarfLineRange) (b DwarfLineRange)) -> bool
+    (let ((sa (dwarflinerange-start a))
+          (sb (dwarflinerange-start b)))
+      (or (< sa sb) (and (= sa sb) (<= (dwarflinerange-end a) (dwarflinerange-end b))))))
+
+  ;; Collects range ends as segment-tree leaves, padded with -1 up to cap entries (padding is never queried).
+  (def- seg-leaves ((ranges (vec DwarfLineRange)) (i i64) (cap i64) (acc (list int))) -> (list int)
+    (if (fx<= cap 0)
+      acc
+      (seg-leaves ranges (fx- i 1) (fx- cap 1)
+        (cons (if (and (fx>= i 0) (fx< i (len ranges))) (dwarflinerange-end (at ranges i)) -1) acc))))
+
+  ;; Pairs one tree level into its parent level (the max of each sibling pair), in order.
+  (def- seg-parent-level ((xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs)
+      (reverse acc)
+      (let ((a (car xs)) (b (car (cdr xs))))
+        (seg-parent-level (cdr (cdr xs)) (cons (if (> a b) a b) acc)))))
+
+  ;; Builds tree levels from the leaves up, returning them root-first.
+  (def- seg-levels ((level (list int)) (acc (list (list int)))) -> (list (list int))
+    (if (null (cdr level)) (cons level acc) (seg-levels (seg-parent-level level nil) (cons level acc))))
+
+  ;; Smallest power of two >= n (n >= 1).
+  (def- seg-cap ((n i64) (c i64)) -> i64
+    (if (fx>= c n) c (seg-cap n (fx* c 2))))
+
+  ;; Builds a max segment tree over the sorted ranges' ends in heap order (root at 1, leaves at [cap, 2 cap)), so
+  ;; a lookup finds the rightmost covering range in O(log N) even when one wide range spans many short ones.
+  (def- build-range-seg-tree ((ranges (vec DwarfLineRange))) -> (vec int)
+    (let ((cap (seg-cap (len ranges) 1)))
+      (w/list-to-vec (cons -1 (apply append (seg-levels (seg-leaves ranges (fx- cap 1) cap nil) nil))))))
+
+  ;; Parse a .debug_line section with optional .debug_line_str and .debug_str sections (DWARF 2/3/4/5).
+  (def dwarf-line-parse-with-strs ((debug-line str) (debug-line-str str) (debug-str str)
+                                   (be bool) (addr-size i64) (lim w/BinfmtLimits))
+    -> (r/Result DwarfLineTable str)
+    (let ((asz (if (or (fx= addr-size 4) (fx= addr-size 8)) addr-size 8)))
+      (if (fx= (len debug-line) 0)
+        (r/Ok (make-dwarflinetable (vec) (vec) (vec) 0))
+        (let ((ctx (make-linectx debug-line debug-line-str debug-str be asz lim))
+              (bud (make-dwbudget (w/binfmtlimits-max-str-bytes lim) (w/binfmtlimits-max-work lim) (map) (map))))
+          (match (parse-units ctx 0 0 nil nil 0 bud)
+            ((r/Err e) (r/Err e))
+            ((r/Ok ures)
+             (let* ((ranges-vec (w/list-to-vec (w/sort-list (unitsres-ranges ures) range-le?)))
+                    (max-ends (if (fx= (len ranges-vec) 0) (vec) (build-range-seg-tree ranges-vec))))
+               (r/Ok (make-dwarflinetable (w/list-to-vec (unitsres-rows ures)) ranges-vec max-ends
+                       (unitsres-units ures))))))))))
+
+  ;; Parse a standalone .debug_line section without external string sections (DWARF 2/3/4/5).
+  (def dwarf-line-parse ((debug-line str) (be bool) (addr-size i64) (lim w/BinfmtLimits))
+    -> (r/Result DwarfLineTable str)
+    (dwarf-line-parse-with-strs debug-line "" "" be addr-size lim))
+
+  ;; Binary search for the rightmost range whose start <= addr in ranges[lo..hi).
+  (def- bsearch-range ((ranges (vec DwarfLineRange)) (addr int) (lo i64) (hi i64) (best i64)) -> i64
+    (if (fx>= lo hi)
+      best
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (r (at ranges mid)))
+        (if (<= (dwarflinerange-start r) addr)
+          (bsearch-range ranges addr (fx+ mid 1) hi mid)
+          (bsearch-range ranges addr lo mid best)))))
+
+  ;; Returns the rightmost leaf j <= idx under tree node k (spanning leaves [lo, hi)) whose end exceeds addr, or -1.
+  ;; Only O(log N) nodes are visited: the boundary path to idx plus one successful descent.
+  (def- seg-rightmost ((tree (vec int)) (k i64) (lo i64) (hi i64) (idx i64) (addr int)) -> i64
+    (cond
+      ((or (fx> lo idx) (<= (at tree k) addr)) -1)
+      ((fx= (fx- hi lo) 1) lo)
+      (t (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+                (r (seg-rightmost tree (fx+ (fx* 2 k) 1) mid hi idx addr)))
+           (if (fx>= r 0) r (seg-rightmost tree (fx* 2 k) lo mid idx addr))))))
+
+  ;; Resolve address addr to its covering DwarfLineRange in O(log N), or None if unmapped. Among ranges starting at
+  ;; or below addr, the covering one with the latest (start, end) sort position wins.
+  (def dwarf-line-lookup ((tbl DwarfLineTable) (addr int)) -> (r/Option DwarfLineRange)
+    (let* ((ranges (dwarflinetable-ranges tbl))
+           (tree (dwarflinetable-max-ends tbl))
+           (n (len ranges)))
+      (if (fx= n 0)
+        (r/None)
+        (let ((idx (bsearch-range ranges addr 0 n -1)))
+          (if (fx< idx 0)
+            (r/None)
+            (let ((j (seg-rightmost tree 1 0 (fxshr (len tree) 1) idx addr)))
+              (if (fx< j 0) (r/None) (r/Some (at ranges j)))))))))
+
+  ;; Resolve address addr to (file . line) in O(log N), or None if unmapped.
+  (def dwarf-addr2line ((tbl DwarfLineTable) (addr int)) -> (r/Option (pair str i64))
+    (match (dwarf-line-lookup tbl addr)
+      ((r/None) (r/None))
+      ((r/Some rg) (r/Some (cons (dwarflinerange-file rg) (dwarflinerange-line rg)))))))

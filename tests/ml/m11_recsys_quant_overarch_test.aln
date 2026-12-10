@@ -1,0 +1,273 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_recsys_quant_overarch_test.aln -- End-to-end verification gates for
+;;; W8A8 SmoothQuant INT8 TC & Calibrated Wanda 2:4 (mma.sp + Sparse-LoRA) overarch
+;;; upgrade for GPU RecSys Serving v3 (DLRM-Large, Wukong-8L, HSTU-12L).
+;;;
+;;; Run on exclusive GPU allocation:
+;;;   flock -o /tmp/alien-swarm/gpu1.lock env CUDA_VISIBLE_DEVICES=1 \
+;;;     ./build/alien-run --lib-dir lib tests/ml/m11_recsys_quant_overarch_test.aln
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.recsys_quant_overarch :as rq)
+
+;; Raises a tagged failure if ok is false.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "M11-RQ FAIL: " label))))
+
+;; Formats an f64 rounded to 5 decimal places for readable reports.
+(def- fmt5 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0))
+         (ax (if neg (f64- 0.0 x) x))
+         (scaled (int (f64+ (f64* ax 100000.0) 0.5)))
+         (ip (fx/ scaled 100000))
+         (fp (fxmod scaled 100000))
+         (fs (str fp))
+         (pad (pad-left-zeros fs 5)))
+    (cat (if neg "-" "") (str ip) "." pad)))
+
+;; Left-pads numeric string s with zeros to width w.
+(def- pad-left-zeros ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) s (pad-left-zeros (cat "0" s) w)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 0: Pure unit tests (no daemon, --caps none compatible logic)
+;; ---------------------------------------------------------------------------
+
+;; Verifies pure mode parsing, bucket routing, ROC-AUC, BCE/NE, and VRAM math.
+(def- gate0-pure () -> bool !io
+  (let* ((_1 (check "mode bf16" (eq (rq/overarch-mode-from-string "bf16") 'bf16)))
+         (_2 (check "mode w8a8" (eq (rq/overarch-mode-from-string "w8a8") 'w8a8)))
+         (_3 (check "mode sp24" (eq (rq/overarch-mode-from-string "wanda24") 'sp24)))
+         (_4 (check "mode fp8_w8a8" (eq (rq/overarch-mode-from-string "fp8_w8a8") 'fp8_w8a8)))
+         (_5 (check "model kind dlrm" (eq (rq/model-kind-from-string "dlrm_large") 'dlrm_large)))
+         (_6 (check "model kind wukong" (eq (rq/model-kind-from-string "wukong_8l") 'wukong_8l)))
+         (_7 (check "mode bad" (null (rq/overarch-mode-from-string "bogus"))))
+         (_8 (check "bucket 64" (fx= (rq/pick-serve-bucket (rq/default-serve-buckets) 37) 64)))
+         (_9 (check "bucket 512" (fx= (rq/pick-serve-bucket (rq/default-serve-buckets) 512) 512)))
+         (_10 (check "bucket overflow" (fx= (rq/pick-serve-bucket (rq/default-serve-buckets) 9999) -1)))
+         (auc-perf (rq/roc-auc-f64 (list 0.1 0.2 0.8 0.9) (list 0.0 0.0 1.0 1.0)))
+         (auc-tie (rq/roc-auc-f64 (list 0.5 0.5 0.5 0.5) (list 0.0 1.0 0.0 1.0)))
+         (_11 (check "auc perfect" (f64< (num/f64-abs (f64- auc-perf 1.0)) 1.0e-9)))
+         (_12 (check "auc all-tie" (f64< (num/f64-abs (f64- auc-tie 0.5)) 1.0e-9)))
+         (ne-zero (rq/normalized-entropy-f64 (list 0.0 0.0 0.0 0.0) (list 0.0 1.0 0.0 1.0)))
+         (_13 (check "ne logit=0 balanced==1" (f64< (num/f64-abs (f64- ne-zero 1.0)) 1.0e-6)))
+         (v-bf16 (rq/estimate-weight-vram-bytes 1000000 10000 10000000 4096 'bf16))
+         (v-fp8w8 (rq/estimate-weight-vram-bytes 1000000 10000 10000000 4096 'fp8_w8a8))
+         (_14 (check "fp8+w8a8 vram < 55% bf16" (fx< (fx* v-fp8w8 100) (fx* v-bf16 55))))
+         (_p (print "[PASS] Gate 0: pure modes, serve_gpu hook, bucket routing, ROC-AUC/NE, VRAM")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Hostile RPC & kernel unit probes
+;; ---------------------------------------------------------------------------
+
+;; Verifies hostile argument rejection and direct kernel correctness on GPU.
+(def- gate1-hostile! ((s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (rq/rq-zero! s "bf16" 64))
+         (q (rq/rq-zero! s "u8" 64))
+         (sc (rq/rq-zero! s "f32" 4))
+         ;; Hostile: bad act_mode=99, output aliasing x_q==x, bad arg counts
+         (r1 (rt/rt-rpc s (cat "RQ_BIAS_ACT_QUANT_S8 " (str a) " 0 0 0 0 " (str q) " " (str sc) " 4 16 99")))
+         (r2 (rt/rt-rpc s (cat "RQ_BIAS_ACT_BF16 " (str a) " 0 0 " (str q) " 4 16 1")))
+         (r3 (rt/rt-rpc s "RQ_PREPARE extra_arg"))
+         (r4 (rt/rt-rpc s (cat "RQ_TBE_FP8_FWD_BF16 " (str q) " " (str sc) " " (str a) " " (str a) " " (str a) " " (str a) " 1 1 8 1 0 0")))
+         (_1 (check "reject bad act" (eq (car r1) 'err)))
+         (_2 (check "reject bad out dtype" (eq (car r2) 'err)))
+         (_3 (check "reject extra arg" (eq (car r3) 'err)))
+         (_4 (check "reject bad tbe dtypes" (eq (car r4) 'err)))
+         ;; Verify session stays healthy after hostile probes
+         (r5 (rt/rt-rpc s (cat "RQ_BIAS_ACT_QUANT_S8 " (str a) " 0 0 0 0 " (str q) " " (str sc) " 4 16 1")))
+         (_5 (check "session healthy after hostile probes" (eq (car r5) 'ok)))
+         (_f (rq/rq-free-list! s (list a q sc)))
+         (_p (print "[PASS] Gate 1: hostile RQ_* probes rejected fail-closed; daemon healthy")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2 & 3: Quality (AUC/NE), CUDA Graph == Eager, & Per-Request NaN Isolation
+;; ---------------------------------------------------------------------------
+
+;; Injects a non-finite BF16 value (NaN=0x7fc0, +Inf=0x7f80, -Inf=0xff80) at (row, col).
+(def- poison-dense-row ((raw str) (nd i64) (row i64) (col i64) (hi-byte i64) (lo-byte i64)) -> str
+  (let* ((pos (fx* (fx+ (fx* row nd) col) 2))
+         (pre (sub raw 0 pos))
+         (post (sub raw (fx+ pos 2) (len raw))))
+    (cat pre (bytes-byte lo-byte) (bytes-byte hi-byte) post)))
+
+;; Checks per-request NaN/+Inf/-Inf isolation on a captured CUDA Graph engine.
+(def- verify-nan-isolation! ((s rt/RtSession) (label str) (eng (map str any))
+                             (clean-ds (map str any)) (clean-logits (list f64))) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((mdl (get eng "model")) (nd (get mdl "n_dense")) (sl (get mdl "seq_len")) (nk (get mdl "n_tasks"))
+         (b (get clean-ds "n"))
+         ;; Poison row 1 with NaN (0x7fc0), row 3 with +Inf (0x7f80), row 5 with -Inf (0xff80)
+         (d0 (get clean-ds "dense_bf16"))
+         (d1 (poison-dense-row d0 nd (fx* 1 sl) 2 127 192))
+         (d2 (poison-dense-row d1 nd (fx* 3 sl) 5 127 128))
+         (d3 (poison-dense-row d2 nd (fx* 5 sl) 7 255 128))
+         (p-ds (put clean-ds "dense_bf16" d3))
+         (iso (rq/run-engine-predict-isolated! s eng p-ds))
+         (ok-r1 (eq (nth 1 iso) 'non-finite))
+         (ok-r3 (eq (nth 3 iso) 'non-finite))
+         (ok-r5 (eq (nth 5 iso) 'non-finite))
+         ;; Healthy rows (0, 2, 4, 6..b-1) must be finite and bit-exact to clean-logits!
+         (ok-healthy (check-healthy-rows iso clean-logits nk 0 b))
+         (_1 (check (cat label " row1 NaN isolated") ok-r1))
+         (_2 (check (cat label " row3 +Inf isolated") ok-r3))
+         (_3 (check (cat label " row5 -Inf isolated") ok-r5))
+         (_4 (check (cat label " healthy rows bit-exact") ok-healthy)))
+    t))
+
+;; Verifies every non-poisoned row matches clean-logits bit-exactly.
+(def- check-healthy-rows ((iso (list any)) (clean (list f64)) (nk i64) (i i64) (b i64)) -> bool
+  (cond
+    ((fx>= i b) t)
+    ((or (fx= i 1) (fx= i 3) (fx= i 5))
+     (check-healthy-rows iso clean nk (fx+ i 1) b))
+    (t
+     (let* ((row (nth i iso))
+            (ref (slice-f64 clean (fx* i nk) nk)))
+       (if (and (pairp row) (f64= (rq/max-abs-diff-f64 row ref) 0.0))
+         (check-healthy-rows iso clean nk (fx+ i 1) b)
+         nil)))))
+
+;; Slices k elements starting at offset off from xs.
+(def- slice-f64 ((xs (list f64)) (off i64) (k i64)) -> (list f64)
+  (slice-f64-drop xs off k))
+
+;; Drops off elements then takes k.
+(def- slice-f64-drop ((xs (list f64)) (off i64) (k i64)) -> (list f64)
+  (cond
+    ((null xs) nil)
+    ((fx> off 0) (slice-f64-drop (cdr xs) (fx- off 1) k))
+    (t (slice-f64-take xs k nil))))
+
+;; Takes k elements from xs.
+(def- slice-f64-take ((xs (list f64)) (k i64) (acc (list f64))) -> (list f64)
+  (if (or (fx<= k 0) (null xs)) (reverse acc) (slice-f64-take (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Evaluates one model across all 4 precision modes: quality gates, graph==eager, NaN isolation.
+(def- verify-model-suite! ((s rt/RtSession) (name str) (mdl0 (map str any))
+                           (tr-ds (map str any)) (cal-ds (map str any)) (ev-ds (map str any))
+                           (small-ds (map str any)) (train-steps i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((nk (get mdl0 "n_tasks")) (tgt (get ev-ds "targets_list"))
+         (loss (rq/train-overarch-bf16! s mdl0 tr-ds train-steps 0.0018))
+         (_l (check (cat name " train loss finite") (and (f64> loss 0.0) (f64< loss 2.0))))
+         ;; Calibrate all 3 quantized/sparse modes on calib-ds (zero test leakage!)
+         (mdl1 (rq/calibrate-w8a8-model! s mdl0 cal-ds 0.5))
+         (mdl2 (rq/calibrate-sp24-lora-model! s mdl1 cal-ds 32 50 0.0004))
+         (mdl3 (rq/pack-fp8-tbe-model! s mdl2))
+         ;; Eager evaluation on held-out eval split across all 4 modes
+         (z-bf16 (rq/run-engine-eager! s mdl3 'bf16 ev-ds))
+         (z-w8a8 (rq/run-engine-eager! s mdl3 'w8a8 ev-ds))
+         (z-sp24 (rq/run-engine-eager! s mdl3 'sp24 ev-ds))
+         (z-fp8w (rq/run-engine-eager! s mdl3 'fp8_w8a8 ev-ds))
+         (m-bf16 (rq/multi-task-metrics z-bf16 tgt nk))
+         (m-w8a8 (rq/multi-task-metrics z-w8a8 tgt nk))
+         (m-sp24 (rq/multi-task-metrics z-sp24 tgt nk))
+         (m-fp8w (rq/multi-task-metrics z-fp8w tgt nk))
+         (auc0 (nth 0 m-bf16)) (ne0 (nth 2 m-bf16))
+         (da-w8 (num/f64-abs (f64- (nth 0 m-w8a8) auc0)))
+         (dn-w8 (f64/ (num/f64-abs (f64- (nth 2 m-w8a8) ne0)) ne0))
+         (da-sp (num/f64-abs (f64- (nth 0 m-sp24) auc0)))
+         (dn-sp (f64/ (num/f64-abs (f64- (nth 2 m-sp24) ne0)) ne0))
+         (da-f8 (num/f64-abs (f64- (nth 0 m-fp8w) auc0)))
+         (dn-f8 (f64/ (num/f64-abs (f64- (nth 2 m-fp8w) ne0)) ne0))
+         (_p0 (print (cat "  [" name "] BF16 ref: AUC=" (fmt5 auc0) " NE=" (fmt5 ne0) " (train_loss=" (fmt5 loss) ")")))
+         (_p1 (print (cat "  [" name "] W8A8    : AUC=" (fmt5 (nth 0 m-w8a8)) " |dAUC|=" (fmt5 da-w8) " |dNE|=" (fmt5 (f64* dn-w8 100.0)) "%")))
+         (_p2 (print (cat "  [" name "] Wanda24 : AUC=" (fmt5 (nth 0 m-sp24)) " |dAUC|=" (fmt5 da-sp) " |dNE|=" (fmt5 (f64* dn-sp 100.0)) "%")))
+         (_p3 (print (cat "  [" name "] FP8+W8  : AUC=" (fmt5 (nth 0 m-fp8w)) " |dAUC|=" (fmt5 da-f8) " |dNE|=" (fmt5 (f64* dn-f8 100.0)) "%")))
+         (_c0 (check (cat name " BF16 AUC >= 0.78") (num/f64-ge auc0 0.78)))
+         (_c1 (check (cat name " W8A8 |dAUC| <= 0.0005") (num/f64-le da-w8 0.0005)))
+         (_c2 (check (cat name " W8A8 |dNE| <= 0.1%") (num/f64-le dn-w8 0.001)))
+         (_c3 (check (cat name " SP24 |dAUC| <= 0.0005") (num/f64-le da-sp 0.0005)))
+         (_c4 (check (cat name " SP24 |dNE| <= 0.1%") (num/f64-le dn-sp 0.001)))
+         (_c5 (check (cat name " FP8+W8 |dAUC| <= 0.0005") (num/f64-le da-f8 0.0005)))
+         (_c6 (check (cat name " FP8+W8 |dNE| <= 0.1%") (num/f64-le dn-f8 0.001)))
+         ;; Capture bucketed CUDA Graphs & verify bit-exact Graph == Eager + NaN isolation
+         (_g (verify-graphs-all-modes! s name mdl3 ev-ds small-ds z-bf16 z-w8a8 z-sp24 z-fp8w))
+         (_fm (rq/free-model! s mdl3)))
+    t))
+
+;; Verifies bit-exact Graph == Eager (aligned + unaligned padded batch) and NaN isolation.
+(def- verify-graphs-all-modes! ((s rt/RtSession) (name str) (mdl (map str any))
+                                (ev-ds (map str any)) (small-ds (map str any))
+                                (z-bf16 (list f64)) (z-w8a8 (list f64))
+                                (z-sp24 (list f64)) (z-fp8w (list f64))) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((bkts (list 64 (get ev-ds "n")))
+         (ipb (get ev-ds "ids_per_bag"))
+         (_1 (verify-one-graph! s name mdl 'bf16 bkts ipb ev-ds small-ds z-bf16))
+         (_2 (verify-one-graph! s name mdl 'w8a8 bkts ipb ev-ds small-ds z-w8a8))
+         (_3 (verify-one-graph! s name mdl 'sp24 bkts ipb ev-ds small-ds z-sp24))
+         (_4 (verify-one-graph! s name mdl 'fp8_w8a8 bkts ipb ev-ds small-ds z-fp8w)))
+    t))
+
+;; Checks one precision mode's bucketed CUDA Graph: bit-exact Eager == Graph + NaN isolation.
+(def- verify-one-graph! ((s rt/RtSession) (name str) (mdl (map str any)) (mode sym)
+                         (bkts (list i64)) (ipb i64) (ev-ds (map str any))
+                         (small-ds (map str any)) (eager-ev (list f64))) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((lbl (cat name "/" (rq/overarch-mode-name mode)))
+         (eng (rq/build-bucketed-engine! s mdl mode bkts ipb))
+         (g-ev (rq/run-engine-bucket! s eng ev-ds))
+         (d-ev (rq/max-abs-diff-f64 g-ev eager-ev))
+         (_1 (check (cat lbl " Graph==Eager (full bucket) diff=" (fmt5 d-ev)) (f64= d-ev 0.0)))
+         ;; Unaligned batch (b=37 padded into bucket=64): verify bit-exact repeat & tight eager parity!
+         (e-sm (rq/run-engine-eager! s mdl mode small-ds))
+         (g-sm (rq/run-engine-bucket! s eng small-ds))
+         (g-sm2 (rq/run-engine-bucket! s eng small-ds))
+         (d-rep (rq/max-abs-diff-f64 g-sm g-sm2))
+         (d-sm (rq/max-abs-diff-f64 g-sm e-sm))
+         (tol-sm (if (eq (get mdl "kind") 'hstu_12l) 0.06 0.0001))
+         (_2a (check (cat lbl " Graph deterministic replay (B=37->64) diff=" (fmt5 d-rep)) (f64= d-rep 0.0)))
+         (_2 (check (cat lbl " Graph vs Eager (padded B=37->64) diff=" (fmt5 d-sm)) (num/f64-le d-sm tol-sm)))
+         ;; Fail-closed per-request NaN/+Inf/-Inf isolation inside captured CUDA Graph!
+         (_3 (verify-nan-isolation! s lbl eng small-ds g-sm))
+         (_fe (rq/free-engine! s eng))
+         (_p (print (cat "  [PASS] " lbl ": Graph==Eager bit-exact (0.0) + padded B=37->64 + NaN/Inf isolated"))))
+    t))
+
+;; Entry point: runs Gate 0 (pure), Gate 1 (hostile), and Gates 2-3 (DLRM/Wukong/HSTU).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((_g0 (gate0-pure))
+         (rt-bin (let ((e (sh/getenv "ALIEN_ML_RT_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e (cdr (rt/rt-build-daemon "." nil)))))
+         (sr (rt/rt-start rt-bin "cuda")))
+    (if (eq (car sr) 'err)
+      (progn (print (cat "[SKIP] M11_RECSYS_QUANT_OVERARCH: CUDA daemon unavailable: " (str (cdr sr)))) 0)
+      (let* ((s (cdr sr))
+             (_prep (rq/rq-prepare-daemon! s 8388608))
+             (_g1 (gate1-hostile! s))
+             ;; 1. DLRM-Large (T=26, D=128, 512->2048->2048->2048->1024->4)
+             (d-tr (rq/gen-ranking-dataset 4096 32 26 2048 4 4 1001))
+             (d-cal (rq/gen-ranking-dataset 4096 32 26 2048 4 4 2001))
+             (d-ev (rq/gen-ranking-dataset 4096 32 26 2048 4 4 3001))
+             (d-sm (rq/gen-ranking-dataset 37 32 26 2048 4 4 4001))
+             (m-dlrm (rq/build-dlrm-large! s 2048 4 11))
+             (_v1 (verify-model-suite! s "DLRM-Large" m-dlrm d-tr d-cal d-ev d-sm 55))
+             ;; 2. Wukong-8L (D=1024, T=16, 8 interaction layers)
+             (w-tr (rq/gen-ranking-dataset 2048 32 16 2048 4 4 1101))
+             (w-cal (rq/gen-ranking-dataset 2048 32 16 2048 4 4 2101))
+             (w-ev (rq/gen-ranking-dataset 2048 32 16 2048 4 4 3101))
+             (w-sm (rq/gen-ranking-dataset 37 32 16 2048 4 4 4101))
+             (m-wk (rq/build-wukong-8l! s 1024 2048 4 22))
+             (_v2 (verify-model-suite! s "Wukong-8L" m-wk w-tr w-cal w-ev w-sm 65))
+             ;; 3. HSTU-12L (D=1024, H=8, Dh=128, S=4, FFN=2048)
+             (h-tr (rq/gen-hstu-dataset 2048 4 32 8 2048 2 4 1201))
+             (h-cal (rq/gen-hstu-dataset 2048 4 32 8 2048 2 4 2201))
+             (h-ev (rq/gen-hstu-dataset 2048 4 32 8 2048 2 4 3201))
+             (h-sm (rq/gen-hstu-dataset 37 4 32 8 2048 2 4 4201))
+             (m-hstu (rq/build-hstu-12l! s 4 2048 4 33))
+             (_v3 (verify-model-suite! s "HSTU-12L" m-hstu h-tr h-cal h-ev h-sm 65))
+             ;; Check zero leaked handles before stopping daemon
+             (ir (rt/rt-info s))
+             (info (if (eq (car ir) 'ok) (cdr ir) (map)))
+             (live (get-or info "live_handles" "0"))
+             (_lk (check (cat "zero leaked handles (got " live ")") (equal live "0")))
+             (_st (rt/rt-stop s))
+             (_ok (print "M11_RECSYS_QUANT_OVERARCH_PASSED")))
+        0))))

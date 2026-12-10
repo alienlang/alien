@@ -1,0 +1,368 @@
+;; regress: modes=o1,noa64
+;; Opus-2 R76 live gate for the Neon-Rev R75 findings on the Wave-T12 x Wave-T18D integration, at every tier: -O1, then
+;; -O1, -O2, GC64K and AArch64 (qemu) under `--check-contracts`, alien-eval without and with `--check-contracts`,
+;; `--strict-types`, alien-verify, alien-lean, `--jit-aln`, `--xao-cache`, and wasm32 without and with
+;; `--check-contracts`, run under node:
+;; - HIGH-1: a container alias that reaches itself is the cyclic alias it spells instead of a compiler stack overflow,
+;;   while an alias two paths share (`(type A (map X X))`) or a binder sharing the alias's name keeps its checks;
+;; - HIGH-2: a refined alias's predicate names no container alias; a record alias's container fields and a container
+;;   alias's element specs are lowered up front, walked for use-site hygiene and checked for self-reference;
+;; - HIGH-3: a `lambda`'s container and compound-head returns and a definition's container returns are walked for
+;;   use-site hygiene in both tools;
+;; - HIGH-4: an inline element spec inside a module is qualified, so it calls the module's private helper;
+;; - MED-1: alien-eval's free-variable scan reads container aliases, nullable aliases and container fields;
+;; - MED-2: an exported container alias, and a record alias's container field, take the private-helper audit.
+;; alien-eval checks no container elements (a documented Wave-T18D gap) and models no lambda guards, so it returns the
+;; unchecked value where the compiled `--check-contracts` tiers trap.
+
+;; Case table: a name, a program and fourteen expectations, one per tier (O1, O1+CC, O2+CC, GC64K+CC, AArch64+CC,
+;; alien-eval, alien-eval+CC, --strict-types, alien-verify, alien-lean, --jit-aln, --xao-cache, wasm32, wasm32+CC). `=V`
+;; is a whole output line, `*` is not checked (alien-verify and alien-lean model no records, containers or contracts
+;; here), `A||B` accepts either substring, and anything else is a substring of the output.
+(def- r76-cases () -> (list (list str))
+  (append (r76-cyc-cases) (append (r76-ban-cases) (append (r76-low-cases) (append (r76-ret-cases)
+    (append (r76-mod-cases) (r76-aud-cases)))))))
+
+;; A case with the same expectation `e` at every compiled and evaluated tier; a value `=V` reads `ret=V exit=0` in wasm32.
+(def- r76-same ((nm str) (prog str) (e str)) -> (list str)
+  (let ((w (if (and (> (len e) 0) (string-eq-at e 0 "=")) (cat "=ret=" (cat (sub e 1 (len e)) " exit=0")) e)))
+    (list nm prog e e e e e e e e "*" "*" e e w w)))
+
+;; A rejected case: `c` from every compiled tier, `--strict-types`, `--jit-aln`, `--xao-cache` and wasm32, `ev` from both
+;; alien-eval tiers; alien-verify and alien-lean are not checked.
+(def- r76-rej ((nm str) (prog str) (c str) (ev str)) -> (list str)
+  (list nm prog c c c c c ev ev c "*" "*" c c c c))
+
+;; A case returning `v` unchecked and trapping with `msg` in every compiled and evaluated `--check-contracts` tier.
+(def- r76-cc ((nm str) (prog str) (v str) (msg str)) -> (list str)
+  (let ((emsg (cond
+                ((string-eq-at msg 0 "Contract violation: requires ")
+                 (cat "Contract violation (requires) " (sub msg 29 (len msg))))
+                ((string-eq-at msg 0 "Contract violation: ensures ")
+                 (cat "Contract violation (ensures) " (sub msg 28 (len msg))))
+                ((string-eq-at msg 0 "let binder ") "Contract violation (let) in let")
+                (t msg))))
+    (list nm prog (cat "=" v) msg msg msg msg (cat "=" v) emsg (cat "=" v) "*" "*" (cat "=" v) (cat "=" v)
+      (cat "=ret=" (cat v " exit=0")) msg)))
+
+;; The shared `Even` prelude.
+(def- r76-ev () -> str
+  "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))\n(type Even (i64 p (even-p p)))\n")
+
+;; The use-site hygiene diagnostic of a parameter `even-p` capturing `Even`.
+(def- r76-hy () -> str
+  "calls even-p, which a local binding of the same name shadows there")
+
+;; HIGH-1: cyclic, shared and binder-named container aliases.
+(def- r76-cyc-cases () -> (list (list str))
+  (list
+    (r76-rej "ctr-map-cycle"
+      "(type A (map str A))\n(def f ((x A)) -> i64 (len x))\n(def main () -> i64 (f (map)))"
+      "cyclic type alias a" "cyclic type alias a")
+    (r76-rej "ctr-mutual-cycle"
+      (cat (r76-ev) "(type A (? B))\n(type B (vec A))\n(def f ((x A)) -> i64 1)\n(def main () -> i64 (f nil))")
+      "cyclic type alias" "cyclic type alias")
+    (r76-rej "rec-ctr-chain-cycle"
+      "(type A (record (:b (i64 p (> p 0))) (:c C)))
+(type C (vec D))
+(type D C)
+(def f ((x A)) -> i64 1)
+(def main () -> i64 (f (map ':b 1 ':c (vec))))"
+      "cyclic type alias c" "cyclic type alias c")
+    (r76-cc "ctr-dag-trap"
+      (cat (r76-ev) "(type X (vec Even))\n(type A (map X X))\n(def f ((x A)) -> i64 (len x))
+(def main () -> i64 (f (map (vec 2) (vec 3))))")
+      "1" "Contract violation: requires in f")
+    (r76-cc "ctr-binder-name-trap"
+      "(type P (vec (i64 p (> p 0))))\n(def f ((x P)) -> i64 (len x))\n(def main () -> i64 (f (vec 0)))"
+      "1" "Contract violation: requires in f")))
+
+;; HIGH-2: the alias bans (refined predicates, record field specs and container element specs naming aliases that
+;; expand contracts, or the alias itself) and the use-site hygiene of record container fields and container aliases.
+(def- r76-ban-cases () -> (list (list str))
+  (let ((ban-evens "refinement predicate of bad may not name the refined type alias evens"))
+    (list
+      (r76-rej "refined-ctr-let"
+        (cat (r76-ev) "(type Evens (vec Even))\n(type Bad (i64 p (let (((v Evens) (vec 1 3))) t)))
+(def main () -> i64 (let (((x Bad) 0)) x))")
+        ban-evens ban-evens)
+      (r76-rej "refined-ctr-lambda"
+        (cat (r76-ev) "(type Evens (vec Even))\n(type Bad (i64 p (let (((v Evens) (vec 1 3))) t)))
+(def main () -> i64 (funcall (lambda ((x Bad)) -> i64 x) 0))")
+        ban-evens ban-evens)
+      (r76-rej "rec-ctr-self"
+        "(type L (record (:v (vec (i64 p (let (((r L) (map ':v (vec p)))) t))))))
+(def f ((x L)) -> i64 1)
+(def main () -> i64 (f (map ':v (vec 1))))"
+        "may not name the refined type alias l" "may not name the refined type alias l")
+      (r76-rej "ctr-alias-self"
+        "(type Vs (vec (i64 p (let (((w Vs) (vec p))) t))))\n(def f ((x Vs)) -> i64 1)\n(def main () -> i64 (f (vec 1)))"
+        "may not name the refined type alias vs" "may not name the refined type alias vs")
+      (r76-rej "rec-names-ctr-to-rec"
+        "(type Rec (record (:k i64)))
+(type Rs (vec Rec))
+(type R2 (record (:k (i64 p (let (((v Rs) (vec))) t)))))
+(def f ((x R2)) -> i64 1)
+(def main () -> i64 (f (map ':k 1)))"
+        "may not name the refined type alias rs" "may not name the refined type alias rs")
+      (r76-rej "rec-ctr-hyg"
+        (cat (r76-ev) "(type Rec (record (:v (vec (i64 p (let (((z Even) p)) t))))))
+(def f ((even-p (fn (i64) bool))) -> i64 (let (((r Rec) (map ':v (vec 1)))) (len (get r ':v))))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+        (r76-hy) (r76-hy))
+      (r76-rej "ctr-alias-spec-hyg"
+        (cat (r76-ev) "(type Vs (vec (i64 p (let (((z Even) p)) t))))
+(def f ((even-p (fn (i64) bool))) -> i64 (let (((v Vs) (vec 1))) (len v)))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+        (r76-hy) (r76-hy))
+      (r76-rej "plain-alias-ban"
+        "(type MyInt i64)\n(type Bad (i64 p (let (((q MyInt) p)) t)))\n(def f ((x Bad)) -> i64 x)\n(def main () -> i64 (f 1))"
+        "may not name the refined type alias myint" "may not name the refined type alias myint")
+      (r76-rej "nullable-alias-ban"
+        "(type OptPort (? Port))\n(type Port (i64 p (let (((q OptPort) p)) t)))\n(def f ((x Port)) -> i64 x)
+(def main () -> i64 (f 1))"
+        "may not name the refined type alias optport" "may not name the refined type alias optport"))))
+
+;; HIGH-2: nested refined `let` binders in record container fields and container alias element specs, lowered up front.
+(def- r76-low-cases () -> (list (list str))
+  (list
+    (r76-cc "rec-field-ctr-alias"
+      (cat (r76-ev) "(type Evens (vec Even))\n(type Rec (record (:k (i64 p (let (((v Evens) (vec 1 3))) t)))))
+(def main () -> i64 (let (((r Rec) (map ':k 0))) (get r ':k)))")
+      "0" "let binder v failed refinement check")
+    (r76-cc "rec-ctr-elem-let"
+      (cat (r76-ev) "(type Rec (record (:v (vec (i64 p (let (((z Even) p)) t))))))
+(def main () -> i64 (let (((r Rec) (map ':v (vec 1)))) (len (get r ':v))))")
+      "1" "let binder z failed refinement check")
+    (r76-cc "rec-ctr-elem-lambda"
+      (cat (r76-ev) "(type Rec (record (:v (vec (i64 p (let (((z Even) p)) t))))))
+(def main () -> i64 (funcall (lambda ((r Rec)) -> i64 (len (get r ':v))) (map ':v (vec 1))))")
+      "1" "let binder z failed refinement check")
+    (r76-cc "ctr-alias-spec-let"
+      (cat (r76-ev) "(type Vs (vec (i64 p (let (((z Even) p)) t))))
+(def main () -> i64 (let (((v Vs) (vec 1))) (len v)))")
+      "1" "let binder z failed refinement check")
+    (r76-cc "ctr-alias-spec-lambda"
+      (cat (r76-ev) "(type Vs (vec (i64 p (let (((z Even) p)) t))))
+(def main () -> i64 (funcall (lambda ((v Vs)) -> i64 (len v)) (vec 1)))")
+      "1" "let binder z failed refinement check")
+    (r76-same "ctr-alias-spec-ok"
+      (cat (r76-ev) "(type Vs (vec (i64 p (let (((z Even) p)) t))))
+(type Rec (record (:v Vs)))
+(def main () -> i64 (let (((v Vs) (vec 2 4)) ((r Rec) (map ':v (vec 6)))) (+ (len v) (len (get r ':v)))))")
+      "=3")))
+
+;; HIGH-3: container and compound-head returns, walked for use-site hygiene in both tools.
+(def- r76-ret-cases () -> (list (list str))
+  (list
+    (r76-rej "lam-map-ret-hyg"
+      (cat (r76-ev) "(def f ((even-p (fn (i64) bool))) -> i64
+  (len (funcall (lambda ((x i64)) -> (map str (i64 q (let (((z Even) q)) t))) (map \"a\" x)) 1)))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+      (r76-hy) (r76-hy))
+    (r76-rej "lam-optvec-ret-hyg"
+      (cat (r76-ev) "(def f ((even-p (fn (i64) bool))) -> i64
+  (len (funcall (lambda ((x i64)) -> (? (vec (i64 q (let (((z Even) q)) t)))) (vec x)) 1)))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+      (r76-hy) (r76-hy))
+    (r76-rej "lam-vecn-ret-hyg"
+      (cat (r76-ev) "(def f ((even-p (fn (i64) bool))) -> i64
+  (len (funcall (lambda ((x i64)) -> (vec (i64 q (let (((z Even) q)) t)) 1) (vec x)) 1)))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+      (r76-hy) (r76-hy))
+    (r76-rej "lam-compound-ret-hyg"
+      (cat (r76-ev) "(def f ((even-p (fn (i64) bool))) -> i64
+  (funcall (lambda ((x i64)) -> ((i64 q (let (((z Even) q)) t)) (> result 0)) x) 1))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+      (r76-hy) (r76-hy))
+    (r76-rej "def-map-ret-hyg"
+      (cat (r76-ev) "(def g ((even-p (fn (i64) bool)) (x i64)) -> (map str (i64 q (let (((z Even) q)) t))) (map \"a\" x))
+(def main () -> i64 (len (g (lambda ((n i64)) -> bool t) 1)))")
+      (r76-hy) (r76-hy))
+    (r76-rej "lam-ctr-alias-ret-hyg"
+      (cat (r76-ev) "(type Vs (vec (i64 q (let (((z Even) q)) t))))
+(def f ((even-p (fn (i64) bool))) -> i64 (len (funcall (lambda ((x i64)) -> Vs (vec x)) 1)))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))")
+      (r76-hy) (r76-hy))
+    (r76-cc "lam-map-ret-trap"
+      (cat (r76-ev) "(def main () -> i64
+  (len (funcall (lambda ((x i64)) -> (map str (i64 q (let (((z Even) q)) t))) (map \"a\" x)) 3)))")
+      "1" "let binder z failed refinement check")))
+
+;; HIGH-4: inline element specs inside a module, qualified like every other spec.
+(def- r76-mod-cases () -> (list (list str))
+  (let ((top "(def pos-p ((n i64)) -> bool t)\n")
+        (main "(import m)\n(def main () -> i64 (m/f (vec -5)))"))
+    (list
+      (r76-cc "mod-ctr-param"
+        (cat top (cat "(module m (export f) (def- pos-p ((n i64)) -> bool (> n 0))
+  (def f ((xs (vec (i64 p (pos-p p))))) -> i64 (len xs)))\n" main))
+        "1" "Contract violation: requires in m/f")
+      (r76-cc "mod-ctr-alias"
+        (cat top (cat "(module m (export f) (def- pos-p ((n i64)) -> bool (> n 0))
+  (type PosVec (vec (i64 p (pos-p p)))) (def f ((xs PosVec)) -> i64 (len xs)))\n" main))
+        "1" "Contract violation: requires in m/f")
+      (r76-same "mod-ctr-priv-only"
+        "(module m (export f) (def- priv-even ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (def f ((xs (vec (i64 p (priv-even p))))) -> i64 (len xs)))
+(import m)
+(def main () -> i64 (m/f (vec 2)))"
+        "=1")
+      (list "mod-ctr-lambda"
+        (cat top "(module m (export f) (def- pos-p ((n i64)) -> bool (> n 0))
+  (def f ((x i64)) -> i64 (funcall (lambda ((ys (vec (i64 p (pos-p p))))) -> i64 (len ys)) (vec x))))
+(import m)
+(def main () -> i64 (m/f -5))")
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check" "*" "*"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"
+        "lambda parameter ys failed refinement check" "lambda parameter ys failed refinement check"))))
+
+;; MED-1 and MED-2: alien-eval's free-variable scan over container specs, and the exported private-helper audit.
+(def- r76-aud-cases () -> (list (list str))
+  (let ((fv "references free variable y")
+        (priv "calls private symbol priv-even of module m"))
+    (list
+      (r76-rej "ctr-alias-fv"
+        "(type BadCtr (vec (i64 p (= p y))))\n(def f ((x BadCtr) (y i64)) -> i64 (len x))\n(def main () -> i64 (f (vec 5) 99))"
+        fv fv)
+      (r76-rej "rec-ctr-fv"
+        "(type BadRecCtr (record (:v (vec (i64 p (= p y))))))\n(def f ((x BadRecCtr) (y i64)) -> i64 1)
+(def main () -> i64 (f (map ':v (vec 5)) 99))"
+        fv fv)
+      (r76-rej "nullable-alias-fv"
+        "(type OptBad (? (i64 p (= p y))))\n(def f ((x OptBad) (y i64)) -> i64 1)\n(def main () -> i64 (f 5 99))"
+        fv fv)
+      (r76-rej "ctr-export-priv"
+        "(module m (export Evens f) (def- priv-even ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (type PrivEven (i64 p (priv-even p))) (type Evens (vec PrivEven)) (def f () -> i64 1))
+(import m)
+(def main () -> i64 (m/f))"
+        priv priv)
+      (r76-rej "rec-ctr-export-priv"
+        "(module m (export Cfg f) (def- priv-even ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (type PrivEven (i64 p (priv-even p))) (type Cfg (record (:v (vec PrivEven)))) (def f () -> i64 1))
+(import m)
+(def main () -> i64 (m/f))"
+        priv priv)
+      (r76-rej "ctr-export-use"
+        "(module m (export Evens) (def- priv-even ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (type PrivEven (i64 p (priv-even p))) (type Evens (vec PrivEven)))
+(import m)
+(def g ((v m/Evens)) -> i64 (len v))
+(def main () -> i64 (g (vec 2)))"
+        priv priv)
+      (r76-same "ctr-export-ok"
+        "(module m (export Evens even-q f) (def even-q ((n i64)) -> bool (fx= (fxmod n 2) 0))
+  (type Evens (vec (i64 p (even-q p)))) (def f ((v Evens)) -> i64 (len v)))
+(import m)
+(def main () -> i64 (m/f (vec 2 4)))"
+        "=2"))))
+
+;; stdout plus stderr of one subprocess run.
+(def- r76-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; The command line of tier `i` from 0 to 11 (see `r76-cases`) on the program at `p`, with XAO cache directory `xd`.
+(def- r76-argv ((i i64) (p str) (xd str)) -> (list str)
+  (cond
+    ((fx= i 0) (list "./build/alien" "--file" p "--lib-dir" "lib" "--run" "main"))
+    ((fx= i 1) (list "./build/alien" "--file" p "--lib-dir" "lib" "--check-contracts" "--run" "main"))
+    ((fx= i 2) (list "./build/alien" "--file" p "--lib-dir" "lib" "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 3) (list "./build/alien" "--file" p "--lib-dir" "lib" "--gc-size" "65536" "--check-contracts" "--run" "main"))
+    ((fx= i 4)
+     (list "./build/alien" "--file" p "--lib-dir" "lib" "--target" "aarch64-linux" "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 5) (list "./build/alien-eval" "--eval-file" p "--call" "main"))
+    ((fx= i 6) (list "./build/alien-eval" "--check-contracts" "--eval-file" p "--call" "main"))
+    ((fx= i 7) (list "./build/alien" "--file" p "--lib-dir" "lib" "--strict-types" "--run" "main"))
+    ((fx= i 8) (list "./build/alien-verify" "--file" p))
+    ((fx= i 9) (list "./build/alien-lean" "--file" p "--out" (cat p ".lean")))
+    ((fx= i 10) (list "./build/alien" "--jit-aln" p "--lib-dir" "lib" "--run" "main"))
+    (t (list "./build/alien" "--file" p "--lib-dir" "lib" "--xao-cache" xd "--run" "main"))))
+
+;; Node script running a wasm32 module's `main`: what the module printed, then `TRAP <message>` or `ret=V exit=E`.
+(def- r76-wasm-js () -> str
+  (cat "const fs=require('fs');const e=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),"
+    (cat "{env:{}}).exports;let r,err=null;try{r=e.main();}catch(x){err=x;}const p=e.alien_out_ptr();"
+      (cat "process.stdout.write(new TextDecoder().decode(new Uint8Array(e.memory.buffer).subarray(p,p+e.alien_out_len())));"
+        "console.log('');console.log(err?('TRAP '+err.message):('ret='+String(r)+' exit='+String(e.alien_exit_code())));"))))
+
+;; Output of the wasm32 tier (`cc` adds `--check-contracts`): the compile diagnostics when the build fails, else the run
+;; of its `main` under `node`.
+(def- r76-wasm-out ((p str) (cc bool) (node str)) -> str (!fs !exec)
+  (let* ((w (cat p (if cc ".cc.wasm" ".wasm")))
+         (c (sys-exec (append (list "./build/alien" "--file" p "--lib-dir" "lib" "--target" "wasm32")
+                        (if cc (list "--check-contracts" "--out-obj" w) (list "--out-obj" w)))
+              "")))
+    (if (not (fx= (car c) 0))
+      (cat (cadr c) (nth 2 c))
+      (r76-out (list node "-e" (r76-wasm-js) w)))))
+
+;; True when `needle` occurs in `hay`.
+(def- r76-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when the output `out` of one tier meets its expectation `e` (see `r76-cases`).
+(def- r76-meets-p ((out str) (e str)) -> bool
+  (let ((k (string-find e "||" 0)))
+    (cond
+      ((equal e "*") t)
+      ((and (> (len e) 0) (string-eq-at e 0 "=")) (r76-has (cat "\n" out) (cat "\n" (cat (sub e 1 (len e)) "\n"))))
+      ((< k 0) (r76-has out e))
+      (t (or (r76-has out (sub e 0 k)) (r76-has out (sub e (+ k 2) (len e))))))))
+
+;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
+(def- r76-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Absolute path of `node` on the host, or "" when it is missing (the wasm32 tiers are then reported skipped).
+(def- r76-node () -> str !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v node 2>/dev/null") ""))
+         (o (cadr r))
+         (nl (string-find o "\n" 0)))
+    (if (fx= (car r) 0) (if (< nl 0) o (sub o 0 nl)) "")))
+
+;; Output of tier `i` on the program at `p`.
+(def- r76-tier-out ((i i64) (p str) (xd str) (node str)) -> str (!fs !exec)
+  (cond
+    ((fx= i 12) (r76-wasm-out p nil node))
+    ((fx= i 13) (r76-wasm-out p t node))
+    (t (r76-out (r76-argv i p xd)))))
+
+;; Labels `name/T<i>` of the tiers from `i` on of one case whose output misses its expectation, pushed onto `acc`.
+(def- r76-tier-fails ((c (list str)) (p str) (xd str) (q bool) (node str) (i i64) (acc (list str))) -> (list str)
+  (!io !fs !exec)
+  (cond
+    ((fx> i 13) acc)
+    ((or (and (fx= i 4) (not q)) (and (fx> i 11) (equal node "")) (equal (nth (+ i 2) c) "*"))
+     (r76-tier-fails c p xd q node (+ i 1) acc))
+    ((r76-meets-p (r76-tier-out i p xd node) (nth (+ i 2) c)) (r76-tier-fails c p xd q node (+ i 1) acc))
+    (t (r76-tier-fails c p xd q node (+ i 1) (cons (cat (car c) (cat "/T" (str i))) acc)))))
+
+;; Every failing `name/T<i>` label of the cases `cs`, each program written to `p` before its tiers run.
+(def- r76-all-fails ((cs (list (list str))) (p str) (xd str) (q bool) (node str) (acc (list str))) -> (list str)
+  (!io !fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let ((_w (write-file p (nth 1 (car cs)))))
+      (r76-all-fails (cdr cs) p xd q node (r76-tier-fails (car cs) p xd q node 0 acc)))))
+
+;; Runs every case at every tier and returns `(all-passed failing-labels)`.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((stamp (str (sys-time-ns)))
+         (p (cat "/tmp/alien_opus2_r76_live_" (cat stamp ".aln")))
+         (xd (cat "/tmp/alien_opus2_r76_xao_" stamp))
+         (q (r76-qemu-p))
+         (node (r76-node))
+         (_sk (if q t (print "[SKIP] opus2_r76_t18_live AArch64 tier: qemu-aarch64 not found")))
+         (_sn (if (equal node "") (print "[SKIP] opus2_r76_t18_live wasm32 tiers: node not found") t))
+         (fails (r76-all-fails (r76-cases) p xd q node nil))
+         (_r (xa-try (lambda () (sys-unlink p))))
+         (_l (xa-try (lambda () (sys-unlink (cat p ".lean")))))
+         (_w (xa-try (lambda () (sys-unlink (cat p ".wasm")))))
+         (_c (xa-try (lambda () (sys-unlink (cat p ".cc.wasm")))))
+         (_x (sys-exec (list "/bin/rm" "-rf" "--" xd) "")))
+    (list (null fails) fails)))

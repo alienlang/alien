@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9B review C3: the effect argument of a nominal type is INVARIANT, so one effect variable may not
+;; be bound to two different effects at the same call site (bitwise-ORing them laundered !io into !pure).
+(struct (Sink !e) (call-it (fn ((list (fn (i64) i64 !e))) i64)))
+
+(def (bad !e) ((a (Sink !e)) (b (Sink !e))) -> i64 !e 0)
+
+(def go ((a (Sink !pure)) (b (Sink !io))) -> i64 !io (bad a b))
+
+(def main () -> i64 0)

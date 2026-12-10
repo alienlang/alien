@@ -1,0 +1,55 @@
+;; regress: modes=o1,noa64
+;; Wave-T15 live (Section 2.5): two units that never see each other's interface each declare an impl of one
+;; two-parameter trait whose target tuples unify ((i64 str) and the anchored blanket (a str)); every unit compiles,
+;; and the manifest-wide overlap pass of `alien-link` rejects the link in both manifest orders.
+
+;; Unit A: the trait.
+(def- t15-lib () -> str
+  "(module t15ov (export Render render)\n  (trait (Render a b) (render ((x a) (fmt b)) -> str)))\n")
+
+;; Unit B: a concrete impl and the entry point.
+(def- t15-b () -> str
+  (cat "(import t15ov)\n"
+    "(impl (Render i64 str) (def render ((x i64) (fmt str)) -> str fmt))\n"
+    "(def main () !io (progn (print (render 1 \"x\")) 0))\n"))
+
+;; Unit C: an anchored blanket impl overlapping B's.
+(def- t15-c () -> str
+  (cat "(import t15ov)\n"
+    "(impl (a) (Render a str) (def render ((x a) (fmt str)) -> str fmt))\n"
+    "(def c-ready () -> i64 1)\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- t15-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t15-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Manifest lines for one unit order, with a trailing empty line.
+(def- t15-paths ((dir str) (order (list str)) (acc (list str))) -> (list str)
+  (if (null order) (reverse (cons "" acc)) (t15-paths dir (cdr order) (cons (cat dir (cat "/" (car order))) acc))))
+
+;; Builds one manifest order in a fresh directory, returning the combined output.
+(def- t15-run ((tag str) (order (list str))) -> str (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t15a_ovl_" (cat tag (str (sys-time-ns)))))
+         (_md (t15-mkpriv dir))
+         (_w1 (write-file (cat dir "/a.aln") (t15-lib)))
+         (_w2 (write-file (cat dir "/b.aln") (t15-b)))
+         (_w3 (write-file (cat dir "/c.aln") (t15-c)))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (t15-paths dir order nil) "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (t15-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    out))
+
+;; Both orders fail the link with the overlap diagnostic.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let ((o1 (t15-run "abc" (list "a.aln" "b.aln" "c.aln")))
+        (o2 (t15-run "cba" (list "c.aln" "b.aln" "a.aln")))
+        (diag "Link error: overlapping impls of trait "))
+    (list (t15-has o1 diag) (t15-has o2 diag))))

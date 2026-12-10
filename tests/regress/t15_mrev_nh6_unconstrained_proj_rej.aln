@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 NH6: an associated-type projection in a `let` binder of an unconstrained generic must still fail closed.
+(trait (Seq c) (:type Elem) (seq-get ((x c)) -> Elem))
+
+;; Unconstrained generic attempting to bind an unresolvable `(Elem a)` projection.
+(def (bad a) ((x a)) -> i64 (let (((y (Elem a)) (error "x"))) 0))
+
+;; Entry point invoking the rejected function.
+(def main () -> i64 (bad 1))

@@ -1,0 +1,68 @@
+;; regress: modes=o1,o2,gc64k
+;; SHM ring r15 hardening (no server needed): first-class shm-ring-attach/call/close closures (let-bound, funcall,
+;; apply) on x86-64 and AArch64; a request over the cached req_cap is refused without touching the ring or the
+;; handle; a timed-out call publishes exactly one request (atomic req_len + req_seq) and poisons the handle, so the
+;; next call fails closed at once without rewriting req_buf/req_len; and attach rejects v1, closed, busy
+;; (resp_seq != req_seq) and closed-seq ring images, including the timed-out ring itself.
+
+;; Repeats acc by doubling until it reaches n bytes.
+(def- rb-loop (acc n)
+  (if (fx>= (len acc) n) (sub acc 0 n) (rb-loop (cat acc acc) n)))
+
+;; Builds a 64 KiB XALNSHM1 ring image with the given version, flags, req_seq and resp_seq header words.
+(def- ring-image (ver flags rq rs)
+  (cat (bytes-u32 1313620312) (bytes-u32 827148371) (bytes-u32 ver) (bytes-u32 flags)
+       (bytes-u32 64) (bytes-u32 32704) (bytes-u32 32768) (bytes-u32 32768)
+       (bytes-u32 rq) (bytes-u32 0) (bytes-u32 0) (bytes-u32 rs)
+       (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+       (rb-loop (bytes-byte 0) (fx- 65536 64))))
+
+;; Writes img to a fresh /tmp ring path and returns the path.
+(def- put-ring (tag img) (!io !fs)
+  (let ((p (cat "/tmp/alien_shm_r15_" tag "_" (str (sys-time-ns)) ".shm")))
+    (write-file p img)
+    p))
+
+;; Returns (req_seq req_len first-request-bytes) read back from the ring file at p.
+(def- ring-req-state (p n) !fs-ro
+  (let ((img (read-file p)))
+    (list (bytes-u32-at img 32) (bytes-u32-at img 36) (sub img 64 (fx+ 64 n)))))
+
+;; Runs every check and returns their verdicts.
+(def main () (!io !fs !fs-ro !net !try !dyn)
+  (let* ((att shm-ring-attach)
+         (cal shm-ring-call)
+         (clo shm-ring-close)
+         (p1 (put-ring "ok" (ring-image 2 0 0 0)))
+         (h1 (funcall att p1))
+         (ok-h1 (and (numberp h1) (fx> h1 0)))
+         (r-big (apply cal (list h1 (rb-loop "x" 32705) 1000)))
+         (st0 (ring-req-state p1 9))
+         (r-t0 (funcall cal h1 "V1 1 PING" 0))
+         (st1 (ring-req-state p1 9))
+         (t0 (sys-time-ns))
+         (r-poison (funcall cal h1 "V1 2 XXXX" 3000))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (st2 (ring-req-state p1 9))
+         (c1 (funcall clo h1))
+         (c2 (apply clo (list h1)))
+         (h1b (shm-ring-attach p1))
+         (p-v1 (put-ring "v1" (ring-image 1 0 0 0)))
+         (p-cl (put-ring "cl" (ring-image 2 1 0 0)))
+         (p-busy (put-ring "busy" (ring-image 2 0 5 4)))
+         (p-cseq (put-ring "cseq" (ring-image 2 0 0 2147483648)))
+         (a-v1 (funcall att p-v1))
+         (a-cl (funcall att p-cl))
+         (a-busy (funcall att p-busy))
+         (a-cseq (funcall att p-cseq))
+         (_u1 (xa-try (lambda () (sys-unlink p1))))
+         (_u2 (xa-try (lambda () (sys-unlink p-v1))))
+         (_u3 (xa-try (lambda () (sys-unlink p-cl))))
+         (_u4 (xa-try (lambda () (sys-unlink p-busy))))
+         (_u5 (xa-try (lambda () (sys-unlink p-cseq)))))
+    (list ok-h1 (null r-big) (equal st0 (list 0 0 (rb-loop (bytes-byte 0) 9)))
+          (null r-t0) (equal st1 (list 1 9 "V1 1 PING"))
+          (null r-poison) (fx< dt-ms 2000) (equal st2 st1)
+          (eq c1 t) (null c2) (null h1b)
+          (null a-v1) (null a-cl) (null a-busy) (null a-cseq)
+          (null (shm-ring-close 0)) (null (funcall clo 31)))))

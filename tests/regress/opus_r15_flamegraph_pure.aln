@@ -1,0 +1,88 @@
+;; regress: modes=o1,noa64
+;;; lib/prof.aln (pure profiler core) across every execution mode. The regress runner compiles cases without
+;;; --lib-dir, so this case drives tests/prof_test.aln itself: x86-64 -O1 and -O2 (each also on a 64 KiB heap) with
+;;; --caps none --strict-types, alien-eval on the amalgamated lib/result.aln + lib/prof*.aln + test source, and
+;;; AArch64 -O1/-O2 (and 64 KiB heap) under qemu-aarch64 when it is installed ([SKIP] on stderr otherwise). Every
+;;; mode must also print the same render digest (SHA-256 of all SVG, table and JSON output) as -O1.
+
+;; Raises a labelled failure unless ok-p holds.
+(def- r15-assert ((ok-p bool) (label str) (detail str)) -> bool
+  (if ok-p t (error (cat "opus_r15_flamegraph_pure FAIL [" label "]: " detail))))
+
+;; True when needle occurs in hay.
+(def- r15-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Runs argv under timeout(1) and returns (rc stdout stderr).
+(def- r15-run ((argv (list str))) -> (list any) !exec
+  (sys-exec (append (list "/usr/bin/timeout" "-k" "5" "600") argv) ""))
+
+;; Asserts that a run exited 0 with the suite's pass marker and returns the render digest that follows it.
+(def- r15-expect-pass ((res (list any)) (label str)) -> str
+  (let* ((out (cat (nth 1 res) (nth 2 res)))
+         (k (string-find (nth 1 res) "\"PROF_TESTS_PASSED " 0))
+         (e (if (fx< k 0) -1 (string-find (nth 1 res) "\"" (fx+ k 1)))))
+    (r15-assert (and (fx= (nth 0 res) 0) (fx>= k 0) (fx> e k)) label
+      (cat "rc=" (str (nth 0 res)) " " (sub out 0 (if (fx> (len out) 400) 400 (len out)))))
+    (sub (nth 1 res) (fx+ k 19) e)))
+
+;; Asserts that a mode rendered byte-identical output to the -O1 reference digest.
+(def- r15-same ((ref str) (got str) (label str)) -> bool
+  (r15-assert (and (fx= (len ref) 16) (equal ref got)) (cat label " parity") (cat "digest " got " != -O1 digest " ref)))
+
+;; Common strict, capability-free compile flags for the suite.
+(def- r15-flags () -> (list str)
+  (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/prof_test.aln"))
+
+;; Runs the suite through the alien CLI with extra flags (optimization tier, heap size).
+(def- r15-cli ((root str) (extra (list str)) (label str)) -> str !exec
+  (r15-expect-pass (r15-run (append (cons (cat root "/build/alien") extra) (append (r15-flags) (list "--run" "main")))) label))
+
+;; First existing qemu-aarch64 among the standard locations, or nil.
+(def- r15-qemu () -> (? str) !fs-ro
+  (cond
+    ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
+    ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
+    (t nil)))
+
+;; Builds the suite for AArch64 at one tier and runs it under qemu on the default and the 64 KiB heap.
+(def- r15-a64 ((root str) (qemu str) (work str) (tier str) (ref str)) -> bool (!fs-ro !exec)
+  (let* ((bin (cat work "/prof_a64" tier))
+         (b (r15-run (append (list (cat root "/build/alien") tier "--target" "aarch64-linux") (append (r15-flags) (list "--bin" bin))))))
+    (r15-assert (fx= (nth 0 b) 0) (cat "a64 build " tier) (cat (nth 1 b) (nth 2 b)))
+    (r15-same ref (r15-expect-pass (r15-run (list qemu bin "--call" "main")) (cat "a64 " tier)) (cat "a64 " tier))
+    (r15-same ref (r15-expect-pass (r15-run (list qemu bin "--gc-size" "65536" "--call" "main")) (cat "a64 " tier " GC64K"))
+      (cat "a64 " tier " GC64K"))))
+
+;; Source of prof with its internal helper modules first (alien-eval resolves only modules in the same file).
+(def- r15-prof-src ((root str)) -> str !fs-ro
+  (let ((d (cat root "/lib/")))
+    (cat (read-file (cat d "prof_text.aln")) "\n" (read-file (cat d "prof_xml.aln")) "\n" (read-file (cat d "prof_elf.aln")) "\n"
+         (read-file (cat d "prof.aln")))))
+
+;; Runs the whole matrix inside a private scratch directory and returns the marker.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((root (sys-getcwd))
+         (mk (sys-exec (list "mktemp" "-d" "/tmp/opus_r15_prof_pure.XXXXXXXX") ""))
+         (work (let ((o (nth 1 mk))) (if (and (fx> (len o) 0) (fx= (byte o (fx- (len o) 1)) 10)) (sub o 0 (fx- (len o) 1)) o)))
+         (tr (xa-try
+               (lambda ()
+                 (r15-assert (fx= (nth 0 mk) 0) "mktemp" (nth 2 mk))
+                 (let ((ref (r15-cli root (list "-O1") "-O1")))
+                   (r15-same ref (r15-cli root (list "-O2") "-O2") "-O2")
+                   (r15-same ref (r15-cli root (list "-O1" "--gc-size" "65536") "-O1 GC64K") "-O1 GC64K")
+                   (r15-same ref (r15-cli root (list "-O2" "--gc-size" "65536") "-O2 GC64K") "-O2 GC64K")
+                   (let ((amalg (cat work "/amalg.aln")))
+                     (write-file amalg (cat (read-file (cat root "/lib/result.aln")) "\n" (r15-prof-src root)
+                                            "\n" (read-file (cat root "/tests/prof_test.aln"))))
+                     (r15-same ref (r15-expect-pass (r15-run (list (cat root "/build/alien-eval") "--eval-file" amalg "--call" "main")) "eval")
+                       "eval"))
+                   (let ((qemu (r15-qemu)))
+                     (if (null qemu)
+                       (print-err "[SKIP] opus_r15_flamegraph_pure a64: qemu-aarch64 not found")
+                       (progn
+                         (r15-a64 root qemu work "-O1" ref)
+                         (r15-a64 root qemu work "-O2" ref)))))
+                 "OPUS_R15_FLAMEGRAPH_PURE_OK")))
+         (_rm (sys-exec (list "rm" "-rf" "--" work) "")))
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

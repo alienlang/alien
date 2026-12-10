@@ -1,0 +1,682 @@
+;;; Standalone signed webhook delivery over IP-pinned HTTP/1.1 and a monitored breaker pool.
+(module web.webhook
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import cidr :as cidr)
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import web.server :as server)
+  (import web.tls_trust :as trust)
+  (import web.webhook_core :as core)
+  (export WebhookBreakerPool WebhookLease webhook-default-circuit-cfg
+          webhook-breaker-start webhook-breaker-stop webhook-breaker-acquire webhook-breaker-report
+          WebhookOutcome WebhookSuccess WebhookFailure WebhookNeutral
+          WebhookDeliveryResult WebhookDelivered WebhookRetryable WebhookPermanentFail
+          WebhookDeliveryError WebhookPolicy WebhookErrNoCa WebhookErrTimeout WebhookErrNetwork
+          WebhookErrBadResponse WebhookErrHttpStatus WebhookErrRedirect WebhookErrBusy
+          webhook-deliver webhook-deliver-with-test-resolver load-ca-or-system)
+
+  ;; All delivery-time failures are data, with no endpoint, key or raw untrusted header in diagnostics.
+  (data WebhookDeliveryError
+    (WebhookPolicy (cause core/WebhookError)) (WebhookErrNoCa) (WebhookErrTimeout) (WebhookErrNetwork)
+    (WebhookErrBadResponse) (WebhookErrHttpStatus (status i64)) (WebhookErrRedirect) (WebhookErrBusy))
+
+  ;; Presence of a valid final 2xx response head is irreversible, regardless of snippet collection.
+  (data WebhookDeliveryResult
+    (WebhookDelivered (status i64) (resp-snippet str))
+    (WebhookRetryable (why WebhookDeliveryError) (retry-after-secs (? i64)))
+    (WebhookPermanentFail (why WebhookDeliveryError)))
+
+  ;; Distinguish failures observed at the upstream from local policy denials and peer 4xx responses.
+  (data WebhookOutcome (WebhookSuccess) (WebhookFailure) (WebhookNeutral))
+
+  ;; The pool owns its config and snapshots the process's loopback test gate at startup.
+  (struct WebhookBreakerPool (pid (pid BreakerCmd)) (cfg proxy/CircuitCfg) (loopback-test-enabled bool))
+
+  ;; Issuer, owner and a never-reused pool-local generation scope every completion.
+  (struct WebhookLease (issuer (pid BreakerCmd)) (id i64))
+
+  ;; One synchronous attempt per PID; endpoint identity and tenant accounting are separate.
+  (struct ActiveLease (id i64) (tag i64) (origin str) (tenant str))
+
+  ;; One circuit per canonical origin; its slot is charged to the tenant that allocated it.
+  (struct TargetTable (circuits (map str proxy/UpstreamTarget)) (by-tenant (map str (map str bool))))
+
+  ;; Active leases double as the watch set; native monitor registrations are a bounded fast path.
+  (struct BreakerState
+    (targets TargetTable) (leases (map (pid BreakerAck) ActiveLease))
+    (tenants (map str i64)) (monitors (map (pid BreakerAck) bool)) (next-id i64))
+
+  ;; A tagged reply cannot be mistaken for a later acquire or for a reply from another pool.
+  (data BreakerAck
+    (BreakerGrant (issuer (pid BreakerCmd)) (tag i64) (id (? i64)))
+    (BreakerStopped (issuer (pid BreakerCmd)) (tag i64) (stopped bool)))
+
+  ;; Data-only messages. Request tags correlate cancellation, but only the generated ID settles a lease.
+  (data BreakerCmd
+    (BreakerAcquire (who (pid BreakerAck)) (tag i64) (deadline i64) (origin str) (tenant str))
+    (BreakerReport (who (pid BreakerAck)) (id i64) (outcome WebhookOutcome))
+    (BreakerCancel (who (pid BreakerAck)) (tag i64))
+    (BreakerStop (who (pid BreakerAck)) (tag i64)))
+
+  ;; Admit three failures before a 30 s cooldown. One attempt has 3 s connect, 10 s total, 16 KiB snippet.
+  (def webhook-default-circuit-cfg () -> proxy/CircuitCfg
+    (proxy/make-circuitcfg 3 30000 3000 10000 16384))
+
+  ;; Bound waits, body allocations and all deadline arithmetic at pool startup.
+  (def- circuit-valid-p ((cfg proxy/CircuitCfg)) -> bool
+    (let ((threshold (proxy/circuitcfg-failure-threshold cfg)) (cooldown (proxy/circuitcfg-cooldown-ms cfg))
+          (connect (proxy/circuitcfg-connect-timeout-ms cfg)) (read-ms (proxy/circuitcfg-read-timeout-ms cfg))
+          (cap (proxy/circuitcfg-max-body-bytes cfg)))
+      (and (fx> threshold 0) (fx<= threshold 1024) (fx> cooldown 0) (fx<= cooldown 86400000)
+           (fx> connect 0) (fx<= connect 60000) (fx> read-ms 0) (fx<= read-ms 60000)
+           (fx>= cap 0) (fx<= cap 65536))))
+
+  ;; Measure real time in monotonic milliseconds for the shared breaker state machine.
+  (def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+  ;; Avoid sending stale results to a dead PID and recover if a DOWN notification was dropped.
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((me (self))) (if (eq me p) t (pidp p))))
+
+  ;; Keep mailbox pressure from tearing down a pool or changing an accepted delivery outcome.
+  (def- (try-send m) ((p (pid m)) (msg m)) -> bool (!actors !try)
+    (res/ok-p (res/from-try (xa-try (lambda () (send p msg) t)))))
+
+  ;; A cleanup relay retries control delivery without holding the caller past its attempt deadline.
+  ;; Active leases do not expire while an owner may still be in a fixed-timeout TLS write.
+  (def- settle-relay ((p (pid BreakerCmd)) (msg BreakerCmd)) -> bool (!actors !try)
+    (cond
+      ((not (__acr_rt_pid_alive p)) nil)
+      ((try-send p msg) t)
+      (t (recv-match ((:after 5) (settle-relay p msg))))))
+
+  ;; The common case requires no relay. At most one cleanup is submitted by each delivery or cancelled acquire.
+  (def- send-settlement ((p (pid BreakerCmd)) (msg BreakerCmd)) -> bool (!actors !try)
+    (cond
+      ((not (__acr_rt_pid_alive p)) nil)
+      ((try-send p msg) t)
+      (t (res/ok-p (res/from-try (xa-try (lambda () (spawn (lambda () (settle-relay p msg)) nil))))))))
+
+  ;; Never evict an in-flight connection or an open circuit still in cooldown.
+  (def- evictable-origin ((ks (list str)) (ts (map str proxy/UpstreamTarget)) (now i64)) -> (? str)
+    (if (null ks) nil
+      (let ((target (get ts (car ks))))
+        (if (and (fx= (proxy/upstreamtarget-conns target) 0) (proxy/upstream-target-available-p target now))
+          (car ks) (evictable-origin (cdr ks) ts now)))))
+
+  ;; Prefer the largest other tenant with an eligible slot; keep the first candidate on ties.
+  (def- cross-tenant-victim ((table TargetTable) (tenants (list str)) (requester str) (now i64)
+                             (best (? (pair str str))) (best-size i64)) -> (? (pair str str))
+    (if (null tenants) best
+      (let* ((tenant (car tenants)) (owned (get (targettable-by-tenant table) tenant)) (size (len owned))
+             (victim (if (and (fx> size best-size) (not (equal tenant requester)))
+                       (evictable-origin (map-keys owned) (targettable-circuits table) now) nil)))
+        (if (null victim) (cross-tenant-victim table (cdr tenants) requester now best best-size)
+          (cross-tenant-victim table (cdr tenants) requester now (cons tenant victim) size)))))
+
+  ;; Drop empty owners so the tenant index remains bounded by the size of the circuit table.
+  (def- remove-target-slot ((table TargetTable) (tenant str) (origin str)) -> TargetTable
+    (let* ((index (targettable-by-tenant table)) (remaining (del (get index tenant) origin)))
+      (make-targettable (del (targettable-circuits table) origin)
+        (if (fx= (len remaining) 0) (del index tenant) (put index tenant remaining)))))
+
+  ;; At quota recycle locally only. Below quota, a full table uses another tenant's idle slot first.
+  (def- target-slot ((table TargetTable) (origin str) (tenant str) (now i64)) -> (? TargetTable)
+    (let ((ts (targettable-circuits table)))
+      (if (has ts origin) table
+        (let* ((index (targettable-by-tenant table)) (owned (get-or index tenant (map)))
+               (capped (fx>= (len owned) 64)) (room (and (not capped) (fx< (len ts) 1024)))
+               (other (if (or capped room) nil (cross-tenant-victim table (map-keys index) tenant now nil 0)))
+               (base (cond
+                       (room table)
+                       ((not (null other)) (remove-target-slot table (car other) (cdr other)))
+                       (t (let ((victim (evictable-origin (map-keys owned) ts now)))
+                            (if (null victim) nil (remove-target-slot table tenant victim)))))))
+          (if (null base) nil
+            (let ((next-index (targettable-by-tenant base)))
+              (make-targettable
+                (put (targettable-circuits base) origin (proxy/upstream-target-new origin 0 1))
+                (put next-index tenant (put (get-or next-index tenant (map)) origin t)))))))))
+
+  ;; Release exactly one slot; success and failure helpers include their own connection decrement.
+  (def- settle ((state BreakerState) (who (pid BreakerAck)) (lease ActiveLease) (outcome WebhookOutcome)
+                (cfg proxy/CircuitCfg)) -> BreakerState !io
+    (let* ((table (breakerstate-targets state)) (ts (targettable-circuits table)) (origin (activelease-origin lease))
+           (target (get ts origin)) (tenant (activelease-tenant lease)) (counts (breakerstate-tenants state))
+           (n (get-or counts tenant 0))
+           (next (match outcome
+                   ((WebhookSuccess) (proxy/upstream-record-success target))
+                   ((WebhookFailure) (proxy/upstream-record-failure target (proxy/circuitcfg-failure-threshold cfg)
+                                       (proxy/circuitcfg-cooldown-ms cfg) (now-ms)))
+                   ((WebhookNeutral) (proxy/upstream-release-conn target)))))
+      (make-breakerstate (targettable-with-circuits table (put ts origin next)) (del (breakerstate-leases state) who)
+        (if (fx<= n 1) (del counts tenant) (put counts tenant (fx- n 1)))
+        (breakerstate-monitors state) (breakerstate-next-id state))))
+
+  ;; Abandoned probes release neutrally; late or duplicate DOWNs have no further effect.
+  (def- clear-owner ((state BreakerState) (who (pid BreakerAck)) (cfg proxy/CircuitCfg)) -> BreakerState !io
+    (let ((lease (get (breakerstate-leases state) who)))
+      (breakerstate-with-monitors (if (null lease) state (settle state who lease (WebhookNeutral) cfg))
+        (del (breakerstate-monitors state) who))))
+
+  ;; The runtime PID text exposes the node prefix; node 0 PIDs also route locally.
+  (def- local-caller-p ((who (pid BreakerAck))) -> bool !actors
+    (let* ((me (format-sexp (self))) (dot (string-find me "." 0)) (peer (format-sexp who)))
+      (or (string-eq-at peer 0 "#<pid:0.")
+          (and (fx>= dot 0) (string-eq-at peer 0 (sub me 0 (fx+ dot 1)))))))
+
+  ;; Local monitors cannot be cancelled or deduplicated by ACR. At capacity, use only the lease sweep.
+  (def- register-monitor ((state BreakerState) (who (pid BreakerAck))) -> (? BreakerState) !actors
+    (let ((monitors (breakerstate-monitors state)))
+      (cond
+        ((has monitors who) state)
+        ((not (local-caller-p who)) nil)
+        ((fx>= (len monitors) 1024) state)
+        (t (monitor who) (breakerstate-with-monitors state (put monitors who t))))))
+
+  ;; Grant/check/monitor/update are one mailbox turn. An undeliverable grant never acquires a slot.
+  (def- admit ((state BreakerState) (who (pid BreakerAck)) (tag i64) (deadline i64) (origin str) (tenant str)
+               (global-cap i64) (tenant-cap i64)) -> BreakerState (!io !actors !try)
+    (let* ((owner (self)) (leases (breakerstate-leases state)) (tenants (breakerstate-tenants state))
+           (count (get-or tenants tenant 0)) (id (breakerstate-next-id state)) (now (net/acr-monotonic-ns))
+           (ms (fx/ now 1000000))
+           (slots (if (or (fx>= now deadline) (fx> deadline (fx+ now 60000000000))
+                          (fx>= id 1152921504606846975) (fx>= (len leases) global-cap)
+                          (fx>= count tenant-cap) (has leases who) (not (__acr_rt_pid_alive who))) nil
+                    (target-slot (breakerstate-targets state) origin tenant ms)))
+           (target (if (null slots) nil (get (targettable-circuits slots) origin)))
+           (watched (if (and (not (null target)) (proxy/upstream-target-available-p target ms))
+                      (register-monitor state who) nil)))
+      (if (or (null watched) (null slots) (null target))
+        (progn (try-send who (BreakerGrant owner tag nil)) state)
+        (let ((next (breakerstate-with-next-id watched (fx+ id 1))))
+          (if (try-send who (BreakerGrant owner tag id))
+            (make-breakerstate (targettable-with-circuits slots
+                                 (put (targettable-circuits slots) origin (proxy/upstream-acquire-conn target)))
+              (put leases who (make-activelease id tag origin tenant))
+              (put tenants tenant (fx+ count 1)) (breakerstate-monitors next) (breakerstate-next-id next))
+            next)))))
+
+  ;; Sweep on a cadence even under continuous traffic: DOWN can be dropped by a full mailbox.
+  (def- sweep-owners ((ks (list (pid BreakerAck))) (state BreakerState) (cfg proxy/CircuitCfg))
+    -> BreakerState (!io !actors)
+    (if (null ks) state
+      (let ((who (car ks)))
+        (sweep-owners (cdr ks) (if (__acr_rt_pid_alive who) state (clear-owner state who cfg)) cfg))))
+
+  ;; Serialize commands and liveness changes without sharing mutable state with delivery actors.
+  (def- breaker-loop ((state BreakerState) (cfg proxy/CircuitCfg) (global-cap i64) (tenant-cap i64) (sweep-at i64))
+    -> sym (!io !actors !try)
+    (let ((now (net/acr-monotonic-ns)))
+      (if (fx>= now sweep-at)
+        (breaker-loop (sweep-owners (map-keys (breakerstate-leases state)) state cfg)
+          cfg global-cap tenant-cap (fx+ now 250000000))
+        (recv-match
+          ((BreakerAcquire who tag deadline origin tenant)
+           (breaker-loop (admit state who tag deadline origin tenant global-cap tenant-cap) cfg global-cap tenant-cap sweep-at))
+          ((BreakerReport who id outcome)
+           (let ((lease (get (breakerstate-leases state) who)))
+             (breaker-loop (if (and (not (null lease)) (fx= (activelease-id lease) id))
+                             (settle state who lease outcome cfg) state) cfg global-cap tenant-cap sweep-at)))
+          ((BreakerCancel who tag)
+           (let ((lease (get (breakerstate-leases state) who)))
+             (breaker-loop (if (and (not (null lease)) (fx= (activelease-tag lease) tag))
+                             (settle state who lease (WebhookNeutral) cfg) state) cfg global-cap tenant-cap sweep-at)))
+          ((list 'down who _) :when (pidp who)
+           (breaker-loop (if (__acr_rt_pid_alive who) state (clear-owner state who cfg))
+             cfg global-cap tenant-cap sweep-at))
+          ((BreakerStop who tag)
+           (if (fx= (len (breakerstate-leases state)) 0)
+             (progn (try-send who (BreakerStopped (self) tag t)) 'stopped)
+             (progn (try-send who (BreakerStopped (self) tag nil)) (breaker-loop state cfg global-cap tenant-cap sweep-at))))
+          ((:after 250) (breaker-loop state cfg global-cap tenant-cap sweep-at))))))
+
+  ;; Match the first whole KEY=VALUE entry: whitespace, suffixes and duplicate later overrides do not enable it.
+  (def- gate-entry-p ((env str) (i i64)) -> bool
+    (let* ((key "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST=") (j (string-find env key i)))
+      (cond
+        ((fx< j 0) nil)
+        ((and (fx> j 0) (not (fx= (byte env (fx- j 1)) 0))) (gate-entry-p env (fx+ j 1)))
+        (t (let ((value (fx+ j (len key))))
+             (and (fx< value (len env)) (fx= (byte env value) 49)
+                  (or (fx= (fx+ value 1) (len env)) (fx= (byte env (fx+ value 1)) 0))))))))
+
+  ;; The test opt-in reads procfs without a shell and fails closed when the environment is unavailable.
+  (def- loopback-test-env-p () -> bool (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () (read-file "/proc/self/environ"))))
+      ((res/Ok env) (and (stringp env) (gate-entry-p env 0)))
+      (_ nil)))
+
+  ;; Start a bounded standalone breaker. Tenant scope must come from trusted subscription configuration.
+  (def webhook-breaker-start ((cfg proxy/CircuitCfg) (global-cap i64) (tenant-cap i64))
+    -> (? WebhookBreakerPool) (!io !actors !fs-ro !try)
+    (if (not (and (circuit-valid-p cfg) (fx>= global-cap 1) (fx<= global-cap 1024)
+                  (fx>= tenant-cap 1) (fx<= tenant-cap global-cap))) nil
+      (let* ((test (loopback-test-env-p))
+             ((actor (pid BreakerCmd)) (spawn (lambda () (breaker-loop
+                                                          (make-breakerstate (make-targettable (map) (map)) (map) (map) (map) 1)
+                                                          cfg global-cap tenant-cap 0)) nil)))
+        (if test (print-err "WARNING: webhook loopback test gate is enabled; never enable it in production") nil)
+        (make-webhookbreakerpool actor cfg test))))
+
+  ;; Floor rather than round up so TLS reads never receive more than the remaining ms budget.
+  (def- remaining-ms ((deadline i64)) -> i64 !io
+    (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000))
+
+  ;; Drain stale grants issued by this pool before accepting the tagged grant. Never start I/O on a late grant.
+  (def- await-grant ((actor (pid BreakerCmd)) (me (pid BreakerAck)) (tag i64) (deadline i64))
+    -> (? WebhookLease) (!io !actors !try)
+    (let ((wait (remaining-ms deadline)))
+      (recv-match
+        ((BreakerGrant from ref id) :when (and (equal from actor) (fx<= ref tag))
+         (cond
+           ((fx< ref tag) (await-grant actor me tag deadline))
+           ((null id) nil)
+           ((fx<= (remaining-ms deadline) 0) (send-settlement actor (BreakerReport me id (WebhookNeutral))) nil)
+           (t (make-webhooklease actor id))))
+        ((:after (cond ((fx<= wait 0) 0) ((fx> wait 50) 50) (t wait)))
+         (cond
+           ((not (__acr_rt_pid_alive actor)) nil)
+           ((fx<= (remaining-ms deadline) 0) (send-settlement actor (BreakerCancel me tag)) nil)
+           (t (await-grant actor me tag deadline)))))))
+
+  ;; Correlate a bounded admission call; cancel a racing grant using its caller-specific request tag.
+  (def webhook-breaker-acquire ((pool WebhookBreakerPool) (url core/WebhookUrl) (tenant str) (deadline i64))
+    -> (? WebhookLease) (!io !actors !try)
+    (let* ((actor (webhookbreakerpool-pid pool)) ((me (pid BreakerAck)) (self))
+           (tag (net/acr-monotonic-ns)) (ms (if (fx<= deadline tag) 0 (fx/ (fx- deadline tag) 1000000))))
+      (if (or (equal tenant "") (fx> (len tenant) 128) (fx<= ms 0) (fx> ms 60000) (not (__acr_rt_pid_alive actor))
+              (not (try-send actor (BreakerAcquire me tag deadline (core/webhook-url-origin url) tenant)))) nil
+        (await-grant actor me tag deadline))))
+
+  ;; Only the lease owner can report, and stale or duplicate generations have no effect.
+  (def webhook-breaker-report ((lease WebhookLease) (outcome WebhookOutcome)) -> bool (!actors !try)
+    (send-settlement (webhooklease-issuer lease) (BreakerReport (self) (webhooklease-id lease) outcome)))
+
+  ;; Stop an idle pool atomically; refuse while leases exist so queued grants cannot outlive their issuer.
+  (def webhook-breaker-stop ((pool WebhookBreakerPool)) -> bool (!io !actors !try)
+    (let* ((actor (webhookbreakerpool-pid pool)) (tag (net/acr-monotonic-ns)))
+      (cond
+        ((not (__acr_rt_pid_alive actor)) t)
+        ((not (try-send actor (BreakerStop (self) tag))) nil)
+        (t (recv-match
+             ((BreakerStopped from ref stopped) :when (and (equal from actor) (fx= tag ref)) stopped)
+             ((:after 1000) nil))))))
+
+  ;; A connection belongs to one caller; the TLS variant must be replaced after every successful I/O.
+  (data Wire (Plain (fd i64)) (Secure (conn tls/TLSConnection)))
+
+  ;; EOF or failed read stops collection; a failed claimed TLS read has already closed the socket.
+  (struct WireRead (wire (? Wire)) (bytes (? str)) (timeout bool))
+
+  ;; Preserve the wire on a successful short TCP write so the unwritten portion can be retried.
+  (type WriteStep (pair (? Wire) i64))
+
+  ;; Close the latest live state only. TLS close-notify may incur its fixed flush timeout.
+  (def- close-wire ((wire (? Wire))) -> bool !io
+    (if (null wire) t
+      (match wire
+        ((Plain fd) (net/acr-tcp-close fd))
+        ((Secure c) (let ((_closed (tls/acr-tls-close-scrub c))) t)))))
+
+  ;; Public alias of the shared trust-store helper used before authenticated client TLS connections.
+  (def load-ca-or-system ((ca-pem-or-path str)) -> (? str) (!fs-ro !try)
+    (trust/load-ca-or-system ca-pem-or-path))
+
+  ;; A pinned connection plan retains the literal for certificate identity even after validation.
+  (def- dial-ip ((url core/WebhookUrl) (ips (list cidr/IpAddr))) -> (? cidr/IpAddr)
+    (if (null ips) nil
+      (let* ((raw (car ips)) (ip (cidr/ip-unwrap-mapped raw)))
+        (cond
+          ((equal (core/webhookurl-scheme url) "http") ip)
+          ;; For a mapped literal, using the unwrapped IP would change its TLS reference identity.
+          ((and (not (null (core/webhookurl-ip url))) (fx= (cidr/ipaddr-width raw) 128)) nil)
+          ((fx= (cidr/ipaddr-width ip) 32) ip)
+          (t (dial-ip url (cdr ips)))))))
+
+  ;; A literal TLS reference must equal the numeric dial address exactly; never substitute an unwrapped SAN.
+  (def- tls-reference-p ((url core/WebhookUrl) (text str)) -> bool
+    (or (null (core/webhookurl-ip url)) (equal (core/webhookurl-host url) text)))
+
+  ;; Dial a validated numeric address, never the DNS name. TLS handshake writes have fixed 10 s limits.
+  ;; The current lease stays active until those writes and any subsequent close actually return.
+  (def- connect-wire ((url core/WebhookUrl) (ip cidr/IpAddr) (ca str) (ms i64)) -> (? Wire) (!io !fs-ro)
+    (let ((text (cidr/ip-format ip)) (port (core/webhookurl-port url)))
+      (if (equal (core/webhookurl-scheme url) "https")
+        (if (not (tls-reference-p url text)) nil
+          (let ((c (tls/acr-tls-connect-opts text port (if (null (core/webhookurl-ip url)) (core/webhookurl-host url) "")
+                     (map 'ca-pem ca 'timeout-ms (str ms)))))
+            (if (null c) nil (Secure c))))
+        (let ((fd (if (fx= (cidr/ipaddr-width ip) 32) (net/acr-tcp-connect-opt text port ms)
+                    (net/acr-tcp6-connect-opt text port ms))))
+          (if (null fd) nil (Plain fd))))))
+
+  ;; Use the shorter I/O budget for a stage, without changing the per-attempt deadline.
+  (def- min-ms ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Clamp each write slice to one TLS flush batch, then let the loop recheck the deadline.
+  (def- write-step ((wire Wire) (chunk str) (wait i64)) -> WriteStep !io
+    (match wire
+      ((Plain fd) (cons wire (or (net/acr-tcp-write-opt fd chunk wait) 0)))
+      ((Secure conn)
+       (let ((next (tls/acr-tls-write conn chunk)))
+         (if (null next) (cons nil 0) (cons (Secure next) (len chunk)))))))
+
+  ;; True short writes resume at the exact offset. Return the last live wire even on failure.
+  (def- write-wire ((wire Wire) (data str) (i i64) (dl i64)) -> (pair (? Wire) bool) !io
+    (let ((wait (remaining-ms dl)))
+      (cond
+        ((fx<= wait 0) (cons wire nil))
+        ((fx= i (len data)) (cons wire t))
+        (t (let* ((end (min-ms (len data) (fx+ i 49152))) (step (write-step wire (sub data i end) wait))
+                  (owner (car step)) (w (cdr step)))
+             (if (or (null owner) (fx<= w 0)) (cons owner nil) (write-wire owner data (fx+ i w) dl)))))))
+
+  ;; Read at most what TCP needs. TLS delivers whole records and advances the owner epoch even at clean EOF.
+  (def- read-step ((wire Wire) (cap i64) (wait i64) (dl i64)) -> WireRead !io
+    (match wire
+      ((Plain fd)
+       (let* ((got (net/acr-tcp-read-opt fd cap wait)) (late (fx<= (remaining-ms dl) 0)))
+         (make-wireread wire (if (or late (equal got "")) nil got) late)))
+      ((Secure conn)
+       (let* (((got (? (pair tls/TLSConnection (or str 'eof)))) (tls/acr-tls-read conn wait))
+              (late (fx<= (remaining-ms dl) 0)))
+         (if (null got) (make-wireread nil nil late)
+           (let ((bytes (cdr got)))
+             (make-wireread (Secure (car got)) (if (and (not late) (stringp bytes)) bytes nil) late)))))))
+
+  ;; Look past empty TLS application records without letting them reset the deadline.
+  (def- read-wire ((wire Wire) (cap i64) (dl i64)) -> WireRead !io
+    (let ((wait (remaining-ms dl)))
+      (if (fx<= wait 0) (make-wireread wire nil t)
+        (let* ((r (read-step wire cap wait dl)) (next (wireread-wire r)))
+          (if (and (not (null next)) (equal (wireread-bytes r) "")) (read-wire next cap dl) r)))))
+
+  ;; A syntactically valid head carries original header multiplicity and the already-read body bytes.
+  (struct ResponseHead (status i64) (headers (list (pair str str))) (rest str) (head-bytes i64))
+
+  ;; Keep the wire on failure so there is one close path for every exit.
+  (type HeadRead (pair (? Wire) (res/Result ResponseHead WebhookDeliveryError)))
+
+  ;; Accept an omitted reason phrase, but still require a separator and valid bytes when one is present.
+  (def- response-status ((raw str) (end i64)) -> (? i64)
+    (if (and (fx>= end 12) (or (string-eq-at raw 0 "HTTP/1.1 ") (string-eq-at raw 0 "HTTP/1.0 "))
+             (or (fx= end 12) (and (fx= (byte raw 12) 32) (wt/valid-header-val-p (sub raw 13 end)))))
+      (let ((n (wt/parse-nonneg-i64-strict (sub raw 9 12))))
+        (if (and (not (null n)) (fx>= n 100) (fx<= n 599)) n nil)) nil))
+
+  ;; Fail on obs-fold, invalid header names/values, or ambiguous line endings.
+  (def- response-fields ((raw str) (i i64) (end i64) (acc (list (pair str str)))) -> (? (vec (list (pair str str))))
+    (if (fx>= i end) (vec (reverse acc))
+      (let* ((eol (string-find raw "\r\n" i)) (sep (if (fx< eol 0) -1 (bytes-find-byte-in raw i eol 58))))
+        (if (or (fx< eol 0) (fx> eol end) (fx<= sep i)) nil
+          (let ((k (sub raw i sep)) (v (sub raw (fx+ sep 1) eol)))
+            (if (not (and (wt/valid-header-name-p k) (wt/valid-header-val-p v))) nil
+              (response-fields raw (fx+ eol 2) end (cons (cons (wt/ascii-lower k) (wt/trim-ows v)) acc))))))))
+
+  ;; Parse the head without interpreting body framing: framing failures after valid 2xx headers cannot retry.
+  (def- parse-head ((raw str) (end i64)) -> (res/Result ResponseHead WebhookDeliveryError)
+    (let* ((line (string-find raw "\r\n" 0)) (status (if (fx< line 0) nil (response-status raw line)))
+           (fields (if (null status) nil (response-fields raw (fx+ line 2) end nil))) (body (fx+ end 4)))
+      (if (or (null status) (null fields)) (res/Err (WebhookErrBadResponse))
+        (res/Ok (make-responsehead status (at fields 0) (sub raw body (len raw)) body)))))
+
+  ;; Search incrementally (three-byte overlap) and cap the total wire head before parsing any fields.
+  (def- read-head ((wire Wire) (buf str) (start i64) (cap i64) (dl i64)) -> HeadRead !io
+    (let ((end (string-find buf "\r\n\r\n" start)))
+      (cond
+        ((fx>= end 0) (cons wire (if (fx> (fx+ end 4) cap) (res/Err (WebhookErrBadResponse)) (parse-head buf end))))
+        ((fx>= (len buf) cap) (cons wire (res/Err (WebhookErrBadResponse))))
+        (t (let* ((r (read-wire wire (fx- cap (len buf)) dl)) (next (wireread-wire r)) (bytes (wireread-bytes r)))
+             (if (or (null next) (null bytes)) (cons next (res/Err (if (wireread-timeout r) (WebhookErrTimeout) (WebhookErrBadResponse))))
+               (read-head next (cat buf bytes) (if (fx< (len buf) 3) 0 (fx- (len buf) 3)) cap dl)))))))
+
+  ;; Accept a bounded number of informational heads under the same 8 KiB total header budget.
+  (def- final-head ((wire Wire) (buf str) (cap i64) (interim i64) (dl i64)) -> HeadRead !io
+    (let* ((r (read-head wire buf 0 cap dl)) (next (car r)))
+      (match (cdr r)
+        ((res/Err _) r)
+        ((res/Ok head)
+         (let ((status (responsehead-status head)))
+           (cond
+             ((fx>= status 200) r)
+             ((or (null next) (fx= status 101) (fx= interim 0)) (cons next (res/Err (WebhookErrBadResponse))))
+             (t (final-head next (responsehead-rest head) (fx- cap (responsehead-head-bytes head)) (fx- interim 1) dl))))))))
+
+  ;; Preserve duplicate headers so single-valued framing, redirect and retry metadata can fail closed.
+  (def- field-values ((fields (list (pair str str))) (name str) (acc (list str))) -> (list str)
+    (if (null fields) acc
+      (let ((f (car fields)))
+        (field-values (cdr fields) name (if (equal name (car f)) (cons (cdr f) acc) acc)))))
+
+  ;; Return a single nonempty header, never silently using the first of multiple occurrences.
+  (def- single-value ((values (list str))) -> (? str)
+    (if (and (not (null values)) (null (cdr values)) (not (equal (car values) ""))) (car values) nil))
+
+  ;; Finalize a bounded body prefix and expose only the current wire for closing.
+  (type Snippet (pair (? Wire) str))
+
+  ;; Copy at most the cap (or Content-Length) and preserve a prefix on timeout, reset or short EOF.
+  (def- read-prefix ((wire Wire) (buf str) (left i64) (acc (list str)) (dl i64)) -> Snippet !io
+    (if (fx>= (len buf) left)
+      (cons wire (bytes-concat (reverse (cons (sub buf 0 left) acc))))
+      (let* ((remain (fx- left (len buf))) (r (read-wire wire (min-ms remain 4096) dl))
+             (next (wireread-wire r)) (bytes (wireread-bytes r)) (saved (cons buf acc)))
+        (if (or (null next) (null bytes)) (cons next (bytes-concat (reverse saved)))
+          (read-prefix next bytes remain saved dl)))))
+
+  ;; At most 8 hex digits on one line; larger values need not be represented to collect a short snippet.
+  (def- chunk-size ((s str) (i i64) (end i64) (n i64)) -> (? i64)
+    (cond
+      ((fx= i end) (if (fx> i 0) n nil))
+      ((and (fx> i 0) (fx= (byte s i) 59)) (if (wt/valid-header-val-p (sub s (fx+ i 1) end)) n nil))
+      ((fx>= i 8) nil)
+      (t (let* ((b (byte s i)) (lo (fxor b 32)) (lc (if (and (fx>= b 65) (fx<= b 70)) lo b))
+                (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                         ((and (fx>= lc 97) (fx<= lc 102)) (fx- lc 87)) (t -1))))
+           (if (fx< d 0) nil (chunk-size s (fx+ i 1) end (fx+ (fx* n 16) d)))))))
+
+  ;; On framing failure keep only the decoded prefix. Never consume trailer fields: close at the zero chunk.
+  ;; Each chunk-size line costs metadata budget and does not allow unbounded extensions or tiny-chunk floods.
+  (def- chunk-head ((wire Wire) (buf str) (left i64) (meta i64) (acc (list str)) (dl i64)) -> Snippet !io
+    (let ((end (string-find buf "\r\n" 0)))
+      (cond
+        ((or (fx<= left 0) (fx<= meta 0) (fx<= (remaining-ms dl) 0)) (cons wire (bytes-concat (reverse acc))))
+        ((fx< end 0)
+         (if (fx>= (len buf) (min-ms meta 1024)) (cons wire (bytes-concat (reverse acc)))
+           (let* ((r (read-wire wire 4096 dl)) (next (wireread-wire r)) (bytes (wireread-bytes r)))
+             (if (or (null next) (null bytes)) (cons next (bytes-concat (reverse acc)))
+               (chunk-head next (cat buf bytes) left meta acc dl)))))
+        ((or (fx> (fx+ end 2) meta) (fx> end 1024)) (cons wire (bytes-concat (reverse acc))))
+        (t (let ((size (chunk-size buf 0 end 0)))
+             (if (or (null size) (fx= size 0)) (cons wire (bytes-concat (reverse acc)))
+               (chunk-data wire (sub buf (fx+ end 2) (len buf)) size left (fx- meta (fx+ end 2)) acc dl)))))))
+
+  ;; Copy a chunk incrementally rather than buffering or allocating its advertised length.
+  (def- chunk-data ((wire Wire) (buf str) (size i64) (left i64) (meta i64) (acc (list str)) (dl i64)) -> Snippet !io
+    (let* ((take (min-ms (len buf) (min-ms size left))) (acc1 (if (fx= take 0) acc (cons (sub buf 0 take) acc)))
+           (remaining (fx- left take)) (more (fx- size take)))
+      (cond
+        ((fx= remaining 0) (cons wire (bytes-concat (reverse acc1))))
+        ((fx= more 0) (chunk-end wire (sub buf take (len buf)) remaining meta acc1 dl))
+        (t (let* ((r (read-wire wire (min-ms 4096 remaining) dl)) (next (wireread-wire r)) (bytes (wireread-bytes r)))
+             (if (or (null next) (null bytes)) (cons next (bytes-concat (reverse acc1)))
+               (chunk-data next bytes more remaining meta acc1 dl)))))))
+
+  ;; Require the exact chunk delimiter before interpreting the next size line.
+  (def- chunk-end ((wire Wire) (buf str) (left i64) (meta i64) (acc (list str)) (dl i64)) -> Snippet !io
+    (if (fx>= (len buf) 2)
+      (if (string-eq-at buf 0 "\r\n") (chunk-head wire (sub buf 2 (len buf)) left meta acc dl)
+        (cons wire (bytes-concat (reverse acc))))
+      (let* ((r (read-wire wire 4096 dl)) (next (wireread-wire r)) (bytes (wireread-bytes r)))
+        (if (or (null next) (null bytes)) (cons next (bytes-concat (reverse acc)))
+          (chunk-end next (cat buf bytes) left meta acc dl)))))
+
+  ;; A body framing problem is a snippet error, not a reason to resend an accepted webhook.
+  (def- accepted-snippet ((wire Wire) (head ResponseHead) (cap i64) (dl i64)) -> Snippet !io
+    (let* ((fields (responsehead-headers head)) (buf (responsehead-rest head))
+           (te (field-values fields "transfer-encoding" nil)) (cl (field-values fields "content-length" nil))
+           (length (single-value cl)) (n (if (null length) nil (wt/parse-nonneg-i64-strict length)))
+           (encoding (single-value te)))
+      (cond
+        ((or (fx= cap 0) (wt/resp-status-bodyless-p (responsehead-status head)) (fx= (responsehead-status head) 205))
+         (cons wire ""))
+        ((and (null cl) (not (null encoding)) (equal (wt/ascii-lower encoding) "chunked"))
+         (chunk-head wire buf cap 8192 nil dl))
+        ((or (not (null te)) (and (not (null cl)) (null n))) (cons wire ""))
+        (t (read-prefix wire buf (if (null n) cap (min-ms n cap)) nil dl)))))
+
+  ;; A redirect returns its raw single Location to Stage 1; all other responses finish the hop.
+  (data HopResult (HopDone (result WebhookDeliveryResult)) (HopRedirect (location str)))
+
+  ;; Past acceptance, neither snippet collection nor cleanup errors can turn success into a retry.
+  (def- finish-accepted ((head ResponseHead) (wire Wire) (cap i64) (dl i64)) -> HopResult (!io !try)
+    (let* ((r (xa-try (lambda () (accepted-snippet wire head cap dl))))
+           ((snippet Snippet) (match (res/from-try r) ((res/Ok value) value) (_ (cons wire "")))))
+      (xa-try (lambda () (close-wire (car snippet))))
+      (HopDone (WebhookDelivered (responsehead-status head) (cdr snippet)))))
+
+  ;; Map status to retry policy without reading error bodies or exposing any untrusted reason string.
+  (def- finish-head ((head ResponseHead) (wire Wire) (cap i64) (redirects i64) (dl i64)) -> HopResult (!io !try)
+    (let* ((status (responsehead-status head)) (fields (responsehead-headers head)))
+      (if (fx< status 300)
+        (finish-accepted head wire cap dl)
+        (let ((_closed (close-wire wire)))
+          (cond
+            ((and (fx> redirects 0) (or (fx= status 307) (fx= status 308)))
+             (let ((loc (single-value (field-values fields "location" nil))))
+               (if (null loc) (HopDone (WebhookPermanentFail (WebhookErrRedirect))) (HopRedirect loc))))
+            ((or (fx>= status 500) (fx= status 429) (fx= status 408))
+             (let ((retry (single-value (field-values fields "retry-after" nil))))
+               (HopDone (WebhookRetryable (WebhookErrHttpStatus status) (if (null retry) nil (core/webhook-retry-after-secs retry))))))
+            (t (HopDone (WebhookPermanentFail (WebhookErrHttpStatus status)))))))))
+
+  ;; Build only fixed framing headers; Stage 1 and signing already validated their interpolated fields.
+  (def- request-head ((url core/WebhookUrl) (id str) (signature str) (size i64)) -> str
+    (cat "POST " (core/webhookurl-target url) " HTTP/1.1\r\nHost: " (core/webhookurl-authority url)
+      "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " (str size)
+      "\r\nX-Alien-Webhook-Id: " id "\r\nX-Alien-Signature: " signature "\r\n\r\n"))
+
+  ;; Begin collecting only after both write loops finished; close the latest owner on any pre-acceptance failure.
+  (def- exchange ((wire Wire) (head str) (body str) (cap i64) (redirects i64) (dl i64)) -> HopResult (!io !try)
+    (let* ((hdr (write-wire wire head 0 dl)) (w1 (car hdr))
+           (sent (if (and (not (null w1)) (cdr hdr)) (write-wire w1 body 0 dl) hdr)) (w2 (car sent)))
+      (if (or (null w2) (not (cdr sent)))
+        (let* ((why (if (fx<= (remaining-ms dl) 0) (WebhookErrTimeout) (WebhookErrNetwork))) (_closed (close-wire w2)))
+          (HopDone (WebhookRetryable why nil)))
+        (let* ((r (final-head w2 "" 8192 4 dl)) (next (car r)))
+          (match (cdr r)
+            ((res/Err why) (close-wire next) (HopDone (WebhookRetryable why nil)))
+            ((res/Ok parsed)
+             (if (null next) (HopDone (WebhookRetryable (WebhookErrNetwork) nil))
+               (finish-head parsed next cap redirects dl))))))))
+
+  ;; Prepared immutable input for all hops in a single attempt, sharing one monotonic cutoff.
+  (struct Attempt (policy core/SsrfPolicy) (cfg proxy/CircuitCfg) (ca str) (id str) (signature str) (body str) (deadline i64))
+
+  ;; A resolver closure is evaluated in the caller only and is never sent through an actor mailbox.
+  (type Resolver (fn (str i64) (list str) (!io !actors !fs-ro !try)))
+
+  ;; Check the budget again after trust selection and after the authenticated connect call.
+  (def- pinned-hop ((attempt Attempt) (url core/WebhookUrl) (ip cidr/IpAddr) (redirects i64)) -> HopResult (!io !fs-ro !try)
+    (let* ((cfg (attempt-cfg attempt)) (dl (attempt-deadline attempt))
+           (ca (if (equal (core/webhookurl-scheme url) "https") (load-ca-or-system (attempt-ca attempt)) ""))
+           (ms (min-ms (remaining-ms dl) (proxy/circuitcfg-connect-timeout-ms cfg))))
+      (cond
+        ((fx<= ms 0) (HopDone (WebhookRetryable (WebhookErrTimeout) nil)))
+        ((null ca) (HopDone (WebhookPermanentFail (WebhookErrNoCa))))
+        (t (let* ((wire (connect-wire url ip ca ms)) (late (fx<= (remaining-ms dl) 0)))
+             (cond
+               (late (close-wire wire) (HopDone (WebhookRetryable (WebhookErrTimeout) nil)))
+               ((null wire) (HopDone (WebhookRetryable (WebhookErrNetwork) nil)))
+               (t (exchange wire (request-head url (attempt-id attempt) (attempt-signature attempt) (len (attempt-body attempt)))
+                    (attempt-body attempt) (proxy/circuitcfg-max-body-bytes cfg) redirects dl))))))))
+
+  ;; Resolve a name once per hop; every answer must pass before selecting any literal to dial.
+  (def- resolve-hop ((attempt Attempt) (url core/WebhookUrl) (resolve Resolver) (redirects i64))
+    -> HopResult (!io !actors !fs-ro !try)
+    (let* ((dl (attempt-deadline attempt)) (ms (min-ms (remaining-ms dl) 3000)) (raw (core/webhookurl-ip url)))
+      (if (fx<= ms 0) (HopDone (WebhookRetryable (WebhookErrTimeout) nil))
+        (let ((answers (if (null raw) (funcall resolve (core/webhookurl-host url) ms) (list (cidr/ip-format raw)))))
+          (if (fx<= (remaining-ms dl) 0) (HopDone (WebhookRetryable (WebhookErrTimeout) nil))
+            (match (core/webhook-validate-resolved-ips (attempt-policy attempt) answers)
+              ((res/Err why)
+               (HopDone (match why
+                          ((core/WebhookErrDnsFailed) (WebhookRetryable (WebhookPolicy why) nil))
+                          (_ (WebhookPermanentFail (WebhookPolicy why))))))
+              ((res/Ok ips)
+               (let ((ip (dial-ip url ips)))
+                 (if (null ip) (HopDone (WebhookPermanentFail (WebhookPolicy (core/WebhookErrIpv6TlsUnsupported))))
+                   (pinned-hop attempt url ip redirects))))))))))
+
+  ;; Only Stage 5 may start another hop, and only after validating the new URL against the same origin.
+  (def- deliver-hops ((attempt Attempt) (url core/WebhookUrl) (resolve Resolver) (redirects i64))
+    -> WebhookDeliveryResult (!io !actors !fs-ro !try)
+    (match (resolve-hop attempt url resolve redirects)
+      ((HopDone result) result)
+      ((HopRedirect location)
+       (match (core/webhook-redirect-url (attempt-policy attempt) url location)
+         ((res/Err _) (WebhookPermanentFail (WebhookErrRedirect)))
+         ((res/Ok next) (deliver-hops attempt next resolve (fx- redirects 1)))))))
+
+  ;; A 429 or 408 can be scheduled for retry but does not indicate breaker failure; all 4xx are neutral.
+  (def- breaker-outcome ((result WebhookDeliveryResult)) -> WebhookOutcome
+    (match result
+      ((WebhookDelivered _ _) (WebhookSuccess))
+      ((WebhookPermanentFail _) (WebhookNeutral))
+      ((WebhookRetryable why _)
+       (match why
+         ((WebhookErrHttpStatus status) (if (fx>= status 500) (WebhookFailure) (WebhookNeutral)))
+         ((WebhookErrBusy) (WebhookNeutral))
+         (_ (WebhookFailure))))))
+
+  ;; Acquire once for the entire attempt (including redirect hops), then report exactly its terminal outcome.
+  (def- deliver-attempt ((pool WebhookBreakerPool) (tenant str) (attempt Attempt) (url core/WebhookUrl) (resolve Resolver))
+    -> WebhookDeliveryResult (!io !actors !fs-ro !try)
+    (let* ((dl (attempt-deadline attempt)) (lease (webhook-breaker-acquire pool url tenant dl)))
+      (if (null lease) (WebhookRetryable (if (fx<= (remaining-ms dl) 0) (WebhookErrTimeout) (WebhookErrBusy)) nil)
+        (let* ((r (xa-try (lambda () (deliver-hops attempt url resolve (core/ssrfpolicy-max-redirects (attempt-policy attempt))))))
+               ((result WebhookDeliveryResult) (match (res/from-try r) ((res/Ok value) value) (_ (WebhookRetryable (WebhookErrNetwork) nil)))))
+          (webhook-breaker-report lease (breaker-outcome result))
+          result))))
+
+  ;; Sample the same wall clock used by AlienWeb (fail closed if the OS clock is unavailable).
+  (def- unix-now () -> i64 (!io !fs-ro !try)
+    (match (res/from-try (xa-try (lambda () (server/web-wall-clock-offset-s))))
+      ((res/Ok offset) (if (and (fixnump offset) (fx> offset 0))
+                           (fx+ offset (fx/ (net/acr-monotonic-ns) 1000000000)) 0))
+      (_ 0)))
+
+  ;; Stage 1 and signing happen before admission; use a fresh trusted Unix clock and one stable caller ID.
+  (def- deliver ((pool WebhookBreakerPool) (tenant str) (policy core/SsrfPolicy) (ca str) (url str) (id str)
+                 (keys core/WebhookKeySet) (payload str) (metadata (? str)) (resolve Resolver))
+    -> WebhookDeliveryResult (!io !actors !fs-ro !try)
+    (let* ((cfg (webhookbreakerpool-cfg pool)) (deadline (fx+ (net/acr-monotonic-ns) (fx* (proxy/circuitcfg-read-timeout-ms cfg) 1000000)))
+           (effective (if (webhookbreakerpool-loopback-test-enabled pool) policy
+                        (core/ssrfpolicy-with-allow-loopback-for-test policy nil))))
+      (match (core/webhook-validate-url effective url)
+        ((res/Err why) (WebhookPermanentFail (WebhookPolicy why)))
+        ((res/Ok checked)
+         (if (or (equal tenant "") (fx> (len tenant) 128)) (WebhookPermanentFail (WebhookPolicy (core/WebhookErrInvalidPolicy)))
+           (match (core/webhook-sign keys id (unix-now) payload metadata)
+             ((res/Err why) (WebhookPermanentFail (WebhookPolicy why)))
+             ((res/Ok sig) (deliver-attempt pool tenant (make-attempt effective cfg ca id sig payload deadline) checked resolve))))))))
+
+  ;; Run a single delivery attempt. Retry scheduling and durable delivery ID ownership stay with the caller.
+  (def webhook-deliver ((pool WebhookBreakerPool) (tenant str) (policy core/SsrfPolicy) (ca str) (url str) (id str)
+                         (keys core/WebhookKeySet) (payload str) (metadata (? str)))
+    -> WebhookDeliveryResult (!io !actors !fs-ro !try)
+    (deliver pool tenant policy ca url id keys payload metadata
+      (lambda ((host str) (ms i64)) (net/acr-dns-resolve host ms))))
+
+  ;; Test-only DNS fixture seam. Still validates the complete answer set and performs a real pinned connection.
+  (def webhook-deliver-with-test-resolver ((pool WebhookBreakerPool) (tenant str) (policy core/SsrfPolicy) (ca str)
+                                            (url str) (id str) (keys core/WebhookKeySet) (payload str) (metadata (? str))
+                                            (resolve Resolver)) -> WebhookDeliveryResult (!io !actors !fs-ro !try)
+    (if (and (webhookbreakerpool-loopback-test-enabled pool) (core/ssrfpolicy-allow-http-for-test policy)
+             (core/ssrfpolicy-allow-loopback-for-test policy))
+      (deliver pool tenant policy ca url id keys payload metadata resolve)
+      (WebhookPermanentFail (WebhookPolicy (core/WebhookErrInvalidPolicy)))))
+)

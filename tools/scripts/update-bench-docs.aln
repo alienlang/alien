@@ -1,0 +1,764 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/update-bench-docs.aln -- Deterministic zero-dependency benchmark chart & documentation updater
+;;;
+;;; Reads:
+;;;   - bench/results.json
+;;;   - bench/verify/verif_results.json
+;;;   - bench/acr/conc_bench/results.json
+;;;   - bench/ml/results.json
+;;;   - bench/db/results.json
+;;;   - bench/web/results.json
+;;;   - bench/web/techempower/results.json
+;;;   - bench/web/mvc/results.json
+;;;   - bench/dw/results.json
+;;;   - bench/ml/results_a100_infer.json
+;;;   - bench/ml/results_a100_multigpu.json
+;;;   - bench/alien_os/{results,kvm_md_results,density_results}.json
+;;;   - bench/crypto/results.json
+;;;
+;;; Generates 132 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/bench-*.svg + 120 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/) and updates 4 Markdown files (136 managed outputs total):
+;;;
+;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
+;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
+;;; well-formed XML with bounds checks, writes atomically with symlink/confinement
+;;; guards, and supports --check.
+
+(import str :as s)
+(import sjson :as j)
+(import cli :as cli)
+(import sh :as sh)
+(import fs_safe :as fs)
+
+(import bench_docs_svg :as bsvg)
+(import bench_docs_stack_svg :as bstack)
+(import bench_docs_resp_svg :as bresp)
+(import bench_docs_os_svg :as bos)
+(import bench_docs_extra_svg :as bextra)
+(import bench_docs_xml :as bxml)
+(import bench_docs_md :as bmd)
+
+;; ===========================================================================
+;; Marker Block Replacement, Safe Confinement, Atomic Write & Diff Reporting
+;; ===========================================================================
+
+;; Replaces the unique <!-- BENCH:NAME:START --> ... <!-- BENCH:NAME:END --> block in text, failing closed on
+;; missing (unless optional-p is t and both START and END are absent), duplicate, misordered, or nested markers.
+(def- replace-marker-block (text name body path-str optional-p)
+  (let* ((start-tag (cat "<!-- BENCH:" name ":START -->"))
+         (end-tag (cat "<!-- BENCH:" name ":END -->"))
+         (st-pos (string-find text start-tag 0))
+         (any-end (string-find text end-tag 0)))
+    (cond
+      ((not (stringp body))
+       (cons 'err (cat path-str ": missing generated body for " name " block")))
+      ((fx>= (string-find body "<!-- BENCH:" 0) 0)
+       (cons 'err (cat path-str ": generated " name " block contains a BENCH marker comment")))
+      ((and optional-p (fx< st-pos 0) (fx< any-end 0))
+       (cons 'ok text))
+      ((and (fx< st-pos 0) (fx>= any-end 0))
+       (cons 'err (cat path-str ": stray " end-tag " without " start-tag)))
+      ((fx< st-pos 0)
+       (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
+      (t
+       (let* ((after-start (fx+ st-pos (len start-tag)))
+              (en-pos (string-find text end-tag after-start)))
+         (cond
+           ((fx< en-pos 0)
+            (cons 'err (cat path-str ": missing marker block " start-tag " ... " end-tag)))
+           ((fx>= (string-find text start-tag after-start) 0)
+            (cons 'err (cat path-str ": duplicate marker block " start-tag)))
+           ((fx< any-end st-pos)
+            (cons 'err (cat path-str ": stray " end-tag " before " start-tag)))
+           ((fx>= (string-find text end-tag (fx+ en-pos (len end-tag))) 0)
+            (cons 'err (cat path-str ": duplicate marker block " end-tag)))
+           ((fx< (string-find text "<!-- BENCH:" after-start) en-pos)
+            (cons 'err (cat path-str ": nested BENCH marker inside " start-tag " ... " end-tag)))
+           (t
+            (cons 'ok
+              (cat (sub text 0 st-pos)
+                   start-tag "\n" body "\n" end-tag
+                   (sub text (fx+ en-pos (len end-tag)) (len text)))))))))))
+
+;; Applies a sequence of marker block specs (string for required, (name . t) for optional) to Markdown text.
+(def- apply-marker-blocks (text bnames blocks path-str)
+  (if (null bnames)
+    (cons 'ok text)
+    (let* ((spec (car bnames))
+           (is-pair (pairp spec))
+           (bn (if is-pair (car spec) spec))
+           (opt (and is-pair (cdr spec)))
+           (r (replace-marker-block text bn (get blocks bn) path-str opt)))
+      (if (not (eq (car r) 'ok))
+        r
+        (apply-marker-blocks (cdr r) (cdr bnames) blocks path-str)))))
+
+;; Strips trailing '/' bytes while preserving root "/" unchanged.
+(def- strip-slash (p)
+  (let ((n (len p)))
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+      (strip-slash (sub p 0 (fx- n 1)))
+      p)))
+
+;; Tests whether canonical path p lies within canonical root directory r.
+(def- path-inside-root-p (p r)
+  (let ((cp (strip-slash p))
+        (cr (strip-slash r)))
+    (or (equal cp cr)
+        (if (equal cr "/")
+          (s/starts-with cp "/")
+          (s/starts-with cp (cat cr "/"))))))
+
+;; Computes relative path of target inside resolved-root, or nil if outside.
+(def- rel-to-root (target resolved-root)
+  (let ((ct (strip-slash target))
+        (cr (strip-slash resolved-root)))
+    (cond
+      ((equal ct cr) "")
+      ((equal cr "/") (if (s/starts-with ct "/") (sub ct 1 (len ct)) nil))
+      ((s/starts-with ct (cat cr "/")) (sub ct (fx+ (len cr) 1) (len ct)))
+      (t nil))))
+
+;; Splits a relative path into non-empty '/'-separated segments.
+(def- split-rel-segs-loop (rel i n start acc)
+  (cond
+    ((fx>= i n) (reverse (if (fx> i start) (cons (sub rel start i) acc) acc)))
+    ((fx= (byte rel i) 47)
+     (split-rel-segs-loop rel (fx+ i 1) n (fx+ i 1)
+       (if (fx> i start) (cons (sub rel start i) acc) acc)))
+    (t (split-rel-segs-loop rel (fx+ i 1) n start acc))))
+
+;; Walks every path component from cur down through segs, rejecting any symlink or traversal segment.
+(def- check-no-symlinks-loop (cur segs) (!fs-ro !try)
+  (if (null segs)
+    (cons 'ok t)
+    (let ((seg (car segs)))
+      (if (or (equal seg "..") (equal seg "."))
+        (cons 'err (cat "Refusing path with dot traversal segment: " seg))
+        (let ((nxt (sh/path-join cur seg)))
+          (if (fs/symlink-p nxt)
+            (cons 'err (cat "Refusing to write through symlink: " nxt))
+            (check-no-symlinks-loop nxt (cdr segs))))))))
+
+;; Walks upward from dir until an existing filesystem entry is found, stopping at '/'.
+(def- find-existing-ancestor (dir) (!fs-ro !try)
+  (if (or (sh/exists-p dir) (fs/symlink-p dir))
+    dir
+    (let ((par (sh/dirname dir)))
+      (if (equal par dir) dir (find-existing-ancestor par)))))
+
+;; Verifies target stays inside resolved-root and no component from root to target is a symlink.
+(def- ensure-safe-output-path (target resolved-root) (!fs-ro !try)
+  (let ((rel (rel-to-root target resolved-root)))
+    (if (or (null rel) (fx= (len rel) 0))
+      (cons 'err (cat "Refusing to write outside root " resolved-root ": " target))
+      (let* ((segs (split-rel-segs-loop rel 0 (len rel) 0 nil))
+             (sr (check-no-symlinks-loop resolved-root segs)))
+        (if (not (eq (car sr) 'ok))
+          sr
+          (let* ((anc (find-existing-ancestor (sh/dirname target)))
+                 (rc (fs/realpath-m anc)))
+            (if (or (null (car rc)) (not (path-inside-root-p (cdr rc) resolved-root)))
+              (cons 'err (cat "Refusing to write outside root " resolved-root ": " target))
+              (cons 'ok t))))))))
+
+;; Atomically writes content to target inside resolved-root, refusing symlinks and preserving file mode.
+(def- atomic-write-text (target content resolved-root) (!fs !exec !try)
+  (let ((s1 (ensure-safe-output-path target resolved-root)))
+    (if (not (eq (car s1) 'ok))
+      s1
+      (let* ((parent (sh/dirname target))
+             (mk-ok (sh/mkdir-p parent)))
+        (if (not mk-ok)
+          (cons 'err (cat "Failed to create directory: " parent))
+          (let ((s2 (ensure-safe-output-path target resolved-root)))
+            (if (not (eq (car s2) 'ok))
+              s2
+              (let ((pr (fs/realpath-m parent)))
+                (cond
+                  ((or (null (car pr)) (not (path-inside-root-p (cdr pr) resolved-root)))
+                   (cons 'err (cat "Refusing to write outside root " resolved-root ": " target)))
+                  ((fs/symlink-p target)
+                   (cons 'err (cat "Refusing to overwrite symlink: " target)))
+                  (t
+                   (let* ((lst (sys-lstat target))
+                          (mode (if (null lst) 420 (fxand (nth 2 lst) 511)))
+                          (wrote (sh/write-atomic target content mode)))
+                     (if wrote
+                       (cons 'ok t)
+                       (cons 'err (cat "Failed to atomically write: " target))))))))))))))
+
+;; Searches up to max-ahead lines in vec v starting at idx for a line equal to needle; returns offset or -1.
+(def- find-resync-offset (v idx n needle off max-ahead)
+  (cond
+    ((or (fx> off max-ahead) (fx>= (fx+ idx off) n)) -1)
+    ((equal (at v (fx+ idx off)) needle) off)
+    (t (find-resync-offset v idx n needle (fx+ off 1) max-ahead))))
+
+;; Emits count lines from vec v starting at idx with prefix pfx onto acc.
+(def- push-prefixed-lines (v idx count pfx acc)
+  (if (fx<= count 0)
+    acc
+    (push-prefixed-lines v (fx+ idx 1) (fx- count 1) pfx
+      (cons (cat pfx (at v idx)) acc))))
+
+;; Generates concise diff lines comparing two line vectors with bounded lookahead resynchronization.
+(def- diff-vecs-loop (av an ai bv bn bi acc)
+  (cond
+    ((and (fx>= ai an) (fx>= bi bn)) (reverse acc))
+    ((fx>= ai an)
+     (diff-vecs-loop av an ai bv bn (fx+ bi 1) (cons (cat "+" (at bv bi)) acc)))
+    ((fx>= bi bn)
+     (diff-vecs-loop av an (fx+ ai 1) bv bn bi (cons (cat "-" (at av ai)) acc)))
+    ((equal (at av ai) (at bv bi))
+     (diff-vecs-loop av an (fx+ ai 1) bv bn (fx+ bi 1) acc))
+    (t
+     (let ((hunk (cat "@@ -" (str (fx+ ai 1)) " +" (str (fx+ bi 1)) " @@"))
+           (off-b (find-resync-offset bv bi bn (at av ai) 1 8))
+           (off-a (find-resync-offset av ai an (at bv bi) 1 8)))
+       (cond
+         ((and (fx> off-b 0) (or (fx< off-a 0) (fx<= off-b off-a)))
+          (diff-vecs-loop av an ai bv bn (fx+ bi off-b)
+            (push-prefixed-lines bv bi off-b "+" (cons hunk acc))))
+         ((fx> off-a 0)
+          (diff-vecs-loop av an (fx+ ai off-a) bv bn bi
+            (push-prefixed-lines av ai off-a "-" (cons hunk acc))))
+         (t
+          (diff-vecs-loop av an (fx+ ai 1) bv bn (fx+ bi 1)
+            (cons (cat "+" (at bv bi)) (cons (cat "-" (at av ai)) (cons hunk acc))))))))))
+
+;; Computes unified-style diff lines between current and expected file contents for --check output.
+(def- build-diff-lines (rel current expected)
+  (let* ((al (s/split-lines current))
+         (bl (s/split-lines expected))
+         (av (apply vec al))
+         (bv (apply vec bl))
+         (body (diff-vecs-loop av (len av) 0 bv (len bv) 0 nil)))
+    (cons (cat "--- a/" rel) (cons (cat "+++ b/" rel) body))))
+
+;; Prints up to limit diff lines indented by two spaces to stderr, plus an overflow summary if truncated.
+(def- print-diff-preview (lines shown total limit) !io
+  (cond
+    ((null lines) nil)
+    ((fx>= shown limit)
+     (print-err (cat "  ... (" (str (fx- total limit)) " more diff lines)")))
+    (t
+     (print-err (cat "  " (car lines)))
+     (print-diff-preview (cdr lines) (fx+ shown 1) total limit))))
+
+;; ===========================================================================
+;; Repo Root Auto-Detection, Pipeline Orchestration & CLI Entrypoint
+;; ===========================================================================
+
+;; Tests whether dir looks like the Alien repository root containing benchmark inputs or target docs.
+(def- repo-root-p (dir) !fs-ro
+  (or (sh/file-p (sh/path-join dir "bench/results.json"))
+      (and (sh/file-p (sh/path-join dir "README.md"))
+           (sh/file-p (sh/path-join dir "docs/benchmarks.md")))))
+
+;; Tests whether dir contains bench/results.json (preferred repository root marker).
+(def- repo-results-root-p (dir) !fs-ro
+  (sh/file-p (sh/path-join dir "bench/results.json")))
+
+;; Walks upward from dir looking for bench/results.json first, or nil if none found.
+(def- walk-up-results-root (dir) !fs-ro
+  (cond
+    ((or (null dir) (fx= (len dir) 0)) nil)
+    ((repo-results-root-p dir) dir)
+    (t
+     (let ((par (sh/dirname dir)))
+       (if (equal par dir) nil (walk-up-results-root par))))))
+
+;; Walks upward from dir to locate the nearest enclosing repository root, or nil if none found.
+(def- walk-up-repo (dir) !fs-ro
+  (cond
+    ((or (null dir) (fx= (len dir) 0)) nil)
+    ((repo-root-p dir) dir)
+    (t
+     (let ((par (sh/dirname dir)))
+       (if (equal par dir) nil (walk-up-repo par))))))
+
+;; Resolves the parent directory of argv[0] canonically via fs_safe/realpath-m, or nil if unavailable.
+(def- resolved-argv0-dir () (!io !fs-ro !try)
+  (let ((argv0 (car (sys-argv))))
+    (if (and (stringp argv0) (fx> (len argv0) 0))
+      (let ((rp (fs/realpath-m argv0)))
+        (sh/dirname (if (car rp) (cdr rp) argv0)))
+      nil)))
+
+;; Scans NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match without forking.
+(def- proc-env-find-loop (buf pos n prefix plen)
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (vpos (fx+ pos plen)))
+      (if (and (fx<= vpos end) (string-eq-at buf pos prefix))
+        (sub buf vpos end)
+        (proc-env-find-loop buf (fx+ end 1) n prefix plen)))))
+
+;; Reads an environment variable via /proc/self/environ (zero forks), falling back to sh/getenv if unreadable.
+(def- getenv-fast (name) (!fs-ro !exec !try)
+  (let ((tr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
+      (let* ((buf (at tr 1))
+             (pfx (cat name "=")))
+        (proc-env-find-loop buf 0 (len buf) pfx (len pfx)))
+      (sh/getenv name))))
+
+;; Resolves the parent directory of ALIEN_SCRIPT_PATH canonically via fs_safe/realpath-m, or nil if unset.
+(def- resolved-script-dir () (!fs-ro !exec !try)
+  (let ((sp (getenv-fast "ALIEN_SCRIPT_PATH")))
+    (if (and (stringp sp) (fx> (len sp) 0))
+      (let ((rp (fs/realpath-m sp)))
+        (sh/dirname (if (car rp) (cdr rp) sp)))
+      nil)))
+
+;; Resolves the default --root lazily, preferring dirs with bench/results.json (CWD, ALIEN_SCRIPT_PATH, then argv[0]), else README+benchmarks, else CWD.
+(def- find-default-root () (!io !fs-ro !exec !try)
+  (let* ((cwd (sys-getcwd))
+         (r1 (walk-up-results-root cwd)))
+    (if (not (null r1))
+      r1
+      (let* ((script-dir (resolved-script-dir))
+             (r2 (walk-up-results-root script-dir)))
+        (if (not (null r2))
+          r2
+          (let* ((bin-dir (resolved-argv0-dir))
+                 (r3 (walk-up-results-root bin-dir)))
+            (if (not (null r3))
+              r3
+              (let ((r4 (walk-up-repo cwd)))
+                (if (not (null r4))
+                  r4
+                  (let ((r5 (walk-up-repo script-dir)))
+                    (if (not (null r5))
+                      r5
+                      (let ((r6 (walk-up-repo bin-dir)))
+                        (if (not (null r6)) r6 cwd)))))))))))))
+
+;; Resolves path p canonically via fs_safe/realpath-m, returning (ok . canon) or (err . msg).
+(def- resolve-path-strict (p) (!fs-ro !try)
+  (let ((r (fs/realpath-m p)))
+    (if (null (car r))
+      (cons 'err (cat "failed to resolve path '" p "': " (cdr r)))
+      (cons 'ok (strip-slash (cdr r))))))
+
+;; Validates every (path . svg-text) pair in svg-outputs, returning (ok . t) or the first error.
+(def- validate-all-svgs (entries)
+  (if (null entries)
+    (cons 'ok t)
+    (let* ((e (car entries))
+           (r (bxml/validate-svg (cdr e) (sh/basename (car e)))))
+      (if (not (eq (car r) 'ok))
+        r
+        (validate-all-svgs (cdr entries))))))
+
+;; Reads each target Markdown file and applies its configured BENCH:* marker block replacements.
+(def- build-md-outputs (targets blocks acc) (!fs-ro !try)
+  (if (null targets)
+    (cons 'ok (reverse acc))
+    (let* ((tentry (car targets))
+           (mpath (car tentry))
+           (bnames (cdr tentry)))
+      (if (not (sh/file-p mpath))
+        (cons 'err (cat "ERROR: target Markdown file missing: " mpath))
+        (let ((raw (sh/read-file-or mpath '__read-err)))
+          (if (not (stringp raw))
+            (cons 'err (cat "ERROR: failed to read Markdown file: " mpath))
+            (let ((rep (apply-marker-blocks raw bnames blocks mpath)))
+              (if (not (eq (car rep) 'ok))
+                rep
+                (build-md-outputs (cdr targets) blocks
+                  (cons (cons mpath (cdr rep)) acc))))))))))
+
+;; Checks all expected output files against disk in --check mode, returning the stale file count.
+(def- run-check-loop (outputs root quiet stale-cnt) (!io !fs-ro !try)
+  (if (null outputs)
+    stale-cnt
+    (let* ((e (car outputs))
+           (path (car e))
+           (expected (cdr e))
+           (rel (let ((r (rel-to-root path root))) (if (null r) path r))))
+      (if (not (sh/file-p path))
+        (progn
+          (if (not quiet) (print-err (cat "[STALE] missing file: " rel)) nil)
+          (run-check-loop (cdr outputs) root quiet (fx+ stale-cnt 1)))
+        (let ((cur (sh/read-file-or path '__read-err)))
+          (if (or (not (stringp cur)) (not (equal cur expected)))
+            (progn
+              (if (not quiet)
+                (let ((dlines (if (stringp cur) (build-diff-lines rel cur expected) nil)))
+                  (print-err (cat "[STALE] out of date: " rel))
+                  (print-diff-preview dlines 0 (length dlines) 18))
+                nil)
+              (run-check-loop (cdr outputs) root quiet (fx+ stale-cnt 1)))
+            (run-check-loop (cdr outputs) root quiet stale-cnt)))))))
+
+;; Writes all outdated outputs atomically in normal update mode, returning (ok . changed-cnt) or (err . msg).
+(def- run-write-loop (outputs root quiet changed-cnt) (!io !fs !exec !try)
+  (if (null outputs)
+    (cons 'ok changed-cnt)
+    (let* ((e (car outputs))
+           (path (car e))
+           (expected (cdr e))
+           (rel (let ((r (rel-to-root path root))) (if (null r) path r)))
+           (safe-r (ensure-safe-output-path path root)))
+      (if (not (eq (car safe-r) 'ok))
+        safe-r
+        (let ((cur (if (sh/file-p path) (sh/read-file-or path '__read-err) nil)))
+          (if (and (stringp cur) (equal cur expected))
+            (progn
+              (if (not quiet) (print (cat "[OK] " rel " (unchanged)")) nil)
+              (run-write-loop (cdr outputs) root quiet changed-cnt))
+            (let ((wr (atomic-write-text path expected root)))
+              (if (not (eq (car wr) 'ok))
+                wr
+                (progn
+                  (if (not quiet)
+                    (print (cat "[UPDATED] " rel " (" (s/fmt-commas (len expected)) " B)"))
+                    nil)
+                  (run-write-loop (cdr outputs) root quiet (fx+ changed-cnt 1)))))))))))
+
+;; Decodes a JSON object file into a HAMT map, returning (ok . map) or (err . msg).
+(def- load-json-object (path label) (!fs-ro !try)
+  (let ((raw (sh/read-file-or path '__read-err)))
+    (if (not (stringp raw))
+      (cons 'err (cat "ERROR: failed to read " label ": " path))
+      (let ((dec (j/decode raw)))
+        (cond
+          ((not (eq (car dec) 'ok))
+           (cons 'err (cat "ERROR: invalid JSON in " path ": " (cdr dec))))
+          ((not (mapp (cdr dec)))
+           (cons 'err (cat "ERROR: expected JSON object in " path)))
+          (t (cons 'ok (cdr dec))))))))
+
+;; Preflights output path safety for every planned output before writing any file to disk.
+(def- preflight-safe-outputs (outputs root) (!fs-ro !try)
+  (if (null outputs)
+    (cons 'ok t)
+    (let ((r (ensure-safe-output-path (car (car outputs)) root)))
+      (if (not (eq (car r) 'ok))
+        r
+        (preflight-safe-outputs (cdr outputs) root)))))
+
+;; Loads an optional JSON input file with fail-closed semantics when required or non-regular on disk.
+(def- load-optional-json (path required label) (!fs-ro !try)
+  (cond
+    ((sh/file-p path) (load-json-object path label))
+    ((or required (sys-stat path))
+     (cons 'err (cat "ERROR: " label " not found or not a regular file: " path)))
+    (t (cons 'ok (map)))))
+
+;; Resolves a list of (key path required label) optional JSON inputs into a map of decoded objects, or first error.
+(def- load-optional-inputs (specs acc) (!fs-ro !try)
+  (if (null specs)
+    (cons 'ok acc)
+    (let* ((sp (car specs))
+           (r (load-optional-json (at sp 1) (at sp 2) (at sp 3))))
+      (if (not (eq (car r) 'ok))
+        r
+        (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
+
+;; Generates all 132 SVG charts (12 combined + 120 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+(def- generate-all-artifacts (assets-dir results opt-maps)
+  (let* ((verif (get opt-maps "verif"))
+         (conc (get opt-maps "conc"))
+         (ml (get opt-maps "ml"))
+         (db (get opt-maps "db"))
+         (web (get opt-maps "web"))
+         (dw (get opt-maps "dw"))
+         (ml-a100 (get opt-maps "ml_a100"))
+         (combined-svgs
+           (list
+             (cons (sh/path-join assets-dir "bench-compile-time.svg")
+                   (bsvg/build-svg-compile-time results))
+             (cons (sh/path-join assets-dir "bench-steady-state.svg")
+                   (bsvg/build-svg-steady-state results))
+             (cons (sh/path-join assets-dir "bench-concurrency.svg")
+                   (bsvg/build-svg-concurrency conc))
+             (cons (sh/path-join assets-dir "bench-ml.svg")
+                   (bsvg/build-svg-ml ml))
+             (cons (sh/path-join assets-dir "bench-ml-inference.svg")
+                   (bsvg/build-svg-ml-inference ml))
+             (cons (sh/path-join assets-dir "bench-ml-a100.svg")
+                   (bstack/build-svg-ml-a100 ml-a100))
+             (cons (sh/path-join assets-dir "bench-db.svg")
+                   (bstack/build-svg-db db))
+             (cons (sh/path-join assets-dir "bench-web.svg")
+                   (bstack/build-svg-web web))
+             (cons (sh/path-join assets-dir "bench-dw.svg")
+                   (bstack/build-svg-dw dw))
+             (cons (sh/path-join assets-dir "bench-verification.svg")
+                   (bsvg/build-svg-verification verif))
+             (cons (sh/path-join assets-dir "bench-tokens.svg")
+                   (bsvg/build-svg-tokens results))
+             (cons (sh/path-join assets-dir "bench-code-and-binary.svg")
+                   (bsvg/build-svg-code-and-binary results))))
+         (resp-svgs
+           (bresp/equalize-svg-panels
+             (append (bresp/build-responsive-svgs assets-dir results opt-maps)
+               (append (bos/build-os-responsive-svgs assets-dir opt-maps)
+                       (bextra/build-extra-responsive-svgs assets-dir results opt-maps)))))
+         (svg-outputs (append combined-svgs resp-svgs))
+         (blocks
+           (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+             "HIGHLIGHTS_SPEED" (bmd/build-highlights-speed results))
+             "HIGHLIGHTS_TOKENS" (bmd/build-highlights-tokens results))
+             "HIGHLIGHTS_CONC" (bmd/build-highlights-conc conc))
+             "HEADLINE_TABLE" (bmd/build-headline-table results verif))
+             "STEADY_SUMMARY" (bmd/build-steady-summary results))
+             "STEADY_TABLE" (bmd/build-steady-table results))
+             "CONCURRENCY_SUMMARY" (bmd/build-concurrency-summary conc))
+             "CONCURRENCY_TABLE" (bmd/build-concurrency-table conc))
+             "ML_HEADLINE" (bmd/build-ml-headline ml))
+             "ML_BENCH_SUMMARY" (bmd/build-ml-summary ml))
+             "ML_INFER_SUMMARY" (bmd/build-ml-infer-summary ml))
+             "ML_BENCH_TABLE" (bmd/build-ml-table ml))
+             "VERIF_TABLE" (bmd/build-verif-table verif))
+             "TOKEN_TABLE" (bmd/build-token-table results))
+             "CODE_TABLE" (bmd/build-code-table results))))
+    (cons svg-outputs blocks)))
+
+;; Applies check or atomic write mode over all validated SVG and Markdown outputs, returning process exit code.
+(def- finish-outputs (all-outputs root check-mode quiet) (!io !fs !exec !try)
+  (let ((total-n (length all-outputs)))
+    (if check-mode
+      (let ((stale-cnt (run-check-loop all-outputs root quiet 0)))
+        (if (> stale-cnt 0)
+          (progn
+            (if (not quiet)
+              (print-err
+                (cat "[FAIL] " (str stale-cnt)
+                     " benchmark doc/chart file(s) out of date. Run `./tools/scripts/update-bench-docs.aln` (or `make update-bench-docs`)."))
+              nil)
+            1)
+          (progn
+            (if (not quiet)
+              (print (cat "[OK] All " (str total-n)
+                          " benchmark output files (SVG charts and Markdown) are up to date."))
+              nil)
+            0)))
+      (let ((pf-r (preflight-safe-outputs all-outputs root)))
+        (if (not (eq (car pf-r) 'ok))
+          (progn (print-err (cat "ERROR: " (cdr pf-r))) 1)
+          (let ((wr (run-write-loop all-outputs root quiet 0)))
+            (if (not (eq (car wr) 'ok))
+              (progn (print-err (cat "ERROR: " (cdr wr))) 1)
+              (let ((changed (cdr wr)))
+                (if (not quiet)
+                  (print (cat "[PASS] Benchmark docs updated (" (str changed)
+                              " changed, " (str (- total-n changed)) " unchanged)."))
+                  nil)
+                0))))))))
+
+;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when any A100/H100/B300 ML/RecSys/Tabular JSON exists.
+(def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((rec-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
+        (tab-p (sh/path-join root "bench/ml/results_a100_tabular.json"))
+        (crs-p (sh/path-join root "bench/ml/results_a100_recsys_cross.json"))
+        (gbd-p (sh/path-join root "bench/ml/results_a100_gbdt_oblivious.json"))
+        (glw-p (sh/path-join root "bench/ml/results_a100_gbdt_hist_leafwise.json"))
+        (gmt-p (sh/path-join root "bench/ml/results_a100_gbdt_multitask.json"))
+        (los-p (sh/path-join root "bench/ml/results_a100_recsys_loss.json"))
+        (att-p (sh/path-join root "bench/ml/results_a100_listwise_attn.json"))
+        (e2e-p (sh/path-join root "bench/ml/results_a100_recsys_e2e.json"))
+        (emb-p (sh/path-join root "bench/ml/results_a100_recsys_sparse_emb.json"))
+        (mmo-p (sh/path-join root "bench/ml/results_a100_recsys_mmoe.json"))
+        (fsk-p (sh/path-join root "bench/ml/results_a100_recsys_fullstack.json"))
+        (fs2-p (sh/path-join root "bench/ml/results_a100_recsys_fullstack_v2.json"))
+        (fp8-p (sh/path-join root "bench/ml/results_a100_fp8_quant_fused.json"))
+        (fln-p (sh/path-join root "bench/ml/results_a100_recsys_fused_ln.json"))
+        (hst-p (sh/path-join root "bench/ml/results_a100_recsys_hstu.json"))
+        (adw-p (sh/path-join root "bench/ml/results_a100_recsys_adamw_fused.json"))
+        (swg-p (sh/path-join root "bench/ml/results_a100_fused_swiglu.json"))
+        (qkv-p (sh/path-join root "bench/ml/results_a100_fused_qkv_rope.json"))
+        (h10-p (sh/path-join root "bench/ml/results_msl_2xh100_sm90a_oss.json"))
+        (b30-p (sh/path-join root "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
+        (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
+    (if (not (and (or (sh/file-p rec-p) (sh/file-p tab-p) (sh/file-p crs-p)
+                      (sh/file-p gbd-p) (sh/file-p glw-p) (sh/file-p gmt-p)
+                      (sh/file-p los-p) (sh/file-p att-p) (sh/file-p e2e-p)
+                      (sh/file-p emb-p) (sh/file-p mmo-p) (sh/file-p fsk-p)
+                      (sh/file-p fs2-p) (sh/file-p fp8-p) (sh/file-p fln-p)
+                      (sh/file-p hst-p) (sh/file-p adw-p) (sh/file-p swg-p)
+                      (sh/file-p qkv-p) (sh/file-p h10-p) (sh/file-p b30-p))
+                  (sh/file-p scr-p)))
+      0
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd ""))
+             (rc (at res 0)))
+        (if (not (fx= rc 0))
+          (progn
+            (print-err (cat "ERROR: A100/H100/B300 ML/RecSys/Tabular SVG check/update failed: " (str (at res 2))))
+            1)
+          (progn
+            (if (not quiet)
+              (let ((out (str (at res 1))))
+                (if (fx> (len out) 0) (print (s/trim out)) nil))
+              nil)
+            0))))))
+
+;; Runs bench/audio_rt/gen_charts.aln --root <root> (with --check in check-mode) to keep audio_rt Light/Dark SVGs synced.
+(def- sync-audio-rt-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((scr-p (sh/path-join root "bench/audio_rt/gen_charts.aln"))
+        (mac-p (sh/path-join root "bench/audio_rt/results_mac_a64.json"))
+        (w45-p (sh/path-join root "bench/audio_rt/results_w45.json")))
+    (if (not (and (sh/file-p scr-p) (sh/file-p mac-p) (sh/file-p w45-p)))
+      (progn
+        (if (not quiet)
+          (print "[SKIP] audio_rt SVG sync: missing gen_charts.aln or results_{mac_a64,w45}.json under --root")
+          nil)
+        0)
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (sh/file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd ""))
+             (rc (at res 0)))
+        (if (not (fx= rc 0))
+          (progn
+            (print-err (cat "ERROR: audio_rt SVG check/update failed: " (str (at res 2))))
+            1)
+          (progn
+            (if (not quiet)
+              (let ((out (str (at res 1))))
+                (if (fx> (len out) 0) (print (s/trim out)) nil))
+              nil)
+            0))))))
+
+;; Executes the full benchmark doc/chart generation, validation, and check/write workflow.
+(def- run-update (root results-path opt-specs check-mode quiet) (!io !fs !exec !try)
+  (if (not (sh/file-p results-path))
+    (progn
+      (print-err (cat "ERROR: benchmark results not found: " results-path))
+      1)
+    (let ((res-r (load-json-object results-path "benchmark results")))
+      (if (not (eq (car res-r) 'ok))
+        (progn (print-err (cdr res-r)) 1)
+        (let ((opts-r (load-optional-inputs opt-specs (map))))
+          (if (not (eq (car opts-r) 'ok))
+            (progn (print-err (cdr opts-r)) 1)
+            (let* ((results (cdr res-r))
+                   (opt-maps (cdr opts-r))
+                   (assets-dir (sh/path-join root "docs/assets"))
+                   (gen-tr (xa-try (lambda () (generate-all-artifacts assets-dir results opt-maps)))))
+              (if (not (eq (at gen-tr 0) 'ok))
+                (progn (print-err (cat "ERROR: generation failed: " (str (at gen-tr 1)))) 1)
+                (let* ((svg-outputs (car (at gen-tr 1)))
+                       (blocks (cdr (at gen-tr 1)))
+                       (vr (validate-all-svgs svg-outputs)))
+                  (if (not (eq (car vr) 'ok))
+                    (progn (print-err (cat "ERROR: SVG validation failed: " (cdr vr))) 1)
+                    (let* ((md-targets
+                             (list
+                               (cons (sh/path-join root "README.md")
+                                     (list (cons "HIGHLIGHTS_SPEED" t)
+                                           (cons "HIGHLIGHTS_TOKENS" t)
+                                           (cons "HIGHLIGHTS_CONC" t)
+                                           "HEADLINE_TABLE"))
+                               (cons (sh/path-join root "docs/benchmarks.md")
+                                     (list "STEADY_SUMMARY" "STEADY_TABLE"
+                                           "CONCURRENCY_TABLE" "CONCURRENCY_SUMMARY"
+                                           "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
+                                           "ML_BENCH_TABLE"
+                                           "VERIF_TABLE" "TOKEN_TABLE" "CODE_TABLE"))
+                               (cons (sh/path-join root "docs/concurrency-guide.md")
+                                     (list "CONCURRENCY_TABLE"))
+                               (cons (sh/path-join root "docs/ML-GUIDE.md")
+                                     (list "ML_BENCH_SUMMARY" "ML_INFER_SUMMARY"
+                                           "ML_BENCH_TABLE"))))
+                           (md-r (build-md-outputs md-targets blocks nil)))
+                      (if (not (eq (car md-r) 'ok))
+                        (progn (print-err (cdr md-r)) 1)
+                        (let* ((rc (finish-outputs (append svg-outputs (cdr md-r)) root check-mode quiet))
+                               (rc2 (if (fx= rc 0) (sync-recsys-svgs root check-mode quiet) rc)))
+                          (if (fx= rc2 0) (sync-audio-rt-svgs root check-mode quiet) rc2))))))))))))))
+
+;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
+(def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)
+  (if (null defs)
+    (cons 'ok (reverse acc))
+    (let* ((d (car defs))
+           (flag (at d 1))
+           (raw-opt (get opts flag))
+           (raw (if (null raw-opt) (sh/path-join root (at d 2)) raw-opt))
+           (rr (resolve-path-strict raw)))
+      (if (not (eq (car rr) 'ok))
+        rr
+        (resolve-opt-specs root opts (cdr defs)
+          (cons (vec (at d 0) (cdr rr) (not (null raw-opt)) (at d 3)) acc))))))
+
+;; Standalone CLI entrypoint for tools/scripts/update-bench-docs.aln.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((specs (list
+                  (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
+                  (list "results" 'str nil nil "Path to bench/results.json")
+                  (list "verify-results" 'str nil nil "Path to verification results JSON (the default file is optional)")
+                  (list "conc-results" 'str nil nil "Path to ACR concurrency results JSON (the default file is optional)")
+                  (list "ml-results" 'str nil nil "Path to Alien-ML benchmark results JSON (the default file is optional)")
+                  (list "db-results" 'str nil nil "Path to AlienDB benchmark results JSON (the default file is optional)")
+                  (list "web-results" 'str nil nil "Path to AlienWeb benchmark results JSON (the default file is optional)")
+                  (list "dw-results" 'str nil nil "Path to AlienDW benchmark results JSON (the default file is optional)")
+                  (list "ml-a100-results" 'str nil nil "Path to Alien-ML A100 inference results JSON (the default file is optional)")
+                  (list "ml-multigpu-results" 'str nil nil "Path to Alien-ML 4xA100 multi-GPU results JSON (the default file is optional)")
+                  (list "os-results" 'str nil nil "Path to AlienOS core benchmark results JSON (the default file is optional)")
+                  (list "os-kvm-results" 'str nil nil "Path to AlienOS /dev/kvm benchmark results JSON (the default file is optional)")
+                  (list "os-density-results" 'str nil nil "Path to AlienOS density benchmark results JSON (the default file is optional)")
+                  (list "web-te-results" 'str nil nil "Path to AlienWeb TechEmpower results JSON (the default file is optional)")
+                  (list "web-mvc-results" 'str nil nil "Path to AlienMVC benchmark results JSON (the default file is optional)")
+                  (list "crypto-results" 'str nil nil "Path to Crypto benchmark results JSON (the default file is optional)")
+                  (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
+                  (list "quiet" 'flag nil nil "Suppress routine status output")))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn
+        (print-err (cat "ERROR: " (cdr parsed)))
+        (print-err (cli/format-usage "update-bench-docs.aln"
+                     "Regenerate Alien benchmark SVG charts and Markdown benchmark tables." specs))
+        2)
+      (let ((opts (cdr parsed)))
+        (cond
+          ((get opts "help")
+           (print (cli/format-usage "update-bench-docs.aln"
+                    "Regenerate Alien benchmark SVG charts and Markdown benchmark tables." specs))
+           0)
+          ((not (null (get opts "_pos")))
+           (print-err (cat "ERROR: unexpected positional arguments: "
+                           (string-join (get opts "_pos") " ")))
+           2)
+          (t
+           (let* ((raw-root (if (null (get opts "root")) (find-default-root) (get opts "root")))
+                  (root-r (resolve-path-strict raw-root)))
+             (if (not (eq (car root-r) 'ok))
+               (progn (print-err (cat "ERROR: " (cdr root-r))) 1)
+               (let* ((root (cdr root-r))
+                      (raw-res (if (null (get opts "results"))
+                                 (sh/path-join root "bench/results.json")
+                                 (get opts "results")))
+                      (res-r (resolve-path-strict raw-res))
+                      (opt-defs
+                        (list
+                          (vec "verif" "verify-results" "bench/verify/verif_results.json" "verification results")
+                          (vec "conc" "conc-results" "bench/acr/conc_bench/results.json" "concurrency results")
+                          (vec "ml" "ml-results" "bench/ml/results.json" "ML results")
+                          (vec "db" "db-results" "bench/db/results.json" "DB results")
+                          (vec "web" "web-results" "bench/web/results.json" "Web results")
+                          (vec "dw" "dw-results" "bench/dw/results.json" "DW results")
+                          (vec "ml_a100" "ml-a100-results" "bench/ml/results_a100_infer.json" "A100 ML results")
+                          (vec "ml_multigpu" "ml-multigpu-results" "bench/ml/results_a100_multigpu.json" "A100 multi-GPU ML results")
+                          (vec "os" "os-results" "bench/alien_os/results.json" "AlienOS results")
+                          (vec "os_kvm" "os-kvm-results" "bench/alien_os/kvm_md_results.json" "AlienOS KVM results")
+                          (vec "os_density" "os-density-results" "bench/alien_os/density_results.json" "AlienOS density results")
+                          (vec "web_te" "web-te-results" "bench/web/techempower/results.json" "AlienWeb TechEmpower results")
+                          (vec "web_mvc" "web-mvc-results" "bench/web/mvc/results.json" "AlienMVC results")
+                          (vec "crypto" "crypto-results" "bench/crypto/results.json" "Crypto results")))
+                      (opts-r (resolve-opt-specs root opts opt-defs nil)))
+                 (cond
+                   ((not (eq (car res-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr res-r))) 1))
+                   ((not (eq (car opts-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr opts-r))) 1))
+                   (t (run-update root (cdr res-r) (cdr opts-r) (get opts "check") (get opts "quiet")))))))))))))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 traits v2: instantiating a parameterized impl verifies every element constraint it declares.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(impl ((a Ord)) (Ord (list a))
+  (def cmp ((x (list a)) (y (list a))) -> i64 (if (null x) 0 (cmp (car x) (car y)))))
+(def flags () -> (list bool) (list t))
+(def main () -> i64 (cmp (flags) (flags)))

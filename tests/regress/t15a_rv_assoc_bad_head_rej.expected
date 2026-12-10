@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: associated type binding (i64 str) names undeclared variable i64

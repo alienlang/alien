@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9A Feature 1 end to end: typed `&rest` parameters parse, the rest binder is typed `(list T)` in
+;; the body, call sites check every extra argument against `T`, and the variadic calling convention is
+;; lowered for real. A `&rest` function compiles to the fixed arity `fixed + 1` whose last slot holds the
+;; packed rest list, and every statically known call site packs its extra arguments into that slot:
+;; direct calls, `(apply f a ... rest-list)` (both when the leading arguments cover the fixed parameters
+;; and when the list still has to supply some of them), typed `&rest` lambdas through `funcall`/`apply`,
+;; and an inline `&rest` lambda. The same values must come out of AOT (`-O1`, `-O2`, `GC64K`, AArch64)
+;; and of `alien-eval`. Statically known is the limit of AOT packing: a `&rest` lambda that escapes its
+;; binding is rejected at compile time rather than compiled against the wrong calling convention, and a
+;; `&rest` function used as a first-class `(fn ...)` value keeps its compiled `fixed + 1` signature.
+(type Ids (list i64))
+
+(def lsum ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (lsum (cdr xs) (+ acc (car xs)))))
+
+;; One fixed parameter plus a typed rest list: `(sum-all 10 1 2 3)` packs `(1 2 3)` into `xs`.
+(def sum-all ((a i64) &rest (xs (list i64))) -> i64
+  (+ a (lsum xs 0)))
+
+;; A type alias that expands to a list type is a valid `&rest` annotation.
+(def head-alias ((a i64) &rest (xs Ids)) -> i64
+  (+ a (lsum xs 0)))
+
+;; The rest binder has type `(list T)` inside the body and may be returned as one.
+(def rest-list ((a i64) &rest (xs (list i64))) -> (list i64)
+  (cons a xs))
+
+;; A rest-only signature needs no fixed parameters, and 0 rest arguments is a valid call.
+(def rest-only (&rest (xs (list i64))) -> i64
+  (lsum xs 0))
+
+;; A bare `&rest` binder stays gradual `(list any)` and emits no rest guard.
+(def head-gradual ((a i64) &rest xs) -> i64 a)
+
+;; Direct call sites check each extra argument against the rest element type.
+(def call-typed () -> i64
+  (+ (sum-all 1 2 3) (head-alias 4 5 6)))
+
+;; `apply` checks the leading arguments and the rest list against `(list T)`.
+(def call-apply ((l (list i64))) -> i64
+  (apply sum-all 7 l))
+
+(def main () -> (list i64)
+  (let ((f (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ a (lsum xs 0)))))
+    (list (sum-all 10)
+          (sum-all 10 1 2 3)
+          (apply sum-all 10 (list 1 2 3))
+          (apply sum-all (list 10 1 2 3))
+          (rest-only)
+          (rest-only 1 2 3)
+          (head-alias 10 1 2 3)
+          (lsum (rest-list 10 1 2 3) 0)
+          (head-gradual 5 6 7)
+          (head-gradual 8 "mixed" 9)
+          (call-typed)
+          (call-apply (list 1 2 3))
+          (funcall f 10 1 2 3)
+          (apply f 10 (list 1 2 3))
+          (funcall (lambda ((a i64) &rest (ys (list i64))) -> i64 (+ a (lsum ys 0))) 10 1 2 3))))

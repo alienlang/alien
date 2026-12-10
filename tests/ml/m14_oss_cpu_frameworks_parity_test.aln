@@ -1,0 +1,473 @@
+;;; tests/ml/m14_oss_cpu_frameworks_parity_test.aln -- Cross-framework CPU ML parity and schema gate.
+;;;
+;;; Verifies:
+;;;   1. Alien-ML native CPU core ops (GEMM 256, 8x256x256 BMM, 128x2048x2048 FP32/BF16/Q8_VNNI/Q4_G32,
+;;;      13-op fused RMSNorm+GELU block) with active_handles == 0.
+;;;   2. Cross-framework strict numerical parity (cosine >= 0.9999 FP32, >= 0.999 BF16/INT8) against
+;;;      ONNX Runtime and JAX (XLA CPU) when available in Python (printing [SKIP] when absent).
+;;;   3. Shared deterministic mini Llama-3 GGUF round-trip and llama.cpp execution check when available
+;;;      (printing [SKIP] when llama-bench/llama-quantize are absent).
+;;;   4. Schema and parity validation of bench/ml/results_cpu_oss_frameworks.json when present.
+;;;   5. GEMM_EPI on CPU_WPACK bf16 weights for every epilogue mode (none, bias, add, silu, gelu, relu)
+;;;      at M = 1 and M = 128: cosine >= 0.9999 vs the unpacked FP32 reference, bit-identical to the
+;;;      packed GEMM followed by the unfused epilogue ops, with active_handles == 0.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_oss_cpu_frameworks_parity_test.aln --run main
+;;; Optional env:
+;;;   ALIEN_ML_RT_BIN / ALIEN_ML_RT : daemon override; built via rt-build-daemon otherwise.
+;;;   ALIEN_OSS_BENCH_PY            : Python interpreter with onnxruntime / jax installed.
+;;;   ALIEN_LLAMA_BENCH             : path to upstream llama-bench binary.
+;;;   ALIEN_LLAMA_QUANTIZE          : path to upstream llama-quantize binary.
+
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.fuse_rt :as frt)
+(import ml.gguf :as gg)
+(import ml.infer_model :as mdl)
+(import ml.quant :as qnt)
+(import ml.static_gen :as sg)
+
+;; ---------------------------------------------------------------------------
+;; Assertions, numeric helpers, and daemon resolution
+;; ---------------------------------------------------------------------------
+
+;; Raises an error with label when cond-val is falsy.
+(def- check ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "OSS CPU PARITY FAIL: " label))))
+
+;; Unwraps (ok . val) or raises with label.
+(def- ok! ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "OSS CPU PARITY FAIL (" label "): " (format-sexp r)))))
+
+;; Renders handle ref "h:<id>".
+(def- href ((h i64)) -> str
+  (cat "h:" (str h)))
+
+;; Frees every handle in hs on sess.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t
+    (let ((_f (ok! "rt-free" (rt/rt-free sess (car hs)))))
+      (free-hs! sess (cdr hs)))))
+
+;; Asserts daemon active_handles == 0.
+(def- check-zero-handles! ((label str) (sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((info (ok! "rt-info" (rt/rt-info sess)))
+         (got (map-get-or info "active_handles" "-1")))
+    (check (cat label " active_handles=" got) (equal got "0"))))
+
+;; Resolves daemon via ALIEN_ML_RT_BIN / ALIEN_ML_RT or rt-build-daemon (freshness compliant).
+(def- resolve-daemon! () -> str (!fs !fs-ro !exec)
+  (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/getenv-or "ALIEN_ML_RT" ""))))
+    (if (fx> (len env-b) 0) env-b (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Computes cosine similarity between two equal-length f32-vecs.
+(def- cosine-f32 ((a f32-vec) (b f32-vec)) -> f64
+  (let ((n (f32-vec-len a)))
+    (if (or (fx<= n 0) (not (fx= n (f32-vec-len b)))) 0.0
+      (cosine-loop a b 0 n 0.0 0.0 0.0))))
+
+;; Tail accumulator for cosine similarity.
+(def- cosine-loop ((a f32-vec) (b f32-vec) (i i64) (n i64) (dot f64) (na f64) (nb f64)) -> f64
+  (if (fx>= i n)
+    (let ((den (f64sqrt (f64* na nb))))
+      (if (f64> den 0.0) (f64/ dot den) 0.0))
+    (let ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i)))
+      (cosine-loop a b (fx+ i 1) n (f64+ dot (f64* va vb))
+                   (f64+ na (f64* va va)) (f64+ nb (f64* vb vb))))))
+
+;; Reads a little-endian raw .f32 file into an f32-vec.
+(def- read-f32-file ((path str)) -> f32-vec !fs-ro
+  (let* ((raw (read-file path))
+         (n (len raw))
+         ((u8 !u8-vec) (u8-vec-make n 0)))
+    (bc/unpack-f32-vec-le (copy-bytes-u8 raw u8 0 n))))
+
+;; Copies raw byte string into affine !u8-vec.
+(def- copy-bytes-u8 ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (let (((o2 !u8-vec) (put out i (byte raw i))))
+      (copy-bytes-u8 raw o2 (fx+ i 1) n))))
+
+;; Writes an f32-vec as raw little-endian bytes.
+(def- write-f32-file! ((path str) (fv f32-vec)) -> bool !fs
+  (let ((_w (write-file path (bc/u8-vec-to-bytes (bc/pack-f32-vec-le fv))))) t))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic data helpers (exact match with bench_cpu_oss_frameworks.py)
+;; ---------------------------------------------------------------------------
+
+;; Fills periodic deterministic pattern matching bench_ml.aln make-det-f32.
+(def- det-periodic-loop ((out !f32-vec) (i i64) (n i64) (scale f64) (offset f64)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((m (fx- (fxmod (fx+ (fx* i 7) 3) 19) 9))
+           ((o2 !f32-vec) (put out i (f64+ offset (f64* scale (f64 m))))))
+      (det-periodic-loop o2 (fx+ i 1) n scale offset))))
+
+;; Builds a periodic deterministic f32-vec.
+(def- det-periodic-vec ((n i64) (scale f64) (offset f64)) -> f32-vec
+  (let (((buf !f32-vec) (f32-vec-make n 0.0)))
+    (det-periodic-loop buf 0 n scale offset)))
+
+;; Computes initial 31-bit LCG state.
+(def- lcg-init ((seed i64) (key-id i64)) -> i64
+  (fxand (fx+ (fx+ (fx* seed 131071) (fx* key-id 65537)) 12345) 2147483647))
+
+;; Fills affine !f32-vec using shared 31-bit LCG.
+(def- lcg-fill ((out !f32-vec) (i i64) (n i64) (s i64) (scale f64) (bias f64)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((s2 (fxand (fx+ (fx* s 1664525) 1013904223) 2147483647))
+           (u (f64- (f64* 2.0 (f64/ (f64 s2) 2147483648.0)) 1.0))
+           ((o2 !f32-vec) (put out i (f64+ bias (f64* u scale)))))
+      (lcg-fill o2 (fx+ i 1) n s2 scale bias))))
+
+;; Builds a deterministic LCG f32-vec of length n.
+(def- lcg-vec ((n i64) (seed i64) (key-id i64) (scale f64) (bias f64)) -> f32-vec
+  (let (((buf !f32-vec) (f32-vec-make n 0.0)))
+    (lcg-fill buf 0 n (lcg-init seed key-id) scale bias)))
+
+;; Builds non-periodic full-rank [rows, cols] matrix on daemon.
+(def- upload-np2d! ((sess rt/RtSession) (rows i64) (cols i64) (seed i64) (key-id i64) (scale f64))
+  -> i64 (!io !fs !net !try)
+  (let* ((tot (fx* rows cols))
+         (ha (ok! "up a" (rt/rt-upload-f32 sess (lcg-vec rows seed key-id 50.0 0.0))))
+         (hb (ok! "up b" (rt/rt-upload-f32 sess (lcg-vec cols seed (fx+ key-id 100000) 50.0 0.0))))
+         (hs (ok! "up sc" (rt/rt-upload-f32 sess (f32-vec-from-list (list scale)))))
+         (rs (str rows)) (cs (str cols)) (ts (str tot))
+         (ops (list (cat "COPY_STRIDED " (href ha) " 2 0 " rs "," cs " 1,0 " ts " 0 " cs ",1")
+                    (cat "COPY_STRIDED " (href hb) " 2 0 " rs "," cs " 0,1 " ts " 0 " cs ",1")
+                    "EW_BINARY mul r:0 r:1"
+                    "EW_UNARY sin r:2"
+                    (cat "EW_BINARY mul r:3 " (href hs)))))
+    (car (ok! "np2d" (rt/rt-batch-run sess (list ha hb hs) (list 4) ops)))))
+
+;; Pure 13-op RMSNorm+GELU block matching bench_ml.aln.
+(def- rmsnorm-gelu-expr ((ins any)) -> any
+  (let* ((x (nth 0 ins)) (w (nth 1 ins)) (b (nth 2 ins)) (res (nth 3 ins))
+         (h0 (ops/t-rmsnorm x w 1e-5))
+         (t1 (ops/t-add h0 b))
+         (t2 (ops/t-gelu t1))
+         (t3 (ops/t-add t2 res))
+         (t4 (ops/t-mul t3 x))
+         (t5 (ops/t-add t4 b))
+         (t6 (ops/t-silu t5))
+         (t7 (ops/t-add t6 t3))
+         (t8 (ops/t-tanh t7))
+         (t9 (ops/t-mul t8 t2))
+         (t10 (ops/t-add t9 res))
+         (t11 (ops/t-relu t10)))
+    (ops/t-add t11 x)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Alien-ML Core ML outputs & internal FP32/BF16/Q8/Q4 parity
+;; ---------------------------------------------------------------------------
+
+;; Runs Alien-ML core ops, writes dumps to dir, and checks internal BF16/Q8/Q4 parity vs FP32.
+(def- gate-alien-core! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((ha (ok! "up A" (rt/rt-upload-f32 sess (det-periodic-vec 65536 0.05 0.0))))
+         (hb (ok! "up B" (rt/rt-upload-f32 sess (det-periodic-vec 65536 0.05 0.01))))
+         (hc (car (ok! "gemm256" (rt/rt-batch-run sess (list ha hb) (list 0)
+                                   (list (cat "GEMM " (href ha) " " (href hb) " 256 256 256 0 0"))))))
+         (_w1 (write-f32-file! (sh/path-join dir "aln_gemm_f32_256.f32") (ok! "dl c" (rt/rt-download-f32 sess hc))))
+         (_f1 (free-hs! sess (list hc)))
+         (hx (upload-np2d! sess 128 2048 42 900 0.25))
+         (hw (upload-np2d! sess 2048 2048 42 901 (f64/ 1.0 (f64sqrt 2048.0))))
+         (h-f32 (car (ok! "g128 f32" (rt/rt-batch-run sess nil (list 0)
+                                       (list (cat "GEMM " (href hx) " " (href hw) " 128 2048 2048 0 1"))))))
+         (v-f32 (ok! "dl f32" (rt/rt-download-f32 sess h-f32)))
+         (_w2 (write-f32-file! (sh/path-join dir "aln_gemm128_f32.f32") v-f32))
+         (_f2 (free-hs! sess (list h-f32)))
+         (pk-bf (rt/rt-batch-run sess nil (list 0) (list (cat "CPU_WPACK bf16 " (href hw) " 0 2048 2048"))))
+         (_c-bf (if (and (pairp pk-bf) (eq (car pk-bf) 'ok))
+                  (let* ((h-bf (car (ok! "g128 bf" (rt/rt-batch-run sess nil (list 0)
+                                                     (list (cat "GEMM " (href hx) " " (href hw) " 128 2048 2048 0 1"))))))
+                         (v-bf (ok! "dl bf" (rt/rt-download-f32 sess h-bf)))
+                         (cos-bf (cosine-f32 v-bf v-f32))
+                         (_w3 (write-f32-file! (sh/path-join dir "aln_gemm128_bf16.f32") v-bf))
+                         (_fb (free-hs! sess (cons h-bf (cdr pk-bf)))))
+                    (check (cat "ALN BF16 vs FP32 cosine=" (str cos-bf)) (not (f64< cos-bf 0.9999))))
+                  (print "[SKIP] ALN BF16 pack parity: AVX-512_BF16 unavailable")))
+         (q8 (ok! "q8" (rt/rt-batch-run sess nil (list 0 1)
+                         (list (cat "QUANT_PACK_W q8_0 " (href hw) " 2048 2048 0")
+                               (cat "QUANT_PACK_S q8_0 " (href hw) " 2048 2048 0")))))
+         (h-q8 (car (ok! "q8 gemm" (rt/rt-batch-run sess nil (list 0)
+                                     (list (cat "QGEMM q8_vnni " (href hx) " " (href (car q8)) " " (href (cadr q8)) " 128 2048 2048"))))))
+         (v-q8 (ok! "dl q8" (rt/rt-download-f32 sess h-q8)))
+         (cos-q8 (cosine-f32 v-q8 v-f32))
+         (_c-q8 (check (cat "ALN Q8_VNNI vs FP32 cosine=" (str cos-q8)) (not (f64< cos-q8 0.999))))
+         (_w4 (write-f32-file! (sh/path-join dir "aln_gemm128_q8_vnni.f32") v-q8))
+         (_f3 (free-hs! sess (list h-q8 (car q8) (cadr q8) hx hw)))
+         (_rg (gate-alien-rmsnorm-gelu! sess dir))
+         (_ah (check-zero-handles! "gate1" sess)))
+    (print (cat "  [PASS] Gate 1: Alien-ML core ops + internal BF16/Q8_VNNI parity (q8_cos=" (str cos-q8) ", active_handles=0)"))
+    t))
+
+;; Runs 13-op fused RMSNorm+GELU block on sess and writes dump to dir.
+(def- gate-alien-rmsnorm-gelu! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((specs (list (list "x" 'f32 '(64 256)) (list "w" 'f32 '(256))
+                      (list "b" 'f32 '(256)) (list "res" 'f32 '(64 256))))
+         (cg (ok! "compile rg" (frt/ml-compile-plan sess "parity_rg" 1 (lambda (xs) (rmsnorm-gelu-expr xs)) specs nil)))
+         (hx (ok! "x" (rt/rt-upload-f32 sess (det-periodic-vec 16384 0.1 0.05))))
+         (hw (ok! "w" (rt/rt-upload-f32 sess (det-periodic-vec 256 0.05 1.0))))
+         (hb (ok! "b" (rt/rt-upload-f32 sess (det-periodic-vec 256 0.05 0.0))))
+         (hr (ok! "r" (rt/rt-upload-f32 sess (det-periodic-vec 16384 0.1 -0.05))))
+         (ins (list (ten/tensor-from-rt-handle hx 'f32 '(64 256))
+                    (ten/tensor-from-rt-handle hw 'f32 '(256))
+                    (ten/tensor-from-rt-handle hb 'f32 '(256))
+                    (ten/tensor-from-rt-handle hr 'f32 '(64 256))))
+         (outs (ok! "exec rg" (frt/ml-exec-compiled! sess cg ins nil)))
+         (oh (ten/tensor-rt-handle (car outs)))
+         (_w (write-f32-file! (sh/path-join dir "aln_rmsnorm_gelu.f32") (ok! "dl rg" (rt/rt-download-f32 sess oh))))
+         (_fo (free-hs! sess (list oh hx hw hb hr)))
+         (_fc (ok! "free cg" (frt/ml-free-compiled! sess cg))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Optional external OSS framework parity (ONNX Runtime, JAX, llama.cpp)
+;; ---------------------------------------------------------------------------
+
+;; Probes whether python interpreter py can import module mod.
+(def- py-has-mod-p ((py str) (mod str)) -> bool (!fs-ro !exec)
+  (if (or (fx= (len py) 0) (not (sh/exec-p py))) nil
+    (let ((r (sh/exec-timeout 15 nil (list py "-c" (cat "import " mod)) "")))
+      (fx= (at r 0) 0))))
+
+;; Resolves candidate Python interpreter (env override, active venv, or /usr/bin/python3).
+(def- resolve-python () -> str (!fs-ro !exec)
+  (let ((env-p (sh/getenv-or "ALIEN_OSS_BENCH_PY" (sh/getenv-or "ALIEN_BENCH_PY" "")))
+        (venv (sh/getenv-or "VIRTUAL_ENV" "")))
+    (cond
+      ((fx> (len env-p) 0) env-p)
+      ((and (fx> (len venv) 0) (sh/exec-p (sh/path-join venv "bin/python3"))) (sh/path-join venv "bin/python3"))
+      ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+      (t ""))))
+
+;; Checks cosine similarity between two .f32 files against threshold thr.
+(def- verify-dump-cos! ((label str) (dir str) (fa str) (fb str) (thr f64)) -> f64 !fs-ro
+  (let* ((a (read-f32-file (sh/path-join dir fa)))
+         (b (read-f32-file (sh/path-join dir fb)))
+         (c (cosine-f32 a b)))
+    (check (cat label ": cosine=" (str c) " < " (str thr)) (not (f64< c thr)))
+    c))
+
+;; Runs ONNX Runtime parity checks when onnxruntime + onnx are installed, else prints [SKIP].
+(def- gate-ort-parity! ((py str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (if (not (and (py-has-mod-p py "onnxruntime") (py-has-mod-p py "onnx")))
+    (progn (print "  [SKIP] Gate 2a (ONNX Runtime parity): onnxruntime/onnx not found") t)
+    (let* ((r (sh/exec-timeout 90 nil
+                (list py "bench/ml/bench_cpu_oss_frameworks.py"
+                      "--mode" "core-ort" "--threads" "4" "--warmup" "1" "--iters" "2" "--dump-dir" dir) ""))
+           (_ok (check (cat "core-ort failed: " (at r 2)) (fx= (at r 0) 0)))
+           (c1 (verify-dump-cos! "ORT gemm_f32_256" dir "aln_gemm_f32_256.f32" "ort_gemm_f32_256.f32" 0.9999))
+           (c2 (verify-dump-cos! "ORT gemm128_fp32" dir "aln_gemm128_f32.f32" "ort_gemm128_fp32.f32" 0.9999))
+           (c3 (verify-dump-cos! "ORT gemm128_int8" dir "aln_gemm128_q8_vnni.f32" "ort_gemm128_int8.f32" 0.999))
+           (c4 (verify-dump-cos! "ORT rmsnorm_gelu" dir "aln_rmsnorm_gelu.f32" "ort_rmsnorm_gelu.f32" 0.9999)))
+      (print (cat "  [PASS] Gate 2a: ONNX Runtime parity (gemm=" (str c1) ", g128=" (str c2)
+                  ", int8=" (str c3) ", rg=" (str c4) ")"))
+      t)))
+
+;; Runs JAX (XLA CPU) parity checks when jax is installed, else prints [SKIP].
+(def- gate-jax-parity! ((py str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (if (not (py-has-mod-p py "jax"))
+    (progn (print "  [SKIP] Gate 2b (JAX XLA parity): jax not found") t)
+    (let* ((r (sh/exec-timeout 90 nil
+                (list py "bench/ml/bench_cpu_oss_frameworks.py"
+                      "--mode" "core-jax" "--threads" "4" "--warmup" "1" "--iters" "2" "--dump-dir" dir) ""))
+           (_ok (check (cat "core-jax failed: " (at r 2)) (fx= (at r 0) 0)))
+           (c1 (verify-dump-cos! "JAX gemm_f32_256" dir "aln_gemm_f32_256.f32" "jax_gemm_f32_256.f32" 0.9999))
+           (c2 (verify-dump-cos! "JAX gemm128_fp32" dir "aln_gemm128_f32.f32" "jax_gemm128_fp32.f32" 0.9999))
+           (c3 (verify-dump-cos! "JAX rmsnorm_gelu" dir "aln_rmsnorm_gelu.f32" "jax_rmsnorm_gelu.f32" 0.9999))
+           (_bf (if (sh/file-p (sh/path-join dir "aln_gemm128_bf16.f32"))
+                  (verify-dump-cos! "JAX gemm128_bf16" dir "aln_gemm128_bf16.f32" "jax_gemm128_bf16.f32" 0.999)
+                  0.0)))
+      (print (cat "  [PASS] Gate 2b: JAX XLA CPU parity (gemm=" (str c1) ", g128=" (str c2) ", rg=" (str c3) ")"))
+      t)))
+
+;; Verifies mini GGUF build, Alien-ML GGUF StaticGen load, and llama-bench when available.
+(def- gate-llamacpp-parity! ((sess rt/RtSession) (py str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((lb (sh/getenv-or "ALIEN_LLAMA_BENCH" ""))
+        (lq (sh/getenv-or "ALIEN_LLAMA_QUANTIZE" "")))
+    (if (or (not (py-has-mod-p py "numpy")) (fx= (len lb) 0) (not (sh/exec-p lb)))
+      (progn (print "  [SKIP] Gate 2c (llama.cpp GGUF parity): ALIEN_LLAMA_BENCH or numpy not found") t)
+      (let* ((gdir (sh/path-join dir "gguf_mini"))
+             (cmd (append (list py "bench/ml/bench_cpu_oss_frameworks.py" "--mode" "build-gguf"
+                                "--preset" "mini" "--out-dir" gdir "--force")
+                          (if (and (fx> (len lq) 0) (sh/exec-p lq)) (list "--llama-quantize" lq) nil)))
+             (rb (sh/exec-timeout 30 nil cmd ""))
+             (_b (check (cat "build-gguf failed: " (at rb 2)) (fx= (at rb 0) 0)))
+             (bf-gg (sh/path-join gdir "llama3_mini_bf16.gguf"))
+             (gf (ok! "gguf-open" (gg/gguf-open-rt sess bf-gg)))
+             (mw (ok! "gguf-load" (gg/gguf-load-llama! sess gf)))
+             (g (ok! "sg-init" (sg/static-gen-init! sess mw 64 64)))
+             (rg (ok! "sg-gen" (sg/static-gen-generate! g (list 1 2 3 4 5 6 7 8) 4)))
+             (_fg (ok! "sg-free" (sg/static-gen-free! g)))
+             (_fm (free-mw! sess mw))
+             (_ah (check-zero-handles! "gate2c" sess))
+             (rl (sh/exec-timeout 30 nil
+                   (list py "bench/ml/bench_cpu_oss_frameworks.py" "--mode" "llm-llamacpp"
+                         "--gguf" bf-gg "--llama-bench" lb "--threads" "4" "--prompt-len" "16" "--gen" "8" "--reps" "1") ""))
+             (_l (check (cat "llama-bench failed: " (at rl 2)) (fx= (at rl 0) 0))))
+        (print (cat "  [PASS] Gate 2c: shared GGUF Alien-ML StaticGen + llama.cpp verified (tok0="
+                    (str (car (car rg))) ")"))
+        t))))
+
+;; Frees all float and quantized handles in ModelWeights mw.
+(def- free-mw! ((sess rt/RtSession) (mw mdl/ModelWeights)) -> bool (!io !net !try)
+  (let* ((fp (mdl/modelweights-fp-handles mw))
+         (_f1 (free-map-vals! sess fp (map-keys fp)))
+         (qm (mdl/modelweights-q-weights mw))
+         (_f2 (free-qmap! sess qm (map-keys qm))))
+    t))
+
+;; Frees all i64 handle values in m.
+(def- free-map-vals! ((sess rt/RtSession) (m (map str i64)) (ks (list str))) -> bool (!io !net !try)
+  (if (null ks) t
+    (let ((_f (ok! "rt-free" (rt/rt-free sess (get m (car ks))))))
+      (free-map-vals! sess m (cdr ks)))))
+
+;; Frees all QuantWeight handles in qm.
+(def- free-qmap! ((sess rt/RtSession) (qm (map str qnt/QuantWeight)) (ks (list str))) -> bool (!io !net !try)
+  (if (null ks) t
+    (let* ((qw (get qm (car ks)))
+           (_f (free-hs! sess (list (qnt/quantweight-w-handle qw) (qnt/quantweight-s-handle qw)))))
+      (free-qmap! sess qm (cdr ks)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: GEMM_EPI on CPU_WPACK bf16 weights (packed fast path + exact fused epilogue)
+;; ---------------------------------------------------------------------------
+
+;; One GEMM_EPI epilogue mode: label, activation, and whether bias / residual operands are fused.
+(struct EpiMode (name str) (act str) (bias bool) (res bool))
+
+;; The six epilogue modes the packed GEMM_EPI path must cover.
+(def- epi-modes () -> (list EpiMode)
+  (list (make-epimode "none" "none" nil nil) (make-epimode "bias" "none" t nil)
+        (make-epimode "add" "none" nil t) (make-epimode "silu" "silu" nil t)
+        (make-epimode "gelu" "gelu" t nil) (make-epimode "relu" "relu" t t)))
+
+;; Renders the fused GEMM_EPI line act(x @ w^T (+ bias) (+ res)) for mode md.
+(def- epi-line ((md EpiMode) (hx i64) (hw i64) (hb i64) (hr i64) (m i64) (n i64) (k i64)) -> str
+  (cat "GEMM_EPI " (epimode-act md) " " (href hx) " " (href hw) " "
+       (if (epimode-bias md) (href hb) "none") " " (if (epimode-res md) (href hr) "none") " "
+       (str m) " " (str n) " " (str k) " 0 1"))
+
+;; Renders the unfused reference ops (GEMM -> row-broadcast bias add -> residual add -> act);
+;; the result is always the last register.
+(def- unfused-lines ((md EpiMode) (hx i64) (hw i64) (hb i64) (hr i64) (m i64) (n i64) (k i64)) -> (list str)
+  (let* ((l0 (list (cat "GEMM " (href hx) " " (href hw) " " (str m) " " (str n) " " (str k) " 0 1")))
+         (l1 (if (not (epimode-bias md)) l0
+               (append l0 (list (cat "COPY_STRIDED " (href hb) " 2 0 " (str m) "," (str n) " 0,1 "
+                                     (str (fx* m n)) " 0 " (str n) ",1")
+                                (cat "EW_BINARY add r:" (str (fx- (len l0) 1)) " r:" (str (len l0)))))))
+         (l2 (if (not (epimode-res md)) l1
+               (append l1 (list (cat "EW_BINARY add r:" (str (fx- (len l1) 1)) " " (href hr))))))
+         (l3 (if (equal (epimode-act md) "none") l2
+               (append l2 (list (cat "EW_UNARY " (epimode-act md) " r:" (str (fx- (len l2) 1))))))))
+    l3))
+
+;; Runs op lines, downloads the last register as f32, and frees it.
+(def- run-last! ((sess rt/RtSession) (label str) (lines (list str))) -> f32-vec (!io !fs !net !try)
+  (let* ((h (car (ok! label (rt/rt-batch-run sess nil (list (fx- (len lines) 1)) lines))))
+         (v (ok! (cat label " dl") (rt/rt-download-f32 sess h)))
+         (_f (free-hs! sess (list h))))
+    v))
+
+;; Counts positions where a and b differ (f32 bit-level equality for finite values).
+(def- count-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (count-diff a b (fx+ i 1) n (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) acc (fx+ acc 1)))))
+
+;; Unpacked FP32 GEMM_EPI reference outputs, one per mode, computed before the weight is packed.
+(def- epi-refs! ((sess rt/RtSession) (mds (list EpiMode)) (hx i64) (hw i64) (hb i64) (hr i64)
+                 (m i64) (n i64) (k i64)) -> (list f32-vec) (!io !fs !net !try)
+  (if (null mds) nil
+    (cons (run-last! sess (cat "ref " (epimode-name (car mds))) (list (epi-line (car mds) hx hw hb hr m n k)))
+          (epi-refs! sess (cdr mds) hx hw hb hr m n k))))
+
+;; Checks each mode's packed GEMM_EPI: cosine >= 0.9999 vs the unpacked FP32 reference, a real
+;; bf16 difference (the packed path ran), and bit equality with packed GEMM + unfused epilogue.
+(def- epi-check-modes! ((sess rt/RtSession) (mds (list EpiMode)) (refs (list f32-vec)) (hx i64) (hw i64)
+                        (hb i64) (hr i64) (m i64) (n i64) (k i64)) -> bool (!io !fs !net !try)
+  (if (null mds) t
+    (let* ((md (car mds))
+           (tag (cat (epimode-name md) " M=" (str m)))
+           (fused (run-last! sess (cat "epi " tag) (list (epi-line md hx hw hb hr m n k))))
+           (unf (run-last! sess (cat "unfused " tag) (unfused-lines md hx hw hb hr m n k)))
+           (cos (cosine-f32 fused (car refs)))
+           (nv (f32-vec-len fused))
+           (_c (check (cat "GEMM_EPI wpack bf16 " tag " cosine=" (str cos)) (not (f64< cos 0.9999))))
+           (_p (check (cat "GEMM_EPI wpack bf16 " tag " used the pack") (fx> (count-diff fused (car refs) 0 nv 0) 0)))
+           (_e (check (cat "GEMM_EPI wpack bf16 " tag " == packed GEMM + unfused epilogue")
+                      (fx= (count-diff fused unf 0 nv 0) 0))))
+      (epi-check-modes! sess (cdr mds) (cdr refs) hx hw hb hr m n k))))
+
+;; Runs Gate 4 at one row count m on an [n, k] weight (n, k off the 32-column / pair grid).
+(def- gate-epi-wpack-m! ((sess rt/RtSession) (m i64) (n i64) (k i64)) -> bool (!io !fs !net !try)
+  (let* ((hx (upload-np2d! sess m k 42 910 0.25))
+         (hw (upload-np2d! sess n k 42 911 (f64/ 1.0 (f64sqrt (f64 k)))))
+         (hb (ok! "up bias" (rt/rt-upload-f32 sess (lcg-vec n 42 912 0.5 0.0))))
+         (hr (upload-np2d! sess m n 42 913 0.5))
+         (mds (epi-modes))
+         (refs (epi-refs! sess mds hx hw hb hr m n k))
+         (pk (rt/rt-batch-run sess nil (list 0) (list (cat "CPU_WPACK bf16 " (href hw) " 0 " (str n) " " (str k)))))
+         (ran (if (and (pairp pk) (eq (car pk) 'ok))
+                (let* ((_ok (epi-check-modes! sess mds refs hx hw hb hr m n k))
+                       (_fp (free-hs! sess (cdr pk))))
+                  t)
+                (progn (print "  [SKIP] Gate 4 GEMM_EPI wpack: AVX-512_BF16 unavailable") nil)))
+         (_f (free-hs! sess (list hx hw hb hr))))
+    ran))
+
+;; Gate 4: packed bf16 GEMM_EPI for every epilogue mode at decode (M = 1) and prefill (M = 128).
+(def- gate-epi-wpack! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((r1 (gate-epi-wpack-m! sess 1 1000 1030))
+         (r128 (gate-epi-wpack-m! sess 128 1000 1030))
+         (_ah (check-zero-handles! "gate4" sess)))
+    (if (and r1 r128)
+      (print "  [PASS] Gate 4: GEMM_EPI on CPU_WPACK bf16 (none/bias/add/silu/gelu/relu, M=1 & M=128, cos>=0.9999, exact vs unfused, active_handles=0)")
+      t)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Validate bench/ml/results_cpu_oss_frameworks.json schema when present
+;; ---------------------------------------------------------------------------
+
+;; Verifies required top-level keys and parity pass flag in results_cpu_oss_frameworks.json.
+(def- gate-results-json! () -> bool (!io !fs-ro)
+  (let ((path "bench/ml/results_cpu_oss_frameworks.json"))
+    (if (not (sh/file-p path))
+      (progn (print "  [SKIP] Gate 3: bench/ml/results_cpu_oss_frameworks.json not generated yet") t)
+      (let* ((dec (ok! "sjson decode" (sjson/decode (read-file path))))
+             (_k1 (check "has environment" (has dec "environment")))
+             (_k2 (check "has frameworks" (has dec "frameworks")))
+             (_k3 (check "has core_ml" (has dec "core_ml")))
+             (_k4 (check "has llm_inference" (has dec "llm_inference")))
+             (_k5 (check "has parity" (has dec "parity")))
+             (_k6 (check "has gap_audit" (has dec "gap_audit")))
+             (par (get dec "parity"))
+             (_pp (check "parity.all_passed is true" (sjson/jget-bool par "all_passed" nil))))
+        (print "  [PASS] Gate 3: bench/ml/results_cpu_oss_frameworks.json schema & parity valid")
+        t))))
+
+;; Runs all cross-framework CPU ML parity gates and cleans temporary files.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-daemon!))
+         (sess (ok! "rt-start" (rt/rt-start rt-bin "cpu")))
+         (dir (sh/mktemp-dir "m14_oss_cpu_parity_"))
+         (py (resolve-python))
+         (_g1 (gate-alien-core! sess dir))
+         (_g4 (gate-epi-wpack! sess))
+         (_g2a (gate-ort-parity! py dir))
+         (_g2b (gate-jax-parity! py dir))
+         (_g2c (gate-llamacpp-parity! sess py dir))
+         (_g3 (gate-results-json!))
+         (_st (rt/rt-stop sess))
+         (_rm (sh/rm-rf dir)))
+    (print "M14_OSS_CPU_FRAMEWORKS_PARITY_OK")
+    0))

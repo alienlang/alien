@@ -1,0 +1,130 @@
+;;; examples/multicore_actors.aln -- Erlang-style multicore actors + (future T) + selective recv-match + 1 MiB zero-copy + SIMD vecs
+;;; Showcases: typed actor handles (pid M) with statically checked sends, a closed union (or ActorMsg str)
+;;; parent protocol, explicit (future T) return/binding types, (? (future T)) with futurep narrowing,
+;;; heterogeneous (tuple ...) replies, typed lambda, --strict-types, and zero-copy SHARED_BIN fan-out.
+;;; Run: build/alien --strict-types --file examples/multicore_actors.aln --run demo
+
+;; Integer identifier assigned to each spawned Fibonacci worker actor.
+(type WorkerId i64)
+
+;; Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
+(type EchoTuple (tuple i64 i64 str f32-vec u8-vec))
+
+;; Summary tuple carrying worker count, worker total, and combined total with future result.
+(type WorkerSummary (tuple i64 i64 i64))
+
+;; Summary tuple carrying echoed byte count, pointer-identity flags, and SIMD vector sums.
+(type ZeroCopySummary (tuple i64 bool bool i64 i64))
+
+;; Top-level result tuple returned by demo combining worker and zero-copy summaries.
+(type ActorDemoResult (tuple sym WorkerSummary ZeroCopySummary))
+
+;; Message protocol ADT exchanged between the demo parent and worker/echo actors.
+(data ActorMsg
+  (WorkResult (id WorkerId) (val i64))
+  (BinBatch (buf str) (f32s f32-vec) (u8s u8-vec))
+  (EchoReply (nbytes i64) (b0 i64) (buf str) (f32s f32-vec) (u8s u8-vec)))
+
+;; Parent mailbox protocol: ActorMsg replies plus the raw binary the demo self-sends to promote SHARED_BIN.
+(type ParentMsg (or ActorMsg str))
+
+;; Handle to the demo parent actor, which accepts ParentMsg.
+(type ParentPid (pid ParentMsg))
+
+;; Handle to a spawned worker or echo actor, which accepts the ActorMsg protocol.
+(type WorkerPid (pid ActorMsg))
+
+;; Ordered list of spawned worker actor PIDs.
+(type WorkerPids (list WorkerPid))
+
+;; Pure 0-tag compute helpers
+;; Tail-recursive Fibonacci accumulator run concurrently across OS-thread worker actors.
+(def- fib ((n i64) (a i64) (b i64)) -> i64
+  (if (<= n 0) a (fib (- n 1) b (+ a b))))
+
+;; Repeatedly self-concatenates a string k times to construct the 1 MiB zero-copy binary payload.
+(def- dbl-str ((s str) (k i64)) -> str
+  (if (<= k 0) s (dbl-str (cat s s) (- k 1))))
+
+;; Actor shell functions (!actors)
+;; Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
+(def- spawn-fib-future ((n i64)) -> (future i64) !actors
+  (future (fib n 0 1)))
+
+;; Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent.
+(def- await-opt-future ((f (? (future i64)))) -> i64 !actors
+  (if (futurep f) (force f) 0))
+
+;; Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
+(def- worker ((parent ParentPid) (id WorkerId) (n i64)) -> sym !actors
+  (progn
+    (send parent (WorkResult id (fib n 0 1)))
+    'sent))
+
+;; Spawns one Fibonacci worker actor per worker id and returns their collected pids.
+(def- spawn-fib-workers ((parent ParentPid) (ids (list WorkerId)) (n i64) (acc WorkerPids)) -> WorkerPids !actors
+  (if (null ids)
+    (reverse acc)
+    (spawn-fib-workers parent (cdr ids) n (cons (spawn worker (list parent (car ids) n)) acc))))
+
+;; Selectively receives k positive-id WorkResult messages into a sum, erroring on a 5-second timeout.
+(def- collect-results ((k i64) (acc i64)) -> i64 !actors
+  (if (<= k 0)
+    acc
+    (recv-match
+      ((WorkResult id val) :when (> id 0)
+       (collect-results (- k 1) (+ acc val)))
+      ((:after 5000)
+       (error "Timed out waiting for actor worker result")))))
+
+;; Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
+(def- echo-bin ((parent ParentPid)) -> sym !actors
+  (recv-match
+    ((BinBatch b fv uv)
+     (progn
+       (send parent (EchoReply (len b) (byte b 0) b fv uv))
+       'echoed))
+    ((:after 5000)
+     (error "Timed out waiting for BinBatch"))))
+
+;; Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields into a typed EchoTuple.
+(def- recv-echo () -> EchoTuple !actors
+  (recv-match
+    ((EchoReply nb b0 buf fv uv) :when (> nb 0)
+     (vec nb b0 buf fv uv))
+    ((:after 5000)
+     (error "Timed out waiting for EchoReply"))))
+
+;; Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
+(def demo () -> ActorDemoResult !actors
+  (let* (((me ParentPid) (self))
+         ((fut-fib (future i64)) (spawn-fib-future 30))
+         (_workers (spawn-fib-workers me (list 1 2 3 4) 30 nil))
+         (total (collect-results 4 0))
+         (fut-val (await-opt-future fut-fib))
+         (combine (lambda ((a i64) (b i64)) -> i64 (+ a b)))
+         (grand-total (combine total fut-val))
+         ;; Promote 1 MiB binary once to off-heap atomic ref-counted SHARED_BIN,
+         ;; then fan out with packed f32-vec/u8-vec to 2 OS-thread actors (zero copies!).
+         (big (dbl-str "ALIEN001" 17))
+         (_p (send me big))
+         (sb (recv))
+         (fv (f32-vec-from-list (list (f64 1) (f64 2) (f64 3) (f64 4))))
+         (uv (u8-vec-from-list '(65 76 73 69 78)))
+         ((w1 WorkerPid) (spawn echo-bin (list me)))
+         ((w2 WorkerPid) (spawn echo-bin (list me))))
+    (send w1 (BinBatch sb fv uv))
+    (send w2 (BinBatch sb fv uv))
+    (let* ((r1 (recv-echo))
+           (r2 (recv-echo))
+           (b1 (at r1 2))
+           (b2 (at r2 2))
+           (fv1 (at r1 3))
+           (uv1 (at r1 4)))
+      (vec 'actors-ok
+           (vec 4 total grand-total)
+           (vec (at r1 0)
+                (eq sb b1)
+                (eq b1 b2)
+                (f64->int (f32-vec-sum fv1))
+                (u8-vec-sum uv1))))))

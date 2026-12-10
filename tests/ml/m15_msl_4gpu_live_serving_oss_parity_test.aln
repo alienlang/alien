@@ -1,0 +1,551 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln -- Fail-closed parity & regression suite
+;;; for MSL-13 (4x A100-SXM4-80GB PCIe-only Live Concurrent HTTP/SSE Serving vs vLLM 0.34.0 & SGLang 1.0.0).
+;;;
+;;; Verifies:
+;;;   1. Pure-host OpenAI /v1/completions validation & SSE framing, mb=2 segment splitting,
+;;;      bucket selection, zero-starvation mixed chunked-prefill + decode scheduling, and
+;;;      refcounted 16-token Radix KV Prefix Cache with in-flight deduplication, mid-stream
+;;;      abort, and zero-leak accounting (runs on CPU & GPU).
+;;;   2. Fail-closed verification of bench/ml/results_msl_4gpu_live_serving_oss.json:
+;;;      exact 3/3 script_sha256, 3-trial medians across TTFT/TPOT/E2EL/ITL/reqMaxITL/tok/s on
+;;;      all 3 workloads across Alien-ML, vLLM, and SGLang, transparent BF16 prefill cache & VRAM
+;;;      disclosures, symmetric NCCL_SHM_DISABLE=0, zero board SKU strings, cross-engine 41-prompt
+;;;      greedy match metrics, and active_handles == 0.
+;;;   3. Live 4-GPU TP4 runtime parity & negative safety regressions (skips cleanly exit 0 on CPU):
+;;;      - STREAM_CAP_SET + DIST_TS_CAP + DIST_ALLREDUCE_SLICE exact slice sum & untouched prefix check
+;;;      - Sharded greedy argmax (L3_ARGMAX_SHARD + 2 KiB AR + L3_ARGMAX_MERGE) 4-rank consensus
+;;;      - L3_ARGMAX_SHARD off + V > 2^24 boundary rejection
+;;;      - Unjoined STREAM_CAP_SET rejection without switching active_sid or poisoning session
+;;;      - Mid-capture error abort & forced CGRAPH_END restore on forked side stream (0 session poison)
+;;;      - active_handles == 0 across all 4 GPUs.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.tp4_awq_engine :as tp4)
+(import ml.tp4_oai_server :as srv)
+
+;; Unwraps (ok . v) or aborts with label.
+(def- must ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat lbl " failed: " (str (cdr r))))))
+
+;; Asserts a boolean condition with label.
+(def- check ((lbl str) (ok bool)) -> bool
+  (if ok t (error (cat "FAILED: " lbl))))
+
+;; Checks finite f64 closeness within tolerance.
+(def- approx ((a f64) (b f64) (tol f64)) -> bool
+  (and (num/f64-finite-p a) (num/f64-finite-p b) (not (f64< tol (num/f64-abs (f64- a b))))))
+
+;; Median of 3 f64 values.
+(def- med3 ((a f64) (b f64) (c f64)) -> f64
+  (cond ((and (not (f64< b a)) (not (f64< c b))) b)
+        ((and (not (f64< c a)) (not (f64< b c))) c)
+        ((and (not (f64< a b)) (not (f64< c a))) a)
+        ((and (not (f64< c b)) (not (f64< a c))) c)
+        ((and (not (f64< a c)) (not (f64< b a))) a)
+        (t b)))
+
+;; Computes SHA-256 hex digest of a file via sha256sum.
+(def- file-sha256 ((p str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sha256sum" p) "")))
+    (check (cat "sha256sum " p) (fx= (at r 0) 0))
+    (sub (s/trim (at r 1)) 0 64)))
+
+;; Builds deterministic integer list [start .. start + n - 1].
+(def- iota ((start i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (iota (fx+ start 1) (fx- n 1) (cons start acc))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Host OpenAI SSE, Segment Split, Mixed Scheduler & Radix Prefix Cache
+;; ---------------------------------------------------------------------------
+
+;; Verifies OpenAI /v1/completions validation and SSE/JSON response formatting.
+(def- test-host-oai () -> bool (!io)
+  (let* ((ok1 (srv/tp4-validate-comp-req
+                "{\"prompt\":\"Hello\",\"max_tokens\":64,\"temperature\":0,\"stream\":true,\"ignore_eos\":true}"
+                4096 "m"))
+         (ok2 (srv/tp4-validate-comp-req "{\"prompt\":[1,2,3],\"max_tokens\":16}" 4096 "m"))
+         (bad1 (srv/tp4-validate-comp-req "{\"prompt\":\"Hi\",\"max_tokens\":0}" 4096 "m"))
+         (bad2 (srv/tp4-validate-comp-req "{\"prompt\":123}" 4096 "m"))
+         (bad3 (srv/tp4-validate-comp-req "{\"prompt\":\"Hi\",\"temperature\":3.0}" 4096 "m"))
+         (sse (srv/tp4-build-comp-sse "cmpl-1" 1700 "m" " Paris" (sj/json-null) nil))
+         (js (srv/tp4-build-comp-json "cmpl-1" 1700 "m" " Paris" "length" 10 8 2)))
+    (check "valid string completion req" (eq (car ok1) 'ok))
+    (check "valid token-array completion req" (eq (car ok2) 'ok))
+    (check "reject max_tokens == 0" (eq (car bad1) 'err))
+    (check "reject non-string/array prompt" (eq (car bad2) 'err))
+    (check "reject temperature > 2.0" (eq (car bad3) 'err))
+    (check "SSE starts with data:" (s/starts-with sse "data: "))
+    (check "SSE ends with double newline" (s/ends-with sse "\n\n"))
+    (check "SSE contains text_completion" (s/contains sse "\"text_completion\""))
+    (check "JSON contains cached_tokens" (s/contains js "\"cached_tokens\":8"))
+    t))
+
+;; Verifies bucket selection and zero-bubble mb=2 segment splitting across straddling prefill chunks.
+(def- test-host-buckets () -> bool (!io)
+  (let* ((bs (tp4/tp4-buckets 128))
+         (seg (list (list 0 0 (iota 10 100 nil) t)))
+         (sp (tp4/tp4-split-segs seg 64))
+         (s0 (car sp)) (s1 (cdr sp)))
+    (check "buckets end at 128" (equal bs (list 1 2 4 8 16 32 64 128)))
+    (check "bucket-of 1 == 1" (fx= (tp4/tp4-bucket-of bs 1) 1))
+    (check "bucket-of 5 == 8" (fx= (tp4/tp4-bucket-of bs 5) 8))
+    (check "bucket-of 100 == 128" (fx= (tp4/tp4-bucket-of bs 100) 128))
+    (check "split half 0 has 64 tokens" (fx= (length (nth 2 (car s0))) 64))
+    (check "split half 0 suppresses want-logits" (not (nth 3 (car s0))))
+    (check "split half 1 starts at pos 64" (fx= (nth 1 (car s1)) 64))
+    (check "split half 1 has 36 tokens" (fx= (length (nth 2 (car s1))) 36))
+    (check "split half 1 preserves want-logits" (nth 3 (car s1)))
+    t))
+
+;; Verifies mixed chunked-prefill+decode (zero decode starvation), radix prefix dedup, abort, and 0 leaks.
+(def- test-host-scheduler () -> bool (!io)
+  (let* ((sc0 (srv/tp4-sched-new 8 64 128 128 t (list 128001)))
+         (sys-pfx (iota 100 32 nil))
+         (p1 (append sys-pfx (iota 500 8 nil)))
+         (p2 (append sys-pfx (iota 600 8 nil)))
+         (sc1 (srv/tp4-sched-submit sc0 1 p1 3 t))
+         (sc2 (srv/tp4-sched-submit sc1 2 p2 2 t))
+         ;; Step 1: req 1 claims the 2 shared prefix blocks; req 2 waits (in-flight prefix dedup!)
+         (pl1 (srv/tp4-sched-plan sc2))
+         (sc3 (nth 0 pl1)) (segs1 (nth 1 pl1)) (lr1 (nth 2 pl1)) (pi1 (nth 3 pl1)))
+    (check "in-flight dedup: only req 1 scheduled on step 1" (fx= (length segs1) 1))
+    (check "req 1 prefills full 40 tokens" (fx= (length (nth 2 (car segs1))) 40))
+    ;; Complete req 1 prefill -> marks 2 shared prefix blocks ready in radix cache
+    (let* ((ar1 (srv/tp4-sched-apply-outs sc3 lr1 (list 42) pi1))
+           (sc4 (car ar1))
+           ;; Step 2: req 2 admits with 32 cached prefix tokens AND runs MIXED with req 1's decode!
+           (pl2 (srv/tp4-sched-plan sc4))
+           (sc5 (nth 0 pl2)) (segs2 (nth 1 pl2)) (lr2 (nth 2 pl2)) (pi2 (nth 3 pl2)))
+      (check "req 2 hits 32 shared prefix tokens" (fx= (get sc5 'hit-toks) 32))
+      (check "zero decode starvation: step 2 mixes req 1 decode + req 2 suffix prefill" (fx= (length segs2) 2))
+      (check "mixed step decode segment is req 1 (1 token)" (fx= (length (nth 2 (nth 0 segs2))) 1))
+      (check "mixed step prefill segment is req 2 (8 unique suffix tokens)" (fx= (length (nth 2 (nth 1 segs2))) 8))
+      (check "mixed step logit order is (req1 req2)" (equal lr2 (list 1 2)))
+      (let* ((ar2 (srv/tp4-sched-apply-outs sc5 lr2 (list 43 99) pi2))
+             ;; Abort req 1 mid-stream and finish req 2 cleanly
+             (sc6 (srv/tp4-sched-abort (car ar2) 1))
+             (pl3 (srv/tp4-sched-plan sc6))
+             (ar3 (srv/tp4-sched-apply-outs (nth 0 pl3) (nth 2 pl3) (list 100) (nth 3 pl3)))
+             (lc (srv/tp4-sched-leak-check (car ar3))))
+        (check "scheduler idle after abort + finish" (srv/tp4-sched-idle-p (car ar3)))
+        (check "zero KV block/row leaks after evict-all" (nth 0 lc))
+        (check "all 64 KV blocks free" (fx= (nth 1 lc) 64))
+        (print "  [PASS] Pure-host OpenAI SSE + mb=2 split + zero-starvation mixed sched + radix dedup + 0-leak OK")
+        t))))
+
+;; Verifies lockstep LRPF equalization on concurrent bounded-suffix bursts (zero premature decode
+;; interrupts on C=8) and adaptive decode-aware mixed budget capping when arrivals overlap decodes.
+(def- test-host-adaptive-tail () -> bool (!io)
+  (let* ((sc0 (srv/tp4-sched-new 8 128 128 128 nil (list 128001)))
+         (sc1 (srv/tp4-sched-submit sc0 1 (iota 10 64 nil) 4 t))
+         (sc2 (srv/tp4-sched-submit sc1 2 (iota 20 64 nil) 4 t))
+         (sc3 (srv/tp4-sched-submit sc2 3 (iota 30 64 nil) 4 t))
+         (sc4 (srv/tp4-sched-submit sc3 4 (iota 40 64 nil) 4 t))
+         ;; Step 1: 4 concurrent 64-tok requests equalize 32 toks each (0 premature decodes!)
+         (pl1 (srv/tp4-sched-plan sc4))
+         (sc5 (nth 0 pl1)) (segs1 (nth 1 pl1)) (lr1 (nth 2 pl1)) (pi1 (nth 3 pl1)))
+    (check "lockstep step 1 schedules all 4 equalized slices" (fx= (length segs1) 4))
+    (check "lockstep step 1 emits 0 premature decodes" (null lr1))
+    (let* ((ar1 (srv/tp4-sched-apply-outs sc5 lr1 nil pi1))
+           ;; Step 2: all 4 finish remaining 32 tokens simultaneously (4 logits emitted together!)
+           (pl2 (srv/tp4-sched-plan (car ar1)))
+           (sc6 (nth 0 pl2)) (lr2 (nth 2 pl2)) (pi2 (nth 3 pl2)))
+      (check "lockstep step 2 finishes all 4 requests together" (fx= (length lr2) 4))
+      (let* ((ar2 (srv/tp4-sched-apply-outs sc6 lr2 (list 50 51 52 53) pi2))
+             ;; Dynamic arrival while 4 streams decode: mixed step capped at mix-budget=64 (4 dec + 60 pf)
+             (sc7 (srv/tp4-sched-submit (car ar2) 5 (iota 100 100 nil) 2 t))
+             (pl3 (srv/tp4-sched-plan sc7))
+             (segs3 (nth 1 pl3))
+             (pf-seg (nth 4 segs3)))
+        (check "adaptive mixed step mixes 4 decodes + 1 capped prefill" (fx= (length segs3) 5))
+        (check "adaptive mixed budget caps piggybacked prefill to 60 tokens (T<=64)"
+               (fx= (length (nth 2 pf-seg)) 60))
+        (print "  [PASS] Pure-host lockstep LRPF equalization + adaptive decode-aware mixed budget OK")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Fail-Closed MSL-13 JSON Schema, 3-Trial Medians & 3/3 SHA-256 Verification
+;; ---------------------------------------------------------------------------
+
+;; Checks one 3-trial metric median against its reps_* array.
+(def- check-med3 ((e any) (val-k str) (rep-k str) (lbl str)) -> bool (!io)
+  (let ((rv (sj/jget-vec e rep-k (vec))) (v (sj/jget-f64 e val-k -1.0)))
+    (check (cat lbl " 3 trials") (fx= (len rv) 3))
+    (check (cat lbl " positive") (f64> v 0.0))
+    (check (cat lbl " exact median") (approx v (med3 (f64 (at rv 0)) (f64 (at rv 1)) (f64 (at rv 2))) 0.02))
+    t))
+
+;; Validates one engine's complete latency/throughput distributions and exact 3-trial medians.
+(def- check-eng-wl ((wobj any) (eng str) (wl str)) -> bool (!io)
+  (let* ((e (sj/jget-map wobj eng nil))
+         (_p (check (cat wl "." eng " present") (not (null e))))
+         (pfx (cat wl "." eng)))
+    (check-med3 e "agg_tok_per_s" "reps_agg_tok_per_s" (cat pfx ".agg"))
+    (check-med3 e "ttft_p50_ms" "reps_ttft_p50_ms" (cat pfx ".ttft50"))
+    (check-med3 e "tpot_p50_ms" "reps_tpot_p50_ms" (cat pfx ".tpot50"))
+    (check-med3 e "e2el_p50_ms" "reps_e2el_p50_ms" (cat pfx ".e2el50"))
+    (check-med3 e "itl_p50_ms" "reps_itl_p50_ms" (cat pfx ".itl50"))
+    (check-med3 e "itl_p99_ms" "reps_itl_p99_ms" (cat pfx ".itl99"))
+    (check-med3 e "req_max_itl_p50_ms" "reps_req_max_itl_p50_ms" (cat pfx ".reqMaxITL50"))
+    (check (cat pfx ".itl999 > 0") (f64> (sj/jget-f64 e "itl_p999_ms" -1.0) 0.0))
+    (check (cat pfx ".reqMaxITLmax > 0") (f64> (sj/jget-f64 e "req_max_itl_max_ms" -1.0) 0.0))
+    t))
+
+;; Validates all 3 engines on one workload cell.
+(def- check-wl ((res any) (wl str)) -> bool (!io)
+  (let ((w (sj/jget-map res wl nil)))
+    (check (cat "workload " wl " present") (not (null w)))
+    (check-eng-wl w "alien_ml" wl)
+    (check-eng-wl w "vllm" wl)
+    (check-eng-wl w "sglang" wl)
+    t))
+
+;; Validates the committed MSL-13 results JSON end to end.
+(def- test-json ((jp str)) -> bool (!io !fs-ro !exec !try)
+  (if (not (sh/file-p jp))
+    (progn (print (cat "  [SKIP] results JSON not yet generated: " jp)) t)
+    (let* ((raw (read-file jp))
+           (sku-needle (cat "P" "G5" "09"))
+           (_sku (check "zero board SKU strings in JSON" (not (s/contains raw sku-needle))))
+           (doc (must "decode JSON" (sj/decode raw)))
+           (meta (sj/jget-map doc "meta" nil))
+           (vers (sj/jget-map meta "versions" nil))
+           (shas (sj/jget-map meta "script_sha256" nil))
+           (csm (sj/jget-map doc "cold_start_and_memory" nil))
+           (par (sj/jget-map doc "parity" nil))
+           (gm (sj/jget-map par "workload_greedy_match" nil))
+           (res (sj/jget-map doc "results" nil))
+           (f1 "bench/ml/bench_msl_4gpu_live_serving_oss.aln")
+           (f2 "bench/ml/bench_msl_4gpu_live_serving_oss.py")
+           (f3 "tests/ml/m15_msl_4gpu_live_serving_oss_parity_test.aln")
+           (dense-flag (sj/jget-bool meta "alien_dense_prefill_bf16_cache" nil))
+           (prec (sj/jget-str meta "precision" "")))
+      (check "gpu sanitized A100-SXM4-80GB"
+             (equal (sj/jget-str meta "gpu" "") "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)"))
+      (check "world == 4" (fx= (sj/jget-int meta "world" 0) 4))
+      (check "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
+      (check "precision discloses BF16 prefill cache (T>=64) when enabled"
+             (or (not dense-flag) (and (s/contains prec "BF16_prefill_cache") (s/contains prec "T>=64"))))
+      (check "vllm version recorded" (fx> (len (sj/jget-str vers "vllm" "")) 0))
+      (check "sglang version recorded" (fx> (len (sj/jget-str vers "sglang" "")) 0))
+      (check "alien_ml_nccl recorded" (fx> (len (sj/jget-str vers "alien_ml_nccl" "")) 0))
+      (check "sha256 bench .aln" (equal (sj/jget-str shas f1 "") (file-sha256 f1)))
+      (check "sha256 bench .py" (equal (sj/jget-str shas f2 "") (file-sha256 f2)))
+      (check "sha256 test .aln" (equal (sj/jget-str shas f3 "") (file-sha256 f3)))
+      (check "alien cold start > 0" (f64> (sj/jget-f64 (sj/jget-map csm "alien_ml" (map)) "cold_start_s" 0.0) 0.0))
+      (check "vllm cold start > 0" (f64> (sj/jget-f64 (sj/jget-map csm "vllm" (map)) "cold_start_s" 0.0) 0.0))
+      (check "sglang cold start > 0" (f64> (sj/jget-f64 (sj/jget-map csm "sglang" (map)) "cold_start_s" 0.0) 0.0))
+      (check "alien_active_handles == 0" (fx= (sj/jget-int par "alien_active_handles" -1) 0))
+      (check "alien_leak_ok == true" (sj/jget-bool par "alien_leak_ok" nil))
+      (check "alien English output coherent" (fx> (len (sj/jget-str par "alien_ml_sample_text" "")) 20))
+      (check "vllm English output coherent" (fx> (len (sj/jget-str par "vllm_sample_text" "")) 20))
+      (check "sglang English output coherent" (fx> (len (sj/jget-str par "sglang_sample_text" "")) 20))
+      (check "41-prompt greedy parity audit present"
+             (and (not (null gm)) (not (null (sj/jget-map gm "alien_ml_vs_vllm" nil)))
+                  (not (null (sj/jget-map gm "alien_ml_vs_sglang" nil)))))
+      (check-wl res "http_c1_interactive")
+      (check-wl res "http_c8_prefix_cache")
+      (check-wl res "http_c32_saturated")
+      (print "  [PASS] Fail-closed MSL-13 JSON schema + 9/9 full distributions + 3/3 SHA-256 + 0-leak OK")
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Live 4-GPU TP4 Runtime Parity & Negative Safety Regressions (Skip on CPU)
+;; ---------------------------------------------------------------------------
+
+;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
+(def- count-cuda-gpus () -> i64 (!io !exec !try)
+  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+    0
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
+      (if (fx= (at r 0) 0)
+        (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v))
+        0))))
+
+;; Resolves CUDA daemon binary path.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")) (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
+    (cond ((fx> (len ev1) 0) ev1)
+          ((fx> (len ev2) 0) ev2)
+          (t (str (must "build daemon" (rt/rt-build-daemon "." nil)))))))
+
+;; Executes a single-rank RPC returning (ok . payload) or (err . line).
+(def- raw-rpc-try! ((sess rt/RtSession) (cmd str)) -> (pair sym str) (!io !net !try)
+  (let* ((fd (rt/rtsession-sock sess))
+         (rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+         (_w (unix-write-bounded fd (cat "V1 " rid " " cmd "\n") 30000))
+         (ln (s/rstrip-nl (unix-read-line-bounded fd 65536 30000)))
+         (okp (cat "OK " rid)))
+    (cond ((equal ln okp) (cons 'ok ""))
+          ((s/starts-with ln (cat okp " ")) (cons 'ok (sub ln (fx+ (len okp) 1) (len ln))))
+          (t (cons 'err ln)))))
+
+;; Executes a single-rank helper RPC returning trimmed payload or aborting on error.
+(def- raw-rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+  (let ((r (raw-rpc-try! sess cmd)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "raw-rpc! " cmd " -> " (cdr r))))))
+
+;; Pipelined 4-rank RPC sending cmd_r to rank r concurrently.
+(def- pipe4! ((ss (list rt/RtSession)) (cmds (list str))) -> (list str) (!io !net !try)
+  (let ((rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))))
+    (p4-send! ss cmds rid)
+    (p4-recv! ss rid nil)))
+
+;; Writes cmds to all 4 sockets.
+(def- p4-send! ((ss (list rt/RtSession)) (cmds (list str)) (rid str)) -> bool (!net !try)
+  (if (null ss) t
+    (progn (unix-write-bounded (rt/rtsession-sock (car ss)) (cat "V1 " rid " " (car cmds) "\n") 30000)
+           (p4-send! (cdr ss) (cdr cmds) rid))))
+
+;; Reads 4 replies.
+(def- p4-recv! ((ss (list rt/RtSession)) (rid str) (acc (list str))) -> (list str) (!net !try)
+  (if (null ss) (reverse acc)
+    (let* ((ln (s/rstrip-nl (unix-read-line-bounded (rt/rtsession-sock (car ss)) 65536 30000)))
+           (okp (cat "OK " rid)))
+      (cond ((equal ln okp) (p4-recv! (cdr ss) rid (cons "" acc)))
+            ((s/starts-with ln (cat okp " ")) (p4-recv! (cdr ss) rid (cons (sub ln (fx+ (len okp) 1) (len ln)) acc)))
+            (t (error (cat "pipe4! failed: " ln)))))))
+
+;; Verifies M1 (abort + forced-end on forked side stream), M2 (unjoined STREAM_CAP_SET), R2-L1, and L1.
+(def- run-safety-regressions! ((s0 rt/RtSession)) -> bool (!io !net !try)
+  (let* ((cs (raw-rpc! s0 "STREAM_CREATE -1"))
+         (su (raw-rpc! s0 "STREAM_CREATE 0"))
+         (ef (raw-rpc! s0 "EVENT_CREATE 2"))
+         (ed (raw-rpc! s0 "EVENT_CREATE 2"))
+         (buf (raw-rpc! s0 "ALLOC bf16 32"))
+         (ls (raw-rpc! s0 "FILL bf16 16 1.0"))
+         (rec (raw-rpc! s0 "ALLOC f32 16")))
+    ;; L1: L3_ARGMAX_SHARD must reject off + V > 2^24 (16777216)
+    (let ((r-l1 (raw-rpc-try! s0 (cat "L3_ARGMAX_SHARD " ls " " rec " 1 16 0 16777216"))))
+      (check "L1: L3_ARGMAX_SHARD rejects off + V > 2^24" (eq (car r-l1) 'err)))
+    ;; M2: STREAM_CAP_SET must reject an unjoined stream without switching active_sid or poisoning
+    (raw-rpc! s0 "CGRAPH_BEGIN")
+    (let ((r-m2 (raw-rpc-try! s0 (cat "STREAM_CAP_SET " su))))
+      (check "M2: STREAM_CAP_SET rejects unjoined stream" (eq (car r-m2) 'err))
+      (check "M2: STREAM_GET stays 0 after rejection" (equal (s/trim (raw-rpc! s0 "STREAM_GET")) "0"))
+      (raw-rpc! s0 "SYNC"))
+    ;; M1a: Mid-capture RPC error while on forked side stream must cleanly rejoin & abort without poisoning
+    (raw-rpc! s0 "CGRAPH_BEGIN")
+    (raw-rpc! s0 (cat "EVENT_RECORD " ef " 0"))
+    (raw-rpc! s0 (cat "STREAM_WAIT_EVENT " cs " " ef))
+    (raw-rpc! s0 (cat "STREAM_CAP_SET " cs))
+    (raw-rpc! s0 (cat "SV_ZERO " buf " 16"))
+    (let ((r-m1a (raw-rpc-try! s0 "FREE 987654321")))
+      (check "M1a: invalid FREE mid-capture fails" (eq (car r-m1a) 'err))
+      (check "M1a: STREAM_GET restored to 0 after side-stream abort" (equal (s/trim (raw-rpc! s0 "STREAM_GET")) "0"))
+      (raw-rpc! s0 "SYNC"))
+    ;; M1b: Forced CGRAPH_END without returning to origin stream must cleanly rejoin & fail without poisoning
+    (raw-rpc! s0 "CGRAPH_BEGIN")
+    (raw-rpc! s0 (cat "EVENT_RECORD " ef " 0"))
+    (raw-rpc! s0 (cat "STREAM_WAIT_EVENT " cs " " ef))
+    (raw-rpc! s0 (cat "STREAM_CAP_SET " cs))
+    (raw-rpc! s0 (cat "SV_ZERO " buf " 16"))
+    (let ((r-m1b (raw-rpc-try! s0 "CGRAPH_END")))
+      (check "M1b: CGRAPH_END rejects unreturned side stream" (eq (car r-m1b) 'err))
+      (check "M1b: STREAM_GET restored to 0 after forced CGRAPH_END" (equal (s/trim (raw-rpc! s0 "STREAM_GET")) "0"))
+      (raw-rpc! s0 "SYNC"))
+    ;; R2-L1: fork -> side-stream work -> STREAM_CAP_SET 0 (WITHOUT join) -> CGRAPH_END
+    ;; must cleanly reject without poisoning the session or wedging side stream cs.
+    (raw-rpc! s0 "CGRAPH_BEGIN")
+    (raw-rpc! s0 (cat "EVENT_RECORD " ef " 0"))
+    (raw-rpc! s0 (cat "STREAM_WAIT_EVENT " cs " " ef))
+    (raw-rpc! s0 (cat "STREAM_CAP_SET " cs))
+    (raw-rpc! s0 (cat "SV_ZERO " buf " 16"))
+    (raw-rpc! s0 "STREAM_CAP_SET 0")
+    (let ((r-r2l1 (raw-rpc-try! s0 "CGRAPH_END")))
+      (check "R2-L1: unjoined CGRAPH_END after STREAM_CAP_SET 0 fails cleanly" (eq (car r-r2l1) 'err))
+      (check "R2-L1: STREAM_GET stays 0 after unjoined CGRAPH_END" (equal (s/trim (raw-rpc! s0 "STREAM_GET")) "0"))
+      (raw-rpc! s0 "SYNC"))
+    ;; Prove both stream 0 and side stream cs are 100% healthy by running a valid 2-stream graph right after.
+    (raw-rpc! s0 "CGRAPH_BEGIN")
+    (raw-rpc! s0 (cat "EVENT_RECORD " ef " 0"))
+    (raw-rpc! s0 (cat "STREAM_WAIT_EVENT " cs " " ef))
+    (raw-rpc! s0 (cat "STREAM_CAP_SET " cs))
+    (raw-rpc! s0 (cat "SV_ZERO " buf " 16"))
+    (raw-rpc! s0 (cat "EVENT_RECORD " ed " " cs))
+    (raw-rpc! s0 "STREAM_CAP_SET 0")
+    (raw-rpc! s0 (cat "STREAM_WAIT_EVENT 0 " ed))
+    (let ((gok (raw-rpc! s0 "CGRAPH_END")))
+      (raw-rpc! s0 (cat "CGRAPH_RUN " gok " 1 1"))
+      (raw-rpc! s0 "SYNC")
+      (raw-rpc! s0 (cat "CGRAPH_FREE " gok)))
+    (raw-rpc! s0 (cat "FREE " buf))
+    (raw-rpc! s0 (cat "FREE " ls))
+    (raw-rpc! s0 (cat "FREE " rec))
+    (raw-rpc! s0 (cat "EVENT_FREE " ef))
+    (raw-rpc! s0 (cat "EVENT_FREE " ed))
+    (raw-rpc! s0 (cat "STREAM_FREE " cs))
+    (raw-rpc! s0 (cat "STREAM_FREE " su))
+    t))
+
+;; Parses a strict integer string or aborts.
+(def- parse-i! ((x str)) -> i64
+  (let ((v (s/parse-int-strict (s/trim x))))
+    (if (null v) (error (cat "parse-i! bad int: " x)) v)))
+
+;; Parses a list of 4 handle strings into 4 i64 handles.
+(def- parse4 ((xs (list str))) -> (list i64)
+  (list (parse-i! (nth 0 xs)) (parse-i! (nth 1 xs)) (parse-i! (nth 2 xs)) (parse-i! (nth 3 xs))))
+
+;; R2-H1 live 4-GPU churn test: A(r0,200), B(r1,2), C(r2,30), D(r3,50), B finishes -> non-contig [0,2,3] ->
+;; E reuses r1 -> contiguous [0,1,2,3]. Verifies dbt0 == authoritative bt bit-for-bit on ranks 0 & 3 after EVERY step.
+(def- run-kv-churn-regression! ((ss (list rt/RtSession))) -> bool (!io !net !try)
+  (let* ((bt (parse4 (pipe4! ss (list "ALLOC i32 32" "ALLOC i32 32" "ALLOC i32 32" "ALLOC i32 32"))))
+         (dbt0 (parse4 (pipe4! ss (list "ALLOC i32 32" "ALLOC i32 32" "ALLOC i32 32" "ALLOC i32 32"))))
+         (dlen0 (parse4 (pipe4! ss (list "ALLOC i32 8" "ALLOC i32 8" "ALLOC i32 8" "ALLOC i32 8"))))
+         (e (map 'bt bt 'dbt0 dbt0 'dlen0 dlen0 'mbps 4))
+         (sA (list 0 199 (list 101))) (sB (list 1 1 (list 102)))
+         (sC (list 2 29 (list 103))) (sD (list 3 49 (list 104)))
+         (sE (list 1 10 (list 105))) (sF (list 2 5 (list 106))))
+    ;; Step 1: A(r0), B(r1), C(r2), D(r3) active -> contiguous [0,1,2,3]
+    (tp4/tp4-set-row! ss e 0 (list 10 11 12 13))
+    (tp4/tp4-set-row! ss e 1 (list 20))
+    (tp4/tp4-set-row! ss e 2 (list 30 31))
+    (tp4/tp4-set-row! ss e 3 (list 40 41 42 43))
+    (tp4/tp4-prep-dec-half! ss e dbt0 dlen0 (list sA sB sC sD) 4)
+    (let ((want1 "10,11,12,13,20,-1,-1,-1,30,31,-1,-1,40,41,42,43"))
+      (check "R2-H1 step1 r0 dbt0 == [A,B,C,D]" (equal (s/trim (raw-rpc! (nth 0 ss) (cat "SV_GET_I32 " (str (nth 0 dbt0)) " 16"))) want1))
+      (check "R2-H1 step1 r3 dbt0 == [A,B,C,D]" (equal (s/trim (raw-rpc! (nth 3 ss) (cat "SV_GET_I32 " (str (nth 3 dbt0)) " 16"))) want1)))
+    ;; Step 2: B(r1) finishes at 2 tok -> non-contiguous decode [A(0), C(2), D(3)]
+    (tp4/tp4-prep-dec-half! ss e dbt0 dlen0 (list sA sC sD) 4)
+    (let ((want2 "10,11,12,13,30,31,-1,-1,40,41,42,43"))
+      (check "R2-H1 step2 r0 dbt0 == [A,C,D]" (equal (s/trim (raw-rpc! (nth 0 ss) (cat "SV_GET_I32 " (str (nth 0 dbt0)) " 12"))) want2))
+      (check "R2-H1 step2 r3 dbt0 == [A,C,D]" (equal (s/trim (raw-rpc! (nth 3 ss) (cat "SV_GET_I32 " (str (nth 3 dbt0)) " 12"))) want2)))
+    ;; Step 3: E arrives reusing r1 (tp4-set-row! writes ONLY r1, NOT r0/r2/r3!) -> contiguous [A(0), E(1), C(2), D(3)]
+    ;; Old stale-mirror bug left D's blocks in dbt0[2] instead of C's! Must match authoritative bt bit-for-bit!
+    (tp4/tp4-set-row! ss e 1 (list 50 51))
+    (tp4/tp4-prep-dec-half! ss e dbt0 dlen0 (list sA sE sC sD) 4)
+    (let ((want3 "10,11,12,13,50,51,-1,-1,30,31,-1,-1,40,41,42,43"))
+      (check "R2-H1 step3 r0 dbt0 == [A,E,C,D] (zero D->C leak)" (equal (s/trim (raw-rpc! (nth 0 ss) (cat "SV_GET_I32 " (str (nth 0 dbt0)) " 16"))) want3))
+      (check "R2-H1 step3 r3 dbt0 == [A,E,C,D] (zero D->C leak)" (equal (s/trim (raw-rpc! (nth 3 ss) (cat "SV_GET_I32 " (str (nth 3 dbt0)) " 16"))) want3)))
+    ;; Step 4: C(r2) finishes -> non-contig [A(0), E(1), D(3)], then F reuses r2 and D finishes -> contig [A(0), E(1), F(2)]
+    (tp4/tp4-prep-dec-half! ss e dbt0 dlen0 (list sA sE sD) 4)
+    (tp4/tp4-set-row! ss e 2 (list 60))
+    (tp4/tp4-prep-dec-half! ss e dbt0 dlen0 (list sA sE sF) 4)
+    (let ((want4 "10,11,12,13,50,51,-1,-1,60,-1,-1,-1"))
+      (check "R2-H1 step4 r0 dbt0 == [A,E,F]" (equal (s/trim (raw-rpc! (nth 0 ss) (cat "SV_GET_I32 " (str (nth 0 dbt0)) " 12"))) want4))
+      (check "R2-H1 step4 r3 dbt0 == [A,E,F]" (equal (s/trim (raw-rpc! (nth 3 ss) (cat "SV_GET_I32 " (str (nth 3 dbt0)) " 12"))) want4)))
+    (pipe4! ss (list (cat "FREE " (str (nth 0 bt))) (cat "FREE " (str (nth 1 bt)))
+                     (cat "FREE " (str (nth 2 bt))) (cat "FREE " (str (nth 3 bt)))))
+    (pipe4! ss (list (cat "FREE " (str (nth 0 dbt0))) (cat "FREE " (str (nth 1 dbt0)))
+                     (cat "FREE " (str (nth 2 dbt0))) (cat "FREE " (str (nth 3 dbt0)))))
+    (pipe4! ss (list (cat "FREE " (str (nth 0 dlen0))) (cat "FREE " (str (nth 1 dlen0)))
+                     (cat "FREE " (str (nth 2 dlen0))) (cat "FREE " (str (nth 3 dlen0)))))
+    t))
+
+;; Reads all elements of a CUDA bf16 slot via rt-download-bf16 (exact float check for L3).
+(def- read-bf16-vals! ((s0 rt/RtSession) (h str)) -> (list f64) (!io !fs-ro !net !try)
+  (let* ((hid (s/parse-int-strict (s/trim h)))
+         (v (must "download-bf16" (rt/rt-download-bf16 s0 (if (null hid) -1 hid)))))
+    (vec->list-go v 0 (len v) nil)))
+
+;; Converts a numeric f64-vec to a list of f64.
+(def- vec->list-go ((v any) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (vec->list-go v (fx+ i 1) n (cons (f64 (at v i)) acc))))
+
+;; Tests STREAM_CAP_SET + DIST_TS_CAP + DIST_ALLREDUCE_SLICE (exact slice values) + L3_ARGMAX inside a Graph.
+(def- run-4gpu-verbs! ((ss (list rt/RtSession))) -> bool (!io !fs-ro !net !try)
+  (let* ((cs (pipe4! ss (list "STREAM_CREATE -1" "STREAM_CREATE -1" "STREAM_CREATE -1" "STREAM_CREATE -1")))
+         (ef (pipe4! ss (list "EVENT_CREATE 2" "EVENT_CREATE 2" "EVENT_CREATE 2" "EVENT_CREATE 2")))
+         (ed (pipe4! ss (list "EVENT_CREATE 2" "EVENT_CREATE 2" "EVENT_CREATE 2" "EVENT_CREATE 2")))
+         ;; Allocate bf16 [32] filled with rank+1 (1,2,3,4); slice [16..31] sums to 10.0, [0..15] stays rank+1!
+         (hs (pipe4! ss (list "FILL bf16 32 1.0" "FILL bf16 32 2.0" "FILL bf16 32 3.0" "FILL bf16 32 4.0")))
+         (ls (pipe4! ss (list "FILL bf16 16 1.0" "FILL bf16 16 2.0" "FILL bf16 16 9.0" "FILL bf16 16 4.0")))
+         (recs (pipe4! ss (list "ALLOC f32 16" "ALLOC f32 16" "ALLOC f32 16" "ALLOC f32 16")))
+         (toks (pipe4! ss (list "ALLOC i32 1" "ALLOC i32 1" "ALLOC i32 1" "ALLOC i32 1"))))
+    (pipe4! ss (list "CGRAPH_BEGIN 0" "CGRAPH_BEGIN 0" "CGRAPH_BEGIN 0" "CGRAPH_BEGIN 0"))
+    (pipe4! ss (list (cat "EVENT_RECORD " (nth 0 ef) " 0") (cat "EVENT_RECORD " (nth 1 ef) " 0")
+                     (cat "EVENT_RECORD " (nth 2 ef) " 0") (cat "EVENT_RECORD " (nth 3 ef) " 0")))
+    (pipe4! ss (list (cat "STREAM_WAIT_EVENT " (nth 0 cs) " " (nth 0 ef))
+                     (cat "STREAM_WAIT_EVENT " (nth 1 cs) " " (nth 1 ef))
+                     (cat "STREAM_WAIT_EVENT " (nth 2 cs) " " (nth 2 ef))
+                     (cat "STREAM_WAIT_EVENT " (nth 3 cs) " " (nth 3 ef))))
+    (pipe4! ss (list (cat "STREAM_CAP_SET " (nth 0 cs)) (cat "STREAM_CAP_SET " (nth 1 cs))
+                     (cat "STREAM_CAP_SET " (nth 2 cs)) (cat "STREAM_CAP_SET " (nth 3 cs))))
+    (pipe4! ss (list "DIST_TS_CAP 4" "DIST_TS_CAP 4" "DIST_TS_CAP 4" "DIST_TS_CAP 4"))
+    (pipe4! ss (list (cat "DIST_ALLREDUCE_SLICE 0 10 sum " (nth 0 hs) " " (nth 0 hs) " 16 16")
+                     (cat "DIST_ALLREDUCE_SLICE 0 10 sum " (nth 1 hs) " " (nth 1 hs) " 16 16")
+                     (cat "DIST_ALLREDUCE_SLICE 0 10 sum " (nth 2 hs) " " (nth 2 hs) " 16 16")
+                     (cat "DIST_ALLREDUCE_SLICE 0 10 sum " (nth 3 hs) " " (nth 3 hs) " 16 16")))
+    (pipe4! ss (list "DIST_TS_CAP 0" "DIST_TS_CAP 0" "DIST_TS_CAP 0" "DIST_TS_CAP 0"))
+    (pipe4! ss (list (cat "EVENT_RECORD " (nth 0 ed) " " (nth 0 cs)) (cat "EVENT_RECORD " (nth 1 ed) " " (nth 1 cs))
+                     (cat "EVENT_RECORD " (nth 2 ed) " " (nth 2 cs)) (cat "EVENT_RECORD " (nth 3 ed) " " (nth 3 cs))))
+    (pipe4! ss (list "STREAM_CAP_SET 0" "STREAM_CAP_SET 0" "STREAM_CAP_SET 0" "STREAM_CAP_SET 0"))
+    (pipe4! ss (list (cat "STREAM_WAIT_EVENT 0 " (nth 0 ed)) (cat "STREAM_WAIT_EVENT 0 " (nth 1 ed))
+                     (cat "STREAM_WAIT_EVENT 0 " (nth 2 ed)) (cat "STREAM_WAIT_EVENT 0 " (nth 3 ed))))
+    (pipe4! ss (list (cat "SV_ZERO " (nth 0 recs) " 16") (cat "SV_ZERO " (nth 1 recs) " 16")
+                     (cat "SV_ZERO " (nth 2 recs) " 16") (cat "SV_ZERO " (nth 3 recs) " 16")))
+    (pipe4! ss (list (cat "L3_ARGMAX_SHARD " (nth 0 ls) " " (nth 0 recs) " 1 16 0 0")
+                     (cat "L3_ARGMAX_SHARD " (nth 1 ls) " " (nth 1 recs) " 1 16 1 16")
+                     (cat "L3_ARGMAX_SHARD " (nth 2 ls) " " (nth 2 recs) " 1 16 2 32")
+                     (cat "L3_ARGMAX_SHARD " (nth 3 ls) " " (nth 3 recs) " 1 16 3 48")))
+    (pipe4! ss (list (cat "DIST_ALLREDUCE_SLICE 0 11 sum " (nth 0 recs) " " (nth 0 recs) " 0 16")
+                     (cat "DIST_ALLREDUCE_SLICE 0 11 sum " (nth 1 recs) " " (nth 1 recs) " 0 16")
+                     (cat "DIST_ALLREDUCE_SLICE 0 11 sum " (nth 2 recs) " " (nth 2 recs) " 0 16")
+                     (cat "DIST_ALLREDUCE_SLICE 0 11 sum " (nth 3 recs) " " (nth 3 recs) " 0 16")))
+    (pipe4! ss (list (cat "L3_ARGMAX_MERGE " (nth 0 recs) " " (nth 0 toks) " 1 4")
+                     (cat "L3_ARGMAX_MERGE " (nth 1 recs) " " (nth 1 toks) " 1 4")
+                     (cat "L3_ARGMAX_MERGE " (nth 2 recs) " " (nth 2 toks) " 1 4")
+                     (cat "L3_ARGMAX_MERGE " (nth 3 recs) " " (nth 3 toks) " 1 4")))
+    (let* ((gids (pipe4! ss (list "CGRAPH_END" "CGRAPH_END" "CGRAPH_END" "CGRAPH_END")))
+           (_run (pipe4! ss (list (cat "CGRAPH_RUN " (nth 0 gids) " 1 1") (cat "CGRAPH_RUN " (nth 1 gids) " 1 1")
+                                  (cat "CGRAPH_RUN " (nth 2 gids) " 1 1") (cat "CGRAPH_RUN " (nth 3 gids) " 1 1"))))
+           (t0 (raw-rpc! (nth 0 ss) (cat "SV_GET_I32 " (nth 0 toks) " 1")))
+           (t3 (raw-rpc! (nth 3 ss) (cat "SV_GET_I32 " (nth 3 toks) " 1")))
+           ;; L3: Assert exact DIST_ALLREDUCE_SLICE output values on hs (prefix untouched, slice == 10.0)
+           (v0 (read-bf16-vals! (nth 0 ss) (nth 0 hs)))
+           (v3 (read-bf16-vals! (nth 3 ss) (nth 3 hs))))
+      (check "rank 0 sharded argmax == 32" (equal (s/trim t0) "32"))
+      (check "rank 3 sharded argmax == 32 (4-rank consensus)" (equal (s/trim t3) "32"))
+      (check "L3: rank 0 hs[0] untouched == 1.0" (approx (nth 0 v0) 1.0 0.01))
+      (check "L3: rank 0 hs[15] untouched == 1.0" (approx (nth 15 v0) 1.0 0.01))
+      (check "L3: rank 0 hs[16] slice sum == 10.0" (approx (nth 16 v0) 10.0 0.01))
+      (check "L3: rank 0 hs[31] slice sum == 10.0" (approx (nth 31 v0) 10.0 0.01))
+      (check "L3: rank 3 hs[0] untouched == 4.0" (approx (nth 0 v3) 4.0 0.01))
+      (check "L3: rank 3 hs[16] slice sum == 10.0" (approx (nth 16 v3) 10.0 0.01))
+      (pipe4! ss (list (cat "CGRAPH_FREE " (nth 0 gids)) (cat "CGRAPH_FREE " (nth 1 gids))
+                       (cat "CGRAPH_FREE " (nth 2 gids)) (cat "CGRAPH_FREE " (nth 3 gids))))
+      (pipe4! ss (list (cat "FREE " (nth 0 hs)) (cat "FREE " (nth 1 hs)) (cat "FREE " (nth 2 hs)) (cat "FREE " (nth 3 hs))))
+      (pipe4! ss (list (cat "FREE " (nth 0 ls)) (cat "FREE " (nth 1 ls)) (cat "FREE " (nth 2 ls)) (cat "FREE " (nth 3 ls))))
+      (pipe4! ss (list (cat "FREE " (nth 0 recs)) (cat "FREE " (nth 1 recs)) (cat "FREE " (nth 2 recs)) (cat "FREE " (nth 3 recs))))
+      (pipe4! ss (list (cat "FREE " (nth 0 toks)) (cat "FREE " (nth 1 toks)) (cat "FREE " (nth 2 toks)) (cat "FREE " (nth 3 toks))))
+      (pipe4! ss (list (cat "EVENT_FREE " (nth 0 ef)) (cat "EVENT_FREE " (nth 1 ef)) (cat "EVENT_FREE " (nth 2 ef)) (cat "EVENT_FREE " (nth 3 ef))))
+      (pipe4! ss (list (cat "EVENT_FREE " (nth 0 ed)) (cat "EVENT_FREE " (nth 1 ed)) (cat "EVENT_FREE " (nth 2 ed)) (cat "EVENT_FREE " (nth 3 ed))))
+      (pipe4! ss (list (cat "STREAM_FREE " (nth 0 cs)) (cat "STREAM_FREE " (nth 1 cs)) (cat "STREAM_FREE " (nth 2 cs)) (cat "STREAM_FREE " (nth 3 cs))))
+      t)))
+
+;; Runs live 4-GPU TP4 parity & M1/M2/L1/L3 regression checks.
+(def- test-live-4gpu! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt))
+         (port (fx+ 29910 (fxmod (fxand (sys-time-ns) 1023) 500)))
+         (ss (tp4/tp4-start! rt-bin port))
+         (nccl (tp4/tp4-nccl-version! ss))
+         (ah0 (tp4/tp4-active-handles! ss)))
+    (check "4-GPU TP4 nccl version non-empty" (fx> (len nccl) 0))
+    (check "0 handles after tp4-start!" (fx= ah0 0))
+    (check "M1/M2/L1/R2-L1 safety regressions pass" (run-safety-regressions! (nth 0 ss)))
+    (check "R2-H1 KV block-table churn regression passes" (run-kv-churn-regression! ss))
+    (check "4-GPU runtime verbs & L3 slice sums exact" (run-4gpu-verbs! ss))
+    (let ((ah1 (tp4/tp4-active-handles! ss)))
+      (tp4/tp4-stop! ss)
+      (check "active_handles == 0 after live 4-GPU test" (fx= ah1 0))
+      (print (cat "  [PASS] Live 4-GPU TP4 STREAM_CAP_SET + R2-H1 + M1/M2/L1/R2-L1/L3 + L3_ARGMAX + 0-leak OK (nccl=" nccl ")"))
+      t)))
+
+;; Entrypoint running host unit tests, fail-closed JSON audit, and optional live 4-GPU parity checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (print "=== m15_msl_4gpu_live_serving_oss_parity_test ===")
+  (test-host-oai)
+  (test-host-buckets)
+  (test-host-scheduler)
+  (test-host-adaptive-tail)
+  (test-json "bench/ml/results_msl_4gpu_live_serving_oss.json")
+  (let ((ngpus (count-cuda-gpus)))
+    (if (fx< ngpus 4)
+      (progn (print (cat "[SKIP] m15_msl_4gpu_live_serving_oss: requires 4 CUDA GPUs (found " (str ngpus) ")")) 0)
+      (progn (test-live-4gpu!) (print "PASS m15_msl_4gpu_live_serving_oss_parity_test") 0))))

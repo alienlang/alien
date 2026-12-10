@@ -1,0 +1,536 @@
+;;; tests/touch/test_wave3_amev_validation.aln -- Wave 3 AMEV per-kind
+;;; validation parity between pure Alien `codec.aln` and C `am_codec.c`.
+;;;
+;;; Builds raw AMEV v1 byte frames from untyped numeric slots and drives
+;;; `decode-amev-profile` under both `AM_PROFILE_LEGACY_V1` and
+;;; `AM_PROFILE_WAVE3_V1`. Also exercises the new DEEP_LINK canonical route
+;;; grammar (`deep-link-route-valid?`).
+;;;
+;;; Expected to compile and run under `--caps io` (output only).
+
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.codec :as cod)
+(import touch.reconcile :as rec)
+(import touch.app :as app)
+(import result :as res)
+
+;; Encode unsigned 16-bit integer as 2-byte little-endian string.
+(def- wr-u16 ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encode u32 as 4-byte little-endian string.
+(def- wr-u32 ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Encode i64 as 8-byte little-endian two's-complement string.
+(def- wr-i64 ((v i64)) -> str
+  (let* ((lo (fxand v 4294967295))
+         (hi (fxand (fxshr v 32) 4294967295)))
+    (cat (bytes-u32 lo) (bytes-u32 hi))))
+
+;; Encode u8 as a single-byte string.
+(def- wr-u8 ((v i64)) -> str (bytes-byte (fxand v 255)))
+
+;; Build one 44-byte AMEV v1 record header plus str_len bytes of payload.
+;; Caller may pass any numeric slot values to probe the decoder.
+(def- build-rec ((kind i64) (tid i64) (hid i64) (ts i64) (a0 i64)
+                 (a1 i64) (a2 i64) (a3 i64) (a4 i64) (aux i64) (txt str)) -> str
+  (let ((slen (len txt)))
+    (cat (wr-u8 kind)
+      (cat (wr-u8 0)
+        (cat (wr-u16 slen)
+          (cat (wr-u32 tid)
+            (cat (wr-u32 hid)
+              (cat (wr-u32 ts)
+                (cat (wr-i64 a0)
+                  (cat (wr-u32 a1)
+                    (cat (wr-u32 a2)
+                      (cat (wr-u32 a3)
+                        (cat (wr-u32 a4)
+                          (cat (wr-u32 aux) txt))))))))))))))
+
+;; Wrap one or more record byte strings in a Wave 3 AMEV v1 wire frame.
+(def- build-amev ((flags i64) (view-epoch i64) (frame-seq i64) (recs (list str))) -> str
+  (let ((cnt (len recs)))
+    (cat (wr-u32 (p/AM-MAGIC-AMEV))
+      (cat (wr-u16 (p/AM-PROTO-VERSION))
+        (cat (wr-u16 flags)
+          (cat (wr-u32 view-epoch)
+            (cat (wr-u32 frame-seq)
+              (cat (wr-u32 cnt) (bytes-concat recs)))))))))
+
+;; Drive `decode-amev-profile` and compact the result to `Ok` or the status code.
+(def- decode-status ((profile i64) (buf str)) -> i64
+  (match (cod/decode-amev-profile profile buf)
+    ((res/Ok _) 0)
+    ((res/Err e) e)))
+
+;; Assert a single frame decodes to the expected status under one profile.
+;; Prints a one-line diagnostic on mismatch; returns 0 on pass, 1 on fail.
+(def- expect ((label str) (profile i64) (buf str) (want i64)) -> i64 !io
+  (let ((got (decode-status profile buf)))
+    (if (= got want)
+      0
+      (progn
+        (print-err (cat "[FAIL] " label ": profile=" (str profile)
+                        " want=" (str want) " got=" (str got)))
+        1))))
+
+;; One-shot assertion on `deep-link-route-valid?` for a specific route string.
+(def- expect-route ((label str) (s str) (want bool)) -> i64 !io
+  (let ((got (cod/deep-link-route-valid? s)))
+    (if (eq got want)
+      0
+      (progn
+        (print-err (cat "[FAIL] route " label
+                        " want=" (if want "t" "nil") " got=" (if got "t" "nil")))
+        1))))
+
+;; ---------------------------------------------------------------------------
+;; Canonical valid Wave 3 record fixtures. Each returns bytes for a single
+;; event under a view-epoch of 7 and frame-seq 0.
+;; ---------------------------------------------------------------------------
+
+;; SWIPE (11): single-pointer swipe, nonzero target+handler, direction right.
+(def- swipe-ok () -> str
+  (build-amev 0 7 0
+    (list (build-rec 11 101 202 0 800 2 0 7 150 0 ""))))
+
+;; REFRESH (12): pull-to-refresh at exactly the 1024 q4 threshold.
+(def- refresh-ok () -> str
+  (build-amev 0 7 0
+    (list (build-rec 12 55 77 0 1024 0 0 7 0 0 ""))))
+
+;; INSETS (13): global environment sibling of a VIEWPORT in a Wave 3 batch.
+(def- insets-ok () -> str
+  (build-amev 0 7 0
+    (list (build-rec 13 0 0 0 0 48 48 128 0 42 ""))))
+
+;; DEEP_LINK (14): singleton with route path `/foo/bar_1-baz`.
+(def- deep-link-ok () -> str
+  (build-amev 0 7 0
+    (list (build-rec 14 0 0 0 0 0 0 7 0 0 "/foo/bar_1-baz"))))
+
+;; LONG_PRESS (3): pattern-only in wave3; tightened to zero unused slots.
+(def- long-press-ok () -> str
+  (build-amev 0 7 0
+    (list (build-rec 3 101 202 0 0 0 0 7 0 0 ""))))
+
+;; NAV_POP (7): global tightening in wave3; arg1 is resulting depth 0..7.
+(def- nav-pop-ok () -> str
+  (build-amev 0 7 0
+    (list (build-rec 7 0 0 0 0 0 0 7 0 0 ""))))
+
+;; ---------------------------------------------------------------------------
+;; Test groups
+;; ---------------------------------------------------------------------------
+
+;; Wave 3 happy-path acceptance under wave3-v1 profile (profile=1).
+(def- pos-cases () -> i64 !io
+  (+ (expect "SWIPE ok" 1 (swipe-ok) 0)
+    (+ (expect "REFRESH ok" 1 (refresh-ok) 0)
+      (+ (expect "INSETS ok" 1 (insets-ok) 0)
+        (+ (expect "DEEP_LINK ok" 1 (deep-link-ok) 0)
+          (+ (expect "LONG_PRESS ok" 1 (long-press-ok) 0)
+            (expect "NAV_POP ok" 1 (nav-pop-ok) 0)))))))
+
+;; Legacy-v1 must reject every Wave 3-only kind without even per-field checks.
+(def- legacy-rejects () -> i64 !io
+  (+ (expect "legacy rejects SWIPE" 0 (swipe-ok) (p/AM-ERR-INVALID))
+    (+ (expect "legacy rejects REFRESH" 0 (refresh-ok) (p/AM-ERR-INVALID))
+      (+ (expect "legacy rejects INSETS" 0 (insets-ok) (p/AM-ERR-INVALID))
+        (expect "legacy rejects DEEP_LINK" 0 (deep-link-ok) (p/AM-ERR-INVALID))))))
+
+;; Reserved hole 10 is rejected in every profile with AM_ERR_INVALID.
+(def- hole-10 () -> i64 !io
+  (let ((bytes (build-amev 0 7 0
+                 (list (build-rec 10 0 0 0 0 0 0 0 0 0 "")))))
+    (+ (expect "legacy rejects hole 10" 0 bytes (p/AM-ERR-INVALID))
+      (expect "wave3 rejects hole 10" 1 bytes (p/AM-ERR-INVALID)))))
+
+;; Per-field mutations on SWIPE must all fail closed under wave3-v1.
+(def- swipe-bad () -> i64 !io
+  (+ (expect "SWIPE tid=0" 1
+      (build-amev 0 7 0 (list (build-rec 11 0 202 0 800 2 0 7 150 0 "")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "SWIPE hid=0" 1
+        (build-amev 0 7 0 (list (build-rec 11 101 0 0 800 2 0 7 150 0 "")))
+        (p/AM-ERR-INVALID))
+      (+ (expect "SWIPE direction=0" 1
+          (build-amev 0 7 0 (list (build-rec 11 101 202 0 800 0 0 7 150 0 "")))
+          (p/AM-ERR-INVALID))
+        (+ (expect "SWIPE direction=5" 1
+            (build-amev 0 7 0 (list (build-rec 11 101 202 0 800 5 0 7 150 0 "")))
+            (p/AM-ERR-INVALID))
+          (+ (expect "SWIPE amax<768" 1
+              (build-amev 0 7 0 (list (build-rec 11 101 202 0 767 2 0 7 150 0 "")))
+              (p/AM-ERR-INVALID))
+            (+ (expect "SWIPE dominance a<2b" 1
+                (build-amev 0 7 0 (list (build-rec 11 101 202 0 800 2 500 7 150 0 "")))
+                (p/AM-ERR-INVALID))
+              (+ (expect "SWIPE sign mismatch (right with dx<0)" 1
+                  (build-amev 0 7 0 (list (build-rec 11 101 202 0 -800 2 0 7 150 0 "")))
+                  (p/AM-ERR-INVALID))
+                (+ (expect "SWIPE elapsed=0" 1
+                    (build-amev 0 7 0 (list (build-rec 11 101 202 0 800 2 0 7 0 0 "")))
+                    (p/AM-ERR-INVALID))
+                  (+ (expect "SWIPE elapsed=501" 1
+                      (build-amev 0 7 0 (list (build-rec 11 101 202 0 800 2 0 7 501 0 "")))
+                      (p/AM-ERR-INVALID))
+                    (+ (expect "SWIPE nonzero aux" 1
+                        (build-amev 0 7 0 (list (build-rec 11 101 202 0 800 2 0 7 150 1 "")))
+                        (p/AM-ERR-INVALID))
+                      (expect "SWIPE threshold 768+amax>=2b passes" 1
+                        (build-amev 0 7 0 (list (build-rec 11 101 202 0 768 2 384 7 150 0 "")))
+                        0))))))))))))
+
+;; Per-field mutations on REFRESH all fail closed under wave3-v1.
+(def- refresh-bad () -> i64 !io
+  (+ (expect "REFRESH tid=0" 1
+      (build-amev 0 7 0 (list (build-rec 12 0 77 0 1024 0 0 7 0 0 "")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "REFRESH hid=0" 1
+        (build-amev 0 7 0 (list (build-rec 12 55 0 0 1024 0 0 7 0 0 "")))
+        (p/AM-ERR-INVALID))
+      (+ (expect "REFRESH pull<1024" 1
+          (build-amev 0 7 0 (list (build-rec 12 55 77 0 1023 0 0 7 0 0 "")))
+          (p/AM-ERR-INVALID))
+        (+ (expect "REFRESH nonzero arg1" 1
+            (build-amev 0 7 0 (list (build-rec 12 55 77 0 1024 1 0 7 0 0 "")))
+            (p/AM-ERR-INVALID))
+          (+ (expect "REFRESH nonzero arg2" 1
+              (build-amev 0 7 0 (list (build-rec 12 55 77 0 1024 0 1 7 0 0 "")))
+              (p/AM-ERR-INVALID))
+            (+ (expect "REFRESH nonzero aux" 1
+                (build-amev 0 7 0 (list (build-rec 12 55 77 0 1024 0 0 7 0 1 "")))
+                (p/AM-ERR-INVALID))
+              (+ (expect "REFRESH nonzero arg4" 1
+                  (build-amev 0 7 0 (list (build-rec 12 55 77 0 1024 0 0 7 1 0 "")))
+                  (p/AM-ERR-INVALID))
+                (expect "REFRESH ok threshold" 1
+                  (build-amev 0 7 0 (list (build-rec 12 55 77 0 1024 0 0 7 0 0 "")))
+                  0)))))))))
+
+;; Per-field mutations on INSETS all fail closed under wave3-v1.
+(def- insets-bad () -> i64 !io
+  (+ (expect "INSETS nonzero target" 1
+      (build-amev 0 7 0 (list (build-rec 13 1 0 0 0 0 0 0 0 42 "")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "INSETS nonzero handler" 1
+        (build-amev 0 7 0 (list (build-rec 13 0 1 0 0 0 0 0 0 42 "")))
+        (p/AM-ERR-INVALID))
+      (+ (expect "INSETS nonzero arg0" 1
+          (build-amev 0 7 0 (list (build-rec 13 0 0 0 1 0 0 0 0 42 "")))
+          (p/AM-ERR-INVALID))
+        (+ (expect "INSETS negative inset" 1
+            (build-amev 0 7 0 (list (build-rec 13 0 0 0 0 -1 0 0 0 42 "")))
+            (p/AM-ERR-INVALID))
+          (+ (expect "INSETS nonzero arg4" 1
+              (build-amev 0 7 0 (list (build-rec 13 0 0 0 0 0 0 0 1 42 "")))
+              (p/AM-ERR-INVALID))
+            (+ (expect "INSETS aux=0" 1
+                (build-amev 0 7 0 (list (build-rec 13 0 0 0 0 0 0 0 0 0 "")))
+                (p/AM-ERR-INVALID))
+              (expect "INSETS ok" 1
+                (build-amev 0 7 0 (list (build-rec 13 0 0 0 0 48 48 128 0 42 "")))
+                0))))))))
+
+;; Per-field mutations on DEEP_LINK all fail closed under wave3-v1 (route
+;; grammar is exercised in dl-grammar below).
+(def- deep-link-bad () -> i64 !io
+  (+ (expect "DEEP_LINK nonzero tid" 1
+      (build-amev 0 7 0 (list (build-rec 14 1 0 0 0 0 0 7 0 0 "/x")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "DEEP_LINK nonzero hid" 1
+        (build-amev 0 7 0 (list (build-rec 14 0 1 0 0 0 0 7 0 0 "/x")))
+        (p/AM-ERR-INVALID))
+      (+ (expect "DEEP_LINK nonzero arg0" 1
+          (build-amev 0 7 0 (list (build-rec 14 0 0 0 1 0 0 7 0 0 "/x")))
+          (p/AM-ERR-INVALID))
+        (+ (expect "DEEP_LINK empty route" 1
+            (build-amev 0 7 0 (list (build-rec 14 0 0 0 0 0 0 7 0 0 "")))
+            (p/AM-ERR-INVALID))
+          (+ (expect "DEEP_LINK nonzero aux" 1
+              (build-amev 0 7 0 (list (build-rec 14 0 0 0 0 0 0 7 0 1 "/x")))
+              (p/AM-ERR-INVALID))
+            (expect "DEEP_LINK ok" 1
+              (build-amev 0 7 0 (list (build-rec 14 0 0 0 0 0 0 7 0 0 "/x")))
+              0)))))))
+
+;; LONG_PRESS Wave 3 tightening: tid/hid nonzero, every other slot zero.
+;; Legacy accepts the record with permissive slot values.
+(def- long-press-bad () -> i64 !io
+  (+ (expect "wave3 LONG_PRESS tid=0" 1
+      (build-amev 0 7 0 (list (build-rec 3 0 202 0 0 0 0 7 0 0 "")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "wave3 LONG_PRESS hid=0" 1
+        (build-amev 0 7 0 (list (build-rec 3 101 0 0 0 0 0 7 0 0 "")))
+        (p/AM-ERR-INVALID))
+      (+ (expect "wave3 LONG_PRESS nonzero arg0" 1
+          (build-amev 0 7 0 (list (build-rec 3 101 202 0 1 0 0 7 0 0 "")))
+          (p/AM-ERR-INVALID))
+        (expect "legacy LONG_PRESS permissive" 0
+          (build-amev 0 7 0 (list (build-rec 3 101 202 0 1 0 0 7 0 0 "")))
+          0)))))
+
+;; NAV_POP Wave 3 tightening vs legacy pass-through on arg0 / nonzero target.
+(def- nav-pop-bad () -> i64 !io
+  (+ (expect "wave3 NAV_POP nonzero tid" 1
+      (build-amev 0 7 0 (list (build-rec 7 1 0 0 0 0 0 7 0 0 "")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "wave3 NAV_POP depth out of range" 1
+        (build-amev 0 7 0 (list (build-rec 7 0 0 0 0 9 0 7 0 0 "")))
+        (p/AM-ERR-INVALID))
+      (expect "legacy NAV_POP permissive nonzero target" 0
+        (build-amev 0 7 0 (list (build-rec 7 1 0 0 0 0 0 7 0 0 "")))
+        0))))
+
+;; TIMER/EFFECT_RESULT Wave 3 globals must zero target+handler.
+(def- global-tighten () -> i64 !io
+  (+ (expect "wave3 TIMER nonzero tid" 1
+      (build-amev 0 7 0 (list (build-rec 8 1 0 0 0 0 0 7 0 0 "")))
+      (p/AM-ERR-INVALID))
+    (+ (expect "wave3 EFFECT_RESULT nonzero hid" 1
+        (build-amev 0 7 0 (list (build-rec 9 0 1 0 0 0 0 7 0 0 "")))
+        (p/AM-ERR-INVALID))
+      (+ (expect "legacy TIMER permissive" 0
+          (build-amev 0 7 0 (list (build-rec 8 1 0 0 0 0 0 7 0 0 "")))
+          0)
+        (expect "legacy EFFECT_RESULT permissive" 0
+          (build-amev 0 7 0 (list (build-rec 9 0 1 0 0 0 0 7 0 0 "")))
+          0)))))
+
+;; Canonical route grammar: a bare `/`, single and multi-segment allowed;
+;; dots, trailing slashes, empty segments, non-ASCII, escapes all rejected.
+(def- dl-grammar () -> i64 !io
+  (+ (expect-route "bare /" "/" t)
+    (+ (expect-route "/a" "/a" t)
+      (+ (expect-route "/A-Z0-9_-" "/A-Z0-9_-" t)
+        (+ (expect-route "/a/b/c" "/a/b/c" t)
+          (+ (expect-route "/foo_bar-baz/quux-1" "/foo_bar-baz/quux-1" t)
+            (+ (expect-route "empty" "" nil)
+              (+ (expect-route "no leading /" "foo" nil)
+                (+ (expect-route "trailing /" "/a/" nil)
+                  (+ (expect-route "double //" "//a" nil)
+                    (+ (expect-route "dot" "/a.b" nil)
+                      (+ (expect-route "space" "/a b" nil)
+                        (+ (expect-route "percent escape" "/a%20b" nil)
+                          (+ (expect-route "query" "/a?q=1" nil)
+                            (+ (expect-route "fragment" "/a#x" nil)
+                              (+ (expect-route "double-slash head" "//" nil)
+                                (expect-route "non-ascii" (cat "/" (bytes-byte 200)) nil)))))))))))))))))
+
+;; Build a string of n repetitions of "a" in O(log n) concatenations.
+(def- repeat-a ((n i64)) -> str
+  (cond
+    ((<= n 0) "")
+    ((= n 1) "a")
+    (t (let* ((half (repeat-a (/ n 2)))
+              (dbl (cat half half)))
+         (if (= (mod n 2) 1) (cat dbl "a") dbl)))))
+
+;; Positive coverage for all 4 SWIPE directions (1..4) and AM_PROFILE_UI_V1 tightening.
+(def- swipe-and-ui-v1 () -> i64 !io
+  (+ (expect "SWIPE dir=1 left ok" 1
+       (build-amev 0 7 0 (list (build-rec 11 1 2 0 (- 0 800) 1 0 7 50 0 ""))) 0)
+    (+ (expect "SWIPE dir=3 up ok" 1
+         (build-amev 0 7 0 (list (build-rec 11 1 2 0 0 3 (- 0 800) 7 50 0 ""))) 0)
+      (+ (expect "SWIPE dir=4 down ok" 1
+           (build-amev 0 7 0 (list (build-rec 11 1 2 0 0 4 800 7 50 0 ""))) 0)
+        (+ (expect "UI_V1 accepts SWIPE" 2
+             (build-amev 0 7 0 (list (build-rec 11 1 2 0 800 2 0 7 50 0 ""))) 0)
+          (+ (expect "UI_V1 accepts INSETS" 2
+               (build-amev 0 7 0 (list (build-rec 13 0 0 0 0 32 32 480 0 1 ""))) 0)
+            (+ (expect "UI_V1 rejects hole 10" 2
+                 (build-amev 0 7 0 (list (build-rec 10 0 0 0 0 0 0 7 0 0 "")))
+                 (p/AM-ERR-INVALID))
+              (expect "UI_V1 tightens TIMER nonzero tid" 2
+                (build-amev 0 7 0 (list (build-rec 8 1 0 0 0 0 0 7 0 0 "")))
+                (p/AM-ERR-INVALID)))))))))
+
+;; Boundary route for 2048/2049-byte DEEP_LINK admission matching C parity.
+(def- dl-length () -> i64 !io
+  (let ((route49 "/abcdefghijklmnopqrstuvwxyz01234567-89_abcdefghij")
+        (route2048 (cat "/" (repeat-a 2047)))
+        (route2049 (cat "/" (repeat-a 2048))))
+    (+ (expect "DEEP_LINK 49-byte route ok" 1
+        (build-amev 0 7 0 (list (build-rec 14 0 0 0 0 0 0 7 0 0 route49))) 0)
+      (+ (expect-route "ascii 49-byte sample" route49 t)
+        (+ (expect "DEEP_LINK 2048-byte route ok" 1
+            (build-amev 0 7 0 (list (build-rec 14 0 0 0 0 0 0 7 0 0 route2048))) 0)
+          (+ (expect-route "2048-byte route ok" route2048 t)
+            (+ (expect "DEEP_LINK 2049-byte route rejected" 1
+                (build-amev 0 7 0 (list (build-rec 14 0 0 0 0 0 0 7 0 0 route2049)))
+                (p/AM-ERR-INVALID))
+              (expect-route "2049-byte route rejected" route2049 nil))))))))
+
+;; Assert i64 equality for runtime Wave 3 parity checks.
+(def- assert-eq ((label str) (got i64) (want i64)) -> i64 !io
+  (if (= got want)
+    0
+    (progn
+      (print-err (cat "[FAIL] " label ": want=" (str want) " got=" (str got)))
+      1)))
+
+;; Assert app-step returns expected error code.
+(def- expect-step-err ((label str) (rt (app/AppRuntime (tuple i64 i64 str))) (pkt str) (want i64)) -> i64 !io
+  (match (app/app-step rt pkt)
+    ((res/Ok _) (progn (print-err (cat "[FAIL] " label ": expected err " (str want) " got Ok")) 1))
+    ((res/Err e) (assert-eq label e want))))
+
+;; Wave 3 sample app state: (insets-count, event-count, last-route).
+(def- w3-spec () -> (app/AppSpec (tuple i64 i64 str))
+  (app/make-appspec
+    (lambda () -> (tuple i64 i64 str) (vec 0 0 ""))
+    (lambda ((st (tuple i64 i64 str)) (ev cod/AmevRecord))
+      -> (res/Result (pair (tuple i64 i64 str) (list ui/Effect)) i64)
+      (let ((k (cod/amevrecord-kind ev)))
+        (cond
+          ((= k (p/AM-EV-INSETS))
+           (res/Ok (cons (vec (+ (at st 0) 1) (+ (at st 1) 1) (at st 2)) nil)))
+          ((= k (p/AM-EV-DEEP-LINK))
+           (res/Ok (cons (vec (at st 0) (+ (at st 1) 1) (cod/amevrecord-text ev)) nil)))
+          (t
+           (res/Ok (cons (vec (at st 0) (+ (at st 1) 1) (at st 2)) nil))))))
+    (lambda ((st (tuple i64 i64 str))) -> ui/ViewTree
+      (let* ((st-full (ui/default-style))
+             (box-n (ui/make-vnode (p/AM-VIEW-BOX) 2 st-full nil nil
+                                   (list (ui/make-eventbind (p/AM-EV-SWIPE) 11))
+                                   nil (res/None) (res/None)))
+             (sv-n (ui/make-vnode (p/AM-VIEW-SCROLL-VIEW) 3 st-full nil nil
+                                  (list (ui/make-eventbind (p/AM-EV-REFRESH) 12))
+                                  nil (res/None) (res/None)))
+             (root (ui/make-vnode (p/AM-VIEW-VSTACK) 1 st-full nil nil nil
+                                  (list box-n sv-n) (res/None) (res/None))))
+        (ui/make-viewtree (res/Some root) nil)))
+    (res/None)
+    lay/default-measure-text))
+
+;; Build a Wave 3 paired [VIEWPORT, INSETS] AMEV frame.
+(def- vp-insets-pkt ((flags i64) (vep i64) (fseq i64) (ts i64) (gen i64)
+                     (w i64) (h i64) (st i64) (sb i64) (sl i64) (sr i64) (kb i64)) -> str
+  (build-amev flags vep fseq
+    (list (build-rec 1 0 0 ts 32 w h st sb gen "")
+          (build-rec 13 0 0 ts 0 sl sr kb 0 gen ""))))
+
+;; Exercise full Wave 3 §A.5.3/§A.5.4 runtime admission, offered root rect,
+;; atomic commit/abort, freshness fence, DEEP_LINK, SWIPE, and REFRESH in app.aln.
+(def- runtime-w3-parity () -> i64 !io
+  (match (app/app-init-profile (p/AM-PROFILE-WAVE3-V1) (w3-spec))
+    ((res/Err e) (progn (print-err (cat "[FAIL] app-init-profile w3 err=" (str e))) 1))
+    ((res/Ok rt0)
+     (let* ((f0 (expect-step-err "w3 pre-mount empty rejected" rt0 (build-amev 0 0 0 nil) (p/AM-ERR-INVALID)))
+            (f1 (expect-step-err "w3 pre-mount standalone VP rejected" rt0
+                  (build-amev 0 0 0 (list (build-rec 1 0 0 10 32 6240 13504 944 544 1 "")))
+                  (p/AM-ERR-INVALID)))
+            (f2 (expect-step-err "w3 pre-mount reversed INSETS+VP rejected" rt0
+                  (build-amev 0 0 0 (list (build-rec 13 0 0 10 0 160 240 4800 0 1 "")
+                                          (build-rec 1 0 0 10 32 6240 13504 944 544 1 "")))
+                  (p/AM-ERR-INVALID)))
+            (f3 (expect-step-err "w3 pre-mount mismatched aux_seq rejected" rt0
+                  (build-amev 0 0 0 (list (build-rec 1 0 0 10 32 6240 13504 944 544 1 "")
+                                          (build-rec 13 0 0 10 0 160 240 4800 0 2 "")))
+                  (p/AM-ERR-INVALID)))
+            (f4 (expect-step-err "w3 pre-mount DEEP_LINK rejected" rt0
+                  (build-amev 0 0 0 (list (build-rec 14 0 0 10 0 0 0 1 0 0 "/photo/42")))
+                  (p/AM-ERR-INVALID)))
+            (mount-pkt (vp-insets-pkt 0 0 0 10 1 6240 13504 944 544 160 240 4800))
+            (f5 (match (app/app-step rt0 mount-pkt)
+                  ((res/Err e) (progn (print-err (cat "[FAIL] w3 mount err=" (str e))) 1))
+                  ((res/Ok pr1)
+                   (let* ((rt1 (car pr1))
+                          (env1 (cdr pr1))
+                          (tok1 (app/patchenvelope-pending-token env1))
+                          ;; Verify abort rolls back staged EvInsets & keeps view_epoch=0.
+                          (fab (match (app/app-abort rt1 tok1 (p/AM-ABORT-VALIDATION))
+                                 ((res/Err e) (assert-eq "w3 abort err" e 0))
+                                 ((res/Ok rta)
+                                  (+ (assert-eq "w3 abort preserves insets count" (at (app/appruntime-state rta) 0) 0)
+                                     (assert-eq "w3 abort preserves epoch 0" (app/appruntime-committed-view-epoch rta) 0)))))
+                          ;; Commit mount-pkt and inspect committed root rect & state.
+                          (fcm (match (app/app-commit rt1 tok1)
+                                 ((res/Err e) (assert-eq "w3 commit err" e 0))
+                                 ((res/Ok rtc)
+                                  (let* ((vep (app/appruntime-committed-view-epoch rtc))
+                                         (fseq (app/appruntime-committed-frame-seq rtc))
+                                         (snap (app/appruntime-committed-snapshot rtc))
+                                         (rnode (res/some-val (rec/treesnapshot-root snap)))
+                                         (rfr (rec/mountednode-frame rnode))
+                                         ;; x=160, y=944, W=6240-160-240=5840, H=13504-944-max(544,4800)=7760
+                                         (fgeo (+ (assert-eq "w3 root x" (lay/frame-x-q4 rfr) 160)
+                                                 (+ (assert-eq "w3 root y" (lay/frame-y-q4 rfr) 944)
+                                                   (+ (assert-eq "w3 root w" (lay/frame-w-q4 rfr) 5840)
+                                                     (assert-eq "w3 root h" (lay/frame-h-q4 rfr) 7760)))))
+                                         (fst (assert-eq "w3 EvInsets dispatched once" (at (app/appruntime-state rtc) 0) 1))
+                                         ;; Same gen=1 with changed keyboard_bot -> AM_ERR_MEASURE_ENV.
+                                         (fmg1 (expect-step-err "w3 same-gen changed insets rejected" rtc
+                                                 (vp-insets-pkt 0 vep fseq 20 1 6240 13504 944 544 160 240 0)
+                                                 (p/AM-ERR-MEASURE-ENV)))
+                                         ;; DEEP_LINK out-of-sync view_epoch -> AM_ERR_INVALID (not recovery!).
+                                         (fdl1 (expect-step-err "w3 DEEP_LINK stale epoch rejected" rtc
+                                                 (build-amev 0 (+ vep 9) fseq (list (build-rec 14 0 0 21 0 0 0 1 0 0 "/photo/42")))
+                                                 (p/AM-ERR-INVALID)))
+                                         ;; DEEP_LINK wrong code_epoch -> AM_ERR_INVALID.
+                                         (fdl2 (expect-step-err "w3 DEEP_LINK wrong code_epoch rejected" rtc
+                                                 (build-amev 0 vep fseq (list (build-rec 14 0 0 21 0 0 0 99 0 0 "/photo/42")))
+                                                 (p/AM-ERR-INVALID)))
+                                         ;; Valid DEEP_LINK singleton -> dispatches "/photo/42".
+                                         (fdl3 (match (app/app-step rtc
+                                                        (build-amev 0 vep fseq (list (build-rec 14 0 0 22 0 0 0 1 0 0 "/photo/42"))))
+                                                 ((res/Err e) (assert-eq "w3 DEEP_LINK valid err" e 0))
+                                                 ((res/Ok pdl)
+                                                  (match (app/app-commit (car pdl) (app/patchenvelope-pending-token (cdr pdl)))
+                                                    ((res/Err e) (assert-eq "w3 DEEP_LINK commit err" e 0))
+                                                    ((res/Ok rtd)
+                                                     (if (equal (at (app/appruntime-state rtd) 2) "/photo/42")
+                                                       0
+                                                       (progn (print-err "[FAIL] w3 DEEP_LINK route mismatch") 1))))))))
+                                    (+ fgeo (+ fst (+ fmg1 (+ fdl1 (+ fdl2 fdl3))))))))))
+                     (+ fab fcm))))))
+       (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 f5)))))))))
+
+;; Wave 21C regressions: negative i64 wire encoding (wr-i64/sb-i64) & AM_EV_SCROLL bounds in codec.aln.
+(def- w21c-codec-parity () -> i64 !io
+  (let* (;; Negative arg0 in left SWIPE (-1000) must encode via fxshr (0xFFFFFFFFFFFFFC18) and round-trip!
+         (sw (cod/make-amevrecord 11 1 2 10 -1000 1 0 1 120 0 ""))
+         (enc-sw (cod/encode-amev-profile (p/AM-PROFILE-WAVE3-V1) (cod/make-amevpacket 0 1 1 (list sw))))
+         (f1 (match enc-sw
+               ((res/Err e) (assert-eq "w21c negative swipe encode" e 0))
+               ((res/Ok bs)
+                (match (cod/decode-amev-profile (p/AM-PROFILE-WAVE3-V1) bs)
+                  ((res/Err e) (assert-eq "w21c negative swipe decode" e 0))
+                  ((res/Ok b) (assert-eq "w21c negative swipe arg0"
+                                         (cod/amevrecord-arg0 (car (cod/amevpacket-events b))) -1000))))))
+         ;; AM_EV_SCROLL rejects negative arg0 and out-of-range arg2 velocity.
+         (bad-sc1 (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+                    (cod/make-amevpacket 0 1 1 (list (cod/make-amevrecord 5 1 2 10 -16 0 0 1 0 1 "")))))
+         (bad-sc2 (cod/encode-amev-profile (p/AM-PROFILE-UI-V1)
+                    (cod/make-amevpacket 0 1 1 (list (cod/make-amevrecord 5 1 2 10 64 0 (+ (p/AM-Q4-COORD-MAX) 1) 1 0 1 "")))))
+         (f2 (match bad-sc1 ((res/Err e) (assert-eq "w21c neg scroll err" e (p/AM-ERR-INVALID))) (_ 1)))
+         (f3 (match bad-sc2 ((res/Err e) (assert-eq "w21c vel scroll err" e (p/AM-ERR-INVALID))) (_ 1))))
+    (+ f1 (+ f2 f3))))
+
+;; Entry point invoked by `run_touch_tests.aln --call main`.
+(def main () -> i64 !io
+  (let* ((f1 (pos-cases))
+         (f2 (legacy-rejects))
+         (f3 (hole-10))
+         (f4 (swipe-bad))
+         (f5 (refresh-bad))
+         (f6 (insets-bad))
+         (f7 (deep-link-bad))
+         (f8 (long-press-bad))
+         (f9 (nav-pop-bad))
+         (f10 (global-tighten))
+         (f11 (dl-grammar))
+         (f12 (dl-length))
+         (f13 (swipe-and-ui-v1))
+         (f14 (runtime-w3-parity))
+         (f15 (w21c-codec-parity))
+         (fails (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))
+    (if (= fails 0)
+      (progn (print "[PASS] Wave 3 AMEV + runtime admission parity: pure Alien") 0)
+      (progn (print-err (cat "[FAIL] Wave 3 validation: " (str fails) " failure(s)")) 1))))

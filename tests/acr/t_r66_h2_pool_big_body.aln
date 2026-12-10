@@ -1,0 +1,210 @@
+;;; tests/acr/t_r66_h2_pool_big_body.aln -- Pooled HTTP/2 handler workers never keep a large body resident
+;;; An idle pooled worker keeps its whole actor heap until it next runs a job, so a worker that just served a
+;;; large request or response body would hold that garbage for up to its one-minute idle retirement (up to 32
+;;; idle workers per connection). Verifies:
+;;;   1. Small requests still reuse one worker (sequential) and a bounded set of workers (multiplexed).
+;;;   2. A request body of 64 KiB or more retires its worker once the handler returns (65,535 bytes still pools).
+;;;   3. A response body of 64 KiB or more retires its worker too, and the large response arrives intact.
+;;;   4. Eight concurrent large uploads retire all eight workers; the next requests run on fresh workers.
+
+(import acr_net :as net)
+(import acr_h2 :as h2)
+
+;; Abort with a diagnostic message if ok is nil.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r66_h2_pool_big_body FAIL: " label))))
+
+;; Narrow an optional client handle, failing the test when it is missing.
+(def- must-cli ((c (? h2/H2Client)) (label str)) -> h2/H2Client
+  (if (null c) (error (cat "t_r66_h2_pool_big_body FAIL: " label)) c))
+
+;; Narrow an optional server handle, failing the test when it is missing.
+(def- must-srv ((s (? h2/H2Server)) (label str)) -> h2/H2Server
+  (if (null s) (error (cat "t_r66_h2_pool_big_body FAIL: " label)) s))
+
+;; Registry protocol: handlers record which worker actor ran them, tagged by route.
+(data RegMsg
+  (RegPut (tag str) (p (pid sym)))
+  (RegGet (reply (pid RegReply)))
+  (RegClear))
+
+;; Snapshot of the registered (tag . worker) entries, newest first.
+(data RegReply
+  (RegList (es (list (pair str (pid sym))))))
+
+;; Registry actor loop.
+(def- reg-loop ((es (list (pair str (pid sym))))) -> sym !actors
+  (recv-match
+    ((RegPut tag p) (reg-loop (cons (cons tag p) es)))
+    ((RegGet reply)
+     (send reply (RegList es))
+     (reg-loop es))
+    ((RegClear) (reg-loop nil))))
+
+;; Workers of the entries in es registered under tag, keeping their (newest first) order.
+(def- tagged-loop ((es (list (pair str (pid sym)))) (tag str) (acc (list (pid sym)))) -> (list (pid sym))
+  (cond
+    ((null es) (reverse acc))
+    ((equal (car (car es)) tag) (tagged-loop (cdr es) tag (cons (cdr (car es)) acc)))
+    (t (tagged-loop (cdr es) tag acc))))
+
+;; Workers registered under tag, newest first.
+(def- reg-tagged ((reg (pid RegMsg)) (tag str)) -> (list (pid sym)) !actors
+  (send reg (RegGet (self)))
+  (let ((es (recv-match
+              ((RegList es) es)
+              ((:after 5000) nil))))
+    (tagged-loop es tag nil)))
+
+;; Newest worker registered under tag (failing when none is).
+(def- newest ((reg (pid RegMsg)) (tag str)) -> (pid sym) !actors
+  (let ((ps (reg-tagged reg tag)))
+    (if (null ps) (error (cat "t_r66_h2_pool_big_body FAIL: no worker registered for " tag)) (car ps))))
+
+;; Return t when p occurs in ps.
+(def- pid-member ((p (pid sym)) (ps (list (pid sym)))) -> bool
+  (cond
+    ((null ps) nil)
+    ((equal (car ps) p) t)
+    (t (pid-member p (cdr ps)))))
+
+;; Return t when some worker of ps occurs in qs.
+(def- any-member ((ps (list (pid sym))) (qs (list (pid sym)))) -> bool
+  (cond
+    ((null ps) nil)
+    ((pid-member (car ps) qs) t)
+    (t (any-member (cdr ps) qs))))
+
+;; Distinct workers in ps.
+(def- distinct-pids ((ps (list (pid sym))) (acc (list (pid sym)))) -> (list (pid sym))
+  (cond
+    ((null ps) acc)
+    ((pid-member (car ps) acc) (distinct-pids (cdr ps) acc))
+    (t (distinct-pids (cdr ps) (cons (car ps) acc)))))
+
+;; Double s until it holds at least n bytes, then cut it to exactly n.
+(def- grow ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (grow (cat s s) n)))
+
+;; Record this worker under the route, then answer: /up echoes the request body length, /down returns a
+;; 256 KiB body, and every other route answers with a short body.
+(def- route ((reg (pid RegMsg)) (big str) (req h2/H2ReqMap)) -> h2/H2RespMap (!io !actors)
+  (let ((path (h2/acr-h2-req-path req))
+        ((me (pid sym)) (self)))
+    (send reg (RegPut path me))
+    (cond
+      ((equal path "/up") (h2/acr-h2-response 200 (map) (str (len (h2/acr-h2-req-body req)))))
+      ((equal path "/down") (h2/acr-h2-response 200 (map) big))
+      (t (h2/acr-h2-response 200 (map) (cat "ok:" path))))))
+
+;; Return the body of a 200 response, or "" for any other result.
+(def- ok-body ((r h2/H2Result)) -> str
+  (match r
+    ((h2/H2Ok status _h body _sid _t) (if (fx= status 200) body ""))
+    (_ "")))
+
+;; Run one request and return its 200 body ("" otherwise).
+(def- req ((cli h2/H2Client) (method str) (path str) (body str)) -> str !actors
+  (ok-body (h2/acr-h2-request cli method path (map) body)))
+
+;; Wait up to ms for the down notice of the monitored worker p.
+(def- await-down ((p (pid sym)) (ms i64)) -> bool !actors
+  (recv-match
+    ((list 'down from _) :when (equal from p) t)
+    ((:after ms) nil)))
+
+;; Monitor p and wait up to ms for it to exit.
+(def- exits-p ((p (pid sym)) (ms i64)) -> bool !actors
+  (monitor p)
+  (await-down p ms))
+
+;; Run n sequential GETs of path, checking each answer.
+(def- seq-gets ((cli h2/H2Client) (path str) (n i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (progn
+      (check (cat "sequential " path) (equal (req cli "GET" path "") (cat "ok:" path)))
+      (seq-gets cli path (fx- n 1)))))
+
+;; Start n concurrent requests of method on path carrying body.
+(def- launch ((cli h2/H2Client) (method str) (path str) (body str) (n i64) (acc (list h2/H2StreamHandle)))
+  -> (list h2/H2StreamHandle) !actors
+  (if (fx<= n 0)
+    acc
+    (launch cli method path body (fx- n 1)
+      (cons (h2/acr-h2-request-async-within cli method path (map) body 20000) acc))))
+
+;; Await every handle, returning how many answered with body.
+(def- count-body ((hs (list h2/H2StreamHandle)) (body str) (acc i64)) -> i64 !actors
+  (if (null hs)
+    acc
+    (count-body (cdr hs) body (if (equal (ok-body (h2/acr-h2-await (car hs) 20000)) body) (fx+ acc 1) acc))))
+
+;; Monitor every worker in ps and count how many exit within ms each.
+(def- count-exits ((ps (list (pid sym))) (ms i64) (acc i64)) -> i64 !actors
+  (if (null ps) acc (count-exits (cdr ps) ms (if (exits-p (car ps) ms) (fx+ acc 1) acc))))
+
+;; Test 1: small requests keep reusing pooled workers.
+(def- test-small-reuse ((cli h2/H2Client) (reg (pid RegMsg))) -> bool (!io !actors)
+  (send reg (RegClear))
+  (seq-gets cli "/small" 20)
+  (check (cat "20 sequential small requests share one worker (distinct="
+              (str (len (distinct-pids (reg-tagged reg "/small") nil))) ")")
+    (fx= (len (distinct-pids (reg-tagged reg "/small") nil)) 1))
+  (check "16 multiplexed small requests answered" (fx= (count-body (launch cli "GET" "/mux" "" 16 nil) "ok:/mux" 0) 16))
+  (check "multiplexed small requests stay within the pool"
+    (fx<= (len (distinct-pids (reg-tagged reg "/mux") nil)) 16)))
+
+;; Test 2: the request-body boundary. 65,535 bytes keeps the worker pooled (the next request reuses it);
+;; 65,536 bytes and 256 KiB retire it once the handler returns.
+(def- test-big-request ((cli h2/H2Client) (reg (pid RegMsg))) -> bool (!io !actors)
+  (send reg (RegClear))
+  (check "65535-byte upload answered" (equal (req cli "POST" "/up" (grow "u" 65535)) "65535"))
+  (let ((w0 (newest reg "/up")))
+    (check "request after a 65535-byte upload answered" (equal (req cli "GET" "/next0" "") "ok:/next0"))
+    (check "a 65535-byte upload still pools its worker" (equal (newest reg "/next0") w0)))
+  (check "65536-byte upload answered" (equal (req cli "POST" "/up" (grow "u" 65536)) "65536"))
+  (let ((w1 (newest reg "/up")))
+    (check "a 65536-byte upload retires its worker" (exits-p w1 3000))
+    (check "request after a 65536-byte upload answered" (equal (req cli "GET" "/next1" "") "ok:/next1"))
+    (check "request after a 65536-byte upload runs on a fresh worker" (not (equal (newest reg "/next1") w1))))
+  (check "256 KiB upload answered" (equal (req cli "POST" "/up" (grow "u" 262144)) "262144"))
+  (check "a 256 KiB upload retires its worker" (exits-p (newest reg "/up") 3000)))
+
+;; Test 3: a large response body retires its worker as well, and arrives intact.
+(def- test-big-response ((cli h2/H2Client) (reg (pid RegMsg)) (big str)) -> bool (!io !actors)
+  (send reg (RegClear))
+  (check "256 KiB response arrives intact" (equal (req cli "GET" "/down" "") big))
+  (let ((w (newest reg "/down")))
+    (check "a 256 KiB response retires its worker" (exits-p w 3000))
+    (check "request after a large response answered" (equal (req cli "GET" "/next2" "") "ok:/next2"))
+    (check "request after a large response runs on a fresh worker" (not (equal (newest reg "/next2") w)))))
+
+;; Test 4: eight concurrent large uploads retire all eight workers, and later requests use fresh ones.
+(def- test-concurrent ((cli h2/H2Client) (reg (pid RegMsg))) -> bool (!io !actors)
+  (send reg (RegClear))
+  (check "8 concurrent 128 KiB uploads answered"
+    (fx= (count-body (launch cli "POST" "/up" (grow "c" 131072) 8 nil) "131072" 0) 8))
+  (let ((ups (distinct-pids (reg-tagged reg "/up") nil)))
+    (check (cat "8 distinct upload workers (" (str (len ups)) ")") (fx= (len ups) 8))
+    (check "every large-upload worker exits" (fx= (count-exits ups 3000 0) 8))
+    (check "8 concurrent small requests answered" (fx= (count-body (launch cli "GET" "/fresh" "" 8 nil) "ok:/fresh" 0) 8))
+    (check "no small request ran on a retired large-upload worker"
+      (not (any-member (reg-tagged reg "/fresh") ups)))))
+
+;; Run every case against one h2c server limited to 32 concurrent streams.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((reg (spawn (lambda () (reg-loop nil)) nil))
+         (big (grow "d" 262144))
+         (srv (must-srv (h2/acr-h2-start-opts 0 (lambda ((r h2/H2ReqMap)) -> h2/H2RespMap (route reg big r))
+                          (h2/acr-h2-default-max-body) 32)
+                        "start server"))
+         (cli (must-cli (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port srv)) "connect")))
+    (test-small-reuse cli reg)
+    (test-big-request cli reg)
+    (test-big-response cli reg big)
+    (test-concurrent cli reg)
+    (h2/acr-h2-close cli)
+    (h2/acr-h2-stop srv)
+    (print "PASS t_r66_h2_pool_big_body")
+    0))

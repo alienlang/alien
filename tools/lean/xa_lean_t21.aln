@@ -1,0 +1,39 @@
+;;; xa_lean_t21.aln -- Wave-T21 Pillar D wiring for alien-lean (docs/WAVE-T21-DESIGN.md Section 5): the closed-world
+;;; `(dyn Trait)` model and the refinement front end come from the shared core `tools/verify/xa_verify_t21.aln`
+;;; (concatenated earlier in LEAN_MODULES); this shard adapts them to the Lean pipeline. The generated variant ADT
+;;; extracts to one Lean `inductive` per trait (constructors named by the module-qualified z-encoded packed type)
+;;; and each dispatcher to a total `match`, emitted in the existing topological type order; a recursion cycle through
+;;; a dispatcher is an ordinary call-graph cycle (`xal-build-callgraph-loop` sees the dispatcher's calls).
+
+;; Closed-world dyn elimination for alien-lean: thread forms are expanded first (the Lean front end expands them
+;; only after the trait pass), the reach set honours `--roots`, and `pre` is the program before module flattening.
+(def xal-t21-dyn-desugar (forms pre roots)
+  (if (not (xat21-has-dyn-p (list forms)))
+    (cons t forms)
+    (let ((xf (xal-expand-thread-forms forms)))
+      (xat21-dyn-desugar xf pre (xal-t18b-compute-reach xf roots)))))
+
+;; True for a `(dyn spec)` type form.
+(def xal-t21-dyn-type-p (e) -> bool (and (pairp e) (xat21-is (car e) "dyn") (fx= (xat21-plen e) 2)))
+
+;; Module rewriting of a `dyn` spec: the trait head names a definition (traits live in the module's definition
+;; map, not its type map), so it is qualified like a function name; the rest of the spec is rewritten as types.
+(def xal-t21-rw-dyn-spec (spec tpset env)
+  (cond
+    ((xat21-name-p spec) (xal-mod-rw-sym spec nil nil env))
+    ((and (pairp spec) (xat21-name-p (car spec)))
+     (xal-let-ok ((hd (xal-mod-rw-sym (car spec) nil nil env))
+                  (tl (xal-mod-rw-type (cdr spec) tpset env)))
+       (cons t (cons hd tl))))
+    (t (xal-mod-rw-type spec tpset env))))
+
+;; Module rewriting of a `(dyn spec)` type form.
+(def xal-t21-rw-dyn-type (e tpset env)
+  (xal-let-ok ((sp (xal-t21-rw-dyn-spec (nth 1 e) tpset env)))
+    (cons t (list (car e) sp))))
+
+;; Scope-aware closedness (Section 5.5 rule 1): `xal-t12-pred-closed-p` delegates here.
+(def xal-t21-pred-closed-p (e binder) -> bool (null (xat21-pred-free-bad (list e) (list binder))))
+
+;; Refinement front end for alien-lean (Sections 5.4 and 5.5), run on the raw program.
+(def xal-t21-refine-desugar (forms) (xat21-refine-desugar forms))

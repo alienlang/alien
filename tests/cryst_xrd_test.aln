@@ -1,0 +1,285 @@
+;;; Independent crystallography, diffraction and solid-state numerical oracles.
+(import result :as r)
+(import quant_math :as q)
+(import geo_geodesic :as trig)
+(import cryst_lattice :as l)
+(import cryst_xrd :as x)
+(import cryst_band :as b)
+
+;; Fails the oracle when a mathematically valid input is rejected.
+(def- (ok a) ((x0 (r/Result a str))) -> a
+  (match x0 ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; Preserves the binary64 payload for exact transcript comparisons.
+(def- bits ((x0 f64)) -> str (str (f64->bits x0)))
+
+;; Reports unexpected numerical drift with both actual and expected values.
+(def- near ((name str) (a f64) (b0 f64) (eps f64)) -> f64
+  (if (f64< (q/abs-f (f64- a b0)) eps) a (error (cat name ": " (str a) " expected " (str b0)))))
+
+;; Relative comparisons avoid a vacuous tolerance at the Debye low-temperature limit.
+(def- relative ((name str) (a f64) (b0 f64) (eps f64)) -> f64
+  (let ((_ (near name (f64/ a b0) 1.0 eps))) a))
+
+;; Computes one entry of A^T B by explicit column dot product.
+(def- column-dot ((a f64-vec) (b0 f64-vec) (i i64) (j i64)) -> f64
+  (f64+ (f64+ (f64* (f64-vec-ref a i) (f64-vec-ref b0 j))
+              (f64* (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b0 (fx+ j 1))))
+        (f64* (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b0 (fx+ j 2)))))
+
+;; Checks all nine entries, not only the reciprocal lengths or determinant.
+(def- dual-ok ((a f64-vec) (b0 f64-vec) (i i64) (m f64)) -> f64
+  (if (fx= i 9) m
+    (let* ((u (fx/ i 3)) (v (fxmod i 3)) (actual (column-dot a b0 (fx* 3 u) (fx* 3 v)))
+           (ref (if (fx= u v) 6.283185307179586 0.0))
+           (err (q/abs-f (f64- (near "A^T B" actual ref 1e-14) ref))))
+      (dual-ok a b0 (fx+ i 1) (q/max-f m err)))))
+
+;; Checks the direct/reciprocal volume identity and Gram metric across the crystal systems.
+(def- lattice-systems ((xs (list sym)) (out str)) -> str
+  (if (null xs) out
+    (let* ((c (ok (l/cryst-bravais (car xs) 4.1 5.3 6.7 1.02 1.28 1.39)))
+           (a (ok (l/cryst-basis c))) (g (ok (l/cryst-metric c))) (b0 (ok (l/cryst-reciprocal c)))
+           (worst (dual-ok a b0 0 0.0))
+           (v (f64* (ok (l/cryst-volume c)) (f64* (f64* (f64-vec-ref b0 0) (f64-vec-ref b0 4)) (f64-vec-ref b0 8))))
+           (checked (relative "V V*" v 248.05021344239856 1e-14))
+           (gram (near "metric" (f64-vec-ref g 7) (column-dot a a 3 6) 1e-14)))
+      (lattice-systems (cdr xs) (cat out " " (bits worst) ":" (bits checked) ":" (bits gram))))))
+
+;; Exercises reciprocal spacing, interplanar angles, inverse transforms and CVP beyond 27 images.
+(def- more-lattice ((lim l/CrystLimits)) -> str
+  (let* ((cu (ok (l/cryst-bravais 'cubic 4.0 0.0 0.0 0.0 0.0 0.0)))
+         (hex (ok (l/cryst-bravais 'hexagonal 4.0 0.0 6.2 0.0 0.0 0.0)))
+         (sk (ok (l/cryst-cell 4.1 5.3 6.7 1.02 1.28 1.39)))
+         (hard (ok (l/cryst-cell 1.0 3.01 1.0 1.5707963267948966 1.5707963267948966 0.01)))
+         (dc (near "cubic d" (ok (l/cryst-d-spacing cu 2 -1 3)) (f64/ 4.0 (f64sqrt 14.0)) 1e-14))
+         (dh (near "hex d" (ok (l/cryst-d-spacing hex 2 3 -1)) (f64/ 1.0 (f64sqrt (f64+ (f64/ 19.0 12.0) (f64/ 1.0 (f64* 6.2 6.2))))) 1e-14))
+         (phi (near "plane angle" (ok (l/cryst-interplanar-cos cu 1 0 0 1 1 0)) (f64sqrt 0.5) 1e-14))
+         (p (ok (l/cryst-frac-to-cart sk -0.31 0.22 0.71)))
+         (f (ok (l/cryst-cart-to-frac sk (f64-vec-ref p 0) (f64-vec-ref p 1) (f64-vec-ref p 2))))
+         (f0 (near "fractional x" (f64-vec-ref f 0) -0.31 1e-14))
+         (f1 (near "fractional y" (f64-vec-ref f 1) 0.22 1e-14))
+         (f2 (near "fractional z" (f64-vec-ref f 2) 0.71 1e-14))
+         (d0 (near "triclinic 27" (ok (l/cryst-min-image sk 0.41 -0.49 0.27)) 2.845861270069263 1e-14))
+         (d1 (near "skew 27" (ok (l/cryst-min-image hard 0.39 0.49 0.0)) 0.14583342251297654 1e-14))
+         (d2 (near "skew exhaustive" (ok (l/cryst-nearest-image hard 0.39 0.49 0.0 lim)) 0.13310721870194303 1e-14))
+         (ga (ok (l/cryst-gauss-reduce hard))) (a (f64-vec-ref ga 0)) (c (f64-vec-ref ga 1))
+         (area (near "Gauss preserves lattice area" (q/abs-f (f64- (f64* a (f64-vec-ref ga 3)) (f64* c (f64-vec-ref ga 2))))
+                 (f64* 3.01 (trig/geo-sin 0.01)) 1e-14)))
+    (if (and (ok (l/cryst-reduced? cu lim)) (not (ok (l/cryst-reduced? hard lim))) (f64< (f64+ (f64* a a) (f64* c c)) 0.01))
+      (cat (bits dc) " " (bits dh) " " (bits phi) " " (bits f0) ":" (bits f1) ":" (bits f2)
+        " " (bits d0) ":" (bits d1) ":" (bits d2) ":" (bits area)) (error "shortest-vector reduction"))))
+
+;; Builds elemental fixtures from conventional unit-cell fractional coordinates.
+(def- sites ((element sym) (xyz (list (list f64))) (out (list x/CrystSite))) -> (list x/CrystSite)
+  (if (null xyz) (reverse out)
+    (let ((a (car xyz))) (sites element (cdr xyz) (cons (ok (x/cryst-site element (nth 0 a) (nth 1 a) (nth 2 a) 0.0 1.0)) out)))))
+
+;; Checks the signed real and imaginary contributions of symmetry-forbidden reflections.
+(def- absent ((c l/CrystCell) (ss (list x/CrystSite)) (h int) (k int) (j int) (lim l/CrystLimits)) -> str
+  (let ((z (ok (x/cryst-structure-factor c ss h k j lim))))
+    (cat (bits (near "extinction real" (car z) 0.0 7e-14)) ":" (bits (near "extinction imag" (cdr z) 0.0 7e-14)))))
+
+;; Verifies a diffraction line against its independently evaluated Bragg angle and integer multiplicity.
+(def- line ((p x/CrystPeak) (angle f64) (multi f64)) -> str
+  (let* ((d (ok (x/cryst-peak-data p))) (a (near "Bragg angle" (f64-vec-ref d 0) angle 1e-12))
+         (m (near "multiplicity" (f64-vec-ref d 2) multi 1e-14)))
+    (cat (bits a) ":" (bits m) ":" (bits (f64-vec-ref d 1)))))
+
+;; Covers BCC, FCC and diamond absences, primitive multiplicities, and the first six silicon powder lines.
+(def- powder ((lim l/CrystLimits)) -> str
+  (let* ((fxyz '((0.0 0.0 0.0) (0.0 0.5 0.5) (0.5 0.0 0.5) (0.5 0.5 0.0)))
+         (sxyz (append fxyz '((0.25 0.25 0.25) (0.25 0.75 0.75) (0.75 0.25 0.75) (0.75 0.75 0.25))))
+         (c (ok (l/cryst-bravais 'cubic 5.431 0.0 0.0 0.0 0.0 0.0)))
+         (bcc (sites 'Fe '((0.0 0.0 0.0) (0.5 0.5 0.5)) nil)) (fcc (sites 'Cu fxyz nil))
+         (si (sites 'Si sxyz nil)) (ss (sites 'Si '((0.0 0.0 0.0)) nil))
+         (si-lines (ok (x/cryst-xrd-peaks c si 1.540598 5.0 90.0 lim)))
+         (sc-lines (ok (x/cryst-xrd-peaks c ss 1.540598 5.0 30.0 lim)))
+         (form (near "Si f(0)" (ok (x/cryst-form-factor 'Si 0.0)) 13.9976 1e-14))
+         (pat (ok (x/cryst-xrd-pattern si-lines 10.0 0.1 801 0.2 0.4 lim))))
+    (if (and (fx= (len si-lines) 6) (fx= (len sc-lines) 3) (f64> (f64-vec-ref pat 184) (f64-vec-ref pat 190)))
+      (cat (absent c bcc 1 1 1 lim) " " (absent c fcc 2 1 0 lim) " " (absent c si 2 0 0 lim)
+        " " (absent c si 2 2 2 lim) " " (bits form) " " (bits (f64-vec-ref pat 184))
+        " " (line (nth 0 sc-lines) 16.30794070006189 6.0)
+        " " (line (nth 1 sc-lines) 23.142128661666213 12.0)
+        " " (line (nth 2 sc-lines) 28.44206393724559 8.0)
+        " " (line (nth 0 si-lines) 28.44206393724559 8.0)
+        " " (line (nth 1 si-lines) 47.302229037069175 12.0)
+        " " (line (nth 2 si-lines) 56.12173316330883 24.0)
+        " " (line (nth 3 si-lines) 69.12918112760856 6.0)
+        " " (line (nth 4 si-lines) 76.375287578474 24.0)
+        " " (line (nth 5 si-lines) 88.02902410529381 24.0))
+      (error "unexpected powder line count or profile shape"))))
+
+;; Checks Hermitian and analytic dispersion, the Dirac velocity, van Hove curvature, and a cubic path.
+(def- bands ((lim l/CrystLimits)) -> str
+  (let* ((k 2.4183991523122903) (g (ok (b/cryst-graphene-band 0.0 0.0 1.0 2.0)))
+         (dirac (near "Dirac K" (cdr (ok (b/cryst-graphene-band k 0.0 1.0 2.0))) 0.0 1e-14))
+         (velocity (near "Dirac slope" (f64/ (cdr (ok (b/cryst-graphene-band k 1e-7 1.0 2.0))) 3e-7) 1.0 1e-13))
+         (width (near "bandwidth" (f64- (cdr g) (car g)) 12.0 1e-14))
+         (m 2.0943951023931953) (s (near "M point" (cdr (ok (b/cryst-graphene-band 0.0 m 1.0 2.0))) 2.0 1e-14))
+         (mx (cdr (ok (b/cryst-graphene-band 0.001 m 1.0 2.0)))) (my (cdr (ok (b/cryst-graphene-band 0.0 (f64+ m 0.001) 1.0 2.0))))
+         (mass (ok (b/cryst-hermitian-bands (ok (b/cryst-graphene-hamiltonian k 0.0 1.0 2.0 -0.4 0.4)))))
+         (gap (near "Hermitian mass" (f64- (cdr mass) (car mass)) 0.8 1e-14))
+         (path (ok (b/cryst-tb-path 'sc 1.0 8 lim)))
+         (sc (near "SC X" (f64-vec-ref path 52) -2.0 1e-14))
+         (bcc (near "BCC H" (ok (b/cryst-cubic-band 'bcc 6.283185307179586 0.0 0.0 1.0)) 8.0 1e-14))
+         (fcc (near "FCC X" (ok (b/cryst-cubic-band 'fcc 0.0 6.283185307179586 0.0 1.0)) 4.0 1e-14)))
+    (if (and (f64< mx s) (f64> my s) (fx= (f64-vec-len path) 150))
+      (cat (bits dirac) " " (bits velocity) " " (bits width) " " (bits mx) " " (bits my) " " (bits gap) " " (bits sc) " " (bits bcc) " " (bits fcc))
+      (error "wrong saddle curvature or path size"))))
+
+;; Checks the two limiting dispersions and the equation at finite coupling.
+(def- delta-comb () -> str
+  (let* ((ka 0.7) (pi 3.141592653589793)
+         (free (near "free parabola" (ok (b/cryst-kronig-penney ka 0.0 0)) ka 1e-15))
+         (weak (near "weak barrier" (ok (b/cryst-kronig-penney ka 1e-14 0)) ka 1e-13))
+         (origin (relative "tiny barrier at band origin" (ok (b/cryst-kronig-penney 0.0 1e-200 0))
+                   (f64sqrt 2e-200) 1e-14))
+         (well (near "infinite well" (ok (b/cryst-kronig-penney ka 1e16 2)) (f64* 3.0 pi) 1e-13))
+         (x0 (ok (b/cryst-kronig-penney ka 1.7 1)))
+         (rhs (f64+ (trig/geo-cos x0) (f64/ (f64* 1.7 (trig/geo-sin x0)) x0)))
+         (res (near "finite coupling" rhs (trig/geo-cos ka) 1e-14))
+         (edge (ok (b/cryst-kronig-edges 1.7 1))))
+    (if (and (f64< (car edge) x0) (f64< x0 (cdr edge)))
+      (cat (bits free) " " (bits weak) " " (bits origin) " " (bits well) " " (bits x0) " " (bits res)) (error "delta-comb band edges"))))
+
+;; Independently integrated with Decimal panels at 85 digits; orders 48 and 56 agreed within 60 digits.
+(def- debye ((rows (list (list f64))) (out str)) -> str
+  (if (null rows) out
+    (let* ((a (car rows)) (temp (nth 0 a))
+           (cv (relative "Debye Cv" (ok (b/cryst-debye-cv temp 1.0 1.0)) (nth 1 a) 1e-13))
+           (u (relative "Debye U" (ok (b/cryst-debye-energy temp 1.0 1.0)) (nth 2 a) 1e-13))
+           (s (relative "Debye S" (ok (b/cryst-debye-entropy temp 1.0 1.0)) (nth 3 a) 1e-13)))
+      (debye (cdr rows) (cat out " " (bits cv) ":" (bits u) ":" (bits s))))))
+
+;; Verifies both zero-angle electron counts and nonzero scattering against Decimal evaluation of the neutral fits.
+(def- neutral-line ((element sym) (zero f64) (nonzero f64)) -> str
+  (cat (bits (relative (cat (str element) " f(0)") (ok (x/cryst-form-factor element 0.0)) zero 2e-15)) ":"
+    (bits (relative (cat (str element) " f(0.35)") (ok (x/cryst-form-factor element 0.35)) nonzero 2e-15))))
+
+;; Exercises the near-backscatter branch, including the closest representable angle below 180 degrees.
+(def review-lp () -> str
+  (cat (bits (relative "LP near backscatter" (ok (x/cryst-lorentz-polarization 179.999998)) 114591559.31548049 3e-15)) " "
+    (bits (relative "LP backscatter cancellation" (ok (x/cryst-lorentz-polarization 179.999999)) 229183118.63096103 3e-15)) " "
+    (bits (relative "LP last interior angle" (ok (x/cryst-lorentz-polarization 179.99999999999997)) 8063664102031864.0 3e-15)) " "
+    (bits (relative "LP 90 degrees" (ok (x/cryst-lorentz-polarization 90.0)) 2.8284271247461903 3e-15)) " "
+    (bits (relative "LP 45 degrees" (ok (x/cryst-lorentz-polarization 45.0)) 11.086554390135441 3e-15))))
+
+;; Verifies near-parallel and near-antiparallel bases against the Gram identities and Decimal components.
+(def- skinny ((gamma f64) (beta f64) (y f64) (z f64)) -> str
+  (let* ((c (ok (l/cryst-cell 1.0 1.0 1.0 1.0 beta gamma))) (g (ok (l/cryst-metric c))) (a (ok (l/cryst-basis c))))
+    (cat (bits (near "skinny norm squared" (f64-vec-ref g 8) 1.0 4e-15)) ":"
+      (bits (near "skinny Cartesian y" (f64-vec-ref a 7) y 4e-15)) ":"
+      (bits (near "skinny Cartesian z" (f64-vec-ref a 8) z 4e-15)))))
+
+;; Uses distinctly different acute and obtuse limits to cover the two half-angle formulas.
+(def review-cell () -> str
+  (cat (skinny 1e-10 1.00000000005 0.42073552724952784 0.7287352293042363) " "
+    (skinny 3.141592652589793 2.1415926538 -0.17688292049488272 0.8226699523622044)))
+
+;; The longest-to-shortest ratio must not affect reduction cost or hide a shear against the shortest axis.
+(def review-reduction () -> str
+  (let* ((right 1.5707963267948966) (lim (l/cryst-default-limits))
+         (tall (ok (l/cryst-cell 0.001 1.0 10000.0 right right right)))
+         (shear (ok (l/cryst-cell 0.001 1.0 10000.0 right 1.5707962267948966 right)))
+         (triple (ok (l/cryst-cell 1.0 1.0 1.0 1.9823131728623846 1.9823131728623846 1.9823131728623846))))
+    (if (and (ok (l/cryst-reduced? tall lim)) (not (ok (l/cryst-reduced? shear lim))) (not (ok (l/cryst-reduced? triple lim))))
+      "MINKOWSKI_OK" (error "wrong Minkowski reduction classification"))))
+
+;; At the smallest positive cutoff, forming theta/T first rounds away a sizable part of its logarithm.
+(def review-entropy () -> str
+  (bits (near "subnormal Debye cutoff" (ok (b/cryst-debye-entropy 1.5 (bits->f64 1) 1.0)) 2238.5366110884683 2e-12)))
+
+;; Checks every neutral row at two values, including a direct regression for the Na+ mixup.
+(def review-neutral () -> str
+  (cat (neutral-line 'Na 10.9924 6.15473863149057) " "
+    (neutral-line 'C 5.9992 2.17071464756852) " " (neutral-line 'Si 13.9976 7.695826464884129) " "
+    (neutral-line 'Al 12.9937 7.308278190313426) " " (neutral-line 'Fe 25.9904 15.228125416138595) " "
+    (neutral-line 'Cu 28.9859 18.135516853233916) " " (neutral-line 'Au 78.9572 55.86783598177468) " "
+    (neutral-line 'Cl 17.0005 8.778687477323428) " " (neutral-line 'O 7.9994 3.489182872493845) " "
+    (neutral-line 'Ti 21.9972 11.951489461335677)))
+
+;; Verifies two-obtuse, near-orthogonal and pseudo-monoclinic triclinic cells against high-precision references.
+(def- review-obtuse-triclinic () -> str
+  (let* ((pi 3.141592653589793) (h 1.5707963267948966)
+         (c1 (ok (l/cryst-cell 4.0 5.0 6.0 1e-12 (f64- pi 1e-12) (f64- pi 1.5e-12))))
+         (b1 (ok (l/cryst-basis c1)))
+         (v1 (relative "obtuse 1e-12 vol" (ok (l/cryst-volume c1)) 1.1908176606272027e-22 2e-15))
+         (y1 (relative "obtuse 1e-12 cy" (f64-vec-ref b1 7) 4.501612852881143e-12 2e-15))
+         (z1 (relative "obtuse 1e-12 cz" (f64-vec-ref b1 8) 3.9687153626794116e-12 2e-15))
+         (c2 (ok (l/cryst-cell 4.0 5.0 6.0 1e-15 (f64- pi 1e-15) (f64- pi 1.5e-15))))
+         (b2 (ok (l/cryst-basis c2)))
+         (v2 (relative "obtuse 1e-15 vol" (ok (l/cryst-volume c2)) 1.2114358120061558e-28 2e-15))
+         (y2 (relative "obtuse 1e-15 cy" (f64-vec-ref b2 7) 4.4083276760104677e-15 2e-15))
+         (z2 (relative "obtuse 1e-15 cz" (f64-vec-ref b2 8) 4.1637757136628934e-15 2e-15))
+         (c3 (ok (l/cryst-cell 4.0 5.0 6.0 (f64- pi 1.5e-15) (f64- pi 1e-15) 1e-15)))
+         (b3 (ok (l/cryst-basis c3)))
+         (y3 (relative "acute-gamma two-obtuse cy" (f64-vec-ref b3 7) 2.8453985220604763e-16 1e-14))
+         (c4 (ok (l/cryst-cell 4.0 5.0 6.0 0.0018422422865444067 3.141592653589792 3.1397504113032486)))
+         (b4 (ok (l/cryst-basis c4)))
+         (y4 (relative "obtuse-gamma flat two-obtuse cy" (f64-vec-ref b4 7) 1.3202572526339517e-15 1e-14))
+         (c5 (ok (l/cryst-cell 4.0 5.0 6.0 (f64+ h 1e-8) (f64- h 1e-8) (f64- pi 1.5e-8))))
+         (b5 (ok (l/cryst-basis c5)))
+         (y5 (relative "near-orthogonal flat cy" (f64-vec-ref b5 7) 4.8985871413668399e-8 1e-14))
+         (c6 (ok (l/cryst-cell 4.0 5.0 6.0 1.5708963267948966 1.5706963267948966 2.0943951023931953)))
+         (b6 (ok (l/cryst-basis c6)))
+         (y6 (relative "near-orthogonal hexagonal cy" (f64-vec-ref b6 7) -3.4641016093575078e-4 1e-14))
+         (c7 (ok (l/cryst-cell 4.0 5.0 6.0 (f64+ h 1e-6) 1.9 (f64- h 2e-6))))
+         (b7 (ok (l/cryst-basis c7)))
+         (y7 (relative "pseudo-monoclinic cy" (f64-vec-ref b7 7) -2.1205251965524619e-6 1e-14))
+         (c8 (ok (l/cryst-cell 4.0 5.0 6.0 (f64- pi 1e-7) 1e-14 (f64- pi 1e-7))))
+         (b8 (ok (l/cryst-basis c8)))
+         (y8 (relative "two-obtuse equal-angle cy" (f64-vec-ref b8 7) -3.0000000012357862e-21 1e-14))
+         (c9 (ok (l/cryst-cell 4.0 5.0 6.0 (f64+ h 1e-10) h 1.0)))
+         (b9 (ok (l/cryst-basis c9)))
+         (y9 (relative "exact right beta cy" (f64-vec-ref b9 7) -7.1303668585454517e-10 1e-14)))
+    (cat (bits v1) ":" (bits y1) ":" (bits z1) " " (bits v2) ":" (bits y2) ":" (bits z2)
+      " " (bits y3) ":" (bits y4) ":" (bits y5) ":" (bits y6) ":" (bits y7) ":" (bits y8) ":" (bits y9))))
+
+;; Verifies R-centered Au systematic absences, tiny-occupancy retention, and near-backscatter hexagonal peak merging.
+(def- review-xrd-edges ((lim l/CrystLimits)) -> str
+  (let* ((hex (ok (l/cryst-bravais 'hexagonal 5.0 0.0 15.0 0.0 0.0 0.0)))
+         (t1 (f64/ 1.0 3.0)) (t2 (f64/ 2.0 3.0))
+         (au (sites 'Au (list (list 0.0 0.0 0.0) (list t1 t2 t1) (list t2 t1 t2)
+                              (list 0.0 0.0 0.25) (list t1 t2 (f64+ 0.25 t1)) (list t2 t1 (f64+ 0.25 t2))
+                              (list 0.0 0.0 0.5) (list t1 t2 (f64+ 0.5 t1)) (list t2 t1 (f64+ 0.5 t2))
+                              (list 0.0 0.0 0.75) (list t1 t2 (f64+ 0.75 t1)) (list t2 t1 (f64+ 0.75 t2))) nil))
+         (au-pks (ok (x/cryst-xrd-peaks hex au 0.7 5.0 25.0 lim)))
+         (au0 (ok (x/cryst-peak-data (car au-pks))))
+         (cu (ok (l/cryst-bravais 'cubic 5.0 0.0 0.0 0.0 0.0 0.0)))
+         (tiny-pks (ok (x/cryst-xrd-peaks cu (list (ok (x/cryst-site 'Si 0.0 0.0 0.0 0.0 1e-15))) 1.54 10.0 50.0 lim)))
+         (hex2 (ok (l/cryst-bravais 'hexagonal 5.0 0.0 8.0 0.0 0.0 0.0)))
+         (d110 (ok (l/cryst-d-spacing hex2 1 1 0)))
+         (lam (f64* (f64* 2.0 d110) (trig/geo-sin (f64* 179.999 0.008726646259971648))))
+         (bs-pks (ok (x/cryst-xrd-peaks hex2 (list (ok (x/cryst-site 'Si 0.0 0.0 0.0 0.0 1.0))) lam 179.0 179.9999 lim)))
+         (bs0 (ok (x/cryst-peak-data (car bs-pks)))))
+    (if (and (fx= (len au-pks) 4) (f64= (f64-vec-ref au0 2) 6.0) (f64> (f64-vec-ref au0 1) 1e8)
+             (fx= (len tiny-pks) 6) (fx= (len bs-pks) 1) (f64= (f64-vec-ref bs0 2) 6.0))
+      (cat (bits (f64-vec-ref au0 0)) ":" (bits (f64-vec-ref au0 1)) " " (bits (f64-vec-ref bs0 0)) ":" (bits (f64-vec-ref bs0 1)))
+      (error "unexpected R-centered absence, tiny-occupancy, or near-backscatter peak merge result"))))
+
+;; Runs every oracle and emits the underlying values, not just a fixed success string.
+(def main () -> str
+  (let ((lim (l/cryst-default-limits)))
+    (cat "ALL_TESTS_PASSED CRYST_XRD_OK\n"
+      (lattice-systems '(cubic tetragonal orthorhombic hexagonal rhombohedral monoclinic triclinic) "duality") "\n"
+      (more-lattice lim) "\n" (powder lim) "\n" (bands lim) "\n" (delta-comb) "\n"
+      (review-neutral) "\n" (review-lp) "\n" (review-cell) "\n" (review-obtuse-triclinic) "\n"
+      (review-xrd-edges lim) "\n" (review-reduction) "\n" (review-entropy) "\n"
+      (debye '((0.0001 2.3378181848160585e-10 5.8445454620401462e-15 7.7927272827201950e-11)
+        (0.001 2.3378181848160585e-7 5.8445454620401462e-11 7.7927272827201950e-8)
+        (0.01 0.00023378181848160585 5.8445454620401462e-7 0.000077927272827201950)
+        (0.02 0.0018702545478528467 0.0000093512727392642339 0.00062341818261761560)
+        (0.02001 0.0018730613325993187 0.0000093699893163280921 0.00062435377753310626)
+        (0.07 0.080078895399799426 0.0014027866390146743 0.026721620130479957)
+        (0.125 0.41456213361776850 0.013710110877448067 0.14724773941700984)
+        (0.2 1.1059044708155172 0.070558447079960379 0.49067189554820153)
+        (0.5 2.4762241152375084 0.66169271059143627 2.2007542685170739)
+        (1.0 2.8551964071098383 2.0232466922334440 4.0736876924725044)
+        (2.0 2.9628322562992124 4.9497778138574023 6.0981082646065006)
+        (5.0 2.9940085608586688 13.904985724859074 8.8313115962073129)
+        (10.0 2.9985005355489891 28.889998214616334 10.908505145081117)
+        (100.0 2.9999850000535713 298.87649999821429 17.815518057950881)
+        (1000.0 2.9999998500000054 2998.8751499999982 24.723265911946410)
+        (10000.0 2.9999999985000000 29998.875015000000 31.631021116678548)) "debye"))))

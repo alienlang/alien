@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge review M1: element covariance is one-directional, so a wider union element is still
+;; rejected where a narrower element type is expected.
+(def want ((xs (list i64))) -> i64 (len xs))
+
+(def bad ((xs (list (or i64 str)))) -> i64 (want xs))
+
+(def main () -> i64 0)

@@ -1,0 +1,99 @@
+#!/usr/bin/env alien-run
+;;; bench/peg/peg_alien.aln -- Alien -O2 benchmark driver for peg (2 MiB JSON + 500 KB LR Arith).
+;;;
+;;; Runs the real peg compiler + Packrat/LR bytecode VM end to end.
+;;; Usage: <bin> --call xa-cli-main -- <workload:json|arith> <fx-dir> <reps> [verify-out-path]
+
+(import result :as r)
+(import peg :as peg)
+
+;; Multi-statement left-recursive arithmetic grammar (matches bench/peg/fixtures.aln).
+(def- bench-arith-src () -> str
+  (cat
+    "Program <- (WS Add WS ';' WS)+\n"
+    "Add     <- <add: Add WS '+' WS Mul>\n"
+    "         / <sub: Add WS '-' WS Mul>\n"
+    "         / Mul\n"
+    "Mul     <- <mul: Mul WS '*' WS Unary>\n"
+    "         / <div: Mul WS '/' WS Unary>\n"
+    "         / Unary\n"
+    "Unary   <- <neg: '-' WS Unary> / Primary\n"
+    "Primary <- '(' WS Add WS ')' / <num: [0-9]+>\n"
+    "WS      <- [ \\t\\r\\n]*\n"))
+
+;; Pushes children onto worklist in reverse so index 0 is visited first.
+(def- push-kids ((ch (vec peg/PegNode)) (i i64) (wl (list peg/PegNode))) -> (list peg/PegNode)
+  (if (fx< i 0) wl (push-kids ch (fx- i 1) (cons (vec-ref ch i) wl))))
+
+;; Serializes AST in canonical pre-order ("rule:start:end:nkids:text\n") using O(1) native stack for SHA-256 verification.
+(def- canon-ast-loop ((wl (list peg/PegNode)) (sb !strbuf)) -> str
+  (if (null wl)
+    (strbuf-to-str sb)
+    (let* ((nd (car wl))
+           (ch (peg/pegnode-children nd))
+           (nch (vec-len ch))
+           ((sb1 !strbuf) (strbuf-push-str! sb (peg/pegnode-rule nd)))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 58))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 (str (peg/pegnode-start nd))))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 58))
+           ((sb5 !strbuf) (strbuf-push-str! sb4 (str (peg/pegnode-end nd))))
+           ((sb6 !strbuf) (strbuf-push-byte! sb5 58))
+           ((sb7 !strbuf) (strbuf-push-str! sb6 (str nch)))
+           ((sb8 !strbuf) (strbuf-push-byte! sb7 58))
+           ((sb9 !strbuf) (strbuf-push-str! sb8 (peg/pegnode-text nd)))
+           ((sb10 !strbuf) (strbuf-push-byte! sb9 10)))
+      (canon-ast-loop (push-kids ch (fx- nch 1) (cdr wl)) sb10))))
+
+;; Parses leading decimal digits from s.
+(def- parse-uint ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    acc))
+
+;; Runs k repetitions of peg-parse-opts, recording best kernel time in ns and final AST.
+(def- bench-loop ((g peg/PegGrammar) (inp str) (opts peg/PegParseOpts) (i i64) (k i64)
+                  (best-ns i64) (last-ast (? peg/PegNode))) -> (pair i64 (? peg/PegNode)) !io
+  (if (fx>= i k)
+    (cons best-ns last-ast)
+    (let* ((t0 (sys-time-ns))
+           (res (peg/peg-parse-opts g inp opts))
+           (dt (fx- (sys-time-ns) t0)))
+      (match res
+        ((r/Err err) (error (peg/peg-format-error err)))
+        ((r/Ok ast)
+         (bench-loop g inp opts (fx+ i 1) k (if (or (fx< best-ns 0) (fx< dt best-ns)) dt best-ns) ast))))))
+
+;; Returns CLI arguments after "--" if present, else nil.
+(def- cli-args ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (cli-args (cdr xs)))))
+
+;; CLI entrypoint for Alien PEG benchmark arm.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((a1 (cli-args (sys-argv)))
+         (args (if (pairp a1) a1 (cdr (sys-argv))))
+         (wl (car args))
+         (dir (cadr args))
+         (reps-s (car (cddr args)))
+         (reps (let ((v (parse-uint reps-s 0 (len reps-s) 0))) (if (fx> v 0) v 1)))
+         (vout (if (pairp (cdr (cddr args))) (cadr (cddr args)) ""))
+         (is-json (equal wl "json"))
+         (inp (read-file (cat dir (if is-json "/json_2m.json" "/arith_500k.txt"))))
+         (lim (peg/make-peglimits 262144 1024 16384 65536 16777216 200000000 32768 65536 2000000 16777216 65536))
+         (copts (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim))
+         (popts (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))
+         (g (match (peg/peg-compile-opts (if is-json (peg/peg-json-grammar-src) (bench-arith-src)) copts)
+              ((r/Ok cg) cg)
+              ((r/Err e) (error e))))
+         (res (bench-loop g inp popts 0 reps -1 nil))
+         (best-ns (car res))
+         (ast (cdr res)))
+    (if (null ast)
+      (error "missing ast")
+      (progn
+        (if (fx> (len vout) 0)
+          (write-file vout (canon-ast-loop (list ast) (strbuf-new 65536)))
+          nil)
+        (print (cat "RESULT arm=alien wl=" wl " bytes=" (str (len inp))
+          " nodes=" (str (peg/peg-node-count ast))
+          " kernel_ns=" (str best-ns)))
+        0))))

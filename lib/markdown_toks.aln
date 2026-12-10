@@ -1,0 +1,177 @@
+;; Markdown inline token types and zero-pvec pending-text commit helpers of the Stage A inline scanner.
+;; Tokens accumulate in a reversed (list InlineTok) with a length counter and a sparse patch map used only when a
+;; previously committed open bracket is converted into a link/image opener (eliminating all pvec-push churn).
+(module markdown_toks
+  (export InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen ITokLinkClose ITokImgOpen
+    ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-tok-idx brkentry-raw-start brkentry-is-image
+    brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
+    drop-dead-brks rebuild scan-next-of)
+
+  ;; Builds the call (head arg ...) from (name default) specs in argument order, where each (name value) override
+  ;; replaces that argument; used for self-calls that change only a few loop arguments.
+  (defmacro rebuild (head overrides &rest specs)
+    (let* ((find (lambda (self f ovs)
+                   (cond ((null ovs) nil) ((eq (car (car ovs)) f) (car ovs)) (t (self self f (cdr ovs))))))
+           (go (lambda (self ss hits acc)
+                 (if (null ss)
+                   (if (= hits (length overrides))
+                     (cons head (reverse acc))
+                     (error (cat "rebuild: unknown argument in " (format-sexp overrides))))
+                   (let ((hit (find find (car (car ss)) overrides)))
+                     (self self (cdr ss) (if hit (+ hits 1) hits)
+                           (cons (car (cdr (if hit hit (car ss)))) acc)))))))
+      (go go specs 0 nil)))
+
+  ;; Flat token stream produced by Stage A (left-to-right scan with O(1) bracket resolution).
+  (data InlineTok
+    (ITokText (s str))
+    (ITokCode (s str))
+    (ITokHardBreak)
+    (ITokSoftBreak)
+    (ITokDelim (ch i64) (orig i64) (can-open bool) (can-close bool))
+    (ITokLinkOpen (url str) (title str))
+    (ITokLinkClose)
+    (ITokImgOpen (url str) (title str))
+    (ITokImgClose)
+    (ITokSimpleLink (url str) (title str) (label str)))
+
+  ;; Open bracket frame pushed on '[' or '![' for O(1) link/image matching and link deactivation. tok-idx >= 0 is the
+  ;; 0-based forward index of its committed placeholder token; a pending bracket stores -1 - (offset in pending buffer).
+  (struct BrkEntry (tok-idx i64) (raw-start i64) (is-image bool) (id i64))
+
+  ;; Number of ASCII spaces ending s[lo, i).
+  (def- trail-sp ((s str) (lo i64) (i i64) (acc i64)) -> i64
+    (if (and (fx> i lo) (fx= (byte s (fx- i 1)) 32)) (trail-sp s lo (fx- i 1) (fx+ acc 1)) acc))
+
+  ;; Length of the run of backslashes ending at s[i].
+  (def- bs-run ((s str) (i i64) (k i64)) -> i64
+    (if (and (fx>= i 0) (fx= (byte s i) 92)) (bs-run s (fx- i 1) (fx+ k 1)) k))
+
+  ;; True when the ']' at q is unescaped: the scanner only ever reaches a ']' after an even backslash run.
+  (def- unescaped-p ((s str) (q i64)) -> bool
+    (fx= (fxand (bs-run s (fx- q 1) 0) 1) 0))
+
+  ;; True when scanning back from i (not below lo) meets a '[' before an unescaped ']'.
+  (def- near-open-p ((s str) (i i64) (lo i64)) -> bool
+    (cond
+      ((or (fx< i 0) (fx< i lo)) nil)
+      ((fx= (byte s i) 91) t)
+      ((and (fx= (byte s i) 93) (unescaped-p s i)) nil)
+      (t (near-open-p s (fx- i 1) lo))))
+
+  ;; True when the ']' at q could close a link or image: followed by '(' or '[', or references exist with near '['.
+  (def- closer-p ((s str) (q i64) (n i64) (refs? bool)) -> bool
+    (let ((nx (if (fx< (fx+ q 1) n) (byte s (fx+ q 1)) 0)))
+      (or (fx= nx 40) (fx= nx 91) (and refs? (near-open-p s (fx- q 1) (fx- q 1000))))))
+
+  ;; (unescaped ']' bytes . those that could close a link) from the ']' at q (-1: none) on, packed as a pair.
+  (def- count-closers ((s str) (q i64) (n i64) (refs? bool) (pops i64) (closers i64)) -> (pair i64 i64)
+    (cond
+      ((fx< q 0) (cons pops closers))
+      ((unescaped-p s q)
+       (count-closers s (bytes-find-byte-in s (fx+ q 1) n 93) n refs? (fx+ pops 1)
+                      (if (closer-p s q n refs?) (fx+ closers 1) closers)))
+      (t (count-closers s (bytes-find-byte-in s (fx+ q 1) n 93) n refs? pops closers))))
+
+  ;; True when the newest bracket on brks is still pending (its text has not been committed).
+  (def- pending-p ((brks (list BrkEntry))) -> bool
+    (and (pairp brks) (fx< (brkentry-tok-idx (car brks)) 0)))
+
+  ;; Text token of ps[cur, end), reusing ps itself when that is the whole string.
+  (def- text-tok ((ps str) (cur i64) (end i64)) -> InlineTok
+    (ITokText (if (and (fx= cur 0) (fx= end (len ps))) ps (sub ps cur end))))
+
+  ;; Splits the pending entries off the top of brks: returns (values pending-oldest-first committed-rest).
+  (def- pend-split ((brks (list BrkEntry)) (acc (list BrkEntry))) -> (values (list BrkEntry) (list BrkEntry))
+    (if (and (pairp brks) (fx< (brkentry-tok-idx (car brks)) 0))
+      (pend-split (cdr brks) (cons (car brks) acc))
+      (values acc brks)))
+
+  ;; Prepends text and placeholder tokens for pending entries (oldest first) onto reversed toks; returns (values toks tlen done).
+  (def- pend-emit ((ps str) (base i64) (cur i64) (end i64) (pend-es (list BrkEntry)) (toks (list InlineTok))
+                   (tlen i64) (done (list BrkEntry))) -> (values (list InlineTok) i64 (list BrkEntry))
+    (if (null pend-es)
+      (if (fx< cur end)
+        (values (cons (text-tok ps cur end) toks) (fx+ tlen 1) done)
+        (values toks tlen done))
+      (let* ((e (car pend-es))
+             (img (brkentry-is-image e))
+             (at-pos (fx+ base (fx- -1 (brkentry-tok-idx e))))
+             (has-pre (fx< cur at-pos))
+             (t1 (if has-pre (cons (text-tok ps cur at-pos) toks) toks))
+             (l1 (if has-pre (fx+ tlen 1) tlen)))
+        (pend-emit ps base (fx+ at-pos (if img 2 1)) end (cdr pend-es)
+                   (cons (ITokText (if img "![" "[")) t1) (fx+ l1 1)
+                   (cons (make-brkentry l1 (brkentry-raw-start e) img (brkentry-id e)) done)))))
+
+  ;; Commits pending text ps[base, end) onto reversed toks with placeholders for pending brackets.
+  (def- pend-commit ((toks (list InlineTok)) (tlen i64) (ps str) (base i64) (end i64) (brks (list BrkEntry)))
+    -> (values (list InlineTok) i64 (list BrkEntry))
+    (bind (pends rest) (pend-split brks nil)
+      (pend-emit ps base base end pends toks tlen rest)))
+
+  ;; Opens bracket brk as a link/image over pending text ps[base, end), returning (values toks tlen patches rest).
+  (def- close-commit ((toks (list InlineTok)) (tlen i64) (patches (? (map i64 InlineTok))) (ps str) (base i64) (end i64)
+                      (brk BrkEntry) (rest (list BrkEntry)) (url str) (title str)) -> (values (list InlineTok) i64 (? (map i64 InlineTok)) (list BrkEntry))
+    (let* ((img (brkentry-is-image brk))
+           (idx (brkentry-tok-idx brk))
+           (open (if img (ITokImgOpen url title) (ITokLinkOpen url title))))
+      (if (fx>= idx 0)
+        (let ((p2 (put (if (null patches) (map) patches) idx open)))
+          (if (fx< base end)
+            (values (cons (text-tok ps base end) toks) (fx+ tlen 1) p2 rest)
+            (values toks tlen p2 rest)))
+        (let* ((at-pos (fx+ base (fx- -1 idx)))
+               (body (fx+ at-pos (if img 2 1))))
+          (bind (t0 l0 r0)
+            (cond
+              ((pending-p rest) (pend-commit toks tlen ps base at-pos rest))
+              ((fx< base at-pos)
+               (values (cons (text-tok ps base at-pos) toks) (fx+ tlen 1) rest))
+              (t (values toks tlen rest)))
+            (let ((t1 (cons open t0))
+                  (l1 (fx+ l0 1)))
+              (if (fx< body end)
+                (values (cons (text-tok ps body end) t1) (fx+ l1 1) patches r0)
+                (values t1 l1 patches r0))))))))
+
+  ;; Reverses rev-toks into forward order in one pass, substituting sparse link/image opener patches when non-empty.
+  (def- rev-apply-loop ((rev-toks (list InlineTok)) (idx i64) (patches (map i64 InlineTok))
+                        (acc (list InlineTok))) -> (list InlineTok)
+    (if (null rev-toks)
+      acc
+      (let ((tk (if (has patches idx) (get patches idx) (car rev-toks))))
+        (rev-apply-loop (cdr rev-toks) (fx- idx 1) patches (cons tk acc)))))
+
+  ;; Converts reversed Stage A token list and optional sparse patch map into a forward (list InlineTok).
+  (def- rev-apply-toks ((rev-toks (list InlineTok)) (tlen i64) (patches (? (map i64 InlineTok)))) -> (list InlineTok)
+    (if (null patches)
+      (reverse rev-toks)
+      (rev-apply-loop rev-toks (fx- tlen 1) patches nil)))
+
+  ;; Keeps the newest k entries of brks: an entry deeper than the number of ']' bytes left can never be popped.
+  (def- drop-dead-brks ((brks (list BrkEntry)) (k i64) (acc (list BrkEntry))) -> (list BrkEntry)
+    (if (or (fx<= k 0) (null brks)) (reverse acc) (drop-dead-brks (cdr brks) (fx- k 1) (cons (car brks) acc))))
+
+  ;; Self-call (head ...) of the inline scanner with the named scanner state overridden.
+  (defmacro scan-next-of (head &rest overrides)
+    (let* ((one (lambda (o)
+                  (let ((k (car o)) (a (car (cdr o))) (b (car (cdr (cdr o)))))
+                    (cond
+                      ((eq k 'push) `((tok ,a)))
+                      ((eq k 'text)
+                       `((phi plo) (last-sp (trail-sp ,a 0 (len ,a) 0))
+                         (pend (strbuf-push-str! (strbuf-push-slice! pend s plo phi) ,a))))
+                      ((eq k 'slice)
+                       `((phi ,b) (plo (if (and (fx= phi ,a) (fx> phi plo)) plo ,a))
+                         (last-sp (if (fx= (byte s (fx- ,b 1)) 32) (trail-sp s ,a ,b 0) 0))
+                         (pend (if (or (and (fx= phi ,a) (fx> phi plo)) (fx= phi plo))
+                                 pend
+                                 (strbuf-push-slice! pend s plo phi)))))
+                      (t (list o))))))
+           (ovs (lambda (self xs) (if (null xs) nil (append (one (car xs)) (self self (cdr xs)))))))
+      (append (list 'rebuild head (ovs ovs overrides))
+              '((s s) (pos pos) (n n) (bt-map bt-map) (last-rp last-rp) (last-gt last-gt) (refs refs) (toks toks)
+                (tlen tlen) (patches patches) (brks brks) (next-id next-id) (deact-up-to deact-up-to) (dcnt dcnt)
+                (has-open has-open) (last-rk last-rk) (last-rv last-rv) (rb-left rb-left) (lk-left lk-left)
+                (bdepth bdepth) (last-sp last-sp) (plo plo) (phi phi) (pend pend) (tok nil))))))

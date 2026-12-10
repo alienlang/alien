@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: a refinement over a non-numeric base type works the same way; `NonEmptyStr` keeps `str`
+;; as its compiled type and constrains the length.
+(type NonEmptyStr (str s (> (len s) 0)))
+(def width ((s NonEmptyStr)) -> i64 (len s))
+(def main () -> (list i64) (list (width "a") (width "abcd")))

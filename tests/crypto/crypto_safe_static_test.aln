@@ -1,0 +1,260 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/crypto_safe_static_test.aln -- Compile-time rejection and constant-time audit of crypto_safe
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/crypto_safe_static_test.aln
+;;; (or build/alien --strict-types --lib-dir lib --file tests/crypto/crypto_safe_static_test.aln --run xa-cli-main).
+;;;
+;;; 1. Compile-time rejection: small snippets written to a private /tmp/w9_1_neg.XXXXXX directory are compiled with
+;;;    `build/alien --strict-types --caps none --lib-dir lib --check-only --file <snippet>` (every compile check runs,
+;;;    no artifact is kept and nothing is run). Each must exit non-zero with its exact diagnostic: reusing a consumed
+;;;    AeadStream (annotated, unannotated, progn and loop-free double use, closure capture), passing an Ed25519SignKey
+;;;    where an Ed25519VerifyKey is expected, an Aead256Key where a GcmSiv256Key is expected, an Ed25519SignKey as an
+;;;    AEAD key, a sealing stream to open!, a forged stream record, mixed-type key-ct-eq, and calling the private key
+;;;    constructor or raw-byte accessor. A positive control (the same code without the misuse) must compile and run.
+;;;    The rejection also holds under --no-typecheck (uniqueness checking is not part of the type checker).
+;;; 2. Constant-time taint (`alien-ir-verify --ct-check`, Level A AIR-L + Level B post-RA MIR, -O1 and -O2, x86-64
+;;;    and AArch64): the AES-256-GCM-SIV secret paths (per-nonce key derivation, POLYVAL over GHASH, tag block, the
+;;;    little-endian CTR and the fused GHASH segment loop) must PASS, and a mutated POLYVAL mulX with a secret branch
+;;;    must FAIL (the audit is not vacuous).
+;;; Prints "PASS crypto_safe_static_test n=<checks>" and exits 0, or the failures and exits 1; a missing tool fails
+;;; closed (the gate needs build/alien and build/alien-ir-verify, which `make` always builds).
+
+;; True iff needle occurs in s.
+(def- has ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; True iff path is an executable non-directory.
+(def- exe-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Run argv, returning (exit-code . stdout ++ stderr).
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((ex (sys-exec argv "")))
+    (cons (car ex) (cat (cadr ex) (nth 2 ex)))))
+
+;; Snippet prelude: imports plus typed key fixtures.
+(def- prelude () -> str
+  (cat "(import crypto_safe :as cs)\n(import result :as res)\n"
+       "(def- key () -> cs/Aead256Key (match (cs/aead256-key \"0123456789abcdef0123456789abcdef\")"
+       " ((res/Ok k) k) ((res/Err e) (error e))))\n"
+       "(def- edk () -> cs/Ed25519SignKey (match (cs/ed25519-sign-key \"0123456789abcdef0123456789abcdef\")"
+       " ((res/Ok k) k) ((res/Err e) (error e))))\n"
+       "(def- s0 () -> cs/AeadStream (cs/aead-stream-new (key) 'chacha20-poly1305 'client \"ctx\"))\n"))
+
+;; Negative cases: (name body exact-diagnostic).
+(def- neg-cases () -> (list (list str))
+  (list
+    (list "reuse-consumed-stream"
+          (cat "(def main () -> str (let* (((s cs/AeadStream) (s0)) ((a cs/AeadStream) (cs/aead-stream-seal! s \"\" \"m1\"))"
+               " ((b cs/AeadStream) (cs/aead-stream-seal! s \"\" \"m2\"))) (str (cs/aead-stream-out b))))")
+          "Uniqueness error: aliased/double use of unique variable s")
+    (list "reuse-unannotated-stream"
+          (cat "(def main () -> str (let* ((s (s0)) (a (cs/aead-stream-seal! s \"\" \"m1\")) (b (cs/aead-stream-seal! s \"\" \"m2\")))"
+               " (str (cs/aead-stream-out b))))")
+          "Uniqueness error: non-unique value passed to !param of crypto_safe/aead-stream-seal!")
+    (list "reuse-stream-in-progn"
+          (cat "(def main () -> str (let (((s cs/AeadStream) (s0))) (progn (cs/aead-stream-seal! s \"\" \"m1\")"
+               " (str (cs/aead-stream-out (cs/aead-stream-seal! s \"\" \"m2\"))))))")
+          "Uniqueness error: aliased/double use of unique variable s")
+    (list "capture-stream-in-closure"
+          (cat "(def main () -> str (let* (((s cs/AeadStream) (s0)) (f (lambda () (cs/aead-stream-seal! s \"\" \"m1\"))))"
+               " (str (cs/aead-stream-out (cs/aead-stream-seal! s \"\" \"m2\")))))")
+          "Uniqueness error: cannot capture unique variable in closure: s")
+    (list "sign-key-as-verify-key" "(def main () -> bool (cs/verify-ed25519 (edk) \"\" \"\"))"
+          (cat "Type error in main: argument to crypto_safe/verify-ed25519 expected struct:crypto_safe/ed25519verifykey,"
+               " got struct:crypto_safe/ed25519signkey"))
+    (list "aead-key-as-gcm-siv-key"
+          "(def main () -> str (match (cs/aes256-gcm-siv-seal (key) \"0123456789ab\" \"\" \"\") ((res/Ok v) v) ((res/Err e) e)))"
+          (cat "Type error in main: argument to crypto_safe/aes256-gcm-siv-seal expected struct:crypto_safe/gcmsiv256key,"
+               " got struct:crypto_safe/aead256key"))
+    (list "ed25519-key-as-aead-key"
+          "(def main () -> i64 (cs/aead-stream-count (cs/aead-stream-new (edk) 'chacha20-poly1305 'client \"\")))"
+          (cat "Type error in main: argument to crypto_safe/aead-stream-new expected struct:crypto_safe/aead256key,"
+               " got struct:crypto_safe/ed25519signkey"))
+    (list "seal-stream-to-open"
+          (cat "(def main () -> i64 (let* (((s cs/AeadStream) (s0)) ((r cs/AeadOpenStream) (cs/aead-stream-open! s \"\" \"\")))"
+               " (cs/aead-open-stream-count r)))")
+          "Type error in main: record is missing required key :rx")
+    (list "forged-stream-record"
+          "(def main () -> i64 (let (((s cs/AeadStream) (map ':out (res/Ok \"\")))) (cs/aead-stream-count s)))"
+          "Type error in main: record is missing required key :tx")
+    (list "mixed-key-ct-eq" "(def main () -> bool (cs/key-ct-eq (key) (edk)))"
+          (cat "Type error: argument 2 of trait method crypto_safe/key-ct-eq expects crypto_safe/aead256key"
+               " but got crypto_safe/ed25519signkey"))
+    (list "private-key-constructor"
+          "(def main () -> i64 (cs/aead-stream-count (cs/aead-stream-new (cs/make-aead256key \"x\") 'aes-256-gcm 'client \"\")))"
+          "Module error: symbol make-aead256key is not exported by module crypto_safe")
+    (list "raw-key-accessor" "(def main () -> str (cs/aead256key-k (key)))"
+          "Module error: symbol aead256key-k is not exported by module crypto_safe")))
+
+;; Positive control: the misuse-free stream use compiles and runs.
+(def- pos-body () -> str
+  (cat "(def main () -> str (let* (((s cs/AeadStream) (s0)) ((a cs/AeadStream) (cs/aead-stream-seal! s \"\" \"m1\"))"
+       " ((b cs/AeadStream) (cs/aead-stream-seal! a \"\" \"m2\"))) (cat \"count=\" (str (cs/aead-stream-count b)))))"))
+
+;; Failure accumulator: (fails . checks).
+(type Acc (pair (list str) i64))
+
+;; Record one check.
+(def- note ((acc Acc) (ok bool) (msg str)) -> Acc
+  (cons (if ok (car acc) (cons msg (car acc))) (fx+ (cdr acc) 1)))
+
+;; Compile one snippet with extra flags; (rc . output).
+(def- compile-snippet ((alien str) (dir str) (name str) (body str) (flags (list str))) -> (pair i64 str) (!fs !exec)
+  (let* ((f (cat dir "/" name ".aln"))
+         (_w (write-file f (cat (prelude) body "\n"))))
+    (run (append (cons alien flags) (list "--lib-dir" "lib" "--file" f)))))
+
+;; Run every negative case under strict flags, plus the uniqueness cases under --no-typecheck.
+(def- neg-loop ((alien str) (dir str) (cases (list (list str))) (acc Acc)) -> Acc (!fs !exec)
+  (if (null cases)
+    acc
+    (let* ((c (car cases))
+           (r (compile-snippet alien dir (nth 0 c) (nth 1 c) (list "--strict-types" "--caps" "none" "--check-only")))
+           (acc (note acc (and (not (fx= (car r) 0)) (has (cdr r) (nth 2 c)))
+                  (cat "negative " (nth 0 c) ": want non-zero exit with '" (nth 2 c) "', got rc=" (str (car r)) ": "
+                       (sub (cdr r) 0 (if (fx< (len (cdr r)) 300) (len (cdr r)) 300)))))
+           (acc (if (has (nth 2 c) "Uniqueness error")
+                  (let ((r2 (compile-snippet alien dir (cat (nth 0 c) "-notc") (nth 1 c) (list "--no-typecheck" "--check-only"))))
+                    (note acc (and (not (fx= (car r2) 0)) (has (cdr r2) (nth 2 c)))
+                      (cat "negative " (nth 0 c) " under --no-typecheck: rc=" (str (car r2)))))
+                  acc)))
+      (neg-loop alien dir (cdr cases) acc))))
+
+;; Positive control: passes --check-only under the same flags, then builds and the binary prints count=2.
+(def- pos-check ((alien str) (dir str) (acc Acc)) -> Acc (!fs !exec)
+  (let* ((c (compile-snippet alien dir "positive-check" (pos-body) (list "--strict-types" "--caps" "none" "--check-only")))
+         (acc (note acc (and (fx= (car c) 0) (has (cdr c) "no errors, no artifact"))
+                (cat "positive control failed --check-only: " (cdr c))))
+         (r (compile-snippet alien dir "positive-control" (pos-body)
+              (list "--strict-types" "--caps" "none" "--bin" (cat dir "/positive-control.bin"))))
+         (acc (note acc (fx= (car r) 0) (cat "positive control failed to compile: " (cdr r)))))
+    (if (fx= (car r) 0)
+      (let ((x (run (list (cat dir "/positive-control.bin") "--call" "main"))))
+        (note acc (and (fx= (car x) 0) (has (cdr x) "count=2")) (cat "positive control run: " (cdr x))))
+      acc)))
+
+;; ============================================================
+;; Constant-time taint audit
+;; ============================================================
+
+;; Library sources bundled (in dependency order) for the audit fixture.
+(def- bundle-paths () -> (list str)
+  (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
+        "lib/crypto.aln" "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
+        "lib/crypto_aes_ct.aln" "lib/crypto_hpke.aln" "lib/crypto_mldsa_ntt.aln" "lib/crypto_mldsa.aln"))
+
+;; Concatenate the library sources.
+(def- bundle ((paths (list str))) -> str !fs-ro
+  (if (null paths) "" (cat (read-file (car paths)) "\n" (bundle (cdr paths)))))
+
+;; Test-only probes injected into crypto_safe: round keys built from secret bytes (public indices, proven byte
+;; range, as in tests/crypto/ct_taint_test.aln) feeding the private tag and CTR kernels, and a deliberately leaky
+;; mulX (secret branch) that must be flagged.
+(def- probes () -> str
+  (cat "  (def- probe-ks ((s str) (i i64) (v !i64-vec)) -> !i64-vec\n"
+       "    (if (fx>= i 120) v (probe-ks s (fx+ i 1) (put v i (byte s (fxand i 15))))))\n"
+       "  (def siv-tag-probe ((k str) (auth str) (nonce str) (aad str) (pt str)) -> str\n"
+       "    (siv-tag (probe-ks k 0 (i64-vec-make 120 0)) auth nonce aad pt))\n"
+       "  (def siv-ctr-probe ((k str) (tag str) (pt str)) -> str (siv-ctr (probe-ks k 0 (i64-vec-make 120 0)) tag pt))\n"
+       "  (def mulx-leaky ((r str)) -> str\n"
+       "    (strbuf-to-str (mulx-loop (strbuf-new 16) r 0 (if (fx= (fxand (byte r 15) 1) 1) 225 0))))\n"))
+
+;; crypto_safe source with the probes exported and appended inside its module form.
+(def- injected () -> str !fs-ro
+  (let* ((src (read-file "lib/crypto_safe.aln"))
+         (k (string-find src "(export " 0))
+         (s1 (cat (sub src 0 (fx+ k 8)) "siv-keys siv-tag-probe siv-ctr-probe mulx-leaky " (sub src (fx+ k 8) (len src))))
+         (e (last-close s1 (fx- (len s1) 1))))
+    (cat (sub s1 0 e) "\n" (probes) (sub s1 e (len s1)))))
+
+;; Index of the last ')' at or before i.
+(def- last-close ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) 0) ((fx= (at s i) 41) i) (t (last-close s (fx- i 1)))))
+
+;; The audit fixture: bundled libraries, injected crypto_safe and a driver reaching every audited path.
+(def- fixture () -> str !fs-ro
+  (cat (bundle (bundle-paths)) (injected) "\n"
+       "(import crypto_safe :as cs)\n(import result :as res)\n"
+       "(def xa-cli-main () !io\n"
+       "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
+       "    (match (cs/gcm-siv256-key k)\n"
+       "      ((res/Ok sk) (progn (print (cs/aes256-gcm-siv-seal sk n \"aad\" \"msg\"))\n"
+       "                          (print (cs/aes256-gcm-siv-open sk n \"aad\" \"0123456789abcdef0123\"))\n"
+       "                          (print (car (cs/siv-keys k n)))\n"
+       "                          (print (cs/siv-tag-probe k k n \"a\" \"p\")) (print (cs/siv-ctr-probe k k \"p\"))\n"
+       "                          (print (cs/mulx-leaky k)) 0))\n"
+       "      ((res/Err e) (progn (print e) 1)))))\n"))
+
+;; Secret-path specs that must PASS (both levels, -O1 and -O2).
+(def- ct-pass-specs () -> (list str)
+  (list "crypto_safe/siv-keys:0s" "crypto_safe/polyval:0s,1s,2s" "crypto_safe/mulx-ghash:0s"
+        "crypto_safe/rev-blocks:0s" "crypto_safe/blk-fix:0s,1s" "siv-tag-probe:0s,1s,3s,4s"
+        "siv-ctr-probe:0s,2s" "crypto_hpke/ghash-blocks3:0s,1s,2s,3s"))
+
+;; Spec that must FAIL with a secret branch (mutation control).
+(def- ct-fail-spec () -> str "mulx-leaky:0s")
+
+;; --ct-check arguments for specs.
+(def- ct-args ((specs (list str))) -> (list str)
+  (if (null specs) nil (cons "--ct-check" (cons (car specs) (ct-args (cdr specs))))))
+
+;; Check every pass spec at both optimization levels in out.
+(def- ct-pass-loop ((out str) (specs (list str)) (tag str) (acc Acc)) -> Acc
+  (if (null specs)
+    acc
+    (let* ((s (car specs))
+           (acc (note acc (has out (cat "CT-CHECK PASS [" tag "O1] " s " ")) (cat "ct [" tag "O1] " s " did not PASS")))
+           (acc (note acc (has out (cat "CT-CHECK PASS [" tag "O2] " s " ")) (cat "ct [" tag "O2] " s " did not PASS"))))
+      (ct-pass-loop out (cdr specs) tag acc))))
+
+;; Audit one target (report tag prefix "" for x86-64, "a64-" for AArch64): every pass spec passes, the mutation fails with a secret branch.
+(def- ct-target ((irv str) (comp str) (path str) (arch (list str)) (tag str) (acc Acc)) -> Acc !exec
+  (let* ((r (run (append (list irv "--compiler" comp "--file" path) arch
+                         (ct-args (append (ct-pass-specs) (list (ct-fail-spec)))))))
+         (out (cdr r))
+         (acc (ct-pass-loop out (ct-pass-specs) tag acc))
+         (f (ct-fail-spec)))
+    (note acc (and (has out (cat "CT-CHECK FAIL [" tag "O1] " f " ")) (has out (cat "CT-CHECK FAIL [" tag "O2] " f " "))
+                   (has out "crypto_safe/mulx-leaky") (has out "secret branch"))
+      (cat "ct [" tag "] mutation control " f " was not flagged"))))
+
+;; Both targets.
+(def- ct-audit ((irv str) (comp str) (dir str) (acc Acc)) -> Acc (!fs-ro !fs !exec)
+  (let* ((path (cat dir "/ct_safe.aln"))
+         (_w (write-file path (fixture)))
+         (acc (ct-target irv comp path nil "" acc)))
+    (ct-target irv comp path (list "--arch" "aarch64") "a64-" acc)))
+
+;; ============================================================
+;; Entry points
+;; ============================================================
+
+;; Private temporary directory under /tmp, or "" on failure.
+(def- make-dir () -> str !exec
+  (let* ((r (run (list "/usr/bin/env" "mktemp" "-d" "/tmp/w9_1_neg.XXXXXX")))
+         (o (cdr r)))
+    (if (and (fx= (car r) 0) (fx> (len o) 1)) (sub o 0 (fx- (len o) 1)) "")))
+
+;; Run every section and report; returns the process exit status.
+(def main () -> i64 (!io !fs-ro !fs !exec)
+  (let ((alien "build/alien") (irv "build/alien-ir-verify") (comp "build/alien-compiler"))
+    (cond
+      ((not (and (exe-p alien) (exe-p irv) (exe-p comp)))
+       (progn (print "FAIL crypto_safe_static_test: build/alien, build/alien-ir-verify or build/alien-compiler not found")
+              1))
+      (t
+       (let ((dir (make-dir)))
+         (if (fx= (len dir) 0)
+           (progn (print "FAIL crypto_safe_static_test: mktemp failed") 1)
+           (let* ((acc (pos-check alien dir (neg-loop alien dir (neg-cases) (cons nil 0))))
+                  (acc (ct-audit irv comp dir acc))
+                  (_rm (run (list "/usr/bin/env" "rm" "-rf" "--" dir))))
+             (if (null (car acc))
+               (progn (print (cat "PASS crypto_safe_static_test n=" (str (cdr acc)))) 0)
+               (progn (print (cat "FAIL crypto_safe_static_test: " (str (reverse (car acc))))) 1)))))))))
+
+;; alien-run entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (main))

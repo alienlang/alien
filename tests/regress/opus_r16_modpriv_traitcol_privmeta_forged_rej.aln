@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 review CRITICAL: the module privacy record is compiler-internal. User source carrying one must be
+;; rejected by every frontend, so it can never re-own another module's private names, re-publish a module's private
+;; helpers, or hide a public definition.
+(module secret (export pub) (def- helper () -> i64 999) (def pub () -> i64 (helper)))
+(module evil (export go) (def go () -> i64 (secret/helper)))
+(import evil :as e)
+(__xa_mod_priv_meta (quote (("secret/helper" . "evil"))))
+(def main () -> i64 (e/go))

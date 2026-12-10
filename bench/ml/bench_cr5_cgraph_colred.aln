@@ -1,0 +1,209 @@
+#!/usr/bin/env alien-run
+;;; CR5-W1 Before vs After on one GPU, in ABBA order with a fresh daemon per block.
+;;; (A) Column sums [16648,64], [16648,256], [4096,1024] (f32): the generated kernels (ALIEN_ML_COLRED=0, the
+;;;     before path; the generic one-thread-per-column kernel fuse_rt.aln emits, and for [16648,64] also the
+;;;     block-per-column kernel exec_rt_cuda.aln picks) vs the block-tiled kernel. Device time per reduction is
+;;;     (median replay of a 33-launch graph - median replay of a 1-launch graph) / 32.
+;;; (B) A 4,500-op training-style plan: before = eager execution with the generated kernels (what a
+;;;     plan above the former 2,048-op pool cap ran as), after = one captured CUDA Graph with tiled sums.
+;;; Use ALIEN_ML_CR5_GPU=1 only inside an exclusive GPU allocation; --self-test runs (B) on the CPU daemon.
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.plan_opt_rt :as po)
+(import ml.cuda_ops :as cops)
+(import ml.gpu_ir :as ir)
+
+;; Stops on a daemon error instead of timing a failed call.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "CR5 benchmark: " (str (cdr r))))))
+
+;; Fails the run with a labelled message.
+(def- check ((c bool) (label str)) -> bool
+  (if c t (error (cat "CR5 benchmark: " label))))
+
+;; Fills bounded nonuniform binary32 values with a fixed 32-bit LCG.
+(def- random-fill ((v !f32-vec) (i i64) (n i64) (state i64)) -> !f32-vec
+  (if (fx= i n) v
+    (let* ((x (fxand (fx+ (fx* state 1664525) 1013904223) 4294967295))
+           ((next !f32-vec) (put v i (f64- (f64/ (f64 (fxshr x 8)) 8388608.0) 1.0))))
+      (random-fill next (fx+ i 1) n x))))
+
+;; Produces n repeatable values in [-1, 1).
+(def- random-f32 ((n i64) (seed i64)) -> f32-vec
+  (random-fill (f32-vec-make n 0.0) 0 n seed))
+
+;; Loads the unchecked generated kernel of a family (axis: fuse_rt.aln, blk: exec_rt_cuda.aln) for n columns.
+;; Returns (kid . KERNEL_LAUNCH prefix).
+(def- load-sum ((s rt/RtSession) (fam sym) (n i64)) -> (pair i64 str) (!io !fs !net !try)
+  (let* ((k (ir/gir-with-checked (cond ((eq fam 'blk) (cops/cuda-op-reduce-block-kernel 'sum 'f32))
+                                       ((eq fam 'warp) (cops/cuda-op-reduce-warp-kernel 'sum 'f32))
+                                       (t (cops/cuda-op-reduce-axis-kernel 'sum 'f32))) nil))
+         (kid (ok (rt/rt-kernel-load s k))) (bx (ir/girkernel-bx k))
+         (gx (if (eq fam 'axis) (fx/ (fx+ n (fx- bx 1)) bx) n)))
+    (cons kid (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 " (str bx) " 1 1 0 5"))))
+
+;; FILL plus `reps` column sums of p:0 into r:0 (one graph node per launch once captured).
+(def- reps-lines ((kl str) (m i64) (n i64) (reps i64) (acc (list str))) -> (list str)
+  (if (fx= reps 0) (cons (cat "FILL f32 " (str n) " 0.0") acc)
+    (reps-lines kl m n (fx- reps 1)
+                (cons (cat kl " r:f32:p:0 w:f32:r:0 s:i64:1 s:i64:" (str m) " s:i64:" (str n)) acc))))
+
+;; Frees a list of handles.
+(def- free-all ((s rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (ok (rt/rt-free s (car hs))))) (free-all s (cdr hs)))))
+
+;; Times one PLAN_RUN (replay plus output copy and sync), freeing its outputs outside the timed region.
+(def- tick ((s rt/RtSession) (p i64) (ins (list i64))) -> i64 (!io !net !try)
+  (let* ((t0 (sys-time-ns)) (outs (ok (rt/rt-plan-run s p ins nil))) (dt (fx- (sys-time-ns) t0)))
+    (free-all s outs)
+    dt))
+
+;; Collects n timings of one plan.
+(def- samples ((s rt/RtSession) (p i64) (ins (list i64)) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx= n 0) acc (samples s p ins (fx- n 1) (cons (tick s p ins) acc))))
+
+;; Median replay time of a plan in ns after warm-up (the first run captures).
+(def- median-run ((s rt/RtSession) (p i64) (ins (list i64)) (warm i64) (n i64)) -> f64 (!io !net !try)
+  (let ((_w (samples s p ins warm nil)))
+    (f64 (bench/median-i64 (samples s p ins n nil)))))
+
+;; Device microseconds per column sum for one shape, plus the result for the parity report.
+(def- colred-block ((s rt/RtSession) (fam sym) (m i64) (n i64)) -> (pair f64 f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((kl (cdr (load-sum s fam n))) (x (ok (rt/rt-upload-f32 s (random-f32 (fx* m n) 7))))
+         (p1 (ok (rt/rt-plan-create s 1 (list 0) (reps-lines kl m n 1 nil))))
+         (p33 (ok (rt/rt-plan-create s 1 (list 0) (reps-lines kl m n 33 nil))))
+         (t1 (median-run s p1 (list x) 3 15)) (t33 (median-run s p33 (list x) 3 15))
+         (outs (ok (rt/rt-plan-run s p1 (list x) nil))) (v (ok (rt/rt-download-f32 s (car outs))))
+         (info (ok (rt/rt-plan-info s p33))))
+    (check (fx>= (po/plan-info-int info "captures") 1) (cat "colred plan did not capture: " info))
+    (ok (rt/rt-plan-free s p1))
+    (ok (rt/rt-plan-free s p33))
+    (free-all s (cons x outs))
+    (cons (f64/ (f64- t33 t1) 32000.0) v)))
+
+;; One training layer at op index base: a = x + h, g = relu(a), dbias = column-sum(g), h' = g * 0.5.
+(def- layer-lines ((kl str) (base i64) (prev str) (m i64) (n i64)) -> (list str)
+  (let ((g (cat "r:" (str (fx+ base 1)))))
+    (list (cat "EW_BINARY add p:0 " prev) (cat "EW_BINARY max r:" (str base) " p:3") (cat "FILL f32 " (str n) " 0.0")
+          (cat kl " r:f32:" g " w:f32:r:" (str (fx+ base 2)) " s:i64:1 s:i64:" (str m) " s:i64:" (str n))
+          (cat "EW_BINARY mul " g " p:2"))))
+
+;; Builds the whole plan by prepending layers from last to first.
+(def- train-lines ((kl str) (l i64) (m i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx< l 0) acc
+    (let ((prev (if (fx= l 0) "p:1" (cat "r:" (str (fx- (fx* 5 l) 1))))))
+      (train-lines kl (fx- l 1) m n (append (layer-lines kl (fx* 5 l) prev m n) acc)))))
+
+;; Median step time in ms of the 900-layer (4,500-op) plan and its PLAN_INFO.
+(def- train-block ((s rt/RtSession) (m i64) (n i64) (runs i64)) -> (pair f64 str) (!io !fs !fs-ro !net !try)
+  (let* ((kl (cdr (load-sum s 'axis n)))
+         (ins (list (ok (rt/rt-upload-f32 s (random-f32 (fx* m n) 5))) (ok (rt/rt-upload-f32 s (random-f32 (fx* m n) 9)))
+                    (ok (rt/rt-fill s "f32" (fx* m n) 0.5)) (ok (rt/rt-fill s "f32" (fx* m n) 0.0))))
+         (p (ok (rt/rt-plan-create s 4 (list 4499 4497) (train-lines kl 899 m n nil))))
+         (ns (median-run s p ins 2 runs)) (info (ok (rt/rt-plan-info s p))))
+    (ok (rt/rt-plan-free s p))
+    (free-all s ins)
+    (cons (f64/ ns 1000000.0) info)))
+
+;; Quotes the executable path as one shell word.
+(def- shell-path ((path str)) -> str
+  (cat "'" (s/replace-all path "'" "'\"'\"'") "'"))
+
+;; A launcher pinning the mode: 'before = generated kernels (and eager plans for 'train), 'after = tiled + graphs.
+(def- launcher ((dir str) (bin str) (mode sym) (eager bool)) -> str (!fs !try)
+  (let ((path (sh/path-join dir (cat "daemon-" (str mode) (if eager "-eager" "")))))
+    (check (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=" (if eager "0" "1") "\n"
+                                      (if (eq mode 'before) "export ALIEN_ML_COLRED=0\n" "unset ALIEN_ML_COLRED\n")
+                                      "exec " (shell-path bin) " \"$@\"\n") 448) "write launcher")
+    path))
+
+;; Starts a fresh daemon for one measurement block and always stops it.
+(def- block ((bin str) (backend str) (body (fn (rt/RtSession) any (!io !fs !fs-ro !net !exec !try))))
+  -> any (!io !fs !fs-ro !net !exec !try)
+  (let* ((s (ok (rt/rt-start bin backend)))
+         (r (xa-try (lambda ()
+                      (let ((v (ok (rt/with-ml-epoch s (lambda () (body s)) nil))))
+                        (check (equal (get (ok (rt/rt-info s)) "active_handles") "0") "benchmark block leaked handles")
+                        v)))))
+    (ok (rt/rt-stop s))
+    (check (eq (at r 0) 'ok) (str (at r 1)))
+    (at r 1)))
+
+;; Largest |a - b| / (1 + |a|) over the outputs of two runs.
+(def- max-rel ((a f32-vec) (b f32-vec) (i i64) (acc f64)) -> f64
+  (if (fx= i (len a)) acc
+    (let ((d (f64/ (num/f64-abs (f64- (at a i) (at b i))) (f64+ 1.0 (num/f64-abs (at a i))))))
+      (max-rel a b (fx+ i 1) (if (f64> d acc) d acc)))))
+
+;; One fresh-daemon column-sum block.
+(def- colred-run ((l str) (fam sym) (m i64) (n i64)) -> (pair f64 f32-vec) (!io !fs !fs-ro !net !exec !try)
+  (block l "cuda" (lambda ((s rt/RtSession)) (colred-block s fam m n))))
+
+;; One fresh-daemon 4,500-op plan block.
+(def- train-run ((l str) (m i64) (n i64)) -> (pair f64 str) (!io !fs !fs-ro !net !exec !try)
+  (block l "cuda" (lambda ((s rt/RtSession)) (train-block s m n 10))))
+
+;; ABBA column-sum comparison for one shape, printing per-block and averaged device times.
+(def- colred-abba ((dir str) (bin str) (fam sym) (m i64) (n i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((before (launcher dir bin 'before nil)) (after (launcher dir bin 'after nil))
+         (a1 (colred-run before fam m n)) (b1 (colred-run after fam m n))
+         (b2 (colred-run after fam m n)) (a2 (colred-run before fam m n))
+         (ta (f64/ (f64+ (car a1) (car a2)) 2.0)) (tb (f64/ (f64+ (car b1) (car b2)) 2.0)))
+    (print (cat "COLRED [" (str m) "," (str n) "] f32 " (str fam) "-kernel before_us=" (str ta)
+                " (A1 " (str (car a1)) ", A2 " (str (car a2)) ") after_us=" (str tb) " (B1 " (str (car b1))
+                ", B2 " (str (car b2)) ") speedup=" (str (f64/ ta tb)) "x max_rel_before_vs_after="
+                (str (max-rel (cdr a1) (cdr b1) 0 0.0))))
+    t))
+
+;; ABBA 4,500-op step comparison: eager generated kernels vs one captured graph with tiled sums.
+(def- train-abba ((dir str) (bin str) (m i64) (n i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((before (launcher dir bin 'before t)) (after (launcher dir bin 'after nil))
+         (a1 (train-run before m n)) (b1 (train-run after m n))
+         (b2 (train-run after m n)) (a2 (train-run before m n))
+         (ta (f64/ (f64+ (car a1) (car a2)) 2.0)) (tb (f64/ (f64+ (car b1) (car b2)) 2.0)))
+    (check (fx= (po/plan-info-int (cdr a1) "captures") 0) (cat "before must run eagerly: " (cdr a1)))
+    (check (and (fx= (po/plan-info-int (cdr b1) "captures") 1) (fx>= (po/plan-info-int (cdr b1) "replays") 10))
+           (cat "after must capture once and replay: " (cdr b1)))
+    (print (cat "CGRAPH 4500-op plan [" (str m) "," (str n) "] before_ms=" (str ta) " (eager, captures="
+                (str (po/plan-info-int (cdr a1) "captures")) ") after_ms=" (str tb) " (captures="
+                (str (po/plan-info-int (cdr b1) "captures")) " replays=" (str (po/plan-info-int (cdr b1) "replays"))
+                " colred=" (str (po/plan-info-int (cdr b1) "colred")) ") speedup=" (str (f64/ ta tb)) "x"))
+    t))
+
+;; Uses only the verified build or an explicit daemon override.
+(def- daemon () -> str (!fs !fs-ro !exec)
+  (let ((ov (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal ov "") (ok (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p ov) ov)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Runs the CPU self-test, or the GPU benchmark when explicitly enabled.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((args (cli-args)))
+    (cond
+      ((and (equal args (list "--self-test")) (null (sh/which "cc")) (equal (sh/getenv-or "ALIEN_ML_RT_BIN" "") ""))
+       (print "[SKIP] CR5 benchmark self-test: cc not found"))
+      ((equal args (list "--self-test"))
+       (let ((r (block (daemon) "cpu" (lambda ((s rt/RtSession)) (train-block s 64 64 2)))))
+         (check (fx= (po/plan-info-int (cdr r) "ops") 4500) (cdr r))
+         (print (cat "CPU 4500-op plan step_ms=" (str (car r))))
+         (print "M13_CR5_BENCH_SELF_TEST_PASSED")))
+      ((not (null args)) (error "usage: bench_cr5_cgraph_colred.aln [--self-test]"))
+      ((not (equal (sh/getenv-or "ALIEN_ML_CR5_GPU" "0") "1"))
+       (print "[SKIP] CR5 CUDA benchmark: set ALIEN_ML_CR5_GPU=1 within an exclusive GPU allocation"))
+      ((equal (sh/getenv-or "ALIEN_ML_ALLOW_MOCK" "0") "1") (error "live CUDA benchmark cannot allow a mock"))
+      (t (let* ((bin (daemon)) (dir (sh/mktemp-dir "alien-cr5-bench"))
+                (r (xa-try (lambda ()
+                             (colred-abba dir bin 'axis 16648 64)
+                             (colred-abba dir bin 'blk 16648 64)
+                             (colred-abba dir bin 'axis 16648 256)
+                             (colred-abba dir bin 'axis 4096 1024)
+                             (train-abba dir bin 2048 64)))))
+           (sh/rm-rf dir)
+           (check (eq (at r 0) 'ok) (str (at r 1)))
+           (print "M13_CR5_BENCH_DONE")))))
+  0)

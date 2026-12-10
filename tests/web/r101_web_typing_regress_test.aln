@@ -1,0 +1,149 @@
+;;; tests/web/r101_web_typing_regress_test.aln -- R101 regressions for deferred SafeHtml table pages on both servers
+;;; A SafeHtml table page now defers its pure cell functions to serialization, so SafeHtml (and WebResp around it)
+;;; makes an effect claim and an untyped value can no longer flow into either type. Two library builds broke and
+;;; this program fails to compile on them: web.server in every non-strict program (an untyped binding in its
+;;; response writer) and web.h3_server even under --strict-types (an untyped xa-try result returned as WebResp).
+;;; Live checks: deferred pages over HTTP/1.1 and HTTP/3 carry the exact document bytes, HEAD keeps the length
+;;; without a body, and a cell function that crashes while the page renders is a 500 on its own HTTP/3 stream (the
+;;; connection keeps serving) instead of a stream reset, with the gate counting it as a panic.
+;;; Run in both typing modes (and -O2 / --gc-size 65536 / aarch64 under qemu-aarch64 the same way):
+;;;   build/alien --acr -O1 --lib-dir lib --file tests/web/r101_web_typing_regress_test.aln --run xa-cli-main
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/r101_web_typing_regress_test.aln --run xa-cli-main
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_h3 :as h3)
+(import web.html :as html)
+(import web.types :as wt)
+(import web.server :as srv)
+(import web.h3_server :as h3s)
+
+;; Abort on the first failing check so a broken path can never print PASS.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "r101_web_typing_regress_test FAIL: " label))))
+
+;; Require a live resource before the next protocol step.
+(def- (need v) ((label str) (val (? v))) -> v
+  (if (null val) (error (cat "r101_web_typing_regress_test FAIL: " label)) val))
+
+;; Escaped-name cell of a table row.
+(def- cell-name ((uid i64)) -> str (cat "User <" (str uid) "> & \"q\" 'x'"))
+
+;; Link cell of a table row, with a blocked scheme every eight rows.
+(def- cell-url ((uid i64)) -> str
+  (if (fx= (fxand uid 7) 0) "javascript:x" (cat "https://example.com/u/" (str uid))))
+
+;; Name cell that fails for one row the way an out-of-range lookup in a pure cell function does.
+(def- cell-crash ((uid i64)) -> str
+  (if (fx= uid 37) (error "cell crash on purpose") (cell-name uid)))
+
+;; Deferred table page of rows rows (crash selects the failing name cell).
+(def- page ((rows i64) (crash bool)) -> html/SafeHtml
+  (if crash
+    (html/html-render-table-page-safe "T<1>" 0 rows (lambda ((uid i64)) -> str (cell-crash uid))
+      (lambda ((uid i64)) -> str (cell-url uid)) "profile")
+    (html/html-render-table-page-safe "T<1>" 0 rows (lambda ((uid i64)) -> str (cell-name uid))
+      (lambda ((uid i64)) -> str (cell-url uid)) "profile")))
+
+;; Shared handler: /ok and /empty are deferred pages of 100 and 0 rows, /crash fails while rendering row 37.
+(def- serve ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+  (let ((p (wt/webreq-path req)))
+    (cond
+      ((equal p "/ok") (wt/resp-html-safe 200 nil (page 100 nil)))
+      ((equal p "/empty") (wt/resp-html-safe 200 nil (page 0 nil)))
+      ((equal p "/crash") (wt/resp-html-safe 200 nil (page 100 t)))
+      (t (wt/resp-text 404 "Not Found")))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP/1.1 (web.server streams deferred pages through its reusable buffers)
+;; ---------------------------------------------------------------------------
+
+;; Read fd to EOF (bounded by 2 s per read), or nil on a timeout.
+(def- read-all ((fd i64) (acc (list str))) -> (? str) !io
+  (let ((s (net/acr-tcp-read-opt fd 65536 2000)))
+    (cond
+      ((null s) nil)
+      ((fx= (len s) 0) (bytes-concat (reverse acc)))
+      (t (read-all fd (cons s acc))))))
+
+;; One HTTP/1.1 request with Connection: close; the whole response, or "" on connect or read failure.
+(def- h1-fetch ((port i64) (method str) (path str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) ""
+      (let* ((req (cat method " " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+             (w (net/acr-tcp-write-opt fd req 2000))
+             (out (if (null w) nil (read-all fd nil))))
+        (net/acr-tcp-close fd)
+        (if (null out) "" out)))))
+
+;; Body after the head of a raw response ("" without a head end).
+(def- h1-body ((wire str)) -> str
+  (let ((e (string-find wire "\r\n\r\n" 0))) (if (fx< e 0) "" (sub wire (fx+ e 4) (len wire)))))
+
+;; Deferred pages over HTTP/1.1: exact streamed bytes and Content-Length, HEAD without a body, an empty table.
+(def- run-h1 () -> i64 (!io !fs-ro !actors)
+  (match (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (serve req env)))
+    ((res/Err e) (error (cat "r101_web_typing_regress_test FAIL: h1 start: " e)))
+    ((res/Ok s)
+     (let* ((port (srv/web-server-port s))
+            (want (html/safehtml-bytes (page 100 nil)))
+            (ok (h1-fetch port "GET" "/ok"))
+            (hd (h1-fetch port "HEAD" "/ok"))
+            (em (h1-fetch port "GET" "/empty")))
+       (check "h1 200" (string-eq-at ok 0 "HTTP/1.1 200 OK\r\n"))
+       (check "h1 streamed body bytes" (equal (h1-body ok) want))
+       (check "h1 content-length" (fx>= (string-find ok (cat "content-length: " (str (len want)) "\r\n") 0) 0))
+       (check "h1 HEAD 200" (string-eq-at hd 0 "HTTP/1.1 200 OK\r\n"))
+       (check "h1 HEAD length" (fx>= (string-find hd (cat "content-length: " (str (len want)) "\r\n") 0) 0))
+       (check "h1 HEAD no body" (equal (h1-body hd) ""))
+       (check "h1 empty table" (equal (h1-body em) (html/safehtml-bytes (page 0 nil))))
+       (srv/web-server-stop s)
+       3))))
+
+;; ---------------------------------------------------------------------------
+;; HTTP/3 (web.h3_server renders deferred pages inside its per-stream guard)
+;; ---------------------------------------------------------------------------
+
+;; Status of a response, or -1 when the stream gave none (reset, timeout).
+(def- status-of ((r (? h3/H3Response))) -> i64 (if (null r) -1 (h3/h3response-status r)))
+
+;; Body of a response, or "" when none arrived.
+(def- body-of ((r (? h3/H3Response))) -> str (if (null r) "" (h3/h3response-body r)))
+
+;; Deferred pages over HTTP/3, the crash-to-500 contract on a live connection, and the gate's accounting.
+(def- run-h3 () -> i64 (!io !actors !fs-ro !try)
+  (match (h3s/h3-server-start (h3s/h3-default-cfg)
+           (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (serve req env)))
+    ((res/Err e) (error (cat "r101_web_typing_regress_test FAIL: h3 start: " e)))
+    ((res/Ok s)
+     (let* ((port (h3s/h3-server-port s))
+            (cl (need "h3 connect" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+            (want (html/safehtml-bytes (page 100 nil)))
+            (ok (h3s/h3-client-get cl "/ok" 20000))
+            (crash (h3s/h3-client-get cl "/crash" 20000))
+            (again (h3s/h3-client-get cl "/ok" 20000))
+            (hd (h3s/h3-client-req cl "HEAD" "/ok" nil "" 20000))
+            (em (h3s/h3-client-get cl "/empty" 20000)))
+       (check "h3 200" (fx= (status-of ok) 200))
+       (check "h3 deferred body bytes" (equal (body-of ok) want))
+       (check (cat "h3 crashing cell -> 500 (got " (str (status-of crash)) ")") (fx= (status-of crash) 500))
+       (check "h3 crash body is the plain 500" (equal (body-of crash) (wt/http-status-reason 500)))
+       (check "h3 connection serves after the crash" (and (fx= (status-of again) 200) (equal (body-of again) want)))
+       (check "h3 HEAD 200 without body" (and (fx= (status-of hd) 200) (equal (body-of hd) "")))
+       (check "h3 empty table" (equal (body-of em) (html/safehtml-bytes (page 0 nil))))
+       (let ((st (need "h3 stats present" (h3s/h3-server-stats s))))
+         (check "h3 stats requests" (fx= (h3s/h3stats-requests st) 5))
+         (check "h3 stats 2xx" (fx= (h3s/h3stats-s2xx st) 4))
+         (check "h3 stats 5xx" (fx= (h3s/h3stats-s5xx st) 1))
+         (check "h3 stats panics" (fx= (h3s/h3stats-panics st) 1))
+         (check "h3 stats inflight drained" (fx= (h3s/h3stats-inflight st) 0)))
+       (h3s/h3-client-close cl)
+       (check "h3 stop" (h3s/h3-server-stop s))
+       5))))
+
+;; Run both transports and print the PASS summary.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
+  (let* ((n1 (run-h1))
+         (n3 (run-h3)))
+    (print (cat "PASS r101_web_typing_regress_test: h1-requests=" (str n1) " h3-requests=" (str n3)))
+    0))

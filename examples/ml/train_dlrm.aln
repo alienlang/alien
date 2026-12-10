@@ -1,0 +1,178 @@
+;;; examples/ml/train_dlrm.aln -- Train a DLRM RecSys model with RowWiseAdagrad + Adam + safetensors
+;;; Run from repo root:
+;;;   ./build/alien -O1 --lib-dir lib --file examples/ml/train_dlrm.aln --run main
+;;; Render as Python:
+;;;   ./build/alien-render --lang py examples/ml/train_dlrm.aln
+
+(import sh :as sh)
+(import ml.philox :as philox)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.ckpt :as ckpt)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; Unwraps an (ok . val) pair or fails with a contextual error.
+(def unwrap (label res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat label ": " (format-sexp res)))))
+
+;; Returns the first n elements of list xs.
+(def take (n xs)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+
+;; Drops the first n elements of list xs.
+(def drop (n xs)
+  (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+
+;; Collects map values in exact key order.
+(def map-vals (m ks)
+  (if (null ks) nil (cons (get m (car ks)) (map-vals m (cdr ks)))))
+
+;; Builds a map from parallel key and value lists.
+(def zip-map (ks vs acc)
+  (if (null ks) acc (zip-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Uploads every Tensor in map m to sess preserving keys ks.
+(def upload-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (if (null ks)
+    (make-map)
+    (let* ((k (car ks))
+           (t (unwrap "upload" (xrt/ml-upload-tensor! sess (get m k)))))
+      (put (upload-map! sess m (cdr ks)) k t))))
+
+;; Downloads every runtime Tensor in map m back to host f32 Tensors.
+(def download-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (if (null ks)
+    (make-map)
+    (let* ((k (car ks))
+           (rt-t (get m k))
+           (vals (unwrap "download" (xrt/ml-to-host-list! sess rt-t)))
+           (host-t (ten/tensor-from-f32-list (ten/tensor-shape rt-t) vals)))
+      (put (download-map! sess m (cdr ks)) k host-t))))
+
+;; Uploads a JaggedBag's index, count, and (when present) per-entry weight tensors to sess.
+(def upload-bag! (sess bag) (!io !fs !fs-ro !net !try)
+  (let ((w (rec/jaggedbag-weights bag)))
+    (rec/make-jaggedbag
+      (rec/jaggedbag-batch-size bag)
+      (unwrap "up-v" (xrt/ml-upload-tensor! sess (rec/jaggedbag-values bag)))
+      (unwrap "up-b" (xrt/ml-upload-tensor! sess (rec/jaggedbag-bag-ids bag)))
+      (unwrap "up-c" (xrt/ml-upload-tensor! sess (rec/jaggedbag-counts bag)))
+      (if (null w) nil (unwrap "up-w" (xrt/ml-upload-tensor! sess w))))))
+
+;; Executes one DLRM step using RowWiseAdagrad for sparse tables and Adam for dense MLPs.
+(def train-step! (sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels triu-idx) (!io !fs !fs-ro !net !try)
+  (let* ((vg (ag/value-and-grad
+               (lambda (p) (rec/dlrm-loss cfg p dense-x bags labels nil triu-idx))
+               params))
+         (loss-t (car vg))
+         (grads (cdr vg))
+         (sp-upd (rec/rowwise-adagrad-step (get params "sparse") (get grads "sparse")
+                                           sp-opt 0.08 0.0 0.0 1e-3))
+         (dn-upd (rec/adam-step (get params "dense") (get grads "dense")
+                                dn-opt 0.03 0.9 0.99 1e-3 1e-5))
+         (new-sp (car sp-upd))
+         (new-sp-opt (cdr sp-upd))
+         (new-dn (car dn-upd))
+         (new-dn-opt (cdr dn-upd))
+         (n-sp (len sp-ks))
+         (n-dn (len dn-ks))
+         (outs (cons loss-t
+                     (append (map-vals new-sp sp-ks)
+                             (append (map-vals (rec/adagradstate-sums new-sp-opt) sp-ks)
+                                     (append (map-vals new-dn dn-ks)
+                                             (append (map-vals (optim/adamstate-m new-dn-opt) dn-ks)
+                                                     (map-vals (optim/adamstate-v new-dn-opt) dn-ks)))))))
+         (donated (append (map-vals (get params "sparse") sp-ks)
+                          (append (map-vals (rec/adagradstate-sums sp-opt) sp-ks)
+                                  (append (map-vals (get params "dense") dn-ks)
+                                          (append (map-vals (optim/adamstate-m dn-opt) dn-ks)
+                                                  (map-vals (optim/adamstate-v dn-opt) dn-ks))))))
+         (real (unwrap "ml-run!" (xrt/ml-run! sess outs donated)))
+         (loss-v (car (unwrap "dl-loss" (xrt/ml-to-host-list! sess (car real)))))
+         (_f1 (unwrap "free-loss" (rt/rt-free sess (ten/tensor-rt-handle (car real)))))
+         (rest0 (cdr real))
+         (sp1 (zip-map sp-ks (take n-sp rest0) (make-map)))
+         (rest1 (drop n-sp rest0))
+         (sp-s1 (zip-map sp-ks (take n-sp rest1) (make-map)))
+         (rest2 (drop n-sp rest1))
+         (dn1 (zip-map dn-ks (take n-dn rest2) (make-map)))
+         (rest3 (drop n-dn rest2))
+         (dn-m1 (zip-map dn-ks (take n-dn rest3) (make-map)))
+         (dn-v1 (zip-map dn-ks (drop n-dn rest3) (make-map)))
+         (p1 (put (put (make-map) "sparse" sp1) "dense" dn1))
+         (sp-opt1 (rec/make-adagradstate (rec/adagradstate-step new-sp-opt) sp-s1))
+         (dn-opt1 (optim/make-adamstate (optim/adamstate-step new-dn-opt) dn-m1 dn-v1)))
+    (list loss-v p1 sp-opt1 dn-opt1)))
+
+;; Runs total training steps, logging NE from the same BCE for the fixed balanced batch.
+(def train-loop! (sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels triu-idx
+                  step total first-loss last-loss) (!io !fs !fs-ro !net !try)
+  (if (fx> step total)
+    (list first-loss last-loss params)
+    (let* ((res (train-step! sess cfg sp-ks dn-ks params sp-opt dn-opt dense-x bags labels triu-idx))
+           (lv (at res 0))
+           (fl (if (fx= step 1) lv first-loss))
+           (_log (if (or (fx= step 1) (fx= step total) (fx= (fxmod step 5) 0))
+                   ;; The four unweighted labels have p=1/2, so background entropy is ln(2).
+                   (let ((nev (num/f32-round (f64/ lv 0.6931471805599453))))
+                     (print (cat "step " (str step) "/" (str total) " bce=" (str lv) " ne=" (str nev))))
+                   t)))
+      (train-loop! sess cfg sp-ks dn-ks (at res 1) (at res 2) (at res 3)
+                   dense-x bags labels triu-idx (fx+ step 1) total fl lv))))
+
+;; Trains a 4-table DLRM for 15 steps, verifies loss/NE drop, and round-trips .safetensors.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
+         (sess (unwrap "rt-start" (rt/rt-start rt-bin "auto")))
+         (tmpdir (sh/mktemp-dir "train-dlrm"))
+         (run-res
+           (xa-try
+             (lambda ()
+               (let* ((cfg (rec/make-dlrmcfg 6 8 '("cat0" "cat1" "cat2" "cat3") '(32 24 16 20) '(16 8) '(32 1) 'sum))
+                      (init-p (rec/init-dlrm cfg (philox/rng-key 2026 9)))
+                      (sp-ks (map-keys (get init-p "sparse")))
+                      (dn-ks (map-keys (get init-p "dense")))
+                      (sp-opt0-h (rec/rowwise-adagrad-init (get init-p "sparse") 0.0))
+                      (dn-opt0-h (optim/adamw-init (get init-p "dense")))
+                      (p0 (put (put (make-map) "sparse" (upload-map! sess (get init-p "sparse") sp-ks))
+                               "dense" (upload-map! sess (get init-p "dense") dn-ks)))
+                      (sp-opt0 (rec/make-adagradstate 0 (upload-map! sess (rec/adagradstate-sums sp-opt0-h) sp-ks)))
+                      (dn-opt0 (optim/make-adamstate 0
+                                 (upload-map! sess (optim/adamstate-m dn-opt0-h) dn-ks)
+                                 (upload-map! sess (optim/adamstate-v dn-opt0-h) dn-ks)))
+                      (dense-x (unwrap "up-dx" (xrt/ml-upload-tensor! sess
+                                 (ten/tensor-from-f32-list '(4 6)
+                                   '(0.8 0.2 -0.3 0.5 0.1 0.9
+                                     -0.7 -0.4 0.6 -0.2 -0.8 -0.1
+                                     0.6 0.5 -0.1 0.4 0.7 0.3
+                                     -0.5 -0.6 0.4 -0.7 -0.3 -0.8)))))
+                      (labels (unwrap "up-y" (xrt/ml-upload-tensor! sess
+                                (ten/tensor-from-f32-list '(4 1) '(1.0 0.0 1.0 0.0)))))
+                      (b0 (upload-bag! sess (rec/jagged-bag-from-offsets '(0 2 3 5 6) '(1 4 20 2 5 25) nil)))
+                      (b1 (upload-bag! sess (rec/jagged-bag-from-offsets '(0 1 3 3 5) '(3 12 18 11 19) nil)))
+                      (b2 (upload-bag! sess (rec/jagged-bag-from-offsets '(0 2 4 5 7) '(0 3 10 14 2 9 15) nil)))
+                      (b3 (upload-bag! sess (rec/jagged-bag-from-offsets '(0 1 2 4 5) '(1 17 0 6 18) nil)))
+                      (bags (put (put (put (put (make-map) "cat0" b0) "cat1" b1) "cat2" b2) "cat3" b3))
+                      (triu (unwrap "up-triu" (xrt/ml-upload-tensor! sess (rec/dlrm-triu-indices 4))))
+                      (res (train-loop! sess cfg sp-ks dn-ks p0 sp-opt0 dn-opt0 dense-x bags labels triu 1 15 0.0 0.0))
+                      (final-p (at res 2))
+                      (host-p (put (put (make-map) "sparse" (download-map! sess (get final-p "sparse") sp-ks))
+                                   "dense" (download-map! sess (get final-p "dense") dn-ks)))
+                      (ckpt-path (cat tmpdir "/dlrm.safetensors"))
+                      (_sv (unwrap "save" (ckpt/safetensors-save ckpt-path (rec/flatten-param-tree host-p)
+                                                                 (put (make-map) "arch" "DLRM"))))
+                      (reloaded (rec/unflatten-param-tree (car (unwrap "load" (ckpt/safetensors-load ckpt-path))))))
+                 (and (f64< (at res 1) (f64* 0.3 (at res 0)))
+                      (equal (ten/tensor-to-list (get (get host-p "sparse") "cat0"))
+                             (ten/tensor-to-list (get (get reloaded "sparse") "cat0"))))))))
+         (_rm (sh/rm-rf tmpdir))
+         (_stop (rt/rt-stop sess)))
+    (if (and (eq (at run-res 0) 'ok) (at run-res 1))
+      (progn (print "TRAIN_DLRM_OK") 0)
+      (error (cat "TRAIN_DLRM_FAILED: " (format-sexp run-res))))))

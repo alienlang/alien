@@ -1,0 +1,140 @@
+;;; Native mime gates: 50,000 mixed media-type, Accept, multipart and Quoted-Printable operations in under
+;;; 250 ms (about 60 ms on an idle core; the bound absorbs a busy SMT sibling or a shared CPU), and boundary,
+;;; header, part-flood, oversized-input and Quoted-Printable bombs rejected in under 1 ms each (a flood of valid
+;;; named parts gets 5 ms because its first 1,000 parts are parsed). Timers exclude fixture construction; each
+;;; gate keeps the best of several runs to absorb scheduler noise.
+(import mime :as m)
+(import result :as res)
+
+;; Repeats s n times by doubling.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+        ((fx= (fxand n 1) 0) (rep (cat s s) (fxshr n 1)))
+        (t (cat s (rep (cat s s) (fxshr n 1))))))
+
+;; A browser-shaped two-field form.
+(def- form () -> str
+  (cat "--XyZ\r\nContent-Disposition: form-data; name=\"user\"\r\n\r\nada\r\n"
+       "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XyZ--\r\n"))
+
+;; Runs one operation of kind i mod 4 and returns a size that proves it produced the expected value.
+(def- op ((i i64) (body str)) -> i64
+  (let ((k (fxand i 3)))
+    (cond
+      ((fx= k 0) (match (m/media-type-parse "text/html; charset=\"utf-8\"; q=1") ((res/Ok v) (length (m/media-type-params v))) (_ -1000)))
+      ((fx= k 1) (match (m/accept-negotiate "text/html;q=0.9, application/json, */*;q=0.1" (list "text/html" "application/json"))
+                   ((res/Ok (res/Some v)) (len v)) (_ -1000)))
+      ((fx= k 2) (match (m/multipart-parse "multipart/form-data; boundary=XyZ" body) ((res/Ok ps) (length ps)) (_ -1000)))
+      (t (match (m/qp-encode "Café = 3 €, a line that is long enough to need one soft break somewhere here")
+           ((res/Ok e) (match (m/qp-decode e) ((res/Ok d) (fx- (len d) 80)) (_ -1000))) (_ -1000))))))
+
+;; Runs n operations, summing their checksums.
+(def- run-ops ((n i64) (i i64) (body str) (acc i64)) -> i64
+  (if (fx>= i n) acc (run-ops n (fx+ i 1) body (fx+ acc (op i body)))))
+
+;; Times 50,000 operations, returning -1 when any result was wrong.
+(def- timed-ops ((body str)) -> i64 !io
+  (let* ((start (sys-time-ns)) (sum (run-ops 50000 0 body 0)) (ns (fx- (sys-time-ns) start)))
+    (if (fx= sum (fx* 12500 (fx+ 20 (fx- 79 80)))) ns -1)))
+
+;; Keeps the best of n runs; any wrong result fails the gate.
+(def- best-ops ((body str) (n i64) (best i64)) -> i64 !io
+  (if (fx= n 0) best
+    (let ((ns (timed-ops body))) (if (fx< ns 0) -1 (best-ops body (fx- n 1) (if (fx< ns best) ns best))))))
+
+;; Times one rejection, requiring an Err whose message contains needle.
+(def- reject-ns ((thunk (fn () (res/Result i64 str))) (needle str)) -> i64 !io
+  (let* ((start (sys-time-ns)) (r (funcall thunk)) (ns (fx- (sys-time-ns) start)))
+    (match r ((res/Err e) (if (fx>= (string-find e needle 0) 0) ns -1)) (_ -1))))
+
+;; Keeps the best of n timed rejections.
+(def- best-reject ((thunk (fn () (res/Result i64 str))) (needle str) (n i64) (best i64)) -> i64 !io
+  (if (fx= n 0) best
+    (let ((ns (reject-ns thunk needle))) (if (fx< ns 0) -1 (best-reject thunk needle (fx- n 1) (if (fx< ns best) ns best))))))
+
+;; Maps any multipart result to a part count.
+(def- (count-parts a) ((r (res/Result (list a) str))) -> (res/Result i64 str)
+  (match r ((res/Ok ps) (res/Ok (length ps))) ((res/Err e) (res/Err e))))
+
+;; Maps any string result to its length.
+(def- str-len ((r (res/Result str str))) -> (res/Result i64 str)
+  (match r ((res/Ok s) (res/Ok (len s))) ((res/Err e) (res/Err e))))
+
+;; Prints a measurement and checks it against a bound in nanoseconds.
+(def- report ((name str) (ns i64) (limit i64)) -> bool !io
+  (progn (print (cat name ": " (str ns) " ns")) (and (fx>= ns 0) (fx< ns limit))))
+
+;; Every bomb must be rejected for its intended reason in under 1 ms.
+(def- bombs? () -> bool !io
+  (let* ((ct "multipart/form-data; boundary=b")
+         (flood (rep "--b\r\n\r\n" 100000))
+         (named (rep "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n" 100000))
+         (long-header (cat "--b\r\nX-Big: " (rep "h" 1048576) "\r\n\r\nv\r\n--b--"))
+         (many-headers (cat "--b\r\n" (headers 70 nil) "\r\nv\r\n--b--"))
+         (qp-bad (cat "=ZZ" (rep "a" 67108861)))
+         (full (rep "x" 67108864))
+         (ff (rep (bytes-byte 255) 67108864)))
+    (and (report "100k empty parts rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct flood))) "parts" 5 1000000000) 1000000)
+         ;; Here the first 1,000 parts are valid named fields that must be fully parsed before the limit applies.
+         (report "100k named parts: 1,000 parsed, then rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct named))) "parts" 5 1000000000) 5000000)
+         (report "1 MiB header line rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct long-header))) "header byte budget" 5 1000000000) 1000000)
+         (report "70 headers in one part rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct many-headers))) "too many headers" 5 1000000000) 1000000)
+         (report "71-byte boundary rejected" (best-reject (lambda () (count-parts (m/multipart-parse (cat "multipart/form-data; boundary=" (rep "b" 71)) named))) "boundary" 5 1000000000) 1000000)
+         (report "boundary with trailing space rejected" (best-reject (lambda () (count-parts (m/multipart-parse "multipart/form-data; boundary=\"b \"" named))) "boundary" 5 1000000000) 1000000)
+         (report "CRLF-injected boundary rejected" (best-reject (lambda () (count-parts (m/multipart-parse "multipart/form-data; boundary=\"b\r\nX: 1\"" named))) "invalid" 5 1000000000) 1000000)
+         (report "64 MiB body over a 64 MiB - 1 budget rejected"
+           (best-reject (lambda () (count-parts (m/multipart-parse-opts ct full (m/mime-opts 67108863 1000 64 16384)))) "exceeds" 5 1000000000) 1000000)
+         (report "64 MiB =ZZ Quoted-Printable rejected" (best-reject (lambda () (str-len (m/qp-decode qp-bad))) "escape" 5 1000000000) 1000000)
+         (report "64 MiB of 0xFF to Quoted-Printable rejected" (best-reject (lambda () (str-len (m/qp-encode ff))) "encoded output exceeds" 5 1000000000) 1000000)
+         (report "64 MiB of 'a' to Quoted-Printable rejected" (best-reject (lambda () (str-len (m/qp-encode full))) "encoded output exceeds" 5 1000000000) 1000000)
+         (report "64 MiB Accept header rejected" (best-reject (lambda () (count-parts (m/accept-parse full))) "16384" 5 1000000000) 1000000)
+         (report "64 MiB media type rejected" (best-reject (lambda () (count-parts (match (m/media-type-parse full) ((res/Ok v) (res/Ok (m/media-type-params v))) ((res/Err e) (res/Err e))))) "16384" 5 1000000000) 1000000)
+         (report "64 MiB encoded-word header rejected" (best-reject (lambda () (str-len (m/rfc2047-decode full))) "16384" 5 1000000000) 1000000))))
+
+;; Builds n distinct header lines.
+(def- headers ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (string-join acc "") (headers (fx- n 1) (cons (cat "X-" (str n) ": v\r\n") acc))))
+
+;; The exact output-size precheck is linear: 22 MiB of 0xFF (66 MiB encoded) is refused before allocating.
+(def- ceilings? () -> bool !io
+  (let* ((bin (rep (bytes-byte 255) 23068672))
+         (start (sys-time-ns)) (r (m/qp-encode bin)) (ns (fx- (sys-time-ns) start))
+         (fit (rep "x" 67108864)))
+    (and (match r ((res/Err e) (fx>= (string-find e "encoded output exceeds" 0) 0)) (_ nil))
+         (report "22 MiB QP output-size precheck" ns 2000000000)
+         (report "32 MiB whitespace run decoded in linear time" (ws-run-ns (cat (rep " " 33554432) "x")) 2000000000)
+         (report "64 offers x 1,000 parameters negotiated" (wide-negotiation-ns) 500000000)
+         (match (m/qp-encode (sub fit 0 1000000)) ((res/Ok e) (fx> (len e) 1000000)) (_ nil))
+         (match (m/multipart-part-new "f" "big.bin" nil (sub fit 0 67108800))
+           ((res/Ok p) (and (res/err-p (m/multipart-encode (list p) "b"))
+                            (match (m/multipart-encode-opts (list p) "b" (m/mime-opts 67108864 1 1 1)) ((res/Err _) t) (_ nil))))
+           (_ nil)))))
+
+;; Times a Quoted-Printable decode that must keep the whole whitespace run; -1 when the result is wrong.
+(def- ws-run-ns ((text str)) -> i64 !io
+  (let* ((start (sys-time-ns)) (r (m/qp-decode text)) (ns (fx- (sys-time-ns) start)))
+    (match r ((res/Ok d) (if (equal d text) ns -1)) (_ -1))))
+
+;; Builds n distinct ";pK=v" parameters.
+(def- params-n ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (string-join acc "") (params-n (fx- n 1) (cons (cat ";p" (str n) "=v") acc))))
+
+;; Times 64 offers of 1,000 parameters against a range listing all 1,000; -1 unless the first offer wins.
+(def- wide-negotiation-ns () -> i64 !io
+  (let* ((ps (params-n 1000 nil)) (offer (cat "text/plain" ps)) (offers (rep-list offer 64 nil))
+         (header (cat "text/plain" ps ";q=0.5, */*;q=0.1"))
+         (start (sys-time-ns)) (r (m/accept-negotiate header offers)) (ns (fx- (sys-time-ns) start)))
+    (match r ((res/Ok (res/Some v)) (if (equal v offer) ns -1)) (_ -1))))
+
+;; Repeats a value n times in a list.
+(def- rep-list ((x str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (rep-list x (fx- n 1) (cons x acc))))
+
+;; Warms the native path, then requires the throughput, bomb and ceiling gates.
+(def main () -> str !io
+  (let* ((body (form)) (warm (run-ops 4000 0 body 0))
+         (ns (if (fx> warm 0) (best-ops body 7 1152921504606846975) -1))
+         (fast (report "50,000 mixed media-type/Accept/multipart/QP ops" ns 250000000))
+         (safe (bombs?))
+         (caps (ceilings?)))
+    (if (and fast safe caps) "MIME_SCALE_OK" "FAIL mime scale, bomb or ceiling gate")))

@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Actor messages and spawn arguments, local or remote, nest at most 256 levels: the sender gets a catchable
+;; "Unserializable message value" past the cap (also for a 3M-deep value, with no stack overflow), so every receiver
+;; can decode what it is sent, and the sender's mailbox keeps working afterwards.
+
+;; Wraps acc in n singleton lists.
+(def nest (n acc) (if (= n 0) acc (nest (- n 1) (list acc))))
+
+;; Counts the singleton-list wrappers around x.
+(def dep (x n) (if (pairp x) (dep (car x) (+ n 1)) n))
+
+;; Returns the error message of an `xa-try` result, or ok.
+(def err-msg (r) (if (and (vecp r) (eq (at r 0) 'err)) (at r 1) 'ok))
+
+;; Replies to parent with the nesting depth of the first message it receives.
+(def echo (parent) !actors (send parent (dep (recv) 0)))
+
+;; Replies to parent with the nesting depth of its spawn argument.
+(def got-arg (parent x) !actors (send parent (dep x 0)))
+
+;; Prints the depths that round-trip and the errors past the cap.
+(def main () (!actors !try)
+  (let* ((me (self))
+         (a (progn (send me (nest 256 nil)) (dep (recv) 0)))
+         (b (err-msg (xa-try (lambda () (send me (nest 257 nil))))))
+         (p (spawn echo (list me)))
+         (c (progn (send p (nest 256 nil)) (recv)))
+         (d (progn (spawn got-arg (list me (nest 200 nil))) (recv)))
+         (e (err-msg (xa-try (lambda () (spawn got-arg (list me (nest 300 nil)))))))
+         (f (err-msg (xa-try (lambda () (send me (nest 3000000 nil))))))
+         (g (progn (send me 'still-ok) (recv))))
+    (list a b c d e f g)))

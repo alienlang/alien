@@ -1,0 +1,113 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R61: f64-beam-sort against an O(n^2) reference sort in its documented order (key, then payload, in the rt_w1d_cmp_f64
+;; order: -0.0 before 0.0, NaN last; then raw key bits, then raw payload bits) over 4000 random blocks: merged heaps
+;; and raw garbage written straight into the result slots, keys and payloads drawn from NaNs of three bit patterns,
+;; +-inf, +-0, small ties and random values, every m from 0 to k+2. The first min(m, rn) results (all rn when m = 0 or
+;; m > k/4) must match the reference bit for bit and the sentinels must stay; prints the failure count (0).
+
+;; MINSTD step.
+(def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; The 8 raw bytes of x.
+(def- fb ((x f64)) -> str (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+
+;; A NaN with bits hi * 2^32 + lo.
+(def- nan-bits ((hi i64) (lo i64)) -> f64 (bytes-f64-at (cat (bytes-u32 lo) (bytes-u32 hi)) 0))
+
+;; True when x is negative-signed (sign bit set).
+(def- neg-sign ((x f64)) -> bool (fx>= (bytes-u32-at (fb x) 4) 2147483648))
+
+;; -1, 0 or 1 comparing the raw bits of a and b as signed 64-bit words.
+(def- cmp-raw ((a f64) (b f64)) -> i64
+  (let* ((sa (fb a)) (sb (fb b))
+         (ha (bytes-u32-at sa 4)) (hb (bytes-u32-at sb 4))
+         (ha2 (if (fx>= ha 2147483648) (fx- ha 4294967296) ha)) (hb2 (if (fx>= hb 2147483648) (fx- hb 4294967296) hb))
+         (la (bytes-u32-at sa 0)) (lb (bytes-u32-at sb 0)))
+    (cond ((fx< ha2 hb2) -1) ((fx> ha2 hb2) 1) ((fx< la lb) -1) ((fx> la lb) 1) (t 0))))
+
+;; rt_w1d_cmp_f64: numeric order, -0.0 before 0.0 (equal values by raw bits), NaN after everything, NaNs tied.
+(def- cmp-f ((a f64) (b f64)) -> i64
+  (cond ((f64< a b) -1) ((f64< b a) 1)
+        ((f64= a b) (cmp-raw a b))
+        ((f64= a a) -1) ((f64= b b) 1) (t 0)))
+
+;; True when pair (ka, pa) sorts before (kb, pb).
+(def- lt ((ka f64) (pa f64) (kb f64) (pb f64)) -> bool
+  (let ((c (cmp-f ka kb)))
+    (if (not (fx= c 0)) (fx< c 0)
+      (let ((d (cmp-f pa pb)))
+        (if (not (fx= d 0)) (fx< d 0)
+          (let ((e (cmp-raw ka kb))) (if (not (fx= e 0)) (fx< e 0) (fx< (cmp-raw pa pb) 0))))))))
+
+;; A value drawn from r: NaNs of three bit patterns, +-inf, +-0, 1.0, 2.0, small integers or a random fraction.
+(def- val-of ((r i64)) -> f64
+  (let ((c (fxmod r 12)))
+    (cond ((fx= c 0) (nan-bits 2146959360 0)) ((fx= c 1) (nan-bits 4294443008 1)) ((fx= c 2) (nan-bits 2146959360 7))
+          ((fx= c 3) (f64/ 1.0 0.0)) ((fx= c 4) (f64/ -1.0 0.0)) ((fx= c 5) 0.0) ((fx= c 6) (f64* -1.0 0.0))
+          ((fx= c 7) 1.0) ((fx= c 8) 2.0) ((fx= c 9) (f64 (fxmod (fxshr r 4) 4)))
+          (t (f64/ (f64 (fxmod (fxshr r 4) 1000)) 7.0)))))
+
+;; Inserts pair (k, p) into the reference-sorted list xs.
+(def- ins ((k f64) (p f64) (xs (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (cond ((null xs) (list (cons k p)))
+        ((lt k p (car (car xs)) (cdr (car xs))) (cons (cons k p) xs))
+        (t (cons (car xs) (ins k p (cdr xs))))))
+
+;; The rn result pairs of the block at lane 16 of s as a reference-sorted list.
+(def- ref ((s f64-vec) (j i64) (rn i64) (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (if (fx>= j rn) acc (ref s (fx+ j 1) rn (ins (f64-vec-ref s (fx+ 20 (fx* 2 j))) (f64-vec-ref s (fx+ 21 (fx* 2 j))) acc))))
+
+;; True when the first cnt result pairs of s (lane 16) match xs bit for bit.
+(def- same ((s f64-vec) (xs (list (pair f64 f64))) (j i64) (cnt i64)) -> bool
+  (cond ((fx>= j cnt) t)
+        ((null xs) nil)
+        ((not (equal (cat (fb (f64-vec-ref s (fx+ 20 (fx* 2 j)))) (fb (f64-vec-ref s (fx+ 21 (fx* 2 j)))))
+                     (cat (fb (car (car xs))) (fb (cdr (car xs)))))) nil)
+        (t (same s (cdr xs) (fx+ j 1) cnt))))
+
+;; True when slots rn..k-1 of s still hold the (1e300, -1) sentinels.
+(def- sentinels ((s f64-vec) (j i64) (k i64)) -> bool
+  (cond ((fx>= j k) t)
+        ((not (and (f64= (f64-vec-ref s (fx+ 20 (fx* 2 j))) 1.0e300) (f64= (f64-vec-ref s (fx+ 21 (fx* 2 j))) -1.0))) nil)
+        (t (sentinels s (fx+ j 1) k))))
+
+;; Stores n random values at lanes i.. of v from seed x.
+(def- put-vals ((v !f64-vec) (i i64) (n i64) (x i64)) -> !f64-vec
+  (if (fx<= n 0) v (put-vals (f64-vec-set v i (val-of (fxshr x 3))) (fx+ i 1) (fx- n 1) (rng x))))
+
+;; Writes rn raw (key, payload) pairs from seed x into the result slots of a block of k results at lane 16.
+(def- raw-pairs ((v !f64-vec) (j i64) (rn i64) (x i64) (k i64)) -> f64-vec
+  (if (fx>= j rn) (f64-vec-set (block-around v k rn) 19 (f64 rn))
+    (raw-pairs (f64-vec-set (f64-vec-set v (fx+ 20 (fx* 2 j)) (val-of (fxshr x 3))) (fx+ 21 (fx* 2 j)) (val-of (fxshr (rng x) 5)))
+               (fx+ j 1) rn (rng (rng x)) k)))
+
+;; The block header and sentinels of k results at lane 16 around rn raw pairs already written to slots 0..rn-1.
+(def- block-around ((v !f64-vec) (k i64) (rn i64)) -> !f64-vec
+  (sent (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v 16 (f64 k)) 17 0.0) 18 0.0) 19 (f64 rn)) rn k))
+
+;; Sentinels (1e300, -1) in result slots j..k-1.
+(def- sent ((v !f64-vec) (j i64) (k i64)) -> !f64-vec
+  (if (fx>= j k) v (sent (f64-vec-set (f64-vec-set v (fx+ 20 (fx* 2 j)) 1.0e300) (fx+ 21 (fx* 2 j)) -1.0) (fx+ j 1) k)))
+
+;; Failures over trials i..n-1 from seed x: kind 0 merges up to 3k random keys (payload = key index) into a fresh block,
+;; kind 1 writes rn raw pairs (any order, NaN payloads included); m is drawn over 0..k+2.
+(def- trials ((x i64) (i i64) (n i64) (bad i64)) -> i64
+  (if (fx>= i n) bad
+    (let* ((x1 (rng x)) (x2 (rng x1)) (x3 (rng x2)) (x4 (rng x3))
+           (k (fx+ 1 (fxmod x1 40)))
+           (kind (fxmod x2 2))
+           (cnt (fxmod x3 (fx+ 1 (fx* 3 k))))
+           (s (if (fx= kind 0)
+                (f64-beam-merge (f64-beam-reset (put-vals (f64-vec-make (fx+ (fx+ 20 (fx* 2 k)) cnt) 0.0) (fx+ 20 (fx* 2 k)) cnt x4)
+                                                16 k 0)
+                                (fx+ 20 (fx* 2 k)) (i32-vec-make 0 0) 0 cnt 16 (u8-vec-make 0 0))
+                (raw-pairs (f64-vec-make (fx+ 20 (fx* 2 k)) 0.0) 0 (fxmod x4 (fx+ k 1)) (rng x4) k)))
+           (rn (f64->int (f64-vec-ref s 19)))
+           (m (fxmod (rng x4) (fx+ k 3)))
+           (want (ref s 0 rn nil))
+           (out (f64-beam-sort s 16 m))
+           (cntm (if (and (fx> m 0) (fx<= (fx* 4 m) k)) (if (fx< m rn) m rn) rn))
+           (ok (and (same out want 0 cntm) (sentinels out rn k))))
+      (trials (rng x4) (fx+ i 1) n (if ok bad (fx+ bad 1))))))
+
+(def main () (trials 987654321 0 4000 0))

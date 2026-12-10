@@ -1,0 +1,111 @@
+;;; examples/alienpic/mvc/alienpic_db_wasm.aln -- Portable wasm32-web & native C-ABI wrapper
+;;; for standalone AlienPic's pure AlienDB Mobile (lib/db_mobile/{log,registers,search_norm}) engine.
+;;; Completely stateless across calls (passes ADML v1 WAL hex in/out), so the exact same code
+;;; runs on Browser wasm32-web, iOS arm64 (--lib), and Android arm64 (--lib) with zero host globals.
+
+(import result :as res)
+(import json :as json)
+(import alienpic_db :as apdb)
+
+;; Any WAL the library can write (APDB-MAX-WAL-BYTES raw, 2x as hex) plus the JSON envelope must fit.
+(def- max-in-bytes () -> i64 (fx+ (fx* 2 (apdb/APDB-MAX-WAL-BYTES)) 4096))
+
+;; Write byte string s into caller output buffer, returning len or (-1 - len) when too small.
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Append wal_hex field onto compact state JSON returned by apdb-state-json.
+(def- state-with-wal ((sess apdb/ApDbSession)) -> str
+  (let ((base (apdb/apdb-state-json sess)))
+    (cat (sub base 0 (fx- (len base) 1))
+         ",\"wal_hex\":" (json/quote-str (apdb/apdb-wal-hex sess)) "}")))
+
+;; Open/hydrate AlienDB Mobile from persisted hex-encoded ADML v1 WAL (empty -> fresh seeded DB).
+(def alienpic-db-open ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0))
+    -1
+    (let ((wal-hex (if (or (fx= in-len 0) (ffi-ptr-null? in-ptr)) "" (ffi-read-str in-ptr in-len))))
+      (match (apdb/apdb-bytes-from-hex wal-hex)
+        ((res/Err msg)
+         (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}") out-buf out-cap))
+        ((res/Ok wal-raw)
+         (match (apdb/apdb-open wal-raw)
+           ((res/Err msg)
+            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}") out-buf out-cap))
+           ((res/Ok sess)
+            (write-out (state-with-wal sess) out-buf out-cap))))))))
+
+;; Apply one touch.bridge.db.v1 request envelope: {"wal_hex":"...","store":"alienpic_main","mode":"aql","query":"..."}.
+(def alienpic-db-apply ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx<= in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (pr (json/parse-unique raw)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (write-out "{\"ok\":false,\"error\":\"invalid apply envelope\"}" out-buf out-cap)
+        (let* ((obj (cdr pr))
+               (wal-hex (json/json-get-str obj "wal_hex" "")))
+          (match (apdb/apdb-bytes-from-hex wal-hex)
+            ((res/Err msg)
+             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}") out-buf out-cap))
+            ((res/Ok wal-raw)
+             (match (apdb/apdb-open wal-raw)
+               ((res/Err msg)
+                (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}") out-buf out-cap))
+               ((res/Ok sess)
+                (match (apdb/apdb-apply-bridge-json sess raw)
+                  ((res/Err msg)
+                   (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}") out-buf out-cap))
+                  ((res/Ok sess1)
+                   (write-out (state-with-wal sess1) out-buf out-cap))))))))))))
+
+;; Query live catalog photos from AlienDB Mobile (pass wal_hex to reflect on-demand upserted rows).
+(def alienpic-db-photos ((in-ptr any) (in-len i64) (after-pk i64) (limit i64)
+                         (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0))
+    -1
+    (let ((wal-hex (if (or (fx= in-len 0) (ffi-ptr-null? in-ptr)) "" (ffi-read-str in-ptr in-len))))
+      (match (apdb/apdb-bytes-from-hex wal-hex)
+        ((res/Err _) (write-out "[]" out-buf out-cap))
+        ((res/Ok wal-raw)
+         (match (apdb/apdb-open wal-raw)
+           ((res/Err _) (write-out "[]" out-buf out-cap))
+           ((res/Ok sess)
+            (write-out (apdb/apdb-photos-json sess after-pk limit) out-buf out-cap))))))))
+
+;; Run deterministic fold-v1 BM25 search: {"wal_hex":"...","query":"...","limit":12}.
+(def alienpic-db-search ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx<= in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((raw (ffi-read-str in-ptr in-len))
+           (pr (json/parse-unique raw)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (write-out "{\"ok\":false,\"error\":\"invalid search envelope\",\"count\":0,\"hits\":[]}" out-buf out-cap)
+        (let* ((obj (cdr pr))
+               (wal-hex (json/json-get-str obj "wal_hex" ""))
+               (query (json/json-get-str obj "query" ""))
+               (lim (json/json-get-int obj "limit" 12)))
+          (match (apdb/apdb-bytes-from-hex wal-hex)
+            ((res/Err msg)
+             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) ",\"count\":0,\"hits\":[]}") out-buf out-cap))
+            ((res/Ok wal-raw)
+             (match (apdb/apdb-open wal-raw)
+               ((res/Err msg)
+                (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) ",\"count\":0,\"hits\":[]}") out-buf out-cap))
+               ((res/Ok sess)
+                (write-out (apdb/apdb-search-json sess query lim) out-buf out-cap))))))))))
+
+(export-c "alienpic_db_open" alienpic-db-open
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "alienpic_db_apply" alienpic-db-apply
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "alienpic_db_photos" alienpic-db-photos
+  ((in-ptr c-ptr) (in-len i64) (after-pk i64) (limit i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "alienpic_db_search" alienpic-db-search
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

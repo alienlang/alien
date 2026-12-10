@@ -1,0 +1,31 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; T14-6 adversarial-review regressions (M1, M2, M3, LOW #1/#2):
+;; - M1: quasiquote templates and quasiquoted data containing `(let (((p Port) ...)) ...)` stay untouched.
+;; - M2: parallel `let` sibling binding `lo` does not capture top-level `(lo)` inside a refinement predicate.
+;; - M3: `alien-eval` respects local shadowing of functions (`fsigs`) and `and` narrowing.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def lo () -> i64 0)
+(type GtLo (i64 p (> p (lo))))
+(type M2 (or 'get 'post))
+(type M3 (or 'get 'post 'put))
+
+(defmacro wrap-port (x) `(let (((p Port) ,x)) p))
+
+(def h () -> M2 'get)
+
+(def test-shadow-fn () -> i64
+  (let ((h (lambda () 'put)))
+    (case (h) ((get) 1) ((put) 3) (t 0))))
+
+(def test-and-narrow ((x M3)) -> i64
+  (let ((r (and (not (eq x 'get)) (case x ((post) 2) ((put) 3)))))
+    (if r r 0)))
+
+(def main () -> (list any)
+  (list
+    (wrap-port 80)
+    (let (((lo (fn () i64)) (lambda () 100)) ((x GtLo) 3)) x)
+    (test-shadow-fn)
+    (test-and-narrow 'post)
+    (test-and-narrow 'put)
+    (equal `(let (((p Port) 5)) p) '(let (((p Port) 5)) p))))

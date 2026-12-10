@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; DF-10: bytes-concat rejects non-string element
+(def id (x) x)
+(def main () (bytes-concat (list (id "a") (id 42))))

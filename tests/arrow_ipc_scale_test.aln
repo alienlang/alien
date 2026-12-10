@@ -1,0 +1,160 @@
+;;; arrow_ipc scale gates: a 1,000,000-row table (int64, float64, int32, utf8) through both formats and both
+;;; writer codecs with sampled value checks and generous wall-clock bounds, 20,000 one-row batches (linear time),
+;;; 16,000 one-row LZ4_FRAME batches whose whole-stream read must stay linear (within 3x the cursor read), the
+;;; 4,096-chunk delta dictionary cap, a 64 MiB LZ4 bomb and the vector-cap traps (rejected without allocating).
+;;; Prints ARROW_SCALE_OK with timings.
+;;; Usage: build/alien -O2 --strict-types --caps io --lib-dir lib --file tests/arrow_ipc_scale_test.aln --run main
+(import arrow_ipc :as a)
+(import arrow_ipc_meta :as m)
+(import arrow_ipc_write :as w)
+(import arrow_ipc_lz4 :as z4)
+(import flatbuffers :as fb)
+(import result :as r)
+
+;; The Ok payload of an array result, or an empty null array.
+(def- arr ((x (r/Result m/Array str))) -> m/Array
+  (match x ((r/Ok v) v) (_ (m/make-array (m/TNull) -1 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))))
+
+;; i64 lanes i * 7919 - 2^40 for i in [0, n).
+(def- i64s ((n i64) (v !i64-vec) (i i64)) -> !i64-vec (if (fx= i n) v (i64s n (i64-vec-set v i (fx- (fx* i 7919) 1099511627776)) (fx+ i 1))))
+
+;; f64 lanes i / 8.
+(def- f64s ((n i64) (v !f64-vec) (i i64)) -> !f64-vec (if (fx= i n) v (f64s n (f64-vec-set v i (f64/ (f64 i) 8.0)) (fx+ i 1))))
+
+;; i32 lanes (i * 31) mod 2^31.
+(def- i32s ((n i64) (v !i64-vec) (i i64)) -> !i64-vec (if (fx= i n) v (i32s n (i64-vec-set v i (fxmod (fx* i 31) 2147483648)) (fx+ i 1))))
+
+;; Strings "v<i>" for i from n - 1 down to 0.
+(def- strs ((i i64) (acc (list str))) -> (list str) (if (fx< i 0) acc (strs (fx- i 1) (cons (cat "v" (str i)) acc))))
+
+;; The 1M-row schema and its single batch.
+(def- table ((n i64)) -> (pair m/Schema m/Batch)
+  (cons (w/schema (list (w/field "i64" (m/TInt 64 t) t nil) (w/field "f64" (m/TFloat 2) t nil) (w/field "i32" (m/TInt 32 t) t nil)
+                        (w/field "s" (m/TUtf8) t nil)) nil)
+        (w/batch n (list (arr (w/int-array-vec (m/TInt 64 t) (i64s n (i64-vec-make n 0) 0) nil))
+                         (arr (w/float-array-vec 2 (f64s n (f64-vec-from-list (zeros n nil)) 0) nil))
+                         (arr (w/int-array-vec (m/TInt 32 t) (i32s n (i64-vec-make n 0) 0) nil))
+                         (arr (w/binary-array (m/TUtf8) (strs (fx- n 1) nil) nil))))))
+
+;; A list of n zeros.
+(def- zeros ((n i64) (acc (list f64))) -> (list f64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0.0 acc))))
+
+;; True when sampled rows of a read-back batch hold the generated values.
+(def- samples-ok? ((b m/Batch) (rows (list i64))) -> bool
+  (or (null rows)
+      (let ((i (car rows)) (cs (m/batch-columns b)))
+        (and (= (a/int-at (at cs 0) i) (fx- (fx* i 7919) 1099511627776)) (f64= (a/float-at (at cs 1) i) (f64/ (f64 i) 8.0))
+             (= (a/int-at (at cs 2) i) (fxmod (fx* i 31) 2147483648)) (equal (a/bytes-at (at cs 3) i) (cat "v" (str i)))
+             (samples-ok? b (cdr rows))))))
+
+;; Milliseconds since t0.
+(def- ms ((t0 i64)) -> i64 !io (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Writes and reads the table in one format and codec; returns "<write ms>/<read ms>" or "" on failure or when
+;; the bounds are exceeded.
+(def- cycle ((sc m/Schema) (b m/Batch) (file bool) (codec i64) (wmax i64) (rmax i64)) -> str !io
+  (let* ((o (w/make-options codec 8 nil 67108864)) (t0 (sys-time-ns))
+         (out (if file (w/write-file sc (list b) o) (w/write-stream sc (list b) o))) (wms (ms t0)))
+    (match out
+      ((r/Ok bytes)
+       (let* ((t1 (sys-time-ns)) (res (a/read-ipc bytes)) (rms (ms t1)))
+         (match res
+           ((r/Ok tb) (if (and (fx= (len (a/table-batches tb)) 1) (fx<= wms wmax) (fx<= rms rmax)
+                               (samples-ok? (car (a/table-batches tb)) (list 0 1 77777 500000 999999)))
+                        (cat (str wms) "/" (str rms)) (progn (print (cat "bound or value failure " (str wms) "/" (str rms))) "")))
+           (_ ""))))
+      (_ ""))))
+
+;; 20,000 one-row batches round-trip in linear time.
+(def- many-batches () -> str !io
+  (let* ((one (arr (w/int-array (m/TInt 32 t) (list 7) nil))) (sc (w/schema (list (w/field "x" (m/TInt 32 t) t nil)) nil))
+         (bs (repeat-batch (w/batch 1 (list one)) 20000 nil)) (t0 (sys-time-ns)))
+    (match (w/write-stream sc bs (w/default-options))
+      ((r/Ok bytes) (match (a/read-stream bytes)
+                      ((r/Ok tb) (let ((t (ms t0))) (if (and (fx= (len (a/table-batches tb)) 20000) (fx< t 3000)) (str t) "")))
+                      (_ "")))
+      (_ ""))))
+
+;; Counts the batches a stream cursor returns.
+(def- next-all ((st a/Stream) (count i64)) -> i64
+  (match (a/stream-next st) ((r/Ok x) (if (null (car x)) count (next-all (cdr x) (fx+ count 1)))) (_ -1)))
+
+;; 16,000 one-row LZ4_FRAME batches: planning every message of a compressed stream at once must stay linear, so
+;; read-stream may take at most 3x the per-message cursor plus 50 ms (it was quadratic: 468 ms vs 31 ms).
+(def- compressed-batches () -> str !io
+  (let* ((one (arr (w/int-array (m/TInt 32 t) (list 7) nil))) (sc (w/schema (list (w/field "x" (m/TInt 32 t) t nil)) nil))
+         (bs (repeat-batch (w/batch 1 (list one)) 16000 nil)))
+    (match (w/write-stream sc bs (w/make-options 0 8 nil 67108864))
+      ((r/Ok bytes) (let* ((t0 (sys-time-ns)) (whole (match (a/read-stream bytes) ((r/Ok tb) (len (a/table-batches tb))) (_ -1))) (tw (ms t0))
+                           (t1 (sys-time-ns)) (cursor (match (a/stream-open bytes) ((r/Ok st) (next-all st 0)) (_ -1))) (tc (ms t1)))
+                      (if (and (fx= whole 16000) (fx= cursor 16000) (fx<= tw (fx+ (fx* 3 tc) 50))) (cat (str tw) "/" (str tc)) "")))
+      (_ ""))))
+
+;; n copies of a batch.
+(def- repeat-batch ((b m/Batch) (n i64) (acc (list m/Batch))) -> (list m/Batch) (if (fx<= n 0) acc (repeat-batch b (fx- n 1) (cons b acc))))
+
+;; A dictionary with k one-entry chunks (base plus k - 1 deltas) used by one batch.
+(def- delta-chain ((k i64)) -> (r/Result str str)
+  (let* ((chunks (chunk-list k nil)) (sc (w/schema (list (w/dict-field "d" (m/TInt 32 t) (m/TInt 32 t) 0 t nil)) nil))
+         (col (w/dict-array 0 (m/TInt 32 t) (list (fx- k 1)) nil chunks)))
+    (match col ((r/Ok c) (w/write-stream sc (list (w/batch 1 (list c))) (w/make-options -1 8 nil 67108864))) ((r/Err e) (r/Err e)))))
+
+;; k one-entry int32 chunks.
+(def- chunk-list ((k i64) (acc (list m/Array))) -> (list m/Array)
+  (if (fx<= k 0) acc (chunk-list (fx- k 1) (cons (arr (w/int-array (m/TInt 32 t) (list k) nil)) acc))))
+
+;; 4,096 dictionary chunks read back; 4,097 are refused as too many deltas.
+(def- deltas () -> str !io
+  (let ((t0 (sys-time-ns)))
+    (match (delta-chain 4096)
+      ((r/Ok s) (match (a/read-ipc s)
+                  ((r/Ok _tb) (match (delta-chain 4097)
+                                ((r/Ok s2) (match (a/read-ipc s2)
+                                             ((r/Err e) (if (fx>= (string-find e "too many dictionary deltas" 0) 0) (str (ms t0)) ""))
+                                             (_ "")))
+                                (_ "")))
+                  (_ "")))
+      (_ ""))))
+
+;; A one-column int8 stream of n rows whose single buffer is the given (LZ4) payload behind its length prefix.
+(def- comp-stream ((rows i64) (payload str)) -> str
+  (let* ((sc (m/schema-fb (m/make-schema (vec (m/make-field "x" t (m/TInt 8 t) nil (vec) nil)) nil)))
+         (body (cat payload (sub (bytes-u64 0) 0 (fxand (fx- 0 (len payload)) 7))))
+         (rb (m/record-batch-fb rows (list (cons rows 0)) (list (cons 0 0) (cons 0 (len payload))) 0)))
+    (cat (enc (m/message-fb 1 sc 0 nil) "") (enc (m/message-fb 3 rb (len body) nil) body) (bytes-u32 4294967295) (bytes-u32 0))))
+
+;; An encapsulated message.
+(def- enc ((x fb/Fb) (body str)) -> str (match (fb/finish x) ((r/Ok b) (cat (bytes-u32 4294967295) (bytes-u32 (len b)) b body)) (_ "")))
+
+;; Repeats s n times by doubling.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s) (t (let ((h (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; A 64 MiB LZ4 payload decodes when declared (bounded time) and is refused fast when declared smaller.
+(def- bomb () -> str !io
+  (let* ((z (match (z4/frame (rep (bytes-byte 0) 67108864)) ((r/Ok f) f) (_ ""))) (t0 (sys-time-ns))
+         (full (a/read-ipc (comp-stream 67108864 (cat (bytes-u64 67108864) z)))) (t1 (ms t0)) (t2 (sys-time-ns))
+         (small (a/read-ipc (comp-stream 8 (cat (bytes-u64 8) z)))) (t3 (ms t2)))
+    (if (and (r/ok-p full) (r/err-p small) (fx< t1 3000) (fx< t3 50) (fx< (len z) 400000)) (cat (str t1) "/" (str t3) "/" (str (len z))) "")))
+
+;; Arrays past the vector cap are rejected (or represented without buffers) in well under a millisecond each.
+(def- traps () -> str !io
+  (let* ((t0 (sys-time-ns)) (sc (m/schema-fb (m/make-schema (vec (m/make-field "n" t (m/TNull) nil (vec) nil)) nil)))
+         (nulls (cat (enc (m/message-fb 1 sc 0 nil) "") (enc (m/message-fb 3 (m/record-batch-fb 2147483647 (list (cons 2147483647 2147483647)) nil -1) 0 nil) "")))
+         (huge (a/read-ipc nulls)) (big (a/read-ipc (comp-stream 33554432 (cat (bytes-u64 -1) (bytes-u64 0)))))
+         (t1 (fx/ (fx- (sys-time-ns) t0) 1000)))
+    (if (and (match huge ((r/Ok tb) (fx= (m/batch-length (car (a/table-batches tb))) 2147483647)) (_ nil)) (r/err-p big) (r/err-p (w/null-array 33554432))
+             (fx< t1 20000))
+      (cat (str t1) "us") "")))
+
+;; Runs the gates and prints their timings.
+(def main () -> str !io
+  (let* ((tb (table 1000000)) (sc (car tb)) (b (cdr tb))
+         (sp (cycle sc b nil -1 2000 1000)) (fp (cycle sc b t -1 2000 1000)) (sl (cycle sc b nil 0 6000 2000)) (fl (cycle sc b t 0 6000 2000))
+         (mb (many-batches)) (cb (compressed-batches)) (dl (deltas)) (bm (bomb)) (tr (traps)))
+    (if (or (equal sp "") (equal fp "") (equal sl "") (equal fl "") (equal mb "") (equal cb "") (equal dl "") (equal bm "") (equal tr ""))
+      (cat "FAIL: arrow scale stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl " batches=" mb " lz4-batches=" cb " deltas=" dl
+           " bomb=" bm " traps=" tr)
+      (cat "ARROW_SCALE_OK rows=1000000 write/read-ms stream=" sp " file=" fp " stream-lz4=" sl " file-lz4=" fl
+           " 20k-batches-ms=" mb " 16k-lz4-batches-ms(read-stream/cursor)=" cb " 4096-deltas-ms=" dl " lz4-bomb-ms(full/refused/frame-bytes)=" bm
+           " traps=" tr))))

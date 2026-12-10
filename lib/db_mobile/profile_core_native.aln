@@ -1,0 +1,62 @@
+;;; AlienDB Mobile `core` profile entry module for native iOS/Android/Linux (--lib) via serve-loop contingency.
+;;; Links strictly core modules (zero search or vector code) and exports adm_serve_loop + adm_profile_level.
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_local :as loc)
+(import db_mobile.step_core :as core)
+(import db_mobile.ffi_lib :as flib)
+(import db_mobile.ffi_serve_native :as srv)
+
+;; Initialize one CoreState handle payload for the native serve loop.
+(def- core-init-cb () -> core/CoreState
+  (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+
+;; Step callback bridging CoreState to core-step-raw.
+(def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
+  (let ((out (core/core-step-raw st raw)))
+    (cons (core/stepout-state out) (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+
+;; Return the compiled profile level (1 = core).
+(def adm-profile-level () -> i64 (sc/PROFILE-CORE))
+
+;; Run the blocking command serve loop on the dedicated DB thread until ADM-CMD-SHUTDOWN.
+(def adm-serve-loop ((ctx int)) -> i64 !ffi
+  (srv/native-adm-serve-loop ctx core-init-cb core-step-cb))
+
+;; Open a per-thread R1 handle for the core profile; returns handle > 0 or ABI error.
+(def adm-open-r1 () -> i64 !ffi
+  (flib/r1-adm-open (core-init-cb)))
+
+;; Execute one ADMQ request on per-thread R1 handle h; returns response length > 0 or ABI error.
+(def adm-step-r1 ((h int) (req-ptr int) (req-len int)) -> i64 !ffi
+  (flib/r1-adm-step h req-ptr req-len core-step-cb))
+
+;; Read the pending ADMR response from per-thread R1 handle h into dst[0..cap).
+(def adm-read-r1 ((h int) (dst int) (cap int)) -> i64 !ffi
+  (flib/r1-adm-read h dst cap))
+
+;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
+(def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (flib/r1-adm-exec-into h req-ptr req-len dst cap core-step-cb))
+
+;; Direct read-only point PK lookup on per-thread R1 handle h; writes raw Mv [found, row-or-null] into dst.
+(def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
+  (flib/r1-adm-get-pk h tid pk dst cap loc/fast-get-body))
+
+;; Direct read-only PK range scan on per-thread R1 handle h; writes raw Mv [rows...] into dst.
+(def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
+  (flib/r1-adm-range-pk h tid lo hi lim dst cap loc/fast-range-body))
+
+;; Close and free per-thread R1 handle h.
+(def adm-close-r1 ((h int)) -> i64 !ffi
+  (flib/r1-adm-close h))
+
+(export-c "adm_profile_level" adm-profile-level () -> i64)
+(export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)
+(export-c "adm_open_r1" adm-open-r1 () -> i64)
+(export-c "adm_step_r1" adm-step-r1 ((h i64) (req-ptr c-ptr) (req-len i64)) -> i64)
+(export-c "adm_read_r1" adm-read-r1 ((h i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_exec_into_r1" adm-exec-into-r1 ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_get_r1" adm-get-r1 ((h i64) (tid i64) (pk i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_range_r1" adm-range-r1 ((h i64) (tid i64) (lo i64) (hi i64) (lim i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_close_r1" adm-close-r1 ((h i64)) -> i64)

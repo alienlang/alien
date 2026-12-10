@@ -1,0 +1,760 @@
+;;; tests/touch/test_wave2a_fe_bc.aln -- Frontend (fe.aln) & AMBC v1 Bytecode (bc_emit.aln) tests.
+;;; Verifies positive/negative profile checks, schema hashes, and live C am_bc_verify + am_vm_exec.
+
+(import touch.proto_ids :as p)
+(import touch.fe :as fe)
+(import touch.fe_emit :as fem)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
+(import result :as res)
+
+;; Assert boolean condition and print failure diagnostic on mismatch.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok
+    0
+    (progn
+      (print (cat "[FAIL] " label))
+      1)))
+
+;; Assert that fe-compile rejects source src fail-closed.
+(def- check-reject ((label str) (src str)) -> i64 !io
+  (let ((r (fe/fe-compile src)))
+    (if (fe/fe-err? r)
+      0
+      (progn
+        (print (cat "[FAIL] expected reject: " label))
+        1))))
+
+;; Compile source to AMBC v1 bytes and write to path, returning 0 on success.
+(def- emit-to-file ((label str) (src str) (path str)) -> i64 (!io !fs)
+  (match (bc/bc-compile-src src)
+    ((bc/BcErr code msg)
+     (progn
+       (print (cat "[FAIL] " label ": bc-compile-src failed (" (str code) "): " msg))
+       1))
+    ((bc/BcOk bs)
+     (progn
+       (write-file path bs)
+       0))))
+
+;; Counter app with struct State, ->> threading, case, and VNode UI tree.
+(def- src-counter () -> str
+  (cat
+    "(struct State (count i64) (label str))\n"
+    "(def- bump ((x i64)) -> i64 (->> x (+ 1) (* 2) (- 1)))\n"
+    "(def init () -> State (make-State 0 \"ready\"))\n"
+    "(def update ((s State) (ev Event))\n"
+    "  (let* ((hid (ev-handler-id ev))\n"
+    "         (c (State-count s))\n"
+    "         (nc (case hid (1 (+ c 1)) (2 (- c 1)) (3 (bump c)) (t c))))\n"
+    "    (cons (make-State nc (str-cat \"n=\" (int->str nc))) nil)))\n"
+    "(def view ((s State))\n"
+    "  (let ((st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 16 0 1 -1 3 0 255)))\n"
+    "    (v-vstack 1 st\n"
+    "      (vec (v-text 2 (default-style) (State-label s))\n"
+    "           (v-button 3 (default-style) \"Inc\" 1)))))\n"))
+
+;; Embedded-NUL UTF-8 string app testing byte len, codepoints, slice, cat, and eq.
+(def- src-nul-str () -> str
+  (let ((nul (bytes-byte 0)))
+    (cat
+      "(struct State (s str) (blen i64) (cps i64) (same bool))\n"
+      "(def init () -> State\n"
+      "  (let* ((a \"" "a" nul "b" "\")\n"
+      "         (b (str-cat \"a\" (str-slice-bytes a 1 3))))\n"
+      "    (make-State b (str-byte-len b) (str-codepoints b) (str-eq a b))))\n"
+      "(def update ((s State) (ev Event)) (cons s nil))\n"
+      "(def view ((s State)) (v-text 1 (default-style) (State-s s)))\n")))
+
+;; LazyList app with v-lazy-list and checked render-row/3 entrypoint.
+(def- src-lazylist () -> str
+  (cat
+    "(struct State (items i64))\n"
+    "(def init () -> State (make-State 1000))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State))\n"
+    "  (v-lazy-list 1 (default-style) 42 (State-items s) 640 2 4 0 0 10))\n"
+    "(def render-row ((s State) (list-id i64) (idx i64))\n"
+    "  (v-text idx (default-style) (str-cat \"row-\" (int->str (+ list-id idx)))))\n"))
+
+;; Migrate app matching AmstVal ADT on hot-reload migration.
+(def- src-migrate () -> str
+  (cat
+    "(struct State (ver i64) (val i64))\n"
+    "(def init () -> State (make-State 2 10))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State)) (v-text 1 (default-style) (int->str (State-val s))))\n"
+    "(def migrate ((old AmstVal) (hex str)) -> State\n"
+    "  (match old\n"
+    "    ((AmstI59 n) (make-State 2 (+ n 100)))\n"
+    "    (_ (make-State 2 0))))\n"))
+
+;; Recursive fib + ADT match + vectors + checked bitwise/shift ops app.
+(def- src-fib () -> str
+  (cat
+    "(data Step (Add (d i64)) (Reset))\n"
+    "(struct State (ans i64) (vec-sum i64))\n"
+    "(def- fib ((n i64)) -> i64\n"
+    "  (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2)))))\n"
+    "(def- apply-step ((st Step) (x i64)) -> i64\n"
+    "  (match st ((Add d) (+ x d)) ((Reset) 0)))\n"
+    "(def init () -> State\n"
+    "  (let* ((v0 (vec 10 20 30))\n"
+    "         (v1 (vec-set v0 1 25))\n"
+    "         (v2 (vec-push v1 5))\n"
+    "         (sum (+ (vec-get v2 0) (vec-get v2 1) (vec-get v2 2) (vec-get v2 3)))\n"
+    "         (f10 (apply-step (Add 0) (fib 10)))\n"
+    "         (sh (mob-shr-arith (mob-shl 3 2) 2)))\n"
+    "    (make-State (+ f10 (- sh 3)) (+ sum (vec-len v2)))))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State)) (v-text 1 (default-style) (int->str (State-ans s))))\n"))
+
+;; Infinite self-tail-recursive loop app verifying TAIL_CALL traps AM_ERR_FUEL not STACK.
+(def- src-inftail () -> str
+  (cat
+    "(def- spin ((n i64)) -> i64 (spin (+ n 1)))\n"
+    "(def init () -> i64 (spin 0))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; C11 verification harness source calling real am_bc_verify and am_vm_invoke.
+(def- c-driver-src () -> str
+  (cat
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include \"am_runtime.h\"\n"
+    "static uint8_t *read_all(const char *p, size_t *out_len) {\n"
+    "  FILE *f = fopen(p, \"rb\");\n"
+    "  if (!f) { fprintf(stderr, \"open failed: %s\\n\", p); return NULL; }\n"
+    "  fseek(f, 0, SEEK_END);\n"
+    "  long sz = ftell(f);\n"
+    "  fseek(f, 0, SEEK_SET);\n"
+    "  uint8_t *b = (uint8_t *)malloc((size_t)sz);\n"
+    "  if (!b || fread(b, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(b); return NULL; }\n"
+    "  fclose(f); *out_len = (size_t)sz; return b;\n"
+    "}\n"
+    "static int load_mod(AmApp *app, const char *p) {\n"
+    "  size_t n = 0; uint8_t *b = read_all(p, &n);\n"
+    "  if (!b) return -999;\n"
+    "  AmBcView v;\n"
+    "  int rc = am_bc_verify(b, n, 0, app->verify_scratch, &v);\n"
+    "  if (rc != AM_OK) { fprintf(stderr, \"verify failed %s: %d\\n\", p, rc); free(b); return rc; }\n"
+    "  rc = am_vm_load_slot(app, &app->code[0], b, n);\n"
+    "  free(b);\n"
+    "  if (rc != AM_OK) { fprintf(stderr, \"load_slot failed %s: %d\\n\", p, rc); return rc; }\n"
+    "  am_ctx_setup(app, &app->ctx, &app->code[0]);\n"
+    "  app->ctx.fuel = 500000; app->ctx.work = 1000000; app->ctx.trap = 0; app->ctx.depth = 0;\n"
+    "  am_arena_reset(&app->frame);\n"
+    "  return AM_OK;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  if (argc != 2) return 2;\n"
+    "  char path[512];\n"
+    "  AmApp *app = am_app_create(0);\n"
+    "  if (!app) return 3;\n"
+    "  int err = 0;\n"
+    "  /* 1. Counter app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_counter.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 10;\n"
+    "  AmVal st = AM_NIL, upd = AM_NIL, vw = AM_NIL;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 11;\n"
+    "  if (am_state_conforms(&app->ctx, st, app->code[0].desc, app->code[0].desc_len) != AM_OK) return 12;\n"
+    "  AmVal evf[8] = { am_val_from_i59(3), am_val_from_i59(1), am_val_from_i59(0), am_val_from_i59(0), am_val_from_i59(0), am_val_from_i59(0), am_val_from_i59(0), AM_NIL };\n"
+    "  AmVal ev = am_rt_mk_struct(&app->ctx, am_struct_tag(AM_EVENT_TYPE_ID, AM_EV_TAP), evf, 8, &err);\n"
+    "  if (am_engine_update(app, &app->code[0], st, ev, &upd) != AM_OK) return 13;\n"
+    "  AmVal st1 = am_rt_car(&app->ctx, upd, &err);\n"
+    "  int64_t c1 = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st1, 0, &err), &c1) || c1 != 1) return 14;\n"
+    "  /* Test ->> bump via handler 3: (- 1 (* 2 (+ 1 1))) = -3 */\n"
+    "  evf[1] = am_val_from_i59(3);\n"
+    "  ev = am_rt_mk_struct(&app->ctx, am_struct_tag(AM_EVENT_TYPE_ID, AM_EV_TAP), evf, 8, &err);\n"
+    "  if (am_engine_update(app, &app->code[0], st1, ev, &upd) != AM_OK) return 15;\n"
+    "  AmVal st2 = am_rt_car(&app->ctx, upd, &err);\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st2, 0, &err), &c1) || c1 != -3) return 16;\n"
+    "  if (am_engine_view(app, &app->code[0], st2, &vw) != AM_OK) return 17;\n"
+    "  if (am_val_tag(vw) != AM_TAG_VNODE) return 18;\n"
+    "  /* 2. Embedded-NUL UTF-8 string app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_nul_str.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 20;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 21;\n"
+    "  int64_t blen = 0, cps = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 1, &err), &blen) || blen != 3) return 22;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 2, &err), &cps) || cps != 3) return 23;\n"
+    "  if (am_rt_struct_get(&app->ctx, st, 3, &err) != AM_TRUE) return 24;\n"
+    "  const uint8_t *sb = NULL; uint32_t sl = 0;\n"
+    "  if (!am_val_get_str(&app->ctx, am_rt_struct_get(&app->ctx, st, 0, &err), &sb, &sl) || sl != 3 || sb[0] != 'a' || sb[1] != 0 || sb[2] != 'b') return 25;\n"
+    "  /* 3. LazyList + render-row app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_lazylist.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 30;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 31;\n"
+    "  if (am_engine_view(app, &app->code[0], st, &vw) != AM_OK || am_val_tag(vw) != AM_TAG_VNODE) return 32;\n"
+    "  AmVal row = AM_NIL;\n"
+    "  if (am_engine_render_row(app, &app->code[0], st, 42, 7, &row) != AM_OK || am_val_tag(row) != AM_TAG_VNODE) return 33;\n"
+    "  /* 4. Migrate app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_migrate.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 40;\n"
+    "  AmVal amst_f[1] = { am_val_from_i59(23) };\n"
+    "  AmVal old_v = am_rt_mk_struct(&app->ctx, am_struct_tag(AM_AMST_TYPE_ID, AM_AMST_CTOR_I59), amst_f, 1, &err);\n"
+    "  AmVal hex_v = am_rt_mk_str(&app->ctx, (const uint8_t *)\"0123456789abcdef\", 16, &err);\n"
+    "  if (am_engine_migrate(app, &app->code[0], old_v, hex_v, &st) != AM_OK) return 41;\n"
+    "  int64_t mv = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 1, &err), &mv) || mv != 123) return 42;\n"
+    "  /* 5. Recursive fib + ADT + vec + shifts app */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_fib.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 50;\n"
+    "  if (am_engine_init(app, &app->code[0], &st) != AM_OK) return 51;\n"
+    "  int64_t ans = 0, vsum = 0;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 0, &err), &ans) || ans != 55) return 52;\n"
+    "  if (!am_val_get_i64(am_rt_struct_get(&app->ctx, st, 1, &err), &vsum) || vsum != 74) return 53;\n"
+    "  /* 6. Infinite tail-loop traps AM_ERR_FUEL (not AM_ERR_STACK) */\n"
+    "  snprintf(path, sizeof(path), \"%s/app_inftail.ambc\", argv[1]);\n"
+    "  if (load_mod(app, path) != AM_OK) return 60;\n"
+    "  app->ctx.fuel = 5000;\n"
+    "  int rc_inf = am_engine_init(app, &app->code[0], &st);\n"
+    "  if (rc_inf != AM_ERR_FUEL) { fprintf(stderr, \"inftail rc=%d\\n\", rc_inf); return 61; }\n"
+    "  am_app_destroy(app);\n"
+    "  printf(\"C_VM_ALL_PASS\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; ---------------------------------------------------------------------------
+;; R15 audit regressions (C-1, H-4, H-5, M-1, M-2, v-node kind)
+;; ---------------------------------------------------------------------------
+
+;; Minimal valid update/view tail appended to single-purpose negative sources.
+(def- tail-src () -> str
+  "(def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")
+
+;; Corpus covering every case/match arm form, struct/ADT constructors,
+;; accessors and predicates, parallel lets, caps and builtin Event patterns.
+;; Contains no `false`, so its re-compiled bytecode must be byte-identical.
+(def- src-roundtrip () -> str
+  (cat
+    "(caps timer log)\n"
+    "(data Opt (None) (Some (v i64)))\n"
+    "(struct Pt (x i64) (y i64))\n"
+    "(struct State (n i64) (o Opt) (p Pt) (flag bool))\n"
+    "(def- classify (k o (p Pt)) -> i64\n"
+    "  (let ((a (case k (1 10) ((2 3) 20) (-4 40) (else 30)))\n"
+    "        (b (match o ((None) 0) ((Some v) v)))\n"
+    "        (c (match p ((Pt px _) px)))\n"
+    "        (d (match o (None 5) (other 6))))\n"
+    "    (+ a (+ b (+ c d)))))\n"
+    "(def init () -> State (make-State 0 (Some 7) (make-Pt 1 2) t))\n"
+    "(def update ((s State) (ev Event))\n"
+    "  (let* ((k (ev-kind ev))\n"
+    "         (sel (match ev ((EvTap _ h _ _ _ _ _ _) h) (_ 0)))\n"
+    "         (n2 (if (and (Some-p (State-o s)) (Opt-p (State-o s)) (Pt-p (State-p s)))\n"
+    "               (classify (+ k sel) (State-o s) (State-p s)) 0)))\n"
+    "    (cons (make-State n2 (None) (State-p s) (not (State-flag s))) nil)))\n"
+    "(def view ((s State))\n"
+    "  (v-text 1 (default-style) (str-cat \"n=\\t\" (int->str (State-n s)))))\n"))
+
+;; Native-subset corpus: the nat-* helpers use only forms native Alien
+;; compiles (struct/ADT constructors, accessors, predicates, case, match,
+;; let, if, comparisons), so their emitted text must build with build/alien.
+(def- src-native () -> str
+  (cat
+    "(data Opt (None) (Some (v i64)))\n"
+    "(struct Pt (x i64) (y i64))\n"
+    "(def- nat-kase ((k i64)) -> i64 (case k (1 10) ((2 3) 20) (else 30)))\n"
+    "(def- nat-opt ((o Opt)) -> i64 (match o ((Some v) v) ((None) -1)))\n"
+    "(def- nat-bare ((o Opt)) -> i64 (match o (None 5) (_ 6)))\n"
+    "(def- nat-pt ((p Pt)) -> i64 (match p ((Pt px py) (if (< px py) py px))))\n"
+    "(def- nat-pred ((o Opt) (p Pt)) -> i64\n"
+    "  (let ((a (if (Some-p o) 100 0)) (b (if (Opt-p o) 10 0)) (c (if (Pt-p p) 1 0)))\n"
+    "    (case a (100 (case b (10 (case c (1 111) (else 110))) (else 100))) (else (Pt-y p)))))\n"
+    "(def- nat-swap ((a i64) (b i64)) -> Pt (let ((a b) (b a)) (make-Pt a b)))\n"
+    "(def init () -> i64 (nat-kase 2))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; Native harness appended to the emitted nat-* helpers; prints one value per line.
+(def- native-harness () -> str
+  (cat
+    "(def main () -> i64 !io\n"
+    "  (progn\n"
+    "    (print (str (nat-kase 3)))\n"
+    "    (print (str (nat-kase 9)))\n"
+    "    (print (str (nat-opt (Some 42))))\n"
+    "    (print (str (nat-opt (None))))\n"
+    "    (print (str (nat-bare (None))))\n"
+    "    (print (str (nat-bare (Some 1))))\n"
+    "    (print (str (nat-pt (make-pt 2 9))))\n"
+    "    (print (str (nat-pred (Some 1) (make-pt 0 77))))\n"
+    "    (print (str (nat-pred (None) (make-pt 0 77))))\n"
+    "    (print (str (pt-x (nat-swap 3 4))))\n"
+    "    0))\n"))
+
+;; Expected stdout of the native harness.
+(def- native-expected () -> str
+  "20\n30\n42\n-1\n5\n6\n9\n111\n77\n4\n")
+
+;; Return true iff s starts with prefix pre.
+(def- r15-starts-with? ((s str) (pre str)) -> bool
+  (and (>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+;; Return true iff needle occurs in hay.
+(def- r15-contains? ((hay str) (needle str)) -> bool
+  (r15-contains-loop hay needle 0 (- (len hay) (len needle))))
+
+;; Scan every start offset in [i, limit] for needle.
+(def- r15-contains-loop ((hay str) (needle str) (i i64) (limit i64)) -> bool
+  (cond
+    ((> i limit) nil)
+    ((equal (sub hay i (+ i (len needle))) needle) t)
+    (t (r15-contains-loop hay needle (+ i 1) limit))))
+
+;; Split s on newline bytes.
+(def- r15-lines ((s str) (i i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((>= i (len s)) (reverse (if (> i start) (cons (sub s start i) acc) acc)))
+    ((= (byte s i) 10) (r15-lines s (+ i 1) (+ i 1) (cons (sub s start i) acc)))
+    (t (r15-lines s (+ i 1) start acc))))
+
+;; Keep the type declarations and nat-* helpers of an emitted module.
+(def- native-subset ((ls (list str)) (acc (list str))) -> str
+  (if (null ls)
+    (bytes-concat (reverse acc))
+    (let ((l (car ls)))
+      (native-subset (cdr ls)
+                     (if (or (r15-starts-with? l "(data ") (r15-starts-with? l "(struct ")
+                             (r15-starts-with? l "(def- nat-"))
+                       (cons (cat l "\n") acc)
+                       acc)))))
+
+;; Rename the first MirFn of fns to name (simulates a MirMod built outside fe).
+(def- rename-first-fn ((fns (list fe/MirFn)) (name str)) -> (list fe/MirFn)
+  (if (null fns)
+    nil
+    (let ((f (car fns)))
+      (cons (fe/make-mirfn name (fe/mirfn-fn-idx f) (fe/mirfn-is-private f)
+                           (fe/mirfn-params f) (fe/mirfn-ret-ty f) (fe/mirfn-body f))
+            (cdr fns)))))
+
+;; Every line of c that opens a comment closes it exactly once at its end.
+(def- comments-sealed? ((ls (list str))) -> bool
+  (cond
+    ((null ls) t)
+    ((r15-contains? (car ls) "/*")
+     (let ((l (car ls)))
+       (and (r15-starts-with? (r15-trim-left l 0) "/*")
+            (>= (len l) 2)
+            (equal (sub l (- (len l) 2) (len l)) "*/")
+            (not (r15-contains? (sub l 0 (- (len l) 2)) "*/"))
+            (comments-sealed? (cdr ls)))))
+    (t (comments-sealed? (cdr ls)))))
+
+;; Drop leading spaces of l starting at i.
+(def- r15-trim-left ((l str) (i i64)) -> str
+  (if (and (< i (len l)) (= (byte l i) 32)) (r15-trim-left l (+ i 1)) (sub l i (len l))))
+
+;; Assert that fe-compile rejects src with a diagnostic containing needle, so a
+;; negative case cannot pass for an unrelated reason (e.g. a parse error).
+(def- check-reject-has ((label str) (needle str) (src str)) -> i64 !io
+  (let ((r (fe/fe-compile src)))
+    (if (and (fe/fe-err? r) (r15-contains? (fe/fe-err-msg r) needle))
+      0
+      (progn
+        (print (cat "[FAIL] expected reject (" needle "): " label " -> " (fe/fe-err-msg r)))
+        1))))
+
+;; Run the R15 frontend, emitter and AOT-sanitizer regressions.
+(def- test-r15-fe ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((nl (bytes-byte 10))
+         (fails 0)
+         ;; C-1: names that would escape a C comment, splice a line or open a
+         ;; preprocessor directive are rejected for every kind of user name.
+         (fails (+ fails (check-reject-has "fn-name-comment-close" "function name"
+                           (cat "(def |evil */ int pwn; /*| () 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "fn-name-newline-hash" "function name"
+                           (cat "(def |x" nl "#include \"/etc/passwd\"| () 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "fn-name-backslash" "function name"
+                           (cat "(def |a\\\\| () 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "type-name-slash" "type name"
+                           (cat "(struct |T/x| (a i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "field-name-space" "field name"
+                           (cat "(struct Rec (|a b| i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "ctor-name-quote" "constructor name"
+                           (cat "(data D (|C\"| (a i64))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "param-name-semicolon" "parameter name"
+                           (cat "(def- f (|a;b|) 0) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "let-name-paren" "let binding name"
+                           (cat "(def init () (let ((|a)| 1)) 0)) " (tail-src)))))
+         (fails (+ fails (check-reject-has "binder-name-control" "pattern binder name"
+                           (cat "(data D (C (a i64))) (def- f ((d D)) (match d ((C |x" (bytes-byte 1) "|) 0))) (def init () 0) " (tail-src)))))
+         ;; H-4: the reserved __ prefix (used by __let_tmp_* temporaries) is
+         ;; unavailable to user bindings, so no capture is possible.
+         (fails (+ fails (check-reject-has "reserved-let-tmp" "reserved __ prefix"
+                           (cat "(def init () (let ((__let_tmp_0_a 5)) (let ((a 1) (b __let_tmp_0_a)) b))) " (tail-src)))))
+         (fails (+ fails (check-reject-has "reserved-param" "reserved __ prefix"
+                           (cat "(def- f (__x) __x) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "reserved-fn" "reserved __ prefix"
+                           (cat "(def __f () 0) (def init () 0) " (tail-src)))))
+         ;; M-1: duplicate parameters, parallel-let bindings and pattern binders.
+         (fails (+ fails (check-reject-has "dup-param-typed" "duplicate parameter"
+                           (cat "(def- f ((a i64) (a i64)) a) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-param-untyped" "duplicate parameter"
+                           (cat "(def- f (a a) a) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-param-mixed" "duplicate parameter"
+                           (cat "(def- f (a (a i64)) a) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-let-binding" "duplicate binding"
+                           (cat "(def init () (let ((a 1) (a 2)) a)) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-pattern-binder" "duplicate binder"
+                           (cat "(data P (Two (a i64) (b i64))) (def- f ((p P)) (match p ((Two a a) a))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-field" "duplicate field"
+                           (cat "(struct Rec (a i64) (A i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "dup-ctor-builtin" "duplicate constructor"
+                           (cat "(data D (EvTap)) (def init () 0) " (tail-src)))))
+         ;; Neon MEDIUM-3: an ADT constructor named like a struct type makes
+         ;; `(Foo ...)` patterns ambiguous; rejected in either order and case.
+         (fails (+ fails (check-reject-has "struct-ctor-collision" "collides with struct type name"
+                           (cat "(struct Foo (x i64)) (data Bar (Foo (a i64))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "struct-ctor-collision-rev" "collides with struct type name"
+                           (cat "(data Bar (Foo (a i64))) (struct Foo (x i64)) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "struct-ctor-collision-case" "collides with struct type name"
+                           (cat "(struct Foo (x i64)) (data Bar (|FOO| (a i64))) (def init () 0) " (tail-src)))))
+         (fails (+ fails (check-reject-has "struct-named-like-builtin-ctor" "collides with struct type name"
+                           (cat "(struct EvTap (x i64)) (def init () 0) " (tail-src)))))
+         ;; M-2: Event constructors are host-created; only patterns may name them.
+         (fails (+ fails (check-reject-has "direct-ev-ctor" "Event constructors"
+                           (cat "(def init () (ev-arg0 (EvTimer 0 0 0 0 0 0 0 \"\"))) " (tail-src)))))
+         ;; v-node kinds outside 0..12 fail closed in the frontend (12 = AM_VIEW_NATIVE).
+         (fails (+ fails (check-reject-has "vnode-kind-13" "v-node kind"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node 13 1 nil nil nil nil nil))")))
+         (fails (+ fails (check-reject-has "vnode-kind-neg" "v-node kind"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-node -1 1 nil nil nil nil nil))")))
+         ;; Event patterns, bare nullary patterns and struct-name patterns stay valid.
+         (fails (+ fails (check "ev-pattern-ok"
+                           (fe/fe-ok? (fe/fe-compile
+                                        (cat "(def init () 0) (def update (s e) (cons (match e ((EvTap _ h _ _ _ _ _ _) h) (_ s)) nil)) "
+                                             "(def view (s) (v-spacer 1 (default-style)))"))))))
+         ;; H-5: emitted normalized Alien is a fixpoint that re-compiles to
+         ;; byte-identical AMBC and keeps every case/match arm.
+         (r1 (fe/fe-compile (src-roundtrip)))
+         (fails (+ fails (check "rt-compile" (fe/fe-ok? r1))))
+         (s1 (fem/fe-emit-native-alien (fe/fe-ok-mir r1)))
+         (r2 (fe/fe-compile s1))
+         (fails (+ fails (check "rt-recompile" (fe/fe-ok? r2))))
+         (s2 (fem/fe-emit-native-alien (fe/fe-ok-mir r2)))
+         (fails (+ fails (check "rt-fixpoint" (equal s1 s2))))
+         (fails (+ fails (check "rt-bc-identical"
+                           (equal (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r1)))
+                                  (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r2)))))))
+         (fails (+ fails (check "rt-case-arms" (and (r15-contains? s1 "(1 10)") (r15-contains? s1 "((2 3) 20)")
+                                                    (r15-contains? s1 "(-4 40)") (r15-contains? s1 "(else 30)")))))
+         (fails (+ fails (check "rt-match-arms" (and (r15-contains? s1 "((none) 0)") (r15-contains? s1 "((some v) v)")
+                                                     (r15-contains? s1 "((pt px _) px)") (r15-contains? s1 "(other 6)")
+                                                     (r15-contains? s1 "((EvTap _ h _ _ _ _ _ _) h)")))))
+         (fails (+ fails (check "rt-real-names" (and (r15-contains? s1 "(make-state ") (r15-contains? s1 "(state-o s)")
+                                                     (r15-contains? s1 "(some-p ") (r15-contains? s1 "(opt-p ")
+                                                     (r15-contains? s1 "(ev-kind ev)") (r15-contains? s1 "(caps timer log)")
+                                                     (not (r15-contains? s1 "make-struct-"))
+                                                     (not (r15-contains? s1 "struct-get"))
+                                                     (not (r15-contains? s1 "struct-pred"))))))
+         (fails (+ fails (check "rt-false-native"
+                           (r15-contains? (fem/fe-emit-native-alien
+                                            (fe/fe-ok-mir (fe/fe-compile (cat "(def init () false) " (tail-src)))))
+                                          "(not t)"))))
+         ;; H-5: the native-subset helpers compile and run under build/alien.
+         (rn (fe/fe-compile (src-native)))
+         (fails (+ fails (check "native-fe-compile" (fe/fe-ok? rn))))
+         (nat-path (cat dir "/r15_native.aln"))
+         (nat-bin (cat dir "/r15_native"))
+         (_ (write-file nat-path (cat (native-subset (r15-lines (fem/fe-emit-native-alien (fe/fe-ok-mir rn)) 0 0 nil) nil)
+                                      (native-harness))))
+         (nb (sys-exec (list "build/alien" "--lib-dir" "lib" "--caps" "io" "--file" nat-path "--bin" nat-bin) ""))
+         (fails (+ fails (check "native-build" (= (car nb) 0))))
+         (nr (if (= (car nb) 0) (sys-exec (list nat-bin "--call" "main") "") (list 1 "" "")))
+         (fails (+ fails (check "native-run" (and (= (car nr) 0) (r15-starts-with? (car (cdr nr)) (native-expected))))))
+         ;; C-1 defense in depth: a MirMod whose function name was never
+         ;; validated (built outside fe) still yields sealed C comments.
+         (m0 (fe/fe-ok-mir (fe/fe-compile (src-counter))))
+         (evil (cat "x */ int INJECTED_PWN; /* " nl "#define PWNED 1" nl "??/" nl))
+         (m1 (fe/make-mirmod (fe/mirmod-cap-mask m0) (fe/mirmod-types m0) (fe/mirmod-state-type m0)
+                             (fe/mirmod-schema-desc m0) (fe/mirmod-schema-hash-bytes m0)
+                             (rename-first-fn (fe/mirmod-fns m0) evil)
+                             (fe/mirmod-entry-init m0) (fe/mirmod-entry-update m0) (fe/mirmod-entry-view m0)
+                             (fe/mirmod-entry-migrate m0) (fe/mirmod-entry-render-row m0)))
+         (ar (aot/aot-emit-c11 m1 "r15evil"))
+         (csrc (aot/aot-ok-c ar))
+         (fails (+ fails (check "aot-evil-name-ok" (aot/aot-ok? ar))))
+         (fails (+ fails (check "aot-no-injection" (and (not (r15-contains? csrc "INJECTED_PWN;"))
+                                                        (not (r15-contains? csrc "#define PWNED"))
+                                                        (not (r15-contains? csrc "??/"))))))
+         (fails (+ fails (check "aot-comments-sealed" (comments-sealed? (r15-lines csrc 0 0 nil)))))
+         (c-path (cat dir "/r15_evil.c"))
+         (_ (write-file c-path csrc))
+         (cc (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"
+                             "-c" c-path "-o" (cat dir "/r15_evil.o"))
+                       ""))
+         (fails (+ fails (check "aot-evil-compiles" (= (car cc) 0))))
+         ;; M-2 parity: aot_c11 and bc_emit refuse to construct an Event even
+         ;; from a MirMod built outside fe.
+         (ev-mk (fe/MEMkStruct 32000 2 (list (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0)
+                                             (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0) (fe/MEStr ""))))
+         (m2 (fe/make-mirmod 0 (fe/mirmod-types m0) (fe/mirmod-state-type m0)
+                             (fe/mirmod-schema-desc m0) (fe/mirmod-schema-hash-bytes m0)
+                             (list (fe/make-mirfn "init" 0 nil nil (fe/MTAny) ev-mk))
+                             0 0 0 65535 65535))
+         (fails (+ fails (check "aot-rejects-event-ctor" (aot/aot-err? (aot/aot-emit-c11 m2 "r15ev")))))
+         (fails (+ fails (check "bc-rejects-event-ctor" (bc/bc-err? (bc/bc-emit m2))))))
+    fails))
+
+;; Build canonical (k=0) or one of 13 near-miss lowered pack-layout-flags bodies (each bound, both ops, shifts, the
+;; inner operand, an extra clause, sentinel).
+(def- plf-nearmiss-body ((k i64)) -> fe/MirExpr
+  (let* ((wv (fe/MEVar "__plf_0_w")) (acv (fe/MEVar "__plf_0_ac")) (rv (fe/MEVar "__plf_0_r"))
+         (b (lambda ((op str) (v fe/MirExpr) (n i64)) -> fe/MirExpr (fe/MEBinOp op v (fe/MEInt n))))
+         (cs (list (funcall b ">=" wv (if (= k 1) -1 0)) (funcall b "<=" wv (if (= k 2) 3 2))
+                   (funcall b ">=" acv (if (= k 9) -1 0)) (funcall b "<=" acv (if (= k 3) 6 5))
+                   (funcall b ">=" rv (if (= k 10) -1 0)) (funcall b "<=" rv (if (= k 4) 2 1))))
+         (ok (fe/MEAnd (if (= k 12) (append cs (list (funcall b "<=" wv 1))) cs)))
+         (packed (fe/MEBinOp (if (= k 5) "+" "bit-or")
+                   (fe/MEBinOp (if (= k 11) "+" "bit-or") (if (= k 13) acv wv) (funcall b "shl" acv (if (= k 6) 3 2)))
+                   (funcall b "shl" rv (if (= k 7) 4 5)))))
+    (fe/MEIf ok packed (fe/MEInt (if (= k 8) -2 -1)))))
+
+;; Check that k=0 rewrites to pack-layout-flags while every near-miss k=1..13 stays let* without discarding edits.
+(def- check-plf-nearmiss-loop ((base-m fe/MirMod) (k i64) (fails i64)) -> i64 !io
+  (if (> k 13)
+    fails
+    (let* ((lt (fe/MELet (list (fe/make-mirbind "__plf_0_w" (fe/MEInt 1))
+                               (fe/make-mirbind "__plf_0_ac" (fe/MEInt 2))
+                               (fe/make-mirbind "__plf_0_r" (fe/MEInt 0)))
+                         (plf-nearmiss-body k)))
+           (m (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                              (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                              (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) lt) (cdr (fe/mirmod-fns base-m)))
+                              0 1 2 65535 65535))
+           (em (fem/fe-emit-native-alien m))
+           (plf (r15-contains? em "(pack-layout-flags 1 2 0)"))
+           (good (if (= k 0) plf (and (not plf) (r15-contains? em "(let* ((__plf_0_w 1) (__plf_0_ac 2) (__plf_0_r 0))")))))
+      (check-plf-nearmiss-loop base-m (+ k 1) (+ fails (check (cat "plf-nearmiss-" (str k)) good))))))
+
+;; Check that a canonical-body MELet stays let* when the r rhs reads ac (k=0) or w (k=1), or the ac rhs reads w through
+;; a nested let binding (k=2): rewriting any of them to pack-layout-flags would unbind the temp.
+(def- check-plf-capture-loop ((base-m fe/MirMod) (k i64) (fails i64)) -> i64 !io
+  (if (> k 2)
+    fails
+    (let* ((wv (fe/MEVar "__plf_0_w")) (acv (fe/MEVar "__plf_0_ac"))
+           (acx (if (= k 2) (fe/MELet (list (fe/make-mirbind "y" wv)) (fe/MEVar "y")) (fe/MEInt 2)))
+           (rx (cond ((= k 0) (fe/MEBinOp "+" acv (fe/MEInt 1))) ((= k 1) (fe/MEBinOp "+" wv (fe/MEInt 1))) (t (fe/MEInt 0))))
+           (lt (fe/MELet (list (fe/make-mirbind "__plf_0_w" (fe/MEInt 1)) (fe/make-mirbind "__plf_0_ac" acx)
+                               (fe/make-mirbind "__plf_0_r" rx))
+                         (fe/fe-pack-layout-flags-body "__plf_0_w" "__plf_0_ac" "__plf_0_r")))
+           (m (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                              (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                              (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) lt) (cdr (fe/mirmod-fns base-m)))
+                              0 1 2 65535 65535))
+           (em (fem/fe-emit-native-alien m))
+           (good (and (not (r15-contains? em "pack-layout-flags")) (r15-contains? em "(let* ((__plf_0_w 1) (__plf_0_ac "))))
+      (check-plf-capture-loop base-m (+ k 1) (+ fails (check (cat "plf-capture-" (str k)) good))))))
+
+;; Verify hygienic lowering of nested dynamic pack-layout-flags (MED-1) and exact body/capture checks in fe_emit (MED-2).
+(def- test-plf-hygiene () -> i64 !io
+  (let* ((fails 0)
+         (src (cat "(def init () 0)\n"
+                   "(def update (s e) (cons s nil))\n"
+                   "(def view ((s i64)) -> VNode\n"
+                   "  (let ((f (pack-layout-flags s (pack-layout-flags s 0 0) 0)))\n"
+                   "    (v-spacer f (default-style))))\n"))
+         (r1 (fe/fe-compile src))
+         (fails (+ fails (check "plf-nested-compile" (fe/fe-ok? r1))))
+         (m1 (fe/fe-ok-mir r1))
+         (vf (nth 2 (fe/mirmod-fns m1)))
+         (outer-plf (match (fe/mirfn-body vf) ((fe/MELet bs _) (fe/mirbind-val (car bs))) (_ (fe/MENil))))
+         (outer-w (match outer-plf ((fe/MELet bs _) (fe/mirbind-name (car bs))) (_ "")))
+         (inner-plf (match outer-plf ((fe/MELet bs _) (fe/mirbind-val (nth 1 bs))) (_ (fe/MENil))))
+         (inner-w (match inner-plf ((fe/MELet bs _) (fe/mirbind-name (car bs))) (_ "")))
+         (fails (+ fails (check "plf-nested-distinct-temps" (and (not (equal outer-w "")) (not (equal outer-w inner-w))))))
+         (s1 (fem/fe-emit-native-alien m1))
+         (r2 (fe/fe-compile s1))
+         (fails (+ fails (check "plf-nested-roundtrip-compile" (fe/fe-ok? r2))))
+         (s2 (fem/fe-emit-native-alien (fe/fe-ok-mir r2)))
+         (fails (+ fails (check "plf-nested-roundtrip-fixpoint"
+                           (and (equal s1 s2)
+                                (r15-contains? s1 "(pack-layout-flags s (pack-layout-flags s 0 0) 0)")
+                                (equal (bc/bc-ok-bytes (bc/bc-emit m1)) (bc/bc-ok-bytes (bc/bc-emit (fe/fe-ok-mir r2))))))))
+         ;; MED-2a: MELet with __plf_{w,ac,r} and a different body must preserve let* and never discard body.
+         (base-m (fe/fe-ok-mir (fe/fe-compile "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (custom-let (fe/MELet (list (fe/make-mirbind "__plf_w" (fe/MEInt 1))
+                                     (fe/make-mirbind "__plf_ac" (fe/MEInt 2))
+                                     (fe/make-mirbind "__plf_r" (fe/MEInt 0)))
+                               (fe/MEBinOp "+" (fe/MEVar "__plf_w") (fe/MEInt 999))))
+         (m-cust (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                                 (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                                 (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) custom-let) (cdr (fe/mirmod-fns base-m)))
+                                 0 1 2 65535 65535))
+         (em-cust (fem/fe-emit-native-alien m-cust))
+         (fails (+ fails (check "plf-emit-preserves-custom-body"
+                           (and (not (r15-contains? em-cust "pack-layout-flags"))
+                                (r15-contains? em-cust "(let* ((__plf_w 1) (__plf_ac 2) (__plf_r 0)) (mob+ __plf_w 999))")))))
+         ;; MED-2b: MELet whose second rhs references the first binder must stay let* (rewriting would unbind __plf_0_w).
+         (cap-let (fe/MELet (list (fe/make-mirbind "__plf_0_w" (fe/MEInt 1))
+                                  (fe/make-mirbind "__plf_0_ac" (fe/MEBinOp "+" (fe/MEVar "__plf_0_w") (fe/MEInt 1)))
+                                  (fe/make-mirbind "__plf_0_r" (fe/MEInt 0)))
+                            (fe/fe-pack-layout-flags-body "__plf_0_w" "__plf_0_ac" "__plf_0_r")))
+         (m-cap (fe/make-mirmod 0 (fe/mirmod-types base-m) (fe/mirmod-state-type base-m)
+                                (fe/mirmod-schema-desc base-m) (fe/mirmod-schema-hash-bytes base-m)
+                                (cons (fe/make-mirfn "init" 0 nil nil (fe/MTI59) cap-let) (cdr (fe/mirmod-fns base-m)))
+                                0 1 2 65535 65535))
+         (em-cap (fem/fe-emit-native-alien m-cap))
+         (fails (+ fails (check "plf-emit-preserves-seq-capture"
+                           (and (not (r15-contains? em-cap "pack-layout-flags"))
+                                (r15-contains? em-cap "(let* ((__plf_0_w 1) (__plf_0_ac (mob+ __plf_0_w 1))")))))
+         (fails (check-plf-nearmiss-loop base-m 0 fails))
+         (fails (check-plf-capture-loop base-m 0 fails)))
+    fails))
+
+;; Run all frontend positive/negative checks and live C AMBC verifier + VM execution checks.
+(def- test-fe-bc ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((fails 0)
+         ;; Negative fail-closed profile rejections.
+         (fails (+ fails (check-reject "lambda"
+                           "(def init () (lambda (x) x)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "fn-closure"
+                           "(def init () (fn (x) x)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "float-lit"
+                           "(def init () 3.14) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "float-op"
+                           "(def init () (f64+ 1 2)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "unordered-map"
+                           "(def init () (make-map)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "io-effect-tag"
+                           "(def init () -> i64 !io 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "print-effect"
+                           "(def init () (progn (print \"hi\") 0)) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "defmacro"
+                           "(defmacro m (x) x) (def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "missing-view"
+                           "(def init () 0) (def update (s e) (cons s nil))")))
+         (fails (+ fails (check-reject "bad-arity-init"
+                           "(def init (x) x) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "bad-arity-render-row"
+                           "(def init () 0) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style))) (def render-row (s i) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "non-serializable-state-vnode"
+                           "(struct State (v VNode)) (def init () -> State (make-State (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (fails (+ fails (check-reject "int-overflow-i-mob"
+                           "(def init () 288230376151711744) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         ;; Wave 18D: unannotated init MEIf must unify both branches (mismatched VNode else branch fails closed).
+         (fails (+ fails (check-reject "init-if-branch-mismatch-schema"
+                           "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (v-spacer 1 (default-style)))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))")))
+         (r-if-ok (fe/fe-compile
+                    "(struct MySt (x i64)) (def init () (if t (make-MySt 1) (make-MySt 2))) (def update (s e) (cons s nil)) (def view (s) (v-spacer 1 (default-style)))"))
+         (fails (+ fails (check "init-if-branch-match-ok" (fe/fe-ok? r-if-ok))))
+         ;; Positive frontend + native Alien emission + schema hash check.
+         (fe-ctr (fe/fe-compile (src-counter)))
+         (fails (+ fails (check "fe-counter-ok" (fe/fe-ok? fe-ctr))))
+         (fails (+ fails (check "fe-schema-hex-16" (= (len (fe/fe-schema-hash-hex (fe/fe-ok-mir fe-ctr))) 16))))
+         (fails (+ fails (check "fe-emit-native-nonempty" (> (len (fem/fe-emit-native-alien (fe/fe-ok-mir fe-ctr))) 20))))
+         ;; Emit all 6 AMBC v1 modules to scratch dir.
+         (fails (+ fails (emit-to-file "counter" (src-counter) (cat dir "/app_counter.ambc"))))
+         (fails (+ fails (emit-to-file "nul_str" (src-nul-str) (cat dir "/app_nul_str.ambc"))))
+         (fails (+ fails (emit-to-file "lazylist" (src-lazylist) (cat dir "/app_lazylist.ambc"))))
+         (fails (+ fails (emit-to-file "migrate" (src-migrate) (cat dir "/app_migrate.ambc"))))
+         (fails (+ fails (emit-to-file "fib" (src-fib) (cat dir "/app_fib.ambc"))))
+         (fails (+ fails (emit-to-file "inftail" (src-inftail) (cat dir "/app_inftail.ambc"))))
+         ;; Compile and run C verifier + VM execution driver.
+         (c-path (cat dir "/verify_bc.c"))
+         (bin-path (cat dir "/verify_bc"))
+         (_ (write-file c-path (c-driver-src)))
+         (cc-res (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                 "-Iext/touch/core"
+                                 c-path
+                                 "ext/touch/core/am_codec.c"
+                                 "ext/touch/core/am_layout.c"
+                                 "ext/touch/core/am_reconcile.c"
+                                 "ext/touch/core/am_reload.c"
+                                 "ext/touch/core/am_runtime.c"
+                                 "ext/touch/core/am_vm.c"
+                                 "-o" bin-path)
+                           ""))
+         (fails (+ fails (check "c-driver-compile" (= (car cc-res) 0))))
+         (run-res (if (= (car cc-res) 0)
+                    (sys-exec (list bin-path dir) "")
+                    (cons 1 "skip")))
+         (fails (+ fails (check "c-driver-run" (= (car run-res) 0))))
+         ;; Wave 19D: duplicate/non-final case defaults & colliding struct accessors fail closed.
+         (bad-dup-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 0 (else 1) (else 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-mid-def (fe/fe-compile "(struct State (n i64))\n(def init () -> State (make-State (case 9 (else 1) (9 2))))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-acc-col (fe/fe-compile "(struct foo (bar-baz i64) (other i64))\n(struct foo-bar (pad i64) (baz i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-pred-col (fe/fe-compile "(struct a-b (x i64))\n(struct a (b-p i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-case-col (fe/fe-compile "(struct Foo (a i64))\n(struct foo (b i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-ctor-col (fe/fe-compile "(struct make (foo i64))\n(struct foo (x i64))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (fails (+ fails (check "w19d-case-dup-default-rejected" (fe/fe-err? bad-dup-def))))
+         (fails (+ fails (check "w19d-case-nonfinal-default-rejected" (fe/fe-err? bad-mid-def))))
+         (fails (+ fails (check "w19d-accessor-collision-rejected" (fe/fe-err? bad-acc-col))))
+         (fails (+ fails (check "w19d-accessor-pred-collision-rejected" (fe/fe-err? bad-pred-col))))
+         (fails (+ fails (check "w19d-case-struct-collision-rejected" (fe/fe-err? bad-case-col))))
+         (fails (+ fails (check "w19d-accessor-ctor-collision-rejected" (fe/fe-err? bad-ctor-col))))
+         (fails (+ fails (test-r15-fe dir)))
+         (fails (+ fails (test-plf-hygiene)))
+         (fails (+ fails (test-w22b-fe))))
+    (if (= fails 0)
+      (progn (print "[PASS] test_wave2a_fe_bc: all frontend, AMBC verify, and VM execution checks passed") 0)
+      (progn
+        (print (cat "[FAIL] test_wave2a_fe_bc: " (str fails) " failure(s)"))
+        (print (cat "cc-rc: " (str (car cc-res))))
+        (print (cat "run-rc: " (str (car run-res))))
+        1))))
+
+;; Build a 33-node diamond DAG (Node0..Node32) where each node has two fields referencing its predecessor.
+;; Without memoization in check-state-serializable, this triggers 2^32 visits (DoS).
+(def- build-diamond-dag-src ((i i64) (acc str)) -> str
+  (if (> i 32)
+    (cat acc "(def init () -> Node32 nil)\n(def update ((s Node32) (ev Event)) (cons s nil))\n(def view ((s Node32)) (v-text 1 (default-style) \"ok\"))\n")
+    (build-diamond-dag-src (+ i 1)
+      (cat acc "(struct Node" (str i) " (left Node" (str (- i 1)) ") (right Node" (str (- i 1)) "))\n"))))
+
+;; Wrap type name `ty` in `n` nested `(list ...)` layers.
+(def- wrap-lists ((n i64) (ty str)) -> str
+  (if (<= n 0) ty (wrap-lists (- n 1) (cat "(list " ty ")"))))
+
+;; Verify Wave 22B frontend audit fixes: O(V+E) DAG schema validation, exact depth-64/65 field-order
+;; independence for fieldless types, ADT ctor/predicate collision rejection in both orders,
+;; and 3-arg make-effect first-argument evaluation preservation.
+(def- test-w22b-fe () -> i64 (!io)
+  (let* ((dag-src (build-diamond-dag-src 1 "(struct Node0 (v i64))\n"))
+         (dag-res (fe/fe-compile dag-src))
+         (l62 (wrap-lists 62 "Leaf"))
+         (l63 (wrap-lists 63 "Leaf"))
+         (leaf-ord1 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (a Leaf) (b " l62 "))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (leaf-ord2 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (b " l62 ") (a Leaf))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (leaf-65-1 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (a Leaf) (b " l63 "))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (leaf-65-2 (fe/fe-compile (cat "(data Leaf (End))\n(struct State (b " l63 ") (a Leaf))\n(def init () -> State nil)\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n")))
+         (bad-adt-pred (fe/fe-compile "(data A (Hit))\n(data Hit (Other))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-adt-ctor1 (fe/fe-compile "(data A (Hit) (Hit-p))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (bad-adt-ctor2 (fe/fe-compile "(data A (Hit-p) (Hit))\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (eff3-res (fe/fe-compile "(caps TIMER)\n(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s (cons (make-effect (/ 1 0) 1 \"10\") nil)))\n(def view ((s State)) (v-text 1 (default-style) \"ok\"))\n"))
+         (eff3-keeps-e0
+           (match eff3-res
+             ((fe/FeOk m)
+              (let ((up (at (apply vec (fe/mirmod-fns m)) (fe/mirmod-entry-update m))))
+                (match (fe/mirfn-body up)
+                  ((fe/MEPrim _ as)
+                   (if (>= (len as) 2)
+                     (match (car (cdr as))
+                       ((fe/MEPrim _ as2)
+                        (if (>= (len as2) 1)
+                          (match (car as2) ((fe/MEProgn _) t) (_ nil))
+                          nil))
+                       (_ nil))
+                     nil))
+                  (_ nil))))
+             (_ nil))))
+    (+ (check "w22b-diamond-dag-33-fast-ok" (fe/fe-ok? dag-res))
+       (+ (check "w22b-leaf-depth64-order1-ok" (fe/fe-ok? leaf-ord1))
+          (+ (check "w22b-leaf-depth64-order2-ok" (fe/fe-ok? leaf-ord2))
+             (+ (check "w22b-leaf-depth65-order1-err" (fe/fe-err? leaf-65-1))
+                (+ (check "w22b-leaf-depth65-order2-err" (fe/fe-err? leaf-65-2))
+                   (+ (check "w22b-adt-pred-collision-rejected" (fe/fe-err? bad-adt-pred))
+                      (+ (check "w22b-adt-ctor-shadows-pred-ord1" (fe/fe-err? bad-adt-ctor1))
+                         (+ (check "w22b-adt-ctor-shadows-pred-ord2" (fe/fe-err? bad-adt-ctor2))
+                            (check "w22b-make-effect-3arg-keeps-arg0" eff3-keeps-e0)))))))))))
+
+;; Keep generated AMBC and temporary driver files in the caller's scratch directory.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (= (len args) 1) (test-fe-bc (car args))
+      (progn (print "usage: test_wave2a_fe_bc.aln SCRATCH_DIR") 2))))

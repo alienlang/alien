@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A fix: binding type variables to closed unions keeps map type arguments invariant, so a `(map i64 str)`
+;; still never flows into a `(map (or i64 str) (or i64 str))` parameter.
+(type U (or i64 str))
+
+(def h ((m (map U U))) -> i64 (len (map-keys m)))
+
+(def mk () -> (map i64 str) (map-put (make-map) 1 "a"))
+
+(def main () -> i64 (h (mk)))

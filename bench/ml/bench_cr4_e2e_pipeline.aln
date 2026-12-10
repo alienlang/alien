@@ -1,0 +1,103 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_cr4_e2e_pipeline.aln -- Closed-Loop RecSys E2E Pipeline Benchmark.
+;;;
+;;; Measures real wall-clock stage breakdown across synthetic columnar ingest, DLRM/TBE/HSTU
+;;; training, .safetensors export + SHA-256 verification + bit-exact weights resume, Serving v2
+;;; hot-reload, and serving burst latency (p50/p95/p99 and req/s), plus bounded-RSS soak checks.
+;;;
+;;; Run from repo root:
+;;;   ./build/alien-run --lib-dir lib bench/ml/bench_cr4_e2e_pipeline.aln -- --quick
+;;;   ./build/alien-run --lib-dir lib bench/ml/bench_cr4_e2e_pipeline.aln -- --self-test
+;;;   ./build/alien-run --lib-dir lib bench/ml/bench_cr4_e2e_pipeline.aln -- --quick --json /tmp/cr4_e2e.json
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.soak_chaos :as sc)
+(import ml.soak_chaos_rt :as scrt)
+
+;; Unwraps (ok . val) or exits with a descriptive error.
+(def- must-ok ((label str) (r (pair sym any))) -> any
+  (if (and (pairp r) (eq (car r) 'ok))
+    (cdr r)
+    (error (cat "bench_cr4_e2e_pipeline (" label "): " (format-sexp r)))))
+
+;; Parses CLI flags (--quick, --self-test, --json <path>) into (list quick self-test json-path).
+(def- parse-flags ((args (list str)) (quick bool) (self-test bool) (json-path str)) -> (list any)
+  (cond
+    ((null args) (list quick self-test json-path))
+    ((equal (car args) "--quick") (parse-flags (cdr args) t self-test json-path))
+    ((equal (car args) "--self-test") (parse-flags (cdr args) t t json-path))
+    ((equal (car args) "--json")
+     (if (null (cdr args))
+       (error "bench_cr4_e2e_pipeline: --json requires a file path")
+       (parse-flags (cdr (cdr args)) quick self-test (car (cdr args)))))
+    (t (error (cat "bench_cr4_e2e_pipeline: unknown argument: " (car args))))))
+
+;; Returns t iff every ChaosOutcome in xs passed.
+(def- all-chaos-ok-p ((xs (list sc/ChaosOutcome))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (sc/chaosoutcome-passed (car xs))) nil)
+    (t (all-chaos-ok-p (cdr xs)))))
+
+;; Runs the closed-loop benchmark and soak check inside a guaranteed cleanup boundary.
+(def- run-bench! ((tmpdir str) (quick bool) (self-test bool) (json-path str))
+  -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((rt-bin (scrt/resolve-rt-bin!))
+         (cfg (sc/default-dlrm-cfg))
+         (num-rows (if quick 16 64))
+         (train-steps (if quick 3 8))
+         (n-burst (if quick 20 80))
+         (soak-cycles (if quick 6 16))
+         (sess (must-ok "rt-start" (rt/rt-start rt-bin "cpu")))
+         (main-pid (scrt/daemon-pid sess))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((e2e (scrt/run-closed-loop-e2e! sess cfg tmpdir num-rows train-steps n-burst))
+                        (timings (nth 0 e2e))
+                        (v1-dir (nth 1 e2e))
+                        (v2-dir (nth 2 e2e))
+                        (v1-ref (nth 3 e2e))
+                        (v2-ref (nth 4 e2e))
+                        (eval-batch (nth 5 e2e))
+                        (p1 (nth 6 e2e))
+                        (opt1 (nth 7 e2e))
+                        (soak-r (scrt/run-soak-gate! sess cfg p1 opt1 eval-batch v1-dir
+                                                     tmpdir soak-cycles (sc/default-soak-budget)))
+                        (soak-ok (eq (car soak-r) 'ok))
+                        (chaos-r (if self-test
+                                   (scrt/run-chaos-suite! sess rt-bin cfg v1-dir v2-dir
+                                                          v1-ref v2-ref eval-batch tmpdir 8)
+                                   (cons nil nil)))
+                        (outcomes (car chaos-r))
+                        (extra-pids (cdr chaos-r))
+                        (text-out (sc/format-pipeline-report-text timings soak-ok (cdr soak-r) outcomes))
+                        (json-out (sc/format-pipeline-report-json timings soak-ok (cdr soak-r) outcomes)))
+                   (print text-out)
+                   (print (cat "JSON: " json-out))
+                   (if (fx> (len json-path) 0)
+                     (write-file json-path (cat json-out "\n"))
+                     nil)
+                   (cond
+                     ((not soak-ok)
+                      (error (cat "bench_cr4_e2e_pipeline: soak failed: " (cdr soak-r))))
+                     ((and self-test (not (all-chaos-ok-p outcomes)))
+                      (error "bench_cr4_e2e_pipeline: one or more chaos scenarios failed"))
+                     (t extra-pids))))))
+         (_reap (scrt/stop-and-verify-reaped! sess)))
+    (if (not (eq (at tr 0) 'ok))
+      (error (str (at tr 1)))
+      (progn
+        (scrt/verify-no-orphan-pids! (cons main-pid (at tr 1)))
+        0))))
+
+;; CLI entrypoint for bench_cr4_e2e_pipeline.aln.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((opts (parse-flags (cli-args) nil nil ""))
+         (tmpdir (str (sh/mktemp-dir "bench_cr4_e2e")))
+         (tr (xa-try (lambda () (run-bench! tmpdir (nth 0 opts) (nth 1 opts) (nth 2 opts)))))
+         (_rm (sh/rm-rf tmpdir)))
+    (if (eq (at tr 0) 'ok)
+      0
+      (error (str (at tr 1))))))

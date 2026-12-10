@@ -1,0 +1,473 @@
+;;; tests/ml/m11_llm_pretrain_4gpu_test.aln -- 4-GPU LLM pretraining engine certification
+;;;
+;;; Strict 5-step parity of ml.llm_pretrain_4gpu on 4 GPUs (real NCCL) against the same engine
+;;; on 1 GPU with the full global batch, for tiny GPT (LayerNorm, GELU-tanh, learned positions, tied
+;;; head) and Llama (RMSNorm, RoPE, GQA, SwiGLU) models:
+;;;   * strategies DDP, ZeRO-1 and 2D TP(2) x DP(2), in f32 (max |diff| <= 1e-4 on every step loss
+;;;     and every final parameter) and bf16 AMP (<= 2e-2)
+;;;   * toggles: activation checkpointing (every layer / every 2nd layer), 2 micro-batches, FA2 off
+;;;     (unfused BMM attention), cuBLASLt GELU epilogues off, per-tensor AdamW, no async overlap,
+;;;     eager replay (no CUDA Graphs)
+;;;   * convergence: loss strictly decreases over 5 steps on a fixed batch (1 GPU and 4-GPU DDP)
+;;;   * per-step pre-clip global grad norms match the reference (f32 rel <= 1e-4, bf16 <= 1e-2), and the relative
+;;;     training-displacement error |p_case - p_ref|_2 / |p_ref - p_init|_2 is <= 1e-3 (f32) / 0.1 (bf16),
+;;;     which catches broken gradient sync / scaling that AdamW's normalization would hide from the
+;;;     absolute parameter tolerance
+;;;   * TP2xDP2: the two TP replicas of every replicated parameter stay bit-identical
+;;;   * zero leaked runtime slots, CUDA graphs, CUDA events and S9 optimizer lists on every rank
+;;;   * optional PyTorch 2.17 parity (f32, TF32 off) of the 1-GPU engine when /tmp/torch_python exists
+;;; With fewer than 4 GPUs (or --skip-4gpu) the 4-GPU sections print [SKIP].
+;;;
+;;; Usage: build/alien --lib-dir lib --file tests/ml/m11_llm_pretrain_4gpu_test.aln --run main
+;;;          [-- --port P --dir D --rt build/alien-ml-rt --python /tmp/torch_python --skip-4gpu]
+;;; Prints M11_LLM_PRETRAIN_4GPU_PASSED on success (M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED when the 4-GPU cases
+;;; were skipped).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llm_pretrain_4gpu :as pt)
+
+;; Unwraps an (ok . v) result or aborts with context.
+(def must ((r (pair sym any)) (ctx str)) -> any !io
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" ctx "]: " (str (cdr r))))))
+
+;; Arguments after "--" in argv.
+(def after-dd ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))
+
+;; Value following flag in args, or dflt.
+(def cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; True iff flag occurs in args.
+(def cli-has ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (cli-has (cdr args) flag))))
+
+;; Parses an integer or returns dflt.
+(def int-or ((x str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict x))) (if (null v) dflt v)))
+
+;; ---------------------------------------------------------------------------
+;; Cases
+;; ---------------------------------------------------------------------------
+
+;; Tiny test models (3 layers so every-2nd-layer checkpointing is selective; head_dim 32).
+(def tiny-model ((fam str)) -> pt/PtModel
+  (if (equal fam "gpt")
+    (pt/make-ptmodel 'gpt 512 128 3 4 4 256 64 10000.0 0.00001)
+    (pt/make-ptmodel 'llama 512 128 3 4 2 256 64 10000.0 0.00001)))
+
+;; Base options: B_global 8, S 32, lr 1e-3, betas (0.9, 0.95), wd 0.1, clip 1.0.
+(def base-opts ((strategy sym) (bf16 bool)) -> pt/PtOpts
+  (pt/make-ptopts strategy bf16 8 32 1 0 t t t t t 0.001 0.9 0.95 0.00000001 0.1 1.0 4242))
+
+;; Applies tweak symbols to options.
+(def tweak ((o pt/PtOpts) (tw (list sym))) -> pt/PtOpts
+  (if (null tw)
+    o
+    (let ((k (car tw)))
+      (tweak (cond ((eq k 'ckpt1) (pt/ptopts-with-ckpt-every o 1))
+                   ((eq k 'ckpt2) (pt/ptopts-with-ckpt-every o 2))
+                   ((eq k 'micro2) (pt/ptopts-with-n-micro o 2))
+                   ((eq k 'noflash) (pt/ptopts-with-flash o nil))
+                   ((eq k 'nofuse) (pt/ptopts-with-fuse-epi o nil))
+                   ((eq k 'nomulti) (pt/ptopts-with-multi-tensor o nil))
+                   ((eq k 'nooverlap) (pt/ptopts-with-overlap o nil))
+                   ((eq k 'nographs) (pt/ptopts-with-graphs o nil))
+                   (t o))
+             (cdr tw)))))
+
+;; A 4-GPU case: (name family bf16 strategy tweaks fixed-batch).
+(def cases () -> (list any)
+  (list (list "llama-f32-ddp" "llama" nil 'ddp nil nil)
+        (list "llama-f32-zero1" "llama" nil 'zero1 nil nil)
+        (list "llama-f32-tp2dp2" "llama" nil 'tp2dp2 nil nil)
+        (list "gpt-f32-ddp" "gpt" nil 'ddp nil nil)
+        (list "gpt-f32-zero1" "gpt" nil 'zero1 nil nil)
+        (list "gpt-f32-tp2dp2" "gpt" nil 'tp2dp2 nil nil)
+        (list "llama-f32-ddp-ckpt1-micro2" "llama" nil 'ddp (list 'ckpt1 'micro2) nil)
+        (list "llama-f32-zero1-ckpt2-micro2" "llama" nil 'zero1 (list 'ckpt2 'micro2) nil)
+        (list "llama-f32-tp2dp2-ckpt1" "llama" nil 'tp2dp2 (list 'ckpt1) nil)
+        (list "gpt-f32-ddp-all-off" "gpt" nil 'ddp (list 'noflash 'nofuse 'nomulti 'nooverlap 'nographs) nil)
+        (list "llama-f32-ddp-noflash-nographs" "llama" nil 'ddp (list 'noflash 'nographs 'nooverlap) nil)
+        (list "llama-bf16-ddp" "llama" t 'ddp nil nil)
+        (list "llama-bf16-zero1" "llama" t 'zero1 nil nil)
+        (list "llama-bf16-tp2dp2" "llama" t 'tp2dp2 nil nil)
+        (list "gpt-bf16-ddp" "gpt" t 'ddp nil nil)
+        (list "gpt-bf16-zero1" "gpt" t 'zero1 nil nil)
+        (list "gpt-bf16-tp2dp2" "gpt" t 'tp2dp2 nil nil)
+        (list "llama-bf16-ddp-ckpt1-micro2" "llama" t 'ddp (list 'ckpt1 'micro2) nil)
+        (list "llama-f32-zero1-eager-pertensor" "llama" nil 'zero1 (list 'nographs 'nomulti 'nooverlap) nil)
+        (list "llama-f32-tp2dp2-micro2-eager" "llama" nil 'tp2dp2 (list 'micro2 'nographs 'nooverlap) nil)
+        (list "gpt-bf16-ddp-noflash-nofuse" "gpt" t 'ddp (list 'noflash 'nofuse) nil)
+        (list "llama-f32-ddp-fixed" "llama" nil 'ddp nil t)))
+
+;; Name of the 1-GPU reference for a case.
+(def ref-name ((fam str) (bf16 bool) (fixed bool)) -> str
+  (cat "ref-" fam (if bf16 "-bf16" "-f32") (if fixed "-fixed" "")))
+
+;; The 1-GPU references: (family bf16 fixed-batch).
+(def refs () -> (list any)
+  (list (list "llama" nil nil) (list "gpt" nil nil) (list "llama" t nil) (list "gpt" t nil) (list "llama" nil t)))
+
+;; ---------------------------------------------------------------------------
+;; Running one configuration
+;; ---------------------------------------------------------------------------
+
+;; Runs steps [k, n): batch k (or batch 0 when fixed), one step, then the global loss and pre-clip grad norm;
+;; returns (losses . grad-norms) in step order.
+(def train-steps! ((e pt/PtEngine) (k i64) (n i64) (fixed bool) (ls (list f64)) (ns (list f64))) -> (pair (list f64) (list f64))
+  (!io !fs !fs-ro !net !try !dyn)
+  (if (fx>= k n)
+    (cons (reverse ls) (reverse ns))
+    (progn
+      (pt/pt-set-batch! e (if fixed 0 k))
+      (pt/pt-step! e)
+      (let* ((l (pt/pt-read-loss! e)) (gn (pt/pt-grad-norm! e)))
+        (train-steps! e (fx+ k 1) n fixed (cons l ls) (cons gn ns))))))
+
+;; Writes buffers raws as files <prefix>_b<i>.f32.
+(def write-raws! ((prefix str) (raws (list str)) (i i64)) -> any (!io !fs)
+  (if (null raws) nil (progn (write-file (cat prefix "_b" (str i) ".f32") (car raws)) (write-raws! prefix (cdr raws) (fx+ i 1)))))
+
+;; Formats losses one per line.
+(def losses-text ((xs (list f64)) (acc str)) -> str
+  (if (null xs) acc (losses-text (cdr xs) (cat acc (str (car xs)) "\n"))))
+
+;; Live runtime resources as "slots graphs events lists" (slots, CUDA graphs, CUDA events, S9 optimizer lists).
+(def resources-line ((sess rt/RtSession)) -> str (!io !net !try)
+  (let ((m (pt/pt-resources sess)))
+    (cat (get m "slots") " " (get m "graphs") " " (get m "events") " " (get m "lists"))))
+
+;; Trains one configuration on this rank: writes losses and grad norms (rank 0), params (and, with save-init, the
+;; initial params), and the resource counts before / after the engine's lifetime for the leak check.
+(def run-config! ((sess rt/RtSession) (dist any) (md pt/PtModel) (opts pt/PtOpts) (fixed bool) (prefix str) (save-init bool))
+  -> bool (!io !fs !fs-ro !net !try !dyn)
+  (let* ((before (resources-line sess))
+         (e (pt/pt-engine-new! sess dist md opts))
+         (rank (get dist "rank"))
+         (_i (if save-init (write-raws! (cat prefix "_init_r" (str rank)) (pt/pt-dump-params-raw! e) 0) nil))
+         (res (train-steps! e 0 5 fixed nil nil))
+         (raws (pt/pt-dump-params-raw! e)))
+    (if (fx= rank 0)
+      (progn (write-file (cat prefix "_losses.txt") (losses-text (car res) ""))
+             (write-file (cat prefix "_norms.txt") (losses-text (cdr res) "")))
+      nil)
+    (write-raws! (cat prefix "_r" (str rank)) raws 0)
+    (pt/pt-engine-free! e)
+    (let ((after (resources-line sess)))
+      (write-file (cat prefix "_r" (str rank) "_leak.txt") (cat before "\n" after "\n"))
+      (equal before after))))
+
+;; ---------------------------------------------------------------------------
+;; Comparison
+;; ---------------------------------------------------------------------------
+
+;; Parses a losses file into a list of f64.
+(def read-losses ((path str)) -> (list f64) (!io !fs-ro)
+  (map-loss (s/split-lines (read-file path)) nil))
+
+;; Keeps non-empty lines as f64.
+(def map-loss ((ls (list str)) (acc (list f64))) -> (list f64)
+  (if (null ls) (reverse acc)
+    (map-loss (cdr ls) (if (fx> (len (s/trim (car ls))) 0) (cons (f64 (s/trim (car ls))) acc) acc))))
+
+;; Max absolute difference of two equally long f64 lists (+inf on length mismatch or NaN).
+(def list-max-diff ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (cond ((and (null a) (null b)) mx)
+        ((or (null a) (null b)) 1e308)
+        (t (let* ((d (f64- (car a) (car b))) (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+             (list-max-diff (cdr a) (cdr b) (cond ((f64> ad mx) ad) ((f64= ad ad) mx) (t 1e308)))))))
+
+;; True iff xs strictly decreases.
+(def decreasing ((xs (list f64))) -> bool
+  (cond ((or (null xs) (null (cdr xs))) t)
+        ((f64< (car (cdr xs)) (car xs)) (decreasing (cdr xs)))
+        (t nil)))
+
+;; Max param diff of buffer i of rank r of a case against the reference (TP layers sliced on the host).
+(def buf-diff ((dir str) (cname str) (rname str) (md pt/PtModel) (strategy sym) (r i64) (i i64)) -> f64 (!io !fs-ro)
+  (let* ((mine (pt/pt-raw->f32 (read-file (cat dir "/" cname "_r" (str r) "_b" (str i) ".f32"))))
+         (ref (pt/pt-raw->f32 (read-file (cat dir "/" rname "_r0_b" (str i) ".f32"))))
+         (layer-p (and (fx> i 0) (fx<= i (pt/ptmodel-layers md)))))
+    (if (and (eq strategy 'tp2dp2) layer-p)
+      (pt/pt-max-abs-diff mine (pt/pt-host-local-slice md 2 (fxmod r 2) ref))
+      (pt/pt-max-abs-diff mine ref))))
+
+;; Max param diff over all buffers of rank r.
+(def rank-diff ((dir str) (cname str) (rname str) (md pt/PtModel) (strategy sym) (r i64) (i i64) (n i64) (mx f64)) -> f64 (!io !fs-ro)
+  (if (fx>= i n) mx
+    (let ((d (buf-diff dir cname rname md strategy r i)))
+      (rank-diff dir cname rname md strategy r (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; Max param diff over all 4 ranks.
+(def all-rank-diff ((dir str) (cname str) (rname str) (md pt/PtModel) (strategy sym) (r i64) (mx f64)) -> f64 (!io !fs-ro)
+  (if (fx>= r 4) mx
+    (let ((d (rank-diff dir cname rname md strategy r 0 (fx+ (pt/ptmodel-layers md) 2) 0.0)))
+      (all-rank-diff dir cname rname md strategy (fx+ r 1) (if (f64> d mx) d mx)))))
+
+;; True iff every rank's leak file shows identical resource counts before and after.
+(def leaks-ok ((dir str) (cname str) (r i64)) -> bool (!io !fs-ro)
+  (if (fx>= r 4) t
+    (let ((ls (s/split-lines (s/trim (read-file (cat dir "/" cname "_r" (str r) "_leak.txt"))))))
+      (and (fx= (length ls) 2) (equal (car ls) (car (cdr ls))) (leaks-ok dir cname (fx+ r 1))))))
+
+;; Sum of squared differences a[i] - b[i] (b nil: of a[i]) over all i.
+(def sq-diff ((a f32-vec) (b any) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((x (if (null b) (f32-vec-ref a i) (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (sq-diff a b (fx+ i 1) n (f64+ acc (f64* x x))))))
+
+;; Loads buffer i of a rank (TP layers of the reference are sliced to the case rank's local shard).
+(def load-buf ((dir str) (name str) (r i64) (i i64) (md pt/PtModel) (tp-rank i64)) -> f32-vec (!io !fs-ro)
+  (let ((v (pt/pt-raw->f32 (read-file (cat dir "/" name "_b" (str i) ".f32")))))
+    (if (and (fx>= tp-rank 0) (fx> i 0) (fx<= i (pt/ptmodel-layers md))) (pt/pt-host-local-slice md 2 tp-rank v) v)))
+
+;; Accumulates (|p_case - p_ref|^2 . |p_ref - p_init|^2) over buffers [i, n) of rank r.
+(def disp-go ((dir str) (cname str) (rname str) (md pt/PtModel) (tp bool) (r i64) (i i64) (n i64) (num f64) (den f64))
+  -> (pair f64 f64) (!io !fs-ro)
+  (if (fx>= i n) (cons num den)
+    (let* ((tr (if tp (fxmod r 2) -1))
+           (mine (load-buf dir (cat cname "_r" (str r)) r i md -1))
+           (ref (load-buf dir (cat rname "_r0") 0 i md tr))
+           (init (load-buf dir (cat rname "_init_r0") 0 i md tr))
+           (nn (f32-vec-len mine)))
+      (disp-go dir cname rname md tp r (fx+ i 1) n (f64+ num (sq-diff mine ref 0 nn 0.0)) (f64+ den (sq-diff ref init 0 nn 0.0))))))
+
+;; Max over ranks of the relative training-displacement error |p_case - p_ref|_2 / |p_ref - p_init|_2.
+(def disp-ratio ((dir str) (cname str) (rname str) (md pt/PtModel) (tp bool) (r i64) (mx f64)) -> f64 (!io !fs-ro)
+  (if (fx>= r 4) mx
+    (let* ((nd (disp-go dir cname rname md tp r 0 (fx+ (pt/ptmodel-layers md) 2) 0.0 0.0))
+           (q (if (f64> (cdr nd) 0.0) (f64sqrt (f64/ (car nd) (cdr nd))) 1e308)))
+      (disp-ratio dir cname rname md tp (fx+ r 1) (if (or (f64> q mx) (not (f64= q q))) (if (f64= q q) q 1e308) mx)))))
+
+;; Max relative difference |a_k - b_k| / |b_k| of two equally long lists (+inf on mismatch / NaN).
+(def list-max-rel ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (cond ((and (null a) (null b)) mx)
+        ((or (null a) (null b)) 1e308)
+        (t (let* ((d (f64- (car a) (car b))) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
+                  (den (if (f64< (car b) 0.0) (f64- 0.0 (car b)) (car b)))
+                  (q (if (f64> den 0.0) (f64/ ad den) ad)))
+             (list-max-rel (cdr a) (cdr b) (cond ((f64> q mx) q) ((f64= q q) mx) (t 1e308)))))))
+
+;; TP2xDP2: max |diff| between the two TP ranks of a pair over every TP-replicated parameter (embedding and head
+;; buffers, every layer's norm weights); must be exactly 0 for replicas to stay in sync.
+(def tp-replica-diff ((dir str) (cname str) (md pt/PtModel) (r0 i64)) -> f64 (!io !fs-ro)
+  (let* ((nb (fx+ (pt/ptmodel-layers md) 2)) (d2 (fx* 2 (pt/ptmodel-dim md))))
+    (replica-go dir cname r0 (fx+ r0 1) 0 nb d2 0.0)))
+
+;; Compares buffer i of ranks a and b (full buffer for emb/head, the norm region for layers).
+(def replica-go ((dir str) (cname str) (a i64) (b i64) (i i64) (nb i64) (d2 i64) (mx f64)) -> f64 (!io !fs-ro)
+  (if (fx>= i nb) mx
+    (let* ((va (pt/pt-raw->f32 (read-file (cat dir "/" cname "_r" (str a) "_b" (str i) ".f32"))))
+           (vb (pt/pt-raw->f32 (read-file (cat dir "/" cname "_r" (str b) "_b" (str i) ".f32"))))
+           (layer-p (and (fx> i 0) (fx< i (fx- nb 1))))
+           (d (if layer-p (prefix-diff va vb 0 d2 0.0) (pt/pt-max-abs-diff va vb))))
+      (replica-go dir cname a b (fx+ i 1) nb d2 (if (or (f64> d mx) (not (f64= d d))) (if (f64= d d) d 1e308) mx)))))
+
+;; max |a[i] - b[i]| over i < n.
+(def prefix-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((x (f64- (f32-vec-ref a i) (f32-vec-ref b i))) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (prefix-diff a b (fx+ i 1) n (cond ((f64> ax mx) ax) ((f64= ax ax) mx) (t 1e308))))))
+
+;; Checks one 4-GPU case against its reference; prints a PASS/FAIL line and returns pass-p.
+(def check-case ((dir str) (c (list any))) -> bool (!io !fs-ro)
+  (let* ((cname (nth 0 c)) (fam (nth 1 c)) (bf (nth 2 c)) (strategy (nth 3 c)) (fixed (nth 5 c))
+         (rname (ref-name fam bf fixed)) (md (tiny-model fam))
+         (tol (if bf 0.02 0.0001))
+         (l4 (read-losses (cat dir "/" cname "_losses.txt")))
+         (l1 (read-losses (cat dir "/" rname "_losses.txt")))
+         (dl (list-max-diff l4 l1 0.0))
+         (dp (all-rank-diff dir cname rname md strategy 0 0.0))
+         (lk (leaks-ok dir cname 0))
+         (conv (if fixed (decreasing l4) t))
+         (tp (eq strategy 'tp2dp2))
+         (rep (if tp (let ((x (tp-replica-diff dir cname md 0)) (y (tp-replica-diff dir cname md 2))) (if (f64> y x) y x)) 0.0))
+         (gn (list-max-rel (read-losses (cat dir "/" cname "_norms.txt")) (read-losses (cat dir "/" rname "_norms.txt")) 0.0))
+         (gtol (if bf 0.01 0.0001))
+         (dq (disp-ratio dir cname rname md tp 0 0.0))
+         (qtol (if bf 0.1 0.001))
+         (ok (and (not (f64> dl tol)) (not (f64> dp tol)) lk conv (fx= (length l4) 5) (f64= rep 0.0)
+                  (not (f64> gn gtol)) (not (f64> dq qtol)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") cname ": max|dloss|=" (str dl) " max|dparam|=" (str dp)
+                " tol=" (str tol) " grad-norm-rel=" (str gn) " (tol " (str gtol) ") disp-rel=" (str dq) " (tol " (str qtol) ")"
+                " leaks=" (if lk "0" "LEAK") (if fixed (cat " decreasing=" (if conv "yes" "NO")) "")
+                (if tp (cat " tp-replica-drift=" (str rep)) "")
+                " losses=" (str l4)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Roles
+;; ---------------------------------------------------------------------------
+
+;; Runs every 1-GPU reference on GPU 0 (one session) and checks leaks / fixed-batch convergence.
+(def run-refs! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" 0) "start ref"))
+         (dist (pt/pt-init-dist! sess 0 1 'single 0 "ref"))
+         (ok (run-refs-go! sess dist dir (refs) t)))
+    (rt/rt-stop sess)
+    ok))
+
+;; Runs references in order.
+(def run-refs-go! ((sess rt/RtSession) (dist any) (dir str) (rs (list any)) (ok bool)) -> bool (!io !fs !fs-ro !net !try !dyn)
+  (if (null rs) ok
+    (let* ((r (car rs)) (fam (nth 0 r)) (bf (nth 1 r)) (fixed (nth 2 r))
+           (name (ref-name fam bf fixed))
+           (lk (run-config! sess dist (tiny-model fam) (base-opts 'single bf) fixed (cat dir "/" name) t))
+           (l1 (read-losses (cat dir "/" name "_losses.txt")))
+           (conv (if fixed (decreasing l1) t))
+           (good (and lk conv (fx= (length l1) 5))))
+      (print (cat (if good "[PASS] " "[FAIL] ") name " (1 GPU): leaks=" (if lk "0" "LEAK")
+                  (if fixed (cat " decreasing=" (if conv "yes" "NO")) "") " losses=" (str l1)))
+      (run-refs-go! sess dist dir (cdr rs) (and ok good)))))
+
+;; Worker rank: one NCCL mesh, every 4-GPU case in order.
+(def worker-main! ((rt-bin str) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start worker"))
+         (h0 (resources-line sess))
+         (mesh (pt/pt-init-dist! sess rank 4 'tp2dp2 port "m11"))
+         (ok (worker-cases! sess mesh dir (cases) t)))
+    (pt/pt-destroy-dist! sess mesh)
+    (let* ((h1 (resources-line sess)) (groups (get (pt/pt-resources sess) "groups")))
+      (write-file (cat dir "/worker_r" (str rank) "_final_leak.txt") (cat h0 "\n" h1 " groups=" groups "\n"))
+      (rt/rt-stop sess)
+      (if (and ok (equal h0 h1) (equal groups "0")) 0 1))))
+
+;; Runs cases in order on this rank.
+(def worker-cases! ((sess rt/RtSession) (mesh any) (dir str) (cs (list any)) (ok bool)) -> bool (!io !fs !fs-ro !net !try !dyn)
+  (if (null cs) ok
+    (let* ((c (car cs))
+           (opts (tweak (base-opts (nth 3 c) (nth 2 c)) (nth 4 c)))
+           (lk (run-config! sess (pt/pt-dist-for mesh (nth 3 c)) (tiny-model (nth 1 c)) opts (nth 5 c) (cat dir "/" (nth 0 c)) nil)))
+      (worker-cases! sess mesh dir (cdr cs) (and ok lk)))))
+
+;; Spawns the 4 workers and waits; returns t iff all exit 0.
+(def spawn-workers! ((self str) (rt-bin str) (port i64) (dir str)) -> bool (!io !fs !net !exec !try !dyn)
+  (let* ((ps (map-spawn self rt-bin port dir 0 nil))
+         (rcs (map-wait ps nil)))
+    (print (cat "workers exit codes: " (str rcs)))
+    (all-zero rcs)))
+
+;; Spawns ranks [r, 4).
+(def map-spawn ((self str) (rt-bin str) (port i64) (dir str) (r i64) (acc (list any))) -> (list any) (!io !exec !try)
+  (if (fx>= r 4) (reverse acc)
+    (map-spawn self rt-bin port dir (fx+ r 1)
+               (cons (proc-spawn (list self "--call" "main" "--" "--role" "worker" "--rank" (str r)
+                                       "--port" (str port) "--dir" dir "--rt" rt-bin)) acc))))
+
+;; Waits for every process.
+(def map-wait ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (map-wait (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; True iff every exit code is 0.
+(def all-zero ((xs (list i64))) -> bool
+  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
+
+;; Number of visible CUDA devices (nvidia-smi -L lines), 0 when unavailable.
+(def gpu-count () -> i64 (!io !fs !exec !try)
+  (let ((r (sys-exec (list "/usr/bin/nvidia-smi" "-L") "")))
+    (if (fx= (car r) 0) (length (s/split-lines (s/trim (cadr r)))) 0)))
+
+;; Checks every case and returns the number of failures.
+(def check-cases ((dir str) (cs (list any)) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null cs) fails (check-cases dir (cdr cs) (if (check-case dir (car cs)) fails (fx+ fails 1)))))
+
+;; ---------------------------------------------------------------------------
+;; PyTorch 2.17 parity (optional)
+;; ---------------------------------------------------------------------------
+
+;; Writes x/y token files [5, 8, 32] for the PyTorch reference.
+(def write-tokens! ((md pt/PtModel) (opts pt/PtOpts) (dir str) (step i64) (xs (list i64)) (ys (list i64))) -> any (!io !fs)
+  (if (fx>= step 5)
+    (progn (write-file (cat dir "/pt_x.i64") (pt/pt-i64-bytes xs)) (write-file (cat dir "/pt_y.i64") (pt/pt-i64-bytes ys)))
+    (let ((tk (pt/pt-make-tokens md opts step 0 8)))
+      (write-tokens! md opts dir (fx+ step 1) (append xs (car tk)) (append ys (cdr tk))))))
+
+;; Concatenates the initial (step-0) parameters of a fresh 1-GPU engine into one flat file.
+(def write-init-params! ((sess rt/RtSession) (md pt/PtModel) (opts pt/PtOpts) (path str)) -> any (!io !fs !fs-ro !net !try !dyn)
+  (let* ((dist (pt/pt-init-dist! sess 0 1 'single 0 "pt"))
+         (e (pt/pt-engine-new! sess dist md opts))
+         (raws (pt/pt-dump-params-raw! e)))
+    (write-file path (bytes-concat raws))
+    (pt/pt-engine-free! e)))
+
+;; JSON config for the PyTorch reference.
+(def cfg-json ((md pt/PtModel)) -> str
+  (cat "{\"family\":\"" (if (eq (pt/ptmodel-family md) 'gpt) "gpt" "llama") "\",\"V\":" (str (pt/ptmodel-vocab md))
+       ",\"D\":" (str (pt/ptmodel-dim md)) ",\"L\":" (str (pt/ptmodel-layers md)) ",\"H\":" (str (pt/ptmodel-heads md))
+       ",\"KV\":" (str (pt/ptmodel-kv-heads md)) ",\"FF\":" (str (pt/ptmodel-ffn md)) ",\"Smax\":" (str (pt/ptmodel-smax md)) "}"))
+
+;; Runs the PyTorch f32 reference for family fam and compares losses and final params (tol 1e-4).
+(def pt-parity! ((rt-bin str) (python str) (dir str) (fam str)) -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((md (tiny-model fam)) (opts (base-opts 'single nil)) (rname (ref-name fam nil nil))
+         (sess (must (rt/rt-start-device rt-bin "cuda" 0) "start pt"))
+         (_p (write-init-params! sess md opts (cat dir "/pt_init_" fam ".f32")))
+         (_s (rt/rt-stop sess))
+         (_t (write-tokens! md opts dir 0 nil nil))
+         (out (cat dir "/pt_" fam))
+         (_m (sys-exec (list "/usr/bin/mkdir" "-p" out) ""))
+         (r (sys-exec (list python "bench/ml/llm_pretrain_ref_pt.py" "parity" "--cfg-json" (cfg-json md)
+                                   "--params" (cat dir "/pt_init_" fam ".f32") "--x" (cat dir "/pt_x.i64")
+                                   "--y" (cat dir "/pt_y.i64") "--steps" "5" "--B" "8" "--S" "32"
+                                   "--lr" "0.001" "--out" out) "")))
+    (if (or (not (fx= (car r) 0)) (not (s/contains (cadr r) "PT_PARITY_DONE")))
+      (progn (print (cat "[FAIL] pytorch parity " fam ": reference run failed: " (cadr r) (nth 2 r))) 1)
+      (let* ((ptl (pt/pt-raw->f32 (read-file (cat out "/pt_losses.f32"))))
+             (l1 (read-losses (cat dir "/" rname "_losses.txt")))
+             (dl (list-max-diff (f32-list ptl 0 (f32-vec-len ptl) nil) l1 0.0))
+             (ptp (pt/pt-raw->f32 (read-file (cat out "/pt_params_final.f32"))))
+             (mine (pt/pt-raw->f32 (bytes-concat (ref-raws dir rname 0 (fx+ (pt/ptmodel-layers md) 2) nil))))
+             (dp (pt/pt-max-abs-diff ptp mine))
+             (ok (and (not (f64> dl 0.0001)) (not (f64> dp 0.0001)))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") "pytorch 2.17 f32 parity " fam ": max|dloss|=" (str dl)
+                    " max|dparam|=" (str dp) " (1-GPU engine vs torch, TF32 off)"))
+        (if ok 0 1)))))
+
+;; f32-vec elements [i, n) as a list.
+(def f32-list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f32-list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+;; Raw reference buffers [i, n) in order.
+(def ref-raws ((dir str) (rname str) (i i64) (n i64) (acc (list str))) -> (list str) (!io !fs-ro)
+  (if (fx>= i n) (reverse acc) (ref-raws dir rname (fx+ i 1) n (cons (read-file (cat dir "/" rname "_r0_b" (str i) ".f32")) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Coordinator (default) or worker entry point.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (after-dd (sys-argv)))
+         (role (cli-get args "--role" "coord"))
+         (rt-bin (let ((c0 (cli-get args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (port (int-or (cli-get args "--port" "29811") 29811))
+         (dir (cli-get args "--dir" "/tmp/m11_llm_pretrain")))
+    (if (equal role "worker")
+      (worker-main! rt-bin (int-or (cli-get args "--rank" "0") 0) port dir)
+      (let* ((_m (sys-exec (list "/usr/bin/mkdir" "-p" dir) ""))
+             (ngpu (gpu-count))
+             (python (cli-get args "--python" "/tmp/torch_python"))
+             (refs-ok (run-refs! rt-bin dir))
+             (four (and (fx>= ngpu 4) (not (cli-has args "--skip-4gpu"))))
+             (spawn-ok (if four (spawn-workers! (car (sys-argv)) rt-bin port dir) t))
+             (fails (if four (check-cases dir (cases) 0) 0))
+             (_s (if four nil (print "[SKIP] 4-GPU parity cases: fewer than 4 GPUs or --skip-4gpu")))
+             (have-py (fx= (car (sys-exec (list "/usr/bin/test" "-x" python) "")) 0))
+             (pt-fails (if (and have-py (not (cli-has args "--skip-pytorch")))
+                         (fx+ (pt-parity! rt-bin python dir "llama") (pt-parity! rt-bin python dir "gpt"))
+                         (progn (print (cat "[SKIP] pytorch parity: " (if have-py "--skip-pytorch given" (cat python " not found")))) 0)))
+             (ok (and refs-ok spawn-ok (fx= fails 0) (fx= pt-fails 0))))
+        (print (cat "M11 summary: refs=" (if refs-ok "ok" "FAIL") " workers=" (if spawn-ok "ok" "FAIL")
+                    " case-failures=" (str fails) " pytorch-failures=" (str pt-fails)))
+        (cond ((not ok) (progn (print "M11_LLM_PRETRAIN_4GPU_FAILED") 1))
+              (four (progn (print "M11_LLM_PRETRAIN_4GPU_PASSED") 0))
+              (t (progn (print "M11_LLM_PRETRAIN_1GPU_SUBSET_PASSED (4-GPU cases skipped)") 0)))))))

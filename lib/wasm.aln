@@ -1,0 +1,2000 @@
+;;; lib/wasm.aln -- Pure WebAssembly binary decoder, validator and fuel-bounded interpreter
+;;;
+;;; 100% pure (`--caps none --strict-types`). `wasm-decode` parses a binary module (canonical LEB128 widths, section
+;;; order, UTF-8 names, resource caps), `wasm-validate` type-checks every function and compiles it to a slot-addressed
+;;; code vector, and `wasm-instantiate` / `wasm-invoke-fuel` run it under fuel, call-depth, value-stack and
+;;; linear-memory caps. Values live in 32-bit slots (an i64 or f64 is a lo/hi slot pair, floats are raw IEEE bit
+;;; patterns), so every result is exact without BigInts. Every malformed module, validation failure and trap returns
+;;; `(r/Err "wasm: ...")`. Besides Wasm 1.0 the default config accepts what `alien --target wasm32` emits: multi-value,
+;;; sign extension, saturating truncation, bulk memory, tail calls, extended constants and legacy exception handling;
+;;; `wasm-mvp-config` restricts decoding and validation to Wasm 1.0. lib/README.md documents the API and limits.
+
+(module wasm
+  (import result :as r)
+  (import wasm_num)
+  (import wasm_bin)
+  (import wasm_comp)
+  (import wasm_exec)
+  (export WasmVal WI32 WI64 WF32 WF64 WV128 HostFn
+          WasmConfig make-wasmconfig wasm-default-config wasm-mvp-config
+          wasmconfig-mvp wasmconfig-max-pages wasmconfig-max-depth wasmconfig-max-slots wasmconfig-fuel
+          wasmconfig-with-mvp wasmconfig-with-max-pages wasmconfig-with-max-depth wasmconfig-with-max-slots
+          wasmconfig-with-fuel wasmconfig-with-max-table
+          WasmModule WasmInstance WasmOutcome wasmoutcome-vals wasmoutcome-inst wasmoutcome-fuel
+          wasm-decode wasm-decode-with wasm-validate wasm-compile wasm-compile-with
+          wasm-instantiate wasm-invoke wasm-invoke-fuel
+          wasm-export-names wasm-import-names wasm-func-count wasm-module-config
+          wasm-memory-size wasm-memory-read wasm-memory-write wasm-global-get
+          wasm-i32 wasm-i64 wasm-i64-hl wasm-f32-bits wasm-f64-hl wasm-f64 wasm-f32
+          wasm-val-str wasm-vals-str wasm-val-i64 wasm-val-f64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public types
+  ;; ---------------------------------------------------------------------------
+
+  ;; A Wasm value: i32 as a signed 32-bit integer, i64 and f64 as unsigned 32-bit lo/hi halves, f32 as its bits,
+  ;; v128 as four little-endian u32 words.
+  (data WasmVal (WI32 (v i64)) (WI64 (lo i64) (hi i64)) (WF32 (bits i64)) (WF64 (lo i64) (hi i64))
+    (WV128 (w0 i64) (w1 i64) (w2 i64) (w3 i64)))
+
+  ;; Pure host import: receives the arguments and returns the results, or an error message that traps the call.
+  (type HostFn (fn ((list WasmVal)) (r/Result (list WasmVal) str)))
+
+  ;; Decoder, validator and interpreter limits; mvp restricts the accepted language to Wasm 1.0.
+  (struct WasmConfig (mvp bool) (max-pages i64) (max-depth i64) (max-slots i64) (fuel i64) (max-bytes i64)
+    (max-types i64) (max-funcs i64) (max-imports i64) (max-exports i64) (max-globals i64) (max-segments i64)
+    (max-locals i64) (max-params i64) (max-body i64) (max-br-table i64) (max-table i64))
+
+  ;; Limits of a table or memory (max is -1 when absent).
+  (struct WLimits (min i64) (max i64))
+
+  ;; Function type: parameter and result value types (127 i32, 126 i64, 125 f32, 124 f64).
+  (struct FType (params (list i64)) (results (list i64)))
+
+  ;; Import: module and field names, kind (0 func, 1 table, 2 memory, 3 global, 4 tag), type index for funcs and
+  ;; tags, limits for tables and memories, value type and mutability for globals.
+  (struct WImport (module str) (name str) (kind i64) (idx i64) (lim WLimits) (vt i64) (mut bool))
+
+  ;; One constant-expression instruction: a numeric constant (lo/hi bits), global.get, ref.null, ref.func or an
+  ;; extended-constant i32/i64 add, sub or mul.
+  (data CI (CNum (vt i64) (lo i64) (hi i64)) (CGet (idx i64)) (CNull) (CFunc (idx i64)) (COp (op i64)))
+
+  ;; Global: value type, mutability, byte offset of its initializer expression in the module bytes (-1 for imports)
+  ;; and whether it is imported.
+  (struct WGlobal (vt i64) (mut bool) (init i64) (imported bool))
+
+  ;; Export entry.
+  (struct WExport (name str) (kind i64) (idx i64))
+
+  ;; Element segment: mode (0 active, 1 passive, 2 declarative), table, byte offset of the offset expression (-1 unless
+  ;; active), and the byte offset and count of its items in the module bytes (u32 function indices, or with exprs
+  ;; one-instruction ref.func / ref.null expressions), so a segment costs O(1) memory however many items it lists.
+  (struct WElem (mode i64) (table i64) (offset i64) (start i64) (count i64) (exprs bool))
+
+  ;; Data segment: mode (0 active, 1 passive), memory, byte offset of the offset expression (-1 when passive) and the
+  ;; byte range of its payload.
+  (struct WData (mode i64) (mem i64) (offset i64) (start i64) (len i64))
+
+  ;; Function body byte range (local declarations included).
+  (struct WCode (start i64) (end i64))
+
+  ;; Custom section name and payload byte range.
+  (struct WCustom (name str) (start i64) (end i64))
+
+  ;; Compiled code: instruction words, entry/param/local/need records, result counts and canonical type ids,
+  ;; exception regions and handlers, global slot offsets, tag payload slots and the hidden catch record size, plus the
+  ;; dispatch indexes: each function's region boundary table (bcount (pc region) pairs from pair bfirst of bnd) and the
+  ;; first handler of each region for each tag (hmap, keyed region * 2^32 + tag).
+  (struct WComp (code i64-vec) (frames i64-vec) (fnrs i64-vec)
+    (fcanon i64-vec) (rfirst i64-vec) (rcount i64-vec) (rstart i64-vec) (rend i64-vec) (rkind i64-vec)
+    (rnext i64-vec) (rheight i64-vec) (hfirst i64-vec) (hcount i64-vec) (htag i64-vec) (hpc i64-vec)
+    (gslot i64-vec) (ngslots i64) (tagslots i64-vec) (hid i64) (bfirst i64-vec) (bcount i64-vec) (bnd i64-vec)
+    (hmap (map i64 i64)) (needs-fp bool))
+
+  ;; Decoded module: binary, config, sections and (after wasm-validate) compiled code.
+  (struct WasmModule (bytes str) (cfg WasmConfig) (types (vec FType)) (canon i64-vec) (imports (vec WImport))
+    (ftypes i64-vec) (nfimp i64) (tables (vec WLimits)) (ntimp i64) (mems (vec WLimits)) (nmimp i64)
+    (globals (vec WGlobal)) (tags i64-vec) (exports (vec WExport)) (start i64) (elems (vec WElem))
+    (datas (vec WData)) (datacount i64) (codes (vec WCode)) (customs (vec WCustom)) (comp (? WComp)))
+
+  ;; Runtime context of an instance: compiled module, host functions, tables, limits and the power-of-two table.
+  (struct Px (m WasmModule) (c WComp) (code i64-vec) (hosts (vec HostFn)) (tabs (vec i64-vec))
+    (maxpages i64) (maxdepth i64) (maxslots i64) (pow2 f64-vec) (ndata i64) (dbase i64))
+
+  ;; Instance: runtime context, global and data-dropped slots, linear memory and its size in bytes (-1: none).
+  (struct WasmInstance (px Px) (globals i64-vec) (mem i32-vec) (msz i64))
+
+  ;; Result of an invocation: returned values, the updated instance and the fuel left.
+  (struct WasmOutcome (vals (list WasmVal)) (inst WasmInstance) (fuel i64))
+
+  ;; Interpreter exit: status (0 returned, 1 trap), message, final stack, results base and slot count, memory,
+  ;; memory size and fuel left.
+  (struct RunOut (status i64) (msg str) (st i64-vec) (base i64) (nres i64) (mem i32-vec) (msz i64) (fuel i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default limits: all supported extensions, 256 pages (16 MiB), depth 1024, 1M value slots, 100M fuel, 16 MiB modules.
+  (def wasm-default-config () -> WasmConfig
+    (make-wasmconfig nil 256 1024 1048576 100000000 16777216 1000000 1000000 100000 100000 1000000 100000 50000
+      1000 7654321 65520 1000000))
+
+  ;; Default limits restricted to the Wasm 1.0 language.
+  (def wasm-mvp-config () -> WasmConfig
+    (wasmconfig-with-mvp (wasm-default-config) t))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Limits at p as a WLimits struct.
+  (def- rd-limits ((s str) (p i64) (end i64)) -> (values WLimits i64)
+    (bind ((mn i64) (mx i64) (q i64)) (rd-limits-raw s p end)
+      (values (make-wlimits mn mx) q)))
+
+  ;; Table type at p as a WLimits struct.
+  (def- rd-tabletype ((s str) (p i64) (end i64)) -> (values WLimits i64)
+    (bind ((mn i64) (mx i64) (q i64)) (rd-tabletype-raw s p end)
+      (values (make-wlimits mn mx) q)))
+
+  ;; One constant-expression instruction at p and the offset after it (negative on failure, -8 for a non-constant
+  ;; instruction); the end opcode reads as (COp 11), an op no other instruction produces.
+  (def- rd-ci ((s str) (p i64) (end i64)) -> (values CI i64)
+    (if (fx>= p end)
+      (values (CNull) -1)
+      (let ((op (byte s p))
+            (q (fx+ p 1)))
+        (case op
+          (11 (values (COp 11) q))
+          (65 (bind ((v i64) (q2 i64)) (rd-s32 s q end) (values (CNum 127 v 0) q2)))
+          (66 (bind ((lo i64) (hi i64) (q2 i64)) (rd-s64 s q end) (values (CNum 126 lo hi) q2)))
+          (67 (bind ((v i64) (q2 i64)) (rd-u32le s q end) (values (CNum 125 v 0) q2)))
+          (68 (bind ((lo i64) (q2 i64)) (rd-u32le s q end)
+                (bind ((hi i64) (q3 i64)) (rd-u32le s (if (fx< q2 0) end q2) end)
+                  (values (CNum 124 lo hi) (if (or (fx< q2 0) (fx< q3 0)) -1 q3)))))
+          (35 (bind ((g i64) (q2 i64)) (rd-u32 s q end) (values (CGet g) q2)))
+          (208 (cond
+                 ((fx>= q end) (values (CNull) -1))
+                 ((fx= (byte s q) 112) (values (CNull) (fx+ q 1)))
+                 ((and (fx>= (byte s q) 99) (fx<= (byte s q) 123)) (values (CNull) -7))
+                 (t (values (CNull) -5))))
+          (210 (bind ((f i64) (q2 i64)) (rd-u32 s q end) (values (CFunc f) q2)))
+          ((106 107 108 124 125 126) (values (COp op) q))
+          (253 (values (CNull) -11))
+          (else (values (CNull) -8))))))
+
+  ;; True for the (COp 11) end marker of rd-ci.
+  (def- ci-end? ((ci CI)) -> bool
+    (match ci ((COp op) (fx= op 11)) (_ nil)))
+
+  ;; Instruction count and first instruction of the constant expression at p and the offset after its end opcode
+  ;; (negative on a malformed expression, -8 for a non-constant instruction), without building the expression.
+  (def- scan-cexpr ((s str) (p i64) (end i64) (n i64) (first CI)) -> (values i64 CI i64)
+    (bind ((ci CI) (q i64)) (rd-ci s p end)
+      (cond
+        ((fx< q 0) (values 0 first q))
+        ((ci-end? ci) (values n first q))
+        (t (scan-cexpr s q end (fx+ n 1) (if (fx= n 0) ci first))))))
+
+  ;; Offset after the constant expression at p (negative when malformed); the decoder keeps only its start offset and
+  ;; validation and instantiation re-read it with rd-ci, so a long expression never becomes a list.
+  (def- skip-cexpr ((s str) (p i64) (end i64)) -> i64
+    (bind ((_n i64) (_ci CI) (q i64)) (scan-cexpr s p end 0 (CNull))
+      q))
+
+  ;; Function index (-1 for ref.null) of the element item at p and the offset after it: a u32 index, or (exprs) a
+  ;; ref.func or ref.null expression (-10 for any other well-formed constant expression).
+  (def- rd-elem-item ((s str) (p i64) (end i64) (exprs bool)) -> (values i64 i64)
+    (if (not exprs)
+      (rd-u32 s p end)
+      (bind ((n i64) (ci CI) (q i64)) (scan-cexpr s p end 0 (CNull))
+        (cond
+          ((fx< q 0) (values 0 q))
+          ((not (fx= n 1)) (values 0 -10))
+          (t (match ci ((CFunc f) (values f q)) ((CNull) (values -1 q)) (_ (values 0 -10))))))))
+
+  ;; Offset after the n items of an element segment at p, each read as rd-elem-item does (negative on failure).
+  (def- skip-elem-items ((s str) (p i64) (end i64) (n i64) (exprs bool)) -> i64
+    (if (fx= n 0)
+      p
+      (bind ((_f i64) (q i64)) (rd-elem-item s p end exprs)
+        (if (fx< q 0) q (skip-elem-items s q end (fx- n 1) exprs)))))
+
+  ;; Imports of one kind, in order.
+  (def- imports-of ((ims (list WImport)) (kind i64) (acc (list WImport))) -> (list WImport)
+    (cond
+      ((null ims) (reverse acc))
+      ((fx= (wimport-kind (car ims)) kind) (imports-of (cdr ims) kind (cons (car ims) acc)))
+      (t (imports-of (cdr ims) kind acc))))
+
+  ;; Type index of each imported function or tag.
+  (def- import-idxs ((ims (list WImport)) (acc (list i64))) -> (list i64)
+    (if (null ims) (reverse acc) (import-idxs (cdr ims) (cons (wimport-idx (car ims)) acc))))
+
+  ;; Limits of each imported table or memory.
+  (def- import-lims ((ims (list WImport)) (acc (list WLimits))) -> (list WLimits)
+    (if (null ims) (reverse acc) (import-lims (cdr ims) (cons (wimport-lim (car ims)) acc))))
+
+  ;; Global records of the imported globals.
+  (def- import-globals ((ims (list WImport)) (acc (list WGlobal))) -> (list WGlobal)
+    (if (null ims)
+      (reverse acc)
+      (import-globals (cdr ims) (cons (make-wglobal (wimport-vt (car ims)) (wimport-mut (car ims)) -1 t) acc))))
+
+  ;; Signature key of a function type, used to canonicalize structurally equal types.
+  (def- ftype-key ((ft FType)) -> str
+    (cat (format-sexp (ftype-params ft)) "->" (format-sexp (ftype-results ft))))
+
+  ;; Canonical type id of every type index (the first index with the same signature).
+  (def- canon-types ((ts (list FType)) (i i64) (seen (map str i64)) (acc (list i64))) -> i64-vec
+    (if (null ts)
+      (i64-vec-from-list (reverse acc))
+      (let* ((k (ftype-key (car ts)))
+             (c (if (has seen k) (get seen k) i)))
+        (canon-types (cdr ts) (fx+ i 1) (if (has seen k) seen (put seen k i)) (cons c acc)))))
+
+  ;; Checks limits against a maximum value.
+  (def- limits-ok ((l WLimits) (cap i64)) -> bool
+    (and (fx<= (wlimits-min l) cap)
+         (or (fx< (wlimits-max l) 0) (and (fx<= (wlimits-max l) cap) (fx<= (wlimits-min l) (wlimits-max l))))))
+
+  ;; Diagnostic for invalid limits: the size cap (what) or an inverted min/max pair.
+  (def- limits-err ((l WLimits) (cap i64) (what str)) -> str
+    (cond
+      ((or (fx> (wlimits-min l) cap) (fx> (wlimits-max l) cap)) what)
+      ((and (fx>= (wlimits-max l) 0) (fx> (wlimits-min l) (wlimits-max l))) "wasm: invalid: size minimum must not be greater than maximum")
+      (t "")))
+
+  ;; Module under construction: first error, last section rank and the reversed entries of each section.
+  (struct Dm (err str) (rank i64) (types (list FType)) (imports (list WImport)) (funcs (list i64)) (nfuncs i64)
+    (tables (list WLimits)) (mems (list WLimits)) (tags (list i64)) (globals (list WGlobal)) (exports (list WExport))
+    (start i64) (elems (list WElem)) (datacount i64) (codes (list WCode)) (ncodes i64) (datas (list WData))
+    (customs (list WCustom)) (nentries i64))
+
+  ;; Binds a reader's results (the last binder is its next offset) and records the reader diagnostic for what at offset
+  ;; at in dm when that offset is a negative error code, else evaluates body.
+  (defmacro dm-read (dm bnds expr what at body)
+    (let ((q (car (car (reverse bnds)))))
+      `(bind ,bnds ,expr (if (fx< ,q 0) (dm-fail ,dm (rd-err ,q ,what ,at)) ,body))))
+
+  ;; Records the first decoding error.
+  (def- dm-fail ((dm Dm) (msg str)) -> Dm
+    (if (fx> (len (dm-err dm)) 0) dm (dm-with-err dm msg)))
+
+  ;; Requires a section's entries to end exactly at its declared end.
+  (def- dm-end ((dm Dm) (p i64) (end i64) (what str)) -> Dm
+    (if (fx= p end) dm (dm-fail dm (cat "wasm: malformed: section size mismatch (" what " section, offset " (str p) ")"))))
+
+  ;; Decodes every section from p, then checks the cross-section counts.
+  (def- dec-loop ((s str) (cfg WasmConfig) (p i64) (n i64) (dm Dm)) -> Dm
+    (cond
+      ((fx> (len (dm-err dm)) 0) dm)
+      ((fx>= p n) dm)
+      (t
+       (let ((id (byte s p)))
+         (dm-read dm ((size i64) (q i64)) (rd-u32 s (fx+ p 1) n) "section size" (fx+ p 1)
+           (cond
+             ((fx> size (fx- n q)) (dm-fail dm (cat "wasm: malformed: unexpected end (section " (str id) " at offset " (str p) ")")))
+             (t
+              (let ((rk (sec-rank id (wasmconfig-mvp cfg))))
+                (cond
+                  ((fx< rk 0) (dm-fail dm (cat "wasm: malformed: malformed section id " (str id) " at offset " (str p))))
+                  ((and (fx> rk 0) (fx<= rk (dm-rank dm)))
+                   (dm-fail dm (cat "wasm: malformed: unexpected content after last section (section " (str id)
+                                    " out of order or duplicated at offset " (str p) ")")))
+                  (t (dec-loop s cfg (fx+ q size) n
+                       (dec-section s cfg id q (fx+ q size) (if (fx> rk 0) (dm-with-rank dm rk) dm)))))))))))))
+
+  ;; Decodes one section's payload [p, end).
+  (def- dec-section ((s str) (cfg WasmConfig) (id i64) (p i64) (end i64) (dm Dm)) -> Dm
+    (cond
+      ((fx= id 0)
+       (dm-read dm ((nm str) (q i64)) (rd-name s p end) "custom section name" p
+         (dm-with-customs dm (cons (make-wcustom nm q end) (dm-customs dm)))))
+      ((fx= id 8)
+       (dm-read dm ((f i64) (q i64)) (rd-u32 s p end) "start function" p
+         (dm-end (dm-with-start dm f) q end "start")))
+      ((fx= id 12)
+       (dm-read dm ((c i64) (q i64)) (rd-u32 s p end) "data count" p
+         (dm-end (dm-with-datacount dm c) q end "data count")))
+      (t
+       (dm-read dm ((k i64) (q i64)) (sec-count s p end (sec-limit cfg id)) (cat "section " (str id) " count") p
+         (let ((dm2 (dm-with-nentries dm k)))
+           (case id
+             (1 (dec-types s cfg q end k dm2))
+             (2 (dec-imports s cfg q end k dm2))
+             (3 (dec-funcs s q end k (dm-with-nfuncs dm2 k)))
+             (4 (dec-tables s q end k dm2))
+             (5 (dec-mems s q end k dm2))
+             (13 (dec-tags s q end k dm2))
+             (6 (dec-globals s cfg q end k dm2))
+             (7 (dec-exports s cfg q end k dm2))
+             (9 (dec-elems s cfg q end k dm2))
+             (10 (dec-codes s cfg q end k (dm-with-ncodes dm2 k)))
+             (else (dec-datas s cfg q end k dm2))))))))
+
+  ;; Entry-count limit of a vector section.
+  (def- sec-limit ((cfg WasmConfig) (id i64)) -> i64
+    (case id
+      (1 (wasmconfig-max-types cfg))
+      (2 (wasmconfig-max-imports cfg))
+      ((3 10) (wasmconfig-max-funcs cfg))
+      (6 (wasmconfig-max-globals cfg))
+      (7 (wasmconfig-max-exports cfg))
+      ((9 11) (wasmconfig-max-segments cfg))
+      (else 100000)))
+
+  ;; Type section entries: 0x60 params results (GC type forms are unsupported).
+  (def- dec-types ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (cond
+      ((fx= k 0) (dm-end dm p end "type"))
+      ((fx>= p end) (dm-fail dm (rd-err -1 "type" p)))
+      ((not (fx= (byte s p) 96))
+       (let ((b (byte s p)))
+         (dm-fail dm (if (or (fx= b 78) (fx= b 79) (fx= b 80) (fx= b 94) (fx= b 95))
+                       (cat "wasm: unsupported: GC type definition at offset " (str p))
+                       (cat "wasm: malformed: malformed functype 0x" (hex b) " at offset " (str p))))))
+      (t
+       (dm-read dm ((ps (list i64)) (q1 i64)) (rd-valtypes s (fx+ p 1) end (wasmconfig-max-params cfg))
+         "function type parameters" p
+         (dm-read dm ((rs (list i64)) (q2 i64)) (rd-valtypes s q1 end (wasmconfig-max-params cfg)) "function type results" q1
+           (dec-types s cfg q2 end (fx- k 1) (dm-with-types dm (cons (make-ftype ps rs) (dm-types dm)))))))))
+
+  ;; Prepends an import entry.
+  (def- dm-add-import ((dm Dm) (im WImport)) -> Dm
+    (dm-with-imports dm (cons im (dm-imports dm))))
+
+  ;; Import section entries: module, field and a function, table, memory, global or tag descriptor.
+  (def- dec-imports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "import")
+      (dm-read dm ((mn str) (q1 i64)) (rd-name s p end) "import module name" p
+        (dm-read dm ((fname str) (q2 i64)) (rd-name s q1 end) "import field name" q1
+          (cond
+            ((fx>= q2 end) (dm-fail dm (rd-err -1 "import kind" q2)))
+            (t (dec-import-desc s cfg (fx+ q2 1) end k (byte s q2) mn fname dm)))))))
+
+  ;; Import descriptor of kind for module mn and field fname, then the remaining entries.
+  (def- dec-import-desc ((s str) (cfg WasmConfig) (q i64) (end i64) (k i64) (kind i64) (mn str) (fname str) (dm Dm))
+    -> Dm
+    (let ((nolim (make-wlimits 0 -1)))
+      (case kind
+        (0 (dm-read dm ((ti i64) (q2 i64)) (rd-u32 s q end) "import type index" q
+             (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 0 ti nolim 0 nil)))))
+        (1 (dm-read dm ((lim WLimits) (q2 i64)) (rd-tabletype s q end) "import table type" q
+             (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 1 0 lim 0 nil)))))
+        (2 (dm-read dm ((lim WLimits) (q2 i64)) (rd-limits s q end) "import memory type" q
+             (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 2 0 lim 0 nil)))))
+        (3 (bind ((vt i64) (mut bool) (q2 i64)) (rd-globaltype s q end)
+             (if (fx< q2 0)
+               (dm-fail dm (gt-err q2 q))
+               (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 3 0 nolim vt mut))))))
+        (4 (cond
+             ((wasmconfig-mvp cfg) (dm-fail dm (cat "wasm: malformed: malformed import kind 4 at offset " (str q))))
+             ((fx>= q end) (dm-fail dm (rd-err -1 "tag attribute" q)))
+             ((not (fx= (byte s q) 0)) (dm-fail dm (cat "wasm: malformed: invalid tag attribute at offset " (str q))))
+             (t (dm-read dm ((ti i64) (q2 i64)) (rd-u32 s (fx+ q 1) end) "tag type index" q
+                  (dec-imports s cfg q2 end (fx- k 1) (dm-add-import dm (make-wimport mn fname 4 ti nolim 0 nil)))))))
+        (else (dm-fail dm (cat "wasm: malformed: malformed import kind " (str kind) " at offset " (str (fx- q 1))))))))
+
+  ;; Function section entries: type indices.
+  (def- dec-funcs ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "function")
+      (dm-read dm ((ti i64) (q i64)) (rd-u32 s p end) "function type index" p
+        (dec-funcs s q end (fx- k 1) (dm-with-funcs dm (cons ti (dm-funcs dm)))))))
+
+  ;; Table section entries.
+  (def- dec-tables ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (cond
+      ((fx= k 0) (dm-end dm p end "table"))
+      ((and (fx< p end) (fx= (byte s p) 64)) (dm-fail dm (cat "wasm: unsupported: table initializer at offset " (str p))))
+      (t (dm-read dm ((lim WLimits) (q i64)) (rd-tabletype s p end) "table type" p
+           (dec-tables s q end (fx- k 1) (dm-with-tables dm (cons lim (dm-tables dm))))))))
+
+  ;; Memory section entries.
+  (def- dec-mems ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "memory")
+      (dm-read dm ((lim WLimits) (q i64)) (rd-limits s p end) "memory type" p
+        (dec-mems s q end (fx- k 1) (dm-with-mems dm (cons lim (dm-mems dm)))))))
+
+  ;; Tag section entries: attribute 0 and a type index.
+  (def- dec-tags ((s str) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (cond
+      ((fx= k 0) (dm-end dm p end "tag"))
+      ((fx>= p end) (dm-fail dm (rd-err -1 "tag" p)))
+      ((not (fx= (byte s p) 0)) (dm-fail dm (cat "wasm: malformed: invalid tag attribute at offset " (str p))))
+      (t (dm-read dm ((ti i64) (q i64)) (rd-u32 s (fx+ p 1) end) "tag type index" p
+           (dec-tags s q end (fx- k 1) (dm-with-tags dm (cons ti (dm-tags dm))))))))
+
+  ;; Global section entries: global type and initializer.
+  (def- dec-globals ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "global")
+      (bind ((vt i64) (mut bool) (q i64)) (rd-globaltype s p end)
+        (if (fx< q 0)
+          (dm-fail dm (gt-err q p))
+          (let ((q2 (skip-cexpr s q end)))
+            (if (fx< q2 0)
+              (dm-fail dm (cx-err q2 q))
+              (dec-globals s cfg q2 end (fx- k 1) (dm-with-globals dm (cons (make-wglobal vt mut q nil) (dm-globals dm))))))))))
+
+  ;; Export section entries: name, kind byte and index.
+  (def- dec-exports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "export")
+      (dm-read dm ((nm str) (q i64)) (rd-name s p end) "export name" p
+        (cond
+          ((fx>= q end) (dm-fail dm (rd-err -1 "export kind" q)))
+          ((fx> (byte s q) (if (wasmconfig-mvp cfg) 3 4))
+           (dm-fail dm (cat "wasm: malformed: malformed export kind " (str (byte s q)) " at offset " (str q))))
+          (t (dm-read dm ((ix i64) (q2 i64)) (rd-u32 s (fx+ q 1) end) "export index" q
+               (dec-exports s cfg q2 end (fx- k 1)
+                 (dm-with-exports dm (cons (make-wexport nm (byte s q) ix) (dm-exports dm))))))))))
+
+  ;; Element section entries (flags 0..7; Wasm 1.0 allows only flag 0).
+  (def- dec-elems ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "element")
+      (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "element segment flags" p
+        (cond
+          ((fx> fl 7) (dm-fail dm (cat "wasm: malformed: malformed elements segment kind " (str fl) " at offset " (str p))))
+          ((and (wasmconfig-mvp cfg) (not (fx= fl 0)))
+           (dm-fail dm (cat "wasm: invalid: unknown table " (str fl) " (element segment at offset " (str p) ")")))
+          (t (dec-elem-table s cfg q end k fl dm))))))
+
+  ;; Element segment after its flags: optional table index and offset, element kind and payload.
+  (def- dec-elem-table ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (fl i64) (dm Dm)) -> Dm
+    (let ((active (fx= (fxand fl 1) 0)))
+      (dm-read dm ((tab i64) (q i64)) (if (and active (fx= (fxand fl 2) 2)) (rd-u32 s p end) (values 0 p))
+        "element table index" p
+        (bind ((off i64) (q2 i64)) (if active (values q (skip-cexpr s q end)) (values -1 q))
+          (cond
+            ((fx< q2 0) (dm-fail dm (cx-err q2 q)))
+            ((and (not (fx= (fxand fl 3) 0)) (fx>= q2 end)) (dm-fail dm (rd-err -1 "element kind" q2)))
+            ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 0) (not (fx= (byte s q2) 0)))
+             (dm-fail dm (cat "wasm: malformed: malformed element kind at offset " (str q2))))
+            ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 4) (not (fx= (byte s q2) 112)))
+             (dm-fail dm (rd-err (if (and (fx>= (byte s q2) 99) (fx<= (byte s q2) 123)) -7 -5) "element type" q2)))
+            (t (dec-elem-items s cfg (if (fx= (fxand fl 3) 0) q2 (fx+ q2 1)) end k fl tab off dm)))))))
+
+  ;; Element segment payload: function indices (flags 0..3) or element expressions (flags 4..7), checked here and kept
+  ;; in the module bytes (the segment records their offset and count).
+  (def- dec-elem-items ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (fl i64) (tab i64) (off i64) (dm Dm))
+    -> Dm
+    (dm-read dm ((n i64) (q i64)) (sec-count s p end (wasmconfig-max-table cfg)) "element count" p
+      (let* ((exprs (fx= (fxand fl 4) 4))
+             (q2 (skip-elem-items s q end n exprs)))
+        (if (fx< q2 0)
+          (dm-fail dm (if (fx= q2 -10)
+                        (cat "wasm: invalid: element expression must be ref.func or ref.null (offset " (str q) ")")
+                        (cx-err q2 q)))
+          (let ((mode (cond ((fx= (fxand fl 1) 0) 0) ((fx= (fxand fl 2) 0) 1) (t 2))))
+            (dec-elems s cfg q2 end (fx- k 1) (dm-with-elems dm (cons (make-welem mode tab off q n exprs) (dm-elems dm)))))))))
+
+  ;; Code section entries: size-prefixed bodies.
+  (def- dec-codes ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "code")
+      (dm-read dm ((sz i64) (q i64)) (rd-u32 s p end) "function body size" p
+        (cond
+          ((fx> sz (fx- end q)) (dm-fail dm (rd-err -1 "function body" q)))
+          ((fx> sz (wasmconfig-max-body cfg)) (dm-fail dm (cat "wasm: malformed: function body too large at offset " (str p))))
+          (t (dec-codes s cfg (fx+ q sz) end (fx- k 1) (dm-with-codes dm (cons (make-wcode q (fx+ q sz)) (dm-codes dm)))))))))
+
+  ;; Data section entries (flags 0 active, 1 passive, 2 active with a memory index).
+  (def- dec-datas ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+    (if (fx= k 0)
+      (dm-end dm p end "data")
+      (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "data segment flags" p
+        (cond
+          ((wasmconfig-mvp cfg)
+           (if (fx= fl 0)
+             (dec-data-off s cfg q end k 0 0 dm)
+             (dm-fail dm (cat "wasm: invalid: unknown memory " (str fl) " (data segment at offset " (str p) ")"))))
+          ((fx= fl 0) (dec-data-off s cfg q end k 0 0 dm))
+          ((fx= fl 1) (dec-data-bytes s cfg q end k 1 0 -1 dm))
+          ((fx= fl 2) (dm-read dm ((mi i64) (q2 i64)) (rd-u32 s q end) "data memory index" q
+                        (dec-data-off s cfg q2 end k 0 mi dm)))
+          (t (dm-fail dm (cat "wasm: malformed: malformed data segment kind " (str fl) " at offset " (str p))))))))
+
+  ;; Offset expression of an active data segment.
+  (def- dec-data-off ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (mode i64) (mi i64) (dm Dm)) -> Dm
+    (let ((q (skip-cexpr s p end)))
+      (if (fx< q 0) (dm-fail dm (cx-err q p)) (dec-data-bytes s cfg q end k mode mi p dm))))
+
+  ;; Payload bytes of a data segment, then the remaining entries.
+  (def- dec-data-bytes ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (mode i64) (mi i64) (off i64) (dm Dm))
+    -> Dm
+    (dm-read dm ((n i64) (q i64)) (rd-u32 s p end) "data segment size" p
+      (cond
+        ((fx> n (fx- end q)) (dm-fail dm (rd-err -1 "data segment bytes" q)))
+        (t (dec-datas s cfg (fx+ q n) end (fx- k 1) (dm-with-datas dm (cons (make-wdata mode mi off q n) (dm-datas dm))))))))
+
+  ;; Assembles the decoded module after checking the function/code and data-count consistency.
+  (def- dm-finish ((s str) (cfg WasmConfig) (dm Dm)) -> (r/Result WasmModule str)
+    (cond
+      ((fx> (len (dm-err dm)) 0) (r/Err (dm-err dm)))
+      ((not (fx= (dm-nfuncs dm) (dm-ncodes dm)))
+       (r/Err "wasm: malformed: function and code section have inconsistent lengths"))
+      ((and (fx>= (dm-datacount dm) 0) (not (fx= (dm-datacount dm) (length (dm-datas dm)))))
+       (r/Err "wasm: malformed: data count and data section have inconsistent lengths"))
+      (t
+       (let* ((ims (reverse (dm-imports dm)))
+              (fims (imports-of ims 0 nil))
+              (tims (imports-of ims 1 nil))
+              (mims (imports-of ims 2 nil))
+              (gims (imports-of ims 3 nil))
+              (xims (imports-of ims 4 nil))
+              (types (reverse (dm-types dm))))
+         (r/Ok (make-wasmmodule s cfg (apply vec types) (canon-types types 0 (map) nil) (apply vec ims)
+                 (i64-vec-from-list (append (import-idxs fims nil) (reverse (dm-funcs dm)))) (length fims)
+                 (apply vec (append (import-lims tims nil) (reverse (dm-tables dm)))) (length tims)
+                 (apply vec (append (import-lims mims nil) (reverse (dm-mems dm)))) (length mims)
+                 (apply vec (append (import-globals gims nil) (reverse (dm-globals dm))))
+                 (i64-vec-from-list (append (import-idxs xims nil) (reverse (dm-tags dm))))
+                 (apply vec (reverse (dm-exports dm))) (dm-start dm) (apply vec (reverse (dm-elems dm)))
+                 (apply vec (reverse (dm-datas dm))) (dm-datacount dm) (apply vec (reverse (dm-codes dm)))
+                 (apply vec (reverse (dm-customs dm))) nil))))))
+
+  ;; Decodes a binary module with the default limits.
+  (def wasm-decode ((bytes str)) -> (r/Result WasmModule str)
+    (wasm-decode-with (wasm-default-config) bytes))
+
+  ;; Decodes a binary module: header, then sections in order with every payload checked against cfg.
+  (def wasm-decode-with ((cfg WasmConfig) (bytes str)) -> (r/Result WasmModule str)
+    (let ((n (len bytes)))
+      (cond
+        ((fx> n (wasmconfig-max-bytes cfg)) (r/Err "wasm: malformed: module larger than max-bytes"))
+        ((fx< n 4) (r/Err "wasm: malformed: unexpected end (magic header)"))
+        ((not (and (fx= (byte bytes 0) 0) (fx= (byte bytes 1) 97) (fx= (byte bytes 2) 115) (fx= (byte bytes 3) 109)))
+         (r/Err "wasm: malformed: magic header not detected"))
+        ((fx< n 8) (r/Err "wasm: malformed: unexpected end (binary version)"))
+        ((not (and (fx= (byte bytes 4) 1) (fx= (byte bytes 5) 0) (fx= (byte bytes 6) 0) (fx= (byte bytes 7) 0)))
+         (r/Err "wasm: malformed: unknown binary version"))
+        (t (dm-finish bytes cfg
+             (dec-loop bytes cfg 8 n (make-dm "" 0 nil nil nil 0 nil nil nil nil nil -1 nil -1 nil 0 nil nil 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module validation (everything except function bodies)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Function type of type index ti (the empty type when out of range).
+  (def- type-at ((m WasmModule) (ti i64)) -> FType
+    (if (and (fx>= ti 0) (fx< ti (len (wasmmodule-types m)))) (at (wasmmodule-types m) ti) (make-ftype nil nil)))
+
+  ;; Function type of function index f.
+  (def- func-type ((m WasmModule) (f i64)) -> FType
+    (type-at m (at (wasmmodule-ftypes m) f)))
+
+  ;; Number of functions (imported and defined).
+  (def- nfuncs ((m WasmModule)) -> i64
+    (len (wasmmodule-ftypes m)))
+
+  ;; Type-checks the constant expression read from the module bytes at p (-1: empty) over the type stack st; returns a
+  ;; diagnostic, or "=" and the single result type ("=*" for any other final stack).
+  (def- cexpr-type ((m WasmModule) (p i64) (gmax i64) (st (list i64))) -> str
+    (bind ((ci CI) (q i64)) (if (fx< p 0) (values (COp 11) 0) (rd-ci (wasmmodule-bytes m) p (len (wasmmodule-bytes m))))
+      (match ci
+        ((CNum vt _lo _hi) (cexpr-type m q gmax (cons vt st)))
+        ((CGet g)
+         (cond
+           ((or (fx< g 0) (fx>= g gmax)) (cat "wasm: invalid: unknown global " (str g) " in constant expression"))
+           ((wglobal-mut (at (wasmmodule-globals m) g)) "wasm: invalid: constant expression required (mutable global)")
+           (t (cexpr-type m q gmax (cons (wglobal-vt (at (wasmmodule-globals m) g)) st)))))
+        ((CNull) (cexpr-type m q gmax (cons 112 st)))
+        ((CFunc f)
+         (if (or (fx< f 0) (fx>= f (nfuncs m)))
+           (cat "wasm: invalid: unknown function " (str f))
+           (cexpr-type m q gmax (cons 112 st))))
+        ((COp op)
+         (let ((vt (if (fx< op 112) 127 126)))
+           (cond
+             ((fx= op 11) (if (and (pairp st) (null (cdr st))) (cat "=" (str (car st))) "=*"))
+             ((wasmconfig-mvp (wasmmodule-cfg m)) "wasm: invalid: constant expression required")
+             ((and (pairp st) (pairp (cdr st)) (fx= (car st) vt) (fx= (car (cdr st)) vt))
+              (cexpr-type m q gmax (cons vt (cdr (cdr st)))))
+             (t "wasm: invalid: type mismatch in constant expression")))))))
+
+  ;; Checks that a constant expression produces exactly one value of type want.
+  (def- cexpr-ok ((m WasmModule) (ex i64) (want i64) (gmax i64)) -> str
+    (let ((r (cexpr-type m ex gmax nil)))
+      (cond
+        ((not (fx= (byte r 0) 61)) r)
+        ((equal r (cat "=" (str want))) "")
+        (t (cat "wasm: invalid: type mismatch in constant expression (expected " (vt-name want) ")")))))
+
+  ;; Validates every type: Wasm 1.0 allows at most one result and no v128.
+  (def- check-types ((m WasmModule) (i i64)) -> str
+    (cond
+      ((fx>= i (len (wasmmodule-types m))) "")
+      ((and (wasmconfig-mvp (wasmmodule-cfg m))
+            (or (has-v128 (ftype-params (at (wasmmodule-types m) i))) (has-v128 (ftype-results (at (wasmmodule-types m) i)))))
+       "wasm: invalid: v128 requires the SIMD extension")
+      ((and (wasmconfig-mvp (wasmmodule-cfg m)) (pairp (ftype-results (at (wasmmodule-types m) i)))
+            (pairp (cdr (ftype-results (at (wasmmodule-types m) i)))))
+       "wasm: invalid: invalid result arity (multiple results need multi-value)")
+      (t (check-types m (fx+ i 1)))))
+
+  ;; Validates every import descriptor.
+  (def- check-imports ((m WasmModule) (i i64)) -> str
+    (if (fx>= i (len (wasmmodule-imports m)))
+      ""
+      (let* ((im (at (wasmmodule-imports m) i))
+             (nt (len (wasmmodule-types m)))
+             (e (case (wimport-kind im)
+                  (0 (if (fx< (wimport-idx im) nt) "" (cat "wasm: invalid: unknown type " (str (wimport-idx im)))))
+                  (1 (if (limits-ok (wimport-lim im) 4294967295) "" "wasm: invalid: size minimum must not be greater than maximum"))
+                  (2 (limits-err (wimport-lim im) 65536 "wasm: invalid: memory size must be at most 65536 pages (4GiB)"))
+                  (3 (cond
+                       ((fx= (wimport-vt im) 123) "wasm: unsupported: v128 global")
+                       ((and (wimport-mut im) (wasmconfig-mvp (wasmmodule-cfg m))) "wasm: invalid: mutable global import")
+                       (t "")))
+                  (else (tag-type-err m (wimport-idx im))))))
+        (if (fx> (len e) 0) e (check-imports m (fx+ i 1))))))
+
+  ;; Diagnostic for a tag type index (unknown type or a type with results).
+  (def- tag-type-err ((m WasmModule) (ti i64)) -> str
+    (cond
+      ((or (fx< ti 0) (fx>= ti (len (wasmmodule-types m)))) (cat "wasm: invalid: unknown type " (str ti)))
+      ((pairp (ftype-results (type-at m ti))) "wasm: invalid: tag type must not have results")
+      (t "")))
+
+  ;; Validates the type index of every function.
+  (def- check-funcs ((m WasmModule) (i i64)) -> str
+    (cond
+      ((fx>= i (nfuncs m)) "")
+      ((fx>= (at (wasmmodule-ftypes m) i) (len (wasmmodule-types m)))
+       (cat "wasm: invalid: unknown type " (str (at (wasmmodule-ftypes m) i))))
+      (t (check-funcs m (fx+ i 1)))))
+
+  ;; Validates table and memory counts and limits.
+  (def- check-tabmem ((m WasmModule)) -> str
+    (let ((mvp (wasmconfig-mvp (wasmmodule-cfg m)))
+          (nt (len (wasmmodule-tables m)))
+          (nm (len (wasmmodule-mems m)))
+          (te (tables-err m 0)))
+      (cond
+        ((and mvp (fx> nt 1)) "wasm: invalid: multiple tables")
+        ((fx> nm 1) (if mvp "wasm: invalid: multiple memories" "wasm: unsupported: multiple memories"))
+        ((fx> (len te) 0) te)
+        ((and (fx= nm 1) (not (limits-ok (at (wasmmodule-mems m) 0) 65536)))
+         (limits-err (at (wasmmodule-mems m) 0) 65536 "wasm: invalid: memory size must be at most 65536 pages (4GiB)"))
+        (t ""))))
+
+  ;; First diagnostic for table limits (consistency and the 10000000-entry minimum cap), or "".
+  (def- tables-err ((m WasmModule) (i i64)) -> str
+    (if (fx>= i (len (wasmmodule-tables m)))
+      ""
+      (let* ((l (at (wasmmodule-tables m) i))
+             (e (limits-err l 4294967295 "wasm: invalid: table size must be at most 4294967295 elements")))
+        (cond
+          ((fx> (len e) 0) e)
+          ((fx> (wlimits-min l) 10000000) "wasm: invalid: table size must be at most 10000000 elements")
+          (t (tables-err m (fx+ i 1)))))))
+
+  ;; Validates every tag's type.
+  (def- check-tags ((m WasmModule) (i i64)) -> str
+    (if (fx>= i (len (wasmmodule-tags m)))
+      ""
+      (let ((e (tag-type-err m (at (wasmmodule-tags m) i))))
+        (if (fx> (len e) 0) e (check-tags m (fx+ i 1))))))
+
+  ;; Number of imported globals.
+  (def- nglobal-imports ((m WasmModule) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i (len (wasmmodule-globals m))) n)
+      ((wglobal-imported (at (wasmmodule-globals m) i)) (nglobal-imports m (fx+ i 1) (fx+ n 1)))
+      (t n)))
+
+  ;; Validates every global initializer (global.get sees imports in Wasm 1.0, earlier globals otherwise).
+  (def- check-globals ((m WasmModule) (i i64) (nimp i64)) -> str
+    (if (fx>= i (len (wasmmodule-globals m)))
+      ""
+      (let* ((g (at (wasmmodule-globals m) i))
+             (e (cond
+                  ((fx= (wglobal-vt g) 123) "wasm: unsupported: v128 global")
+                  ((wglobal-imported g) "")
+                  (t
+                  (cexpr-ok m (wglobal-init g) (wglobal-vt g) (if (wasmconfig-mvp (wasmmodule-cfg m)) nimp i))))))
+        (if (fx> (len e) 0) e (check-globals m (fx+ i 1) nimp)))))
+
+  ;; Validates exports: unique names, index bounds and (Wasm 1.0) immutable exported globals.
+  (def- check-exports ((m WasmModule) (i i64) (seen (map str bool))) -> str
+    (if (fx>= i (len (wasmmodule-exports m)))
+      ""
+      (let* ((ex (at (wasmmodule-exports m) i))
+             (ix (wexport-idx ex))
+             (e (cond
+                  ((has seen (wexport-name ex)) (cat "wasm: invalid: duplicate export name " (format-sexp (wexport-name ex))))
+                  (t (case (wexport-kind ex)
+                       (0 (if (fx< ix (nfuncs m)) "" (cat "wasm: invalid: unknown function " (str ix))))
+                       (1 (if (fx< ix (len (wasmmodule-tables m))) "" (cat "wasm: invalid: unknown table " (str ix))))
+                       (2 (if (fx< ix (len (wasmmodule-mems m))) "" (cat "wasm: invalid: unknown memory " (str ix))))
+                       (3 (cond
+                            ((fx>= ix (len (wasmmodule-globals m))) (cat "wasm: invalid: unknown global " (str ix)))
+                            ((and (wasmconfig-mvp (wasmmodule-cfg m)) (wglobal-mut (at (wasmmodule-globals m) ix)))
+                             "wasm: invalid: mutable global export")
+                            (t "")))
+                       (else (if (fx< ix (len (wasmmodule-tags m))) "" (cat "wasm: invalid: unknown tag " (str ix)))))))))
+        (if (fx> (len e) 0) e (check-exports m (fx+ i 1) (put seen (wexport-name ex) t))))))
+
+  ;; Validates the start function: it must exist and take and return nothing.
+  (def- check-start ((m WasmModule)) -> str
+    (let ((f (wasmmodule-start m)))
+      (cond
+        ((fx< f 0) "")
+        ((fx>= f (nfuncs m)) (cat "wasm: invalid: unknown function " (str f)))
+        ((or (pairp (ftype-params (func-type m f))) (pairp (ftype-results (func-type m f))))
+         "wasm: invalid: start function must have type [] -> []")
+        (t ""))))
+
+  ;; True when every item function index of an element segment is in range (-1 is ref.null), re-reading the items
+  ;; that decoding already checked from the module bytes s at p.
+  (def- elem-items-ok ((s str) (p i64) (n i64) (exprs bool) (nf i64)) -> bool
+    (if (fx= n 0)
+      t
+      (bind ((f i64) (q i64)) (rd-elem-item s p (len s) exprs)
+        (if (or (fx< q 0) (fx>= f nf)) nil (elem-items-ok s q (fx- n 1) exprs nf)))))
+
+  ;; Globals visible to segment offset expressions: only imports in Wasm 1.0, every global otherwise.
+  (def- offset-gmax ((m WasmModule)) -> i64
+    (if (wasmconfig-mvp (wasmmodule-cfg m)) (nglobal-imports m 0 0) (len (wasmmodule-globals m))))
+
+  ;; Validates element segments: table index and i32 offset of active segments, function indices.
+  (def- check-elems ((m WasmModule) (i i64)) -> str
+    (if (fx>= i (len (wasmmodule-elems m)))
+      ""
+      (let* ((el (at (wasmmodule-elems m) i))
+             (e (cond
+                  ((not (elem-items-ok (wasmmodule-bytes m) (welem-start el) (welem-count el) (welem-exprs el) (nfuncs m)))
+                   "wasm: invalid: unknown function in element segment")
+                  ((not (fx= (welem-mode el) 0)) "")
+                  ((fx>= (welem-table el) (len (wasmmodule-tables m))) (cat "wasm: invalid: unknown table " (str (welem-table el))))
+                  (t (cexpr-ok m (welem-offset el) 127 (offset-gmax m))))))
+        (if (fx> (len e) 0) e (check-elems m (fx+ i 1))))))
+
+  ;; Validates data segments: memory index and i32 offset of active segments.
+  (def- check-datas ((m WasmModule) (i i64)) -> str
+    (if (fx>= i (len (wasmmodule-datas m)))
+      ""
+      (let* ((d (at (wasmmodule-datas m) i))
+             (e (cond
+                  ((not (fx= (wdata-mode d) 0)) "")
+                  ((fx>= (wdata-mem d) (len (wasmmodule-mems m))) (cat "wasm: invalid: unknown memory " (str (wdata-mem d))))
+                  (t (cexpr-ok m (wdata-offset d) 127 (offset-gmax m))))))
+        (if (fx> (len e) 0) e (check-datas m (fx+ i 1))))))
+
+  ;; Validates every module-level constraint outside function bodies.
+  (def- check-module ((m WasmModule)) -> str
+    (first-err
+      (list (check-types m 0) (check-imports m 0) (check-funcs m 0) (check-tabmem m) (check-tags m 0)
+            (check-globals m 0 (nglobal-imports m 0 0)) (check-exports m 0 (map)) (check-start m) (check-elems m 0)
+            (check-datas m 0))))
+
+  ;; Value types of every global.
+  (def- global-vts ((gs (vec WGlobal)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len gs)) (reverse acc) (global-vts gs (fx+ i 1) (cons (wglobal-vt (at gs i)) acc))))
+
+  ;; Mutability flags (1 mutable) of every global.
+  (def- global-muts ((gs (vec WGlobal)) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len gs)) (reverse acc) (global-muts gs (fx+ i 1) (cons (if (wglobal-mut (at gs i)) 1 0) acc))))
+
+  ;; Parameter lists of every function type.
+  (def- types-params ((ts (vec FType)) (i i64) (acc (list (list i64)))) -> (vec (list i64))
+    (if (fx>= i (len ts)) (apply vec (reverse acc)) (types-params ts (fx+ i 1) (cons (ftype-params (at ts i)) acc))))
+
+  ;; Result lists of every function type.
+  (def- types-results ((ts (vec FType)) (i i64) (acc (list (list i64)))) -> (vec (list i64))
+    (if (fx>= i (len ts)) (apply vec (reverse acc)) (types-results ts (fx+ i 1) (cons (ftype-results (at ts i)) acc))))
+
+  ;; Start or end offsets of every code body.
+  (def- code-bounds ((cs (vec WCode)) (end? bool) (i i64) (acc (list i64))) -> i64-vec
+    (if (fx>= i (len cs))
+      (i64-vec-from-list (reverse acc))
+      (code-bounds cs end? (fx+ i 1) (cons (if end? (wcode-end (at cs i)) (wcode-start (at cs i))) acc))))
+
+  ;; Validates and compiles all function bodies into one code vector with region and handler tables.
+  (def- compile-module ((m WasmModule)) -> (r/Result WComp str)
+    (let* ((cfg (wasmmodule-cfg m))
+           (ts (wasmmodule-types m))
+           (gs (wasmmodule-globals m))
+           (cs (wasmmodule-codes m)))
+      (bind ((err str) (vs (vec i64-vec)) (ngslots i64) (hid i64) (hmap (map i64 i64)) (needs-fp bool))
+            (compile-module-raw (wasmmodule-bytes m) (wasmconfig-mvp cfg) (wasmconfig-max-locals cfg)
+              (wasmconfig-max-br-table cfg) (types-params ts 0 nil) (types-results ts 0 nil) (wasmmodule-canon m)
+              (wasmmodule-ftypes m) (wasmmodule-nfimp m) (global-vts gs 0 nil) (global-muts gs 0 nil)
+              (wasmmodule-tags m) (len (wasmmodule-mems m)) (len (wasmmodule-tables m)) (len (wasmmodule-datas m))
+              (wasmmodule-datacount m) (code-bounds cs nil 0 nil) (code-bounds cs t 0 nil))
+        (if (fx> (len err) 0)
+          (r/Err err)
+          (r/Ok (make-wcomp (at vs 0) (at vs 1) (at vs 2) (at vs 3) (at vs 4) (at vs 5) (at vs 6) (at vs 7)
+                  (at vs 8) (at vs 9) (at vs 10) (at vs 11) (at vs 12) (at vs 13) (at vs 14) (at vs 15)
+                  ngslots (at vs 16) hid (at vs 17) (at vs 18) (at vs 19)
+                  hmap needs-fp))))))
+
+  ;; Validates a decoded module and compiles its functions (a module already validated is returned as is).
+  (def wasm-validate ((m WasmModule)) -> (r/Result WasmModule str)
+    (if (null (wasmmodule-comp m))
+      (let ((e (check-module m)))
+        (if (fx> (len e) 0)
+          (r/Err e)
+          (match (compile-module m)
+            ((r/Ok c) (r/Ok (wasmmodule-with-comp m c)))
+            ((r/Err e2) (r/Err e2)))))
+      (r/Ok m)))
+
+  ;; Decodes and validates a binary module with the default limits.
+  (def wasm-compile ((bytes str)) -> (r/Result WasmModule str)
+    (wasm-compile-with (wasm-default-config) bytes))
+
+  ;; Decodes and validates a binary module with cfg.
+  (def wasm-compile-with ((cfg WasmConfig) (bytes str)) -> (r/Result WasmModule str)
+    (match (wasm-decode-with cfg bytes)
+      ((r/Ok m) (wasm-validate m))
+      ((r/Err e) (r/Err e))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Interpreter (st: globals, data-dropped flags, then frames of locals, return pc, caller fp and operands;
+  ;; mem: linear memory as 32-bit lanes; every value slot holds a u32)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Continues the dispatch loop at pc with a new stack, stack pointer and fuel; the frame, memory and depth carry over
+  ;; from the expansion site (every interpreter arm binds px, code, fp, mem, msz and depth). px is built with sym
+  ;; because a quoted px would resolve to the module's Px struct (symbols are case-insensitive).
+  (defmacro continue-at (pc st sp fuel)
+    `(run ,(sym "px") code ,pc ,st ,sp fp mem msz ,fuel depth))
+
+  ;; Continues the dispatch loop after a store: the value stack st is unchanged and only the memory is new.
+  (defmacro store-at (pc sp mem fuel)
+    `(run ,(sym "px") code ,pc st ,sp fp ,mem msz ,fuel depth))
+
+  ;; Binds names to the top value-stack slots in order, the last name to the slot just below sp.
+  (defmacro with-top (names body)
+    (let ((go (lambda (self xs k acc)
+                (if (null xs)
+                  (reverse acc)
+                  (self self (cdr xs) (- k 1) (cons (list (car xs) (list 'i64-vec-ref 'st (list 'fx- 'sp k))) acc))))))
+      (list 'let* (go go names (length names) nil) body)))
+
+  ;; Stops the interpreter with status (0 returned, 1 trapped), message and the results' base and slot count.
+  (def- halt ((st !i64-vec) (mem !i32-vec) (msz i64) (fuel i64) (status i64) (msg str) (base i64) (nres i64)) -> RunOut
+    (make-runout status msg st base nres mem msz fuel))
+
+  ;; Traps with msg.
+  (def- trap ((st !i64-vec) (mem !i32-vec) (msz i64) (fuel i64) (msg str)) -> RunOut
+    (halt st mem msz fuel 1 msg 0 0))
+
+  ;; Resumes an ordinary local.get, also the one-instruction fallback for every fusion starting with it.
+  (defmacro push-local (fuel)
+    `(continue-at (fx+ pc 2) (put st sp (i64-vec-ref st (fx+ fp (i64-vec-ref code (fx+ pc 1))))) (fx+ sp 1) ,fuel))
+
+  ;; Runs a fused local.get, right operand and total i32 ALU, optionally consuming the result in a local or branch.
+  ;; Every suffix is charged at its old boundary; a short budget resumes the original instructions.
+  (defmacro fused-at ()
+    `(if (fx< f1 2)
+      (push-local f1)
+      (let* ((a (i64-vec-ref st (fx+ fp (i64-vec-ref code (fx+ pc 1)))))
+             (rhs (i64-vec-ref code (fx+ pc 3)))
+             (b (if (fx= (i64-vec-ref code (fx+ pc 2)) 32) (i64-vec-ref st (fx+ fp rhs)) rhs))
+             (v (i32-alu! (i64-vec-ref code (fx+ pc 4)) a b))
+             (p (fx+ pc 5)))
+        (cond
+          ((or (fx= op 226) (fx= f1 2)) (continue-at p (put st sp v) (fx+ sp 1) (fx- f1 2)))
+          ((fx= op 228) (continue-at (simple-branch-pc code p v) st sp (fx- f1 3)))
+          (t (let (((updated !i64-vec) (put st (fx+ fp (i64-vec-ref code (fx+ p 1))) v)))
+               (cond
+                 ((and (fx= op 230) (fx>= f1 4)) (continue-at (simple-branch-pc code (fx+ p 2) v) updated sp (fx- f1 4)))
+                 ((fx= (i64-vec-ref code p) 33) (continue-at (fx+ p 2) updated sp (fx- f1 3)))
+                 (t (continue-at (fx+ p 2) (put updated sp v) (fx+ sp 1) (fx- f1 3))))))))))
+
+  ;; Runs a fused (local.get | i32.const) + total i32 ALU [+ set/tee | simple-branch] consuming stack top.
+  (defmacro fused-top! ()
+    `(if (fx< f1 1)
+       (if (fx>= op 234) (continue-at (fx+ pc 2) (put st sp (i64-vec-ref code (fx+ pc 1))) (fx+ sp 1) f1) (push-local f1))
+       (let* ((imm (i64-vec-ref code (fx+ pc 1))) (a (i64-vec-ref st (fx- sp 1)))
+              (b (if (fx>= op 234) imm (i64-vec-ref st (fx+ fp imm))))
+              (v (i32-alu! (i64-vec-ref code (fx+ pc 2)) a b)) (p (fx+ pc 3)))
+         (cond
+           ((or (fx= op 231) (fx= op 234) (fx= f1 1)) (continue-at p (put st (fx- sp 1) v) sp (fx- f1 1)))
+           ((or (fx= op 233) (fx= op 236)) (continue-at (simple-branch-pc code p v) st (fx- sp 1) (fx- f1 2)))
+           (t (let (((u !i64-vec) (put st (fx+ fp (i64-vec-ref code (fx+ p 1))) v)))
+                (if (fx= (i64-vec-ref code p) 33)
+                  (continue-at (fx+ p 2) u (fx- sp 1) (fx- f1 2))
+                  (continue-at (fx+ p 2) (put u (fx- sp 1) v) sp (fx- f1 2)))))))))
+
+  ;; Reads a lane-aligned word directly or merges two adjacent lanes after the shared bounds check.
+  (defmacro read-word (addr)
+    `(let* ((wi (fxshr ,addr 2)) (sh (fxand ,addr 3)) (lo (i32-vec-ref mem wi)))
+       (if (fx= sh 0) (fxand lo 4294967295) (rd-lanes lo (i32-vec-ref mem (fx+ wi 1)) sh 4))))
+
+  ;; Executes ordinary or fused local-address i32.load inline with the exact fuel/trap boundary.
+  (defmacro word-load! (fused)
+    `(if (and ,fused (fx= f1 0)) (push-local f1)
+       (let* ((pos (if ,fused sp (fx- sp 1)))
+              (addr (i64-vec-ref st (if ,fused (fx+ fp (i64-vec-ref code (fx+ pc 1))) pos)))
+              (n (if ,fused 4 2)) (fl (if ,fused (fx- f1 1) f1))
+              (ea (fx+ addr (i64-vec-ref code (fx+ pc (fx- n 1))))))
+         (if (fx> (fx+ ea 4) msz) (trap st mem msz fl "wasm: trap: out of bounds memory access")
+           (continue-at (fx+ pc n) (put st pos (read-word ea)) (fx+ pos 1) fl)))))
+
+  ;; Fast inline defined-function call when the callee has no extra locals and fits the current stack.
+  (defmacro call-fast! (callee ret sp-in)
+    `(let* ((f# ,callee) (fs# (wcomp-frames (px-c ,(sym "px")))) (fi# (fxshl f# 2))
+            (en# (i64-vec-ref fs# fi#)) (nps# (i64-vec-ref fs# (fx+ fi# 1))) (nls# (i64-vec-ref fs# (fx+ fi# 2)))
+            (nfp# (fx- ,sp-in nps#)) (top# (fx+ nfp# (i64-vec-ref fs# (fx+ fi# 3)))))
+       (if (and (fx>= en# 0) (fx= nps# nls#) (fx< depth (px-maxdepth ,(sym "px"))) (fx<= top# (len st)))
+         (let ((sv# (fx+ nfp# nls#)))
+           (run ,(sym "px") code en# (put (put st sv# ,ret) (fx+ sv# 1) fp) (fx+ sv# 2) nfp# mem msz f1 (fx+ depth 1)))
+         (do-call ,(sym "px") code ,ret st ,sp-in fp mem msz f1 depth f# nil))))
+
+  ;; Fast inline same-frame tail call for up to 2 argument slots and zero extra locals.
+  (defmacro tail-fast! ()
+    `(let* ((f# (i64-vec-ref code (fx+ pc 1))) (cn# (i64-vec-ref code (fx+ pc 2)))
+            (fs# (wcomp-frames (px-c ,(sym "px")))) (fi# (fxshl f# 2)) (en# (i64-vec-ref fs# fi#))
+            (nps# (i64-vec-ref fs# (fx+ fi# 1))) (nls# (i64-vec-ref fs# (fx+ fi# 2)))
+            (top# (fx+ fp (i64-vec-ref fs# (fx+ fi# 3)))))
+       (if (and (fx>= en# 0) (fx= cn# nls#) (fx= nps# nls#) (fx<= nps# 2) (fx<= top# (len st)))
+         (let (((st# !i64-vec) (cond ((fx= nps# 0) st) ((fx= nps# 1) (put st fp (i64-vec-ref st (fx- sp 1))))
+                                     (t (let ((a# (i64-vec-ref st (fx- sp 2))) (b# (i64-vec-ref st (fx- sp 1))))
+                                          (put (put st fp a#) (fx+ fp 1) b#))))))
+           (continue-at en# st# (fx+ fp (fx+ nls# 2)) f1))
+         (do-tail ,(sym "px") code st sp fp mem msz f1 depth f# cn#))))
+
+  ;; Executes one instruction at pc (the main dispatch loop; every arm tail-calls back here).
+  (def- run ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+             (depth i64)) -> RunOut
+    (if (fx<= fuel 0)
+      (trap st mem msz fuel "wasm: out of fuel")
+      (let ((f1 (fx- fuel 1)) (op (i64-vec-ref code pc)))
+        (case op
+          (32 (push-local f1))
+          ((226 227 228 230) (fused-at))
+          ((231 232 233 234 235 236) (fused-top!))
+          ((40 229) (word-load! (fx= op 229)))
+          (37 (let* ((o (fx+ fp (i64-vec-ref code (fx+ pc 1)))) (lo (i64-vec-ref st o)) (hi (i64-vec-ref st (fx+ o 1))))
+                (continue-at (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
+          (33 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (i64-vec-ref code (fx+ pc 1))) v) (fx- sp 1) f1)))
+          (38 (let* ((o (fx+ fp (i64-vec-ref code (fx+ pc 1)))) (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+                (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) f1)))
+          (34 (with-top (v) (continue-at (fx+ pc 2) (put st (fx+ fp (i64-vec-ref code (fx+ pc 1))) v) sp f1)))
+          (39 (let* ((o (fx+ fp (i64-vec-ref code (fx+ pc 1)))) (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+                (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) sp f1)))
+          (35 (continue-at (fx+ pc 2) (put st sp (i64-vec-ref st (i64-vec-ref code (fx+ pc 1)))) (fx+ sp 1) f1))
+          (197 (let* ((o (i64-vec-ref code (fx+ pc 1))) (lo (i64-vec-ref st o)) (hi (i64-vec-ref st (fx+ o 1))))
+                 (continue-at (fx+ pc 2) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
+          (36 (with-top (v) (continue-at (fx+ pc 2) (put st (i64-vec-ref code (fx+ pc 1)) v) (fx- sp 1) f1)))
+          (198 (let* ((o (i64-vec-ref code (fx+ pc 1))) (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+                 (continue-at (fx+ pc 2) (put (put st o lo) (fx+ o 1) hi) (fx- sp 2) f1)))
+          (65 (continue-at (fx+ pc 2) (put st sp (i64-vec-ref code (fx+ pc 1))) (fx+ sp 1) f1))
+          (66 (let ((lo (i64-vec-ref code (fx+ pc 1))) (hi (i64-vec-ref code (fx+ pc 2))))
+                (continue-at (fx+ pc 3) (put (put st sp lo) (fx+ sp 1) hi) (fx+ sp 2) f1)))
+          (2 (continue-at (i64-vec-ref code (fx+ pc 1)) st sp f1))
+          (3 (let ((dst (fx+ fp (i64-vec-ref code (fx+ pc 3)))) (keep (i64-vec-ref code (fx+ pc 2))))
+               (if (fx< f1 (fxshr keep 6)) (trap st mem msz f1 "wasm: out of fuel")
+                 (continue-at (i64-vec-ref code (fx+ pc 1)) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) (fx- f1 (fxshr keep 6))))))
+          (4 (if (fx= (i64-vec-ref st (fx- sp 1)) 0) (continue-at (fx+ pc 4) st (fx- sp 1) f1)
+               (let ((dst (fx+ fp (i64-vec-ref code (fx+ pc 3)))) (keep (i64-vec-ref code (fx+ pc 2))))
+                 (if (fx< f1 (fxshr keep 6)) (trap st mem msz f1 "wasm: out of fuel")
+                   (continue-at (i64-vec-ref code (fx+ pc 1)) (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep) (fx- f1 (fxshr keep 6)))))))
+          (5 (continue-at (if (fx= (i64-vec-ref st (fx- sp 1)) 0) (fx+ pc 2) (i64-vec-ref code (fx+ pc 1))) st (fx- sp 1) f1))
+          (6 (continue-at (if (fx= (i64-vec-ref st (fx- sp 1)) 0) (i64-vec-ref code (fx+ pc 1)) (fx+ pc 2)) st (fx- sp 1) f1))
+          (10 (let ((nres (i64-vec-ref code (fx+ pc 1))) (nls (i64-vec-ref code (fx+ pc 2))))
+                (if (fx= nres 1)
+                  (let ((ret (i64-vec-ref st (fx+ fp nls))) (cfp (i64-vec-ref st (fx+ fp (fx+ nls 1)))))
+                    (if (fx< ret 0) (halt (put st fp (i64-vec-ref st (fx- sp 1))) mem msz f1 0 "" fp 1)
+                      (run px code ret (put st fp (i64-vec-ref st (fx- sp 1))) (fx+ fp 1) cfp mem msz f1 (fx- depth 1))))
+                  (do-return px code st sp fp mem msz f1 depth nres nls))))
+          (11 (call-fast! (i64-vec-ref code (fx+ pc 1)) (fx+ pc 2) sp))
+          (12 (let* ((idx (i64-vec-ref st (fx- sp 1))) (tab (at (px-tabs px) (i64-vec-ref code (fx+ pc 2)))))
+                (if (fx>= idx (len tab)) (trap st mem msz f1 "wasm: trap: undefined element")
+                  (let ((callee (i64-vec-ref tab idx)))
+                    (cond
+                      ((fx< callee 0) (trap st mem msz f1 "wasm: trap: uninitialized element"))
+                      ((not (fx= (i64-vec-ref (wcomp-fcanon (px-c px)) callee) (i64-vec-ref code (fx+ pc 1))))
+                       (trap st mem msz f1 "wasm: trap: indirect call type mismatch"))
+                      (t (call-fast! callee (fx+ pc 3) (fx- sp 1))))))))
+          (13 (tail-fast!))
+          (15 (continue-at (fx+ pc 2) st (fx- sp (i64-vec-ref code (fx+ pc 1))) f1))
+          (69 (with-top (a) (continue-at (fx+ pc 1) (put st (fx- sp 1) (if (fx= a 0) 1 0)) sp f1)))
+          (80 (with-top (lo hi) (continue-at (fx+ pc 1) (put st (fx- sp 2) (if (and (fx= lo 0) (fx= hi 0)) 1 0)) (fx- sp 1) f1)))
+          (106 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand (fx+ a b) 4294967295)) (fx- sp 1) f1)))
+          (107 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand (fx- a b) 4294967295)) (fx- sp 1) f1)))
+          ((70 71 72 73 74 75 76 77 78 79 108 115 116 117 118 119 120)
+           (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (i32-alu! op a b)) (fx- sp 1) f1)))
+          (113 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxand a b)) (fx- sp 1) f1)))
+          (114 (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (fxor a b)) (fx- sp 1) f1)))
+          ((146 147 148 149)
+           (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (f32-binop (px-pow2 px) op a b)) (fx- sp 1) f1)))
+          ((160 161 162 163)
+           (with-top (al ah bl bh)
+             (bind ((rl i64) (rh i64)) (f64-binop (px-pow2 px) op al ah bl bh)
+               (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) f1))))
+          ((178 183)
+           (let* ((a (i64-vec-ref st (fx- sp 1))) (neg (fx>= a 2147483648)) (mag (if neg (fx- 4294967296 a) a)))
+             (bind ((lo i64) (hi i64)) (int-to-float mag 0 neg (if (fx= op 178) 24 53))
+               (if (fx= op 178) (continue-at (fx+ pc 1) (put st (fx- sp 1) lo) sp f1)
+                 (continue-at (fx+ pc 1) (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) f1)))))
+          (124 (with-top (al ah bl bh)
+                 (let ((lo (fx+ al bl)))
+                   (continue-at (fx+ pc 1) (put (put st (fx- sp 4) (fxand lo 4294967295)) (fx- sp 3)
+                     (fxand (fx+ (fx+ ah bh) (fxshr lo 32)) 4294967295)) (fx- sp 2) f1))))
+          (125 (with-top (al ah bl bh)
+                 (let ((lo (fx- al bl)))
+                   (continue-at (fx+ pc 1) (put (put st (fx- sp 4) (fxand lo 4294967295)) (fx- sp 3)
+                     (fxand (fx- (fx- ah bh) (if (fx< lo 0) 1 0)) 4294967295)) (fx- sp 2) f1))))
+          (131 (with-top (al ah bl bh) (continue-at (fx+ pc 1) (put (put st (fx- sp 4) (fxand al bl)) (fx- sp 3) (fxand ah bh)) (fx- sp 2) f1)))
+          (132 (with-top (al ah bl bh) (continue-at (fx+ pc 1) (put (put st (fx- sp 4) (fxor al bl)) (fx- sp 3) (fxor ah bh)) (fx- sp 2) f1)))
+          (81 (with-top (al ah bl bh) (continue-at (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 1 0)) (fx- sp 3) f1)))
+          (82 (with-top (al ah bl bh) (continue-at (fx+ pc 1) (put st (fx- sp 4) (if (and (fx= al bl) (fx= ah bh)) 0 1)) (fx- sp 3) f1)))
+          (167 (continue-at (fx+ pc 1) st (fx- sp 1) f1))
+          (173 (continue-at (fx+ pc 1) (put st sp 0) (fx+ sp 1) f1))
+          (41 (let ((ea (fx+ (i64-vec-ref st (fx- sp 1)) (i64-vec-ref code (fx+ pc 1)))))
+                (if (fx> (fx+ ea 8) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+                  (let* ((w (fxshr ea 2)) (sh (fxand ea 3)) (l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1)))
+                         (l2 (if (fx= sh 0) 0 (i32-vec-ref mem (fx+ w 2))))
+                         (lo (rd-lanes l0 l1 sh 4)) (hi (if (fx= sh 0) (fxand l1 4294967295) (rd-lanes l1 l2 sh 4))))
+                    (continue-at (fx+ pc 2) (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) f1)))))
+          (55 (let* ((ea (fx+ (i64-vec-ref st (fx- sp 3)) (i64-vec-ref code (fx+ pc 1))))
+                     (lo (i64-vec-ref st (fx- sp 2))) (hi (i64-vec-ref st (fx- sp 1))))
+                (if (fx> (fx+ ea 8) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+                  (let ((w (fxshr ea 2)) (sh (fxand ea 3)))
+                    (if (fx= sh 0) (store-at (fx+ pc 2) (fx- sp 3) (put (put mem w (s32 lo)) (fx+ w 1) (s32 hi)) f1)
+                      (let* ((l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1))) (l2 (i32-vec-ref mem (fx+ w 2)))
+                             (n0 (wr-lane-lo l0 lo sh 4)) (n1 (wr-lane-lo (wr-lane-hi l1 lo sh 4) hi sh 4)) (n2 (wr-lane-hi l2 hi sh 4)))
+                        (store-at (fx+ pc 2) (fx- sp 3) (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) f1)))))))
+          ((44 45 46 47 48 49 50 51 52 53) (run-load px code pc st sp fp mem msz f1 depth op))
+          (54 (let ((ea (fx+ (i64-vec-ref st (fx- sp 2)) (i64-vec-ref code (fx+ pc 1)))) (v (i64-vec-ref st (fx- sp 1))))
+                (if (fx> (fx+ ea 4) msz) (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+                  (store-at (fx+ pc 2) (fx- sp 2) (store-word-fast! mem ea v) f1))))
+          ((58 59 60 61 62) (run-store px code pc st sp fp mem msz f1 depth op))
+          (else (run-x px code pc st sp fp mem msz f1 depth op))))))
+
+  ;; Executes the narrow integer load instructions (opcodes 44..53) and tail-calls back to run.
+  (def- run-load ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
+                  (depth i64) (op i64)) -> RunOut
+    (let* ((ea (fx+ (i64-vec-ref st (fx- sp 1)) (i64-vec-ref code (fx+ pc 1))))
+           (w (mem-width op)))
+      (if (fx> (fx+ ea w) msz)
+        (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+        (let* ((sh (fxand ea 3))
+               (l0 (i32-vec-ref mem (fxshr ea 2)))
+               (l1 (if (fx> (fx+ sh w) 4) (i32-vec-ref mem (fx+ (fxshr ea 2) 1)) 0))
+               (raw (rd-lanes l0 l1 sh w)))
+          (case op
+            ((45 47) (continue-at (fx+ pc 2) (put st (fx- sp 1) raw) sp f1))
+            (44 (continue-at (fx+ pc 2) (put st (fx- sp 1) (sext32 raw 8)) sp f1))
+            (46 (continue-at (fx+ pc 2) (put st (fx- sp 1) (sext32 raw 16)) sp f1))
+            ((49 51 53) (continue-at (fx+ pc 2) (put (put st (fx- sp 1) raw) sp 0) (fx+ sp 1) f1))
+            (else
+             (let ((v (case op (48 (sext32 raw 8)) (50 (sext32 raw 16)) (else raw))))
+               (continue-at (fx+ pc 2) (put (put st (fx- sp 1) v) sp (if (fx>= v 2147483648) 4294967295 0))
+                 (fx+ sp 1) f1))))))))
+
+  ;; Executes the narrow integer store instructions (opcodes 58..62) and tail-calls back to run.
+  (def- run-store ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
+                   (depth i64) (op i64)) -> RunOut
+    (let* ((two (fx>= op 60))
+           (ea (fx+ (i64-vec-ref st (fx- sp (if two 3 2))) (i64-vec-ref code (fx+ pc 1))))
+           (v (i64-vec-ref st (fx- sp (if two 2 1))))
+           (w (mem-width op)))
+      (if (fx> (fx+ ea w) msz)
+        (trap st mem msz f1 "wasm: trap: out of bounds memory access")
+        (let* ((wi (fxshr ea 2))
+               (sh (fxand ea 3))
+               (l0 (i32-vec-ref mem wi))
+               (n0 (wr-lane-lo l0 v sh w)))
+          (if (fx> (fx+ sh w) 4)
+            (let ((n1 (wr-lane-hi (i32-vec-ref mem (fx+ wi 1)) v sh w)))
+              (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put (put mem wi n0) (fx+ wi 1) n1) f1))
+            (store-at (fx+ pc 2) (fx- sp (if two 3 2)) (put mem wi n0) f1))))))
+
+  ;; Second-level dispatch for the less frequent instructions.
+  (def- run-x ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (f1 i64)
+               (depth i64) (op i64)) -> RunOut
+    (cond
+        ((or (and (fx>= op 70) (fx<= op 79)) (and (fx>= op 103) (fx<= op 120))) (run-i32 px code pc st sp fp mem msz f1 depth op))
+        ((or (and (fx>= op 81) (fx<= op 90)) (and (fx>= op 121) (fx<= op 138))) (run-i64 px code pc st sp fp mem msz f1 depth op))
+        ((or (and (fx>= op 91) (fx<= op 102)) (and (fx>= op 139) (fx<= op 166))) (run-flt px code pc st sp fp mem msz f1 depth op))
+        ((or (and (fx>= op 167) (fx<= op 196)) (and (fx>= op 208) (fx<= op 215))) (run-cvt px code pc st sp fp mem msz f1 depth op))
+        (t (run-ctl px code pc st sp fp mem msz f1 depth op))))
+
+  ;; i32 comparisons and arithmetic (0x46..0x4f, 0x67..0x78).
+  (def- run-i32 ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                 (depth i64) (op i64)) -> RunOut
+    (if (and (fx>= op 103) (fx<= op 105))
+      (with-top (a)
+        (continue-at (fx+ pc 1) (put st (fx- sp 1) (case op (103 (clz32 a)) (104 (ctz32 a)) (else (popcnt32 a)))) sp
+          fuel))
+      (with-top (a b)
+        (cond
+          ((and (or (fx= op 109) (fx= op 110) (fx= op 111) (fx= op 112)) (fx= b 0))
+           (trap st mem msz fuel "wasm: trap: integer divide by zero"))
+          ((and (fx= op 109) (fx= a 2147483648) (fx= b 4294967295)) (trap st mem msz fuel "wasm: trap: integer overflow"))
+          (t
+           (continue-at (fx+ pc 1) (put st (fx- sp 2) (i32-binop op a b)) (fx- sp 1) fuel))))))
+
+  ;; i64 comparisons and arithmetic (0x51..0x5a, 0x79..0x8a).
+  (def- run-i64 ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                 (depth i64) (op i64)) -> RunOut
+    (if (and (fx>= op 121) (fx<= op 123))
+      (with-top (lo hi)
+        (let ((n (case op
+                   (121 (if (fx= hi 0) (fx+ 32 (clz32 lo)) (clz32 hi)))
+                   (122 (if (fx= lo 0) (fx+ 32 (ctz32 hi)) (ctz32 lo)))
+                   (else (fx+ (popcnt32 lo) (popcnt32 hi))))))
+          (continue-at (fx+ pc 1) (put (put st (fx- sp 2) n) (fx- sp 1) 0) sp fuel)))
+      (with-top (al ah bl bh)
+        (cond
+          ((fx<= op 90)
+           (let ((r (case op
+                      (81 (and (fx= al bl) (fx= ah bh)))
+                      (82 (not (and (fx= al bl) (fx= ah bh))))
+                      (83 (lts64 al ah bl bh))
+                      (84 (ltu64 al ah bl bh))
+                      (85 (lts64 bl bh al ah))
+                      (86 (ltu64 bl bh al ah))
+                      (87 (not (lts64 bl bh al ah)))
+                      (88 (not (ltu64 bl bh al ah)))
+                      (89 (not (lts64 al ah bl bh)))
+                      (else (not (ltu64 al ah bl bh))))))
+             (continue-at (fx+ pc 1) (put st (fx- sp 4) (if r 1 0)) (fx- sp 3) fuel)))
+          ((and (fx>= op 127) (fx<= op 130) (fx= bl 0) (fx= bh 0)) (trap st mem msz fuel "wasm: trap: integer divide by zero"))
+          ((and (fx= op 127) (fx= al 0) (fx= ah 2147483648) (fx= bl 4294967295) (fx= bh 4294967295))
+           (trap st mem msz fuel "wasm: trap: integer overflow"))
+          (t
+           (bind ((rl i64) (rh i64))
+                 (case op
+                   (124 (bind ((sl i64) (sh i64)) (values (fx+ al bl) (fx+ ah bh)) (values (fxand sl 4294967295) (fxand (fx+ sh (fxshr sl 32)) 4294967295))))
+                   (125 (let ((dl (fx- al bl))) (values (fxand dl 4294967295) (fxand (fx- (fx- ah bh) (if (fx< dl 0) 1 0)) 4294967295))))
+                   (126 (mul64 al ah bl bh))
+                   (127 (divrem-s64 al ah bl bh 0))
+                   (128 (bind ((ql i64) (qh i64) (_rl i64) (_rh i64)) (divrem-u64 al ah bl bh) (values ql qh)))
+                   (129 (divrem-s64 al ah bl bh 1))
+                   (130 (bind ((_ql i64) (_qh i64) (xl i64) (xh i64)) (divrem-u64 al ah bl bh) (values xl xh)))
+                   (131 (values (fxand al bl) (fxand ah bh)))
+                   (132 (values (fxor al bl) (fxor ah bh)))
+                   (133 (values (fxxor al bl) (fxxor ah bh)))
+                   (134 (shl64 al ah (fxand bl 63)))
+                   (135 (shr-s64 al ah (fxand bl 63)))
+                   (136 (shr-u64 al ah (fxand bl 63)))
+                   (137 (rotl64 al ah bl))
+                   (else (rotl64 al ah (fx- 64 (fxand bl 63)))))
+             (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fuel)))))))
+
+  ;; Float comparisons and arithmetic (0x5b..0x66, 0x8b..0xa6).
+  (def- run-flt ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                 (depth i64) (op i64)) -> RunOut
+    (let ((tab (px-pow2 px)))
+      (cond
+        ((fx<= op 96)
+         (with-top (a b)
+           (continue-at (fx+ pc 1) (put st (fx- sp 2) (fcmp-op (fx- op 91) (fcmp32 a b))) (fx- sp 1) fuel)))
+        ((fx<= op 102)
+         (with-top (al ah bl bh)
+           (continue-at (fx+ pc 1) (put st (fx- sp 4) (fcmp-op (fx- op 97) (fcmp64 al ah bl bh))) (fx- sp 3) fuel)))
+        ((fx<= op 145)
+         (with-top (a) (continue-at (fx+ pc 1) (put st (fx- sp 1) (f32-unop tab op a)) sp fuel)))
+        ((fx<= op 152)
+         (with-top (a b) (continue-at (fx+ pc 1) (put st (fx- sp 2) (f32-binop tab op a b)) (fx- sp 1) fuel)))
+        ((fx<= op 159)
+         (with-top (lo hi)
+           (bind ((rl i64) (rh i64)) (f64-unop tab op lo hi)
+             (continue-at (fx+ pc 1) (put (put st (fx- sp 2) rl) (fx- sp 1) rh) sp fuel))))
+        (t
+         (with-top (al ah bl bh)
+           (bind ((rl i64) (rh i64)) (f64-binop tab op al ah bl bh)
+             (continue-at (fx+ pc 1) (put (put st (fx- sp 4) rl) (fx- sp 3) rh) (fx- sp 2) fuel)))))))
+
+  ;; Trap message of a failed float-to-integer conversion status.
+  (def- cvt-msg ((status i64)) -> str
+    (if (fx= status 1) "wasm: trap: invalid conversion to integer" "wasm: trap: integer overflow (float unrepresentable in integer range)"))
+
+  ;; Conversions, sign extension and saturating truncation (0xa7..0xc4, internal 208..215).
+  (def- run-cvt ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                 (depth i64) (op i64)) -> RunOut
+    (let ((tab (px-pow2 px))
+          (n1 (fx+ pc 1)))
+      (case op
+        (172 (with-top (a) (continue-at n1 (put st sp (if (fx>= a 2147483648) 4294967295 0)) (fx+ sp 1) fuel)))
+        ((168 169 170 171 174 175 176 177 208 209 210 211 212 213 214 215)
+         (let* ((k (case op ((168 170 208 210) 0) ((169 171 209 211) 1) ((174 176 212 214) 2) (else 3)))
+                (src32 (case op ((168 169 174 175 208 209 212 213) t) (else nil)))
+                (sat (fx>= op 208))
+                (np (if src32 1 2))
+                (a (i64-vec-ref st (fx- sp np)))
+                (b (if src32 0 (i64-vec-ref st (fx- sp 1)))))
+           (bind ((lo i64) (hi i64)) (if src32 (promote-bits a) (values a b))
+             (bind ((status i64) (rl i64) (rh i64)) (f2i lo hi k sat)
+               (cond
+                 ((fx> status 0) (trap st mem msz fuel (cvt-msg status)))
+                 ((fx< k 2) (continue-at n1 (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) fuel))
+                 (t (continue-at n1 (put (put st (fx- sp np) rl) (fx+ (fx- sp np) 1) rh) (fx+ (fx- sp np) 2) fuel)))))))
+        ((178 179 183 184)
+         (let* ((a (i64-vec-ref st (fx- sp 1)))
+                (neg (and (or (fx= op 178) (fx= op 183)) (fx>= a 2147483648)))
+                (mag (if neg (fx- 4294967296 a) a)))
+           (bind ((lo i64) (hi i64)) (int-to-float mag 0 neg (if (fx< op 180) 24 53))
+             (if (fx< op 180)
+               (continue-at n1 (put st (fx- sp 1) lo) sp fuel)
+               (continue-at n1 (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fuel)))))
+        ((180 181 185 186)
+         (with-top (al ah)
+           (let ((neg (and (or (fx= op 180) (fx= op 185)) (fx>= ah 2147483648))))
+             (bind ((ml i64) (mh i64)) (if neg (neg64 al ah) (values al ah))
+               (bind ((lo i64) (hi i64)) (int-to-float ml mh neg (if (fx< op 182) 24 53))
+                 (if (fx< op 182)
+                   (continue-at n1 (put st (fx- sp 2) lo) (fx- sp 1) fuel)
+                   (continue-at n1 (put (put st (fx- sp 2) lo) (fx- sp 1) hi) sp fuel)))))))
+        (182 (with-top (lo hi) (continue-at n1 (put st (fx- sp 2) (demote-bits lo hi)) (fx- sp 1) fuel)))
+        (187 (with-top (a)
+               (bind ((lo i64) (hi i64)) (promote-bits a)
+                 (continue-at n1 (put (put st (fx- sp 1) lo) sp hi) (fx+ sp 1) fuel))))
+        (192 (with-top (a) (continue-at n1 (put st (fx- sp 1) (sext32 a 8)) sp fuel)))
+        (193 (with-top (a) (continue-at n1 (put st (fx- sp 1) (sext32 a 16)) sp fuel)))
+        ((194 195 196)
+         (let* ((a (i64-vec-ref st (fx- sp 2)))
+                (lo (case op (194 (sext32 a 8)) (195 (sext32 a 16)) (else a))))
+           (continue-at n1 (put (put st (fx- sp 2) lo) (fx- sp 1) (if (fx>= lo 2147483648) 4294967295 0)) sp fuel)))
+        (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op)))))))
+
+  ;; Returns from the frame at fp: the nres result slots move to fp, for one more unit of fuel per 64 slots, and
+  ;; execution resumes at the saved pc (a negative pc ends the invocation).
+  (def- do-return ((px Px) (code i64-vec) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
+                   (nres i64) (nls i64)) -> RunOut
+    (let ((ret (i64-vec-ref st (fx+ fp nls)))
+          (cfp (i64-vec-ref st (fx+ fp (fx+ nls 1))))
+          (cost (fxshr nres 6)))
+      (if (fx< fuel cost)
+        (trap st mem msz fuel "wasm: out of fuel")
+        (let* ((src (fx- sp nres))
+               ((results !i64-vec) (case nres
+                                     (0 st)
+                                     (1 (put st fp (i64-vec-ref st src)))
+                                     (else (move-slots st src fp nres))))
+               (left (fx- fuel cost)))
+          (if (fx< ret 0) (halt results mem msz left 0 "" fp nres)
+            (run px code ret results (fx+ fp nres) cfp mem msz left (fx- depth 1)))))))
+
+  ;; Calls function f whose arguments end at sp, returning to ret (a host import runs immediately). Zeroing a defined
+  ;; callee's declared locals, or passing a host import its argument and result slots, costs one more unit of fuel per
+  ;; 64 slots, so a call cannot zero a huge frame or marshal a huge signature for one unit.
+  (def- do-call ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                 (depth i64) (f i64) (tail bool)) -> RunOut
+    (let* ((c (px-c px)) (fs (wcomp-frames c)) (i (fxshl f 2)) (entry (i64-vec-ref fs i)))
+      (if (fx< entry 0)
+        (let ((hcost (host-cost c f)))
+          (if (fx< fuel hcost)
+            (trap st mem msz fuel "wasm: out of fuel")
+            (host-args px code ret st sp fp mem msz (fx- fuel hcost) depth f tail (ftype-params (func-type (px-m px) f))
+              (fx- sp (i64-vec-ref fs (fx+ i 1))) nil)))
+        (let* ((nps (i64-vec-ref fs (fx+ i 1)))
+               (nls (i64-vec-ref fs (fx+ i 2)))
+               (nfp (fx- sp nps))
+               (top (fx+ nfp (i64-vec-ref fs (fx+ i 3))))
+               (zcost (fxshr (fx- nls nps) 6)))
+          (cond
+            ((fx>= depth (px-maxdepth px)) (trap st mem msz fuel "wasm: call stack exhausted"))
+            ((fx< fuel zcost) (trap st mem msz fuel "wasm: out of fuel"))
+            ((fx> top (len st))
+             (if (fx> top (px-maxslots px))
+               (trap st mem msz fuel "wasm: call stack exhausted")
+               (do-call px code ret (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f tail)))
+            (t (run px code entry (frame-init st nfp nps nls ret fp) (fx+ nfp (fx+ nls 2)) nfp mem msz
+                 (fx- fuel zcost) (fx+ depth 1))))))))
+
+  ;; Tail call of f from the frame at fp (cur-nls local slots): the arguments replace the frame, which keeps its
+  ;; return pc and caller; a host callee's results (not counted by validation) get stack room first. Moving the
+  ;; arguments and zeroing a defined callee's locals costs one more unit of fuel per 64 slots of its frame, and a host
+  ;; callee costs what a call to it does.
+  (def- do-tail ((px Px) (code i64-vec) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
+                 (f i64) (cur-nls i64)) -> RunOut
+    (let* ((c (px-c px)) (fs (wcomp-frames c)) (i (fxshl f 2)) (entry (i64-vec-ref fs i))
+           (ret (i64-vec-ref st (fx+ fp cur-nls)))
+           (cfp (i64-vec-ref st (fx+ fp (fx+ cur-nls 1)))))
+      (if (fx< entry 0)
+        (let* ((base (fx- sp (i64-vec-ref fs (fx+ i 1))))
+               (top (fx+ base (i64-vec-ref (wcomp-fnrs c) f)))
+               (hcost (host-cost c f)))
+          (cond
+            ((fx> top (px-maxslots px)) (trap st mem msz fuel "wasm: call stack exhausted"))
+            ((fx< fuel hcost) (trap st mem msz fuel "wasm: out of fuel"))
+            ((fx> top (len st)) (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls))
+            (t (host-args px code (fxor (fxshl cur-nls 1) 1) st sp fp mem msz (fx- fuel hcost) depth f t
+                 (ftype-params (func-type (px-m px) f)) base nil))))
+        (let* ((nps (i64-vec-ref fs (fx+ i 1)))
+               (nls (i64-vec-ref fs (fx+ i 2)))
+               (top (fx+ fp (i64-vec-ref fs (fx+ i 3))))
+               (zcost (fxshr nls 6)))
+          (cond
+            ((fx< fuel zcost) (trap st mem msz fuel "wasm: out of fuel"))
+            ((fx> top (len st))
+             (if (fx> top (px-maxslots px))
+               (trap st mem msz fuel "wasm: call stack exhausted")
+               (do-tail px code (grow-st st top (px-maxslots px)) sp fp mem msz fuel depth f cur-nls)))
+            (t (let (((moved !i64-vec) (move-slots st (fx- sp nps) fp nps)))
+                 (continue-at entry
+                   (if (fx= cur-nls nls)
+                     (if (fx= nps nls) moved (zero-slots moved (fx+ fp nps) (fx+ fp nls)))
+                     (frame-init moved fp nps nls ret cfp))
+                   (fx+ fp (fx+ nls 2)) (fx- fuel zcost)))))))))
+
+  ;; Wasm value of up to four slot words (words past the type's slot count are ignored).
+  (def- slot-val ((t i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> WasmVal
+    (case t (127 (WI32 (s32 w0))) (126 (WI64 w0 w1)) (125 (WF32 w0)) (124 (WF64 w0 w1)) (else (WV128 w0 w1 w2 w3))))
+
+  ;; Extra fuel of a call to host import f: one unit per 64 of the argument and result slots it reads into values and
+  ;; writes back.
+  (def- host-cost ((c WComp) (f i64)) -> i64
+    (fxshr (fx+ (i64-vec-ref (wcomp-frames c) (fx+ (fxshl f 2) 1)) (i64-vec-ref (wcomp-fnrs c) f)) 6))
+
+  ;; Reads host-call arguments of types ts from slot pos, then invokes import f (tail: ret encodes 2*nls+1); results
+  ;; that would pass the end of the value stack trap.
+  (def- host-args ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                   (depth i64) (f i64) (tail bool) (ts (list i64)) (pos i64) (acc (list WasmVal))) -> RunOut
+    (if (null ts)
+      (let* ((nps (i64-vec-ref (wcomp-frames (px-c px)) (fx+ (fxshl f 2) 1)))
+             (res ((at (px-hosts px) f) (reverse acc))))
+        (match res
+          ((r/Err e) (trap st mem msz fuel (cat "wasm: host: " e)))
+          ((r/Ok vals)
+           (cond
+             ((not (vals-match (ftype-results (func-type (px-m px) f)) vals)) (trap st mem msz fuel "wasm: host: result type mismatch"))
+             ((fx> (fx+ (fx- sp nps) (i64-vec-ref (wcomp-fnrs (px-c px)) f)) (len st)) (trap st mem msz fuel "wasm: call stack exhausted"))
+             (t (host-push px code ret st (fx- sp nps) fp mem msz fuel depth f tail vals))))))
+      (let* ((t (car ts))
+             (n (tslots t))
+             (w0 (i64-vec-ref st pos))
+             (w1 (if (fx>= n 2) (i64-vec-ref st (fx+ pos 1)) 0))
+             (w2 (if (fx>= n 4) (i64-vec-ref st (fx+ pos 2)) 0))
+             (w3 (if (fx>= n 4) (i64-vec-ref st (fx+ pos 3)) 0))
+             (v (slot-val t w0 w1 w2 w3)))
+        (host-args px code ret st sp fp mem msz fuel depth f tail (cdr ts) (fx+ pos (tslots t)) (cons v acc)))))
+
+  ;; True when host results match the expected result types.
+  (def- vals-match ((ts (list i64)) (vs (list WasmVal))) -> bool
+    (cond
+      ((null ts) (null vs))
+      ((null vs) nil)
+      ((fx= (car ts) (wasm-val-type (car vs))) (vals-match (cdr ts) (cdr vs)))
+      (t nil)))
+
+  ;; Value type code of a Wasm value.
+  (def- wasm-val-type ((v WasmVal)) -> i64
+    (match v ((WI32 _) 127) ((WI64 _ _) 126) ((WF32 _) 125) ((WF64 _ _) 124) ((WV128 _ _ _ _) 123)))
+
+  ;; Pushes host results from sp, then continues after the call (or returns, for a tail call).
+  (def- host-push ((px Px) (code i64-vec) (ret i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                   (depth i64) (f i64) (tail bool) (vals (list WasmVal))) -> RunOut
+    (if (null vals)
+      (if tail
+        (do-return px code st sp fp mem msz fuel depth (i64-vec-ref (wcomp-fnrs (px-c px)) f) (fxshr ret 1))
+        (continue-at ret st sp fuel))
+      (let ((v (car vals)))
+        (host-push px code ret (put-val st sp v) (fx+ sp (tslots (wasm-val-type v))) fp mem msz fuel depth f tail
+          (cdr vals)))))
+
+  ;; Writes the u32 words of v into slots from p (one for i32 and f32, two for i64 and f64, four for v128).
+  (def- put-val ((st !i64-vec) (p i64) (v WasmVal)) -> !i64-vec
+    (match v
+      ((WI32 x) (put st p (fxand x 4294967295)))
+      ((WF32 b) (put st p (fxand b 4294967295)))
+      ((WI64 lo hi) (put (put st p (fxand lo 4294967295)) (fx+ p 1) (fxand hi 4294967295)))
+      ((WF64 lo hi) (put (put st p (fxand lo 4294967295)) (fx+ p 1) (fxand hi 4294967295)))
+      ((WV128 w0 w1 w2 w3) (put4 st p w0 w1 w2 w3))))
+
+  ;; Defined function containing code position p (binary search over entry pcs of functions lo..hi-1).
+  (def- func-of-pc ((c WComp) (p i64) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx> (i64-vec-ref (wcomp-frames c) (fxshl mid 2)) p) (func-of-pc c p lo mid) (func-of-pc c p mid hi)))))
+
+  ;; Innermost exception region of function f containing p, or -1: a binary search of the function's boundary table for
+  ;; the last boundary at or before p (O(log n) however many regions the function holds).
+  (def- region-at ((c WComp) (f i64) (p i64)) -> i64
+    (let ((lo (at (wcomp-bfirst c) f)))
+      (bound-search (wcomp-bnd c) p lo (fx+ lo (at (wcomp-bcount c) f)) -1)))
+
+  ;; Region of the last boundary pair in [lo, hi) whose pc is at most p (best: the answer found so far).
+  (def- bound-search ((bnd i64-vec) (p i64) (lo i64) (hi i64) (best i64)) -> i64
+    (if (fx>= lo hi)
+      best
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx<= (at bnd (fxshl mid 1)) p)
+          (bound-search bnd p (fx+ mid 1) hi (at bnd (fx+ (fxshl mid 1) 1)))
+          (bound-search bnd p lo mid best)))))
+
+  ;; Handler of region r for tag: its first catch clause naming tag, else its catch_all (always the last clause), else
+  ;; -1. An index lookup, so a try with many catch clauses costs a throw no scan.
+  (def- find-handler ((c WComp) (r i64) (tag i64)) -> i64
+    (let ((h (get-or (wcomp-hmap c) (fx+ (fxshl r 32) tag) -1))
+          (last (fx- (fx+ (at (wcomp-hfirst c) r) (at (wcomp-hcount c) r)) 1)))
+      (cond
+        ((fx>= h 0) h)
+        ((and (fx> (at (wcomp-hcount c) r) 0) (fx< (at (wcomp-htag c) last) 0)) last)
+        (t -1))))
+
+  ;; Searches for a handler of an exception thrown at p in the frame at fp (payload of np slots at src).
+  (def- exn-throw ((px Px) (code i64-vec) (st !i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64)
+                   (tag i64) (src i64) (np i64) (p i64)) -> RunOut
+    (let* ((c (px-c px))
+           (f (func-of-pc c p (wasmmodule-nfimp (px-m px)) (fxshr (len (wcomp-frames c)) 2))))
+      (exn-region px code st fp mem msz fuel depth tag src np f (region-at c f p))))
+
+  ;; Tries region r of function f, then its successor; with no region left the exception unwinds to the caller. Each
+  ;; region passed without a handler and each frame unwound costs one unit of fuel, and a handler pays one unit per 64
+  ;; payload slots it copies, so a throw through deep try nests or a rethrow loop stays bounded. A handler record that
+  ;; would pass the end of the value stack traps instead of writing out of bounds.
+  (def- exn-region ((px Px) (code i64-vec) (st !i64-vec) (fp i64) (mem !i32-vec) (msz i64) (fuel i64) (depth i64) (tag i64)
+                    (src i64) (np i64) (f i64) (r i64)) -> RunOut
+    (let ((c (px-c px)))
+      (if (fx< r 0)
+        (let* ((nls (i64-vec-ref (wcomp-frames c) (fx+ (fxshl f 2) 2)))
+               (ret (i64-vec-ref st (fx+ fp nls)))
+               (cfp (i64-vec-ref st (fx+ fp (fx+ nls 1)))))
+          (cond
+            ((fx< ret 0) (trap st mem msz fuel "wasm: uncaught exception"))
+            ((fx<= fuel 0) (trap st mem msz fuel "wasm: out of fuel"))
+            (t (exn-throw px code st cfp mem msz (fx- fuel 1) (fx- depth 1) tag src np (fx- ret 1)))))
+        (let ((h (if (fx= (at (wcomp-rkind c) r) 1) -1 (find-handler c r tag))))
+          (cond
+            ((and (fx< h 0) (fx<= fuel 0)) (trap st mem msz fuel "wasm: out of fuel"))
+            ((fx< h 0) (exn-region px code st fp mem msz (fx- fuel 1) depth tag src np f (at (wcomp-rnext c) r)))
+            (t
+             (let* ((dst (fx+ fp (at (wcomp-rheight c) r)))
+                    (hid (wcomp-hid c))
+                    (catch-tag (fx>= (at (wcomp-htag c) h) 0))
+                    (mcost (fxshr (if catch-tag (fx* 2 np) np) 6)))
+               (cond
+                 ((fx> (fx+ (fx+ dst hid) (if catch-tag np 0)) (len st)) (trap st mem msz fuel "wasm: call stack exhausted"))
+                 ((fx< fuel mcost) (trap st mem msz fuel "wasm: out of fuel"))
+                 (t
+                  (let* (((st1 !i64-vec) (move-slots st src (fx+ dst 1) np))
+                         ((st2 !i64-vec) (if catch-tag (move-slots st1 (fx+ dst 1) (fx+ dst hid) np) st1)))
+                    (continue-at (at (wcomp-hpc c) h) (put st2 dst tag) (fx+ (fx+ dst hid) (if catch-tag np 0))
+                      (fx- fuel mcost))))))))))))
+
+  ;; Control, call, exception, memory-size and bulk-memory instructions.
+  (def- run-ctl ((px Px) (code i64-vec) (pc i64) (st !i64-vec) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
+                 (depth i64) (op i64)) -> RunOut
+    (case op
+      (0 (trap st mem msz fuel "wasm: trap: unreachable"))
+      (7 (let* ((n (i64-vec-ref code (fx+ pc 1)))
+                (idx (i64-vec-ref st (fx- sp 1)))
+                (e (fx+ (fx+ pc 4) (fx* 3 (if (fx< idx n) idx n))))
+                (tgt (i64-vec-ref code e))
+                (keep (i64-vec-ref code (fx+ e 1)))
+                (dst (fx+ fp (i64-vec-ref code (fx+ e 2)))))
+           (cond
+             ((fx< tgt 0) (do-return px code st (fx- sp 1) fp mem msz fuel depth (i64-vec-ref code (fx+ pc 2)) (i64-vec-ref code (fx+ pc 3))))
+             ((fx< fuel (fxshr keep 6)) (trap st mem msz fuel "wasm: out of fuel"))
+             (t (continue-at tgt (move-slots st (fx- (fx- sp 1) keep) dst keep) (fx+ dst keep)
+                  (fx- fuel (fxshr keep 6)))))))
+      (8
+        (let* ((tag (i64-vec-ref code (fx+ pc 1)))
+               (np (at (wcomp-tagslots (px-c px)) tag)))
+          (exn-throw px code st fp mem msz fuel depth tag (fx- sp np) np pc)))
+      (9 (let* ((hp (fx+ fp (i64-vec-ref code (fx+ pc 1))))
+                (tag (i64-vec-ref st hp)))
+           (exn-throw px code st fp mem msz fuel depth tag (fx+ hp 1) (at (wcomp-tagslots (px-c px)) tag) pc)))
+      ((12 14)
+       (let* ((idx (i64-vec-ref st (fx- sp 1)))
+              (tab (at (px-tabs px) (i64-vec-ref code (fx+ pc 2)))))
+         (if (fx>= idx (len tab)) (trap st mem msz fuel "wasm: trap: undefined element")
+           (let ((callee (i64-vec-ref tab idx)))
+             (cond
+               ((fx< callee 0) (trap st mem msz fuel "wasm: trap: uninitialized element"))
+               ((not (fx= (i64-vec-ref (wcomp-fcanon (px-c px)) callee) (i64-vec-ref code (fx+ pc 1))))
+                (trap st mem msz fuel "wasm: trap: indirect call type mismatch"))
+               ((fx= op 12) (do-call px code (fx+ pc 3) st (fx- sp 1) fp mem msz fuel depth callee nil))
+               (t (do-tail px code st (fx- sp 1) fp mem msz fuel depth callee (i64-vec-ref code (fx+ pc 3)))))))))
+      (13 (do-tail px code st sp fp mem msz fuel depth (i64-vec-ref code (fx+ pc 1)) (i64-vec-ref code (fx+ pc 2))))
+      (16 (let ((c (i64-vec-ref st (fx- sp 1)))
+                (n (i64-vec-ref code (fx+ pc 1))))
+            (cond
+              ((fx= n 1)
+               (let ((v (if (fx= c 0) (i64-vec-ref st (fx- sp 2)) (i64-vec-ref st (fx- sp 3)))))
+                 (continue-at (fx+ pc 2) (put st (fx- sp 3) v) (fx- sp 2) fuel)))
+              ((fx= n 2)
+               (let ((lo (if (fx= c 0) (i64-vec-ref st (fx- sp 3)) (i64-vec-ref st (fx- sp 5))))
+                     (hi (if (fx= c 0) (i64-vec-ref st (fx- sp 2)) (i64-vec-ref st (fx- sp 4)))))
+                 (continue-at (fx+ pc 2) (put (put st (fx- sp 5) lo) (fx- sp 4) hi) (fx- sp 3) fuel)))
+              (t (let ((a (fx- (fx- sp 1) (fx* 2 n))))
+                   (continue-at (fx+ pc 2) (if (fx= c 0) (move-slots st (fx+ a n) a n) st) (fx- (fx- sp 1) n) fuel))))))
+      (17 (let ((dst (fx+ fp (i64-vec-ref code (fx+ pc 2))))
+                (keep (i64-vec-ref code (fx+ pc 1))))
+            (if (fx< fuel (fxshr keep 6))
+              (trap st mem msz fuel "wasm: out of fuel")
+              (continue-at (fx+ pc 3) (move-slots st (fx- sp keep) dst keep) (fx+ dst keep) (fx- fuel (fxshr keep 6))))))
+      (18 (if (fx= (i64-vec-ref st (fx- sp 1)) 0)
+            (continue-at (fx+ pc 3) st (fx- sp 1) fuel)
+            (do-return px code st (fx- sp 1) fp mem msz fuel depth (i64-vec-ref code (fx+ pc 1)) (i64-vec-ref code (fx+ pc 2)))))
+      (63 (continue-at (fx+ pc 1) (put st sp (fxshr msz 16)) (fx+ sp 1) fuel))
+      (64 (let* ((n (i64-vec-ref st (fx- sp 1)))
+                 (old (fxshr msz 16))
+                 (new (fx+ old n)))
+            (if (fx> new (px-maxpages px))
+              (continue-at (fx+ pc 1) (put st (fx- sp 1) 4294967295) sp fuel)
+              (let ((lanes (fxshl new 14)))
+                (if (fx<= lanes (len mem))
+                  (run px code (fx+ pc 1) (put st (fx- sp 1) old) sp fp mem (fxshl new 16) fuel depth)
+                  (let* ((cap (fxshl (px-maxpages px) 14))
+                         (dbl (fx* 2 (len mem)))
+                         (want (if (fx> dbl lanes) dbl lanes)))
+                    (run px code (fx+ pc 1) (put st (fx- sp 1) old) sp fp (grow-mem mem (if (fx> want cap) cap want) (fxshr msz 2))
+                      (fxshl new 16) fuel depth)))))))
+      ((216 218 219)
+       (with-top (d s n)
+         (let ((cost (fxshr n 6)))
+           (case op
+             (216 (let* ((seg (i64-vec-ref code (fx+ pc 1)))
+                         (dd (wcomp-ngslots (px-c px)))
+                         (wd (at (wasmmodule-datas (px-m px)) seg))
+                         (slen (if (fx= (i64-vec-ref st (fx+ dd seg)) 0) (wdata-len wd) 0)))
+                    (cond
+                      ((or (fx> (fx+ s n) slen) (fx> (fx+ d n) msz))
+                       (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                      ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                      (t (store-at (fx+ pc 2) (fx- sp 3)
+                           (init-mem mem d (wasmmodule-bytes (px-m px)) (fx+ (wdata-start wd) s) n) (fx- fuel cost))))))
+             (218 (cond
+                    ((or (fx> (fx+ s n) msz) (fx> (fx+ d n) msz))
+                     (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                    ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                    (t (store-at (fx+ pc 1) (fx- sp 3) (if (fx<= d s) (copy-up mem d s n) (copy-down mem d s n))
+                         (fx- fuel cost)))))
+             (else (cond
+                     ((fx> (fx+ d n) msz) (trap st mem msz fuel "wasm: trap: out of bounds memory access"))
+                     ((fx< fuel cost) (trap st mem msz fuel "wasm: out of fuel"))
+                     (t (store-at (fx+ pc 1) (fx- sp 3) (fill-mem mem d (fxand s 255) n) (fx- fuel cost)))))))))
+      (217 (continue-at (fx+ pc 2) (put st (fx+ (wcomp-ngslots (px-c px)) (i64-vec-ref code (fx+ pc 1))) 1) sp fuel))
+      (220 (continue-at (fx+ pc 2) (move-slots st (fx+ fp (i64-vec-ref code (fx+ pc 1))) sp 4) (fx+ sp 4) fuel))
+      (221 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (i64-vec-ref code (fx+ pc 1))) 4) (fx- sp 4) fuel))
+      (222 (continue-at (fx+ pc 2) (move-slots st (fx- sp 4) (fx+ fp (i64-vec-ref code (fx+ pc 1))) 4) sp fuel))
+      (223 (let ((ea (fx+ (i64-vec-ref st (fx- sp 1)) (i64-vec-ref code (fx+ pc 1)))))
+             (if (fx> (fx+ ea 16) msz)
+               (trap st mem msz fuel "wasm: trap: out of bounds memory access")
+               (let* ((w (fxshr ea 2))
+                      (sh (fxand ea 3))
+                      (l0 (i32-vec-ref mem w))
+                      (l1 (i32-vec-ref mem (fx+ w 1)))
+                      (l2 (i32-vec-ref mem (fx+ w 2)))
+                      (l3 (i32-vec-ref mem (fx+ w 3)))
+                      (l4 (if (fx= sh 0) 0 (i32-vec-ref mem (fx+ w 4)))))
+                 (continue-at (fx+ pc 2)
+                   (put4 st (fx- sp 1) (rd-lanes l0 l1 sh 4) (rd-lanes l1 l2 sh 4) (rd-lanes l2 l3 sh 4)
+                     (rd-lanes l3 l4 sh 4)) (fx+ sp 3) fuel)))))
+      (224 (let* ((ea (fx+ (i64-vec-ref st (fx- sp 5)) (i64-vec-ref code (fx+ pc 1))))
+                  (v0 (i64-vec-ref st (fx- sp 4)))
+                  (v1 (i64-vec-ref st (fx- sp 3)))
+                  (v2 (i64-vec-ref st (fx- sp 2)))
+                  (v3 (i64-vec-ref st (fx- sp 1))))
+             (if (fx> (fx+ ea 16) msz)
+               (trap st mem msz fuel "wasm: trap: out of bounds memory access")
+               (let ((w (fxshr ea 2))
+                     (sh (fxand ea 3)))
+                 (if (fx= sh 0)
+                   (store-at (fx+ pc 2) (fx- sp 5)
+                     (put (put (put (put mem w (s32 v0)) (fx+ w 1) (s32 v1)) (fx+ w 2) (s32 v2)) (fx+ w 3) (s32 v3))
+                     fuel)
+                   (let* ((n0 (wr-lane-lo (i32-vec-ref mem w) v0 sh 4))
+                          (n1 (wr-lane-lo (wr-lane-hi (i32-vec-ref mem (fx+ w 1)) v0 sh 4) v1 sh 4))
+                          (n2 (wr-lane-lo (wr-lane-hi (i32-vec-ref mem (fx+ w 2)) v1 sh 4) v2 sh 4))
+                          (n3 (wr-lane-lo (wr-lane-hi (i32-vec-ref mem (fx+ w 3)) v2 sh 4) v3 sh 4))
+                          (n4 (wr-lane-hi (i32-vec-ref mem (fx+ w 4)) v3 sh 4)))
+                     (store-at (fx+ pc 2) (fx- sp 5)
+                       (put (put (put (put (put mem w n0) (fx+ w 1) n1) (fx+ w 2) n2) (fx+ w 3) n3) (fx+ w 4) n4) fuel)))))))
+      (225 (let ((w0 (i64-vec-ref code (fx+ pc 1)))
+                 (w1 (i64-vec-ref code (fx+ pc 2)))
+                 (w2 (i64-vec-ref code (fx+ pc 3)))
+                 (w3 (i64-vec-ref code (fx+ pc 4))))
+             (continue-at (fx+ pc 5) (put4 st sp w0 w1 w2 w3) (fx+ sp 4) fuel)))
+      (else (trap st mem msz fuel (cat "wasm: internal: bad opcode " (str op))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Instantiation and invocation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Evaluates the validated constant expression read from the module bytes s at p (-1: empty) to its (lo hi) words;
+  ;; vals maps global slots to their words.
+  (def- cexpr-eval ((s str) (p i64) (gslot i64-vec) (gvt i64-vec) (vals (map i64 i64)) (st (list i64))) -> (values i64 i64)
+    (bind ((ci CI) (q i64)) (if (fx< p 0) (values (COp 11) 0) (rd-ci s p (len s)))
+      (match ci
+        ((CNum _vt lo hi) (cexpr-eval s q gslot gvt vals (cons hi (cons lo st))))
+        ((CGet g)
+         (let ((o (at gslot g)))
+           (cexpr-eval s q gslot gvt vals
+             (cons (if (fx= (tslots (at gvt g)) 2) (get-or vals (fx+ o 1) 0) 0) (cons (get-or vals o 0) st)))))
+        ((CNull) (cexpr-eval s q gslot gvt vals (cons 0 (cons -1 st))))
+        ((CFunc f) (cexpr-eval s q gslot gvt vals (cons 0 (cons f st))))
+        ((COp op)
+         (if (fx= op 11)
+           (if (and (pairp st) (pairp (cdr st))) (values (car (cdr st)) (car st)) (values 0 0))
+           (bind ((rl i64) (rh i64)) (cexpr-op op (car (cdr (cdr (cdr st)))) (car (cdr (cdr st))) (car (cdr st)) (car st))
+             (cexpr-eval s q gslot gvt vals (cons rh (cons rl (cdr (cdr (cdr (cdr st)))))))))))))
+
+  ;; Initial slot values of the defined globals (imports are rejected before this runs).
+  (def- init-globals ((m WasmModule) (c WComp) (gvt i64-vec) (i i64) (vals (map i64 i64))) -> (map i64 i64)
+    (if (fx>= i (len (wasmmodule-globals m)))
+      vals
+      (let* ((g (at (wasmmodule-globals m) i))
+             (o (at (wcomp-gslot c) i)))
+        (bind ((lo i64) (hi i64)) (cexpr-eval (wasmmodule-bytes m) (wglobal-init g) (wcomp-gslot c) gvt vals nil)
+          (init-globals m c gvt (fx+ i 1) (if (fx= (tslots (wglobal-vt g)) 2) (put (put vals o lo) (fx+ o 1) hi) (put vals o lo)))))))
+
+  ;; Fills global slots and data-dropped flags (active segments start dropped) into a state vector.
+  (def- fill-state ((st !i64-vec) (vals (map i64 i64)) (i i64) (ng i64) (m WasmModule)) -> !i64-vec
+    (cond
+      ((fx< i ng) (fill-state (put st i (get-or vals i 0)) vals (fx+ i 1) ng m))
+      ((fx< i (len st))
+       (fill-state (put st i (if (fx= (wdata-mode (at (wasmmodule-datas m) (fx- i ng))) 0) 1 0)) vals (fx+ i 1) ng m))
+      (t st)))
+
+  ;; Host functions of the function imports in order, or the first missing import name.
+  (def- link-hosts ((ims (list WImport)) (hosts (map str HostFn)) (acc (list HostFn))) -> (values (list HostFn) str)
+    (cond
+      ((null ims) (values (reverse acc) ""))
+      ((not (fx= (wimport-kind (car ims)) 0))
+       (values nil (cat "wasm: unsupported import kind for " (wimport-module (car ims)) "." (wimport-name (car ims)))))
+      (t (let ((key (cat (wimport-module (car ims)) "." (wimport-name (car ims)))))
+           (if (has hosts key)
+             (link-hosts (cdr ims) hosts (cons (get hosts key) acc))
+             (values nil (cat "wasm: unknown import " key)))))))
+
+  ;; Writes the function indices of n element items (read from the module bytes s at p) into a table from offset o.
+  (def- fill-table ((tab !i64-vec) (o i64) (s str) (p i64) (n i64) (exprs bool)) -> !i64-vec
+    (if (fx= n 0)
+      tab
+      (bind ((f i64) (q i64)) (rd-elem-item s p (len s) exprs)
+        (fill-table (put tab o f) (fx+ o 1) s q (fx- n 1) exprs))))
+
+  ;; Tables after applying the active element segments, each table allocated once and filled in place, so the cost is
+  ;; linear in the table sizes plus the segment lengths (an out-of-bounds segment fails instantiation).
+  (def- init-tables ((m WasmModule) (c WComp) (gvt i64-vec) (vals (map i64 i64))) -> (values (vec i64-vec) str)
+    (init-table m c gvt vals (segs-by-table m (fx- (len (wasmmodule-elems m)) 1) (map)) 0 nil))
+
+  ;; Active element segment indices of each table, in segment order (built from the last segment down).
+  (def- segs-by-table ((m WasmModule) (i i64) (acc (map i64 (list i64)))) -> (map i64 (list i64))
+    (if (fx< i 0)
+      acc
+      (let ((el (at (wasmmodule-elems m) i)))
+        (segs-by-table m (fx- i 1)
+          (if (fx= (welem-mode el) 0) (put acc (welem-table el) (cons i (get-or acc (welem-table el) nil))) acc)))))
+
+  ;; Builds table ti and the tables after it (done holds the finished tables, newest first).
+  (def- init-table ((m WasmModule) (c WComp) (gvt i64-vec) (vals (map i64 i64)) (by (map i64 (list i64))) (ti i64)
+                    (done (list i64-vec))) -> (values (vec i64-vec) str)
+    (if (fx>= ti (len (wasmmodule-tables m)))
+      (values (apply vec (reverse done)) "")
+      (let (((tab !i64-vec) (i64-vec-make (wlimits-min (at (wasmmodule-tables m) ti)) -1)))
+        (fill-segs m c gvt vals by ti done (get-or by ti nil) tab))))
+
+  ;; Applies segments segs to table ti in place, then moves on to the next table.
+  (def- fill-segs ((m WasmModule) (c WComp) (gvt i64-vec) (vals (map i64 i64)) (by (map i64 (list i64))) (ti i64)
+                   (done (list i64-vec)) (segs (list i64)) (tab !i64-vec)) -> (values (vec i64-vec) str)
+    (if (null segs)
+      (init-table m c gvt vals by (fx+ ti 1) (cons (frozen-table tab) done))
+      (let ((el (at (wasmmodule-elems m) (car segs))))
+        (bind ((off i64) (_hi i64)) (cexpr-eval (wasmmodule-bytes m) (welem-offset el) (wcomp-gslot c) gvt vals nil)
+          (if (fx> (fx+ off (welem-count el)) (len tab))
+            (values (apply vec (reverse done)) "wasm: trap: out of bounds table access")
+            (fill-segs m c gvt vals by ti done (cdr segs)
+              (fill-table tab off (wasmmodule-bytes m) (welem-start el) (welem-count el) (welem-exprs el))))))))
+
+  ;; A finished table as an ordinary (shareable) vector.
+  (def- frozen-table ((tab i64-vec)) -> i64-vec
+    tab)
+
+  ;; True when the combined minimum size of all tables exceeds the instantiation cap.
+  (def- tables-too-big ((m WasmModule) (i i64) (tot i64) (cap i64)) -> bool
+    (if (fx>= i (len (wasmmodule-tables m)))
+      nil
+      (let ((mn (wlimits-min (at (wasmmodule-tables m) i))))
+        (if (fx> mn (fx- cap tot)) t (tables-too-big m (fx+ i 1) (fx+ tot mn) cap)))))
+
+  ;; Memory after copying active data segments from index i, or a negative error marker in the size.
+  (def- init-datas ((m WasmModule) (c WComp) (gvt i64-vec) (vals (map i64 i64)) (mem !i32-vec) (msz i64) (i i64)) -> !i32-vec
+    (if (fx>= i (len (wasmmodule-datas m)))
+      mem
+      (let ((d (at (wasmmodule-datas m) i)))
+        (if (not (fx= (wdata-mode d) 0))
+          (init-datas m c gvt vals mem msz (fx+ i 1))
+          (bind ((off i64) (_hi i64)) (cexpr-eval (wasmmodule-bytes m) (wdata-offset d) (wcomp-gslot c) gvt vals nil)
+            (init-datas m c gvt vals (init-mem mem off (wasmmodule-bytes m) (wdata-start d) (wdata-len d)) msz (fx+ i 1)))))))
+
+  ;; True when every active data segment fits in a memory of msz bytes.
+  (def- datas-fit ((m WasmModule) (c WComp) (gvt i64-vec) (vals (map i64 i64)) (msz i64) (i i64)) -> bool
+    (if (fx>= i (len (wasmmodule-datas m)))
+      t
+      (let ((d (at (wasmmodule-datas m) i)))
+        (if (not (fx= (wdata-mode d) 0))
+          (datas-fit m c gvt vals msz (fx+ i 1))
+          (bind ((off i64) (_hi i64)) (cexpr-eval (wasmmodule-bytes m) (wdata-offset d) (wcomp-gslot c) gvt vals nil)
+            (and (fx<= (fx+ off (wdata-len d)) msz) (datas-fit m c gvt vals msz (fx+ i 1))))))))
+
+  ;; Instantiates a module (validating it first when needed): links host imports by "module.field", builds
+  ;; globals, tables and memory, applies segments and runs the start function.
+  (def wasm-instantiate ((m0 WasmModule) (hosts (map str HostFn))) -> (r/Result WasmInstance str)
+    (match (wasm-validate m0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok m) (instantiate-checked m hosts))))
+
+  ;; Instantiation of a validated module.
+  (def- instantiate-checked ((m WasmModule) (hosts (map str HostFn))) -> (r/Result WasmInstance str)
+    (let* ((cfg (wasmmodule-cfg m))
+           (c (wasmmodule-comp m))
+           (nmem (len (wasmmodule-mems m))))
+      (bind ((hl (list HostFn)) (herr str)) (link-hosts (vec-to-list (wasmmodule-imports m) 0 nil) hosts nil)
+        (cond
+          ((null c) (r/Err "wasm: internal: module not compiled"))
+          ((fx> (len herr) 0) (r/Err herr))
+          ((tables-too-big m 0 0 (wasmconfig-max-table cfg)) (r/Err "wasm: table size exceeds max-table"))
+          ((and (fx> nmem 0) (fx> (wlimits-min (at (wasmmodule-mems m) 0)) (wasmconfig-max-pages cfg)))
+           (r/Err "wasm: memory size exceeds max-pages"))
+          (t
+           (let* ((gvt (i64-vec-from-list (global-vts (wasmmodule-globals m) 0 nil)))
+                  (vals (init-globals m c gvt 0 (map)))
+                  (ng (wcomp-ngslots c))
+                  ((st0 !i64-vec) (i64-vec-make (fx+ ng (len (wasmmodule-datas m))) 0))
+                  (gstate (fill-state st0 vals 0 ng m))
+                  (pages (if (fx> nmem 0) (wlimits-min (at (wasmmodule-mems m) 0)) 0))
+                  (dmax (if (fx> nmem 0) (wlimits-max (at (wasmmodule-mems m) 0)) -1))
+                  (maxp0 (if (and (fx>= dmax 0) (fx< dmax (wasmconfig-max-pages cfg))) dmax (wasmconfig-max-pages cfg)))
+                  (maxp (if (fx> maxp0 65536) 65536 maxp0))
+                  (msz (if (fx> nmem 0) (fxshl pages 16) -1)))
+             (bind ((tabs (vec i64-vec)) (terr str)) (init-tables m c gvt vals)
+               (cond
+                 ((fx> (len terr) 0) (r/Err terr))
+                 ((not (datas-fit m c gvt vals (if (fx< msz 0) 0 msz) 0)) (r/Err "wasm: trap: out of bounds memory access"))
+                 (t
+                  (let* (((mem0 !i32-vec) (i32-vec-make (fxshl pages 14) 0))
+                         (mem (init-datas m c gvt vals mem0 msz 0))
+                         (px (make-px m c (wcomp-code c) (apply vec hl) tabs maxp (wasmconfig-max-depth cfg) (wasmconfig-max-slots cfg)
+                               (if (wcomp-needs-fp c) (pow2-table) (f64-vec-from-list nil)) (len (wasmmodule-datas m)) ng))
+                         (inst (make-wasminstance px gstate mem msz)))
+                    (if (fx< (wasmmodule-start m) 0)
+                      (r/Ok inst)
+                      (match (invoke-func inst (wasmmodule-start m) nil (wasmconfig-fuel cfg))
+                        ((r/Ok out) (r/Ok (wasmoutcome-inst out)))
+                        ((r/Err e) (r/Err e))))))))))))))
+
+  ;; Elements i.. of a vector as a list.
+  (def- vec-to-list ((v (vec WImport)) (i i64) (acc (list WImport))) -> (list WImport)
+    (if (fx>= i (len v)) (reverse acc) (vec-to-list v (fx+ i 1) (cons (at v i) acc))))
+
+  ;; Writes argument values into slots from pos (types already checked).
+  (def- push-args ((st !i64-vec) (pos i64) (args (list WasmVal))) -> !i64-vec
+    (if (null args)
+      st
+      (let ((v (car args)))
+        (push-args (put-val st pos v) (fx+ pos (tslots (wasm-val-type v))) (cdr args)))))
+
+  ;; Result values of types ts read from slot pos.
+  (def- read-results ((st i64-vec) (pos i64) (ts (list i64)) (acc (list WasmVal))) -> (list WasmVal)
+    (if (null ts)
+      (reverse acc)
+      (let ((t (car ts)))
+        (read-results st (fx+ pos (tslots t)) (cdr ts)
+          (cons (slot-val4 st t pos) acc)))))
+
+  ;; Wasm value of type t read from slot pos of a (non-unique) slot vector.
+  (def- slot-val4 ((st i64-vec) (t i64) (pos i64)) -> WasmVal
+    (let ((n (tslots t)))
+      (slot-val t (i64-vec-ref st pos) (if (fx>= n 2) (i64-vec-ref st (fx+ pos 1)) 0) (if (fx>= n 4) (i64-vec-ref st (fx+ pos 2)) 0)
+        (if (fx>= n 4) (i64-vec-ref st (fx+ pos 3)) 0))))
+
+  ;; Runs function f of inst with args under a fuel budget; its frame (parameters included) must fit max-slots above
+  ;; the global slots.
+  (def- invoke-func ((inst WasmInstance) (f i64) (args (list WasmVal)) (fuel i64)) -> (r/Result WasmOutcome str)
+    (let* ((px (wasminstance-px inst))
+           (m (px-m px))
+           (c (px-c px))
+           (ft (func-type m f)))
+      (cond
+        ((not (vals-match (ftype-params ft) args)) (r/Err "wasm: argument type mismatch"))
+        ((fx< (i64-vec-ref (wcomp-frames c) (fxshl f 2)) 0)
+         (match ((at (px-hosts px) f) args)
+           ((r/Ok vs) (if (vals-match (ftype-results ft) vs) (r/Ok (make-wasmoutcome vs inst fuel)) (r/Err "wasm: host: result type mismatch")))
+           ((r/Err e) (r/Err (cat "wasm: host: " e)))))
+        (t
+         (let* ((gs (wasminstance-globals inst))
+                (base (len gs))
+                (need (fx+ base (i64-vec-ref (wcomp-frames c) (fx+ (fxshl f 2) 3)))))
+           (if (fx> need (px-maxslots px))
+             (r/Err "wasm: call stack exhausted")
+             (invoke-defined inst f ft args fuel need)))))))
+
+  ;; Runs defined function f of inst on a fresh value stack of at least need slots (need fits max-slots) and a
+  ;; private copy of linear memory, then collects its results and the updated instance.
+  (def- invoke-defined ((inst WasmInstance) (f i64) (ft FType) (args (list WasmVal)) (fuel i64) (need i64)) -> (r/Result WasmOutcome str)
+    (let* ((px (wasminstance-px inst))
+           (gs (wasminstance-globals inst))
+           (base (len gs))
+           (nps (i64-vec-ref (wcomp-frames (px-c px)) (fx+ (fxshl f 2) 1)))
+           (cap (if (fx> need 128) need 128))
+           ((st0 !i64-vec) (i64-vec-make (if (fx> cap (px-maxslots px)) (px-maxslots px) cap) 0))
+           ((st1 !i64-vec) (push-args (copy-slots st0 gs 0 base) base args))
+           (m0 (wasminstance-mem inst))
+           ((mem !i32-vec) (i32-vec-add m0 (i32-vec-make (len m0) 0)))
+           (out (do-call px (px-code px) -1 st1 (fx+ base nps) -1 mem (wasminstance-msz inst) fuel 0 f nil)))
+      (if (fx= (runout-status out) 0)
+        (r/Ok (make-wasmoutcome (read-results (runout-st out) (runout-base out) (ftype-results ft) nil)
+                (make-wasminstance px (globals-prefix (runout-st out) base) (runout-mem out) (runout-msz out))
+                (runout-fuel out)))
+        (r/Err (runout-msg out)))))
+
+  ;; Index of the function exported as name, or -1.
+  (def- export-func ((m WasmModule) (name str) (i i64)) -> i64
+    (cond
+      ((fx>= i (len (wasmmodule-exports m))) -1)
+      ((and (fx= (wexport-kind (at (wasmmodule-exports m) i)) 0) (equal (wexport-name (at (wasmmodule-exports m) i)) name))
+       (wexport-idx (at (wasmmodule-exports m) i)))
+      (t (export-func m name (fx+ i 1)))))
+
+  ;; Invokes the exported function name with args under an explicit fuel budget.
+  (def wasm-invoke-fuel ((inst WasmInstance) (name str) (args (list WasmVal)) (fuel i64)) -> (r/Result WasmOutcome str)
+    (let ((f (export-func (px-m (wasminstance-px inst)) name 0)))
+      (if (fx< f 0) (r/Err (cat "wasm: unknown export " (format-sexp name))) (invoke-func inst f args fuel))))
+
+  ;; Invokes the exported function name with args and the module's configured fuel.
+  (def wasm-invoke ((inst WasmInstance) (name str) (args (list WasmVal))) -> (r/Result WasmOutcome str)
+    (wasm-invoke-fuel inst name args (wasmconfig-fuel (wasmmodule-cfg (px-m (wasminstance-px inst))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Module, memory and value helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Export names in order.
+  (def wasm-export-names ((m WasmModule)) -> (list str)
+    (export-names-loop (wasmmodule-exports m) 0 nil))
+
+  ;; Collects export names from index i.
+  (def- export-names-loop ((es (vec WExport)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len es)) (reverse acc) (export-names-loop es (fx+ i 1) (cons (wexport-name (at es i)) acc))))
+
+  ;; Import keys ("module.field") in order.
+  (def wasm-import-names ((m WasmModule)) -> (list str)
+    (import-names-loop (wasmmodule-imports m) 0 nil))
+
+  ;; Collects import keys from index i.
+  (def- import-names-loop ((ims (vec WImport)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len ims))
+      (reverse acc)
+      (import-names-loop ims (fx+ i 1) (cons (cat (wimport-module (at ims i)) "." (wimport-name (at ims i))) acc))))
+
+  ;; Number of functions (imported and defined).
+  (def wasm-func-count ((m WasmModule)) -> i64
+    (nfuncs m))
+
+  ;; Configuration a module was decoded with.
+  (def wasm-module-config ((m WasmModule)) -> WasmConfig
+    (wasmmodule-cfg m))
+
+  ;; Linear memory size in bytes (-1 without a memory).
+  (def wasm-memory-size ((inst WasmInstance)) -> i64
+    (wasminstance-msz inst))
+
+  ;; Bytes [addr, addr+n) of linear memory.
+  (def wasm-memory-read ((inst WasmInstance) (addr i64) (n i64)) -> (r/Result str str)
+    (let ((msz (wasminstance-msz inst)))
+      (if (or (fx< addr 0) (fx< n 0) (fx> addr msz) (fx> n msz) (fx> (fx+ addr n) msz))
+        (r/Err "wasm: out of bounds memory access")
+        (let* ((a0 (fxand addr (fxxor 3 -1)))
+               (chunks (mem-chunks (wasminstance-mem inst) (fxshr a0 2) (fxshr (fx+ (fx+ addr n) 3) 2) nil))
+               (all (bytes-concat chunks)))
+          (r/Ok (sub all (fx- addr a0) (fx+ (fx- addr a0) n)))))))
+
+  ;; Little-endian 4-byte strings of lanes i..n-1.
+  (def- mem-chunks ((mem i32-vec) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (mem-chunks mem (fx+ i 1) n (cons (bytes-u32 (fxand (i32-vec-ref mem i) 4294967295)) acc))))
+
+  ;; Instance with bytes written into linear memory at addr.
+  (def wasm-memory-write ((inst WasmInstance) (addr i64) (bytes str)) -> (r/Result WasmInstance str)
+    (let ((msz (wasminstance-msz inst))
+          (m0 (wasminstance-mem inst)))
+      (if (or (fx< addr 0) (fx> addr msz) (fx> (fx+ addr (len bytes)) msz))
+        (r/Err "wasm: out of bounds memory access")
+        (let (((mem !i32-vec) (i32-vec-add m0 (i32-vec-make (len m0) 0))))
+          (r/Ok (make-wasminstance (wasminstance-px inst) (wasminstance-globals inst) (init-mem mem addr bytes 0 (len bytes)) msz))))))
+
+  ;; Value of the global exported as name.
+  (def wasm-global-get ((inst WasmInstance) (name str)) -> (r/Result WasmVal str)
+    (let* ((px (wasminstance-px inst))
+           (m (px-m px))
+           (g (export-global m name 0)))
+      (if (fx< g 0)
+        (r/Err (cat "wasm: unknown global export " (format-sexp name)))
+        (let* ((t (wglobal-vt (at (wasmmodule-globals m) g)))
+               (o (at (wcomp-gslot (px-c px)) g))
+               (gs (wasminstance-globals inst)))
+          (r/Ok (slot-val4 gs t o))))))
+
+  ;; Index of the global exported as name, or -1.
+  (def- export-global ((m WasmModule) (name str) (i i64)) -> i64
+    (cond
+      ((fx>= i (len (wasmmodule-exports m))) -1)
+      ((and (fx= (wexport-kind (at (wasmmodule-exports m) i)) 3) (equal (wexport-name (at (wasmmodule-exports m) i)) name))
+       (wexport-idx (at (wasmmodule-exports m) i)))
+      (t (export-global m name (fx+ i 1)))))
+
+  ;; i32 value of an integer (wrapped modulo 2^32).
+  (def wasm-i32 ((n i64)) -> WasmVal
+    (WI32 (s32 (fxand n 4294967295))))
+
+  ;; i64 value of a 61-bit integer (sign-extended to 64 bits).
+  (def wasm-i64 ((n i64)) -> WasmVal
+    (WI64 (fxand n 4294967295) (fxand (fxshr n 32) 4294967295)))
+
+  ;; i64 value from its high and low 32-bit halves.
+  (def wasm-i64-hl ((hi i64) (lo i64)) -> WasmVal
+    (WI64 (fxand lo 4294967295) (fxand hi 4294967295)))
+
+  ;; f32 value from its bit pattern.
+  (def wasm-f32-bits ((b i64)) -> WasmVal
+    (WF32 (fxand b 4294967295)))
+
+  ;; f64 value from the high and low halves of its bit pattern.
+  (def wasm-f64-hl ((hi i64) (lo i64)) -> WasmVal
+    (WF64 (fxand lo 4294967295) (fxand hi 4294967295)))
+
+  ;; f64 value of a native float.
+  (def wasm-f64 ((x f64)) -> WasmVal
+    (bind ((lo i64) (hi i64)) (f64-bits (pow2-table) x)
+      (WF64 lo hi)))
+
+  ;; f32 value of a native float (rounded to nearest even).
+  (def wasm-f32 ((x f64)) -> WasmVal
+    (WF32 (f32-bits (pow2-table) x)))
+
+  ;; Signed decimal of a 64-bit lo/hi pair.
+  (def- i64-dec ((lo i64) (hi i64)) -> str
+    (if (fx>= hi 2147483648)
+      (bind ((ml i64) (mh i64)) (neg64 lo hi) (cat "-" (u64-dec ml mh)))
+      (u64-dec lo hi)))
+
+  ;; Unsigned decimal of a 64-bit lo/hi pair (base 10^8 chunks keep every step in fixnum range).
+  (def- u64-dec ((lo i64) (hi i64)) -> str
+    (if (fx< hi 268435456)
+      (str (fx+ (fxshl hi 32) lo))
+      (let* ((qh (fx/ hi 100000000))
+             (r1 (fx- hi (fx* qh 100000000)))
+             (t (fx+ (fxshl r1 32) lo))
+             (ql (fx/ t 100000000))
+             (r (fx- t (fx* ql 100000000))))
+        (cat (u64-dec (fxand ql 4294967295) (fx+ qh (fxshr ql 32))) (pad0 (str r) 8)))))
+
+  ;; Text form of a value: "i32:-1", "i64:5", "f32:0x7fc00000", "f64:0x3ff0000000000000", "v128:0x" and 32 digits.
+  (def wasm-val-str ((v WasmVal)) -> str
+    (match v
+      ((WI32 x) (cat "i32:" (str x)))
+      ((WI64 lo hi) (cat "i64:" (i64-dec lo hi)))
+      ((WF32 b) (cat "f32:0x" (hexw b 8)))
+      ((WF64 lo hi) (cat "f64:0x" (hexw hi 8) (hexw lo 8)))
+      ((WV128 w0 w1 w2 w3) (cat "v128:0x" (hexw w3 8) (hexw w2 8) (hexw w1 8) (hexw w0 8)))))
+
+  ;; Space-separated text forms of values.
+  (def wasm-vals-str ((vs (list WasmVal))) -> str
+    (string-join (vals-str-loop vs nil) " "))
+
+  ;; Text forms of values, in order.
+  (def- vals-str-loop ((vs (list WasmVal)) (acc (list str))) -> (list str)
+    (if (null vs) (reverse acc) (vals-str-loop (cdr vs) (cons (wasm-val-str (car vs)) acc))))
+
+  ;; Integer value of an i32 or i64 that fits a 61-bit fixnum, otherwise nil.
+  (def wasm-val-i64 ((v WasmVal)) -> (? i64)
+    (match v
+      ((WI32 x) x)
+      ((WI64 lo hi)
+       (let ((sh (s32 hi)))
+         (if (and (fx< sh 268435456) (fx>= sh -268435456)) (fx+ (fxshl sh 32) lo) nil)))
+      (_ nil)))
+
+  ;; Native value of an f32 or f64, otherwise nil.
+  (def wasm-val-f64 ((v WasmVal)) -> (? f64)
+    (match v
+      ((WF32 b) (f32-of (pow2-table) b))
+      ((WF64 lo hi) (f64-of (pow2-table) lo hi))
+      (_ nil))))

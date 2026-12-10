@@ -1,0 +1,21 @@
+;; regress: modes=o2
+;; The public boxed wrapper and its f64 worker must both enforce the entry length guard.
+(struct T21GuardBox (tag str))
+
+(def hide (x) x)
+
+(def (dual-tail N) ((v (vec i64 N)) (box T21GuardBox) (bias f64)) -> (vec i64 (- N 1)) !io
+  (print (str (f64+ bias 1.0)))
+  (hide v))
+
+(def- invoke-known ((v any) (box T21GuardBox) (bias f64)) -> i64 !io
+  (dual-tail v box (f64+ bias 1.0))
+  0)
+
+(def- invoke-tail ((f (fn (any any any) any !io)) v box) !io
+  (funcall f v box 2.0))
+
+(def main () (!io !try)
+  (let ((box (make-t21guardbox "known")))
+    (list (at (xa-try (lambda () (invoke-known (hide (vec)) box 1.0))) 1)
+          (at (xa-try (lambda () (invoke-tail dual-tail (hide (vec)) box))) 1))))

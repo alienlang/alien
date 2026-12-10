@@ -1,0 +1,315 @@
+;;; bench/ml/bench_mamba2.aln -- Alien-ML Nemotron-H-4B-Instruct-128K serving, parity & benchmark harness
+;;;
+;;; Modes:
+;;;   --mode parity-dump  Dump 65 teacher-forced FP32 logits rows + verify CUDA Graph == Eager bit-exact.
+;;;   --mode generate     Serve all prompts (Coding, Math, Factual, Deductive, 8K/32K/64K Needles) live.
+;;;   --mode bench        Benchmark Prefill (512..32768) and Decode (B=1,8,32,64 x S=512..131072).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_paged_attn :as pa)
+(import ml.mamba2_serve :as m2)
+
+;; Unwraps (ok . v) or raises with context.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Returns flag value from argv or fallback.
+(def arg-or (args flag fallback)
+  (cond ((null args) fallback)
+        ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+        (t (arg-or (cdr args) flag fallback))))
+
+;; Converts a JSON array of numbers into a list of i64.
+(def jvec-to-i64s (v)
+  (jvec-i64-go v 0 (len v) nil))
+;; Tail-recursive collector for jvec-to-i64s.
+(def jvec-i64-go (v i n acc)
+  (if (fx>= i n) (reverse acc) (jvec-i64-go v (fx+ i 1) n (cons (int (at v i)) acc))))
+
+;; Builds a list of n copies of val.
+(def rep-n (val n acc)
+  (if (fx<= n 0) acc (rep-n val (fx- n 1) (cons val acc))))
+
+;; Builds a linear block table [b * mbps] wrapped modulo nblocks.
+(def make-bt (b mbps nblocks)
+  (let (((v !i32-vec) (i32-vec-make (fx* b mbps) 0)))
+    (fill-bt-go v 0 (fx* b mbps) nblocks)))
+;; Tail-recursive fill for make-bt.
+(def fill-bt-go ((v !i32-vec) i n nb) -> !i32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !i32-vec) (put v i (fxmod i nb))))
+      (fill-bt-go v1 (fx+ i 1) n nb))))
+
+;; Uploads an i32-vec into an existing slot in place.
+(def update-i32-vec! (sess dst iv) (!io !fs !net !try)
+  (let* ((up (must "up i32" (rt/rt-upload-i32 sess iv)))
+         (_cp (m2/m2-call! sess (cat "COPY_INTO " (str up) " " (str dst)))))
+    (rt/rt-free sess up)
+    t))
+
+;; Synchronizes the CUDA stream via SYNC.
+(def sync! (sess) (!io !net !try)
+  (m2/m2-call! sess "SYNC")
+  t)
+
+;; Encodes an f32-vec into raw little-endian bytes via ml.bin_codec.
+(def f32-vec-bytes (fv)
+  (bc/pack-f32-vec-le fv))
+
+;; Joins i64 list as JSON array string.
+(def ints-json (xs)
+  (cat "[" (string-join (ints-json-go xs nil) ",") "]"))
+;; Tail-recursive formatter for ints-json.
+(def ints-json-go (xs acc)
+  (if (null xs) (reverse acc) (ints-json-go (cdr xs) (cons (str (car xs)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 1: Parity Dump (Teacher-Forced 65 Positions + Graph == Eager Check)
+;; ---------------------------------------------------------------------------
+
+;; Copies one row of V f32 logits into row r of dst on GPU.
+(def copy-logit-row! (sess src dst r v) (!io !net !try)
+  (m2/m2-call! sess (cat "XFORM_CAST " (str src) " " (str dst) "+" (str (fx* r v)) " " (str v)))
+  t)
+
+;; Runs teacher-forced decode steps and copies each step's logits into row r of dst on GPU.
+(def parity-tf-loop! (sess e tf-ids dst r v) (!io !fs !fs-ro !net !try)
+  (if (null tf-ids)
+    t
+    (progn
+      (m2/m2-set-tokens! sess e (list (car tf-ids)))
+      (m2/m2-decode-step! sess e)
+      (copy-logit-row! sess (m2/m2engine-logits e) dst r v)
+      (parity-tf-loop! sess e (cdr tf-ids) dst (fx+ r 1) v))))
+
+;; Takes the first n elements of xs.
+(def take-n (xs n acc)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drops the first n elements of xs.
+(def drop-n (xs n)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Dumps 101 FP32 logits rows (1 prefill + 100 teacher-forced prose steps) for live PyTorch 2.17 parity.
+(def run-parity-dump! (sess md prompts-json out-dir) (!io !fs !fs-ro !net !try)
+  (sh/mkdir-p out-dir)
+  (let* ((dec (must "decode prompts" (sj/decode (read-file prompts-json))))
+         (pvec (sj/jget-vec dec "prompts" (vec)))
+         ;; Use natural continuous prose from needle_8k (index 4): first 64 tokens prompt, next 100 tokens teacher-forced.
+         (p4 (at pvec 4))
+         (all-ids (jvec-to-i64s (sj/jget-vec p4 "ids" (vec))))
+         (v (m2/m2config-vocab (m2/m2model-cfg md)))
+         (prompt-ids (take-n all-ids 64 nil))
+         (tf-ids (take-n (drop-n all-ids 64) 100 nil))
+         (eg (must "parity eng graph" (m2/m2-engine-new! sess md 1 512 t)))
+         (ee (must "parity eng eager" (m2/m2-engine-new! sess md 1 512 nil)))
+         (all-l (m2/m2-alloc! sess "f32" (fx* (fx+ (length tf-ids) 1) v)))
+         (pr-g (m2/m2-prefill! sess eg (list prompt-ids) t))
+         (_c0 (copy-logit-row! sess (cdr pr-g) all-l 0 v))
+         (_fl (rt/rt-free sess (cdr pr-g)))
+         (_tf (parity-tf-loop! sess eg tf-ids all-l 1 v))
+         (all-bytes (must "dl logits bytes" (rt/rt-download-bytes sess all-l)))
+         (_fa (rt/rt-free sess all-l))
+         ;; Check CUDA Graph == Eager bit-exact on first 8 generated tokens too!
+         (tg (m2/m2-generate! sess eg prompt-ids 8 (list 11 2)))
+         (te (m2/m2-generate! sess ee prompt-ids 8 (list 11 2))))
+    (if (not (equal tg te))
+      (error (cat "FAILED: CUDA Graph != Eager: " (format-sexp tg) " vs " (format-sexp te)))
+      (print (cat "[PASS] 52L CUDA Graph == Eager bit-exact: " (format-sexp tg))))
+    (write-file (sh/path-join out-dir "alien_logits.f32") all-bytes)
+    (write-file (sh/path-join out-dir "parity_meta.json")
+                (cat "{\"prompt_ids\":" (ints-json prompt-ids)
+                     ",\"tf_ids\":" (ints-json tf-ids)
+                     ",\"graph_tokens\":" (ints-json tg)
+                     ",\"eager_tokens\":" (ints-json te) "}"))
+    (print (cat "[OK] Dumped 101 FP32 logits rows (" (str (len all-bytes)) " bytes) to " out-dir))
+    (m2/m2-engine-free! sess eg)
+    (m2/m2-engine-free! sess ee)))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2: Live Generation on All Real Prompts (Including 8K / 32K / 64K Needles!)
+;; ---------------------------------------------------------------------------
+
+;; Generates up to max-new tokens via whole-step CUDA Graph after prefill, measuring decode time.
+(def gen-timed-loop! (sess e rem stop-ids acc) (!io !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let ((tok (car (m2/m2-decode-step! sess e))))
+      (if (or (fx= tok (nth 0 stop-ids)) (fx= tok (nth 1 stop-ids)))
+        (reverse (cons tok acc))
+        (gen-timed-loop! sess e (fx- rem 1) stop-ids (cons tok acc))))))
+
+;; Serves one prompt from the JSON spec and returns its JSON result entry string.
+(def serve-one-prompt! (sess md p stop-ids) (!io !fs !fs-ro !net !try)
+  (let* ((name (sj/jget-str p "name" "prompt"))
+         (ids (jvec-to-i64s (sj/jget-vec p "ids" (vec))))
+         (max-new (sj/jget-int p "max_new" 64))
+         (plen (length ids))
+         (max-ctx (fx+ plen (fx+ max-new 64)))
+         (e (must (cat "eng " name) (m2/m2-engine-new! sess md 1 max-ctx t)))
+         (_s0 (sync! sess))
+         (t0 (sys-time-ns))
+         (pr (m2/m2-prefill! sess e (list ids) nil))
+         (_s1 (sync! sess))
+         (t1 (sys-time-ns))
+         (first (car (car pr)))
+         (prefill-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (gen (if (or (fx= first (nth 0 stop-ids)) (fx= first (nth 1 stop-ids)) (fx<= max-new 1))
+                (list first)
+                (gen-timed-loop! sess e (fx- max-new 1) stop-ids (list first))))
+         (_s2 (sync! sess))
+         (t2 (sys-time-ns))
+         (ndec (fx- (length gen) 1))
+         (dec-s (f64/ (f64 (fx- t2 t1)) 1000000000.0))
+         (tok-s (if (and (fx> ndec 0) (f64> dec-s 0.0)) (f64/ (f64 ndec) dec-s) 0.0)))
+    (m2/m2-engine-free! sess e)
+    (print (cat "[gen] " name " | S=" (str plen) " | prefill=" (str prefill-ms) " ms | gen="
+                (str (length gen)) " toks | decode=" (str tok-s) " tok/s"))
+    (cat "{\"name\":\"" name "\",\"prompt_len\":" (str plen)
+         ",\"prefill_ms\":" (str prefill-ms) ",\"decode_tok_s\":" (str tok-s)
+         ",\"gen_ids\":" (ints-json gen) "}")))
+
+;; Serves every prompt in pvec[i..n) and collects JSON entry strings.
+(def serve-all-go (sess md pvec i n stop-ids acc) (!io !fs !fs-ro !net !try)
+  (if (fx>= i n)
+    (reverse acc)
+    (serve-all-go sess md pvec (fx+ i 1) n stop-ids
+                  (cons (serve-one-prompt! sess md (at pvec i) stop-ids) acc))))
+
+;; Runs live generation for every prompt in prompts-json and writes out-json.
+(def run-generate! (sess md prompts-json out-json) (!io !fs !fs-ro !net !try)
+  (let* ((dec (must "decode prompts" (sj/decode (read-file prompts-json))))
+         (pvec (sj/jget-vec dec "prompts" (vec)))
+         (entries (serve-all-go sess md pvec 0 (len pvec) (list 11 2) nil)))
+    (write-file out-json (cat "{\"results\":[" (string-join entries ",") "]}\n"))
+    (print (cat "[OK] Wrote generation results to " out-json))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 3: Full Prefill & Decode Speedup Matrix (Up to 128K Context!)
+;; ---------------------------------------------------------------------------
+
+;; Builds a synthetic prompt of sl repeating token ids.
+(def synth-prompt (sl i acc)
+  (if (fx>= i sl) (reverse acc) (synth-prompt sl (fx+ i 1) (cons (fx+ 100 (fxmod i 5000)) acc))))
+
+;; Runs n timed prefill iterations and returns the best (min) ms.
+(def bench-prefill-iters! (sess e prompt rem best) (!io !fs !fs-ro !net !try)
+  (if (fx<= rem 0)
+    best
+    (let* ((_s0 (sync! sess))
+           (t0 (sys-time-ns))
+           (_p (m2/m2-prefill! sess e (list prompt) nil))
+           (_s1 (sync! sess))
+           (ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+           (nb (if (or (f64= best 0.0) (f64< ms best)) ms best)))
+      (bench-prefill-iters! sess e prompt (fx- rem 1) nb))))
+
+;; Benchmarks prefill at one sequence length S.
+(def bench-prefill-one! (sess md sl) (!io !fs !fs-ro !net !try)
+  (let* ((e (must "pre eng" (m2/m2-engine-new! sess md 1 (fx+ sl 64) nil)))
+         (pr (synth-prompt sl 0 nil))
+         (_w (m2/m2-prefill! sess e (list pr) nil))
+         (iters (if (fx<= sl 8192) 3 2))
+         (ms (bench-prefill-iters! sess e pr iters 0.0))
+         (tok-s (f64/ (f64 sl) (f64/ ms 1000.0))))
+    (m2/m2-engine-free! sess e)
+    (print (cat "[Alien prefill] S=" (str sl) " | ms=" (str ms) " | tok/s=" (str tok-s)))
+    (cat "{\"S\":" (str sl) ",\"ms\":" (str ms) ",\"tok_s\":" (str tok-s) "}")))
+
+;; Benchmarks prefill across a list of sequence lengths.
+(def bench-prefill-all! (sess md sls acc) (!io !fs !fs-ro !net !try)
+  (if (null sls) (reverse acc) (bench-prefill-all! sess md (cdr sls) (cons (bench-prefill-one! sess md (car sls)) acc))))
+
+;; Replays the captured decode graph n times on GPU without host readback in the loop.
+(def replay-n! (sess gid n) (!io !net !try)
+  (if (fx<= n 0)
+    t
+    (progn (must "cg run" (cg/cg-run! sess gid nil 1))
+           (replay-n! sess gid (fx- n 1)))))
+
+;; Benchmarks whole-step CUDA Graph decode for one (B, S) point (using shared-prefix KV pool when unique KV > 54 GB).
+(def bench-decode-one! (sess md b sl) (!io !fs !fs-ro !net !try)
+  (let* ((max-ctx (fx+ sl 32))
+         (mbps (fx/ (fx+ max-ctx 15) 16))
+         (uniq-blocks (fx* b mbps))
+         ;; 1 block = 4 attn layers * 2 (K+V) * 8 kv_heads * 16 tok * 128 hd * 2B = 262,144 B (0.25 MiB).
+         ;; Cap physical pool at 163,840 blocks (42.9 GB) when unique KV would exceed 80 GB VRAM!
+         (pooled (fx> uniq-blocks 163840))
+         (pool-cap (if pooled 131072 0))
+         (e (must (cat "dec eng B=" (str b) " S=" (str sl))
+                  (m2/m2-engine-new-pooled! sess md b max-ctx pool-cap t)))
+         (bt-v (make-bt b mbps (if pooled pool-cap uniq-blocks)))
+         (_ubt (update-i32-vec! sess (m2/m2engine-bt e) bt-v))
+         (start-ctx (fx- sl 16))
+         (_uctx (must "set ctx" (pa/pa-update-i32! sess (m2/m2engine-ctx e) (rep-n start-ctx b nil))))
+         (_utok (must "set tok" (pa/pa-update-i32! sess (m2/m2engine-tok e) (rep-n 42 b nil))))
+         ;; Warmup 3 steps
+         (_w (replay-n! sess (m2/m2engine-gid e) 3))
+         (_s0 (sync! sess))
+         ;; Reset ctx to sl - 16 so timed steps attend to ~sl tokens!
+         (_rctx (must "reset ctx" (pa/pa-update-i32! sess (m2/m2engine-ctx e) (rep-n start-ctx b nil))))
+         (_s1 (sync! sess))
+         (steps (if (fx<= (fx* b sl) 262144) 16 10))
+         (t0 (sys-time-ns))
+         (_run (replay-n! sess (m2/m2engine-gid e) steps))
+         (_s2 (sync! sess))
+         (t1 (sys-time-ns))
+         (ms-step (f64/ (f64/ (f64 (fx- t1 t0)) 1000000.0) (f64 steps)))
+         (tok-s (f64/ (f64 b) (f64/ ms-step 1000.0)))
+         (ssm-mb (f64/ (f64 (m2/m2engine-ssm-bytes e)) 1048576.0))
+         (kv-mb (f64/ (f64 (m2/m2engine-kv-bytes e)) 1048576.0)))
+    (m2/m2-engine-free! sess e)
+    (print (cat "[Alien decode] B=" (str b) " S=" (str sl)
+                (if pooled " [shared-prefix pool]" "")
+                " | ms/step=" (str ms-step) " | tok/s=" (str tok-s)
+                " | SSM=" (str ssm-mb) " MB | KV=" (str kv-mb) " MB"))
+    (cat "{\"B\":" (str b) ",\"S\":" (str sl) ",\"ms_step\":" (str ms-step)
+         ",\"tok_s\":" (str tok-s) ",\"ssm_mb\":" (str ssm-mb) ",\"kv_mb\":" (str kv-mb)
+         ",\"shared_prefix_pool\":" (if pooled "true" "false") "}")))
+
+;; Runs decode matrix over all pairs in bs x sls.
+(def bench-decode-pairs! (sess md pairs acc) (!io !fs !fs-ro !net !try)
+  (if (null pairs)
+    (reverse acc)
+    (let ((pr (car pairs)))
+      (bench-decode-pairs! sess md (cdr pairs) (cons (bench-decode-one! sess md (car pr) (cdr pr)) acc)))))
+
+;; Runs full prefill & decode benchmark matrices and writes JSON output.
+(def run-bench! (sess md out-json) (!io !fs !fs-ro !net !try)
+  (let* ((pre (bench-prefill-all! sess md (list 512 2048 8192 32768) nil))
+         (pairs (list (cons 1 512) (cons 1 8192) (cons 1 32768) (cons 1 131072)
+                      (cons 8 512) (cons 8 8192) (cons 8 32768) (cons 8 131072)
+                      (cons 32 512) (cons 32 8192) (cons 32 32768) (cons 32 131072)
+                      (cons 64 512) (cons 64 8192) (cons 64 32768) (cons 64 131072)))
+         (dec (bench-decode-pairs! sess md pairs nil)))
+    (write-file out-json (cat "{\"prefill\":[" (string-join pre ",") "],\"decode\":[" (string-join dec ",") "]}\n"))
+    (print (cat "[OK] Wrote Alien-ML benchmark JSON to " out-json))))
+
+;; Entry point dispatching --mode parity-dump | generate | bench.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (mode (arg-or args "--mode" "bench"))
+         (ckpt-dir (arg-or args "--ckpt-dir" "/tmp/ckpts/nemotron_h_4b"))
+         (prompts-json (arg-or args "--prompts-json" "/tmp/wave5_results/mamba2_prompts.json"))
+         (out-dir (arg-or args "--out-dir" "/tmp/wave5_results/mamba2_parity"))
+         (out-json (arg-or args "--out-json" "/tmp/wave5_results/mamba2_alien_out.json"))
+         (rtbin (arg-or args "--rt" "build/alien-ml-rt"))
+         (sess (must "start cuda" (rt/rt-start rtbin "cuda"))))
+    (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+    (let ((md (must "load nemotron-h-4b" (m2/m2-load-dir! sess ckpt-dir))))
+      (print (cat "[OK] Loaded 52L Nemotron-H-4B in " (str (m2/m2model-load-ms md)) " ms"))
+      (cond
+        ((equal mode "parity-dump") (run-parity-dump! sess md prompts-json out-dir))
+        ((equal mode "generate") (run-generate! sess md prompts-json out-json))
+        ((equal mode "bench") (run-bench! sess md out-json))
+        (t (error (cat "unknown mode: " mode))))
+      (m2/m2-model-free! sess md))
+    (rt/rt-stop sess)))

@@ -1,0 +1,185 @@
+#!/usr/bin/env alien-run
+;;; bench/hmac_bench_run.aln -- Interleaved A/B SHA-256 / HMAC compiler benchmark
+;;; Replaces bench/hmac_bench.sh with a pure Alien executable script using bench/run-ab-bench.
+
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import bench :as bench)
+
+;; Print benchmark usage and environment variable documentation.
+(def print-usage (to-err) !io
+  (let ((msg (cat "Usage: bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]\n"
+                  "\n"
+                  "Compare the SHA-256 / HMAC runtime of two compilers on bench/hmac_bench.aln\n"
+                  "(bulk 64 MiB + 300000 small MACs).\n"
+                  "\n"
+                  "Environment variables:\n"
+                  "  CAP    Wrapper command prefix (e.g. a memory-cap script)\n"
+                  "  PIN    CPU list for taskset (default: 1)\n"
+                  "  WORK   Scratch directory (default: private temp dir, cleaned up on exit)\n"
+                  "\n"
+                  "Options:\n"
+                  "  -h, --help  Show this help message")))
+    (if to-err (print-err msg) (print msg))))
+
+;; Walk parent directories from dir up to depth steps to locate bench/<filename>.
+(def find-bench-up (dir filename depth) !fs-ro
+  (if (or (null dir) (fx<= depth 0))
+    nil
+    (let ((cand (sh/path-join (sh/path-join dir "bench") filename)))
+      (if (sh/file-p cand)
+        cand
+        (let ((parent (sh/dirname dir)))
+          (if (equal parent dir)
+            nil
+            (find-bench-up parent filename (fx- depth 1))))))))
+
+;; Locate bench/<filename> from ALIEN_SCRIPT_PATH/ALIEN_REPO_ROOT, cwd, compiler paths, or argv0 ancestors.
+(def locate-bench-src (filename argv0 old-comp new-comp) (!fs-ro !exec)
+  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH" "ALIEN_REPO_ROOT")))
+         (sp-raw (if (has env "ALIEN_SCRIPT_PATH") (get env "ALIEN_SCRIPT_PATH") ""))
+         (rr-raw (if (has env "ALIEN_REPO_ROOT") (get env "ALIEN_REPO_ROOT") ""))
+         (c-sp (if (fx> (len sp-raw) 0)
+                 (let ((rp (sh/realpath sp-raw)))
+                   (sh/path-join (sh/dirname (if (null rp) sp-raw rp)) filename))
+                 nil))
+         (c-rr (if (fx> (len rr-raw) 0) (sh/path-join (sh/path-join rr-raw "bench") filename) nil))
+         (cwd (sh/cwd))
+         (c1 (if (null cwd) nil (sh/path-join (sh/path-join cwd "bench") filename)))
+         (c2 (if (null cwd) nil (sh/path-join cwd filename))))
+    (cond
+      ((and (not (null c-sp)) (sh/file-p c-sp)) c-sp)
+      ((and (not (null c-rr)) (sh/file-p c-rr)) c-rr)
+      ((and (not (null c1)) (sh/file-p c1)) c1)
+      ((and (not (null c2)) (sh/file-p c2)) c2)
+      (t
+       (let ((up-cwd (find-bench-up cwd filename 16)))
+         (if (not (null up-cwd))
+           up-cwd
+           (let* ((rp-old (if (and (stringp old-comp) (fx> (len old-comp) 0)) (sh/realpath old-comp) nil))
+                  (up-old (if (null rp-old) nil (find-bench-up (sh/dirname rp-old) filename 16))))
+             (if (not (null up-old))
+               up-old
+               (let* ((rp-new (if (and (stringp new-comp) (fx> (len new-comp) 0)) (sh/realpath new-comp) nil))
+                      (up-new (if (null rp-new) nil (find-bench-up (sh/dirname rp-new) filename 16))))
+                 (if (not (null up-new))
+                   up-new
+                   (let* ((rp (if (and (stringp argv0) (fx> (len argv0) 0)) (sh/realpath argv0) nil))
+                          (start (if (null rp) nil (sh/dirname rp))))
+                     (find-bench-up start filename 16))))))))))))
+
+;; Resolve a bare executable name via local CWD (prefixed "./") or validated PATH via sh/which.
+(def resolve-exec-path (p) (!fs-ro !exec)
+  (cond
+    ((or (not (stringp p)) (fx= (len p) 0)) p)
+    ((fx>= (s/index-of p "/") 0) p)
+    ((and (sh/file-p p) (sh/exec-p p)) (cat "./" p))
+    (t
+     (let ((wh (sh/which p)))
+       (if (not (null wh)) wh p)))))
+
+;; Check whether taskset exists in the exact system directories probed by bench/run-ab-bench.
+(def has-sys-taskset-p () !fs-ro
+  (or (and (sh/file-p "/usr/bin/taskset") (sh/exec-p "/usr/bin/taskset"))
+      (and (sh/file-p "/bin/taskset") (sh/exec-p "/bin/taskset"))
+      (and (sh/file-p "/usr/local/bin/taskset") (sh/exec-p "/usr/local/bin/taskset"))))
+
+;; Emit formatted min/median millisecond lines for each benchmark entry returned by run-ab-bench.
+(def print-ab-entries (entries) !io
+  (if (null entries)
+    nil
+    (let* ((e (car entries))
+           (fn (at e 0))
+           (omin (bench/fmt-f64-1 (at e 1)))
+           (omed (bench/fmt-f64-1 (at e 2)))
+           (nmin (bench/fmt-f64-1 (at e 3)))
+           (nmed (bench/fmt-f64-1 (at e 4)))
+           (dig (at e 5))
+           (runs (str (at e 6))))
+      (progn
+        (print (cat fn " old: min=" omin "ms median=" omed "ms (" runs " runs, digest " dig ")"))
+        (print (cat fn " new: min=" nmin "ms median=" nmed "ms (" runs " runs, digest " dig ")"))
+        (print-ab-entries (cdr entries))))))
+
+;; Read CAP/PIN/WORK env vars, run interleaved HMAC benchmarks, and clean up any auto-created scratch dir.
+(def run-hmac-bench (old-comp new-comp runs argv0) (!io !fs !exec)
+  (let ((src (locate-bench-src "hmac_bench.aln" argv0 old-comp new-comp)))
+    (cond
+      ((null src)
+       (progn
+         (print-err "ERROR: could not locate bench/hmac_bench.aln")
+         1))
+      ((not (and (sh/file-p old-comp) (sh/exec-p old-comp)))
+       (progn
+         (print-err (cat "ERROR: OLD_COMPILER is not executable: " old-comp))
+         1))
+      ((not (and (sh/file-p new-comp) (sh/exec-p new-comp)))
+       (progn
+         (print-err (cat "ERROR: NEW_COMPILER is not executable: " new-comp))
+         1))
+      (t
+       (let* ((env (sh/getenv-many (list "CAP" "PIN" "WORK")))
+              (cap-raw (if (has env "CAP") (s/trim (get env "CAP")) ""))
+              (cap-toks (if (fx> (len cap-raw) 0) (s/split-ws cap-raw) nil))
+              (cap-argv (if (pairp cap-toks)
+                          (cons (resolve-exec-path (car cap-toks)) (cdr cap-toks))
+                          nil))
+              (pin-raw (if (has env "PIN") (s/trim (get env "PIN")) ""))
+              (pin (if (fx> (len pin-raw) 0) pin-raw "1"))
+              (have-ts (has-sys-taskset-p))
+              (pin-arg (if have-ts pin nil))
+              (work-raw (if (has env "WORK") (get env "WORK") ""))
+              (auto-work (fx= (len work-raw) 0))
+              (work-dir (if auto-work (sh/mktemp-dir "hmac_bench") work-raw)))
+         (if (null work-dir)
+           (progn
+             (print-err "ERROR: failed to create temporary scratch directory")
+             1)
+           (progn
+             (if (not have-ts)
+               (print (cat "[SKIP] CPU pinning (PIN=" pin "): taskset not found"))
+               nil)
+             (let* ((res (bench/run-ab-bench old-comp new-comp src (list "bulk" "small") runs pin-arg work-dir cap-argv))
+                    (_clean (if auto-work (sh/rm-rf work-dir) nil)))
+               (if (at res 0)
+                 (progn
+                   (print-ab-entries (at res 1))
+                   0)
+                 (progn
+                   (print-err (cat "ERROR: " (at res 2)))
+                   1))))))))))
+
+;; Parse CLI arguments and dispatch the HMAC A/B compiler benchmark.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((argv (sys-argv))
+         (argv0 (if (pairp argv) (car argv) ""))
+         (args (if (pairp argv) (cdr argv) nil))
+         (pr (cli/parse-args args nil)))
+    (if (not (cli/ok-p pr))
+      (progn
+        (print-err (cat "ERROR: " (cdr pr)))
+        (print-usage t)
+        2)
+      (let ((opts (cdr pr)))
+        (if (get opts "help")
+          (progn
+            (print-usage nil)
+            0)
+          (let* ((pos (get opts "_pos"))
+                 (npos (length pos)))
+            (cond
+              ((or (fx< npos 2) (fx> npos 3))
+               (progn
+                 (print-err "ERROR: expected OLD_COMPILER NEW_COMPILER [RUNS=9]")
+                 (print-usage t)
+                 2))
+              (t
+               (let* ((old-comp (resolve-exec-path (nth 0 pos)))
+                      (new-comp (resolve-exec-path (nth 1 pos)))
+                      (runs (if (fx= npos 3) (s/parse-pos-int (nth 2 pos)) 9)))
+                 (if (null runs)
+                   (progn
+                     (print-err (cat "ERROR: RUNS must be a positive integer (got: " (nth 2 pos) ")"))
+                     2)
+                   (run-hmac-bench old-comp new-comp runs argv0)))))))))))

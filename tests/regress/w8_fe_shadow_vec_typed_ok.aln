@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Lisp-1 shadowing of the vec builtin in a typed !io function must compile and run cleanly.
+(def s30 () -> i64 !io
+  (let ((vec (lambda (p0 p1 p2) (print "S") 77)))
+    (let ((x 3)) (vec-len (vec x 2 3)))))
+(def main () -> i64 (!io !try)
+  (let ((r (xa-try (lambda () (s30)))))
+    (if (and (vecp r) (eq (at r 0) 'err)) 0 (error "expected runtime error"))))

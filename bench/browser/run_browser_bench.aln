@@ -1,0 +1,359 @@
+;;; bench/browser/run_browser_bench.aln -- AlienBrowser W1..W5 (+ Dirty-Tile & AMLV1) Benchmark Arm
+;;; Build & run: build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench && /tmp/ab_bench --call main
+
+(import result :as res)
+(import deflate :as z)
+(import raster :as r)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_parse :as ap)
+(import browser.aml_bin :as ab)
+(import browser.aml_vm :as vm)
+(import browser.sec_validate :as sv)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.aml_patch :as patch)
+(import browser.os_browser :as ob)
+(import os_ref_life :as orl)
+(import browser.legacy_html :as lh)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+
+;; Generate N AML card nodes for the benchmark corpus.
+(def- gen-aml-cards ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-str! sb (cat "(box :style card (h3 \"Card #" (str i)
+                                                  "\") (p \"Deterministic Q4 grid layout and capability audit.\"))"))))
+      (gen-aml-cards (+ i 1) n s1))))
+
+;; Build complete 200-card interactive AML benchmark document.
+(def- make-aml-corpus ((n i64)) -> str
+  (cat "(aml 1 (head (title \"Bench 200\") (caps none) (theme "
+       "(style root (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) "
+       "(style card (bg #161b22) (fg #e6edf3) (pad 10px) (radius 6px) (border 1px #30363d)))) "
+       "(state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) "
+       "(view (page :style root (h1 \"Benchmark Corpus\") "
+       "(p (bind-text (cat \"Clicks: \" (int->str n)))) "
+       "(grid :cols (auto-fit 220px) :gap 8px "
+       (gen-aml-cards 0 n (strbuf-new 24000)) "))))"))
+
+;; Generate N legacy HTML card divs for the benchmark corpus.
+(def- gen-html-cards ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (>= i n)
+    (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-str! sb (cat "<div class=\"card\"><h3>Card #" (str i)
+                                                  "</h3><p>Deterministic Q4 grid layout and capability audit.</p></div>"))))
+      (gen-html-cards (+ i 1) n s1))))
+
+;; Build complete 200-card legacy HTML+CSS benchmark document.
+(def- make-html-corpus ((n i64)) -> str
+  (cat "<!doctype html><html><head><title>Bench 200</title>"
+       "<style>body{background:#0e1116;color:#e6edf3;padding:16px}"
+       ".grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}"
+       ".card{background:#161b22;color:#e6edf3;padding:10px;border-radius:6px;border:1px solid #30363d}</style></head>"
+       "<body><h1>Benchmark Corpus</h1><div class=\"grid\">"
+       (gen-html-cards 0 n (strbuf-new 28000)) "</div></body></html>"))
+
+;; Benchmark .aml text parse + 4-gate security audit.
+(def- bench-aml-text ((src str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (match (ap/aml-parse-opts src lims) ((res/Ok d) (sv/aml-sec-audit d orig apol)) ((res/Err _) nil))))
+      (bench-aml-text src orig apol lims (- iters 1)))))
+
+;; Benchmark .amlb binary slab decode + 4-gate security audit (V6 fused single-pass).
+(def- bench-amlb-bin ((bin str) (orig u/Origin) (apol sv/AuditPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (ab/aml-decode-bin-audited bin orig apol)))
+      (bench-amlb-bin bin orig apol lims (- iters 1)))))
+
+;; Benchmark legacy WHATWG HTML5 parse + CSS Selectors Level 4 lowering.
+(def- bench-legacy-html ((hsrc str) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (match (lh/legacy-parse-html hsrc lims)
+               ((res/Ok ld) (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims) ((res/Ok _) 0) ((res/Err _) 0)))
+               ((res/Err _) 0))))
+      (bench-legacy-html hsrc lims (- iters 1)))))
+
+;; Benchmark Q4 fixed-point Grid + Flow layout pass.
+(def- bench-layout ((doc ast/AmlDoc) (env lay/LayoutEnv) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (lay/layout-aml-doc doc env)))
+      (bench-layout doc env (- iters 1)))))
+
+;; Benchmark fresh-buffer DisplayList validation + 15 tile hashes + 1280x720 RGBA paint.
+(def- bench-paint ((cmds (list pt/DisplayCmd)) (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds (map) 0 lims)
+               ((res/Ok f) (let ((_ (pt/compositor-tile-hashes f 1280 720)))
+                             (pt/compositor-paint-rgba f 1280 720 236000767 nil lims)))
+               ((res/Err _) (res/Err "")))))
+      (bench-paint cmds vp lims (- iters 1)))))
+
+;; Benchmark swapchain framebuffer reuse paint pass (pure rasterization without redundant tile-hash).
+(def- bench-paint-swap! ((buf !u8-vec) (fr pt/ValidatedFrame) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
+  (if (<= iters 0)
+    buf
+    (let (((b1 !u8-vec) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims)))
+      (bench-paint-swap! b1 fr lims (- iters 1)))))
+
+;; Benchmark end-to-end cold first-frame load from .amlb binary slab to 1280x720 RGBA pixels (V6 fused decode+audit + viewport-culled DL).
+(def- bench-cold-amlb! ((buf !u8-vec) (bin str) (orig u/Origin) (apol sv/AuditPolicy)
+                        (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
+  (if (<= iters 0)
+    buf
+    (let (((b1 !u8-vec)
+            (match (ab/aml-decode-bin-audited bin orig apol)
+              ((res/Err _) buf)
+              ((res/Ok pr)
+               (let* ((d (car pr))
+                      (actn (ast/amldoc-actn d))
+                      (st0 (if (null actn) (vm/make-vmstate (vec) 0) (vm/aml-vm-init-state actn)))
+                      (env (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st0 lims))
+                      (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp)))
+                 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
+                   ((res/Err _) buf)
+                   ((res/Ok fr) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims))))))))
+      (bench-cold-amlb! b1 bin orig apol vp lims (- iters 1)))))
+
+;; Benchmark end-to-end cold first-frame load from legacy HTML5+CSS4 to 1280x720 RGBA pixels (viewport-culled DL).
+(def- bench-cold-legacy! ((buf !u8-vec) (hsrc str) (vp lay/RectQ4) (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
+  (if (<= iters 0)
+    buf
+    (let (((b1 !u8-vec)
+            (match (lh/legacy-parse-html hsrc lims)
+              ((res/Err _) buf)
+              ((res/Ok ld)
+               (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims)
+                 ((res/Err _) buf)
+                 ((res/Ok d)
+                  (let* ((env (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil nil lims))
+                         (dl (pt/build-display-list-visible (lay/layout-aml-doc d env) (map) vp)))
+                    (match (pt/compositor-validate-display-list "tab-0" 1 1 vp dl (map) 0 lims)
+                      ((res/Err _) buf)
+                      ((res/Ok fr) (pt/compositor-paint-into-buf! buf fr 1280 720 236000767 nil (map) lims))))))))))
+      (bench-cold-legacy! b1 hsrc vp lims (- iters 1)))))
+
+;; Benchmark live AMLP1 binary patch + atomic apply + O(1) incremental subtree relayout!
+(def- bench-amlp1-incr ((doc ast/AmlDoc) (env lay/LayoutEnv) (bx0 lay/LayoutBox)
+                        (pbin str) (upol u/UrlPolicy) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (match (patch/aml-patch-apply-bin doc nil 1 pbin upol lims)
+               ((res/Ok ap1) (let ((_ (lay/layout-aml-doc-incremental doc env bx0 (patch/amlpatchapplied-doc ap1) env))) 1))
+               ((res/Err _) 0))))
+      (bench-amlp1-incr doc env bx0 pbin upol lims (- iters 1)))))
+
+;; Benchmark precompiled flat-register JBC bytecode execution (100-iter loop + mediated DOM update).
+(def- bench-js-jbc ((prog jc/JbcProg) (r0 js/JsRealm) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (jc/js-exec-compiled prog r0 lims)))
+      (bench-js-jbc prog r0 lims (- iters 1)))))
+
+;; Benchmark cold compile+run JBC bytecode execution (100-iter loop + mediated DOM update).
+(def- bench-js-fast ((src str) (r0 js/JsRealm) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (jc/js-exec-fast src r0 lims)))
+      (bench-js-fast src r0 lims (- iters 1)))))
+
+;; Benchmark incremental dirty-tile repaint (1/15 dirty tile using spatial TileGrid index!).
+(def- bench-dirty-paint! ((buf !u8-vec) (fr pt/ValidatedFrame) (tgrid pt/TileGrid) (h0 (vec i64)) (h1 (vec i64))
+                          (lims lim/BrowserLimits) (iters i64)) -> !u8-vec
+  (if (<= iters 0)
+    buf
+    (let (((b1 !u8-vec) (pt/compositor-paint-dirty-tiles-indexed! buf fr tgrid h0 h1 1280 720 236000767 nil (map) lims)))
+      (bench-dirty-paint! b1 fr tgrid h0 h1 lims (- iters 1)))))
+
+;; Drain pending AlienOS kernel effects on BrowserOsState so timed recycle loops never overflow the 64-slot queue.
+(def- drain-os-effects ((bs ob/BrowserOsState)) -> ob/BrowserOsState
+  (let* ((d (orl/ref-drain (ob/browserosstate-kst bs)))
+         (k1 (at d 0)))
+    (ob/make-browserosstate k1 (ob/browserosstate-policies bs) (ob/browserosstate-inflight bs)
+                            (ob/browserosstate-retired bs) (ob/browserosstate-next-nav-id bs)
+                            (ob/browserosstate-next-gesture-id bs) (ob/browserosstate-token-seed bs)
+                            (ob/browserosstate-clip-grants bs) (ob/browserosstate-storage-used bs))))
+
+;; Benchmark idle AlienOS 20-domain DRAIN_SLOT tab recycle loop (0 queued frames; aborts on error).
+(def- bench-recycle ((bs ob/BrowserOsState) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (match (ob/os-browser-recycle-slot bs "tab-0")
+      ((res/Ok bs1) (bench-recycle (drain-os-effects bs1) (- iters 1)))
+      ((res/Err e) (error (cat "bench-recycle failed: " e))))))
+
+;; Enqueue real outbound IPC frames on ch-tab-0-svc and ch-tab-0-comp so DRAIN_SLOT exercises full cap-table drain.
+(def- enqueue-tab0-frames ((bs ob/BrowserOsState)) -> ob/BrowserOsState
+  (match (ob/os-browser-alloc-frame bs "tab-0" "svc-frame" "req")
+    ((res/Err e) (error (cat "enqueue-tab0-frames alloc svc failed: " e)))
+    ((res/Ok p1)
+     (match (ob/os-browser-send-frame (car p1) "tab-0" "ch-tab-0-svc" (cdr p1) "chrome")
+       ((res/Err e) (error (cat "enqueue-tab0-frames send svc failed: " e)))
+       ((res/Ok bs2)
+        (match (ob/os-browser-alloc-frame bs2 "tab-0" "comp-frame" "dl")
+          ((res/Err e) (error (cat "enqueue-tab0-frames alloc comp failed: " e)))
+          ((res/Ok p2)
+           (match (ob/os-browser-send-frame (car p2) "tab-0" "ch-tab-0-comp" (cdr p2) "compositor")
+             ((res/Err e) (error (cat "enqueue-tab0-frames send comp failed: " e)))
+             ((res/Ok bs4) (drain-os-effects bs4))))))))))
+
+;; Benchmark loaded AlienOS 20-domain DRAIN_SLOT tab recycle with queued frames on ch-tab-0-svc and ch-tab-0-comp.
+(def- bench-recycle-loaded ((bs ob/BrowserOsState) (iters i64) (ns-acc i64)) -> i64 !io
+  (if (<= iters 0)
+    ns-acc
+    (let* ((bs-loaded (enqueue-tab0-frames bs))
+           (t0 (sys-time-ns))
+           (res1 (ob/os-browser-recycle-slot bs-loaded "tab-0"))
+           (t1 (sys-time-ns)))
+      (match res1
+        ((res/Ok bs1) (bench-recycle-loaded (drain-os-effects bs1) (- iters 1) (+ ns-acc (- t1 t0))))
+        ((res/Err e) (error (cat "bench-recycle-loaded failed: " e)))))))
+
+;; Benchmark transactional AMLV1 reactive handler execution.
+(def- bench-amlv1 ((actn ast/AmlActn) (st vm/VmState) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (match (vm/aml-vm-run-handler actn st 0 (vm/VI64 0) nil lims)
+      ((res/Ok ro) (bench-amlv1 actn (vm/vmrunok-state ro) lims (- iters 1)))
+      ((res/Err _) 0))))
+
+;; Benchmark sandboxed Legacy JS 100-iter loop + mediated DOM update.
+(def- bench-js-vm ((src str) (r0 js/JsRealm) (lims lim/BrowserLimits) (iters i64)) -> i64
+  (if (<= iters 0) 0
+    (let ((_ (js/js-exec-source src r0 lims)))
+      (bench-js-vm src r0 lims (- iters 1)))))
+
+(def main () -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (apol (sv/audit-default-policy))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "bench.alien.dev" 443 nil))
+         (aml-src (make-aml-corpus 200))
+         (html-src (make-html-corpus 200))
+         (doc (match (ap/aml-parse-opts aml-src lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (amlb (match (ab/aml-encode-bin-v2 doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (amlb-v1 (match (ab/aml-encode-bin doc 1) ((res/Ok b) b) ((res/Err e) (error e))))
+         (leg-doc (match (lh/legacy-parse-html html-src lims)
+                    ((res/Ok ld) (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims) ((res/Ok d) d) ((res/Err e) (error e))))
+                    ((res/Err e) (error e))))
+         (gz-html (len (z/gzip-compress html-src)))
+         (gz-aml (len (z/gzip-compress aml-src)))
+         (gz-amlb (len (z/gzip-compress amlb)))
+         (actn (ast/amldoc-actn doc))
+         (st0 (if (null actn) (vm/make-vmstate (vec) 0) (vm/aml-vm-init-state actn)))
+         (st1 (if (null actn) st0
+                (match (vm/aml-vm-run-handler actn st0 0 (vm/VI64 0) nil lims)
+                  ((res/Ok ro) (vm/vmrunok-state ro))
+                  ((res/Err _) st0))))
+         ;; Warmup
+         (_ (bench-amlb-bin amlb orig apol lims 20))
+         ;; B1 Parse + Audit (AML .amlb vs .aml vs Legacy HTML5+CSS4)
+         (t0 (sys-time-ns))
+         (_ (bench-aml-text aml-src orig apol lims 50))
+         (t1 (sys-time-ns))
+         (_ (bench-amlb-bin amlb orig apol lims 100))
+         (t2 (sys-time-ns))
+         (_ (bench-legacy-html html-src lims 25))
+         (t3 (sys-time-ns))
+         ;; B2 Layout (AML Native vs Legacy Lowered)
+         (env0 (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st0 lims))
+         (env1 (lay/make-layoutenv (* 1280 16) (* 720 16) t 0 nil st1 lims))
+         (box0 (lay/layout-aml-doc doc env0))
+         (box1 (lay/layout-aml-doc doc env1))
+         (lbox0 (lay/layout-aml-doc leg-doc env0))
+         (t4 (sys-time-ns))
+         (_ (bench-layout doc env0 200))
+         (t5 (sys-time-ns))
+         (_ (bench-layout leg-doc env0 200))
+         (t5b (sys-time-ns))
+         ;; B3a Full 720p Paint (AML vs Legacy) + B3b Dirty-Tile Incremental Repaint (1/15 dirty tile!)
+         (vp (lay/make-rectq4 0 0 (* 1280 16) (* 720 16)))
+         (cmds0 (pt/build-display-list-visible box0 (map) vp))
+         (cmds1 (pt/build-display-list-visible box1 (map) vp))
+         (lcmds0 (pt/build-display-list-visible lbox0 (map) vp))
+         (fr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
+         (fr1 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp cmds1 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
+         (lfr0 (match (pt/compositor-validate-display-list "tab-0" 1 1 vp lcmds0 (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
+         (h0 (pt/compositor-tile-hashes fr0 1280 720))
+         (h1 (pt/compositor-tile-hashes fr1 1280 720))
+         (tgrid1 (pt/compositor-build-tile-grid fr1 1280 720))
+         (dirty-n (pt/compositor-count-dirty-tiles h0 h1))
+         (t6 (sys-time-ns))
+         (_ (bench-paint cmds0 vp lims 40))
+         (t7 (sys-time-ns))
+         ((bb0 !u8-vec) (r/buf-make 1280 720))
+         (ts0 (sys-time-ns))
+         ((bb1 !u8-vec) (bench-paint-swap! bb0 fr0 lims 40))
+         (ts1 (sys-time-ns))
+         ((bb2 !u8-vec) (bench-paint-swap! bb1 lfr0 lims 40))
+         (ts2 (sys-time-ns))
+         (td0 (sys-time-ns))
+         ((bb3 !u8-vec) (bench-dirty-paint! bb2 fr1 tgrid1 h0 h1 lims 200))
+         (td1 (sys-time-ns))
+         ;; Cold End-to-End First Frame (Parse+Audit+Layout+Validate+720p Paint: .amlb vs Legacy HTML5+CSS4)
+         (tc0 (sys-time-ns))
+         ((bb4 !u8-vec) (bench-cold-amlb! bb3 amlb orig apol vp lims 20))
+         (tc1 (sys-time-ns))
+         ((_ !u8-vec) (bench-cold-legacy! bb4 html-src vp lims 20))
+         (tc2 (sys-time-ns))
+         ;; B4 AlienOS 20-domain tab recycle (idle 0-frame fast path vs loaded 2-channel IPC drain)
+         (bs0 (match (ob/browser-os-boot 1 "bench-seed") ((res/Ok b) b) ((res/Err e) (error e))))
+         (t8 (sys-time-ns))
+         (_ (bench-recycle bs0 200))
+         (t9 (sys-time-ns))
+         (bs1 (match (ob/browser-os-boot 1 "bench-seed-loaded") ((res/Ok b) b) ((res/Err e) (error e))))
+         (rec-loaded-ns (bench-recycle-loaded bs1 100 0))
+         ;; B5a AMLV1 reactive click vs B5b Legacy JS (JBC compiled vs AST tree-walk)
+         (tv0 (sys-time-ns))
+         (_ (if (null actn) 0 (bench-amlv1 actn st0 lims 2000)))
+         (tv1 (sys-time-ns))
+         (js-src "let s = 0; let i = 0; while (i < 100) { s = s + i; i = i + 1; } document.getElementById(\"out\").textContent = \"sum=\" + s;")
+         (r0 (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
+         (jprog (jc/js-compile js-src))
+         (tj0 (sys-time-ns))
+         (_ (if (null jprog) 0 (bench-js-jbc jprog r0 lims 5000)))
+         (tj1 (sys-time-ns))
+         (_ (bench-js-fast js-src r0 lims 1000))
+         (tj2 (sys-time-ns))
+         (t10 (sys-time-ns))
+         (_ (bench-js-vm js-src r0 lims 200))
+         (t11 (sys-time-ns))
+         ;; W3d AMLP1 streaming binary live-patch + O(1) incremental subtree relayout
+         (pbin (match (patch/aml-patch-encode (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) "Header [LIVE]"))))
+                 ((res/Ok b) b) ((res/Err e) (error e))))
+         (tp0 (sys-time-ns))
+         (_ (bench-amlp1-incr doc env0 box0 pbin (u/url-default-policy) lims 200))
+         (tp1 (sys-time-ns))
+         (amlp1-inc-us (/ (- tp1 tp0) 200000))
+         (aml-us (/ (- t1 t0) 50000))
+         (amlb-us (/ (- t2 t1) 100000))
+         (html-us (/ (- t3 t2) 25000))
+         (lay-us (/ (- t5 t4) 200000))
+         (leg-lay-us (/ (- t5b t5) 200000))
+         (paint-us (/ (- t7 t6) 40000))
+         (swap-us (/ (- ts1 ts0) 40000))
+         (leg-swap-us (/ (- ts2 ts1) 40000))
+         (dirty-us (/ (- td1 td0) 200000))
+         (cold-amlb-us (/ (- tc1 tc0) 20000))
+         (cold-leg-us (/ (- tc2 tc1) 20000))
+         (rec-us (/ (- t9 t8) 200000))
+         (rec-loaded-us (/ rec-loaded-ns 100000))
+         (vm-ns (/ (- tv1 tv0) 2000))
+         (jbc-ns (/ (- tj1 tj0) 5000))
+         (jfast-us (/ (- tj2 tj1) 1000000))
+         (js-us (/ (- t11 t10) 200000)))
+    (print (cat "=== AlienBrowser V14 Benchmark Results: AML vs Legacy (200-card / ~1,000-node corpus) ===\n"
+                "  Suite          : alien_browser_v14\n"
+                "  W1 Wire Size   : HTML+CSS=" (str (len html-src)) " B (gz " (str gz-html) " B)"
+                " | .aml=" (str (len aml-src)) " B (gz " (str gz-aml) " B)"
+                " | .amlb-v2=" (str (len amlb)) " B (gz " (str gz-amlb) " B; v1=" (str (len amlb-v1)) " B)\n"
+                "  W1 Parse+Audit : .amlb=" (str amlb-us) " us | .aml=" (str aml-us)
+                " us | Legacy HTML5+CSS4=" (str html-us) " us\n"
+                "  W2 Grid Layout : AML=" (str lay-us) " us | Legacy=" (str leg-lay-us) " us\n"
+                "  W3a Paint 720p : AML swapchain=" (str swap-us) " us (fresh+tiles=" (str paint-us)
+                " us) | Legacy swapchain=" (str leg-swap-us) " us\n"
+                "  W3b Dirty Tile : Incremental repaint (" (str dirty-n) "/15 dirty tiles) = " (str dirty-us) " us\n"
+                "  W3c Cold E2E   : .amlb first-frame=" (str cold-amlb-us) " us | Legacy HTML5+CSS4 first-frame=" (str cold-leg-us) " us\n"
+                "  W3d AMLP1 Live : " (str (len pbin)) " B binary patch + incremental relayout=" (str amlp1-inc-us)
+                " us (+dirty tile=" (str (+ amlp1-inc-us dirty-us)) " us E2E)\n"
+                "  W4 AlienOS Tab : idle (0 queued frames)=" (str rec-us) " us/recycle | loaded (2-chan IPC drain)=" (str rec-loaded-us) " us/recycle\n"
+                "  W5 Reactive    : AMLV1=" (str vm-ns) " ns | Legacy JS JBC=" (str jbc-ns)
+                " ns (compile+run " (str jfast-us) " us) | Legacy JS AST=" (str js-us) " us\n"))
+    0))

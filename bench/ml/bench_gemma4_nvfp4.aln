@@ -1,0 +1,304 @@
+;;; bench/ml/bench_gemma4_nvfp4.aln -- Native NVFP4 Gemma-4 parity, generation & throughput benchmark
+;;;
+;;; Modes:
+;;;   --mode parity   --ckpt-dir <dir> --in-st <path> --out-st <path>
+;;;                   Runs bit-exact real-shard NVFP4 dequant, per-kernel attention/GeGLU/softcap,
+;;;                   and a real 6-layer Gemma-4 slice (prefill + CUDA Graph & eager decode), saving
+;;;                   outputs to --out-st for comparison against a live PyTorch reference.
+;;;   --mode generate --ckpt-dir <dir> --prompts-file <path> [--max-new 128] [--max-ctx 8704]
+;;;                   Loads all 60 layers (31B text params) natively in NVFP4 on 1 GPU and runs
+;;;                   greedy CUDA-Graph generation over every prompt line in --prompts-file.
+;;;   --mode matrix   --ckpt-dir <dir> [--steps 20] [--warmup 5]
+;;;                   Measures cold load time, resident VRAM, and full CUDA-Graph decode throughput
+;;;                   across B in {1,4,8,16,32,64} x S in {512,2048,8192}.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.gemma4_nvfp4_serve :as g4)
+
+;; Unwraps an (ok . val) pair or raises with context label.
+(def- ok! ((ctx str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat ctx ": " (str (cdr r))))))
+
+;; Parses a decimal integer string or raises.
+(def- parse-i64! ((txt str)) -> i64 !try
+  (int txt))
+
+;; Parses a list of decimal integer strings into (list i64).
+(def- parse-i64-list ((xs (list str)) (acc (list i64))) -> (list i64) !try
+  (if (null xs)
+    (reverse acc)
+    (parse-i64-list (cdr xs) (cons (parse-i64! (car xs)) acc))))
+
+;; Joins a list of i64 with single spaces.
+(def- join-i64s ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs)
+    (string-join (reverse acc) " ")
+    (join-i64s (cdr xs) (cons (str (car xs)) acc))))
+
+;; Prints current daemon VRAM usage line from rt-info map (vram_free, vram_total).
+(def- print-vram! ((sess rt/RtSession) (tag str)) -> nil (!io !net !try)
+  (let* ((info (ok! "rt-info" (rt/rt-info sess)))
+         (vfree (parse-i64! (str (get-or info "vram_free" "0"))))
+         (vtot (parse-i64! (str (get-or info "vram_total" "0"))))
+         (vused (fx- vtot vfree))
+         (used-gib (f64/ (f64 vused) 1073741824.0))
+         (tot-gib (f64/ (f64 vtot) 1073741824.0)))
+    (print (cat "VRAM " tag " used_gib=" (str used-gib) " total_gib=" (str tot-gib)))))
+
+;; Mode 1: Real shard NVFP4 dequant + kernel parity + real 6-layer slice parity vs PyTorch.
+(def- run-parity! ((sess rt/RtSession) (ckpt-dir str) (in-st str) (out-st str))
+  -> nil (!io !fs !fs-ro !net !try)
+  (let* ((_ep (rt/rt-epoch-push sess))
+         (idx-path (sh/path-join ckpt-dir "model.safetensors.index.json"))
+         (st-ck (ok! "open ckpt" (st/st-open-index! sess idx-path)))
+         (fid-ck (at st-ck 0))
+         (gw (ok! "load l0 gate w" (st/st-load! sess fid-ck "model.language_model.layers.0.mlp.gate_proj.weight" "raw")))
+         (gs1 (ok! "load l0 gate s1" (st/st-load! sess fid-ck "model.language_model.layers.0.mlp.gate_proj.weight_scale" "raw")))
+         (gs2 (ok! "load l0 gate s2" (st/st-load! sess fid-ck "model.language_model.layers.0.mlp.gate_proj.weight_scale_2" "f32")))
+         (deq-real (ok! "alloc deq" (cg/cg-alloc! sess "bf16" (fx* 21504 5376)))))
+    (st/st-close! sess fid-ck)
+    (ok! "deq real" (g4/nvfp4-dequant-bf16! sess gw gs1 gs2 deq-real 21504 5376))
+    ;; Load synthetic kernel test inputs from in-st
+    (let* ((st-in (ok! "open in-st" (st/st-open! sess in-st)))
+           (fid-in (at st-in 0))
+           ;; NVFP4 GEMV/GEMM inputs on real L0 gate_proj
+           (x1 (ok! "x1" (st/st-load! sess fid-in "x_m1" "bf16")))
+           (x32 (ok! "x32" (st/st-load! sess fid-in "x_m32" "bf16")))
+           (y1 (ok! "y1" (cg/cg-alloc! sess "bf16" 21504)))
+           (y32 (ok! "y32" (cg/cg-alloc! sess "bf16" (fx* 32 21504))))
+           ;; GeGLU & Softcap inputs
+           (gg-g (ok! "gg_g" (st/st-load! sess fid-in "geglu_gate" "bf16")))
+           (gg-u (ok! "gg_u" (st/st-load! sess fid-in "geglu_up" "bf16")))
+           (gg-o (ok! "gg_o" (cg/cg-alloc! sess "bf16" (fx* 4 2048))))
+           (sc-in (ok! "sc_in" (st/st-load! sess fid-in "softcap_in" "bf16")))
+           (sc-o (ok! "sc_o" (cg/cg-alloc! sess "f32" (fx* 2 4096))))
+           ;; Attention D=256 sliding & D=512 global K==V inputs
+           (qkv256 (ok! "qkv256" (st/st-load! sess fid-in "qkv_256" "bf16")))
+           (qn256 (ok! "qn256" (st/st-load! sess fid-in "qn_256" "bf16")))
+           (kn256 (ok! "kn256" (st/st-load! sess fid-in "kn_256" "bf16")))
+           (qkv512 (ok! "qkv512" (st/st-load! sess fid-in "qkv_512" "bf16")))
+           (qn512 (ok! "qn512" (st/st-load! sess fid-in "qn_512" "bf16")))
+           (kn512 (ok! "kn512" (st/st-load! sess fid-in "kn_512" "bf16")))
+           ;; D=256 sliding buffers (B=1, S=48, Hq=32, Hkv=16, D=256, win=16)
+           (cs256 (ok! "cs256" (cg/cg-alloc! sess "bf16" (fx* 64 256))))
+           (sn256 (ok! "sn256" (cg/cg-alloc! sess "bf16" (fx* 64 256))))
+           (q256 (ok! "q256" (cg/cg-alloc! sess "bf16" (fx* 48 (fx* 32 256)))))
+           (kc256 (ok! "kc256" (cg/cg-alloc! sess "bf16" (fx* 16 (fx* 48 256)))))
+           (vc256 (ok! "vc256" (cg/cg-alloc! sess "bf16" (fx* 16 (fx* 48 256)))))
+           (ao256 (ok! "ao256" (cg/cg-alloc! sess "bf16" (fx* 48 (fx* 32 256)))))
+           ;; D=512 global K==V buffers (B=1, S=48, Hq=32, Hkv=4, D=512, win=0)
+           (cs512 (ok! "cs512" (cg/cg-alloc! sess "bf16" (fx* 64 512))))
+           (sn512 (ok! "sn512" (cg/cg-alloc! sess "bf16" (fx* 64 512))))
+           (q512 (ok! "q512" (cg/cg-alloc! sess "bf16" (fx* 48 (fx* 32 512)))))
+           (kc512 (ok! "kc512" (cg/cg-alloc! sess "bf16" (fx* 4 (fx* 48 512)))))
+           (vc512 (ok! "vc512" (cg/cg-alloc! sess "bf16" (fx* 4 (fx* 48 512)))))
+           (ao512 (ok! "ao512" (cg/cg-alloc! sess "bf16" (fx* 48 (fx* 32 512))))))
+      (st/st-close! sess fid-in)
+      (ok! "gemv_m1" (g4/nvfp4-gemv-bf16! sess x1 gw gs1 gs2 0 y1 1 21504 5376))
+      (ok! "gemm_m32" (g4/nvfp4-gemm-bf16! sess x32 gw gs1 gs2 0 y32 32 21504 5376))
+      (ok! "geglu" (g4/g4-geglu! sess gg-g gg-u gg-o 4 2048))
+      (ok! "softcap" (g4/g4-softcap! sess sc-in sc-o 2 4096 30.0))
+      (ok! "rope256" (g4/g4-rope-table! sess cs256 sn256 64 256 10000.0 1.0))
+      (ok! "qk256" (g4/g4-qk-norm-rope-kv! sess qkv256 q256 qn256 kn256 cs256 sn256 kc256 vc256 0
+                                           1 48 32 16 256 0 8192 12288 16384 48 0 0.000001))
+      (ok! "pf256" (g4/g4-attn-prefill! sess q256 kc256 vc256 ao256 1 48 32 16 256 48 16 0 1.0))
+      (ok! "rope512" (g4/g4-rope-table! sess cs512 sn512 64 512 1000000.0 0.25))
+      (ok! "qk512" (g4/g4-qk-norm-rope-kv! sess qkv512 q512 qn512 kn512 cs512 sn512 kc512 vc512 0
+                                           1 48 32 4 512 0 16384 16384 18432 48 0 0.000001))
+      (ok! "pf512" (g4/g4-attn-prefill! sess q512 kc512 vc512 ao512 1 48 32 4 512 48 0 0 1.0))
+      ;; Real 6-layer Gemma-4-31B-IT-NVFP4 slice (layers 0..5: 5 sliding + 1 full K==V)
+      (let* ((md6 (ok! "load 6L" (g4/g4-load-dir! sess ckpt-dir 6)))
+             (eg (ok! "eng6 g" (g4/g4-engine-new! sess md6 1 64 nil t)))
+             (ee (ok! "eng6 e" (g4/g4-engine-new! sess md6 1 64 nil nil)))
+             (prompt (list 2 105 2364 107 3689 563 506 5279 529 8187 236881 25685 528 886 3658 236761
+                           106 107 105 4368 107 100 45518 107 101))
+             (pf-g (ok! "pf g6" (g4/g4-prefill! sess eg (list prompt))))
+             (pf-e (ok! "pf e6" (g4/g4-prefill! sess ee (list prompt))))
+             (pf-l-copy (ok! "alloc pfl" (cg/cg-alloc! sess "f32" 262144))))
+        (ok! "copy pfl" (cg/cg-copy-into! sess (g4/g4engine-logits-f32 eg) pf-l-copy))
+        (let* ((d1-g (ok! "dec g1" (g4/g4-decode-step! sess eg)))
+               (d1-e (ok! "dec e1" (g4/g4-decode-eager! sess ee)))
+               (save-list (list (list "deq_real" (list 21504 5376) deq-real)
+                                (list "nvfp4_y1" (list 1 21504) y1)
+                                (list "nvfp4_y32" (list 32 21504) y32)
+                                (list "geglu_out" (list 4 2048) gg-o)
+                                (list "softcap_out" (list 2 4096) sc-o)
+                                (list "attn_256_out" (list 48 8192) ao256)
+                                (list "attn_512_out" (list 48 16384) ao512)
+                                (list "slice6_pf_logits" (list 262144) pf-l-copy)
+                                (list "slice6_dec_graph_logits" (list 262144) (g4/g4engine-logits-f32 eg))
+                                (list "slice6_dec_eager_logits" (list 262144) (g4/g4engine-logits-f32 ee)))))
+          (ok! "save out-st" (st/st-save! sess out-st save-list))
+          (print (cat "PARITY_DONE pf_g=" (str (car pf-g)) " pf_e=" (str (car pf-e))
+                      " dec_g=" (str (car d1-g)) " dec_e=" (str (car d1-e))))
+          (g4/g4-engine-free! sess eg)
+          (g4/g4-engine-free! sess ee)
+          (g4/g4-model-free! sess md6))))
+    (rt/rt-epoch-pop sess nil)
+    nil))
+
+;; Runs all prompts in lines through the loaded 31B engine.
+(def- run-prompts-loop! ((sess rt/RtSession) (eng g4/G4Engine) (lines (list str)) (max-new i64))
+  -> nil (!io !fs !fs-ro !net !try)
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (run-prompts-loop! sess eng (cdr lines) max-new)
+        (let* ((toks (s/split-ws ln))
+               (name (car toks))
+               (pids (parse-i64-list (cdr toks) nil))
+               (t0 (sys-time-ns))
+               (first-ids (ok! (cat "pf " name) (g4/g4-prefill! sess eng (list pids))))
+               (t1 (sys-time-ns))
+               (pf-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+               (t-first (car first-ids))
+               (gen-ids (if (or (fx<= max-new 1) (fx= t-first 1) (fx= t-first 106))
+                          (list t-first)
+                          (gen-rest-loop! sess eng 1 max-new (list t-first))))
+               (t2 (sys-time-ns))
+               (dec-ms (f64/ (f64 (fx- t2 t1)) 1000000.0))
+               (n-dec (fx- (len gen-ids) 1))
+               (tps (if (and (fx> n-dec 0) (f64> dec-ms 0.0))
+                      (f64/ (f64* (f64 n-dec) 1000.0) dec-ms)
+                      0.0)))
+          (print (cat "PROMPT_OUT " name " prompt_len=" (str (len pids))
+                      " gen_len=" (str (len gen-ids))
+                      " pf_ms=" (str pf-ms) " dec_ms=" (str dec-ms) " dec_tps=" (str tps)
+                      " | " (join-i64s gen-ids nil)))
+          (run-prompts-loop! sess eng (cdr lines) max-new))))))
+
+;; Helper generating remaining tokens after prefill up to max-new or EOS (1 or 106).
+(def- gen-rest-loop! ((sess rt/RtSession) (eng g4/G4Engine) (step i64) (max-new i64) (acc (list i64)))
+  -> (list i64) (!io !fs-ro !net !try)
+  (if (fx>= step max-new)
+    (reverse acc)
+    (let* ((nxt (ok! "decode" (g4/g4-decode-step! sess eng)))
+           (tid (car nxt)))
+      (if (or (fx= tid 1) (fx= tid 106))
+        (reverse (cons tid acc))
+        (gen-rest-loop! sess eng (fx+ step 1) max-new (cons tid acc))))))
+
+;; Mode 2: Live real 60-layer 31B Gemma-4-31B-IT-NVFP4 generation on 1 GPU.
+(def- run-generate! ((sess rt/RtSession) (ckpt-dir str) (prompts-file str) (max-new i64) (max-ctx i64))
+  -> nil (!io !fs !fs-ro !net !try)
+  (let* ((md (ok! "load 31B" (g4/g4-load-dir! sess ckpt-dir 0)))
+         (wb-gib (f64/ (f64 (g4/g4model-weight-bytes md)) 1073741824.0)))
+    (print (cat "LOADED_31B layers=" (str (g4/g4config-n-layers (g4/g4model-cfg md)))
+                " load_ms=" (str (g4/g4model-load-ms md))
+                " weight_gib=" (str wb-gib)))
+    (print-vram! sess "weights_only")
+    (let ((eng (ok! "eng 31B" (g4/g4-engine-new! sess md 1 max-ctx nil t))))
+      (print-vram! sess "engine_ready")
+      (let* ((txt (read-file prompts-file))
+             (lines (s/split-lines txt)))
+        (run-prompts-loop! sess eng lines max-new))
+      (g4/g4-engine-free! sess eng))
+    (g4/g4-model-free! sess md)
+    nil))
+
+;; Builds a list of n copies of val.
+(def- rep-i64 ((n i64) (val i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i64 (fx- n 1) val (cons val acc))))
+
+;; Benchmarks one (B, S) cell on the loaded 60-layer 31B model.
+(def- bench-cell! ((sess rt/RtSession) (md g4/G4Model) (b i64) (sl i64) (warmup i64) (steps i64))
+  -> nil (!io !fs !net !try)
+  ;; Use BF16 KV whenever it fits comfortably on 80GB; use FP8-E4M3 KV (matching hf_quant_config) for B=64, S>=2048.
+  (let* ((kv-fp8 (and (fx>= b 64) (fx>= sl 2048)))
+         (max-ctx (fx+ sl (fx+ warmup (fx+ steps 4))))
+         (eng (ok! (cat "eng B=" (str b) " S=" (str sl))
+                   (g4/g4-engine-new! sess md b max-ctx kv-fp8 t))))
+    (ok! "set_pos" (g4/g4-set-positions! sess eng (rep-i64 b (fx- sl 1) nil)))
+    (ok! "set_tok" (g4/g4-set-tokens! sess eng (rep-i64 b 2 nil)))
+    (ok! "warmup" (g4/g4-decode-bench! sess eng warmup))
+    (ok! "reset_pos" (g4/g4-set-positions! sess eng (rep-i64 b (fx- sl 1) nil)))
+    (let* ((ms (ok! "bench" (g4/g4-decode-bench! sess eng steps)))
+           (ms-step (f64/ ms (f64 steps)))
+           (tps (f64/ (f64* (f64 b) 1000.0) ms-step))
+           (kv-gib (f64/ (f64 (g4/g4engine-kv-bytes eng)) 1073741824.0))
+           (info (ok! "info" (rt/rt-info sess)))
+           (vfree (parse-i64! (str (get-or info "vram_free" "0"))))
+           (vtot (parse-i64! (str (get-or info "vram_total" "0"))))
+           (used-gib (f64/ (f64 (fx- vtot vfree)) 1073741824.0)))
+      (print (cat "MATRIX B=" (str b) " S=" (str sl)
+                  " kv=" (if kv-fp8 "fp8" "bf16")
+                  " ms_step=" (str ms-step) " tok_s=" (str tps)
+                  " kv_gib=" (str kv-gib)
+                  " vram_used_gib=" (str used-gib))))
+    (g4/g4-engine-free! sess eng)
+    nil))
+
+;; Loops over seq lengths for one batch size B.
+(def- matrix-s-loop! ((sess rt/RtSession) (md g4/G4Model) (b i64) (ss (list i64)) (warmup i64) (steps i64))
+  -> nil (!io !fs !net !try)
+  (if (null ss)
+    nil
+    (progn
+      (bench-cell! sess md b (car ss) warmup steps)
+      (matrix-s-loop! sess md b (cdr ss) warmup steps))))
+
+;; Loops over batch sizes for the full throughput matrix.
+(def- matrix-b-loop! ((sess rt/RtSession) (md g4/G4Model) (bs (list i64)) (ss (list i64))
+                      (warmup i64) (steps i64)) -> nil (!io !fs !net !try)
+  (if (null bs)
+    nil
+    (progn
+      (matrix-s-loop! sess md (car bs) ss warmup steps)
+      (matrix-b-loop! sess md (cdr bs) ss warmup steps))))
+
+;; Mode 3: Full CUDA-Graph decode throughput matrix B={1,4,8,16,32,64} x S={512,2048,8192}.
+(def- run-matrix! ((sess rt/RtSession) (ckpt-dir str) (warmup i64) (steps i64))
+  -> nil (!io !fs !fs-ro !net !try)
+  (let* ((md (ok! "load 31B" (g4/g4-load-dir! sess ckpt-dir 0)))
+         (wb-gib (f64/ (f64 (g4/g4model-weight-bytes md)) 1073741824.0)))
+    (print (cat "LOADED_31B layers=" (str (g4/g4config-n-layers (g4/g4model-cfg md)))
+                " load_ms=" (str (g4/g4model-load-ms md))
+                " weight_gib=" (str wb-gib)))
+    (print-vram! sess "weights_only")
+    (matrix-b-loop! sess md (list 1 4 8 16 32 64) (list 512 2048 8192) warmup steps)
+    (g4/g4-model-free! sess md)
+    nil))
+
+;; Parses CLI arguments into a HAMT map of flag -> value (skipping bare "--").
+(def- parse-cli ((xs (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null xs) m)
+    ((equal (car xs) "--") (parse-cli (cdr xs) m))
+    ((and (s/starts-with (car xs) "--") (not (null (cdr xs))))
+     (parse-cli (cddr xs) (put m (car xs) (cadr xs))))
+    (t (parse-cli (cdr xs) m))))
+
+;; Entry point for bench_gemma4_nvfp4.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((opts (parse-cli (sys-argv) (make-map)))
+         (mode (get-or opts "--mode" "matrix"))
+         (ckpt-dir (get-or opts "--ckpt-dir" ""))
+         (in-st (get-or opts "--in-st" ""))
+         (out-st (get-or opts "--out-st" ""))
+         (prompts-file (get-or opts "--prompts-file" ""))
+         (max-new (parse-i64! (get-or opts "--max-new" "160")))
+         (max-ctx (parse-i64! (get-or opts "--max-ctx" "8704")))
+         (warmup (parse-i64! (get-or opts "--warmup" "5")))
+         (steps (parse-i64! (get-or opts "--steps" "20")))
+         (rt-arg (get-or opts "--rt-bin" ""))
+         (env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+         (rt-bin (cond
+                   ((fx> (len rt-arg) 0) rt-arg)
+                   ((and (stringp env-rt) (fx> (len env-rt) 0)) env-rt)
+                   (t (ok! "build daemon" (rt/rt-build-daemon "." nil)))))
+         (sess (ok! "start cuda" (rt/rt-start rt-bin "cuda"))))
+    (ok! "disable tf32" (rt/rt-set-tf32 sess nil))
+    (ok! "fast ipc" (cg/cg-enable-fast-ipc! sess))
+    (ok! "nvfp4 prepare" (g4/nvfp4-prepare! sess))
+    (cond
+      ((equal mode "parity") (run-parity! sess ckpt-dir in-st out-st))
+      ((equal mode "generate") (run-generate! sess ckpt-dir prompts-file max-new max-ctx))
+      ((equal mode "matrix") (run-matrix! sess ckpt-dir warmup steps))
+      (t (error (cat "unknown --mode: " mode))))
+    (rt/rt-stop sess)
+    0))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; !UserId in an ADT field is message 14.
+(newtype UserId i64)
+(data W (MkW (u !UserId)))
+(def main () (match (MkW (make-userid 42)) ((MkW u) (userid-val u))))

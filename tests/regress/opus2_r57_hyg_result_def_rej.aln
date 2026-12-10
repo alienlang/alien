@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 HIGH-1): a synthesized return `ensures` binds `result`, so a helper named `result` called by
+;; the return alias was captured by the return value: `--check-contracts` builds trapped "Not callable" on the VALID 5
+;; (and a fn-typed alias waived the check outright). The return predicate is now checked against `result` as well.
+(def result ((n i64)) -> bool (> n 0))
+(type Pos (i64 p (result p)))
+(def f ((x i64)) -> Pos x)
+(def main () -> i64 (f 5))

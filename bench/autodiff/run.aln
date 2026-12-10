@@ -1,0 +1,131 @@
+#!/usr/bin/env alien-run
+;;; Pinned, interleaved six-language benchmark. Run from the repository root.
+(import sh :as sh)
+(import str :as s)
+
+;; An empty command records an explicitly unavailable optional baseline.
+(struct Arm (name str) (cmd (list str)))
+
+;; Resolves an override or a PATH name without shell interpolation.
+(def- executable ((env str) (fallback str)) -> str (!fs-ro !exec)
+  (let* ((v (sh/getenv env)) (name (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+    (if (and (fx> (len name) 0) (fx= (byte name 0) 47)) (if (sh/exec-p name) name "")
+      (let ((p (sh/which name))) (if (stringp p) p "")))))
+
+;; Reports stderr from any failed build or benchmark rather than using a partial result.
+(def- checked ((repo str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-in-dir repo nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") ": " (at r 1) (at r 2))))))
+
+;; Compiles a native reference arm with an explicit, offline toolchain invocation.
+(def- compile-arm ((name str) (repo str) (tmp str) (cc str) (pre (list str)) (post (list str)))
+    -> Arm (!io !exec)
+  (if (equal cc "")
+    (progn (print (cat "[SKIP] " name " toolchain not found")) (make-arm name nil))
+    (let ((bin (sh/path-join tmp name)))
+      (checked repo (append pre (cons cc (append post (list "-o" bin)))))
+      (make-arm name (list bin)))))
+
+;; Verifies the interpreter dependency without recording a fake NumPy datapoint.
+(def- python-arm ((repo str) (py str)) -> Arm (!io !exec)
+  (let ((probe (if (equal py "") nil (sh/exec-in-dir repo nil (list py "-c" "import numpy") ""))))
+    (if (or (null probe) (not (fx= (at probe 0) 0)))
+      (progn (print "[SKIP] Python with NumPy not found; set ALIEN_PYTHON_BIN") (make-arm "NumPy" nil))
+      (make-arm "NumPy" (list py "bench/autodiff/baseline.py")))))
+
+;; Builds Alien plus all available standalone reference implementations.
+(def- build-arms ((repo str) (tmp str)) -> (list Arm) (!io !fs-ro !exec)
+  (let* ((alien (executable "ALIEN_BIN" (sh/path-join repo "build/alien"))) (bin (sh/path-join tmp "native"))
+         (gcc (executable "ALIEN_CC" "gcc")) (rust (executable "ALIEN_RUSTC" "rustc"))
+         (go (executable "ALIEN_GO_BIN" "go")) (node (executable "ALIEN_NODE_BIN" "node"))
+         (py (executable "ALIEN_PYTHON_BIN" "python3")))
+    (if (equal alien "") (error "build/alien missing; build compiler and tools first")
+      (progn
+        (checked repo (list alien "-O2" "--lib-dir" "lib" "--strict-types" "--caps" "io"
+                        "--file" "bench/autodiff/alien_arm.aln" "--bin" bin))
+        (list (make-arm "Alien" (list bin "--call" "main" "--"))
+              (compile-arm "C" repo tmp gcc nil
+                (list "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "bench/autodiff/baseline.c" "-lm"))
+              (compile-arm "Rust" repo tmp rust nil (list "--edition=2021" "-O" "-C" "target-cpu=native" "bench/autodiff/baseline.rs"))
+              (if (equal go "") (progn (print "[SKIP] Go toolchain not found") (make-arm "Go" nil))
+                (let ((out (sh/path-join tmp "go")))
+                  (checked repo (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOPROXY=off" "GO111MODULE=off" "CGO_ENABLED=0"
+                                  "GOMAXPROCS=4" go "build" "-p=4" "-o" out "bench/autodiff/baseline.go"))
+                  (make-arm "Go" (list out))))
+              (if (equal node "") (progn (print "[SKIP] Node V8 not found") (make-arm "Node" nil))
+                (make-arm "Node" (list node "bench/autodiff/baseline.js")))
+              (python-arm repo py))))))
+
+  ;; Times only the in-process workload and gates every sample on its quantized result.
+(def- sample ((repo str) (prefix (list str)) (arm Arm) (work str) (want str)) -> i64 !exec
+  (let* ((out (checked repo (append prefix (append (arm-cmd arm) (list work))))) (p (s/split-ws out)))
+    (if (and (fx>= (len p) 3) (equal (car p) work) (equal (at p 2) want))
+      (let ((ns (string-to-number (cadr p))))
+        (if (and (fixnump ns) (fx> ns 0)) ns (error (cat "invalid timing: " out))))
+      (error (cat (arm-name arm) " expected checksum " want ": " out)))))
+
+;; Runs one round in the current arm order and keeps a per-language sample history.
+(def- round-loop ((repo str) (prefix (list str)) (arms (list Arm)) (work str) (want str)
+                  (out (map str (list i64)))) -> (map str (list i64)) !exec
+  (if (null arms) out
+    (let* ((a (car arms)) (key (arm-name a)))
+      (round-loop repo prefix (cdr arms) work want
+        (if (null (arm-cmd a)) out (put out key (cons (sample repo prefix a work want) (get-or out key nil))))))))
+
+;; Rotates first/last position across rounds to reduce systematic ordering bias.
+(def- rounds ((repo str) (prefix (list str)) (arms (list Arm)) (work str) (want str) (n i64)
+               (out (map str (list i64)))) -> (map str (list i64)) !exec
+  (if (fx= n 0) out
+    (rounds repo prefix (append (cdr arms) (list (car arms))) work want (fx- n 1)
+      (round-loop repo prefix arms work want out))))
+
+;; Sorts five small samples without using another process.
+(def- insert ((a i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx< a (car xs))) (cons a xs) (cons (car xs) (insert a (cdr xs)))))
+
+;; Builds the sorted sample list for median reporting.
+(def- sorted ((xs (list i64)) (out (list i64))) -> (list i64)
+  (if (null xs) out (sorted (cdr xs) (insert (car xs) out))))
+
+;; Shows missing arms explicitly, or the median of five in-process measurements.
+(def- cell ((m (map str (list i64))) (arm Arm)) -> str
+  (let ((ns (get-or m (arm-name arm) nil)))
+    (if (null ns) "skip" (f64->str (f64/ (f64 (at (sorted ns nil) 2)) 1000000.0)))))
+
+;; Records host load before and after the pinned run.
+(def- uptime-line ((repo str) (label str)) -> bool (!io !fs-ro !exec)
+  (let ((p (sh/which "uptime")))
+    (if (null p) (print "[SKIP] uptime not found")
+      (print (cat "uptime (" label "): " (s/trim (checked repo (list p))))))))
+
+;; Builds columns in presentation order, independent of the rotated execution order.
+(def- cells ((m (map str (list i64))) (arms (list Arm))) -> (list str)
+  (if (null arms) nil (cons (cell m (car arms)) (cells m (cdr arms)))))
+
+;; Emits one verified median row and the corresponding checksum.
+(def- workload ((repo str) (prefix (list str)) (arms (list Arm)) (work str) (want str)) -> bool (!io !exec)
+  (let* ((m (rounds repo prefix arms work want 5 (map))) (cs (cells m arms)))
+    (print (cat "| " work " | " (string-join cs " | ") " | " want " |"))))
+
+;; Requires one quiet, explicitly pinned logical CPU and captures portable results on stdout.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (cpu (if (null args) "0" (car args))) (repo (sh/cwd))
+         (pin (sh/which "taskset")) (limit (sh/which "timeout")))
+    (cond
+      ((null repo) (error "cannot determine repository root"))
+      ((null pin) (progn (print "[SKIP] pinned benchmark: taskset not found") 1))
+      ((null limit) (progn (print "[SKIP] bounded benchmark: timeout not found") 1))
+      (t
+       (sh/with-temp-dir "adlm-bench" (lambda ((tmp str)) -> i64
+         (let* ((arms (build-arms repo tmp))
+                (prefix (list limit "120" pin "-c" cpu "/usr/bin/env" "OPENBLAS_NUM_THREADS=1" "OMP_NUM_THREADS=1" "GOMAXPROCS=1")))
+           (uptime-line repo "start")
+           (print (cat "CPU " cpu ", five interleaved samples per workload; median milliseconds"))
+           (print "| Workload | Alien | C | Rust | Go | Node | NumPy | Checksum |")
+           (print "|---|---:|---:|---:|---:|---:|---:|---:|")
+           (workload repo prefix arms "gradient" "-650304968720")
+           (workload repo prefix arms "hessian" "1158122900")
+           (workload repo prefix arms "fit" "40455000")
+           (uptime-line repo "end")
+           0)))))))

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; SOUNDNESS: `vecp` is not guaranteed true for `pvec` (a pvec is a plain vector at runtime), so a false
+;; `vecp` branch keeps the `pvec` member instead of emptying the union.
+(def bad ((x (or (vec i64) (pvec i64)))) -> (vec i64)
+  (if (vecp x) (vec 1) x))
+
+(def main () -> i64 0)

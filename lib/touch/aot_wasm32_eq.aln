@@ -1,0 +1,111 @@
+;;; Structural equality in Wasm. Mirrors val_eq_rec in am_vm.c, including
+;;; its work charge before the identity fast path and tail walks of lists.
+;;; Reads cur_ctx from global 3 and cur_err from global 4.
+(module touch.aot_wasm32_eq
+  (import touch.aot_wasm32_enc :as w)
+  (export build-eq build-eq-immediate)
+
+  ;; Concatenate instruction fragments into a single Wasm body fragment.
+  (def- seq ((xs (list str)) (buf !strbuf)) -> str
+    (if (null xs) (strbuf-to-str buf) (seq (cdr xs) (strbuf-push-str! buf (car xs)))))
+  ;; Join a short sequence of instructions.
+  (def- code ((xs (list str))) -> str (seq xs (strbuf-new 64)))
+  ;; Encode an opcode with no immediate.
+  (def- o ((op i64)) -> str (bytes-byte op))
+  ;; Encode an opcode with a small unsigned immediate.
+  (def- u ((op i64) (imm i64)) -> str (cat (o op) (w/u32-leb imm)))
+  ;; Read an equality argument or local.
+  (def- g ((i i64)) -> str (u (w/OP-LOCAL-GET) i))
+  ;; Write an equality argument or local.
+  (def- s ((i i64)) -> str (u (w/OP-LOCAL-SET) i))
+  ;; Write an equality local, keeping the value on the stack.
+  (def- tee ((i i64)) -> str (u (w/OP-LOCAL-TEE) i))
+  ;; Read a module global (3=cur_ctx, 4=cur_err).
+  (def- gg ((i i64)) -> str (u (w/OP-GLOBAL-GET) i))
+  ;; Encode a signed i32 constant.
+  (def- k ((i i64)) -> str (cat (o (w/OP-I32-CONST)) (w/s32-leb i)))
+  ;; Encode a signed i64 constant.
+  (def- q ((i i64)) -> str (cat (o (w/OP-I64-CONST)) (w/s64-leb i)))
+  ;; Encode a memory access to the pinned object/context layout.
+  (def- mem ((op i64) (al i64) (off i64)) -> str (cat (u op al) (w/u32-leb off)))
+  ;; Open an empty control block.
+  (def- block ((op i64)) -> str (u op 64))
+  ;; Emit an early return of an AmVal boolean when the condition is true.
+  (def- ret-if ((v i64)) -> str (code (list (block (w/OP-IF)) (q v) (o (w/OP-RETURN)) (o (w/OP-END)))))
+  ;; Emit an early return of AM_NIL after recording a sticky context trap.
+  (def- trap-if ((trap i64) (err i64)) -> str
+    (code (list (block (w/OP-IF)) (k err) (u (w/OP-CALL) trap) (o (w/OP-RETURN)) (o (w/OP-END)))))
+  ;; Resolve a tagged heap object and fail before accessing its payload.
+  (def- ptr ((obj i64) (trap i64) (arg i64) (dst i64)) -> str
+    (code (list (g arg) (g 3) (u (w/OP-CALL) obj) (tee dst) (o (w/OP-I32-EQZ)) (trap-if trap -1))))
+  ;; Recurse into a non-tail member. False and AM_NIL propagate unchanged.
+  (def- eq-child ((self i64) (a str) (b str)) -> str
+    (code (list a b (g 2) (k 1) (o (w/OP-I32-ADD)) (u (w/OP-CALL) self)
+                (tee 9) (q 17) (o (w/OP-I64-NE)) (block (w/OP-IF)) (g 9) (o (w/OP-RETURN)) (o (w/OP-END)))))
+  ;; Load a pair field from a resolved pointer.
+  (def- ld ((p i64) (off i64)) -> str (cat (g p) (mem (w/OP-I64-LOAD) 3 off)))
+  ;; Load the indexed vector/struct lane (both struct pointers are biased by 8).
+  (def- lane ((p i64)) -> str (code (list (g p) (g 8) (o (w/OP-I32-ADD)) (mem (w/OP-I64-LOAD) 3 8))))
+  ;; Preserve the VM's work charge even if equality is statically scalar.
+  (def- charge-one ((trap i64) (work i64)) -> str
+    (code (list (gg 3) (mem (w/OP-I64-LOAD) 3 56) (tee work) (q 0) (o (w/OP-I64-LE-S))
+                (block (w/OP-IF)) (gg 3) (q 0) (mem (w/OP-I64-STORE) 3 56)
+                (k -5) (u (w/OP-CALL) trap) (o (w/OP-RETURN)) (o (w/OP-END))
+                (gg 3) (g work) (q 1) (o (w/OP-I64-SUB)) (mem (w/OP-I64-STORE) 3 56))))
+
+  ;; Handle identity, immediate and mismatched tags before visiting objects.
+  ;; Params: 0=a(i64), 1=b(i64), 2=depth(i32).
+  ;; Locals: 3=tag, 4=pa, 5=pb, 6=na, 7=nb, 8=i (6 i32), 9=work/tmp (1 i64).
+  (def- eq-head ((trap i64)) -> str
+    (code (list (charge-one trap 9) (g 0) (g 1) (o (w/OP-I64-EQ)) (ret-if 17)
+                (g 0) (o (w/OP-I32-WRAP-I64)) (k 7) (o (w/OP-I32-AND)) (tee 3)
+                (g 1) (o (w/OP-I32-WRAP-I64)) (k 7) (o (w/OP-I32-AND)) (o (w/OP-I32-NE)) (ret-if 9)
+                (g 3) (k 1) (o (w/OP-I32-LE-U)) (ret-if 9)
+                (g 3) (k 5) (o (w/OP-I32-EQ)) (ret-if 9)
+                (g 2) (k 256) (o (w/OP-I32-GT-U)) (trap-if trap -6))))
+  ;; Validate pair shape before recursing on the head and looping over the tail.
+  (def- eq-pair ((trap i64) (self i64)) -> str
+    (code (list (g 3) (k 6) (o (w/OP-I32-EQ)) (block (w/OP-IF))
+                (g 4) (mem (w/OP-I32-LOAD) 2 4) (k 16) (o (w/OP-I32-NE)) (trap-if trap -1)
+                (g 5) (mem (w/OP-I32-LOAD) 2 4) (k 16) (o (w/OP-I32-NE)) (trap-if trap -1)
+                (eq-child self (ld 4 8) (ld 5 8)) (ld 4 16) (s 0) (ld 5 16) (s 1)
+                (u (w/OP-BR) 1) (o (w/OP-END)))))
+  ;; Turn validated vector/struct payloads into two sequences of lanes.
+  (def- eq-shape ((trap i64) (p i64) (n i64)) -> str
+    (code (list (g p) (mem (w/OP-I32-LOAD) 2 4) (tee n) (k 7) (o (w/OP-I32-AND)) (trap-if trap -1)
+                (g 3) (k 4) (o (w/OP-I32-EQ)) (block (w/OP-IF))
+                (g n) (k 8) (o (w/OP-I32-LT-U)) (trap-if trap -1)
+                (g n) (k 8) (o (w/OP-I32-SUB)) (tee n) (k 3) (o (w/OP-I32-SHR-U))
+                (g p) (mem (w/OP-I32-LOAD) 2 12) (o (w/OP-I32-NE)) (trap-if trap -1)
+                (g p) (k 8) (o (w/OP-I32-ADD)) (s p) (o (w/OP-END)))))
+  ;; Compare aggregate shape and non-tail lanes before returning to the outer loop.
+  (def- eq-aggregate ((trap i64) (self i64)) -> str
+    (code (list (eq-shape trap 4 6) (eq-shape trap 5 7)
+                (g 3) (k 4) (o (w/OP-I32-EQ)) (block (w/OP-IF))
+                (g 4) (mem (w/OP-I32-LOAD) 2 0) (g 5) (mem (w/OP-I32-LOAD) 2 0)
+                (o (w/OP-I32-NE)) (ret-if 9) (o (w/OP-END))
+                (g 6) (g 7) (o (w/OP-I32-NE)) (ret-if 9) (g 6) (o (w/OP-I32-EQZ)) (ret-if 17)
+                (k 0) (s 8) (g 6) (k 8) (o (w/OP-I32-SUB)) (s 6)
+                (block (w/OP-BLOCK)) (block (w/OP-LOOP))
+                (g 8) (g 6) (o (w/OP-I32-EQ)) (u (w/OP-BR-IF) 1)
+                (eq-child self (lane 4) (lane 5))
+                (g 8) (k 8) (o (w/OP-I32-ADD)) (s 8) (u (w/OP-BR) 0) (o (w/OP-END)) (o (w/OP-END))
+                (lane 4) (s 0) (lane 5) (s 1) (g 2) (k 1) (o (w/OP-I32-ADD)) (s 2) (u (w/OP-BR) 0))))
+  ;; Emit __w_eq(a:i64, b:i64, depth:i32) -> i64. String comparisons share their metered helper.
+  (def build-eq ((trap i64) (obj i64) (str-eq i64) (self i64)) -> str
+    (let ((body (code (list (bytes-byte 2) (bytes-byte 6) (o (w/VAL-I32)) (bytes-byte 1) (o (w/VAL-I64))
+                          (u (w/OP-LOOP) (w/VAL-I64)) (eq-head trap)
+                          (g 3) (k 2) (o (w/OP-I32-EQ)) (block (w/OP-IF))
+                          (g 0) (g 1) (u (w/OP-CALL) str-eq)
+                          (gg 4) (mem (w/OP-I32-LOAD) 2 0) (ret-if 1)
+                          (ret-if 17) (q 9) (o (w/OP-RETURN)) (o (w/OP-END))
+                          (g 3) (k 6) (o (w/OP-I32-GT-U)) (ret-if 9)
+                          (ptr obj trap 0 4) (ptr obj trap 1 5)
+                          (eq-pair trap self) (eq-aggregate trap self) (o (w/OP-END)) (o (w/OP-END))))))
+      (cat (w/u32-leb (len body)) body)))
+
+  ;; Compare against an immediate: __w_eq_imm(a:i64, b:i64) -> i64.
+  (def build-eq-immediate ((trap i64)) -> str
+    (let ((body (code (list (bytes-byte 1) (bytes-byte 1) (o (w/VAL-I64)) (charge-one trap 2)
+                          (q 17) (q 9) (g 0) (g 1) (o (w/OP-I64-EQ)) (o (w/OP-SELECT)) (o (w/OP-END))))))
+      (cat (w/u32-leb (len body)) body))))

@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R59 (Neon R58 HIGH-1): the hygiene walker pushed a lambda's inline parameter spec `(LenFn len pred)` under
+;; the lambda's parameters only, but its lowering runs `pred` inside `(let ((len x)) ...)`, so the nested refined
+;; lambda's always-on `NonEmptyStr` guard called the binder `len` (a function returning 1) and accepted "" in every
+;; build. The capture is a compile-time error.
+(type LenFn (fn (str) i64))
+(type NonEmptyStr (str s (> (len s) 0)))
+(def main () -> i64
+  (funcall
+    (lambda ((x (LenFn len (progn (funcall (lambda ((s NonEmptyStr)) -> i64 7) "") t)))) -> i64 9)
+    (lambda ((s str)) -> i64 1)))

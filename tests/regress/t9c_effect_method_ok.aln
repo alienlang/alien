@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: a trait method may declare an effect clause; the impl and every caller must carry it.
+(trait (Emit a)
+  (emit ((x a)) -> i64 !io)
+  (pure-size ((x a)) -> i64))
+
+(impl (Emit i64)
+  (def emit ((x i64)) -> i64 !io (progn (print (str x)) x))
+  (def pure-size ((x i64)) -> i64 (len (str x))))
+
+(def (shout (a Emit)) ((x a)) -> i64 !io (+ (emit x) (pure-size x)))
+
+(def main () -> (list i64) !io
+  (list (pure-size 123) (emit 7) (shout 5)))

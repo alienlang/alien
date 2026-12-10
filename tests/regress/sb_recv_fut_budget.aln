@@ -1,0 +1,97 @@
+;; regress: modes=o1,o2,gc64k
+;; R51 LOW-1: receiving futures runs the future collection trigger (rt_w2p_fut_gc_pressure), and a Tier-1 sandbox
+;; granted `actors` receives them inside its budget. A collection started there skipped the budget accounting that
+;; rt_alloc_slow keeps around its own collections and lifted the capped heap limit, so the sandbox could allocate past
+;; max-bytes. Here a host closure run inside a 1 MiB sandbox receives 100 unforced futures (enough to reach the trigger)
+;; and then allocates about 2.9 MiB: the sandbox must still report its memory limit, and a 16 MiB sandbox doing the
+;; same must succeed.
+
+;; Build an x86-64 JIT trampoline package that tail-jumps to a runtime entry point by address.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package that branches to a runtime entry point by address (x16).
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; JIT compiler hook of xa-jit-sandbox (Tier-1): forms `(name arity)` name an exported runtime entry point.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((hit (assoc (car forms) symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " (car forms))))
+      ((not (null (assoc "__xa_arch_a64" symalist))) (mk-a64-tramp-pkg (cdr hit) (cadr forms) jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) (cadr forms) jitvbase)))))
+
+;; Child: send n unforced futures to p (each message carries a registered future block), then `done`.
+(def- feeder ((p pid) (n i64)) (!actors)
+  (if (= n 0)
+    (send p (quote done))
+    (progn (send p (future (* n 3))) (feeder p (- n 1)))))
+
+;; Receive n messages, counting the futures among them.
+(def- recv-futs ((n i64) (acc i64)) -> i64 (!actors)
+  (if (= n 0) acc (recv-futs (- n 1) (if (futurep (recv)) (+ acc 1) acc))))
+
+;; A list of n small pairs (about 48 bytes each).
+(def- make-pairs ((n i64) acc)
+  (if (= n 0) acc (make-pairs (- n 1) (cons (cons n n) acc))))
+
+;; Collapse a sandbox result: (ok value), `mem` for the memory-limit error, else the error text.
+(def- sb-class (r)
+  (cond
+    ((eq (at r 0) (quote ok)) (list (quote ok) (at r 1)))
+    ((equal (at r 1) "Sandbox memory limit exceeded") (quote mem))
+    (t (at r 1))))
+
+;; Feed 100 futures to this actor, then receive them and allocate 60000 pairs inside a sandbox of mb bytes.
+(def- run-case ((me pid) (mb i64)) (!actors !jit !dyn)
+  (let* ((_f (spawn feeder (list me 100)))
+         (body (lambda ((n i64) (k i64)) (list (recv-futs n 0) (len (make-pairs k nil)))))
+         (r (xa-jit-sandbox (list "rt_apply_list" 2) "run" (list body (list 100 60000)) "actors" mb 100000000))
+         (d (recv)))
+    (list (sb-class r) d)))
+
+(def main () (!actors !jit !dyn)
+  (let* ((me (self))
+         (small (run-case me 1048576))
+         (big (run-case me 16777216))
+         (after (len (make-pairs 100000 nil))))
+    (list small big after)))

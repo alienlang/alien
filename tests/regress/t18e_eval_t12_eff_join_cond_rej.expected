@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to pure-r expected (router ()), got (router !io)

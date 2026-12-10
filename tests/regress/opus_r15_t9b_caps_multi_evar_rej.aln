@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k
+;; Audit b58437e6 follow-up: an effect variable no argument binds (`!g`) used to turn a call's whole effect into the
+;; unconstrained one, dropping the `!io` that `!e` was bound to. Every bound variable is now charged, so the pure
+;; caller of `dispatch2` with an `(Router !io)` is refused.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(def io-fn ((m map)) -> map !io (print "PWNED") m)
+
+(def (dispatch2 !e !g) ((r (Router !e)) (req map)) -> map (!e !g) (funcall (car (Router-routes r)) req))
+
+(def pure-evil ((r (Router !io)) (m map)) -> map (dispatch2 r m))
+
+(def main () -> i64 !io (len (pure-evil (make-Router (list io-fn)) (make-map))))

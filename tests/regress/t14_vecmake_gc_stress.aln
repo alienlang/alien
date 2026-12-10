@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; GC soundness of vec-make: a young heap fill is rooted across the allocation of a vector too large for the
+;; nursery (the slow path), every slot keeps pointing at the moved fill after many collections (old-to-young write
+;; barrier), and fills stored inside `with-arena` regions survive too.
+
+;; Hide a value from the type checker and the optimizer so the runtime routine handles the call.
+(def- dyn (x) x)
+
+;; Allocate and drop n short lists to force collections; returns the sum of their heads.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (car (list 1 n (str n)))))))
+
+;; Number of slots of v from i on that hold a list equal to want and eq to the first slot.
+(def- count-ok ((v vec) (want list) (i i64) (acc i64)) -> i64
+  (if (fx>= i (vec-len v))
+    acc
+    (count-ok v want (fx+ i 1)
+      (if (and (equal (vec-ref v i) want) (eq (vec-ref v i) (vec-ref v 0))) (fx+ acc 1) acc))))
+
+;; A freshly allocated fill (young) replicated into n slots, checked after heavy churn.
+(def- young-fill ((n i64)) -> list
+  (let* ((fill (list (dyn 7) (str "seven") (list 8 9)))
+         (v (vec-make n fill))
+         (c (churn 200000 0)))
+    (list (vec-len v) (count-ok v (list 7 "seven" (list 8 9)) 0 0) c)))
+
+;; Many medium vectors with fresh fills interleaved with churn.
+(def- many ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let* ((fill (list k (str k)))
+           (v (vec-make (fx+ 100 (fx* k 37)) fill))
+           (_c (churn 500 0)))
+      (many (fx- k 1) (fx+ acc (count-ok v (list k (str k)) 0 0))))))
+
+;; vec-make inside an arena region, with a fill from outside and from inside the region.
+(def- arena-fill () -> list
+  (let ((outer (list 'o (str "uter"))))
+    (with-arena
+      (let* ((inner (list 'i (dyn 1)))
+             (a (vec-make 5000 outer))
+             (b (vec-make 5000 inner))
+             (_c (churn 20000 0)))
+        (list (count-ok a (list 'o "uter") 0 0) (count-ok b (list 'i 1) 0 0))))))
+
+(def main ()
+  (list (young-fill 300000) (young-fill (dyn 9)) (many 60 0) (arena-fill)))

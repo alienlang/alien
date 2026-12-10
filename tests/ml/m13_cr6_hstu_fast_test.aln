@@ -1,0 +1,605 @@
+;;; tests/ml/m13_cr6_hstu_fast_test.aln -- CR6-W2 shared-memory tiled CUDA HSTU_ATTN_FWD / HSTU_ATTN_BWD.
+;;;
+;;; Gate 1 (cc + ptxas): the 12 entries of RT_CUDA_HSTU_FAST_PTX_SRC (ext/ml/rt_cuda_hstu_fast.h) assemble with
+;;;   0 stack frame, 0 spill bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is
+;;;   missing; sm_100 [SKIP]s on a ptxas without it).
+;;; Gate 2 (cc): a C harness that includes ext/ml/alien_ml_rt.c runs 18 CUDA sessions under ALIEN_ML_HSTU_FAST=2 and
+;;;   checks the CUfunction cache: C1 every session keeps its fast kernels with more sessions than the 16 slots,
+;;;   C2 an entry is keyed on the CUcontext too, C3 rt_cuda_shutdown unbinds and a re-initialized session
+;;;   rebinds, C4 all three column variants got their shared-memory opt-in. Native and ASan + UBSan builds, on
+;;;   the mock driver always and on the real driver with ALIEN_ML_HSTU_FAST_GPU=1 (ALIEN_ML_HSTU_FAST_HARNESS_DIR keeps
+;;;   the harness builds for reuse, so the slow sanitizer build can run before taking the GPU).
+;;; Gate 3 (live CUDA, ALIEN_ML_HSTU_FAST_GPU=1 inside an exclusive GPU allocation): a CPU daemon, a CUDA daemon
+;;;   with ALIEN_ML_HSTU_FAST=2 + ALIEN_ML_PLAN_CGRAPH=1 (fast) and one with ALIEN_ML_HSTU_FAST=0 (slow) run the
+;;;   same data: jagged lengths (empty and single-row sequences included), S up to 520, H 1..16, D 16 / 19 / 30
+;;;   / 32 / 48 / 64 / 100 / 128 (and 200, which keeps the alien_pr_hstu_* kernels), f32 and bf16, causal and
+;;;   non-causal, no bias, rel bias (bias_H 1 or H), all four dense-bias broadcast codes, every norm mode.
+;;;   HSTU_ATTN_FWD and HSTU_ATTN_BWD must match the CPU and the slow daemon, the fast backward must be
+;;;   bit-identical run to run, and the INFO launch counters prove which kernels ran. NaN inputs (Q, K, V, dO) must give
+;;;   NaN at exactly the CPU's positions; malformed offsets (an uncovered tail, a sequence longer than max_S
+;;;   with a bias, wrapping i64 offsets whose s1 - s0 overflows to +32) must leave exactly the slow kernels' zero
+;;;   rows with no CUDA fault; a captured HSTU fwd + bwd plan must record
+;;;   one CUDA Graph, replay it at least 10 times and track the CPU plan. Every daemon ends with its starting
+;;;   handle count. With --asan or ALIEN_ML_HSTU_FAST_ASAN=1 the fast daemon is an ASan + UBSan build
+;;;   (ALIEN_ML_HSTU_FAST_ASAN_BIN when prebuilt, else built with the san_probe compiler; ALIEN_ML_SAN_CC
+;;;   picks it, e.g. clang).
+;;;
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr6_hstu_fast_test.aln --run main
+;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
+
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; Fails the gate with its assertion label.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "CR6 HSTU fast: " label))))
+
+;; Unwraps a daemon result (ok . v) or raises with the protocol error.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR6 HSTU fast " label ": " (format-sexp r)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: ptxas certification of the fast PTX
+;; ---------------------------------------------------------------------------
+
+;; Counts non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Assembles the fast PTX for one target: every entry 0 stack / 0 spill and no warning. An optional target
+;; [SKIP]s only when this ptxas does not know it.
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (optional bool)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
+         (txt (cat (at r 1) (at r 2)))
+         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+    (cond
+      ((and optional (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
+       (print (cat "[SKIP] ptxas " arch ": not supported by this ptxas")))
+      (t (check (cat "ptxas " arch ": " (at r 2)) (fx= 0 (at r 0)))
+         (check (cat arch ": ptxas warning: " txt) (not (s/contains txt "warning")))
+         (check (cat arch ": expected " (str n) " entries with 0 stack / spill, got " (str zeros)) (fx= n zeros))
+         (print (cat "[PASS] ptxas " arch ": " (str n) " fast HSTU entries, 0 stack frame, 0 spill stores / loads"))))
+    t))
+
+;; Gate 1 driver: extracts RT_CUDA_HSTU_FAST_PTX_SRC with a libc-only C program and certifies it on four targets.
+(def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cc (sh/which "cc"))
+         (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
+         (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
+    (if (or (null cc) (null ptxas))
+      (print "[SKIP] fast HSTU ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
+      (let* ((src (sh/path-join dir "hstu_fast_ptx.c"))
+             (bin (sh/path-join dir "hstu_fast_ptx"))
+             (ptx (sh/path-join dir "hstu_fast.ptx"))
+             (_w (sh/write-atomic src (cat "#include <stdio.h>\n#include \"rt_cuda_hstu_fast.h\"\n"
+                                           "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
+                                           "  fputs(RT_CUDA_HSTU_FAST_PTX_SRC, stdout); return 0; }\n") 384))
+             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src "-o" bin) ""))
+             (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
+             (r (sh/exec-cmd (list bin) ""))
+             (_o (sh/write-atomic ptx (at r 1) 384))
+             (n (count-sub (at r 1) ".visible .entry" 0 0)))
+        (check (cat "fast HSTU PTX has 12 entries, got " (str n)) (fx= n 12))
+        (ptxas-arch! ptxas ptx dir "sm_80" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_86" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_90" n nil)
+        (ptxas-arch! ptxas ptx dir "sm_100" n t)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: CUfunction cache lifecycle (C harness)
+;; ---------------------------------------------------------------------------
+
+;; The C lifecycle harness (cat chunks keep each call small).
+(def- harness-src () -> str
+  (cat
+       (cat "/* CR6-W2 g_rt_hstu_fast lifecycle: >16 live sessions, context changes, rt_cuda_shutdown / re-init.\n"
+            " * argv[1] = mock libcuda path, or \"-\" for the real driver. */\n"
+            "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n\n"
+            "#define NS 18\nstatic int g_fail;\n"
+            "#define CHECK(c, ...) do { if (!(c)) { fprintf(stderr, \"FAIL %s:%d: \", __FILE__, __LINE__); \\\n"
+            "    fprintf(stderr, __VA_ARGS__); fprintf(stderr, \"\\n\"); g_fail++; } } while (0)\n\n"
+            "static RtState *new_state(int i) {\n"
+            "    RtState *st = calloc(1, sizeof *st);\n"
+            "    if (!st) abort();\n"
+            "    st->dir_fd = -1;\n    st->lock_fd = -1;\n"
+            "    st->handle_seed = (0x2345678ULL + (uint64_t)i * 0x10001ULL) & RT_HANDLE_GEN_MASK;\n"
+            "    return st;\n}\n\n"
+            "static bool cuda_up(RtState *st) {\n"
+            "    char eb[256] = { 0 }, ec[64] = { 0 };\n"
+            "    if (!rt_cuda_init(st, true, 0, eb, sizeof eb) || !st->cu.loaded) {\n"
+            "        fprintf(stderr, \"rt_cuda_init: %s\\n\", eb);\n        return false;\n    }\n"
+            "    if (!rt_cuda_ensure_plan_recsys_mod(st, ec, eb, sizeof eb)) {\n"
+            "        fprintf(stderr, \"plan_recsys module: %s %s\\n\", ec, eb);\n        return false;\n    }\n"
+            "    return true;\n}\n\n")
+       (cat "static int entries_of(const RtState *st) {\n"
+            "    int n = 0;\n"
+            "    for (int i = 0; i < RT_HSTU_FAST_ENTS; ++i) n += g_rt_hstu_fast[i].st == st;\n"
+            "    return n;\n}\n\n"
+            "/* Strict selection of variant v (the D <= 32 / 64 / 128 kernels) with all 12 functions resolved. */\n"
+            "static int select_fast(RtState *st, int v) {\n"
+            "    RtHstuFastFns fn;\n    memset(&fn, 0, sizeof fn);\n"
+            "    char ec[64] = { 0 }, eb[256] = { 0 };\n"
+            "    int r = rt_hstu_fast_select(st, true, v, &fn, ec, eb, sizeof eb);\n"
+            "    for (int k = 0; r == 1 && k < RT_HSTU_FAST_NV; ++k)\n"
+            "        if (!fn.fwd[k] || !fn.dq[k] || !fn.dkv[k]) r = -2;\n"
+            "    if (r == 1 && (!fn.dbrel || !fn.dbdense || !fn.prep)) r = -3;\n"
+            "    if (r == 1 && fn.vmask != 7u) r = -4;\n"
+            "    if (r != 1) fprintf(stderr, \"select: %d %s %s\\n\", r, ec, eb);\n"
+            "    return r;\n}\n\n")
+       (cat "int main(int argc, char **argv) {\n"
+            "    if (argc < 2) return 2;\n"
+            "    setenv(\"ALIEN_ML_HSTU_FAST\", \"2\", 1);\n"
+            "    if (strcmp(argv[1], \"-\") != 0) {\n"
+            "        setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n        setenv(\"ALIEN_ML_CUDA_LIB\", argv[1], 1);\n"
+            "        setenv(\"ALIEN_ML_NO_CUBLAS\", \"1\", 1);\n    }\n"
+            "    RtState *s[NS];\n"
+            "    for (int i = 0; i < NS; ++i) {\n        s[i] = new_state(i);\n        if (!cuda_up(s[i])) return 3;\n    }\n"
+            "    /* C1 + C4: more live sessions than slots: every one keeps all variants (strict mode), twice over. */\n"
+            "    for (int round = 0; round < 2; ++round)\n"
+            "        for (int i = 0; i < NS; ++i) CHECK(select_fast(s[i], (i + round) % 3) == 1, \"C1 round %d: session %d\", round, i);\n"
+            "    /* C2: keyed on the context too. */\n"
+            "    RtHstuFastFns fn;\n    CUcontext keep = s[NS - 1]->cu.ctx;\n"
+            "    s[NS - 1]->cu.ctx = (CUcontext)(void *)&g_fail;\n"
+            "    CHECK(!rt_hstu_fast_lookup(s[NS - 1], &fn), \"C2: entry matched a different CUcontext\");\n"
+            "    CHECK(select_fast(s[NS - 1], 1) == 1, \"C2: no rebind under the new context\");\n"
+            "    s[NS - 1]->cu.ctx = keep;\n"
+            "    CHECK(!rt_hstu_fast_lookup(s[NS - 1], &fn), \"C2: other context's entry matched after restore\");\n"
+            "    CHECK(select_fast(s[NS - 1], 2) == 1, \"C2: no rebind after restore\");\n"
+            "    /* C3: rt_cuda_shutdown unbinds; a re-initialized session binds again. */\n"
+            "    for (int i = 0; i < NS; ++i) {\n        rt_cuda_shutdown(s[i]);\n"
+            "        CHECK(entries_of(s[i]) == 0, \"C3: session %d kept %d entries\", i, entries_of(s[i]));\n    }\n"
+            "    for (int i = 0; i < RT_HSTU_FAST_ENTS; ++i) CHECK(g_rt_hstu_fast[i].st == NULL, \"C3: slot %d bound\", i);\n"
+            "    for (int i = 0; i < NS; ++i) {\n        if (!cuda_up(s[i])) return 3;\n"
+            "        CHECK(select_fast(s[i], 0) == 1, \"C3: session %d not rebound\", i);\n    }\n"
+            "    for (int i = 0; i < NS; ++i) {\n        rt_cuda_shutdown(s[i]);\n"
+            "        CHECK(entries_of(s[i]) == 0, \"C3: session %d bound after the final shutdown\", i);\n        free(s[i]);\n    }\n"
+            "    if (g_fail) return 1;\n    printf(\"HSTU_FAST_CACHE_OK\\n\");\n    return 0;\n}\n")))
+
+;; Runs the harness against one driver ("-" = real libcuda): pass marker and no sanitizer report.
+(def- run-case! ((label str) (bin str) (env (list str)) (driver str)) -> bool (!io !exec !try)
+  (let* ((r (sh/exec-cmd (append (cons "/usr/bin/env" env) (list bin driver)) ""))
+         (out (cat (at r 1) (at r 2))))
+    (check (cat label ": rc " (str (at r 0)) ": " out)
+           (and (fx= 0 (at r 0)) (s/contains out "HSTU_FAST_CACHE_OK") (not (s/contains out "Sanitizer"))
+                (not (s/contains out "runtime error"))))
+    (print (cat "[PASS] " label))
+    t))
+
+;; SHA-256 over every ext/ml .c / .h file (name and contents, sorted): the sources a harness build compiles.
+(def- src-digest () -> str !fs-ro
+  (s/bytes-to-hex (sha256 (string-join (digest-parts (s/sort-strings (sys-readdir "ext/ml")) nil) "\n"))))
+
+;; Tail loop of src-digest: "name:sha256" of each .c / .h entry.
+(def- digest-parts ((names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (cond
+    ((null names) (reverse acc))
+    ((or (s/ends-with (car names) ".c") (s/ends-with (car names) ".h"))
+     (digest-parts (cdr names) (cons (cat (car names) ":" (s/bytes-to-hex (sha256 (read-file (sh/path-join "ext/ml" (car names))))))
+                                     acc)))
+    (t (digest-parts (cdr names) acc))))
+
+;; Builds one harness variant (reusing a build in ALIEN_ML_HSTU_FAST_HARNESS_DIR whose recorded source and flags
+;; and ext/ml digest match, so a sanitizer build can happen outside the GPU allocation), runs it on the mock driver and,
+;; when live, on the real driver.
+(def- variant! ((label str) (cc str) (flags (list str)) (env (list str)) (dir str) (mock str) (live bool)) -> bool
+  (!io !fs !fs-ro !exec !try)
+  (let* ((hdir (sh/getenv-or "ALIEN_ML_HSTU_FAST_HARNESS_DIR" ""))
+         (bdir (if (and (fx> (len hdir) 0) (sh/dir-p hdir)) hdir dir))
+         (bin (sh/path-join bdir (cat "hfc_" label)))
+         (stamp (sh/path-join bdir (cat "hfc_" label ".stamp")))
+         (key (cat cc "\n" (string-join flags " ") "\n" (src-digest) "\n" (harness-src)))
+         (fresh (and (sh/exec-p bin) (sh/file-p stamp) (equal (read-file stamp) key))))
+    (if fresh
+      (print (cat "[INFO] " label " harness reused from " bdir))
+      (let ((b (sh/exec-cmd (append (cons cc flags)
+                                    (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                          (sh/path-join dir "hstu_fast_cache.c") "-o" bin "-pthread" "-ldl" "-lm"))
+                            "")))
+        (check (cat "build " label " harness: " (at b 2)) (fx= 0 (at b 0)))
+        (check "write harness stamp" (sh/write-atomic stamp key 384))))
+    (run-case! (cat label ": mock CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
+               bin env mock)
+    (if live
+      (run-case! (cat label ": live CUDA, 18 sessions, ALIEN_ML_HSTU_FAST=2 (C1 eviction, C2 context, C3 shutdown, C4 opt-in)")
+                 bin env "-")
+      (print (cat "[SKIP] " label " live CUDA: set ALIEN_ML_HSTU_FAST_GPU=1 within an exclusive GPU allocation")))
+    t))
+
+;; Gate 2 driver: writes the harness, builds the mock driver, runs the native and ASan + UBSan variants.
+(def- cache-gate! ((dir str) (live bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] fast HSTU cache gate: cc not found")
+      (let* ((_w (check "write harness" (sh/write-atomic (sh/path-join dir "hstu_fast_cache.c") (harness-src) 384)))
+             (mock (sh/path-join dir "mock_libcuda.so"))
+             (m (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-o" mock
+                                   "ext/ml/mock_libcuda.c") ""))
+             (_m (check (cat "build mock libcuda: " (at m 2)) (fx= 0 (at m 0))))
+             (asan (sp/probe-sanitizer-cc 'asan-ubsan nil)))
+        (variant! "native" cc (list "-O2" "-march=native") nil dir mock live)
+        (if (eq (car asan) 'ok)
+          (variant! "asan-ubsan" (cdr asan) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all"
+                                                  "-fno-omit-frame-pointer")
+                    (list "ASAN_OPTIONS=abort_on_error=1:detect_leaks=0:protect_shadow_gap=0"
+                          "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1") dir mock live)
+          (print (cat "[SKIP] asan-ubsan harness: " (cdr asan))))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: live parity
+;; ---------------------------------------------------------------------------
+
+;; LCG step for deterministic data.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n f32 values in (-scale, scale); position nan-at (when in range) holds a NaN.
+(def- rnd ((seed i64) (n i64) (scale f64) (nan-at i64)) -> f32-vec
+  (let (((v !f32-vec) (rnd-fill! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 7)) scale)))
+    (if (and (fx>= nan-at 0) (fx< nan-at n)) (put v nan-at (f64/ 0.0 0.0)) v)))
+
+;; Tail loop of rnd.
+(def- rnd-fill! ((v !f32-vec) (i i64) (n i64) (x i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n)
+    v
+    (let (((v1 !f32-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0)))))
+      (rnd-fill! v1 (fx+ i 1) n (lcg x) scale))))
+
+;; i64-vec from a list.
+(def- iv ((xs (list i64))) -> i64-vec
+  (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+    (iv-fill! v 0 xs)))
+
+;; Tail loop of iv.
+(def- iv-fill! ((v !i64-vec) (i i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (iv-fill! v1 (fx+ i 1) (cdr xs)))))
+
+;; Prefix offsets of a length list.
+(def- offs-of ((lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
+  (if (null lens) (reverse (cons acc out)) (offs-of (cdr lens) (fx+ acc (car lens)) (cons acc out))))
+
+;; n lengths in [1, s] (deterministic).
+(def- rnd-lens ((seed i64) (n i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rnd-lens (lcg seed) (fx- n 1) s (cons (fx+ 1 (fxmod (fx/ seed 13) s)) acc))))
+
+;; One parity case: bias 0 none, 1 rel (bias_H = H), 2 rel (bias_H = 1), -1..-4 dense codes; nan-t picks the
+;; tensor (0 Q, 1 K, 2 V, 3 dO, -1 none) that gets a NaN at element nan-at.
+(struct Case (label str) (b i64) (s i64) (h i64) (d i64) (dt sym) (bias i64) (causal bool) (norm i64) (lens (list i64))
+        (nan-t i64) (nan-at i64))
+
+;; The bias_H wire code of a case.
+(def- bias-code ((c Case)) -> i64
+  (let ((k (case-bias c)))
+    (cond ((fx= k 1) (case-h c)) ((fx= k 2) 1) (t k))))
+
+;; Element count of the case's bias (0 when none).
+(def- bias-n ((c Case)) -> i64
+  (let* ((k (case-bias c)) (s (case-s c)))
+    (cond
+      ((fx= k 0) 0)
+      ((fx> k 0) (fx* (bias-code c) (fx- (fx* 2 s) 1)))
+      (t (let* ((code (fx- 0 (fx+ k 1)))
+                (bb (if (fx= (fxand code 2) 0) 1 (case-b c)))
+                (hb (if (fx= (fxand code 1) 0) 1 (case-h c))))
+           (fx* (fx* bb hb) (fx* s s)))))))
+
+;; Handles of one case on one daemon: q k v offs bias (-1 when none) dO.
+(struct Up (sess rt/RtSession) (q i64) (k i64) (v i64) (offs i64) (bias i64) (dout i64))
+
+;; The optional bias handle of an Up.
+(def- bias-opt ((u Up)) -> (? i64)
+  (if (fx< (up-bias u) 0) nil (up-bias u)))
+
+;; Uploads a case's tensors (bf16 rounding happens identically on every daemon).
+(def- upload! ((sess rt/RtSession) (c Case) (tl i64)) -> Up (!io !fs !net !try)
+  (let* ((n (fx* tl (fx* (case-h c) (case-d c))))
+         (nt (case-nan-t c)) (na (case-nan-at c))
+         (up (lambda (seed scale k) (let ((v (rnd seed n scale (if (fx= nt k) na -1))))
+                                      (ok "upload" (if (eq (case-dt c) 'bf16) (rt/rt-upload-bf16 sess v) (rt/rt-upload-f32 sess v))))))
+         (bn (bias-n c)))
+    (make-up sess (up 11 0.6 0) (up 12 0.6 1) (up 13 1.0 2) (ok "upload offs" (rt/rt-upload-i64 sess (iv (offs-of (case-lens c) 0 nil))))
+             (if (fx> bn 0) (ok "upload bias" (rt/rt-upload-f32 sess (rnd 14 bn 0.3 -1))) -1)
+             (up 15 1.0 3))))
+
+;; Frees handles, ignoring stale ones.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Frees every handle of an Up.
+(def- free-up! ((u Up)) -> bool (!io !net !try)
+  (free-all! (up-sess u) (list (up-q u) (up-k u) (up-v u) (up-offs u) (up-dout u) (up-bias u))))
+
+;; An integer INFO field of a daemon (0 when absent, e.g. cuda_launches on the CPU daemon).
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* ((m (ok "INFO" (rt/rt-info sess)))
+         (v (if (has m key) (s/parse-int-strict (get m key)) nil)))
+    (if (null v) 0 v)))
+
+;; Downloads a handle as f32 values (bf16 widened exactly).
+(def- down ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs-ro !net !try)
+  (ok "download" (if (eq dt 'bf16) (rt/rt-download-bf16 sess h) (rt/rt-download-f32 sess h))))
+
+;; HSTU_ATTN_FWD of a case on one daemon: (output, launches used).
+(def- fwd! ((c Case) (u Up) (tl i64)) -> (pair f32-vec i64) (!io !fs-ro !net !try)
+  (let* ((sess (up-sess u))
+         (l0 (info-int sess "cuda_launches"))
+         (h (ok "HSTU_ATTN_FWD" (rt/rt-hstu-attn-fwd sess (up-q u) (up-k u) (up-v u) (up-offs u) (bias-opt u) (case-b c) tl (case-h c)
+                                                    (case-d c) (case-s c) (bias-code c) 0.25 (case-norm c) (case-causal c))))
+         (l1 (info-int sess "cuda_launches"))
+         (o (down sess h (case-dt c))))
+    (free-all! sess (list h))
+    (cons o (fx- l1 l0))))
+
+;; HSTU_ATTN_BWD of a case on one daemon: (packed gradients, raw bytes, launches used).
+(def- bwd! ((c Case) (u Up) (tl i64)) -> (list any) (!io !fs-ro !net !try)
+  (let* ((sess (up-sess u))
+         (l0 (info-int sess "cuda_launches"))
+         (h (ok "HSTU_ATTN_BWD" (rt/rt-hstu-attn-bwd sess (up-dout u) (up-q u) (up-k u) (up-v u) (up-offs u) (bias-opt u) (case-b c) tl
+                                                    (case-h c) (case-d c) (case-s c) (bias-code c) 0.25 (case-norm c)
+                                                    (case-causal c))))
+         (l1 (info-int sess "cuda_launches"))
+         (g (ok "download" (rt/rt-download-f32 sess h)))
+         (raw (ok "bytes" (rt/rt-download-bytes sess h))))
+    (free-all! sess (list h))
+    (list g raw (fx- l1 l0))))
+
+;; Absolute value.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; max_i |a - b| / (1 + |b|); both NaN agrees, one NaN or a length mismatch counts as 1e30.
+(def- max-rel ((a f32-vec) (b f32-vec) (i i64) (best f64)) -> f64
+  (cond
+    ((not (fx= (f32-vec-len a) (f32-vec-len b))) 1.0e30)
+    ((fx>= i (f32-vec-len a)) best)
+    (t (let* ((x (f64 (f32-vec-ref a i))) (y (f64 (f32-vec-ref b i)))
+              (xn (not (f64= x x))) (yn (not (f64= y y)))
+              (d (cond ((and xn yn) 0.0) ((or xn yn) 1.0e30) (t (f64/ (fabs (f64- x y)) (f64+ 1.0 (fabs y)))))))
+         (max-rel a b (fx+ i 1) (if (f64> d best) d best))))))
+
+;; Number of NaN entries.
+(def- nans ((a f32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (f32-vec-len a)) acc
+    (nans a (fx+ i 1) (if (f64= (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref a i))) acc (fx+ acc 1)))))
+
+;; Total rows of a case.
+(def- total-l ((c Case)) -> i64
+  (nth (length (case-lens c)) (offs-of (case-lens c) 0 nil)))
+
+;; True when the fast kernels take the case (D <= 128; a rel bias needs max_S <= 2048).
+(def- eligible ((c Case)) -> bool
+  (fx<= (case-d c) 128))
+
+;; Runs one case on the three daemons and checks parity, determinism and which kernels ran.
+(def- case! ((cpu rt/RtSession) (fast rt/RtSession) (slow rt/RtSession) (c Case)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tl (total-l c))
+         (uc (upload! cpu c tl)) (uf (upload! fast c tl)) (us (upload! slow c tl))
+         (fc (fwd! c uc tl)) (ff (fwd! c uf tl)) (fs (fwd! c us tl))
+         (bc (bwd! c uc tl)) (bf (bwd! c uf tl)) (bs (bwd! c us tl)) (bf2 (bwd! c uf tl))
+         (tol (if (eq (case-dt c) 'bf16) 1.0e-2 1.0e-4))
+         (ef (max-rel (car ff) (car fc) 0 0.0)) (es (max-rel (car ff) (car fs) 0 0.0))
+         (eb (max-rel (car bf) (car bc) 0 0.0)) (ebs (max-rel (car bf) (car bs) 0 0.0))
+         (lab (case-label c)))
+    (free-up! uc) (free-up! uf) (free-up! us)
+    (check (cat lab ": fwd vs CPU " (str ef)) (f64< ef tol))
+    (check (cat lab ": fwd vs FAST=0 " (str es)) (f64< es tol))
+    (check (cat lab ": bwd vs CPU " (str eb)) (f64< eb (f64* tol 10.0)))
+    (check (cat lab ": bwd vs FAST=0 " (str ebs)) (f64< ebs (f64* tol 10.0)))
+    (check (cat lab ": NaN count fwd " (str (nans (car ff) 0 0)) " cpu " (str (nans (car fc) 0 0)))
+           (fx= (nans (car ff) 0 0) (nans (car fc) 0 0)))
+    (check (cat lab ": NaN count bwd " (str (nans (car bf) 0 0)) " cpu " (str (nans (car bc) 0 0)))
+           (fx= (nans (car bf) 0 0) (nans (car bc) 0 0)))
+    (check (cat lab ": backward not bit-identical run to run") (or (not (eligible c)) (equal (nth 1 bf) (nth 1 bf2))))
+    (check (cat lab ": FAST=0 daemon launches fwd " (str (cdr fs)) " bwd " (str (nth 2 bs)))
+           (and (fx= (cdr fs) 1) (fx= (nth 2 bs) 2)))
+    (check (cat lab ": fast daemon launches fwd " (str (cdr ff)) " bwd " (str (nth 2 bf)))
+           (if (eligible c) (and (fx= (cdr ff) 2) (fx>= (nth 2 bf) 3)) (and (fx= (cdr ff) 1) (fx= (nth 2 bf) 2))))
+    (print (cat "[PASS] " lab ": fwd err " (str ef) " (vs FAST=0 " (str es) "), bwd err " (str eb) " (vs FAST=0 " (str ebs)
+                ")" (if (eligible c) ", bwd bit-identical x2, fast kernels" ", alien_pr_hstu_* kernels (D > 128, atomic d_bias)")))
+    t))
+
+;; Runs every case.
+(def- cases! ((cpu rt/RtSession) (fast rt/RtSession) (slow rt/RtSession) (cs (list Case))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cs) t (let ((_c (case! cpu fast slow (car cs)))) (cases! cpu fast slow (cdr cs)))))
+
+;; The parity case list (labels name the shape).
+(def- case-list () -> (list Case)
+  (list (make-case "flagship-like dense 1x1 causal f32 D=64" 8 128 4 64 'f32 -1 t 0 (rnd-lens 101 8 128 nil) -1 0)
+        (make-case "rel bias_H=H causal norm1 D=32" 6 100 2 32 'f32 1 t 1 (rnd-lens 102 6 100 nil) -1 0)
+        (make-case "rel bias_H=1 non-causal norm2 D=48" 5 70 3 48 'f32 2 nil 2 (rnd-lens 103 5 70 nil) -1 0)
+        (make-case "dense per-(b,h) causal D=128" 4 96 2 128 'f32 -4 t 0 (rnd-lens 104 4 96 nil) -1 0)
+        (make-case "no bias non-causal D=19" 4 90 2 19 'f32 0 nil 1 (rnd-lens 105 4 90 nil) -1 0)
+        (make-case "rel bf16 causal norm2 D=30" 3 77 2 30 'bf16 1 t 2 (rnd-lens 106 3 77 nil) -1 0)
+        (make-case "dense Hb=H empty+single rows D=16" 7 200 1 16 'f32 -2 nil 0 (list 0 1 200 37 0 1 64) -1 0)
+        (make-case "S=520 H=16 causal D=16" 3 520 16 16 'f32 0 t 0 (list 520 300 1) -1 0)
+        (make-case "bf16 H=8 causal D=64" 5 64 8 64 'bf16 0 t 0 (rnd-lens 109 5 64 nil) -1 0)
+        (make-case "bf16 non-multiple-of-4 D=100" 3 60 2 100 'bf16 0 t 0 (list 60 33 7) -1 0)
+        (make-case "dense Bb=B causal D=64" 4 40 2 64 'f32 -3 t 0 (rnd-lens 111 4 40 nil) -1 0)
+        (make-case "H=1 rel causal D=64" 9 130 1 64 'f32 1 t 0 (rnd-lens 112 9 130 nil) -1 0)
+        (make-case "D=200 (alien_pr_hstu_* kernels)" 3 50 2 200 'f32 1 t 0 (list 50 20 1) -1 0)
+        (make-case "NaN in Q" 5 130 2 64 'f32 1 t 0 (rnd-lens 114 5 130 nil) 0 645)
+        (make-case "NaN in K" 5 130 2 64 'f32 0 t 0 (rnd-lens 115 5 130 nil) 1 645)
+        (make-case "NaN in V" 5 130 2 64 'f32 -1 t 0 (rnd-lens 116 5 130 nil) 2 700)
+        (make-case "NaN in dO" 5 130 2 30 'f32 2 t 0 (rnd-lens 117 5 130 nil) 3 700)))
+
+;; Malformed offsets (GPU only; the CPU op rejects them): rows of a sequence longer than max_S with a bias and an
+;; uncovered tail must stay exactly zero, like the alien_pr_hstu_* kernels leave them; valid rows must match.
+(def- malformed! ((fast rt/RtSession) (slow rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (make-case "malformed offsets" 3 16 2 32 'f32 1 t 0 (list 10 20 5 5) -1 0))
+         (tl (total-l c))
+         (fix (lambda (u) (let ((_f (free-all! (up-sess u) (list (up-offs u)))))
+                            (make-up (up-sess u) (up-q u) (up-k u) (up-v u) (ok "offs" (rt/rt-upload-i64 (up-sess u) (iv (list 0 10 30 35))))
+                                     (up-bias u) (up-dout u)))))
+         (uf (fix (upload! fast c tl))) (us (fix (upload! slow c tl)))
+         (b3 (lambda (u) (rt/rt-hstu-attn-fwd (up-sess u) (up-q u) (up-k u) (up-v u) (up-offs u) (bias-opt u) 3 tl 2 32 16 2 0.25 0 t)))
+         (g3 (lambda (u) (rt/rt-hstu-attn-bwd (up-sess u) (up-dout u) (up-q u) (up-k u) (up-v u) (up-offs u) (bias-opt u) 3 tl 2 32 16 2
+                                              0.25 0 t)))
+         (hf (ok "fast fwd" (b3 uf))) (hs (ok "slow fwd" (b3 us))) (gf (ok "fast bwd" (g3 uf))) (gs (ok "slow bwd" (g3 us)))
+         (of (down fast hf 'f32)) (os (down slow hs 'f32)) (df (down fast gf 'f32)) (ds (down slow gs 'f32))
+         (row (fx* 2 32)))
+    (free-all! fast (list hf gf)) (free-all! slow (list hs gs)) (free-up! uf) (free-up! us)
+    (check (cat "malformed: fwd vs FAST=0 " (str (max-rel of os 0 0.0))) (f64< (max-rel of os 0 0.0) 1.0e-5))
+    (check (cat "malformed: bwd vs FAST=0 " (str (max-rel df ds 0 0.0))) (f64< (max-rel df ds 0 0.0) 1.0e-4))
+    (check "malformed: skipped / uncovered rows are zero" (and (zero-rows of (fx* 10 row) (fx* 30 row)) (zero-rows of (fx* 35 row) (fx* 40 row))))
+    (check "malformed: valid rows were written" (not (zero-rows of 0 row)))
+    (print "[PASS] malformed offsets: L > max_S sequence and uncovered tail rows stay zero, valid rows == FAST=0")
+    t))
+
+;; Swaps an Up's offsets for raw little-endian i64 bytes (hex): values no Alien fixnum literal can carry.
+(def- raw-offs! ((u Up) (hex str)) -> Up (!io !fs !net !try)
+  (let ((_f (free-all! (up-sess u) (list (up-offs u)))))
+    (make-up (up-sess u) (up-q u) (up-k u) (up-v u) (ok "raw offs" (rt/rt-upload-bytes (up-sess u) "i64" 2 (s/hex-to-bytes hex)))
+             (up-bias u) (up-dout u))))
+
+;; Wrapping i64 offsets (s0 > 0 huge, s1 < 0, s1 - s0 wraps to +32): every kernel must reject the sequence (s1 < s0)
+;; and leave all-zero outputs like the alien_pr_hstu_* kernels, with no CUDA fault (a fault fails every later call).
+(def- wrapped-one! ((fast rt/RtSession) (slow rt/RtSession) (lab str) (hex str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (make-case lab 1 64 1 32 'f32 0 t 0 (list 64) -1 0))
+         (uf (raw-offs! (upload! fast c 64) hex)) (us (raw-offs! (upload! slow c 64) hex))
+         (ff (fwd! c uf 64)) (fs (fwd! c us 64)) (bf (bwd! c uf 64)) (bs (bwd! c us 64))
+         (n (f32-vec-len (car ff))) (m (f32-vec-len (car bf))))
+    (free-up! uf) (free-up! us)
+    (check (cat lab ": fwd output is not all zero") (and (fx= n (fx* 64 32)) (zero-rows (car ff) 0 n)))
+    (check (cat lab ": bwd gradients are not all zero") (and (fx= m (fx* 3 (fx* 64 32))) (zero-rows (car bf) 0 m)))
+    (check (cat lab ": differs from FAST=0") (and (equal (car ff) (car fs)) (equal (car bf) (car bs))))
+    (check (cat lab ": fast kernels did not run") (and (fx= (cdr ff) 2) (fx>= (nth 2 bf) 3)))
+    (check (cat lab ": daemon unhealthy after the run") (fx> (info-int fast "active_handles") -1))
+    (print (cat "[PASS] " lab ": fwd + bwd all zero == FAST=0, no CUDA fault"))
+    t))
+
+;; Both wraparound payloads: [0x7ffffffffffffff0, -0x7ffffffffffffff0] and [0x7fffffff80000000, -0x7fffffff80000000 + 32].
+(def- wrapped! ((fast rt/RtSession) (slow rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (wrapped-one! fast slow "wrapping offsets s0 = 2^63 - 16" "f0ffffffffffff7f1000000000000080")
+  (wrapped-one! fast slow "wrapping offsets s0 = 2^63 - 2^31" "00000080ffffff7f2000008000000080"))
+
+;; True when a[i] == 0 for i in [i, n).
+(def- zero-rows ((a f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (f64= (f64 (f32-vec-ref a i)) 0.0)) nil) (t (zero-rows a (fx+ i 1) n))))
+
+;; Reads integer key=value from a PLAN_INFO payload, or -1.
+(def- field ((payload str) (key str)) -> i64
+  (let* ((kw (cat key "=")) (i (string-find payload kw 0)))
+    (if (fx< i 0) -1
+      (let* ((st (fx+ i (len kw))) (j (string-find payload " " st))
+             (v (s/parse-int-strict (sub payload st (if (fx< j 0) (len payload) j)))))
+        (if (null v) -1 v)))))
+
+;; HSTU_ATTN_FWD + HSTU_ATTN_BWD plan over plan inputs q k v offs bias dO; returns the plan id.
+(def- plan! ((sess rt/RtSession) (c Case) (tl i64)) -> i64 (!io !fs !net !try)
+  (let ((dims (cat (str (case-b c)) " " (str tl) " " (str (case-h c)) " " (str (case-d c)) " " (str (case-s c)) " "
+                   (str (bias-code c)) " 0.25 " (str (case-norm c)) (if (case-causal c) " 1" " 0"))))
+    (ok "PLAN_CREATE" (rt/rt-plan-create sess 6 (list 0 1) (list (cat "HSTU_ATTN_FWD p:0 p:1 p:2 p:3 p:4 " dims)
+                                                                (cat "HSTU_ATTN_BWD p:5 p:0 p:1 p:2 p:3 p:4 " dims))))))
+
+;; Runs both plans n times and checks both outputs every step.
+(def- replay! ((uc Up) (uf Up) (pc i64) (pf i64) (k i64) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= k n) t
+    (let* ((ins (lambda (u) (list (up-q u) (up-k u) (up-v u) (up-offs u) (up-bias u) (up-dout u))))
+           (oc (ok "cpu PLAN_RUN" (rt/rt-plan-run (up-sess uc) pc (ins uc) nil)))
+           (of (ok "cuda PLAN_RUN" (rt/rt-plan-run (up-sess uf) pf (ins uf) nil)))
+           (e0 (max-rel (down (up-sess uf) (car of) 'f32) (down (up-sess uc) (car oc) 'f32) 0 0.0))
+           (e1 (max-rel (down (up-sess uf) (cadr of) 'f32) (down (up-sess uc) (cadr oc) 'f32) 0 0.0)))
+      (check (cat "plan step " (str k) ": fwd err " (str e0) " bwd err " (str e1)) (and (f64< e0 1.0e-4) (f64< e1 1.0e-3)))
+      (free-all! (up-sess uc) oc)
+      (free-all! (up-sess uf) of)
+      (replay! uc uf pc pf (fx+ k 1) n))))
+
+;; CUDA Graph gate: a captured HSTU fwd + bwd plan records one graph, replays it >= 10 times, tracks the CPU plan.
+(def- graph! ((cpu rt/RtSession) (fast rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (make-case "plan" 8 128 4 64 'f32 -1 t 0 (rnd-lens 131 8 128 nil) -1 0))
+         (tl (total-l c))
+         (uc (upload! cpu c tl)) (uf (upload! fast c tl))
+         (pc (plan! cpu c tl)) (pf (plan! fast c tl))
+         (_r (replay! uc uf pc pf 0 12))
+         (info (ok "PLAN_INFO" (rt/rt-plan-info fast pf))))
+    (check (cat "CUDA Graph capture / replay counts: " info) (and (fx= (field info "captures") 1) (fx>= (field info "replays") 10)))
+    (ok "cpu PLAN_FREE" (rt/rt-plan-free cpu pc))
+    (ok "cuda PLAN_FREE" (rt/rt-plan-free fast pf))
+    (free-up! uc)
+    (free-up! uf)
+    (print (cat "[PASS] captured HSTU fwd + bwd plan (dense bias, causal): " info ", tracks the CPU plan over 12 steps"))
+    t))
+
+;; Every case, malformed offsets and the graph gate, with leak checks on all three daemons.
+(def- live-suite! ((cpu rt/RtSession) (fast rt/RtSession) (slow rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((l0 (list (info-int cpu "active_handles") (info-int fast "active_handles") (info-int slow "active_handles")))
+         (_c (cases! cpu fast slow (case-list)))
+         (_w (wrapped! fast slow))
+         (_m (malformed! fast slow))
+         (_g (graph! cpu fast))
+         (l1 (list (info-int cpu "active_handles") (info-int fast "active_handles") (info-int slow "active_handles"))))
+    (check (cat "handle leak " (str l0) " -> " (str l1)) (equal l0 l1))
+    (print (cat "[PASS] zero leaked handles " (str l1)))
+    t))
+
+;; Writes a launcher that exports env before exec'ing bin (env entries are trusted literals).
+(def- launcher! ((dir str) (name str) (bin str) (env str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir name)))
+    (check "write launcher" (sh/write-atomic path (cat "#!/bin/sh\nexport " env "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; The ASan + UBSan daemon: ALIEN_ML_HSTU_FAST_ASAN_BIN when executable (prebuilt outside the GPU allocation),
+;; else a build with the compiler san_probe proves can link the sanitizers ([SKIP] and nil without one).
+(def- asan-daemon ((dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
+  (let ((pre (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN_BIN" "")))
+    (if (and (fx> (len pre) 0) (sh/exec-p pre))
+      pre
+      (let ((cc (sp/san-cc-or-skip! 'asan-ubsan nil "ASan + UBSan fast daemon")))
+        (if (null cc)
+          nil
+          (let* ((bin (sh/path-join dir "alien_ml_rt_asan"))
+                 (b (sh/exec-cmd (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                                       "-fno-omit-frame-pointer" "-ffp-contract=off" "-fno-fast-math" "ext/ml/alien_ml_rt.c" "-o"
+                                       bin "-pthread" "-ldl" "-lm") "")))
+            (check (cat "ASan build: " (s/trunc (at b 2) 2000 "...")) (fx= 0 (at b 0)))
+            bin))))))
+
+;; Starts the three daemons, runs the live suite and stops them even when a check fails.
+(def- live! ((bin str) (dir str) (asan bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (check "live CUDA cannot allow a mock" (not (equal (sh/getenv-or "ALIEN_ML_ALLOW_MOCK" "0") "1")))
+  (let* ((abin (if asan (asan-daemon dir) nil))
+         (fbin (if (null abin) bin abin))
+         (aenv (if (null abin) "" " ASAN_OPTIONS=protect_shadow_gap=0:detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1"))
+         (cpu (ok "cpu daemon" (rt/rt-start bin "cpu")))
+         (fast (ok "fast daemon" (rt/rt-start (launcher! dir "fast" fbin (cat "ALIEN_ML_HSTU_FAST=2 ALIEN_ML_PLAN_CGRAPH=1" aenv)) "cuda")))
+         (slow (ok "slow daemon" (rt/rt-start (launcher! dir "slow" bin "ALIEN_ML_HSTU_FAST=0") "cuda")))
+         (r (xa-try (lambda ()
+                      (check (cat "backend " (rt/rtsession-backend fast)) (equal (rt/rtsession-backend fast) "cuda"))
+                      (live-suite! cpu fast slow)))))
+    (rt/rt-stop cpu)
+    (rt/rt-stop fast)
+    (rt/rt-stop slow)
+    (check (cat "live suite: " (str (at r 1))) (eq (at r 0) 'ok))
+    (if (null abin) t (print "[PASS] the fast daemon above was the ASan + UBSan build"))))
+
+;; Resolves only a caller-supplied executable or the source-fingerprinted build cache.
+(def- daemon () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; True when flag appears in argv.
+(def- has-flag ((argv (list str)) (flag str)) -> bool
+  (cond ((null argv) nil) ((equal (car argv) flag) t) (t (has-flag (cdr argv) flag))))
+
+;; Runs the gates with scratch cleanup even on a failing assertion.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr6-hstu"))
+         (live (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_GPU" "0") "1"))
+         (asan (or (has-flag (sys-argv) "--asan") (equal (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN" "0") "1")))
+         (r (xa-try (lambda ()
+                      (ptx-gate! dir)
+                      (cache-gate! dir live)
+                      (if live
+                        (live! (daemon) dir asan)
+                        (print "[SKIP] live CUDA HSTU parity: set ALIEN_ML_HSTU_FAST_GPU=1 within an exclusive GPU allocation"))))))
+    (sh/rm-rf dir)
+    (check (str (at r 1)) (eq (at r 0) 'ok))
+    (print "M13_CR6_HSTU_FAST_PASSED")
+    0))

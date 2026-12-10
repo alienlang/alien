@@ -1,0 +1,1556 @@
+;;; Pure tests for lib/db_mobile/engine.aln: creation (ADMG+ADSC local schema parity & budget check), multi-table
+;;; checkpoint reserve estimation, full/normal/none commit protocol & admission gates, S2 poisoning on reads &
+;;; durability-lost LSN ranges, zero-leak live + retained-snapshot heap accounting, two-phase pending-publication
+;;; checkpoints & fenced log rotations, and open-time LSN-bearing migrations (SyncCell 17 B/row peak, empty &
+;;; non-empty rebuild crash-recovery end-to-end). Pure (--caps none --strict-types).
+;;; Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.validate :as val)
+(import db_mobile.admit :as ad)
+(import db_mobile.recover :as rc)
+(import db_mobile.codec :as cd)
+(import db_mobile.engine :as en)
+
+;; Fail-closed assertion helper.
+(def- chk ((_name str) (ok bool)) -> bool ok)
+
+;; Extract EngErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a en/EngErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e))))
+
+;; Repeat byte ch n times (100% tail-recursive).
+(def- rep-b ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-b ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; Build a 2-column MobileTable (id:i64, title:str<=max-b) with given SyncGran and sync-mode symbol.
+(def- mk-tbl ((tid i64) (tname str) (gran val/SyncGran) (sm sym) (max-b i64)) -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "title" 'str t ""))
+         (sc (dbt/make-tableschema tid tname 1 "id" (list c0 c1) nil sm))
+         (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims (vec-set (vec-set (vec-make 2 (val/col-limit-none)) 0 (val/col-limit-none))
+                        1 (val/col-limit-bytes max-b))))
+    (val/make-mobiletable sc cids lims gran nil 0)))
+
+;; Build n empty local tables (tids 1..n) for multi-table checkpoint-size estimation checks (tail-rec).
+(def- mk-many-tbls ((i i64) (n i64) (acc (list val/MobileTable))) -> (list val/MobileTable)
+  (if (fx> i n)
+    (reverse acc)
+    (mk-many-tbls (fx+ i 1) n
+                  (cons (mk-tbl i (cat "t" (cd/u60-to-dec i)) (val/SyncLocal) 'local 64) acc))))
+
+;; Build a 2-column row.
+(def- mk-row2 ((pk i64) (title str)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec-set (vec-set (vec-make 2 (dbt/DbNull)) 0 (dbt/DbInt pk)) 1 (dbt/DbText title))))
+
+;; Build a 3-column row (after migrating nullable column `tag:str`).
+(def- mk-row3 ((pk i64) (title str) (tag str)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec-set (vec-set (vec-set (vec-make 3 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                                       1 (dbt/DbText title)) 2 (dbt/DbText tag))))
+
+;; Unwrap CreateResult or abort with nil check.
+(def- put-append-flush ((eng en/Engine) (ops (list cd/WriteOp)) (free i64)) -> (res/Result en/Engine en/EngErr)
+  (match (en/eng-stage-write eng ops free)
+    ((res/Err e) (res/Err e))
+    ((res/Ok sr)
+     (match (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))
+       ((res/Err e) (res/Err e))
+       ((res/Ok e1) (en/eng-on-flush-ok e1 (en/stageresult-lsn sr)))))))
+
+;; Run n put+delete+flush cycles under tight heap budget to prove zero live-byte leak (tail-rec).
+(def- churn-loop ((eng en/Engine) (rem i64) (payload str)) -> (res/Result en/Engine en/EngErr)
+  (if (fx<= rem 0)
+    (res/Ok eng)
+    (match (put-append-flush eng (list (cd/OpPut 1 (mk-row2 1 payload))) 4000000)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e1)
+       (match (put-append-flush e1 (list (cd/OpDel 1 1)) 4000000)
+         ((res/Err e) (res/Err e))
+         ((res/Ok e2) (churn-loop e2 (fx- rem 1) payload)))))))
+
+;; Run 2-phase checkpoint (start -> seg-written -> manifest-published) and return ManifestPubResult.
+(def- full-ckpt ((eng en/Engine) (cid i64) (free i64)) -> (res/Result en/ManifestPubResult en/EngErr)
+  (match (en/eng-ckpt-start eng cid free)
+    ((res/Err e) (res/Err e))
+    ((res/Ok cr)
+     (match (en/eng-ckpt-seg-written (en/ckptstartresult-engine cr))
+       ((res/Err e) (res/Err e))
+       ((res/Ok e1) (en/eng-on-manifest-published e1 (en/ckptstartresult-manifest-gen cr)))))))
+
+;; Run 2-phase rotation (rotate-start -> manifest-published) and return Engine.
+(def- full-rotate ((eng en/Engine) (seq i64) (salt str)) -> (res/Result en/Engine en/EngErr)
+  (match (en/eng-rotate-start eng seq salt)
+    ((res/Err e) (res/Err e))
+    ((res/Ok rr)
+     (match (en/eng-on-manifest-published (en/rotatestartresult-engine rr) (en/rotatestartresult-manifest-gen rr))
+       ((res/Err e) (res/Err e))
+       ((res/Ok mp) (res/Ok (en/manifestpubresult-engine mp)))))))
+
+;; Repeat n rotations (seq..seq+n-1) to exercise the 12-log operating cap (tail-rec).
+(def- rotate-n ((eng en/Engine) (seq i64) (rem i64)) -> (res/Result en/Engine en/EngErr)
+  (if (fx<= rem 0)
+    (res/Ok eng)
+    (let ((salt (cat "ROT" (if (fx< seq 10) (cat "0000" (cd/u60-to-dec seq)) (cat "000" (cd/u60-to-dec seq))))))
+      (match (full-rotate eng seq salt)
+        ((res/Err e) (res/Err e))
+        ((res/Ok e1) (rotate-n e1 (fx+ seq 1) (fx- rem 1)))))))
+
+;; Stage n small frames in normal mode without flushing (tail-rec) to test 64-staged / 256-unflushed caps.
+(def- stage-small-n ((eng en/Engine) (i i64) (rem i64) (append-each bool)) -> (res/Result en/Engine en/EngErr)
+  (if (fx<= rem 0)
+    (res/Ok eng)
+    (match (en/eng-stage-write eng (list (cd/OpPut 1 (mk-row2 i "x"))) 8000000)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sr)
+       (if append-each
+         (match (en/eng-on-append-ok (en/stageresult-engine sr) (en/stageresult-lsn sr))
+           ((res/Err e) (res/Err e))
+           ((res/Ok e1) (stage-small-n e1 (fx+ i 1) (fx- rem 1) t)))
+         (stage-small-n (en/stageresult-engine sr) (fx+ i 1) (fx- rem 1) nil))))))
+
+;; Insert n rows pk=1..n into table 1 (tail-rec) via put-append-flush.
+(def- insert-rows-n ((eng en/Engine) (i i64) (n i64)) -> (res/Result en/Engine en/EngErr)
+  (if (fx> i n)
+    (res/Ok eng)
+    (match (put-append-flush eng (list (cd/OpPut 1 (mk-row2 i "row"))) 8000000)
+      ((res/Err e) (res/Err e))
+      ((res/Ok e1) (insert-rows-n e1 (fx+ i 1) n)))))
+
+;; Decode an ADML frame payload (skipping 20-byte header and 4-byte trailer) for replay testing.
+(def- frame-payload ((fb str)) -> str (sub fb 20 (fx- (len fb) 4)))
+
+;; Group 1: EngErr codes, eng-create budget check, distinct local genesis bytes, 40-table snap-ckpt-est, S2 poison.
+(def- g-create-poison-est () -> bool
+  (let* ((ta (mk-tbl 1 "local_a" (val/SyncLocal) 'local 64))
+         (tb (mk-tbl 1 "local_b" (val/SyncLocal) 'local 64))
+         (t40 (mk-many-tbls 1 40 nil)))
+    (and (chk "all 14 EngErr codes and constant messages"
+              (and (fx= (en/eng-err-code (en/EngBadArg)) 1) (fx= (en/eng-err-code (en/EngSchemaErr)) 2)
+                   (fx= (en/eng-err-code (en/EngNotFound)) 3) (fx= (en/eng-err-code (en/EngReadOnly)) 4)
+                   (fx= (en/eng-err-code (en/EngPoisoned)) 5) (fx= (en/eng-err-code (en/EngInvalidState)) 6)
+                   (fx= (en/eng-err-code (en/EngRebuildFenceRequired)) 7)
+                   (fx= (en/eng-err-code (en/EngAdmitPersistBacklog)) 8)
+                   (fx= (en/eng-err-code (en/EngAdmitMaintenanceRequired)) 9)
+                   (fx= (en/eng-err-code (en/EngAdmitStorageFull)) 10)
+                   (fx= (en/eng-err-code (en/EngAdmitCapacityExceeded)) 11)
+                   (fx= (en/eng-err-code (en/EngBadPayload)) 12) (fx= (en/eng-err-code (en/EngFrameTooLarge)) 13)
+                   (fx= (en/eng-err-code (en/EngInvariantErr)) 14)
+                   (fx> (len (en/eng-err-msg (en/EngPoisoned))) 5)))
+         (chk "eng-create rejects 1-byte budget (11), bad replica-id (1), and distinguishes local schemas in genesis"
+              (and (fx= (err-code (en/eng-create (list ta) 1 2 2 1 0 99 "SALT0001")) 11)
+                   (fx= (err-code (en/eng-create (list ta) 1 2 2 1048576 0 0 "SALT0001")) 1)
+                   (match (en/eng-create (list ta) 1 2 2 1048576 0 99 "SALT0001")
+                     ((res/Err _) nil)
+                     ((res/Ok ca)
+                      (match (en/eng-create (list tb) 1 2 2 1048576 0 99 "SALT0001")
+                        ((res/Err _) nil)
+                        ((res/Ok cb)
+                         (not (equal (en/createresult-genesis-bytes ca) (en/createresult-genesis-bytes cb)))))))))
+         (chk "40 empty tables: snap-ckpt-est >= actual ADMS(ADRS(snap)) bytes (no reserve undercharge!)"
+              (match (en/eng-create t40 1 2 2 4194304 0 7 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (let* ((e0 (en/createresult-engine cr))
+                        (est (en/snap-ckpt-est (en/engine-pub-snap e0))))
+                   (match (en/eng-ckpt-start e0 1 4000000)
+                     ((res/Err _) nil)
+                     ((res/Ok ck) (fx>= est (len (en/ckptstartresult-seg-bytes ck)))))))))
+         (chk "S2 poison rejects eng-get-row & eng-table-row-count (5) and reports BOTH pub-unflushed & staged LSNs"
+              (match (en/eng-create (list ta) 1 1 1 1048576 0 7 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (let ((e0 (en/createresult-engine cr)))
+                   (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 "a"))) 4000000)
+                     ((res/Err _) nil)
+                     ((res/Ok s1)
+                      (match (en/eng-on-append-ok (en/stageresult-engine s1) 1)
+                        ((res/Err _) nil)
+                        ((res/Ok e1)
+                         ;; LSN 1 is published-but-unflushed in normal mode; stage LSN 2 (unappended):
+                         (match (en/eng-stage-write e1 (list (cd/OpPut 1 (mk-row2 2 "b"))) 4000000)
+                           ((res/Err _) nil)
+                           ((res/Ok s2)
+                            (let* ((pf (en/eng-on-io-fail (en/stageresult-engine s2)))
+                                   (pe (car pf))
+                                   (lsns (cdr pf)))
+                              (and (en/engine-poisoned pe)
+                                   (fx= (len lsns) 2) (fx= (car lsns) 1) (fx= (car (cdr lsns)) 2)
+                                   (fx= (err-code (en/eng-get-row pe 1 1)) 5)
+                                   (fx= (err-code (en/eng-table-row-count pe 1)) 5)
+                                   (fx= (err-code (en/eng-stage-write pe (list (cd/OpDel 1 1)) 4000000)) 5)
+                                   (fx= (err-code (en/eng-on-append-ok pe 2)) 5)
+                                   (fx= (err-code (en/eng-on-flush-ok pe 1)) 5))))))))))))))))
+
+;; Group 2: Full / normal / none commit ordering + out-of-order rejections + all admission error codes at stage time.
+(def- g-commit-admit () -> bool
+  (let ((t1 (mk-tbl 1 "notes" (val/SyncCell) 'cell 500000)))
+    (and (chk "full mode: out-of-order append (1), unappended/out-of-range flush (1), exact publish on flush"
+              (match (en/eng-create (list t1) 1 2 2 2097152 0 11 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (match (en/eng-stage-write (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 "a"))) 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok s1)
+                    (match (en/eng-stage-write (en/stageresult-engine s1) (list (cd/OpPut 1 (mk-row2 2 "b"))) 4000000)
+                      ((res/Err _) nil)
+                      ((res/Ok s2)
+                       (let ((e2 (en/stageresult-engine s2)))
+                         (and (fx= (en/engine-published-lsn e2) 0)
+                              ;; Out-of-order append (LSN 2 before 1) MUST fail:
+                              (fx= (err-code (en/eng-on-append-ok e2 2)) 1)
+                              ;; Unappended flush (LSN 1 before append) MUST fail:
+                              (fx= (err-code (en/eng-on-flush-ok e2 1)) 1)
+                              (fx= (err-code (en/eng-on-flush-ok e2 99)) 1)
+                              (match (en/eng-on-append-ok e2 1)
+                                ((res/Err _) nil)
+                                ((res/Ok e3)
+                                 (and (fx= (en/engine-published-lsn e3) 0)
+                                      (fx= (err-code (en/eng-on-flush-ok e3 2)) 1)
+                                      (match (en/eng-on-flush-ok e3 1)
+                                        ((res/Err _) nil)
+                                        ((res/Ok e4) (and (fx= (en/engine-published-lsn e4) 1)
+                                                          (fx= (en/engine-durable-frontier e4) 1))))))))))))))))
+         (chk "normal mode: small fast publish, >256 KiB barrier holds follow-up small frame, 256-txn window"
+              (match (en/eng-create (list t1) 1 1 1 8388608 0 11 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (let ((big (rep-b 65 270000 (strbuf-new 270000))))
+                   (match (en/eng-stage-write (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 big))) 8000000)
+                     ((res/Err _) nil)
+                     ((res/Ok s1)
+                      (and (en/stageresult-flush-before-publish s1)
+                           (match (en/eng-on-append-ok (en/stageresult-engine s1) 1)
+                             ((res/Err _) nil)
+                             ((res/Ok e1)
+                              ;; Barrier holds LSN 1 AND follow-up small LSN 2 until flush drains!
+                              (and (fx= (en/engine-published-lsn e1) 0)
+                                   (match (en/eng-stage-write e1 (list (cd/OpPut 1 (mk-row2 2 "sm"))) 8000000)
+                                     ((res/Err _) nil)
+                                     ((res/Ok s2)
+                                      (and (en/stageresult-flush-before-publish s2)
+                                           (match (en/eng-on-append-ok (en/stageresult-engine s2) 2)
+                                             ((res/Err _) nil)
+                                             ((res/Ok e2)
+                                              (and (fx= (en/engine-published-lsn e2) 0)
+                                                   (match (en/eng-on-flush-ok e2 2)
+                                                     ((res/Err _) nil)
+                                                     ((res/Ok e3)
+                                                      (and (fx= (en/engine-published-lsn e3) 2)
+                                                           (fx= (en/engine-durable-frontier e3) 2)
+                                                           (not (ad/stagestate-flush-barrier-pending
+                                                                  (en/engine-stage-state e3))))))))))))))))))))))
+         (chk "stage-time admission: persist-backlog (8), storage-full (10), maintenance-req (9), capacity (11), 3.5M"
+              (let ((t-wide (mk-tbl 1 "w" (val/SyncLocal) 'local 1048576)))
+                (match (en/eng-create (list t-wide) 1 1 1 8388608 0 11 "SALT0001")
+                  ((res/Err _) nil)
+                  ((res/Ok cr)
+                   (let ((e0 (en/createresult-engine cr)))
+                     (and ;; Storage-full (free=100 < reserve):
+                          (fx= (err-code (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 "a"))) 100)) 10)
+                          ;; Heap capacity-exceeded under tight 10 KiB budget:
+                          (match (en/eng-create (list t-wide) 1 2 2 10000 0 11 "SALT0001")
+                            ((res/Err _) nil)
+                            ((res/Ok ct)
+                             (fx= (err-code (en/eng-stage-write (en/createresult-engine ct)
+                                              (list (cd/OpPut 1 (mk-row2 1 (rep-b 65 20000 (strbuf-new 20000)))))
+                                              4000000)) 11)))
+                          ;; Persist-backlog (65th unappended staged txn > 64):
+                          (match (stage-small-n e0 1 64 nil)
+                            ((res/Err _) nil)
+                            ((res/Ok e64)
+                             (fx= (err-code (en/eng-stage-write e64 (list (cd/OpPut 1 (mk-row2 65 "x"))) 8000000)) 8)))
+                          ;; 257th unflushed normal-mode txn triggers flush-before-publish barrier!
+                          (match (stage-small-n e0 1 256 t)
+                            ((res/Err _) nil)
+                            ((res/Ok e256)
+                             (match (en/eng-stage-write e256 (list (cd/OpPut 1 (mk-row2 257 "x"))) 8000000)
+                               ((res/Err _) nil)
+                               ((res/Ok s257) (en/stageresult-flush-before-publish s257)))))
+                          ;; Frame > 3.5 MiB rejected (EngFrameTooLarge = 13):
+                          (let ((s900 (rep-b 65 900000 (strbuf-new 900000))))
+                            (fx= (err-code (en/eng-stage-write e0
+                                             (list (cd/OpPut 1 (mk-row2 1 s900)) (cd/OpPut 1 (mk-row2 2 s900))
+                                                   (cd/OpPut 1 (mk-row2 3 s900)) (cd/OpPut 1 (mk-row2 4 s900))
+                                                   (cd/OpPut 1 (mk-row2 5 s900))) 20000000)) 13))
+                          ;; Maintenance-required (9): after checkpoint leaves obsolete segs closing deficit:
+                          (let ((big80 (rep-b 65 80000 (strbuf-new 80000))))
+                            (match (put-append-flush e0 (list (cd/OpPut 1 (mk-row2 1 big80))) 4000000)
+                            ((res/Err _) nil)
+                            ((res/Ok ew)
+                             (match (full-ckpt ew 1 4000000)
+                               ((res/Err _) nil)
+                               ((res/Ok mp1)
+                                (match (full-ckpt (en/manifestpubresult-engine mp1) 2 4000000)
+                                  ((res/Err _) nil)
+                                  ((res/Ok mp2)
+                                   ;; known-obsolete-bytes >= 80,000 from seg-1-0.adms! Pick free just below reserve:
+                                   (let* ((e2 (en/manifestpubresult-engine mp2))
+                                          (rsv (ad/storage-reserve (en/engine-storage-ledger e2)
+                                                                   (en/snap-ckpt-est (en/engine-pub-snap e2)))))
+                                     (fx= (err-code (en/eng-stage-write e2 (list (cd/OpDel 1 999))
+                                                                        (fx- rsv 10000))) 9))))))))))))))))))
+
+;; Group 3: Exact live + retained-snapshot heap accounting (put+delete churn zero-leak + equal-size replacement peak).
+(def- g-heap-accounting () -> bool
+  (let* ((t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 100000))
+         (p50k (rep-b 66 50000 (strbuf-new 50000))))
+    (and (chk "10 cycles of 50 KiB put+del+flush under 120 KiB budget succeed with zero live-byte leak!"
+              (match (en/eng-create (list t1) 1 2 2 120000 0 5 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (let* ((e0 (en/createresult-engine cr))
+                        (base-live (ad/heapledger-live-bytes (en/engine-heap-ledger e0))))
+                   (match (churn-loop e0 10 p50k)
+                     ((res/Err _) nil)
+                     ((res/Ok ef)
+                      (and (fx= (ad/heapledger-live-bytes (en/engine-heap-ledger ef)) base-live)
+                           (fx= (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger ef)) 0)
+                           (fx= (dbsnap-total-live-bytes-of ef) 0))))))))
+         (chk "equal-sized replacement charges retained old version & openability peak rejects unreplayable writes"
+              (match (en/eng-create (list t1) 1 2 2 100000 0 5 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr0)
+                 (let* ((e00 (en/createresult-engine cr0))
+                        (base (ad/heapledger-live-bytes (en/engine-heap-ledger e00)))
+                        (s200 (rep-b 67 200 (strbuf-new 200)))
+                        ;; Openability: steady-state live (~base+350) fits base+550, but live + res-ckpt (~base+900)
+                        ;; exceeds base+550 -> MUST reject at stage time (11)!
+                        (bud-unopen (fx+ base 550))
+                        ;; With bud = base+1000: single row fits (live+res-ckpt ~base+900), replacement while staged
+                        ;; needs live+retained+res-ckpt (~base+1250 > base+1000) -> rejected (11)!
+                        (bud (fx+ base 1000)))
+                   (and (match (en/eng-create (list t1) 1 2 2 bud-unopen 0 5 "SALT0001")
+                          ((res/Err _) nil)
+                          ((res/Ok cu)
+                           (fx= (err-code (en/eng-stage-write (en/createresult-engine cu)
+                                            (list (cd/OpPut 1 (mk-row2 1 s200))) 4000000)) 11)))
+                        (match (en/eng-create (list t1) 1 2 2 bud 0 5 "SALT0001")
+                          ((res/Err _) nil)
+                          ((res/Ok cr)
+                           (match (put-append-flush (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 s200)))
+                                                    4000000)
+                             ((res/Err _) nil)
+                             ((res/Ok e1)
+                              (and (fx= (err-code (en/eng-stage-write e1 (list (cd/OpPut 1 (mk-row2 1 s200))) 4000000))
+                                        11)
+                                   (match (put-append-flush e1 (list (cd/OpDel 1 1)) 4000000)
+                                     ((res/Err _) nil)
+                                     ((res/Ok e2)
+                                      (fx= (err-code (put-append-flush e2 (list (cd/OpPut 1 (mk-row2 1 s200))) 4000000))
+                                           0))))))))))))))))
+
+;; Helper reading pub-snap total-live-bytes cleanly.
+(def- dbsnap-total-live-bytes-of ((eng en/Engine)) -> i64
+  (en/dbsnap-total-live-bytes (en/engine-pub-snap eng)))
+
+;; Group 4: Two-phase pending-publication checkpoints & fenced log rotations (in-flight charge, ack/fail, ID burn).
+(def- g-ckpt-rotate () -> bool
+  (let ((t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 300000)))
+    (and (chk "checkpoint keeps ckpt-in-flight charged until seg-written, validates gen ack, burns failed ckpt-id"
+              (match (en/eng-create (list t1) 1 2 2 4194304 0 19 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (match (put-append-flush (en/createresult-engine cr)
+                                          (list (cd/OpPut 1 (mk-row2 1 (rep-b 68 100000 (strbuf-new 100000)))))
+                                          4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok e1)
+                    (match (en/eng-ckpt-start e1 5 500000)
+                      ((res/Err _) nil)
+                      ((res/Ok ck)
+                       (let* ((ec (en/ckptstartresult-engine ck))
+                              (sb (len (en/ckptstartresult-seg-bytes ck)))
+                              (g (en/ckptstartresult-manifest-gen ck)))
+                         (and ;; Storage reserve still holds ckpt-in-flight == sb; manifest-gen & slot NOT bumped yet!
+                              (fx= (ad/storageledger-ckpt-in-flight (en/engine-storage-ledger ec)) sb)
+                              (fx= (en/engine-manifest-gen ec) 1)
+                              (fx= (en/engine-selected-slot ec) 0)
+                              ;; Available space reflects in-flight segment bytes (500000 - sb < 400000):
+                              (fx= (ad/available-space (en/engine-storage-ledger ec) 500000) (fx- 500000 sb))
+                              ;; Publishing BEFORE seg-written fails (6); wrong gen fails (1):
+                              (fx= (err-code (en/eng-on-manifest-published ec g)) 6)
+                              (fx= (err-code (en/eng-on-manifest-published ec 999)) 1)
+                              ;; Pre-manifest abandon BEFORE seg-written -> live handle, ckpt-id 5 burned,
+                              ;; abandoned-in-flight == sb -> settled -> deleted!
+                              (match (en/eng-ckpt-abandon ec)
+                                ((res/Err _) nil)
+                                ((res/Ok mf)
+                                 (let ((ef (en/manifestfailresult-engine mf)))
+                                   (and (not (en/engine-poisoned ef))
+                                        (null (en/manifestfailresult-obsolete-files mf))
+                                        (fx= (ad/storageledger-abandoned-in-flight (en/engine-storage-ledger ef)) sb)
+                                        (fx= (err-code (en/eng-ckpt-start ef 5 500000)) 1)
+                                        (match (en/eng-on-abandoned-step-done ef sb)
+                                          ((res/Err _) nil)
+                                          ((res/Ok ed)
+                                           (and (fx= (ad/storageledger-known-obsolete-bytes
+                                                       (en/engine-storage-ledger ed)) sb)
+                                                (match (en/eng-on-obsolete-deleted ed sb nil)
+                                                  ((res/Err _) nil)
+                                                  ((res/Ok ecl)
+                                                   (fx= (ad/storageledger-known-obsolete-bytes
+                                                          (en/engine-storage-ledger ecl)) 0))))))))))
+                              ;; Ambiguous manifest-failed AFTER seg-written -> POISONS handle, returns obs=nil,
+                              ;; burns generation g!
+                              (match (en/eng-ckpt-seg-written ec)
+                                ((res/Err _) nil)
+                                ((res/Ok ew)
+                                 (and (match (en/eng-ckpt-abandon ew)
+                                        ((res/Err _) nil)
+                                        ((res/Ok ma)
+                                         (and (not (en/engine-poisoned (en/manifestfailresult-engine ma)))
+                                              (equal (car (en/manifestfailresult-obsolete-files ma)) "seg-5-0.adms"))))
+                                      (match (en/eng-on-manifest-failed ew g)
+                                        ((res/Err _) nil)
+                                        ((res/Ok mf2)
+                                         (let ((ep2 (en/manifestfailresult-engine mf2)))
+                                           (and (en/engine-poisoned ep2)
+                                                (null (en/manifestfailresult-obsolete-files mf2))
+                                                (fx= (en/engine-manifest-gen ep2) g)))))
+                                      (match (en/eng-on-manifest-published ew g)
+                                        ((res/Err _) nil)
+                                        ((res/Ok mp)
+                                         (let ((ep (en/manifestpubresult-engine mp)))
+                                           (and (fx= (en/engine-manifest-gen ep) 2)
+                                                (fx= (en/engine-selected-slot ep) 1)
+                                                (fx= (ad/storageledger-ckpt-in-flight (en/engine-storage-ledger ep)) 0)
+                                                (fx= (err-code (en/eng-ckpt-start ep 5 4000000)) 1)
+                                                (match (full-ckpt ep 6 4000000)
+                                                  ((res/Err _) nil)
+                                                  ((res/Ok mp2)
+                                                   (and (fx= (len (en/manifestpubresult-obsolete-files mp2)) 1)
+                                                        (equal (car (en/manifestpubresult-obsolete-files mp2))
+                                                               "seg-5-0.adms"))))))))))))))))))))
+         (chk "fenced log rotation rejects staged/unflushed, blocks writes while pending, tracks log bytes, caps at 12"
+              (match (en/eng-create (list t1) 1 1 1 2097152 0 19 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (let ((e0 (en/createresult-engine cr)))
+                   (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 "hi"))) 4000000)
+                     ((res/Err _) nil)
+                     ((res/Ok s1)
+                      (and ;; Reject rotate with staged frame (6):
+                           (fx= (err-code (en/eng-rotate-start (en/stageresult-engine s1) 2 "SALT0002")) 6)
+                           (match (en/eng-on-append-ok (en/stageresult-engine s1) 1)
+                             ((res/Err _) nil)
+                             ((res/Ok ea)
+                              ;; Reject rotate with unflushed frame in normal mode (6):
+                              (and (fx= (err-code (en/eng-rotate-start ea 2 "SALT0002")) 6)
+                                   (match (en/eng-on-flush-ok ea 1)
+                                     ((res/Err _) nil)
+                                     ((res/Ok ef)
+                                      ;; Reject reused salt (1) and non-increasing seq (1):
+                                      (and (fx= (err-code (en/eng-rotate-start ef 2 "SALT0001")) 1)
+                                           (fx= (err-code (en/eng-rotate-start ef 1 "SALT0002")) 1)
+                                           (match (en/eng-rotate-start ef 2 "SALT0002")
+                                             ((res/Err _) nil)
+                                             ((res/Ok rr)
+                                              (let ((er (en/rotatestartresult-engine rr))
+                                                    (rg (en/rotatestartresult-manifest-gen rr)))
+                                                (and ;; Staging blocked while PubRotate is pending (6)!
+                                                     (fx= (err-code (en/eng-stage-write er
+                                                                      (list (cd/OpDel 1 1)) 4000000)) 6)
+                                                     ;; Ambiguous manifest-failed on rotation -> POISONS handle,
+                                                     ;; returns obs=nil, burns gen!
+                                                     (match (en/eng-on-manifest-failed er rg)
+                                                       ((res/Err _) nil)
+                                                       ((res/Ok mf)
+                                                        (let ((ep (en/manifestfailresult-engine mf)))
+                                                          (and (en/engine-poisoned ep)
+                                                               (null (en/manifestfailresult-obsolete-files mf))
+                                                               (fx= (en/engine-manifest-gen ep) rg)
+                                                               (fx= (err-code (en/eng-rotate-start ep 3 "SALT0003"))
+                                                                    5)))))
+                                                     ;; Publish rotation -> active-log-seq=2, then 10 more -> 12 logs,
+                                                     ;; 13th rejected (EngAdmitMaintenanceRequired = 9)!
+                                                     (match (en/eng-on-manifest-published er rg)
+                                                       ((res/Err _) nil)
+                                                       ((res/Ok mp)
+                                                        (let ((e2 (en/manifestpubresult-engine mp)))
+                                                          (and (fx= (en/engine-active-log-seq e2) 2)
+                                                               (match (full-ckpt e2 1 4000000)
+                                                                 ((res/Err _) nil)
+                                                                 ((res/Ok mpc)
+                                                                  ;; Ckpt drops log-1 -> obsolete has log-1!
+                                                                  (let ((epc (en/manifestpubresult-engine mpc)))
+                                                                    (and (fx> (ad/storageledger-known-obsolete-bytes
+                                                                                (en/engine-storage-ledger epc)) 36)
+                                                                         (match (rotate-n e2 3 10)
+                                                                           ((res/Err _) nil)
+                                                                           ((res/Ok e12)
+                                                                            (fx= (err-code
+                                                                                   (en/eng-rotate-start e12 13
+                                                                                                        "SALT0013"))
+                                                                                 9)))))))))))))))))))))))))))))))
+
+;; True iff table tid has row pk with exact column count want-cols.
+(def- row-ncols-eq-p ((eng en/Engine) (tid i64) (pk i64) (want-cols i64)) -> bool
+  (match (en/eng-get-row eng tid pk)
+    ((res/Err _) nil)
+    ((res/Ok r) (and (not (null r)) (fx= (vec-len (dbt/dbrow-vals r)) want-cols)))))
+
+;; Reopen from genesis and replay frames 1 (write), 2 (write), 3 (migrate), 4 (write), verifying row pk=9 has 3 cols.
+(def- replay-four-and-verify ((gen-b str) (ref en/Engine) (f1 str) (f2 str) (fm str) (f4 str)) -> bool
+  (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs ref)
+           (en/engine-listed-segs ref) (en/engine-log-sizes ref) 1 0 0 1 nil)
+    ((res/Err _) nil)
+    ((res/Ok r0)
+     (match (en/eng-apply-replay-frame r0 (lg/ADML-OP-WRITE) 1 (frame-payload f1))
+       ((res/Err _) nil)
+       ((res/Ok r1)
+        (match (en/eng-apply-replay-frame r1 (lg/ADML-OP-WRITE) 2 (frame-payload f2))
+          ((res/Err _) nil)
+          ((res/Ok r2)
+           (match (en/eng-apply-replay-frame r2 (lg/ADML-OP-MIGRATE) 3 (frame-payload fm))
+             ((res/Err _) nil)
+             ((res/Ok r3)
+              (match (en/eng-apply-replay-frame r3 (lg/ADML-OP-WRITE) 4 (frame-payload f4))
+                ((res/Err _) nil)
+                ((res/Ok r4) (row-ncols-eq-p r4 1 9 3))))))))))))
+
+;; Empty-table migration probe: emits LSN 3 ADML-OP-MIGRATE frame, rejects gap/bad col/post-open migrate, recovers!
+(def- check-empty-mig ((t-cell val/MobileTable) (c-tag dbt/ColDef) (c-req dbt/ColDef)) -> bool
+  (match (en/eng-create (list t-cell) 1 2 2 2097152 0 77 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let ((gen-b (en/createresult-genesis-bytes cr))
+           (e0 (en/createresult-engine cr)))
+       (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 "old"))) 4000000)
+         ((res/Err _) nil)
+         ((res/Ok s1)
+          (match (en/eng-on-append-ok (en/stageresult-engine s1) 1)
+            ((res/Err _) nil)
+            ((res/Ok a1)
+             (match (en/eng-on-flush-ok a1 1)
+               ((res/Err _) nil)
+               ((res/Ok f1)
+                (match (en/eng-stage-write f1 (list (cd/OpDel 1 1)) 4000000)
+                  ((res/Err _) nil)
+                  ((res/Ok s2)
+                   (match (en/eng-on-append-ok (en/stageresult-engine s2) 2)
+                     ((res/Err _) nil)
+                     ((res/Ok a2)
+                      (match (en/eng-on-flush-ok a2 2)
+                        ((res/Err _) nil)
+                        ((res/Ok f2)
+                         (let ((fb1 (en/stageresult-frame-bytes s1))
+                               (fb2 (en/stageresult-frame-bytes s2)))
+                           (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs f2)
+                                    (en/engine-listed-segs f2) (en/engine-log-sizes f2) 1 0 0 1 nil)
+                             ((res/Err _) nil)
+                             ((res/Ok ro0)
+                              (and (fx= (err-code (en/eng-apply-replay-frame ro0 (lg/ADML-OP-WRITE) 7
+                                                    (frame-payload fb1))) 1)
+                                   (match (en/eng-apply-replay-frame ro0 (lg/ADML-OP-WRITE) 1 (frame-payload fb1))
+                                     ((res/Err _) nil)
+                                     ((res/Ok ro1)
+                                      (match (en/eng-apply-replay-frame ro1 (lg/ADML-OP-WRITE) 2 (frame-payload fb2))
+                                        ((res/Err _) nil)
+                                        ((res/Ok ro2)
+                                         (and (fx= (err-code (en/eng-migrate-add-nullable-col ro2 1 c-req 3
+                                                               (val/col-limit-none) 4000000)) 1)
+                                              (fx= (err-code (en/eng-migrate-add-nullable-col ro2 1 c-tag 3
+                                                               (val/col-limit-none) 4000000)) 2)
+                                              (match (en/eng-migrate-add-nullable-col ro2 1 c-tag 3
+                                                       (val/col-limit-bytes 32) 4000000)
+                                                ((res/Err _) nil)
+                                                ((res/Ok sm)
+                                                 (and (fx= (en/stageresult-lsn sm) 3)
+                                                      (en/stageresult-flush-before-publish sm)
+                                                      (fx= (err-code (en/eng-finish-open-phase
+                                                                       (en/stageresult-engine sm))) 6)
+                                                      (match (en/eng-on-append-ok (en/stageresult-engine sm) 3)
+                                                        ((res/Err _) nil)
+                                                        ((res/Ok am)
+                                                         (match (en/eng-on-flush-ok am 3)
+                                                           ((res/Err _) nil)
+                                                           ((res/Ok fm)
+                                                            (match (en/eng-finish-open-phase fm)
+                                                              ((res/Err _) nil)
+                                                              ((res/Ok live)
+                                                               (and (fx= (err-code
+                                                                           (en/eng-migrate-add-nullable-col live 1
+                                                                             c-tag 4 (val/col-limit-bytes 32)
+                                                                             4000000)) 6)
+                                                                    (match (en/eng-stage-write live
+                                                                             (list (cd/OpPut 1
+                                                                                     (mk-row3 9 "new" "v2")))
+                                                                             4000000)
+                                                                      ((res/Err _) nil)
+                                                                      ((res/Ok s4)
+                                                                       (replay-four-and-verify gen-b f2 fb1 fb2
+                                                                         (en/stageresult-frame-bytes sm)
+                                                                         (en/stageresult-frame-bytes
+                                                                           s4)))))))))))))))))))))))))))))))))))))))
+
+;; Verify rebuild fence blocks ordinary writes (7), fence checkpoint clears fence, and v2 ADRS segment reloads.
+(def- check-fence-and-reload ((gen-b str) (ref en/Engine) (fenced en/Engine)) -> bool
+  (and (fx= (err-code (en/eng-stage-write fenced (list (cd/OpDel 1 1)) 4000000)) 7)
+       (match (en/eng-ckpt-start fenced 2 4000000)
+         ((res/Err _) nil)
+         ((res/Ok ck2)
+          (let ((seg2 (en/ckptstartresult-seg-bytes ck2)))
+            (match (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck2))
+              ((res/Err _) nil)
+              ((res/Ok ew2)
+               (match (en/eng-on-manifest-published ew2 (en/ckptstartresult-manifest-gen ck2))
+                 ((res/Err _) nil)
+                 ((res/Ok mp2)
+                  (let ((unfen (en/manifestpubresult-engine mp2)))
+                    (and (not (en/engine-rebuild-fence-pending unfen))
+                         (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs ref)
+                                  (en/engine-listed-segs ref) (en/engine-log-sizes ref) 2 1 2 1 nil)
+                           ((res/Err _) nil)
+                           ((res/Ok r20)
+                            (match (en/eng-load-row-segment r20 seg2)
+                              ((res/Err _) nil)
+                              ((res/Ok r21)
+                               (and (fx= (en/dbsnap-schema-version (en/engine-pub-snap r21)) 2)
+                                    (row-ncols-eq-p r21 1 1 3)))))))))))))))))
+
+;; Non-empty SyncCell rebuild probe: exact tight budget check, load-segment guards, fence + reload.
+(def- check-rebuild-mig ((t-cell val/MobileTable) (c-tag dbt/ColDef)) -> bool
+  (match (en/eng-create (list t-cell) 1 2 2 70000 0 88 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let ((gen-b (en/createresult-genesis-bytes cr)))
+       (match (insert-rows-n (en/createresult-engine cr) 1 100)
+         ((res/Err _) nil)
+         ((res/Ok e100)
+          (let* ((live100 (ad/heapledger-live-bytes (en/engine-heap-ledger e100)))
+                 (tbl100 (en/dbsnap-total-live-bytes (en/engine-pub-snap e100)))
+                 (tight-bud (fx+ (fx+ live100 tbl100) 1200))
+                 (ok-bud (fx+ (fx+ live100 tbl100) 25000)))
+            (match (en/eng-ckpt-start e100 1 4000000)
+              ((res/Err _) nil)
+              ((res/Ok ck1)
+               (let ((seg1 (en/ckptstartresult-seg-bytes ck1)))
+                 (and ;; Over-budget segment load rejected (11):
+                      (match (en/eng-create (list t-cell) 1 2 2 10000 0 88 "SALT0001")
+                        ((res/Err _) nil)
+                        ((res/Ok cr-sm)
+                         (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr-sm) 0 1 "SALT0001"
+                                  (en/engine-listed-logs e100) (en/engine-listed-segs e100)
+                                  (en/engine-log-sizes e100) 1 0 0 1 nil)
+                           ((res/Err _) nil)
+                           ((res/Ok rsm) (fx= (err-code (en/eng-load-row-segment rsm seg1)) 11)))))
+                      ;; Tight budget rejects non-empty SyncCell rebuild (11); double-load into non-empty rejected (6)!
+                      (match (en/eng-create (list t-cell) 1 2 2 tight-bud 0 88 "SALT0001")
+                        ((res/Err _) nil)
+                        ((res/Ok cr-t)
+                         (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr-t) 0 1 "SALT0001"
+                                  (en/engine-listed-logs e100) (en/engine-listed-segs e100)
+                                  (en/engine-log-sizes e100) 1 0 0 1 nil)
+                           ((res/Err _) nil)
+                           ((res/Ok rt0)
+                            (match (en/eng-load-row-segment rt0 seg1)
+                              ((res/Err _) nil)
+                              ((res/Ok rt1)
+                               (and (fx= (err-code (en/eng-load-row-segment rt1 seg1)) 6)
+                                    (fx= (err-code (en/eng-migrate-add-nullable-col rt1 1 c-tag 3
+                                                     (val/col-limit-bytes 32) 4000000)) 11))))))))
+                      ;; Sufficient budget succeeds, sets rebuild fence, fences writes, checkpoints v2 & reloads:
+                      (match (en/eng-create (list t-cell) 1 2 2 ok-bud 0 88 "SALT0001")
+                        ((res/Err _) nil)
+                        ((res/Ok cr-o)
+                         (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr-o) 0 1 "SALT0001"
+                                  (en/engine-listed-logs e100) (en/engine-listed-segs e100)
+                                  (en/engine-log-sizes e100) 1 0 0 1 nil)
+                           ((res/Err _) nil)
+                           ((res/Ok ro0)
+                            (match (en/eng-load-row-segment ro0 seg1)
+                              ((res/Err _) nil)
+                              ((res/Ok ro1)
+                               (match (en/eng-migrate-add-nullable-col ro1 1 c-tag 3 (val/col-limit-bytes 32) 4000000)
+                                 ((res/Err _) nil)
+                                 ((res/Ok sm)
+                                  (match (en/eng-on-append-ok (en/stageresult-engine sm) 101)
+                                    ((res/Err _) nil)
+                                    ((res/Ok am)
+                                     (match (en/eng-on-flush-ok am 101)
+                                       ((res/Err _) nil)
+                                       ((res/Ok fm)
+                                        (and (en/engine-rebuild-fence-pending fm)
+                                             (match (en/eng-finish-open-phase fm)
+                                               ((res/Err _) nil)
+                                               ((res/Ok fenced)
+                                                (check-fence-and-reload gen-b e100 fenced)))))))))))))))))))))))))))
+
+;; Group 5: Open-time LSN-bearing migrations (SyncCell 17 B/row peak, empty + non-empty rebuild recovery, replay).
+(def- g-migrate-recover () -> bool
+  (let* ((t-cell (mk-tbl 1 "items" (val/SyncCell) 'cell 64))
+         (c-tag (dbt/make-coldef "tag" 'str t ""))
+         (c-req (dbt/make-coldef "req" 'i64 nil "")))
+    (and (chk "empty-table migration emits ADML-OP-MIGRATE frame & recovers across replay"
+              (check-empty-mig t-cell c-tag c-req))
+         (chk "non-empty SyncCell rebuild checks 17 B/row peak, fences writes, checkpoints v2 & reloads"
+              (check-rebuild-mig t-cell c-tag)))))
+
+;; Build n closed+active LogEntry fixtures (1..n) with log-sizes map for 13-log checkpoint rejection test.
+(def- mk-log-list ((i i64) (n i64) (acc (list sg/LogEntry)) (lsz (map i64 i64)))
+    -> (pair (list sg/LogEntry) (map i64 i64))
+  (if (fx> i n)
+    (cons (reverse acc) lsz)
+    (let* ((nm (cat "log-" (cat (cd/u60-to-dec i) ".adml")))
+           (salt (cat "SLT" (if (fx< i 10) (cat "0000" (cd/u60-to-dec i)) (cat "000" (cd/u60-to-dec i)))))
+           (le (sg/make-logentry i nm salt (fx+ i 1) (if (fx= i n) 0 (fx+ i 1)))))
+      (mk-log-list (fx+ i 1) n (cons le acc) (put lsz i 100)))))
+
+;; Check rotation after empty-table migration preserves v1 checkpoint schema and passes rc/verify-segments.
+(def- check-rotate-keeps-cut-schema () -> bool
+  (let ((t1 (mk-tbl 1 "notes" (val/SyncCell) 'cell 64))
+        (c-tag (dbt/make-coldef "tag" 'str t "")))
+    (match (en/eng-create (list t1) 1 2 2 2097152 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let ((gen-b (en/createresult-genesis-bytes cr)))
+         (match (en/eng-ckpt-start (en/createresult-engine cr) 1 4000000)
+           ((res/Err _) nil)
+           ((res/Ok ck1)
+            (let ((seg1 (en/ckptstartresult-seg-bytes ck1))
+                  (sn1 (en/ckptstartresult-seg-name ck1)))
+              (match (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck1))
+                ((res/Err _) nil)
+                ((res/Ok ew1)
+                 (match (en/eng-on-manifest-published ew1 (en/ckptstartresult-manifest-gen ck1))
+                   ((res/Err _) nil)
+                   ((res/Ok mp1)
+                    (let ((ep1 (en/manifestpubresult-engine mp1)))
+                      (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs ep1)
+                               (en/engine-listed-segs ep1) (en/engine-log-sizes ep1) 2 1 1 1 nil)
+                        ((res/Err _) nil)
+                        ((res/Ok ro0)
+                         (match (en/eng-load-row-segment ro0 seg1)
+                           ((res/Err _) nil)
+                           ((res/Ok ro1)
+                            (match (en/eng-migrate-add-nullable-col ro1 1 c-tag 3 (val/col-limit-bytes 32) 4000000)
+                              ((res/Err _) nil)
+                              ((res/Ok sm)
+                               (match (en/eng-on-append-ok (en/stageresult-engine sm) 1)
+                                 ((res/Err _) nil)
+                                 ((res/Ok am)
+                                  (match (en/eng-on-flush-ok am 1)
+                                    ((res/Err _) nil)
+                                    ((res/Ok fm)
+                                     (match (en/eng-finish-open-phase fm)
+                                       ((res/Err _) nil)
+                                       ((res/Ok live)
+                                        (match (en/eng-rotate-start live 2 "SALT0002")
+                                          ((res/Err _) nil)
+                                          ((res/Ok rr)
+                                           (match (sg/admn-decode (en/rotatestartresult-manifest-bytes rr))
+                                             ((res/Err _) nil)
+                                             ((res/Ok rot-m)
+                                              (let ((smap (put (put (map) "genesis.adms" gen-b) sn1 seg1)))
+                                                (and (fx= (sg/manifest-schema-version rot-m) 1)
+                                                     (match (rc/verify-segments rot-m smap)
+                                                       ((res/Ok _) t)
+                                                       ((res/Err _) nil)))))))))))))))))))))))))))))))))
+
+;; Check cut < fence-lsn does NOT clear rebuild fence; second migration rejected (7); replay migration strictness.
+(def- check-fence-lsn-and-mig-replay () -> bool
+  (let* ((t1 (mk-tbl 1 "synced1" (val/SyncCell) 'cell 64))
+         (t2 (mk-tbl 2 "local2" (val/SyncLocal) 'local 64))
+         (t2-mut (mk-tbl 2 "local2" (val/SyncLocal) 'local 128))
+         (c-tag (dbt/make-coldef "tag" 'str t "")))
+    (match (en/eng-create (list t1 t2) 1 2 2 2097152 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let ((gen-b (en/createresult-genesis-bytes cr)))
+         (match (en/eng-stage-write (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 "a"))) 4000000)
+           ((res/Err _) nil)
+           ((res/Ok s1)
+            (match (en/eng-on-append-ok (en/stageresult-engine s1) 1)
+              ((res/Err _) nil)
+              ((res/Ok a1)
+               (match (en/eng-on-flush-ok a1 1)
+                 ((res/Err _) nil)
+                 ((res/Ok f1)
+                  (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs f1)
+                           (en/engine-listed-segs f1) (en/engine-log-sizes f1) 1 0 0 1 nil)
+                    ((res/Err _) nil)
+                    ((res/Ok ro0)
+                     (match (en/eng-apply-replay-frame ro0 (lg/ADML-OP-WRITE) 1
+                              (frame-payload (en/stageresult-frame-bytes s1)))
+                       ((res/Err _) nil)
+                       ((res/Ok ro1)
+                        ;; Build crafted bad ADMM payloads: (a) drops synced table 1, (b) mutates t2 max-bytes,
+                        ;; (c) non-empty table 1 with wire rebuild-flag = nil:
+                        (let* ((adsc-drop (match (cd/adsc-encode 2 (list t2)) ((res/Ok b) b) ((res/Err _) "")))
+                               (admm-drop (match (cd/admm-encode nil 1 adsc-drop) ((res/Ok b) b) ((res/Err _) "")))
+                               (adsc-mut (match (cd/adsc-encode 2 (list t1 t2-mut)) ((res/Ok b) b) ((res/Err _) "")))
+                               (admm-mut (match (cd/admm-encode nil 1 adsc-mut) ((res/Ok b) b) ((res/Err _) ""))))
+                          (and ;; Replay rejects dropped synced table (2) & mutated non-target table (2):
+                               (fx= (err-code (en/eng-apply-replay-frame ro1 (lg/ADML-OP-MIGRATE) 2 admm-drop)) 2)
+                               (fx= (err-code (en/eng-apply-replay-frame ro1 (lg/ADML-OP-MIGRATE) 2 admm-mut)) 2)
+                               ;; Local str column migration without byte limit MUST fail (2):
+                               (fx= (err-code (en/eng-migrate-add-nullable-col ro1 2 c-tag 3 (val/col-limit-none)
+                                                4000000)) 2)
+                               ;; Stage non-empty rebuild migration at LSN 2, start ckpt at cut=1 BEFORE flushing LSN 2,
+                               ;; flush LSN 2, then publish cut=1 ckpt -> rebuild-fence-lsn MUST remain 2!
+                               (match (en/eng-migrate-add-nullable-col ro1 1 c-tag 3 (val/col-limit-bytes 32) 4000000)
+                                 ((res/Err _) nil)
+                                 ((res/Ok sm)
+                                  (let* ((mig-pay (frame-payload (en/stageresult-frame-bytes sm)))
+                                         ;; Flip rebuild-flag byte (offset 8) from 1 -> 0: replay MUST reject (12)!
+                                         (bad-rf (cat (sub mig-pay 0 8)
+                                                      (cat (bytes-byte 0) (sub mig-pay 9 (len mig-pay))))))
+                                    (and (fx= (err-code (en/eng-apply-replay-frame ro1 (lg/ADML-OP-MIGRATE) 2 bad-rf))
+                                              12)
+                                         ;; Valid replay of rebuild migration MUST set rebuild-fence-lsn = 2!
+                                         (match (en/eng-apply-replay-frame ro1 (lg/ADML-OP-MIGRATE) 2 mig-pay)
+                                           ((res/Ok rr) (fx= (en/engine-rebuild-fence-lsn rr) 2))
+                                           ((res/Err _) nil))
+                                         (match (en/eng-ckpt-start (en/stageresult-engine sm) 1 4000000)
+                                           ((res/Err _) nil)
+                                           ((res/Ok ck1)
+                                            ;; Cannot finish open phase while PubCkpt is pending (6)!
+                                            (and (fx= (err-code (en/eng-finish-open-phase
+                                                                  (en/ckptstartresult-engine ck1))) 6)
+                                                 (match (en/eng-on-append-ok (en/ckptstartresult-engine ck1) 2)
+                                                   ((res/Err _) nil)
+                                                   ((res/Ok a2)
+                                                    (match (en/eng-on-flush-ok a2 2)
+                                                      ((res/Err _) nil)
+                                                      ((res/Ok f2)
+                                                       (match (en/eng-ckpt-seg-written f2)
+                                                         ((res/Err _) nil)
+                                                         ((res/Ok w2)
+                                                          (match (en/eng-on-manifest-published w2
+                                                                   (en/ckptstartresult-manifest-gen ck1))
+                                                            ((res/Err _) nil)
+                                                            ((res/Ok mp1)
+                                                             (let ((e-still (en/manifestpubresult-engine mp1)))
+                                                               (and (fx= (en/engine-cut-lsn e-still) 1)
+                                                                    (fx= (en/engine-rebuild-fence-lsn e-still) 2)
+                                                                    (fx= (err-code
+                                                                           (en/eng-migrate-add-nullable-col e-still 2
+                                                                             c-tag 4 (val/col-limit-bytes 32) 4000000))
+                                                                         7)))))))))))))))))))))))))))))))))))
+
+;; Check DUR-MODE-NONE, read-only, 13-log ckpt cap, genesis hdr checks, retained closed logs, replay OOM & seg mismatch.
+(def- check-modes-and-guards () -> bool
+  (let* ((t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 200000))
+         (p13 (mk-log-list 1 13 nil (map))))
+    (and ;; DUR-MODE-NONE: append publishes + advances durable-frontier + releases retained heap; flush is no-op.
+         (match (en/eng-create (list t1) 1 0 0 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (let ((e0 (en/createresult-engine cr)))
+              (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 "hi"))) 4000000)
+                ((res/Err _) nil)
+                ((res/Ok s1)
+                 (match (en/eng-on-append-ok (en/stageresult-engine s1) 1)
+                   ((res/Err _) nil)
+                   ((res/Ok e1)
+                    (and (fx= (en/engine-published-lsn e1) 1)
+                         (fx= (en/engine-durable-frontier e1) 1)
+                         (fx= (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger e1)) 0)
+                         (match (en/eng-on-flush-ok e1 1) ((res/Ok _) t) ((res/Err _) nil))))))))))
+         ;; Read-only open rejects writes (4); 13-log ckpt at cut=0 rejected (9); bogus genesis header rejected (2):
+         (match (en/eng-create (list t1) 1 1 1 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (let* ((gen-b (en/createresult-genesis-bytes cr))
+                   (e0 (en/createresult-engine cr))
+                   ;; Construct a genesis segment with wrong header schema-version (99) vs ADSC v1:
+                   (gp-bad (match (sg/adms-decode gen-b) ((res/Ok sg0) (sg/segment-payload sg0)) ((res/Err _) "")))
+                   (gen-bad-sv (match (sg/adms-encode (sg/make-segheader 1 (en/dbsnap-schema-fp (en/engine-pub-snap e0))
+                                                                         99 0 0 0 (len gp-bad) 0) gp-bad)
+                                 ((res/Ok b) b) ((res/Err _) ""))))
+              (and (fx= (err-code (en/eng-open-for-recovery gen-bad-sv 0 1 "SALT0001" (en/engine-listed-logs e0)
+                                    (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)) 2)
+                   ;; Read-only handle rejects stage-write with EngReadOnly (4):
+                   (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                            (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 t)
+                     ((res/Err _) nil)
+                     ((res/Ok ro)
+                      (match (en/eng-finish-open-phase ro)
+                        ((res/Err _) nil)
+                        ((res/Ok rlive)
+                         (fx= (err-code (en/eng-stage-write rlive (list (cd/OpDel 1 1)) 4000000)) 4)))))
+                   ;; 13-log open + eng-ckpt-start at cut=0 fails (EngAdmitMaintenanceRequired = 9):
+                   (match (en/eng-open-for-recovery gen-b 0 13 "SLT00013" (car p13)
+                            (en/engine-listed-segs e0) (cdr p13) 1 0 0 13 nil)
+                     ((res/Err _) nil)
+                     ((res/Ok e13) (fx= (err-code (en/eng-ckpt-start e13 1 4000000)) 9)))
+                   ;; Replay write OOM (11) & storage-ledger.max-recoverable-ckpt advance on normal replay:
+                   (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 (rep-b 65 20000 (strbuf-new 20000)))))
+                                              4000000)
+                     ((res/Err _) nil)
+                     ((res/Ok sbig)
+                      (let ((pay (frame-payload (en/stageresult-frame-bytes sbig))))
+                        (and (match (en/eng-create (list t1) 1 1 1 15000 0 7 "SALT0001")
+                               ((res/Err _) nil)
+                               ((res/Ok csm)
+                                (match (en/eng-open-for-recovery (en/createresult-genesis-bytes csm) 0 1 "SALT0001"
+                                         (en/engine-listed-logs e0) (en/engine-listed-segs e0)
+                                         (en/engine-log-sizes e0) 1 0 0 1 nil)
+                                  ((res/Err _) nil)
+                                  ((res/Ok rsm)
+                                   (fx= (err-code (en/eng-apply-replay-frame rsm (lg/ADML-OP-WRITE) 1 pay)) 11)))))
+                             (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                                      (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                               ((res/Err _) nil)
+                               ((res/Ok rok)
+                                (let ((m0 (ad/storageledger-max-recoverable-ckpt (en/engine-storage-ledger rok))))
+                                  (match (en/eng-apply-replay-frame rok (lg/ADML-OP-WRITE) 1 pay)
+                                    ((res/Err _) nil)
+                                    ((res/Ok r1)
+                                     (fx> (ad/storageledger-max-recoverable-ckpt (en/engine-storage-ledger r1))
+                                          m0))))))))))))))
+         ;; Normal-mode pub-unflushed replacement holds retained-snap-bytes > 0 & load-row-segment rejects bad kind.
+         (match (en/eng-create (list t1) 1 1 1 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (match (put-append-flush (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 "v1"))) 4000000)
+              ((res/Err _) nil)
+              ((res/Ok e1)
+               (match (en/eng-stage-write e1 (list (cd/OpPut 1 (mk-row2 1 "v2"))) 4000000)
+                 ((res/Err _) nil)
+                 ((res/Ok s2)
+                  (match (en/eng-on-append-ok (en/stageresult-engine s2) 2)
+                    ((res/Err _) nil)
+                    ((res/Ok e2)
+                     ;; Published-but-unflushed replacement holds retained-snap-bytes > 0!
+                     (and (fx> (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger e2)) 0)
+                          ;; Load-row-segment rejects bad kind (genesis segment -> 12):
+                          (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                                   (en/engine-listed-logs e1) (en/engine-listed-segs e1)
+                                   (en/engine-log-sizes e1) 1 0 0 1 nil)
+                            ((res/Err _) nil)
+                            ((res/Ok r0)
+                             (fx= (err-code (en/eng-load-row-segment r0 (en/createresult-genesis-bytes cr)))
+                                  12)))))))))))))))
+
+;; Group 6: Round-2 regressions (cut-schema rotation parity, fence-lsn, strict migrate replay, modes & guards).
+(def- g-c2-regressions () -> bool
+  (and (chk "rotation after empty-table migration keeps checkpoint schema & passes rc/verify-segments"
+            (check-rotate-keeps-cut-schema))
+       (chk "rebuild-fence-lsn survives cut < fence-lsn ckpt, blocks 2nd mig, & strict ADML-OP-MIGRATE replay"
+            (check-fence-lsn-and-mig-replay))
+       (chk "DUR-MODE-NONE, read-only, 13-log ckpt cap, genesis header, replay OOM & pub-unflushed retained"
+            (check-modes-and-guards))))
+
+;; Helper: encode valid ADMM v1 bytes for (rebuild, tid, ver, mts) or "".
+(def- mk-admm-bytes ((rf bool) (tid i64) (ver i64) (mts (list val/MobileTable))) -> str
+  (match (cd/adsc-encode ver mts)
+    ((res/Err _) "")
+    ((res/Ok sb) (match (cd/admm-encode rf tid sb) ((res/Ok b) b) ((res/Err _) "")))))
+
+;; Helper: build a 3-column MobileTable extending mk-tbl with customizable name/pk/gran/ext/cid0/lim1/tcol-lim.
+(def- mk-t1-v2 ((tname str) (pkc str) (gran val/SyncGran) (sm sym) (ext i64) (cid0 i64) (lim1 i64)
+                (tcol-lim val/ColLimit) (idx (list val/MobileIndex)) (id-defs (list dbt/IndexDef))) -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "title" 'str t ""))
+         (c2 (dbt/make-coldef "tag" 'str t ""))
+         (sc (dbt/make-tableschema 1 tname 2 pkc (list c0 c1 c2) id-defs sm))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 cid0) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (val/col-limit-none)) 0 (val/col-limit-none))
+                                 1 (val/col-limit-bytes lim1))
+                        2 tcol-lim)))
+    (val/make-mobiletable sc cids lims gran idx ext)))
+
+;; Round-3 regression A: migration checkpoint-peak openability (empty-table migration cannot lock out future ckpt!).
+(def- check-mig-openability () -> bool
+  (let ((t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 64))
+        (c-long (dbt/make-coldef "very_long_column_name_for_schema_growth_1234567890" 'str t "")))
+    (match (en/eng-create (list t1) 1 2 2 10000 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr0)
+       (let* ((e00 (en/createresult-engine cr0))
+              (live0 (ad/heapledger-live-bytes (en/engine-heap-ledger e00)))
+              (est0 (en/snap-ckpt-est (en/engine-pub-snap e00)))
+              ;; Exact tight budget that admits empty DB + checkpoint (live0 + est0 + 20)
+              ;; but CANNOT fit live(snap1) + post-ckpt(snap1) after adding a 50-byte column name (+~120 B)!
+              (bud (fx+ (fx+ live0 est0) 20)))
+         (match (en/eng-create (list t1) 1 2 2 bud 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                     (en/engine-listed-logs (en/createresult-engine cr))
+                     (en/engine-listed-segs (en/createresult-engine cr))
+                     (en/engine-log-sizes (en/createresult-engine cr)) 1 0 0 1 nil)
+              ((res/Err _) nil)
+              ((res/Ok ro)
+               (and ;; Empty DB initial checkpoint succeeds under bud, yet migration exceeding bud+post-ckpt fails 11!
+                    (fx= (err-code (en/eng-ckpt-start (en/createresult-engine cr) 1 4000000)) 0)
+                    (fx= (err-code (en/eng-migrate-add-nullable-col ro 1 c-long 3 (val/col-limit-bytes 32) 4000000))
+                         11)))))))))))
+
+;; Round-3 regression B: non-vacuous replay-mig-tables guards (drop non-target, mutate non-target, mutate target cols).
+(def- check-strict-mig-replay () -> bool
+  (let* ((t1 (mk-tbl 1 "t1" (val/SyncCell) 'cell 64))
+         (t2 (mk-tbl 2 "t2" (val/SyncLocal) 'local 64))
+         (t2-mut (mk-tbl 2 "t2" (val/SyncLocal) 'local 128))
+         (l32 (val/col-limit-bytes 32))
+         (ix (dbt/make-indexdef "ix_t" "title" t))
+         (mi (val/make-mobileindex ix nil 1))
+         ;; Valid 3-column t1-v2 for non-vacuous tests on t2 / table count:
+         (t1-ok (mk-t1-v2 "t1" "id" (val/SyncCell) 'cell 0 1 64 l32 nil nil))
+         ;; Single-field mutations on target t1-v2 (every one must be rejected with EngSchemaErr = 2):
+         (t1-bname (mk-t1-v2 "t1x" "id" (val/SyncCell) 'cell 0 1 64 l32 nil nil))
+         (t1-bgran (mk-t1-v2 "t1" "id" (val/SyncRow) 'row 0 1 64 l32 nil nil))
+         (t1-bext (mk-t1-v2 "t1" "id" (val/SyncCell) 'cell 1 1 64 l32 nil nil))
+         (t1-bcid (mk-t1-v2 "t1" "id" (val/SyncCell) 'cell 0 9 64 l32 nil nil))
+         (t1-blim (mk-t1-v2 "t1" "id" (val/SyncCell) 'cell 0 1 128 l32 nil nil))
+         (t1-bidx (mk-t1-v2 "t1" "id" (val/SyncCell) 'cell 0 1 64 l32 (list mi) (list ix)))
+         ;; Local t2 with valid 3 cols vs trailing str without max-bytes limit:
+         (t2-nolim (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+                          (c1 (dbt/make-coldef "title" 'str t ""))
+                          (c2 (dbt/make-coldef "tag" 'str t ""))
+                          (sc (dbt/make-tableschema 2 "t2" 2 "id" (list c0 c1 c2) nil 'local))
+                          (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+                          (lims (vec-set (vec-make 3 (val/col-limit-none)) 1 (val/col-limit-bytes 64))))
+                     (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0))))
+    (match (en/eng-create (list t1 t2) 1 2 2 2097152 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let ((e0 (en/createresult-engine cr)) (gen-b (en/createresult-genesis-bytes cr)))
+         (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                  (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+           ((res/Err _) nil)
+           ((res/Ok ro)
+            (and ;; Control: valid (t1-ok, t2) replays cleanly!
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-ok t2)))) 0)
+                 ;; Non-vacuous drop of non-target t2 (t1-ok is valid!) -> fails len(mts) check (2):
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-ok)))) 2)
+                 ;; Non-vacuous mutation of non-target t2 (t1-ok is valid!) -> fails mt-exact-eq-p (2):
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-ok t2-mut)))) 2)
+                 ;; Single-field mutations on target t1-ok -> all rejected (2):
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-bname t2)))) 2)
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-bgran t2)))) 2)
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-bext t2)))) 2)
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-bcid t2)))) 2)
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-blim t2)))) 2)
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 1 2 (list t1-bidx t2)))) 2)
+                 (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                  (mk-admm-bytes nil 2 2 (list t1 t2-nolim)))) 2)
+                 ;; Quiescent eng-finish-open-phase while PubCkpt active MUST fail (6):
+                 (match (en/eng-ckpt-start ro 1 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok ck) (fx= (err-code (en/eng-finish-open-phase (en/ckptstartresult-engine ck))) 6)))))))))))
+
+;; Round-3 regression C: genesis hdr cut!=0/fp, load-row-segment fp mismatch, normal-mode retained closed log,
+;; pub-unflushed sum-unfl-retained, pending-ckpt heap charge, cut-schema-fp update, and rotation manifest-gen bump.
+(def- check-remaining-mutants () -> bool
+  (let* ((t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 50000))
+         (t1-s (mk-tbl 1 "notes" (val/SyncCell) 'cell 64))
+         (bad-fp (rep-b 99 32 (strbuf-new 32))))
+    (and ;; 1. Genesis header cut!=0 (12) and schema-fp mismatch (2), plus load-row-segment schema-fp mismatch (2):
+         (match (en/eng-create (list t1-s) 1 2 2 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (let* ((e0 (en/createresult-engine cr))
+                   (gen-b (en/createresult-genesis-bytes cr))
+                   (gp (match (sg/adms-decode gen-b) ((res/Ok s) (sg/segment-payload s)) ((res/Err _) "")))
+                   (fp (en/dbsnap-schema-fp (en/engine-pub-snap e0)))
+                   (g-cut1 (match (sg/adms-encode (sg/make-segheader 1 fp 1 0 0 1 (len gp) 0) gp)
+                             ((res/Ok b) b) ((res/Err _) "")))
+                   (g-bfp (match (sg/adms-encode (sg/make-segheader 1 bad-fp 1 0 0 0 (len gp) 0) gp)
+                            ((res/Ok b) b) ((res/Err _) ""))))
+              (and (fx= (err-code (en/eng-open-for-recovery g-cut1 0 1 "SALT0001" (en/engine-listed-logs e0)
+                                    (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)) 12)
+                   (fx= (err-code (en/eng-open-for-recovery g-bfp 0 1 "SALT0001" (en/engine-listed-logs e0)
+                                    (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)) 2)
+                   ;; Check load-row-segment rejects mismatched header schema-fp (2):
+                   (match (en/eng-ckpt-start e0 1 4000000)
+                     ((res/Err _) nil)
+                     ((res/Ok ck)
+                      (let* ((segp (match (sg/adms-decode (en/ckptstartresult-seg-bytes ck))
+                                     ((res/Ok s) (sg/segment-payload s)) ((res/Err _) "")))
+                             (seg-bfp (match (sg/adms-encode (sg/make-segheader 2 bad-fp 1 0 0 0 (len segp) 1) segp)
+                                        ((res/Ok b) b) ((res/Err _) ""))))
+                        (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                                 (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                          ((res/Err _) nil)
+                          ((res/Ok ro) (fx= (err-code (en/eng-load-row-segment ro seg-bfp)) 2))))))))))
+         ;; 2. Normal-mode checkpoint retaining a closed log above cut -> reclaimable-log-bytes > 0!
+         ;;    AND rotation publication advances manifest-gen!
+         (match (en/eng-create (list t1) 1 1 1 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (match (put-append-flush (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 "a"))) 4000000)
+              ((res/Err _) nil)
+              ((res/Ok e1)
+               ;; Rotate to log-2 (gen 1 -> 2), then open a 3-log layout and checkpoint at cut=0 (retaining 350 B):
+               (match (full-rotate e1 2 "SALT0002")
+                 ((res/Err _) nil)
+                 ((res/Ok e2)
+                  (and (fx= (en/engine-manifest-gen e2) 2)
+                       (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 3 "SALT0003"
+                                (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 1)
+                                      (sg/make-logentry 2 "log-2.adml" "SALT0002" 2 5)
+                                      (sg/make-logentry 3 "log-3.adml" "SALT0003" 6 0))
+                                (en/engine-listed-segs e2) (put (put (put (map) 1 100) 2 250) 3 36) 2 1 0 3 nil)
+                         ((res/Err _) nil)
+                         ((res/Ok r3)
+                          ;; Checkpoint at cut=0 keeps log-1 (100 B) and log-2 (250 B) -> reclaimable-log-bytes == 350!
+                          (match (full-ckpt r3 1 4000000)
+                            ((res/Err _) nil)
+                            ((res/Ok mp)
+                             (fx= (ad/storageledger-reclaimable-log-bytes
+                                    (en/engine-storage-ledger (en/manifestpubresult-engine mp))) 350))))))))))))
+         ;; 3. Normal-mode pub-unflushed retained blocks follow-up stage (kills sum-unfl-retained):
+         ;;    AND pending-ckpt heap charge rejects eng-ckpt-start when seg-bytes exceeds spare heap!
+         (match (en/eng-create (list t1) 1 1 1 200000 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr0)
+            (let* ((base (ad/heapledger-live-bytes (en/engine-heap-ledger (en/createresult-engine cr0))))
+                   (s10k (rep-b 65 10000 (strbuf-new 10000)))
+                   ;; 1 row = ~10,150 live, res-ckpt ~10,350 -> live+res-ckpt ~20,700 + base.
+                   ;; Budget = base + 25,000: put+flush ok; follow-up needs live+retained+res-ckpt > 25k -> 11!
+                   (bud (fx+ base 25000)))
+              (match (en/eng-create (list t1) 1 1 1 bud 0 7 "SALT0001")
+                ((res/Err _) nil)
+                ((res/Ok cr)
+                 (match (put-append-flush (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 s10k))) 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok e1)
+                    ;; Stage + append (normal-mode fast publish -> pub-unflushed!) a second row pk=2 of 100 B, then
+                    ;; replace pk=1 with s10k -> requires live+retained+res-ckpt (~30.6k > 25k) -> fails 11!
+                    (and (fx= (err-code (en/eng-stage-write e1 (list (cd/OpPut 1 (mk-row2 1 s10k))) 4000000)) 11)
+                         ;; Also verify normal-mode fast publish of small delete leaves retained in pub-unflushed!
+                         (match (en/eng-stage-write e1 (list (cd/OpDel 1 1)) 4000000)
+                           ((res/Err _) nil)
+                           ((res/Ok sd)
+                            (match (en/eng-on-append-ok (en/stageresult-engine sd) 2)
+                              ((res/Err _) nil)
+                              ((res/Ok e-unfl)
+                               ;; Now e-unfl has staged=[] and pub-unflushed=[LSN 2 with retained=10,150]!
+                               ;; Staging a 10k row now needs live(10k)+unfl-retained(10k)+res-ckpt(10k) > 25k -> 11!
+                               (and (fx= (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger e-unfl))
+                                         (en/dbsnap-total-live-bytes (en/engine-dur-snap e-unfl)))
+                                    (fx= (err-code (en/eng-stage-write e-unfl (list (cd/OpPut 1 (mk-row2 2 s10k)))
+                                                     4000000)) 11)
+                                    ;; Pending ckpt heap charge (pinned+seg+unfl) > 25k -> eng-ckpt-start fails 11!
+                                    (fx= (err-code (en/eng-ckpt-start e-unfl 1 4000000)) 11))))))))))))))
+         ;; 4. Checkpoint publish updates engine-cut-schema-fp after a synced-table migration!
+         (match (en/eng-create (list t1-s) 1 2 2 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (let* ((e0 (en/createresult-engine cr))
+                   (fp1 (en/engine-cut-schema-fp e0))
+                   (c-tag (dbt/make-coldef "tag" 'str t "")))
+              (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                       (en/engine-listed-logs e0) (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro)
+                 (match (en/eng-migrate-add-nullable-col ro 1 c-tag 3 (val/col-limit-bytes 32) 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok sm)
+                    (match (en/eng-on-append-ok (en/stageresult-engine sm) 1)
+                      ((res/Err _) nil)
+                      ((res/Ok am)
+                       (match (en/eng-on-flush-ok am 1)
+                         ((res/Err _) nil)
+                         ((res/Ok fm)
+                          (match (full-ckpt fm 1 4000000)
+                            ((res/Err _) nil)
+                            ((res/Ok mp)
+                             (let ((ep (en/manifestpubresult-engine mp)))
+                               (and (not (equal (en/engine-cut-schema-fp ep) fp1))
+                                    (fx= (en/engine-cut-schema-version ep) 2)))))))))))))))))))
+
+;; Group 7: Round-3 regressions (migration checkpoint openability, non-vacuous replay-mig guards, remaining mutants).
+(def- g-c3-regressions () -> bool
+  (and (chk "migration admission enforces post-migration checkpoint heap peak (section 6.11 openability)"
+            (check-mig-openability))
+       (chk "non-vacuous replay-mig-tables guards (drop/mutate non-target, single-field target mutations, pub-ckpt)"
+            (check-strict-mig-replay))
+       (chk "genesis header, load-seg fp, normal retained closed logs, pub-unflushed & pending-ckpt heap, cut-fp"
+            (check-remaining-mutants))))
+
+;; Round-4 regression A: SyncLocal 1 MiB row migration limit & PubNone guard on load/replay.
+(def- check-local-row-max-and-pending () -> bool
+  (let* (;; Build a SyncLocal table whose row (id:i64, title:str) reaches exact MAX-ROW-BYTES (1,048,576 B):
+         ;; ROW-HEADER (14) + i64 (9) + DbText tag+u32 (5) + text-len = 28 + text-len -> text-len = 1,048,548!
+         (max-t (mk-tbl 1 "big" (val/SyncLocal) 'local 1048548))
+         (c-i (dbt/make-coldef "extra" 'i64 t ""))
+         (s1m (rep-b 65 1048548 (strbuf-new 1048548)))
+         (t1 (mk-tbl 1 "notes" (val/SyncLocal) 'local 64)))
+    (and ;; 1. Exact 1 MiB SyncLocal row writes cleanly, then migrating (+1 B DbNull -> 1,048,577 > 1 MiB) fails (2)!
+         (match (en/eng-create (list max-t) 1 2 2 16777216 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (match (put-append-flush (en/createresult-engine cr) (list (cd/OpPut 1 (mk-row2 1 s1m))) 20000000)
+              ((res/Err _) nil)
+              ((res/Ok e1)
+               (match (en/eng-ckpt-start e1 1 20000000)
+                 ((res/Err _) nil)
+                 ((res/Ok ck)
+                  (let ((seg1 (en/ckptstartresult-seg-bytes ck)))
+                    (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                             (en/engine-listed-logs e1) (en/engine-listed-segs e1) (en/engine-log-sizes e1)
+                             1 0 1 1 nil)
+                      ((res/Err _) nil)
+                      ((res/Ok ro0)
+                       (match (en/eng-load-row-segment ro0 seg1)
+                         ((res/Err _) nil)
+                         ((res/Ok ro1)
+                          (fx= (err-code (en/eng-migrate-add-nullable-col ro1 1 c-i 3 (val/col-limit-none) 20000000))
+                               2))))))))))))
+         ;; 2. Pending PubCkpt in open-phase blocks BOTH eng-load-row-segment (6) & eng-apply-replay-frame (6),
+         ;;    AND the original pending checkpoint still completes cleanly afterward!
+         (match (en/eng-create (list t1) 1 2 2 2097152 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (let ((e0 (en/createresult-engine cr)))
+              (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 "hi"))) 4000000)
+                ((res/Err _) nil)
+                ((res/Ok s1)
+                 (match (en/eng-ckpt-start e0 1 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok ck0)
+                    (let ((seg0 (en/ckptstartresult-seg-bytes ck0))
+                          (pay1 (frame-payload (en/stageresult-frame-bytes s1))))
+                      (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                               (en/engine-listed-logs e0) (en/engine-listed-segs e0) (en/engine-log-sizes e0)
+                               1 0 0 1 nil)
+                        ((res/Err _) nil)
+                        ((res/Ok ro)
+                         (match (en/eng-ckpt-start ro 1 4000000)
+                           ((res/Err _) nil)
+                           ((res/Ok ckr)
+                            (let ((er (en/ckptstartresult-engine ckr)))
+                              (and (fx= (err-code (en/eng-load-row-segment er seg0)) 6)
+                                   (fx= (err-code (en/eng-apply-replay-frame er (lg/ADML-OP-WRITE) 1 pay1)) 6)
+                                   (match (en/eng-ckpt-seg-written er)
+                                     ((res/Err _) nil)
+                                     ((res/Ok ew)
+                                      (fx= (err-code (en/eng-on-manifest-published ew
+                                                       (en/ckptstartresult-manifest-gen ckr))) 0))))))))))))))))))))
+
+;; Build n OpDel ops on absent pks 1000..1000+n-1 (100% tail-recursive) for large-payload empty-state M40 test.
+(def- mk-absent-dels ((i i64) (rem i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx<= rem 0) acc (mk-absent-dels (fx+ i 1) (fx- rem 1) (cons (cd/OpDel 1 i) acc))))
+
+;; Round-4 regression B: exact windows isolating eng-create est (M08), finish-mig-stage mig-open-pk (M01),
+;; write open-pk len-pay arm (M40), and replay write/migrate/segment-load transient sub-term peaks (E48/E49/E52).
+(def- check-exact-peak-windows () -> bool
+  (let* ((t1 (mk-tbl 1 "notes" (val/SyncCell) 'cell 64))
+         (t-big (mk-tbl 1 "notes" (val/SyncLocal) 'local 50000))
+         (c-long (dbt/make-coldef "col_name_extended_for_exact_window_check_1234567890123456789012" 'str t ""))
+         (l32 (val/col-limit-bytes 32)))
+    (and ;; 1. eng-create est window: bud = live0 + 10 (< live0 + est0) fails 11; bud = live0 + est0 succeeds & ckpts!
+         (match (en/eng-create (list t1) 1 2 2 10000 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr0)
+            (let* ((e0 (en/createresult-engine cr0))
+                   (live0 (ad/heapledger-live-bytes (en/engine-heap-ledger e0)))
+                   (est0 (en/snap-ckpt-est (en/engine-pub-snap e0))))
+              (and (fx= (err-code (en/eng-create (list t1) 1 2 2 (fx+ live0 10) 0 7 "SALT0001")) 11)
+                   (match (en/eng-create (list t1) 1 2 2 (fx+ live0 est0) 0 7 "SALT0001")
+                     ((res/Err _) nil)
+                     ((res/Ok c-ok) (fx= (err-code (en/eng-ckpt-start (en/createresult-engine c-ok) 1 4000000)) 0)))
+                   ;; Write open-pk len(pay) arm (M40): 256 absent deletes (~3.3 KiB payload > ~330 B res-ckpt)
+                   ;; on empty DB with bud = live0 + 1000 (covers live0 + res-ckpt, NOT live0 + len(pay) -> 11)!
+                   (match (en/eng-create (list t1) 1 2 2 (fx+ live0 1000) 0 7 "SALT0001")
+                     ((res/Err _) nil)
+                     ((res/Ok c-m40)
+                      (fx= (err-code (en/eng-stage-write (en/createresult-engine c-m40)
+                                       (mk-absent-dels 1000 256 nil) 4000000)) 11)))))))
+         ;; 2. Exact finish-mig-stage mig-open-pk window [live0 + post-ckpt, live1 + post-ckpt):
+         ;;    Measure live0, live1, post-ckpt from a roomy migration first, then test bud = live0 + post-ckpt + 4
+         ;;    (passes admit-rebuild-migration pre-check, MUST fail finish-mig-stage with 11!) and
+         ;;    bud = live1 + post-ckpt (MUST succeed & eng-ckpt-start MUST succeed)!
+         (match (en/eng-create (list t1) 1 2 2 50000 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr0)
+            (let* ((e0 (en/createresult-engine cr0))
+                   (live0 (ad/heapledger-live-bytes (en/engine-heap-ledger e0))))
+              (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr0) 0 1 "SALT0001"
+                       (en/engine-listed-logs e0) (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro0)
+                 (match (en/eng-migrate-add-nullable-col ro0 1 c-long 3 l32 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok sm0)
+                    (let* ((em0 (en/stageresult-engine sm0))
+                           (live1 (ad/heapledger-live-bytes (en/engine-heap-ledger em0)))
+                           (post-ckpt (en/snap-ckpt-est (en/engine-pub-snap
+                                        (match (en/eng-on-append-ok em0 1)
+                                          ((res/Ok a) (match (en/eng-on-flush-ok a 1) ((res/Ok f) f) ((res/Err _) em0)))
+                                          ((res/Err _) em0)))))
+                           ;; Window budget: > live0 + post-ckpt (passes pre-check!), < live1 + post-ckpt!
+                           (bud-win (fx+ (fx+ live0 post-ckpt) 4))
+                           (bud-ok (fx+ live1 post-ckpt)))
+                      (and (fx< bud-win bud-ok)
+                           (match (en/eng-create (list t1) 1 2 2 bud-win 0 7 "SALT0001")
+                             ((res/Err _) nil)
+                             ((res/Ok cw)
+                              (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cw) 0 1 "SALT0001"
+                                       (en/engine-listed-logs e0) (en/engine-listed-segs e0)
+                                       (en/engine-log-sizes e0) 1 0 0 1 nil)
+                                ((res/Err _) nil)
+                                ((res/Ok rw)
+                                 (fx= (err-code (en/eng-migrate-add-nullable-col rw 1 c-long 3 l32 4000000)) 11)))))
+                           (match (en/eng-create (list t1) 1 2 2 bud-ok 0 7 "SALT0001")
+                             ((res/Err _) nil)
+                             ((res/Ok cok)
+                              (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cok) 0 1 "SALT0001"
+                                       (en/engine-listed-logs e0) (en/engine-listed-segs e0)
+                                       (en/engine-log-sizes e0) 1 0 0 1 nil)
+                                ((res/Err _) nil)
+                                ((res/Ok rok)
+                                 (match (en/eng-migrate-add-nullable-col rok 1 c-long 3 l32 4000000)
+                                   ((res/Err _) nil)
+                                   ((res/Ok sm1)
+                                    (match (en/eng-on-append-ok (en/stageresult-engine sm1) 1)
+                                      ((res/Err _) nil)
+                                      ((res/Ok a1)
+                                       (match (en/eng-on-flush-ok a1 1)
+                                         ((res/Err _) nil)
+                                         ((res/Ok f1)
+                                          (fx= (err-code (en/eng-ckpt-start f1 1 4000000)) 0))))))))))))))))))))
+         ;; 3. Replay write peak (E48), replay migrate peak (E49), and row-segment decode peak (E52):
+         ;;    Budget fits steady-state live(s1) + 500, but NOT live(s1) + transient buffer (~10k) -> all fail 11!
+         (match (en/eng-create (list t-big) 1 2 2 200000 0 7 "SALT0001")
+           ((res/Err _) nil)
+           ((res/Ok cr)
+            (let ((s10k (rep-b 66 10000 (strbuf-new 10000)))
+                  (e0 (en/createresult-engine cr)))
+              (match (en/eng-stage-write e0 (list (cd/OpPut 1 (mk-row2 1 s10k))) 4000000)
+                ((res/Err _) nil)
+                ((res/Ok sw)
+                 (match (en/eng-on-append-ok (en/stageresult-engine sw) 1)
+                   ((res/Err _) nil)
+                   ((res/Ok aw)
+                    (match (en/eng-on-flush-ok aw 1)
+                      ((res/Err _) nil)
+                      ((res/Ok fw)
+                       (let* ((live1 (ad/heapledger-live-bytes (en/engine-heap-ledger fw)))
+                              (pay-w (frame-payload (en/stageresult-frame-bytes sw)))
+                              (bud-mid (fx+ live1 500)))
+                         (match (en/eng-ckpt-start fw 1 4000000)
+                           ((res/Err _) nil)
+                           ((res/Ok ck)
+                            (let ((seg1 (en/ckptstartresult-seg-bytes ck)))
+                              (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                                       (en/engine-listed-logs fw) (en/engine-listed-segs fw)
+                                       (en/engine-log-sizes fw) 1 0 1 1 nil)
+                                ((res/Err _) nil)
+                                ((res/Ok ro-m)
+                                 (match (en/eng-load-row-segment ro-m seg1)
+                                   ((res/Err _) nil)
+                                   ((res/Ok ro-m1)
+                                    (match (en/eng-migrate-add-nullable-col ro-m1 1 c-long 3 l32 4000000)
+                                      ((res/Err _) nil)
+                                      ((res/Ok smig)
+                                       (let* ((pay-m (frame-payload (en/stageresult-frame-bytes smig)))
+                                              (live2 (ad/heapledger-live-bytes
+                                                       (en/engine-heap-ledger (en/stageresult-engine smig))))
+                                              (old-pk (en/dbsnap-total-live-bytes (en/engine-pub-snap fw)))
+                                              ;; Budget strictly above live2 + old-pk (and above live1 + len(pay-w))
+                                              ;; yet strictly below live2 + old-pk + len(pay-m): isolates len(pay-m)!
+                                              (bud-mpay (fx+ (fx+ live2 old-pk) 50)))
+                                         ;; bud-mid = live1 + 500 fits steady-state live1, NOT live1 + pay-w or seg1:
+                                         (match (en/eng-create (list t-big) 1 2 2 bud-mid 0 7 "SALT0001")
+                                           ((res/Err _) nil)
+                                           ((res/Ok cm)
+                                            (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cm) 0 1
+                                                     "SALT0001" (en/engine-listed-logs e0) (en/engine-listed-segs e0)
+                                                     (en/engine-log-sizes e0) 1 0 0 1 nil)
+                                              ((res/Err _) nil)
+                                              ((res/Ok rm)
+                                               (and (fx= (err-code (en/eng-apply-replay-frame rm (lg/ADML-OP-WRITE) 1
+                                                                     pay-w)) 11)
+                                                    (fx= (err-code (en/eng-load-row-segment rm seg1)) 11)
+                                                    ;; bud = live1 + len(pay-w) + 50: LSN 1 write insert succeeds,
+                                                    ;; then LSN 2 overwrite needs live1 + rep + len(pay-w) -> 11
+                                                    ;; (kills dropping rep in ADML-OP-WRITE replay!)
+                                                    (match (en/eng-create (list t-big) 1 2 2
+                                                             (fx+ (fx+ live1 (len pay-w)) 50) 0 7 "SALT0001")
+                                                      ((res/Err _) nil)
+                                                      ((res/Ok cm3)
+                                                       (match (en/eng-open-for-recovery
+                                                                (en/createresult-genesis-bytes cm3) 0 1 "SALT0001"
+                                                                (en/engine-listed-logs e0) (en/engine-listed-segs e0)
+                                                                (en/engine-log-sizes e0) 1 0 0 1 nil)
+                                                         ((res/Err _) nil)
+                                                         ((res/Ok rm3)
+                                                          (match (en/eng-apply-replay-frame rm3 (lg/ADML-OP-WRITE) 1
+                                                                   pay-w)
+                                                            ((res/Err _) nil)
+                                                            ((res/Ok rm3l)
+                                                             (and (fx= (err-code (en/eng-apply-replay-frame rm3l
+                                                                                   (lg/ADML-OP-WRITE) 2 pay-w)) 11)
+                                                                  (fx= (err-code (en/eng-apply-replay-frame rm3l
+                                                                                   (lg/ADML-OP-MIGRATE) 2 pay-m))
+                                                                       11))))))))
+                                                    ;; bud-mpay = live2 + old-pk + 50: LSN 1 write succeeds, LSN 2
+                                                    ;; migrate passes live2+old-pk yet FAILS +len(pay-m) -> 11!
+                                                    ;; -> kills dropping len(payload) in ADML-OP-MIGRATE replay!
+                                                    (match (en/eng-create (list t-big) 1 2 2 bud-mpay 0 7 "SALT0001")
+                                                      ((res/Err _) nil)
+                                                      ((res/Ok cm4)
+                                                       (match (en/eng-open-for-recovery
+                                                                (en/createresult-genesis-bytes cm4) 0 1 "SALT0001"
+                                                                (en/engine-listed-logs e0) (en/engine-listed-segs e0)
+                                                                (en/engine-log-sizes e0) 1 0 0 1 nil)
+                                                         ((res/Err _) nil)
+                                                         ((res/Ok rm4)
+                                                          (match (en/eng-apply-replay-frame rm4 (lg/ADML-OP-WRITE) 1
+                                                                   pay-w)
+                                                            ((res/Err _) nil)
+                                                            ((res/Ok rm4l)
+                                                             (fx= (err-code (en/eng-apply-replay-frame rm4l
+                                                                              (lg/ADML-OP-MIGRATE) 2 pay-m))
+                                                                  11)))))))))))))))))))))))))))))))))))
+
+;; Round-4 regression C: target pk-col, table-version, prefix col name/type/nullable, trailing nullable, genesis cid!=0.
+(def- check-pkcol-sver-gencid () -> bool
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "id2" 'i64 nil ""))
+         (c1-name (dbt/make-coldef "id2x" 'i64 nil ""))
+         (c1-type (dbt/make-coldef "id2" 'f64 nil ""))
+         (c1-null (dbt/make-coldef "id2" 'i64 t ""))
+         (c2 (dbt/make-coldef "tag" 'str t ""))
+         (c2-nonnull (dbt/make-coldef "tag" 'str nil ""))
+         (sc0 (dbt/make-tableschema 1 "twoi" 1 "id" (list c0 c1) nil 'local))
+         (cids0 (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims0 (vec-make 2 (val/col-limit-none)))
+         (mt0 (val/make-mobiletable sc0 cids0 lims0 (val/SyncLocal) nil 0))
+         (cids1 (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims1 (vec-set (vec-make 3 (val/col-limit-none)) 2 (val/col-limit-bytes 32)))
+         (mt-ok (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 2 "id" (list c0 c1 c2) nil 'local)
+                                      cids1 lims1 (val/SyncLocal) nil 0))
+         (mt-bpk (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 2 "id2" (list c0 c1 c2) nil 'local)
+                                       cids1 lims1 (val/SyncLocal) nil 0))
+         (mt-bver (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 1 "id" (list c0 c1 c2) nil 'local)
+                                        cids1 lims1 (val/SyncLocal) nil 0))
+         (mt-pname (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 2 "id" (list c0 c1-name c2) nil 'local)
+                                         cids1 lims1 (val/SyncLocal) nil 0))
+         (mt-ptype (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 2 "id" (list c0 c1-type c2) nil 'local)
+                                         cids1 lims1 (val/SyncLocal) nil 0))
+         (mt-pnull (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 2 "id" (list c0 c1-null c2) nil 'local)
+                                         cids1 lims1 (val/SyncLocal) nil 0))
+         (mt-tnull (val/make-mobiletable (dbt/make-tableschema 1 "twoi" 2 "id" (list c0 c1 c2-nonnull) nil 'local)
+                                         cids1 lims1 (val/SyncLocal) nil 0)))
+    (match (en/eng-create (list mt0) 1 2 2 2097152 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let* ((e0 (en/createresult-engine cr))
+              (gen-b (en/createresult-genesis-bytes cr))
+              (g-cid1 (let* ((n (len gen-b))
+                             (b1 (cat (sub gen-b 0 72) (cat (bytes-byte 1) (sub gen-b 73 (fx- n 4)))))
+                             (crc (bytes-crc32c b1 0 (len b1))))
+                        (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new n) b1) crc)))))
+         (and (fx= (err-code (en/eng-open-for-recovery g-cid1 0 1 "SALT0001" (en/engine-listed-logs e0)
+                               (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)) 12)
+              (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                       (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro)
+                 (and ;; Positive control passes (0); all 6 single-field target mutations rejected (2)!
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-ok)))) 0)
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-bpk)))) 2)
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-bver)))) 2)
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-pname)))) 2)
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-ptype)))) 2)
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-pnull)))) 2)
+                      (fx= (err-code (en/eng-apply-replay-frame ro (lg/ADML-OP-MIGRATE) 1
+                                       (mk-admm-bytes nil 1 2 (list mt-tnull)))) 2))))))))))
+
+;; Round-5 regressions: premature eng-finish-open-phase / stale eng-load-row-segment log-gap guards, and canonical
+;; type-alias ('int/'real/'text) migration replay parity.
+(def- check-open-phase-and-type-alias () -> bool
+  (let* ((c0 (dbt/make-coldef "id" 'int nil ""))
+         (c1 (dbt/make-coldef "title" 'text t ""))
+         (c2 (dbt/make-coldef "tag2" 'text t ""))
+         (c3 (dbt/make-coldef "tag3" 'str t ""))
+         (sc0 (dbt/make-tableschema 1 "notes" 1 "id" (list c0 c1) nil 'local))
+         (cids0 (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
+         (lims0 (vec-set (vec-make 2 (val/col-limit-none)) 1 (val/col-limit-bytes 64)))
+         (mt0 (val/make-mobiletable sc0 cids0 lims0 (val/SyncLocal) nil 0))
+         (sc3 (dbt/make-tableschema 1 "notes" 3 "id" (list (dbt/make-coldef "id" 'i64 nil "")
+                                                           (dbt/make-coldef "title" 'str t "")
+                                                           (dbt/make-coldef "tag2" 'str t "") c3) nil 'local))
+         (cids3 (vec-set (vec-set (vec-set (vec-set (vec-make 4 0) 0 1) 1 2) 2 3) 3 4))
+         (lims3 (vec-set (vec-set (vec-set (vec-make 4 (val/col-limit-none)) 1 (val/col-limit-bytes 64))
+                                  2 (val/col-limit-bytes 32)) 3 (val/col-limit-bytes 32)))
+         (mt3 (val/make-mobiletable sc3 cids3 lims3 (val/SyncLocal) nil 0)))
+    (match (en/eng-create (list mt0) 1 2 2 2097152 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let* ((e0 (en/createresult-engine cr))
+              (gen-b (en/createresult-genesis-bytes cr))
+              (logs-gap (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 10 0)))
+              (lsz-gap (put (map) 2 36))
+              (logs-2 (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 5)
+                            (sg/make-logentry 2 "log-2.adml" "SALT0002" 6 0)))
+              (lsz-2 (put (put (map) 1 100) 2 36)))
+         (and ;; 1. Un-loaded checkpoint gap (log-2 first-lsn=10) rejects premature eng-finish-open-phase (6) & cut=0 seg (12):
+              (match (en/eng-ckpt-start e0 1 4000000)
+                ((res/Err _) nil)
+                ((res/Ok ck0)
+                 (match (en/eng-open-for-recovery gen-b 0 2 "SALT0002" logs-gap (en/engine-listed-segs e0)
+                          lsz-gap 2 1 1 2 nil)
+                   ((res/Err _) nil)
+                   ((res/Ok ro-gap)
+                    (and (fx= (err-code (en/eng-finish-open-phase ro-gap)) 6)
+                         (fx= (err-code (en/eng-load-row-segment ro-gap (en/ckptstartresult-seg-bytes ck0))) 12))))))
+              ;; 2. Un-replayed multi-log chain (next-lsn=1 < active log-2 first-lsn=6) rejects eng-finish-open-phase (6):
+              (match (en/eng-open-for-recovery gen-b 0 2 "SALT0002" logs-2 (en/engine-listed-segs e0)
+                       lsz-2 2 1 0 2 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro-2) (fx= (err-code (en/eng-finish-open-phase ro-2)) 6)))
+              ;; 3. Migration adding 'text alias col then replaying subsequent ADSC ('str) migration succeeds (0)!
+              (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs e0)
+                       (en/engine-listed-segs e0) (en/engine-log-sizes e0) 1 0 0 1 nil)
+                ((res/Err _) nil)
+                ((res/Ok ro)
+                 (match (en/eng-migrate-add-nullable-col ro 1 c2 3 (val/col-limit-bytes 32) 4000000)
+                   ((res/Err _) nil)
+                   ((res/Ok sm)
+                    (match (en/eng-on-append-ok (en/stageresult-engine sm) 1)
+                      ((res/Err _) nil)
+                      ((res/Ok am)
+                       (match (en/eng-on-flush-ok am 1)
+                         ((res/Err _) nil)
+                         ((res/Ok fm)
+                          (fx= (err-code (en/eng-apply-replay-frame fm (lg/ADML-OP-MIGRATE) 2
+                                           (mk-admm-bytes nil 1 3 (list mt3)))) 0)))))))))))))))
+
+;; Group 8: Round-4/5 regressions (SyncLocal 1 MiB migration, PubNone, exact peak windows, pk/ver, open-phase, aliases).
+(def- g-c4-regressions () -> bool
+  (and (chk "SyncLocal 1 MiB migration limit & PubNone guard on load-row-segment and apply-replay-frame"
+            (check-local-row-max-and-pending))
+       (chk "exact windows for eng-create est, finish-mig-stage mig-open-pk, & replay write/mig/load peaks"
+            (check-exact-peak-windows))
+       (chk "target pk-col change, target table-version mismatch, and genesis checkpoint-id != 0 rejected"
+            (check-pkcol-sver-gencid))
+       (chk "premature finish-open-phase, stale segment cut gap, and 'int/'text alias migration replay"
+            (check-open-phase-and-type-alias))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g-create-poison-est)) 1)
+    ((not (g-commit-admit)) 2)
+    ((not (g-heap-accounting)) 3)
+    ((not (g-ckpt-rotate)) 4)
+    ((not (g-migrate-recover)) 5)
+    ((not (g-c2-regressions)) 6)
+    ((not (g-c3-regressions)) 7)
+    ((not (g-c4-regressions)) 8)
+    (t 0)))

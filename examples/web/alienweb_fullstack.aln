@@ -1,0 +1,1036 @@
+;;; examples/web/alienweb_fullstack.aln -- Pure-Alien single-binary full-stack AlienWeb showcase
+;;; Serves SSR (SafeHtml + SafeHtmlBuilder), MVCC state, JSON REST (/api/items), ALNR v1 binary RPC (/rpc),
+;;; RFC 6455 WebSocket (/ws), live SSE (/events), and StaticBundle Wasm hosting (/app.js, /wasm_bridge.mjs,
+;;; /wasm_rpc.wasm) from ONE native binary.
+;;; Compile:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file examples/web/alienweb_fullstack.aln --bin /tmp/fullstack
+;;; Run:
+;;;   /tmp/fullstack --self-test
+;;;   /tmp/fullstack --serve --port 0 --wasm-path /tmp/wasm_rpc.wasm --bridge-path lib/web/wasm_bridge.mjs
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import json :as json)
+(import web.types :as wt)
+(import web.html :as wh)
+(import web.mw :as mw)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.data :as wdata)
+(import web.live_acr :as lacr)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.static_bundle :as sb)
+(import web.dev_host :as dhost)
+
+;; ---------------------------------------------------------------------------
+;; 1. CLI Argument Parsing & Safe File Reading
+;; ---------------------------------------------------------------------------
+
+;; True iff flag appears in argv list xs.
+(def- has-arg-p ((xs (list str)) (flag str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) flag) t)
+    (t (has-arg-p (cdr xs) flag))))
+
+;; Return the argument value following flag in argv list xs, or defval if absent.
+(def- arg-val-or ((xs (list str)) (flag str) (defval str)) -> str
+  (cond
+    ((null xs) defval)
+    ((and (equal (car xs) flag) (not (null (cdr xs)))) (car (cdr xs)))
+    (t (arg-val-or (cdr xs) flag defval))))
+
+;; Safely read a local file via read-file, returning nil when missing or unreadable.
+(def- read-file-opt ((path str)) -> (? str) (!fs-ro !try)
+  (if (or (fx= (len path) 0) (null (sys-stat path)))
+    nil
+    (let ((r (xa-try (lambda () -> str (read-file path)))))
+      (if (at r 0) (at r 1) nil))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Live Broadcast Hub (Bounded WebSocket + SSE Fanout)
+;; ---------------------------------------------------------------------------
+
+;; Hard cap on concurrent live WebSocket + SSE subscribers.
+(def- MAX-LIVE-CLIENTS () -> i64 64)
+
+;; Push message sent from LiveHub to each connected WS or SSE client actor.
+(data ClientPush
+  (PushDelta (evt-id str) (json-str str))
+  (PushClose))
+
+;; Reply ADT for synchronous LiveHub requests.
+(data HubReply
+  (HubJoinRep (ref i64) (ok bool))
+  (HubCountRep (ref i64) (n i64)))
+
+;; Command ADT handled by the LiveHub broadcast actor.
+(data HubCmd
+  (HubJoin (ref i64) (client (pid ClientPush)) (reply (pid HubReply)))
+  (HubLeave (client (pid ClientPush)))
+  (HubBroadcast (evt-id str) (json-str str))
+  (HubCount (ref i64) (reply (pid HubReply)))
+  (HubStop))
+
+;; Remove client pid p from list cs.
+(def- hub-remove ((cs (list (pid ClientPush))) (p (pid ClientPush)) (acc (list (pid ClientPush))))
+  -> (list (pid ClientPush))
+  (cond
+    ((null cs) (reverse acc))
+    ((equal (car cs) p) (hub-remove (cdr cs) p acc))
+    (t (hub-remove (cdr cs) p (cons (car cs) acc)))))
+
+;; Broadcast msg to all subscribers in cs.
+(def- hub-send-all ((cs (list (pid ClientPush))) (msg ClientPush)) -> bool !actors
+  (if (null cs)
+    t
+    (progn
+      (send (car cs) msg)
+      (hub-send-all (cdr cs) msg))))
+
+;; Actor loop maintaining bounded live WS and SSE subscribers with automatic DOWN cleanup.
+(def- hub-loop ((cs (list (pid ClientPush)))) -> bool !actors
+  (recv-match
+    ((HubJoin ref c reply)
+     (let ((cs0 (hub-remove cs c nil)))
+       (if (fx>= (len cs0) (MAX-LIVE-CLIENTS))
+         (progn (send reply (HubJoinRep ref nil)) (hub-loop cs0))
+         (progn
+           (monitor c)
+           (send reply (HubJoinRep ref t))
+           (hub-loop (cons c cs0))))))
+    ((HubLeave c)
+     (hub-loop (hub-remove cs c nil)))
+    ((HubBroadcast eid payload)
+     (hub-send-all cs (PushDelta eid payload))
+     (hub-loop cs))
+    ((HubCount ref reply)
+     (send reply (HubCountRep ref (len cs)))
+     (hub-loop cs))
+    ((HubStop)
+     (hub-send-all cs (PushClose))
+     t)
+    ((list 'down from _reason)
+     (hub-loop (hub-remove cs from nil)))))
+
+;; Wait for a HubJoinRep matching ref within dl-ns.
+(def- wait-hub-join ((ref i64) (dl-ns i64)) -> bool (!io !actors)
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      nil
+      (recv-match
+        ((HubJoinRep r ok) (if (fx= r ref) ok (wait-hub-join ref dl-ns)))
+        ((:after rem) nil)))))
+
+;; Register client actor c with hub, failing closed when MAX-LIVE-CLIENTS is reached.
+(def- hub-join ((hub (pid HubCmd)) (c (pid ClientPush))) -> bool (!io !actors)
+  (let* ((ref (net/acr-monotonic-ns))
+         ((me (pid HubReply)) (self)))
+    (send hub (HubJoin ref c me))
+    (if (wait-hub-join ref (fx+ ref 2000000000))
+      t
+      (progn (send hub (HubLeave c)) nil))))
+
+;; ---------------------------------------------------------------------------
+;; 3. MVCC Board Store Actor (Items + 61-bit Counter + CDC Publish)
+;; ---------------------------------------------------------------------------
+
+;; Immutable board item snapshot record.
+(struct BoardItem
+  (id i64)
+  (title str))
+
+;; Immutable record returned when a board item is created.
+(struct BoardCreated
+  (id i64)
+  (tx i64)
+  (title str))
+
+;; Immutable snapshot returned by BoardStore for SSR and JSON REST reads.
+(struct BoardSnap
+  (tx i64)
+  (counter i64)
+  (items (list BoardItem)))
+
+;; Reply ADT for BoardStore actor operations.
+(data BoardReply
+  (BoardSnapRep (ref i64) (snap BoardSnap))
+  (BoardCreateRep (ref i64) (id i64) (tx i64) (title str))
+  (BoardRpcRep (ref i64) (result i64) (tx i64)))
+
+;; Command ADT for BoardStore actor operations.
+(data BoardCmd
+  (BoardGetSnap (ref i64) (reply (pid BoardReply)))
+  (BoardAddItem (ref i64) (title str) (reply (pid BoardReply)))
+  (BoardEvalRpc (ref i64) (val i64) (reply (pid BoardReply)))
+  (BoardStop))
+
+;; Read all board items from MVCC store st at snapshot transaction snap-tx.
+(def- mvcc-read-items ((st wdata/MvccStore) (ids (list i64)) (snap-tx i64) (acc (list BoardItem)))
+  -> (list BoardItem)
+  (if (null ids)
+    (reverse acc)
+    (let* ((id (car ids))
+           (v (wdata/mvcc-get-at st (cat "item:" (str id)) snap-tx))
+           (acc1 (if (null v) acc (cons (make-boarditem id v) acc))))
+      (mvcc-read-items st (cdr ids) snap-tx acc1))))
+
+;; Acquire an MVCC read lease, snapshot all board items at snap-tx, and release the lease.
+(def- board-read-snap ((la (pid wdata/LeaseCmd)) (st wdata/MvccStore) (ids (list i64)) (counter i64))
+  -> BoardSnap (!io !actors)
+  (let ((cur-tx (wdata/mvcc-current-tx st)))
+    (match (wdata/lease-acquire la "board" "reader" cur-tx 5000)
+      ((res/Err _) (make-boardsnap cur-tx counter (mvcc-read-items st ids cur-tx nil)))
+      ((res/Ok cap)
+       (let* ((items (mvcc-read-items st ids (wdata/dbreadcap-snap-tx cap) nil))
+              (_rel (wdata/lease-release la cap nil)))
+         (make-boardsnap (wdata/dbreadcap-snap-tx cap) counter items))))))
+
+;; Serialize an item-created CDC JSON delta payload.
+(def- item-delta-json ((id i64) (tx i64) (title str)) -> str
+  (cat "{\"type\":\"item\",\"id\":" (str id) ",\"tx\":" (str tx) ",\"title\":" (json/quote-str title) "}"))
+
+;; Serialize a counter-updated CDC JSON delta payload.
+(def- counter-delta-json ((counter i64) (delta i64) (tx i64)) -> str
+  (cat "{\"type\":\"counter\",\"counter\":" (str counter) ",\"delta\":" (str delta) ",\"tx\":" (str tx) "}"))
+
+;; Actor loop owning the MVCC board store, LeaseAuthority, CDC broker, and LiveHub fanout.
+(def- board-loop ((la (pid wdata/LeaseCmd)) (cdc (pid lacr/CdcCmd)) (hub (pid HubCmd))
+                  (st wdata/MvccStore) (ids (list i64)) (next-id i64) (counter i64)) -> bool (!io !actors)
+  (recv-match
+    ((BoardGetSnap ref reply)
+     (send reply (BoardSnapRep ref (board-read-snap la st ids counter)))
+     (board-loop la cdc hub st ids next-id counter))
+    ((BoardAddItem ref title reply)
+     (let* ((id next-id)
+            (put-res (wdata/mvcc-put st (cat "item:" (str id)) title))
+            (tx (car put-res))
+            (st1 (cdr put-res))
+            (ids1 (append ids (list id)))
+            (delta (item-delta-json id tx title)))
+       (lacr/cdc-publish-commit cdc (lacr/make-dbcommitbatch 0 tx 0 (list delta)))
+       (send hub (HubBroadcast (cat "tx-" (str tx)) delta))
+       (send reply (BoardCreateRep ref id tx title))
+       (board-loop la cdc hub st1 ids1 (fx+ id 1) counter)))
+    ((BoardEvalRpc ref val reply)
+     (if (and (not (fx= val 0)) (fx>= val -1000000) (fx<= val 1000000))
+       (let* ((c1 (fx+ counter val))
+              (put-res (wdata/mvcc-put st "counter" (str c1)))
+              (tx (car put-res))
+              (st1 (cdr put-res))
+              (delta (counter-delta-json c1 val tx)))
+         (lacr/cdc-publish-commit cdc (lacr/make-dbcommitbatch 0 tx 0 (list delta)))
+         (send hub (HubBroadcast (cat "tx-" (str tx)) delta))
+         (send reply (BoardRpcRep ref c1 tx))
+         (board-loop la cdc hub st1 ids next-id c1))
+       (let ((res-v (if (fx= val 0) counter val)))
+         (send reply (BoardRpcRep ref res-v (wdata/mvcc-current-tx st)))
+         (board-loop la cdc hub st ids next-id counter))))
+    ((BoardStop)
+     (wdata/lease-stop la)
+     (lacr/cdc-stop cdc)
+     t)))
+
+;; Start the MVCC BoardStore actor seeded with one initial welcome item.
+(def- board-start ((hub (pid HubCmd))) -> (pid BoardCmd) (!io !actors !try)
+  (let* ((la (wdata/lease-authority-start))
+         (cdc (lacr/cdc-broker-start))
+         (st0 (wdata/mvcc-new))
+         (st1 (cdr (wdata/mvcc-put st0 "item:1" "Ship AlienWeb")))
+         ((p (pid BoardCmd)) (spawn (lambda () (board-loop la cdc hub st1 (list 1) 2 0)) nil)))
+    p))
+
+;; Wait for BoardSnapRep matching ref within dl-ns.
+(def- wait-board-snap ((ref i64) (dl-ns i64)) -> BoardSnap (!io !actors)
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (make-boardsnap 0 0 nil)
+      (recv-match
+        ((BoardSnapRep r s) (if (fx= r ref) s (wait-board-snap ref dl-ns)))
+        ((:after rem) (make-boardsnap 0 0 nil))))))
+
+;; Synchronously snapshot the board store via MVCC lease.
+(def- board-snapshot ((board (pid BoardCmd))) -> BoardSnap (!io !actors)
+  (let* ((ref (net/acr-monotonic-ns))
+         ((me (pid BoardReply)) (self)))
+    (send board (BoardGetSnap ref me))
+    (wait-board-snap ref (fx+ ref 2000000000))))
+
+;; Wait for BoardCreateRep matching ref within dl-ns.
+(def- wait-board-create ((ref i64) (dl-ns i64)) -> (res/Result BoardCreated str) (!io !actors)
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (res/Err "board create timeout")
+      (recv-match
+        ((BoardCreateRep r id tx title)
+         (if (fx= r ref) (res/Ok (make-boardcreated id tx title)) (wait-board-create ref dl-ns)))
+        ((:after rem) (res/Err "board create timeout"))))))
+
+;; Synchronously create an item in the board store and broadcast its CDC delta.
+(def- board-create-item ((board (pid BoardCmd)) (title str)) -> (res/Result BoardCreated str) (!io !actors)
+  (let* ((ref (net/acr-monotonic-ns))
+         ((me (pid BoardReply)) (self)))
+    (send board (BoardAddItem ref title me))
+    (wait-board-create ref (fx+ ref 2000000000))))
+
+;; Wait for BoardRpcRep matching ref within dl-ns.
+(def- wait-board-rpc ((ref i64) (dl-ns i64)) -> (res/Result i64 str) (!io !actors)
+  (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (res/Err "board rpc timeout")
+      (recv-match
+        ((BoardRpcRep r v _tx) (if (fx= r ref) (res/Ok v) (wait-board-rpc ref dl-ns)))
+        ((:after rem) (res/Err "board rpc timeout"))))))
+
+;; Synchronously evaluate a 61-bit ALNR RPC value against the board store.
+(def- board-eval-rpc ((board (pid BoardCmd)) (val i64)) -> (res/Result i64 str) (!io !actors)
+  (let* ((ref (net/acr-monotonic-ns))
+         ((me (pid BoardReply)) (self)))
+    (send board (BoardEvalRpc ref val me))
+    (wait-board-rpc ref (fx+ ref 2000000000))))
+
+;; ---------------------------------------------------------------------------
+;; 4. SSR Views (SafeHtml + SafeHtmlBuilder), JSON Serialization & Embedded app.js
+;; ---------------------------------------------------------------------------
+
+;; Static CSP nonce used for the manifest-approved /app.js bootstrap tag.
+(def- APP-NONCE () -> str "alienwebFullstackNonce01")
+
+;; Build <li> HtmlNode items from BoardItem list with automatic HTML text escaping.
+(def- items-to-nodes ((xs (list BoardItem)) (acc (list wh/HtmlNode))) -> (list wh/HtmlNode)
+  (if (null xs)
+    (reverse acc)
+    (let* ((it (car xs))
+           (li (wh/h-el 'li (list (wh/AAttr 'id (cat "item-" (str (boarditem-id it)))))
+                 (list (wh/h-text (boarditem-title it))))))
+      (items-to-nodes (cdr xs) (cons li acc)))))
+
+;; Attach Profile A Wasm CSP and hardened security headers to an HTML response.
+(def- with-profile-a-headers ((resp wt/WebResp) (port i64)) -> wt/WebResp
+  (let* ((csp (mw/csp-policy-str-opt "" (mw/wasm-csp-cfg port)))
+         (r1 (wt/resp-with-header resp "content-security-policy" csp))
+         (r2 (wt/resp-with-header r1 "x-content-type-options" "nosniff"))
+         (r3 (wt/resp-with-header r2 "x-frame-options" "DENY")))
+    (wt/resp-with-header r3 "referrer-policy" "strict-origin-when-cross-origin")))
+
+;; Render the main SSR page (/) using SafeHtml + HScriptBootstrap under Profile A CSP.
+(def- render-index-page ((snap BoardSnap) (schema-hash str) (port i64) (env wt/ReqEnv)) -> wt/WebResp
+  (let* ((items-ul (wh/h-el 'ul (list (wh/AAttr 'id "items")) (items-to-nodes (boardsnap-items snap) nil)))
+         (doc (wh/h-el 'html (list (wh/AAttr 'lang "en"))
+                (list (wh/h-el 'head nil
+                        (list (wh/h-el 'meta (list (wh/AAttr 'charset "utf-8")) nil)
+                              (wh/h-el 'title nil (list (wh/h-text "AlienWeb Real-Time Board")))))
+                      (wh/h-el 'body nil
+                        (list (wh/h-el 'main (list (wh/AAttr 'id "board-root")
+                                                   (wh/AData "schema-hash" schema-hash))
+                                (list (wh/h-el 'h1 nil (list (wh/h-text "AlienWeb Real-Time Board")))
+                                      (wh/h-el 'p nil
+                                        (list (wh/h-text "Counter: ")
+                                              (wh/h-el 'span (list (wh/AAttr 'id "counter"))
+                                                (list (wh/h-text (str (boardsnap-counter snap)))))))
+                                      (wh/h-el 'p nil
+                                        (list (wh/h-text "Wasm: ")
+                                              (wh/h-el 'span (list (wh/AAttr 'id "wasm-status"))
+                                                (list (wh/h-text "loading")))
+                                              (wh/h-text " | WS: ")
+                                              (wh/h-el 'span (list (wh/AAttr 'id "ws-status"))
+                                                (list (wh/h-text "connecting")))
+                                              (wh/h-text " | SSE: ")
+                                              (wh/h-el 'span (list (wh/AAttr 'id "sse-status"))
+                                                (list (wh/h-text "connecting")))))
+                                      (wh/h-el 'div nil
+                                        (list (wh/h-el 'input (list (wh/AAttr 'id "note-input")
+                                                                    (wh/AAttr 'type "text")
+                                                                    (wh/AAttr 'placeholder "Add a note")) nil)
+                                              (wh/h-el 'button (list (wh/AAttr 'id "add-btn")
+                                                                     (wh/AAttr 'type "button"))
+                                                (list (wh/h-text "Add Note")))
+                                              (wh/h-el 'button (list (wh/AAttr 'id "rpc-btn")
+                                                                     (wh/AAttr 'type "button"))
+                                                (list (wh/h-text "RPC +1")))))
+                                      items-ul
+                                      (wh/h-el 'pre (list (wh/AAttr 'id "ws-log")) nil)
+                                      (wh/h-el 'pre (list (wh/AAttr 'id "sse-log")) nil)))
+                              (wh/h-bootstrap 'app-js))))))
+         (mf (wh/make-scriptmanifest (put (map) 'app-js "/app.js")))
+         (r0 (wt/resp-html 200 nil doc mf env)))
+    (with-profile-a-headers r0 port)))
+
+;; Append board rows to a SafeHtmlBuilder with automatic text escaping.
+(def- sb-append-rows ((b wh/SafeHtmlBuilder) (xs (list BoardItem))) -> wh/SafeHtmlBuilder
+  (if (null xs)
+    b
+    (let* ((it (car xs))
+           (b1 (wh/html-sb-open b 'tr))
+           (b2 (wh/html-sb-close (wh/html-sb-int (wh/html-sb-open b1 'td) (boarditem-id it))))
+           (b3 (wh/html-sb-close (wh/html-sb-text (wh/html-sb-open b2 'td) (boarditem-title it))))
+           (b4 (wh/html-sb-close b3)))
+      (sb-append-rows b4 (cdr xs)))))
+
+;; Render the board table view (/board) via SafeHtmlBuilder + wt/resp-html-safe.
+(def- render-board-table ((snap BoardSnap) (port i64)) -> wt/WebResp
+  (let* ((b0 (wh/html-sb-open (wh/html-builder-new) 'html))
+         (b1 (wh/html-sb-close (wh/html-sb-text (wh/html-sb-open (wh/html-sb-open b0 'head) 'title) "Board Table")))
+         (b2 (wh/html-sb-open (wh/html-sb-open (wh/html-sb-close b1) 'body) 'table))
+         (b3 (wh/html-sb-open b2 'tbody))
+         (b4 (sb-append-rows b3 (boardsnap-items snap)))
+         (doc (wh/html-sb-finish b4)))
+    (with-profile-a-headers (wt/resp-html-safe 200 nil doc) port)))
+
+;; Serialize BoardItem list to a JSON array string.
+(def- items-to-json-loop ((xs (list BoardItem)) (first-p bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str (strbuf-push-str! sb "]"))
+    (let* ((it (car xs))
+           ((sb1 !strbuf) (if first-p sb (strbuf-push-str! sb ",")))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (cat "{\"id\":" (str (boarditem-id it))
+                                                     ",\"title\":" (json/quote-str (boarditem-title it)) "}"))))
+      (items-to-json-loop (cdr xs) nil sb2))))
+
+;; Serialize full board snapshot to JSON for GET /api/items.
+(def- board-snap-json ((snap BoardSnap) (schema-hash str)) -> str
+  (cat "{\"tx\":" (str (boardsnap-tx snap))
+       ",\"counter\":" (str (boardsnap-counter snap))
+       ",\"schema_hash\":" (json/quote-str schema-hash)
+       ",\"items\":" (items-to-json-loop (boardsnap-items snap) t (strbuf-push-str! (strbuf-new 128) "["))
+       "}"))
+
+;; Browser client script served at /app.js (zero inline JS, zero innerHTML, dynamic Wasm + WS + SSE).
+(def- app-js-source () -> str
+  (cat "(() => {\n"
+       "  const root = document.getElementById('u-board-root');\n"
+       "  const schemaHash = root ? (root.dataset.schemaHash || '') : '';\n"
+       "  const itemsEl = document.getElementById('u-items');\n"
+       "  const counterEl = document.getElementById('u-counter');\n"
+       "  const wasmSt = document.getElementById('u-wasm-status');\n"
+       "  const wsSt = document.getElementById('u-ws-status');\n"
+       "  const sseSt = document.getElementById('u-sse-status');\n"
+       "  const wsLog = document.getElementById('u-ws-log');\n"
+       "  const sseLog = document.getElementById('u-sse-log');\n"
+       "  const noteIn = document.getElementById('u-note-input');\n"
+       "  const addBtn = document.getElementById('u-add-btn');\n"
+       "  const rpcBtn = document.getElementById('u-rpc-btn');\n"
+       "  const state = { wsEvents: [], sseEvents: [], rpcClient: null, schemaHash };\n"
+       "  function applyDelta(d) {\n"
+       "    if (d.type === 'item' && itemsEl && !document.getElementById('u-item-' + d.id)) {\n"
+       "      const li = document.createElement('li');\n"
+       "      li.id = 'u-item-' + d.id;\n"
+       "      li.textContent = d.title;\n"
+       "      itemsEl.appendChild(li);\n"
+       "    }\n"
+       "    if (d.type === 'counter' && counterEl) counterEl.textContent = String(d.counter);\n"
+       "  }\n"
+       "  const wsProto = location.protocol === 'https:' ? 'wss://' : 'ws://';\n"
+       "  const ws = new WebSocket(wsProto + location.host + '/ws');\n"
+       "  ws.addEventListener('open', () => { if (wsSt) wsSt.textContent = 'connected'; });\n"
+       "  ws.addEventListener('message', (ev) => {\n"
+       "    const d = JSON.parse(ev.data);\n"
+       "    state.wsEvents.push(d);\n"
+       "    if (wsLog) wsLog.textContent = JSON.stringify(state.wsEvents);\n"
+       "    applyDelta(d);\n"
+       "  });\n"
+       "  const es = new EventSource('/events');\n"
+       "  es.addEventListener('open', () => { if (sseSt) sseSt.textContent = 'connected'; });\n"
+       "  es.addEventListener('delta', (ev) => {\n"
+       "    const d = JSON.parse(ev.data);\n"
+       "    state.sseEvents.push(d);\n"
+       "    if (sseLog) sseLog.textContent = JSON.stringify(state.sseEvents);\n"
+       "    applyDelta(d);\n"
+       "  });\n"
+       "  async function initWasm() {\n"
+       "    const mod = await import('/wasm_bridge.mjs');\n"
+       "    const r = await fetch('/wasm_rpc.wasm');\n"
+       "    const buf = new Uint8Array(await r.arrayBuffer());\n"
+       "    state.rpcClient = await mod.createAlienRpcWasmClient(buf);\n"
+       "    if (wasmSt) wasmSt.textContent = 'ready';\n"
+       "  }\n"
+       "  initWasm().catch((e) => { if (wasmSt) wasmSt.textContent = 'err:' + e.message; });\n"
+       "  if (addBtn) addBtn.addEventListener('click', async () => {\n"
+       "    const title = noteIn ? noteIn.value.trim() : '';\n"
+       "    if (!title) return;\n"
+       "    await fetch('/api/items', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });\n"
+       "    if (noteIn) noteIn.value = '';\n"
+       "  });\n"
+       "  if (rpcBtn) rpcBtn.addEventListener('click', async () => {\n"
+       "    if (state.rpcClient) await state.rpcClient.callHttpUnaryI61('/rpc', 1n, schemaHash);\n"
+       "  });\n"
+       "  window.__alienWeb = state;\n"
+       "})();\n"))
+
+;; ---------------------------------------------------------------------------
+;; 5. ALNR v1 RPC Service, StaticBundle & Compiled Router
+;; ---------------------------------------------------------------------------
+
+;; Pure ALNR v1 binary RPC service validating 61-bit i61 ABV1 payloads and schema hash.
+(def- (build-rpc-service !e) () -> (rpc/RpcService !e)
+  (let ((eval-fn
+          (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+            (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+              ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+              ((res/Ok p1)
+               (match (alnr/abv-dec-check-exact (cdr p1))
+                 ((res/Err e) (res/Err (rpc/make-rpcerr (wt/RPC-INVALID-ARGUMENT) e "")))
+                 ((res/Ok _) (res/Ok (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) (car p1)))))))))))
+    (match (rpc/rpc-service-build "board.v1" "BoardRpc"
+             (list (rpc/make-rpcmethod 1 "eval" (rpc/RpcUnary) (rpc/AuthWrite) 2000 nil eval-fn)))
+      ((res/Ok s) s)
+      ((res/Err e) (error e)))))
+
+;; True iff s appears in string list xs.
+(def- str-member-p ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (str-member-p s (cdr xs)))))
+
+;; True iff Origin header is absent or matches one of the allowed loopback origins.
+(def- origin-valid-opt-p ((req wt/WebReq) (origins (list str))) -> bool
+  (let ((orig0 (wt/req-header-get req "origin")))
+    (or (null orig0) (str-member-p (wt/trim-ows orig0) origins))))
+
+;; True iff Content-Type header matches want (case-insensitive media type before optional ';').
+(def- req-ct-is-p ((req wt/WebReq) (want str)) -> bool
+  (let ((ct (wt/req-header-get req "content-type")))
+    (if (null ct)
+      nil
+      (let* ((semi (bytes-find-byte ct 0 59))
+             (ess (wt/ascii-lower (wt/trim-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
+        (equal ess want)))))
+
+;; Dispatch POST /rpc through Origin check and pure ALNR v1 validation then evaluate against MVCC BoardStore.
+(def- handle-rpc-req ((svc (rpc/RpcService !pure)) (board (pid BoardCmd)) (origins (list str))
+                      (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (if (not (origin-valid-opt-p req origins))
+    (wt/resp-with-header (wt/resp-text 403 "Origin not permitted") "x-content-type-options" "nosniff")
+    (let ((r0 (rpc/rpc-dispatch-alnr-http svc "eval" req env)))
+      (if (not (fx= (wt/webresp-status r0) 200))
+        r0
+        (let ((pl (match (wt/webresp-body r0) ((wt/RespBytes b) b) (_ ""))))
+          (match (alnr/abv-dec-i61 pl (alnr/abv-budget-new pl))
+            ((res/Err e) (wt/resp-with-header (wt/resp-text 400 e) "x-alien-rpc-status" (str (wt/RPC-INVALID-ARGUMENT))))
+            ((res/Ok p1)
+             (match (board-eval-rpc board (car p1))
+               ((res/Err e) (wt/resp-with-header (wt/resp-text 500 e) "x-alien-rpc-status" (str (wt/RPC-INTERNAL))))
+               ((res/Ok v)
+                (let ((out (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) v))))
+                  (wt/resp-with-header (wt/resp-bytes 200 "application/x-alien-rpc" out)
+                    "x-alien-rpc-status" "0")))))))))))
+
+;; Build the startup StaticBundle containing /app.js plus optional /wasm_bridge.mjs and /wasm_rpc.wasm.
+(def- build-static-bundle ((port i64) (wasm-bytes (? str)) (bridge-bytes (? str))) -> sb/StaticBundle
+  (let* ((b0 (sb/static-bundle-with-csp (sb/static-bundle-empty) (mw/wasm-csp-cfg port)))
+         (b1 (match (sb/static-bundle-add-asset b0 "/static" "/app.js" (app-js-source) "\"app-v1\"" nil)
+               ((res/Ok b) b)
+               ((res/Err e) (error e))))
+         (b2 (if (null bridge-bytes)
+               b1
+               (match (sb/static-bundle-add-asset b1 "/static" "/wasm_bridge.mjs" bridge-bytes "\"bridge-v1\"" nil)
+                 ((res/Ok b) b)
+                 ((res/Err e) (error e))))))
+    (if (null wasm-bytes)
+      b2
+      (match (sb/static-bundle-add-asset b2 "/static" "/wasm_rpc.wasm" wasm-bytes "\"wasm-v1\"" nil)
+        ((res/Ok b) b)
+        ((res/Err e) (error e))))))
+
+;; Build the compiled AlienWeb router for SSR, JSON REST, ALNR RPC, and static bundle routes.
+(def- build-app-router () -> wr/Router
+  (match (wr/router-build
+           (list (wr/make-routespec "GET" "/" 1)
+                 (wr/make-routespec "GET" "/board" 2)
+                 (wr/make-routespec "GET" "/api/items" 3)
+                 (wr/make-routespec "POST" "/api/items" 4)
+                 (wr/make-routespec "POST" "/rpc" 5)
+                 (wr/make-routespec "GET" "/app.js" 6)
+                 (wr/make-routespec "GET" "/wasm_bridge.mjs" 6)
+                 (wr/make-routespec "GET" "/wasm_rpc.wasm" 6)))
+    ((res/Ok r) r)
+    ((res/Err e) (error (wt/web-err-msg e)))))
+
+;; Handle POST /api/items validating Origin, application/json Content-Type, and JSON body.
+(def- handle-create-item ((board (pid BoardCmd)) (origins (list str)) (req wt/WebReq)) -> wt/WebResp (!io !actors)
+  (cond
+    ((not (origin-valid-opt-p req origins))
+     (wt/resp-with-header (wt/resp-json 403 "{\"error\":\"Origin not permitted\"}") "x-content-type-options" "nosniff"))
+    ((not (req-ct-is-p req "application/json"))
+     (wt/resp-with-header (wt/resp-json 415 "{\"error\":\"Unsupported Media Type: expected application/json\"}")
+       "x-content-type-options" "nosniff"))
+    (t
+     (let* ((body (match (wt/webreq-body req) ((wt/ReqBytes b) b) ((wt/ReqEmpty) "")))
+            (parsed (json/parse-unique body)))
+       (if (or (not (car parsed)) (not (mapp (cdr parsed))))
+         (wt/resp-with-header (wt/resp-json 400 "{\"error\":\"invalid JSON object\"}") "x-content-type-options" "nosniff")
+         (let ((title (json/json-get-str (cdr parsed) "title" "")))
+           (cond
+             ((or (fx= (len title) 0) (fx> (len title) 4096))
+              (wt/resp-with-header (wt/resp-json 400 "{\"error\":\"title must be 1..4096 bytes\"}")
+                "x-content-type-options" "nosniff"))
+             (t
+              (match (board-create-item board title)
+                ((res/Err e) (wt/resp-text 503 e))
+                ((res/Ok cr)
+                 (let ((j (cat "{\"ok\":true,\"id\":" (str (boardcreated-id cr))
+                               ",\"tx\":" (str (boardcreated-tx cr))
+                               ",\"title\":" (json/quote-str (boardcreated-title cr)) "}")))
+                   (wt/resp-with-header (wt/resp-json 201 j) "x-content-type-options" "nosniff"))))))))))))
+
+;; Runtime context shared across all accepted HTTP/WS/SSE connection workers.
+(struct AppCtx
+  (port i64)
+  (board (pid BoardCmd))
+  (hub (pid HubCmd))
+  (svc (rpc/RpcService !pure))
+  (schema-hash str)
+  (router wr/Router)
+  (bundle sb/StaticBundle)
+  (origins (list str)))
+
+;; Dispatch a parsed non-streaming HTTP request through the compiled router.
+(def- dispatch-http ((ctx AppCtx) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  (match (wr/router-match-with-head (appctx-router ctx) (wt/webreq-method req) (wt/webreq-path req))
+    ((wr/RouteHit m)
+     (case (wr/routematch-id m)
+       (1 (render-index-page (board-snapshot (appctx-board ctx)) (appctx-schema-hash ctx) (appctx-port ctx) env))
+       (2 (render-board-table (board-snapshot (appctx-board ctx)) (appctx-port ctx)))
+       (3 (wt/resp-with-header
+            (wt/resp-json 200 (board-snap-json (board-snapshot (appctx-board ctx)) (appctx-schema-hash ctx)))
+            "x-content-type-options" "nosniff"))
+       (4 (handle-create-item (appctx-board ctx) (appctx-origins ctx) req))
+       (5 (handle-rpc-req (appctx-svc ctx) (appctx-board ctx) (appctx-origins ctx) req env))
+       (6 (sb/static-bundle-handle-req (appctx-bundle ctx) req env))
+       (else (wt/resp-text 404 "Not Found"))))
+    ((wr/RouteMethodNotAllowed a) (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" a))
+    ((wr/RouteNotFound) (wt/resp-text 404 "Not Found"))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Unified TCP Connection Handler (HTTP/1.1 + RFC 6455 /ws + Streaming /events)
+;; ---------------------------------------------------------------------------
+
+;; Write all bytes of data[off..n) to fd within timeout-ms.
+(def- write-all-tcp ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
+  (if (fx>= off n)
+    t
+    (let* ((chunk (if (fx= off 0) data (sub data off n)))
+           (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
+      (if (or (null w) (fx<= w 0))
+        nil
+        (write-all-tcp fd data (fx+ off w) n timeout-ms)))))
+
+;; Read HTTP/1.1 headers until "\r\n\r\n" within dl-ns up to max-bytes.
+(def- read-h1-head ((fd i64) (buf str) (max-bytes i64) (dl-ns i64)) -> (res/Result (pair str i64) i64) !io
+  (let ((hit (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
+    (cond
+      ((fx>= hit 0) (if (fx> hit max-bytes) (res/Err 431) (res/Ok (cons buf hit))))
+      ((fx>= (len buf) max-bytes) (res/Err 431))
+      (t
+       (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+         (if (fx<= rem 0)
+           (res/Err 408)
+           (let ((chunk (net/acr-tcp-read-opt fd 4096 rem)))
+             (if (or (null chunk) (fx= (len chunk) 0))
+               (res/Err 0)
+               (read-h1-head fd (cat buf chunk) max-bytes dl-ns)))))))))
+
+;; Read remaining HTTP/1.1 request body bytes until len(buf) >= need within dl-ns.
+(def- read-h1-body ((fd i64) (buf str) (need i64) (dl-ns i64)) -> (res/Result str i64) !io
+  (if (fx>= (len buf) need)
+    (res/Ok buf)
+    (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem 0)
+        (res/Err 408)
+        (let ((chunk (net/acr-tcp-read-opt fd 8192 rem)))
+          (if (or (null chunk) (fx= (len chunk) 0))
+            (res/Err 400)
+            (read-h1-body fd (cat buf chunk) need dl-ns)))))))
+
+;; Drain pending LiveHub delta pushes onto an upgraded WebSocket fd.
+(def- drain-ws-pushes ((fd i64) (idle-ns i64)) -> bool (!io !actors)
+  (recv-match
+    ((PushDelta _eid js)
+     (let ((frame (ws/ws-encode-frame t (ws/WS-OP-TEXT) js)))
+       (if (write-all-tcp fd frame 0 (len frame) 2000)
+         (if (fx>= (net/acr-monotonic-ns) idle-ns) t (drain-ws-pushes fd idle-ns))
+         nil)))
+    ((PushClose)
+     (let ((cf (ws/ws-encode-frame t (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1000 "shutdown"))))
+       (write-all-tcp fd cf 0 (len cf) 500)
+       nil))
+    ((:after 0) t)))
+
+;; Write a WebSocket control frame (CLOSE/PONG) to fd.
+(def- ws-send-ctl ((fd i64) (op i64) (pl str)) -> bool !io
+  (let ((f (ws/ws-encode-frame t op pl)))
+    (write-all-tcp fd f 0 (len f) 500)))
+
+;; Service an upgraded RFC 6455 WebSocket connection until close, error, or idle timeout.
+(def- ws-conn-loop ((fd i64) (buf str) (frag ws/WsFragment) (idle-ns i64)) -> bool (!io !actors)
+  (cond
+    ((not (drain-ws-pushes fd idle-ns)) nil)
+    ((fx>= (net/acr-monotonic-ns) idle-ns)
+     (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload 1001 "idle")))
+    (t
+     (match (ws/ws-decode-message-frame buf t 65536 frag)
+       ((ws/WsNeedMore _)
+        (let ((chunk (net/acr-tcp-read-opt fd 4096 20)))
+          (cond
+            ((null chunk) (ws-conn-loop fd buf frag idle-ns))
+            ((fx= (len chunk) 0) t)
+            (t (ws-conn-loop fd (cat buf chunk) frag idle-ns)))))
+       ((ws/WsErr code msg)
+        (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code msg)))
+       ((ws/WsFrame f consumed)
+        (match (ws/ws-fragment-step frag f 65536)
+          ((res/Err code) (ws-send-ctl fd (ws/WS-OP-CLOSE) (ws/ws-encode-close-payload code "invalid")))
+          ((res/Ok next)
+           (let ((op (ws/wsframedata-opcode f))
+                 (pl (ws/wsframedata-payload f)))
+             (cond
+               ((fx= op (ws/WS-OP-CLOSE)) (ws-send-ctl fd op pl))
+               ((and (fx= op (ws/WS-OP-PING)) (not (ws-send-ctl fd (ws/WS-OP-PONG) pl))) nil)
+               (t (ws-conn-loop fd (sub buf consumed (len buf)) next
+                    (fx+ (net/acr-monotonic-ns) 60000000000))))))))))))
+
+;; Handle RFC 6455 /ws upgrade with fail-closed loopback Host and Origin checks.
+(def- handle-ws-upgrade ((ctx AppCtx) (fd i64) (req wt/WebReq) (extra str)) -> bool (!io !actors)
+  (let* ((h0 (wt/req-header-get req "host"))
+         (host (if (null h0) (wt/webreq-authority req) h0)))
+    (if (not (dhost/dev-host-valid-host-p host))
+      (let ((w (ws/ws-upgrade-error-response-bytes (wt/WebErrForbidden "Host not permitted"))))
+        (write-all-tcp fd w 0 (len w) 2000))
+      (match (ws/ws-upgrade-validate req (appctx-origins ctx))
+        ((res/Err e)
+         (let ((w (ws/ws-upgrade-error-response-bytes e)))
+           (write-all-tcp fd w 0 (len w) 2000)))
+        ((res/Ok accept-key)
+         (let (((me (pid ClientPush)) (self)))
+           (if (not (hub-join (appctx-hub ctx) me))
+             (let ((w "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+               (write-all-tcp fd w 0 (len w) 2000))
+             (let ((r101 (ws/ws-upgrade-response-bytes accept-key)))
+               (if (write-all-tcp fd r101 0 (len r101) 2000)
+                 (progn
+                   (ws-conn-loop fd extra (ws/ws-fragment-new) (fx+ (net/acr-monotonic-ns) 60000000000))
+                   (send (appctx-hub ctx) (HubLeave me))
+                   t)
+                 (progn (send (appctx-hub ctx) (HubLeave me)) nil))))))))))
+
+;; Stream live SSE delta events to fd until client disconnects or hub shuts down.
+(def- sse-conn-loop ((fd i64)) -> bool (!io !actors)
+  (recv-match
+    ((PushDelta eid js)
+     (match (sse/sse-event-bytes "delta" js eid)
+       ((res/Err _) (sse-conn-loop fd))
+       ((res/Ok wire)
+        (if (write-all-tcp fd wire 0 (len wire) 2000) (sse-conn-loop fd) nil))))
+    ((PushClose) t)
+    ((:after 15000)
+     (match (sse/sse-comment-bytes "ping")
+       ((res/Err _) nil)
+       ((res/Ok ping) (if (write-all-tcp fd ping 0 (len ping) 2000) (sse-conn-loop fd) nil))))))
+
+;; Handle GET /events live streaming SSE with loopback Host and optional Origin check.
+(def- handle-sse-stream ((ctx AppCtx) (fd i64) (req wt/WebReq)) -> bool (!io !actors)
+  (let* ((h0 (wt/req-header-get req "host"))
+         (host (if (null h0) (wt/webreq-authority req) h0)))
+    (if (or (not (dhost/dev-host-valid-host-p host)) (not (origin-valid-opt-p req (appctx-origins ctx))))
+      (let ((w "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        (write-all-tcp fd w 0 (len w) 2000))
+      (let (((me (pid ClientPush)) (self)))
+        (if (not (hub-join (appctx-hub ctx) me))
+          (let ((w "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+            (write-all-tcp fd w 0 (len w) 2000))
+          (let ((head (cat (sse/sse-resp-head-bytes) ": connected\n\n")))
+            (if (write-all-tcp fd head 0 (len head) 2000)
+              (progn (sse-conn-loop fd) (send (appctx-hub ctx) (HubLeave me)) t)
+              (progn (send (appctx-hub ctx) (HubLeave me)) nil))))))))
+
+;; Write a minimal HTTP/1.1 error status response and close.
+(def- write-h1-err ((fd i64) (st i64)) -> bool !io
+  (let ((w (cat "HTTP/1.1 " (str st) " " (wt/http-status-reason st)
+                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
+    (write-all-tcp fd w 0 (len w) 2000)))
+
+;; Handle HTTP/1.1 keep-alive requests, /ws upgrades, and /events SSE streams on one TCP fd.
+(def- handle-conn-loop ((ctx AppCtx) (fd i64) (buf str) (reqs i64)) -> bool (!io !actors)
+  (if (fx>= reqs 1000)
+    t
+    (let ((dl-ns (fx+ (net/acr-monotonic-ns) (if (fx= reqs 0) 5000000000 30000000000))))
+      (match (read-h1-head fd buf (wt/WEB-MAX-HEADER-BYTES) dl-ns)
+        ((res/Err st) (if (fx> st 0) (write-h1-err fd st) t))
+        ((res/Ok ph)
+         (let ((raw (car ph))
+               (hend (cdr ph)))
+           (match (srv/web-parse-h1-request raw hend)
+             ((res/Err st) (write-h1-err fd st))
+             ((res/Ok h)
+              (let* ((extra (sub raw (srv/h1head-body-start h) (len raw)))
+                     (path (srv/h1head-path h))
+                     (meth (srv/h1head-method h))
+                     (cl (if (srv/h1head-has-cl h) (srv/h1head-content-len h) 0))
+                     (base-req (wt/make-webreq (wt/ProtoH1) meth path (srv/h1head-raw-query h)
+                                 (srv/h1head-authority h) (srv/h1head-headers h) (vec)
+                                 (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+                     (h0 (wt/req-header-get base-req "host"))
+                     (host (if (null h0) (wt/webreq-authority base-req) h0)))
+                (cond
+                  ((not (dhost/dev-host-valid-host-p host)) (write-h1-err fd 403))
+                  ((and (equal path "/ws") (not (null (wt/req-header-get base-req "upgrade"))))
+                   (handle-ws-upgrade ctx fd base-req extra))
+                  ((and (equal path "/events") (equal meth "GET"))
+                   (handle-sse-stream ctx fd base-req))
+                  ((fx> cl (wt/WEB-DEFAULT-BODY-BYTES)) (write-h1-err fd 413))
+                  (t
+                   (match (read-h1-body fd extra cl (fx+ (net/acr-monotonic-ns) 10000000000))
+                     ((res/Err st) (write-h1-err fd st))
+                     ((res/Ok full-body)
+                      (let* ((body-bytes (if (fx> cl 0) (sub full-body 0 cl) ""))
+                             (rem-buf (if (fx> (len full-body) cl) (sub full-body cl (len full-body)) ""))
+                             (req (wt/make-webreq (wt/ProtoH1) meth path (srv/h1head-raw-query h)
+                                    (srv/h1head-authority h) (srv/h1head-headers h) (vec)
+                                    (if (fx> cl 0) (wt/ReqBytes body-bytes) (wt/ReqEmpty))
+                                    "127.0.0.1" "" 0 ""))
+                             (env (wt/make-reqenv 0 (fx/ (net/acr-monotonic-ns) 1000000) (APP-NONCE) nil "" ""))
+                             (resp (dispatch-http ctx req env))
+                             (is-head (equal meth "HEAD"))
+                             (ka (srv/h1head-keep-alive h)))
+                        (match (srv/web-serialize-h1-response resp is-head ka)
+                          ((res/Err _) nil)
+                          ((res/Ok wire)
+                           (if (and (write-all-tcp fd wire 0 (len wire) 5000) ka)
+                             (handle-conn-loop ctx fd rem-buf (fx+ reqs 1))
+                             t)))))))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Supervised Server Lifecycle
+;; ---------------------------------------------------------------------------
+
+;; Handle to a running single-binary AlienWeb full-stack server.
+(struct FullstackServer
+  (port i64)
+  (schema-hash str)
+  (lfd i64)
+  (acceptor (pid sym))
+  (hub (pid HubCmd))
+  (board (pid BoardCmd)))
+
+;; Close socket associated with exited worker pid p.
+(def- reap-conn ((active (map (pid sym) i64)) (p (pid sym))) -> (map (pid sym) i64) !io
+  (let ((fd (get active p)))
+    (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
+
+;; Kill any remaining active worker actors on shutdown.
+(def- kill-workers ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-workers (cdr ps)))))
+
+;; Drain DOWN notifications for all active workers so every fd is closed cleanly.
+(def- drain-workers ((active (map (pid sym) i64))) -> bool (!io !actors)
+  (if (null (map-keys active))
+    t
+    (recv-match ((list 'down p _reason) (drain-workers (reap-conn active p))))))
+
+;; Wait briefly for workers to exit after hub close, then kill and drain remaining workers.
+(def- stop-workers ((active (map (pid sym) i64)) (dl-ns i64)) -> bool (!io !actors)
+  (if (null (map-keys active))
+    t
+    (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem 0)
+        (progn (kill-workers (map-keys active)) (drain-workers active))
+        (recv-match
+          ((list 'down p _reason) (stop-workers (reap-conn active p) dl-ns))
+          ((:after rem) (stop-workers active dl-ns)))))))
+
+;; Bounded TCP acceptor loop spawning one monitored worker actor per connection.
+(def- acceptor-loop ((lfd i64) (ctx AppCtx) (active (map (pid sym) i64))) -> bool (!io !actors)
+  (recv-match
+    ('stop
+     (net/acr-tcp-close lfd)
+     (stop-workers active (fx+ (net/acr-monotonic-ns) 150000000)))
+    ((list 'down p _reason)
+     (acceptor-loop lfd ctx (reap-conn active p)))
+    ((:after 0)
+     (let ((cfd (net/acr-tcp-accept-opt lfd 25)))
+       (cond
+         ((null cfd) (acceptor-loop lfd ctx active))
+         ((fx>= (len (map-keys active)) 128)
+          (net/acr-tcp-close cfd)
+          (acceptor-loop lfd ctx active))
+         (t
+          (let (((p (pid sym)) (spawn (lambda () (handle-conn-loop ctx cfd "" 0)) nil)))
+            (monitor p)
+            (acceptor-loop lfd ctx (put active p cfd)))))))))
+
+;; Start the unified full-stack server on 127.0.0.1:port (0 for ephemeral).
+(def- fullstack-start ((port i64) (wasm-bytes (? str)) (bridge-bytes (? str)))
+  -> (res/Result FullstackServer str) (!io !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt port)))
+    (if (null lp)
+      (res/Err "fullstack: acr-tcp-listen-opt failed")
+      (let* ((lfd (car lp))
+             (bp (cdr lp))
+             (ps (str bp))
+             ((hub (pid HubCmd)) (spawn (lambda () (hub-loop nil)) nil))
+             (board (board-start hub))
+             (svc (build-rpc-service))
+             (sh (str (rpc/rpcservice-schema-hash svc)))
+             (bundle (build-static-bundle bp wasm-bytes bridge-bytes))
+             (origins (list (cat "http://127.0.0.1:" ps)
+                            (cat "http://localhost:" ps)
+                            (cat "http://[::1]:" ps)))
+             (ctx (make-appctx bp board hub svc sh (build-app-router) bundle origins))
+             ((ap (pid sym)) (spawn (lambda () (acceptor-loop lfd ctx (map))) nil)))
+        (res/Ok (make-fullstackserver bp sh lfd ap hub board))))))
+
+;; Stop a running FullstackServer cleanly.
+(def- fullstack-stop ((s FullstackServer)) -> bool !actors
+  (send (fullstackserver-hub s) (HubStop))
+  (send (fullstackserver-acceptor s) 'stop)
+  (send (fullstackserver-board s) (BoardStop))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 8. Comprehensive Internal --self-test Probing Every Route Live
+;; ---------------------------------------------------------------------------
+
+;; Read all bytes from a TCP socket until EOF or timeout.
+(def- read-all-tcp ((fd i64) (acc (list str))) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 4096 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (bytes-concat (reverse acc))
+      (read-all-tcp fd (cons chunk acc)))))
+
+;; Send raw HTTP/1.1 bytes to 127.0.0.1:port and read the complete response.
+(def- http-probe ((port i64) (wire str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (let* ((_w (write-all-tcp fd wire 0 (len wire) 2000))
+             (r (read-all-tcp fd nil))
+             (_c (net/acr-tcp-close fd)))
+        r))))
+
+;; Verify /ws rejects evil Origin with 403 and fans out a live delta frame to a loopback WS + SSE client.
+(def- probe-live-fanout ((port i64)) -> bool (!io !actors)
+  (let* ((ps (str port))
+         (evil-ws (http-probe port
+                    (cat "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nOrigin: https://evil.example\r\n"
+                         "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                         "Sec-WebSocket-Version: 13\r\n\r\n")))
+         (ws-fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+         (sse-fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (or (null ws-fd) (null sse-fd))
+      nil
+      (let* ((ws-req (cat "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nOrigin: http://127.0.0.1:" ps "\r\n"
+                          "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                          "Sec-WebSocket-Version: 13\r\n\r\n"))
+             (sse-req (cat "GET /events HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nAccept: text/event-stream\r\n\r\n"))
+             (_w1 (write-all-tcp ws-fd ws-req 0 (len ws-req) 2000))
+             (_w2 (write-all-tcp sse-fd sse-req 0 (len sse-req) 2000))
+             (ws-h (net/acr-tcp-read-opt ws-fd 4096 2000))
+             (sse-h (net/acr-tcp-read-opt sse-fd 4096 2000))
+             (_wait (recv-match ((:after 30) t)))
+             (post-body "{\"title\":\"<script>alert(1)</script>\"}")
+             (r-post (http-probe port
+                       (cat "POST /api/items HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nContent-Type: application/json\r\n"
+                            "Content-Length: " (str (len post-body)) "\r\nConnection: close\r\n\r\n" post-body)))
+             (ws-raw (net/acr-tcp-read-opt ws-fd 4096 2000))
+             (sse-raw (net/acr-tcp-read-opt sse-fd 4096 2000))
+             (_c1 (net/acr-tcp-close ws-fd))
+             (_c2 (net/acr-tcp-close sse-fd))
+             (ws-frame-ok (if (null ws-raw)
+                            nil
+                            (match (ws/ws-decode-frame ws-raw nil 65536)
+                              ((ws/WsFrame f _)
+                               (and (fx= (ws/wsframedata-opcode f) (ws/WS-OP-TEXT))
+                                    (fx>= (string-find (ws/wsframedata-payload f) "\"type\":\"item\"" 0) 0)))
+                              (_ nil)))))
+        (and (fx>= (string-find evil-ws "403 Forbidden" 0) 0)
+             (not (null ws-h)) (fx>= (string-find ws-h "101 Switching Protocols" 0) 0)
+             (not (null sse-h)) (fx>= (string-find sse-h "text/event-stream; charset=utf-8" 0) 0)
+             (fx>= (string-find r-post "201 Created" 0) 0)
+             ws-frame-ok
+             (not (null sse-raw)) (fx>= (string-find sse-raw "event: delta" 0) 0))))))
+
+;; Verify SSR XSS auto-escaping, SafeHtmlBuilder /board, ALNR /rpc, and StaticBundle ETag/304.
+(def- probe-http-routes ((port i64) (sh str)) -> bool !io
+  (let* ((ps (str port))
+         (r-ssr (http-probe port (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nConnection: close\r\n\r\n")))
+         (r-brd (http-probe port (cat "GET /board HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nConnection: close\r\n\r\n")))
+         (r-api (http-probe port (cat "GET /api/items HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nConnection: close\r\n\r\n")))
+         (rpc-pl (strbuf-to-str (alnr/abv-enc-i61! (strbuf-new 8) 7)))
+         (r-rpc (http-probe port
+                  (cat "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nContent-Type: application/x-alien-rpc\r\n"
+                       "x-alien-schema-hash: " sh "\r\nContent-Length: " (str (len rpc-pl))
+                       "\r\nConnection: close\r\n\r\n" rpc-pl)))
+         (r-bad (http-probe port
+                  (cat "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nContent-Type: application/x-alien-rpc\r\n"
+                       "x-alien-schema-hash: 999\r\nContent-Length: " (str (len rpc-pl))
+                       "\r\nConnection: close\r\n\r\n" rpc-pl)))
+         (r-wasm (http-probe port (cat "GET /wasm_rpc.wasm HTTP/1.1\r\nHost: 127.0.0.1:" ps "\r\nConnection: close\r\n\r\n")))
+         (r-304 (http-probe port (cat "GET /wasm_rpc.wasm HTTP/1.1\r\nHost: 127.0.0.1:" ps
+                                      "\r\nIf-None-Match: \"wasm-v1\"\r\nConnection: close\r\n\r\n"))))
+    (and (fx>= (string-find r-ssr "200 OK" 0) 0)
+         (fx>= (string-find r-ssr "'wasm-unsafe-eval'" 0) 0)
+         (fx>= (string-find r-ssr "&lt;script&gt;alert(1)&lt;/script&gt;" 0) 0)
+         (fx< (string-find r-ssr "<script>alert(1)</script>" 0) 0)
+         (fx>= (string-find r-brd "200 OK" 0) 0)
+         (fx>= (string-find r-brd "&lt;script&gt;alert(1)&lt;/script&gt;" 0) 0)
+         (fx>= (string-find r-api "Ship AlienWeb" 0) 0)
+         (fx>= (string-find r-rpc "200 OK" 0) 0)
+         (fx>= (string-find r-rpc "x-alien-rpc-status: 0" 0) 0)
+         (fx>= (string-find r-bad "412 Precondition Failed" 0) 0)
+         (fx>= (string-find r-wasm "application/wasm" 0) 0)
+         (fx>= (string-find r-wasm "nosniff" 0) 0)
+         (fx>= (string-find r-304 "304 Not Modified" 0) 0))))
+
+;; Run end-to-end internal self-test covering SSR, XSS escape, MVCC, REST, ALNR RPC, WS, SSE, and StaticBundle.
+(def- run-self-test () -> bool (!io !actors !try)
+  (match (fullstack-start 0 "\0asm\1\0\0\0" "export function createAlienRpcWasmClient(){}\n")
+    ((res/Err _) nil)
+    ((res/Ok s)
+     (let* ((p (fullstackserver-port s))
+            (sh (fullstackserver-schema-hash s))
+            (ok-live (probe-live-fanout p))
+            (ok-http (probe-http-routes p sh))
+            (_stop (fullstack-stop s)))
+       (and ok-live ok-http)))))
+
+;; Park server main actor cleanly until SIGINT/SIGTERM terminates the process.
+(def- park-forever () -> i64 !actors
+  (recv-match ('never 0)))
+
+;; Run live --serve mode binding 127.0.0.1:<port> and announcing READY port=<actual_port>.
+(def- run-serve ((args (list str))) -> i64 (!io !fs-ro !actors !try)
+  (let* ((port-str (arg-val-or args "--port" "0"))
+         (p0 (wt/parse-nonneg-i64-strict port-str))
+         (port (if (or (null p0) (fx> p0 65535)) 0 p0))
+         (wasm-p (arg-val-or args "--wasm-path" ""))
+         (bridge-p (arg-val-or args "--bridge-path" ""))
+         (wasm-b (read-file-opt wasm-p))
+         (bridge-b (read-file-opt bridge-p)))
+    (match (fullstack-start port wasm-b bridge-b)
+      ((res/Err e) (print (cat "[FAIL] " e)) 1)
+      ((res/Ok s)
+       (print (cat "READY port=" (str (fullstackserver-port s))
+                   " schema_hash=" (fullstackserver-schema-hash s)))
+       (park-forever)))))
+
+;; Entrypoint supporting --self-test and --serve [--port P] [--wasm-path W] [--bridge-path JS].
+(def main () -> i64 (!io !fs-ro !actors !try)
+  (let ((args (sys-argv)))
+    (cond
+      ((has-arg-p args "--serve") (run-serve args))
+      ((or (has-arg-p args "--self-test") (fx<= (len args) 1))
+       (if (run-self-test)
+         (progn (print "[PASS] alienweb_fullstack self-test passed") 0)
+         (progn (print "[FAIL] alienweb_fullstack self-test failed") 1)))
+      (t
+       (print "Usage: alienweb_fullstack [--self-test | --serve --port P --wasm-path W --bridge-path JS]")
+       0))))
+
+;; Standalone binary entrypoint forwarding raw CLI arguments to main.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (main))

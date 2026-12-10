@@ -1,0 +1,412 @@
+# N16 outer-bound domains of the AlienNet decision kernel (docs/ALIEN-OS-NETWORKING-DESIGN.md Appendix A.7,
+# middle column). Format: <lemma> TAB <root> TAB <denial result> TAB <domain>; one line per parameter domain in
+# statement order: a value outside <domain> forces the root to <denial result>. tests/run_os_net_access_test.aln
+# rebuilds each lemma statement of bench/verify/os/OsNetAccessSafety.lean from these lines and requires equality.
+N16_redirect_step	os-net-redirect-step	0	0 <= hop_count /\ hop_count <= 4
+N16_redirect_step	os-net-redirect-step	0	0 <= max_redirects /\ max_redirects <= 5
+N16_redirect_step	os-net-redirect-step	0	cur_scheme = 1
+N16_redirect_step	os-net-redirect-step	0	next_scheme = 1
+N16_redirect_step	os-net-redirect-step	0	same_origin = 0 \/ same_origin = 1
+N16_redirect_step	os-net-redirect-step	0	status = 301 \/ status = 302 \/ status = 303 \/ status = 307 \/ status = 308
+N16_redirect_step	os-net-redirect-step	0	safe_method = 0 \/ safe_method = 1
+N16_redirect_step	os-net-redirect-step	0	has_body = 0 \/ has_body = 1
+N16_zone_v4	os-net-zone-v4	0	0 <= a /\ a <= 255
+N16_zone_v4	os-net-zone-v4	0	0 <= b /\ b <= 255
+N16_zone_v4	os-net-zone-v4	0	0 <= c /\ c <= 255
+N16_zone_v4	os-net-zone-v4	0	0 <= d /\ d <= 255
+N16_zone_v6	os-net-zone-v6	0	0 <= h0 /\ h0 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h1 /\ h1 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h2 /\ h2 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h3 /\ h3 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h4 /\ h4 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h5 /\ h5 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h6 /\ h6 <= 65535
+N16_zone_v6	os-net-zone-v6	0	0 <= h7 /\ h7 <= 65535
+N16_chain_alive	os-net-chain-alive	false	0 <= depth /\ depth <= 8
+N16_chain_alive	os-net-chain-alive	false	h0 = 0 \/ h0 = 31
+N16_chain_alive	os-net-chain-alive	false	h1 = 0 \/ h1 = 31
+N16_chain_alive	os-net-chain-alive	false	h2 = 0 \/ h2 = 31
+N16_chain_alive	os-net-chain-alive	false	h3 = 0 \/ h3 = 31
+N16_chain_alive	os-net-chain-alive	false	h4 = 0 \/ h4 = 31
+N16_chain_alive	os-net-chain-alive	false	h5 = 0 \/ h5 = 31
+N16_chain_alive	os-net-chain-alive	false	h6 = 0 \/ h6 = 31
+N16_chain_alive	os-net-chain-alive	false	h7 = 0 \/ h7 = 31
+N16_prov_ok	os-net-prov-ok	false	0 <= dom_hwm /\ dom_hwm <= 2
+N16_prov_ok	os-net-prov-ok	false	0 <= dom_fhwm /\ dom_fhwm <= 1
+N16_prov_ok	os-net-prov-ok	false	0 <= dom_sinks /\ dom_sinks <= 63
+N16_prov_ok	os-net-prov-ok	false	req_sink = 8 \/ req_sink = 16
+N16_zone_ok	os-net-zone-ok	false	1 <= zone /\ zone <= 3
+N16_zone_ok	os-net-zone-ok	false	0 <= cap_zones /\ cap_zones <= 7
+N16_zone_ok	os-net-zone-ok	false	untrusted = 0 \/ untrusted = 1
+N16_zone_ok	os-net-zone-ok	false	lo_dev = 0 \/ lo_dev = 1
+N16_cap_live_nq	os-net-cap-live-nq-p	false	cap_active = 1
+N16_cap_live_nq	os-net-cap-live-nq-p	false	anc_alive = 1
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_cap_live_nq	os-net-cap-live-nq-p	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	cap_active = 1
+N16_cap_live	os-net-cap-live-p	false	anc_alive = 1
+N16_cap_live	os-net-cap-live-p	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_cap_live	os-net-cap-live-p	false	quarantined = 0
+N16_quota_admit	os-net-quota-admit	false	0 <= cur /\ cur <= 4503599627370495
+N16_quota_admit	os-net-quota-admit	false	0 <= delta /\ delta <= 4503599627370495
+N16_quota_admit	os-net-quota-admit	false	0 <= limit /\ limit <= 4503599627370495
+N16_chunk_admit	os-net-chunk-admit	false	0 <= cur /\ cur <= 4503599627370495
+N16_chunk_admit	os-net-chunk-admit	false	1 <= len /\ len <= 65536
+N16_chunk_admit	os-net-chunk-admit	false	0 <= limit /\ limit <= 4503599627370495
+N16_flow_pair_ok	os-net-flow-pair-ok	false	fs_cap_kind = 2
+N16_flow_pair_ok	os-net-flow-pair-ok	false	fs_cap_flags = 3 \/ fs_cap_flags = 7
+N16_flow_pair_ok	os-net-flow-pair-ok	false	fs_cid_pinned = 1
+N16_flow_pair_ok	os-net-flow-pair-ok	false	fs_req_sink = 16
+N16_flow_pair_ok	os-net-flow-pair-ok	false	net_req_sink = 16
+N16_flow_pair_ok	os-net-flow-pair-ok	false	req_scheme = 1
+N16_flow_pair_ok	os-net-flow-pair-ok	false	0 <= obj_size /\ obj_size <= 4503599627370495
+N16_flow_pair_ok	os-net-flow-pair-ok	false	0 <= max_req_bytes /\ max_req_bytes <= 4503599627370495
+N16_flow_pair_ok	os-net-flow-pair-ok	false	flow_method = 1 \/ flow_method = 2
+N16_flow_pair_ok	os-net-flow-pair-ok	false	path_match = 1
+N16_flow_pair_ok	os-net-flow-pair-ok	false	max_redirects = 0
+N16_resolve	os-net-resolve-allowed-core	false	cap_active = 1
+N16_resolve	os-net-resolve-allowed-core	false	anc_alive = 1
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_resolve	os-net-resolve-allowed-core	false	quarantined = 0
+N16_resolve	os-net-resolve-allowed-core	false	dom_untrusted = 0 \/ dom_untrusted = 1
+N16_resolve	os-net-resolve-allowed-core	false	0 <= dom_hwm /\ dom_hwm <= 4
+N16_resolve	os-net-resolve-allowed-core	false	0 <= dom_fhwm /\ dom_fhwm <= 4
+N16_resolve	os-net-resolve-allowed-core	false	0 <= dom_sinks /\ dom_sinks <= 63
+N16_resolve	os-net-resolve-allowed-core	false	cap_kind = 0
+N16_resolve	os-net-resolve-allowed-core	false	cap_ops = 1 \/ cap_ops = 2 \/ cap_ops = 3
+N16_resolve	os-net-resolve-allowed-core	false	cap_flags = 0 \/ cap_flags = 1 \/ cap_flags = 4 \/ cap_flags = 5
+N16_resolve	os-net-resolve-allowed-core	false	cap_sinks = 8 \/ cap_sinks = 16 \/ cap_sinks = 24
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_schemes /\ cap_schemes <= 63
+N16_resolve	os-net-resolve-allowed-core	false	0 <= cap_tls /\ cap_tls <= 3
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_pmin /\ cap_pmin <= 65535
+N16_resolve	os-net-resolve-allowed-core	false	1 <= cap_pmax /\ cap_pmax <= 65535
+N16_resolve	os-net-resolve-allowed-core	false	req_op = 1 \/ req_op = 2
+N16_resolve	os-net-resolve-allowed-core	false	req_scheme = 1 \/ req_scheme = 2 \/ req_scheme = 4 \/ req_scheme = 8 \/ req_scheme = 16 \/ req_scheme = 32
+N16_resolve	os-net-resolve-allowed-core	false	1 <= req_port /\ req_port <= 65535
+N16_resolve	os-net-resolve-allowed-core	false	host_match = 1
+N16_resolve	os-net-resolve-allowed-core	false	host_ip = 0 \/ host_ip = 1
+N16_resolve	os-net-resolve-allowed-core	false	needs_query = 0 \/ needs_query = 1
+N16_resolve	os-net-resolve-allowed-core	false	1 <= conn_room /\ conn_room <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	cap_active = 1
+N16_dial	os-net-dial-allowed-core	false	anc_alive = 1
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_dial	os-net-dial-allowed-core	false	quarantined = 0
+N16_dial	os-net-dial-allowed-core	false	dom_untrusted = 0 \/ dom_untrusted = 1
+N16_dial	os-net-dial-allowed-core	false	0 <= dom_hwm /\ dom_hwm <= 2
+N16_dial	os-net-dial-allowed-core	false	0 <= dom_fhwm /\ dom_fhwm <= 1
+N16_dial	os-net-dial-allowed-core	false	0 <= dom_sinks /\ dom_sinks <= 63
+N16_dial	os-net-dial-allowed-core	false	cap_kind = 0
+N16_dial	os-net-dial-allowed-core	false	cap_ops = 1 \/ cap_ops = 2 \/ cap_ops = 3
+N16_dial	os-net-dial-allowed-core	false	cap_flags = 0 \/ cap_flags = 1 \/ cap_flags = 4 \/ cap_flags = 5
+N16_dial	os-net-dial-allowed-core	false	cap_sinks = 8 \/ cap_sinks = 16 \/ cap_sinks = 24
+N16_dial	os-net-dial-allowed-core	false	0 <= cap_zones /\ cap_zones <= 7
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_schemes /\ cap_schemes <= 63
+N16_dial	os-net-dial-allowed-core	false	0 <= cap_tls /\ cap_tls <= 3
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_pmin /\ cap_pmin <= 65535
+N16_dial	os-net-dial-allowed-core	false	1 <= cap_pmax /\ cap_pmax <= 65535
+N16_dial	os-net-dial-allowed-core	false	req_op = 1 \/ req_op = 2
+N16_dial	os-net-dial-allowed-core	false	req_scheme = 1 \/ req_scheme = 2 \/ req_scheme = 4 \/ req_scheme = 8 \/ req_scheme = 16 \/ req_scheme = 32
+N16_dial	os-net-dial-allowed-core	false	1 <= req_port /\ req_port <= 65535
+N16_dial	os-net-dial-allowed-core	false	1 <= req_zone /\ req_zone <= 3
+N16_dial	os-net-dial-allowed-core	false	host_match = 1
+N16_dial	os-net-dial-allowed-core	false	host_ip = 0 \/ host_ip = 1
+N16_dial	os-net-dial-allowed-core	false	lo_dev = 0 \/ lo_dev = 1
+N16_dial	os-net-dial-allowed-core	false	1 <= conn_room /\ conn_room <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	cap_active = 1
+N16_flow	os-net-flow-allowed-core	false	anc_alive = 1
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	quarantined = 0
+N16_flow	os-net-flow-allowed-core	false	dom_untrusted = 0
+N16_flow	os-net-flow-allowed-core	false	0 <= dom_hwm /\ dom_hwm <= 1
+N16_flow	os-net-flow-allowed-core	false	0 <= dom_fhwm /\ dom_fhwm <= 1
+N16_flow	os-net-flow-allowed-core	false	0 <= dom_sinks /\ dom_sinks <= 63
+N16_flow	os-net-flow-allowed-core	false	cap_kind = 0
+N16_flow	os-net-flow-allowed-core	false	cap_ops = 2 \/ cap_ops = 3
+N16_flow	os-net-flow-allowed-core	false	cap_flags = 0 \/ cap_flags = 1 \/ cap_flags = 4 \/ cap_flags = 5
+N16_flow	os-net-flow-allowed-core	false	cap_sinks = 16 \/ cap_sinks = 24
+N16_flow	os-net-flow-allowed-core	false	2 <= cap_zones /\ cap_zones <= 7
+N16_flow	os-net-flow-allowed-core	false	cap_schemes = 1 \/ cap_schemes = 3 \/ cap_schemes = 5 \/ cap_schemes = 7
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_tls /\ cap_tls <= 3
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_pmin /\ cap_pmin <= 65535
+N16_flow	os-net-flow-allowed-core	false	1 <= cap_pmax /\ cap_pmax <= 65535
+N16_flow	os-net-flow-allowed-core	false	req_scheme = 1
+N16_flow	os-net-flow-allowed-core	false	1 <= req_port /\ req_port <= 65535
+N16_flow	os-net-flow-allowed-core	false	req_zone = 2 \/ req_zone = 3
+N16_flow	os-net-flow-allowed-core	false	host_match = 1
+N16_flow	os-net-flow-allowed-core	false	host_ip = 0 \/ host_ip = 1
+N16_flow	os-net-flow-allowed-core	false	lo_dev = 0 \/ lo_dev = 1
+N16_flow	os-net-flow-allowed-core	false	1 <= conn_room /\ conn_room <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	fs_cap_kind = 2
+N16_flow	os-net-flow-allowed-core	false	fs_cap_flags = 3 \/ fs_cap_flags = 7
+N16_flow	os-net-flow-allowed-core	false	fs_cid_pinned = 1
+N16_flow	os-net-flow-allowed-core	false	fs_req_sink = 16
+N16_flow	os-net-flow-allowed-core	false	0 <= obj_size /\ obj_size <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	0 <= max_req_bytes /\ max_req_bytes <= 4503599627370495
+N16_flow	os-net-flow-allowed-core	false	flow_method = 1 \/ flow_method = 2
+N16_flow	os-net-flow-allowed-core	false	path_match = 1
+N16_flow	os-net-flow-allowed-core	false	max_redirects = 0
+N16_session	os-net-session-ok	false	0 <= cap_tls /\ cap_tls <= 3
+N16_session	os-net-session-ok	false	req_scheme = 1 \/ req_scheme = 2 \/ req_scheme = 4 \/ req_scheme = 8 \/ req_scheme = 16 \/ req_scheme = 32
+N16_session	os-net-session-ok	false	kex_policy = 0 \/ kex_policy = 1
+N16_session	os-net-session-ok	false	tls_ver = 0 \/ tls_ver = 13
+N16_session	os-net-session-ok	false	chain_ok = 0 \/ chain_ok = 1
+N16_session	os-net-session-ok	false	san_ok = 0 \/ san_ok = 1
+N16_session	os-net-session-ok	false	pin_ok = 0 \/ pin_ok = 1
+N16_session	os-net-session-ok	false	kex_hybrid = 0 \/ kex_hybrid = 1
+N16_session	os-net-session-ok	false	alpn_ok = 0 \/ alpn_ok = 1
+N16_session	os-net-session-ok	false	resumed = 0 \/ resumed = 1
+N16_stream_live	os-net-stream-live-p	false	anc_alive = 1
+N16_stream_live	os-net-stream-live-p	false	s_oneshot = 0 \/ s_oneshot = 1
+N16_stream_live	os-net-stream-live-p	false	slot_active = 0 \/ slot_active = 1
+N16_stream_live	os-net-stream-live-p	false	1 <= s_slot_ep /\ s_slot_ep <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= s_boot /\ s_boot <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= s_owner /\ s_owner <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= s_gen /\ s_gen <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= s_net_ep /\ s_net_ep <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= s_ifc_ep /\ s_ifc_ep <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	1 <= live_ifc_ep /\ live_ifc_ep <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	ifc_up = 1
+N16_stream_live	os-net-stream-live-p	false	conn_open = 1
+N16_stream_live	os-net-stream-live-p	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	0 <= s_lease /\ s_lease <= 4503599627370495
+N16_stream_live	os-net-stream-live-p	false	quarantined = 0
+N16_tx_chunk	os-net-tx-chunk-ok	false	anc_alive = 1
+N16_tx_chunk	os-net-tx-chunk-ok	false	s_oneshot = 0 \/ s_oneshot = 1
+N16_tx_chunk	os-net-tx-chunk-ok	false	slot_active = 0 \/ slot_active = 1
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= s_slot_ep /\ s_slot_ep <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= s_boot /\ s_boot <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= s_owner /\ s_owner <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= s_gen /\ s_gen <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= s_net_ep /\ s_net_ep <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= s_ifc_ep /\ s_ifc_ep <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= live_ifc_ep /\ live_ifc_ep <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	ifc_up = 1
+N16_tx_chunk	os-net-tx-chunk-ok	false	conn_open = 1
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= s_lease /\ s_lease <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	quarantined = 0
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= dom_hwm /\ dom_hwm <= 2
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= dom_fhwm /\ dom_fhwm <= 1
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= dom_sinks /\ dom_sinks <= 63
+N16_tx_chunk	os-net-tx-chunk-ok	false	s_sink = 8 \/ s_sink = 16
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= bytes_sent /\ bytes_sent <= 4503599627370495
+N16_tx_chunk	os-net-tx-chunk-ok	false	1 <= chunk_len /\ chunk_len <= 65536
+N16_tx_chunk	os-net-tx-chunk-ok	false	0 <= max_bytes /\ max_bytes <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	anc_alive = 1
+N16_rx_chunk	os-net-rx-chunk-ok	false	s_oneshot = 0 \/ s_oneshot = 1
+N16_rx_chunk	os-net-rx-chunk-ok	false	slot_active = 0 \/ slot_active = 1
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= s_slot_ep /\ s_slot_ep <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= s_boot /\ s_boot <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= s_owner /\ s_owner <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= s_gen /\ s_gen <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= s_net_ep /\ s_net_ep <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= s_ifc_ep /\ s_ifc_ep <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= live_ifc_ep /\ live_ifc_ep <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	ifc_up = 1
+N16_rx_chunk	os-net-rx-chunk-ok	false	conn_open = 1
+N16_rx_chunk	os-net-rx-chunk-ok	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	0 <= s_lease /\ s_lease <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	quarantined = 0
+N16_rx_chunk	os-net-rx-chunk-ok	false	0 <= in_cls /\ in_cls <= 3
+N16_rx_chunk	os-net-rx-chunk-ok	false	0 <= in_sinks /\ in_sinks <= 63
+N16_rx_chunk	os-net-rx-chunk-ok	false	0 <= bytes_recv /\ bytes_recv <= 4503599627370495
+N16_rx_chunk	os-net-rx-chunk-ok	false	1 <= chunk_len /\ chunk_len <= 65536
+N16_rx_chunk	os-net-rx-chunk-ok	false	0 <= max_bytes /\ max_bytes <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	cap_active = 1
+N16_listen	os-net-listen-allowed-core	false	anc_alive = 1
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_listen	os-net-listen-allowed-core	false	quarantined = 0
+N16_listen	os-net-listen-allowed-core	false	dom_untrusted = 0
+N16_listen	os-net-listen-allowed-core	false	cap_kind = 1
+N16_listen	os-net-listen-allowed-core	false	cap_ops = 4 \/ cap_ops = 12
+N16_listen	os-net-listen-allowed-core	false	cap_flags = 0
+N16_listen	os-net-listen-allowed-core	false	cap_sinks = 8 \/ cap_sinks = 16 \/ cap_sinks = 24
+N16_listen	os-net-listen-allowed-core	false	0 <= cap_zones /\ cap_zones <= 7
+N16_listen	os-net-listen-allowed-core	false	cap_schemes = 8 \/ cap_schemes = 16 \/ cap_schemes = 24 \/ cap_schemes = 32 \/ cap_schemes = 40 \/ cap_schemes = 48 \/ cap_schemes = 56
+N16_listen	os-net-listen-allowed-core	false	cap_tls = 0
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_pmin /\ cap_pmin <= 65535
+N16_listen	os-net-listen-allowed-core	false	1 <= cap_pmax /\ cap_pmax <= 65535
+N16_listen	os-net-listen-allowed-core	false	req_op = 4
+N16_listen	os-net-listen-allowed-core	false	req_scheme = 8 \/ req_scheme = 16 \/ req_scheme = 32
+N16_listen	os-net-listen-allowed-core	false	1 <= req_port /\ req_port <= 65535
+N16_listen	os-net-listen-allowed-core	false	bind_zone = 1 \/ bind_zone = 2
+N16_listen	os-net-listen-allowed-core	false	lo_dev = 0 \/ lo_dev = 1
+N16_listen	os-net-listen-allowed-core	false	1 <= listen_room /\ listen_room <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	cap_active = 1
+N16_accept	os-net-accept-allowed-core	false	anc_alive = 1
+N16_accept	os-net-accept-allowed-core	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_accept	os-net-accept-allowed-core	false	quarantined = 0
+N16_accept	os-net-accept-allowed-core	false	dom_untrusted = 0
+N16_accept	os-net-accept-allowed-core	false	cap_kind = 1
+N16_accept	os-net-accept-allowed-core	false	cap_ops = 12
+N16_accept	os-net-accept-allowed-core	false	cap_flags = 0
+N16_accept	os-net-accept-allowed-core	false	cap_sinks = 8 \/ cap_sinks = 16 \/ cap_sinks = 24
+N16_accept	os-net-accept-allowed-core	false	0 <= cap_zones /\ cap_zones <= 7
+N16_accept	os-net-accept-allowed-core	false	lsn_open = 1
+N16_accept	os-net-accept-allowed-core	false	peer_zone = 1 \/ peer_zone = 2
+N16_accept	os-net-accept-allowed-core	false	lo_dev = 0 \/ lo_dev = 1
+N16_accept	os-net-accept-allowed-core	false	1 <= conn_room /\ conn_room <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	p_active = 1
+N16_derive	os-net-derive-allowed-core	false	anc_alive = 1
+N16_derive	os-net-derive-allowed-core	false	1 <= p_boot /\ p_boot <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= p_owner /\ p_owner <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= p_gen /\ p_gen <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= p_net_ep /\ p_net_ep <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= p_slot_ep /\ p_slot_ep <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	1 <= now_ms /\ now_ms <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	0 <= p_lease /\ p_lease <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	quarantined = 0
+N16_derive	os-net-derive-allowed-core	false	target_untrusted = 0 \/ target_untrusted = 1
+N16_derive	os-net-derive-allowed-core	false	target_net_ok = 1
+N16_derive	os-net-derive-allowed-core	false	0 <= target_slots /\ target_slots <= 127
+N16_derive	os-net-derive-allowed-core	false	0 <= p_depth /\ p_depth <= 7
+N16_derive	os-net-derive-allowed-core	false	p_kind = 0
+N16_derive	os-net-derive-allowed-core	false	p_ops = 1 \/ p_ops = 2 \/ p_ops = 3
+N16_derive	os-net-derive-allowed-core	false	c_ops = 1 \/ c_ops = 2 \/ c_ops = 3
+N16_derive	os-net-derive-allowed-core	false	p_sinks = 8 \/ p_sinks = 16 \/ p_sinks = 24
+N16_derive	os-net-derive-allowed-core	false	c_sinks = 8 \/ c_sinks = 16 \/ c_sinks = 24
+N16_derive	os-net-derive-allowed-core	false	0 <= p_zones /\ p_zones <= 7
+N16_derive	os-net-derive-allowed-core	false	1 <= c_zones /\ c_zones <= 7
+N16_derive	os-net-derive-allowed-core	false	1 <= p_schemes /\ p_schemes <= 63
+N16_derive	os-net-derive-allowed-core	false	1 <= c_schemes /\ c_schemes <= 63
+N16_derive	os-net-derive-allowed-core	false	0 <= p_tls /\ p_tls <= 3
+N16_derive	os-net-derive-allowed-core	false	p_meta = 1 \/ p_meta = 3
+N16_derive	os-net-derive-allowed-core	false	0 <= c_meta /\ c_meta <= 3
+N16_derive	os-net-derive-allowed-core	false	p_flags = 0 \/ p_flags = 4
+N16_derive	os-net-derive-allowed-core	false	c_flags = 0 \/ c_flags = 1 \/ c_flags = 4 \/ c_flags = 5
+N16_derive	os-net-derive-allowed-core	false	1 <= p_pmin /\ p_pmin <= 65535
+N16_derive	os-net-derive-allowed-core	false	1 <= p_pmax /\ p_pmax <= 65535
+N16_derive	os-net-derive-allowed-core	false	1 <= c_pmin /\ c_pmin <= 65535
+N16_derive	os-net-derive-allowed-core	false	1 <= c_pmax /\ c_pmax <= 65535
+N16_derive	os-net-derive-allowed-core	false	1 <= p_conns /\ p_conns <= 65535
+N16_derive	os-net-derive-allowed-core	false	1 <= c_conns /\ c_conns <= 65535
+N16_derive	os-net-derive-allowed-core	false	0 <= p_redir /\ p_redir <= 5
+N16_derive	os-net-derive-allowed-core	false	0 <= c_redir /\ c_redir <= 5
+N16_derive	os-net-derive-allowed-core	false	0 <= p_req /\ p_req <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	0 <= c_req /\ c_req <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	0 <= p_resp /\ p_resp <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	0 <= c_resp /\ c_resp <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	0 <= c_lease /\ c_lease <= 4503599627370495
+N16_derive	os-net-derive-allowed-core	false	host_narrow_ok = 1
+N16_derive	os-net-derive-allowed-core	false	c_host_exact = 0 \/ c_host_exact = 1
+N16_revoke	os-net-revoke-allowed-core	false	1 <= caller_dom /\ caller_dom <= 4503599627370495
+N16_revoke	os-net-revoke-allowed-core	false	caller_live = 1
+N16_revoke	os-net-revoke-allowed-core	false	1 <= slot_owner /\ slot_owner <= 4503599627370495
+N16_revoke	os-net-revoke-allowed-core	false	anc_revoker = 0 \/ anc_revoker = 1
+N16_admin	os-net-admin-allowed-core	false	cap_active = 1
+N16_admin	os-net-admin-allowed-core	false	anc_alive = 1
+N16_admin	os-net-admin-allowed-core	false	1 <= cap_boot /\ cap_boot <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= live_boot /\ live_boot <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= cap_owner /\ cap_owner <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	caller_dom = 1 \/ caller_dom = 2
+N16_admin	os-net-admin-allowed-core	false	1 <= cap_gen /\ cap_gen <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= caller_gen /\ caller_gen <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= cap_net_ep /\ cap_net_ep <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= live_net_ep /\ live_net_ep <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= cap_slot_ep /\ cap_slot_ep <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	1 <= live_slot_ep /\ live_slot_ep <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	0 <= now_ms /\ now_ms <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	0 <= lease_exp /\ lease_exp <= 4503599627370495
+N16_admin	os-net-admin-allowed-core	false	quarantined = 0 \/ quarantined = 1
+N16_admin	os-net-admin-allowed-core	false	dom_untrusted = 0
+N16_admin	os-net-admin-allowed-core	false	cap_kind = 2
+N16_admin	os-net-admin-allowed-core	false	cap_ops = 16
+N16_admin	os-net-admin-allowed-core	false	cap_flags = 0
+N16_admin	os-net-admin-allowed-core	false	req_op = 16
+N16_admin	os-net-admin-allowed-core	false	reset_op = 0 \/ reset_op = 1

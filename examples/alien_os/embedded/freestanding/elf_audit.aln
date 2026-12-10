@@ -1,0 +1,242 @@
+;;; Structural audit for the fixed freestanding ELF64 layout. No readelf output is trusted.
+
+(module freestanding.elf_audit
+  (export audit-image field bytes-at-symbol symbol-address has-section-p)
+
+  (struct FpSection (name str) (kind i64) (flags i64) (va i64) (off i64) (size i64) (link i64) (ent i64))
+  (struct FpLoad (flags i64) (va i64) (off i64) (files i64) (mem i64))
+  (struct FpSymbol (kind i64) (sec i64) (va i64) (size i64))
+
+  ;; Abort on the first layout violation rather than treating corrupt metadata as absent.
+  (def- require ((ok bool) (message str)) -> bool
+    (if ok t (error (cat "ELF audit: " message))))
+
+  ;; Decode small little-endian ELF fields, rejecting values outside the tool's integer domain.
+  (def field ((b str) (p i64) (n i64)) -> i64
+    (require (and (fx>= p 0) (fx>= n 0) (fx<= n 8) (fx<= p (fx- (len b) n))) "truncated field")
+    (cond
+      ((fx= n 8)
+       (progn
+         (require (fx= (field b (fx+ p 4) 4) 0) "64-bit field outside supported range")
+         (field b p 4)))
+      ((fx= n 0) 0)
+      (t (fx+ (byte b p) (fxshl (field b (fx+ p 1) (fx- n 1)) 8)))))
+
+  ;; Validate a byte span without trusting addition of unvalidated offsets or sizes.
+  (def- fits ((p i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= p lo) (fx<= p hi) (fx>= n 0) (fx<= n (fx- hi p))))
+
+  ;; Resolve a NUL-terminated name entirely within its declared string table.
+  (def- name-at ((b str) (table FpSection) (index i64)) -> str
+    (let* ((p (fx+ (fpsection-off table) index))
+           (hi (fx+ (fpsection-off table) (fpsection-size table))))
+      (require (fits p 1 (fpsection-off table) hi) "string offset outside table")
+      (let ((stop (bytes-find-byte b p 0)))
+        (require (and (fx>= stop p) (fx< stop hi)) "unterminated string")
+        (sub b p stop))))
+
+  ;; Read a section descriptor after its header table has been bounded.
+  (def- section ((b str) (p i64) (name str)) -> FpSection
+    (let ((sh (make-fpsection name (field b (fx+ p 4) 4) (field b (fx+ p 8) 8)
+                             (field b (fx+ p 16) 8) (field b (fx+ p 24) 8) (field b (fx+ p 32) 8)
+                             (field b (fx+ p 40) 4) (field b (fx+ p 56) 8))))
+      (require (or (fx= (fpsection-kind sh) 8) (fits (fpsection-off sh) (fpsection-size sh) 0 (len b)))
+               "section outside file")
+      sh))
+
+  ;; Limit the image to explicitly owned sections and a static symbol table.
+  (def- section-policy ((sh FpSection)) -> bool
+    (let ((k (fpsection-kind sh)) (f (fpsection-flags sh)))
+      (case (fpsection-name sh)
+        ((".text") (and (fx= k 1) (fx= f 6)))
+        ((".rodata") (and (fx= k 1) (fx= f 2)))
+        ((".data") (and (fx= k 1) (fx= f 3)))
+        ((".bss" ".stack") (and (fx= k 8) (fx= f 3)))
+        ((".symtab") (and (fx= k 2) (fx= f 0) (fx= (fpsection-ent sh) 24)))
+        ((".strtab" ".shstrtab") (and (fx= k 3) (fx= f 0)))
+        (else nil))))
+
+  ;; Index all sections by header index and name after checking the allowlist.
+  (def- sections ((b str) (p i64) (n i64) (i i64) (names FpSection)
+                  (by-idx (map i64 FpSection)) (by-name (map str FpSection))) -> (pair any any)
+    (if (fx= i n) (cons by-idx by-name)
+      (let* ((h (fx+ p (fx* 64 i))) (name (name-at b names (field b h 4))) (sh (section b h name)))
+        (require (section-policy sh) (cat "unexpected section " name))
+        (require (not (has by-name name)) (cat "duplicate section " name))
+        (require (fx> (fpsection-size sh) 0) (cat "empty section " name))
+        (sections b p n (fx+ i 1) names (put by-idx i sh) (put by-name name sh)))))
+
+  ;; Accept only identity-mapped, page-separated static load segments.
+  (def- loads ((b str) (p i64) (n i64) (base i64) (prev i64) (file-end i64)
+               (acc (list FpLoad))) -> (list FpLoad)
+    (if (fx= n 0) (reverse acc)
+      (let* ((flags (field b (fx+ p 4) 4)) (off (field b (fx+ p 8) 8))
+             (va (field b (fx+ p 16) 8)) (pa (field b (fx+ p 24) 8))
+             (files (field b (fx+ p 32) 8)) (mem (field b (fx+ p 40) 8)))
+        (require (and (fx= (field b p 4) 1) (fx= (field b (fx+ p 48) 8) 4096)
+                      (or (fx= flags 4) (fx= flags 5) (fx= flags 6)) (fx= va pa) (fx<= files mem))
+                 "unexpected segment type, alignment or permissions")
+        (if (and (fx= mem 0) (fx= va 0) (fx= flags 4))
+          (loads b (fx+ p 56) (fx- n 1) base prev file-end acc)
+          (progn
+            (require (and (fits va mem base (fx+ base 33554432)) (fx> mem 0) (fx>= va prev)
+                          (fx= (fxand va 4095) 0) (fx= (fxand off 4095) 0)
+                          (fits off files 0 (len b)) (or (fx= files 0) (fx>= off file-end)))
+                     "load span escapes the window, overlaps, or is not page aligned")
+            (loads b (fx+ p 56) (fx- n 1) base (fx+ va mem)
+                   (if (fx= files 0) file-end (fx+ off files))
+                   (cons (make-fpload flags va off files mem) acc)))))))
+
+  ;; Match section permissions and the congruence between the file and memory spans.
+  (def- in-load ((s FpSection) (l FpLoad)) -> bool
+    (let* ((va (fpload-va l)) (off (fpload-off l)) (n (fpsection-size s))
+           (addr (fpsection-va s)) (delta (fx- addr va))
+           (perm (case (fpsection-flags s) (6 5) (2 4) (else 6))))
+      (and (fx= perm (fpload-flags l)) (fits addr n va (fx+ va (fpload-mem l)))
+           (if (fx= (fpsection-kind s) 8) (fx>= delta (fpload-files l))
+             (and (fx= (fpsection-off s) (fx+ off delta)) (fits delta n 0 (fpload-files l)))))))
+
+  ;; Return the permitted allocated sections in linker order, preserving absent ones as absent.
+  (def- allocated ((m (map str FpSection)) (ks (list str))) -> (list FpSection)
+    (cond
+      ((null ks) nil)
+      ((has m (car ks)) (cons (get m (car ks)) (allocated m (cdr ks))))
+      (t (allocated m (cdr ks)))))
+
+  ;; Prove every allocated section belongs to one disjoint load span.
+  (def- allocation-ok ((ss (list FpSection)) (ls (list FpLoad)) (prev i64)) -> bool
+    (or (null ss)
+        (let ((s (car ss)))
+          (and (fx>= (fpsection-va s) prev) (covered s ls)
+               (allocation-ok (cdr ss) ls (fx+ (fpsection-va s) (fpsection-size s)))))))
+
+  ;; Locate a matching load span; load disjointness is checked separately.
+  (def- covered ((s FpSection) (ls (list FpLoad))) -> bool
+    (and (not (null ls)) (or (in-load s (car ls)) (covered s (cdr ls)))))
+
+  ;; Reject hidden file-backed content in alignment gaps inside a load segment.
+  (def- zero-span ((b str) (lo i64) (hi i64)) -> bool
+    (or (fx= lo hi) (and (fx= (byte b lo) 0) (zero-span b (fx+ lo 1) hi))))
+
+  ;; Reconcile a segment against its ordered sections, including file and memory endpoints.
+  (def- reconcile ((b str) (l FpLoad) (ss (list FpSection)) (mend i64) (fend i64)) -> bool
+    (cond
+      ((null ss) (and (fx= mend (fpload-mem l)) (fx= fend (fpload-files l))))
+      ((not (in-load (car ss) l)) (reconcile b l (cdr ss) mend fend))
+      (t
+       (let* ((s (car ss)) (d (fx- (fpsection-va s) (fpload-va l))) (end (fx+ d (fpsection-size s)))
+              (off (fpload-off l)) (filed (not (fx= (fpsection-kind s) 8))))
+         (and (or (not filed) (zero-span b (fx+ off fend) (fx+ off d)))
+              (reconcile b l (cdr ss) end (if filed end fend)))))))
+
+  ;; Sum segment bytes and the gaps between nonempty file spans.
+  (def- totals ((b str) (ls (list FpLoad)) (ss (list FpSection)) (prev i64)
+                (files i64) (mem i64) (padding i64)) -> (vec i64)
+    (if (null ls) (vec files mem padding)
+      (let* ((l (car ls)) (n (fpload-files l)) (off (fpload-off l)))
+        (require (reconcile b l ss 0 0) "load contents do not reconcile with sections")
+        (totals b (cdr ls) ss (if (fx= n 0) prev (fx+ off n)) (fx+ files n) (fx+ mem (fpload-mem l))
+                (if (or (fx= prev 0) (fx= n 0)) padding (fx+ padding (fx- off prev)))))))
+
+  ;; Admit only a defined symbol within its section, or the audited linker base constant.
+  (def- symbols ((b str) (p i64) (end i64) (strtab FpSection) (idx (map i64 FpSection)) (base i64)
+                 (out (map str FpSymbol))) -> (map str FpSymbol)
+    (if (fx= p end) out
+      (let* ((name (name-at b strtab (field b p 4))) (info (field b (fx+ p 4) 1))
+             (kind (fxand info 15)) (bind-n (fxshr info 4)) (ndx (field b (fx+ p 6) 2))
+             (va (field b (fx+ p 8) 8)) (size (field b (fx+ p 16) 8)) (sh (get-or idx ndx nil)))
+        (require (not (fx= ndx 0)) (cat "unresolved symbol " name))
+        (require (and (or (fx= bind-n 0) (fx= bind-n 1)) (fx< kind 5)
+                      (if (fx= ndx 65521)
+                        (and (fx= size 0)
+                             (or (and (equal name "image_base") (fx= va base) (fx= kind 0) (fx= bind-n 1))
+                                 (and (fx= va 0) (fx= kind 4) (fx= bind-n 0))))
+                        (and (not (null sh)) (fx> (fpsection-flags sh) 0)
+                             (fits va size (fpsection-va sh) (fx+ (fpsection-va sh) (fpsection-size sh))))))
+                 (cat "unexpected symbol " name))
+        (if (fx= bind-n 0) (symbols b (fx+ p 24) end strtab idx base out)
+          (progn
+            (require (and (fx> (len name) 0) (not (has out name))) "duplicate or empty global symbol")
+            (symbols b (fx+ p 24) end strtab idx base (put out name (make-fpsymbol kind ndx va size))))))))
+
+  ;; Read the static symbol table; section types with dynamic linking or fixups are forbidden.
+  (def- symtab ((b str) (idx (map i64 FpSection)) (ss (map str FpSection)) (base i64)) -> (map str FpSymbol)
+    (require (and (has ss ".symtab") (has ss ".strtab")) "missing static symbol table")
+    (let* ((s (get ss ".symtab")) (names (get ss ".strtab")) (off (fpsection-off s)) (n (fpsection-size s)))
+      (require (and (fx>= n 24) (fx= (mod n 24) 0) (equal names (get-or idx (fpsection-link s) nil))
+                    (zero-span b off (fx+ off 24))) "invalid static symbol table")
+      (symbols b (fx+ off 24) (fx+ off n) names idx base (map))))
+
+  ;; Fetch the linked address of a required symbol from the validated table.
+  (def symbol-address ((audit (map str any)) (name str)) -> i64
+    (let ((sy (get-or (get audit "symbols") name nil)))
+      (require (not (null sy)) (cat "missing symbol " name))
+      (fpsymbol-va sy)))
+
+  ;; Return true when the audited ELF contains a section with the given name.
+  (def has-section-p ((audit (map str any)) (name str)) -> bool
+    (has (get audit "section_names") name))
+
+  ;; Obtain the bytes of a sized symbol only from its audited file-backed section.
+  (def bytes-at-symbol ((b str) (audit (map str any)) (name str) (section-name str) (kind i64)) -> str
+    (let ((sy (get-or (get audit "symbols") name nil)))
+      (require (not (null sy)) (cat "missing symbol " name))
+      (let ((s (get-or (get audit "sections") (fpsymbol-sec sy) nil)))
+        (require (not (null s)) (cat "wrong symbol range for " name))
+        (let ((p (fx+ (fpsection-off s) (fx- (fpsymbol-va sy) (fpsection-va s)))))
+          (require (and (equal section-name (fpsection-name s)) (fx= (fpsection-kind s) 1)
+                        (fx= (fpsymbol-kind sy) kind) (fx> (fpsymbol-size sy) 0))
+                   (cat "wrong symbol range for " name))
+          (sub b p (fx+ p (fpsymbol-size sy)))))))
+
+  ;; Reconcile stack symbols and ensure both guard pages lie outside every load segment.
+  (def- stack-guards-ok ((ls (list FpLoad)) (stack FpSection) (sy (map str FpSymbol)) (base i64)) -> bool
+    (let* ((bottom (fpsection-va stack)) (n (fpsection-size stack)) (top (fx+ bottom n)))
+      (and (fx= (fxand bottom 4095) 0) (fx= (fxand n 4095) 0)
+           (fx>= bottom (fx+ base 4096)) (fx<= top (fx+ base 33550336))
+           (has sy "stack_bottom") (has sy "stack_top")
+           (fx= bottom (fpsymbol-va (get sy "stack_bottom"))) (fx= top (fpsymbol-va (get sy "stack_top")))
+           (guard-spans ls bottom top))))
+
+  ;; Allow only the dedicated RW/NX stack segment inside the guarded span.
+  (def- guard-spans ((ls (list FpLoad)) (bottom i64) (top i64)) -> bool
+    (or (null ls)
+        (let* ((l (car ls)) (va (fpload-va l)) (end (fx+ va (fpload-mem l))))
+          (and (or (fx<= end (fx- bottom 4096)) (fx>= va (fx+ top 4096))
+                   (and (fx= va bottom) (fx= end top) (fx= (fpload-files l) 0) (fx= (fpload-flags l) 6)))
+               (guard-spans (cdr ls) bottom top)))))
+
+  ;; Return zero for optional sections only after the complete section allowlist has passed.
+  (def- size-or-zero ((m (map str FpSection)) (name str)) -> i64
+    (if (has m name) (fpsection-size (get m name)) 0))
+
+  ;; Audit an ET_EXEC and return exact section/load totals and a symbol index for byte provenance checks.
+  (def audit-image ((b str) (target str)) -> (map str any)
+    (require (or (equal target "x86_64-none") (equal target "aarch64-none")) "unknown target")
+    (let* ((x64 (equal target "x86_64-none")) (base (if x64 33554432 1107296256))
+           (machine (if x64 62 183)))
+      (require (and (fx>= (len b) 64) (fx= (field b 0 4) 1179403647) (fx= (field b 4 4) 65794)
+                    (fx= (field b 8 8) 0) (fx= (field b 16 2) 2) (fx= (field b 20 4) 1)
+                    (fx= (field b 48 4) 0) (fx= (field b 52 2) 64)) "not a bare ELF64 ET_EXEC")
+      (require (fx= (field b 18 2) machine) "wrong architecture")
+      (let* ((phoff (field b 32 8)) (shoff (field b 40 8)) (pn (field b 56 2))
+             (sn (field b 60 2)) (si (field b 62 2)) (entry (field b 24 8)))
+        (require (and (fx= phoff 64) (fx= (field b 54 2) 56) (fx>= pn 3) (fx<= pn 4)
+                      (fx= (field b 58 2) 64) (fx>= sn 6) (fx<= sn 9) (fx> si 0) (fx< si sn)
+                      (fits phoff (fx* pn 56) 64 (len b)) (fits shoff (fx* sn 64) 4096 (len b))
+                      (zero-span b shoff (fx+ shoff 64))) "bad ELF header tables")
+        (let* ((names (section b (fx+ shoff (fx* si 64)) ".shstrtab"))
+               (_ (require (fx= (fpsection-kind names) 3) "bad section name table"))
+               (sections-p (sections b shoff sn 1 names (map) (map))) (idx (car sections-p)) (ss (cdr sections-p))
+               (alloc (allocated ss (list ".text" ".rodata" ".data" ".bss" ".stack")))
+               (loads-p (loads b phoff pn base base 4096 nil)) (sy (symtab b idx ss base))
+               (tt (totals b loads-p alloc 0 0 0 0)))
+          (require (and (equal (fpsection-name (get idx si)) ".shstrtab")
+                        (has ss ".text") (has ss ".stack") (has sy "_start")
+                        (fx= entry base) (fx= (fpsymbol-va (get sy "_start")) entry)
+                        (fx= (fpsection-va (get ss ".text")) entry) (allocation-ok alloc loads-p base)) "bad entry or allocation")
+          (require (stack-guards-ok loads-p (get ss ".stack") sy base) "bad stack or guard reservation")
+          (map "text_bytes" (size-or-zero ss ".text") "rodata_bytes" (size-or-zero ss ".rodata")
+               "data_bytes" (size-or-zero ss ".data") "bss_bytes" (size-or-zero ss ".bss")
+               "stack_bytes" (size-or-zero ss ".stack") "load_file_bytes" (at tt 0) "load_mem_bytes" (at tt 1)
+               "padding_bytes" (at tt 2) "entry" entry "symbols" sy "sections" idx "section_names" ss))))))

@@ -1,0 +1,632 @@
+;;; tests/acr/t30_acr_dist_v2.aln -- Multi-process Distributed ACR v2 hardened test
+;;; Verifies all Distributed ACR v2 features and all 6 Sol adversarial audit fixes:
+;;;   a) Remote monitor of live remote actor -> (:DOWN ref pid normal) & (:DOWN ref pid error)
+;;;   b) Remote monitor of dead remote PID -> immediate (:DOWN ref pid noproc)
+;;;      and unconnected remote node -> immediate (:DOWN ref pid :noconnection)
+;;;   c) Peer process killed / TCP disconnect -> (:DOWN ref pid :noconnection)
+;;;   d) demonitor suppresses subsequent :DOWN (while other monitors still fire)
+;;;   e) Watcher exit cleans up remote watch (4200 short-lived watchers > 4096 per-peer quota!)
+;;;   f) Cross-peer & wrong-pid forged MON_DOWN + inbound MON_DOWN + cross-conn forged DEMON_REQ
+;;;      all rejected without removing real monitors; reconnect-after-disconnect preserves fresh monitor
+;;;   g) lib/acr_cluster.aln (--strict-types clean) named registry across 2 nodes + TLS 1.3 pinned RPC
+;;;      (including handler exception, reply timeout, and >4 MiB frame socket-cleanup verification)
+;;;   h) W=1 fairness ticker running concurrently throughout
+
+(import acr_cluster :as cluster)
+(import acr_net :as net)
+(import acr_tls :as tls)
+
+;; Assert that ok is true, raising a descriptive error with label otherwise.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok
+    t
+    (error (cat "t30 FAIL: " label))))
+
+;; Parse a non-negative decimal integer string into an i64.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Parse decimal string s into i64.
+(def- parse-dec ((s str)) -> i64
+  (parse-dec-loop s 0 (len s) 0))
+
+;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 for AArch64 ELFs on x86-64).
+(def- self-exec-prefix ((exe str)) -> (list str) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
+    (if is-a64
+      (list (cond
+              ((not (null (sys-stat "/usr/bin/qemu-aarch64"))) "/usr/bin/qemu-aarch64")
+              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64"))) "/usr/local/bin/qemu-aarch64")
+              ((not (null (sys-stat "/usr/bin/qemu-aarch64-static"))) "/usr/bin/qemu-aarch64-static")
+              ((not (null (sys-stat "/usr/local/bin/qemu-aarch64-static"))) "/usr/local/bin/qemu-aarch64-static")
+              (t "qemu-aarch64"))
+        exe)
+      (list exe))))
+
+;; Read remaining stdout lines from a child process handle until EOF.
+(def- drain-proc-loop ((h i64) (acc str)) -> str (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      acc
+      (drain-proc-loop h (cat acc ln "\n")))))
+
+;; Background W=1 fairness ticker actor verifying scheduler responsiveness during distributed RPC.
+(def- ticker-loop ((parent (pid (list (or sym i64)))) (n i64)) -> sym (!io !actors)
+  (recv-match
+    ('stop (send parent (cons 'ticks (cons n nil))) 'stopped)
+    ((:after 25) (ticker-loop parent (fx+ n 1)))))
+
+;; Remote worker that waits for 'go and exits normally.
+(def- remote-normal-worker () -> sym !actors
+  (recv)
+  'done)
+
+;; Remote worker that waits for 'go and crashes with an uncaught error.
+(def- remote-boom-worker () -> sym !actors
+  (recv)
+  (error "t30-remote-boom"))
+
+;; Remote named calculator service registered in cluster registry; exits cleanly on 'quit.
+(def- calc-svc-loop () -> sym (!actors !dyn)
+  (let ((msg (recv)))
+    (cond
+      ((eq msg 'quit) 'bye)
+      ((and (pairp msg) (eq (car msg) 'add))
+       (let ((reply-to (nth 1 msg))
+             (a (nth 2 msg))
+             (b (nth 3 msg)))
+         (send reply-to (list 'sum (fx+ a b)))
+         (calc-svc-loop)))
+      (t (calc-svc-loop)))))
+
+;; Long-lived pingable worker replying to (ping reply-to) and exiting normally on 'quit.
+(def- ping-worker-loop () -> sym (!actors !dyn)
+  (let ((msg (recv)))
+    (cond
+      ((eq msg 'quit) 'bye)
+      ((and (pairp msg) (eq (car msg) 'ping))
+       (send (nth 1 msg) 'pong)
+       (ping-worker-loop))
+      (t (ping-worker-loop)))))
+
+;; Wait for (:DOWN expected-ref expected-pid expected-reason) within 5 seconds.
+(def- (expect-remote-down m) ((label str) (expected-ref i64) (expected-pid (pid m)) (expected-reason sym)) -> bool (!actors !dyn)
+  (let ((m (recv-match
+             ((list ':DOWN r p reason) :when (fx= r expected-ref) (list 'got p reason))
+             ((:after 5000) 'timeout))))
+    (assert-ok (cat label "-not-timeout") (and (pairp m) (eq (nth 0 m) 'got)))
+    (assert-ok (cat label "-pid") (equal (nth 1 m) expected-pid))
+    (assert-ok (cat label "-reason-got-" (str (nth 2 m))) (eq (nth 2 m) expected-reason))
+    t))
+
+;; Poll cluster-whereis until name is evicted (returns nil) or retries exhaust.
+(def- wait-evicted ((c cluster/ClusterNode) (name str) (tries i64)) -> bool (!actors !dyn)
+  (if (fx<= tries 0)
+    nil
+    (let ((p (cluster/cluster-whereis c name)))
+      (if (null p)
+        t
+        (progn
+          (recv-timeout 25)
+          (wait-evicted c name (fx- tries 1)))))))
+
+;; Poll cluster-whereis until name appears via peer gossip or retries exhaust.
+(def- (wait-registered m) ((c cluster/ClusterNode) (name str) (tries i64)) -> (? (pid m)) (!actors !dyn)
+  (if (fx<= tries 0)
+    nil
+    (let ((p (cluster/cluster-whereis c name)))
+      (if (not (null p))
+        p
+        (progn
+          (recv-timeout 25)
+          (wait-registered c name (fx- tries 1)))))))
+
+;; Check whether integer target appears in list xs.
+(def- list-has-i64 ((xs (list i64)) (target i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= (car xs) target) t)
+    (t (list-has-i64 (cdr xs) target))))
+
+;; Find the local actor ID of target on node nid by scanning [cur, limit].
+(def- (find-local-id m) ((nid i64) (target (pid m)) (cur i64) (limit i64)) -> i64 !net
+  (cond
+    ((fx> cur limit) -1)
+    ((equal (make-pid nid cur) target) cur)
+    (t (find-local-id nid target (fx+ cur 1) limit))))
+
+;; Start cluster node on port (retrying +3 on bind collision), returning (cons node bound-port).
+(def- cluster-start-retry ((nid i64) (port i64) (tries i64)) -> (pair cluster/ClusterNode i64) (!net !actors !try !dyn)
+  (let ((r (xa-try (lambda () (cluster/cluster-start nid port)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) (cons (at r 1) port))
+      ((fx> tries 1) (cluster-start-retry nid (fx+ port 3) (fx- tries 1)))
+      (t (cons (cluster/cluster-start nid port) port)))))
+
+;; Start node-listen on port (retrying +3 on bind collision), returning the bound port.
+(def- node-listen-retry ((nid i64) (port i64) (tries i64)) -> i64 (!net !actors !try)
+  (let ((r (xa-try (lambda () (node-listen nid port)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) port)
+      ((fx> tries 1) (node-listen-retry nid (fx+ port 3) (fx- tries 1)))
+      (t (progn (node-listen nid port) port)))))
+
+;; Read exactly want bytes from TCP handle fd within timeout-ms, returning string or nil.
+(def- tcp-read-exact ((fd i64) (want i64) (timeout-ms i64) (acc str)) -> (? str) !io
+  (if (fx>= (len acc) want)
+    (sub acc 0 want)
+    (let ((chunk (net/acr-tcp-read-opt fd (fx- want (len acc)) timeout-ms)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        nil
+        (tcp-read-exact fd want timeout-ms (cat acc chunk))))))
+
+;; Build a 44-byte ACR_CTRL_MON_DOWN wire frame (tag 0x80000002 = 2147483650).
+(def- build-mon-down-frame ((raw-pid i64) (watcher-lid i64) (ref i64) (reason i64)) -> str
+  (cat (bytes-u32 2147483650)
+       (bytes-u64 raw-pid)
+       (bytes-u64 watcher-lid)
+       (bytes-u64 ref)
+       (bytes-u64 reason)
+       (bytes-u64 0)))
+
+;; Build a 44-byte ACR_CTRL_DEMON_REQ wire frame (tag 0x80000003 = 2147483651).
+(def- build-demon-req-frame ((raw-pid i64) (watcher-node i64) (watcher-lid i64) (ref i64)) -> str
+  (cat (bytes-u32 2147483651)
+       (bytes-u64 raw-pid)
+       (bytes-u64 watcher-node)
+       (bytes-u64 watcher-lid)
+       (bytes-u64 ref)
+       (bytes-u64 0)))
+
+;; Authenticate as an ALNODE02 client to host:port using cookie and return connected fd or nil.
+(def- alnode-client-connect ((host str) (port i64) (cookie str)) -> (? i64) !io
+  (let ((fd (net/acr-tcp-connect-opt host port 5000)))
+    (if (null fd)
+      nil
+      (let ((g (tcp-read-exact fd 40 5000 "")))
+        (if (or (null g) (not (equal (sub g 0 8) "ALNODE02")))
+          (progn (net/acr-tcp-close fd) nil)
+          (let* ((ns (sub g 8 40))
+                 (nc "0123456789abcdef0123456789abcdef")
+                 (cmac (hmac-sha256 cookie (cat "ALNODE-C" ns nc)))
+                 (w1 (net/acr-tcp-write-opt fd (cat nc cmac) 5000)))
+            (if (or (null w1) (not (fx= w1 64)))
+              (progn (net/acr-tcp-close fd) nil)
+              (let ((smac (tcp-read-exact fd 32 5000 "")))
+                (if (or (null smac) (not (equal smac (hmac-sha256 cookie (cat "ALNODE-S" nc ns)))))
+                  (progn (net/acr-tcp-close fd) nil)
+                  fd)))))))))
+
+;; Double string s k times to build large payloads for >4 MiB TLS frame error testing.
+(def- dbl-str ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dbl-str (cat s s) (fx- k 1))))
+
+;; Spawn n short-lived watcher actors monitoring target and exiting immediately without demonitor,
+;; waiting for all n watchers to finish their monitor call before returning.
+(def- (run-watcher-batch m) ((target (pid m)) (n i64) (parent (pid sym))) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn (lambda ()
+               (monitor target)
+               (send parent 'w-done)
+               'bye)
+             nil)
+      (run-watcher-batch target (fx- n 1) parent))))
+
+;; Wait for n 'w-done acks from a batch of short-lived watcher actors.
+(def- wait-watcher-batch ((n i64)) -> bool (!actors !dyn)
+  (if (fx<= n 0)
+    t
+    (let ((ok (recv-match
+                ('w-done t)
+                ((:after 10000) nil))))
+      (assert-ok "watcher-batch-ack" ok)
+      (wait-watcher-batch (fx- n 1)))))
+
+;; Run total short-lived watchers in batches of bsz (> 4096 total) to prove exiting watchers send DEMON_REQ.
+(def- (run-short-watchers m) ((target (pid m)) (rem i64) (bsz i64) (parent (pid sym))) -> bool (!actors !dyn)
+  (if (fx<= rem 0)
+    t
+    (let ((k (if (fx< rem bsz) rem bsz)))
+      (run-watcher-batch target k parent)
+      (wait-watcher-batch k)
+      (run-short-watchers target (fx- rem k) bsz parent))))
+
+;; Rogue ALNODE02 server actor (node 98): completes server handshake, reads Node 1's MON_REQ for ref-98,
+;; sends cross-peer forged MON_DOWN (for ref-real on node 2) and wrong-pid forged MON_DOWN (for ref-98),
+;; then waits for 'send-real-down from parent and sends the genuine MON_DOWN for ref-98.
+(def- rogue-peer-server ((lfd i64) (cookie str) (parent (pid (list (or sym str i64)))) (ref-real i64) (w-stay-raw i64)) -> bool (!io !actors !dyn)
+  (let ((fd (net/acr-tcp-accept-opt lfd 10000)))
+    (if (null fd)
+      (progn (send parent (cons 'rogue-err (cons "accept-timeout" nil))) nil)
+      (let* ((ns "fedcba9876543210fedcba9876543210")
+             (_w1 (net/acr-tcp-write-opt fd (cat "ALNODE02" ns) 5000))
+             (cresp (tcp-read-exact fd 64 5000 "")))
+        (if (null cresp)
+          (progn (net/acr-tcp-close fd) (send parent (cons 'rogue-err (cons "hs-read" nil))) nil)
+          (let* ((nc (sub cresp 0 32))
+                 (smac (hmac-sha256 cookie (cat "ALNODE-S" nc ns)))
+                 (_w2 (net/acr-tcp-write-opt fd smac 5000))
+                 ;; Read the 44B ACR_CTRL_MON_REQ frame from Node 1 for (make-pid 98 1).
+                 (mreq (tcp-read-exact fd 44 5000 "")))
+            (if (null mreq)
+              (progn (net/acr-tcp-close fd) (send parent (cons 'rogue-err (cons "monreq-read" nil))) nil)
+              (let* ((rpid98 (bytes-u64-at mreq 4))
+                     (wl98 (bytes-u64-at mreq 20))
+                     (ref98 (bytes-u64-at mreq 28))
+                     (wrong-rpid (fxor (fxshl 98 32) 999)))
+                ;; 1. Cross-peer forged MON_DOWN targeting real ref-real on Node 2!
+                (net/acr-tcp-write-opt fd (build-mon-down-frame w-stay-raw wl98 ref-real 0) 5000)
+                ;; 2. Wrong-pid forged MON_DOWN targeting ref98 on Node 98 with wrong local pid!
+                (net/acr-tcp-write-opt fd (build-mon-down-frame wrong-rpid wl98 ref98 0) 5000)
+                (send parent (cons 'rogue-forgeries-sent (cons ref98 nil)))
+                ;; Wait for parent to confirm neither forgery triggered or removed real entries,
+                ;; then send the genuine MON_DOWN for ref98.
+                (let ((go (recv-match
+                            ('send-real-down t)
+                            ((:after 10000) nil))))
+                  (if go
+                    (net/acr-tcp-write-opt fd (build-mon-down-frame rpid98 wl98 ref98 0) 5000)
+                    nil)
+                  (recv-timeout 150)
+                  (net/acr-tcp-close fd)
+                  t)))))))))
+
+;; Child Node 2: hosts cluster peer registry, monitored workers, quota-test ping worker,
+;; reconnect workers, calc-svc, and TLS 1.3 RPC server (with CRASH/SLEEP error-cleanup triggers).
+(def- run-node2 ((p1 i64) (p2 i64) (reg1-lid i64)) -> i64 (!io !fs-ro !net !actors !try !dyn)
+  (let* ((c2-pair (cluster-start-retry 2 p2 16))
+         (c2 (car c2-pair))
+         (actual-p2 (cdr c2-pair))
+         (conn-ok (cluster/cluster-connect c2 1 "127.0.0.1" p1 (make-pid 1 reg1-lid)))
+         (_c0 (assert-ok "node2-cluster-connect" conn-ok))
+         (w-norm (spawn remote-normal-worker nil))
+         (w-boom (spawn remote-boom-worker nil))
+         (w-demon (spawn remote-normal-worker nil))
+         (w-svc (spawn calc-svc-loop nil))
+         (w-quota (spawn ping-worker-loop nil))
+         (w-stay (spawn remote-normal-worker nil))
+         (w-rec-old (spawn ping-worker-loop nil))
+         (w-rec-new (spawn remote-normal-worker nil))
+         (_reg (assert-ok "node2-register-calc" (cluster/cluster-register c2 "calc-svc" w-svc)))
+         (cert-pair (tls/acr-tls-self-signed-cert))
+         (cert-der (car cert-pair))
+         (seed (cdr cert-pair))
+         (pub-key (tls/acr-tls-cert-pubkey cert-der))
+         (_pk (assert-ok "node2-cert-pubkey" (and (not (null pub-key)) (fx= (len pub-key) 32))))
+         (tls-srv (cluster/cluster-tls-listen 0 cert-der seed
+                    (lambda ((req str)) -> str
+                      (cond
+                        ((equal req "CRASH") (error "t30-tls-handler-boom"))
+                        ((equal req "SLEEP")
+                         (recv-timeout 1500)
+                         "LATE_REPLY")
+                        (t (cat "ENC_OK:" req))))))
+         (tls-port (cluster/cluster-tls-port tls-srv)))
+    (send (make-pid 1 1)
+      (list 'node2-ready (self) actual-p2 w-norm w-boom w-demon w-svc w-quota w-stay w-rec-old w-rec-new tls-port pub-key))
+    (let ((done (recv-match
+                  ('node2-shutdown t)
+                  ((:after 30000) nil))))
+      (send w-quota 'quit)
+      (send w-rec-old 'quit)
+      (cluster/cluster-tls-stop tls-srv)
+      (cluster/cluster-stop c2)
+      (if done
+        (progn (print "NODE2_OK") 0)
+        (progn (print "NODE2_TIMEOUT") 2)))))
+
+;; Child Node 3: hosts a live worker, then exits process abruptly on 'die-now to trigger TCP disconnect.
+(def- run-node3 ((p1 i64) (p3 i64)) -> i64 (!io !net !actors !try !dyn)
+  (let ((actual-p3 (node-listen-retry 3 p3 16)))
+    (node-connect 1 "127.0.0.1" p1)
+    (let ((w3 (spawn ping-worker-loop nil)))
+      (send (make-pid 1 1) (list 'node3-ready (self) w3 actual-p3))
+      (recv-match
+        ('die-now
+         (print "NODE3_EXITING")
+         0)
+        ((:after 15000) 3)))))
+
+;; Parent orchestrator (Node 1): runs all Distributed ACR v2 + Sol audit hardening checks.
+(def- run-parent ((exe str)) -> i64 (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((base (fx+ 27000 (fxand (fxshr (sys-time-ns) 8) 1023)))
+         (pfx (self-exec-prefix exe))
+         (cookie "acr_t30_dist_v2_cookie_0123456789abcdef")
+         (c1-pair (cluster-start-retry 1 base 16))
+         (c1 (car c1-pair))
+         (p1 (cdr c1-pair))
+         (p2 (fx+ p1 1))
+         (p3 (fx+ p1 2))
+         (me (self))
+         (ticker (spawn (lambda () (ticker-loop me 0)) nil))
+         (loc-w (spawn remote-normal-worker nil))
+         (_rl1 (assert-ok "local-register" (cluster/cluster-register c1 "local-tmp" loc-w)))
+         (got-loc (cluster/cluster-whereis c1 "local-tmp"))
+         (_rl2 (assert-ok "local-whereis" (and (not (null got-loc)) (equal got-loc loc-w))))
+         (_rl3 (assert-ok "local-unregister" (cluster/cluster-unregister c1 "local-tmp")))
+         (_rl4 (assert-ok "local-unreg-gone" (null (cluster/cluster-whereis c1 "local-tmp"))))
+         (_sloc (send loc-w 'go))
+         ;; Unconnected remote node delivers immediate (:DOWN ref pid :noconnection).
+         (unconn-pid (make-pid 99 7))
+         (ref0 (monitor unconn-pid))
+         (_r0 (assert-ok "unconn-ref-int" (and (numberp ref0) (fx> ref0 0))))
+         (_d0 (expect-remote-down "unconnected-node" ref0 unconn-pid ':noconnection))
+         (reg1-lid (find-local-id 1 (cluster/cluster-reg-pid c1) 1 64))
+         (_rlid (assert-ok "reg1-lid-found" (fx> reg1-lid 0)))
+         ;; Spawn Node 2 child process.
+         (n2-cmd (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
+                   (append pfx (list "--node2" (str p1) (str p2) (str reg1-lid)))))
+         (h2 (proc-spawn n2-cmd))
+         (n2-info (recv-match
+                    ((list 'node2-ready n2-coord actual-p2 w-norm w-boom w-demon w-svc w-quota w-stay w-rec-old w-rec-new tls-port pub-key)
+                     (vec n2-coord actual-p2 w-norm w-boom w-demon w-svc w-quota w-stay w-rec-old w-rec-new tls-port pub-key))
+                    ((:after 15000) nil))))
+    (if (null n2-info)
+      (error "t30 FAIL: node2-ready")
+      (let* ((n2-coord (at n2-info 0))
+           (actual-p2 (at n2-info 1))
+           (w-norm (at n2-info 2))
+           (w-boom (at n2-info 3))
+           (w-demon (at n2-info 4))
+           (w-svc (at n2-info 5))
+           (w-quota (at n2-info 6))
+           (w-stay (at n2-info 7))
+           (w-rec-old (at n2-info 8))
+           (w-rec-new (at n2-info 9))
+           (tls-port (at n2-info 10))
+           (pub-key (at n2-info 11)))
+      ;; (a1) Remote monitor of live remote actor -> normal exit -> (:DOWN ref pid normal).
+      (let ((ref1 (monitor w-norm)))
+        (assert-ok "ref1-pos" (and (numberp ref1) (fx> ref1 0)))
+        (send w-norm 'go)
+        (expect-remote-down "remote-normal-exit" ref1 w-norm 'normal))
+      ;; (a2) Remote monitor of live remote actor -> abnormal crash -> (:DOWN ref pid error).
+      (let ((ref2 (monitor w-boom)))
+        (assert-ok "ref2-pos" (and (numberp ref2) (fx> ref2 0)))
+        (send w-boom 'go)
+        (expect-remote-down "remote-boom-exit" ref2 w-boom 'error))
+      ;; (b) Remote monitor of dead remote PID -> immediate (:DOWN ref pid noproc).
+      (let ((ref3a (monitor w-norm))
+            (ghost (make-pid 2 999999)))
+        (expect-remote-down "already-dead-remote" ref3a w-norm 'noproc)
+        (let ((ref3b (monitor ghost)))
+          (expect-remote-down "never-existed-remote" ref3b ghost 'noproc)))
+      ;; (d) demonitor on remote monitor suppresses subsequent :DOWN (while second monitor fires).
+      (let ((ref-drop (monitor w-demon))
+            (ref-keep (monitor w-demon)))
+        (assert-ok "demonitor-ok" (cluster/demonitor ref-drop))
+        (send w-demon 'go)
+        (expect-remote-down "demonitor-keep-fires" ref-keep w-demon 'normal)
+        (let ((late (recv-match
+                      ((list ':DOWN r _p _reason) :when (fx= r ref-drop) 'unexpected-down)
+                      ((:after 150) 'suppressed))))
+          (assert-ok "demonitor-suppressed" (eq late 'suppressed))))
+      ;; (e) Watcher exit cleans up remote watch: run 4200 short-lived watchers (> 4096 per-peer quota!)
+      ;; without calling demonitor, then verify a fresh monitor on w-quota still attaches cleanly.
+      (run-short-watchers w-quota 4200 64 me)
+      (send w-quota (list 'ping me))
+      (let ((qp (recv-match ('pong 'ok) ((:after 5000) 'timeout))))
+        (assert-ok "quota-drain-ping" (eq qp 'ok)))
+      ;; Allow async DEMON_REQ queue to finish draining on Node 2, then test a fresh monitor.
+      (recv-timeout 150)
+      (let ((ref-after-churn (monitor w-quota)))
+        (assert-ok "ref-after-churn-pos" (and (numberp ref-after-churn) (fx> ref-after-churn 0)))
+        (let ((quota-err (recv-match
+                           ((list ':DOWN r _p _reason) :when (fx= r ref-after-churn) 'hit-quota)
+                           ((:after 200) 'attached))))
+          (assert-ok "watcher-exit-cleaned-quota" (eq quota-err 'attached))
+          (cluster/demonitor ref-after-churn)))
+      ;; (f1) Cross-peer & wrong-pid forged MON_DOWN + inbound MON_DOWN + cross-conn forged DEMON_REQ rejected!
+      (let* ((w-stay-lid (find-local-id 2 w-stay 1 128))
+             (_wlid (assert-ok "w-stay-lid-found" (fx> w-stay-lid 0)))
+             (w-stay-raw (fxor (fxshl 2 32) w-stay-lid))
+             (ref-real (monitor w-stay))
+             (rl (net/acr-tcp-listen 0))
+             (rlfd (car rl))
+             (rport (cdr rl))
+             (_rsp (spawn (lambda () (rogue-peer-server rlfd cookie me ref-real w-stay-raw)) nil)))
+        ;; Connect to rogue peer 98 and monitor (make-pid 98 1).
+        (node-connect 98 "127.0.0.1" rport)
+        (let* ((p98 (make-pid 98 1))
+               (ref98 (monitor p98))
+               (forged-ok (recv-match
+                            ((list 'rogue-forgeries-sent got-ref98) (fx= got-ref98 ref98))
+                            ((:after 5000) nil))))
+          (assert-ok "rogue-forgeries-sent" forged-ok)
+          ;; Also send an INBOUND forged MON_DOWN directly to Node 1's node-listen port!
+          (let ((inb-fd (alnode-client-connect "127.0.0.1" p1 cookie)))
+            (assert-ok "inbound-forge-connect" (not (null inb-fd)))
+            (if (null inb-fd)
+              nil
+              (progn
+                (net/acr-tcp-write-opt inb-fd (build-mon-down-frame w-stay-raw 1 ref-real 0) 5000)
+                (recv-timeout 100)
+                (net/acr-tcp-close inb-fd))))
+          ;; Also send a cross-connection forged DEMON_REQ directly to Node 2's listener trying to cancel ref-real!
+          (let ((dm-fd (alnode-client-connect "127.0.0.1" actual-p2 cookie)))
+            (assert-ok "cross-conn-demon-connect" (not (null dm-fd)))
+            (if (null dm-fd)
+              nil
+              (progn
+                (net/acr-tcp-write-opt dm-fd (build-demon-req-frame w-stay-raw 1 1 ref-real) 5000)
+                (recv-timeout 100)
+                (net/acr-tcp-close dm-fd))))
+          ;; Verify NO forged :DOWN fired for either ref-real or ref98.
+          (let ((spurious (recv-match
+                            ((list ':DOWN r _p _reason)
+                             :when (or (fx= r ref-real) (fx= r ref98))
+                             'forged-down)
+                            ((:after 200) 'clean))))
+            (assert-ok "no-forged-down-delivered" (eq spurious 'clean)))
+          ;; Now verify BOTH real entries are STILL INTACT (validate-before-remove!):
+          ;; 1) Genuine exit of w-stay on Node 2 still delivers (:DOWN ref-real w-stay normal).
+          (send w-stay 'go)
+          (expect-remote-down "real-monitor-survived-forgeries" ref-real w-stay 'normal)
+          ;; 2) Genuine MON_DOWN from rogue peer 98 still delivers (:DOWN ref98 p98 normal).
+          (send _rsp 'send-real-down)
+          (expect-remote-down "peer98-monitor-survived-wrong-pid" ref98 p98 'normal)
+          (net/acr-tcp-close rlfd)))
+      ;; (g1) Cluster Named Registry across Node 1 & Node 2 + auto-eviction on remote exit.
+      (let ((ns (cluster/cluster-nodes c1)))
+        (assert-ok "cluster-nodes-has-1" (list-has-i64 ns 1))
+        (assert-ok "cluster-nodes-has-2" (list-has-i64 ns 2)))
+      (let ((found-svc (wait-registered c1 "calc-svc" 80)))
+        (if (null found-svc)
+          (error "t30 FAIL: cluster-whereis-remote returned nil")
+          (progn
+            (assert-ok "cluster-whereis-remote-pid" (equal found-svc w-svc))
+            (send found-svc (list 'add me 19 23))
+            (let ((srep (recv-match
+                          ((list 'sum v) v)
+                          ((:after 5000) -1))))
+              (assert-ok "remote-svc-rpc" (fx= srep 42)))
+            (send found-svc 'quit)
+            (assert-ok "cluster-auto-evict" (wait-evicted c1 "calc-svc" 80)))))
+      ;; (f2) Reconnect-after-disconnect preserves fresh monitor (generation-tagged flush!).
+      (let ((ref-old (monitor w-rec-old)))
+        (send w-rec-old (list 'ping me))
+        (let ((pr0 (recv-match ('pong 'ok) ((:after 5000) 'timeout))))
+          (assert-ok "reconn-old-ping" (eq pr0 'ok)))
+        ;; Immediately reconnect Node 1 -> Node 2 (bumping conn_gen while old socket closes)
+        ;; and immediately install a fresh monitor on w-rec-new over the new connection!
+        (node-connect 2 "127.0.0.1" actual-p2)
+        (let ((ref-new (monitor w-rec-new)))
+          ;; Old monitor on old conn_gen MUST receive :noconnection.
+          (expect-remote-down "reconn-old-flushed" ref-old w-rec-old ':noconnection)
+          ;; Fresh monitor on new conn_gen MUST NOT be flushed by the old watcher closing!
+          (let ((false-flush (recv-match
+                               ((list ':DOWN r _p _reason) :when (fx= r ref-new) 'falsely-flushed)
+                               ((:after 200) 'preserved))))
+            (assert-ok "reconn-fresh-monitor-preserved" (eq false-flush 'preserved)))
+          ;; Exiting w-rec-new still delivers normal :DOWN on the fresh monitor.
+          (send w-rec-new 'go)
+          (expect-remote-down "reconn-fresh-monitor-fires" ref-new w-rec-new 'normal)))
+      ;; (g2) TLS 1.3 encrypted inter-node bridge:
+      ;;   - wrong pin rejected
+      ;;   - 2-RPC persistent pinned tunnel
+      ;;   - handler exception cleanup (zero fd leak)
+      ;;   - reply timeout cleanup (zero fd leak)
+      ;;   - >4 MiB frame error cleanup (zero fd leak)
+      ;;   - fresh connection still works after all error cases!
+      (let ((bad-conn (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port (sha256 "wrong-pin-key") 5000)))
+        (assert-ok "tls-wrong-pin-rejected" (null bad-conn)))
+      (let ((tconn (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port pub-key 10000)))
+        (if (null tconn)
+          (error "t30 FAIL: tls-pinned-connect failed")
+          (let ((r1 (cluster/cluster-tls-send tconn "hello-dist-v2" 10000)))
+            (if (null r1)
+              (error "t30 FAIL: tls-rpc1 failed")
+              (progn
+                (assert-ok "tls-rpc1-body" (equal (cdr r1) "ENC_OK:hello-dist-v2"))
+                (let* ((payload (cat (dbl-str (bytes-u32 3758163456) 12) "tail"))
+                       (r2 (cluster/cluster-tls-send (car r1) payload 10000)))
+                  (if (null r2)
+                    (error "t30 FAIL: multirecord TLS RPC failed")
+                    (progn
+                      (assert-ok "tls-multirecord-body" (equal (cdr r2) (cat "ENC_OK:" payload)))
+                      (let ((r3 (cluster/cluster-tls-send (car r2) "" 10000)))
+                        (if (null r3)
+                          (error "t30 FAIL: empty TLS RPC failed")
+                          (progn
+                            (assert-ok "tls-empty-body" (equal (cdr r3) "ENC_OK:"))
+                            (cluster/cluster-tls-close (car r3)))))))))))))
+      ;; TLS error cleanup 1: server handler exception closes accepted & client sockets cleanly.
+      (let ((tc-err (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port pub-key 10000)))
+        (assert-ok "tls-err-connect" (not (null tc-err)))
+        (if (null tc-err)
+          nil
+          (assert-ok "tls-handler-crash-nil" (null (cluster/cluster-tls-send tc-err "CRASH" 5000)))))
+      ;; TLS error cleanup 2: client reply timeout closes client socket cleanly.
+      (let ((tc-tmo (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port pub-key 10000)))
+        (assert-ok "tls-tmo-connect" (not (null tc-tmo)))
+        (if (null tc-tmo)
+          nil
+          (assert-ok "tls-reply-timeout-nil" (null (cluster/cluster-tls-send tc-tmo "SLEEP" 100)))))
+      ;; TLS error cleanup 3: >4 MiB payload closes socket cleanly and returns nil.
+      (let ((tc-big (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port pub-key 10000))
+            (big-payload (cat (dbl-str "A" 22) "B")))
+        (assert-ok "tls-big-connect" (not (null tc-big)))
+        (if (null tc-big)
+          nil
+          (assert-ok "tls-oversize-frame-nil" (null (cluster/cluster-tls-send tc-big big-payload 5000)))))
+      ;; Verify TLS server is still healthy after all 3 error/timeout cases.
+      (let ((tc-ok (cluster/cluster-tls-connect-pinned "127.0.0.1" tls-port pub-key 10000)))
+        (if (null tc-ok)
+          (error "t30 FAIL: tls-post-errors-connect failed")
+          (let ((r3 (cluster/cluster-tls-send tc-ok "after-errors" 10000)))
+            (if (null r3)
+              (error "t30 FAIL: tls-post-errors-rpc failed")
+              (progn
+                (assert-ok "tls-post-errors-body" (equal (cdr r3) "ENC_OK:after-errors"))
+                (cluster/cluster-tls-close (car r3)))))))
+      ;; Shut down Node 2 cleanly and reap child.
+      (send n2-coord 'node2-shutdown)
+      (let ((out2 (drain-proc-loop h2 ""))
+            (rc2 (proc-wait h2)))
+        (assert-ok (cat "node2-exit-0:" out2) (fx= rc2 0)))))
+    ;; (c) Peer process killed / TCP disconnect -> all active remote monitors receive :noconnection.
+    (let* ((n3-cmd (append (list "/usr/bin/env" (cat "ALIEN_NODE_COOKIE=" cookie) "ALIEN_ACR_WORKERS=1")
+                     (append pfx (list "--node3" (str p1) (str p3)))))
+           (h3 (proc-spawn n3-cmd))
+           (n3-info (recv-match
+                      ((list 'node3-ready n3-coord w3 actual-p3) (vec n3-coord w3 actual-p3))
+                      ((:after 12000) nil))))
+      (if (null n3-info)
+        (error "t30 FAIL: node3-ready")
+        (let ((n3-coord (at n3-info 0))
+              (w3 (at n3-info 1))
+              (actual-p3 (at n3-info 2)))
+          (node-connect 3 "127.0.0.1" actual-p3)
+          (let ((ref-dc1 (monitor w3))
+                (ref-dc2 (monitor w3)))
+            (send w3 (list 'ping me))
+            (let ((pr (recv-match
+                        ('pong 'ok)
+                        ((:after 5000) 'timeout))))
+              (assert-ok "node3-ping-before-kill" (eq pr 'ok)))
+            (send n3-coord 'die-now)
+            (expect-remote-down "disconnect-mon1" ref-dc1 w3 ':noconnection)
+            (expect-remote-down "disconnect-mon2" ref-dc2 w3 ':noconnection)
+            (let ((out3 (drain-proc-loop h3 ""))
+                  (rc3 (proc-wait h3)))
+              (assert-ok (cat "node3-exit-0:" out3) (fx= rc3 0)))))))
+    ;; (h) Stop W=1 fairness ticker and verify concurrent local scheduling progress.
+    (send ticker 'stop)
+    (let ((ticks (recv-match
+                   ((list 'ticks n) n)
+                   ((:after 5000) -1))))
+      (assert-ok (cat "w1-ticker-progress:" (str ticks)) (fx> ticks 0))
+      (cluster/cluster-stop c1)
+      (print (cat "PASS t30_acr_dist_v2: mon=ok dead=noproc disconnect=noconnection demonitor=ok watcher_cleanup=4200 forgery_rejected=ok reconn_gen=ok cluster_reg=ok tls13_cleanup=ok ticks=" (str ticks)))
+      0)))
+
+;; Entry point dispatching parent vs child node roles, auto-bootstrapping ALIEN_NODE_COOKIE.
+(def xa-cli-main () -> i64 (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((argv (sys-argv))
+         (exe (nth 0 argv))
+         (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (cond
+      ((equal mode "--node2")
+       (run-node2 (parse-dec (nth 2 argv)) (parse-dec (nth 3 argv)) (parse-dec (nth 4 argv))))
+      ((equal mode "--node3")
+       (run-node3 (parse-dec (nth 2 argv)) (parse-dec (nth 3 argv))))
+      ((equal mode "--parent")
+       (run-parent exe))
+      (t
+       (let* ((pfx (self-exec-prefix exe))
+              (cmd (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_t30_dist_v2_cookie_0123456789abcdef")
+                     (append pfx (list "--parent"))))
+              (h (proc-spawn cmd))
+              (out (drain-proc-loop h ""))
+              (rc (proc-wait h)))
+         (if (fx> (len out) 0) (print out))
+         rc)))))

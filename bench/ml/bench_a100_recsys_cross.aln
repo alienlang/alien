@@ -1,0 +1,137 @@
+;;; bench/ml/bench_a100_recsys_cross.aln -- Reproducible A100 benchmark for ml.cuda_recsys_cross
+;;; (Fused Low-Rank DCN-V2 Cross [+ sigmoid/silu gating] and Dense Bilinear-FM vs PyTorch).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_recsys_cross :as rc)
+
+(def- unwrap ((lbl str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
+
+(def- arg-get ((args (list str)) (key str) (dflt str)) -> str
+  (cond ((null args) dflt)
+        ((and (equal (car args) key) (not (null (cdr args)))) (cadr args))
+        (t (arg-get (cdr args) key dflt))))
+
+(def- param-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (param-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err) ra
+          (let* ((sra (str (cdr ra))) (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp)) (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+(def- mk-dev! ((sess rt/RtSession) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !try)
+  (let ((hf (unwrap "up" (rt/rt-upload-f32 sess (f32-vec-make n val)))))
+    (if (eq dt 'f32) hf
+      (let ((hc (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast"))))
+        (unwrap "f" (rt/rt-free sess hf))
+        hc))))
+
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (unwrap "f" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+(def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
+  (if (fx>= i n) prev
+    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
+
+(def- bench-dcn! ((sess rt/RtSession) (cell str) (dt sym) (gate sym) (bb i64) (dd i64) (rr i64) (ll i64) (train bool)) -> str (!io !fs !net !try)
+  (let* ((gated (not (eq gate 'none)))
+         (cfg (rc/make-rcdcnlrcfg dt gate bb dd rr ll))
+         (ks (if train (rc/rc-dcn-lr-train-input-keys cfg) (rc/rc-dcn-lr-fwd-input-keys cfg)))
+         (hx0 (mk-dev! sess dt (fx* bb dd) 0.1))
+         (hu0 (mk-dev! sess dt (fx* dd rr) 0.02)) (hv0 (mk-dev! sess dt (fx* rr dd) 0.02)) (hb0 (mk-dev! sess dt dd 0.0))
+         (hg0 (if gated (mk-dev! sess dt (fx* bb dd) 0.3) 0))
+         (hu1 (if (fx>= ll 2) (mk-dev! sess dt (fx* dd rr) 0.02) 0))
+         (hv1 (if (fx>= ll 2) (mk-dev! sess dt (fx* rr dd) 0.02) 0))
+         (hb1 (if (fx>= ll 2) (mk-dev! sess dt dd 0.0) 0))
+         (hg1 (if (and gated (fx>= ll 2)) (mk-dev! sess dt (fx* bb dd) 0.3) 0))
+         (hdy (if train (mk-dev! sess dt (fx* bb dd) 0.05) 0))
+         (l0-hs (if gated (list hu0 hv0 hb0 hg0) (list hu0 hv0 hb0)))
+         (l1-hs (if (fx>= ll 2) (if gated (list hu1 hv1 hb1 hg1) (list hu1 hv1 hb1)) nil))
+         (in-hs (append (cons hx0 (append l0-hs l1-hs)) (if train (list hdy) nil)))
+         (t-c0 (sys-time-ns))
+         (hp (unwrap "comp"
+               (if train
+                 (rc/rc-dcn-lr-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks))
+                 (rc/rc-dcn-lr-fwd-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks)))))
+         (t-c1 (sys-time-ns))
+         (w-o (run-iters! sess (rc/rchandle-pid hp) in-hs nil 0 25))
+         (_s0 (unwrap "sy0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (m-o (run-iters! sess (rc/rchandle-pid hp) in-hs w-o 0 100))
+         (_s1 (unwrap "sy1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (step-us (f64/ (f64 (fx- t1 t0)) 100000.0))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+    (free-hs! sess (append in-hs m-o))
+    (unwrap "fp" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hp))
+    (cat "{\"cell\":\"" cell "\",\"kind\":\"dcn_lr\",\"mode\":\"" (if train "train" "fwd")
+         "\",\"dtype\":\"" (str dt) "\",\"gate\":\"" (str gate)
+         "\",\"batch\":" (str bb) ",\"d_dim\":" (str dd) ",\"rank\":" (str rr) ",\"layers\":" (str ll)
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str step-us) "}")))
+
+(def- bench-bfm! ((sess rt/RtSession) (cell str) (dt sym) (bb i64) (dd i64) (rr i64) (train bool)) -> str (!io !fs !net !try)
+  (let* ((cfg (rc/make-rcbfmcfg dt bb dd rr))
+         (ks (if train (rc/rc-bfm-train-input-keys) (rc/rc-bfm-fwd-input-keys)))
+         (hx (mk-dev! sess dt (fx* bb dd) 0.1))
+         (hv (mk-dev! sess dt (fx* dd rr) 0.02))
+         (hdy (if train (mk-dev! sess dt (fx* bb rr) 0.05) 0))
+         (in-hs (if train (list hx hv hdy) (list hx hv)))
+         (t-c0 (sys-time-ns))
+         (hp (unwrap "comp"
+               (if train
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks))
+                 (rc/rc-bfm-fwd-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs ks 0 (map)) (length ks)))))
+         (t-c1 (sys-time-ns))
+         (w-o (run-iters! sess (rc/rchandle-pid hp) in-hs nil 0 25))
+         (_s0 (unwrap "sy0" (rt/rt-sync sess)))
+         (t0 (sys-time-ns))
+         (m-o (run-iters! sess (rc/rchandle-pid hp) in-hs w-o 0 100))
+         (_s1 (unwrap "sy1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns))
+         (step-us (f64/ (f64 (fx- t1 t0)) 100000.0))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+    (free-hs! sess (append in-hs m-o))
+    (unwrap "fp" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hp))
+    (cat "{\"cell\":\"" cell "\",\"kind\":\"bfm\",\"mode\":\"" (if train "train" "fwd")
+         "\",\"dtype\":\"" (str dt) "\",\"batch\":" (str bb) ",\"d_dim\":" (str dd) ",\"rank\":" (str rr)
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str step-us) "}")))
+
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((out-path (arg-get (cli-args) "--out" "/tmp/aln_rc_cross.json"))
+         (bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
+         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (_tf (unwrap "tf" (rt/rt-set-tf32 sess t)))
+         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
+         (r0 (bench-dcn! sess "dcn_lr2_bf16_b4096_d1024_r128_fwd" 'bf16 'none 4096 1024 128 2 nil))
+         (r1 (bench-dcn! sess "dcn_lr2_bf16_b4096_d1024_r128_train" 'bf16 'none 4096 1024 128 2 t))
+         (r2 (bench-dcn! sess "dcn_lr2_silu_bf16_b4096_d1024_r128_train" 'bf16 'silu 4096 1024 128 2 t))
+         (r3 (bench-dcn! sess "dcn_lr2_bf16_b4096_d2048_r256_train" 'bf16 'none 4096 2048 256 2 t))
+         (r4 (bench-bfm! sess "bfm_bf16_b4096_d1024_r128_fwd" 'bf16 4096 1024 128 nil))
+         (r5 (bench-bfm! sess "bfm_bf16_b4096_d1024_r128_train" 'bf16 4096 1024 128 t))
+         (r6 (bench-bfm! sess "bfm_f32_b4096_d1024_r128_train" 'f32 4096 1024 128 t))
+         (json (cat "{\"rows\":[" (string-join (list r0 r1 r2 r3 r4 r5 r6) ",") "]}\n")))
+    (write-file out-path json)
+    (rt/rt-stop sess)
+    0))

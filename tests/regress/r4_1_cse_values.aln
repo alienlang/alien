@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Return a secondary value through the optimization candidate.
+(def- pair2 ((x i64)) (values x (fx+ x 1)))
+;; Forward both values from a repeated tail call.
+(def- forward ((x i64))
+  (let ((a (pair2 x)))
+    (if (numberp a) (pair2 x) nil)))
+;; Exercise the regression through the normal executable entry point.
+(def main ()
+  (let ((a (pair2 10)))
+    (bind (x y) (pair2 10)
+      (mv-let (p q) (forward 20)
+        (list a x y p q)))))

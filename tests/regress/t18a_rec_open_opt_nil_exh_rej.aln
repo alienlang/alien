@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: On an open record, (:extra :opt nil) does not cover an undeclared key (it may hold any value).
+(type OpenR (record (:a i64) &open))
+(def f ((r OpenR)) -> i64
+  (match r
+    ((record (:a _) (:extra :opt nil) &open) 1)))
+(def main () -> i64 (f (map ':a 1 ':extra 99)))

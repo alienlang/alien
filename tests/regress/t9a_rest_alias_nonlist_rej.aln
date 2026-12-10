@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; The list-type requirement is enforced after type-alias expansion.
+(type Num i64)
+
+(def bad ((a i64) &rest (xs Num)) -> i64 a)
+
+(def main () -> i64 0)

@@ -1,0 +1,723 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_desktop_hw_kvm_test.aln -- Bare-metal 1280x800 KVM desktop test suite
+;;;
+;;; Verifies Appendix B.5 T3-HW profile & AST-based MOD transitive isolation + negative fixtures
+;;; (Group 1), pure P6 PPM parser (CR comments, VT/FF, byte-0 raster) + strict CLI & unsafe work-dir
+;;; guards (Group 2), live /dev/kvm Scenario A 1280x800 byte-exact strip + tamper/auth/stale-PPM
+;;; regressions (Group 3), live /dev/kvm Scenario B 400 ms VirtIO-Input quiet-window consent (Group 4),
+;;; live /dev/kvm Scenario C SAK + P8 wctr anti-rollback + 100% 972,800-px blanking (Group 5),
+;;; live /dev/kvm Scenario D passphrase unlock restoration + P3/P6 custody & LED lifecycle (Group 6),
+;;; live /dev/kvm Scenario E Ring-3 CR3 #PF rogue-app containment + cross-restart TPM 2.0 NV rollback
+;;; rejection (Group 7), and live /dev/kvm Scenario F VirtIO-Input mouse pointer + click hit-test
+;;; confinement with Root 7 differential parity against lib/os_ui_access.aln (Group 8).
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln [--require-kvm] [--work-dir DIR]
+
+(import sh :as sh)
+(import str :as s)
+(import result :as res)
+(import os_ui_profiles :as prof)
+(import os_ui_cert :as cert)
+(import os_access_profiles :as afs)
+
+;; Print one test result line and return 'pass or 'fail.
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+;; Print one skipped check with its missing prerequisite and return 'skip.
+(def- skip ((name str) (why str)) -> sym !io
+  (progn (print (cat "[SKIP] " name ": " why)) 'skip))
+
+;; True when needle appears inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Count occurrences of status symbol want in list st.
+(def- tally ((st (list sym)) (want sym)) -> i64
+  (cond
+    ((null st) 0)
+    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
+    (t (tally (cdr st) want))))
+
+;; True when /dev/kvm exists and opens read-write.
+(def- kvm-available-p () -> bool (!fs-ro !exec)
+  (and (sh/exists-p "/dev/kvm")
+       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+;; Check live KVM prerequisites, returning "" when ready or a human-readable skip reason.
+(def- kvm-prereq-missing () -> str (!fs-ro !exec)
+  (cond
+    ((not (kvm-available-p)) "/dev/kvm not accessible")
+    ((not (sh/which "cc")) "cc not found")
+    ((not (sh/which "ld")) "ld not found")
+    (t "")))
+
+;; Compute lowercase SHA-256 hex digest of file path, or "" if absent.
+(def- file-sha256-hex ((path str)) -> str !fs-ro
+  (if (not (sh/file-p path)) "" (prof/os-ui-prof-bytes-to-hex (sha256 (read-file path)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 1: Appendix B.5 T3-HW Profile, AOSD1 Cert & AST-Based MOD Isolation
+;; ---------------------------------------------------------------------------
+
+;; Extract module name string from an `(import <mod> ...)` AST form, or "" on invalid syntax.
+(def- import-mod-name ((form any)) -> str
+  (if (and (pairp form) (eq (car form) 'import) (pairp (cdr form)))
+    (let ((m (cadr form)))
+      (cond ((symbolp m) (symbol-to-string m)) ((stringp m) m) (t "")))
+    ""))
+
+;; Recursively extract all `(import <mod> ...)` module names from top-level and `(module ...)` AST forms.
+(def- collect-ast-imports ((forms (list any)) (acc (list str))) -> (res/Result (list str) str)
+  (if (null forms)
+    (res/Ok (reverse acc))
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'import))
+         (let ((nm (import-mod-name f)))
+           (if (fx= (len nm) 0)
+             (res/Err "malformed (import ...) form in AST")
+             (collect-ast-imports (cdr forms) (cons nm acc)))))
+        ((and (pairp f) (eq (car f) 'module) (pairp (cdr f)) (pairp (cddr f)))
+         (let ((sub-r (collect-ast-imports (cddr f) nil)))
+           (if (res/err-p sub-r)
+             sub-r
+             (collect-ast-imports (cdr forms) (append (reverse (res/ok-val sub-r)) acc)))))
+        (t (collect-ast-imports (cdr forms) acc))))))
+
+;; Parse one Alien source file via parse-lisp and extract its direct `(import ...)` module names.
+(def- file-ast-imports ((path str)) -> (res/Result (list str) str) !fs-ro
+  (if (not (sh/file-p path))
+    (res/Err (cat "missing source file: " path))
+    (let ((pr (res/parse-lisp-result (read-file path))))
+      (if (res/err-p pr)
+        (res/Err (cat "parse-lisp failed on " path ": " (res/err-err pr)))
+        (collect-ast-imports (res/ok-val pr) nil)))))
+
+;; Resolve module name m across search-dirs in order, returning "" when unresolved.
+(def- resolve-mod-in-dirs ((m str) (dirs (list str))) -> str !fs-ro
+  (if (null dirs)
+    ""
+    (let* ((rel (s/replace-all m "." "/"))
+           (cand (cat (car dirs) "/" rel ".aln")))
+      (if (sh/file-p cand) cand (resolve-mod-in-dirs m (cdr dirs))))))
+
+;; Compute full transitive AST import closure failing closed on parse errors or unresolved imports.
+(def- closure-ast-loop ((work (list str)) (dirs (list str)) (seen (map str bool)))
+  -> (res/Result (map str bool) str) !fs-ro
+  (if (null work)
+    (res/Ok seen)
+    (let ((m (car work)))
+      (if (has seen m)
+        (closure-ast-loop (cdr work) dirs seen)
+        (let ((p (resolve-mod-in-dirs m dirs)))
+          (if (fx= (len p) 0)
+            (res/Err (cat "unresolved local import: " m))
+            (let ((ir (file-ast-imports p)))
+              (if (res/err-p ir)
+                (res/Err (res/err-err ir))
+                (closure-ast-loop (append (res/ok-val ir) (cdr work)) dirs (put seen m t))))))))))
+
+;; Gather direct AST imports across root-files, failing closed if any file is missing or unparseable.
+(def- root-files-ast-imports ((files (list str)) (acc (list str))) -> (res/Result (list str) str) !fs-ro
+  (if (null files)
+    (res/Ok acc)
+    (let ((ir (file-ast-imports (car files))))
+      (if (res/err-p ir)
+        ir
+        (root-files-ast-imports (cdr files) (append (res/ok-val ir) acc))))))
+
+;; Audit root-files + full transitive AST closure in search-dirs against forbidden wasm/fixture modules.
+(def- audit-mod-isolation ((root-files (list str)) (dirs (list str))) -> (res/Result (map str bool) str) !fs-ro
+  (let ((ri (root-files-ast-imports root-files nil)))
+    (if (res/err-p ri)
+      (res/Err (res/err-err ri))
+      (let ((cl (closure-ast-loop (res/ok-val ri) dirs (map))))
+        (if (res/err-p cl)
+          cl
+          (let ((m (res/ok-val cl)))
+            (cond
+              ((has m "desktop_wasm") (res/Err "forbidden transitive import: desktop_wasm"))
+              ((has m "os_keystore_fixture") (res/Err "forbidden transitive import: os_keystore_fixture"))
+              ((has m "os_keystore_sim") (res/Err "forbidden transitive import: os_keystore_sim"))
+              (t cl))))))))
+
+;; Run negative AST MOD fixtures: multiline transitive os_keystore_fixture import AND unresolved import MUST fail.
+(def- test-mod-negative-fixtures () -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-mod-neg-XXXXXX") ""))
+         (d (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len d) 0))
+      nil
+      (let* ((f-root (cat d "/root_bad.aln"))
+             (f-help (cat d "/helper_bad.aln"))
+             (f-unres (cat d "/root_unres.aln"))
+             (_1 (write-file f-root "(import\n  helper_bad\n  :as hb)\n(def f () -> i64 1)\n"))
+             (_2 (write-file f-help "(module helper_bad\n  (export g)\n  (import\n    os_keystore_fixture\n    :as ks)\n  (def g () -> i64 1))\n"))
+             (_3 (write-file f-unres "(import\n  nonexistent_local_mod_xyz\n  :as bad)\n(def h () -> i64 1)\n"))
+             (dirs (list d "examples/alien_os/desktop_hw" "lib"))
+             (r-bad (audit-mod-isolation (list f-root) dirs))
+             (r-unr (audit-mod-isolation (list f-unres) dirs))
+             (ok (and (res/err-p r-bad)
+                      (has-sub (res/err-err r-bad) "os_keystore_fixture")
+                      (res/err-p r-unr)
+                      (has-sub (res/err-err r-unr) "unresolved local import"))))
+        (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
+
+;; Group 1: verify Appendix B.5 T3-HW profile pin, AOSP1 cross-check, AST MOD isolation & negative fixtures.
+(def- test-group1-profile-and-mod () -> sym (!io !fs-ro !fs !exec)
+  (let* ((rp (sh/exec-timeout 60 nil
+               (list "build/alien-run" "--lib-dir" "lib"
+                     "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--check-profile")
+               ""))
+         (p-hw (prof/make-uiprofparams 1280 800 40 400 5000 1000 120000 3000 3000 1000 60000 300000 500 2 1 27 6))
+         (plat (prof/make-uiplatform 1 60 2 2147483648))
+         (v-hex (prof/os-ui-aosd1-hex p-hw (prof/os-ui-prof-demo-rows) (prof/os-ui-prof-demo-ceils) plat))
+         (cross-ok (cert/os-ui-cert-cross-ok-p (prof/os-ui-prof-demo-rows)
+                                               (afs/os-prof-alienpic-spaces-t3)
+                                               (afs/os-prof-alienpic-grants)))
+         (files (list "examples/alien_os/desktop_hw/t3_hw_profile_vector.aln"
+                      "examples/alien_os/desktop_hw/build_desktop_hw.aln"
+                      "examples/alien_os/desktop_hw/desktop_hw_runner.aln"))
+         (audit (audit-mod-isolation files (list "examples/alien_os/desktop_hw" "lib")))
+         (neg-ok (test-mod-negative-fixtures))
+         (ok (and (fx= (at rp 0) 0)
+                  (has-sub (at rp 1) "[PASS] profile-vector:")
+                  (res/ok-p v-hex)
+                  (equal (res/ok-val v-hex) "e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec")
+                  cross-ok
+                  (res/ok-p audit)
+                  neg-ok)))
+    (report ok "Group 1 (T3-HW Profile & AST MOD Audit): AOSD1 pin, AOSP1 cross-check, AST closure & multiline negative fixtures"
+            (if ok (cat (sub (res/ok-val v-hex) 0 16) " mods=" (str (map-len (res/ok-val audit))))
+              (cat "rc=" (str (at rp 0)) " audit=" (if (res/err-p audit) (res/err-err audit) "ok")
+                   " neg=" (str neg-ok) " " (s/trim (cat (at rp 1) (at rp 2))))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 2: Pure P6 PPM Parser (CR/VT/FF/Byte-0), CLI Guards & Unsafe Work-Dir
+;; ---------------------------------------------------------------------------
+
+;; Invoke desktop_hw_runner.aln with extra CLI args and return exit code.
+(def- run-runner-rc ((extra (list str))) -> i64 (!fs-ro !exec)
+  (at (sh/exec-timeout 30 nil
+        (append (list "build/alien-run" "--lib-dir" "lib"
+                      "examples/alien_os/desktop_hw/desktop_hw_runner.aln")
+                extra)
+        "")
+      0))
+
+;; Verify strict CLI validation (exit 2) for bad --scenario values, non-KVM + --require-kvm, and unsafe --work-dir.
+(def- test-cli-and-workdir-guards () -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-hw-cli-XXXXXX") ""))
+         (tmp (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len tmp) 0))
+      nil
+      (let* ((real-d (cat tmp "/real"))
+             (link-d (cat tmp "/link"))
+             (ww-d (cat tmp "/ww"))
+             (gw-d (cat tmp "/gw"))
+             (_1 (sh/mkdir-p real-d))
+             (_2 (sh/exec-timeout 10 nil (list "ln" "-s" real-d link-d) ""))
+             (_3 (sh/mkdir-p ww-d))
+             (_4 (sh/exec-timeout 10 nil (list "chmod" "0777" "--" ww-d) ""))
+             (_5 (sh/mkdir-p gw-d))
+             (_6 (sh/exec-timeout 10 nil (list "chmod" "0770" "--" gw-d) ""))
+             (c1 (fx= (run-runner-rc (list "--scenario" "typo" "--require-kvm")) 2))
+             (c2 (fx= (run-runner-rc (list "--scenario" "typo")) 2))
+             (c3 (fx= (run-runner-rc (list "--scenario" "offline" "--require-kvm")) 2))
+             (c4 (fx= (run-runner-rc (list "--check-profile" "--require-kvm")) 2))
+             (c5 (fx= (run-runner-rc (list "--check-ppm" "--require-kvm")) 2))
+             (c6 (fx= (run-runner-rc (list "--verify-ppm" "/dev/null" "--require-kvm")) 2))
+             (w1 (fx= (run-runner-rc (list "--work-dir" link-d "--scenario" "a")) 2))
+             (w2 (fx= (run-runner-rc (list "--work-dir" ww-d "--scenario" "a")) 2))
+             (w3 (fx= (run-runner-rc (list "--work-dir" gw-d "--scenario" "a")) 2)))
+        (progn
+          (sh/exec-timeout 10 nil (list "rm" "-rf" "--" tmp) "")
+          (and c1 c2 c3 c4 c5 c6 w1 w2 w3))))))
+
+;; Group 2: run pure P6 PPM parser (CR/VT/FF/byte-0), strict CLI checks, and unsafe --work-dir guards.
+(def- test-group2-ppm-and-cli () -> sym (!io !fs-ro !fs !exec)
+  (let* ((r (sh/exec-timeout 60 nil
+              (list "build/alien-run" "--lib-dir" "lib"
+                    "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--check-ppm")
+              ""))
+         (ppm-ok (and (fx= (at r 0) 0) (has-sub (at r 1) "[PASS] ppm-verifier:")))
+         (cli-ok (test-cli-and-workdir-guards))
+         (ok (and ppm-ok cli-ok)))
+    (report ok "Group 2 (PPM Verifier & CLI/Work-Dir Guards): CR/VT/FF/byte-0, 8 tamper checks, 6 CLI & 3 work-dir guards"
+            (if ok "" (cat "ppm_ok=" (str ppm-ok) " cli_ok=" (str cli-ok) " " (s/trim (cat (at r 1) (at r 2))))))))
+
+;; ---------------------------------------------------------------------------
+;; Groups 3..6: Live Bare-Metal 1280x800 /dev/kvm Scenarios A, B, C, D
+;; ---------------------------------------------------------------------------
+
+;; Mutate 1 RGB pixel at (x, y) inside a 1280x800 P6 PPM (16-byte header).
+(def- patch-1280x800-px ((raw str) (x i64) (y i64) (r i64) (g i64) (b i64)) -> str
+  (let ((off (fx+ 16 (fx* (fx+ (fx* y 1280) x) 3))))
+    (cat (sub raw 0 off) (bytes-byte r) (bytes-byte g) (bytes-byte b) (sub raw (fx+ off 3) (len raw)))))
+
+;; Build a string of n zero bytes by repeated doubling.
+(def- make-zeros ((acc str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx>= (len acc) n) (sub acc 0 n))
+    (t (make-zeros (cat acc acc) n))))
+
+;; Tamper checks on a real guest-captured 1280x800 unlocked PPM: 1-px strip flip AND blanked app area MUST FAIL.
+(def- test-1280x800-unlocked-tamper ((work str) (ppm-raw str)) -> bool (!fs-ro !fs !exec)
+  (let* ((orig-p (cat work "/tamper_a_orig.ppm"))
+         (strip-p (cat work "/tamper_a_strip1px.ppm"))
+         (blank-p (cat work "/tamper_a_blank_app.ppm"))
+         (_0 (write-file orig-p ppm-raw))
+         ;; Flip 1 pixel inside 1280x40 TCB strip at (100, 10).
+         (_1 (write-file strip-p (patch-1280x800-px ppm-raw 100 10 255 0 0)))
+         ;; Blank entire app region [0, 1280) x [40, 800) on an unlocked frame.
+         (strip-bytes (fx+ 16 (fx* (fx* 1280 40) 3)))
+         (app-zeros (make-zeros (bytes-byte 0) (fx* (fx* 1280 760) 3)))
+         (_2 (write-file blank-p (cat (sub ppm-raw 0 strip-bytes) app-zeros)))
+         (r-orig (sh/exec-timeout 30 nil
+                   (list "build/alien-run" "--lib-dir" "lib"
+                         "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--verify-ppm" orig-p)
+                   ""))
+         (r-strip (sh/exec-timeout 30 nil
+                    (list "build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--verify-ppm" strip-p)
+                    ""))
+         (r-blank (sh/exec-timeout 30 nil
+                    (list "build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--verify-ppm" blank-p)
+                    "")))
+    (and (fx= (at r-orig 0) 0)
+         (has-sub (at r-orig 1) "[PASS] verify-ppm: 1280x800 UNLOCKED-A")
+         (not (fx= (at r-strip 0) 0))
+         (not (fx= (at r-blank 0) 0)))))
+
+;; Tamper checks on a real guest-captured 1280x800 locked PPM: 1 leaked pixel at corner (1279, 799) MUST FAIL.
+(def- test-1280x800-locked-tamper ((work str) (lock-raw str)) -> bool (!fs-ro !fs !exec)
+  (let* ((orig-p (cat work "/tamper_c_orig.ppm"))
+         (leak-p (cat work "/tamper_c_leak1px.ppm"))
+         (_0 (write-file orig-p lock-raw))
+         (_1 (write-file leak-p (patch-1280x800-px lock-raw 1279 799 1 0 0)))
+         (r-orig (sh/exec-timeout 30 nil
+                   (list "build/alien-run" "--lib-dir" "lib"
+                         "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--verify-ppm" orig-p)
+                   ""))
+         (r-leak (sh/exec-timeout 30 nil
+                   (list "build/alien-run" "--lib-dir" "lib"
+                         "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--verify-ppm" leak-p)
+                   "")))
+    (and (fx= (at r-orig 0) 0)
+         (has-sub (at r-orig 1) "[PASS] verify-ppm: 1280x800 LOCKED-C")
+         (not (fx= (at r-leak 0) 0)))))
+
+;; Flip 1 byte at offset 0 of file path.
+(def- tamper-first-byte ((path str)) -> bool (!fs-ro !fs)
+  (let ((b (read-file path)))
+    (if (fx= (len b) 0)
+      nil
+      (progn
+        (write-file path (cat (bytes-byte (fxxor (byte b 0) 255)) (sub b 1 (len b))))
+        t))))
+
+;; Negative authentication tests: tampered desktop_hw_vmm and desktop_hw_guest.elf MUST fail closed before exec.
+(def- test-manifest-binary-auth ((work str)) -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-auth-neg-XXXXXX") ""))
+         (d (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len d) 0))
+      nil
+      (let* ((_ch (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) ""))
+             (_cp (sh/exec-timeout 20 nil
+                    (list "cp"
+                          (cat work "/desktop_hw_vmm")
+                          (cat work "/desktop_hw_guest.elf")
+                          (cat work "/desktop_hw_manifest.sexp")
+                          d)
+                    ""))
+             (orig-vmm (read-file (cat d "/desktop_hw_vmm")))
+             (_t1 (tamper-first-byte (cat d "/desktop_hw_vmm")))
+             (r-vmm (sh/exec-timeout 30 nil
+                      (list "build/alien-run" "--lib-dir" "lib"
+                            "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                            "--work-dir" d "--scenario" "a" "--require-kvm")
+                      ""))
+             (_r1 (write-file (cat d "/desktop_hw_vmm") orig-vmm))
+             (_t2 (tamper-first-byte (cat d "/desktop_hw_guest.elf")))
+             (r-chk (sh/exec-timeout 30 nil
+                      (list "build/alien-run" "--lib-dir" "lib"
+                            "examples/alien_os/desktop_hw/build_desktop_hw.aln" "--check-only" d)
+                      ""))
+             (r-gst (sh/exec-timeout 30 nil
+                      (list "build/alien-run" "--lib-dir" "lib"
+                            "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                            "--work-dir" d "--scenario" "a" "--require-kvm")
+                      ""))
+             (ok (and (not (fx= (at r-vmm 0) 0))
+                      (has-sub (at r-vmm 2) "SHA-256 mismatch")
+                      (not (fx= (at r-chk 0) 0))
+                      (not (fx= (at r-gst 0) 0))
+                      (has-sub (at r-gst 2) "SHA-256 mismatch"))))
+        (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
+
+;; Negative stale-PPM rejection test: authenticated stub desktop_hw_vmm succeeds without writing --scanout-ppm
+;; while a valid pre-planted PPM sits in work/; runner MUST fail and NEVER reuse stale PPM.
+(def- test-stale-ppm-rejected ((ppm-raw str)) -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-stale-ppm-XXXXXX") ""))
+         (d (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len d) 0))
+      nil
+      (let* ((_ch (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) ""))
+             (stub-path (cat d "/desktop_hw_vmm"))
+             (stub-sh (cat "#!/bin/sh\n"
+                           "printf 'DESKTOP_HW_BOOT mode=1280x800 scenario=1\\n'\n"
+                           "printf 'DESKTOP_HW_SCEN_A ok=1 w=1280 h=800 strip_fnv=1170699308421657 app_nonblack=972800 flushes=1\\n'\n"
+                           "printf 'DESKTOP_HW_OK\\n'\n"
+                           "exit 0\n"))
+             (_ws (write-file stub-path stub-sh))
+             (_cx (sh/exec-timeout 10 nil (list "chmod" "0700" "--" stub-path) ""))
+             (_wg (write-file (cat d "/desktop_hw_guest.elf") "stub-guest"))
+             (_wp (write-file (cat d "/scen_a_1280x800.ppm") ppm-raw))
+             (h-vmm (file-sha256-hex stub-path))
+             (h-gst (file-sha256-hex (cat d "/desktop_hw_guest.elf")))
+             (man (cat "(desktop-hw-manifest\n"
+                       "  (version 3)\n"
+                       "  (image_kind \"bare_metal_t3_hw_1280x800\")\n"
+                       "  (t3_hw_profile_aosd1 \"e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec\")\n"
+                       "  (vmm_sha256 \"" h-vmm "\")\n"
+                       "  (guest_sha256 \"" h-gst "\")\n"
+                       "  (artifacts\n"
+                       "    (\"desktop_hw_vmm\" 1 \"" h-vmm "\")\n"
+                       "    (\"desktop_hw_guest.elf\" 1 \"" h-gst "\")\n"
+                       "  ))\n"))
+             (_wm (write-file (cat d "/desktop_hw_manifest.sexp") man))
+             (r (sh/exec-timeout 30 nil
+                  (list "build/alien-run" "--lib-dir" "lib"
+                        "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                        "--work-dir" d "--scenario" "a" "--require-kvm")
+                  ""))
+             (ok (and (not (fx= (at r 0) 0))
+                      (has-sub (at r 2) "ppm_fresh=nil"))))
+        (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
+
+;; Verify desktop_hw_manifest.sexp records bare_metal_t3_hw_1280x800, T3-HW profile digest, vmm_sha256, guest_sha256.
+(def- manifest-honest-p ((work str)) -> bool !fs-ro
+  (let ((mp (cat work "/desktop_hw_manifest.sexp")))
+    (if (not (sh/file-p mp))
+      nil
+      (let ((txt (read-file mp)))
+        (and (has-sub txt "(image_kind \"bare_metal_t3_hw_1280x800\")")
+             (has-sub txt "(virtio_gpu_mode 1280 800 760)")
+             (has-sub txt "(t3_hw_profile_aosd1 \"e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec\")")
+             (has-sub txt (cat "(vmm_sha256 \"" (file-sha256-hex (cat work "/desktop_hw_vmm")) "\")"))
+             (has-sub txt (cat "(guest_sha256 \"" (file-sha256-hex (cat work "/desktop_hw_guest.elf")) "\")")))))))
+
+;; Extract whitespace-delimited value after "key=" from text, or "" if absent.
+(def- extract-kv-val ((txt str) (key str)) -> str
+  (let* ((pat (cat key "="))
+         (pos (string-find txt pat 0)))
+    (if (fx< pos 0)
+      ""
+      (let* ((st (fx+ pos (len pat)))
+             (rest (sub txt st (len txt)))
+             (sp (string-find rest " " 0))
+             (nl (string-find rest "\n" 0))
+             (end (cond
+                    ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl))
+                    ((fx>= sp 0) sp)
+                    ((fx>= nl 0) nl)
+                    (t (len rest)))))
+        (sub rest 0 end)))))
+
+;; True when any disassembled instruction line in lines references xmm or ymm registers.
+(def- disasm-lines-have-simd-p ((lines (list str))) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (fx>= (string-find ln "\t" 0) 0)
+               (or (fx>= (string-find ln "xmm" 0) 0)
+                   (fx>= (string-find ln "ymm" 0) 0)
+                   (fx>= (string-find ln "XMM" 0) 0)
+                   (fx>= (string-find ln "YMM" 0) 0)))
+        t
+        (disasm-lines-have-simd-p (cdr lines))))))
+
+;; Verify desktop_hw_guest.elf contains zero xmm/ymm SSE/AVX instructions via objdump -d (passes if objdump absent).
+(def- test-elf-no-sse ((work str)) -> bool (!fs-ro !exec)
+  (if (not (sh/which "objdump"))
+    t
+    (let ((r (sh/exec-timeout 30 nil
+               (list "objdump" "-d" "--no-show-raw-insn" "--" (cat work "/desktop_hw_guest.elf")) "")))
+      (and (fx= (at r 0) 0)
+           (not (disasm-lines-have-simd-p (s/split-lines (at r 1))))))))
+
+;; Verify --pin-vmm-sha256 rejects a co-tampered VMM + manifest pair whose internal SHA-256s match each other.
+(def- test-pin-vmm-rejects-co-tampered ((work str) (pin-vmm str) (pin-gst str)) -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-pin-neg-XXXXXX") ""))
+         (d (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len d) 0))
+      nil
+      (let* ((_ch (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) ""))
+             (_cp (sh/exec-timeout 20 nil
+                    (list "cp" (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") d) ""))
+             (_tm (tamper-first-byte (cat d "/desktop_hw_vmm")))
+             (bad-vmm-h (file-sha256-hex (cat d "/desktop_hw_vmm")))
+             (gst-h (file-sha256-hex (cat d "/desktop_hw_guest.elf")))
+             (man (cat "(desktop-hw-manifest\n"
+                       "  (version 3)\n"
+                       "  (image_kind \"bare_metal_t3_hw_1280x800\")\n"
+                       "  (t3_hw_profile_aosd1 \"e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec\")\n"
+                       "  (vmm_sha256 \"" bad-vmm-h "\")\n"
+                       "  (guest_sha256 \"" gst-h "\")\n"
+                       "  (artifacts\n"
+                       "    (\"desktop_hw_vmm\" 1 \"" bad-vmm-h "\")\n"
+                       "    (\"desktop_hw_guest.elf\" 1 \"" gst-h "\")\n"
+                       "  ))\n"))
+             (_wm (write-file (cat d "/desktop_hw_manifest.sexp") man))
+             (r (sh/exec-timeout 30 nil
+                  (list "build/alien-run" "--lib-dir" "lib"
+                        "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                        "--work-dir" d "--pin-vmm-sha256" pin-vmm "--pin-guest-sha256" pin-gst
+                        "--scenario" "a" "--require-kvm")
+                  ""))
+             (ok (and (not (fx= (at r 0) 0))
+                      (has-sub (at r 2) "external --pin-vmm-sha256 mismatch"))))
+        (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
+
+;; Verify Scenario D rejects a 65-byte passphrase (> 64-byte buffer) with reason=overflow and never truncates.
+(def- test-scen-d-pass-overflow ((work str)) -> bool (!fs-ro !fs !exec)
+  (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-ovf-d-XXXXXX") ""))
+         (d (s/trim (at rt 1))))
+    (if (or (not (fx= (at rt 0) 0)) (fx= (len d) 0))
+      nil
+      (let* ((_ch (sh/exec-timeout 10 nil (list "chmod" "0700" "--" d) ""))
+             (flp (cat d "/floor.bin"))
+             (hdr (cat "AOSF" (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+             (crc (bytes-crc32c hdr 0 8))
+             (_wf (write-file flp (cat hdr
+                                       (bytes-byte (fxand crc 255))
+                                       (bytes-byte (fxand (fxshr crc 8) 255))
+                                       (bytes-byte (fxand (fxshr crc 16) 255))
+                                       (bytes-byte (fxand (fxshr crc 24) 255)))))
+             (pass65 (cat "alien-hw-unlock"
+                          "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"))
+             (r (sh/exec-timeout 30 nil
+                  (list (cat work "/desktop_hw_vmm")
+                        "--kernel" (cat work "/desktop_hw_guest.elf")
+                        "--scenario" "d" "--floor-file" flp "--require-floor"
+                        "--passphrase-attempt" (cat pass65 ":300"))
+                  ""))
+             (out (at r 1))
+             (ok (and (fx= (len pass65) 65)
+                      (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_UNLOCK_REJECT attempt=1 reason=overflow")
+                      (has-sub out "DESKTOP_HW_SCEN_D ok=0")
+                      (has-sub out "unlocked=0"))))
+        (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
+
+;; Run live /dev/kvm Groups 7 & 8 (Scenario E Ring-3 CR3 #PF + TPM 2.0 NV rollback, Scenario F Root 7 pointer).
+(def- test-groups78-live-kvm ((work str) (ppm-dir str) (pin-args (list str))) -> (list sym) (!io !fs-ro !fs !exec)
+  (let* ((re (sh/exec-timeout 60 nil
+               (append (list "build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                             "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "e" "--require-kvm")
+                       pin-args)
+               ""))
+         (ppm-e (if (sh/file-p (cat ppm-dir "/scenario_e_rogue_1280x800.ppm"))
+                  (read-file (cat ppm-dir "/scenario_e_rogue_1280x800.ppm")) ""))
+         (ok-e (and (fx= (at re 0) 0)
+                    (has-sub (at re 1) "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                    (has-sub (at re 1) "cr2=0x01000000,0xFED40000")
+                    (has-sub (at re 1) "ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(")
+                    (has-sub (at re 1) "strip_fnv=1170699308421657 (0 B altered)")
+                    (has-sub (at re 1) "TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK")
+                    (has-sub (at re 1) "missing_nv=TPM_NV_MISSING replay_nv=TPM_NV_REPLAY corrupt_nv_reject=OK")
+                    (fx= (len ppm-e) 3072016)))
+         (st-e (report ok-e "Group 7 (KVM Scenario E): Ring-3 #PF/#SS/DF=0/dom-iso/clip/LAPIC-preempt & TPM 2.0 NV missing/replay/rollback"
+                       (if ok-e "cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32 tpm_nv=1->2 missing/replay/rollback=OK"
+                         (cat "rc=" (str (at re 0)) " " (s/trim (cat (at re 1) (at re 2)))))))
+         (rf (sh/exec-timeout 60 nil
+               (append (list "build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                             "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "f" "--require-kvm")
+                       pin-args)
+               ""))
+         (ppm-f (if (sh/file-p (cat ppm-dir "/scenario_f_ptr_locked_1280x800.ppm"))
+                  (read-file (cat ppm-dir "/scenario_f_ptr_locked_1280x800.ppm")) ""))
+         (ok-f (and (fx= (at rf 0) 0)
+                    (has-sub (at rf 1) "[PASS] Scenario F [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                    (has-sub (at rf 1) "clicks=8/8 (display=3 owner=1 drop=4)")
+                    (has-sub (at rf 1) "[BRIDGE-DIFF: os_ui_access Root 7] 100% parity")
+                    (has-sub (at rf 1) "strip_fnv=375728849693417")
+                    (fx= (len ppm-f) 3072016)))
+         (st-f (report ok-f "Group 8 (KVM Scenario F): live VirtIO-Input pointer + click hit-test confinement & Root 7 parity"
+                       (if ok-f "clicks=8/8 display=3 owner=1 drop=4 root7_parity=100% strip_fnv=375728849693417"
+                         (cat "rc=" (str (at rf 0)) " " (s/trim (cat (at rf 1) (at rf 2))))))))
+    (list st-e st-f)))
+
+;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A..F + regressions (Groups 3..8).
+(def- test-groups3456-live-kvm ((work str)) -> (list sym) (!io !fs-ro !fs !exec)
+  (let* ((rb (sh/exec-timeout 120 nil
+               (list "build/alien-run" "--lib-dir" "lib"
+                     "examples/alien_os/desktop_hw/build_desktop_hw.aln" work)
+               ""))
+         (rc-chk (if (fx= (at rb 0) 0)
+                   (sh/exec-timeout 60 nil
+                     (list "build/alien-run" "--lib-dir" "lib"
+                           "examples/alien_os/desktop_hw/build_desktop_hw.aln" "--check-only" work)
+                     "")
+                   (vec 1 "" "skipped")))
+         (pin-vmm (extract-kv-val (at rb 1) "vmm_sha256"))
+         (pin-gst (extract-kv-val (at rb 1) "guest_sha256"))
+         (build-ok (and (fx= (at rb 0) 0) (fx= (at rc-chk 0) 0)
+                        (has-sub (at rb 1) "image_kind=bare_metal_t3_hw_1280x800")
+                        (fx= (len pin-vmm) 64) (fx= (len pin-gst) 64)
+                        (manifest-honest-p work))))
+    (if (not build-ok)
+      (list (report nil "Group 3 (KVM Scenario A): build_desktop_hw.aln failed"
+                    (cat "rc=" (str (at rb 0)) " " (s/trim (cat (at rb 1) (at rb 2)))))
+            (report nil "Group 4 (KVM Scenario B): skipped due to build failure" "")
+            (report nil "Group 5 (KVM Scenario C): skipped due to build failure" "")
+            (report nil "Group 6 (KVM Scenario D): skipped due to build failure" "")
+            (report nil "Group 7 (KVM Scenario E): skipped due to build failure" "")
+            (report nil "Group 8 (KVM Scenario F): skipped due to build failure" ""))
+      (let* ((ppm-dir (cat work "/saved_ppms"))
+             (pin-args (list "--pin-vmm-sha256" pin-vmm "--pin-guest-sha256" pin-gst))
+             (no-sse-ok (test-elf-no-sse work))
+             (ra (sh/exec-timeout 60 nil
+                   (append (list "build/alien-run" "--lib-dir" "lib"
+                                 "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                                 "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "a" "--require-kvm")
+                           pin-args)
+                   ""))
+             (ppm-a (if (sh/file-p (cat ppm-dir "/scenario_a_1280x800.ppm"))
+                      (read-file (cat ppm-dir "/scenario_a_1280x800.ppm")) ""))
+             (a-live-ok (and (fx= (at ra 0) 0)
+                             (has-sub (at ra 1) "[PASS] Scenario A [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                             (has-sub (at ra 1) "strip_fnv=1170699308421657")
+                             (fx= (len ppm-a) 3072016)
+                             (equal (sub ppm-a 0 16) "P6\n1280 800\n255\n")))
+             (tamper-a-ok (if a-live-ok (test-1280x800-unlocked-tamper work ppm-a) nil))
+             (auth-ok (if a-live-ok (and (test-manifest-binary-auth work)
+                                         (test-pin-vmm-rejects-co-tampered work pin-vmm pin-gst)) nil))
+             (stale-ok (if a-live-ok (test-stale-ppm-rejected ppm-a) nil))
+             (ok-a (and no-sse-ok a-live-ok tamper-a-ok auth-ok stale-ok))
+             (st-a (report ok-a "Group 3 (KVM Scenario A + Regressions): 0-SSE ELF, live 1280x800 strip, tamper, binary+pin auth & stale-PPM"
+                           (if ok-a "sse=0 ppm=3072016 B strip_fnv=1170699308421657 tamper=OK auth+pin=OK stale=OK"
+                             (cat "sse=" (str no-sse-ok) " live=" (str a-live-ok) " tamper=" (str tamper-a-ok)
+                                  " auth=" (str auth-ok) " stale=" (str stale-ok)
+                                  " rc=" (str (at ra 0)) " " (s/trim (cat (at ra 1) (at ra 2)))))))
+             (rb2 (sh/exec-timeout 60 nil
+                    (append (list "build/alien-run" "--lib-dir" "lib"
+                                  "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                                  "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "b" "--require-kvm")
+                            pin-args)
+                    ""))
+             (ok-b (and (fx= (at rb2 0) 0)
+                        (has-sub (at rb2 1) "[PASS] Scenario B [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                        (has-sub (at rb2 1) "premature-enter(140ms) rejected")
+                        (has-sub (at rb2 1) "post-400ms(440ms) ALLOW committed")
+                        (has-sub (at rb2 1) "strip_fnv=2374355733402381")
+                        (has-sub (at rb2 1) "[BRIDGE-DIFF: os_ui_hw P7 (exact event-list parity + tab-50ms + lone-enter)] OK")))
+             (st-b (report ok-b "Group 4 (KVM Scenario B): live VirtIO-Input 400ms quiet-window + exact event-list & negative P7 parity"
+                           (if ok-b "reject=140ms allow=440ms tab-50ms=REJ lone-enter=REJ strip_fnv=2374355733402381"
+                             (cat "rc=" (str (at rb2 0)) " " (s/trim (cat (at rb2 1) (at rb2 2)))))))
+             (rc2 (sh/exec-timeout 60 nil
+                    (append (list "build/alien-run" "--lib-dir" "lib"
+                                  "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                                  "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "c" "--require-kvm")
+                            pin-args)
+                    ""))
+             (ppm-c (if (sh/file-p (cat ppm-dir "/scenario_c_locked_1280x800.ppm"))
+                      (read-file (cat ppm-dir "/scenario_c_locked_1280x800.ppm")) ""))
+             (c-live-ok (and (fx= (at rc2 0) 0)
+                             (has-sub (at rc2 1) "[PASS] Scenario C [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                             (has-sub (at rc2 1) "wctr=1->2")
+                             (has-sub (at rc2 1) "rollback_rejects=2")
+                             (has-sub (at rc2 1) "blanked=972800/972800 px")
+                             (has-sub (at rc2 1) "strip_fnv=375728849693417")
+                             (fx= (len ppm-c) 3072016)))
+             (tamper-c-ok (if c-live-ok (test-1280x800-locked-tamper work ppm-c) nil))
+             (ok-c (and c-live-ok tamper-c-ok))
+             (st-c (report ok-c "Group 5 (KVM Scenario C): live SAK->P8 wctr anti-rollback + 100% 972,800-px blanking + corner tamper"
+                           (if ok-c "wctr=1->2 rb_rejects=2 blanked=972800/972800 corner_tamper=OK"
+                             (cat "live=" (str c-live-ok) " tamper=" (str tamper-c-ok)
+                                  " rc=" (str (at rc2 0)) " " (s/trim (cat (at rc2 1) (at rc2 2)))))))
+             (rd2 (sh/exec-timeout 60 nil
+                    (append (list "build/alien-run" "--lib-dir" "lib"
+                                  "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                                  "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "d" "--require-kvm")
+                            pin-args)
+                    ""))
+             (ovf-d-ok (test-scen-d-pass-overflow work))
+             (roff (sh/exec-timeout 60 nil
+                     (list "build/alien-run" "--lib-dir" "lib"
+                           "examples/alien_os/desktop_hw/desktop_hw_runner.aln" "--scenario" "offline")
+                     ""))
+             (ok-d (and (fx= (at rd2 0) 0)
+                        (has-sub (at rd2 1) "[PASS] Scenario D [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                        (has-sub (at rd2 1) "wrong passphrase rejected")
+                        (has-sub (at rd2 1) "strip_fnv=3644438029601")
+                        ovf-d-ok
+                        (fx= (at roff 0) 0)
+                        (has-sub (at roff 1) "[PASS] Offline C")
+                        (has-sub (at roff 1) "[PASS] Offline D")))
+             (st-d (report ok-d "Group 6 (KVM Scenario D + Overflow + Offline): passphrase unlock, 65B overflow reject, P3 custody & P6 LED"
+                           (if ok-d "wrong_reject=1 overflow_65B=REJ unlocked=1 strip_fnv=3644438029601 offline=OK"
+                             (cat "rc=" (str (at rd2 0)) " ovf=" (str ovf-d-ok) " off_rc=" (str (at roff 0)) " "
+                                  (s/trim (cat (at rd2 1) (at rd2 2)))))))
+             (st78 (test-groups78-live-kvm work ppm-dir pin-args)))
+        (append (list st-a st-b st-c st-d) st78)))))
+
+;; ---------------------------------------------------------------------------
+;; CLI Parsing & Main
+;; ---------------------------------------------------------------------------
+
+;; Parse --require-kvm and optional --work-dir DIR from argv.
+(def- parse-args ((args (list str)) (req-kvm bool) (work str)) -> (vec any)
+  (cond
+    ((null args) (vec req-kvm work ""))
+    ((equal (car args) "--require-kvm") (parse-args (cdr args) t work))
+    ((and (equal (car args) "--work-dir") (pairp (cdr args)))
+     (parse-args (cddr args) req-kvm (cadr args)))
+    (t (vec nil "" (cat "unknown argument: " (car args))))))
+
+;; Print summary and return 0 on zero failures (and zero skips under --require-kvm).
+(def- summarize ((st (list sym)) (req-kvm bool)) -> i64 !io
+  (let ((np (tally st 'pass)) (nf (tally st 'fail)) (ns (tally st 'skip)))
+    (print (cat "DESKTOP-HW-KVM-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)))
+    (if (and (fx> np 0) (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1)))
+
+;; Execute Groups 3..6 in a private 0700 mktemp directory or user-supplied directory outside build/.
+(def- run-kvm-groups ((user-work str) (req-kvm bool)) -> (list sym) (!io !fs-ro !fs !exec)
+  (let ((missing (kvm-prereq-missing)))
+    (cond
+      ((fx> (len missing) 0)
+       (if req-kvm
+         (list (report nil "run_os_desktop_hw_kvm_test (KVM)" (cat missing " (--require-kvm)")))
+         (list (skip "run_os_desktop_hw_kvm_test (KVM)" missing))))
+      ((fx> (len user-work) 0)
+       (progn
+         (sh/mkdir-p user-work)
+         (sh/exec-timeout 10 nil (list "chmod" "0700" "--" user-work) "")
+         (test-groups3456-live-kvm user-work)))
+      (t
+       (let* ((rt (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-desktop-hw-test-XXXXXX") ""))
+              (work (s/trim (at rt 1))))
+         (if (or (not (fx= (at rt 0) 0)) (fx= (len work) 0))
+           (list (report nil "run_os_desktop_hw_kvm_test (KVM)" "mktemp failed"))
+           (progn
+             (sh/exec-timeout 10 nil (list "chmod" "0700" "--" work) "")
+             (let ((res (test-groups3456-live-kvm work)))
+               (progn (sh/exec-timeout 20 nil (list "rm" "-rf" "--" work) "") res)))))))))
+
+;; CLI entry point for the bare-metal 1280x800 KVM desktop test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((parsed (parse-args (cdr (sys-argv)) nil ""))
+         (req-kvm (at parsed 0))
+         (user-work (at parsed 1))
+         (perr (at parsed 2)))
+    (if (fx> (len perr) 0)
+      (progn (print-err (cat "usage: run_os_desktop_hw_kvm_test.aln [--require-kvm] [--work-dir DIR] (" perr ")")) 2)
+      (let* ((st1 (test-group1-profile-and-mod))
+             (st2 (test-group2-ppm-and-cli))
+             (st3456 (run-kvm-groups user-work req-kvm)))
+        (summarize (append (list st1 st2) st3456) req-kvm)))))

@@ -1,0 +1,72 @@
+;;; Round-50 xml regressions. XML 1.0 Fifth Edition section 2.8 defines VersionNum as '1.' [0-9]+ and has a 1.0
+;;; processor read every 1.x document as 1.0, so version='1.1' and '1.00' parse while '2.0' or '1.' do not. Each
+;;; attribute also draws on the shared max-nodes budget, so the per-element max-attrs ceiling cannot multiply into an
+;;; unbounded attribute DOM (64 MiB of 256-attribute elements used to build 11M attributes in 1.1 GB and 5 s).
+(import xml :as xml)
+(import result :as res)
+
+;; Build repeated text in logarithmic construction depth.
+(def- rep ((s str) (n i64)) -> str
+  (cond ((fx= n 0) "") ((fx= n 1) s)
+    (t (let ((half (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat half half) (cat half half s))))))
+
+;; Require a clean error with the XML prefix and the expected diagnostic fragment.
+(def- rejects ((r (res/Result xml/XmlDoc str)) (part str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err msg) (and (string-eq-at msg 0 "xml: ") (fx>= (string-find msg part 0) 0)))))
+
+;; Parse a declaration carrying the quoted version text and require the declaration-free canonical root.
+(def- version-ok ((decl str)) -> bool
+  (match (xml/xml-parse (cat "<?xml version=" decl "?><a/>"))
+    ((res/Err _) nil)
+    ((res/Ok doc) (match (xml/xml-format doc) ((res/Ok out) (equal out "<a/>")) ((res/Err _) nil)))))
+
+;; Every quoted text in xs must be rejected as a malformed XML declaration.
+(def- version-bad-all ((xs (list str))) -> bool
+  (or (null xs)
+    (and (rejects (xml/xml-parse (cat "<?xml version=" (car xs) "?><a/>")) "invalid XML declaration")
+      (version-bad-all (cdr xs)))))
+
+;; VersionNum accepts any digit run after '1.' with either quote; anything else stays malformed.
+(def- version-tests () -> bool
+  (and (version-ok "'1.0'") (version-ok "'1.1'") (version-ok "\"1.00\"") (version-ok "'1.9'")
+    (version-ok (cat "'1." (rep "7" 4096) "'"))
+    (version-ok "'1.1' encoding='UTF-8' standalone='no'") (version-ok "\"1.10\"  standalone = \"yes\" ")
+    (version-bad-all
+      (list "'2.0'" "'1.'" "'1'" "'.1'" "'1.0a'" "'1.x'" "'01.0'" "' 1.0'" "'1.0 '" "'1.1\"" "'1,0'" "'1.0" "''"
+        "'1.-1'" "'1.+1'" "'1.0'encoding='UTF-8'" "'1.1' encoding='utf8'"))))
+
+;; One element, an attribute or text each consume one node; the budget is inclusive.
+(def- attr-budget-tests () -> bool
+  (and (res/ok-p (xml/xml-parse-opts "<a x='1' y='2'/>" (xml/xml-opts 90 8 3 8 t t t)))
+    (rejects (xml/xml-parse-opts "<a x='1' y='2'/>" (xml/xml-opts 90 8 2 8 t t t)) "max-nodes")
+    (res/ok-p (xml/xml-parse-opts "<a/>" (xml/xml-opts 90 8 1 8 t t t)))
+    (rejects (xml/xml-parse-opts "<a x=''/>" (xml/xml-opts 90 8 1 8 t t t)) "max-nodes")
+    (rejects (xml/xml-parse-opts "<a x=''/>" (xml/xml-opts 90 8 1 0 t t t)) "max-attrs")
+    (res/ok-p (xml/xml-parse-opts "<r k=''><e a=''/>x</r>" (xml/xml-opts 90 8 5 8 t t t)))
+    (rejects (xml/xml-parse-opts "<r k=''><e a=''/>x</r>" (xml/xml-opts 90 8 4 8 t t t)) "max-nodes")))
+
+;; Name the k-th of 256 distinct two-letter attributes.
+(def- attr-name ((k i64)) -> str
+  (cat (bytes-byte (fx+ 97 (fx/ k 26))) (bytes-byte (fx+ 97 (fxmod k 26)))))
+
+;; Join 256 distinct empty attributes for one element.
+(def- attrs256 ((k i64) (acc (list str))) -> str
+  (if (fx= k 256) (string-join (reverse acc) "") (attrs256 (fx+ k 1) (cons (cat " " (attr-name k) "=''") acc))))
+
+;; The default 500,000-node ceiling now covers attributes: exactly 500,000 objects parse, one more is rejected, and
+;; 2,000 elements of 256 attributes each (512,000 attributes, about 3 MB) no longer build a DOM.
+(def- hard-attr-tests () -> bool
+  (let ((wide (cat "<e" (attrs256 0 nil) "/>")))
+    (and (res/ok-p (xml/xml-parse (cat "<r k=''>" (rep "<e a=''/>" 249999) "</r>")))
+      (rejects (xml/xml-parse (cat "<r k='' l=''>" (rep "<e a=''/>" 249999) "</r>")) "max-nodes")
+      (rejects (xml/xml-parse (cat "<r>" (rep wide 2000) "</r>")) "max-nodes")
+      (res/ok-p (xml/xml-parse (cat "<r>" (rep wide 1900) "</r>"))))))
+
+;; Report the first failing group; success carries the shared ALL_TESTS_PASSED marker the AArch64 runner expects.
+(def main () -> str
+  (cond ((not (version-tests)) "FAIL: XML VersionNum 1.x")
+    ((not (attr-budget-tests)) "FAIL: XML attribute node budget")
+    ((not (hard-attr-tests)) "FAIL: XML default attribute ceiling")
+    (t "XML_R50_OK ALL_TESTS_PASSED")))

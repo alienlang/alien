@@ -1,0 +1,147 @@
+;;; tests/browser/test_browser_net_live.aln -- Security & fail-closed unit tests for browser.net_live
+;;; Exercises site-pool lifecycle, accept header, SSRF/private-IP blocking, scheme checks, and H3 pin checks offline.
+
+(import result :as res)
+(import str :as s)
+(import acr_http :as http)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.net_cache :as nc)
+(import browser.net_live :as nl)
+
+;; Assert predicate holds or raise descriptive error.
+(def- assert-true ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_browser_net_live FAIL: " msg))))
+
+;; Assert a Result is Err and its message contains exact error code substr.
+(def- (assert-err-has v) ((r (res/Result v str)) (needle str) (msg str)) -> bool
+  (match r
+    ((res/Ok _) (assert-true nil (cat msg " (unexpected Ok)")))
+    ((res/Err e) (assert-true (s/contains e needle) (cat msg ": got " e)))))
+
+;; True when request header map carries any case-insensitive `if-none-match` header.
+(def- has-inm-hdr? ((hm any) (ks (list str))) -> bool
+  (cond
+    ((null ks) nil)
+    ((equal (bytes-ascii-downcase (car ks)) "if-none-match") t)
+    (t (has-inm-hdr? hm (cdr ks)))))
+
+;; Verify same-origin redirects strip target-specific `If-None-Match` (RFC 9110 §15.4) so `/dst` never gets `/src`'s ETag.
+(def- test-same-origin-redirect-strips-inm ((limits lim/BrowserLimits)) -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((handler
+           (lambda (req)
+             (let ((rpath (get req (quote :path)))
+                   (rhm (get req (quote :headers))))
+               (cond
+                 ((equal rpath "/src")
+                  (http/acr-http-response 302 (map "Location" "/dst") ""))
+                 ((and (mapp rhm) (has-inm-hdr? rhm (map-keys rhm)))
+                  (http/acr-http-response 304 (map) ""))
+                 (t
+                  (http/acr-http-response 200 (map "Content-Type" "text/plain") "FRESH-DST"))))))
+         (srv (http/acr-http-listen 0 handler)))
+    (if (null srv)
+      (assert-true nil "acr-http-listen failed for redirect If-None-Match check")
+      (let* ((port (http/acr-http-port srv))
+             (url (cat "http://127.0.0.1:" (str port) "/src"))
+             (orig (u/make-origin (vs/SCHEME-HTTP) "http" "127.0.0.1" port nil))
+             (acc (nl/net-live-accept-header))
+             (c0 (nc/http-cache-put (nc/http-cache-new 8 65536) orig url acc 200 "text/plain" "\"v1-src\"" "max-age=1" "STALE-SRC" 0))
+             (r (nl/net-live-fetch-cached url orig c0 (nc/cookie-jar-new) 5000 (u/url-dev-policy) limits 3000))
+             (_ (http/acr-http-stop srv)))
+        (match r
+          ((res/Err e) (assert-true nil (cat "same-origin redirect cached fetch failed: " e)))
+          ((res/Ok out)
+           (let ((resp (nl/cachedfetchoutcome-resp out)))
+             (assert-true (fx= (nl/livefetchresp-status resp) 200)
+               (cat "expected 200 after stripping If-None-Match on same-origin redirect, got " (str (nl/livefetchresp-status resp))))
+             (assert-true (equal (nl/livefetchresp-body resp) "FRESH-DST")
+               (cat "expected FRESH-DST body, got " (nl/livefetchresp-body resp)))
+             (assert-true (not (nl/cachedfetchoutcome-from-cache out)) "redirected response must not reuse stale /src entry"))))))))
+
+;; Verify net-live-fetch-verified evicts a stale cached entry when a live response carries Cache-Control: no-store
+;; (including when Vary: * is also present).
+(def- test-verified-no-store-evicts-stale ((limits lim/BrowserLimits)) -> bool (!io !fs-ro !actors !try !dyn)
+  (let* ((handler
+           (lambda (req)
+             (let ((rpath (get req (quote :path))))
+               (if (equal rpath "/secret-vary")
+                 (http/acr-http-response 200
+                   (map "Content-Type" "text/plain" "Cache-Control" "no-store" "Vary" "*") "FRESH-VARY")
+                 (http/acr-http-response 200
+                   (map "Content-Type" "text/plain" "Cache-Control" "no-store") "FRESH-SECRET")))))
+         (srv (http/acr-http-listen 0 handler)))
+    (if (null srv)
+      (assert-true nil "acr-http-listen failed for verified no-store eviction check")
+      (let* ((port (http/acr-http-port srv))
+             (orig (u/make-origin (vs/SCHEME-HTTP) "http" "127.0.0.1" port nil))
+             (acc (nl/net-live-accept-header))
+             (u1 (cat "http://127.0.0.1:" (str port) "/secret"))
+             (u2 (cat "http://127.0.0.1:" (str port) "/secret-vary"))
+             (c0 (nc/http-cache-put (nc/http-cache-new 8 65536) orig u1 acc 200 "text/plain" "\"v1\"" "max-age=60" "STALE-1" 1000))
+             (c0b (nc/http-cache-put c0 orig u2 acc 200 "text/plain" "\"v2\"" "max-age=60" "STALE-2" 1000))
+             (sp0 (nl/site-pool-new 8))
+             (r1 (nl/net-live-fetch-verified sp0 orig u1 "http" 0 0 "" c0b 2000 (map) (u/url-dev-policy) limits 3000)))
+        (match r1
+          ((res/Err e)
+           (let ((_ (http/acr-http-stop srv)))
+             (assert-true nil (cat "verified no-store fetch 1 failed: " e))))
+          ((res/Ok p1)
+           (let* ((pout1 (car p1))
+                  (c1 (cdr p1))
+                  (resp1 (nl/pooledfetchoutcome-resp pout1))
+                  (r2 (nl/net-live-fetch-verified (nl/pooledfetchoutcome-pool pout1) orig u2 "http" 0 0 "" c1 2000 (map) (u/url-dev-policy) limits 3000))
+                  (_ (http/acr-http-stop srv)))
+             (assert-true (equal (nl/livefetchresp-body resp1) "FRESH-SECRET") "no-store fetch 1 returned fresh body")
+             (assert-true (null (nc/http-cache-lookup c1 orig u1 acc 2000)) "no-store must evict fresh entry for /secret")
+             (assert-true (null (nc/http-cache-lookup-stale c1 orig u1 acc)) "no-store must evict stale entry for /secret")
+             (match r2
+               ((res/Err e) (assert-true nil (cat "verified no-store+Vary fetch 2 failed: " e)))
+               ((res/Ok p2)
+                (let* ((pout2 (car p2))
+                       (c2 (cdr p2))
+                       (_cl (nl/site-pool-close-all (nl/pooledfetchoutcome-pool pout2))))
+                  (assert-true (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp pout2)) "FRESH-VARY")
+                    "no-store+Vary fetch 2 returned fresh body")
+                  (assert-true (null (nc/http-cache-lookup-stale c2 orig u2 acc))
+                    "no-store+Vary must still evict stale entry for /secret-vary")
+                  (assert-true (fx= (nc/httpcache-bytes c2) 0)
+                    "cache byte counter must return to 0 after both no-store evictions")))))))))))
+
+;; Verify accept header, site-pool lifecycle, and fail-closed SSRF / scheme / H3-pin gates without network I/O.
+(def main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((acc (nl/net-live-accept-header))
+         (sp (nl/site-pool-new 8))
+         (upol (u/url-default-policy))
+         (limits (lim/browser-default-limits))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "example.com" 443 nil))
+         (cache (nc/http-cache-new 8 65536))
+         (jar (nc/cookie-jar-new))
+         (r-file (nl/net-live-fetch "file:///etc/passwd" upol limits 500))
+         (r-http (nl/net-live-fetch "http://example.com/" upol limits 500))
+         (r-ssrf (nl/net-live-fetch "https://127.0.0.1:8443/secret" upol limits 500))
+         (r-meta (nl/net-live-fetch "https://169.254.169.254/latest/meta-data" upol limits 500))
+         (r-h2 (nl/net-live-fetch-h2 "https://127.0.0.1/" upol limits 500))
+         (r-h3-sch (nl/net-live-fetch-h3 "http://example.com/" "0123456789abcdef0123456789abcdef" (u/url-dev-policy) limits 500))
+         (r-h3-pin (nl/net-live-fetch-h3 "https://example.com/" "short-pin" upol limits 500))
+         (r-cached (nl/net-live-fetch-cached "https://127.0.0.1/" orig cache jar 1000 upol limits 500))
+         (r-sse (nl/net-live-fetch-sse "https://127.0.0.1/events" 0 orig nil upol limits 500))
+         (r-ws (nl/net-live-ws-exchange "https://127.0.0.1/ws" 0 orig nil "ping" upol 500)))
+    (assert-true (s/contains acc "text/html") "accept header includes text/html")
+    (assert-true (fx= (nl/site-pool-count sp) 0) "fresh site-pool count=0")
+    (assert-true (nl/site-pool-close-all sp) "site-pool-close-all ok")
+    (assert-err-has r-file "ERR_SCHEME" "reject file:// scheme")
+    (assert-err-has r-http "ERR_SCHEME" "reject insecure http:// under default policy")
+    (assert-err-has r-ssrf "ERR_SSRF" "reject 127.0.0.1 SSRF")
+    (assert-err-has r-meta "ERR_SSRF" "reject cloud metadata IP SSRF")
+    (assert-err-has r-h2 "ERR_SSRF" "reject H2 loopback SSRF")
+    (assert-err-has r-h3-sch "ERR_H3_SCHEME" "reject H3 non-https scheme")
+    (assert-err-has r-h3-pin "ERR_H3_PIN" "reject H3 short peer key pin")
+    (assert-err-has r-cached "ERR_SSRF" "reject cached loopback SSRF")
+    (assert-err-has r-sse "ERR_SSRF" "reject SSE loopback SSRF")
+    (assert-err-has r-ws "ERR_SSRF" "reject WS loopback SSRF")
+    (test-same-origin-redirect-strips-inm limits)
+    (test-verified-no-store-evicts-stale limits)
+    (print "BROWSER_NET_LIVE_OK")
+    0))

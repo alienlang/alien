@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: A guarded arm covers nothing, so a later arm of the same type is reachable.
+(def f ((v (or i64 str))) -> i64 (match v ((: n i64) :when (> n 0) n) ((: n i64) (- n)) ((: s str) (len s))))
+(def main () (list (f 3) (f -4) (f "ab")))

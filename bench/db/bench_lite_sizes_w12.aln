@@ -1,0 +1,244 @@
+#!/usr/bin/env alien-run
+;;; bench/db/bench_lite_sizes_w12.aln -- Reproducible Wave 12-0 binary size measurement generator.
+;;; Compiles only checked-in .aln sources (embed_lite_wasm, embed_wasm, embed_lite_c, aql, aql_multi),
+;;; measures deterministic raw + gzip -9 -n bytes (plus optional sql.js when NODE_PATH is set),
+;;; Builds the release Wasm profiles with the compiler's native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16.
+;;; Writes bench/db/results_lite_sizes_w12.json.
+
+;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
+(def- trim-end ((s str) (n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (let ((b (byte s (fx- n 1))))
+      (if (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9))
+        (trim-end s (fx- n 1))
+        (sub s 0 n)))))
+
+;; Trim trailing whitespace from s.
+(def- rtrim ((s str)) -> str
+  (trim-end s (len s)))
+
+;; Parse a non-negative base-10 ASCII integer from s, skipping leading whitespace.
+(def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))))
+        ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+         (parse-dec s (fx+ i 1) n acc))
+        (t acc)))))
+
+;; Format non-negative scaled integer (tenths) as "X.Y".
+(def- fmt-tenths ((v i64)) -> str
+  (cat (str (fx/ v 10)) "." (str (fxmod v 10))))
+
+;; Format non-negative scaled integer (hundredths) as "X.YY".
+(def- fmt-hundredths ((v i64)) -> str
+  (let* ((whole (fx/ v 100))
+         (frac (fxmod v 100))
+         (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+    (cat (str whole) "." fstr)))
+
+;; Convert byte count b to KiB formatted to 1 decimal place (rounded to nearest tenth).
+(def- fmt-kib ((b i64)) -> str
+  (fmt-tenths (fx/ (fx+ (fx* b 10) 512) 1024)))
+
+;; Compute percentage reduction (full - lite) / full * 100 formatted to 2 decimal places.
+(def- fmt-reduction-pct ((lite i64) (full i64)) -> str
+  (if (fx<= full 0)
+    "0.00"
+    (let* ((diff (fx- full lite))
+           (neg (fx< diff 0))
+           (adiff (if neg (fx- 0 diff) diff))
+           (scaled (fx/ (fx+ (fx* adiff 10000) (fx/ full 2)) full)))
+      (cat (if neg "-" "") (fmt-hundredths scaled)))))
+
+;; Compute ratio (num / den) formatted to 2 decimal places.
+(def- fmt-ratio ((num i64) (den i64)) -> str
+  (if (fx<= den 0)
+    "0.00"
+    (fmt-hundredths (fx/ (fx+ (fx* num 100) (fx/ den 2)) den))))
+
+;; Measure raw and deterministic gzip -9 -n byte sizes of an existing file path.
+(def- measure-file ((path str)) -> (pair i64 i64) (!exec)
+  (let* ((r-raw (sys-exec (list "sh" "-c" (cat "wc -c < \"" path "\"")) ""))
+         (r-gz (sys-exec (list "sh" "-c" (cat "gzip -9 -n -c \"" path "\" | wc -c")) ""))
+         (s-raw (rtrim (at r-raw 1)))
+         (s-gz (rtrim (at r-gz 1))))
+    (if (or (not (fx= (at r-raw 0) 0)) (not (fx= (at r-gz 0) 0)))
+      (error (cat "measure-file failed for " path))
+      (cons (parse-dec s-raw 0 (len s-raw) 0) (parse-dec s-gz 0 (len s-gz) 0)))))
+
+;; Compile one checked-in .aln source with build/alien and return (raw-bytes . gzip-bytes).
+(def- compile-and-measure ((args (list str)) (out-path str)) -> (pair i64 i64) (!exec !fs-ro)
+  (let ((r (sys-exec (cons "build/alien" args) "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "compile failed for " out-path ": " (at r 2)))
+      (measure-file out-path))))
+
+;; Probe optional sql.js wasm artifact when NODE_PATH is set, returning "" if unavailable.
+(def- probe-sqljs-wasm () -> str (!exec)
+  (let* ((cmd "if [ -n \"$NODE_PATH\" ] && command -v node >/dev/null 2>&1; then node -e \"try{const p=require('node:path');console.log(p.join(p.dirname(require.resolve('sql.js')),'sql-wasm.wasm'))}catch(e){}\" 2>/dev/null; fi")
+         (r (sys-exec (list "sh" "-c" cmd) "")))
+    (if (fx= (at r 0) 0) (rtrim (at r 1)) "")))
+
+;; Render one JSON size block with raw/gzip bytes, KiB, and source path at indent ind.
+(def- json-size-obj ((ind str) (src str) (sz (pair i64 i64)) (extra str)) -> str
+  (let ((raw (car sz)) (gz (cdr sz)))
+    (cat "{\n"
+         ind "  \"source\": \"" src "\",\n"
+         ind "  \"raw_bytes\": " (str raw) ",\n"
+         ind "  \"gzip_bytes\": " (str gz) ",\n"
+         ind "  \"raw_kib\": " (fmt-kib raw) ",\n"
+         ind "  \"gzip_kib\": " (fmt-kib gz)
+         extra "\n"
+         ind "}")))
+
+;; Render the wasm32 section of results_lite_sizes_w12.json, including optional sql.js when found.
+(def- render-wasm-section ((lite (pair i64 i64)) (full (pair i64 i64)) (sqljs-path str)) -> str (!exec)
+  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_wasm_accounts\", \"db.embed_lite_core\"]")
+         (full-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_lite_wasm\", \"db.vector\", \"db.fts\"]")
+         (sqljs-block (if (equal sqljs-path "")
+                        ""
+                        (let ((sq (measure-file sqljs-path)))
+                          (cat ",\n    \"sql_js\": "
+                               (json-size-obj "    " "sql.js/dist/sql-wasm.wasm" sq "")
+                               ",\n    \"reduction_lite_vs_sqljs_gzip_pct\": "
+                               (fmt-reduction-pct (cdr lite) (cdr sq))
+                               ",\n    \"ratio_sqljs_over_lite_gzip\": "
+                               (fmt-ratio (cdr sq) (cdr lite)))))))
+    (cat "  \"wasm32\": {\n"
+         "    \"embed_lite_wasm\": "
+         (json-size-obj "    " "lib/db/embed_lite_wasm.aln" lite lite-extra)
+         ",\n"
+         "    \"embed_wasm_full\": "
+         (json-size-obj "    " "lib/db/embed_wasm.aln" full full-extra)
+         ",\n"
+         "    \"reduction_lite_vs_full_gzip_pct\": "
+         (fmt-reduction-pct (cdr lite) (cdr full))
+         sqljs-block "\n  }")))
+
+;; Render one pair comparison section (lite vs full) under c_abi_object or aql_standalone_elf.
+(def- render-pair-section ((key str) (lite-k str) (lite-src str) (lite (pair i64 i64))
+                           (full-k str) (full-src str) (full (pair i64 i64))) -> str
+  (cat "    \"" key "\": {\n"
+       "      \"" lite-k "\": " (json-size-obj "      " lite-src lite "") ",\n"
+       "      \"" full-k "\": " (json-size-obj "      " full-src full "") ",\n"
+       "      \"reduction_gzip_pct\": " (fmt-reduction-pct (cdr lite) (cdr full)) "\n"
+       "    }"))
+
+;; Compile all checked-in targets in tmp and assemble the full JSON report string.
+(def- run-measurements ((tmp str)) -> str (!exec !fs-ro !fs)
+  (let* ((w-lite (compile-and-measure
+                   (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
+                         "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                         "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln"
+                         "--out-obj" (cat tmp "/embed_lite_wasm.wasm"))
+                   (cat tmp "/embed_lite_wasm.wasm")))
+         (w-full (compile-and-measure
+                   (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
+                         "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
+                         "--wasm-min-pages" "16" "--file" "lib/db/embed_wasm.aln"
+                         "--out-obj" (cat tmp "/embed_wasm.wasm"))
+                   (cat tmp "/embed_wasm.wasm")))
+         (c-x64-lite (compile-and-measure
+                       (list "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_lite_c.aln"
+                             "--out-obj" (cat tmp "/embed_lite_c_x64.o"))
+                       (cat tmp "/embed_lite_c_x64.o")))
+         (c-x64-full (compile-and-measure
+                       (list "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_wasm.aln"
+                             "--out-obj" (cat tmp "/embed_wasm_x64.o"))
+                       (cat tmp "/embed_wasm_x64.o")))
+         (c-arm-lite (compile-and-measure
+                       (list "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_lite_c.aln"
+                             "--out-obj" (cat tmp "/embed_lite_c_arm64.o"))
+                       (cat tmp "/embed_lite_c_arm64.o")))
+         (c-arm-full (compile-and-measure
+                       (list "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_wasm.aln"
+                             "--out-obj" (cat tmp "/embed_wasm_arm64.o"))
+                       (cat tmp "/embed_wasm_arm64.o")))
+         (c-dar-lite (compile-and-measure
+                       (list "--target" "aarch64-apple-darwin" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_lite_c.aln"
+                             "--out-obj" (cat tmp "/embed_lite_c_darwin.o"))
+                       (cat tmp "/embed_lite_c_darwin.o")))
+         (c-dar-full (compile-and-measure
+                       (list "--target" "aarch64-apple-darwin" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_wasm.aln"
+                             "--out-obj" (cat tmp "/embed_wasm_darwin.o"))
+                       (cat tmp "/embed_wasm_darwin.o")))
+         (e-x64-core (compile-and-measure
+                       (list "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                             "--file" "lib/db/aql.aln"
+                             "--out-elf" (cat tmp "/aql_x64.elf"))
+                       (cat tmp "/aql_x64.elf")))
+         (e-x64-multi (compile-and-measure
+                        (list "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                              "--file" "lib/db/aql_multi.aln"
+                              "--out-elf" (cat tmp "/aql_multi_x64.elf"))
+                        (cat tmp "/aql_multi_x64.elf")))
+         (e-arm-core (compile-and-measure
+                       (list "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                             "--file" "lib/db/aql.aln"
+                             "--out-elf" (cat tmp "/aql_arm64.elf"))
+                       (cat tmp "/aql_arm64.elf")))
+         (e-arm-multi (compile-and-measure
+                        (list "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
+                              "--file" "lib/db/aql_multi.aln"
+                              "--out-elf" (cat tmp "/aql_multi_arm64.elf"))
+                        (cat tmp "/aql_multi_arm64.elf")))
+         (sqljs-path (probe-sqljs-wasm))
+         (wasm-sec (render-wasm-section w-lite w-full sqljs-path)))
+    (cat "{\n"
+         "  \"wave\": \"W12-0\",\n"
+         "  \"title\": \"AlienDB Modular Pay-For-What-You-Use Opt-In Binary Size Measurements\",\n"
+         "  \"generator\": \"bench/db/bench_lite_sizes_w12.aln\",\n"
+         "  \"wave_13_2_size_tradeoff\": \"Historical W13-2 gzip sizes: Wasm 100,987 B before review, 101,462 B after; lite C grew from 198.8 to 205.8 KiB on ARM64 Darwin and 199.2 to 206.5 KiB on AArch64 Linux. The current Wasm sizes below are for native --wasm-strip release binaries.\",\n"
+         "  \"compiler_flags\": {\n"
+         "    \"wasm32\": \"--target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16\",\n"
+         "    \"c_abi_x86_64\": \"--strict-types -O2 --lib --out-obj\",\n"
+         "    \"c_abi_aarch64_linux\": \"--target aarch64-linux --strict-types -O2 --lib --out-obj\",\n"
+         "    \"c_abi_aarch64_darwin\": \"--target aarch64-apple-darwin --strict-types -O2 --lib --out-obj\",\n"
+         "    \"elf_x86_64\": \"--caps none --strict-types -O2 --out-elf\",\n"
+         "    \"elf_aarch64_linux\": \"--target aarch64-linux --caps none --strict-types -O2 --out-elf\",\n"
+         "    \"wasm_release\": \"native --wasm-strip omits the custom name section\",\n"
+         "    \"compression\": \"gzip -9 -n\"\n"
+         "  },\n"
+         wasm-sec ",\n"
+         "  \"c_abi_object\": {\n"
+         (render-pair-section "x86_64_linux"
+                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-x64-lite
+                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-x64-full) ",\n"
+         (render-pair-section "aarch64_linux"
+                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-arm-lite
+                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-arm-full) ",\n"
+         (render-pair-section "aarch64_apple_darwin"
+                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-dar-lite
+                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-dar-full) "\n"
+         "  },\n"
+         "  \"aql_standalone_elf\": {\n"
+         (render-pair-section "x86_64_linux"
+                              "aql_core" "lib/db/aql.aln" e-x64-core
+                              "aql_multi_full" "lib/db/aql_multi.aln" e-x64-multi) ",\n"
+         (render-pair-section "aarch64_linux"
+                              "aql_core" "lib/db/aql.aln" e-arm-core
+                              "aql_multi_full" "lib/db/aql_multi.aln" e-arm-multi) "\n"
+         "  }\n"
+         "}\n")))
+
+;; CLI entry point: compile checked-in targets, write bench/db/results_lite_sizes_w12.json, and clean up.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/w12_lite_sizes.XXXXXX") ""))
+         (tmp (rtrim (at mk 1)))
+         (out-path "bench/db/results_lite_sizes_w12.json")
+         (json (run-measurements tmp))
+         (_ (write-file out-path json))
+         (_ (sys-exec (list "rm" "-rf" "--" tmp) ""))
+         (_ (print (cat "Wrote " out-path " (" (str (len json)) " B)"))))
+    0))

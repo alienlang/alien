@@ -1,0 +1,52 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T24 paper cut B: `&N` borrows a newtype over any plain borrowable base (vec, packed vectors, map, record,
+;; strbuf); the field accessor projects the borrow in read-only positions, re-lends, and works inside pure par-let.
+(newtype Scores f64-vec)
+(newtype Names (vec str))
+(newtype Text strbuf)
+(newtype Cfg (record (:host str) (:port i64)))
+(newtype Tab (map str i64))
+(newtype Ids i64-vec)
+(newtype Hi Names)
+
+;; Reads slot 0 of a borrowed packed f64 vector newtype.
+(def- top ((s &Scores)) -> f64 (f64-vec-ref (scores-val s) 0))
+
+;; Counts a borrowed string vector newtype.
+(def- nn ((n &Names)) -> i64 (vec-len (names-val n)))
+
+;; Reads the first name with a safe default.
+(def- first-name ((n &Names)) -> str (vec-get-or (names-val n) 0 "none"))
+
+;; Measures a borrowed string builder newtype.
+(def- tl ((t &Text)) -> i64 (strbuf-len (text-val t)))
+
+;; Reads a record field through a borrowed record newtype.
+(def- cp ((c &Cfg)) -> i64 (get (cfg-val c) ':port))
+
+;; Looks up a key in a borrowed map newtype.
+(def- tg ((m &Tab)) -> i64 (map-get-or (tab-val m) "a" 0))
+
+;; Counts a borrowed packed i64 vector newtype.
+(def- il ((m &Ids)) -> i64 (i64-vec-len (ids-val m)))
+
+;; Re-lends one borrow twice and projects it into a fresh pushed copy.
+(def- relend ((n &Names)) -> i64 (+ (nn n) (+ (nn n) (vec-len (vec-push (names-val n) "z")))))
+
+;; Reads the same borrowed newtype from two pure par-let branches.
+(def- par-read ((n &Names) (m &Ids)) -> i64 (par-let ((a (nn n)) (b (il m)) (c (i64-vec-len (ids-val m)))) (+ a (+ b c))))
+
+;; Borrows a chained newtype over a borrowable newtype.
+(def- hi-len ((h &Hi)) -> i64 (vec-len (names-val (hi-val h))))
+
+;; Builds each newtype once, lends it repeatedly, and uses it again after every borrow.
+(def main ()
+  (let* ((s (make-scores (f64-vec-make 2 1.5)))
+         (n (make-names (vec "a" "b" "c")))
+         (tx (make-text (strbuf-push-str! (strbuf-new 16) "hello")))
+         (c (make-cfg (put (put (map) ':host "h") ':port 80)))
+         (m (make-tab (put (map) "a" 7)))
+         (ids (make-ids (i64-vec-make 4 9)))
+         (h (make-hi n)))
+    (list (top s) (nn n) (first-name n) (tl tx) (cp c) (tg m) (il ids) (relend n) (par-read n ids) (hi-len h)
+          (vec-len (names-val n)))))

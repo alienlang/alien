@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus-1 R10 bug #1 soundness: a shadowed `t` typed `(? i64)` that no earlier clause narrows may be `nil`, so the
+;; `(t t)` clause can fall through and the implicit `nil` result must still be rejected against `-> i64`.
+
+;; Unnarrowed nullable `t` as the final clause.
+(def f ((t (? i64))) -> i64
+  (cond
+    ((fx< 1 0) 0)
+    (t t)))
+
+;; Entry point (never reached: compilation must fail).
+(def main () (f 3))

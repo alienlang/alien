@@ -1,0 +1,64 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar C Section 4.1 (S2-H3): exports and imports `(* 1048576 N)` and `(- (+ 1048576 n) 1048576)`
+;; across two units, checks canonical XIF1 text and `t21` marker, and verifies cross-unit round trip and mismatch.
+
+;; Unit A: maximum canonical coefficient `(* 1048576 N)` and cancelling constant `(- (+ 1048576 N) 1048576)`.
+(def- t21m-u-a () -> str
+  (string-join
+    (list "(def (scale-max N) ((a (vec i64 N)) (b (vec i64 (* 1048576 N)))) -> (vec i64 (* 1048576 N)) b)"
+      "(def (cancel-max N) ((a (vec i64 (- (+ 1048576 N) 1048576)))) -> (vec i64 N) a)"
+      "")
+    "\n"))
+
+;; Unit B: caller using N=0 for `scale-max` and N=3 for `cancel-max` (`ok` nil passes wrong length to `scale-max`).
+(def- t21m-u-b ((ok bool)) -> str
+  (let ((a-arg (if ok "(vec)" "(vec 1)")))
+    (string-join
+      (list "(def main () !io"
+        (cat "  (let ((r1 (scale-max " a-arg " (vec)))")
+        "        (r2 (cancel-max (vec 10 20 30))))"
+        "    (print (list (len r1) (len r2)))"
+        "    0))"
+        "")
+      "\n")))
+
+;; True when `needle` occurs in `hay`.
+(def- t21m-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates a private 0700 directory for the authenticated XAO cache.
+(def- t21m-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Builds and runs one manifest order, returning `(output . xif-text)`.
+(def- t21m-run ((tag str) (ok bool) (rev-order bool)) -> (pair str str) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21c_xif_max_" (cat tag (str (sys-time-ns)))))
+         (_md (t21m-mkpriv dir))
+         (pa (cat dir "/a.aln"))
+         (pb (cat dir "/b.aln"))
+         (_wa (write-file pa (t21m-u-a)))
+         (_wb (write-file pb (t21m-u-b ok)))
+         (xifp (cat dir "/a.xif"))
+         (_xi (sys-exec (list "./build/alien-compiler" "--call" "xa-xao-iface" "--aln-file-arg" pa "--raw" "--out" xifp) ""))
+         (xif (or (read-file xifp) ""))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (if rev-order (cat pb (cat "\n" (cat pa "\n"))) (cat pa (cat "\n" (cat pb "\n"))))))
+         (cache (cat dir "/cache"))
+         (_mc (t21m-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (cons out xif)))
+
+;; Verifies XIF1 canonicalization of max-bound and cancelling lengths and cross-unit round trip in both orders.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((ab (t21m-run "ab" t nil))
+         (ba (t21m-run "ba" t t))
+         (bad (t21m-run "bad" nil nil))
+         (xif (cdr ab)))
+    (list (t21m-has xif "(__xa_xif_feat \"t21\")")
+          (t21m-has xif "(vec i64 (* 1048576 n))")
+          (t21m-has xif "(def (cancel-max n) ((a (vec i64 n))) -> (vec i64 n) nil)")
+          (t21m-has (car ab) "(0 3)")
+          (t21m-has (car ba) "(0 3)")
+          (t21m-has (car bad) "length mismatch"))))

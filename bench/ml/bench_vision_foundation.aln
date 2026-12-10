@@ -1,0 +1,157 @@
+;;; bench/ml/bench_vision_foundation.aln -- Wave 5: CLIP-ViT-H-14 (1B), DINOv2-reg4, & 1M-Image Search Benchmark
+;;;
+;;; Run on a CUDA GPU host:
+;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_vision_foundation.aln --run main -- \
+;;;     [--clip-dir /tmp/ckpts/clip_vit_h14] [--dino-dir /tmp/ckpts/dinov2_vit_b14_reg4] [--dtype f16|bf16]
+
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_xform_ops :as xf)
+(import ml.llama3_serve :as l3)
+(import ml.vision_foundation :as vf)
+
+;; Unwraps an (ok . v) pair or raises.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Joins command tokens with spaces.
+(def jn (xs)
+  (string-join (jn-go xs nil) " "))
+
+;; Converts list items to strings.
+(def jn-go (xs acc)
+  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Returns CLI flag value or default.
+(def flag-val (xs flag defv)
+  (cond ((or (null xs) (null (cdr xs))) defv)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-val (cdr xs) flag defv))))
+
+;; Formats f64 to 3 decimal places.
+(def fmt3 (x)
+  (let* ((sc (f64+ (f64* x 1000.0) (if (f64< x 0.0) -0.5 0.5)))
+         (n (int sc)) (neg (fx< n 0)) (an (if neg (fx- 0 n) n))
+         (ip (fx/ an 1000)) (fp (fxmod an 1000))
+         (fs (cond ((fx< fp 10) (cat "00" (str fp))) ((fx< fp 100) (cat "0" (str fp))) (t (str fp)))))
+    (cat (if neg "-" "") (str ip) "." fs)))
+
+;; Formats f64 to 1 decimal place.
+(def fmt1 (x)
+  (let* ((sc (f64+ (f64* x 10.0) (if (f64< x 0.0) -0.5 0.5)))
+         (n (int sc)) (neg (fx< n 0)) (an (if neg (fx- 0 n) n)))
+    (cat (if neg "-" "") (str (fx/ an 10)) "." (str (fxmod an 10)))))
+
+;; Benchmarks CLIP Vision across batch sizes bs.
+(def bench-clip-vis-loop! (sess md dt bs) (!io !net !try)
+  (if (null bs)
+    t
+    (let* ((b (car bs))
+           (iters
+             (cond
+               ((fx<= b 8) 80)
+               ((fx<= b 32) 40)
+               (t 20)))
+           (rn (must "vis rn" (vf/vitf-clip-vis-runner! sess md b dt nil t)))
+           (ms (must "vis bench" (vf/vitf-runner-bench! sess rn 10 iters t)))
+           (tps (f64/ (f64* (f64 b) 1000.0) ms)))
+      (print (cat "ALIEN CLIP-Vis 224 B=" (str b) " dt=" dt ": " (fmt3 ms) " ms (" (fmt1 tps) " img/s)"))
+      (vf/vitf-runner-free! sess rn)
+      (bench-clip-vis-loop! sess md dt (cdr bs)))))
+
+;; Benchmarks CLIP Text across batch sizes bs.
+(def bench-clip-txt-loop! (sess md dt bs) (!io !net !try)
+  (if (null bs)
+    t
+    (let* ((b (car bs))
+           (iters (if (fx<= b 16) 100 40))
+           (rn (must "txt rn" (vf/vitf-clip-txt-runner! sess md b nil t)))
+           (ms (must "txt bench" (vf/vitf-runner-bench! sess rn 10 iters t)))
+           (tps (f64/ (f64* (f64 b) 1000.0) ms)))
+      (print (cat "ALIEN CLIP-Txt  77 B=" (str b) " dt=" dt ": " (fmt3 ms) " ms (" (fmt1 tps) " txt/s)"))
+      (vf/vitf-runner-free! sess rn)
+      (bench-clip-txt-loop! sess md dt (cdr bs)))))
+
+;; Benchmarks DINOv2-reg4 at resolution res across batch sizes bs.
+(def bench-dino-loop! (sess md dt res bs) (!io !net !try)
+  (if (null bs)
+    t
+    (let* ((b (car bs))
+           (iters
+             (cond
+               ((and (fx= res 224) (fx<= b 16)) 80)
+               ((fx<= b 64) 30)
+               (t 15)))
+           (rn (must "dino rn" (vf/vitf-dino-runner! sess md b res res dt nil t)))
+           (ms (must "dino bench" (vf/vitf-runner-bench! sess rn 8 iters t)))
+           (tps (f64/ (f64* (f64 b) 1000.0) ms)))
+      (print (cat "ALIEN DINOv2-" (str res) " B=" (str b) " dt=" dt ": " (fmt3 ms) " ms (" (fmt1 tps) " img/s)"))
+      (vf/vitf-runner-free! sess rn)
+      (bench-dino-loop! sess md dt res (cdr bs)))))
+
+;; Generates deterministic f32 sequence on host for centroids.
+(def synth-seq (i n seed acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((x (fxmod (fx+ (fx* (fx+ i 1) 1103515245) (fx* seed 12345)) 65536)))
+      (synth-seq (fx+ i 1) n seed (cons (f64- (f64/ (f64 x) 32768.0) 1.0) acc)))))
+
+;; Fills a mutable f32-vec from list.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Benchmarks 1,000,000-Image GPU IVF-SQ8 Search + E2E CLIP-ViT-H-14 Text -> 1M Search.
+(def bench-1m-search! (sess txt-m) (!io !fs !net !try)
+  (let* ((_e (rt/rt-epoch-push sess))
+         ((cv !f32-vec) (f32-vec-make 1048576 0.0))
+         (cf (must "up cent" (rt/rt-upload-f32 sess (fill-f32 (synth-seq 0 1048576 99 nil) cv 0))))
+         (cin (l3/l3-alloc! sess "bf16" 1048576))
+         (cb (l3/l3-alloc! sess "bf16" 1048576))
+         (ct (l3/l3-alloc! sess "f32" 1048576))
+         (_c (must "cast" (xf/xf-cast! sess cf cin 1048576)))
+         (_n (l3/l3-call! sess (jn (list "VITF_L2NORM" cin ct cb 1024 1024 0.000001))))
+         (idx (must "build 1M" (vf/vitf-ivf-build-1m! sess cb 1000000 1024 1024 0.12 42 0 0 65536)))
+         (rn1 (must "txt1" (vf/vitf-clip-txt-runner! sess txt-m 1 nil t)))
+         (_r1 (must "run1" (vf/vitf-runner-run-graph! sess rn1)))
+         (ov (l3/l3-alloc! sess "f32" 10))
+         (oi (l3/l3-alloc! sess "i32" 10))
+         (ann16 (must "ann16" (vf/vitf-ivf-search-bench! sess idx (vf/vitrunner-out-bf16 rn1) 1 16 10 ov oi 15 200)))
+         (ann32 (must "ann32" (vf/vitf-ivf-search-bench! sess idx (vf/vitrunner-out-bf16 rn1) 1 32 10 ov oi 15 200)))
+         (e2e16 (must "e2e16" (vf/vitf-e2e-text-search-bench! sess rn1 idx 16 10 ov oi 15 100)))
+         (e2e32 (must "e2e32" (vf/vitf-e2e-text-search-bench! sess rn1 idx 32 10 ov oi 15 100)))
+         (_f0 (vf/vitf-runner-free! sess rn1))
+         (_f1 (vf/vitf-ivf-free! sess idx))
+         (_p (rt/rt-epoch-pop sess nil)))
+    (print (cat "ALIEN 1M-IVF-SQ8 (1000000x1024, " (str (fx/ (vf/visivfindex-vram-bytes idx) 1048576))
+                "MB): nprobe=16 ANN=" (fmt3 ann16) "ms E2E=" (fmt3 e2e16)
+                "ms | nprobe=32 ANN=" (fmt3 ann32) "ms E2E=" (fmt3 e2e32) "ms"))))
+
+;; Entry point for Vision Foundation benchmark.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (clip-dir (flag-val args "--clip-dir" "/tmp/ckpts/clip_vit_h14"))
+         (dino-dir (flag-val args "--dino-dir" "/tmp/ckpts/dinov2_vit_b14_reg4"))
+         (dt (flag-val args "--dtype" "f16"))
+         (sess (must "start cuda" (rt/rt-start "build/alien-ml-rt" "cuda")))
+         (_fi (rt/rt-enable-fast-ipc! sess))
+         (c-path (cat clip-dir "/model.safetensors"))
+         (d-path (cat dino-dir "/model.safetensors")))
+    (l3/l3-call! sess "VITF_PREPARE")
+    (let ((vis-m (must "load clip-vis" (vf/vitf-load-clip-vis! sess c-path (vf/clip-vis-h14-cfg) dt))))
+      (print (cat "Loaded CLIP-ViT-H-14 Vision (" dt ") in " (fmt1 (vf/clipvismodel-load-ms vis-m)) " ms"))
+      (bench-clip-vis-loop! sess vis-m dt (list 1 8 32 64 128))
+      (vf/vitf-model-free! sess vis-m))
+    (let ((txt-m (must "load clip-txt" (vf/vitf-load-clip-txt! sess c-path (vf/clip-txt-h14-cfg) dt))))
+      (print (cat "Loaded CLIP-ViT-H-14 Text (" dt ") in " (fmt1 (vf/cliptxtmodel-load-ms txt-m)) " ms"))
+      (bench-clip-txt-loop! sess txt-m dt (list 1 16 64 256))
+      (bench-1m-search! sess txt-m)
+      (vf/vitf-model-free! sess txt-m))
+    (let ((dino-m (must "load dino" (vf/vitf-load-dino! sess d-path (vf/dino-b14-reg4-cfg) dt))))
+      (print (cat "Loaded DINOv2-reg4 (" dt ") in " (fmt1 (vf/dinomodel-load-ms dino-m)) " ms"))
+      (bench-dino-loop! sess dino-m dt 224 (list 1 16 64 128))
+      (bench-dino-loop! sess dino-m dt 518 (list 1 16 64 128))
+      (vf/vitf-model-free! sess dino-m))
+    (rt/rt-stop sess)
+    (print "ALIEN_VISION_BENCH_OK")))

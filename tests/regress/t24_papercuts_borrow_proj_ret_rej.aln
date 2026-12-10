@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 paper cut B: the projected base of a borrowed newtype cannot escape through a return.
+(newtype Scores f64-vec)
+(newtype Names (vec str))
+(def- leak ((s &Scores)) -> f64-vec (scores-val s))
+(def main () (f64-vec-len (leak (make-scores (f64-vec-make 2 1.0)))))

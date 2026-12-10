@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; `--emit-air-l -O2` verifies the optimized AIR-H, where GVN reused an `h.car` of an outer pair computed inside one
+;; `with-arena` region in a later region, after h.arena.exit had killed it ("Use of killed arena val"). An
+;; h.arena.exit now drops every available GVN entry, so both arena sources lower, optimize and verify.
+
+;; True when `alien --emit-air-l -O2` on regression source `name` exits 0 without an AIR verifier error.
+(def- emit-ok ((name str)) -> bool !exec
+  (let* ((r (sys-exec (list "./build/alien" "--file" (cat "tests/regress/" name ".aln") "--emit-air-l" "-O2" "--out"
+                            "/dev/null") ""))
+         (txt (cat (nth 1 r) (nth 2 r))))
+    (and (= (nth 0 r) 0) (fx< (string-find txt "AIR verify" 0) 0) (fx< (string-find txt "LispError" 0) 0))))
+
+;; Entry point: the nested-arena and arena-before-handlers sources.
+(def main () !exec
+  (list (emit-ok "sol3_r19_arena_bigint_evac") (emit-ok "sol_r5_compspeed_flow")))
