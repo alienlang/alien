@@ -1334,9 +1334,9 @@
          (mr-tight (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 19380))
          (mr-full (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 10000000))
          ;; 4096x1 flat image (n=4096, 1 literal + 1 match of len=4095) with preset=1, palette=nil:
-         ;; budget 24500 passes preflight (1+5*4096=20481) and LZ77, then exhausts during sim-cc-loop! match span!
+         ;; budget 37000 passes preflight and LZ77 (would pass under old token-only accounting), then exhausts during sim-cc-loop! match span!
          (flat-im (ok (img/image-make 4096 1 4 8 (u8-vec-make 16384 77))))
-         (flat-opts (webp/webp-encode-opts 1 nil t 0 24500))
+         (flat-opts (webp/webp-encode-opts 1 nil t 0 37000))
          (flat-lim (c/codec-limits 16384 16384 16777216 67108864 67108864 2048 524288))
          (flat-res (webp/webp-lossless-encode-with-opts flat-im flat-opts flat-lim)))
     (and (fx= (weh/metares-k mr-tight) -1)
