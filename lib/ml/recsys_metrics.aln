@@ -362,18 +362,55 @@
           (cons 'err (cat "grad-norm-f64: non-finite gradient at index " (str i)))
           (sq-norm-vec-loop v (fx+ i 1) n (f64+ acc (f64* x x)))))))
 
-  ;; Accumulates squared L2 norm across a list of gradient f64-vecs.
-  (def- sq-norm-list-loop ((gs (list f64-vec)) (acc f64)) -> (pair sym any)
+  ;; Cold pass 1: finds max |x| across one f64-vec (all elements already verified finite).
+  (def- max-abs-vec-loop ((v f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      mx
+      (let* ((x (f64-vec-ref v i))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (max-abs-vec-loop v (fx+ i 1) n (if (f64> ax mx) ax mx)))))
+
+  ;; Cold pass 1 across a list of f64-vecs: returns global max |x|.
+  (def- max-abs-list-loop ((gs (list f64-vec)) (mx f64)) -> f64
     (if (null gs)
-      (if (num/f64-finite-p acc)
+      mx
+      (max-abs-list-loop (cdr gs) (max-abs-vec-loop (car gs) 0 (f64-vec-len (car gs)) mx))))
+
+  ;; Cold pass 2: accumulates sum((x / scale)^2) over one f64-vec without overflow or underflow.
+  (def- scaled-sq-vec-loop ((v f64-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((q (f64/ (f64-vec-ref v i) scale)))
+        (scaled-sq-vec-loop v (fx+ i 1) n scale (f64+ acc (f64* q q))))))
+
+  ;; Cold pass 2 across a list of f64-vecs: accumulates sum((x / scale)^2).
+  (def- scaled-sq-list-loop ((gs (list f64-vec)) (scale f64) (acc f64)) -> f64
+    (if (null gs)
+      acc
+      (scaled-sq-list-loop (cdr gs) scale (scaled-sq-vec-loop (car gs) 0 (f64-vec-len (car gs)) scale acc))))
+
+  ;; Overflow- and underflow-safe max-abs scaled L2 norm fallback when raw sum(x^2) overflows or underflows.
+  (def- grad-norm-scaled ((grads (list f64-vec))) -> (pair sym any)
+    (let ((scale (max-abs-list-loop grads 0.0)))
+      (if (f64= scale 0.0)
+        (cons 'ok 0.0)
+        (let ((res (f64* scale (f64sqrt (scaled-sq-list-loop grads scale 0.0)))))
+          (if (num/f64-finite-p res)
+            (cons 'ok res)
+            (cons 'err "grad-norm-f64: gradient norm overflowed"))))))
+
+  ;; Accumulates squared L2 norm across a list of gradient f64-vecs, falling back to scaled norm on overflow/underflow.
+  (def- sq-norm-list-loop ((all (list f64-vec)) (gs (list f64-vec)) (acc f64)) -> (pair sym any)
+    (if (null gs)
+      (if (and (num/f64-finite-p acc) (not (f64< acc 1.0e-290)))
         (cons 'ok (f64sqrt acc))
-        (cons 'err "grad-norm-f64: gradient norm overflowed"))
+        (grad-norm-scaled all))
       (let ((r (sq-norm-vec-loop (car gs) 0 (f64-vec-len (car gs)) acc)))
-        (if (eq (car r) 'err) r (sq-norm-list-loop (cdr gs) (cdr r))))))
+        (if (eq (car r) 'err) r (sq-norm-list-loop all (cdr gs) (cdr r))))))
 
   ;; Computes exact global L2 norm over a list of gradient f64-vecs, failing closed on Inf/NaN.
   (def grad-norm-f64 ((grads (list f64-vec))) -> (pair sym any)
-    (sq-norm-list-loop grads 0.0))
+    (sq-norm-list-loop grads grads 0.0))
 
   ;; Computes gradient clipping multiplier min(1.0, max_norm / (grad_norm + 1e-12)).
   (def grad-clip-coef ((grad-norm f64) (max-norm f64)) -> (pair sym any)
@@ -617,14 +654,18 @@
           (parse-meta-loop (cdr ks) obj (put acc k v))
           (cons 'err "st-decode: __metadata__ values must be strings")))))
 
-  ;; Sorts (start . end) offset intervals by ascending start for overlap validation.
+  ;; Sorts (start . end) offset intervals by ascending start, breaking ties by ascending end so [k, k) precedes [k, k+m).
   (def- merge-iv ((a (list (pair i64 i64))) (b (list (pair i64 i64)))
                   (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (cond
       ((null a) (append (reverse acc) b))
       ((null b) (append (reverse acc) a))
-      ((fx< (car (car b)) (car (car a))) (merge-iv a (cdr b) (cons (car b) acc)))
-      (t (merge-iv (cdr a) b (cons (car a) acc)))))
+      (t
+       (let ((a0 (car a)) (b0 (car b)))
+         (if (or (fx< (car b0) (car a0))
+                 (and (fx= (car b0) (car a0)) (fx< (cdr b0) (cdr a0))))
+           (merge-iv a (cdr b) (cons b0 acc))
+           (merge-iv (cdr a) b (cons a0 acc)))))))
 
   ;; Splits interval list into two halves.
   (def- split-iv ((xs (list (pair i64 i64))) (a (list (pair i64 i64)))

@@ -358,6 +358,46 @@
       (check "missing ar-dense-b0 rejected for W>=2" (not (equal (os/overlap-schedule-validate no-ar-sc) "")))
       (check "tampered critical-path-us rejected" (not (equal (os/overlap-schedule-validate bad-cp-sc) "")))
       (check "tampered events list rejected" (not (equal (os/overlap-schedule-validate bad-ev-sc) ""))))
+    ;; Fail-closed 61-bit fixnum wraparound guards (AllToAll, AllReduce, and bucket packing).
+    (let* ((a2a-ovf (os/make-overlapspec 'dlrm-v2 4 100000000 '(100 100 100 100) 10000000000
+                                         '(4096 2048) 8192 'f32 t nil))
+           (ar-ovf (os/make-overlapspec 'dlrm-v2 4 256 '(100 100 100 100) 64
+                                        '(100000000000000000 100000000000000000) 500000000000000000 'f32 t nil))
+           (bk-ovf (os/overlap-bucket-grads '(600000000000000000 600000000000000000) 1000000000000000000 'f32)))
+      (check "reject AllToAll 61-bit byte overflow in spec-validate"
+             (not (equal (os/overlap-spec-validate a2a-ovf) "")))
+      (check "reject AllToAll 61-bit byte overflow in schedule-build"
+             (eq (car (os/overlap-schedule-build a2a-ovf cm)) 'err))
+      (check "reject AllReduce 61-bit byte overflow in spec-validate"
+             (not (equal (os/overlap-spec-validate ar-ovf) "")))
+      (check "reject AllReduce 61-bit byte overflow in schedule-build"
+             (eq (car (os/overlap-schedule-build ar-ovf cm)) 'err))
+      (check "reject bucket-grads 61-bit wraparound (never drops buckets)"
+             (eq (car bk-ovf) 'err)))
+    ;; One pin per guard: every multiply of the AllToAll chain (with operands in [2^30, 2^31) for the mul-fits-p fast
+    ;; path), the W=64 AllReduce fast-path bound on both sides, the checked dense sum, and the bucket byte product.
+    (let* ((a2a-fast (os/make-overlapspec 'dlrm-v2 4 8589934588 '(100 100 100 100) 536870911 '(4096) 8192 'f32 t nil))
+           (a2a-de (os/make-overlapspec 'dlrm-v2 4 256 '(100 100 100 100) 576460752303423488 '(4096) 8192 'f32 t nil))
+           (a2a-tde (os/make-overlapspec 'dlrm-v2 4 4 '(1 1 1 1 1 1 1 1) 144115188075855872 '(4096) 8192 'f32 t nil))
+           (a2a-btde (os/make-overlapspec 'dlrm-v2 2 576460752303423488 '(100 100) 2 '(4096) 8192 'f32 t nil))
+           (ar-w64 (os/make-overlapspec 'dlrm-v2 64 64 '(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1) 4 '(4503599627370495) 8192 'f32 t nil))
+           (ar-w64-ok (os/make-overlapspec 'dlrm-v2 64 64 '(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1) 4 '(2251799813685247) 8192 'f32 t nil))
+           (dp-wrap '(600000000000000000 600000000000000000 600000000000000000 600000000000000000))
+           (sum-wrap (os/make-overlapspec 'dlrm-v2 4 256 '(100 100 100 100) 64 dp-wrap 8192 'f32 t nil)))
+      (check "reject AllToAll b-loc*tde overflow with fast-path-sized operands"
+             (not (equal (os/overlap-spec-validate a2a-fast) "")))
+      (check "reject AllToAll emb-dim*elem-bytes overflow" (not (equal (os/overlap-spec-validate a2a-de) "")))
+      (check "reject AllToAll t-loc*de overflow" (not (equal (os/overlap-spec-validate a2a-tde) "")))
+      (check "reject AllToAll b-loc*tde overflow" (not (equal (os/overlap-spec-validate a2a-btde) "")))
+      (check "reject W=64 AllReduce numerator overflow above the 2^51 fast path"
+             (not (equal (os/overlap-spec-validate ar-w64) "")))
+      (check "accept W=64 dense 2^51-1 (fast-path bound is exact)" (equal (os/overlap-spec-validate ar-w64-ok) ""))
+      (check "W=64 dense 2^51-1 schedule builds" (eq (car (os/overlap-schedule-build ar-w64-ok cm)) 'ok))
+      (check "reject dense sum that wraps back to a positive fixnum" (not (equal (os/overlap-spec-validate sum-wrap) "")))
+      (check "reject bucket-grads sum that wraps back to a positive fixnum"
+             (eq (car (os/overlap-bucket-grads dp-wrap 1000000000000000000 'f32)) 'err))
+      (check "reject bucket-grads byte product overflow"
+             (eq (car (os/overlap-bucket-grads '(300000000000000000) 1000000000000000000 'f32)) 'err)))
     (gate1-corrupt-bypasses! sc4 sc4-f sc4-s)
     t))
 
