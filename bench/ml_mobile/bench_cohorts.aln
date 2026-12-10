@@ -1,0 +1,1419 @@
+;;; bench/ml_mobile/bench_cohorts.aln -- Pure Section 3.5 append-only 7-event cohort state machine,
+;;; Domain 1 & Domain 2 integrity verifier, unified no-promotion integrity_repair cascade, and
+;;; exact K \ {schedule} all-schedule decode join dominance evaluator for ampk-bench-v13
+;;; (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Section 3.5 and Section 4).
+;;; 100% pure (`--caps none --strict-types`).
+
+(module bench_cohorts
+  (import bench_jcs :as bj)
+  (import bench_quality :as bq)
+  (import bench_screens :as bs)
+  (import result :as res)
+  (export CohortState cohortstate-cid cohortstate-metric cohortstate-ckey cohortstate-ckey-base
+          cohortstate-reg-seq cohortstate-j-at-reg cohortstate-s-planned cohortstate-status
+          cohortstate-repair-inv cohortstate-active-headline
+          ReplayOut replayout-d1-ok replayout-d1-err replayout-d2-ok replayout-d2-err
+          replayout-head-sha replayout-cohorts replayout-cohort-order
+          replayout-void-by-k replayout-void-total replayout-anomalies
+          derive-claim-key derive-claim-key-base
+          lookup-governing-quality
+          replay-cohorts-and-results)
+
+  ;; One quality_archived log record committed by its 37-field quality_key_fields.
+  (struct QArchRec
+    (idx i64)
+    (entry-sha str)
+    (qrow-id str)
+    (qkey-hash str)
+    (archive-file str)
+    (repaired bool)
+    (repaired-at i64))
+
+  ;; One session_started record within an open cohort.
+  (struct StartRec
+    (idx i64)
+    (run-nonce str)
+    (start-ts int)
+    (entry-sha str))
+
+  ;; One session_terminal record within a cohort.
+  (struct TermRec
+    (idx i64)
+    (run-nonce str)
+    (end-ts int)
+    (term-kind str)
+    (eligible bool)
+    (win-ratio (res/Option f64))
+    (archive-file str)
+    (entry-sha str)
+    (dep-repaired bool))
+
+  ;; Tracks contiguous multi-metric session_started batch for one physical session_id.
+  (struct StartBatch
+    (first-idx i64)
+    (last-idx i64)
+    (run-nonce str)
+    (last-sha str)
+    (broken bool))
+
+  ;; Per-(headline_cohort_id, metric) absorbing state machine record.
+  (struct CohortState
+    (cid str)
+    (metric str)
+    (ckey str)
+    (ckey-base str)
+    (schedule str)
+    (c-arm str)
+    (reg-seq i64)
+    (reg-idx i64)
+    (reg-sha str)
+    (j-at-reg i64)
+    (s-planned i64)
+    (planned-order (list str))
+    (planned-map (map str bj/JObjMap))
+    (reg-a bj/JObjMap)
+    (reg-c bj/JObjMap)
+    (bundle-file str)
+    (waiver str)
+    (status str)
+    (settle-idx i64)
+    (repair-inv bool)
+    (repair-inv-at i64)
+    (active-headline bool)
+    (started (map str StartRec))
+    (terminated (map str TermRec))
+    (cited-q-shas (list str))
+    (obs-os-build str)
+    (obs-browser-build str)
+    (has-void bool)
+    (has-withdraw bool)
+    (void-sha str)
+    (withdraw-sha str)
+    (valid-void-at i64)
+    (withdraw-at i64)
+    (invalid-at i64)
+    (term-inelig-at i64)
+    (void-for-k i64))
+
+  ;; Complete deterministic replay state across events e[0..N-1].
+  (struct LogState
+    (cohorts (map str CohortState))
+    (order (list str))
+    (max-seq (map str i64))
+    (void-by-k (map str i64))
+    (void-total i64)
+    (first-q (map str QArchRec))
+    (q-by-sha (map str QArchRec))
+    (q-by-id (map str QArchRec))
+    (batches (map str StartBatch))
+    (repaired (map str i64))
+    (anomalies (list str))
+    (d1-err str))
+
+  ;; Final Domain 1 + Domain 2 replay summary returned to CLI and fixture runners.
+  (struct ReplayOut
+    (d1-ok bool)
+    (d1-err str)
+    (d2-ok bool)
+    (d2-err str)
+    (head-sha str)
+    (cohorts (map str CohortState))
+    (cohort-order (list str))
+    (void-by-k (map str i64))
+    (void-total i64)
+    (anomalies (list str)))
+
+  ;; ---- Checker-derived claim comparison key K and K_base = K \ {schedule} ----
+
+  ;; True when metric is a memory peak metric (kv_capacity_tokens enters K ONLY here!).
+  (def- mem-metric? ((m str)) -> bool
+    (or (equal m "charged_peak") (equal m "rss_peak")))
+
+  ;; Build canonical JObjMap for claim comparison key K (optionally omitting schedule for K_base).
+  (def- build-claim-key-obj ((a bj/JObjMap) (c bj/JObjMap) (metric str) (incl-sched bool)) -> bj/JObjMap
+    (let* ((dev (match (bj/obj-obj a "device") ((res/Some m) m) ((res/None) (map))))
+           (mdl (match (bj/obj-obj a "model") ((res/Some m) m) ((res/None) (map))))
+           (wl (match (bj/obj-obj a "workload") ((res/Some m) m) ((res/None) (map))))
+           (cwh (match (bj/obj-obj c "whisper") ((res/Some m) m) ((res/None) (map))))
+           (cfg (bj/obj-str c "config" ""))
+           (k0 (put (put (put (put (put (put (map)
+                 "device.name" (bj/obj-get dev "name"))
+                 "device.chip" (bj/obj-get dev "chip"))
+                 "device.os" (bj/obj-get dev "os"))
+                 "device.browser" (bj/obj-get dev "browser"))
+                 "model.source_sha256" (bj/obj-get mdl "source_sha256"))
+                 "workload" (bj/JObj wl)))
+           (k1 (put (put (put (put (put (put k0
+                 "prompt_tokens" (bj/obj-get a "prompt_tokens"))
+                 "gen_tokens" (bj/obj-get a "gen_tokens"))
+                 "metric" (bj/JStr metric))
+                 "config" (bj/JStr cfg))
+                 "comparison_class" (bj/obj-get c "comparison_class"))
+                 "arm_A" (bj/obj-get a "arm")))
+           (k2 (put (put (put (put (put (put k1
+                 "A.backend_requested" (bj/obj-get a "backend_requested"))
+                 "arm_C" (bj/obj-get c "arm"))
+                 "C.backend_requested" (bj/obj-get c "backend_requested"))
+                 "C.quant" (bj/obj-get c "quant"))
+                 "C.kv_type" (bj/obj-get c "kv_type"))
+                 "C.weights_mode" (bj/obj-get c "weights_mode")))
+           (k3 (put (put (put (put (put k2
+                 "C.runtime_repack" (bj/JBool (bs/runtime-repack? c)))
+                 "C.delegate" (bj/obj-get c "delegate"))
+                 "C.delegate_compute_units" (bj/obj-get c "delegate_compute_units"))
+                 "mode" (bj/obj-get wl "mode"))
+                 "C.whisper.fallback" (bj/obj-get cwh "fallback")))
+           (k4 (if incl-sched (put k3 "schedule" (bj/obj-get c "schedule")) k3))
+           (k5 (if (mem-metric? metric) (put k4 "kv_capacity_tokens" (bj/obj-get c "kv_capacity_tokens")) k4))
+           (k6 (if (equal cfg "matched") (put k5 "A.weights_mode" (bj/obj-get a "weights_mode")) k5)))
+      k6))
+
+  ;; Derive canonical RFC 8785 JCS SHA-256 string for claim comparison key K (never trusted as declared).
+  (def derive-claim-key ((a bj/JObjMap) (c bj/JObjMap) (metric str)) -> str
+    (bj/jcs-sha256-or (bj/JObj (build-claim-key-obj a c metric t)) ""))
+
+  ;; Derive canonical RFC 8785 JCS SHA-256 string for schedule-stripped key K_base = K \ {schedule}.
+  (def derive-claim-key-base ((a bj/JObjMap) (c bj/JObjMap) (metric str)) -> str
+    (bj/jcs-sha256-or (bj/JObj (build-claim-key-obj a c metric nil)) ""))
+
+  ;; Composite cohort map key "(headline_cohort_id|metric)".
+  (def- cm-id ((cid str) (metric str)) -> str (cat cid "|" metric))
+
+  ;; ---- Domain 1 Pre-Pass: Hash Chain, Archive Digests, & integrity_repair Eligibility ----
+
+  ;; True when event_type is an archive-bearing entry eligible to be targeted by integrity_repair.
+  (def- repair-target-type? ((et str)) -> bool
+    (or (equal et "quality_archived")
+        (equal et "session_terminal")
+        (equal et "cohort_registered")
+        (equal et "cohort_voided")
+        (equal et "cohort_withdrawn")))
+
+  ;; True when event_type is one of the 7 normative cohort event kinds.
+  (def- valid-event-type? ((et str)) -> bool
+    (or (repair-target-type? et) (equal et "session_started") (equal et "integrity_repair")))
+
+  ;; Verify one referenced file exists in files map and matches expected SHA-256 hex digest.
+  (def- file-hash-ok? ((files (map str str)) (path str) (want-sha str)) -> bool
+    (and (fx> (len path) 0) (has files path) (equal (bj/sha256-str (get files path)) want-sha)))
+
+  ;; Verify all sidecars referenced inside a quality_archived row JSON.
+  (def- qrow-sidecars-ok? ((qrow bj/JObjMap) (files (map str str))) -> bool
+    (let* ((q (match (bj/obj-obj qrow "quality") ((res/Some m) m) ((res/None) (map))))
+           (wh (match (bj/obj-obj qrow "whisper") ((res/Some m) m) ((res/None) (map))))
+           (nf-ok (if (bj/obj-null? q "pos_nll_file") t
+                    (file-hash-ok? files (bj/obj-str q "pos_nll_file" "") (bj/obj-str q "pos_nll_sha256" ""))))
+           (tf-ok (if (bj/obj-null? q "pos_top1_file") t
+                    (file-hash-ok? files (bj/obj-str q "pos_top1_file" "") (bj/obj-str q "pos_top1_sha256" ""))))
+           (nl-ok (if (bj/obj-null? qrow "nolookahead_tokens_file") t
+                    (file-hash-ok? files (bj/obj-str qrow "nolookahead_tokens_file" "")
+                                   (bj/obj-str qrow "nolookahead_tokens_sha256" ""))))
+           (pl-ok (if (bj/obj-null? qrow "pipelined_tokens_file") t
+                    (file-hash-ok? files (bj/obj-str qrow "pipelined_tokens_file" "")
+                                   (bj/obj-str qrow "pipelined_tokens_sha256" ""))))
+           (wf-ok (if (bj/obj-null? wh "whisper_utterances_file") t
+                    (file-hash-ok? files (bj/obj-str wh "whisper_utterances_file" "")
+                                   (bj/obj-str wh "whisper_utterances_sha256" "")))))
+      (and nf-ok tf-ok nl-ok pl-ok wf-ok)))
+
+  ;; True iff archive-bearing entry e has all its referenced archive/sidecar files intact with matching SHA-256.
+  (def- entry-archive-intact? ((e bj/JObjMap) (files (map str str))) -> bool
+    (let ((et (bj/obj-str e "event_type" "")))
+      (cond
+        ((equal et "cohort_registered")
+         (file-hash-ok? files (bj/obj-str e "replay_bundle_file" "") (bj/obj-str e "replay_bundle_sha256" "")))
+        ((equal et "session_terminal")
+         (file-hash-ok? files (bj/obj-str e "archive_file" "") (bj/obj-str e "terminal_evidence_sha256" "")))
+        ((equal et "cohort_voided")
+         (file-hash-ok? files (bj/obj-str e "precheck_evidence_file" "") (bj/obj-str e "precheck_evidence_sha256" "")))
+        ((equal et "cohort_withdrawn")
+         (file-hash-ok? files (bj/obj-str e "withdraw_note_file" "") (bj/obj-str e "withdraw_note_sha256" "")))
+        ((equal et "quality_archived")
+         (let ((af (bj/obj-str e "archive_file" ""))
+               (asha (bj/obj-str e "quality_evidence_sha256" "")))
+           (if (not (file-hash-ok? files af asha))
+             nil
+             (match (bj/parse-jval (get files af))
+               ((res/Err _) nil)
+               ((res/Ok qv)
+                (match (bj/jobj-val qv)
+                  ((res/None) nil)
+                  ((res/Some qm) (qrow-sidecars-ok? qm files))))))))
+        (t t))))
+
+  ;; Pass 1 over log entries: validate JCS hash chain, suffix ints, event types, and collect valid integrity_repair targets.
+  (def- scan-chain-pass1 ((evs bj/JArrVec) (i i64) (n i64) (prev-sha (res/Option str))
+                         (files (map str str)) (fresh-rep bool)
+                         (by-sha (map str bj/JObjMap)) (repaired (map str i64)))
+    -> (res/Result (pair str (map str i64)) str)
+    (if (fx>= i n)
+      (res/Ok (cons (match prev-sha ((res/Some s) s) ((res/None) "")) repaired))
+      (match (at evs i)
+        ((bj/JObj e)
+         (match (bj/validate-suffix-ints (bj/JObj e))
+           ((res/Err err) (res/Err (cat "domain1[e" (str i) "]: " err)))
+           ((res/Ok _)
+            (let* ((et (bj/obj-str e "event_type" ""))
+                   (esha (bj/obj-str e "entry_sha256" ""))
+                   (calc (bj/jcs-sha256-or (bj/JObj (del e "entry_sha256")) ""))
+                   (prev-ok (match prev-sha
+                              ((res/None) (bj/obj-null? e "prev_entry_sha256"))
+                              ((res/Some ps) (equal (bj/obj-str e "prev_entry_sha256" "") ps)))))
+              (cond
+                ((not (valid-event-type? et)) (res/Err (cat "domain1[e" (str i) "]: invalid event_type " et)))
+                ((not prev-ok) (res/Err (cat "domain1[e" (str i) "]: broken prev_entry_sha256 chain")))
+                ((or (fx= (len esha) 0) (not (equal esha calc)))
+                 (res/Err (cat "domain1[e" (str i) "]: entry_sha256 mismatch")))
+                ((has by-sha esha) (res/Err (cat "domain1[e" (str i) "]: duplicate entry_sha256")))
+                ((equal et "integrity_repair")
+                 (let ((tgt (bj/obj-str e "target_entry_sha256" ""))
+                       (rnf (bj/obj-str e "repair_note_file" ""))
+                       (rns (bj/obj-str e "repair_note_sha256" "")))
+                   (cond
+                     ((not (file-hash-ok? files rnf rns))
+                      (res/Err (cat "domain1[e" (str i) "]: missing or corrupt repair_note_file")))
+                     ((not (has by-sha tgt))
+                      (res/Err (cat "domain1[e" (str i) "]: integrity_repair targets unknown or future entry")))
+                     (t (let* ((te (get by-sha tgt))
+                               (tet (bj/obj-str te "event_type" "")))
+                          (cond
+                            ((not (repair-target-type? tet))
+                             (res/Err (cat "domain1[e" (str i) "]: integrity_repair cannot target " tet)))
+                            ((and fresh-rep (entry-archive-intact? te files))
+                             (res/Err (cat "domain1[e" (str i) "]: integrity_repair cannot target intact healthy archive")))
+                            (t (let ((rep2 (if (has repaired tgt) repaired (put repaired tgt i))))
+                                 (scan-chain-pass1 evs (fx+ i 1) n (res/Some esha) files fresh-rep
+                                                   (put by-sha esha e) rep2)))))))))
+                (t (scan-chain-pass1 evs (fx+ i 1) n (res/Some esha) files fresh-rep (put by-sha esha e) repaired)))))))
+        (_ (res/Err (cat "domain1[e" (str i) "]: log entry must be object"))))))
+
+  ;; Pass 2 over log entries: verify every non-repaired archive/sidecar hash and every intact quality_archived 37-field key.
+  (def- scan-archives-pass2 ((evs bj/JArrVec) (i i64) (n i64) (files (map str str)) (repaired (map str i64)))
+    -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at evs i)
+        ((bj/JObj e)
+         (let ((et (bj/obj-str e "event_type" ""))
+               (esha (bj/obj-str e "entry_sha256" "")))
+           (cond
+             ((has repaired esha) (scan-archives-pass2 evs (fx+ i 1) n files repaired))
+             ((not (repair-target-type? et)) (scan-archives-pass2 evs (fx+ i 1) n files repaired))
+             ((not (entry-archive-intact? e files))
+              (res/Err (cat "domain1[e" (str i) "]: missing or hash-mismatched immutable archive/sidecar for " et)))
+             ((equal et "quality_archived")
+              (match (bj/obj-obj e "quality_key_fields")
+                ((res/None) (res/Err (cat "domain1[e" (str i) "]: quality_archived missing quality_key_fields")))
+                ((res/Some kf)
+                 (match (bj/parse-jval (get files (bj/obj-str e "archive_file" "")))
+                   ((res/Err err) (res/Err (cat "domain1[e" (str i) "]: bad quality archive JSON: " err)))
+                   ((res/Ok qv)
+                    (match (bj/jobj-val qv)
+                      ((res/None) (res/Err (cat "domain1[e" (str i) "]: quality archive must be object")))
+                      ((res/Some qm)
+                       (match (bq/derive-quality-key-fields qm)
+                         ((res/Err err) (res/Err (cat "domain1[e" (str i) "]: " err)))
+                         ((res/Ok dk)
+                          (if (bj/jcs-equal? (bj/JObj kf) (bj/JObj dk))
+                            (scan-archives-pass2 evs (fx+ i 1) n files repaired)
+                            (res/Err (cat "domain1[e" (str i) "]: quality_key_fields diverges from archived row Q"))))))))))))
+             (t (scan-archives-pass2 evs (fx+ i 1) n files repaired)))))
+        (_ (res/Err "domain1: entry must be object")))))
+
+  ;; ---- Forward Prefix Replay & Absorbing 1 -> 2 -> 3 -> 4 Sweep ----
+
+  ;; Helper: set a CohortState's status & settle-idx (strictly absorbing!).
+  (def- cs-settle ((cs CohortState) (new-st str) (t-idx i64) (mark-rep bool)) -> CohortState
+    (if (not (equal (cohortstate-status cs) "incomplete"))
+      cs
+      (let ((ri (or (cohortstate-repair-inv cs) mark-rep))
+            (rat (if (and mark-rep (fx< (cohortstate-repair-inv-at cs) 0)) t-idx (cohortstate-repair-inv-at cs))))
+        (make-cohortstate (cohortstate-cid cs) (cohortstate-metric cs) (cohortstate-ckey cs) (cohortstate-ckey-base cs)
+                          (cohortstate-schedule cs) (cohortstate-c-arm cs) (cohortstate-reg-seq cs) (cohortstate-reg-idx cs)
+                          (cohortstate-reg-sha cs) (cohortstate-j-at-reg cs) (cohortstate-s-planned cs)
+                          (cohortstate-planned-order cs) (cohortstate-planned-map cs)
+                          (cohortstate-reg-a cs) (cohortstate-reg-c cs) (cohortstate-bundle-file cs) (cohortstate-waiver cs)
+                          new-st t-idx ri rat nil
+                          (cohortstate-started cs) (cohortstate-terminated cs) (cohortstate-cited-q-shas cs)
+                          (cohortstate-obs-os-build cs) (cohortstate-obs-browser-build cs)
+                          (cohortstate-has-void cs) (cohortstate-has-withdraw cs)
+                          (cohortstate-void-sha cs) (cohortstate-withdraw-sha cs)
+                          (cohortstate-valid-void-at cs) (cohortstate-withdraw-at cs)
+                          (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs)))))
+
+  ;; Helper: mark an already-settled cohort repair_invalidated = true without changing its historical status.
+  (def- cs-mark-repair-inv ((cs CohortState) (t-rep i64)) -> CohortState
+    (let ((rat (if (fx< (cohortstate-repair-inv-at cs) 0) t-rep (cohortstate-repair-inv-at cs))))
+      (make-cohortstate (cohortstate-cid cs) (cohortstate-metric cs) (cohortstate-ckey cs) (cohortstate-ckey-base cs)
+                        (cohortstate-schedule cs) (cohortstate-c-arm cs) (cohortstate-reg-seq cs) (cohortstate-reg-idx cs)
+                        (cohortstate-reg-sha cs) (cohortstate-j-at-reg cs) (cohortstate-s-planned cs)
+                        (cohortstate-planned-order cs) (cohortstate-planned-map cs)
+                        (cohortstate-reg-a cs) (cohortstate-reg-c cs) (cohortstate-bundle-file cs) (cohortstate-waiver cs)
+                        (cohortstate-status cs) (cohortstate-settle-idx cs) t rat nil
+                        (cohortstate-started cs) (cohortstate-terminated cs) (cohortstate-cited-q-shas cs)
+                        (cohortstate-obs-os-build cs) (cohortstate-obs-browser-build cs)
+                        (cohortstate-has-void cs) (cohortstate-has-withdraw cs)
+                        (cohortstate-void-sha cs) (cohortstate-withdraw-sha cs)
+                        (cohortstate-valid-void-at cs) (cohortstate-withdraw-at cs)
+                        (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs))))
+
+  ;; Compute P_prev(X): max registration_seq of a "pass" cohort P on key K with P.seq < max-seq that was NOT
+  ;; already repair_invalidated before x-reg-idx (returns 0 if none).
+  (def- find-p-prev ((cohorts (map str CohortState)) (ks (list str)) (ckey str)
+                     (x-seq i64) (x-reg-idx i64) (best i64)) -> i64
+    (if (null ks)
+      best
+      (let* ((c (get cohorts (car ks)))
+             (ok (and (equal (cohortstate-ckey c) ckey)
+                      (fx< (cohortstate-reg-seq c) x-seq)
+                      (equal (cohortstate-status c) "pass")
+                      (or (not (cohortstate-repair-inv c))
+                          (fx>= (cohortstate-repair-inv-at c) x-reg-idx)))))
+        (find-p-prev cohorts (cdr ks) ckey x-seq x-reg-idx
+                     (if (and ok (fx> (cohortstate-reg-seq c) best)) (cohortstate-reg-seq c) best)))))
+
+  ;; Count "fail" cohorts Y on key K with p-prev < Y.seq < x-seq.
+  (def- count-j-fails ((cohorts (map str CohortState)) (ks (list str)) (ckey str)
+                       (p-prev i64) (x-seq i64) (cnt i64)) -> i64
+    (if (null ks)
+      cnt
+      (let* ((c (get cohorts (car ks)))
+             (hit (and (equal (cohortstate-ckey c) ckey)
+                       (fx> (cohortstate-reg-seq c) p-prev)
+                       (fx< (cohortstate-reg-seq c) x-seq)
+                       (equal (cohortstate-status c) "fail"))))
+        (count-j-fails cohorts (cdr ks) ckey p-prev x-seq (if hit (fx+ cnt 1) cnt)))))
+
+  ;; True iff any earlier cohort Y on K with Y.seq < x-seq is still "incomplete".
+  (def- any-pred-incomplete? ((cohorts (map str CohortState)) (ks (list str)) (ckey str) (x-seq i64)) -> bool
+    (if (null ks)
+      nil
+      (let ((c (get cohorts (car ks))))
+        (if (and (equal (cohortstate-ckey c) ckey) (fx< (cohortstate-reg-seq c) x-seq)
+                 (equal (cohortstate-status c) "incomplete"))
+          t
+          (any-pred-incomplete? cohorts (cdr ks) ckey x-seq)))))
+
+  ;; True iff two cohorts have identical BOTH-arms (A.engine_sha256, A.exec_artifact_sha256, C.engine_sha256, C.exec_artifact_sha256).
+  (def- same-engine-exec? ((a CohortState) (b CohortState)) -> bool
+    (let ((ra1 (cohortstate-reg-a a)) (rc1 (cohortstate-reg-c a))
+          (ra2 (cohortstate-reg-a b)) (rc2 (cohortstate-reg-c b)))
+      (and (equal (bj/obj-str ra1 "engine_sha256" "") (bj/obj-str ra2 "engine_sha256" ""))
+           (equal (bj/obj-str ra1 "exec_artifact_sha256" "") (bj/obj-str ra2 "exec_artifact_sha256" ""))
+           (equal (bj/obj-str rc1 "engine_sha256" "") (bj/obj-str rc2 "engine_sha256" ""))
+           (equal (bj/obj-str rc1 "exec_artifact_sha256" "") (bj/obj-str rc2 "exec_artifact_sha256" "")))))
+
+  ;; True iff any "fail" cohort Y in (p-prev, X.seq) on K shares identical BOTH-arms engine+exec_artifact as X.
+  (def- identical-engine-locked? ((cohorts (map str CohortState)) (ks (list str)) (x CohortState) (p-prev i64)) -> bool
+    (if (null ks)
+      nil
+      (let ((y (get cohorts (car ks))))
+        (if (and (equal (cohortstate-ckey y) (cohortstate-ckey x))
+                 (fx> (cohortstate-reg-seq y) p-prev)
+                 (fx< (cohortstate-reg-seq y) (cohortstate-reg-seq x))
+                 (equal (cohortstate-status y) "fail")
+                 (same-engine-exec? x y))
+          t
+          (identical-engine-locked? cohorts (cdr ks) x p-prev)))))
+
+  ;; True iff every planned session_id of X has a matching eligible session_terminal.
+  (def- all-sessions-passed? ((order (list str)) (terms (map str TermRec))) -> bool
+    (cond
+      ((null order) t)
+      ((and (has terms (car order)) (termrec-eligible (get terms (car order))))
+       (all-sessions-passed? (cdr order) terms))
+      (t nil)))
+
+  ;; Collect all open ("incomplete") cohort IDs on claim key ckey sorted in strictly ascending registration_seq order.
+  (def- open-ids-for-key ((cohorts (map str CohortState)) (all-ids (list str)) (ckey str) (acc (list str))) -> (list str)
+    (if (null all-ids)
+      (sort-ids-by-seq cohorts acc)
+      (let* ((id (car all-ids)) (c (get cohorts id)))
+        (open-ids-for-key cohorts (cdr all-ids) ckey
+                          (if (and (equal (cohortstate-ckey c) ckey) (equal (cohortstate-status c) "incomplete"))
+                            (cons id acc) acc)))))
+
+  ;; Insertion sort of short cohort-id list by ascending registration_seq.
+  (def- sort-ids-by-seq ((cohorts (map str CohortState)) (xs (list str))) -> (list str)
+    (if (null xs) nil (insert-id-seq cohorts (car xs) (sort-ids-by-seq cohorts (cdr xs)))))
+
+  ;; Insert id into seq-sorted list ys.
+  (def- insert-id-seq ((cohorts (map str CohortState)) (id str) (ys (list str))) -> (list str)
+    (cond
+      ((null ys) (list id))
+      ((fx<= (cohortstate-reg-seq (get cohorts id)) (cohortstate-reg-seq (get cohorts (car ys)))) (cons id ys))
+      (t (cons (car ys) (insert-id-seq cohorts id (cdr ys))))))
+
+  ;; Evaluate one open cohort X at event index t in exact absorbing step order 1 -> 2 -> 3 -> 4.
+  (def- eval-open-cohort-step ((st LogState) (id str) (t-idx i64) (is-rep bool) (aff-keys (map str bool)))
+    -> (pair LogState bool)
+    (let* ((cohorts (logstate-cohorts st))
+           (x (get cohorts id))
+           (ck (cohortstate-ckey x))
+           (all-ids (logstate-order st)))
+      (cond
+        ((not (equal (cohortstate-status x) "incomplete")) (cons st nil))
+        ;; Step 1: absorbing void_pre_warmup
+        ((fx= (cohortstate-valid-void-at x) t-idx)
+         (let* ((x2 (cs-settle x "void_pre_warmup" t-idx nil))
+                (vk (logstate-void-by-k st))
+                (cur-v (if (has vk ck) (get vk ck) 0))
+                (st2 (make-logstate (put cohorts id x2) all-ids (logstate-max-seq st)
+                                    (put vk ck (fx+ cur-v 1)) (fx+ (logstate-void-total st) 1)
+                                    (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
+                                    (logstate-batches st) (logstate-repaired st) (logstate-anomalies st) (logstate-d1-err st))))
+           (cons st2 t)))
+        ;; Step 2: immediate history-independent absorbing "fail"
+        ((or (fx= (cohortstate-withdraw-at x) t-idx)
+             (fx= (cohortstate-invalid-at x) t-idx)
+             (fx= (cohortstate-term-inelig-at x) t-idx)
+             (and is-rep (has aff-keys ck) (fx< (cohortstate-reg-idx x) t-idx))
+             (fx< (cohortstate-s-planned x) (fx+ 2 (cohortstate-j-at-reg x))))
+         (let* ((mark-r (and is-rep (has aff-keys ck) (fx< (cohortstate-reg-idx x) t-idx)))
+                (x2 (cs-settle x "fail" t-idx mark-r)))
+           (cons (ls-with-cohorts st (put cohorts id x2)) t)))
+        ;; Step 3: predecessor hold (BEFORE any P_prev-dependent predicate!)
+        ((any-pred-incomplete? cohorts all-ids ck (cohortstate-reg-seq x))
+         (cons st nil))
+        ;; Step 4: settled-history evaluation (P_prev and j permanently frozen!)
+        (t (let* ((pp (find-p-prev cohorts all-ids ck (cohortstate-reg-seq x) (cohortstate-reg-idx x) 0))
+                  (j-now (count-j-fails cohorts all-ids ck pp (cohortstate-reg-seq x) 0))
+                  (waived (fx> (len (cohortstate-waiver x)) 0))
+                  (locked (and (not waived) (identical-engine-locked? cohorts all-ids x pp))))
+             (cond
+               ((or (fx< (cohortstate-s-planned x) (fx+ 2 j-now)) locked)
+                (cons (ls-with-cohorts st (put cohorts id (cs-settle x "fail" t-idx nil))) t))
+               ((all-sessions-passed? (cohortstate-planned-order x) (cohortstate-terminated x))
+                (cons (ls-with-cohorts st (put cohorts id (cs-settle x "pass" t-idx nil))) t))
+               (t (cons st nil))))))))
+
+  ;; Helper to update cohorts map on LogState.
+  (def- ls-with-cohorts ((st LogState) (cs (map str CohortState))) -> LogState
+    (make-logstate cs (logstate-order st) (logstate-max-seq st) (logstate-void-by-k st)
+                   (logstate-void-total st) (logstate-first-q st) (logstate-q-by-sha st)
+                   (logstate-q-by-id st) (logstate-batches st) (logstate-repaired st) (logstate-anomalies st) (logstate-d1-err st)))
+
+  ;; Sweep one sorted list of open cohort IDs on one key K; returns (LogState . changed?).
+  (def- sweep-key-ids ((st LogState) (ids (list str)) (t-idx i64) (is-rep bool)
+                       (aff-keys (map str bool)) (changed bool)) -> (pair LogState bool)
+    (if (null ids)
+      (cons st changed)
+      (let ((r (eval-open-cohort-step st (car ids) t-idx is-rep aff-keys)))
+        (sweep-key-ids (car r) (cdr ids) t-idx is-rep aff-keys (or changed (cdr r))))))
+
+  ;; Fixed-point sweep over all Affected_Keys(t) in strictly ascending registration_seq order until convergence.
+  (def- sweep-affected-keys ((st LogState) (keys (list str)) (t-idx i64) (is-rep bool) (aff-map (map str bool))) -> LogState
+    (let ((r (sweep-keys-once st keys t-idx is-rep aff-map nil)))
+      (if (cdr r) (sweep-affected-keys (car r) keys t-idx is-rep aff-map) (car r))))
+
+  ;; Run one pass across all affected keys.
+  (def- sweep-keys-once ((st LogState) (keys (list str)) (t-idx i64) (is-rep bool)
+                         (aff-map (map str bool)) (changed bool)) -> (pair LogState bool)
+    (if (null keys)
+      (cons st changed)
+      (let* ((open-ids (open-ids-for-key (logstate-cohorts st) (logstate-order st) (car keys) nil))
+             (r (sweep-key-ids st open-ids t-idx is-rep aff-map nil)))
+        (sweep-keys-once (car r) (cdr keys) t-idx is-rep aff-map (or changed (cdr r))))))
+
+  ;; ---- Individual Event Application Helpers ----
+
+  ;; True iff string x occurs in list xs.
+  (def- s-in? ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (s-in? x (cdr xs)))))
+
+  ;; True iff cohort X directly or transitively cites archive-bearing entry hash tgt.
+  (def- cohort-hit-by-target? ((c CohortState) (tgt str)) -> bool
+    (or (equal (cohortstate-reg-sha c) tgt)
+        (and (fx> (len (cohortstate-void-sha c)) 0) (equal (cohortstate-void-sha c) tgt))
+        (and (fx> (len (cohortstate-withdraw-sha c)) 0) (equal (cohortstate-withdraw-sha c) tgt))
+        (s-in? tgt (cohortstate-cited-q-shas c))
+        (any-term-sha? (cohortstate-terminated c) (map-keys (cohortstate-terminated c)) tgt)))
+
+  ;; True iff any session_terminal in terms has entry_sha == tgt.
+  (def- any-term-sha? ((terms (map str TermRec)) (ks (list str)) (tgt str)) -> bool
+    (cond
+      ((null ks) nil)
+      ((equal (termrec-entry-sha (get terms (car ks))) tgt) t)
+      (t (any-term-sha? terms (cdr ks) tgt))))
+
+  ;; Parse planned_sessions array from cohort_registered into (order . map).
+  (def- parse-planned-sessions ((arr bj/JArrVec) (i i64) (n i64) (ord (list str)) (pm (map str bj/JObjMap)))
+    -> (res/Result (pair (list str) (map str bj/JObjMap)) str)
+    (if (fx>= i n)
+      (res/Ok (cons (reverse ord) pm))
+      (match (at arr i)
+        ((bj/JObj s)
+         (let ((sid (bj/obj-str s "session_id" "")))
+           (if (or (fx= (len sid) 0) (has pm sid))
+             (res/Err "cohort_registered: missing or duplicate planned session_id")
+             (parse-planned-sessions arr (fx+ i 1) n (cons sid ord) (put pm sid s)))))
+        (_ (res/Err "cohort_registered: planned_sessions element must be object")))))
+
+  ;; Collect quality_archived entry_shas cited by delegate_probes[] inside replay_bundle_file (if intact).
+  (def- bundle-cited-qshas ((bundle-file str) (files (map str str)) (q-by-id (map str QArchRec))) -> (list str)
+    (if (not (has files bundle-file))
+      nil
+      (match (bj/parse-jval (get files bundle-file))
+        ((res/Err _) nil)
+        ((res/Ok bv)
+         (match (bj/jobj-val bv)
+           ((res/None) nil)
+           ((res/Some bm)
+            (match (bj/obj-arr bm "delegate_probes")
+              ((res/None) nil)
+              ((res/Some dps) (collect-dp-qshas dps 0 (len dps) q-by-id nil)))))))))
+
+  ;; Extract quality_archived entry_shas referenced by delegate_probes[].
+  (def- collect-dp-qshas ((dps bj/JArrVec) (i i64) (n i64) (q-by-id (map str QArchRec)) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (match (at dps i)
+        ((bj/JObj dp)
+         (let* ((d1 (match (bj/obj-obj dp "delegate_quality_row_id") ((res/Some m) m) ((res/None) (map))))
+                (x1 (match (bj/obj-obj dp "xnnpack_quality_row_id") ((res/Some m) m) ((res/None) (map))))
+                (rids (list (bj/obj-str d1 "decode" "") (bj/obj-str d1 "prefill" "")
+                            (bj/obj-str x1 "decode" "") (bj/obj-str x1 "prefill" ""))))
+           (collect-dp-qshas dps (fx+ i 1) n q-by-id (add-qids-to-shas rids q-by-id acc))))
+        (_ (collect-dp-qshas dps (fx+ i 1) n q-by-id acc)))))
+
+  ;; Map quality_row_ids to their quality_archived entry_shas.
+  (def- add-qids-to-shas ((rids (list str)) (q-by-id (map str QArchRec)) (acc (list str))) -> (list str)
+    (if (null rids)
+      acc
+      (let ((rid (car rids)))
+        (if (and (fx> (len rid) 0) (has q-by-id rid))
+          (let ((sh (qarchrec-entry-sha (get q-by-id rid))))
+            (add-qids-to-shas (cdr rids) q-by-id (if (s-in? sh acc) acc (cons sh acc))))
+          (add-qids-to-shas (cdr rids) q-by-id acc)))))
+
+  ;; Apply quality_archived event e[t] (committing 37-field quality_key directly from e[t].quality_key_fields).
+  (def- apply-quality-archived ((st LogState) (e bj/JObjMap) (t-idx i64)) -> LogState
+    (let* ((esha (bj/obj-str e "entry_sha256" ""))
+           (qrid (bj/obj-str e "quality_row_id" ""))
+           (af (bj/obj-str e "archive_file" ""))
+           (kf (match (bj/obj-obj e "quality_key_fields") ((res/Some m) m) ((res/None) (map))))
+           (qkh (bj/jcs-sha256-or (bj/JObj kf) ""))
+           (rec (make-qarchrec t-idx esha qrid qkh af nil -1))
+           (fq (if (has (logstate-first-q st) qkh) (logstate-first-q st) (put (logstate-first-q st) qkh rec))))
+      (make-logstate (logstate-cohorts st) (logstate-order st) (logstate-max-seq st)
+                     (logstate-void-by-k st) (logstate-void-total st)
+                     fq (put (logstate-q-by-sha st) esha rec) (put (logstate-q-by-id st) qrid rec)
+                     (logstate-batches st) (logstate-repaired st) (logstate-anomalies st) (logstate-d1-err st))))
+
+  ;; Apply cohort_registered event e[t], returning (LogState . affected-keys).
+  (def- apply-cohort-registered ((st LogState) (e bj/JObjMap) (t-idx i64) (files (map str str)))
+    -> (pair LogState (list str))
+    (let* ((cid (bj/obj-str e "headline_cohort_id" ""))
+           (metric (bj/obj-str e "metric" ""))
+           (id (cm-id cid metric))
+           (cohorts (logstate-cohorts st)))
+      (if (has cohorts id)
+        ;; Duplicate cohort_registered targeting existing cohort: invalid on open, audit no-op on settled!
+        (let ((ex (get cohorts id)))
+          (if (equal (cohortstate-status ex) "incomplete")
+            (cons (ls-with-cohorts st (put cohorts id (cs-set-invalid ex t-idx))) (list (cohortstate-ckey ex)))
+            (cons (ls-add-anomaly st (cat "e" (str t-idx) ": duplicate cohort_registered on settled " id)) nil)))
+        (let* ((ra (match (bj/obj-obj e "config_a") ((res/Some m) m) ((res/None) (map))))
+               (rc (match (bj/obj-obj e "config_c") ((res/Some m) m) ((res/None) (map))))
+               (ck (derive-claim-key ra rc metric))
+               (ckb (derive-claim-key-base ra rc metric))
+               (mseq (logstate-max-seq st))
+               (rseq (fx+ (if (has mseq ck) (get mseq ck) 0) 1))
+               (decl-seq (bj/obj-int-opt e "registration_seq"))
+               (seq-bad (match decl-seq ((res/Some ds) (not (= ds rseq))) ((res/None) nil)))
+               (sp (int-or-zero (bj/obj-int e "s_planned" 0)))
+               (ps-r (match (bj/obj-arr e "planned_sessions")
+                       ((res/None) (res/Err "missing planned_sessions"))
+                       ((res/Some pa) (parse-planned-sessions pa 0 (len pa) nil (map)))))
+               (ps-bad (match ps-r ((res/Err _) t) ((res/Ok p) (not (fx= (len (car p)) sp)))))
+               (p-ord (match ps-r ((res/Ok p) (car p)) ((res/Err _) nil)))
+               (p-map (match ps-r ((res/Ok p) (cdr p)) ((res/Err _) (map))))
+               (pp (find-p-prev cohorts (logstate-order st) ck rseq t-idx 0))
+               (j-reg (count-j-fails cohorts (logstate-order st) ck pp rseq 0))
+               (bf (bj/obj-str e "replay_bundle_file" ""))
+               (cited (bundle-cited-qshas bf files (logstate-q-by-id st)))
+               (cs (make-cohortstate cid metric ck ckb (bj/obj-str rc "schedule" "") (bj/obj-str rc "arm" "")
+                                     rseq t-idx (bj/obj-str e "entry_sha256" "") j-reg sp p-ord p-map ra rc bf
+                                     (bj/obj-str e "waiver" "") "incomplete" -1 nil -1 nil (map) (map) cited
+                                     "" "" nil nil "" "" -1 -1 (if (or seq-bad ps-bad) t-idx -1) -1 0))
+               (st2 (make-logstate (put cohorts id cs) (append (logstate-order st) (list id))
+                                   (put mseq ck rseq) (logstate-void-by-k st) (logstate-void-total st)
+                                   (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
+                                   (logstate-batches st) (logstate-repaired st) (logstate-anomalies st) (logstate-d1-err st))))
+          (cons st2 (list ck))))))
+
+  ;; Clamp small non-negative exact int into i64 (returns 0 if out of fixnum range).
+  (def- int-or-zero ((n int)) -> i64
+    (if (and (>= n 0) (<= n 1000000)) (int-to-i64-loop n 0) 0))
+
+  ;; Convert small non-negative int to i64 safely via binary lifting without narrow.
+  (def- int-to-i64-loop ((n int) (acc i64)) -> i64
+    (cond
+      ((<= n 0) acc)
+      ((>= n 1024) (int-to-i64-loop (- n 1024) (fx+ acc 1024)))
+      ((>= n 32) (int-to-i64-loop (- n 32) (fx+ acc 32)))
+      (t (int-to-i64-loop (- n 1) (fx+ acc 1)))))
+
+  ;; Record an audit anomaly string on LogState without mutating any cohort.
+  (def- ls-add-anomaly ((st LogState) (msg str)) -> LogState
+    (make-logstate (logstate-cohorts st) (logstate-order st) (logstate-max-seq st)
+                   (logstate-void-by-k st) (logstate-void-total st)
+                   (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
+                   (logstate-batches st) (logstate-repaired st) (cons msg (logstate-anomalies st)) (logstate-d1-err st)))
+
+  ;; Mark an open cohort invalid at event index t-idx (triggers Step 2 absorbing fail).
+  (def- cs-set-invalid ((c CohortState) (t-idx i64)) -> CohortState
+    (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c) (cohortstate-ckey-base c)
+                      (cohortstate-schedule c) (cohortstate-c-arm c) (cohortstate-reg-seq c) (cohortstate-reg-idx c)
+                      (cohortstate-reg-sha c) (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                      (cohortstate-planned-order c) (cohortstate-planned-map c)
+                      (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c) (cohortstate-waiver c)
+                      (cohortstate-status c) (cohortstate-settle-idx c) (cohortstate-repair-inv c) (cohortstate-repair-inv-at c)
+                      nil (cohortstate-started c) (cohortstate-terminated c) (cohortstate-cited-q-shas c)
+                      (cohortstate-obs-os-build c) (cohortstate-obs-browser-build c)
+                      (cohortstate-has-void c) (cohortstate-has-withdraw c)
+                      (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
+                      (cohortstate-valid-void-at c) (cohortstate-withdraw-at c) t-idx (cohortstate-term-inelig-at c)
+                      (cohortstate-void-for-k c)))
+
+  ;; Find session_id's previous planned session_id in planned-order (empty string if index 0).
+  (def- prev-planned-sid ((ord (list str)) (want str) (prev str)) -> str
+    (cond
+      ((null ord) "")
+      ((equal (car ord) want) prev)
+      (t (prev-planned-sid (cdr ord) want (car ord)))))
+
+  ;; Apply session_started event e[t] enforcing planned membership, no duplicates, prior terminal order & timestamp disjointness.
+  (def- apply-session-started ((st LogState) (e bj/JObjMap) (t-idx i64)) -> (pair LogState (list str))
+    (let* ((id (cm-id (bj/obj-str e "headline_cohort_id" "") (bj/obj-str e "metric" "")))
+           (cohorts (logstate-cohorts st)))
+      (cond
+        ((not (has cohorts id)) (cons (ls-add-anomaly st (cat "e" (str t-idx) ": orphan session_started " id)) nil))
+        ((not (equal (cohortstate-status (get cohorts id)) "incomplete"))
+         (cons (ls-add-anomaly st (cat "e" (str t-idx) ": late session_started on settled " id)) nil))
+        (t (let* ((c (get cohorts id))
+                  (sid (bj/obj-str e "session_id" ""))
+                  (nonce (bj/obj-str e "run_nonce" ""))
+                  (sts-r (bj/obj-u64 e "session_start_utc_ns"))
+                  (prev-sid (prev-planned-sid (cohortstate-planned-order c) sid ""))
+                  (prev-ok (if (fx= (len prev-sid) 0)
+                             t
+                             (and (has (cohortstate-terminated c) prev-sid)
+                                  (match sts-r
+                                    ((res/Ok sts) (< (termrec-end-ts (get (cohortstate-terminated c) prev-sid)) sts))
+                                    ((res/Err _) nil)))))
+                  (pre-eng (bj/obj-str e "prestart_verified_engine_sha256" ""))
+                  (eng-ok (or (fx= (len pre-eng) 0) (equal pre-eng (bj/obj-str (cohortstate-reg-a c) "engine_sha256" ""))))
+                  (bmap (logstate-batches st))
+                  (batch-ok (if (has bmap sid)
+                              (let ((b (get bmap sid)))
+                                (and (not (startbatch-broken b))
+                                     (fx= t-idx (fx+ (startbatch-last-idx b) 1))
+                                     (equal nonce (startbatch-run-nonce b))))
+                              t))
+                  (ok (and (has (cohortstate-planned-map c) sid)
+                           (not (has (cohortstate-started c) sid))
+                           (not (cohortstate-has-void c)) (not (cohortstate-has-withdraw c))
+                           (fx> (len nonce) 0) prev-ok eng-ok batch-ok
+                           (match sts-r ((res/Ok _) t) ((res/Err _) nil)))))
+             (if (not ok)
+               (cons (ls-with-cohorts st (put cohorts id (cs-set-invalid c t-idx))) (list (cohortstate-ckey c)))
+               (let* ((sts (match sts-r ((res/Ok v) v) ((res/Err _) 0)))
+                      (esha (bj/obj-str e "entry_sha256" ""))
+                      (sr (make-startrec t-idx nonce sts esha))
+                      (bnew (if (has bmap sid)
+                              (let ((b (get bmap sid)))
+                                (make-startbatch (startbatch-first-idx b) t-idx nonce esha nil))
+                              (make-startbatch t-idx t-idx nonce esha nil)))
+                      (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
+                                            (cohortstate-ckey-base c) (cohortstate-schedule c) (cohortstate-c-arm c)
+                                            (cohortstate-reg-seq c) (cohortstate-reg-idx c) (cohortstate-reg-sha c)
+                                            (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                                            (cohortstate-planned-order c) (cohortstate-planned-map c)
+                                            (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c)
+                                            (cohortstate-waiver c) (cohortstate-status c) (cohortstate-settle-idx c)
+                                            (cohortstate-repair-inv c) (cohortstate-repair-inv-at c) nil
+                                            (put (cohortstate-started c) sid sr) (cohortstate-terminated c)
+                                            (cohortstate-cited-q-shas c) (cohortstate-obs-os-build c)
+                                            (cohortstate-obs-browser-build c) (cohortstate-has-void c)
+                                            (cohortstate-has-withdraw c) (cohortstate-void-sha c)
+                                            (cohortstate-withdraw-sha c) (cohortstate-valid-void-at c)
+                                            (cohortstate-withdraw-at c) (cohortstate-invalid-at c)
+                                            (cohortstate-term-inelig-at c) (cohortstate-void-for-k c)))
+                      (st2 (make-logstate (put cohorts id c2) (logstate-order st) (logstate-max-seq st)
+                                          (logstate-void-by-k st) (logstate-void-total st)
+                                          (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
+                                          (put bmap sid bnew) (logstate-repaired st)
+                                          (logstate-anomalies st) (logstate-d1-err st))))
+                 (cons st2 (list (cohortstate-ckey c))))))))))
+
+  ;; Check static requested config equality between archived row and cohort's registered config.
+  (def- row-matches-reg-static? ((row bj/JObjMap) (reg bj/JObjMap)) -> bool
+    (let ((ks (list "engine_sha256" "artifact_sha256" "exec_artifact_sha256" "runtime_params_sha256"
+                    "backend_requested" "expected_fallback" "kv_capacity_tokens" "kv_type"
+                    "weights_mode" "repack" "threads" "prefill_chunk" "flash_attn" "prompt_tokens" "gen_tokens")))
+      (match-reg-keys row reg ks)))
+
+  ;; True iff every key in ks (present in reg) matches row under JCS.
+  (def- match-reg-keys ((row bj/JObjMap) (reg bj/JObjMap) (ks (list str))) -> bool
+    (cond
+      ((null ks) t)
+      ((not (has reg (car ks))) (match-reg-keys row reg (cdr ks)))
+      ((bj/jcs-equal? (bj/obj-get row (car ks)) (get reg (car ks))) (match-reg-keys row reg (cdr ks)))
+      (t nil)))
+
+  ;; True iff every listed quality_archived entry_sha in shas is NOT already repaired at < t-idx.
+  (def- qshas-clean-before? ((shas (list str)) (q-by-sha (map str QArchRec)) (t-idx i64)) -> bool
+    (cond
+      ((null shas) t)
+      ((not (has q-by-sha (car shas))) nil)
+      ((let ((qr (get q-by-sha (car shas))))
+         (and (qarchrec-repaired qr) (fx< (qarchrec-repaired-at qr) t-idx)))
+       nil)
+      (t (qshas-clean-before? (cdr shas) q-by-sha t-idx))))
+
+  ;; True iff ANY entry_sha in shas is targeted by any valid integrity_repair in repaired map.
+  (def- any-sha-in-map? ((shas (list str)) (m (map str i64))) -> bool
+    (cond ((null shas) nil) ((has m (car shas)) t) (t (any-sha-in-map? (cdr shas) m))))
+
+  ;; Check whether all cited quality rows in a terminal archive satisfy pre-terminal & first-archived governance.
+  (def- check-cited-qual-gov ((qids (list str)) (q-by-id (map str QArchRec)) (first-q (map str QArchRec)) (t-idx i64))
+    -> bool
+    (cond
+      ((null qids) t)
+      ((not (has q-by-id (car qids))) nil)
+      (t (let* ((qr (get q-by-id (car qids)))
+                (gov (if (has first-q (qarchrec-qkey-hash qr)) (get first-q (qarchrec-qkey-hash qr)) qr)))
+           (if (and (fx< (qarchrec-idx qr) t-idx)
+                    (equal (qarchrec-entry-sha qr) (qarchrec-entry-sha gov))
+                    (not (and (qarchrec-repaired qr) (fx< (qarchrec-repaired-at qr) t-idx))))
+             (check-cited-qual-gov (cdr qids) q-by-id first-q t-idx)
+             nil)))))
+
+  ;; Extract quality_row_id citations from a session_terminal archive object.
+  (def- extract-term-qids ((arch bj/JObjMap)) -> (list str)
+    (match (bj/obj-str-arr arch "cited_quality_row_ids")
+      ((res/Ok xs) xs)
+      ((res/Err _) nil)))
+
+  ;; Evaluate intact session_terminal archive to deterministically derive (session_eligible . win_ratio) + os/browser build.
+  (def- replay-intact-terminal ((c CohortState) (sid str) (tkind str) (arch bj/JObjMap)
+                                (st LogState) (t-idx i64) (corpus bj/JObjMap) (models bj/JObjMap))
+    -> (pair (pair bool (res/Option f64)) (pair str str))
+    (let* ((a-opt (bj/obj-obj arch "ampk_row"))
+           (c-opt (bj/obj-obj arch "comparator_row"))
+           (qids (extract-term-qids arch))
+           (gov-ok (check-cited-qual-gov qids (logstate-q-by-id st) (logstate-first-q st) t-idx)))
+      (match a-opt
+        ((res/None) (cons (cons nil (res/None)) (cons "" "")))
+        ((res/Some arow)
+         (match c-opt
+           ((res/None) (cons (cons nil (res/None)) (cons "" "")))
+           ((res/Some crow)
+            (let* ((da (match (bj/obj-obj arow "device") ((res/Some m) m) ((res/None) (map))))
+                   (osb (bj/obj-str da "os_build" ""))
+                   (brb (bj/obj-str da "browser_build" "n/a"))
+                   (os-const (or (fx= (len (cohortstate-obs-os-build c)) 0)
+                                 (equal (cohortstate-obs-os-build c) osb)))
+                   (br-const (or (fx= (len (cohortstate-obs-browser-build c)) 0)
+                                 (equal (cohortstate-obs-browser-build c) brb)))
+                   (ps (get (cohortstate-planned-map c) sid))
+                   (rp-ok (= (bj/obj-int arow "r_planned" -1) (bj/obj-int ps "r_planned" -2)))
+                   (pids-ok (bj/jcs-equal? (bj/obj-get arow "pair_ids") (bj/obj-get ps "planned_pair_ids")))
+                   (stat-ok (and (row-matches-reg-static? arow (cohortstate-reg-a c))
+                                 (row-matches-reg-static? crow (cohortstate-reg-c c))))
+                   (plm (bs/placement-mismatched? arow crow))
+                   (q-pass (bj/obj-bool arch "quality_passed" t))
+                   (q-loss (bj/obj-bool arch "quality_ampk_loss" nil))
+                   (qout (bq/make-qualoutcome (cond (q-loss "ampk-loss") (q-pass "pass") (t "insufficient"))
+                                              "" "" (res/None) (res/None) (res/None) (res/None) (res/None)))
+                   (del-ok (bj/obj-bool arch "delegate_qualified" t))
+                   (vr (bs/eval-verdict-steps arow crow (cohortstate-metric c) corpus models del-ok qout))
+                   (shead-a (bj/obj-str arow "start_registry_head_sha256" ""))
+                   (batch-ok (if (or (fx= (len shead-a) 0) (not (has (logstate-batches st) sid)))
+                               t
+                               (let ((b (get (logstate-batches st) sid)))
+                                 (and (equal shead-a (startbatch-last-sha b)) (fx> t-idx (startbatch-last-idx b))))))
+                   (elig (and (equal tkind "completed") gov-ok batch-ok os-const br-const rp-ok pids-ok stat-ok
+                              (not plm) (equal (bs/verdictresult-verdict vr) "win"))))
+              (cons (cons elig (bs/verdictresult-win-ratio vr)) (cons osb brb)))))))))
+
+  ;; Apply session_terminal event e[t], verifying Domain 1(e) archived_session_eligible when dependencies are intact.
+  (def- apply-session-terminal ((st LogState) (e bj/JObjMap) (t-idx i64) (files (map str str))
+                                (corpus bj/JObjMap) (models bj/JObjMap)) -> (pair LogState (list str))
+    (let* ((id (cm-id (bj/obj-str e "headline_cohort_id" "") (bj/obj-str e "metric" "")))
+           (cohorts (logstate-cohorts st)))
+      (cond
+        ((not (has cohorts id)) (cons (ls-add-anomaly st (cat "e" (str t-idx) ": orphan session_terminal " id)) nil))
+        ((not (equal (cohortstate-status (get cohorts id)) "incomplete"))
+         (cons (ls-add-anomaly st (cat "e" (str t-idx) ": late session_terminal on settled " id)) nil))
+        (t (apply-term-open st (get cohorts id) id e t-idx files corpus models)))))
+
+  ;; Process a session_terminal targeting open cohort c.
+  (def- apply-term-open ((st LogState) (c CohortState) (id str) (e bj/JObjMap) (t-idx i64)
+                         (files (map str str)) (corpus bj/JObjMap) (models bj/JObjMap))
+    -> (pair LogState (list str))
+    (let* ((sid (bj/obj-str e "session_id" ""))
+           (nonce (bj/obj-str e "run_nonce" ""))
+           (tkind (bj/obj-str e "terminal_kind" ""))
+           (esha (bj/obj-str e "entry_sha256" ""))
+           (af (bj/obj-str e "archive_file" ""))
+           (ets-r (bj/obj-u64 e "session_end_utc_ns"))
+           (arch-elig-opt (bj/obj-bool-opt e "archived_session_eligible"))
+           (has-st (has (cohortstate-started c) sid))
+           (srec (if has-st (get (cohortstate-started c) sid) (make-startrec -1 "" 0 "")))
+           (struct-ok (and has-st (not (has (cohortstate-terminated c) sid))
+                           (equal nonce (startrec-run-nonce srec))
+                           (or (equal tkind "completed") (equal tkind "aborted"))
+                           (match ets-r ((res/Ok et) (> et (startrec-start-ts srec))) ((res/Err _) nil))
+                           (match arch-elig-opt ((res/Some _) t) ((res/None) nil)))))
+      (if (not struct-ok)
+        (cons (ls-with-cohorts st (put (logstate-cohorts st) id (cs-set-invalid c t-idx))) (list (cohortstate-ckey c)))
+        (let* ((ets (match ets-r ((res/Ok v) v) ((res/Err _) 0)))
+               (arch-elig (match arch-elig-opt ((res/Some b) b) ((res/None) nil)))
+               (explicit-qshas (match (bj/obj-str-arr e "cited_quality_entry_shas") ((res/Ok xs) xs) ((res/Err _) nil)))
+               (arch-obj (if (has files af)
+                           (match (bj/parse-jval (get files af))
+                             ((res/Ok v) (bj/jobj-val v))
+                             ((res/Err _) (res/None)))
+                           (res/None)))
+               (arch-qshas (match arch-obj
+                             ((res/Some am) (add-qids-to-shas (extract-term-qids am) (logstate-q-by-id st) explicit-qshas))
+                             ((res/None) explicit-qshas)))
+               (all-cited (append arch-qshas (cohortstate-cited-q-shas c)))
+               (rep-map (logstate-repaired st))
+               (dep-rep (or (has rep-map esha) (has rep-map (cohortstate-reg-sha c)) (any-sha-in-map? all-cited rep-map)))
+               (already-rep (not (qshas-clean-before? all-cited (logstate-q-by-sha st) t-idx))))
+          (finish-term-open st c id sid nonce ets tkind esha af arch-elig arch-obj all-cited dep-rep already-rep
+                            t-idx corpus models)))))
+
+  ;; Finalize session_terminal replay (using archived_session_eligible on future-repaired deps, else full replay + Domain 1(e) check).
+  (def- finish-term-open ((st LogState) (c CohortState) (id str) (sid str) (nonce str) (ets int) (tkind str)
+                          (esha str) (af str) (arch-elig bool) (arch-obj (res/Option bj/JObjMap))
+                          (all-cited (list str)) (dep-rep bool) (already-rep bool) (t-idx i64)
+                          (corpus bj/JObjMap) (models bj/JObjMap)) -> (pair LogState (list str))
+    (let* ((replayed (cond
+                       (already-rep (cons (cons nil (res/None)) (cons "" "")))
+                       (dep-rep (cons (cons arch-elig (res/None)) (cons "" "")))
+                       (t (match arch-obj
+                            ((res/None) (cons (cons nil (res/None)) (cons "" "")))
+                            ((res/Some am) (replay-intact-terminal c sid tkind am st t-idx corpus models))))))
+           (elig (car (car replayed)))
+           (wrat (cdr (car replayed)))
+           (osb (car (cdr replayed)))
+           (brb (cdr (cdr replayed)))
+           ;; Domain 1(e): intact non-repaired terminal MUST match archived_session_eligible!
+           (d1-bad (and (not dep-rep) (not already-rep) (not (equal elig arch-elig)))))
+      (if d1-bad
+        (let ((st-err (make-logstate (logstate-cohorts st) (logstate-order st) (logstate-max-seq st)
+                                     (logstate-void-by-k st) (logstate-void-total st)
+                                     (logstate-first-q st) (logstate-q-by-sha st) (logstate-q-by-id st)
+                                     (logstate-batches st) (logstate-repaired st) (logstate-anomalies st)
+                                     (cat "domain1(e)[e" (str t-idx) "]: archived_session_eligible diverges from replay"))))
+          (cons st-err nil))
+        (let* ((tr (make-termrec t-idx nonce ets tkind elig wrat af esha dep-rep))
+               (new-osb (if (fx> (len (cohortstate-obs-os-build c)) 0) (cohortstate-obs-os-build c) osb))
+               (new-brb (if (fx> (len (cohortstate-obs-browser-build c)) 0) (cohortstate-obs-browser-build c) brb))
+               (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
+                                     (cohortstate-ckey-base c) (cohortstate-schedule c) (cohortstate-c-arm c)
+                                     (cohortstate-reg-seq c) (cohortstate-reg-idx c) (cohortstate-reg-sha c)
+                                     (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                                     (cohortstate-planned-order c) (cohortstate-planned-map c)
+                                     (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c)
+                                     (cohortstate-waiver c) (cohortstate-status c) (cohortstate-settle-idx c)
+                                     (cohortstate-repair-inv c) (cohortstate-repair-inv-at c) nil
+                                     (cohortstate-started c) (put (cohortstate-terminated c) sid tr) all-cited
+                                     new-osb new-brb (cohortstate-has-void c) (cohortstate-has-withdraw c)
+                                     (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
+                                     (cohortstate-valid-void-at c) (cohortstate-withdraw-at c)
+                                     (cohortstate-invalid-at c) (if elig (cohortstate-term-inelig-at c) t-idx)
+                                     (cohortstate-void-for-k c))))
+          (cons (ls-with-cohorts st (put (logstate-cohorts st) id c2)) (list (cohortstate-ckey c)))))))
+
+  ;; Apply cohort_voided event e[t] (valid iff 0 started, 0 terminated, 0 withdrawn, enumerated void_reason).
+  (def- apply-cohort-voided ((st LogState) (e bj/JObjMap) (t-idx i64)) -> (pair LogState (list str))
+    (let* ((id (cm-id (bj/obj-str e "headline_cohort_id" "") (bj/obj-str e "metric" "")))
+           (cohorts (logstate-cohorts st)))
+      (cond
+        ((not (has cohorts id)) (cons (ls-add-anomaly st (cat "e" (str t-idx) ": orphan cohort_voided " id)) nil))
+        ((not (equal (cohortstate-status (get cohorts id)) "incomplete"))
+         (cons (ls-add-anomaly st (cat "e" (str t-idx) ": late cohort_voided on settled " id)) nil))
+        (t (let* ((c (get cohorts id))
+                  (vr (bj/obj-str e "void_reason" ""))
+                  (vr-ok (or (equal vr "quiet-host-check-failed")
+                             (equal vr "device-disconnected")
+                             (equal vr "thermal-state-precheck-failed")))
+                  (can-void (and vr-ok (fx= (len (cohortstate-started c)) 0)
+                                 (fx= (len (cohortstate-terminated c)) 0) (not (cohortstate-has-withdraw c)))))
+             (if can-void
+               (let ((c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
+                                           (cohortstate-ckey-base c) (cohortstate-schedule c) (cohortstate-c-arm c)
+                                           (cohortstate-reg-seq c) (cohortstate-reg-idx c) (cohortstate-reg-sha c)
+                                           (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                                           (cohortstate-planned-order c) (cohortstate-planned-map c)
+                                           (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c)
+                                           (cohortstate-waiver c) (cohortstate-status c) (cohortstate-settle-idx c)
+                                           (cohortstate-repair-inv c) (cohortstate-repair-inv-at c) nil
+                                           (cohortstate-started c) (cohortstate-terminated c) (cohortstate-cited-q-shas c)
+                                           (cohortstate-obs-os-build c) (cohortstate-obs-browser-build c)
+                                           t (cohortstate-has-withdraw c) (bj/obj-str e "entry_sha256" "")
+                                           (cohortstate-withdraw-sha c) t-idx (cohortstate-withdraw-at c)
+                                           (cohortstate-invalid-at c) (cohortstate-term-inelig-at c)
+                                           (cohortstate-void-for-k c))))
+                 (cons (ls-with-cohorts st (put cohorts id c2)) (list (cohortstate-ckey c))))
+               (cons (ls-with-cohorts st (put cohorts id (cs-set-invalid c t-idx))) (list (cohortstate-ckey c)))))))))
+
+  ;; Apply cohort_withdrawn event e[t] (transitions open cohort to absorbing fail).
+  (def- apply-cohort-withdrawn ((st LogState) (e bj/JObjMap) (t-idx i64)) -> (pair LogState (list str))
+    (let* ((id (cm-id (bj/obj-str e "headline_cohort_id" "") (bj/obj-str e "metric" "")))
+           (cohorts (logstate-cohorts st)))
+      (cond
+        ((not (has cohorts id)) (cons (ls-add-anomaly st (cat "e" (str t-idx) ": orphan cohort_withdrawn " id)) nil))
+        ((not (equal (cohortstate-status (get cohorts id)) "incomplete"))
+         (cons (ls-add-anomaly st (cat "e" (str t-idx) ": late cohort_withdrawn on settled " id)) nil))
+        (t (let* ((c (get cohorts id))
+                  (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
+                                        (cohortstate-ckey-base c) (cohortstate-schedule c) (cohortstate-c-arm c)
+                                        (cohortstate-reg-seq c) (cohortstate-reg-idx c) (cohortstate-reg-sha c)
+                                        (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                                        (cohortstate-planned-order c) (cohortstate-planned-map c)
+                                        (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c)
+                                        (cohortstate-waiver c) (cohortstate-status c) (cohortstate-settle-idx c)
+                                        (cohortstate-repair-inv c) (cohortstate-repair-inv-at c) nil
+                                        (cohortstate-started c) (cohortstate-terminated c) (cohortstate-cited-q-shas c)
+                                        (cohortstate-obs-os-build c) (cohortstate-obs-browser-build c)
+                                        (cohortstate-has-void c) t (cohortstate-void-sha c)
+                                        (bj/obj-str e "entry_sha256" "") (cohortstate-valid-void-at c) t-idx
+                                        (cohortstate-invalid-at c) (cohortstate-term-inelig-at c)
+                                        (cohortstate-void-for-k c))))
+             (cons (ls-with-cohorts st (put cohorts id c2)) (list (cohortstate-ckey c))))))))
+
+  ;; Apply integrity_repair event e[t]: mark target quality_archived, mark settled hit cohorts repair_invalidated,
+  ;; and collect Affected_Keys(t) = {K(W) : W in Affected_Open(t)} for unified no-promotion cascade!
+  (def- apply-integrity-repair ((st LogState) (e bj/JObjMap) (t-idx i64)) -> (pair LogState (list str))
+    (let* ((tgt (bj/obj-str e "target_entry_sha256" ""))
+           (qs (logstate-q-by-sha st))
+           (qs2 (if (has qs tgt)
+                  (let ((qr (get qs tgt)))
+                    (put qs tgt (make-qarchrec (qarchrec-idx qr) (qarchrec-entry-sha qr) (qarchrec-qrow-id qr)
+                                               (qarchrec-qkey-hash qr) (qarchrec-archive-file qr) t t-idx)))
+                  qs))
+           (qid2 (if (has qs tgt) (put (logstate-q-by-id st) (qarchrec-qrow-id (get qs tgt)) (get qs2 tgt)) (logstate-q-by-id st)))
+           (res-c (scan-repair-hits (logstate-cohorts st) (logstate-order st) tgt t-idx (logstate-cohorts st) nil))
+           (st2 (make-logstate (car res-c) (logstate-order st) (logstate-max-seq st)
+                               (logstate-void-by-k st) (logstate-void-total st)
+                               (logstate-first-q st) qs2 qid2 (logstate-batches st)
+                               (logstate-repaired st) (logstate-anomalies st) (logstate-d1-err st))))
+      (cons st2 (cdr res-c))))
+
+  ;; Walk all cohorts at t_rep: settled hit cohorts receive repair_invalidated=true; open hit cohorts add K(W) to Affected_Keys.
+  (def- scan-repair-hits ((orig (map str CohortState)) (ids (list str)) (tgt str) (t-rep i64)
+                          (acc-c (map str CohortState)) (aff (list str)))
+    -> (pair (map str CohortState) (list str))
+    (if (null ids)
+      (cons acc-c aff)
+      (let* ((id (car ids))
+             (c (get orig id))
+             (hit (cohort-hit-by-target? c tgt)))
+        (cond
+          ((not hit) (scan-repair-hits orig (cdr ids) tgt t-rep acc-c aff))
+          ((equal (cohortstate-status c) "incomplete")
+           (let ((ck (cohortstate-ckey c)))
+             (scan-repair-hits orig (cdr ids) tgt t-rep acc-c (if (s-in? ck aff) aff (cons ck aff)))))
+          (t (scan-repair-hits orig (cdr ids) tgt t-rep (put acc-c id (cs-mark-repair-inv c t-rep)) aff))))))
+
+  ;; Build map set from string list.
+  (def- str-map-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (str-map-set (cdr xs) (put acc (car xs) t))))
+
+  ;; Replay all events e[0..n-1] in append-only log order, sweeping Affected_Keys(t) after EVERY event!
+  (def- replay-events-loop ((st LogState) (evs bj/JArrVec) (i i64) (n i64) (files (map str str))
+                            (corpus bj/JObjMap) (models bj/JObjMap)) -> LogState
+    (cond
+      ((or (fx>= i n) (fx> (len (logstate-d1-err st)) 0)) st)
+      (t (match (at evs i)
+           ((bj/JObj e)
+            (let* ((et (bj/obj-str e "event_type" ""))
+                   (step (cond
+                           ((equal et "quality_archived") (cons (apply-quality-archived st e i) nil))
+                           ((equal et "cohort_registered") (apply-cohort-registered st e i files))
+                           ((equal et "session_started") (apply-session-started st e i))
+                           ((equal et "session_terminal") (apply-session-terminal st e i files corpus models))
+                           ((equal et "cohort_voided") (apply-cohort-voided st e i))
+                           ((equal et "cohort_withdrawn") (apply-cohort-withdrawn st e i))
+                           ((equal et "integrity_repair") (apply-integrity-repair st e i))
+                           (t (cons st nil))))
+                   (st1 (car step))
+                   (aff (cdr step))
+                   (st2 (if (or (null aff) (fx> (len (logstate-d1-err st1)) 0))
+                          st1
+                          (sweep-affected-keys st1 aff i (equal et "integrity_repair") (str-map-set aff (map))))))
+              (replay-events-loop st2 evs (fx+ i 1) n files corpus models)))
+           (_ st)))))
+
+  ;; ---- Latest-Cohort Dominance, Exact K \ {schedule} Decode Join, & Domain 2 Projection ----
+
+  ;; Find latest non-void cohort on key ckey (highest registration_seq among non-void_pre_warmup cohorts).
+  (def- latest-nonvoid-for-k ((cohorts (map str CohortState)) (ids (list str)) (ckey str)
+                              (best (res/Option CohortState))) -> (res/Option CohortState)
+    (if (null ids)
+      best
+      (let ((c (get cohorts (car ids))))
+        (if (and (equal (cohortstate-ckey c) ckey) (not (equal (cohortstate-status c) "void_pre_warmup")))
+          (let ((take-it (match best
+                           ((res/None) t)
+                           ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
+            (latest-nonvoid-for-k cohorts (cdr ids) ckey (if take-it (res/Some c) best)))
+          (latest-nonvoid-for-k cohorts (cdr ids) ckey best)))))
+
+  ;; Index results_<platform>.json rows by row_id.
+  (def- index-rows-by-id ((rows bj/JArrVec) (i i64) (n i64) (acc (map str bj/JObjMap))) -> (map str bj/JObjMap)
+    (if (fx>= i n)
+      acc
+      (match (at rows i)
+        ((bj/JObj rm) (index-rows-by-id rows (fx+ i 1) n (put acc (bj/obj-str rm "row_id" "") rm)))
+        (_ (index-rows-by-id rows (fx+ i 1) n acc)))))
+
+  ;; True iff every non-status field of row equals archived copy arch-row byte-for-byte under RFC 8785 JCS.
+  (def- row-jcs-eq-except-status? ((row bj/JObjMap) (arch bj/JObjMap)) -> bool
+    (bj/jcs-equal? (bj/JObj (del row "status")) (bj/JObj (del arch "status"))))
+
+  ;; Check Condition (2) & (3) for all planned sessions of cohort X against results.rows[] and archive files.
+  (def- check-cohort-rows-present-and-fresh? ((c CohortState) (ord (list str)) (rows-by-id (map str bj/JObjMap))
+                                              (files (map str str)) (models bj/JObjMap)) -> bool
+    (if (null ord)
+      t
+      (let ((sid (car ord)))
+        (if (not (has (cohortstate-terminated c) sid))
+          nil
+          (let* ((tr (get (cohortstate-terminated c) sid))
+                 (af (termrec-archive-file tr)))
+            (if (not (has files af))
+              nil
+              (match (bj/parse-jval (get files af))
+                ((res/Err _) nil)
+                ((res/Ok av)
+                 (match (bj/jobj-val av)
+                   ((res/None) nil)
+                   ((res/Some am)
+                    (match (bj/obj-obj am "ampk_row")
+                      ((res/None) nil)
+                      ((res/Some aa)
+                       (match (bj/obj-obj am "comparator_row")
+                         ((res/None) nil)
+                         ((res/Some ac)
+                          (let ((aid (bj/obj-str aa "row_id" ""))
+                                (cid (bj/obj-str ac "row_id" "")))
+                            (if (and (has rows-by-id aid) (has rows-by-id cid)
+                                     (equal (bj/obj-str (get rows-by-id aid) "status" "") "measured")
+                                     (equal (bj/obj-str (get rows-by-id cid) "status" "") "measured")
+                                     (bj/jcs-equal? (bj/JObj (get rows-by-id aid)) (bj/JObj aa))
+                                     (bj/jcs-equal? (bj/JObj (get rows-by-id cid)) (bj/JObj ac))
+                                     (fresh-models-pin-ok? aa ac models))
+                              (check-cohort-rows-present-and-fresh? c (cdr ord) rows-by-id files models)
+                              nil))))))))))))))))
+
+  ;; Check current models.json freshness pins (e.g. current_xnnpack_export_sha256 / current_artifact_pins).
+  (def- fresh-models-pin-ok? ((a bj/JObjMap) (c bj/JObjMap) (models bj/JObjMap)) -> bool
+    (match (bj/obj-obj models "freshness_pins")
+      ((res/None) t)
+      ((res/Some fp)
+       (let* ((mdl (match (bj/obj-obj a "model") ((res/Some m) m) ((res/None) (map))))
+              (ms (bj/obj-str mdl "source_sha256" "")))
+         (if (not (has fp ms))
+           t
+           (match (bj/obj-obj fp ms)
+             ((res/None) t)
+             ((res/Some mpin)
+              (let ((c-art (bj/obj-str c "artifact_sha256" "")))
+                (match (bj/obj-str-opt mpin "comparator_artifact_sha256")
+                  ((res/None) t)
+                  ((res/Some want) (equal c-art want)))))))))))
+
+  ;; Compute Conditions (1)-(3) for a cohort c (must be latest non-void on K, pass, not repair_invalidated, all rows present & fresh).
+  (def- cohort-cond123? ((c CohortState) (cohorts (map str CohortState)) (order (list str))
+                         (rows-by-id (map str bj/JObjMap)) (files (map str str)) (models bj/JObjMap)) -> bool
+    (match (latest-nonvoid-for-k cohorts order (cohortstate-ckey c) (res/None))
+      ((res/None) nil)
+      ((res/Some lat)
+       (and (equal (cm-id (cohortstate-cid lat) (cohortstate-metric lat))
+                   (cm-id (cohortstate-cid c) (cohortstate-metric c)))
+            (equal (cohortstate-status c) "pass")
+            (not (cohortstate-repair-inv c))
+            (check-cohort-rows-present-and-fresh? c (cohortstate-planned-order c) rows-by-id files models)))))
+
+  ;; True iff any non-void cohort on (ckey-base, sched) exists in cohorts.
+  (def- has-nonvoid-for-base-sched? ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)) -> bool
+    (if (null ids)
+      nil
+      (let ((c (get cohorts (car ids))))
+        (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
+                 (not (equal (cohortstate-status c) "void_pre_warmup")))
+          t
+          (has-nonvoid-for-base-sched? cohorts (cdr ids) ckb sched)))))
+
+  ;; True iff any row in results.rows[] has schedule == sched and matches arm_C for the same base claim.
+  (def- results-has-pipelined-row? ((rows bj/JArrVec) (i i64) (n i64) (c-arm str) (metric str)) -> bool
+    (if (fx>= i n)
+      nil
+      (match (at rows i)
+        ((bj/JObj rm)
+         (if (and (equal (bj/obj-str rm "arm" "") c-arm)
+                  (equal (bj/obj-str rm "schedule" "") "pipelined")
+                  (equal (bj/obj-str rm "metric_family" "") metric))
+           t
+           (results-has-pipelined-row? rows (fx+ i 1) n c-arm metric)))
+        (_ (results-has-pipelined-row? rows (fx+ i 1) n c-arm metric)))))
+
+  ;; Check whether latest non-void cohort on (ckb, sched) passes Conditions (1)-(3).
+  (def- base-sched-cond123? ((cohorts (map str CohortState)) (order (list str)) (ckb str) (sched str)
+                             (rows-by-id (map str bj/JObjMap)) (files (map str str)) (models bj/JObjMap)) -> bool
+    (let ((lat (find-latest-base-sched cohorts order ckb sched (res/None))))
+      (match lat
+        ((res/None) nil)
+        ((res/Some lc) (cohort-cond123? lc cohorts order rows-by-id files models)))))
+
+  ;; Find latest non-void cohort matching (ckey-base, schedule).
+  (def- find-latest-base-sched ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)
+                                (best (res/Option CohortState))) -> (res/Option CohortState)
+    (if (null ids)
+      best
+      (let ((c (get cohorts (car ids))))
+        (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
+                 (not (equal (cohortstate-status c) "void_pre_warmup")))
+          (let ((take-it (match best
+                           ((res/None) t)
+                           ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
+            (find-latest-base-sched cohorts (cdr ids) ckb sched (if take-it (res/Some c) best)))
+          (find-latest-base-sched cohorts (cdr ids) ckb sched best)))))
+
+  ;; Compute Condition (1)-(4) active_headline for cohort c (including exact K \ {schedule} decode join!).
+  (def- compute-active-headline ((c CohortState) (cohorts (map str CohortState)) (order (list str))
+                                 (rows bj/JArrVec) (rows-by-id (map str bj/JObjMap))
+                                 (files (map str str)) (models bj/JObjMap)) -> bool
+    (cond
+      ((not (cohort-cond123? c cohorts order rows-by-id files models)) nil)
+      ((not (equal (cohortstate-metric c) "decode")) t)
+      (t
+       (let* ((ckb (cohortstate-ckey-base c))
+              (carm (cohortstate-c-arm c))
+              (need-pipe (or (equal carm "mlx-lm") (equal carm "mlx-swift")
+                             (has-nonvoid-for-base-sched? cohorts order ckb "pipelined")
+                             (results-has-pipelined-row? rows 0 (len rows) carm "decode")))
+              (nl-ok (base-sched-cond123? cohorts order ckb "no-lookahead" rows-by-id files models))
+              (pl-ok (if need-pipe (base-sched-cond123? cohorts order ckb "pipelined" rows-by-id files models) t)))
+         (and nl-ok pl-ok)))))
+
+  ;; Update active_headline and void_for_k on every CohortState.
+  (def- finalize-cohorts-pub ((cohorts (map str CohortState)) (ids (list str)) (all-ord (list str))
+                              (void-by-k (map str i64)) (rows bj/JArrVec) (rows-by-id (map str bj/JObjMap))
+                              (files (map str str)) (models bj/JObjMap) (acc (map str CohortState)))
+    -> (map str CohortState)
+    (if (null ids)
+      acc
+      (let* ((id (car ids))
+             (c (get cohorts id))
+             (act (compute-active-headline c cohorts all-ord rows rows-by-id files models))
+             (vk (if (has void-by-k (cohortstate-ckey c)) (get void-by-k (cohortstate-ckey c)) 0))
+             (c2 (make-cohortstate (cohortstate-cid c) (cohortstate-metric c) (cohortstate-ckey c)
+                                   (cohortstate-ckey-base c) (cohortstate-schedule c) (cohortstate-c-arm c)
+                                   (cohortstate-reg-seq c) (cohortstate-reg-idx c) (cohortstate-reg-sha c)
+                                   (cohortstate-j-at-reg c) (cohortstate-s-planned c)
+                                   (cohortstate-planned-order c) (cohortstate-planned-map c)
+                                   (cohortstate-reg-a c) (cohortstate-reg-c c) (cohortstate-bundle-file c)
+                                   (cohortstate-waiver c) (cohortstate-status c) (cohortstate-settle-idx c)
+                                   (cohortstate-repair-inv c) (cohortstate-repair-inv-at c) act
+                                   (cohortstate-started c) (cohortstate-terminated c) (cohortstate-cited-q-shas c)
+                                   (cohortstate-obs-os-build c) (cohortstate-obs-browser-build c)
+                                   (cohortstate-has-void c) (cohortstate-has-withdraw c)
+                                   (cohortstate-void-sha c) (cohortstate-withdraw-sha c)
+                                   (cohortstate-valid-void-at c) (cohortstate-withdraw-at c)
+                                   (cohortstate-invalid-at c) (cohortstate-term-inelig-at c) vk)))
+        (finalize-cohorts-pub cohorts (cdr ids) all-ord void-by-k rows rows-by-id files models (put acc id c2)))))
+
+  ;; Verify Domain 2: results.rows non-status equality vs archived session rows (permitting measured -> stale).
+  (def- check-d2-rows-vs-archives ((cohorts (map str CohortState)) (ids (list str))
+                                   (rows-by-id (map str bj/JObjMap)) (files (map str str))) -> (res/Result bool str)
+    (if (null ids)
+      (res/Ok t)
+      (let* ((c (get cohorts (car ids)))
+             (terms (cohortstate-terminated c)))
+        (match (check-d2-terms-rows terms (map-keys terms) rows-by-id files)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _) (check-d2-rows-vs-archives cohorts (cdr ids) rows-by-id files))))))
+
+  ;; Verify each intact session_terminal's archived A/C rows against any matching row_id present in results.rows[].
+  (def- check-d2-terms-rows ((terms (map str TermRec)) (ks (list str))
+                             (rows-by-id (map str bj/JObjMap)) (files (map str str))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (let* ((tr (get terms (car ks)))
+             (af (termrec-archive-file tr)))
+        (if (or (termrec-dep-repaired tr) (not (has files af)))
+          (check-d2-terms-rows terms (cdr ks) rows-by-id files)
+          (match (bj/parse-jval (get files af))
+            ((res/Err _) (check-d2-terms-rows terms (cdr ks) rows-by-id files))
+            ((res/Ok av)
+             (match (bj/jobj-val av)
+               ((res/None) (check-d2-terms-rows terms (cdr ks) rows-by-id files))
+               ((res/Some am)
+                (let ((a-ok (check-one-row-diverge (bj/obj-obj am "ampk_row") rows-by-id))
+                      (c-ok (check-one-row-diverge (bj/obj-obj am "comparator_row") rows-by-id)))
+                  (if (and a-ok c-ok)
+                    (check-d2-terms-rows terms (cdr ks) rows-by-id files)
+                    (res/Err "domain2: results row non-status field diverges from archive")))))))))))
+
+  ;; True iff optional archived row either is absent from results.rows or matches byte-for-byte except top-level status.
+  (def- check-one-row-diverge ((ar-opt (res/Option bj/JObjMap)) (rows-by-id (map str bj/JObjMap))) -> bool
+    (match ar-opt
+      ((res/None) t)
+      ((res/Some ar)
+       (let ((rid (bj/obj-str ar "row_id" "")))
+         (if (not (has rows-by-id rid))
+           t
+           (let ((rr (get rows-by-id rid))
+                 (st (bj/obj-str (get rows-by-id rid) "status" "")))
+             (and (or (equal st "measured") (equal st "stale"))
+                  (row-jcs-eq-except-status? rr ar))))))))
+
+  ;; Verify Domain 2 headline_cohorts[] projection against deterministically replayed cohorts.
+  (def- check-d2-headline-cohorts ((hcs bj/JArrVec) (i i64) (n i64) (cohorts (map str CohortState)) (vtot i64))
+    -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at hcs i)
+        ((bj/JObj hc)
+         (let ((id (cm-id (bj/obj-str hc "headline_cohort_id" "") (bj/obj-str hc "metric" ""))))
+           (if (not (has cohorts id))
+             (res/Err (cat "domain2: headline_cohorts[] references unknown cohort " id))
+             (let ((c (get cohorts id)))
+               (cond
+                 ((not (equal (bj/obj-str hc "cohort_status" "") (cohortstate-status c)))
+                  (res/Err (cat "domain2: cohort_status mismatch for " id)))
+                 ((not (equal (bj/obj-bool hc "repair_invalidated" nil) (cohortstate-repair-inv c)))
+                  (res/Err (cat "domain2: repair_invalidated mismatch for " id)))
+                 ((not (equal (bj/obj-bool hc "active_headline" nil) (cohortstate-active-headline c)))
+                  (res/Err (cat "domain2: active_headline mismatch for " id)))
+                 ((not (= (bj/obj-int hc "registration_seq" -1) (cohortstate-reg-seq c)))
+                  (res/Err (cat "domain2: registration_seq mismatch for " id)))
+                 ((not (= (bj/obj-int hc "j_at_reg" -1) (cohortstate-j-at-reg c)))
+                  (res/Err (cat "domain2: j_at_reg mismatch for " id)))
+                 ((not (= (bj/obj-int hc "voided_cohorts_count_for_k" -1) (cohortstate-void-for-k c)))
+                  (res/Err (cat "domain2: voided_cohorts_count_for_k mismatch for " id)))
+                 ((not (= (bj/obj-int hc "voided_cohorts_count_total" -1) vtot))
+                  (res/Err (cat "domain2: voided_cohorts_count_total mismatch for " id)))
+                 ((and (cohortstate-repair-inv c) (not (bj/obj-null? hc "median_win_ratio")))
+                  (res/Err (cat "domain2: repair_invalidated cohort must set median_win_ratio = null for " id)))
+                 (t (check-d2-headline-cohorts hcs (fx+ i 1) n cohorts vtot)))))))
+        (_ (res/Err "domain2: headline_cohorts[] element must be object")))))
+
+  ;; Verify Domain 2 retained verdicts[] projection for repair-invalidated sessions (deterministic null projection!).
+  (def- check-d2-verdicts ((vs bj/JArrVec) (i i64) (n i64) (cohorts (map str CohortState))) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (at vs i)
+        ((bj/JObj v)
+         (let* ((cid (bj/obj-str v "headline_cohort_id" ""))
+                (met (bj/obj-str v "metric" ""))
+                (sid (bj/obj-str v "session_id" ""))
+                (id (cm-id cid met)))
+           (if (or (fx= (len cid) 0) (not (has cohorts id)))
+             (check-d2-verdicts vs (fx+ i 1) n cohorts)
+             (let* ((c (get cohorts id))
+                    (dep-rep (or (cohortstate-repair-inv c)
+                                 (and (has (cohortstate-terminated c) sid)
+                                      (termrec-dep-repaired (get (cohortstate-terminated c) sid))))))
+               (if (not dep-rep)
+                 (check-d2-verdicts vs (fx+ i 1) n cohorts)
+                 (let ((null-fields (list "top1_nnt_diff" "delta_nll" "max_excerpt_delta_nll"
+                                          "max_pos_nll_diff" "max_prompt_nll_diff"
+                                          "win_band" "loss_band" "unadjusted_ratio" "paging_triggered_arm")))
+                   (if (and (equal (bj/obj-str v "verdict" "") "insufficient")
+                            (equal (bj/obj-str v "verdict_qualifier" "") "repair-invalidated")
+                            (all-null-in-obj? v null-fields))
+                     (check-d2-verdicts vs (fx+ i 1) n cohorts)
+                     (res/Err (cat "domain2: repair-invalidated verdict projection mismatch for " id "/" sid)))))))))
+        (_ (res/Err "domain2: verdicts[] element must be object")))))
+
+  ;; True iff every key in ks is absent or JNull in m.
+  (def- all-null-in-obj? ((m bj/JObjMap) (ks (list str))) -> bool
+    (cond ((null ks) t) ((bj/obj-null? m (car ks)) (all-null-in-obj? m (cdr ks))) (t nil)))
+
+  ;; Find first quality_archived entry governing qkey-hash within e[0..max-idx] (inclusive for non-cohort verdicts!),
+  ;; returning Ok quality_row_id or Err if missing or repaired.
+  (def lookup-governing-quality ((cohorts-doc bj/JObjMap) (qkey-hash str) (max-idx i64)) -> (res/Result str str)
+    (let ((evs (match (bj/obj-arr cohorts-doc "events") ((res/Some a) a) ((res/None) (vec)))))
+      (lookup-gov-loop evs 0 (len evs) max-idx qkey-hash (res/None) (map))))
+
+  ;; Scan e[0..max-idx] tracking first quality_archived per qkey-hash and integrity_repair targets.
+  (def- lookup-gov-loop ((evs bj/JArrVec) (i i64) (n i64) (max-idx i64) (qkh str)
+                         (found (res/Option (pair str str))) (repaired (map str bool))) -> (res/Result str str)
+    (if (or (fx>= i n) (fx> i max-idx))
+      (match found
+        ((res/None) (res/Err "quality_archived: no governing entry in log prefix"))
+        ((res/Some pr)
+         (if (has repaired (cdr pr))
+           (res/Err "quality_archived: governing entry was invalidated by integrity_repair")
+           (res/Ok (car pr)))))
+      (match (at evs i)
+        ((bj/JObj e)
+         (let ((et (bj/obj-str e "event_type" "")))
+           (cond
+             ((equal et "integrity_repair")
+              (lookup-gov-loop evs (fx+ i 1) n max-idx qkh found (put repaired (bj/obj-str e "target_entry_sha256" "") t)))
+             ((and (equal et "quality_archived") (match found ((res/None) t) (_ nil)))
+              (let* ((kf (match (bj/obj-obj e "quality_key_fields") ((res/Some m) m) ((res/None) (map))))
+                     (h (bj/jcs-sha256-or (bj/JObj kf) "")))
+                (if (equal h qkh)
+                  (lookup-gov-loop evs (fx+ i 1) n max-idx qkh
+                                   (res/Some (cons (bj/obj-str e "quality_row_id" "") (bj/obj-str e "entry_sha256" "")))
+                                   repaired)
+                  (lookup-gov-loop evs (fx+ i 1) n max-idx qkh found repaired))))
+             (t (lookup-gov-loop evs (fx+ i 1) n max-idx qkh found repaired)))))
+        (_ (lookup-gov-loop evs (fx+ i 1) n max-idx qkh found repaired)))))
+
+  ;; Run complete Domain 1 + Domain 2 replay on cohorts_<platform>.json + results_<platform>.json + archive files.
+  (def replay-cohorts-and-results ((cohorts-doc bj/JObjMap) (results-doc bj/JObjMap)
+                                   (files (map str str)) (corpus bj/JObjMap) (models bj/JObjMap)
+                                   (fresh-repair-check bool)) -> ReplayOut
+    (let ((evs (match (bj/obj-arr cohorts-doc "events") ((res/Some a) a) ((res/None) (vec)))))
+      (match (scan-chain-pass1 evs 0 (len evs) (res/None) files fresh-repair-check (map) (map))
+        ((res/Err e) (make-replayout nil e nil "" "" (map) nil (map) 0 nil))
+        ((res/Ok p1)
+         (let ((head-sha (car p1)) (repaired (cdr p1)))
+           (match (scan-archives-pass2 evs 0 (len evs) files repaired)
+             ((res/Err e) (make-replayout nil e nil "" head-sha (map) nil (map) 0 nil))
+             ((res/Ok _)
+              (let* ((st0 (make-logstate (map) nil (map) (map) 0 (map) (map) (map) (map) repaired nil ""))
+                     (st1 (replay-events-loop st0 evs 0 (len evs) files corpus models)))
+                (if (fx> (len (logstate-d1-err st1)) 0)
+                  (make-replayout nil (logstate-d1-err st1) nil "" head-sha (logstate-cohorts st1)
+                                  (logstate-order st1) (logstate-void-by-k st1) (logstate-void-total st1)
+                                  (logstate-anomalies st1))
+                  (finalize-domain2 st1 head-sha results-doc files models))))))))))
+
+  ;; Run Domain 2 verification (registry head pin, row vs archive, headline_cohorts[], repair-invalidated verdicts[]).
+  (def- finalize-domain2 ((st LogState) (head-sha str) (results-doc bj/JObjMap)
+                          (files (map str str)) (models bj/JObjMap)) -> ReplayOut
+    (let* ((rows (match (bj/obj-arr results-doc "rows") ((res/Some a) a) ((res/None) (vec))))
+           (vs (match (bj/obj-arr results-doc "verdicts") ((res/Some a) a) ((res/None) (vec))))
+           (hcs (match (bj/obj-arr results-doc "headline_cohorts") ((res/Some a) a) ((res/None) (vec))))
+           (r-by-id (index-rows-by-id rows 0 (len rows) (map)))
+           (cs-pub (finalize-cohorts-pub (logstate-cohorts st) (logstate-order st) (logstate-order st)
+                                         (logstate-void-by-k st) rows r-by-id files models (map)))
+           (need-head (or (fx> (len vs) 0) (fx> (len hcs) 0)))
+           (decl-head (bj/obj-str results-doc "cohorts_registry_head_sha256" ""))
+           (d2-res (cond
+                     ((and need-head (not (equal decl-head head-sha)))
+                      (res/Err "domain2: cohorts_registry_head_sha256 missing or mismatches cohorts log head"))
+                     (t (match (check-d2-rows-vs-archives cs-pub (logstate-order st) r-by-id files)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (match (check-d2-headline-cohorts hcs 0 (len hcs) cs-pub (logstate-void-total st))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok _) (check-d2-verdicts vs 0 (len vs) cs-pub)))))))))
+      (match d2-res
+        ((res/Ok _) (make-replayout t "" t "" head-sha cs-pub (logstate-order st)
+                                    (logstate-void-by-k st) (logstate-void-total st) (logstate-anomalies st)))
+        ((res/Err e) (make-replayout t "" nil e head-sha cs-pub (logstate-order st)
+                                     (logstate-void-by-k st) (logstate-void-total st) (logstate-anomalies st)))))))
