@@ -45,7 +45,9 @@ enum class AlienDBStatus(val code: Int) {
     ALREADY_OPEN(-101),
     UNSUPPORTED_PROFILE(-17),
     AUTH_FAILED(-18),
-    WRONG_KEY(-19);
+    WRONG_KEY(-19),
+    BUSY(-20),
+    UNMAP_FAILED(-21);
 
     companion object {
         fun fromCode(code: Int): AlienDBStatus =
@@ -80,6 +82,93 @@ enum class AlienDBDurabilityClass(val code: Int) {
         }
     }
 }
+
+/** Per-open POSIX mmap override matching AdmOpenOpts.mmap_override in adm_core.h. */
+enum class MmapOverride(val code: Int) {
+    SHELL_DEFAULT(0),
+    FORCE_ON(1),
+    FORCE_OFF(2)
+}
+
+/** Weighted text field specification inside a SearchDef. */
+data class SearchField(
+    val colIndex: Long,
+    val weight: Double
+)
+
+/** Pre-replay BM25 SearchDef matching OP-OPEN-DEFS ([tid, defVer, [[colIdx, weight], ...], hasRank, rankCol, rankDesc]). */
+data class SearchDef(
+    val tableId: Long,
+    val defVersion: Long = 1L,
+    val fields: List<SearchField>,
+    val hasRank: Boolean = false,
+    val rankCol: Long = 0L,
+    val rankDesc: Boolean = false
+) {
+    /** Validate and convert to canonical OP-OPEN-DEFS ADMP value list. */
+    fun toAdmq(): AdmqValue {
+        AlienDB.validateSigned61(tableId)
+        AlienDB.validateSigned61(defVersion)
+        AlienDB.validateSigned61(rankCol)
+        if (tableId < 1L || defVersion < 1L || fields.isEmpty() || fields.size > MAX_FIELDS ||
+            (hasRank && rankCol < 0L)
+        ) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "invalid SearchDef parameters")
+        }
+        val seenCols = HashSet<Long>(fields.size)
+        val fieldVals = ArrayList<AdmqValue>(fields.size)
+        for (f in fields) {
+            AlienDB.validateSigned61(f.colIndex)
+            if (f.colIndex < 0L || !f.weight.isFinite() || f.weight < 0.0 || !seenCols.add(f.colIndex)) {
+                throw AlienDBException(AlienDBStatus.BAD_ARG, "invalid or duplicate SearchField")
+            }
+            fieldVals.add(AdmqValue.ListVal(listOf(AdmqValue.IntVal(f.colIndex), AdmqValue.DoubleVal(f.weight))))
+        }
+        return AdmqValue.ListVal(
+            listOf(
+                AdmqValue.IntVal(tableId),
+                AdmqValue.IntVal(defVersion),
+                AdmqValue.ListVal(fieldVals),
+                AdmqValue.BoolVal(hasRank),
+                AdmqValue.IntVal(rankCol),
+                AdmqValue.BoolVal(rankDesc)
+            )
+        )
+    }
+
+    companion object {
+        const val MAX_FIELDS: Int = 16
+
+        /** Encode SearchDefs into raw ADMP MvList bytes for AdmOpenOpts.open_defs_mv. */
+        fun encodeOpenDefs(defs: List<SearchDef>): ByteArray {
+            if (defs.isEmpty()) {
+                return ByteArray(0)
+            }
+            val seenTables = HashSet<Long>(defs.size)
+            val encoded = ArrayList<AdmqValue>(defs.size)
+            for (sd in defs) {
+                if (!seenTables.add(sd.tableId)) {
+                    throw AlienDBException(AlienDBStatus.BAD_ARG, "duplicate tableId in searchDefs: ${sd.tableId}")
+                }
+                encoded.add(sd.toAdmq())
+            }
+            return AdmqValue.encodeBody(AdmqValue.ListVal(encoded))
+        }
+    }
+}
+
+/** Typed options for opening a database via nativeOpenWithOpts / adm_db_open_with_opts. */
+data class OpenOptions(
+    val requireWritable: Boolean = true,
+    val mmapOverride: MmapOverride = MmapOverride.SHELL_DEFAULT,
+    val searchDefs: List<SearchDef> = emptyList()
+)
+
+/** Result returned by AlienDB.loadVectorIndex(...) (OP-MAINTAIN action 26). */
+data class AlienDBVectorLoadResult(
+    val liveCount: Long,
+    val shardCount: Long
+)
 
 /** Result metadata returned when opening a database handle. */
 data class AlienDBOpenResult(
@@ -136,6 +225,17 @@ sealed class AdmqValue {
 
     companion object {
         const val MAX_DEPTH: Int = 8
+
+        /** Encode one raw ADMP v1 value body (without ADMQ framing, e.g. for AdmOpenOpts.open_defs_mv). */
+        fun encodeBody(body: AdmqValue): ByteArray {
+            val out = ByteArrayOutputStream(64)
+            encodeValue(body, 1, out)
+            val bytes = out.toByteArray()
+            if (bytes.size > AlienDB.MAX_REQUEST_BYTES - 20) {
+                throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMP body exceeds max request size: ${bytes.size}")
+            }
+            return bytes
+        }
 
         /** Encode one ADMQ v1 request envelope with CRC32C trailer. */
         fun encodeRequest(opCode: Int, body: AdmqValue): ByteArray {
@@ -246,6 +346,8 @@ sealed class AdmqValue {
 object AlienDBOp {
     const val STATS: Int = 7
     const val POLL: Int = 8
+    const val LOAD_CHUNK: Int = 9
+    const val OPEN_DEFS: Int = 10
     const val WRITE: Int = 16
     const val NEW_ID: Int = 17
     const val GET: Int = 18
@@ -484,6 +586,7 @@ object AdmrCodec {
         909 -> AlienDBStatus.POISONED
         911 -> AlienDBStatus.EXISTS
         912 -> AlienDBStatus.NOT_FOUND
+        913 -> AlienDBStatus.BUSY
         else -> AlienDBStatus.CORRUPT
     }
 
@@ -607,6 +710,12 @@ internal object AlienDBNative {
     external fun nativeShellDestroy(shellHandle: Long): Int
 
     @JvmStatic
+    external fun nativeSetMmapEnabled(shellHandle: Long, enabled: Boolean): Int
+
+    @JvmStatic
+    external fun nativeMmapEnabled(shellHandle: Long): Boolean
+
+    @JvmStatic
     external fun nativeDbCreate(
         shellHandle: Long,
         dbName: String,
@@ -637,6 +746,22 @@ internal object AlienDBNative {
         requireWritable: Boolean,
         outFlags: IntArray
     ): Long
+
+    @JvmStatic
+    external fun nativeOpenWithOpts(
+        shellHandle: Long,
+        dbName: String,
+        requireWritable: Boolean,
+        mmapOverride: Int,
+        searchDefsAdmq: ByteArray?,
+        outFlags: IntArray
+    ): Long
+
+    @JvmStatic
+    external fun nativeRequestCheckpointCancel(dbHandle: Long)
+
+    @JvmStatic
+    external fun nativeMappedSegmentCount(dbHandle: Long): Int
 
     @JvmStatic
     external fun nativeDbOpenSealed(
@@ -792,6 +917,7 @@ class AlienDB private constructor(
 
     private val lifecycleState = AtomicInteger(STATE_OPEN)
     private var shellHandle: Long = 0L
+    @Volatile
     private var dbHandle: Long = 0L
     private var hasOpenHandle: Boolean = false
     private val liveGenerations = HashMap<String, Long>()
@@ -1053,6 +1179,21 @@ class AlienDB private constructor(
         resp
     }
 
+    /** Enable or disable POSIX mmap for subsequent opens on this shell (R1 direct mode only). */
+    suspend fun setMmapEnabled(enabled: Boolean) = runOnDbThread {
+        val shell = ensureShellLocked()
+        val rc = AlienDBNative.nativeSetMmapEnabled(shell, enabled)
+        if (rc != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(rc))
+        }
+    }
+
+    /** Return whether POSIX mmap is currently enabled on this shell. */
+    suspend fun mmapEnabled(): Boolean = runOnDbThread {
+        val shell = ensureShellLocked()
+        AlienDBNative.nativeMmapEnabled(shell)
+    }
+
     /** Open an existing database on the dedicated single-thread CoroutineDispatcher. */
     suspend fun open(name: String, requireWritable: Boolean = true): AlienDBOpenResult =
         runOnDbThread {
@@ -1063,6 +1204,40 @@ class AlienDB private constructor(
             val shell = ensureShellLocked()
             val outFlags = IntArray(3)
             val opened = AlienDBNative.nativeDbOpen(shell, name, requireWritable, outFlags)
+            if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
+                throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
+            }
+            dbHandle = opened
+            synchronized(subscribersLock) {
+                hasOpenHandle = true
+            }
+            val outGen = LongArray(1)
+            AlienDBNative.nativeDbManifestGeneration(opened, outGen)
+            AlienDBOpenResult(
+                writable = outFlags[1] != 0,
+                durabilityDegraded = outFlags[2] != 0,
+                manifestGeneration = outGen[0]
+            )
+        }
+
+    /** Open an existing database with R2 options (mmap override and optional pre-replay OP-OPEN-DEFS SearchDefs). */
+    suspend fun open(name: String, options: OpenOptions): AlienDBOpenResult =
+        runOnDbThread {
+            validateDatabaseName(name)
+            if (dbHandle != 0L) {
+                throw AlienDBException(AlienDBStatus.LOCKED, "database handle already open")
+            }
+            val defsBytes = SearchDef.encodeOpenDefs(options.searchDefs)
+            val shell = ensureShellLocked()
+            val outFlags = IntArray(3)
+            val opened = AlienDBNative.nativeOpenWithOpts(
+                shell,
+                name,
+                options.requireWritable,
+                options.mmapOverride.code,
+                if (defsBytes.isEmpty()) null else defsBytes,
+                outFlags
+            )
             if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
                 throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
             }
@@ -1526,6 +1701,87 @@ class AlienDB private constructor(
                 score = p[1].asDouble() ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid vec hit score")
             )
         }
+    }
+
+    /** Request cooperative cancellation of an in-flight or upcoming maintainCheckpoint() from any thread. */
+    fun requestCheckpointCancel() {
+        val h = dbHandle
+        if (h != 0L) {
+            AlienDBNative.nativeRequestCheckpointCancel(h)
+        }
+    }
+
+    /** Return the number of live POSIX-mmap-backed segments currently attached to this open handle. */
+    suspend fun mappedSegmentCount(): Int = runOnDbThread {
+        if (dbHandle == 0L) {
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
+        }
+        val cnt = AlienDBNative.nativeMappedSegmentCount(dbHandle)
+        if (cnt < 0) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "failed to read mapped segment count")
+        }
+        cnt
+    }
+
+    /** Encode a registered HNSW vector sidecar into an ADMH v1 / ADMV snapshot (OP-MAINTAIN action 25). */
+    suspend fun saveVectorIndex(structId: Long): ByteArray {
+        validateSigned61(structId)
+        if (structId < 1L) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "structId must be >= 1")
+        }
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.MAINTAIN,
+            AdmqValue.ListVal(listOf(AdmqValue.IntVal(25L), AdmqValue.IntVal(structId)))
+        )
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid saveVectorIndex response")
+        if (items.size != 1) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid saveVectorIndex arity")
+        }
+        return items[0].asBytes()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid saveVectorIndex payload")
+    }
+
+    /** Reopen and register an ADMH v1 / ADMV vector snapshot on a quiescent writable handle (OP-MAINTAIN action 26). */
+    suspend fun loadVectorIndex(
+        structId: Long,
+        snapshot: ByteArray,
+        tableId: Long = 1L,
+        maxBytes: Long = 16L * 1024L * 1024L
+    ): AlienDBVectorLoadResult {
+        validateSigned61(structId)
+        validateSigned61(tableId)
+        validateSigned61(maxBytes)
+        if (structId < 1L || tableId < 1L || maxBytes < 1L || snapshot.isEmpty()) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "invalid loadVectorIndex arguments")
+        }
+        if (snapshot.size > MAX_REQUEST_BYTES - 128) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "vector snapshot exceeds 16 MiB ADMQ limit")
+        }
+        val req = AdmqValue.encodeRequest(
+            AlienDBOp.MAINTAIN,
+            AdmqValue.ListVal(
+                listOf(
+                    AdmqValue.IntVal(26L),
+                    AdmqValue.IntVal(structId),
+                    AdmqValue.IntVal(maxBytes),
+                    AdmqValue.BytesVal(snapshot),
+                    AdmqValue.IntVal(tableId)
+                )
+            )
+        )
+        val body = AdmrCodec.decodeOkBody(execRaw(req))
+        val items = body.asList()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid loadVectorIndex response")
+        if (items.size != 2) {
+            throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid loadVectorIndex arity")
+        }
+        val liveCount = items[0].asInt()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid loadVectorIndex liveCount")
+        val shardCount = items[1].asInt()
+            ?: throw AlienDBException(AlienDBStatus.BAD_RECORD, "invalid loadVectorIndex shardCount")
+        return AlienDBVectorLoadResult(liveCount = liveCount, shardCount = shardCount)
     }
 
     /** Run a complete durable checkpoint via nativeDbMaintainCheckpoint. */

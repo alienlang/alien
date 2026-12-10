@@ -11,6 +11,8 @@ public enum AlienDBOpcode: UInt32, Sendable, Equatable, Hashable {
     case openEnd = 6
     case stats = 7
     case poll = 8
+    case loadChunk = 9
+    case openDefs = 10
     case write = 16
     case newId = 17
     case get = 18
@@ -211,6 +213,132 @@ public struct AlienDBSearchResult: Sendable, Equatable {
     }
 }
 
+/// Per-open POSIX mmap override matching AdmOpenOpts.mmap_override in adm_core.h.
+public enum AlienDBMmapOverride: Int32, Sendable, Equatable, Hashable {
+    case shellDefault = 0
+    case forceOn = 1
+    case forceOff = 2
+}
+
+/// Weighted text field specification inside an AlienDBSearchDef.
+public struct AlienDBSearchField: Sendable, Equatable, Hashable {
+    public let colIndex: Int64
+    public let weight: Double
+
+    public init(colIndex: Int64, weight: Double) {
+        self.colIndex = colIndex
+        self.weight = weight
+    }
+}
+
+/// Pre-replay BM25 SearchDef matching OP-OPEN-DEFS ([tid, defVer, [[colIdx, weight], ...], hasRank, rankCol, rankDesc]).
+public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
+    public static let maxFields = 16
+
+    public let tableId: Int64
+    public let defVersion: Int64
+    public let fields: [AlienDBSearchField]
+    public let hasRank: Bool
+    public let rankCol: Int64
+    public let rankDesc: Bool
+
+    public init(
+        tableId: Int64,
+        defVersion: Int64 = 1,
+        fields: [AlienDBSearchField],
+        hasRank: Bool = false,
+        rankCol: Int64 = 0,
+        rankDesc: Bool = false
+    ) {
+        self.tableId = tableId
+        self.defVersion = defVersion
+        self.fields = fields
+        self.hasRank = hasRank
+        self.rankCol = rankCol
+        self.rankDesc = rankDesc
+    }
+
+    /// Validate and convert to canonical OP-OPEN-DEFS ADMP value list.
+    public func toValue() throws -> AlienDBValue {
+        _ = try AlienDBIntegerLimits.validate(tableId)
+        _ = try AlienDBIntegerLimits.validate(defVersion)
+        _ = try AlienDBIntegerLimits.validate(rankCol)
+        guard tableId >= 1, defVersion >= 1,
+              !fields.isEmpty, fields.count <= Self.maxFields,
+              (!hasRank || rankCol >= 0) else {
+            throw AlienDBError.badArg
+        }
+        var seenCols: Set<Int64> = []
+        seenCols.reserveCapacity(fields.count)
+        var fieldVals: [AlienDBValue] = []
+        fieldVals.reserveCapacity(fields.count)
+        for field in fields {
+            _ = try AlienDBIntegerLimits.validate(field.colIndex)
+            guard field.colIndex >= 0,
+                  field.weight.isFinite,
+                  field.weight >= 0.0,
+                  seenCols.insert(field.colIndex).inserted else {
+                throw AlienDBError.badArg
+            }
+            fieldVals.append(.list([.int(field.colIndex), .real(field.weight)]))
+        }
+        return .list([
+            .int(tableId),
+            .int(defVersion),
+            .list(fieldVals),
+            .bool(hasRank),
+            .int(rankCol),
+            .bool(rankDesc),
+        ])
+    }
+
+    /// Encode a list of SearchDefs into raw ADMP MvList bytes for AdmOpenOpts.open_defs_mv.
+    public static func encodeOpenDefs(_ defs: [AlienDBSearchDef]) throws -> Data {
+        guard !defs.isEmpty else {
+            return Data()
+        }
+        var seenTables: Set<Int64> = []
+        seenTables.reserveCapacity(defs.count)
+        var encodedDefs: [AlienDBValue] = []
+        encodedDefs.reserveCapacity(defs.count)
+        for sd in defs {
+            guard seenTables.insert(sd.tableId).inserted else {
+                throw AlienDBError.badArg
+            }
+            encodedDefs.append(try sd.toValue())
+        }
+        return try AlienDBCodec.encodeValue(.list(encodedDefs))
+    }
+}
+
+/// Typed options for opening an AlienDB Mobile database via adm_db_open_with_opts.
+public struct AlienDBOpenOptions: Sendable, Equatable, Hashable {
+    public let requireWritable: Bool
+    public let mmapOverride: AlienDBMmapOverride
+    public let searchDefs: [AlienDBSearchDef]
+
+    public init(
+        requireWritable: Bool = true,
+        mmapOverride: AlienDBMmapOverride = .shellDefault,
+        searchDefs: [AlienDBSearchDef] = []
+    ) {
+        self.requireWritable = requireWritable
+        self.mmapOverride = mmapOverride
+        self.searchDefs = searchDefs
+    }
+}
+
+/// Result returned by `AlienDB.loadVectorIndex(...)` (OP-MAINTAIN action 26).
+public struct AlienDBVectorLoadResult: Sendable, Equatable, Hashable {
+    public let liveCount: Int64
+    public let shardCount: Int64
+
+    public init(liveCount: Int64, shardCount: Int64) {
+        self.liveCount = liveCount
+        self.shardCount = shardCount
+    }
+}
+
 /// Vector or hybrid RRF search hit.
 public struct AlienDBVectorHit: Sendable, Equatable {
     public let pk: Int64
@@ -362,6 +490,17 @@ public enum AlienDBCodec {
         return crc ^ 0xFFFF_FFFF
     }
 
+    /// Encode one raw ADMP v1 value body (without ADMQ framing, e.g. for AdmOpenOpts.open_defs_mv).
+    public static func encodeValue(_ body: AlienDBValue) throws -> Data {
+        var out = Data()
+        out.reserveCapacity(64)
+        try encodeValue(body, depth: 1, into: &out)
+        guard out.count <= AlienDB.maxRequestBytes - 20 else {
+            throw AlienDBError.requestTooLarge(out.count)
+        }
+        return out
+    }
+
     /// Encode one ADMQ v1 request envelope with CRC32C trailer.
     public static func encodeRequest(opCode: UInt32, body: AlienDBValue) throws -> Data {
         var out = Data()
@@ -444,6 +583,8 @@ public enum AlienDBCodec {
             return .exists
         case 912:
             return .notFound
+        case 913:
+            return .busy
         default:
             return .unknownStatus(Int32(bitPattern: status))
         }
