@@ -3048,7 +3048,10 @@ def xa_be_wasm_emit_tailcall_clo(tm, fx, mc, acc):
 
 # Map a trap kind to its runtime error routine.
 def xa_be_wasm_trap_fn(kind):
-    return xa_be_a64_trap_label(kind)
+    if al_equal(kind, "user_str"):
+        return "rt_wasm_error_str"
+    else:
+        return xa_be_a64_trap_label(kind)
 
 # Lower a block's terminator at the outer level of its structured body.
 def xa_be_wasm_lower_term(tm, bi, fx, mc, acc):

@@ -3648,7 +3648,7 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
         else lmod
     )
     lmod2a = xa_be_wasm_spec_print_mod(lmod1, data_map)
-    lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod)
+    lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod, td)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)

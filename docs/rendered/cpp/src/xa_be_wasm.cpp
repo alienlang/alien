@@ -7132,7 +7132,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)));
   const auto lmod1 = al_if(al_truthy(shake_p), [&]() { return xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps); }, [&]() { return lmod; });
   const auto lmod2a = xa_be_wasm_spec_print_mod(lmod1, data_map);
-  const auto lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod);
+  const auto lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod, td);
   const auto bclo_tbl = xa_air_rt_bclo_table();
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
   const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);
