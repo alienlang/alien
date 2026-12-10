@@ -873,6 +873,9 @@ async function runBrowserMetrics2And3(wasmBytes, opts) {
 
   const execSha256 = sha256Hex(fs.readFileSync(execPath));
   const pinnedSha = opts.pinChromiumSha256 || process.env.PINNED_CHROMIUM_SHA256 || null;
+  if (opts.requireBrowser && (!pinnedSha || !/^[0-9a-f]{64}$/i.test(pinnedSha))) {
+    throw new Error('--require-browser requires a 64-hex Chromium pin via --pin-chromium-sha256 or PINNED_CHROMIUM_SHA256');
+  }
   if (pinnedSha && execSha256 !== pinnedSha.toLowerCase()) {
     throw new Error(`Chromium executable SHA-256 mismatch: got=${execSha256} expected=${pinnedSha}`);
   }
@@ -909,6 +912,16 @@ async function runBrowserMetrics2And3(wasmBytes, opts) {
       args: ['--autoplay-policy=no-user-gesture-required'],
     });
     const browserVersion = browser.version();
+    if (!/^\d+\.\d+\.\d+\.\d+$/.test(browserVersion)) {
+      throw new Error(`Unexpected Chromium browser.version() format: ${browserVersion}`);
+    }
+    const pinnedVer = opts.pinChromiumVersion || process.env.PINNED_CHROMIUM_VERSION || null;
+    if (opts.requireBrowser && (!pinnedVer || !/^\d+(\.\d+){0,3}$/.test(pinnedVer))) {
+      throw new Error('--require-browser requires a Chromium version pin via --pin-chromium-version or PINNED_CHROMIUM_VERSION');
+    }
+    if (pinnedVer && !(browserVersion === pinnedVer || browserVersion.startsWith(`${pinnedVer}.`))) {
+      throw new Error(`Chromium version mismatch: got=${browserVersion} expected=${pinnedVer}`);
+    }
     const page = await browser.newPage();
     await page.goto(baseUrl, { waitUntil: 'load' });
 
@@ -1009,14 +1022,25 @@ function parseArgs(argv) {
     requireBrowser: false,
     outJson: null,
     pinChromiumSha256: null,
+    pinChromiumVersion: null,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--wasm' && i + 1 < argv.length) opts.wasm = argv[++i];
-    else if (a === '--self-test') opts.selfTest = true;
+    if (a === '--wasm') {
+      if (i + 1 >= argv.length) throw new Error('--wasm requires a path argument');
+      opts.wasm = argv[++i];
+    } else if (a === '--self-test') opts.selfTest = true;
     else if (a === '--require-browser') opts.requireBrowser = true;
-    else if (a === '--out-json' && i + 1 < argv.length) opts.outJson = argv[++i];
-    else if (a === '--pin-chromium-sha256' && i + 1 < argv.length) opts.pinChromiumSha256 = argv[++i];
+    else if (a === '--out-json') {
+      if (i + 1 >= argv.length) throw new Error('--out-json requires a path argument');
+      opts.outJson = argv[++i];
+    } else if (a === '--pin-chromium-sha256') {
+      if (i + 1 >= argv.length) throw new Error('--pin-chromium-sha256 requires a 64-hex digest argument');
+      opts.pinChromiumSha256 = argv[++i];
+    } else if (a === '--pin-chromium-version') {
+      if (i + 1 >= argv.length) throw new Error('--pin-chromium-version requires a version string argument');
+      opts.pinChromiumVersion = argv[++i];
+    }
   }
   return opts;
 }
