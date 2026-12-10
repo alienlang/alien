@@ -20,12 +20,11 @@ const STORAGE_KEY = 'alienkey.vault.ab.v1';
 const ARM_DELAY_MS = 400;
 
 function randomSeedHex() {
-  const b = new Uint8Array(32);
-  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
-    globalThis.crypto.getRandomValues(b);
-  } else {
-    for (let i = 0; i < 32; i++) b[i] = (Date.now() + i * 37) & 255;
+  if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+    throw new Error('ERR_RNG: Web Crypto getRandomValues unavailable');
   }
+  const b = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(b);
   return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 }
 
@@ -314,9 +313,13 @@ export class AlienVaultBridge {
     const pass = String(passphrase || '');
     if (!pass) return { ok: false, error: 'ERR_ARG: passphrase required' };
     if (typeof opts.prodKdf === 'boolean') this.prodKdf = opts.prodKdf;
+    const startEpoch = this.lockEpoch;
     let res;
     if (!this.vaultHex || opts.freshDemo) {
       res = await this._callWorker('INIT_DEMO', { pass, prodKdf: this.prodKdf });
+      if (this.lockEpoch !== startEpoch) {
+        return { ok: false, error: 'ERR_REVOKED: lock fence during unlock' };
+      }
       if (res.ok) {
         this.vaultHex = res.vault_hex;
         this.anchorSha256 = res.anchor_sha256;
@@ -325,6 +328,9 @@ export class AlienVaultBridge {
       }
     } else {
       res = await this._callWorker('UNLOCK_LIST', { vaultHex: this.vaultHex, pass, prodKdf: this.prodKdf });
+      if (this.lockEpoch !== startEpoch) {
+        return { ok: false, error: 'ERR_REVOKED: lock fence during unlock' };
+      }
     }
     if (!res.ok) {
       this._pushAudit('DENIED', `Unlock failed: ${res.error}`);
@@ -346,6 +352,7 @@ export class AlienVaultBridge {
 
   async revealOrTotp(entryId, callerDom = 19) {
     if (this.locked) return { ok: false, error: 'ERR_STATE: vault locked' };
+    const startEpoch = this.lockEpoch;
     const r = await this._callWorker('REVEAL_OR_TOTP', {
       vaultHex: this.vaultHex,
       pass: this.sessionPass,
@@ -353,6 +360,9 @@ export class AlienVaultBridge {
       entryId,
       nowMs: Date.now(),
     });
+    if (this.locked || this.lockEpoch !== startEpoch) {
+      return { ok: false, error: 'ERR_REVOKED: lock fence during reveal' };
+    }
     if (r.ok && callerDom === 19) {
       this.revealedMap.set(entryId, { value: r.value, remSec: r.totp_rem_sec, kind: r.kind });
       this._pushAudit('REVEALED', `TCB-confirmed reveal entry #${entryId} -> dom=19`);
@@ -423,6 +433,7 @@ export class AlienVaultBridge {
     this._pushAudit('MINTED', `Lease #${lease.id}: ${lease.agentName} -> ${lease.target} (${maxUses} use, BLIND ONLY)`);
     // Immediately run 1 blind auth dispatch proving zero plaintext leaves vaultd.wasm!
     const execRes = await this.executeBlindLease(lease.id, { topFrame: 1 });
+    if (!execRes.ok) lease.active = false;
     this._emitChange();
     return { ok: execRes.ok, lease, exec: execRes };
   }
@@ -434,6 +445,7 @@ export class AlienVaultBridge {
       this._emitChange();
       return { ok: false, error: 'ERR_REVOKED: lease inactive or expired' };
     }
+    const startEpoch = this.lockEpoch;
     const r = await this._callWorker('BLIND_EXEC', {
       vaultHex: this.vaultHex,
       pass: this.sessionPass,
@@ -443,6 +455,9 @@ export class AlienVaultBridge {
       topFrame: opts.topFrame ?? 1,
       nowMs: Date.now(),
     });
+    if (this.locked || this.lockEpoch !== startEpoch) {
+      return { ok: false, error: 'ERR_REVOKED: lock fence during blind auth' };
+    }
     if (r.ok) {
       l.used++;
       if (l.used >= l.maxUses) l.active = false;

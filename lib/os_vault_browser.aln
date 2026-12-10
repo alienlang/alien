@@ -49,9 +49,37 @@
     (remaining-uses i64)
     (submitted-sha256 str))
 
-  ;; Derive canonical sink_epoch hash-id for live browser state comparison.
+  ;; Derive canonical 52-bit positive sink_epoch hash-id over ALL immutable VaultBrowserCtx fields.
   (def- ctx-sink-id ((c VaultBrowserCtx)) -> i64
-    (vaultbrowserctx-sink-ep c))
+    (if (or (fx<= (vaultbrowserctx-sink-ep c) 0) (not (fx= (vaultbrowserctx-max-redirects c) 0)))
+      0
+      (let* ((raw (cat "AOSVLT-BSINK|"
+                       (str (vaultbrowserctx-sink-ep c)) "|" (str (vaultbrowserctx-tab-gen c)) "|"
+                       (str (vaultbrowserctx-nav-token c)) "|" (str (vaultbrowserctx-doc-gen c)) "|"
+                       (str (vaultbrowserctx-form-id c)) "|" (str (vaultbrowserctx-ctl-id c)) "|"
+                       (str (vaultbrowserctx-ctl-kind c)) "|"
+                       (str (len (vaultbrowserctx-origin-str c))) ":" (vaultbrowserctx-origin-str c) "|"
+                       (str (len (vaultbrowserctx-top-site c))) ":" (vaultbrowserctx-top-site c) "|"
+                       (str (len (vaultbrowserctx-action-origin c))) ":" (vaultbrowserctx-action-origin c) "|"
+                       (str (len (vaultbrowserctx-action-path c))) ":" (vaultbrowserctx-action-path c) "|"
+                       (if (vaultbrowserctx-method-is-post c) "1" "0")
+                       (if (vaultbrowserctx-top-level-frame c) "1" "0")
+                       (if (vaultbrowserctx-doc-direct-https c) "1" "0")
+                       (if (vaultbrowserctx-target-visible c) "1" "0")
+                       (if (vaultbrowserctx-tab-drained c) "1" "0") "|"
+                       (str (vaultbrowserctx-ceremony-id c)) "|"
+                       (str (len (vaultbrowserctx-rp-id c))) ":" (vaultbrowserctx-rp-id c) "|"
+                       (str (len (vaultbrowserctx-rp-challenge c))) ":" (vaultbrowserctx-rp-challenge c) "|"
+                       (if (vaultbrowserctx-client-data-chrome-built c) "1" "0")
+                       (if (vaultbrowserctx-uv-required c) "1" "0")))
+             (h (cr/sha256 raw))
+             (lo (fxor (byte h 0)
+                       (fxor (fxshl (byte h 1) 8)
+                             (fxor (fxshl (byte h 2) 16) (fxshl (byte h 3) 24)))))
+             (hi (fxor (byte h 4)
+                       (fxor (fxshl (byte h 5) 8) (fxshl (fxand (byte h 6) 15) 16))))
+             (v (fxor lo (fxshl hi 32))))
+        (if (fx= v 0) 1 v))))
 
   ;; Execute 3-phase blind browser auth (Form Password=1, Passkey=2, TOTP=3) over simulated chrome sink.
   ;; Optional mid-hook allows adversarial tests to mutate kernel/sink state between Phase 1 and Phase 3!
@@ -102,11 +130,12 @@
            (act-path-match (if (and (abi/vlt-path-valid-p (vaultbrowserctx-action-path ctx) 96)
                                     (equal (vaultbrowserctx-action-path ctx)
                                            (abi/vaultplainentry-path ent))) 1 0))
+           (tper (abi/vaultplainentry-totp-period ent))
            (totp-ok (if (and (fx= mode (ui/VLT-AUTH-TOTP))
-                             (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms (abi/vaultplainentry-totp-period ent)))
+                             (vs/vlt-totp-interval-ok-p t-lo-ms t-hi-ms tper))
                       1 0))
-           (tstep (if (fx= mode (ui/VLT-AUTH-TOTP))
-                    (fx/ t-lo-ms (fx* (abi/vaultplainentry-totp-period ent) 1000)) 0))
+           (tstep (if (fx= totp-ok 1)
+                    (fx/ t-lo-ms (fx* tper 1000)) 0))
            (rp-match (if (and (fx= mode (ui/VLT-AUTH-PASSKEY))
                               (equal (vaultbrowserctx-rp-id ctx) (abi/vaultplainentry-rp-id ent))) 1 0))
            (chal-match (if (and (fx= mode (ui/VLT-AUTH-PASSKEY))
@@ -140,12 +169,16 @@
                     b1 pt t-lo-ms t-hi-ms (vaultbrowserctx-rp-id ctx)
                     (vaultbrowserctx-origin-str ctx) (vaultbrowserctx-rp-challenge ctx)
                     (vl/vaultauthlease-cred-id l) (vaultbrowserctx-uv-required ctx) rng)
-             ((res/Err e) (res/Err (cons b1 (abi/make-vaultcommittederr "ERR_STATE" e nil))))
+             ((res/Err e)
+              (let* ((k-can (vl/vlt-k-cancel-pub k1 (vl/vaultpublishtoken-pub-id pt) now-ms))
+                     (b-can (vb/make-vaultbroker k-can (vb/vaultbroker-backend b1) (vb/vaultbroker-session b1)
+                                                 (vb/vaultbroker-store-busy b1) (vb/vaultbroker-last-wipe-acked b1))))
+                (res/Err (cons b-can (abi/make-vaultcommittederr "ERR_STATE" e nil)))))
              ((res/Ok bs)
               (let* ((b2 (mid-b-fn (car bs)))
                      (staged (cdr bs))
-                     (live-tstep (if (fx= mode (ui/VLT-AUTH-TOTP))
-                                   (fx/ now-ms (fx* (abi/vaultplainentry-totp-period ent) 1000)) 0))
+                     (live-tstep (if (and (fx= mode (ui/VLT-AUTH-TOTP)) (fx> tper 0))
+                                   (fx/ now-ms (fx* tper 1000)) 0))
                      (live-bgen (let ((g (vl/vlt-k-dom-gen (vb/vaultbroker-kernel b2) (ui/VLT-DOM-BROWSER))))
                                   (if (fx> g 0) g 1)))
                      (live-pver (let ((s2 (vb/vaultbroker-session b2)))

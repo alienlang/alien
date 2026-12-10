@@ -111,12 +111,16 @@
          (be4 (car u1)) (s4 (cdr u1))
          (o1 (res/ok-val (vs/vlt-store-open-entry s4 1)))
          (b3 (chk-eq b2 (abi/vaultwirerecord-policy-ver (car o1)) 1 "meta-only preserves policy_ver=1"))
+         (e1-meta-sneak (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 2 0 1015
+                          0 0 0 0 0 0 0 0 0 "GitHub Prod" "octocat" "https://github.com" "/session" "" "" "" "SNEAKY-PW"))
+         (b3b (chk b3 (res/err-p (vs/vlt-store-update-entry be4 s4 1 1 t e1-meta-sneak rng))
+                   "meta-only rejects silent secret mutation"))
          (e1-sens (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 2 0 1020
                     0 0 0 0 0 0 0 0 0 "GitHub Prod" "octocat" "https://github.com" "/session" "" "" "" "Str0ng!Pass#2026"))
          (u2 (res/ok-val (vs/vlt-store-update-entry be4 s4 1 1 nil e1-sens rng)))
          (be5 (car u2)) (s5 (cdr u2))
          (o2 (res/ok-val (vs/vlt-store-open-entry s5 1)))
-         (b4 (chk b3 (and (fx= (abi/vaultwirerecord-policy-ver (car o2)) 2)
+         (b4 (chk b3b (and (fx= (abi/vaultwirerecord-policy-ver (car o2)) 2)
                           (equal (abi/vaultplainentry-secret (cdr o2)) "Str0ng!Pass#2026"))
                   "sensitive update bumps policy_ver=2"))
          (b5 (chk b4 (res/err-p (vs/vlt-store-update-entry be5 s5 1 1 nil e1-sens rng))
@@ -216,6 +220,10 @@
          (be-unc (vs/vlt-backend-mark-uncertain be1))
          (be-unc-rec (res/ok-val (vs/vlt-backend-reconcile-uncertain be-unc)))
          (be-unc-corrupt (vs/vlt-backend-mark-uncertain be-bad-dig))
+         (be-bad-slot (vs/make-vaultslotbackend (vs/STORE-READY)
+                        (vs/make-vaultstoreanchor 2 (vs/vaultstoreanchor-vault-gen anc1) (vs/vaultstoreanchor-img-sha256 anc1))
+                        (vs/vaultslotbackend-slot0 be1) (vs/vaultslotbackend-slot1 be1)
+                        (vs/vaultslotbackend-vault-uuid be1) 0))
          (b1 (chk b (res/err-p (vs/vlt-store-unlock be-bad-dig pol "TamperPass#1" rng)) "anchor digest tamper rejected"))
          (b2 (chk b1 (res/err-p (vs/vlt-store-unlock be-bad-tag pol "TamperPass#1" rng)) "header_tag tamper rejected"))
          (b3 (chk b2 (res/err-p (vs/vlt-store-unlock be-trunc pol "TamperPass#1" rng)) "truncated image rejected"))
@@ -230,8 +238,10 @@
          (b10 (chk b9 (and (fx= (vs/vaultslotbackend-status be-unc-rec) (vs/STORE-READY))
                            (res/ok-p (vs/vlt-store-unlock be-unc-rec pol "TamperPass#1" rng)))
                    "digest-only reconcile unlocks cleanly without VMK"))
-         (b11 (chk b10 (res/err-p (vs/vlt-backend-reconcile-uncertain be-unc-corrupt))
-                   "corrupt STORE-UNCERTAIN fails reconcile"))
+         (b11 (chk b10 (and (res/err-p (vs/vlt-backend-reconcile-uncertain be-unc-corrupt))
+                            (res/err-p (vs/vlt-store-unlock be-bad-slot pol "TamperPass#1" rng))
+                            (res/err-p (vs/vlt-backend-reconcile-uncertain (vs/vlt-backend-mark-uncertain be-bad-slot))))
+                   "corrupt STORE-UNCERTAIN and invalid anchor slot index rejected"))
          (_w1 (vs/vlt-store-lock-wipe! s1)))
     b11))
 
@@ -273,9 +283,11 @@
                                                      "https://login.bank.example" "bank.example" "uid-2"
                                                      (abi/VLT-PK-ES256) t 4001 rng)))
          (cr-p2 (car (car pk-p256))) (be5 (cdr (car pk-p256))) (s5 (cdr pk-p256))
-         (b5 (chk b4 (res/err-p (vs/vlt-passkey-create be5 s5 "BadRP" "x" "https://evil.com"
-                                                       "bank.example" "u" (abi/VLT-PK-ES256) t 4002 rng))
-                  "WebAuthn create rejects mismatched rp_id"))
+         (b5 (chk b4 (and (res/err-p (vs/vlt-passkey-create be5 s5 "BadRP" "x" "https://evil.com"
+                                                            "bank.example" "u" (abi/VLT-PK-ES256) t 4002 rng))
+                          (res/err-p (vs/vlt-passkey-create be5 s5 "BadTLD" "x" "https://bank.com"
+                                                            "com" "u" (abi/VLT-PK-ES256) t 4003 rng)))
+                  "WebAuthn create rejects mismatched rp_id and bare single-label TLD"))
          (chal "0123456789abcdef0123456789abcdef")
          ;; UV=required MUST fail closed (v1 emits truthful flags=0x01 UP=1 UV=0)
          (b6 (chk b5 (res/err-p (vs/vlt-passkey-assert be5 s5 (vs/vaultwebauthncreateresult-entry-id cr-ed)

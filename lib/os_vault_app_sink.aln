@@ -113,6 +113,8 @@
            (crow (find-cert-app-row (abi/vaultpolicy-certified-apps (vl/vaultkernel-policy k0)) tdom))
            (ch (find-unused-chal (vaultappsinkstate-challenges st) sink-ep)))
       (cond
+        ((fx<= op-mask 0)
+         (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" "app handoff requires positive op_mask" nil))))
         ((or (null sess) (null l))
          (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "vault locked or unknown lease" nil))))
         ((or (null crow) (null ch))
@@ -159,7 +161,11 @@
                                          (vb/vaultbroker-store-busy b) (vb/vaultbroker-last-wipe-acked b))))
            ;; Phase 2: decrypt & stage in dom = 18
            (match (vb/vlt-b-phase2-stage b1 pt 0 0 "" "" "" "" nil rng)
-             ((res/Err e) (res/Err (cons b1 (abi/make-vaultcommittederr "ERR_STATE" e nil))))
+             ((res/Err e)
+              (let* ((k-can (vl/vlt-k-cancel-pub k1 (vl/vaultpublishtoken-pub-id pt) now-ms))
+                     (b-can (vb/make-vaultbroker k-can (vb/vaultbroker-backend b1) (vb/vaultbroker-session b1)
+                                                 (vb/vaultbroker-store-busy b1) (vb/vaultbroker-last-wipe-acked b1))))
+                (res/Err (cons b-can (abi/make-vaultcommittederr "ERR_STATE" e nil)))))
              ((res/Ok bs)
               (let* ((b2 (mid-b-fn (car bs)))
                      (staged (cdr bs))
@@ -200,20 +206,29 @@
                                                    (vb/vaultbroker-last-wipe-acked b2))))
                      (res/Ok (cons (cons b3 st1) sref)))))))))))))
 
-  ;; Check scoped session_ref on EVERY call: blocks forwarded caller_dom, stale gen, expired, locked, revoked!
+  ;; Check scoped session_ref on EVERY call: blocks forwarded caller_dom, stale gen/epochs, escalation, expired, locked, revoked!
   (def vlt-app-session-check ((k vl/VaultKernel) (sref VaultAppSessionRef)
                               (caller-dom i64) (req-op i64) (now-ms i64)) -> bool
-    (let ((l (vl/vlt-k-find-lease k (vaultappsessionref-lease-id sref))))
+    (let ((l (vl/vlt-k-find-lease k (vaultappsessionref-lease-id sref)))
+          (live-agen (vl/vlt-k-dom-gen k caller-dom)))
       (and (not (vaultappsessionref-revoked sref))
            (vl/vlt-k-unlocked-ok-p k)
            (fx= (vaultappsessionref-lock-ep sref) (vl/vaultkernel-lock-ep k))
            (fx= (vaultappsessionref-agent-dom sref) caller-dom)
-           (fx= (vaultappsessionref-agent-gen sref) (vl/vlt-k-dom-gen k caller-dom))
+           (va/os-vlt-valid-id-p live-agen)
+           (fx= (vaultappsessionref-agent-gen sref) live-agen)
            (fx= (vaultappsessionref-target-gen sref) (vl/vlt-k-dom-gen k (vaultappsessionref-target-dom sref)))
-           (not (fx= (fxand (vaultappsessionref-op-mask sref) req-op) 0))
+           (fx> req-op 0)
+           (fx= (fxand (vaultappsessionref-op-mask sref) req-op) req-op)
            (va/os-vlt-lease-time-ok now-ms (vaultappsessionref-exp-ms sref))
            (not (null l))
-           (fx= (vl/vaultauthlease-revoked l) 0))))
+           (fx= (vl/vaultauthlease-revoked l) 0)
+           (fx= (vl/vaultauthlease-boot-id l) (vl/vaultkernel-boot-id k))
+           (fx= (vl/vaultauthlease-lock-ep l) (vl/vaultkernel-lock-ep k))
+           (fx= (vl/vaultauthlease-disp-ep l) (vl/vaultkernel-disp-ep k))
+           (fx= (vl/vaultauthlease-policy-ep l) (vl/vaultkernel-policy-ep k))
+           (fx= (vl/vaultauthlease-agent-dom l) caller-dom)
+           (fx= (vl/vaultauthlease-agent-gen l) live-agen))))
 
   ;; Retire all active session_refs on lock or sink teardown.
   (def- retire-sessions-loop ((ss (list VaultAppSessionRef)) (acc (list VaultAppSessionRef)))

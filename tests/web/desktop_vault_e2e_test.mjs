@@ -176,11 +176,12 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext leak
   assert.equal(okPk.exec.sign_count, 1);
   assert.notEqual(v.anchorSha256, prevAnc, 'Passkey sign_count+1 must advance AOSVLT1 anchor');
 
-  // Path-2 HTTP header injection fails closed ERR_NOSYS on T3-Wasm!
+  // Path-2 HTTP header injection fails closed ERR_NOSYS on T3-Wasm and deactivates the failed lease!
   const mApi = v.openBlindConsent(5);
   assert.equal(mApi.ok, true);
   const resApi = await v.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
   assert.equal(resApi.ok, false);
+  assert.equal(resApi.lease.active, false);
   assert.match(resApi.exec.error, /ERR_NOSYS/);
 
   // Desktop Lock / SAK immediately fences AlienKey (wipeAcked=true, locked=true, leases revoked!)

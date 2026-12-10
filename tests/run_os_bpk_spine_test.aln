@@ -338,11 +338,14 @@
          (cid2 (if (and (fx= (uis/uioutcome-kind (cdr good2)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good2))))
                    (get (uis/uioutcome-payload (cdr good2)) "consent_id") -1))
          (ab2 (run-p8-ceremony (car good2) 88 20 2000 (sha256 "SYS|88") 88))
-         ;; S5e: Req #3 (89) with tampered target (90 != 89) MUST fail SPECIFICALLY at receipt-burn target check!
+         ;; S5e: Req #3 (89) with tampered target (90 != 89) MUST fail SPECIFICALLY at receipt-burn target check
+         ;; AND revoke the minted receipt so replaying it with the real target (89) fails closed ERR_REVOKED!
          (good3 (uib/init-ui-request-confirm (car ab2) p-init (con/CONSENT-INSTALL) 89))
          (cid3 (if (and (fx= (uis/uioutcome-kind (cdr good3)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good3))))
                    (get (uis/uioutcome-payload (cdr good3)) "consent_id") -1))
          (bad-tgt (run-p8-ceremony (car good3) 89 30 3000 (sha256 "SYS|89") 90))
+         (replay-bad (con/os-consent-receipt-burn (uis/uikernelstate-ledger (car bad-tgt)) (fx+ rid1 2) 89 2 1 (sha256 "SYS|89")
+                                                  (con/SYSTGT-STAGING) 89 64 0 "" 3650))
          (ok (chk (and (s/contains (uis/uioutcome-status (cdr bad14)) "ERR_RIGHTS")
                        (s/contains (uis/uioutcome-status (cdr bad1)) "ERR_RIGHTS")
                        (fx= (uis/uioutcome-kind (cdr good1)) (uis/UI-OUT-OK)) (fx> cid1 0)
@@ -350,8 +353,9 @@
                        (res/err-p re-burn)
                        (fx= (uis/uioutcome-kind (cdr good2)) (uis/UI-OUT-OK)) (fx> cid2 cid1) (res/ok-p (cdr ab2))
                        (fx= (uis/uioutcome-kind (cdr good3)) (uis/UI-OUT-OK)) (fx> cid3 cid2)
-                       (res/err-p (cdr bad-tgt)) (s/contains (res/err-err (cdr bad-tgt)) "target"))
-                  "S5: Desktop Shell ui_sys_confirm_request (dom=2 only), 3-step P8 ceremony, positive control, replay & target-mismatch refusal" t))
+                       (res/err-p (cdr bad-tgt)) (s/contains (res/err-err (cdr bad-tgt)) "target")
+                       (res/err-p replay-bad) (s/contains (res/err-err replay-bad) "ERR_REVOKED"))
+                  "S5: Desktop Shell ui_sys_confirm_request (dom=2 only), 3-step P8 ceremony, positive control, replay, target-mismatch & revoked-receipt refusal" t))
          ;; S6: Live canonical AOSD1 decode + REAL X19-M7/Z19-M3 dom=17 mod_cid binding!
          (dec-cid (sha256 "BPK-M3-REAL-DOM17-DECODER-MOD-CID"))
          (aosd-ok (mk-aosd1-with-dom17 dec-cid t t))

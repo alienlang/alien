@@ -75,6 +75,7 @@
     vlt-k-consume-burn-token
     vlt-k-mint-lease
     vlt-k-revoke-lease
+    vlt-k-revoke-entry-leases
     vlt-k-revoke-all-leases
     ;; Lock, quarantine, display/policy/respawn fences & unlock attempt fence (Root 6 + 18)
     vlt-k-mark-genesis-unlocked
@@ -93,6 +94,7 @@
     vlt-k-phase1-reserve-browser
     vlt-k-phase1-reserve-net
     vlt-k-phase1-reserve-app
+    vlt-k-cancel-pub
     vlt-k-phase3-publish-commit
     ;; dom = 19 provenance confinement, svc-vault-ui-req & reveal delivery fence
     vlt-k-merge-dom19-prov
@@ -236,6 +238,7 @@
   ;; Live incarnation generation of domain d (0 if absent).
   (def vlt-k-dom-gen ((k VaultKernel) (dom i64)) -> i64
     (cond
+      ((fx= dom (ui/VLT-DOM-VAULTD)) (vaultkernel-broker-gen k))
       ((fx= dom (ui/VLT-DOM-ALIEN-KEY)) (vaultkernel-dom19-gen k))
       ((has (vaultkernel-live-dom-gens k) dom)
        (get (vaultkernel-live-dom-gens k) dom))
@@ -510,6 +513,9 @@
                    (fx= (vaultburnauthtoken-op-bit tok) op-bit)
                    (fx= (vaultburnauthtoken-entry-id tok) entry-id)
                    (fx= (vaultburnauthtoken-expected-pver tok) live-pver)
+                   (va/os-vlt-valid-id-p (vaultburnauthtoken-recipient-gen tok))
+                   (fx= (vaultburnauthtoken-recipient-gen tok)
+                        (vlt-k-dom-gen k (vaultburnauthtoken-recipient-dom tok)))
                    (cr/ct-eq (vaultburnauthtoken-old-tlv-sha256 tok) live-old-sha)
                    (cr/ct-eq (vaultburnauthtoken-new-tlv-sha256 tok) live-new-sha)))
          (res/Err "ERR_STATE: burned receipt base/target/epoch mismatch"))
@@ -677,6 +683,65 @@
                 (vaultkernel-policy k) (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k))))
       (vlt-k-audit-append k1 (ui/VLT-AUDIT-REVOKED) 0 0 now-ms (cat "LEASE_REVOKED id=" (str lid)))))
 
+  ;; Revoke all leases targeting entry eid inside ls.
+  (def- revoke-entry-leases-in-list ((ls (list VaultAuthLease)) (eid i64) (acc (list VaultAuthLease)))
+      -> (list VaultAuthLease)
+    (if (null ls) (reverse acc)
+      (let ((l (car ls)))
+        (if (fx= (vaultauthlease-entry-id l) eid)
+          (revoke-entry-leases-in-list (cdr ls) eid
+            (cons (make-vaultauthlease
+                    (vaultauthlease-lease-id l) (vaultauthlease-boot-id l) (vaultauthlease-lock-ep l)
+                    (vaultauthlease-disp-ep l) (vaultauthlease-policy-ep l)
+                    (vaultauthlease-agent-dom l) (vaultauthlease-agent-gen l)
+                    (vaultauthlease-entry-id l) (vaultauthlease-policy-ver l)
+                    (vaultauthlease-auth-mode l) (vaultauthlease-target-digest l)
+                    (vaultauthlease-method-mask l) (vaultauthlease-ceremony-id l)
+                    (vaultauthlease-rp-chal-digest l) (vaultauthlease-cred-id l)
+                    (vaultauthlease-used-count l) (vaultauthlease-max-uses l)
+                    (vaultauthlease-exp-ms l) 0 1) acc))
+          (revoke-entry-leases-in-list (cdr ls) eid (cons l acc))))))
+
+  ;; Cancel all PREPARED publish tokens targeting entry eid.
+  (def- cancel-entry-pubs-in-list ((ps (list VaultPublishToken)) (eid i64) (acc (list VaultPublishToken)))
+      -> (list VaultPublishToken)
+    (if (null ps) (reverse acc)
+      (let ((p (car ps)))
+        (if (and (fx= (vaultpublishtoken-state p) (PUB-PREPARED))
+                 (fx= (vaultpublishtoken-entry-id p) eid))
+          (cancel-entry-pubs-in-list (cdr ps) eid
+            (cons (make-vaultpublishtoken
+                    (vaultpublishtoken-pub-id p) (vaultpublishtoken-lease-id p)
+                    (vaultpublishtoken-boot-id p) (vaultpublishtoken-lock-ep p)
+                    (vaultpublishtoken-disp-ep p) (vaultpublishtoken-agent-dom p)
+                    (vaultpublishtoken-agent-gen p) (vaultpublishtoken-broker-gen p)
+                    (vaultpublishtoken-entry-id p) (vaultpublishtoken-policy-ver p)
+                    (vaultpublishtoken-policy-ep p) (vaultpublishtoken-auth-mode p)
+                    (vaultpublishtoken-target-digest p) (vaultpublishtoken-method-mask p)
+                    (vaultpublishtoken-target-dom p) (vaultpublishtoken-target-gen p)
+                    (vaultpublishtoken-sink-ep p) (vaultpublishtoken-totp-step p)
+                    (vaultpublishtoken-lease-exp-ms p) (PUB-CANCELLED)) acc))
+          (cancel-entry-pubs-in-list (cdr ps) eid (cons p acc))))))
+
+  ;; Revoke every lease and cancel every PREPARED publish token targeting entry eid (on delete or sensitive update).
+  (def vlt-k-revoke-entry-leases ((k VaultKernel) (eid i64)) -> VaultKernel
+    (make-vaultkernel
+      (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
+      (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
+      (vaultkernel-lock-ep k) (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
+      (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k) (vaultkernel-dom19-gen k)
+      (vaultkernel-dom19-hwm k) (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
+      (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
+      (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
+      (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
+      (vaultkernel-next-audit-id k)
+      (revoke-entry-leases-in-list (vaultkernel-leases k) eid nil)
+      (cancel-entry-pubs-in-list (vaultkernel-pub-tokens k) eid nil)
+      (vaultkernel-unlock-attempt k) (vaultkernel-burn-tokens k)
+      (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
+      (vaultkernel-policy k) (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k)))
+
+  ;; Revoke all leases in the kernel lease table.
   (def vlt-k-revoke-all-leases ((k VaultKernel) (now-ms i64)) -> VaultKernel
     (vlt-k-revoke-lease k 0 now-ms))
 
@@ -723,9 +788,11 @@
 
   ;; Complete lock wipe (LOCKING -> LOCKED, or stays TERMINAL); bumps broker-gen if forced kill!
   (def vlt-k-complete-lock-wipe ((k VaultKernel) (wipe-acked bool)) -> VaultKernel
-    (let* ((nst (if (fx= (vaultkernel-vault-lock-state k) (ui/VLT-LOCK-TERMINAL))
+    (let* ((bg (vaultkernel-broker-gen k))
+           (bg-ex (and (not wipe-acked) (fx>= bg (ui/VLT-MAX-ID))))
+           (nst (if (or bg-ex (fx= (vaultkernel-vault-lock-state k) (ui/VLT-LOCK-TERMINAL)))
                   (ui/VLT-LOCK-TERMINAL) (ui/VLT-LOCK-LOCKED)))
-           (nbg (if wipe-acked (vaultkernel-broker-gen k) (fx+ (vaultkernel-broker-gen k) 1))))
+           (nbg (if (or wipe-acked bg-ex) bg (fx+ bg 1))))
       (make-vaultkernel
         (vaultkernel-boot-id k) nst (vaultkernel-desktop-state k)
         (vaultkernel-qstate k) (vaultkernel-framed-ro k)
@@ -800,18 +867,19 @@
         (vaultkernel-burn-tokens k) (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
         new-pol (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k))))
 
-  ;; Respawn domain d (bumps its incarnation generation; resets dom=19 provenance if dom=19).
+  ;; Respawn domain d (bumps its incarnation generation; resets dom=19 provenance if dom=19; TERMINAL on exhaustion).
   (def vlt-k-respawn-dom ((k VaultKernel) (dom i64)) -> VaultKernel
     (let* ((old-g (vlt-k-dom-gen k dom))
-           (new-g (fx+ old-g 1))
+           (ex (fx>= old-g (ui/VLT-MAX-ID)))
+           (new-g (if ex old-g (fx+ old-g 1)))
            (lgens (put (vaultkernel-live-dom-gens k) dom new-g))
            (is19 (fx= dom (ui/VLT-DOM-ALIEN-KEY)))
            (is18 (fx= dom (ui/VLT-DOM-VAULTD))))
       (make-vaultkernel
-        (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k) (vaultkernel-desktop-state k)
-        (vaultkernel-qstate k) (vaultkernel-framed-ro k)
+        (vaultkernel-boot-id k) (if ex (ui/VLT-LOCK-TERMINAL) (vaultkernel-vault-lock-state k))
+        (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
         (vaultkernel-lock-ep k) (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
-        (vaultkernel-input-ev-gen k) (if is18 (fx+ (vaultkernel-broker-gen k) 1) (vaultkernel-broker-gen k))
+        (vaultkernel-input-ev-gen k) (if is18 new-g (vaultkernel-broker-gen k))
         (if is19 new-g (vaultkernel-dom19-gen k))
         (if is19 0 (vaultkernel-dom19-hwm k)) (if is19 0 (vaultkernel-dom19-fhwm k))
         (if is19 7 (vaultkernel-dom19-sinks k))
@@ -1116,6 +1184,29 @@
                     (vaultpublishtoken-sink-ep p) (vaultpublishtoken-totp-step p)
                     (vaultpublishtoken-lease-exp-ms p) nst) acc))
           (update-pub-state (cdr ps) pid nst (cons p acc))))))
+
+  ;; Cancel a single PREPARED publish token on Phase-2 or pre-commit failure (frees global 8-slot pool).
+  (def vlt-k-cancel-pub ((k VaultKernel) (pub-id i64) (now-ms i64)) -> VaultKernel
+    (let ((pt (vlt-k-find-pub k pub-id)))
+      (if (or (null pt) (not (fx= (vaultpublishtoken-state pt) (PUB-PREPARED))))
+        k
+        (let ((k1 (make-vaultkernel
+                    (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
+                    (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
+                    (vaultkernel-lock-ep k) (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
+                    (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k) (vaultkernel-dom19-gen k)
+                    (vaultkernel-dom19-hwm k) (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
+                    (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
+                    (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
+                    (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
+                    (vaultkernel-next-audit-id k) (vaultkernel-leases k)
+                    (update-pub-state (vaultkernel-pub-tokens k) pub-id (PUB-CANCELLED) nil)
+                    (vaultkernel-unlock-attempt k) (vaultkernel-burn-tokens k)
+                    (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
+                    (vaultkernel-policy k) (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k))))
+          (vlt-k-audit-append k1 (ui/VLT-AUDIT-CANCELLED)
+            (vaultpublishtoken-agent-dom pt) (vaultpublishtoken-entry-id pt)
+            now-ms (cat "BLIND_AUTH_CANCELLED pub=" (str pub-id)))))))
 
   ;; Phase 3 (Final Bounded Publication Cut): verifies exact VaultStagedPayload binding AND Root 17.
   (def vlt-k-phase3-publish-commit ((k VaultKernel) (pub-id i64) (staged VaultStagedPayload)

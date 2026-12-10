@@ -89,26 +89,29 @@
                (vaultnettlsstate-tls-ver tls) (vaultnettlsstate-chain-ok tls)
                (vaultnettlsstate-san-ok tls) (vaultnettlsstate-pin-ok tls)
                0 (vaultnettlsstate-alpn-ok tls) (vaultnettlsstate-resumed tls)))
-           ;; Pre-check exact Phase-3 os-net-tx-chunk-ok over vault-exclusive H-TX claim!
-           (est-len (fx+ (len (vn/vaultnetreq-body req)) 512))
-           (tx-ok
-             (and (fx> req-sink 0)
-                  (na/os-net-tx-chunk-ok
-                    (vaultnethostcap-anc-alive ncap) 0 (vaultnethostcap-cap-active ncap)
-                    (vaultnethostcap-slot-ep ncap) live-slot-ep boot boot
-                    (vaultnethostcap-owner-dom ncap) caller-dom
-                    (vaultnethostcap-owner-gen ncap) cgen
-                    (vaultnethostcap-net-ep ncap) live-net-ep
-                    (vaultnethostcap-ifc-ep ncap) live-ifc-ep
-                    (vaultnettlsstate-ifc-up tls) (vaultnettlsstate-conn-open tls)
-                    now-ms (vaultnethostcap-lease-exp ncap) (vaultnethostcap-quarantined ncap)
-                    (vaultnethostcap-dom-hwm ncap) (vaultnethostcap-dom-fhwm ncap)
-                    (vaultnethostcap-dom-sinks ncap) req-sink
-                    (vaultnethostcap-bytes-sent ncap) est-len (vaultnethostcap-max-bytes ncap)))))
-      (vn/vlt-net-blind-request
+           ;; Evaluate exact Phase-3 os-net-tx-chunk-ok against finalized wire length & live kernel state!
+           (tx-gate
+             (lambda ((k-live vl/VaultKernel) (wire-len i64)) -> bool
+               (and (fx> req-sink 0)
+                    (na/os-net-tx-chunk-ok
+                      (vaultnethostcap-anc-alive ncap) 0 (vaultnethostcap-cap-active ncap)
+                      (vaultnethostcap-slot-ep ncap) live-slot-ep
+                      boot (vl/vaultkernel-boot-id k-live)
+                      (vaultnethostcap-owner-dom ncap) caller-dom
+                      (vaultnethostcap-owner-gen ncap) (vl/vlt-k-dom-gen k-live caller-dom)
+                      (vaultnethostcap-net-ep ncap) live-net-ep
+                      (vaultnethostcap-ifc-ep ncap) live-ifc-ep
+                      (vaultnettlsstate-ifc-up tls) (vaultnettlsstate-conn-open tls)
+                      now-ms (vaultnethostcap-lease-exp ncap)
+                      (if (not (fx= (vaultnethostcap-quarantined ncap) 0))
+                        (vaultnethostcap-quarantined ncap) (vl/vaultkernel-qstate k-live))
+                      (vaultnethostcap-dom-hwm ncap) (vaultnethostcap-dom-fhwm ncap)
+                      (vaultnethostcap-dom-sinks ncap) req-sink
+                      (vaultnethostcap-bytes-sent ncap) wire-len (vaultnethostcap-max-bytes ncap))))))
+      (vn/vlt-net-blind-request-checked
         b lease-id caller-dom req (vn/BACKEND-NATIVE-HOST)
         (vaultnethostcap-cap-tls ncap) (vaultnettlsstate-san-ok tls)
         (if dial-ok 1 0) (if sess-ok 1 0) 0
         (vaultnettlsstate-htx-claim-ep tls) (vaultnettlsstate-live-htx-claim-ep tls)
-        now-ms tx-ok mid-b-fn tls-send-fn rng)))
+        now-ms tx-gate mid-b-fn tls-send-fn rng)))
 )

@@ -134,6 +134,24 @@
                                               (vaultbroker-store-busy b)
                                               (vaultbroker-last-wipe-acked b)) rows)))))))))
 
+  ;; Validate canonical entry target and path according to entry category and active policy flags.
+  (def- entry-target-valid-p ((pol abi/VaultPolicy) (ent abi/VaultPlainEntry)) -> bool
+    (let* ((cat (abi/vaultplainentry-category ent))
+           (tgt (abi/vaultplainentry-target ent))
+           (pth (abi/vaultplainentry-path ent))
+           (dev-lb (not (fx= (fxand (abi/vaultpolicy-flags pol) (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0))))
+      (cond
+        ((fx= cat (ui/VLT-CAT-OS))
+         (and (abi/vlt-os-target-valid-p tgt) (fx= (len pth) 0)))
+        ((fx= cat (ui/VLT-CAT-APP))
+         (and (fx> (len tgt) 6) (equal (sub tgt 0 6) "app://")
+              (abi/vlt-app-id-valid-p (sub tgt 6 (len tgt)))
+              (fx= (len pth) 0)))
+        ((fx= cat (ui/VLT-CAT-SITE))
+         (and (res/ok-p (abi/vlt-origin-parse tgt dev-lb))
+              (or (fx= (len pth) 0) (abi/vlt-path-valid-p pth 96))))
+        (t nil))))
+
   ;; Check Root 7 + VaultStoreLock base-recheck + pre-CAS lock_ep check for CREATE.
   (def vlt-b-ui-create ((b VaultBroker) (caller-dom i64) (caller-gen i64)
                         (ent abi/VaultPlainEntry) (tok-id i64)
@@ -147,31 +165,39 @@
         ((or (not (vl/vlt-k-unlocked-ok-p k)) (null sess) (vaultbroker-store-busy b))
          (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" "vault locked or busy" nil))))
         (t
-         (match (abi/vlt-encode-entry-tlv ent)
-           ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" e nil))))
-           ((res/Ok ntlv)
-            (let* ((cat (abi/vaultplainentry-category ent))
-                   (del (abi/vaultplainentry-delegable ent))
-                   (need-rcpt (or (fx= cat (ui/VLT-CAT-OS)) (fx= del 1)))
-                   (rcpt-k
-                     (if need-rcpt
-                       (vl/vlt-k-consume-burn-token k tok-id (ui/VLT-OP-CREATE) 0 0
-                                                    (cr/sha256 "") (cr/sha256 ntlv))
-                       (res/Ok k))))
-              (match rcpt-k
-                ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" e nil))))
-                ((res/Ok k1)
-                 (match (vs/vlt-store-create-entry (vaultbroker-backend b) sess ent rng)
-                   ((res/Err e)
-                    (res/Err (cons (make-vaultbroker k1 (vaultbroker-backend b) sess nil
-                                                     (vaultbroker-last-wipe-acked b))
-                                   (abi/make-vaultcommittederr "ERR_IO" e nil))))
-                   ((res/Ok cr-out)
-                    (let ((eid (car (car cr-out)))
-                          (be1 (cdr (car cr-out)))
-                          (s1 (cdr cr-out)))
-                      (res/Ok (cons (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) be1 s1 nil
-                                                      (vaultbroker-last-wipe-acked b)) eid))))))))))))))
+         (let* ((cat (abi/vaultplainentry-category ent))
+                (ck (abi/vaultplainentry-cred-kind ent))
+                (del (abi/vaultplainentry-delegable ent))
+                (tvalid (if (entry-target-valid-p (vl/vaultkernel-policy k) ent) 1 0))
+                (need-rcpt (or (fx= cat (ui/VLT-CAT-OS)) (fx= del 1)))
+                (ok7 (va/os-vlt-entry-crud-ok
+                       caller-dom 0 (ui/VLT-OP-CREATE) 1 0 cat ck 0 del tvalid 0
+                       (if need-rcpt 1 0) (if need-rcpt 1 0) (ui/VLT-DOM-VAULTD) (ui/VLT-SYSTGT-ACTION)
+                       (ui/VLT-OP-CREATE) 1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1)))
+           (if (not ok7)
+             (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" "CREATE denied by Root 7 or invalid target/path" nil)))
+             (match (abi/vlt-encode-entry-tlv ent)
+               ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" e nil))))
+               ((res/Ok ntlv)
+                (let ((rcpt-k
+                        (if need-rcpt
+                          (vl/vlt-k-consume-burn-token k tok-id (ui/VLT-OP-CREATE) 0 0
+                                                       (cr/sha256 "") (cr/sha256 ntlv))
+                          (res/Ok k))))
+                  (match rcpt-k
+                    ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" e nil))))
+                    ((res/Ok k1)
+                     (match (vs/vlt-store-create-entry (vaultbroker-backend b) sess ent rng)
+                       ((res/Err e)
+                        (res/Err (cons (make-vaultbroker k1 (vaultbroker-backend b) sess nil
+                                                         (vaultbroker-last-wipe-acked b))
+                                       (abi/make-vaultcommittederr "ERR_IO" e nil))))
+                       ((res/Ok cr-out)
+                        (let ((eid (car (car cr-out)))
+                              (be1 (cdr (car cr-out)))
+                              (s1 (cdr cr-out)))
+                          (res/Ok (cons (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) be1 s1 nil
+                                                          (vaultbroker-last-wipe-acked b)) eid))))))))))))))))
 
   ;; Receipt-less UPDATE-META(2) evaluated strictly against live entry under VaultStoreLock (label/group only).
   (def vlt-b-ui-update-meta ((b VaultBroker) (caller-dom i64) (caller-gen i64)
@@ -231,26 +257,39 @@
               (match (abi/vlt-encode-entry-tlv old-ent)
                 ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_CORRUPT" e nil))))
                 ((res/Ok old-tlv)
-                 (match (abi/vlt-encode-entry-tlv new-ent)
-                   ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" e nil))))
-                   ((res/Ok new-tlv)
-                    ;; Base-entry recheck under VaultStoreLock (excludes outer sign_count so Passkeys carry forward!)
-                    (match (vl/vlt-k-consume-burn-token
-                             k tok-id (ui/VLT-OP-UPDATE-SENSITIVE) eid
-                             (abi/vaultwirerecord-policy-ver old-rec)
-                             (cr/sha256 old-tlv) (cr/sha256 new-tlv))
-                      ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" e nil))))
-                      ((res/Ok k1)
-                       (match (vs/vlt-store-update-entry
-                                (vaultbroker-backend b) sess eid
-                                (abi/vaultwirerecord-policy-ver old-rec) nil new-ent rng)
-                         ((res/Err e)
-                          (res/Err (cons (make-vaultbroker k1 (vaultbroker-backend b) sess nil
-                                                           (vaultbroker-last-wipe-acked b))
-                                         (abi/make-vaultcommittederr "ERR_IO" e nil))))
-                         ((res/Ok p)
-                          (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) (car p) (cdr p) nil
-                                                    (vaultbroker-last-wipe-acked b))))))))))))))))))
+                  (match (abi/vlt-encode-entry-tlv new-ent)
+                    ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" e nil))))
+                    ((res/Ok new-tlv)
+                     (let* ((tvalid (if (entry-target-valid-p (vl/vaultkernel-policy k) new-ent) 1 0))
+                            (ok7 (va/os-vlt-entry-crud-ok
+                                   caller-dom 0 (ui/VLT-OP-UPDATE-SENSITIVE) 1
+                                   (abi/vaultplainentry-category old-ent)
+                                   (abi/vaultplainentry-category new-ent)
+                                   (abi/vaultplainentry-cred-kind new-ent)
+                                   (abi/vaultplainentry-delegable old-ent)
+                                   (abi/vaultplainentry-delegable new-ent)
+                                   tvalid 0 1 1 (ui/VLT-DOM-VAULTD) (ui/VLT-SYSTGT-ACTION)
+                                   (ui/VLT-OP-UPDATE-SENSITIVE) 1 1 1 1 1 (ui/VLT-DECISION-ALLOW) 1 1)))
+                       (if (not ok7)
+                         (res/Err (cons b (abi/make-vaultcommittederr "ERR_ARG" "UPDATE-SENSITIVE denied by Root 7" nil)))
+                         ;; Base-entry recheck under VaultStoreLock (excludes outer sign_count so Passkeys carry forward!)
+                         (match (vl/vlt-k-consume-burn-token
+                                  k tok-id (ui/VLT-OP-UPDATE-SENSITIVE) eid
+                                  (abi/vaultwirerecord-policy-ver old-rec)
+                                  (cr/sha256 old-tlv) (cr/sha256 new-tlv))
+                           ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_STATE" e nil))))
+                           ((res/Ok k1)
+                            (match (vs/vlt-store-update-entry
+                                     (vaultbroker-backend b) sess eid
+                                     (abi/vaultwirerecord-policy-ver old-rec) nil new-ent rng)
+                              ((res/Err e)
+                               (res/Err (cons (make-vaultbroker k1 (vaultbroker-backend b) sess nil
+                                                                (vaultbroker-last-wipe-acked b))
+                                              (abi/make-vaultcommittederr "ERR_IO" e nil))))
+                              ((res/Ok p)
+                               (let ((k2 (vl/vlt-k-merge-dom19-prov (vl/vlt-k-revoke-entry-leases k1 eid))))
+                                 (res/Ok (make-vaultbroker k2 (car p) (cdr p) nil
+                                                           (vaultbroker-last-wipe-acked b)))))))))))))))))))))
 
   ;; Receipted DELETE(8) with VaultStoreLock base-entry recheck!
   (def vlt-b-ui-delete ((b VaultBroker) (caller-dom i64) (caller-gen i64)
@@ -284,8 +323,9 @@
                                                       (vaultbroker-last-wipe-acked b))
                                     (abi/make-vaultcommittederr "ERR_IO" e nil))))
                     ((res/Ok p)
-                     (res/Ok (make-vaultbroker (vl/vlt-k-merge-dom19-prov k1) (car p) (cdr p) nil
-                                               (vaultbroker-last-wipe-acked b)))))))))))))))
+                     (let ((k2 (vl/vlt-k-merge-dom19-prov (vl/vlt-k-revoke-entry-leases k1 eid))))
+                       (res/Ok (make-vaultbroker k2 (car p) (cdr p) nil
+                                                 (vaultbroker-last-wipe-acked b))))))))))))))))
 
   ;; Declassification Path 2: receipt-gated single reveal into dom = 19 with bounded delivery cut!
   ;; Optional mid-k-fn allows testing test-reveal-cancelled-by-lock right before delivery!
@@ -373,9 +413,10 @@
               (match (vs/vlt-store-rotate-passphrase! (vaultbroker-backend b) sess new-pass
                                                       flags kdf-mem kdf-passes kdf-lanes rng)
                 ((res/Err e)
-                 (res/Err (cons (make-vaultbroker (vl/vlt-k-complete-lock-wipe k-fenced t)
-                                                  (vaultbroker-backend b) nil nil t)
-                                (abi/make-vaultcommittederr "ERR_IO" e nil))))
+                 (let ((_ws (vs/vlt-store-lock-wipe! sess)))
+                   (res/Err (cons (make-vaultbroker (vl/vlt-k-complete-lock-wipe k-fenced t)
+                                                    (vaultbroker-backend b) nil nil t)
+                                  (abi/make-vaultcommittederr "ERR_IO" e nil)))))
                 ((res/Ok p)
                  (res/Ok (make-vaultbroker (vl/vlt-k-complete-lock-wipe k-fenced t)
                                            (car p) nil nil t)))))))))))
