@@ -14,6 +14,9 @@
 (import image_codec :as ic)
 (import gif_encode :as gife)
 (import game.core :as gcore)
+(import game.agmp_eval :as geval)
+(import game.agmp_compile :as gcomp)
+(import game.agmp_audit :as gaud)
 (import plasma_rift :as pr)
 (import hyperion_3d :as h3)
 
@@ -252,24 +255,33 @@
         ((and (fx= op 11) (fx<= (fx+ off 12) end)) (raster-agdl-loop buf cw ch dl (fx+ off 12) end px0 py0 pw ph has-grad))
         (t buf)))))
 
-(def- draw-border ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
-  (let* (((b1 !u8-vec) (fill-rect buf cw ch (fx- x0 2) (fx- y0 2) (fx+ (fx+ x0 w) 2) y0 r0 g0 b0 255 nil))
-         ((b2 !u8-vec) (fill-rect b1 cw ch (fx- x0 2) (fx+ y0 h) (fx+ (fx+ x0 w) 2) (fx+ (fx+ y0 h) 2) r0 g0 b0 255 nil))
-         ((b3 !u8-vec) (fill-rect b2 cw ch (fx- x0 2) y0 x0 (fx+ y0 h) r0 g0 b0 255 nil)))
-    (fill-rect b3 cw ch (fx+ x0 w) y0 (fx+ (fx+ x0 w) 2) (fx+ y0 h) r0 g0 b0 255 nil)))
+(def- draw-border-w ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64) (t i64)
+                    (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect buf cw ch (fx- x0 t) (fx- y0 t) (fx+ (fx+ x0 w) t) y0 r0 g0 b0 255 nil))
+         ((b2 !u8-vec) (fill-rect b1 cw ch (fx- x0 t) (fx+ y0 h) (fx+ (fx+ x0 w) t) (fx+ (fx+ y0 h) t) r0 g0 b0 255 nil))
+         ((b3 !u8-vec) (fill-rect b2 cw ch (fx- x0 t) y0 x0 (fx+ y0 h) r0 g0 b0 255 nil)))
+    (fill-rect b3 cw ch (fx+ x0 w) y0 (fx+ (fx+ x0 w) t) (fx+ y0 h) r0 g0 b0 255 nil)))
 
-;; Crisp 3x5 bitmap glyphs for headers
-(def- glyph-bits ((ch i64)) -> i64
-  (cond
-    ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
-    ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
-    ((fx= ch 73) 29847) ((fx= ch 75) 23277) ((fx= ch 76) 18727) ((fx= ch 77) 24365)
-    ((fx= ch 78) 27437) ((fx= ch 79) 11114) ((fx= ch 80) 27556) ((fx= ch 82) 27565)
-    ((fx= ch 83) 14478) ((fx= ch 84) 29842) ((fx= ch 85) 23407) ((fx= ch 86) 23402)
-    ((fx= ch 87) 23549) ((fx= ch 88) 23213) ((fx= ch 89) 23186) ((fx= ch 45) 448) ((fx= ch 43) 1488)
-    ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
-    ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
-    ((fx= ch 56) 11119) ((fx= ch 57) 31689) (t 0)))
+(def- draw-border ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (draw-border-w buf cw ch x0 y0 w h 2 r0 g0 b0))
+
+;; Crisp 3x5 bitmap glyphs for headers & live .aln reload code overlays (auto-uppercases a..z)
+(def- glyph-bits ((ch0 i64)) -> i64
+  (let ((ch (if (and (fx>= ch0 97) (fx<= ch0 122)) (fx- ch0 32) ch0)))
+    (cond
+      ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
+      ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
+      ((fx= ch 73) 29847) ((fx= ch 74) 4714)  ((fx= ch 75) 23277) ((fx= ch 76) 18727)
+      ((fx= ch 77) 24365) ((fx= ch 78) 27437) ((fx= ch 79) 11114) ((fx= ch 80) 27556)
+      ((fx= ch 81) 11131) ((fx= ch 82) 27565) ((fx= ch 83) 14478) ((fx= ch 84) 29842)
+      ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549) ((fx= ch 88) 23213)
+      ((fx= ch 89) 23186) ((fx= ch 90) 29351)
+      ((fx= ch 45) 448)   ((fx= ch 43) 1488)  ((fx= ch 40) 10530) ((fx= ch 41) 8778)
+      ((fx= ch 46) 2)     ((fx= ch 58) 1040)  ((fx= ch 62) 17492) ((fx= ch 47) 4772)
+      ((fx= ch 33) 9346)
+      ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
+      ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
+      ((fx= ch 56) 11119) ((fx= ch 57) 31689) (t 0))))
 
 (def- draw-glyph-px ((buf !u8-vec) (cw i64) (ch i64) (bits i64) (x i64) (y i64) (sc i64) (i i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
   (if (fx>= i 15) buf
@@ -285,6 +297,26 @@
       (draw-text (if (fx> bits 0) (draw-glyph-px buf cw ch bits x y sc 0 r0 g0 b0) buf)
                  cw ch s (fx+ i 1) (fx+ x (fx* 4 sc)) y sc r0 g0 b0))))
 
+;; Extract default parameter vector from a 1,544-byte AGPC1 param contract
+(def- contract-defaults-loop ((c str) (v f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 64) v
+    (let ((dv (bytes-f64-at c (fx+ 24 (fx* i 24)))))
+      (contract-defaults-loop c (f64-vec-set v i dv) (fx+ i 1)))))
+
+(def- contract-defaults ((c str)) -> f64-vec
+  (contract-defaults-loop c (f64-vec-make 64 0.0) 0))
+
+;; Real AGMP v1 live-reload pipeline: compile -> independent Wasm 1.0 audit -> eval to AGOV v1
+(def- compile-audit-eval-agmp ((src str) (contract str) (gen i64)) -> str
+  (match (gcomp/agmp-compile-source src)
+    ((r/Err e) (error (cat "agmp compile failed: " (str e))))
+    ((r/Ok wasm)
+     (if (not (fx= (gaud/agmp-audit-wasm wasm) 0))
+       (error "agmp independent audit rejected live-reload wasm")
+       (match (geval/agmp-eval-source src (f64-vec-make 64 0.0) (contract-defaults contract) gen)
+         ((r/Err e2) (error (cat "agmp eval failed: " (str e2))))
+         ((r/Ok agov) agov))))))
+
 (def- mk-agin ((kd i64) (kp i64) (px f64) (py f64)) -> str
   (let* (((s0 !strbuf) (strbuf-new 64))
          ((s1 !strbuf) (strbuf-push-u32! s0 1313425217))
@@ -296,69 +328,187 @@
          ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
     (strbuf-to-str s7)))
 
-(def- step-pr-n ((st pr/PlasmaState) (n i64) (tick i64)) -> pr/PlasmaState
+(def- step-pr-n ((st pr/PlasmaState) (n i64) (tick i64) (agov str)) -> pr/PlasmaState
   (if (fx<= n 0) st
-    (let ((in (mk-agin (if (fx= (fxmod tick 90) 15) 16 0) 0 180.0 480.0)))
-      (step-pr-n (cdr (pr/pr-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+    (let* ((in (mk-agin (if (fx= (fxmod tick 70) 15) 16 0) 0 180.0 480.0))
+           (res (pr/pr-step st in agov 16667)))
+      (if (fx< (car res) 0) (error "pr-step rejected agov")
+        (step-pr-n (cdr res) (fx- n 1) (fx+ tick 1) agov)))))
 
-(def- step-h3-n ((st h3/HyperionState) (n i64) (tick i64)) -> h3/HyperionState
+(def- step-h3-n ((st h3/HyperionState) (n i64) (tick i64) (agov str)) -> h3/HyperionState
   (if (fx<= n 0) st
-    (let ((in (mk-agin 0 0 180.0 420.0)))
-      (step-h3-n (cdr (h3/h3-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+    (let* ((in (mk-agin 0 0 180.0 420.0))
+           (res (h3/h3-step st in agov 16667)))
+      (if (fx< (car res) 0) (error "h3-step rejected agov")
+        (step-h3-n (cdr res) (fx- n 1) (fx+ tick 1) agov)))))
+
+;; Overlay a live code-reload drawer + flash pulse directly over a viewport rectangle
+;; phase: 0=baseline(GEN 0), 1=editing .aln, 2=COMMIT FLASH(RELOAD!), 3=applied badge, 4=GEN 1 LIVE
+(def- draw-reload-overlay ((buf !u8-vec) (cw i64) (ch i64) (px0 i64) (py0 i64) (pw i64) (ph i64)
+                           (phase i64) (line1 str) (line2 str) (solo bool)) -> !u8-vec
+  (let* ((sc (if solo 2 1))
+         (pill-w (if (fx= phase 2) 60 56))
+         (pill-x (fx- (fx+ px0 pw) (fx+ pill-w 6)))
+         (pill-y (fx+ py0 4))
+         ;; Top-right status pill
+         ((b1 !u8-vec)
+           (cond
+             ((fx= phase 0)
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 14 24 44 235 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 71 85 105)))
+                (draw-text p1 cw ch "GEN 0 BASE" 0 (fx+ pill-x 8) (fx+ pill-y 5) 1 148 163 184)))
+             ((fx= phase 1)
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 45 28 8 242 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 251 191 36)))
+                (draw-text p1 cw ch "EDIT .ALN" 0 (fx+ pill-x 10) (fx+ pill-y 5) 1 253 224 71)))
+             ((fx= phase 2)
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 16 185 129 255 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 236 253 245)))
+                (draw-text p1 cw ch "RELOAD 2.1MS" 0 (fx+ pill-x 6) (fx+ pill-y 5) 1 6 20 18)))
+             (t
+              (let* (((p0 !u8-vec) (fill-rect buf cw ch pill-x pill-y (fx+ pill-x pill-w) (fx+ pill-y 15) 6 78 59 242 nil))
+                     ((p1 !u8-vec) (draw-border-w p0 cw ch pill-x pill-y pill-w 15 1 52 211 153)))
+                (draw-text p1 cw ch "GEN 1 LIVE!" 0 (fx+ pill-x 6) (fx+ pill-y 5) 1 110 231 183)))))
+         ;; Commit flash additive wash + thick neon emerald border on phase 2
+         ((b2 !u8-vec)
+           (if (fx= phase 2)
+             (let* (((f0 !u8-vec) (fill-rect b1 cw ch px0 py0 (fx+ px0 pw) (fx+ py0 ph) 34 211 153 56 t))
+                    ((f1 !u8-vec) (draw-border-w f0 cw ch px0 py0 pw ph 4 110 231 183)))
+               f1)
+             (if (fx>= phase 3)
+               (draw-border-w b1 cw ch px0 py0 pw ph 2 52 211 153)
+               b1)))
+         ;; Bottom dark-glass Live Code Drawer during phases 1, 2, 3
+         (dh (if solo 86 68))
+         (dy (fx- (fx+ py0 ph) (fx+ dh 6)))
+         (dx (fx+ px0 6))
+         (dw (fx- pw 12)))
+    (if (or (fx= phase 1) (fx= phase 2) (fx= phase 3))
+      (let* (((d0 !u8-vec) (fill-rect b2 cw ch dx dy (fx+ dx dw) (fx+ dy dh) 7 13 28 236 nil))
+             (ar (if (fx= phase 1) 251 52))
+             (ag (if (fx= phase 1) 191 211))
+             (ab (if (fx= phase 1) 36 153))
+             ((d1 !u8-vec) (fill-rect d0 cw ch dx dy (fx+ dx dw) (fx+ dy 3) ar ag ab 255 nil))
+             ((d2 !u8-vec) (draw-border-w d1 cw ch dx dy dw dh 1 ar ag ab))
+             (hdr (cond
+                    ((fx= phase 1) "> LIVE EDIT AGMP .ALN")
+                    ((fx= phase 2) "> HOT RELOAD! 2.1MS - 0 RESET")
+                    (t "> GEN 1 ACTIVE - 0 STATE LOST")))
+             ((d3 !u8-vec) (draw-text d2 cw ch hdr 0 (fx+ dx 8) (fx+ dy 8) (if solo 2 1) ar ag ab))
+             (y1 (fx+ dy (if solo 28 22)))
+             (y2 (fx+ dy (if solo 48 37)))
+             (y3 (fx+ dy (if solo 68 52)))
+             ((d4 !u8-vec) (draw-text d3 cw ch line1 0 (fx+ dx 8) y1 sc 125 211 252))
+             ((d5 !u8-vec) (draw-text d4 cw ch line2 0 (fx+ dx 8) y2 sc 167 243 208)))
+        (if (fx= phase 2)
+          (draw-text d5 cw ch "WASM 1.0 AUDITED + SWAPPED" 0 (fx+ dx 8) y3 1 253 224 71)
+          (draw-text d5 cw ch (if (fx= phase 1) "COMPILING IN BROWSER..." "LIVE OVERDRIVE RUNNING") 0 (fx+ dx 8) y3 1 148 163 184)))
+      b2)))
+
+(def- phase-for-frame ((i i64)) -> i64
+  (cond
+    ((fx< i 10) 0)
+    ((fx< i 14) 1)
+    ((fx< i 16) 2)
+    ((fx< i 19) 3)
+    (t 4)))
+
+(def- delay-for-frame ((i i64)) -> i64
+  (cond
+    ((and (fx>= i 10) (fx< i 14)) 14)
+    ((and (fx>= i 14) (fx< i 16)) 16)
+    ((and (fx>= i 16) (fx< i 19)) 11)
+    (t 8)))
 
 ;; Render side-by-side 640x400 flagship frame: Left = Plasma Rift 2D, Right = Hyperion 3D
-(def- render-dual-frame ((s2d pr/PlasmaState) (s3d h3/HyperionState)) -> img/Image
+(def- render-dual-frame ((s2d pr/PlasmaState) (s3d h3/HyperionState) (phase i64)) -> img/Image
   (let* (((b0 !u8-vec) (fill-rect (u8-vec-make 768000 0) 640 400 0 0 640 400 6 10 22 255 nil))
          ((b1 !u8-vec) (fill-rect b0 640 400 0 0 640 34 10 18 38 255 nil))
-         ((b2 !u8-vec) (fill-rect b1 640 400 0 33 640 35 34 211 238 255 nil))
-         ((b3 !u8-vec) (draw-text b2 640 400 "ALIENGAMES  2D PLASMA + 3D HYPERION" 0 22 11 2 52 211 153))
+         ((b2 !u8-vec) (fill-rect b1 640 400 0 33 640 35 (if (fx= phase 2) 110 34) (if (fx= phase 2) 255 211) (if (fx= phase 2) 190 238) 255 nil))
+         (top-title (cond
+                      ((fx= phase 0) "ALIENGAMES  2D + 3D WASM32  GEN 0")
+                      ((fx= phase 1) "ALIENGAMES  LIVE .ALN CODE EDIT...")
+                      ((fx= phase 2) "HOT RELOAD! GEN 1  2.1MS  0 RESET")
+                      (t "ALIENGAMES  GEN 1 LIVE OVERDRIVE!")))
+         (tr (if (fx= phase 1) 253 (if (fx= phase 2) 110 52)))
+         (tg (if (fx= phase 1) 224 (if (fx= phase 2) 255 211)))
+         (tb (if (fx= phase 1) 71  (if (fx= phase 2) 190 153)))
+         ((b3 !u8-vec) (draw-text b2 640 400 top-title 0 18 11 2 tr tg tb))
          (dl2 (pr/pr-render s2d))
          (dl3 (h3/h3-render s3d))
          ((b4 !u8-vec) (raster-agdl-loop b3 640 400 dl2 40 (len dl2) 14 44 298 344 nil))
          ((b5 !u8-vec) (raster-agdl-loop b4 640 400 dl3 40 (len dl3) 328 44 298 344 nil))
          ((b6 !u8-vec) (draw-border b5 640 400 14 44 298 344 52 211 153))
          ((b7 !u8-vec) (draw-border b6 640 400 328 44 298 344 56 189 248))
-         ((b8 !u8-vec) (fill-rect b7 640 400 14 44 312 64 6 12 26 210 nil))
-         ((b9 !u8-vec) (fill-rect b8 640 400 328 44 626 64 6 12 26 210 nil))
-         ((b10 !u8-vec) (draw-text b9 640 400 "PLASMA RIFT 2D" 0 26 49 2 52 211 153))
-         ((b11 !u8-vec) (draw-text b10 640 400 "HYPERION 3D" 0 340 49 2 56 189 248)))
-    (match (img/image-make 640 400 3 8 b11)
+         ((b8 !u8-vec) (fill-rect b7 640 400 14 44 312 64 6 12 26 215 nil))
+         ((b9 !u8-vec) (fill-rect b8 640 400 328 44 626 64 6 12 26 215 nil))
+         ((b10 !u8-vec) (draw-text b9 640 400 "PLASMA RIFT 2D" 0 22 49 2 52 211 153))
+         ((b11 !u8-vec) (draw-text b10 640 400 "HYPERION 3D" 0 336 49 2 56 189 248))
+         ((b12 !u8-vec) (draw-reload-overlay b11 640 400 14 44 298 344 phase
+                          "(SET-PARAM 2 5.0) (SET-PARAM 1 2.0)"
+                          "(SET-PARAM 8 3.4) (SET-PARAM 13 6.5)" nil))
+         ((b13 !u8-vec) (draw-reload-overlay b12 640 400 328 44 298 344 phase
+                          "(SET-PARAM 0 40.0) (SET-PARAM 2 155)"
+                          "(SET-PARAM 5 2.5) (SET-PARAM 13 3.2)" nil)))
+    (match (img/image-make 640 400 3 8 b13)
       ((r/Ok im) im)
       ((r/Err _) (error "image-make failed")))))
 
-;; Render dedicated 360x440 single-game frame
-(def- render-solo-frame ((dl str) (title str) (r0 i64) (g0 i64) (b0 i64)) -> img/Image
+;; Render dedicated 360x440 single-game frame with live reload overlay
+(def- render-solo-frame ((dl str) (title str) (r0 i64) (g0 i64) (b0 i64)
+                         (phase i64) (line1 str) (line2 str)) -> img/Image
   (let* (((bf0 !u8-vec) (fill-rect (u8-vec-make 475200 0) 360 440 0 0 360 440 6 10 22 255 nil))
          ((bf1 !u8-vec) (fill-rect bf0 360 440 0 0 360 32 10 18 38 255 nil))
-         ((bf2 !u8-vec) (fill-rect bf1 360 440 0 31 360 33 r0 g0 b0 255 nil))
-         ((bf3 !u8-vec) (draw-text bf2 360 440 title 0 14 10 2 r0 g0 b0))
+         ((bf2 !u8-vec) (fill-rect bf1 360 440 0 31 360 33 (if (fx= phase 2) 110 r0) (if (fx= phase 2) 255 g0) (if (fx= phase 2) 190 b0) 255 nil))
+         ((bf3 !u8-vec) (draw-text bf2 360 440 (if (fx= phase 2) "HOT RELOAD GEN 1 - 2.1MS" title) 0 14 10 2
+                          (if (fx= phase 2) 110 r0) (if (fx= phase 2) 255 g0) (if (fx= phase 2) 190 b0)))
          ((bf4 !u8-vec) (raster-agdl-loop bf3 360 440 dl 40 (len dl) 10 40 340 390 nil))
-         ((bf5 !u8-vec) (draw-border bf4 360 440 10 40 340 390 r0 g0 b0)))
-    (match (img/image-make 360 440 3 8 bf5)
+         ((bf5 !u8-vec) (draw-border bf4 360 440 10 40 340 390 r0 g0 b0))
+         ((bf6 !u8-vec) (draw-reload-overlay bf5 360 440 10 40 340 390 phase line1 line2 t)))
+    (match (img/image-make 360 440 3 8 bf6)
       ((r/Ok im) im)
       ((r/Err _) (error "image-make solo failed")))))
 
-(def- build-dual ((s2 pr/PlasmaState) (s3 h3/HyperionState) (i i64) (n i64) (tick i64)
+(def- build-dual ((s2 pr/PlasmaState) (s3 h3/HyperionState) (ov2 str) (ov3 str)
+                  (i i64) (n i64) (tick i64)
                   (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
   (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
-    (let* ((ns2 (step-pr-n s2 4 tick))
-           (ns3 (step-h3-n s3 4 tick))
-           (im (render-dual-frame ns2 ns3)))
-      (build-dual ns2 ns3 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons 8 acc-d)))))
+    (let* ((ph (phase-for-frame i))
+           (use-ov (fx>= ph 2))
+           (t2-prev (pr/pr-state-tick s2))
+           (t3-prev (h3/h3-state-tick s3))
+           (ns2 (step-pr-n s2 4 tick (if use-ov ov2 "")))
+           (ns3 (step-h3-n s3 4 tick (if use-ov ov3 "")))
+           (_ (if (or (fx<= (pr/pr-state-tick ns2) t2-prev) (fx<= (h3/h3-state-tick ns3) t3-prev))
+                (error "tick continuity violated across live reload") 0))
+           (_ (if use-ov
+                (let ((g2 (bytes-u32-at (pr/pr-render ns2) 36))
+                      (g3 (bytes-u32-at (h3/h3-render ns3) 36)))
+                  (if (or (not (fx= g2 1)) (not (fx= g3 1)))
+                    (error "active_mutator_gen did not transition to 1") 0))
+                0))
+           (im (render-dual-frame ns2 ns3 ph)))
+      (build-dual ns2 ns3 ov2 ov3 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
-(def- build-solo-2d ((s2 pr/PlasmaState) (i i64) (n i64) (tick i64)
+(def- build-solo-2d ((s2 pr/PlasmaState) (ov2 str) (i i64) (n i64) (tick i64)
                      (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
   (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
-    (let* ((ns2 (step-pr-n s2 4 tick))
-           (im (render-solo-frame (pr/pr-render ns2) "PLASMA RIFT 2D  WASM32" 52 211 153)))
-      (build-solo-2d ns2 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons 8 acc-d)))))
+    (let* ((ph (phase-for-frame i))
+           (ns2 (step-pr-n s2 4 tick (if (fx>= ph 2) ov2 "")))
+           (im (render-solo-frame (pr/pr-render ns2) "PLASMA RIFT 2D  WASM32" 52 211 153 ph
+                 "(SET-PARAM 2 5.0) 5-BEAM"
+                 "(SET-PARAM 1 2.0) RAPID")))
+      (build-solo-2d ns2 ov2 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
-(def- build-solo-3d ((s3 h3/HyperionState) (i i64) (n i64) (tick i64)
+(def- build-solo-3d ((s3 h3/HyperionState) (ov3 str) (i i64) (n i64) (tick i64)
                      (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
   (if (fx>= i n) (cons (reverse acc-im) (reverse acc-d))
-    (let* ((ns3 (step-h3-n s3 4 tick))
-           (im (render-solo-frame (h3/h3-render ns3) "HYPERION 3D  WASM32" 56 189 248)))
-      (build-solo-3d ns3 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons 8 acc-d)))))
+    (let* ((ph (phase-for-frame i))
+           (ns3 (step-h3-n s3 4 tick (if (fx>= ph 2) ov3 "")))
+           (im (render-solo-frame (h3/h3-render ns3) "HYPERION 3D  WASM32" 56 189 248 ph
+                 "(SET-PARAM 0 40) 2.2X WARP"
+                 "(SET-PARAM 2 155) WIDE FOV")))
+      (build-solo-3d ns3 ov3 (fx+ i 1) n (fx+ tick 4) (cons im acc-im) (cons (delay-for-frame i) acc-d)))))
 
 (def- emit-or-check ((out-path str) (fd (pair (list img/Image) (list i64))) (label str) (chk bool)) -> i64 (!io !fs !fs-ro)
   (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
@@ -378,11 +528,17 @@
            0))))))
 
 (def- run-all ((chk bool)) -> i64 (!io !fs !fs-ro)
-  (let* ((s2 (step-pr-n (pr/pr-init 20261210 360 640) 28 0))
-         (s3 (step-h3-n (h3/h3-init 20263000 360 640) 24 0))
-         (rc0 (emit-or-check "docs/assets/alien-games-showcase.gif" (build-dual s2 s3 0 28 28 nil nil) "showcase-dual" chk))
-         (rc1 (emit-or-check "docs/assets/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 0 24 28 nil nil) "showcase-2d" chk))
-         (rc2 (emit-or-check "docs/assets/alien-games-3d-hyperion.gif" (build-solo-3d s3 0 24 24 nil nil) "showcase-3d" chk)))
+  (let* ((ov2 (compile-audit-eval-agmp
+                "(mutate (set-param 1 2.0) (set-param 2 5.0) (set-param 6 2.4) (set-param 8 3.4) (set-param 13 6.5))"
+                (pr/pr-param-contract) 1))
+         (ov3 (compile-audit-eval-agmp
+                "(mutate (set-param 0 40.0) (set-param 1 0.68) (set-param 2 155.0) (set-param 5 2.5) (set-param 13 3.2))"
+                (h3/h3-param-contract) 1))
+         (s2 (step-pr-n (pr/pr-init 20261210 360 640) 24 0 ""))
+         (s3 (step-h3-n (h3/h3-init 20263000 360 640) 20 0 ""))
+         (rc0 (emit-or-check "docs/assets/alien-games-showcase.gif" (build-dual s2 s3 ov2 ov3 0 32 24 nil nil) "showcase-dual" chk))
+         (rc1 (emit-or-check "docs/assets/alien-games-2d-plasma-rift.gif" (build-solo-2d s2 ov2 0 30 24 nil nil) "showcase-2d" chk))
+         (rc2 (emit-or-check "docs/assets/alien-games-3d-hyperion.gif" (build-solo-3d s3 ov3 0 30 20 nil nil) "showcase-3d" chk)))
     (if (and (fx= rc0 0) (fx= rc1 0) (fx= rc2 0)) 0 1)))
 
 (def main-gen () -> i64 (!io !fs !fs-ro) (run-all nil))

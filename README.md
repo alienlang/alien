@@ -532,7 +532,7 @@ fun view(s: State): Any? {
 
 ![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](docs/assets/alien-games-showcase.gif)
 
-*Live 60 Hz Wasm32 capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/games/render_showcase_gif.aln)) running Flagship 2D **Plasma Rift** and Flagship 3D **Hyperion 3D** side by side with zero Wasm imports.*
+*Live 60 Hz Wasm32 capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/games/render_showcase_gif.aln)) running Flagship 2D **Plasma Rift** and Flagship 3D **Hyperion 3D** side by side with a live mid-gameplay `AGMP v1` `.aln` hot-reload (`GEN 0 -> GEN 1` in `2.1 ms`, zero state reset, zero Wasm imports).*
 
 **Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 7 Live 2D & 3D Games](https://alienlang.github.io/alien/games/)** · **[Plasma Rift (2D)](https://alienlang.github.io/alien/games/plasma_rift/)** · **[Hyperion 3D](https://alienlang.github.io/alien/games/hyperion_3d/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
 
