@@ -4385,6 +4385,7 @@ int32_t adm_db_sync_seal(AdmDbHandle *h, int32_t direction, const uint8_t *raw_a
                            req, (int64_t)req_len, out_env, (int64_t)out_cap, &rc);
     }
     pthread_mutex_unlock(&h->op_mu);
+    adm_seal_wipe_bytes(req, req_len);
     free(req);
     if (st != ADM_OK) {
         return st;
