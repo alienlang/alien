@@ -767,11 +767,20 @@ func xaAirLUniqFreshBase(_ bn: Any?, _ argc: Any?) -> Any? {
 func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
     if (argc == 8 && bn == "f32-vec-dot-batch") {
         return 7
-    } else if (argc == 8 && bn == "u8-vec-blit-2d") {
-        return 0
-    } else if (argc == 5 && bn == "u8-vec-copy") {
-        return 0
-    } else if (argc == 7 && (bn == "secret-slot-aead-seal-into" || bn == "secret-slot-aead-open-into")) {
+    } else if (argc == 8 && bn == "u8-vec-byte-op") {
+        return 1
+    } else if ((argc == 8 &&
+            xaStrIn(bn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16") != nil) ||
+        (argc == 7 &&
+            xaStrIn(
+                bn,
+                "u8-vec-deinterleave",
+                "u8-vec-interleave",
+                "secret-slot-aead-seal-into",
+                "secret-slot-aead-open-into"
+            ) != nil) ||
+        (argc == 6 && xaStrIn(bn, "u8-vec-lut256", "u8-vec-swizzle4") != nil) ||
+        (argc == 5 && bn == "u8-vec-copy")) {
         return 0
     } else if (argc == 7 && bn == "f32-vec-dot-rows") {
         return 6
@@ -794,12 +803,22 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 /// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
-    if bn == "f32-vec-rng-select" {
+    if xaStrIn(bn, "f32-vec-rng-select", "u8-vec-resample-h") != nil {
         return "i32-vec"
-    } else if (bn == "u8-vec-blit-2d" ||
-        bn == "u8-vec-copy" ||
-        bn == "secret-slot-aead-seal-into" ||
-        bn == "secret-slot-aead-open-into") {
+    } else if xaStrIn(
+        bn,
+        "u8-vec-blit-2d",
+        "u8-vec-copy",
+        "u8-vec-byte-op",
+        "u8-vec-lut256",
+        "u8-vec-swizzle4",
+        "u8-vec-deinterleave",
+        "u8-vec-interleave",
+        "u8-vec-macc-u8",
+        "u8-vec-resample-v16",
+        "secret-slot-aead-seal-into",
+        "secret-slot-aead-open-into"
+    ) != nil {
         return "u8-vec"
     } else if (bn == "i64-vec-ntt" || bn == "i64-vec-pqmul" || bn == "i64-vec-ecc") {
         return "i64-vec"

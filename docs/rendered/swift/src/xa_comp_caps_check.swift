@@ -1011,11 +1011,20 @@ func xaUqFreshRoP(_ hn: Any?, _ argc: Any?) -> Any? {
 func xaUqRoUpdIdx(_ hn: Any?, _ argc: Any?) -> Any? {
     if (argc == 8 && hn == "f32-vec-dot-batch") {
         return 7
-    } else if (argc == 8 && hn == "u8-vec-blit-2d") {
-        return 0
-    } else if (argc == 5 && hn == "u8-vec-copy") {
-        return 0
-    } else if (argc == 7 && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != nil) {
+    } else if (argc == 8 && hn == "u8-vec-byte-op") {
+        return 1
+    } else if ((argc == 8 &&
+            xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16") != nil) ||
+        (argc == 7 &&
+            xaStrIn(
+                hn,
+                "u8-vec-deinterleave",
+                "u8-vec-interleave",
+                "secret-slot-aead-seal-into",
+                "secret-slot-aead-open-into"
+            ) != nil) ||
+        (argc == 6 && xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4") != nil) ||
+        (argc == 5 && hn == "u8-vec-copy")) {
         return 0
     } else if (argc == 7 && hn == "f32-vec-dot-rows") {
         return 6
@@ -1066,6 +1075,12 @@ func xaUqRoUpdBorrows(_ hn: Any?, _ ro: Any?, _ targ: Any?, _ env: Any?) -> Any?
             hn,
             "u8-vec-blit-2d",
             "u8-vec-copy",
+            "u8-vec-byte-op",
+            "u8-vec-lut256",
+            "u8-vec-swizzle4",
+            "u8-vec-deinterleave",
+            "u8-vec-interleave",
+            "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into"
         ) != nil &&

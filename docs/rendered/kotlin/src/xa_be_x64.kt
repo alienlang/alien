@@ -1014,6 +1014,15 @@ fun xaBeX64RtFixedArity1(rtName: Any?): Any? {
         xaWordRtArity5P(rtName) != null -> {
             return 5L
         }
+        xaWordRtArity6P(rtName) != null -> {
+            return 6L
+        }
+        xaWordRtArity7P(rtName) != null -> {
+            return 7L
+        }
+        xaWordRtArity8P(rtName) != null -> {
+            return 8L
+        }
         (charCodeAt(rtName, 3L) == 98L && charCodeAt(rtName, 4L) == 95L) -> {
             return xaBeX64RtFixedArityB(rtName)
         }

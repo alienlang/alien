@@ -830,11 +830,20 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
 pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
     if ((argc == 8) && (bn == "f32-vec-dot-batch")) {
         7
-    } else if ((argc == 8) && (bn == "u8-vec-blit-2d")) {
-        0
-    } else if ((argc == 5) && (bn == "u8-vec-copy")) {
-        0
-    } else if ((argc == 7) && ((bn == "secret-slot-aead-seal-into") || (bn == "secret-slot-aead-open-into"))) {
+    } else if ((argc == 8) && (bn == "u8-vec-byte-op")) {
+        1
+    } else if (((argc == 8) &&
+            al_truthy(&(xa_str_in(bn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16")))) ||
+        ((argc == 7) &&
+            al_truthy(&(xa_str_in(
+                bn,
+                "u8-vec-deinterleave",
+                "u8-vec-interleave",
+                "secret-slot-aead-seal-into",
+                "secret-slot-aead-open-into"
+            )))) ||
+        ((argc == 6) && al_truthy(&(xa_str_in(bn, "u8-vec-lut256", "u8-vec-swizzle4")))) ||
+        ((argc == 5) && (bn == "u8-vec-copy"))) {
         0
     } else if ((argc == 7) && (bn == "f32-vec-dot-rows")) {
         6
@@ -857,12 +866,22 @@ pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 /// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 pub fn xa_air_l_ro_upd_base(bn: Val) -> Val {
-    if (bn == "f32-vec-rng-select") {
+    if al_truthy(&(xa_str_in(bn, "f32-vec-rng-select", "u8-vec-resample-h"))) {
         "i32-vec"
-    } else if ((bn == "u8-vec-blit-2d") ||
-        (bn == "u8-vec-copy") ||
-        (bn == "secret-slot-aead-seal-into") ||
-        (bn == "secret-slot-aead-open-into")) {
+    } else if al_truthy(&(xa_str_in(
+        bn,
+        "u8-vec-blit-2d",
+        "u8-vec-copy",
+        "u8-vec-byte-op",
+        "u8-vec-lut256",
+        "u8-vec-swizzle4",
+        "u8-vec-deinterleave",
+        "u8-vec-interleave",
+        "u8-vec-macc-u8",
+        "u8-vec-resample-v16",
+        "secret-slot-aead-seal-into",
+        "secret-slot-aead-open-into"
+    ))) {
         "u8-vec"
     } else if ((bn == "i64-vec-ntt") || (bn == "i64-vec-pqmul") || (bn == "i64-vec-ecc")) {
         "i64-vec"

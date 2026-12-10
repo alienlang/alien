@@ -1810,6 +1810,22 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
     } else if (name == "u8-vec-eq-range") {
         vec![5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"]
+    } else if (name == "u8-vec-byte-op") {
+        vec![8, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op"]
+    } else if (name == "u8-vec-lut256") {
+        vec![6, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256"]
+    } else if (name == "u8-vec-swizzle4") {
+        vec![6, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4"]
+    } else if (name == "u8-vec-deinterleave") {
+        vec![7, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave"]
+    } else if (name == "u8-vec-interleave") {
+        vec![7, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave"]
+    } else if (name == "u8-vec-macc-u8") {
+        vec![8, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8"]
+    } else if (name == "u8-vec-resample-h") {
+        vec![8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"]
+    } else if (name == "u8-vec-resample-v16") {
+        vec![8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -4017,6 +4033,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 4) && (hname == "i32-vec-filter-sel")) ||
                 ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel")))) ||
                 ((argc == 7) && (hname == "i32-vec-pack-cond")) ||
+                ((argc == 8) && (hname == "u8-vec-resample-h")) ||
                 ((argc == 10) && (hname == "f32-vec-rng-select"))) {
                 "i32-vec"
             } else if (((argc == 1) && (hname == "u8-vec-from-list")) ||
@@ -4027,8 +4044,11 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 4) && (hname == "u8-vec-fill")) ||
                 ((argc == 5) &&
                     al_truthy(&(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy")))) ||
-                ((argc == 8) && (hname == "u8-vec-blit-2d")) ||
-                ((argc == 6) && (hname == "f64-vec-mask-filter"))) {
+                ((argc == 6) &&
+                    al_truthy(&(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4")))) ||
+                ((argc == 7) && al_truthy(&(xa_str_in(hname, "u8-vec-deinterleave", "u8-vec-interleave")))) ||
+                ((argc == 8) &&
+                    al_truthy(&(xa_str_in(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"))))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
                 "opt:str"

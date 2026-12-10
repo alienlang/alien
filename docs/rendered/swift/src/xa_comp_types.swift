@@ -1573,11 +1573,71 @@ func xaTypBuiltinVec3Arg(_ hn: Any?, _ argc: Any?, _ idx: Any?) -> Any? {
         } else {
             return 1
         }
+    } else if (argc == 6 && hn == "u8-vec-lut256") {
+        if (idx == 0 || idx == 2 || idx == 4) {
+            return "u8-vec"
+        } else {
+            return 1
+        }
+    } else if (argc == 6 && hn == "u8-vec-swizzle4") {
+        if (idx == 0 || idx == 2) {
+            return "u8-vec"
+        } else {
+            return 1
+        }
+    } else if (argc == 7 && hn == "u8-vec-deinterleave") {
+        if (idx == 0 || idx == 3) {
+            return "u8-vec"
+        } else {
+            return 1
+        }
+    } else if (argc == 7 && hn == "u8-vec-interleave") {
+        if (idx == 0 || idx == 2) {
+            return "u8-vec"
+        } else {
+            return 1
+        }
     } else if (argc == 8 && hn == "u8-vec-blit-2d") {
         if (idx == 0 || idx == 3) {
             return "u8-vec"
         } else {
             return 1
+        }
+    } else if (argc == 8 && hn == "u8-vec-byte-op") {
+        if idx == 1 {
+            return "u8-vec"
+        } else if (idx == 3 || idx == 5) {
+            return 0
+        } else {
+            return 1
+        }
+    } else if (argc == 8 && hn == "u8-vec-macc-u8") {
+        if idx == 1 {
+            return 1
+        } else if (idx == 6 || idx == 7) {
+            return "i64-vec"
+        } else {
+            return "u8-vec"
+        }
+    } else if (argc == 8 && hn == "u8-vec-resample-h") {
+        if idx == 0 {
+            return "i32-vec"
+        } else if idx == 2 {
+            return "u8-vec"
+        } else if (idx == 1 || idx == 3) {
+            return 1
+        } else {
+            return "i64-vec"
+        }
+    } else if (argc == 8 && hn == "u8-vec-resample-v16") {
+        if idx == 0 {
+            return "u8-vec"
+        } else if idx == 2 {
+            return "i32-vec"
+        } else if (idx == 1 || idx == 3) {
+            return 1
+        } else {
+            return "i64-vec"
         }
     } else {
         return nil

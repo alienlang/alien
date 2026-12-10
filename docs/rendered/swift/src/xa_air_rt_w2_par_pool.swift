@@ -1119,16 +1119,73 @@ private func xaAirRtW2pPoolPart06() -> Any? {
         ],
         [
             "routine",
+            "rt_w2p_env_max_workers",
+            nil,
+            "->",
+            ["i64"],
+            ["attrs", "noguard"],
+            [
+                "let-mv",
+                [["vp", "i64"], ["vl", "i64"]],
+                ["call", "rt_w2p_env_get", ["val->i64", ["data", "rt_d_w2p_env_max_workers"]], 23],
+                ["if", ["or", ["==", "vp", 0], ["==", "vl", 0]], ["ret", -1]],
+                [
+                    "let",
+                    [["acc", "i64", 0], ["i", "i64", 0]],
+                    [
+                        "while",
+                        ["<", "i", "vl"],
+                        [
+                            "let",
+                            [["ch", "i64", ["zext", "i64", ["load", "i8", ["i64->ptr", "vp"], "i"]]]],
+                            ["if", ["or", ["<", "ch", 48], [">", "ch", 57]], ["ret", 1]],
+                            [
+                                "let",
+                                [["d", "i64", ["-", "ch", 48]]],
+                                [
+                                    "if",
+                                    [
+                                        "or",
+                                        ["u>", "acc", 922337203685477580],
+                                        ["and", ["==", "acc", 922337203685477580], [">", "d", 7]]
+                                    ],
+                                    ["ret", 1]
+                                ],
+                                ["set!", "acc", ["+", ["*", "acc", 10], "d"]]
+                            ]
+                        ],
+                        ["set!", "i", ["+", "i", 1]]
+                    ],
+                    ["if", ["==", "acc", 0], ["ret", 1]],
+                    ["ret", ["if", [">", "acc", 1024], 1024, "acc"]]
+                ]
+            ]
+        ],
+        [
+            "routine",
             "rt_w2p_pool_worker_count",
             nil,
             "->",
             ["i64"],
             ["attrs", "noguard"],
             [
-                "let",
-                [["ncpu", "i64", ["call", "rt_w2p_count_allowed_cpus"]]],
-                ["if", ["<=", "ncpu", 0], ["set!", "ncpu", ["call", "rt_w2p_count_online_cpus"]]],
-                ["ret", ["call", "rt_w2p_pool_cap_of", "ncpu"]]
+                "let*",
+                [
+                    ["ncpu0", "i64", ["call", "rt_w2p_count_allowed_cpus"]],
+                    ["ncpu", "i64", ["if", ["<=", "ncpu0", 0], ["call", "rt_w2p_count_online_cpus"], "ncpu0"]],
+                    ["base", "i64", ["call", "rt_w2p_pool_cap_of", "ncpu"]],
+                    ["env_tot", "i64", ["call", "rt_w2p_env_max_workers"]]
+                ],
+                [
+                    "if",
+                    [">=", "env_tot", 1],
+                    [
+                        "let",
+                        [["ecap", "i64", ["-", "env_tot", 1]]],
+                        ["ret", ["if", ["<", "ecap", "base"], "ecap", "base"]]
+                    ]
+                ],
+                ["ret", "base"]
             ]
         ],
         [
@@ -2723,6 +2780,17 @@ private func xaAirRtW2pPoolInitPiece1() -> Any? {
             ["descs", "i64", ["ptr->i64", ["alloca", 280]]],
             ["i", "i64", 0]
         ],
+        [
+            "if",
+            ["<=", "cap", 0],
+            [
+                "progn",
+                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0, 0],
+                ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_pool_inited"]], 0, 1],
+                ["call-void", "rt_spin_unlock", "plk"],
+                ["ret"]
+            ]
+        ],
         ["store-rel", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0, "nw"],
         [
             "while",
@@ -3342,10 +3410,14 @@ private func xaAirRtW2pPoolPart15() -> Any? {
                                     ["call-void", "rt_w2p_enter_multicore"],
                                     ["call-void", "rt_pool_ensure_init"],
                                     [
-                                        "let-mv",
-                                        [["old", "i64"], ["ok", "b1"]],
-                                        ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
-                                        ["if", "ok", ["progn", ["call-void", "rt_w2p_tc_lock_set", 4], ["set!", "use_pool", 1]]]
+                                        "if",
+                                        [">", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0], 0],
+                                        [
+                                            "let-mv",
+                                            [["old", "i64"], ["ok", "b1"]],
+                                            ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
+                                            ["if", "ok", ["progn", ["call-void", "rt_w2p_tc_lock_set", 4], ["set!", "use_pool", 1]]]
+                                        ]
                                     ]
                                 ]
                             ],
@@ -3567,10 +3639,14 @@ private func xaAirRtW2pPoolPart16() -> Any? {
                                         ["call-void", "rt_w2p_enter_multicore"],
                                         ["call-void", "rt_pool_ensure_init"],
                                         [
-                                            "let-mv",
-                                            [["old", "i64"], ["ok", "b1"]],
-                                            ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
-                                            ["if", "ok", ["progn", ["call-void", "rt_w2p_tc_lock_set", 4], ["set!", "use_pool", 1]]]
+                                            "if",
+                                            [">", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0], 0],
+                                            [
+                                                "let-mv",
+                                                [["old", "i64"], ["ok", "b1"]],
+                                                ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
+                                                ["if", "ok", ["progn", ["call-void", "rt_w2p_tc_lock_set", 4], ["set!", "use_pool", 1]]]
+                                            ]
                                         ]
                                     ]
                                 ],
@@ -4018,10 +4094,14 @@ private func xaAirRtW2pPfoldPiece1() -> Any? {
                 ["call-void", "rt_w2p_enter_multicore"],
                 ["call-void", "rt_pool_ensure_init"],
                 [
-                    "let-mv",
-                    [["old", "i64"], ["ok", "b1"]],
-                    ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
-                    ["if", "ok", ["progn", ["call-void", "rt_w2p_tc_lock_set", 4], ["set!", "use_pool", 1]]]
+                    "if",
+                    [">", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0], 0],
+                    [
+                        "let-mv",
+                        [["old", "i64"], ["ok", "b1"]],
+                        ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
+                        ["if", "ok", ["progn", ["call-void", "rt_w2p_tc_lock_set", 4], ["set!", "use_pool", 1]]]
+                    ]
                 ]
             ]
         ],
@@ -4462,111 +4542,115 @@ private func xaAirRtW2pParRunPiece1() -> Any? {
             ["call-void", "rt_w2p_enter_multicore"],
             ["call-void", "rt_pool_ensure_init"],
             [
-                "let-mv",
-                [["old", "i64"], ["ok", "b1"]],
-                ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
+                "if",
+                [">", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0], 0],
                 [
-                    "if",
-                    "ok",
+                    "let-mv",
+                    [["old", "i64"], ["ok", "b1"]],
+                    ["cas", "i64", ["i64->ptr", "l0lk"], 0, 0, 1],
                     [
-                        "progn",
-                        ["call-void", "rt_w2p_tc_lock_set", 4],
+                        "if",
+                        "ok",
                         [
-                            "let*",
-                            [
-                                ["job", "i64", ["call", "rt_w2p_pool_prep_job", 1, "n", "l0lk"]],
-                                ["in_a", "i64", ["load", "i64", ["i64->ptr", "job"], 32]],
-                                ["k", "i64", 0]
-                            ],
-                            [
-                                "while",
-                                ["<", "k", "n"],
-                                [
-                                    "storex",
-                                    "val",
-                                    ["i64->ptr", "in_a"],
-                                    "k",
-                                    8,
-                                    0,
-                                    ["loadx", "val", ["i64->ptr", ["-", ["val->i64", "thunks"], 5]], "k", 8, 16]
-                                ],
-                                ["set!", "k", ["+", "k", 1]]
-                            ],
-                            ["call-void", "rt_w2p_pool_run_l0", "job"],
+                            "progn",
+                            ["call-void", "rt_w2p_tc_lock_set", 4],
                             [
                                 "let*",
                                 [
-                                    ["out_a", "i64", ["load", "i64", ["i64->ptr", "job"], 40]],
-                                    ["mbytes", "i64", ["load", "i64", ["i64->ptr", "job"], 48]],
-                                    ["local_out", "i64", ["ptr->i64", ["alloca", 1008]]],
-                                    ["res_arr", "i64", "out_a"]
+                                    ["job", "i64", ["call", "rt_w2p_pool_prep_job", 1, "n", "l0lk"]],
+                                    ["in_a", "i64", ["load", "i64", ["i64->ptr", "job"], 32]],
+                                    ["k", "i64", 0]
                                 ],
                                 [
-                                    "if",
-                                    ["==", "mbytes", 0],
+                                    "while",
+                                    ["<", "k", "n"],
                                     [
-                                        "progn",
-                                        ["memcpy", ["i64->ptr", "local_out"], ["i64->ptr", "out_a"], ["shl", "n", 3]],
-                                        ["set!", "res_arr", "local_out"]
-                                    ]
-                                ],
-                                ["call-void", "rt_w2p_tc_lock_clr", 4],
-                                ["call-void", "rt_spin_unlock", "l0lk"],
-                                [
-                                    "call-void",
-                                    "rt_w2p_pool_check_traps",
-                                    "res_arr",
-                                    "n",
-                                    ["if", ["!=", "mbytes", 0], 1, 0],
-                                    "job",
-                                    0
-                                ],
-                                [
-                                    "let",
-                                    [["tc0", "i64", ["tc-load", "base"]]],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc0", 69656]], 0, ["if", ["!=", "mbytes", 0], "job", 0]],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc0", 69664]], 0, "mbytes"],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc0", 69672]], 0, "res_arr"],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc0", 69680]], 0, "n"],
-                                    ["store", "i64", ["i64->ptr", ["+", "tc0", 69688]], 0, 0]
-                                ],
-                                [
-                                    "let",
-                                    [["out", "val", ["call", "rt_w2p_alloc_vec_nil", "n"]], ["m", "i64", 0]],
-                                    [
-                                        "while",
-                                        ["<", "m", "n"],
-                                        [
-                                            "let",
-                                            [
-                                                [
-                                                    "dv",
-                                                    "val",
-                                                    ["call", "rt_w2p_pool_dec_out", ["loadx", "i64", ["i64->ptr", "res_arr"], "m", 8, 0], 0]
-                                                ]
-                                            ],
-                                            ["storex", "i64", ["i64->ptr", "res_arr"], "m", 8, 0, 0],
-                                            ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 69688]], 0, ["+", "m", 1]],
-                                            [
-                                                "call-void",
-                                                "rt_rem_slot",
-                                                ["+", ["-", ["val->i64", "out"], 5], ["+", 16, ["*", "m", 8]]],
-                                                ["val->i64", "dv"]
-                                            ]
-                                        ],
-                                        ["set!", "m", ["+", "m", 1]]
+                                        "storex",
+                                        "val",
+                                        ["i64->ptr", "in_a"],
+                                        "k",
+                                        8,
+                                        0,
+                                        ["loadx", "val", ["i64->ptr", ["-", ["val->i64", "thunks"], 5]], "k", 8, 16]
                                     ],
-                                    ["if", ["!=", "mbytes", 0], ["sys-void", "munmap", "job", "mbytes"]],
+                                    ["set!", "k", ["+", "k", 1]]
+                                ],
+                                ["call-void", "rt_w2p_pool_run_l0", "job"],
+                                [
+                                    "let*",
+                                    [
+                                        ["out_a", "i64", ["load", "i64", ["i64->ptr", "job"], 40]],
+                                        ["mbytes", "i64", ["load", "i64", ["i64->ptr", "job"], 48]],
+                                        ["local_out", "i64", ["ptr->i64", ["alloca", 1008]]],
+                                        ["res_arr", "i64", "out_a"]
+                                    ],
+                                    [
+                                        "if",
+                                        ["==", "mbytes", 0],
+                                        [
+                                            "progn",
+                                            ["memcpy", ["i64->ptr", "local_out"], ["i64->ptr", "out_a"], ["shl", "n", 3]],
+                                            ["set!", "res_arr", "local_out"]
+                                        ]
+                                    ],
+                                    ["call-void", "rt_w2p_tc_lock_clr", 4],
+                                    ["call-void", "rt_spin_unlock", "l0lk"],
+                                    [
+                                        "call-void",
+                                        "rt_w2p_pool_check_traps",
+                                        "res_arr",
+                                        "n",
+                                        ["if", ["!=", "mbytes", 0], 1, 0],
+                                        "job",
+                                        0
+                                    ],
                                     [
                                         "let",
-                                        [["tc1", "i64", ["tc-load", "base"]]],
-                                        ["store", "i64", ["i64->ptr", ["+", "tc1", 69656]], 0, 0],
-                                        ["store", "i64", ["i64->ptr", ["+", "tc1", 69664]], 0, 0],
-                                        ["store", "i64", ["i64->ptr", ["+", "tc1", 69672]], 0, 0],
-                                        ["store", "i64", ["i64->ptr", ["+", "tc1", 69680]], 0, 0],
-                                        ["store", "i64", ["i64->ptr", ["+", "tc1", 69688]], 0, 0]
+                                        [["tc0", "i64", ["tc-load", "base"]]],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc0", 69656]], 0, ["if", ["!=", "mbytes", 0], "job", 0]],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc0", 69664]], 0, "mbytes"],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc0", 69672]], 0, "res_arr"],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc0", 69680]], 0, "n"],
+                                        ["store", "i64", ["i64->ptr", ["+", "tc0", 69688]], 0, 0]
                                     ],
-                                    ["ret", "out"]
+                                    [
+                                        "let",
+                                        [["out", "val", ["call", "rt_w2p_alloc_vec_nil", "n"]], ["m", "i64", 0]],
+                                        [
+                                            "while",
+                                            ["<", "m", "n"],
+                                            [
+                                                "let",
+                                                [
+                                                    [
+                                                        "dv",
+                                                        "val",
+                                                        ["call", "rt_w2p_pool_dec_out", ["loadx", "i64", ["i64->ptr", "res_arr"], "m", 8, 0], 0]
+                                                    ]
+                                                ],
+                                                ["storex", "i64", ["i64->ptr", "res_arr"], "m", 8, 0, 0],
+                                                ["store", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 69688]], 0, ["+", "m", 1]],
+                                                [
+                                                    "call-void",
+                                                    "rt_rem_slot",
+                                                    ["+", ["-", ["val->i64", "out"], 5], ["+", 16, ["*", "m", 8]]],
+                                                    ["val->i64", "dv"]
+                                                ]
+                                            ],
+                                            ["set!", "m", ["+", "m", 1]]
+                                        ],
+                                        ["if", ["!=", "mbytes", 0], ["sys-void", "munmap", "job", "mbytes"]],
+                                        [
+                                            "let",
+                                            [["tc1", "i64", ["tc-load", "base"]]],
+                                            ["store", "i64", ["i64->ptr", ["+", "tc1", 69656]], 0, 0],
+                                            ["store", "i64", ["i64->ptr", ["+", "tc1", 69664]], 0, 0],
+                                            ["store", "i64", ["i64->ptr", ["+", "tc1", 69672]], 0, 0],
+                                            ["store", "i64", ["i64->ptr", ["+", "tc1", 69680]], 0, 0],
+                                            ["store", "i64", ["i64->ptr", ["+", "tc1", 69688]], 0, 0]
+                                        ],
+                                        ["ret", "out"]
+                                    ]
                                 ]
                             ]
                         ]
@@ -4927,23 +5011,16 @@ private func xaAirRtW2pPoolPart17() -> Any? {
                     ["call-void", "rt_w2p_enter_multicore"],
                     ["call-void", "rt_pool_ensure_init"],
                     [
-                        "impl",
+                        "if",
+                        ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0], 0],
                         [
-                            "android",
-                            [
-                                "if",
-                                ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "rt_pool_nworkers"]], 0], 0],
-                                [
-                                    "let",
-                                    [["fp", "i64", ["call", "rt_alloc", 24]]],
-                                    ["store", "i64", ["i64->ptr", "fp"], 0, 6320],
-                                    ["store", "i64", ["i64->ptr", "fp"], 16, 1],
-                                    ["call-void", "rt_rem_slot", ["+", "fp", 8], ["val->i64", "thunk"]],
-                                    ["ret", ["i64->val", ["or", "fp", 5]]]
-                                ]
-                            ]
-                        ],
-                        ["portable"]
+                            "let",
+                            [["fp", "i64", ["call", "rt_alloc", 24]]],
+                            ["store", "i64", ["i64->ptr", "fp"], 0, 6320],
+                            ["store", "i64", ["i64->ptr", "fp"], 16, 1],
+                            ["call-void", "rt_rem_slot", ["+", "fp", 8], ["val->i64", "thunk"]],
+                            ["ret", ["i64->val", ["or", "fp", 5]]]
+                        ]
                     ],
                     ["call-void", "rt_w2p_fut_gc_pressure"],
                     [
