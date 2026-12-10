@@ -1891,6 +1891,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       return al_put(al_put(al_put(m, "uses-heap", true), "has-f64s", true), "has-f64", true);
     } else if (sub == int64_t{136}) {
       return al_put(al_put(m, "uses-heap", true), "has-i64v", true);
+    } else if (sub == int64_t{64}) {
+      return al_put(al_put(m, "uses-heap", true), "has-ext-bytes", true);
     } else if (sub == int64_t{152}) {
       return al_put(al_put(m, "uses-heap", true), "has-i64s", true);
     } else if (sub == int64_t{168}) {
@@ -1980,14 +1982,15 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     const auto m8 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "i64_vec")), [&]() { return al_put(m7, "has-i64v", true); }, [&]() { return m7; });
     const auto m9 = al_if((al_truthy(xa_be_wasm_str_has_p(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec")), [&]() { return al_put(m8, "has-u8v", true); }, [&]() { return m8; });
     const auto m10 = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "slice")), [&]() { return al_put(m9, "has-slice", true); }, [&]() { return m9; });
+    const auto m10b = al_if(al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes")), [&]() { return al_put(m10, "has-ext-bytes", true); }, [&]() { return m10; });
     const auto m11 = [&]() -> AlVal {
       if (al_truthy(xa_be_wasm_str_has_p(nm, "_map")) ||
         al_equal(nm, "rt_b_make_map") ||
         al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
         al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec"))) {
-        return al_put(m10, "has-map", true);
+        return al_put(m10b, "has-map", true);
       } else {
-        return m10;
+        return m10b;
       }
     }();
     const auto m12 = [&]() -> AlVal {
@@ -2023,6 +2026,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       al_equal(nm, "rt_b_sys_time_ns") ||
       al_equal(nm, "rt_b_bytes_u64_at") ||
       al_equal(nm, "rt_b_bytes_i64_at") ||
+      al_equal(nm, "rt_ext_bytes_u64_at") ||
+      al_equal(nm, "rt_ext_bytes_i64_at") ||
       al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) ||
       al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")) ||
       al_equal(nm, "rt_ffi_i64_to_val") ||

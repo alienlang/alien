@@ -2598,6 +2598,9 @@ fun xaInlineTypeGuardBase(vsym: Any?, pt: Any?, st0: Any?): Any? {
         pt == "strbuf" -> {
             return listOf("__xa_b_strbufp", vsym)
         }
+        pt == "ext-bytes" -> {
+            return listOf("__xa_b_ext-bytes-p", vsym)
+        }
         pt == "pid" -> {
             return listOf("__xa_b_pidp", vsym)
         }
@@ -2884,8 +2887,8 @@ fun xaLamRtTailGuardKind(pt: Any?): Any? {
         }
         (stringp(pt) &&
             xaStrIn(
-                pt, "f64", "pair", "list", "vec", "map", "slice", "pid", "future",
-                "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
+                pt, "f64", "pair", "list", "vec", "map", "slice", "ext-bytes", "pid",
+                "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
             ) != null) -> {
             return pt
         }

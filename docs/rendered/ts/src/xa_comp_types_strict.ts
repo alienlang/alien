@@ -361,6 +361,7 @@ export function xaGtypTpScalarRefP(rk: unknown): unknown {
           "sym",
           "slice",
           "strbuf",
+          "ext-bytes",
           "i64-vec",
           "f64-vec",
           "f32-vec",
@@ -469,6 +470,7 @@ export function xaGtypStructTpSafeLoop(stk: unknown, st0: unknown, subst: unknow
         "sym",
         "slice",
         "strbuf",
+        "ext-bytes",
         "nil",
         "i64-vec",
         "f64-vec",
@@ -567,6 +569,8 @@ export function xaGtypTpPredKind(bn: unknown): unknown {
     return "slice";
   } else if (al_equal(bn, "strbufp")) {
     return "strbuf";
+  } else if (al_equal(bn, "ext-bytes-p")) {
+    return "ext-bytes";
   } else if (al_equal(bn, "i64-vecp")) {
     return "i64-vec";
   } else if (al_equal(bn, "f64-vecp")) {

@@ -1210,6 +1210,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         "map",
         "slice",
         "strbuf",
+        "ext-bytes",
         "pid",
         "future",
         "i64-vec",

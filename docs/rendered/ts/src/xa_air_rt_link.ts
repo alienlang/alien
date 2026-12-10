@@ -722,6 +722,21 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["ffi_handle_poison", 1n, "rt_ffi_handle_poison"],
     ["ffi_handle_free", 1n, "rt_ffi_handle_free"],
     ["ffi_handle_valid_p", 1n, "rt_ffi_handle_valid_p"],
+    ["ffi_ext_bytes_wrap", 1n, "rt_ffi_ext_bytes_wrap"],
+    ["ext_bytes_p", 1n, "rt_ext_bytes_p"],
+    ["ext_bytes_from_str", 1n, "rt_ext_bytes_from_str"],
+    ["ext_bytes_len", 1n, "rt_ext_bytes_len"],
+    ["ext_bytes_u8_at", 2n, "rt_ext_bytes_u8_at"],
+    ["ext_bytes_u16_at", 2n, "rt_ext_bytes_u16_at"],
+    ["ext_bytes_u32_at", 2n, "rt_ext_bytes_u32_at"],
+    ["ext_bytes_i64_at", 2n, "rt_ext_bytes_i64_at"],
+    ["ext_bytes_u64_at", 2n, "rt_ext_bytes_u64_at"],
+    ["ext_bytes_slice", 3n, "rt_ext_bytes_slice"],
+    ["ext_bytes_to_str", 3n, "rt_ext_bytes_to_str"],
+    ["ext_bytes_crc32c", 4n, "rt_ext_bytes_crc32c"],
+    ["ext_bytes_eq", 2n, "rt_ext_bytes_eq"],
+    ["ext_bytes_eq_str_at", 3n, "rt_ext_bytes_eq_str_at"],
+    ["ext_bytes_cmp_str_range", 4n, "rt_ext_bytes_cmp_str_range"],
     ["ffi_secret_alloc", 1n, "rt_ffi_secret_alloc"],
     ["ffi_zeroize", 2n, "rt_ffi_zeroize"],
     ["sys_fd_read_ptr", 3n],
@@ -3828,8 +3843,14 @@ function xaAirRtEmitTailGuardChkX64Onto(acc: unknown): unknown {
     jmp("rt_err_type"),
     label(".Lrt_tg_s21"),
     cmpRi(11n, 21n),
-    jcc("ne", "rt_err_type"),
+    jcc("ne", ".Lrt_tg_s22"),
     cmpRi(10n, 152n),
+    jcc("e", ".Lrt_tg_ok"),
+    jmp("rt_err_type"),
+    label(".Lrt_tg_s22"),
+    cmpRi(11n, 22n),
+    jcc("ne", "rt_err_type"),
+    cmpRi(10n, 64n),
     jcc("e", ".Lrt_tg_ok"),
     jmp("rt_err_type"),
     label(".Lrt_tg_ok"),
@@ -3841,11 +3862,11 @@ function xaAirRtEmitTailGuardChkX64Onto(acc: unknown): unknown {
  * Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
  * `rt_tail_guard_chk`) onto an xa-asm accumulator.
  * Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
- * rax = guard code (0 = MV truncation only, 1..21 = primitive type guard + MV truncation).
- * Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 45-bit exact-order guard state):
- *   bits  2..21: mask_B  (non-fix guards inner to the most recent fix guard)
- *   bit   22   : has_fix (whether code 1 / i64 guard is active)
- *   bits 23..44: mask_A  (non-fix guards outer to the most recent fix guard, shifted by 23)
+ * rax = guard code (0 = MV truncation only, 1..22 = primitive type guard + MV truncation).
+ * Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 47-bit exact-order guard state):
+ *   bits  2..22: mask_B  (non-fix guards inner to the most recent fix guard)
+ *   bit   23   : has_fix (whether code 1 / i64 guard is active)
+ *   bits 24..46: mask_A  (non-fix guards outer to the most recent fix guard, shifted by 24)
  */
 export function xaAirRtEmitTailGuardX64Onto(acc: unknown): unknown {
   return xaAsm(
@@ -3864,11 +3885,11 @@ export function xaAirRtEmitTailGuardX64Onto(acc: unknown): unknown {
     jcc("ne", ".Lrt_tg_upd_b"),
     movRm(1n, 4n, 32n),
     movRr(7n, 1n),
-    andRi(7n, 4194300n),
-    shlRi(7n, 23n),
-    andRi(1n, -4194304n),
+    andRi(7n, 8388604n),
+    shlRi(7n, 24n),
+    andRi(1n, -8388608n),
     orRr(1n, 7n),
-    orRi(1n, 4194304n),
+    orRi(1n, 8388608n),
     movMr(4n, 32n, 1n),
     jmp(".Lrt_tg_go"),
     label(".Lrt_tg_upd_b"),
@@ -3888,7 +3909,7 @@ export function xaAirRtEmitTailGuardX64Onto(acc: unknown): unknown {
     jcc("e", ".Lrt_tg_push"),
     cmpRi(0n, 1n),
     jcc("ne", ".Lrt_tg_init_b"),
-    movRi(0n, 4194304n),
+    movRi(0n, 8388608n),
     jmp(".Lrt_tg_push"),
     label(".Lrt_tg_init_b"),
     movRr(1n, 0n),
@@ -3905,16 +3926,16 @@ export function xaAirRtEmitTailGuardX64Onto(acc: unknown): unknown {
     callR(11n),
     label("rt_tail_guard_ret"),
     movRm(11n, 5n, -16n),
-    andRi(11n, 4194300n),
+    andRi(11n, 8388604n),
     call(".Lrt_tg_chk_mask"),
     movRm(11n, 5n, -16n),
-    testRi(11n, 4194304n),
+    testRi(11n, 8388608n),
     jcc("e", ".Lrt_tg_p3"),
     movRi(11n, 1n),
     call("rt_tail_guard_chk"),
     label(".Lrt_tg_p3"),
     movRm(11n, 5n, -16n),
-    shrRi(11n, 23n),
+    shrRi(11n, 24n),
     call(".Lrt_tg_chk_mask"),
     movGsi64(224n, 0n),
     movRr(4n, 5n),

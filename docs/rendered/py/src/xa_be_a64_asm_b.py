@@ -2682,6 +2682,14 @@ def xa_be_a64_peep_aligned8_lbl_p(lbl):
                             al_bool(al_num_eq(n, 16)) and
                             (al_equal(lbl, "rt_dead_thr_head") or al_equal(lbl, "rt_dead_thr_lock"))
                         )
+                    elif al_equal(__xar_case_k_2, 101):
+                        return (
+                            (al_bool(al_num_eq(n, 18)) and al_equal(lbl, "rt_ext_bytes_state")) or
+                            (
+                                (al_bool(al_num_eq(n, 20)) and al_equal(lbl, "rt_ext_bytes_reg_ptr")) or
+                                (al_bool(al_num_eq(n, 24)) and al_equal(lbl, "rt_ext_bytes_default_reg"))
+                            )
+                        )
                     elif al_equal(__xar_case_k_2, 102):
                         return (
                             (al_bool(al_num_eq(n, 17)) and al_equal(lbl, "rt_ffi_state_root")) or

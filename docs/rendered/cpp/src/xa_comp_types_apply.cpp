@@ -2499,6 +2499,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
               "sym",
               "slice",
               "strbuf",
+              "ext-bytes",
               "pid",
               "vec",
               "pvec",

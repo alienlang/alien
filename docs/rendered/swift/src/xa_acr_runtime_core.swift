@@ -1136,7 +1136,7 @@ private func xaAcrRtCoreTcPoolGet() -> Any? {
                     [
                         "progn",
                         ["call-void", "rt_acr_madvise_pages", "tc", ["+", "tc", 69632], "pg"],
-                        ["call-void", "rt_acr_madvise_pages", ["+", "tc", 73728], ["+", "tc", 122880], "pg"]
+                        ["call-void", "rt_acr_madvise_pages", ["+", "tc", 73760], ["+", "tc", 122880], "pg"]
                     ],
                     ["call-void", "rt_acr_madvise_pages", "tc", ["+", "tc", 122880], "pg"]
                 ],
@@ -2101,6 +2101,7 @@ private func xaAcrRtCoreMsgPool() -> Any? {
             "->",
             ["i64"],
             ["attrs", "noguard"],
+            ["call-void", "rt_ext_bytes_prescan_no_host", ["val->i64", "v"]],
             [
                 "let",
                 [["msg", "i64", ["call", "rt_acr_msg_alloc"]]],
@@ -5839,6 +5840,7 @@ private func xaAcrRtCoreCapCopy() -> Any? {
                                                 [
                                                     "or",
                                                     ["==", "sub", 24],
+                                                    ["==", "sub", 64],
                                                     ["==", "sub", 120],
                                                     ["==", "sub", 152],
                                                     ["==", "sub", 176],

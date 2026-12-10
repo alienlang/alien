@@ -1466,6 +1466,34 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{2}, "rt_b_elt", "rt_clo_elt");
   } else if (al_equal(name, "error")) {
     return al_list(int64_t{-1}, "rt_b_error", "rt_clo_error");
+  } else if (al_equal(name, "ext-bytes-p")) {
+    return al_list(int64_t{1}, "rt_ext_bytes_p", "rt_clo_ext_bytes_p");
+  } else if (al_equal(name, "ext-bytes-from-str")) {
+    return al_list(int64_t{1}, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str");
+  } else if (al_equal(name, "ext-bytes-len")) {
+    return al_list(int64_t{1}, "rt_ext_bytes_len", "rt_clo_ext_bytes_len");
+  } else if (al_equal(name, "ext-bytes-u8-at")) {
+    return al_list(int64_t{2}, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at");
+  } else if (al_equal(name, "ext-bytes-u16-at")) {
+    return al_list(int64_t{2}, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at");
+  } else if (al_equal(name, "ext-bytes-u32-at")) {
+    return al_list(int64_t{2}, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at");
+  } else if (al_equal(name, "ext-bytes-i64-at")) {
+    return al_list(int64_t{2}, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at");
+  } else if (al_equal(name, "ext-bytes-u64-at")) {
+    return al_list(int64_t{2}, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at");
+  } else if (al_equal(name, "ext-bytes-slice")) {
+    return al_list(int64_t{3}, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice");
+  } else if (al_equal(name, "ext-bytes-to-str")) {
+    return al_list(int64_t{3}, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str");
+  } else if (al_equal(name, "ext-bytes-crc32c")) {
+    return al_list(int64_t{4}, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c");
+  } else if (al_equal(name, "ext-bytes-eq")) {
+    return al_list(int64_t{2}, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq");
+  } else if (al_equal(name, "ext-bytes-eq-str-at")) {
+    return al_list(int64_t{3}, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at");
+  } else if (al_equal(name, "ext-bytes-cmp-str-range")) {
+    return al_list(int64_t{4}, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range");
   } else {
     return nullptr;
   }
@@ -1694,6 +1722,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{1}, "rt_ffi_handle_free", "rt_clo_ffi_handle_free");
   } else if (al_equal(name, "ffi-handle-valid-p")) {
     return al_list(int64_t{1}, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p");
+  } else if (al_equal(name, "ffi-ext-bytes-wrap")) {
+    return al_list(int64_t{1}, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap");
   } else if (al_equal(name, "ffi-secret-alloc")) {
     return al_list(int64_t{1}, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc");
   } else if (al_equal(name, "ffi-zeroize!")) {
@@ -2781,6 +2811,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     "symbol",
     "slice",
     "strbuf",
+    "ext-bytes",
     "f64-vec",
     "i64-vec",
     "f32-vec",
@@ -4441,6 +4472,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return "slice";
   } else if (al_equal(s, "strbuf")) {
     return "strbuf";
+  } else if (al_equal(s, "ext-bytes")) {
+    return "ext-bytes";
   } else if (al_equal(s, "f64-vec") ||
     al_equal(s, "i64-vec") ||
     al_equal(s, "f32-vec") ||
@@ -4820,6 +4853,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "ffi-handle-poison",
       "ffi-handle-free",
       "ffi-handle-valid-p",
+      "ext-bytes-len",
       "i64-popcnt",
       "i64-ctz",
       "i64-clz"
@@ -4860,7 +4894,10 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         "ffi-read-u8",
         "ffi-zeroize!",
         "ffi-handle-set",
-        "ffi-handle-put"
+        "ffi-handle-put",
+        "ext-bytes-u8-at",
+        "ext-bytes-u16-at",
+        "ext-bytes-u32-at"
       ))) {
       return int64_t{1};
     } else {
@@ -4903,7 +4940,9 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "adler32-update",
       "ffi-write-leb128",
       "ffi-write-zigzag",
-      "ffi-write-i64-dec"
+      "ffi-write-i64-dec",
+      "ext-bytes-crc32c",
+      "ext-bytes-cmp-str-range"
     ))) {
       return int64_t{1};
     } else {
@@ -4931,7 +4970,8 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 [[nodiscard]] AlVal xa_typ_builtin_ret_bool(auto hname, auto argc) {
-  if (al_equal(argc, int64_t{3}) && al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq"))) {
+  if (al_equal(argc, int64_t{3}) &&
+    al_truthy(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"))) {
     return "bool";
   } else if (al_equal(argc, int64_t{5}) && al_equal(hname, "ffi-memeq")) {
     return "bool";
@@ -4958,6 +4998,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "i32-vecp",
       "u8-vecp",
       "strbufp",
+      "ext-bytes-p",
       "functionp",
       "futurep",
       "unix-close",
@@ -4976,6 +5017,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "map-has",
       "has",
       "slice-eq",
+      "ext-bytes-eq",
       "unix-write",
       "fx<",
       "fx>",
@@ -5031,7 +5073,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       return int64_t{0};
     }
   } else if (al_equal(argc, int64_t{3})) {
-    if (al_truthy(xa_str_in(hname, "substring", "sub", "bytes-from-tvec"))) {
+    if (al_truthy(xa_str_in(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str"))) {
       return "str";
     } else {
       return int64_t{0};
@@ -5054,8 +5096,13 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       const auto sr = xa_typ_builtin_ret_str(hname, argc);
       if (!(al_equal(sr, int64_t{0}))) {
         return sr;
-      } else if (al_equal(argc, int64_t{2}) && al_equal(hname, "ffi-read-u64-be")) {
+      } else if (al_equal(argc, int64_t{2}) &&
+        al_truthy(xa_str_in(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at"))) {
         return "int";
+      } else if ((al_equal(argc, int64_t{1}) &&
+          al_truthy(xa_str_in(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap"))) ||
+        (al_equal(argc, int64_t{3}) && al_equal(hname, "ext-bytes-slice"))) {
+        return "ext-bytes";
       } else if ((al_equal(argc, int64_t{1}) && al_truthy(xa_str_in(hname, "strbuf-new", "strbuf-clear!"))) ||
         al_truthy(xa_strbuf_update_p(hname, argc))) {
         return "strbuf";

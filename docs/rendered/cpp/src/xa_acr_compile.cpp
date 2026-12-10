@@ -7044,7 +7044,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto exps = al_if(al_is_pair(ffi), [&]() { return al_tail(ffi); }, [&]() { return nullptr; });
       const auto cbs = xa_ffi_collect_callbacks(cmod0b);
       const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
-      const auto extra_roots = xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls));
+      const auto extra_roots = xa_append_fast(
+        al_if(al_truthy(lib_p), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; }),
+        xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+      );
       const auto rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, nullptr, extra_roots, nullptr);
       const auto rt_mod = al_head(rt_pr);
       const auto rt_lbl_map = xa_acr_lib_rt_lbls(lib_p, merged_lbls, al_tail(rt_pr));
@@ -7139,7 +7142,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto ncode = xa_norm_insts(code_all);
       const auto ndata = xa_norm_insts(xa_append_fast(al_head(rt_split), xa_append_fast(acr_data, udata)));
       const auto watch = xa_obj_str_set_loop(
-        al_if(al_truthy(lib_p), [&]() { return xa_ffi_lifecycle_names(pfx); }, [&]() { return al_list("main"); }),
+        al_if(al_truthy(lib_p), [&]() { return xa_ffi_lifecycle_names_for_tgt(pfx, td1); }, [&]() { return al_list("main"); }),
         xa_obj_str_set_loop(xa_obj_export_c_syms(exps, nullptr), AlMap{})
       );
       [[maybe_unused]] const auto _dup = xa_obj_x64_check_dup_labels(
@@ -7161,7 +7164,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1))
       );
       const auto exp_csyms = xa_obj_export_c_syms(exps, nullptr);
-      const auto gdefs = al_if(al_truthy(lib_p), [&]() { return xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms); }, [&]() { return al_cons("main", exp_csyms); });
+      const auto gdefs = al_if(al_truthy(lib_p), [&]() { return xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms); }, [&]() { return al_cons("main", exp_csyms); });
       return al_cons(xa_obj_elf_emit(
         xa_emit_x64_obj_bundle_opts(
           ncode,

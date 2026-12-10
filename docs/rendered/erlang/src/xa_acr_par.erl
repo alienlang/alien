@@ -551,6 +551,7 @@ xa_acr_par_future_abi() ->
                 ['!=', ['and', ['val->i64', thunk], 7], 4],
                 [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
             ],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', thunk]],
             [
                 'if',
                 ['==', ['tc-load', sandbox], 2],
@@ -834,6 +835,8 @@ xa_acr_par_map_abi() ->
                     ],
                     [progn, ['call-void', "rt_err_type"], [ret, [nil]]]
                 ],
+                ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', fn]],
+                ['call-void', "rt_ext_bytes_prescan_no_host", wv],
                 [
                     'let',
                     [[n, i64, [load, i64, ['i64->ptr', ['-', wv, 5]], 8]]],
@@ -991,6 +994,8 @@ xa_acr_par_map_abi() ->
                 ['!=', ['and', ['val->i64', fn], 7], 4],
                 [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
             ],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', fn]],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', xs]],
             ['if', ['==', ['val->i64', xs], 7], [ret, [nil]]],
             [
                 'let',
@@ -1090,6 +1095,10 @@ xa_acr_par_fold_abi() ->
                 ['or', ['!=', ['and', ['val->i64', map_fn], 7], 4], ['!=', ['and', ['val->i64', combine], 7], 4]],
                 [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
             ],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', map_fn]],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', combine]],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', init]],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', xs]],
             ['if', ['==', ['val->i64', xs], 7], [ret, init]],
             [
                 'let',
@@ -1565,6 +1574,7 @@ xa_acr_par_run_abi() ->
                     ],
                     [progn, ['call-void', "rt_err_type"], [ret, [nil]]]
                 ],
+                ['call-void', "rt_ext_bytes_prescan_no_host", wt],
                 [
                     'let',
                     [[n, i64, [load, i64, ['i64->ptr', ['-', wt, 5]], 8]], [i, i64, 0]],

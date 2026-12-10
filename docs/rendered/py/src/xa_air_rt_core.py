@@ -66,6 +66,7 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         [sym("data"), "rt_d_type_slice", "string", "slice"],
         [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
+        [sym("data"), "rt_d_type_eb", "string", "ext-bytes"],
         [sym("data"), "rt_d_type_f64", "string", "f64"],
         [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -806,6 +807,7 @@ def xa_air_rt_core_io_err_part_2():
                             [sym("if"), [sym("=="), sym("kind"), 184], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
                             [sym("if"), [sym("=="), sym("kind"), 200], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
                             [sym("if"), [sym("=="), sym("kind"), 208], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
+                            [sym("if"), [sym("=="), sym("kind"), 64], [sym("ret"), [sym("data"), "rt_d_type_eb"]]],
                             [sym("if"), [sym("=="), sym("kind"), 216], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
                             [sym("if"), [sym("=="), sym("kind"), 248], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
                             [sym("if"), [sym("=="), sym("kind"), 56], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -1817,7 +1819,7 @@ def xa_air_rt_core_gc_part_1():
                     ],
                     [
                         sym("if"),
-                        [sym("!="), [sym("and"), [sym("shr"), 38305832, [sym("shr"), sym("sub"), 3]], 1], 0],
+                        [sym("!="), [sym("and"), [sym("shr"), 38306088, [sym("shr"), sym("sub"), 3]], 1], 0],
                         [
                             sym("call-void"),
                             "rt_gc_scan_range",

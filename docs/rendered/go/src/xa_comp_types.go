@@ -680,6 +680,7 @@ func xaTypNeverNilP(tp any) any {
 			"sym",
 			"slice",
 			"strbuf",
+			"ext-bytes",
 			"pid",
 			"vec",
 			"pvec",
@@ -1997,8 +1998,62 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 	} else {
 		__xar_case_k := alAt(hn, 0)
 		switch __xar_case_k {
+		case 101:
+			if (alEqual(argc, 1) && alEqual(hn, "ext-bytes-from-str")) {
+				return "str"
+			} else if (alEqual(argc, 1) && alEqual(hn, "ext-bytes-len")) {
+				return "ext-bytes"
+			} else if (alEqual(argc, 2) &&
+				alTruthy(xaStrIn(
+					hn,
+					"ext-bytes-u8-at",
+					"ext-bytes-u16-at",
+					"ext-bytes-u32-at",
+					"ext-bytes-i64-at",
+					"ext-bytes-u64-at",
+				))) {
+				if alEqual(idx, 0) {
+					return "ext-bytes"
+				} else {
+					return 1
+				}
+			} else if (alEqual(argc, 2) && alEqual(hn, "ext-bytes-eq")) {
+				return "ext-bytes"
+			} else if (alEqual(argc, 3) && alTruthy(xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str"))) {
+				if alEqual(idx, 0) {
+					return "ext-bytes"
+				} else {
+					return 1
+				}
+			} else if (alEqual(argc, 3) && alEqual(hn, "ext-bytes-eq-str-at")) {
+				if alEqual(idx, 0) {
+					return "ext-bytes"
+				} else if alEqual(idx, 1) {
+					return 1
+				} else {
+					return "str"
+				}
+			} else if (alEqual(argc, 4) && alEqual(hn, "ext-bytes-crc32c")) {
+				if alEqual(idx, 1) {
+					return "ext-bytes"
+				} else {
+					return 1
+				}
+			} else if (alEqual(argc, 4) && alEqual(hn, "ext-bytes-cmp-str-range")) {
+				if alEqual(idx, 0) {
+					return "ext-bytes"
+				} else if alEqual(idx, 3) {
+					return "str"
+				} else {
+					return 1
+				}
+			} else {
+				return 0
+			}
 		case 102:
-			if ((alEqual(hn, "fx-") && (alEqual(argc, 1) || alEqual(argc, 2))) ||
+			if (alEqual(argc, 1) && alEqual(hn, "ffi-ext-bytes-wrap")) {
+				return 1
+			} else if ((alEqual(hn, "fx-") && (alEqual(argc, 1) || alEqual(argc, 2))) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(
 						hn,
