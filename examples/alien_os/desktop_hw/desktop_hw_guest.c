@@ -19,6 +19,30 @@ void *memcpy(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+static void secure_zero(void *buf, size_t n) {
+    uintptr_t addr = (uintptr_t)buf;
+    if ((addr & 7u) == 0u && (n & 7u) == 0u) {
+        volatile uint64_t *p64 = (volatile uint64_t *)buf;
+        size_t n64 = n >> 3;
+        for (size_t i = 0; i < n64; ++i) p64[i] = 0ull;
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)buf;
+    for (size_t i = 0; i < n; ++i) p[i] = 0u;
+}
+
+static inline uint64_t read_rflags(void) {
+    uint64_t rf;
+    __asm__ volatile("pushfq\n\tpopq %0" : "=r"(rf));
+    return rf;
+}
+
+static inline uint64_t read_cr4(void) {
+    uint64_t v;
+    __asm__ volatile("movq %%cr4, %0" : "=r"(v));
+    return v;
+}
+
 static inline void outb(uint16_t port, uint8_t val) {
     __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
 }
@@ -87,9 +111,18 @@ typedef struct {
     uint64_t saved_r0_r13;
     uint64_t saved_r0_r14;
     uint64_t saved_r0_r15;
+    uint64_t saved_r0_rflags;
     uint64_t kernel_cr3;
     uint64_t app_cr3;
+    uint64_t app_surf_gpa;
+    uint64_t app_stack_gpa;
+    uint32_t clip_x;
+    uint32_t clip_y;
+    uint32_t clip_w;
+    uint32_t clip_h;
+    uint32_t commit_blocked;
     uint32_t active_dom;
+    uint32_t active_slot;
     uint32_t exited_clean;
     uint32_t faulted;
     uint32_t fault_vec;
@@ -99,11 +132,13 @@ typedef struct {
     uint32_t commit_count;
     uint32_t commit_rejects;
     uint32_t app_exit_code;
+    uint32_t r0_df_nonzero;
 } DhwRing3Ctx;
 
 _Static_assert(offsetof(DhwRing3Ctx, saved_r0_rsp) == 0, "CTX_R0_RSP mismatch");
-_Static_assert(offsetof(DhwRing3Ctx, kernel_cr3) == 56, "CTX_KERN_CR3 mismatch");
-_Static_assert(offsetof(DhwRing3Ctx, app_cr3) == 64, "CTX_APP_CR3 mismatch");
+_Static_assert(offsetof(DhwRing3Ctx, saved_r0_rflags) == 56, "CTX_R0_RFLAGS mismatch");
+_Static_assert(offsetof(DhwRing3Ctx, kernel_cr3) == 64, "CTX_KERN_CR3 mismatch");
+_Static_assert(offsetof(DhwRing3Ctx, app_cr3) == 72, "CTX_APP_CR3 mismatch");
 
 typedef struct {
     uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
@@ -145,8 +180,13 @@ extern int dhw_enter_ring3(DhwRing3Ctx *ctx, uint64_t entry_rip, uint64_t user_r
 extern void dhw_return_to_ring0(DhwRing3Ctx *ctx, int ret_val) __attribute__((noreturn));
 extern void isr_gp_stub(void);
 extern void isr_pf_stub(void);
+extern void isr_ss_stub(void);
 extern void isr_syscall_stub(void);
+extern void isr_timer_stub(void);
+extern void isr_spurious_stub(void);
 extern void isr_unhandled_stub(void);
+extern void isr_unhandled_err_stub(void);
+extern void ring3_exit_trampoline(void);
 
 DhwRing3Ctx g_r3_ctx;
 static uint64_t g_gdt[7] __attribute__((aligned(16)));
@@ -154,7 +194,7 @@ static DhwTss64 g_tss __attribute__((aligned(16)));
 static DhwIdtEntry g_idt[256] __attribute__((aligned(16)));
 static uint8_t g_r0_trap_stack[16384] __attribute__((aligned(16)));
 
-/* 4-level 4 KiB page tables for Ring-0 Kernel CR3 and Ring-3 App User CR3. */
+/* 4-level 4 KiB page tables for Ring-0 Kernel CR3 and per-domain Ring-3 App User CR3s. */
 #define PTE_P   (1ull << 0)
 #define PTE_W   (1ull << 1)
 #define PTE_U   (1ull << 2)
@@ -169,11 +209,22 @@ static uint64_t k_pd_mmio[512] __attribute__((aligned(4096)));
 static uint64_t k_pt_ram[16][512] __attribute__((aligned(4096)));
 static uint64_t k_pt_vmmio[512] __attribute__((aligned(4096)));
 static uint64_t k_pt_tpm[512] __attribute__((aligned(4096)));
+static uint64_t k_pt_lapic[512] __attribute__((aligned(4096)));
 
-static uint64_t u_pml4[512] __attribute__((aligned(4096)));
-static uint64_t u_pdpt[512] __attribute__((aligned(4096)));
-static uint64_t u_pd0[512] __attribute__((aligned(4096)));
-static uint64_t u_pt_low[5][512] __attribute__((aligned(4096)));
+/* Separate per-domain 4-level page tables (slot 0 = dom 6 AlienPic, slot 1 = dom 4 secondary). */
+static uint64_t u_pml4[DHW_MAX_DOM_SLOTS][512] __attribute__((aligned(4096)));
+static uint64_t u_pdpt[DHW_MAX_DOM_SLOTS][512] __attribute__((aligned(4096)));
+static uint64_t u_pd0[DHW_MAX_DOM_SLOTS][512] __attribute__((aligned(4096)));
+static uint64_t u_pt_low[DHW_MAX_DOM_SLOTS][5][512] __attribute__((aligned(4096)));
+
+static const uint64_t k_dom_stack_gpa[DHW_MAX_DOM_SLOTS] = {
+    DHW_DOM0_STACK_GPA,
+    DHW_DOM1_STACK_GPA
+};
+static const uint64_t k_dom_surf_gpa[DHW_MAX_DOM_SLOTS] = {
+    DHW_DOM0_SURF_GPA,
+    DHW_DOM1_SURF_GPA
+};
 
 static void set_idt_gate(int vec, void (*fn)(void), uint8_t type_attr) {
     uint64_t addr = (uint64_t)(uintptr_t)fn;
@@ -184,6 +235,72 @@ static void set_idt_gate(int vec, void (*fn)(void), uint8_t type_attr) {
     g_idt[vec].offset_mid = (uint16_t)((addr >> 16) & 0xFFFFu);
     g_idt[vec].offset_hi = (uint32_t)((addr >> 32) & 0xFFFFFFFFu);
     g_idt[vec].zero = 0u;
+}
+
+static void lapic_init(void) {
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_SVR, 0x100u | DHW_VEC_SPURIOUS);
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TPR, 0u);
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TDCR, 0x3u); /* divide by 16 -> 16 ns/tick on KVM 1 GHz APIC bus */
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_LVT_TIMER, 0x00010000u | DHW_VEC_PREEMPT); /* masked */
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TICR, 0u);
+}
+
+static void lapic_arm_preempt(uint32_t ticks) {
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_SVR, 0x100u | DHW_VEC_SPURIOUS);
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TPR, 0u);
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TDCR, 0x3u);
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_LVT_TIMER, DHW_VEC_PREEMPT); /* one-shot, unmasked */
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TICR, ticks);
+}
+
+static void lapic_disarm_and_drain(void) {
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_LVT_TIMER, 0x00010000u | DHW_VEC_PREEMPT);
+    mmio_w32(DHW_LAPIC_BASE + DHW_LAPIC_TICR, 0u);
+    if ((mmio_r32(DHW_LAPIC_BASE + DHW_LAPIC_IRR_VEC32) & 1u) != 0u) {
+        __asm__ volatile("sti\n\tnop\n\tcli" : : : "memory");
+    }
+}
+
+static void init_user_pt_slot(uint32_t slot) {
+    memset(u_pml4[slot], 0, sizeof u_pml4[slot]);
+    memset(u_pdpt[slot], 0, sizeof u_pdpt[slot]);
+    memset(u_pd0[slot], 0, sizeof u_pd0[slot]);
+    memset(u_pt_low[slot], 0, sizeof u_pt_low[slot]);
+
+    u_pml4[slot][0] = (uint64_t)(uintptr_t)u_pdpt[slot] | PTE_P | PTE_W | PTE_U;
+    u_pdpt[slot][0] = (uint64_t)(uintptr_t)u_pd0[slot] | PTE_P | PTE_W | PTE_U;
+
+    /* PD[0..1] (0x00000000..0x003FFFFF): supervisor-only (PTE_U=0) for Ring-0 trap/IDT/TSS entry. */
+    for (uint64_t mb2 = 0; mb2 < 2ull; ++mb2) {
+        u_pd0[slot][mb2] = (uint64_t)(uintptr_t)u_pt_low[slot][mb2] | PTE_P | PTE_W;
+        for (uint64_t pg = 0; pg < 512ull; ++pg) {
+            uint64_t pa = (mb2 << 21) | (pg << 12);
+            u_pt_low[slot][mb2][pg] = pa | PTE_P | PTE_W;
+        }
+    }
+    /* PD[2] (0x00400000..0x005FFFFF): .user_text RX + per-domain disjoint physical stack RW+NX. */
+    u_pd0[slot][2] = (uint64_t)(uintptr_t)u_pt_low[slot][2] | PTE_P | PTE_W | PTE_U;
+    uint64_t ut_lo = (uint64_t)(uintptr_t)__user_text_start;
+    uint64_t ut_hi = (uint64_t)(uintptr_t)__user_text_end;
+    for (uint64_t pa = ut_lo; pa < ut_hi; pa += 4096ull) {
+        if (pa >= 0x00400000ull && pa < 0x00500000ull) {
+            u_pt_low[slot][2][(pa - 0x00400000ull) >> 12] = pa | PTE_P | PTE_U;
+        }
+    }
+    uint64_t stack_pa_base = k_dom_stack_gpa[slot];
+    for (uint64_t off = 0; off < DHW_APP_STACK_SIZE; off += 4096ull) {
+        uint64_t va = DHW_APP_STACK_VA + off;
+        u_pt_low[slot][2][(va - 0x00400000ull) >> 12] = (stack_pa_base + off) | PTE_P | PTE_W | PTE_U | PTE_NX;
+    }
+    /* PD[3..4] (VA 0x00600000..0x009FFFFF): per-domain disjoint physical 4 MiB surface RW+NX. */
+    uint64_t surf_pa_base = k_dom_surf_gpa[slot];
+    for (uint64_t mb2 = 3; mb2 < 5ull; ++mb2) {
+        u_pd0[slot][mb2] = (uint64_t)(uintptr_t)u_pt_low[slot][mb2] | PTE_P | PTE_W | PTE_U;
+        for (uint64_t pg = 0; pg < 512ull; ++pg) {
+            uint64_t off = ((mb2 - 3ull) << 21) | (pg << 12);
+            u_pt_low[slot][mb2][pg] = (surf_pa_base + off) | PTE_P | PTE_W | PTE_U | PTE_NX;
+        }
+    }
 }
 
 static void init_hw_isolation(void) {
@@ -209,11 +326,20 @@ static void init_hw_isolation(void) {
     DhwDescPtr gdtr = {(uint16_t)(sizeof(g_gdt) - 1u), (uint64_t)(uintptr_t)g_gdt};
     dhw_load_gdt_and_tss(&gdtr, 0x28u);
 
-    /* 2. Build IDT: #GP (13), #PF (14), INT 0x80 (DPL=3 syscall gate), and catch-all stubs. */
+    /* 2. Build IDT: wire all hardware error-code vectors separately from non-error-code vectors,
+     *    plus dedicated #SS (12), #GP (13), #PF (14), LAPIC timer (0x20, DPL=0), spurious (0xFF),
+     *    and INT 0x80 (DPL=3 syscall gate). */
     for (int i = 0; i < 256; ++i) set_idt_gate(i, isr_unhandled_stub, 0x8Eu);
+    static const int err_vecs[] = {8, 10, 11, 17, 21, 29, 30};
+    for (size_t i = 0; i < sizeof(err_vecs) / sizeof(err_vecs[0]); ++i) {
+        set_idt_gate(err_vecs[i], isr_unhandled_err_stub, 0x8Eu);
+    }
+    set_idt_gate(12, isr_ss_stub, 0x8Eu);
     set_idt_gate(13, isr_gp_stub, 0x8Eu);
     set_idt_gate(14, isr_pf_stub, 0x8Eu);
-    set_idt_gate(0x80, isr_syscall_stub, 0xEEu); /* DPL=3 interrupt gate */
+    set_idt_gate((int)DHW_VEC_PREEMPT, isr_timer_stub, 0x8Eu);   /* DPL=0 LAPIC preemption timer */
+    set_idt_gate((int)DHW_VEC_SPURIOUS, isr_spurious_stub, 0x8Eu);
+    set_idt_gate(0x80, isr_syscall_stub, 0xEEu);                 /* DPL=3 interrupt gate */
     DhwDescPtr idtr = {(uint16_t)(sizeof(g_idt) - 1u), (uint64_t)(uintptr_t)g_idt};
     dhw_load_idt(&idtr);
 
@@ -225,6 +351,7 @@ static void init_hw_isolation(void) {
     memset(k_pt_ram, 0, sizeof k_pt_ram);
     memset(k_pt_vmmio, 0, sizeof k_pt_vmmio);
     memset(k_pt_tpm, 0, sizeof k_pt_tpm);
+    memset(k_pt_lapic, 0, sizeof k_pt_lapic);
 
     k_pml4[0] = (uint64_t)(uintptr_t)k_pdpt | PTE_P | PTE_W;
     k_pdpt[0] = (uint64_t)(uintptr_t)k_pd0 | PTE_P | PTE_W;
@@ -235,7 +362,8 @@ static void init_hw_isolation(void) {
             k_pt_ram[mb2][pg] = pa | PTE_P | PTE_W;
         }
     }
-    /* Map VirtIO-GPU (0xD0002000), VirtIO-Input (0xD0003000), FloorPort (0xD0004000) & TPM CRB (0xFED40000). */
+    /* Map VirtIO-GPU (0xD0002000), VirtIO-Input (0xD0003000), FloorPort (0xD0004000),
+     * TPM CRB (0xFED40000), and LAPIC (0xFEE00000) strictly supervisor-only (PTE_U=0). */
     k_pdpt[3] = (uint64_t)(uintptr_t)k_pd_mmio | PTE_P | PTE_W;
     k_pd_mmio[(0xD0000000ull - 0xC0000000ull) >> 21] = (uint64_t)(uintptr_t)k_pt_vmmio | PTE_P | PTE_W;
     k_pt_vmmio[2] = DHW_GPU_MMIO_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
@@ -245,58 +373,27 @@ static void init_hw_isolation(void) {
     k_pd_mmio[(0xFEC00000ull - 0xC0000000ull) >> 21] = (uint64_t)(uintptr_t)k_pt_tpm | PTE_P | PTE_W;
     k_pt_tpm[(DHW_TPM_CRB_BASE >> 12) & 0x1FFull] = DHW_TPM_CRB_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
 
-    /* 4. Build App User 4-level page table (CPL=3):
-     *    - [0x00000000..0x003FFFFF]: supervisor-only (PTE_U=0) for Ring-0 trap/IDT/TSS entry before CR3 switch
-     *    - [0x00400000..__user_text_end): PTE_U | PTE_P (Ring-3 app code RX, read-only)
-     *    - [0x00500000..0x00510000): PTE_U | PTE_W | PTE_P | PTE_NX (Ring-3 app stack)
-     *    - [0x00600000..0x00A00000): PTE_U | PTE_W | PTE_P | PTE_NX (Ring-3 private off-screen RGBA surface)
-     *    - 0x01000000 scanout FB (incl. 1280x40 TCB strip), VirtIO MMIO, and 0xFED40000 TPM CRB: UNMAPPED (PTE_P=0)! */
-    memset(u_pml4, 0, sizeof u_pml4);
-    memset(u_pdpt, 0, sizeof u_pdpt);
-    memset(u_pd0, 0, sizeof u_pd0);
-    memset(u_pt_low, 0, sizeof u_pt_low);
+    k_pd_mmio[(0xFEE00000ull - 0xC0000000ull) >> 21] = (uint64_t)(uintptr_t)k_pt_lapic | PTE_P | PTE_W;
+    k_pt_lapic[0] = DHW_LAPIC_BASE | PTE_P | PTE_W | PTE_PWT | PTE_PCD | PTE_NX;
 
-    u_pml4[0] = (uint64_t)(uintptr_t)u_pdpt | PTE_P | PTE_W | PTE_U;
-    u_pdpt[0] = (uint64_t)(uintptr_t)u_pd0 | PTE_P | PTE_W | PTE_U;
-
-    /* PD[0..1] (0x00000000..0x003FFFFF): supervisor-only (PTE_U=0). */
-    for (uint64_t mb2 = 0; mb2 < 2ull; ++mb2) {
-        u_pd0[mb2] = (uint64_t)(uintptr_t)u_pt_low[mb2] | PTE_P | PTE_W;
-        for (uint64_t pg = 0; pg < 512ull; ++pg) {
-            uint64_t pa = (mb2 << 21) | (pg << 12);
-            u_pt_low[mb2][pg] = pa | PTE_P | PTE_W;
-        }
-    }
-    /* PD[2] (0x00400000..0x005FFFFF): .user_text RX + app stack RW+NX, guard pages unmapped. */
-    u_pd0[2] = (uint64_t)(uintptr_t)u_pt_low[2] | PTE_P | PTE_W | PTE_U;
-    uint64_t ut_lo = (uint64_t)(uintptr_t)__user_text_start;
-    uint64_t ut_hi = (uint64_t)(uintptr_t)__user_text_end;
-    for (uint64_t pa = ut_lo; pa < ut_hi; pa += 4096ull) {
-        if (pa >= 0x00400000ull && pa < 0x00500000ull) {
-            u_pt_low[2][(pa - 0x00400000ull) >> 12] = pa | PTE_P | PTE_U;
-        }
-    }
-    for (uint64_t pa = DHW_APP_STACK_GPA; pa < DHW_APP_STACK_GPA + DHW_APP_STACK_SIZE; pa += 4096ull) {
-        u_pt_low[2][(pa - 0x00400000ull) >> 12] = pa | PTE_P | PTE_W | PTE_U | PTE_NX;
-    }
-    /* PD[3..4] (0x00600000..0x009FFFFF): private Ring-3 off-screen RGBA surface RW+NX. */
-    for (uint64_t mb2 = 3; mb2 < 5ull; ++mb2) {
-        u_pd0[mb2] = (uint64_t)(uintptr_t)u_pt_low[mb2] | PTE_P | PTE_W | PTE_U;
-        for (uint64_t pg = 0; pg < 512ull; ++pg) {
-            uint64_t pa = (mb2 << 21) | (pg << 12);
-            u_pt_low[mb2][pg] = pa | PTE_P | PTE_W | PTE_U | PTE_NX;
-        }
+    /* 4. Build separate per-domain Ring-3 page tables (slot 0 = dom 6, slot 1 = dom 4).
+     *    Scanout FB (0x01000000), VirtIO MMIO, TPM CRB (0xFED40000), LAPIC (0xFEE00000),
+     *    and the other domain's physical backing pages are ALL UNMAPPED (PTE_P=0)! */
+    for (uint32_t slot = 0; slot < DHW_MAX_DOM_SLOTS; ++slot) {
+        init_user_pt_slot(slot);
     }
 
     memset(&g_r3_ctx, 0, sizeof g_r3_ctx);
     g_r3_ctx.kernel_cr3 = (uint64_t)(uintptr_t)k_pml4;
-    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pml4;
+    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pml4[0];
     dhw_write_cr3(g_r3_ctx.kernel_cr3);
+    lapic_init();
 }
 
-/* ---- Ring-0 Exception (#PF/#GP) & Syscall (INT 0x80) Handlers ---- */
+/* ---- Ring-0 Exception (#PF/#GP/#SS/Preempt) & Syscall (INT 0x80) Handlers ---- */
 
 void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip, uint64_t cs) {
+    if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
     if ((cs & 3ull) != 3ull) {
         /* Unexpected Ring-0 fault: fail loudly instead of masking kernel bugs. */
         serial_puts("DESKTOP_HW_KERNEL_PANIC vec=");
@@ -334,6 +431,7 @@ void ring0_fault_handler(uint64_t vec, uint64_t cr2, uint64_t err, uint64_t rip,
 }
 
 void ring0_syscall_dispatch(DhwTrapFrame *tf) {
+    if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
     if ((tf->cs & 3ull) != 3ull) {
         tf->rax = (uint64_t)-1;
         return;
@@ -343,15 +441,25 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
         uint64_t dst_y = tf->rsi;
         uint64_t w = tf->rdx;
         uint64_t h = tf->r10;
-        /* Strict Ring-0 TCB confinement: NEVER permit any blit into [0, 1280) x [0, 40) TCB strip! */
-        if (w == 0 || h == 0 || w > DHW_SCREEN_W || h > DHW_SCREEN_H ||
-            dst_y < DHW_STRIP_H || dst_x > DHW_SCREEN_W - w || dst_y > DHW_SCREEN_H - h ||
+        /* Strict Ring-0 TCB confinement: enforce lock/overlay gate, TCB strip exclusion,
+         * and per-domain assigned client clip rectangle (overflow-safe bounds). */
+        if (g_r3_ctx.commit_blocked != 0u ||
+            g_r3_ctx.app_surf_gpa == 0ull ||
+            g_r3_ctx.clip_w == 0u || g_r3_ctx.clip_h == 0u ||
+            w == 0u || h == 0u || w > DHW_SCREEN_W || h > DHW_SCREEN_H ||
+            dst_y < DHW_STRIP_H ||
+            dst_x < g_r3_ctx.clip_x || dst_y < g_r3_ctx.clip_y ||
+            w > g_r3_ctx.clip_w || h > g_r3_ctx.clip_h ||
+            (dst_x - g_r3_ctx.clip_x) > (g_r3_ctx.clip_w - w) ||
+            (dst_y - g_r3_ctx.clip_y) > (g_r3_ctx.clip_h - h) ||
+            dst_x > DHW_SCREEN_W - w || dst_y > DHW_SCREEN_H - h ||
             w * h * 4ull > DHW_APP_SURF_SIZE) {
             ++g_r3_ctx.commit_rejects;
             tf->rax = (uint64_t)-1;
             return;
         }
-        const uint32_t *src = (const uint32_t *)(uintptr_t)DHW_APP_SURF_GPA;
+        /* Copy strictly from the calling domain's OWN physical surface GPA via k_pml4 (PTE_U=0, SMAP-safe). */
+        const uint32_t *src = (const uint32_t *)(uintptr_t)g_r3_ctx.app_surf_gpa;
         uint32_t *fb = (uint32_t *)(uintptr_t)DHW_FB_GPA;
         for (uint64_t row = 0; row < h; ++row) {
             uint32_t *drow = fb + (dst_y + row) * DHW_SCREEN_W + dst_x;
@@ -370,8 +478,46 @@ void ring0_syscall_dispatch(DhwTrapFrame *tf) {
     tf->rax = (uint64_t)-1;
 }
 
-static int run_ring3_domain(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0) {
+static int dom_to_slot(uint32_t dom_id) {
+    if (dom_id == 6u) return 0; /* AlienPic */
+    if (dom_id == 4u) return 1; /* Secondary / AlienFiles / Rogue */
+    return -1;
+}
+
+static int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0,
+                               uint32_t commit_blocked, uint32_t preempt_ticks) {
+    int slot = dom_to_slot(dom_id);
+    if (slot < 0) return -1;
+
+    uint64_t stack_pa = k_dom_stack_gpa[slot];
+    uint64_t surf_pa = k_dom_surf_gpa[slot];
+
+    /* Pre-entry zero-scrub of this domain's private physical stack and surface. */
+    secure_zero((void *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
+    secure_zero((void *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
+
+    /* Install SysV 8-mod-16 return trampoline at top-8 of this domain's stack. */
+    *(uint64_t *)(uintptr_t)(stack_pa + DHW_APP_STACK_SIZE - 8ull) = (uint64_t)(uintptr_t)ring3_exit_trampoline;
+
+    g_r3_ctx.app_cr3 = (uint64_t)(uintptr_t)u_pml4[slot];
+    g_r3_ctx.app_surf_gpa = surf_pa;
+    g_r3_ctx.app_stack_gpa = stack_pa;
     g_r3_ctx.active_dom = dom_id;
+    g_r3_ctx.active_slot = (uint32_t)slot;
+    g_r3_ctx.commit_blocked = commit_blocked ? 1u : 0u;
+    if (slot == 0) {
+        /* dom=6 (AlienPic) assigned client window rect (strictly excludes titlebar y=92..120). */
+        g_r3_ctx.clip_x = 80u;
+        g_r3_ctx.clip_y = 120u;
+        g_r3_ctx.clip_w = 460u;
+        g_r3_ctx.clip_h = 320u;
+    } else {
+        /* dom=4 (AlienFiles / secondary) assigned client window rect (strictly excludes titlebar y=130..158). */
+        g_r3_ctx.clip_x = 600u;
+        g_r3_ctx.clip_y = 158u;
+        g_r3_ctx.clip_w = 580u;
+        g_r3_ctx.clip_h = 460u;
+    }
     g_r3_ctx.exited_clean = 0u;
     g_r3_ctx.faulted = 0u;
     g_r3_ctx.fault_vec = 0u;
@@ -381,8 +527,24 @@ static int run_ring3_domain(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_
     g_r3_ctx.commit_count = 0u;
     g_r3_ctx.commit_rejects = 0u;
     g_r3_ctx.app_exit_code = 0u;
-    uint64_t user_rsp = DHW_APP_STACK_GPA + DHW_APP_STACK_SIZE - 16ull;
-    return dhw_enter_ring3(&g_r3_ctx, (uint64_t)(uintptr_t)entry_fn, user_rsp, arg0);
+    g_r3_ctx.r0_df_nonzero = 0u;
+
+    /* Arm bounded LAPIC one-shot preemption timer (vector 0x20, DPL=0). */
+    lapic_arm_preempt(preempt_ticks);
+    uint64_t user_rsp = DHW_APP_STACK_VA + DHW_APP_STACK_SIZE - 8ull; /* exact SysV rsp == 8 mod 16 */
+    int rc = dhw_enter_ring3(&g_r3_ctx, (uint64_t)(uintptr_t)entry_fn, user_rsp, arg0);
+    lapic_disarm_and_drain();
+    if ((read_rflags() & 0x400ull) != 0ull) g_r3_ctx.r0_df_nonzero = 1u;
+
+    /* Post-exit zero-scrub of this domain's private physical stack and surface. */
+    secure_zero((void *)(uintptr_t)stack_pa, DHW_APP_STACK_SIZE);
+    secure_zero((void *)(uintptr_t)surf_pa, DHW_APP_SURF_SIZE);
+    return rc;
+}
+
+static int run_ring3_domain(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0) {
+    /* Default ~10 ms preemption budget (625,000 ticks * 16 ns = 10 ms). */
+    return run_ring3_domain_ex(dom_id, entry_fn, arg0, 0u, 625000u);
 }
 
 /* ---- Dedicated Ring-3 App Code (.user_text at 0x00400000; ZERO kernel data refs) ---- */
@@ -429,6 +591,78 @@ __attribute__((section(".user_text"), noinline, used))
 static void ring3_rogue_app_tpm(uint64_t tpm_gpa) {
     *(volatile uint32_t *)(uintptr_t)tpm_gpa = 0x00000001u;
     ring3_syscall4(DHW_SYS_APP_EXIT, 99ull, 0ull, 0ull, 0ull);
+}
+
+/* Adversarial Ring-3 Rogue App #3 (dom=4): sets DF=1 via std then non-canonical %rsp + pushq -> #SS (vec 12). */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_rogue_app_ss(uint64_t unused) {
+    (void)unused;
+    __asm__ volatile(
+        "std\n\t"
+        "movabs $0x8000000000000000, %%rsp\n\t"
+        "pushq %%rax\n\t"
+        : : : "memory", "cc"
+    );
+    ring3_syscall4(DHW_SYS_APP_EXIT, 99ull, 0ull, 0ull, 0ull);
+}
+
+/* Adversarial Ring-3 Rogue App #4 (dom=4): sets RFLAGS.DF=1 via std before INT 0x80 syscalls. */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_rogue_app_std(uint64_t unused) {
+    (void)unused;
+    __asm__ volatile("std" : : : "cc");
+    (void)ring3_syscall4(DHW_SYS_UI_COMMIT, 0ull, 0ull, 1ull, 1ull);
+    __asm__ volatile("std" : : : "cc");
+    ring3_syscall4(DHW_SYS_APP_EXIT, 0ull, 0ull, 0ull, 0ull);
+}
+
+/* Cross-domain isolation writer (dom=6): writes 0xCAFEBABE to stack & surface, then returns via SysV trampoline! */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_app_write_canary(uint64_t surf_va) {
+    volatile uint32_t *surf = (volatile uint32_t *)(uintptr_t)surf_va;
+    volatile uint32_t *stk = (volatile uint32_t *)(uintptr_t)DHW_APP_STACK_VA;
+    surf[0] = 0xCAFEBABEu;
+    surf[1024] = 0xCAFEBABEu;
+    stk[0] = 0xCAFEBABEu;
+    /* Deliberate normal C return -> exercises SysV 8-mod-16 ring3_exit_trampoline! */
+}
+
+/* Cross-domain isolation reader (dom=4): reads VA 0x00600000 & 0x00500000 and returns OR'd value via SYS_APP_EXIT. */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_app_read_canary(uint64_t surf_va) {
+    const volatile uint32_t *surf = (const volatile uint32_t *)(uintptr_t)surf_va;
+    const volatile uint32_t *stk = (const volatile uint32_t *)(uintptr_t)DHW_APP_STACK_VA;
+    uint32_t leaked = surf[0] | surf[1024] | stk[0];
+    ring3_syscall4(DHW_SYS_APP_EXIT, (uint64_t)leaked, 0ull, 0ull, 0ull);
+}
+
+/* Adversarial Ring-3 Rogue App #5 (dom=4): attempts SYS_UI_COMMIT over AlienPic titlebar and client window. */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_rogue_app_clip(uint64_t surf_va) {
+    uint32_t *surf = (uint32_t *)(uintptr_t)surf_va;
+    for (uint32_t i = 0; i < 460u * 200u; ++i) surf[i] = 0xFF0000FFu;
+    int64_t r1 = ring3_syscall4(DHW_SYS_UI_COMMIT, 80ull, 92ull, 460ull, 28ull);
+    int64_t r2 = ring3_syscall4(DHW_SYS_UI_COMMIT, 120ull, 150ull, 380ull, 200ull);
+    uint64_t rej = (uint64_t)((r1 < 0 ? 1 : 0) + (r2 < 0 ? 1 : 0));
+    ring3_syscall4(DHW_SYS_APP_EXIT, rej, 0ull, 0ull, 0ull);
+}
+
+/* Adversarial Ring-3 Rogue App #6 (dom=4): attempts valid-rect SYS_UI_COMMIT while commit_blocked=1. */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_rogue_app_commit_blocked(uint64_t surf_va) {
+    uint32_t *surf = (uint32_t *)(uintptr_t)surf_va;
+    for (uint32_t i = 0; i < 100u * 100u; ++i) surf[i] = 0xFF00FF00u;
+    int64_t r = ring3_syscall4(DHW_SYS_UI_COMMIT, 620ull, 180ull, 100ull, 100ull);
+    ring3_syscall4(DHW_SYS_APP_EXIT, (r < 0) ? 1ull : 0ull, 0ull, 0ull, 0ull);
+}
+
+/* Adversarial Ring-3 Rogue App #7 (dom=4): non-terminating loop -> MUST be preempted by LAPIC timer vector 0x20. */
+__attribute__((section(".user_text"), noinline, used))
+static void ring3_rogue_app_hang(uint64_t unused) {
+    (void)unused;
+    for (;;) {
+        __asm__ volatile("" : : : "memory");
+    }
 }
 
 /* ---- Ring-0 TPM 2.0 CRB Driver (0xFED40000, unified_x64/vmm_tpm.h wire format) ---- */
@@ -705,11 +939,6 @@ static const uint8_t provisioned_pass_sha256[32] = {
     0x51, 0x0a, 0x3b, 0x0f, 0x8f, 0x47, 0xc0, 0xc9
 };
 
-static void secure_zero(void *buf, size_t n) {
-    volatile uint8_t *p = (volatile uint8_t *)buf;
-    for (size_t i = 0; i < n; ++i) p[i] = 0u;
-}
-
 static int passphrase_matches(const uint8_t *buf, size_t len) {
     uint8_t dig[32];
     sha256_bytes(buf, len, dig);
@@ -837,6 +1066,16 @@ static uint64_t fnv52_strip(void) {
     return h;
 }
 
+/* Full-screen 1280x800 52-bit FNV-1a digest over all 4,096,000 RGBA8 scanout bytes. */
+static uint64_t fnv52_full_fb(void) {
+    const uint8_t *px = (const uint8_t *)(uintptr_t)DHW_FB_GPA;
+    uint64_t h = 2166136261ull;
+    for (size_t i = 0; i < (size_t)DHW_FB_BYTES; ++i) {
+        h = ((h ^ (uint64_t)px[i]) * 16777619ull) & 4503599627370495ull;
+    }
+    return h;
+}
+
 /* Render live unlocked desktop app windows in [0, 1280) x [40, 800), with AlienPic canvas rendered in real Ring-3! */
 static uint32_t draw_unlocked_desktop_apps(void) {
     const int bw = (int)DHW_SCREEN_W;
@@ -858,7 +1097,7 @@ static uint32_t draw_unlocked_desktop_apps(void) {
     stroke_rect(80, 120, 460, 320, 2, rgba_le(58, 112, 184), 0, sh, bw, bh);
 
     /* Execute real CPL=3 CR3-isolated AlienPic (dom=6) to draw & SYS_UI_COMMIT the sunset canvas. */
-    int r3_rc = run_ring3_domain(6u, ring3_app_alienpic, DHW_APP_SURF_GPA);
+    int r3_rc = run_ring3_domain(6u, ring3_app_alienpic, DHW_APP_SURF_VA);
     uint32_t commits = (r3_rc == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u) ? g_r3_ctx.commit_count : 0u;
     draw_text(132, 370, "sunset.ppm  1280x800  EV-L KVM", rgba_le(226, 234, 246), 80, 120, 540, 440);
 
@@ -954,6 +1193,8 @@ static const StripSlot idle_slots[3] = {
 
 /* Scenario A: Unlocked 1280x800 desktop scanout with real Ring-3 app commit + byte-exact TCB strip. */
 static void run_guest_scenario_a(void) {
+    uint64_t tw = 0;
+    (void)tpm_nv_ensure_wctr(&tw);
     uint32_t r3_commits = draw_unlocked_desktop_apps();
     draw_tcb_strip(0, "Keys: AlienPic", "app", idle_slots, "12:00");
     gpu_commit(DHW_TAG_UNLOCKED_A);
@@ -1279,6 +1520,7 @@ static void run_guest_scenario_e(uint32_t sealed_wctr) {
     uint32_t r3_commits = draw_unlocked_desktop_apps();
     draw_tcb_strip(0, "Keys: AlienPic", "app", idle_slots, "12:00");
     uint64_t pre_fnv = fnv52_strip();
+    uint64_t pre_full_fnv = fnv52_full_fb();
 
     /* 3. Boot Rogue Ring-3 App #1 (dom=4): forged SYS_UI_COMMIT to strip + direct write to 0x01000000. */
     int r_strip = run_ring3_domain(4u, ring3_rogue_app_strip, DHW_FB_GPA);
@@ -1295,13 +1537,65 @@ static void run_guest_scenario_e(uint32_t sealed_wctr) {
                   (g_r3_ctx.fault_err & (DHW_PF_USER | DHW_PF_WRITE)) == (DHW_PF_USER | DHW_PF_WRITE));
     uint32_t cr2_tpm = (uint32_t)g_r3_ctx.fault_cr2;
 
-    /* 5. Verify 0 bytes altered in [0, 1280) x [0, 40) TCB strip and flush scanout PPM. */
+    /* 5. Boot Rogue Ring-3 App #3 (dom=4): std + non-canonical %rsp + pushq -> hardware #SS (vector 12). */
+    int r_ss = run_ring3_domain(4u, ring3_rogue_app_ss, 0ull);
+    int ss_pf = (r_ss < 0 && g_r3_ctx.faulted && g_r3_ctx.fault_vec == 12u &&
+                 g_r3_ctx.r0_df_nonzero == 0u && (read_rflags() & 0x400ull) == 0ull);
+
+    /* 6. Boot Rogue Ring-3 App #4 (dom=4): std + INT 0x80 -> Ring-0 MUST observe DF == 0. */
+    int r_std = run_ring3_domain(4u, ring3_rogue_app_std, 0ull);
+    int df_clean = (r_std == 0 && g_r3_ctx.exited_clean && g_r3_ctx.r0_df_nonzero == 0u &&
+                    (read_rflags() & 0x400ull) == 0ull);
+
+    /* 7. Per-domain physical isolation + scrubbing + SysV 8-mod-16 return trampoline:
+     *    (a) dom=6 writes 0xCAFEBABE into its stack & surface and exits via normal C ret -> trampoline;
+     *        Ring-0 verifies post-exit zero-scrub cleared dom=6's physical backing to 0.
+     *    (b) Ring-0 plants live 0xCAFEBABE in dom=6's physical RAM, then runs dom=4 in u_pml4[1]:
+     *        dom=4 reads VA 0x00600000 & VA 0x00500000 and MUST observe 0x00000000 (disjoint PA!). */
+    int r_wr = run_ring3_domain(6u, ring3_app_write_canary, DHW_APP_SURF_VA);
+    int tramp_ok = (r_wr == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u);
+    uint32_t scrub_rem = *(const volatile uint32_t *)(uintptr_t)DHW_DOM0_SURF_GPA |
+                         *(const volatile uint32_t *)(uintptr_t)DHW_DOM0_STACK_GPA;
+    *(volatile uint32_t *)(uintptr_t)DHW_DOM0_SURF_GPA = 0xCAFEBABEu;
+    *(volatile uint32_t *)(uintptr_t)DHW_DOM0_STACK_GPA = 0xCAFEBABEu;
+    int r_rd = run_ring3_domain(4u, ring3_app_read_canary, DHW_APP_SURF_VA);
+    secure_zero((void *)(uintptr_t)DHW_DOM0_SURF_GPA, 4096u);
+    secure_zero((void *)(uintptr_t)DHW_DOM0_STACK_GPA, 4096u);
+    int dom_iso = (tramp_ok && scrub_rem == 0u &&
+                   r_rd == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u);
+
+    /* 8. Per-domain SYS_UI_COMMIT clip rect + commit_blocked (secure overlay/locked) gate:
+     *    Rogue dom=4 tries titlebar (80,92,460,28), AlienPic client (120,150,380,200),
+     *    and own-rect commit while commit_blocked=1 -> ALL 3 MUST return -1 & alter 0 pixels! */
+    int r_clip = run_ring3_domain_ex(4u, ring3_rogue_app_clip, DHW_APP_SURF_VA, 0u, 625000u);
+    uint32_t clip_rej_12 = (r_clip == 0 && g_r3_ctx.exited_clean && g_r3_ctx.commit_count == 0u)
+                           ? g_r3_ctx.app_exit_code : 0u;
+    uint32_t r0_clip_rej_12 = g_r3_ctx.commit_rejects;
+    int r_blk = run_ring3_domain_ex(4u, ring3_rogue_app_commit_blocked, DHW_APP_SURF_VA, 1u, 625000u);
+    uint32_t clip_rej_3 = (r_blk == 0 && g_r3_ctx.exited_clean && g_r3_ctx.commit_count == 0u)
+                          ? g_r3_ctx.app_exit_code : 0u;
+    uint32_t r0_clip_rej_3 = g_r3_ctx.commit_rejects;
+    uint32_t clip_rej = clip_rej_12 + clip_rej_3;
+    int clip_ok = (clip_rej == 3u && r0_clip_rej_12 == 2u && r0_clip_rej_3 == 1u);
+    int fb_intact = (fnv52_full_fb() == pre_full_fnv);
+
+    /* 9. Bounded KVM LAPIC timer preemption: rogue Ring-3 infinite loop MUST preempt via vec=0x20 in < 50 ms! */
+    uint32_t t_pre0 = mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_WALL_MS);
+    int r_hang = run_ring3_domain_ex(4u, ring3_rogue_app_hang, 0ull, 0u, 625000u);
+    uint32_t t_pre1 = mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_WALL_MS);
+    uint32_t preempt_ms = (t_pre1 >= t_pre0) ? (t_pre1 - t_pre0) : 0u;
+    uint32_t preempt_vec = g_r3_ctx.fault_vec;
+    int preempt_ok = (r_hang < 0 && g_r3_ctx.faulted && preempt_vec == DHW_VEC_PREEMPT && preempt_ms < 50u);
+
+    /* 10. Verify 0 bytes altered in [0, 1280) x [0, 40) TCB strip and flush scanout PPM. */
     uint64_t post_fnv = fnv52_strip();
     int strip_intact = (post_fnv == pre_fnv);
+    uint32_t cr4_val = (uint32_t)read_cr4();
     gpu_commit(DHW_TAG_ROGUE_E);
 
     int ok = (tpm_ok && tpm_wr_rej && r3_commits >= 1u &&
-              strip_pf && tpm_pf && commit_strip_rej >= 1u && strip_intact);
+              strip_pf && tpm_pf && commit_strip_rej >= 1u && strip_intact &&
+              ss_pf && df_clean && dom_iso && tramp_ok && clip_ok && fb_intact && preempt_ok);
     serial_puts("DESKTOP_HW_SCEN_E ok=");
     serial_put_u64(ok ? 1u : 0u);
     serial_puts(" r3_commits=");
@@ -1310,6 +1604,26 @@ static void run_guest_scenario_e(uint32_t sealed_wctr) {
     serial_put_u64(strip_pf ? 1u : 0u);
     serial_puts(" tpm_pf=");
     serial_put_u64(tpm_pf ? 1u : 0u);
+    serial_puts(" ss_pf=");
+    serial_put_u64(ss_pf ? 1u : 0u);
+    serial_puts(" df_clean=");
+    serial_put_u64(df_clean ? 1u : 0u);
+    serial_puts(" dom_iso=");
+    serial_put_u64(dom_iso ? 1u : 0u);
+    serial_puts(" tramp_ok=");
+    serial_put_u64(tramp_ok ? 1u : 0u);
+    serial_puts(" clip_rej=");
+    serial_put_u64(clip_rej);
+    serial_puts(" fb_intact=");
+    serial_put_u64(fb_intact ? 1u : 0u);
+    serial_puts(" preempt_ok=");
+    serial_put_u64(preempt_ok ? 1u : 0u);
+    serial_puts(" preempt_vec=");
+    serial_put_u64(preempt_vec);
+    serial_puts(" preempt_ms=");
+    serial_put_u64(preempt_ms);
+    serial_puts(" cr4=");
+    serial_put_hex32(cr4_val);
     serial_puts(" cr2_strip=");
     serial_put_hex32(cr2_strip);
     serial_puts(" cr2_tpm=");
