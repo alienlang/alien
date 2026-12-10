@@ -604,6 +604,9 @@ def main() -> int:
     parser.add_argument("--base-port", type=int, default=30910)
     parser.add_argument("--alien-tmax", type=int, default=128)
     parser.add_argument("--alien-chunk", type=int, default=128)
+    parser.add_argument("--alien-mix-budget", type=int, default=64)
+    parser.add_argument("--alien-pf-mode", default="wlrpf")
+    parser.add_argument("--alien-pf-win", type=int, default=12)
     parser.add_argument("--alien-no-dense-prefill", action="store_true")
     parser.add_argument("--vllm-max-batched-tokens", type=int, default=2048)
     parser.add_argument("--sglang-chunked-prefill-size", type=int, default=2048)
@@ -658,6 +661,9 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             "--nblocks", "2048",
             "--tmax", str(args.alien_tmax),
             "--chunk", str(args.alien_chunk),
+            "--mix-budget", str(args.alien_mix_budget),
+            "--pf-mode", args.alien_pf_mode,
+            "--pf-win", str(args.alien_pf_win),
             "--stop-file", stop_file,
         ]
         if not dense_prefill_on:
@@ -666,7 +672,9 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
         launch_flags["alien_ml"] = [
             "--max-seqs 64", "--max-ctx 4096", "--nblocks 2048",
             f"--tmax {args.alien_tmax}", f"--chunk {args.alien_chunk}",
-            "scheduler=mixed-decode-first-chunked-prefill",
+            f"--mix-budget {args.alien_mix_budget}",
+            f"--pf-mode {args.alien_pf_mode}", f"--pf-win {args.alien_pf_win}",
+            "scheduler=adaptive-decode-first-chunked-prefill",
             "prefix-cache=on",
             f"dense_prefill_bf16_cache={'on' if dense_prefill_on else 'off'}",
             f"graphs=bucketed({bkts})",

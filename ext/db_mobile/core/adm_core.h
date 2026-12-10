@@ -68,9 +68,19 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
                     AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len);
+int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t write_req_len,
+                         int32_t explicit_flush, uint8_t *resp_buf, size_t resp_cap,
+                         size_t *out_resp_len);
+int32_t adm_db_flush(AdmDbHandle *h, uint64_t *out_flushed_lsn);
+int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap,
+                                   size_t *out_resp_len);
+int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len,
+                                 uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);
 int32_t adm_db_close(AdmDbHandle *h);
+int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn,
+                               int32_t *out_had_loss);
 int32_t adm_db_destroy(AdmShell *shell, const char *db_name);
 /* Return compiled profile level (0=local, 1=core, 2=search, 3=full), or -1 on invalid shell. */
 int32_t adm_db_profile_level(const AdmShell *shell);

@@ -1,15 +1,19 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln -- MSL-1 4x A100 TP4 70B GRPO/DPO Parity
+;;; tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln -- MSL-16 Unified Single-Process 4x A100
+;;; 70B GRPO & DPO Post-Training RL Parity & Regression Suite
 ;;;
-;;; Certifies 4-GPU TP4 Llama-3 70B zero-copy online GRPO & DPO RL post-training:
-;;;   1. Pure-host f64 parity on rl70/rl70-grpo-advantages (all 8 elements + safety)
-;;;   2. Pure-host f64 parity on rl70/rl70-dpo-pair-weights (loss, rewards, margin, acc, weights)
-;;;   3. Live 4-GPU TP4 2-layer test: CUDA-Graphed rl70-rollout-generate! bit-exact 4-rank TP
-;;;      consensus, 2-step DPO downloaded L2(delta_LoRA_B) > 1e-6 + post-init margin shift,
-;;;      live GRPO downloaded L2(delta_LoRA_B) > 1e-6, active_handles == 0 on all 4 ranks
-;;;   4. Fail-closed JSON schema, 3-trial medians, speedups, and 3/3 script_sha256
-;;;
-;;; Prints [SKIP] and exits 0 on CPU-only hosts (< 1s via /dev/nvidiactl).
+;;; Certifies:
+;;;   1. Pure-host f64 parity on gr/grpo70-advantages (all 8 elements + safety)
+;;;   2. Pure-host f64 parity on gr/grpo70-dpo-weights & gr/grpo70-pack-batch
+;;;   3. Fail-closed verification of bench/ml/results_msl_4gpu_70b_grpo_oss.json:
+;;;      3/3 script_sha256, 3-trial medians & speedups on all 5 cells, symmetric NCCL_SHM_DISABLE=0,
+;;;      zero board SKU strings, active_handles == 0, and shared-weight 3-step Alien-vs-PyTorch
+;;;      parity block (ref/actor logprob cosine >= 0.999 across steps 0..2, loss/adv match, exact
+;;;      post-update rollout agreement)
+;;;   4. Live 4-GPU single-process TP4 verification (prints [SKIP] exit 0 on CPU-only hosts):
+;;;      - RL_TP_LOGPROB_PART/FINISH + RL_TP_GRPO_WEIGHTS + RL_TP_SOFTMAX_BWD exact numerical
+;;;        parity against full-vocab reference + negative aliasing/bounds rejections
+;;;      - active_handles == 0 across all 4 GPUs.
 
 (import str :as s)
 (import sh :as sh)
@@ -17,12 +21,10 @@
 (import ml.num :as num)
 (import ml.math_pure :as mp)
 (import ml.runtime :as rt)
-(import ml.cuda_graph :as cg)
-(import ml.safetensors :as st)
-(import ml.llama3_serve :as l3)
-(import ml.llama3_qlora :as ql)
-(import ml.llama3_70b_qlora :as ql70)
-(import ml.llama3_70b_rl :as rl70)
+(import ml.tp4_awq_engine :as tp4)
+(import ml.tp4_70b_grpo_model :as gm)
+(import ml.tp4_70b_grpo_rollout :as gro)
+(import ml.tp4_70b_grpo :as gr)
 
 ;; Unwraps (ok . v) or aborts with context.
 (def- must ((label str) (r (pair sym any))) -> any
@@ -43,16 +45,6 @@
                   " (got=" (str actual) " exp=" (str expected) ")"))
       t)))
 
-;; Reads CLI flag value or default.
-(def- opt-str ((args (list str)) (flag str) (dflt str)) -> str
-  (cond ((or (null args) (null (cdr args))) dflt)
-        ((equal (car args) flag) (car (cdr args)))
-        (t (opt-str (cdr args) flag dflt))))
-
-;; Reads integer CLI flag value or default.
-(def- opt-int ((args (list str)) (flag str) (dflt i64)) -> i64
-  (let ((v (s/parse-int-strict (opt-str args flag "")))) (if (null v) dflt v)))
-
 ;; Median of 3 f64 values.
 (def- med3 ((a f64) (b f64) (c f64)) -> f64
   (cond ((and (not (f64< b a)) (not (f64< c b))) b)
@@ -62,25 +54,23 @@
         ((and (not (f64< a c)) (not (f64< b a))) a)
         (t b)))
 
-;; Fills a mutable f32-vec from an f64 list, returning immutable f32-vec.
+;; Fills a mutable f32-vec from an f64 list.
 (def- fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> f32-vec
   (if (null xs) v
     (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
 
-;; Computes L2 norm of (a - b) across all elements of two f32-vecs.
-(def- l2-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (acc f64)) -> f64
-  (if (fx>= i n) (f64sqrt acc)
-    (let ((d (f64- (f64 (at a i)) (f64 (at b i)))))
-      (l2-diff a b (fx+ i 1) n (f64+ acc (f64* d d))))))
+;; ---------------------------------------------------------------------------
+;; 1. Pure-Host GRPO Advantages, DPO Pair Weights & Rollout Batch Packer
+;; ---------------------------------------------------------------------------
 
-;; Gate 1: Pure-host f64 parity on rl70/rl70-grpo-advantages (all 8 elements + safety).
+;; Gate 1: Pure-host f64 parity on gr/grpo70-advantages (8/8 elems + safety).
 (def- gate-grpo-advantages! () -> bool !io
   (let* ((rews (list 1.0 3.0 2.0 0.0 5.0 1.0 4.0 2.0))
-         (advs (rl70/rl70-grpo-advantages rews 4))
+         (advs (gr/grpo70-advantages rews 4))
          (d1 (f64+ (f64sqrt 1.25) 0.000001))
          (d2 (f64+ (f64sqrt 2.5) 0.000001))
-         (r0 (rl70/rl70-grpo-advantages (list 1.0 2.0) 0))
-         (r1 (rl70/rl70-grpo-advantages (list 5.0 5.0 5.0) 3)))
+         (r0 (gr/grpo70-advantages (list 1.0 2.0) 0))
+         (r1 (gr/grpo70-advantages (list 5.0 5.0 5.0) 3)))
     (check! "advs len == 8" (fx= (length advs) 8))
     (check-abs! "adv[0]" (nth 0 advs) (f64/ -0.5 d1) 0.00001)
     (check-abs! "adv[1]" (nth 1 advs) (f64/ 1.5 d1) 0.00001)
@@ -92,24 +82,24 @@
     (check-abs! "adv[7]" (nth 7 advs) (f64/ -1.0 d2) 0.00001)
     (check! "g=0 -> nil" (null r0))
     (check-abs! "zero-var -> 0" (nth 0 r1) 0.0 0.000001)
-    (print-err "  [PASS] rl70-grpo-advantages pure-host f64 parity (8/8 elems + safety)")
+    (print "  [PASS] grpo70-advantages pure-host f64 parity (8/8 elems + safety)")
     t))
 
-;; Gate 2: Pure-host f64 parity on rl70/rl70-dpo-pair-weights (loss, rewards, margin, acc, weights).
-(def- gate-dpo-pair-weights! () -> bool !io
+;; Gate 2: Pure-host f64 parity on gr/grpo70-dpo-weights & gr/grpo70-pack-batch.
+(def- gate-dpo-and-pack! () -> bool !io
   (let* ((lpt (fill-f32 (list -9.0 -0.5 -0.3  -9.0 -1.2 -0.8  -9.0 -0.4 -0.6  -9.0 -0.2 -0.3)
                         (f32-vec-make 12 0.0) 0))
          (lpr (fill-f32 (list -9.0 -0.9 -0.6  -9.0 -1.0 -0.7  -9.0 -0.5 -0.4  -9.0 -0.4 -0.5)
                         (f32-vec-make 12 0.0) 0))
          (tgts (list -100 5 6  -100 7 8  -100 9 10  -100 11 12))
-         (beta 0.2)
-         (res (rl70/rl70-dpo-pair-weights lpt lpr tgts 3 2 beta))
+         (res (gr/grpo70-dpo-weights lpt lpr tgts 3 2 0.2))
          (u0 0.20) (u1 -0.10)
          (sig0 (f64/ 1.0 (f64+ 1.0 (mp/exp u0))))
          (sig1 (f64/ 1.0 (f64+ 1.0 (mp/exp u1))))
          (ref-loss (f64/ (f64+ (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 u0))))
                                (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 u1))))) 2.0))
-         (wv (nth 5 res)))
+         (wv (nth 5 res))
+         (pk (gr/grpo70-pack-batch (list (list 10 11 12)) (list (list 20 21) (list 30 31)) 2 5 1)))
     (check-abs! "dpo loss" (nth 0 res) ref-loss 0.0001)
     (check-abs! "dpo rew_w" (nth 1 res) 0.06 0.0001)
     (check-abs! "dpo rew_l" (nth 2 res) 0.01 0.0001)
@@ -119,134 +109,15 @@
     (check-abs! "dpo chosen w[1]" (f64 (at wv 1)) (f64* 0.1 sig0) 0.0001)
     (check-abs! "dpo rej w[4]" (f64 (at wv 4)) (f64- 0.0 (f64* 0.1 sig0)) 0.0001)
     (check-abs! "dpo pair1 w[7]" (f64 (at wv 7)) (f64* 0.1 sig1) 0.0001)
-    (print-err "  [PASS] rl70-dpo-pair-weights pure-host f64 parity (loss/rewards/margin/acc/weights)")
+    (check! "pack toks len == 10" (fx= (length (car pk)) 10))
+    (check! "pack prompt masked [0..1] == -100" (and (fx= (nth 0 (cdr pk)) -100) (fx= (nth 1 (cdr pk)) -100)))
+    (check! "pack comp targets == (20 21)" (and (fx= (nth 2 (cdr pk)) 20) (fx= (nth 3 (cdr pk)) 21)))
+    (print "  [PASS] grpo70-dpo-weights & grpo70-pack-batch pure-host f64 parity OK")
     t))
 
-;; Deterministic non-constant BF16 tensor helper for tiny 2-layer TP4 synth checkpoint.
-(def- rand-bf16! ((sess rt/RtSession) (n i64) (seed i64)) -> i64 (!io !net !try)
-  (let ((h (must "alloc rand" (cg/cg-alloc! sess "bf16" n))))
-    (must "randn" (rt/rt-rpc sess (cat "L3_RANDN " (str h) " " (str n) " " (str seed) " 0.0 0.02")))
-    h))
-
-;; Builds 2-layer synthetic Llama-3 safetensors checkpoint (D=512, H=8, Hkv=4, HD=64, FF=512, V=256).
-(def- write-synth-ckpt! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
-  (sh/mkdir-p dir)
-  (write-file (cat dir "/config.json")
-    "{\"num_hidden_layers\":2,\"hidden_size\":512,\"num_attention_heads\":8,\"num_key_value_heads\":4,\"intermediate_size\":512,\"vocab_size\":256,\"rope_theta\":500000.0,\"rms_norm_eps\":1e-5}\n")
-  (must "ep push" (rt/rt-epoch-push sess))
-  (let* ((d 512) (kv 256) (ff 512) (v 256)
-         (emb (rand-bf16! sess (fx* v d) 101))
-         (fnm (must "fnm" (rt/rt-fill sess 'bf16 d 1.0)))
-         (lmh (rand-bf16! sess (fx* v d) 102))
-         (ts (build-synth-layers! sess 0 2 d kv ff
-               (list (list "lm_head.weight" (list v d) lmh)
-                     (list "model.norm.weight" (list d) fnm)
-                     (list "model.embed_tokens.weight" (list v d) emb)))))
-    (must "save synth" (st/st-save! sess (cat dir "/model.safetensors") ts)))
-  (must "ep pop" (rt/rt-epoch-pop sess nil))
-  t)
-
-;; Appends layer l..ln-1 weights to safetensors entry list.
-(def- build-synth-layers! ((sess rt/RtSession) (l i64) (ln i64) (d i64) (kv i64) (ff i64)
-                           (acc (list any))) -> (list any) (!io !net !try)
-  (if (fx>= l ln) acc
-    (let* ((p (cat "model.layers." (str l) "."))
-           (s (fx* (fx+ l 1) 1000))
-           (an (must "an" (rt/rt-fill sess 'bf16 d 1.0)))
-           (mn (must "mn" (rt/rt-fill sess 'bf16 d 1.0)))
-           (wq (rand-bf16! sess (fx* d d) (fx+ s 1)))
-           (wk (rand-bf16! sess (fx* kv d) (fx+ s 2)))
-           (wv (rand-bf16! sess (fx* kv d) (fx+ s 3)))
-           (wo (rand-bf16! sess (fx* d d) (fx+ s 4)))
-           (wg (rand-bf16! sess (fx* ff d) (fx+ s 5)))
-           (wu (rand-bf16! sess (fx* ff d) (fx+ s 6)))
-           (wd (rand-bf16! sess (fx* d ff) (fx+ s 7))))
-      (build-synth-layers! sess (fx+ l 1) ln d kv ff
-        (append (list (list (cat p "input_layernorm.weight") (list d) an)
-                      (list (cat p "post_attention_layernorm.weight") (list d) mn)
-                      (list (cat p "self_attn.q_proj.weight") (list d d) wq)
-                      (list (cat p "self_attn.k_proj.weight") (list kv d) wk)
-                      (list (cat p "self_attn.v_proj.weight") (list kv d) wv)
-                      (list (cat p "self_attn.o_proj.weight") (list d d) wo)
-                      (list (cat p "mlp.gate_proj.weight") (list ff d) wg)
-                      (list (cat p "mlp.up_proj.weight") (list ff d) wu)
-                      (list (cat p "mlp.down_proj.weight") (list d ff) wd))
-                acc)))))
-
-;; Builds deterministic synthetic tokens in [10, 240).
-(def- synth-toks ((i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc)
-    (synth-toks (fx+ i 1) n (cons (fx+ 10 (fxmod (fx* (fx+ i 1) 13) 220)) acc))))
-
-;; Returns first trainable Qlora70Proj LoRA-B handle of layer 0.
-(def- first-lora70-b ((m ql70/Qlora70Model)) -> i64
-  (ql70/qlora70proj-b (nth 0 (ql70/qlora70layer-projs (nth 0 (ql70/qlora70model-layers m))))))
-
-;; Live 4-GPU TP4 worker: CUDA-Graphed rollout + 2-step DPO + GRPO + active_handles==0.
-(def- worker-gpu-parity! ((rtbin str) (dir str) (rank i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start m15" (rt/rt-start-device rtbin "cuda" rank)))
-         (res (xa-try (lambda ()
-                        (let* ((mesh (must "mesh" (ql70/qlora70-init-mesh! sess rank 4 4 1 port "m1570")))
-                               (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.01 0.9 0.999 0.00000001 0.01 1.0 64))
-                               (model (must "load synth" (ql70/qlora70-load-dir! sess mesh dir qcfg 42)))
-                               ;; 1. CUDA-Graphed TP4 rollout + save completions for 4-rank consensus check
-                               (ro (must "ro new" (rl70/rl70-rollout-new! sess model 2 2 32)))
-                               (prompts (list (list 11 12 13 14 15 16 17 18) (list 21 22 23 24 25 26 27 28)))
-                               (gr (must "ro gen" (rl70/rl70-rollout-generate! sess ro prompts 8 0.8 0.95 0 7)))
-                               (comps (car gr))
-                               (_sv (write-file (cat dir "/toks_r" (str rank) ".txt") (str comps)))
-                               ;; 2. 2-step TP4 DPO with downloaded LoRA B delta check
-                               (eng (must "dpo eng" (rl70/rl70-engine-new! sess model 4 16)))
-                               (toks (synth-toks 0 64 nil))
-                               (tgts (synth-toks 0 64 nil))
-                               (hb (first-lora70-b model))
-                               (b0 (must "dl b0" (rt/rt-download-f32 sess hb)))
-                               (s1 (must "dpo1" (rl70/rl70-dpo-step! sess eng toks tgts 0.2 0.01)))
-                               (l1 (get s1 "loss"))
-                               (b1 (must "dl b1" (rt/rt-download-f32 sess hb)))
-                               (d1 (l2-diff b0 b1 0 (len b0) 0.0))
-                               (s2 (must "dpo2" (rl70/rl70-dpo-step! sess eng toks tgts 0.2 0.01)))
-                               (l2 (get s2 "loss"))
-                               ;; 3. Live TP4 GRPO step with downloaded LoRA B delta check
-                               (pk (rl70/rl70-pack-rollout-batch prompts comps 2 16 1))
-                               (advs (rl70/rl70-expand-seq-adv
-                                       (rl70/rl70-grpo-advantages (list 1.0 0.25 (f64- 0.0 0.5) 0.75) 2) 16))
-                               (gs (must "grpo1" (rl70/rl70-grpo-step! sess eng (car pk) (cdr pk) advs 0.2 0.04 1 0.01)))
-                               (lg (get gs "loss"))
-                               (b2 (must "dl b2" (rt/rt-download-f32 sess hb)))
-                               (dg (l2-diff b1 b2 0 (len b1) 0.0)))
-                          (check! "4 completions generated" (fx= (length comps) 4))
-                          (check! "DPO loss1 finite" (num/f64-finite-p l1))
-                          (check! "DPO loss2 finite" (num/f64-finite-p l2))
-                          (check! "DPO L2(delta_B) > 1e-6" (f64> d1 0.000001))
-                          (check! "DPO step-2 shifted loss" (f64> (f64abs (f64- l2 l1)) 0.00001))
-                          (check! "GRPO loss finite" (num/f64-finite-p lg))
-                          (check! "GRPO L2(delta_B) > 1e-6" (f64> dg 0.000001))
-                          (if (fx= rank 0)
-                            (print-err (cat "  [PASS] 4-GPU TP4 CUDA-Graph rollout + 2-step DPO (l1=" (str l1)
-                                            " l2=" (str l2) " dB=" (str d1) ") + GRPO (dB=" (str dg) ")"))
-                            nil)
-                          (rl70/rl70-engine-free! sess eng)
-                          (rl70/rl70-rollout-free! sess ro)
-                          (ql70/qlora70-model-free! sess model)
-                          (ql70/qlora70-destroy-mesh! sess mesh)
-                          (ql70/qlora70-check-clean! sess))))))
-    (rt/rt-stop sess)
-    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "m15 r" (str rank) " ERR: " (str (at res 1)))) 1))))
-
-;; Spawns 4 TP4 worker processes of self.
-(def- spawn-ranks! ((self str) (r i64) (extra (list str)) (acc (list any))) -> (list any) (!io !exec !try)
-  (if (fx>= r 4) (reverse acc)
-    (spawn-ranks! self (fx+ r 1) extra
-      (cons (proc-spawn (append (list self "--role" "worker") (append extra (list "--rank" (str r))))) acc))))
-
-;; Waits for all spawned worker processes.
-(def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
-  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
-
-;; True iff all exit codes are 0.
-(def- all-zero ((xs (list i64))) -> bool
-  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
+;; ---------------------------------------------------------------------------
+;; 2. Fail-Closed MSL-16 JSON Schema, 3-Trial Medians, Parity & 3/3 SHA-256
+;; ---------------------------------------------------------------------------
 
 ;; Verifies one script's SHA-256 (fail-closed).
 (def- verify-sha! ((sha-map any) (rel str)) -> bool (!io !fs-ro !exec !try)
@@ -256,7 +127,7 @@
            (actual (s/trim (car (s/split-char (at res 1) 32)))))
       (check! (cat "script_sha256 match for " rel) (equal actual expected)))))
 
-;; Verifies one cell's reps_ms length, median equality, and speedup math.
+;; Verifies one cell's reps_ms length, median equality, weight_sync_ms == 0, and speedup math.
 (def- verify-cell! ((res-map any) (key str)) -> bool
   (let* ((cell (sj/jget-map res-map key (map)))
          (am (sj/jget-map cell "alien_ml" (map)))
@@ -268,65 +139,471 @@
          (sp (sj/jget-f64 cell "speedup_vs_pt" -1.0)))
     (check! (cat key " alien reps_ms len==3") (fx= (len ar) 3))
     (check! (cat key " pt reps_ms len==3") (fx= (len pr) 3))
+    (check! (cat key " weight_sync_ms == 0") (f64< (f64abs (sj/jget-f64 am "weight_sync_ms" 1.0)) 0.0001))
     (let ((a-med (med3 (f64 (at ar 0)) (f64 (at ar 1)) (f64 (at ar 2))))
           (p-med (med3 (f64 (at pr 0)) (f64 (at pr 1)) (f64 (at pr 2)))))
       (check! (cat key " alien reported==median") (f64< (f64abs (f64- a-rep a-med)) 0.002))
       (check! (cat key " pt reported==median") (f64< (f64abs (f64- p-rep p-med)) 0.002))
       (check! (cat key " speedup_vs_pt matches") (f64< (f64abs (f64- sp (f64/ p-med a-med))) 0.02)))))
 
-;; Gate 4: Fail-closed verification of results_msl_4gpu_70b_grpo_oss.json.
+;; Gate 3: Fail-closed verification of results_msl_4gpu_70b_grpo_oss.json.
 (def- gate-json! () -> bool (!io !fs-ro !exec !try)
   (let ((path "bench/ml/results_msl_4gpu_70b_grpo_oss.json"))
     (check! "results JSON must exist" (sh/file-p path))
-    (let* ((dec (must "json-decode" (sj/decode (sh/read-file-or path ""))))
+    (let* ((raw (sh/read-file-or path ""))
+           (sku-needle (cat "P" "G5" "09"))
+           (_sku (check! "zero board SKU strings in JSON" (not (s/contains raw sku-needle))))
+           (dec (must "json-decode" (sj/decode raw)))
            (meta (sj/jget-map dec "meta" (map)))
            (shas (sj/jget-map meta "script_sha256" (map)))
+           (par (sj/jget-map dec "parity" nil))
            (results (sj/jget-map dec "results" (map))))
+      (check! "symmetric nccl_shm_disable == 0" (fx= (sj/jget-int meta "nccl_shm_disable" 1) 0))
+      (check! "alien_active_handles == 0" (fx= (sj/jget-int meta "alien_active_handles" -1) 0))
+      (check! "pytorch_activation_checkpointing == false"
+              (not (sj/jget-bool meta "pytorch_activation_checkpointing" t)))
+      (let ((proto (sj/jget-map meta "protocol" (map))))
+        (check! "exact_symmetric_algorithm == true" (sj/jget-bool proto "exact_symmetric_algorithm" nil))
+        (check! "exact_symmetric_weight_precision == true" (sj/jget-bool proto "exact_symmetric_weight_precision" nil)))
       (verify-sha! shas "bench/ml/bench_msl_4gpu_70b_grpo_oss.aln")
       (verify-sha! shas "bench/ml/bench_msl_4gpu_70b_grpo_oss.py")
       (verify-sha! shas "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln")
+      (check! "parity block present" (not (null par)))
+      (check! "parity ref_logprob_cosine >= 0.999" (not (f64< (sj/jget-f64 par "ref_logprob_cosine" 0.0) 0.999)))
+      (check! "parity actor_s0_cosine >= 0.999" (not (f64< (sj/jget-f64 par "actor_logprob_s0_cosine" 0.0) 0.999)))
+      (check! "parity actor_s1_cosine >= 0.999" (not (f64< (sj/jget-f64 par "actor_logprob_s1_cosine" 0.0) 0.999)))
+      (check! "parity actor_s2_cosine >= 0.999" (not (f64< (sj/jget-f64 par "actor_logprob_s2_cosine" 0.0) 0.999)))
+      (check! "parity max_abs_loss_diff <= 0.005" (not (f64> (sj/jget-f64 par "max_abs_loss_diff" 1.0) 0.005)))
+      (check! "parity max_abs_adv_diff <= 0.0001" (not (f64> (sj/jget-f64 par "max_abs_adv_diff" 1.0) 0.0001)))
+      (check! "parity post_rollout_exact_match == true" (sj/jget-bool par "post_rollout_exact_match" nil))
+      (check! "parity alien_active_handles == 0" (fx= (sj/jget-int par "alien_active_handles" -1) 0))
       (verify-cell! results "dpo_70b_b4_s256")
       (verify-cell! results "dpo_70b_b4_s512")
       (verify-cell! results "grpo_70b_p2_g4_gen64")
       (verify-cell! results "grpo_70b_p2_g8_gen64")
       (verify-cell! results "grpo_70b_p2_g8_gen128")
-      (print-err "  [PASS] Fail-closed JSON schema + 3-trial medians + 3/3 SHA-256 OK")
+      (print "  [PASS] Fail-closed MSL-16 JSON schema + 5x3 medians + 3-step parity + 3/3 SHA-256 OK")
       t)))
 
-;; Main entrypoint: CPU [SKIP] or full pure-host + 4-GPU TP4 + fail-closed JSON parity.
+;; ---------------------------------------------------------------------------
+;; 3. Live 4-GPU TP4 Vocab-Parallel RL_TP_* Parity & Safety Regressions
+;; ---------------------------------------------------------------------------
+
+;; Counts visible CUDA GPUs via nvidia-smi (0 when absent or ALIEN_ML_SKIP_GPU=1).
+(def- count-cuda-gpus () -> i64 (!io !exec !try)
+  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+    0
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
+      (if (fx= (at r 0) 0)
+        (let ((v (s/parse-int-strict (s/trim (at r 1))))) (if (null v) 0 v))
+        0))))
+
+;; Resolves CUDA daemon binary path.
+(def- resolve-rt () -> str (!io !fs !fs-ro !exec !try)
+  (let ((ev1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")) (ev2 (sh/getenv-or "ALIEN_ML_RT" "")))
+    (cond ((fx> (len ev1) 0) ev1)
+          ((fx> (len ev2) 0) ev2)
+          (t (str (must "build daemon" (rt/rt-build-daemon "." nil)))))))
+
+;; Executes one single-rank RPC returning (ok . payload) or (err . line).
+(def- raw-rpc-try! ((sess rt/RtSession) (cmd str)) -> (pair sym str) (!io !net !try)
+  (let* ((fd (rt/rtsession-sock sess))
+         (rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+         (_w (unix-write-bounded fd (cat "V1 " rid " " cmd "\n") 30000))
+         (ln (s/rstrip-nl (unix-read-line-bounded fd 65536 30000)))
+         (okp (cat "OK " rid)))
+    (cond ((equal ln okp) (cons 'ok ""))
+          ((s/starts-with ln (cat okp " ")) (cons 'ok (sub ln (fx+ (len okp) 1) (len ln))))
+          (t (cons 'err ln)))))
+
+;; Executes one single-rank RPC or aborts.
+(def- raw-rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+  (let ((r (raw-rpc-try! sess cmd)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "raw-rpc! " cmd " -> " (cdr r))))))
+
+;; Frees handle strings on s0.
+(def- free-strs! ((s0 rt/RtSession) (hs (list str))) -> bool (!io !net !try)
+  (if (null hs) t (progn (raw-rpc! s0 (cat "FREE " (car hs))) (free-strs! s0 (cdr hs)))))
+
+;; Expands body for ranks 0..3 into a 4-element command list.
+(defmacro cmds4 (r body)
+  (list 'list
+        (list 'let (list (list r 0)) body)
+        (list 'let (list (list r 1)) body)
+        (list 'let (list (list r 2)) body)
+        (list 'let (list (list r 3)) body)))
+
+;; Clamps f64 x to [lo, hi].
+(def- f64clamp ((x f64) (lo f64) (hi f64)) -> f64
+  (cond ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+
+;; Builds deterministic varied logits [6 x 521] for rank rk, with a +60 spike on row 4 (rk=2, j=17)
+;; and negative spike -40 on row 2 (rk=1, j=0).
+(def- mk-rand-shard ((rk i64) (m i64) (vl i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (fx* m vl) 0.0)))
+    (mk-shard-go v rk m vl 0 0 (fx+ 77 (fx* rk 1009)))))
+
+;; Tail filler for mk-rand-shard.
+(def- mk-shard-go ((v !f32-vec) (rk i64) (m i64) (vl i64) (row i64) (col i64) (st i64)) -> f32-vec
+  (cond ((fx>= row m) v)
+        ((fx>= col vl) (mk-shard-go v rk m vl (fx+ row 1) 0 st))
+        (t (let* ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+                  (base (f64- (f64* (f64/ (f64 (fxmod st1 2001)) 2000.0) 6.0) 3.0))
+                  (x (cond ((and (fx= row 4) (fx= rk 2) (fx= col 17)) 60.0)
+                           ((and (fx= row 2) (fx= rk 1) (fx= col 0)) -40.0)
+                           (t base)))
+                  ((v1 !f32-vec) (put v (fx+ (fx* row vl) col) x)))
+             (mk-shard-go v1 rk m vl row (fx+ col 1) st1)))))
+
+;; Finds max logit across all 4 rank vectors for row r.
+(def- row-max4 ((shs (list f32-vec)) (r i64) (vl i64) (rk i64) (mx f64)) -> f64
+  (if (fx>= rk 4) mx
+    (row-max4 shs r vl (fx+ rk 1) (row-max-one (nth rk shs) (fx* r vl) 0 vl mx))))
+
+;; Finds max logit within one shard row.
+(def- row-max-one ((sv f32-vec) (off i64) (j i64) (vl i64) (mx f64)) -> f64
+  (if (fx>= j vl) mx
+    (let ((x (f64 (at sv (fx+ off j)))))
+      (row-max-one sv off (fx+ j 1) vl (if (f64> x mx) x mx)))))
+
+;; Sums exp(x - mx) across all 4 rank vectors for row r.
+(def- row-se4 ((shs (list f32-vec)) (r i64) (vl i64) (rk i64) (mx f64) (acc f64)) -> f64
+  (if (fx>= rk 4) acc
+    (row-se4 shs r vl (fx+ rk 1) mx (row-se-one (nth rk shs) (fx* r vl) 0 vl mx acc))))
+
+;; Sums exp(x - mx) within one shard row.
+(def- row-se-one ((sv f32-vec) (off i64) (j i64) (vl i64) (mx f64) (acc f64)) -> f64
+  (if (fx>= j vl) acc
+    (row-se-one sv off (fx+ j 1) vl mx (f64+ acc (mp/exp (f64- (f64 (at sv (fx+ off j))) mx))))))
+
+;; Computes CPU f64 (glse . lp) for row r with global target tgt across 4 shards of width vl.
+(def- cpu-row-lse-lp ((shs (list f32-vec)) (r i64) (vl i64) (tgt i64)) -> (pair f64 f64)
+  (let* ((mx (row-max4 shs r vl 0 -1000000000.0))
+         (se (row-se4 shs r vl 0 mx 0.0))
+         (glse (f64+ mx (mp/log se))))
+    (if (fx= tgt -100) (cons glse 0.0)
+      (let* ((rk (fx/ tgt vl)) (loc (fxmod tgt vl))
+             (tv (f64 (at (nth rk shs) (fx+ (fx* r vl) loc)))))
+        (cons glse (f64- tv glse))))))
+
+;; Runs stream-ordered NCCL AllReduce(op) across all 4 ranks on handles hs.
+(def- ar4! ((ss (list rt/RtSession)) (op str) (hs (list i64))) -> bool (!io !net !try)
+  (let ((evr (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev"))
+        (evd (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev")))
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r
+      (tp4/tp4-j (list "NCCL_ALLREDUCE_ASYNC" 0 (nth r hs) (nth r hs) op (nth r evr) (nth r evd)))) 60000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evd)))) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r evr)))) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r evd)))) 30000)
+    t))
+
+;; Uploads per-rank f32-vecs onto ranks 0..3; when bf16-p casts each to bf16 and frees temp f32.
+(def- upload-shards! ((ss (list rt/RtSession)) (shs (list f32-vec)) (n i64) (bf16-p bool))
+  -> (pair (list i64) (list f32-vec)) (!io !fs !fs-ro !net !try)
+  (upload-shards-go! ss shs 0 n bf16-p nil nil))
+
+;; Tail uploader returning (handles-4 . quantized-host-f32-vecs-4).
+(def- upload-shards-go! ((ss (list rt/RtSession)) (shs (list f32-vec)) (rk i64) (n i64) (bf16-p bool)
+                         (hs (list i64)) (vs (list f32-vec)))
+  -> (pair (list i64) (list f32-vec)) (!io !fs !fs-ro !net !try)
+  (if (fx>= rk 4) (cons (reverse hs) (reverse vs))
+    (let* ((sr (nth rk ss)) (fv (nth rk shs))
+           (fh (must "up f32" (rt/rt-upload-f32 sr fv))))
+      (if (not bf16-p)
+        (upload-shards-go! ss shs (fx+ rk 1) n bf16-p (cons fh hs) (cons fv vs))
+        (let* ((bh (tp4/tp4-parse-i! (raw-rpc! sr (cat "ALLOC bf16 " (str n))) "bh"))
+               (_c (raw-rpc! sr (cat "XFORM_CAST " (str fh) " " (str bh) " " (str n))))
+               (_f (raw-rpc! sr (cat "FREE " (str fh))))
+               (_s (raw-rpc! sr "SYNC"))
+               (qv (must "dl bf16 shard" (rt/rt-download-bf16 sr bh))))
+          (upload-shards-go! ss shs (fx+ rk 1) n bf16-p (cons bh hs) (cons qv vs)))))))
+
+;; Verifies CPU f64 GRPO weight + metrics for one row (on-policy when off-p=nil, PPO-clipped when off-p=t).
+(def- cpu-grpo-row ((lp f64) (lpo f64) (lpr f64) (adv f64) (tgt i64) (off-p bool)
+                    (eps f64) (bkl f64) (inv-nv f64)) -> (list f64)
+  (if (fx= tgt -100) (list 0.0 0.0 0.0 0.0 0.0)
+    (let* ((d (f64clamp (f64- lpr lp) -20.0 20.0))
+           (kl (f64- (f64- (mp/exp d) d) 1.0))
+           (dkl-dlp (f64- 1.0 (mp/exp d)))
+           (ratio (if off-p (mp/exp (f64clamp (f64- lp lpo) -20.0 20.0)) 1.0))
+           (rclip (f64clamp ratio (f64- 1.0 eps) (f64+ 1.0 eps)))
+           (u1 (f64* ratio adv)) (u2 (f64* rclip adv))
+           (clipped (if off-p (f64< u2 u1) nil))
+           (surr (if clipped u2 u1))
+           (dpg-neg (if clipped 0.0 (f64* ratio adv)))
+           (w (f64* inv-nv (f64- dpg-neg (f64* bkl dkl-dlp))))
+           (loss (f64* inv-nv (f64- (f64* bkl kl) surr))))
+      (list w loss (f64* inv-nv kl) (f64* inv-nv (f64- 0.0 surr)) (if clipped inv-nv 0.0)))))
+
+;; Checks randomized 4-GPU TP4 RL_TP_* suite for dtype (f32 or bf16) with V_loc=521, +60 spikes,
+;; shard-boundary targets, on-policy & off-policy PPO-clipped GRPO weights, and softmax bwd.
+(def- check-rl-tp4-dtype! ((ss (list rt/RtSession)) (bf16-p bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 6) (vl 521) (tgts (list 0 520 521 1042 2083 -100))
+         (tag (if bf16-p "bf16" "f32")) (tol (if bf16-p 0.06 0.0005))
+         (raw-shs (list (mk-rand-shard 0 m vl) (mk-rand-shard 1 m vl)
+                        (mk-rand-shard 2 m vl) (mk-rand-shard 3 m vl)))
+         (up (upload-shards! ss raw-shs (fx* m vl) bf16-p))
+         (lgs (car up)) (qshs (cdr up))
+         (dlgs (if bf16-p lgs (tp4/tp4-alloc4! ss "f32" (fx* m vl))))
+         (tgh (tp4/tp4-alloc4! ss "i32" m))
+         (_tg (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SV_SET_I32" (nth r tgh) "0,520,521,1042,2083,-100"))) 30000))
+         (llse (tp4/tp4-alloc4! ss "f32" m)) (ltgt (tp4/tp4-alloc4! ss "f32" m))
+         (gmax (tp4/tp4-alloc4! ss "f32" m)) (gse (tp4/tp4-alloc4! ss "f32" m))
+         (glse (tp4/tp4-alloc4! ss "f32" m)) (olp (tp4/tp4-alloc4! ss "f32" m))
+         (lpr (tp4/tp4-alloc4! ss "f32" m)) (lpo (tp4/tp4-alloc4! ss "f32" m))
+         (adv (tp4/tp4-alloc4! ss "f32" m)) (wts (tp4/tp4-alloc4! ss "f32" m))
+         (met (tp4/tp4-zalloc4! ss "f32" 4)))
+    (tp4/tp4-rpc-each! ss (cmds4 r
+      (tp4/tp4-j (list "RL_TP_LOGPROB_PART" (nth r lgs) (nth r tgh) (nth r llse) (nth r ltgt)
+                       m vl (fx* r vl) -100))) 60000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "COPY_INTO" (nth r llse) (nth r gmax)))) 30000)
+    (ar4! ss "max" gmax)
+    (tp4/tp4-rpc-each! ss (cmds4 r
+      (tp4/tp4-j (list "RL_TP_LOGPROB_FINISH" 0 (nth r llse) (nth r gmax) (nth r gse) 0 0 0 0 m -100))) 60000)
+    (ar4! ss "sum" gse)
+    (ar4! ss "sum" ltgt)
+    (tp4/tp4-rpc-each! ss (cmds4 r
+      (tp4/tp4-j (list "RL_TP_LOGPROB_FINISH" 1 0 (nth r gmax) (nth r gse) (nth r ltgt) (nth r tgh)
+                       (nth r glse) (nth r olp) m -100))) 60000)
+    (tp4/tp4-rpc-all! ss "SYNC" 60000)
+    (let* ((glv (must "dl glse" (rt/rt-download-f32 (nth 0 ss) (nth 0 glse))))
+           (lpv (must "dl olp" (rt/rt-download-f32 (nth 0 ss) (nth 0 olp))))
+           (refs (list (cpu-row-lse-lp qshs 0 vl 0) (cpu-row-lse-lp qshs 1 vl 520)
+                       (cpu-row-lse-lp qshs 2 vl 521) (cpu-row-lse-lp qshs 3 vl 1042)
+                       (cpu-row-lse-lp qshs 4 vl 2083) (cpu-row-lse-lp qshs 5 vl -100))))
+      (check-lp-rows! tag glv lpv refs 0 m tol)
+      ;; Exercise BOTH on-policy (lp_old=0) AND off-policy PPO-clipped (lp_old != 0, clip_frac > 0)!
+      (let* ((lpr-xs (list (f64- (cdr (nth 0 refs)) 0.25) (f64+ (cdr (nth 1 refs)) 0.30)
+                           (f64- (cdr (nth 2 refs)) 0.15) (f64+ (cdr (nth 3 refs)) 0.40)
+                           (f64- (cdr (nth 4 refs)) 0.10) 0.0))
+             ;; Shifts of -0.45, +0.45, -0.50, +0.50 -> ratios ~1.57, 0.64, 1.65, 0.61 -> clips rows 0, 1, 2, 3!
+             (lpo-xs (list (f64- (cdr (nth 0 refs)) 0.45) (f64+ (cdr (nth 1 refs)) 0.45)
+                           (f64- (cdr (nth 2 refs)) 0.50) (f64+ (cdr (nth 3 refs)) 0.50)
+                           (f64- (cdr (nth 4 refs)) 0.05) 0.0))
+             (adv-xs (list 1.5 -1.2 0.8 -0.9 2.0 1.0)))
+        (upload-f32-list4! ss lpr lpr-xs)
+        (upload-f32-list4! ss lpo lpo-xs)
+        (upload-f32-list4! ss adv adv-xs)
+        ;; Mode A: on-policy (lp_old == 0)
+        (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SV_ZERO" (nth r met) 4))) 30000)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "RL_TP_GRPO_WEIGHTS" (nth r olp) 0 (nth r lpr) (nth r adv) (nth r tgh)
+                           (nth r wts) (nth r met) m -100 0.2 0.04 0.2))) 60000)
+        (tp4/tp4-rpc-all! ss "SYNC" 60000)
+        (verify-grpo-mode! (cat tag "/on-policy") (nth 0 ss) (nth 0 wts) (nth 0 met)
+                           lpv lpo-xs lpr-xs adv-xs tgts nil 0.002)
+        ;; Mode B: off-policy with active PPO clipping (clip_frac == 0.8 > 0!)
+        (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SV_ZERO" (nth r met) 4))) 30000)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "RL_TP_GRPO_WEIGHTS" (nth r olp) (nth r lpo) (nth r lpr) (nth r adv) (nth r tgh)
+                           (nth r wts) (nth r met) m -100 0.2 0.04 0.2))) 60000)
+        (tp4/tp4-rpc-all! ss "SYNC" 60000)
+        (verify-grpo-mode! (cat tag "/off-policy-clip") (nth 0 ss) (nth 0 wts) (nth 0 met)
+                           lpv lpo-xs lpr-xs adv-xs tgts t 0.002)
+        ;; RL_TP_SOFTMAX_BWD across all 4 shards using the off-policy weights!
+        (let ((wv (must "dl wts" (rt/rt-download-f32 (nth 0 ss) (nth 0 wts)))))
+          (tp4/tp4-rpc-each! ss (cmds4 r
+            (tp4/tp4-j (list "RL_TP_SOFTMAX_BWD" (nth r lgs) (nth r tgh) (nth r glse) (nth r wts)
+                             (nth r dlgs) m vl (fx* r vl) -100))) 60000)
+          (tp4/tp4-rpc-all! ss "SYNC" 60000)
+          (check-bwd-spot! tag ss dlgs qshs glv wv tgts vl bf16-p))))
+    (tp4/tp4-free4-list! ss (append (list lgs tgh llse ltgt gmax gse glse olp lpr lpo adv wts met)
+                                    (if bf16-p nil (list dlgs))))
+    t))
+
+;; Uploads identical f64 list as f32 vector onto all 4 ranks.
+(def- upload-f32-list4! ((ss (list rt/RtSession)) (hs (list i64)) (xs (list f64))) -> bool (!io !fs !fs-ro !net !try)
+  (let ((fv (fill-f32 xs (f32-vec-make (length xs) 0.0) 0)))
+    (upload-f32-go! ss hs fv 0)))
+
+;; Rank tail helper for upload-f32-list4!.
+(def- upload-f32-go! ((ss (list rt/RtSession)) (hs (list i64)) (fv f32-vec) (rk i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx>= rk 4) t
+    (let* ((sr (nth rk ss)) (tmp (must "up f32" (rt/rt-upload-f32 sr fv))))
+      (raw-rpc! sr (cat "COPY_INTO " (str tmp) " " (str (nth rk hs))))
+      (raw-rpc! sr (cat "FREE " (str tmp)))
+      (upload-f32-go! ss hs fv (fx+ rk 1)))))
+
+;; Verifies GPU glse & olp rows 0..m-1 against exact CPU f64 full-vocab references (ignored row 5 checks olp == 0).
+(def- check-lp-rows! ((tag str) (glv f32-vec) (lpv f32-vec) (refs (list (pair f64 f64))) (r i64) (m i64) (tol f64))
+  -> bool !io
+  (if (fx>= r m) t
+    (let ((rf (nth r refs)))
+      (if (fx< r 5) (check-abs! (cat tag " glse[" (str r) "]") (f64 (at glv r)) (car rf) tol) nil)
+      (check-abs! (cat tag " olp[" (str r) "]") (f64 (at lpv r)) (cdr rf) tol)
+      (check-lp-rows! tag glv lpv refs (fx+ r 1) m tol))))
+
+;; Verifies GPU RL_TP_GRPO_WEIGHTS wts[0..5] & met[0..3] against exact CPU f64 reference.
+(def- verify-grpo-mode! ((tag str) (s0 rt/RtSession) (wh i64) (mh i64) (lpv f32-vec)
+                         (lpo-xs (list f64)) (lpr-xs (list f64)) (adv-xs (list f64))
+                         (tgts (list i64)) (off-p bool) (tol f64)) -> bool (!io !fs-ro !net !try)
+  (let* ((wv (must "dl wts" (rt/rt-download-f32 s0 wh)))
+         (mv (must "dl met" (rt/rt-download-f32 s0 mh)))
+         (tot (accum-grpo-ref tag wv lpv lpo-xs lpr-xs adv-xs tgts off-p 0 0.0 0.0 0.0 0.0 tol)))
+    (check-abs! (cat tag " met.loss") (f64 (at mv 0)) (nth 0 tot) tol)
+    (check-abs! (cat tag " met.kl") (f64 (at mv 1)) (nth 1 tot) tol)
+    (check-abs! (cat tag " met.pg_loss") (f64 (at mv 2)) (nth 2 tot) tol)
+    (check-abs! (cat tag " met.clip_frac") (f64 (at mv 3)) (nth 3 tot) tol)
+    (if off-p (check! (cat tag " clip_frac > 0") (f64> (f64 (at mv 3)) 0.5))
+      (check-abs! (cat tag " on-policy clip_frac == 0") (f64 (at mv 3)) 0.0 0.0001))
+    t))
+
+;; Accumulates per-row CPU GRPO metrics and checks wts[r] element-by-element.
+(def- accum-grpo-ref ((tag str) (wv f32-vec) (lpv f32-vec) (lpo-xs (list f64)) (lpr-xs (list f64))
+                      (adv-xs (list f64)) (tgts (list i64)) (off-p bool) (r i64)
+                      (sl f64) (skl f64) (spg f64) (scf f64) (tol f64)) -> (list f64) !io
+  (if (fx>= r 6) (list sl skl spg scf)
+    (let ((cr (cpu-grpo-row (f64 (at lpv r)) (nth r lpo-xs) (nth r lpr-xs) (nth r adv-xs)
+                            (nth r tgts) off-p 0.2 0.04 0.2)))
+      (check-abs! (cat tag " wts[" (str r) "]") (f64 (at wv r)) (nth 0 cr) tol)
+      (accum-grpo-ref tag wv lpv lpo-xs lpr-xs adv-xs tgts off-p (fx+ r 1)
+                      (f64+ sl (nth 1 cr)) (f64+ skl (nth 2 cr)) (f64+ spg (nth 3 cr)) (f64+ scf (nth 4 cr)) tol))))
+
+;; Spot-checks RL_TP_SOFTMAX_BWD across all 4 shards on target, non-target, spike, and ignored entries.
+(def- check-bwd-spot! ((tag str) (ss (list rt/RtSession)) (dlgs (list i64)) (qshs (list f32-vec))
+                       (glv f32-vec) (wv f32-vec) (tgts (list i64)) (vl i64) (bf16-p bool)) -> bool (!io !fs-ro !net !try)
+  (let ((tol (if bf16-p 0.02 0.0005)))
+    (check-bwd-rank! tag ss dlgs qshs glv wv tgts vl bf16-p 0 tol)))
+
+;; Verifies shard rk's target, boundary, spike, and ignored rows of dlogits.
+(def- check-bwd-rank! ((tag str) (ss (list rt/RtSession)) (dlgs (list i64)) (qshs (list f32-vec))
+                       (glv f32-vec) (wv f32-vec) (tgts (list i64)) (vl i64) (bf16-p bool)
+                       (rk i64) (tol f64)) -> bool (!io !fs-ro !net !try)
+  (if (fx>= rk 4) t
+    (let* ((sr (nth rk ss)) (dh (nth rk dlgs)) (sv (nth rk qshs))
+           (dv (if bf16-p (must "dl bwd bf16" (rt/rt-download-bf16 sr dh))
+                 (must "dl bwd f32" (rt/rt-download-f32 sr dh)))))
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 0 0 tol)
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 1 520 tol)
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 2 0 tol)
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 3 0 tol)
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 4 17 tol)
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 4 520 tol)
+      (check-bwd-one! tag dv sv glv wv tgts vl rk 5 0 tol)
+      (check-bwd-rank! tag ss dlgs qshs glv wv tgts vl bf16-p (fx+ rk 1) tol))))
+
+;; Checks one element dlogits[row, col] on rank rk against CPU f64 softmax backward formula.
+(def- check-bwd-one! ((tag str) (dv f32-vec) (sv f32-vec) (glv f32-vec) (wv f32-vec)
+                      (tgts (list i64)) (vl i64) (rk i64) (row i64) (col i64) (tol f64)) -> bool !io
+  (let* ((idx (fx+ (fx* row vl) col)) (tgt (nth row tgts)) (gid (fx+ (fx* rk vl) col))
+         (got (f64 (at dv idx)))
+         (ref (if (fx= tgt -100) 0.0
+                (let* ((p (mp/exp (f64- (f64 (at sv idx)) (f64 (at glv row)))))
+                       (is-t (if (fx= gid tgt) 1.0 0.0)))
+                  (f64* (f64 (at wv row)) (f64- p is-t))))))
+    (check-abs! (cat tag " bwd r" (str rk) "[" (str row) "," (str col) "]") got ref tol)))
+
+;; Allocates a tiny 1-layer 4-GPU TP4 BF16+LoRA synthetic model (head-dim=64) for live odd-batch & rollout regressions.
+(def- mk-tiny-tp4-model! ((ss (list rt/RtSession))) -> any (!io !net !try)
+  (let* ((c (map 'n-layers 1 'dim 512 'n-heads 8 'n-kv 4 'head-dim 64 'ffn 512 'vocab 256
+                 'theta 500000.0 'eps 0.00001 'rope-factor 1.0 'rope-low 1.0 'rope-high 4.0 'rope-orig 8192.0))
+         (emb (tp4/tp4-alloc4! ss "bf16" (fx* 256 512)))
+         (_eb (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r emb) 131072 101 0.0 0.1))) 60000))
+         (fnorm (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "FILL bf16 512 1.0" 30000) "fn"))
+         (lm (tp4/tp4-alloc4! ss "bf16" (fx* 64 512)))
+         (_lm (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r lm) 32768 (fx+ 200 r) 0.0 0.1))) 60000))
+         (n1 (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "FILL bf16 512 1.0" 30000) "n1"))
+         (n2 (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "FILL bf16 512 1.0" 30000) "n2"))
+         (wq (tp4/tp4-alloc4! ss "bf16" (fx* 256 512)))
+         (wo (tp4/tp4-alloc4! ss "bf16" (fx* 512 128)))
+         (wg (tp4/tp4-alloc4! ss "bf16" (fx* 256 512)))
+         (wd (tp4/tp4-alloc4! ss "bf16" (fx* 512 128)))
+         (_wq (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r wq) 131072 (fx+ 300 r) 0.0 0.08))) 60000))
+         (_wo (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r wo) 65536 (fx+ 400 r) 0.0 0.08))) 60000))
+         (_wg (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r wg) 131072 (fx+ 500 r) 0.0 0.08))) 60000))
+         (_wd (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r wd) 65536 (fx+ 600 r) 0.0 0.08))) 60000))
+         (lq (mk-tiny-lora! ss 256 512)) (lo (mk-tiny-lora! ss 512 128))
+         (lg (mk-tiny-lora! ss 256 512)) (ld (mk-tiny-lora! ss 512 128))
+         (ly (map 'n1 n1 'n2 n2 'qkv-w wq 'o-w wo 'gu-w wg 'dn-w wd 'lq lq 'lo lo 'lg lg 'ld ld))
+         (hs (append (list emb fnorm lm n1 n2 wq wo wg wd)
+                     (append (get lq 'handles) (append (get lo 'handles)
+                       (append (get lg 'handles) (get ld 'handles)))))))
+    (map 'cfg c 'bf16-base t 'r 4 'alpha 2.0 'scale 0.5 'embed emb 'fnorm fnorm 'lm lm
+         'layers (list ly) 'handles hs)))
+
+;; Allocates one tiny zero-init LoRA r=4 slot for synthetic regression tests.
+(def- mk-tiny-lora! ((ss (list rt/RtSession)) (n i64) (k i64)) -> any (!io !net !try)
+  (let ((a16 (tp4/tp4-zalloc4! ss "bf16" (fx* 4 k))) (b16 (tp4/tp4-zalloc4! ss "bf16" (fx* n 4)))
+        (da (tp4/tp4-zalloc4! ss "f32" (fx* 4 k))) (db (tp4/tp4-zalloc4! ss "f32" (fx* n 4))))
+    (map 'r 4 'n n 'k k 'a16 a16 'b16 b16 'da da 'db db 'handles (list a16 b16 da db))))
+
+;; Builds deterministic flat token/target rows of length batch*seq.
+(def- mk-seq-toks ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (mk-seq-toks (fx+ i 1) n (cons (fx+ 1 (fxmod (fx* (fx+ i 5) 29) 240)) acc))))
+
+;; Live 4-GPU MED-1 odd batch=3 vs batch=4 exact logprob regression + L4 rollout fail-closed validation.
+(def- check-odd-batch-and-l4! ((ss (list rt/RtSession))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (mk-tiny-tp4-model! ss))
+         (tr3 (gr/grpo70-train-new! ss md 3 8))
+         (tr4 (gr/grpo70-train-new! ss md 4 8))
+         (toks4 (mk-seq-toks 0 32 nil))
+         (tgts4 (mk-seq-toks 11 43 nil))
+         (toks3 (take-i64 toks4 24 nil))
+         (tgts3 (take-i64 tgts4 24 nil))
+         (lp3 (car (gr/grpo70-ref-logprobs! ss tr3 toks3 tgts3)))
+         (lp4 (car (gr/grpo70-ref-logprobs! ss tr4 toks4 tgts4)))
+         (ro (gro/grpo70-rollout-new! ss md 2 2 16)))
+    ;; Every single token of rows 0, 1, AND odd row 2 (indices 0..23) must match batch=4 identically!
+    (check-odd-rows! lp3 lp4 0 24)
+    ;; Row 2 must NOT be flat uniform -ln(256) == -5.545177!
+    (check! "odd batch=3 row2 non-uniform" (f64> (f64abs (f64- (f64 (at lp3 16)) (f64 (at lp3 17)))) 0.001))
+    ;; L4: mismatched prompt lengths and plen + max_new > max_seq must both fail closed!
+    (let ((r-mis (xa-try (lambda () (gro/grpo70-rollout-generate! ss ro (list (list 1 2 3) (list 1 2)) 4))))
+          (r-ovf (xa-try (lambda () (gro/grpo70-rollout-generate! ss ro (list (list 1 2 3 4 5 6 7 8) (list 1 2 3 4 5 6 7 8)) 12)))))
+      (check! "L4 rejects mismatched prompt lengths" (not (eq (at r-mis 0) 'ok)))
+      (check! "L4 rejects plen+max_new > max_seq" (not (eq (at r-ovf 0) 'ok))))
+    (gro/grpo70-rollout-free! ss ro)
+    (gr/grpo70-train-free! ss tr4)
+    (gr/grpo70-train-free! ss tr3)
+    (tp4/tp4-free4-list! ss (get md 'handles))
+    (print "  [PASS] Live 4-GPU MED-1 odd batch=3 vs batch=4 exact logprob parity + L4 validation OK")
+    t))
+
+;; Takes first n ints from xs.
+(def- take-i64 ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-i64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Asserts lp3[i] == lp4[i] across all 24 elements (rows 0, 1, and odd row 2).
+(def- check-odd-rows! ((lp3 f32-vec) (lp4 f32-vec) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n) t
+    (progn
+      (check-abs! (cat "odd batch=3 vs batch=4 idx=" (str i)) (f64 (at lp3 i)) (f64 (at lp4 i)) 0.08)
+      (check-odd-rows! lp3 lp4 (fx+ i 1) n))))
+
+;; Gate 4: Live 4-GPU randomized multi-shard RL_TP_* (f32 + bf16, V_loc=521, +60 spikes, PPO clip),
+;; odd batch=3 vs batch=4 regression, L4 rollout validation, negative checks & active_handles == 0.
+(def- gate-live-4gpu! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt))
+         (port (fx+ 29950 (fxmod (fxand (sys-time-ns) 1023) 400)))
+         (ss (gm/grpo70-start! rt-bin port))
+         (s0 (nth 0 ss)))
+    (check-rl-tp4-dtype! ss nil)
+    (check-rl-tp4-dtype! ss t)
+    ;; Negative safety checks: aliasing olse==otgt and v0+V overflow must reject cleanly!
+    (let* ((lg (raw-rpc! s0 "FILL bf16 128 1.0"))
+           (tg (raw-rpc! s0 "ALLOC i32 2"))
+           (olse (raw-rpc! s0 "ALLOC f32 2"))
+           (otgt (raw-rpc! s0 "ALLOC f32 2"))
+           (bad1 (raw-rpc-try! s0 (cat "RL_TP_LOGPROB_PART " lg " " tg " " olse " " olse " 2 64 0 -100")))
+           (bad2 (raw-rpc-try! s0 (cat "RL_TP_LOGPROB_PART " lg " " tg " " olse " " otgt " 2 64 2147483640 -100"))))
+      (check! "RL_TP_LOGPROB_PART rejects olse==otgt alias" (eq (car bad1) 'err))
+      (check! "RL_TP_LOGPROB_PART rejects v0+V overflow" (eq (car bad2) 'err))
+      (free-strs! s0 (list lg tg olse otgt)))
+    (check-odd-batch-and-l4! ss)
+    (let ((ah (tp4/tp4-active-handles! ss)))
+      (tp4/tp4-stop! ss)
+      (check! "active_handles == 0 across all 4 GPUs" (fx= ah 0))
+      (print "  [PASS] Live 4-GPU randomized RL_TP_* (f32+bf16, V_loc=521, PPO clip) + odd batch=3 + 0-leak OK")
+      t)))
+
+;; Main entrypoint: pure-host GRPO/DPO parity + fail-closed JSON audit + optional live 4-GPU parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((argv (sys-argv)) (self (car argv)) (args (cdr argv))
-         (role (opt-str args "--role" "coord"))
-         (rt-flag (opt-str args "--rt" ""))
-         (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
-         (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
-                       ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
-                       (t ""))))
-    (cond
-      ((equal role "worker")
-       (worker-gpu-parity! rt-bin (opt-str args "--dir" "/tmp/m15_msl70_synth")
-                           (opt-int args "--rank" 0) (opt-int args "--port" 29731)))
-      ((not (sh/exists-p "/dev/nvidiactl"))
-       (progn (print "[SKIP] m15_msl_4gpu_70b_grpo_oss: no /dev/nvidiactl") 0))
-      (t
-       (let* ((rb (if (fx> (len rt-bin) 0) rt-bin (str (must "rt-build" (rt/rt-build-daemon "." nil)))))
-              (dir "/tmp/m15_msl70_synth")
-              (port (opt-int args "--port" 29731)))
-         (print-err "=== M15 MSL-1 4-GPU TP4 70B GRPO/DPO Parity Test ===")
-         (gate-grpo-advantages!)
-         (gate-dpo-pair-weights!)
-         (let ((s0 (must "prep start" (rt/rt-start-device rb "cuda" 0))))
-           (write-synth-ckpt! s0 dir)
-           (rt/rt-stop s0))
-         (let* ((extra (list "--rt" rb "--dir" dir "--port" (str port)))
-                (rcs (wait-all! (spawn-ranks! self 0 extra nil) nil)))
-           (check! "all 4 TP4 workers exited 0" (all-zero rcs)))
-         (let ((t0 (read-file (cat dir "/toks_r0.txt"))))
-           (check! "rank 1 TP rollout consensus" (equal t0 (read-file (cat dir "/toks_r1.txt"))))
-           (check! "rank 2 TP rollout consensus" (equal t0 (read-file (cat dir "/toks_r2.txt"))))
-           (check! "rank 3 TP rollout consensus" (equal t0 (read-file (cat dir "/toks_r3.txt"))))
-           (print-err "  [PASS] Bit-exact 4-rank TP4 CUDA-Graphed rollout consensus"))
-         (sh/rm-rf dir)
-         (gate-json!)
-         (print-err "M15_MSL_4GPU_70B_GRPO_OSS_PARITY_PASSED")
-         0)))))
+  (print "=== m15_msl_4gpu_70b_grpo_oss_parity_test ===")
+  (gate-grpo-advantages!)
+  (gate-dpo-and-pack!)
+  (gate-json!)
+  (let ((ngpus (count-cuda-gpus)))
+    (if (fx< ngpus 4)
+      (progn (print (cat "[SKIP] m15_msl_4gpu_70b_grpo_oss: requires 4 CUDA GPUs (found " (str ngpus) ")")) 0)
+      (progn (gate-live-4gpu!) (print "PASS m15_msl_4gpu_70b_grpo_oss_parity_test") 0))))

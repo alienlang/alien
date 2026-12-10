@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 91 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 92 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_minmax/10, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_un/9, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_lower_inst_op/7]).
+-export([xa_be_a64_emit_sp_addr/3, xa_be_a64_ffi_norm_ty/1, xa_be_a64_ffi_param_ty/1, xa_be_a64_ffi_canon_params_loop/3, xa_be_a64_find_extern_params/2, xa_be_a64_ext_arg_tys_loop/4, xa_be_a64_classify_args/3, xa_be_a64_stack_arg_bytes_loop/3, xa_be_a64_emit_ext_stack_args_loop/10, xa_be_a64_ext_reg_pairs_loop/6, xa_be_a64_emit_ext_reg_args/7, xa_be_a64_emit_call_ext/11, xa_be_a64_emit_scrub_list/3, xa_be_a64_find_scrub_locs/2, xa_be_a64_move_stage_to_dsts/7, xa_be_a64_emit_arena_exit/9, xa_be_a64_emit_catch_enter/4, xa_be_a64_emit_fpr_binop/11, xa_be_a64_op_fpr_reg/4, xa_be_a64_emit_fma_op/11, xa_be_a64_emit_fma/10, xa_be_a64_emit_fcvt/9, xa_be_a64_emit_fcmp_flags/7, xa_be_a64_fcmp_single_cc/1, xa_be_a64_emit_fcmp/8, xa_be_a64_minos_major/1, xa_be_a64_mt_opts_with_lse/2, xa_be_a64_cmod_with_lse/2, xa_be_a64_use_lse_p/1, xa_be_a64_cli_lse_after_dd_p/3, xa_be_a64_cli_lse_p/0, xa_be_a64_emit_atomic/9, xa_be_a64_vec_info/1, xa_be_a64_v_arr_of/1, xa_be_a64_v_mem_wk/1, xa_be_a64_v_src/7, xa_be_a64_v_dst_reg/2, xa_be_a64_v_put/4, xa_be_a64_op_gpr_reg/4, xa_be_a64_v_addr/7, xa_be_a64_emit_v_load/8, xa_be_a64_emit_v_store/7, xa_be_a64_emit_v_broadcast/8, xa_be_a64_simd_lane_step/7, xa_be_a64_simd_lane_loop/8, xa_be_a64_emit_v_lane_op/11, xa_be_a64_v_chk_inst/4, xa_be_a64_v_wide_ty_p/1, xa_be_a64_v_wide_ops_p/2, xa_be_a64_v_neon_mn/2, xa_be_a64_v_op_arr/2, xa_be_a64_emit_v_neon_minmax/10, xa_be_a64_emit_v_neon_bin/10, xa_be_a64_emit_v_neon_un/9, xa_be_a64_emit_v_neon_fma/11, xa_be_a64_emit_v_widen/8, xa_be_a64_emit_v_extract/10, xa_be_a64_v_mask_fold_loop/4, xa_be_a64_emit_v_movemask/8, xa_be_a64_emit_v_neon_reduce/8, xa_be_a64_simd_red_float_step/5, xa_be_a64_simd_red_float_loop/8, xa_be_a64_simd_red_int_loop/8, xa_be_a64_emit_v_reduce/8, xa_be_a64_sys_num/1, xa_be_a64_cmp_op_p/1, xa_be_a64_cmp_op_cc/1, xa_be_a64_emit_select_csel/11, xa_be_a64_emit_select_fcsel/9, xa_be_a64_sel_arm_kind/4, xa_be_a64_emit_memcpy_unroll/3, xa_be_a64_fold_trunc_imm/2, xa_be_a64_lower_inst/5, xa_be_a64_lower_inst_op/7]).
 
 %% Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
 xa_be_a64_emit_sp_addr(Rd, Off, St) ->
@@ -299,19 +299,27 @@ xa_be_a64_emit_call_ext(RawP, Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Cmo
     end,
     St2 = case al_truthy(RawP) of
         true -> St1;
-        false ->
-            _Th1 = St1,
-            _Th2 = xa_be_a64_emit_load_off(x, 16, 28, 70056, 17, _Th1),
-            _Th3 = xa_be_a64_emit_store_off(x, 16, 31, SpillBytes, 17, _Th2),
-            _Th4 = xa_be_a64_emit_store_off(x, 29, 31, al_wrap((SpillBytes + 8)), 17, _Th3),
+        false -> case (SpillBytes =< 504) of
+            true -> _Th1 = St1,
+            _Th2 = xa_be_a64_emit(['add-i12', 17, 28, 17], _Th1),
+            _Th3 = xa_be_a64_emit(['ldr-x', 16, 17, 424], _Th2),
+            _Th4 = xa_be_a64_emit(['stp-off', 16, 29, 31, al_div(SpillBytes, 8)], _Th3),
             _Th5 = xa_be_a64_emit_sp_addr(16, SpillBytes, _Th4),
-            _Th6 = xa_be_a64_emit_store_off(x, 16, 28, 70056, 17, _Th5),
-            _Th7 = xa_be_a64_emit_store_off(x, 27, 28, 70016, 17, _Th6),
-            xa_be_a64_emit_store_off(x, 26, 28, 70024, 17, _Th7)
+            _Th6 = xa_be_a64_emit(['str-x', 16, 17, 424], _Th5),
+            xa_be_a64_emit(['stp-off', 27, 26, 17, 48], _Th6);
+            false -> _Th1_1 = St1,
+            _Th2_1 = xa_be_a64_emit_load_off(x, 16, 28, 70056, 17, _Th1_1),
+            _Th3_1 = xa_be_a64_emit_store_off(x, 16, 31, SpillBytes, 17, _Th2_1),
+            _Th4_1 = xa_be_a64_emit_store_off(x, 29, 31, al_wrap((SpillBytes + 8)), 17, _Th3_1),
+            _Th5_1 = xa_be_a64_emit_sp_addr(16, SpillBytes, _Th4_1),
+            _Th6_1 = xa_be_a64_emit(['add-i12', 17, 28, 17], _Th5_1),
+            _Th7 = xa_be_a64_emit(['str-x', 16, 17, 424], _Th6_1),
+            xa_be_a64_emit(['stp-off', 27, 26, 17, 48], _Th7)
+        end
     end,
     St3 = begin
-        _Th1_1 = St2,
-        _Th2_1 = xa_be_a64_emit_ext_stack_args_loop(
+        _Th1_2 = St2,
+        _Th2_2 = xa_be_a64_emit_ext_stack_args_loop(
             ClsList,
             Cargs,
             ArgTys,
@@ -321,19 +329,25 @@ xa_be_a64_emit_call_ext(RawP, Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, Cmo
             Vmap,
             Fr,
             DataMap,
-            _Th1_1
+            _Th1_2
         ),
-        _Th3_1 = xa_be_a64_emit_ext_reg_args(ClsList, Cargs, LocMap, Vmap, Fr, DataMap, _Th2_1),
-        xa_be_a64_emit([bl, CName], _Th3_1)
+        _Th3_2 = xa_be_a64_emit_ext_reg_args(ClsList, Cargs, LocMap, Vmap, Fr, DataMap, _Th2_2),
+        xa_be_a64_emit([bl, CName], _Th3_2)
     end,
     St4 = case al_truthy(RawP) of
         true -> St3;
-        false ->
-            _Th1_2 = St3,
-            _Th2_2 = xa_be_a64_emit_load_off(x, 27, 28, 70016, 17, _Th1_2),
-            _Th3_2 = xa_be_a64_emit_load_off(x, 26, 28, 70024, 17, _Th2_2),
-            _Th4_1 = xa_be_a64_emit_load_off(x, 16, 31, SpillBytes, 17, _Th3_2),
-            xa_be_a64_emit_store_off(x, 16, 28, 70056, 17, _Th4_1)
+        false -> case (SpillBytes =< 32760) of
+            true -> _Th1_3 = St3,
+            _Th2_3 = xa_be_a64_emit(['add-i12', 17, 28, 17], _Th1_3),
+            _Th3_3 = xa_be_a64_emit(['ldp-off', 27, 26, 17, 48], _Th2_3),
+            _Th4_2 = xa_be_a64_emit(['ldr-x', 16, 31, SpillBytes], _Th3_3),
+            xa_be_a64_emit(['str-x', 16, 17, 424], _Th4_2);
+            false -> _Th1_4 = St3,
+            _Th2_4 = xa_be_a64_emit(['add-i12', 17, 28, 17], _Th1_4),
+            _Th3_4 = xa_be_a64_emit(['ldp-off', 27, 26, 17, 48], _Th2_4),
+            _Th4_3 = xa_be_a64_emit_load_off(x, 16, 31, SpillBytes, 17, _Th3_4),
+            xa_be_a64_emit_store_off(x, 16, 28, 70056, 17, _Th4_3)
+        end
     end,
     St5 = case (TotalFrame > 0) of
         true -> xa_be_a64_emit_add_off(31, 31, TotalFrame, 17, St4);
@@ -440,13 +454,11 @@ xa_be_a64_emit_catch_enter(Args, BlkLblMap, Bmap, St) ->
     _Th12 = xa_be_a64_emit([lbl, Lzer], _Th11),
     _Th13 = xa_be_a64_emit_add_off(2, 28, 8704, 17, _Th12),
     _Th14 = xa_be_a64_emit([lbl, Lpush], _Th13),
-    _Th15 = xa_be_a64_emit(['str-x', 1, 2, 0], _Th14),
-    _Th16 = xa_be_a64_emit(['str-x', 29, 2, 8], _Th15),
-    _Th17 = xa_be_a64_emit(['mov-rr', 0, 31], _Th16),
-    _Th18 = xa_be_a64_emit(['str-x', 0, 2, 16], _Th17),
-    _Th19 = xa_be_a64_emit(['adr-lbl', 0, Hlbl], _Th18),
-    _Th20 = xa_be_a64_emit(['str-x', 0, 2, 24], _Th19),
-    xa_be_a64_emit(['str-x', 2, 28, 208], _Th20).
+    _Th15 = xa_be_a64_emit(['stp-off', 1, 29, 2, 0], _Th14),
+    _Th16 = xa_be_a64_emit(['mov-rr', 0, 31], _Th15),
+    _Th17 = xa_be_a64_emit(['adr-lbl', 16, Hlbl], _Th16),
+    _Th18 = xa_be_a64_emit(['stp-off', 0, 16, 2, 2], _Th17),
+    xa_be_a64_emit(['str-x', 2, 28, 208], _Th18).
 
 %% Scalar FP & Conversions
 %% Lower 3-address scalar FP binary ops (`l.fadd/fsub/fmul/fdiv`), promoting f32 through f64 to match x64 semantics.
@@ -2979,6 +2991,34 @@ xa_be_a64_emit_select_csel(Dg, Cc, Kt, Kf, OpT, OpF, LocMap, Vmap, Fr, DataMap, 
         end
     end.
 
+%% Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
+xa_be_a64_emit_select_fcsel(Dx, Cc, OpT, OpF, LocMap, Vmap, Fr, DataMap, St) ->
+    Tx = case (xa_air_v_op_tag(OpT) =:= var) of
+        true -> xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(OpT), LocMap, Vmap, Fr));
+        false -> -1
+    end,
+    Fx = case (xa_air_v_op_tag(OpF) =:= var) of
+        true -> xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(OpF), LocMap, Vmap, Fr));
+        false -> -1
+    end,
+    Rt = case (Tx >= 0) of
+        true -> Tx;
+        false -> 30
+    end,
+    Rf = case (Fx >= 0) of
+        true -> Fx;
+        false -> 31
+    end,
+    St1 = case (Tx >= 0) of
+        true -> St;
+        false -> xa_be_a64_load_op_fpr(OpT, 30, LocMap, Vmap, Fr, DataMap, St)
+    end,
+    St2 = case (Fx >= 0) of
+        true -> St1;
+        false -> xa_be_a64_load_op_fpr(OpF, 31, LocMap, Vmap, Fr, DataMap, St1)
+    end,
+    xa_be_a64_emit(['fcsel-d', Dx, Rt, Rf, Cc], St2).
+
 %% Main per-instruction lowering dispatcher
 %% Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
 xa_be_a64_sel_arm_kind(Op, LocMap, Vmap, Fr) ->
@@ -3565,6 +3605,7 @@ end of
                                                         OpT = al_nth(1, Args),
                                                         OpF = al_nth(2, Args),
                                                         Dg = xa_be_a64_op_gpr_id(D0Xloc),
+                                                        Dx = xa_be_a64_op_fpr_id(D0Xloc),
                                                         Kt = case (Dg >= 0) of
                                                             true -> xa_be_a64_sel_arm_kind(OpT, LocMap, Vmap, Fr);
                                                             false -> nil
@@ -3576,32 +3617,44 @@ end of
                                                         case ((Dg >= 0) andalso
                                                             (not al_truthy(xa_air_v_float_type_p(D0Ty))) andalso
                                                             (not ((al_car(Kt) =:= mem) andalso (al_car(Kf) =:= mem)))) of
-                                                            true ->
-                                                                Cg = case (xa_air_v_op_tag(OpC) =:= var) of
+                                                            true -> Cg = case (xa_air_v_op_tag(OpC) =:= var) of
+                                                                true -> xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(OpC), LocMap, Vmap, Fr));
+                                                                false -> -1
+                                                            end,
+                                                            St1 = case (Cg >= 0) of
+                                                                true -> xa_be_a64_emit(['cmp-i', Cg, 0], St);
+                                                                false ->
+                                                                    _Th1_1 = St,
+                                                                    _Th2_1 = xa_be_a64_load_op_gpr(OpC, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
+                                                                    xa_be_a64_emit(['cmp-i', 16, 0], _Th2_1)
+                                                            end,
+                                                            xa_be_a64_emit_select_csel(Dg, "ne", Kt, Kf, OpT, OpF, LocMap, Vmap, Fr, DataMap, St1);
+                                                            false -> case ((Dx >= 0) andalso (al_str(D0Ty) =:= "f64")) of
+                                                                true -> Cg_1 = case (xa_air_v_op_tag(OpC) =:= var) of
                                                                     true -> xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(OpC), LocMap, Vmap, Fr));
                                                                     false -> -1
                                                                 end,
-                                                                St1 = case (Cg >= 0) of
-                                                                    true -> xa_be_a64_emit(['cmp-i', Cg, 0], St);
+                                                                St1_1 = case (Cg_1 >= 0) of
+                                                                    true -> xa_be_a64_emit(['cmp-i', Cg_1, 0], St);
                                                                     false ->
-                                                                        _Th1_1 = St,
-                                                                        _Th2_1 = xa_be_a64_load_op_gpr(OpC, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_1),
-                                                                        xa_be_a64_emit(['cmp-i', 16, 0], _Th2_1)
+                                                                        _Th1_2 = St,
+                                                                        _Th2_2 = xa_be_a64_load_op_gpr(OpC, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
+                                                                        xa_be_a64_emit(['cmp-i', 16, 0], _Th2_2)
                                                                 end,
-                                                                xa_be_a64_emit_select_csel(Dg, "ne", Kt, Kf, OpT, OpF, LocMap, Vmap, Fr, DataMap, St1);
-                                                            false ->
-                                                                LfR = xa_be_a64_new_lbl(".Lself_", St),
+                                                                xa_be_a64_emit_select_fcsel(Dx, "ne", OpT, OpF, LocMap, Vmap, Fr, DataMap, St1_1);
+                                                                false -> LfR = xa_be_a64_new_lbl(".Lself_", St),
                                                                 Lf = al_car(LfR),
                                                                 LdnR = xa_be_a64_new_lbl(".Lseldn_", al_cdr(LfR)),
                                                                 Ldn = al_car(LdnR),
-                                                                _Th1_2 = al_cdr(LdnR),
-                                                                _Th2_2 = xa_be_a64_load_op_gpr(OpC, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_2),
-                                                                _Th3_1 = xa_be_a64_emit([cbz, 16, Lf], _Th2_2),
+                                                                _Th1_3 = al_cdr(LdnR),
+                                                                _Th2_3 = xa_be_a64_load_op_gpr(OpC, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_3),
+                                                                _Th3_1 = xa_be_a64_emit([cbz, 16, Lf], _Th2_3),
                                                                 _Th4 = xa_be_a64_move_op_to_xloc(D0Xloc, OpT, LocMap, Vmap, Fr, nil, DataMap, _Th3_1),
                                                                 _Th5 = xa_be_a64_emit([b, Ldn], _Th4),
                                                                 _Th6 = xa_be_a64_emit([lbl, Lf], _Th5),
                                                                 _Th7 = xa_be_a64_move_op_to_xloc(D0Xloc, OpF, LocMap, Vmap, Fr, nil, DataMap, _Th6),
                                                                 xa_be_a64_emit([lbl, Ldn], _Th7)
+                                                            end
                                                         end;
                                                         false -> case (Opstr =:= "l.sym.addr") of
                                                             true -> Lbl = al_str(xa_air_v_op_arg1(al_nth(0, Args))),
@@ -3610,9 +3663,9 @@ end of
                                                                 true -> Dg_1;
                                                                 false -> 16
                                                             end,
-                                                            _Th1_3 = St,
-                                                            _Th2_3 = xa_be_a64_emit(['adr-lbl', RD_1, Lbl], _Th1_3),
-                                                            xa_be_a64_store_gpr(D0Xloc, RD_1, _Th2_3);
+                                                            _Th1_4 = St,
+                                                            _Th2_4 = xa_be_a64_emit(['adr-lbl', RD_1, Lbl], _Th1_4),
+                                                            xa_be_a64_store_gpr(D0Xloc, RD_1, _Th2_4);
                                                             false -> case (Opstr =:= "l.sys") of
                                                                 true -> CmodC = case (al_len(Ctx) > 13) of
                                                                     true -> al_at(Ctx, 13);
@@ -3642,12 +3695,12 @@ end of
                                                                             true -> nil;
                                                                             false -> xa_air_ra_resolve_parcopy(al_car(Sp), "x16")
                                                                         end,
-                                                                        _Th1_4 = case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
+                                                                        _Th1_5 = case ((is_list(Movs) andalso Movs =/= []) andalso (al_car(Movs) =:= err)) of
                                                                             true -> error(("A64 syscall parcopy error: " ++ al_nth(1, Movs)));
                                                                             false -> xa_be_a64_emit_parcopy_movs(Movs, Fr, St)
                                                                         end,
-                                                                        _Th2_4 = xa_be_a64_load_imm_typed_args(al_cdr(Sp), LocMap, Vmap, Fr, DataMap, _Th1_4),
-                                                                        _Th3_2 = xa_be_a64_emit([svc, 0], _Th2_4),
+                                                                        _Th2_5 = xa_be_a64_load_imm_typed_args(al_cdr(Sp), LocMap, Vmap, Fr, DataMap, _Th1_5),
+                                                                        _Th3_2 = xa_be_a64_emit([svc, 0], _Th2_5),
                                                                         xa_be_a64_store_gpr(D0Xloc, 0, _Th3_2)
                                                                 end;
                                                                 false -> case (Opstr =:= "l.spin-hint") of

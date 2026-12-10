@@ -1,0 +1,647 @@
+#!/usr/bin/env alien-run
+;;; M13 CR19-W15: Pure-.aln End-to-End Quantized DLRM-V2 Serving Engine
+;;; Verification Suite (lib/ml/recsys_quant_serve.aln).
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_quant_serve_test.aln
+
+(import ml.recsys_quant_serve :as qs)
+(import ml.recsys_metrics :as rm)
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts with a clear diagnostic when an invariant fails.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr19_quant_serve_test: FAIL: " label))))
+
+;; Unwraps (ok . v) or aborts with who.
+(def- ok ((who str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_quant_serve_test: " who ": " (format-sexp r)))))
+
+;; True when thunk raises an error (fail-closed guard check).
+(def- raises-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
+(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
+  (let ((p (sh/which name)))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
+      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
+      (t ""))))
+
+;; Finds a C compiler on PATH, or "".
+(def- find-cc () -> str (!fs-ro !exec !try)
+  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
+    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
+
+;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
+(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (not (and (stringp v) (equal v "")))))
+
+;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
+(def- cuda-required-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+    (and (stringp v) (equal v "1"))))
+
+;; True when ALIEN_CR19_SANITIZE=1 is set.
+(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
+    (and (stringp v) (equal v "1"))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic Synthetic FP32 Model & Batch Generators
+;; ---------------------------------------------------------------------------
+
+;; Fills an affine !f32-vec with small deterministic values in [-scale, scale].
+(def- fill-det! ((v !f32-vec) (i i64) (n i64) (s0 i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fx+ (fx* s0 1103515245) 12345))
+           (u (f64- (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16383.5) 1.0))
+           ((v1 !f32-vec) (put v i (f64* u scale))))
+      (fill-det! v1 (fx+ i 1) n s1 scale))))
+
+;; Creates a deterministic f32-vec of length n scaled by `scale`.
+(def- make-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (let (((v0 !f32-vec) (f32-vec-make n 0.0)))
+    (fill-det! v0 0 n seed scale)))
+
+;; Builds synthetic FP32 weights and biases for an MLP stack.
+(def- make-mlp-wb ((prev i64) (dims (list i64)) (seed i64) (ws (list f32-vec))
+                   (bs (list f32-vec))) -> (pair (list f32-vec) (list f32-vec))
+  (if (null dims)
+    (cons (reverse ws) (reverse bs))
+    (let* ((n (car dims))
+           (w (make-f32 (fx* n prev) seed 0.25))
+           (b (make-f32 n (fx+ seed 17) 0.1)))
+      (make-mlp-wb n (cdr dims) (fx+ seed 31) (cons w ws) (cons b bs)))))
+
+;; Builds a uniform list of `t0` copies of `v`.
+(def- repeat-i64 ((t0 i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= t0 0) acc (repeat-i64 (fx- t0 1) v (cons v acc))))
+
+;; Packs a deterministic QuantDlrmModel for `cfg` with `rpt` rows per table.
+(def- build-model ((cfg qs/QuantDlrmCfg) (rpt i64) (seed i64)) -> qs/QuantDlrmModel
+  (let* ((nt (qs/quantdlrmcfg-t cfg)) (d (qs/quantdlrmcfg-d cfg))
+         (trows (repeat-i64 nt rpt nil))
+         (emb (make-f32 (fx* (fx* nt rpt) d) seed 0.35))
+         (bot (make-mlp-wb (qs/quantdlrmcfg-in-dim cfg) (qs/quantdlrmcfg-bot-dims cfg) (fx+ seed 101) nil nil))
+         (idim (qs/quant-dlrm-inter-dim nt d))
+         (top (make-mlp-wb idim (qs/quantdlrmcfg-top-dims cfg) (fx+ seed 202) nil nil)))
+    (qs/quant-dlrm-pack-from-fp32 cfg trows emb (car bot) (cdr bot) (car top) (cdr top))))
+
+;; Fills deterministic i32-vec [0, n) with `(i * step + off) mod modv` (or linear when modv==0).
+(def- fill-i32! ((v !i32-vec) (i i64) (n i64) (step i64) (off i64) (modv i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let* ((raw (fx+ (fx* i step) off))
+           (val (if (fx> modv 0) (fxmod raw modv) raw))
+           ((v1 !i32-vec) (put v i val)))
+      (fill-i32! v1 (fx+ i 1) n step off modv))))
+
+;; Creates a deterministic i32-vec.
+(def- make-i32 ((n i64) (step i64) (off i64) (modv i64)) -> i32-vec
+  (let (((v0 !i32-vec) (i32-vec-make n 0)))
+    (fill-i32! v0 0 n step off modv)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Config/Stats/NaN/Safetensors
+;; ---------------------------------------------------------------------------
+
+;; Counts non-comment lines containing needle.
+(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+  (if (null ls) acc
+    (let ((tr (s/trim-left (car ls))))
+      (count-code-lines (cdr ls) needle
+                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
+
+;; Verifies lib/ml/recsys_quant_serve.aln passes --caps none with 0 !dyn and 0 bra.uni.
+(def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "lib/ml/recsys_quant_serve.aln"))
+         (ls (s/split-lines src))
+         (_nd (check "0 !dyn in recsys_quant_serve.aln" (fx= (count-code-lines ls "!dyn" 0) 0)))
+         (_nb (check "0 bra.uni in recsys_quant_serve.aln" (fx= (count-code-lines ls "bra.uni" 0) 0)))
+         (probe (cat dir "/caps_probe.aln"))
+         (_w (write-file probe
+               (cat "(import ml.recsys_quant_serve :as qs)\n"
+                    "(def main () -> i64\n"
+                    "  (let* ((c (qs/make-quantdlrmcfg 1 4 32 16 (list 32) (list 32 1) 4 'f16 4 'bf16))\n"
+                    "         (ks (qs/quant-dlrm-serve-kernels-for \"sm_80\" c)))\n"
+                    "    (if (and (qs/quant-dlrm-cfg-ok-p c) (fx= (length ks) 3)) 0 1)))\n")))
+         (r (sh/exec-cmd (list "build/alien" "--caps" "none" "--lib-dir" "lib" "--file" probe "--run" "main") "")))
+    (check (cat "recsys_quant_serve passes --caps none: " (at r 2)) (fx= (at r 0) 0))
+    (print "[OK] cr19_quant_serve_caps_none (0 !dyn, 0 bra.uni, --caps none clean)")
+    t))
+
+;; Verifies fail-closed config validation, QuantMemoryStats (>= 3.5x vs FP16), and NaN/Inf rejection.
+(def- gate-cfg-and-pack! () -> bool (!io !try)
+  (let* ((good (qs/make-quantdlrmcfg 16 8 128 16 (list 64 128) (list 128 64 1) 4 'f16 4 'bf16))
+         (_g (check "valid cfg passes" (qs/quant-dlrm-cfg-ok-p good)))
+         (_b0 (check "B=0 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 0 4 32 16 '(32) '(32 1) 4 'f16 4 'bf16)))))
+         (_b1 (check "B=65536 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 65536 4 32 16 '(32) '(32 1) 4 'f16 4 'bf16)))))
+         (_t0 (check "T=0 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 0 32 16 '(32) '(32 1) 4 'f16 4 'bf16)))))
+         (_t1 (check "T=65 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 65 32 16 '(32) '(32 1) 4 'f16 4 'bf16)))))
+         (_d0 (check "D=15 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 15 16 '(15) '(32 1) 4 'f16 4 'bf16)))))
+         (_d1 (check "D=513 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 513 16 '(513) '(32 1) 4 'f16 4 'bf16)))))
+         (_in0 (check "in_dim=0 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 0 '(32) '(32 1) 4 'f16 4 'bf16)))))
+         (_be (check "empty bot_dims rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 nil '(32 1) 4 'f16 4 'bf16)))))
+         (_bm (check "last(bot_dims)!=D rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 '(64) '(32 1) 4 'f16 4 'bf16)))))
+         (_te (check "empty top_dims rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 '(32) nil 4 'f16 4 'bf16)))))
+         (_eb (check "emb_bits=2 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 '(32) '(32 1) 2 'f16 4 'bf16)))))
+         (_eq (check "emb_qp_mode='bf16 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 '(32) '(32 1) 4 'bf16 4 'bf16)))))
+         (_mb (check "mlp_bits=16 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 '(32) '(32 1) 4 'f16 16 'bf16)))))
+         (_ad (check "act_dt='f32 rejected" (not (qs/quant-dlrm-cfg-ok-p (qs/make-quantdlrmcfg 1 4 32 16 '(32) '(32 1) 4 'f16 4 'f32)))))
+         ;; Compression ratio verification for INT4/W4A16 (D=128, 26 tables x 1000 rows)
+         (st (qs/quant-dlrm-memory-stats good 26000))
+         (_c16 (check (cat "INT4/W4A16 compression_vs_fp16 >= 3.5x, got=" (str (qs/quantmemorystats-compression-vs-fp16 st)))
+                      (not (f64< (qs/quantmemorystats-compression-vs-fp16 st) 3.5))))
+         (_c32 (check (cat "INT4/W4A16 compression_vs_fp32 >= 7.0x, got=" (str (qs/quantmemorystats-compression-vs-fp32 st)))
+                      (not (f64< (qs/quantmemorystats-compression-vs-fp32 st) 7.0))))
+         ;; NaN/Inf fail-closed pack tests
+         (csm (qs/make-quantdlrmcfg 2 2 16 8 '(16) '(16 1) 4 'f16 4 'bf16))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (e-ok (make-f32 (fx* 8 16) 1 0.2))
+         (e-nan (put (make-f32 (fx* 8 16) 1 0.2) 5 nan))
+         (bw-ok (list (make-f32 (fx* 16 8) 2 0.2)))
+         (bw-inf (list (put (make-f32 (fx* 16 8) 2 0.2) 3 inf)))
+         (bb-ok (list (make-f32 16 3 0.1)))
+         (idim (qs/quant-dlrm-inter-dim 2 16))
+         (tw-ok (list (make-f32 (fx* 16 idim) 4 0.2) (make-f32 16 5 0.2)))
+         (tb-ok (list (make-f32 16 6 0.1) (make-f32 1 7 0.1)))
+         (tb-nan (list (put (make-f32 16 6 0.1) 2 nan) (make-f32 1 7 0.1)))
+         ;; f16 overflow fail-closed pack tests (1e6 embeddings for 'f16/'inline qparams, 1e6 biases for act_dt='f16)
+         (c-inl (qs/make-quantdlrmcfg 2 2 16 8 '(16) '(16 1) 4 'inline 4 'bf16))
+         (c-f16 (qs/make-quantdlrmcfg 2 2 16 8 '(16) '(16 1) 4 'f32 4 'f16))
+         (e-big (put (make-f32 (fx* 8 16) 1 0.2) 0 1000000.0))
+         (bb-big (list (put (make-f32 16 3 0.1) 0 1000000.0)))
+         (tb-big (list (make-f32 16 6 0.1) (put (make-f32 1 7 0.1) 0 -1000000.0))))
+    (check "pack rejects NaN emb" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-nan bw-ok bb-ok tw-ok tb-ok))))
+    (check "pack rejects +Inf bot weight" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-ok bw-inf bb-ok tw-ok tb-ok))))
+    (check "pack rejects NaN top bias" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-ok bw-ok bb-ok tw-ok tb-nan))))
+    (check "pack rejects 1e6 emb for 'f16 qparams" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 csm '(4 4) e-big bw-ok bb-ok tw-ok tb-ok))))
+    (check "pack rejects 1e6 emb for 'inline qparams" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-inl '(4 4) e-big bw-ok bb-ok tw-ok tb-ok))))
+    (check "pack rejects 1e6 bot bias for act_dt='f16" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-f16 '(4 4) e-ok bw-ok bb-big tw-ok tb-ok))))
+    (check "pack rejects -1e6 top bias for act_dt='f16" (raises-p (lambda () (qs/quant-dlrm-pack-from-fp32 c-f16 '(4 4) e-ok bw-ok bb-ok tw-ok tb-big))))
+    (print (cat "[OK] cr19_quant_serve_cfg_pack (14x fail-closed cfg, 3x NaN/Inf + 4x f16-overflow pack, INT4/W4A16="
+                (str (qs/quantmemorystats-compression-vs-fp16 st)) "x vs FP16, "
+                (str (qs/quantmemorystats-compression-vs-fp32 st)) "x vs FP32)"))
+    t))
+
+;; True when two f64-vecs are bit-for-bit identical across n elements.
+(def- f64-eq-p ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f64-eq-p a b (fx+ i 1) n))))
+
+;; Converts a decoded StFile's tensors map into a list of StEntry, optionally replacing/dropping one key.
+(def- stfile-to-entries ((sf rm/StFile) (drop-k str) (repl-k str) (repl-e any)) -> (list rm/StEntry)
+  (let ((ts (rm/stfile-tensors sf)))
+    (stfile-to-entries-go (rm/stfile-keys sf) ts drop-k repl-k repl-e nil)))
+
+;; Tail helper rebuilding StEntry list from decoded StFile.
+(def- stfile-to-entries-go ((ks (list str)) (ts (map str rm/StTensor)) (drop-k str)
+                            (repl-k str) (repl-e any) (acc (list rm/StEntry))) -> (list rm/StEntry)
+  (if (null ks)
+    acc
+    (let* ((k (car ks)) (t0 (get ts k)))
+      (cond
+        ((equal k drop-k) (stfile-to-entries-go (cdr ks) ts drop-k repl-k repl-e acc))
+        ((equal k repl-k) (stfile-to-entries-go (cdr ks) ts drop-k repl-k repl-e (cons repl-e acc)))
+        (t (let ((e (rm/make-stentry k (rm/sttensor-dtype t0) (rm/sttensor-shape t0)
+                                     (slice-to-string (rm/sttensor-raw t0)))))
+             (stfile-to-entries-go (cdr ks) ts drop-k repl-k repl-e (cons e acc))))))))
+
+;; Checks that quant-dlrm-safetensors-decode returns (err . msg) without throwing.
+(def- decode-err-p ((img str)) -> bool !try
+  (let ((r (xa-try (lambda () (qs/quant-dlrm-safetensors-decode img)))))
+    (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'err))))
+
+;; Checks that quant-dlrm-safetensors-encode returns (err . msg) without throwing.
+(def- encode-err-p ((m qs/QuantDlrmModel)) -> bool !try
+  (let ((r (xa-try (lambda () (qs/quant-dlrm-safetensors-encode m)))))
+    (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'err))))
+
+;; Verifies .safetensors v1 round-trip across all 3 qp-modes + 14 hostile decode + 4 malformed encode cases.
+(def- gate-safetensors! () -> bool (!io !try)
+  (let* ((c1 (qs/make-quantdlrmcfg 4 3 32 16 '(32 32) '(32 1) 4 'f16 4 'bf16))
+         (c2 (qs/make-quantdlrmcfg 4 3 32 16 '(32 32) '(32 1) 8 'f32 8 'f16))
+         (c3 (qs/make-quantdlrmcfg 4 3 32 16 '(32 32) '(32 1) 4 'inline 8 'bf16))
+         (m1 (build-model c1 8 11)) (m2 (build-model c2 8 22)) (m3 (build-model c3 8 33))
+         (img1 (ok "enc1" (qs/quant-dlrm-safetensors-encode m1)))
+         (img2 (ok "enc2" (qs/quant-dlrm-safetensors-encode m2)))
+         (img3 (ok "enc3" (qs/quant-dlrm-safetensors-encode m3)))
+         (d1 (ok "dec1" (qs/quant-dlrm-safetensors-decode img1)))
+         (d2 (ok "dec2" (qs/quant-dlrm-safetensors-decode img2)))
+         (d3 (ok "dec3" (qs/quant-dlrm-safetensors-decode img3)))
+         (x (make-f32 (fx* 4 16) 91 0.5))
+         (idx (make-i32 24 3 0 8)) (off (make-i32 13 2 0 0)) (toff (make-i32 3 8 0 0))
+         (_r1 (check "st roundtrip f16 ref exact"
+                     (f64-eq-p (qs/quant-dlrm-cpu-fp64-ref m1 x idx off toff)
+                               (qs/quant-dlrm-cpu-fp64-ref d1 x idx off toff) 0 4)))
+         (_r2 (check "st roundtrip f32 ref exact"
+                     (f64-eq-p (qs/quant-dlrm-cpu-fp64-ref m2 x idx off toff)
+                               (qs/quant-dlrm-cpu-fp64-ref d2 x idx off toff) 0 4)))
+         (_r3 (check "st roundtrip inline ref exact"
+                     (f64-eq-p (qs/quant-dlrm-cpu-fp64-ref m3 x idx off toff)
+                               (qs/quant-dlrm-cpu-fp64-ref d3 x idx off toff) 0 4)))
+         ;; Hostile decode tests (all must return (err . msg), never throw)
+         (sf1 (ok "raw-sf1" (rm/st-decode img1)))
+         (meta1 (rm/stfile-metadata sf1))
+         (ents1 (stfile-to-entries sf1 "" "" nil))
+         (sf2 (ok "raw-sf2" (rm/st-decode img2)))
+         (meta2 (rm/stfile-metadata sf2))
+         (sf3 (ok "raw-sf3" (rm/st-decode img3)))
+         (meta3 (rm/stfile-metadata sf3))
+         (nan-b (rm/st-pack-f32v (put (make-f32 32 1 0.1) 0 (f64/ 0.0 0.0))))
+         (big-b (rm/st-pack-f32v (put (make-f32 32 1 0.1) 0 1000000.0)))
+         (bad-inl (put (qs/quantdlrmmodel-emb-q m3) 16 0))
+         (bad-inl2 (put bad-inl 17 126))
+         (e-nan-inl (rm/make-stentry "emb.q" "U8" (list 24 (qs/quantdlrmmodel-emb-row-bytes m3))
+                                     (bc/u8-vec-to-bytes bad-inl2)))
+         ;; Malformed hand-built models for encode validation (must return (err . msg), never throw)
+         (m-bad-ly (qs/make-quantdlrmmodel c1 (qs/quantdlrmmodel-table-rows m1) (qs/quantdlrmmodel-total-rows m1)
+                                           (qs/quantdlrmmodel-emb-row-bytes m1) (qs/quantdlrmmodel-emb-q m1)
+                                           (qs/quantdlrmmodel-emb-qp m1) (cdr (qs/quantdlrmmodel-bot-layers m1))
+                                           (qs/quantdlrmmodel-top-layers m1) (qs/quantdlrmmodel-stats m1)))
+         (m-bad-eq (qs/make-quantdlrmmodel c1 (qs/quantdlrmmodel-table-rows m1) (qs/quantdlrmmodel-total-rows m1)
+                                           (qs/quantdlrmmodel-emb-row-bytes m1) (u8-vec-make 1 0)
+                                           (qs/quantdlrmmodel-emb-qp m1) (qs/quantdlrmmodel-bot-layers m1)
+                                           (qs/quantdlrmmodel-top-layers m1) (qs/quantdlrmmodel-stats m1)))
+         (m-bad-qp (qs/make-quantdlrmmodel c1 (qs/quantdlrmmodel-table-rows m1) (qs/quantdlrmmodel-total-rows m1)
+                                           (qs/quantdlrmmodel-emb-row-bytes m1) (qs/quantdlrmmodel-emb-q m1)
+                                           (put (qs/quantdlrmmodel-emb-qp m1) 0 1000000.0)
+                                           (qs/quantdlrmmodel-bot-layers m1)
+                                           (qs/quantdlrmmodel-top-layers m1) (qs/quantdlrmmodel-stats m1)))
+         (b0 (car (qs/quantdlrmmodel-bot-layers m2)))
+         (b0-big (qs/make-quantmlplayer (qs/quantmlplayer-w-q b0) (qs/quantmlplayer-qparams b0)
+                                        (put (qs/quantmlplayer-bias b0) 0 1000000.0)
+                                        (qs/quantmlplayer-bits b0) (qs/quantmlplayer-n b0) (qs/quantmlplayer-k b0)))
+         (m-bad-bi (qs/make-quantdlrmmodel c2 (qs/quantdlrmmodel-table-rows m2) (qs/quantdlrmmodel-total-rows m2)
+                                           (qs/quantdlrmmodel-emb-row-bytes m2) (qs/quantdlrmmodel-emb-q m2)
+                                           (qs/quantdlrmmodel-emb-qp m2)
+                                           (cons b0-big (cdr (qs/quantdlrmmodel-bot-layers m2)))
+                                           (qs/quantdlrmmodel-top-layers m2) (qs/quantdlrmmodel-stats m2))))
+    (check "hostile 1: truncated/corrupt" (decode-err-p "short"))
+    (check "hostile 2: bad format" (decode-err-p (ok "h2" (rm/st-encode ents1 (put meta1 "format" "wrong")))))
+    (check "hostile 3: missing meta key" (decode-err-p (ok "h3" (rm/st-encode ents1 (del meta1 "act_dt")))))
+    (check "hostile 4: non-int B" (decode-err-p (ok "h4" (rm/st-encode ents1 (put meta1 "B" "abc")))))
+    (check "hostile 5: D out of range" (decode-err-p (ok "h5" (rm/st-encode ents1 (put meta1 "D" "8")))))
+    (check "hostile 6: last(bot_dims)!=D" (decode-err-p (ok "h6" (rm/st-encode ents1 (put meta1 "bot_dims" "32,64")))))
+    (check "hostile 7: table_rows len!=T" (decode-err-p (ok "h7" (rm/st-encode ents1 (put meta1 "table_rows" "8,8")))))
+    (check "hostile 8: unexpected extra tensor"
+           (decode-err-p (ok "h8" (rm/st-encode (cons (rm/make-stentry "rogue" "U8" '(1) "a") ents1) meta1))))
+    (check "hostile 9: missing tensor"
+           (decode-err-p (ok "h9" (rm/st-encode (stfile-to-entries sf1 "top.0.b" "" nil) meta1))))
+    (check "hostile 10: bad tensor dtype"
+           (decode-err-p (ok "h10" (rm/st-encode
+                                     (stfile-to-entries sf1 "" "bot.0.b"
+                                                        (rm/make-stentry "bot.0.b" "I32" '(32) (rm/st-pack-f32v (make-f32 32 1 0.0))))
+                                     meta1))))
+    (check "hostile 11: bad tensor shape"
+           (decode-err-p (ok "h11" (rm/st-encode
+                                     (stfile-to-entries sf1 "" "bot.0.b"
+                                                        (rm/make-stentry "bot.0.b" "F32" '(16) (rm/st-pack-f32v (make-f32 16 1 0.0))))
+                                     meta1))))
+    (check "hostile 12: NaN in F32 bias"
+           (decode-err-p (ok "h12" (rm/st-encode
+                                     (stfile-to-entries sf1 "" "bot.0.b"
+                                                        (rm/make-stentry "bot.0.b" "F32" '(32) nan-b))
+                                     meta1))))
+    (check "hostile 13: NaN in inline f16 qparam"
+           (decode-err-p (ok "h13" (rm/st-encode (stfile-to-entries sf3 "" "emb.q" e-nan-inl) meta3))))
+    (check "hostile 14: 1e6 bias when act_dt=f16"
+           (decode-err-p (ok "h14" (rm/st-encode
+                                     (stfile-to-entries sf2 "" "bot.0.b"
+                                                        (rm/make-stentry "bot.0.b" "F32" '(32) big-b))
+                                     meta2))))
+    (check "encode rejects wrong layer count" (encode-err-p m-bad-ly))
+    (check "encode rejects wrong emb_q length" (encode-err-p m-bad-eq))
+    (check "encode rejects overflowing f16 emb_qp" (encode-err-p m-bad-qp))
+    (check "encode rejects overflowing f16 bias" (encode-err-p m-bad-bi))
+    (print "[OK] cr19_quant_serve_safetensors (f32+f16+inline bit-exact roundtrip + 14x hostile decode + 4x malformed encode)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Live GPU End-to-End PLAN_CREATE + CUDA-Graph A/B/A + FP64 Parity
+;; ---------------------------------------------------------------------------
+
+;; Builds input ref map ("p:0", "p:1", ...).
+(def- p-refs ((keys (list str)) (idx i64) (acc (map str str))) -> (map str str)
+  (if (null keys) acc (p-refs (cdr keys) (fx+ idx 1) (put acc (car keys) (cat "p:" (str idx))))))
+
+;; Loads QuantDlrmKSpec kernels on an open CUDA daemon session.
+(def- load-ks! ((sess rt/RtSession) (ks (list qs/QuantDlrmKSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (qs/quantdlrmkspec-name k))
+           (kid (ok nm (rt/rt-kernel-load-ptx sess nm (qs/quantdlrmkspec-ptx k) (qs/quantdlrmkspec-threads k)))))
+      (load-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Frees a list of device handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
+
+;; True when two f32-vecs are bit-for-bit identical across n elements.
+(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
+
+;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Uploads a f32-vec in dtype `dt` ('bf16 or 'f16).
+(def- upload-act! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (if (eq dt 'bf16) (ok "up-bf16" (rt/rt-upload-bf16 sess v)) (ok "up-f16" (rt/rt-upload-f16 sess v))))
+
+;; Downloads a tensor handle in dtype `dt` ('bf16 or 'f16) as f32-vec.
+(def- download-act! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'bf16) (ok "dn-bf16" (rt/rt-download-bf16 sess h)) (ok "dn-f16" (rt/rt-download-f16 sess h))))
+
+;; Uploads one MLP stack's (w_q, qp, bias) handles in input-key order.
+(def- upload-mlp-layers! ((sess rt/RtSession) (dt sym) (lys (list qs/QuantMlpLayer))
+                          (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (null lys)
+    (reverse acc)
+    (let* ((ly (car lys))
+           (hw (ok "up-mw" (rt/rt-upload-bytes sess 'u8 (len (qs/quantmlplayer-w-q ly)) (qs/quantmlplayer-w-q ly))))
+           (hqp (ok "up-mqp" (rt/rt-upload-f32 sess (qs/quantmlplayer-qparams ly))))
+           (hb (upload-act! sess dt (qs/quantmlplayer-bias ly))))
+      (upload-mlp-layers! sess dt (cdr lys) (cons hb (cons hqp (cons hw acc)))))))
+
+;; Checks every GPU logit against quant-dlrm-cpu-fp64-ref within 16-bit tolerance.
+(def- check-logits-parity ((label str) (got f32-vec) (ref f64-vec) (i i64) (n i64)
+                           (atol f64) (rtol f64) (maxe f64)) -> f64
+  (if (fx>= i n)
+    maxe
+    (let* ((g (at got i)) (r (at ref i))
+           (df (f64- g r)) (ad (if (f64< df 0.0) (f64- 0.0 df) df))
+           (ar (if (f64< r 0.0) (f64- 0.0 r) r))
+           (lim (f64+ atol (f64* rtol ar))))
+      (if (f64> ad lim)
+        (error (cat "m13_cr19_quant_serve_test: PARITY FAIL " label " idx=" (str i)
+                    " got=" (str g) " ref=" (str r) " diff=" (str ad) " lim=" (str lim)))
+        (check-logits-parity label got ref (fx+ i 1) n atol rtol (if (f64> ad maxe) ad maxe))))))
+
+;; Parses a non-negative integer value from a space-delimited "key=val" payload (or -1 if missing).
+(def- parse-kv-i64 ((payload str) (pfx str)) -> i64
+  (parse-kv-go (s/split-char payload 32) pfx))
+
+;; Tail helper scanning space-delimited tokens for prefix `pfx`.
+(def- parse-kv-go ((toks (list str)) (pfx str)) -> i64
+  (cond
+    ((null toks) -1)
+    ((s/starts-with (car toks) pfx)
+     (parse-uint-str (sub (car toks) (len pfx) (len (car toks))) 0 0))
+    (t (parse-kv-go (cdr toks) pfx))))
+
+;; Parses an unsigned decimal integer string into i64 (or -1 on non-digit).
+(def- parse-uint-str ((raw str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx= (len raw) 0) -1)
+    ((fx>= i (len raw)) acc)
+    (t (let ((ch (byte raw i)))
+         (if (or (fx< ch 48) (fx> ch 57)) -1
+           (parse-uint-str raw (fx+ i 1) (fx+ (fx* acc 10) (fx- ch 48))))))))
+
+;; Runs one end-to-end quantized DLRM-V2 serving test: safetensors -> GPU PLAN_CREATE -> CUDA-Graph A/B/A -> FP64 parity.
+(def- run-e2e-case! ((sess rt/RtSession) (label str) (eb i64) (mb i64) (eqp sym)
+                     (adt sym) (b i64) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((nt 4) (d 32) (din 16) (rpt 16) (bdims '(32 32)) (tdims '(64 2))
+         (cfg (qs/make-quantdlrmcfg b nt d din bdims tdims eb eqp mb adt))
+         (m0 (build-model cfg rpt seed))
+         (img (ok "st-enc" (qs/quant-dlrm-safetensors-encode m0)))
+         (m (ok "st-dec" (qs/quant-dlrm-safetensors-decode img)))
+         (nrows (qs/quantdlrmmodel-total-rows m))
+         (nb (fx* nt b)) (nnz (fx* nb 2))
+         (ks (qs/quant-dlrm-serve-kernels-for "sm_80" cfg))
+         (kids (load-ks! sess ks (map)))
+         (keys (qs/quant-dlrm-serve-input-keys cfg))
+         (pl (qs/quant-dlrm-serve-plan-build cfg nrows nnz (p-refs keys 0 (map)) kids))
+         (pid (ok "pc" (rt/rt-plan-create sess (length keys) (qs/quantdlrmplan-out-regs pl) (qs/quantdlrmplan-lines pl))))
+         ;; Two distinct batches A and B
+         (xa (make-f32 (fx* b din) (fx+ seed 501) 0.6))
+         (xb (make-f32 (fx* b din) (fx+ seed 909) 0.6))
+         (ia (make-i32 nnz 3 1 rpt))
+         (ib (make-i32 nnz 5 2 rpt))
+         (off (make-i32 (fx+ nb 1) 2 0 0))
+         (toff (make-i32 nt rpt 0 0))
+         (hxa (upload-act! sess adt xa))
+         (hxb (upload-act! sess adt xb))
+         (hew (ok "up-ew" (rt/rt-upload-bytes sess 'u8 (len (qs/quantdlrmmodel-emb-q m)) (qs/quantdlrmmodel-emb-q m))))
+         (heqp (cond
+                 ((eq eqp 'inline) -1)
+                 ((eq eqp 'f16) (ok "up-eqph" (rt/rt-upload-f16 sess (qs/quantdlrmmodel-emb-qp m))))
+                 (t (ok "up-eqp" (rt/rt-upload-f32 sess (qs/quantdlrmmodel-emb-qp m))))))
+         (hia (ok "up-ia" (rt/rt-upload-i32 sess ia)))
+         (hib (ok "up-ib" (rt/rt-upload-i32 sess ib)))
+         (ho (ok "up-o" (rt/rt-upload-i32 sess off)))
+         (ht (ok "up-t" (rt/rt-upload-i32 sess toff)))
+         (hbot (upload-mlp-layers! sess adt (qs/quantdlrmmodel-bot-layers m) nil))
+         (htop (upload-mlp-layers! sess adt (qs/quantdlrmmodel-top-layers m) nil))
+         (sp-a (if (eq eqp 'inline) (list hew hia ho ht) (list hew heqp hia ho ht)))
+         (sp-b (if (eq eqp 'inline) (list hew hib ho ht) (list hew heqp hib ho ht)))
+         (in-a (append (cons hxa sp-a) hbot htop))
+         (in-b (append (cons hxb sp-b) hbot htop))
+         (oa1 (ok "a1" (rt/rt-plan-run sess pid in-a nil)))
+         (va1 (download-act! sess adt (car oa1)))
+         (ob (ok "b" (rt/rt-plan-run sess pid in-b nil)))
+         (vb (download-act! sess adt (car ob)))
+         (oa2 (ok "a2" (rt/rt-plan-run sess pid in-a nil)))
+         (va2 (download-act! sess adt (car oa2)))
+         (pinfo (str (ok "pinfo" (rt/rt-plan-info sess pid))))
+         (cg (parse-kv-i64 pinfo "cgraph="))
+         (caps (parse-kv-i64 pinfo "captures="))
+         (reps (parse-kv-i64 pinfo "replays="))
+         (nout (fx* b 2))
+         (ref-a (qs/quant-dlrm-cpu-fp64-ref m xa ia off toff))
+         (ref-b (qs/quant-dlrm-cpu-fp64-ref m xb ib off toff))
+         (atol (if (eq adt 'bf16) 0.02 0.02))
+         (rtol (if (eq adt 'bf16) 0.02 0.015))
+         (me-a (check-logits-parity (cat label "/A") va1 ref-a 0 nout atol rtol 0.0))
+         (me-b (check-logits-parity (cat label "/B") vb ref-b 0 nout atol rtol 0.0)))
+    (check (cat label " cgraph=1: " pinfo) (fx= cg 1))
+    (check (cat label " captures >= 1: " pinfo) (fx>= caps 1))
+    (check (cat label " replays >= 2: " pinfo) (fx>= reps 2))
+    (check (cat label " A/B/A bit-exact") (f32-eq-p va1 va2 0 nout))
+    (check (cat label " A != B") (not (f32-eq-p va1 vb 0 nout)))
+    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+    (rt/rt-plan-free sess pid)
+    (free-hs! sess (append (list hxa hxb hew hia hib ho ht) (if (fx>= heqp 0) (list heqp) nil) hbot htop))
+    (print (cat "  [OK] " label " (max_err_A=" (str me-a) ", max_err_B=" (str me-b)
+                ", captures=" (str caps) ", replays=" (str reps) ", A/B/A exact)"))
+    t))
+
+;; Runs live GPU Gate 2 across all 12 bitwidth/qparam/dtype/batch combinations + CUDA-Graph + active_handles==0.
+(def- gate-gpu-e2e! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bpath (resolve-daemon!))
+         (sr (rt/rt-start bpath "cuda")))
+    (if (not (eq (car sr) 'ok))
+      (if (cuda-required-p)
+        (error (cat "m13_cr19_quant_serve_test: ALIEN_ML_REQUIRE_CUDA=1 but daemon failed: " (str (cdr sr))))
+        (progn (print (cat "[SKIP] gpu_cr19_quant_serve: CUDA daemon unavailable (" (str (cdr sr)) ")")) nil))
+      (let* ((sess (cdr sr))
+             (res (xa-try
+                    (lambda ()
+                      (ok "cgraph-on" (rt/rt-set-plan-cgraph sess t))
+                      (run-e2e-case! sess "q4_w4_qpf16_bf16_B1"    4 4 'f16    'bf16 1  101)
+                      (run-e2e-case! sess "q4_w4_qpf16_bf16_B32"   4 4 'f16    'bf16 32 102)
+                      (run-e2e-case! sess "q4_w4_qpf16_f16_B1"     4 4 'f16    'f16  1  103)
+                      (run-e2e-case! sess "q4_w4_qpf16_f16_B32"    4 4 'f16    'f16  32 104)
+                      (run-e2e-case! sess "q8_w8_qpf32_bf16_B1"    8 8 'f32    'bf16 1  105)
+                      (run-e2e-case! sess "q8_w8_qpf32_bf16_B32"   8 8 'f32    'bf16 32 106)
+                      (run-e2e-case! sess "q8_w8_qpf32_f16_B1"     8 8 'f32    'f16  1  107)
+                      (run-e2e-case! sess "q8_w8_qpf32_f16_B32"    8 8 'f32    'f16  32 108)
+                      (run-e2e-case! sess "q4_w8_inline_bf16_B1"   4 8 'inline 'bf16 1  109)
+                      (run-e2e-case! sess "q4_w8_inline_bf16_B32"  4 8 'inline 'bf16 32 110)
+                      (run-e2e-case! sess "q4_w8_inline_f16_B1"    4 8 'inline 'f16  1  111)
+                      (run-e2e-case! sess "q4_w8_inline_f16_B32"   4 8 'inline 'f16  32 112)
+                      (let ((info (ok "info" (rt/rt-info sess))))
+                        (check (cat "active_handles == 0: " (format-sexp info))
+                               (equal (get info "active_handles") "0")))
+                      (print "[OK] cr19_quant_serve_gpu_e2e (12x live PLAN_CREATE+CUDA-Graph A/B/A+FP64 parity, active_handles=0)")
+                      t))))
+        (rt/rt-stop sess)
+        (if (eq (at res 0) 'err) (error (str (at res 1))) t)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3 (ALIEN_CR19_SANITIZE=1): compute-sanitizer on End-to-End Kernel Chain
+;; ---------------------------------------------------------------------------
+
+;; Minimal C11 CUDA Driver-API harness launching the 3 composed kernels (bot MLP -> TBE -> dot-interact -> top MLP).
+(def- c-sanitize-driver () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include <dlfcn.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext; typedef void* CUmodule;"
+      "typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
+      "static CUresult (*p_init)(unsigned); static CUresult (*p_dev)(CUdevice*,int);"
+      "static CUresult (*p_ctx)(CUcontext*,unsigned,CUdevice); static CUresult (*p_ctxd)(CUcontext);"
+      "static CUresult (*p_load)(CUmodule*,const void*,unsigned,void*,void**);"
+      "static CUresult (*p_unload)(CUmodule); static CUresult (*p_fn)(CUfunction*,CUmodule,const char*);"
+      "static CUresult (*p_alloc)(CUdeviceptr*,size_t); static CUresult (*p_free)(CUdeviceptr);"
+      "static CUresult (*p_h2d)(CUdeviceptr,const void*,size_t);"
+      "static CUresult (*p_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
+      "static CUresult (*p_sync)(void);"
+      "static char *rd(const char *p){FILE *f=fopen(p,\"rb\");if(!f)return NULL;fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);char *b=malloc((size_t)n+1);if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;}b[n]=0;fclose(f);return b;}"
+      "static int lmod(const char *d, const char *n, CUmodule *m, CUfunction *f){char p[512];snprintf(p,512,\"%s/%s.ptx\",d,n);char *s=rd(p);if(!s)return 1;int r=(p_load(m,s,0,NULL,NULL)!=0||p_fn(f,*m,n)!=0);free(s);return r;}"
+      "static int run_chain(const char *dir, int B, int tc) {"
+      "  const uint32_t T=2, D=32, IN=16, IDIM=35, RPT=8, NR=16, NB=T*(uint32_t)B, NNZ=NB*2;"
+      "  CUmodule mt, mm, mi; CUfunction ft, fm, fi;"
+      "  const char *nt=\"alien_tbe_q4_qpf16_fwd_f32_sum_uw\";"
+      "  const char *nm=tc?\"alien_qmlp_q4_tc_f16\":\"alien_qmlp_q4_gemv_f16\";"
+      "  const char *ni=\"dlrm_dot_interact_concat_f16_f32_f16\";"
+      "  if(lmod(dir,nt,&mt,&ft)||lmod(dir,nm,&mm,&fm)||lmod(dir,ni,&mi,&fi)) return 1;"
+      "  CUdeviceptr dx,dbw,dbqp,dbb,dbot,dew,deqp,didx,doff,dtoff,dembs,dinter,dtw,dtqp,dtb,dout;"
+      "  p_alloc(&dx,(size_t)B*IN*2); p_alloc(&dbw,(size_t)D*(IN/2)); p_alloc(&dbqp,(size_t)D*8); p_alloc(&dbb,(size_t)D*2);"
+      "  p_alloc(&dbot,(size_t)B*D*2); p_alloc(&dew,(size_t)NR*(D/2)); p_alloc(&deqp,(size_t)NR*4);"
+      "  p_alloc(&didx,(size_t)NNZ*4); p_alloc(&doff,(size_t)(NB+1)*4); p_alloc(&dtoff,(size_t)T*4);"
+      "  p_alloc(&dembs,(size_t)NB*D*4); p_alloc(&dinter,(size_t)B*IDIM*2);"
+      "  p_alloc(&dtw,(size_t)1*((IDIM+1)/2)); p_alloc(&dtqp,8); p_alloc(&dtb,2); p_alloc(&dout,(size_t)B*2);"
+      "  uint8_t *z=calloc(4096,1); uint32_t *ho=calloc(NB+1,4), *hi=calloc(NNZ,4), ht[2]={0,8};"
+      "  for(uint32_t i=0;i<=NB;i++) ho[i]=i*2; for(uint32_t i=0;i<NNZ;i++) hi[i]=i%RPT;"
+      "  p_h2d(dx,z,(size_t)B*IN*2); p_h2d(dbw,z,(size_t)D*(IN/2)); p_h2d(dbqp,z,(size_t)D*8); p_h2d(dbb,z,(size_t)D*2);"
+      "  p_h2d(dew,z,(size_t)NR*(D/2)); p_h2d(deqp,z,(size_t)NR*4); p_h2d(didx,hi,(size_t)NNZ*4);"
+      "  p_h2d(doff,ho,(size_t)(NB+1)*4); p_h2d(dtoff,ht,(size_t)T*4);"
+      "  p_h2d(dtw,z,(size_t)((IDIM+1)/2)); p_h2d(dtqp,z,8); p_h2d(dtb,z,2);"
+      "  uint64_t lx=(uint64_t)B*IN, lbw=(uint64_t)D*(IN/2), lbqp=(uint64_t)D*2, lbb=D, lbot=(uint64_t)B*D;"
+      "  uint32_t uB=(uint32_t)B, uD=D, uIN=IN, uA1=1, uA0=0, uF=1, uT=T, uNR=NR, uNNZ=NNZ, uID=IDIM, uN1=1;"
+      "  void *ab[17]={&dx,&lx,&dbw,&lbw,&dbqp,&lbqp,&dbb,&lbb,&dx,&lx,&dbot,&lbot,&uB,&uD,&uIN,&uA1,&uF};"
+      "  unsigned gxb=tc?(uD+31)/32:(uD+7)/8, gyb=tc?(uB+63)/64:uB;"
+      "  int err = p_launch(fm,gxb,gyb,1,128,1,1,0,NULL,ab,NULL)!=0;"
+      "  uint64_t lew=(uint64_t)NR*(D/2), leqp=(uint64_t)NR*2, li=NNZ, lo=NB+1, lt=T, lem=(uint64_t)NB*D;"
+      "  void *ae[17]={&dew,&lew,&deqp,&leqp,&didx,&li,&doff,&lo,&dtoff,&lt,&dembs,&lem,&uT,&uB,&uD,&uNR,&uNNZ};"
+      "  err |= p_launch(ft,(NB+31)/32,1,1,256,1,1,0,NULL,ae,NULL)!=0;"
+      "  uint64_t linter=(uint64_t)B*IDIM;"
+      "  void *ai[10]={&dbot,&lbot,&dembs,&lem,&dinter,&linter,&uB,&uT,&uD,&uID};"
+      "  err |= p_launch(fi,uB,1,1,256,1,1,0,NULL,ai,NULL)!=0;"
+      "  uint64_t ltw=(uint64_t)((IDIM+1)/2), ltqp=2, ltb=1, lout=(uint64_t)B;"
+      "  void *at[17]={&dinter,&linter,&dtw,&ltw,&dtqp,&ltqp,&dtb,&ltb,&dinter,&linter,&dout,&lout,&uB,&uN1,&uID,&uA0,&uF};"
+      "  unsigned gxt=1, gyt=tc?(uB+63)/64:uB;"
+      "  err |= p_launch(fm,gxt,gyt,1,128,1,1,0,NULL,at,NULL)!=0;"
+      "  err |= p_sync()!=0;"
+      "  free(z); free(ho); free(hi);"
+      "  p_free(dx);p_free(dbw);p_free(dbqp);p_free(dbb);p_free(dbot);p_free(dew);p_free(deqp);"
+      "  p_free(didx);p_free(doff);p_free(dtoff);p_free(dembs);p_free(dinter);p_free(dtw);p_free(dtqp);p_free(dtb);p_free(dout);"
+      "  p_unload(mt); p_unload(mm); p_unload(mi); return err;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  if(argc<2) return 2;"
+      "  void *h=dlopen(\"libcuda.so.1\",RTLD_NOW); if(!h) return 77;"
+      "  *(void**)&p_init=dlsym(h,\"cuInit\"); *(void**)&p_dev=dlsym(h,\"cuDeviceGet\");"
+      "  *(void**)&p_ctx=dlsym(h,\"cuCtxCreate_v2\"); *(void**)&p_ctxd=dlsym(h,\"cuCtxDestroy_v2\");"
+      "  *(void**)&p_load=dlsym(h,\"cuModuleLoadDataEx\"); *(void**)&p_unload=dlsym(h,\"cuModuleUnload\");"
+      "  *(void**)&p_fn=dlsym(h,\"cuModuleGetFunction\"); *(void**)&p_alloc=dlsym(h,\"cuMemAlloc_v2\");"
+      "  *(void**)&p_free=dlsym(h,\"cuMemFree_v2\"); *(void**)&p_h2d=dlsym(h,\"cuMemcpyHtoD_v2\");"
+      "  *(void**)&p_launch=dlsym(h,\"cuLaunchKernel\"); *(void**)&p_sync=dlsym(h,\"cuCtxSynchronize\");"
+      "  CUdevice dev; CUcontext ctx; if(p_init(0)!=0||p_dev(&dev,0)!=0||p_ctx(&ctx,0,dev)!=0) return 77;"
+      "  int err = run_chain(argv[1], 1, 0) | run_chain(argv[1], 32, 1);"
+      "  p_ctxd(ctx); return err;"
+      "}")
+    "\n"))
+
+;; Writes QuantDlrmKSpec list to dir/<name>.ptx.
+(def- write-ks! ((dir str) (ks (list qs/QuantDlrmKSpec))) -> bool (!fs !try)
+  (if (null ks) t
+    (let ((k (car ks)))
+      (write-file (cat dir "/" (qs/quantdlrmkspec-name k) ".ptx") (qs/quantdlrmkspec-ptx k))
+      (write-ks! dir (cdr ks)))))
+
+;; Runs compute-sanitizer tools on bpath dir.
+(def- run-san-tools! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
+  (if (null tools) t
+    (let* ((tl (car tools))
+           (rs (sh/exec-cmd (list cs "--tool" tl "--error-exitcode=99" bpath dir) "")))
+      (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
+      (run-san-tools! cs bpath dir (cdr tools)))))
+
+;; Optional Gate 3: compute-sanitizer memcheck + initcheck + synccheck on end-to-end serving chain.
+(def- gate-sanitizer! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cs (find-cuda-tool "compute-sanitizer"))
+        (cc (find-cc)))
+    (cond
+      ((not (sanitize-enabled-p))
+       (print "[SKIP] cr19_quant_serve_sanitizer: set ALIEN_CR19_SANITIZE=1 to run compute-sanitizer")
+       t)
+      ((equal cs "")
+       (print "[SKIP] cr19_quant_serve_sanitizer: compute-sanitizer not found")
+       t)
+      ((equal cc "")
+       (print "[SKIP] cr19_quant_serve_sanitizer: C compiler not found")
+       t)
+      (t
+       (let* ((c1 (qs/make-quantdlrmcfg 1 2 32 16 '(32) '(1) 4 'f16 4 'f16))
+              (c2 (qs/make-quantdlrmcfg 32 2 32 16 '(32) '(1) 4 'f16 4 'f16))
+              (_w1 (write-ks! dir (qs/quant-dlrm-serve-kernels-for "sm_80" c1)))
+              (_w2 (write-ks! dir (qs/quant-dlrm-serve-kernels-for "sm_80" c2)))
+              (cpath (cat dir "/cr19_quant_serve_san.c"))
+              (bpath (cat dir "/cr19_quant_serve_san"))
+              (_wc (write-file cpath (c-sanitize-driver)))
+              (rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl") "")))
+         (check (cat "cc sanitizer driver: " (at rc 2)) (fx= (at rc 0) 0))
+         (run-san-tools! cs bpath dir '("memcheck" "initcheck" "synccheck"))
+         (print "[OK] cr19_quant_serve_sanitizer (memcheck=0, initcheck=0, synccheck=0 on B=1 GEMV + B=32 TC e2e chain)")
+         t)))))
+
+;; Main test entrypoint with sh/with-temp-dir cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "cr19_quant_serve"
+    (lambda ((dir str))
+      (gate-caps! dir)
+      (gate-cfg-and-pack!)
+      (gate-safetensors!)
+      (if (cuda-enabled-p)
+        (if (gate-gpu-e2e!) (gate-sanitizer! dir) nil)
+        (if (cuda-required-p)
+          (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
+          (print "[SKIP] gpu_cr19_quant_serve: CUDA_VISIBLE_DEVICES is empty")))
+      (print "M13_CR19_QUANT_SERVE_PASS")
+      0)))

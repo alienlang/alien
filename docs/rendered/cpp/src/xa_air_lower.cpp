@@ -4109,6 +4109,22 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
     return al_list(int64_t{0}, int64_t{0}, "rt_ffi_state_get", "ffi");
   } else if (al_equal(hn, "ffi-state-set")) {
     return al_list(int64_t{1}, int64_t{1}, "rt_ffi_state_set", "ffi");
+  } else if (al_equal(hn, "ffi-handle-new")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_new", "ffi");
+  } else if (al_equal(hn, "ffi-handle-get")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_get", "ffi");
+  } else if (al_equal(hn, "ffi-handle-set")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_handle_set", "ffi");
+  } else if (al_equal(hn, "ffi-handle-take")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_take", "ffi");
+  } else if (al_equal(hn, "ffi-handle-put")) {
+    return al_list(int64_t{2}, int64_t{2}, "rt_ffi_handle_put", "ffi");
+  } else if (al_equal(hn, "ffi-handle-poison")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_poison", "ffi");
+  } else if (al_equal(hn, "ffi-handle-free")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_free", "ffi");
+  } else if (al_equal(hn, "ffi-handle-valid-p")) {
+    return al_list(int64_t{1}, int64_t{1}, "rt_ffi_handle_valid_p", "ffi");
   } else if (al_equal(hn, "ffi-secret-alloc")) {
     return al_list(int64_t{1}, int64_t{1}, "rt_ffi_secret_alloc", "ffi");
   } else if (al_equal(hn, "ffi-zeroize!")) {

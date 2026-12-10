@@ -1126,7 +1126,7 @@ func xaBeA64R12Selftest() -> Any? {
         ]
     )
     let smOk = (xaBeA64IrIndexExact(smOut, ["movz", 5, 7, 0], 0) >= 0 &&
-        xaBeA64IrIndexExact(smOut, ["movz", 5, 7, 0], 0) < xaBeA64IrIndexExact(smOut, ["cbnz", 9, 11], 0) &&
+        xaBeA64IrIndexExact(smOut, ["movz", 5, 7, 0], 0) < xaBeA64IrIndexExact(smOut, ["cbnz", 9, 12], 0) &&
         xaBeA64IrIndexExact(smRev, ["movz", 5, 7, 0], 0) >= 0 &&
         xaBeA64IrIndexExact(smRev, ["movz", 5, 7, 0], 0) < xaBeA64IrIndexExact(smRev, ["cbnz", 9, 11], 0) &&
         xaBeA64IrIndexExact(smEnt, ["movz", 5, 7, 0], 0) > xaBeA64IrIndexExact(smEnt, ["add-r", 0, 0, 5], 0))
@@ -2415,8 +2415,8 @@ private func xaBeA64SelftestR5Ok(_ cmod0: Any?, _ erNojit: Any?, _ sbTrIr: Any?,
     let irR1R16 = nth(2, r1Irs)
     let irR1U32 = nth(3, r1Irs)
     let r1AuwIdx = xaBeA64IrIndexExact(irR1Cr, ["bl", "rt_arena_unwind_to"], 0)
-    let r1MvcIdx = xaBeA64IrIndexExact(irR1Cr, ["str-x", 16, 28, 216], 0)
-    let r1MvmIdx = xaBeA64IrIndexExact(irR1Cr, ["str-x", 16, 28, 224], 0)
+    let r1MvcIdx = xaBeA64IrIndexExact(irR1Cr, ["stp-off", 17, 16, 28, 26], 0)
+    let r1MvmIdx = xaBeA64IrIndexExact(irR1Cr, ["str-x", 29, 28, 224], 0)
     let wbOnlyPr = xaAirParseStr("(air-module wb_only_a64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))")
     let wbOnlyMod = (wbOnlyPr.0 != nil ? wbOnlyPr.1 : fatalError("wb parse: " + wbOnlyPr.1))
     let wbOnlyRefs = xaBeA64ShakeScanModFns(xaAirModFuncs(wbOnlyMod), nil)

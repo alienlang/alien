@@ -3410,6 +3410,30 @@ fun xaAirLRtBuiltinLo(hn: Any?): Any? {
         hn == "ffi-state-set" -> {
             return listOf(1L, 1L, "rt_ffi_state_set", "ffi")
         }
+        hn == "ffi-handle-new" -> {
+            return listOf(1L, 1L, "rt_ffi_handle_new", "ffi")
+        }
+        hn == "ffi-handle-get" -> {
+            return listOf(1L, 1L, "rt_ffi_handle_get", "ffi")
+        }
+        hn == "ffi-handle-set" -> {
+            return listOf(2L, 2L, "rt_ffi_handle_set", "ffi")
+        }
+        hn == "ffi-handle-take" -> {
+            return listOf(1L, 1L, "rt_ffi_handle_take", "ffi")
+        }
+        hn == "ffi-handle-put" -> {
+            return listOf(2L, 2L, "rt_ffi_handle_put", "ffi")
+        }
+        hn == "ffi-handle-poison" -> {
+            return listOf(1L, 1L, "rt_ffi_handle_poison", "ffi")
+        }
+        hn == "ffi-handle-free" -> {
+            return listOf(1L, 1L, "rt_ffi_handle_free", "ffi")
+        }
+        hn == "ffi-handle-valid-p" -> {
+            return listOf(1L, 1L, "rt_ffi_handle_valid_p", "ffi")
+        }
         hn == "ffi-secret-alloc" -> {
             return listOf(1L, 1L, "rt_ffi_secret_alloc", "ffi")
         }

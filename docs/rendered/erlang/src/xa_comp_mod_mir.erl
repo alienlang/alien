@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 145 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 172 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/8, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/6, xa_comp_tmpl_index_loop/7, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_shani_needed_p/1, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_collect_codeacc_lbls/2, xa_air_m4b_collect_udata_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_shaken/3, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1, xa_m4b_data_objs_from_parts/4, xa_m4b_ir_top_labels/4, xa_m4b_sha256_hex/1, xa_m4b_jtbls_to_map/2, xa_m4b_fmt_user_mir_irs/6, xa_m4b_build_rt_air_v1/1, xa_m4b_apply_zero_stub_lbls/2, xa_m4b_verify_grounding/1]).
+-export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/8, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/6, xa_comp_tmpl_index_loop/7, xa_comp_tmpl_index/1, xa_comp_tmpl_index_fast/2, xa_comp_tmpl_materialize_pieces/2, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_live_data_select/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_shani_needed_p/1, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_collect_codeacc_lbls/2, xa_air_m4b_collect_udata_lbls/2, xa_air_m4b_rt_data_opts_tbl/3, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_shaken_tbl/4, xa_air_m4b_rt_data_shaken/3, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1, xa_m4b_data_objs_from_parts/4, xa_m4b_ir_top_labels/4, xa_m4b_sha256_hex/1, xa_m4b_jtbls_to_map/2, xa_m4b_fmt_user_mir_irs/6, xa_m4b_build_rt_air_v1/1, xa_m4b_apply_zero_stub_lbls/2, xa_m4b_verify_grounding/1]).
 
 %% Compile each AIR-L function through the x86-64 backend as the shipped build does (peephole, normalize), returning
 %% the reversed list of per-function instruction chunks.
@@ -663,8 +663,73 @@ xa_comp_tmpl_pieces(Lut, S, I, End, Acc) ->
             )
     end.
 
-%% Fast template shard decoder with the same record and feature metadata as the reference decoder.
-xa_comp_tmpl_shard(Lut, Text, Shard, O1, O2, Fpre) ->
+%% Fast two-character base64 dictionary/pool index decoder with inline LUT checks.
+% local
+xa_comp_tmpl_idx2(Lut, S, I) ->
+    A = al_at(Lut, al_at(S, I)),
+    B = al_at(Lut, al_at(S, al_wrap((I + 1)))),
+    case ((A bor B) > 63) of
+        true -> xa_air_m4b_tmpl_corrupt();
+        false -> (A bor al_wrap((B bsl 6)))
+    end.
+
+%% Map each routine name in shard `shard` to its packed start, skipping `*` -O2 variant lines when `o2-p` is nil.
+% local
+xa_comp_tmpl_records(Lut, S, I, N, Dict, Shard, O2P, Acc, Acc2) ->
+    case (I >= N) of
+        true -> al_cons(Acc, Acc2);
+        false ->
+            Eol = string_find(S, "\n", I),
+            O2 = (al_at(S, I) =:= 42),
+            case (al_truthy(O2) andalso (not al_truthy(O2P))) of
+                true ->
+                    case (Eol < al_wrap((I + 4))) of
+                        true -> xa_air_m4b_tmpl_corrupt();
+                        false -> xa_comp_tmpl_records(Lut, S, al_wrap((Eol + 1)), N, Dict, Shard, O2P, Acc, Acc2)
+                    end;
+                false ->
+                    St = case al_truthy(O2) of
+                        true -> al_wrap((I + 1));
+                        false -> I
+                    end,
+                    case (Eol < al_wrap((St + 3))) of
+                        true -> xa_air_m4b_tmpl_corrupt();
+                        false ->
+                            Name = al_at(Dict, xa_comp_tmpl_idx2(Lut, S, St)),
+                            Start = al_wrap((al_wrap((St bsl 4)) + Shard)),
+                            case al_truthy(O2) of
+                                true ->
+                                    xa_comp_tmpl_records(
+                                        Lut,
+                                        S,
+                                        al_wrap((Eol + 1)),
+                                        N,
+                                        Dict,
+                                        Shard,
+                                        O2P,
+                                        Acc,
+                                        al_put(Acc2, Name, Start)
+                                    );
+                                false ->
+                                    xa_comp_tmpl_records(
+                                        Lut,
+                                        S,
+                                        al_wrap((Eol + 1)),
+                                        N,
+                                        Dict,
+                                        Shard,
+                                        O2P,
+                                        al_put(Acc, Name, Start),
+                                        Acc2
+                                    )
+                            end
+                    end
+            end
+    end.
+
+%% Fast template shard decoder supporting optional -O2 skipping (`o2-p`) and deferred pool decoding (`lazy-p`).
+% local
+xa_comp_tmpl_shard_opts(Lut, Text, Shard, O1, O2, Fpre, O2P, LazyP) ->
     N = al_len(Text),
     case (N =:= 0) of
         true -> [al_vec([Text, al_vec([]), al_vec([]), -1]), O1, O2, Fpre];
@@ -684,38 +749,532 @@ xa_comp_tmpl_shard(Lut, Text, Shard, O1, O2, Fpre) ->
                     end,
                     Dict = xa_comp_tmpl_words(Text, 0, E1, nil),
                     Features = xa_air_m4b_tmpl_read_fpre(Text, R0, N, Fpre),
-                    Recs = xa_air_m4b_tmpl_records(Lut, Text, al_car(Features), N, Dict, Shard, O1, O2),
-                    [
-                        al_vec([Text, Dict, xa_comp_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil), Lk]),
-                        al_car(Recs),
-                        al_cdr(Recs),
-                        al_cdr(Features)
-                    ]
+                    Recs = xa_comp_tmpl_records(Lut, Text, al_car(Features), N, Dict, Shard, O2P, O1, O2),
+                    Pcs = case al_truthy(LazyP) of
+                        true -> al_cons(al_wrap((E1 + 1)), E2);
+                        false -> xa_comp_tmpl_pieces(Lut, Text, al_wrap((E1 + 1)), E2, nil)
+                    end,
+                    [al_vec([Text, Dict, Pcs, Lk]), al_car(Recs), al_cdr(Recs), al_cdr(Features)]
             end
     end.
 
-%% Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
-xa_comp_tmpl_index_loop(Lut, Texts, Shard, Subs, O1, O2, Fpre) ->
+%% Fast template shard decoder with the same record and feature metadata as the reference decoder.
+xa_comp_tmpl_shard(Lut, Text, Shard, O1, O2, Fpre) ->
+    xa_comp_tmpl_shard_opts(Lut, Text, Shard, O1, O2, Fpre, true, nil).
+
+%% Parse shard tables in order using `o2-p` and `lazy-p` flags.
+% local
+xa_comp_tmpl_index_opts(Lut, Texts, Shard, Subs, O1, O2, Fpre, O2P, LazyP) ->
     case (Texts =:= nil orelse Texts =:= []) of
         true -> al_vec([xa_air_list_to_vec(lists:reverse(Subs)), nil, nil, O1, Lut, O2, Fpre]);
         false -> case (Shard >= xa_air_m4b_tmpl_max_shards()) of
             true -> xa_air_m4b_tmpl_corrupt();
-            false -> R = xa_comp_tmpl_shard(Lut, al_car(Texts), Shard, O1, O2, Fpre),
-            xa_comp_tmpl_index_loop(
+            false -> R = xa_comp_tmpl_shard_opts(Lut, al_car(Texts), Shard, O1, O2, Fpre, O2P, LazyP),
+            xa_comp_tmpl_index_opts(
                 Lut,
                 al_cdr(Texts),
                 al_wrap((Shard + 1)),
                 al_cons(al_car(R), Subs),
                 al_nth(1, R),
                 al_nth(2, R),
-                al_nth(3, R)
+                al_nth(3, R),
+                O2P,
+                LazyP
             )
         end
     end.
 
+%% Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+xa_comp_tmpl_index_loop(Lut, Texts, Shard, Subs, O1, O2, Fpre) ->
+    xa_comp_tmpl_index_opts(Lut, Texts, Shard, Subs, O1, O2, Fpre, true, nil).
+
 %% Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set.
 xa_comp_tmpl_index(Texts) ->
-    xa_comp_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, nil), Texts, 0, nil, #{}, #{}, #{}).
+    xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, nil), Texts, 0, nil, #{}, #{}, #{}, true, nil).
+
+%% Lazy template index skipping -O2 variant indexing when `o2-p` is nil and deferring pool decoding until link time.
+xa_comp_tmpl_index_fast(Texts, O2P) ->
+    xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, nil), Texts, 0, nil, #{}, #{}, #{}, O2P, true).
+
+%% Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+% local
+xa_comp_tmpl_scan_rec_pieces(Lut, S, I, End, Need) ->
+    case ((Need =:= all) orelse (I >= End)) of
+        true -> Need;
+        false ->
+            P = string_find(S, " #", I),
+            case ((P < 0) orelse (P >= End)) of
+                true -> Need;
+                false ->
+                    J = al_wrap((P + 4)),
+                    case ((J =< End) andalso ((J =:= End) orelse (al_at(S, J) =:= 32))) of
+                        true ->
+                            A = al_at(Lut, al_at(S, al_wrap((P + 2)))),
+                            B = al_at(Lut, al_at(S, al_wrap((P + 3)))),
+                            case ((A bor B) > 63) of
+                                true -> all;
+                                false -> xa_comp_tmpl_scan_rec_pieces(Lut, S, J, End, al_put(Need, (A bor al_wrap((B bsl 6))), true))
+                            end;
+                        false -> all
+                    end
+            end
+    end.
+
+%% Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+% local
+xa_comp_tmpl_scan_starts_pieces(Starts, Subs, Lut, NeedM) ->
+    case (Starts =:= nil orelse Starts =:= []) of
+        true -> NeedM;
+        false ->
+            St = al_car(Starts),
+            Sh = (St band 15),
+            Sub = al_at(Subs, Sh),
+            Pcs = al_at(Sub, 2),
+            case (is_tuple(Pcs) andalso element(1, Pcs) =:= al_vec) of
+                true -> xa_comp_tmpl_scan_starts_pieces(al_cdr(Starts), Subs, Lut, NeedM);
+                false ->
+                    S = al_at(Sub, 0),
+                    Off = (St bsr 4),
+                    End = string_find(S, "\n", Off),
+                    Cur0 = maps:get(Sh, NeedM, nil),
+                    Cur = case (Cur0 =:= nil orelse Cur0 =:= []) of
+                        true -> #{};
+                        false -> Cur0
+                    end,
+                    Nxt = xa_comp_tmpl_scan_rec_pieces(Lut, S, Off, End, Cur),
+                    xa_comp_tmpl_scan_starts_pieces(al_cdr(Starts), Subs, Lut, al_put(NeedM, Sh, Nxt))
+            end
+    end.
+
+%% Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+% local
+xa_comp_tmpl_pieces_sel(Lut, S, I, End, Need, Idx, Acc) ->
+    case (I >= End) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false -> case ((Need =:= all) orelse maps:is_key(Idx, Need)) of
+            true -> R = xa_comp_tmpl_run_direct(Lut, S, I, End, 0, nil),
+            xa_comp_tmpl_pieces_sel(
+                Lut,
+                S,
+                al_nth(0, R),
+                End,
+                Need,
+                al_wrap((Idx + 1)),
+                al_cons(al_cons(al_nth(1, R), lists:reverse(al_nth(2, R))), Acc)
+            );
+            false -> J = xa_comp_tmpl_skip_to_sp(S, I, End),
+            xa_comp_tmpl_pieces_sel(Lut, S, al_wrap((J + 1)), End, Need, al_wrap((Idx + 1)), al_cons(nil, Acc))
+        end
+    end.
+
+%% Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+% local
+xa_comp_tmpl_mat_subs(Subs, K, N, Lut, NeedM, Acc) ->
+    case (K >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Sub = al_at(Subs, K),
+            Pcs = al_at(Sub, 2),
+            case (is_tuple(Pcs) andalso element(1, Pcs) =:= al_vec) of
+                true -> xa_comp_tmpl_mat_subs(Subs, al_wrap((K + 1)), N, Lut, NeedM, al_cons(Sub, Acc));
+                false ->
+                    Need = case (NeedM =:= all) of
+                        true -> all;
+                        false -> maps:get(K, NeedM, nil)
+                    end,
+                    Pv = case ((Need =:= nil orelse Need =:= []) orelse ((not (Need =:= all)) andalso (al_len(Need) =:= 0))) of
+                        true -> al_vec([]);
+                        false -> xa_comp_tmpl_pieces_sel(Lut, al_at(Sub, 0), al_car(Pcs), al_cdr(Pcs), Need, 0, nil)
+                    end,
+                    xa_comp_tmpl_mat_subs(
+                        Subs,
+                        al_wrap((K + 1)),
+                        N,
+                        Lut,
+                        NeedM,
+                        al_cons(al_vec([al_at(Sub, 0), al_at(Sub, 1), Pv, al_at(Sub, 3)]), Acc)
+                    )
+            end
+    end.
+
+%% Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors.
+% local
+xa_comp_tmpl_materialize_all(Index) ->
+    Subs = al_at(Index, 0),
+    N = al_len(Subs),
+    Lut = al_at(Index, 4),
+    case ((N > 0) andalso al_vecp(al_at(al_at(Subs, 0), 2))) of
+        true -> Index;
+        false ->
+            al_vec([
+                xa_comp_tmpl_mat_subs(Subs, 0, N, Lut, all, nil),
+                al_at(Index, 1),
+                al_at(Index, 2),
+                al_at(Index, 3),
+                Lut,
+                al_at(Index, 5),
+                al_at(Index, 6)
+            ])
+    end.
+
+%% Materialize only the pool pieces referenced by `starts` into `index`, returning `index` unchanged when already eager.
+xa_comp_tmpl_materialize_pieces(Index, Starts) ->
+    Subs = al_at(Index, 0),
+    N = al_len(Subs),
+    Lut = al_at(Index, 4),
+    NeedM = xa_comp_tmpl_scan_starts_pieces(Starts, Subs, Lut, #{}),
+    case (al_len(NeedM) =:= 0) of
+        true ->
+            case ((N > 0) andalso al_vecp(al_at(al_at(Subs, 0), 2))) of
+                true -> Index;
+                false ->
+                    al_vec([
+                        xa_comp_tmpl_mat_subs(Subs, 0, N, Lut, NeedM, nil),
+                        al_at(Index, 1),
+                        al_at(Index, 2),
+                        al_at(Index, 3),
+                        Lut,
+                        al_at(Index, 5),
+                        al_at(Index, 6)
+                    ])
+            end;
+        false ->
+            al_vec([
+                xa_comp_tmpl_mat_subs(Subs, 0, N, Lut, NeedM, nil),
+                al_at(Index, 1),
+                al_at(Index, 2),
+                al_at(Index, 3),
+                Lut,
+                al_at(Index, 5),
+                al_at(Index, 6)
+            ])
+    end.
+
+%% Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`
+%% (preserving first-definition precedence identically to `xa-par-shift-defs`).
+% local
+xa_comp_tmpl_defs_direct(Lut, S, I, End, Dict, Labels, Vbase, Pos, Gtbl) ->
+    case ((I >= End) orelse (not (al_at(S, I) =:= 33))) of
+        true -> al_cons(I, Gtbl);
+        false -> case (al_wrap((I + 3)) > End) of
+            true -> xa_air_m4b_tmpl_corrupt();
+            false -> J = xa_comp_tmpl_skip_to_sp(S, al_wrap((I + 3)), End),
+            G = al_at(Dict, xa_comp_tmpl_idx2(Lut, S, al_wrap((I + 1)))),
+            Label = case (Labels =:= nil orelse Labels =:= []) of
+                true -> G;
+                false ->
+                    H = xa_sb_get_val(G, Labels),
+                    case (H =:= nil orelse H =:= []) of
+                        true -> G;
+                        false -> H
+                    end
+            end,
+            Addr = al_wrap((Vbase + al_wrap((Pos + xa_air_m4b_tmpl_num(S, al_wrap((I + 3)), J))))),
+            Gtbl1 = case al_null(xa_lbl_get_val(Label, Gtbl)) of
+                true -> xa_lbl_put(Label, Addr, Gtbl);
+                false -> Gtbl
+            end,
+            xa_comp_tmpl_defs_direct(Lut, S, al_wrap((J + 1)), End, Dict, Labels, Vbase, Pos, Gtbl1)
+        end
+    end.
+
+%% Direct-streaming template code decoder emitting relocations `(label . vbase + next)` and packed bytes straight onto `acc`.
+% local
+xa_comp_tmpl_code_direct(Lut, S, I, End, Sdict, Pieces, Vbase, Pos, Labels, Acc) ->
+    case (I >= End) of
+        true -> al_cons(Pos, Acc);
+        false ->
+            C = al_at(S, I),
+            case (C =:= 64) of
+                true -> J = al_wrap((I + 3)),
+                case ((J =< End) andalso ((J =:= End) orelse (al_at(S, J) =:= 32))) of
+                    true ->
+                        G = al_at(Sdict, xa_comp_tmpl_idx2(Lut, S, al_wrap((I + 1)))),
+                        Label = case (Labels =:= nil orelse Labels =:= []) of
+                            true -> G;
+                            false ->
+                                H = xa_sb_get_val(G, Labels),
+                                case (H =:= nil orelse H =:= []) of
+                                    true -> G;
+                                    false -> H
+                                end
+                        end,
+                        Next = al_wrap((Pos + 4)),
+                        xa_comp_tmpl_code_direct(
+                            Lut,
+                            S,
+                            al_wrap((J + 1)),
+                            End,
+                            Sdict,
+                            Pieces,
+                            Vbase,
+                            Next,
+                            Labels,
+                            al_cons(al_cons(Label, al_wrap((Vbase + Next))), Acc)
+                        );
+                    false -> xa_air_m4b_tmpl_corrupt()
+                end;
+                false -> case (C =:= 35) of
+                    true -> J_1 = al_wrap((I + 3)),
+                    case ((J_1 =< End) andalso ((J_1 =:= End) orelse (al_at(S, J_1) =:= 32))) of
+                        true ->
+                            Piece = al_at(Pieces, xa_comp_tmpl_idx2(Lut, S, al_wrap((I + 1)))),
+                            xa_comp_tmpl_code_direct(
+                                Lut,
+                                S,
+                                al_wrap((J_1 + 1)),
+                                End,
+                                Sdict,
+                                Pieces,
+                                Vbase,
+                                al_wrap((Pos + al_car(Piece))),
+                                Labels,
+                                xa_rev_prepend(al_cdr(Piece), Acc)
+                            );
+                        false -> xa_air_m4b_tmpl_corrupt()
+                    end;
+                    false -> R = xa_comp_tmpl_run_direct(Lut, S, I, End, Pos, Acc),
+                    xa_comp_tmpl_code_direct(
+                        Lut,
+                        S,
+                        al_nth(0, R),
+                        End,
+                        Sdict,
+                        Pieces,
+                        Vbase,
+                        al_nth(1, R),
+                        Labels,
+                        al_nth(2, R)
+                    )
+                end
+            end
+    end.
+
+%% Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc` (zero `xa-par-pack-cacc`).
+% local
+xa_comp_tmpl_link_direct(Index, Start, CurId, Mod, Vbase, Pos, Acc, Gtbl) ->
+    Sub = al_at(al_at(Index, 0), (Start band 15)),
+    S = al_at(Sub, 0),
+    Dict = al_at(Sub, 1),
+    Pieces = al_at(Sub, 2),
+    Lut = al_at(Index, 4),
+    Off = (Start bsr 4),
+    End = string_find(S, "\n", Off),
+    H = al_wrap((Off + 3)),
+    Hend = xa_comp_tmpl_skip_to_sp(S, H, End),
+    Kind = al_at(S, H),
+    I0 = xa_air_m4b_tmpl_skip_deps(S, al_wrap((Hend + 1)), End),
+    C0 = case (I0 < End) of
+        true -> al_at(S, I0);
+        false -> 0
+    end,
+    HasEv = ((C0 =:= 36) orelse (C0 =:= 39) orelse (C0 =:= 38)),
+    Ev = case al_truthy(HasEv) of
+        true -> xa_air_m4b_tmpl_events(Lut, S, I0, End, Dict, 1, xa_air_m4b_cmod_set_id(Mod, CurId), nil);
+        false -> nil
+    end,
+    I1 = case al_truthy(HasEv) of
+        true -> al_car(Ev);
+        false -> I0
+    end,
+    M0 = case al_truthy(HasEv) of
+        true -> al_nth(1, Ev);
+        false -> Mod
+    end,
+    Id1 = case al_truthy(HasEv) of
+        true -> xa_cmod_xcmid(M0);
+        false -> CurId
+    end,
+    Labels = case al_truthy(HasEv) of
+        true -> al_nth(2, Ev);
+        false -> nil
+    end,
+    NextId = case al_truthy(HasEv) of
+        true -> al_nth(3, Ev);
+        false -> 1
+    end,
+    HasBc = ((I1 < End) andalso (al_at(S, I1) =:= 37)),
+    Bc = case al_truthy(HasBc) of
+        true -> xa_air_m4b_tmpl_bclos(Lut, S, I1, End, Dict, nil);
+        false -> nil
+    end,
+    I2 = case al_truthy(HasBc) of
+        true -> al_car(Bc);
+        false -> I1
+    end,
+    Bclos = case al_truthy(HasBc) of
+        true -> al_cdr(Bc);
+        false -> nil
+    end,
+    Pad = case (Kind =:= 65) of
+        true -> xa_align16_pad(Pos);
+        false -> case (Kind =:= 85) of
+            true -> 0;
+            false -> xa_air_m4b_tmpl_corrupt()
+        end
+    end,
+    Pos1 = al_wrap((Pos + Pad)),
+    Acc1 = case (Pad =:= 0) of
+        true -> Acc;
+        false -> xa_push_nops_raw(Pad, Acc)
+    end,
+    Df = xa_comp_tmpl_defs_direct(Lut, S, I2, End, Dict, Labels, Vbase, Pos1, Gtbl),
+    I3 = al_car(Df),
+    HasDt = ((I3 < End) andalso (al_at(S, I3) =:= 46)),
+    Dt = case al_truthy(HasDt) of
+        true -> xa_air_m4b_tmpl_data(Lut, S, I3, End, Dict, Labels, M0);
+        false -> nil
+    end,
+    I4 = case al_truthy(HasDt) of
+        true -> al_car(Dt);
+        false -> I3
+    end,
+    M1 = case al_truthy(HasDt) of
+        true -> al_cdr(Dt);
+        false -> M0
+    end,
+    Code = xa_comp_tmpl_code_direct(Lut, S, I4, End, Dict, Pieces, Vbase, Pos1, Labels, Acc1),
+    Gap = al_wrap((xa_air_m4b_tmpl_num(S, al_wrap((H + 1)), Hend) - NextId)),
+    case (Gap < 0) of
+        true -> xa_air_m4b_tmpl_corrupt();
+        false -> [al_wrap((Id1 + Gap)), M1, al_car(Code), al_cdr(Code), al_cdr(Df), Bclos]
+    end.
+
+%% Link one bucket of template start offsets straight into `(pos acc gtbl)` without intermediate packing.
+% local
+xa_comp_rt_stream_chunk_loop(Starts, CurId, Mod, Vbase, Pos, Acc, Gtbl, CollectBcP, Bacc, Tmpl) ->
+    case (Starts =:= nil orelse Starts =:= []) of
+        true ->
+            [
+                Mod,
+                Pos,
+                Acc,
+                Gtbl,
+                case al_truthy(CollectBcP) of
+                    true -> xa_air_list_to_vec(lists:reverse(Bacc));
+                    false -> nil
+                end
+            ];
+        false ->
+            Res = xa_comp_tmpl_link_direct(Tmpl, al_car(Starts), CurId, Mod, Vbase, Pos, Acc, Gtbl),
+            xa_comp_rt_stream_chunk_loop(
+                al_cdr(Starts),
+                al_nth(0, Res),
+                al_nth(1, Res),
+                Vbase,
+                al_nth(2, Res),
+                al_nth(3, Res),
+                al_nth(4, Res),
+                CollectBcP,
+                case al_truthy(CollectBcP) of
+                    true -> al_cons(al_nth(5, Res), Bacc);
+                    false -> Bacc
+                end,
+                Tmpl
+            )
+    end.
+
+%% Stream all `nworkers` round-robin template buckets directly into `(cmodp sst0)` in exact chunk order `0..nworkers-1`,
+%% preserving bit-identical 16-byte chunk padding, label IDs, and module metadata with zero `xa-par-pack-cacc` copies.
+% local
+xa_comp_rt_stream_buckets(Bmap, K, Nworkers, Id0, Cmodp, CmodEmpty, Tmpl, Vbase, Pos, Gtbl, Acc, Cold, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data, CollectBcP, Bvecs) ->
+    case (K >= Nworkers) of
+        true ->
+            Mod2 = xa_cmod_upd(
+                Cmodp,
+                ':code',
+                nil,
+                ':cold',
+                Cold,
+                ':id',
+                (Id0 + ((Nworkers + 1) * 10000000)),
+                ':lams',
+                nil,
+                ':syms',
+                Syms,
+                ':symord',
+                Symord,
+                ':strs',
+                Strs,
+                ':strord',
+                Strord,
+                ':bigs',
+                Bigs,
+                ':bigord',
+                Bigord,
+                ':quos',
+                Quos,
+                ':data',
+                Data
+            ),
+            [
+                Mod2,
+                [Pos, Gtbl, Acc],
+                case al_truthy(CollectBcP) of
+                    true -> xa_air_list_to_vec(lists:reverse(Bvecs));
+                    false -> nil
+                end
+            ];
+        false ->
+            BaseId = (Id0 + ((K + 1) * 10000000)),
+            St = lists:reverse(xa_sb_get_val(K, Bmap)),
+            R = xa_comp_rt_stream_chunk_loop(
+                St,
+                BaseId,
+                xa_air_m4b_cmod_set_id(CmodEmpty, BaseId),
+                Vbase,
+                Pos,
+                Acc,
+                Gtbl,
+                CollectBcP,
+                nil,
+                Tmpl
+            ),
+            Mf = al_nth(0, R),
+            Pos1 = al_nth(1, R),
+            Cpad = xa_align16_pad(Pos1),
+            Pos2 = al_wrap((Pos1 + Cpad)),
+            Acc2 = xa_push_nops(Cpad, al_nth(2, R)),
+            Csyms = xa_cmod_xcmsymord(Mf),
+            Cstrs = xa_cmod_xcmstrord(Mf),
+            Cbigs = xa_cmod_xcmbigord(Mf),
+            xa_comp_rt_stream_buckets(
+                Bmap,
+                al_wrap((K + 1)),
+                Nworkers,
+                Id0,
+                Cmodp,
+                CmodEmpty,
+                Tmpl,
+                Vbase,
+                Pos2,
+                al_nth(3, R),
+                Acc2,
+                xa_append_fast(xa_cmod_xcmcold(Mf), Cold),
+                case (Csyms =:= nil orelse Csyms =:= []) of
+                    true -> Syms;
+                    false -> xa_par_merge_intern_map(Csyms, Syms)
+                end,
+                xa_append_fast(Csyms, Symord),
+                case (Cstrs =:= nil orelse Cstrs =:= []) of
+                    true -> Strs;
+                    false -> xa_par_merge_intern_map(Cstrs, Strs)
+                end,
+                xa_append_fast(Cstrs, Strord),
+                case (Cbigs =:= nil orelse Cbigs =:= []) of
+                    true -> Bigs;
+                    false -> xa_par_merge_intern_map(Cbigs, Bigs)
+                end,
+                xa_append_fast(Cbigs, Bigord),
+                xa_append_fast(xa_cmod_xcmquos(Mf), Quos),
+                xa_append_fast(xa_cmod_xcmdata(Mf), Data),
+                CollectBcP,
+                case al_truthy(CollectBcP) of
+                    true -> al_cons(al_nth(4, R), Bvecs);
+                    false -> Bvecs
+                end
+            )
+    end.
 
 %% Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
 xa_comp_tmpl_defs(Lut, S, I, End, Dict, Labels, Pos, Sdefs) ->
@@ -724,7 +1283,7 @@ xa_comp_tmpl_defs(Lut, S, I, End, Dict, Labels, Pos, Sdefs) ->
         false -> case (al_wrap((I + 3)) > End) of
             true -> xa_air_m4b_tmpl_corrupt();
             false -> J = xa_comp_tmpl_skip_to_sp(S, al_wrap((I + 3)), End),
-            G = al_at(Dict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1)))),
+            G = al_at(Dict, xa_comp_tmpl_idx2(Lut, S, al_wrap((I + 1)))),
             Label = case (Labels =:= nil orelse Labels =:= []) of
                 true -> G;
                 false ->
@@ -758,7 +1317,7 @@ xa_comp_tmpl_code(Lut, S, I, End, Sdict, Pieces, Pos, Labels, Acc) ->
                 true -> J = al_wrap((I + 3)),
                 case ((J =< End) andalso ((J =:= End) orelse (al_at(S, J) =:= 32))) of
                     true ->
-                        G = al_at(Sdict, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1)))),
+                        G = al_at(Sdict, xa_comp_tmpl_idx2(Lut, S, al_wrap((I + 1)))),
                         Label = case (Labels =:= nil orelse Labels =:= []) of
                             true -> G;
                             false ->
@@ -786,7 +1345,7 @@ xa_comp_tmpl_code(Lut, S, I, End, Sdict, Pieces, Pos, Labels, Acc) ->
                     true -> J_1 = al_wrap((I + 3)),
                     case ((J_1 =< End) andalso ((J_1 =:= End) orelse (al_at(S, J_1) =:= 32))) of
                         true ->
-                            Piece = al_at(Pieces, xa_air_m4b_tmpl_idx(Lut, S, al_wrap((I + 1)))),
+                            Piece = al_at(Pieces, xa_comp_tmpl_idx2(Lut, S, al_wrap((I + 1)))),
                             xa_comp_tmpl_code(
                                 Lut,
                                 S,
@@ -1044,6 +1603,701 @@ xa_comp_rt_par_tmpl_chunk(Task) ->
         al_nth(3, Res)
     ].
 
+%% Filter raw `(data lbl kind payload)` forms against `visited` (and optional `pal-m`), parsing only live records.
+% local
+xa_comp_rt_live_from_forms(Forms, PalM, Visited, CheckFfiP, Acc, Em) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_cons(Acc, Em);
+        false ->
+            F = al_car(Forms),
+            Lbl = case ((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F))) of
+                true -> al_car(al_cdr(F));
+                false -> nil
+            end,
+            case (is_list(Lbl) andalso
+                maps:is_key(Lbl, Visited) andalso
+                ((PalM =:= nil orelse PalM =:= []) orelse (not maps:is_key(Lbl, PalM))) andalso
+                ((not al_truthy(CheckFfiP)) orelse
+                    (not al_truthy(xa_air_rt_pal_ffi_str_p(Lbl))) orelse
+                    maps:is_key("rt_ffi_trap_msg", Visited))) of
+                true ->
+                    Dr = xa_air_parse_data(F),
+                    case al_truthy(xa_air_err_p(Dr)) of
+                        true -> error(al_cdr(Dr));
+                        false ->
+                            xa_comp_rt_live_from_forms(
+                                al_cdr(Forms),
+                                PalM,
+                                Visited,
+                                CheckFfiP,
+                                al_cons(al_cdr(Dr), Acc),
+                                al_put(Em, Lbl, true)
+                            )
+                    end;
+                false -> xa_comp_rt_live_from_forms(al_cdr(Forms), PalM, Visited, CheckFfiP, Acc, Em)
+            end
+    end.
+
+%% Append a parsed `(lbl kind payload)` record onto `(acc . em)` when `lbl` is live in `visited`.
+% local
+xa_comp_rt_add_raw(Lbl, Payload, Visited, Acc, Em) ->
+    case maps:is_key(Lbl, Visited) of
+        true ->
+            Dr = xa_air_parse_data([data, Lbl, "raw", Payload]),
+            case al_truthy(xa_air_err_p(Dr)) of
+                true -> error(al_cdr(Dr));
+                false -> al_cons(al_cons(al_cdr(Dr), Acc), al_put(Em, Lbl, true))
+            end;
+        false -> al_cons(Acc, Em)
+    end.
+
+%% Scan `visited` keys once to collect `rt_d_*` labels and compute a bitmask of active optional runtime data groups.
+% local
+xa_comp_rt_scan_visited(Ks, Gmask, Rtds) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> al_cons(Gmask, Rtds);
+        false ->
+            K = al_car(Ks),
+            case (not is_list(K)) of
+                true -> xa_comp_rt_scan_visited(al_cdr(Ks), Gmask, Rtds);
+                false -> case (K =:= "rt_ffi_trap_msg") of
+                    true -> xa_comp_rt_scan_visited(al_cdr(Ks), (Gmask bor 32), Rtds);
+                    false -> case al_truthy(string_eq_at(K, 0, "rt_d_")) of
+                        true -> M1 = case (al_truthy(string_eq_at(K, 5, "w1n_")) orelse
+                            al_truthy(string_eq_at(K, 5, "ryu_")) orelse
+                            (K =:= "rt_d_digits100") orelse
+                            (K =:= "rt_d_f64_pow10") orelse
+                            (K =:= "rt_d_zero_str") orelse
+                            (K =:= "rt_d_nan") orelse
+                            (K =:= "rt_d_inf") orelse
+                            (K =:= "rt_d_neg_inf") orelse
+                            (K =:= "rt_d_pos_zero") orelse
+                            (K =:= "rt_d_neg_zero") orelse
+                            (K =:= "rt_d_msg_f64_int") orelse
+                            (K =:= "rt_d_msg_bits_f64")) of
+                            true -> (Gmask bor 1);
+                            false -> case al_truthy(string_eq_at(K, 5, "w1s_")) of
+                                true -> (Gmask bor 2);
+                                false -> case al_truthy(string_eq_at(K, 5, "w1f_")) of
+                                    true -> (Gmask bor 4);
+                                    false -> case al_truthy(string_eq_at(K, 5, "w1u_")) of
+                                        true -> (Gmask bor 8);
+                                        false -> case al_truthy(string_eq_at(K, 5, "w2p_")) of
+                                            true -> (Gmask bor 16);
+                                            false -> Gmask
+                                        end
+                                    end
+                                end
+                            end
+                        end,
+                        xa_comp_rt_scan_visited(al_cdr(Ks), M1, al_cons(K, Rtds));
+                        false -> xa_comp_rt_scan_visited(al_cdr(Ks), Gmask, Rtds)
+                    end
+                end
+            end
+    end.
+
+%% Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
+% local
+xa_comp_rt_live_w1n(Visited, Acc, Em) ->
+    S0 = xa_comp_rt_live_from_forms(
+        [
+            [
+                data,
+                "rt_d_msg_f64_int",
+                "string",
+                "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
+            ],
+            [
+                data,
+                "rt_d_msg_bits_f64",
+                "string",
+                "bits->f64 expects an integer from 0 to 18446744073709551615\n"
+            ],
+            [data, "rt_d_nan", "string", "nan"],
+            [data, "rt_d_inf", "string", "inf"],
+            [data, "rt_d_neg_inf", "string", "-inf"],
+            [data, "rt_d_pos_zero", "string", "0.0"],
+            [data, "rt_d_neg_zero", "string", "-0.0"],
+            [data, "rt_d_zero_str", "string", "0"],
+            [data, "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"],
+            [
+                data,
+                "rt_d_digits100",
+                "string",
+                "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+            ]
+        ],
+        nil,
+        Visited,
+        nil,
+        Acc,
+        Em
+    ),
+    S1 = case maps:is_key("rt_d_w1n_i100_strs", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_w1n_i100_strs",
+                xa_air_rt_w1n_i100_strs_rev(99, nil),
+                Visited,
+                al_car(S0),
+                al_cdr(S0)
+            );
+        false -> S0
+    end,
+    S2 = case maps:is_key("rt_d_f64_pow10", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_f64_pow10",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_f64_pow10_list(), nil),
+                Visited,
+                al_car(S1),
+                al_cdr(S1)
+            );
+        false -> S1
+    end,
+    S3 = case maps:is_key("rt_d_w1n_ryu_hot_pos", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_w1n_ryu_hot_pos",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_hot(0, 1, 1, nil, nil), nil),
+                Visited,
+                al_car(S2),
+                al_cdr(S2)
+            );
+        false -> S2
+    end,
+    S4 = case maps:is_key("rt_d_w1n_ryu_hot_inv", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_w1n_ryu_hot_inv",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_hot(0, 1, 1, true, nil), nil),
+                Visited,
+                al_car(S3),
+                al_cdr(S3)
+            );
+        false -> S3
+    end,
+    S5 = case maps:is_key("rt_d_ryu_pow10_u64", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_ryu_pow10_u64",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_pow10_u64_list(), nil),
+                Visited,
+                al_car(S4),
+                al_cdr(S4)
+            );
+        false -> S4
+    end,
+    S6 = case maps:is_key("rt_d_w1n_p5div", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_w1n_p5div",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_p5div_list(0, 1, 1, nil), nil),
+                Visited,
+                al_car(S5),
+                al_cdr(S5)
+            );
+        false -> S5
+    end,
+    S7 = case maps:is_key("rt_d_ryu_p5", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_ryu_p5",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_p5_list_loop(26, 1, nil), nil),
+                Visited,
+                al_car(S6),
+                al_cdr(S6)
+            );
+        false -> S6
+    end,
+    S8 = case maps:is_key("rt_d_ryu_bsp", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_ryu_bsp",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_bsp_list(), nil),
+                Visited,
+                al_car(S7),
+                al_cdr(S7)
+            );
+        false -> S7
+    end,
+    S9 = case maps:is_key("rt_d_ryu_binv", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_ryu_binv",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_binv_list(), nil),
+                Visited,
+                al_car(S8),
+                al_cdr(S8)
+            );
+        false -> S8
+    end,
+    S10 = case maps:is_key("rt_d_ryu_csp", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_ryu_csp",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_csp_list(), nil),
+                Visited,
+                al_car(S9),
+                al_cdr(S9)
+            );
+        false -> S9
+    end,
+    case maps:is_key("rt_d_ryu_cinv", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_ryu_cinv",
+                xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_cinv_list(), nil),
+                Visited,
+                al_car(S10),
+                al_cdr(S10)
+            );
+        false -> S10
+    end.
+
+%% Materialize only the live `w1d` primary raw tables in exact `xa-air-rt-w1d-data` order.
+% local
+xa_comp_rt_live_w1d_raws(Visited, Acc, Em) ->
+    S0 = case maps:is_key("rt_d_empty_map_raw", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_empty_map_raw",
+                [168, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0],
+                Visited,
+                Acc,
+                Em
+            );
+        false -> al_cons(Acc, Em)
+    end,
+    S1 = case maps:is_key("rt_d_byte_strs", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_byte_strs",
+                xa_air_rt_w1d_byte_strs_rev(255, nil),
+                Visited,
+                al_car(S0),
+                al_cdr(S0)
+            );
+        false -> S0
+    end,
+    S2 = case maps:is_key("rt_d_sha_h0", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_sha_h0",
+                xa_air_rt_w1d_u32s_to_le([1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]),
+                Visited,
+                al_car(S1),
+                al_cdr(S1)
+            );
+        false -> S1
+    end,
+    S3 = case maps:is_key("rt_d_sha_k", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_sha_k",
+                xa_air_rt_w1d_u32s_to_le(xa_rt_act_sha_k_list()),
+                Visited,
+                al_car(S2),
+                al_cdr(S2)
+            );
+        false -> S2
+    end,
+    S4 = case maps:is_key("rt_d_sha_k64", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_sha_k64",
+                xa_air_rt_w1d_u32s_to_u64_le(xa_rt_act_sha_k_list()),
+                Visited,
+                al_car(S3),
+                al_cdr(S3)
+            );
+        false -> S3
+    end,
+    S5 = case maps:is_key("rt_d_lut_ws", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_lut_ws",
+                xa_air_rt_w1d_lut256_rev(255, [9, 10, 13, 32], nil),
+                Visited,
+                al_car(S4),
+                al_cdr(S4)
+            );
+        false -> S4
+    end,
+    S6 = case maps:is_key("rt_d_lut_delim", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_lut_delim",
+                xa_air_rt_w1d_lut256_rev(255, [9, 10, 13, 32, 34, 39, 40, 41, 44, 59, 96], nil),
+                Visited,
+                al_car(S5),
+                al_cdr(S5)
+            );
+        false -> S5
+    end,
+    S7 = case maps:is_key("rt_d_simd_ws", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_simd_ws",
+                xa_air_rt_w1d_splats32_rev([32, 13, 10, 9], nil),
+                Visited,
+                al_car(S6),
+                al_cdr(S6)
+            );
+        false -> S6
+    end,
+    S8 = case maps:is_key("rt_d_simd_hmask", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_simd_hmask",
+                xa_air_rt_w1d_hmask_rev(32, nil),
+                Visited,
+                al_car(S7),
+                al_cdr(S7)
+            );
+        false -> S7
+    end,
+    S9 = case maps:is_key("rt_d_simd_delim", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_simd_delim",
+                xa_air_rt_w1d_splats32_rev([96, 59, 44, 41, 40, 39, 34, 32, 13, 10, 9], nil),
+                Visited,
+                al_car(S8),
+                al_cdr(S8)
+            );
+        false -> S8
+    end,
+    S10 = case maps:is_key("rt_d_simd_atom_k", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_simd_atom_k",
+                xa_air_rt_w1d_splats32_rev([96, 59, 211], nil),
+                Visited,
+                al_car(S9),
+                al_cdr(S9)
+            );
+        false -> S9
+    end,
+    S11 = case maps:is_key("rt_d_bit32", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_bit32",
+                xa_air_rt_w1d_u32s_to_le(
+                    [
+                        1,
+                        2,
+                        4,
+                        8,
+                        16,
+                        32,
+                        64,
+                        128,
+                        256,
+                        512,
+                        1024,
+                        2048,
+                        4096,
+                        8192,
+                        16384,
+                        32768,
+                        65536,
+                        131072,
+                        262144,
+                        524288,
+                        1048576,
+                        2097152,
+                        4194304,
+                        8388608,
+                        16777216,
+                        33554432,
+                        67108864,
+                        134217728,
+                        268435456,
+                        536870912,
+                        1073741824,
+                        2147483648
+                    ]
+                ),
+                Visited,
+                al_car(S10),
+                al_cdr(S10)
+            );
+        false -> S10
+    end,
+    S12 = case maps:is_key("rt_d_hmac_consts", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_hmac_consts",
+                [
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    54,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    92,
+                    128,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    3,
+                    0
+                ],
+                Visited,
+                al_car(S11),
+                al_cdr(S11)
+            );
+        false -> S11
+    end,
+    S13 = case maps:is_key("rt_d_crc32c_s8", Visited) of
+        true ->
+            xa_comp_rt_add_raw(
+                "rt_d_crc32c_s8",
+                xa_air_rt_w1d_crc32c_s8_bytes(),
+                Visited,
+                al_car(S12),
+                al_cdr(S12)
+            );
+        false -> S12
+    end,
+    case maps:is_key("rt_d_mask8_idx", Visited) of
+        true -> xa_comp_rt_add_raw("rt_d_mask8_idx", xa_air_rt_w1d_mask8_bytes(), Visited, al_car(S13), al_cdr(S13));
+        false -> S13
+    end.
+
+%% Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
+% local
+xa_comp_rt_live_w1d_subs(Visited, Acc, Em) ->
+    S0 = case maps:is_key("rt_d_simd_html", Visited) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_html_data(), nil, Visited, nil, Acc, Em);
+        false -> al_cons(Acc, Em)
+    end,
+    S1 = xa_comp_rt_live_from_forms(
+        [
+            [data, "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
+            [data, "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"],
+            [data, "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"],
+            [data, "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"],
+            [data, "rt_d_aead_too_long", "string", "AEAD: plaintext exceeds the per-nonce length limit\n"],
+            [data, "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
+        ],
+        nil,
+        Visited,
+        nil,
+        al_car(S0),
+        al_cdr(S0)
+    ),
+    S2 = case (maps:is_key("rt_d_keccak_rc", Visited) orelse
+        maps:is_key("rt_d_keccak_bad", Visited) orelse
+        maps:is_key("rt_d_pqc_hw_flags", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_keccak_data(), nil, Visited, nil, al_car(S1), al_cdr(S1));
+        false -> S1
+    end,
+    S3 = case (maps:is_key("rt_d_mldsa_zeta", Visited) orelse
+        maps:is_key("rt_d_mlkem_zeta", Visited) orelse
+        maps:is_key("rt_d_pq_ntt_aux", Visited) orelse
+        maps:is_key("rt_d_pq_mul_zeta", Visited) orelse
+        maps:is_key("rt_d_pq_ntt_bad", Visited) orelse
+        maps:is_key("rt_d_pq_mul_bad", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_pq_data(), nil, Visited, nil, al_car(S2), al_cdr(S2));
+        false -> S2
+    end,
+    S4 = case (maps:is_key("rt_d_sha512_k", Visited) orelse
+        maps:is_key("rt_d_sha512_iv", Visited) orelse
+        maps:is_key("rt_d_sha384_iv", Visited) orelse
+        maps:is_key("rt_d_sha512_hw_flags", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_sha512_data(), nil, Visited, nil, al_car(S3), al_cdr(S3));
+        false -> S3
+    end,
+    S5 = case (maps:is_key("rt_d_ecc_hw_flags", Visited) orelse maps:is_key("rt_d_ecc_bad", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_ecc_data(), nil, Visited, nil, al_car(S4), al_cdr(S4));
+        false -> S4
+    end,
+    S6 = case (maps:is_key("rt_d_blake2b_iv", Visited) orelse maps:is_key("rt_d_blake2b_bad", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_blake2b_data(), nil, Visited, nil, al_car(S5), al_cdr(S5));
+        false -> S5
+    end,
+    S7 = case maps:is_key("rt_d_sha1_iv", Visited) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_sha1_data(), nil, Visited, nil, al_car(S6), al_cdr(S6));
+        false -> S6
+    end,
+    S8 = case maps:is_key("rt_d_hmac_sha256_bad_st", Visited) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), nil, Visited, nil, al_car(S7), al_cdr(S7));
+        false -> S7
+    end,
+    S9 = case (maps:is_key("rt_d_modexp_hw_flags", Visited) orelse maps:is_key("rt_d_modexp_bad", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_modexp_data(), nil, Visited, nil, al_car(S8), al_cdr(S8));
+        false -> S8
+    end,
+    case (maps:is_key("rt_d_sslot_hdr", Visited) orelse maps:is_key("rt_d_sslot_bad", Visited)) of
+        true -> xa_comp_rt_live_from_forms(xa_air_rt_w1d_siv_data(), nil, Visited, nil, al_car(S9), al_cdr(S9));
+        false -> S9
+    end.
+
+%% Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
+% local
+xa_comp_rt_live_w1d(Visited, Acc, Em) ->
+    S0 = xa_comp_rt_live_w1d_raws(Visited, Acc, Em),
+    S1 = xa_comp_rt_live_from_forms(
+        [
+            [data, "rt_d_msg_not_map", "string", "Expected map\n"],
+            [data, "rt_d_msg_not_slice", "string", "Expected slice\n"],
+            [data, "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"],
+            [
+                data,
+                "rt_d_msg_i32_rng",
+                "string",
+                "i32 element out of range (expected -2147483648..2147483647)\n"
+            ],
+            [data, "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"],
+            [data, "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
+            [data, "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
+            [data, "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
+            [data, "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
+            [data, "rt_d_fmt_map_pfx", "string", "#<map:"],
+            [data, "rt_d_fmt_pid_pfx", "string", "#<pid:"],
+            [data, "rt_d_fmt_fut", "string", "#<future>"],
+            [data, "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"],
+            [data, "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"],
+            [data, "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
+            [data, "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
+            [data, "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
+            [data, "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
+            [data, "rt_d_fmt_gt", "string", ">"],
+            [data, "rt_d_fmt_squote", "string", "'"],
+            [data, "rt_d_fmt_dotch", "string", "."],
+            [data, "rt_d_fmt_bar", "string", "|"],
+            [data, "rt_d_fmt_esc_nl", "string", "\\n"],
+            [data, "rt_d_fmt_esc_tab", "string", "\\t"],
+            [data, "rt_d_fmt_esc_cr", "string", "\\r"],
+            [data, "rt_d_w1d_io", "string", "File I/O error\n"]
+        ],
+        nil,
+        Visited,
+        nil,
+        al_car(S0),
+        al_cdr(S0)
+    ),
+    xa_comp_rt_live_w1d_subs(Visited, al_car(S1), al_cdr(S1)).
+
+%% Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.
+% local
+xa_comp_rt_rtds_complete_p(Rtds, Em, HasFfiP) ->
+    case (Rtds =:= nil orelse Rtds =:= []) of
+        true -> true;
+        false ->
+            Lbl = al_car(Rtds),
+            case (maps:is_key(Lbl, Em) orelse
+                (Lbl =:= "rt_d_sym_t") orelse
+                al_truthy(string_eq_at(Lbl, 0, "rt_d_lib_")) orelse
+                ((not al_truthy(HasFfiP)) andalso al_truthy(xa_air_rt_pal_ffi_str_p(Lbl)))) of
+                true -> xa_comp_rt_rtds_complete_p(al_cdr(Rtds), Em, HasFfiP);
+                false -> nil
+            end
+    end.
+
+%% Lazily materialize live static x86-64 portable data records in exact merged order, skipping dead Ryu/PQ/AEAD/CRC/PAL
+%% table generators and falling back automatically to the full walk if any unrecognized `rt_d_*` label appears.
+xa_comp_rt_live_data_select(Visited) ->
+    Sc = xa_comp_rt_scan_visited(maps:keys(Visited), 0, nil),
+    Gm = al_car(Sc),
+    Rtds = al_cdr(Sc),
+    S0 = xa_comp_rt_live_from_forms(xa_air_rt_core_data(), nil, Visited, nil, nil, #{}),
+    S1 = case ((Gm band 1) =:= 0) of
+        true -> S0;
+        false -> xa_comp_rt_live_w1n(Visited, al_car(S0), al_cdr(S0))
+    end,
+    S2 = xa_comp_rt_live_w1d(Visited, al_car(S1), al_cdr(S1)),
+    S3 = case ((Gm band 2) =:= 0) of
+        true -> S2;
+        false -> xa_comp_rt_live_from_forms(xa_air_rt_w1s_data(), nil, Visited, nil, al_car(S2), al_cdr(S2))
+    end,
+    S4 = case ((Gm band 4) =:= 0) of
+        true -> S3;
+        false -> xa_comp_rt_live_from_forms(xa_air_rt_w1f_data(), nil, Visited, nil, al_car(S3), al_cdr(S3))
+    end,
+    S5 = case ((Gm band 8) =:= 0) of
+        true -> S4;
+        false -> xa_comp_rt_live_from_forms(xa_air_rt_w1u_data(), nil, Visited, nil, al_car(S4), al_cdr(S4))
+    end,
+    S6 = xa_comp_rt_live_from_forms(xa_air_rt_w2s_data(), nil, Visited, nil, al_car(S5), al_cdr(S5)),
+    S7 = case ((Gm band 16) =:= 0) of
+        true -> S6;
+        false -> xa_comp_rt_live_from_forms(xa_air_rt_w2p_data(), nil, Visited, nil, al_car(S6), al_cdr(S6))
+    end,
+    HasFfiP = (not ((Gm band 32) =:= 0)),
+    S8 = case al_truthy(HasFfiP) of
+        true ->
+            Pal = xa_air_rt_pal_data(),
+            PalM = xa_air_m4b_static_pal_labels(Pal),
+            xa_comp_rt_live_from_forms(Pal, PalM, Visited, true, al_car(S7), al_cdr(S7));
+        false -> S7
+    end,
+    case al_truthy(xa_comp_rt_rtds_complete_p(Rtds, al_cdr(S8), HasFfiP)) of
+        true -> lists:reverse(al_car(S8));
+        false ->
+            Pal_1 = xa_air_rt_pal_data(),
+            xa_air_rt_live_data_forms(
+                xa_air_rt_full_data_forms_pal(Pal_1),
+                xa_air_m4b_static_pal_labels(Pal_1),
+                Visited,
+                nil
+            )
+    end.
+
 %% Build a vector of lean template-only RT worker tasks from round-robin buckets of start offsets.
 xa_comp_rt_build_tmpl_tasks(Bmap, K, Nworkers, Id0, IdStep, Cmodw, Tmpl, CollectBcP, Acc) ->
     case (K >= Nworkers) of
@@ -1072,32 +2326,78 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
     case ((N >= 1) andalso al_null(xa_cmod_sandbox_p(Cmod))) of
         true ->
             Cmodp = xa_air_preintern_data_loop(ModData, Cmod),
-            Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
             Nworkers = case (N >= 48) of
                 true -> 8;
                 false -> 1
             end,
             Id0 = xa_cmod_xcmid(Cmodp),
             Starts = xa_comp_rt_tmpl_starts(Rforms, Tmpl, Cmodp, nil),
-            ResVec = case (not (Starts =:= nil orelse Starts =:= [])) of
+            case (not (Starts =:= nil orelse Starts =:= [])) of
                 true ->
+                    Tmpl1 = xa_comp_tmpl_materialize_pieces(Tmpl, Starts),
                     Bmap = xa_air_rr_deal_loop(Starts, 0, Nworkers, #{}),
-                    Tasks = xa_comp_rt_build_tmpl_tasks(
+                    Pos0 = al_car(Sst0),
+                    Pad0 = xa_align16_pad(Pos0),
+                    Pos0a = al_wrap((Pos0 + Pad0)),
+                    Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
+                    CmodEmpty = xa_cmod_upd(
+                        Cmodp,
+                        ':code',
+                        nil,
+                        ':cold',
+                        nil,
+                        ':lams',
+                        nil,
+                        ':symord',
+                        nil,
+                        ':strord',
+                        nil,
+                        ':bigord',
+                        nil,
+                        ':quos',
+                        nil,
+                        ':data',
+                        nil
+                    ),
+                    CollectBcP = (not (BcloTbl =:= nil orelse BcloTbl =:= [])),
+                    Sr = xa_comp_rt_stream_buckets(
                         Bmap,
                         0,
                         Nworkers,
                         Id0,
-                        10000000,
-                        Cmodw,
-                        Tmpl,
-                        (not (BcloTbl =:= nil orelse BcloTbl =:= [])),
+                        Cmodp,
+                        CmodEmpty,
+                        Tmpl1,
+                        4194304,
+                        Pos0a,
+                        al_nth(1, Sst0),
+                        Acc0a,
+                        xa_cmod_xcmcold(Cmodp),
+                        xa_cmod_xcmsyms(Cmodp),
+                        xa_cmod_xcmsymord(Cmodp),
+                        xa_cmod_xcmstrs(Cmodp),
+                        xa_cmod_xcmstrord(Cmodp),
+                        xa_cmod_xcmbigs(Cmodp),
+                        xa_cmod_xcmbigord(Cmodp),
+                        xa_cmod_xcmquos(Cmodp),
+                        xa_cmod_xcmdata(Cmodp),
+                        CollectBcP,
                         nil
                     ),
-                    case (Nworkers =:= 1) of
-                        true -> al_vec([xa_comp_rt_par_tmpl_chunk(al_at(Tasks, 0))]);
-                        false -> pmap_vec(fun xa_comp_rt_par_tmpl_chunk/1, Tasks)
-                    end;
+                    [
+                        al_nth(0, Sr),
+                        al_nth(1, Sr),
+                        case al_truthy(CollectBcP) of
+                            true -> xa_air_rr_unchunk_loop(al_nth(2, Sr), 0, N, Nworkers, nil);
+                            false -> nil
+                        end
+                    ];
                 false ->
+                    Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
+                    TmplFull = case (Tmpl =:= nil orelse Tmpl =:= []) of
+                        true -> nil;
+                        false -> xa_comp_tmpl_materialize_all(Tmpl)
+                    end,
                     FullForms = xa_air_rt_full_merged_forms(),
                     Sigs1 = case (Sigs =:= nil orelse Sigs =:= []) of
                         true -> xa_air_rt_scan_mod_sigs(FullForms, xa_air_rt_default_sigs());
@@ -1111,7 +2411,7 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         true -> xa_be_x64_build_data_map_loop(ModData, #{});
                         false -> DataMap
                     end,
-                    Tasks_1 = xa_air_split_chunks_rr(
+                    Tasks = xa_air_split_chunks_rr(
                         xa_air_rt_named_forms(Rforms),
                         Nworkers,
                         Id0,
@@ -1120,44 +2420,44 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         Flm1,
                         Dm1,
                         Sigs1,
-                        [TargetS, BcloTbl, Tmpl, xa_air_rt_fpre_table()]
+                        [TargetS, BcloTbl, TmplFull, xa_air_rt_fpre_table()]
                     ),
-                    case (Nworkers =:= 1) of
-                        true -> al_vec([xa_air_par_rt_lower_compile_chunk(al_at(Tasks_1, 0))]);
-                        false -> pmap_vec(fun xa_air_par_rt_lower_compile_chunk/1, Tasks_1)
-                    end
-            end,
-            Pos0 = al_car(Sst0),
-            Pad0 = xa_align16_pad(Pos0),
-            Pos0a = al_wrap((Pos0 + Pad0)),
-            Acc0a = xa_push_nops(Pad0, al_nth(2, Sst0)),
-            Mpr = xa_par_merge_chunks_opts(
-                ResVec,
-                0,
-                Cmodp,
-                4194304,
-                Pos0a,
-                al_nth(1, Sst0),
-                Acc0a,
-                xa_cmod_xcmcold(Cmodp),
-                xa_cmod_xcmsyms(Cmodp),
-                xa_cmod_xcmsymord(Cmodp),
-                xa_cmod_xcmstrs(Cmodp),
-                xa_cmod_xcmstrord(Cmodp),
-                xa_cmod_xcmbigs(Cmodp),
-                xa_cmod_xcmbigord(Cmodp),
-                xa_cmod_xcmquos(Cmodp),
-                xa_cmod_xcmdata(Cmodp),
-                true
-            ),
-            [
-                al_car(Mpr),
-                al_cdr(Mpr),
-                case (BcloTbl =:= nil orelse BcloTbl =:= []) of
-                    true -> nil;
-                    false -> xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(ResVec, 0, nil), 0, N, Nworkers, nil)
-                end
-            ];
+                    ResVec = case (Nworkers =:= 1) of
+                        true -> al_vec([xa_air_par_rt_lower_compile_chunk(al_at(Tasks, 0))]);
+                        false -> pmap_vec(fun xa_air_par_rt_lower_compile_chunk/1, Tasks)
+                    end,
+                    Pos0_1 = al_car(Sst0),
+                    Pad0_1 = xa_align16_pad(Pos0_1),
+                    Pos0a_1 = al_wrap((Pos0_1 + Pad0_1)),
+                    Acc0a_1 = xa_push_nops(Pad0_1, al_nth(2, Sst0)),
+                    Mpr = xa_par_merge_chunks_opts(
+                        ResVec,
+                        0,
+                        Cmodp,
+                        4194304,
+                        Pos0a_1,
+                        al_nth(1, Sst0),
+                        Acc0a_1,
+                        xa_cmod_xcmcold(Cmodp),
+                        xa_cmod_xcmsyms(Cmodp),
+                        xa_cmod_xcmsymord(Cmodp),
+                        xa_cmod_xcmstrs(Cmodp),
+                        xa_cmod_xcmstrord(Cmodp),
+                        xa_cmod_xcmbigs(Cmodp),
+                        xa_cmod_xcmbigord(Cmodp),
+                        xa_cmod_xcmquos(Cmodp),
+                        xa_cmod_xcmdata(Cmodp),
+                        true
+                    ),
+                    [
+                        al_car(Mpr),
+                        al_cdr(Mpr),
+                        case (BcloTbl =:= nil orelse BcloTbl =:= []) of
+                            true -> nil;
+                            false -> xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(ResVec, 0, nil), 0, N, Nworkers, nil)
+                        end
+                    ]
+            end;
         false ->
             FullForms_1 = case (Sigs =:= nil orelse Sigs =:= []) of
                 true -> xa_air_rt_full_merged_forms();
@@ -1482,71 +2782,72 @@ xa_air_m4b_rt_data_scalars(Acc) ->
     _Th14 = xa_rt_data_q("rt_weak_swept", 0, _Th13),
     _Th15 = xa_rt_data_q("rt_node_id", 0, _Th14),
     _Th16 = xa_rt_data_q("rt_next_local_id", 2, _Th15),
-    _Th17 = xa_rt_data_q("rt_actor_lock", 0, _Th16),
-    _Th18 = xa_rt_data_q("rt_mon_fl_lock", 0, _Th17),
-    _Th19 = xa_rt_data_q("rt_mon_freelist", 0, _Th18),
-    _Th20 = xa_rt_data_q("rt_msg_slab_lock", 0, _Th19),
-    _Th21 = xa_rt_data_q("rt_msg_slab_head", 0, _Th20),
-    _Th22 = xa_rt_data_q("rt_msg_slab_cnt", 0, _Th21),
-    _Th23 = xa_rt_data_q("rt_xf_blk_lock", 0, _Th22),
-    _Th24 = xa_air_m4b_data_z("rt_xf_blk_head", 40, _Th23),
-    _Th25 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, _Th24),
-    _Th26 = xa_rt_data_q("rt_dead_thr_lock", 0, _Th25),
-    _Th27 = xa_rt_data_q("rt_dead_thr_head", 0, _Th26),
-    _Th28 = xa_rt_data_q("rt_pool_lock", 0, _Th27),
-    _Th29 = xa_rt_data_q("rt_pool_inited", 0, _Th28),
-    _Th30 = xa_rt_data_q("rt_pool_nworkers", 0, _Th29),
-    _Th31 = xa_rt_data_q("rt_pool_wake_seq", 0, _Th30),
-    _Th32 = xa_rt_data_q("rt_pool_l0_lock", 0, _Th31),
-    _Th33 = xa_rt_data_q("rt_pool_l0_job", 0, _Th32),
-    _Th34 = xa_rt_data_q("rt_pool_l0_gen", 0, _Th33),
-    _Th35 = xa_rt_data_q("rt_pool_l0_done", 0, _Th34),
-    _Th36 = xa_rt_data_q("rt_pool_l0_scratch", 0, _Th35),
-    _Th37 = xa_rt_data_q("rt_pool_l1_lock", 0, _Th36),
-    _Th38 = xa_rt_data_q("rt_pool_l1_job", 0, _Th37),
-    _Th39 = xa_rt_data_q("rt_pool_l1_done", 0, _Th38),
-    _Th40 = xa_rt_data_q("rt_pool_l1_helpers", 0, _Th39),
-    _Th41 = xa_rt_data_q("rt_pool_fut_lock", 0, _Th40),
-    _Th42 = xa_rt_data_q("rt_pool_fut_ring", 0, _Th41),
-    _Th43 = xa_rt_data_q("rt_pool_fut_head", 0, _Th42),
-    _Th44 = xa_rt_data_q("rt_pool_fut_tail", 0, _Th43),
-    _Th45 = xa_rt_data_q("rt_peer_lock", 0, _Th44),
-    _Th46 = xa_rt_data_q("rt_listen_fd", -1, _Th45),
-    _Th47 = xa_rt_data_q("rt_listen_port", 0, _Th46),
-    _Th48 = xa_rt_data_q("rt_tcp_conn_cnt", 0, _Th47),
-    _Th49 = xa_rt_data_q("rt_remote_pend", 0, _Th48),
-    _Th50 = xa_rt_data_q("rt_cpend_next", 0, _Th49),
-    _Th51 = xa_rt_data_q("rt_hs_next", 0, _Th50),
-    _Th52 = xa_rt_data_q("rt_ux_fd_lock", 0, _Th51),
-    _Th53 = xa_rt_data_q("rt_ux_fd_generation", 0, _Th52),
-    _Th54 = xa_rt_data_q("rt_shm_generation", 0, _Th53),
-    _Th55 = xa_rt_data_q("rt_proc_lock", 0, _Th54),
-    _Th56 = xa_rt_data_q("rt_proc_generation", 0, _Th55),
-    _Th57 = xa_rt_data_q("rt_rl_stdin_poison", 0, _Th56),
-    _Th58 = xa_rt_data_q("rt_opt_sbworker", 0, _Th57),
-    _Th59 = xa_rt_data_q("m4b_opt_call_cstr", 0, _Th58),
-    _Th60 = xa_rt_data_q("m4b_opt_out_cstr", 0, _Th59),
-    _Th61 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, _Th60),
-    _Th62 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, _Th61),
-    _Th63 = xa_rt_data_q("m4b_opt_jit_cstr", 0, _Th62),
-    _Th64 = xa_rt_data_q("m4b_opt_bench", 0, _Th63),
-    _Th65 = xa_rt_data_q("m4b_opt_gcstats", 0, _Th64),
-    _Th66 = xa_rt_data_q("m4b_opt_raw", 0, _Th65),
-    _Th67 = xa_rt_data_q("m4b_opt_fmtprog", 0, _Th66),
-    _Th68 = xa_rt_data_q("m4b_opt_profile", 0, _Th67),
-    _Th69 = xa_rt_data_q("m4b_opt_profjson", 0, _Th68),
-    _Th70 = xa_rt_data_q("m4b_opt_compd", 0, _Th69),
-    _Th71 = xa_rt_data_q("m4b_opt_rinit", 0, _Th70),
-    _Th72 = xa_rt_data_q("m4b_opt_rstep", 0, _Th71),
-    _Th73 = xa_rt_data_q("m4b_opt_rreply", 0, _Th72),
-    _Th74 = xa_rt_data_q("m4b_opt_tsep", 0, _Th73),
-    _Th75 = xa_rt_data_q("m4b_opt_sfile", 0, _Th74),
-    _Th76 = xa_air_m4b_rt_data_fpx_flags(_Th75),
-    _Th77 = xa_rt_data_q("rt_has_sha_ni", 0, _Th76),
-    _Th78 = xa_rt_data_q("rt_has_sse42", 0, _Th77),
-    _Th79 = xa_rt_data_q("rt_nur_rsv_base", 0, _Th78),
-    _Th80 = xa_rt_data_q("rt_nur_rsv_end", 0, _Th79),
-    xa_rt_data_q("rt_arena_epoch_gen", 0, _Th80).
+    _Th17 = xa_rt_data_q("rt_ffi_handle_next_gen", 0, _Th16),
+    _Th18 = xa_rt_data_q("rt_actor_lock", 0, _Th17),
+    _Th19 = xa_rt_data_q("rt_mon_fl_lock", 0, _Th18),
+    _Th20 = xa_rt_data_q("rt_mon_freelist", 0, _Th19),
+    _Th21 = xa_rt_data_q("rt_msg_slab_lock", 0, _Th20),
+    _Th22 = xa_rt_data_q("rt_msg_slab_head", 0, _Th21),
+    _Th23 = xa_rt_data_q("rt_msg_slab_cnt", 0, _Th22),
+    _Th24 = xa_rt_data_q("rt_xf_blk_lock", 0, _Th23),
+    _Th25 = xa_air_m4b_data_z("rt_xf_blk_head", 40, _Th24),
+    _Th26 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, _Th25),
+    _Th27 = xa_rt_data_q("rt_dead_thr_lock", 0, _Th26),
+    _Th28 = xa_rt_data_q("rt_dead_thr_head", 0, _Th27),
+    _Th29 = xa_rt_data_q("rt_pool_lock", 0, _Th28),
+    _Th30 = xa_rt_data_q("rt_pool_inited", 0, _Th29),
+    _Th31 = xa_rt_data_q("rt_pool_nworkers", 0, _Th30),
+    _Th32 = xa_rt_data_q("rt_pool_wake_seq", 0, _Th31),
+    _Th33 = xa_rt_data_q("rt_pool_l0_lock", 0, _Th32),
+    _Th34 = xa_rt_data_q("rt_pool_l0_job", 0, _Th33),
+    _Th35 = xa_rt_data_q("rt_pool_l0_gen", 0, _Th34),
+    _Th36 = xa_rt_data_q("rt_pool_l0_done", 0, _Th35),
+    _Th37 = xa_rt_data_q("rt_pool_l0_scratch", 0, _Th36),
+    _Th38 = xa_rt_data_q("rt_pool_l1_lock", 0, _Th37),
+    _Th39 = xa_rt_data_q("rt_pool_l1_job", 0, _Th38),
+    _Th40 = xa_rt_data_q("rt_pool_l1_done", 0, _Th39),
+    _Th41 = xa_rt_data_q("rt_pool_l1_helpers", 0, _Th40),
+    _Th42 = xa_rt_data_q("rt_pool_fut_lock", 0, _Th41),
+    _Th43 = xa_rt_data_q("rt_pool_fut_ring", 0, _Th42),
+    _Th44 = xa_rt_data_q("rt_pool_fut_head", 0, _Th43),
+    _Th45 = xa_rt_data_q("rt_pool_fut_tail", 0, _Th44),
+    _Th46 = xa_rt_data_q("rt_peer_lock", 0, _Th45),
+    _Th47 = xa_rt_data_q("rt_listen_fd", -1, _Th46),
+    _Th48 = xa_rt_data_q("rt_listen_port", 0, _Th47),
+    _Th49 = xa_rt_data_q("rt_tcp_conn_cnt", 0, _Th48),
+    _Th50 = xa_rt_data_q("rt_remote_pend", 0, _Th49),
+    _Th51 = xa_rt_data_q("rt_cpend_next", 0, _Th50),
+    _Th52 = xa_rt_data_q("rt_hs_next", 0, _Th51),
+    _Th53 = xa_rt_data_q("rt_ux_fd_lock", 0, _Th52),
+    _Th54 = xa_rt_data_q("rt_ux_fd_generation", 0, _Th53),
+    _Th55 = xa_rt_data_q("rt_shm_generation", 0, _Th54),
+    _Th56 = xa_rt_data_q("rt_proc_lock", 0, _Th55),
+    _Th57 = xa_rt_data_q("rt_proc_generation", 0, _Th56),
+    _Th58 = xa_rt_data_q("rt_rl_stdin_poison", 0, _Th57),
+    _Th59 = xa_rt_data_q("rt_opt_sbworker", 0, _Th58),
+    _Th60 = xa_rt_data_q("m4b_opt_call_cstr", 0, _Th59),
+    _Th61 = xa_rt_data_q("m4b_opt_out_cstr", 0, _Th60),
+    _Th62 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, _Th61),
+    _Th63 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, _Th62),
+    _Th64 = xa_rt_data_q("m4b_opt_jit_cstr", 0, _Th63),
+    _Th65 = xa_rt_data_q("m4b_opt_bench", 0, _Th64),
+    _Th66 = xa_rt_data_q("m4b_opt_gcstats", 0, _Th65),
+    _Th67 = xa_rt_data_q("m4b_opt_raw", 0, _Th66),
+    _Th68 = xa_rt_data_q("m4b_opt_fmtprog", 0, _Th67),
+    _Th69 = xa_rt_data_q("m4b_opt_profile", 0, _Th68),
+    _Th70 = xa_rt_data_q("m4b_opt_profjson", 0, _Th69),
+    _Th71 = xa_rt_data_q("m4b_opt_compd", 0, _Th70),
+    _Th72 = xa_rt_data_q("m4b_opt_rinit", 0, _Th71),
+    _Th73 = xa_rt_data_q("m4b_opt_rstep", 0, _Th72),
+    _Th74 = xa_rt_data_q("m4b_opt_rreply", 0, _Th73),
+    _Th75 = xa_rt_data_q("m4b_opt_tsep", 0, _Th74),
+    _Th76 = xa_rt_data_q("m4b_opt_sfile", 0, _Th75),
+    _Th77 = xa_air_m4b_rt_data_fpx_flags(_Th76),
+    _Th78 = xa_rt_data_q("rt_has_sha_ni", 0, _Th77),
+    _Th79 = xa_rt_data_q("rt_has_sse42", 0, _Th78),
+    _Th80 = xa_rt_data_q("rt_nur_rsv_base", 0, _Th79),
+    _Th81 = xa_rt_data_q("rt_nur_rsv_end", 0, _Th80),
+    xa_rt_data_q("rt_arena_epoch_gen", 0, _Th81).
 
 %% Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 xa_air_m4b_rt_data_cstrs(Acc) ->
@@ -1808,8 +3109,8 @@ xa_air_m4b_shake_rt_data_loop(Xs, LiveLbls, Pin, Keep, PendAlign, Acc) ->
             end
     end.
 
-%% Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
-xa_air_m4b_rt_data_opts(BcloRefs, JitSyms) ->
+%% Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
+xa_air_m4b_rt_data_opts_tbl(BcloRefs, JitSyms, BcloTbl) ->
     _Th1 = xa_asm(
         nil,
         align8(),
@@ -1867,18 +3168,33 @@ xa_air_m4b_rt_data_opts(BcloRefs, JitSyms) ->
     ),
     _Th2 = xa_air_m4b_rt_data_scalars(_Th1),
     _Th3 = xa_air_m4b_rt_data_cstrs(_Th2),
-    _Th4 = xa_air_m4b_data_bclos(BcloRefs, xa_air_rt_bclo_table(), _Th3),
+    _Th4 = xa_air_m4b_data_bclos(
+        BcloRefs,
+        case (BcloTbl =:= nil orelse BcloTbl =:= []) of
+            true -> xa_air_rt_bclo_table();
+            false -> BcloTbl
+        end,
+        _Th3
+    ),
     _Th5 = xa_air_m4b_rt_symtab_onto(JitSyms, _Th4),
     lists:reverse(_Th5).
 
-%% Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
-%% hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
-xa_air_m4b_rt_data_shaken(BcloRefs, JitSyms, LiveLbls) ->
-    Base = xa_air_m4b_rt_data_opts(BcloRefs, JitSyms),
+%% Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
+xa_air_m4b_rt_data_opts(BcloRefs, JitSyms) ->
+    xa_air_m4b_rt_data_opts_tbl(BcloRefs, JitSyms, nil).
+
+%% Assemble M4b runtime `.data` shaken directly by `live-lbls` using a pre-built `bclo-tbl`.
+xa_air_m4b_rt_data_shaken_tbl(BcloRefs, JitSyms, LiveLbls, BcloTbl) ->
+    Base = xa_air_m4b_rt_data_opts_tbl(BcloRefs, JitSyms, BcloTbl),
     case ((not (JitSyms =:= nil orelse JitSyms =:= [])) orelse (LiveLbls =:= nil orelse LiveLbls =:= [])) of
         true -> Base;
         false -> xa_air_m4b_shake_rt_data_loop(Base, LiveLbls, nil, nil, nil, nil)
     end.
+
+%% Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+%% hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+xa_air_m4b_rt_data_shaken(BcloRefs, JitSyms, LiveLbls) ->
+    xa_air_m4b_rt_data_shaken_tbl(BcloRefs, JitSyms, LiveLbls, nil).
 
 %% Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 %% handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries
@@ -3560,4 +4876,7 @@ al_pairp(_) -> false.
 al_null(nil) -> true;
 al_null([]) -> true;
 al_null(_) -> false.
+
+al_vecp({al_vec, _}) -> true;
+al_vecp(_) -> false.
 

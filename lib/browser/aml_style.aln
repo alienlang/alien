@@ -118,214 +118,63 @@
            (t (res/Err (cat "ERR_LIMIT: unknown quota unit " s))))))
       (_ (res/Err "ERR_LIMIT: quota expects integer or KiB/MiB"))))
 
-  ;; Immutable ComputedStyle field updaters.
-  (def style-with-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle v (ast/computedstyle-h-q4 st) (ast/computedstyle-min-w-q4 st)
-      (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st) (ast/computedstyle-max-h-q4 st)
-      (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-pad-b-q4 st)
-      (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
-      (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st) (ast/computedstyle-bg-rgba st)
-      (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st)
-      (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+  ;; Clamp v into [lo, hi].
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64 (cond ((< v lo) lo) ((> v hi) hi) (t v)))
 
-  (def style-with-h ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) v (ast/computedstyle-min-w-q4 st)
-      (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st) (ast/computedstyle-max-h-q4 st)
-      (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-pad-b-q4 st)
-      (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
-      (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st) (ast/computedstyle-bg-rgba st)
-      (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st)
-      (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
+  ;; Single shared ComputedStyle builder (slots: 0=w, 1=h, 2=min-w, 4=max-w, 14=bg, 15=fg, 17=gap, 19=radius,
+  ;; 20=font-size, 21=opacity, 22=align-justify, 23=text-flags, 24=grid-cols, 30=pad-all, 31=margin-all,
+  ;; 32=margin-lr(v=ml,v2=mr), 33=border(v=bw,v2=bc)).
+  (def- style-set ((st ast/ComputedStyle) (slot i64) (v i64) (v2 i64)) -> ast/ComputedStyle
+    (ast/make-computedstyle
+      (if (fx= slot 0) v (ast/computedstyle-w-q4 st))
+      (if (fx= slot 1) v (ast/computedstyle-h-q4 st))
+      (if (fx= slot 2) v (ast/computedstyle-min-w-q4 st))
+      (ast/computedstyle-min-h-q4 st)
+      (if (fx= slot 4) v (ast/computedstyle-max-w-q4 st))
+      (ast/computedstyle-max-h-q4 st)
+      (if (fx= slot 30) v (ast/computedstyle-pad-t-q4 st))
+      (if (fx= slot 30) v (ast/computedstyle-pad-r-q4 st))
+      (if (fx= slot 30) v (ast/computedstyle-pad-b-q4 st))
+      (if (fx= slot 30) v (ast/computedstyle-pad-l-q4 st))
+      (if (fx= slot 31) v (ast/computedstyle-margin-t-q4 st))
+      (cond ((fx= slot 31) v) ((fx= slot 32) v2) (t (ast/computedstyle-margin-r-q4 st)))
+      (if (fx= slot 31) v (ast/computedstyle-margin-b-q4 st))
+      (cond ((fx= slot 31) v) ((fx= slot 32) v) (t (ast/computedstyle-margin-l-q4 st)))
+      (if (fx= slot 14) v (ast/computedstyle-bg-rgba st))
+      (if (fx= slot 15) v (ast/computedstyle-fg-rgba st))
+      (if (fx= slot 33) v2 (ast/computedstyle-border-rgba st))
+      (if (fx= slot 17) v (ast/computedstyle-gap-q4 st))
+      (if (fx= slot 33) v (ast/computedstyle-border-w-q4 st))
+      (if (fx= slot 19) v (ast/computedstyle-radius-q4 st))
+      (if (fx= slot 20) v (ast/computedstyle-font-size-q4 st))
+      (if (fx= slot 21) v (ast/computedstyle-opacity-q8 st))
+      (if (fx= slot 22) v (ast/computedstyle-align-justify st))
+      (if (fx= slot 23) v (ast/computedstyle-text-weight-flags st))
+      (if (fx= slot 24) v (ast/computedstyle-grid-cols st))))
 
-  (def style-with-min-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st) v
-      (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st) (ast/computedstyle-max-h-q4 st)
-      (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-pad-b-q4 st)
-      (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
-      (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st) (ast/computedstyle-bg-rgba st)
-      (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st)
-      (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-max-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st) (ast/computedstyle-min-w-q4 st)
-      (ast/computedstyle-min-h-q4 st) v (ast/computedstyle-max-h-q4 st)
-      (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-pad-b-q4 st)
-      (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
-      (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st) (ast/computedstyle-bg-rgba st)
-      (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st)
-      (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def- clamp-i16-pos ((v i64)) -> i64 (cond ((< v 0) 0) ((> v 32767) 32767) (t v)))
-  (def- clamp-i16 ((v i64)) -> i64 (cond ((< v -32768) -32768) ((> v 32767) 32767) (t v)))
-  (def- clamp-u16 ((v i64)) -> i64 (cond ((< v 0) 0) ((> v 65535) 65535) (t v)))
-
-  (def style-with-pad-all ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle
-    (let ((v (clamp-i16-pos v0)))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) v v v v
-        (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st)
-        (ast/computedstyle-margin-l-q4 st) (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st)
-        (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st)
-        (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-        (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
-
-  (def style-with-margin-all ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle
-    (let ((v (clamp-i16 v0)))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) v v v v
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-        (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
-
+  ;; Immutable ComputedStyle field updaters (thin wrappers over shared `style-set`).
+  (def style-with-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 0 v 0))
+  (def style-with-h ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 1 v 0))
+  (def style-with-min-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 2 v 0))
+  (def style-with-max-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 4 v 0))
+  (def style-with-pad-all ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle (style-set st 30 (clampi v0 0 32767) 0))
+  (def style-with-margin-all ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle (style-set st 31 (clampi v0 -32768 32767) 0))
   ;; Set horizontal margins (margin-l-q4 and margin-r-q4; -1 encodes auto horizontal centering).
   (def style-with-margin-lr ((st ast/ComputedStyle) (ml0 i64) (mr0 i64)) -> ast/ComputedStyle
-    (let ((ml (clamp-i16 ml0)) (mr (clamp-i16 mr0)))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-        mr (ast/computedstyle-margin-b-q4 st) ml
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-        (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
-
-  (def style-with-bg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      c (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st)
-      (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-fg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) c (ast/computedstyle-border-rgba st) (ast/computedstyle-gap-q4 st)
-      (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-border ((st ast/ComputedStyle) (bw i64) (bc i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) bc (ast/computedstyle-gap-q4 st)
-      (clamp-u16 bw) (ast/computedstyle-radius-q4 st) (ast/computedstyle-font-size-q4 st)
-      (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-gap ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-      (clamp-u16 v) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-radius ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (clamp-u16 v)
-      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-      (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-font-size ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-      (clamp-u16 v) (ast/computedstyle-opacity-q8 st) (ast/computedstyle-align-justify st)
-      (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-opacity ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle
-    (let ((v (cond ((< v0 0) 0) ((> v0 255) 255) (t v0))))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-        (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) v (ast/computedstyle-align-justify st)
-        (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
-
+    (style-set st 32 (clampi ml0 -32768 32767) (clampi mr0 -32768 32767)))
+  (def style-with-bg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle (style-set st 14 c 0))
+  (def style-with-fg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle (style-set st 15 c 0))
+  (def style-with-border ((st ast/ComputedStyle) (bw i64) (bc i64)) -> ast/ComputedStyle (style-set st 33 (clampi bw 0 65535) bc))
+  (def style-with-gap ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 17 (clampi v 0 65535) 0))
+  (def style-with-radius ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 19 (clampi v 0 65535) 0))
+  (def style-with-font-size ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 20 (clampi v 0 65535) 0))
+  (def style-with-opacity ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle (style-set st 21 (clampi v0 0 255) 0))
   (def style-with-align ((st ast/ComputedStyle) (a i64)) -> ast/ComputedStyle
-    (let ((aj (fxor (fxand (ast/computedstyle-align-justify st) 240) (fxand a 15))))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-        (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st) aj
-        (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
-
+    (style-set st 22 (fxor (fxand (ast/computedstyle-align-justify st) 240) (fxand a 15)) 0))
   (def style-with-justify ((st ast/ComputedStyle) (j i64)) -> ast/ComputedStyle
-    (let ((aj (fxor (fxand (ast/computedstyle-align-justify st) 15) (fxshl (fxand j 15) 4))))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-        (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st) aj
-        (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st))))
-
-  (def style-with-text-flags ((st ast/ComputedStyle) (twf i64)) -> ast/ComputedStyle
-    (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-      (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-      (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-      (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-      (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-      (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-      (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-      (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-      (ast/computedstyle-align-justify st) (fxand twf 63) (ast/computedstyle-grid-cols st)))
-
-  (def style-with-grid-cols ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle
-    (let ((gc (cond ((< c 0) 0) ((> c 64) 64) (t c))))
-      (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
-        (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
-        (ast/computedstyle-max-h-q4 st) (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-pad-r-q4 st)
-        (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-t-q4 st)
-        (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st) (ast/computedstyle-margin-l-q4 st)
-        (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
-        (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
-        (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
-        (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) gc)))
+    (style-set st 22 (fxor (fxand (ast/computedstyle-align-justify st) 15) (fxshl (fxand j 15) 4)) 0))
+  (def style-with-text-flags ((st ast/ComputedStyle) (twf i64)) -> ast/ComputedStyle (style-set st 23 (fxand twf 63) 0))
+  (def style-with-grid-cols ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle (style-set st 24 (clampi c 0 64) 0))
 
   ;; Resolve a @token reference once (rejects unknown or chained/cyclic tokens).
   (def- resolve-tok ((v sx/SxVal) (toks (map str sx/SxVal))) -> (res/Result sx/SxVal str)

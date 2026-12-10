@@ -7197,7 +7197,9 @@ private fun xaAcrRtSchedParkDirect(): Any? {
                             listOf("!=", listOf("load", "i64", "tp", 65496L), 0L),
                             listOf("!=", listOf("load", "i64", "tp", 69648L), 0L),
                             listOf("!=", listOf("load", "i64", "tp", 69720L), 0L),
-                            listOf("!=", listOf("load", "i64", "tp", 70056L), 0L)
+                            listOf("!=", listOf("load", "i64", "tp", 70056L), 0L),
+                            listOf("!=", listOf("load", "i64", "tp", 73696L), 0L),
+                            listOf("!=", listOf("load", "i64", "tp", 73704L), 0L)
                         ),
                         listOf("ret", 0L)
                     )

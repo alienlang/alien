@@ -14,8 +14,9 @@
   (import ml.llama3_scheduler :as sv)
   (import ml.llama3_tokenizer :as l3t)
   (import ml.tp4_awq_engine :as tp4)
+  (import ml.tp4_qwen3_engine :as q3tp4)
   (export tp4-validate-comp-req tp4-validate-chat-req tp4-build-comp-sse tp4-build-comp-json
-          tp4-sched-new tp4-sched-submit tp4-sched-abort tp4-sched-plan
+          tp4-sched-new tp4-sched-set-policy tp4-sched-submit tp4-sched-abort tp4-sched-plan
           tp4-sched-apply-outs tp4-sched-leak-check tp4-sched-idle-p tp4-sched-stats
           tp4-oai-run-main!)
 
@@ -238,8 +239,13 @@
   (def tp4-sched-new ((max-seqs i64) (nblocks i64) (budget i64) (chunk i64)
                       (prefix-on bool) (stop-ids (list i64))) -> any
     (map 'cache (sv/rx-new nblocks) 'max-seqs max-seqs 'nblocks nblocks 'budget budget 'chunk chunk
+         'mix-budget (imin budget 64) 'pf-mode 'wlrpf 'pf-win 12
          'cache-on prefix-on 'stop stop-ids 'seqs (map) 'waiting nil 'running nil
          'rows (range 0 max-seqs) 'steps 0 'prefill-toks 0 'decode-toks 0 'hit-toks 0 'prompt-toks 0))
+
+  ;; Configures adaptive decode-aware mixed token budget, pure-prefill order ('lrpf or 'rr), and window.
+  (def tp4-sched-set-policy ((sc any) (mix-budget i64) (pf-mode sym) (pf-win i64)) -> any
+    (put (put (put sc 'mix-budget mix-budget) 'pf-mode pf-mode) 'pf-win (imax 1 pf-win)))
 
   ;; True when no sequences are waiting or running.
   (def tp4-sched-idle-p ((sc any)) -> bool
@@ -259,6 +265,12 @@
          (put (put sc 'seqs (put (get sc 'seqs) rid sq))
               'waiting (append (get sc 'waiting) (list rid)))))))
 
+  ;; Inserts freed batch row r into sorted ascending row free-list so contiguous SV_COPY hits on every batch.
+  (def- insert-row-sorted ((r i64) (rows (list i64))) -> (list i64)
+    (cond ((null rows) (list r))
+          ((fx< r (car rows)) (cons r rows))
+          (t (cons (car rows) (insert-row-sorted r (cdr rows))))))
+
   ;; Releases all KV blocks, radix nodes, and row slot owned by sequence sq.
   (def- release-seq ((sc any) (sq any)) -> any
     (let* ((c0 (get sc 'cache))
@@ -271,7 +283,7 @@
            (priv-b (drop-n all-b (fx+ n-radix n-pend)))
            (c3 (sv/rx-free-blocks c2 priv-b))
            (r (get sq 'row))
-           (rows1 (if (fx>= r 0) (cons r (get sc 'rows)) (get sc 'rows))))
+           (rows1 (if (fx>= r 0) (insert-row-sorted r (get sc 'rows)) (get sc 'rows))))
       (put (put sc 'cache c3) 'rows rows1)))
 
   ;; Drops uncomputed pending radix nodes on abort.
@@ -403,21 +415,21 @@
                      (sg (list (get sq1 'row) pos (list tok) t)))
                 (plan-decodes sc1 (cdr rids) (fx- rem 1) (cons sg segs) (cons rid lrids)))))))))
 
-  ;; Schedules chunked prefill tokens for running sequences with ncomp < plen within rem budget.
-  (def- plan-prefills ((sc any) (rids (list i64)) (rem i64) (segs (list any))
+  ;; Schedules chunked prefill tokens for running sequences with ncomp < plen within rem budget and per-req cap.
+  (def- plan-prefills ((sc any) (rids (list i64)) (rem i64) (cap i64) (segs (list any))
                        (lrids (list i64)) (pinfo (list any))) -> (list any)
     (if (or (null rids) (fx<= rem 0))
       (list sc rem segs lrids pinfo)
       (let* ((rid (car rids)) (sq (get (get sc 'seqs) rid))
              (nc (get sq 'ncomp)) (plen (get sq 'plen)))
         (if (fx>= nc plen)
-          (plan-prefills sc (cdr rids) rem segs lrids pinfo)
-          (let* ((take-n (imin (fx- plen nc) (imin rem (get sc 'chunk))))
+          (plan-prefills sc (cdr rids) rem cap segs lrids pinfo)
+          (let* ((take-n (imin (fx- plen nc) (imin rem cap)))
                  (toks (pv-slice (get sq 'toks) nc (fx+ nc take-n)))
                  (want-l (fx= (fx+ nc take-n) plen))
                  (sg (list (get sq 'row) nc toks want-l))
                  (pinfo1 (cons (cons rid (fx+ nc take-n)) pinfo)))
-            (plan-prefills sc (cdr rids) (fx- rem take-n) (cons sg segs)
+            (plan-prefills sc (cdr rids) (fx- rem take-n) cap (cons sg segs)
                            (if want-l (cons rid lrids) lrids) pinfo1))))))
 
   ;; Collects dirty (row . blocks-list) pairs and clears dirty flags.
@@ -438,6 +450,23 @@
           (collect-pf-rids sc (cdr rids) (cons rid acc))
           (collect-pf-rids sc (cdr rids) acc)))))
 
+  ;; Remaining unprefilled prompt tokens for request rid.
+  (def- pf-rem-of ((seqs any) (rid i64)) -> i64
+    (let ((sq (get seqs rid))) (fx- (get sq 'plen) (get sq 'ncomp))))
+
+  ;; Inserts rid into descending remaining-prefill list (stable FIFO on ties).
+  (def- insert-lrpf ((seqs any) (rid i64) (rrem i64) (sorted (list i64))) -> (list i64)
+    (cond
+      ((null sorted) (list rid))
+      ((fx> rrem (pf-rem-of seqs (car sorted))) (cons rid sorted))
+      (t (cons (car sorted) (insert-lrpf seqs rid rrem (cdr sorted))))))
+
+  ;; Sorts prefill request IDs by descending remaining prompt tokens (longest-remaining-first).
+  (def- sort-lrpf ((seqs any) (pfs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null pfs) acc
+      (let ((rid (car pfs)))
+        (sort-lrpf seqs (cdr pfs) (insert-lrpf seqs rid (pf-rem-of seqs rid) acc)))))
+
   ;; Rotates the oldest w active prefillers by (step mod len) for fair round-robin chunked prefill.
   (def- fair-pf-order ((pfs (list i64)) (step i64) (w i64)) -> (list i64)
     (let* ((head (take-n pfs w nil))
@@ -447,16 +476,46 @@
         (let ((off (fxmod step n)))
           (append (append (drop-n head off) (take-n head off nil)) tail)))))
 
-  ;; Plans one unified mixed step (decode-first so active streams never starve, filling the
-  ;; remaining token budget with fair windowed round-robin chunked prefill in the same CUDA Graph):
-  ;; returns (sc1 segs logit-rids prefill-advances dirty-bt-rows).
+  ;; Maximum remaining prompt tokens across rids.
+  (def- max-pf-rem ((seqs any) (rids (list i64)) (mx i64)) -> i64
+    (if (null rids) mx
+      (max-pf-rem seqs (cdr rids) (imax mx (pf-rem-of seqs (car rids))))))
+
+  ;; Plans one unified mixed step: decode-first with lockstep LRPF equalization for bounded-suffix
+  ;; bursts (eliminating ITL p99/reqMaxITL prefill interrupts on prefix-cached batches), adaptive
+  ;; decode-aware mixed budget for small arrivals alongside active decodes, and 1-segment chunked
+  ;; fair-RR prefill for saturated batches.
   (def tp4-sched-plan ((sc any)) -> (list any)
     (let* ((sc1 (admit-waiting sc (get sc 'waiting) nil))
            (rids (get sc1 'running))
            (dr (plan-decodes sc1 rids (get sc1 'budget) nil nil))
            (sc-d (nth 0 dr))
-           (pf-rids (fair-pf-order (collect-pf-rids sc-d rids nil) (get sc-d 'steps) 8))
-           (pr (plan-prefills sc-d pf-rids (nth 1 dr) (nth 2 dr) (nth 3 dr) nil))
+           (n-dec (length (nth 2 dr)))
+           (raw-pfs (collect-pf-rids sc-d rids nil))
+           (n-pf (length raw-pfs))
+           (mode (get sc-d 'pf-mode))
+           (win (get sc-d 'pf-win))
+           (mb (get sc-d 'mix-budget))
+           (mrem (max-pf-rem (get sc-d 'seqs) raw-pfs 0))
+           (lockstep-p (and (eq mode 'wlrpf) (fx= n-dec 0) (fx> n-pf 1)
+                            (fx<= n-pf win) (fx<= mrem (get sc-d 'chunk))))
+           (use-mb (and (fx> n-dec 0) (fx> mb 0)
+                        (or (not (eq mode 'wlrpf))
+                            (and (fx<= n-dec 16) (fx<= n-pf 4) (fx<= mrem (get sc-d 'chunk))))))
+           (pf-rem (if use-mb (imin (nth 1 dr) (imax 16 (fx- mb n-dec))) (nth 1 dr)))
+           (pf-rids (cond
+                      (lockstep-p (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
+                      ((and (fx= n-dec 0) (eq mode 'lrpf))
+                       (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
+                      (t (fair-pf-order raw-pfs (get sc-d 'steps) 8))))
+           (per-cap (cond
+                      ((fx<= n-pf 1) (get sc-d 'chunk))
+                      (lockstep-p
+                       (imax 16 (imin (get sc-d 'chunk) (cdiv pf-rem (imin n-pf 8)))))
+                      ((and (fx= n-dec 0) (eq mode 'lrpf))
+                       (imax 16 (imin (get sc-d 'chunk) (cdiv pf-rem (imin n-pf win)))))
+                      (t (imin (get sc-d 'chunk) pf-rem))))
+           (pr (plan-prefills sc-d pf-rids pf-rem per-cap (nth 2 dr) (nth 3 dr) nil))
            (sc2 (nth 0 pr))
            (db (collect-dirty-bt sc2 (get sc2 'running) nil)))
       (list (car db) (reverse (nth 2 pr)) (reverse (nth 3 pr)) (reverse (nth 4 pr)) (cdr db))))
@@ -604,10 +663,11 @@
            (prompt (cond
                      ((eq (get spec 'kind) 'chat) (l3t/l3tok-encode-chat tok (get spec 'messages)))
                      ((not (null (get spec 'prompt-ids))) (get spec 'prompt-ids))
-                     (t (let ((p0 (get spec 'prompt-str)))
-                          (if (s/starts-with p0 "<|begin_of_text|>")
+                     (t (let ((p0 (get spec 'prompt-str))
+                              (add-bos (map-get-or tok 'add-bos t)))
+                          (if (or (not add-bos) (s/starts-with p0 "<|begin_of_text|>"))
                             (l3t/l3tok-encode tok p0)
-                            (cons bos (l3t/l3tok-encode tok p0)))))))
+                            (cons (if (null bos) 128000 bos) (l3t/l3tok-encode tok p0)))))))
            (plen (length prompt)))
       (cond
         ((or (fx< plen 1) (fx>= plen max-ctx))
@@ -688,7 +748,9 @@
                       (if (car r) (shutdown-engine! (cdr r)) (engine-loop! (cdr r))))))
                 (progn
                   (sync-dirty-bt! (get st1 'ss) (get st1 'eng) dirty)
-                  (let* ((outs (tp4/tp4-step! (get st1 'ss) (get st1 'eng) segs))
+                  (let* ((outs (if (eq (get st1 'backend) 'qwen3-moe)
+                                 (q3tp4/q3tp4-step! (get st1 'ss) (get st1 'eng) segs)
+                                 (tp4/tp4-step! (get st1 'ss) (get st1 'eng) segs)))
                          (ar (tp4-sched-apply-outs sc1 lrids outs pinfo))
                          (st2 (dispatch-emits! (put st1 'sched (car ar)) (cdr ar))))
                     (engine-loop! st2))))))))))
@@ -700,8 +762,9 @@
            (ss (get st 'ss))
            (pk-gib (f64/ (f64 (tp4/tp4-peak-bytes! ss)) 1073741824.0)))
       (tp4/tp4-check-err! ss (get st 'eng))
-      (tp4/tp4-engine-free! ss (get st 'eng))
-      (tp4/tp4-model-free! ss (get st 'model))
+      (if (eq (get st 'backend) 'qwen3-moe)
+        (progn (q3tp4/q3tp4-engine-free! ss (get st 'eng)) (q3tp4/q3tp4-model-free! ss (get st 'model)))
+        (progn (tp4/tp4-engine-free! ss (get st 'eng)) (tp4/tp4-model-free! ss (get st 'model))))
       (let ((ah (tp4/tp4-active-handles! ss)))
         (print (cat "ALIEN_TP4_SERVE_SHUTDOWN leak_ok=" (if (and (nth 0 lc) (fx= ah 0)) "true" "false")
                     " active_handles=" (str ah)
@@ -833,19 +896,30 @@
            (nblocks (opt opts 'nblocks 2048))
            (tmax (opt opts 'tmax 128))
            (chunk (opt opts 'chunk tmax))
+           (mix-budget (opt opts 'mix-budget (imin tmax 64)))
+           (pf-mode (opt opts 'pf-mode 'wlrpf))
+           (pf-win (opt opts 'pf-win 12))
            (prefix-on (opt opts 'prefix-cache t))
            (dense-on (opt opts 'dense-prefill t))
            (graphs (opt opts 'graphs t))
+           (backend (opt opts 'backend 'awq))
            (ready-file (opt opts 'ready-file ""))
            (stop-file (opt opts 'stop-file ""))
            (ss (tp4/tp4-start! rt-bin dist-port))
-           (md (tp4/tp4-load-awq! ss ckpt))
-           (eng (tp4/tp4-engine-new! ss md (map 'max-seqs max-seqs 'max-ctx max-ctx 'tmax tmax
-                                                'rmax max-seqs 'nblocks nblocks 'dense-prefill dense-on
-                                                'graphs graphs)))
+           (md (if (eq backend 'qwen3-moe)
+                 (q3tp4/q3tp4-load-gptq! ss ckpt)
+                 (tp4/tp4-load-awq! ss ckpt)))
+           (eopts (map 'max-seqs max-seqs 'max-ctx max-ctx 'tmax tmax
+                       'rmax max-seqs 'nblocks nblocks 'dense-prefill dense-on
+                       'graphs graphs))
+           (eng (if (eq backend 'qwen3-moe)
+                  (q3tp4/q3tp4-engine-new! ss md eopts)
+                  (tp4/tp4-engine-new! ss md eopts)))
            (tr (l3t/l3tok-load-hf (cat ckpt "/tokenizer.json")))
            (tok (if (eq (car tr) 'ok) (cdr tr) (error (cat "tokenizer load failed: " (str (cdr tr))))))
-           (sc (tp4-sched-new max-seqs nblocks tmax chunk prefix-on (l3t/l3tok-eos-ids tok)))
+           (sc (tp4-sched-set-policy
+                 (tp4-sched-new max-seqs nblocks tmax chunk prefix-on (l3t/l3tok-eos-ids tok))
+                 mix-budget pf-mode pf-win))
            (eng-pid (self)) (created (now-sec))
            (hopts (map ':max-header-bytes 65536 ':max-body-bytes 2097152
                        ':read-timeout-ms 30000 ':write-timeout-ms 30000 ':max-keep-alive-requests 1000))
@@ -854,7 +928,11 @@
                     (dispatch-http req eng-pid max-ctx model-id created))
                   hopts)))
       (if (null srv)
-        (progn (tp4/tp4-engine-free! ss eng) (tp4/tp4-model-free! ss md) (tp4/tp4-stop! ss) 1)
+        (progn
+          (if (eq backend 'qwen3-moe)
+            (progn (q3tp4/q3tp4-engine-free! ss eng) (q3tp4/q3tp4-model-free! ss md))
+            (progn (tp4/tp4-engine-free! ss eng) (tp4/tp4-model-free! ss md)))
+          (tp4/tp4-stop! ss) 1)
         (let* ((bport (http/acr-http-port srv))
                (boot-s (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0))
                (nccl (tp4/tp4-nccl-version! ss))
@@ -866,6 +944,6 @@
                       " prefix_cache=" (if prefix-on "on" "off")))
           (if (fx> (len ready-file) 0) (write-file ready-file (cat (str bport) "\n")) nil)
           (if (fx> (len stop-file) 0) (spawn (lambda () (stop-watcher eng-pid stop-file)) nil) nil)
-          (engine-loop! (map 'ss ss 'model md 'eng eng 'sched sc 'tok tok 'http srv
+          (engine-loop! (map 'ss ss 'model md 'eng eng 'backend backend 'sched sc 'tok tok 'http srv
                              'max-ctx max-ctx 'model-id model-id 'next-id 1
                              'clients (map) 'pid-to-req (map))))))))
