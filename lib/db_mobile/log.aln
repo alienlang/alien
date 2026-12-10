@@ -153,15 +153,24 @@
 
   ;; Encode one frame of the log with this salt; the caller assigns the next consecutive LSN.
   (def adml-frame-encode ((salt str) (opcode i64) (lsn i64) (payload str)) -> (res/Result str str)
-    (cond
-      ((not (fx= (len salt) 8)) (res/Err "adml: salt must be 8 bytes"))
-      ((not (adml-op-valid-p opcode)) (res/Err "adml: invalid opcode"))
-      ((not (adml-lsn-valid-p lsn)) (res/Err "adml: invalid LSN"))
-      ((fx> (fx+ (len payload) (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)) (res/Err "adml: frame too large"))
-      (t (let* ((head (cat (bytes-u32 (len payload)) (bytes-u32 opcode) (bytes-u64 lsn)))
-                (sealed-head (cat head (bytes-u32 (salted-crc salt head 0 16))))
-                (body (cat sealed-head payload)))
-           (res/Ok (cat body (bytes-u32 (frame-crc salt head 0 payload 0 (len payload)))))))))
+    (let ((plen (len payload)))
+      (cond
+        ((not (fx= (len salt) 8)) (res/Err "adml: salt must be 8 bytes"))
+        ((not (adml-op-valid-p opcode)) (res/Err "adml: invalid opcode"))
+        ((not (adml-lsn-valid-p lsn)) (res/Err "adml: invalid LSN"))
+        ((fx> (fx+ plen (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)) (res/Err "adml: frame too large"))
+        (t (let* ((tot (fx+ plen 24))
+                  ((hb !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) opcode)
+                                                  lsn))
+                  (head (strbuf-to-str hb))
+                  (hcrc (salted-crc salt head 0 16))
+                  (fcrc (crc32c-str hcrc payload 0 plen))
+                  ((sb !strbuf) (strbuf-push-u32!
+                                  (strbuf-push-str!
+                                    (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) head) hcrc)
+                                    payload)
+                                  fcrc)))
+             (res/Ok (strbuf-to-str sb)))))))
 
   ;; The payload bytes of a frame decoded from raw.
   (def adml-frame-payload ((raw str) (fr Frame)) -> str
