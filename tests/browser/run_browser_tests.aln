@@ -415,6 +415,7 @@
        "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target wasm --out "
        tmp "/mob_wasm --release --aot-only --a11y-strict && "
        "sz=$(wc -c < " tmp "/mob_wasm/app.aot.wasm) && test \"$sz\" -le 21500 && "
+       "./build/alien-run --lib-dir lib examples/alien_browser/render_showcase_gif.aln --check && "
        "./build/alien-run --lib-dir lib tests/run_os_desktop_test.aln | tail -n 5"))
 
 ;; Build shell command for Gate 20: V15 Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E in Node.js.
