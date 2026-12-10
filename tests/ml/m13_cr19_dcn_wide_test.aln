@@ -65,6 +65,11 @@
   (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
     (and (stringp v) (equal v "1"))))
 
+;; True when ALIEN_CR19_SANITIZE=1 is set.
+(def- sanitize-required-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
+    (and (stringp v) (equal v "1"))))
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: Pure --caps none, 0 !dyn, Auto-Dispatch, PTX Guards & 64x ptxas
 ;; ---------------------------------------------------------------------------
@@ -193,12 +198,30 @@
       nil)
     t))
 
-;; Audits all 4 (bdt x train) combinations for one (dt, tb).
+;; Audits and optionally ptxas-compiles one wide bwd_dx_prep variant across sm_80/86 + native sm_90/100.
+(def- check-wide-bwd-variant! ((ptxas str) (dir str) (dt sym) (tb bool) (wg bool)) -> bool (!fs !exec !try)
+  (let* ((nm (w/dcn-tc-wide-bwd-dx-prep-name dt tb wg))
+         (p80 (w/dcn-tc-wide-bwd-dx-prep-ptx-for "sm_80" dt tb wg))
+         (p90 (w/dcn-tc-wide-bwd-dx-prep-ptx-for "sm_90" dt tb wg)))
+    (audit-ptx nm p80)
+    (audit-ptx nm p90)
+    (if (not (equal ptxas ""))
+      (progn
+        (check-ptxas-one! ptxas dir nm "sm_80" p80)
+        (check-ptxas-one! ptxas dir nm "sm_86" p80)
+        (check-ptxas-one! ptxas dir nm "sm_90" p90)
+        (check-ptxas-one! ptxas dir nm "sm_100" p90))
+      nil)
+    t))
+
+;; Audits all 4 (bdt x train) fwd combinations + 2 (write-gprev) bwd_dx_prep combinations for one (dt, tb).
 (def- check-wide-dt-tb! ((ptxas str) (dir str) (dt sym) (tb bool)) -> bool (!fs !exec !try)
   (check-wide-variant! ptxas dir dt tb 'f32 nil)
   (check-wide-variant! ptxas dir dt tb 'f32 t)
   (check-wide-variant! ptxas dir dt tb dt nil)
   (check-wide-variant! ptxas dir dt tb dt t)
+  (check-wide-bwd-variant! ptxas dir dt tb t)
+  (check-wide-bwd-variant! ptxas dir dt tb nil)
   t)
 
 ;; Audits all 16 wide variants and compiles 64x ptxas matrix (sm_80/86 + native sm_90 on sm_90/100).
@@ -210,7 +233,7 @@
     (check-wide-dt-tb! ptxas dir 'f16 nil)
     (if (equal ptxas "")
       (print "[SKIP] cr19_ptxas: ptxas not found")
-      (print "[OK] cr19_ptxas (16 kernels x sm_80/86 + native sm_90/100 = 64 compiles: 0 stack, 0 spills, 0 warnings)"))
+      (print "[OK] cr19_ptxas (24 kernels x sm_80/86 + native sm_90/100 = 96 compiles: 0 stack, 0 spills, 0 warnings)"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -336,6 +359,118 @@
       "}")
     "\n"))
 
+;; C11 CUDA Driver-API test harness (part 2b: wide_bwd_dx_prep parity, guard bands, non-zero db, +2B fallback).
+(def- c-driver-p2b () -> str
+  (string-join
+    (list
+      "static int test_bwd_one(const char *dir, const char *kn, int is_f16, int tb, int wg, int M, int N, int K, int misalign2) {"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn);"
+      "  char *ptx = read_file(path); if(!ptx){fprintf(stderr,\"missing %s\\n\",path); return 1;}"
+      "  CUmodule mod; CUfunction fn;"
+      "  if(p_cuModuleLoadDataEx(&mod, ptx, 0, NULL, NULL)!=0 || p_cuModuleGetFunction(&fn, mod, kn)!=0){fprintf(stderr,\"load fail %s\\n\",kn); free(ptx); return 1;}"
+      "  free(ptx);"
+      "  size_t na=(size_t)M*K, nb=(size_t)N*K, nm=(size_t)M*N, pad=misalign2?2:0, g16=16, g32=16;"
+      "  uint16_t *ha=malloc(na*2), *hb=malloc(nb*2), *hx0=malloc(nm*2), *hres=malloc(nm*2);"
+      "  uint16_t *hdy=malloc((nm+2*g16)*2), *hgp=malloc((nm+2*g16)*2);"
+      "  float *hdb_init=malloc((size_t)N*4), *hdb=malloc((N+2*g32)*4);"
+      "  uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)(M*37+N*19+K*11+is_f16*3+tb*5+wg*7+misalign2);"
+      "  float sc = 1.0f / sqrtf((float)K);"
+      "  for(size_t i=0;i<na;i++){float v=rnd(&rng,0.5f); ha[i]=is_f16?f2h(v):f2bf(v);}"
+      "  for(size_t i=0;i<nb;i++){float v=rnd(&rng,sc); hb[i]=is_f16?f2h(v):f2bf(v);}"
+      "  for(size_t i=0;i<nm;i++){float v=rnd(&rng,0.5f); hx0[i]=is_f16?f2h(v):f2bf(v); float r=rnd(&rng,0.5f); hres[i]=is_f16?f2h(r):f2bf(r);}"
+      "  for(size_t i=0;i<nm+2*g16;i++){hdy[i]=0xBEEF; hgp[i]=0xCAFE;}"
+      "  for(size_t i=0;i<(size_t)N+2*g32;i++) hdb[i]=12345.5f;"
+      "  for(int i=0;i<N;i++){float v=rnd(&rng,0.3f); hdb_init[i]=v; hdb[g32+i]=v;}"
+      "  CUdeviceptr da0,db0,dres0,dx00,dgp0,ddy0,ddb0;"
+      "  p_cuMemAlloc(&da0,na*2+16); p_cuMemAlloc(&db0,nb*2+16); p_cuMemAlloc(&dres0,nm*2+16); p_cuMemAlloc(&dx00,nm*2+16);"
+      "  p_cuMemAlloc(&dgp0,(nm+2*g16)*2+16); p_cuMemAlloc(&ddy0,(nm+2*g16)*2+16); p_cuMemAlloc(&ddb0,((size_t)N+2*g32)*4+16);"
+      "  CUdeviceptr da=da0+pad, db=db0+pad, dres=dres0+pad, dx0=dx00+pad;"
+      "  CUdeviceptr dgp=dgp0+g16*2+pad, ddy=ddy0+g16*2+pad, ddb=ddb0+g32*4;"
+      "  p_cuMemcpyHtoD(da,ha,na*2); p_cuMemcpyHtoD(db,hb,nb*2); p_cuMemcpyHtoD(dres,hres,nm*2); p_cuMemcpyHtoD(dx0,hx0,nm*2);"
+      "  p_cuMemcpyHtoD(dgp0+pad,hgp,(nm+2*g16)*2); p_cuMemcpyHtoD(ddy0+pad,hdy,(nm+2*g16)*2); p_cuMemcpyHtoD(ddb0,hdb,((size_t)N+2*g32)*4);"
+      "  uint64_t la=na, lb=nb, lm=nm, ldb=(uint64_t)N; uint32_t uM=M, uN=N, uK=K;"
+      "  void *ag[]={&da,&la,&db,&lb,&dres,&lm,&dx0,&lm,&dgp,&lm,&ddy,&lm,&ddb,&ldb,&uM,&uN,&uK};"
+      "  void *an[]={&da,&la,&db,&lb,&dres,&lm,&dx0,&lm,&ddy,&lm,&ddb,&ldb,&uM,&uN,&uK};"
+      "  unsigned gx = (unsigned)(((M+63)/64)*((N+127)/128));"
+      "  CUresult rc = p_cuLaunchKernel(fn, gx,1,1, 128,1,1, 0, NULL, wg?ag:an, NULL);"
+      "  CUresult src = p_cuCtxSynchronize();"
+      "  if(rc!=0 || src!=0){fprintf(stderr,\"bwd launch err %s rc=%d src=%d\\n\",kn,rc,src); return 1;}"
+      "  p_cuMemcpyDtoH(hdy,ddy0+pad,(nm+2*g16)*2); if(wg) p_cuMemcpyDtoH(hgp,dgp0+pad,(nm+2*g16)*2);"
+      "  p_cuMemcpyDtoH(hdb,ddb0,((size_t)N+2*g32)*4);"
+      "  int guard_err=0;"
+      "  for(size_t i=0;i<g16;i++){"
+      "    if(hdy[i]!=0xBEEF || hdy[g16+nm+i]!=0xBEEF) guard_err++;"
+      "    if(wg && (hgp[i]!=0xCAFE || hgp[g16+nm+i]!=0xCAFE)) guard_err++;"
+      "  }"
+      "  for(size_t i=0;i<g32;i++) if(hdb[i]!=12345.5f || hdb[g32+N+i]!=12345.5f) guard_err++;"
+      "  double *db_ref=calloc((size_t)N,sizeof(double));"
+      "  for(int c=0;c<N;c++) db_ref[c]=(double)hdb_init[c];"
+      "  double edy2=0, rdy2=0, egp2=0, rgp2=0, edb2=0, rdb2=0; int bad_el=0;"
+      "  double atol = is_f16?0.008:0.035, rtol = is_f16?0.01:0.03;"
+      "  for(int r=0;r<M;r++) for(int c=0;c<N;c++){"
+      "    double acc=0.0;"
+      "    for(int k=0;k<K;k++){"
+      "      double av=is_f16?h2f(ha[(size_t)r*K+k]):bf2f(ha[(size_t)r*K+k]);"
+      "      uint16_t bw=tb?hb[(size_t)c*K+k]:hb[(size_t)k*N+c];"
+      "      double bv=is_f16?h2f(bw):bf2f(bw); acc+=av*bv;"
+      "    }"
+      "    double rv=is_f16?h2f(hres[(size_t)r*N+c]):bf2f(hres[(size_t)r*N+c]);"
+      "    double x0v=is_f16?h2f(hx0[(size_t)r*N+c]):bf2f(hx0[(size_t)r*N+c]);"
+      "    double gp_ref=acc+rv, dy_ref=gp_ref*x0v; db_ref[c]+=dy_ref;"
+      "    double dy_got=is_f16?h2f(hdy[g16+(size_t)r*N+c]):bf2f(hdy[g16+(size_t)r*N+c]);"
+      "    double ddy_e=fabs(dy_got-dy_ref); edy2+=ddy_e*ddy_e; rdy2+=dy_ref*dy_ref;"
+      "    if(ddy_e > atol + rtol*fabs(dy_ref)) bad_el++;"
+      "    if(wg){ double gp_got=is_f16?h2f(hgp[g16+(size_t)r*N+c]):bf2f(hgp[g16+(size_t)r*N+c]);"
+      "      double dgp_e=fabs(gp_got-gp_ref); egp2+=dgp_e*dgp_e; rgp2+=gp_ref*gp_ref;"
+      "      if(dgp_e > atol + rtol*fabs(gp_ref)) bad_el++; }"
+      "  }"
+      "  double atol_db = is_f16?0.05:0.25, rtol_db = is_f16?0.015:0.035;"
+      "  for(int c=0;c<N;c++){"
+      "    double ddb_e=fabs((double)hdb[g32+c]-db_ref[c]); edb2+=ddb_e*ddb_e; rdb2+=db_ref[c]*db_ref[c];"
+      "    if(ddb_e > atol_db + rtol_db*fabs(db_ref[c])) bad_el++;"
+      "  }"
+      "  double rel_dy=sqrt(edy2/(rdy2+1e-30)), rel_gp=wg?sqrt(egp2/(rgp2+1e-30)):0.0, rel_db=sqrt(edb2/(rdb2+1e-30));"
+      "  double tol = is_f16?0.008:0.03;"
+      "  int fail = !(rel_dy<=tol && rel_gp<=tol && rel_db<=tol && bad_el==0 && guard_err==0);"
+      "  if(fail) fprintf(stderr,\"BWD PARITY FAIL %s M=%d N=%d K=%d mis=%d rdy=%.6g rgp=%.6g rdb=%.6g bad=%d grd=%d\\n\",kn,M,N,K,misalign2,rel_dy,rel_gp,rel_db,bad_el,guard_err);"
+      "  p_cuMemFree(da0);p_cuMemFree(db0);p_cuMemFree(dres0);p_cuMemFree(dx00);p_cuMemFree(dgp0);p_cuMemFree(ddy0);p_cuMemFree(ddb0);"
+      "  free(ha);free(hb);free(hx0);free(hres);free(hdy);free(hgp);free(hdb_init);free(hdb);free(db_ref);"
+      "  return fail;"
+      "}")
+    "\n"))
+
+;; C11 CUDA Driver-API test harness (part 3b: fresh-process 719 trap checks for wide_bwd_dx_prep).
+(def- c-driver-p3b () -> str
+  (string-join
+    (list
+      "static int exec_bwd_trap_child(const char *self, const char *dir, const char *kn, int wg, int mode) {"
+      "  pid_t pid = fork(); if(pid > 0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st) && WEXITSTATUS(st)==0)?0:1; }"
+      "  char s_wg[8], s_m[8]; snprintf(s_wg,sizeof(s_wg),\"%d\",wg); snprintf(s_m,sizeof(s_m),\"%d\",mode);"
+      "  execl(self, self, \"--bwd-trap\", dir, kn, s_wg, s_m, (char*)NULL); _exit(127);"
+      "}"
+      "static int run_bwd_trap_mode(const char *dir, const char *kn, int wg, int mode) {"
+      "  if(!load_cuda()) return 3;"
+      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path);"
+      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
+      "  CUdeviceptr da,db,dres,dx0,dgp,ddy,ddb;"
+      "  p_cuMemAlloc(&da,128*128*2+16); p_cuMemAlloc(&db,128*128*2+16); p_cuMemAlloc(&dres,128*128*2+16);"
+      "  p_cuMemAlloc(&dx0,128*128*2+16); p_cuMemAlloc(&dgp,128*128*2+16); p_cuMemAlloc(&ddy,128*128*2+16); p_cuMemAlloc(&ddb,128*4+16);"
+      "  uint64_t la=16384,lb=16384,lr=16384,lx0=16384,lgp=16384,ldy=16384,ldb=128;"
+      "  uint32_t M=128,N=128,K=128; unsigned gx=2,gy=1,gz=1,bx=128;"
+      "  if(mode==1) bx=64; else if(mode==2) gx=3; else if(mode==3) ldb=127;"
+      "  else if(mode==4) ldy=16383; else if(mode==5) lgp=16383; else if(mode==6) ddb+=2;"
+      "  else if(mode==7) da+=1; else if(mode==8) gy=2;"
+      "  void *ag[]={&da,&la,&db,&lb,&dres,&lr,&dx0,&lx0,&dgp,&lgp,&ddy,&ldy,&ddb,&ldb,&M,&N,&K};"
+      "  void *an[]={&da,&la,&db,&lb,&dres,&lr,&dx0,&lx0,&ddy,&ldy,&ddb,&ldb,&M,&N,&K};"
+      "  CUresult rc = p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,wg?ag:an,NULL);"
+      "  CUresult src = p_cuCtxSynchronize();"
+      "  int ok = (mode==0) ? (rc==0 && src==0) : (rc==0 && src==719);"
+      "  if(!ok) fprintf(stderr,\"BWD TRAP CASE %d (wg=%d) FAILED: rc=%d src=%d\\n\",mode,wg,rc,src);"
+      "  return ok?0:1;"
+      "}")
+    "\n"))
+
 ;; C11 CUDA Driver-API test harness (part 3: fresh-process 719 trap checks + main).
 (def- c-driver-p3 () -> str
   (string-join
@@ -370,6 +505,7 @@
       "}"
       "int main(int argc, char **argv) {"
       "  if(argc>=6 && strcmp(argv[1],\"--trap\")==0) return run_trap_mode(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]));"
+      "  if(argc>=6 && strcmp(argv[1],\"--bwd-trap\")==0) return run_bwd_trap_mode(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]));"
       "  if(argc<2) return 2; const char *dir=argv[1]; int san=(argc>=3 && strcmp(argv[2],\"--sanitize\")==0);"
       "  if(!load_cuda()){printf(\"[SKIP] gpu_cr19_dcn_wide: libcuda.so.1 not available\\n\"); return 77;}"
       "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0){printf(\"[SKIP] gpu_cr19_dcn_wide: no CUDA GPU available\\n\"); return 77;}"
@@ -386,17 +522,42 @@
       "  err |= test_one(dir,\"alien_dcn_tc_wide_fwd_train_bf16_nk_bf32\",0,1,0,1, 129,136,40, 0);"
       "  err |= test_one(dir,\"alien_dcn_tc_wide_fwd_train_bf16_nk_bf32\",0,1,0,1, 128,128,128, 1);"
       "  err |= test_one(dir,\"alien_dcn_tc_wide_fwd_train_f16_kn_bf32\",1,0,0,1, 130,128,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk\",0,1,1, 100,160,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk\",0,1,1, 128,128,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk\",0,1,1, 128,128,128, 1);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog\",0,1,0, 72,520,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_kn\",0,0,1, 100,160,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_kn_nog\",0,0,0, 129,136,40, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_nk\",1,1,1, 100,160,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_nk\",1,1,1, 128,128,128, 1);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_nk_nog\",1,1,0, 72,520,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_kn\",1,0,1, 128,128,128, 0);"
+      "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_kn_nog\",1,0,0, 100,160,128, 0);"
       "  p_cuCtxDestroy(ctx);"
       "  if(!san && !err) {"
       "    for(int m=0;m<=14;m++) if(m!=11) err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_bf16_nk_bf32\",0,m);"
       "    err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_train_bf16_nk_bf32\",1,0);"
       "    err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_train_bf16_nk_bf32\",1,11);"
       "    err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_bf16_nk_bf32\",0,0);"
+      "    for(int m=0;m<=8;m++) err |= exec_bwd_trap_child(argv[0],dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk\",1,m);"
+      "    for(int m=0;m<=6;m++) if(m!=5) err |= exec_bwd_trap_child(argv[0],dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog\",0,m);"
       "  }"
-      "  if(!err) printf(\"[OK] c_driver (per-elem parity + K=32/64 + +2B misaligned + %s)\\n\", san?\"sanitize\":\"14x 719 traps + 3x OK controls\");"
+      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep per-elem parity + guard bands + +2B fallback + %s)\\n\", san?\"sanitize\":\"27x 719 traps + 5x OK controls\");"
       "  return err;"
       "}")
     "\n"))
+
+;; Writes all 8 wide_bwd_dx_prep PTX variants to dir for the C driver and sanitizer.
+(def- write-bwd-ptx! ((dir str)) -> bool (!fs)
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_bf16_nk.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'bf16 t t))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'bf16 t nil))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_bf16_kn.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'bf16 nil t))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_bf16_kn_nog.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'bf16 nil nil))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_nk.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 t t))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_nk_nog.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 t nil))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_kn.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 nil t))
+  (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_kn_nog.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 nil nil))
+  t)
 
 ;; Runs compute-sanitizer for each tool in tools on bpath dir --sanitize.
 (def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
@@ -421,9 +582,10 @@
              (_k3 (write-file (cat dir "/alien_dcn_tc_wide_fwd_f16_nk_bf16.ptx") (w/dcn-tc-wide-fwd-ptx 'f16 t 'f16)))
              (_k4 (write-file (cat dir "/alien_dcn_tc_wide_fwd_train_bf16_nk_bf32.ptx") (w/dcn-tc-wide-fwd-train-ptx 'bf16 t 'f32)))
              (_k5 (write-file (cat dir "/alien_dcn_tc_wide_fwd_train_f16_kn_bf32.ptx") (w/dcn-tc-wide-fwd-train-ptx 'f16 nil 'f32)))
+             (_kb (write-bwd-ptx! dir))
              (cpath (cat dir "/cr19_wide_drv.c"))
              (bpath (cat dir "/cr19_wide_drv"))
-             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p3) "\n"))))
+             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p2b) "\n" (c-driver-p3b) "\n" (c-driver-p3) "\n"))))
         (let ((rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
           (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0)))
         (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
@@ -435,10 +597,12 @@
             (t
              (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
              (if (equal cs "")
-               (print "[SKIP] cr19_sanitizer: compute-sanitizer not found")
+               (if (sanitize-required-p)
+                 (error "m13_cr19_dcn_wide_test: ALIEN_CR19_SANITIZE=1 but compute-sanitizer not found")
+                 (print "[SKIP] cr19_sanitizer: compute-sanitizer not found"))
                (progn
-                 (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck"))
-                 (print "[OK] cr19_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0)")))
+                 (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                 (print "[OK] cr19_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
              t)))))))
 
 ;; Loads DcnTcDynKSpec kernels on an open CUDA daemon session.
@@ -459,16 +623,20 @@
            (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0)))
       (fill-rnd! (put v i (f64* (f64- u 1.0) sc)) (fx+ i 1) n s1 sc))))
 
-;; Uploads deterministic pseudo-random data in dt ('bf16 or 'f32).
+;; Uploads deterministic pseudo-random data in dt ('bf16, 'f16, or 'f32).
 (def- up-rnd! ((sess rt/RtSession) (dt sym) (n i64) (seed i64) (sc f64)) -> i64 (!io !fs !net !try)
   (let ((v (fill-rnd! (f32-vec-make n 0.0) 0 n seed sc)))
-    (if (eq dt 'bf16) (ok "up-bf16" (rt/rt-upload-bf16 sess v))
-      (ok "up-f32" (rt/rt-upload-f32 sess v)))))
+    (cond
+      ((eq dt 'bf16) (ok "up-bf16" (rt/rt-upload-bf16 sess v)))
+      ((eq dt 'f16) (ok "up-f16" (rt/rt-upload-f16 sess v)))
+      (t (ok "up-f32" (rt/rt-upload-f32 sess v))))))
 
-;; Downloads handle h of dtype dt ('bf16 or 'f32) as f32-vec.
+;; Downloads handle h of dtype dt ('bf16, 'f16, or 'f32) as f32-vec.
 (def- dl-f32! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs-ro !net !try)
-  (if (eq dt 'bf16) (ok "dl-bf16" (rt/rt-download-bf16 sess h))
-    (ok "dl-f32" (rt/rt-download-f32 sess h))))
+  (cond
+    ((eq dt 'bf16) (ok "dl-bf16" (rt/rt-download-bf16 sess h)))
+    ((eq dt 'f16) (ok "dl-f16" (rt/rt-download-f16 sess h)))
+    (t (ok "dl-f32" (rt/rt-download-f32 sess h)))))
 
 ;; True when two f32-vecs are bit-for-bit identical across n elements.
 (def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
@@ -482,7 +650,100 @@
       ((sh/exec-p bin) bin)
       (t (error "ALIEN_ML_RT_BIN is not executable")))))
 
-;; Live CUDA-Graph A/B/A replay test for wide infer & params-only train plans.
+;; Computes squared relative L2 error ||a - b||_2^2 / (||b||_2^2 + 1e-12) across n elements.
+(def- rel-l2-go ((a f32-vec) (b f32-vec) (i i64) (n i64) (se f64) (sb f64)) -> f64
+  (if (fx>= i n) (f64/ se (f64+ sb 1e-12))
+    (let* ((va (at a i)) (vb (at b i)) (df (f64- va vb)))
+      (rel-l2-go a b (fx+ i 1) n (f64+ se (f64* df df)) (f64+ sb (f64* vb vb))))))
+
+;; Verifies params-only (wide fused bwd_dx_prep) matches full plan (LT_GEMM_ACC + prep8w) on L=3 for one (dt, tb).
+(def- check-bwd-prep-parity-one! ((sess rt/RtSession) (dt sym) (tb bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 128) (d 128) (l 3) (bd (fx* b d)) (dd (fx* d d))
+         (tag (cat "L=3 " (str dt) (if tb "_nk" "_kn")))
+         (c (d/make-dcntcdyncfg b d l dt t tb dt))
+         (kf (load-ks! sess (d/dcn-tc-dyn-kernels c) (map)))
+         (kp (load-ks! sess (d/dcn-tc-dyn-kernels-params-only c) (map)))
+         (refs (p-refs (d/dcn-tc-dyn-input-keys c) 0 (map)))
+         (plf (d/dcn-tc-dyn-plan-compile! c kf refs))
+         (plp (d/dcn-tc-dyn-plan-compile-params-only! c kp refs))
+         (pid-f (ok "pcf3" (rt/rt-plan-create sess (length (d/dcn-tc-dyn-input-keys c))
+                                              (d/dcntcdynplan-out-regs plf) (d/dcntcdynplan-lines plf))))
+         (pid-p (ok "pcp3" (rt/rt-plan-create sess (length (d/dcn-tc-dyn-input-keys c))
+                                              (d/dcntcdynplan-out-regs plp) (d/dcntcdynplan-lines plp))))
+         (x0 (up-rnd! sess dt bd 17 0.5)) (do0 (up-rnd! sess dt bd 23 0.2))
+         (w0 (up-rnd! sess dt dd 31 0.08)) (b0 (up-rnd! sess dt d 37 0.05))
+         (w1 (up-rnd! sess dt dd 41 0.08)) (b1 (up-rnd! sess dt d 43 0.05))
+         (w2 (up-rnd! sess dt dd 47 0.08)) (b2 (up-rnd! sess dt d 53 0.05))
+         (ins (list x0 do0 w0 b0 w1 b1 w2 b2))
+         (of (ok "runf3" (rt/rt-plan-run sess pid-f ins nil)))
+         (op (ok "runp3" (rt/rt-plan-run sess pid-p ins nil)))
+         (tol2 (if (eq dt 'f16) 0.000036 0.000225))
+         ;; Full outputs: (out dx0 dw0 db0 dw1 db1 dw2 db2); params-only: (out dw0 db0 dw1 db1 dw2 db2).
+         (e-dw0 (rel-l2-go (dl-f32! sess (at op 1) dt) (dl-f32! sess (at of 2) dt) 0 dd 0.0 0.0))
+         (e-db0 (rel-l2-go (dl-f32! sess (at op 2) 'f32) (dl-f32! sess (at of 3) 'f32) 0 d 0.0 0.0))
+         (e-dw1 (rel-l2-go (dl-f32! sess (at op 3) dt) (dl-f32! sess (at of 4) dt) 0 dd 0.0 0.0))
+         (e-db1 (rel-l2-go (dl-f32! sess (at op 4) 'f32) (dl-f32! sess (at of 5) 'f32) 0 d 0.0 0.0))
+         (e-dw2 (rel-l2-go (dl-f32! sess (at op 5) dt) (dl-f32! sess (at of 6) dt) 0 dd 0.0 0.0))
+         (e-db2 (rel-l2-go (dl-f32! sess (at op 6) 'f32) (dl-f32! sess (at of 7) 'f32) 0 d 0.0 0.0)))
+    (check (cat tag " out bit-exact") (f32-eq-p (dl-f32! sess (at op 0) dt) (dl-f32! sess (at of 0) dt) 0 bd))
+    (check (cat tag " dw0 rel-l2") (f64< e-dw0 tol2))
+    (check (cat tag " db0 rel-l2") (f64< e-db0 tol2))
+    (check (cat tag " dw1 rel-l2") (f64< e-dw1 tol2))
+    (check (cat tag " db1 rel-l2") (f64< e-db1 tol2))
+    (check (cat tag " dw2 rel-l2") (f64< e-dw2 tol2))
+    (check (cat tag " db2 rel-l2") (f64< e-db2 tol2))
+    (free-hs! sess of) (free-hs! sess op)
+    (rt/rt-plan-free sess pid-f) (rt/rt-plan-free sess pid-p)
+    (free-hs! sess ins)
+    t))
+
+;; Verifies params-only (wide fused bwd_dx_prep) matches full plan across bf16/f16 x nk/kn.
+(def- check-bwd-prep-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (check-bwd-prep-parity-one! sess 'bf16 t)
+  (check-bwd-prep-parity-one! sess 'bf16 nil)
+  (check-bwd-prep-parity-one! sess 'f16 t)
+  (check-bwd-prep-parity-one! sess 'f16 nil)
+  t)
+
+;; Uploads L pairs of (W_i, b_i) device handles for ping-pong parity tests.
+(def- make-wb-list! ((sess rt/RtSession) (dt sym) (d i64) (l i64) (i i64) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (fx>= i l) (reverse acc)
+    (let ((wi (up-rnd! sess dt (fx* d d) (fx+ 31 (fx* i 17)) 0.08))
+          (bi (up-rnd! sess dt d (fx+ 37 (fx* i 19)) 0.05)))
+      (make-wb-list! sess dt d l (fx+ i 1) (cons bi (cons wi acc))))))
+
+;; Verifies L-layer wide inference ping-pong buffer plan is bit-exact against full train fwd plan.
+(def- check-infer-pingpong-one! ((sess rt/RtSession) (l i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 128) (d 128) (bd (fx* b d))
+         (ci (d/make-dcntcdyncfg b d l 'bf16 nil t 'bf16))
+         (ct (d/make-dcntcdyncfg b d l 'bf16 t t 'bf16))
+         (ki (load-ks! sess (d/dcn-tc-dyn-kernels ci) (map)))
+         (kt (load-ks! sess (d/dcn-tc-dyn-kernels ct) (map)))
+         (pli (d/dcn-tc-dyn-plan-compile! ci ki (p-refs (d/dcn-tc-dyn-input-keys ci) 0 (map))))
+         (plt (d/dcn-tc-dyn-plan-compile! ct kt (p-refs (d/dcn-tc-dyn-input-keys ct) 0 (map))))
+         (pid-i (ok "pp-i" (rt/rt-plan-create sess (length (d/dcn-tc-dyn-input-keys ci))
+                                              (d/dcntcdynplan-out-regs pli) (d/dcntcdynplan-lines pli))))
+         (pid-t (ok "pp-t" (rt/rt-plan-create sess (length (d/dcn-tc-dyn-input-keys ct))
+                                              (d/dcntcdynplan-out-regs plt) (d/dcntcdynplan-lines plt))))
+         (x0 (up-rnd! sess 'bf16 bd (fx+ 11 l) 0.5))
+         (do0 (up-rnd! sess 'bf16 bd (fx+ 71 l) 0.2))
+         (wbs (make-wb-list! sess 'bf16 d l 0 nil))
+         (oi (ok "pp-ri" (rt/rt-plan-run sess pid-i (cons x0 wbs) nil)))
+         (ot (ok "pp-rt" (rt/rt-plan-run sess pid-t (cons x0 (cons do0 wbs)) nil)))
+         (vi (dl-f32! sess (car oi) 'bf16))
+         (vt (dl-f32! sess (car ot) 'bf16)))
+    (check (cat "L=" (str l) " infer ping-pong bit-exact") (f32-eq-p vi vt 0 bd))
+    (free-hs! sess oi) (free-hs! sess ot)
+    (rt/rt-plan-free sess pid-i) (rt/rt-plan-free sess pid-t)
+    (free-hs! sess (cons x0 (cons do0 wbs)))
+    t))
+
+;; Verifies inference ping-pong parity across L=1..5 layers.
+(def- check-infer-pingpong! ((sess rt/RtSession) (l i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx> l 5) t
+    (progn (check-infer-pingpong-one! sess l) (check-infer-pingpong! sess (fx+ l 1)))))
+
+;; Live CUDA-Graph A/B/A replay test for wide infer & params-only train plans (out, dw, db) + L=1..5 ping-pong.
 (def- gate-gpu-aba! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((bpath (resolve-daemon!))
          (sess (ok "start" (rt/rt-start bpath "cuda")))
@@ -500,29 +761,44 @@
                          (pid-p (ok "pcp" (rt/rt-plan-create sess (length (d/dcn-tc-dyn-input-keys cp))
                                                              (d/dcntcdynplan-out-regs plp) (d/dcntcdynplan-lines plp))))
                          (xa (up-rnd! sess 'bf16 bd 11 0.5)) (xb (up-rnd! sess 'bf16 bd 99 0.5))
-                         (do1 (up-rnd! sess 'bf16 bd 77 0.2))
+                         (do1 (up-rnd! sess 'bf16 bd 77 0.2)) (do2 (up-rnd! sess 'bf16 bd 83 0.2))
                          (w0 (up-rnd! sess 'bf16 dd 21 0.08)) (b0 (up-rnd! sess 'bf16 d 31 0.05))
                          (w1 (up-rnd! sess 'bf16 dd 41 0.08)) (b1 (up-rnd! sess 'bf16 d 51 0.05))
                          (ia (list xa w0 b0 w1 b1)) (ib (list xb w0 b0 w1 b1))
+                         (pa (cons xa (cons do1 (list w0 b0 w1 b1))))
+                         (pb (cons xb (cons do2 (list w0 b0 w1 b1))))
                          (oa1 (ok "ia1" (rt/rt-plan-run sess pid-i ia nil)))
                          (va1 (dl-f32! sess (car oa1) 'bf16))
                          (ob (ok "ib" (rt/rt-plan-run sess pid-i ib nil)))
                          (vb (dl-f32! sess (car ob) 'bf16))
                          (oa2 (ok "ia2" (rt/rt-plan-run sess pid-i ia nil)))
                          (va2 (dl-f32! sess (car oa2) 'bf16))
-                         (op1 (ok "po1" (rt/rt-plan-run sess pid-p (cons xa (cons do1 (list w0 b0 w1 b1))) nil)))
-                         (vp1 (dl-f32! sess (car op1) 'bf16))
-                         (op2 (ok "po2" (rt/rt-plan-run sess pid-p (cons xa (cons do1 (list w0 b0 w1 b1))) nil)))
-                         (vp2 (dl-f32! sess (car op2) 'bf16)))
+                         (op1 (ok "po1" (rt/rt-plan-run sess pid-p pa nil)))
+                         (vp1 (dl-f32! sess (at op1 0) 'bf16))
+                         (dw0a (dl-f32! sess (at op1 1) 'bf16)) (db0a (dl-f32! sess (at op1 2) 'f32))
+                         (dw1a (dl-f32! sess (at op1 3) 'bf16)) (db1a (dl-f32! sess (at op1 4) 'f32))
+                         (opb (ok "pob" (rt/rt-plan-run sess pid-p pb nil)))
+                         (vpb (dl-f32! sess (at opb 0) 'bf16))
+                         (op2 (ok "po2" (rt/rt-plan-run sess pid-p pa nil)))
+                         (vp2 (dl-f32! sess (at op2 0) 'bf16))
+                         (dw0b (dl-f32! sess (at op2 1) 'bf16)) (db0b (dl-f32! sess (at op2 2) 'f32))
+                         (dw1b (dl-f32! sess (at op2 3) 'bf16)) (db1b (dl-f32! sess (at op2 4) 'f32)))
                     (check "infer A/B/A bit-exact" (f32-eq-p va1 va2 0 bd))
                     (check "infer A != B" (not (f32-eq-p va1 vb 0 bd)))
                     (check "params-only fwd matches infer" (f32-eq-p va1 vp1 0 bd))
-                    (check "params-only replay bit-exact" (f32-eq-p vp1 vp2 0 bd))
+                    (check "params-only A != B" (not (f32-eq-p vp1 vpb 0 bd)))
+                    (check "params-only A/B/A out bit-exact" (f32-eq-p vp1 vp2 0 bd))
+                    (check "params-only A/B/A dw0 bit-exact" (f32-eq-p dw0a dw0b 0 dd))
+                    (check "params-only A/B/A dw1 bit-exact" (f32-eq-p dw1a dw1b 0 dd))
+                    (check "params-only A/B/A db0 < 1e-6 rel (no stale doubling)" (f64< (rel-l2-go db0a db0b 0 d 0.0 0.0) 1e-12))
+                    (check "params-only A/B/A db1 < 1e-6 rel (no stale doubling)" (f64< (rel-l2-go db1a db1b 0 d 0.0 0.0) 1e-12))
                     (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
-                    (free-hs! sess op1) (free-hs! sess op2)
+                    (free-hs! sess op1) (free-hs! sess opb) (free-hs! sess op2)
                     (rt/rt-plan-free sess pid-i) (rt/rt-plan-free sess pid-p)
-                    (free-hs! sess (list xa xb do1 w0 b0 w1 b1))
-                    (print "[OK] cr19_aba_cgraph (wide infer + params-only A/B/A CUDA-Graph bit-exact)")
+                    (free-hs! sess (list xa xb do1 do2 w0 b0 w1 b1))
+                    (check-infer-pingpong! sess 1)
+                    (check-bwd-prep-parity! sess)
+                    (print "[OK] cr19_aba_cgraph (infer+po A/B/A out/dw/db + L=1..5 ping-pong + L=3 bf16/f16 nk/kn parity)")
                     t)))))
     (rt/rt-stop sess)
     (if (eq (at res 0) 'err) (error (str (at res 1))) t)))
