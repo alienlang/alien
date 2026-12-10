@@ -2311,6 +2311,13 @@
       (xal-macho-scan-forms (at pr 1) nil nil)
       (cons nil nil))))
 
+;; Return true when `xs` is a proper list containing only strings.
+(def- xal-macho-str-list-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((and (pairp xs) (stringp (car xs))) (xal-macho-str-list-p (cdr xs)))
+    (t nil)))
+
 ;; Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
 (def- xal-macho-read-meta-cache ((path str) (mkey str)) -> any (!fs-ro !try)
   (let ((raw (xal-read-input path)))
@@ -2323,7 +2330,10 @@
           nil
           (let ((pr (try-parse-lisp payload)))
             (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (null (cdr (at pr 1))) (pairp (car (at pr 1))))
-              (car (at pr 1))
+              (let ((rec (car (at pr 1))))
+                (if (and (xal-macho-str-list-p (car rec)) (xal-macho-str-list-p (cdr rec)))
+                  rec
+                  nil))
               nil)))))))
 
 ;; Atomically write a key-bound per-module metadata cache entry inside `cache-dir` (mode 0600).
@@ -2545,11 +2555,77 @@
                           (progn (sys-unlink tmp-obj)
                                  (values nil nil nil "Invalid Mach-O arm64 object emitted"))
                           (let* ((dig (xal-sha256-hex (cat "MACHO-OBJ-V2\n" okey "\n" bs)))
-                                 (tmp-sha (cat sha-path ".tmp." tmp-tag)))
-                            (sys-rename tmp-obj obj-path)
-                            (bytes-write-file dig tmp-sha 384)
-                            (sys-rename tmp-sha sha-path)
-                            (values obj-path bs nil nil)))))))))))))))
+                                 (tmp-sha (cat sha-path ".tmp." tmp-tag))
+                                 (pub-ok (and (bytes-write-file dig tmp-sha 384)
+                                              (sys-rename tmp-obj obj-path)
+                                              (sys-rename tmp-sha sha-path))))
+                            (if pub-ok
+                              (values obj-path bs nil nil)
+                              (progn
+                                (xa-try (lambda () (sys-unlink tmp-obj)))
+                                (xa-try (lambda () (sys-unlink tmp-sha)))
+                                (values nil nil nil (cat "Cannot publish cached Mach-O object: " obj-path))))))))))))))))))
+
+;; Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+(def- xal-macho-plan-safe-err ((plan-p str) (cache-dir str) (key-path any) (staging-dir any)
+                               (compiler-label str) (manifest-path str) (user-paths xal-StrList)) -> any (!fs-ro !exec !try)
+  (cond
+    ((xal-lstat-symlink-p plan-p)
+     (cat "Refusing symlinked Darwin link plan output: " plan-p))
+    ((let ((st (xal-lstat-or-err plan-p))) (and (pairp st) (nth 3 st)))
+     (cat "Darwin link plan output is a directory: " plan-p))
+    (t
+     (bind (calias cerr) (xal-output-cache-alias plan-p cache-dir key-path nil staging-dir)
+       (cond
+         (cerr cerr)
+         (calias calias)
+         (t
+          (bind (ialias ierr) (xal-output-input-alias plan-p (cons compiler-label (cons manifest-path user-paths)))
+            (cond
+              (ierr ierr)
+              (ialias (cat "Darwin link plan output aliases a build input: " ialias))
+              (t nil)))))))))
+
+;; Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+;; from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+(def- xal-macho-publish-pair ((out-path str) (ar-bytes str) (plan-p str) (plan-json str) (stage-info any)) -> any (!io !fs !exec !try)
+  (let* ((have-stage (and stage-info (eq (at stage-info 0) 'stage)))
+         (priv (and stage-info (eq (at stage-info 0) 'priv)))
+         (st-res (cond
+                   (have-stage (cons (at stage-info 1) nil))
+                   (priv (cons (at stage-info 1) nil))
+                   (t (bind (d e) (xal-output-staging out-path) (cons d e)))))
+         (staging (car st-res))
+         (serr (cdr st-res)))
+    (if serr
+      serr
+      (let* ((odir (if priv staging (xal-path-dirname staging)))
+             (ts (str (sys-time-ns)))
+             (ar-tmp (if priv (xal-path-join odir (cat ".tmp_mar_" ts "_" (sub (xal-hash16 out-path) 0 8))) (xal-path-join staging "archive.a")))
+             (pl-tmp (if priv (xal-path-join odir (cat ".tmp_mpl_" ts "_" (sub (xal-hash16 plan-p) 0 8))) (xal-path-join staging "plan.json")))
+             (ar-dst (xal-path-join odir (xal-path-basename out-path)))
+             (pl-dst (xal-path-join odir (xal-path-basename plan-p)))
+             (w-ar (xa-try (lambda () (bytes-write-file ar-bytes ar-tmp 420))))
+             (w-pl (if (and (eq (at w-ar 0) 'ok) (at w-ar 1))
+                     (xa-try (lambda () (bytes-write-file plan-json pl-tmp 420)))
+                     (vec 'err nil)))
+             (err (cond
+                    ((not (and (eq (at w-ar 0) 'ok) (at w-ar 1)))
+                     (cat "Cannot write Mach-O archive: " out-path))
+                    ((not (and (eq (at w-pl 0) 'ok) (at w-pl 1)))
+                     (cat "Cannot write Darwin link plan: " plan-p))
+                    ((not (sys-rename ar-tmp ar-dst))
+                     (cat "Cannot publish Mach-O archive: " out-path))
+                    ((not (sys-rename pl-tmp pl-dst))
+                     (cat "Cannot publish Darwin link plan: " plan-p))
+                    (t nil))))
+        (if err
+          (progn
+            (xa-try (lambda () (sys-unlink ar-tmp)))
+            (xa-try (lambda () (sys-unlink pl-tmp))))
+          nil)
+        (if (or have-stage priv) nil (xal-rm-empty-stage staging))
+        err))))
 
 ;; Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 ;; Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
@@ -2559,6 +2635,8 @@
   (let* ((nw (if (fx<= (car wb-pair) 0) 4 (car wb-pair)))
          (comp-key (at compiler 1))
          (compiler-label (at compiler 2))
+         (key-path (vec-get-or compiler 5 nil))
+         (staging-dir (vec-get-or compiler 6 nil))
          (stage-info (vec-get-or compiler 8 nil))
          (pre-upaths (vec-get-or compiler 9 nil))
          (tc-mode (vec-get-or compiler 10 ""))
@@ -2569,55 +2647,55 @@
       (bind (user-paths merr) (if pre-upaths (values pre-upaths nil) (xal-read-manifest manifest-path))
         (if merr
           (xal-fail-staged stage-info merr)
-          (bind (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw)
-            (if ferr
-              (xal-fail-staged stage-info ferr)
-              (let* ((fvec (apply vec fstats))
-                     (n-user (vec-len fvec)))
-                (bind (metas mod-owner parse-hits parse-misses)
-                    (xal-macho-load-metas-loop 0 n-user fvec src-map comp-key cache-dir nil (map) 0 0)
-                  (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
-                         (t-comp0 (sys-time-ns))
-                         (topo-idxs (xal-macho-topo-all 0 n-user metas mod-owner (map) nil))
-                         (ord-hashes (xal-macho-idx-field topo-idxs fvec 4 nil)))
-                    (bind (obj-path obj-bytes obj-hit oerr)
-                        (xal-macho-ensure-obj topo-idxs fvec ord-hashes src-map compiler tc-mode cache-dir)
-                      (if oerr
-                        (xal-fail-staged stage-info oerr)
-                        (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
-                               (t-lnk0 (sys-time-ns))
-                               (is-ar-out (and (fx>= (len out-path) 2)
-                                               (equal (sub out-path (fx- (len out-path) 2) (len out-path)) ".a")))
-                               (use-darwin-ld (and (xal-host-darwin-p) (not is-ar-out)))
-                               (plan-p (cat out-path ".darwin-link.json"))
-                               (link-err
-                                 (if use-darwin-ld
-                                   (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" out-path) "")))
-                                     (if (fx= (car lx) 0) nil (cat "clang arm64 link failed: " (nth 2 lx))))
-                                   (let* ((ar-bytes (xal-bsd-ar-pack "app.o" obj-bytes))
-                                          (tmp-ar (cat out-path ".tmp." (str (sys-time-ns))))
-                                          (plan-json (xal-macho-link-plan-json out-path obj-path parse-hits parse-misses obj-hit))
-                                          (tmp-pl (cat plan-p ".tmp." (str (sys-time-ns)))))
-                                     (if (and (bytes-write-file ar-bytes tmp-ar 420) (sys-rename tmp-ar out-path))
-                                       (if (and (bytes-write-file plan-json tmp-pl 420) (sys-rename tmp-pl plan-p))
-                                         nil
-                                         (progn (sys-unlink tmp-pl) (cat "Cannot write Darwin link plan: " plan-p)))
-                                       (progn (sys-unlink tmp-ar) (cat "Cannot write Mach-O archive: " out-path)))))))
-                          (if link-err
-                            (xal-fail-staged stage-info link-err)
-                            (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0))
-                                   (tot-ns (fx- (sys-time-ns) t-tot0))
-                                   (out-bs (or (xal-read-input out-path) ""))
-                                   (out-sz (len out-bs)))
-                              (xal-cleanup-stage-info stage-info)
-                              (values
-                                (vec out-path manifest-path compiler-label cache-dir
-                                     n-user n-user nil parse-hits parse-misses parse-hits parse-misses obj-hit nil
-                                     (fx/ (fx+ scan-ns 50000) 100000)
-                                     (fx/ (fx+ comp-ns 50000) 100000)
-                                     0
-                                     (fx/ (fx+ lnk-ns 50000) 100000)
-                                     (fx/ (fx+ tot-ns 50000) 100000)
-                                     out-sz (len obj-bytes) 0 0 0 0 0
-                                     "aarch64-apple-darwin" (if use-darwin-ld "" plan-p))
-                                nil))))))))))))))))
+          (let* ((is-ar-out (and (fx>= (len out-path) 2)
+                                 (equal (sub out-path (fx- (len out-path) 2) (len out-path)) ".a")))
+                 (use-darwin-ld (and (xal-host-darwin-p) (not is-ar-out)))
+                 (plan-p (cat out-path ".darwin-link.json"))
+                 (plan-err (if use-darwin-ld
+                             nil
+                             (xal-macho-plan-safe-err plan-p cache-dir key-path staging-dir
+                               compiler-label manifest-path user-paths))))
+            (if plan-err
+              (xal-fail-staged stage-info plan-err)
+              (bind (fstats src-map ferr) (xal-hash-all-sources-with-srcs user-paths nw)
+                (if ferr
+                  (xal-fail-staged stage-info ferr)
+                  (let* ((fvec (apply vec fstats))
+                         (n-user (vec-len fvec)))
+                    (bind (metas mod-owner parse-hits parse-misses)
+                        (xal-macho-load-metas-loop 0 n-user fvec src-map comp-key cache-dir nil (map) 0 0)
+                      (let* ((scan-ns (fx- (sys-time-ns) t-scan0))
+                             (t-comp0 (sys-time-ns))
+                             (topo-idxs (xal-macho-topo-all 0 n-user metas mod-owner (map) nil))
+                             (ord-hashes (xal-macho-idx-field topo-idxs fvec 4 nil)))
+                        (bind (obj-path obj-bytes obj-hit oerr)
+                            (xal-macho-ensure-obj topo-idxs fvec ord-hashes src-map compiler tc-mode cache-dir)
+                          (if oerr
+                            (xal-fail-staged stage-info oerr)
+                            (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
+                                   (t-lnk0 (sys-time-ns))
+                                   (link-err
+                                     (if use-darwin-ld
+                                       (let ((lx (sys-exec (list "clang" "-arch" "arm64" "-Wl,-dead_strip" obj-path "-o" out-path) "")))
+                                         (if (fx= (car lx) 0) nil (cat "clang arm64 link failed: " (nth 2 lx))))
+                                       (let* ((ar-bytes (xal-bsd-ar-pack "app.o" obj-bytes))
+                                              (plan-json (xal-macho-link-plan-json out-path obj-path parse-hits parse-misses obj-hit)))
+                                         (xal-macho-publish-pair out-path ar-bytes plan-p plan-json stage-info)))))
+                              (if link-err
+                                (xal-fail-staged stage-info link-err)
+                                (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0))
+                                       (tot-ns (fx- (sys-time-ns) t-tot0))
+                                       (out-bs (or (xal-read-input out-path) ""))
+                                       (out-sz (len out-bs)))
+                                  (xal-cleanup-stage-info stage-info)
+                                  (values
+                                    (vec out-path manifest-path compiler-label cache-dir
+                                         n-user n-user nil parse-hits parse-misses parse-hits parse-misses obj-hit nil
+                                         (fx/ (fx+ scan-ns 50000) 100000)
+                                         (fx/ (fx+ comp-ns 50000) 100000)
+                                         0
+                                         (fx/ (fx+ lnk-ns 50000) 100000)
+                                         (fx/ (fx+ tot-ns 50000) 100000)
+                                         out-sz (len obj-bytes) 0 0 0 0 0
+                                         "aarch64-apple-darwin" (if use-darwin-ld "" plan-p))
+                                    nil))))))))))))))))))
