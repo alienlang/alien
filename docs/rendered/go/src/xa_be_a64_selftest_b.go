@@ -1956,6 +1956,7 @@ func xaBeA64Selftest() any {
 		alTruthy(xaBeA64Cmp0TstSelftest()) &&
 		alTruthy(xaBeA64ShcmpReuseSelftest()) &&
 		alTruthy(xaBeA64R12Selftest()) &&
+		stringp(xaBeA64LeafSelftest()) &&
 		(alHead(badChk) == nil) &&
 		(alHead(badBig) == nil) &&
 		(alHead(badStl) == nil) &&

@@ -3019,6 +3019,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "p5-a64-leaf-export",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p5_a64_leaf_export_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 
