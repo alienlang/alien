@@ -1512,23 +1512,9 @@ export function xaBeWasmDivremFallback(ins: unknown, kind: unknown, fx: unknown,
   const ta = (fx.get("ta") ?? null);
   const tb = (fx.get("tb") ?? null);
   const r0 = xaBeWasmOp(nth(0n, args), 126n, null, fx, mc, acc);
-  const a0 = xaObjWasmLocalSet(
-    ta,
-    (
-      (al_truthy(unsigned) && al_truthy(zm))
-        ? cons(131n, xaObjWasmI64Const(zm, head(r0)))
-        : head(r0)
-    )
-  );
+  const a0 = xaObjWasmLocalSet(ta, xaBeWasmDivremNorm(unsigned, dt, zm, head(r0)));
   const r1 = xaBeWasmOp(nth(1n, args), 126n, null, fx, tail(r0), a0);
-  const a1 = xaObjWasmLocalSet(
-    tb,
-    (
-      (al_truthy(unsigned) && al_truthy(zm))
-        ? cons(131n, xaObjWasmI64Const(zm, head(r1)))
-        : head(r1)
-    )
-  );
+  const a1 = xaObjWasmLocalSet(tb, xaBeWasmDivremNorm(unsigned, dt, zm, head(r1)));
   const a2 = xaBeWasmAsm(
     a1,
     lget(tb),
