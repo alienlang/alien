@@ -1643,7 +1643,7 @@ xa_dw_abstract_subs(Callees, Lmap, Off, Parts, M) ->
         false ->
             Nm = al_car(Callees),
             Fl = case is_map(Lmap) of
-                true -> maps:get(Nm, Lmap, nil);
+                true -> xa_dw_get2(Lmap, Nm, xa_dw_line_key(Nm));
                 false -> nil
             end,
             File = case (is_list(Fl) andalso Fl =/= []) of
@@ -1974,7 +1974,7 @@ xa_dw_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Extra) ->
     end,
     Off1 = al_wrap((Off0 + al_len(al_car(Bt)))),
     Callees = case (is_map(Inlm) andalso (al_len(Inlm) > 0)) of
-        true -> xa_dw_all_inl_callees(maps:keys(Inlm), Inlm, #{}, nil);
+        true -> xa_dw_all_inl_callees(xa_dwc_isort(maps:keys(Inlm)), Inlm, #{}, nil);
         false -> nil
     end,
     Ab = case (Callees =:= nil orelse Callees =:= []) of

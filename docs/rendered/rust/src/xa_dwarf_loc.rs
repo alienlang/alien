@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 71 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -479,7 +479,7 @@ pub fn xa_dwl_eff_a64_fp(w: Val) -> Val {
         ((w & 1595948032) == 505421824)) {
         vec![1, 0]
     } else if ((w & 520093696) == 234881024) {
-        if ((w & 2682317824) == 234892288) {
+        if (((w & 3219192832) == 234892288) || ((w & 3219192832) == 234896384)) {
             xa_dwl_a64_w1((w & 31))
         } else {
             vec![1, 0]
@@ -856,7 +856,9 @@ pub fn xa_dwl_x64_pfx(s: Val, i: Val, end: Val, f2f3: Val) -> Val {
 }
 
 /// True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
+/// When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+/// (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val, def_p: Val) -> Val {
     let pf = xa_dwl_x64_pfx(s, i, end, None);
     let oi = al_at(pf, 0);
     let rex = al_at(pf, 1);
@@ -866,7 +868,7 @@ pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
     } else {
         let op = al_at(s, oi);
         if ((op == 196) || (op == 197)) {
-            true
+            (!al_truthy(&(def_p)))
         } else if (op == 15) {
             if (al_wrap((oi + 2)) >= end) {
                 None
@@ -874,31 +876,56 @@ pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
                 let op2 = al_at(s, al_wrap((oi + 1)));
                 let mi = al_wrap((oi + 2));
                 let m = al_at(s, mi);
-                let is_w = (
-                    (op2 == 17) ||
-                    (
-                        (op2 == 41) ||
+                if ((op2 == 56) || (op2 == 58)) {
+                    (!al_truthy(&(def_p)))
+                } else {
+                    let is_w = (
+                        (op2 == 17) ||
                         (
-                            (op2 == 126) ||
+                            (op2 == 19) ||
                             (
-                                (op2 == 127) ||
+                                (op2 == 23) ||
                                 (
-                                    (op2 == 214) ||
+                                    (op2 == 41) ||
                                     (
-                                        (op2 == 171) ||
+                                        (op2 == 43) ||
                                         (
-                                            (op2 == 179) ||
+                                            (op2 == 126) ||
                                             (
-                                                (op2 == 187) ||
+                                                (op2 == 127) ||
                                                 (
-                                                    (op2 == 186) ||
+                                                    (op2 == 214) ||
                                                     (
-                                                        (op2 == 164) ||
+                                                        (op2 == 231) ||
                                                         (
-                                                            (op2 == 165) ||
+                                                            (op2 == 171) ||
                                                             (
-                                                                (op2 == 172) ||
-                                                                ((op2 == 173) || ((op2 == 176) || ((op2 == 177) || ((op2 >= 144) && (op2 <= 159)))))
+                                                                (op2 == 179) ||
+                                                                (
+                                                                    (op2 == 187) ||
+                                                                    (
+                                                                        (op2 == 186) ||
+                                                                        (
+                                                                            (op2 == 164) ||
+                                                                            (
+                                                                                (op2 == 165) ||
+                                                                                (
+                                                                                    (op2 == 172) ||
+                                                                                    (
+                                                                                        (op2 == 173) ||
+                                                                                        (
+                                                                                            (op2 == 176) ||
+                                                                                            (
+                                                                                                (op2 == 177) ||
+                                                                                                ((op2 == 192) || ((op2 == 193) || ((op2 == 199) || ((op2 >= 144) && (op2 <= 159)))))
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -909,13 +936,21 @@ pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
                                 )
                             )
                         )
-                    )
-                );
-                let sz = (if (((op2 == 17) || (op2 == 41) || (op2 == 127)) && (!al_truthy(&(f2f3)))) { 16 } else { 8 });
-                if al_truthy(&(is_w)) {
-                    xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz)
-                } else {
-                    None
+                    );
+                    let sz = if ((op2 == 41) ||
+                            (op2 == 43) ||
+                            (op2 == 127) ||
+                            (op2 == 231) ||
+                            ((op2 == 17) && (!al_truthy(&(f2f3))))) {
+                        16
+                    } else {
+                        8
+                    };
+                    if al_truthy(&(is_w)) {
+                        xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz, def_p)
+                    } else {
+                        None
+                    }
                 }
             }
         } else {
@@ -938,18 +973,21 @@ pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
                                     (
                                         (op == 137) ||
                                         (
-                                            (op == 192) ||
+                                            ((op == 143) && (g == 0)) ||
                                             (
-                                                (op == 193) ||
+                                                (op == 192) ||
                                                 (
-                                                    (op == 198) ||
+                                                    (op == 193) ||
                                                     (
-                                                        (op == 199) ||
+                                                        (op == 198) ||
                                                         (
-                                                            ((op >= 208) && (op <= 211)) ||
+                                                            (op == 199) ||
                                                             (
-                                                                (((op == 246) || (op == 247)) && ((g == 2) || (g == 3))) ||
-                                                                (((op == 254) || (op == 255)) && (g < 2))
+                                                                ((op >= 208) && (op <= 211)) ||
+                                                                (
+                                                                    (((op == 246) || (op == 247)) && ((g == 2) || (g == 3))) ||
+                                                                    (((op == 254) || (op == 255)) && (g < 2))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -963,7 +1001,7 @@ pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
                     )
                 );
                 if al_truthy(&(is_w)) {
-                    xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, 8)
+                    xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, 8, def_p)
                 } else {
                     None
                 }
@@ -973,11 +1011,12 @@ pub fn xa_dwl_x64_fp_store_p(s: Val, i: Val, end: Val, val: Val) -> Val {
 }
 
 /// True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-pub fn xa_dwl_x64_rbp_hit_p(s: Val, mi: Val, end: Val, m: Val, rex: Val, val: Val, sz: Val) -> Val {
-    if ((!((rex & 1) == 0)) || (!((m & 7) == 5))) {
+pub fn xa_dwl_x64_rbp_hit_p(s: Val, mi: Val, end: Val, m: Val, rex: Val, val: Val, sz: Val, def_p: Val) -> Val {
+    let md = (m >> 6);
+    let rm = (m & 7);
+    if (!((rex & 1) == 0)) {
         None
-    } else {
-        let md = (m >> 6);
+    } else if (rm == 5) {
         if ((md == 1) && (al_wrap((mi + 1)) < end)) {
             let d = xa_dwl_s8(al_at(s, al_wrap((mi + 1))));
             ((d < al_wrap((val + 8))) && (al_wrap((d + sz)) > val))
@@ -987,12 +1026,29 @@ pub fn xa_dwl_x64_rbp_hit_p(s: Val, mi: Val, end: Val, m: Val, rex: Val, val: Va
         } else {
             None
         }
+    } else if ((rm == 4) && ((md == 1) || (md == 2)) && (al_wrap((mi + 1)) < end)) {
+        let sib = al_at(s, al_wrap((mi + 1)));
+        if (!((sib & 7) == 5)) {
+            None
+        } else if (!(((rex & 2) == 0) && (((sib >> 3) & 7) == 4))) {
+            (!al_truthy(&(def_p)))
+        } else if ((md == 1) && (al_wrap((mi + 2)) < end)) {
+            let d = xa_dwl_s8(al_at(s, al_wrap((mi + 2))));
+            ((d < al_wrap((val + 8))) && (al_wrap((d + sz)) > val))
+        } else if ((md == 2) && (al_wrap((mi + 5)) < end)) {
+            let d = xa_dwl_s32(s, al_wrap((mi + 2)));
+            ((d < al_wrap((val + 8))) && (al_wrap((d + sz)) > val))
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
 /// True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
-/// Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
-pub fn xa_dwl_a64_fp_store_p(w: Val, val: Val, x16o: Val, x17o: Val) -> Val {
+/// Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
+pub fn xa_dwl_a64_fp_store_p(w: Val, val: Val, x16o: Val, x17o: Val, def_p: Val) -> Val {
     let op0 = ((w >> 25) & 15);
     if (!((op0 & 5) == 4)) {
         None
@@ -1007,7 +1063,7 @@ pub fn xa_dwl_a64_fp_store_p(w: Val, val: Val, x16o: Val, x17o: Val) -> Val {
             if (!((w & 4194304) == 0)) {
                 None
             } else if boff.is_none() {
-                true
+                (!al_truthy(&(def_p)))
             } else {
                 let imm7 = ((w >> 15) & 127);
                 let si7 = (if (imm7 >= 64) { al_wrap((imm7 - 128)) } else { imm7 });
@@ -1021,7 +1077,7 @@ pub fn xa_dwl_a64_fp_store_p(w: Val, val: Val, x16o: Val, x17o: Val) -> Val {
             if (!((opc == 0) || (al_truthy(&(v)) && (opc == 2)))) {
                 None
             } else if (boff.is_none() || (!((w & 3072) == 0))) {
-                true
+                (!al_truthy(&(def_p)))
             } else {
                 let imm9 = ((w >> 12) & 511);
                 let d = al_wrap((boff + (if (imm9 >= 256) { al_wrap((imm9 - 512)) } else { imm9 })));
@@ -1033,7 +1089,7 @@ pub fn xa_dwl_a64_fp_store_p(w: Val, val: Val, x16o: Val, x17o: Val) -> Val {
             if (!((opc == 0) || (al_truthy(&(v)) && (opc == 2)))) {
                 None
             } else if boff.is_none() {
-                true
+                (!al_truthy(&(def_p)))
             } else {
                 let imm12 = ((w >> 10) & 4095);
                 let sz = (if (al_truthy(&(v)) && (opc == 2)) { 16 } else { al_wrap((1 << (((w >> 30) & 3) & 63))) });
@@ -1082,6 +1138,7 @@ pub fn xa_dwl_fp_write_mask_x64(s: Val, i: Val, end: Val) -> Val {
     let pf = xa_dwl_x64_pfx(s, i, end, None);
     let oi = al_at(pf, 0);
     let rex = al_at(pf, 1);
+    let f2f3 = al_at(pf, 2);
     if (oi >= end) {
         0
     } else {
@@ -1104,17 +1161,20 @@ pub fn xa_dwl_fp_write_mask_x64(s: Val, i: Val, end: Val) -> Val {
                 ((op2 >= 81) && (op2 <= 95)) ||
                 (op2 == 110) ||
                 (op2 == 111) ||
+                ((op2 == 126) && al_truthy(&(f2f3))) ||
                 (op2 == 194) ||
                 (op2 == 198) ||
                 ((op2 >= 208) && (op2 <= 213)) ||
                 ((op2 >= 216) && (op2 <= 255))) {
                 xa_dwl_bit(reg)
-            } else if ((op2 == 17) || (op2 == 41) || (op2 == 126) || (op2 == 127) || (op2 == 214)) {
+            } else if ((op2 == 17) || (op2 == 41) || (op2 == 127) || (op2 == 214)) {
                 if al_truthy(&(mod3)) {
                     xa_dwl_bit(xa_dwl_rm(m, rex))
                 } else {
                     0
                 }
+            } else if (op2 == 126) {
+                0
             } else if ((op2 == 46) ||
                 (op2 == 47) ||
                 (op2 == 44) ||
@@ -1304,6 +1364,25 @@ pub fn xa_dwl_nofall_set(s: Val, off: Val, decs: Val, m: Val, a64: Val) -> Val {
     }
 }
 
+/// True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`).
+pub fn xa_dwl_frame_teardown_p(pk: Val, a64: Val) -> Val {
+    let kind = xa_dwc_pk_kind(pk);
+    if al_truthy(&(a64)) {
+        ((kind == 5) || ((kind == 6) || ((kind == 14) || ((kind == 15) || (kind == 20)))))
+    } else {
+        (
+            (kind == 5) ||
+            (
+                (kind == 6) ||
+                (
+                    (kind == 7) ||
+                    ((kind == 14) || ((kind == 15) || ((kind == 17) || ((kind == 2) && (xa_dwc_pk_arg(pk) == 5)))))
+                )
+            )
+        )
+    }
+}
+
 /// Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 /// stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
 pub fn xa_dwl_local_end_off(s: Val, off: Val, fnlen: Val, i: Val, start_off: Val, tcnt: Val, xloc: Val, x16o: Val, x17o: Val, a64: Val) -> Val {
@@ -1319,7 +1398,6 @@ pub fn xa_dwl_local_end_off(s: Val, off: Val, fnlen: Val, i: Val, start_off: Val
             i
         } else {
             let nxt = al_wrap((i + xa_dwc_pk_len(pk)));
-            let kind = xa_dwc_pk_kind(pk);
             let tag = head(xloc);
             let w = (if al_truthy(&(a64)) { xa_dwa_word(s, al_wrap((off + i))) } else { 0 });
             let eff = if al_truthy(&(a64)) {
@@ -1329,19 +1407,15 @@ pub fn xa_dwl_local_end_off(s: Val, off: Val, fnlen: Val, i: Val, start_off: Val
             };
             let k = head(eff);
             if al_eq(tag, sym("mem")) {
-                let td = if al_truthy(&(a64)) {
-                    ((kind == 6) || (kind == 20))
-                } else {
-                    ((kind == 5) || ((kind == 6) || (kind == 7)))
-                };
+                let td = xa_dwl_frame_teardown_p(pk, a64);
                 if (al_truthy(&(td)) || (k == 4)) {
                     i
                 } else if (k == 0) {
                     nxt
                 } else if al_truthy(&(if al_truthy(&(a64)) {
-                    xa_dwl_a64_fp_store_p(w, tail(xloc), x16o, x17o)
+                    xa_dwl_a64_fp_store_p(w, tail(xloc), x16o, x17o, None)
                 } else {
-                    xa_dwl_x64_fp_store_p(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc))
+                    xa_dwl_x64_fp_store_p(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc), None)
                 })) {
                     i
                 } else {
@@ -1385,6 +1459,82 @@ pub fn xa_dwl_local_end_off(s: Val, off: Val, fnlen: Val, i: Val, start_off: Val
     }
 }
 
+/// Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
+pub fn xa_dwl_a64_prev_x1617(s: Val, off: Val, rel: Val, tcnt: Val, nofall: Val, pmap: Val) -> Val {
+    let p1 = if (mapp(pmap) &&
+            (!(mapp(tcnt) && tcnt.contains_key(rel))) &&
+            (!(mapp(nofall) && nofall.contains_key(rel)))) {
+        pmap.get(rel)
+    } else {
+        None
+    };
+    if (!numberp(p1)) {
+        cons(None, None)
+    } else {
+        let p2 = if ((!(mapp(tcnt) && tcnt.contains_key(p1))) && (!(mapp(nofall) && nofall.contains_key(p1)))) {
+            pmap.get(p1)
+        } else {
+            None
+        };
+        let st0 = if numberp(p2) {
+            {
+                let w2 = xa_dwa_word(s, al_wrap((off + p2)));
+                xa_dwl_a64_track_x1617(w2, xa_dwl_effect_a64(w2), None, None)
+            }
+        } else {
+            cons(None, None)
+        };
+        let w1 = xa_dwa_word(s, al_wrap((off + p1)));
+        xa_dwl_a64_track_x1617(w1, xa_dwl_effect_a64(w1), head(st0), tail(st0))
+    }
+}
+
+/// True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+/// instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+pub fn xa_dwl_mem_written_p(s: Val, off: Val, fnlen: Val, cur: Val, soff: Val, val: Val, tcnt: Val, nofall: Val, pmap: Val, a64: Val, steps: Val) -> Val {
+    if ((steps <= 0) ||
+        ((cur < soff) &&
+            ((mapp(tcnt) && tcnt.contains_key(cur)) || (mapp(nofall) && nofall.contains_key(cur))))) {
+        None
+    } else {
+        let prel = (if mapp(pmap) { pmap.get(cur) } else { None });
+        if (!numberp(prel)) {
+            None
+        } else {
+            let pk = if al_truthy(&(a64)) {
+                xa_dwa_decode(s, al_wrap((off + prel)), al_wrap((off + fnlen)))
+            } else {
+                xa_dwc_decode(s, al_wrap((off + prel)), al_wrap((off + fnlen)))
+            };
+            if ((pk == 0) || al_truthy(&(xa_dwl_frame_teardown_p(pk, a64)))) {
+                None
+            } else {
+                let w = (if al_truthy(&(a64)) { xa_dwa_word(s, al_wrap((off + prel))) } else { 0 });
+                let eff = if al_truthy(&(a64)) {
+                    xa_dwl_effect_a64(w)
+                } else {
+                    xa_dwl_effect(s, al_wrap((off + prel)), al_wrap((off + cur)))
+                };
+                let k = head(eff);
+                if ((k == 0) || (k == 3) || (k == 4)) {
+                    None
+                } else if al_truthy(&(if al_truthy(&(a64)) {
+                    {
+                        let xo = xa_dwl_a64_prev_x1617(s, off, prel, tcnt, nofall, pmap);
+                        xa_dwl_a64_fp_store_p(w, val, head(xo), tail(xo), true)
+                    }
+                } else {
+                    xa_dwl_x64_fp_store_p(s, al_wrap((off + prel)), al_wrap((off + cur)), val, true)
+                })) {
+                    true
+                } else {
+                    xa_dwl_mem_written_p(s, off, fnlen, prel, soff, val, tcnt, nofall, pmap, a64, al_wrap((steps - 1)))
+                }
+            }
+        }
+    }
+}
+
 /// Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 pub fn xa_dwl_find_fn_entry(lbls: Val, m: Val) -> Val {
     if (lbls.is_none() || (!mapp(m))) {
@@ -1404,7 +1554,7 @@ pub fn xa_dwl_one_loclist(saddr: Val, eaddr: Val, expr: Val, pos: Val, rel1: Val
 }
 
 /// Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
-/// preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+/// preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
 pub fn xa_dwl_try_one_var(rec: Val, fstarts: Val, flo: Val, fhi: Val, img: Val, vb: Val, tcnt: Val, nofall: Val, pmap: Val, a64: Val) -> Val {
     let idx = al_at(rec, 0);
     let saddr = (if mapp(fstarts) { fstarts.get(idx) } else { None });
@@ -1417,9 +1567,10 @@ pub fn xa_dwl_try_one_var(rec: Val, fstarts: Val, flo: Val, fhi: Val, img: Val, 
         } else {
             let xloc = al_at(rec, 5);
             let off = al_wrap((flo - vb));
+            let fnlen = al_wrap((fhi - flo));
             let prel = (if mapp(pmap) { pmap.get(soff) } else { None });
             let w_ok = if al_eq(head(xloc), sym("mem")) {
-                true
+                xa_dwl_mem_written_p(img, off, fnlen, soff, soff, tail(xloc), tcnt, nofall, pmap, a64, 4)
             } else {
                 if numberp(prel) {
                     xa_dwl_inst_writes_loc_p(img, al_wrap((off + prel)), al_wrap((off + soff)), xloc, a64)
@@ -1430,7 +1581,7 @@ pub fn xa_dwl_try_one_var(rec: Val, fstarts: Val, flo: Val, fhi: Val, img: Val, 
             if (!al_truthy(&(w_ok))) {
                 None
             } else {
-                let eoff = xa_dwl_local_end_off(img, off, al_wrap((fhi - flo)), soff, soff, tcnt, xloc, None, None, a64);
+                let eoff = xa_dwl_local_end_off(img, off, fnlen, soff, soff, tcnt, xloc, None, None, a64);
                 let eaddr = al_wrap((flo + eoff));
                 let expr = xa_dwl_local_expr(al_at(rec, 4), xloc, a64);
                 if ((eaddr <= saddr) || (eaddr > fhi) || (expr.len() == 0)) {
@@ -1457,38 +1608,46 @@ pub fn xa_dwl_collect_raw_vars(recs: Val, fstarts: Val, flo: Val, fhi: Val, img:
     }
 }
 
-/// Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
-pub fn xa_dwl_clip_outer(done: Val, nm: Val, inner_s: Val, acc: Val) -> Val {
+/// Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
+pub fn xa_dwl_clip_outer(done: Val, nm: Val, inner_s: Val, inner_e: Val, acc: Val) -> Val {
     if done.is_none() {
         reverse(acc)
     } else {
         let it = head(done);
-        if ((al_at(it, 0) == nm) && (al_at(it, 5) > inner_s)) {
-            xa_dwl_clip_outer(tail(done), nm, inner_s, if (al_at(it, 4) < inner_s) {
-                cons(
-                    vec![
-                        al_at(it, 0),
-                        al_at(it, 1),
-                        al_at(it, 2),
-                        al_at(it, 3),
-                        al_at(it, 4),
-                        inner_s,
-                        al_at(it, 6),
-                        al_at(it, 7)
-                    ],
-                    acc
-                )
-            } else {
+        if ((al_at(it, 0) == nm) && (al_at(it, 4) < inner_e) && (al_at(it, 5) > inner_s)) {
+            xa_dwl_clip_outer(tail(done), nm, inner_s, inner_e, (if (al_at(it, 4) < inner_s) { cons(
+                vec![
+                    al_at(it, 0),
+                    al_at(it, 1),
+                    al_at(it, 2),
+                    al_at(it, 3),
+                    al_at(it, 4),
+                    inner_s,
+                    al_at(it, 6),
+                    al_at(it, 7)
+                ],
                 acc
-            })
+            ) } else { (if (al_at(it, 5) > inner_e) { cons(
+                vec![
+                    al_at(it, 0),
+                    al_at(it, 1),
+                    al_at(it, 2),
+                    al_at(it, 3),
+                    inner_e,
+                    al_at(it, 5),
+                    al_at(it, 6),
+                    al_at(it, 7)
+                ],
+                acc
+            ) } else { acc }) }))
         } else {
-            xa_dwl_clip_outer(tail(done), nm, inner_s, cons(it, acc))
+            xa_dwl_clip_outer(tail(done), nm, inner_s, inner_e, cons(it, acc))
         }
     }
 }
 
 /// Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
-/// any earlier outer binding of the same name at the inner binding's start address.
+/// any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 pub fn xa_dwl_resolve_shadows(raws: Val, seen: Val, done: Val) -> Val {
     if raws.is_none() {
         done
@@ -1496,7 +1655,7 @@ pub fn xa_dwl_resolve_shadows(raws: Val, seen: Val, done: Val) -> Val {
         let it = head(raws);
         let nm = al_at(it, 0);
         if seen.contains_key(nm) {
-            let done1 = xa_dwl_clip_outer(done, nm, al_at(it, 4), None);
+            let done1 = xa_dwl_clip_outer(done, nm, al_at(it, 4), al_at(it, 5), None);
             let nit = vec![
                 al_at(it, 0),
                 al_at(it, 1),
