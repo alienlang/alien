@@ -27,6 +27,7 @@
   (import browser.css_parse :as css)
   (import browser.web_v13 :as w13)
   (import browser.web_v14 :as w14)
+  (import browser.web_v15 :as w15)
 
   ;; Computed style: hot inherited/layout properties as unboxed struct fields, optional box-model map (`has-box`),
   ;; inherited custom properties, link/click targets, 56-bit ancestor bloom mask and exact ancestor depth maps.
@@ -349,13 +350,13 @@
       ((equal v "block") 0)
       (t -1)))
 
-  ;; Inherited part of a parent style for a child element (zero HAMT ops; preserves cdepth only when set).
+  ;; Strip non-inherited V15 gradient/shadow metadata from sty-vars (zero HAMT ops when absent).
+  (def- inh-vars ((v0 (map str str))) -> (map str str)
+    (let ((v1 (if (has v0 " __v15_grad") (del v0 " __v15_grad") v0))) (if (has v1 " __v15_sh") (del v1 " __v15_sh") v1)))
   (def inherit ((p Sty)) -> Sty
-    (let* ((cd (if (sty-has-box p) (get-or (sty-s p) "cdepth" 0) 0))
-           (m (if (= cd 0) (map) (map "cdepth" cd))))
-      (make-sty m (not (= cd 0)) (sty-vars p) (sty-href p) (sty-click p) (sty-anc p)
-                (sty-anc-cls p) (sty-anc-tag p) (+ (sty-depth p) 1)
-                (sty-fg p) (sty-fs p) (sty-lh p) 0 (sty-align p) (fxand (sty-flags p) 63) (sty-list-ty p) 255)))
+    (let* ((cd (if (sty-has-box p) (get-or (sty-s p) "cdepth" 0) 0)) (m (if (= cd 0) (map) (map "cdepth" cd))))
+      (make-sty m (not (= cd 0)) (inh-vars (sty-vars p)) (sty-href p) (sty-click p) (sty-anc p)
+                (sty-anc-cls p) (sty-anc-tag p) (+ (sty-depth p) 1) (sty-fg p) (sty-fs p) (sty-lh p) 0 (sty-align p) (fxand (sty-flags p) 63) (sty-list-ty p) (sty-op p))))
 
   ;; Page root style: default text color, 16px sans, line-height 1.55.
   (def root-style ((d bool)) -> Sty
@@ -388,40 +389,38 @@
            (hb (not (= cd 0)))
            (m0 (if hb (map "cdepth" cd) (map)))
            (fs (sty-fs p)) (lh (sty-lh p)) (fg (sty-fg p)) (al (sty-align p))
-           (fl (fxand (sty-flags p) 63)) (lt (sty-list-ty p))
-           (vars (sty-vars p)) (href (sty-href p)) (clk (sty-click p))
+           (fl (fxand (sty-flags p) 63)) (lt (sty-list-ty p)) (op (sty-op p))
+           (vars (inh-vars (sty-vars p))) (href (sty-href p)) (clk (sty-click p))
            (anc (sty-anc p)) (acls (sty-anc-cls p)) (atag (sty-anc-tag p)) (dp (+ (sty-depth p) 1))
            (b0 (if (= (len tg) 0) 0 (byte tg 0))))
       (cond
         ((and (= b0 97) (equal tg "a"))
-         (make-sty m0 hb vars href clk anc acls atag dp (c-link d) fs lh 1 al (fxor fl 36) lt 255))
+         (make-sty m0 hb vars href clk anc acls atag dp (c-link d) fs lh 1 al (fxor fl 36) lt op))
         ((and (= b0 112) (equal tg "p"))
-         (make-sty (if hb (put (put m0 "mt" 14) "mb" 14) (ua-p-map)) t vars href clk anc acls atag dp fg fs lh 0 al fl lt 255))
+         (make-sty (if hb (put (put m0 "mt" 14) "mb" 14) (ua-p-map)) t vars href clk anc acls atag dp fg fs lh 0 al fl lt op))
         ((and (= b0 100) (equal tg "div"))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 0 al fl lt 255))
+         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 0 al fl lt op))
         ((and (= b0 115) (equal tg "span"))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt 255))
+         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
         ((and (= b0 108) (equal tg "li"))
-         (make-sty (if hb (put m0 "mb" 4) (ua-li-map)) t vars href clk anc acls atag dp fg fs lh 6 al fl lt 255))
+         (make-sty (if hb (put m0 "mb" 4) (ua-li-map)) t vars href clk anc acls atag dp fg fs lh 6 al fl lt op))
         ((and (= b0 116) (equal tg "td"))
          (make-sty (if hb (put (put (put (put m0 "pt" 6) "pr" 10) "pb" 6) "pl" 10) (ua-td-map)) t
-                   vars href clk anc acls atag dp fg fs lh 1 al fl lt 255))
+                   vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
         ((and (= b0 116) (or (equal tg "tr") (equal tg "tbody") (equal tg "thead") (equal tg "tfoot")))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt 255))
+         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
         ((or (and (= b0 98) (equal tg "b")) (and (= b0 115) (equal tg "strong")))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al (fxor fl 1) lt 255))
+         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al (fxor fl 1) lt op))
         ((or (and (= b0 105) (equal tg "i")) (and (= b0 101) (equal tg "em")))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt 255))
-        (t (ua-style tg (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 0 al fl lt 255) d)))))
+         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
+        (t (ua-style tg (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 0 al fl lt op) d)))))
 
   ;; User-agent default styling of an element (clean modern browser defaults), applied before author CSS.
   (def ua-style ((tg str) (st0 Sty) (d bool)) -> Sty
-    (let* ((disp (default-display tg))
-           (fs (sty-fs st0))
-           (hb (sty-has-box st0))
+    (let* ((disp (default-display tg)) (fs (sty-fs st0)) (hb (sty-has-box st0)) (op (sty-op st0))
            (st (make-sty (sty-s st0) hb (sty-vars st0) (sty-href st0) (sty-click st0) (sty-anc st0)
                          (sty-anc-cls st0) (sty-anc-tag st0) (sty-depth st0)
-                         (sty-fg st0) fs (sty-lh st0) disp (sty-align st0) (sty-flags st0) (sty-list-ty st0) 255)))
+                         (sty-fg st0) fs (sty-lh st0) disp (sty-align st0) (sty-flags st0) (sty-list-ty st0) op)))
       (cond
         ((or (equal tg "span") (equal tg "div") (equal tg "tr") (equal tg "tbody") (equal tg "thead") (equal tg "tfoot")
              (equal tg "i") (equal tg "em") (equal tg "section") (equal tg "article") (equal tg "main") (equal tg "nav")
@@ -430,25 +429,25 @@
         ((equal tg "a")
          (make-sty (sty-s st) hb (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
                    (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                   (c-link d) fs (sty-lh st) disp (sty-align st) (fxor (sty-flags st) 36) (sty-list-ty st) 255))
+                   (c-link d) fs (sty-lh st) disp (sty-align st) (fxor (sty-flags st) 36) (sty-list-ty st) op))
         ((equal tg "td")
          (if hb (sp4 st "p" 6 10 6 10)
            (make-sty (ua-td-map) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
                      (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) 255)))
+                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)))
         ((equal tg "li")
          (if hb (sp st "mb" 4)
            (make-sty (ua-li-map) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
                      (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) 255)))
+                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)))
         ((equal tg "p")
          (if hb
            (make-sty (put (put (sty-s st) "mt" 14) "mb" 14) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
                      (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) 255)
+                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)
            (make-sty (ua-p-map) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
                      (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) 255)))
+                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)))
         ((or (equal tg "strong") (equal tg "b") (equal tg "dt") (equal tg "summary") (equal tg "legend")) (sp-bit st 1 1))
         ((or (equal tg "sup") (equal tg "sub")) (sp st "fs" (imax 10 (/ (* fs 3) 4))))
         ((equal tg "th") (sp-bit (sp (sp4 st "p" 6 10 6 10) "bg" (c-code d)) 1 1))
@@ -692,7 +691,12 @@
                               ((or (equal v "flex-end") (equal v "end")) 3) ((equal v "stretch") 4) (t 0))))
         (t st))))
 
-  ;; Apply one resolved border-* declaration to the style.
+  ;; Store/remove internal V15 style metadata in sty-vars (space-prefixed keys cannot collide with CSS --vars).
+  (def- set-vars ((st Sty) (vs (map str str))) -> Sty
+    (make-sty (sty-s st) t vs (sty-href st) (sty-click st) (sty-anc st) (sty-anc-cls st) (sty-anc-tag st)
+              (sty-depth st) (sty-fg st) (sty-fs st) (sty-lh st) (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st)))
+  (def- del-var ((st Sty) (k str)) -> Sty (if (has (sty-vars st) k) (set-vars st (del (sty-vars st) k)) st))
+
   (def- apply-border ((st Sty) (p str) (v str) (fs i64)) -> Sty
     (cond
       ((equal p "border") (let ((bp (border-parts v fs))) (sp (sp st "bw" (car bp)) "bc" (if (>= (cdr bp) 0) (cdr bp) (sty-fg st)))))
@@ -700,15 +704,19 @@
       ((equal p "border-color") (let ((c (find-color v))) (if (>= c 0) (sp st "bc" c) st)))
       ((equal p "border-style") (if (or (equal v "none") (equal v "hidden")) (sp st "bw" 0) st))
       ((or (equal p "border-left") (equal p "border-right") (equal p "border-bottom") (equal p "border-top"))
-       (let ((bp (border-parts v fs))
-             (k (cond ((equal p "border-left") "bl") ((equal p "border-right") "br") ((equal p "border-bottom") "bb") (t "bt"))))
+       (let ((bp (border-parts v fs)) (k (cond ((equal p "border-left") "bl") ((equal p "border-right") "br") ((equal p "border-bottom") "bb") (t "bt"))))
          (sp (sp st k (car bp)) (cat k "c") (if (>= (cdr bp) 0) (cdr bp) (sty-fg st)))))
-      ((equal p "border-radius")
-       (sp st "rad" (if (has-sub? v "%") 999 (clampi (len-px (first-word v) fs 0) 0 999))))
+      ((equal p "border-radius") (sp st "rad" (if (has-sub? v "%") 999 (clampi (len-px (first-word v) fs 0) 0 999))))
       ((or (equal p "background") (equal p "background-color") (equal p "background-image"))
-       (cond ((or (equal v "none") (equal v "transparent")) (if (equal p "background-image") st (sp st "bg" 0)))
-             (t (let ((c (find-color v))) (if (>= c 0) (sp st "bg" c) st)))))
-      ((equal p "box-shadow") (sp-bit st 64 (if (equal v "none") 0 1)))
+       (cond ((or (equal v "none") (equal v "transparent"))
+              (let ((s0 (if (equal p "background-color") st (del-var st " __v15_grad")))) (if (equal p "background-image") s0 (sp s0 "bg" 0))))
+             ((not (null (w15/v15-parse-gradient v)))
+              (let ((g (w15/v15-parse-gradient v)))
+                (set-vars (sp st "bg" (if (null g) 0 (w15/cssgradstop-rgba (at (w15/cssgradient-stops g) 0)))) (put (sty-vars st) " __v15_grad" v))))
+             (t (let ((c (find-color v))) (if (>= c 0) (let ((s1 (sp st "bg" c))) (if (equal p "background") (del-var s1 " __v15_grad") s1)) st)))))
+      ((equal p "box-shadow")
+       (let ((s1 (sp-bit st 64 (if (equal v "none") 0 1))))
+         (if (equal v "none") (del-var s1 " __v15_sh") (if (null (w15/v15-parse-box-shadow v)) s1 (set-vars s1 (put (sty-vars s1) " __v15_sh" v))))))
       (t st)))
 
   ;; Apply one resolved declaration (lowercase property, var()-resolved value) to the style (first-byte dispatched).
@@ -779,7 +787,11 @@
              (t st)))
           ((= b0 111)
            (cond
-             ((equal p "opacity") (let ((q (opacity-q8 v))) (if (< q 0) st (sp st "op" q))))
+             ((equal p "opacity")
+              (let ((q (w15/v15-parse-opacity v)))
+                (if (< q 0) st
+                  (let ((pop (if (and (sty-has-box st) (has (sty-s st) "pop")) (get (sty-s st) "pop") (sty-op st))))
+                    (sp (sp st "pop" pop) "op" (w15/v15-eff-opacity pop q))))))
              ((equal p "overflow-wrap") (sp st "wbrk" (w14/v14-parse-word-break v)))
              ((or (equal p "overflow") (equal p "overflow-x") (equal p "overflow-y"))
               (let* ((ws (words-go v 0 (len v) nil))

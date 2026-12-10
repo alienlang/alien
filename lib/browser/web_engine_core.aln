@@ -42,6 +42,7 @@
   (import browser.web_v12 :as w12)
   (import browser.web_v13 :as w13)
   (import browser.web_v14 :as w14)
+  (import browser.web_v15 :as w15)
 
   ;; One flat display box in CSS px page coordinates. kind: 0 rect/card, 1 text line run, 2 link text, 3 button,
   ;; 4 input, 5 horizontal rule, 6 image placeholder; font-slot: 0 sans, 1 bold, 2 mono; opacity 0..255.
@@ -763,8 +764,11 @@
            (bw (ws/sg st "bw" 0)) (op (ws/sty-op st)) (rad (ws/imin (ws/sg st "rad" 0) (/ (ws/imin w h) 2)))
            (sh (ws/sflag st "shadow"))
            (a0 (empty-acc))
-           (a1 (if (or (not (= bg 0)) (> bw 0) sh)
-                 (push-box a0 0 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 "" "" "" nil sh op) a0))
+           (v15g (get-or (ws/sty-vars st) " __v15_grad" "")) (v15s (get-or (ws/sty-vars st) " __v15_sh" ""))
+           (a0s (if (fx> (len v15s) 0) (push-box a0 10 x0 y w h 0 0 0 0 rad 0 0 v15s "" "" nil nil op) a0))
+           (a1 (cond ((fx> (len v15g) 0) (push-box a0s 9 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 v15g "" "" nil nil op))
+                     ((or (not (= bg 0)) (> bw 0) sh) (push-box a0s 0 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 "" "" "" nil sh op))
+                     (t a0s)))
            (a2 (if (> (ws/sg st "bl" 0) 0) (push-box a1 0 x0 y (ws/sg st "bl" 0) h (ws/sg st "blc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a1))
            (a2b (if (> (ws/sg st "br" 0) 0) (push-box a2 0 (- (+ x0 w) (ws/sg st "br" 0)) y (ws/sg st "br" 0) h (ws/sg st "brc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a2))
            (a3 (if (> (ws/sg st "bb" 0) 0) (push-box a2b 5 x0 (- (+ y h) (ws/sg st "bb" 0)) w (ws/sg st "bb" 0) 0 0 (ws/sg st "bbc" (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a2b))
@@ -1099,33 +1103,24 @@
     (if (< i b0)
       -1
       (let ((b (at bs i)))
-        (if (and (> (webbox-opacity b) 0) (inside? b x y) (interactive? b) (w12/clip-point-visible? cs i x y))
-          i
-          (hit-fixed-range bs cs b0 (- i 1) x y)))))
+        (cond ((and (>= (webbox-opacity b) 51) (inside? b x y) (interactive? b) (w12/clip-point-visible? cs i x y)) i)
+              ((occludes-pt? b cs i x y) -2)
+              (t (hit-fixed-range bs cs b0 (- i 1) x y))))))
 
-  ;; Hit-test `position: fixed` overlays topmost-first, returning `(box-idx . dy-proj)` (or `(-1 . 0)`).
   (def- hit-fixeds ((bs (vec WebBox)) (cs (vec w12/PaintClip)) (fs (vec wp/PaintFixed)) (k i64) (x i64) (y-vp i64)) -> (pair i64 i64)
-    (if (< k 0)
-      (cons -1 0)
-      (let* ((fx (at fs k))
-             (dy (- (wp/paintfixed-orig-y fx) (wp/paintfixed-top-px fx)))
-             (y-proj (+ y-vp dy))
-             (hi (ws/imin (- (wp/paintfixed-b1 fx) 1) (- (len bs) 1)))
-             (r (hit-fixed-range bs cs (wp/paintfixed-b0 fx) hi x y-proj)))
-        (if (>= r 0) (cons r dy) (hit-fixeds bs cs fs (- k 1) x y-vp)))))
+    (if (< k 0) (cons -1 0)
+      (let* ((fx (at fs k)) (dy (- (wp/paintfixed-orig-y fx) (wp/paintfixed-top-px fx)))
+             (r (hit-fixed-range bs cs (wp/paintfixed-b0 fx) (ws/imin (- (wp/paintfixed-b1 fx) 1) (- (len bs) 1)) x (+ y-vp dy))))
+        (cond ((>= r 0) (cons r dy)) ((= r -2) (cons -2 0)) (t (hit-fixeds bs cs fs (- k 1) x y-vp))))))
 
-  ;; Hit-test currently stuck sticky overlays topmost-first, returning `(box-idx . scroll-eff)` (or `(-1 . 0)`).
   (def- hit-stickies ((bs (vec WebBox)) (cs (vec w12/PaintClip)) (ss (vec WebSticky)) (k i64) (x i64) (y i64) (scroll i64) (ch i64)) -> (pair i64 i64)
-    (if (< k 0)
-      (cons -1 0)
+    (if (< k 0) (cons -1 0)
       (let* ((s (at ss k)) (oy (websticky-orig-y s)) (tp (websticky-top-px s)))
-        (if (<= (+ scroll tp) oy)
-          (hit-stickies bs cs ss (- k 1) x y scroll ch)
-          (let* ((max-y (ws/imax oy (- ch (websticky-h s))))
-                 (clamped-y (ws/imin (+ scroll tp) max-y))
+        (if (<= (+ scroll tp) oy) (hit-stickies bs cs ss (- k 1) x y scroll ch)
+          (let* ((clamped-y (ws/imin (+ scroll tp) (ws/imax oy (- ch (websticky-h s)))))
                  (scroll-eff (- scroll (- clamped-y oy)))
                  (hi (hit-fixed-range bs cs (websticky-b0 s) (- (ws/imin (websticky-b1 s) (len bs)) 1) x (+ y scroll-eff))))
-            (if (>= hi 0) (cons hi scroll-eff) (hit-stickies bs cs ss (- k 1) x y scroll ch)))))))
+            (cond ((>= hi 0) (cons hi scroll-eff)) ((= hi -2) (cons -2 0)) (t (hit-stickies bs cs ss (- k 1) x y scroll ch))))))))
 
   ;; True when box index `i` falls inside a nested child AbsLayer within parent `self-k` (`[b0, b1)`), including identical-range children.
   (def- in-nested-abs? ((al (vec w13/AbsLayer)) (k i64) (na i64) (self-k i64) (b0 i64) (b1 i64) (i i64)) -> bool
@@ -1136,14 +1131,23 @@
                  (>= i cb0) (< i cb1))
           t (in-nested-abs? al (+ k 1) na self-k b0 b1 i)))))
 
+  ;; True when a later opaque non-interactive box (solid, gradient max-alpha, or image) visibly covers `(x, y)`!
+  (def- occludes-pt? ((b WebBox) (cs (vec w12/PaintClip)) (i i64) (x i64) (y i64)) -> bool
+    (let ((k (webbox-kind b)))
+      (and (>= (webbox-opacity b) 205) (not (= k 10)) (inside? b x y) (w12/clip-point-visible? cs i x y)
+           (cond ((= k 7) t)
+                 ((= k 9) (let ((g (w15/v15-parse-gradient (webbox-text b)))) (and (not (null g)) (> (w15/cssgradient-max-alpha g) 204))))
+                 (t (> (fxand (webbox-bg-rgba b) 255) 204))))))
+
   ;; Hit-test visible interactive boxes in AbsLayer `self-k` `[b0, b1)` descending from `i`, skipping nested child AbsLayers.
   (def- hit-abs-range ((bs (vec WebBox)) (cs (vec w12/PaintClip)) (al (vec w13/AbsLayer)) (na i64) (self-k i64) (b0 i64) (b1 i64) (i i64) (x i64) (y i64)) -> i64
     (cond
       ((< i b0) -1)
       ((in-nested-abs? al 0 na self-k b0 b1 i) (hit-abs-range bs cs al na self-k b0 b1 (- i 1) x y))
       (t (let ((b (at bs i)))
-           (if (and (> (webbox-opacity b) 0) (inside? b x y) (interactive? b) (w12/clip-point-visible? cs i x y))
-             i (hit-abs-range bs cs al na self-k b0 b1 (- i 1) x y))))))
+           (cond ((and (>= (webbox-opacity b) 51) (inside? b x y) (interactive? b) (w12/clip-point-visible? cs i x y)) i)
+                 ((occludes-pt? b cs i x y) -2)
+                 (t (hit-abs-range bs cs al na self-k b0 b1 (- i 1) x y)))))))
 
   ;; Hit-test `position: absolute` stacking layers topmost-first (descending z-index), returning `(box-idx . 0)` or `(-1 . 0)`.
   (def- hit-abs ((bs (vec WebBox)) (cs (vec w12/PaintClip)) (al (vec w13/AbsLayer)) (k i64) (x i64) (doc-y i64)) -> (pair i64 i64)
@@ -1151,9 +1155,9 @@
       (let* ((a (at al k)) (b0 (w13/abslayer-box-start a)) (b1 (w13/abslayer-box-end a))
              (hi (ws/imin (- b1 1) (- (len bs) 1)))
              (r (hit-abs-range bs cs al (len al) k b0 b1 hi x doc-y)))
-        (if (>= r 0) (cons r 0) (hit-abs bs cs al (- k 1) x doc-y)))))
+        (cond ((>= r 0) (cons r 0)) ((= r -2) (cons -2 0)) (t (hit-abs bs cs al (- k 1) x doc-y))))))
 
-  ;; Hit-test non-fixed, non-stuck, non-absolute boxes in reverse document order at (x, doc-y), honoring overflow clips.
+  ;; Hit-test non-fixed, non-stuck, non-absolute boxes in reverse document order at (x, doc-y), honoring overflow clips & opaque occlusion.
   (def- hit-doc-boxes ((bs (vec WebBox)) (fs (vec wp/PaintFixed)) (nf i64) (ss (vec WebSticky)) (ns i64)
                        (al (vec w13/AbsLayer)) (na i64) (cs (vec w12/PaintClip)) (scroll i64) (i i64) (x i64) (doc-y i64)) -> i64
     (cond
@@ -1162,19 +1166,21 @@
        (hit-doc-boxes bs fs nf ss ns al na cs scroll (- i 1) x doc-y))
       (t
        (let ((b (at bs i)))
-         (if (and (> (webbox-opacity b) 0) (inside? b x doc-y) (interactive? b) (w12/clip-point-visible? cs i x doc-y))
-           i (hit-doc-boxes bs fs nf ss ns al na cs scroll (- i 1) x doc-y))))))
+         (cond ((and (>= (webbox-opacity b) 51) (inside? b x doc-y) (interactive? b) (w12/clip-point-visible? cs i x doc-y)) i)
+               ((occludes-pt? b cs i x doc-y) -1)
+               (t (hit-doc-boxes bs fs nf ss ns al na cs scroll (- i 1) x doc-y)))))))
 
   ;; Hit-test viewport coordinates across fixed, sticky, z-sorted absolute, and document boxes, returning `(box-idx . dy-proj)`.
   (def- hit-vp-pair ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)) -> (pair i64 i64)
     (let* ((bs (webpage-boxes pg)) (cs (webpagedata-clips pg)) (fs (webpagedata-fixeds pg)) (nf (len fs))
            (ss (webpagedata-stickies pg)) (ns (len ss)) (al (webpagedata-abs-layers pg)) (na (len al))
            (fh (if (> nf 0) (hit-fixeds bs cs fs (- nf 1) x-px y-px) (cons -1 0))))
-      (if (>= (car fh) 0) fh
-        (let ((sh (if (> ns 0) (hit-stickies bs cs ss (- ns 1) x-px y-px scroll-y (webpage-content-h pg)) (cons -1 0))))
-          (if (>= (car sh) 0) sh
-            (let ((ah (if (> na 0) (hit-abs bs cs al (- na 1) x-px (+ y-px scroll-y)) (cons -1 0))))
-              (if (>= (car ah) 0) ah (cons (hit-doc-boxes bs fs nf ss ns al na cs scroll-y (- (len bs) 1) x-px (+ y-px scroll-y)) 0))))))))
+      (cond ((>= (car fh) 0) fh) ((= (car fh) -2) (cons -1 0))
+            (t (let ((sh (if (> ns 0) (hit-stickies bs cs ss (- ns 1) x-px y-px scroll-y (webpage-content-h pg)) (cons -1 0))))
+                 (cond ((>= (car sh) 0) sh) ((= (car sh) -2) (cons -1 0))
+                       (t (let ((ah (if (> na 0) (hit-abs bs cs al (- na 1) x-px (+ y-px scroll-y)) (cons -1 0))))
+                            (cond ((>= (car ah) 0) ah) ((= (car ah) -2) (cons -1 0))
+                                  (t (cons (hit-doc-boxes bs fs nf ss ns al na cs scroll-y (- (len bs) 1) x-px (+ y-px scroll-y)) 0)))))))))))
 
   ;; Hit-test viewport coordinates (x-px, y-px) at scroll-y across fixed, sticky, and document boxes.
   (def hit-viewport ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)) -> i64
@@ -1336,8 +1342,8 @@
           (warm-fonts (wp/warm-slot f slot (ws/clampi (/ (+ (* (webbox-font-px b) q) 8) 16) 10 72) txt)
                       bs ss ns fs nf scroll (+ i 1) n q s0 s1)))))
 
-  ;; Paint one WebBox via `web_paint_v11`, routing textareas, focus rings, and text-decoration through V13 primitives.
-  (def- paint-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f wp/PaintFonts) (b WebBox) (clip r/ClipRect)) -> !u8-vec
+  ;; Paint one WebBox via `web_paint_v11`, enforcing V15 FX/raster/shadow budget downgrade `fx-drop?`.
+  (def- paint-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f wp/PaintFonts) (b WebBox) (clip r/ClipRect) (fx-drop? bool)) -> !u8-vec
     (let* ((k (webbox-kind b)) (bx (webbox-x b)) (by (webbox-y b)) (bw (webbox-w b)) (bh (webbox-h b))
            (x0 (/ (* bx q) 16)) (y0 (/ (* (- by scroll) q) 16))
            (x1 (ws/imax (+ x0 1) (/ (* (+ bx bw) q) 16))) (y1 (ws/imax (+ y0 1) (/ (* (- (+ by bh) scroll) q) 16)))
@@ -1347,99 +1353,94 @@
         (wp/paint-textarea-box! buf w h s f (webbox-font-slot b) px x0 y0 x1 y1 (/ (* (webbox-rad-px b) q) 16)
                                 (webbox-bg-rgba b) bdr (webbox-bdr-px b) (webbox-fg-rgba b) (webbox-text b) foc t op clip)
         (let* ((txt? (or (= k 1) (= k 2)))
+               (sh-arg (cond ((or (= k 9) (= k 10)) fx-drop?) (txt? nil) (t (webbox-shadow b))))
                ((b1 !u8-vec) (wp/paint-box-fields! buf w h q scroll f k bx by bw bh (webbox-bg-rgba b) (webbox-fg-rgba b)
                                                    bdr (webbox-bdr-px b) (webbox-rad-px b) (webbox-font-slot b)
                                                    (webbox-font-px b) (webbox-text b) (if txt? nil (webbox-underline b))
-                                                   (if txt? nil (webbox-shadow b)) op clip))
+                                                   sh-arg op clip))
                (deco (if txt? (cond ((webbox-shadow b) 2) ((webbox-underline b) 1) (t 0)) 0)))
           (cond ((> deco 0) (wp/paint-text-decoration-clip! b1 w h x0 y0 (- x1 x0) (- y1 y0) px deco (webbox-fg-rgba b) clip))
                 ((and foc (or (= k 3) (= k 4))) (wp/paint-focus-ring-clip! b1 w h x0 y0 x1 y1 s 627297279 clip))
                 (t b1))))))
 
-  ;; Paint one kind=7 decoded image marker box via `web_paint_v11`.
   (def- paint-img-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ims (vec WebImgBox)) (b WebBox) (clip r/ClipRect)) -> !u8-vec
     (let ((idx (webbox-font-slot b)))
-      (if (or (< idx 0) (>= idx (len ims)))
-        buf
+      (if (or (< idx 0) (>= idx (len ims))) buf
         (let ((im (at ims idx)))
           (wp/paint-img-styled! buf w h q scroll (webimgbox-x im) (webimgbox-y im) (webimgbox-w im) (webimgbox-h im)
                                 (webimgbox-bm im) (webbox-opacity b) (webbox-rad-px b) clip)))))
 
-  ;; True when box index i belongs to any currently stuck sticky header range.
   (def- in-stuck? ((ss (vec WebSticky)) (k i64) (ns i64) (i i64) (scroll i64)) -> bool
     (if (>= k ns) nil
       (let ((s (at ss k)))
         (if (and (>= i (websticky-b0 s)) (< i (websticky-b1 s)) (> (+ scroll (websticky-top-px s)) (websticky-orig-y s)))
           t (in-stuck? ss (+ k 1) ns i scroll)))))
 
-  ;; Paint every non-stuck, non-fixed, non-absolute box overlapping viewport rows [s0, s1) in display order, honoring clips.
   (def- paint-loop! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f wp/PaintFonts) (bs (vec WebBox)) (ims (vec WebImgBox))
                      (ss (vec WebSticky)) (ns i64) (fs (vec wp/PaintFixed)) (nf i64) (al (vec w13/AbsLayer)) (na i64)
-                     (cs (vec w12/PaintClip)) (nc i64) (i i64) (n i64) (s0 i64) (s1 i64) (clip r/ClipRect)) -> !u8-vec
+                     (cs (vec w12/PaintClip)) (nc i64) (fxd (vec bool)) (i i64) (n i64) (s0 i64) (s1 i64) (clip r/ClipRect)) -> !u8-vec
     (if (>= i n) buf
       (let* ((b (at bs i)) (bc (if (= nc 0) clip (w12/clip-rect-for-box cs i q scroll clip))))
         (paint-loop! (cond ((or (and (> ns 0) (in-stuck? ss 0 ns i scroll)) (and (> nf 0) (wp/in-fixed? fs 0 nf i)) (and (> na 0) (w13/v13-in-abs? al 0 na i))) buf)
                            ((or (<= (+ (webbox-y b) (webbox-h b) 8) s0) (>= (- (webbox-y b) 8) s1) (= (webbox-opacity b) 0)) buf)
                            ((= (webbox-kind b) 7) (paint-img-box! buf w h q scroll ims b bc))
-                           (t (paint-box! buf w h q scroll f b bc)))
-                     w h q scroll f bs ims ss ns fs nf al na cs nc (+ i 1) n s0 s1 clip))))
+                           (t (paint-box! buf w h q scroll f b bc (at fxd i))))
+                     w h q scroll f bs ims ss ns fs nf al na cs nc fxd (+ i 1) n s0 s1 clip))))
 
-  ;; Paint boxes [i, b1) of a sticky, absolute, or fixed overlay at scroll-eff, skipping nested child AbsLayers when na > 0.
   (def- paint-sticky-range! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll-eff i64) (f wp/PaintFonts) (bs (vec WebBox))
                              (ims (vec WebImgBox)) (cs (vec w12/PaintClip)) (nc i64) (al (vec w13/AbsLayer)) (na i64)
-                             (self-k i64) (b0 i64) (i i64) (b1 i64) (clip r/ClipRect)) -> !u8-vec
+                             (fxd (vec bool)) (self-k i64) (b0 i64) (i i64) (b1 i64) (clip r/ClipRect)) -> !u8-vec
     (if (or (>= i b1) (>= i (len bs))) buf
       (let* ((b (at bs i)) (bc (if (= nc 0) clip (w12/clip-rect-for-box cs i q scroll-eff clip))))
         (paint-sticky-range! (cond ((or (= (webbox-opacity b) 0) (and (> na 0) (in-nested-abs? al 0 na self-k b0 b1 i))) buf)
                                    ((= (webbox-kind b) 7) (paint-img-box! buf w h q scroll-eff ims b bc))
-                                   (t (paint-box! buf w h q scroll-eff f b bc)))
-                             w h q scroll-eff f bs ims cs nc al na self-k b0 (+ i 1) b1 clip))))
+                                   (t (paint-box! buf w h q scroll-eff f b bc (at fxd i))))
+                             w h q scroll-eff f bs ims cs nc al na fxd self-k b0 (+ i 1) b1 clip))))
 
-  ;; Paint z-sorted `position: absolute` layers in ascending z-index order at document scroll offset.
   (def- paint-abs! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f wp/PaintFonts) (bs (vec WebBox)) (ims (vec WebImgBox))
-                    (al (vec w13/AbsLayer)) (cs (vec w12/PaintClip)) (nc i64) (k i64) (na i64) (clip r/ClipRect)) -> !u8-vec
+                    (al (vec w13/AbsLayer)) (cs (vec w12/PaintClip)) (nc i64) (fxd (vec bool)) (k i64) (na i64) (clip r/ClipRect)) -> !u8-vec
     (if (>= k na) buf
       (let* ((a (at al k)) (b0 (w13/abslayer-box-start a))
-             ((b1 !u8-vec) (paint-sticky-range! buf w h q scroll f bs ims cs nc al na k b0 b0 (w13/abslayer-box-end a) clip)))
-        (paint-abs! b1 w h q scroll f bs ims al cs nc (+ k 1) na clip))))
+             ((b1 !u8-vec) (paint-sticky-range! buf w h q scroll f bs ims cs nc al na fxd k b0 b0 (w13/abslayer-box-end a) clip)))
+        (paint-abs! b1 w h q scroll f bs ims al cs nc fxd (+ k 1) na clip))))
 
-  ;; Paint all stuck sticky header groups on top of scrolled page content (clamped cleanly to page bounds).
   (def- paint-stickies! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ch i64) (f wp/PaintFonts) (bs (vec WebBox))
-                         (ims (vec WebImgBox)) (ss (vec WebSticky)) (cs (vec w12/PaintClip)) (nc i64)
+                         (ims (vec WebImgBox)) (ss (vec WebSticky)) (cs (vec w12/PaintClip)) (nc i64) (fxd (vec bool))
                          (k i64) (ns i64) (clip r/ClipRect)) -> !u8-vec
     (if (>= k ns) buf
       (let* ((s (at ss k)) (oy (websticky-orig-y s)) (tp (websticky-top-px s)))
         (if (<= (+ scroll tp) oy)
-          (paint-stickies! buf w h q scroll ch f bs ims ss cs nc (+ k 1) ns clip)
+          (paint-stickies! buf w h q scroll ch f bs ims ss cs nc fxd (+ k 1) ns clip)
           (let* ((clamped-y (w14/v14-sticky-clamp-y oy tp (websticky-h s) scroll 0 ch 0))
-                 ((b1 !u8-vec) (paint-sticky-range! buf w h q (- scroll (- clamped-y oy)) f bs ims cs nc (vec) 0 -1 0 (websticky-b0 s) (websticky-b1 s) clip)))
-            (paint-stickies! b1 w h q scroll ch f bs ims ss cs nc (+ k 1) ns clip))))))
+                 ((b1 !u8-vec) (paint-sticky-range! buf w h q (- scroll (- clamped-y oy)) f bs ims cs nc (vec) 0 fxd -1 0 (websticky-b0 s) (websticky-b1 s) clip)))
+            (paint-stickies! b1 w h q scroll ch f bs ims ss cs nc fxd (+ k 1) ns clip))))))
 
-  ;; Paint all `position: fixed` overlays (already z-index sorted) viewport-pinned on top of scrolled content.
   (def- paint-fixeds! ((buf !u8-vec) (w i64) (h i64) (q i64) (f wp/PaintFonts) (bs (vec WebBox))
-                       (ims (vec WebImgBox)) (fs (vec wp/PaintFixed)) (cs (vec w12/PaintClip)) (nc i64)
+                       (ims (vec WebImgBox)) (fs (vec wp/PaintFixed)) (cs (vec w12/PaintClip)) (nc i64) (fxd (vec bool))
                        (k i64) (nf i64) (clip r/ClipRect)) -> !u8-vec
     (if (>= k nf) buf
       (let* ((fx (at fs k))
-             ((b1 !u8-vec) (paint-sticky-range! buf w h q (- (wp/paintfixed-orig-y fx) (wp/paintfixed-top-px fx)) f bs ims cs nc (vec) 0 -1 0 (wp/paintfixed-b0 fx) (wp/paintfixed-b1 fx) clip)))
-        (paint-fixeds! b1 w h q f bs ims fs cs nc (+ k 1) nf clip))))
+             ((b1 !u8-vec) (paint-sticky-range! buf w h q (- (wp/paintfixed-orig-y fx) (wp/paintfixed-top-px fx)) f bs ims cs nc (vec) 0 fxd -1 0 (wp/paintfixed-b0 fx) (wp/paintfixed-b1 fx) clip)))
+        (paint-fixeds! b1 w h q f bs ims fs cs nc fxd (+ k 1) nf clip))))
 
-  ;; Paint the page into an RGBA buffer of w x h physical pixels at DPR dpr-q4 (16 = 1x, 32 = 2x) and scroll-y.
-  (def web-paint-page! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage)
-                        (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
-                        (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
-    (if (or (<= w 0) (<= h 0) (< (len buf) (* w h 4)))
-      buf
-      (let* ((q (ws/clampi dpr-q4 8 64)) (vh (/ (* h 16) q)) (s0 scroll-y) (s1 (+ scroll-y vh))
-             (bs (webpage-boxes pg)) (ims (webpage-imgs pg)) (ss (webpage-stickies pg)) (ns (len ss))
-             (fs (webpagedata-fixeds pg)) (nf (len fs)) (al (webpagedata-abs-layers pg)) (na (len al)) (cs (webpagedata-clips pg)) (nc (len cs))
-             (fp0 (wp/make-paintfonts f0 a0 f1 a1 f2 a2 nil nil nil))
-             (has-ttf (or (not (null f0)) (not (null f1)) (not (null f2))))
-             (f (if has-ttf (warm-fonts fp0 bs ss ns fs nf scroll-y 0 (len bs) q s0 s1) fp0))
-             (clip (r/make-cliprect 0 0 w h))
+  (def- eff-scroll-for-box ((fs (vec wp/PaintFixed)) (nf i64) (ss (vec WebSticky)) (ns i64) (scroll i64) (ch i64) (i i64)) -> i64
+    (let ((fs0 (fixed-scroll-go fs 0 nf i))) (if (not (= fs0 -999999999)) fs0 (sticky-scroll-go ss 0 ns scroll ch i))))
+  (def- fixed-scroll-go ((fs (vec wp/PaintFixed)) (k i64) (nf i64) (i i64)) -> i64
+    (if (>= k nf) -999999999 (let ((fx (at fs k))) (if (and (>= i (wp/paintfixed-b0 fx)) (< i (wp/paintfixed-b1 fx))) (- (wp/paintfixed-orig-y fx) (wp/paintfixed-top-px fx)) (fixed-scroll-go fs (+ k 1) nf i)))))
+  (def- sticky-scroll-go ((ss (vec WebSticky)) (k i64) (ns i64) (scroll i64) (ch i64) (i i64)) -> i64
+    (if (>= k ns) scroll (let* ((s (at ss k)) (oy (websticky-orig-y s)) (tp (websticky-top-px s)))
+      (if (and (>= i (websticky-b0 s)) (< i (websticky-b1 s)) (> (+ scroll tp) oy)) (- scroll (- (w14/v14-sticky-clamp-y oy tp (websticky-h s) scroll 0 ch 0) oy)) (sticky-scroll-go ss (+ k 1) ns scroll ch i)))))
+  (def web-paint-page! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
+    (if (or (<= w 0) (<= h 0) (< (len buf) (* w h 4))) buf
+      (let* ((q (ws/clampi dpr-q4 8 64)) (vh (/ (* h 16) q)) (s0 scroll-y) (s1 (+ scroll-y vh)) (ch (webpage-content-h pg))
+             (bs (webpage-boxes pg)) (ims (webpage-imgs pg)) (ss (webpage-stickies pg)) (ns (len ss)) (fs (webpagedata-fixeds pg)) (nf (len fs))
+             (al (webpagedata-abs-layers pg)) (na (len al)) (cs (webpagedata-clips pg)) (nc (len cs))
+             (fxd (wp/plan-v15-fx-budget-p bs q (lambda ((bi i64)) -> i64 (eff-scroll-for-box fs nf ss ns scroll-y ch bi)) w h webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-text))
+             (fp0 (wp/make-paintfonts f0 a0 f1 a1 f2 a2 nil nil nil)) (has-ttf (or (not (null f0)) (not (null f1)) (not (null f2))))
+             (f (if has-ttf (warm-fonts fp0 bs ss ns fs nf scroll-y 0 (len bs) q s0 s1) fp0)) (clip (r/make-cliprect 0 0 w h))
              ((b1 !u8-vec) (wp/fill-rect! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg))))
-             ((b2 !u8-vec) (paint-loop! b1 w h q scroll-y f bs ims ss ns fs nf al na cs nc 0 (len bs) s0 s1 clip))
-             ((b2a !u8-vec) (if (= na 0) b2 (paint-abs! b2 w h q scroll-y f bs ims al cs nc 0 na clip)))
+             ((b2 !u8-vec) (paint-loop! b1 w h q scroll-y f bs ims ss ns fs nf al na cs nc fxd 0 (len bs) s0 s1 clip))
+             ((b2a !u8-vec) (if (= na 0) b2 (paint-abs! b2 w h q scroll-y f bs ims al cs nc fxd 0 na clip)))
              ((b2b !u8-vec) (if (= nc 0) b2a (wp/paint-scrollbars! b2a w h q scroll-y (= (webpage-bg-dark-flag pg) 1) cs 0 nc clip)))
-             ((b3 !u8-vec) (if (= ns 0) b2b (paint-stickies! b2b w h q scroll-y (webpage-content-h pg) f bs ims ss cs nc 0 ns clip))))
-        (if (= nf 0) b3 (paint-fixeds! b3 w h q f bs ims fs cs nc 0 nf clip))))))
+             ((b3 !u8-vec) (if (= ns 0) b2b (paint-stickies! b2b w h q scroll-y ch f bs ims ss cs nc fxd 0 ns clip))))
+        (if (= nf 0) b3 (paint-fixeds! b3 w h q f bs ims fs cs nc fxd 0 nf clip))))))

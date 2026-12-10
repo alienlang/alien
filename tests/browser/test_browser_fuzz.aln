@@ -77,6 +77,10 @@
 (import browser.wasm_plugin :as wp)
 (import browser.touch_bridge :as tb)
 (import browser.web_v14 :as w14)
+(import browser.web_v15 :as w15)
+(import browser.js_regex :as rx)
+(import browser.js_dom_v15 :as jd15)
+(import browser.web_audio_rt :as audrt)
 (import browser.storage_alienfs :as safs)
 
 ;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
@@ -1885,6 +1889,63 @@
                        (<= (len sm) 2)))))))))
       (if ok (fuzz-v14-loop (+ i 1) n r2 seed-opfs seed-opfs2) (cons (+ i 1) r2)))))
 
+;; Phase 20 (2,000,000 V15 hostile & property trials -> 10.0M total!):
+;; Arm 0 (500k): Pike VM RegExp hostile compile/exec/replace + UTF-8 mutations (zero crash, step cap <= 1,048,576).
+;; Arm 1 (500k): Mediated fetch() URL/mode/header/quota/headroom invariants & O(1) NavQuotaReg.
+;; Arm 2 (500k): CSS V15 exact /255 identity, gradient/shadow/pseudo/:nth-child & floor-transmittance occlusion.
+;; Arm 3 (500k): AlienAudio bounded PCM & power-of-two circular ring alignment / two-part split invariants.
+(def- fuzz-v15-loop ((i i64) (n i64) (rng i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons 0 rng)
+    (let* ((r1 (lcg-next rng)) (r2 (lcg-next r1)) (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0)
+                (let* ((pat (cond ((fx= (fxand r1 3) 0) "(a+)+b")
+                                  ((fx= (fxand r1 3) 1) "([a-z]+)[0-9]{1,4}")
+                                  ((fx= (fxand r1 3) 2) (mutate-str "(a|aa)+b" r2))
+                                  (t (mutate-str "^[a-z0-9_]+$" r2))))
+                       (st (vs/sec-regex-compile-ok (mod r1 320) (mod r2 160) (mod r1 12) (mod r2 80) (fxand r1 1))))
+                  (and (or (fx= st 0) (fx= st 1))
+                       (if (fx= (fxand i 511) 0)
+                         (match (rx/rx-compile pat "")
+                           ((res/Err _) t)
+                           ((res/Ok pr) (match (rx/rx-exec-from pr "aaaaaab" 0 4096)
+                                          ((res/Err _) t) ((res/Ok m) (fx<= (rx/rxmatch-steps m) 4096)))))
+                         t))))
+               ((fx= arm 1)
+                (let* ((mc (mod r1 6)) (ul (mod r2 2400)) (rb (if (fx= (fxand r1 7) 0) 10 0))
+                       (rsb (mod r2 300000)) (tf (mod r1 40)) (po (fxand r2 1))
+                       (g (vs/sec-js-fetch-v15-ok mc ul rb rsb tf po))
+                       (nt (fx+ 1 (mod r1 1073741823))) (inf (mod r2 5)))
+                  (and (or (fx= g 0) (fx= g 1))
+                       (if (fx= po 0) (fx= g 0) t)
+                       (if (and (not (fx= mc 3)) (not (fx= rb 0))) (fx= g 0) t)
+                       (if (jd15/v15-headroom-enter-ok? nt inf) (fx<= inf (jd15/v15-headroom-rem-ids (fx+ nt 1))) t))))
+               ((fx= arm 2)
+                (let* ((s (fxand r1 255)) (d (fxand (fxshr r1 8) 255)) (a (fxand r2 255))
+                       (bl (w15/v15-blend-channel s d a))
+                       (rt (fxand (fxshr r2 8) 255))
+                       (rt1 (w15/v15-trans-floor-step rt a)))
+                  (and (fx>= bl 0) (fx<= bl 255) (fx<= rt1 rt)
+                       (fx<= (fx* 255 rt1) (fx* rt (fx- 255 a)))
+                       (if (fx= a 255) (fx= bl s) t)
+                       (if (fx= a 0) (fx= bl d) t)
+                       (if (fx= (fxand i 511) 0)
+                         (let ((_g (w15/v15-parse-gradient (mutate-str "linear-gradient(90deg, #ff0000, #0000ff)" r1)))
+                               (_sh (w15/v15-parse-box-shadow (mutate-str "2px 4px 8px #000" r2))))
+                           (not (w15/v15-match-nth-child? "2n+1" 0)))
+                         t))))
+               (t
+                (let* ((rate (fx+ 4000 (mod r1 100000))) (ch (fx+ 1 (fxand r2 3)))
+                       (fr (fx+ 1 (mod r1 4000000))) (blk (fxshl 128 (fxand r2 3)))
+                       (rcap (fxshl blk (fxand (fxshr r2 2) 3)))
+                       (g (vs/sec-audio-rt-pcm-ok rate ch fr blk rcap (fxand r1 1)))
+                       (pos (mod r2 65536)) (off (fxand pos (fx- rcap 1))))
+                  (and (or (fx= g 0) (fx= g 1))
+                       (if (fx= g 1) (fx<= (fx* (fx* fr ch) 2) 15360000) t)
+                       (if (fx= (fxand pos (fx- blk 1)) 0) (fx<= (fx+ off blk) rcap) t)))))))
+      (if ok (fuzz-v15-loop (fx+ i 1) n r2) (cons (fx+ 8000000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1960,11 +2021,12 @@
          (seed-opfs2 (res/ok-val (safs/alienfs-opfs-encode 2 7 "{\"k\":\"v2\"}")))
          (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16))
          (p18 (if (= (car p17) 0) (fuzz-v13-loop 0 500000 (cdr p17) seed-admc-req seed-admc-resp rw0 lims) p17))
-         (p19 (if (= (car p18) 0) (fuzz-v14-loop 0 500000 (cdr p18) seed-opfs seed-opfs2) p18)))
-    (if (= (car p19) 0)
+         (p19 (if (= (car p18) 0) (fuzz-v14-loop 0 500000 (cdr p18) seed-opfs seed-opfs2) p18))
+         (p20 (if (= (car p19) 0) (fuzz-v15-loop 0 2000000 (cdr p19)) p19)))
+    (if (= (car p20) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 8000000/8000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14, seed="
+        (print (cat "[PASS] test_browser_fuzz: 10000000/10000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p19)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p20)) " (seed=" (str seed) ")")))))

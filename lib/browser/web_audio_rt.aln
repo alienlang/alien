@@ -1,0 +1,120 @@
+;;; lib/browser/web_audio_rt.aln -- AlienAudio (lib/audio_rt §6.2/§8.6) bounded PCM validation &
+;;; circular power-of-two ring-buffer handoff contract for AlienBrowser V15.
+;;; Enforces separate encoded-input (<= 16 MiB) and decoded packed i16 PCM (<= 3,840,000 frames = 15.36 MB / 14.65 MiB)
+;;; limits before buffer allocation, cumulative streaming frame cap against underdeclared containers, exact power-of-two
+;;; ring-wrap non-straddling alignment, and deterministic peak limiting (zero NaN/Inf/denormals).
+;;; 100% pure (--caps none --strict-types), zero !dyn, 100% tail-recursive, Wasm32-clean.
+
+(module browser.web_audio_rt
+  (export
+    AUDIO-RT-MAX-ENCODED-BYTES AUDIO-RT-MAX-FRAMES AUDIO-RT-MAX-PCM-BYTES
+    AUDIO-RT-CHUNK-FRAMES AUDIO-RT-MIN-RATE AUDIO-RT-MAX-RATE
+    AudioRtSpec make-audiortspec audiortspec-rate audiortspec-channels audiortspec-frames
+    audiortspec-block-pow2 audiortspec-ring-cap audiortspec-pcm-bytes
+    audio-rt-validate-header audio-rt-validate-buffer audio-rt-stream-frame-ok?
+    audio-rt-ring-aligned-ok? audio-rt-ring-split-write audio-rt-clamp-i16 audio-rt-validate-json)
+
+  (import result :as res)
+  (import browser.verify_sec :as vs)
+
+  ;; Separate encoded container input ABI ceiling (16 MiB).
+  (def AUDIO-RT-MAX-ENCODED-BYTES () -> i64 16777216)
+
+  ;; Maximum decoded frames (40s @ 96kHz / 80s @ 48kHz -> 15,360,000 B = 15.36 MB / 14.65 MiB stereo i16).
+  (def AUDIO-RT-MAX-FRAMES () -> i64 3840000)
+
+  ;; Maximum decoded packed interleaved signed 16-bit PCM byte length.
+  (def AUDIO-RT-MAX-PCM-BYTES () -> i64 15360000)
+
+  ;; Maximum frames materialized per streaming decode chunk (<= 1.0 MiB scratch).
+  (def AUDIO-RT-CHUNK-FRAMES () -> i64 65536)
+
+  (def AUDIO-RT-MIN-RATE () -> i64 8000)
+  (def AUDIO-RT-MAX-RATE () -> i64 96000)
+
+  (struct AudioRtSpec
+    (rate i64)
+    (channels i64)
+    (frames i64)
+    (block-pow2 i64)
+    (ring-cap i64)
+    (pcm-bytes i64))
+
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Validate encoded container size and decoded header metadata BEFORE allocating sample buffers.
+  (def audio-rt-validate-header ((encoded-bytes i64) (rate i64) (channels i64) (frames i64)
+                                 (block-pow2 i64) (ring-cap i64) (finite? bool)) -> (res/Result AudioRtSpec str)
+    (cond
+      ((or (fx<= encoded-bytes 0) (fx> encoded-bytes (AUDIO-RT-MAX-ENCODED-BYTES)))
+       (res/Err "ERR_AUDIO_INPUT_SIZE: encoded container exceeds 16 MiB ABI cap"))
+      ((not (fx= (vs/sec-audio-rt-pcm-ok
+                   (clampi rate -1000000 1000000)
+                   (clampi channels -100 100)
+                   (clampi frames -10000000 10000000)
+                   (clampi block-pow2 -100000 100000)
+                   (clampi ring-cap -1000000 1000000)
+                   (if finite? 1 0))
+                 1))
+       (res/Err "ERR_AUDIO_SPEC: PCM metadata rejected by verified sec-audio-rt-pcm-ok"))
+      (t
+       (let ((pbytes (fx* (fx* frames channels) 2)))
+         (if (or (fx<= pbytes 0) (fx> pbytes (AUDIO-RT-MAX-PCM-BYTES)))
+           (res/Err "ERR_AUDIO_PCM_BYTES: decoded PCM length exceeds 15,360,000 B")
+           (res/Ok (make-audiortspec rate channels frames block-pow2 ring-cap pbytes)))))))
+
+  ;; Validate exact packed i16 interleaved PCM byte buffer length matches validated AudioRtSpec.
+  (def audio-rt-validate-buffer ((sp AudioRtSpec) (actual-bytes i64)) -> (res/Result AudioRtSpec str)
+    (cond
+      ((not (fx= actual-bytes (audiortspec-pcm-bytes sp)))
+       (res/Err "ERR_AUDIO_BUF_LEN: packed i16 buffer byte length mismatch"))
+      ((not (fx= (fxand actual-bytes 1) 0))
+       (res/Err "ERR_AUDIO_ALIGN: packed i16 buffer must be 2-byte aligned"))
+      (t (res/Ok sp))))
+
+  ;; Streaming cumulative frame cap rejecting underdeclared containers whose actual frames exceed declared or ceiling.
+  (def audio-rt-stream-frame-ok? ((decoded-so-far i64) (chunk-frames i64) (declared-frames i64)) -> bool
+    (and (fx>= decoded-so-far 0)
+         (fx>= chunk-frames 0)
+         (fx<= chunk-frames (AUDIO-RT-CHUNK-FRAMES))
+         (fx<= declared-frames (AUDIO-RT-MAX-FRAMES))
+         (let ((tot (fx+ decoded-so-far chunk-frames)))
+           (and (fx<= tot declared-frames) (fx<= tot (AUDIO-RT-MAX-FRAMES))))))
+
+  ;; True iff aligned circular power-of-two ring write at `write-pos` never straddles wrap boundary (§6.2).
+  (def audio-rt-ring-aligned-ok? ((sp AudioRtSpec) (write-pos i64)) -> bool
+    (let* ((cap (audiortspec-ring-cap sp))
+           (blk (audiortspec-block-pow2 sp))
+           (off (fxand write-pos (fx- cap 1))))
+      (and (fx>= write-pos 0)
+           (fx= (fxand write-pos (fx- blk 1)) 0)
+           (fx<= (fx+ off blk) cap))))
+
+  ;; Compute deterministic two-part split lengths `(first-part . wrap-part)` for any ring write of `n` frames.
+  (def audio-rt-ring-split-write ((sp AudioRtSpec) (write-pos i64) (n i64)) -> (pair i64 i64)
+    (let* ((cap (audiortspec-ring-cap sp))
+           (off (fxand (if (fx< write-pos 0) 0 write-pos) (fx- cap 1)))
+           (nn (clampi n 0 cap))
+           (tail (fx- cap off)))
+      (if (fx<= nn tail)
+        (cons nn 0)
+        (cons tail (fx- nn tail)))))
+
+  ;; Deterministic symmetric signed 16-bit peak limiter (clamps into [-32767, 32767]).
+  (def audio-rt-clamp-i16 ((sample i64)) -> i64
+    (clampi sample -32767 32767))
+
+  ;; JSON summary helper for Wasm32 media/inspector export.
+  (def audio-rt-validate-json ((encoded-bytes i64) (rate i64) (channels i64) (frames i64)
+                               (block-pow2 i64) (ring-cap i64)) -> str
+    (match (audio-rt-validate-header encoded-bytes rate channels frames block-pow2 ring-cap t)
+      ((res/Err e) (cat "{\"ok\":false,\"error\":\"" e "\"}"))
+      ((res/Ok sp)
+       (cat "{\"ok\":true,\"rate\":" (str (audiortspec-rate sp))
+            ",\"channels\":" (str (audiortspec-channels sp))
+            ",\"frames\":" (str (audiortspec-frames sp))
+            ",\"block_pow2\":" (str (audiortspec-block-pow2 sp))
+            ",\"ring_cap\":" (str (audiortspec-ring-cap sp))
+            ",\"pcm_bytes\":" (str (audiortspec-pcm-bytes sp))
+            ",\"aligned_zero\":" (if (audio-rt-ring-aligned-ok? sp 0) "true" "false") "}")))))

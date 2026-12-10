@@ -1,27 +1,39 @@
-;;; examples/alien_browser/browser_wasm_media.aln -- Lazy on-demand Wasm32 media/PDF/FLAC/WAV/Zstd module
-;;; Loaded by the web/mobile shell only on first PDF, WAV/FLAC audio, or Zstd decode so the cold
-;;; primary browsing module (`browser_wasm_web.aln`) stays lean and zero-bloat.
-;;; Zero Wasm imports. Exports:
-;;;   - `alien_wasm_alloc`, `alien_wasm_free`, `alien_wasm_reset` (emitted by wasm32-web runtime)
-;;;   - `browser_media_load_pdf_json`: untrusted PDF -> WebPage metadata + extracted text/link count JSON
-;;;   - `browser_media_decode_audio_json`: untrusted WAV/FLAC -> strict V10 AudioLimits metadata JSON
-;;;   - `browser_media_decode_audio_pcm`: untrusted WAV/FLAC -> little-endian signed 16-bit PCM bytes
-;;;   - `browser_media_decode_zstd`: untrusted RFC 8878 Zstd body -> bounded decompressed bytes
-;;;   - `browser_media_decode_image_rgba`: untrusted PNG/JPEG/GIF/WebP/BMP/SVG -> `[w:u32][h:u32][rgba...]`
-;;;   - `browser_media_decode_data_uri_rgba`: untrusted `data:image/*` URI -> `[w:u32][h:u32][rgba...]`
+;;; examples/alien_browser/browser_wasm_media.aln -- Lazy on-demand Wasm32 media/PDF/FLAC/WAV/Zstd/Tools module
+;;; Loaded by the web/mobile shell strictly on demand (PDF, WAV/FLAC audio, Zstd, PNG/JPEG/GIF/WebP/BMP/SVG,
+;;; ADML v1 WAL, live AlienOS 20-domain/60-object status, BM25 Omnibox, stateless Safe Reader Mode, AML Studio,
+;;; AlienAudio PCM validation, and ADMC v2 sync) so cold `alien_browser_web.wasm` stays sub-700 KiB gz9.
+;;; Zero Wasm imports.
 ;;; Build: build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib \
 ;;;          --file examples/alien_browser/browser_wasm_media.aln --out-obj alien_browser_media.wasm
 
 (import result :as res)
 (import json :as json)
+(import raster :as r)
+(import ttf :as ttf)
+(import browser.verify_sec :as vs)
 (import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_parse :as ap)
+(import browser.aml_bin :as ab)
+(import browser.sec_validate :as sv)
+(import browser.session :as sess)
+(import browser.layout :as lay)
+(import browser.aml_vm :as vm)
+(import browser.glyph_atlas :as ga)
 (import browser.os_browser :as osb)
 (import browser.paint :as pt)
+(import browser.reader :as rdr)
+(import browser.legacy_html :as lh)
+(import browser.omnibox_search :as omni)
 (import browser.web_engine_core :as we)
 (import browser.web_media :as wm)
+(import browser.web_media_core :as wmc)
+(import browser.web_style :as ws)
 (import browser.web_v10 :as w10)
 (import browser.decode :as dec)
 (import browser.storage_wal :as wal)
+(import browser.storage_sync :as bsync)
+(import browser.web_audio_rt :as audrt)
 
 ;; Maximum input byte budget accepted by media FFI entrypoints (16 MiB).
 (def- max-media-bytes () -> i64 16777216)
@@ -100,28 +112,54 @@
                          ",\"html\":" (json/quote-str (pdf-page-to-html pg dk)) "}")
                     out-buf out-cap))))))
 
-;; Decode untrusted WAV or FLAC bytes under strict V10 AudioLimits and write metadata JSON into out-buf.
+;; Decode untrusted WAV or FLAC bytes under strict V10 + V15 AudioRtLimits (<= 3,840,000 frames / 15,360,000 B stereo i16).
+;; Reads real `"rate"` field (fail-closed to 0 when missing so invalid rates NEVER pass!).
 (def browser-media-decode-audio-json ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< out-cap 0) (ffi-ptr-null? raw-ptr)) -1)
     (t
      (with-arena
-       (write-out (w10/web-decode-audio-wav-json (ffi-read-str raw-ptr raw-len)) out-buf out-cap)))))
+       (let* ((raw (ffi-read-str raw-ptr raw-len))
+              (j (w10/web-decode-audio-wav-json raw))
+              (pr (json/parse j)))
+         (if (and (car pr) (mapp (cdr pr)) (json-bool-or (cdr pr) "ok" nil))
+           (let* ((obj (cdr pr))
+                  (sr (json-int-or obj "rate" 0))
+                  (ch (json-int-or obj "channels" 0))
+                  (fr (json-int-or obj "frames" 0)))
+             (match (audrt/audio-rt-validate-header raw-len sr ch fr 128 4096 t)
+               ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+               ((res/Ok _) (write-out j out-buf out-cap))))
+           (write-out j out-buf out-cap)))))))
 
 ;; Decode untrusted WAV or FLAC bytes into contiguous little-endian signed 16-bit interleaved PCM bytes;
-;; returns byte length (>= 0), or -1 on decode error or output buffer overflow.
+;; enforces V15 decoded PCM cap (<= 15,360,000 B / 3,840,000 frames), real `"rate"`, & exact packed length BEFORE returning!
 (def browser-media-decode-audio-pcm ((raw-ptr any) (raw-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< out-cap 0) (ffi-ptr-null? raw-ptr)) -1)
     (t
      (with-arena
-       (match (w10/web-decode-audio-wav-pcm (ffi-read-str raw-ptr raw-len))
-         ((res/Err _) -1)
-         ((res/Ok pcm)
-          (let ((n (len pcm)))
-            (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
-              -1
-              (progn (ffi-write-bytes out-buf out-cap pcm) n)))))))))
+       (let* ((raw (ffi-read-str raw-ptr raw-len))
+              (j (w10/web-decode-audio-wav-json raw))
+              (pr (json/parse j)))
+         (if (not (and (car pr) (mapp (cdr pr)) (json-bool-or (cdr pr) "ok" nil))) -1
+           (let* ((obj (cdr pr))
+                  (sr (json-int-or obj "rate" 0))
+                  (ch (json-int-or obj "channels" 0))
+                  (fr (json-int-or obj "frames" 0)))
+             (match (audrt/audio-rt-validate-header raw-len sr ch fr 128 4096 t)
+               ((res/Err _) -1)
+               ((res/Ok sp)
+                (match (w10/web-decode-audio-wav-pcm raw)
+                  ((res/Err _) -1)
+                  ((res/Ok pcm)
+                   (let ((n (len pcm)))
+                     (match (audrt/audio-rt-validate-buffer sp n)
+                       ((res/Err _) -1)
+                       ((res/Ok _)
+                        (if (or (fx> n (audrt/AUDIO-RT-MAX-PCM-BYTES)) (ffi-ptr-null? out-buf) (fx< out-cap n))
+                          -1
+                          (progn (ffi-write-bytes out-buf out-cap pcm) n))))))))))))))))
 
 ;; Decode untrusted RFC 8878 Zstandard bytes under strict bomb/window/sequence budgets into out-buf;
 ;; returns decompressed byte length (>= 0), (-1 - need) if out-cap is too small, or -1 on error.
@@ -186,9 +224,9 @@
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
-            (write-out (cat "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+            (write-out (cat "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":611,\"security_assertions\":1020,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -285,3 +323,358 @@
 
 (export-c "browser_media_decode_data_uri_rgba" browser-media-decode-data-uri-rgba
   ((uri-ptr c-ptr) (uri-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; V15 Lazy Tools, Safe Reader Mode, BM25 Omnibox & AML Studio HiDPI exports
+;; ---------------------------------------------------------------------------
+
+(def- clampi ((v i64) (lo i64) (hi i64)) -> i64
+  (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Lazy Media instance font state (initialized by shell via `browser_media_load_font` for 1:1 AML Studio parity).
+(struct BmState (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)))
+
+(def- bm-state () -> BmState !ffi
+  (let ((st (ffi-state-get)))
+    (if (null st) (make-bmstate nil nil) st)))
+
+;; Load TrueType sans font bytes (slot 0) into the lazy Media instance for identical AML Studio glyph metrics.
+(def browser-media-load-font ((slot i64) (ptr any) (n i64)) -> i64 !ffi
+  (cond
+    ((or (not (fx= slot 0)) (fx< n 16) (fx> n 8388608) (ffi-ptr-null? ptr)) -1)
+    (t
+     (match (ttf/ttf-parse (ffi-read-str ptr n))
+       ((res/Err _) -1)
+       ((res/Ok f)
+        (ffi-state-set (make-bmstate f nil))
+        0)))))
+
+;; Convert SecFinding list into JSON array string.
+(def- findings-to-json ((fs (list lim/SecFinding)) (first bool)) -> str
+  (if (null fs) ""
+    (let* ((f (car fs)) (sep (if first "" ","))
+           (item (cat sep "{\"severity\":" (str (lim/secfinding-severity f))
+                      ",\"code\":" (json/quote-str (lim/secfinding-code f))
+                      ",\"detail\":" (json/quote-str (lim/secfinding-detail f)) "}")))
+      (cat item (findings-to-json (cdr fs) nil)))))
+
+;; Audit an `.aml` document string and report risk tier, no_auto_fetch, .amlb byte size, and findings.
+(def browser-audit-aml-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len))
+              (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "playground.alien.dev" 443 nil))
+              (apol (sv/audit-default-policy)))
+         (match (ap/aml-parse src)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok doc)
+            (let* ((rep (sv/aml-sec-audit doc orig apol))
+                   (ok-s (if (sv/secreport-ok rep) "true" "false"))
+                   (naf-s (if (sv/secreport-no-auto-fetch rep) "true" "false"))
+                   (bin-len (match (ab/aml-encode-bin doc (sv/secreport-risk-tier rep))
+                              ((res/Ok b) (len b)) ((res/Err _) 0))))
+              (write-out (cat "{\"ok\":" ok-s ",\"risk_tier\":" (str (sv/secreport-risk-tier rep))
+                              ",\"no_auto_fetch\":" naf-s ",\"cap_mask\":" (str (sv/secreport-effective-cap-mask rep))
+                              ",\"aml_bytes\":" (str (len src)) ",\"amlb_bytes\":" (str bin-len)
+                              ",\"findings\":[" (findings-to-json (sv/secreport-findings rep) t) "]}")
+                         out-buf out-cap)))))))))
+
+;; Run O(N) bounded Find-in-Page over an `.aml` document and return match count + first snippet JSON.
+(def browser-find-in-page-json ((in-ptr any) (in-len i64) (q-ptr any) (q-len i64)
+                                (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 0) (fx< q-len 0) (fx< out-cap 0) (fx> in-len 2097152) (fx> q-len 256)
+         (ffi-ptr-null? in-ptr) (ffi-ptr-null? q-ptr)) -1)
+    (t
+     (with-arena
+       (let* ((src (ffi-read-str in-ptr in-len)) (q (ffi-read-str q-ptr q-len))
+              (lims (lim/browser-default-limits)))
+         (match (ap/aml-parse-opts src lims)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok doc)
+            (let* ((env (lay/make-layoutenv (* 640 16) (* 360 16) t 0 nil nil lims))
+                   (lb (lay/layout-aml-doc doc env))
+                   (fr (rdr/find-in-page lb q nil nil 128))
+                   (ms (rdr/findresult-matches fr)) (cnt (len ms))
+                   (snip (if (fx> cnt 0) (rdr/findmatch-snippet (at ms 0)) "")))
+              (write-out (cat "{\"ok\":true,\"query\":" (json/quote-str q) ",\"match_count\":" (str cnt)
+                              ",\"truncated\":" (if (rdr/findresult-truncated fr) "true" "false")
+                              ",\"first_snippet\":" (json/quote-str snip) "}")
+                         out-buf out-cap)))))))))
+
+;; Parse one quoted AML string starting after opening quote; returns (unescaped . next-pos).
+(def- rdr-parse-aml-str ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i n) (cons (strbuf-to-str sb) n)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+        ((and (fx= b 92) (fx< (fx+ i 1) n))
+         (rdr-parse-aml-str s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
+        (t (rdr-parse-aml-str s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+;; Convert extracted Reader Mode AML blocks into clean HTML-escaped article fragments.
+(def- rdr-aml-to-html ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((q (bytes-find-byte s i 34)))
+      (if (fx< q 0) (strbuf-to-str sb)
+        (let* ((pr (rdr-parse-aml-str s (fx+ q 1) n (strbuf-new 64)))
+               (txt (esc-html-go (car pr) 0 (len (car pr)) (strbuf-new (fx+ (len (car pr)) 16))))
+               (nxt (cdr pr))
+               (tag (cond
+                      ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h1 ")) "h1")
+                      ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h2 ")) "h2")
+                      ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h3 ")) "h3")
+                      ((and (fx>= q 23) (equal (sub s (fx- q 23) q) "(box :style codebox (p ")) "pre")
+                      (t "p"))))
+          (rdr-aml-to-html s nxt n (strbuf-push-str! sb (cat "<" tag ">" txt "</" tag ">"))))))))
+
+;; Stateless V15 Safe Reader Mode extraction (distinct symbol from stateful 2-arg `browser_web_reader_mode_json`).
+(def browser-media-reader-mode-json ((html-ptr any) (html-len i64) (title-ptr any) (title-len i64)
+                                     (vw i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< html-len 0) (fx> html-len 2097152) (and (fx> html-len 0) (ffi-ptr-null? html-ptr))
+         (fx< title-len 0) (fx> title-len 1024) (and (fx> title-len 0) (ffi-ptr-null? title-ptr))
+         (fx< out-cap 0)) -1)
+    (t
+     (with-arena
+       (let* ((raw-html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
+              (ttl0 (if (fx= title-len 0) "Reader" (ffi-read-str title-ptr title-len)))
+              (vw1 (clampi vw 240 4096)) (dark? (not (fx= dark 0)))
+              (lims (lim/browser-clamp-limits (lim/browser-default-limits)))
+              (ldoc0 (lh/legacy-parse-html-forgiving raw-html lims))
+              (ldoc (lh/make-legacydoc (lh/legacydoc-title ldoc0) (lh/legacydoc-root ldoc0) nil nil nil nil
+                                       (lh/legacydoc-raw-doc ldoc0)))
+              (rs (match (lh/legacy-lower-to-aml-doc ldoc vw1 dark? lims)
+                    ((res/Ok adoc) (rdr/reader-extract-aml adoc dark? lims))
+                    ((res/Err _) (rdr/make-readersummary ttl0 0 0 0 0
+                                    "(aml 1 (head (title \"Reader\")) (view (page :style reader (p \"No readable content.\"))))"))))
+              (aml (rdr/readersummary-aml-src rs))
+              (vpos (string-find aml "(page :style reader " 0))
+              (body (if (fx< vpos 0) "<p>No readable article content found.</p>"
+                      (rdr-aml-to-html aml (fx+ vpos 20) (len aml) (strbuf-new 512))))
+              (bg (if dark? "#0e1116" "#fafafa")) (fg (if dark? "#e6edf3" "#1f2328"))
+              (muted (if dark? "#8b949e" "#57606a")) (cbg (if dark? "#161b22" "#eef1f5"))
+              (wc (rdr/readersummary-word-count rs)) (sec (rdr/readersummary-est-read-sec rs))
+              (mins (if (fx> sec 0) (ws/imax 1 (fx/ (fx+ sec 59) 60)) 0))
+              (rt (rdr/readersummary-title rs))
+              (ttl (esc-html-go rt 0 (len rt) (strbuf-new (fx+ (len rt) 16))))
+              (html (cat "<!DOCTYPE html><html><head><title>" ttl " - Reader</title><style>"
+                         "body{background:" bg ";color:" fg ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}"
+                         ".meta{color:" muted ";font-size:13px;margin-bottom:20px;}pre{background:" cbg ";padding:12px;border-radius:6px;}"
+                         "</style></head><body><article><h1>" ttl "</h1><p class=\"meta\">"
+                         (str wc) " words | " (str (ws/imax 1 mins)) " min read</p>" body "</article></body></html>")))
+         (write-out (cat "{\"ok\":true,\"title\":\"" (wmc/web-json-escape rt)
+                         "\",\"word_count\":" (str wc) ",\"est_read_sec\":" (str sec)
+                         ",\"est_read_min\":" (str mins)
+                         ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
+                         ",\"para_count\":" (str (rdr/readersummary-para-count rs))
+                         ",\"aml\":\"" (wmc/web-json-escape aml)
+                         "\",\"html\":\"" (wmc/web-json-escape html) "\"}")
+                    out-buf out-cap))))))
+
+;; Extract integer/string fields from parsed JSON map for BM25 Omnibox docs.
+(def- json-bool-or ((m any) (k str) (def-v bool)) -> bool
+  (if (and (mapp m) (has m k)) (if (get m k) t nil) def-v))
+
+(def- json-int-or ((m any) (k str) (def-v i64)) -> i64
+  (let ((v (get-or m k nil))) (cond ((fixnump v) v) ((f64p v) (int v)) (t def-v))))
+(def- json-str-or ((m any) (k str) (def-v str)) -> str
+  (let ((v (get-or m k nil))) (if (stringp v) v def-v)))
+
+(def- parse-omnibox-docs ((arr any) (i i64) (n i64) (acc (list omni/OmniboxDoc))) -> (list omni/OmniboxDoc)
+  (if (or (fx>= i n) (fx>= i (omni/OMNIBOX-MAX-DOCS))) (reverse acc)
+    (let ((it (at arr i)))
+      (if (not (mapp it)) (parse-omnibox-docs arr (fx+ i 1) n acc)
+        (let* ((id0 (json-int-or it "id" (fx+ i 1))) (id (if (fx< id0 1) (fx+ i 1) id0))
+               (kind (json-str-or it "kind" "history")) (url (json-str-or it "url" ""))
+               (title (json-str-or it "title" "")) (vis0 (json-int-or it "visits" 1))
+               (vis (if (fx< vis0 0) 0 vis0)))
+          (parse-omnibox-docs arr (fx+ i 1) n
+            (if (and (fx> (len url) 0) (or (equal kind "bookmark") (equal kind "history") (equal kind "tab")))
+              (cons (omni/make-omniboxdoc id kind url title vis) acc) acc)))))))
+
+;; Pure BM25 Omnibox search over bookmarks/history/tabs JSON array (moved off cold boot in Diet Wave 5).
+(def browser-omnibox-search-json ((docs-ptr any) (docs-len i64) (q-ptr any) (q-len i64)
+                                  (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< docs-len 2) (fx> docs-len 2097152) (ffi-ptr-null? docs-ptr)
+         (fx< q-len 0) (fx> q-len 256) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))
+         (fx< out-cap 0)) -1)
+    ((fx= q-len 0) (write-out "[]" out-ptr out-cap))
+    (t
+     (with-arena
+       (let* ((raw (ffi-read-str docs-ptr docs-len)) (q (ffi-read-str q-ptr q-len)) (pr (json/parse raw)))
+         (if (or (not (car pr)) (not (vecp (cdr pr)))) (write-out "[]" out-ptr out-cap)
+           (let ((docs (parse-omnibox-docs (cdr pr) 0 (len (cdr pr)) nil)))
+             (if (null docs) (write-out "[]" out-ptr out-cap)
+               (match (omni/omnibox-index-build docs)
+                 ((res/Err _) (write-out "[]" out-ptr out-cap))
+                 ((res/Ok idx)
+                  (match (omni/omnibox-search-json idx q 12)
+                    ((res/Err _) (write-out "[]" out-ptr out-cap))
+                    ((res/Ok res-pr) (write-out (car res-pr) out-ptr out-cap)))))))))))))
+
+;; AML Studio HiDPI helpers (identical layout/atlas/click metrics to Full once `browser_media_load_font` is called).
+(def- session-state-i64 ((s sess/BrowserSession)) -> i64
+  (let ((vst (sess/browsersession-vm-state s)))
+    (if (or (null vst) (fx<= (len (vm/vmstate-fields vst)) 0)) 0
+      (match (at (vm/vmstate-fields vst) 0) ((vm/VI64 v) v) (_ 0)))))
+
+(def- restore-session ((s sess/BrowserSession) (state-n i64) (scroll-px i64)) -> sess/BrowserSession
+  (let* ((s1 (if (fx= state-n 0) s (match (sess/session-set-input-i64 s 0 state-n) ((res/Ok x) x) ((res/Err _) s))))
+         (dy (clampi scroll-px 0 4194304)))
+    (if (fx= dy 0) s1 (match (sess/session-scroll s1 dy) ((res/Ok x) x) ((res/Err _) s1)))))
+
+;; Exact same DPR cap as `browser_wasm_web.aln` and `browser_demo.mjs` (`clamp(16..48)`, then `min(d0, 40960/vw, 25600/vh)` floor `8`).
+(def- eff-dpr-q4 ((vw i64) (vh i64) (dpr-q4 i64)) -> i64
+  (let* ((d0 (clampi dpr-q4 16 48))
+         (dw (fx/ 40960 (if (fx> vw 1) vw 1)))
+         (dh (fx/ 25600 (if (fx> vh 1) vh 1)))
+         (d1 (if (fx< d0 dw) d0 dw))
+         (d2 (if (fx< d1 dh) d1 dh)))
+    (if (fx> d2 8) d2 8)))
+
+(def- phys-dims ((vw i64) (vh i64) (dq i64)) -> (pair i64 i64)
+  (cons (vs/sec-wasm-viewport-dim-clamp (clampi vw 1 4096) dq 1 2560)
+        (vs/sec-wasm-viewport-dim-clamp (clampi vh 1 4096) dq 1 1600)))
+
+(def- aml-bg ((dark i64)) -> i64
+  (ga/themepalette-bg (if (fx= dark 0) (ga/theme-light) (ga/theme-dark))))
+
+(def- aml-hidpi-session ((src str) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont))
+                         (state-n i64) (scroll-phys i64)) -> (? sess/BrowserSession)
+  (let ((s0 (sess/session-set-font (sess/session-new pw ph bg (sv/audit-default-policy)) font)))
+    (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
+      ((res/Err _) nil) ((res/Ok s1) (restore-session s1 state-n scroll-phys)))))
+
+(def- overlay-dirty-tiles! ((buf !u8-vec) (w i64) (h i64) (mask i64) (tx i64) (ty i64)
+                            (nx i64) (ny i64) (idx i64)) -> !u8-vec
+  (cond
+    ((fx>= ty ny) buf)
+    ((fx>= tx nx) (overlay-dirty-tiles! buf w h mask 0 (fx+ ty 1) nx ny idx))
+    ((or (fx>= idx 30) (fx= (fxand (fxshr mask idx) 1) 0))
+     (overlay-dirty-tiles! buf w h mask (fx+ tx 1) ty nx ny (fx+ idx 1)))
+    (t
+     (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
+            (x1 (let ((v (fx+ x0 256))) (if (fx< v w) v w)))
+            (y1 (let ((v (fx+ y0 256))) (if (fx< v h) v h)))
+            (rc (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl (fx- x1 x0) 4) (fxshl (fx- y1 y0) 4)))
+            (vp (lay/make-rectq4 0 0 (fxshl w 4) (fxshl h 4)))
+            (cmds (list (pt/DFillRect rc 1072693312) (pt/DStrokeRect rc 48 1072693503)))
+            (fr (pt/make-validatedframe "ov" 1 1 vp cmds nil))
+            ((b1 !u8-vec) (pt/compositor-paint-overlay-buf! buf fr w h nil (map) (lim/browser-default-limits))))
+       (overlay-dirty-tiles! b1 w h mask (fx+ tx 1) ty nx ny (fx+ idx 1))))))
+
+;; Render an interactive `.aml` page at native HiDPI physical resolution in lazy Media module.
+(def browser-render-aml-hidpi-rgba ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
+                                    (dpr-q4 i64) (dark i64) (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
+    (t
+     (let* ((dq (eff-dpr-q4 vw vh dpr-q4)) (wh (phys-dims vw vh dq))
+            (pw (car wh)) (ph (cdr wh)) (need (fx* (fx* pw ph) 4)) (st (bm-state)))
+       (if (or (ffi-ptr-null? out-buf) (fx< out-cap need)) (fx- -1 need)
+         (with-arena
+           (let* ((bg (aml-bg dark)) (font (bmstate-f0 st))
+                  (s (aml-hidpi-session (ffi-read-str src-ptr src-len) pw ph bg font state-n
+                       (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16))))
+             (if (null s) -1
+               (let ((fr (sess/browsersession-frame s)))
+                 (if (null fr) -1
+                   (let* (((b0 !u8-vec) (r/buf-make pw ph))
+                          ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font (bmstate-a0 st)
+                                          (sess/browsersession-bitmaps s) (lim/browser-default-limits)))
+                          ((b2 !u8-vec) (if (fx> dirty-mask 0)
+                                          (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
+                                            (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0) b1)))
+                     (ffi-write-bytes out-buf out-cap b2) need)))))))))))
+
+;; Dispatch a click (CSS px) on the HiDPI AML layout in lazy Media module.
+(def browser-aml-hidpi-click-json ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
+                                   (dpr-q4 i64) (x-px i64) (y-px i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
+    (t
+     (with-arena
+       (let* ((dq (eff-dpr-q4 vw vh dpr-q4)) (wh (phys-dims vw vh dq))
+              (s0 (aml-hidpi-session (ffi-read-str src-ptr src-len) (car wh) (cdr wh) 0 (bmstate-f0 (bm-state)) state-n
+                    (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16))))
+         (if (null s0) (write-out "{\"ok\":false,\"error\":\"AML load failed\"}" out-buf out-cap)
+           (match (sess/session-click s0 (fx/ (fx* (clampi x-px -65536 65536) dq) 16)
+                                         (fx/ (fx* (clampi y-px -65536 65536) dq) 16))
+             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+             ((res/Ok s1) (write-out (cat "{\"ok\":true,\"state_n\":" (str (session-state-i64 s1))
+                                          ",\"nav_url\":" (json/quote-str (sess/browsersession-last-nav-url s1)) "}")
+                                     out-buf out-cap)))))))))
+
+(export-c "browser_media_load_font" browser-media-load-font
+  ((slot i64) (ptr c-ptr) (n i64)) -> i64)
+
+(export-c "browser_media_reader_mode_json" browser-media-reader-mode-json
+  ((html-ptr c-ptr) (html-len i64) (title-ptr c-ptr) (title-len i64) (vw i64) (dark i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_omnibox_search_json" browser-omnibox-search-json
+  ((docs-ptr c-ptr) (docs-len i64) (q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_audit_aml_json" browser-audit-aml-json
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_find_in_page_json" browser-find-in-page-json
+  ((in-ptr c-ptr) (in-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_render_aml_hidpi_rgba" browser-render-aml-hidpi-rgba
+  ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (dark i64)
+   (dirty-mask i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_aml_hidpi_click_json" browser-aml-hidpi-click-json
+  ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64)
+   (x-px i64) (y-px i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; Validate WAV/FLAC PCM metadata & power-of-two ring alignment through verified `web_audio_rt`.
+(def browser-audio-validate-pcm-json ((enc-bytes i64) (rate i64) (channels i64) (frames i64)
+                                      (block-pow2 i64) (ring-cap i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (write-out (audrt/audio-rt-validate-json enc-bytes rate channels frames block-pow2 ring-cap)
+                 out-buf out-cap))))
+
+;; Run a deterministic two-replica V15 3-table ADMC v2 Merkle sync convergence demo and return snapshot JSON.
+(def browser-sync-admc-demo-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (match (bsync/browser-sync-new-v2 1 nil)
+        ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+        ((res/Ok r1a)
+         (match (bsync/browser-sync-new-v2 2 nil)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok r2a)
+            (match (bsync/browser-sync-create-group r1a 77)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+              ((res/Ok r1b)
+               (match (bsync/browser-sync-join-group r2a 77)
+                 ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                 ((res/Ok r2b)
+                  (match (bsync/browser-sync-confirm-group r1b)
+                    ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                    ((res/Ok r1c)
+                     (match (bsync/browser-sync-confirm-group r2b)
+                       ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                       ((res/Ok r2c)
+                        (match (bsync/browser-sync-upsert-reading-item r1c 1 "https://alienlang.org/v15" "AlienBrowser V15" "Sub-750 KiB Wasm32" 1000)
+                          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                          ((res/Ok r1d)
+                           (match (bsync/browser-sync-step-admc-one r2c r1d 1005 t)
+                             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                             ((res/Ok sr)
+                              (write-out (bsync/browser-sync-export-snapshot-json (bsync/browsersyncstepresult-requester sr))
+                                         out-buf out-cap))))))))))))))))))))
+
+(export-c "browser_audio_validate_pcm_json" browser-audio-validate-pcm-json
+  ((enc-bytes i64) (rate i64) (channels i64) (frames i64) (block-pow2 i64) (ring-cap i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_sync_admc_demo_json" browser-sync-admc-demo-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
