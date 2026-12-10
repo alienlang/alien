@@ -126,7 +126,9 @@ async function testProtocolNegativesAndReuse(forceMod) {
   assert(e.ampk_metal_active_profile(0) === 0, 'ampk_metal_active_profile(NULL) == NONE');
   op = writeOptsRaw(rt, CEIL, { metalProfilePolicy: 2 });
   assert(e.ampk_wasm_open_begin(stage, 1152, BigInt(llamaBytes.length), op, rp, gp, ep) === 1, 'policy=2 begin -> ARG');
+  assert(e.ampk_wasm_open_begin(stage, 1152, 0n, op, rp, gp, ep) === 1, 'policy=2 begin size=0 -> ARG (before size check)');
   assert(e.ampk_wasm_budget_prefix(stage, 1152, BigInt(llamaBytes.length), op, ctl + 128, ep) === 1, 'policy=2 budget -> ARG');
+  assert(e.ampk_wasm_budget_prefix(stage, 0, 0n, op, ctl + 128, ep) === 1, 'policy=2 budget bad prefix/size -> ARG first');
   await expectCode(() => rt.budgetPrefix(llamaBytes.subarray(0, 1152), llamaBytes.length, { memoryCeiling: CEIL, metalProfilePolicy: 2 }),
     1, 'JS budgetPrefix policy=2 -> ARG');
   await expectCode(() => rt.open(llamaBytes, { memoryCeiling: CEIL, metalProfilePolicy: -1 }),
