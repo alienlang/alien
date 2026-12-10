@@ -1378,7 +1378,7 @@
       (let* ((aost1 (sha256 (bc/bpk-aost1-encode (demo-set ks 1 pin)))) (keys (prep (demo-set ks 1 pin)))
              (rs (list (test-anchors v ks) (test-payloads v p) (test-afs-fixtures v) (test-parity (parity-sizes))
                        (test-manifests v p) (test-release-sig v ks keys) (test-key-validation ks pin) (test-rotation v ks pin)
-                       (test-slot v p ks) (test-measurement v p aost1) (test-keys v aost1) (test-fresh v) (test-records aost1)
+                       (test-slot v p ks) (test-measurement v p aost1) (test-keys v aost1) (test-kdf-zeroize) (test-fresh v) (test-records aost1)
                        (test-aosa1-negatives v) (test-aosi1-negatives v) (test-aosu1-negatives v ks keys) (test-aost1-negatives v ks pin) (test-sweeps v ks pin)
                        (test-admissible v p ks) (test-tool root v p ks pin) (test-baselines root v p ks))))
         (if (all-p rs)
@@ -1388,6 +1388,26 @@
 ;; ---------------------------------------------------------------------------
 ;; 8. tools/scripts/alien-pkg.aln end to end
 ;; ---------------------------------------------------------------------------
+
+;; Verify CS-4/CS-7 pure secret word-buffer round-trip/zeroization & non-empty bpk-blob-check invalid-chunk bounds.
+(def- test-kdf-zeroize () -> bool !io
+  (let* ((raw (sha256 "CS4-SECRET-WIPE-SALT"))
+         (w0 (kd/bpk-kdf-secret-from-bytes raw))
+         (nz (not (kd/bpk-kdf-words-zero-p w0)))
+         (rt (kd/bpk-kdf-secret-to-bytes w0))
+         ((w1 !i64-vec) (kd/bpk-kdf-secret-from-bytes raw))
+         (wz (kd/bpk-kdf-zero-words! w1))
+         (zr (kd/bpk-kdf-words-zero-p wz))
+         (rtz (kd/bpk-kdf-secret-to-bytes wz))
+         (bad (kd/bpk-kdf-secret-from-bytes "short"))
+         (b-neg (bb/bpk-blob-check "nonempty-payload" (bc/bpk-zero32) -16))
+         (b-cid (bb/bpk-blob-check "nonempty-payload" "short" 4096)))
+    (all-p
+     (list (chk (and nz (res/ok-p rt) (equal (res/ok-val rt) raw)) "kdf secret word-buffer round-trip preserves 32 bytes" t)
+           (chk (and zr (res/ok-p rtz) (equal (res/ok-val rtz) (bc/bpk-zero32))) "kdf-zero-words! overwrites all 8 words" t)
+           (chk (and (fx= (len bad) 0) (not (kd/bpk-kdf-words-zero-p bad)) (res/err-p (kd/bpk-kdf-secret-to-bytes bad))) "kdf secret word-buffer rejects wrong length and empty words-zero-p" t)
+           (chk (and (res/err-p b-neg) (s/starts-with (res/err-err b-neg) "ERR_CORRUPT")) "bpk-blob-check fails closed on negative chunk for nonempty blob" t)
+           (chk (and (res/err-p b-cid) (s/starts-with (res/err-err b-cid) "ERR_CORRUPT")) "bpk-blob-check fails closed on short CID for nonempty blob" t)))))
 
 ;; Run alien-pkg with args; returns (status . stdout and stderr).
 (def- pkg ((root str) (args (list str))) -> (pair i64 str) !exec

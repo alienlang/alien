@@ -958,12 +958,9 @@
                   (t (let ((dsk-r (bk/bpk-kdf-derive cdi (bk/bpk-kdf-dom-dsk (bc/wipesalt-salt (res/ok-val d-ws)) (hwstate-wipe-epoch hw)))))
                        (if (res/err-p dsk-r) (cons (cons (car rt2) (be/beres-state r-sd)) (res/Err (res/err-err dsk-r)))
                          (let ((sp (bc/bpk-secret-page-encode
-                                     (list (bc/make-secretentry (bc/BPK-SEC-CDI) cdi)
-                                           (bc/make-secretentry (bc/BPK-SEC-SVENDOR) (res/ok-val sv-r))
-                                           (bc/make-secretentry (bc/BPK-SEC-SREC) (res/ok-val sr-r))
-                                           (bc/make-secretentry (bc/BPK-SEC-BIND) (res/ok-val sb-r))
-                                           (bc/make-secretentry (bc/BPK-SEC-DSK) (res/ok-val dsk-r))
-                                           (bc/make-secretentry (bc/BPK-SEC-STAGE1-SEED) (be/beres-bytes r-sd))))))
+                                     (list (bc/make-secretentry (bc/BPK-SEC-CDI) cdi) (bc/make-secretentry (bc/BPK-SEC-SVENDOR) (res/ok-val sv-r))
+                                           (bc/make-secretentry (bc/BPK-SEC-SREC) (res/ok-val sr-r)) (bc/make-secretentry (bc/BPK-SEC-BIND) (res/ok-val sb-r))
+                                           (bc/make-secretentry (bc/BPK-SEC-DSK) (res/ok-val dsk-r)) (bc/make-secretentry (bc/BPK-SEC-STAGE1-SEED) (be/beres-bytes r-sd))))))
                            (if (res/err-p sp) (cons (cons (car rt2) (be/beres-state r-sd)) (res/Err (res/err-err sp)))
                              (cons (cons (car rt2) (be/beres-state r-sd)) (res/Ok (cons (res/ok-val sp) (list 1 2 3 4 5 6)))))))))))))))))
   ;; Section 6.2 Step 1 EMPTY TPM path: preflight (ELF64+pages+SysBundles), 16B nonce, confirm, provision, close/sweep/retire.

@@ -2257,7 +2257,60 @@
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Run all 24 bpk-5 conformance & adversarial test groups.
+;; Group 25 (M1): O((V+E) log V) Kahn topological sort regressions (unsorted, duplicate dom_id, missing req, self-loop, diamond, 64-svc DAG).
+(def- mk-m1-64-svcs ((k i64) (acc (list ini/InitSvc))) -> (list ini/InitSvc)
+  (if (fx>= k 64) (reverse acc)
+    (let* ((dom (fx+ 3 k))
+           (reqs (cond ((fx= k 0) nil) ((fx= k 1) (list 3)) (t (list (fx+ 3 (fx/ k 2)) (fx- dom 1)))))
+           (sv (ini/make-initsvc dom (cat "s" (str dom)) (cat "example.alienos.s" (str dom)) 1 0 0 3 60000 100 1000 5000 10000 63 16 16 reqs)))
+      (mk-m1-64-svcs (fx+ k 1) (cons sv acc)))))
+
+;; Verify xs equals exact ascending integer sequence [start .. start+cnt-1].
+(def- exact-seq-p ((xs (list i64)) (start i64) (cnt i64)) -> bool
+  (cond
+    ((fx<= cnt 0) (null xs))
+    ((or (null xs) (not (fx= (car xs) start))) nil)
+    (t (exact-seq-p (cdr xs) (fx+ start 1) (fx- cnt 1)))))
+
+(def- test-i8n-kahn-opt () -> bool !io
+  (let* ((mk (lambda ((d i64) (rs (list i64))) -> ini/InitSvc
+               (ini/make-initsvc d (cat "d" (str d)) (cat "example.alienos.d" (str d)) 1 0 0 3 60000 100 1000 5000 10000 63 16 16 rs)))
+         ;; Empty & singleton graphs
+         (emp (ini/init-topo-order nil))
+         (sng (ini/init-topo-order (list (funcall mk 42 nil))))
+         ;; Unsorted diamond with tie-breaking: 10 requires 5 & 7; 5 and 7 require 3 -> [3, 5, 7, 10]
+         (uns (ini/init-topo-order (list (funcall mk 10 (list 7 5)) (funcall mk 7 (list 3)) (funcall mk 3 nil) (funcall mk 5 (list 3)))))
+         ;; Wide ready set (8 initially ready -> sift-down with both children!) + newly released smaller ID sifting past larger IDs
+         ;; Ready initially: 10, 12, 14, 16, 18, 20, 22, 24; 10 unlocks 4 & 6; 12 unlocks 5; 14 unlocks 2 -> [10, 4, 6, 12, 5, 14, 2, 16, 18, 20, 22, 24]
+         (wide (ini/init-topo-order
+                 (list (funcall mk 24 nil) (funcall mk 2 (list 14)) (funcall mk 18 nil) (funcall mk 5 (list 12))
+                       (funcall mk 14 nil) (funcall mk 22 nil) (funcall mk 6 (list 10)) (funcall mk 10 nil)
+                       (funcall mk 20 nil) (funcall mk 4 (list 10)) (funcall mk 16 nil) (funcall mk 12 nil))))
+         ;; Duplicate requirement entries in requires list (list 3 3)
+         (dupr (ini/init-topo-order (list (funcall mk 5 (list 3 3)) (funcall mk 3 nil))))
+         ;; Duplicate dom_id must be refused
+         (dup (ini/init-topo-order (list (funcall mk 3 nil) (funcall mk 3 nil))))
+         ;; Missing requirement must be refused
+         (mis (ini/init-topo-order (list (funcall mk 3 (list 99)))))
+         ;; Self-loop must be refused
+         (slf (ini/init-topo-order (list (funcall mk 3 (list 3)))))
+         ;; 2-cycle must be refused
+         (cyc (ini/init-topo-order (list (funcall mk 3 (list 4)) (funcall mk 4 (list 3)))))
+         ;; 64-service DAG must produce exact element-by-element ascending order 3..66
+         (s64 (ini/init-topo-order (mk-m1-64-svcs 0 nil)))
+         (s64-ok (and (res/ok-p s64) (exact-seq-p (res/ok-val s64) 3 64))))
+    (and (chk (and (res/ok-p emp) (null (res/ok-val emp))) "M1 Kahn empty graph" t)
+         (chk (and (res/ok-p sng) (equal (res/ok-val sng) (list 42))) "M1 Kahn singleton graph" t)
+         (chk (and (res/ok-p uns) (equal (res/ok-val uns) (list 3 5 7 10))) "M1 Kahn unsorted diamond tie-break" t)
+         (chk (and (res/ok-p wide) (equal (res/ok-val wide) (list 10 4 6 12 5 14 2 16 18 20 22 24))) "M1 Kahn wide heap sift-up & sift-down" t)
+         (chk (and (res/ok-p dupr) (equal (res/ok-val dupr) (list 3 5))) "M1 Kahn duplicate requires edge" t)
+         (chk (res/err-p dup) "M1 Kahn rejects duplicate dom_id" t)
+         (chk (res/err-p mis) "M1 Kahn rejects missing requirement" t)
+         (chk (res/err-p slf) "M1 Kahn rejects self-loop" t)
+         (chk (res/err-p cyc) "M1 Kahn rejects 2-cycle" t)
+         (chk s64-ok "M1 Kahn 64-service DAG exact element-by-element order" t))))
+
+;; Run all 25 bpk-5/M1 conformance & adversarial test groups.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((ok t)
          (ok (and (test-i1a-supervisor) ok))
@@ -2283,7 +2336,8 @@
          (ok (and (test-i8j-r13-regressions) ok))
          (ok (and (test-i8k-r15-regressions) ok))
          (ok (and (test-i8l-hardening) ok))
-         (ok (and (test-i8m-guard-pins) ok)))
+         (ok (and (test-i8m-guard-pins) ok))
+         (ok (and (test-i8n-kahn-opt) ok)))
     (if ok
-        (progn (print "[PASS] run_os_init_test: all 24 bpk-5 groups (os_boot_policy companions, os_init, os_init_pkg X19-M13/X19-M7/ELF64/resources/commit, alien-pkg CLI)") 0)
+        (progn (print "[PASS] run_os_init_test: all 25 bpk-5/M1 groups (os_boot_policy companions, os_init, os_init_pkg X19-M13/X19-M7/ELF64/resources/commit, alien-pkg CLI)") 0)
       (progn (print-err "[FAIL] run_os_init_test: one or more checks failed") 1))))

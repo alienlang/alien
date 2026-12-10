@@ -19,17 +19,39 @@
   (struct BlobState
     (cid str) (chunk i64) (size i64) (fed i64) (levels (list (list str))))
 
-  ;; The CID of one leaf chunk.
+  ;; The CID of one leaf chunk (single !strbuf allocation, zero intermediate cat copies).
   (def bpk-blob-leaf ((chunk str)) -> str
-    (sha256 (cat "AOSB1" (bc/bpk-u8 0) (bc/bpk-u64 (len chunk)) chunk)))
+    (let* ((clen (len chunk))
+           ((sb !strbuf) (strbuf-new (fx+ 14 clen)))
+           ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-u64! sb clen))
+           ((sb !strbuf) (strbuf-push-str! sb chunk)))
+      (sha256 (strbuf-to-str sb))))
+
+  ;; The CID of one leaf slice data[off..end) without allocating an intermediate substring.
+  (def- leaf-slice-cid ((data str) (off i64) (end i64)) -> str
+    (let* ((clen (fx- end off))
+           ((sb !strbuf) (strbuf-new (fx+ 14 clen)))
+           ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-u64! sb clen))
+           ((sb !strbuf) (strbuf-push-slice! sb data off end)))
+      (sha256 (strbuf-to-str sb))))
+
+  ;; Append every child CID into !strbuf without intermediate string concatenations.
+  (def- push-cids ((xs (list str)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-cids (cdr xs) (strbuf-push-str! sb (car xs)))))
 
   ;; The CID of one node over 2..64 child CIDs given in order.
   (def bpk-blob-node ((children (list str))) -> str
-    (sha256 (cat "AOSB1" (bc/bpk-u8 1) (bc/bpk-u32 (len children)) (join children ""))))
-
-  ;; Concatenate strings.
-  (def- join ((xs (list str)) (acc str)) -> str
-    (if (null xs) acc (join (cdr xs) (cat acc (car xs)))))
+    (let* ((k (len children))
+           ((sb !strbuf) (strbuf-new (fx+ 10 (fx* k 32))))
+           ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
+           ((sb !strbuf) (strbuf-push-byte! sb 1))
+           ((sb !strbuf) (strbuf-push-u32! sb k))
+           ((sb !strbuf) (push-cids children sb)))
+      (sha256 (strbuf-to-str sb))))
 
   ;; The CID of a whole in-memory blob ("" for an invalid chunk size).
   (def bpk-blob-cid ((data str) (chunk i64)) -> str
@@ -39,13 +61,27 @@
       (t (let ((st (feed-all (bpk-blob-new "" chunk (len data)) data 0)))
            (if (res/ok-p st) (root-of (res/ok-val st)) "")))))
 
-  ;; Feed every chunk of data from offset off.
+  ;; Feed a pre-validated chunk length and leaf CID into BlobState (caller already validated state and chunk bounds).
+  (def- push-leaf-cid ((st BlobState) (fed i64) (lcid str)) -> (res/Result BlobState str)
+    (let ((lv (push-level (blobstate-levels st) 0 lcid)))
+      (if (null lv)
+          (bc/bpk-corrupt "blob deeper than 4 levels")
+        (res/Ok (make-blobstate (blobstate-cid st) (blobstate-chunk st) (blobstate-size st) fed lv)))))
+
+  ;; Feed every chunk of data from offset off without intermediate sub-string copies (validates state before slicing).
   (def- feed-all ((st BlobState) (data str) (off i64)) -> (res/Result BlobState str)
-    (if (and (fx>= off (len data)) (fx> (blobstate-fed st) 0))
-        (res/Ok st)
-      (let* ((end (if (fx> (fx+ off (blobstate-chunk st)) (len data)) (len data) (fx+ off (blobstate-chunk st))))
-             (r (bpk-blob-feed st (sub data off end))))
-        (if (or (res/err-p r) (fx>= end (len data))) r (feed-all (res/ok-val r) data end)))))
+    (cond
+      ((not (state-ok-p st)) (bc/bpk-corrupt "blob verifier state"))
+      ((and (fx>= off (len data)) (fx> (blobstate-fed st) 0)) (res/Ok st))
+      (t (let* ((cs (blobstate-chunk st))
+                (end (if (fx> (fx+ off cs) (len data)) (len data) (fx+ off cs)))
+                (clen (fx- end off))
+                (fed (fx+ (blobstate-fed st) clen))
+                (r (cond
+                     ((fx> fed (blobstate-size st)) (bc/bpk-corrupt "blob longer than its declared size"))
+                     ((and (fx= clen 0) (fx> (blobstate-size st) 0)) (bc/bpk-corrupt "empty chunk"))
+                     (t (push-leaf-cid st fed (leaf-slice-cid data off end))))))
+           (if (or (res/err-p r) (fx>= end (len data))) r (feed-all (res/ok-val r) data end))))))
 
   ;; A fresh verifier for a blob of size bytes in chunk-size leaves whose CID must equal cid (levels 0..3 hold
   ;; up to 64 pending CIDs each; level 4 holds only the root of a full 64^4-leaf tree).
@@ -82,10 +118,7 @@
         ((fx> (len chunk) (blobstate-chunk st)) (bc/bpk-corrupt "blob chunk longer than chunk_size"))
         ((and (not last) (not (fx= (len chunk) (blobstate-chunk st)))) (bc/bpk-corrupt "blob chunk length"))
         ((and (fx= (len chunk) 0) (fx> (blobstate-size st) 0)) (bc/bpk-corrupt "empty chunk"))
-        (t (let ((lv (push-level (blobstate-levels st) 0 (bpk-blob-leaf chunk))))
-             (if (null lv)
-                 (bc/bpk-corrupt "blob deeper than 4 levels")
-               (res/Ok (make-blobstate (blobstate-cid st) (blobstate-chunk st) (blobstate-size st) fed lv))))))))
+        (t (push-leaf-cid st fed (bpk-blob-leaf chunk))))))
 
   ;; A verifier state is usable: a valid chunk size, a 32-byte expected CID (or "" for CID computation) and a size
   ;; of at most 64^4 chunks.
@@ -133,9 +166,10 @@
         ((equal root (blobstate-cid st)) (res/Ok t))
         (t (bc/bpk-corrupt "blob CID mismatch")))))
 
-  ;; Verify an in-memory blob against its CID.
+  ;; Verify an in-memory blob against its CID (validates chunk size and 32-byte CID before slicing).
   (def bpk-blob-check ((data str) (cid str) (chunk i64)) -> (res/Result bool str)
-    (if (fx= (len data) 0)
-        (bpk-blob-finish (bpk-blob-new cid chunk 0))
-      (let ((st (feed-all (bpk-blob-new cid chunk (len data)) data 0)))
-        (if (res/err-p st) (res/Err (res/err-err st)) (bpk-blob-finish (res/ok-val st)))))))
+    (cond
+      ((or (not (chunk-ok-p chunk)) (not (fx= (len cid) 32))) (bc/bpk-corrupt "blob verifier state"))
+      ((fx= (len data) 0) (bpk-blob-finish (bpk-blob-new cid chunk 0)))
+      (t (let ((st (feed-all (bpk-blob-new cid chunk (len data)) data 0)))
+           (if (res/err-p st) (res/Err (res/err-err st)) (bpk-blob-finish (res/ok-val st))))))))
