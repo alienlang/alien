@@ -1806,6 +1806,9 @@
       (run-marker-check repo-dir "MSL-14 2x H100 NV18 (sm_90a) artifact & live parity (JSON audit + GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_2xh100_sm90a_oss_parity_test.aln") nil
         "m15_msl_2xh100_sm90a_oss_parity_test")
+      (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
+        (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil
+        "M15_TP4_OAI_HARDENING_PASS")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
