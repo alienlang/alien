@@ -4,6 +4,7 @@ html, body {
   padding: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   touch-action: none;
   background: #0d1117;
@@ -14,6 +15,9 @@ html, body {
 .shell-root {
   position: fixed;
   inset: 0;
+  height: 100dvh;
+  max-width: 100vw;
+  box-sizing: border-box;
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
   display: flex;
   flex-direction: column;
@@ -146,4 +150,202 @@ html, body {
   height: 100%;
   pointer-events: none;
   z-index: 9999;
+}
+
+/* Interactive SecInspector Attack Lab & AlienBrowser V16 Engine drawers (responsive 390px..1280px). */
+.lab-panel {
+  position: fixed;
+  right: max(10px, env(safe-area-inset-right, 0px));
+  bottom: max(10px, env(safe-area-inset-bottom, 0px));
+  z-index: 60;
+  width: min(460px, calc(100vw - 20px));
+  max-height: calc(100dvh - 88px);
+  box-sizing: border-box;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px;
+  background: rgba(13, 17, 23, 0.97);
+  border: 1px solid #30363d;
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  touch-action: pan-y;
+}
+
+.lab-panel[hidden] {
+  display: none;
+}
+
+.lab-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lab-panel-title {
+  font-size: 13px;
+  color: #f0f6fc;
+}
+
+.lab-panel-desc {
+  margin: 0;
+  color: #8b949e;
+  font-size: 12px;
+}
+
+.lab-close-btn,
+.lab-btn {
+  min-height: 36px;
+  padding: 6px 10px;
+  background: #21262d;
+  color: #f0f6fc;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lab-close-btn {
+  text-align: center;
+  flex: 0 0 auto;
+}
+
+.lab-btn:hover:not(:disabled),
+.lab-close-btn:hover {
+  background: #30363d;
+}
+
+.lab-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.lab-btn-primary {
+  background: #1f4b82;
+  border-color: #388bfd;
+  text-align: center;
+  font-weight: 600;
+}
+
+.lab-btn-attack {
+  flex: 1 1 auto;
+}
+
+.lab-summary-banner {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #30363d;
+  background: #161b22;
+  color: #c9d1d9;
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.lab-summary-pass {
+  border-color: #2ea043;
+  background: #13261d;
+  color: #7ee787;
+}
+
+.lab-summary-warn {
+  border-color: #d29922;
+  background: #2b2111;
+  color: #ffd33d;
+}
+
+.lab-scenario-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lab-scenario-card {
+  padding: 8px;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  background: #161b22;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lab-scenario-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.lab-badge {
+  padding: 3px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.lab-badge-idle {
+  background: #21262d;
+  color: #8b949e;
+  border: 1px solid #30363d;
+}
+
+.lab-badge-pass {
+  background: #13261d;
+  color: #7ee787;
+  border: 1px solid #2ea043;
+}
+
+.lab-badge-warn {
+  background: #3d1d1d;
+  color: #ff7b72;
+  border: 1px solid #f85149;
+}
+
+.lab-scenario-detail {
+  color: #8b949e;
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.v16-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.v16-render-canvas {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  background: #0d1117;
+}
+
+@media (max-width: 520px) {
+  .shell-bar {
+    font-size: 12px;
+    padding: 5px 6px;
+  }
+  .ctrl-btn,
+  .pass-input {
+    min-height: 36px;
+    font-size: 12px;
+    padding: 5px 8px;
+  }
+  .lab-panel {
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: max(8px, env(safe-area-inset-right, 0px));
+    width: auto;
+    max-height: calc(100dvh - 110px);
+  }
 }

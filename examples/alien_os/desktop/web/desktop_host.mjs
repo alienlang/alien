@@ -18,12 +18,16 @@ import {
   decodeFilesTilesViaBridge, captureCameraSnapshotViaBridge, playSpeakerChimeViaBridge,
   ensureCertifiedWorkerViaBridge, refreshViaWorkerViaBridge,
 } from './desktop_media_bridge.mjs';
+import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
+import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
 
 export {
   isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
   clampWindowBounds, computeMaximizeGeom, computeSnapGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl,
   OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob,
+  ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel,
+  V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel,
 };
 
 const TE = new TextEncoder();
@@ -219,6 +223,7 @@ export class DesktopHostShim {
     this.worklet = new WorkletCreditController(1, UI_PCM_WORKLET_CREDITS);
     this.opfs = new OpfsPhotoStore({ readOnly: this.framedRo });
     this.manifest = opts.manifest || null; this.workers = new Map(); this.workerMeta = new Map();
+    this.browserV16 = new AlienBrowserV16Bridge({ manifest: this.manifest });
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
     this._workerScriptBytes = null; this._workerScriptSha256 = '';
     this._workletScriptBytes = null; this._workletScriptSha256 = '';
@@ -325,10 +330,10 @@ export class DesktopHostShim {
   async initBrowserExtras(preloadedManifest = null) {
     if (this.framedRo) this.opfs.setReadOnly(true);
     else await this.opfs.init();
-    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; return; }
-    if (this.manifest && typeof this.manifest === 'object') return;
+    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; this.browserV16.setManifest(preloadedManifest); return; }
+    if (this.manifest && typeof this.manifest === 'object') { this.browserV16.setManifest(this.manifest); return; }
     if (typeof fetch === 'function' && typeof window !== 'undefined') {
-      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); } } catch (_) {}
+      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); this.browserV16.setManifest(this.manifest); } } catch (_) {}
     }
   }
 
@@ -864,6 +869,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           getBrowserUrl: () => shim.browserUrl, getBrowserState: () => shim.getBrowserState(),
           getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
           getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
+          getBrowserV16State: () => shim.browserV16.getState(), runAttackLabAll: () => runAllAttackScenarios(shim),
         };
         if (new URLSearchParams(window.location.search).get('test_harness') === '1') {
           handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
@@ -887,7 +893,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       bindTrusted('btn-launch-files', () => shim.launchApp('alien-files'));
       bindTrusted('btn-launch-pic', () => shim.launchApp('alien-pic'));
       bindTrusted('btn-launch-inspector', () => shim.launchApp('sec-inspector'));
+      const attackPanel = byId('attack-lab-panel'), v16Panel = byId('browser-v16-panel');
+      let attackMounted = false, v16Mounted = false;
+      const syncPanelBtn = (id, open) => { const b = byId(id); if (b) b.setAttribute('aria-expanded', open ? 'true' : 'false'); };
+      bindTrusted('btn-attack-lab', () => {
+        if (!attackPanel) return;
+        if (!shim.locked && !shim.appWindows.has('sec-inspector')) shim.launchApp('sec-inspector');
+        if (!attackMounted) { mountAttackLabPanel(attackPanel, shim, { onClose: () => syncPanelBtn('btn-attack-lab', false) }); attackMounted = true; }
+        const open = attackPanel.hidden;
+        if (v16Panel && open) { v16Panel.hidden = true; syncPanelBtn('btn-browser-v16', false); }
+        attackPanel.hidden = !open; syncPanelBtn('btn-attack-lab', open);
+      });
       bindTrusted('btn-launch-browser', () => shim.launchApp('alien-browser'));
+      bindTrusted('btn-browser-v16', () => {
+        if (!v16Panel) return;
+        if (!shim.locked && !shim.appWindows.has('alien-browser')) shim.launchApp('alien-browser');
+        if (!v16Mounted) { mountBrowserV16Panel(v16Panel, shim, shim.browserV16, { onClose: () => syncPanelBtn('btn-browser-v16', false) }); v16Mounted = true; }
+        const open = v16Panel.hidden;
+        if (attackPanel && open) { attackPanel.hidden = true; syncPanelBtn('btn-attack-lab', false); }
+        v16Panel.hidden = !open; syncPanelBtn('btn-browser-v16', open);
+      });
       bindTrusted('btn-photo-picker', () => { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_photo', 0); });
       bindTrusted('btn-camera', () => { if (shim.camLive) shim.stopCamera(); else { if (!shim.appWindows.has('alien-pic')) shim.launchApp('alien-pic'); shim.openOverlay('consent_cam', 0); } });
       bindTrusted('btn-audio-chime', () => { shim.playSpeakerChime(660, 140); });
