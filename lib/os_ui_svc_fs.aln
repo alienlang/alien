@@ -6,6 +6,7 @@
   (import os_ui_json_lite :as json)
   (import os_access :as acc)
   (import os_consent :as con)
+  (import os_media :as med)
   (import os_ui_svc_state :as svc)
   (import os_ui_svc_io :as svcio)
   (import os_ui_svc_ops :as svcops)
@@ -481,12 +482,17 @@
                 (dfs/os-fs-desktop-rollback dstate dom-id sid (dwm/jm-i64 args "snap_id" 0) now-ms)))
              (t (dfs/make-desktopfsout dstate nil "ERR_NOSYS" op (fsw/FS-OUTCOME-ERR-CLEAN) nil (dfs/desktopfsstate-dirty dstate) (map))))))))
 
-  ;; Commit watchdog gap lock fence when scheduling gap (> 1000 ms) fired during afs_* prelude.
+  ;; Commit watchdog gap lock fence when scheduling gap (> 1000 ms) fired during afs_* prelude,
+  ;; unconditionally revoking all live media permits and clearing cam/mic indicator latches.
   (def- commit-watchdog-fs-fence ((g (map str any)) (sv uisvc/UiServiceState) (kst1 svc/UiKernelState)) -> (map str any)
     (let* ((sa1 (con/os-consent-enter-locking (dwm/kst-sa kst1)))
-           (kst2 (dwm/kst-with-sa kst1 sa1))
-           (sv2 (dwm/bump-all-app-resets (uisvc/os-ui-service-update-kst sv kst2))))
-      (dwm/repaint-fb-now (put (fence-fs-handles (dwm/clear-ov g) nil) "svc" sv2) kst2 t)))
+           (kst2 (dwm/kst-set (dwm/kst-with-sa kst1 sa1) 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst1))))
+           (sv2 (dwm/bump-all-app-resets (uisvc/os-ui-service-update-kst sv kst2)))
+           (g1 (dwm/merge-map (fence-fs-handles (dwm/clear-ov g) nil)
+                              (map "svc" sv2 "cam_live" nil "mic_live" nil
+                                   "req_inds" (dwm/indicator-names (dwm/eff-ind kst2 (med/SENSOR-CAMERA) nil)
+                                                                   (dwm/eff-ind kst2 (med/SENSOR-MIC) nil))))))
+      (dwm/repaint-fb-now g1 kst2 t)))
 
   ;; Execute authenticated host-multiplexed afs_* op with os_ui_session_sm clock & fence enforcement.
   (def exec-app-fs-op ((g (map str any)) (sv uisvc/UiServiceState) (kst0 svc/UiKernelState) (m (map str any))

@@ -231,13 +231,13 @@
         (t 0))
       0))
 
-  ;; Step-1 unlock authorization gate: requires non-framed, non-quarantined, locked (2),
+  ;; Step-1 unlock authorization gate: requires non-framed, non-quarantined, locked (0=NEVER-UNLOCKED or 2=LOCKED),
   ;; and live FS ready (1).
   (def os-ui-ssm-unlock-begin-ok ((framed-ro i64) (quarantined i64) (lock-state i64)
                                   (live-ready i64)) -> i64
     (if (and (fx= framed-ro 0)
              (fx= quarantined 0)
-             (fx= lock-state 2)
+             (or (fx= lock-state 0) (fx= lock-state 2))
              (fx= live-ready 1))
       1
       0))
@@ -329,6 +329,10 @@
   (def os-ui-ssm-sak-barrier-needed ((prev-lock-state i64) (cur-lock-state i64)) -> i64
     (if (and (not (fx= prev-lock-state 3)) (fx= cur-lock-state 3)) 1 0))
 
-  ;; SAK lock state transition: always enters SESSION-LOCKING(3) regardless of prior state.
-  (def os-ui-ssm-sak-next-lock ((framed-ro i64)) -> i64
-    (if (fx= framed-ro 0) 3 3)))
+  ;; SAK lock state transition: when unframed (framed-ro == 0) enters SESSION-LOCKING(3);
+  ;; when framed_ro == 1 preserves an already-locked state (2) and fails closed to 3 otherwise.
+  (def os-ui-ssm-sak-next-lock ((prev-ls i64) (framed-ro i64)) -> i64
+    (cond
+      ((and (fx= framed-ro 1) (fx= prev-ls 2)) 2)
+      ((and (fx>= prev-ls 1) (fx<= prev-ls 4) (fx= framed-ro 0)) 3)
+      (t 3))))
