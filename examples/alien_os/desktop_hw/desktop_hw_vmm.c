@@ -24,6 +24,7 @@
 #define MAX_LOAD_SEGS 32
 
 #define DHW_TPM_NV_MAGIC "AOSTPMN1"
+#define DHW_TPM_ANCHOR_MAGIC "AOSTPMA1"
 #define DHW_TPM_MAX_NV 8
 #define DHW_TPM_MAX_NV_DATA 128
 
@@ -39,6 +40,7 @@ typedef struct {
     const char *kvm_dev;
     const char *floor_file;
     const char *tpm_nv_file;
+    const char *tpm_anchor_file;
     const char *scanout_ppm;
     const char *lock_ppm;
     const char *unlock_ppm;
@@ -48,6 +50,7 @@ typedef struct {
     int timeout_sec;
     int require_floor;
     int require_tpm_nv;
+    int tpm_nv_init;
     InpEvent events[MAX_EVENTS];
     int ev_count;
 } VmmOpts;
@@ -94,7 +97,18 @@ typedef struct {
 } TpmNvImage;
 
 typedef struct {
+    char magic[8];
+    uint32_t version;
+    uint32_t reserved;
+    uint64_t anchor_nv_gen;
+    uint64_t anchor_wctr;
+    uint32_t crc32c;
+    uint32_t crc_pad;
+} TpmAnchorImage;
+
+typedef struct {
     const char *nv_path;
+    const char *anchor_path;
     TpmNvImage nv;
     int started;
     uint32_t loc_assigned;
@@ -367,6 +381,52 @@ static void init_empty_tpm_nv(TpmNvImage *img) {
     img->crc32c = tpm_nv_compute_crc(img);
 }
 
+static uint64_t tpm_nv_get_wctr(const TpmNvImage *img) {
+    for (int i = 0; i < DHW_TPM_MAX_NV; ++i) {
+        if (img->slots[i].used && img->slots[i].handle == DHW_TPM_NV_WCTR_HANDLE &&
+            (img->slots[i].attrs & DHW_TPMA_NV_WRITTEN) != 0u) {
+            return img->slots[i].counter_val;
+        }
+    }
+    return 0ull;
+}
+
+static uint32_t tpm_anchor_compute_crc(const TpmAnchorImage *anc) {
+    return crc32c_bytes((const uint8_t *)anc, offsetof(TpmAnchorImage, crc32c));
+}
+
+static int load_tpm_anchor_file(const char *path, TpmAnchorImage *out) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)sizeof(TpmAnchorImage)) {
+        close(fd);
+        return -1;
+    }
+    TpmAnchorImage tmp;
+    if (read_all_fd(fd, (uint8_t *)&tmp, sizeof tmp) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    if (memcmp(tmp.magic, DHW_TPM_ANCHOR_MAGIC, 8) != 0 || tmp.version != 1u) return -1;
+    if (tpm_anchor_compute_crc(&tmp) != tmp.crc32c) return -1;
+    *out = tmp;
+    return 0;
+}
+
+static int save_tpm_anchor_file(const char *path, uint64_t nv_gen, uint64_t wctr) {
+    if (!path || !path[0]) return 0;
+    TpmAnchorImage anc;
+    memset(&anc, 0, sizeof anc);
+    memcpy(anc.magic, DHW_TPM_ANCHOR_MAGIC, 8);
+    anc.version = 1u;
+    anc.anchor_nv_gen = nv_gen;
+    anc.anchor_wctr = wctr;
+    anc.crc32c = tpm_anchor_compute_crc(&anc);
+    return atomic_write_file(path, (const uint8_t *)&anc, sizeof anc);
+}
+
 /* ---- TPM 2.0 CRB Command Processor (unified_x64/vmm_tpm.h Protocol) ---- */
 static TpmNvSlot *tpm_find_nv(TpmNvImage *img, uint32_t handle) {
     for (int i = 0; i < DHW_TPM_MAX_NV; ++i) {
@@ -618,6 +678,10 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
         if (save_tpm_nv_file(t->nv_path, &work) != 0) {
             return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
         }
+        if (t->anchor_path &&
+            save_tpm_anchor_file(t->anchor_path, work.nv_gen, tpm_nv_get_wctr(&work)) != 0) {
+            return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
+        }
         t->nv = work;
     }
     return rlen;
@@ -831,7 +895,26 @@ static int load_elf64(const char *path, uint8_t *ram, uint64_t *entry_out) {
     return 0;
 }
 
-static int setup_long_mode(int vcpu_fd, uint8_t *ram, uint64_t entry_rip) {
+static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry_rip) {
+    /* Query supported CPUID features, install on vCPU, and gate CR4 SMEP/SMAP/UMIP bits. */
+    uint64_t cr4_hardening = 0ull;
+    struct {
+        struct kvm_cpuid2 hdr;
+        struct kvm_cpuid_entry2 entries[256];
+    } cpuid;
+    memset(&cpuid, 0, sizeof cpuid);
+    cpuid.hdr.nent = 256u;
+    if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, &cpuid.hdr) == 0) {
+        if (ioctl(vcpu_fd, KVM_SET_CPUID2, &cpuid.hdr) != 0) return -1;
+        for (uint32_t i = 0; i < cpuid.hdr.nent; ++i) {
+            if (cpuid.entries[i].function == 7u && cpuid.entries[i].index == 0u) {
+                if (cpuid.entries[i].ebx & (1u << 7))  cr4_hardening |= (1ull << 20); /* CR4.SMEP */
+                if (cpuid.entries[i].ebx & (1u << 20)) cr4_hardening |= (1ull << 21); /* CR4.SMAP */
+                if (cpuid.entries[i].ecx & (1u << 2))  cr4_hardening |= (1ull << 11); /* CR4.UMIP */
+            }
+        }
+    }
+
     /* Bootstrap identity map (guest replaces with fine-grained 4 KiB Ring-0/Ring-3 CR3 tables). */
     uint64_t *pml4 = (uint64_t *)(ram + DHW_PML4_GPA);
     uint64_t *pdpt = (uint64_t *)(ram + DHW_PDPT_GPA);
@@ -854,7 +937,7 @@ static int setup_long_mode(int vcpu_fd, uint8_t *ram, uint64_t entry_rip) {
     struct kvm_sregs sregs;
     if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) != 0) return -1;
     sregs.cr3 = DHW_PML4_GPA;
-    sregs.cr4 = (1ull << 5); /* PAE */
+    sregs.cr4 = (1ull << 5) | cr4_hardening; /* PAE | supported(SMEP, SMAP, UMIP) */
     sregs.cr0 = (1ull << 0) | (1ull << 1) | (1ull << 5) | (1ull << 31); /* PE | MP | NE | PG */
     sregs.efer = (1ull << 8) | (1ull << 10) | (1ull << 11); /* LME | LMA | NXE */
 
@@ -990,8 +1073,12 @@ static int parse_args(int argc, char **argv, VmmOpts *o) {
             o->require_floor = 1;
         } else if (strcmp(argv[i], "--tpm-nv") == 0 && i + 1 < argc) {
             o->tpm_nv_file = argv[++i];
+        } else if (strcmp(argv[i], "--tpm-anchor") == 0 && i + 1 < argc) {
+            o->tpm_anchor_file = argv[++i];
         } else if (strcmp(argv[i], "--require-tpm-nv") == 0) {
             o->require_tpm_nv = 1;
+        } else if (strcmp(argv[i], "--tpm-nv-init") == 0) {
+            o->tpm_nv_init = 1;
         } else if (strcmp(argv[i], "--sealed-wctr") == 0 && i + 1 < argc) {
             if (parse_u32(argv[++i], &o->sealed_wctr) != 0) return -1;
         } else if (strcmp(argv[i], "--scanout-ppm") == 0 && i + 1 < argc) {
@@ -1029,11 +1116,13 @@ static int parse_args(int argc, char **argv, VmmOpts *o) {
     }
     if (o->require_floor && !o->floor_file) return -1;
     if (o->require_tpm_nv && !o->tpm_nv_file) return -1;
+    if (o->tpm_nv_init && !o->tpm_nv_file) return -1;
+    if (o->tpm_anchor_file && !o->tpm_nv_file) return -1;
     return o->kernel_path ? 0 : -1;
 }
 
 static int handle_gpu_mmio(GpuState *gpu, uint8_t *ram, uint64_t off, int is_write,
-                           uint32_t *val, uint32_t *vmm_clock_ms) {
+                           uint32_t *val, uint32_t *vmm_clock_ms, uint64_t t0_ns) {
     if (is_write) {
         if (off == DHW_GPU_REG_FB_GPA) {
             uint64_t gpa = (uint64_t)(*val);
@@ -1068,6 +1157,7 @@ static int handle_gpu_mmio(GpuState *gpu, uint8_t *ram, uint64_t off, int is_wri
     case DHW_GPU_REG_FB_GPA:      *val = (uint32_t)gpu->fb_gpa; return 0;
     case DHW_GPU_REG_FLUSH_COUNT: *val = gpu->flushes; return 0;
     case DHW_GPU_REG_CLOCK_MS:    *val = *vmm_clock_ms; return 0;
+    case DHW_GPU_REG_WALL_MS:     *val = (uint32_t)((now_ns() - t0_ns) / 1000000ull); return 0;
     default:                      *val = 0u; return 0;
     }
 }
@@ -1133,8 +1223,8 @@ int main(int argc, char **argv) {
     VmmOpts o;
     if (parse_args(argc, argv, &o) != 0) {
         fprintf(stderr, "Usage: desktop_hw_vmm --kernel ELF [--scenario a|b|c|d|e|f] [--floor-file FILE] "
-                        "[--tpm-nv FILE] [--require-tpm-nv] [--sealed-wctr N] "
-                        "[--scanout-ppm FILE] [--lock-ppm FILE] [--unlock-ppm FILE] "
+                        "[--tpm-nv FILE] [--tpm-anchor FILE] [--require-tpm-nv] [--tpm-nv-init] "
+                        "[--sealed-wctr N] [--scanout-ppm FILE] [--lock-ppm FILE] [--unlock-ppm FILE] "
                         "[--input-event T:C:V:MS] [--ptr-move X:Y:MS] [--ptr-btn B:D:A:MS] "
                         "[--passphrase-attempt STR:MS] [--quiet-ms MS]\n");
         return 2;
@@ -1154,6 +1244,14 @@ int main(int argc, char **argv) {
     int vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0);
     if (vm_fd < 0) {
         fprintf(stderr, "desktop_hw_vmm: KVM_CREATE_VM failed: %s\n", strerror(errno));
+        close(kvm_fd);
+        return 1;
+    }
+
+    /* Create in-kernel irqchip (LAPIC) before creating vCPUs for bounded Ring-3 timer preemption. */
+    if (ioctl(vm_fd, KVM_CREATE_IRQCHIP, 0) != 0) {
+        fprintf(stderr, "desktop_hw_vmm: KVM_CREATE_IRQCHIP failed: %s\n", strerror(errno));
+        close(vm_fd);
         close(kvm_fd);
         return 1;
     }
@@ -1200,7 +1298,7 @@ int main(int argc, char **argv) {
     }
 
     struct kvm_run *run = (struct kvm_run *)mmap(NULL, (size_t)run_sz, PROT_READ | PROT_WRITE, MAP_SHARED, vcpu_fd, 0);
-    if (run == MAP_FAILED || setup_long_mode(vcpu_fd, ram, entry_rip) != 0) {
+    if (run == MAP_FAILED || setup_long_mode(kvm_fd, vcpu_fd, ram, entry_rip) != 0) {
         fprintf(stderr, "desktop_hw_vmm: vCPU long-mode setup failed\n");
         if (run != MAP_FAILED) munmap(run, (size_t)run_sz);
         close(vcpu_fd);
@@ -1240,15 +1338,44 @@ int main(int argc, char **argv) {
     TpmCrbState tpm;
     memset(&tpm, 0, sizeof tpm);
     tpm.nv_path = o.tpm_nv_file;
+    tpm.anchor_path = o.tpm_anchor_file;
     tpm.tpm_idle = 1u;
     init_empty_tpm_nv(&tpm.nv);
     if (o.tpm_nv_file && load_tpm_nv_file(o.tpm_nv_file, &tpm.nv) != 0) {
         struct stat tst;
-        if (o.require_tpm_nv || lstat(o.tpm_nv_file, &tst) == 0) {
-            fprintf(stderr, "desktop_hw_vmm: missing, corrupt, or invalid TPM NV file %s\n", o.tpm_nv_file);
+        if (lstat(o.tpm_nv_file, &tst) == 0) {
+            fprintf(stderr, "desktop_hw_vmm: TPM_NV_CORRUPT: %s\n", o.tpm_nv_file);
             free(gpu.scanout_rgb); free(gpu.lock_rgb); free(gpu.unlock_rgb);
             munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, DHW_RAM_SIZE); close(vm_fd); close(kvm_fd);
             return 1;
+        }
+        if (o.require_tpm_nv && !o.tpm_nv_init) {
+            fprintf(stderr, "desktop_hw_vmm: TPM_NV_MISSING: %s (pass --tpm-nv-init to initialize)\n", o.tpm_nv_file);
+            free(gpu.scanout_rgb); free(gpu.lock_rgb); free(gpu.unlock_rgb);
+            munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, DHW_RAM_SIZE); close(vm_fd); close(kvm_fd);
+            return 1;
+        }
+    }
+    if (o.tpm_anchor_file) {
+        struct stat ast;
+        if (lstat(o.tpm_anchor_file, &ast) == 0) {
+            TpmAnchorImage anc;
+            if (load_tpm_anchor_file(o.tpm_anchor_file, &anc) != 0) {
+                fprintf(stderr, "desktop_hw_vmm: TPM_ANCHOR_CORRUPT: %s\n", o.tpm_anchor_file);
+                free(gpu.scanout_rgb); free(gpu.lock_rgb); free(gpu.unlock_rgb);
+                munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, DHW_RAM_SIZE); close(vm_fd); close(kvm_fd);
+                return 1;
+            }
+            uint64_t cur_wctr = tpm_nv_get_wctr(&tpm.nv);
+            if (tpm.nv.nv_gen < anc.anchor_nv_gen || cur_wctr < anc.anchor_wctr) {
+                fprintf(stderr,
+                        "desktop_hw_vmm: TPM_NV_REPLAY: nv_gen=%" PRIu64 " anchor_nv_gen=%" PRIu64
+                        " wctr=%" PRIu64 " anchor_wctr=%" PRIu64 "\n",
+                        tpm.nv.nv_gen, anc.anchor_nv_gen, cur_wctr, anc.anchor_wctr);
+                free(gpu.scanout_rgb); free(gpu.lock_rgb); free(gpu.unlock_rgb);
+                munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, DHW_RAM_SIZE); close(vm_fd); close(kvm_fd);
+                return 1;
+            }
         }
     }
 
@@ -1301,7 +1428,7 @@ int main(int argc, char **argv) {
             int mrc = -1;
             if (addr >= DHW_GPU_MMIO_BASE && addr < DHW_GPU_MMIO_BASE + DHW_GPU_MMIO_SIZE) {
                 mrc = handle_gpu_mmio(&gpu, ram, addr - DHW_GPU_MMIO_BASE, run->mmio.is_write,
-                                      &val, &vmm_clock_ms);
+                                      &val, &vmm_clock_ms, t0_ns);
             } else if (addr >= DHW_INP_MMIO_BASE && addr < DHW_INP_MMIO_BASE + DHW_INP_MMIO_SIZE) {
                 mrc = handle_inp_mmio(&o, &ev_idx, addr - DHW_INP_MMIO_BASE, run->mmio.is_write,
                                       &val, &vmm_clock_ms);

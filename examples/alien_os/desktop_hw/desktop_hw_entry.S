@@ -8,8 +8,13 @@
 .global dhw_return_to_ring0
 .global isr_gp_stub
 .global isr_pf_stub
+.global isr_ss_stub
 .global isr_syscall_stub
+.global isr_timer_stub
+.global isr_spurious_stub
 .global isr_unhandled_stub
+.global isr_unhandled_err_stub
+.global ring3_exit_trampoline
 
 .extern guest_main
 .extern __bss_start
@@ -26,11 +31,13 @@
 .equ CTX_R0_R13,    32
 .equ CTX_R0_R14,    40
 .equ CTX_R0_R15,    48
-.equ CTX_KERN_CR3,  56
-.equ CTX_APP_CR3,   64
+.equ CTX_R0_RFLAGS, 56
+.equ CTX_KERN_CR3,  64
+.equ CTX_APP_CR3,   72
 
 _start:
     cli
+    cld
     movq $0x00080000, %rsp
     /* Zero .bss */
     leaq __bss_start(%rip), %rdi
@@ -77,7 +84,7 @@ dhw_write_cr3:
 
 /* int dhw_enter_ring3(DhwRing3Ctx *ctx, uint64_t entry_rip, uint64_t user_rsp, uint64_t arg0) */
 dhw_enter_ring3:
-    /* Save Ring-0 callee-saved registers and stack pointer in ctx */
+    /* Save Ring-0 callee-saved registers, stack pointer, and clean RFLAGS in ctx */
     movq %rsp, CTX_R0_RSP(%rdi)
     movq %rbp, CTX_R0_RBP(%rdi)
     movq %rbx, CTX_R0_RBX(%rdi)
@@ -85,15 +92,19 @@ dhw_enter_ring3:
     movq %r13, CTX_R0_R13(%rdi)
     movq %r14, CTX_R0_R14(%rdi)
     movq %r15, CTX_R0_R15(%rdi)
+    pushfq
+    popq %rax
+    andq $~0x00040400, %rax   /* guarantee saved Ring-0 RFLAGS has DF=0 (bit 10) and AC=0 (bit 18) */
+    movq %rax, CTX_R0_RFLAGS(%rdi)
 
-    /* Load app_cr3 and prepare IRETQ frame on current Ring-0 stack */
+    /* Load per-domain app_cr3 and prepare IRETQ frame on current Ring-0 stack */
     movq CTX_APP_CR3(%rdi), %rax
     movq %rax, %cr3
 
     /* Build hardware Ring-3 IRETQ frame: SS, RSP, RFLAGS, CS, RIP */
     pushq $0x1B          /* User DS (0x18 | RPL 3) */
-    pushq %rdx           /* user_rsp */
-    pushq $0x0002        /* RFLAGS (IF=0, reserved bit 1 set) */
+    pushq %rdx           /* user_rsp (8 mod 16, return addr = ring3_exit_trampoline) */
+    pushq $0x0202        /* RFLAGS (IF=1 for LAPIC preemption, IOPL=0, DF=0, AC=0, reserved bit 1) */
     pushq $0x23          /* User CS (0x20 | RPL 3) */
     pushq %rsi           /* entry_rip */
 
@@ -120,6 +131,7 @@ dhw_enter_ring3:
 
 /* void dhw_return_to_ring0(DhwRing3Ctx *ctx, int ret_val) -- noreturn */
 dhw_return_to_ring0:
+    cld
     movq CTX_KERN_CR3(%rdi), %rax
     movq %rax, %cr3
     movw $0x10, %ax
@@ -132,11 +144,16 @@ dhw_return_to_ring0:
     movq CTX_R0_R13(%rdi), %r13
     movq CTX_R0_R14(%rdi), %r14
     movq CTX_R0_R15(%rdi), %r15
+    movq CTX_R0_RFLAGS(%rdi), %rax
+    andq $~0x00040400, %rax   /* enforce DF=0 (bit 10) and AC=0 (bit 18) on Ring-0 return */
+    pushq %rax
+    popfq
     movl %esi, %eax
     ret
 
 /* #PF (vector 14) handler: CPU pushed SS, RSP, RFLAGS, CS, RIP, ERR_CODE */
 isr_pf_stub:
+    cld
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -156,6 +173,7 @@ isr_pf_stub:
 
 /* #GP (vector 13) handler: CPU pushed SS, RSP, RFLAGS, CS, RIP, ERR_CODE */
 isr_gp_stub:
+    cld
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -173,8 +191,49 @@ isr_gp_stub:
     hlt
     jmp 1b
 
-/* Catch-all unexpected exception stub */
+/* #SS (vector 12) handler: CPU pushed SS, RSP, RFLAGS, CS, RIP, ERR_CODE */
+isr_ss_stub:
+    cld
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    xorl %esi, %esi       /* cr2 = 0 */
+    movq (%rsp), %rdx     /* err_code */
+    movq 8(%rsp), %rcx    /* faulting RIP */
+    movq 16(%rsp), %r8    /* faulting CS */
+    leaq g_r3_ctx(%rip), %rax
+    movq CTX_KERN_CR3(%rax), %rax
+    movq %rax, %cr3
+    movq $12, %rdi
+    andq $-16, %rsp
+    call ring0_fault_handler
+1:
+    hlt
+    jmp 1b
+
+/* Error-code exception stub (vectors 8, 10, 11, 17, 21, 29, 30): err=0(%rsp), rip=8(%rsp), cs=16(%rsp) */
+isr_unhandled_err_stub:
+    cld
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    xorl %esi, %esi       /* cr2 = 0 */
+    movq (%rsp), %rdx     /* err_code */
+    movq 8(%rsp), %rcx    /* faulting RIP */
+    movq 16(%rsp), %r8    /* faulting CS */
+    leaq g_r3_ctx(%rip), %rax
+    movq CTX_KERN_CR3(%rax), %rax
+    movq %rax, %cr3
+    movq $254, %rdi
+    andq $-16, %rsp
+    call ring0_fault_handler
+1:
+    hlt
+    jmp 1b
+
+/* Non-error-code unexpected exception stub: rip=0(%rsp), cs=8(%rsp) */
 isr_unhandled_stub:
+    cld
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -192,10 +251,56 @@ isr_unhandled_stub:
     hlt
     jmp 1b
 
+/* LAPIC one-shot preemption timer (vector 0x20, DPL=0; no CPU error code). */
+isr_timer_stub:
+    cld
+    testq $3, 8(%rsp)
+    jz .Ltimer_r0_drain
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    xorl %esi, %esi       /* cr2 = 0 */
+    xorl %edx, %edx       /* err = 0 */
+    movq (%rsp), %rcx     /* preempted RIP */
+    movq 8(%rsp), %r8     /* preempted CS */
+    leaq g_r3_ctx(%rip), %rax
+    movq CTX_KERN_CR3(%rax), %rax
+    movq %rax, %cr3
+    /* Disarm LAPIC timer and issue EOI (zero-extended 32-bit physical addresses). */
+    movl $0xFEE00320, %eax
+    movl $0x00010020, (%rax)
+    movl $0xFEE00380, %eax
+    movl $0, (%rax)
+    movl $0xFEE000B0, %eax
+    movl $0, (%rax)
+    movq $0x20, %rdi      /* DHW_VEC_PREEMPT (32) */
+    andq $-16, %rsp
+    call ring0_fault_handler
+1:
+    hlt
+    jmp 1b
+
+.Ltimer_r0_drain:
+    pushq %rax
+    movl $0xFEE00320, %eax
+    movl $0x00010020, (%rax)
+    movl $0xFEE00380, %eax
+    movl $0, (%rax)
+    movl $0xFEE000B0, %eax
+    movl $0, (%rax)
+    popq %rax
+    iretq
+
+/* LAPIC spurious interrupt vector (0xFF, DPL=0). */
+isr_spurious_stub:
+    cld
+    iretq
+
 /* INT 0x80 syscall entry from Ring-3 (DPL=3 interrupt gate; no CPU error code).
  * DhwTrapFrame layout on stack (15 qwords): r15, r14, r13, r12, r11, r10, r9, r8,
  * rbp, rdi, rsi, rdx, rcx, rbx, rax. */
 isr_syscall_stub:
+    cld
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -246,3 +351,12 @@ isr_syscall_stub:
     popq %rbx
     popq %rax
     iretq
+
+/* SysV 8-mod-16 Ring-3 return trampoline in .user_text: clean SYS_APP_EXIT(0) on function ret. */
+.section .user_text, "ax"
+ring3_exit_trampoline:
+    movq $2, %rax         /* DHW_SYS_APP_EXIT */
+    xorl %edi, %edi       /* exit_code = 0 */
+    int $0x80
+1:
+    jmp 1b

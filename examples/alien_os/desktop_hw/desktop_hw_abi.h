@@ -13,10 +13,17 @@
 #define DHW_STACK_TOP_GPA  0x00080000ull
 #define DHW_KERNEL_GPA     0x00100000ull
 #define DHW_USER_TEXT_GPA  0x00400000ull /* Dedicated Ring-3 app code page (PTE_U | PTE_P) */
-#define DHW_APP_STACK_GPA  0x00500000ull /* Dedicated Ring-3 app stack (64 KiB, PTE_U | PTE_W | PTE_NX) */
+#define DHW_APP_STACK_VA   0x00500000ull /* Per-domain Ring-3 app stack VA (64 KiB, PTE_U | PTE_W | PTE_NX) */
 #define DHW_APP_STACK_SIZE 0x00010000ull
-#define DHW_APP_SURF_GPA   0x00600000ull /* Private Ring-3 off-screen RGBA surface (4 MiB) */
+#define DHW_APP_SURF_VA    0x00600000ull /* Per-domain Ring-3 off-screen RGBA surface VA (4 MiB) */
 #define DHW_APP_SURF_SIZE  0x00400000ull
+#define DHW_MAX_DOM_SLOTS  2u
+#define DHW_DOM0_STACK_GPA 0x00500000ull /* Slot 0 (dom=6 AlienPic) physical stack (64 KiB) */
+#define DHW_DOM0_SURF_GPA  0x00600000ull /* Slot 0 (dom=6 AlienPic) physical surface (4 MiB) */
+#define DHW_DOM1_STACK_GPA 0x00A10000ull /* Slot 1 (dom=4 secondary) physical stack (64 KiB, 64 KiB guard) */
+#define DHW_DOM1_SURF_GPA  0x00B00000ull /* Slot 1 (dom=4 secondary) physical surface (4 MiB, < FB) */
+#define DHW_APP_STACK_GPA  DHW_DOM0_STACK_GPA
+#define DHW_APP_SURF_GPA   DHW_DOM0_SURF_GPA
 #define DHW_KERNEL_MAX_GPA 0x00500000ull /* Kernel + .user_text ELF load aperture (< app stack) */
 #define DHW_FB_GPA         0x01000000ull /* Scanout FB (supervisor-only / unmapped in Ring-3 CR3) */
 
@@ -40,6 +47,20 @@
 #define DHW_INP_MMIO_SIZE  0x1000ull
 #define DHW_KS_MMIO_BASE   0xD0004000ull
 #define DHW_KS_MMIO_SIZE   0x1000ull
+
+/* Local APIC MMIO aperture (Ring-0 only, mapped in k_pml4, NEVER mapped in u_pml4). */
+#define DHW_LAPIC_BASE            0xFEE00000ull
+#define DHW_LAPIC_TPR             0x080u
+#define DHW_LAPIC_EOI             0x0B0u
+#define DHW_LAPIC_SVR             0x0F0u
+#define DHW_LAPIC_IRR_VEC32       0x210u /* bit 0 = vector 0x20 */
+#define DHW_LAPIC_LVT_TIMER       0x320u
+#define DHW_LAPIC_TICR            0x380u
+#define DHW_LAPIC_TCCR            0x390u
+#define DHW_LAPIC_TDCR            0x3E0u
+#define DHW_VEC_PREEMPT           0x20u  /* DPL=0 LAPIC one-shot preemption vector */
+#define DHW_VEC_SPURIOUS          0xFFu
+#define DHW_FAULT_PREEMPT         DHW_VEC_PREEMPT
 
 /* PC Client PTP TPM 2.0 CRB MMIO aperture (unified_x64/vmm_tpm.h wire protocol). */
 #define DHW_TPM_CRB_BASE          0xFED40000ull
@@ -116,6 +137,7 @@
 #define DHW_GPU_REG_FLUSH_TAG   0x1Cu
 #define DHW_GPU_REG_FLUSH_COUNT 0x20u
 #define DHW_GPU_REG_CLOCK_MS    0x24u
+#define DHW_GPU_REG_WALL_MS     0x28u /* Monotonic host elapsed ms for preemption latency checks */
 
 #define DHW_VIRTIO_MAGIC        0x74726976u
 #define DHW_VIRTIO_DEV_GPU      16u

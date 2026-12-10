@@ -526,11 +526,13 @@
          (ok-e (and (fx= (at re 0) 0)
                     (has-sub (at re 1) "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                     (has-sub (at re 1) "cr2=0x01000000,0xFED40000")
+                    (has-sub (at re 1) "ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(")
                     (has-sub (at re 1) "strip_fnv=1170699308421657 (0 B altered)")
-                    (has-sub (at re 1) "TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK corrupt_nv_reject=OK")
+                    (has-sub (at re 1) "TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK")
+                    (has-sub (at re 1) "missing_nv=TPM_NV_MISSING replay_nv=TPM_NV_REPLAY corrupt_nv_reject=OK")
                     (fx= (len ppm-e) 3072016)))
-         (st-e (report ok-e "Group 7 (KVM Scenario E): Ring-3 CR3 #PF containment (strip + TPM MMIO) & cross-restart TPM 2.0 NV rollback"
-                       (if ok-e "cr2=0x01000000,0xFED40000 strip=0B_altered tpm_nv=1->2 rollback=TPM_NV_ROLLBACK"
+         (st-e (report ok-e "Group 7 (KVM Scenario E): Ring-3 #PF/#SS/DF=0/dom-iso/clip/LAPIC-preempt & TPM 2.0 NV missing/replay/rollback"
+                       (if ok-e "cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32 tpm_nv=1->2 missing/replay/rollback=OK"
                          (cat "rc=" (str (at re 0)) " " (s/trim (cat (at re 1) (at re 2)))))))
          (rf (sh/exec-timeout 60 nil
                (append (list "build/alien-run" "--lib-dir" "lib"
