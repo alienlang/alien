@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 157 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 158 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1262,6 +1262,17 @@ function xaBeA64BcloFilter(ks: unknown, bcloTbl: unknown, acc: unknown): unknown
   }
 }
 
+/** Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`. */
+// local
+function xaBeA64AddBcloFlbls(bcloRefs: unknown, bcloTbl: unknown, m: unknown): unknown {
+  if ((bcloRefs === null)) {
+    return m;
+  } else {
+    const ent = xaSbGetVal(head(bcloRefs), bcloTbl);
+    return xaBeA64AddBcloFlbls(tail(bcloRefs), bcloTbl, (pairp(ent) ? xaSbPut(head(ent), true, m) : m));
+  }
+}
+
 /** Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64. */
 export function xaBeA64FinishElfFromUserOpts(uChunks: unknown, topChunks: unknown, cmod0c: unknown, usesJitP: unknown, bcloRefs0: unknown, rtPr: unknown, topFn: unknown, fnLblMap0: unknown): unknown {
   const bcloTbl = xaAirRtBcloTable();
@@ -1282,27 +1293,38 @@ export function xaBeA64FinishElfFromUserOpts(uChunks: unknown, topChunks: unknow
   const ipr = xaBeA64InitProgramIr(cmod1, topFn, fnLblMap0);
   const modf = head(ipr);
   const initIr = tail(ipr);
+  const udata = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
   const rtNamesM = (
     ((!al_truthy(usesJitP)) && al_truthy(rawP))
       ? xaAirRtRformNamesMap(nth(1n, rtPr), new Map())
       : null
   );
   const cliMainP = ((!al_truthy(usesJitP)) ? xaAirM4bMainExportP(cmod0c) : null);
-  const rtRefs = (
+  const rtRefs0 = (
     al_truthy(usesJitP)
       ? null
-      : xaBeA64CollectChunksRelLbls(rtChunks, xaBeA64CollectChunksRelLbls(uChunks, new Map()))
+      : (() => {
+        const __th_1 = xaBeA64CollectChunksRelLbls(uChunks, new Map());
+        const __th_2 = xaBeA64CollectChunksRelLbls(topChunks, __th_1);
+        const __th_3 = xaBeA64CollectChunksRelLbls(rtChunks, __th_2);
+        const __th_4 = xaObjA64CollectRefLbls(initIr, __th_3);
+        return xaBeA64CollectUdataLbls(udata, __th_4);
+      })()
   );
-  const bcloRefsF = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : (al_truthy(rawP) ? xaBeA64MergeBclos(bcloRefs0, xaBeA64MergeBclos(xaBeA64BcloFilter(mapKeys(rtRefs), bcloTbl, null), xaAirRtBcloRefsFromFnLists(null, rtModData, modf, bcloTbl))) : xaBeA64MergeBclos(xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0c)), xaAirRtCollectBcloRefs(null, modf))));
+  const bcloRefsF = (al_truthy(usesJitP) ? mapKeys(bcloTbl) : (al_truthy(rawP) ? xaBeA64MergeBclos(bcloRefs0, xaBeA64MergeBclos(xaBeA64BcloFilter(mapKeys(rtRefs0), bcloTbl, null), xaAirRtBcloRefsFromFnLists(null, rtModData, modf, bcloTbl))) : xaBeA64MergeBclos(xaBeA64MergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod0c)), xaAirRtCollectBcloRefs(null, modf))));
+  const rtRefs = (al_truthy(usesJitP) ? null : xaBeA64AddBcloFlbls(bcloRefsF, bcloTbl, rtRefs0));
   const shaniP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_sha256_blocks_shani", rtRefs));
   const crc32cP = (al_truthy(usesJitP) ? usesJitP : xaSbHasP("rt_crc32c_hw", rtRefs));
   const gcP = (
     al_truthy(usesJitP)
       ? usesJitP
-      : (
-        al_truthy(rawP)
-          ? xaSbHasP("rt_gc_run", rtNamesM)
-          : al_bool((!(xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run") === null)))
+      : al_or(
+        xaSbHasP("rt_gc_entry", rtRefs),
+        () => (
+          al_truthy(rawP)
+            ? xaSbHasP("rt_gc_run", rtNamesM)
+            : al_bool((!(xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run") === null)))
+        )
       )
   );
   const tryP = (
@@ -1347,11 +1369,7 @@ export function xaBeA64FinishElfFromUserOpts(uChunks: unknown, topChunks: unknow
       )
   );
   const trampOnly = xaBeA64TrampolineIrShakenExt(cliMainP, ddP, gcP, tryP, catchP, cloneP, sbljP, usesJitP, tguardP, cvecP, shaniP, crc32cP);
-  const stubRefs = (
-    al_truthy(usesJitP)
-      ? null
-      : xaObjA64CollectRefLbls(initIr, xaObjA64CollectRefLbls(trampOnly, rtRefs))
-  );
+  const stubRefs = (al_truthy(usesJitP) ? null : xaObjA64CollectRefLbls(trampOnly, rtRefs));
   const jitStubs = (al_truthy(usesJitP) ? null : (al_truthy(rawP) ? xaBeA64UnusedJitCliStubsLiveM(rtNamesM, stubRefs) : xaBeA64UnusedJitCliStubsLive(rtMod, stubRefs)));
   const pfxIr = xaAppendFast(trampOnly, jitStubs);
   const pfxChunk = xaBeA64StreamFinishChunk(xaBeA64StreamAddFnIr(pfxIr, 0n, xaBeA64StreamNew(0n, null)));
@@ -1371,12 +1389,7 @@ export function xaBeA64FinishElfFromUserOpts(uChunks: unknown, topChunks: unknow
       : null
   );
   const codeChunks = cons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, cons(initChunk, topChunks))));
-  const udata = xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), null);
-  const liveLbls = (
-    al_truthy(usesJitP)
-      ? null
-      : xaBeA64CollectUdataLbls(udata, xaBeA64CollectChunksRelLbls(cons(pfxChunk, cons(initChunk, topChunks)), rtRefs))
-  );
+  const liveLbls = (al_truthy(usesJitP) ? null : xaBeA64CollectChunksRelLbls([pfxChunk, initChunk], rtRefs));
   const rtData = xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls);
   const jitNoteP = (al_truthy(usesJitP) ? xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) : null);
   return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP);

@@ -2591,6 +2591,8 @@ xa_air_rt_diet_ref_bits_lo(Nm, Bits) ->
         al_truthy(xa_air_rt_diet_has_sub_p(Nm, "u8_set")) orelse
         al_truthy(xa_air_rt_diet_has_sub_p(Nm, "beam_")) orelse
         al_truthy(xa_air_rt_diet_has_sub_p(Nm, "code_rows")) orelse
+        al_truthy(xa_air_rt_diet_has_sub_p(Nm, "pread_u8")) orelse
+        al_truthy(xa_air_rt_diet_has_sub_p(Nm, "mmap_read_u8")) orelse
         (Nm =:= "rt_b_f64_vec_mask_filter") orelse
         (Nm =:= "rt_b_i32_vec_mask_range") orelse
         (Nm =:= "rt_b_i64_vec_count_distinct_sel") orelse

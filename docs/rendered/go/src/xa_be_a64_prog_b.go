@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1478,6 +1478,21 @@ func xaBeA64BcloFilter(ks any, bcloTbl any, acc any) any {
 	}
 }
 
+// Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+// local
+func xaBeA64AddBcloFlbls(bcloRefs any, bcloTbl any, m any) any {
+	if (bcloRefs == nil) {
+		return m
+	} else {
+		ent := xaSbGetVal(alHead(bcloRefs), bcloTbl)
+		return xaBeA64AddBcloFlbls(
+			alTail(bcloRefs),
+			bcloTbl,
+			func() any { if pairp(ent) { return xaSbPut(alHead(ent), true, m) }; return m }(),
+		)
+	}
+}
+
 // Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJitP any, bcloRefs0 any, rtPr any, topFn any, fnLblMap0 any) any {
 	bcloTbl := xaAirRtBcloTable()
@@ -1494,9 +1509,20 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 	ipr := xaBeA64InitProgramIr(cmod1, topFn, fnLblMap0)
 	modf := alHead(ipr)
 	initIr := alTail(ipr)
+	udata := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
 	rtNamesM := func() any { if ((!alTruthy(usesJitP)) && alTruthy(rawP)) { return xaAirRtRformNamesMap(nth(1, rtPr), map[any]any{}) }; return nil }()
 	cliMainP := alAnd((!alTruthy(usesJitP)), func() any { return xaAirM4bMainExportP(cmod0c) })
-	rtRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64CollectChunksRelLbls(rtChunks, xaBeA64CollectChunksRelLbls(uChunks, map[any]any{})) }()
+	rtRefs0 := func() any {
+		if alTruthy(usesJitP) {
+			return nil
+		} else {
+			__th_1 := xaBeA64CollectChunksRelLbls(uChunks, map[any]any{})
+			__th_2 := xaBeA64CollectChunksRelLbls(topChunks, __th_1)
+			__th_3 := xaBeA64CollectChunksRelLbls(rtChunks, __th_2)
+			__th_4 := xaObjA64CollectRefLbls(initIr, __th_3)
+			return xaBeA64CollectUdataLbls(udata, __th_4)
+		}
+	}()
 	bcloRefsF := func() any {
 		if alTruthy(usesJitP) {
 			return mapKeys(bcloTbl)
@@ -1504,7 +1530,7 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 			return xaBeA64MergeBclos(
 				bcloRefs0,
 				xaBeA64MergeBclos(
-					xaBeA64BcloFilter(mapKeys(rtRefs), bcloTbl, nil),
+					xaBeA64BcloFilter(mapKeys(rtRefs0), bcloTbl, nil),
 					xaAirRtBcloRefsFromFnLists(nil, rtModData, modf, bcloTbl),
 				),
 			)
@@ -1515,12 +1541,18 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 			)
 		}
 	}()
+	rtRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64AddBcloFlbls(bcloRefsF, bcloTbl, rtRefs0) }()
 	shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", rtRefs) })
 	crc32cP := alOr(usesJitP, func() any { return xaSbHasP("rt_crc32c_hw", rtRefs) })
 	gcP := alOr(
 		usesJitP,
 		func() any {
-			return func() any { if alTruthy(rawP) { return xaSbHasP("rt_gc_run", rtNamesM) }; return (!(xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run") == nil)) }()
+			return alOr(
+				xaSbHasP("rt_gc_entry", rtRefs),
+				func() any {
+					return func() any { if alTruthy(rawP) { return xaSbHasP("rt_gc_run", rtNamesM) }; return (!(xaAirRtFindFn(xaAirModFuncs(rtMod), "rt_gc_run") == nil)) }()
+				},
+			)
 		},
 	)
 	tryP := alOr(
@@ -1594,7 +1626,7 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 		shaniP,
 		crc32cP,
 	)
-	stubRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CollectRefLbls(initIr, xaObjA64CollectRefLbls(trampOnly, rtRefs)) }()
+	stubRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64CollectRefLbls(trampOnly, rtRefs) }()
 	jitStubs := func() any {
 		if alTruthy(usesJitP) {
 			return nil
@@ -1622,17 +1654,7 @@ func xaBeA64FinishElfFromUserOpts(uChunks any, topChunks any, cmod0c any, usesJi
 		}
 	}()
 	codeChunks := alCons(pfxChunk, xaAppendFast(rtChunks, xaAppendFast(uChunks, alCons(initChunk, topChunks))))
-	udata := xaBeA64X86dataToA64Loop(xaBuildUserDataPooled(modf), nil)
-	liveLbls := func() any {
-		if alTruthy(usesJitP) {
-			return nil
-		} else {
-			return xaBeA64CollectUdataLbls(
-				udata,
-				xaBeA64CollectChunksRelLbls(alCons(pfxChunk, alCons(initChunk, topChunks)), rtRefs),
-			)
-		}
-	}()
+	liveLbls := func() any { if alTruthy(usesJitP) { return nil }; return xaBeA64CollectChunksRelLbls([]any{pfxChunk, initChunk}, rtRefs) }()
 	rtData := xaBeA64RtDataShaken(bcloRefsF, jitSyms, liveLbls)
 	jitNoteP := alAnd(usesJitP, func() any { return xaStrInListP("xa-jit-compile", xaExportNamesFor(modf)) })
 	return xaDwarfA64Link(modf, codeChunks, rtData, udata, jitNoteP)

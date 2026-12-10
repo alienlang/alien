@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 192 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1808,6 +1808,21 @@ func xaObjX64CompileRtHybrid(tgtDesc any, uRefs0 any, extraRoots any, linkMode a
 	return []any{alHead(rr), alTail(rr), bcloRefs1, keptM, rtPos, rtSdefs, rtCacc, liveFns}
 }
 
+// Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+// local
+func xaObjAddBcloFlbls(bcloRefs any, bcloTbl any, m any) any {
+	if (bcloRefs == nil) {
+		return m
+	} else {
+		ent := xaSbGetVal(alHead(bcloRefs), bcloTbl)
+		return xaObjAddBcloFlbls(
+			alTail(bcloRefs),
+			bcloTbl,
+			func() any { if pairp(ent) { return xaSbPut(alHead(ent), true, m) }; return m }(),
+		)
+	}
+}
+
 // Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 // local
 func xaObjX64TrampsShaken(tcR15P any, androidP any, win64P any, ffiP any, usesJitP any, gcRtP any, bmi2P any, refM any, pswapIr any) any {
@@ -1916,7 +1931,8 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 		__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
 		__th_6 := xaObjX64CollectRefLbls(initIr, __th_5)
 		__th_7 := xaObjX64IrsCollectRefLbls(rtIrs, __th_6)
-		return xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+		__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+		return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 	}()
 	trampBase := xaObjX64TrampsShaken(
 		nil,
@@ -2107,7 +2123,8 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			__th_5 := xaObjX64CollectRefLbls(cbIr, __th_4)
 			__th_6 := xaObjX64CollectRefLbls(initIr, __th_5)
 			__th_7 := xaObjX64IrsCollectRefLbls(rtIrs, __th_6)
-			return xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+			__th_8 := xaObjX64IrsCollectRefLbls(uIrs, __th_7)
+			return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_8)
 		}()
 		rtFns := xaAirModFuncs(rtMod)
 		trampBase := xaObjX64TrampsShaken(
@@ -2516,7 +2533,8 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			__th_2 := xaObjA64CollectRefLbls(entryIr, __th_1)
 			__th_3 := xaObjA64CollectRefLbls(expIr, __th_2)
 			__th_4 := xaObjA64CollectRefLbls(cbIr, __th_3)
-			return xaObjA64CollectRefLbls(initIr, __th_4)
+			__th_5 := xaObjA64CollectRefLbls(initIr, __th_4)
+			return xaObjAddBcloFlbls(bcloRefs, bcloTbl, __th_5)
 		}
 	}()
 	shaniP := alOr(usesJitP, func() any { return xaSbHasP("rt_sha256_blocks_shani", preRefs) })
