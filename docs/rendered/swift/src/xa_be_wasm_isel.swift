@@ -3066,7 +3066,11 @@ func xaBeWasmEmitTailcallClo(_ tm: Any?, _ fx: Any?, _ mc: Any?, _ acc: Any?) ->
 
 /// Map a trap kind to its runtime error routine.
 func xaBeWasmTrapFn(_ kind: Any?) -> Any? {
-    return xaBeA64TrapLabel(kind)
+    if kind == "user_str" {
+        return "rt_wasm_error_str"
+    } else {
+        return xaBeA64TrapLabel(kind)
+    }
 }
 
 /// Lower a block's terminator at the outer level of its structured body.

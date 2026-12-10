@@ -4119,7 +4119,7 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
   const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
   const lmod1 = (al_truthy(shakeP) ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod);
   const lmod2a = xaBeWasmSpecPrintMod(lmod1, dataMap);
-  const lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod);
+  const lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod, td);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod);
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
