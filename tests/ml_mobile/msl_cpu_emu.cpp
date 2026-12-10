@@ -586,14 +586,10 @@ static int test_contraction_and_subnormals() {
         return 1;
     }
     /* Strict mode 6 (5-tuple params) and mode 7 (pure float round-trip). */
-    uint32_t p5[24] = {
-        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u,
-        0xA0000000u, 0x1F800000u, 0x00800000u, 0x00800001u,
-        0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu,
-        0x00400000u, 0x7F000000u, 0x00800000u, 0x00000001u,
-        0x80000001u, 0x80000000u, 0x00000047u, 0x0000008Fu, 0x80000047u, 0x00000000u
-    };
+    uint32_t p5[24];
+    ampk_metal_probe_ftz_p5(p5);
     uint32_t p5_out[12] = {};
+    std::memset(p5_out, 0x5A, sizeof(p5_out));
     pa = {AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 0u, 0u, 0u, 0u, 0u, 0u};
     emu::dispatch_1d(1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_probe_math(ctrl, p5, p5_out, pa, g, t, p); });
     if (p5_out[0] != 0x00800000u || p5_out[1] != 0x00800000u || p5_out[2] != 0x00800000u ||

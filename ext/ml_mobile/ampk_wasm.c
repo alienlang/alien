@@ -226,6 +226,9 @@ static int compute_wasm_budget(const ampk_prefix_info *pi, const ampk_open_opts 
 
 int ampk_wasm_budget_prefix(const uint8_t *prefix, uint32_t prefix_len, uint64_t file_size,
                             const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e) {
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     if (!prefix || prefix_len != AMPK_PREFIX_BYTES || !out) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid prefix or output buffer");
     }
@@ -244,6 +247,9 @@ int ampk_wasm_budget_prefix(const uint8_t *prefix, uint32_t prefix_len, uint64_t
 }
 
 int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e) {
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid arguments to ampk_budget");
     }
@@ -351,6 +357,9 @@ int ampk_wasm_open_begin(const uint8_t *prefix, uint32_t prefix_len, uint64_t fi
     }
     if (!o || o->memory_ceiling == 0u) {
         return ampk_set_err(e, AMPK_ERR_ARG, "WebAssembly open requires a non-zero memory_ceiling");
+    }
+    if (o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
     }
     if (file_size < AMPK_PREFIX_BYTES || file_size >= (1ull << 32)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "invalid wasm32 package size");
@@ -607,6 +616,10 @@ void ampk_close(ampk_model *m) {
 
 /* Synchronous ampk_open_reader wrapper driving the exact same two-stage protocol + EOF / final-size check. */
 int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        if (out) *out = NULL;
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     if (!r || !r->size || (!r->read_at && !r->read_seq) || !out) {
         return ampk_set_err(e, AMPK_ERR_ARG, "invalid reader");
     }
