@@ -486,6 +486,46 @@
                     " eq2=" (str (equal (file-sha a-r2) sha-clean))))))
     (fx+ f0 f1)))
 
+;; Verify Darwin `alien-link` refuses `.darwin-link.json` sidecar input aliasing and symlink targets.
+(def- check-darwin-sidecar-safety ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alink (cat repo "/build/alien-link"))
+         (acomp (cat repo "/build/alien-compiler"))
+         (sd (cat wd "/darwin_sidecar_sec"))
+         (_mk (sys-mkdir sd))
+         (cdir (cat wd "/darwin_sidecar_cache"))
+         (src-orig "(def main () -> i64 42)\n")
+         ;; Case 1: `<out>.darwin-link.json` aliases a manifest source input.
+         (out-alias (cat sd "/alias.a"))
+         (plan-alias (cat out-alias ".darwin-link.json"))
+         (_wa (write-file plan-alias src-orig))
+         (man-alias (cat sd "/alias.manifest"))
+         (_wma (write-file man-alias (cat plan-alias "\n")))
+         (ra (run-timed (list alink "--manifest" man-alias "--compiler" acomp
+                              "--target" "aarch64-apple-darwin" "--cache-dir" cdir "--out" out-alias)))
+         (f0 (report (and (not (fx= (at ra 0) 0))
+                          (equal (read-file plan-alias) src-orig)
+                          (fx>= (string-find (cat (at ra 1) (at ra 2)) "aliases a build input" 0) 0))
+               "alien-link Darwin rejects .darwin-link.json aliasing a manifest input"
+               (cat "rc=" (str (at ra 0)) " out=" (at ra 1) " err=" (at ra 2))))
+         ;; Case 2: `<out>.darwin-link.json` is a symlink to another file.
+         (src2 (cat sd "/app.aln"))
+         (_ws2 (write-file src2 src-orig))
+         (man2 (cat sd "/sym.manifest"))
+         (_wm2 (write-file man2 (cat src2 "\n")))
+         (victim (cat sd "/victim.txt"))
+         (_wv (write-file victim "KEEP_ME\n"))
+         (out-sym (cat sd "/sym.a"))
+         (plan-sym (cat out-sym ".darwin-link.json"))
+         (_ln (sys-exec (list "/bin/ln" "-s" victim plan-sym) ""))
+         (rs (run-timed (list alink "--manifest" man2 "--compiler" acomp
+                              "--target" "aarch64-apple-darwin" "--cache-dir" cdir "--out" out-sym)))
+         (f1 (report (and (not (fx= (at rs 0) 0))
+                          (equal (read-file victim) "KEEP_ME\n")
+                          (fx>= (string-find (cat (at rs 1) (at rs 2)) "symlinked Darwin link plan" 0) 0))
+               "alien-link Darwin rejects symlinked .darwin-link.json sidecar"
+               (cat "rc=" (str (at rs 0)) " out=" (at rs 1) " err=" (at rs 2)))))
+    (fx+ f0 f1)))
+
 ;; Script entrypoint running all Track 3 verification checks inside an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((repo (sys-getcwd)))
@@ -496,7 +536,8 @@
                (f3 (check-macho-deadstrip-audit wd))
                (f4 (check-alien-link-darwin repo wd))
                (f5 (check-toctou-resistance repo wd))
-               (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+               (f6 (check-darwin-sidecar-safety repo wd))
+               (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
           (if (fx= tot 0)
             (progn (print "[PASS] p4_modcache_macho_test: all checks passed") 0)
             (progn (print (cat "[FAIL] p4_modcache_macho_test: " (str tot) " failure(s)")) 1)))))))

@@ -1450,16 +1450,17 @@
       (store-rel i64 (i64->ptr (+ reg 16)) 0 0)
       (ret))
 
-    ;; Query runtime OS page size (power of 2 >= 4096 via getpagesize() on all POSIX --lib targets incl. Apple).
+    ;; Query runtime OS page size (dynamic getpagesize() on Apple 16 KiB targets; 4096 on static/Linux).
     (routine "rt_lib_eb_pagesz" () -> (i64)
       (attrs noguard no-tc)
       (impl
         (static (ret 4096))
-        (portable
+        (apple
           (let ((pg i64 (sext i64 (trunc i32 (call-ext-raw "getpagesize" 0)))))
             (if (and (>= pg 4096) (== (and pg (- pg 1)) 0))
               (ret pg)
-              (ret 4096))))))
+              (ret 4096))))
+        (portable (ret 4096))))
 
     ;; Peek calling host thread's TC without attaching a fresh TC: -1 if uninitialized, 0 if unattached, >0 if attached.
     (routine "rt_lib_eb_peek_tc" () -> (i64)
