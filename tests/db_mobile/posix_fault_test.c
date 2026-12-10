@@ -764,6 +764,101 @@ cleanup:
     rm_rf_dir(tmpdir);
 }
 
+/* --------------------------------------------------------------------------
+ * 7. LRU O_RDONLY -> O_RDWR upgrade, dir-at-file corruption, and failed log rotation rollback
+ * -------------------------------------------------------------------------- */
+
+static void test_cache_upgrade_and_log_rotation_recovery(void) {
+    char tmpdir[] = "/tmp/adm_flt_cache_XXXXXX";
+    CHECK(mkdtemp(tmpdir) != NULL, "cache_upgrade: mkdtemp");
+    char root[512];
+    AdmStore st;
+    init_test_store(&st, tmpdir, root, sizeof(root));
+
+    uint8_t *slot0 = (uint8_t *)malloc(ADM_ADMN_SLOT_BYTES);
+    if (slot0 == NULL) {
+        CHECK(0, "cache_upgrade: malloc");
+        adm_store_destroy(&st);
+        rm_rf_dir(tmpdir);
+        return;
+    }
+    make_valid_slot(slot0, 1u, ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u);
+    uint8_t gen_b[32], log_b[ADM_ADML_HEADER_BYTES];
+    memset(gen_b, 0x33, sizeof(gen_b));
+    memset(log_b, 0x44, sizeof(log_b));
+    AdmCreateFiles cf = {gen_b, sizeof(gen_b), log_b, sizeof(log_b), slot0, ADM_ADMN_SLOT_BYTES};
+    char ed_id[ADM_EDITION_ID_BYTES + 1];
+    CHECK(adm_store_create_edition(&st, "db_cache", ADM_DUR_MODE_FULL, ADM_DUR_CLASS_POWER, 4194304u,
+                                   &cf, ed_id, sizeof(ed_id)) == ADM_OK,
+          "cache_upgrade: create edition");
+
+    AdmStoreHandle h;
+    AdmStoreOpenOpts oo = {true, false};
+    CHECK(adm_store_open_edition(&st, "db_cache", &oo, &h) == ADM_OK && h.writable,
+          "cache_upgrade: open writable");
+    CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "cache_upgrade: prepare mutation");
+
+    /* (a) Write seg-1-0.adms, reopen fresh handle, READ first (caches O_RDONLY FD), then WRITE same file! */
+    uint8_t p1[64], p2[64], rd[64];
+    memset(p1, 0xA1, sizeof(p1));
+    memset(p2, 0xB2, sizeof(p2));
+    CHECK(adm_store_handle_write_file(&h, "seg-1-0.adms", 0u, p1, sizeof(p1), true) == ADM_OK,
+          "cache_upgrade: initial write seg-1-0.adms");
+    CHECK(adm_store_handle_flush_file(&h, "seg-1-0.adms") == ADM_OK, "cache_upgrade: flush seg-1-0.adms");
+    adm_store_handle_close(&h);
+
+    CHECK(adm_store_open_edition(&st, "db_cache", &oo, &h) == ADM_OK && h.writable,
+          "cache_upgrade: reopen writable");
+    CHECK(adm_store_handle_prepare_mutation(&h) == ADM_OK, "cache_upgrade: prepare mutation 2");
+    size_t got = 0u;
+    CHECK(adm_store_handle_read_file(&h, "seg-1-0.adms", 0u, rd, sizeof(rd), &got) == ADM_OK &&
+              got == sizeof(p1) && memcmp(rd, p1, sizeof(p1)) == 0,
+          "cache_upgrade: read_file caches O_RDONLY fd for seg-1-0.adms");
+    uint32_t fds_before_up = adm_store_handle_open_fd_count(&h);
+    CHECK(adm_store_handle_write_file(&h, "seg-1-0.adms", 0u, p2, sizeof(p2), false) == ADM_OK && !h.poisoned,
+          "cache_upgrade: write_file upgrades cached O_RDONLY fd to O_RDWR without EBADF/poison");
+    CHECK(adm_store_handle_open_fd_count(&h) == fds_before_up,
+          "cache_upgrade: fd count unchanged after O_RDONLY -> O_RDWR upgrade (0 leaked fds)");
+    got = 0u;
+    CHECK(adm_store_handle_read_file(&h, "seg-1-0.adms", 0u, rd, sizeof(rd), &got) == ADM_OK &&
+              got == sizeof(p2) && memcmp(rd, p2, sizeof(p2)) == 0,
+          "cache_upgrade: upgraded write persisted new bytes");
+
+    /* (b) Corrupt directory masquerading as engine file must be rejected as ADM_ERR_CORRUPT (not cached!). */
+    char enc_name[ADM_MAX_ENC_NAME_BYTES + 1];
+    CHECK(adm_encode_name("db_cache", enc_name, sizeof(enc_name)) == ADM_OK, "cache_upgrade: encode name");
+    char dir_as_seg[1024];
+    snprintf(dir_as_seg, sizeof(dir_as_seg), "%s/%s/ed-%s/seg-9-0.adms", root, enc_name, ed_id);
+    CHECK(mkdir(dir_as_seg, 0700) == 0, "cache_upgrade: create directory at seg-9-0.adms");
+    uint32_t fds_before_dir = adm_store_handle_open_fd_count(&h);
+    CHECK(adm_store_handle_read_file(&h, "seg-9-0.adms", 0u, rd, sizeof(rd), &got) == ADM_ERR_CORRUPT,
+          "cache_upgrade: read_file rejects directory at engine filename as ADM_ERR_CORRUPT");
+    CHECK(adm_store_handle_open_fd_count(&h) == fds_before_dir,
+          "cache_upgrade: failed directory open does not leak/cache fd");
+    (void)rmdir(dir_as_seg);
+
+    /* (c) Failed log rotation (corrupt directory at log-2.adml) must preserve active log-1.adml fd & seq! */
+    char dir_as_log2[1024];
+    snprintf(dir_as_log2, sizeof(dir_as_log2), "%s/%s/ed-%s/log-2.adml", root, enc_name, ed_id);
+    CHECK(mkdir(dir_as_log2, 0700) == 0, "cache_upgrade: create directory at log-2.adml");
+    CHECK(h.active_log_fd >= 0 && h.active_log_seq == 1u, "cache_upgrade: log-1.adml active before rotation");
+    uint8_t frame[32];
+    memset(frame, 0xC3, sizeof(frame));
+    AdmStatus rst = adm_store_handle_append_log(&h, 2u, 2u, frame, sizeof(frame));
+    CHECK(rst != ADM_OK && !h.poisoned, "cache_upgrade: append_log to corrupt log-2.adml fails cleanly");
+    CHECK(h.active_log_fd >= 0 && h.active_log_seq == 1u,
+          "cache_upgrade: failed rotation preserves prior active_log_fd & active_log_seq=1");
+    CHECK(adm_store_handle_append_log(&h, 1u, 2u, frame, sizeof(frame)) == ADM_OK,
+          "cache_upgrade: subsequent append to preserved active log-1.adml succeeds");
+    (void)rmdir(dir_as_log2);
+
+    adm_store_handle_close(&h);
+    CHECK(adm_store_handle_open_fd_count(&h) == 0u, "cache_upgrade: 0 open fds after close");
+    free(slot0);
+    adm_store_destroy(&st);
+    rm_rf_dir(tmpdir);
+}
+
 int main(void) {
     test_enospc_write_and_checkpoint();
     test_short_writes();
@@ -771,6 +866,7 @@ int main(void) {
     test_corrupt_manifest_slot_fallback();
     test_orphan_and_truncated_log_recovery();
     test_fork_sigkill_lifecycle();
+    test_cache_upgrade_and_log_rotation_recovery();
 
     if (g_fails != 0) {
         fprintf(stderr, "[FAIL] posix_fault_test: %d/%d checks failed\n", g_fails, g_checks);
