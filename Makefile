@@ -1475,6 +1475,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	"$$td/tpm_sim_test"; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_spine_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_m5_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_modularity_test.aln $(BPK_MODULARITY_BASE_ARGS)
 
 # Run AlienOS Boot, Packages & Keystore native x86-64 -O2, Wasm32 & KVM Stage 1 benchmarks and regenerate bpk_results.json + SVGs.
