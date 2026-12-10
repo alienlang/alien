@@ -8,11 +8,13 @@
 ;;;   3. [CODE-HOME-LEAK]: catches hardcoded local /home/<user>/ and /Users/<user>/ paths in code/tests.
 ;;;   4. [X64-OPCODE-MAX]: verifies x86-64 opcode ceilings (0..N) in core docs match live src/xa_ir_asm.aln.
 ;;;   5. [BENCH-OUTPUT-COUNT]: verifies managed benchmark output and A100/H100 chart counts match live bench scripts.
+;;;   6. [BROWSER-BENCH-SYNC]: verifies AlienBrowser export, gate, assertion, and iOS Mach-O byte counts match bench/browser/results.json.
 
 (module sync_doc_extra
   (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line
           sde-extract-x64-max-opcode sde-check-x64-opcode-doc
-          sde-extract-bench-core-total sde-extract-recsys-svg-count sde-check-bench-output-doc)
+          sde-extract-bench-core-total sde-extract-recsys-svg-count sde-check-bench-output-doc
+          sde-extract-browser-bench sde-check-browser-bench-doc)
 
   ;; ===========================================================================
   ;; Shared Pure Scanning Helpers
@@ -774,4 +776,200 @@
 
   ;; Verifies managed benchmark output totals and A100/H100 chart counts in doc-rel against live scripts.
   (def sde-check-bench-output-doc ((doc-rel str) (lines (list str)) (live-total i64) (live-ml i64)) -> (list str)
-    (sde-check-bench-output-loop doc-rel lines 1 nil nil live-total live-ml nil)))
+    (sde-check-bench-output-loop doc-rel lines 1 nil nil live-total live-ml nil))
+
+  ;; ===========================================================================
+  ;; Guard 6: [BROWSER-BENCH-SYNC] AlienBrowser Results JSON vs Guide Sync
+  ;; ===========================================================================
+
+  ;; Skips ASCII whitespace (space, tab, CR, LF) forward from i up to n.
+  (def- sde-skip-ws-all ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((c (byte s i)))
+               (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+      (sde-skip-ws-all s (fx+ i 1) n)
+      i))
+
+  ;; Extracts the non-negative integer value of an exact unescaped JSON key in raw, or -1 if absent/invalid.
+  (def- sde-extract-json-uint-loop ((raw str) (pat str) (pos i64) (n i64)) -> i64
+    (let ((hit (string-find raw pat pos)))
+      (if (fx< hit 0)
+        -1
+        (let* ((pn (len pat))
+               (unesc (or (fx= hit 0) (not (fx= (byte raw (fx- hit 1)) 92))))
+               (p0 (if unesc (sde-skip-ws-all raw (fx+ hit pn) n) n)))
+          (if (and unesc (fx< p0 n) (fx= (byte raw p0) 58))
+            (let* ((p1 (sde-skip-ws-all raw (fx+ p0 1) n))
+                   (pr (sde-parse-uint-loop raw p1 n 0 nil)))
+              (if (and (not (null pr))
+                       (let ((e (cdr pr)))
+                         (or (fx>= e n)
+                             (let ((c (byte raw e)))
+                               (or (fx= c 44) (fx= c 125) (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))))
+                (car pr)
+                (sde-extract-json-uint-loop raw pat (fx+ hit pn) n)))
+            (sde-extract-json-uint-loop raw pat (fx+ hit pn) n))))))
+
+  ;; Parses live AlienBrowser full_exports, verification_gates, security_assertions, and ios_arm64_macho_raw from JSON.
+  (def sde-extract-browser-bench ((raw str)) -> (vec i64)
+    (let* ((n (len raw))
+           (ex (sde-extract-json-uint-loop raw "\"full_exports\"" 0 n))
+           (gt (sde-extract-json-uint-loop raw "\"verification_gates\"" 0 n))
+           (sa (sde-extract-json-uint-loop raw "\"security_assertions\"" 0 n))
+           (io (sde-extract-json-uint-loop raw "\"ios_arm64_macho_raw\"" 0 n)))
+      (if (or (fx<= ex 0) (fx<= gt 0) (fx<= sa 0) (fx<= io 0))
+        (vec -1 -1 -1 -1)
+        (vec ex gt sa io))))
+
+  ;; Parses an unsigned decimal integer allowing internal comma separators (< 1e9), returning (val . end) or nil.
+  (def- sde-parse-cuint-loop ((s str) (i i64) (n i64) (acc i64) (got bool)) -> (? (pair i64 i64))
+    (cond
+      ((and (fx< i n) (sde-digit-p (byte s i)))
+       (if (fx>= acc 100000000)
+         nil
+         (sde-parse-cuint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) t)))
+      ((and got (fx< (fx+ i 1) n) (fx= (byte s i) 44) (sde-digit-p (byte s (fx+ i 1))))
+       (sde-parse-cuint-loop s (fx+ i 1) n acc t))
+      (got
+       (if (and (fx< i n) (fx= (byte s i) 46))
+         nil
+         (cons acc i)))
+      (t nil)))
+
+  ;; Walks backward from i over digits and internal commas to find the start of a comma-formatted integer.
+  (def- sde-scan-cdigits-back ((s str) (i i64)) -> i64
+    (if (and (fx> i 0)
+             (let ((c (byte s (fx- i 1))))
+               (or (sde-digit-p c)
+                   (and (fx= c 44) (fx> i 1) (sde-digit-p (byte s (fx- i 2)))))))
+      (sde-scan-cdigits-back s (fx- i 1))
+      i))
+
+  ;; Parses a comma-formatted integer immediately preceding end, returning (val . start-idx) or nil.
+  (def- sde-rparse-cuint ((s str) (end i64)) -> (? (pair i64 i64))
+    (let* ((e0 (sde-rskip-md-wrap s end))
+           (st (sde-scan-cdigits-back s e0)))
+      (if (or (fx>= st e0)
+              (and (fx> st 0)
+                   (let ((p (byte s (fx- st 1))))
+                     (or (sde-target-ch-p p) (fx= p 46)))))
+        nil
+        (let ((pr (sde-parse-cuint-loop s st e0 0 nil)))
+          (if (and (not (null pr)) (fx= (cdr pr) e0))
+            (cons (car pr) st)
+            nil)))))
+
+  ;; Appends a [BROWSER-BENCH-SYNC] mismatch diagnostic when val != expected.
+  (def- sde-browser-mismatch ((doc-rel str) (ln i64) (val i64) (expected i64) (label str)
+                              (errs-rev (list str))) -> (list str)
+    (if (fx= val expected)
+      errs-rev
+      (cons (cat "[BROWSER-BENCH-SYNC] " doc-rel ":" (str ln)
+                 ": stale " label " '" (str val)
+                 "' (bench/browser/results.json has '" (str expected) "')")
+            errs-rev)))
+
+  ;; Scans lline for exact suffix occurrences preceded by an integer (or N/M ratio), flagging mismatches against expected.
+  (def- sde-scan-browser-before ((doc-rel str) (ln i64) (lline str) (pos i64) (n i64)
+                                 (sfx str) (expected i64) (label str) (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find lline sfx pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let* ((sn (len sfx))
+               (e1 (fx+ hit sn))
+               (post-ok (or (fx>= e1 n) (not (sde-target-ch-p (byte lline e1)))))
+               (pr (if post-ok (sde-rparse-cuint lline hit) nil))
+               (e-den (if (null pr) errs-rev (sde-browser-mismatch doc-rel ln (car pr) expected label errs-rev)))
+               (next-errs
+                 (if (and (not (null pr)) (fx> (cdr pr) 0) (fx= (byte lline (fx- (cdr pr) 1)) 47))
+                   (let ((num-pr (sde-rparse-cuint lline (fx- (cdr pr) 1))))
+                     (if (null num-pr)
+                       e-den
+                       (sde-browser-mismatch doc-rel ln (car num-pr) expected label e-den)))
+                   e-den)))
+          (sde-scan-browser-before doc-rel ln lline e1 n sfx expected label next-errs)))))
+
+  ;; Returns t when lline[pos..n) starts with " b" or " bytes" followed by a non-identifier boundary.
+  (def- sde-bytes-unit-at-p ((lline str) (pos i64) (n i64)) -> bool
+    (let ((p0 (sde-skip-hws lline (sde-skip-md-wrap lline pos n) n)))
+      (cond
+        ((and (fx<= (fx+ p0 5) n) (equal (sub lline p0 (fx+ p0 5)) "bytes"))
+         (or (fx>= (fx+ p0 5) n) (not (sde-target-ch-p (byte lline (fx+ p0 5))))))
+        ((and (fx< p0 n) (fx= (byte lline p0) 98))
+         (or (fx>= (fx+ p0 1) n) (not (sde-target-ch-p (byte lline (fx+ p0 1))))))
+        (t nil))))
+
+  ;; Finds the first comma-formatted integer followed by "B" or "bytes" starting at i in lline, or nil.
+  (def- sde-find-first-bytes-uint ((lline str) (i i64) (n i64)) -> (? i64)
+    (cond
+      ((fx>= i n) nil)
+      ((and (sde-digit-p (byte lline i))
+            (or (fx= i 0) (not (sde-target-ch-p (byte lline (fx- i 1))))))
+       (let ((pr (sde-parse-cuint-loop lline i n 0 nil)))
+         (if (and (not (null pr)) (sde-bytes-unit-at-p lline (cdr pr) n))
+           (car pr)
+           (sde-find-first-bytes-uint lline (if (null pr) (fx+ i 1) (cdr pr)) n))))
+      (t (sde-find-first-bytes-uint lline (fx+ i 1) n))))
+
+  ;; Checks a single visible line for stale AlienBrowser export, gate, assertion, or iOS Mach-O byte counts.
+  (def- sde-check-browser-line ((doc-rel str) (ln i64) (lline str) (metrics (vec i64))
+                                (errs-rev (list str))) -> (list str)
+    (let* ((n (len lline))
+           (ex (at metrics 0))
+           (gt (at metrics 1))
+           (sa (at metrics 2))
+           (io (at metrics 3))
+           (e1 (->> errs-rev
+                 (sde-scan-browser-before doc-rel ln lline 0 n " c-abi functions" ex "AlienBrowser Full C-ABI export count")
+                 (sde-scan-browser-before doc-rel ln lline 0 n " c-abi exports" ex "AlienBrowser Full C-ABI export count")
+                 (sde-scan-browser-before doc-rel ln lline 0 n " full exports" ex "AlienBrowser Full export count")
+                 (sde-scan-browser-before doc-rel ln lline 0 n " unified verification gates" gt "AlienBrowser verification gate count")
+                 (sde-scan-browser-before doc-rel ln lline 0 n " security assertions" sa "AlienBrowser security assertion count")
+                 (sde-scan-browser-before doc-rel ln lline 0 n " adversarial security assertions" sa "AlienBrowser security assertion count")))
+           (e2 (if (or (fx>= (string-find lline "browser" 0) 0)
+                       (fx>= (string-find lline "verification" 0) 0))
+                 (sde-scan-browser-before doc-rel ln lline 0 n "-gate" gt "AlienBrowser verification gate count" e1)
+                 e1))
+           (mo (string-find lline "mach-o" 0)))
+      (if (and (fx>= mo 0) (fx>= (string-find lline "ios" 0) 0))
+        (let ((raw-b (sde-find-first-bytes-uint lline (fx+ mo 6) n)))
+          (if (and (not (null raw-b)) (not (fx= raw-b io)))
+            (cons (cat "[BROWSER-BENCH-SYNC] " doc-rel ":" (str ln)
+                       ": stale AlienBrowser iOS arm64 Mach-O raw size '" (str raw-b)
+                       " B' (bench/browser/results.json has '" (str io) " B')")
+                  e2)
+            e2))
+        e2)))
+
+  ;; Tracks whether a line in a multi-pillar doc (docs/benchmarks.md) lies inside an AlienBrowser ## section.
+  (def- sde-step-browser-sec ((lline str) (in-sec bool)) -> bool
+    (let* ((n (len lline))
+           (i0 (sde-skip-hws lline 0 n)))
+      (if (and (fx<= (fx+ i0 3) n) (equal (sub lline i0 (fx+ i0 3)) "## "))
+        (fx>= (string-find lline "alienbrowser" i0) 0)
+        in-sec)))
+
+  ;; Iterates over lines of doc-rel outside code fences and HTML comments checking AlienBrowser JSON parity.
+  (def- sde-check-browser-bench-loop ((doc-rel str) (lines (list str)) (ln i64) (fstate (? (pair i64 i64)))
+                                      (in-comm bool) (scoped bool) (in-sec bool) (metrics (vec i64))
+                                      (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (sde-strip-cr (car lines)))
+             (fst (sde-step-fence line fstate))
+             (is-code (car fst))
+             (next-f (cdr fst)))
+        (if is-code
+          (sde-check-browser-bench-loop doc-rel (cdr lines) (fx+ ln 1) next-f in-comm scoped in-sec metrics errs-rev)
+          (let* ((hc (sde-strip-html-comm-loop line 0 (len line) in-comm nil))
+                 (next-c (car hc))
+                 (vis (cdr hc))
+                 (lline (sde-ascii-lower vis))
+                 (next-sec (if scoped (sde-step-browser-sec lline in-sec) t))
+                 (next-errs (if next-sec (sde-check-browser-line doc-rel ln lline metrics errs-rev) errs-rev)))
+            (sde-check-browser-bench-loop doc-rel (cdr lines) (fx+ ln 1) next-f next-c scoped next-sec metrics next-errs))))))
+
+  ;; Verifies AlienBrowser export, verification gate, security assertion, and iOS Mach-O counts in doc-rel against JSON.
+  (def sde-check-browser-bench-doc ((doc-rel str) (lines (list str)) (metrics (vec i64))) -> (list str)
+    (let ((scoped (equal doc-rel "docs/benchmarks.md")))
+      (sde-check-browser-bench-loop doc-rel lines 1 nil nil scoped (not scoped) metrics nil))))
