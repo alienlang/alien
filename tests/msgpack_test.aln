@@ -303,6 +303,48 @@
          (equal (mp/mp-encode forged-u8) (res/Err "msgpack: invalid MessagePack value shape"))
          (equal (mp/mp-to-json forged-bin) (res/Err "msgpack: invalid MessagePack value shape")))))
 
+;; Repeats byte string s n times into one wire string for depth-128 regression pins.
+(def- rep-wire ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-wire s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Verifies default max-depth=128 nested 1-entry and 9-entry maps plus 1- and 2-element arrays across decode, encode, canonical, and JSON bridge.
+(def- depth128-parity? () -> bool
+  (let* ((o (mp/mp-default-opts)) (canon (mp/mpopts-with-canonical? o t))
+         (m128-w (cat (rep-wire (wire (list 129 161 97)) 128 (strbuf-new 385)) (wire (list 1))))
+         (m9-hdr (wire (list 137 161 97 0 161 98 0 161 99 0 161 100 0 161 101 0 161 102 0 161 103 0 161 104 0 161 105)))
+         (m128-9-w (cat (rep-wire m9-hdr 128 (strbuf-new 4096)) (wire (list 1))))
+         (a128-w (cat (rep-wire (wire (list 145)) 128 (strbuf-new 129)) (wire (list 1))))
+         (a128-2-w (cat (rep-wire (wire (list 146 0)) 128 (strbuf-new 257)) (wire (list 1)))))
+    (and (match (mp/mp-decode m128-w)
+           ((res/Ok v)
+            (and (equal (mp/mp-encode v) (res/Ok m128-w))
+                 (equal (mp/mp-encode-opts v canon) (res/Ok m128-w))
+                 (match (mp/mp-to-json v)
+                   ((res/Ok jv) (match (mp/mp-from-json jv) ((res/Ok v2) (equal (mp/mp-encode v2) (res/Ok m128-w))) (_ nil)))
+                   (_ nil))))
+           (_ nil))
+         (match (mp/mp-decode m128-9-w)
+           ((res/Ok v)
+            (and (equal (mp/mp-encode v) (res/Ok m128-9-w))
+                 (match (mp/mp-to-json v)
+                   ((res/Ok jv) (match (mp/mp-from-json jv) ((res/Ok v2) (equal (mp/mp-encode-opts v2 canon) (res/Ok m128-9-w))) (_ nil)))
+                   (_ nil))))
+           (_ nil))
+         (match (mp/mp-decode a128-w)
+           ((res/Ok v)
+            (and (equal (mp/mp-encode v) (res/Ok a128-w))
+                 (match (mp/mp-to-json v)
+                   ((res/Ok jv) (match (mp/mp-from-json jv) ((res/Ok v2) (equal (mp/mp-encode v2) (res/Ok a128-w))) (_ nil)))
+                   (_ nil))))
+           (_ nil))
+         (match (mp/mp-decode a128-2-w)
+           ((res/Ok v)
+            (and (equal (mp/mp-encode v) (res/Ok a128-2-w))
+                 (match (mp/mp-to-json v)
+                   ((res/Ok jv) (match (mp/mp-from-json jv) ((res/Ok v2) (equal (mp/mp-encode v2) (res/Ok a128-2-w))) (_ nil)))
+                   (_ nil))))
+           (_ nil)))))
+
 ;; Returns the success marker only after every pure conformance section passes.
 (def main () -> str
   (cond
@@ -318,4 +360,5 @@
     ((not (stream-and-limits?)) "FAIL stream and budgets")
     ((not (json?)) "FAIL json bridge")
     ((not (fast-path-regressions?)) "FAIL fast-path regressions")
+    ((not (depth128-parity?)) "FAIL depth-128 Wasm32 parity")
     (t "ALL_TESTS_PASSED")))
