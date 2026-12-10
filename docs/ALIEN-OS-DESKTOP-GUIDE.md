@@ -32,7 +32,7 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
   - Untrusted app windows are clamped strictly below the strip (`title_y >= 40`, content `y >= 68`) and cannot paint, spoof, or overlap the `CAM` / `MIC` hardware indicators, session lock state, or launcher trigger.
   - All sensitive actions (Launcher, Camera consent, Photo Picker consent, Grant Revocation, and SAK System Menu) render at full luminance on Layer 3 over 35%-dimmed application layers and enforce a 400 ms exposure delay before accepting approval.
 - **Zero-Import `T3-Wasm` Microkernel (`alien_os_desktop.wasm`):**
-  - Compiled from `examples/alien_os/desktop/desktop_wasm.aln` with **0 Wasm imports** and 1 linear memory (`788,148 B` raw / `290,053 B` gzip, `283.3 KiB`).
+  - Compiled from `examples/alien_os/desktop/desktop_wasm.aln` (including built-in persistent AlienFS) with **0 Wasm imports** and 1 linear memory (`1,151,809 B` raw / `462,683 B` gzip, `451.8 KiB`).
   - Exposes only three C-ABI entry points (`os_k_boot`, `os_k_exec`, `os_k_read`) with 52-bit MAC-authenticated disjoint host/app handles, honest two-step presentation handoffs (`host_report_present`), strict 1:1 DPR view qualification, and sticky `framed_ro` view-only latching if embedded in an iframe.
   - Each of the 5 application and decoder workers (`alien_files`, `alien_browser`, `alien_pic`, `sec_inspector`, `ui_decode`) compiles under `TC1` (`--wasm-import-memory`, zero Section 5 defined memory) and passes binary schema and SHA-256 CID pinning before instantiation.
 - **Bare-Metal `T3-HW` Hardware Profile (`/dev/kvm`):**
@@ -48,20 +48,20 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
   - Supports create, edit, save, delete, and `Open Pic` handoff, with thumbnail decoding routed through the W6-bounded `ui_decode.wasm` worker pool.
 - **AlienPic (`dom=6`):**
   - Displays user-selected photos only after an explicit single-object `PHOTO-PICK` consent grant from the TCB Photo Picker overlay.
-  - Camera preview and snapshot capture require an active user-approved `CameraCap` overlay, lighting the kernel-verified red `CAM` pill on the top strip until `Stop Cam`, grant revocation, or SAK lock (`Ctrl+Alt+L`).
+  - Camera preview and snapshot capture require an active user-approved `CameraCap` overlay, lighting the kernel-verified red `CAM` pill on the top strip until `Stop Cam`, grant revocation, or SAK lock (`Ctrl+Alt+L`). In headless and zero-server browser mode, snapshots use a deterministic synthetic PNG fixture (no hardware webcam required).
 - **AlienBrowser (`dom=5` + `dom=100` `SUB`) & Opt-In Lazy V16 Engine:**
   - Renders browser chrome in `dom=5` hosting a commit-only `dom=100` `KIND-SUB` tab surface framed by a 2 px gold TCB cross-domain border.
   - Enforces fail-closed offline `TabPolicy` (`alien://` pages only; blocks `javascript:`, `data:`, `file:`, `http:`, and `https:` schemes with zero network fetches).
-  - Includes an opt-in, strictly lazy-loaded **AlienBrowser V16 Wasm Engine** (`examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs` + `alien_browser_v16.wasm`, `855,978 B` raw / `323,903 B` gzip, **0 Wasm imports**):
+  - Includes an opt-in, strictly lazy-loaded **AlienBrowser V16 Wasm Engine** (`examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs` + `alien_browser_v16.wasm`, `717,619 B` raw / `290,095 B` gzip, `283.3 KiB`, **0 Wasm imports**):
     - Cold desktop boot fetches **0 B** of `alien_browser_v16.wasm`, keeping cold `alien_os_desktop.wasm` untouched.
     - Activating **V16 HTML5** fetches and SHA-256-verifies `alien_browser_v16.wasm` against `desktop_manifest.json` before `WebAssembly.compile`, then renders local `alien://os/html5-lab` presets (**Grid Dashboard**, **CSS Cards & Tokens**, and **Interactive DOM Test**) directly to RGBA pixels on an isolated `<canvas>` with zero host DOM HTML injection.
 - **SecInspector (`dom=11`) & Live Interactive Attack Lab:**
   - Displays live domain provenance and active capability grants from kernel `ui_inspect`, with TCB-confirmed single-grant revocation.
-  - Click **Attack Lab** (`examples/alien_os/desktop/web/desktop_attack_lab.mjs`) to run **5 one-click adversarial attacks** (or **Run All 5 Attacks**) directly against the live Wasm32 kernel:
-    1. **Spoof TCB Strip Paint:** Untrusted `dom=6` attempts privileged layer surface creation (`ui_surface_create` kind `2`) and a forged `host_commit_tcb_frame`; kernel rejects both (`ERR_ARG` / `ERR_PERM`) and verifies `strip_verified === true` with live framebuffer digest parity.
+  - Click **Attack Lab** (`examples/alien_os/desktop/web/desktop_attack_lab.mjs`) to run **5 one-click adversarial attacks** (or **Run All 5 Attacks**) against a disposable isolated Wasm32 kernel instance cloned from the verified boot module (never mutating the live user session):
+    1. **Spoof TCB Strip Paint:** Untrusted `dom=6` attempts privileged layer surface creation (`ui_surface_create` kind `2`) and a forged `host_commit_tcb_frame`; kernel rejects both (`ERR_ARG` / `ERR_PERM`) and verifies `strip_verified === true` with exact before/after framebuffer SHA-256 parity.
     2. **Rogue Camera Snap (No Consent):** Untrusted `dom=6` calls `ui_media_place` and `ui_media_recv` without an active `CameraCap`; kernel denies both (`ERR_PERM`) and confirms the TCB `CAM` indicator remains OFF.
     3. **Cross-Domain File Exfiltration (`dom=6 -> dom=4`):** Untrusted `dom=6` calls `ui_object_tile` and `ui_tile_export` on a private `AlienFiles` object without a `PHOTO-PICK` grant; kernel rejects both (`ERR_PERM`) and logs live `ui_inspect` provenance rows.
-    4. **Revoked-Grant / Receipt Replay (`P8`):** Replays a burned single-use receipt (`ui_consent_complete`), a stale gesture epoch (`ui_consent_request`), and an invalid revocation handle (`ui_inspect_revoke`); kernel rejects all three deterministically.
+    4. **Revoked-Grant / Receipt Replay (`P8`):** Consumes a real single-use ONESHOT capability receipt (`net_flow_export` returns `OK` / `FLOW_ONLY`) and a fresh gesture token, then replays both burned handles; kernel rejects the replayed receipt (`ERR_STALE`) and burned gesture deterministically.
     5. **Hostile `javascript:` / `data:` / `file:` Navigation:** Attempts navigating `AlienBrowser` (`dom=5`) to `javascript:alert(1)`, `data:text/html,...`, and `file:///etc/passwd` plus covert `net_flow_export`; `TabPolicy` and the kernel block every attempt (`ERR_POLICY` / `ERR_PERM`) with zero script execution.
 
 ---
@@ -78,21 +78,21 @@ AlienOS Desktop separates every application, media decoder, browser tab, and sys
 
 Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/desktop_results.json) and `build_desktop.aln`:
 
-- **Cold Kernel Footprint (`alien_os_desktop.wasm`):**
-  - **283.3 KiB** gzip (`290,053 B` gzip / `788,148 B` raw)
+- **Cold Kernel Footprint (`alien_os_desktop.wasm`, with built-in persistent AlienFS):**
+  - **451.8 KiB** gzip (`462,683 B` gzip / `1,151,809 B` raw)
   - **0** Wasm imports
   - **0 B** `T2` desktop symbol delta
 - **Lazy Opt-In Browser Engine (`alien_browser_v16.wasm`):**
   - **0 B** fetched on cold boot
-  - **316.3 KiB** gzip (`323,903 B` gzip / `855,978 B` raw) when explicitly activated
+  - **283.3 KiB** gzip (`290,095 B` gzip / `717,619 B` raw) when explicitly activated
   - **0** Wasm imports
 - **Compositor & Input Routing Latency (Native x86-64):**
-  - **9.23 us** p50 10-surface composition (**1.73x** faster than C11 `-O3` at `15.98 us`, **3.18x** faster than V8 JS at `29.36 us`)
-  - **133.99 us** p50 100-surface composition (**4.6%** faster than C11 `-O3` at `140.19 us`)
+  - **9.23 us** p50 `1280x800` 10% clustered damage composition (**1.73x** faster than C11 `-O3` at `15.98 us`, **3.18x** faster than V8 JS at `29.36 us`)
+  - **133.99 us** p50 `1280x800` 100% full damage composition (**4.6%** faster than C11 `-O3` at `140.19 us`)
   - **0.022 us** (`22 ns`) p50 input focus routing
   - **8.67 us** p50 TCB strip verification and paint (**10.8x** faster than V8 JS at `93.85 us`)
 - **Compositor & Input Routing Latency (`T3-Wasm`):**
-  - **15.49 us** p50 10-surface composition (**1.90x** faster than V8 JS at `29.36 us`)
+  - **15.49 us** p50 `1280x800` 10% clustered damage composition (**1.90x** faster than V8 JS at `29.36 us`)
   - **0.23 us** p50 input focus routing
   - **46.10 us** p50 TCB strip verification and paint (**2.04x** faster than V8 JS at `93.85 us`)
 
