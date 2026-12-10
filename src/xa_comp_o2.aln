@@ -2182,7 +2182,36 @@
              (xa-o2-cse-rw-cont (cons 'mv-let (cons vars (cons val body))) rem rhs repl watched)
              (xa-o2-cse-rw-list body nshad (cons (list 1 (list 'mv-let vars val)) rem) rhs repl watched))))))))
 
-;; Explicit-stack check returning `t` when `scope` contains any `!ffi`, `extern-c`, or impure user call that
+;; Collect RHS expressions of binding list `bnds` (each `(var rhs)` or `((var : T) rhs)`), prepending onto `acc`.
+(def- xa-o2-cse-bnd-rhses (bnds acc)
+  (if (null bnds)
+    acc
+    (let ((b (car bnds)))
+      (xa-o2-cse-bnd-rhses (cdr bnds) (if (and (pairp b) (pairp (cdr b))) (cons (nth 1 b) acc) acc)))))
+
+;; Collect RHS expressions of parallel-`let` sibling bindings evaluated strictly after index `idx`.
+(def- xa-o2-cse-later-rhses (allb idx cur acc)
+  (if (null allb)
+    (reverse acc)
+    (let ((b (car allb)))
+      (xa-o2-cse-later-rhses (cdr allb) idx (fx+ cur 1)
+        (if (and (fx> cur idx) (pairp b) (pairp (cdr b))) (cons (nth 1 b) acc) acc)))))
+
+;; Collect expression lists from `cond` clauses onto `acc` without treating clause heads as call symbols.
+(def- xa-o2-cse-cond-exprs (clauses acc)
+  (if (null clauses)
+    acc
+    (let ((cl (car clauses)))
+      (xa-o2-cse-cond-exprs (cdr clauses) (if (pairp cl) (xa-rev-prepend cl acc) acc)))))
+
+;; Collect body expressions from `case` clauses onto `acc` without treating datum lists as calls.
+(def- xa-o2-cse-case-exprs (clauses acc)
+  (if (null clauses)
+    acc
+    (let ((cl (car clauses)))
+      (xa-o2-cse-case-exprs (cdr clauses) (if (and (pairp cl) (pairp (cdr cl))) (xa-rev-prepend (cdr cl) acc) acc)))))
+
+;; Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
 ;; could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
 (def- xa-o2-cse-scope-has-ffi-p (stk funs ctxinfo)
   (if (null stk)
@@ -2198,6 +2227,26 @@
                 (cap (xa-op-required-cap hn))
                 (frec (xa-sb-get-val hn funs)))
            (cond
+             ((or (equal hn "let") (equal hn "let*"))
+              (let ((bnds (if (pairp (cdr x)) (nth 1 x) nil))
+                    (body (if (pairp (cdr x)) (cddr x) nil)))
+                (xa-o2-cse-scope-has-ffi-p (xa-o2-cse-bnd-rhses bnds (xa-rev-prepend body rem)) funs ctxinfo)))
+             ((equal hn "mv-let")
+              (let ((rhs (if (and (pairp (cdr x)) (pairp (cddr x))) (nth 2 x) nil))
+                    (body (if (and (pairp (cdr x)) (pairp (cddr x))) (cdr (cddr x)) nil)))
+                (xa-o2-cse-scope-has-ffi-p (cons rhs (xa-rev-prepend body rem)) funs ctxinfo)))
+             ((equal hn "cond")
+              (xa-o2-cse-scope-has-ffi-p (xa-o2-cse-cond-exprs (cdr x) rem) funs ctxinfo))
+             ((equal hn "case")
+              (let ((scr (if (pairp (cdr x)) (nth 1 x) nil))
+                    (cls (if (pairp (cdr x)) (cddr x) nil)))
+                (xa-o2-cse-scope-has-ffi-p (cons scr (xa-o2-cse-case-exprs cls rem)) funs ctxinfo)))
+             ((or (equal hn "lambda") (equal hn "fn"))
+              (xa-o2-cse-scope-has-ffi-p rem funs ctxinfo))
+             ((equal hn "set!")
+              (let ((val (if (and (pairp (cdr x)) (pairp (cddr x))) (nth 2 x) nil)))
+                (xa-o2-cse-scope-has-ffi-p (cons val rem) funs ctxinfo)))
+             ((or (equal hn "funcall") (equal hn "apply")) t)
              ((or (equal cap "ffi") (equal cap "io+ffi")) t)
              ((and (not (null frec))
                    (null (xa-o2-funs-pure-raw-p hn funs (xa-nth-safe 6 ctxinfo) (xa-nth-safe 7 ctxinfo) (nth 2 ctxinfo))))
@@ -2233,7 +2282,10 @@
                   nil)
                  ((and (not (null ctxinfo))
                        (not (null (xa-sb-get-val opname (nth 1 ctxinfo))))
-                       (xa-o2-cse-scope-has-ffi-p scope (nth 1 ctxinfo) ctxinfo))
+                       (let ((chk (if (null isstar)
+                                    (xa-append-fast (xa-o2-cse-later-rhses allb idx 0 nil) scope)
+                                    scope)))
+                         (xa-o2-cse-scope-has-ffi-p chk (nth 1 ctxinfo) ctxinfo)))
                   nil)
                  ((xa-o2-cse-occurs-loop (xa-push-exprs-with nil nil scope) rhs watched)
                   (xa-o2-cse-rw-list scope nil nil rhs (sym vname) watched))
