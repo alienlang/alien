@@ -1,0 +1,219 @@
+;;; tests/deflate_stream_test.aln -- Unit, differential, boundary, and error-precedence tests for lib/deflate_stream.aln
+
+(import result :as res)
+(import deflate :as df)
+(import deflate_stream :as ds)
+
+;; Asserts cond is truthy or fails with msg.
+(def- assert-true ((cond bool) (msg str)) -> i64
+  (if cond 1 (error (cat "ASSERT_FAIL: " msg))))
+
+;; Asserts two strings are equal.
+(def- assert-eq-str ((got str) (want str) (msg str)) -> i64
+  (if (equal got want) 1 (error (cat "ASSERT_FAIL: " msg " got=" got " want=" want))))
+
+;; Asserts two i64 values are equal.
+(def- assert-eq-i64 ((got i64) (want i64) (msg str)) -> i64
+  (if (fx= got want) 1 (error (cat "ASSERT_FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+;; Builds a string from a list of byte values.
+(def- bytes-of-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-of-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Converts a list of integers (0..255) into a byte string.
+(def- bytes-of ((xs (list i64))) -> str
+  (bytes-of-loop xs (strbuf-new (length xs))))
+
+;; Builds a deterministic repeating pattern string of length n.
+(def- make-pattern ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (make-pattern n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) (fxshr i 4)) 255)))))
+
+;; Appends s k times into sb.
+(def- push-rep ((sb !strbuf) (s str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (push-rep (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; Appends big-endian 32-bit unsigned integer to sb.
+(def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+;; Builds a slice list splitting [0..n) into 1-byte slices.
+(def- split-1byte ((i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) (reverse acc) (split-1byte (fx+ i 1) n (cons (cons i (fx+ i 1)) acc))))
+
+;; Drives ZlibStream to completion with fixed (step-in, step-out) and collects output into !strbuf.
+(def- drain-loop ((s ds/ZlibStream) (si i64) (so i64) (sb !strbuf) (iters i64)) -> (res/Result str str)
+  (if (fx<= iters 0)
+    (res/Err "drain-loop: iteration limit exceeded")
+    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s si so))
+           (st (ds/zlib-stream-out s1))
+           (code (ds/zlibstep-status st))
+           (prod (ds/zlibstep-produced st))
+           ((sb1 !strbuf) (if (fx> prod 0) (strbuf-push-str! sb (ds/zlibstep-bytes st)) sb)))
+      (cond
+        ((fx= code 1) (res/Ok (strbuf-to-str sb1)))
+        ((fx= code -1) (res/Err (ds/zlibstep-err-msg st)))
+        ((fx= code 2) (res/Err "unexpected NeedOut"))
+        (t (drain-loop s1 si so sb1 (fx- iters 1)))))))
+
+;; Reassembles chunked u8-vec pages into a flat string.
+(def- chunks-to-str ((chunks (vec u8-vec)) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((pg (vec-ref chunks i)))
+      (chunks-to-str chunks (fx+ i 1) n (strbuf-push-str! sb (bytes-from-tvec pg 0 (u8-vec-len pg)))))))
+
+;; Builds a zlib stream: stored block (prefix) + fixed match (len=258, dist=3) + EOB.
+(def- make-dist3-zlib ((prefix str) (b0 i64) (b1 i64) (b2 i64)) -> (pair str str)
+  (let* ((plen (len prefix)) (nlen (fxxor plen 65535))
+         (pat (bytes-of (list b0 b1 b2)))
+         (want (strbuf-to-str (push-rep (strbuf-push-str! (strbuf-new (fx+ plen 258)) prefix) pat 86)))
+         (ad (adler32-update 1 want 0 (len want)))
+         ((z0 !strbuf) (strbuf-new (fx+ plen 16)))
+         ((z1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z0 120) 1))
+         ((z2 !strbuf) (strbuf-push-byte! z1 0))
+         ((z3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z2 (fxand plen 255)) (fxshr plen 8)))
+         ((z4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! z3 (fxand nlen 255)) (fxshr nlen 8)))
+         ((z5 !strbuf) (strbuf-push-str! z4 prefix))
+         ((z6 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! z5 27) 69) 0)))
+    (cons (strbuf-to-str (push-be32 z6 ad)) want)))
+
+;; Tests multi-slice arbitrary splits and (step-in, step-out) combinations across stored/fixed/dynamic blocks.
+(def- test-splits-and-steps () -> i64
+  (let* ((p1 (make-pattern 40000 0 (strbuf-new 40000)))
+         (z1 (df/zlib-compress p1))
+         (n1 (len z1))
+         (sl-1b (split-1byte 0 n1 nil))
+         (r1 (drain-loop (ds/zlib-stream-init-slices z1 sl-1b 40000 65536 1024 nil) 1 7 (strbuf-new 40000) 200000))
+         (r2 (drain-loop (ds/zlib-stream-init z1 0 n1 40000) 17 4096 (strbuf-new 40000) 200000))
+         (r3 (drain-loop (ds/zlib-stream-init z1 0 n1 40000) 4096 32768 (strbuf-new 40000) 200000))
+         (c1 (ds/zlib-stream-inflate-chunks z1 sl-1b 40000 100000))
+         (two-blk (bytes-of (list 120 1 0 1 0 254 255 0 1 1 0 254 255 127 0 129 0 128)))
+         (r-2b (drain-loop (ds/zlib-stream-init two-blk 0 (len two-blk) 2) 1 1 (strbuf-new 2) 100)))
+    (progn
+      (assert-true (match r1 ((res/Ok s) (equal s p1)) ((res/Err _) nil)) "1-byte slices step-in=1 step-out=7")
+      (assert-true (match r2 ((res/Ok s) (equal s p1)) ((res/Err _) nil)) "step-in=17 step-out=4096")
+      (assert-true (match r3 ((res/Ok s) (equal s p1)) ((res/Err _) nil)) "step-in=4096 step-out=32768")
+      (assert-true
+        (match c1
+          ((res/Ok pt)
+           (let ((ch (car pt)) (tot (cdr pt)))
+             (and (fx= tot 40000) (fx= (vec-len ch) 2)
+                  (fx= (u8-vec-len (vec-ref ch 0)) 32768)
+                  (fx= (u8-vec-len (vec-ref ch 1)) 7232)
+                  (equal (chunks-to-str ch 0 2 (strbuf-new 40000)) p1))))
+          ((res/Err _) nil))
+        "inflate-chunks 40000B canonical 32KiB + 7232B pages")
+      (assert-true (match r-2b ((res/Ok s) (equal s (bytes-of (list 0 127)))) ((res/Err _) nil)) "two-block 1x1 PNG stream")
+      5)))
+
+;; Tests 8-way bounded history wraparound across 32,768 B with overlapping dist=3 and dist=32768 matches.
+(def- test-history-wraparound () -> i64
+  (let* ((pref (cat (bytes-from-tvec (u8-vec-make 32765 65) 0 32765) "XYZ"))
+         (pr (make-dist3-zlib pref 88 89 90))
+         (z (car pr)) (want (cdr pr))
+         (r-s1 (drain-loop (ds/zlib-stream-init z 0 (len z) (len want)) 4096 13 (strbuf-new (len want)) 200000))
+         (r-ch (ds/zlib-stream-inflate-chunks z (list (cons 0 (len z))) (len want) 16))
+         ;; Large repeating pattern with long-distance matches (step-out=1 exercises O(1) 8-way carry compaction).
+         (big-unit (make-pattern 16384 0 (strbuf-new 16384)))
+         (big-p (strbuf-to-str (push-rep (strbuf-new 131072) big-unit 8)))
+         (big-z (df/zlib-compress big-p))
+         (r-big1 (drain-loop (ds/zlib-stream-init big-z 0 (len big-z) 131072) 4096 1 (strbuf-new 131072) 200000)))
+    (progn
+      (assert-true (match r-s1 ((res/Ok s) (equal s want)) ((res/Err _) nil)) "dist=3 page-crossing match step-out=13")
+      (assert-true
+        (match r-ch
+          ((res/Ok pt) (and (fx= (cdr pt) (len want)) (equal (chunks-to-str (car pt) 0 (vec-len (car pt)) (strbuf-new (len want))) want)))
+          ((res/Err _) nil))
+        "dist=3 page-crossing match inflate-chunks")
+      (assert-true (match r-big1 ((res/Ok s) (equal s big-p)) ((res/Err _) nil)) "128KiB step-out=1 O(1) 8-way history")
+      3)))
+
+;; Tests NeedOut (status=2), exact-cap draining, empty stream, terminal idempotency, bounds, and work budgets.
+(def- test-needout-cap-and-budgets () -> i64
+  (let* ((p "hello-world-needout-test")
+         (z (df/zlib-compress p))
+         ;; step-out == 0 with pending output and total-out < max-out must return status == 2 (NeedOut).
+         ((s0 ds/ZlibStream) (ds/zlib-stream-init z 0 (len z) 100))
+         ((s1 ds/ZlibStream) (ds/zlib-stream-step! s0 4096 0))
+         (o1 (ds/zlib-stream-out s1))
+         ;; Follow-up with step-out > 0 must complete cleanly.
+         (r1 (drain-loop s1 4096 100 (strbuf-new 100) 100))
+         ;; Empty stream (max-out == 0) with step-out == 0 must drain cleanly to Done.
+         (ze (df/zlib-compress ""))
+         ((se0 ds/ZlibStream) (ds/zlib-stream-init ze 0 (len ze) 0))
+         ((se1 ds/ZlibStream) (ds/zlib-stream-step! se0 4096 0))
+         (oe1 (ds/zlib-stream-out se1))
+         ;; Idempotent call on Done.
+         ((se2 ds/ZlibStream) (ds/zlib-stream-step! se1 4096 0))
+         (oe2 (ds/zlib-stream-out se2))
+         ;; Invalid step bounds -> terminal Err, idempotent on retry.
+         ((sb0 ds/ZlibStream) (ds/zlib-stream-init z 0 (len z) 100))
+         ((sb1 ds/ZlibStream) (ds/zlib-stream-step! sb0 0 10))
+         (ob1 (ds/zlib-stream-out sb1))
+         ((sb2 ds/ZlibStream) (ds/zlib-stream-step! sb1 10 10))
+         (ob2 (ds/zlib-stream-out sb2))
+         ;; Packed slice-count cap rejection.
+         ((sc0 ds/ZlibStream) (ds/zlib-stream-init-slices-with-cap z (list (cons 0 2) (cons 2 4) (cons 4 (len z))) 100 -1 -1 nil 2))
+         (oc0 (ds/zlib-stream-out sc0))
+         ;; work-limit == 1 across two data-producing stored blocks must fail with block budget exceeded.
+         (two-blk (bytes-of (list 120 1 0 1 0 254 255 65 1 1 0 254 255 66 0 132 0 132)))
+         (r-wl (drain-loop (ds/zlib-stream-init-slices two-blk (list (cons 0 (len two-blk))) 2 1 1024 nil) 4096 10 (strbuf-new 4) 100)))
+    (progn
+      (assert-eq-i64 (ds/zlibstep-status o1) 2 "step-out=0 pending output returns NeedOut=2")
+      (assert-eq-i64 (ds/zlibstep-produced o1) 0 "NeedOut produced=0")
+      (assert-eq-i64 (ds/zlibstep-consumed o1) 0 "NeedOut consumed=0")
+      (assert-true (match r1 ((res/Ok s) (equal s p)) ((res/Err _) nil)) "resume after NeedOut completes")
+      (assert-eq-i64 (ds/zlibstep-status oe1) 1 "empty stream step-out=0 drains to Done")
+      (assert-eq-i64 (ds/zlibstep-status oe2) 1 "Done is idempotent")
+      (assert-eq-i64 (ds/zlibstep-status ob1) -1 "step-in=0 rejected")
+      (assert-eq-str (ds/zlibstep-err-msg ob1) "deflate-stream: invalid step bounds" "invalid step bounds msg")
+      (assert-eq-str (ds/zlibstep-err-msg ob2) "deflate-stream: invalid step bounds" "Err is idempotent")
+      (assert-eq-str (ds/zlibstep-err-msg oc0) "deflate-stream: slice count exceeds limit" "slice count cap msg")
+      (assert-true (match r-wl ((res/Err m) (equal m "deflate: block budget exceeded")) ((res/Ok _) nil)) "work-limit=1 exhausted on 2nd data block")
+      11)))
+
+;; Tests large-compat? policy differences, trailer/EOF verification, and error precedence vs lib/deflate.aln.
+(def- test-compat-and-errors () -> i64
+  (let* (;; 78 01 01 02 00 fd ff at expected=1: large-compat=t -> output exceeds limit, nil -> unexpected end of stream.
+         (tr-st (bytes-of (list 120 1 1 2 0 253 255)))
+         (r-lc-t (drain-loop (ds/zlib-stream-init-slices tr-st (list (cons 0 (len tr-st))) 1 -1 -1 t) 4096 16 (strbuf-new 4) 50))
+         (r-lc-f (drain-loop (ds/zlib-stream-init-slices tr-st (list (cons 0 (len tr-st))) 1 -1 -1 nil) 4096 16 (strbuf-new 4) 50))
+         ;; 78 01 05 00 00 00: dynamic block with all-zero CL lengths.
+         (bad-cl (bytes-of (list 120 1 5 0 0 0)))
+         (r-cl-t (drain-loop (ds/zlib-stream-init-slices bad-cl (list (cons 0 (len bad-cl))) 16 -1 -1 t) 4096 16 (strbuf-new 4) 50))
+         (r-cl-f (drain-loop (ds/zlib-stream-init-slices bad-cl (list (cons 0 (len bad-cl))) 16 -1 -1 nil) 4096 16 (strbuf-new 4) 50))
+         ;; Trailing garbage byte after valid Adler-32 trailer (already prefetched into bb).
+         (valid (df/zlib-compress "abc"))
+         (with-trail (cat valid "X"))
+         (r-tr (drain-loop (ds/zlib-stream-init with-trail 0 (len with-trail) 16) 4096 16 (strbuf-new 16) 50))
+         ;; Truncated Adler-32 trailer.
+         (trunc-ad (sub valid 0 (fx- (len valid) 1)))
+         (r-ta (drain-loop (ds/zlib-stream-init trunc-ad 0 (len trunc-ad) 16) 4096 16 (strbuf-new 16) 50))
+         ;; Bad Adler-32 checksum.
+         (bad-ad (cat (sub valid 0 (fx- (len valid) 1)) (bytes-of (list (fxxor (byte valid (fx- (len valid) 1)) 1)))))
+         (r-ba (drain-loop (ds/zlib-stream-init bad-ad 0 (len bad-ad) 16) 4096 16 (strbuf-new 16) 50))
+         ;; Output exceeds max-out.
+         (r-ov (drain-loop (ds/zlib-stream-init valid 0 (len valid) 2) 4096 16 (strbuf-new 16) 50)))
+    (progn
+      (assert-true (match r-lc-t ((res/Err m) (equal m "deflate: output exceeds limit")) ((res/Ok _) nil)) "large-compat=t stored cap before EOF")
+      (assert-true (match r-lc-f ((res/Err m) (equal m "deflate: unexpected end of stream")) ((res/Ok _) nil)) "large-compat=nil stored EOF before cap")
+      (assert-true (match r-cl-t ((res/Err m) (equal m "deflate: invalid code lengths")) ((res/Ok _) nil)) "large-compat=t generic code lengths msg")
+      (assert-true (match r-cl-f ((res/Err m) (equal m "deflate: invalid code length code lengths")) ((res/Ok _) nil)) "large-compat=nil specific CL msg")
+      (assert-true (match r-tr ((res/Err m) (equal m "zlib: trailing data after stream")) ((res/Ok _) nil)) "prefetched trailing byte rejected")
+      (assert-true (match r-ta ((res/Err m) (equal m "zlib: truncated adler-32 trailer")) ((res/Ok _) nil)) "truncated adler-32 rejected")
+      (assert-true (match r-ba ((res/Err m) (equal m "zlib: adler-32 mismatch")) ((res/Ok _) nil)) "bad adler-32 rejected")
+      (assert-true (match r-ov ((res/Err m) (equal m "deflate: output exceeds limit")) ((res/Ok _) nil)) "max-out exceeded rejected")
+      8)))
+
+;; Runs all deflate_stream tests and returns "ALL_TESTS_PASSED <count>".
+(def main () -> str
+  (let* ((n1 (test-splits-and-steps))
+         (n2 (test-history-wraparound))
+         (n3 (test-needout-cap-and-budgets))
+         (n4 (test-compat-and-errors)))
+    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ n1 n2) (fx+ n3 n4))))))
