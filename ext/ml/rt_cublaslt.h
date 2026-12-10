@@ -117,9 +117,9 @@ typedef struct {
 #define RT_LT_GRAPH_RESERVES 4
 #define RT_LT_WORKSPACE_BYTES (32 * 1024 * 1024)
 #define RT_LT_TUNE_MIN_FMA (UINT64_C(128) * 1024 * 1024)
-/* CR12-W2: raise tuning ceilings to 256B FMA so large GEMMs like DCN-16L [2048,4096,4096] (34.4B) are tuned. */
-#define RT_LT_TUNE_MAX_FMA (UINT64_C(256) * 1024 * 1024 * 1024)
-#define RT_LT_PLAIN_TUNE_MAX_FMA (UINT64_C(256) * 1024 * 1024 * 1024)
+/* Raise tuning ceilings to 4T FMA so Blackwell-scale GEMMs like [8192,28672,8192] (1.92T) are tuned. */
+#define RT_LT_TUNE_MAX_FMA (UINT64_C(4096) * 1024 * 1024 * 1024)
+#define RT_LT_PLAIN_TUNE_MAX_FMA (UINT64_C(4096) * 1024 * 1024 * 1024)
 #define RT_LT_PREPARE_CANDIDATES 32
 #define RT_LT_PREPARE_CANDIDATES_16 RT_LT_PREPARE_CANDIDATES
 #define RT_LT_PLAIN_CANDIDATES 32
