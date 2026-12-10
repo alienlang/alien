@@ -1,0 +1,176 @@
+;;; bench/media/w10_charts.aln -- Wave 10 v3 validation helpers for bench/media/gen_charts.aln.
+
+(module w10_charts
+  (export validate-w10-oracle validate-jpeg-parity validate-jpeg-arm-settings allowed-div-classes)
+  (import str :as s)
+  (import sjson :as j)
+
+  ;; Safe map lookup returning nil on non-map or missing key.
+  (def- jget ((m any) (k str)) -> any
+    (if (mapp m) (get m k) nil))
+
+  ;; True iff s is a 64-char lowercase hex string.
+  (def- hex64-p ((v any)) -> bool
+    (and (stringp v) (fx= (len (str v)) 64) (hex-go (str v) 0 64)))
+
+  ;; Checks s[i..n) are lowercase hex bytes.
+  (def- hex-go ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+          (hex-go s (fx+ i 1) n)
+          nil))))
+
+  ;; Lowercase hex SHA-256 of file at path.
+  (def- file-sha ((path str)) -> str !fs-ro
+    (let ((d (sha256 (read-file path))))
+      (sha-hex d 0 (len d) (strbuf-new 64))))
+
+  ;; Tail-recursive hex conversion for sha256 digest bytes.
+  (def- sha-hex ((d str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte d i)) (hx "0123456789abcdef"))
+        (sha-hex d (fx+ i 1) n
+                 (strbuf-push-str! (strbuf-push-str! sb (sub hx (fxshr b 4) (fx+ (fxshr b 4) 1)))
+                                   (sub hx (fxand b 15) (fx+ (fxand b 15) 1)))))))
+
+  ;; Allowed Wave 10 divergence class names from bench/media/w10_divergences.manifest.
+  (def allowed-div-classes () -> (list str)
+    (list "acc_acc_warn_extraneous" "acc_acc_warn_adobe"
+          "acc_rej_multiscan" "acc_rej_unknown_marker"
+          "rej_acc_zero_dqt" "rej_acc_dup_prog"
+          "rej_acc_missing_dht" "rej_acc_bad_huff"))
+
+  ;; Sums positive fixnum values in map m whose keys are all in allowed; returns -1 on any invalid key or value.
+  (def- sum-div-classes ((m any) (ks (list str)) (allowed (list str)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (let* ((k (car ks)) (v (jget m k)))
+        (if (and (member k allowed) (fixnump v) (fx> v 0))
+          (sum-div-classes m (cdr ks) allowed (fx+ acc v))
+          -1))))
+
+  ;; Validates oracle.w10_jpeg_oracle in v3: 2000-case mutant tally, manifest & corpus digests,
+  ;; allowed divergence classes summing to policy_divergences, and 7 fixtures + 186 holdout encodes.
+  (def validate-w10-oracle ((o any)) -> str !fs-ro
+    (let* ((w (jget o "w10_jpeg_oracle"))
+           (inp (jget w "inputs")) (bok (jget w "both_ok")) (berr (jget w "both_err"))
+           (sw (jget w "alien_strict_warn")) (pdiv (jget w "policy_divergences"))
+           (fs (jget w "failures")) (dc (jget w "divergence_classes"))
+           (fxp (jget w "fixtures_passed")) (hop (jget w "holdout_cases_passed")))
+      (cond
+        ((not (mapp w)) "missing oracle.w10_jpeg_oracle")
+        ((not (and (fixnump inp) (fx= inp 2000))) "w10_jpeg_oracle.inputs must be 2000")
+        ((not (and (fixnump bok) (fixnump berr) (fixnump sw) (fixnump pdiv)
+                   (fx>= bok 0) (fx>= berr 0) (fx>= sw 0) (fx>= pdiv 0)
+                   (fx= (fx+ bok (fx+ berr (fx+ sw pdiv))) 2000)))
+         "w10_jpeg_oracle counts do not sum to 2000")
+        ((not (and (vecp fs) (fx= (vec-len fs) 0))) "w10_jpeg_oracle has non-empty failures")
+        ((not (equal (jget w "manifest_sha256") (file-sha "bench/media/w10_divergences.manifest")))
+         "w10_jpeg_oracle.manifest_sha256 does not match bench/media/w10_divergences.manifest")
+        ((not (hex64-p (jget w "corpus_sha256"))) "w10_jpeg_oracle.corpus_sha256 is not 64 hex digits")
+        ((not (and (mapp dc) (fx= (sum-div-classes dc (map-keys dc) (allowed-div-classes) 0) pdiv)))
+         "w10_jpeg_oracle.divergence_classes has unknown class or does not sum to policy_divergences")
+        ((not (and (fixnump fxp) (fx= fxp 7) (fixnump hop) (fx= hop 186)))
+         "w10_jpeg_oracle must record fixtures_passed=7 and holdout_cases_passed=186")
+        (t ""))))
+
+  ;; Parses a decimal string or number to f64, returning -1.0 on invalid input.
+  (def- parse-f64 ((v any)) -> f64
+    (cond
+      ((f64p v) v)
+      ((fixnump v) (f64 v))
+      ((and (stringp v) (fx> (len (str v)) 0))
+       (let ((p (parse-lisp (str v))))
+         (if (and (pairp p) (or (f64p (car p)) (fixnump (car p)))) (f64 (car p)) -1.0)))
+      (t -1.0)))
+
+  ;; Validates one JPEG decode parity evidence map against expected meta and bytes.
+  (def- check-jdec-ev ((m any) (wmeta str) (wbytes i64) (label str)) -> str
+    (cond
+      ((not (mapp m)) (cat "missing jpeg_scored_parity decode record for " label))
+      ((not (equal (jget m "status") "identical")) (cat "jpeg_scored_parity decode status != identical for " label))
+      ((not (equal (jget m "meta") wmeta)) (cat "jpeg_scored_parity decode geometry mismatch for " label))
+      ((not (and (fixnump (jget m "bytes")) (fx= (jget m "bytes") wbytes)))
+       (cat "jpeg_scored_parity decode byte count mismatch for " label))
+      ((not (hex64-p (jget m "sha256"))) (cat "jpeg_scored_parity decode sha256 invalid for " label))
+      (t "")))
+
+  ;; Validates one JPEG encode mode sub-map (opt or fast): 0 warnings, geometry, PSNR gate, size ratio <= 1.02.
+  (def- check-jenc-mode ((m any) (wmeta str) (label str)) -> str
+    (let* ((wa (jget m "warns_a")) (wt (jget m "warns_t"))
+           (ba (jget m "bytes_a")) (bt (jget m "bytes_t"))
+           (ma (parse-f64 (jget m "mse_a"))) (mt (parse-f64 (jget m "mse_t")))
+           (pa (parse-f64 (jget m "psnr_a"))) (pt (parse-f64 (jget m "psnr_t"))))
+      (cond
+        ((not (mapp m)) (cat "missing jpeg_scored_parity encode mode for " label))
+        ((not (and (equal (jget m "meta_a") wmeta) (equal (jget m "meta_t") wmeta)))
+         (cat "jpeg_scored_parity encode geometry mismatch for " label))
+        ((not (and (fixnump wa) (fx= wa 0) (fixnump wt) (fx= wt 0)))
+         (cat "jpeg_scored_parity encode warnings != 0 for " label))
+        ((not (and (fixnump ba) (fx> ba 0) (fixnump bt) (fx> bt 0)))
+         (cat "jpeg_scored_parity encode byte counts invalid for " label))
+        ((f64> (f64/ (f64 ba) (f64 bt)) 1.02)
+         (cat "jpeg_scored_parity encode size ratio exceeds 1.02 for " label))
+        ((or (f64< ma 0.0) (f64< mt 0.0) (f64< pa 0.0) (f64< pt 0.0))
+         (cat "jpeg_scored_parity encode MSE/PSNR invalid for " label))
+        ((not (or (f64= ma 0.0) (if (f64= mt 0.0) (not (f64> ma 0.25)) (not (f64< pa (f64- pt 0.25))))))
+         (cat "jpeg_scored_parity encode PSNR gate failed for " label))
+        (t ""))))
+
+  ;; Validates one JPEG encode parity record (both opt and fast).
+  (def- check-jenc-ev ((m any) (wmeta str) (label str)) -> str
+    (let ((e1 (check-jenc-mode (jget m "opt") wmeta (cat label " opt")))
+          (e2 (check-jenc-mode (jget m "fast") wmeta (cat label " fast"))))
+      (cond ((not (mapp m)) (cat "missing jpeg_scored_parity encode record for " label))
+            ((not (equal (jget m "status") "identical")) (cat "jpeg_scored_parity encode status != identical for " label))
+            ((fx> (len e1) 0) e1)
+            (t e2))))
+
+  ;; Returns the first non-empty error string in xs, or "".
+  (def- first-err ((xs (list str))) -> str
+    (cond ((null xs) "") ((fx> (len (car xs)) 0) (car xs)) (t (first-err (cdr xs)))))
+
+  ;; Validates oracle.jpeg_scored_parity across both plain and sanitized flavors and checks cross-flavor agreement.
+  (def validate-jpeg-parity ((o any)) -> str
+    (let* ((jp (jget o "jpeg_scored_parity")) (pl (jget jp "plain")) (sn (jget jp "san")))
+      (if (not (and (mapp jp) (mapp pl) (mapp sn)))
+        "missing oracle.jpeg_scored_parity plain/san evidence"
+        (let* ((d1 "jpeg-decode/photo1080_q75") (d2 "jpeg-decode/photo12mp_prog_q85")
+               (e1 "jpeg-encode/photo_1920x1080_q75") (e2 "jpeg-encode/gray_1920x1080_q75")
+               (err (first-err
+                      (list (check-jdec-ev (jget pl d1) "1920x1080x3x8" 6220800 (cat d1 " plain"))
+                            (check-jdec-ev (jget sn d1) "1920x1080x3x8" 6220800 (cat d1 " san"))
+                            (check-jdec-ev (jget pl d2) "4032x3024x3x8" 36578304 (cat d2 " plain"))
+                            (check-jdec-ev (jget sn d2) "4032x3024x3x8" 36578304 (cat d2 " san"))
+                            (check-jenc-ev (jget pl e1) "1920x1080x3x8" (cat e1 " plain"))
+                            (check-jenc-ev (jget sn e1) "1920x1080x3x8" (cat e1 " san"))
+                            (check-jenc-ev (jget pl e2) "1920x1080x1x8" (cat e2 " plain"))
+                            (check-jenc-ev (jget sn e2) "1920x1080x1x8" (cat e2 " san"))))))
+          (cond
+            ((fx> (len err) 0) err)
+            ((not (and (equal (jget (jget pl d1) "sha256") (jget (jget sn d1) "sha256"))
+                       (equal (jget (jget pl d2) "sha256") (jget (jget sn d2) "sha256"))))
+             "jpeg_scored_parity plain vs san decoded SHA-256 mismatch")
+            ((not (and (equal (jget (jget (jget pl e1) "opt") "bytes_a") (jget (jget (jget sn e1) "opt") "bytes_a"))
+                       (equal (jget (jget (jget pl e1) "fast") "bytes_a") (jget (jget (jget sn e1) "fast") "bytes_a"))
+                       (equal (jget (jget (jget pl e2) "opt") "bytes_a") (jget (jget (jget sn e2) "opt") "bytes_a"))
+                       (equal (jget (jget (jget pl e2) "fast") "bytes_a") (jget (jget (jget sn e2) "fast") "bytes_a"))))
+             "jpeg_scored_parity plain vs san encoded byte count mismatch")
+            (t ""))))))
+
+  ;; Pins the exact JPEG arm_settings strings in v3 so arbitrary nonblank strings are rejected.
+  (def validate-jpeg-arm-settings ((as any)) -> str
+    (cond
+      ((not (equal (jget as "alien-fast") "-O2; jpeg-encode-fast (Q75, optimize-huffman=nil)"))
+       "arm_settings.alien-fast does not match pinned setting")
+      ((not (equal (jget as "libjpeg-turbo") "3.1.0, -O3; JDCT_ISLOW, fancy upsampling, no block smoothing"))
+       "arm_settings.libjpeg-turbo does not match pinned setting")
+      ((not (equal (jget as "libjpeg-turbo-c") "3.1.0, -O3; JSIMD_FORCENONE=1 portable C JDCT_ISLOW"))
+       "arm_settings.libjpeg-turbo-c does not match pinned setting")
+      ((not (equal (jget as "libjpeg-turbo-opt") "3.1.0, -O3; Q75, JDCT_ISLOW, optimize_coding=TRUE"))
+       "arm_settings.libjpeg-turbo-opt does not match pinned setting")
+      ((not (equal (jget as "libjpeg-turbo-fast") "3.1.0, -O3; Q75, JDCT_ISLOW, optimize_coding=FALSE"))
+       "arm_settings.libjpeg-turbo-fast does not match pinned setting")
+      (t ""))))
