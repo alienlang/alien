@@ -922,6 +922,13 @@
     ((not (fx= (fxand mask (fxshl 1 i)) 0)) i)
     (t (xav-first-bit-loop mask (fx+ i 1)))))
 
+;; Return the lowest set bit index in `[i, 32)` of 32-bit mask `mask`, or `-1` (for AArch64 32-register/32-slot masks).
+(def xav-a64-first-bit ((mask i64) (i i64)) -> i64
+  (cond
+    ((fx>= i 32) -1)
+    ((not (fx= (fxand mask (fxshl 1 i)) 0)) i)
+    (t (xav-a64-first-bit mask (fx+ i 1)))))
+
 ;; Check whether [rbp + off] is inside the GC-scanned local slot window [-8*(nslots+1), -40]
 (def xav-is-gc-slot-p ((framed bool) (nslots i64) (off i64)) -> bool
   (and framed
