@@ -164,11 +164,11 @@
   ;; PTX module wrapper (shared PTX/guard/math helpers imported from ml.cuda_mmoe_ple_packed)
   ;; ---------------------------------------------------------------------------
 
-  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
+  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.4, "sm_90" -> PTX 8.0).
   (def mmoe-ple-ptx-module-for ((arch str) (entries (list (list str)))) -> str
     (pk/mmoe-packed-ptx-module-for arch entries))
 
-  ;; Default portable sm_80 PTX 7.1 module builder.
+  ;; Default portable sm_80 PTX 7.4 module builder.
   (def mmoe-ple-ptx-module ((entries (list (list str)))) -> str
     (pk/mmoe-packed-ptx-module-for "sm_80" entries))
 
@@ -1122,20 +1122,25 @@
 
   ;; Forward + backward PTX kernels required by mmoe-ple-packed-train-plan-build targeting arch.
   (def mmoe-ple-packed-train-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
-    (let ((_a (check-arch! "mmoe-ple-packed-train-kernels-for" arch))
-          (_c (check-cfg! "mmoe-ple-packed-train-kernels-for" c))
-          (dt (mmoeplecfg-dt c))
-          (lk (mmoeplecfg-loss-kind c)))
-      (list (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt) (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
-            (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
-            (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
-            (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
-            (make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt) (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
-            (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256)
-            (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
-                               (pk/mmoe-gate-combine-bwd-exp-relu-ptx-for arch dt) 256)
-            (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
-                               (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256))))
+    (let* ((_a (check-arch! "mmoe-ple-packed-train-kernels-for" arch))
+           (_c (check-cfg! "mmoe-ple-packed-train-kernels-for" c))
+           (dt (mmoeplecfg-dt c))
+           (lk (mmoeplecfg-loss-kind c))
+           (fused-bwd (and (fx= (mmoeplecfg-n-task-exp c) 0) (fx<= (mmoeplecfg-n-task c) 4))))
+      (append
+        (list (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt) (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+              (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
+              (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
+              (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
+              (make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt) (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
+              (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256))
+        (if fused-bwd
+          (list (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
+                                   (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256))
+          (list (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
+                                   (pk/mmoe-gate-combine-bwd-exp-relu-ptx-for arch dt) 256)
+                (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
+                                   (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256))))))
 
   ;; Portable sm_80 training PTX kernels for mmoe-ple-packed-train-plan-build.
   (def mmoe-ple-packed-train-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
@@ -1147,7 +1152,7 @@
       (cons (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
             (cat-kspecs (list 'f32 'bf16 'f16) arch))))
 
-  ;; Builds dtype-parameterized kernel specs for dts (all 46 kernel variants).
+  ;; Builds dtype-parameterized kernel specs for dts (all 48 per-dtype kernel variants (49 total with loss-final)).
   (def- cat-kspecs ((dts (list sym)) (arch str)) -> (list MmoePleKSpec)
     (if (null dts) nil
       (let ((dt (car dts)))
@@ -1167,7 +1172,9 @@
                       (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
                                          (pk/mmoe-gate-combine-bwd-exp-relu-ptx-for arch dt) 256)
                       (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
-                                         (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256))
+                                         (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
+                                         (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256))
                 (cat-kspecs (cdr dts) arch)))))
 
   ;; Shared forward pass emitter: expert MLP -> gate proj -> fused gate-combine -> per-task towers.
@@ -1482,20 +1489,30 @@
            (p9 (bmm p8 (rref r-dt0p) (rref r-ymix) tt tw dd bb t nil)) (r-dwt0 (last-reg p9))
            (p10 (bmm p9 (rref r-dt0p) rwt0 tt bb dd tw nil nil)) (r-dym (last-reg p10))
            (nexp (fx* (fx* bb etot) dd))
+           (fused-bwd (and (fx= et 0) (fx<= tt 4)))
            (p11 (alloc p10 dt nexp nil)) (r-depre (last-reg p11))
-           (p12 (klaunch p11 kids (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
-                         (pk/mmoe-gate-combine-bwd-exp-relu-grid bb etot) 256
-                         (list (cat "r:" dts ":" (rref r-dym)) (cat "r:f32:" (rref r-pr))
-                               (cat "r:" dts ":" (rref r-eout)) (cat "w:" dts ":" (rref r-depre))
-                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
-                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
+           (p12 (if fused-bwd p11
+                  (klaunch p11 kids (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
+                           (pk/mmoe-gate-combine-bwd-exp-relu-grid bb etot) 256
+                           (list (cat "r:" dts ":" (rref r-dym)) (cat "r:f32:" (rref r-pr))
+                                 (cat "r:" dts ":" (rref r-eout)) (cat "w:" dts ":" (rref r-depre))
+                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
            (p13 (alloc p12 dt (fx* (fx* bb tt) ek) nil)) (r-dgl (last-reg p13))
-           (p14 (klaunch p13 kids (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
-                         (pk/mmoe-gate-combine-bwd-gate-packed-grid bb tt) 256
-                         (list (cat "r:" dts ":" (rref r-dym)) (cat "r:" dts ":" (rref r-eout))
-                               (cat "r:f32:" (rref r-pr)) (cat "w:" dts ":" (rref r-dgl))
-                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
-                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
+           (p14 (if fused-bwd
+                  (klaunch p13 kids (pk/mmoe-gate-combine-bwd-fused-name dt)
+                           (pk/mmoe-gate-combine-bwd-fused-grid bb) 256
+                           (list (cat "r:" dts ":" (rref r-dym)) (cat "r:" dts ":" (rref r-eout))
+                                 (cat "r:f32:" (rref r-pr)) (cat "w:" dts ":" (rref r-depre))
+                                 (cat "w:" dts ":" (rref r-dgl))
+                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es))))
+                  (klaunch p13 kids (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
+                           (pk/mmoe-gate-combine-bwd-gate-packed-grid bb tt) 256
+                           (list (cat "r:" dts ":" (rref r-dym)) (cat "r:" dts ":" (rref r-eout))
+                                 (cat "r:f32:" (rref r-pr)) (cat "w:" dts ":" (rref r-dgl))
+                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
            (p15 (lt-gemm p14 "none" (rref r-depre) rx (fx* etot dd) id bb t nil)) (r-dwe (last-reg p15))
            (p16 (lt-gemm p15 "none" (rref r-dgl) rx (fx* tt ek) id bb t nil)) (r-dwg (last-reg p16))
            (p17 (lt-gemm p16 "none" (rref r-depre) rwe bb id (fx* etot dd) nil nil)) (r-dxe (last-reg p17))
