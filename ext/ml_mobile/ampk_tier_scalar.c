@@ -148,8 +148,7 @@ void ampk_dot_q4_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const u
                 int8_t whi = (int8_t)(uint8_t)(ql[j] & 0xF0u);
                 sum16 += (int32_t)wlo * (int32_t)(int8_t)ab[4 + j] + (int32_t)whi * (int32_t)(int8_t)ab[4 + 16 + j];
             }
-            /* Every wlo/whi is a multiple of 16, so sum16 is an exact multiple of 16. */
-            int32_t isum = sum16 >> 4;
+            int32_t isum = sum16 / 16;
             float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
             acc[l][b & 1u] += (float)isum * (dw * da);
         }
@@ -218,8 +217,7 @@ void ampk_dot_q4_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const u
                                  (int32_t)whi * (int32_t)(int8_t)ab[20u + c * 8u + j];
                     }
                 }
-                /* Every wlo/whi is a multiple of 16, so sum16 is an exact multiple of 16. */
-                int32_t isum = sum16 >> 4;
+                int32_t isum = sum16 / 16;
                 float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 8u + l) * 2u));
                 acc[l][b & 1u] += (float)isum * (dw * da);
             }

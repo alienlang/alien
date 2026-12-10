@@ -1,7 +1,12 @@
 /* AMPK CPU kernel entry points shared by every tier (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.4,
  * 5.5 and 8). Each tier provides the same functions with a tier suffix (sharing lower-tier kernels
  * that use only features the tier's dispatch already requires); the results are bit-identical across
- * tiers for every successful call. */
+ * tiers for every successful call.
+ *
+ * Precondition: CPU tier kernels MUST be called with the contract FP environment active (FPCR == 0
+ * on AArch64, MXCSR == 0x1F80 on x86-64), as established by ampk_fenv_call at every public entry
+ * point and pool worker task. On AArch64, NEON/DotProd/I8MM kernels widen f16 scales with baseline
+ * fcvtl, which requires FPCR.AHP == 0 and FPCR.DN == 0. */
 #ifndef AMPK_KERNELS_H
 #define AMPK_KERNELS_H
 
