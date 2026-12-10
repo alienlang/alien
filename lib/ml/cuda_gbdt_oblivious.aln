@@ -118,15 +118,55 @@
     (or (equal arch "sm_80") (equal arch "sm_86")
         (equal arch "sm_90") (equal arch "sm_100")))
 
+  ;; True iff b is a valid 32-bit IEEE-754 finite f32 bit pattern (not NaN or +/-Inf).
+  (def- f32-bits-finite-p ((b i64)) -> bool
+    (and (fx>= b 0) (fx<= b 4294967295) (fx< (fxand (fxshr b 23) 255) 255)))
+
+  ;; Slow path for non-negative f32 bit patterns when any of the 4 fields has sign bit set (only -0.0 is valid).
+  (def- nonneg-f32-4-slow ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (and (or (and (fx>= a 0) (fx< a 2139095040)) (fx= a 2147483648))
+         (or (and (fx>= b 0) (fx< b 2139095040)) (fx= b 2147483648))
+         (or (and (fx>= c 0) (fx< c 2139095040)) (fx= c 2147483648))
+         (or (and (fx>= d 0) (fx< d 2139095040)) (fx= d 2147483648))))
+
+  ;; True iff GbdtCudaCfg satisfies all host and device PTX dimension, overflow, and finite-hyperparameter bounds.
   (def gbdt-cfg-ok-p ((c GbdtCudaCfg)) -> bool
-    (and (fx> (gbdtcudacfg-n-rows c) 0)
-         (fx> (gbdtcudacfg-n-feats c) 0)
-         (fx>= (gbdtcudacfg-n-bins c) 2)
-         (fx<= (gbdtcudacfg-n-bins c) 128)
-         (fx>= (gbdtcudacfg-depth c) 1)
-         (fx<= (gbdtcudacfg-depth c) 8)
-         (fx>= (gbdtcudacfg-n-tiles c) 1)
-         (or (eq (gbdtcudacfg-loss c) 'bce) (eq (gbdtcudacfg-loss c) 'mse))))
+    (let ((nr (gbdtcudacfg-n-rows c))
+          (nf (gbdtcudacfg-n-feats c))
+          (nb (gbdtcudacfg-n-bins c))
+          (dep (gbdtcudacfg-depth c))
+          (nt (gbdtcudacfg-n-tiles c))
+          (loss (gbdtcudacfg-loss c))
+          (sc (gbdtcudacfg-scale-bits c))
+          (isc (gbdtcudacfg-inv-scale-bits c))
+          (l2 (gbdtcudacfg-l2-bits c))
+          (mh (gbdtcudacfg-min-hess-bits c))
+          (lr (gbdtcudacfg-lr-bits c))
+          (ep (gbdtcudacfg-eps-bits c)))
+      (and (fx> nr 0) (fx<= nr 1073741823)
+           (fx> nf 0) (fx<= nf 1073741823)
+           (fx>= nb 2) (fx<= nb 128)
+           (fx>= dep 1) (fx<= dep 8)
+           (fx>= nt 1) (fx<= nt 1073741823)
+           (fx<= (fx* nf (fx* (fxshl 1 (fx- dep 1)) nb)) 1073741823)
+           (or (eq loss 'bce) (eq loss 'mse))
+           (fx> sc 0) (fx< sc 2139095040)
+           (fx> isc 0) (fx< isc 2139095040)
+           (if (fx= (fxand (fxor (fxor l2 mh) (fxor lr ep)) -2147483648) 0)
+             (and (fx< l2 2139095040) (fx< mh 2139095040) (fx< lr 2139095040) (fx< ep 2139095040))
+             (nonneg-f32-4-slow l2 mh lr ep)))))
+
+  ;; Emits PTX blockDim == (bx, 1, 1) fail-closed trap using scratch u32 register r (placed before param loads).
+  (def- ptx-guard-ntid ((r str) (bx i64)) -> str
+    (cat "  mov.u32 " r ", %ntid.x; setp.ne.u32 %p0, " r ", " (str bx) "; @%p0 trap;\n"
+         "  mov.u32 " r ", %ntid.y; setp.ne.u32 %p0, " r ", 1; @%p0 trap;\n"
+         "  mov.u32 " r ", %ntid.z; setp.ne.u32 %p0, " r ", 1; @%p0 trap;"))
+
+  ;; Emits PTX 1D gridDim upper-bound trap (nctaid.y==1, nctaid.z==1, nctaid.x <= max-gx) using scratch u32 reg r.
+  (def- ptx-guard-grid1d ((r str) (max-gx i64)) -> str
+    (cat "  mov.u32 " r ", %nctaid.y; setp.ne.u32 %p0, " r ", 1; @%p0 trap;\n"
+         "  mov.u32 " r ", %nctaid.z; setp.ne.u32 %p0, " r ", 1; @%p0 trap;\n"
+         "  mov.u32 " r ", %nctaid.x; setp.gt.u32 %p0, " r ", " (str max-gx) "; @%p0 trap;"))
 
   (def- check-arch! ((who str) (arch str)) -> str
     (if (gbdt-arch-ok-p arch) arch (error (cat who ": unsupported arch " arch))))
@@ -138,11 +178,9 @@
     (let ((ver (if (equal arch "sm_100") "8.6" "7.8")))
       (cat ".version " ver "\n.target " arch "\n.address_size 64\n\n")))
 
+  ;; Joins PTX lines in a single O(N) linear pass.
   (def- join-lines ((xs (list str))) -> str
-    (cond
-      ((null xs) "")
-      ((null (cdr xs)) (car xs))
-      (t (cat (car xs) "\n" (join-lines (cdr xs))))))
+    (string-join xs "\n"))
 
   ;; Kernel names
   (def gbdt-quantize-name () -> str "gbdt_quantize_u8")
@@ -183,6 +221,11 @@
           "  ld.param.u64 %po, [p_out]; ld.param.u64 %pol, [p_out_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nwords];"
           "  ld.param.u32 %nf, [p_nfeats]; ld.param.u32 %nb, [p_nbins];"
+          (ptx-guard-ntid "%tidx" 256)
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  mov.u32 %tidx, %nctaid.x; setp.gt.u32 %p0, %tidx, 16777215; @%p0 trap;"
+          "  setp.lt.u32 %p0, %nb, 2; @%p0 trap; setp.gt.u32 %p0, %nb, 256; @%p0 trap;"
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
           "  sub.u32 %nc, %nb, 1;"
           "  mul.wide.u32 %req, %nf, %n; setp.lt.u64 %p0, %pxl, %req; @%p0 trap;"
           "  mul.wide.u32 %req, %nf, %nc; setp.lt.u64 %p0, %pcl, %req; @%p0 trap;"
@@ -248,6 +291,9 @@
           "  ld.param.u64 %pw, [p_w]; ld.param.u64 %pwl, [p_w_len];"
           "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %sb, [p_scale_bits]; ld.param.u32 %eb, [p_eps_bits];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap;"
           "  cvt.u64.u32 %req, %n; "
           "  setp.lt.u64 %p0, %ppl, %req; @%p0 trap;"
           "  setp.lt.u64 %p0, %pyl, %req; @%p0 trap;"
@@ -263,13 +309,15 @@
           (if is-mse
             "  sub.f32 %t, %z, %y; mul.f32 %g, %w, %t; mov.f32 %h, %w;"
             (join-lines (list
-              "  max.f32 %z, %z, 0fC1A00000; min.f32 %z, %z, 0f41A00000;"
+              "  max.NaN.f32 %z, %z, 0fC1A00000; min.NaN.f32 %z, %z, 0f41A00000;"
               "  neg.f32 %t, %z; mul.f32 %t, %t, 0f3FB8AA3B; ex2.approx.f32 %t, %t;"
               "  add.f32 %t, %t, 0f3F800000; rcp.approx.f32 %p, %t;"
               "  sub.f32 %om, 0f3F800000, %p; sub.f32 %t, %p, %y; mul.f32 %g, %w, %t;"
-              "  mul.f32 %t, %p, %om; max.f32 %t, %t, %eps; mul.f32 %h, %w, %t;")))
-          "  mul.f32 %g, %g, %sc; max.f32 %g, %g, 0fCEFF0000; min.f32 %g, %g, 0f4EFF0000;"
-          "  mul.f32 %h, %h, %sc; max.f32 %h, %h, 0f00000000; min.f32 %h, %h, 0f4EFF0000;"
+              "  mul.f32 %t, %p, %om; max.NaN.f32 %t, %t, %eps; mul.f32 %h, %w, %t;")))
+          "  mul.f32 %g, %g, %sc; max.NaN.f32 %g, %g, 0fCEFF0000; min.NaN.f32 %g, %g, 0f4EFF0000;"
+          "  mul.f32 %h, %h, %sc; max.NaN.f32 %h, %h, 0f00000000; min.NaN.f32 %h, %h, 0f4EFF0000;"
+          "  setp.eq.f32 %p0, %g, %g; setp.eq.and.f32 %p0, %h, %h, %p0;"
+          "  selp.f32 %g, %g, 0f00000000, %p0; selp.f32 %h, %h, 0f00000000, %p0;"
           "  cvt.rni.s32.f32 %gq, %g; cvt.rni.s32.f32 %hq, %h;"
           "  shl.b64 %off, %off, 1; add.u64 %addr, %pgh, %off;"
           "  st.global.v2.s32 [%addr], {%gq, %hq};"
@@ -294,6 +342,8 @@
           "  .reg .u32 %n, %i, %tidx;"
           "  .reg .pred %p0;"
           "  ld.param.u64 %pb, [p_buf]; ld.param.u64 %pbl, [p_buf_len]; ld.param.u32 %n, [p_nu64];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
           "  cvt.u64.u32 %req, %n; shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pbl, %req; @%p0 trap;"
           "  mov.u32 %tidx, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %tidx;"
           "  setp.ge.u32 %p0, %i, %n; @%p0 bra Z_RET;"
@@ -343,6 +393,7 @@
           "  .reg .u32 %mmask, %glo, %ghi, %hlo, %hhi, %oglo, %oghi, %ohlo, %ohhi;"
           "  .reg .s32 %gi, %hi;"
           "  .reg .pred %p0, %p1, %p2, %p3, %has_p, %all_same;"
+          (ptx-guard-ntid "%tidx" 256)
           "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
           "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
           "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];"
@@ -350,16 +401,23 @@
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
           "  ld.param.u32 %nl, [p_nl]; ld.param.u32 %nb, [p_nb];"
           "  ld.param.u32 %wpt, [p_wpt]; ld.param.u32 %lc, [p_lc];"
+          "  setp.lt.u32 %p0, %nb, 2; @%p0 trap; setp.gt.u32 %p0, %nb, 128; @%p0 trap;"
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  setp.eq.u32 %p0, %lc, 0; @%p0 trap; setp.eq.u32 %p0, %wpt, 0; @%p0 trap;"
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
+          "  mul.wide.u32 %req, %lc, %nb; setp.gt.u64 %p0, %req, 2048; @%p0 trap;"
           "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
           "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
           "  shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pghl, %req; @%p0 trap;"
-          "  mul.wide.u32 %req, %nf, %nl; cvt.u64.u32 %off, %nb; mul.lo.u64 %req, %req, %off;"
+          "  mul.wide.u32 %req, %nf, %nl; shr.u64 %off, %req, 32; setp.ne.u64 %p0, %off, 0; @%p0 trap;"
+          "  cvt.u64.u32 %off, %nb; mul.lo.u64 %req, %req, %off;"
           "  shl.b64 %req, %req, 2; setp.lt.u64 %p0, %phl, %req; @%p0 trap;"
           "  mov.u32 %f, %ctaid.x; mov.u32 %tile, %ctaid.y; mov.u32 %tidx, %tid.x;"
           "  shr.u32 %wid, %tidx, 5; and.b32 %lane, %tidx, 31;"
           "  setp.ge.u32 %p0, %f, %nf; @%p0 bra HB_RET;"
-          "  mov.u32 %lstart, %ctaid.z; mul.lo.u32 %lstart, %lstart, %lc;"
-          "  setp.ge.u32 %p0, %lstart, %nl; @%p0 bra HB_RET;"
+          "  mov.u32 %lstart, %ctaid.z; mul.wide.u32 %off, %lstart, %lc; cvt.u64.u32 %req, %nl;"
+          "  setp.ge.u64 %p0, %off, %req; @%p0 bra HB_RET;"
+          "  cvt.u32.u64 %lstart, %off;"
           "  add.u32 %lend, %lstart, %lc; min.u32 %lend, %lend, %nl; sub.u32 %lcnt, %lend, %lstart;"
           "  mul.lo.u32 %nslots, %lcnt, %nb; sub.u32 %nbm1, %nb, 1;"
           "  // Warp-replicated SMEM copies in {1, 2, 4, 8} fitting inside 2048 slots (32 KiB)."
@@ -379,8 +437,9 @@
           "  add.u32 %s, %s, 256; bra HB_ZERO;"
           "HB_ZDONE:"
           "  bar.sync 0;"
-          "  mul.lo.u32 %ws, %tile, %wpt; add.u32 %we, %ws, %wpt; min.u32 %we, %we, %nw;"
-          "  // Warp-uniform loop bound so match.any.sync / shfl.sync are 100% converged!"
+          "  mul.wide.u32 %off, %tile, %wpt; cvt.u64.u32 %req, %nw;"
+          "  setp.ge.u64 %p0, %off, %req; @%p0 bra HB_FLUSH_SYNC;"
+          "  cvt.u32.u64 %ws, %off; cvt.u64.u32 %addr, %wpt; add.u64 %off, %off, %addr; min.u64 %off, %off, %req; cvt.u32.u64 %we, %off;"
           "  sub.u32 %c, %we, %ws; add.u32 %c, %c, 255; and.b32 %c, %c, 0xFFFFFF00; add.u32 %c, %ws, %c;"
           "  add.u32 %w, %ws, %tidx;"
           "HB_WLOOP:"
@@ -491,13 +550,19 @@
           "  .reg .f64 %inv_sc, %l2, %minh, %my_gain, %gv, %hv, %og, %oh, %lg, %lh;"
           "  .reg .f64 %gr, %hr, %den, %bs, %sl, %sr, %dg, %bestg;"
           "  .reg .pred %p0, %p1, %p2;"
+          (ptx-guard-ntid "%tidx" 128)
+          "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
           "  ld.param.u64 %ph, [p_hist]; ld.param.u64 %phl, [p_hist_len];"
           "  ld.param.u64 %pcm, [p_cmask]; ld.param.u64 %pcml, [p_cmask_len];"
           "  ld.param.u64 %pbg, [p_bgain]; ld.param.u64 %pbgl, [p_bgain_len];"
           "  ld.param.u64 %pbb, [p_bbin]; ld.param.u64 %pbbl, [p_bbin_len];"
           "  ld.param.u32 %nf, [p_nf]; ld.param.u32 %nl, [p_nl]; ld.param.u32 %nb, [p_nb];"
           "  ld.param.u32 %isb, [p_inv_scale_bits]; ld.param.u32 %l2b, [p_l2_bits]; ld.param.u32 %mhb, [p_minh_bits];"
-          "  mul.wide.u32 %req, %nf, %nl; cvt.u64.u32 %off, %nb; mul.lo.u64 %req, %req, %off;"
+          "  setp.lt.u32 %p0, %nb, 2; @%p0 trap; setp.gt.u32 %p0, %nb, 128; @%p0 trap;"
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  mul.wide.u32 %req, %nf, %nl; shr.u64 %off, %req, 32; setp.ne.u64 %p0, %off, 0; @%p0 trap;"
+          "  cvt.u64.u32 %off, %nb; mul.lo.u64 %req, %req, %off;"
           "  shl.b64 %req, %req, 2; setp.lt.u64 %p0, %phl, %req; @%p0 trap;"
           "  cvt.u64.u32 %req, %nf; "
           "  setp.lt.u64 %p0, %pcml, %req; @%p0 trap;"
@@ -557,8 +622,12 @@
           "  add.f64 %den, %lh, %l2; setp.gt.f64 %p2, %den, 0d0000000000000000;"
           "  mov.f64 %bs, 0d0000000000000000;"
           "  @%p2 div.rn.f64 %bs, %lg, %den; @%p2 mul.f64 %bs, %lg, %bs;"
-          "  add.f64 %den, %hv, %l2; div.rn.f64 %sl, %gv, %den; mul.f64 %sl, %gv, %sl;"
-          "  add.f64 %den, %hr, %l2; div.rn.f64 %sr, %gr, %den; mul.f64 %sr, %gr, %sr;"
+          "  add.f64 %den, %hv, %l2; setp.gt.f64 %p2, %den, 0d0000000000000000; mov.f64 %sl, 0d0000000000000000;"
+          "  @!%p2 bra FS_SL0; div.rn.f64 %sl, %gv, %den; mul.f64 %sl, %gv, %sl;"
+          "FS_SL0:"
+          "  add.f64 %den, %hr, %l2; setp.gt.f64 %p2, %den, 0d0000000000000000; mov.f64 %sr, 0d0000000000000000;"
+          "  @!%p2 bra FS_SR0; div.rn.f64 %sr, %gr, %den; mul.f64 %sr, %gr, %sr;"
+          "FS_SR0:"
           "  add.f64 %dg, %sl, %sr; sub.f64 %dg, %dg, %bs; add.f64 %my_gain, %my_gain, %dg;"
           "FS_LFNEXT:"
           "  bar.sync 0; add.u32 %lf, %lf, 1; bra FS_LFLOOP;"
@@ -611,10 +680,13 @@
           "  .reg .u64 %pq, %pql, %plf, %plfl, %req, %off, %addr;"
           "  .reg .u32 %n, %nw, %nf, %bf, %bb, %w, %tidx, %word, %k, %r, %lf, %bin, %bit;"
           "  .reg .pred %p0, %p1;"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
           "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
           "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
           "  ld.param.u32 %bf, [p_bf]; ld.param.u32 %bb, [p_bb];"
+          "  shr.u32 %k, %n, 30; setp.ne.u32 %p0, %k, 0; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
           "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
           "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
           "  setp.ge.u32 %p0, %bf, %nf; @%p0 trap;"
@@ -654,6 +726,8 @@
           "  .reg .u32 %n, %i, %tidx;"
           "  .reg .pred %p0;"
           "  ld.param.u64 %pb, [p_buf]; ld.param.u64 %pbl, [p_buf_len]; ld.param.u32 %n, [p_n];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
           "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %pbl, %req; @%p0 trap;"
           "  mov.u32 %tidx, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %tidx;"
           "  setp.ge.u32 %p0, %i, %n; @%p0 bra Z32_RET;"
@@ -690,6 +764,9 @@
           "  ld.param.u64 %pof, [p_of]; ld.param.u64 %pofl, [p_of_len];"
           "  ld.param.u64 %pob, [p_ob]; ld.param.u64 %pobl, [p_ob_len];"
           "  ld.param.u32 %nf, [p_nf]; ld.param.u32 %lvl, [p_lvl]; ld.param.u32 %dep, [p_depth];"
+          (ptx-guard-ntid "%f" 1)
+          (ptx-guard-grid1d "%f" 1)
+          "  setp.eq.u32 %p0, %nf, 0; @%p0 trap;"
           "  cvt.u64.u32 %req, %nf; "
           "  setp.lt.u64 %p0, %pbgl, %req; @%p0 trap;"
           "  setp.lt.u64 %p0, %pbbl, %req; @%p0 trap;"
@@ -697,7 +774,7 @@
           "  setp.lt.u64 %p0, %pofl, %req; @%p0 trap;"
           "  setp.lt.u64 %p0, %pobl, %req; @%p0 trap;"
           "  setp.ge.u32 %p0, %lvl, %dep; @%p0 trap;"
-          "  mov.f32 %bestg, 0fBF800000; mov.u32 %bf, 0; mov.u32 %bb, 0; mov.u32 %f, 0;"
+          "  mov.f32 %bestg, 0fC0000000; mov.u32 %bf, 0; mov.u32 %bb, 0; mov.u32 %f, 0;"
           "PF_LOOP:"
           "  setp.ge.u32 %p0, %f, %nf; @%p0 bra PF_STORE;"
           "  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2;"
@@ -736,16 +813,18 @@
           "  .reg .u64 %pq, %pql, %plf, %plfl, %pof, %pofl, %pob, %pobl, %req, %off, %addr;"
           "  .reg .u32 %n, %nw, %nf, %lvl, %dep, %bf, %bb, %w, %tidx, %word, %k, %r, %lf, %bin, %bit;"
           "  .reg .pred %p0, %p1;"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
           "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
           "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];"
           "  ld.param.u64 %pof, [p_of]; ld.param.u64 %pofl, [p_of_len];"
           "  ld.param.u64 %pob, [p_ob]; ld.param.u64 %pobl, [p_ob_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
           "  ld.param.u32 %lvl, [p_lvl]; ld.param.u32 %dep, [p_depth];"
+          "  shr.u32 %k, %n, 30; setp.ne.u32 %p0, %k, 0; @%p0 trap; setp.gt.u32 %p0, %nw, 268435456; @%p0 trap;"
           "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
           "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
-          "  cvt.u64.u32 %req, %dep; "
-          "  setp.lt.u64 %p0, %pofl, %req; @%p0 trap; setp.lt.u64 %p0, %pobl, %req; @%p0 trap;"
+          "  cvt.u64.u32 %req, %dep; setp.lt.u64 %p0, %pofl, %req; @%p0 trap; setp.lt.u64 %p0, %pobl, %req; @%p0 trap;"
           "  setp.ge.u32 %p0, %lvl, %dep; @%p0 trap;"
           "  cvt.u64.u32 %off, %lvl; shl.b64 %off, %off, 2;"
           "  add.u64 %addr, %pof, %off; ld.global.u32 %bf, [%addr];"
@@ -796,6 +875,11 @@
           "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];"
           "  ld.param.u64 %plgh, [p_lgh]; ld.param.u64 %plghl, [p_lgh_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nl, [p_nl]; ld.param.u32 %rpt, [p_rpt];"
+          (ptx-guard-ntid "%tidx" 256)
+          "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;"
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.eq.u32 %p0, %rpt, 0; @%p0 trap;"
           "  cvt.u64.u32 %req, %n; setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
           "  shl.b64 %req, %req, 1; setp.lt.u64 %p0, %pghl, %req; @%p0 trap;"
           "  cvt.u64.u32 %req, %nl; shl.b64 %req, %req, 2; setp.lt.u64 %p0, %plghl, %req; @%p0 trap;"
@@ -806,7 +890,9 @@
           "  st.shared.u64 [%sa], 0; st.shared.u64 [%sa+8], 0;"
           "LT_ZDONE:"
           "  bar.sync 0;"
-          "  mov.u32 %rs, %ctaid.x; mul.lo.u32 %rs, %rs, %rpt; add.u32 %re, %rs, %rpt; min.u32 %re, %re, %n;"
+          "  mov.u32 %rs, %ctaid.x; mul.wide.u32 %off, %rs, %rpt; cvt.u64.u32 %req, %n;"
+          "  setp.ge.u64 %p0, %off, %req; @%p0 bra LT_FLUSH;"
+          "  cvt.u32.u64 %rs, %off; cvt.u64.u32 %addr, %rpt; add.u64 %off, %off, %addr; min.u64 %off, %off, %req; cvt.u32.u64 %re, %off;"
           "  add.u32 %r, %rs, %tidx;"
           "LT_LOOP:"
           "  setp.ge.u32 %p0, %r, %re; @%p0 bra LT_FLUSH;"
@@ -860,6 +946,9 @@
           "  ld.param.u64 %pv, [p_vals]; ld.param.u64 %pvl, [p_vals_len];"
           "  ld.param.u32 %nl, [p_nl]; ld.param.u32 %isb, [p_inv_scale_bits];"
           "  ld.param.u32 %lrb, [p_lr_bits]; ld.param.u32 %l2b, [p_l2_bits]; ld.param.u32 %mhb, [p_minh_bits];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 1)
+          "  setp.eq.u32 %p0, %nl, 0; @%p0 trap; setp.gt.u32 %p0, %nl, 256; @%p0 trap;"
           "  cvt.u64.u32 %req, %nl; shl.b64 %req, %req, 2; setp.lt.u64 %p0, %plghl, %req; @%p0 trap;"
           "  cvt.u64.u32 %req, %nl; setp.lt.u64 %p0, %pvl, %req; @%p0 trap;"
           "  mov.u32 %tidx, %tid.x; setp.ge.u32 %p0, %tidx, %nl; @%p0 bra CL_RET;"
@@ -907,6 +996,9 @@
           "  ld.param.u64 %pv, [p_vals]; ld.param.u64 %pvl, [p_vals_len];"
           "  ld.param.u64 %pp, [p_pred]; ld.param.u64 %ppl, [p_pred_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nl, [p_nl];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap; setp.eq.u32 %p0, %nl, 0; @%p0 trap;"
           "  cvt.u64.u32 %req, %n; "
           "  setp.lt.u64 %p0, %plfl, %req; @%p0 trap;"
           "  setp.lt.u64 %p0, %ppl, %req; @%p0 trap;"
@@ -945,7 +1037,7 @@
           ") {"
           "  .reg .u64 %pq, %pql, %ptf, %ptfl, %ptb, %ptbl, %ptl, %ptll, %po, %pol, %req, %off, %addr;"
           "  .reg .u32 %n, %nw, %nf, %nt, %dep, %nl, %bb, %r, %tidx, %w, %sh, %t, %d, %idx;"
-          "  .reg .u32 %feat, %thr, %word, %bin, %bit, %td;"
+          "  .reg .u32 %feat, %thr, %word, %bin, %bit;"
           "  .reg .f32 %acc, %lv;"
           "  .reg .pred %p0, %p1;"
           "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];"
@@ -955,6 +1047,12 @@
           "  ld.param.u64 %po, [p_out]; ld.param.u64 %pol, [p_out_len];"
           "  ld.param.u32 %n, [p_n]; ld.param.u32 %nw, [p_nw]; ld.param.u32 %nf, [p_nf];"
           "  ld.param.u32 %nt, [p_nt]; ld.param.u32 %dep, [p_depth]; ld.param.u32 %bb, [p_base_bits];"
+          (ptx-guard-ntid "%tidx" 256)
+          (ptx-guard-grid1d "%tidx" 16777215)
+          "  setp.gt.u32 %p0, %n, 1073741823; @%p0 trap;"
+          "  setp.eq.u32 %p0, %dep, 0; @%p0 trap; setp.gt.u32 %p0, %dep, 16; @%p0 trap;"
+          "  cvt.u64.u32 %req, %n; add.u64 %req, %req, 3; shr.u64 %req, %req, 2;"
+          "  cvt.u64.u32 %off, %nw; setp.lt.u64 %p0, %off, %req; @%p0 trap;"
           "  mov.u32 %nl, 1; shl.b32 %nl, %nl, %dep;"
           "  mul.wide.u32 %req, %nf, %nw; setp.lt.u64 %p0, %pql, %req; @%p0 trap;"
           "  mul.wide.u32 %req, %nt, %dep; "
@@ -968,11 +1066,12 @@
           "  mov.b32 %acc, %bb; mov.u32 %t, 0;"
           "INF_TLOOP:"
           "  setp.ge.u32 %p0, %t, %nt; @%p0 bra INF_STORE;"
-          "  mov.u32 %idx, 0; mov.u32 %d, 0; mul.lo.u32 %td, %t, %dep;"
+          "  mov.u32 %idx, 0; mov.u32 %d, 0;"
           "INF_DLOOP:"
           "  setp.ge.u32 %p0, %d, %dep; @%p0 bra INF_LEAF;"
-          "  add.u32 %bit, %td, %d; cvt.u64.u32 %off, %bit; shl.b64 %off, %off, 2;"
+          "  mul.wide.u32 %off, %t, %dep; cvt.u64.u32 %req, %d; add.u64 %off, %off, %req; shl.b64 %off, %off, 2;"
           "  add.u64 %addr, %ptf, %off; ld.global.u32 %feat, [%addr];"
+          "  setp.ge.u32 %p0, %feat, %nf; @%p0 trap;"
           "  add.u64 %addr, %ptb, %off; ld.global.u32 %thr, [%addr];"
           "  mul.wide.u32 %off, %feat, %nw; cvt.u64.u32 %req, %w; add.u64 %off, %off, %req;"
           "  shl.b64 %off, %off, 2; add.u64 %addr, %pq, %off; ld.global.u32 %word, [%addr];"
@@ -1022,7 +1121,10 @@
 
   ;; Pure PLAN_CREATE builder for GPU binary-search quantization [F, N] f32 -> packed u8x4 [F, N_words].
   (def gbdt-quantize-plan-build ((n i64) (nf i64) (nb i64) (refs (map str str)) (kids (map str i64))) -> GbdtPlan
-    (let* ((nw (gbdt-n-words n))
+    (let* ((_v (if (and (fx> n 0) (fx<= n 1073741823) (fx> nf 0) (fx<= nf 1073741823) (fx>= nb 2) (fx<= nb 128))
+                 0
+                 (error "gbdt-quantize-plan-build: invalid n/nf/nb")))
+           (nw (gbdt-n-words n))
            (rx (mr/pe-ref-of "gbdt-q" refs "x"))
            (rc (mr/pe-ref-of "gbdt-q" refs "cuts"))
            (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'i32 (fx* nf nw) nil))
@@ -1035,6 +1137,9 @@
   ;; Single-graph level histogram + split finder plan (returns best_gain[F], best_bin[F]).
   (def gbdt-level-plan-build ((c GbdtCudaCfg) (lvl i64) (refs (map str str)) (kids (map str i64))) -> GbdtPlan
     (let* ((_c (check-cfg! "gbdt-level-plan-build" c))
+           (_l (if (and (fx>= lvl 0) (fx< lvl (gbdtcudacfg-depth c)))
+                 0
+                 (error "gbdt-level-plan-build: lvl out of [0, depth)")))
            (n (gbdtcudacfg-n-rows c)) (nw (gbdt-n-words n))
            (nf (gbdtcudacfg-n-feats c)) (nb (gbdtcudacfg-n-bins c))
            (nt (gbdtcudacfg-n-tiles c)) (nl (gbdt-pow2 lvl))
@@ -1169,7 +1274,12 @@
   ;; Single-graph branchless ensemble inference plan.
   (def gbdt-infer-plan-build ((n i64) (nf i64) (ntrees i64) (depth i64) (base-bits i64)
                               (refs (map str str)) (kids (map str i64))) -> GbdtPlan
-    (let* ((nw (gbdt-n-words n))
+    (let* ((_v (if (and (fx> n 0) (fx<= n 1073741823) (fx> nf 0) (fx<= nf 1073741823)
+                        (fx> ntrees 0) (fx<= ntrees 1073741823)
+                        (fx>= depth 1) (fx<= depth 16) (f32-bits-finite-p base-bits))
+                 0
+                 (error "gbdt-infer-plan-build: invalid inference dimensions or base-bits")))
+           (nw (gbdt-n-words n))
            (rq (mr/pe-ref-of "gbdt-inf" refs "qmat"))
            (rf (mr/pe-ref-of "gbdt-inf" refs "tree_feats"))
            (rb (mr/pe-ref-of "gbdt-inf" refs "tree_bins"))
