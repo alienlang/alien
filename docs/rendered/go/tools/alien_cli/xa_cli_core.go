@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 175 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -1978,6 +1978,7 @@ func xacPrintHelp() int64 {
 	print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)")
 	print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
 	print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
+	print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
 	print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
 	print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
 	print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
@@ -2104,6 +2105,24 @@ func xacSetFpContract(val string, rest XacStrList, opts XacOpts) XacResult[any] 
 		return xacParseArgsLoop(rest, alPut(opts, "fp-contract", val))
 	} else {
 		return alCons(nil, alCat("invalid --fp-contract value: ", val, " (expected fast or off)"))
+	}
+}
+
+// Validate and store `--diag-format=rich|plain` into opts.
+func xacSetDiagFormat(val string, rest XacStrList, opts XacOpts) XacResult[any] {
+	if (alEqual(val, "rich") || alEqual(val, "plain")) {
+		return xacParseArgsLoop(rest, alPut(opts, "diag-format", val))
+	} else {
+		return alCons(nil, alCat("invalid --diag-format value: ", val, " (expected rich or plain)"))
+	}
+}
+
+// Consume and validate `--diag-format <rich|plain>`.
+func xacTakeDiagFormat(rest XacStrList, opts XacOpts) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, "missing value for --diag-format")
+	} else {
+		return xacSetDiagFormat(alHead(rest), alTail(rest), opts)
 	}
 }
 
@@ -2820,6 +2839,10 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacSetRuntime(alSub(a, 10, alLen(a)), rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--fp-contract=")) {
 			return xacSetFpContract(alSub(a, 14, alLen(a)), rest, opts)
+		} else if alEqual(a, "--diag-format") {
+			return xacTakeDiagFormat(rest, opts)
+		} else if alTruthy(xacStartsWithP(a, "--diag-format=")) {
+			return xacSetDiagFormat(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--acr-workers") {
 			return xacTakeAcrWorkers(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--acr-workers=")) {

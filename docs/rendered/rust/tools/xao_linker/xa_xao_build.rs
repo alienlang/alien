@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 62 effectful]
-// effects: sys-exec=9, spawn=2
+// [Alien pure view (rust) | 186 fns, 0 structs | 64 effectful]
+// effects: sys-exec=11, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2242,8 +2242,8 @@ pub fn xal_output_input_alias(output: Val, inputs: Val) -> Val {
     }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
-/// aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
+/// Normalize target triples (x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios,
+/// aarch64-apple-ios-sim, x86_64-pc-windows-msvc) or return nil on invalid targets.
 pub fn xal_norm_target(tgt: String) -> Val {
     if ((tgt == "x86_64-linux") || (tgt == "x86-64-linux")) {
         "x86_64-linux"
@@ -2254,6 +2254,16 @@ pub fn xal_norm_target(tgt: String) -> Val {
         (tgt == "macos-arm64") ||
         (tgt == "arm64-apple-darwin")) {
         "aarch64-apple-darwin"
+    } else if ((tgt == "aarch64-apple-ios") || (tgt == "arm64-ios") || (tgt == "arm64-apple-ios")) {
+        "aarch64-apple-ios"
+    } else if ((tgt == "aarch64-apple-ios-sim") || (tgt == "arm64-ios-sim") || (tgt == "arm64-apple-ios-sim")) {
+        "aarch64-apple-ios-sim"
+    } else if ((tgt == "x86_64-pc-windows-msvc") ||
+        (tgt == "x86-64-pc-windows-msvc") ||
+        (tgt == "x86-64-windows") ||
+        (tgt == "x86_64-windows") ||
+        (tgt == "win64")) {
+        "x86_64-pc-windows-msvc"
     } else {
         None
     }
@@ -2492,7 +2502,7 @@ pub fn xal_build_manifest_target_tc(manifest_path: Val, out_elf: Val, compiler_b
         xal_cache_dir_access_err(cache_dir)
     };
     if ntgt.is_none() {
-        (None, concat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", target))
+        (None, concat("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", target))
     } else if al_truthy(&(cacc)) {
         (None, cacc)
     } else {
@@ -2972,13 +2982,17 @@ pub fn xal_build_manifest_private(manifest_path: String, out_elf: String, compil
     let target = xal_norm_target((if (raw_target.is_none() || (raw_target == "")) { "x86_64-linux" } else { raw_target }));
     let is_a64 = (target == "aarch64-linux");
     if target.is_none() {
-        xal_fail_staged(stage_info, concat("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): ", raw_target))
+        xal_fail_staged(stage_info, concat("Invalid target (expected x86_64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, or x86_64-pc-windows-msvc): ", raw_target))
     } else if ((workers < 0) || (workers > 64)) {
         xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     } else if ((bss_size < 0) || (bss_size > 268435456)) {
         xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
     } else if (target == "aarch64-apple-darwin") {
         xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
+    } else if ((target == "aarch64-apple-ios") ||
+        (target == "aarch64-apple-ios-sim") ||
+        (target == "x86_64-pc-windows-msvc")) {
+        xal_build_ext_target_manifest(target, manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     } else {
         xal_let_chain(
             xal_fail_staged(stage_info),
@@ -3750,6 +3764,441 @@ pub fn xal_sig_override_sigs(names: XalStrlist, smap: XalVecmap, ovr: XalStrset,
             xal_sig_override_sigs(tail(names), smap, ovr, sovr, map_put(gmap, nm, al_at(smap.get(nm), 1)), (if umap.contains_key(nm) { map_del(umap, nm) } else { umap }), xal_t18c_del_bor((if cmap.contains_key(nm) { map_del(cmap, nm) } else { cmap }), nm))
         } else {
             xal_sig_override_sigs(tail(names), smap, ovr, sovr, gmap, umap, cmap)
+        }
+    }
+}
+
+/// Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+// local
+fn xal_coff_u16le(bs: String, off: i64) -> i64 {
+    (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
+}
+
+/// Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+// local
+fn xal_coff_u32le(bs: String, off: i64) -> i64 {
+    ((al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8))) | (al_wrap((al_at(bs, al_wrap((off + 2))) << 16)) | al_wrap((al_at(bs, al_wrap((off + 3))) << 24))))
+}
+
+/// Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
+// local
+fn xal_coff_u32be(v: i64) -> String {
+    xal_bytes_of(vec![((v >> 24) & 255), ((v >> 16) & 255), ((v >> 8) & 255), (v & 255)])
+}
+
+/// Validate a Win64 x86-64 COFF `.obj` header (`IMAGE_FILE_MACHINE_AMD64 == 0x8664` and in-bounds symbol table).
+// local
+fn xal_coff_x64_valid_p(bs: String) -> bool {
+    let n = bs.len();
+    if (n < 20) {
+        None
+    } else {
+        let mach = xal_coff_u16le(bs, 0);
+        let sym_off = xal_coff_u32le(bs, 8);
+        let nsyms = xal_coff_u32le(bs, 12);
+        (
+            (mach == 34404) &&
+            ((sym_off == 0) || ((sym_off >= 20) && (al_wrap((sym_off + al_wrap((nsyms * 18)))) <= n)))
+        )
+    }
+}
+
+/// Scan up to `lim` bytes in `bs` starting at `i` for a NUL terminator.
+// local
+fn xal_coff_nul_end(bs: String, i: i64, lim: i64) -> i64 {
+    if ((i >= lim) || (al_at(bs, i) == 0)) {
+        i
+    } else {
+        xal_coff_nul_end(bs, al_wrap((i + 1)), lim)
+    }
+}
+
+/// Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
+// local
+fn xal_coff_sym_name(bs: String, pos: i64, strtab_off: i64, n: i64) -> String {
+    if (xal_coff_u32le(bs, pos) == 0) {
+        let soff = al_wrap((strtab_off + xal_coff_u32le(bs, al_wrap((pos + 4)))));
+        if ((soff < strtab_off) || (soff >= n)) {
+            ""
+        } else {
+            (&bs[soff..xal_coff_nul_end(bs, soff, n)] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    } else {
+        (&bs[pos..xal_coff_nul_end(bs, pos, al_wrap((pos + 8)))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
+/// Collect all defined external symbol names (`SectionNumber > 0`, `StorageClass == 2`) from a COFF `.obj`.
+// local
+fn xal_coff_ext_syms_loop(bs: String, sym_off: i64, nsyms: i64, strtab_off: i64, n: i64, idx: i64, acc: XalStrlist) -> XalStrlist {
+    if (idx >= nsyms) {
+        reverse(acc)
+    } else {
+        let pos = al_wrap((sym_off + al_wrap((idx * 18))));
+        let sec = xal_coff_u16le(bs, al_wrap((pos + 12)));
+        let sclass = al_at(bs, al_wrap((pos + 16)));
+        let naux = al_at(bs, al_wrap((pos + 17)));
+        let next_idx = al_wrap((idx + al_wrap((1 + naux))));
+        if ((sec > 0) && (sec < 32768) && (sclass == 2)) {
+            let nm = xal_coff_sym_name(bs, pos, strtab_off, n);
+            xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, (if (nm.len() > 0) { cons(nm, acc) } else { acc }))
+        } else {
+            xal_coff_ext_syms_loop(bs, sym_off, nsyms, strtab_off, n, next_idx, acc)
+        }
+    }
+}
+
+/// Right-pad `s` with ASCII spaces to exact width `w` (truncating if longer) for `ar` headers.
+// local
+fn xal_coff_sp_pad(s: String, w: i64, acc: XalStrlist) -> String {
+    let n = s.len();
+    if (n >= w) {
+        (&s[0..w] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else if (al_wrap((n + xal_list_len(acc))) == w) {
+        concat(s, bytes_concat(acc))
+    } else {
+        xal_coff_sp_pad(s, w, cons(" ", acc))
+    }
+}
+
+/// Format a 60-byte standard `ar` member header for COFF `.lib` archives.
+// local
+fn xal_coff_ar_hdr(name: String, sz: i64, mode: String) -> String {
+    concat(xal_coff_sp_pad(name, 16, None), "0           ", "0     ", "0     ", xal_coff_sp_pad(mode, 8, None), xal_coff_sp_pad(sz.to_string(), 10, None), "`\n")
+}
+
+/// Repeat `u32be(off)` `cnt` times for the COFF `.lib` first-linker member offset table.
+// local
+fn xal_coff_rep_off(off_b: String, cnt: i64, acc: XalStrlist) -> String {
+    if (cnt <= 0) {
+        bytes_concat(acc)
+    } else {
+        xal_coff_rep_off(off_b, al_wrap((cnt - 1)), cons(off_b, acc))
+    }
+}
+
+/// Concatenate `syms` as NUL-terminated strings for the COFF `.lib` first-linker member string table.
+// local
+fn xal_coff_nul_join(syms: XalStrlist, acc: XalStrlist) -> String {
+    if syms.is_none() {
+        bytes_concat(reverse(acc))
+    } else {
+        xal_coff_nul_join(tail(syms), cons(bytes_byte(0), cons(head(syms), acc)))
+    }
+}
+
+/// Pack a single Win64 COFF `.obj` into a standard COFF `.lib` archive (`!<arch>\n` + `/` linker member + `<name>/`).
+// local
+fn xal_coff_lib_pack(member_name: String, obj_bytes: String) -> String {
+    let n = obj_bytes.len();
+    let sym_off = xal_coff_u32le(obj_bytes, 8);
+    let nsyms = xal_coff_u32le(obj_bytes, 12);
+    let strtab_off = al_wrap((sym_off + al_wrap((nsyms * 18))));
+    let syms = if ((sym_off > 0) && (nsyms > 0)) {
+        xal_coff_ext_syms_loop(obj_bytes, sym_off, nsyms, strtab_off, n, 0, None)
+    } else {
+        None
+    };
+    let cnt = xal_list_len(syms);
+    let str_tbl = xal_coff_nul_join(syms, None);
+    let toc_len = al_wrap((4 + al_wrap((al_wrap((cnt * 4)) + str_tbl.len()))));
+    let toc_pad = (if ((toc_len & 1) == 1) { "\n" } else { "" });
+    let mem_off = al_wrap((68 + al_wrap((toc_len + toc_pad.len()))));
+    let toc_body = concat(xal_coff_u32be(cnt), xal_coff_rep_off(xal_coff_u32be(mem_off), cnt, None), str_tbl);
+    let obj_pad = (if ((n & 1) == 1) { "\n" } else { "" });
+    bytes_concat(
+        vec![
+            "!<arch>\n",
+            xal_coff_ar_hdr("/", toc_len, "0"),
+            toc_body,
+            toc_pad,
+            xal_coff_ar_hdr(concat(member_name, "/"), n, "100644"),
+            obj_bytes,
+            obj_pad
+        ]
+    )
+}
+
+/// Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
+// local
+fn xal_ext_obj_argv(comp_bin: String, target: String, tc_mode: String, in_flag: String, in_val: String, out_obj: String) -> XalStrlist {
+    let is_ios = ((target == "aarch64-apple-ios") || (target == "aarch64-apple-ios-sim"));
+    let b0 = append(
+        vec![comp_bin, "--call", "xa-compile-air-obj-cli", "--", "--target", target],
+        if al_truthy(&(is_ios)) {
+            vec!["--lib", "--out-obj", out_obj]
+        } else {
+            vec!["--out-obj", out_obj]
+        }
+    );
+    let b1 = if al_truthy(&(xal_o2_mode_p(tc_mode))) {
+        append(b0, vec!["-O2"])
+    } else {
+        append(b0, vec!["-O1"])
+    };
+    let b2 = (if (string_find(tc_mode, "strict", 0) >= 0) { append(b1, vec!["--strict-types"]) } else { (if (string_find(tc_mode, "notc", 0) >= 0) { append(b1, vec!["--no-typecheck"]) } else { b1 }) });
+    let b3 = (if (string_find(tc_mode, "verify-ir", 0) >= 0) { append(b2, vec!["--verify-ir"]) } else { b2 });
+    let b4 = if (string_find(tc_mode, "+fp-contract=fast", 0) >= 0) {
+        append(b3, vec!["--fp-contract=fast"])
+    } else {
+        b3
+    };
+    let lse = (if al_truthy(&(is_ios)) { xal_a64_lse_dd_flag(tc_mode) } else { None });
+    let b5 = (if al_truthy(&(lse)) { append(b4, vec![lse]) } else { b4 });
+    append(b5, vec![in_flag, in_val])
+}
+
+/// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
+/// TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
+// local
+// !caps: (!io !fs !exec !try)
+fn xal_ext_ensure_obj(target: String, topo_idxs: Vec<i64>, fvec: Vec<Val>, ord_hashes: XalStrlist, src_map: Val, compiler: Vec<Val>, tc_mode: String, cache_dir: String) -> Val {
+    let is_win = (target == "x86_64-pc-windows-msvc");
+    let comp_key = al_at(compiler, 1);
+    let okey = xal_hash16_multi(cons("ext-obj-v1", cons(comp_key, cons(target, cons(tc_mode, ord_hashes)))));
+    let pfx = (if al_truthy(&(is_win)) { "coff_" } else { "ios_" });
+    let ext = (if al_truthy(&(is_win)) { ".obj" } else { ".o" });
+    let dom = (if al_truthy(&(is_win)) { "COFF-OBJ-V1\n" } else { "IOS-OBJ-V1\n" });
+    let obj_path = xal_path_join(cache_dir, concat(pfx, okey, ext));
+    let sha_path = xal_path_join(cache_dir, concat(pfx, okey, ".sha256"));
+    let c_obj = xal_read_input(obj_path);
+    let c_sha = xal_read_input(sha_path);
+    let valid_c = if stringp(c_obj) {
+        if al_truthy(&(is_win)) {
+            xal_coff_x64_valid_p(c_obj)
+        } else {
+            xal_macho_arm64_valid_p(c_obj)
+        }
+    } else {
+        None
+    };
+    let hit_p = if al_truthy(&(valid_c)) {
+        (stringp(c_sha) && (xal_sha256_hex(concat(dom, okey, "\n", c_obj)) == c_sha))
+    } else {
+        None
+    };
+    if al_truthy(&(hit_p)) {
+        (obj_path, c_obj, true, None)
+    } else {
+        let snap0 = al_at(compiler, 0);
+        let comp_bytes = al_vec_get_or(compiler, 7, None);
+        let comp_bin = (if (stringp(snap0) && (snap0.len() > 0)) { snap0 } else { (if stringp(comp_bytes) { xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes) } else { None }) });
+        if comp_bin.is_none() {
+            (None, None, None, concat("Cannot materialize private compiler snapshot for ", target, " build"))
+        } else {
+            let tmp_tag = sys_time_ns().to_string();
+            let stage_dir = concat(obj_path, ".src.", tmp_tag);
+            if (!al_truthy(&(sys_mkdir(stage_dir)))) {
+                (None, None, None, concat("Cannot create private source staging directory: ", stage_dir))
+            } else {
+                let (staged_paths, serr) = xal_macho_stage_srcs(topo_idxs, fvec, src_map, stage_dir, 0, None);
+                if al_truthy(&(serr)) {
+                    xal_macho_unlink_list(staged_paths);
+                    xal_rm_empty_stage(stage_dir);
+                    (None, None, None, serr)
+                } else {
+                    let tmp_obj = concat(obj_path, ".tmp.", tmp_tag);
+                    let single_p = (pairp(staged_paths) && tail(staged_paths).is_none());
+                    let tmp_man = (if al_truthy(&(single_p)) { None } else { concat(obj_path, ".man.", tmp_tag) });
+                    let _wm = if al_truthy(&(tmp_man)) {
+                        bytes_write_file(bytes_concat(xal_macho_man_lines(staged_paths, None)), tmp_man, 384)
+                    } else {
+                        None
+                    };
+                    let argv = xal_ext_obj_argv(comp_bin, target, tc_mode, (if al_truthy(&(tmp_man)) { "--aln-manifest" } else { "--file" }), (if al_truthy(&(tmp_man)) { tmp_man } else { head(staged_paths) }), tmp_obj);
+                    let ex = sys_exec(argv, "");
+                    if al_truthy(&(tmp_man)) {
+                        sys_unlink(tmp_man);
+                    }
+                    xal_macho_unlink_list(staged_paths);
+                    xal_rm_empty_stage(stage_dir);
+                    if (!(head(ex) == 0)) {
+                        sys_unlink(tmp_obj);
+                        (None, None, None, concat(target, " object compile failed: ", nth(2, ex), head(tail(ex))))
+                    } else {
+                        let bs = xal_read_input(tmp_obj);
+                        if (!(stringp(bs) &&
+                            al_truthy(&((if al_truthy(&(is_win)) { xal_coff_x64_valid_p(bs) } else { xal_macho_arm64_valid_p(bs) }))))) {
+                            sys_unlink(tmp_obj);
+                            (None, None, None, concat("Invalid object emitted for ", target))
+                        } else {
+                            let dig = xal_sha256_hex(concat(dom, okey, "\n", bs));
+                            let tmp_sha = concat(sha_path, ".tmp.", tmp_tag);
+                            let ch_ok = (head(sys_exec(vec!["/bin/chmod", "0600", tmp_obj], "")) == 0);
+                            let pub_ok = if al_truthy(&(ch_ok)) {
+                                if al_truthy(&(bytes_write_file(dig, tmp_sha, 384))) {
+                                    (if al_truthy(&(sys_rename(tmp_obj, obj_path))) { sys_rename(tmp_sha, sha_path) } else { None })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if al_truthy(&(pub_ok)) {
+                                (obj_path, bs, None, None)
+                            } else {
+                                xa_try(
+                                    (|| {
+                                        sys_unlink(tmp_obj)
+                                    })
+                                );
+                                xa_try(
+                                    (|| {
+                                        sys_unlink(tmp_sha)
+                                    })
+                                );
+                                (None, None, None, concat("Cannot publish cached object: ", obj_path))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
+// local
+fn xal_ext_link_plan_json(target: String, out_path: String, obj_path: String, parse_hits: i64, parse_misses: i64, obj_hit: bool) -> String {
+    let cmd = (if (target == "aarch64-apple-ios") { vec!["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", out_path] } else { (if (target == "aarch64-apple-ios-sim") { vec!["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", out_path] } else { vec![
+        "lld-link",
+        "/nologo",
+        "/subsystem:console",
+        out_path,
+        "kernel32.lib",
+        "ws2_32.lib",
+        "bcrypt.lib",
+        "libcmt.lib"
+    ] }) });
+    bytes_concat(
+        vec![
+            "{\n",
+            "  \"target\": ",
+            xal_json_str(target),
+            ",\n",
+            "  \"archive\": ",
+            xal_json_str(out_path),
+            ",\n",
+            "  \"object\": ",
+            xal_json_str(obj_path),
+            ",\n",
+            "  \"link_cmd\": ",
+            xal_macho_json_arr(cmd, None),
+            ",\n",
+            "  \"mod_parse_hits\": ",
+            parse_hits.to_string(),
+            ",\n",
+            "  \"mod_parse_misses\": ",
+            parse_misses.to_string(),
+            ",\n",
+            "  \"obj_hit\": ",
+            (if al_truthy(&(obj_hit)) { "true" } else { "false" }),
+            "\n",
+            "}\n"
+        ]
+    )
+}
+
+/// Incremental cached static-library builder for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
+/// Emits an 8-byte aligned Apple/BSD `__.SYMDEF SORTED` `.a` (iOS/iOS-sim, `--lib`) or standard COFF `.lib` (Win64).
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_build_ext_target_manifest(target: String, manifest_path: String, out_path: String, compiler: Vec<Val>, cache_dir: String, wb_pair: XalIntpair, t_tot0: i64) -> Val {
+    let nw = (if (head(wb_pair) <= 0) { 4 } else { head(wb_pair) });
+    let comp_key = al_at(compiler, 1);
+    let compiler_label = al_at(compiler, 2);
+    let key_path = al_vec_get_or(compiler, 5, None);
+    let staging_dir = al_vec_get_or(compiler, 6, None);
+    let stage_info = al_vec_get_or(compiler, 8, None);
+    let pre_upaths = al_vec_get_or(compiler, 9, None);
+    let tc_mode = al_vec_get_or(compiler, 10, "");
+    let acr_m = xal_acr_mode_of(tc_mode);
+    let is_win = (target == "x86_64-pc-windows-msvc");
+    let t_scan0 = sys_time_ns();
+    if (!(acr_m == "")) {
+        xal_fail_staged(stage_info, concat("--acr / --acr-coop is not supported on --target ", target, " in alien-link"))
+    } else {
+        let (user_paths, merr) = (if al_truthy(&(pre_upaths)) { (pre_upaths, None) } else { xal_read_manifest(manifest_path) });
+        if al_truthy(&(merr)) {
+            xal_fail_staged(stage_info, merr)
+        } else {
+            let plan_p = concat(out_path, (if al_truthy(&(is_win)) { ".win64-link.json" } else { ".ios-link.json" }));
+            let plan_err = xal_macho_plan_safe_err(
+                plan_p,
+                cache_dir,
+                key_path,
+                staging_dir,
+                compiler_label,
+                manifest_path,
+                user_paths
+            );
+            if al_truthy(&(plan_err)) {
+                xal_fail_staged(stage_info, plan_err)
+            } else {
+                let (fstats, src_map, ferr) = xal_hash_all_sources_with_srcs(user_paths, nw);
+                if al_truthy(&(ferr)) {
+                    xal_fail_staged(stage_info, ferr)
+                } else {
+                    let fvec = apply(vec, fstats);
+                    let n_user = fvec.len();
+                    let (metas, mod_owner, parse_hits, parse_misses) = xal_macho_load_metas_loop(0, n_user, fvec, src_map, comp_key, cache_dir, None, HashMap::new(), 0, 0);
+                    let scan_ns = al_wrap((sys_time_ns() - t_scan0));
+                    let t_comp0 = sys_time_ns();
+                    let topo_idxs = xal_macho_topo_all(0, n_user, metas, mod_owner, HashMap::new(), None);
+                    let ord_hashes = xal_macho_idx_field(topo_idxs, fvec, 4, None);
+                    let (obj_path, obj_bytes, obj_hit, oerr) = xal_ext_ensure_obj(target, topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir);
+                    if al_truthy(&(oerr)) {
+                        xal_fail_staged(stage_info, oerr)
+                    } else {
+                        let comp_ns = al_wrap((sys_time_ns() - t_comp0));
+                        let t_lnk0 = sys_time_ns();
+                        let ar_bytes = if al_truthy(&(is_win)) {
+                            xal_coff_lib_pack("app.obj", obj_bytes)
+                        } else {
+                            xal_bsd_ar_pack("app.o", obj_bytes)
+                        };
+                        let plan_json = xal_ext_link_plan_json(target, out_path, obj_path, parse_hits, parse_misses, obj_hit);
+                        let link_err = xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info);
+                        if al_truthy(&(link_err)) {
+                            xal_fail_staged(stage_info, link_err)
+                        } else {
+                            let lnk_ns = al_wrap((sys_time_ns() - t_lnk0));
+                            let tot_ns = al_wrap((sys_time_ns() - t_tot0));
+                            let out_bs = al_or(xal_read_input(out_path), || "");
+                            let out_sz = out_bs.len();
+                            xal_cleanup_stage_info(stage_info);
+                            (vec![
+                                out_path,
+                                manifest_path,
+                                compiler_label,
+                                cache_dir,
+                                n_user,
+                                n_user,
+                                None,
+                                parse_hits,
+                                parse_misses,
+                                parse_hits,
+                                parse_misses,
+                                obj_hit,
+                                None,
+                                al_wrap(al_div(al_wrap((scan_ns + 50000)), 100000)),
+                                al_wrap(al_div(al_wrap((comp_ns + 50000)), 100000)),
+                                0,
+                                al_wrap(al_div(al_wrap((lnk_ns + 50000)), 100000)),
+                                al_wrap(al_div(al_wrap((tot_ns + 50000)), 100000)),
+                                out_sz,
+                                obj_bytes.len(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                target,
+                                plan_p
+                            ], None)
+                        }
+                    }
+                }
+            }
         }
     }
 }

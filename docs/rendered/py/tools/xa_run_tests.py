@@ -2805,6 +2805,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/compiler/p4_modcache_macho_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", [
+            repo,
+            need_cd,
+            "p5t4",
+            xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
             repo,
             need_cd,

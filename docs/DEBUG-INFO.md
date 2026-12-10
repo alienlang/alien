@@ -332,9 +332,11 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
 On Linux ELF, `--link-exe`, `--link-shared` and `--link-staticlib` compile through the same object, so the host linker
 carries the debug info into the final binary; gdb, lldb, addr2line and perf work on it as on a static `-g` build. On
 Apple Silicon Mach-O, DWARF debug info lives in the `.o` (or inside a `.a` archive created by `--link-staticlib -g`)
-for `clang`/`ld64`/`dsymutil`/`lldb`; temporary-object `--link-exe`, `--link-shared` and temporary Darwin runs reject
-`-g` with a clear diagnostic instead of silently discarding the `.o` debug info (compile with `--out-obj <path.o> -g`
-and link with `clang` so the `.o` remains on disk for `dsymutil`/`lldb`). Similarly, Windows x64 COFF `--link-exe` and
+for `clang`/`ld64`/`dsymutil`/`lldb`. On macOS hosts, `--link-exe -g`, `--link-shared -g`, and Darwin `--out-elf -g`
+compile the temporary `.o` with `-g`, link the output with `clang`, and run `dsymutil <out> -o <out>.dSYM` before
+removing the temporary `.o` (failing closed if `dsymutil` is unavailable or fails). On Linux cross-compilation hosts,
+Apple `--link-exe -g` and `--link-shared -g` fail closed with a clear message pointing to `--out-obj <path.o> -g` or
+`--link-staticlib <path.a> -g`. Similarly, Windows x64 COFF `--link-exe` and
 `--link-shared` reject `-g` with a clear diagnostic instead of silently stripping discardable `.debug_*` sections
 (compile with `--out-obj <path.obj> -g` and link with `lld-link /debug:dwarf`, or use `--link-staticlib <path.lib> -g`).
 Relocatable ELF and Apple Silicon Mach-O 64 objects carry statement-level lines, formal parameters, local variables,
@@ -504,8 +506,9 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
 
 - **Covered**: x86-64 and AArch64 Linux static ELF (`-O1`, `-O2`, `--caps`, `--check-contracts`, `--trace`,
   `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux ELF objects and `--link-*` builds, Apple Silicon
-  Mach-O 64 `--out-obj` objects and `--link-staticlib` archives (`aarch64-apple-darwin`, `aarch64-apple-ios`,
-  `aarch64-apple-ios-sim`), Windows x64 PE/COFF `--out-obj` objects and `--link-staticlib` archives
+  Mach-O 64 `--out-obj` objects, `--link-staticlib` archives, and macOS-host `--link-exe` / `--link-shared` /
+  Darwin `--out-elf` builds (emitting `<out>.dSYM` via `dsymutil` before temporary `.o` cleanup) (`aarch64-apple-darwin`,
+  `aarch64-apple-ios`, `aarch64-apple-ios-sim`), Windows x64 PE/COFF `--out-obj` objects and `--link-staticlib` archives
   (`x86-64-pc-windows-msvc`), WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown` `--out-obj` `.wasm`
   modules, including `--wasm-compact`, emitting `.debug_abbrev`, `.debug_info`, `.debug_line`, and `.debug_str`
   custom sections for user functions with 32-bit `Code`-section-relative instruction-boundary PCs, statement-level
@@ -526,8 +529,9 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `x29`, `x30`); not yet for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
 - **Rejected with a clear message**: `--target` outside Linux ELF (`x86-64-linux`, `aarch64-linux`), Apple Silicon
   Mach-O (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), Windows x64 COFF
-  (`x86-64-pc-windows-msvc`), and WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown`), temporary-object Apple `--link-exe` /
-  `--link-shared` / Darwin temp-link builds, `--acr` objects, `--xao-cache` / `--auto-xao`, and `-g` in any mode that
+  (`x86-64-pc-windows-msvc`), and WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown`), Linux cross-host
+  Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g` or `--link-staticlib -g`), Windows `--link-exe` /
+  `--link-shared` builds, `--acr` objects, `--xao-cache` / `--auto-xao`, and `-g` in any mode that
   builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`,
   `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves
   `-g`).
