@@ -12,10 +12,12 @@
     CoreState corestate-profile corestate-handle-id corestate-phase corestate-eng corestate-live
     corestate-sync-rep corestate-sync-mgr corestate-sel-slot corestate-sel-manifest corestate-dur-degraded
     corestate-read-only-req corestate-decode-budget corestate-staged-tids corestate-active-structs
-    corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
+    corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks corestate-r2
+    corestate-loaded-segs corestate-loaded-logs corestate-cut-tbls
     StepOut stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-clear-step-meta
-    core-state-invalidate-struct core-state-quiescent-p core-state-register-struct core-state-drop-struct
+    core-state-invalidate-struct core-state-quiescent-p core-op-allowed-during-ckpt-p
+    core-state-register-struct core-state-drop-struct core-state-with-r2
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p
     core-step-msg core-step-raw core-step-raw-budget)
 
@@ -26,6 +28,7 @@
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
   (import db_mobile.codec :as cd)
+  (import db_mobile.admit :as ad)
   (import db_mobile.engine :as en)
   (import db_mobile.live :as lv)
   (import db_mobile.registers :as rg)
@@ -92,6 +95,18 @@
   (def corestate-last-published-ops ((st CoreState)) -> (list cd/WriteOp) (ss/corestate-last-published-ops st))
   ;; Return (tid . pk) pairs whose row incarnation ended on the most recent publish (delete, upsert, sync-merge).
   (def corestate-last-dropped-pks ((st CoreState)) -> (list (pair i64 i64)) (ss/corestate-last-dropped-pks st))
+  ;; Return R2 extension state of CoreState.
+  (def corestate-r2 ((st CoreState)) -> ss/R2ExtState (ss/corestate-r2 st))
+  ;; Return loaded segment ext-bytes map of CoreState.
+  (def corestate-loaded-segs ((st CoreState)) -> (map str ext-bytes) (ss/corestate-loaded-segs st))
+  ;; Return loaded log bytes map of CoreState.
+  (def corestate-loaded-logs ((st CoreState)) -> (map str str) (ss/corestate-loaded-logs st))
+  ;; Return checkpoint cut-tables map of CoreState.
+  (def corestate-cut-tbls ((st CoreState)) -> (map i64 en/TableSnap) (ss/corestate-cut-tbls st))
+  ;; Return a copy of CoreState with updated R2ExtState.
+  (def core-state-with-r2 ((st CoreState) (r2 ss/R2ExtState)) -> CoreState (ss/core-state-with-r2 st r2))
+  ;; Single outer active-checkpoint gate predicate.
+  (def core-op-allowed-during-ckpt-p ((op i64) (body pr/Mv)) -> bool (ss/core-op-allowed-during-ckpt-p op body))
   ;; Extract updated CoreState from StepOut.
   (def stepout-state ((o StepOut)) -> CoreState (ss/stepout-state o))
   ;; Extract encoded ADMR response bytes from StepOut.
@@ -614,52 +629,83 @@
                    (rep (ss/corestate-sync-rep st)))
                (cond
                  ((or (null cid) (null fb)) (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid ckpt-start args"))
-                 ;; Opus R3 HIGH 2: synced ADRG checkpoint requires published == durable so ADRG matches exact row cut!
-                 ((and (not (null rep)) (not (null (sy/syncreplica-table-ids rep)))
-                       (not (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE)))
+                 ;; Uniform quiescent entry guard: every streamed checkpoint (plain or synced) requires published == durable
+                 ;; except in DUR-MODE-NONE (Design section 6.2 & 6.3).
+                 ((and (not (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE)))
                        (not (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))
                   (ss/core-fail-out st (sc/status-from-eng (en/EngInvalidState))
-                                    "adms: synced checkpoint requires published == durable frontier"))
+                                    "adms: checkpoint requires published == durable frontier"))
                  (t
-                  (match (en/eng-ckpt-start eng cid fb)
-                    ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                    ((res/Ok cr)
-                     (let ((reg-r
-                            (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
-                              (res/Ok (cons nil (cons "" "")))
-                              (match (sp/adrg-encode rep)
-                                ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
-                                ((res/Ok rpay)
-                                 (let* ((dsnap (en/engine-dur-snap eng))
-                                        (rname (cat "seg-" (cat (cd/u60-to-dec cid) "-2.adms")))
-                                        (rhdr (sg/make-segheader (sg/SEG-KIND-REGISTERS)
-                                                                 (en/dbsnap-schema-fp dsnap)
-                                                                 (en/dbsnap-schema-version dsnap)
-                                                                 0 0 (en/engine-durable-frontier eng) (len rpay) cid)))
-                                   (match (sg/adms-encode rhdr rpay)
-                                     ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
-                                     ((res/Ok rbytes)
-                                      (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
-                                             (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
-                                                                    rcrc (en/engine-durable-frontier eng) 0 0)))
-                                        (res/Ok (cons rse (cons rname rbytes))))))))))))
-                       (match reg-r
-                         ((res/Err e) (ss/core-fail-out st e "adms: checkpoint register segment encode failed"))
-                         ((res/Ok rpr)
-                          (match (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
-                                                         (ss/corestate-active-structs st) (car rpr))
-                            ((res/Err e) (ss/core-fail-out st e "adms: checkpoint manifest patch failed"))
-                            ((res/Ok mb)
-                             (let ((st1 (ss/core-state-with-reg-segs st (en/ckptstartresult-engine cr)
-                                                                     (ss/corestate-active-reg-seg st) (car rpr))))
-                               (ss/core-ok-out st1
-                                               (pr/MvList (vec (pr/MvStr (en/ckptstartresult-seg-name cr))
-                                                             (pr/MvBytes (en/ckptstartresult-seg-bytes cr))
-                                                             (pr/MvInt (en/ckptstartresult-target-slot cr))
-                                                             (pr/MvInt (en/ckptstartresult-manifest-gen cr))
-                                                             (pr/MvBytes mb)
-                                                             (pr/MvStr (car (cdr rpr)))
-                                                             (pr/MvBytes (cdr (cdr rpr))))))))))))))))))
+                  (let ((reg-r
+                         (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
+                           (res/Ok (cons nil (cons "" "")))
+                           (match (sp/adrg-encode rep)
+                             ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+                             ((res/Ok rpay)
+                              (let* ((dsnap (en/engine-dur-snap eng))
+                                     (rname (cat "seg-" (cat (cd/u60-to-dec cid) "-2.adms")))
+                                     (rhdr (sg/make-segheader (sg/SEG-KIND-REGISTERS)
+                                                              (en/dbsnap-schema-fp dsnap)
+                                                              (en/dbsnap-schema-version dsnap)
+                                                              0 0 (en/engine-durable-frontier eng) (len rpay) cid)))
+                                (match (sg/adms-encode rhdr rpay)
+                                  ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+                                  ((res/Ok rbytes)
+                                   (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
+                                          (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
+                                                                 rcrc (en/engine-durable-frontier eng) 0 0)))
+                                     (res/Ok (cons rse (cons rname rbytes))))))))))))
+                    (match reg-r
+                      ((res/Err e) (ss/core-fail-out st e "adms: checkpoint register segment encode failed"))
+                      ((res/Ok rpr)
+                       (let* ((rnm (car (cdr rpr)))
+                              (rbs (cdr (cdr rpr)))
+                              (rlen (len rbs))
+                              (est0 (en/snap-ckpt-est (en/engine-dur-snap eng)))
+                              (tot-est (if (fx< est0 0) -1 (cd/add-u60 est0 rlen)))
+                              (nseg-est (fx+ (len (en/engine-listed-segs eng)) (if (equal rnm "") 1 2))))
+                         (cond
+                           ((fx< tot-est 0)
+                            (ss/core-fail-out st (sc/status-from-eng (en/EngAdmitCapacityExceeded))
+                                              "adms: checkpoint size overflow"))
+                           ((match (ad/admit-start-ckpt (en/engine-storage-ledger eng) fb tot-est nseg-est)
+                              ((res/Err _) t) (_ nil))
+                            (ss/core-fail-out st (sc/status-from-eng (en/EngAdmitStorageFull))
+                                              "adms: insufficient storage for planned checkpoint outputs"))
+                           (t
+                            (match (en/eng-ckpt-start eng cid (if (fx>= fb rlen) (fx- fb rlen) 0))
+                              ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
+                              ((res/Ok cr)
+                               (match (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
+                                                              (ss/corestate-active-structs st) (car rpr))
+                                 ((res/Err e) (ss/core-fail-out st e "adms: checkpoint manifest patch failed"))
+                                 ((res/Ok mb)
+                                  (let* ((sn (en/ckptstartresult-seg-name cr))
+                                         (sb (en/ckptstartresult-seg-bytes cr))
+                                         (outs0 (put (map) sn sb))
+                                         (outs1 (if (equal rnm "") outs0 (put outs0 rnm rbs)))
+                                         (r2 (ss/corestate-r2 st))
+                                         (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) "" nil 0 nil t
+                                                                  outs1 (map) (map) nil))
+                                         (st1 (ss/core-state-with-r2
+                                                (ss/core-state-with-reg-segs st (en/ckptstartresult-engine cr)
+                                                                             (ss/corestate-active-reg-seg st) (car rpr))
+                                                r2b))
+                                         (fits-inline (and (fx<= (len sb) 3145728) (fx<= (len rbs) 3145728)
+                                                           (fx<= (fx+ (fx+ (len sb) (len rbs)) (fx+ (len mb) 4096))
+                                                                 (pr/ADMR-MAX-BYTES))))
+                                         (inline-sb (if fits-inline sb ""))
+                                         (inline-rb (if fits-inline rbs ""))
+                                         (resp-body (pr/MvList (vec (pr/MvStr sn) (pr/MvBytes inline-sb)
+                                                                    (pr/MvInt (en/ckptstartresult-target-slot cr))
+                                                                    (pr/MvInt (en/ckptstartresult-manifest-gen cr))
+                                                                    (pr/MvBytes mb)
+                                                                    (pr/MvStr rnm) (pr/MvBytes inline-rb)))))
+                                    (match (pr/admr-encode (sc/STATUS-OK) resp-body)
+                                      ((res/Err _)
+                                       (ss/core-fail-out st (sc/status-from-eng (en/EngAdmitCapacityExceeded))
+                                                         "adms: checkpoint response exceeded ADMR limit"))
+                                      ((res/Ok _) (ss/core-ok-out st1 resp-body))))))))))))))))))
             (t (loc/handle-maintain-common st eng act xs)))))))
 
   ;; SyncReplica creation hook for core OP-CREATE.
@@ -678,11 +724,16 @@
         ((and (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
               (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
          (ss/core-fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+        ((and (ss/r2extstate-ckpt-active (ss/corestate-r2 st))
+              (not (ss/core-op-allowed-during-ckpt-p op body)))
+         (ss/core-fail-out st (sc/STATUS-BUSY) "adms: checkpoint in progress"))
         ((fx= op (pr/OP-CREATE)) (sopen/handle-create st body core-on-create))
         ((fx= op (pr/OP-OPEN-SELECT)) (sopen/handle-open-select st body))
         ((fx= op (pr/OP-OPEN-BEGIN)) (sopen/handle-open-begin st body))
         ((fx= op (pr/OP-INSPECT)) (sopen/handle-inspect st body))
         ((fx= op (pr/OP-LOAD)) (sopen/handle-load st body))
+        ((fx= op (pr/OP-LOAD-CHUNK)) (sopen/handle-load-chunk st body))
+        ((fx= op (pr/OP-OPEN-DEFS)) (sopen/handle-open-defs st body))
         ((fx= op (pr/OP-OPEN-END)) (sopen/handle-open-end st body sp/reconstruct-sync-replica))
         ((fx= op (pr/OP-STATS)) (loc/handle-stats st))
         ((fx= op (pr/OP-POLL)) (loc/handle-poll st))
@@ -709,6 +760,8 @@
         ((fx= op (pr/OP-MANIFEST-PUBLISHED)) (loc/handle-manifest-report st body t))
         ((fx= op (pr/OP-MANIFEST-FAILED)) (loc/handle-manifest-report st body nil))
         ((fx= op (pr/OP-MAINTAIN)) (handle-maintain st body))
+        ((fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (loc/handle-ckpt-read-chunk st body))
+        ((fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)) (loc/handle-ckpt-attach-ext st body))
         (t (ss/core-fail-out st (sc/STATUS-UNKNOWN-OP) "adms: unknown ADMQ operation")))))
 
   ;; Zero-Mv-allocation fast path for local-table ADMQ OP-WRITE on a READY CoreState (no synced tables).
@@ -716,6 +769,7 @@
     (let ((eng (ss/corestate-eng st0))
           (srep0 (ss/corestate-staged-sync-rep st0)))
       (if (or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
+              (ss/r2extstate-ckpt-active (ss/corestate-r2 st0))
               (and (not (null srep0)) (not (null (sy/syncreplica-table-ids srep0))))
               (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE))))
         nil

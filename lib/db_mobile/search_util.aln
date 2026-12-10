@@ -15,7 +15,8 @@
     build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
     sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count
-    collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc!)
+    collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc!
+    merge-sort-by select-topk-by)
 
   ;; Byte-lexicographic string comparison helper (100% tail-recursive).
   (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -551,4 +552,59 @@
       (let* ((last (fx- end 1))
              (v0 (i32-vec-ref hp 0)) (vl (i32-vec-ref hp last))
              ((hp1 !i32-vec) (heap-sift-down! (i32-vec-set (i32-vec-set hp 0 vl) last v0) 0 last o2r)))
-        (heap-sort-asc! hp1 last o2r)))))
+        (heap-sort-asc! hp1 last o2r))))
+
+  ;; Prepend rev in reverse onto tail for generic lists (100% tail-recursive).
+  (def- (rev-app-gen a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-app-gen (cdr rev) (cons (car rev) tail))))
+
+  ;; Merge two sorted generic lists using comparator cmp (100% tail-recursive).
+  (def- (merge-gen a) ((xs (list a)) (ys (list a)) (cmp (fn (a a) i64)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (rev-app-gen acc ys))
+      ((null ys) (rev-app-gen acc xs))
+      ((fx<= (funcall cmp (car xs) (car ys)) 0) (merge-gen (cdr xs) ys cmp (cons (car xs) acc)))
+      (t (merge-gen xs (cdr ys) cmp (cons (car ys) acc)))))
+
+  ;; Wrap generic list into singleton runs (100% tail-recursive).
+  (def- (to-runs-gen a) ((xs (list a)) (acc (list (list a)))) -> (list (list a))
+    (if (null xs) (reverse acc) (to-runs-gen (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Pairwise merge adjacent generic runs (100% tail-recursive).
+  (def- (merge-pairs-gen a) ((runs (list (list a))) (cmp (fn (a a) i64)) (acc (list (list a))))
+      -> (list (list a))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-pairs-gen (cdr (cdr runs)) cmp (cons (merge-gen (car runs) (car (cdr runs)) cmp nil) acc)))))
+
+  ;; Bottom-up merge sort for generic runs (100% tail-recursive).
+  (def- (sort-runs-gen a) ((runs (list (list a))) (cmp (fn (a a) i64))) -> (list a)
+    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-runs-gen (merge-pairs-gen runs cmp nil) cmp))))
+
+  ;; Generic O(n log n) bottom-up merge sort using comparator cmp.
+  (def (merge-sort-by a) ((xs (list a)) (cmp (fn (a a) i64))) -> (list a)
+    (sort-runs-gen (to-runs-gen xs nil) cmp))
+
+  ;; Insert x into a worst-first sorted list under cmp (100% tail-recursive).
+  (def- (topk-wf-ins a) ((x a) (xs (list a)) (cmp (fn (a a) i64)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (rev-app-gen acc (list x)))
+      ((fx>= (funcall cmp x (car xs)) 0) (rev-app-gen acc (cons x xs)))
+      (t (topk-wf-ins x (cdr xs) cmp (cons (car xs) acc)))))
+
+  ;; Select top k items in best-first order under cmp (O(1) reject when full; 100% tail-recursive).
+  (def- (topk-loop-gen a) ((xs (list a)) (cmp (fn (a a) i64)) (k i64) (n i64) (best (list a))) -> (list a)
+    (if (null xs)
+      (reverse best)
+      (let ((x (car xs)))
+        (cond
+          ((and (fx>= n k) (not (null best)) (fx>= (funcall cmp x (car best)) 0))
+           (topk-loop-gen (cdr xs) cmp k n best))
+          ((fx< n k)
+           (topk-loop-gen (cdr xs) cmp k (fx+ n 1) (topk-wf-ins x best cmp nil)))
+          (t (topk-loop-gen (cdr xs) cmp k n (topk-wf-ins x (cdr best) cmp nil)))))))
+
+  ;; Select top k items under cmp (worst-first top-k for k <= 64, else full merge sort).
+  (def (select-topk-by a) ((xs (list a)) (cmp (fn (a a) i64)) (k i64)) -> (list a)
+    (if (fx<= k 64) (topk-loop-gen xs cmp k 0 nil) (merge-sort-by xs cmp))))
