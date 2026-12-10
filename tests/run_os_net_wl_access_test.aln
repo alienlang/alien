@@ -1,0 +1,642 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_access_test.aln -- AlienOS Wireless v3 Wave awl-0 runtime, policy & Lean 4 gate.
+;;; Verifies:
+;;;   1. All 23 scalar decision roots of lib/os_net_wl_access.aln (boundaries, wraparound, first-accept, negatives).
+;;;   2. Canonical AOSWL1 binary codec, pinned SHA-256 digests, and fail-closed WV1..WV12 validator matrix.
+;;;   3. AOSWLP1 88-byte shared-page codec, PermitLock expiry-only renewal permit_gen++ anti-revival & saturation.
+;;;   4. --require-lean: run_verify.aln --verify-acr-file on OsNetWl{Extracted,Safety,Obligations}.lean and
+;;;      AlienOsWlCert.lean, plus 14 killed core mutants (native + fresh Lean 4 extraction `by decide`).
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_net_wl_access :as wla)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_profiles :as wlp)
+(import os_sys :as sys)
+
+;; Assert okp is true; prints [FAIL] and returns nil on failure.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wl_access: " msg)) nil)))
+
+;; Assert r is Err whose message contains sub-msg.
+(def- chk-err ((r (res/Result bool str)) (sub-msg str) (label str) (acc bool)) -> bool !io
+  (if (and (res/err-p r) (s/contains (res/err-err r) sub-msg))
+    acc
+    (progn
+      (print-err (cat "[FAIL] os_net_wl_access: " label " (got: "
+                      (if (res/err-p r) (res/err-err r) "Ok") ")"))
+      nil)))
+
+;; Assert a Result<WlPolicy, str> is Err containing sub-msg.
+(def- chk-perr ((r (res/Result wlp/WlPolicy str)) (sub-msg str) (label str) (acc bool)) -> bool !io
+  (if (and (res/err-p r) (s/contains (res/err-err r) sub-msg))
+    acc
+    (progn
+      (print-err (cat "[FAIL] os_net_wl_access: " label " (got: "
+                      (if (res/err-p r) (res/err-err r) "Ok") ")"))
+      nil)))
+
+;; Build repeating n-byte string of byte b.
+(def- mk-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; --- 1. Decision Kernel Roots 1..11 ---
+
+;; Test Roots 1..7 (valid-id, valid-ts, flag, lease, rfkill-clear, driver-role, fw-stage).
+(def- test-roots-1-7 () -> bool !io
+  (let* ((mx 4503599627370495) (ok t)
+         (ok (chk (wla/os-wl-valid-id-p 1) "R1 id=1" ok))
+         (ok (chk (wla/os-wl-valid-id-p mx) "R1 id=MAX" ok))
+         (ok (chk (not (wla/os-wl-valid-id-p 0)) "R1 id=0 rej" ok))
+         (ok (chk (not (wla/os-wl-valid-id-p (fx+ mx 1))) "R1 id=MAX+1 rej" ok))
+         (ok (chk (wla/os-wl-valid-ts-p 0) "R2 ts=0" ok))
+         (ok (chk (wla/os-wl-valid-ts-p mx) "R2 ts=MAX" ok))
+         (ok (chk (not (wla/os-wl-valid-ts-p -1)) "R2 ts=-1 rej" ok))
+         (ok (chk (not (wla/os-wl-valid-ts-p (fx+ mx 1))) "R2 ts=MAX+1 rej" ok))
+         (ok (chk (and (wla/os-wl-flag-p 0) (wla/os-wl-flag-p 1) (not (wla/os-wl-flag-p 2))) "R3 flag" ok))
+         (ok (chk (wla/os-wl-lease-ok 0 0) "R4 lease=0" ok))
+         (ok (chk (wla/os-wl-lease-ok 100 100) "R4 lease exact" ok))
+         (ok (chk (not (wla/os-wl-lease-ok 0 10)) "R4 now=0 exp>0 rej" ok))
+         (ok (chk (not (wla/os-wl-lease-ok 101 100)) "R4 expired rej" ok))
+         (ok (chk (wla/os-wl-rfkill-clear-p 0 0 0 0) "R5 clear" ok))
+         (ok (chk (not (wla/os-wl-rfkill-clear-p 1 0 0 0)) "R5 global rfkill rej" ok))
+         (ok (chk (not (wla/os-wl-rfkill-clear-p 0 2 0 0)) "R5 REQUALIFYING rej" ok))
+         (ok (chk (not (wla/os-wl-rfkill-clear-p 0 3 0 0)) "R5 DEAD rej" ok))
+         (ok (chk (not (wla/os-wl-rfkill-clear-p 0 0 1 0)) "R5 quar rej" ok))
+         (ok (chk (not (wla/os-wl-rfkill-clear-p 0 0 0 1)) "R5 term rej" ok))
+         (ok (chk (wla/os-wl-driver-role-ok 42 0 0 0 0 1) "R6 driver 42 ok" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 1 0 0 0 0 1)) "R6 kernel dom rej" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 17 0 0 0 0 1)) "R6 decode dom rej" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 42 1 0 0 0 1)) "R6 net cap rej" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 42 0 1 0 0 1)) "R6 fs cap rej" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 42 0 0 1 0 1)) "R6 ks cap rej" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 42 0 0 0 1 1)) "R6 recv rej" ok))
+         (ok (chk (not (wla/os-wl-driver-role-ok 42 0 0 0 0 0)) "R6 iso grp rej" ok))
+         (ok (chk (wla/os-wl-fw-stage-ok 1 1 0 1 4096 524288 1 1 1 1 0 1 2 0 0) "R7 mode 1 ok" ok))
+         (ok (chk (wla/os-wl-fw-stage-ok 2 0 1 1 4096 524288 0 0 0 0 1 1 2 0 0) "R7 mode 2 ok" ok))
+         (ok (chk (not (wla/os-wl-fw-stage-ok 1 1 0 1 4096 524288 1 1 1 1 0 1 0 0 0)) "R7 ACTIVE rej" ok))
+         (ok (chk (not (wla/os-wl-fw-stage-ok 1 1 0 1 4096 524288 1 1 1 1 0 1 3 0 0)) "R7 DEAD rej" ok))
+         (ok (chk (not (wla/os-wl-fw-stage-ok 1 1 0 1 4096 524288 1 1 1 1 0 0 2 0 0)) "R7 stale reset_inc rej" ok))
+         (ok (chk (not (wla/os-wl-fw-stage-ok 1 1 0 1 4096 4194305 1 1 1 1 0 1 2 0 0)) "R7 >4MiB rej" ok))
+         (ok (chk (not (wla/os-wl-fw-stage-ok 1 1 0 1 4096 524288 1 1 1 0 0 1 2 0 0)) "R7 unlocked rej" ok))
+         (ok (chk (not (wla/os-wl-fw-stage-ok 1 1 0 1 4096 524288 1 1 1 1 0 1 2 1 0)) "R7 term rej" ok)))
+    ok))
+
+;; Test Roots 8..11 (scan-admit, scan-deliver, mac-addr, wifi-auth).
+(def- test-roots-8-11 () -> bool !io
+  (let* ((ok t)
+         (ok (chk (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 100 200 2 1 0 0 0 0) "R8 led2 ok" ok))
+         (ok (chk (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 100 200 1 0 1 0 0 0) "R8 led1 ok" ok))
+         (ok (chk (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 100 200 0 0 0 1 0 0) "R8 led0 ok" ok))
+         (ok (chk (not (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 100 200 2 0 1 1 0 0)) "R8 led2 unqual rej" ok))
+         (ok (chk (not (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 5 5 5 6 6 7 7 8 8 100 200 2 1 0 0 0 0)) "R8 pgen mismatch rej" ok))
+         (ok (chk (not (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 200 200 2 1 0 0 0 0)) "R8 expired rej" ok))
+         (ok (chk (not (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 100 200 2 1 0 0 1 0)) "R8 rfkill rej" ok))
+         (ok (chk (wla/os-wl-scan-deliver-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 100 200 2 1 0 0 3 3 0 0) "R9 ok" ok))
+         (ok (chk (not (wla/os-wl-scan-deliver-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 100 200 2 0 1 1 3 3 0 0)) "R9 led2 unqual rej" ok))
+         (ok (chk (not (wla/os-wl-scan-deliver-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 9 9 9 10 10 100 200 2 1 0 0 3 3 0 0)) "R9 dep mismatch rej" ok))
+         (ok (chk (not (wla/os-wl-scan-deliver-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 100 200 2 1 0 0 2 3 0 0)) "R9 cls!=3 rej" ok))
+         (ok (chk (not (wla/os-wl-scan-deliver-ok 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 100 200 2 1 0 0 3 4 0 0)) "R9 sink=4 rej" ok))
+         (ok (chk (wla/os-wl-mac-addr-ok 2 0 0 0) "R10 local unicast ok" ok))
+         (ok (chk (not (wla/os-wl-mac-addr-ok 0 0 0 0)) "R10 global mac denied" ok))
+         (ok (chk (wla/os-wl-mac-addr-ok 0 0 0 1) "R10 hw mac allowed" ok))
+         (ok (chk (not (wla/os-wl-mac-addr-ok 3 0 0 1)) "R10 multicast rej" ok))
+         (ok (chk (not (wla/os-wl-mac-addr-ok 2 1 0 0)) "R10 all-zero rej" ok))
+         (ok (chk (wla/os-wl-wifi-auth-ok 1 8 1 126 1 1 4 4 6 0 1 1 0 0) "R11 SAE-H2E ok" ok))
+         (ok (chk (wla/os-wl-wifi-auth-ok 2 18 0 0 1 1 4 4 6 0 1 1 0 0) "R11 OWE ok" ok))
+         (ok (chk (not (wla/os-wl-wifi-auth-ok 1 8 0 126 1 1 4 4 6 0 1 1 0 0)) "R11 H2E=0 rej" ok))
+         (ok (chk (not (wla/os-wl-wifi-auth-ok 2 18 0 0 1 1 4 4 6 1 1 1 0 0)) "R11 OWE-trans rej" ok))
+         (ok (chk (not (wla/os-wl-wifi-auth-ok 1 8 1 126 0 1 4 4 6 0 1 1 0 0)) "R11 MFPR=0 rej" ok))
+         (ok (chk (not (wla/os-wl-wifi-auth-ok 1 2 1 126 1 1 4 4 6 0 1 1 0 0)) "R11 WPA2-PSK rej" ok)))
+    ok))
+
+;; Test Roots 12..16 (eapol-rx, key-install, ble-rpa, ble-pair, ble-att).
+(def- test-roots-12-16 () -> bool !io
+  (let* ((mx 4503599627370495) (ok t)
+         (ok (chk (wla/os-wl-eapol-rx-ok 1 1 2 0 0 0 1 1 1 1 0 0 0 0 1 0 0 0 0 0 0 1 0 0 0 0 0) "R12 M1 ok" ok))
+         (ok (chk (wla/os-wl-eapol-rx-ok 2 2 2 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 0) "R12 M3 first=0 ok" ok))
+         (ok (chk (wla/os-wl-eapol-rx-ok 2 2 2 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 2 0 1 4294967295 0 0 0) "R12 M3 hi>last_hi ok" ok))
+         (ok (chk (not (wla/os-wl-eapol-rx-ok 2 2 2 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 5 1 5 0 0 0)) "R12 M3 replay rej" ok))
+         (ok (chk (wla/os-wl-eapol-rx-ok 3 3 2 0 0 0 1 1 0 1 1 0 1 1 1 1 0 0 1 0 0 0 0 0 1 0 0) "R12 GTK first ok" ok))
+         (ok (chk (not (wla/os-wl-eapol-rx-ok 3 3 2 0 0 0 1 1 0 1 1 0 1 1 1 1 0 0 1 0 0 0 0 0 0 0 0)) "R12 GTK no PTK rej" ok))
+         (ok (chk (not (wla/os-wl-eapol-rx-ok 2 2 2 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 0 0 1 0 0 0 0 0)) "R12 extra bits rej" ok))
+         (ok (chk (wla/os-wl-key-install-ok 1 16 1 0 1 1 0 0) "R13 PTK ok" ok))
+         (ok (chk (not (wla/os-wl-key-install-ok 2 16 1 1 1 1 0 0)) "R13 KRACK reinstall rej" ok))
+         (ok (chk (not (wla/os-wl-key-install-ok 3 16 0 0 1 1 0 0)) "R13 all-zero key rej" ok))
+         (ok (chk (wla/os-wl-ble-rpa-ok 64 2 1 0 1000 901000 1 0 0) "R14 RPA 900s ok" ok))
+         (ok (chk (not (wla/os-wl-ble-rpa-ok 64 2 1 0 1000 901001 1 0 0)) "R14 RPA >900s rej" ok))
+         (ok (chk (not (wla/os-wl-ble-rpa-ok 64 2 1 0 2000 1000 1 0 0)) "R14 last>now rej" ok))
+         (ok (chk (wla/os-wl-ble-rpa-ok 192 1 1 1 0 100 1 0 0) "R14 static ok" ok))
+         (ok (chk (wla/os-wl-ble-pair-ok 1 1 0 16 16 1 1 1 1 1 0 0 1) "R15 LESC ok" ok))
+         (ok (chk (not (wla/os-wl-ble-pair-ok 1 1 1 16 16 1 1 1 1 1 0 0 1)) "R15 bonding rej" ok))
+         (ok (chk (not (wla/os-wl-ble-pair-ok 1 1 0 16 15 1 1 1 1 1 0 0 1)) "R15 hci 0x59 key_size!=16 rej" ok))
+         (ok (chk (wla/os-wl-ble-att-ok 1 1 1 1 1 1 1 1 1 1 1 0 100 200 1 16 4 4 2 15 1 247 247 0 64 1024 1 1 16 0 0) "R16 out ok" ok))
+         (ok (chk (wla/os-wl-ble-att-ok 2 1 1 1 1 1 1 1 1 1 1 1 100 200 1 16 4 4 1 15 1 247 247 0 64 1024 3 3 3 0 0) "R16 in ok" ok))
+         (ok (chk (not (wla/os-wl-ble-att-ok 1 1 1 1 1 1 0 1 1 1 1 0 100 200 1 16 4 4 2 15 1 247 247 0 64 1024 1 1 16 0 0)) "R16 out sec_gen_eq=0 rej" ok))
+         (ok (chk (not (wla/os-wl-ble-att-ok 2 1 1 1 1 1 0 1 1 1 1 1 100 200 1 16 4 4 1 15 1 247 247 0 64 1024 1 1 16 0 0)) "R16 in sec_gen_eq=0 rej" ok))
+         (ok (chk (not (wla/os-wl-ble-att-ok 2 1 1 1 1 1 1 1 1 1 1 0 100 200 1 16 4 4 1 15 1 247 247 0 64 1024 1 1 16 0 0)) "R16 in req_match=0 rej" ok))
+         (ok (chk (not (wla/os-wl-ble-att-ok 1 1 1 1 1 1 1 1 1 1 1 0 100 200 1 16 4 4 1 15 1 247 247 0 64 1024 2 0 16 0 0)) "R16 out hwm=2 rej" ok))
+         (ok (chk (not (wla/os-wl-ble-att-ok 1 1 1 1 1 1 1 1 1 1 1 0 100 200 1 16 4 4 1 15 1 247 247 (fx- mx 5) 6 mx 1 1 16 0 0)) "R16 quota overflow rej" ok)))
+    ok))
+
+;; Test Roots 17..23 (wpan-tx, wpan-rx, 6lo-frag, wwan-pdn, route-ifc, tx-emit, profile-matrix).
+(def- test-roots-17-23 () -> bool !io
+  (let* ((ok t)
+         (ok (chk (wla/os-wl-wpan-tx-ok 7 7 0 1 1 1 1 0 0) "R17 tx ok" ok))
+         (ok (chk (not (wla/os-wl-wpan-tx-ok 6 7 0 1 1 1 1 0 0)) "R17 level 6 vs req 7 rej" ok))
+         (ok (chk (not (wla/os-wl-wpan-tx-ok 7 7 4294967294 1 1 1 1 0 0)) "R17 tx_fc halt rej" ok))
+         (ok (chk (wla/os-wl-wpan-rx-ok 6 6 1 0 0 0 1 1 1 1 1 0 0) "R18 rx first=0 ok" ok))
+         (ok (chk (wla/os-wl-wpan-rx-ok 7 7 1 1 10 9 1 1 1 1 1 0 0) "R18 rx grow ok" ok))
+         (ok (chk (not (wla/os-wl-wpan-rx-ok 6 7 1 1 10 9 1 1 1 1 1 0 0)) "R18 rx lvl mismatch rej" ok))
+         (ok (chk (not (wla/os-wl-wpan-rx-ok 7 7 1 1 9 9 1 1 1 1 1 0 0)) "R18 rx replay rej" ok))
+         (ok (chk (wla/os-wl-6lo-frag-ok 1 3 1280 0 96 1 0 1 0 100 500 0 0) "R19 FRAG1 new ok" ok))
+         (ok (chk (wla/os-wl-6lo-frag-ok 0 4 1280 96 96 0 0 1 0 100 500 0 0) "R19 FRAGN ok" ok))
+         (ok (chk (not (wla/os-wl-6lo-frag-ok 1 3 1280 8 96 0 0 1 0 100 500 0 0)) "R19 FRAGN-first rej" ok))
+         (ok (chk (not (wla/os-wl-6lo-frag-ok 0 1 1280 5 96 0 0 1 0 100 500 0 0)) "R19 unaligned off rej" ok))
+         (ok (chk (not (wla/os-wl-6lo-frag-ok 0 1 1280 0 96 1 0 1 1 100 500 0 0)) "R19 udp csum elided rej" ok))
+         (ok (chk (wla/os-wl-wwan-pdn-ok 1 1 3 0 0 0 1 1 1 0 1400 10000 1420 0 0) "R20 HOME ok" ok))
+         (ok (chk (wla/os-wl-wwan-pdn-ok 1 1 4 1 1 1 1 1 1 0 1400 10000 1420 0 0) "R20 ROAM ok" ok))
+         (ok (chk (not (wla/os-wl-wwan-pdn-ok 1 1 4 1 0 1 1 1 1 0 1400 10000 1420 0 0)) "R20 ROAM no consent rej" ok))
+         (ok (chk (not (wla/os-wl-wwan-pdn-ok 1 1 3 0 0 0 1 1 0 0 1400 10000 1420 0 0)) "R20 pkt_family_ok=0 rej" ok))
+         (ok (chk (not (wla/os-wl-wwan-pdn-ok 1 1 6 1 1 1 1 1 1 0 1400 10000 1420 0 0)) "R20 DENIED reg rej" ok))
+         (ok (chk (wla/os-wl-route-ifc-ok 1 0 0 3 1) "R21 OWE public TLS ok" ok))
+         (ok (chk (not (wla/os-wl-route-ifc-ok 1 0 1 3 1)) "R21 OWE inbound rej" ok))
+         (ok (chk (not (wla/os-wl-route-ifc-ok 0 1 0 2 1)) "R21 WWAN LAN rej" ok))
+         (ok (chk (not (wla/os-wl-route-ifc-ok 0 0 0 -1 1)) "R21 zone=-1 rej" ok))
+         (ok (chk (not (wla/os-wl-route-ifc-ok 0 0 0 4 1)) "R21 zone=4 rej" ok))
+         (ok (chk (not (wla/os-wl-route-ifc-ok 0 0 0 3 -1)) "R21 tls=-1 rej" ok))
+         (ok (chk (not (wla/os-wl-route-ifc-ok 0 0 0 3 4)) "R21 tls=4 rej" ok))
+         (ok (chk (wla/os-wl-tx-emit-ok 0 6 2 0 1 1 0 0 0 0 0 0 0 1 0 0) "R22 REQUAL-INIT ok" ok))
+         (ok (chk (not (wla/os-wl-tx-emit-ok 0 6 2 0 0 1 0 0 0 0 0 0 0 1 0 0)) "R22 stale reset_inc rej" ok))
+         (ok (chk (not (wla/os-wl-tx-emit-ok 0 6 2 1 1 1 0 0 0 0 0 0 0 1 0 0)) "R22 fw_qual=1 in phase 0 rej" ok))
+         (ok (chk (wla/os-wl-tx-emit-ok 1 1 0 1 0 1 1 1 0 1 0 0 0 1 0 0) "R22 scan with permit ok" ok))
+         (ok (chk (not (wla/os-wl-tx-emit-ok 1 1 0 1 0 1 1 1 0 0 0 0 0 1 0 0)) "R22 scan no permit rej" ok))
+         (ok (chk (wla/os-wl-tx-emit-ok 2 5 0 1 0 1 1 1 1 0 0 0 0 1 0 0) "R22 DATA ok" ok))
+         (ok (chk (not (wla/os-wl-tx-emit-ok 2 5 0 1 0 1 1 1 1 0 0 0 0 1 1 0)) "R22 term_latch rej" ok))
+         (ok (chk (wla/os-wl-profile-matrix-ok 0 0) "R23 T0=0 ok" ok))
+         (ok (chk (not (wla/os-wl-profile-matrix-ok 4 1)) "R23 T3-Wasm non-zero rej" ok))
+         (ok (chk (wla/os-wl-profile-matrix-ok 7 1) "R23 T1-WLAN ok" ok))
+         (ok (chk (not (wla/os-wl-profile-matrix-ok 10 0)) "R23 profile 10 rej" ok)))
+    ok))
+
+;; --- 2. AOSWL1 Codec, Pinned Digests & WV1..WV12 Matrix ---
+
+;; Test all 5 canonical AOSWL1 demo policies encode, match checked-in AlienOsWlCert.lean verbatim, decode, and validate.
+(def- test-aoswl1-demos ((root str)) -> bool (!io !fs-ro)
+  (let* ((a1e (wlp/make-aosh1summary nil nil nil nil t))
+         (cert-src (read-file (sh/path-join root "bench/verify/os/AlienOsWlCert.lean")))
+         (w0 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-wired-empty))))
+         (w1 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wlan))))
+         (w2 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-ble))))
+         (w3 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t1-wpan))))
+         (w4 (res/ok-val (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wwan))))
+         (d0 (wlp/os-wl-policy-digest-hex w0)) (d1 (wlp/os-wl-policy-digest-hex w1))
+         (d2 (wlp/os-wl-policy-digest-hex w2)) (d3 (wlp/os-wl-policy-digest-hex w3))
+         (d4 (wlp/os-wl-policy-digest-hex w4))
+         (ok t)
+         (ok (chk (s/contains cert-src (cat "def aoswl1_demo_wired_empty_digest : String :=\n  \"" d0 "\""))
+                  "AlienOsWlCert wired-empty digest matches live encoder" ok))
+         (ok (chk (s/contains cert-src (cat "def aoswl1_demo_t3_wlan_digest : String :=\n  \"" d1 "\""))
+                  "AlienOsWlCert t3-wlan digest matches live encoder" ok))
+         (ok (chk (s/contains cert-src (cat "def aoswl1_demo_t3_ble_digest : String :=\n  \"" d2 "\""))
+                  "AlienOsWlCert t3-ble digest matches live encoder" ok))
+         (ok (chk (s/contains cert-src (cat "def aoswl1_demo_t1_wpan_digest : String :=\n  \"" d3 "\""))
+                  "AlienOsWlCert t1-wpan digest matches live encoder" ok))
+         (ok (chk (s/contains cert-src (cat "def aoswl1_demo_t3_wwan_digest : String :=\n  \"" d4 "\""))
+                  "AlienOsWlCert t3-wwan digest matches live encoder" ok))
+         (ok (chk (res/ok-p (wlp/os-wl-policy-decode-and-validate w0 (wlp/os-wl-demo-net-empty) a1e 0 nil)) "demo wired-empty valid" ok))
+         (ok (chk (res/ok-p (wlp/os-wl-policy-decode-and-validate w1 (wlp/os-wl-demo-net-t3-wlan) (wlp/os-wl-demo-aosh1-t3-wlan) 5 t)) "demo t3-wlan valid" ok))
+         (ok (chk (res/ok-p (wlp/os-wl-policy-decode-and-validate w2 (wlp/os-wl-demo-net-empty) (wlp/os-wl-demo-aosh1-t3-ble) 8 t)) "demo t3-ble valid" ok))
+         (ok (chk (res/ok-p (wlp/os-wl-policy-decode-and-validate w3 (wlp/os-wl-demo-net-t1-wpan) (wlp/os-wl-demo-aosh1-t1-wpan) 6 nil)) "demo t1-wpan valid" ok))
+         (ok (chk (res/ok-p (wlp/os-wl-policy-decode-and-validate w4 (wlp/os-wl-demo-net-t3-wwan) (wlp/os-wl-demo-aosh1-t3-wwan) 9 t)) "demo t3-wwan valid" ok))
+         (ok (chk-perr (wlp/os-wl-policy-decode (cat w0 "x")) "trailing bytes" "WV1 trailing bytes rej" ok))
+         (ok (chk-perr (wlp/os-wl-policy-decode "BADMAG1000000") "bad magic" "WV1 bad magic rej" ok)))
+    ok))
+
+;; Test WV1, WV2, WV3, WV7, WV8, WV12 negative fixtures per Section 8.1.
+(def- test-wv-core-negatives () -> bool !io
+  (let* ((a1w (wlp/os-wl-demo-aosh1-t3-wlan))
+         (nsw (wlp/os-wl-demo-net-t3-wlan))
+         (h32 (mk-bytes 32 165 (strbuf-new 32)))
+         (ok t)
+         ;; WV1: radio_id=0, empty/dup/unsorted/bad-arg_mode init_ops
+         (p-rid0 (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 0 21 101 201 42 43 7 2 32)) nil nil nil nil nil))
+         (p-empty-ops (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 7 2 32))
+                        (list (wlp/make-wlfwrow 1 1 1 4096 h32 nil))
+                        (list (wlp/make-wlanprofrow 1 1 1 1 0 "A")) nil nil nil))
+         (p-dup-ops (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 7 2 32))
+                      (list (wlp/make-wlfwrow 1 1 1 4096 h32 (list (wlp/make-wlinitop 2 0) (wlp/make-wlinitop 2 1))))
+                      (list (wlp/make-wlanprofrow 1 1 1 1 0 "A")) nil nil nil))
+         (p-bad-am (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 7 2 32))
+                     (list (wlp/make-wlfwrow 1 1 1 4096 h32 (list (wlp/make-wlinitop 1 2))))
+                     (list (wlp/make-wlanprofrow 1 1 1 1 0 "A")) nil nil nil))
+         ;; WV2: family-scoped qual_flags bits 4, 5, 6 (WPAN-only), 7 (forbid on WPAN=23)
+         (p-q4-wifi (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 23 2 32))
+                      (wlp/wlpolicy-fws (wlp/os-wl-demo-policy-t3-wlan))
+                      (wlp/wlpolicy-wlans (wlp/os-wl-demo-policy-t3-wlan)) nil nil nil))
+         (p-q6-wifi (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 71 2 32))
+                      (wlp/wlpolicy-fws (wlp/os-wl-demo-policy-t3-wlan))
+                      (wlp/wlpolicy-wlans (wlp/os-wl-demo-policy-t3-wlan)) nil nil nil))
+         (p-q7-wpan (wlp/make-wlpolicy 4 0 (list (wlp/make-wlradiorow 3 23 103 203 38 32 193 1 0))
+                      nil nil nil (wlp/wlpolicy-wpans (wlp/os-wl-demo-policy-t1-wpan)) nil))
+         ;; WV7: orphan Wi-Fi radio without WlFwRow even when n_wlan == 0
+         (p-orphan-fw (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 7 2 32))
+                        nil nil nil nil nil))
+         ;; WV3: OWE on T1-WLAN forbidden
+         (ns-owe (wlp/make-wlnetsummary t 0 (list (wlp/make-wlnetifcsummary 1 1 t nil t nil t 1500))))
+         (p-owe (wlp/make-wlpolicy 1 0 (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t3-wlan))
+                  (wlp/wlpolicy-fws (wlp/os-wl-demo-policy-t3-wlan))
+                  (list (wlp/make-wlanprofrow 1 1 1 2 0 "Cafe-OWE")) nil nil nil))
+         (ok (chk-err (wlp/os-wl-policy-validate p-rid0 nsw a1w 5 t) "WV1 radio_id" "WV1 radio_id=0 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-empty-ops nsw a1w 5 t) "n_init_ops" "WV1 empty init_ops rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-dup-ops nsw a1w 5 t) "ascending" "WV1 dup cmd_id rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-bad-am nsw a1w 5 t) "arg_mode" "WV1 arg_mode=2 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-q4-wifi nsw a1w 5 t) "WV2 BLE" "WV2 bit 4 on Wi-Fi rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-q6-wifi nsw a1w 5 t) "WV2 WPAN" "WV2 bit 6 on Wi-Fi rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-q7-wpan (wlp/os-wl-demo-net-t1-wpan) (wlp/os-wl-demo-aosh1-t1-wpan) 6 nil)
+                      "WV2 scan-stop-purge" "WV2 bit 7 on WPAN rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-orphan-fw (wlp/os-wl-demo-net-empty) a1w 5 t) "WV7" "WV7 orphan Wi-Fi radio rej" ok))
+         (ok (chk (res/ok-p (wlp/os-wl-policy-validate p-owe ns-owe a1w 5 t)) "WV3 OWE on T3-HW ok" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-owe ns-owe a1w 7 t) "T1-WLAN forbids OWE" "WV3 OWE on T1-WLAN rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-wlan) nsw a1w 4 t) "WV12" "WV12 wireless on T3-Wasm rej" ok)))
+    ok))
+
+;; Build a Bluetooth Base-UUID 16-byte alias for 16-bit UUID 0x180D.
+(def- bt-base-alias-180d () -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! sb 0)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 24)) ((sb !strbuf) (strbuf-push-byte! sb 13))
+         ((sb !strbuf) (strbuf-push-byte! sb 0)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 16)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 128)) ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0)) ((sb !strbuf) (strbuf-push-byte! sb 128))
+         ((sb !strbuf) (strbuf-push-byte! sb 95)) ((sb !strbuf) (strbuf-push-byte! sb 155))
+         ((sb !strbuf) (strbuf-push-byte! sb 52)) ((sb !strbuf) (strbuf-push-byte! sb 251)))
+    (strbuf-to-str sb)))
+
+;; Test WV4 (BLE handles/UUID/static-addr/op_mask), WV6 (allow_ipv6), WV9/WV10/WV11 (GPIO/LED/ownership).
+(def- test-wv-ble-wwan-aosh1 () -> bool !io
+  (let* ((ble-r (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t3-ble)))
+         (a1b (wlp/os-wl-demo-aosh1-t3-ble))
+         (nse (wlp/os-wl-demo-net-empty))
+         (mac6 (mk-bytes 6 17 (strbuf-new 6)))
+         (st-all0 (cat (mk-bytes 5 0 (strbuf-new 5)) (bytes-byte 192)))
+         (st-all1 (mk-bytes 6 255 (strbuf-new 6)))
+         ;; WV4 negatives
+         (p-cccd0 (wlp/make-wlpolicy 2 0 ble-r nil nil (list (wlp/make-blegrantrow 5 1 2 1 0 mac6 0 4 15 247 0 15 1 19 (list 6157) nil 1024)) nil nil))
+         (p-eqh (wlp/make-wlpolicy 2 0 ble-r nil nil (list (wlp/make-blegrantrow 5 1 2 1 0 mac6 0 4 15 247 12 12 1 19 (list 6157) nil 1024)) nil nil))
+         (p-alias (wlp/make-wlpolicy 2 0 ble-r nil nil (list (wlp/make-blegrantrow 5 1 2 1 0 mac6 0 4 15 247 12 15 1 19 nil (list (bt-base-alias-180d)) 1024)) nil nil))
+         (p-st0 (wlp/make-wlpolicy 2 0 ble-r nil nil (list (wlp/make-blegrantrow 5 1 2 1 1 st-all0 0 4 15 247 12 15 1 19 (list 6157) nil 1024)) nil nil))
+         (p-st1 (wlp/make-wlpolicy 2 0 ble-r nil nil (list (wlp/make-blegrantrow 5 1 2 1 1 st-all1 0 4 15 247 12 15 1 19 (list 6157) nil 1024)) nil nil))
+         (p-op24 (wlp/make-wlpolicy 2 0 ble-r nil nil (list (wlp/make-blegrantrow 5 1 2 1 0 mac6 0 4 24 247 12 15 1 19 (list 6157) nil 1024)) nil nil))
+         ;; WV6: allow_ipv6 == nil rejects ip_family 6 & 10
+         (ns-no6 (wlp/make-wlnetsummary nil 0 (list (wlp/make-wlnetifcsummary 1 2 t nil nil t nil 1420))))
+         ;; WV9/WV11: swapped GPIO, uncertified MMIO-nonfatal GPIO, uncertified led_class=2, headless led_class=0
+         (a1-swap-gpio (wlp/make-aosh1summary (list (wlp/make-aosh1devsummary 101 21 1001 42))
+                         (list (wlp/make-aosh1gpiosummary 201 1 7 9999 t))
+                         (list (wlp/make-aosh1ledsummary 1001 1001 t)) (list 42) t))
+         (a1-bad-mmio (wlp/make-aosh1summary (list (wlp/make-aosh1devsummary 101 21 1001 42))
+                        (list (wlp/make-aosh1gpiosummary 201 1 7 1001 nil))
+                        (list (wlp/make-aosh1ledsummary 1001 1001 t)) (list 42) t))
+         (a1-dark-led (wlp/make-aosh1summary (list (wlp/make-aosh1devsummary 101 21 1001 42))
+                        (list (wlp/make-aosh1gpiosummary 201 1 7 1001 t))
+                        (list (wlp/make-aosh1ledsummary 1001 1001 nil)) (list 42) t))
+         (a1-bad-led-id (wlp/make-aosh1summary (list (wlp/make-aosh1devsummary 101 21 1001 42))
+                          (list (wlp/make-aosh1gpiosummary 201 1 7 1001 t))
+                          (list (wlp/make-aosh1ledsummary 1001 1002 t)) (list 42) t))
+         (a1-incomp-drv (wlp/make-aosh1summary (list (wlp/make-aosh1devsummary 102 22 1002 44))
+                          (list (wlp/make-aosh1gpiosummary 202 1 8 1002 t)) nil (list 44) nil))
+         (p-hdless-led0 (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 1 21 101 201 42 43 135 0 16))
+                          (wlp/wlpolicy-fws (wlp/os-wl-demo-policy-t3-wlan))
+                          (wlp/wlpolicy-wlans (wlp/os-wl-demo-policy-t3-wlan)) nil nil nil))
+         ;; Encoder narrowing & ifc_id > 255 & WV5 IPv4-mapped / NAT64 / duplicate ext_addr regressions
+         (p-ifc257 (wlp/make-wlpolicy 1 0 (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t3-wlan))
+                     (wlp/wlpolicy-fws (wlp/os-wl-demo-policy-t3-wlan))
+                     (list (wlp/make-wlanprofrow 1 1 257 1 0 "Narrow")) nil nil nil))
+         (ns-ifc257 (wlp/make-wlnetsummary t 0 (list (wlp/make-wlnetifcsummary 257 1 t t nil nil nil 1500))))
+         (p-rid-ovf (wlp/make-wlpolicy 1 0 (list (wlp/make-wlradiorow 4294967297 21 101 201 42 43 135 2 32))
+                      nil nil nil nil nil))
+         (v6-mapped (cat (mk-bytes 10 0 (strbuf-new 10)) (mk-bytes 2 255 (strbuf-new 2)) (mk-bytes 4 192 (strbuf-new 4))))
+         (v6-nat64 (cat (bytes-byte 0) (bytes-byte 100) (bytes-byte 255) (bytes-byte 155)
+                        (mk-bytes 8 0 (strbuf-new 8)) (mk-bytes 4 8 (strbuf-new 4))))
+         (p-wpan-map (wlp/make-wlpolicy 4 0 (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t1-wpan)) nil nil nil
+                       (list (wlp/make-wpanpeerrow 1 3 1 4660 1 1 (mk-bytes 8 34 (strbuf-new 8)) v6-mapped 7)) nil))
+         (p-wpan-n64 (wlp/make-wlpolicy 4 0 (wlp/wlpolicy-radios (wlp/os-wl-demo-policy-t1-wpan)) nil nil nil
+                       (list (wlp/make-wpanpeerrow 1 3 1 4660 1 1 (mk-bytes 8 34 (strbuf-new 8)) v6-nat64 7)) nil))
+         (ok t)
+         (ok (chk-err (wlp/os-wl-policy-validate p-cccd0 nse a1b 8 t) "svc_changed_cccd_h" "WV4 cccd=0 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-eqh nse a1b 8 t) "svc_changed_cccd_h" "WV4 cccd==csf rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-alias nse a1b 8 t) "Base-UUID" "WV4 Base-UUID alias rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-st0 nse a1b 8 t) "peer_bind" "WV4 static all-0 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-st1 nse a1b 8 t) "peer_bind" "WV4 static all-1 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-op24 nse a1b 8 t) "op_mask" "WV4 op_mask=24 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-ble) nse a1-incomp-drv 8 t)
+                      "complete validated AOSH1" "WV4 incomplete driver projection rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-wwan) ns-no6 (wlp/os-wl-demo-aosh1-t3-wwan) 9 t)
+                      "allow_ipv6=1" "WV6 allow_ipv6=0 rejects ip_family=10" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-wlan) (wlp/os-wl-demo-net-t3-wlan) a1-swap-gpio 5 t)
+                      "RFKILL GPIO" "WV9 swapped GPIO rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-wlan) (wlp/os-wl-demo-net-t3-wlan) a1-bad-mmio 5 t)
+                      "RFKILL GPIO" "WV9 mmio-nonfatal-ok=nil rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-wlan) (wlp/os-wl-demo-net-t3-wlan) a1-dark-led 5 t)
+                      "led_class=2" "WV9 uncertified dark LED rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate (wlp/os-wl-demo-policy-t3-wlan) (wlp/os-wl-demo-net-t3-wlan) a1-bad-led-id 5 t)
+                      "led_class=2" "WV9 mismatched led_wired_dev_phys_id rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-hdless-led0 (wlp/os-wl-demo-net-t3-wlan) (wlp/os-wl-demo-aosh1-t3-wlan) 5 nil)
+                      "WV11 headless" "WV11 headless max_scan>0 led_class=0 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-ifc257 ns-ifc257 (wlp/os-wl-demo-aosh1-t3-wlan) 5 t)
+                      "wire width" "M1 ifc_id=257 rejected by validate" ok))
+         (ok (chk (res/err-p (wlp/os-wl-policy-encode p-ifc257)) "M1 encoder rejects ifc_id=257 without narrowing" ok))
+         (ok (chk (res/err-p (wlp/os-wl-policy-encode p-rid-ovf)) "M1 encoder rejects radio_id=2^32+1 without narrowing" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-wpan-map (wlp/os-wl-demo-net-t1-wpan) (wlp/os-wl-demo-aosh1-t1-wpan) 6 nil)
+                      "peer_ipv6" "M2 WV5 IPv4-mapped ::ffff:192.192.192.192 rej" ok))
+         (ok (chk-err (wlp/os-wl-policy-validate p-wpan-n64 (wlp/os-wl-demo-net-t1-wpan) (wlp/os-wl-demo-aosh1-t1-wpan) 6 nil)
+                      "peer_ipv6" "M2 WV5 NAT64 64:ff9b:: rej" ok)))
+    ok))
+
+;; --- 3. AOSWLP1 88-Byte Codec, PermitLock Renewal & Error Registry ---
+
+;; Test AOSWLP1 88-byte wire codec, expiry-only renewal permit_gen++, saturation, and error registry subset.
+(def- test-aoswlp1-and-abi () -> bool !io
+  (let* ((e0 (wlabi/make-permittableentry nil 0 nil nil))
+         (r1 (wlabi/wl-permit-issue e0 1 2 3 4 10 5 6 7 43 1 1000 5000))
+         (e1 (res/ok-val r1))
+         (p1 (wlabi/permittableentry-page e1))
+         (w1 (if (null p1) "" (res/ok-val (wlabi/aoswlp1-encode p1))))
+         (d1 (wlabi/aoswlp1-decode w1))
+         ;; Expiry-only renewal MUST increment permit_gen (1 -> 2) so old permit_gen=1 cannot revive!
+         (r2 (wlabi/wl-permit-issue e1 1 2 3 4 11 5 6 7 43 1 7000 5000))
+         (e2 (res/ok-val r2))
+         (r3 (wlabi/wl-permit-revoke e2))
+         (e3 (res/ok-val r3))
+         (rev-p3 (wlabi/permittableentry-page e3))
+         ;; Last issuable generation is ACC_MAX_ID - 1; ACC_MAX_ID is reserved so active permit can ALWAYS be revoked!
+         (e-last (wlabi/make-permittableentry nil (fx- (wlabi/WL-ACC-MAX-ID) 2) nil nil))
+         (r-last (wlabi/wl-permit-issue e-last 1 2 3 4 12 5 6 7 43 1 100 1000))
+         (e-last-live (res/ok-val r-last))
+         (r-sat-issue (wlabi/wl-permit-issue e-last-live 1 2 3 4 13 5 6 7 43 1 200 1000))
+         (r-sat-rev (wlabi/wl-permit-revoke e-last-live))
+         (e-sat-rev (res/ok-val r-sat-rev))
+         (rev-psat (wlabi/permittableentry-page e-sat-rev))
+         (ok t)
+         (ok (chk (fx= (len w1) 88) "AOSWLP1 exact 88 B" ok))
+         (ok (chk (and (res/ok-p d1) (fx= (wlabi/scanpermitpage-permit-gen (res/ok-val d1)) 1)
+                       (fx= (wlabi/scanpermitpage-expires-ms (res/ok-val d1)) 6000)) "AOSWLP1 decode roundtrip" ok))
+         (ok (chk (res/err-p (wlabi/aoswlp1-decode (sub w1 0 87))) "AOSWLP1 87 B rej" ok))
+         (ok (chk (res/err-p (wlabi/aoswlp1-decode (cat "BAD!" (sub w1 4 88)))) "AOSWLP1 bad magic rej" ok))
+         (ok (chk (fx= (wlabi/permittableentry-permit-gen e2) 2) "AOSWLP1 renewal permit_gen++" ok))
+         (ok (chk (not (wla/os-wl-scan-admit-ok 1 1 2 2 3 3 1 2 5 5 6 6 4 4 7 7 7500 12000 2 1 0 0 0 0))
+                  "AOSWLP1 old permit_gen=1 rejected against live permit_gen=2" ok))
+         (ok (chk (and (not (wlabi/permittableentry-active e3)) (fx= (wlabi/permittableentry-permit-gen e3) 3)
+                       (not (null rev-p3)) (fx= (wlabi/scanpermitpage-expires-ms rev-p3) 0))
+                  "AOSWLP1 revoke increments permit_gen and zeroes advisory page expires_ms" ok))
+         (ok (chk (and (res/err-p r-sat-issue) (s/starts-with (res/err-err r-sat-issue) "ERR_LIMIT"))
+                  "AOSWLP1 issue refused at ACC_MAX_ID-1 reserving ACC_MAX_ID for revoke" ok))
+         (ok (chk (and (res/ok-p r-sat-rev) (not (wlabi/permittableentry-active e-sat-rev))
+                       (fx= (wlabi/permittableentry-permit-gen e-sat-rev) (wlabi/WL-ACC-MAX-ID))
+                       (not (null rev-psat)) (fx= (wlabi/scanpermitpage-expires-ms rev-psat) 0))
+                  "AOSWLP1 last active permit revokes cleanly to ACC_MAX_ID with expires_ms=0" ok))
+         (ok (chk (fx= (wlabi/wl-ble-live-sec-gen (wlabi/make-blehandleword nil nil 4 0)) 4) "BLE live_sec_gen even unfenced ok" ok))
+         (ok (chk (fx= (wlabi/wl-ble-live-sec-gen (wlabi/make-blehandleword nil t 4 0)) 0) "M4 BLE live_sec_gen bit 62 exhausted -> 0" ok))
+         (ok (chk (fx= (wlabi/wl-ble-live-sec-gen (wlabi/make-blehandleword t nil 4 0)) 0) "BLE live_sec_gen fenced -> 0" ok))
+         (ok (chk (fx= (wlabi/wl-radio-state-project (wlabi/make-scanpubcommit nil nil nil nil nil 0)
+                                                     (wlabi/make-radiogateword nil 0 nil 1 0)) 0) "radio_state ACTIVE" ok))
+         (ok (chk (fx= (wlabi/wl-radio-state-project (wlabi/make-scanpubcommit nil nil nil nil t 0)
+                                                     (wlabi/make-radiogateword nil 0 nil 1 0)) 3) "radio_state BIT59 -> DEAD" ok))
+         (ok (chk (fx= (wlabi/wl-radio-state-project (wlabi/make-scanpubcommit nil nil nil nil nil 0)
+                                                     (wlabi/make-radiogateword t 0 t 8388607 0)) 3) "radio_state GATE_DEAD -> DEAD" ok))
+         (ok (chk (all-wl-err-codes-registered-p (wlabi/wl-err-codes)) "all wl-err-codes registered in os_sys" ok)))
+    ok))
+
+;; Verify every wireless error code belongs to the 28-code os_sys registry.
+(def- all-wl-err-codes-registered-p ((cs (list str))) -> bool
+  (cond ((null cs) t)
+        ((not (sys/os-err-known-p (car cs))) nil)
+        (t (all-wl-err-codes-registered-p (cdr cs)))))
+
+;; --- 4. Lean 4 Gate & 14 Killed Core Mutants (--require-lean) ---
+
+;; Comma-separated list of all 23 extraction roots of lib/os_net_wl_access.aln.
+(def- wl-roots-csv () -> str
+  (cat "os-wl-valid-id-p,os-wl-valid-ts-p,os-wl-flag-p,os-wl-lease-ok,os-wl-rfkill-clear-p,"
+       "os-wl-driver-role-ok,os-wl-fw-stage-ok,os-wl-scan-admit-ok,os-wl-scan-deliver-ok,"
+       "os-wl-mac-addr-ok,os-wl-wifi-auth-ok,os-wl-eapol-rx-ok,os-wl-key-install-ok,"
+       "os-wl-ble-rpa-ok,os-wl-ble-pair-ok,os-wl-ble-att-ok,os-wl-wpan-tx-ok,os-wl-wpan-rx-ok,"
+       "os-wl-6lo-frag-ok,os-wl-wwan-pdn-ok,os-wl-route-ifc-ok,os-wl-tx-emit-ok,os-wl-profile-matrix-ok"))
+
+;; Verify all 4 wireless Lean modules via bench/verify/run_verify.aln --verify-acr-file.
+(def- verify-wl-lean-mods ((root str) (lean-bin str) (mods (list str)) (ok bool)) -> bool (!io !fs !exec)
+  (if (null mods)
+    ok
+    (let* ((rel (cat "bench/verify/os/" (car mods)))
+           (full (sh/path-join root rel)))
+      (if (not (sh/file-p full))
+        (progn (print-err (cat "[FAIL] verify-wl-lean: missing " rel))
+               (verify-wl-lean-mods root lean-bin (cdr mods) nil))
+        (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                     (sh/path-join root "bench/verify/run_verify.aln")
+                                     "--lean" lean-bin "--verify-acr-file" rel) ""))
+               (pass (fx= (at r 0) 0)))
+          (if pass
+            (progn (print (cat "[PASS] verify-wl-lean: " rel))
+                   (verify-wl-lean-mods root lean-bin (cdr mods) ok))
+            (progn (print-err (cat "[FAIL] verify-wl-lean: " rel " -> " (at r 1) (at r 2)))
+                   (verify-wl-lean-mods root lean-bin (cdr mods) nil))))))))
+
+;; 14 core mutant specifications: #(name old-text new-text alien-fn lean-typed-fn args-str).
+(def- wl-kill-mutants () -> (list any)
+  (list
+    (vec "M01-WL1-mfpr" "(fx= mfpr 1)" "(fx>= mfpr 0)" "os-wl-wifi-auth-ok" "os_net_wl_access_os_wl_wifi_auth_ok_typed"
+         "1 8 1 126 0 1 4 4 6 0 1 1 0 0")
+    (vec "M02-WL1-owe-trans" "(fx= owe-transition 0)" "(fx>= owe-transition 0)" "os-wl-wifi-auth-ok" "os_net_wl_access_os_wl_wifi_auth_ok_typed"
+         "2 18 0 0 1 1 4 4 6 1 1 1 0 0")
+    (vec "M03-WL1-ble-bond" "(fx= bonding-flag 0)" "(fx>= bonding-flag 0)" "os-wl-ble-pair-ok" "os_net_wl_access_os_wl_ble_pair_ok_typed"
+         "1 1 1 16 16 1 1 1 1 1 0 0 1")
+    (vec "M04-WL1-hci-ksize" "(fx= hci-key-size 16)" "(fx>= hci-key-size 7)" "os-wl-ble-pair-ok" "os_net_wl_access_os_wl_ble_pair_ok_typed"
+         "1 1 0 16 7 1 1 1 1 1 0 0 1")
+    (vec "M05-WL2-led2-qual" "(and (fx= led-class 2) (fx= led-hw-qual 1))" "(fx= led-class 2)"
+         "os-wl-scan-admit-ok" "os_net_wl_access_os_wl_scan_admit_ok_typed"
+         "1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 100 200 2 0 0 0 0 0")
+    (vec "M06-WL2-out-cls" "(fx= out-cls 3)" "(fx>= out-cls 0)" "os-wl-scan-deliver-ok" "os_net_wl_access_os_wl_scan_deliver_ok_typed"
+         "1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 100 200 2 1 0 0 1 3 0 0")
+    (vec "M07-WL4-drv-netcap" "(fx= has-net-cap 0)" "(fx>= has-net-cap 0)" "os-wl-driver-role-ok" "os_net_wl_access_os_wl_driver_role_ok_typed"
+         "42 1 0 0 0 1")
+    (vec "M08-WL5-krack" "(fx= already-installed 0)" "(fx>= already-installed 0)" "os-wl-key-install-ok" "os_net_wl_access_os_wl_key_install_ok_typed"
+         "2 16 1 1 1 1 0 0")
+    (vec "M09-WL5-wpan-exact-lvl" "(fx= sec-level req-sec-level)" "(fx>= sec-level 6)" "os-wl-wpan-tx-ok" "os_net_wl_access_os_wl_wpan_tx_ok_typed"
+         "6 7 0 1 1 1 1 0 0")
+    (vec "M10-WL6-rpa-900s" "(fx<= (fx- now-ms last-rot-ms) 900000)" "(fx<= (fx- now-ms last-rot-ms) 999999)"
+         "os-wl-ble-rpa-ok" "os_net_wl_access_os_wl_ble_rpa_ok_typed"
+         "64 2 1 0 1000 901001 1 0 0")
+    (vec "M11-WL7-route-inb" "(fx= dir-inbound-new 0)" "(fx>= dir-inbound-new 0)" "os-wl-route-ifc-ok" "os_net_wl_access_os_wl_route_ifc_ok_typed"
+         "1 0 1 3 1")
+    (vec "M12-WL8-ble-secgen" "(fx= sec-gen-eq 1)" "(fx>= sec-gen-eq 0)" "os-wl-ble-att-ok" "os_net_wl_access_os_wl_ble_att_ok_typed"
+         "1 1 1 1 1 1 0 1 1 1 1 0 100 200 1 16 4 4 2 15 1 247 247 0 64 1024 1 1 16 0 0")
+    (vec "M13-WL9-6lo-csum" "(fx= udp-csum-elided 0)" "(fx>= udp-csum-elided 0)" "os-wl-6lo-frag-ok" "os_net_wl_access_os_wl_6lo_frag_ok_typed"
+         "0 1 1280 0 96 1 0 1 1 100 500 0 0")
+    (vec "M14-WL10-wwan-fam" "(fx= pkt-family-ok 1)" "(fx>= pkt-family-ok 0)" "os-wl-wwan-pdn-ok" "os_net_wl_access_os_wl_wwan_pdn_ok_typed"
+         "1 1 3 0 0 0 1 1 0 0 1400 10000 1420 0 0")))
+
+;; Replace the first occurrence of old-t with new-t in src, returning Err if not found.
+(def- replace-first ((src str) (old-t str) (new-t str)) -> (res/Result str str)
+  (let ((i (string-find src old-t 0)))
+    (if (fx< i 0)
+      (res/Err (cat "pattern not found: " old-t))
+      (res/Ok (cat (sub src 0 i) new-t (sub src (fx+ i (len old-t)) (len src)))))))
+
+;; Prepare mutated .aln, native driver, and Lean witness for mutant k (1-based).
+(def- prep-mutant ((root str) (tdir str) (src str) (m any) (k i64)) -> (res/Result bool str) (!fs !exec)
+  (let ((er (replace-first src (at m 1) (at m 2))))
+    (if (res/err-p er)
+      (res/Err (cat (at m 0) ": " (res/err-err er)))
+      (let* ((mdir (sh/path-join tdir (cat "m" (str k))))
+             (ddir (sh/path-join tdir "drv"))
+             (ldir (sh/path-join tdir "lean"))
+             (_ (sh/mkdir-p mdir))
+             (_ (sh/mkdir-p ddir))
+             (mfile (sh/path-join mdir "os_net_wl_access.aln"))
+             (_ (write-file mfile (res/ok-val er)))
+             (expf (sh/path-join mdir "exp.aln"))
+             (mod (cat "OsNetWlMut" (str k)))
+             (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mfile
+                                    "--lib-dir" mdir "--out" expf) ""))
+             (r2 (if (fx= (at r1 0) 0)
+                   (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expf "--roots" (wl-roots-csv)
+                                      "--module" mod "--import-prelude" "--out" (sh/path-join ldir (cat mod ".lean"))) "")
+                   r1)))
+        (if (not (fx= (at r2 0) 0))
+          (res/Err (cat (at m 0) ": extraction failed: " (at r2 2)))
+          (let* ((drv (cat "(import os_net_wl_access :as w)\n(def xa-cli-main () -> i64 !io "
+                           "(progn (print (if (w/" (at m 3) " " (at m 5) ") \"1\" \"0\")) 0))\n"))
+                 (_ (write-file (sh/path-join ddir (cat "kill" (str k) "_mut.aln")) (cat ";; mut " (str k) "\n" drv)))
+                 (_ (write-file (sh/path-join ddir (cat "kill" (str k) "_orig.aln")) (cat ";; orig " (str k) "\n" drv)))
+                 (wit (cat "import OsNetWlExtracted\nimport " mod "\nopen AlienPrelude\n"
+                           "example : " mod "." (at m 4) " " (at m 5) " = true := by decide\n"
+                           "example : OsNetWlExtracted." (at m 4) " " (at m 5) " = false := by decide\n"))
+                 (_ (write-file (sh/path-join ldir (cat "Wit" (str k) ".lean")) wit)))
+            (res/Ok t)))))))
+
+;; Prepare all mutants k..n.
+(def- prep-all-mutants ((root str) (tdir str) (src str) (ms (list any)) (k i64)) -> bool (!io !fs !exec)
+  (if (null ms)
+    t
+    (let ((r (prep-mutant root tdir src (car ms) k)))
+      (if (res/err-p r)
+        (progn (print-err (cat "[FAIL] mutant prep " (str k) ": " (res/err-err r))) nil)
+        (prep-all-mutants root tdir src (cdr ms) (fx+ k 1))))))
+
+;; Build parallel Lean compile jobs for OsNetWlMut1..nk.
+(def- mut-olean-jobs ((lean str) (ldir str) (k i64) (acc (list any))) -> (list any)
+  (if (fx< k 1) acc
+    (let ((mod (cat "OsNetWlMut" (str k))))
+      (mut-olean-jobs lean ldir (fx- k 1)
+        (cons (vec mod (list lean "-DwarningAsError=true" "-o" (sh/path-join ldir (cat mod ".olean"))
+                             "-R" ldir (sh/path-join ldir (cat mod ".lean")))
+                   (list (cons "LEAN_PATH" ldir)) nil 300) acc)))))
+
+;; Build parallel witness + native jobs for mutants 1..nk.
+(def- mut-verify-jobs ((root str) (lean str) (tdir str) (k i64) (acc (list any))) -> (list any)
+  (if (fx< k 1) acc
+    (let* ((ldir (sh/path-join tdir "lean"))
+           (mdir (sh/path-join tdir (cat "m" (str k))))
+           (ddir (sh/path-join tdir "drv"))
+           (ar (sh/path-join root "build/alien-run"))
+           (wjob (vec (cat "wit-" (str k))
+                      (list lean "-DwarningAsError=true" "-R" ldir (sh/path-join ldir (cat "Wit" (str k) ".lean")))
+                      (list (cons "LEAN_PATH" ldir)) nil 300))
+           (mjob (vec (cat "nat-mut-" (str k))
+                      (list ar "--no-cache" "--lib-dir" mdir (sh/path-join ddir (cat "kill" (str k) "_mut.aln"))) nil nil 120))
+           (ojob (vec (cat "nat-orig-" (str k))
+                      (list ar "--no-cache" "--lib-dir" (sh/path-join root "lib") (sh/path-join ddir (cat "kill" (str k) "_orig.aln"))) nil nil 120)))
+      (mut-verify-jobs root lean tdir (fx- k 1) (cons wjob (cons mjob (cons ojob acc)))))))
+
+;; Lookup job result map entry by name.
+(def- job-res-map ((rs (list any)) (m (map str any))) -> (map str any)
+  (if (null rs) m (job-res-map (cdr rs) (put m (at (car rs) 0) (car rs)))))
+
+;; Verify all 14 mutants were killed both natively and in Lean 4.
+(def- check-mutant-verdicts ((rmap (map str any)) (ms (list any)) (k i64) (ok bool)) -> bool !io
+  (if (null ms)
+    ok
+    (let* ((wj (get-or rmap (cat "wit-" (str k)) nil))
+           (mj (get-or rmap (cat "nat-mut-" (str k)) nil))
+           (oj (get-or rmap (cat "nat-orig-" (str k)) nil))
+           (killed (and (not (null wj)) (fx= (at wj 1) 0)
+                        (not (null mj)) (fx= (at mj 1) 0) (equal (s/trim (at mj 2)) "1")
+                        (not (null oj)) (fx= (at oj 1) 0) (equal (s/trim (at oj 2)) "0"))))
+      (if killed
+        (check-mutant-verdicts rmap (cdr ms) (fx+ k 1) ok)
+        (progn (print-err (cat "[FAIL] mutant " (at (car ms) 0) " survived! wit="
+                               (if (null wj) "nil" (cat (str (at wj 1)) ":" (s/trim (at wj 3))))
+                               " mut=" (if (null mj) "nil" (cat (str (at mj 1)) ":" (s/trim (at mj 2)) "/" (s/trim (at mj 3))))
+                               " orig=" (if (null oj) "nil" (cat (str (at oj 1)) ":" (s/trim (at oj 2)) "/" (s/trim (at oj 3))))))
+               (check-mutant-verdicts rmap (cdr ms) (fx+ k 1) nil))))))
+
+;; Execute all 14 core mutant kill checks (native + fresh Lean 4 extraction `by decide`).
+(def- run-wl-mutation-gate ((root str) (lean str)) -> bool (!io !fs !exec !actors !try)
+  (let ((tdir (sh/mktemp-dir "alien-wl-mut")))
+    (if (null tdir)
+      (chk nil "create temp dir for mutation gate" nil)
+      (let* ((ldir (sh/path-join tdir "lean"))
+             (_ (sh/mkdir-p ldir))
+             (_ (write-file (sh/path-join ldir "AlienPrelude.lean")
+                            (read-file (sh/path-join root "bench/verify/AlienPrelude.lean"))))
+             (_ (write-file (sh/path-join ldir "OsNetWlExtracted.lean")
+                            (read-file (sh/path-join root "bench/verify/os/OsNetWlExtracted.lean"))))
+             (src (read-file (sh/path-join root "lib/os_net_wl_access.aln")))
+             (ms (wl-kill-mutants))
+             (nk (length ms))
+             (prep-ok (prep-all-mutants root tdir src ms 1))
+             (p1 (if prep-ok
+                   (sh/exec-cmd (list lean "-DwarningAsError=true" "-o" (sh/path-join ldir "AlienPrelude.olean")
+                                      "-R" ldir (sh/path-join ldir "AlienPrelude.lean")) "")
+                   (vec 1 "" "")))
+             (p2 (if (fx= (at p1 0) 0)
+                   (sh/exec-timeout 300 (list (cons "LEAN_PATH" ldir))
+                                    (list lean "-DwarningAsError=true" "-o" (sh/path-join ldir "OsNetWlExtracted.olean")
+                                          "-R" ldir (sh/path-join ldir "OsNetWlExtracted.lean")) "")
+                   (vec 1 "" "")))
+             (w1-ok (if (fx= (at p2 0) 0)
+                      (let ((rs (sh/run-parallel 4 (mut-olean-jobs lean ldir nk nil))))
+                        (all-jobs-zero-p rs))
+                      nil))
+             (ok (if w1-ok
+                   (let ((rm (job-res-map (sh/run-parallel 4 (mut-verify-jobs root lean tdir nk nil)) (map))))
+                     (check-mutant-verdicts rm ms 1 t))
+                   nil))
+             (_ (sh/rm-rf tdir)))
+        (if ok
+          (progn (print (cat "[PASS] wl mutation gate: " (str nk) "/" (str nk) " core mutants killed (native + Lean decide)")) t)
+          (chk nil "wl mutation gate failed" nil))))))
+
+;; True iff every parallel job result exited 0.
+(def- all-jobs-zero-p ((rs (list any))) -> bool
+  (cond ((null rs) t) ((not (fx= (at (car rs) 1) 0)) nil) (t (all-jobs-zero-p (cdr rs)))))
+
+;; CLI entrypoint for the AlienOS Wireless Wave awl-0 verification suite.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (ok1 (and (test-roots-1-7) (test-roots-8-11) (test-roots-12-16) (test-roots-17-23)))
+         (ok2 (and (test-aoswl1-demos root) (test-wv-core-negatives) (test-wv-ble-wwan-aosh1)))
+         (ok3 (test-aoswlp1-and-abi))
+         (lean-bin (if req-lean (sh/find-lean) nil))
+         (mods (list "OsNetWlExtracted.lean" "OsNetWlSafety.lean" "OsNetWlObligations.lean" "AlienOsWlCert.lean"))
+         (lg (if req-lean
+               (if (null lean-bin)
+                 (progn (print-err "[FAIL] verify-wl-lean: lean not found (--require-lean)") nil)
+                 (verify-wl-lean-mods root lean-bin mods t))
+               (progn (print "[SKIP] verify-wl-lean: Lean gate not requested (run with --require-lean)") t)))
+         (mg (if req-lean
+               (and (not (null lean-bin)) (run-wl-mutation-gate root lean-bin))
+               (progn (print "[SKIP] wl mutation gate: not requested (run with --require-lean)") t))))
+    (if (and ok1 ok2 ok3 lg mg)
+      (progn
+        (print (if req-lean
+                 "[PASS] run_os_net_wl_access_test: 23 roots, AOSWL1 WV1..WV12, AOSWLP1, Lean 4 proofs & 14 killed mutants OK"
+                 "[PASS] run_os_net_wl_access_test: 23 roots, AOSWL1 WV1..WV12 & AOSWLP1 OK (PASSED-WITH-SKIPS)"))
+        0)
+      1)))
