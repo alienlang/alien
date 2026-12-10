@@ -902,7 +902,7 @@
                        (fxor ,idx (fxor (fxshl (fx+ ,n 1) 8) 2949120)) p6# v6# r6# bi6#)
              m1#)))))
 
-  ;; Fused register-resident Y residual decoder for all 16 blocks (single after-b0-1! copy for L1 I-cache).
+  ;; Fused register-resident Y residual decoder for all 16 blocks.
   ;; dq-f = dq_dc | (dq_ac << 16) | (first << 32); bnc = bidx | (n << 8) | (ce << 16), ce=64 starts block.
   (def- parse-y-fast! ((s str) (mbst !i64-vec) (probs u8-vec) (norm256 u8-vec) (t0 Vp8Tables)
                        (dq-f i64) (bnc i64) (pos i64) (val i64) (rng i64) (bits i64)) -> !i64-vec
@@ -1012,7 +1012,7 @@
                                          (fx+ 40 bi#) n#)))
        (if (fx= occ# 1) (i64-vec-set m1# 7 1) m1#)))
 
-  ;; Fused register-resident chroma residual decoder for all 8 blocks (single after-b0-1! copy for L1 I-cache).
+  ;; Fused register-resident chroma residual decoder for all 8 blocks.
   ;; knc = k | (n << 8) | (ce << 16), ce=64 starts block.
   (def- parse-uv-fast! ((s str) (mbst !i64-vec) (probs u8-vec) (norm256 u8-vec) (t0 Vp8Tables)
                         (dq-pack i64) (knc i64) (pos i64) (val i64) (rng i64) (bits i64)) -> !i64-vec

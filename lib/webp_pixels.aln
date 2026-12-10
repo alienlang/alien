@@ -419,7 +419,7 @@
       (i32-vec-set o2 (fx+ tb 2) (fxor 1073741824 (fxor (fxshl sym0 5) gn)))))
 
   ;; Ultra-tight 10-param literal loop for cache-bits == 0, kind == 0 (all masks=1023, alpha residual=0 -> photo1080_ll!).
-  ;; Decodes 2 pixels from ONE bytes-u56-at load whenever pixel 1 <= 19 bits (19 + 10 + 10 + 10 = 49 valid bits!).
+  ;; Decodes 2 pixels from ONE bytes-u56-at load (>= 49 valid bits: each 10-bit lookup starts at offset <= 39).
   ;; Stores (p, i, match-tag) in out[tbase..tbase+2] on exit (tile end, match, or safe-end).
   (def- fast-lit-nc-1023 ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
                           (p i64) (i i64) (i-end i64) (tbase i64) (out !i32-vec)) -> !i32-vec
@@ -482,7 +482,7 @@
               (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab (fx+ p nb) (fx+ i 1) i-end tbase
                                 (i32-vec-set out i v))))))))
 
-  ;; Tight 12-param literal loop for cache-bits == 0, kind == 1 (general masks, const alpha, 2px chain on b1 <= 19).
+  ;; Tight 12-param literal loop for cache-bits == 0, kind == 1 (general masks, const alpha, 2px chain at offset <= 39).
   (def- fast-lit-nc-ca ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
                         (masks i64) (a-hi i64) (p i64) (i i64) (i-end i64) (tbase i64) (out !i32-vec)) -> !i32-vec
     (if (or (fx>= i i-end) (fx> p safe-end))
@@ -547,7 +547,7 @@
                               (fx+ p nb) (fx+ i 1) i-end tbase (i32-vec-set out i v))))))))
 
   ;; Tight 10-param literal+cache loop for cache-bits > 0, kind == 0 (all masks=1023, alpha=0 -> sticker1024_ll!).
-  ;; Chains 2nd primary token on both literals (b1 <= 19) and cache hits (gn <= 10), guarded by (fx< i1 i-end).
+  ;; Chains 2nd primary token on both literals (offset <= 39 of >= 49 valid bits) and cache hits (gn <= 10), guarded by (fx< i1 i-end).
   (def- fast-lit-cc-1023 ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
                           (cb i64) (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
     (if (or (fx>= i i-end) (fx> p safe-end))
@@ -637,7 +637,7 @@
 
   ;; Tight 12-param literal+cache loop for cache-bits > 0, kind == 1 (embedded cache at out[cbase..]).
   ;; masks-cb packs: bits 0..10 = g-mask, 11..21 = r-mask, 22..32 = b-mask, 33..37 = cache-bits.
-  ;; Chains 2nd primary token on both literals (b1 <= 19) and cache hits (gn <= 10), guarded by (fx< i1 i-end).
+  ;; Chains 2nd primary token on both literals (offset <= 39 of >= 49 valid bits) and cache hits (gn <= 10), guarded by (fx< i1 i-end).
   (def- fast-lit-cc-ca ((s str) (safe-end i64) (g-tab i32-vec) (r-tab i32-vec) (b-tab i32-vec)
                         (masks-cb i64) (a-hi i64) (p i64) (i i64) (i-end i64) (cbase i64) (out !i32-vec)) -> !i32-vec
     (let ((cb (fxshr masks-cb 33)))
