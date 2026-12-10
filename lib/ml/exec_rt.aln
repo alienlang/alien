@@ -1839,13 +1839,16 @@
                    (cuda-train-plan-create! sess inputs user-outputs (car (cdr er)) (cdr (cdr er))
                                             lt-p acc-p bg-p f32-all acc-half state-h lr beta1 beta2 eps wd flags param-tuples))))))))))
 
-  ;; Loads every (key . ast) kernel spec on the CUDA session, returning (ok . kids) in spec order; errors name caller.
+  ;; Loads every (key . ast) or (key raw-ptx name ptx block) kernel spec on the CUDA session, returning (ok . kids).
   (def- load-kernel-specs! ((sess rt/RtSession) (caller str) (specs (list any)) (acc (list i64))) -> (pair sym any)
     (!io !fs !net !try)
     (if (null specs)
       (cons 'ok (reverse acc))
-      (let* ((g (prw/wired-gir (cdr (car specs))))
-             (rl (if (eq (car g) 'ok) (rt/rt-kernel-load-arch sess (cdr g) (rt/rt-session-arch sess)) g)))
+      (let* ((body (cdr (car specs)))
+             (rl (if (and (pairp body) (eq (car body) 'raw-ptx))
+                   (rt/rt-kernel-load-ptx sess (at body 1) (at body 2) (at body 3))
+                   (let ((g (prw/wired-gir body)))
+                     (if (eq (car g) 'ok) (rt/rt-kernel-load-arch sess (cdr g) (rt/rt-session-arch sess)) g)))))
         (if (eq (car rl) 'err)
           (cons 'err (cat caller ": kernel " (car (car specs)) ": " (str (cdr rl))))
           (load-kernel-specs! sess caller (cdr specs) (cons (cdr rl) acc))))))
