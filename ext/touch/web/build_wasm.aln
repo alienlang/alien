@@ -423,9 +423,9 @@
 ;; am_reload.c carries the depth-guarded mig_val / mig_synth_default recursion
 ;; linked into the Dev engine.
 (def- bound-sources () -> (list (tuple str str))
-  (list (tuple "am_layout.c" "5192917c085589abc929ff0be685d8fe2056bb239aaeb6b67a86c87d78a69e97")
+  (list (tuple "am_layout.c" "4d18d2b2702bc87987d28398b5c9c5822d132b1542c2cc8b066cd7ae327fe4a4")
         (tuple "am_reconcile.c" "3f68bd3cc212719f0123df4ff14de14c22f726abe8ea3bdc57f348ef0dc0eadd")
-        (tuple "am_vm.c" "b8d314d7b0ad27d8ee36064f60dc1daa69af136d7a749e3e26661a1832f7ed46")
+        (tuple "am_vm.c" "578f3ed7616c4696d037c93951578a8ace0ada2721c192cbb42594810a52a29b")
         (tuple "am_codec.c" "42d9153baf3c1f64ebc8a9dc7aba18ad545aef779cb5a311e40e0af24b72d630")
         (tuple "am_reload.c" "7f74d80a9f5780dc540a1dbe0df7cbfab105c5668c509bb3e316074d6ef5e629")))
 

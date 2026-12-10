@@ -26,7 +26,7 @@
           STUB-TRAP STUB-VAL-EQ STUB-STR-EQ STUB-STR-FROM-INT
           STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET STUB-VEC-PUSH
           STUB-STR-BYTE-LEN STUB-STRUCT-TAG-OF STUB-STRUCT-PRED STUB-FREEZE
-          STUB-MK-VEC1 STUB-MK-VEC2 STUB-MK-VEC3 STUB-MK-VEC4 STUB-MK-VEC5
+          STUB-MK-VEC1 STUB-MK-VEC2 STUB-MK-VEC3 STUB-MK-VEC4 STUB-MK-VEC5 STUB-MK-VEC6
           STUB-MK-STRUCT1 STUB-MK-STRUCT2 STUB-MK-STRUCT3 STUB-MK-STRUCT4
           emit-used-stubs)
 
@@ -79,6 +79,7 @@
   (def STUB-MK-VEC4 () -> i64 -29)
   (def STUB-MK-VEC5 () -> i64 -30)
   (def STUB-MK-STRUCT4 () -> i64 -31)
+  (def STUB-MK-VEC6 () -> i64 -32)
 
   (struct StubReloc
     (widx i64)
@@ -118,9 +119,11 @@
                 (stubb-labels s) (stubb-fixes s) (stubb-relocs s)))
 
   (def- sb-lbl ((s StubB) (l i64)) -> StubB
-    (make-stubb (stubb-words-rev s) (stubb-wlen s)
-                (put (stubb-labels s) l (stubb-wlen s))
-                (stubb-fixes s) (stubb-relocs s)))
+    (if (not (null (get (stubb-labels s) l)))
+      (error (cat "aot_arm64_stubs: duplicate local label " (str l)))
+      (make-stubb (stubb-words-rev s) (stubb-wlen s)
+                  (put (stubb-labels s) l (stubb-wlen s))
+                  (stubb-fixes s) (stubb-relocs s))))
 
   (def- sb-fix ((s StubB) (l i64) (k FixKind)) -> StubB
     (make-stubb (cons (enc/ins-nop) (stubb-words-rev s)) (+ (stubb-wlen s) 1)
@@ -171,8 +174,8 @@
       (make-stubchunk id ws (reverse (stubb-relocs s)))))
 
   ;; Shared provenance scan over ctx->spaces[0..nspaces-1].
-  ;; Peels spaces[0] (nursery, >99% hit rate) before entering the general loop
-  ;; and fuses (cmp + sub) into a single subs instruction.
+  ;; Peels spaces[0] (frame nursery) AND spaces[1] (committed state nursery, >80% of view()
+  ;; struct/vec reads) before entering the spaces[2..nspaces-1] loop, fusing (cmp + sub).
   ;; Input:  x19 = ctx, x9 = raw 8B-aligned object pointer.
   ;; Output: branches to hit-lbl with x9 = p, x12 = matching AmArena*, x14 = (used - off) >= 8;
   ;;         or branches to slow-lbl if p is not inside any space.
@@ -180,7 +183,7 @@
                           (hit-lbl i64) (slow-lbl i64)) -> StubB
     (let* ((s1 (sb-w s (enc/ins-ldr-w 10 19 20))) ; w10 = ctx->nspaces (offset 80)
            (s2 (sb-cbz s1 10 nil slow-lbl))
-           ;; Fast path: check spaces[0] directly without loop pointer/counter setup.
+           ;; Fast path 0: check spaces[0] (frame nursery) directly.
            (s3 (sb-w s2 (enc/ins-ldr-x 12 19 2))) ; x12 = ctx->spaces[0] (offset 16)
            (s4 (sb-cbz s3 12 t next-lbl))
            (s5 (sb-w s4 (enc/ins-ldr-x 13 12 0))) ; x13 = s0->base
@@ -192,11 +195,26 @@
            (s11 (sb-bcond s10 (enc/cc-lo) next-lbl))
            (s12 (sb-w s11 (enc/ins-cmp-imm 14 8)))
            (s13 (sb-bcond s12 (enc/cc-hs) hit-lbl))
-           ;; Fallback scan over spaces[1..nspaces-1].
+           ;; Fast path 1: peel spaces[1] (committed state nursery) without loop setup.
            (s14 (sb-lbl s13 next-lbl))
            (s15 (sb-w s14 (enc/ins-subs-w-imm 10 10 1)))
            (s16 (sb-bcond s15 (enc/cc-eq) slow-lbl))
-           (s17 (sb-w s16 (enc/ins-add-imm 11 19 24))) ; x11 = &ctx->spaces[1]
+           (s16a (sb-w s16 (enc/ins-ldr-x 12 19 3))) ; x12 = ctx->spaces[1] (offset 24)
+           (s16b (sb-cbz s16a 12 t (+ loop-lbl 200)))
+           (s16c (sb-w s16b (enc/ins-ldr-x 13 12 0))) ; x13 = s1->base
+           (s16d (sb-cbz s16c 13 t (+ loop-lbl 200)))
+           (s16e (sb-w s16d (enc/ins-ldr-x 14 12 2))) ; x14 = s1->used
+           (s16f (sb-w s16e (enc/ins-subs-reg 15 9 13)))
+           (s16g (sb-bcond s16f (enc/cc-lo) (+ loop-lbl 200)))
+           (s16h (sb-w s16g (enc/ins-subs-reg 14 14 15)))
+           (s16i (sb-bcond s16h (enc/cc-lo) (+ loop-lbl 200)))
+           (s16j (sb-w s16i (enc/ins-cmp-imm 14 8)))
+           (s16k (sb-bcond s16j (enc/cc-hs) hit-lbl))
+           ;; Fallback scan over spaces[2..nspaces-1].
+           (s16l (sb-lbl s16k (+ loop-lbl 200)))
+           (s16m (sb-w s16l (enc/ins-subs-w-imm 10 10 1)))
+           (s16n (sb-bcond s16m (enc/cc-eq) slow-lbl))
+           (s17 (sb-w s16n (enc/ins-add-imm 11 19 32))) ; x11 = &ctx->spaces[2]
            (s18 (sb-lbl s17 loop-lbl))
            (s19 (sb-w s18 (enc/ins-ldr-x-post8 12 11))) ; x12 = *sp++
            (s20 (sb-cbz s19 12 t (+ loop-lbl 100)))
@@ -632,8 +650,14 @@
            (s1b (sb-w s1a (enc/ins-cmp-imm 2 6))) ; argc <= 6?
            (s2 (sb-bcond s1b (enc/cc-hi) 1))
            (s3 (sb-cbz s2 1 t 1)) ; args != NULL
-           ;; Verify all trailing optional args[2..argc-1] are AM_NIL (1).
-           (s3a (sb-w s3 (enc/ins-movz 9 2 0))) ; i = 2
+           ;; Verify all trailing optional args[2..argc-1] are AM_NIL (1);
+           ;; fast-fail immediately when argc > 2 and args[2] (props) != AM_NIL.
+           (s3x (sb-w s3 (enc/ins-cmp-imm 2 2)))
+           (s3y (sb-bcond s3x (enc/cc-ls) 3))
+           (s3z (sb-w s3y (enc/ins-ldr-x 10 1 2))) ; args[2]
+           (s3w (sb-w s3z (enc/ins-cmp-imm 10 1))) ; == AM_NIL (1)?
+           (s3v (sb-bcond s3w (enc/cc-ne) 1))
+           (s3a (sb-w s3v (enc/ins-movz 9 3 0))) ; i = 3
            (s3b (sb-lbl s3a 2))
            (s3c (sb-w s3b (enc/ins-cmp-reg 9 2))) ; i >= argc?
            (s3d (sb-bcond s3c (enc/cc-hs) 3))
@@ -1260,12 +1284,13 @@
            (s17 (sb-w s16 (enc/ins-ret 30))))
       (sb-finish (STUB-FREEZE) s17)))
 
-  ;; -23..-25 / -29..-30: zero-spill register-arg small vector allocators:
+  ;; -23..-25 / -29..-30 / -32: zero-spill register-arg small vector allocators:
   ;;   STUB-MK-VEC1(x0=e0)                        -> x0=AM_TAG_VEC (work=2, alloc=16B)
   ;;   STUB-MK-VEC2(x1=e0, x0=e1)                 -> x0=AM_TAG_VEC (work=3, alloc=24B)
   ;;   STUB-MK-VEC3(x2=e0, x1=e1, x0=e2)          -> x0=AM_TAG_VEC (work=4, alloc=32B)
   ;;   STUB-MK-VEC4(x3=e0, x2=e1, x1=e2, x0=e3)   -> x0=AM_TAG_VEC (work=5, alloc=40B)
   ;;   STUB-MK-VEC5(x4=e0..x0=e4)                 -> x0=AM_TAG_VEC (work=6, alloc=48B)
+  ;;   STUB-MK-VEC6(x5=e0..x0=e5)                 -> x0=AM_TAG_VEC (work=7, alloc=56B)
   (def- build-mk-vec-reg ((n i64)) -> StubChunk
     (let* ((work-cost (+ 1 n))
            (plen (* n 8))
@@ -1299,8 +1324,11 @@
                   ((= n 3) (sb-w (sb-w s20 (enc/ins-stp 13 2 11 0)) (enc/ins-stp 1 0 11 2)))
                   ((= n 4) (sb-w (sb-w (sb-w s20 (enc/ins-stp 13 3 11 0)) (enc/ins-stp 2 1 11 2))
                                  (enc/ins-str-x 0 11 4)))
-                  (t (sb-w (sb-w (sb-w s20 (enc/ins-stp 13 4 11 0)) (enc/ins-stp 3 2 11 2))
-                           (enc/ins-stp 1 0 11 4)))))
+                  ((= n 5) (sb-w (sb-w (sb-w s20 (enc/ins-stp 13 4 11 0)) (enc/ins-stp 3 2 11 2))
+                                 (enc/ins-stp 1 0 11 4)))
+                  (t (sb-w (sb-w (sb-w (sb-w s20 (enc/ins-stp 13 5 11 0)) (enc/ins-stp 4 3 11 2))
+                                 (enc/ins-stp 2 1 11 4))
+                           (enc/ins-str-x 0 11 6)))))
            (s22 (sb-w s21 (enc/ins-add-imm 0 11 3))) ; tag AM_TAG_VEC
            (s23 (sb-w s22 (enc/ins-ret 30)))
            ;; Slow path: spill element register(s) onto an aligned stack frame and call am_rt_mk_vec.
@@ -1313,8 +1341,10 @@
                   ((= n 2) (sb-w s26a (enc/ins-stp 1 0 31 0)))
                   ((= n 3) (sb-w (sb-w s26a (enc/ins-stp 2 1 31 0)) (enc/ins-str-x 0 31 2)))
                   ((= n 4) (sb-w (sb-w s26a (enc/ins-stp 3 2 31 0)) (enc/ins-stp 1 0 31 2)))
-                  (t (sb-w (sb-w (sb-w s26a (enc/ins-stp 4 3 31 0)) (enc/ins-stp 2 1 31 2))
-                           (enc/ins-str-x 0 31 4)))))
+                  ((= n 5) (sb-w (sb-w (sb-w s26a (enc/ins-stp 4 3 31 0)) (enc/ins-stp 2 1 31 2))
+                                 (enc/ins-str-x 0 31 4)))
+                  (t (sb-w (sb-w (sb-w s26a (enc/ins-stp 5 4 31 0)) (enc/ins-stp 3 2 31 2))
+                           (enc/ins-stp 1 0 31 4)))))
            (s28 (sb-w s27 (enc/ins-mov 0 19)))
            (s29 (sb-w s28 (enc/ins-add-imm 1 31 0)))
            (s30 (sb-w s29 (enc/ins-movz 2 n 0)))
@@ -1325,7 +1355,7 @@
            (s35 (sb-w s34 (enc/ins-ret 30))))
       (sb-finish (cond ((= n 1) (STUB-MK-VEC1)) ((= n 2) (STUB-MK-VEC2))
                        ((= n 3) (STUB-MK-VEC3)) ((= n 4) (STUB-MK-VEC4))
-                       (t (STUB-MK-VEC5))) s35)))
+                       ((= n 5) (STUB-MK-VEC5)) (t (STUB-MK-VEC6))) s35)))
 
   ;; -26..-28 / -31: zero-spill register-arg small struct allocators:
   ;;   STUB-MK-STRUCT1(x1=tag, x0=f0)                     -> x0=AM_TAG_STRUCT (work=2, alloc=24B)
@@ -1403,6 +1433,7 @@
       ((= id (STUB-MK-VEC3)) (build-mk-vec-reg 3))
       ((= id (STUB-MK-VEC4)) (build-mk-vec-reg 4))
       ((= id (STUB-MK-VEC5)) (build-mk-vec-reg 5))
+      ((= id (STUB-MK-VEC6)) (build-mk-vec-reg 6))
       ((= id (STUB-MK-STRUCT1)) (build-mk-struct-reg 1))
       ((= id (STUB-MK-STRUCT2)) (build-mk-struct-reg 2))
       ((= id (STUB-MK-STRUCT3)) (build-mk-struct-reg 3))
@@ -1447,6 +1478,6 @@
             (STUB-MK-STRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH)
             (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF)
             (STUB-STRUCT-PRED) (STUB-FREEZE)
-            (STUB-MK-VEC1) (STUB-MK-VEC2) (STUB-MK-VEC3) (STUB-MK-VEC4) (STUB-MK-VEC5)
+            (STUB-MK-VEC1) (STUB-MK-VEC2) (STUB-MK-VEC3) (STUB-MK-VEC4) (STUB-MK-VEC5) (STUB-MK-VEC6)
             (STUB-MK-STRUCT1) (STUB-MK-STRUCT2) (STUB-MK-STRUCT3) (STUB-MK-STRUCT4))
       used nil)))
