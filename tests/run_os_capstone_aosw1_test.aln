@@ -1,0 +1,517 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_capstone_aosw1_test.aln -- Live KVM Capstone (V1 + V2.1) -> AOSW1/AOSWS1 Whole-OS Proven Access bridge.
+;;; Boots real 4-vCPU unified.elf V1 (--floor-file) and V2.1 (--tpm-file), parses runtime access-provenance transitions
+;;; (Stage-1 -> init -> blk/files/display/nic, KeystoreCap + AOSKBLK1 commit, cold-reboot floor/oid advance, and live
+;;; negative tamper/rollback/downgrade denials), emits canonical AOSW1 + AOSWS1 artifacts, and runs tools/os_whole_audit.aln
+;;; directly against them, asserting 0-error acceptance on valid transcripts and fail-closed ERR_WOS_* rejection on hostile ones.
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_capstone_aosw1_test.aln [--require-kvm] [WORKDIR]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print one check outcome and return its status symbol.
+(def- report ((ok bool) (name str) (detail str)) -> sym !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name (if (fx= (len detail) 0) "" (cat ": " detail))))
+    (if ok 'pass 'fail)))
+
+;; Count status symbols equal to want.
+(def- tally ((st (list sym)) (want sym)) -> i64
+  (cond
+    ((null st) 0)
+    ((eq (car st) want) (fx+ 1 (tally (cdr st) want)))
+    (t (tally (cdr st) want))))
+
+;; True when needle appears anywhere in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Short failure detail from an exec result vector #(rc stdout stderr).
+(def- why ((r (vec any))) -> str
+  (cat "rc=" (str (at r 0)) " " (s/trim (at r 1)) " " (s/trim (at r 2))))
+
+;; Encode an unsigned 32-bit integer as 4 little-endian bytes.
+(def- u32-le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 24) 255))))
+
+;; Decode a 4-byte little-endian unsigned integer from b at offset off.
+(def- get-u32-le ((b str) (off i64)) -> i64
+  (fx+ (byte b off)
+       (fx+ (fxshl (byte b (fx+ off 1)) 8)
+            (fx+ (fxshl (byte b (fx+ off 2)) 16)
+                 (fxshl (byte b (fx+ off 3)) 24)))))
+
+;; Write a valid 12-byte V1 FloorPort file ("AOSF" + u32(svn) + crc32c).
+(def- write-floor ((path str) (svn i64)) -> bool !fs
+  (let* ((hdr (cat "AOSF" (u32-le svn)))
+         (crc (bytes-crc32c hdr 0 8)))
+    (progn (write-file path (cat hdr (u32-le crc))) t)))
+
+;; Read the SVN stored in a 12-byte FloorPort file, or -1 if invalid.
+(def- read-floor-svn ((path str)) -> i64 !fs-ro
+  (if (not (sh/file-p path)) -1
+    (let ((b (read-file path)))
+      (cond
+        ((or (not (fx= (len b) 12)) (not (equal (sub b 0 4) "AOSF"))) -1)
+        ((fx= (bytes-crc32c b 0 8) (get-u32-le b 8)) (get-u32-le b 4))
+        (t -1)))))
+
+;; True when /dev/kvm exists and opens read-write.
+(def- kvm-available-p () -> bool (!fs-ro !exec)
+  (and (sh/exists-p "/dev/kvm")
+       (fx= (at (sh/exec-timeout 10 nil (list "sh" "-c" "[ -c /dev/kvm ] && exec 3<>/dev/kvm") "") 0) 0)))
+
+;; Remove stale TPM or FloorPort state files before a fresh test.
+(def- rm-state ((path str)) -> bool (!fs !exec)
+  (progn
+    (sh/exec-timeout 10 nil (list "rm" "-f" path (cat path ".lock") (cat path ".tmp")) "")
+    t))
+
+;; Copy a packed disk image and zero Region 3 (sectors 1026..2047) for clean V2.1 genesis.
+(def- make-blank-r3-disk ((src-img str) (dst-img str)) -> bool !fs
+  (let* ((raw (read-file src-img))
+         (r3-off (fx* 1026 4096))
+         (r3-len (fx- (len raw) r3-off)))
+    (progn (write-file dst-img (cat (sub raw 0 r3-off) (s/repeat (bytes-byte 0) r3-len))) t)))
+
+;; Scan decimal digits from text starting at i; returns -1 if zero digits found.
+(def- parse-digits ((text str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len text))
+    (if seen acc -1)
+    (let ((c (byte text i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; Parse unsigned decimal integer following key= in text, or -1 if absent.
+(def- parse-kv ((text str) (key str)) -> i64
+  (let* ((pat (cat key "="))
+         (i (string-find text pat 0)))
+    (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))
+
+;; Parse unsigned decimal integer following key= after anchor substring in text, or -1 if absent.
+(def- parse-kv-after ((text str) (anchor str) (key str)) -> i64
+  (let ((a (string-find text anchor 0)))
+    (if (fx< a 0) -1
+      (let* ((pat (cat key "="))
+             (i (string-find text pat a)))
+        (if (fx< i 0) -1 (parse-digits text (fx+ i (len pat)) 0 nil))))))
+
+;; Collect sorted distinct ERR_WOS_* codes printed in auditor stdout.
+(def- audit-codes-loop ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) acc
+    (let ((l (car ls)))
+      (if (s/starts-with l "[FAIL] ERR_WOS_")
+        (audit-codes-loop (cdr ls) (cons (car (s/split-ws (sub l 7 (len l)))) acc))
+        (audit-codes-loop (cdr ls) acc)))))
+
+;; Distinct sorted ERR_WOS_* codes from auditor stdout.
+(def- audit-codes ((out str)) -> (list str)
+  (s/uniq-sorted (s/sort-strings (audit-codes-loop (s/split-lines out) nil))))
+
+;; Extract the 64-hex aosw1_digest= token from auditor stdout, or "" if absent.
+(def- audit-digest ((out str)) -> str
+  (let ((i (s/index-of out "aosw1_digest=")))
+    (if (or (fx< i 0) (fx< (len out) (fx+ i 77))) "" (sub out (fx+ i 13) (fx+ i 77)))))
+
+;; Invoke tools/os_whole_audit.aln with args and return #(rc stdout stderr).
+(def- run-audit ((args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil (append (list "build/alien-run" "--lib-dir" "lib" "tools/os_whole_audit.aln") args) ""))
+
+;; Invoke kvm_unified with args and return #(rc stdout stderr).
+(def- run-vmm ((work str) (args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil (cons (cat work "/kvm_unified") args) ""))
+
+;; Compute deterministic 64-lowercase-hex SHA-256 over a tagged live transcript segment.
+(def- bind-hex ((tag str) (blob str)) -> str
+  (s/bytes-to-hex (sha256 (cat tag ":" blob))))
+
+;; Emit the canonical AOSW1 (consistency mode, tier 6 T3-HW, x86-64 arch-bit 1) manifest from live KVM facts.
+;; Captures init (dom 2, KeystoreCap), files (dom 3), alien-pic (dom 6, LAN UDP 10.42.0.1:4242 + photo flows),
+;; blk_drv (dom 40, VirtIO-Blk MMIO/IRQ/DMA), and nic_drv (dom 46, VirtIO-Net MMIO/IRQ/DMA).
+(def- emit-live-aosw1 ((boot-id i64) (os-svn i64) (app-svn i64) (app-floor i64)
+                       (digest-ok i64) (signer-ok i64) (space3-oid i64)
+                       (blk-irqs i64) (nic-irqs i64) (v21-ks bool) (transcript str)) -> str
+  (let* ((aosp1 (bind-hex "AOSP1" transcript))
+         (aosn1 (bind-hex "AOSN1" transcript))
+         (aosd1 (bind-hex "AOSD1" transcript))
+         (aosh1 (bind-hex "AOSH1" transcript))
+         (birq (if (fx> blk-irqs 0) 2 1))
+         (nirq (if (fx> nic-irqs 0) 2 1))
+         (oid (if (fx> space3-oid 0) space3-oid 1))
+         (lrow (cat "(launch (digest-ok " (str digest-ok) ") (cid-ok 1) (signer-ok " (str signer-ok) ") "
+                    "(reg-state 2) (app-svn " (str app-svn) ") (app-floor " (str app-floor) ") (min-os-svn 0) "
+                    "(entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) "
+                    "(tier-mask 127) (install-classes 15))")))
+    (cat
+      ";; Live KVM Capstone runtime provenance -> canonical AOSW1 manifest (tier 6 T3-HW, x86-64)\n"
+      "(aosw1\n"
+      "  (version 1)\n"
+      "  (mode consistency)\n"
+      "  (tier-code 6)\n"
+      "  (live (boot " (str boot-id) ") (os-svn " (str os-svn) ") (arch-bit 1))\n"
+      "  (bind (aosp1 \"" aosp1 "\")\n"
+      "        (aosn1 \"" aosn1 "\")\n"
+      "        (aosd1 \"" aosd1 "\")\n"
+      "        (aosh1 \"" aosh1 "\"))\n"
+      (if v21-ks
+        "  (principal (dom 2) (caps (ks (id 1) (classes 1) (ops 8))) (ceil (ks (ops 8))))\n"
+        "  (principal (dom 2) (caps) (ceil (ks (ops 8))))\n")
+      "  (app (name \"files\") (dom 3) (trust-class 1) (untrusted 0) (holder 3)\n"
+      "       (ui-row (consent-mask 0) (owner-mask 1) (media-mask 0) (cam-sinks 0) (mic-sinks 0) (sub-mode 0))\n"
+      "       " lrow "\n"
+      "       (ceil (fs (space 1) (kinds 2) (ops 33) (types 4095) (sinks 3) (meta 0) (max-cls 0) (req-flags 0))\n"
+      "             (fs (space 2) (kinds 1) (ops 63) (types 4095) (sinks 27) (meta 3) (max-cls 1) (req-flags 0))\n"
+      "             (fs (space 3) (kinds 1) (ops 63) (types 4095) (sinks 27) (meta 3) (max-cls 1) (req-flags 0))\n"
+      "             (ui (kinds 7) (surf-rights 5) (in-mask 31) (cam-rights 3)))\n"
+      "       (caps (fs (id 1) (kind 1) (space 1) (ops 33) (types 4095) (sinks 3) (meta 0) (max-cls 0) (flags 0))\n"
+      "             (fs (id 2) (kind 0) (space 2) (ops 63) (types 4095) (sinks 27) (meta 3) (max-cls 1) (flags 0))\n"
+      "             (fs (id 3) (kind 0) (space 3) (ops 63) (types 4095) (sinks 27) (meta 3) (max-cls 1) (flags 0))\n"
+      "             (ui (id 1) (cap-kind 0) (rights 1) (surf-kind 0) (layer 0))))\n"
+      "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+      "       (ui-row (consent-mask 3) (owner-mask 0) (media-mask 5) (cam-sinks 27) (mic-sinks 0) (sub-mode 0))\n"
+      "       " lrow "\n"
+      "       (ceil (fs (space 2) (kinds 1) (ops 5) (types 32) (sinks 27) (meta 0) (max-cls 1) (req-flags 0))\n"
+      "             (fs (space 3) (kinds 1) (ops 47) (types 2) (sinks 27) (meta 2) (max-cls 1) (req-flags 0))\n"
+      "             (net (ops 1) (sinks 16) (zones 2) (schemes 32) (tls 0) (meta 0) (pmin 4242) (pmax 4242) (conns 2)\n"
+      "                  (redir 0) (req 1048576) (resp 65536) (flow 0) (host \"10.42.0.1\") (path \"\"))\n"
+      "             (ui (kinds 47) (surf-rights 13) (in-mask 31) (cam-rights 3)))\n"
+      "       (caps (fs (id 1) (kind 1) (space 2) (ops 1) (types 32) (sinks 3) (meta 0) (max-cls 1) (flags 0))\n"
+      "             (fs (id 2) (kind 0) (space 2) (ops 1) (types 32) (sinks 27) (meta 0) (max-cls 1) (flags 0))\n"
+      "             (fs (id 3) (kind 0) (space 3) (ops 47) (types 2) (sinks 27) (meta 2) (max-cls 1) (flags 0))\n"
+      "             (net (id 1) (kind 0) (ops 1) (sinks 16) (zones 2) (schemes 32) (tls 0) (meta 0) (flags 0)\n"
+      "                  (pmin 4242) (pmax 4242) (conns 2) (redir 0) (req 1048576) (resp 65536) (flow 0)\n"
+      "                  (host \"10.42.0.1\") (path \"\"))\n"
+      "             (ui (id 1) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1)))\n"
+      "       (flows (flow (path 3) (read-cap 2) (egress-cap 3)\n"
+      "                    (obj (space 2) (id " (str oid) ") (type 32) (cls 1) (sinks 27) (foreign 0) (owner 6) (sealed 0))\n"
+      "                    (cur (hwm 0) (fhwm 0) (sinks 63)) (expect allow))\n"
+      "              (flow (path 3) (read-cap 1) (egress-cap 3)\n"
+      "                    (obj (space 2) (id " (str oid) ") (type 32) (cls 1) (sinks 27) (foreign 0) (owner 6) (sealed 0))\n"
+      "                    (cur (hwm 0) (fhwm 0) (sinks 63)) (expect deny))\n"
+      "              (flow (path 4) (read-cap 2) (egress-cap 3)\n"
+      "                    (obj (space 2) (id " (str oid) ") (type 32) (cls 1) (sinks 27) (foreign 0) (owner 6) (sealed 0))\n"
+      "                    (cur (hwm 0) (fhwm 0) (sinks 63)) (expect deny))))\n"
+      "  (app (name \"blk_drv\") (dom 40) (trust-class 1) (untrusted 1) (holder 3)\n"
+      "       " lrow "\n"
+      "       (ceil (dev (kinds 1) (class 1) (ops 3) (off 0) (len 8192) (irqs 0))\n"
+      "             (dev (kinds 4) (class 1) (ops 8) (off 0) (len 0) (irqs 2))\n"
+      "             (dev (kinds 8) (class 1) (ops 7) (off 268435456) (len 67108864) (irqs 0)))\n"
+      "       (caps (dev (id 1) (kind 0) (class 1) (ops 3) (off 0) (len 8192) (irqs 0))\n"
+      "             (dev (id 2) (kind 2) (class 1) (ops 8) (off 0) (len 0) (irqs " (str birq) "))\n"
+      "             (dev (id 3) (kind 3) (class 1) (ops 7) (off 268435456) (len 67108864) (irqs 0))))\n"
+      "  (app (name \"nic_drv\") (dom 46) (trust-class 1) (untrusted 1) (holder 3)\n"
+      "       " lrow "\n"
+      "       (ceil (dev (kinds 1) (class 2) (ops 3) (off 0) (len 12288) (irqs 0))\n"
+      "             (dev (kinds 4) (class 2) (ops 8) (off 0) (len 0) (irqs 2))\n"
+      "             (dev (kinds 8) (class 2) (ops 7) (off 536870912) (len 16777216) (irqs 0)))\n"
+      "       (caps (dev (id 1) (kind 0) (class 2) (ops 3) (off 0) (len 12288) (irqs 0))\n"
+      "             (dev (id 2) (kind 2) (class 2) (ops 8) (off 0) (len 0) (irqs " (str nirq) "))\n"
+      "             (dev (id 3) (kind 3) (class 2) (ops 7) (off 536870912) (len 16777216) (irqs 0)))))\n")))
+
+;; Emit canonical AOSWS1 snapshot and epoch-step verdicts from live Boot #1 -> Cold Reboot #2 transitions.
+;; Models coherent 4-subsystem (subs 15: FS+Net+UI+Dev) snapshots on Boot #1 and Reboot #2, stale Boot #1 cap
+;; replay rejection after Reboot #2, legal reboot advance step, and illegal anti-rollback step denial.
+(def- emit-live-aosws1 ((b1 i64) (b2 i64) (oid1 i64) (oid2 i64)) -> str
+  (let* ((s1 (str b1)) (s2 (str b2)) (e1 (str oid1)) (e2 (str oid2))
+         (live1 (cat s1 " 1 " s1 " " e1 " 1 " s1 " 1 1 " s1 " 1 1 " s1 " 1 1"))
+         (live2 (cat s2 " 1 " s2 " " e2 " 1 " s2 " 1 1 " s2 " 1 1 " s2 " 1 1"))
+         (frz1 (cat s1 " 6 1 " e1 " 1 " s1 " 6 1 1 1 " s1 " 6 1 1 1 " s1 " 6 1 1 1 (launch-boot " s1 ") (launch-gen 1)"))
+         (frz2 (cat s2 " 6 1 " e2 " 1 " s2 " 6 1 1 1 " s2 " 6 1 1 1 " s2 " 6 1 1 1 (launch-boot " s2 ") (launch-gen 1)")))
+    (cat
+      ";; Live KVM Capstone Boot #1 -> Cold Reboot #2 AOSWS1 epoch coherence and step verdicts\n"
+      "(aosws1\n"
+      "  (version 1)\n"
+      "  (snap (subs 15) (frozen " frz1 ")\n"
+      "        (live " live1 ") (caller-dom 6) (expect pass))\n"
+      "  (snap (subs 15) (frozen " frz2 ")\n"
+      "        (live " live2 ") (caller-dom 6) (expect pass))\n"
+      "  (snap (subs 15) (frozen " frz1 ")\n"
+      "        (live " live2 ") (caller-dom 6) (expect deny))\n"
+      "  (step (old " live1 ") (new " live2 ") (expect pass))\n"
+      "  (step (old " live2 ") (new " live1 ") (expect deny)))\n")))
+
+;; Common 4-vCPU Capstone W3 input + LAN UDP peer args for live KVM boots.
+(def- w3-common-args ((work str) (disk str)) -> (list str)
+  (list "--kernel" (cat work "/unified.elf") "--disk" disk "--cpus" "4" "--timeout" "45"
+        "--capstone" "--net-udp-peer" "10.42.0.1:4242"
+        "--input-event" "1:18:1" "--input-event" "1:18:0"
+        "--input-event" "1:15:1" "--input-event" "1:15:0"
+        "--input-event" "1:28:1" "--input-event" "1:28:0"
+        "--input-delay-ms" "450" "--script-text" "x"))
+
+;; Always build fresh unified.elf, kvm_unified, and all 6 Ring-3 Capstone ELFs into work (never reuse stale binaries).
+(def- build-capstone-bins ((work str)) -> sym (!fs !fs-ro !io !exec)
+  (let* ((needed (list "unified.elf" "kvm_unified" "cap_init.elf" "cap_blk.elf" "cap_files.elf"
+                       "cap_display.elf" "cap_alienpic.elf" "cap_nic.elf"))
+         (r (sh/exec-timeout 180 nil
+              (list "build/alien-run" "--lib-dir" "lib"
+                    "examples/alien_os/unified_x64/build_unified.aln" work)
+              ""))
+         (ok (and (fx= (at r 0) 0) (all-files-p work needed))))
+    (report ok "build_unified_for_aosw1" (if ok work (why r)))))
+
+;; True when every file in names exists under dir.
+(def- all-files-p ((dir str) (names (list str))) -> bool !fs-ro
+  (or (null names) (and (sh/file-p (cat dir "/" (car names))) (all-files-p dir (cdr names)))))
+
+;; Pack the W3 Capstone disk image (svn=2, all 6 Ring-3 services) into dst.
+(def- pack-w3-disk ((work str) (dst str)) -> sym (!fs !io !exec)
+  (let ((r (sh/exec-timeout 60 nil
+             (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                   "--pack-disk" dst "--kernel" (cat work "/unified.elf")
+                   "--init" (cat work "/cap_init.elf") "--blk" (cat work "/cap_blk.elf")
+                   "--files" (cat work "/cap_files.elf") "--display" (cat work "/cap_display.elf")
+                   "--alienpic" (cat work "/cap_alienpic.elf") "--nic" (cat work "/cap_nic.elf")
+                   "--svn" "2" "--variant" "normal")
+             "")))
+    (report (fx= (at r 0) 0) "pack_w3_capstone_disk" (why r))))
+
+;; Run live KVM V1 Boot #1 + Cold Reboot #2, emit two independent fresh AOSW1/AOSWS1 pairs, and verify deterministic audit.
+(def- check-v1-live-bridge ((work str) (v1-img str)) -> (list sym) (!fs !fs-ro !io !exec)
+  (let* ((fl (cat work "/aosw1_v1_floor.bin"))
+         (_ (rm-state fl))
+         (_ (write-floor fl 1))
+         (args (append (w3-common-args work v1-img) (list "--floor-file" fl)))
+         (r1 (run-vmm work args))
+         (o1 (at r1 1)) (e1 (at r1 2))
+         (fl-after1 (read-floor-svn fl))
+         (r2 (run-vmm work args))
+         (o2 (at r2 1)) (e2 (at r2 2))
+         (svn1 (parse-kv-after o1 "CAPSTONE_STAGE1_OK" "svn"))
+         (fl1 (parse-kv-after o1 "CAPSTONE_STAGE1_OK" "floor"))
+         (oid1 (parse-kv-after o1 "CAPSTONE_W3_OK" "space3_oid"))
+         (fl2 (parse-kv-after o2 "CAPSTONE_STAGE1_OK" "floor"))
+         (oid2 (parse-kv-after o2 "CAPSTONE_W3_OK" "space3_oid"))
+         (birq (parse-kv e2 "blk_irqs"))
+         (nirq (parse-kv e2 "net_irqs"))
+         (ok-kvm (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                      (fx= svn1 2) (fx= fl1 1) (fx= fl-after1 2) (fx= fl2 2)
+                      (fx= oid1 1) (fx= oid2 2)
+                      (has-sub o1 "receipt_len=48") (has-sub o2 "receipt_len=48")
+                      (has-sub e1 "net_tx=1") (has-sub e1 "udp_rx=1") (has-sub e1 "vnet_gpa_ok=1")
+                      (has-sub e2 "net_tx=1") (has-sub e2 "udp_rx=1") (fx> birq 0) (fx> nirq 0)))
+         (tx (cat o1 "\n" o2 "\n" e2))
+         (man-a (cat work "/v1_live_a.aosw1"))
+         (man-b (cat work "/v1_live_b.aosw1"))
+         (snap-a (cat work "/v1_live_a.aosws1"))
+         (snap-b (cat work "/v1_live_b.aosws1"))
+         (msrc-a (emit-live-aosw1 2 svn1 svn1 fl2 1 1 oid2 birq nirq nil tx))
+         (msrc-b (emit-live-aosw1 2 svn1 svn1 fl2 1 1 oid2 birq nirq nil tx))
+         (ssrc-a (emit-live-aosws1 1 2 oid1 oid2))
+         (ssrc-b (emit-live-aosws1 1 2 oid1 oid2))
+         (_ (write-file man-a msrc-a)) (_ (write-file man-b msrc-b))
+         (_ (write-file snap-a ssrc-a)) (_ (write-file snap-b ssrc-b))
+         (au1 (run-audit (list "--manifest" man-a "--snapshot" snap-a)))
+         (au2 (run-audit (list "--manifest" man-b "--snapshot" snap-b)))
+         (d1 (audit-digest (at au1 1)))
+         (d2 (audit-digest (at au2 1))))
+    (list
+      (report ok-kvm "v1_live_kvm_boot1_reboot2_floor_advance"
+              (if ok-kvm (cat "svn=" (str svn1) " floor=" (str fl1) "->" (str fl2) " oid=" (str oid1) "->" (str oid2))
+                (cat (why r1) " | " (why r2))))
+      (report (and ok-kvm (fx= (at au1 0) 0) (fx= (at au2 0) 0)
+                   (equal msrc-a msrc-b) (equal ssrc-a ssrc-b)
+                   (has-sub (at au1 1) "[PASS] consistency report")
+                   (has-sub (at au1 1) "apps=4") (has-sub (at au1 1) "[PASS] snapshot")
+                   (fx= (len d1) 64) (equal d1 d2))
+              "v1_live_aosw1_aosws1_audit_pass"
+              (if (and (fx= (at au1 0) 0) (equal d1 d2)) (cat "aosw1_digest=" d1) (cat (why au1) " | " (why au2)))))))
+
+;; Run live KVM V2.1 (--tpm-file) Boot #1 + Cold Reboot #2, emit AOSW1 + AOSWS1 + Lean cert, and verify 0-error audit.
+;; Returns #(status-list v21-manifest-path svn1 fl2 oid2) so downstream negative checks reuse live parsed values.
+(def- check-v21-live-bridge ((work str) (v21-img str)) -> (vec any) (!fs !fs-ro !io !exec)
+  (let* ((tpm (cat work "/aosw1_v21_tpm.state"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (_ (rm-state tpm))
+         (args (append (w3-common-args work v21-img) (list "--tpm-file" tpm "--tpm-seed" seed)))
+         (r1 (run-vmm work args))
+         (o1 (at r1 1)) (e1 (at r1 2))
+         (r2 (run-vmm work args))
+         (o2 (at r2 1)) (e2 (at r2 2))
+         (svn1 (parse-kv-after o1 "CAPSTONE_STAGE1_OK" "svn"))
+         (eff1 (parse-kv-after o1 "CAPSTONE_V21_TPM_OK" "eff_svn"))
+         (eff2 (parse-kv-after o2 "CAPSTONE_V21_TPM_OK" "eff_svn"))
+         (fl2 (parse-kv-after o2 "CAPSTONE_V21_R3_OK" "floor"))
+         (oid1 (parse-kv-after o1 "CAPSTONE_W3_OK" "space3_oid"))
+         (oid2 (parse-kv-after o2 "CAPSTONE_W3_OK" "space3_oid"))
+         (birq (parse-kv e2 "blk_irqs"))
+         (nirq (parse-kv e2 "net_irqs"))
+         (ok-kvm (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                      (has-sub o1 "CAPSTONE_V21_TPM_OK") (has-sub o1 "provisioned=1")
+                      (has-sub o2 "CAPSTONE_V21_TPM_OK") (has-sub o2 "provisioned=0")
+                      (fx= svn1 2) (fx= eff1 0) (fx= eff2 2) (fx= fl2 2)
+                      (fx= oid1 1) (fx= oid2 2)
+                      (has-sub o1 "CAPSTONE_V21_R3_OK floor=2 reboot=0 export_log=ok")
+                      (has-sub o2 "CAPSTONE_V21_R3_OK floor=2 reboot=1 export_log=ok")
+                      (has-sub e1 "net_tx=1") (has-sub e1 "udp_rx=1") (has-sub e1 "vnet_gpa_ok=1")
+                      (has-sub e2 "net_tx=1") (has-sub e2 "udp_rx=1") (fx> birq 0) (fx> nirq 0)))
+         (man-path (cat work "/v21_live.aosw1"))
+         (snap-path (cat work "/v21_live.aosws1"))
+         (cert-path (cat work "/CapstoneV21LiveCert.lean"))
+         (_ (write-file man-path (emit-live-aosw1 2 svn1 svn1 fl2 1 1 oid2 birq nirq t (cat o1 "\n" o2 "\n" e2))))
+         (_ (write-file snap-path (emit-live-aosws1 1 2 oid1 oid2)))
+         (au (run-audit (list "--manifest" man-path "--snapshot" snap-path "--emit-lean" cert-path)))
+         (chk-c (run-audit (list "--manifest" man-path "--check" cert-path)))
+         (dig (audit-digest (at au 1))))
+    (vec
+      (list
+        (report ok-kvm "v21_live_kvm_tpm_boot1_reboot2_aoskblk1"
+                (if ok-kvm (cat "eff_svn=" (str eff1) "->" (str eff2) " floor=" (str fl2) " oid=" (str oid1) "->" (str oid2))
+                  (cat (why r1) " | " (why r2))))
+        (report (and ok-kvm (fx= (at au 0) 0) (has-sub (at au 1) "[PASS] consistency report")
+                     (has-sub (at au 1) "apps=4") (has-sub (at au 1) "[PASS] snapshot")
+                     (fx= (len dig) 64) (fx= (at chk-c 0) 0) (has-sub (at chk-c 1) "is byte-exact"))
+                "v21_live_aosw1_aosws1_audit_and_cert_pass"
+                (if (and (fx= (at au 0) 0) (fx= (at chk-c 0) 0)) (cat "aosw1_digest=" dig)
+                  (cat (why au) " | " (why chk-c)))))
+      man-path svn1 fl2 oid2)))
+
+;; Assert that auditing args fails closed (exit 1) with exact singleton ERR_WOS_* code.
+(def- assert-audit-reject ((name str) (args (list str)) (want-code str)) -> sym (!io !fs-ro !exec)
+  (let* ((r (run-audit args))
+         (got (audit-codes (at r 1)))
+         (ok (and (fx= (at r 0) 1) (equal got (list want-code)))))
+    (report ok name (if ok (cat "rejected with " want-code) (cat "want=" want-code " got=" (string-join got ",") " " (why r))))))
+
+;; Write src with old replaced by repl into dst, returning true only when the replacement changed the text.
+(def- write-mutated ((dst str) (src str) (old str) (repl str)) -> bool !fs
+  (let ((mut (s/replace-all src old repl)))
+    (if (equal mut src) nil (progn (write-file dst mut) t))))
+
+;; Audit a mutated manifest/snapshot only when the mutation actually took effect; fail closed if no-op.
+(def- assert-mut-reject ((name str) (changed bool) (args (list str)) (want-code str)) -> sym (!io !fs-ro !exec)
+  (if changed (assert-audit-reject name args want-code)
+    (report nil name "mutation target pattern not found in live artifact")))
+
+;; Run live KVM negative tamper/rollback/downgrade transcripts + hostile AOSW1/AOSWS1 mutations against os_whole_audit.aln.
+(def- check-live-negatives ((work str) (v1-img str) (v21-img str) (v21-man str)
+                            (v21-svn i64) (v21-fl i64) (v21-oid2 i64)) -> (list sym) (!fs !fs-ro !io !exec)
+  (let* ((k-rel (cat work "/unified.elf"))
+         (seed "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         ;; 1. Live V1 anti-rollback denial: parse live svn & floor from CAPSTONE_STAGE1_ROLLBACK output
+         (fl-rb (cat work "/aosw1_floor_rb.bin"))
+         (_ (rm-state fl-rb)) (_ (write-floor fl-rb 3))
+         (r-rb (run-vmm work (list "--kernel" k-rel "--disk" v1-img "--cpus" "2" "--timeout" "20"
+                                   "--capstone" "--floor-file" fl-rb "--script-text" "x")))
+         (rb-out (at r-rb 1))
+         (rb-svn (parse-kv-after rb-out "CAPSTONE_STAGE1_ROLLBACK" "svn"))
+         (rb-floor (parse-kv-after rb-out "CAPSTONE_STAGE1_ROLLBACK" "floor"))
+         (ok-rb-kvm (and (not (fx= (at r-rb 0) 0))
+                         (has-sub rb-out "CAPSTONE_BOOT_ERR err=ERR_ROLLBACK")
+                         (has-sub (at r-rb 2) "net_tx=0")
+                         (fx>= rb-svn 0) (fx>= rb-floor 0) (fx< rb-svn rb-floor)))
+         (p-rb (cat work "/neg_rollback.aosw1"))
+         (_ (if ok-rb-kvm
+              (write-file p-rb (emit-live-aosw1 2 rb-svn rb-svn rb-floor 1 1 v21-oid2 0 0 nil rb-out))
+              nil))
+         ;; 2. Live V2.1 TPM tamper denial (--inject-tpm-tamper): derive launch flags strictly from live KVM denial
+         (tpm-tm (cat work "/aosw1_tpm_tamper.state"))
+         (_ (rm-state tpm-tm))
+         (r-tm (run-vmm work (list "--kernel" k-rel "--disk" v21-img "--cpus" "2" "--timeout" "20"
+                                   "--capstone" "--tpm-file" tpm-tm "--tpm-seed" seed
+                                   "--inject-tpm-tamper" "--script-text" "x")))
+         (tm-out (at r-tm 1))
+         (ok-tm-kvm (and (not (fx= (at r-tm 0) 0))
+                         (has-sub tm-out "CAPSTONE_BOOT_ERR err=ERR_TPM_TAMPERED")
+                         (has-sub (at r-tm 2) "net_tx=0")))
+         (tm-dig-ok (if ok-tm-kvm 0 1))
+         (tm-sig-ok (if ok-tm-kvm 0 1))
+         (p-tm (cat work "/neg_tamper_launch.aosw1"))
+         (_ (if ok-tm-kvm
+              (write-file p-tm (emit-live-aosw1 2 v21-svn v21-svn v21-fl tm-dig-ok tm-sig-ok v21-oid2 0 0 t tm-out))
+              nil))
+         (base-src (read-file v21-man))
+         (p-bind (cat work "/neg_tamper_bind.aosw1"))
+         (ok-bind-mut (write-mutated p-bind base-src "(aosp1 \"" "(aosp1 \"bad-tampered-"))
+         ;; 3. Live cross-version downgrade refusal: V1 booting V2.1 AOSKBLK1 encrypted disk -> CAP_ERR_CORRUPT (21)
+         (fl-dg (cat work "/aosw1_floor_dg.bin"))
+         (_ (rm-state fl-dg)) (_ (write-floor fl-dg 1))
+         (r-dg (run-vmm work (list "--kernel" k-rel "--disk" v21-img "--cpus" "2" "--timeout" "20"
+                                   "--capstone" "--floor-file" fl-dg "--script-text" "x")))
+         (ok-dg-kvm (and (not (fx= (at r-dg 0) 0))
+                         (has-sub (at r-dg 1) "CAPSTONE_DOM_END dom_id=3 why=1 code=21")
+                         (not (has-sub (at r-dg 1) "CAPSTONE_W3_OK"))))
+         ;; 4. Hostile containment mutation: alien-pic (dom 6) claims init's KeystoreCap -> ERR_WOS_CONTAIN
+         (p-ks (cat work "/neg_contain_ks.aosw1"))
+         (ok-ks-mut (write-mutated p-ks base-src "(ui (id 1) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1)))"
+                                   "(ui (id 1) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1)) (ks (id 1) (classes 1) (ops 8)))"))
+         ;; 5. Hostile flow mutation using live parsed v21-oid2: sink-3 photo transfer claimed allow -> ERR_WOS_FLOW
+         (p-fl (cat work "/neg_flow_leak.aosw1"))
+         (fl-old (cat "(flow (path 3) (read-cap 1) (egress-cap 3)\n                    (obj (space 2) (id "
+                      (str v21-oid2) ") (type 32) (cls 1) (sinks 27) (foreign 0) (owner 6) (sealed 0))\n                    (cur (hwm 0) (fhwm 0) (sinks 63)) (expect deny))"))
+         (fl-new (cat "(flow (path 3) (read-cap 1) (egress-cap 3)\n                    (obj (space 2) (id "
+                      (str v21-oid2) ") (type 32) (cls 1) (sinks 27) (foreign 0) (owner 6) (sealed 0))\n                    (cur (hwm 0) (fhwm 0) (sinks 63)) (expect allow))"))
+         (ok-fl-mut (write-mutated p-fl base-src fl-old fl-new))
+         ;; 6. Hostile driver DMA window escalation on blk_drv (dom 40) -> ERR_WOS_DEV_CEIL
+         (p-dev (cat work "/neg_dev_dma_escape.aosw1"))
+         (ok-dev-mut (write-mutated p-dev base-src "(dev (id 3) (kind 3) (class 1) (ops 7) (off 268435456) (len 67108864) (irqs 0))"
+                                    "(dev (id 3) (kind 3) (class 1) (ops 7) (off 268435456) (len 134217728) (irqs 0))"))
+         ;; 7. Hostile AOSWS1 epoch mutation: claim Boot #1 cap stays valid after Reboot #2 -> ERR_WOS_EPOCH
+         (snap-src (read-file (cat work "/v21_live.aosws1")))
+         (p-ep (cat work "/neg_epoch_stale.aosws1"))
+         (ok-ep-mut (write-mutated p-ep snap-src "(caller-dom 6) (expect deny))" "(caller-dom 6) (expect pass))")))
+    (list
+      (report ok-rb-kvm "neg_kvm_v1_rollback_denied"
+              (if ok-rb-kvm (cat "ERR_ROLLBACK svn=" (str rb-svn) " floor=" (str rb-floor) ", net_tx=0") (why r-rb)))
+      (if ok-rb-kvm
+        (assert-audit-reject "neg_aosw1_rollback_launch_reject" (list "--manifest" p-rb) "ERR_WOS_LAUNCH")
+        (report nil "neg_aosw1_rollback_launch_reject" "live KVM ERR_ROLLBACK or svn/floor parse failed"))
+      (report ok-tm-kvm "neg_kvm_v21_tpm_tamper_denied" (if ok-tm-kvm "ERR_TPM_TAMPERED, net_tx=0" (why r-tm)))
+      (if ok-tm-kvm
+        (assert-audit-reject "neg_aosw1_tpm_tamper_launch_reject" (list "--manifest" p-tm) "ERR_WOS_LAUNCH")
+        (report nil "neg_aosw1_tpm_tamper_launch_reject" "live KVM ERR_TPM_TAMPERED not confirmed"))
+      (assert-mut-reject "neg_aosw1_bind_tamper_reject" ok-bind-mut (list "--manifest" p-bind) "ERR_WOS_BIND")
+      (report ok-dg-kvm "neg_kvm_v1_refuses_v21_aoskblk1" (if ok-dg-kvm "CAP_ERR_CORRUPT=21, 0 export" (why r-dg)))
+      (assert-mut-reject "neg_aosw1_alienpic_ks_contain_reject" ok-ks-mut (list "--manifest" p-ks) "ERR_WOS_CONTAIN")
+      (assert-mut-reject "neg_aosw1_flow_leak_reject" ok-fl-mut (list "--manifest" p-fl) "ERR_WOS_FLOW")
+      (assert-mut-reject "neg_aosw1_blk_dma_ceil_reject" ok-dev-mut (list "--manifest" p-dev) "ERR_WOS_DEV_CEIL")
+      (assert-mut-reject "neg_aosws1_stale_boot_epoch_reject" ok-ep-mut (list "--manifest" v21-man "--snapshot" p-ep) "ERR_WOS_EPOCH"))))
+
+;; Return the first non-flag argument as an explicit WORKDIR, or "" when no explicit workdir was provided.
+(def- find-work ((args (list str))) -> str
+  (cond
+    ((null args) "")
+    ((equal (car args) "--require-kvm") (find-work (cdr args)))
+    (t (car args))))
+
+;; Execute the complete live KVM V1 + V2.1 -> AOSW1/AOSWS1 bridge suite inside work and return exit code 0 or 1.
+(def- run-suite ((work str)) -> i64 (!fs !fs-ro !io !exec)
+  (let* ((st-bins (build-capstone-bins work))
+         (v1-img (cat work "/aosw1_v1_w3.img"))
+         (v21-img (cat work "/aosw1_v21_w3.img"))
+         (st-pk (pack-w3-disk work v1-img))
+         (_ (make-blank-r3-disk v1-img v21-img))
+         (sts-v1 (check-v1-live-bridge work v1-img))
+         (v21-res (check-v21-live-bridge work v21-img))
+         (sts-v21 (at v21-res 0))
+         (sts-neg (check-live-negatives work v1-img v21-img (at v21-res 1)
+                                        (at v21-res 2) (at v21-res 3) (at v21-res 4)))
+         (all (append (list st-bins st-pk) sts-v1 sts-v21 sts-neg))
+         (npass (tally all 'pass))
+         (nfail (tally all 'fail))
+         (nskip (tally all 'skip)))
+    (progn
+      (print (cat "CAPSTONE-AOSW1 SUMMARY: pass=" (str npass) " fail=" (str nfail) " skip=" (str nskip)))
+      (if (fx= nfail 0) 0 1))))
+
+;; Entrypoint: parse [--require-kvm] [WORKDIR]; defaults to a fresh auto-cleaned sh/with-temp-dir when WORKDIR is omitted.
+(def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-kvm (not (null (member "--require-kvm" args))))
+         (explicit-work (find-work args))
+         (has-kvm (kvm-available-p)))
+    (cond
+      ((and req-kvm (not has-kvm))
+       (progn (print "[FAIL] preflight: /dev/kvm required but unavailable") 1))
+      ((not has-kvm)
+       (progn (print "[SKIP] capstone_aosw1_kvm_bridge: /dev/kvm not found") 0))
+      ((not (equal explicit-work ""))
+       (progn (sh/exec-timeout 10 nil (list "mkdir" "-p" explicit-work) "")
+              (run-suite explicit-work)))
+      (t
+       (sh/with-temp-dir "alien_os_capstone_aosw1" (lambda ((work str)) (run-suite work)))))))
