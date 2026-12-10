@@ -232,7 +232,7 @@
          (res/Err (cat "forbidden SSE/AVX (xmm/ymm) instruction found in " elf-path)))
         (t (res/Ok t))))))
 
-;; Verify desktop_hw_guest.elf links all 5 freestanding Alien-compiled Ring-0 dhw_aln_* symbols.
+;; Verify desktop_hw_guest.elf links all 11 freestanding Alien-compiled Ring-0 dhw_aln_* symbols.
 (def- verify-alien-leaves-linked ((elf-path str)) -> (res/Result bool str) (!fs-ro !exec)
   (if (not (sh/which "nm"))
     (res/Ok t)
@@ -245,7 +245,13 @@
              (fx< (string-find out " dhw_aln_layer_allowed" 0) 0)
              (fx< (string-find out " dhw_aln_burn_allowed" 0) 0)
              (fx< (string-find out " dhw_aln_dag_acquire_ok" 0) 0)
-             (fx< (string-find out " dhw_aln_commit_check" 0) 0))
+             (fx< (string-find out " dhw_aln_commit_check" 0) 0)
+             (fx< (string-find out " dhw_aln_app_fill_rect" 0) 0)
+             (fx< (string-find out " dhw_aln_app_blit" 0) 0)
+             (fx< (string-find out " dhw_aln_app_dim_blank" 0) 0)
+             (fx< (string-find out " dhw_aln_draw_text_app" 0) 0)
+             (fx< (string-find out " dhw_aln_paint_strip" 0) 0)
+             (fx< (string-find out " dhw_aln_verify_strip" 0) 0))
          (res/Err (cat "missing freestanding Alien dhw_aln_* symbols in " elf-path)))
         (t (res/Ok t))))))
 
@@ -323,11 +329,12 @@
             (g4-o (cat out-dir "/desktop_hw_guest_scens.o"))
             (gst-out (cat out-dir "/desktop_hw_guest.elf"))
             (r-vmm (sh/exec-timeout 60 nil
-                     (list "cc" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                     (list "cc" "-O2" "-std=c11" "-pthread" "-Wall" "-Wextra" "-Werror"
                            (cat src-dir "/desktop_hw_vmm.c")
                            (cat src-dir "/desktop_hw_vmm_tpm.c")
                            (cat src-dir "/desktop_hw_vmm_virtio.c")
                            (cat src-dir "/desktop_hw_vmm_blk.c")
+                           (cat src-dir "/desktop_hw_vmm_interactive.c")
                            "-o" vmm-out)
                      "")))
        (if (not (fx= (at r-vmm 0) 0))

@@ -1,20 +1,26 @@
 ;;; examples/alien_os/desktop_hw/desktop_hw_leaves.aln -- Freestanding Typed Alien-S Ring-0
-;;; decision kernels for the bare-metal 1280x800 KVM desktop guest (desktop_hw_guest.elf).
+;;; decision, compositor, and strip kernels for the bare-metal 1280x800 KVM/AArch64 desktop guest.
 ;;;
-;;; Compiled through the Alien compiler's Typed Alien-S -> AIR-L -> x86-64 pipeline (no libc,
-;;; no heap, no SSE/AVX, zero constant pool, <= 6 SysV ABI words) and verified with
-;;; build/alien-ir-verify --strict-unpriv. Every leaf implements the exact Lean-verified
-;;; decision semantics of lib/os_ui_access.aln and lib/os_ui_proto_sm.aln:
-;;;   dhw_aln_ptr_route(args, args_len)                        [2 words, 10 x i64 = 80 B]  Root 7
-;;;   dhw_aln_layer_allowed(kind, layer, holder, quarantined)  [4 words]                   Root 5
-;;;   dhw_aln_burn_allowed(args, args_len)                     [2 words, 13 x i64 = 104 B] P8 burn
-;;;   dhw_aln_dag_acquire_ok(held_max_rank, hal_held, next)    [3 words]                   Lock DAG
-;;;   dhw_aln_commit_check(args, args_len)                     [2 words, 29 x i64 = 232 B] Root 6
+;;; Compiled through the Alien compiler's Typed Alien-S -> AIR-L -> x86-64 AND AArch64 pipelines
+;;; (no libc, no heap, no SSE/AVX, zero constant pool, <= 6 SysV / AAPCS64 ABI register words)
+;;; and verified with build/alien-ir-verify --strict-unpriv.
+;;;   Decision leaves (5):
+;;;     dhw_aln_ptr_route(args)                      [2 words, 80 B]   Root 7
+;;;     dhw_aln_layer_allowed(kind,layer,holder,q)   [4 words]         Root 5
+;;;     dhw_aln_burn_allowed(args)                   [2 words, 104 B]  P8 burn
+;;;     dhw_aln_dag_acquire_ok(held,hal,next)        [3 words]         Lock DAG
+;;;     dhw_aln_commit_check(args)                   [2 words, 232 B]  Root 6
+;;;   Compositor & strip leaves (6):
+;;;     dhw_aln_app_fill_rect(fb, args)              [4 words]
+;;;     dhw_aln_app_blit(fb, src, args)              [6 words]
+;;;     dhw_aln_app_dim_blank(fb, mode)              [3 words]
+;;;     dhw_aln_draw_text_app(fb, targs, font)       [6 words]
+;;;     dhw_aln_paint_strip(fb, state, font)         [6 words]
+;;;     dhw_aln_verify_strip(fb, state, font)        [6 words]
 
 ;; Freestanding Typed Alien-S Ring-0 decision kernels mirroring lib/os_ui_access.aln and lib/os_ui_proto_sm.aln.
-(def xa-dhw-leaves-src ()
+(def xa-dhw-decision-leaves-src ()
   '(;; Root 7 (os-ui-ptr-route-core): routes one pointer event -> 0 DROP, 1 DISPLAY, 2 OWNER.
-    ;; args[0..80) holds 10 packed i64 flags in exact source order.
     (def dhw_aln_ptr_route ((args (slice u8))) -> i64
       (if (< (len args) 80) (return 0))
       (let* ((dev_auth i64 (load-u64 args 0))
@@ -58,7 +64,6 @@
         (return 0)))
 
     ;; P8 kernel-serialized receipt-burn gate (os-ui-psm-burn-allowed): returns 1 allowed, 0 denied.
-    ;; args[0..104) holds 13 packed i64 parameters in exact source order.
     (def dhw_aln_burn_allowed ((args (slice u8))) -> i64
       (if (< (len args) 104) (return 0))
       (let* ((receipt_unused i64 (load-u64 args 0))
@@ -158,6 +163,479 @@
         (if (or (!= (bit-and cap_sinks 2) 2) (!= (bit-and dom_sinks_ceil 2) 2)) (return 0))
         (return 1)))))
 
+;; Freestanding app-region compositor leaves (fill_rect, blit, dim_blank, draw_text_app).
+;; Rows [0, 40) are mathematically unreachable in every app-region leaf.
+(def xa-dhw-comp-leaves-src ()
+  '(;; 1. dhw_aln_app_fill_rect(fb, args) -> filled pixel count, or -1 on invalid bounds.
+    (def dhw_aln_app_fill_rect ((fb (slice u8 mut)) (args (slice u8))) -> i64
+      (if (or (!= (len fb) 4096000) (< (len args) 72)) (return -1))
+      (let* ((x i64 (load-u64 args 0))
+             (y i64 (load-u64 args 8))
+             (w i64 (load-u64 args 16))
+             (h i64 (load-u64 args 24))
+             (rgba i64 (bit-and (load-u64 args 32) 4294967295))
+             (cx0 i64 (load-u64 args 40))
+             (cy0 i64 (load-u64 args 48))
+             (cx1 i64 (load-u64 args 56))
+             (cy1 i64 (load-u64 args 64)))
+        (if (or (<= w 0) (> w 1280) (<= h 0) (> h 800)
+                (< x -1280) (> x 1280) (< cx0 -1280) (> cx0 1280) (< cx1 -1280) (> cx1 1280)
+                (< y -800) (> y 800) (< cy0 -800) (> cy0 800) (< cy1 -800) (> cy1 800))
+          (return -1))
+        (let* ((x0 i64 (if (> x cx0) x cx0))
+               (y0 i64 (if (> y cy0) y cy0))
+               (xw i64 (+ x w))
+               (yh i64 (+ y h))
+               (x1 i64 (if (< xw cx1) xw cx1))
+               (y1 i64 (if (< yh cy1) yh cy1)))
+          (if (< x0 0) (set! x0 0))
+          (if (< y0 40) (set! y0 40))
+          (if (> x1 1280) (set! x1 1280))
+          (if (> y1 800) (set! y1 800))
+          (if (or (>= x0 x1) (>= y0 y1)) (return 0))
+          (let* ((py i64 y0))
+            (while (< py y1)
+              (let* ((row i64 (* py 5120))
+                     (px i64 x0))
+                (while (< px x1)
+                  (put-u32! fb (+ row (shl px 2)) rgba)
+                  (set! px (+ px 1))))
+              (set! py (+ py 1)))
+            (return (* (- x1 x0) (- y1 y0)))))))
+
+    ;; 2. dhw_aln_app_blit(fb, src, args) -> blitted pixel count, or -1 on invalid bounds.
+    (def dhw_aln_app_blit ((fb (slice u8 mut)) (src (slice u8)) (args (slice u8))) -> i64
+      (if (or (!= (len fb) 4096000) (< (len args) 72)) (return -1))
+      (let* ((dst_x i64 (load-u64 args 0))
+             (dst_y i64 (load-u64 args 8))
+             (src_w i64 (load-u64 args 16))
+             (src_h i64 (load-u64 args 24))
+             (src_stride i64 (load-u64 args 32))
+             (cx0 i64 (load-u64 args 40))
+             (cy0 i64 (load-u64 args 48))
+             (cx1 i64 (load-u64 args 56))
+             (cy1 i64 (load-u64 args 64)))
+        (if (or (< dst_x -1280) (> dst_x 1280) (< cx0 -1280) (> cx0 1280) (< cx1 -1280) (> cx1 1280)
+                (< dst_y -800) (> dst_y 800) (< cy0 -800) (> cy0 800) (< cy1 -800) (> cy1 800)
+                (<= src_w 0) (> src_w 1280) (<= src_h 0) (> src_h 800)
+                (< src_stride (shl src_w 2)) (> src_stride 8192)
+                (> (* src_h src_stride) (len src)))
+          (return -1))
+        (let* ((x0 i64 (if (> dst_x cx0) dst_x cx0))
+               (y0 i64 (if (> dst_y cy0) dst_y cy0))
+               (xw i64 (+ dst_x src_w))
+               (yh i64 (+ dst_y src_h))
+               (x1 i64 (if (< xw cx1) xw cx1))
+               (y1 i64 (if (< yh cy1) yh cy1)))
+          (if (< x0 0) (set! x0 0))
+          (if (< y0 40) (set! y0 40))
+          (if (> x1 1280) (set! x1 1280))
+          (if (> y1 800) (set! y1 800))
+          (if (or (>= x0 x1) (>= y0 y1)) (return 0))
+          (let* ((py i64 y0))
+            (while (< py y1)
+              (let* ((srow i64 (* (- py dst_y) src_stride))
+                     (drow i64 (* py 5120))
+                     (px i64 x0))
+                (while (< px x1)
+                  (let* ((sx i64 (- px dst_x))
+                         (v i64 (load-u32 src (+ srow (shl sx 2)))))
+                    (put-u32! fb (+ drow (shl px 2)) v))
+                  (set! px (+ px 1))))
+              (set! py (+ py 1)))
+            (return (* (- x1 x0) (- y1 y0)))))))
+
+    ;; 3. dhw_aln_app_dim_blank(fb, mode): mode 0 = opaque black, mode 1 = 35% dim on [40, 800).
+    (def dhw_aln_app_dim_blank ((fb (slice u8 mut)) (mode i64)) -> i64
+      (if (or (!= (len fb) 4096000) (and (!= mode 0) (!= mode 1))) (return -1))
+      (let* ((off i64 204800))
+        (if (= mode 0)
+          (while (< off 4096000)
+            (put-u32! fb off 4278190080)
+            (set! off (+ off 4)))
+          (while (< off 4096000)
+            (let* ((r i64 (shr (* (at fb off) 90) 8))
+                   (g i64 (shr (* (at fb (+ off 1)) 90) 8))
+                   (b i64 (shr (* (at fb (+ off 2)) 90) 8))
+                   (px i64 (bit-or (bit-or r (shl g 8)) (bit-or (shl b 16) 4278190080))))
+              (put-u32! fb off px))
+            (set! off (+ off 4))))
+        (return 972800)))
+
+    ;; 4. dhw_aln_draw_text_app(fb, targs, font): clipped 8x16 glyph draw strictly in [40, 800).
+    (def dhw_aln_draw_text_app ((fb (slice u8 mut)) (targs (slice u8)) (font (slice u8))) -> i64
+      (if (or (!= (len fb) 4096000) (< (len targs) 128) (< (len font) 760)) (return -1))
+      (let* ((x i64 (load-u64 targs 0))
+             (y i64 (load-u64 targs 8))
+             (rgba i64 (bit-and (load-u64 targs 16) 4294967295))
+             (cx0 i64 (load-u64 targs 24))
+             (cy0 i64 (load-u64 targs 32))
+             (cx1 i64 (load-u64 targs 40))
+             (cy1 i64 (load-u64 targs 48))
+             (tlen i64 (load-u64 targs 56)))
+        (if (or (< x -1280) (> x 1280) (< cx0 -1280) (> cx0 1280) (< cx1 -1280) (> cx1 1280)
+                (< y -800) (> y 800) (< cy0 -800) (> cy0 800) (< cy1 -800) (> cy1 800)
+                (< tlen 0) (> tlen 64))
+          (return -1))
+        (let* ((ec0 i64 (if (< cx0 0) 0 cx0))
+               (ec1 i64 (if (> cx1 1280) 1280 cx1))
+               (ey0 i64 (if (< cy0 40) 40 cy0))
+               (ey1 i64 (if (> cy1 800) 800 cy1)))
+          (if (or (>= ec0 ec1) (>= ey0 ey1) (= tlen 0)) (return 0))
+          (let* ((i i64 0))
+            (while (< i tlen)
+              (let* ((gx i64 (+ x (shl i 3))))
+                (if (>= gx ec1) (break))
+                (let* ((ch i64 (at targs (+ 64 i)))
+                       (idx i64 (if (and (>= ch 32) (<= ch 126)) (- ch 32) 31))
+                       (packed i64 (load-u64 font (shl idx 3)))
+                       (gy i64 0))
+                  (while (< gy 16)
+                    (let* ((py i64 (+ y gy)))
+                      (if (and (>= py ey0) (< py ey1))
+                        (let* ((sh i64 (* 5 (- 7 (shr gy 1))))
+                               (b5 i64 (bit-and (shr packed sh) 31))
+                               (drow i64 (* py 5120))
+                               (col i64 1))
+                          (while (<= col 5)
+                            (if (!= (bit-and (shr b5 (- 5 col)) 1) 0)
+                              (let* ((pxx i64 (+ gx col)))
+                                (if (and (>= pxx ec0) (< pxx ec1))
+                                  (put-u32! fb (+ drow (shl pxx 2)) rgba))))
+                            (set! col (+ col 1))))))
+                    (set! gy (+ gy 1)))))
+              (set! i (+ i 1)))
+            (return tlen)))))))
+
+;; Internal strip helper leaves shared by dhw_aln_paint_strip and dhw_aln_verify_strip (all <= 6 ABI words).
+(def xa-dhw-strip-helpers-src ()
+  '(;; Validates the 8 u64 header words in state[0..64) for strip painting and verification.
+    (def dhw_aln_strip_hdr_ok ((state (slice u8))) -> i64
+      (if (< (len state) 512) (return 0))
+      (let* ((sec i64 (load-u64 state 0))
+             (amask i64 (load-u64 state 8))
+             (r1 i64 (load-u64 state 16))
+             (r2 i64 (load-u64 state 24))
+             (clk i64 (load-u64 state 32))
+             (s0 i64 (load-u64 state 40))
+             (s1 i64 (load-u64 state 48))
+             (s2 i64 (load-u64 state 56)))
+        (if (or (< sec 0) (> sec 1) (< amask 0) (> amask 7)
+                (< r1 0) (> r1 64) (< r2 0) (> r2 64) (< clk 0) (> clk 16)
+                (< s0 0) (> s0 24) (< s1 0) (> s1 24) (< s2 0) (> s2 24))
+          (return 0))
+        (return 1)))
+
+    ;; Fills pixel span [x0, x1) at byte base_off inside dst with 32-bit RGBA pixel rgba.
+    (def dhw_aln_strip_fill_span ((dst (slice u8 mut)) (base_off i64) (x0 i64) (x1 i64) (rgba i64)) -> i64
+      (let* ((px i64 x0))
+        (while (< px x1)
+          (put-u32! dst (+ base_off (shl px 2)) rgba)
+          (set! px (+ px 1)))
+        (return 0)))
+
+    ;; Renders one character's single row (gy in 0..15) into dst at base_off (512 if scratch else py*5120).
+    ;; desc packs: py:6 | is_scratch:1 | gy:4 | gx:11 | ch:8 | cx0:11 | cx1:11 (52 bits).
+    (def dhw_aln_strip_row_char ((dst (slice u8 mut)) (font (slice u8)) (desc i64) (rgba i64)) -> i64
+      (let* ((py i64 (bit-and desc 63))
+             (is_sc i64 (bit-and (shr desc 6) 1))
+             (gy i64 (bit-and (shr desc 7) 15))
+             (gx i64 (bit-and (shr desc 11) 2047))
+             (ch i64 (bit-and (shr desc 22) 255))
+             (cx0 i64 (bit-and (shr desc 30) 2047))
+             (cx1 i64 (bit-and (shr desc 41) 2047))
+             (row_off i64 (if (!= is_sc 0) 512 (* py 5120)))
+             (idx i64 (if (and (>= ch 32) (<= ch 126)) (- ch 32) 31))
+             (packed i64 (load-u64 font (shl idx 3)))
+             (sh i64 (* 5 (- 7 (shr gy 1))))
+             (b5 i64 (bit-and (shr packed sh) 31))
+             (col i64 1))
+        (while (<= col 5)
+          (if (!= (bit-and (shr b5 (- 5 col)) 1) 0)
+            (let* ((pxx i64 (+ gx col)))
+              (if (and (>= pxx cx0) (< pxx cx1))
+                (put-u32! dst (+ row_off (shl pxx 2)) rgba))))
+          (set! col (+ col 1)))
+        (return 0)))
+
+    ;; Renders an embedded fixed ASCII tag (lit_id: 0="A", 1="C", 2="M", 3="S", 4="camera", 5="microphone", 6="speaker")
+    ;; for strip row py into dst (at 512 if is_scratch else py*5120).
+    ;; desc packs: py:6 | is_scratch:1 | gy:4 | x:11 | lit_id:3 | cx0:11 | cx1:11 (47 bits).
+    (def dhw_aln_strip_row_lit ((dst (slice u8 mut)) (font (slice u8)) (desc i64) (rgba i64)) -> i64
+      (let* ((py i64 (bit-and desc 63))
+             (is_sc i64 (bit-and (shr desc 6) 1))
+             (gy i64 (bit-and (shr desc 7) 15))
+             (x i64 (bit-and (shr desc 11) 2047))
+             (lid i64 (bit-and (shr desc 22) 7))
+             (cx0 i64 (bit-and (shr desc 25) 2047))
+             (cx1 i64 (bit-and (shr desc 36) 2047))
+             (base_d i64 (bit-or (bit-or py (shl is_sc 6))
+                                 (bit-or (shl gy 7) (bit-or (shl cx0 30) (shl cx1 41)))))
+             (slen i64 (if (< lid 4) 1 (if (= lid 4) 6 (if (= lid 5) 10 7))))
+             (dmy i64 0)
+             (i i64 0))
+        (while (< i slen)
+          (let* ((gx i64 (+ x (shl i 3)))
+                 (ch i64 63))
+            (if (= lid 0) (set! ch 65))
+            (if (= lid 1) (set! ch 67))
+            (if (= lid 2) (set! ch 77))
+            (if (= lid 3) (set! ch 83))
+            (if (= lid 4)
+              (progn
+                (if (= i 0) (set! ch 99))
+                (if (= i 1) (set! ch 97))
+                (if (= i 2) (set! ch 109))
+                (if (= i 3) (set! ch 101))
+                (if (= i 4) (set! ch 114))
+                (if (= i 5) (set! ch 97))))
+            (if (= lid 5)
+              (progn
+                (if (= i 0) (set! ch 109))
+                (if (= i 1) (set! ch 105))
+                (if (= i 2) (set! ch 99))
+                (if (= i 3) (set! ch 114))
+                (if (= i 4) (set! ch 111))
+                (if (= i 5) (set! ch 112))
+                (if (= i 6) (set! ch 104))
+                (if (= i 7) (set! ch 111))
+                (if (= i 8) (set! ch 110))
+                (if (= i 9) (set! ch 101))))
+            (if (= lid 6)
+              (progn
+                (if (= i 0) (set! ch 115))
+                (if (= i 1) (set! ch 112))
+                (if (= i 2) (set! ch 101))
+                (if (= i 3) (set! ch 97))
+                (if (= i 4) (set! ch 107))
+                (if (= i 5) (set! ch 101))
+                (if (= i 6) (set! ch 114))))
+            (if (< gx cx1)
+              (set! dmy (call-leaf dhw_aln_strip_row_char dst font
+                                   (bit-or base_d (bit-or (shl gx 11) (shl ch 22))) rgba))))
+          (set! i (+ i 1)))
+        (return dmy)))
+
+    ;; Renders background, button, and slot rects/static labels for strip row py into dst.
+    ;; mode_py packs: py:6 | is_scratch:1 | sec:1 | amask:3 (11 bits).
+    (def dhw_aln_strip_row_bg ((dst (slice u8 mut)) (font (slice u8)) (mode_py i64)) -> i64
+      (let* ((py i64 (bit-and mode_py 63))
+             (is_sc i64 (bit-and (shr mode_py 6) 1))
+             (sec i64 (bit-and (shr mode_py 7) 1))
+             (amask i64 (bit-and (shr mode_py 8) 7))
+             (row_off i64 (if (!= is_sc 0) 512 (* py 5120)))
+             (bg i64 (if (!= sec 0) 4279766858 4280490506))
+             (btn_bg i64 (if (!= sec 0) 4279966617 4285429263))
+             (dmy i64 0)
+             (k i64 0))
+        (set! dmy (call-leaf dhw_aln_strip_fill_span dst row_off 0 1280 bg))
+        (set! dmy (call-leaf dhw_aln_strip_fill_span dst row_off 0 40 btn_bg))
+        (if (and (>= py 12) (< py 28))
+          (set! dmy (call-leaf dhw_aln_strip_row_lit dst font
+                               (bit-or (bit-or py (shl is_sc 6))
+                                       (bit-or (shl (- py 12) 7)
+                                               (bit-or (shl 16 11) (bit-or (shl 0 22) (shl 1280 36)))))
+                               4294967295)))
+        (while (< k 3)
+          (let* ((sx i64 (+ 808 (* k 136)))
+                 (sx1 i64 (+ sx 136))
+                 (act i64 (bit-and (shr amask k) 1))
+                 (sbg i64 (if (= act 0) 4281213968
+                            (if (= k 0) 4280032441 (if (= k 1) 4278993346 4285429263)))))
+            (if (and (>= py 2) (< py 38))
+              (set! dmy (call-leaf dhw_aln_strip_fill_span dst row_off sx (+ sx 134) sbg)))
+            (if (and (!= act 0) (>= py 3) (< py 19))
+              (let* ((gy i64 (- py 3))
+                     (d_c i64 (bit-or (bit-or py (shl is_sc 6))
+                                      (bit-or (shl gy 7)
+                                              (bit-or (shl (+ sx 4) 11)
+                                                      (bit-or (shl (+ k 1) 22)
+                                                              (bit-or (shl sx 25) (shl sx1 36)))))))
+                     (d_t i64 (bit-or (bit-or py (shl is_sc 6))
+                                      (bit-or (shl gy 7)
+                                              (bit-or (shl (+ sx 20) 11)
+                                                      (bit-or (shl (+ k 4) 22)
+                                                              (bit-or (shl sx 25) (shl sx1 36))))))))
+                (set! dmy (call-leaf dhw_aln_strip_row_lit dst font d_c 4294967295))
+                (set! dmy (call-leaf dhw_aln_strip_row_lit dst font d_t 4294967295)))))
+          (set! k (+ k 1)))
+        (return dmy)))))
+
+;; Freestanding strip paint and bytewise verification leaves (dhw_aln_paint_strip, dhw_aln_verify_strip).
+(def xa-dhw-strip-leaves-src ()
+  '(;; 5. dhw_aln_paint_strip(fb, state, font) -> 52-bit FNV-1a over fb[0..204800), or -1 on invalid bounds.
+    (def dhw_aln_paint_strip ((fb (slice u8 mut)) (state (slice u8)) (font (slice u8))) -> i64
+      (if (or (!= (len fb) 4096000) (< (len font) 760)
+              (!= (call-leaf dhw_aln_strip_hdr_ok state) 1))
+        (return -1))
+      (let* ((sec i64 (load-u64 state 0))
+             (amask i64 (load-u64 state 8))
+             (r1_len i64 (load-u64 state 16))
+             (r2_len i64 (load-u64 state 24))
+             (clk_len i64 (load-u64 state 32))
+             (r2_fg i64 (if (!= sec 0) 4287293181 4292143710))
+             (dmy i64 0)
+             (py i64 0))
+        (while (< py 40)
+          (set! dmy (call-leaf dhw_aln_strip_row_bg fb font
+                               (bit-or py (bit-or (shl sec 7) (shl amask 8)))))
+          (if (and (>= py 3) (< py 19))
+            (let* ((gy i64 (- py 3))
+                   (i i64 0))
+              (while (< i r1_len)
+                (let* ((gx i64 (+ 48 (shl i 3))))
+                  (if (>= gx 808) (break))
+                  (set! dmy (call-leaf dhw_aln_strip_row_char fb font
+                                       (bit-or py (bit-or (shl gy 7)
+                                                          (bit-or (shl gx 11)
+                                                                  (bit-or (shl (at state (+ 64 i)) 22)
+                                                                          (bit-or (shl 40 30) (shl 808 41))))))
+                                       4294639088)))
+                (set! i (+ i 1)))))
+          (if (and (>= py 21) (< py 37))
+            (let* ((gy i64 (- py 21))
+                   (i i64 0)
+                   (k i64 0))
+              (while (< i r2_len)
+                (let* ((gx i64 (+ 48 (shl i 3))))
+                  (if (>= gx 808) (break))
+                  (set! dmy (call-leaf dhw_aln_strip_row_char fb font
+                                       (bit-or py (bit-or (shl gy 7)
+                                                          (bit-or (shl gx 11)
+                                                                  (bit-or (shl (at state (+ 128 i)) 22)
+                                                                          (bit-or (shl 40 30) (shl 808 41))))))
+                                       r2_fg)))
+                (set! i (+ i 1)))
+              (while (< k 3)
+                (if (!= (bit-and (shr amask k) 1) 0)
+                  (let* ((sx i64 (+ 808 (* k 136)))
+                         (sx1 i64 (+ sx 136))
+                         (slen i64 (load-u64 state (+ 40 (shl k 3))))
+                         (soff i64 (+ 208 (* k 24)))
+                         (j i64 0))
+                    (while (< j slen)
+                      (let* ((gx i64 (+ (+ sx 4) (shl j 3))))
+                        (if (>= gx sx1) (break))
+                        (set! dmy (call-leaf dhw_aln_strip_row_char fb font
+                                             (bit-or py (bit-or (shl gy 7)
+                                                                (bit-or (shl gx 11)
+                                                                        (bit-or (shl (at state (+ soff j)) 22)
+                                                                                (bit-or (shl sx 30) (shl sx1 41))))))
+                                             4294376168)))
+                      (set! j (+ j 1)))))
+                (set! k (+ k 1)))))
+          (if (and (>= py 12) (< py 28))
+            (let* ((gy i64 (- py 12))
+                   (i i64 0))
+              (while (< i clk_len)
+                (let* ((gx i64 (+ 1220 (shl i 3))))
+                  (if (>= gx 1280) (break))
+                  (set! dmy (call-leaf dhw_aln_strip_row_char fb font
+                                       (bit-or py (bit-or (shl gy 7)
+                                                          (bit-or (shl gx 11)
+                                                                  (bit-or (shl (at state (+ 192 i)) 22)
+                                                                          (bit-or (shl 1216 30) (shl 1280 41))))))
+                                       4293195417)))
+                (set! i (+ i 1)))))
+          (set! py (+ py 1)))
+        (let* ((h i64 2166136261)
+               (off i64 0))
+          (while (< off 204800)
+            (set! h (bit-and (* (bit-xor h (at fb off)) 16777619) 4503599627370495))
+            (set! off (+ off 1)))
+          (return h))))
+
+    ;; 6. dhw_aln_verify_strip(fb, state, font) -> 1 iff fb[0..204800) bytewise matches TCB state, else 0.
+    ;; Reads immutable header [0..280) and renders each row into non-overlapping scratch [512..5632).
+    (def dhw_aln_verify_strip ((fb (slice u8)) (state (slice u8 mut)) (font (slice u8))) -> i64
+      (if (or (!= (len fb) 4096000) (< (len state) 5632) (< (len font) 760)
+              (!= (call-leaf dhw_aln_strip_hdr_ok state) 1))
+        (return 0))
+      (let* ((sec i64 (load-u64 state 0))
+             (amask i64 (load-u64 state 8))
+             (r1_len i64 (load-u64 state 16))
+             (r2_len i64 (load-u64 state 24))
+             (clk_len i64 (load-u64 state 32))
+             (r2_fg i64 (if (!= sec 0) 4287293181 4292143710))
+             (dmy i64 0)
+             (py i64 0))
+        (while (< py 40)
+          (set! dmy (call-leaf dhw_aln_strip_row_bg state font
+                               (bit-or py (bit-or 64 (bit-or (shl sec 7) (shl amask 8))))))
+          (if (and (>= py 3) (< py 19))
+            (let* ((gy i64 (- py 3))
+                   (i i64 0))
+              (while (< i r1_len)
+                (let* ((gx i64 (+ 48 (shl i 3))))
+                  (if (>= gx 808) (break))
+                  (set! dmy (call-leaf dhw_aln_strip_row_char state font
+                                       (bit-or py (bit-or 64 (bit-or (shl gy 7)
+                                                                     (bit-or (shl gx 11)
+                                                                             (bit-or (shl (at state (+ 64 i)) 22)
+                                                                                     (bit-or (shl 40 30) (shl 808 41)))))))
+                                       4294639088)))
+                (set! i (+ i 1)))))
+          (if (and (>= py 21) (< py 37))
+            (let* ((gy i64 (- py 21))
+                   (i i64 0)
+                   (k i64 0))
+              (while (< i r2_len)
+                (let* ((gx i64 (+ 48 (shl i 3))))
+                  (if (>= gx 808) (break))
+                  (set! dmy (call-leaf dhw_aln_strip_row_char state font
+                                       (bit-or py (bit-or 64 (bit-or (shl gy 7)
+                                                                     (bit-or (shl gx 11)
+                                                                             (bit-or (shl (at state (+ 128 i)) 22)
+                                                                                     (bit-or (shl 40 30) (shl 808 41)))))))
+                                       r2_fg)))
+                (set! i (+ i 1)))
+              (while (< k 3)
+                (if (!= (bit-and (shr amask k) 1) 0)
+                  (let* ((sx i64 (+ 808 (* k 136)))
+                         (sx1 i64 (+ sx 136))
+                         (slen i64 (load-u64 state (+ 40 (shl k 3))))
+                         (soff i64 (+ 208 (* k 24)))
+                         (j i64 0))
+                    (while (< j slen)
+                      (let* ((gx i64 (+ (+ sx 4) (shl j 3))))
+                        (if (>= gx sx1) (break))
+                        (set! dmy (call-leaf dhw_aln_strip_row_char state font
+                                             (bit-or py (bit-or 64 (bit-or (shl gy 7)
+                                                                           (bit-or (shl gx 11)
+                                                                                   (bit-or (shl (at state (+ soff j)) 22)
+                                                                                           (bit-or (shl sx 30) (shl sx1 41)))))))
+                                             4294376168)))
+                      (set! j (+ j 1)))))
+                (set! k (+ k 1)))))
+          (if (and (>= py 12) (< py 28))
+            (let* ((gy i64 (- py 12))
+                   (i i64 0))
+              (while (< i clk_len)
+                (let* ((gx i64 (+ 1220 (shl i 3))))
+                  (if (>= gx 1280) (break))
+                  (set! dmy (call-leaf dhw_aln_strip_row_char state font
+                                       (bit-or py (bit-or 64 (bit-or (shl gy 7)
+                                                                     (bit-or (shl gx 11)
+                                                                             (bit-or (shl (at state (+ 192 i)) 22)
+                                                                                     (bit-or (shl 1216 30) (shl 1280 41)))))))
+                                       4293195417)))
+                (set! i (+ i 1)))))
+          (let* ((off i64 0)
+                 (frow i64 (* py 5120)))
+            (while (< off 5120)
+              (if (!= (load-u64 state (+ 512 off)) (load-u64 fb (+ frow off)))
+                (return 0))
+              (set! off (+ off 8))))
+          (set! py (+ py 1)))
+        (return 1)))))
+
+;; Complete freestanding desktop_hw leaf source list (5 decision + 4 compositor + 4 strip helpers + 2 strip leaves).
+(def xa-dhw-leaves-src ()
+  (append (xa-dhw-decision-leaves-src)
+          (append (xa-dhw-comp-leaves-src)
+                  (append (xa-dhw-strip-helpers-src)
+                          (xa-dhw-strip-leaves-src)))))
+
 ;; Routine names of the desktop_hw leaf module in emission order.
 (def xa-dhw-leaf-names (routines acc)
   (if (null routines) (reverse acc)
@@ -173,7 +651,7 @@
         (xa-dhw-asm-symbols (cdr names) sym labels base size
           (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
-;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw Ring-0 decision leaves:
+;; Compiles, AIR-verifies, optimizes, and emits the freestanding x86-64 desktop_hw Ring-0 leaves:
 ;; raw ELF blob, leaf map, x86-64 MIR dump, and `.text.alien_leaves` assembler wrapper. Returns "ok".
 (def xa-dhw-leaves-emit (raw wrapper dump) !fs-rw
   (let* ((routines (xa-air-rt-s-expand-mod (xa-dhw-leaves-src)))
@@ -196,4 +674,220 @@
         (cat ".section .text.alien_leaves,\"ax\",@progbits\n.balign 16\ndhw_alien_leaves:\n"
              ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Compiles, AIR-verifies, optimizes, and emits freestanding AArch64 AAPCS64 ELF64 desktop_hw leaves:
+;; ELF64 AArch64 binary/blob and AArch64 MIR dump for `--strict-unpriv` verification. Returns "ok".
+(def xa-dhw-leaves-emit-a64 (raw dump) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-dhw-leaves-src)))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "aarch64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (ir (xa-os-s-flatten irs nil))
+         (entry '((lbl "_start") (movz 0 0 0) (movz 8 93 0) (svc 0)))
+         (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0)))
+         (elf (xa-be-a64-emit-elf (append entry ir trap) nil 0)))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "desktop_hw AArch64 leaves need no constant pool"))
+    (xa-write-elf-raw raw elf)
+    (xa-os-s-dump-a64-mir m labels dump)
+    "ok"))
+
+;; Typed Alien-S AArch64 parity test harness routines exercising all 11 freestanding leaves.
+(def xa-dhw-a64-harness-src ()
+  '(;; Tests strip CANONICAL-STRIP-V2, verify_strip, 1-bit tamper, dim_blank, and invalid extents.
+    (def dhw_a64_harness_strip ((fb (slice u8 mut)) (state (slice u8 mut)) (font (slice u8))) -> i64
+      ;; 1. Invalid extent rejections (Phase 1 & Phase 2).
+      (if (!= (call-leaf dhw_aln_app_dim_blank fb 2) -1) (return 1))
+      (if (!= (call-leaf dhw_aln_paint_strip state font font) -1) (return 2))
+      (if (!= (call-leaf dhw_aln_verify_strip font state font) 0) (return 3))
+      ;; 2. Populate CANONICAL-STRIP-V2 state[0..280): secure=0, active_mask=1,
+      ;;    row1="Keys: AlienPic" (14), row2="app" (3), clock="12:00" (5), s0="AlienPic" (8).
+      (put-u64! state 0 0)
+      (put-u64! state 8 1)
+      (put-u64! state 16 14)
+      (put-u64! state 24 3)
+      (put-u64! state 32 5)
+      (put-u64! state 40 8)
+      (put-u64! state 48 0)
+      (put-u64! state 56 0)
+      ;; row1 = "Keys: AlienPic" at [64..78)
+      (put! state 64 75) (put! state 65 101) (put! state 66 121) (put! state 67 115)
+      (put! state 68 58) (put! state 69 32) (put! state 70 65) (put! state 71 108)
+      (put! state 72 105) (put! state 73 101) (put! state 74 110) (put! state 75 80)
+      (put! state 76 105) (put! state 77 99)
+      ;; row2 = "app" at [128..131)
+      (put! state 128 97) (put! state 129 112) (put! state 130 112)
+      ;; clock = "12:00" at [192..197)
+      (put! state 192 49) (put! state 193 50) (put! state 194 58) (put! state 195 48) (put! state 196 48)
+      ;; s0 = "AlienPic" at [208..216)
+      (put! state 208 65) (put! state 209 108) (put! state 210 105) (put! state 211 101)
+      (put! state 212 110) (put! state 213 80) (put! state 214 105) (put! state 215 99)
+      ;; 3. Paint strip and verify exact CANONICAL-STRIP-V2 FNV-1a == 1105983313066077.
+      (if (!= (call-leaf dhw_aln_paint_strip fb state font) 1105983313066077) (return 4))
+      (if (!= (call-leaf dhw_aln_verify_strip fb state font) 1) (return 5))
+      ;; 4. dim_blank mode 0 & mode 1 leave strip intact.
+      (if (!= (call-leaf dhw_aln_app_dim_blank fb 0) 972800) (return 6))
+      (if (!= (call-leaf dhw_aln_app_dim_blank fb 1) 972800) (return 7))
+      (if (!= (call-leaf dhw_aln_verify_strip fb state font) 1) (return 8))
+      ;; 5. 1-bit strip tamper detection at byte 51200 (row 10) and restore.
+      (let* ((orig i64 (at fb 51200)))
+        (put! fb 51200 (bit-xor orig 1))
+        (if (!= (call-leaf dhw_aln_verify_strip fb state font) 0) (return 9))
+        (put! fb 51200 orig))
+      (if (!= (call-leaf dhw_aln_verify_strip fb state font) 1) (return 10))
+      ;; 6. Prepare draw_text_app args in state[512..640) for entry-stub call targeting y=10 (strip).
+      (put-u64! state 512 10)
+      (put-u64! state 520 10)
+      (put-u64! state 528 4294967295)
+      (put-u64! state 536 0)
+      (put-u64! state 544 0)
+      (put-u64! state 552 1280)
+      (put-u64! state 560 800)
+      (put-u64! state 568 4)
+      (put! state 576 84) (put! state 577 69) (put! state 578 83) (put! state 579 84)
+      (return 0))
+
+    ;; Tests app_fill_rect, app_blit (negative dst_x, row-wrap, bottom-overflow, caller-clip), and all 5 decision leaves.
+    (def dhw_a64_harness_blit ((fb (slice u8 mut)) (src (slice u8 mut)) (args (slice u8 mut))) -> i64
+      ;; 1. All 5 decision leaves sanity.
+      (if (!= (call-leaf dhw_aln_layer_allowed 0 1 3 0) 1) (return 21))
+      (if (!= (call-leaf dhw_aln_layer_allowed 0 4 3 0) 0) (return 22))
+      (if (!= (call-leaf dhw_aln_dag_acquire_ok 1 0 7) 1) (return 23))
+      (if (!= (call-leaf dhw_aln_dag_acquire_ok 7 0 1) 0) (return 24))
+      (put-u64! args 0 1) (put-u64! args 8 0) (put-u64! args 16 0) (put-u64! args 24 0)
+      (put-u64! args 32 0) (put-u64! args 40 0) (put-u64! args 48 1) (put-u64! args 56 1)
+      (put-u64! args 64 1) (put-u64! args 72 0)
+      (if (!= (call-leaf dhw_aln_ptr_route args) 2) (return 36))
+      (put-u64! args 0 1) (put-u64! args 8 1) (put-u64! args 16 5) (put-u64! args 24 5)
+      (put-u64! args 32 2) (put-u64! args 40 2) (put-u64! args 48 1000) (put-u64! args 56 5000)
+      (put-u64! args 64 1) (put-u64! args 72 0) (put-u64! args 80 0) (put-u64! args 88 4) (put-u64! args 96 4)
+      (if (!= (call-leaf dhw_aln_burn_allowed args) 1) (return 37))
+      (put-u64! args 0 1) (put-u64! args 8 0) (put-u64! args 16 1) (put-u64! args 24 1)
+      (put-u64! args 32 1) (put-u64! args 40 6) (put-u64! args 48 6) (put-u64! args 56 1)
+      (put-u64! args 64 1) (put-u64! args 72 1) (put-u64! args 80 1) (put-u64! args 88 1)
+      (put-u64! args 96 1) (put-u64! args 104 1) (put-u64! args 112 1) (put-u64! args 120 0)
+      (put-u64! args 128 1) (put-u64! args 136 3) (put-u64! args 144 2) (put-u64! args 152 1)
+      (put-u64! args 160 304000) (put-u64! args 168 4194304) (put-u64! args 176 2) (put-u64! args 184 0)
+      (put-u64! args 192 0) (put-u64! args 200 2) (put-u64! args 208 0) (put-u64! args 216 100) (put-u64! args 224 0)
+      (if (!= (call-leaf dhw_aln_commit_check args) 1) (return 38))
+      ;; 2. app_fill_rect invalid bounds (w=0) -> -1.
+      (put-u64! args 0 0) (put-u64! args 8 40) (put-u64! args 16 0) (put-u64! args 24 10)
+      (put-u64! args 32 4294967295) (put-u64! args 40 0) (put-u64! args 48 0)
+      (put-u64! args 56 1280) (put-u64! args 64 800)
+      (if (!= (call-leaf dhw_aln_app_fill_rect fb args) -1) (return 25))
+      ;; 3. app_fill_rect negative x=-10, y=30, w=30, h=30 -> clips to [0,20) x [40,60) = 400 px.
+      (put-u64! args 0 -10) (put-u64! args 8 30) (put-u64! args 16 30) (put-u64! args 24 30)
+      (if (!= (call-leaf dhw_aln_app_fill_rect fb args) 400) (return 26))
+      ;; 4. app_fill_rect row-wrap (x=1270, w=30, h=10) -> 100 px.
+      (put-u64! args 0 1270) (put-u64! args 8 100) (put-u64! args 16 30) (put-u64! args 24 10)
+      (if (!= (call-leaf dhw_aln_app_fill_rect fb args) 100) (return 27))
+      ;; 5. app_fill_rect bottom-overflow (y=795, w=10, h=20) -> 50 px.
+      (put-u64! args 0 100) (put-u64! args 8 795) (put-u64! args 16 10) (put-u64! args 24 20)
+      (if (!= (call-leaf dhw_aln_app_fill_rect fb args) 50) (return 28))
+      ;; 6. app_fill_rect caller-clip (x=50,y=50,w=200,h=200, clip=[100,100,150,150]) -> 2500 px.
+      (put-u64! args 0 50) (put-u64! args 8 50) (put-u64! args 16 200) (put-u64! args 24 200)
+      (put-u64! args 40 100) (put-u64! args 48 100) (put-u64! args 56 150) (put-u64! args 64 150)
+      (if (!= (call-leaf dhw_aln_app_fill_rect fb args) 2500) (return 29))
+      ;; 7. app_blit invalid stride (stride < src_w*4) -> -1.
+      (put-u64! args 0 0) (put-u64! args 8 40) (put-u64! args 16 20) (put-u64! args 24 20)
+      (put-u64! args 32 76) (put-u64! args 40 0) (put-u64! args 48 0)
+      (put-u64! args 56 1280) (put-u64! args 64 800)
+      (if (!= (call-leaf dhw_aln_app_blit fb src args) -1) (return 30))
+      ;; 8. app_blit negative dst_x=-10, dst_y=30, 20x20, stride=80 -> 10*10 = 100 px + pixel match!
+      (put-u32! src (+ (* 10 80) (* 10 4)) 305419896)
+      (put-u64! args 0 -10) (put-u64! args 8 30) (put-u64! args 16 20) (put-u64! args 24 20)
+      (put-u64! args 32 80)
+      (if (!= (call-leaf dhw_aln_app_blit fb src args) 100) (return 31))
+      (if (!= (load-u32 fb (* 40 5120)) 305419896) (return 32))
+      ;; 9. app_blit row-wrap (dst_x=1270, dst_y=100, 20x10) -> 100 px.
+      (put-u64! args 0 1270) (put-u64! args 8 100) (put-u64! args 16 20) (put-u64! args 24 10)
+      (if (!= (call-leaf dhw_aln_app_blit fb src args) 100) (return 33))
+      ;; 10. app_blit bottom-overflow (dst_x=100, dst_y=795, 10x20, stride=40) -> 50 px.
+      (put-u64! args 0 100) (put-u64! args 8 795) (put-u64! args 16 10) (put-u64! args 24 20)
+      (put-u64! args 32 40)
+      (if (!= (call-leaf dhw_aln_app_blit fb src args) 50) (return 34))
+      ;; 11. app_blit caller-clip (dst_x=50,dst_y=50, 40x40, stride=160, clip=[60,60,80,80]) -> 400 px.
+      (put-u64! args 0 50) (put-u64! args 8 50) (put-u64! args 16 40) (put-u64! args 24 40)
+      (put-u64! args 32 160) (put-u64! args 40 60) (put-u64! args 48 60)
+      (put-u64! args 56 80) (put-u64! args 64 80)
+      (if (!= (call-leaf dhw_aln_app_blit fb src args) 400) (return 35))
+      (return 0))))
+
+;; Builds AAPCS64 assembly entry stub verifying sp 16-byte alignment, x19..x29 callee-saved preservation,
+;; x0..x5 argument passing, all 11 leaves, and post-app-op strip integrity.
+(def xa-dhw-a64-entry-ir ()
+  '((lbl "_start")
+    ;; Verify 16-byte stack alignment (sp & 15 == 0).
+    (add-i 9 31 0)
+    (tbnz 9 0 "fail_sp") (tbnz 9 1 "fail_sp") (tbnz 9 2 "fail_sp") (tbnz 9 3 "fail_sp")
+    ;; Load distinct sentinels into callee-saved x19..x29.
+    (movz 19 6401 0) (movz 20 8193 0) (movz 21 8449 0) (movz 22 8705 0)
+    (movz 23 8961 0) (movz 24 9217 0) (movz 25 9473 0) (movz 26 9729 0)
+    (movz 27 9985 0) (movz 28 10241 0) (movz 29 10497 0)
+    ;; Call dhw_a64_harness_strip(fb=xa_bss_base, 4096000, state=buf_state, 5632, font=buf_font, 760).
+    (adr-lbl 0 "xa_bss_base")
+    (movz 1 32768 0) (movk 1 62 1)
+    (adr-lbl 2 "buf_state") (movz 3 5632 0)
+    (adr-lbl 4 "buf_font") (movz 5 760 0)
+    (bl "dhw_a64_harness_strip")
+    (cbnz 0 "exit_code")
+    ;; Call dhw_aln_draw_text_app directly targeting y=10 (strip canary), args at buf_state+512.
+    (adr-lbl 0 "xa_bss_base")
+    (movz 1 32768 0) (movk 1 62 1)
+    (adr-lbl 2 "buf_state") (add-i 2 2 512) (movz 3 128 0)
+    (adr-lbl 4 "buf_font") (movz 5 760 0)
+    (bl "dhw_aln_draw_text_app")
+    (sub-i 0 0 4)
+    (cbnz 0 "fail_strip_post")
+    ;; Call dhw_a64_harness_blit(fb=xa_bss_base, 4096000, src=buf_src, 8192, args=buf_args, 256).
+    (adr-lbl 0 "xa_bss_base")
+    (movz 1 32768 0) (movk 1 62 1)
+    (adr-lbl 2 "buf_src") (movz 3 8192 0)
+    (adr-lbl 4 "buf_args") (movz 5 256 0)
+    (bl "dhw_a64_harness_blit")
+    (cbnz 0 "exit_code")
+    ;; Verify strip remained 100% intact after all app_fill_rect / app_blit / canary ops!
+    (adr-lbl 0 "xa_bss_base")
+    (movz 1 32768 0) (movk 1 62 1)
+    (adr-lbl 2 "buf_state") (movz 3 5632 0)
+    (adr-lbl 4 "buf_font") (movz 5 760 0)
+    (bl "dhw_aln_verify_strip")
+    (sub-i 0 0 1)
+    (cbnz 0 "fail_strip_post")
+    ;; Verify all callee-saved registers x19..x29 were preserved.
+    (movz 9 6401 0) (eor-r 9 19 9) (cbnz 9 "fail_cs")
+    (movz 9 8193 0) (eor-r 9 20 9) (cbnz 9 "fail_cs")
+    (movz 9 8449 0) (eor-r 9 21 9) (cbnz 9 "fail_cs")
+    (movz 9 8705 0) (eor-r 9 22 9) (cbnz 9 "fail_cs")
+    (movz 9 8961 0) (eor-r 9 23 9) (cbnz 9 "fail_cs")
+    (movz 9 9217 0) (eor-r 9 24 9) (cbnz 9 "fail_cs")
+    (movz 9 9473 0) (eor-r 9 25 9) (cbnz 9 "fail_cs")
+    (movz 9 9729 0) (eor-r 9 26 9) (cbnz 9 "fail_cs")
+    (movz 9 9985 0) (eor-r 9 27 9) (cbnz 9 "fail_cs")
+    (movz 9 10241 0) (eor-r 9 28 9) (cbnz 9 "fail_cs")
+    (movz 9 10497 0) (eor-r 9 29 9) (cbnz 9 "fail_cs")
+    (movz 0 0 0) (b "exit_code")
+    (lbl "fail_sp") (movz 0 50 0) (b "exit_code")
+    (lbl "fail_strip_post") (movz 0 51 0) (b "exit_code")
+    (lbl "fail_cs") (movz 0 60 0)
+    (lbl "exit_code") (movz 8 93 0) (svc 0)))
+
+;; Emits a runnable AArch64 AAPCS64 ELF64 parity harness linking all 11 freestanding leaves + font data.
+(def xa-dhw-leaves-emit-a64-harness (out-elf font-bin) !fs-rw
+  (let* ((all-src (append (xa-dhw-leaves-src) (xa-dhw-a64-harness-src)))
+         (routines (xa-air-rt-s-expand-mod all-src))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "aarch64") 64))))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (ir (xa-os-s-flatten irs nil))
+         (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0)))
+         (font-bytes (read-file font-bin))
+         (data (list '(align16) '(lbl "buf_font") (list 'bytes font-bytes)
+                     '(align16) '(lbl "buf_state") '(zeros 5632)
+                     '(align16) '(lbl "buf_src") '(zeros 8192)
+                     '(align16) '(lbl "buf_args") '(zeros 256)))
+         (elf (xa-be-a64-emit-elf (append (xa-dhw-a64-entry-ir) (append ir trap)) data 4100096)))
+    (xa-write-elf-raw out-elf elf)
     "ok"))
