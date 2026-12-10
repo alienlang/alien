@@ -2182,7 +2182,7 @@ xa_be_wasm_root_insts(Insts, I, N, Dm, Acc) ->
                         false -> A0
                     end;
                     false -> case (Op =:= "l.alloc") of
-                        true -> ["rt_alloc_slow" | ["rt_alloc" | al_cons("rt_gc_run", A0)]];
+                        true -> ["rt_cons_slow" | ["rt_alloc_slow" | ["rt_alloc" | al_cons("rt_gc_run", A0)]]];
                         false -> case (Op =:= "l.alloc.fill") of
                             true -> ["rt_alloc_slow" | ["rt_alloc" | ["rt_gc_run" | ["rt_wasm_alloc_fill" | al_cons("rt_rem_slot", A0)]]]];
                             false -> case (Op =:= "l.store.wb") of
@@ -2210,9 +2210,9 @@ xa_be_wasm_root_insts(Insts, I, N, Dm, Acc) ->
                                                                     true -> ["rt_fma_soft_f64" | al_cons("rt_fma_soft_f32", A0)];
                                                                     false -> case ((Op =:= "l.fmsub") orelse (Op =:= "v.fmsub")) of
                                                                         true -> ["rt_fmsub_soft_f64" | al_cons("rt_fmsub_soft_f32", A0)];
-                                                                        false -> case (Op =:= "l.f16.to.f32") of
+                                                                        false -> case ((Op =:= "l.f16.widen") orelse (Op =:= "v.f16.widen")) of
                                                                             true -> al_cons("rt_f16_to_f32", A0);
-                                                                            false -> case (Op =:= "l.f32.to.f16") of
+                                                                            false -> case ((Op =:= "l.f16.narrow") orelse (Op =:= "v.f16.narrow")) of
                                                                                 true -> al_cons("rt_f32_to_f16", A0);
                                                                                 false -> A0
                                                                             end

@@ -2909,7 +2909,7 @@ private fun xaBeWasmRootInsts(insts: Any?, i: Any?, n: Any?, dm: Any?, acc: Any?
                     }
                 }
                 op == "l.alloc" -> {
-                    Pair("rt_alloc_slow", Pair("rt_alloc", Pair("rt_gc_run", a0)))
+                    Pair("rt_cons_slow", Pair("rt_alloc_slow", Pair("rt_alloc", Pair("rt_gc_run", a0))))
                 }
                 op == "l.alloc.fill" -> {
                     Pair("rt_alloc_slow", Pair("rt_alloc", Pair("rt_gc_run", Pair("rt_wasm_alloc_fill", Pair("rt_rem_slot", a0)))))
@@ -2951,10 +2951,10 @@ private fun xaBeWasmRootInsts(insts: Any?, i: Any?, n: Any?, dm: Any?, acc: Any?
                 (op == "l.fmsub" || op == "v.fmsub") -> {
                     Pair("rt_fmsub_soft_f64", Pair("rt_fmsub_soft_f32", a0))
                 }
-                op == "l.f16.to.f32" -> {
+                (op == "l.f16.widen" || op == "v.f16.widen") -> {
                     Pair("rt_f16_to_f32", a0)
                 }
-                op == "l.f32.to.f16" -> {
+                (op == "l.f16.narrow" || op == "v.f16.narrow") -> {
                     Pair("rt_f32_to_f16", a0)
                 }
                 else -> {

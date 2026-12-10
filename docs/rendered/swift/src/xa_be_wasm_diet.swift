@@ -2315,7 +2315,7 @@ private func xaBeWasmRootInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ dm: Any?, 
                     return a0
                 }
             } else if op == "l.alloc" {
-                return ("rt_alloc_slow", ("rt_alloc", ("rt_gc_run", a0)))
+                return ("rt_cons_slow", ("rt_alloc_slow", ("rt_alloc", ("rt_gc_run", a0))))
             } else if op == "l.alloc.fill" {
                 return ("rt_alloc_slow", ("rt_alloc", ("rt_gc_run", ("rt_wasm_alloc_fill", ("rt_rem_slot", a0)))))
             } else if op == "l.store.wb" {
@@ -2344,9 +2344,9 @@ private func xaBeWasmRootInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ dm: Any?, 
                 return ("rt_fma_soft_f64", ("rt_fma_soft_f32", a0))
             } else if (op == "l.fmsub" || op == "v.fmsub") {
                 return ("rt_fmsub_soft_f64", ("rt_fmsub_soft_f32", a0))
-            } else if op == "l.f16.to.f32" {
+            } else if (op == "l.f16.widen" || op == "v.f16.widen") {
                 return ("rt_f16_to_f32", a0)
-            } else if op == "l.f32.to.f16" {
+            } else if (op == "l.f16.narrow" || op == "v.f16.narrow") {
                 return ("rt_f32_to_f16", a0)
             } else {
                 return a0
