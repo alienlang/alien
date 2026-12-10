@@ -3,7 +3,8 @@
 ;;; bench/verify/ml_mobile/MlMobilePlanContracts.lean.
 
 (module ml_mobile.verify_plan
-  (export bounds-check-no-overflow align-up-correct regions-fit context-guard scratch-fits)
+  (export bounds-check-no-overflow align-up-correct regions-fit context-guard scratch-fits
+          encoder-kv-index-bound)
   ;; B27 [E] W1: Subtraction-form span check `(size <= limit) && (off <= limit - size)` under Section 4.1's
   ;; `< 2^48` value limits: evaluating `limit - size` stays strictly non-negative and inside `[0, 2^48)` (well
   ;; inside 61-bit fixnum range `[-2^60, 2^60)`), and `off <= limit - size` is equivalent to `off + size <= limit < 2^48`.
@@ -186,4 +187,43 @@
            (>= result need)
            (<= op-scratch result)
            (< result 281474976710656)))
-    (- (+ need 63) (mod (+ need 63) 64))))
+    (- (+ need 63) (mod (+ need 63) 64)))
+
+  ;; B35 [E] W5: ENCODER_KV role offset formula (Appendix A.6, Section 6.2 and Predicate 6).
+  ;; Proves from the role-size multiplicative equations (`kv_head_stride = t_src * kv_row_bytes`,
+  ;; `side_stride = n_kv * kv_head_stride`, `layer_stride = 2 * side_stride`,
+  ;; `role_bytes = n_layers * layer_stride`) that for any decoder `layer < n_layers`,
+  ;; `kv_side in {0, 1}`, `kv_head < n_kv`, `src_pos < t_src`, and any `eff_ctx` (completely
+  ;; independent of `eff_ctx`), `[off, off + kv_row_bytes)` stays inside `ENCODER_KV` `< 2^48`.
+  (def encoder-kv-index-bound
+       ((layer i64) (kv-side i64) (kv-head i64) (src-pos i64) (n-layers i64) (n-kv i64) (t-src i64)
+        (eff-ctx i64) (kv-row-bytes i64) (kv-head-stride i64) (side-stride i64) (layer-stride i64)
+        (role-bytes i64)) -> i64
+    (requires
+      (and (>= n-layers 1) (<= n-layers 256)
+           (>= n-kv 1) (<= n-kv 256)
+           (>= t-src 1) (<= t-src 4096)
+           (>= eff-ctx 0) (<= eff-ctx 131072)
+           (>= kv-row-bytes 34) (<= kv-row-bytes 512)
+           (>= layer 0) (< layer n-layers)
+           (>= kv-side 0) (< kv-side 2)
+           (>= kv-head 0) (< kv-head n-kv)
+           (>= src-pos 0) (< src-pos t-src)
+           (= kv-head-stride (* t-src kv-row-bytes))
+           (= side-stride (* n-kv kv-head-stride))
+           (= layer-stride (* 2 side-stride))
+           (= role-bytes (* n-layers layer-stride))
+           (< role-bytes 281474976710656)
+           (<= (+ (* src-pos kv-row-bytes) kv-row-bytes) kv-head-stride)
+           (<= (+ (* kv-head kv-head-stride) kv-head-stride) side-stride)
+           (<= (+ (* kv-side side-stride) side-stride) layer-stride)
+           (<= (+ (* layer layer-stride) layer-stride) role-bytes)
+           (>= (* src-pos kv-row-bytes) 0)
+           (>= (* kv-head kv-head-stride) 0)
+           (>= (* kv-side side-stride) 0)
+           (>= (* layer layer-stride) 0)))
+    (ensures
+      (and (>= result 0)
+           (<= (+ result kv-row-bytes) role-bytes)
+           (< (+ result kv-row-bytes) 281474976710656)))
+    (+ (+ (+ (* layer layer-stride) (* kv-side side-stride)) (* kv-head kv-head-stride)) (* src-pos kv-row-bytes))))
