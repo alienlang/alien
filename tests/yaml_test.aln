@@ -572,6 +572,8 @@
   (let* ((o64 (y/yamlopts-with-max-bytes (y/yaml-default-opts) 4611686018427387904))
          (big-exact (repeat-str "a" 67108863))
          (big-over (cat big-exact "a"))
+         (big-half (repeat-str "a" 34000000))
+         (big-half-nl (cat big-half "\n"))
          (big-quotes (repeat-str "\"" 34000000))
          (big-alias (cat "*" big-exact))
          (big-tag (cat "!" (repeat-str "t" 67108861) " 1"))
@@ -581,6 +583,7 @@
       ((not (err-has? (y/yaml-emit (y/YStr big-over)) "max-bytes")) "FAIL: emit-64m-over")
       ((not (err-has? (y/yaml-emit (y/YStr big-quotes)) "max-bytes")) "FAIL: emit-64m-quote-expand")
       ((not (err-has? (y/yaml-to-json-str (y/YStr big-quotes)) "max-bytes")) "FAIL: json-64m-quote-expand")
+      ((not (err-has? (y/yaml-to-json-str (y/YSeq (list (y/YStr big-half) (y/YStr big-half-nl)))) "max-bytes")) "FAIL: json-64m-prefix-special")
       ;; H2: 64 MiB alias/tag/duplicate-key errors must truncate cleanly instead of raising String length limit exceeded
       ((not (err-has? (y/yaml-parse-opts big-alias o64) "undefined alias")) "FAIL: err-64m-alias")
       ((not (err-has? (y/yaml-parse-opts big-tag o64) "unsupported tag")) "FAIL: err-64m-tag")
