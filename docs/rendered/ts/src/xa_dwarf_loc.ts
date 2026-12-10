@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 34 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 44 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,14 +57,29 @@ export function xaDwlParamName(p: unknown): unknown {
 }
 
 /**
- * True when a type-table parameter type is `f64` (aliases are already resolved there; a refinement keeps the base
- * type at its head).
+ * True when a type-table parameter type is an FP/SIMD type (passed in xmm/v0..v7 rather than GPRs; aliases are
+ * already resolved there; a refinement keeps the base type at its head).
  */
 export function xaDwlF64TypeP(ty: unknown): unknown {
   if (stringp(ty)) {
-    return al_equal(ty, "f64");
+    return (
+      al_equal(ty, "f64") ||
+      (
+        al_equal(ty, "f32") ||
+        (
+          al_equal(ty, "f64x2") ||
+          (
+            al_equal(ty, "f32x4") ||
+            (
+              al_equal(ty, "i64x2") ||
+              (al_equal(ty, "i32x4") || (al_equal(ty, "i16x8") || al_equal(ty, "i8x16")))
+            )
+          )
+        )
+      )
+    );
   } else if (symbolp(ty)) {
-    return al_equal(symbolToString(ty), "f64");
+    return xaDwlF64TypeP(symbolToString(ty));
   } else if (pairp(ty)) {
     return xaDwlF64TypeP(head(ty));
   } else {
@@ -115,16 +130,35 @@ export function xaDwlParamsLoop(ps: unknown, acc: unknown): unknown {
 }
 
 /**
- * Mask of the registers a call may change: rax, rcx, rdx, rsi, rdi and r8-r11 (rbx, r14 and r15 are preserved,
- * r12, r13, rbp and rsp pinned).
+ * Mask of the x86-64 registers a call may change: rax, rcx, rdx, rsi, rdi and r8-r11 (rbx, r14 and r15 are
+ * preserved, r12, r13, rbp and rsp pinned).
  */
 export function xaDwlCallMask(): unknown {
   return 4039n;
 }
 
+/** Mask of the AArch64 registers a call may change: x0..x18, x26, x27 and x30 (x19..x25, x28 and x29 survive calls). */
+export function xaDwlCallMaskA64(): unknown {
+  return 1275592703n;
+}
+
 /** Bit of hardware register `r`. */
 export function xaDwlBit(r: unknown): unknown {
   return al_wrap((1n << (r & 63n)));
+}
+
+/** Bit of AArch64 GPR `r` (0 for xzr/sp = 31). */
+export function xaDwlA64Bit(r: unknown): unknown {
+  if (((r < 0n) || (r >= 31n))) {
+    return 0n;
+  } else {
+    return al_wrap((1n << (r & 63n)));
+  }
+}
+
+/** Write-mask effect for a single AArch64 destination GPR `r` (xzr/sp writes no tracked register). */
+export function xaDwlA64W1(r: unknown): unknown {
+  return [1n, xaDwlA64Bit(r)];
 }
 
 /** ModRM reg field extended by REX.R. */
@@ -377,13 +411,150 @@ export function xaDwlEff0f(s: unknown, i: unknown, end: unknown, rex: unknown): 
   }
 }
 
-/** Initial states of `n` parameters: parameter k in the k-th argument register when k < 6. */
-export function xaDwlInit(k: unknown, n: unknown, acc: unknown): unknown {
+/** AArch64 branch, exception and system register effects. */
+export function xaDwlEffA64Br(w: unknown): unknown {
+  if (((w & 4227858432n) === 335544320n)) {
+    return [0n];
+  } else if (((w & 4227858432n) === 2483027968n)) {
+    return [3n];
+  } else if ((((w & 4278190096n) === 1409286144n) ||
+    ((w & 2113929216n) === 872415232n) ||
+    ((w & 2113929216n) === 905969664n))) {
+    return [1n, 0n];
+  } else if (((w & 4294966303n) === 3592355840n)) {
+    return [0n];
+  } else if (((w & 4294966303n) === 3594452992n)) {
+    return [3n];
+  } else if (((w & 4294966303n) === 3596550144n)) {
+    return [0n];
+  } else if ((((w & 4292870175n) === 3558866944n) || ((w >> 16n) === 0n))) {
+    return [0n];
+  } else if (((((w & 4294967071n) === 3573751839n) && (w <= 3573751999n)) ||
+    ((w & 4294967103n) === 3573752863n) ||
+    (w === 3573752479n) ||
+    ((w & 4294963231n) === 3573755935n))) {
+    return [1n, 0n];
+  } else if (((w & 4293918720n) === 3576692736n)) {
+    return xaDwlA64W1((w & 31n));
+  } else {
+    return [4n];
+  }
+}
+
+/** AArch64 data-processing immediate register effects. */
+export function xaDwlEffA64Imm(w: unknown): unknown {
+  const rd = (w & 31n);
+  const rn = ((w >> 5n) & 31n);
+  if ((((w & 4294966272n) === 2432696320n) && (rd < 31n) && (rn < 31n))) {
+    return [2n, rd, rn];
+  } else if ((((w & 520093696n) === 268435456n) ||
+    ((w & 520093696n) === 285212672n) ||
+    ((w & 528482304n) === 301989888n) ||
+    ((w & 528482304n) === 310378496n) ||
+    ((w & 528482304n) === 318767104n) ||
+    ((w & 528482304n) === 327155712n))) {
+    return xaDwlA64W1(rd);
+  } else {
+    return [4n];
+  }
+}
+
+/** AArch64 data-processing register effects (GPR instructions). */
+export function xaDwlEffA64Reg(w: unknown): unknown {
+  const rd = (w & 31n);
+  const rm = ((w >> 16n) & 31n);
+  if (((w & 4292935648n) === 2852127712n)) {
+    if (((rd < 31n) && (rm < 31n))) {
+      return [2n, rd, rm];
+    } else {
+      return xaDwlA64W1(rd);
+    }
+  } else if (((w & 534773760n) === 440401920n)) {
+    return [1n, 0n];
+  } else {
+    return xaDwlA64W1(rd);
+  }
+}
+
+/** AArch64 load/store register effects (pairs, single-reg unscaled/scaled/reg-offset, literals). */
+export function xaDwlEffA64Ldst(w: unknown): unknown {
+  const rt = (w & 31n);
+  const rn = ((w >> 5n) & 31n);
+  const rt2 = ((w >> 10n) & 31n);
+  const v = al_bool((!((w & 67108864n) === 0n)));
+  if (((w & 973078528n) === 671088640n)) {
+    const load = al_bool((!((w & 4194304n) === 0n)));
+    const idx = ((w >> 23n) & 3n);
+    const wb = (al_bool((idx === 1n)) || al_bool((idx === 3n)));
+    const m0 = ((al_truthy(load) && (!al_truthy(v))) ? (xaDwlA64Bit(rt) | xaDwlA64Bit(rt2)) : 0n);
+    return [1n, (al_truthy(wb) ? (m0 | xaDwlA64Bit(rn)) : m0)];
+  } else if ((((w & 991952896n) === 941621248n) && (!((w & 3072n) === 2048n)))) {
+    return [4n];
+  } else if ((((w & 989855744n) === 939524096n) || ((w & 989855744n) === 956301312n))) {
+    const opc = ((w >> 22n) & 3n);
+    const wb = al_bool(((w & 18875392n) === 1024n));
+    const m0 = (((!al_truthy(v)) && (!(opc === 0n))) ? xaDwlA64Bit(rt) : 0n);
+    return [1n, (al_truthy(wb) ? (m0 | xaDwlA64Bit(rn)) : m0)];
+  } else if (((w & 989855744n) === 402653184n)) {
+    if (al_truthy(v)) {
+      return [1n, 0n];
+    } else {
+      return xaDwlA64W1(rt);
+    }
+  } else {
+    return [4n];
+  }
+}
+
+/** AArch64 scalar FP and Advanced SIMD register effects (vector-only ops write no GPR; FP/SIMD-to-GPR writes Rd). */
+export function xaDwlEffA64Fp(w: unknown): unknown {
+  if ((((w & 1595935744n) === 505415680n) ||
+    ((w & 1595964416n) === 505430016n) ||
+    ((w & 1593835520n) === 520093696n) ||
+    ((w & 1595935744n) === 505416704n) ||
+    ((w & 1595939840n) === 505417728n) ||
+    ((w & 1595948032n) === 505421824n))) {
+    return [1n, 0n];
+  } else if (((w & 520093696n) === 234881024n)) {
+    if (((w & 2682317824n) === 234892288n)) {
+      return xaDwlA64W1((w & 31n));
+    } else {
+      return [1n, 0n];
+    }
+  } else {
+    return xaDwlA64W1((w & 31n));
+  }
+}
+
+/** General-register effect of one 32-bit AArch64 instruction word `w`. */
+export function xaDwlEffectA64(w: unknown): unknown {
+  const op0 = ((w >> 25n) & 15n);
+  if (((op0 & 14n) === 10n)) {
+    return xaDwlEffA64Br(w);
+  } else if (((op0 & 14n) === 8n)) {
+    return xaDwlEffA64Imm(w);
+  } else if (((op0 & 5n) === 4n)) {
+    return xaDwlEffA64Ldst(w);
+  } else if (((op0 & 7n) === 5n)) {
+    return xaDwlEffA64Reg(w);
+  } else if (((op0 & 7n) === 7n)) {
+    return xaDwlEffA64Fp(w);
+  } else {
+    if (((w >> 16n) === 0n)) {
+      return [0n];
+    } else {
+      return [4n];
+    }
+  }
+}
+
+/** Initial states of `n` parameters: parameter k in the k-th ABI argument register (k < 6 on x86-64, k < 8 on AArch64). */
+export function xaDwlInit(k: unknown, n: unknown, acc: unknown, a64: unknown): unknown {
   if ((k >= n)) {
     return reverse(acc);
   } else {
-    const r = ((k < 6n) ? nth(k, [7n, 6n, 2n, 1n, 8n, 9n]) : -1n);
-    return xaDwlInit(al_wrap((k + 1n)), n, cons([((r < 0n) ? 0n : xaDwlBit(r)), r, 0n, null], acc));
+    const r = (al_truthy(a64) ? ((k < 8n) ? k : -1n) : ((k < 6n) ? nth(k, [7n, 6n, 2n, 1n, 8n, 9n]) : -1n));
+    return xaDwlInit(al_wrap((k + 1n)), n, cons([((r < 0n) ? 0n : xaDwlBit(r)), r, 0n, null], acc), a64);
   }
 }
 
@@ -402,14 +573,14 @@ export function xaDwlLow(mask: unknown, r: unknown): unknown {
  * address - 1, inside the call, where the caller-saved registers already hold the callee's values. A surviving copy
  * (after a call, a callee-saved one) takes over from the same point.
  */
-export function xaDwlStep(p: unknown, eff: unknown, i: unknown, nxt: unknown): unknown {
+export function xaDwlStep(p: unknown, eff: unknown, i: unknown, nxt: unknown, a64: unknown): unknown {
   const mask = al_at(p, 0n);
   const k = head(eff);
-  const m2 = ((k === 1n) ? (mask & xaDwlNot(head(tail(eff)))) : ((k === 2n) ? (
+  const m2 = ((k === 1n) ? (mask & xaDwlNot(head(tail(eff)), a64)) : ((k === 2n) ? (
     ((mask & xaDwlBit(nth(2n, eff))) === 0n)
-      ? (mask & xaDwlNot(xaDwlBit(head(tail(eff)))))
-      : ((mask & xaDwlNot(xaDwlBit(head(tail(eff))))) | xaDwlBit(head(tail(eff))))
-  ) : ((k === 3n) ? (mask & xaDwlNot(xaDwlCallMask())) : ((k === 4n) ? 0n : mask))));
+      ? (mask & xaDwlNot(xaDwlBit(head(tail(eff))), a64))
+      : ((mask & xaDwlNot(xaDwlBit(head(tail(eff))), a64)) | xaDwlBit(head(tail(eff))))
+  ) : ((k === 3n) ? (mask & xaDwlNot((al_truthy(a64) ? xaDwlCallMaskA64() : xaDwlCallMask()), a64)) : ((k === 4n) ? 0n : mask))));
   const prim = al_at(p, 1n);
   const cut = ((k === 3n) ? i : nxt);
   if (((prim >= 0n) && (!((m2 & xaDwlBit(prim)) === 0n)))) {
@@ -428,17 +599,18 @@ export function xaDwlStep(p: unknown, eff: unknown, i: unknown, nxt: unknown): u
   }
 }
 
-/** Complement of `x` within the 16 register bits. */
-export function xaDwlNot(x: unknown): unknown {
-  return ((x ^ 65535n) & 65535n);
+/** Complement of `x` within the target's general-purpose register bits (16 on x86-64, 31 on AArch64). */
+export function xaDwlNot(x: unknown, a64: unknown): unknown {
+  const all = (al_truthy(a64) ? 2147483647n : 65535n);
+  return ((x ^ all) & all);
 }
 
 /** States of all parameters after effect `eff` of the instruction `[i, nxt)`. */
-export function xaDwlStepAll(ps: unknown, eff: unknown, i: unknown, nxt: unknown, acc: unknown): unknown {
+export function xaDwlStepAll(ps: unknown, eff: unknown, i: unknown, nxt: unknown, acc: unknown, a64: unknown): unknown {
   if ((ps === null)) {
     return reverse(acc);
   } else {
-    return xaDwlStepAll(tail(ps), eff, i, nxt, cons(xaDwlStep(head(ps), eff, i, nxt), acc));
+    return xaDwlStepAll(tail(ps), eff, i, nxt, cons(xaDwlStep(head(ps), eff, i, nxt, a64), acc), a64);
   }
 }
 
@@ -461,14 +633,22 @@ export function xaDwlClose(ps: unknown, e: unknown, acc: unknown): unknown {
  * True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
  * that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
  */
-export function xaDwlCallStubP(s: unknown, off: unknown, fnlen: unknown, nxt: unknown, pk: unknown, tcnt: unknown): unknown {
+export function xaDwlCallStubP(s: unknown, off: unknown, fnlen: unknown, nxt: unknown, pk: unknown, tcnt: unknown, a64: unknown): unknown {
   if (((xaDwcPkKind(pk) === 10n) && al_equal((tcnt.get(nxt) ?? null), 1n))) {
     const ctgt = al_wrap((nxt + xaDwcPkArg(pk)));
     if (((ctgt >= 0n) && (ctgt < fnlen) && al_equal((tcnt.get(ctgt) ?? null), 1n))) {
-      const pk1 = xaDwcDecode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)));
+      const pk1 = (
+        al_truthy(a64)
+          ? xaDwaDecode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
+          : xaDwcDecode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
+      );
       if (((!(pk1 === 0n)) && (xaDwcPkKind(pk1) === 18n))) {
         const c2 = al_wrap((ctgt + xaDwcPkLen(pk1)));
-        const pk2 = xaDwcDecode(s, al_wrap((off + c2)), al_wrap((off + fnlen)));
+        const pk2 = (
+          al_truthy(a64)
+            ? xaDwaDecode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
+            : xaDwcDecode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
+        );
         return (
           al_bool((!(pk2 === 0n))) &&
           (
@@ -488,25 +668,67 @@ export function xaDwlCallStubP(s: unknown, off: unknown, fnlen: unknown, nxt: un
 }
 
 /**
- * Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
- * `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
+ * True when an AArch64 conditional branch `pk` at `[i, nxt)` is a widened external branch `(b.cond i+8; b external)`
+ * whose resume offset `i+8` has no other internal predecessor (`tcnt[i+8] == 1`), as emitted by the stack guard.
  */
-export function xaDwlWalk(s: unknown, off: unknown, fnlen: unknown, i: unknown, tcnt: unknown, skipP: unknown, ps: unknown): unknown {
+export function xaDwlA64FarTrapP(s: unknown, off: unknown, fnlen: unknown, nxt: unknown, pk: unknown, tcnt: unknown, a64: unknown): unknown {
+  if ((al_truthy(a64) &&
+    (xaDwcPkKind(pk) === 10n) &&
+    (xaDwcPkArg(pk) === 4n) &&
+    (al_wrap((nxt + 4n)) < fnlen) &&
+    al_equal((tcnt.get(al_wrap((nxt + 4n))) ?? null), 1n))) {
+    const pk1 = xaDwaDecode(s, al_wrap((off + nxt)), al_wrap((off + fnlen)));
+    return (
+      (!(pk1 === 0n))
+        ? (
+          (xaDwcPkKind(pk1) === 12n)
+            ? true
+            : (
+              (xaDwcPkKind(pk1) === 9n)
+                ? (() => {
+                  const tg = al_wrap((al_wrap((nxt + 4n)) + xaDwcPkArg(pk1)));
+                  return (al_bool((tg < 0n)) || al_bool((tg >= fnlen)));
+                })()
+                : null
+            )
+        )
+        : null
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
+ * `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub or AArch64
+ * widened external trap branch.
+ */
+export function xaDwlWalk(s: unknown, off: unknown, fnlen: unknown, i: unknown, tcnt: unknown, skipP: unknown, ps: unknown, a64: unknown): unknown {
   if (((i >= fnlen) || ((!al_truthy(skipP)) && (i > 0n) && tcnt.has(i)))) {
     return xaDwlClose(ps, i, null);
   } else {
-    const pk = xaDwcDecode(s, al_wrap((off + i)), al_wrap((off + fnlen)));
+    const pk = (
+      al_truthy(a64)
+        ? xaDwaDecode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+        : xaDwcDecode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+    );
     if ((pk === 0n)) {
       return xaDwlClose(ps, i, null);
     } else {
       const nxt = al_wrap((i + xaDwcPkLen(pk)));
-      const stubP = xaDwlCallStubP(s, off, fnlen, nxt, pk, tcnt);
-      const eff = (al_truthy(stubP) ? [3n] : xaDwlEffect(s, al_wrap((off + i)), al_wrap((off + nxt))));
-      const ps2 = xaDwlStepAll(ps, eff, i, nxt, null);
-      if ((head(eff) === 0n)) {
-        return xaDwlClose(ps2, nxt, null);
+      const farP = xaDwlA64FarTrapP(s, off, fnlen, nxt, pk, tcnt, a64);
+      if (al_truthy(farP)) {
+        return xaDwlWalk(s, off, fnlen, al_wrap((nxt + 4n)), tcnt, true, ps, a64);
       } else {
-        return xaDwlWalk(s, off, fnlen, nxt, tcnt, stubP, ps2);
+        const stubP = xaDwlCallStubP(s, off, fnlen, nxt, pk, tcnt, a64);
+        const eff = (al_truthy(stubP) ? [3n] : (al_truthy(a64) ? xaDwlEffectA64(xaDwaWord(s, al_wrap((off + i)))) : xaDwlEffect(s, al_wrap((off + i)), al_wrap((off + nxt)))));
+        const ps2 = xaDwlStepAll(ps, eff, i, nxt, null, a64);
+        if ((head(eff) === 0n)) {
+          return xaDwlClose(ps2, nxt, null);
+        } else {
+          return xaDwlWalk(s, off, fnlen, nxt, tcnt, stubP, ps2, a64);
+        }
       }
     }
   }
@@ -527,18 +749,23 @@ export function xaDwlTargetCounts(xs: unknown, m: unknown): unknown {
  * Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
  * function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
  */
-export function xaDwlFnLocs(s: unknown, off: unknown, fnlen: unknown, n: unknown): unknown {
-  const dec = xaDwcFnDecode(s, off, al_wrap((off + fnlen)), off, null, null);
+export function xaDwlFnLocs(s: unknown, off: unknown, fnlen: unknown, n: unknown, a64: unknown): unknown {
+  const dec = xaDwcFnDecode(s, off, al_wrap((off + fnlen)), off, null, a64);
   if ((!al_truthy(head(dec)))) {
     return null;
   } else {
-    return xaDwlWalk(s, off, fnlen, 0n, xaDwlTargetCounts(xaDwcFnTargets(reverse(tail(dec)), fnlen, null), new Map()), null, xaDwlInit(0n, n, null));
+    return xaDwlWalk(s, off, fnlen, 0n, xaDwlTargetCounts(xaDwcFnTargets(reverse(tail(dec)), fnlen, null, a64), new Map()), null, xaDwlInit(0n, n, null, a64), a64);
   }
 }
 
-/** DWARF number of x86-64 hardware register `r` (rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15). */
-export function xaDwlDwreg(r: unknown): unknown {
-  if ((r >= 8n)) {
+/**
+ * DWARF register number of hardware register `r`: on AArch64 x0..x30 map directly to 0..30; on x86-64
+ * rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15.
+ */
+export function xaDwlDwreg(r: unknown, a64: unknown): unknown {
+  if (al_truthy(a64)) {
+    return r;
+  } else if ((r >= 8n)) {
     return r;
   } else {
     return nth(r, [0n, 2n, 1n, 3n, 7n, 6n, 4n, 5n]);
@@ -549,17 +776,17 @@ export function xaDwlDwreg(r: unknown): unknown {
  * Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
  * (low three bits clear), as a computed value.
  */
-export function xaDwlExpr(r: unknown): unknown {
-  return xaDwcBytes(reverse([al_wrap((112n + xaDwlDwreg(r))), 0n, 18n, 55n, 26n, 40n, 2n, 0n, 51n, 38n, 159n]));
+export function xaDwlExpr(r: unknown, a64: unknown): unknown {
+  return xaDwcBytes(reverse([al_wrap((112n + xaDwlDwreg(r, a64))), 0n, 18n, 55n, 26n, 40n, 2n, 0n, 51n, 38n, 159n]));
 }
 
 /** Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry. */
-export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown): unknown {
+export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown, a64: unknown): unknown {
   if ((rs === null)) {
     return xaDwJoin(reverse(cons(xaDwJoin([xaDwU64(0n), xaDwU64(0n)]), acc)));
   } else {
     const r = head(rs);
-    const e = xaDwlExpr(nth(2n, r));
+    const e = xaDwlExpr(nth(2n, r), a64);
     return xaDwlLoclist(tail(rs), base, cons(
       xaDwJoin(
         [
@@ -570,7 +797,7 @@ export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown): unknown 
         ]
       ),
       acc
-    ));
+    ), a64);
   }
 }
 
@@ -578,16 +805,16 @@ export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown): unknown 
  * Parameter entries `(name . loclist-offset-or-nil)` of one function, appending its lists to `loc` (reversed byte
  * strings, `pos` bytes so far); returns `(entries pos . loc)`.
  */
-export function xaDwlFnParams(names: unknown, ranges: unknown, base: unknown, pos: unknown, loc: unknown, acc: unknown): unknown {
+export function xaDwlFnParams(names: unknown, ranges: unknown, base: unknown, pos: unknown, loc: unknown, acc: unknown, a64: unknown): unknown {
   if ((names === null)) {
     return cons(reverse(acc), cons(pos, loc));
   } else {
     const rs = (pairp(ranges) ? head(ranges) : null);
     if ((rs === null)) {
-      return xaDwlFnParams(tail(names), (pairp(ranges) ? tail(ranges) : null), base, pos, loc, cons(cons(head(names), null), acc));
+      return xaDwlFnParams(tail(names), (pairp(ranges) ? tail(ranges) : null), base, pos, loc, cons(cons(head(names), null), acc), a64);
     } else {
-      const ll = xaDwlLoclist(rs, base, null);
-      return xaDwlFnParams(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), cons(cons(head(names), pos), acc));
+      const ll = xaDwlLoclist(rs, base, null, a64);
+      return xaDwlFnParams(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), cons(cons(head(names), pos), acc), a64);
     }
   }
 }
@@ -596,7 +823,7 @@ export function xaDwlFnParams(names: unknown, ranges: unknown, base: unknown, po
  * Parameter information of the user records `fs` over the image `img` (mapped at `vb`), the function table `funs`
  * and the type table `ftypes`: `(start->entries . debug-loc-bytes)`.
  */
-export function xaDwlCuParams(fs: unknown, funs: unknown, ftypes: unknown, img: unknown, vb: unknown, m: unknown, pos: unknown, loc: unknown): unknown {
+export function xaDwlCuParams(fs: unknown, funs: unknown, ftypes: unknown, img: unknown, vb: unknown, m: unknown, pos: unknown, loc: unknown, a64: unknown): unknown {
   if ((fs === null)) {
     return cons(m, xaDwJoin(reverse(loc)));
   } else {
@@ -609,11 +836,11 @@ export function xaDwlCuParams(fs: unknown, funs: unknown, ftypes: unknown, img: 
         : null
     );
     if ((names === null)) {
-      return xaDwlCuParams(tail(fs), funs, ftypes, img, vb, m, pos, loc);
+      return xaDwlCuParams(tail(fs), funs, ftypes, img, vb, m, pos, loc, a64);
     } else {
-      const rngs = xaDwlFnLocs(img, al_wrap((al_at(f, 0n) - vb)), al_wrap((al_at(f, 1n) - al_at(f, 0n))), al_len(names));
-      const r = xaDwlFnParams(names, rngs, al_at(f, 0n), pos, loc, null);
-      return xaDwlCuParams(tail(fs), funs, ftypes, img, vb, mapPut(m, al_at(f, 0n), head(r)), head(tail(r)), tail(tail(r)));
+      const rngs = xaDwlFnLocs(img, al_wrap((al_at(f, 0n) - vb)), al_wrap((al_at(f, 1n) - al_at(f, 0n))), al_len(names), a64);
+      const r = xaDwlFnParams(names, rngs, al_at(f, 0n), pos, loc, null, a64);
+      return xaDwlCuParams(tail(fs), funs, ftypes, img, vb, mapPut(m, al_at(f, 0n), head(r)), head(tail(r)), tail(tail(r)), a64);
     }
   }
 }

@@ -3477,7 +3477,7 @@ xa_be_a64_emit_fused_mul_addsub(M, Ctx, St) ->
 %% (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 % local
 xa_be_a64_lower_blk_insts_op(Insts, I, N, Bstart, AirFn, Ctx, St0, Ins, Op0, C0) ->
-    St = xa_be_a64_ev_mark(Ctx, I, St0),
+    St = xa_be_a64_ev_mark(Ctx, I, xa_dws_x64_ckpt_at(Insts, I, St0)),
     Rot = case ((C0 =:= 108) andalso (al_len(Op0) > 2) andalso (al_at(Op0, 2) =:= 115)) of
         true -> xa_be_a64_try_rotate(Insts, I, N, AirFn, Ctx, St);
         false -> nil
@@ -3897,7 +3897,16 @@ xa_be_a64_lower_blks_loop(Ord, AirFn, Ctx, St) ->
                     false -> Ni
                 end
             end,
-            St2 = xa_be_a64_ev_mark(Ctx, Ni, xa_be_a64_lower_blk_insts(Insts, 0, EmitN, Bstart, AirFn, Ctx, St1)),
+            St2 = xa_be_a64_ev_mark(
+                Ctx,
+                Ni,
+                xa_dws_a64_ckpt_end(
+                    Insts,
+                    EmitN,
+                    Term,
+                    xa_be_a64_lower_blk_insts(Insts, 0, EmitN, Bstart, AirFn, Ctx, St1)
+                )
+            ),
             St3 = case (is_list(Bfus) andalso Bfus =/= []) of
                 true -> Fk = al_car(Bfus),
                 Fm = al_cdr(Bfus),

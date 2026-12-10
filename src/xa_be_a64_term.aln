@@ -2107,7 +2107,7 @@
 ;; Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 ;; (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 (def- xa-be-a64-lower-blk-insts-op (insts i n bstart air-fn ctx st0 ins op0 c0)
-  (let* ((st (xa-be-a64-ev-mark ctx i st0))
+  (let* ((st (xa-be-a64-ev-mark ctx i (xa-dws-x64-ckpt-at insts i st0)))
          (rot (if (and (fx= c0 108) (fx> (len op0) 2) (fx= (char-code-at op0 2) 115))
                (xa-be-a64-try-rotate insts i n air-fn ctx st)
                nil)))
@@ -2320,7 +2320,7 @@
                    (xa-be-a64-match-br-fusion insts ni term (at ctx 8) air-fn ctx from-bjoin-p)
                    nil))
            (emit-n (cond ((pairp bfus) (fx- ni 2)) ((eq bfus 'fuse) (fx- ni 1)) (t ni)))
-           (st2 (xa-be-a64-ev-mark ctx ni (xa-be-a64-lower-blk-insts insts 0 emit-n bstart air-fn ctx st1)))
+           (st2 (xa-be-a64-ev-mark ctx ni (xa-dws-a64-ckpt-end insts emit-n term (xa-be-a64-lower-blk-insts insts 0 emit-n bstart air-fn ctx st1))))
            (st3 (cond
                   ((pairp bfus)
                    (let ((fk (car bfus))

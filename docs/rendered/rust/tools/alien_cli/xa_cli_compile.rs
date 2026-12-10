@@ -308,8 +308,9 @@ pub fn xac_air_dbg_args(opts: XacOpts, spec: String) -> String {
     concat((&full[0..al_wrap((full.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), " ", spec, ")")
 }
 
-/// Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
-/// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+/// Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects and Apple Silicon Mach-O
+/// `--out-obj` / `--link-staticlib`), or nil when it can or was not given. A `--debug-prefix-map` needs `-g` and the
+/// form OLD=NEW with a non-empty OLD.
 pub fn xac_debug_info_err(opts: XacOpts) -> Val {
     let bad_map = xac_debug_bad_map(opts.get("debug-prefix-map-rev"));
     if ((!opts.get("debug-prefix-map-rev").is_none()) && opts.get("debug-info").is_none()) {
@@ -318,8 +319,15 @@ pub fn xac_debug_info_err(opts: XacOpts) -> Val {
         concat("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: ", bad_map)
     } else if opts.get("debug-info").is_none() {
         None
-    } else if (al_truthy(&(xac_non_x64_target_p(opts))) && (!al_truthy(&(xac_a64_target_p(opts))))) {
-        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)")
+    } else if (al_truthy(&(xac_non_x64_target_p(opts))) &&
+        (!al_truthy(&(xac_a64_target_p(opts)))) &&
+        (!al_truthy(&(xac_apple_target_p(opts))))) {
+        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64/AArch64 Linux and Apple Silicon Mach-O only, see docs/DEBUG-INFO.md)")
+    } else if (al_truthy(&(xac_apple_target_p(opts))) &&
+        ((!opts.get("link-exe").is_none()) ||
+            (!opts.get("link-shared").is_none()) ||
+            (!opts.get("darwin-tmp-link").is_none()))) {
+        concat("-g is not supported with ", (if (!opts.get("link-shared").is_none()) { "--link-shared" } else { (if (!opts.get("link-exe").is_none()) { "--link-exe" } else { "temporary linking" }) }), " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)")
     } else if (al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) {
         "-g is not supported with --xao-cache or --auto-xao yet"
     } else {

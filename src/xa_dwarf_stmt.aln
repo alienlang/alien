@@ -484,6 +484,67 @@
       res)))
 
 ;; ---------------------------------------------------------------------------
+;; AArch64: final instructions -> source positions
+;; ---------------------------------------------------------------------------
+
+;; Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+;; terminator when present, else the terminator's own position.
+(def xa-dws-a64-ckpt-end (insts n term st)
+  (let ((d (xa-cmod-xcmdbg (nth 2 st))))
+    (if (not (vecp d))
+      st
+      (let ((src (cond
+                   ((and (fx< n (xa-air-v-ninsts insts)) (not (null (xa-air-inst-src (xa-air-v-inst-at insts n)))))
+                    (xa-air-inst-src (xa-air-v-inst-at insts n)))
+                   ((and (not (null term)) (not (null (xa-air-term-src term))))
+                    (xa-air-term-src term))
+                   (t nil))))
+        (if (null src)
+          st
+          (list (nth 0 st) (nth 1 st)
+                (xa-cmod-upd (nth 2 st) :dbg (vec (at d 0) (at d 1) (cons (list (nth 0 st) (nth 1 st) src) (at d 2))))))))))
+
+;; Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+;; post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+(def xa-dws-a64-save-map (cmod dm)
+  (let ((d (xa-cmod-xcmdbg cmod)))
+    (if (not (vecp d))
+      cmod
+      (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) dm)))))
+
+;; True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
+(def xa-dws-a64-non-ins-p (ins)
+  (or (not (pairp ins))
+      (let ((op (car ins)))
+        (or (eq op 'lbl) (eq op 'align8) (eq op 'align16) (eq op 'align32)
+            (eq op 'zeros) (eq op 'u64) (eq op 'u64-lbl) (eq op 'bytes) (eq op 'air-mark)))))
+
+;; Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+;; (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+(def xa-dws-a64-label (ir cmod fn-lbl)
+  (let ((d (xa-cmod-xcmdbg cmod)))
+    (if (or (not (vecp d)) (not (mapp (at d 2))) (not (pairp ir)))
+      ir
+      (let ((fl (if (stringp fn-lbl) fn-lbl (format-sexp fn-lbl))))
+        (cons (car ir) (xa-dws-a64-label-loop (cdr ir) (at d 2) fl nil 0 nil))))))
+
+;; Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
+(def xa-dws-a64-label-loop (xs dm fl cur k acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((ins (car xs)))
+      (if (xa-dws-a64-non-ins-p ins)
+        (xa-dws-a64-label-loop (cdr xs) dm fl cur k (cons ins acc))
+        (let* ((hit (xa-dws-take-eq (get dm ins) ins nil))
+               (src (if (null hit) nil (car hit)))
+               (dm1 (if (null hit) dm (put dm ins (cdr hit)))))
+          (if (or (null src) (eq src cur))
+            (xa-dws-a64-label-loop (cdr xs) dm1 fl cur k (cons ins acc))
+            (xa-dws-a64-label-loop (cdr xs) dm1 fl src (fx+ k 1)
+              (cons ins (cons (list 'lbl (xa-dw-join (list "xdbg_" fl "_" (number-to-string k) "_" (number-to-string src))))
+                              acc)))))))))
+
+;; ---------------------------------------------------------------------------
 ;; Line rows from the final label table
 ;; ---------------------------------------------------------------------------
 

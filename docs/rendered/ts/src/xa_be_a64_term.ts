@@ -2969,7 +2969,7 @@ export function xaBeA64EmitFusedMulAddsub(m: unknown, ctx: unknown, st: unknown)
  */
 // local
 function xaBeA64LowerBlkInstsOp(insts: unknown, i: unknown, n: unknown, bstart: unknown, airFn: unknown, ctx: unknown, st0: unknown, ins: unknown, op0: unknown, c0: unknown): unknown {
-  const st = xaBeA64EvMark(ctx, i, st0);
+  const st = xaBeA64EvMark(ctx, i, xaDwsX64CkptAt(insts, i, st0));
   const rot = (
     ((c0 === 108n) && (al_len(op0) > 2n) && (al_at(op0, 2n) === 115n))
       ? xaBeA64TryRotate(insts, i, n, airFn, ctx, st)
@@ -3271,7 +3271,7 @@ export function xaBeA64LowerBlksLoop(ord: unknown, airFn: unknown, ctx: unknown,
         : null
     );
     const emitN = (pairp(bfus) ? al_wrap((ni - 2n)) : (al_eq(bfus, sym("fuse")) ? al_wrap((ni - 1n)) : ni));
-    const st2 = xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1));
+    const st2 = xaBeA64EvMark(ctx, ni, xaDwsA64CkptEnd(insts, emitN, term, xaBeA64LowerBlkInsts(insts, 0n, emitN, bstart, airFn, ctx, st1)));
     const st3 = (pairp(bfus) ? (() => {
       const fk = head(bfus);
       const fm = tail(bfus);

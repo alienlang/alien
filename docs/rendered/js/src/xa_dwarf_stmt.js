@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 52 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 57 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -823,6 +823,113 @@ function xaDwsPeep(insts, o2) {
     return cons(head(res), cons(head(tail(insts)), xaDwsMerge(tail(res), tail(sp), null)));
   } else {
     return res;
+  }
+}
+
+/**
+ * Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+ * terminator when present, else the terminator's own position.
+ */
+function xaDwsA64CkptEnd(insts, n, term, st) {
+  const d = xaCmodXcmdbg(nth(2n, st));
+  if ((!vecp(d))) {
+    return st;
+  } else {
+    const src = (((n < xaAirVNinsts(insts)) && (!(xaAirInstSrc(xaAirVInstAt(insts, n)) === null))) ? xaAirInstSrc(xaAirVInstAt(insts, n)) : (((!(term === null)) && (!(xaAirTermSrc(term) === null))) ? xaAirTermSrc(term) : null));
+    if ((src === null)) {
+      return st;
+    } else {
+      return [
+        nth(0n, st),
+        nth(1n, st),
+        xaCmodUpd(
+          nth(2n, st),
+          _dbg,
+          [al_at(d, 0n), al_at(d, 1n), cons([nth(0n, st), nth(1n, st), src], al_at(d, 2n))]
+        )
+      ];
+    }
+  }
+}
+
+/**
+ * Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+ * post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+ */
+function xaDwsA64SaveMap(cmod, dm) {
+  const d = xaCmodXcmdbg(cmod);
+  if ((!vecp(d))) {
+    return cmod;
+  } else {
+    return xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), dm]);
+  }
+}
+
+/** True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction. */
+function xaDwsA64NonInsP(ins) {
+  return (
+    (!pairp(ins))
+      ? true
+      : (() => {
+        const op = head(ins);
+        return (
+          al_eq(op, sym("lbl")) ||
+          (
+            al_eq(op, sym("align8")) ||
+            (
+              al_eq(op, sym("align16")) ||
+              (
+                al_eq(op, sym("align32")) ||
+                (
+                  al_eq(op, sym("zeros")) ||
+                  (
+                    al_eq(op, sym("u64")) ||
+                    (al_eq(op, sym("u64-lbl")) || (al_eq(op, sym("bytes")) || al_eq(op, sym("air-mark"))))
+                  )
+                )
+              )
+            )
+          )
+        );
+      })()
+  );
+}
+
+/**
+ * Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+ * (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+ */
+function xaDwsA64Label(ir, cmod, fnLbl) {
+  const d = xaCmodXcmdbg(cmod);
+  if (((!vecp(d)) || (!(mapp(al_at(d, 2n)))) || (!pairp(ir)))) {
+    return ir;
+  } else {
+    const fl = (stringp(fnLbl) ? fnLbl : formatSexp(fnLbl));
+    return cons(head(ir), xaDwsA64LabelLoop(tail(ir), al_at(d, 2n), fl, null, 0n, null));
+  }
+}
+
+/** Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes. */
+function xaDwsA64LabelLoop(xs, dm, fl, cur, k, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    if (al_truthy(xaDwsA64NonInsP(ins))) {
+      return xaDwsA64LabelLoop(tail(xs), dm, fl, cur, k, cons(ins, acc));
+    } else {
+      const hit = xaDwsTakeEq((dm.get(ins) ?? null), ins, null);
+      const src = ((hit === null) ? null : head(hit));
+      const dm1 = ((hit === null) ? dm : mapPut(dm, ins, tail(hit)));
+      if (((src === null) || al_eq(src, cur))) {
+        return xaDwsA64LabelLoop(tail(xs), dm1, fl, cur, k, cons(ins, acc));
+      } else {
+        return xaDwsA64LabelLoop(tail(xs), dm1, fl, src, al_wrap((k + 1n)), cons(
+          ins,
+          cons([sym("lbl"), xaDwJoin(["xdbg_", fl, "_", numberToString(k), "_", numberToString(src)])], acc)
+        ));
+      }
+    }
   }
 }
 

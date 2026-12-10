@@ -2892,7 +2892,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     no_tc_p,
     ev_p,
   };
-  const auto st0 = al_list(nullptr, nullptr, al_tail(epi_r));
+  const auto st0 = al_list(nullptr, nullptr, xa_dws_x64_reset(al_tail(epi_r)));
   const auto st1 = xa_be_a64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
   const auto st2 = xa_be_a64_emit_entry_params(
     air_l_fn,
@@ -2910,7 +2910,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_nth(int64_t{0}, st3),
     al_if(al_truthy(ev_p), [&]() { return al_cons(al_list(al_sym("air-mark"), al_sym("cold")), cold); }, [&]() { return cold; })
   );
-  return al_cons(ir_list, al_nth(int64_t{2}, st3));
+  return al_cons(ir_list, xa_dws_a64_save_map(al_nth(int64_t{2}, st3), xa_dws_x64_map(st3)));
 }
 
 /// Emit one function's lowered AArch64 IR using default switch and bool-join settings.
@@ -5628,8 +5628,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return xa_air_ok(
         xa_be_a64_ev_payload(
           ev_p,
-          ir_list,
-          new_cmod,
+          al_if(al_truthy(ev_p), [&]() { return ir_list; }, [&]() { return xa_dws_a64_label(ir_list, al_tail(em), xa_be_a64_fn_lbl(fname, fn_lbl_map)); }),
+          xa_dws_x64_reset(new_cmod),
           al_list(n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)),
           std::vector<AlVal>{
             air_l_fn,

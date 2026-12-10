@@ -2854,7 +2854,7 @@ func xaBeA64EmitFusedMulAddsub(_ m: Any?, _ ctx: Any?, _ st: Any?) -> Any? {
 /// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 /// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 private func xaBeA64LowerBlkInstsOp(_ insts: Any?, _ i: Any?, _ n: Any?, _ bstart: Any?, _ airFn: Any?, _ ctx: Any?, _ st0: Any?, _ ins: Any?, _ op0: Any?, _ c0: Any?) -> Any? {
-    let st = xaBeA64EvMark(ctx, i, st0)
+    let st = xaBeA64EvMark(ctx, i, xaDwsX64CkptAt(insts, i, st0))
     let rot = ((c0 == 108 && Int64(op0.count) > 2 && charCodeAt(op0, 2) == 115) ? xaBeA64TryRotate(insts, i, n, airFn, ctx, st) : nil)
     if rot == nil {
         return xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0)
@@ -3165,7 +3165,16 @@ func xaBeA64LowerBlksLoop(_ ord: Any?, _ airFn: Any?, _ ctx: Any?, _ st: Any?) -
                 return ni
             }
         }())
-        let st2 = xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1))
+        let st2 = xaBeA64EvMark(
+            ctx,
+            ni,
+            xaDwsA64CkptEnd(
+                insts,
+                emitN,
+                term,
+                xaBeA64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1)
+            )
+        )
         let st3 = ({
             if pairp(bfus) {
                 let fk = bfus.0

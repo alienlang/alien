@@ -2803,6 +2803,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "p3-dwarf-a64-macho (-g)",
+            "",
+            [
+                repo,
+                needCd,
+                "p3dwarf",
+                xrtAlnScript(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "alien-s-selftest",
             "",
             [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", nil), envS]

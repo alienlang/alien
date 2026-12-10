@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 189 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 189 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2143,10 +2143,18 @@ function xaObjA64BuildBundle(ir, libP, libPfx, minos, sdk, exts, tgtDesc) {
 }
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
+/** @caps (!fs-ro !try) */
 function xaObjFinishA64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, sdk, exps, exts, tgtDesc, nurseryBytes, checkP) {
   const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes, checkP), libP, libPfx, minos, sdk, exts, tgtDesc);
   if (al_truthy(xaTgtAppleP(tgtDesc))) {
-    return xaObjMachoEmit(bundle);
+    const pb = xaObjPruneBssBundle(bundle);
+    const obj = xaObjMachoEmit(pb);
+    const dbg = nth(8n, tgtDesc);
+    if ((dbg === null)) {
+      return obj;
+    } else {
+      return xaDwarfObjMachoAdd(obj, dbg, cons(xaObjBLocals(pb), xaObjBGlobals(pb)));
+    }
   } else {
     return xaObjElfEmit(bundle);
   }
@@ -2550,6 +2558,7 @@ function xaObjWasmNosimdCheckCli() {
 }
 
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
+/** @caps (!fs-ro !try) */
 function xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk) {
   const isa = xaTgtIsa(td);
   if (al_equal(isa, "x86-64")) {
@@ -2926,7 +2935,12 @@ function xaCompileAirObjCli() {
       })()
       : true
   );
-  const td = ((wo === null) ? td0 : xaAppendFast(td0, [wo]));
+  const adbg = (
+    (al_truthy(xaTgtAppleP(td0)) && (!((opts.get("debug-comp-dir") ?? null) === null)))
+      ? xaDwarfObjCliDbg(opts)
+      : null
+  );
+  const td = ((!(wo === null)) ? xaAppendFast(td0, [wo]) : ((!(adbg === null)) ? xaAppendFast(td0, [adbg]) : td0));
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
   const hdr = (opts.get("emit-header") ?? null);

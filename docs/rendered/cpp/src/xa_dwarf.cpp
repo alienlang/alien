@@ -3004,22 +3004,17 @@ inline std::string al_read_file(const std::string&) { return {}; }
   const auto dw = xa_dw_debug_sections(
     ufs,
     xa_dws_label_rows(tbl, lo, hi),
-    [&]() -> AlVal {
-      if (al_truthy(a64)) {
-        return nullptr;
-      } else {
-        return xa_dwl_cu_params(
-          ufs,
-          funs,
-          al_if((al_len(cap) > int64_t{3}), [&]() { return al_at_c<3>(cap); }, [&]() { return nullptr; }),
-          img,
-          int64_t{4194304},
-          AlMap{},
-          int64_t{0},
-          nullptr
-        );
-      }
-    }(),
+    xa_dwl_cu_params(
+      ufs,
+      funs,
+      al_if((al_len(cap) > int64_t{3}), [&]() { return al_at_c<3>(cap); }, [&]() { return nullptr; }),
+      img,
+      int64_t{4194304},
+      AlMap{},
+      int64_t{0},
+      nullptr,
+      a64
+    ),
     al_at_c<1>(disp),
     xa_dw_filter_user(fs, nullptr, nullptr),
     al_append(al_at_c<3>(disp), al_list("<alien-runtime>")),

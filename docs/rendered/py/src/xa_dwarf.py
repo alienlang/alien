@@ -1622,19 +1622,16 @@ def xa_dwarf_elf_from_capture(cap, dbg, a64):
     frames = xa_dwc_debug_frame(al_sub(img, codeoff, al_at(parts, 2)), lo, xa_dw_cfi_funcs(fs, lo, None), a64)
     disp = xa_dw_display(dbg)
     ufs = xa_dw_filter_user(fs, True, None)
-    dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), (
-        None
-        if al_truthy(a64)
-        else xa_dwl_cu_params(
-            ufs,
-            funs,
-            (al_at(cap, 3) if (al_len(cap) > 3) else None),
-            img,
-            4194304,
-            {},
-            0,
-            None
-        )
+    dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), xa_dwl_cu_params(
+        ufs,
+        funs,
+        (al_at(cap, 3) if (al_len(cap) > 3) else None),
+        img,
+        4194304,
+        {},
+        0,
+        None,
+        a64
     ), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2))
     lay = [
         codeoff,

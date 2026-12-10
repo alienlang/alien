@@ -1916,20 +1916,17 @@ pub fn xa_dwarf_elf_from_capture(cap: Val, dbg: Val, a64: Val) -> Val {
     );
     let disp = xa_dw_display(dbg);
     let ufs = xa_dw_filter_user(fs, true, None);
-    let dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), if al_truthy(&(a64)) {
-        None
-    } else {
-        xa_dwl_cu_params(
-            ufs,
-            funs,
-            (if (cap.len() > 3) { al_at(cap, 3) } else { None }),
-            img,
-            4194304,
-            HashMap::new(),
-            0,
-            None
-        )
-    }, al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
+    let dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), xa_dwl_cu_params(
+        ufs,
+        funs,
+        (if (cap.len() > 3) { al_at(cap, 3) } else { None }),
+        img,
+        4194304,
+        HashMap::new(),
+        0,
+        None,
+        a64
+    ), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
     let lay = vec![
         codeoff,
         al_at(parts, 2),

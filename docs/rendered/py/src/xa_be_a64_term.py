@@ -2824,7 +2824,7 @@ def xa_be_a64_emit_fused_mul_addsub(m, ctx, st):
 # (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 # local
 def xa_be_a64_lower_blk_insts_op(insts, i, n, bstart, air_fn, ctx, st0, ins, op0, c0):
-    st = xa_be_a64_ev_mark(ctx, i, st0)
+    st = xa_be_a64_ev_mark(ctx, i, xa_dws_x64_ckpt_at(insts, i, st0))
     rot = (
         xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st)
         if (al_num_eq(c0, 108) and (al_len(op0) > 2) and al_num_eq(al_at(op0, 2), 115))
@@ -3112,7 +3112,12 @@ def xa_be_a64_lower_blks_loop(ord, air_fn, ctx, st):
             else None
         )
         emit_n = (al_wrap((ni - 2)) if pairp(bfus) else (al_wrap((ni - 1)) if al_eq(bfus, sym("fuse")) else ni))
-        st2 = xa_be_a64_ev_mark(ctx, ni, xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1))
+        st2 = xa_be_a64_ev_mark(ctx, ni, xa_dws_a64_ckpt_end(
+            insts,
+            emit_n,
+            term,
+            xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1)
+        ))
         st3 = ((
             lambda fk, fm:
                 (xa_be_a64_lower_tbz_br(nth(0, fm), nth(1, fm), nth(2, fm), bid, term, next_bid, air_fn, ctx, st2) if al_eq(fk, sym("tbz")) else (xa_be_a64_lower_tst_br(fm, bid, term, next_bid, air_fn, ctx, st2) if al_eq(fk, sym("tst")) else xa_be_a64_lower_shift_cmp_br(fm, bid, term, next_bid, air_fn, ctx, st2)))
