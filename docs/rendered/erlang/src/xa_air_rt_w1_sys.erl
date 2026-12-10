@@ -162,6 +162,40 @@ xa_air_rt_w1s_hof_routines_part_01() ->
             [[fn_ptr, i64], [arity, i64], [nenv, i64], [self_val, val]],
             '->',
             [val],
+            [attrs, noguard],
+            ['if', ['u>', nenv, 67108859], [tailcall, "rt_w1s_alloc_clo_slow", fn_ptr, arity, nenv, self_val]],
+            [
+                'let*',
+                [[totb, i64, ['+', 40, [shl, nenv, 3]]], [p, i64, ['hp-get']], [nxt, i64, ['+', p, totb]]],
+                [
+                    'if',
+                    ['or', ['u<', nxt, p], ['u>', nxt, ['hl-get']]],
+                    [tailcall, "rt_w1s_alloc_clo_slow", fn_ptr, arity, nenv, self_val]
+                ],
+                ['hp-set', nxt],
+                [
+                    'let',
+                    [[pp, ptr, ['i64->ptr', p]]],
+                    [store, i64, pp, 0, ['or', [shl, totb, 8], 32]],
+                    [store, i64, pp, 8, fn_ptr],
+                    [store, i64, pp, 16, arity],
+                    [store, i64, pp, 24, nenv],
+                    [store, val, pp, 32, self_val],
+                    [
+                        'let',
+                        [[i, i64, 0]],
+                        [while, ['<', i, nenv], [storex, val, pp, i, 8, 40, [nil]], ['set!', i, ['+', i, 1]]]
+                    ],
+                    [ret, ['i64->val', ['or', p, 4]]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_alloc_clo_slow",
+            [[fn_ptr, i64], [arity, i64], [nenv, i64], [self_val, val]],
+            '->',
+            [val],
             [
                 'if',
                 ['or', ['<', nenv, 0], ['>', nenv, 67108864]],
@@ -699,11 +733,32 @@ xa_air_rt_w1s_hof_routines_part_03() ->
             [
                 'let',
                 [[cur, val, lst], [acc, val, acc_in], [sb, i64, ['tc-load', sandbox]]],
-                ['if', ['==', sb, 2], ['call-void', "rt_sandbox_tick"]],
                 [
-                    while,
+                    'if',
+                    ['==', sb, 2],
+                    [
+                        progn,
+                        ['call-void', "rt_sandbox_tick"],
+                        [
+                            while,
+                            ['==', ['and', ['val->i64', cur], 7], 1],
+                            ['call-void', "rt_sandbox_tick"],
+                            [
+                                'let',
+                                [
+                                    [hd, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 8]],
+                                    [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
+                                ],
+                                ['set!', acc, [call, "rt_b_cons", hd, acc]],
+                                ['set!', cur, tl]
+                            ]
+                        ],
+                        [ret, acc]
+                    ]
+                ],
+                [
+                    'if',
                     ['==', ['and', ['val->i64', cur], 7], 1],
-                    ['if', ['==', sb, 2], ['call-void', "rt_sandbox_tick"]],
                     [
                         'let',
                         [
@@ -711,7 +766,7 @@ xa_air_rt_w1s_hof_routines_part_03() ->
                             [tl, val, [load, val, ['i64->ptr', ['-', ['val->i64', cur], 1]], 16]]
                         ],
                         ['set!', acc, [call, "rt_b_cons", hd, acc]],
-                        ['set!', cur, tl]
+                        [tailcall, "rt_w1s_rev_copy", tl, acc]
                     ]
                 ],
                 [ret, acc]
@@ -793,9 +848,9 @@ xa_air_rt_w1s_hof_routines_part_04() ->
                             [ns, i64, ['tc-load', 'nursery-start']],
                             [ne, i64, ['tc-load', 'nursery-end']],
                             [ab, i64, ['tc-load', 'arena-base']],
-                            [lo, i64, ['if', ['u<=', ab, ns], ns, ab]],
+                            [lo, i64, [select, ['u<=', ab, ns], ns, ab]],
                             [lo1, i64, ['+', lo, 1]],
-                            [span, i64, ['if', ['u>=', lo, ne], 0, ['-', ne, lo]]]
+                            [span, i64, [select, ['u>=', lo, ne], 0, ['-', ne, lo]]]
                         ],
                         ['if', ['u>=', ['-', c0, lo1], span], [tailcall, "rt_w1s_rev_copy", lst, [nil]]],
                         [store, ptr, ['i64->ptr', c0], 15, ['i64->ptr', 7]],

@@ -3109,6 +3109,14 @@ func xrtMtMlJobs(cfg any) any {
 			wd,
 			180,
 		),
+		xrtCmdJob(
+			"rt-gc-num-perf",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/rt_gc_num_perf_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
 	}
 }
 
