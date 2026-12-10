@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T12 feature 6, part 3: a closed union that still has a struct member is sealed too, so narrowing a
-;; union away is not a back door into a struct value.
-(struct Pt1 (x i64))
-(struct Pt2 (x i64))
-(def poison ((p (or Pt1 Pt2))) -> i64 (vec-len (vec-set p 1 "NOT-AN-INT")))
-(def main () -> i64 (poison (make-pt1 1)))

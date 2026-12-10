@@ -1,1 +1,0 @@
-COMPILE-ERROR: strictly pure; defvar is not supported

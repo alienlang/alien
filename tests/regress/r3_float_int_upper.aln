@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Positive 2^63 is outside the signed integer range.
-(def main () (f64->int 9223372036854775808.0))

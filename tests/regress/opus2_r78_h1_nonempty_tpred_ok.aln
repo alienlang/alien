@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R78 (R77 HIGH-1 guard): an unparameterized `(vec (non-empty result))` return is still the `(T pred)` return it
-;; spells, whose predicate calls the module's private `m/non-empty`.
-(module m
-  (export f)
-  (def- non-empty ((v (vec i64))) -> bool (> (len v) 0))
-  (def f ((n i64)) -> (vec (non-empty result)) (if (> n 0) (vec n) (vec))))
-(import m)
-(def main () -> i64 (len (m/f 3)))

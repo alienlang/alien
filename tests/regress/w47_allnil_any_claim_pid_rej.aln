@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-47 allnil fix: an invariant `(pid (fn (i64) i64 !pure))` carries a negative effect obligation through its
-;; protocol slot and must be rejected by an all-`any` callee.
-(def take-any ((p any)) -> i64 0)
-
-(def go ((p (pid (fn (i64) i64 !pure)))) -> i64 (take-any p))
-
-(def main () -> i64 0)

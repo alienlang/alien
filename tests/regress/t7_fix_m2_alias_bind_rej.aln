@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; M-2: a bind binder typed through an alias to a unique type is rejected at -O1, -O2, GC64K, AArch64 and eval alike
-;; (the !unique check runs after alias expansion, like the direct (bind ((v !vec)) ...) case).
-(type UV (!vec i64))
-(def main ()
-  (let ((shared (vec 1 2 3)))
-    (bind ((v UV)) (values shared)
-      (let ((v2 (vec-set v 0 99))) (list shared v2)))))

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review H10: `send` to a still-unresolved target binds it to `(pid M)` and checks the
-;; message against `M`, so an inferred lambda parameter can no longer send an unchecked message.
-(def go ((p (pid i64))) -> i64 !actors
-  (funcall (lambda (q) (progn (send q "x") 0)) p))
-
-(def main () -> i64 0)

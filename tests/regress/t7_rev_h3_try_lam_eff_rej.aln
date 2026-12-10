@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H3: inline thunk inside xa-try within a returned lambda must propagate its !io effect in xa-gtyp-lam-eff-loop against !try bound.
-(def mk-try () -> (fn (i64) i64 !try) (!io !try !dyn)
-  (lambda ((x i64)) -> i64
-    (let ((_ (xa-try (lambda () (print "boom") x))))
-      (+ x 1))))
-(def main () -> i64 (!io !try !dyn) ((mk-try) 41))

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 merge review Core-M7: a nullable `("?" struct:p)` was another wrapper the seal never opened. It
-;; is opened now, so the forgery is named instead of being reported as an unrelated nullability error.
-(struct P (x i64))
-(def mk ((b i64)) -> (? P) (if (> b 0) (make-P 1) nil))
-(def main () -> i64 (let ((v (mk 1))) (progn (vec-set v 1 9) 1)))

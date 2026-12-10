@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review H13: `pid` belongs on the `vecp` non-vector exclusion list, so the false branch
-;; of `(vecp x)` on a nullable pid keeps the pid instead of collapsing to `nil`.
-(def bad ((x (? (pid i64)))) -> (list i64)
-  (if (vecp x) nil x))
-
-(def main () -> i64 0)

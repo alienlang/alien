@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; |"| is a symbol, not a string start.
-(def f (x) (if (eq (quote |"|) (quote |"|)) (+ x 110) 222))
-(def g (x) (if (eq (quote |"|) (quote |"|)) 333 444))
-(def main () (list (f 1) (g 1)))

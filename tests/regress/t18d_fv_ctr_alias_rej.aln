@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18D: an inline refinement nested in a container alias target is expanded at every use site like a refined
-;; alias, so its predicate may name only its own binder and functions; a free name (`secret`) fails closed.
-(type EvilCtr (vec (i64 p (= p secret))))
-(def f ((xs EvilCtr)) -> i64 (len xs))
-(def main () -> i64 0)

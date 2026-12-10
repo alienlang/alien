@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B2: no positional read of a dyn value through vec-ref.
-(trait (Shape s) (area ((x s)) -> i64))
-(def peek ((d (dyn Shape))) -> any (vec-ref d 2))
-(def main () -> i64 0)

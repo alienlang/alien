@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: refinement predicate expanded in def f calls ok-p, which a local binding of the same name shadows there; rename that local

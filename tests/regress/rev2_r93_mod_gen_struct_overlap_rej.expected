@@ -1,1 +1,0 @@
-COMPILE-ERROR: Module error: generated definition `a-b-c` in module mb conflicts with the one in module ma

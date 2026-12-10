@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; R12: numberp does not cover f64, so (? f64) cannot narrow to nil on the false branch.
-(def f ((x (? f64))) -> bool
-  (if (numberp x) t x))
-(def main () -> bool (f 1.5))

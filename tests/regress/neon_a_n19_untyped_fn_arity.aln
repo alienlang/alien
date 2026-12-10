@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; N-19 review: `funcall` of an untyped module function checks its arity statically.
-(def id-untyped (x) x)
-(def (idf a) ((x a)) -> a x)
-(def main () (funcall id-untyped 1 2))

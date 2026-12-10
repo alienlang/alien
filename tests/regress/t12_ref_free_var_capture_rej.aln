@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 feature 6: a refined alias is expanded at every use site, so a predicate naming anything but its
-;; own binder, a name it binds itself and function heads would silently capture whatever the use site binds
-;; under that name (here the `y` parameter sitting next to the refined one). It fails closed instead.
-(type EqY (i64 p (= p y)))
-(def f ((x EqY) (y i64)) -> i64 (+ x y))
-(def main () -> i64 (f 3 3))

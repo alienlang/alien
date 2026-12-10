@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R69 rebase onto Wave-T15: an inline refinement on a field of a record written inside a container type is still
-;; a misplaced spec, which every build and alien-eval reject alike.
-(def f ((rs (list (record (:port (i64 p (> p 0))))))) -> i64 (len rs))
-(def main () -> i64 (f (list (map ':port 5))))

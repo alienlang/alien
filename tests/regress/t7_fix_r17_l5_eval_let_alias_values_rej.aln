@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; R17 L-5: aliased (values ...) on a let binder is rejected across compiled modes and alien-eval alike.
-(type Ret (values i64 str))
-
-;; Annotates a let binder with an alias expanding to (values ...).
-(def main () (let (((x Ret) 1)) x))

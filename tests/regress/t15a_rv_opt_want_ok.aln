@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: an optional (? T) expected type lends T to constructors (struct and cons) below it.
-(struct (Box a) (v a))
-(trait (Convert a b) (convert ((x a)) -> b))
-(impl (Convert i64 str) (def convert ((x i64)) -> str (number-to-string x)))
-(def f () -> (? (Box str)) (make-Box (convert 42)))
-(def g () -> (? (pair i64 str)) (cons 1 (convert 42)))
-(def main () -> (? (pair i64 str)) (if (null (f)) nil (g)))

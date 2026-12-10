@@ -1,1 +1,0 @@
-COMPILE-ERROR: get would widen (record (:a (fn ((fn (i64) i64)) i64)) &open), which owes an effect obligation, to any

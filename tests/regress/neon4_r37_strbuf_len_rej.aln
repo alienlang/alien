@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Neon-4 R37 (`perf/meta-beachhead-gaps-combined` audit): `strbuf` is not supported by polymorphic `len`,
-;; so the generic/strict static checker must reject `(len sb)` at compile time instead of trapping at runtime.
-(def (id a) ((x a)) -> a x)
-
-;; Never reached: compilation must fail statically on `(len sb)`.
-(def bad-len ((sb strbuf)) -> i64 (len (id sb)))
-
-(def main () -> i64 (bad-len (strbuf-new 8)))

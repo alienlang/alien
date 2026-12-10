@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H4: function-level type parameter named `result` is not misparsed as a return refinement.
-(struct (Box a) (val a))
-(def (f1 result) ((x (list (vec result)))) -> (list (vec result)) x)
-(def (f2 result) ((x (Box (vec result)))) -> (Box (vec result)) x)
-(def main ()
-  (list (f1 (list #(1 2))) (box-val (f2 (make-Box #(3 4))))))

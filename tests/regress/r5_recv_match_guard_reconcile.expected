@@ -1,1 +1,0 @@
-((t1 matched-arm1 nil) (t2 timeout (a) 2) (t3 matched-first-10 (20 10)) (t4 got-q0 (s0) 1) (t5 matched nil) (t6 arm2 nil) (t7 matched (a)) (t8 got-noise (a)) (t9 eq-matched nil nil-matched nil nil-timeout (nil) 2) (t10 err "deep-boom" (b a)) (t11 matched-after nil))

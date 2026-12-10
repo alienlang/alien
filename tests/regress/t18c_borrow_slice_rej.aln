@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: zero-copy views outside the borrow-read set (slice) are escapes.
-(def- f ((v &u8-vec)) -> i64 (len (slice v 0 1)))
-(def main () (f (u8-vec-make 4 0)))

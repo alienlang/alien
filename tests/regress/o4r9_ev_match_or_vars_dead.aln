@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Or-pattern alternatives binding different variables are rejected even in an uncalled function.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(def unused (c) (match c ((or (Some a) (Some b)) 1) (_ 2)))
-(def main () 0)

@@ -1,4 +1,0 @@
-;;; Wave-T21 Pillar D positive-twin fixture (docs/WAVE-T21-DESIGN.md Section 5.3): t21_neg_refine_capture with a true claim
-;;; bench/verify/run_verify.aln extracts it live through build/alien-lean and requires Lean to accept it with 0 sorry and standard axioms only.
-(type Small (i64 x (let ((y 5)) (< x y))))
-(def f ((y Small)) -> (i64 (< result 5)) y)

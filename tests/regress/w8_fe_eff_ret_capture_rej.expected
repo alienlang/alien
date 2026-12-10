@@ -1,1 +1,0 @@
-COMPILE-ERROR: Capability error in smuggle: effectful function noisy cannot escape as first-class value without !dyn

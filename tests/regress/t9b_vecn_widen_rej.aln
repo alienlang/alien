@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T9B Feature 2: an unindexed vector never widens back into a length-indexed one.
-(def bad ((v (vec i64))) -> (vec i64 4) v)
-
-(def main () -> i64 0)

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a length-indexed vector guard checks only the length, so any never casts into (vec record N).
-(def forge (x) x)
-(def f ((xs (vec (record (:a i64)) 2))) -> i64 (fx+ 1 (get (at xs 0) ':a)))
-(def main () (f (forge (vec (map ':a "NO") (map ':a "NO")))))

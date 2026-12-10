@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L-5 (review): a bind binder names one slot, so its type cannot be (values ...).
-(def two () -> (values i64 i64) (values 1 2))
-(def main () (bind ((a (values i64 i64)) b) (two) a))

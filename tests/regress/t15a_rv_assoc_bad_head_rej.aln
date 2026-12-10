@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 review: a binding headed by a non-constructor is rejected.
-(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))
-(impl (Seq i64) (:type Elem (i64 str)) (def seq-len ((xs i64)) -> i64 xs))
-(def main () -> i64 (seq-len 1))

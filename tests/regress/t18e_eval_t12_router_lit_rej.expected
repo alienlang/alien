@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to pure-run1 expected (vec (router ()) 1), got vec

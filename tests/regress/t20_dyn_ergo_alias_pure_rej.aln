@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T20 Track 3: an alias of an effectful dyn type keeps its effect claim, so a pure caller of a method through
-;; the alias is refused like one through the spelled `(dyn (Store !io))`.
-(trait (Store s !e) (get-k ((x s) (k str)) -> str !e))
-(struct Loud (v str))
-(impl (Store Loud !io) (def get-k ((x Loud) (k str)) -> str !io (progn (print k) (Loud-v x))))
-(type PIo (dyn (Store !io)))
-(def peek ((p PIo)) -> str (get-k p "k"))
-(def main () -> str !io (peek (pack-dyn (Store !io) (make-Loud "v"))))

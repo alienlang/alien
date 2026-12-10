@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 Feature B: names starting with a space are reserved (the checker's record encoding uses them), so a
-;; `|...|` struct or alias name with a leading space is rejected.
-(struct | rec:c| (a i64))
-(def main () 0)

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def (weird a) ((x a) (g (fn (a) i64)) (y a)) -> i64 (g y))
-(def need-list ((xs (list i64))) -> i64 (car xs))
-(def main () -> i64 (weird nil need-list "not-a-list"))

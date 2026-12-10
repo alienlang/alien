@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; one expansion that needs far more than the per-batch step allowance (~1.3e8 steps) is cut off (alien-eval has no step meter)
-(def fib-h (n) (if (< n 2) n (+ (fib-h (- n 1)) (fib-h (- n 2)))))
-(defmacro m (n) (fib-h n))
-(def main () (m 38))

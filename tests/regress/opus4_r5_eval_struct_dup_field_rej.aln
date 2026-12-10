@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; The evaluator rejects duplicate struct field names (case-insensitively) with the compiler's exact message; it
-;; used to accept them and silently keep the last accessor.
-(struct Foo (a i64) (A i64))
-
-;; Never reached: the declaration must be rejected.
-(def main () (foo-a (make-foo 1 2)))

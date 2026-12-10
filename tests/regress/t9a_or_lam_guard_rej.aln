@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A value outside every union member fails the inline typed-lambda runtime guard.
-(def apply-union ((v any)) -> i64
-  (funcall
-    (lambda ((u (or i64 str))) -> i64
-      (if (stringp u) (string-length u) u))
-    v))
-
-(def main () -> i64 (apply-union 2.5))

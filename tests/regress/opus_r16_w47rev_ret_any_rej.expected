@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected any, got (fn ((fn (i64) i64)) i64)

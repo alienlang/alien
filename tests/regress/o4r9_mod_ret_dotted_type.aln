@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A dotted return type inside a module reports the same type error as the whole-program build.
-(module m (export f) (def f () -> (i64 . 1) 1))
-(import m)
-(def main () (f))

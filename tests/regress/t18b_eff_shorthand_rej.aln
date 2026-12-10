@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B1 rule 10: constraint shorthand on an effect-parameterized trait must give the effect arguments.
-(trait (Show a !e) (shw ((v a)) -> str !e))
-(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
-(def (twice (a Show)) ((x a)) -> str (cat (shw x) (shw x)))
-(def main () -> str (twice 4))

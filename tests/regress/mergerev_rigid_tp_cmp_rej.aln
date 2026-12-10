@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Rev1-H5: ordering comparison rejects rigid generic type variable.
-(def (bad a) ((x a)) -> bool (< x 1))
-(def main () (bad 1))

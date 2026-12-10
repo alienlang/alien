@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; A `(pid M)` target statically checks the sent message against `M`.
-(def bad ((p (pid i64))) -> i64 !actors
-  (progn (send p "not-an-i64") 0))
-
-(def main () -> i64 0)

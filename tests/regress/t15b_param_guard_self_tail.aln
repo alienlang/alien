@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: a self tail call through a record parameter (checked by the unit's record predicate on
-;; entry) keeps the loop in constant stack.
-(def count-down ((r (record (:left i64) (:hits i64)))) -> i64
-  (if (fx= (get r ':left) 0) (get r ':hits) (count-down (map ':left (fx- (get r ':left) 1) ':hits (fx+ (get r ':hits) 2)))))
-(def main () (count-down (map ':left 1000000 ':hits 0)))

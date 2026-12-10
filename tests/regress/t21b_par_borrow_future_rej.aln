@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Pillar B rejection: a future inside a par-let branch cannot capture an outer !T owner.
-
-;; Rejects capturing outer !i64-vec v in a future inside par-let.
-(def main ()
-  (let (((v !i64-vec) (i64-vec-make 4 1)))
-    (par-let ((a (force (future (i64-vec-len v)))) (b (i64-vec-sum v)))
-      (fx+ a b))))

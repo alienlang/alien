@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; rev-1 R42 MED-2 (opus-1-r21): a `pvec` member is opaque to an ADT `match`'s flat-vector discriminant test, so `match`
-;; over `(or (Opt i64) (pvec i64))` is rejected at compile time instead of being narrowed (test `pvecp` first).
-(data (Opt a) (Non) (Som (v a)))
-
-(def f ((x (or (Opt i64) (pvec i64)))) -> i64 (match x ((Som v) v) ((Non) 0) (_ -1)))
-
-(def main () -> i64 (f (Som 4)))

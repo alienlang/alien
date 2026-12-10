@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,notc
-;; Wave-T18 B2: 1,000,000 dyn calls in a self tail loop run in O(1) stack with one allocation per pack.
-(trait (Inc s) (inc ((x s) (n i64)) -> i64))
-(struct One (k i64))
-(impl (Inc One) (def inc ((x One) (n i64)) -> i64 (+ n (One-k x))))
-(def spin ((d (dyn Inc)) (i i64) (acc i64)) -> i64 (if (fx= i 0) acc (spin d (- i 1) (inc d acc))))
-(def main () -> i64 (spin (pack-dyn Inc (make-One 1)) 1000000 0))

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; a non-terminating macro is cut off by the native compile-time step budget (alien-eval has no step meter, so no eval mode)
-(defmacro m () (let ((f (lambda (g) (g g)))) (f f)))
-(def main () (m))

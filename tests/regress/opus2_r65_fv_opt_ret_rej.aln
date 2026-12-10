@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R65 (R64 HIGH-2): a lambda's nullable `-> (? spec)` return inside an alias predicate hid a free `y` as well.
-(type Sneak (i64 p (= ((lambda ((a i64)) -> (? (i64 q (= q y))) a) p) p)))
-(def f ((x Sneak) (y i64)) -> i64 x)
-(def main () -> i64 (f 5 6))

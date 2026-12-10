@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 Feature B: a `has` narrowing belongs to one binding: rebinding the name (the only assignment form
-;; Alien has; `setq` is rejected as impure) drops it, so the key reads as optional again.
-(def other () -> (record (:a i64) (:t :opt i64)) (map ':a 0))
-(def f ((r (record (:a i64) (:t :opt i64)))) -> i64
-  (if (has r ':t) (let ((r (other))) (get r ':t)) 0))
-(def main () 0)

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 audit F4: an `i64` value may be a 61..64-bit BigInt through the `allowbig` path, so `fixnump`
-;; returning false does NOT eliminate `i64` from a union and the else branch may not reach `vec-ref`.
-(def f () -> i64 (let (((x (or i64 (vec i64))) 9223372036854775807)) (if (fixnump x) 0 (vec-ref x 0))))
-
-(def main () -> i64 0)

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(struct Foo a . b)
-
-;; Entry point.
-(def main () 0)

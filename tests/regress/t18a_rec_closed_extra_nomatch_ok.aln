@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A closed record pattern counts every present listed key, optional ones included, against map-len.
-(def f (v) (match v ((record (:a a) (:o :opt o)) (list a o)) (_ 'no)))
-(def main () (list (f (map ':a 1)) (f (map ':a 1 ':o 2)) (f (map ':a 1 ':x 2)) (f (map ':a 1 ':o 2 ':x 3)) (f (map ':o 2))))

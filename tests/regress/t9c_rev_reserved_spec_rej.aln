@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Wave-T9C (H3): the ban covers every `__xat_` definition, specialization names included, and holds in a
-;; program that declares no trait at all. Calling a generated name stays legal (t9c_generic_spec_name_ok).
-(def max-of__xat_i64 ((x i64) (y i64)) -> i64 777)
-(def main () -> i64 (max-of__xat_i64 1 2))

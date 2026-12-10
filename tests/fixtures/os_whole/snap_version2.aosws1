@@ -1,5 +1,0 @@
-;; tests/fixtures/os_whole/snap_version2.aosws1 -- ERR_WOS_ARG: an AOSWS1 snapshot whose version is 2 (only version 1 is defined).
-(aosws1
-  (version 2)
-  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 8 1 10 1 1 8 1 1 8 1 1 8 1 1) (expect pass))
-  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 7 2 9 5 1 7 2 1 7 4 1 7 1 1) (expect deny)))

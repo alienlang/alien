@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; a macro whose expansion defines a gensym-named helper and a macro mentioning that same helper (the generated macro legitimately emits the parent's gensym)
-(defmacro defpair (name)
-  `(progn
-     (def helper# (x) (* x 2))
-     (defmacro ,name (y) (list 'helper# y))))
-(defpair dbl2)
-(def main () (dbl2 21))

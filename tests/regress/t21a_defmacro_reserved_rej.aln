@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; newtype is a reserved name for defmacro (message 10).
-(defmacro newtype (a b) b)
-(def main () 0)

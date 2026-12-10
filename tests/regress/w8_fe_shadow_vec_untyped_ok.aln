@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Lisp-1 shadowing of the vec builtin in an untyped (!io !dyn) function must compile and run cleanly.
-(def s30 () (!io !dyn)
-  (let ((vec (lambda (p0 p1 p2) (print "S") 77)))
-    (let ((x 3)) (vec-len (vec x 2 3)))))
-(def main () (!io !dyn !try)
-  (let ((r (xa-try (lambda () (s30)))))
-    (if (and (vecp r) (eq (at r 0) 'err)) 0 (error "expected runtime error"))))

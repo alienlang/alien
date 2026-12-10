@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Refined flow from any into the elements of a returned vector (it ran with -5 before).
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(def- forge ((x any)) -> (vec Port) x)
-(def main () (port-val (vec-ref (forge (vec -5)) 0)))

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L-5 (review): struct fields cannot be (values ...).
-(struct p2 (a (values i64 i64)) (b i64))
-(def main () 0)

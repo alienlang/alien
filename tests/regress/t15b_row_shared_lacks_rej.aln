@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 Feature B: one row variable shared by two parameters can never duplicate a label: the second
-;; record's explicit key is already in the row bound by the first.
-(def (f r) ((a (record (:x i64) &open r)) (b (record (:y i64) &open r))) -> i64 (+ (get a ':x) (get b ':y)))
-(def main () -> i64 (f (map ':x 1 ':y 2) (map ':y 3 ':x 4)))

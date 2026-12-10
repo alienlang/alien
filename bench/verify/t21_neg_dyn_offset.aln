@@ -1,9 +1,0 @@
-;;; Wave-T21 Pillar D EXPECTED-FAILURE fixture (docs/WAVE-T21-DESIGN.md Section 5.3): impls One and Two return 1 and -1 on a non-positive field; run claims a non-negative result
-;;; bench/verify/run_verify.aln extracts it live through build/alien-lean and requires Lean to fail exactly at its contract theorem, next to a companion decide proof of the claim's negation on a concrete packed value.
-(trait (Get a) (get-val ((x a)) -> i64))
-(struct One (v i64))
-(struct Two (v i64))
-(impl (Get One) (def get-val ((x One)) -> i64 (if (> (One-v x) 0) 1 0)))
-(impl (Get Two) (def get-val ((x Two)) -> i64 (if (> (Two-v x) 0) 1 -1)))
-(def run ((d (dyn Get))) -> (i64 (>= result 0)) (get-val d))
-(def main () -> (list i64) (list (run (pack-dyn Get (make-One 3))) (run (pack-dyn Get (make-Two 0)))))

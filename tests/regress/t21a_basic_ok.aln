@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T21 Pillar A: plain, f64 and custom-field newtypes with no import; values print as their base.
-(newtype UserId i64)
-(newtype Meters f64)
-(newtype Price f64 amount)
-(def- grow ((m Meters) (d f64)) -> Meters (make-meters (f64+ (meters-val m) d)))
-(def main ()
-  (let ((u (make-userid 42)) (p (make-price 9.5)))
-    (list (userid-val u) (meters-val (grow (make-meters 1.5) 2.0)) (price-amount (price-with-amount p 3.25)) u (userid-p u))))

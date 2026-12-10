@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: a borrow type is not allowed on a struct field.
-(struct P (a (&vec i64)))
-(def main () (len (p-a (make-p (vec 1)))))

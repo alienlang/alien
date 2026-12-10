@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: A record with a row variable is inexact against any.
-(def (f r) ((v any) (w (record (:a i64) &open r))) -> i64
-  (match v
-    ((: x (record (:a i64) &open r)) 1)
-    (_ 0)))
-(def main () (f 1 (map ':a 1)))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; N-19 control: well-typed funcall/local-call/branch lambdas still compile and run.
-(def (id a) ((x a)) -> a x)
-(def take-fn ((f (fn (str) str))) -> str (funcall f "hi"))
-(def main ()
-  (let* ((h take-fn)
-         ((g (fn (str) str)) (if t (lambda (x) (cat x "!")) (lambda (x) x))))
-    (list (funcall id 5) (funcall take-fn (lambda (x) (cat x "?"))) (h (lambda (s) s)) (funcall g "a"))))

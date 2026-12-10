@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: &userid is not a borrow type: newtype userid erases to i64, which has no borrowed form

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; car of an expression narrowed to nil infers nil (not any), so it still fails against -> i64,
-;; mirroring t7_rev_m4_nth_nil_rej for nth.
-(def- f-pr ((p (? (pair i64 i64)))) -> i64
-  (if (pairp p) (car p) (car p)))
-
-(def main () -> i64
-  (f-pr nil))

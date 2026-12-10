@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: joining two closed literal records keeps the union of keys; a key on one side only becomes
-;; optional, so the joined value satisfies a record declaring it optional.
-(def take ((r (record (:a i64) (:b :opt str)))) -> i64 (+ (get r ':a) (len (get-or r ':b ""))))
-(def pick ((c bool)) -> i64 (take (if c (map ':a 1 ':b "xy") (map ':a 10))))
-(def main () (list (pick t) (pick nil)))

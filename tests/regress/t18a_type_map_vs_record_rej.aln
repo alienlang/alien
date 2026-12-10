@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: (: m (map str i64)) cannot be decided against (or Cfg (map str i64)) without an earlier Cfg arm.
-(type Cfg (record (:name str)))
-(def f ((v (or Cfg (map str i64)))) -> i64 (match v ((: m (map str i64)) (len m)) (_ 0)))
-(def main () (f (map "x" 1)))

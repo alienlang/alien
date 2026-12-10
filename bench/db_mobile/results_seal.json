@@ -1,1 +1,0 @@
-{"bench":"db_mobile_seal_adme_v1","w4_rounds":516,"w4_wire_bytes":2097246,"w4_seal_ms":20.1,"w4_total_ms":187.3,"w5_man100_ms":32.8,"w5_seg1m_seal_ms":1.6,"w5_seg1m_seal_mbps":653.2,"w5_seg1m_open_ms":1.5,"w5_seg1m_open_mbps":677.1,"w5_chunk64k_100x_ms":1.5,"w5_chunk64k_mbps":4314.7}

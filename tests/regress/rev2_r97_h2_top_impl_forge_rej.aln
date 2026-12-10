@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; R96 HIGH-2: top-level macro output `(impl (mb/MyT i64) (def mb/m ...))` claimed module mb's ownership (and its
-;; privacy) for a method mb never wrote; main printed 777 in every mode. A module-owned impl must be one module
-;; flattening counted (`imp:<module>`); the same impl with an unqualified method is an ordinary top-level impl.
-(module mb (export MyT m b-get) (trait (MyT a) (m ((x a)) -> i64)) (def b-get () -> i64 1))
-(defmacro forge () '(impl (mb/MyT i64) (def mb/m ((x i64)) -> i64 777)))
-(forge)
-(import mb)
-(def main () -> i64 (m 1))

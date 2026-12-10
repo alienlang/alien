@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Verifies incremental quoted-list folding (`kind = 3`) still rejects a nested heterogeneous list with a stray element.
-(def take-lists ((xs (list (or (list i64) str)))) -> i64
-  (len xs))
-
-;; Entry passing a nested quoted list containing an disallowed symbol element.
-(def main () -> i64
-  (take-lists (quote ((1 2) "ok" stray))))

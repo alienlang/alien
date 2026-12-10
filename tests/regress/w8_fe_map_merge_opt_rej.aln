@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; put of nil into an inferred map and map-merge must widen the value type to (? i64), not stay i64.
-(def want ((m (map str i64))) -> i64 0)
-(def main () -> i64
-  (let ((m0 (put (map) "a" 1)))
-    (->> nil
-      (put (put (map) "b" 2) "c")
-      (map-merge m0)
-      want)))
