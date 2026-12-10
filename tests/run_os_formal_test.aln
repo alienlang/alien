@@ -50,7 +50,7 @@
 ;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).
 (def- aliennet-lean-modules () -> (list str)
   (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"
-        "OsNetTcpExtracted" "OsNetTcpSafety"))
+        "OsNetTcpExtracted" "OsNetTcpSafety" "OsNetFreestandingBridge"))
 
 ;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`
 ;; (tests/run_os_whole_access_test.aln, docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 2.3).
@@ -1287,7 +1287,7 @@
           (vec live "(if (fx>= st 0) (progn (ffi-state-set (at r 0)) st) st)")
           (vec "lib/os_service.aln" "((os-service-booted-p svc) (vec svc -6 \"\"))")
           (vec be "(list \"alien_wasm_reset\" nil nil nil (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-imp-rec)) (call-fn \"rt_wasm_reset_state\" mc)))")
-          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp)) (i64 0) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to zero mc) (xa-be-wasm-unwind-ffi-to zero mc) (xa-be-wasm-set-cstr-top zero) (else) (xa-be-wasm-restore-imp-rec mc) (end) (i32 0) (gset (xa-be-wasm-g-act))")
+          (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 80) (if 64) (i64 (xa-be-wasm-shadow-hi mc)) (gset (xa-be-wasm-g-ssp)) (i64 0) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to zero mc) (xa-be-wasm-unwind-ffi-to zero mc) (xa-be-wasm-set-cstr-top zero) (else) (xa-be-wasm-restore-imp-rec mc) (end) (xa-be-wasm-poison-busy-handles mc) (i32 0) (gset (xa-be-wasm-g-act))")
           (vec be "(gget (xa-be-wasm-g-imp-rec)) (op 167) (lset 0) (lget 0) (op 173) (gset (xa-be-wasm-g-ssp)) (lget 0) (mem 41 3 8) (gset (xa-be-wasm-g-fp)) (xa-be-wasm-unwind-arena-to (xa-obj-wasm-mem 41 3 16 rec) mc) (xa-be-wasm-unwind-ffi-to (xa-obj-wasm-mem 41 3 24 rec) mc) (xa-be-wasm-set-cstr-top (xa-obj-wasm-mem 41 3 32 rec))")
           (vec be "(xa-obj-wasm-i32-const (xa-be-wasm-tc-arena-depth)) (xa-obj-wasm-mem 41 3 0) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82) (xa-obj-wasm-if 64) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-i64-const 1) (xa-obj-wasm-call (xa-be-wasm-fidx \"rt_arena_unwind_to_depth\" mc))")
           (vec be "(xa-obj-wasm-i32-const (xa-be-wasm-tc-ffi-top)) (xa-obj-wasm-mem 41 3 0) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-op 82) (xa-obj-wasm-if 64) (xa-be-wasm-acc-append tgt) (xa-obj-wasm-call (xa-be-wasm-fidx \"rt_ffi_cleanup_unwind\" mc))"))))

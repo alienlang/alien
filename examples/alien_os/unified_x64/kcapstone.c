@@ -3226,7 +3226,13 @@ _Noreturn void capstone_boot_stage1(void) {
             kkeystore_run_v21_test(106ull, rel_svn);
 #endif
     }
-    if (rel_svn < g_floor_svn) boot_err("ERR_ROLLBACK", "svn_below_floor");
+    if (rel_svn < g_floor_svn) {
+        print("CAPSTONE_STAGE1_ROLLBACK");
+        kv("svn", rel_svn);
+        kv("floor", g_floor_svn);
+        print("\n");
+        boot_err("ERR_ROLLBACK", "svn_below_floor");
+    }
     u64 ba_args[18] = {
         n_valid, CAP_THR_RELEASE, 0, 0, 0,
         rel_kind, 1, rel_epoch, CAP_TRUST_EPOCH,
