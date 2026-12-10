@@ -8,7 +8,7 @@
 
 # The Alien Stack
 
-**Our mission is to unlock extreme performance and efficiency across the software ecosystem while improving correctness and trust.**
+**Our mission is to unlock extreme performance and efficiency across the software ecosystem while improving verifiability and trust.**
 
 Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, browser, ML, analytics, and operating systems.
 Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code rendered in their favorite syntax (see [examples](docs/rendered)).
