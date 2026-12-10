@@ -17,6 +17,9 @@
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.nodes_ns :as nns)
 (import audio_rt.nodes_vad :as nvad)
+(import audio_rt.nodes_rnn_vad :as nrv)
+(import audio_rt.nodes_spatial :as nsp)
+(import audio_rt.nodes_studio :as nst)
 
 ;; Unwrap lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
@@ -98,6 +101,11 @@
          (m5 (emit-studio-module out-dir model "ns_48k" (nns/w8-ns-program 48000 2 nil)))
          (m6 (emit-studio-module out-dir model "vad_48k" (nvad/w7-vad-program 48000 2 nil)))
          (m7 (emit-studio-module out-dir model "aec_dual" (kw5/w9-aec 16000 nil)))
+         (m8 (emit-studio-module out-dir model "rnn_vad" (nrv/w7-rnn-vad-program 48000 nil)))
+         (m9 (emit-studio-module out-dir model "binaural_hrtf" (nsp/binaural-hrtf-program 48000 24 1 nil)))
+         (m10 (emit-studio-module out-dir model "pitch_shift" (nsp/pitch-shift-program 48000 2 nil)))
+         (m11 (emit-studio-module out-dir model "multiband_comp3" (nst/multiband-comp3-program 48000 nil)))
+         (m12 (emit-studio-module out-dir model "chorus" (nst/chorus-program 48000 nil)))
          (a1 (copy-asset "examples/audio_rt/studio/web/index.html" out-dir "index.html"))
          (a2 (copy-asset "examples/audio_rt/studio/web/studio.css" out-dir "studio.css"))
          (a3 (copy-asset "examples/audio_rt/studio/web/studio_app.mjs" out-dir "studio_app.mjs"))
@@ -105,10 +113,11 @@
          (a5 (copy-asset "ext/audio_rt/web/adsp_processor.mjs" out-dir "adsp_processor.mjs"))
          (a6 (copy-asset "ext/audio_rt/web/adsp_ring.mjs" out-dir "adsp_ring.mjs"))
          (manifest (cat "{\n  \"schema\": \"alien.audio_rt.studio.v1\",\n"
-                        "  \"modules\": {\n    " (join-str (list m1 m2 m3 m4 m5 m6 m7) ",\n    " "") "\n  },\n"
+                        "  \"modules\": {\n    "
+                        (join-str (list m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11 m12) ",\n    " "") "\n  },\n"
                         "  \"assets\": {\n    " (join-str (list a1 a2 a3 a4 a5 a6) ",\n    " "") "\n  }\n}\n"))
          (_wm (write-file (sh/path-join out-dir "studio_manifest.json") manifest)))
-    (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (7 audited wasm32 SIMD128 modules)"))
+    (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (12 audited wasm32 SIMD128 modules)"))
     0))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
