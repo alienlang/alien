@@ -3613,7 +3613,8 @@
     (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/OsNetTcpExtracted.lean" "lib/os_net_tcp_access.aln"
          (rv-os-net-tcp-access-roots))
     (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)
-    (vec "ExtractedOsNetFreestanding" 'proof "bench/verify/os/extract/ExtractedOsNetFreestanding.lean" nil nil)
+    (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
+         "lib/os_net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
@@ -10151,6 +10152,20 @@
            (let ((rd (rv-read-nonlink-file regen)))
              (if (car rd) (cons 'ok (cdr rd))
                (cons 'err (cat mod ": cannot read the regenerated prelude: " (cdr rd))))))))
+      ((equal (at entry 4) "os-net-freestanding")
+       (let* ((runner (sh/path-join root "build/alien-run"))
+              (ext (sh/path-join root "tools/os_unified_extract.aln"))
+              (src-p (sh/path-join root (at entry 3)))
+              (cn-p (sh/path-join root "examples/alien_os/unified_x64/capstone_net_leaves.aln"))
+              (r (sh/exec-timeout tsecs nil
+                   (list runner "--lib-dir" (sh/path-join root "lib") ext
+                         "--os-net-freestanding" "--src" src-p
+                         "--capstone-net-src" cn-p "--out" regen) "")))
+         (if (not (fx= (at r 0) 0))
+           (cons 'err (cat mod ": os_unified_extract --os-net-freestanding failed: " (at r 1) (at r 2)))
+           (let ((rd (rv-read-nonlink-file regen)))
+             (if (car rd) (cons 'ok (cdr rd))
+               (cons 'err (cat mod ": cannot read the regenerated freestanding module: " (cdr rd))))))))
       ((not (sh/file-p alien)) (cons 'err (cat mod ": build/alien is missing (run make all) for the provenance check")))
       (t
        (let ((src (rv-crypto-source root entry work-dir))

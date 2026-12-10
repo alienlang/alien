@@ -45,8 +45,8 @@
     os-net-http1-codec-build-request os-net-http1-codec-build-request-t1-tls
     ;; Pure incremental response parser
     os-net-http1-codec-resp-new os-net-http1-codec-resp-feed
-    os-net-http1-codec-resp-feed-with os-net-http1-codec-resp-eof
-    os-net-http1-codec-parse-all)
+    os-net-http1-codec-resp-feed-t1-tls os-net-http1-codec-resp-feed-with
+    os-net-http1-codec-resp-eof os-net-http1-codec-parse-all)
 
   (import os_net_abi :as abi)
   (import os_net_url :as url)
@@ -810,13 +810,16 @@
              (step-chunk-loop cp rem 0 (len rem))))
           ((http/BodyCloseDelimited) (step-close (parser-with-close base-p 0 nil) rem))))))
 
-  ;; Handle one parsed head (1xx informational or final head).
+  ;; Handle one parsed head (1xx informational or final head) under explicit head-opts.
   (def- handle-parsed-head ((p Http1CodecParser) (ver str) (st i64)
                             (hdrs (list (pair str str))) (framing http/HttpBodyFraming)
-                            (cons-b i64) (rem str)
+                            (cons-b i64) (rem str) (opts http/HttpOpts)
+                            (t1-tls-caps bool)
                             (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
     (let ((rxf2 (fx+ (http1codecparser-rx-framing p) cons-b)))
       (cond
+        ((and t1-tls-caps (fx> cons-b (T1-TLS-HTTP1-HEAD-MAX-BYTES)))
+         (CodecError "ERR_LIMIT" (abi/NetErrReset)))
         ((not (validate-response-head-p ver st hdrs cons-b))
          (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
         ((fx> rxf2 (HTTP1-RX-FRAMING-MAX-BYTES))
@@ -825,25 +828,31 @@
          (let ((ic2 (fx+ (http1codecparser-info-count p) 1)))
            (if (or (fx= st 101) (fx> ic2 (HTTP1-MAX-INFO-RESPONSES)))
              (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
-             (step-head (parser-with-head p ic2 rxf2 rem) cand-fn))))
+             (step-head (parser-with-head p ic2 rxf2 rem) opts t1-tls-caps cand-fn))))
         (t
          (let* ((cl-val (match framing ((http/BodyFixed cl) cl) (_ -1)))
                 (hd (abi/make-netresponsehead st hdrs cl-val)))
-           (enter-body-phase p hd framing (length hdrs) cons-b rxf2 rem cand-fn))))))
+           (if (and t1-tls-caps (not (os-net-http1-codec-resp-head-t1-tls-ok-p hd)))
+             (CodecError "ERR_LIMIT" (abi/NetErrReset))
+             (enter-body-phase p hd framing (length hdrs) cons-b rxf2 rem cand-fn)))))))
 
-  ;; Parse buffered response head bytes (using http-parse-response-for-head-opts ONLY for HEAD requests).
-  (def- step-head ((p Http1CodecParser) (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
-    (let ((buf (http1codecparser-head-buf p)) (opts (os-net-http1-codec-head-opts)))
+  ;; Parse buffered response head bytes under explicit HttpOpts (using http-parse-response-for-head-opts
+  ;; ONLY for HEAD requests). Enforces max-head-bytes immediately on incomplete buffers.
+  (def- step-head ((p Http1CodecParser) (opts http/HttpOpts) (t1-tls-caps bool)
+                   (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
+    (let* ((buf (http1codecparser-head-buf p))
+           (max-hb (if t1-tls-caps (T1-TLS-HTTP1-HEAD-MAX-BYTES) (HTTP1-HEAD-MAX-BYTES)))
+           (err-code (if t1-tls-caps "ERR_LIMIT" "ERR_NET_PROTO")))
       (cond
         ((fx= (len buf) 0) (CodecNeedMore p))
         ((http1codecparser-is-head-req p)
          (match (http/http-parse-response-for-head-opts buf opts)
-           ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+           ((res/Err _) (CodecError err-code (abi/NetErrReset)))
            ((res/Ok out)
             (match out
               ((http/Incomplete _)
-               (if (fx> (len buf) (HTTP1-HEAD-MAX-BYTES))
-                 (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
+               (if (fx> (len buf) max-hb)
+                 (CodecError err-code (abi/NetErrReset))
                  (CodecNeedMore p)))
               ((http/Complete resp)
                (let* ((cb (http/httpresponse-consumed-bytes resp))
@@ -851,15 +860,15 @@
                  (handle-parsed-head p (http/httpresponse-version resp)
                                      (http/httpresponse-status resp)
                                      (http/httpresponse-headers resp)
-                                     (http/BodyNone) cb rem cand-fn)))))))
+                                     (http/BodyNone) cb rem opts t1-tls-caps cand-fn)))))))
         (t
          (match (http/http-parse-response-head-opts buf opts)
-           ((res/Err _) (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))
+           ((res/Err _) (CodecError err-code (abi/NetErrReset)))
            ((res/Ok out)
             (match out
               ((http/Incomplete _)
-               (if (fx> (len buf) (HTTP1-HEAD-MAX-BYTES))
-                 (CodecError "ERR_NET_PROTO" (abi/NetErrReset))
+               (if (fx> (len buf) max-hb)
+                 (CodecError err-code (abi/NetErrReset))
                  (CodecNeedMore p)))
               ((http/Complete rhead)
                (let* ((cb (http/httpresponsehead-consumed-bytes rhead))
@@ -867,7 +876,8 @@
                  (handle-parsed-head p (http/httpresponsehead-version rhead)
                                      (http/httpresponsehead-status rhead)
                                      (http/httpresponsehead-headers rhead)
-                                     (http/httpresponsehead-framing rhead) cb rem cand-fn))))))))))
+                                     (http/httpresponsehead-framing rhead) cb rem opts t1-tls-caps
+                                     cand-fn))))))))))
 
   ;; Create a fresh incremental HTTP/1.1 codec response parser.
   (def os-net-http1-codec-resp-new ((is-head-req bool) (is-flow bool) (is-tls bool)
@@ -875,29 +885,48 @@
     (make-http1codecparser is-head-req is-flow is-tls max-resp-bytes (PHASE-HEAD)
                            0 0 "" nil nil 0 0 nil nil "" 0 0 0 (HTTP1-OPTS-MAX-HEADER-BYTES) 0 0 0))
 
-  ;; Feed incoming wire bytes into the codec parser with an explicit pure redirect-candidate predicate.
-  (def os-net-http1-codec-resp-feed-with ((p Http1CodecParser) (chunk str)
-                                          (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
+  ;; Internal feed implementation parameterized by HttpOpts and T1-TLS early-cap mode.
+  (def- resp-feed-core ((p Http1CodecParser) (chunk str) (opts http/HttpOpts) (t1-tls-caps bool)
+                        (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
     (if (fx= (len chunk) 0)
       (CodecNeedMore p)
       (let ((ph (http1codecparser-phase p)))
         (cond
           ((fx= ph (PHASE-HEAD))
-           (let ((nbuf (if (fx= (len (http1codecparser-head-buf p)) 0)
-                         chunk
-                         (cat (http1codecparser-head-buf p) chunk))))
-             (step-head (parser-with-head p (http1codecparser-info-count p)
-                                          (http1codecparser-rx-framing p) nbuf)
-                        cand-fn)))
+           (let* ((old (http1codecparser-head-buf p))
+                  (tot (fx+ (len old) (len chunk)))
+                  (hdr-end (if t1-tls-caps
+                             (string-find (if (fx= (len old) 0) chunk (cat old chunk)) "\r\n\r\n" 0)
+                             0)))
+             ;; Reject oversized T1-TLS head immediately without buffering past 4,096 B.
+             (if (and t1-tls-caps
+                      (or (and (fx< hdr-end 0) (fx> tot (T1-TLS-HTTP1-HEAD-MAX-BYTES)))
+                          (and (fx>= hdr-end 0) (fx> (fx+ hdr-end 4) (T1-TLS-HTTP1-HEAD-MAX-BYTES)))))
+               (CodecError "ERR_LIMIT" (abi/NetErrReset))
+               (let ((nbuf (if (fx= (len old) 0) chunk (cat old chunk))))
+                 (step-head (parser-with-head p (http1codecparser-info-count p)
+                                              (http1codecparser-rx-framing p) nbuf)
+                            opts t1-tls-caps cand-fn)))))
           ((fx= ph (PHASE-FIXED)) (step-fixed p chunk))
           ((fx= ph (PHASE-CLOSE)) (step-close p chunk))
           ((or (fx= ph (PHASE-CHUNK-SIZE)) (fx= ph (PHASE-CHUNK-DATA)) (fx= ph (PHASE-CHUNK-TRAILERS)))
            (step-chunk-loop p chunk 0 (len chunk)))
           (t (CodecError "ERR_NET_PROTO" (abi/NetErrReset)))))))
 
-  ;; Feed incoming wire bytes into the codec parser with redirect candidacy disabled (T1-TLS / non-redirect).
+  ;; Feed incoming wire bytes into the codec parser with an explicit pure redirect-candidate predicate.
+  (def os-net-http1-codec-resp-feed-with ((p Http1CodecParser) (chunk str)
+                                          (cand-fn (fn (abi/NetResponseHead) bool))) -> Http1CodecStep
+    (resp-feed-core p chunk (os-net-http1-codec-head-opts) nil cand-fn))
+
+  ;; Feed incoming wire bytes into the codec parser with redirect candidacy disabled.
   (def os-net-http1-codec-resp-feed ((p Http1CodecParser) (chunk str)) -> Http1CodecStep
     (os-net-http1-codec-resp-feed-with p chunk (lambda ((_hd abi/NetResponseHead)) -> bool nil)))
+
+  ;; Feed incoming wire bytes into the codec parser enforcing pinned T1-TLS head caps
+  ;; (4,096 B head, 32 fields, 512 B line) during parsing without buffering oversized heads.
+  (def os-net-http1-codec-resp-feed-t1-tls ((p Http1CodecParser) (chunk str)) -> Http1CodecStep
+    (resp-feed-core p chunk (os-net-http1-codec-t1-tls-head-opts) t
+                    (lambda ((_hd abi/NetResponseHead)) -> bool nil)))
 
   ;; Signal transport EOF to the codec parser; TLS close-delimited requires authenticated close_notify.
   (def os-net-http1-codec-resp-eof ((p Http1CodecParser) (close-notify bool)) -> Http1CodecStep
