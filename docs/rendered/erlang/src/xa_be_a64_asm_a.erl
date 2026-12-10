@@ -2101,7 +2101,11 @@ xa_be_a64_peep_pair_copy16(Xs, X17Ok) ->
                                 true -> al_div(Dlo, 8);
                                 false -> 999
                             end,
-                            case ((Sq >= -64) andalso (Sq =< 63) andalso (Dq >= -64) andalso (Dq =< 63)) of
+                            case ((Sq >= -64) andalso
+                                (Sq =< 63) andalso
+                                (Dq >= -64) andalso
+                                (Dq =< 63) andalso
+                                ((not (al_nth(3, M1) =:= 28)) orelse (Dlo >= 232))) of
                                 true ->
                                     Lr0 = case al_truthy(Sfwd) of
                                         true -> 16;
@@ -2458,7 +2462,7 @@ xa_be_a64_peep_fpinit_find(Xs, Off, Fuel, WrittenM, PrefRev) ->
             end
     end.
 
-%% Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+%% Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 %% `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 % local
 xa_be_a64_peep_fold_dead_fp_init(Xs, Acc) ->
@@ -2496,7 +2500,7 @@ xa_be_a64_peep_fold_dead_fp_init(Xs, Acc) ->
                     Q = al_nth(4, Ins),
                     O1 = al_wrap((Q * 8)),
                     O2 = al_wrap((O1 + 8)),
-                    H1 = case ((Rt1 =:= 16) andalso (not (O1 =:= -8))) of
+                    H1 = case ((Rt1 =:= 16) andalso (O1 < -8)) of
                         true -> xa_be_a64_peep_fpinit_find(R1, O1, 16, #{}, nil);
                         false -> nil
                     end,
@@ -2508,7 +2512,7 @@ xa_be_a64_peep_fold_dead_fp_init(Xs, Acc) ->
                         true -> R1;
                         false -> al_cdr(H1)
                     end,
-                    H2 = case ((Rt2 =:= 16) andalso (not (O2 =:= -8))) of
+                    H2 = case ((Rt2 =:= 16) andalso (O2 < -8)) of
                         true -> xa_be_a64_peep_fpinit_find(R1a, O2, 16, #{}, nil);
                         false -> nil
                     end,

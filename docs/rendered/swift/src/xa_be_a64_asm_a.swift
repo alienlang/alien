@@ -2140,7 +2140,7 @@ private func xaBeA64PeepPairCopy16(_ xs: Any?, _ x17Ok: Any?) -> Any? {
                 let dlo = (dfwd != nil ? d0 : d1)
                 let sq = ((slo % 8) == 0 ? slo / 8 : 999)
                 let dq = ((dlo % 8) == 0 ? dlo / 8 : 999)
-                if (sq >= -64 && sq <= 63 && dq >= -64 && dq <= 63) {
+                if (sq >= -64 && sq <= 63 && dq >= -64 && dq <= 63 && (!(nth(3, m1) == 28) || dlo >= 232)) {
                     let lr0 = (sfwd != nil ? 16 : 17)
                     let lr1 = (sfwd != nil ? 17 : 16)
                     let sr0 = (dfwd != nil ? 16 : 17)
@@ -2389,7 +2389,7 @@ private func xaBeA64PeepFpinitFind(_ xs: Any?, _ off: Any?, _ fuel: Any?, _ writ
     }
 }
 
-/// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+/// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 /// `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 private func xaBeA64PeepFoldDeadFpInit(_ xs: Any?, _ acc: Any?) -> Any? {
     if xs == nil {
@@ -2424,10 +2424,10 @@ private func xaBeA64PeepFoldDeadFpInit(_ xs: Any?, _ acc: Any?) -> Any? {
             let q = nth(4, ins)
             let o1 = q * 8
             let o2 = o1 + 8
-            let h1 = ((rt1 == 16 && !(o1 == -8)) ? xaBeA64PeepFpinitFind(r1, o1, 16, [:], nil) : nil)
+            let h1 = ((rt1 == 16 && o1 < -8) ? xaBeA64PeepFpinitFind(r1, o1, 16, [:], nil) : nil)
             let rt1n = (h1 == nil ? rt1 : h1.0)
             let r1a = (h1 == nil ? r1 : h1.1)
-            let h2 = ((rt2 == 16 && !(o2 == -8)) ? xaBeA64PeepFpinitFind(r1a, o2, 16, [:], nil) : nil)
+            let h2 = ((rt2 == 16 && o2 < -8) ? xaBeA64PeepFpinitFind(r1a, o2, 16, [:], nil) : nil)
             let rt2n = (h2 == nil ? rt2 : h2.0)
             let r1b = (h2 == nil ? r1a : h2.1)
             if (h1 == nil && h2 == nil) {

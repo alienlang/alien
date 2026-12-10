@@ -2056,7 +2056,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return nullptr;
       }
     }();
-    if (al_is_null(cop) || (!(al_nth(int64_t{2}, ins) < int64_t{31}))) {
+    if (al_is_null(cop) ||
+      (!(al_nth(int64_t{1}, ins) < int64_t{31})) ||
+      (!(al_nth(int64_t{2}, ins) < int64_t{31}))) {
       return nullptr;
     } else {
       const auto d = al_nth(int64_t{1}, ins);
@@ -2709,6 +2711,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     AlMap{},
     nullptr
   );
+  const auto ir_c16 = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+    nullptr
+  );
+  const auto ir_ov = xa_be_a64_peep_pair_ldst(
+    xa_be_a64_parse_ir("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+    nullptr
+  );
+  const auto ir_blr = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"));
+  const auto ir_blx = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"));
+  const auto ir_ctu = xa_be_a64_peep_dedup_traps(xa_be_a64_parse_ir("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"));
   return al_and(
     xa_be_a64_ir_has_exact_op_p(
       ir_jtb,
@@ -2787,7 +2800,51 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                                                                   return al_and(
                                                                     xa_be_a64_ir_has_op_p(ir_nil_ref1, al_sym("tbnz")),
                                                                     [&]() -> AlVal {
-                                                                      return xa_be_a64_ir_has_op_p(ir_nil_ref2, al_sym("cmp-i"));
+                                                                      return al_and(
+                                                                        xa_be_a64_ir_has_op_p(ir_nil_ref2, al_sym("cmp-i")),
+                                                                        [&]() -> AlVal {
+                                                                          return al_and(
+                                                                            (!(al_truthy(xa_be_a64_ir_has_op_p(ir_c16, al_sym("stp-off"))))),
+                                                                            [&]() -> AlVal {
+                                                                              return al_and(
+                                                                                xa_be_a64_ir_has_exact_op_p(
+                                                                                  ir_ov,
+                                                                                  al_list(al_sym("stp-off"), int64_t{16}, int64_t{16}, int64_t{29}, int64_t{-4})
+                                                                                ),
+                                                                                [&]() -> AlVal {
+                                                                                  return al_and(
+                                                                                    xa_be_a64_ir_has_exact_op_p(ir_blr, al_list(al_sym("lbl"), int64_t{11})),
+                                                                                    [&]() -> AlVal {
+                                                                                      return al_and(
+                                                                                        xa_be_a64_ir_has_exact_op_p(ir_blx, al_list(al_sym("lbl"), int64_t{11})),
+                                                                                        [&]() -> AlVal {
+                                                                                          return al_and(
+                                                                                            xa_be_a64_ir_has_exact_op_p(ir_ctu, al_list(al_sym("lbl"), int64_t{11})),
+                                                                                            [&]() -> AlVal {
+                                                                                              return (al_is_null(xa_be_a64_peep_fold_csel_op(
+                                                                                                  sexp(al_sym("add-i"), int64_t{31}, int64_t{0}, int64_t{1}),
+                                                                                                  sexp(al_sym("csel"), int64_t{1}, int64_t{31}, int64_t{2}, "eq")
+                                                                                                )) &&
+                                                                                                al_is_null(xa_be_a64_peep_fold_csel_op(
+                                                                                                  sexp(al_sym("neg-r"), int64_t{31}, int64_t{0}),
+                                                                                                  sexp(al_sym("csel"), int64_t{1}, int64_t{31}, int64_t{2}, "eq")
+                                                                                                )) &&
+                                                                                                al_is_null(xa_be_a64_peep_fold_csel_op(
+                                                                                                  sexp(al_sym("mvn-r"), int64_t{31}, int64_t{0}),
+                                                                                                  sexp(al_sym("csel"), int64_t{1}, int64_t{2}, int64_t{31}, "eq")
+                                                                                                )));
+                                                                                            }
+                                                                                          );
+                                                                                        }
+                                                                                      );
+                                                                                    }
+                                                                                  );
+                                                                                }
+                                                                              );
+                                                                            }
+                                                                          );
+                                                                        }
+                                                                      );
                                                                     }
                                                                   );
                                                                 }
