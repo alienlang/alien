@@ -24,13 +24,18 @@ while [ "$#" -gt 0 ]; do
             MINOS="$2"
             shift 2
             ;;
+        --macos-min)
+            [ "$#" -ge 2 ] || { printf "build_xcframework: --macos-min requires a value\n" >&2; exit 2; }
+            MACOS_MIN="$2"
+            shift 2
+            ;;
         --out)
             [ "$#" -ge 2 ] || { printf "build_xcframework: --out requires a value\n" >&2; exit 2; }
             OUT_XCF="$2"
             shift 2
             ;;
         -h|--help)
-            printf "Usage: %s [--profile core|search|full] [--minos 17.0] [--out path/Name.xcframework]\n" "$0"
+            printf "Usage: %s [--profile core|search|full] [--minos 17.0] [--macos-min 14.0] [--out path/Name.xcframework]\n" "$0"
             exit 0
             ;;
         *)
@@ -50,6 +55,10 @@ esac
 
 if [[ ! "$MINOS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
     printf "build_xcframework: invalid --minos '%s' (expected numeric version such as 17.0)\n" "$MINOS" >&2
+    exit 2
+fi
+if [[ ! "$MACOS_MIN" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    printf "build_xcframework: invalid --macos-min '%s' (expected numeric version such as 14.0)\n" "$MACOS_MIN" >&2
     exit 2
 fi
 
@@ -110,14 +119,15 @@ build_slice() {
     local SLICE_NAME="$1"
     local ALIEN_TARGET="$2"
     local APPLE_SDK="$3"
-    local MIN_FLAG="$4"
+    local SLICE_MINOS="$4"
+    local MIN_FLAG="$5"
 
     local SLICE_DIR="$WORK_DIR/$SLICE_NAME"
     mkdir -p -- "$SLICE_DIR"
 
     "$ALIEN_BIN" \
         --target "$ALIEN_TARGET" \
-        --minos "$MINOS" \
+        --minos "$SLICE_MINOS" \
         --strict-types \
         --strict-c-abi \
         -O2 \
@@ -151,9 +161,9 @@ build_slice() {
         "$SLICE_DIR/adm_apple_hooks.o"
 }
 
-build_slice "ios-arm64" "aarch64-apple-ios" "iphoneos" "-miphoneos-version-min=$MINOS"
-build_slice "ios-arm64-sim" "aarch64-apple-ios-sim" "iphonesimulator" "-mios-simulator-version-min=$MINOS"
-build_slice "macos-arm64" "aarch64-apple-darwin" "macosx" "-mmacosx-version-min=$MACOS_MIN"
+build_slice "ios-arm64" "aarch64-apple-ios" "iphoneos" "$MINOS" "-miphoneos-version-min=$MINOS"
+build_slice "ios-arm64-sim" "aarch64-apple-ios-sim" "iphonesimulator" "$MINOS" "-mios-simulator-version-min=$MINOS"
+build_slice "macos-arm64" "aarch64-apple-darwin" "macosx" "$MACOS_MIN" "-mmacosx-version-min=$MACOS_MIN"
 
 HEADERS_DIR="$WORK_DIR/headers"
 mkdir -p -- "$HEADERS_DIR"
