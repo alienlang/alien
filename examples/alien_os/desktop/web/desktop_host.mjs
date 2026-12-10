@@ -1,5 +1,5 @@
 // examples/alien_os/desktop/web/desktop_host.mjs -- Audited T3-Wasm Host Shim (TCB).
-// Zero innerHTML/outerHTML/insertAdjacentHTML; <= 900 LOC; form-factor agnostic (mobile + desktop);
+// Zero innerHTML/outerHTML/insertAdjacentHTML; <= 960 LOC; form-factor agnostic (mobile + desktop);
 // usable in real browsers AND headless Node v24. Coordinates kernel boot/RPC bridge, W1 presentation
 // gate, TCB overlays, certified TC1 Workers, AlienBrowser TabPolicy, WM maximize/snap & Telemetry HUD.
 
@@ -13,7 +13,7 @@ import {
   handleCanvasPointerForShim, handleRoutedKeyForShim,
 } from './desktop_wm_input.mjs';
 import {
-  OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob,
+  OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob, sha256HexBrowser,
   createFilesEntryViaBridge, saveFileEditViaBridge, deleteFilesEntryViaBridge, exportCurrentPngViaBridge,
   decodeFilesTilesViaBridge, captureCameraSnapshotViaBridge, playSpeakerChimeViaBridge,
   ensureCertifiedWorkerViaBridge, refreshViaWorkerViaBridge,
@@ -28,7 +28,12 @@ export {
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
+const HEX64_RE = /^[0-9a-f]{64}$/;
 const VALID_FRAME_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']);
+
+export function isLoopbackHostname(hostname) {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '[::1]';
+}
 
 const APP_META = {
   'alien-files': { dom: 3, workerKey: 'alien_files', label: 'AlienFiles' },
@@ -213,8 +218,10 @@ export class DesktopHostShim {
     this.decoderPool = new DecoderPoolController(2);
     this.worklet = new WorkletCreditController(1, UI_PCM_WORKLET_CREDITS);
     this.opfs = new OpfsPhotoStore({ readOnly: this.framedRo });
-    this.manifest = null; this.workers = new Map(); this.workerMeta = new Map();
+    this.manifest = opts.manifest || null; this.workers = new Map(); this.workerMeta = new Map();
     this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
+    this._workerScriptBytes = null; this._workerScriptSha256 = '';
+    this._workletScriptBytes = null; this._workletScriptSha256 = '';
     this.destroyed = false; this.authEpoch = 0;
     this.workerRpcTimeoutMs = isSafeInt(opts.workerRpcTimeoutMs) && opts.workerRpcTimeoutMs > 0 ? opts.workerRpcTimeoutMs : 4000;
     this.appWindows = new Map(); this.savedWindowGeoms = new Map();
@@ -315,13 +322,13 @@ export class DesktopHostShim {
     this.workers.clear(); this.workerMeta.clear();
     if (this.decoderPool.activeJobId !== 0 && this.decoderPool.abortJob(this.decoderPool.activeJobId)) this.decoderPool.onRetiringSettled();
   }
-  async initBrowserExtras() {
+  async initBrowserExtras(preloadedManifest = null) {
     if (this.framedRo) this.opfs.setReadOnly(true);
     else await this.opfs.init();
+    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; return; }
+    if (this.manifest && typeof this.manifest === 'object') return;
     if (typeof fetch === 'function' && typeof window !== 'undefined') {
-      for (const path of ['./desktop_manifest.json', './manifest.json']) {
-        try { const resp = await fetch(path); if (resp.ok) { this.manifest = await resp.json(); return; } } catch (_) {}
-      }
+      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); } } catch (_) {}
     }
   }
 
@@ -332,7 +339,9 @@ export class DesktopHostShim {
   playSpeakerChime(freqHz = 660, durationMs = 140) { return playSpeakerChimeViaBridge(this, freqHz, durationMs, () => this.#authorityGen); }
   createFilesEntry(rawName, content = '') { return createFilesEntryViaBridge(this, rawName, content); }
   saveSelectedFileEdit(newContent, targetIdOrName) { return saveFileEditViaBridge(this, newContent, targetIdOrName); }
-  deleteFilesEntry(idxOrId) { return deleteFilesEntryViaBridge(this, idxOrId); }
+  deleteFilesEntry(target) { return deleteFilesEntryViaBridge(this, target); }
+  deleteFilesEntryByIndex(idx) { return deleteFilesEntryViaBridge(this, { index: idx }); }
+  deleteFilesEntryById(id) { return deleteFilesEntryViaBridge(this, { id }); }
   exportCurrentPng() { return exportCurrentPngViaBridge(this); }
   maximizeWindow(sid) { return maximizeWindowForShim(this, sid); }
   restoreWindow(sid) { return restoreWindowForShim(this, sid); }
@@ -526,10 +535,19 @@ export class DesktopHostShim {
     this.filesInputActive = false; this.filesEditActive = true; this.filesEditDraft = String(item.content || '');
     this._refreshAppFrame('alien-files'); return { ok: true, item };
   }
-  openFileInPic(idxOrId) {
+  openFileInPicByIndex(idx) { return this.openFileInPic({ index: idx }); }
+  openFileInPicById(id) { return this.openFileInPic({ id }); }
+  openFileInPic(target) {
     if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
     const items = this.opfs.list();
-    const item = typeof idxOrId === 'string' ? items.find((x) => x.name === idxOrId) : (items.find((x) => x.id === idxOrId) || items[idxOrId ?? this.selectedFileIdx]);
+    let item = null;
+    if (target === undefined) item = items[this.selectedFileIdx] || null;
+    else if (target && typeof target === 'object') {
+      if (Object.prototype.hasOwnProperty.call(target, 'id')) item = isSafeInt(target.id) ? (items.find((x) => x.id === target.id) || null) : null;
+      else if (Object.prototype.hasOwnProperty.call(target, 'index')) item = (isSafeInt(target.index) && target.index >= 0 && target.index < items.length) ? items[target.index] : null;
+      else if (Object.prototype.hasOwnProperty.call(target, 'name')) item = items.find((x) => x.name === String(target.name || '')) || null;
+    } else if (typeof target === 'string') item = items.find((x) => x.name === target) || null;
+    else if (typeof target === 'number') item = isSafeInt(target) ? (items.find((x) => x.id === target) || null) : null;
     if (!item || !String(item.name || '').toLowerCase().endsWith('.png')) return { ok: false, code: 'ERR_ARG', detail: 'Open in Pic requires a .png file' };
     this.picSelectedItemId = item.id; this.photoGranted = item.name;
     const lr = this.launchApp('alien-pic'); this._refreshAppFrame('alien-pic');
@@ -751,6 +769,43 @@ export class DesktopHostShim {
   }
 }
 
+// Fail-closed browser boot: fetch & validate desktop_manifest.json, verify alien_os_desktop.wasm SHA-256
+// BEFORE WebAssembly.compile/instantiate, then boot and verify boot.aosd1_digest against manifest.
+export async function bootVerifiedDesktop({ fetchFn = globalThis.fetch, kernelFactory = WasmDesktopKernel.fromBytes, shimOpts = {}, w = 512, h = 300, nowMs } = {}) {
+  if (typeof fetchFn !== 'function') throw new Error('ERR_STATE: fetch is required for verified desktop boot');
+  const mResp = await fetchFn('./desktop_manifest.json');
+  if (!mResp || !mResp.ok) throw new Error('ERR_CORRUPT: failed to fetch desktop_manifest.json');
+  const manifest = await mResp.json();
+  if (!manifest || typeof manifest !== 'object') throw new Error('ERR_CORRUPT: malformed desktop_manifest.json');
+  const kCid = manifest.kernel?.cid;
+  if (typeof kCid !== 'string' || !HEX64_RE.test(kCid)) throw new Error('ERR_CORRUPT: invalid manifest kernel.cid');
+  if (manifest.kernel?.file !== undefined && manifest.kernel.file !== 'alien_os_desktop.wasm') {
+    throw new Error('ERR_CORRUPT: unexpected manifest kernel.file');
+  }
+  const a1 = manifest.aosd1_sha256, a2 = manifest.aosd1_digest;
+  if (a1 !== undefined && (typeof a1 !== 'string' || !HEX64_RE.test(a1))) throw new Error('ERR_CORRUPT: invalid manifest aosd1_sha256');
+  if (a2 !== undefined && (typeof a2 !== 'string' || !HEX64_RE.test(a2))) throw new Error('ERR_CORRUPT: invalid manifest aosd1_digest');
+  if (a1 && a2 && a1 !== a2) throw new Error('ERR_CORRUPT: manifest aosd1_sha256/aosd1_digest mismatch');
+  const expectedAos = a1 || a2;
+  if (!expectedAos) throw new Error('ERR_CORRUPT: missing manifest aosd1 digest');
+
+  const wResp = await fetchFn('./alien_os_desktop.wasm');
+  if (!wResp || !wResp.ok) throw new Error('ERR_CORRUPT: failed to fetch alien_os_desktop.wasm');
+  const bytes = new Uint8Array(await wResp.arrayBuffer());
+  const actualCid = await sha256HexBrowser(bytes);
+  if (actualCid !== kCid) throw new Error('ERR_CORRUPT: alien_os_desktop.wasm SHA-256 mismatch');
+
+  const kernel = await kernelFactory(bytes);
+  const shim = new DesktopHostShim(kernel, { ...shimOpts, manifest });
+  await shim.initBrowserExtras(manifest);
+  const boot = shim.bootDesktop(w, h, nowMs);
+  if (!boot || !boot.ok || boot.aosd1_digest !== expectedAos) {
+    shim.haltTrap('ERR_CORRUPT: aosd1_digest mismatch');
+    throw new Error('ERR_CORRUPT: kernel boot aosd1_digest mismatch');
+  }
+  return { manifest, kernel, shim, boot };
+}
+
 // Auto-boot when loaded directly in a browser page (not when imported by Node tests).
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   window.addEventListener('DOMContentLoaded', async () => {
@@ -780,40 +835,43 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return { ...v, qualified: qualifyView(v) };
     };
     try {
-      const bytes = new Uint8Array(await (await fetch('./alien_os_desktop.wasm')).arrayBuffer());
-      const kernel = await WasmDesktopKernel.fromBytes(bytes);
-      const shim = new DesktopHostShim(kernel, {
-        framedRo, canvas, measureView: measureLiveView,
-        onStatusChange: (txt) => { if (statusEl) statusEl.textContent = txt; },
-        onCameraChange: (live) => { if (btnCamera) { btnCamera.textContent = live ? 'Stop Cam' : 'Camera'; btnCamera.classList.toggle('ctrl-btn-live', Boolean(live)); } },
-        onTelemetryChange: (snap) => {
-          if (hudEl) { hudEl.hidden = !snap.visible; hudEl.textContent = snap.visible ? snap.text : ''; }
-          if (btnStats) { btnStats.setAttribute('aria-pressed', snap.visible ? 'true' : 'false'); btnStats.classList.toggle('ctrl-btn-accent', snap.visible); }
+      const d0 = computeStageDims();
+      const { kernel, shim, boot } = await bootVerifiedDesktop({
+        fetchFn: fetch,
+        kernelFactory: WasmDesktopKernel.fromBytes,
+        w: d0.cw, h: d0.ch,
+        shimOpts: {
+          framedRo, canvas, measureView: measureLiveView,
+          onStatusChange: (txt) => { if (statusEl) statusEl.textContent = txt; },
+          onCameraChange: (live) => { if (btnCamera) { btnCamera.textContent = live ? 'Stop Cam' : 'Camera'; btnCamera.classList.toggle('ctrl-btn-live', Boolean(live)); } },
+          onTelemetryChange: (snap) => {
+            if (hudEl) { hudEl.hidden = !snap.visible; hudEl.textContent = snap.visible ? snap.text : ''; }
+            if (btnStats) { btnStats.setAttribute('aria-pressed', snap.visible ? 'true' : 'false'); btnStats.classList.toggle('ctrl-btn-accent', snap.visible); }
+          },
         },
       });
-      await shim.initBrowserExtras();
-      const d0 = computeStageDims();
-      const boot = shim.bootDesktop(d0.cw, d0.ch);
       shim.startTickTimer(500);
       shim.input.measureView(measureLiveView());
-      const handle = {
-        getBoot: () => boot, getFramedRo: () => shim.framedRo, getLocked: () => shim.locked,
-        getFrameClass: () => shim.gate.permittedClass, getViewEpoch: () => shim.input.viewEpoch,
-        getViewQualified: () => measureLiveView().qualified, getDroppedUntrusted: () => shim.input.droppedUntrusted,
-        getInputEvents: () => shim.input.events.slice(), getStatus: () => kernel.execHostCtrl({ op: 'host_status' }),
-        getWindows: () => shim.getWindows(), getWorkers: () => Object.fromEntries(shim.workerMeta.entries()),
-        getOpfsBackend: () => shim.opfs.backend, getFilesList: () => shim.opfs.list(), getPicGallery: () => shim.getPicGallery(),
-        getLastExportedPng: () => shim.lastExportedPng ? { ...shim.lastExportedPng, bytes: undefined, blob: undefined } : null,
-        getBrowserUrl: () => shim.browserUrl, getBrowserState: () => shim.getBrowserState(),
-        getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
-        getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
-      };
-      if (new URLSearchParams(window.location.search).get('test_harness') === '1') {
-        handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
-        handle.recompose = (w, h, opts) => shim.recomposeViewport(w, h, opts);
-        handle.haltTrap = (reason) => shim.haltTrap(reason);
+      if (isLoopbackHostname(window.location.hostname)) {
+        const handle = {
+          getBoot: () => boot, getFramedRo: () => shim.framedRo, getLocked: () => shim.locked,
+          getFrameClass: () => shim.gate.permittedClass, getViewEpoch: () => shim.input.viewEpoch,
+          getViewQualified: () => measureLiveView().qualified, getDroppedUntrusted: () => shim.input.droppedUntrusted,
+          getInputEvents: () => shim.input.events.slice(), getStatus: () => kernel.execHostCtrl({ op: 'host_status' }),
+          getWindows: () => shim.getWindows(), getWorkers: () => Object.fromEntries(shim.workerMeta.entries()),
+          getOpfsBackend: () => shim.opfs.backend, getFilesList: () => shim.opfs.list(), getPicGallery: () => shim.getPicGallery(),
+          getLastExportedPng: () => shim.lastExportedPng ? { ...shim.lastExportedPng, bytes: undefined, blob: undefined } : null,
+          getBrowserUrl: () => shim.browserUrl, getBrowserState: () => shim.getBrowserState(),
+          getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap ? { ...shim.lastSnap, pngBytes: undefined } : null,
+          getTelemetry: () => shim.getTelemetrySnapshot(), getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
+        };
+        if (new URLSearchParams(window.location.search).get('test_harness') === '1') {
+          handle.unlockFixture = (pass) => shim.unlockWithFixture(pass);
+          handle.recompose = (w, h, opts) => shim.recomposeViewport(w, h, opts);
+          handle.haltTrap = (reason) => shim.haltTrap(reason);
+        }
+        window.__ALIEN_DESKTOP_HOST__ = Object.freeze(handle);
       }
-      window.__ALIEN_DESKTOP_HOST__ = Object.freeze(handle);
 
       const bindTrusted = (id, fn) => {
         const el = byId(id);
@@ -882,6 +940,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       window.addEventListener('pagehide', () => shim.destroy());
       window.addEventListener('beforeunload', () => shim.destroy());
     } catch (err) {
+      if (statusEl) statusEl.textContent = 'Boot error (fail-closed)';
       const ctx = canvas.getContext('2d');
       if (ctx) { ctx.fillStyle = '#1c1010'; ctx.fillRect(0, 0, canvas.width || 390, canvas.height || 300); ctx.fillStyle = '#f85149'; ctx.font = '14px monospace'; ctx.fillText(`Boot error: ${String(err?.message || err).slice(0, 64)}`, 16, 40); }
     }
