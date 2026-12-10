@@ -32,6 +32,7 @@
     TabFetchTicket make-tabfetchticket tabfetchticket-p
     tabfetchticket-ticket-id tabfetchticket-boot-id tabfetchticket-tab-slot tabfetchticket-tab-gen
     tabfetchticket-nav-token-str tabfetchticket-origin-str tabfetchticket-resource-kind
+    tabfetchticket-tab-initiated
     tabfetchticket-net-cap-slot tabfetchticket-net-cap-slot-epoch tabfetchticket-grant-durable
     tabfetchticket-grant-max-redirects tabfetchticket-dispatch-id tabfetchticket-dispatch-claimed
     tabfetchticket-net-handle tabfetchticket-url tabfetchticket-method tabfetchticket-headers
@@ -41,6 +42,7 @@
     tabfetchticket-terminal-status tabfetchticket-terminal-code tabfetchticket-cause-origin
     tabfetchticket-terminal-peer-derived tabfetchticket-broker-receipt-reserved
     tabfetchticket-staged-bytes tabfetchticket-drain-zero-since-ms tabfetchticket-acked
+    tabfetchticket-credit-held
     TabFetchTable make-tabfetchtable tabfetchtable-p
     tabfetchtable-boot-id tabfetchtable-next-ticket-id tabfetchtable-next-dispatch-id
     tabfetchtable-tickets tabfetchtable-inflight-total tabfetchtable-inflight-per-slot
@@ -62,12 +64,13 @@
     map-browser-err-to-abi map-url-err-caller map-url-err-peer-location
     ;; Header scrub, wire synthesis & CORS response filtering
     tab-header-restricted-p tab-check-caller-headers tab-build-wire-headers
-    tab-cors-check-response tab-filter-response-headers
+    tab-cors-check-response tab-filter-response-headers tab-extract-single-location
     ;; 24+4072 B IPC record framing
     tab-encode-ipc-frame tab-decode-ipc-frame tab-chunk-ipc-frames
     ;; TabFetchTable lifecycle, admission, K13 redirect continuation & reconciliation
     tab-table-new tab-table-get-ticket tab-table-put-ticket
-    tab-ticket-record-terminal tab-ticket-mark-cancelled tab-ticket-bind-handle
+    tab-ticket-record-terminal tab-ticket-record-pre-dispatch-err
+    tab-ticket-mark-cancelled tab-ticket-bind-handle
     tab-ticket-on-no-handle-final tab-ticket-on-close-retired tab-ticket-ack
     tab-ticket-set-staged tab-ticket-set-drain-since tab-poll-stale-outcome
     os-net-tab-fetch-begin os-net-tab-fetch-redirect os-net-tab-reconcile)
@@ -164,6 +167,7 @@
     (nav-token-str str)
     (origin-str str)
     (resource-kind i64)
+    (tab-initiated bool)
     (net-cap-slot i64)
     (net-cap-slot-epoch i64)
     (grant-durable bool)
@@ -191,7 +195,8 @@
     (broker-receipt-reserved bool)
     (staged-bytes i64)
     (drain-zero-since-ms i64)
-    (acked bool))
+    (acked bool)
+    (credit-held bool))
 
   ;; Authoritative bounded per-tab fetch table with monotonic IDs and idempotent dispatch tracking.
   (struct TabFetchTable
@@ -314,6 +319,7 @@
   (def map-browser-err-to-abi ((err str)) -> str
     (cond
       ((starts-with-p err "ERR_STALE") "ERR_STALE")
+      ((starts-with-p err "ERR_STATE") "ERR_STATE")
       ((starts-with-p err "ERR_ARG") "ERR_ARG")
       ((starts-with-p err "ERR_LIMIT") "ERR_LIMIT")
       ((starts-with-p err "ERR_QUOTA") "ERR_QUOTA")
@@ -487,8 +493,8 @@
              (keep (cond
                      ((forbidden-resp-hdr-p lc) nil)
                      ((and is-redir (equal lc "location")) nil)
-                     (same-orig t)
                      ((equal lc "location") (str-mem-p "location" exposed))
+                     (same-orig t)
                      ((cors-safe-resp-hdr-p lc) t)
                      ((str-mem-p lc exposed) t)
                      ((and has-star (not cred-incl)) t)
@@ -571,19 +577,22 @@
                  tab-gen)
                payload)))))))
 
-  ;; Decode and validate a 24+4072 B IPC record frame.
+  ;; Decode and validate a 24+4072 B IPC record frame (rejects negative/overflow tid and tab_gen).
   (def tab-decode-ipc-frame ((raw str)) -> (res/Result TabIpcFrame str)
     (let ((n (len raw)))
       (if (or (fx< n (IPC-RECORD-HDR-BYTES)) (fx> n (IPC-RECORD-MAX-BYTES)))
         (res/Err "ERR_SIZE")
-        (let* ((tid (read-u64-le raw 0))
+        (let* ((tid-hi-ovf (or (not (fx= (byte raw 7) 0)) (fx>= (byte raw 6) 16)))
+               (tgen-neg (not (fx= (fxand (byte raw 23) 128) 0)))
+               (tid (read-u64-le raw 0))
                (seq (read-u32-le raw 8))
                (kind (byte raw 12))
                (flags (byte raw 13))
                (plen (read-u16-le raw 14))
                (tgen (read-u64-le raw 16)))
           (cond
-            ((or (fx< tid 1) (fx> tid (ACC-MAX-ID))) (res/Err "ERR_ARG"))
+            ((or tid-hi-ovf (fx< tid 1) (fx> tid (ACC-MAX-ID))) (res/Err "ERR_ARG"))
+            ((or tgen-neg (fx< tgen 0)) (res/Err "ERR_ARG"))
             ((or (fx< kind (REC-KIND-HEAD-PART)) (fx> kind (REC-KIND-ERR))) (res/Err "ERR_ARG"))
             ((not (fx= (fxand flags 254) 0)) (res/Err "ERR_ARG"))
             ((or (fx> plen (IPC-RECORD-MAX-PAYLOAD))
@@ -591,9 +600,10 @@
              (res/Err "ERR_SIZE"))
             (t (res/Ok (make-tabipcframe tid seq kind flags plen tgen (sub raw 24 n)))))))))
 
-  ;; Chunk data into bounded <= 4072 B payload IPC records starting at seq-start.
+  ;; Chunk data into bounded <= 4072 B payload IPC records starting at seq-start; propagates encode errors.
   (def- chunk-ipc-loop ((tid i64) (seq i64) (kind i64) (tgen i64) (data str)
-                        (off i64) (n i64) (final bool) (acc (list str))) -> (pair (list str) i64)
+                        (off i64) (n i64) (final bool) (acc (list str)))
+      -> (res/Result (pair (list str) i64) str)
     (let* ((rem (fx- n off))
            (take (if (fx> rem (IPC-RECORD-MAX-PAYLOAD)) (IPC-RECORD-MAX-PAYLOAD) rem))
            (next-off (fx+ off take))
@@ -601,17 +611,17 @@
            (fl (if (and last? final) 1 0))
            (chunk (sub data off next-off)))
       (match (tab-encode-ipc-frame tid seq kind fl tgen chunk)
-        ((res/Err _) (cons (reverse acc) seq))
+        ((res/Err e) (res/Err e))
         ((res/Ok fr)
          (let ((acc1 (cons fr acc))
                (seq1 (fx+ seq 1)))
            (if last?
-             (cons (reverse acc1) seq1)
+             (res/Ok (cons (reverse acc1) seq1))
              (chunk-ipc-loop tid seq1 kind tgen data next-off n final acc1)))))))
 
-  ;; Split payload bytes into one or more 4096 B IPC records; returns (frames . next-seq).
+  ;; Split payload bytes into one or more 4096 B IPC records; returns Ok (frames . next-seq) or Err.
   (def tab-chunk-ipc-frames ((ticket-id i64) (seq-start i64) (kind i64) (tab-gen i64)
-                             (data str) (final bool)) -> (pair (list str) i64)
+                             (data str) (final bool)) -> (res/Result (pair (list str) i64) str)
     (chunk-ipc-loop ticket-id seq-start kind tab-gen data 0 (len data) final nil))
 
   ;; ---------------------------------------------------------------------------
@@ -635,56 +645,107 @@
       (tabfetchtable-inflight-total tbl) (tabfetchtable-inflight-per-slot tbl)
       (tabfetchtable-completed-dispatches tbl)))
 
-  ;; Rebuild ticket with updated terminal status, code, and cause-based terminal-peer-derived flag.
+  ;; Compact ticket lifecycle updater preserving immutable identity, URL/method/CORS fields.
+  (def- tkt-set-state ((tkt TabFetchTicket) (claimed bool) (h (? cli/NetHandle)) (canc bool)
+                       (tst i64) (tcode str) (cause i64) (peer-drv bool) (rec-res bool)
+                       (staged i64) (drain-ms i64) (acked bool) (cred-held bool)) -> TabFetchTicket
+    (make-tabfetchticket
+      (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt) (tabfetchticket-tab-slot tkt)
+      (tabfetchticket-tab-gen tkt) (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
+      (tabfetchticket-resource-kind tkt) (tabfetchticket-tab-initiated tkt)
+      (tabfetchticket-net-cap-slot tkt) (tabfetchticket-net-cap-slot-epoch tkt)
+      (tabfetchticket-grant-durable tkt) (tabfetchticket-grant-max-redirects tkt)
+      (tabfetchticket-dispatch-id tkt) claimed h (tabfetchticket-url tkt)
+      (tabfetchticket-method tkt) (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
+      (tabfetchticket-has-body tkt) canc (tabfetchticket-hop-count tkt)
+      (tabfetchticket-max-hops tkt) (tabfetchticket-cross-origin-stripped tkt)
+      (tabfetchticket-fetch-mode tkt) (tabfetchticket-credentials-mode tkt)
+      (tabfetchticket-effective-cors-origin tkt) (tabfetchticket-tainted-null tkt)
+      tst tcode cause peer-drv rec-res staged drain-ms acked cred-held))
+
+  ;; True when ticket has no broker dispatch in flight, no bound handle, and no reserved receipt.
+  (def- tkt-idle-p ((tkt TabFetchTicket)) -> bool
+    (and (null (tabfetchticket-net-handle tkt))
+         (not (tabfetchticket-broker-receipt-reserved tkt))
+         (not (tabfetchticket-dispatch-claimed tkt))))
+
+  ;; Release ticket's inflight credit AT MOST ONCE (guarded by credit-held) and optionally delete tombstone.
+  (def- release-credit-once ((tbl TabFetchTable) (tkt TabFetchTicket) (delete? bool)
+                             (comp-did i64)) -> TabFetchTable
+    (let* ((tid (tabfetchticket-ticket-id tkt))
+           (slot (tabfetchticket-tab-slot tkt))
+           (held (tabfetchticket-credit-held tkt))
+           (tot0 (tabfetchtable-inflight-total tbl))
+           (tot1 (if (and held (fx> tot0 0)) (fx- tot0 1) tot0))
+           (ps0 (tabfetchtable-inflight-per-slot tbl))
+           (sc0 (get-or ps0 slot 0))
+           (ps1 (if held (put ps0 slot (if (fx> sc0 0) (fx- sc0 1) 0)) ps0))
+           (cd0 (tabfetchtable-completed-dispatches tbl))
+           (cd1 (if (fx> comp-did 0) (put cd0 comp-did t) cd0))
+           (tkt1 (tkt-set-state tkt (tabfetchticket-dispatch-claimed tkt)
+                   (tabfetchticket-net-handle tkt) (tabfetchticket-cancelled tkt)
+                   (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+                   (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+                   (tabfetchticket-broker-receipt-reserved tkt) (tabfetchticket-staged-bytes tkt)
+                   (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt) nil))
+           (tkts1 (if delete?
+                    (del (tabfetchtable-tickets tbl) tid)
+                    (put (tabfetchtable-tickets tbl) tid tkt1))))
+      (make-tabfetchtable
+        (tabfetchtable-boot-id tbl) (tabfetchtable-next-ticket-id tbl)
+        (tabfetchtable-next-dispatch-id tbl) tkts1 tot1 ps1 cd1)))
+
+  ;; Record terminal status if ticket is still ACTIVE (never overwrites an existing terminal).
+  ;; Releases inflight credit once if no broker dispatch/handle/receipt remains active.
   (def tab-ticket-record-terminal ((tbl TabFetchTable) (tid i64) (status i64)
                                    (code str) (cause-origin i64)) -> TabFetchTable
     (let ((tkt (tab-table-get-ticket tbl tid)))
-      (if (null tkt)
+      (if (or (null tkt) (not (fx= (tabfetchticket-terminal-status tkt) (TERM-ACTIVE))))
         tbl
-        (let ((peer-drv (fx= cause-origin (CAUSE-POST-DISPATCH-PEER))))
-          (tab-table-put-ticket tbl
-            (make-tabfetchticket
-              (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-              (tabfetchticket-tab-slot tkt) (tabfetchticket-tab-gen tkt)
-              (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-              (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-              (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-              (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-              (tabfetchticket-dispatch-claimed tkt) (tabfetchticket-net-handle tkt)
-              (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-              (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-              (tabfetchticket-has-body tkt) (tabfetchticket-cancelled tkt)
-              (tabfetchticket-hop-count tkt) (tabfetchticket-max-hops tkt)
-              (tabfetchticket-cross-origin-stripped tkt) (tabfetchticket-fetch-mode tkt)
-              (tabfetchticket-credentials-mode tkt) (tabfetchticket-effective-cors-origin tkt)
-              (tabfetchticket-tainted-null tkt) status code cause-origin peer-drv
-              (tabfetchticket-broker-receipt-reserved tkt) (tabfetchticket-staged-bytes tkt)
-              (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt)))))))
+        (let* ((peer-drv (fx= cause-origin (CAUSE-POST-DISPATCH-PEER)))
+               (tkt1 (tkt-set-state tkt (tabfetchticket-dispatch-claimed tkt)
+                       (tabfetchticket-net-handle tkt) (tabfetchticket-cancelled tkt)
+                       status code cause-origin peer-drv
+                       (tabfetchticket-broker-receipt-reserved tkt)
+                       (tabfetchticket-staged-bytes tkt)
+                       (tabfetchticket-drain-zero-since-ms tkt)
+                       (tabfetchticket-acked tkt) (tabfetchticket-credit-held tkt)))
+               (tbl1 (tab-table-put-ticket tbl tkt1)))
+          (if (tkt-idle-p tkt1)
+            (release-credit-once tbl1 tkt1 (or (tabfetchticket-cancelled tkt1) (tabfetchticket-acked tkt1)) 0)
+            tbl1)))))
 
-  ;; Mark a ticket cancelled and discard its staged backlog (retaining tombstone & inflight credit).
+  ;; Record a PRE-DISPATCH-LOCAL terminal error (no broker dispatch in flight), releasing credit once
+  ;; while retaining the ticket until acknowledged so direct poll can observe the error.
+  (def tab-ticket-record-pre-dispatch-err ((tbl TabFetchTable) (tid i64) (status i64)
+                                           (code str)) -> TabFetchTable
+    (let ((tkt (tab-table-get-ticket tbl tid)))
+      (if (or (null tkt) (not (fx= (tabfetchticket-terminal-status tkt) (TERM-ACTIVE))))
+        tbl
+        (let* ((tkt1 (tkt-set-state tkt nil nil (tabfetchticket-cancelled tkt)
+                       status code (CAUSE-PRE-DISPATCH-LOCAL) nil nil 0
+                       (tabfetchticket-drain-zero-since-ms tkt)
+                       (tabfetchticket-acked tkt) (tabfetchticket-credit-held tkt)))
+               (tbl1 (tab-table-put-ticket tbl tkt1)))
+          (release-credit-once tbl1 tkt1 (tabfetchticket-cancelled tkt1) 0)))))
+
+  ;; Mark a ticket cancelled and discard its staged backlog. If no broker dispatch/handle/receipt
+  ;; is active, releases inflight credit immediately and removes the tombstone.
   (def tab-ticket-mark-cancelled ((tbl TabFetchTable) (tid i64)) -> TabFetchTable
     (let ((tkt (tab-table-get-ticket tbl tid)))
       (if (null tkt)
         tbl
-        (tab-table-put-ticket tbl
-          (make-tabfetchticket
-            (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-            (tabfetchticket-tab-slot tkt) (tabfetchticket-tab-gen tkt)
-            (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-            (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-            (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-            (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-            (tabfetchticket-dispatch-claimed tkt) (tabfetchticket-net-handle tkt)
-            (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-            (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-            (tabfetchticket-has-body tkt) t (tabfetchticket-hop-count tkt)
-            (tabfetchticket-max-hops tkt) (tabfetchticket-cross-origin-stripped tkt)
-            (tabfetchticket-fetch-mode tkt) (tabfetchticket-credentials-mode tkt)
-            (tabfetchticket-effective-cors-origin tkt) (tabfetchticket-tainted-null tkt)
-            (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
-            (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
-            (tabfetchticket-broker-receipt-reserved tkt) 0
-            (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt))))))
+        (let* ((tkt1 (tkt-set-state tkt (tabfetchticket-dispatch-claimed tkt)
+                       (tabfetchticket-net-handle tkt) t
+                       (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+                       (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+                       (tabfetchticket-broker-receipt-reserved tkt) 0
+                       (tabfetchticket-drain-zero-since-ms tkt)
+                       (tabfetchticket-acked tkt) (tabfetchticket-credit-held tkt)))
+               (tbl1 (tab-table-put-ticket tbl tkt1)))
+          (if (tkt-idle-p tkt1)
+            (release-credit-once tbl1 tkt1 t 0)
+            tbl1)))))
 
   ;; Update staged byte count on ticket tid.
   (def tab-ticket-set-staged ((tbl TabFetchTable) (tid i64) (staged i64)) -> TabFetchTable
@@ -692,24 +753,13 @@
       (if (null tkt)
         tbl
         (tab-table-put-ticket tbl
-          (make-tabfetchticket
-            (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-            (tabfetchticket-tab-slot tkt) (tabfetchticket-tab-gen tkt)
-            (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-            (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-            (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-            (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-            (tabfetchticket-dispatch-claimed tkt) (tabfetchticket-net-handle tkt)
-            (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-            (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-            (tabfetchticket-has-body tkt) (tabfetchticket-cancelled tkt)
-            (tabfetchticket-hop-count tkt) (tabfetchticket-max-hops tkt)
-            (tabfetchticket-cross-origin-stripped tkt) (tabfetchticket-fetch-mode tkt)
-            (tabfetchticket-credentials-mode tkt) (tabfetchticket-effective-cors-origin tkt)
-            (tabfetchticket-tainted-null tkt) (tabfetchticket-terminal-status tkt)
-            (tabfetchticket-terminal-code tkt) (tabfetchticket-cause-origin tkt)
-            (tabfetchticket-terminal-peer-derived tkt) (tabfetchticket-broker-receipt-reserved tkt)
-            staged (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt))))))
+          (tkt-set-state tkt (tabfetchticket-dispatch-claimed tkt)
+            (tabfetchticket-net-handle tkt) (tabfetchticket-cancelled tkt)
+            (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+            (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+            (tabfetchticket-broker-receipt-reserved tkt) staged
+            (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt)
+            (tabfetchticket-credit-held tkt))))))
 
   ;; Update zero-progress drain start timestamp on ticket tid (0 clears timer).
   (def tab-ticket-set-drain-since ((tbl TabFetchTable) (tid i64) (since-ms i64)) -> TabFetchTable
@@ -717,149 +767,110 @@
       (if (null tkt)
         tbl
         (tab-table-put-ticket tbl
-          (make-tabfetchticket
-            (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-            (tabfetchticket-tab-slot tkt) (tabfetchticket-tab-gen tkt)
-            (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-            (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-            (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-            (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-            (tabfetchticket-dispatch-claimed tkt) (tabfetchticket-net-handle tkt)
-            (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-            (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-            (tabfetchticket-has-body tkt) (tabfetchticket-cancelled tkt)
-            (tabfetchticket-hop-count tkt) (tabfetchticket-max-hops tkt)
-            (tabfetchticket-cross-origin-stripped tkt) (tabfetchticket-fetch-mode tkt)
-            (tabfetchticket-credentials-mode tkt) (tabfetchticket-effective-cors-origin tkt)
-            (tabfetchticket-tainted-null tkt) (tabfetchticket-terminal-status tkt)
-            (tabfetchticket-terminal-code tkt) (tabfetchticket-cause-origin tkt)
-            (tabfetchticket-terminal-peer-derived tkt) (tabfetchticket-broker-receipt-reserved tkt)
-            (tabfetchticket-staged-bytes tkt) since-ms (tabfetchticket-acked tkt))))))
+          (tkt-set-state tkt (tabfetchticket-dispatch-claimed tkt)
+            (tabfetchticket-net-handle tkt) (tabfetchticket-cancelled tkt)
+            (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+            (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+            (tabfetchticket-broker-receipt-reserved tkt) (tabfetchticket-staged-bytes tkt)
+            since-ms (tabfetchticket-acked tkt) (tabfetchticket-credit-held tkt))))))
 
-  ;; Bind broker-installed NetHandle to ticket tid; if already cancelled while in flight,
-  ;; immediately emit NetReqCloseRetire(h, deadline-ms) while keeping tombstone pinned until CloseRetired.
-  (def tab-ticket-bind-handle ((tbl TabFetchTable) (tid i64) (h cli/NetHandle)
+  ;; Bind broker-installed NetHandle to ticket tid strictly for its current active dispatch-id;
+  ;; if missing, mismatched, or already cancelled, immediately emits NetReqCloseRetire(h, deadline-ms).
+  (def tab-ticket-bind-handle ((tbl TabFetchTable) (tid i64) (dispatch-id i64) (h cli/NetHandle)
                                (deadline-ms i64)) -> (pair TabFetchTable (? cli/NetClientReq))
     (let ((tkt (tab-table-get-ticket tbl tid)))
-      (if (null tkt)
+      (if (or (null tkt)
+              (not (fx= (tabfetchticket-dispatch-id tkt) dispatch-id))
+              (not (tabfetchticket-dispatch-claimed tkt))
+              (has (tabfetchtable-completed-dispatches tbl) dispatch-id))
         (cons tbl (cli/net-req-close-retire h deadline-ms))
-        (let* ((tkt1 (make-tabfetchticket
-                       (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-                       (tabfetchticket-tab-slot tkt) (tabfetchticket-tab-gen tkt)
-                       (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-                       (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-                       (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-                       (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-                       (tabfetchticket-dispatch-claimed tkt) h
-                       (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-                       (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-                       (tabfetchticket-has-body tkt) (tabfetchticket-cancelled tkt)
-                       (tabfetchticket-hop-count tkt) (tabfetchticket-max-hops tkt)
-                       (tabfetchticket-cross-origin-stripped tkt) (tabfetchticket-fetch-mode tkt)
-                       (tabfetchticket-credentials-mode tkt) (tabfetchticket-effective-cors-origin tkt)
-                       (tabfetchticket-tainted-null tkt) (tabfetchticket-terminal-status tkt)
-                       (tabfetchticket-terminal-code tkt) (tabfetchticket-cause-origin tkt)
-                       (tabfetchticket-terminal-peer-derived tkt) t
-                       (tabfetchticket-staged-bytes tkt) (tabfetchticket-drain-zero-since-ms tkt)
-                       (tabfetchticket-acked tkt)))
+        (let* ((tkt1 (tkt-set-state tkt t h (tabfetchticket-cancelled tkt)
+                       (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+                       (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+                       t (tabfetchticket-staged-bytes tkt)
+                       (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt)
+                       (tabfetchticket-credit-held tkt)))
                (tbl1 (tab-table-put-ticket tbl tkt1)))
           (if (tabfetchticket-cancelled tkt1)
             (cons tbl1 (cli/net-req-close-retire h deadline-ms))
             (cons tbl1 nil))))))
 
-  ;; Decrement inflight total and per-slot counters and clear broker-receipt-reserved for ticket tid.
-  (def- release-ticket-credit ((tbl TabFetchTable) (tid i64) (comp-did i64)) -> TabFetchTable
-    (let ((tkt (tab-table-get-ticket tbl tid)))
-      (if (null tkt)
-        tbl
-        (let* ((slot (tabfetchticket-tab-slot tkt))
-               (tot0 (tabfetchtable-inflight-total tbl))
-               (tot1 (if (fx> tot0 0) (fx- tot0 1) 0))
-               (ps0 (tabfetchtable-inflight-per-slot tbl))
-               (sc0 (get-or ps0 slot 0))
-               (ps1 (put ps0 slot (if (fx> sc0 0) (fx- sc0 1) 0)))
-               (cd0 (tabfetchtable-completed-dispatches tbl))
-               (cd1 (if (fx> comp-did 0) (put cd0 comp-did t) cd0))
-               (tkt1 (make-tabfetchticket
-                       (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-                       slot (tabfetchticket-tab-gen tkt)
-                       (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-                       (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-                       (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-                       (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-                       (tabfetchticket-dispatch-claimed tkt) nil
-                       (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-                       (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-                       (tabfetchticket-has-body tkt) (tabfetchticket-cancelled tkt)
-                       (tabfetchticket-hop-count tkt) (tabfetchticket-max-hops tkt)
-                       (tabfetchticket-cross-origin-stripped tkt) (tabfetchticket-fetch-mode tkt)
-                       (tabfetchticket-credentials-mode tkt) (tabfetchticket-effective-cors-origin tkt)
-                       (tabfetchticket-tainted-null tkt) (tabfetchticket-terminal-status tkt)
-                       (tabfetchticket-terminal-code tkt) (tabfetchticket-cause-origin tkt)
-                       (tabfetchticket-terminal-peer-derived tkt) nil 0
-                       (tabfetchticket-drain-zero-since-ms tkt) (tabfetchticket-acked tkt)))
-               (tkts1 (if (or (tabfetchticket-cancelled tkt1) (tabfetchticket-acked tkt1))
-                        (del (tabfetchtable-tickets tbl) tid)
-                        (put (tabfetchtable-tickets tbl) tid tkt1))))
-          (make-tabfetchtable
-            (tabfetchtable-boot-id tbl) (tabfetchtable-next-ticket-id tbl)
-            (tabfetchtable-next-dispatch-id tbl) tkts1 tot1 ps1 cd1)))))
-
-  ;; Consume broker-confirmed NoHandleFinal(dispatch-id, err-code) idempotently (releases credit once).
+  ;; Consume broker-confirmed NoHandleFinal(dispatch-id, err-code) idempotently for current hop only.
   (def tab-ticket-on-no-handle-final ((tbl TabFetchTable) (tid i64) (dispatch-id i64)
                                       (err-code str)) -> TabFetchTable
-    (cond
-      ((has (tabfetchtable-completed-dispatches tbl) dispatch-id) tbl)
-      ((null (tab-table-get-ticket tbl tid))
-       (make-tabfetchtable
-         (tabfetchtable-boot-id tbl) (tabfetchtable-next-ticket-id tbl)
-         (tabfetchtable-next-dispatch-id tbl) (tabfetchtable-tickets tbl)
-         (tabfetchtable-inflight-total tbl) (tabfetchtable-inflight-per-slot tbl)
-         (put (tabfetchtable-completed-dispatches tbl) dispatch-id t)))
-      (t
-       (let* ((tbl1 (tab-ticket-record-terminal tbl tid (TERM-ERR-NET) err-code
-                                                (CAUSE-POST-DISPATCH-PEER))))
-         (release-ticket-credit tbl1 tid dispatch-id)))))
-
-  ;; Consume broker-confirmed CloseRetired receipt for ticket tid (releases tombstone & inflight credit once).
-  (def tab-ticket-on-close-retired ((tbl TabFetchTable) (tid i64)) -> TabFetchTable
-    (let ((tkt (tab-table-get-ticket tbl tid)))
-      (if (null tkt)
-        tbl
-        (release-ticket-credit tbl tid (tabfetchticket-dispatch-id tkt)))))
-
-  ;; Acknowledge a ticket's terminal status and garbage-collect it if broker retirement has completed.
-  (def tab-ticket-ack ((tbl TabFetchTable) (tid i64)) -> TabFetchTable
     (let ((tkt (tab-table-get-ticket tbl tid)))
       (cond
-        ((null tkt) tbl)
-        ((and (null (tabfetchticket-net-handle tkt))
-              (not (tabfetchticket-broker-receipt-reserved tkt)))
+        ((has (tabfetchtable-completed-dispatches tbl) dispatch-id) tbl)
+        ((null tkt)
          (make-tabfetchtable
            (tabfetchtable-boot-id tbl) (tabfetchtable-next-ticket-id tbl)
-           (tabfetchtable-next-dispatch-id tbl) (del (tabfetchtable-tickets tbl) tid)
+           (tabfetchtable-next-dispatch-id tbl) (tabfetchtable-tickets tbl)
            (tabfetchtable-inflight-total tbl) (tabfetchtable-inflight-per-slot tbl)
-           (tabfetchtable-completed-dispatches tbl)))
+           (put (tabfetchtable-completed-dispatches tbl) dispatch-id t)))
+        ((not (fx= (tabfetchticket-dispatch-id tkt) dispatch-id)) tbl)
         (t
-         (tab-table-put-ticket tbl
-           (make-tabfetchticket
-             (tabfetchticket-ticket-id tkt) (tabfetchticket-boot-id tkt)
-             (tabfetchticket-tab-slot tkt) (tabfetchticket-tab-gen tkt)
-             (tabfetchticket-nav-token-str tkt) (tabfetchticket-origin-str tkt)
-             (tabfetchticket-resource-kind tkt) (tabfetchticket-net-cap-slot tkt)
-             (tabfetchticket-net-cap-slot-epoch tkt) (tabfetchticket-grant-durable tkt)
-             (tabfetchticket-grant-max-redirects tkt) (tabfetchticket-dispatch-id tkt)
-             (tabfetchticket-dispatch-claimed tkt) (tabfetchticket-net-handle tkt)
-             (tabfetchticket-url tkt) (tabfetchticket-method tkt)
-             (tabfetchticket-headers tkt) (tabfetchticket-body tkt)
-             (tabfetchticket-has-body tkt) (tabfetchticket-cancelled tkt)
-             (tabfetchticket-hop-count tkt) (tabfetchticket-max-hops tkt)
-             (tabfetchticket-cross-origin-stripped tkt) (tabfetchticket-fetch-mode tkt)
-             (tabfetchticket-credentials-mode tkt) (tabfetchticket-effective-cors-origin tkt)
-             (tabfetchticket-tainted-null tkt) (tabfetchticket-terminal-status tkt)
-             (tabfetchticket-terminal-code tkt) (tabfetchticket-cause-origin tkt)
-             (tabfetchticket-terminal-peer-derived tkt) (tabfetchticket-broker-receipt-reserved tkt)
-             (tabfetchticket-staged-bytes tkt) (tabfetchticket-drain-zero-since-ms tkt) t))))))
+         (let* ((active? (fx= (tabfetchticket-terminal-status tkt) (TERM-ACTIVE)))
+                (tst (if active? (TERM-ERR-NET) (tabfetchticket-terminal-status tkt)))
+                (tcd (if active? err-code (tabfetchticket-terminal-code tkt)))
+                (cau (if active? (CAUSE-POST-DISPATCH-PEER) (tabfetchticket-cause-origin tkt)))
+                (pdr (if active? t (tabfetchticket-terminal-peer-derived tkt)))
+                (tkt1 (tkt-set-state tkt nil nil (tabfetchticket-cancelled tkt)
+                        tst tcd cau pdr nil 0 (tabfetchticket-drain-zero-since-ms tkt)
+                        (tabfetchticket-acked tkt) (tabfetchticket-credit-held tkt)))
+                (tbl1 (tab-table-put-ticket tbl tkt1))
+                (del? (or (tabfetchticket-cancelled tkt1) (tabfetchticket-acked tkt1))))
+           (release-credit-once tbl1 tkt1 del? dispatch-id))))))
+
+  ;; Consume broker-confirmed CloseRetired(dispatch-id, handle-id) receipt idempotently.
+  ;; Retires the current hop handle/receipt; retains inflight credit while ticket stays ACTIVE
+  ;; (for K13 redirect continuation) and releases credit once on terminal/cancelled/acked teardown.
+  (def tab-ticket-on-close-retired ((tbl TabFetchTable) (tid i64) (dispatch-id i64)
+                                    (handle-id i64)) -> TabFetchTable
+    (let ((tkt (tab-table-get-ticket tbl tid)))
+      (cond
+        ((has (tabfetchtable-completed-dispatches tbl) dispatch-id) tbl)
+        ((or (null tkt) (not (fx= (tabfetchticket-dispatch-id tkt) dispatch-id))) tbl)
+        (t
+         (let* ((h (tabfetchticket-net-handle tkt))
+                (h-bad (if (null h) nil (not (fx= (cli/nethandle-id h) handle-id)))))
+           (if h-bad
+             tbl
+             (let* ((tkt1 (tkt-set-state tkt nil nil (tabfetchticket-cancelled tkt)
+                            (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+                            (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+                            nil 0 (tabfetchticket-drain-zero-since-ms tkt)
+                            (tabfetchticket-acked tkt) (tabfetchticket-credit-held tkt)))
+                    (done? (or (tabfetchticket-cancelled tkt1)
+                               (tabfetchticket-acked tkt1)
+                               (not (fx= (tabfetchticket-terminal-status tkt1) (TERM-ACTIVE)))))
+                    (del? (or (tabfetchticket-cancelled tkt1) (tabfetchticket-acked tkt1)))
+                    (cd1 (put (tabfetchtable-completed-dispatches tbl) dispatch-id t))
+                    (tbl1 (make-tabfetchtable
+                            (tabfetchtable-boot-id tbl) (tabfetchtable-next-ticket-id tbl)
+                            (tabfetchtable-next-dispatch-id tbl)
+                            (put (tabfetchtable-tickets tbl) tid tkt1)
+                            (tabfetchtable-inflight-total tbl)
+                            (tabfetchtable-inflight-per-slot tbl) cd1)))
+               (if done? (release-credit-once tbl1 tkt1 del? dispatch-id) tbl1))))))))
+
+  ;; Acknowledge a terminal ticket (refuses ACTIVE tickets with ERR_STATE).
+  ;; Deletes and releases credit once if no dispatch/handle/receipt remains active; else marks acked.
+  (def tab-ticket-ack ((tbl TabFetchTable) (tid i64)) -> (res/Result TabFetchTable str)
+    (let ((tkt (tab-table-get-ticket tbl tid)))
+      (cond
+        ((null tkt) (res/Err "ERR_STALE"))
+        ((fx= (tabfetchticket-terminal-status tkt) (TERM-ACTIVE)) (res/Err "ERR_STATE"))
+        ((tkt-idle-p tkt) (res/Ok (release-credit-once tbl tkt t 0)))
+        (t
+         (res/Ok
+           (tab-table-put-ticket tbl
+             (tkt-set-state tkt (tabfetchticket-dispatch-claimed tkt)
+               (tabfetchticket-net-handle tkt) (tabfetchticket-cancelled tkt)
+               (tabfetchticket-terminal-status tkt) (tabfetchticket-terminal-code tkt)
+               (tabfetchticket-cause-origin tkt) (tabfetchticket-terminal-peer-derived tkt)
+               (tabfetchticket-broker-receipt-reserved tkt) (tabfetchticket-staged-bytes tkt)
+               (tabfetchticket-drain-zero-since-ms tkt) t
+               (tabfetchticket-credit-held tkt))))))))
 
   ;; Canonical stale-ticket poll outcome: NetErrClean + code "ERR_STALE" (Appendix A.5).
   (def tab-poll-stale-outcome () -> abi/NetOutcome
@@ -894,9 +905,12 @@
         ((fx= res-kind (RES-FETCH-XHR))
          (check-subresource-cors eff-orig t-orig method headers fetch-mode creds-mode))
         ((fx= res-kind (RES-IMG))
-         (if (and (fx= fetch-mode (FETCH-MODE-CORS)) (not (u/origin-same? eff-orig t-orig)))
-           (check-subresource-cors eff-orig t-orig method headers fetch-mode creds-mode)
-           (res/Ok t)))
+         (cond
+           ((and (fx= fetch-mode (FETCH-MODE-SAME-ORIGIN)) (not (u/origin-same? eff-orig t-orig)))
+            (res/Err "ERR_RIGHTS"))
+           ((and (fx= fetch-mode (FETCH-MODE-CORS)) (not (u/origin-same? eff-orig t-orig)))
+            (check-subresource-cors eff-orig t-orig method headers fetch-mode creds-mode))
+           (t (res/Ok t))))
         ((fx= res-kind (RES-EMBED))
          (cond
            ((fx= (fxand cm (lim/CAP-EMBED)) 0) (res/Err "ERR_RIGHTS"))
@@ -966,10 +980,11 @@
                               (tkt (make-tabfetchticket
                                      tid (tabfetchtable-boot-id tbl) slot (tabpolicyview-tab-gen pv)
                                      nav-token-str (tabpolicyview-origin-str pv) resource-kind
-                                     cap-slot cap-slot-epoch grant-durable grant-max-redirects
-                                     did t nil canon-url method headers body (fx> (len body) 0)
-                                     nil 0 mhops nil fetch-mode creds-mode eff-orig nil
-                                     (TERM-ACTIVE) "" (CAUSE-PRE-DISPATCH-LOCAL) nil nil 0 0 nil))
+                                     tab-initiated cap-slot cap-slot-epoch grant-durable
+                                     grant-max-redirects did t nil canon-url method headers body
+                                     (fx> (len body) 0) nil 0 mhops nil fetch-mode creds-mode
+                                     eff-orig nil (TERM-ACTIVE) "" (CAUSE-PRE-DISPATCH-LOCAL)
+                                     nil nil 0 0 nil t))
                               (ps0 (tabfetchtable-inflight-per-slot tbl))
                               (tbl1 (make-tabfetchtable
                                       (tabfetchtable-boot-id tbl) (fx+ tid 1) (fx+ did 1)
@@ -996,6 +1011,11 @@
       (let ((p (car hs)))
         (collect-locations (cdr hs)
           (if (equal (bytes-ascii-downcase (car p)) "location") (cons (trim-ows (cdr p)) acc) acc)))))
+
+  ;; Extract the single trimmed Location header value when exactly one exists, else nil.
+  (def tab-extract-single-location ((resp-hdrs (list (pair str str)))) -> (? str)
+    (let ((locs (collect-locations resp-hdrs nil)))
+      (if (and (not (null locs)) (null (cdr locs))) (car locs) nil)))
 
   ;; True when s starts with "http://" or "https://" (case-insensitive scheme check for absolute URL).
   (def- has-abs-scheme-p ((s str)) -> bool
@@ -1048,7 +1068,8 @@
                                 (tabfetchticket-headers tkt))))
               (match (check-resource-admission pv (tabfetchticket-resource-kind tkt) next-su m1
                                                next-hdrs (tabfetchticket-fetch-mode tkt)
-                                               (tabfetchticket-credentials-mode tkt) eff-orig t upol)
+                                               (tabfetchticket-credentials-mode tkt) eff-orig
+                                               (tabfetchticket-tab-initiated tkt) upol)
                 ((res/Err ae) (TabRedirectDenied tbl ae "redirect target denied"))
                 ((res/Ok _)
                  (let* ((tid (tabfetchticket-ticket-id tkt))
@@ -1062,7 +1083,7 @@
                                 tid (tabfetchticket-boot-id tkt) (tabfetchticket-tab-slot tkt)
                                 (tabfetchticket-tab-gen tkt) (tabfetchticket-nav-token-str tkt)
                                 (tabfetchticket-origin-str tkt) (tabfetchticket-resource-kind tkt)
-                                (tabfetchticket-net-cap-slot tkt)
+                                (tabfetchticket-tab-initiated tkt) (tabfetchticket-net-cap-slot tkt)
                                 (tabfetchticket-net-cap-slot-epoch tkt)
                                 (tabfetchticket-grant-durable tkt)
                                 (tabfetchticket-grant-max-redirects tkt) did t nil canon-url m1
@@ -1070,7 +1091,8 @@
                                 (tabfetchticket-max-hops tkt) strip1 (tabfetchticket-fetch-mode tkt)
                                 (tabfetchticket-credentials-mode tkt)
                                 (tabfetchticket-effective-cors-origin tkt) taint1
-                                (TERM-ACTIVE) "" (CAUSE-POST-DISPATCH-PEER) t nil 0 0 nil))
+                                (TERM-ACTIVE) "" (CAUSE-POST-DISPATCH-PEER) t nil 0 0 nil
+                                (tabfetchticket-credit-held tkt)))
                         (tbl1 (make-tabfetchtable
                                 (tabfetchtable-boot-id tbl) (tabfetchtable-next-ticket-id tbl)
                                 (fx+ did 1) (put (tabfetchtable-tickets tbl) tid tkt1)
@@ -1083,9 +1105,18 @@
                                did canon-url m1 wire-hdrs b1 0 t)))
                    (TabRedirectContinue tbl1 tkt1 req)))))))))))
 
+  ;; True iff ticket's nav-token-str matches pv's live nav-token.
+  (def- ticket-pv-match-p ((tkt TabFetchTicket) (pv TabPolicyView)) -> bool
+    (and (tabpolicyview-live pv)
+         (equal (tabpolicyview-tab-slot pv) (tabfetchticket-tab-slot tkt))
+         (fx= (tabpolicyview-tab-gen pv) (tabfetchticket-tab-gen tkt))
+         (match (nav-token-parse-str (tabfetchticket-nav-token-str tkt))
+           ((res/Err _) nil)
+           ((res/Ok tok) (fx= tok (tabpolicyview-nav-token pv))))))
+
   ;; Execute complete K13 redirect continuation on qualifying host/mock backends under redirect_limit = 0.
-  ;; Requires broker-code == "redirect_candidate_drained", durable grant, single absolute HTTPS Location,
-  ;; live TabPolicyView, and sticky cross-origin header/method stripping.
+  ;; Requires prior hop CloseRetired consumed, broker-code == "redirect_candidate_drained", durable grant,
+  ;; single absolute HTTPS Location, live TabPolicyView (slot/gen/nav-token), and sticky strip-mode.
   (def os-net-tab-fetch-redirect ((tbl TabFetchTable) (backend-kind i64) (pv TabPolicyView)
                                   (tid i64) (broker-code str) (status i64)
                                   (resp-hdrs (list (pair str str))) (cap-still-live bool)
@@ -1096,9 +1127,7 @@
          (TabRedirectDenied tbl "ERR_NOSYS" "browser-live v2 redirect unsupported"))
         ((null tkt) (TabRedirectDenied tbl "ERR_STALE" "unknown ticket"))
         ((tabfetchticket-cancelled tkt) (TabRedirectDenied tbl "ERR_STALE" "cancelled"))
-        ((or (not (tabpolicyview-live pv))
-             (not (equal (tabpolicyview-tab-slot pv) (tabfetchticket-tab-slot tkt)))
-             (not (fx= (tabpolicyview-tab-gen pv) (tabfetchticket-tab-gen tkt))))
+        ((not (ticket-pv-match-p tkt pv))
          (TabRedirectDenied tbl "ERR_STALE" "policy view stale"))
         ((equal broker-code "redirect_body_overflow")
          (TabRedirectReturnAsIs tbl status resp-hdrs))
@@ -1108,6 +1137,8 @@
          (TabRedirectDenied tbl "ERR_NET_PROTO" "unexpected redirect outcome"))
         ((not (followable-status-p status))
          (TabRedirectReturnAsIs tbl status resp-hdrs))
+        ((not (tkt-idle-p tkt))
+         (TabRedirectDenied tbl "ERR_STATE" "prior hop CloseRetired not consumed"))
         (t
          (let ((locs (collect-locations resp-hdrs nil)))
            (cond
