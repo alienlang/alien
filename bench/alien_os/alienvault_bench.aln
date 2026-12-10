@@ -12,8 +12,8 @@
 ;;;   5. Master Unlock Argon2id (19,456 KiB, t=2, p=1, ms) vs OpenSSL ARGON2ID + Wasm32 Node v24
 ;;;   6. Wasm32 (Node v24, 0 imports) 256 B GCM-SIV Seal/Open + Wipe & Production Bundle Sizes
 ;;;
-;;; Emits bench/alien_os/alienvault_results.json and mobile-readable SVGs (font-size >= 13.0px in 386px).
-;;; `--check` re-renders BOTH SVGs from committed JSON and verifies byte-exact equality.
+;;; Emits bench/alien_os/alienvault_results.json (honest n/min/p50/max) and mobile-readable SVGs (font-size >= 13.0px in 386px).
+;;; `--check` re-renders BOTH SVGs from committed JSON, verifies byte-exact equality, and enforces mobile effective_px >= 12.0 on every <text>.
 ;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Section 8 (Wave av-4 / Track 3 maturation).
 
 (import result :as res)
@@ -161,10 +161,10 @@
 
 (def- stats-map ((xs (list f64))) -> (map str any)
   (let* ((ss (sort-f64 xs)) (n (len ss)))
-    (map "p50" (round3 (nth-f64 ss (pct-idx n 50)))
-         "p95" (round3 (nth-f64 ss (pct-idx n 95)))
-         "p99" (round3 (nth-f64 ss (pct-idx n 99)))
-         "n" n)))
+    (map "n" n
+         "min" (round3 (nth-f64 ss 0))
+         "p50" (round3 (nth-f64 ss (pct-idx n 50)))
+         "max" (round3 (nth-f64 ss (fx- n 1))))))
 
 ;; Parse "dt_ns checksum" stdout from a benchmark binary.
 (def- exec-sample ((bin str) (mode str) (scale f64)) -> (pair f64 str) (!io !exec)
@@ -332,7 +332,56 @@
       (let ((pr (json/parse (s/trim (at rn 1)))))
         (if (car pr) (cdr pr) (error (cat "bad node json: " (str (cdr pr)))))))))
 
-;; Execute live pure-Alien ABBA benchmark or verify byte-exact JSON->SVG freshness with `--check`.
+;; Parse a positive numeric string (optional trailing "px") into f64; returns -1.0 on invalid input.
+(def- parse-pos-f64 ((raw str)) -> f64
+  (let* ((t0 (s/trim raw))
+         (num-s (if (s/ends-with t0 "px") (sub t0 0 (fx- (len t0) 2)) t0))
+         (pr (json/parse num-s)))
+    (if (and (car pr) (or (numberp (cdr pr)) (f64p (cdr pr))))
+      (let ((v (f64 (cdr pr)))) (if (f64> v 0.0) v -1.0))
+      -1.0)))
+
+;; Extract attribute value for attr="val" inside tag header hdr; returns "" if absent.
+(def- svg-attr-val ((hdr str) (attr str)) -> str
+  (let* ((pat (cat attr "=\""))
+         (i (s/index-of hdr pat)))
+    (if (fx< i 0) ""
+      (let* ((st (fx+ i (len pat)))
+             (rest (sub hdr st (len hdr)))
+             (j (s/index-of rest "\"")))
+        (if (fx< j 0) "" (sub rest 0 j))))))
+
+;; Walk every <text ...> tag in svg verifying font-size * scale >= 12.0 and count > 0.
+(def- svg-check-texts ((svg str) (pos i64) (scale f64) (cnt i64)) -> bool
+  (let* ((rest (sub svg pos (len svg)))
+         (ti (s/index-of rest "<text")))
+    (if (fx< ti 0)
+      (fx> cnt 0)
+      (let* ((abs-t (fx+ pos ti))
+             (nxt (fx+ abs-t 5))
+             (ch (if (fx< nxt (len svg)) (byte svg nxt) 0)))
+        (if (not (or (fx= ch 32) (fx= ch 62)))
+          (svg-check-texts svg nxt scale cnt)
+          (let* ((tag-rest (sub svg abs-t (len svg)))
+                 (gt (s/index-of tag-rest ">")))
+            (if (fx< gt 0) nil
+              (let* ((hdr (sub tag-rest 0 gt))
+                     (fsz (parse-pos-f64 (svg-attr-val hdr "font-size"))))
+                (if (or (not (f64> fsz 0.0)) (f64< (f64* fsz scale) 12.0))
+                  nil
+                  (svg-check-texts svg (fx+ abs-t (fx+ gt 1)) scale (fx+ cnt 1)))))))))))
+
+;; Enforce mobile readability floor: font_size * min(1, 358 / viewBox_width) >= 12.0 for every <text>.
+(def- svg-mobile-floor-ok ((svg str)) -> bool
+  (let* ((vb (svg-attr-val svg "viewBox"))
+         (parts (s/split-ws vb))
+         (vbw (if (fx>= (len parts) 3) (parse-pos-f64 (car (cdr (cdr parts)))) -1.0)))
+    (if (not (f64> vbw 0.0)) nil
+      (let* ((raw-sc (f64/ 358.0 vbw))
+             (scale (if (f64< raw-sc 1.0) raw-sc 1.0)))
+        (svg-check-texts svg 0 scale 0)))))
+
+;; Execute live pure-Alien ABBA benchmark or verify byte-exact JSON->SVG freshness & mobile effective_px floor with `--check`.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (has-flag (sys-argv) "--check")
     (let* ((raw-j (read-file "bench/alien_os/alienvault_results.json"))
@@ -343,11 +392,14 @@
                (want-l (render-svg nil j))
                (want-d (render-svg t j))
                (got-l (read-file "bench/alien_os/alienvault_bench_light.svg"))
-               (got-d (read-file "bench/alien_os/alienvault_bench_dark.svg")))
+               (got-d (read-file "bench/alien_os/alienvault_bench_dark.svg"))
+               (px-ok (and (svg-mobile-floor-ok got-l) (svg-mobile-floor-ok got-d))))
           (if (and (equal (get j "schema") "alien-os-vault-bench-v2")
-                   (equal want-l got-l) (equal want-d got-d))
-            (progn (print "[PASS] alienvault_bench --check: JSON schema v2 + byte-exact light/dark SVGs verified") 0)
-            (progn (print-err "[FAIL] alienvault_bench --check: SVG drift or schema mismatch") 1)))))
+                   (equal want-l got-l) (equal want-d got-d) px-ok)
+            (progn (print "[PASS] alienvault_bench --check: JSON schema v2 + byte-exact light/dark SVGs + mobile effective_px >= 12.0 verified") 0)
+            (progn (print-err (cat "[FAIL] alienvault_bench --check: schema_ok=" (str (equal (get j "schema") "alien-os-vault-bench-v2"))
+                                   " svg_match=" (str (and (equal want-l got-l) (equal want-d got-d)))
+                                   " mobile_px_ok=" (str px-ok))) 1)))))
     (let ((gcc-bin (sh/which "gcc"))
           (node-bin (sh/which "node"))
           (gz-bin (sh/which "gzip")))
@@ -406,7 +458,7 @@
                     (ak-gz (if ak-ok (gzip9-size akwasm) 13521))
                     (res-obj
                       (map "schema" "alien-os-vault-bench-v2"
-                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 6 Argon2id), exact checksum parity, RFC 8452 KAT + HKDF-Expand-Only; C11 -O3 -march=native + " ossl-ver)
+                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 6 Argon2id; honest n/min/p50/max), exact checksum parity, RFC 8452 KAT + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256 (reused EVP_MD_CTX); C11 -O3 -march=native + " ossl-ver)
                            "openssl_version" ossl-ver
                            "alien_native_x64"
                              (map "roots18_ns" (stats-map (car p-r18))
