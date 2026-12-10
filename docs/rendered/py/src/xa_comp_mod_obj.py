@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 192 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 19 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -380,7 +380,7 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 # builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 # local
-def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, fpre, acc):
+def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, fpre, qs_p, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
@@ -417,16 +417,23 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
             raise RuntimeError(tail(res))
         else:
             pl = tail(res)
-            ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl))
+            new_mod = nth(1, pl)
+            ir0 = xa_peephole_for_mod(nth(0, pl), new_mod)
             e = (
-                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), ir, nth(2, pl))
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), ir0, nth(2, pl))
                 if al_truthy(check_p)
                 else None
             )
+            qsl = (
+                xa_qs_new_lbls(xa_cmod_xcmquos(new_mod), xa_cmod_xcmquos(cmod), new_mod, None)
+                if al_truthy(qs_p)
+                else None
+            )
+            ir = (ir0 if (qsl is None) else xa_qs_rewrite_ir(ir0, qsl, None))
             if al_truthy(e):
                 raise RuntimeError(e)
             else:
-                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, fpre, cons(ir, acc))
+                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(new_mod, _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, fpre, qs_p, cons(ir, acc))
 
 # Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
@@ -434,11 +441,16 @@ def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc
 
 # Compile x86-64 user functions with optional backend IR checks.
 def xa_obj_x64_compile_fns_td_ir(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, acc):
-    return xa_obj_x64_compile_fns_td_loop(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, acc)
+    qs_p = (
+        (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) if al_truthy(xa_tgt_coff_p(td)) else None)
+        if (not (td is None))
+        else None
+    )
+    return xa_obj_x64_compile_fns_td_loop(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, qs_p, acc)
 
 # Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 def xa_obj_x64_compile_rt_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td):
-    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_user_table(), None)
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_user_table(), None, None)
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
@@ -481,12 +493,10 @@ def xa_obj_x64_pro_r15(nslots, acc):
 def xa_obj_x64_epi_r15(acc):
     return xa_asm(acc, mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret())
 
-# Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
-def xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p):
+# Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds.
+def xa_obj_x64_init_program_ir_for(qmod0, rquos, top_fn, tc_r15_p):
     initregs = ([3, 14] if al_truthy(tc_r15_p) else [3, 14, 15])
     ctx0 = make_xa_fnctx("", "", None, None, 0, 0, None, None, None, None, None, initregs, 0, None)
-    qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
-    rquos = reverse(xa_cmod_xcmquos(qmod0))
     rq = xa_init_quotes_loop(rquos, ctx0, qmod0)
     ctx2 = head(rq)
     qmod1 = tail(rq)
@@ -507,6 +517,11 @@ def xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p):
     buf_7 = (xa_obj_x64_epi_r15(head(tpr)) if al_truthy(tc_r15_p) else xa_rt_epi_onto(head(tpr)))
     opt = xa_peephole_for_mod(reverse(buf_7), smod2b)
     return cons(xa_cmod_upd(smod2b, _code, None), opt)
+
+# Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+def xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p):
+    qmod0 = xa_cmod_upd(cmod, _code, None, _cold, None)
+    return xa_obj_x64_init_program_ir_for(qmod0, reverse(xa_cmod_xcmquos(qmod0)), top_fn, tc_r15_p)
 
 # Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
 def xa_obj_x64_init_program_ir(cmod, top_fn):
@@ -1526,6 +1541,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
     return xa_obj_elf_emit(bundle)
 
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
+# !caps: (!fs-ro !try)
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, check_p):
     tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
     win64_p = (xa_tgt_win64_abi_p(tgt_desc) if (not (tgt_desc is None)) else None)
@@ -1609,11 +1625,16 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc)
         cmod3 = head(rr)
         rt_irs = tail(rr)
-        ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
-        modf = head(ipr)
-        init_ir = tail(ipr)
+        ipr = (
+            xa_obj_coff_init_program_ir_qs(cmod3, top_fn, tc_r15_p)
+            if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc)))
+            else (lambda p: [head(p), tail(p), None])(xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p))
+        )
+        modf = nth(0, ipr)
+        init_ir = nth(1, ipr)
+        qs_data = nth(2, ipr)
         bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
-        udata0 = xa_build_user_data_pooled(modf)
+        udata0 = xa_air_m4b_user_data_qs(modf, qs_data)
         udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
         pre_refs = (
             lambda __th_1:
@@ -1687,9 +1708,9 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             if al_truthy(uses_jit_p)
             else xa_obj_x64_shake_pal_data(rt_pal0, live_lbls, None, None, None)
         )
-        rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49)
+        rt_split = xa_rt_bss_split(xa_append_fast(xa_append_fast(rt_base, rt_pal), udata), 0, 49)
         rt_bss_labels = tail(tail(rt_split))
-        ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
+        ndata = xa_norm_insts(head(rt_split))
         watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
         _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {}))
         def_m = (
@@ -1718,7 +1739,12 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         ]
         bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts)
         if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc))):
-            return xa_obj_coff_emit(bundle)
+            dbg = (nth(8, tgt_desc) if (xa_list_len(tgt_desc) > 8) else None)
+            if (dbg is None):
+                return xa_obj_coff_emit(bundle)
+            else:
+                tt = xa_cmod_typtbl(cmod0)
+                return xa_obj_coff_emit_dbg(bundle, dbg, xa_cmod_xcmfuns(cmod0), (head(tt) if pairp(tt) else None))
         else:
             return xa_obj_elf_emit(bundle)
 
@@ -2793,7 +2819,8 @@ def xa_compile_air_obj_cli():
     )
     adbg = (
         xa_dwarf_obj_cli_dbg(opts)
-        if (al_truthy(xa_tgt_apple_p(td0)) and (not (opts.get("debug-comp-dir") is None)))
+        if ((al_truthy(xa_tgt_apple_p(td0)) or al_truthy(xa_tgt_coff_p(td0))) and
+            (not (opts.get("debug-comp-dir") is None)))
         else None
     )
     td = (xa_append_fast(td0, [wo]) if (not (wo is None)) else (xa_append_fast(td0, [adbg]) if (not (adbg is None)) else td0))
@@ -2815,7 +2842,10 @@ def xa_compile_air_obj_cli():
     )
     nursery_bytes = xa_obj_main_nursery_bytes_td(gcsz, td)
     xa_compile_air_obj_opts_ir_fpc(xa_obj_read_forms_loop(paths, None), td, out_obj, lib_p, lib_pfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tc_mode, nursery_bytes, opts.get("eval-host"), opts.get("verify-ir"), opts.get("fp-contract"))
-    return xa_dwarf_obj_cli_post(opts, out_obj)
+    if al_truthy(xa_tgt_coff_p(td0)):
+        return 0
+    else:
+        return xa_dwarf_obj_cli_post(opts, out_obj)
 
 # Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
 # `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.

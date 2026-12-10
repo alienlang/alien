@@ -191,7 +191,7 @@
     (t (xa-qs-static-quos (cdr rquos) acc))))
 
 ;; Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`.
-(def- xa-qs-qid-set (sq m)
+(def xa-qs-qid-set (sq m)
   (if (null sq) m (xa-qs-qid-set (cdr sq) (put m (car (car sq)) t))))
 
 ;; The emission-ordered quote list `rquos` without the static entries in `sq-m`: the quotes `xa_init_program` builds.
@@ -356,7 +356,13 @@
                (pop 3)
                (pop 0)
                (ascii popfq)
-               (ret)
+               (ret))))
+    (xa-qs-fix-ir a0)))
+
+;; Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` and return the combined forward IR list.
+;; Unpacks `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
+(def xa-qs-fix-ir (a0)
+  (let* ((a1 (xa-asm a0
                (label "xa_qs_fix")
                (lea-rip 6 "xa_qs_cells")
                (mov-rr 2 6)
@@ -368,9 +374,9 @@
                (test-rr 1 1)
                (jcc "e" ".Lxa_qs_roots")
                (mov-mr 2 0 11)))
-         (a1 (xa-qs-fix-field-ir 4 16 "d" (xa-qs-fix-field-ir 0 8 "a" a0))))
+         (a2 (xa-qs-fix-field-ir 4 16 "d" (xa-qs-fix-field-ir 0 8 "a" a1))))
     (reverse
-      (xa-asm a1
+      (xa-asm a2
         (add-ri 7 8)
         (add-ri 2 24)
         (sub-ri 1 1)

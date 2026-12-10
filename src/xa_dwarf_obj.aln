@@ -99,32 +99,57 @@
 ;; Addresses are `.text` offsets: CU base addresses and line/frame/aranges addresses are relocated against `.text`,
 ;; and range lists stay relative to their CU's relocated base.
 
-;; Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
-;; low_pc.
-(def xa-dwo-dies (fs pos parts rel)
+;; Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
+(def- xa-dwo-param-rels (ps pos acc)
+  (if (null ps)
+    acc
+    (let* ((p (car ps))
+           (nlen (string-length (car p)))
+           (loc-off (cdr p)))
+      (if (null loc-off)
+        (xa-dwo-param-rels (cdr ps) (fx+ pos (fx+ nlen 6)) acc)
+        (xa-dwo-param-rels (cdr ps) (fx+ pos (fx+ nlen 10))
+          (cons (list (fx+ pos (fx+ nlen 6)) 10 'loc loc-off) acc))))))
+
+;; Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+;; returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
+(def xa-dwo-dies-pm (fs pm ty pos parts rel)
   (if (null fs)
     (cons (reverse parts) rel)
     (let* ((f (car fs))
-           (die (xa-dw-subprogram-die f))
+           (ps (if (and pm (fx> (at f 5) 0)) (get pm (at f 0)) nil))
+           (die (if (null ps) (xa-dw-subprogram-die f) (xa-dw-subprogram-die-params f ps ty)))
            (lp (fx+ (fx+ 2 (string-length (at f 2)))
-                    (if (fx> (at f 5) 0) (fx+ (string-length (xa-dw-uleb (at f 4))) (string-length (xa-dw-uleb (at f 5)))) 0))))
-      (xa-dwo-dies (cdr fs) (fx+ pos (string-length die)) (cons die parts)
-        (cons (list (fx+ pos lp) 1 'text (at f 0)) rel)))))
+                    (if (fx> (at f 5) 0) (fx+ (string-length (xa-dw-uleb (at f 4))) (string-length (xa-dw-uleb (at f 5)))) 0)))
+           (rel1 (cons (list (fx+ pos lp) 1 'text (at f 0)) rel))
+           (rel2 (if (null ps) rel1 (xa-dwo-param-rels ps (fx+ pos (fx+ lp 12)) rel1))))
+      (xa-dwo-dies-pm (cdr fs) pm ty (fx+ pos (string-length die)) (cons die parts) rel2))))
 
-;; One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-;; the CU base address, the range list and the line program.
-(def xa-dwo-cu-info (fs name comp-dir ranges-off line-off base)
+;; Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
+(def xa-dwo-dies (fs pos parts rel)
+  (xa-dwo-dies-pm fs nil 0 pos parts rel))
+
+;; One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
+(def xa-dwo-cu-info-pm (fs name comp-dir ranges-off line-off base pm)
   (let* ((pre (xa-dw-join (list (xa-dw-u8 1) (xa-dw-cstr (xa-dw-producer)) (xa-dw-u16 (xa-dw-lang)) (xa-dw-cstr name)
                                 (xa-dw-cstr comp-dir))))
          (lowpc (fx+ (fx+ base 11) (string-length pre)))
          (cu (xa-dw-join (list pre (xa-dw-u64 0) (xa-dw-u32 ranges-off) (xa-dw-u32 line-off))))
-         (dies (xa-dwo-dies fs (fx+ (fx+ base 11) (string-length cu)) nil nil))
-         (body (xa-dw-join (cons cu (append (car dies) (list (xa-dw-u8 0))))))
+         (has-pm (and (not (null pm)) (not (null (map-keys pm)))))
+         (ty (fx+ 11 (string-length cu)))
+         (bt (if has-pm (xa-dw-base-type-die) ""))
+         (dies (xa-dwo-dies-pm fs (if has-pm pm nil) ty (fx+ (fx+ base 11) (fx+ (string-length cu) (string-length bt))) nil nil))
+         (body (xa-dw-join (cons cu (if has-pm (cons bt (append (car dies) (list (xa-dw-u8 0))))
+                                      (append (car dies) (list (xa-dw-u8 0)))))))
          (hdr (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8)))))
     (cons (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body))
           (append (list (list (fx+ base 6) 10 'abbrev 0) (list lowpc 1 'text 0)
                         (list (fx+ lowpc 8) 10 'ranges ranges-off) (list (fx+ lowpc 12) 10 'line line-off))
                   (cdr dies)))))
+
+;; One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
+(def xa-dwo-cu-info (fs name comp-dir ranges-off line-off base)
+  (xa-dwo-cu-info-pm fs name comp-dir ranges-off line-off base nil))
 
 ;; Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence
 ;; start's address operand gets a `.text` relocation. Returns `(reversed-parts . relocs)`.

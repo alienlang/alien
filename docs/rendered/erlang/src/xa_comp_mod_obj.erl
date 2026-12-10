@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 192 fns, 0 structs | 18 effectful]
+% [Alien pure view (erlang) | 193 fns, 0 structs | 19 effectful]
 -module(alien_mod).
--export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots_for/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns_td_ir/8, xa_obj_x64_compile_rt_td/6, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/8, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps_shaken/8, xa_obj_a64_rt_tramps_opts/5, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/12, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/13, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/14, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/12, xa_obj_prep_lmod_fpc/13, xa_obj_wasm_no_simd_p/1, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_wasm_nosimd_check_cli/0, xa_obj_finish_isa/9, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj_opts_ir/17, xa_compile_air_obj_opts_ir_fpc/18, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_cli_verify_ir_p/0, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_parse_get/2, xa_obj_cli_wasm_pages/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
+-export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots_for/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns_td_ir/8, xa_obj_x64_compile_rt_td/6, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_for/4, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/8, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps_shaken/8, xa_obj_a64_rt_tramps_opts/5, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/12, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/13, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/14, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/12, xa_obj_prep_lmod_fpc/13, xa_obj_wasm_no_simd_p/1, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_wasm_nosimd_check_cli/0, xa_obj_finish_isa/9, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj_opts_ir/17, xa_compile_air_obj_opts_ir_fpc/18, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_cli_verify_ir_p/0, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_parse_get/2, xa_obj_cli_wasm_pages/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
 %% Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
 xa_obj_parse_ver_parts(S, I, N, Cur, Parts) ->
@@ -415,7 +415,7 @@ xa_obj_pick_entry_lbl(FnLblMap) ->
 %% Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 %% builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 % local
-xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP, Nogc, NhrCtx, Fpre, Acc) ->
+xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP, Nogc, NhrCtx, Fpre, QsP, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(Cmod, lists:reverse(Acc));
         false ->
@@ -453,10 +453,19 @@ xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP
                 true -> error(al_cdr(Res));
                 false ->
                     Pl = al_cdr(Res),
-                    Ir = xa_peephole_for_mod(al_nth(0, Pl), al_nth(1, Pl)),
+                    NewMod = al_nth(1, Pl),
+                    Ir0 = xa_peephole_for_mod(al_nth(0, Pl), NewMod),
                     E = case al_truthy(CheckP) of
-                        true -> xa_be_x64_final_ir_err(xa_air_fn_name(al_car(Funcs)), Ir, al_nth(2, Pl));
+                        true -> xa_be_x64_final_ir_err(xa_air_fn_name(al_car(Funcs)), Ir0, al_nth(2, Pl));
                         false -> nil
+                    end,
+                    Qsl = case al_truthy(QsP) of
+                        true -> xa_qs_new_lbls(xa_cmod_xcmquos(NewMod), xa_cmod_xcmquos(Cmod), NewMod, nil);
+                        false -> nil
+                    end,
+                    Ir = case (Qsl =:= nil orelse Qsl =:= []) of
+                        true -> Ir0;
+                        false -> xa_qs_rewrite_ir(Ir0, Qsl, nil)
                     end,
                     case al_truthy(E) of
                         true -> error(E);
@@ -465,13 +474,14 @@ xa_obj_x64_compile_fns_td_loop(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP
                                 al_cdr(Funcs),
                                 FnLblMap,
                                 DataMap,
-                                xa_cmod_upd(al_nth(1, Pl), ':code', nil),
+                                xa_cmod_upd(NewMod, ':code', nil),
                                 RaTgt,
                                 Td,
                                 CheckP,
                                 Nogc,
                                 NhrCtx,
                                 Fpre,
+                                QsP,
                                 al_cons(Ir, Acc)
                             )
                     end
@@ -484,6 +494,15 @@ xa_obj_x64_compile_fns_td(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, Acc) ->
 
 %% Compile x86-64 user functions with optional backend IR checks.
 xa_obj_x64_compile_fns_td_ir(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP, Acc) ->
+    QsP = case (not (Td =:= nil orelse Td =:= [])) of
+        true ->
+            case al_truthy(xa_tgt_coff_p(Td)) of
+                true ->
+                    (not al_truthy(xa_cmod_sandbox_p(Cmod)));
+                false -> nil
+            end;
+        false -> nil
+    end,
     xa_obj_x64_compile_fns_td_loop(
         Funcs,
         xa_be_x64_fpx_label_map(FnLblMap),
@@ -495,6 +514,7 @@ xa_obj_x64_compile_fns_td_ir(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP, 
         xa_be_x64_compute_nogc_fns(Funcs),
         xa_be_x64_mk_nhr_ctx(Funcs, RaTgt),
         nil,
+        QsP,
         Acc
     ).
 
@@ -511,6 +531,7 @@ xa_obj_x64_compile_rt_td(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td) ->
         xa_be_x64_compute_nogc_fns(Funcs),
         xa_be_x64_mk_nhr_ctx(Funcs, RaTgt),
         xa_be_x64_fpx_user_table(),
+        nil,
         nil
     ).
 
@@ -556,15 +577,13 @@ xa_obj_x64_pro_r15(Nslots, Acc) ->
 xa_obj_x64_epi_r15(Acc) ->
     xa_asm(Acc, mov_rm(14, 5, -24), mov_rm(3, 5, -16), mov_rr(4, 5), pop(5), ret()).
 
-%% Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
-xa_obj_x64_init_program_ir_opts(Cmod, TopFn, TcR15P) ->
+%% Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds.
+xa_obj_x64_init_program_ir_for(Qmod0, Rquos, TopFn, TcR15P) ->
     Initregs = case al_truthy(TcR15P) of
         true -> [3, 14];
         false -> [3, 14, 15]
     end,
     Ctx0 = make_xa_fnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, Initregs, 0, nil),
-    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
-    Rquos = lists:reverse(xa_cmod_xcmquos(Qmod0)),
     Rq = xa_init_quotes_loop(Rquos, Ctx0, Qmod0),
     Ctx2 = al_car(Rq),
     Qmod1 = al_cdr(Rq),
@@ -597,6 +616,11 @@ xa_obj_x64_init_program_ir_opts(Cmod, TopFn, TcR15P) ->
     end,
     Opt = xa_peephole_for_mod(lists:reverse(Buf_6), Smod2b),
     al_cons(xa_cmod_upd(Smod2b, ':code', nil), Opt).
+
+%% Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+xa_obj_x64_init_program_ir_opts(Cmod, TopFn, TcR15P) ->
+    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
+    xa_obj_x64_init_program_ir_for(Qmod0, lists:reverse(xa_cmod_xcmquos(Qmod0)), TopFn, TcR15P).
 
 %% Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
 xa_obj_x64_init_program_ir(Cmod, TopFn) ->
@@ -1930,6 +1954,7 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
     xa_obj_elf_emit(Bundle).
 
 %% Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
+% !caps: (!fs-ro !try)
 xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Exts, TgtDesc, NurseryBytes, CheckP) ->
     TcR15P = case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
         true ->
@@ -2072,11 +2097,17 @@ end, ObjAlts)
             Rr = xa_obj_x64_compile_rt_td(al_car(Pswap), RtLblMap, RtDm, Cmod2, RaTgt, TgtDesc),
             Cmod3 = al_car(Rr),
             RtIrs = al_cdr(Rr),
-            Ipr = xa_obj_x64_init_program_ir_opts(Cmod3, TopFn, TcR15P),
-            Modf = al_car(Ipr),
-            InitIr = al_cdr(Ipr),
+            Ipr = case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso al_truthy(xa_tgt_coff_p(TgtDesc))) of
+                true -> xa_obj_coff_init_program_ir_qs(Cmod3, TopFn, TcR15P);
+                false ->
+                    P = xa_obj_x64_init_program_ir_opts(Cmod3, TopFn, TcR15P),
+                    [al_car(P), al_cdr(P), nil]
+            end,
+            Modf = al_nth(0, Ipr),
+            InitIr = al_nth(1, Ipr),
+            QsData = al_nth(2, Ipr),
             BcloRefs = xa_air_m4b_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(nil, Modf)),
-            Udata0 = xa_build_user_data_pooled(Modf),
+            Udata0 = xa_air_m4b_user_data_qs(Modf, QsData),
             Udata = case al_truthy(SaP) of
                 true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
                 false -> Udata0
@@ -2147,9 +2178,9 @@ end, ObjAlts)
                 true -> RtPal0;
                 false -> xa_obj_x64_shake_pal_data(RtPal0, LiveLbls, nil, nil, nil)
             end,
-            RtSplit = xa_rt_bss_split(xa_append_fast(RtBase, RtPal), 0, 49),
+            RtSplit = xa_rt_bss_split(xa_append_fast(xa_append_fast(RtBase, RtPal), Udata), 0, 49),
             RtBssLabels = al_cdr(al_cdr(RtSplit)),
-            Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), Udata)),
+            Ndata = xa_norm_insts(al_car(RtSplit)),
             Watch = xa_obj_str_set_loop(
                 case al_truthy(LibP) of
                     true -> xa_ffi_lifecycle_names(LibPfx);
@@ -2185,7 +2216,25 @@ end, ObjAlts)
             ],
             Bundle = xa_emit_x64_obj_bundle_opts(Ncode, Ndata, al_car(al_cdr(RtSplit)), Gdefs, ExtSyms, Bopts),
             case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso al_truthy(xa_tgt_coff_p(TgtDesc))) of
-                true -> xa_obj_coff_emit(Bundle);
+                true ->
+                    Dbg = case (xa_list_len(TgtDesc) > 8) of
+                        true -> al_nth(8, TgtDesc);
+                        false -> nil
+                    end,
+                    case (Dbg =:= nil orelse Dbg =:= []) of
+                        true -> xa_obj_coff_emit(Bundle);
+                        false ->
+                            Tt = xa_cmod_typtbl(Cmod0),
+                            xa_obj_coff_emit_dbg(
+                                Bundle,
+                                Dbg,
+                                xa_cmod_xcmfuns(Cmod0),
+                                case (is_list(Tt) andalso Tt =/= []) of
+                                    true -> al_car(Tt);
+                                    false -> nil
+                                end
+                            )
+                    end;
                 false -> xa_obj_elf_emit(Bundle)
             end
     end.
@@ -3759,7 +3808,8 @@ xa_compile_air_obj_cli() ->
             end;
         false -> true
     end,
-    Adbg = case (al_truthy(xa_tgt_apple_p(Td0)) andalso (not al_null(maps:get("debug-comp-dir", Opts, nil)))) of
+    Adbg = case ((al_truthy(xa_tgt_apple_p(Td0)) orelse al_truthy(xa_tgt_coff_p(Td0))) andalso
+        (not al_null(maps:get("debug-comp-dir", Opts, nil)))) of
         true -> xa_dwarf_obj_cli_dbg(Opts);
         false -> nil
     end,
@@ -3808,7 +3858,10 @@ xa_compile_air_obj_cli() ->
         maps:get("verify-ir", Opts, nil),
         maps:get("fp-contract", Opts, nil)
     ),
-    xa_dwarf_obj_cli_post(Opts, OutObj).
+    case al_truthy(xa_tgt_coff_p(Td0)) of
+        true -> 0;
+        false -> xa_dwarf_obj_cli_post(Opts, OutObj)
+    end.
 
 %% Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that
 %% `xa-prep-std-forms` prepends), so the macro scratch shake can tell stdlib definitions from user roots.

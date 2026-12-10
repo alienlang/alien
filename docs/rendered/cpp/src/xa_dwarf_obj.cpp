@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 69 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 72 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -186,6 +186,13 @@ template <typename T> inline bool al_is_null(const T& x) {
   else if constexpr (requires { x.has_value(); }) return !x.has_value();
   else if constexpr (std::is_pointer_v<std::remove_cv_t<std::remove_reference_t<T>>>) return x == nullptr;
   else { (void)x; return false; }
+}
+template <typename T> inline bool al_list_empty(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.has_value(); *x; }) return !x.has_value() || al_list_empty(*x);
+  else if constexpr (!std::is_same_v<D, std::string> &&
+                     requires { typename D::value_type; x.empty(); std::declval<D&>().push_back(std::declval<typename D::value_type>()); }) return x.empty();
+  else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
@@ -637,27 +644,62 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
-/// Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
-/// low_pc.
-[[nodiscard]] AlVal xa_dwo_dies(auto fs, auto pos, auto parts, auto rel) {
+/// Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
+// local
+[[nodiscard]] AlVal xa_dwo_param_rels(auto ps, auto pos, auto acc) {
+  if (al_is_null(ps)) {
+    return acc;
+  } else {
+    const auto p = al_head(ps);
+    const auto nlen = al_len(al_head(p));
+    const auto loc_off = al_tail(p);
+    if (al_is_null(loc_off)) {
+      return xa_dwo_param_rels(al_tail(ps), al_fx_add(pos, al_fx_add(nlen, int64_t{6})), acc);
+    } else {
+      return xa_dwo_param_rels(
+        al_tail(ps),
+        al_fx_add(pos, al_fx_add(nlen, int64_t{10})),
+        al_cons(al_list(
+          al_fx_add(pos, al_fx_add(nlen, int64_t{6})),
+          int64_t{10},
+          al_sym("loc"),
+          loc_off
+        ), acc)
+      );
+    }
+  }
+}
+
+/// Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+/// returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
+[[nodiscard]] AlVal xa_dwo_dies_pm(auto fs, auto pm, auto ty, auto pos, auto parts, auto rel) {
   if (al_is_null(fs)) {
     return al_cons(al_reverse(parts), rel);
   } else {
     const auto f = al_head(fs);
-    const auto die = xa_dw_subprogram_die(f);
+    const auto ps = al_if((al_truthy(pm) && (al_at_c<5>(f) > int64_t{0})), [&]() { return al_get(pm, al_at_c<0>(f)); }, [&]() { return nullptr; });
+    const auto die = al_if(al_is_null(ps), [&]() { return xa_dw_subprogram_die(f); }, [&]() { return xa_dw_subprogram_die_params(f, ps, ty); });
     const auto lp = al_fx_add(al_fx_add(int64_t{2}, al_len(al_at_c<2>(f))), al_if((al_at_c<5>(f) > int64_t{0}), [&]() { return al_fx_add(al_len(xa_dw_uleb(al_at_c<4>(f))), al_len(xa_dw_uleb(al_at_c<5>(f)))); }, [&]() { return int64_t{0}; }));
-    return xa_dwo_dies(
+    const auto rel1 = al_cons(al_list(al_fx_add(pos, lp), int64_t{1}, al_sym("text"), al_at_c<0>(f)), rel);
+    const auto rel2 = al_if(al_is_null(ps), [&]() { return rel1; }, [&]() { return xa_dwo_param_rels(ps, al_fx_add(pos, al_fx_add(lp, int64_t{12})), rel1); });
+    return xa_dwo_dies_pm(
       al_tail(fs),
+      pm,
+      ty,
       al_fx_add(pos, al_len(die)),
       al_cons(die, parts),
-      al_cons(al_list(al_fx_add(pos, lp), int64_t{1}, al_sym("text"), al_at_c<0>(f)), rel)
+      rel2
     );
   }
 }
 
-/// One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-/// the CU base address, the range list and the line program.
-[[nodiscard]] AlVal xa_dwo_cu_info(auto fs, auto name, auto comp_dir, auto ranges_off, auto line_off, auto base) {
+/// Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
+[[nodiscard]] AlVal xa_dwo_dies(auto fs, auto pos, auto parts, auto rel) {
+  return xa_dwo_dies_pm(fs, nullptr, int64_t{0}, pos, parts, rel);
+}
+
+/// One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
+[[nodiscard]] AlVal xa_dwo_cu_info_pm(auto fs, auto name, auto comp_dir, auto ranges_off, auto line_off, auto base, auto pm) {
   const auto pre = xa_dw_join(
     al_list(
       xa_dw_u8(int64_t{1}),
@@ -669,8 +711,18 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   );
   const auto lowpc = al_fx_add(al_fx_add(base, int64_t{11}), al_len(pre));
   const auto cu = xa_dw_join(al_list(pre, xa_dw_u64(int64_t{0}), xa_dw_u32(ranges_off), xa_dw_u32(line_off)));
-  const auto dies = xa_dwo_dies(fs, al_fx_add(al_fx_add(base, int64_t{11}), al_len(cu)), nullptr, nullptr);
-  const auto body = xa_dw_join(al_cons(cu, al_append(al_head(dies), al_list(xa_dw_u8(int64_t{0})))));
+  const auto has_pm = ((!al_is_null(pm)) && (!al_list_empty(al_map_keys(pm))));
+  const auto ty = al_fx_add(int64_t{11}, al_len(cu));
+  const auto bt = al_if(al_truthy(has_pm), [&]() { return xa_dw_base_type_die(); }, [&]() { return ""; });
+  const auto dies = xa_dwo_dies_pm(
+    fs,
+    al_if(al_truthy(has_pm), [&]() { return pm; }, [&]() { return nullptr; }),
+    ty,
+    al_fx_add(al_fx_add(base, int64_t{11}), al_fx_add(al_len(cu), al_len(bt))),
+    nullptr,
+    nullptr
+  );
+  const auto body = xa_dw_join(al_cons(cu, al_if(al_truthy(has_pm), [&]() { return al_cons(bt, al_append(al_head(dies), al_list(xa_dw_u8(int64_t{0})))); }, [&]() { return al_append(al_head(dies), al_list(xa_dw_u8(int64_t{0}))); })));
   const auto hdr = xa_dw_join(al_list(xa_dw_u16(int64_t{4}), xa_dw_u32(int64_t{0}), xa_dw_u8(int64_t{8})));
   return al_cons(xa_dw_join(al_list(xa_dw_u32(al_fx_add(al_len(hdr), al_len(body))), hdr, body)), al_append(al_list(
     al_list(al_fx_add(base, int64_t{6}), int64_t{10}, al_sym("abbrev"), int64_t{0}),
@@ -678,6 +730,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_list(al_fx_add(lowpc, int64_t{8}), int64_t{10}, al_sym("ranges"), ranges_off),
     al_list(al_fx_add(lowpc, int64_t{12}), int64_t{10}, al_sym("line"), line_off)
   ), al_tail(dies)));
+}
+
+/// One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
+[[nodiscard]] AlVal xa_dwo_cu_info(auto fs, auto name, auto comp_dir, auto ranges_off, auto line_off, auto base) {
+  return xa_dwo_cu_info_pm(fs, name, comp_dir, ranges_off, line_off, base, nullptr);
 }
 
 /// Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence

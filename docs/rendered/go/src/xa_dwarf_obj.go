@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 72 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -311,27 +311,50 @@ func xaDwoSymNames(syms any, acc any) any {
 	}
 }
 
-// Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
-// low_pc.
-func xaDwoDies(fs any, pos any, parts any, rel any) any {
+// Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
+// local
+func xaDwoParamRels(ps any, pos any, acc any) any {
+	if (ps == nil) {
+		return acc
+	} else {
+		p := alHead(ps)
+		nlen := alLen(alHead(p))
+		locOff := alTail(p)
+		if (locOff == nil) {
+			return xaDwoParamRels(alTail(ps), alWrap((pos + alWrap((nlen + 6)))), acc)
+		} else {
+			return xaDwoParamRels(
+				alTail(ps),
+				alWrap((pos + alWrap((nlen + 10)))),
+				alCons([]any{alWrap((pos + alWrap((nlen + 6)))), 10, alSym("loc"), locOff}, acc),
+			)
+		}
+	}
+}
+
+// Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+// returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
+func xaDwoDiesPm(fs any, pm any, ty any, pos any, parts any, rel any) any {
 	if (fs == nil) {
 		return alCons(reverse(parts), rel)
 	} else {
 		f := alHead(fs)
-		die := xaDwSubprogramDie(f)
+		ps := func() any { if (alTruthy(pm) && (alAt(f, 5) > 0)) { return alGet(pm, alAt(f, 0)) }; return nil }()
+		die := func() any { if (ps == nil) { return xaDwSubprogramDie(f) }; return xaDwSubprogramDieParams(f, ps, ty) }()
 		lp := alWrap((alWrap((2 + alLen(alAt(f, 2)))) + func() any { if (alAt(f, 5) > 0) { return alWrap((alLen(xaDwUleb(alAt(f, 4))) + alLen(xaDwUleb(alAt(f, 5))))) }; return 0 }()))
-		return xaDwoDies(
-			alTail(fs),
-			alWrap((pos + alLen(die))),
-			alCons(die, parts),
-			alCons([]any{alWrap((pos + lp)), 1, alSym("text"), alAt(f, 0)}, rel),
-		)
+		rel1 := alCons([]any{alWrap((pos + lp)), 1, alSym("text"), alAt(f, 0)}, rel)
+		rel2 := func() any { if (ps == nil) { return rel1 }; return xaDwoParamRels(ps, alWrap((pos + alWrap((lp + 12)))), rel1) }()
+		return xaDwoDiesPm(alTail(fs), pm, ty, alWrap((pos + alLen(die))), alCons(die, parts), rel2)
 	}
 }
 
-// One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-// the CU base address, the range list and the line program.
-func xaDwoCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, base any) any {
+// Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
+func xaDwoDies(fs any, pos any, parts any, rel any) any {
+	return xaDwoDiesPm(fs, nil, 0, pos, parts, rel)
+}
+
+// One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
+func xaDwoCuInfoPm(fs any, name any, compDir any, rangesOff any, lineOff any, base any, pm any) any {
 	pre := xaDwJoin(
 		[]any{
 			xaDwU8(1),
@@ -343,8 +366,18 @@ func xaDwoCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, base
 	)
 	lowpc := alWrap((alWrap((base + 11)) + alLen(pre)))
 	cu := xaDwJoin([]any{pre, xaDwU64(0), xaDwU32(rangesOff), xaDwU32(lineOff)})
-	dies := xaDwoDies(fs, alWrap((alWrap((base + 11)) + alLen(cu))), nil, nil)
-	body := xaDwJoin(alCons(cu, append(alHead(dies), []any{xaDwU8(0)})))
+	hasPm := ((!(pm == nil)) && (!(mapKeys(pm) == nil)))
+	ty := alWrap((11 + alLen(cu)))
+	bt := func() any { if alTruthy(hasPm) { return xaDwBaseTypeDie() }; return "" }()
+	dies := xaDwoDiesPm(
+		fs,
+		func() any { if alTruthy(hasPm) { return pm }; return nil }(),
+		ty,
+		alWrap((alWrap((base + 11)) + alWrap((alLen(cu) + alLen(bt))))),
+		nil,
+		nil,
+	)
+	body := xaDwJoin(alCons(cu, func() any { if alTruthy(hasPm) { return alCons(bt, append(alHead(dies), []any{xaDwU8(0)})) }; return append(alHead(dies), []any{xaDwU8(0)}) }()))
 	hdr := xaDwJoin([]any{xaDwU16(4), xaDwU32(0), xaDwU8(8)})
 	return alCons(xaDwJoin([]any{xaDwU32(alWrap((alLen(hdr) + alLen(body)))), hdr, body}), append(
 		[]any{
@@ -355,6 +388,11 @@ func xaDwoCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, base
 		},
 		alTail(dies),
 	))
+}
+
+// One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
+func xaDwoCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, base any) any {
+	return xaDwoCuInfoPm(fs, name, compDir, rangesOff, lineOff, base, nil)
 }
 
 // Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence
