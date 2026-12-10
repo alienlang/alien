@@ -224,16 +224,46 @@
   (check-wide-bwd-variant! ptxas dir dt tb nil)
   t)
 
-;; Audits all 16 wide variants and compiles 64x ptxas matrix (sm_80/86 + native sm_90 on sm_90/100).
+;; Structural PTX audit for non-36K auxiliary kernels (zero_db4, zero_db1, f32_fused_fwd).
+(def- audit-aux-ptx ((name str) (ptx str)) -> bool
+  (let ((ti (string-find ptx "trap;" 0)))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check (cat name ": has trap") (fx> ti 0))
+    (check (cat name ": trap before ld.global") (fx< ti (idx-or-end ptx "ld.global")))
+    (check (cat name ": trap before st.global") (fx< ti (idx-or-end ptx "st.global")))
+    (check (cat name ": trap before bar.sync") (fx< ti (idx-or-end ptx "bar.sync")))
+    (if (s/contains name "f32") (check (cat name ": has mul.wide.u32") (s/contains ptx "mul.wide.u32")) t)
+    t))
+
+;; Audits and optionally ptxas-compiles one auxiliary kernel across sm_80/86 + native sm_90/100.
+(def- check-aux-variant! ((ptxas str) (dir str) (nm str) (p80 str) (p90 str)) -> bool (!fs !exec !try)
+  (audit-aux-ptx nm p80)
+  (audit-aux-ptx nm p90)
+  (if (not (equal ptxas ""))
+    (progn
+      (check-ptxas-one! ptxas dir nm "sm_80" p80)
+      (check-ptxas-one! ptxas dir nm "sm_86" p80)
+      (check-ptxas-one! ptxas dir nm "sm_90" p90)
+      (check-ptxas-one! ptxas dir nm "sm_100" p90))
+    nil)
+  t)
+
+;; Audits all 27 wide/aux variants and compiles 108x ptxas matrix (sm_80/86 + native sm_90 on sm_90/100).
 (def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((ptxas (find-cuda-tool "ptxas")))
     (check-wide-dt-tb! ptxas dir 'bf16 t)
     (check-wide-dt-tb! ptxas dir 'bf16 nil)
     (check-wide-dt-tb! ptxas dir 'f16 t)
     (check-wide-dt-tb! ptxas dir 'f16 nil)
+    (check-aux-variant! ptxas dir (w/dcn-tc-wide-zero-db-name)
+                        (w/dcn-tc-wide-zero-db-ptx-for "sm_80") (w/dcn-tc-wide-zero-db-ptx-for "sm_90"))
+    (check-aux-variant! ptxas dir (w/dcn-tc-wide-zero-db1-name)
+                        (w/dcn-tc-wide-zero-db1-ptx-for "sm_80") (w/dcn-tc-wide-zero-db1-ptx-for "sm_90"))
+    (check-aux-variant! ptxas dir (w/dcn-f32-fused-fwd-name)
+                        (w/dcn-f32-fused-fwd-ptx-for "sm_80") (w/dcn-f32-fused-fwd-ptx-for "sm_90"))
     (if (equal ptxas "")
       (print "[SKIP] cr19_ptxas: ptxas not found")
-      (print "[OK] cr19_ptxas (24 kernels x sm_80/86 + native sm_90/100 = 96 compiles: 0 stack, 0 spills, 0 warnings)"))
+      (print "[OK] cr19_ptxas (27 kernels x sm_80/86 + native sm_90/100 = 108 compiles: 0 stack, 0 spills, 0 warnings)"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -472,6 +502,122 @@
     "\n"))
 
 ;; C11 CUDA Driver-API test harness (part 3: fresh-process 719 trap checks + main).
+;; C11 CUDA Driver-API test harness (aux: zero_db4, zero_db1, f32_fused_fwd parity, +4B fallback).
+(def- c-driver-aux () -> str
+  (string-join
+    (list
+      "static int test_zero_db(const char *dir, int nb, int D, int mis) {"
+      "  const char *kn = nb==4 ? \"alien_dcn_tc_wide_zero_db4\" : \"alien_dcn_tc_wide_zero_db1\";"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn);"
+      "  char *ptx=read_file(path); if(!ptx) return 1;"
+      "  CUmodule mod; CUfunction fn;"
+      "  if(p_cuModuleLoadDataEx(&mod,ptx,0,0,0)!=0 || p_cuModuleGetFunction(&fn,mod,kn)!=0){free(ptx); return 1;}"
+      "  free(ptx); size_t gd=64, tot=(size_t)D+2*gd+4; float *h=(float*)malloc(tot*4);"
+      "  CUdeviceptr d[4]; uint64_t ln=(uint64_t)D; uint32_t ud=(uint32_t)D; uint64_t off=(gd+(mis?1:0))*4;"
+      "  for(int b=0;b<nb;b++){for(size_t i=0;i<tot;i++) h[i]=7.5f; p_cuMemAlloc(&d[b],tot*4); p_cuMemcpyHtoD(d[b],h,tot*4);}"
+      "  CUdeviceptr p0=d[0]+off, p1=d[nb>1?1:0]+off, p2=d[nb>2?2:0]+off, p3=d[nb>3?3:0]+off;"
+      "  void *a4[9]={&p0,&ln,&p1,&ln,&p2,&ln,&p3,&ln,&ud}; void *a1[3]={&p0,&ln,&ud};"
+      "  unsigned gx=((unsigned)D+511)/512;"
+      "  CUresult rc=p_cuLaunchKernel(fn,gx,1,1,128,1,1,0,0,nb==4?a4:a1,0);"
+      "  if(rc==0) rc=p_cuCtxSynchronize();"
+      "  int err=(rc!=0);"
+      "  for(int b=0;b<nb && !err;b++){p_cuMemcpyDtoH(h,d[b],tot*4);"
+      "    size_t st=gd+(mis?1:0);"
+      "    for(size_t i=0;i<st;i++) if(h[i]!=7.5f) err=1;"
+      "    for(size_t i=0;i<(size_t)D;i++) if(h[st+i]!=0.0f) err=1;"
+      "    for(size_t i=st+(size_t)D;i<tot;i++) if(h[i]!=7.5f) err=1;}"
+      "  for(int b=0;b<nb;b++) p_cuMemFree(d[b]); free(h); return err;"
+      "}"
+      "static int test_f32_fwd(const char *dir, int M, int N, int K, int mis) {"
+      "  const char *kn=\"alien_dcn_f32_fused_fwd_nk\";"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn);"
+      "  char *ptx=read_file(path); if(!ptx) return 1;"
+      "  CUmodule mod; CUfunction fn;"
+      "  if(p_cuModuleLoadDataEx(&mod,ptx,0,0,0)!=0 || p_cuModuleGetFunction(&fn,mod,kn)!=0){free(ptx); return 1;}"
+      "  free(ptx); size_t gd=64, off=(gd+(mis?1:0))*4;"
+      "  size_t sA=(size_t)M*K, sB=(size_t)N*K, sC=(size_t)M*N, sBi=(size_t)N;"
+      "  float *hA=(float*)malloc((sA+2*gd+4)*4), *hB=(float*)malloc((sB+2*gd+4)*4), *hBi=(float*)malloc((sBi+2*gd+4)*4);"
+      "  float *hX=(float*)malloc((sC+2*gd+4)*4), *hR=(float*)malloc((sC+2*gd+4)*4), *hO=(float*)malloc((sC+2*gd+4)*4);"
+      "  size_t st=gd+(mis?1:0);"
+      "  for(size_t i=0;i<sA+2*gd+4;i++) hA[i]=(i>=st && i<st+sA)?((float)((int)((i-st)%17)-8)*0.07f):3.25f;"
+      "  for(size_t i=0;i<sB+2*gd+4;i++) hB[i]=(i>=st && i<st+sB)?((float)((int)((i-st)%13)-6)*0.05f):3.25f;"
+      "  for(size_t i=0;i<sBi+2*gd+4;i++) hBi[i]=(i>=st && i<st+sBi)?((float)((int)((i-st)%11)-5)*0.03f):3.25f;"
+      "  for(size_t i=0;i<sC+2*gd+4;i++){hX[i]=(i>=st && i<st+sC)?((float)((int)((i-st)%19)-9)*0.04f):3.25f;"
+      "    hR[i]=(i>=st && i<st+sC)?((float)((int)((i-st)%23)-11)*0.02f):3.25f; hO[i]=9.5f;}"
+      "  CUdeviceptr dA,dB,dBi,dX,dR,dO;"
+      "  p_cuMemAlloc(&dA,(sA+2*gd+4)*4); p_cuMemAlloc(&dB,(sB+2*gd+4)*4); p_cuMemAlloc(&dBi,(sBi+2*gd+4)*4);"
+      "  p_cuMemAlloc(&dX,(sC+2*gd+4)*4); p_cuMemAlloc(&dR,(sC+2*gd+4)*4); p_cuMemAlloc(&dO,(sC+2*gd+4)*4);"
+      "  p_cuMemcpyHtoD(dA,hA,(sA+2*gd+4)*4); p_cuMemcpyHtoD(dB,hB,(sB+2*gd+4)*4); p_cuMemcpyHtoD(dBi,hBi,(sBi+2*gd+4)*4);"
+      "  p_cuMemcpyHtoD(dX,hX,(sC+2*gd+4)*4); p_cuMemcpyHtoD(dR,hR,(sC+2*gd+4)*4); p_cuMemcpyHtoD(dO,hO,(sC+2*gd+4)*4);"
+      "  CUdeviceptr pA=dA+off,pB=dB+off,pBi=dBi+off,pX=dX+off,pR=dR+off,pO=dO+off;"
+      "  uint64_t lA=sA,lB=sB,lBi=sBi,lC=sC; uint32_t uM=M,uN=N,uK=K;"
+      "  void *args[15]={&pA,&lA,&pB,&lB,&pBi,&lBi,&pX,&lC,&pR,&lC,&pO,&lC,&uM,&uN,&uK};"
+      "  unsigned gx=((unsigned)(M+63)/64)*((unsigned)(N+63)/64);"
+      "  CUresult rc=p_cuLaunchKernel(fn,gx,1,1,128,1,1,0,0,args,0);"
+      "  if(rc==0) rc=p_cuCtxSynchronize();"
+      "  int err=(rc!=0);"
+      "  if(!err){p_cuMemcpyDtoH(hO,dO,(sC+2*gd+4)*4);"
+      "    for(size_t i=0;i<st;i++) if(hO[i]!=9.5f) err=1;"
+      "    for(size_t i=st+sC;i<sC+2*gd+4;i++) if(hO[i]!=9.5f) err=1;"
+      "    for(int r=0;r<M && !err;r++) for(int c=0;c<N && !err;c++){"
+      "      double acc=0.0; for(int k=0;k<K;k++) acc+=(double)hA[st+(size_t)r*K+k]*(double)hB[st+(size_t)c*K+k];"
+      "      double ref=(double)hX[st+(size_t)r*N+c]*(acc+(double)hBi[st+c])+(double)hR[st+(size_t)r*N+c];"
+      "      double got=(double)hO[st+(size_t)r*N+c];"
+      "      if(fabs(got-ref)>1e-4*(1.0+fabs(ref))){fprintf(stderr,\"f32_fwd mismatch (%d,%d) got=%g ref=%g\\n\",r,c,got,ref); err=1;}}}"
+      "  p_cuMemFree(dA); p_cuMemFree(dB); p_cuMemFree(dBi); p_cuMemFree(dX); p_cuMemFree(dR); p_cuMemFree(dO);"
+      "  free(hA); free(hB); free(hBi); free(hX); free(hR); free(hO); return err;"
+      "}")
+    "\n"))
+
+;; C11 CUDA Driver-API fresh-process 719 trap runners for f32_fused_fwd_nk and zero_db4/zero_db1.
+(def- c-driver-aux-traps () -> str
+  (string-join
+    (list
+      "static int exec_f32_trap_child(const char *self, const char *dir, int mode) {"
+      "  pid_t pid = fork(); if(pid > 0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st) && WEXITSTATUS(st)==0)?0:1; }"
+      "  char s_m[8]; snprintf(s_m,sizeof(s_m),\"%d\",mode);"
+      "  execl(self, self, \"--f32-trap\", dir, s_m, (char*)NULL); _exit(127);"
+      "}"
+      "static int run_f32_trap_mode(const char *dir, int mode) {"
+      "  if(!load_cuda()) return 3;"
+      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
+      "  const char *kn=\"alien_dcn_f32_fused_fwd_nk\";"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path);"
+      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
+      "  CUdeviceptr da,db,dbi,dx0,dres,dout;"
+      "  p_cuMemAlloc(&da,128*128*4+16); p_cuMemAlloc(&db,128*128*4+16); p_cuMemAlloc(&dbi,128*4+16);"
+      "  p_cuMemAlloc(&dx0,128*128*4+16); p_cuMemAlloc(&dres,128*128*4+16); p_cuMemAlloc(&dout,128*128*4+16);"
+      "  uint64_t la=16384,lb=16384,lbi=128,lx0=16384,lr=16384,lo=16384;"
+      "  uint32_t M=128,N=128,K=128; unsigned gx=4,gy=1,gz=1,bx=128;"
+      "  if(mode==1) bx=64; else if(mode==2) gx=5; else if(mode==3) la=16383; else if(mode==4) lo=16383; else if(mode==5) gy=2;"
+      "  void *args[15]={&da,&la,&db,&lb,&dbi,&lbi,&dx0,&lx0,&dres,&lr,&dout,&lo,&M,&N,&K};"
+      "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,args,NULL); CUresult src=p_cuCtxSynchronize();"
+      "  int ok = (mode==0) ? (rc==0 && src==0) : (rc==0 && src==719);"
+      "  if(!ok) fprintf(stderr,\"F32 TRAP CASE %d FAILED: rc=%d src=%d\\n\",mode,rc,src);"
+      "  return ok?0:1;"
+      "}"
+      "static int exec_zdb_trap_child(const char *self, const char *dir, int nb, int mode) {"
+      "  pid_t pid = fork(); if(pid > 0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st) && WEXITSTATUS(st)==0)?0:1; }"
+      "  char s_n[8], s_m[8]; snprintf(s_n,sizeof(s_n),\"%d\",nb); snprintf(s_m,sizeof(s_m),\"%d\",mode);"
+      "  execl(self, self, \"--zdb-trap\", dir, s_n, s_m, (char*)NULL); _exit(127);"
+      "}"
+      "static int run_zdb_trap_mode(const char *dir, int nb, int mode) {"
+      "  if(!load_cuda()) return 3;"
+      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
+      "  const char *kn = nb==4 ? \"alien_dcn_tc_wide_zero_db4\" : \"alien_dcn_tc_wide_zero_db1\";"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path);"
+      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
+      "  CUdeviceptr d0,d1,d2,d3; p_cuMemAlloc(&d0,512*4+16); p_cuMemAlloc(&d1,512*4+16); p_cuMemAlloc(&d2,512*4+16); p_cuMemAlloc(&d3,512*4+16);"
+      "  uint64_t l0=512,l1=512,l2=512,l3=512; uint32_t D=512; unsigned gx=1,gy=1,gz=1,bx=128;"
+      "  if(mode==1) bx=64; else if(mode==2) gx=2; else if(mode==3) l0=511; else if(mode==4) l3=511;"
+      "  void *a4[9]={&d0,&l0,&d1,&l1,&d2,&l2,&d3,&l3,&D}; void *a1[3]={&d0,&l0,&D};"
+      "  CUresult rc=p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,nb==4?a4:a1,NULL); CUresult src=p_cuCtxSynchronize();"
+      "  int ok = (mode==0) ? (rc==0 && src==0) : (rc==0 && src==719);"
+      "  if(!ok) fprintf(stderr,\"ZDB TRAP CASE nb=%d mode=%d FAILED: rc=%d src=%d\\n\",nb,mode,rc,src);"
+      "  return ok?0:1;"
+      "}")
+    "\n"))
+
 (def- c-driver-p3 () -> str
   (string-join
     (list
@@ -506,6 +652,8 @@
       "int main(int argc, char **argv) {"
       "  if(argc>=6 && strcmp(argv[1],\"--trap\")==0) return run_trap_mode(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]));"
       "  if(argc>=6 && strcmp(argv[1],\"--bwd-trap\")==0) return run_bwd_trap_mode(argv[2],argv[3],atoi(argv[4]),atoi(argv[5]));"
+      "  if(argc>=4 && strcmp(argv[1],\"--f32-trap\")==0) return run_f32_trap_mode(argv[2],atoi(argv[3]));"
+      "  if(argc>=5 && strcmp(argv[1],\"--zdb-trap\")==0) return run_zdb_trap_mode(argv[2],atoi(argv[3]),atoi(argv[4]));"
       "  if(argc<2) return 2; const char *dir=argv[1]; int san=(argc>=3 && strcmp(argv[2],\"--sanitize\")==0);"
       "  if(!load_cuda()){printf(\"[SKIP] gpu_cr19_dcn_wide: libcuda.so.1 not available\\n\"); return 77;}"
       "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0){printf(\"[SKIP] gpu_cr19_dcn_wide: no CUDA GPU available\\n\"); return 77;}"
@@ -533,6 +681,10 @@
       "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_nk_nog\",1,1,0, 72,520,128, 0);"
       "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_kn\",1,0,1, 128,128,128, 0);"
       "  err |= test_bwd_one(dir,\"alien_dcn_tc_wide_bwd_dx_prep_f16_kn_nog\",1,0,0, 100,160,128, 0);"
+      "  err |= test_zero_db(dir,4,512,0); err |= test_zero_db(dir,4,131,0); err |= test_zero_db(dir,4,512,1);"
+      "  err |= test_zero_db(dir,4,1300,0); err |= test_zero_db(dir,4,1300,1);"
+      "  err |= test_zero_db(dir,1,512,0); err |= test_zero_db(dir,1,131,1); err |= test_zero_db(dir,1,1300,0);"
+      "  err |= test_f32_fwd(dir,128,128,128,0); err |= test_f32_fwd(dir,131,136,40,0); err |= test_f32_fwd(dir,128,128,64,1);"
       "  p_cuCtxDestroy(ctx);"
       "  if(!san && !err) {"
       "    for(int m=0;m<=14;m++) if(m!=11) err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_bf16_nk_bf32\",0,m);"
@@ -541,8 +693,11 @@
       "    err |= exec_trap_child(argv[0],dir,\"alien_dcn_tc_wide_fwd_bf16_nk_bf32\",0,0);"
       "    for(int m=0;m<=8;m++) err |= exec_bwd_trap_child(argv[0],dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk\",1,m);"
       "    for(int m=0;m<=6;m++) if(m!=5) err |= exec_bwd_trap_child(argv[0],dir,\"alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog\",0,m);"
+      "    for(int m=0;m<=5;m++) err |= exec_f32_trap_child(argv[0],dir,m);"
+      "    for(int m=0;m<=4;m++) err |= exec_zdb_trap_child(argv[0],dir,4,m);"
+      "    for(int m=0;m<=3;m++) err |= exec_zdb_trap_child(argv[0],dir,1,m);"
       "  }"
-      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep per-elem parity + guard bands + +2B fallback + %s)\\n\", san?\"sanitize\":\"27x 719 traps + 5x OK controls\");"
+      "  if(!err) printf(\"[OK] c_driver (fwd + bwd_dx_prep + zero_db + f32_fwd parity + guard bands + fallback + %s)\\n\", san?\"sanitize\":\"39x 719 traps + 8x OK controls\");"
       "  return err;"
       "}")
     "\n"))
@@ -557,6 +712,9 @@
   (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_nk_nog.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 t nil))
   (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_kn.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 nil t))
   (write-file (cat dir "/alien_dcn_tc_wide_bwd_dx_prep_f16_kn_nog.ptx") (w/dcn-tc-wide-bwd-dx-prep-ptx 'f16 nil nil))
+  (write-file (cat dir "/alien_dcn_tc_wide_zero_db4.ptx") (w/dcn-tc-wide-zero-db-ptx))
+  (write-file (cat dir "/alien_dcn_tc_wide_zero_db1.ptx") (w/dcn-tc-wide-zero-db1-ptx))
+  (write-file (cat dir "/alien_dcn_f32_fused_fwd_nk.ptx") (w/dcn-f32-fused-fwd-ptx))
   t)
 
 ;; Runs compute-sanitizer for each tool in tools on bpath dir --sanitize.
@@ -585,7 +743,7 @@
              (_kb (write-bwd-ptx! dir))
              (cpath (cat dir "/cr19_wide_drv.c"))
              (bpath (cat dir "/cr19_wide_drv"))
-             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p2b) "\n" (c-driver-p3b) "\n" (c-driver-p3) "\n"))))
+             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p2b) "\n" (c-driver-p3b) "\n" (c-driver-aux) "\n" (c-driver-aux-traps) "\n" (c-driver-p3) "\n"))))
         (let ((rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
           (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0)))
         (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
@@ -743,6 +901,53 @@
   (if (fx> l 5) t
     (progn (check-infer-pingpong-one! sess l) (check-infer-pingpong! sess (fx+ l 1)))))
 
+;; Downloads (dw_i . db_i) pairs for layers i..l-1 from params-only output handles.
+(def- dl-po-grads! ((sess rt/RtSession) (ops (list i64)) (i i64) (l i64) (acc (list (pair f32-vec f32-vec))))
+  -> (list (pair f32-vec f32-vec)) (!io !fs-ro !net !try)
+  (if (fx>= i l) (reverse acc)
+    (let ((dw (dl-f32! sess (at ops (fx+ 1 (fx* i 2))) 'bf16))
+          (db (dl-f32! sess (at ops (fx+ 2 (fx* i 2))) 'f32)))
+      (dl-po-grads! sess ops (fx+ i 1) l (cons (cons dw db) acc)))))
+
+;; Verifies dw/db A/B/A parity across downloaded (dw . db) pairs for params-only CUDA-Graph replay.
+(def- check-po-aba-layers! ((g1 (list (pair f32-vec f32-vec))) (g2 (list (pair f32-vec f32-vec)))
+                            (d i64) (dd i64) (i i64)) -> bool (!try)
+  (if (null g1) t
+    (let ((p1 (car g1)) (p2 (car g2)))
+      (check (cat "L=4 po A/B/A dw" (str i) " bit-exact") (f32-eq-p (car p1) (car p2) 0 dd))
+      (check (cat "L=4 po A/B/A db" (str i) " < 1e-6 rel (zero_db4)") (f64< (rel-l2-go (cdr p1) (cdr p2) 0 d 0.0 0.0) 1e-12))
+      (check-po-aba-layers! (cdr g1) (cdr g2) d dd (fx+ i 1)))))
+
+;; Live L=4 params-only CUDA-Graph A/B/A replay test exercising zero_db4 end-to-end (out/dw bit-exact, db < 1e-6 rel).
+(def- check-po-l4-aba! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 128) (d 128) (l 4) (bd (fx* b d)) (dd (fx* d d))
+         (cp (d/make-dcntcdyncfg b d l 'bf16 t t 'bf16))
+         (ks (d/dcn-tc-dyn-kernels-params-only cp))
+         (kp (load-ks! sess ks (map)))
+         (plp (d/dcn-tc-dyn-plan-compile-params-only! cp kp (p-refs (d/dcn-tc-dyn-input-keys cp) 0 (map))))
+         (pid (ok "pcp4" (rt/rt-plan-create sess (length (d/dcn-tc-dyn-input-keys cp))
+                                            (d/dcntcdynplan-out-regs plp) (d/dcntcdynplan-lines plp))))
+         (xa (up-rnd! sess 'bf16 bd 13 0.5)) (xb (up-rnd! sess 'bf16 bd 97 0.5))
+         (do1 (up-rnd! sess 'bf16 bd 73 0.2)) (do2 (up-rnd! sess 'bf16 bd 89 0.2))
+         (wbs (make-wb-list! sess 'bf16 d l 0 nil))
+         (pa (cons xa (cons do1 wbs))) (pb (cons xb (cons do2 wbs)))
+         (op1 (ok "l4a1" (rt/rt-plan-run sess pid pa nil)))
+         (vp1 (dl-f32! sess (at op1 0) 'bf16))
+         (g1 (dl-po-grads! sess op1 0 l nil))
+         (opb (ok "l4b" (rt/rt-plan-run sess pid pb nil)))
+         (vpb (dl-f32! sess (at opb 0) 'bf16))
+         (op2 (ok "l4a2" (rt/rt-plan-run sess pid pa nil)))
+         (vp2 (dl-f32! sess (at op2 0) 'bf16))
+         (g2 (dl-po-grads! sess op2 0 l nil)))
+    (check "L=4 po plan loads zero_db4" (has kp (w/dcn-tc-wide-zero-db-name)))
+    (check "L=4 po A != B" (not (f32-eq-p vp1 vpb 0 bd)))
+    (check "L=4 po A/B/A out bit-exact" (f32-eq-p vp1 vp2 0 bd))
+    (check-po-aba-layers! g1 g2 d dd 0)
+    (free-hs! sess op1) (free-hs! sess opb) (free-hs! sess op2)
+    (rt/rt-plan-free sess pid)
+    (free-hs! sess (cons xa (cons xb (cons do1 (cons do2 wbs)))))
+    t))
+
 ;; Live CUDA-Graph A/B/A replay test for wide infer & params-only train plans (out, dw, db) + L=1..5 ping-pong.
 (def- gate-gpu-aba! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((bpath (resolve-daemon!))
@@ -796,9 +1001,10 @@
                     (free-hs! sess op1) (free-hs! sess opb) (free-hs! sess op2)
                     (rt/rt-plan-free sess pid-i) (rt/rt-plan-free sess pid-p)
                     (free-hs! sess (list xa xb do1 do2 w0 b0 w1 b1))
+                    (check-po-l4-aba! sess)
                     (check-infer-pingpong! sess 1)
                     (check-bwd-prep-parity! sess)
-                    (print "[OK] cr19_aba_cgraph (infer+po A/B/A out/dw/db + L=1..5 ping-pong + L=3 bf16/f16 nk/kn parity)")
+                    (print "[OK] cr19_aba_cgraph (infer+po L=2/L=4 zero_db4 A/B/A out/dw/db + L=1..5 ping-pong + L=3 bf16/f16 nk/kn parity)")
                     t)))))
     (rt/rt-stop sess)
     (if (eq (at res 0) 'err) (error (str (at res 1))) t)))
