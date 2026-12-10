@@ -10,7 +10,7 @@
     local-state-new local-step-msg local-step-raw local-step-raw-budget
     local-stepout-state local-stepout-resp local-stepout-poisoned
     handle-stats handle-poll handle-new-id handle-get fast-step-get fast-get-body fast-range-body
-    patch-row-vals lookup-staged-row put-overlay
+    patch-row-vals lookup-staged-row put-overlay put-overlay-checked
     handle-query handle-subscribe handle-unsubscribe handle-sub-result
     handle-persist-failed handle-written handle-manifest-report handle-maintain-common)
 
@@ -106,17 +106,10 @@
                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                   ((res/Ok r0) (ss/make-stepout st (sc/encode-get-ok-resp r0) nil))))))))))
 
-  ;; Collect up to lim rows from sorted delta keys in [lo..hi] without hitting a full-table row cap.
-  (def- collect-delta-range-lim ((rmap (map i64 dbt/DbRow)) (ks (list i64)) (lo i64) (hi i64) (lim i64)
-                                 (cnt i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-    (cond
-      ((or (null ks) (fx>= cnt lim)) (reverse acc))
-      (t
-       (let ((k (car ks)))
-         (cond
-           ((fx< k lo) (collect-delta-range-lim rmap (cdr ks) lo hi lim cnt acc))
-           ((fx> k hi) (reverse acc))
-           (t (collect-delta-range-lim rmap (cdr ks) lo hi lim (fx+ cnt 1) (cons (get rmap k) acc))))))))
+  ;; Encode rows for direct R1 range scan, failing closed with ADM-ABI-ERR-TOO-LARGE when exceeding ADMP/ADMR limits.
+  (def- finish-fast-range ((rs (list dbt/DbRow))) -> (res/Result str i64)
+    (let ((enc (sc/encode-range-body-checked rs)))
+      (if (null enc) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc))))
 
   ;; Map a typed QryErr into a disjoint negative ABI error code for direct R1 reads.
   (def- abi-err-from-qry ((qe qr/QryErr)) -> i64
@@ -144,7 +137,7 @@
            ((res/Ok r0) (res/Ok (sc/encode-get-body r0))))))))
 
   ;; Direct in-process PK range scan returning raw Mv rows list [rows...] or typed ABI error code.
-  ;; Uses overflow-safe narrow-span check for narrow delta ranges and stops cleanly after lim rows on wide spans.
+  ;; Uses narrow delta scan for span <= 256, O(N log N) budgeted overlay merge for lim > 0, and bounded qry-exec.
   (def (fast-range-body r m) ((st (ss/CoreState r m)) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
     (let ((eng (ss/corestate-eng st)))
       (cond
@@ -158,29 +151,26 @@
            (if (null ts)
              (res/Err (sl/ADM-ABI-ERR-NOT-FOUND))
              (let ((sv (en/tablesnap-seg-view ts))
-                   (span (qr/narrow-span-or-neg lo hi 256)))
+                   (span (qr/narrow-span-or-neg lo hi 256))
+                   (cap-lim (fx+ (pr/ADMP-MAX-LIST-ITEMS) 1)))
                (cond
                  ((and (null sv) (fx>= span 1))
                   (res/Ok (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) lo hi span lim)))
-                 ((and (null sv) (fx> lim 0))
-                  (let* ((rm (en/tablesnap-delta-rows ts))
-                         (ks (cd/sort-i64 (map-keys rm) nil))
-                         (rs (collect-delta-range-lim rm ks lo hi lim 0 nil)))
-                    (res/Ok (sc/encode-range-body rs))))
-                 ((and (not (null sv)) (fx> lim 0))
-                  (match (rsv/row-seg-range-overlay-budgeted sv tid (en/tablesnap-delta-rows ts)
-                                                             (en/tablesnap-tombstones ts) lo hi lim 1000000)
-                    ((res/Err _) (res/Err (sl/ADM-ABI-ERR-NO-RESP)))
-                    ((res/Ok pr)
-                     (if (fx< (cdr pr) 0)
-                       (res/Err (sl/ADM-ABI-ERR-WORK-LIMIT))
-                       (res/Ok (sc/encode-range-body (car pr)))))))
+                 ((fx> lim 0)
+                  (let ((eff-lim (if (fx> lim cap-lim) cap-lim lim)))
+                    (match (rsv/row-seg-range-overlay-budgeted sv tid (en/tablesnap-delta-rows ts)
+                                                               (en/tablesnap-tombstones ts) lo hi eff-lim 1000000)
+                      ((res/Err _) (res/Err (sl/ADM-ABI-ERR-NO-RESP)))
+                      ((res/Ok pr)
+                       (if (fx< (cdr pr) 0)
+                         (res/Err (sl/ADM-ABI-ERR-WORK-LIMIT))
+                         (finish-fast-range (car pr)))))))
                  (t
                   (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng))))
                     (match (qr/qry-exec snap sid tid (qr/AccPkRange lo hi) (qr/QPredTrue) nil nil
                                         (qr/PageAll lim) (qr/make-qrybudget 10000000 16777216 100000))
                       ((res/Err qe) (res/Err (abi-err-from-qry qe)))
-                      ((res/Ok r0) (res/Ok (sc/encode-range-body (qr/qryresult-rows r0)))))))))))))))
+                      ((res/Ok r0) (finish-fast-range (qr/qryresult-rows r0))))))))))))))
 
   ;; Zero-Mv-allocation fast path for canonical 43-byte ADMQ OP-GET on a READY handle; returns nil on fallback.
   (def (fast-step-get r m) ((st0 (ss/CoreState r m)) (raw str) (budget i64)) -> (? (ss/StepOut (ss/CoreState r m)))
@@ -238,6 +228,16 @@
     (let* ((tm0 (get-or ov tid nil))
            (tm (if (null tm0) (map) tm0)))
       (put ov tid (put tm pk val))))
+
+  ;; Record one row change into the in-batch overlay map, verifying table existence once on first touch of `tid`.
+  (def put-overlay-checked ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (tid i64) (pk i64)
+                            (val (? dbt/DbRow))) -> (? (map i64 (map i64 (? dbt/DbRow))))
+    (let ((tm0 (get-or ov tid nil)))
+      (cond
+        ((not (null tm0)) (put ov tid (put tm0 pk val)))
+        ((not (has (en/dbsnap-tables (en/engine-staged-head-snap eng)) tid))
+         nil)
+        (t (put ov tid (put (map) pk val))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared Query & Live Subscription Handlers (OP-QUERY, OP-SUBSCRIBE/UNSUBSCRIBE/SUB-RESULT)
@@ -597,65 +597,70 @@
   ;; Local-Only Write, Publish & Checkpoint Handlers (Zero Sync Overhead)
   ;; ---------------------------------------------------------------------------
 
-  ;; Decode local write ops list without any SyncReplica tracking.
+  ;; Decode local write ops list without any SyncReplica tracking; records kind=3 patch indices for engine drops.
   (def- decode-local-ops ((eng en/Engine) (ov (map i64 (map i64 (? dbt/DbRow)))) (xs (vec pr/Mv))
-                           (i i64) (n i64) (acc (list cd/WriteOp)) (tids (list i64)) (drops (list (pair i64 i64))))
-      -> (res/Result (pair (pair (list cd/WriteOp) (list i64)) (list (pair i64 i64))) i64)
+                           (i i64) (n i64) (acc (list cd/WriteOp)) (tids (list i64)) (pidxs (list i64))) -> (res/Result (pair (pair (list cd/WriteOp) (list i64)) (list i64)) i64)
     (if (fx>= i n)
-      (res/Ok (cons (cons (reverse acc) (reverse tids)) (reverse drops)))
+      (res/Ok (cons (cons (reverse acc) (reverse tids)) (reverse pidxs)))
       (match (vec-ref xs i)
         ((pr/MvList opv)
-         (let ((kind (if (fx>= (vec-len opv) 3) (sc/mv-as-int (vec-ref opv 0)) nil))
-               (tid (if (fx>= (vec-len opv) 3) (sc/mv-as-int (vec-ref opv 1)) nil)))
-           (cond
-             ((or (null kind) (null tid)) (res/Err (sc/STATUS-BAD-REQUEST)))
-             ((or (fx= kind 1) (fx= kind 2))
-              (if (not (fx= (vec-len opv) 3))
-                (res/Err (sc/STATUS-BAD-REQUEST))
-                (match (sc/mv-to-dbrow (vec-ref opv 2))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok row)
-                   (let ((pk (dbt/dbrow-pk row)))
+          (let ((kind (if (fx>= (vec-len opv) 3) (sc/mv-as-int (vec-ref opv 0)) nil))
+                (tid (if (fx>= (vec-len opv) 3) (sc/mv-as-int (vec-ref opv 1)) nil)))
+            (cond
+              ((or (null kind) (null tid)) (res/Err (sc/STATUS-BAD-REQUEST)))
+              ((or (fx= kind 1) (fx= kind 2))
+               (if (not (fx= (vec-len opv) 3))
+                 (res/Err (sc/STATUS-BAD-REQUEST))
+                 (match (sc/mv-to-dbrow (vec-ref opv 2))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok row)
+                     (let ((pk (dbt/dbrow-pk row)))
+                       (cond
+                         ((fx= kind 1)
+                          (match (lookup-staged-row eng ov tid pk)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok cur)
+                             (if (not (null cur))
+                               (res/Err (sc/STATUS-DUPLICATE-KEY))
+                               (decode-local-ops eng (put-overlay ov tid pk row) xs (fx+ i 1) n
+                                                 (cons (cd/OpPut tid row) acc) (cons tid tids) pidxs)))))
+                         (t
+                          (let ((ov1 (put-overlay-checked eng ov tid pk row)))
+                            (if (null ov1)
+                              (res/Err (sc/status-from-eng (en/EngNotFound)))
+                              (decode-local-ops eng ov1 xs (fx+ i 1) n
+                                                (cons (cd/OpPut tid row) acc) (cons tid tids) pidxs))))))))))
+              ((fx= kind 3)
+               (if (not (fx= (vec-len opv) 4))
+                 (res/Err (sc/STATUS-BAD-REQUEST))
+                 (let ((pk (sc/mv-as-int (vec-ref opv 2))) (ps (sc/mv-as-list (vec-ref opv 3))))
+                   (if (or (null pk) (null ps))
+                     (res/Err (sc/STATUS-BAD-REQUEST))
                      (match (lookup-staged-row eng ov tid pk)
                        ((res/Err e) (res/Err e))
                        ((res/Ok cur)
-                        (if (and (fx= kind 1) (not (null cur)))
-                          (res/Err (sc/STATUS-DUPLICATE-KEY))
-                          (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
-                            (decode-local-ops eng (put-overlay ov tid pk row) xs (fx+ i 1) n
-                                              (cons (cd/OpPut tid row) acc) (cons tid tids) nd))))))))))
-             ((fx= kind 3)
-              (if (not (fx= (vec-len opv) 4))
-                (res/Err (sc/STATUS-BAD-REQUEST))
-                (let ((pk (sc/mv-as-int (vec-ref opv 2))) (ps (sc/mv-as-list (vec-ref opv 3))))
-                  (if (or (null pk) (null ps))
-                    (res/Err (sc/STATUS-BAD-REQUEST))
-                    (match (lookup-staged-row eng ov tid pk)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok cur)
-                       (if (null cur)
-                         (res/Err (sc/STATUS-NOT-FOUND))
-                         (match (patch-row-vals (dbt/dbrow-vals cur) ps 0 (vec-len ps))
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok nvs)
-                            (let ((nrow (dbt/make-dbrow pk nvs)))
-                              (decode-local-ops eng (put-overlay ov tid pk nrow) xs (fx+ i 1) n
-                                                (cons (cd/OpPut tid nrow) acc) (cons tid tids) drops)))))))))))
-             ((fx= kind 4)
-              (if (not (fx= (vec-len opv) 3))
-                (res/Err (sc/STATUS-BAD-REQUEST))
-                (let ((pk (sc/mv-as-int (vec-ref opv 2))))
-                  (if (null pk)
-                    (res/Err (sc/STATUS-BAD-REQUEST))
-                    (match (lookup-staged-row eng ov tid pk)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok cur)
-                       (if (null cur)
-                         (res/Err (sc/STATUS-NOT-FOUND))
-                         (decode-local-ops eng (put-overlay ov tid pk nil) xs (fx+ i 1) n
-                                           (cons (cd/OpDel tid pk) acc) (cons tid tids)
-                                           (cons (cons tid pk) drops)))))))))
-             (t (res/Err (sc/STATUS-BAD-REQUEST))))))
+                        (if (null cur)
+                          (res/Err (sc/STATUS-NOT-FOUND))
+                          (match (patch-row-vals (dbt/dbrow-vals cur) ps 0 (vec-len ps))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok nvs)
+                             (let ((nrow (dbt/make-dbrow pk nvs)))
+                               (decode-local-ops eng (put-overlay ov tid pk nrow) xs (fx+ i 1) n
+                                                 (cons (cd/OpPut tid nrow) acc) (cons tid tids) (cons i pidxs))))))))))))
+              ((fx= kind 4)
+               (if (not (fx= (vec-len opv) 3))
+                 (res/Err (sc/STATUS-BAD-REQUEST))
+                 (let ((pk (sc/mv-as-int (vec-ref opv 2))))
+                   (if (null pk)
+                     (res/Err (sc/STATUS-BAD-REQUEST))
+                     (match (lookup-staged-row eng ov tid pk)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok cur)
+                        (if (null cur)
+                          (res/Err (sc/STATUS-NOT-FOUND))
+                          (decode-local-ops eng (put-overlay ov tid pk nil) xs (fx+ i 1) n
+                                            (cons (cd/OpDel tid pk) acc) (cons tid tids) pidxs))))))))
+              (t (res/Err (sc/STATUS-BAD-REQUEST))))))
         (_ (res/Err (sc/STATUS-BAD-REQUEST))))))
 
   ;; Local OP-WRITE handler (zero sync overhead).
@@ -674,11 +679,12 @@
                 (match (decode-local-ops eng (map) ops-v 0 (vec-len ops-v) nil nil nil)
                   ((res/Err code) (ss/core-fail-out st code "adms: write decode or constraint failed"))
                   ((res/Ok dpr)
-                   (let ((wops (car (car dpr))) (tids (cdr (car dpr))) (drops (cdr dpr)))
-                     (match (en/eng-stage-write eng wops free-b)
+                   (let ((wops (car (car dpr))) (tids (cdr (car dpr))) (pidxs (cdr dpr)))
+                     (match (en/eng-stage-write-drops eng wops free-b pidxs)
                        ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                        ((res/Ok sr)
                         (let* ((lsn (en/stageresult-lsn sr))
+                               (drops (en/stageresult-dropped-pks sr))
                                (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil))
                                (st1 (ss/core-state-with-ready-step st (en/stageresult-engine sr)
                                                                    (ss/corestate-live st) 0 0 0
