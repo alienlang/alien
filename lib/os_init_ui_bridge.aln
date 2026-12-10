@@ -3,8 +3,8 @@
 ;;; Connects lib/os_boot_policy_wire.aln (canonical AOSD1 companion decoder) and kernel-authenticated os_init
 ;;; principals directly into Desktop Shell kernel services (lib/os_ui_svc_ops.aln ui_sys_confirm_request
 ;;; restricted to os_init dom=2, and lib/os_consent.aln P8 receipt-burn using real caller-supplied display/input
-;;; evidence — zero fabricated input events or synthetic timestamps in library code).
-;;; Strictly T3-HW only; excluded from T0/T1/T2/Stage 1/T3-Wasm closures.
+;;; evidence -- zero fabricated input events or synthetic timestamps in library code; exercises Desktop Shell's
+;;; v1 staging-confirmation path). Strictly T3-HW only; excluded from T0/T1/T2/Stage 1/T3-Wasm closures.
 
 (module os_init_ui_bridge
   (export
