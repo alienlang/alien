@@ -1108,11 +1108,15 @@
 
   ;; Forward PTX kernels required by mmoe-ple-packed-plan-build targeting arch ("sm_80" or "sm_90").
   (def mmoe-ple-packed-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
-    (let ((_a (check-arch! "mmoe-ple-packed-kernels-for" arch))
-          (_c (check-cfg! "mmoe-ple-packed-kernels-for" c))
-          (dt (mmoeplecfg-dt c)))
-      (list (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
-                               (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+    (let* ((_a (check-arch! "mmoe-ple-packed-kernels-for" arch))
+           (_c (check-cfg! "mmoe-ple-packed-kernels-for" c))
+           (dt (mmoeplecfg-dt c))
+           (use-m4 (and (fx= (mmoeplecfg-n-task-exp c) 0) (fx<= (mmoeplecfg-n-task c) 4))))
+      (list (if use-m4
+              (make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
+                                 (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256)
+              (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
+                                 (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256))
             (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt)
                                (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256))))
 
@@ -1129,7 +1133,11 @@
            (fused-bwd (and (fx= (mmoeplecfg-n-task-exp c) 0) (fx<= (mmoeplecfg-n-task c) 4)))
            (sk-wt0 (pk/mmoe-dwt0-splits dt (mmoeplecfg-b c) (mmoeplecfg-tw c) (mmoeplecfg-d-dim c))))
       (append
-        (list (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt) (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+        (list (if fused-bwd
+                (make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
+                                   (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256)
+                (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
+                                   (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256))
               (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
               (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
               (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
@@ -1180,7 +1188,9 @@
                       (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
                                          (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256)
                       (make-mmoeplekspec (pk/mmoe-splitk-sum-name dt)
-                                         (pk/mmoe-splitk-sum-ptx-for arch dt) 256))
+                                         (pk/mmoe-splitk-sum-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
+                                         (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256))
                 (cat-kspecs (cdr dts) arch)))))
 
   ;; Shared forward pass emitter: expert MLP -> gate proj -> fused gate-combine -> per-task towers.
@@ -1394,13 +1404,15 @@
   (def- emit-packed-projs ((c MmoePleCfg) (kids (map str i64)) (rx str) (rwe str) (rwg str) (p0 PlePe)) -> (list any)
     (let* ((bb (mmoeplecfg-b c)) (id (mmoeplecfg-in-dim c)) (dd (mmoeplecfg-d-dim c))
            (tt (mmoeplecfg-n-task c)) (ek (mmoe-ple-e-k c)) (etot (mmoe-ple-e-total c))
+           (nn (fx* tt ek))
            (p1 (lt-gemm p0 "none" rx rwe bb (fx* etot dd) id nil t)) (r-epre (last-reg p1))
-           (p2 (lt-gemm p1 "none" rx rwg bb (fx* tt ek) id nil t)))
+           (p2 (lt-gemm p1 "none" rx rwg bb nn id nil t)))
       (list p2 r-epre (last-reg p2))))
 
-  ;; Packed high-batch forward emitter: single expert pack + gate + 8-warp/CTA gate-combine-packed +
+  ;; Packed high-batch forward emitter: single expert pack + gate + 8-warp/CTA gate-combine +
   ;; batched BMM tower-0 + fused ReLU+GEMV tower-1.
-  (def- emit-packed-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 PlePe)) -> (pair PlePe (map str i64))
+  (def- emit-packed-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 PlePe))
+    -> (pair PlePe (map str i64))
     (let* ((dt (mmoeplecfg-dt c)) (dts (str dt))
            (bb (mmoeplecfg-b c)) (dd (mmoeplecfg-d-dim c))
            (tw (mmoeplecfg-tw c)) (tt (mmoeplecfg-n-task c))
@@ -1412,14 +1424,20 @@
            (p2 (car pr)) (r-eout (car (cdr pr))) (r-gl (car (cdr (cdr pr))))
            (p3 (alloc p2 dt (fx* (fx* tt bb) dd) nil)) (r-ymix (last-reg p3))
            (p4 (alloc p3 'f32 (fx* (fx* bb tt) ek) nil)) (r-pr (last-reg p4))
-           (p5 (klaunch p4 kids (pk/mmoe-gate-combine-packed-name dt)
-                        (pk/mmoe-gate-combine-packed-grid bb) 256
-                        (list (cat "r:" dts ":" (rref r-gl)) (cat "r:" dts ":" (rref r-eout))
-                              (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
-                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
-                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
-           (p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t))
-           (r-t0p (last-reg p6))
+           (p5 (if (and (fx= et 0) (fx<= tt 4))
+                 (klaunch p4 kids (pk/mmoe-gate-combine-mmoe4-name dt)
+                          (pk/mmoe-gate-combine-mmoe4-grid bb) 256
+                          (list (cat "r:" dts ":" (rref r-gl)) (cat "r:" dts ":" (rref r-eout))
+                                (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
+                                (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                (cat "s:u32:" (str tt)) (cat "s:u32:" (str es))))
+                 (klaunch p4 kids (pk/mmoe-gate-combine-packed-name dt)
+                          (pk/mmoe-gate-combine-packed-grid bb) 256
+                          (list (cat "r:" dts ":" (rref r-gl)) (cat "r:" dts ":" (rref r-eout))
+                                (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
+                                (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
+           (p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t)) (r-t0p (last-reg p6))
            (p7 (alloc p6 dt (fx* tt bb) nil)) (r-log (last-reg p7))
            (p8 (klaunch p7 kids (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-grid bb tt) 256
                         (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" rwt1)
@@ -1535,8 +1553,8 @@
                                  (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
            (p15 (lt-gemm p14 "none" (rref r-depre) rx (fx* etot dd) id bb t nil)) (r-dwe (last-reg p15))
            (p16 (lt-gemm p15 "none" (rref r-dgl) rx (fx* tt ek) id bb t nil)) (r-dwg (last-reg p16))
-           (p17 (lt-gemm p16 "none" (rref r-dgl) rwg bb id (fx* tt ek) nil nil)) (r-dxg (last-reg p17))
-           (p18 (lt-gemm-acc p17 (rref r-depre) rwe (rref r-dxg) bb id (fx* etot dd) nil nil)) (r-dx (last-reg p18))
+           (p17 (lt-gemm p16 "none" (rref r-depre) rwe bb id (fx* etot dd) nil nil)) (r-dxe (last-reg p17))
+           (p18 (lt-gemm-acc p17 (rref r-dgl) rwg (rref r-dxe) bb id (fx* tt ek) nil nil)) (r-dx (last-reg p18))
            (rm (put (put (put (put (put (put rm0 "loss" r-loss) "d_x" r-dx) "d_w_exp" r-dwe)
                               "d_w_gate" r-dwg) "d_w_t0" r-dwt0) "d_w_t1" r-dwt1)))
       (make-mmoepleplan (reverse (plepe-rev p18))
