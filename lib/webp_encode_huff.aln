@@ -710,7 +710,7 @@
                (emit-tok-s1-noa out wr cap w1 n1 tok-a tok-b ntok gt rt bt at0 dt (fx+ i 1)))))
           (t
            (if (fx> (fx+ wr 16) cap)
-             ""
+             (emit-tok-s1 out wr cap bb nb tok-a tok-b ntok gt rt bt at0 dt i)
              (let* ((lp (prefix-encode tb))
                     (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
                     (gl (fxand ge 15))
