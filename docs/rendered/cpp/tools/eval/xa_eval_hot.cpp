@@ -2590,7 +2590,9 @@ using AlInt = int64_t;
   } else if (al_is_pair(step) && al_truthy(xae_proper_list_p(step))) {
     const auto shd = al_head(step);
     if (al_is_pair(shd) ||
-      (al_is_sym(shd) && (!al_truthy(xae_thread_bad_head_p(al_string_downcase(al_str(shd))))))) {
+      (al_is_sym(shd) &&
+        (!al_is_null(shd)) &&
+        (!al_truthy(xae_thread_bad_head_p(al_string_downcase(al_str(shd))))))) {
       return true;
     } else {
       return xae_raise(al_cat("Invalid ->> step: ", xae_format_sexp(step)));
