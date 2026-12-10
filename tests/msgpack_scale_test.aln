@@ -102,10 +102,41 @@
                    (_ nil))))
            (_ nil)))))
 
+;; Encodes a 32-bit unsigned integer big-endian into sb.
+(def- push-be32 ((sb !strbuf) (n i64)) -> !strbuf
+  (strbuf-push-u32! sb (fxor (fxor (fxshl (fxand n 255) 24) (fxshl (fxand (fxshr n 8) 255) 16))
+                             (fxor (fxshl (fxand (fxshr n 16) 255) 8) (fxand (fxshr n 24) 255)))))
+
+;; Builds a valid array32 of n nils to verify counts above 65,535 do not wrap or corrupt depth.
+(def- make-arr32 ((n i64)) -> str
+  (cat (strbuf-to-str (push-be32 (strbuf-push-byte! (strbuf-new 8) 221) n))
+       (repeat-byte (bytes-byte 192) n)))
+
+;; Appends n distinct uint32 -> nil pairs (keys i..n-1) into sb for map32 decoding above 65,535 entries.
+(def- push-map-pairs ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb 206))
+           ((s2 !strbuf) (push-be32 s1 i))
+           ((s3 !strbuf) (strbuf-push-byte! s2 192)))
+      (push-map-pairs s3 (fx+ i 1) n))))
+
+;; Verifies large array32 (n = 65535, 65536, 131072) and map32 (n = 65536) containers decode with exact counts.
+(def- large-containers? () -> bool
+  (let* ((a65535 (mp/mp-decode (make-arr32 65535)))
+         (a65536 (mp/mp-decode (make-arr32 65536)))
+         (a131072 (mp/mp-decode (make-arr32 131072)))
+         (mwire (strbuf-to-str (push-map-pairs (push-be32 (strbuf-push-byte! (strbuf-new 400000) 223) 65536) 0 65536)))
+         (m65536 (mp/mp-decode mwire)))
+    (and (match a65535 ((res/Ok v) (match (mp/mp-items v) ((res/Some xs) (fx= (length xs) 65535)) (_ nil))) (_ nil))
+         (match a65536 ((res/Ok v) (match (mp/mp-items v) ((res/Some xs) (fx= (length xs) 65536)) (_ nil))) (_ nil))
+         (match a131072 ((res/Ok v) (match (mp/mp-items v) ((res/Some xs) (fx= (length xs) 131072)) (_ nil))) (_ nil))
+         (match m65536 ((res/Ok v) (match (mp/mp-entries v) ((res/Some es) (fx= (length es) 65536)) (_ nil))) (_ nil)))))
+
 ;; Warms the native path, then requires both the throughput and rejection bounds.
 (def main () -> str !io
   (let* ((xs (fixtures)) (warm (round-trips xs 12000 0 0))
          (ns (if (fx> warm 0) (best-scale xs 3 1152921504606846975) -1))
          (fast (report "100,000 mixed encode+decode round trips" ns 100000000))
-         (safe (bombs?)))
-    (if (and fast safe) "MSGPACK_SCALE_OK" "FAIL MessagePack scale or bomb gate")))
+         (safe (bombs?))
+         (large (large-containers?)))
+    (if (and fast safe large) "MSGPACK_SCALE_OK" "FAIL MessagePack scale or bomb gate")))
