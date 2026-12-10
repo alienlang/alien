@@ -54,19 +54,25 @@
       (fx+ (fx* sc0 (car ps)) (fx* sc1 (cdr ps)))))
 
   ;; Gap 4: Layout-2 (R=8, C=8) 2x8 x 8x2 signed int8 tile (target: AArch64 ARMv8.6 +i8mm smmla v.4s, v.16b, v.16b).
-  (def- smmla-2x2-loop ((w u8-vec) (a u8-vec) (k i64) (c00 i64) (c01 i64) (c10 i64) (c11 i64)) -> i64
+  ;; Stores all 4 distinct 2x2 output lanes (c00, c01, c10, c11) separately into out[0..3] so the tile
+  ;; cannot be algebraically collapsed to a 1D dot product.
+  (def- smmla-2x2-loop ((w u8-vec) (a u8-vec) (k i64) (c00 i64) (c01 i64) (c10 i64) (c11 i64)
+                        (out !i32-vec)) -> !i32-vec
     (if (fx>= k 8)
-      (fx+ (fx+ c00 c01) (fx+ c10 c11))
+      (let* (((o0 !i32-vec) (i32-vec-set out 0 c00))
+             ((o1 !i32-vec) (i32-vec-set o0 1 c01))
+             ((o2 !i32-vec) (i32-vec-set o1 2 c10)))
+        (i32-vec-set o2 3 c11))
       (let ((w0 (s8 (u8-vec-ref w k)))
             (w1 (s8 (u8-vec-ref w (fx+ k 8))))
             (a0 (s8 (u8-vec-ref a k)))
             (a1 (s8 (u8-vec-ref a (fx+ k 8)))))
         (smmla-2x2-loop w a (fx+ k 1) (fx+ c00 (fx* w0 a0)) (fx+ c01 (fx* w0 a1))
-                        (fx+ c10 (fx* w1 a0)) (fx+ c11 (fx* w1 a1))))))
+                        (fx+ c10 (fx* w1 a0)) (fx+ c11 (fx* w1 a1)) out))))
 
-  ;; Gap 4 entry: 2x8 weight tile x 8x2 activation tile summed into i32.
-  (def gap-i8mm-smmla-tile ((w u8-vec) (a u8-vec)) -> i64
-    (smmla-2x2-loop w a 0 0 0 0 0))
+  ;; Gap 4 entry: 2x8 weight tile x 8x2 activation tile writing 4 distinct i32 lanes into out[0..3].
+  (def gap-i8mm-smmla-tile ((w u8-vec) (a u8-vec) (out !i32-vec)) -> !i32-vec
+    (smmla-2x2-loop w a 0 0 0 0 0 out))
 
   ;; Gap 5: Unsigned 4-bit [0..15] x signed 8-bit dot (target: Wasm32 i32x4.relaxed_dot_i8x16_i7x16_add_s).
   (def gap-wasm-relaxed-u4s8-dot ((u4 u8-vec) (a u8-vec) (i i64) (n i64) (acc i64)) -> i64
@@ -92,9 +98,13 @@
       (gap-q8-u8-vsdot-off w wo a ao (fx+ j 1)
                            (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))
 
-  ;; Fill u8-vec with deterministic signed-byte pattern.
+  ;; Fill u8-vec slice [start, end) with deterministic signed-byte pattern val.
+  (def- fill-u8-range ((v !u8-vec) (i i64) (end i64) (val i64)) -> !u8-vec
+    (if (fx>= i end) v (fill-u8-range (u8-vec-set v i val) (fx+ i 1) end val)))
+
+  ;; Fill u8-vec [0, n) with deterministic signed-byte pattern val.
   (def- fill-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> !u8-vec
-    (if (fx>= i n) v (fill-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
+    (fill-u8-range v i n val))
 
   ;; Self-verify all 6 minimized compiler-gap reproducers against exact analytical sums; returns 0 on pass.
   (def gap-verify-all () -> i64
@@ -108,8 +118,13 @@
            (q4kw (fill-u8 (u8-vec-make 32 0) 0 32 83))
            (q4ka (fill-u8 (u8-vec-make 64 0) 0 64 2))
            (g3 (gap-q4-k-nibble-dot q4kw q4ka 7 11))
-           ;; 2x8 (all -3) x 8x2 (all 5) -> 4 cells * 8 * (-15) = -480.
-           (g4 (gap-i8mm-smmla-tile w32 a32))
+           ;; Asymmetric 2x8 weights (row 0 = +2, row 1 = -5) x 8x2 acts (col 0 = +3, col 1 = -7):
+           ;; 4 pairwise-distinct lanes: c00 = 48, c01 = -112, c10 = -120, c11 = 280.
+           (smw (fill-u8-range (fill-u8-range (u8-vec-make 16 0) 0 8 2) 8 16 251))
+           (sma (fill-u8-range (fill-u8-range (u8-vec-make 16 0) 0 8 3) 8 16 249))
+           (g4 (gap-i8mm-smmla-tile smw sma (i32-vec-make 4 0)))
+           (g4-ok (and (fx= (i32-vec-ref g4 0) 48) (fx= (i32-vec-ref g4 1) -112)
+                       (fx= (i32-vec-ref g4 2) -120) (fx= (i32-vec-ref g4 3) 280)))
            ;; u4 = 9, a = -3, n = 32 -> 32 * (-27) = -864.
            (u4v (fill-u8 (u8-vec-make 32 0) 0 32 9))
            (g5 (gap-wasm-relaxed-u4s8-dot u4v w32 0 32 0))
@@ -117,6 +132,6 @@
            (wb (fill-u8 (u8-vec-make 68 0) 0 68 253))
            (ab (fill-u8 (u8-vec-make 72 0) 0 72 5))
            (g6 (gap-runtime-dispatch-q8 wb ab 0 2 0)))
-      (if (and (fx= g1 -480) (fx= g2 -240) (fx= g3 4864) (fx= g4 -480) (fx= g5 -864) (fx= g6 -960))
+      (if (and (fx= g1 -480) (fx= g2 -240) (fx= g3 4864) g4-ok (fx= g5 -864) (fx= g6 -960))
         0
         1))))
