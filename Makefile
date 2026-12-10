@@ -1458,6 +1458,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_boot_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
