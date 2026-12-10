@@ -19,6 +19,7 @@
 
 (import result :as res)
 (import os_ui_json_lite :as json)
+(import os_access :as acc)
 (import os_sys :as y)
 (import os_ui_access :as ui)
 (import os_ui_profiles :as prof)
@@ -34,6 +35,10 @@
 (import os_ui_svc_io :as svcio)
 (import os_ui_svc_ops :as svcops)
 (import os_ui_service :as uisvc)
+(import os_fs_wire :as fsw)
+(import os_fs_store :as fss)
+(import os_fs_query :as fsq)
+(import os_fs_desktop :as dfs)
 
 ;; Derive an unguessable 52-bit integer from SHA-256(host_token "|" tag "|" seq).
 (def- mac-handle-52 ((tok str) (tag str) (seq i64)) -> i64
@@ -120,6 +125,255 @@
     (if (fx= k 8) nil (svc/uikernelstate-pending-draw-written st))
     (if (fx= k 8) nil (svc/uikernelstate-pending-draw-settled st))
     (svc/uikernelstate-recompose-needed st) nil t (svc/uikernelstate-fs-catalog st)))
+
+;; Update domains, tile-jobs, tile-resident, and fs-catalog on UiKernelState atomically.
+(def- kst-with-fs-sync ((st svc/UiKernelState) (doms (map i64 acc/DomainState))
+                        (tj (map i64 svc/UiObjectTileJob)) (tr (map i64 i64)) (fc (map str any))) -> svc/UiKernelState
+  (svc/make-uikernelstate
+    (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st)
+    (svc/uikernelstate-watchdog-ms st) (svc/uikernelstate-wall-ms st) (svc/uikernelstate-watchdog-wall-ms st)
+    (svc/uikernelstate-page-visible st) (svc/uikernelstate-pres-facts st) (svc/uikernelstate-rows st)
+    doms (svc/uikernelstate-egress-epochs st) (svc/uikernelstate-caps st)
+    (svc/uikernelstate-display st) (svc/uikernelstate-ring st) (svc/uikernelstate-wm st)
+    (svc/uikernelstate-shell st) (svc/uikernelstate-ledger st) (svc/uikernelstate-media st)
+    (svc/uikernelstate-focus st) (svc/uikernelstate-queues st) (svc/uikernelstate-gestures st)
+    (svc/uikernelstate-pub-slots st) (svc/uikernelstate-pubs st) (svc/uikernelstate-pub-ver-seq st)
+    (svc/uikernelstate-reservations st) (svc/uikernelstate-next-ep-resv st) (svc/uikernelstate-outbound st)
+    (svc/uikernelstate-preps st) tj tr (svc/uikernelstate-inspector-grants st)
+    (svc/uikernelstate-next-id st) (svc/uikernelstate-dom-names st) (svc/uikernelstate-op-gens st)
+    (svc/uikernelstate-ref-state st) (svc/uikernelstate-effects st)
+    (svc/uikernelstate-pending-draw-id st) (svc/uikernelstate-pending-draw-written st)
+    (svc/uikernelstate-pending-draw-settled st) (svc/uikernelstate-recompose-needed st) nil t fc))
+
+;; Convert a list of DesktopVal items into a JSON vector.
+(def- dv-list-to-vec ((xs (list dfs/DesktopVal)) (acc (vec any))) -> (vec any)
+  (if (null xs) acc (dv-list-to-vec (cdr xs) (vec-push acc (dv-to-json-val (car xs))))))
+
+;; Convert a strictly-typed DesktopVal map into a JSON-serializable map.
+(def- dv-map-loop ((ks (list str)) (src (map str dfs/DesktopVal)) (dst (map str any))) -> (map str any)
+  (if (null ks) dst (dv-map-loop (cdr ks) src (put dst (car ks) (dv-to-json-val (get src (car ks)))))))
+
+;; Convert a strictly-typed DesktopVal into a JSON-serializable value (using json-false for nil bools).
+(def- dv-to-json-val ((v dfs/DesktopVal)) -> any
+  (match v
+    ((dfs/DvBool b) (if b t (json/json-false)))
+    ((dfs/DvI64 n) n)
+    ((dfs/DvStr s) s)
+    ((dfs/DvList xs) (dv-list-to-vec xs (vec)))
+    ((dfs/DvMap m) (dv-map-loop (map-keys m) m (map)))))
+
+;; Convert a DesktopVal map to a JSON-serializable map.
+(def- dv-map-to-json ((m (map str dfs/DesktopVal))) -> (map str any)
+  (dv-map-loop (map-keys m) m (map)))
+
+;; Build JSON response string from a DesktopFsOut result, merging ok/code/detail/outcome_kind/media_changed/dirty.
+(def- dfs-out-json ((out dfs/DesktopFsOut)) -> str
+  (let* ((base (dv-map-to-json (dfs/desktopfsout-payload out)))
+         (m1 (merge-map base (map "ok" (if (dfs/desktopfsout-ok out) t (json/json-false))
+                                  "code" (dfs/desktopfsout-code out)
+                                  "outcome_kind" (dfs/desktopfsout-outcome-kind out)
+                                  "media_changed" (if (dfs/desktopfsout-media-changed out) t (json/json-false))
+                                  "dirty" (if (dfs/desktopfsout-dirty out) t (json/json-false)))))
+         (m2 (if (dfs/desktopfsout-ok out) m1 (put m1 "detail" (dfs/desktopfsout-detail out)))))
+    (json/stringify m2)))
+
+;; Collect string elements from a JSON vector strictly (returns nil on any non-string element).
+(def- jm-vec-strs-strict ((v any) (i i64) (n i64) (acc (list str))) -> (pair bool (list str))
+  (if (fx>= i n) (cons t (reverse acc))
+    (let ((el (vec-ref v i)))
+      (if (stringp el) (jm-vec-strs-strict v (fx+ i 1) n (cons el acc)) (cons nil nil)))))
+
+;; Collect string elements from a JSON list strictly (returns nil on any non-string element).
+(def- jm-pair-strs-strict ((xs any) (acc (list str))) -> (pair bool (list str))
+  (cond ((null xs) (cons t (reverse acc)))
+        ((not (pairp xs)) (cons nil nil))
+        ((stringp (car xs)) (jm-pair-strs-strict (cdr xs) (cons (car xs) acc)))
+        (t (cons nil nil))))
+
+;; Strictly parse optional JSON string array (absent -> Ok nil, malformed type/elem -> Err nil).
+(def- jm-opt-str-list ((m any) (k str)) -> (pair bool (list str))
+  (if (or (not (mapp m)) (not (has m k))) (cons t nil)
+    (let ((v (get m k)))
+      (cond ((vecp v) (jm-vec-strs-strict v 0 (vec-len v) nil))
+            ((or (null v) (pairp v)) (jm-pair-strs-strict v nil))
+            (t (cons nil nil))))))
+
+;; Strictly copy string->string entries from a JSON map (fails on any non-string key/value).
+(def- jm-str-map-strict ((ks (list any)) (src any) (acc (map str str))) -> (pair bool (map str str))
+  (if (null ks) (cons t acc)
+    (let* ((ek (car ks)) (ev (get src ek)))
+      (if (and (stringp ek) (stringp ev)) (jm-str-map-strict (cdr ks) src (put acc ek ev)) (cons nil (map))))))
+
+;; Strictly parse optional JSON string->string map (absent -> Ok empty, wrong type -> Err).
+(def- jm-opt-str-map ((m any) (k str)) -> (pair bool (map str str))
+  (if (or (not (mapp m)) (not (has m k))) (cons t (map))
+    (let ((src (get m k)))
+      (if (mapp src) (jm-str-map-strict (map-keys src) src (map)) (cons nil (map))))))
+
+;; Strictly validate one field of JSON map m against kind tag (1=opt-i64, 2=opt-str, 3=req-str, 4=opt-bool, 5=opt-str-list, 6=opt-str-map, 7=req-str-list, 8=req-i64).
+(def- valid-field-p ((m any) (k str) (kind i64)) -> bool
+  (let ((pres (and (mapp m) (has m k))))
+    (cond
+      ((and (not pres) (or (fx= kind 3) (fx= kind 7) (fx= kind 8))) nil)
+      ((not pres) t)
+      (t (let ((v (get m k)))
+           (cond
+             ((or (fx= kind 1) (fx= kind 8)) (fixnump v))
+             ((or (fx= kind 2) (fx= kind 3)) (stringp v))
+             ((fx= kind 4) (or (eq v t) (null v) (eq v 'json-true) (json/json-false-p v)))
+             ((or (fx= kind 5) (fx= kind 7)) (car (jm-opt-str-list m k)))
+             ((fx= kind 6) (car (jm-opt-str-map m k)))
+             (t nil)))))))
+
+;; Parse next key:kind pair from compact spec string "k1:1,k2:3" and validate against JSON map m.
+(def- valid-spec-loop ((m any) (sp str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((ci (string-find sp ":" i))
+           (cm (string-find sp "," (fx+ ci 1)))
+           (k (sub sp i ci))
+           (kind (fx- (byte sp (fx+ ci 1)) 48)))
+      (if (not (valid-field-p m k kind)) nil
+        (valid-spec-loop m sp (if (fx< cm 0) n (fx+ cm 1)) n)))))
+
+;; Validate JSON map m against compact comma-separated "key:kind" rule string.
+(def- valid-spec-p ((m any) (sp str)) -> bool (valid-spec-loop m sp 0 (len sp)))
+
+;; Validate optional now_ms on any host_fs_* request (strict fixnum, safe range, monotonic >= cur-now).
+(def- host-fs-now-check ((m any) (cur-now i64)) -> (pair bool i64)
+  (if (not (valid-field-p m "now_ms" 1)) (cons nil -1)
+    (let ((v (jm-i64 m "now_ms" cur-now)))
+      (if (and (safe-id-p v 0) (fx>= v cur-now)) (cons t v) (cons nil -1)))))
+
+;; True when string s starts with prefix pfx.
+(def- str-starts-with-p ((s str) (pfx str)) -> bool
+  (let ((n (len pfx))) (and (fx>= (len s) n) (equal (sub s 0 n) pfx))))
+
+;; Copy non-Space-1 entries from fs-catalog, purging all obj:1:* and slot:* entries targeting space_id==1.
+(def- purge-space1-catalog ((ks (list str)) (fc (map str any)) (acc (map str any))) -> (map str any)
+  (if (null ks) acc
+    (let* ((k (car ks)) (v (get fc k))
+           (drop-p (or (str-starts-with-p k "obj:1:")
+                       (and (str-starts-with-p k "slot:") (mapp v) (has v "space_id") (equal (get v "space_id") 1)))))
+      (purge-space1-catalog (cdr ks) fc (if drop-p acc (put acc k v))))))
+
+;; Register live Space 1 projected objects into UiKernelState fs-catalog.
+(def- apply-proj-objs ((st svc/UiKernelState) (objs (list dfs/DesktopObjProj))) -> svc/UiKernelState
+  (if (null objs) st
+    (let ((o (car objs)))
+      (apply-proj-objs
+        (svcio/os-ui-svc-register-fs-obj st 1 (dfs/desktopobjproj-obj-id o) (dfs/desktopobjproj-cid-hex o)
+          (dfs/desktopobjproj-policy-epoch o) (dfs/desktopobjproj-type-bit o) (dfs/desktopobjproj-conf-cls o)
+          (dfs/desktopobjproj-allowed-sinks o) (dfs/desktopobjproj-origin-foreign o)
+          (dfs/desktopobjproj-owner-dom o) (dfs/desktopobjproj-label o) (dfs/desktopobjproj-meta-rev o) t)
+        (cdr objs)))))
+
+;; Check whether a pinned tile job auth record still matches live Space 1 authority in FsStore.
+(def- tile-job-still-valid-p ((dstate dfs/DesktopFsState) (pin (vec any))) -> bool
+  (let ((st (dfs/desktopfsstate-store dstate)) (ph (dfs/desktopfsstate-mount-phase dstate)))
+    (if (or (null st) (not (or (equal ph "writable") (equal ph "degraded_ro") (equal ph "mounted_pending_persist")))) nil
+      (let* ((sid (vec-ref pin 0)) (slid (vec-ref pin 1)) (sep (vec-ref pin 2)) (oep (vec-ref pin 3))
+             (oid (vec-ref pin 4)) (pep (vec-ref pin 5)) (cid (vec-ref pin 6))
+             (sp (fss/os-fs-get-space st sid)) (ct (fss/fsstore-cap-table st)))
+        (and (not (null sp)) (not (fsw/spacestate-op-revoked sp)) (fx= (fsw/spacestate-obj-epoch sp) oep)
+             (has ct slid) (acc/caprecord-active (get ct slid)) (fx= (acc/caprecord-slot-epoch (get ct slid)) sep)
+             (has (fsw/spacestate-entries sp) oid)
+             (let ((om (get (fsw/spacestate-entries sp) oid)))
+               (and (fx= (fsw/objectmeta-policy-epoch om) pep)
+                    (equal (dfs/os-fs-desktop-bytes-to-hex (fsw/objectmeta-cid om)) cid))))))))
+
+;; Retire invalidated or completed Space 1 tile jobs and decrement tile-resident[dom] by w*h*4 (clamped >= 0).
+(def- retire-tile-jobs-loop ((jids (list i64)) (dstate dfs/DesktopFsState) (tjobs (map i64 svc/UiObjectTileJob))
+                             (tres (map i64 i64)) (tauth (map i64 any)))
+    -> (pair (pair (map i64 svc/UiObjectTileJob) (map i64 i64)) (map i64 any))
+  (if (null jids) (cons (cons tjobs tres) tauth)
+    (let* ((jid (car jids)) (jb (get tjobs jid))
+           (retire-p (or (svc/uiobjecttilejob-cancelled jb)
+                         (and (has tauth jid) (not (tile-job-still-valid-p dstate (get tauth jid)))))))
+      (if (not retire-p)
+        (retire-tile-jobs-loop (cdr jids) dstate tjobs tres tauth)
+        (let* ((dom (svc/uiobjecttilejob-dom jb))
+               (bytes (fx* (fx* (svc/uiobjecttilejob-w jb) (svc/uiobjecttilejob-h jb)) 4))
+               (cur (if (has tres dom) (get tres dom) 0))
+               (nxt (let ((v (fx- cur bytes))) (if (fx< v 0) 0 v))))
+          (retire-tile-jobs-loop (cdr jids) dstate (del tjobs jid) (put tres dom nxt) (del tauth jid)))))))
+
+;; Prune stale tile_job_auth sidecar entries no longer live in UiKernelState.tile-jobs.
+(def- prune-tile-auth-loop ((ks (list i64)) (tjobs (map i64 svc/UiObjectTileJob)) (tauth (map i64 any))) -> (map i64 any)
+  (if (null ks) tauth
+    (let ((jid (car ks)))
+      (if (and (has tjobs jid) (not (svc/uiobjecttilejob-cancelled (get tjobs jid))))
+        (prune-tile-auth-loop (cdr ks) tjobs tauth)
+        (prune-tile-auth-loop (cdr ks) tjobs (del tauth jid))))))
+
+;; Monotonically join FsStore.domains[*] provenance tuples into UiKernelState.domains[*].
+(def- sync-prov-loop ((ks (list i64)) (fs-doms (map i64 acc/DomainState)) (ui-doms (map i64 acc/DomainState)))
+    -> (map i64 acc/DomainState)
+  (if (null ks) ui-doms
+    (let ((did (car ks)))
+      (if (not (has ui-doms did)) (sync-prov-loop (cdr ks) fs-doms ui-doms)
+        (let* ((fd (get fs-doms did)) (ud (get ui-doms did))
+               (hwm (let ((a (acc/domainstate-hwm-cls fd)) (b (acc/domainstate-hwm-cls ud))) (if (fx> a b) a b)))
+               (fhwm (let ((a (acc/domainstate-foreign-hwm fd)) (b (acc/domainstate-foreign-hwm ud))) (if (fx> a b) a b)))
+               (sk (fxand (acc/domainstate-sinks-ceil fd) (acc/domainstate-sinks-ceil ud)))
+               (ud1 (acc/make-domainstate (acc/domainstate-dom-id ud) (acc/domainstate-name ud)
+                                          (acc/domainstate-gen ud) (acc/domainstate-untrusted ud)
+                                          hwm fhwm sk (acc/domainstate-slot-count ud))))
+          (sync-prov-loop (cdr ks) fs-doms (put ui-doms did ud1)))))))
+
+;; Synchronize live FsStore domain provenance and Space 1 catalog projection atomically onto UiKernelState.
+(def- apply-fs-catalog-projection ((st svc/UiKernelState) (dstate dfs/DesktopFsState) (tauth (map i64 any)))
+    -> (pair svc/UiKernelState (map i64 any))
+  (let* ((proj (dfs/os-fs-desktop-projection dstate))
+         (fc0 (svc/uikernelstate-fs-catalog st))
+         (fc1 (purge-space1-catalog (map-keys fc0) fc0 (map)))
+         (st0 (kst-with-fs-sync st (svc/uikernelstate-domains st) (svc/uikernelstate-tile-jobs st)
+                                (svc/uikernelstate-tile-resident st) fc1))
+         (st1 (apply-proj-objs st0 (dfs/desktopcatalogprojection-objects proj)))
+         (fsl (dfs/desktopcatalogprojection-files-slot-id proj))
+         (st2 (if (fx> fsl 0)
+                (let ((sr (svcio/os-ui-svc-register-fs-slot st1 3 1 fsl 1 (dfs/desktopcatalogprojection-files-slot-epoch proj)
+                            t (dfs/desktopcatalogprojection-files-op-mask proj) (dfs/desktopcatalogprojection-files-sink-mask proj))))
+                  (if (or (dfs/desktopcatalogprojection-space1-revoked proj) (not (dfs/desktopcatalogprojection-files-slot-active proj)))
+                    (svcio/os-ui-svc-revoke-fs-slot sr 3 1 fsl) sr))
+                st1))
+         (fst (dfs/desktopfsstate-store dstate))
+         (doms1 (if (null fst) (svc/uikernelstate-domains st2)
+                  (sync-prov-loop (map-keys (fss/fsstore-domains fst)) (fss/fsstore-domains fst) (svc/uikernelstate-domains st2))))
+         (ret (retire-tile-jobs-loop (map-keys (svc/uikernelstate-tile-jobs st2)) dstate
+                                     (svc/uikernelstate-tile-jobs st2) (svc/uikernelstate-tile-resident st2) tauth))
+         (tjobs1 (car (car ret))) (tres1 (cdr (car ret)))
+         (tauth1 (prune-tile-auth-loop (map-keys (cdr ret)) tjobs1 (cdr ret))))
+    (cons (kst-with-fs-sync st2 doms1 tjobs1 tres1 (svc/uikernelstate-fs-catalog st2)) tauth1)))
+
+;; Delete all normal-purpose fs_slice_resps handles while retaining quarantine_drain handles if any.
+(def- purge-normal-fs-slices ((ks (list i64)) (sm (map i64 any))) -> (map i64 any)
+  (if (null ks) sm
+    (let* ((hid (car ks)) (rec (get sm hid)))
+      (purge-normal-fs-slices (cdr ks) (if (and (vecp rec) (equal (vec-ref rec 3) "quarantine_drain")) sm (del sm hid))))))
+
+;; Clear staged load buffer, confirm tokens, fs_app_resps, and normal (or all) fs_slice_resps on fence transitions.
+(def- fence-fs-handles ((g (map str any)) (clear-all-slices bool)) -> (map str any)
+  (let* ((d0 (if (has g "fs") (get g "fs") nil))
+         (g1 (if (not (null d0)) (put g "fs" (dfs/os-fs-desktop-load-abort d0)) g))
+         (g2 (merge-map g1 (map "confirm_tokens" (map) "fs_app_resps" (map) "fs_app_resp_keys" nil))))
+    (if clear-all-slices
+      (merge-map g2 (map "fs_slice_resps" (map) "fs_slice_resp_keys" nil))
+      (let ((sm1 (purge-normal-fs-slices (map-keys (get g2 "fs_slice_resps")) (get g2 "fs_slice_resps"))))
+        (merge-map g2 (map "fs_slice_resps" sm1 "fs_slice_resp_keys" (map-keys sm1)))))))
+
+;; Store a purpose-bound binary FS export slice under an odd 52-bit MAC handle (ring max 16).
+(def- put-fs-slice ((g (map str any)) (off i64) (cnt i64) (dseq i64) (purpose str)) -> (pair (map str any) i64)
+  (ring-put g "next_fs_slice_rid" "fs_slice_resps" "fs_slice_resp_keys" "fsslice" t 16 (vec off cnt dseq purpose)))
+
+;; Store an authenticated app afs_* response under a dedicated even 52-bit MAC handle (ring max 16).
+(def- put-fs-app-resp ((g (map str any)) (rec (vec any))) -> (pair (map str any) i64)
+  (ring-put g "next_fs_app_rid" "fs_app_resps" "fs_app_resp_keys" "fsapp" nil 16 rec))
+
+;; Delete every unread fs_app_resps record bound to target-slot after boot-local slot revocation.
+(def- purge-fs-app-by-slot ((ks (list i64)) (rm (map i64 any)) (target-slot i64)) -> (map i64 any)
+  (if (null ks) rm
+    (let* ((hid (car ks)) (rec (get rm hid)))
+      (purge-fs-app-by-slot (cdr ks) (if (and (vecp rec) (fx= (vec-ref rec 8) target-slot)) (del rm hid) rm) target-slot))))
 
 ;; Replace ScanoutAuthority inside UiKernelState's consent ledger.
 (def- kst-with-sa ((st svc/UiKernelState) (sa con/ScanoutAuthority)) -> svc/UiKernelState
@@ -424,10 +678,20 @@
             (pr (json/parse-unique-capped (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)) 16)))
        (if (or (not (car pr)) (not (mapp (cdr pr)))) -2
          (let* ((mm (cdr pr)) (host-nonce (jm-str mm "host_nonce" ""))
-                (params (prof/os-ui-prof-demo-params)) (rows (prof/os-ui-prof-demo-rows)))
+                (params (prof/os-ui-prof-demo-params)) (rows (prof/os-ui-prof-demo-rows))
+                (prev-mode (if (and already (has prev "fs_mode") (stringp (get prev "fs_mode"))) (get prev "fs_mode") ""))
+                (fs-mode (if already prev-mode (jm-str mm "fs_mode" "demo_fixture")))
+                (prev-bid (if (and already (has prev "boot_id") (fixnump (get prev "boot_id"))) (get prev "boot_id") 0))
+                (prev-kst (if (and already (has prev "svc")) (uisvc/uiservicestate-kst (get prev "svc")) nil))
+                (prev-now (if (not (null prev-kst)) (svc/uikernelstate-now-ms prev-kst) 0))
+                (now-ms (let ((t0 (jm-i64 mm "now_ms" (if (fx> prev-now 0) prev-now 1000)))) (if (safe-id-p t0 0) t0 -1))))
            (cond
              ((not (valid-nonce-p host-nonce)) -2)
+             ((not (or (equal fs-mode "demo_fixture") (equal fs-mode "live"))) -2)
+             ((fx< now-ms 0) -2)
              ((and already (not (equal (jm-str mm "host_token" "") (get prev "host_token")))) -4)
+             ((and already (fx< now-ms prev-now)) -2)
+             ((and already (equal fs-mode "live") (fx<= boot-id prev-bid)) -2)
              (t
               (let ((aosd1-r (prof/os-ui-aosd1-hex params rows (prof/os-ui-prof-demo-ceils)
                                                    (prof/os-ui-prof-demo-platform))))
@@ -436,11 +700,19 @@
                          (prev-cam (and already (not (null (get prev "cam_live")))))
                          (prev-mic (and already (not (null (get prev "mic_live")))))
                          (ag0 (fx+ (if already (jm-i64 prev "auth_gen" 0) 0) 1))
-                         (now-ms (let ((t0 (jm-i64 mm "now_ms" 1000))) (if (safe-id-p t0 0) t0 1000)))
                          (framed (or (and already (not (null (get prev "framed_ro"))))
                                      (fx= (fxand flags 1) 1) (jm-bool mm "framed_ro" nil)))
                          (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
-                         (st0 (seed-demo-catalog (res/ok-val (svcio/os-ui-svc-new boot-id params rows nil t t t now-ms))))
+                         (live-p (equal fs-mode "live"))
+                         (dfs0 (if (and already (has prev "fs"))
+                                 (dfs/os-fs-desktop-load-abort (get prev "fs"))
+                                 (dfs/os-fs-desktop-new-awaiting (jm-i64 mm "usable_bytes" 262144))))
+                         (st-raw (res/ok-val (svcio/os-ui-svc-new boot-id params rows nil t t t now-ms)))
+                         (st0 (if live-p
+                                (let ((ph (dfs/desktopfsstate-mount-phase dfs0)))
+                                  (if (or (equal ph "writable") (equal ph "degraded_ro") (equal ph "mounted_pending_persist"))
+                                    (car (apply-fs-catalog-projection st-raw dfs0 (map))) st-raw))
+                                (seed-demo-catalog st-raw)))
                          (sa0 (kst-sa st0)) (sa1 (if framed (con/os-consent-latch-framed-ro sa0) sa0))
                          (st1 (kst-with-sa st0 sa1))
                          (sv6 (bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1))
@@ -451,23 +723,29 @@
                                (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
                                framed t prev-cam prev-mic "none" 0))
                          (g (g-with-frame
-                              (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv6
-                                   "ks" (res/ok-val (ks/os-ks-fixture-new boot-id)) "framed_ro" framed
-                                   "cam_live" (eff-ind st1 (med/SENSOR-CAMERA) prev-cam) "mic_live" (eff-ind st1 (med/SENSOR-MIC) prev-mic)
-                                   "overlay_mode" "none" "overlay_shown_ms" 0 "overlay_ref" 0
-                                   "overlay_open_sub_id" 0 "overlay_presented_ms" 0
-                                   "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
-                                   "overlay_last_alive_ms" now-ms "spk_chimes" 0 "photo_granted" ""
-                                   "browser_subs" (map) "fb_slices" (map) "fb_slice_keys" nil
-                                   "pending_handoff" (if framed "none" "lock") "handoff_sub_id" 1 "handoff_auth_gen" ag0
-                                   "handoff_token" 0 "handoff_seq" 10 "roots_minted" nil "input_count" 0
-                                   "host_resps" (map) "host_resp_keys" nil "next_host_rid" 1
-                                   "app_handles" (map) "app_handle_keys" nil "next_app_rid" 1)
+                              (merge-map
+                                (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv6
+                                     "ks" (res/ok-val (ks/os-ks-fixture-new boot-id)) "framed_ro" framed
+                                     "fs_mode" fs-mode "fs" dfs0 "fs_slice_resps" (map) "fs_slice_resp_keys" nil
+                                     "next_fs_slice_rid" 1 "fs_app_resps" (map) "fs_app_resp_keys" nil
+                                     "next_fs_app_rid" 1 "confirm_tokens" (map) "confirm_seq" 1
+                                     "tile_job_auth" (map) "fs_ep_hwm" (map))
+                                (map "cam_live" (eff-ind st1 (med/SENSOR-CAMERA) prev-cam) "mic_live" (eff-ind st1 (med/SENSOR-MIC) prev-mic)
+                                     "overlay_mode" "none" "overlay_shown_ms" 0 "overlay_ref" 0
+                                     "overlay_open_sub_id" 0 "overlay_presented_ms" 0
+                                     "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
+                                     "overlay_last_alive_ms" now-ms "spk_chimes" 0 "photo_granted" ""
+                                     "browser_subs" (map) "fb_slices" (map) "fb_slice_keys" nil
+                                     "pending_handoff" (if framed "none" "lock") "handoff_sub_id" 1 "handoff_auth_gen" ag0
+                                     "handoff_token" 0 "handoff_seq" 10 "roots_minted" nil "input_count" 0
+                                     "host_resps" (map) "host_resp_keys" nil "next_host_rid" 1
+                                     "app_handles" (map) "app_handle_keys" nil "next_app_rid" 1))
                               1 ag0 fr))
                          (resp (json/stringify
                                  (merge-map (frame-resp-map sa1 1 ag0 fr)
                                             (map "ui_version" 1 "boot_id" boot-id "host_token" host-tok
                                                  "aosd1_digest" aosd1-dg "framed_ro" framed
+                                                 "fs_mode" fs-mode "mount_phase" (dfs/desktopfsstate-mount-phase dfs0)
                                                  "profile_w" (prof/uiprofparams-screen-w params)
                                                  "profile_h" (prof/uiprofparams-screen-h params))))))
                     (ffi-state-set g)
@@ -476,36 +754,43 @@
 ;; Handle host_unlock step 1: verify passphrase and enter UNLOCKING-DISPLAY(4).
 (def- do-host-unlock ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
     -> (pair (map str any) i64)
-  (let* ((pass (jm-str m "passphrase" "")) (cur-now (svc/uikernelstate-now-ms kst)) (now-ms (jm-i64 m "now_ms" cur-now)))
-    (if (or (not (safe-id-p now-ms 0)) (fx< now-ms cur-now))
-      (host-err g "ERR_ARG" "non-monotonic now_ms")
-      (let* ((sa (kst-sa kst)) (bid (get g "boot_id")) (lks (con/scanoutauthority-lock-state sa))
-             (qs (con/scanoutauthority-qstate sa)) (fg (con/scanoutauthority-fence-gen sa))
-             (leg (con/scanoutauthority-lock-evidence-gen sa))
-             (rb (ks/os-ks-fixture-begin-attempt (get g "ks") lks qs nil 1 1 1 1 fg leg now-ms)))
-        (if (res/err-p rb) (host-err g "ERR_STATE" (res/err-err rb))
-          (let* ((a1 (res/ok-val rb)) (aid (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt a1)))
-                 (rs (ks/os-ks-fixture-submit-passphrase (ks/ksattemptstep-ks a1) aid pass bid 1 1 fg leg 1 1 now-ms)))
-            (if (res/err-p rs) (host-err (put g "ks" (ks/ksattemptstep-ks a1)) "ERR_RIGHTS" (res/err-err rs))
-              (let* ((a2 (res/ok-val rs))
-                     (rc (ks/os-ks-fixture-commit-unlock (ks/ksattemptstep-ks a2) aid lks qs nil bid 1 1 fg leg 1 1)))
-                (if (res/err-p rc) (host-err (put g "ks" (ks/ksattemptstep-ks a2)) "ERR_RIGHTS" (res/err-err rc))
-                  (let* ((co (res/ok-val rc)) (htok (fx+ (get g "handoff_seq") 1))
-                         (ru (svcio/os-ui-svc-unlock-commit kst t fg leg htok)))
-                    (if (res/err-p ru) (host-err g "ERR_STATE" (res/err-err ru))
-                      (let* ((st-u (svcio/os-ui-svc-set-time (res/ok-val ru) now-ms now-ms))
-                             (cam (g-cam g st-u)) (mic (g-mic g st-u))
-                             (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
-                             (fr (compose-viewport st-u (get g "w") (get g "h") sub1 ag1 "" "" nil nil cam mic "none" 0)))
-                        (if (not (vec-ref fr 0)) (host-err g "ERR_STATE" (vec-ref fr 7))
-                          (let ((g1 (g-with-frame
-                                      (merge-map (clear-ov g)
-                                                 (map "svc" (uisvc/os-ui-service-update-kst sv st-u)
-                                                      "ks" (ks/kscommitout-ks co) "cam_live" cam "mic_live" mic
-                                                      "pending_handoff" "neutral" "handoff_sub_id" sub1
-                                                      "handoff_auth_gen" ag1 "handoff_token" htok "handoff_seq" htok))
-                                      sub1 ag1 fr)))
-                            (host-json g1 (put (frame-resp-map (kst-sa st-u) sub1 ag1 fr) "frame_class" "neutral"))))))))))))))))
+  (let* ((pass (jm-str m "passphrase" "")) (cur-now (svc/uikernelstate-now-ms kst)) (now-ms (jm-i64 m "now_ms" cur-now))
+         (dstate (get g "fs"))
+         (live-bad (and (equal (jm-str g "fs_mode" "demo_fixture") "live")
+                        (or (fx> (dfs/desktopfsstate-load-expected-len dstate) 0)
+                            (not (or (equal (dfs/desktopfsstate-mount-phase dstate) "writable")
+                                     (equal (dfs/desktopfsstate-mount-phase dstate) "degraded_ro")))))))
+    (cond
+      (live-bad (host-err g "ERR_STATE" "live AlienFS must reach writable or degraded_ro before unlock"))
+      ((or (not (safe-id-p now-ms 0)) (fx< now-ms cur-now)) (host-err g "ERR_ARG" "non-monotonic now_ms"))
+      (t
+       (let* ((sa (kst-sa kst)) (bid (get g "boot_id")) (lks (con/scanoutauthority-lock-state sa))
+              (qs (con/scanoutauthority-qstate sa)) (fg (con/scanoutauthority-fence-gen sa))
+              (leg (con/scanoutauthority-lock-evidence-gen sa))
+              (rb (ks/os-ks-fixture-begin-attempt (get g "ks") lks qs nil 1 1 1 1 fg leg now-ms)))
+         (if (res/err-p rb) (host-err g "ERR_STATE" (res/err-err rb))
+           (let* ((a1 (res/ok-val rb)) (aid (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt a1)))
+                  (rs (ks/os-ks-fixture-submit-passphrase (ks/ksattemptstep-ks a1) aid pass bid 1 1 fg leg 1 1 now-ms)))
+             (if (res/err-p rs) (host-err (put g "ks" (ks/ksattemptstep-ks a1)) "ERR_RIGHTS" (res/err-err rs))
+               (let* ((a2 (res/ok-val rs))
+                      (rc (ks/os-ks-fixture-commit-unlock (ks/ksattemptstep-ks a2) aid lks qs nil bid 1 1 fg leg 1 1)))
+                 (if (res/err-p rc) (host-err (put g "ks" (ks/ksattemptstep-ks a2)) "ERR_RIGHTS" (res/err-err rc))
+                   (let* ((co (res/ok-val rc)) (htok (fx+ (get g "handoff_seq") 1))
+                          (ru (svcio/os-ui-svc-unlock-commit kst t fg leg htok)))
+                     (if (res/err-p ru) (host-err g "ERR_STATE" (res/err-err ru))
+                       (let* ((st-u (svcio/os-ui-svc-set-time (res/ok-val ru) now-ms now-ms))
+                              (cam (g-cam g st-u)) (mic (g-mic g st-u))
+                              (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
+                              (fr (compose-viewport st-u (get g "w") (get g "h") sub1 ag1 "" "" nil nil cam mic "none" 0)))
+                         (if (not (vec-ref fr 0)) (host-err g "ERR_STATE" (vec-ref fr 7))
+                           (let ((g1 (g-with-frame
+                                       (merge-map (clear-ov g)
+                                                  (map "svc" (uisvc/os-ui-service-update-kst sv st-u)
+                                                       "ks" (ks/kscommitout-ks co) "cam_live" cam "mic_live" mic
+                                                       "pending_handoff" "neutral" "handoff_sub_id" sub1
+                                                       "handoff_auth_gen" ag1 "handoff_token" htok "handoff_seq" htok))
+                                       sub1 ag1 fr)))
+                             (host-json g1 (put (frame-resp-map (kst-sa st-u) sub1 ag1 fr) "frame_class" "neutral")))))))))))))))))
 
 ;; Arm or disarm Root 6 overlay exposure state upon host_report_present confirmation.
 (def- update-overlay-on-present ((g (map str any)) (sa con/ScanoutAuthority) (sub-id i64)
@@ -573,16 +858,25 @@
       (let* ((demo-cam (or (not (null (get g "cam_live"))) (jm-bool m "cam_ind" nil)))
              (demo-mic (or (not (null (get g "mic_live"))) (jm-bool m "mic_ind" nil)))
              (ttl (jm-str m "title" "")) (bdy (jm-str m "body" ""))
-             (sa (kst-sa kst)) (lk (con/os-consent-locked-p sa)) (quar (con/os-consent-quarantined-p sa))
+             (sa (kst-sa kst)) (lk (con/os-consent-locked-p sa))
+             (fs-ph (dfs/desktopfsstate-mount-phase (get g "fs")))
+             (fs-q (or (equal fs-ph "quarantined_in_session") (equal fs-ph "quarantined_ro")))
+             (quar (or (con/os-consent-quarantined-p sa) fs-q))
              (neutral-ho (and (not framed) (equal pend "neutral")))
-             (lock-ov (and lk (not neutral-ho))) (lk-ho (and lock-ov (not framed) req-lk-ho))
+             (lock-ov (and (or lk fs-q) (not neutral-ho))) (lk-ho (and lock-ov (not framed) req-lk-ho))
              (rebind-ho (and (not framed) (or (equal pend "lock") neutral-ho)))
              (sub1 (fx+ (get g "sub_id") 1))
              (ag1 (if (or lk-ho rebind-ho) (fx+ (get g "auth_gen") 1) (get g "auth_gen")))
              (ov-cur (if (or framed lock-ov quar) "none" (jm-str g "overlay_mode" "none")))
              (fr (compose-viewport kst (jm-i64 m "w" (get g "w")) (jm-i64 m "h" (get g "h")) sub1 ag1
-                   (cond (framed "Read-only embedded view") ((and lock-ov (fx= (len ttl) 0)) "AlienOS Locked") (t ttl))
-                   (cond (framed "Open this desktop in its own tab") ((and lock-ov (fx= (len bdy) 0)) "Enter fixture passphrase") (t bdy))
+                   (cond (framed "Read-only embedded view")
+                         ((and fs-q (fx= (len ttl) 0)) "AlienOS Quarantine")
+                         ((and lock-ov (fx= (len ttl) 0)) "AlienOS Locked")
+                         (t ttl))
+                   (cond (framed "Open this desktop in its own tab")
+                         ((and fs-q (fx= (len bdy) 0)) "Filesystem quarantined")
+                         ((and lock-ov (fx= (len bdy) 0)) "Enter fixture passphrase")
+                         (t bdy))
                    framed lock-ov demo-cam demo-mic ov-cur (jm-i64 g "overlay_ref" 0))))
         (if (not (vec-ref fr 0)) (host-err g "ERR_STATE" (vec-ref fr 7))
           (let* ((resized (or (not (fx= (vec-ref fr 3) (get g "w"))) (not (fx= (vec-ref fr 4) (get g "h")))
@@ -609,8 +903,9 @@
          (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
          (fr (compose-viewport st1 (get g "w") (get g "h") sub1 ag1
                "Read-only embedded view" "Open this desktop in its own tab" t t cam mic "none" 0))
-         (g0 (merge-map (clear-ov g) (map "svc" sv1 "framed_ro" t "pending_handoff" "none"
-                                          "cam_live" cam "mic_live" mic "req_inds" (vec-ref fr 6)))))
+         (g0 (merge-map (fence-fs-handles (clear-ov g) nil)
+                        (map "svc" sv1 "framed_ro" t "pending_handoff" "none"
+                             "cam_live" cam "mic_live" mic "req_inds" (vec-ref fr 6)))))
     (if (not (vec-ref fr 0))
       (host-json g0 (map "ok" nil "code" "ERR_STATE" "framed_ro" t "detail" (vec-ref fr 7)))
       (host-json (g-with-frame g0 sub1 ag1 fr)
@@ -625,7 +920,7 @@
     (if (res/err-p rq) (host-err g "ERR_STATE" (res/err-err rq))
       (let* ((st1 (kst-set (kst-set kst 3 (res/ok-val rq)) 8 did))
              (sv1 (uisvc/os-ui-service-update-kst sv st1)))
-        (host-json (put (if quar (clear-ov g) g) "svc" (if quar (bump-all-app-resets sv1) sv1))
+        (host-json (put (if quar (fence-fs-handles (clear-ov g) t) g) "svc" (if quar (bump-all-app-resets sv1) sv1))
                    (map "ok" t "draw_id" did "quarantined" quar))))))
 
 ;; Recompose unlocked desktop framebuffer after WM or TCB overlay update and merge extra map.
@@ -1004,11 +1299,192 @@
                        "duration_ms" (jm-i64 m "duration_ms" 140)))))
     (t (host-err g "ERR_NOSYS" (cat "unknown host_ctrl: " op)))))
 
+;; Commit updated DesktopFsState, re-project Space 1 catalog and domain provenance onto UiKernelState, and update g.
+(def- commit-dfs-state ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                        (dstate dfs/DesktopFsState) (now-ms i64) (bump-resets bool)) -> (map str any)
+  (let* ((st0 (svcio/os-ui-svc-set-time kst now-ms (svc/uikernelstate-wall-ms kst)))
+         (pr (apply-fs-catalog-projection st0 dstate (get g "tile_job_auth")))
+         (sv1 (uisvc/os-ui-service-update-kst sv (car pr)))
+         (sv2 (if bump-resets (bump-all-app-resets sv1) sv1)))
+    (put (put (put g "fs" dstate) "svc" sv2) "tile_job_auth" (cdr pr))))
+
+;; Synchronously repaint kernel framebuffer pixels after a watchdog lock or in-session quarantine fence.
+(def- repaint-fb-now ((g (map str any)) (kst svc/UiKernelState) (lock-handoff bool)) -> (map str any)
+  (let* ((w (get g "w")) (h (get g "h"))
+         (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
+         (sa (kst-sa kst))
+         (fs-ph (dfs/desktopfsstate-mount-phase (get g "fs")))
+         (fs-q (or (equal fs-ph "quarantined_in_session") (equal fs-ph "quarantined_ro")))
+         (locked-now (or lock-handoff fs-q (con/os-consent-locked-p sa) (con/os-consent-quarantined-p sa)))
+         (ttl (cond (fs-q "AlienOS Quarantine") (locked-now "AlienOS Locked") (t "")))
+         (bdy (cond (fs-q "Filesystem quarantined") (locked-now "Enter fixture passphrase") (t "")))
+         (fr (compose-viewport kst w h sub1 ag1 ttl bdy (not (null (get g "framed_ro"))) locked-now nil nil "none" 0))
+         (g0 (if lock-handoff
+               (merge-map g (map "pending_handoff" "lock" "handoff_sub_id" sub1 "handoff_auth_gen" ag1))
+               g)))
+    (if (not (vec-ref fr 0)) g0 (g-with-frame g0 sub1 ag1 fr))))
+
+;; Commit a DesktopFsOut result, fence on in-session quarantine, and emit JSON response via put-host-resp.
+(def- host-fs-commit-reply ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                            (out dfs/DesktopFsOut) (now-ms i64) (force-fence bool)) -> (pair (map str any) i64)
+  (let* ((d1 (dfs/desktopfsout-state out))
+         (q-now (or force-fence (equal (dfs/desktopfsstate-mount-phase d1) "quarantined_in_session")
+                    (equal (dfs/desktopfsstate-mount-phase d1) "quarantined_ro")))
+         (g0 (cond (force-fence (fence-fs-handles g t)) (q-now (fence-fs-handles g nil)) (t g)))
+         (g1 (commit-dfs-state g0 sv kst d1 now-ms q-now))
+         (kst1 (uisvc/uiservicestate-kst (get g1 "svc")))
+         (g2 (if (and q-now (not (null kst1))) (repaint-fb-now g1 kst1 nil) g1)))
+    (put-host-resp g2 (dfs-out-json out))))
+
+;; Check whether live session is committed SESSION-UNLOCKED(1) with pending_handoff=="none", non-framed, non-quarantined.
+(def- session-unlocked-live-p ((g (map str any)) (kst svc/UiKernelState)) -> bool
+  (let ((sa (kst-sa kst)))
+    (and (not (get g "framed_ro")) (not (con/os-consent-quarantined-p sa))
+         (fx= (con/scanoutauthority-lock-state sa) 1)
+         (equal (jm-str g "pending_handoff" "none") "none"))))
+
+;; Handle host_fs_export_meta, host_fs_export_quarantine_meta, host_fs_export_slice, and durability-fence acks.
+(def- exec-host-fs-export ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                           (dstate dfs/DesktopFsState) (op str) (m (map str any)) (now-ms i64)) -> (pair (map str any) i64)
+  (cond
+    ((or (equal op "host_fs_export_meta") (equal op "host_fs_export_quarantine_meta"))
+     (if (and (equal op "host_fs_export_meta") (not (valid-field-p m "purpose" 2))) (host-err g "ERR_ARG" "bad purpose")
+       (let ((purp (if (equal op "host_fs_export_quarantine_meta") "quarantine_drain" (jm-str m "purpose" "normal"))))
+         (if (and (equal purp "degraded_repair") (get g "framed_ro")) (host-err g "ERR_STATE" "framed_ro")
+           (put-host-resp g (dfs-out-json (dfs/os-fs-desktop-export-meta dstate purp)))))))
+    ((equal op "host_fs_export_slice")
+     (if (not (valid-spec-p m "purpose:2,dirty_seq:1,offset:1,len:1"))
+       (host-err g "ERR_ARG" "bad slice args")
+       (let* ((purp (jm-str m "purpose" "normal")) (dseq (jm-i64 m "dirty_seq" -1))
+              (off (jm-i64 m "offset" -1)) (rlen (jm-i64 m "len" -1))
+              (em (dfs/os-fs-desktop-export-meta dstate purp)))
+         (cond
+           ((and (equal purp "degraded_repair") (get g "framed_ro")) (host-err g "ERR_STATE" "framed_ro"))
+           ((not (dfs/desktopfsout-ok em)) (put-host-resp g (dfs-out-json em)))
+           ((not (fx= dseq (dfs/desktopfsstate-dirty-seq dstate))) (host-err g "ERR_STALE" "dirty_seq"))
+           (t (let ((img-len (len (dfs/os-fs-desktop-image-bytes dstate))))
+                (if (or (fx< off 0) (fx>= off img-len) (fx< rlen 1) (fx> rlen 65536))
+                  (host-err g "ERR_ARG" "bad slice")
+                  (let* ((rem (fx- img-len off)) (cnt (if (fx< rlen rem) rlen rem))) (put-fs-slice g off cnt dseq purp)))))))))
+    ((equal op "host_fs_mark_persisted")
+     (if (not (valid-spec-p m "store_uuid_hex:3,fs_boot_id:1,dirty_seq:1,sha256:3"))
+       (host-err g "ERR_ARG" "bad mark_persisted")
+       (let ((out (dfs/os-fs-desktop-mark-persisted dstate (jm-str m "store_uuid_hex" "") (jm-i64 m "fs_boot_id" -1)
+                    (jm-i64 m "dirty_seq" -1) (jm-str m "sha256" ""))))
+         (host-fs-commit-reply g sv kst out now-ms (equal (dfs/desktopfsstate-mount-phase (dfs/desktopfsout-state out)) "quarantined_ro")))))
+    ((equal op "host_fs_mark_quarantined_persisted")
+     (if (not (valid-field-p m "store_uuid_hex" 3)) (host-err g "ERR_ARG" "bad uuid")
+       (host-fs-commit-reply g sv kst (dfs/os-fs-desktop-mark-quarantined-persisted dstate (jm-str m "store_uuid_hex" "")) now-ms t)))
+    (t (let* ((d1 (dfs/os-fs-desktop-mark-persist-uncertain dstate))
+              (g1 (commit-dfs-state (fence-fs-handles g t) sv kst d1 now-ms t)))
+         (host-json g1 (map "ok" t "mount_phase" (dfs/desktopfsstate-mount-phase d1)))))))
+
+;; Handle TCB-confirmed admin ops: confirm_begin, revoke_slot, revoke_space, compact, and Space 3 app_state ops.
+(def- exec-host-fs-admin ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                          (dstate dfs/DesktopFsState) (op str) (m (map str any)) (now-ms i64)) -> (pair (map str any) i64)
+  (cond
+    ((not (session-unlocked-live-p g kst)) (host-err g "ERR_STATE" "locked"))
+    ((not (equal (dfs/desktopfsstate-mount-phase dstate) "writable")) (host-err g "ERR_STATE" "not writable"))
+    ((equal op "host_fs_confirm_begin")
+     (if (not (valid-spec-p m "action:3,space_id:1,target_slot:1")) (host-err g "ERR_ARG" "bad confirm")
+       (let ((act (jm-str m "action" "")) (sid (jm-i64 m "space_id" 0)) (tsl (jm-i64 m "target_slot" 0)))
+         (if (or (not (or (equal act "revoke_slot") (equal act "revoke_space"))) (fx< sid 1) (fx> sid 3))
+           (host-err g "ERR_ARG" "bad confirm")
+           (let* ((cseq (jm-i64 g "confirm_seq" 1)) (ag (get g "auth_gen"))
+                  (tok (dfs/os-fs-desktop-bytes-to-hex (sha256 (cat (get g "host_token") "|fs-confirm|" (str cseq) "|" act "|"
+                                                                     (str sid) "|" (str tsl) "|" (str ag) "|" (str now-ms)))))
+                  (exp (fx+ now-ms 30000))
+                  (g1 (merge-map g (map "confirm_tokens" (put (get g "confirm_tokens") tok (vec act sid tsl ag exp))
+                                        "confirm_seq" (fx+ cseq 1)
+                                        "svc" (uisvc/os-ui-service-update-kst sv (svcio/os-ui-svc-set-time kst now-ms (svc/uikernelstate-wall-ms kst)))))))
+             (host-json g1 (map "ok" t "confirm_token" tok "expires_ms" exp)))))))
+    ((or (equal op "host_fs_revoke_slot") (equal op "host_fs_revoke_space"))
+     (if (not (valid-spec-p m "space_id:1,target_slot:1,confirm_token:3")) (host-err g "ERR_ARG" "bad revoke")
+       (let* ((act (if (equal op "host_fs_revoke_slot") "revoke_slot" "revoke_space"))
+              (sid (jm-i64 m "space_id" 0)) (tsl (jm-i64 m "target_slot" 0))
+              (ctok (jm-str m "confirm_token" "")) (ctm (get g "confirm_tokens")))
+         (if (not (has ctm ctok)) (host-err g "ERR_RIGHTS" "bad token")
+           (let* ((rec (get ctm ctok)) (g-b (put g "confirm_tokens" (del ctm ctok))))
+             (cond
+               ((or (not (equal (vec-ref rec 0) act)) (not (fx= (vec-ref rec 1) sid))
+                    (and (equal act "revoke_slot") (not (fx= (vec-ref rec 2) tsl))))
+                (host-err g-b "ERR_RIGHTS" "token mismatch"))
+               ((or (not (fx= (vec-ref rec 3) (get g "auth_gen"))) (fx> now-ms (vec-ref rec 4)))
+                (host-err g-b "ERR_STALE" "token expired"))
+               ((equal act "revoke_slot")
+                (let* ((out (dfs/os-fs-desktop-revoke-slot dstate sid tsl now-ms))
+                       (g1 (commit-dfs-state g-b sv kst (dfs/desktopfsout-state out) now-ms nil))
+                       (rm1 (purge-fs-app-by-slot (map-keys (get g1 "fs_app_resps")) (get g1 "fs_app_resps") tsl)))
+                  (put-host-resp (put g1 "fs_app_resps" rm1) (dfs-out-json out))))
+               (t (host-fs-commit-reply g-b sv kst (dfs/os-fs-desktop-revoke-space dstate sid now-ms) now-ms t))))))))
+    ((equal op "host_fs_compact")
+     (host-fs-commit-reply g sv kst (dfs/os-fs-desktop-compact dstate) now-ms nil))
+    ((equal op "host_fs_app_state_put")
+     (if (not (valid-spec-p m "payload_hex:3,label:3,type_bit:1,tags:5,attrs:6")) (host-err g "ERR_ARG" "bad put")
+       (let ((rb (dfs/os-fs-desktop-hex-to-bytes (jm-str m "payload_hex" ""))))
+         (if (res/err-p rb) (host-err g "ERR_ARG" (res/err-err rb))
+           (host-fs-commit-reply g sv kst
+             (dfs/os-fs-desktop-put dstate 2 3 (jm-i64 m "type_bit" 2) 2 7 (jm-str m "label" "")
+               (cdr (jm-opt-str-list m "tags")) (cdr (jm-opt-str-map m "attrs")) (res/ok-val rb) now-ms) now-ms nil)))))
+    ((equal op "host_fs_app_state_read")
+     (if (not (valid-spec-p m "obj_id:8,offset:1,max_bytes:1")) (host-err g "ERR_ARG" "bad read")
+       (host-fs-commit-reply g sv kst
+         (dfs/os-fs-desktop-read dstate 2 3 (jm-i64 m "obj_id" 0) (jm-i64 m "offset" 0) (jm-i64 m "max_bytes" 196608) now-ms) now-ms nil)))
+    (t (host-err g "ERR_NOSYS" op))))
+
+;; Dispatch all host_fs_* control commands with unconditional supplied-now_ms validation.
+(def- exec-host-fs-ctrl ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                         (op str) (m (map str any))) -> (pair (map str any) i64)
+  (let* ((fmode (jm-str g "fs_mode" "demo_fixture")) (dstate (get g "fs"))
+         (rn (host-fs-now-check m (svc/uikernelstate-now-ms kst))))
+    (cond
+      ((not (car rn)) (host-err g "ERR_ARG" "bad now_ms"))
+      ((equal op "host_fs_status") (host-json g (dv-map-to-json (dfs/os-fs-desktop-status dstate fmode))))
+      ((equal op "host_fs_telemetry") (host-json g (dv-map-to-json (dfs/os-fs-desktop-telemetry dstate))))
+      ((not (equal fmode "live")) (host-err g "ERR_STATE" "requires live"))
+      ((or (equal op "host_fs_init_fresh") (equal op "host_fs_load_begin")
+           (equal op "host_fs_load_chunk") (equal op "host_fs_load_abort") (equal op "host_fs_mount"))
+       (let ((now-ms (cdr rn)))
+         (cond
+           ((or (get g "framed_ro") (not (equal (dfs/desktopfsstate-mount-phase dstate) "awaiting_restore")))
+            (host-err g "ERR_STATE" "requires awaiting_restore"))
+           ((equal op "host_fs_init_fresh")
+            (if (not (valid-spec-p m "usable_bytes:1,fs_nonce:3")) (host-err g "ERR_ARG" "bad init")
+              (let ((rb (dfs/os-fs-desktop-boot-fresh (jm-i64 m "usable_bytes" (dfs/desktopfsstate-usable-bytes dstate))
+                                                      (jm-str m "fs_nonce" "") now-ms t)))
+                (if (res/err-p rb) (host-err g (dfs/os-fs-desktop-norm-err (res/err-err rb)) (res/err-err rb))
+                  (let* ((d1 (res/ok-val rb)) (st1 (dfs/desktopfsstate-store d1))
+                         (g1 (commit-dfs-state g sv kst d1 now-ms nil)))
+                    (host-json g1 (map "ok" t "mount_phase" (dfs/desktopfsstate-mount-phase d1)
+                                       "fs_boot_id" (if (null st1) 0 (fss/fsstore-boot-id st1))
+                                       "store_uuid_hex" (dfs/os-fs-desktop-bytes-to-hex (dfs/desktopfsstate-store-uuid d1))
+                                       "dirty" t "dirty_seq" (dfs/desktopfsstate-dirty-seq d1))))))))
+           ((equal op "host_fs_load_begin")
+            (if (not (valid-spec-p m "total_bytes:1,prev_boot_id:1,image_sha256:3,fs_nonce:3,expected_store_uuid_hex:2,force_ro_quarantine:4,degraded_ro:4"))
+              (host-err g "ERR_ARG" "bad load_begin")
+              (let ((out (dfs/os-fs-desktop-load-begin dstate (jm-i64 m "total_bytes" 0) (jm-i64 m "prev_boot_id" 0)
+                           (jm-str m "image_sha256" "") (jm-str m "fs_nonce" "") (jm-str m "expected_store_uuid_hex" "")
+                           (jm-bool m "force_ro_quarantine" nil) (jm-bool m "degraded_ro" nil))))
+                (put-host-resp (put g "fs" (dfs/desktopfsout-state out)) (dfs-out-json out)))))
+           ((equal op "host_fs_load_chunk")
+            (if (not (valid-spec-p m "offset:1,hex_bytes:3")) (host-err g "ERR_ARG" "bad chunk")
+              (let ((out (dfs/os-fs-desktop-load-chunk dstate (jm-i64 m "offset" -1) (jm-str m "hex_bytes" ""))))
+                (put-host-resp (put g "fs" (dfs/desktopfsout-state out)) (dfs-out-json out)))))
+           ((equal op "host_fs_load_abort")
+            (host-json (put g "fs" (dfs/os-fs-desktop-load-abort dstate)) (map "ok" t)))
+           (t (host-fs-commit-reply g sv kst (dfs/os-fs-desktop-load-mount dstate) now-ms t)))))
+      ((or (equal op "host_fs_export_meta") (equal op "host_fs_export_quarantine_meta")
+           (equal op "host_fs_export_slice") (equal op "host_fs_mark_persisted")
+           (equal op "host_fs_mark_quarantined_persisted") (equal op "host_fs_mark_persist_uncertain"))
+       (exec-host-fs-export g sv kst dstate op m (cdr rn)))
+      (t (exec-host-fs-admin g sv kst dstate op m (cdr rn))))))
+
 ;; Execute authenticated host-only control commands.
 (def- exec-host-ctrl ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
   (let* ((op (jm-str m "op" "")) (sv (get g "svc")) (kst (uisvc/uiservicestate-kst sv)) (framed (get g "framed_ro")))
     (cond
       ((null kst) (host-err g "ERR_STATE" "unbooted kst"))
+      ((str-starts-with-p op "host_fs_") (exec-host-fs-ctrl g sv kst op m))
       ((equal op "host_unlock")
        (if framed (host-err g "ERR_STATE" "framed_ro refuses unlock") (do-host-unlock g sv kst m)))
       ((equal op "host_report_present") (do-host-report-present g sv kst m))
@@ -1031,22 +1507,29 @@
                    (vec off cnt (get g "sub_id") (get g "auth_gen")))))
       ((equal op "host_status")
        (let* ((sa (kst-sa kst)) (pm (med/uimediabroker-permits (svc/uikernelstate-media kst)))
-              (cam-rev (if (has pm (med/SENSOR-CAMERA)) (med/capturepermit-revocation-gen (get pm (med/SENSOR-CAMERA))) 0)))
-         (host-json g (map "ok" t "framed_ro" framed "quarantined" (con/os-consent-quarantined-p sa)
-                           "lock_state" (con/scanoutauthority-lock-state sa)
-                           "qstate" (con/scanoutauthority-qstate sa) "pending_handoff" (get g "pending_handoff")
-                           "pending_draw_id" (svc/uikernelstate-pending-draw-id kst)
-                           "pending_draw_settled" (svc/uikernelstate-pending-draw-settled kst)
-                           "input_count" (get g "input_count") "overlay_mode" (jm-str g "overlay_mode" "none")
-                           "overlay_open_sub_id" (jm-i64 g "overlay_open_sub_id" 0)
-                           "overlay_presented_ms" (jm-i64 g "overlay_presented_ms" 0)
-                           "cam_live" (g-cam g kst) "cam_permit_rev_gen" cam-rev
-                           "spk_chimes" (jm-i64 g "spk_chimes" 0) "now_ms" (svc/uikernelstate-now-ms kst)))))
+              (cam-rev (if (has pm (med/SENSOR-CAMERA)) (med/capturepermit-revocation-gen (get pm (med/SENSOR-CAMERA))) 0))
+              (tres (svc/uikernelstate-tile-resident kst))
+              (tjks (map-keys (svc/uikernelstate-tile-jobs kst))))
+         (host-json g (merge-map
+                        (map "ok" t "framed_ro" framed "quarantined" (con/os-consent-quarantined-p sa)
+                             "lock_state" (con/scanoutauthority-lock-state sa)
+                             "qstate" (con/scanoutauthority-qstate sa) "pending_handoff" (get g "pending_handoff")
+                             "pending_draw_id" (svc/uikernelstate-pending-draw-id kst)
+                             "pending_draw_settled" (svc/uikernelstate-pending-draw-settled kst)
+                             "input_count" (get g "input_count") "overlay_mode" (jm-str g "overlay_mode" "none")
+                             "overlay_open_sub_id" (jm-i64 g "overlay_open_sub_id" 0)
+                             "overlay_presented_ms" (jm-i64 g "overlay_presented_ms" 0))
+                        (map "cam_live" (g-cam g kst) "cam_permit_rev_gen" cam-rev
+                             "spk_chimes" (jm-i64 g "spk_chimes" 0) "now_ms" (svc/uikernelstate-now-ms kst)
+                             "fs_mode" (jm-str g "fs_mode" "demo_fixture")
+                             "fs_mount_phase" (dfs/desktopfsstate-mount-phase (get g "fs"))
+                             "tile_resident_3" (if (has tres 3) (get tres 3) 0)
+                             "tile_jobs_count" (len tjks) "tile_job_ids" (apply vec tjks))))))
       ((equal op "host_w1_setup")
        (if framed (host-err g "ERR_STATE" "framed_ro blocks host_w1_setup") (do-host-w1-setup g sv kst m)))
       ((equal op "host_register_oneshot")
-       (if (or framed (con/os-consent-quarantined-p (kst-sa kst)))
-         (host-err g "ERR_STATE" "framed_ro or quarantine mints no authority")
+       (if (or framed (con/os-consent-quarantined-p (kst-sa kst)) (equal (jm-str g "fs_mode" "demo_fixture") "live"))
+         (host-err g "ERR_STATE" "framed_ro, quarantine, or live fs_mode refuses legacy oneshot")
          (let ((st1 (svcio/os-ui-svc-register-oneshot-slot kst (jm-i64 m "dom" 6) (jm-i64 m "gen" 1)
                                                            (jm-i64 m "slot" 77) (jm-i64 m "space_id" 1)
                                                            (jm-i64 m "obj_id" 7) (jm-i64 m "sink" 16))))
@@ -1076,7 +1559,7 @@
                            (if (res/ok-p ra) (kst-with-sa kst2 (res/ok-val ra)) kst2))
                          kst2))
                  (sv2 (bump-all-app-resets (uisvc/os-ui-service-update-kst sv kst3))))
-            (merge-map (clear-ov g)
+            (merge-map (fence-fs-handles (clear-ov g) nil)
                        (map "svc" sv2 "ks" ks-fin "cam_live" nil "mic_live" nil
                             "req_inds" (indicator-names (eff-ind kst3 (med/SENSOR-CAMERA) nil)
                                                         (eff-ind kst3 (med/SENSOR-MIC) nil))))))))))
@@ -1158,6 +1641,7 @@
     (cond
       ((null kst) (app-err g ep inc dom gen rid "ERR_STATE" "unbooted"))
       ((host-handle-p hid) (app-err g ep inc dom gen rid "ERR_PERM" "app cannot read host handle"))
+      ((has (get g "fs_app_resps") hid) (app-err g ep inc dom gen rid "ERR_PERM" "FS handle unreadable via k_read"))
       ((not (has (get g "app_handles") hid)) (app-err g ep inc dom gen rid "ERR_PRINCIPAL" "unknown app handle"))
       (t
        (let* ((rec (get (get g "app_handles") hid)) (h-resp-id (vec-ref rec 4)))
@@ -1173,26 +1657,265 @@
                 (app-err g ep inc dom gen rid "ERR_PRINCIPAL" (res/err-err rr))
                 (put-app-handle g ep inc dom gen h-resp-id nil ""))))))))))
 
-;; Execute a non-host app service envelope (clock advances ONLY when host_token is present and valid).
+;; Find single newly committed tile job ID present in after-jobs but absent in before-jobs (0 if none).
+(def- find-new-tile-job ((ks (list i64)) (before (map i64 svc/UiObjectTileJob))) -> i64
+  (cond ((null ks) 0) ((not (has before (car ks))) (car ks)) (t (find-new-tile-job (cdr ks) before))))
+
+;; Store a clean error response inside fs_app_resps (even handle, no reauth required).
+(def- put-fs-app-err ((g (map str any)) (ep str) (inc i64) (dom-id i64) (gen i64) (rgen i64)
+                      (rid i64) (code str) (detail str)) -> (pair (map str any) i64)
+  (let ((js (json/stringify (map "ok" (json/json-false) "ui_version" 1 "req_id" rid "status" code "code" code "detail" detail))))
+    (put-fs-app-resp g (vec ep inc dom-id gen rgen "err" 0 0 0 0 0 0 0 "" nil js))))
+
+;; Return pinned per-op outbound JSON response byte ceiling (Section 4.2).
+(def- afs-max-resp-bytes ((op str)) -> i64
+  (cond ((equal op "afs_read") 397312)
+        ((equal op "afs_inspect_caps") 131072)
+        ((equal op "afs_query") 98304)
+        (t 4096)))
+
+;; Return true if afs_* op mutates AlienFS state.
+(def- afs-mutating-op-p ((op str)) -> bool
+  (or (equal op "afs_put") (equal op "afs_rename") (equal op "afs_tag")
+      (equal op "afs_delete") (equal op "afs_snapshot") (equal op "afs_rollback")))
+
+;; Build a clean DesktopFsOut error for strict afs_* schema validation failures.
+(def- afs-arg-err ((dstate dfs/DesktopFsState) (detail str)) -> dfs/DesktopFsOut
+  (dfs/make-desktopfsout dstate nil "ERR_ARG" detail (fsw/FS-OUTCOME-ERR-CLEAN) nil (dfs/desktopfsstate-dirty dstate) (map)))
+
+;; Execute one authenticated afs_* desktop AlienFS op with strict JSON argument typing.
+(def- run-afs-op ((dstate dfs/DesktopFsState) (dom-id i64) (op str) (args (map str any)) (now-ms i64)) -> dfs/DesktopFsOut
+  (cond
+    ((equal op "afs_inspect_caps")
+     (if (not (valid-spec-p args "cap_offset:1,cap_limit:1,snap_offset:1,snap_limit:1"))
+       (afs-arg-err dstate "bad inspect_caps")
+       (dfs/os-fs-desktop-inspect-caps dstate (jm-i64 args "cap_offset" 0) (jm-i64 args "cap_limit" 64)
+                                       (jm-i64 args "snap_offset" 0) (jm-i64 args "snap_limit" 16))))
+    ((equal op "afs_telemetry")
+     (dfs/make-desktopfsout dstate t "OK" "" (fsw/FS-OUTCOME-OK) nil (dfs/desktopfsstate-dirty dstate) (dfs/os-fs-desktop-telemetry dstate)))
+    ((not (valid-field-p args "space_id" 8)) (afs-arg-err dstate "bad space_id"))
+    (t (let ((sid (jm-i64 args "space_id" 1)))
+         (cond
+           ((not (or (fx= sid 1) (fx= sid 2)))
+            (dfs/make-desktopfsout dstate nil "ERR_RIGHTS" "Spaces 1..2 only" (fsw/FS-OUTCOME-ERR-CLEAN) nil (dfs/desktopfsstate-dirty dstate) (map)))
+           ((equal op "afs_query")
+            (let ((lm (jm-i64 args "limit" 64)) (of (jm-i64 args "offset" 0)))
+              (if (or (not (valid-spec-p args "tag:2,label_prefix:2,type_mask:1,min_cls:1,max_cls:1,sort_by:2,limit:1,offset:1"))
+                      (fx< lm 1) (fx> lm 64) (fx< of 0))
+                (afs-arg-err dstate "bad query")
+                (dfs/os-fs-desktop-query dstate dom-id sid
+                  (fsq/os-fs-query-make-spec (jm-str args "tag" "") (jm-str args "label_prefix" "") (jm-i64 args "type_mask" 0)
+                    (jm-i64 args "min_cls" 0) (jm-i64 args "max_cls" 3) (jm-str args "sort_by" "updated_desc") lm of) now-ms))))
+           ((equal op "afs_read")
+            (if (not (valid-spec-p args "obj_id:8,offset:1,max_bytes:1")) (afs-arg-err dstate "bad read")
+              (dfs/os-fs-desktop-read dstate dom-id sid (jm-i64 args "obj_id" 0) (jm-i64 args "offset" 0) (jm-i64 args "max_bytes" 196608) now-ms)))
+           ((equal op "afs_put")
+            (if (not (valid-spec-p args "payload_hex:3,label:3,type_bit:8,req_cls:8,req_sinks:8,tags:5,attrs:6"))
+              (afs-arg-err dstate "bad put")
+              (let ((rb (dfs/os-fs-desktop-hex-to-bytes (jm-str args "payload_hex" ""))))
+                (if (res/err-p rb) (afs-arg-err dstate (res/err-err rb))
+                  (dfs/os-fs-desktop-put dstate dom-id sid (jm-i64 args "type_bit" 32) (jm-i64 args "req_cls" 3)
+                    (jm-i64 args "req_sinks" 7) (jm-str args "label" "") (cdr (jm-opt-str-list args "tags"))
+                    (cdr (jm-opt-str-map args "attrs")) (res/ok-val rb) now-ms)))))
+           ((equal op "afs_rename")
+            (if (not (valid-spec-p args "obj_id:8,new_label:3")) (afs-arg-err dstate "bad rename")
+              (dfs/os-fs-desktop-rename dstate dom-id sid (jm-i64 args "obj_id" 0) (jm-str args "new_label" "") now-ms)))
+           ((equal op "afs_tag")
+            (if (not (valid-spec-p args "obj_id:8,tags:7")) (afs-arg-err dstate "bad tag")
+              (dfs/os-fs-desktop-tag dstate dom-id sid (jm-i64 args "obj_id" 0) (cdr (jm-opt-str-list args "tags")) now-ms)))
+           ((equal op "afs_delete")
+            (if (not (valid-field-p args "obj_id" 8)) (afs-arg-err dstate "bad delete")
+              (dfs/os-fs-desktop-delete dstate dom-id sid (jm-i64 args "obj_id" 0) now-ms)))
+           ((equal op "afs_snapshot")
+            (if (not (valid-field-p args "name" 3)) (afs-arg-err dstate "bad snapshot")
+              (dfs/os-fs-desktop-snapshot dstate dom-id sid (jm-str args "name" "") now-ms)))
+           ((equal op "afs_rollback")
+            (if (not (valid-field-p args "snap_id" 8)) (afs-arg-err dstate "bad rollback")
+              (dfs/os-fs-desktop-rollback dstate dom-id sid (jm-i64 args "snap_id" 0) now-ms)))
+           (t (dfs/make-desktopfsout dstate nil "ERR_NOSYS" op (fsw/FS-OUTCOME-ERR-CLEAN) nil (dfs/desktopfsstate-dirty dstate) (map))))))))
+
+;; Commit watchdog gap lock fence when scheduling gap (> 1000 ms) fired during afs_* prelude,
+;; synchronously repainting the kernel framebuffer to the lock screen.
+(def- commit-watchdog-fs-fence ((g (map str any)) (sv uisvc/UiServiceState) (kst1 svc/UiKernelState)) -> (map str any)
+  (let* ((sa1 (con/os-consent-enter-locking (kst-sa kst1)))
+         (kst2 (kst-with-sa kst1 sa1))
+         (sv2 (bump-all-app-resets (uisvc/os-ui-service-update-kst sv kst2))))
+    (repaint-fb-now (put (fence-fs-handles (clear-ov g) nil) "svc" sv2) kst2 t)))
+
+;; Execute authenticated host-multiplexed afs_* op: validate clock/ids BEFORE watchdog prelude, enforce gap lock & per-op caps.
+(def- exec-app-fs-op ((g (map str any)) (sv uisvc/UiServiceState) (kst0 svc/UiKernelState) (m (map str any))
+                      (bobj (map str any)) (op str) (tok-ok bool)) -> (pair (map str any) i64)
+  (let* ((ep (jm-str m "ep" "")) (inc (jm-i64 m "inc" 1)) (dom (jm-str m "dom" ""))
+         (gen (jm-i64 m "gen" 1)) (rid (jm-i64 m "req_id" 1))
+         (cur-now (svc/uikernelstate-now-ms kst0)) (cur-wall (svc/uikernelstate-wall-ms kst0))
+         (now-ms (if tok-ok (jm-i64 m "now_ms" cur-now) cur-now))
+         (wall-ms (if tok-ok (jm-i64 m "wall_ms" cur-wall) cur-wall))
+         (eps0 (uisvc/uiservicestate-endpoints sv)) (epst0 (if (has eps0 ep) (get eps0 ep) nil))
+         (ep-dom0 (if (null epst0) 0 (uisvc/uiendpointstate-dom-id epst0)))
+         (ep-rgen0 (if (null epst0) 0 (uisvc/uiendpointstate-reset-gen epst0))))
+    (cond
+      ((not tok-ok) (put-fs-app-err g ep inc ep-dom0 gen ep-rgen0 rid "ERR_PERM" "requires host_token"))
+      ((or (not (valid-spec-p m "req_id:1,now_ms:1,wall_ms:1"))
+           (not (safe-id-p rid 1)) (not (safe-id-p now-ms 0)) (not (safe-id-p wall-ms 0)) (fx< now-ms cur-now))
+       (put-fs-app-err g ep inc ep-dom0 gen ep-rgen0 rid "ERR_ARG" "bad req_id or clock"))
+      (t
+       (let* ((wg (svcops/os-ui-svc-check-watchdog-gap kst0 now-ms wall-ms 1000))
+              (kst1 (car wg)) (gap-fired (cdr wg)))
+         (if gap-fired
+           (let ((gf (commit-watchdog-fs-fence g sv kst1)))
+             (put-fs-app-err gf ep inc ep-dom0 gen ep-rgen0 rid "ERR_STATE" "watchdog gap fenced"))
+           (let* ((sv1 (uisvc/os-ui-service-update-kst sv kst1)) (g0 (put g "svc" sv1))
+                  (eps (uisvc/uiservicestate-endpoints sv1)) (epst (if (has eps ep) (get eps ep) nil))
+                  (ep-dom (if (null epst) 0 (uisvc/uiendpointstate-dom-id epst)))
+                  (ep-rgen (if (null epst) 0 (uisvc/uiendpointstate-reset-gen epst)))
+                  (dstate (get g0 "fs")) (ph (dfs/desktopfsstate-mount-phase dstate))
+                  (is-ro-op (not (afs-mutating-op-p op)))
+                  (ep-ok (and (not (null epst)) (fx= (uisvc/uiendpointstate-incarnation epst) inc)
+                              (fx= (uisvc/uiendpointstate-dom-gen epst) gen) (equal dom ep)))
+                  (hwm-key (cat ep ":" (str inc) ":" (str gen))) (hwm-map (get g0 "fs_ep_hwm"))
+                  (prev-rid (if (has hwm-map hwm-key) (get hwm-map hwm-key) 0))
+                  (dom-allowed (or (and (equal ep "alien-files") (fx= ep-dom 3)
+                                        (not (or (equal op "afs_inspect_caps") (equal op "afs_telemetry"))))
+                                   (and (equal ep "sec-inspector") (fx= ep-dom 11)
+                                        (or (equal op "afs_inspect_caps") (equal op "afs_telemetry"))))))
+             (cond
+               ((not ep-ok) (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_PRINCIPAL" "endpoint mismatch"))
+               ((fx<= rid prev-rid) (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_STALE" "req_id replay"))
+               ((not (session-unlocked-live-p g0 kst1)) (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_STATE" "session fenced"))
+               ((not dom-allowed) (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_RIGHTS" "endpoint denied"))
+               ((and (not is-ro-op) (equal ph "degraded_ro")) (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_RO" "degraded_ro"))
+               ((not (or (equal ph "writable") (and is-ro-op (equal ph "degraded_ro"))))
+                (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_STATE" (cat "mount_phase=" ph)))
+               ((and (has bobj "args") (not (mapp (get bobj "args"))))
+                (put-fs-app-err g0 ep inc ep-dom gen ep-rgen rid "ERR_ARG" "bad args"))
+               (t
+                (let* ((args (if (and (has bobj "args") (mapp (get bobj "args"))) (get bobj "args") bobj))
+                       (out (run-afs-op dstate ep-dom op args now-ms)) (d1 (dfs/desktopfsout-state out))
+                       (q-now (equal (dfs/desktopfsstate-mount-phase d1) "quarantined_in_session"))
+                       (g-base (if q-now (fence-fs-handles g0 nil) g0))
+                       (g1 (put (commit-dfs-state g-base sv1 kst1 d1 now-ms q-now) "fs_ep_hwm" (put hwm-map hwm-key rid)))
+                       (kst2 (uisvc/uiservicestate-kst (get g1 "svc")))
+                       (g1 (if (and q-now (not (null kst2))) (repaint-fb-now g1 kst2 nil) g1))
+                       (js (dfs-out-json out)))
+                  (cond
+                    (q-now
+                     (let ((qjs (json/stringify (map "ok" (json/json-false) "code" (dfs/desktopfsout-code out)
+                                                     "outcome_kind" (dfs/desktopfsout-outcome-kind out)
+                                                     "media_changed" (if (dfs/desktopfsout-media-changed out) t (json/json-false))
+                                                     "dirty" (if (dfs/desktopfsout-dirty out) t (json/json-false))))))
+                       (put-fs-app-resp g1 (vec ep inc ep-dom gen ep-rgen "outcome" 0 0 0 0 0 0 0 "" nil qjs))))
+                    ((fx> (len js) (afs-max-resp-bytes op))
+                     (put-fs-app-err g1 ep inc ep-dom gen ep-rgen rid "ERR_SIZE" "response exceeds ceiling"))
+                    (t
+                     (let* ((st1 (dfs/desktopfsstate-store d1)) (sid (jm-i64 args "space_id" 1))
+                            (sp1 (if (null st1) nil (fss/os-fs-get-space st1 sid)))
+                            (sl (dfs/os-fs-desktop-work-slot d1 ep-dom sid))
+                            (ct1 (if (null st1) (map) (fss/fsstore-cap-table st1)))
+                            (sep (if (and (fx> sl 0) (has ct1 sl)) (acc/caprecord-slot-epoch (get ct1 sl)) 0))
+                            (oep (if (null sp1) 0 (fsw/spacestate-obj-epoch sp1)))
+                            (sgen (if (null sp1) 0 (fsw/spacestate-space-gen sp1)))
+                            (oid (jm-i64 args "obj_id" 0))
+                            (om (if (and (not (null sp1)) (has (fsw/spacestate-entries sp1) oid)) (get (fsw/spacestate-entries sp1) oid) nil))
+                            (pep (if (null om) 0 (fsw/objectmeta-policy-epoch om)))
+                            (cid (if (null om) "" (dfs/os-fs-desktop-bytes-to-hex (fsw/objectmeta-cid om))))
+                            (reauth (and (dfs/desktopfsout-ok out) (or (equal op "afs_read") (equal op "afs_query")))))
+                       (put-fs-app-resp g1 (vec ep inc ep-dom gen ep-rgen op sid sgen sl sep oep oid pep cid reauth js)))))))))))))))
+
+;; Fixnum JSON array element i of args (0 when absent or not a fixnum).
+(def- arg-i64 ((args (vec any)) (i i64)) -> i64
+  (if (and (fx> (vec-len args) i) (fixnump (vec-ref args i))) (vec-ref args i) 0))
+
+;; True when FS slot sl is a live, unexpired Space 1 cap at the current obj_epoch and oid is a live Space 1 object.
+(def- live-space1-slot-obj-p ((st any) (sl i64) (oid i64) (now-ms i64)) -> bool
+  (let* ((sp1 (if (null st) nil (fss/os-fs-get-space st 1))) (ct (if (null st) (map) (fss/fsstore-cap-table st))))
+    (and (not (null sp1)) (not (fsw/spacestate-op-revoked sp1)) (has ct sl) (has (fsw/spacestate-entries sp1) oid)
+         (let ((cap (get ct sl)))
+           (and (acc/caprecord-active cap) (fx= (acc/caprecord-space-id cap) 1)
+                (fx= (acc/caprecord-obj-epoch cap) (fsw/spacestate-obj-epoch sp1))
+                (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp cap)))))))
+
+;; Live-FS precheck for ui_object_tile / ui_decode_reply / net_flow_export before os_ui_service dispatch.
+(def- check-live-ui-fs-op ((g (map str any)) (kst svc/UiKernelState) (op str) (bobj (map str any)) (now-ms i64)) -> (? str)
+  (let* ((dstate (get g "fs")) (st (dfs/desktopfsstate-store dstate)) (ph (dfs/desktopfsstate-mount-phase dstate))
+         (args (if (and (has bobj "args") (vecp (get bobj "args"))) (get bobj "args") (vec))))
+    (cond
+      ((equal op "ui_decode_reply")
+       (let ((jid (arg-i64 args 0)) (tauth (get g "tile_job_auth")))
+         (if (or (not (session-unlocked-live-p g kst)) (not (has tauth jid)) (not (tile-job-still-valid-p dstate (get tauth jid))))
+           "ERR_STALE" nil)))
+      ((equal op "ui_object_tile")
+       (if (or (not (session-unlocked-live-p g kst)) (not (or (equal ph "writable") (equal ph "degraded_ro")))
+               (not (live-space1-slot-obj-p st (arg-i64 args 3) (arg-i64 args 2) now-ms)))
+         "ERR_STALE" nil))
+      ((equal op "net_flow_export")
+       (let* ((sp1 (if (null st) nil (fss/os-fs-get-space st 1)))
+              (d3 (if (null st) nil (fss/os-fs-get-domain st 3))))
+         (cond
+           ((or (not (session-unlocked-live-p g kst)) (not (equal ph "writable")) (null st) (null sp1)) "ERR_STATE")
+           ((fsw/spacestate-op-revoked sp1) "ERR_REVOKED")
+           ((not (live-space1-slot-obj-p st (arg-i64 args 0) (arg-i64 args 1) now-ms)) "ERR_STALE")
+           ((and (not (null d3)) (or (fx>= (acc/domainstate-hwm-cls d3) 3) (fx= (fxand (acc/domainstate-sinks-ceil d3) 16) 0)))
+            "ERR_RIGHTS")
+           (t nil))))
+      (t nil))))
+
+;; Execute a non-host app service envelope (routes afs_* in fs_mode=live; clock advances ONLY when host_token is valid).
 (def- exec-app-service ((g (map str any)) (m (map str any)) (tok-ok bool)) -> (pair (map str any) i64)
   (let* ((sv (get g "svc")) (kst0 (uisvc/uiservicestate-kst sv))
          (ep (jm-str m "ep" "")) (inc (jm-i64 m "inc" 1))
-         (dom (jm-str m "dom" "")) (gen (jm-i64 m "gen" 1)) (rid (jm-i64 m "req_id" 1)))
-    (if (null kst0) (app-err g ep inc dom gen rid "ERR_STATE" "unbooted")
-      (let* ((cur-now (svc/uikernelstate-now-ms kst0))
-             (now-ms (if tok-ok (jm-i64 m "now_ms" cur-now) cur-now))
-             (wall-ms (if tok-ok (jm-i64 m "wall_ms" (svc/uikernelstate-wall-ms kst0)) (svc/uikernelstate-wall-ms kst0))))
-        (if (or (not (safe-id-p rid 1))
+         (dom (jm-str m "dom" "")) (gen (jm-i64 m "gen" 1)) (rid (jm-i64 m "req_id" 1))
+         (body (jm-str m "body" "{}")) (bpr (json/parse-capped body 16))
+         (bobj (if (and (car bpr) (mapp (cdr bpr))) (cdr bpr) (map)))
+         (op (jm-str bobj "op" "")) (live-p (equal (jm-str g "fs_mode" "demo_fixture") "live")))
+    (cond
+      ((null kst0) (app-err g ep inc dom gen rid "ERR_STATE" "unbooted"))
+      ((and (str-starts-with-p op "afs_") live-p) (exec-app-fs-op g sv kst0 m bobj op tok-ok))
+      ((str-starts-with-p op "afs_") (app-err g ep inc dom gen rid "ERR_STATE" "afs_* requires fs_mode=live"))
+      (t
+       (let* ((cur-now (svc/uikernelstate-now-ms kst0)) (cur-wall (svc/uikernelstate-wall-ms kst0))
+              (now-ms (if tok-ok (jm-i64 m "now_ms" cur-now) cur-now))
+              (wall-ms (if tok-ok (jm-i64 m "wall_ms" cur-wall) cur-wall))
+              (pre-err (if live-p (check-live-ui-fs-op g kst0 op bobj now-ms) nil)))
+         (cond
+           ((or (not (safe-id-p rid 1))
                 (and tok-ok (or (not (safe-id-p now-ms 0)) (not (safe-id-p wall-ms 0)) (fx< now-ms cur-now))))
-          (put-app-handle g ep inc dom gen 0 t
-            (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_ARG" "code" "ERR_ARG"
-                                 "committed" nil "result" (map "code" "ERR_ARG" "detail" "invalid clock or id"))))
-          (let* ((sv0 (if tok-ok (uisvc/os-ui-service-update-kst sv (svcio/os-ui-svc-set-time kst0 now-ms wall-ms)) sv))
-                 (env (uisvc/make-uienvelope ep inc (y/make-principal (get g "boot_id") dom gen) rid
-                        (jm-str m "body" "{}") (jm-i64 m "move_id" 0) (jm-bool m "minimal" nil)))
-                 (ex (uisvc/os-ui-service-k-exec sv0 env)))
-            (put-app-handle (put g "svc" (uisvc/uiexecout-svc ex)) ep inc dom gen
-                            (uisvc/uiexecout-resp-id ex) (uisvc/uiexecout-clean-err ex) (uisvc/uiexecout-json ex))))))))
+            (put-app-handle g ep inc dom gen 0 t
+              (json/stringify (map "ui_version" 1 "req_id" rid "status" "ERR_ARG" "code" "ERR_ARG"
+                                   "committed" nil "result" (map "code" "ERR_ARG" "detail" "invalid clock or id")))))
+           ((not (null pre-err))
+            (put-app-handle g ep inc dom gen 0 t
+              (json/stringify (map "ui_version" 1 "req_id" rid "status" pre-err "code" pre-err "committed" t))))
+           (t
+            (let* ((kst-t0 (if tok-ok (svcio/os-ui-svc-set-time kst0 now-ms wall-ms) kst0))
+                   (sv0 (if tok-ok (uisvc/os-ui-service-update-kst sv kst-t0) sv))
+                   (eps0 (uisvc/uiservicestate-endpoints sv0))
+                   (prev-hwm (if (has eps0 ep) (uisvc/uiendpointstate-hwm-req-id (get eps0 ep)) 0))
+                   (is-replay (fx<= rid prev-hwm))
+                   (jobs0 (svc/uikernelstate-tile-jobs kst-t0))
+                   (env (uisvc/make-uienvelope ep inc (y/make-principal (get g "boot_id") dom gen) rid
+                          body (jm-i64 m "move_id" 0) (jm-bool m "minimal" nil)))
+                   (ex (uisvc/os-ui-service-k-exec sv0 env))
+                   (sv1 (uisvc/uiexecout-svc ex)) (kst1 (uisvc/uiservicestate-kst sv1))
+                   (jobs1 (if (null kst1) (map) (svc/uikernelstate-tile-jobs kst1)))
+                   (ta0 (prune-tile-auth-loop (map-keys (get g "tile_job_auth")) jobs1 (get g "tile_job_auth")))
+                   (ta1 (if (and live-p (equal op "ui_object_tile") (not is-replay))
+                          (let ((nj (find-new-tile-job (map-keys jobs1) jobs0)))
+                            (if (fx> nj 0)
+                              (let* ((jb (get jobs1 nj)) (fst (dfs/desktopfsstate-store (get g "fs")))
+                                     (sp1 (if (null fst) nil (fss/os-fs-get-space fst 1)))
+                                     (sl (svc/uiobjecttilejob-space-slot jb)) (oid (svc/uiobjecttilejob-obj-id jb)))
+                                (if (and (not (null fst)) (not (null sp1)) (has (fss/fsstore-cap-table fst) sl)
+                                         (has (fsw/spacestate-entries sp1) oid))
+                                  (let ((cap (get (fss/fsstore-cap-table fst) sl)) (om (get (fsw/spacestate-entries sp1) oid)))
+                                    (put ta0 nj (vec 1 sl (acc/caprecord-slot-epoch cap) (fsw/spacestate-obj-epoch sp1)
+                                                     oid (fsw/objectmeta-policy-epoch om)
+                                                     (dfs/os-fs-desktop-bytes-to-hex (fsw/objectmeta-cid om))
+                                                     (svc/uiobjecttilejob-dom jb) (svc/uiobjecttilejob-w jb) (svc/uiobjecttilejob-h jb))))
+                                  ta0))
+                              ta0))
+                          ta0))
+                   (g1 (put (put g "svc" sv1) "tile_job_auth" ta1)))
+              (put-app-handle g1 ep inc dom gen (uisvc/uiexecout-resp-id ex) (uisvc/uiexecout-clean-err ex) (uisvc/uiexecout-json ex))))))))))
 
 ;; Execute one JSON request envelope through os_ui_service (or host_token-authenticated host_ctrl / ui_host_*).
 (def os-k-exec ((req-ptr any) (req-len i64)) -> i64 !ffi
@@ -1217,6 +1940,65 @@
              (ffi-state-set (car rp))
              (cdr rp))))))))
 
+;; Resize-safe single-use read of a binary FS export slice from fs_slice_resps (consumes ONLY when out-cap >= cnt).
+(def- read-fs-slice-handle ((g (map str any)) (req-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let* ((srec (get (get g "fs_slice_resps") req-id))
+         (off (vec-ref srec 0)) (cnt (vec-ref srec 1)) (dseq (vec-ref srec 2)) (purp (vec-ref srec 3))
+         (dstate (get g "fs")) (ph (dfs/desktopfsstate-mount-phase dstate))
+         (raw (dfs/os-fs-desktop-image-bytes dstate))
+         (valid-p (and (fx= dseq (dfs/desktopfsstate-dirty-seq dstate)) (fx>= off 0) (fx>= cnt 1) (fx<= (fx+ off cnt) (len raw))
+                       (cond
+                         ((equal purp "normal") (and (or (equal ph "mounted_pending_persist") (equal ph "writable")) (dfs/desktopfsstate-dirty dstate)))
+                         ((equal purp "quarantine_drain") (and (equal ph "quarantined_in_session") (equal (dfs/desktopfsstate-quarantine-origin dstate) "in_session") (dfs/desktopfsstate-dirty dstate)))
+                         ((equal purp "degraded_repair") (and (equal ph "degraded_ro") (not (get g "framed_ro"))))
+                         (t nil)))))
+    (if (not valid-p)
+      (progn (ffi-state-set (put g "fs_slice_resps" (del (get g "fs_slice_resps") req-id))) -2)
+      (let ((n (write-out (sub raw off (fx+ off cnt)) out-ptr out-cap)))
+        (if (fx>= n 0) (ffi-state-set (put g "fs_slice_resps" (del (get g "fs_slice_resps") req-id))) nil)
+        n))))
+
+;; Write js for an fs_app_resps handle, consuming it only after a complete write; a short write keeps record keep (resize-safe).
+(def- write-fs-app ((g (map str any)) (req-id i64) (js str) (keep any) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((n (write-out js out-ptr out-cap)))
+    (ffi-state-set (put g "fs_app_resps" (if (fx>= n 0) (del (get g "fs_app_resps") req-id) (put (get g "fs_app_resps") req-id keep))))
+    n))
+
+;; Delivery-time reauthorization and resize-safe single-use read for an even fs_app_resps handle.
+(def- read-fs-app-handle ((g (map str any)) (req-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let* ((rec (get (get g "fs_app_resps") req-id))
+         (ep (vec-ref rec 0)) (inc (vec-ref rec 1)) (dom-id (vec-ref rec 2)) (gen (vec-ref rec 3))
+         (rgen (vec-ref rec 4)) (op (vec-ref rec 5)) (sid (vec-ref rec 6)) (sgen (vec-ref rec 7))
+         (sl (vec-ref rec 8)) (sep (vec-ref rec 9)) (oep (vec-ref rec 10)) (oid (vec-ref rec 11))
+         (pep (vec-ref rec 12)) (cid (vec-ref rec 13)) (reauth (vec-ref rec 14)) (js (vec-ref rec 15))
+         (sv (get g "svc")) (kst (uisvc/uiservicestate-kst sv)) (dstate (get g "fs"))
+         (ph (dfs/desktopfsstate-mount-phase dstate)) (eps (uisvc/uiservicestate-endpoints sv))
+         (epst (if (has eps ep) (get eps ep) nil))
+         (ep-ok (and (not (null epst)) (fx= (uisvc/uiendpointstate-incarnation epst) inc)
+                     (fx= (uisvc/uiendpointstate-dom-id epst) dom-id) (fx= (uisvc/uiendpointstate-dom-gen epst) gen)
+                     (fx= (uisvc/uiendpointstate-reset-gen epst) rgen)))
+         (base-ok (and (not (null kst)) (session-unlocked-live-p g kst) ep-ok
+                       (if (afs-mutating-op-p op) (equal ph "writable") (or (equal ph "writable") (equal ph "degraded_ro")))))
+         (fs-ok (if (not reauth) t
+                  (let* ((fst (dfs/desktopfsstate-store dstate)) (sp (if (null fst) nil (fss/os-fs-get-space fst sid)))
+                         (ct (if (null fst) (map) (fss/fsstore-cap-table fst))))
+                    (and (not (null fst)) (not (null sp)) (not (fsw/spacestate-op-revoked sp))
+                         (fx= (fsw/spacestate-obj-epoch sp) oep) (has ct sl) (acc/caprecord-active (get ct sl))
+                         (fx= (acc/caprecord-slot-epoch (get ct sl)) sep)
+                         (cond
+                           ((equal op "afs_query") (fx= (fsw/spacestate-space-gen sp) sgen))
+                           ((equal op "afs_read")
+                            (and (has (fsw/spacestate-entries sp) oid)
+                                 (let ((om (get (fsw/spacestate-entries sp) oid)))
+                                   (and (fx= (fsw/objectmeta-policy-epoch om) pep)
+                                        (equal (dfs/os-fs-desktop-bytes-to-hex (fsw/objectmeta-cid om)) cid)))))
+                           (t t)))))))
+    (cond
+      ((and (or reauth (not (or (equal op "err") (equal op "outcome")))) (or (not base-ok) (not fs-ok)))
+       (let ((ejs (json/stringify (map "ok" (json/json-false) "code" (if base-ok "ERR_STALE" "ERR_STATE")))))
+         (write-fs-app g req-id ejs (vec ep inc dom-id gen rgen "err" 0 0 0 0 0 0 0 "" nil ejs) out-ptr out-cap)))
+      (t (write-fs-app g req-id js rec out-ptr out-cap)))))
+
 ;; Read a previously committed response by unguessable MAC handle.
 (def os-k-read ((req-id i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (let ((g (ffi-state-get)))
@@ -1226,6 +2008,7 @@
       ((fx<= req-id 0) -2)
       ((host-handle-p req-id)
        (cond
+         ((has (get g "fs_slice_resps") req-id) (read-fs-slice-handle g req-id out-ptr out-cap))
          ((has (get g "fb_slices") req-id)
           (let* ((sr (get (get g "fb_slices") req-id)) (off (vec-ref sr 0)) (cnt (vec-ref sr 1))
                  (fb (get g "fb")) (fl (len fb)))
@@ -1237,6 +2020,7 @@
               (t (write-out (sub fb off (fx+ off cnt)) out-ptr out-cap)))))
          ((not (has (get g "host_resps") req-id)) -2)
          (t (write-out (get (get g "host_resps") req-id) out-ptr out-cap))))
+      ((has (get g "fs_app_resps") req-id) (read-fs-app-handle g req-id out-ptr out-cap))
       ((not (has (get g "app_handles") req-id)) -2)
       (t
        (let* ((rec (get (get g "app_handles") req-id))
