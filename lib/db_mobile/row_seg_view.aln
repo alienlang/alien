@@ -13,6 +13,7 @@
     RowSegSrc make-rowsegsrc rowsegsrc-tid rowsegsrc-seg-view rowsegsrc-delta-rows rowsegsrc-tombstones
     adrs-v2-payload-p adrs-v2-payload-ext-p row-seg-encode-v2 row-seg-encode-merged
     row-seg-open-view row-seg-open-adms row-seg-open-view-ext row-seg-open-adms-ext
+    row-seg-validate-ckpt-ext
     row-seg-heap-bytes row-seg-logical-bytes row-seg-find-table row-seg-table-live-bytes
     row-seg-has row-seg-get row-seg-range row-seg-materialize-table
     row-seg-materialize-overlay row-seg-range-overlay row-seg-range-overlay-budgeted)
@@ -854,6 +855,31 @@
           (match (enc-one-src s)
             ((res/Err e) (res/Err e))
             ((res/Ok blk) (enc-all-srcs (cdr srcs) tid mts (cons blk acc))))))))
+
+  ;; Validate a candidate checkpoint replacement ADMS+ADRS v2 ext-bytes view against expected length, CRC32C,
+  ;; cut LSN, checkpoint ID, schema fingerprint, and schema version before manifest publication.
+  (def row-seg-validate-ckpt-ext ((seg-bytes ext-bytes) (host-mapped bool) (exp-len i64) (exp-crc i64)
+                                  (exp-cut i64) (exp-cid i64) (exp-fp str) (exp-ver i64))
+      -> (res/Result RowSegView cd/CodecErr)
+    (let ((n (ext-bytes-len seg-bytes)))
+      (cond
+        ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n exp-len))) (res/Err (cd/CodecBadPayload)))
+        ((not (fx= (ext-bytes-crc32c 0 seg-bytes 0 (fx- n (sg/ADMS-TRAILER-BYTES))) exp-crc))
+         (res/Err (cd/CodecBadPayload)))
+        (t
+         (match (row-seg-open-adms-ext seg-bytes host-mapped)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((hdr (car pr)) (vw (cdr pr)) (sc (rowsegview-schema vw)))
+              (if (and (fx= (sg/segheader-kind hdr) (sg/SEG-KIND-ROWS))
+                       (fx= (sg/segheader-cut-lsn hdr) exp-cut)
+                       (fx= (sg/segheader-checkpoint-id hdr) exp-cid)
+                       (equal (sg/segheader-schema-fp hdr) exp-fp)
+                       (fx= (sg/segheader-schema-version hdr) exp-ver)
+                       (equal (cd/adscpayload-schema-fp sc) exp-fp)
+                       (fx= (cd/adscpayload-schema-version sc) exp-ver))
+                (res/Ok vw)
+                (res/Err (cd/CodecSchemaErr))))))))))
 
   ;; Encode canonical ADRS v2 directly from RowSegSrc list (merging optional RowSegView + delta + tombstones
   ;; with schema validation and u32 offset bounds enforcement).

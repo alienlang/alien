@@ -472,6 +472,9 @@ export class OpfsDbSession {
       throw new AlienDBError('bad-argument', `invalid chunk offset ${off}`);
     }
     const ent = await this._acquireHandle(fname, off === 0);
+    if (off > 0 && off > ent.size) {
+      throw new AlienDBError('bad-argument', `chunk offset ${off} exceeds current file size ${ent.size}`);
+    }
     let written;
     try {
       if (off === 0 && ent.size > 0) {
@@ -820,6 +823,42 @@ export class OpfsAdapter {
     } finally {
       try { sh.close(); } catch { /* ignore */ }
     }
+  }
+
+  async _openChunkReader(dirHandle, fname) {
+    let fh;
+    try {
+      fh = await dirHandle.getFileHandle(fname, { create: false });
+    } catch (err) {
+      if (isNotFoundErr(err)) return { kind: 'absent' };
+      return { kind: 'unreadable', err };
+    }
+    let sh;
+    try {
+      sh = await fh.createSyncAccessHandle();
+    } catch (err) {
+      if (isNoModAllowedErr(err)) {
+        throw new AlienDBError('locked', `file ${fname} locked by another sync access handle`);
+      }
+      if (isNotFoundErr(err)) return { kind: 'absent' };
+      return { kind: 'unreadable', err };
+    }
+    const totalSize = sh.getSize();
+    return {
+      kind: 'ok',
+      totalSize,
+      readAt(off, maxLen) {
+        if (off >= totalSize) return new Uint8Array(0);
+        const want = Math.min(maxLen, totalSize - off);
+        const buf = new Uint8Array(want);
+        const n = sh.read(buf, { at: off });
+        if (n !== want) return null;
+        return buf;
+      },
+      close() {
+        try { sh.close(); } catch { /* ignore */ }
+      },
+    };
   }
 
   async _readFileChunk(dirHandle, fname, off, maxLen) {
