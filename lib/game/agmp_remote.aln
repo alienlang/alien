@@ -1,0 +1,61 @@
+;;; lib/game/agmp_remote.aln -- Canonical AGMP1 signed remote live-mutation framing & Ed25519 verifier.
+;;;
+;;; Pure (--caps none --strict-types), kept strictly separate from cold Wasm game binaries
+;;; so lib/crypto.aln is never pulled into game .wasm payloads.
+;;;
+;;; Canonical signed payload:
+;;;   "AGMP1\x00" (6 B) || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src
+
+(module game.agmp_remote
+  (import result :as r)
+  (import crypto :as cr)
+  (import game.core :as gcore)
+  (export agmp1-canonical-msg agmp1-sign-frame agmp1-verify-frame
+          Agmp1State make-agmp1state agmp1state-game-id agmp1state-session-id
+          agmp1state-last-seq agmp1state-pubkey)
+
+  (struct Agmp1State
+    (game-id str) (session-id i64) (last-seq i64) (pubkey str))
+
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let ((lo (fxand v 4294967295))
+          (hi (fxand (fxshr v 32) 4294967295)))
+      (strbuf-push-u32! (strbuf-push-u32! sb lo) hi)))
+
+  ;; Build canonical AGMP1 signing message bytes.
+  (def agmp1-canonical-msg ((game-id str) (session-id i64) (seq i64) (src str)) -> str
+    (let* ((glen (len game-id))
+           (slen (len src))
+           ((sb !strbuf) (strbuf-new (fx+ 30 (fx+ glen slen))))
+           ((sb !strbuf) (strbuf-push-str! sb "AGMP1"))
+           ((sb !strbuf) (strbuf-push-byte! sb 0))
+           ((sb !strbuf) (strbuf-push-u32! sb glen))
+           ((sb !strbuf) (strbuf-push-str! sb game-id))
+           ((sb !strbuf) (push-u64-le sb session-id))
+           ((sb !strbuf) (push-u64-le sb seq))
+           ((sb !strbuf) (strbuf-push-u32! sb slen))
+           ((sb !strbuf) (strbuf-push-str! sb src)))
+      (strbuf-to-str sb)))
+
+  ;; Sign a canonical AGMP1 frame with an Ed25519 32-byte seed, returning 64-byte signature (or "" on invalid seed).
+  (def agmp1-sign-frame ((seed32 str) (game-id str) (session-id i64) (seq i64) (src str)) -> str
+    (match (cr/ed25519-sign seed32 (agmp1-canonical-msg game-id session-id seq src))
+      ((r/Ok sig) sig)
+      ((r/Err _) "")))
+
+  ;; Verify game_id, client-minted session_id, strict monotonic seq > last-seq, source cap <= 16384 B,
+  ;; and Ed25519 signature BEFORE compiling any live .aln code. Returns updated Agmp1State on accept.
+  (def agmp1-verify-frame ((st Agmp1State) (game-id str) (session-id i64) (seq i64) (src str) (sig64 str))
+      -> (r/Result Agmp1State i64)
+    (cond
+      ((or (fx= (len src) 0) (fx> (len src) 16384)) (r/Err (gcore/ag-err-limit)))
+      ((not (fx= (len sig64) 64)) (r/Err (gcore/ag-err-bad-input)))
+      ((not (gcore/ag-bytes-eq? game-id (agmp1state-game-id st))) (r/Err (gcore/ag-err-schema)))
+      ((not (fx= session-id (agmp1state-session-id st))) (r/Err (gcore/ag-err-bad-input)))
+      ((fx<= seq (agmp1state-last-seq st)) (r/Err (gcore/ag-err-bad-input)))
+      (t
+       (let ((msg (agmp1-canonical-msg game-id session-id seq src)))
+         (if (cr/ed25519-verify (agmp1state-pubkey st) msg sig64)
+           (r/Ok (make-agmp1state (agmp1state-game-id st) (agmp1state-session-id st) seq (agmp1state-pubkey st)))
+           (r/Err (gcore/ag-err-corrupt)))))))
+)
