@@ -260,6 +260,121 @@
                          (list cc "-std=c11" "-O1" "-I." cpath "-o" bpath "-lm") nil nil)))
     (and ok1 (run-step! "run NVFP4/MXFP4 C11 host-guard probe" (list bpath) nil nil))))
 
+;; Builds the C11 source verifying SHM DMA/hostred, Flux (incl. LN_MOD/GN eps), and pretrain guards.
+(def- shm-dma-flux-pt-c-src () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#define ALIEN_ML_RT_LIBRARY\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "static int g_d2h = 0, g_h2d = 0;\n"
+       "static CUresult s_d2h(void *d, CUdeviceptr s, size_t n, CUstream st){(void)d;(void)s;(void)n;(void)st;g_d2h++;return CUDA_SUCCESS;}\n"
+       "static CUresult s_h2d(CUdeviceptr d, const void *s, size_t n, CUstream st){(void)d;(void)s;(void)n;(void)st;g_h2d++;return CUDA_SUCCESS;}\n"
+       "static CUresult s_w64(CUstream st, CUdeviceptr a, uint64_t v, unsigned f){(void)st;(void)a;(void)v;(void)f;return CUDA_SUCCESS;}\n"
+       "static CUresult s_sync(CUstream st){(void)st;return CUDA_SUCCESS;}\n"
+       "static CUresult s_lch(CUfunction f,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,CUstream st,void**p,void**e){(void)f;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)st;(void)p;(void)e;return CUDA_SUCCESS;}\n"
+       "static ncclResult_t s_cd(ncclComm_t c){(void)c;return ncclSuccess;}\n"
+       "static float g_sf = 1e30f; static int g_eb = 0;\n"
+       "static CUresult s_d2hs(void *d, CUdeviceptr s, size_t n){if(s==0x1000&&n==4)memcpy(d,&g_sf,4);else if(s==0x2000&&n==4)memcpy(d,&g_eb,4);return CUDA_SUCCESS;}\n"
+       "static void *s_fault(void *a){struct timespec ts={0,20000000L};nanosleep(&ts,NULL);atomic_store_explicit((atomic_bool*)a,true,memory_order_release);return NULL;}\n"
+       "static void mk_sl(RtState *st, int i, RtDtype dt, size_t nb, CUdeviceptr dp){\n"
+       "  st->slots[i].in_use=true; st->slots[i].gen=1; st->slots[i].is_cuda=true; st->slots[i].dtype=dt;\n"
+       "  st->slots[i].nbytes=nb; st->slots[i].numel=(int64_t)(nb/(dt==DT_F32?4u:2u)); st->slots[i].dev_ptr=dp;\n}\n"
+       "int main(void) {\n"
+       "  RtHrChan ch; memset(&ch,0,sizeof(ch)); ch.W=2;\n"
+       "  ch.map=(uint8_t*)calloc(1, RT_HR_CTL + 3u*RT_HR_DEPTH*RT_HR_MAX_CHUNK);\n"
+       "  uint16_t *s0=(uint16_t*)(ch.map+rt_hr_slot_off(&ch,0,0)), *s1=(uint16_t*)(ch.map+rt_hr_slot_off(&ch,1,0));\n"
+       "  for(int i=0;i<24;++i){s0[i]=0x8000u;s1[i]=0x8000u;}\n"
+       "  rt_hr_reduce(&ch,0,true,1.0f,0,24);\n"
+       "  uint16_t *out=(uint16_t*)(ch.map+rt_hr_out_off(&ch,0));\n"
+       "  if(out[0]!=0x8000u || out[16]!=0x8000u) return 1;\n"
+       "  free(ch.map);\n"
+       "  volatile uint64_t ctr=0; atomic_bool stop=false, fault=false; pthread_t th;\n"
+       "  pthread_create(&th,NULL,s_fault,&fault);\n"
+       "  int64_t t0=rt_fx_now_ns(); bool wok=rt_dma_wait_u64(&ctr,1,(uint64_t)t0+500000000ull,&stop,&fault);\n"
+       "  int64_t dt_ms=(rt_fx_now_ns()-t0)/1000000LL; pthread_join(th,NULL);\n"
+       "  if(wok || dt_ms>=250) return 2;\n"
+       "  if(!rt_dma_shm_name_ok(\"/alien-ok\") || rt_dma_shm_name_ok(\"noslash\") || rt_dma_shm_name_ok(\"/a/b\") || rt_dma_shm_name_ok(\"/\") || rt_dma_shm_name_ok(\"\") || rt_dma_shm_name_ok(\"//x\")) return 30;\n"
+       "  RtState *st=(RtState*)calloc(1,sizeof(RtState)); st->is_cuda=true; st->cu.loaded=true;\n"
+       "  st->cu.cuMemcpyDtoHAsync_v2=s_d2h; st->cu.cuMemcpyHtoDAsync_v2=s_h2d; st->cu.cuStreamSynchronize=s_sync;\n"
+       "  st->cu.cuMemcpyDtoH_v2=s_d2hs; st->cu.cuLaunchKernel=s_lch; g_hrg.wait64=s_w64; g_hrg.write64=s_w64; g_nccl.loaded=true; g_nccl.ncclCommDestroy=s_cd;\n"
+       "  RtDmaChan *c=&g_dma[0]; memset(c,0,sizeof(*c)); c->state=c->cp_state=RT_DMA_READY; c->W=4; c->rank=1;\n"
+       "  RtDistGroup *pg=&g_dist_groups[0]; memset(pg,0,sizeof(*pg)); pg->active=true; pg->owner=g_rt_reg_owner;\n"
+       "  pg->pg_id=0; pg->rank=1; pg->world_size=4; pg->is_nccl=true; pg->nccl_comm=(ncclComm_t)(uintptr_t)0x1234;\n"
+       "  pg->timeout_ms=2000; pg->send_fd=pg->recv_fd=-1;\n"
+       "  c->cp_kv_stride=c->cp_dkv_stride=4096; c->map=(uint8_t*)calloc(1,RT_DMA_CTL_BYTES);\n"
+       "  c->cp_map=(uint8_t*)calloc(1,4u*5u*4096u);\n"
+       "  mk_sl(st,1,DT_F32,64,0x10000); mk_sl(st,4,DT_BF16,64,0x40000); mk_sl(st,5,DT_F32,256,0x50000);\n"
+       "  uint64_t hg=rt_make_handle(1,1), hb=rt_make_handle(2,1), hbf=rt_make_handle(4,1), ho=rt_make_handle(5,1);\n"
+       "  uint64_t hbad[2]={hg,hb}, h2[2]={hg,hg}, hmix[2]={hg,hbf}, h4[4]={hg,hg,hg,hg};\n"
+       "  char ec[64]={0}, eb[256]={0};\n"
+       "  g_d2h=0; if(rt_dma_cp_dkv_put(st,0,0,1,0,0,2,hbad,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=0 || g_d2h!=0) return 3;\n"
+       "  if(rt_dma_cp_dkv_put(st,0,1,1,0,0,2,h2,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=0) return 4;\n"
+       "  if(rt_dma_cp_dkv_put(st,0,2,1,0,0,2,h2,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=0) return 5;\n"
+       "  if(rt_dma_cp_dkv_put(st,0,0,4,0,0,2,h2,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=0) return 31;\n"
+       "  g_d2h=0; if(rt_dma_cp_dkv_put(st,0,0,1,0,0,2,hmix,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=0 || g_d2h!=0) return 32;\n"
+       "  c->cp_dkv_stride=96; g_d2h=0;\n"
+       "  if(rt_dma_cp_dkv_put(st,0,0,1,0,0,2,h2,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=0 || g_d2h!=0) return 33;\n"
+       "  c->cp_dkv_stride=4096;\n"
+       "  g_d2h=0; if(rt_dma_cp_kv_put(st,0,0,0,0,2,hbad,ec,eb,sizeof(eb)) || g_d2h!=0) return 6;\n"
+       "  g_h2d=0; if(rt_dma_cp_kv_get(st,0,0,0,0,0,2,h2,ec,eb,sizeof(eb)) || g_h2d!=0) return 7;\n"
+       "  if(rt_dma_cp_kv_done(st,0,0,ec,eb,sizeof(eb))) return 34;\n"
+       "  if(rt_dma_cp_dkv_start(st,0,1,0,ec,eb,sizeof(eb))) return 35;\n"
+       "  if(rt_dma_cp_dkv_get(st,0,0,0,2,h2,ec,eb,sizeof(eb)) || g_h2d!=0) return 8;\n"
+       "  if(!rt_dma_cp_dkv_put(st,0,2,1,0,0,4,h4,ec,eb,sizeof(eb)) || c->cp_dkv_seq!=1) return 52;\n"
+       "  if(!rt_dma_cp_kv_put(st,0,0,0,0,2,h2,ec,eb,sizeof(eb)) || !rt_dma_cp_kv_done(st,0,0,ec,eb,sizeof(eb))) return 53;\n"
+       "  atomic_store(&c->ag_fault,true); if(rt_dma_sync_chan(st,c)) return 36;\n"
+       "  if(rt_dma_ag_async(st,0,hg,ho,0,0,ec,eb,sizeof(eb)) || strcmp(ec,\"ERR_DIST_TIMEOUT\")!=0) return 37;\n"
+       "  atomic_store(&c->ag_fault,false); pg->aborted=false; pg->nccl_comm=(ncclComm_t)(uintptr_t)0x1234;\n"
+       "  int rdy=1; atomic_store(&c->cp_fault,true);\n"
+       "  if(rt_dma_cp_prepare(st,0,4096,4096,&rdy,ec,eb,sizeof(eb)) || rdy!=0) return 38;\n"
+       "  if(rt_dma_cp_prepare(st,0,8192,4096,&rdy,ec,eb,sizeof(eb)) || rdy!=0) return 39;\n"
+       "  atomic_store(&c->cp_fault,false); pg->aborted=false;\n"
+       "  mk_sl(st,2,DT_BF16,1u<<20,0x200000); mk_sl(st,3,DT_BF16,1u<<20,0x300000);\n"
+       "  mk_sl(st,6,DT_F32,1u<<20,0x600000); mk_sl(st,7,DT_F32,1u<<20,0x700000);\n"
+       "  mk_sl(st,8,DT_BF16,1u<<20,0x800000); mk_sl(st,9,DT_BF16,1u<<20,0x900000);\n"
+       "  mk_sl(st,10,DT_BF16,1u<<20,0xa00000); mk_sl(st,11,DT_BF16,1u<<20,0xb00000);\n"
+       "  RtFlxState fx; memset(&fx,0,sizeof(fx)); fx.scratch=0x900000; fx.scratch_bytes=1u<<20; st->cu.flux=&fx;\n"
+       "  char hs[12][32]; for(int i=0;i<12;++i) snprintf(hs[i],32,\"%\" PRIu64,rt_make_handle(i,1));\n"
+       "  char *ai[7]={hs[2],\"384\",hs[3],\"128\",\"1\",\"1\",\"1e300\"};\n"
+       "  char *ao[7]={hs[2],\"384\",hs[3],\"128\",\"1\",\"1\",\"2.36e38\"};\n"
+       "  char *aok[7]={hs[2],\"384\",hs[3],\"128\",\"1\",\"1\",\"0.125\"};\n"
+       "  if(rt_flx_attn_qkv(st,ai,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 9;\n"
+       "  if(rt_flx_attn_qkv(st,ao,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 10;\n"
+       "  if(rt_flx_attn_qkv(st,aok,ec,eb,sizeof(eb))==-1) return 40;\n"
+       "  const char *badeps[2]={\"1e39\",\"1e300\"};\n"
+       "  for(int i=0;i<2;++i){\n"
+       "    char *qi[11]={hs[2],\"256\",hs[8],hs[9],hs[6],hs[7],\"1\",\"1\",\"4\",\"0\",(char*)badeps[i]};\n"
+       "    char *qr[14]={hs[2],\"384\",hs[8],hs[9],hs[6],hs[7],hs[10],hs[11],hs[3],\"1\",\"1\",\"4\",\"0\",(char*)badeps[i]};\n"
+       "    char *lm[12]={hs[2],\"64\",hs[3],\"64\",hs[8],hs[9],hs[10],hs[11],\"64\",\"1\",\"64\",(char*)badeps[i]};\n"
+       "    char *gn[10]={hs[2],hs[3],hs[8],hs[9],\"32\",\"32\",\"32\",\"0\",\"0\",(char*)badeps[i]};\n"
+       "    if(rt_flx_qknorm_rope_inplace(st,qi,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 41;\n"
+       "    if(rt_flx_qknorm_rope(st,qr,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 42;\n"
+       "    if(rt_flx_ln_mod(st,lm,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 43;\n"
+       "    if(rt_flx_gn(st,gn,ec,eb,sizeof(eb))!=-1 || strcmp(ec,\"ERR_INVALID_ARG\")!=0) return 44;\n"
+       "  }\n"
+       "  char *lmok[12]={hs[2],\"64\",hs[3],\"64\",hs[8],hs[9],hs[10],hs[11],\"64\",\"1\",\"64\",\"1e-6\"};\n"
+       "  char *gnok[10]={hs[2],hs[3],hs[8],hs[9],\"32\",\"32\",\"32\",\"0\",\"0\",\"1e-6\"};\n"
+       "  if(rt_flx_ln_mod(st,lmok,ec,eb,sizeof(eb))==-1 || rt_flx_gn(st,gnok,ec,eb,sizeof(eb))==-1) return 45;\n"
+       "  g_sf=1e30f; g_eb=0; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 11;\n"
+       "  g_sf=10.0f; g_eb=INT_MIN; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 12;\n"
+       "  g_sf=NAN; g_eb=0; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 46;\n"
+       "  g_sf=-1.0f; g_eb=0; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,false,\"T\",ec,eb,sizeof(eb))) return 47;\n"
+       "  g_sf=2147483648.0f; g_eb=0; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 48;\n"
+       "  g_sf=10.0f; g_eb=-1; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 49;\n"
+       "  g_sf=20.0f; g_eb=4; if(rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 50;\n"
+       "  g_sf=5.0f; g_eb=4; if(!rt_pt_emb_check_hist_eager(st,0x1000,0x2000,16,true,\"T\",ec,eb,sizeof(eb))) return 51;\n"
+       "  free(c->cp_map); free(c->map); memset(c,0,sizeof(*c)); free(st->streams_state); free(st); return 0;\n}\n"))
+
+;; Compiles and runs a C11 probe verifying SHM DMA/hostred, Flux, and pretrain emb_hist guards.
+(def- run-shm-dma-flux-pt-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((cpath (sh/path-join tmp "shm_dma_flux_pt_guards.c"))
+         (bpath (sh/path-join tmp "shm_dma_flux_pt_guards"))
+         (_w (write-file cpath (shm-dma-flux-pt-c-src)))
+         (ok1 (run-step! "compile SHM-DMA/Flux/Pretrain C11 guard probe"
+                         (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                               "-Iext/ml" cpath "-o" bpath "-lpthread" "-ldl" "-lm")
+                         nil nil)))
+    (and ok1 (run-step! "run SHM-DMA/Flux/Pretrain C11 guard probe" (list bpath) nil nil))))
+
 ;; Runs C + mock CUDA/NCCL + Alien FFI suites in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
@@ -287,7 +402,8 @@
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
                                         t)))
                   (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp)))
-                  (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp))))
-             (check! "m15_quant_dist_ffi_test failed" ok-fp4)
+                  (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp)))
+                  (ok-dma (and ok-fp4 (run-shm-dma-flux-pt-c-guards! cc tmp))))
+             (check! "m15_quant_dist_ffi_test failed" ok-dma)
              (print "M15_QUANT_DIST_FFI_OK")
              0)))))))
