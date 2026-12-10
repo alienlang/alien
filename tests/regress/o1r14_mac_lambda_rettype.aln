@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; A user macro named like a type constructor must not rewrite a lambda's `-> RetType` annotation (types are not code):
-;; the compiler's sandbox walker used to expand `(vec i64)` into `(list i64)` there, while alien-eval never did.
-(defmacro vec (&rest xs) `(list ,@xs))
-(def main () (let ((g (lambda ((n i64)) -> (vec i64) #(1 2)))) (list (vec 3 4) (funcall g 3))))

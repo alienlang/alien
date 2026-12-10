@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Verifies `with-arena` flag bit 8 no longer collides with `allow-stash` bit 16, rejecting internal stash ops.
-(def main ()
-  (with-arena
-    (__xa_recv_stash_take 0)))

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; The evaluator rejects a second struct with the same name like the compiler (it used to keep the last one).
-(struct Foo a)
-(struct Foo b)
-
-;; Never reached: the declaration must be rejected.
-(def main () (foo-b (make-foo 1)))

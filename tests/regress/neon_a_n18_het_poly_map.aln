@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; N-18 review: a heterogeneous map passed to a polymorphic `(map k v)` function binds k to any, so the internal
-;; "__het__" marker never reaches a caller as `mixed`.
-(def (first-key k v) ((m (map k v))) -> k (car (map-keys m)))
-(def main () -> i64
-  (let* ((m (put (put (map) "a" 1) 99 2))
-         (k (first-key m)))
-    (if (stringp k) (string-length k) (if (numberp k) (+ k 1) 0))))

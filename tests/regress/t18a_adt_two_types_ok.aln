@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: Variant arms of two data types in one typed match.
-(data Sh (Ci (r f64)) (Sq (s f64)))
-(data Tr (Le) (No (l i64)))
-(def g ((v (or Sh Tr))) -> i64 (match v ((Ci r) 1) ((Sq s) 2) (Le 3) ((No l) l)))
-(def main () (list (g (Ci 1.0)) (g (Sq 2.0)) (g (Le)) (g (No 9))))

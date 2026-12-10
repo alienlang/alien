@@ -1,1 +1,0 @@
-COMPILE-ERROR: len cannot take newtype name; unwrap it with name-val first

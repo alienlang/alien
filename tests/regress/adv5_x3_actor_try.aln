@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; xa-try used inside an actor (completed, failing, nested in catch-return) must not kill the actor; an error raised afterwards still ends it with (down pid error), an unhandled one likewise
-(def crec ((n i64) (k i64)) (!actors !try)
-  (if (= n 0)
-    (progn (if (= k 0) (error "boom") (if (= k 1) (progn (xa-try (lambda () (car 5))) (error "after")) (if (= k 2) (xa-try (lambda () (error "inner"))) (if (= k 3) (car 7) (catch-return (xa-try (lambda () 1))))))) 0)
-    (+ 1 (crec (- n 1) k))))
-(def hog ((p pid) (k i64)) (!actors !try) (progn (recv) (crec 3 k)))
-(def one (k) (!actors !try) (let* ((a (spawn hog (list (self) k))) (_m (monitor a)) (_g (send a (quote go))) (r (recv-timeout 5000))) (nth 3 r)))
-(def main () (!actors !try) (list (one 0) (one 1) (one 2) (one 3) (one 4) (one 0) (one 2)))

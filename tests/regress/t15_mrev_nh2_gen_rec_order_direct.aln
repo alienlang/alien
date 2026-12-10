@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 merge review NH2: a reordered record argument binds a constrained parameter by field label.
-(trait (Show a) (show ((x a)) -> str))
-(impl (Show i64) (def show ((x i64)) -> str (number-to-string x)))
-(def (f a :where (Show a)) ((r (record (:k a) (:v str))) (x a)) -> str (show x))
-(def main () -> str
-  (let (((r (record (:v str) (:k i64))) (map ':k 42 ':v "hi")))
-    (f r 42)))

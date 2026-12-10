@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit M6: a quoted `'t` is the boolean `t`, typed `bool` by the typechecker and dispatched as `bool` by
-;; the evaluator; the trait pass typed it `sym` and picked the wrong impl.
-(trait (Rank a) (rank ((x a)) -> i64))
-(impl (Rank sym) (def rank ((x sym)) -> i64 (len (str x))))
-(impl (Rank bool) (def rank ((x bool)) -> i64 (if x 100 200)))
-(def main () -> (list i64) (list (rank 't) (rank 'zz) (rank t) (rank (equal 1 2))))

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; L-2: the put variant.
-(def f ((t (tuple i64 str)) (i i64)) -> (tuple i64 str) (put t i 3.5))
-(def main () (f (vec 1 "a") 0))

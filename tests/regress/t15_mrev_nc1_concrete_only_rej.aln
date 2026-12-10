@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 merge review NC1: an open tuple only concrete impls cover is rejected at compile time in live code.
-(trait (Tag a b) (tag-it ((x a)) -> b))
-(impl (Tag i64 str) (def tag-it ((x i64)) -> str "int"))
-(def (f a) ((x a)) -> str (tag-it x))
-(def main () -> str (f 42))

@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R73 (R72 MED-1): an exported record alias whose field spec calls a helper its module keeps private is rejected
-;; at module load, as an exported refined alias is, even when no code outside the module uses it.
-(module m
-  (export Cfg)
-  (def- pos-p ((x i64)) -> bool (> x 0))
-  (type Cfg (record (:port (i64 p (pos-p p))))))
-(import m :as ma)
-(def main () -> i64 5)

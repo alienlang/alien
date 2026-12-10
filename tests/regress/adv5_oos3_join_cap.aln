@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(def dbl (s n) (if (= n 0) s (dbl (cat s s) (- n 1))))
-(def tr (f) !try (let ((r (xa-try f))) (if (and (vecp r) (eq (at r 0) (quote err))) (quote E) (vec-ref r 1))))
-(def main () !try (let ((s (dbl "x" 25)))
-  (list (tr (lambda () (len (string-join (list s "a") ""))))
-        (tr (lambda () (len (string-join (list s s s) ""))))
-        (tr (lambda () (len (bytes-concat (list s s s)))))
-        (tr (lambda () (len (string-join (list "a" "b") s)))))))

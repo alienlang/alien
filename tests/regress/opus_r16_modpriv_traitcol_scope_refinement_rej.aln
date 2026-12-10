@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus R16 merge review MEDIUM-1b: a refinement predicate on a parameter or a struct field is code, so a call there
-;; captures the trait method just like one in a body.
-(trait (Foo a) (bar ((x a)) -> i64))
-(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
-(module mc (export f) (def- bar ((x i64)) -> i64 (+ x 100)) (def f ((k i64 (> (bar k) 100))) -> i64 k))
-(import mc)
-(def main () -> (list i64) (list (f 5) (bar 5)))

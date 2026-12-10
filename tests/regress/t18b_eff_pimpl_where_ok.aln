@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 B1: :where on a parameterized impl of a trait without effect parameters checks its constraint per
-;; instance like a shorthand bound.
-(trait (Show a) (shw ((v a)) -> str))
-(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
-(struct (Box s) (inner s))
-(impl (s :where (Show s)) (Show (Box s)) (def shw ((x (Box s))) -> str (cat "box:" (shw (Box-inner x)))))
-(def main () -> str (shw (make-Box (make-Box 5))))

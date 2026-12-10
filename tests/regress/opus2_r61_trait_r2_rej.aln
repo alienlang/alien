@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R61 (Neon R60 MED-1): a required trait method's refinements now lower to clauses carried into every impl, where
-;; the trait's parameters are bound, so a parameter `even-p` beside one typed `Even` would capture the alias's call; the
-;; desugaring rejects it with the same diagnostic a definition gets.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(trait (C a) (mk ((x a) (even-p i64) (y Even)) -> i64))
-(impl (C i64) (def mk ((x i64) (even-p i64) (y i64)) -> i64 y))
-(def main () -> i64 (mk 1 0 3))

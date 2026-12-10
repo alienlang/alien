@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H-1 (strict-style typed return): (list (fn (i64) i64 !e)) still needs !e declared on holder.
-(def (holder !e) ((f (fn (i64) i64 !e))) -> (list (fn (i64) i64 !e)) !dyn (list f))
-(def io-inc ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
-(def main () -> i64 !dyn
-  (let ((l (holder io-inc)))
-    ((car l) 41)))

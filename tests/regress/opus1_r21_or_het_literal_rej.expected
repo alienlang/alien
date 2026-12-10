@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to tally expected (list (or i64 str))

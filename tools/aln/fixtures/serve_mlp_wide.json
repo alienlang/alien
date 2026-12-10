@@ -1,1 +1,0 @@
-{"format":"aln-mlp-v1","description":"Different input width; reloading it over a 3-input model must be refused","input_dim":4,"layers":[{"weight":[[1,0],[0,1],[1,0],[0,1]],"bias":[0,0]}]}

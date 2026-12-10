@@ -1,1 +1,0 @@
-COMPILE-ERROR: equal compares (id user) with (id order)

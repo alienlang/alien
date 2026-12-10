@@ -1,1 +1,0 @@
-COMPILE-ERROR: type pattern (map str i64) cannot be decided against

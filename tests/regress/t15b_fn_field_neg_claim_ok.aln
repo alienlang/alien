@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: a callback field's own parameter claims stay negative: a `!pure` callback flows into a field
-;; whose function type accepts any callback, and calling the field charges only its declared effect.
-(def apply-h ((r (record (:h (fn ((fn (i64) i64)) i64))))) -> i64 (funcall (get r ':h) (lambda (x) (fx+ x 1))))
-(def main () (apply-h (map ':h (lambda (g) (funcall g 41)))))

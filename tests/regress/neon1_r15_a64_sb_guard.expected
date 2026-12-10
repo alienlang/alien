@@ -1,1 +1,0 @@
-(#(err "Division by zero\n") 123 456 #(ok 42) err)

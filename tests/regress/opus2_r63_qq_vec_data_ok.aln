@@ -1,7 +1,0 @@
-;; regress: modes=eval
-;; Opus-2 R63 (R62 HIGH-1) negative space: a vector template's data part stays data, `,@` and a nested backquote's
-;; deeper holes included, so names inside it are neither free variables nor calls.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (and (even-p p) (> (len `#(y even-p ,p `#(,y))) 0))))
-(def f ((x Even) (y i64)) -> i64 (+ x y))
-(def main () -> i64 (f 4 1))

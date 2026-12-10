@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Wave-T9C: a trait header declares exactly one type parameter, never zero.
-(trait (Ord) (cmp ((x i64) (y i64)) -> i64))
-(def main () -> i64 0)

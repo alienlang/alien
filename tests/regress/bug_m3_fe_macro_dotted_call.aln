@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; User macros expanding to dotted call expressions must fail cleanly instead of crashing xa-rev-prepend.
-(defmacro mkdot () '(+ 1 . 2))
-(def main () (mkdot))

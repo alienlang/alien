@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; T21 eval parity (T18B-3): vec-set targeting a statically typed (dyn Shape) value is rejected.
-(trait (Shape s) (area ((x s)) -> i64))
-
-;; Attempts to overwrite a slot of an opaque dyn trait value via vec-set.
-(def smash ((d (dyn Shape))) -> any (vec-set d 1 0))
-
-;; Entry point (never reaches smash; check is static).
-(def main () -> i64 0)

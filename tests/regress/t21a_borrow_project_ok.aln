@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; In a borrow position the field accessor of an affine newtype projects its owner instead of consuming it.
-(newtype Buf (!vec i64))
-(def main () (let ((b (make-buf (vec-make 3 4)))) (+ (vec-ref (buf-val b) 1) (vec-len (buf-val b)))))

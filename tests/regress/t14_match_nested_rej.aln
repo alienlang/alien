@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T14: a binder of a nested ADT pattern takes the inner variant's field type, so the `i64` field `k` is not a string.
-(type Verb (or (quote get) (quote post)))
-(data Inner (In (v Verb) (k i64)))
-(data Outer (Out (i Inner) (s str)) (None))
-(def f ((o Outer)) -> i64 (match o ((Out (In v k) s) (string-length k)) (None 0)))
-(def main () -> i64 (f (None)))

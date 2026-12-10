@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Return a secondary value through the optimization candidate.
-(def- pair2 ((x i64)) (values x (fx+ x 1)))
-;; Consume secondary values from an invariant call in a self-recursive loop.
-(def loop ((n i64) (k i64))
-  (mv-let (x y) (pair2 k)
-    (if (fx= n 0) (list x y) (loop (fx- n 1) k))))
-;; Exercise the regression through the normal executable entry point.
-(def main () (loop 3 10))

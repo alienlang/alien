@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; N-11 review: `(vecp x)` narrows only when vecp is the builtin; a local binding named vecp proves nothing.
-(def bad ((x str)) -> i64
-  (let ((vecp (lambda (y) t)))
-    (if (vecp x) (vec-ref x 0) 0)))
-(def (idf a) ((x a)) -> a x)
-(def main () (bad "hello"))

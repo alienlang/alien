@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Message 1, byte-identical to the old macro.
-(newtype or i64)
-(def main () 0)

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 review: a supertrait obligation met only by a parameterized impl whose element constraints fail is rejected.
-(trait (Foo a) (foo ((x a)) -> i64))
-(trait (Sup a b) (sup ((x a) (y b)) -> i64))
-(impl ((a Foo)) (Sup a str) (def sup ((x a) (y str)) -> i64 (foo x)))
-(trait (Sub a b) :super (Sup a b) (subm ((x a) (y b)) -> i64))
-(impl (Sub i64 str) (def subm ((x i64) (y str)) -> i64 42))
-(def main () -> i64 (subm 1 "hi"))

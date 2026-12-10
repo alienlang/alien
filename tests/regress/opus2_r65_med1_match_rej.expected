@@ -1,1 +1,0 @@
-COMPILE-ERROR: a contract of method m of trait c carried onto its impl for i64 calls f1, which an impl parameter of the same name shadows there

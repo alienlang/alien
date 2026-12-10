@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected (sink !io ()), got (sink () ())

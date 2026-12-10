@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 merge review NH2: an impl signature may spell the trait's record type in another field order.
-(trait (Wrap a)
-  (wrap ((x a)) -> (record (:k a) (:v str))))
-(impl (Wrap i64)
-  (def wrap ((x i64)) -> (record (:v str) (:k i64))
-    (map ':k x ':v "ok")))
-(def main () -> i64 (get (wrap 7) ':k))

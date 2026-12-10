@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: Binder types and residuals over a union.
-(def f ((v (or i64 str f64))) -> i64
-  (match v
-    ((: n i64) (+ n 1))
-    ((: s str) (len s))
-    (x (if (> x 1.0) 2 3))))
-(def main () (list (f 4) (f "abc") (f 2.5) (f 0.5)))

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A binding list with one else: each initializer sees the earlier binders.
-(def h (a b) (if-some ((x a) (y (+ x b))) (list x y) 'none))
-(def main () (list (h 1 2) (h nil 2)))

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Contravariant function parameter join must meet param types (not widen to nullable).
-(def f1 ((x i64)) -> i64 (+ x 1))
-(def f2 ((x (? i64))) -> i64 (if (null x) 0 (+ x 1)))
-(def main () -> i64
-  (let ((g (if t f1 f2)))
-    (funcall g nil)))

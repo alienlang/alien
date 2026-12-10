@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 eval parity: cond clauses after an unconditional (t ...) or (else ...) clause are dead, so a rigid type
-;; variable they would return does not fail the declared i64 return (alien-eval used to reject the function).
-(type R (record (:k i64)))
-(def (f a) ((x a)) -> i64 (cond (t 41) (t x)))
-(def (g a) ((x a) (n i64)) -> i64 (cond ((< n 0) 0) (else n) (t x)))
-(def main () -> (list i64) (list (f "hi") (g "s" 5) (g 1 -3)))

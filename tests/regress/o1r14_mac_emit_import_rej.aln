@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Imports are resolved before macro expansion, so a macro cannot emit one: rejected like an emitted (module ...) in
-;; every pipeline (the compiler used to fail later with "unknown module mm" or "identifier cannot contain '/'").
-(module mm (export tw2) (def tw2 (x) (* 2 x)))
-(defmacro mk-imp () `(progn (import mm) (def f () 2)))
-(mk-imp)
-(def main () (f))

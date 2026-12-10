@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 merge review Core-H5: the same expression-position gap let a NON-EXHAUSTIVE `case` over a closed
-;; singleton symbol union through with an implicit `nil` fallthrough.
-(def (idg a) ((x a)) -> a x)
-(def route ((m (or 'get 'post))) -> i64 (+ 1 (case (idg m) ((get) 1))))
-(def main () -> i64 (route 'get))

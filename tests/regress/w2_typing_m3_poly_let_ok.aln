@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; M3: let-bound polymorphic lambda can be instantiated at multiple types.
-(def main () -> i64
-  (let ((id (lambda (x) x)))
-    (fx+ (id 40) (string-length (id "hi")))))

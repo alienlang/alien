@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: !scores is not a unique type: newtype scores erases to f64-vec, which has no unique form

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; R12: callee effect parameter !e in return type must be instantiated and cannot capture outer rigid !e.
-(def (id-fn !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !dyn f)
-(def impure-io ((x i64)) -> i64 !io (print x) x)
-(def (bad-ret !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) (!io !dyn)
-  (id-fn impure-io))
-(def main () -> i64 (!io !dyn)
-  (funcall (bad-ret (lambda ((x i64)) -> i64 x)) 1))

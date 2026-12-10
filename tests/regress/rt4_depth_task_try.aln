@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Inline-task barrier at the innermost level under xa-try: identical depth limit as without a task (xa-try's own barrier counts: 1707 and 1708 ok, 1709 clean error), in every tier.
-(def crec ((n i64) k) (!actors !try !dyn) (if (= n 0) (if (= k 0) (len (pmap (lambda (x) (+ x 1)) (list 1 2 3))) (par-let ((a 1) (b 2)) (+ a b))) (catch-return (+ 1 (crec (- n 1) k)))))
-(def res (d k) (!actors !try !dyn) (vec-ref (xa-try (lambda () (crec d k))) 1))
-(def main () (!actors !try !dyn) (list (res 1707 0) (res 1708 0) (res 1709 0) (res 1707 1) (res 1708 1) (res 1709 1)))

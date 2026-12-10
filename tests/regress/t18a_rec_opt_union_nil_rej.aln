@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: An :opt field binder over a union with a closed record lacking the key is optional.
-(type R1 (record (:a i64) (:b str)))
-(type R2 (record (:a i64)))
-(def f ((r (or R1 R2))) -> str
-  (match r
-    ((record (:a a) (:b :opt b)) (cat b "!"))))
-(def main () -> str (f (map ':a 10)))

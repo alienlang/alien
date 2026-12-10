@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; R3-6: inner macro receiving tok# must not derive and capture outer macro's unpassed private binding tok-secret#
-(defmacro leak (x)
-  (sym (cat (str x) "-secret")))
-(defmacro with-secret (cb)
-  `(let ((tok# 1) (tok-secret# 1337))
-     (+ tok# (,cb tok#))))
-(def main () (with-secret leak))

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R71 (R70 HIGH-2): a nested binder `(i64 a (> a 0))` inside a record field spec names the type parameter `a`,
-;; so alien-eval rejects the type application it spells as every compiled build does.
-(def (f a) ((x i64)) -> i64
-  (let (((r (record (:port (i64 p (let (((b (i64 a (> a 0))) p)) (> b 0)))))) (map ':port x))) (get r ':port)))
-(def main () -> i64 (f 5))

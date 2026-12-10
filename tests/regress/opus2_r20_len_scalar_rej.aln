@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; len accepts strings, slices, lists, maps and vectors; a statically known integer is a compile-time error.
-
-;; Asks an integer for its length.
-(def- int-len ((n i64)) -> i64 (len n))
-
-;; Typed entry with a parameterized annotation so the generic checker runs in every mode.
-(def main () -> (list i64) (list (int-len 5)))

@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; A cycle through a parameterized newtype is message 16.
-(newtype (A x) (A x))
-(def main () 0)

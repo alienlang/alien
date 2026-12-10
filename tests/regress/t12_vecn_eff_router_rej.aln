@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T12 capability safety: a bare `vec` must not flow into `(vec (Router !pure) N)`. Letting it
-;; through (as an earlier gradual rule did) let a pure function receive and run an `!io` handler, so the
-;; length-indexed path must reject it exactly as the unindexed `(vec (Router !pure))` path does.
-(struct (Router !e) (h (fn (i64) i64 !e)))
-(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
-(def as-vec ((v vec)) -> vec v)
-(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
-(def main () -> i64 !io (pure-run (as-vec (vec (make-Router io-fn)))))

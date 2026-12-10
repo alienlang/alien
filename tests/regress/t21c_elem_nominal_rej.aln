@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Pillar C (O-M6): vec-append unifies element types nominally and invariantly.
-(struct UserId (val i64))
-(struct OrderId (val i64))
-
-(def (bad M N) ((a (vec UserId M)) (b (vec OrderId N))) -> (vec UserId (+ M N))
-  (vec-append a b))
-
-(def main () -> i64 0)

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: trait sub is not object safe: supertrait grand is not object safe

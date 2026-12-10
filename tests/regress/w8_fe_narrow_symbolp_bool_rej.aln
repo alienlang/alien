@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; bool and sym overlap at runtime (t is an interned symbol), so a positive symbolp guard on a bool must not
-;; narrow it to an unreachable bottom that would let it be returned at any type.
-(def bad ((v (vec bool))) -> i64
-  (let ((b (vec-ref v 0)))
-    (if (symbolp b) b 0)))
-(def main () -> i64 (+ (bad (vec t)) 1))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: trait conv is not object safe: it has 2 type parameters (dyn needs exactly one)

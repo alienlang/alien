@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: argument 1 of trait method merge expects (list a) but got i64

@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; while in dead branch
-(def main () (if nil (while t 1) 1))

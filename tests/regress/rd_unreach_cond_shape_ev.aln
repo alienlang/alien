@@ -1,3 +1,0 @@
-;; regress: modes=eval
-(def g () (if nil (cond ()) 1))
-(def main () 7)

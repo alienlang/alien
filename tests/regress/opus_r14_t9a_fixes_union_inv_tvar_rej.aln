@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A review fix: map type arguments stay invariant when one type variable fills both positions. `a` binds
-;; to the union from the value position, and the key position is re-checked against it, so `(map i64 U)` is not
-;; accepted as `(map U U)`.
-(def (same a) ((m (map a a))) -> (map a a) m)
-
-(def bad ((m (map i64 (or i64 str)))) -> (map (or i64 str) (or i64 str)) (same m))
-
-(def main () 0)

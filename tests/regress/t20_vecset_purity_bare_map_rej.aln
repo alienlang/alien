@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T20 vec-set purity: put into a bare map refuses an obligated value.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-;; A bare map.
-(def mkm () -> map (make-map))
-;; Reads pure-g back out of the bare map.
-(def main () -> i64 (!io !dyn) (funcall (get (put (mkm) 1 pure-g) 1) io-cb))

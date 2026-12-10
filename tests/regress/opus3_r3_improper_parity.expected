@@ -1,1 +1,0 @@
-("Expected pair\n" "Expected pair\n" "Expected pair\n" "Not callable\n" (ok (2 3)) "Expected pair\n" "Expected pair\n" "Runtime type error\n" "Runtime type error\n" "Runtime type error\n" "Not callable\n" (ok 6) "Expected pair\n" "Expected pair\n" "Expected pair\n" (ok "") (ok 2) "Expected pair\n" "Expected pair\n" (ok 0))

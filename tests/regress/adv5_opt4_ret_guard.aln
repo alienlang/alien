@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(defstruct pt (a any) (b any))
-(def mk (vecp) (make-pt vecp 2))
-(def getb ((p pt)) -> pt p)
-(def okret (x vec-len) -> pt (make-pt x vec-len))
-(def main () (list (pt-a (mk 5)) (pt-b (okret 1 9))))

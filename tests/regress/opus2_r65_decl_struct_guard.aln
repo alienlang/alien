@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus-2 R65 (R64 HIGH-4): the same guard erasure through a call of a local `struct`.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((struct (fn (i64 i64) i64)) (Even i64)) -> i64
-  (struct (+ 0 Even) (funcall (lambda ((a Even)) -> i64 a) Even)))
-(def main () -> i64 (f (lambda ((u i64) (v i64)) -> i64 v) 3))

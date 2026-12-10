@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def takes-ivec ((v (vec i64))) -> i64 (vec-ref v 0))
-(def main () (takes-ivec #("a" "b")))

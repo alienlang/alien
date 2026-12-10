@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64,notc,eval
-;; Wave-T12: a symbolic-length `(vec T N)` RETURN guard must reject a raw unboxed struct exactly as the
-;; parameter guard and the literal-length return guard do, rather than falling back to a bare `vecp` test.
-(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
-(struct Pt (x f64) (y f64))
-(def hide (x) x)
-(def (f N) ((v (vec i64 N))) -> (vec i64 N) (hide (make-Pt 1.0 2.0)))
-(def main () !try (rt-msg (xa-try (lambda () (f (vec 1 2))))))

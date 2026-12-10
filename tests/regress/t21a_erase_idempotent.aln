@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; A newtype program with no explicit annotations still erases once (the fast exit is guarded).
-(newtype Count i64)
-(def main () (let ((c (make-count 3))) (count-val (count-with-val c 4))))

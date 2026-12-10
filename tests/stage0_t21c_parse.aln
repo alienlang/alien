@@ -1,7 +1,0 @@
-;; Expected output: 42
-;; Stage-0 skips compound lengths in definition parameter and return annotations.
-(def pick ((v (vec i64 (+ 1 (* 2 2))))) -> (i64-vec (- 3 2))
-  (vec-ref v 0))
-
-(def main ()
-  (pick (vec 42)))

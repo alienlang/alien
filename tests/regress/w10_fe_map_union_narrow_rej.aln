@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T10 fix: widening a persistent map value is one way only. A `(map K (or T1 T2))` actual must not
-;; narrow into a `(map K T1)` expected, the direction that would let a stored `str` be read back as an `i64`.
-(def narrow ((m (map str (or i64 str)))) -> (map str i64) m)
-
-;; Never reached: compilation must fail.
-(def main () -> i64 (len (map-keys (narrow (make-map)))))

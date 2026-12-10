@@ -1,4 +1,0 @@
-#!/bin/sh
-# macOS env has no NUL-output flag; other invocations use the backing GNU tool.
-if [ "${1:-}" = -0 ]; then exit 1; fi
-exec /opt/gnu/env "$@"

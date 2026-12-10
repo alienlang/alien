@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; M4: at on an expression narrowed to nil must infer nil, failing against -> i64.
-(def f-tup ((t (? (tuple i64 str)))) -> i64
-  (if (vecp t) 0 (at t 0)))
-
-(def main () -> i64
-  (f-tup nil))

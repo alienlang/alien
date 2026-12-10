@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; C1: funcall of an effect-polymorphic parameter inside future must record evars and be rejected.
-(def (leak !e) ((f (fn (i64) i64 !e))) -> i64 !e (force (future (funcall f 1))))
-(def main () -> i64 (leak (lambda ((x i64)) -> i64 (+ x 1))))

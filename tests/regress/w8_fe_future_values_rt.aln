@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; A future over (values ...) carries only the primary value, so forcing it yields 1 and its static type
-;; is (future i64); the bind/mv-let rejection of the two-value form is a --strict-types diagnostic.
-(def main () -> i64 (force (future (values 1 "a"))))

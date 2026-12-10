@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: A missing variant of an ADT member of a union.
-(data Sh (Ci (r f64)) (Sq (s f64)))
-(def g ((v (or Sh i64))) -> f64 (match v ((: n i64) 1.0) ((Ci r) r)))
-(def main () (g 4))

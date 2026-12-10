@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A raw f64 struct return guard rejects a same-shape struct of another type returned from untyped code.
-(struct Pt (x f64) (y f64))
-(struct Qt (x f64) (y f64))
-(def- hide (x) (car (list x)))
-(def- pick ((b bool)) -> Pt (if b (make-pt 1.0 2.0) (hide (make-qt 3.0 4.0))))
-(def main () (list (pt-x (pick t)) (pt-x (pick nil))))

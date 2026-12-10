@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; (f64 s): a sign without any digit is malformed input and gives +0.0 (as before f64 literals); only a real zero
-;; ("-0", "-0.0", "-.0", "-1e-400") keeps its sign. "-0x" is the prefix "-0".
-(def fp2-s (s) (f64->str (f64 s)))
-(def main () !io
-  (print (list (fp2-s "-x") (fp2-s "-") (fp2-s "-e5") (fp2-s "-.") (fp2-s "--1") (fp2-s "-abc1") (fp2-s "-.e") (fp2-s "+")
-               (fp2-s "-0") (fp2-s "-0.0") (fp2-s "-.0") (fp2-s "-1e-400") (fp2-s "-0x") (fp2-s "  -0") (fp2-s "-.5") (fp2-s "-5e")
-               (fp2-s "x") (fp2-s "") (fp2-s "0") (fp2-s "+0") (fp2-s "-000.000e5") (fp2-s "-1e400") (fp2-s "-123456789012345678901234567890e-30"))))

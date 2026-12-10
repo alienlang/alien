@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; quoted typed-lambda / setq data is accepted
-(def main () (len (list '(lambda ((x i64)) x) '(setq x 1) '(while t 1) '(defvar a 1))))

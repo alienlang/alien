@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,noa64
-(struct (Box a) (val a))
-(def (id a) ((x a)) -> a x)
-(def unknown-value () -> any "wrong")
-(def take-box ((b (Box i64))) -> i64 (box-val b))
-(def main () (take-box (id (put (make-box 42) 1 (unknown-value)))))

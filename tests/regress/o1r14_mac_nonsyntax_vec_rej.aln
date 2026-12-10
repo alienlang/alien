@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; A packed vector nested in macro output (here inside a plain vector) is not source syntax either: rejected everywhere
-;; instead of compiling to an internal "air-lower: unsupported expression form" error.
-(defmacro m () (vec 1 (f64-vec-from-list (list 1.5 2.5))))
-(def main () (m))

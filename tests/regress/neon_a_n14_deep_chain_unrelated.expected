@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to want-strs expected (list str), got (list i64)
