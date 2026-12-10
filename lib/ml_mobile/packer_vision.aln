@@ -1,0 +1,485 @@
+;;; lib/ml_mobile/packer_vision.aln -- Pure Alien SigLIP base patch16 224 and CLIP ViT-B/32 `.safetensors` ->
+;;; AMPK v1 vision packers and deterministic synthetic HuggingFace-layout writers
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6, 7.2 and 9.4).
+;;;
+;;; Pure (--caps none --strict-types). Reads the official HuggingFace tensor names and shapes of
+;;; google/siglip-base-patch16-224 and openai/clip-vit-base-patch32 (text-tower tensors, scalars and int64
+;;; position-id buffers are ignored), infers the tower geometry from the shapes, and emits an IMAGE_ENCODE program
+;;; (P = 0) with F16 or Q8_0 (layouts 0, 1, 2) projection weights, gated by both lib/ml_mobile/ampk_check.aln and
+;;; lib/ml_mobile/ampk_plan_check.aln via af/pack-ampk-full. SigLIP's attention-probe head is lowered as one-row
+;;; ops around POOL mode 2 with the probe query precomputed in binary64; CLIP pools its class token, applies the
+;;; post-LayerNorm and the visual projection. Both end in L2_NORM into EMBEDDING_OUT.
+
+(module ml_mobile.packer_vision
+  (import ml.math_pure :as mp)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.packer_plan :as pp)
+  (import ml_mobile.ref_layout :as rl)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.safetensors_stream :as st)
+  (export VisCfg make-viscfg viscfg-arch viscfg-emb viscfg-layers viscfg-heads viscfg-ffn viscfg-image
+          viscfg-patch viscfg-proj siglip-base-config clip-b32-config
+          vision-tensor-specs vision-infer-config vision-inventory-error
+          pack-safetensors-vision build-synth-vision-safetensors)
+
+  ;; Vision tower geometry: architecture (7 SigLIP, 8 CLIP), hidden size, layers, heads, MLP size, image size,
+  ;; patch size and output embedding size (the hidden size for SigLIP, the projection size for CLIP).
+  (struct VisCfg (arch i64) (emb i64) (layers i64) (heads i64) (ffn i64) (image i64) (patch i64) (proj i64))
+
+  ;; google/siglip-base-patch16-224 vision tower.
+  (def siglip-base-config () -> VisCfg (make-viscfg 7 768 12 12 3072 224 16 768))
+
+  ;; openai/clip-vit-base-patch32 vision tower.
+  (def clip-b32-config () -> VisCfg (make-viscfg 8 768 12 12 3072 224 32 512))
+
+  ;; Patch grid size (image / patch)^2.
+  (def- grid-of ((c VisCfg)) -> i64 (let ((s (fx/ (viscfg-image c) (viscfg-patch c)))) (fx* s s)))
+
+  ;; ---- Official HuggingFace tensor inventory ----
+
+  ;; The 16 tensors of encoder layer l as (name . torch shape).
+  (def- layer-specs ((c VisCfg) (l i64)) -> (list (pair str (list i64)))
+    (let ((p (cat "vision_model.encoder.layers." (cat (str l) "."))) (e (viscfg-emb c)) (f (viscfg-ffn c)))
+      (list (cons (cat p "layer_norm1.weight") (list e)) (cons (cat p "layer_norm1.bias") (list e))
+            (cons (cat p "self_attn.q_proj.weight") (list e e)) (cons (cat p "self_attn.q_proj.bias") (list e))
+            (cons (cat p "self_attn.k_proj.weight") (list e e)) (cons (cat p "self_attn.k_proj.bias") (list e))
+            (cons (cat p "self_attn.v_proj.weight") (list e e)) (cons (cat p "self_attn.v_proj.bias") (list e))
+            (cons (cat p "self_attn.out_proj.weight") (list e e)) (cons (cat p "self_attn.out_proj.bias") (list e))
+            (cons (cat p "layer_norm2.weight") (list e)) (cons (cat p "layer_norm2.bias") (list e))
+            (cons (cat p "mlp.fc1.weight") (list f e)) (cons (cat p "mlp.fc1.bias") (list f))
+            (cons (cat p "mlp.fc2.weight") (list e f)) (cons (cat p "mlp.fc2.bias") (list e)))))
+
+  ;; Layer specs for layers l .. n - 1.
+  (def- all-layer-specs ((c VisCfg) (l i64) (acc (list (pair str (list i64))))) -> (list (pair str (list i64)))
+    (if (fx>= l (viscfg-layers c)) acc (all-layer-specs c (fx+ l 1) (append acc (layer-specs c l)))))
+
+  ;; The required vision-tower tensors of a configuration, in packing order, as (name . torch shape).
+  (def vision-tensor-specs ((c VisCfg)) -> (list (pair str (list i64)))
+    (let* ((e (viscfg-emb c)) (f (viscfg-ffn c)) (ps (viscfg-patch c)) (g (grid-of c))
+           (pre (if (fx= (viscfg-arch c) 8)
+                  (list (cons "vision_model.embeddings.patch_embedding.weight" (list e 3 ps ps))
+                        (cons "vision_model.embeddings.class_embedding" (list e))
+                        (cons "vision_model.embeddings.position_embedding.weight" (list (fx+ g 1) e))
+                        (cons "vision_model.pre_layrnorm.weight" (list e)) (cons "vision_model.pre_layrnorm.bias" (list e)))
+                  (list (cons "vision_model.embeddings.patch_embedding.weight" (list e 3 ps ps))
+                        (cons "vision_model.embeddings.patch_embedding.bias" (list e))
+                        (cons "vision_model.embeddings.position_embedding.weight" (list g e)))))
+           (post (list (cons "vision_model.post_layernorm.weight" (list e)) (cons "vision_model.post_layernorm.bias" (list e))))
+           (tail (if (fx= (viscfg-arch c) 8)
+                   (list (cons "visual_projection.weight" (list (viscfg-proj c) e)))
+                   (list (cons "vision_model.head.probe" (list 1 1 e))
+                         (cons "vision_model.head.attention.in_proj_weight" (list (fx* 3 e) e))
+                         (cons "vision_model.head.attention.in_proj_bias" (list (fx* 3 e)))
+                         (cons "vision_model.head.attention.out_proj.weight" (list e e))
+                         (cons "vision_model.head.attention.out_proj.bias" (list e))
+                         (cons "vision_model.head.layernorm.weight" (list e)) (cons "vision_model.head.layernorm.bias" (list e))
+                         (cons "vision_model.head.mlp.fc1.weight" (list f e)) (cons "vision_model.head.mlp.fc1.bias" (list f))
+                         (cons "vision_model.head.mlp.fc2.weight" (list e f)) (cons "vision_model.head.mlp.fc2.bias" (list e))))))
+      (append pre (append (all-layer-specs c 0 nil) (append post tail)))))
+
+  ;; Shape of a named tensor in the header, or nil.
+  (def- shape-of ((h st/StHeader) (name str)) -> (? (list i64))
+    (let ((t0 (st/st-find-tensor h name))) (if (null t0) nil (st/sttensor-shape t0))))
+
+  ;; Number of consecutive encoder layers present (by their layer_norm1.weight) from l.
+  (def- count-layers ((h st/StHeader) (l i64)) -> i64
+    (if (null (st/st-find-tensor h (cat "vision_model.encoder.layers." (cat (str l) ".layer_norm1.weight")))) l (count-layers h (fx+ l 1))))
+
+  ;; Integer square root (largest r with r * r <= n) for n < 2^31.
+  (def- isqrt ((n i64) (r i64)) -> i64 (if (fx> (fx* (fx+ r 1) (fx+ r 1)) n) r (isqrt n (fx+ r 1))))
+
+  ;; Infer the tower geometry of arch from the header's shapes (heads come from the model config).
+  (def vision-infer-config ((arch i64) (h st/StHeader) (heads i64)) -> (pair bool (pair str (? VisCfg)))
+    (let* ((pw (shape-of h "vision_model.embeddings.patch_embedding.weight"))
+           (pe (shape-of h "vision_model.embeddings.position_embedding.weight"))
+           (f1 (shape-of h "vision_model.encoder.layers.0.mlp.fc1.weight"))
+           (vp (shape-of h "visual_projection.weight")))
+      (cond
+        ((and (not (fx= arch 7)) (not (fx= arch 8))) (cons nil (cons "vision architecture must be 7 (SigLIP) or 8 (CLIP)" nil)))
+        ((or (null pw) (not (fx= (len pw) 4)) (not (fx= (cadr pw) 3)) (not (fx= (car (cdr (cdr pw))) (car (cdr (cdr (cdr pw)))))))
+         (cons nil (cons "missing or malformed tensor: vision_model.embeddings.patch_embedding.weight" nil)))
+        ((or (null pe) (not (fx= (len pe) 2))) (cons nil (cons "missing or malformed tensor: vision_model.embeddings.position_embedding.weight" nil)))
+        ((or (null f1) (not (fx= (len f1) 2))) (cons nil (cons "missing or malformed tensor: vision_model.encoder.layers.0.mlp.fc1.weight" nil)))
+        ((and (fx= arch 8) (or (null vp) (not (fx= (len vp) 2)))) (cons nil (cons "missing or malformed tensor: visual_projection.weight" nil)))
+        (t (let* ((e (car pw)) (ps (car (cdr (cdr pw)))) (g (if (fx= arch 8) (fx- (car pe) 1) (car pe))) (side (isqrt g 0)))
+             (if (or (fx< g 1) (not (fx= (fx* side side) g)))
+               (cons nil (cons "position_embedding rows are not a square patch grid (plus the class token for CLIP)" nil))
+               (cons t (cons "" (make-viscfg arch e (count-layers h 0) heads (car f1) (fx* side ps) ps
+                                             (if (fx= arch 8) (car vp) e))))))))))
+
+  ;; The first required tensor missing or misshaped in the header, or nil.
+  (def vision-inventory-error ((h st/StHeader) (c VisCfg)) -> (? str)
+    (inv-loop h (vision-tensor-specs c)))
+
+  ;; Loop of vision-inventory-error.
+  (def- inv-loop ((h st/StHeader) (specs (list (pair str (list i64))))) -> (? str)
+    (if (null specs)
+      nil
+      (let ((sh (shape-of h (car (car specs)))))
+        (cond ((null sh) (cat "missing required safetensors tensor: " (car (car specs))))
+              ((not (equal sh (cdr (car specs)))) (cat "unexpected shape on safetensors tensor: " (car (car specs))))
+              (t (inv-loop h (cdr specs)))))))
+
+  ;; Why the geometry cannot be packed (AMPK META caps and Q8_0 block rules), or nil.
+  (def- config-error ((c VisCfg) (wfmt i64)) -> (? str)
+    (let* ((e (viscfg-emb c)) (hd (if (fx> (viscfg-heads c) 0) (fx/ e (viscfg-heads c)) 0))
+           (tsrc (fx+ (grid-of c) (if (fx= (viscfg-arch c) 8) 1 0))))
+      (cond
+        ((or (fx< (viscfg-heads c) 1) (not (fx= (fx* hd (viscfg-heads c)) e)) (not (ad/member-p hd (list 32 64 80 96 128 256))))
+         "vision head size must divide the hidden size and lie in {32, 64, 80, 96, 128, 256}")
+        ((or (fx< (viscfg-layers c) 1) (fx> (viscfg-layers c) 256)) "vision layers must be in 1..256")
+        ((or (fx> e 16384) (fx> (viscfg-ffn c) 65536) (fx> (viscfg-proj c) 4096)) "vision dimensions exceed the META caps")
+        ((or (fx> (viscfg-image c) 1024) (fx> (viscfg-patch c) 32) (fx> tsrc 4096)) "vision image, patch or token count exceeds the META caps")
+        ((and (fx= wfmt 8) (or (not (fx= (fxmod e 32) 0)) (not (fx= (fxmod (viscfg-ffn c) 32) 0))))
+         "Q8_0 vision towers need hidden and MLP sizes that are multiples of 32")
+        (t nil))))
+
+  ;; ---- Tensor loading and conversion ----
+
+  ;; Read a required tensor as F32 bytes (BF16/F16 widened), failing with its name on a missing tensor.
+  (def- read-f32 ((h st/StHeader) (fetch (fn (i64 i64) str)) (name str)) -> (pair bool (pair str str))
+    (let ((t0 (st/st-find-tensor h name)))
+      (if (null t0) (cons nil (cons (cat "missing required safetensors tensor: " name) "")) (st/st-read-f32 fetch t0))))
+
+  ;; True when every F32 value of the bytes is finite.
+  (def- finite-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((fx= (fxand (ad/u32 s i) 2139095040) 2139095040) nil)
+          (t (finite-bytes-p s (fx+ i 4) n))))
+
+  ;; A plain F32 AmpkTensor of dims from F32 bytes.
+  (def- f32-tensor ((dims (list i64)) (raw str)) -> af/AmpkTensor (af/make-ampktensor 0 0 dims 0 raw ""))
+
+  ;; A projection weight [k, rows] in wfmt (0 F32, 1 F16, 8 Q8_0 with layout lay): (ok . (err . tensor)).
+  (def- proj-tensor ((name str) (raw str) (k i64) (rows i64) (wfmt i64) (lay i64)) -> (pair bool (pair str af/AmpkTensor))
+    (cond
+      ((fx= wfmt 0) (cons t (cons "" (f32-tensor (list k rows) raw))))
+      ((fx= wfmt 1)
+       (let ((n (st/f32-bytes-to-f16 raw)))
+         (if (car n)
+           (cons t (cons "" (af/make-ampktensor 1 0 (list k rows) 0 (cdr n) "")))
+           (cons nil (cons (cat "F16 overflow in safetensors tensor: " name) (f32-tensor (list 1) (ad/zeros 4)))))))
+      (t (let ((q (st/q8-0-quantize raw k rows)) (nb (fx/ k 32)))
+           (cond
+             ((fx= lay 0) (cons t (cons "" (af/make-ampktensor 8 0 (list k rows) 0 q ""))))
+             ((fx= lay 1) (let ((pk (rl/pack-layout1-q8-0 q rows nb))) (cons t (cons "" (af/make-ampktensor 8 1 (list k rows) 0 (car pk) (cdr pk))))))
+             (t (let ((pk (rl/pack-layout2-q8-0 q rows nb))) (cons t (cons "" (af/make-ampktensor 8 2 (list k rows) 0 (car pk) (cdr pk)))))))))))
+
+  ;; Loading accumulator: tensors (reversed) and the first error ("" while ok).
+  (struct Ld (ts (list af/AmpkTensor)) (err str))
+
+  ;; Append a plain F32 tensor read from name (dims in AMPK order), checking finiteness.
+  (def- ld-f32 ((ld Ld) (h st/StHeader) (fetch (fn (i64 i64) str)) (name str) (dims (list i64))) -> Ld
+    (if (not (equal (ld-err ld) ""))
+      ld
+      (let ((r (read-f32 h fetch name)))
+        (cond ((not (car r)) (make-ld (ld-ts ld) (car (cdr r))))
+              ((not (finite-bytes-p (cdr (cdr r)) 0 (len (cdr (cdr r))))) (make-ld (ld-ts ld) (cat "non-finite value in safetensors tensor: " name)))
+              (t (make-ld (cons (f32-tensor dims (cdr (cdr r))) (ld-ts ld)) ""))))))
+
+  ;; Append a projection weight [k, rows] in the package weight format.
+  (def- ld-proj ((ld Ld) (h st/StHeader) (fetch (fn (i64 i64) str)) (name str) (k i64) (rows i64) (wfmt i64) (lay i64)) -> Ld
+    (if (not (equal (ld-err ld) ""))
+      ld
+      (let ((r (read-f32 h fetch name)))
+        (cond ((not (car r)) (make-ld (ld-ts ld) (car (cdr r))))
+              ((not (finite-bytes-p (cdr (cdr r)) 0 (len (cdr (cdr r))))) (make-ld (ld-ts ld) (cat "non-finite value in safetensors tensor: " name)))
+              (t (let ((p (proj-tensor name (cdr (cdr r)) k rows wfmt lay)))
+                   (if (car p) (make-ld (cons (cdr (cdr p)) (ld-ts ld)) "") (make-ld (ld-ts ld) (car (cdr p))))))))))
+
+  ;; Append the 16 tensors of encoder layer l.
+  (def- ld-layer ((ld Ld) (h st/StHeader) (fetch (fn (i64 i64) str)) (c VisCfg) (l i64) (wfmt i64) (lay i64)) -> Ld
+    (let* ((p (cat "vision_model.encoder.layers." (cat (str l) "."))) (e (viscfg-emb c)) (f (viscfg-ffn c))
+           (l1 (ld-f32 (ld-f32 ld h fetch (cat p "layer_norm1.weight") (list e)) h fetch (cat p "layer_norm1.bias") (list e)))
+           (l2 (ld-f32 (ld-proj l1 h fetch (cat p "self_attn.q_proj.weight") e e wfmt lay) h fetch (cat p "self_attn.q_proj.bias") (list e)))
+           (l3 (ld-f32 (ld-proj l2 h fetch (cat p "self_attn.k_proj.weight") e e wfmt lay) h fetch (cat p "self_attn.k_proj.bias") (list e)))
+           (l4 (ld-f32 (ld-proj l3 h fetch (cat p "self_attn.v_proj.weight") e e wfmt lay) h fetch (cat p "self_attn.v_proj.bias") (list e)))
+           (l5 (ld-f32 (ld-proj l4 h fetch (cat p "self_attn.out_proj.weight") e e wfmt lay) h fetch (cat p "self_attn.out_proj.bias") (list e)))
+           (l6 (ld-f32 (ld-f32 l5 h fetch (cat p "layer_norm2.weight") (list e)) h fetch (cat p "layer_norm2.bias") (list e)))
+           (l7 (ld-f32 (ld-proj l6 h fetch (cat p "mlp.fc1.weight") e f wfmt lay) h fetch (cat p "mlp.fc1.bias") (list f))))
+      (ld-f32 (ld-proj l7 h fetch (cat p "mlp.fc2.weight") f e wfmt lay) h fetch (cat p "mlp.fc2.bias") (list e))))
+
+  ;; Append the tensors of layers l .. n - 1.
+  (def- ld-layers ((ld Ld) (h st/StHeader) (fetch (fn (i64 i64) str)) (c VisCfg) (l i64) (wfmt i64) (lay i64)) -> Ld
+    (if (or (fx>= l (viscfg-layers c)) (not (equal (ld-err ld) ""))) ld (ld-layers (ld-layer ld h fetch c l wfmt lay) h fetch c (fx+ l 1) wfmt lay)))
+
+  ;; Rows [r0, r0 + n) of a row-major F32 matrix whose rows hold k values.
+  (def- row-slice ((raw str) (k i64) (r0 i64) (n i64)) -> str (sub raw (fx* 4 (fx* r0 k)) (fx* 4 (fx* (fx+ r0 n) k))))
+
+  ;; Binary64 dot of the probe with weight row j plus bias, rounded once to binary32.
+  (def- probe-dot ((pr str) (w str) (j i64) (e i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i e)
+      acc
+      (probe-dot pr w j e (fx+ i 1)
+                 (f64+ acc (f64* (rn/f32-from-bits (ad/u32 pr (fx* 4 i))) (rn/f32-from-bits (ad/u32 w (fx* 4 (fx+ (fx* j e) i)))))))))
+
+  ;; The packed probe query q = probe Wq^T + bq ([emb] F32, each value rounded once from binary64).
+  (def- probe-query ((pr str) (wq str) (bq str) (e i64) (j i64) (acc (list str))) -> str
+    (if (fx>= j e)
+      (bytes-concat (reverse acc))
+      (let ((q (f64+ (probe-dot pr wq j e 0 0.0) (rn/f32-from-bits (ad/u32 bq (fx* 4 j))))))
+        (probe-query pr wq bq e (fx+ j 1) (cons (ad/le32 (rn/f32-bits (rn/r32 q))) acc)))))
+
+  ;; Append the SigLIP head: probe query, key/value/output projections, LayerNorm and MLP.
+  (def- ld-siglip-head ((ld Ld) (h st/StHeader) (fetch (fn (i64 i64) str)) (c VisCfg) (wfmt i64) (lay i64)) -> Ld
+    (let* ((e (viscfg-emb c)) (f (viscfg-ffn c))
+           (rp (read-f32 h fetch "vision_model.head.probe"))
+           (rw (read-f32 h fetch "vision_model.head.attention.in_proj_weight"))
+           (rb (read-f32 h fetch "vision_model.head.attention.in_proj_bias")))
+      (cond
+        ((not (equal (ld-err ld) "")) ld)
+        ((not (car rp)) (make-ld (ld-ts ld) (car (cdr rp))))
+        ((not (car rw)) (make-ld (ld-ts ld) (car (cdr rw))))
+        ((not (car rb)) (make-ld (ld-ts ld) (car (cdr rb))))
+        ((not (and (finite-bytes-p (cdr (cdr rp)) 0 (len (cdr (cdr rp)))) (finite-bytes-p (cdr (cdr rw)) 0 (len (cdr (cdr rw))))
+                   (finite-bytes-p (cdr (cdr rb)) 0 (len (cdr (cdr rb))))))
+         (make-ld (ld-ts ld) "non-finite value in the SigLIP attention-probe head"))
+        (t (let* ((w (cdr (cdr rw))) (b (cdr (cdr rb)))
+                  (q (probe-query (cdr (cdr rp)) (row-slice w e 0 e) (sub b 0 (fx* 4 e)) e 0 nil))
+                  (pk (proj-tensor "vision_model.head.attention.in_proj_weight" (row-slice w e e e) e e wfmt lay))
+                  (pv (proj-tensor "vision_model.head.attention.in_proj_weight" (row-slice w e (fx* 2 e) e) e e wfmt lay))
+                  (ld1 (make-ld (append (list (f32-tensor (list e) (sub b (fx* 8 e) (fx* 12 e))) (cdr (cdr pv))
+                                              (f32-tensor (list e) (sub b (fx* 4 e) (fx* 8 e))) (cdr (cdr pk)) (f32-tensor (list e) q))
+                                        (ld-ts ld))
+                                (cond ((not (car pk)) (car (cdr pk))) ((not (car pv)) (car (cdr pv))) (t ""))))
+                  (ld2 (ld-f32 (ld-proj ld1 h fetch "vision_model.head.attention.out_proj.weight" e e wfmt lay)
+                               h fetch "vision_model.head.attention.out_proj.bias" (list e)))
+                  (ld3 (ld-f32 (ld-f32 ld2 h fetch "vision_model.head.layernorm.weight" (list e)) h fetch "vision_model.head.layernorm.bias" (list e)))
+                  (ld4 (ld-f32 (ld-proj ld3 h fetch "vision_model.head.mlp.fc1.weight" e f wfmt lay) h fetch "vision_model.head.mlp.fc1.bias" (list f))))
+             (ld-f32 (ld-proj ld4 h fetch "vision_model.head.mlp.fc2.weight" f e wfmt lay) h fetch "vision_model.head.mlp.fc2.bias" (list e)))))))
+
+  ;; Load every packed tensor in id order: (ok . (err . tensors)).
+  (def- load-vision ((h st/StHeader) (fetch (fn (i64 i64) str)) (c VisCfg) (wfmt i64) (lay i64)) -> (pair bool (pair str (list af/AmpkTensor)))
+    (let* ((e (viscfg-emb c)) (ps (viscfg-patch c)) (g (grid-of c)) (clip (fx= (viscfg-arch c) 8))
+           (l0 (ld-f32 (make-ld nil "") h fetch "vision_model.embeddings.patch_embedding.weight" (list (fx* 3 (fx* ps ps)) e)))
+           (l1 (if clip
+                 (ld-f32 (ld-f32 (ld-f32 (ld-f32 l0 h fetch "vision_model.embeddings.class_embedding" (list e))
+                                         h fetch "vision_model.embeddings.position_embedding.weight" (list e (fx+ g 1)))
+                                 h fetch "vision_model.pre_layrnorm.weight" (list e))
+                         h fetch "vision_model.pre_layrnorm.bias" (list e))
+                 (ld-f32 (ld-f32 l0 h fetch "vision_model.embeddings.patch_embedding.bias" (list e))
+                         h fetch "vision_model.embeddings.position_embedding.weight" (list e g))))
+           (l2 (ld-layers l1 h fetch c 0 wfmt lay))
+           (l3 (ld-f32 (ld-f32 l2 h fetch "vision_model.post_layernorm.weight" (list e)) h fetch "vision_model.post_layernorm.bias" (list e)))
+           (l4 (if clip (ld-proj l3 h fetch "visual_projection.weight" e (viscfg-proj c) wfmt lay) (ld-siglip-head l3 h fetch c wfmt lay))))
+      (if (equal (ld-err l4) "") (cons t (cons "" (reverse (ld-ts l4)))) (cons nil (cons (ld-err l4) nil)))))
+
+  ;; ---- IMAGE_ENCODE plan lowering ----
+
+  ;; Allocate a constant-row F32 or A8 buffer of rows x rb bytes: (vid . PlanB).
+  (def- cbuf ((pb pp/PlanB) (rb i64) (rows i64)) -> (pair i64 pp/PlanB)
+    (let ((a (pp/pb-alloc-buf pb 0 rb rows (fx* rows rb)))) (cons (car a) (cdr (cdr a)))))
+
+  ;; Emit a projection (optional QUANT_A8 for Q8_0 weights) from an F32 input: (out vid . PlanB).
+  (def- proj ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (tw i64) (tb i64) (v-in i64) (k i64) (n i64) (rows i64)) -> (pair i64 pp/PlanB)
+    (let ((o (cbuf pb (fx* 4 n) rows))) (cons (car o) (pp/emit-q-mm (cdr o) tv tw tb v-in (car o) k 0 rows 1))))
+
+  ;; True when weight tensor tid is Q8_0.
+  (def- q8-p ((tv (pvec af/AmpkTensor)) (tid i64)) -> bool (fx= (pp/tvec-dt tv tid) 8))
+
+  ;; LAYERNORM (with bias) of rows from v-x, fused with A8_32 output when q8: (out vid . PlanB).
+  (def- lnorm ((pb pp/PlanB) (v-x i64) (tw i64) (e i64) (rows i64) (q8 bool) (eps i64)) -> (pair i64 pp/PlanB)
+    (let ((o (cbuf pb (pp/w-act-rb e q8) rows)))
+      (cons (car o) (pp/pb-op (cdr o) (af/make-ampkop 3 (if q8 5 4) (list v-x tw (car o) (fx+ tw 1)) (list e) eps 0)))))
+
+  ;; Emit encoder layer whose 16 tensors start at tid b (pre-norm attention and MLP, residual in v-x).
+  (def- emit-layer ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (b i64) (v-x i64) (e i64) (f i64) (rows i64)
+                    (eps i64) (sc i64) (gv i64) (new-x bool)) -> (pair i64 pp/PlanB)
+    (let* ((qkv8 (and (q8-p tv (fx+ b 2)) (q8-p tv (fx+ b 4)) (q8-p tv (fx+ b 6))))
+           (ln1 (lnorm pb v-x b e rows qkv8 eps))
+           (vq (cbuf (cdr ln1) (fx* 4 e) rows)) (vk (cbuf (cdr vq) (fx* 4 e) rows)) (vv (cbuf (cdr vk) (fx* 4 e) rows))
+           (pb1 (if qkv8
+                  (pp/pb-ops (cdr vv) (list (af/make-ampkop 6 4 (list (fx+ b 2) (car ln1) (car vq) (fx+ b 3)) nil 0 0)
+                                            (af/make-ampkop 6 4 (list (fx+ b 4) (car ln1) (car vk) (fx+ b 5)) nil 0 0)
+                                            (af/make-ampkop 6 4 (list (fx+ b 6) (car ln1) (car vv) (fx+ b 7)) nil 0 0)))
+                  (pp/emit-q-mm (pp/emit-q-mm (pp/emit-q-mm (cdr vv) tv (fx+ b 2) (fx+ b 3) (car ln1) (car vq) e 0 rows 1)
+                                              tv (fx+ b 4) (fx+ b 5) (car ln1) (car vk) e 0 rows 1)
+                                tv (fx+ b 6) (fx+ b 7) (car ln1) (car vv) e 0 rows 1)))
+           (vao (cbuf pb1 (fx* 4 e) rows))
+           (pb2 (pp/pb-op (cdr vao) (af/make-ampkop 20 0 (list (car vq) (car vk) (car vv) (car vao)) (list 0 1) sc 0)))
+           (ta (proj pb2 tv (fx+ b 8) (fx+ b 9) (car vao) e e rows))
+           (pb3 (pp/pb-op (cdr ta) (af/make-ampkop 7 0 (list v-x (car ta) v-x) (list e) 0 0)))
+           (ln2 (lnorm pb3 v-x (fx+ b 10) e rows (q8-p tv (fx+ b 12)) eps))
+           (ff (cbuf (cdr ln2) (fx* 4 f) rows))
+           (pb4 (pp/pb-ops (cdr ff) (list (af/make-ampkop 6 4 (list (fx+ b 12) (car ln2) (car ff) (fx+ b 13)) nil 0 0)
+                                          (af/make-ampkop 11 0 (list (car ff) (car ff)) (list f gv) 0 0))))
+           (tf (proj pb4 tv (fx+ b 14) (fx+ b 15) (car ff) f e rows)))
+      (if new-x
+        (let ((x2 (cbuf (cdr tf) (fx* 4 e) rows)))
+          (cons (car x2) (pp/pb-op (cdr x2) (af/make-ampkop 7 0 (list v-x (car tf) (car x2)) (list e) 0 0))))
+        (cons v-x (pp/pb-op (cdr tf) (af/make-ampkop 7 0 (list v-x (car tf) v-x) (list e) 0 0))))))
+
+  ;; Emit encoder layers l .. n - 1 (a fresh residual buffer every 8 layers).
+  (def- emit-layers ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (b i64) (l i64) (n i64) (v-x i64) (e i64) (f i64) (rows i64)
+                     (eps i64) (sc i64) (gv i64)) -> (pair i64 pp/PlanB)
+    (if (fx>= l n)
+      (cons v-x pb)
+      (let ((r (emit-layer pb tv b v-x e f rows eps sc gv (and (fx< (fx+ l 1) n) (fx= (fxmod (fx+ l 1) 8) 0)))))
+        (emit-layers (cdr r) tv (fx+ b 16) (fx+ l 1) n (car r) e f rows eps sc gv))))
+
+  ;; SigLIP tail from residual v-x (T rows): post-LayerNorm, attention-probe head, L2_NORM into EMBEDDING_OUT.
+  (def- emit-siglip-tail ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (b i64) (v-x i64) (e i64) (f i64) (rows i64)
+                          (eps i64) (sc i64) (v-emb i64)) -> pp/PlanB
+    (let* ((kv8 (and (q8-p tv (fx+ b 3)) (q8-p tv (fx+ b 5))))
+           (pln (lnorm pb v-x b e rows kv8 eps))
+           (vk (cbuf (cdr pln) (fx* 4 e) rows)) (vv (cbuf (cdr vk) (fx* 4 e) rows))
+           (pb1 (pp/pb-ops (cdr vv) (list (af/make-ampkop 6 4 (list (fx+ b 3) (car pln) (car vk) (fx+ b 4)) nil 0 0)
+                                          (af/make-ampkop 6 4 (list (fx+ b 5) (car pln) (car vv) (fx+ b 6)) nil 0 0))))
+           (pa (cbuf pb1 (fx* 4 e) 1))
+           (pb2 (pp/pb-op (cdr pa) (af/make-ampkop 33 0 (list (fx+ b 2) (car vk) (car vv) (car pa)) (list 2) sc 0)))
+           (po (proj pb2 tv (fx+ b 7) (fx+ b 8) (car pa) e e 1))
+           (hln (lnorm (cdr po) (car po) (fx+ b 9) e 1 (q8-p tv (fx+ b 11)) eps))
+           (hf (cbuf (cdr hln) (fx* 4 f) 1))
+           (pb3 (pp/pb-ops (cdr hf) (list (af/make-ampkop 6 4 (list (fx+ b 11) (car hln) (car hf) (fx+ b 12)) nil 0 0)
+                                          (af/make-ampkop 11 0 (list (car hf) (car hf)) (list f 1) 0 0))))
+           (h2 (proj pb3 tv (fx+ b 13) (fx+ b 14) (car hf) f e 1)))
+      (pp/pb-ops (cdr h2) (list (af/make-ampkop 7 0 (list (car po) (car h2) (car po)) (list e) 0 0)
+                                (af/make-ampkop 34 0 (list (car po) v-emb) (list e) 0 0)))))
+
+  ;; CLIP tail from residual v-x (T rows): class token, post-LayerNorm, projection, L2_NORM into EMBEDDING_OUT.
+  (def- emit-clip-tail ((pb pp/PlanB) (tv (pvec af/AmpkTensor)) (b i64) (v-x i64) (e i64) (proj-n i64) (eps i64) (v-emb i64)) -> pp/PlanB
+    (let* ((cls (cbuf pb (fx* 4 e) 1))
+           (pb1 (pp/pb-op (cdr cls) (af/make-ampkop 33 0 (list v-x (car cls)) (list 0) 0 0)))
+           (pq8 (q8-p tv (fx+ b 2)))
+           (pln (lnorm pb1 (car cls) b e 1 pq8 eps))
+           (pr (cbuf (cdr pln) (fx* 4 proj-n) 1))
+           (pb2 (pp/pb-op (cdr pr) (af/make-ampkop 6 0 (list (fx+ b 2) (car pln) (car pr)) nil 0 0))))
+      (pp/pb-op pb2 (af/make-ampkop 34 0 (list (car pr) v-emb) (list proj-n) 0 0))))
+
+  ;; The whole IMAGE_ENCODE program for configuration c over tensors ts: the final PlanB.
+  (def- build-plan ((c VisCfg) (ts (list af/AmpkTensor)) (eps i64) (sc i64)) -> pp/PlanB
+    (let* ((e (viscfg-emb c)) (f (viscfg-ffn c)) (s (viscfg-image c)) (g (grid-of c)) (clip (fx= (viscfg-arch c) 8))
+           (rows (if clip (fx+ g 1) g)) (tv (pp/list->tvec ts (pvec-empty))) (tvs (pp/build-tensor-views ts 0 nil))
+           (pb0 (pp/make-planb 2 (len tvs) (map) (reverse tvs) nil))
+           (r-rgb (pp/pb-add-view pb0 (af/make-ampkview 0 0 0 (fx* 3 (fx* s s)) (fx* 3 (fx* s s)) 1)))
+           (r-emb (pp/pb-add-view (cdr r-rgb) (af/make-ampkview 1 0 0 (fx* 4 (viscfg-proj c)) (fx* 4 (viscfg-proj c)) 1)))
+           (img (cbuf (cdr r-emb) (fx* 12 (fx* s s)) 1))
+           (pe (cbuf (cdr img) (fx* 4 e) g))
+           (pb1 (pp/pb-ops (cdr pe) (list (af/make-ampkop 30 0 (list (car r-rgb) (car img)) nil 0 0)
+                                          (if clip
+                                            (af/make-ampkop 31 0 (list (car img) 0 (car pe)) (list g) 0 0)
+                                            (af/make-ampkop 31 4 (list (car img) 0 (car pe) 1) (list g) 0 0)))))
+           (front (if clip
+                    (let* ((cx (cbuf pb1 (fx* 4 e) rows)))
+                      (cons (car cx) (pp/pb-ops (cdr cx) (list (af/make-ampkop 32 0 (list (car pe) 1 (car cx)) (list g) 0 0)
+                                                               (af/make-ampkop 17 0 (list (car cx) 2 (car cx)) nil 0 0)
+                                                               (af/make-ampkop 3 4 (list (car cx) 3 (car cx) 4) (list e) eps 0)))))
+                    (cons (car pe) (pp/pb-op pb1 (af/make-ampkop 17 0 (list (car pe) 2 (car pe)) nil 0 0)))))
+           (b0 (if clip 5 3))
+           (lr (emit-layers (cdr front) tv b0 0 (viscfg-layers c) (car front) e f rows eps sc (if clip 2 1)))
+           (bt (fx+ b0 (fx* 16 (viscfg-layers c)))))
+      (if clip
+        (emit-clip-tail (cdr lr) tv bt (car lr) e (viscfg-proj c) eps (car r-emb))
+        (emit-siglip-tail (cdr lr) tv bt (car lr) e f rows eps sc (car r-emb)))))
+
+  ;; Plan the static region, build META/PLAN/MEMPLAN and pack the vision package.
+  (def- finalize-vision ((c VisCfg) (ts (list af/AmpkTensor)) (pb pp/PlanB) (eps i64) (max-threads i64)) -> (pair bool str)
+    (let* ((views (reverse (pp/planb-vs pb))) (ops (reverse (pp/planb-ops pb))) (nops (len ops))
+           (ivs (pp/derive-intervals ops (pp/map-view-bufs views 0 (map)) 0 (map) (map)))
+           (s (viscfg-image c)) (e (viscfg-emb c)) (heads (viscfg-heads c))
+           (tsrc (fx+ (grid-of c) (if (fx= (viscfg-arch c) 8) 1 0)))
+           (reqs (append (list (pp/make-bufreq 0 t (fx* 3 (fx* s s)) 6 0 nops) (pp/make-bufreq 1 t (fx* 4 (viscfg-proj c)) 6 0 nops))
+                         (pp/build-nonp-reqs 2 (pp/planb-nb pb) (pp/planb-bsz pb) (car ivs) (cdr ivs) nil)))
+           (pr (pp/plan-static-buffers reqs)) (plp (cdr (cdr pr))))
+      (if (or (not (car pr)) (null plp))
+        (cons nil (car (cdr pr)))
+        (let* ((bufs (pp/placedplan-buffers plp)) (reg (pp/placedplan-region plp))
+               (roles (list (af/make-ampkrole 3 0) (af/make-ampkrole 5 1)))
+               (meta (af/meta-section
+                       (list (cons 0 4) (cons 4 (viscfg-arch c)) (cons 16 (len bufs)) (cons 20 (len roles))
+                             (cons 24 1) (cons 28 nops) (cons 32 (len views)) (cons 36 (viscfg-layers c))
+                             (cons 44 e) (cons 48 (viscfg-ffn c)) (cons 52 heads) (cons 56 heads) (cons 60 (fx/ e heads))
+                             (cons 88 tsrc) (cons 96 s) (cons 100 (viscfg-proj c)) (cons 156 (viscfg-patch c)) (cons 160 3)
+                             (cons 172 max-threads) (cons 176 eps))
+                       reg "")))
+          (af/pack-ampk-full (af/make-ampkspec "alien-vision-pack-w6" meta ts
+                                               (af/plan-section (list (af/make-ampkprogram 4 0 nops)) views ops)
+                                               (af/memplan-section reg bufs roles) "" nil))))))
+
+  ;; Pack a parsed SigLIP (arch 7) or CLIP (arch 8) `.safetensors` vision tower into a validated AMPK v1 package.
+  ;; `heads` comes from the model config; `wfmt` is 0 (F32), 1 (F16) or 8 (Q8_0, GGUF reference rounding) for the
+  ;; projection weights, with Q8_0 `layout` 0, 1 or 2; every other tensor is F32.
+  (def pack-safetensors-vision ((arch i64) (h st/StHeader) (fetch (fn (i64 i64) str)) (heads i64) (wfmt i64)
+                                (layout i64) (max-threads i64)) -> (pair bool str)
+    (let ((ic (vision-infer-config arch h heads)))
+      (cond
+        ((not (car ic)) (cons nil (car (cdr ic))))
+        ((and (not (fx= wfmt 0)) (not (fx= wfmt 1)) (not (fx= wfmt 8))) (cons nil "vision weight format must be 0 (F32), 1 (F16) or 8 (Q8_0)"))
+        ((or (fx< layout 0) (fx> layout 2) (and (not (fx= wfmt 8)) (not (fx= layout 0)))) (cons nil "layouts 1 and 2 need Q8_0 weights"))
+        ((or (fx< max-threads 1) (fx> max-threads 64)) (cons nil "max-threads must be in 1..64"))
+        (t (let* ((c (cdr (cdr ic))) (ce (if (null c) "no config" (config-error c wfmt)))
+                  (ie (if (or (null c) (not (null ce))) nil (vision-inventory-error h c))))
+             (cond
+               ((or (null c) (not (null ce))) (cons nil (if (null ce) "no config" ce)))
+               ((not (null ie)) (cons nil ie))
+               (t (let ((lr (load-vision h fetch c wfmt layout))
+                        (eps (rn/f32-bits (rn/r32 (if (fx= arch 8) 0.00001 0.000001))))
+                        (sc (rn/f32-bits (rn/r32 (mp/rsqrt (f64 (fx/ (viscfg-emb c) heads)))))))
+                    (if (not (car lr))
+                      (cons nil (car (cdr lr)))
+                      (finalize-vision c (cdr (cdr lr)) (build-plan c (cdr (cdr lr)) eps sc) eps max-threads))))))))))
+
+  ;; ---- Deterministic synthetic HuggingFace `.safetensors` writers ----
+
+  ;; Park-Miller style LCG step.
+  (def- lcg ((s i64)) -> i64 (fxmod (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; n binary32 values uniform in [-sc, sc) (sc a power of two keeps them exact) plus offset, as F32 bytes.
+  (def- synth-vals ((n i64) (seed i64) (sc f64) (off f64) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (bytes-concat (reverse acc))
+      (let* ((s1 (lcg seed)) (u (f64/ (f64 (fx- (fxmod s1 65536) 32768)) 32768.0)))
+        (synth-vals (fx- n 1) s1 sc off (cons (ad/le32 (rn/f32-bits (rn/r32 (f64+ off (f64* u sc))))) acc)))))
+
+  ;; F32 bytes re-encoded as dtype dt ("F32", "F16" round to nearest even, "BF16" truncated).
+  (def- encode-as ((raw str) (dt str)) -> str
+    (cond ((equal dt "F16") (let ((r (st/f32-bytes-to-f16 raw))) (cdr r)))
+          ((equal dt "BF16") (bf16-trunc raw 0 (len raw) nil))
+          (t raw)))
+
+  ;; High halves of F32 values (BF16 by truncation).
+  (def- bf16-trunc ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc)) (bf16-trunc s (fx+ i 4) n (cons (sub s (fx+ i 2) (fx+ i 4)) acc))))
+
+  ;; Product of a shape.
+  (def- numel ((sh (list i64))) -> i64 (if (null sh) 1 (fx* (car sh) (numel (cdr sh)))))
+
+  ;; True when name ends with suffix.
+  (def- ends-p ((name str) (sfx str)) -> bool
+    (and (fx>= (len name) (len sfx)) (equal (sub name (fx- (len name) (len sfx)) (len name)) sfx)))
+
+  ;; Synthetic value scale and offset for a tensor name: LayerNorm weights near 1, biases small, others by fan-in.
+  (def- synth-params ((name str) (sh (list i64))) -> (pair f64 f64)
+    (cond ((or (ends-p name "norm1.weight") (ends-p name "norm2.weight") (ends-p name "layernorm.weight")
+               (ends-p name "layrnorm.weight")) (cons 0.125 1.0))
+          ((ends-p name "bias") (cons 0.0625 0.0))
+          ((or (ends-p name "embedding") (ends-p name "probe") (ends-p name "position_embedding.weight")) (cons 0.5 0.0))
+          ((fx>= (len sh) 2) (cons (if (fx>= (car (reverse sh)) 512) 0.03125 0.125) 0.0))
+          (t (cons 0.125 0.0))))
+
+  ;; Write records for the required specs with deterministic values in dtype dt.
+  (def- synth-records ((specs (list (pair str (list i64)))) (dt str) (seed i64) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
+    (if (null specs)
+      (reverse acc)
+      (let* ((nm (car (car specs))) (sh (cdr (car specs))) (pr (synth-params nm sh))
+             (raw (encode-as (synth-vals (numel sh) (fx+ seed (fx* 7919 (len acc))) (car pr) (cdr pr) nil) dt)))
+        (synth-records (cdr specs) dt seed (cons (st/make-stwritetensor nm dt sh raw) acc)))))
+
+  ;; The extra non-vision tensors the official checkpoints carry (ignored by the packer): text-tower samples,
+  ;; logit scalars, and for CLIP the int64 position-id buffers.
+  (def- extra-records ((c VisCfg) (dt str)) -> (list st/StWriteTensor)
+    (let ((e (viscfg-emb c)))
+      (if (fx= (viscfg-arch c) 8)
+        (list (st/make-stwritetensor "logit_scale" "F32" nil (ad/le32 1076754137))
+              (st/make-stwritetensor "text_model.embeddings.position_ids" "I64" (list 1 4) (ad/zeros 32))
+              (st/make-stwritetensor "vision_model.embeddings.position_ids" "I64" (list 1 (fx+ (grid-of c) 1)) (ad/zeros (fx* 8 (fx+ (grid-of c) 1))))
+              (st/make-stwritetensor "text_projection.weight" dt (list 4 e) (encode-as (synth-vals (fx* 4 e) 17 0.125 0.0 nil) dt)))
+        (list (st/make-stwritetensor "logit_bias" "F32" (list 1) (ad/le32 3240099840))
+              (st/make-stwritetensor "logit_scale" "F32" (list 1) (ad/le32 1075419546))
+              (st/make-stwritetensor "text_model.embeddings.token_embedding.weight" dt (list 4 e) (encode-as (synth-vals (fx* 4 e) 23 0.125 0.0 nil) dt))))))
+
+  ;; A deterministic synthetic `.safetensors` file with the exact official tensor names and shapes of
+  ;; configuration c (vision tensors in dtype dt: "F32", "F16" or "BF16"), plus the checkpoints' extra tensors.
+  (def build-synth-vision-safetensors ((c VisCfg) (dt str) (seed i64)) -> str
+    (st/st-write (append (extra-records c dt) (synth-records (vision-tensor-specs c) dt seed nil)) (list (cons "format" "pt")))))
