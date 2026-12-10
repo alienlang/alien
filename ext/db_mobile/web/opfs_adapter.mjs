@@ -463,6 +463,41 @@ export class OpfsDbSession {
     this._adapter.recordBytesWritten(written);
   }
 
+  /** Write a bounded <= 1 MiB chunk at byte offset `off`, truncating ONLY when `off === 0` (Design §6.2). */
+  async writeFileChunk(fname, off, bytes) {
+    if (this._poisoned) {
+      throw new AlienDBError('persist-failed', 'cannot write chunk to poisoned handle');
+    }
+    if (!Number.isSafeInteger(off) || off < 0) {
+      throw new AlienDBError('bad-argument', `invalid chunk offset ${off}`);
+    }
+    const ent = await this._acquireHandle(fname, off === 0);
+    if (off > 0 && off > ent.size) {
+      throw new AlienDBError('bad-argument', `chunk offset ${off} exceeds current file size ${ent.size}`);
+    }
+    let written;
+    try {
+      if (off === 0 && ent.size > 0) {
+        ent.handle.truncate(0);
+        ent.size = 0;
+      }
+      written = bytes.byteLength === 0 ? 0 : ent.handle.write(bytes, { at: off });
+    } catch (err) {
+      this._poisoned = true;
+      throw new AlienDBError('persist-failed', `chunk write failed for ${fname}: ${err?.message || err}`);
+    }
+    if (written !== bytes.byteLength) {
+      this._poisoned = true;
+      throw new AlienDBError('persist-failed', `short chunk write for ${fname}: ${written} !== ${bytes.byteLength}`);
+    }
+    const end = off + written;
+    if (end > ent.size) ent.size = end;
+    ent.dirty = true;
+    this._earlyFlushed.delete(fname);
+    this._adapter.recordBytesWritten(written);
+    return ent.size;
+  }
+
   /** Overwrite a manifest slot (`manifest.0` or `manifest.1`) in place and optionally flush. */
   async writeManifestSlot(slotIdx, slotBytes, flush = true) {
     const fname = slotIdx === 0 ? 'manifest.0' : 'manifest.1';
@@ -783,6 +818,77 @@ export class OpfsAdapter {
         if (n !== sz) return { kind: 'unreadable' };
       }
       return { kind: 'ok', bytes: buf, actualSize: sz };
+    } catch (err) {
+      return { kind: 'unreadable', err };
+    } finally {
+      try { sh.close(); } catch { /* ignore */ }
+    }
+  }
+
+  async _openChunkReader(dirHandle, fname) {
+    let fh;
+    try {
+      fh = await dirHandle.getFileHandle(fname, { create: false });
+    } catch (err) {
+      if (isNotFoundErr(err)) return { kind: 'absent' };
+      return { kind: 'unreadable', err };
+    }
+    let sh;
+    try {
+      sh = await fh.createSyncAccessHandle();
+    } catch (err) {
+      if (isNoModAllowedErr(err)) {
+        throw new AlienDBError('locked', `file ${fname} locked by another sync access handle`);
+      }
+      if (isNotFoundErr(err)) return { kind: 'absent' };
+      return { kind: 'unreadable', err };
+    }
+    const totalSize = sh.getSize();
+    return {
+      kind: 'ok',
+      totalSize,
+      readAt(off, maxLen) {
+        if (off >= totalSize) return new Uint8Array(0);
+        const want = Math.min(maxLen, totalSize - off);
+        const buf = new Uint8Array(want);
+        const n = sh.read(buf, { at: off });
+        if (n !== want) return null;
+        return buf;
+      },
+      close() {
+        try { sh.close(); } catch { /* ignore */ }
+      },
+    };
+  }
+
+  async _readFileChunk(dirHandle, fname, off, maxLen) {
+    let fh;
+    try {
+      fh = await dirHandle.getFileHandle(fname, { create: false });
+    } catch (err) {
+      if (isNotFoundErr(err)) return { kind: 'absent' };
+      return { kind: 'unreadable', err };
+    }
+    let sh;
+    try {
+      sh = await fh.createSyncAccessHandle();
+    } catch (err) {
+      if (isNoModAllowedErr(err)) {
+        throw new AlienDBError('locked', `file ${fname} locked by another sync access handle`);
+      }
+      if (isNotFoundErr(err)) return { kind: 'absent' };
+      return { kind: 'unreadable', err };
+    }
+    try {
+      const sz = sh.getSize();
+      if (off >= sz) {
+        return { kind: 'ok', bytes: new Uint8Array(0), totalSize: sz, done: true };
+      }
+      const want = Math.min(maxLen, sz - off);
+      const buf = new Uint8Array(want);
+      const n = sh.read(buf, { at: off });
+      if (n !== want) return { kind: 'unreadable' };
+      return { kind: 'ok', bytes: buf, totalSize: sz, done: off + n >= sz };
     } catch (err) {
       return { kind: 'unreadable', err };
     } finally {

@@ -88,11 +88,21 @@ typedef struct AdmSealOps {
     int64_t (*sync_open)(int64_t h, int64_t exp_dir, const void *env, int64_t env_len, void *dst, int64_t cap);
 } AdmSealOps;
 
+/* Optional database open options (zero-initialized defaults: mmap follows shell default, no SearchDefs). */
+typedef struct AdmOpenOpts {
+    int32_t require_writable;
+    int32_t mmap_override; /* 0 (or -1) = shell default, 1 = force on, 2 = force off (R1 direct only) */
+    const uint8_t *open_defs_mv; /* optional encoded ADMP MvList of SearchDefs for OP-OPEN-DEFS */
+    size_t open_defs_mv_len;
+} AdmOpenOpts;
+
 /* Shell lifecycle and host queries. */
 int32_t adm_shell_create(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_direct(const AdmConfig *cfg, AdmShell **out_shell);
 int32_t adm_shell_create_with_ops(const AdmConfig *cfg, const AdmEngineOps *ops, AdmShell **out_shell);
 int32_t adm_shell_set_seal_ops(AdmShell *shell, const AdmSealOps *seal_ops);
+int32_t adm_shell_set_mmap_enabled(AdmShell *shell, bool enabled);
+bool adm_shell_mmap_enabled(const AdmShell *shell);
 int32_t adm_shell_destroy(AdmShell *shell);
 int32_t adm_shell_detect_class(const AdmShell *shell, int32_t *out_class);
 int32_t adm_shell_free_space(const AdmShell *shell, uint64_t *out_bytes);
@@ -112,9 +122,13 @@ int32_t adm_db_create_sealed(AdmShell *shell, const char *db_name, int32_t dur_m
                              size_t *out_resp_len);
 int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writable,
                     AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_open_with_opts(AdmShell *shell, const char *db_name, const AdmOpenOpts *opts,
+                              AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);
 int32_t adm_db_open_sealed(AdmShell *shell, const char *db_name, int32_t require_writable,
                            const AdmSealKeyConfig *seal_cfg, AdmDbHandle **out_handle,
                            int32_t *out_writable, int32_t *out_dur_degraded);
+void adm_db_request_ckpt_cancel(AdmDbHandle *h);
+uint32_t adm_db_mapped_segment_count(const AdmDbHandle *h);
 int32_t adm_db_manifest_generation(AdmDbHandle *h, uint64_t *out_gen);
 int32_t adm_db_sync_seal(AdmDbHandle *h, int32_t direction, const uint8_t *raw_admc, size_t raw_admc_len,
                          uint8_t *out_env, size_t out_cap, size_t *out_len);
