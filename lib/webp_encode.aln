@@ -4,7 +4,7 @@
   (export WebpEncodeOpts webp-encode-opts webp-encode-default-opts
           webpencodeopts-preset webpencodeopts-palette webpencodeopts-exact
           webpencodeopts-max-out-bytes webpencodeopts-max-work
-          encode encode-with-opts fib-hash-bucket)
+          encode encode-with-opts fib-hash-bucket peak-mem-ok?)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
@@ -785,44 +785,65 @@
   ;; Bounded LZ77 Hash-Chain Matcher + Color Cache (RFC 9649 §§4.2.2-4.2.3)
   ;; ---------------------------------------------------------------------------
 
-  ;; 2-pixel pair hash masked to [0..hmask].
+  ;; 2-pixel pair hash masked to [0..hmask] using < 2^27 odd multipliers so products stay < 2^59 < 2^60 (zero 61-bit overflow).
   (defmacro lz-hash (p0 p1 hmask)
-    `(fxand (fxshr (fxxor (fx* (fxand ,p0 4294967295) 506832829)
-                          (fx* (fxand ,p1 4294967295) 2654435761)) 16) ,hmask))
+    `(fxand (fxshr (fxxor (fx* (fxand ,p0 4294967295) 63354103)
+                          (fx* (fxand ,p1 4294967295) 82951117)) 18) ,hmask))
 
-  ;; Extends a verified 2-pixel match up to max-len, returning match length (>= 2).
-  (def- extend-match ((src i32-vec) (i i64) (cand i64) (k i64) (max-len i64)) -> i64
-    (if (or (fx>= k max-len) (not (fx= (i32-vec-ref src (fx+ i k)) (i32-vec-ref src (fx+ cand k)))))
-      k
-      (extend-match src i cand (fx+ k 1) max-len)))
+  ;; Extends a verified 2-pixel match up to max-len while respecting work budget rem.
+  ;; Returns exact match length (>= 2), or -1 if work budget rem is exhausted before mismatch or max-len.
+  (def- extend-match-bounded ((src i32-vec) (i i64) (cand i64) (k i64) (max-len i64) (rem i64)) -> i64
+    (cond
+      ((fx>= k max-len) k)
+      ((fx<= rem 0) -1)
+      ((not (fx= (i32-vec-ref src (fx+ i k)) (i32-vec-ref src (fx+ cand k)))) k)
+      (t (extend-match-bounded src i cand (fx+ k 1) max-len (fx- rem 1)))))
 
-  ;; Walks hash chain in-place over affine prev using packed LzCfg, then tail-calls lz-after-search!.
+  ;; Walks hash chain in-place over affine prev using packed LzCfg, strictly bounding rejected compares <= max-rej
+  ;; and aborting immediately if work budget rem is exhausted during match extension (never accepting truncated matches).
   (def- lz-search! ((cfg LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (px1 i64) (mlim i64) (cand0 i64)
                     (cand1 i64) (steps i64) (rej i64) (bl i64) (bd i64)
                     (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
                     (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
-    (if (or (fx= cand1 0) (fx<= steps 0) (fx>= rej (lzcfg-max-rej cfg)) (fx<= rem 0))
-      (lz-after-search! cfg i ntok hv px0 cand0 bl bd head prev cache tok-a tok-b rem)
-      (let* ((cand (fx- cand1 1))
-             (d (fx- i cand)))
-        (if (or (fx<= d 0) (fx> d (lzcfg-max-d cfg)))
-          (lz-after-search! cfg i ntok hv px0 cand0 bl bd head prev cache tok-a tok-b rem)
-          (let ((src (lzcfg-src cfg))
-                (nxt (i32-vec-ref prev (fxand cand (lzcfg-rmask cfg)))))
-            (if (and (fx= (i32-vec-ref src cand) px0)
-                     (fx= (i32-vec-ref src (fx+ cand 1)) px1)
-                     (or (fx<= bl 2) (fx= (i32-vec-ref src (fx+ cand bl)) (i32-vec-ref src (fx+ i bl)))))
-              (let ((ml (extend-match src i cand 2 mlim)))
-                (if (fx> ml bl)
-                  (let ((rem1 (fx- rem 1)))
-                    (if (fx>= ml mlim)
-                      (lz-after-search! cfg i ntok hv px0 cand0 ml d head prev cache tok-a tok-b rem1)
-                      (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) rej ml d
-                                  head prev cache tok-a tok-b rem1)))
-                  (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) (fx+ rej ml) bl bd
-                              head prev cache tok-a tok-b (fx- rem (fx+ 1 ml)))))
-              (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) (fx+ rej 1) bl bd
-                          head prev cache tok-a tok-b (fx- rem 2))))))))
+    (let ((rem-rej (fx- (lzcfg-max-rej cfg) rej)))
+      (cond
+        ((fx<= rem 0) (make-lzres tok-a tok-b -1 0))
+        ((or (fx= cand1 0) (fx<= steps 0) (fx<= rem-rej 0) (fx>= bl mlim) (and (fx>= bl 2) (fx>= bl rem-rej)))
+         (lz-after-search! cfg i ntok hv px0 cand0 bl bd head prev cache tok-a tok-b rem))
+        (t
+         (let* ((cand (fx- cand1 1))
+                (d (fx- i cand)))
+           (if (or (fx<= d 0) (fx> d (lzcfg-max-d cfg)))
+             (lz-after-search! cfg i ntok hv px0 cand0 bl bd head prev cache tok-a tok-b rem)
+             (let ((src (lzcfg-src cfg))
+                   (nxt (i32-vec-ref prev (fxand cand (lzcfg-rmask cfg)))))
+               (if (and (fx= (i32-vec-ref src cand) px0)
+                        (fx= (i32-vec-ref src (fx+ cand 1)) px1)
+                        (or (fx<= bl 2)
+                            (and (fx< bl mlim) (fx= (i32-vec-ref src (fx+ cand bl)) (i32-vec-ref src (fx+ i bl))))))
+                 (let* ((lim1 (if (fx< bl 2) mlim (fx+ bl 1)))
+                        (m1 (extend-match-bounded src i cand 2 lim1 rem)))
+                   (cond
+                     ((fx< m1 0) (make-lzres tok-a tok-b -1 0))
+                     ((fx<= m1 bl)
+                      (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) (fx+ rej m1) bl bd
+                                  head prev cache tok-a tok-b (fx- rem (fx+ 1 m1))))
+                     ((fx>= m1 mlim)
+                      (lz-after-search! cfg i ntok hv px0 cand0 m1 d head prev cache tok-a tok-b (fx- rem m1)))
+                     ((fx< bl 2)
+                      (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) rej m1 d
+                                  head prev cache tok-a tok-b (fx- rem m1)))
+                     (t
+                      (let ((m2 (extend-match-bounded src i cand m1 mlim (fx- rem m1))))
+                        (cond
+                          ((fx< m2 0) (make-lzres tok-a tok-b -1 0))
+                          ((fx>= m2 mlim)
+                           (lz-after-search! cfg i ntok hv px0 cand0 m2 d head prev cache tok-a tok-b (fx- rem m2)))
+                          (t
+                           (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) rej m2 d
+                                       head prev cache tok-a tok-b (fx- rem m2))))))))
+                 (lz-search! cfg i ntok hv px0 px1 mlim cand0 nxt (fx- steps 1) (fx+ rej 1) bl bd
+                             head prev cache tok-a tok-b (fx- rem 2))))))))))
 
   ;; Emits best match or literal/cache-hit at position i, updates hash/prev/cache, and continues lz-loop!.
   (def- lz-after-search! ((cfg LzCfg) (i i64) (ntok i64) (hv i64) (px0 i64) (cand0 i64) (bl i64) (bd i64)
@@ -908,9 +929,10 @@
                              (i32-vec-set prev (fxand j (lzcfg-rmask cfg)) old)
                              cache tok-a tok-b rem))))
 
-  ;; Inline 1-step tagged LZ77 candidate probe (entry = (tag << 25) | (pos + 1)).
-  ;; Fast-rejects 98.4% of hash collisions via 6-bit tag without touching src[cand].
-  (def- probe-tag ((src i32-vec) (i i64) (px0 i64) (px1 i64) (tag i64) (mlim i64) (max-d i64) (ent i64) (bl i64)) -> i64
+  ;; Inline 1-step tagged LZ77 candidate probe (entry = (tag << 25) | (pos + 1), valid for n <= 33,554,431).
+  ;; Returns (ml << 32) | d on improving match, 0 on out-of-window, -ml/-1 on rejection, or -999999 on work exhaustion.
+  (def- probe-tag ((src i32-vec) (i i64) (px0 i64) (px1 i64) (tag i64) (mlim i64) (max-d i64)
+                   (ent i64) (bl i64) (rem i64)) -> i64
     (if (or (fx= ent 0) (not (fx= (fxshr ent 25) tag)))
       -1
       (let* ((cand (fx- (fxand ent 33554431) 1))
@@ -919,12 +941,16 @@
           ((or (fx<= d 0) (fx> d max-d)) 0)
           ((and (fx= (i32-vec-ref src cand) px0)
                 (fx= (i32-vec-ref src (fx+ cand 1)) px1)
-                (or (fx<= bl 2) (fx= (i32-vec-ref src (fx+ cand bl)) (i32-vec-ref src (fx+ i bl)))))
-           (let ((ml (extend-match src i cand 2 mlim)))
-             (if (fx> ml bl) (fxor (fxshl ml 32) d) (fx- 0 ml))))
+                (or (fx<= bl 2)
+                    (and (fx< bl mlim) (fx= (i32-vec-ref src (fx+ cand bl)) (i32-vec-ref src (fx+ i bl))))))
+           (let ((ml (extend-match-bounded src i cand 2 mlim rem)))
+             (cond
+               ((fx< ml 0) -999999)
+               ((fx> ml bl) (fxor (fxshl ml 32) d))
+               (t (fx- 0 ml)))))
           (t -1)))))
 
-  ;; Single self-tail-recursive Preset-0 LZ77 + inline color-cache loop (6-bit tagged chains, chain <= 4).
+  ;; Single self-tail-recursive Preset-0 LZ77 + inline color-cache loop (6-bit tagged chains, chain <= 4, n <= 33,554,431).
   (def- lz-p0-loop! ((cfg LzCfg) (i i64) (ntok i64) (head !i32-vec) (prev !i32-vec) (cache !i32-vec)
                      (tok-a !i32-vec) (tok-b !i32-vec) (rem i64)) -> LzRes
     (let ((n (lzcfg-n cfg))
@@ -959,31 +985,49 @@
              (let* ((max-d (lzcfg-max-d cfg))
                     (left (fx- n i))
                     (mlim (if (fx> left 4096) 4096 left))
-                    (r1 (probe-tag src i px0 px1 tag mlim max-d e1 0))
+                    (r1 (probe-tag src i px0 px1 tag mlim max-d e1 0 rem))
+                    (ex1 (fx< r1 -4096))
                     (bl1 (if (fx> r1 0) (fxshr r1 32) 0))
                     (bd1 (if (fx> r1 0) (fxand r1 4294967295) 0))
-                    (rj1 (if (fx< r1 0) (fx- 0 r1) 0))
-                    (e2 (if (or (fx>= bl1 8) (fx= r1 0) (fx>= rj1 128)) 0
+                    (rj1 (if (and (fx< r1 0) (not ex1)) (fx- 0 r1) 0))
+                    (rm1 (if ex1 0 (fx- rem (if (fx> r1 0) bl1 (fx+ 1 rj1)))))
+                    (e2 (if (or ex1 (fx<= rm1 0) (fx>= bl1 8) (fx>= bl1 mlim) (fx= r1 0) (fx>= (fx+ rj1 bl1) 128)) 0
                           (i32-vec-ref p1 (fxand (fx- (fxand e1 33554431) 1) rmask))))
-                    (r2 (if (fx= e2 0) 0 (probe-tag src i px0 px1 tag mlim max-d e2 bl1)))
+                    (r2 (if (fx= e2 0) 0 (probe-tag src i px0 px1 tag mlim max-d e2 bl1 rm1)))
+                    (ex2 (or ex1 (fx< r2 -4096)))
                     (bl2 (if (fx> r2 0) (fxshr r2 32) bl1))
                     (bd2 (if (fx> r2 0) (fxand r2 4294967295) bd1))
-                    (rj2 (if (fx< r2 0) (fx- rj1 r2) rj1))
-                    (e3 (if (or (fx= e2 0) (fx>= bl2 8) (fx= r2 0) (fx>= rj2 128)) 0
+                    (rj2 (if (and (fx< r2 0) (not ex2)) (fx- rj1 r2) rj1))
+                    (rm2
+                      (cond
+                        (ex2 0)
+                        ((fx= e2 0) rm1)
+                        (t (fx- rm1 (if (fx> r2 0) bl2 (fx+ 1 (fx- 0 r2)))))))
+                    (e3 (if (or ex2 (fx<= rm2 0) (fx= e2 0) (fx>= bl2 8) (fx>= bl2 mlim) (fx= r2 0) (fx>= (fx+ rj2 bl2) 128)) 0
                           (i32-vec-ref p1 (fxand (fx- (fxand e2 33554431) 1) rmask))))
-                    (r3 (if (fx= e3 0) 0 (probe-tag src i px0 px1 tag mlim max-d e3 bl2)))
+                    (r3 (if (fx= e3 0) 0 (probe-tag src i px0 px1 tag mlim max-d e3 bl2 rm2)))
+                    (ex3 (or ex2 (fx< r3 -4096)))
                     (bl3 (if (fx> r3 0) (fxshr r3 32) bl2))
                     (bd3 (if (fx> r3 0) (fxand r3 4294967295) bd2))
-                    (rj3 (if (fx< r3 0) (fx- rj2 r3) rj2))
-                    (e4 (if (or (fx= e3 0) (fx>= bl3 8) (fx= r3 0) (fx>= rj3 128)) 0
+                    (rj3 (if (and (fx< r3 0) (not ex3)) (fx- rj2 r3) rj2))
+                    (rm3
+                      (cond
+                        (ex3 0)
+                        ((fx= e3 0) rm2)
+                        (t (fx- rm2 (if (fx> r3 0) bl3 (fx+ 1 (fx- 0 r3)))))))
+                    (e4 (if (or ex3 (fx<= rm3 0) (fx= e3 0) (fx>= bl3 8) (fx>= bl3 mlim) (fx= r3 0) (fx>= (fx+ rj3 bl3) 128)) 0
                           (i32-vec-ref p1 (fxand (fx- (fxand e3 33554431) 1) rmask))))
-                    (r4 (if (fx= e4 0) 0 (probe-tag src i px0 px1 tag mlim max-d e4 bl3)))
+                    (r4 (if (fx= e4 0) 0 (probe-tag src i px0 px1 tag mlim max-d e4 bl3 rm3)))
+                    (ex4 (or ex3 (fx< r4 -4096)))
                     (bl (if (fx> r4 0) (fxshr r4 32) bl3))
                     (bd (if (fx> r4 0) (fxand r4 4294967295) bd3))
-                    (rj (if (fx< r4 0) (fx- rj3 r4) rj3))
-                    (rem1 (fx- rem (fx+ 4 rj))))
+                    (rem1
+                      (cond
+                        (ex4 0)
+                        ((fx= e4 0) rm3)
+                        (t (fx- rm3 (if (fx> r4 0) bl (fx+ 1 (fx- 0 r4))))))))
                (cond
-                 ((fx<= rem1 0) (make-lzres tok-a tok-b -1 rem1))
+                 ((or ex4 (fx<= rem1 0)) (make-lzres tok-a tok-b -1 0))
                  ((fx>= bl 2)
                   (let* ((dcode (encode-dist bd (lzcfg-w cfg) (lzcfg-dlut cfg) (lzcfg-dmap cfg)))
                          ((ta1 !i32-vec) (i32-vec-set tok-a ntok dcode))
@@ -1029,7 +1073,7 @@
       (if (fx<= rem1 0)
         (make-lzres (i32-vec-make 0 0) (i32-vec-make 0 0) -1 rem1)
         (let ((cfg (make-lzcfg src w n chain max-rej max-d (fx- hlen 1) (fx- rlen 1) cb dlut dmap)))
-          (if (fx= chain 4)
+          (if (and (fx= chain 4) (fx<= n 33554431))
             (lz-p0-loop! cfg 0 0 (i32-vec-make hlen 0) (i32-vec-make rlen 0)
                          (i32-vec-make (if (fx> cb 0) (fxshl 1 cb) 1) 0)
                          (i32-vec-make n 0) (i32-vec-make n 0) rem1)
@@ -1369,9 +1413,9 @@
                  ((fx= crows 0)
                   (if (or (not (fx= nchunks 0)) (not (fx= (u8-vec-len bytes) src-bytes)))
                     (res/Err "image codec: raster byte length mismatch")
-                    (admit-and-run image opts lim w h n 0 cap eff-file-cap)))
+                    (admit-and-run image opts lim w h n src-bytes 0 cap eff-file-cap)))
                  (t
-                  (let ((exp-chunks (fx/ (fx+ (fx- h 1) crows) crows)))
+                  (let ((exp-chunks (fx+ 1 (fx/ (fx- h 1) crows))))
                     (cond
                       ((or (not (fx= (u8-vec-len bytes) 0)) (not (fx= nchunks exp-chunks)))
                        (res/Err "image codec: chunked raster size mismatch"))
@@ -1379,11 +1423,43 @@
                        (res/Err "webp: encode work budget exceeded"))
                       ((not (check-chunks-len chunks 0 nchunks h crows row-b))
                        (res/Err "image codec: chunked raster size mismatch"))
-                      (t (admit-and-run image opts lim w h n nchunks cap eff-file-cap)))))))))))))
+                      (t (admit-and-run image opts lim w h n src-bytes nchunks cap eff-file-cap)))))))))))))
+
+  ;; Verifies Section 4.4 Step 3 Phase 1..4 capacities against Alien vector/string ceilings and CodecLimits.
+  (def peak-mem-ok? ((w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64)
+                     (preset i64) (eff-file-cap i64) (lim c/CodecLimits)) -> bool
+    (let* ((rgba-bytes (fxshl n 2))
+           (tw (fxshr (fx+ w 31) 5))
+           (th (fxshr (fx+ h 31) 5))
+           (pbits (if (fx<= preset 3) 4 3))
+           (pred-sub-b (if (or (fx< w 2) (fx< h 2)) 0 (fxshl (fx* (p/ceil-shift w pbits) (p/ceil-shift h pbits)) 2)))
+           (cc-sub-b (if (fx< preset 4) 0 (fxshl (fx* (p/ceil-shift w 4) (p/ceil-shift h 4)) 2)))
+           (sub-b (fx+ pred-sub-b cc-sub-b))
+           (chunk-hdr (if (fx> chunk-cnt 0) (fx+ (next-pow2 (fxshl chunk-cnt 3) 64) (fxshl chunk-cnt 6)) 0))
+           (base (fx+ src-bytes chunk-hdr))
+           (p1 (fx+ base (fxshl n 3)))
+           (p2a (fx+ base (fx+ (fx* 9 n) 9216)))
+           (p2b (fx+ base (fx+ (fxshl n 3) (fx+ sub-b 12288))))
+           (p2 (if (fx> p2a p2b) p2a p2b))
+           (p3 (fx+ base (fx+ (fx* 12 n) (fx+ sub-b (if (fx<= preset 2) 525312 4457472)))))
+           (p4-meta (if (and (fx>= preset 5) (fx>= w 64) (fx>= h 64)) (fx+ (fx* (fx+ 16 tw) 5376) (fxshl (fx* tw th) 2)) 0))
+           (p4-out (fx* 3 (next-pow2 (if (fx< eff-file-cap 64) 64 eff-file-cap) 64)))
+           (p4 (fx+ base (fx+ (fxshl n 3) (fx+ sub-b (fx+ p4-meta (fx+ p4-out 65536))))))
+           (p12 (if (fx> p1 p2) p1 p2))
+           (p34 (if (fx> p3 p4) p3 p4))
+           (peak (if (fx> p12 p34) p12 p34)))
+      (and (fx<= (fx+ n 1) 134217724)
+           (fx<= rgba-bytes 268435456)
+           (fx<= rgba-bytes (c/codeclimits-max-bytes lim))
+           (fx<= eff-file-cap 67108864)
+           (fx<= eff-file-cap (c/codeclimits-max-input lim))
+           (fx<= (fx* tw 1344) 134217724)
+           (fx<= (fx* tw th) 134217724)
+           (fx> peak 0))))
 
   ;; Preflight work & peak-memory admission checks (Section 4.4 Steps 2-3) before calling c/rgba8.
   (def- admit-and-run ((image img/Image) (opts WebpEncodeOpts) (lim c/CodecLimits)
-                       (w i64) (h i64) (n i64) (chunk-cnt i64) (cap i64) (eff-file-cap i64)) -> (res/Result str str)
+                       (w i64) (h i64) (n i64) (src-bytes i64) (chunk-cnt i64) (cap i64) (eff-file-cap i64)) -> (res/Result str str)
     (let* ((preset (webpencodeopts-preset opts))
            (mw (webpencodeopts-max-work opts))
            (pred-min
@@ -1395,7 +1471,7 @@
       (cond
         ((and (fx> mw 0) (fx< mw preflight-min))
          (res/Err "webp: encode work budget exceeded"))
-        ((or (fx> n 134217724) (fx> eff-file-cap 67108864))
+        ((not (peak-mem-ok? w h n src-bytes chunk-cnt preset eff-file-cap lim))
          (res/Err "webp: dimensions or output exceed limits"))
         (t (run-validated image opts lim w h n chunk-cnt cap eff-file-cap)))))
 
