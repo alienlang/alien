@@ -4575,7 +4575,7 @@ theorem p16_vp8_enc_qindex_range (q : Int)
 
 theorem p16_vp8_enc_bool_step_range (rng prob bit : Int)
     (hr0 : 128 ≤ rng) (hr1 : rng ≤ 255)
-    (hp0 : 1 ≤ prob) (hp1 : prob ≤ 255)
+    (hp0 : 0 ≤ prob) (hp1 : prob ≤ 255)
     (hb0 : -1152921504606846976 ≤ bit) (hb1 : bit < 1152921504606846976) :
     let sp := webp_vp8_enc_geom_vp8_enc_bool_split_typed rng prob
     let nr := webp_vp8_enc_geom_vp8_enc_bool_step_range_typed rng prob bit
