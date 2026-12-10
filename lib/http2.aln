@@ -1163,6 +1163,17 @@
               (bind ((c4 H2Conn) (ev4 (list H2Event)) (out4 (list str))) (fail c3 11 why2 ev2 out2)
                 (values c4 ev4 out4 (new-bytes out4 out ob)))))))))
 
+  ;; Handles one parsed stream-level frame error under the consecutive no-progress flood gate.
+  (def- feed-stream-err ((c H2Conn) (ty i64) (sid i64) (code i64) (msg str) (ev (list H2Event)) (out (list str)) (ob i64))
+    -> (values H2Conn (list H2Event) (list str) i64)
+    (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (on-frame-error c ty sid code msg ev out)
+      (bind ((c3 H2Conn) (why2 str))
+            (if (fx= (h2conn-phase c2) 3) (values c2 "") (idle-gate c2 0 nil))
+        (if (equal why2 "")
+          (values c3 ev2 out2 (new-bytes out2 out ob))
+          (bind ((c4 H2Conn) (ev4 (list H2Event)) (out4 (list str))) (fail c3 11 why2 ev2 out2)
+            (values c4 ev4 out4 (new-bytes out4 out ob)))))))
+
   ;; Parses and handles frames from off until more input is needed or the connection closes; after every frame the
   ;; reply octets of this feed (ob) are checked against max-reply-bytes, so a flood stops at the cap.
   (def- feed-loop ((c H2Conn) (buf str) (off i64) (ev (list H2Event)) (out (list str)) (ob i64))
@@ -1177,8 +1188,9 @@
            ((fr/H2ConnErr code msg) (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c code msg ev out)
                                       (values c2 ev2 out2 (new-bytes out2 out ob))))
            ((fr/H2StreamErr sid code msg next)
-            (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (on-frame-error c (byte buf (fx+ off 3)) sid code msg ev out)
-              (feed-loop c2 buf next ev2 out2 (new-bytes out2 out ob))))
+            (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str)) (ob2 i64))
+                  (feed-stream-err c (byte buf (fx+ off 3)) sid code msg ev out ob)
+              (feed-loop c2 buf next ev2 out2 ob2)))
            ((fr/H2Got f next)
             (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str)) (ob2 i64)) (feed-frame c f ev out ob)
               (feed-loop c2 buf next ev2 out2 ob2)))))))
@@ -1379,9 +1391,9 @@
                         (set-stream (h2conn-with-win c w2) sid s1))))
              (res/Ok (cons c2 wire)))))))
 
-  ;; Resets stream sid with code (no-op bytes for an idle id); late frames on it are then ignored.
+  ;; Resets stream sid with code (no-op bytes on a closed connection or an idle id); late frames on it are then ignored.
   (def h2-send-rst-stream ((c H2Conn) (sid i64) (code i64)) -> (pair H2Conn str)
-    (if (or (fx<= sid 0) (and (null (get (h2conn-streams c) sid)) (idle-id c sid)))
+    (if (or (fx= (h2conn-phase c) 3) (fx<= sid 0) (and (null (get (h2conn-streams c) sid)) (idle-id c sid)))
       (cons c "")
       (bind ((c1 H2Conn) (_ev (list H2Event)) (out (list str))) (reset-raw c sid code "" nil nil)
         (cons c1 (if (null out) "" (car out))))))

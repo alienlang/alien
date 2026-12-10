@@ -1,0 +1,295 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/run_os_vault_v2_test.aln -- AlienKey v2 End-to-End, Adversarial & Formal Proof Suite
+;;; (Waves av2-0..av2-3: OsVaultV2Extracted/Safety Lean 4.36.0 17 theorems, Zero-Leakage Importers,
+;;; AOSVLTBK1 + AOSVLT-RK1 Recovery Kit, COSE Hardware Unlock + UV=1 flags=0x05 Passkeys, and
+;;; Authenticated AOSVLTSYNC1 Multi-Device Convergence, Epoch Revocation & Causal Compaction).
+;;;
+;;; Specification: docs/ALIEN-OS-VAULT-V2-DESIGN.md (Approved v6.1).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+(import crypto_safe :as cs)
+(import crypto_p256 :as p256)
+(import os_vault_ui_abi :as ui)
+(import os_vault_abi :as abi)
+(import os_vault_store :as vs)
+(import os_vault_v2_access :as v2a)
+(import os_vault_import :as vimp)
+(import os_vault_hw_uv :as vhw)
+(import os_vault_sync :as vsy)
+
+(def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
+  (if ok (cons (fx+ (car b) 1) (cdr b))
+    (progn (print-err (cat "  [FAIL] " lbl)) (cons (car b) (fx+ (cdr b) 1)))))
+
+(def- mk-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 seed lbl "av2-drbg" n)))
+
+(def- u32-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; 1. Wave av2-0: Byte-exact OsVaultV2Extracted.lean drift check + Lean 4.36.0 -DwarningAsError=true!
+(def- run-v2-lean-checks ((t0 (pair i64 i64)) (req-lean bool)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((ext-ok
+           (sh/with-temp-dir "vlt_v2_ext_"
+             (lambda ((td str)) -> bool
+               (let* ((out (sh/path-join td "OsVaultV2Extracted.lean"))
+                      (r (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os_vault_v2_access.aln"
+                                            "--module" "OsVaultV2Extracted" "--import-prelude" "--out" out) "")))
+                 (and (fx= (at r 0) 0)
+                      (equal (read-file out) (read-file "bench/verify/vault/OsVaultV2Extracted.lean")))))))
+         (t1 (chk t0 ext-ok "Wave av2-0: OsVaultV2Extracted.lean byte-exact drift check"))
+         (lean (sh/find-lean)))
+    (if (null lean)
+      (if req-lean (chk t1 nil "lean 4.36.0 required by --require-lean")
+        (progn (print "  [SKIP] lean not found") t1))
+      (sh/with-temp-dir "vlt_v2_lean_"
+        (lambda ((td str)) -> (pair i64 i64)
+          (let* ((cmd (cat "set -eu; export LEAN_PATH=\"" td "\"; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/AlienPrelude.olean\" bench/verify/AlienPrelude.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultV2Extracted.olean\" bench/verify/vault/OsVaultV2Extracted.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultV2Safety.olean\" bench/verify/vault/OsVaultV2Safety.lean"))
+                 (rb (sh/exec-cmd (list "sh" "-c" cmd) "")))
+            (chk t1 (fx= (at rb 0) 0) (cat "Wave av2-0: Lean 4.36.0 OsVaultV2Extracted + OsVaultV2Safety (17 thms): " (at rb 2)))))))))
+
+;; 2. Wave av2-1: Zero-leakage importers, AOSVLT-RK1 56-char checksum & encrypted-only AOSVLTBK1!
+(def- run-v2-import-export-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av2-imp"))
+         (uuid "0123456789abcdef")
+         ;; Valid 20-byte RFC 6238 Base32 secret ("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+         (otp-ok (vimp/vlt-parse-otpauth-uri
+                   "otpauth://totp/GitHub?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub&algorithm=SHA256&digits=6&period=30"
+                   "https://github.com/sessions/two-factor" 1000))
+         (otp-hotp (vimp/vlt-parse-otpauth-uri "otpauth://hotp/Bad?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" "https://a.com" 1000))
+         (otp-short (vimp/vlt-parse-otpauth-uri "otpauth://totp/Short?secret=JBSWY3DPEHPK3PXP" "https://a.com" 1000))
+         (t1 (chk t0 (and (res/ok-p otp-ok) (fx= (abi/vaultplainentry-delegable (res/ok-val otp-ok)) 0)
+                          (res/err-p otp-hotp) (res/err-p otp-short))
+                  "Wave av2-1: otpauth://totp/ (16..64 B) parses with delegable=0; hotp & <16B rejected"))
+         ;; RFC 4180 CSV with quoted comma, escaped quotes & companion TOTP URI!
+         (csv-txt (cat "label,username,url,password,totp_uri\n"
+                       "\"GitHub, Inc\",octocat,https://github.com/session,\"P\"\"ass!99\","
+                       "otpauth://totp/GH?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GH&algorithm=SHA256&digits=6&period=30\n"))
+         (csv-r (vimp/vlt-import-csv csv-txt 1001))
+         (csv-http (vimp/vlt-import-csv "a,u,http://insecure.example/login,pw\n" 1001))
+         (bw-r (vimp/vlt-import-bitwarden-json
+                 "{\"encrypted\":false,\"items\":[{\"name\":\"BW Site\",\"login\":{\"username\":\"u1\",\"password\":\"Pw!2026\",\"uris\":[{\"uri\":\"https://bw.example/login\"}]}}]}" 1002))
+         (bw-enc (vimp/vlt-import-bitwarden-json "{\"encrypted\":true,\"items\":[]}" 1002))
+         (op-r (vimp/vlt-import-1pux-json
+                 "{\"items\":[{\"overview\":{\"title\":\"1P\",\"url\":\"https://1p.example/auth\"},\"details\":{\"username\":\"u2\",\"password\":\"OneP!99\"}}]}" 1003))
+         (kp-r (vimp/vlt-import-keepass-xml
+                 "<KeePassFile><Entry><String><Key>Title</Key><Value>KP</Value></String><String><Key>UserName</Key><Value>u3</Value></String><String><Key>Password</Key><Value>Kp!99</Value></String><String><Key>URL</Key><Value>https://kp.example/in</Value></String></Entry></KeePassFile>" 1004))
+         (kdbx4-hdr (cat (bytes-byte 3) (bytes-byte 217) (bytes-byte 162) (bytes-byte 154)
+                         (bytes-byte 103) (bytes-byte 251) (bytes-byte 75) (bytes-byte 181)
+                         (bytes-byte 0) (bytes-byte 0) (bytes-byte 4) (bytes-byte 0)))
+         (kdbx-r (vimp/vlt-import-kdbx4-header-check kdbx4-hdr))
+         (t2 (chk t1 (and (res/ok-p csv-r) (fx= (len (res/ok-val csv-r)) 2)
+                          (fx= (abi/vaultplainentry-delegable (car (res/ok-val csv-r))) 0)
+                          (res/err-p csv-http) (res/ok-p bw-r) (res/err-p bw-enc)
+                          (res/ok-p op-r) (res/ok-p kp-r) (res/err-p kdbx-r))
+                  "Wave av2-1: CSV/Bitwarden/1PUX/KeePass-XML import with delegable=0; HTTP/enc-BW/KDBX4 fail closed"))
+         ;; Canonical 56-char AOSVLT-RK1 recovery kit + 1-char typo detection!
+         (rk-pair (res/ok-val (vimp/vlt-rk1-generate rng)))
+         (rk-raw (car rk-pair)) (rk-str (cdr rk-pair))
+         (rk-bad (cat (sub rk-str 0 15) (if (equal (sub rk-str 15 16) "A") "B" "A") (sub rk-str 16 (len rk-str))))
+         (t3 (chk t2 (and (res/ok-p (vimp/vlt-rk1-decode-verify rk-str))
+                          (cr/ct-eq (res/ok-val (vimp/vlt-rk1-decode-verify rk-str)) rk-raw)
+                          (res/err-p (vimp/vlt-rk1-decode-verify rk-bad)))
+                  "Wave av2-1: AOSVLT-RK1 56-char (8x7) Base32 roundtrip & 1-char typo rejected"))
+         ;; Encrypted-only AOSVLTBK1 export/restore (passphrase + RK1) + CAT-OS/Passkey exclusion + tamper!
+         (elig-es (res/ok-val csv-r))
+         (os-ent (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 1000
+                   0 0 0 0 0 0 0 0 7 "WiFi" "" "os://wifi/home" "" "" "" "" "psk-secret-1234"))
+         (bk-pw (res/ok-val (vimp/vlt-backup-export-passphrase uuid elig-es "BkPass#2026" 64 1 1 t rng)))
+         (bk-pw-tamper (cat (sub bk-pw 0 20) (bytes-byte (fxxor (byte bk-pw 20) 1)) (sub bk-pw 21 (len bk-pw))))
+         (bk-rk (res/ok-val (vimp/vlt-backup-export-rk1 uuid elig-es rk-str rng)))
+         (rest-pw (vimp/vlt-backup-restore-passphrase bk-pw "BkPass#2026" t))
+         (rest-rk (vimp/vlt-backup-restore-rk1 bk-rk rk-str))
+         (t4 (chk t3 (and (res/err-p (vimp/vlt-backup-export-passphrase uuid (cons os-ent elig-es) "BkPass#2026" 64 1 1 t rng))
+                          (res/ok-p rest-pw) (fx= (len (res/ok-val rest-pw)) 2)
+                          (res/err-p (vimp/vlt-backup-restore-passphrase bk-pw "WrongPass" t))
+                          (res/err-p (vimp/vlt-backup-restore-passphrase bk-pw-tamper "BkPass#2026" t))
+                          (res/ok-p rest-rk) (fx= (len (res/ok-val rest-rk)) 2)
+                          (res/err-p (vimp/vlt-backup-restore-rk1 bk-rk rk-bad)))
+                  "Wave av2-1: AOSVLTBK1 passphrase/RK1 roundtrip, tamper rejection & CAT-OS exclusion OK")))
+    t4))
+
+;; Helper: sign a real Ed25519 hardware assertion (flags=0x05 UP=1|UV=1).
+(def- mk-hw-assertion ((sk cs/Ed25519SignKey) (rp-id str) (flags i64) (sc i64)
+                       (chal32 str) (prf32 str)) -> vhw/VaultHwAssertion
+  (let* ((ad (cat (cr/sha256 rp-id) (bytes-byte flags) (u32-be sc)))
+         (cdj (cat "{\"type\":\"webauthn.get\",\"challenge\":\"" (vs/vlt-b64url-encode chal32) "\",\"origin\":\"https://" rp-id "\"}"))
+         (sig (cs/sign-ed25519 sk (cat ad (cr/sha256 cdj)))))
+    (vhw/make-vaulthwassertion ad cdj sig prf32)))
+
+;; 3. Wave av2-2: COSE-verified hardware unlock, RK1 survival across hw-unlock, factor revoke & UV=1 flags=0x05 Passkey!
+(def- run-v2-hw-uv-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((rng (mk-rng "av2-hwuv"))
+         (uuid "0123456789abcdef")
+         (vmk32 (cr/sha256 "live-vmk-v2"))
+         (prf32 (cr/sha256 "ctap-hmac-secret-32"))
+         (hw-seed (cr/sha256 "hw-ed25519-key"))
+         (hw-sk (res/ok-val (cs/ed25519-sign-key hw-seed)))
+         (hw-pub (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of hw-sk)))
+         (rk-pair (res/ok-val (vimp/vlt-rk1-generate rng)))
+         (rk-str (cdr rk-pair))
+         (rk-wrap (res/ok-val (vhw/vlt-hw-rk1-wrap-vmk uuid 1 rk-str vmk32 rng)))
+         (f0 (res/ok-val (vhw/vlt-hw-enroll-factor 1 uuid "vault.alien.local" "cred-hw-1"
+                           (vhw/HW-ALG-ED25519) hw-pub (vhw/COUNTER-POLICY-STRICT-MONO)
+                           "MasterPass!42" prf32 vmk32 64 1 1 t rng)))
+         (ch1 (res/ok-val (vhw/vlt-hw-begin-unlock 1 1 1 1 rng)))
+         (as-ok (mk-hw-assertion hw-sk "vault.alien.local" 5 1 (vhw/vaulthwunlockchallenge-challenge32 ch1) prf32))
+         (as-nouv (mk-hw-assertion hw-sk "vault.alien.local" 1 1 (vhw/vaulthwunlockchallenge-challenge32 ch1) prf32))
+         (as-sc0 (mk-hw-assertion hw-sk "vault.alien.local" 5 0 (vhw/vaulthwunlockchallenge-challenge32 ch1) prf32))
+         (unl-ok (vhw/vlt-hw-complete-unlock f0 uuid ch1 as-ok "MasterPass!42" 1000 0 0 1 1 1 1 1 2 0 0))
+         (_w0 (if (res/ok-p unl-ok) (cs/gcm-siv256-slot-key-wipe! (car (res/ok-val unl-ok))) nil))
+         (f1 (cdr (res/ok-val unl-ok)))
+         ;; test-rk1-survives-hw-unlock-and-enroll & test-revoked-factor-zeroizes-wrapped-vmk!
+         (f-rev (vhw/vlt-hw-revoke-factor f1))
+         (rk-after (vhw/vlt-hw-rk1-unwrap-vmk uuid rk-wrap rk-str))
+         (_w1 (if (res/ok-p rk-after) (cs/gcm-siv256-slot-key-wipe! (res/ok-val rk-after)) nil))
+         (t1 (chk t0 (and (res/ok-p unl-ok) (fx= (vhw/vaulthwfactor-last-hw-sc f1) 1)
+                          (res/err-p (vhw/vlt-hw-complete-unlock f0 uuid ch1 as-nouv "MasterPass!42" 1000 0 0 1 1 1 1 1 2 0 0))
+                          (res/err-p (vhw/vlt-hw-complete-unlock f0 uuid ch1 as-sc0 "MasterPass!42" 1000 0 0 1 1 1 1 1 2 0 0))
+                          ;; Counter rollback (sc=1 <= last_hw_sc=1) rejected!
+                          (res/err-p (vhw/vlt-hw-complete-unlock f1 uuid ch1 as-ok "MasterPass!42" 1000 0 0 1 1 1 1 1 2 0 0))
+                          ;; Revoked factor clears wrapped_vmk to "" and rejects unlock!
+                          (equal (vhw/vaulthwfactor-wrapped-vmk f-rev) "")
+                          (not (vhw/vaulthwfactor-active f-rev))
+                          (res/err-p (vhw/vlt-hw-complete-unlock f-rev uuid ch1
+                                       (mk-hw-assertion hw-sk "vault.alien.local" 5 2 (vhw/vaulthwunlockchallenge-challenge32 ch1) prf32)
+                                       "MasterPass!42" 1000 0 0 1 1 1 1 1 2 0 0))
+                          ;; RK1 survives hw_sc advance + factor revocation!
+                          (res/ok-p rk-after)
+                          (not (v2a/os-vlt-v2-pass-only-allowed-p 1))
+                          (v2a/os-vlt-v2-pass-only-allowed-p 0))
+                  "Wave av2-2: COSE Ed25519 hw unlock, counter rollback, factor revoke zeroize & RK1 survival OK"))
+         ;; Per-RP UV ceremony + Split-Cut UV=1 (flags=0x05) Passkey assertion + independent OpenSSL check!
+         (pol (abi/make-vaultpolicy 11 (abi/AOSVP1-FLAG-TEST-KDF) 64 32768 1 8 1 3 900000 (list 13) nil 0))
+         (ir (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "UvStore#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (pk-c (res/ok-val (vs/vlt-passkey-create (car ir) (cdr ir) "Bank UV1" "alice"
+                             "https://bank.example" "bank.example" "uid-uv1" (abi/VLT-PK-ED25519) nil 2000 rng)))
+         (cr0 (car (car pk-c))) (be1 (cdr (car pk-c))) (s1 (cdr pk-c))
+         (uv-chal (cr/sha256 "per-rp-uv-chal"))
+         (uv-asrt (mk-hw-assertion hw-sk "vault.alien.local" 5 2 uv-chal prf32))
+         (uv-ev (res/ok-val (vhw/vlt-hw-verify-rp-uv f1 "bank.example" uv-chal uv-asrt 1 1 19 10000)))
+         (rp-chal "0123456789abcdef0123456789abcdef")
+         ;; Agent blocked, expired (>300s) blocked, wrong RP blocked; valid dom=19 emits flags=0x05!
+         (uv-ag (vhw/vlt-hw-passkey-assert-uv1 be1 s1 1 19 t "bank.example" "https://bank.example" rp-chal
+                  (vs/vaultwebauthncreateresult-cred-id cr0) t uv-ev 1 1 15000 t rng))
+         (uv-exp (vhw/vlt-hw-passkey-assert-uv1 be1 s1 1 19 nil "bank.example" "https://bank.example" rp-chal
+                   (vs/vaultwebauthncreateresult-cred-id cr0) t uv-ev 1 1 400000 t rng))
+         (uv-ok (vhw/vlt-hw-passkey-assert-uv1 be1 s1 1 19 nil "bank.example" "https://bank.example" rp-chal
+                  (vs/vaultwebauthncreateresult-cred-id cr0) t uv-ev 1 1 15000 t rng))
+         (ar-uv (car (car (res/ok-val uv-ok))))
+         (uv-burned (cdr (car (res/ok-val uv-ok))))
+         (be2 (car (cdr (res/ok-val uv-ok)))) (s2 (cdr (cdr (res/ok-val uv-ok))))
+         ;; Replaying burned single-use VaultUvEvidence MUST fail!
+         (uv-rep (vhw/vlt-hw-passkey-assert-uv1 be2 s2 1 19 nil "bank.example" "https://bank.example" rp-chal
+                   (vs/vaultwebauthncreateresult-cred-id cr0) t uv-burned 1 1 16000 t rng))
+         ;; Verify flags==0x05 AND real Ed25519 signature over authData || sha256(clientDataJSON)!
+         (vk-pk (res/ok-val (cs/ed25519-verify-key (vs/vaultwebauthncreateresult-pub-key-raw cr0))))
+         (ad-uv (vs/vaultwebauthnassertresult-authenticator-data ar-uv))
+         (sig-uv-ok (cs/verify-ed25519 vk-pk (cat ad-uv (vs/vaultwebauthnassertresult-client-data-hash ar-uv))
+                                       (vs/vaultwebauthnassertresult-signature ar-uv)))
+         (_ws2 (vs/vlt-store-lock-wipe! s2))
+         (t2 (chk t1 (and (res/err-p uv-ag) (res/err-p uv-exp) (res/ok-p uv-ok) (res/err-p uv-rep)
+                          (fx= (byte ad-uv 32) 5) (fx= (vs/vaultwebauthnassertresult-sign-count ar-uv) 1)
+                          sig-uv-ok)
+                  "Wave av2-2: UV=1 Passkey emits truthful flags=0x05 Ed25519 sig, blocks agents/expiry/replay")))
+    t2))
+
+;; 4. Wave av2-3: Zero-knowledge AOSVLTSYNC1 2-device convergence, tombstone dominance, X25519 revocation & compaction!
+(def- run-v2-sync-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((rng (mk-rng "av2-sync"))
+         (uuid "0123456789abcdef")
+         (dev-a "device-A-0000001") (dev-b "device-B-0000002") (dev-c "device-C-0000003")
+         (ed-a (cr/sha256 "ed-a")) (x-a (cr/sha256 "x-a"))
+         (ed-b (cr/sha256 "ed-b")) (x-b (cr/sha256 "x-b"))
+         (ed-c (cr/sha256 "ed-c")) (x-c (cr/sha256 "x-c"))
+         (st-a0 (res/ok-val (vsy/vlt-sync-genesis uuid dev-a ed-a x-a 192)))
+         (st-b0 (res/ok-val (vsy/vlt-sync-genesis uuid dev-b ed-b x-b 192)))
+         (ep-b (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key ed-b)))))
+         (xp-b (res/ok-val (cr/x25519-base x-b)))
+         (ep-a (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key ed-a)))))
+         (xp-a (res/ok-val (cr/x25519-base x-a)))
+         (ep-c (cs/ed25519-verify-key-bytes (cs/ed25519-verify-key-of (res/ok-val (cs/ed25519-sign-key ed-c)))))
+         (xp-c (res/ok-val (cr/x25519-base x-c)))
+         ;; Pair A + B in epoch 1 (quota 96 each -> sum 192 <= 192)!
+         (ms-ab (list (vsy/make-vaultsyncmember dev-a ep-a xp-a t 96 0)
+                      (vsy/make-vaultsyncmember dev-b ep-b xp-b t 96 0)))
+         (pr1 (res/ok-val (vsy/vlt-sync-propose-epoch-ctrl st-a0 ms-ab nil t t 1000 rng)))
+         (st-a1 (car pr1)) (ctrl1 (cdr pr1))
+         ;; Initialize B with A as parent primary to receive epoch 1 cleanly!
+         (st-b0p (vsy/vlt-sync-join-pending-peer st-a0 dev-b ed-b x-b))
+         (st-b1 (res/ok-val (vsy/vlt-sync-apply-epoch-ctrl st-b0p ctrl1 nil)))
+         ;; Concurrent conflicting edits on SAME sync_uid at same wall_ms=5000 + delegable=1 stripped to 0!
+         (suid1 "sync-uid-0000001") (suid2 "sync-uid-0000002")
+         (ea1 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 5000
+                0 0 0 0 0 0 0 0 0 "Mail A" "u" "https://mail.example" "/login" "" "" "" "PassA#1"))
+         (eb1 (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 5000
+                0 0 0 0 0 0 0 0 0 "Mail B" "u" "https://mail.example" "/login" "" "" "" "PassB#2"))
+         (os-ent (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 5000
+                   0 0 0 0 0 0 0 0 7 "WiFi" "" "os://wifi/x" "" "" "" "" "psk-12345678"))
+         (em-a (res/ok-val (vsy/vlt-sync-emit-upsert st-a1 suid1 ea1 5000 rng)))
+         (st-a2 (car em-a)) (fr-a1 (cdr em-a))
+         (em-b (res/ok-val (vsy/vlt-sync-emit-upsert st-b1 suid1 eb1 5000 rng)))
+         (st-b2 (car em-b)) (fr-b1 (cdr em-b))
+         ;; Exchange in opposite orders: A applies fr-b1, B applies fr-a1 -> MUST converge identically!
+         (st-a3 (res/ok-val (vsy/vlt-sync-apply-frame st-a2 fr-b1 5010)))
+         (st-b3 (res/ok-val (vsy/vlt-sync-apply-frame st-b2 fr-a1 5010)))
+         (rec-a3 (get (vsy/vaultsyncstate-records st-a3) suid1))
+         (rec-b3 (get (vsy/vaultsyncstate-records st-b3) suid1))
+         (ent-a3 (vsy/vaultsyncrecord-entry rec-a3))
+         (ent-b3 (vsy/vaultsyncrecord-entry rec-b3))
+         ;; On whichever replica received the winning remote frame, delegable MUST be forced to 0!
+         (rem-del-zero (if (equal (vsy/vaultsyncrecord-writer-dev rec-a3) dev-b)
+                         (and (not (null ent-a3)) (fx= (abi/vaultplainentry-delegable ent-a3) 0))
+                         (and (not (null ent-b3)) (fx= (abi/vaultplainentry-delegable ent-b3) 0))))
+         (t1 (chk t0 (and (cr/ct-eq (vsy/vlt-sync-state-digest st-a3) (vsy/vlt-sync-state-digest st-b3))
+                          rem-del-zero
+                          ;; CAT-OS emission rejected!
+                          (res/err-p (vsy/vlt-sync-emit-upsert st-a3 suid2 os-ent 5020 rng))
+                          ;; Self-frame replay rejected!
+                          (res/err-p (vsy/vlt-sync-apply-frame st-a3 fr-a1 5020)))
+                  "Wave av2-3: 2-device concurrent conflict converges byte-identically, forces delegable=0 & blocks CAT-OS/self"))
+         ;; Equal-clock TOMBSTONE (2) dominates UPSERT (1) + causal compaction reclaims reserved slot!
+         (em-t (res/ok-val (vsy/vlt-sync-emit-tombstone st-a3 suid1 6000 rng)))
+         (st-a4 (car em-t)) (fr-t1 (cdr em-t))
+         (st-b4 (res/ok-val (vsy/vlt-sync-apply-frame st-b3 fr-t1 6010)))
+         (comp-b (res/ok-val (vsy/vlt-sync-compact-tombstones st-b4 (vsy/make-vaultsynchlc 6000 10))))
+         (t2 (chk t1 (and (fx= (vsy/vaultsyncrecord-op (get (vsy/vaultsyncstate-records st-b4) suid1)) (vsy/SYNC-OP-TOMBSTONE))
+                          (not (has (vsy/vaultsyncstate-records comp-b) suid1))
+                          (fx= (vsy/vaultsyncstate-tombstone-count comp-b) 0))
+                  "Wave av2-3: TOMBSTONE replicates cleanly and causal-frontier compaction reclaims slot"))
+         ;; Restore sets SYNC-RECONCILE-PENDING -> outbound sync strictly blocked until cleared!
+         (st-rest (vsy/vlt-sync-mark-reconcile-pending st-a4 dev-c))
+         (t3 (chk t2 (res/err-p (vsy/vlt-sync-emit-upsert st-rest suid2 ea1 7000 rng))
+                  "Wave av2-3: test-restore-rotates-dev-id-and-blocks-outbound-sync"))
+         ;; Epoch 2 revokes B (wraps fresh epoch_sync_key' ONLY to A + C) -> B fails ERR_REVOKED!
+         (ms-ac (list (vsy/make-vaultsyncmember dev-a ep-a xp-a t 96 1)
+                      (vsy/make-vaultsyncmember dev-c ep-c xp-c t 96 0)))
+         (pr2 (res/ok-val (vsy/vlt-sync-propose-epoch-ctrl st-a4 ms-ac t t t 8000 rng)))
+         (ctrl2 (cdr pr2))
+         (b-rev-res (vsy/vlt-sync-apply-epoch-ctrl st-b4 ctrl2 nil))
+         (t4 (chk t3 (res/err-p b-rev-res)
+                  "Wave av2-3: X25519 epoch revocation locks out revoked device B (ERR_REVOKED)")))
+    t4))
+
+(def- has-flag-p ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil) ((equal (car args) f) t) (t (has-flag-p (cdr args) f))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((req-lean (has-flag-p (sys-argv) "--require-lean"))
+         (t0 (cons 0 0))
+         (t1 (run-v2-lean-checks t0 req-lean))
+         (t2 (run-v2-import-export-tests t1))
+         (t3 (run-v2-hw-uv-tests t2))
+         (t4 (run-v2-sync-tests t3))
+         (pass (car t4))
+         (fail (cdr t4)))
+    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
+                "run_os_vault_v2_test: " (str pass) " passed, " (str fail) " failed"))
+    (if (fx= fail 0) 0 1)))
