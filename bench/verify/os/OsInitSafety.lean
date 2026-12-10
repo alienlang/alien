@@ -1,8 +1,10 @@
 /-
   OsInitSafety: universal & multi-step inductive Lean 4 safety proofs for the AlienOS declarative
-  os_init supervisor (lib/os_init.aln & lib/os_init_pkg.aln): service lifecycle FSM & QUARANTINED(4)
-  absorption, restart-budget exhaustion quarantine, health-set monotonicity, X19-M13 joint companion
-  publication cut enforcement, and Kahn DAG start-plan zero-in-degree soundness & termination.
+  os_init supervisor (lib/os_init.aln & lib/os_init_pkg.aln): live service state IDs (0=STOPPED,
+  1=STARTING, 2=READY, 3=BACKOFF, 4=QUARANTINED, 6=STOPPING), QUARANTINED(4) absorption over all
+  non-release traces (ev in 1..5), authorized RELEASE (ev=6) leaving quarantine, restart-budget
+  exhaustion quarantine, Root-8-aligned health snapshot guards (1..4096), X19-M13 hydration
+  runnable-publication cut subguard, and Kahn scalar countdown measure termination.
   Proved directly over the mechanically extracted kernel OsBootSmExtracted.
   Init-only Lean 4, zero sorry, zero axiom, zero native_decide, 100% #print axioms audited.
 -/
@@ -38,15 +40,25 @@ private theorem aFxSubInt_eq {a b : Int} (ha : inFix61 a) (hb : inFix61 b) (hd :
     aFxSubInt a b = a - b := by
   unfold aFxSubInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hd]
 
--- 1. QUARANTINED (4) is strictly absorbing under EVERY valid event, restart count, and budget!
-theorem init_quarantined_absorbing (ev r b : Int)
+-- 1. QUARANTINED (4) is strictly absorbing under EVERY non-release event (ev in 1..5)!
+theorem init_quarantined_absorbing_without_release (ev r b : Int)
     (he : 1 <= ev /\ ev <= 5) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) :
     os_boot_sm_sm_init_svc_next_typed 4 ev r b = 4 := by
   unfold os_boot_sm_sm_init_svc_next_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
-  simp [he.1, he.2, hr.1, hr.2, hb.1, hb.2]
+  have h6 : ev ≠ 6 := by omega
+  have hle : ev <= 6 := by omega
+  simp [he.1, hle, hr.1, hr.2, hb.1, hb.2, h6]
 
--- 2. Multi-step trace induction: once QUARANTINED (4), a service NEVER escapes quarantine!
+-- 2. Authorized RELEASE (ev = 6) explicitly exits QUARANTINED (4) back to STOPPED (0).
+theorem init_quarantined_authorized_release (r b : Int)
+    (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) :
+    os_boot_sm_sm_init_svc_next_typed 4 6 r b = 0 := by
+  unfold os_boot_sm_sm_init_svc_next_typed
+  repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
+  simp [hr.1, hr.2, hb.1, hb.2]
+
+-- 3. Multi-step trace induction: over ANY trace without an authorized RELEASE (ev in 1..5), QUARANTINED(4) never escapes!
 def svcTrace : List (Int × Int × Int) -> Int -> Int
   | [], st => st
   | (ev, r, b) :: rest, st => svcTrace rest (os_boot_sm_sm_init_svc_next_typed st ev r b)
@@ -60,43 +72,44 @@ theorem init_quarantined_trace_absorbing (tr : List (Int × Int × Int))
       rcases t with ⟨ev, r, b⟩
       simp only [svcTrace]
       have ht := hvalid (ev, r, b) (List.mem_cons_self ..)
-      rw [init_quarantined_absorbing ev r b ⟨ht.1, ht.2.1⟩ ⟨ht.2.2.1, ht.2.2.2.1⟩ ⟨ht.2.2.2.2.1, ht.2.2.2.2.2⟩]
+      rw [init_quarantined_absorbing_without_release ev r b ⟨ht.1, ht.2.1⟩ ⟨ht.2.2.1, ht.2.2.2.1⟩ ⟨ht.2.2.2.2.1, ht.2.2.2.2.2⟩]
       exact ih (fun x hx => hvalid x (List.mem_cons_of_mem (ev, r, b) hx))
 
--- 3. Crash (ev = 3) from STARTING(1) or READY(2) with exhausted restart budget (r >= b) quarantines strictly to 4!
+-- 4. Crash (ev = 3) from STARTING(1) or READY(2) with exhausted budget (r >= b) quarantines strictly to 4!
 theorem init_crash_exhausted_quarantines (st r b : Int)
     (hst : st = 1 \/ st = 2) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) (hexh : r >= b) :
     os_boot_sm_sm_init_svc_next_typed st 3 r b = 4 := by
   unfold os_boot_sm_sm_init_svc_next_typed
-  have hsb : 0 <= st /\ st <= 4 := by omega
+  have hsb : 0 <= st /\ st <= 6 := by omega
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   rcases hst with rfl | rfl <;> simp [hr.1, hr.2, hb.1, hb.2, show r >= b from hexh]
 
--- 4. Crash with remaining budget (r < b) transitions cleanly back to STOPPED (0) for supervised restart.
-theorem init_crash_with_budget_stops (st r b : Int)
+-- 5. Crash with remaining budget (r < b) transitions to BACKOFF (3) matching live lib/os_init.aln & Root 16/17!
+theorem init_crash_with_budget_backoff (st r b : Int)
     (hst : st = 1 \/ st = 2) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) (hrem : r < b) :
-    os_boot_sm_sm_init_svc_next_typed st 3 r b = 0 := by
+    os_boot_sm_sm_init_svc_next_typed st 3 r b = 3 := by
   unfold os_boot_sm_sm_init_svc_next_typed
-  have hsb : 0 <= st /\ st <= 4 := by omega
+  have hsb : 0 <= st /\ st <= 6 := by omega
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   have hng : ¬ (r >= b) := by omega
   rcases hst with rfl | rfl <;> simp [hr.1, hr.2, hb.1, hb.2, hng]
 
--- 5. Clean lifecycle: STOPPED(0) -launch-> STARTING(1) -ready-> READY(2) -stop-> STOPPING(3) -stopped-> STOPPED(0).
+-- 6. Clean live lifecycle: STOPPED(0)->STARTING(1)->READY(2)->STOPPING(6)->STOPPED(0), plus BACKOFF(3)->STARTING(1).
 theorem init_clean_lifecycle (r b : Int) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) :
     os_boot_sm_sm_init_svc_next_typed 0 1 r b = 1 /\
     os_boot_sm_sm_init_svc_next_typed 1 2 r b = 2 /\
-    os_boot_sm_sm_init_svc_next_typed 2 4 r b = 3 /\
-    os_boot_sm_sm_init_svc_next_typed 3 5 r b = 0 := by
+    os_boot_sm_sm_init_svc_next_typed 2 4 r b = 6 /\
+    os_boot_sm_sm_init_svc_next_typed 6 5 r b = 0 /\
+    os_boot_sm_sm_init_svc_next_typed 3 1 r b = 1 := by
   unfold os_boot_sm_sm_init_svc_next_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [hr.1, hr.2, hb.1, hb.2]
 
--- 6. Health-set monotonicity: ANY critical service exit (exits >= 1) invalidates confirmation immediately!
+-- 7. Health-set snapshot (Root 8 bounds 1..4096): ANY exit since ready-since (ex >= 1) invalidates confirmation!
 theorem init_health_refuses_any_exit (nc nr ex now rs setl : Int)
-    (hnc : 1 <= nc /\ nc <= 1024) (hnr : 0 <= nr /\ nr <= 1024)
-    (hex : 1 <= ex /\ ex <= SM_MAX_ID) (hnow : 0 <= now /\ now <= SM_MAX_ID)
-    (hrs : 0 <= rs /\ rs <= SM_MAX_ID) (hs : 0 <= setl /\ setl <= SM_MAX_ID) :
+    (hnc : 1 <= nc /\ nc <= 4096) (hnr : 0 <= nr /\ nr <= 4096)
+    (hex : 1 <= ex /\ ex <= 65535) (hnow : 1 <= now /\ now <= SM_MAX_ID)
+    (hrs : 1 <= rs /\ rs <= SM_MAX_ID) (hs : 0 <= setl /\ setl <= 4294967295) :
     os_boot_sm_sm_init_health_ok_typed nc nr ex now rs setl = 0 := by
   unfold os_boot_sm_sm_init_health_ok_typed SM_MAX_ID at *
   rw [aFxSubInt_eq (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)]
@@ -104,22 +117,22 @@ theorem init_health_refuses_any_exit (nc nr ex now rs setl : Int)
   have hne : ex ≠ 0 := by omega
   simp [hne]
 
--- 7. Health-set requires ALL critical services ready (nr < nc => 0).
+-- 8. Health-set requires ALL critical services ready (nr != nc => 0).
 theorem init_health_refuses_incomplete_ready (nc nr ex now rs setl : Int)
-    (hnc : 1 <= nc /\ nc <= 1024) (hnr : 0 <= nr /\ nr <= 1024) (hmiss : nr ≠ nc)
-    (hex : 0 <= ex /\ ex <= SM_MAX_ID) (hnow : 0 <= now /\ now <= SM_MAX_ID)
-    (hrs : 0 <= rs /\ rs <= SM_MAX_ID) (hs : 0 <= setl /\ setl <= SM_MAX_ID) :
+    (hnc : 1 <= nc /\ nc <= 4096) (hnr : 0 <= nr /\ nr <= 4096) (hmiss : nr ≠ nc)
+    (hex : 0 <= ex /\ ex <= 65535) (hnow : 1 <= now /\ now <= SM_MAX_ID)
+    (hrs : 1 <= rs /\ rs <= SM_MAX_ID) (hs : 0 <= setl /\ setl <= 4294967295) :
     os_boot_sm_sm_init_health_ok_typed nc nr ex now rs setl = 0 := by
   unfold os_boot_sm_sm_init_health_ok_typed SM_MAX_ID at *
   rw [aFxSubInt_eq (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)]
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [hmiss]
 
--- 8. Health-set requires settled dwell window (now - rs < setl => 0).
+-- 9. Health-set requires settled dwell window (now - rs < setl => 0).
 theorem init_health_refuses_unsettled (nc nr ex now rs setl : Int)
-    (hnc : 1 <= nc /\ nc <= 1024) (hnr : 0 <= nr /\ nr <= 1024)
-    (hex : 0 <= ex /\ ex <= SM_MAX_ID) (hnow : 0 <= now /\ now <= SM_MAX_ID)
-    (hrs : 0 <= rs /\ rs <= SM_MAX_ID) (hs : 0 <= setl /\ setl <= SM_MAX_ID)
+    (hnc : 1 <= nc /\ nc <= 4096) (hnr : 0 <= nr /\ nr <= 4096)
+    (hex : 0 <= ex /\ ex <= 65535) (hnow : 1 <= now /\ now <= SM_MAX_ID)
+    (hrs : 1 <= rs /\ rs <= SM_MAX_ID) (hs : 0 <= setl /\ setl <= 4294967295)
     (hshort : now - rs < setl) :
     os_boot_sm_sm_init_health_ok_typed nc nr ex now rs setl = 0 := by
   unfold os_boot_sm_sm_init_health_ok_typed SM_MAX_ID at *
@@ -128,28 +141,30 @@ theorem init_health_refuses_unsettled (nc nr ex now rs setl : Int)
   have hng : ¬ (now - rs >= setl) := by omega
   simp [hng]
 
--- 9. X19-M13 companion publication cut: ZERO launch before companion publication completes (pub = 0)!
-theorem init_x19_m13_blocks_unpublished (ret st : Int) (hr : 0 <= ret /\ ret <= 1) (hs : 0 <= st /\ st <= 4) :
-    os_boot_sm_sm_init_launch_cut_ok_typed 0 ret st = 0 := by
+-- 10. X19-M13 hydration runnable-publication cut subguard: blocks unpublished companions, retired PrepSlot, or wrong state!
+theorem init_x19_m13_blocks_unpublished (im ret st : Int)
+    (hi : 0 <= im /\ im <= 1) (hr : 0 <= ret /\ ret <= 1) (hs : 0 <= st /\ st <= 6) :
+    os_boot_sm_sm_init_launch_cut_ok_typed im 0 ret st = 0 := by
   unfold os_boot_sm_sm_init_launch_cut_ok_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp
 
--- 10. X19-M13 PrepSlot retirement: ZERO launch after PrepSlot is retired (ret = 1)!
-theorem init_x19_m13_blocks_retired_slot (pub st : Int) (hp : 0 <= pub /\ pub <= 1) (hs : 0 <= st /\ st <= 4) :
-    os_boot_sm_sm_init_launch_cut_ok_typed pub 1 st = 0 := by
+theorem init_x19_m13_blocks_retired_slot (im pub st : Int)
+    (hi : 0 <= im /\ im <= 1) (hp : 0 <= pub /\ pub <= 1) (hs : 0 <= st /\ st <= 6) :
+    os_boot_sm_sm_init_launch_cut_ok_typed im pub 1 st = 0 := by
   unfold os_boot_sm_sm_init_launch_cut_ok_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp
 
--- 11. QUARANTINED (4) service can NEVER pass the launch cut!
-theorem init_launch_cut_blocks_quarantined (pub ret : Int) (hp : 0 <= pub /\ pub <= 1) (hr : 0 <= ret /\ ret <= 1) :
-    os_boot_sm_sm_init_launch_cut_ok_typed pub ret 4 = 0 := by
+theorem init_x19_m13_blocks_quarantined_or_mismatched (pub ret : Int)
+    (hp : 0 <= pub /\ pub <= 1) (hr : 0 <= ret /\ ret <= 1) :
+    os_boot_sm_sm_init_launch_cut_ok_typed 1 pub ret 4 = 0 /\
+    os_boot_sm_sm_init_launch_cut_ok_typed 0 pub ret 1 = 0 := by
   unfold os_boot_sm_sm_init_launch_cut_ok_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp
 
--- 12. Kahn DAG start-plan soundness: non-zero in-degree node can NEVER be emitted!
+-- 11. Kahn emission guard: non-zero in-degree node can NEVER be emitted!
 theorem init_kahn_refuses_nonzero_indeg (rem deg : Int)
     (hrem : 1 <= rem /\ rem <= 65535) (hdeg : 1 <= deg /\ deg <= 65535) :
     os_boot_sm_sm_init_kahn_step_ok_typed rem deg = 0 := by
@@ -158,7 +173,7 @@ theorem init_kahn_refuses_nonzero_indeg (rem deg : Int)
   have hne : deg ≠ 0 := by omega
   simp [hne]
 
--- 13. Kahn DAG well-founded termination measure: every legal emission strictly decreases rem by 1 (and stays >= 0)!
+-- 12. Kahn scalar countdown measure: every legal emission strictly decreases rem by 1 (and stays >= 0)!
 theorem init_kahn_step_strict_decrease (rem : Int) (hrem : 1 <= rem /\ rem <= 65535) :
     os_boot_sm_sm_init_kahn_next_rem_typed rem 0 = rem - 1 /\
     0 <= os_boot_sm_sm_init_kahn_next_rem_typed rem 0 /\
@@ -175,7 +190,7 @@ theorem init_kahn_step_strict_decrease (rem : Int) (hrem : 1 <= rem /\ rem <= 65
   rw [hnext]
   omega
 
--- 14. Multi-step induction: k legal Kahn emissions from rem = k reach 0 in exactly k steps!
+-- 13. Multi-step induction: k legal scalar emissions from rem = k reach 0 in exactly k steps!
 def kahnRun : Nat -> Int -> Int
   | 0, rem => rem
   | n + 1, rem => kahnRun n (os_boot_sm_sm_init_kahn_next_rem_typed rem 0)
@@ -195,17 +210,18 @@ theorem init_kahn_terminates_exact : ∀ (k : Nat), k <= 65535 ->
       rw [heq]
       exact ih (by omega)
 
-#print axioms init_quarantined_absorbing
+#print axioms init_quarantined_absorbing_without_release
+#print axioms init_quarantined_authorized_release
 #print axioms init_quarantined_trace_absorbing
 #print axioms init_crash_exhausted_quarantines
-#print axioms init_crash_with_budget_stops
+#print axioms init_crash_with_budget_backoff
 #print axioms init_clean_lifecycle
 #print axioms init_health_refuses_any_exit
 #print axioms init_health_refuses_incomplete_ready
 #print axioms init_health_refuses_unsettled
 #print axioms init_x19_m13_blocks_unpublished
 #print axioms init_x19_m13_blocks_retired_slot
-#print axioms init_launch_cut_blocks_quarantined
+#print axioms init_x19_m13_blocks_quarantined_or_mismatched
 #print axioms init_kahn_refuses_nonzero_indeg
 #print axioms init_kahn_step_strict_decrease
 #print axioms init_kahn_terminates_exact

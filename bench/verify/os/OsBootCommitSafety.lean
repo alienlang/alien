@@ -95,12 +95,13 @@ theorem com_c3_trace_irreversible (ds : List Int) (hvalid : ∀ d ∈ ds, 0 <= d
       rw [com_c3_latch_sticky d hd]
       exact ih (fun x hx => hvalid x (List.mem_cons_of_mem d hx))
 
--- 8. C2 confirmation requires PENDING(1) slot, tries >= 1, health == 1, unfrozen BCB, and wdt_rem >= needed_ms.
+-- 8. C2 confirmation subguard requires PENDING(1) slot (including tries = 0 on the final post-decrement attempt!),
+--    health == 1, unfrozen BCB, and wdt_rem >= needed_ms.
 theorem com_c2_admit_sound (st tr hok frz wdt need : Int)
     (hin : 0 <= st /\ st <= 3 /\ 0 <= tr /\ tr <= 7 /\ 0 <= hok /\ hok <= 1 /\
            0 <= frz /\ frz <= 1 /\ 0 <= wdt /\ wdt <= SM_MAX_ID /\ 1 <= need /\ need <= SM_MAX_ID)
     (hadmit : os_boot_sm_sm_com_c2_confirm_ok_typed st tr hok frz wdt need = 1) :
-    st = 1 /\ tr >= 1 /\ hok = 1 /\ frz = 0 /\ wdt >= need := by
+    st = 1 /\ hok = 1 /\ frz = 0 /\ wdt >= need := by
   unfold os_boot_sm_sm_com_c2_confirm_ok_typed SM_MAX_ID at *
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)] at hadmit
   split at hadmit
@@ -108,6 +109,17 @@ theorem com_c2_admit_sound (st tr hok frz wdt need : Int)
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
       omega
   . omega
+
+-- 8b. C2 explicitly permits confirming the final post-decrement attempt (PENDING, tries = 0)!
+theorem com_c2_allows_final_try_zero (wdt need : Int)
+    (hw : 1 <= wdt /\ wdt <= SM_MAX_ID) (hn : 1 <= need /\ need <= wdt) :
+    os_boot_sm_sm_com_c2_confirm_ok_typed 1 0 1 0 wdt need = 1 := by
+  unfold os_boot_sm_sm_com_c2_confirm_ok_typed SM_MAX_ID at *
+  repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
+  have h1 : 0 <= wdt := by omega
+  have h2 : need <= 4503599627370495 := by omega
+  have h3 : wdt >= need := by omega
+  simp [h1, hw.2, hn.1, h2, h3]
 
 -- 9. C2 confirmation refuses any non-PENDING slot or exhausted tries or frozen BCB or insufficient watchdog margin.
 theorem com_c2_refuses_frozen (st tr hok wdt need : Int)
@@ -194,6 +206,7 @@ theorem com_prec_normative_chain :
 #print axioms com_c3_latch_sets
 #print axioms com_c3_trace_irreversible
 #print axioms com_c2_admit_sound
+#print axioms com_c2_allows_final_try_zero
 #print axioms com_c2_refuses_frozen
 #print axioms com_c2_refuses_short_watchdog
 #print axioms com_c6_ram_allowed_even_frozen
