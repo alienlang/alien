@@ -1,16 +1,18 @@
-;;; lib/os_whole_access.aln -- Whole-OS Composed Proven Access: the cross-subsystem composition layer
+;;; lib/os_whole_access.aln -- Whole-OS Composed Proven Access (V1 AOSW1 + V2 AOSW2): the 7-subsystem composition layer
 ;;;
-;;; 100% pure (--caps none --strict-types), zero heap allocation in the 20 decision roots. Every root composes the
-;;; five landed AlienOS decision kernels (AlienFS os_access, AlienNet os_net_access, Desktop os_ui_access, HW-HAL
-;;; os_dev_access, Boot os_boot_access) by calling their exported roots, never by restating them, and uses only the
+;;; 100% pure (--caps none --strict-types), zero heap allocation in the 33 decision roots (Roots 1..20 V1 +
+;;; Roots 21..33 V2). Every root composes the seven landed AlienOS decision kernels (AlienFS os_access, AlienNet
+;;; os_net_access, Desktop os_ui_access, HW-HAL os_dev_access, Boot os_boot_access, Wireless os_net_wl_access,
+;;; AlienKey Vault os_vault_access) by calling their exported roots, never by restating them, and uses only the
 ;;; binding-aware operator allowlist (fx= fx< fx<= fx> fx>= fxand fxshr fx-, let/let*, and/or/not/if/cond, integer
-;;; literals). build/alien-lean extracts the 20 roots and their transitive callees into
-;;; bench/verify/os/OsWholeSystemExtracted.lean, where OsWholeSystemSafety.lean proves W1..W6.
-;;; Specification: docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md (Sections 4.1 to 4.10, Appendices A and C).
+;;; literals). build/alien-lean extracts the 33 roots and their transitive callees into
+;;; bench/verify/os/OsWholeSystemExtracted.lean, where OsWholeSystemSafety.lean proves W1..W6 and
+;;; OsWholeSystemSafetyV2.lean proves W5-V2 bridges and W7..W9.
+;;; Specifications: docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md (V1) and docs/ALIEN-OS-WHOLE-ACCESS-V2-DESIGN.md (V2).
 
 (module os_whole_access
   (export
-    ;; Closed encodings (Section 4.2)
+    ;; Closed encodings (V1 Section 4.2, strictly preserved)
     WC-PATH-RENDER WC-PATH-CLIPBOARD WC-PATH-NET WC-PATH-AI WC-PATH-LOOPBACK
     WC-SUB-FS WC-SUB-NET WC-SUB-UI WC-SUB-DEV
     WC-HELD-FS-SPACE WC-HELD-FS-VIEW WC-HELD-FS-OBJECT
@@ -21,12 +23,30 @@
     WC-OP-BOOT-POLICY WC-OP-KS-PRIV WC-OP-NET-ADMIN WC-OP-NET-DIAL WC-OP-UI-SECURE-LAYER
     WC-OP-DEV-MMIO WC-OP-DEV-DMA WC-OP-DEV-FLASH-WRITE WC-OP-FS-FOREIGN
     WC-ROOT-COUNT
-    ;; The 20 mechanically extracted roots (Sections 4.3 to 4.7)
+    ;; V2 Closed encodings (AOSW2 Section 4.1)
+    WC-ROOT-COUNT-V2 WC-PATH-VAULT-BLIND WC-SUB-WL WC-SUB-VLT WC-SUB-V2-MAX
+    WC-HELD-WL-RADIO WC-HELD-WL-SCAN WC-HELD-WL-BLE-ATT
+    WC-HELD-VAULT-SECRET WC-HELD-VLT-UI WC-HELD-VLT-LEASE
+    WC-HELD-V2-MAX WC-HELD-V2-PRIV
+    WC-HELD-MASK-FS WC-HELD-MASK-NET WC-HELD-MASK-UI WC-HELD-MASK-DEV WC-HELD-MASK-KS
+    WC-HELD-MASK-WL WC-HELD-MASK-VLT
+    WC-HELD-WL-DRV-FORBID WC-HELD-VLT-SPC-FORBID WC-HELD-VLT-UI-FORBID WC-HELD-VLT-OS-FORBID
+    WC-DOM-VAULTD WC-DOM-VAULT-UI WC-VLT-SPACE-ID WC-VLT-SPACE-CLS WC-VLT-SPACE-SINK-MASK
+    ;; V2 Tier-profile maps and pure scalar helpers (AOSW2 Section 4.2)
+    os-wc-tier-wl-profile os-wc-tier-vlt-profile os-wc-held-v2-valid-p
+    os-wc-blind-agent-dom-p os-wc-blind-target-ok os-wc-v2-path-sink
+    ;; The 20 V1 mechanically extracted roots (Sections 4.3 to 4.7)
     os-wc-path-sink os-wc-flow-transfer-ok os-wc-render-ok os-wc-consent-mint-ok os-wc-consent-export-ok
     os-wc-coherent-p os-wc-epoch-step-ok os-wc-epoch-revokes-p os-wc-launch-record-ok
     os-wc-supervisor-p os-wc-held-gate-p os-wc-policy-update-ok os-wc-ks-priv-ok
     os-wc-dma-map-ok os-wc-flash-write-ok
     os-wc-kind-bit os-wc-fs-within-p os-wc-net-within-p os-wc-ui-within-p os-wc-dev-within-p
+    ;; The 13 V2 mechanically extracted roots (Roots 21..33, AOSW2 Section 4.3)
+    os-wc-wl-driver-containment-ok os-wc-wl-tx-route-ok os-wc-wl-scan-gate-ok
+    os-wc-wl-wpan-gate-ok os-wc-wl-wwan-gate-ok os-wc-wl-ble-att-gate-ok
+    os-wc-vault-space-isolation-ok os-wc-vault-blind-lease-ok os-wc-vault-blind-commit-ok
+    os-wc-vault-ui-reveal-ok os-wc-vault-os-cred-ok
+    os-wc-v2-ext-coherent-p os-wc-v2-ext-epoch-revokes-p
     ;; Typed adapters (Section 4.9)
     os-wc-check-transfer os-wc-check-delegation os-wc-require)
 
@@ -36,6 +56,8 @@
   (import os_ui_access :as ui)
   (import os_dev_access :as dev)
   (import os_boot_access :as ba)
+  (import os_net_wl_access :as wl)
+  (import os_vault_access :as vlt)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Closed encodings (Section 4.2)
@@ -575,6 +597,449 @@
          (fx= cap-class ceil-class) (os-wc-sub-p cap-ops ceil-ops)
          (fx>= cap-off ceil-off) (fx<= (fx- cap-off ceil-off) ceil-len)
          (fx<= cap-len (fx- ceil-len (fx- cap-off ceil-off)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6B. V2 Closed Encodings, Tier Maps & Roots 21..33 (AOSW2 Sections 4.1 to 4.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Total mechanically extracted roots in V2 (Roots 1..20 V1 + Roots 21..33 V2).
+  (def WC-ROOT-COUNT-V2 () -> i64 33)
+  ;; Enumerated vault declassification path 6 (blind injection only; never raw AlienFS egress).
+  (def WC-PATH-VAULT-BLIND () -> i64 6)
+  ;; V2 participant subsystem bit 4: Wireless.
+  (def WC-SUB-WL () -> i64 16)
+  ;; V2 participant subsystem bit 5: AlienKey Vault.
+  (def WC-SUB-VLT () -> i64 32)
+  ;; Largest valid 6-bit V2 participant mask (0..63).
+  (def WC-SUB-V2-MAX () -> i64 63)
+  ;; Held-authority bit 18: wireless radio driver (privileged).
+  (def WC-HELD-WL-RADIO () -> i64 262144)
+  ;; Held-authority bit 19: wireless scan permit holder.
+  (def WC-HELD-WL-SCAN () -> i64 524288)
+  ;; Held-authority bit 20: BLE ATT client cap.
+  (def WC-HELD-WL-BLE-ATT () -> i64 1048576)
+  ;; Held-authority bit 21: AlienKey vaultd secret-store authority (dom 18 only, privileged).
+  (def WC-HELD-VAULT-SECRET () -> i64 2097152)
+  ;; Held-authority bit 22: AlienKey Vault UI authority (dom 19 only, privileged).
+  (def WC-HELD-VLT-UI () -> i64 4194304)
+  ;; Held-authority bit 23: blind VaultAuthLease agent handle.
+  (def WC-HELD-VLT-LEASE () -> i64 8388608)
+  ;; Largest valid 24-bit V2 held-authority mask (2^24 - 1).
+  (def WC-HELD-V2-MAX () -> i64 16777215)
+  ;; V2 privileged bits no unprivileged app/agent may hold (V1 PRIV + WL-RADIO + VAULT-SECRET + VLT-UI).
+  (def WC-HELD-V2-PRIV () -> i64 6746144)
+  ;; Subsystem mask: AlienFS bits 0..2.
+  (def WC-HELD-MASK-FS () -> i64 7)
+  ;; Subsystem mask: AlienNet bits 3..5.
+  (def WC-HELD-MASK-NET () -> i64 56)
+  ;; Subsystem mask: Desktop UI bits 6..11.
+  (def WC-HELD-MASK-UI () -> i64 4032)
+  ;; Subsystem mask: HW-HAL device bits 12..15.
+  (def WC-HELD-MASK-DEV () -> i64 61440)
+  ;; Subsystem mask: Keystore bits 16..17.
+  (def WC-HELD-MASK-KS () -> i64 196608)
+  ;; Subsystem mask: Wireless bits 18..20.
+  (def WC-HELD-MASK-WL () -> i64 1835008)
+  ;; Subsystem mask: Vault bits 21..23.
+  (def WC-HELD-MASK-VLT () -> i64 14680064)
+  ;; Forbidden held bits for wireless drivers (complement of DEV | WL-RADIO in 0..16777215).
+  (def WC-HELD-WL-DRV-FORBID () -> i64 16453631)
+  ;; Forbidden held bits for vaultd Space 4 access (complement of FS | KS-USE | VAULT-SECRET in 0..16777215).
+  (def WC-HELD-VLT-SPC-FORBID () -> i64 14614520)
+  ;; Forbidden held bits for alien-key UI (complement of UI | VLT-UI in 0..16777215).
+  (def WC-HELD-VLT-UI-FORBID () -> i64 12578879)
+  ;; Forbidden held bits for OS-internal credential consumption (WL-RADIO | VLT-UI | VLT-LEASE).
+  (def WC-HELD-VLT-OS-FORBID () -> i64 12845056)
+  ;; Reserved domain ID of vaultd.
+  (def WC-DOM-VAULTD () -> i64 18)
+  ;; Reserved domain ID of alien-key trusted UI.
+  (def WC-DOM-VAULT-UI () -> i64 19)
+  ;; Reserved AlienFS Space ID of user_vault.
+  (def WC-VLT-SPACE-ID () -> i64 4)
+  ;; Mandatory confidentiality class of user_vault (CLS-SENSITIVE).
+  (def WC-VLT-SPACE-CLS () -> i64 3)
+  ;; Mandatory sink mask of user_vault (SINK-LOCAL only).
+  (def WC-VLT-SPACE-SINK-MASK () -> i64 1)
+
+  ;; Pure scalar map from canonical Whole-OS tier (0..11) to Wireless profile ID (0..5), or -1 if invalid.
+  (def os-wc-tier-wl-profile ((tier i64)) -> i64
+    (cond
+      ((or (fx= tier 0) (fx= tier 7)) 0)
+      ((or (fx= tier 1) (fx= tier 2) (fx= tier 9)) 1)
+      ((fx= tier 3) 2)
+      ((or (fx= tier 4) (fx= tier 10) (fx= tier 11)) 3)
+      ((or (fx= tier 5) (fx= tier 8)) 4)
+      ((fx= tier 6) 5)
+      (t -1)))
+
+  ;; Pure scalar map from canonical Whole-OS tier (0..11) to AlienKey Vault profile ID (0..11), or -1 if invalid.
+  (def os-wc-tier-vlt-profile ((tier i64)) -> i64
+    (if (and (fx>= tier 0) (fx<= tier 11)) tier -1))
+
+  ;; True iff held-v2 is a valid 24-bit extended held-authority mask (0..16777215).
+  (def os-wc-held-v2-valid-p ((held-v2 i64)) -> bool
+    (and (fx>= held-v2 0) (fx<= held-v2 16777215)))
+
+  ;; True iff dom lies in the blind AI agent range (4, 6..13) U (64..1048575), excluding system/TCB/browser doms.
+  (def os-wc-blind-agent-dom-p ((dom i64)) -> bool
+    (and (or (and (fx>= dom 4) (fx<= dom 13))
+             (and (fx>= dom 64) (fx<= dom 1048575)))
+         (not (fx= dom 5))))
+
+  ;; Mode-bound target sink check for blind credential publication (modes 1..3 -> Browser 5, 4 -> Net 17,
+  ;; mode 5 -> certified trusted non-agent app domain with target-untrusted=0, target-sink-certified=1, zero VLT-LEASE/V2-PRIV).
+  (def os-wc-blind-target-ok ((lease-mode i64) (target-dom i64) (target-held-v2 i64)
+                              (target-untrusted i64) (target-sink-certified i64) (agent-dom i64)) -> bool
+    (and (fx>= lease-mode 1) (fx<= lease-mode 5)
+         (cond
+           ((or (fx= lease-mode 1) (fx= lease-mode 2) (fx= lease-mode 3)) (fx= target-dom 5))
+           ((fx= lease-mode 4) (fx= target-dom 17))
+           (t
+            (and (os-wc-blind-agent-dom-p target-dom)
+                 (not (fx= target-dom agent-dom))
+                 (fx= target-untrusted 0)
+                 (fx= target-sink-certified 1)
+                 (os-wc-held-v2-valid-p target-held-v2)
+                 (fx= (fxand target-held-v2 8388608) 0)
+                 (fx= (fxand target-held-v2 6746144) 0))))))
+
+  ;; V2 path-to-sink map: path 6 (WC-PATH-VAULT-BLIND) maps to 0 (never AlienFS raw egress); 1..5 delegate to V1.
+  (def os-wc-v2-path-sink ((path i64)) -> i64
+    (if (fx= path 6) 0 (os-wc-path-sink path)))
+
+  ;; Root 21: Wireless radio driver containment across all 7 subsystems (positive HW-HAL driver range 33..48 excluding dom 43;
+  ;; HW-HAL DEV + WL-RADIO only; zero FS/Net/UI/KS/Vault).
+  (def os-wc-wl-driver-containment-ok ((dom-id i64) (held-v2 i64) (net-recv-ok i64) (single-iso-grp i64)) -> bool
+    (and (os-wc-held-v2-valid-p held-v2)
+         (fx>= dom-id 33) (fx<= dom-id 48)
+         (not (fx= dom-id 43))
+         (fx= (fxand held-v2 262144) 262144)
+         (fx= (fxand held-v2 16453631) 0)
+         (wl/os-wl-driver-role-ok dom-id 0 0 0 net-recv-ok single-iso-grp)))
+
+  ;; Root 22: Wireless tier-bound TX emission cut + global RF-kill on all phases + internally derived OWE/WWAN route confinement.
+  (def os-wc-wl-tx-route-ok ((tier i64) (wl-flags i64) (req-wl-bit i64) (caller-dom i64) (held-v2 i64)
+                             (net-recv-ok i64) (single-iso-grp i64) (global-rfkill i64) (radio-state i64)
+                             (quarantined i64) (term-latch i64) (tx-phase i64) (cmd-class i64)
+                             (fw-qualified i64) (reset-inc i64) (live-reset-inc i64) (att i64) (live-att i64)
+                             (rf-ep i64) (live-rf-ep i64) (link-gen i64) (live-link-gen i64) (link-up i64)
+                             (scan-permit-ok i64) (uses-entropy i64) (ent-restore-match i64)
+                             (ent-reseed-match i64) (len-ok i64) (link-auth-mode i64) (live-link-auth-mode i64)
+                             (dir-inbound-new i64) (req-zone i64) (req-tls-mode i64)) -> bool
+    (let* ((wl-prof (os-wc-tier-wl-profile tier))
+           (ri-eq (if (fx= reset-inc live-reset-inc) 1 0))
+           (att-eq (if (fx= att live-att) 1 0))
+           (rf-eq (if (fx= rf-ep live-rf-ep) 1 0))
+           (lg-eq (if (fx= link-gen live-link-gen) 1 0))
+           (ifc-wwan (if (fx= req-wl-bit 8) 1 0))
+           (ifc-owe (if (and (fx= req-wl-bit 1) (fx= live-link-auth-mode 2)) 1 0)))
+      (and (wl/os-wl-profile-matrix-ok wl-prof wl-flags)
+           (or (fx= req-wl-bit 1) (fx= req-wl-bit 2) (fx= req-wl-bit 4) (fx= req-wl-bit 8))
+           (fx= (fxand wl-flags req-wl-bit) req-wl-bit)
+           (os-wc-wl-driver-containment-ok caller-dom held-v2 net-recv-ok single-iso-grp)
+           (wl/os-wl-flag-p global-rfkill)
+           (fx= global-rfkill 0)
+           (or (fx= tx-phase 0) (wl/os-wl-rfkill-clear-p global-rfkill radio-state quarantined term-latch))
+           (wl/os-wl-valid-id-p live-reset-inc)
+           (wl/os-wl-valid-id-p live-att)
+           (wl/os-wl-valid-id-p live-rf-ep)
+           (wl/os-wl-valid-id-p live-link-gen)
+           (wl/os-wl-tx-emit-ok tx-phase cmd-class radio-state fw-qualified ri-eq att-eq rf-eq lg-eq link-up
+                                scan-permit-ok uses-entropy ent-restore-match ent-reseed-match len-ok
+                                term-latch quarantined)
+           (cond
+             ((and (fx= tx-phase 2) (fx= req-wl-bit 1))
+              (and (or (fx= link-auth-mode 1) (fx= link-auth-mode 2))
+                   (or (fx= live-link-auth-mode 1) (fx= live-link-auth-mode 2))
+                   (fx= link-auth-mode live-link-auth-mode)
+                   (wl/os-wl-route-ifc-ok ifc-owe ifc-wwan dir-inbound-new req-zone req-tls-mode)))
+             ((fx= tx-phase 2)
+              (and (fx= link-auth-mode 0) (fx= live-link-auth-mode 0)
+                   (wl/os-wl-route-ifc-ok ifc-owe ifc-wwan dir-inbound-new req-zone req-tls-mode)))
+             (t (and (fx= link-auth-mode 0) (fx= live-link-auth-mode 0)))))))
+
+  ;; Root 23: Wireless tier-bound scan admission gate composing os-wl-scan-admit-ok with WL-SCAN & zero Vault bits.
+  (def os-wc-wl-scan-gate-ok ((tier i64) (wl-flags i64) (caller-dom i64) (held-v2 i64)
+                              (radio-state i64) (term-latch i64)
+                              (boot i64) (live-boot i64) (radio i64) (live-radio i64)
+                              (att i64) (live-att i64) (pgen i64) (live-pgen i64)
+                              (sess i64) (live-sess i64) (sep i64) (live-sep i64)
+                              (rpep i64) (live-rpep i64) (dep i64) (live-dep i64)
+                              (now-ms i64) (exp-ms i64) (led-class i64) (led-hw-qual i64)
+                              (led-rb i64) (ui-ind i64) (rfkill i64) (quarantined i64)) -> bool
+    (and (wl/os-wl-profile-matrix-ok (os-wc-tier-wl-profile tier) wl-flags)
+         (fx= (fxand wl-flags 1) 1)
+         (wl/os-wl-valid-id-p caller-dom)
+         (not (fx= caller-dom 18))
+         (not (fx= caller-dom 19))
+         (os-wc-held-v2-valid-p held-v2)
+         (fx= (fxand held-v2 524288) 524288)
+         (fx= (fxand held-v2 14680064) 0)
+         (wl/os-wl-rfkill-clear-p rfkill radio-state quarantined term-latch)
+         (wl/os-wl-scan-admit-ok boot live-boot radio live-radio att live-att pgen live-pgen
+                                 sess live-sess sep live-sep rpep live-rpep dep live-dep
+                                 now-ms exp-ms led-class led-hw-qual led-rb ui-ind rfkill quarantined)))
+
+  ;; Root 24: Wireless tier-bound WPAN TX gate composing driver containment, RF-kill, att/rf-ep, and os-wl-wpan-tx-ok.
+  (def os-wc-wl-wpan-gate-ok ((tier i64) (wl-flags i64) (caller-dom i64) (held-v2 i64)
+                              (net-recv-ok i64) (single-iso-grp i64) (radio-state i64) (term-latch i64)
+                              (att i64) (live-att i64) (rf-ep i64) (live-rf-ep i64)
+                              (sec-level i64) (req-sec-level i64) (tx-fc i64) (persistent-tx-ctr-ok i64)
+                              (key-prov-ok i64) (pan-match i64) (peer-known i64) (rfkill i64) (quarantined i64)) -> bool
+    (and (wl/os-wl-profile-matrix-ok (os-wc-tier-wl-profile tier) wl-flags)
+         (fx= (fxand wl-flags 4) 4)
+         (os-wc-wl-driver-containment-ok caller-dom held-v2 net-recv-ok single-iso-grp)
+         (wl/os-wl-rfkill-clear-p rfkill radio-state quarantined term-latch)
+         (wl/os-wl-valid-id-p live-att) (fx= att live-att)
+         (wl/os-wl-valid-id-p live-rf-ep) (fx= rf-ep live-rf-ep)
+         (wl/os-wl-wpan-tx-ok sec-level req-sec-level tx-fc persistent-tx-ctr-ok key-prov-ok
+                              pan-match peer-known rfkill quarantined)))
+
+  ;; Root 25: Wireless tier-bound WWAN PDN gate composing driver containment, RF-kill, epochs, os-wl-wwan-pdn-ok & route IFC.
+  (def os-wc-wl-wwan-gate-ok ((tier i64) (wl-flags i64) (caller-dom i64) (held-v2 i64)
+                              (net-recv-ok i64) (single-iso-grp i64) (radio-state i64) (term-latch i64)
+                              (att i64) (live-att i64) (rf-ep i64) (live-rf-ep i64)
+                              (apn-match i64) (basic-connect-cid i64) (reg-state i64)
+                              (roaming-allowed i64) (roaming-consent i64) (plmn-consent-match i64)
+                              (reg-gen i64) (live-reg-gen i64) (pdn-gen i64) (live-pdn-gen i64)
+                              (pkt-family-ok i64) (bytes-used i64) (pkt-len i64) (metered-quota i64)
+                              (mtu i64) (dir-inbound-new i64) (req-zone i64) (req-tls-mode i64)
+                              (rfkill i64) (quarantined i64)) -> bool
+    (let ((rg-eq (if (fx= reg-gen live-reg-gen) 1 0))
+          (pg-eq (if (fx= pdn-gen live-pdn-gen) 1 0)))
+      (and (wl/os-wl-profile-matrix-ok (os-wc-tier-wl-profile tier) wl-flags)
+           (fx= (fxand wl-flags 8) 8)
+           (os-wc-wl-driver-containment-ok caller-dom held-v2 net-recv-ok single-iso-grp)
+           (wl/os-wl-rfkill-clear-p rfkill radio-state quarantined term-latch)
+           (wl/os-wl-valid-id-p live-att) (fx= att live-att)
+           (wl/os-wl-valid-id-p live-rf-ep) (fx= rf-ep live-rf-ep)
+           (wl/os-wl-valid-id-p live-reg-gen)
+           (wl/os-wl-valid-id-p live-pdn-gen)
+           (wl/os-wl-wwan-pdn-ok apn-match basic-connect-cid reg-state roaming-allowed roaming-consent
+                                 plmn-consent-match rg-eq pg-eq pkt-family-ok bytes-used pkt-len
+                                 metered-quota mtu rfkill quarantined)
+           (wl/os-wl-route-ifc-ok 0 1 dir-inbound-new req-zone req-tls-mode))))
+
+  ;; Root 26: Wireless tier-bound BLE ATT gate composing profile matrix, WL-BLE-ATT, zero Vault bits, epochs & os-wl-ble-att-ok.
+  (def os-wc-wl-ble-att-gate-ok ((tier i64) (wl-flags i64) (caller-dom i64) (held-v2 i64)
+                                 (radio-state i64) (term-latch i64)
+                                 (boot i64) (live-boot i64) (att i64) (live-att i64)
+                                 (rf-ep i64) (live-rf-ep i64) (dir i64) (cap-active i64) (anc-alive i64)
+                                 (conn-eq i64) (sec-gen-eq i64) (db-eq i64) (owner-eq i64) (gen-eq i64)
+                                 (slot-ep-eq i64) (req-match i64) (now-ms i64) (lease-exp i64)
+                                 (enc-link i64) (enc-key-size i64) (link-sec i64) (cap-min-sec i64)
+                                 (op-bit i64) (cap-ops i64) (svc-match i64) (mtu i64) (cap-max-mtu i64)
+                                 (bytes-used i64) (req-len i64) (byte-quota i64)
+                                 (dom-hwm i64) (dom-fhwm i64) (dom-sinks i64) (rfkill i64) (quarantined i64)) -> bool
+    (let ((boot-eq (if (fx= boot live-boot) 1 0))
+          (att-eq (if (fx= att live-att) 1 0)))
+      (and (wl/os-wl-profile-matrix-ok (os-wc-tier-wl-profile tier) wl-flags)
+           (fx= (fxand wl-flags 2) 2)
+           (wl/os-wl-valid-id-p caller-dom)
+           (not (fx= caller-dom 18))
+           (not (fx= caller-dom 19))
+           (os-wc-held-v2-valid-p held-v2)
+           (fx= (fxand held-v2 1048576) 1048576)
+           (fx= (fxand held-v2 14680064) 0)
+           (wl/os-wl-rfkill-clear-p rfkill radio-state quarantined term-latch)
+           (wl/os-wl-valid-id-p live-boot)
+           (wl/os-wl-valid-id-p live-att)
+           (wl/os-wl-valid-id-p live-rf-ep) (fx= rf-ep live-rf-ep)
+           (wl/os-wl-ble-att-ok dir cap-active anc-alive boot-eq att-eq conn-eq sec-gen-eq db-eq
+                                owner-eq gen-eq slot-ep-eq req-match now-ms lease-exp enc-link
+                                enc-key-size link-sec cap-min-sec op-bit cap-ops svc-match mtu
+                                cap-max-mtu bytes-used req-len byte-quota dom-hwm dom-fhwm dom-sinks
+                                rfkill quarantined))))
+
+  ;; Root 27: AlienKey user_vault Space 4 isolation composing vault profile matrix, vaultd-only held mask, FS ceiling & AlienFS core.
+  (def os-wc-vault-space-isolation-ok ((tier i64) (tpm-backed i64) (wasm-disclosed i64) (held-v2 i64)
+                                       (cap-kind i64) (cap-meta i64)
+                                       (cap-active i64) (obj-erased i64) (anc-alive i64)
+                                       (cap-boot i64) (live-boot i64) (cap-owner i64) (caller-dom i64)
+                                       (cap-gen i64) (caller-gen i64) (cap-obj-ep i64) (live-obj-ep i64)
+                                       (cap-slot-ep i64) (live-slot-ep i64) (cap-space i64) (target-space i64)
+                                       (cap-obj-id i64) (target-obj-id i64) (cap-grantor i64)
+                                       (cap-pol-ep i64) (obj-pol-ep i64) (cap-ops i64) (cap-types i64)
+                                       (cap-sinks i64) (cap-flags i64) (cap-max-cls i64)
+                                       (conf-cls i64) (sealed i64) (new-cls i64) (new-sealed i64)
+                                       (old-sinks i64) (new-sinks i64) (old-foreign i64) (new-foreign i64)
+                                       (space-min-cls i64) (dom-hwm i64) (dom-fhwm i64) (dom-sinks-ceil i64)
+                                       (obj-owner i64) (obj-type i64) (scope-ok i64) (req-op i64)
+                                       (now-ms i64) (lease-exp i64)) -> bool
+    (and (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (fx= target-space 4)
+         (fx= cap-space 4)
+         (fx= caller-dom 18)
+         (fx= obj-owner 18)
+         (os-wc-held-v2-valid-p held-v2)
+         (fx= (fxand held-v2 2097152) 2097152)
+         (fx= (fxand held-v2 14614520) 0)
+         (fx= space-min-cls 3)
+         (fx= conf-cls 3)
+         (fx= new-cls 3)
+         (fx= cap-sinks 1)
+         (fx= old-sinks 1)
+         (fx= new-sinks 1)
+         (fx= dom-sinks-ceil 1)
+         (fx= cap-meta 0)
+         (os-wc-fs-within-p cap-kind cap-space cap-ops cap-types cap-sinks cap-meta cap-max-cls
+                            4 1 63 4095 1 0 3)
+         (acc/os-acc-fs-allowed-core cap-active obj-erased anc-alive cap-boot live-boot cap-owner caller-dom
+                                     cap-gen caller-gen cap-obj-ep live-obj-ep cap-slot-ep live-slot-ep
+                                     cap-space target-space cap-obj-id target-obj-id cap-grantor
+                                     cap-pol-ep obj-pol-ep cap-ops cap-types cap-sinks cap-flags cap-max-cls
+                                     conf-cls sealed new-cls new-sealed old-sinks new-sinks old-foreign
+                                     new-foreign space-min-cls dom-hwm dom-fhwm dom-sinks-ceil
+                                     obj-owner obj-type scope-ok req-op now-ms lease-exp)))
+
+  ;; Root 28: AlienKey blind agent lease authorization composing WC-PATH-VAULT-BLIND, unprivileged agent, unlock & os-vlt-lease-live-ok.
+  (def os-wc-vault-blind-lease-ok ((tier i64) (tpm-backed i64) (wasm-disclosed i64) (held-v2 i64) (path i64)
+                                   (boot i64) (live-boot i64) (lock-ep i64) (live-lock-ep i64)
+                                   (disp-ep i64) (live-disp-ep i64) (policy-ep i64) (live-policy-ep i64)
+                                   (lease-active i64) (agent-dom i64) (live-agent-dom i64)
+                                   (agent-gen i64) (live-agent-gen i64) (entry-id i64) (live-entry-id i64)
+                                   (policy-ver i64) (live-policy-ver i64) (lease-mode i64) (req-mode i64)
+                                   (used-cnt i64) (max-uses i64) (now-ms i64) (exp-ms i64)
+                                   (desktop-state i64) (vault-state i64) (qstate i64) (framed-ro i64)) -> bool
+    (and (fx= path 6)
+         (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (os-wc-blind-agent-dom-p agent-dom)
+         (os-wc-held-v2-valid-p held-v2)
+         (fx= (fxand held-v2 8388608) 8388608)
+         (fx= (fxand held-v2 6746144) 0)
+         (vlt/os-vlt-state-unlocked-ok boot live-boot desktop-state vault-state lock-ep live-lock-ep qstate framed-ro)
+         (vlt/os-vlt-lease-live-ok boot live-boot lock-ep live-lock-ep disp-ep live-disp-ep policy-ep live-policy-ep
+                                   lease-active agent-dom live-agent-dom agent-gen live-agent-gen
+                                   entry-id live-entry-id policy-ver live-policy-ver lease-mode req-mode
+                                   used-cnt max-uses now-ms exp-ms desktop-state vault-state qstate framed-ro)))
+
+  ;; Root 29: AlienKey Phase-3 PermitLock blind credential commit cut composing certified target sink binding & os-vlt-publish-commit-ok.
+  (def os-wc-vault-blind-commit-ok ((tier i64) (tpm-backed i64) (wasm-disclosed i64)
+                                    (held-v2 i64) (target-held-v2 i64) (target-untrusted i64) (target-sink-certified i64)
+                                    (path i64) (pub-state i64) (boot i64) (live-boot i64)
+                                    (lock-ep i64) (live-lock-ep i64) (disp-ep i64) (live-disp-ep i64)
+                                    (desktop-state i64) (vault-state i64) (qstate i64) (framed-ro i64)
+                                    (lease-revoked i64) (now-ms i64) (lease-exp-ms i64)
+                                    (agent-dom i64) (live-agent-dom i64) (agent-gen i64) (live-agent-gen i64)
+                                    (broker-gen i64) (live-broker-gen i64) (entry-id i64) (live-entry-id i64)
+                                    (policy-ver i64) (live-policy-ver i64) (policy-ep i64) (live-policy-ep i64)
+                                    (target-dom i64) (live-target-dom i64) (target-gen i64) (live-target-gen i64)
+                                    (sink-ep i64) (live-sink-ep i64) (lease-mode i64) (req-mode i64)
+                                    (totp-step-eq i64)) -> bool
+    (and (fx= path 6)
+         (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (os-wc-blind-agent-dom-p agent-dom)
+         (os-wc-held-v2-valid-p held-v2)
+         (fx= (fxand held-v2 8388608) 8388608)
+         (fx= (fxand held-v2 6746144) 0)
+         (os-wc-blind-target-ok lease-mode target-dom target-held-v2 target-untrusted target-sink-certified agent-dom)
+         (vlt/os-vlt-publish-commit-ok pub-state boot live-boot lock-ep live-lock-ep disp-ep live-disp-ep
+                                       desktop-state vault-state qstate framed-ro lease-revoked now-ms lease-exp-ms
+                                       agent-dom live-agent-dom agent-gen live-agent-gen broker-gen live-broker-gen
+                                       entry-id live-entry-id policy-ver live-policy-ver policy-ep live-policy-ep
+                                       target-dom live-target-dom target-gen live-target-gen sink-ep live-sink-ep
+                                       lease-mode req-mode totp-step-eq)))
+
+  ;; Root 30: AlienKey dom 19 trusted UI single-entry reveal composing receipt epochs inline & os-vlt-reveal-ok.
+  (def os-wc-vault-ui-reveal-ok ((tier i64) (tpm-backed i64) (wasm-disclosed i64) (held-v2 i64)
+                                 (rcpt-boot i64) (live-boot i64) (desktop-state i64) (vault-state i64)
+                                 (rcpt-lock-ep i64) (live-lock-ep i64) (rcpt-disp-ep i64) (live-disp-ep i64)
+                                 (qstate i64) (framed-ro i64) (caller-dom i64) (caller-untrusted i64)
+                                 (cred-kind i64) (totp-interval-ok i64) (rcpt-valid i64) (rcpt-unused i64)
+                                 (rcpt-consumer-dom i64) (rcpt-target-kind i64) (rcpt-op i64)
+                                 (rcpt-action-match i64) (rcpt-entry-match i64) (rcpt-decision i64)
+                                 (now-ms i64) (rcpt-exp-ms i64)) -> bool
+    (and (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (os-wc-held-v2-valid-p held-v2)
+         (fx= (fxand held-v2 4194304) 4194304)
+         (fx= (fxand held-v2 12578879) 0)
+         (vlt/os-vlt-state-unlocked-ok rcpt-boot live-boot desktop-state vault-state rcpt-lock-ep live-lock-ep qstate framed-ro)
+         (vlt/os-vlt-valid-id-p live-disp-ep)
+         (fx= rcpt-disp-ep live-disp-ep)
+         (vlt/os-vlt-reveal-ok caller-dom caller-untrusted 1 cred-kind totp-interval-ok rcpt-valid rcpt-unused
+                               rcpt-consumer-dom rcpt-target-kind rcpt-op rcpt-action-match rcpt-entry-match
+                               1 1 1 rcpt-decision now-ms rcpt-exp-ms)))
+
+  ;; Root 31: AlienKey post-unlock OS-internal credential consumption composing zero driver/UI/lease bits & os-vlt-os-cred-use-ok.
+  (def os-wc-vault-os-cred-ok ((tier i64) (tpm-backed i64) (wasm-disclosed i64) (held-v2 i64)
+                               (rcpt-boot i64) (live-boot i64) (desktop-state i64) (vault-state i64)
+                               (rcpt-lock-ep i64) (live-lock-ep i64) (rcpt-disp-ep i64) (live-disp-ep i64)
+                               (qstate i64) (framed-ro i64) (caller-dom i64) (cred-kind i64)
+                               (obj-id-match i64) (op-auth i64) (rcpt-valid i64) (rcpt-unused i64)
+                               (rcpt-consumer-dom i64) (rcpt-target-kind i64) (rcpt-op i64)
+                               (rcpt-action-match i64) (rcpt-entry-match i64) (rcpt-decision i64)
+                               (now-ms i64) (rcpt-exp-ms i64)) -> bool
+    (and (vlt/os-vlt-profile-matrix-ok (os-wc-tier-vlt-profile tier) 1 0 tpm-backed wasm-disclosed)
+         (os-wc-held-v2-valid-p held-v2)
+         (fx= (fxand held-v2 12845056) 0)
+         (vlt/os-vlt-state-unlocked-ok rcpt-boot live-boot desktop-state vault-state rcpt-lock-ep live-lock-ep qstate framed-ro)
+         (vlt/os-vlt-valid-id-p live-disp-ep)
+         (fx= rcpt-disp-ep live-disp-ep)
+         (vlt/os-vlt-os-cred-use-ok caller-dom 1 cred-kind obj-id-match op-auth rcpt-valid rcpt-unused
+                                    rcpt-consumer-dom rcpt-target-kind rcpt-op rcpt-action-match rcpt-entry-match
+                                    1 1 1 rcpt-decision now-ms rcpt-exp-ms)))
+
+  ;; Root 32: V2 Wireless + AlienKey Vault commit-point coherence (paired with V1 Root 6 for 7-subsystem coherence).
+  (def os-wc-v2-ext-coherent-p ((subs-ext i64) (caller-dom i64) (caller-gen i64)
+                                (live-boot i64) (launch-boot i64) (launch-gen i64)
+                                (wl-boot i64) (wl-radio-id i64) (wl-att i64) (wl-rf-ep i64)
+                                (live-wl-radio-id i64) (live-wl-att i64) (live-wl-rf-ep i64)
+                                (wl-rfkill i64) (wl-radio-state i64) (wl-quar i64) (wl-term i64)
+                                (vlt-boot i64) (vlt-lock-ep i64) (vlt-disp-ep i64) (vlt-pol-ep i64)
+                                (live-vlt-lock-ep i64) (live-vlt-disp-ep i64) (live-vlt-pol-ep i64)
+                                (vlt-desk-st i64) (vlt-state i64) (vlt-qstate i64) (vlt-framed-ro i64)) -> bool
+    (and (fx>= subs-ext 0) (fx<= subs-ext 3)
+         (ba/os-ba-valid-id-p caller-dom)
+         (ba/os-ba-valid-id-p caller-gen)
+         (ba/os-ba-valid-id-p live-boot)
+         (fx= launch-boot live-boot)
+         (fx= launch-gen caller-gen)
+         (wl/os-wl-valid-id-p live-wl-radio-id)
+         (wl/os-wl-valid-id-p live-wl-att)
+         (wl/os-wl-valid-id-p live-wl-rf-ep)
+         (vlt/os-vlt-valid-id-p live-vlt-lock-ep)
+         (vlt/os-vlt-valid-id-p live-vlt-disp-ep)
+         (vlt/os-vlt-valid-id-p live-vlt-pol-ep)
+         (if (fx= (fxand subs-ext 1) 1)
+           (and (fx= wl-boot live-boot)
+                (fx= wl-radio-id live-wl-radio-id)
+                (fx= wl-att live-wl-att)
+                (fx= wl-rf-ep live-wl-rf-ep)
+                (wl/os-wl-rfkill-clear-p wl-rfkill wl-radio-state wl-quar wl-term))
+           (and (fx= wl-boot 0) (fx= wl-radio-id 0) (fx= wl-att 0) (fx= wl-rf-ep 0)
+                (fx= wl-rfkill 0) (fx= wl-radio-state 0) (fx= wl-quar 0) (fx= wl-term 0)))
+         (if (fx= (fxand subs-ext 2) 2)
+           (and (vlt/os-vlt-state-unlocked-ok vlt-boot live-boot vlt-desk-st vlt-state
+                                              vlt-lock-ep live-vlt-lock-ep vlt-qstate vlt-framed-ro)
+                (fx= vlt-disp-ep live-vlt-disp-ep)
+                (fx= vlt-pol-ep live-vlt-pol-ep))
+           (and (fx= vlt-boot 0) (fx= vlt-lock-ep 0) (fx= vlt-disp-ep 0) (fx= vlt-pol-ep 0)
+                (fx= vlt-desk-st 0) (fx= vlt-state 0) (fx= vlt-qstate 0) (fx= vlt-framed-ro 0)))))
+
+  ;; Root 33: V2 Wireless + Vault monotone epoch step & strict revocation (paired with V1 Roots 7..8).
+  (def os-wc-v2-ext-epoch-revokes-p ((subs-ext i64)
+                                     (boot1 i64) (gen1 i64) (wl-att1 i64) (wl-rf-ep1 i64)
+                                     (vlt-lock-ep1 i64) (vlt-disp-ep1 i64) (vlt-pol-ep1 i64)
+                                     (boot2 i64) (gen2 i64) (wl-att2 i64) (wl-rf-ep2 i64)
+                                     (vlt-lock-ep2 i64) (vlt-disp-ep2 i64) (vlt-pol-ep2 i64)) -> bool
+    (and (fx>= subs-ext 0) (fx<= subs-ext 3)
+         (ba/os-ba-valid-id-p boot1) (ba/os-ba-valid-id-p gen1)
+         (ba/os-ba-valid-id-p boot2) (ba/os-ba-valid-id-p gen2)
+         (wl/os-wl-valid-id-p wl-att1) (wl/os-wl-valid-id-p wl-rf-ep1)
+         (wl/os-wl-valid-id-p wl-att2) (wl/os-wl-valid-id-p wl-rf-ep2)
+         (vlt/os-vlt-valid-id-p vlt-lock-ep1) (vlt/os-vlt-valid-id-p vlt-disp-ep1) (vlt/os-vlt-valid-id-p vlt-pol-ep1)
+         (vlt/os-vlt-valid-id-p vlt-lock-ep2) (vlt/os-vlt-valid-id-p vlt-disp-ep2) (vlt/os-vlt-valid-id-p vlt-pol-ep2)
+         (fx>= boot2 boot1)
+         (or (fx> boot2 boot1) (fx>= gen2 gen1))
+         (fx>= wl-att2 wl-att1) (fx>= wl-rf-ep2 wl-rf-ep1)
+         (fx>= vlt-lock-ep2 vlt-lock-ep1) (fx>= vlt-disp-ep2 vlt-disp-ep1) (fx>= vlt-pol-ep2 vlt-pol-ep1)
+         (or (fx> boot2 boot1)
+             (fx> gen2 gen1)
+             (and (fx= (fxand subs-ext 1) 1) (or (fx> wl-att2 wl-att1) (fx> wl-rf-ep2 wl-rf-ep1)))
+             (and (fx= (fxand subs-ext 2) 2)
+                  (or (fx> vlt-lock-ep2 vlt-lock-ep1)
+                      (fx> vlt-disp-ep2 vlt-disp-ep1)
+                      (fx> vlt-pol-ep2 vlt-pol-ep1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Typed adapters (Section 4.9; opt-in, advisory, not extracted)
