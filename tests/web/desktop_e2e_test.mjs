@@ -19,9 +19,11 @@
 //      DOM SAK chord locks & repaints -> zero CSP errors, isTrusted, Worker CID/Transferable, iframe framed_ro.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +41,7 @@ import {
   validateWorkerWasmSchema,
   verifyExpectedCid,
   MoveReplayWindow,
+  encodeSyntheticSnapshotPng,
 } from '../../examples/alien_os/desktop/web/desktop_worker.mjs';
 import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from '../../examples/alien_os/desktop/web/desktop_worklet.mjs';
 
@@ -1405,7 +1408,11 @@ async function testAdversarialAuditRegressions() {
     let mode = 'error_decode';
     let createdWorkers = [];
     try {
-      globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) });
+      globalThis.fetch = async (u) => {
+        const fname = String(u).replace(/^\.\//, '');
+        const raw = fs.readFileSync(path.join(DIST_DIR, fname));
+        return { ok: true, arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) };
+      };
       globalThis.Worker = class MockWorker {
         constructor() {
           this.listeners = new Map();
@@ -1418,7 +1425,7 @@ async function testAdversarialAuditRegressions() {
         postMessage(m) {
           if (m.type === 'boot') {
             if (mode === 'hang_boot') return;
-            queueMicrotask(() => this._emit('message', { data: { type: 'boot_ok', cid: 'a'.repeat(64), memMin: 16, memMax: 512 } }));
+            queueMicrotask(() => this._emit('message', { data: { type: 'boot_ok', cid: m.expectedCid, memMin: 16, memMax: m.maxPages } }));
           } else if (m.type === 'step') {
             queueMicrotask(() => this._emit('message', { data: { type: 'step_ok', reqId: m.reqId, result: 42 } }));
           } else if (m.type === 'decode_tile') {
@@ -1769,6 +1776,321 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   await ctx.close();
 }
 
+// Group 9: Window resize (host_wm_resize + dom=100 SUB geometry + lock/framed/quarantine fail-closed),
+// live keyboard routing (AlienBrowser URL + AlienFiles + New, TCB lock isolation) & valid PNG snapshot.
+async function testResizeKeyboardAndPngSnapshot() {
+  const k = await loadKernel();
+  const shim = new DesktopHostShim(k, { framedRo: false });
+  shim.bootDesktop(1280, 800);
+
+  // While locked: resize must fail closed and keyboard input must NEVER route to apps!
+  assert.equal(shim.resizeWindow(1, 500, 320).ok, false, 'resize must fail closed when locked');
+  const lockedKey = shim.forwardInputEvent({ kind: 'KEY-DOWN', key: 'a', code: 'KeyA', viewEpoch: 1 });
+  assert.equal(lockedKey.status, 'OK');
+  assert.equal(lockedKey.result.routed, false, 'locked keystrokes must never route to apps');
+  assert.equal(lockedKey.result.focused_dom, 0);
+
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock').lock_state, 1);
+
+  // Launch AlienBrowser (dom=5 + dom=100 SUB) and test resize growing AND shrinking!
+  const br = shim.launchApp('alien-browser');
+  assert.equal(br.ok, true);
+  assert.ok(br.sid > 0 && br.sub_sid > 0);
+  const rGrow = shim.resizeWindow(br.sid, 560, 320);
+  assert.equal(rGrow.ok, true, 'resize grow must succeed');
+  assert.equal(rGrow.w, 560);
+  assert.equal(rGrow.h, 320);
+  assert.ok(rGrow.sub_sid > 0, 'dom=100 SUB must be rebound on resize');
+  assert.equal(rGrow.sub_w, 540);
+  assert.equal(rGrow.sub_h, 244);
+
+  const rShrink = shim.resizeWindow(br.sid, 360, 210);
+  assert.equal(rShrink.ok, true, 'resize shrink must succeed without stranding dom=100 SUB');
+  assert.equal(rShrink.w, 360);
+  assert.equal(rShrink.h, 210);
+  assert.ok(rShrink.sub_sid > 0);
+  const wsAfter = shim.getWindows();
+  const subWin = wsAfter.windows.find((w) => w.sid === rShrink.sub_sid);
+  assert.ok(subWin && subWin.dom === 100 && subWin.kind === 1 && subWin.parent_id === br.sid, 'SUB parent binding must hold after resize');
+
+  // Live keyboard routing to focused AlienBrowser URL bar -> Enter updates URL + SUB frame!
+  shim.focusWindow(br.sid);
+  shim.browserUrlEditing = true;
+  shim.browserUrlSelectAll = true;
+  for (const ch of 'alien://os/shell') {
+    const rec = { kind: 'KEY-DOWN', key: ch, code: 'KeyX', viewEpoch: 1 };
+    const fwd = shim.forwardInputEvent(rec);
+    assert.equal(fwd.result.routed, true);
+    assert.equal(fwd.result.focused_dom, 5);
+    assert.equal(shim.handleRoutedKey(rec, fwd), true);
+  }
+  const enterRec = { kind: 'KEY-DOWN', key: 'Enter', code: 'Enter', viewEpoch: 1 };
+  const enterFwd = shim.forwardInputEvent(enterRec);
+  assert.equal(shim.handleRoutedKey(enterRec, enterFwd), true);
+  assert.equal(shim.browserUrl, 'alien://os/shell', 'Enter must navigate AlienBrowser');
+  assert.equal(shim.browserNavCount, 1);
+
+  // Live keyboard routing to AlienFiles + New File input -> creates new item!
+  const fl = shim.launchApp('alien-files');
+  assert.equal(fl.ok, true);
+  shim.focusWindow(fl.sid);
+  shim.filesInputActive = true;
+  const nBefore = shim.opfs.list().length;
+  for (const ch of 'shell.txt') {
+    const rec = { kind: 'KEY-DOWN', key: ch, code: 'KeyX', viewEpoch: 1 };
+    const fwd = shim.forwardInputEvent(rec);
+    assert.equal(fwd.result.focused_dom, 3);
+    assert.equal(shim.handleRoutedKey(rec, fwd), true);
+  }
+  const fEnter = { kind: 'KEY-DOWN', key: 'Enter', code: 'Enter', viewEpoch: 1 };
+  assert.equal(shim.handleRoutedKey(fEnter, shim.forwardInputEvent(fEnter)), true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(shim.opfs.list().length, nBefore + 1, 'AlienFiles + New must persist new file');
+  assert.equal(shim.opfs.list()[nBefore].name, 'shell.txt');
+
+  // Valid PNG snapshot encoder check (8-byte PNG signature + IHDR + IEND).
+  const png = encodeSyntheticSnapshotPng(32, 24, 1);
+  assert.ok(png.length > 64);
+  assert.equal(png[0], 137); assert.equal(png[1], 80); assert.equal(png[2], 78); assert.equal(png[3], 71);
+  const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  assert.equal(dv.getUint32(16, false), 32);
+  assert.equal(dv.getUint32(20, false), 24);
+
+  // Quarantine and framed_ro must refuse host_wm_resize fail-closed!
+  assert.equal(k.execHostCtrl({ op: 'host_w1_setup', draw_id: 99, quarantined: true }).ok, true);
+  assert.ok(!k.execHostCtrl({ op: 'host_wm_resize', sid: br.sid, w: 420, h: 240 }).ok, 'quarantine must refuse resize');
+  shim.latchLateFramedRo();
+  assert.ok(!k.execHostCtrl({ op: 'host_wm_resize', sid: br.sid, w: 420, h: 240 }).ok, 'framed_ro must refuse resize');
+  console.log('[PASS] Group 9: Window resize (dom=5 + dom=100 SUB + fail-closed fences), live keyboard routing & valid PNG snapshot OK');
+}
+
+// Live Headless Chromium showcase capture (activated only when ALIEN_SHOWCASE_FRAMES_DIR is set).
+async function captureShowcaseFrames(browser, baseUrl, framesDir) {
+  fs.mkdirSync(framesDir, { recursive: true });
+  for (const f of fs.readdirSync(framesDir)) {
+    if (f.endsWith('.png') || f === 'manifest.txt') fs.unlinkSync(path.join(framesDir, f));
+  }
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+
+  await page.goto(`${baseUrl}/index.html`, { waitUntil: 'networkidle' });
+  await page.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__), { timeout: 15000 });
+  await page.fill('#unlock-passphrase', 'alien-demo-unlock');
+  await page.click('#btn-unlock');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 1, { timeout: 10000 });
+
+  // Launch all 4 flagship apps and wait for live Workers to boot and render!
+  for (const id of ['#btn-launch-files', '#btn-launch-pic', '#btn-launch-inspector', '#btn-launch-browser']) {
+    await page.click(id);
+    await page.waitForTimeout(80);
+  }
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWorkerFrames() >= 3, { timeout: 15000 });
+
+  // Inject crisp CSP-safe SVG pointer cursor overlay (uses SVG transform attribute, zero inline styles).
+  await page.evaluate(() => {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('id', '__showcase_cursor_svg__');
+    svg.setAttribute('class', 'showcase-cursor-layer');
+    svg.setAttribute('viewBox', '0 0 1280 800');
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('id', '__showcase_cursor_g__');
+    g.setAttribute('transform', 'translate(640 400)');
+    const ring = document.createElementNS(NS, 'circle');
+    ring.setAttribute('id', '__showcase_cursor_ring__');
+    ring.setAttribute('cx', '0'); ring.setAttribute('cy', '0'); ring.setAttribute('r', '0');
+    ring.setAttribute('fill', 'none'); ring.setAttribute('stroke', '#58a6ff'); ring.setAttribute('stroke-width', '3');
+    const arrow = document.createElementNS(NS, 'path');
+    arrow.setAttribute('d', 'M0,0 L0,22 L6,17 L11,26 L15,24 L10,15 L18,15 Z');
+    arrow.setAttribute('fill', '#ffffff'); arrow.setAttribute('stroke', '#0d1117'); arrow.setAttribute('stroke-width', '2');
+    g.appendChild(ring); g.appendChild(arrow); svg.appendChild(g);
+    document.body.appendChild(svg);
+  });
+
+  const manifest = [];
+  let frameIdx = 0;
+  let curX = 640, curY = 400;
+  const setCursor = async (x, y, pressed = false) => {
+    curX = Math.round(x); curY = Math.round(y);
+    await page.evaluate(({ cx, cy, pr }) => {
+      const g = document.getElementById('__showcase_cursor_g__');
+      const r = document.getElementById('__showcase_cursor_ring__');
+      if (g) g.setAttribute('transform', `translate(${cx} ${cy})`);
+      if (r) r.setAttribute('r', pr ? '12' : '0');
+    }, { cx: curX, cy: curY, pr: pressed });
+  };
+  const snap = async (delayCs) => {
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const name = `frame_${String(++frameIdx).padStart(3, '0')}.png`;
+    await page.screenshot({ path: path.join(framesDir, name) });
+    manifest.push(`${name} ${delayCs}`);
+  };
+  const glideTo = async (tx, ty, steps = 3, delayCs = 10) => {
+    const sx = curX, sy = curY;
+    for (let i = 1; i <= steps; i++) {
+      const nx = sx + ((tx - sx) * i) / steps;
+      const ny = sy + ((ty - sy) * i) / steps;
+      await page.mouse.move(nx, ny);
+      await setCursor(nx, ny, false);
+      if (delayCs > 0) await snap(delayCs);
+    }
+  };
+  const canvasBox = await page.locator('#desktop-canvas').boundingBox();
+  const toPage = (cx, cy) => [canvasBox.x + cx, canvasBox.y + cy];
+  const getWin = async (dom) => page.evaluate((d) => {
+    const ws = window.__ALIEN_DESKTOP_HOST__.getWindows();
+    return ws.windows.find((w) => w.dom === d && w.kind === 0) || null;
+  }, dom);
+
+  // Helper: wait for Root 6 qualified presentation + 430 ms exposure delay before positive overlay click.
+  const waitOverlayReady = async () => {
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_presented_ms > 0, null, { timeout: 5000 });
+    await page.waitForTimeout(440);
+  };
+
+  // Scene 1: Live multi-app desktop hold + TCB Launcher overlay.
+  await setCursor(640, 400, false);
+  await snap(95);
+  const [lx, ly] = toPage(20, 20);
+  await glideTo(lx, ly, 3, 10);
+  await setCursor(lx, ly, true);
+  await page.mouse.click(lx, ly);
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'launcher', null, { timeout: 5000 });
+  await setCursor(lx, ly, false);
+  await snap(75);
+  const picTile = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().launcher_tiles.find((t) => t.id === 'alien-pic'));
+  const [ptx, pty] = toPage(picTile.x + 56, picTile.y + 56);
+  await glideTo(ptx, pty, 1, 0);
+  await waitOverlayReady();
+  await setCursor(ptx, pty, true);
+  await page.mouse.click(ptx, pty);
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'none', null, { timeout: 5000 });
+  await setCursor(ptx, pty, false);
+  await snap(40);
+
+  // Scene 2: Smooth window drag on AlienPic + raise AlienBrowser to front.
+  const picWin = await getWin(6);
+  const [pdx, pdy] = toPage(picWin.x + 120, picWin.title_y + 14);
+  await glideTo(pdx, pdy, 2, 10);
+  await setCursor(pdx, pdy, true);
+  await page.mouse.move(pdx, pdy);
+  await page.mouse.down();
+  for (let i = 1; i <= 5; i++) {
+    const nx = pdx + i * 38, ny = pdy + i * 6;
+    await page.mouse.move(nx, ny);
+    await setCursor(nx, ny, true);
+    await snap(11);
+  }
+  await page.mouse.up();
+  await setCursor(curX, curY, false);
+  await snap(30);
+
+  const brWin0 = await getWin(5);
+  const [bfx, bfy] = toPage(brWin0.x + 80, brWin0.title_y + 14);
+  await glideTo(bfx, bfy, 2, 10);
+  await setCursor(bfx, bfy, true);
+  await page.mouse.click(bfx, bfy);
+  await setCursor(bfx, bfy, false);
+  await snap(45);
+
+  // Scene 3: Smooth bottom-right resize grip on AlienBrowser + live URL typing -> Enter!
+  const brWin1 = await getWin(5);
+  const [rgx, rgy] = toPage(brWin1.x + brWin1.w - 6, brWin1.y + brWin1.h - 6);
+  await glideTo(rgx, rgy, 2, 10);
+  await setCursor(rgx, rgy, true);
+  await page.mouse.move(rgx, rgy);
+  await page.mouse.down();
+  for (let i = 1; i <= 4; i++) {
+    const nx = rgx + i * 34, ny = rgy + i * 16;
+    await page.mouse.move(nx, ny);
+    await setCursor(nx, ny, true);
+    await snap(12);
+  }
+  await page.mouse.up();
+  await setCursor(curX, curY, false);
+  await snap(35);
+
+  const brWin2 = await getWin(5);
+  const [ux, uy] = toPage(brWin2.x + 90, brWin2.y + 24);
+  await glideTo(ux, uy, 2, 10);
+  await setCursor(ux, uy, true);
+  await page.mouse.click(ux, uy);
+  await setCursor(ux, uy, false);
+  await snap(25);
+  for (const chunk of ['alien://', 'os/', 'shell']) {
+    await page.keyboard.type(chunk);
+    await snap(18);
+  }
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/shell', null, { timeout: 5000 });
+  await snap(80);
+
+  // Scene 4: TCB Camera Consent -> Allow (Root 6) -> live red CAM pill -> Inspector Revoke -> CAM clears!
+  const camBtnBox = await page.locator('#btn-camera').boundingBox();
+  await glideTo(camBtnBox.x + camBtnBox.width / 2, camBtnBox.y + camBtnBox.height / 2, 2, 10);
+  await setCursor(curX, curY, true);
+  await page.click('#btn-camera');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'consent_cam', null, { timeout: 5000 });
+  await setCursor(curX, curY, false);
+  await snap(80);
+
+  const camOv = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_rect);
+  const [cox, coy] = toPage(camOv.ok_x + 60, camOv.ok_y + 14);
+  await glideTo(cox, coy, 1, 0);
+  await waitOverlayReady();
+  await setCursor(cox, coy, true);
+  await page.mouse.click(cox, coy);
+  await page.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__.getStatus().cam_live), null, { timeout: 5000 });
+  await setCursor(cox, coy, false);
+  await snap(85);
+
+  const inspWin = await getWin(11);
+  const [irx, iry] = toPage(inspWin.x + inspWin.w - 120, inspWin.y + inspWin.h - 24);
+  await glideTo(irx, iry, 2, 10);
+  await setCursor(irx, iry, true);
+  await page.mouse.click(irx, iry);
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'consent_revoke', null, { timeout: 5000 });
+  await setCursor(irx, iry, false);
+  await snap(55);
+
+  const revOv = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_rect);
+  const [rox, roy] = toPage(revOv.ok_x + 60, revOv.ok_y + 14);
+  await glideTo(rox, roy, 1, 0);
+  await waitOverlayReady();
+  await setCursor(rox, roy, true);
+  await page.mouse.click(rox, roy);
+  await page.waitForFunction(() => !window.__ALIEN_DESKTOP_HOST__.getStatus().cam_live, null, { timeout: 5000 });
+  await setCursor(rox, roy, false);
+  await snap(70);
+
+  // Scene 5: SAK System Menu (Ctrl+Alt+S) -> Lock Now -> Unlock cleanly for seamless loop!
+  await page.keyboard.press('Control+Alt+KeyS');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_mode === 'sak_menu', null, { timeout: 5000 });
+  await snap(60);
+  const sakOv = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().overlay_rect);
+  const [sox, soy] = toPage(sakOv.ok_x + 60, sakOv.ok_y + 14);
+  await glideTo(sox, soy, 1, 0);
+  await waitOverlayReady();
+  await setCursor(sox, soy, true);
+  await page.mouse.click(sox, soy);
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 2, null, { timeout: 10000 });
+  await setCursor(sox, soy, false);
+  await snap(75);
+
+  await page.fill('#unlock-passphrase', 'alien-demo-unlock');
+  await page.click('#btn-unlock');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 1, null, { timeout: 10000 });
+  await snap(45);
+
+  fs.writeFileSync(path.join(framesDir, 'manifest.txt'), manifest.join('\n') + '\n', 'utf8');
+  assert.deepEqual(errors, [], `showcase capture had console/CSP errors: ${errors.join('; ')}`);
+  console.log(`[PASS] SHOWCASE CAPTURE: wrote ${frameIdx} crisp 1280x800 PNG frames to ${framesDir}`);
+  await ctx.close();
+}
+
 async function testRealBrowserGate() {
   const pw = await findPlaywright();
   if (!pw) {
@@ -1875,7 +2197,35 @@ async function testRealBrowserGate() {
         w.postMessage({ type: 'deliver_buffer', return_move_id: 55, buffer: new ArrayBuffer(64) });
       });
       w.terminate();
-      return { badCidRes, bootOk, dupBoot, ack1, ack2, detachedLen: frameBuf.byteLength };
+
+      // Wave 2 Finding 4: decode_png_thumb rejects < 33 B, > 4 MiB, and bad IHDR in real dom=17 Worker!
+      const decInfo = manifest.workers.ui_decode;
+      const decBytes = await (await fetch(`./${decInfo.file}`)).arrayBuffer();
+      const wd = new Worker('./desktop_worker.mjs', { type: 'module' });
+      const decBoot = await new Promise((resolve) => {
+        wd.onmessage = (ev) => resolve(ev.data);
+        wd.postMessage({ type: 'boot', wasmBytes: decBytes, expectedCid: decInfo.cid, maxPages: decInfo.max_pages, dom: 17, gen: 1, ep: 'ui-decode' }, [decBytes]);
+      });
+      const rpcPng = (reqId, buf) => new Promise((resolve) => {
+        wd.onmessage = (ev) => { if (ev.data?.reqId === reqId) resolve(ev.data); };
+        wd.postMessage({ type: 'decode_png_thumb', reqId, pngBuf: buf }, [buf]);
+      });
+      const smallBuf = new ArrayBuffer(28);
+      new Uint8Array(smallBuf).set([137, 80, 78, 71, 13, 10, 26, 10]);
+      const pngSmall = await rpcPng(101, smallBuf);
+      const bigBuf = new ArrayBuffer(4 * 1024 * 1024 + 1);
+      const pngBig = await rpcPng(102, bigBuf);
+      const badIhdrBuf = new ArrayBuffer(40);
+      const badView = new DataView(badIhdrBuf);
+      badView.setUint32(0, 0x89504e47, false);
+      badView.setUint32(4, 0x0d0a1a0a, false);
+      badView.setUint32(8, 13, false);
+      badView.setUint32(12, 0x42414421, false); // 'BAD!' instead of 'IHDR'
+      badView.setUint32(16, 32, false);
+      badView.setUint32(20, 24, false);
+      const pngBadIhdr = await rpcPng(103, badIhdrBuf);
+      wd.terminate();
+      return { badCidRes, bootOk, dupBoot, ack1, ack2, detachedLen: frameBuf.byteLength, decBoot, pngSmall, pngBig, pngBadIhdr };
     });
     assert.equal(wrkRes.badCidRes.type, 'boot_err');
     assert.equal(wrkRes.bootOk.type, 'boot_ok');
@@ -1884,6 +2234,10 @@ async function testRealBrowserGate() {
     assert.equal(wrkRes.ack1.bytes, 4096);
     assert.equal(wrkRes.ack2.kind, 'scrub_and_drop');
     assert.equal(wrkRes.detachedLen, 0);
+    assert.equal(wrkRes.decBoot.type, 'boot_ok');
+    assert.equal(wrkRes.pngSmall.type, 'png_err', 'decode_png_thumb must reject < 33 B');
+    assert.equal(wrkRes.pngBig.type, 'png_err', 'decode_png_thumb must reject > 4 MiB');
+    assert.equal(wrkRes.pngBadIhdr.type, 'png_err', 'decode_png_thumb must reject bad IHDR chunk');
 
     await page.setViewportSize({ width: 960, height: 640 });
     await page.waitForTimeout(150);
@@ -1929,6 +2283,11 @@ async function testRealBrowserGate() {
     assert.equal(framedRes.wins.photo_granted, false);
     assert.equal(framedRes.unlockAttempt.ok, false);
 
+    // Optional live Chromium showcase capture when ALIEN_SHOWCASE_FRAMES_DIR is set.
+    if (process.env.ALIEN_SHOWCASE_FRAMES_DIR) {
+      await captureShowcaseFrames(browser, baseUrl, process.env.ALIEN_SHOWCASE_FRAMES_DIR);
+    }
+
     await fCtx.close();
     await ctx.close();
     console.log('[PASS] REAL-BROWSER GATE (Headless Chromium): desktop 1280x800@1x & mobile 390x844@2x interactive journeys, exact 1:1 DPR, zero CSP errors, isTrusted, Worker CID/Transferable, resize & iframe framed_ro OK');
@@ -1937,6 +2296,218 @@ async function testRealBrowserGate() {
     if (browser) await browser.close();
     server.close();
   }
+}
+
+// Group 10: Wave 2 adversarial audit regressions (hostile worker frameBuf / stale cfgSeq / TCB isolation /
+// bootstrap pinning, captureCameraSnapshot SAK TOCTOU race, openOverlay drag/resize clear + ime_owned guard,
+// replay routed=false + resize edge/overlay checks, and render_showcase_gif.aln path/delay/count confinement).
+async function testWave2AuditRegressions() {
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'manifest.json'), 'utf8'));
+
+  // 10a. Hostile worker frameBuf (oversized > 64 KiB, non-ArrayBuffer {}, stale cfgSeq after resize) + sec-inspector TCB isolation!
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false, workerRpcTimeoutMs: 200 });
+    shim.bootDesktop(1280, 800, 1000);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+    const fRes = shim.launchApp('alien-files');
+    assert.equal(fRes.ok, true);
+    const iRes = shim.launchApp('sec-inspector');
+    assert.equal(iRes.ok, true);
+
+    const makeMockWorker = (onRender) => {
+      const listeners = new Map();
+      return {
+        terminated: false,
+        addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, new Set()); listeners.get(t).add(fn); },
+        removeEventListener(t, fn) { listeners.get(t)?.delete(fn); },
+        _emit(t, ev) { for (const fn of [...(listeners.get(t) || [])]) fn(ev); },
+        postMessage(m) { if (m.type === 'render_frame') onRender(m, this); },
+        terminate() { this.terminated = true; },
+      };
+    };
+
+    // Oversized > 64 KiB frameBuf -> rejected, worker retired, no crash!
+    const wBig = makeMockWorker((m, self) => {
+      queueMicrotask(() => self._emit('message', {
+        data: { type: 'frame_ok', reqId: m.reqId, frameBuf: new ArrayBuffer(65537), principal: { ep: 'alien-files' } },
+      }));
+    });
+    shim.workers.set('alien-files', wBig);
+    assert.equal(await shim._refreshViaWorker('alien-files'), false, 'oversized > 64 KiB frameBuf must be rejected');
+    assert.equal(wBig.terminated, true, 'oversized frameBuf worker must be retired');
+    assert.equal(shim.workers.has('alien-files'), false);
+
+    // Non-ArrayBuffer {} frameBuf -> rejected, worker retired, no crash!
+    const wObj = makeMockWorker((m, self) => {
+      queueMicrotask(() => self._emit('message', {
+        data: { type: 'frame_ok', reqId: m.reqId, frameBuf: {}, principal: { ep: 'alien-files' } },
+      }));
+    });
+    shim.workers.set('alien-files', wObj);
+    assert.equal(await shim._refreshViaWorker('alien-files'), false, 'non-ArrayBuffer {} frameBuf must be rejected');
+    assert.equal(wObj.terminated, true, 'non-ArrayBuffer frameBuf worker must be retired');
+    assert.equal(shim.workers.has('alien-files'), false);
+
+    // Stale cfgSeq after resize during in-flight render_frame -> rejected without committing!
+    let resolveStale = null;
+    const wStale = makeMockWorker((m, self) => {
+      resolveStale = () => self._emit('message', {
+        data: {
+          type: 'frame_ok', reqId: m.reqId,
+          frameBuf: new TextEncoder().encode(JSON.stringify({ v: 1, seq: m.seq, w: m.w, h: m.h, bg: 0x111722ff, mh: 0, c: [] })).buffer,
+          principal: { ep: 'alien-files' },
+        },
+      });
+    });
+    shim.workers.set('alien-files', wStale);
+    const framesBefore = shim.workerFrames;
+    const stalePromise = shim._refreshViaWorker('alien-files');
+    assert.equal(shim.resizeWindow(fRes.sid, 480, 290).ok, true);
+    resolveStale();
+    assert.equal(await stalePromise, false, 'stale cfgSeq after resize must be rejected');
+    assert.equal(shim.workerFrames, framesBefore, 'stale frame must not increment workerFrames');
+
+    // sec-inspector NEVER calls worker postMessage or commits worker frameBuf to TCB!
+    let inspectorWorkerCalled = false;
+    const wInsp = makeMockWorker(() => { inspectorWorkerCalled = true; });
+    shim.workers.set('sec-inspector', wInsp);
+    assert.equal(await shim._refreshViaWorker('sec-inspector'), true);
+    assert.equal(inspectorWorkerCalled, false, 'sec-inspector TCB surface must NEVER use untrusted Worker frameBuf');
+  }
+
+  // 10b. captureCameraSnapshot raced by triggerSak() during await -> zero OPFS write, zero state mutation, retiringSlots === 0!
+  {
+    const origWorker = globalThis.Worker;
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (u) => {
+        const fname = String(u).replace(/^\.\//, '');
+        const raw = fs.readFileSync(path.join(DIST_DIR, fname));
+        return { ok: true, arrayBuffer: async () => raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) };
+      };
+      let releasePng = null;
+      globalThis.Worker = class RaceWorker {
+        constructor() { this.listeners = new Map(); this.terminated = false; }
+        addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+        removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+        _emit(t, ev) { for (const fn of [...(this.listeners.get(t) || [])]) fn(ev); }
+        postMessage(m) {
+          if (m.type === 'boot') {
+            queueMicrotask(() => this._emit('message', { data: { type: 'boot_ok', cid: m.expectedCid, memMin: 16, memMax: m.maxPages } }));
+          } else if (m.type === 'step') {
+            queueMicrotask(() => this._emit('message', { data: { type: 'step_ok', reqId: m.reqId, result: 1 } }));
+          } else if (m.type === 'decode_png_thumb') {
+            releasePng = () => {
+              const thumbBuf = new Uint32Array([32, 24, 0x112233ff, 1]).buffer;
+              this._emit('message', { data: { type: 'png_ok', reqId: m.reqId, w: 32, h: 24, rgba: 0x112233ff, thumbBuf } });
+              return thumbBuf;
+            };
+          }
+        }
+        terminate() { this.terminated = true; }
+      };
+
+      const k = await loadKernel();
+      const shim = new DesktopHostShim(k, { framedRo: false, workerRpcTimeoutMs: 500 });
+      shim.manifest = manifest;
+      shim.bootDesktop(1280, 800, 1000);
+      assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+      const camOv = shim.openOverlay('consent_cam', 0);
+      assert.equal(shim.actOnOverlay('allow', '', camOv.overlay_presented_ms + 450).cam_live, true);
+
+      const itemsBefore = shim.opfs.list().length;
+      const framesBefore = shim.camFrames;
+      const snapInfoBefore = shim.snapInfo;
+      const snapPromise = shim.captureCameraSnapshot();
+      while (!releasePng) await new Promise((r) => setTimeout(r, 5));
+      assert.equal(shim.triggerSak(1).status, 'OK');
+      const thumbBuf = releasePng();
+      const snapRes = await snapPromise;
+      assert.equal(snapRes.ok, false, 'captureCameraSnapshot raced by SAK must abort');
+      assert.equal(shim.opfs.list().length, itemsBefore, 'raced snapshot must perform ZERO OPFS writes');
+      assert.equal(shim.camFrames, framesBefore, 'raced snapshot must not mutate camFrames');
+      assert.equal(shim.snapInfo, snapInfoBefore, 'raced snapshot must not mutate snapInfo');
+      assert.equal(shim.lastSnap, null, 'raced snapshot must not mutate lastSnap');
+      assert.equal(shim.decoderPool.retiringSlots, 0, 'raced snapshot must leave decoderPool.retiringSlots === 0');
+      assert.equal(shim.decoderPool.activeJobId, 0, 'raced snapshot must leave decoderPool.activeJobId === 0');
+      assert.ok(new Uint8Array(thumbBuf).every((b) => b === 0), 'raced snapshot must scrub returned thumbBuf');
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.fetch = origFetch;
+    }
+  }
+
+  // 10c. openOverlay clears dragState/resizeState + ime_owned ignored in handleRoutedKey + replay routed=false + resize edge/overlay checks!
+  {
+    const k = await loadKernel();
+    const shim = new DesktopHostShim(k, { framedRo: false });
+    shim.bootDesktop(1280, 800, 1000);
+    assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+    const br = shim.launchApp('alien-browser');
+    assert.equal(br.ok, true);
+    shim.focusWindow(br.sid);
+
+    // openOverlay clears dragState and resizeState AND kernel refuses host_wm_resize while overlay is open!
+    shim.dragState = { sid: br.sid, pointerId: 1 };
+    shim.resizeState = { sid: br.sid, pointerId: 1 };
+    assert.equal(shim.openOverlay('launcher', 0).ok, true);
+    assert.equal(shim.dragState, null, 'openOverlay must clear active dragState');
+    assert.equal(shim.resizeState, null, 'openOverlay must clear active resizeState');
+    assert.equal(k.execHostCtrl({ op: 'host_wm_resize', sid: br.sid, w: 460, h: 280 }).code, 'ERR_STATE', 'host_wm_resize must fail ERR_STATE while overlay is open');
+    assert.equal(shim.openOverlay('none', 0).ok, true);
+
+    // Move window near right edge so cw - sx < 320 (after shrinking viewport) -> host_wm_resize fails ERR_ARG!
+    assert.equal(shim.moveWindow(br.sid, 860, 100).ok, true);
+    assert.equal(shim.recomposeViewport(900, 600).ok, true);
+    assert.equal(k.execHostCtrl({ op: 'host_wm_resize', sid: br.sid, w: 360, h: 240 }).code, 'ERR_ARG', 'host_wm_resize with avail-w < 320 must fail ERR_ARG');
+    assert.equal(shim.recomposeViewport(1280, 800).ok, true);
+
+    // ime_owned keystrokes ignored in handleRoutedKey:
+    const draft0 = shim.browserUrlDraft;
+    const imeRec = { kind: 'KEY-DOWN', key: 'a', code: 'KeyA', ime: 'ime_owned', viewEpoch: 1 };
+    assert.equal(shim.handleRoutedKey(imeRec, { status: 'OK', result: { routed: true, focused_dom: 5 } }), false, 'ime_owned must be ignored in handleRoutedKey');
+    assert.equal(shim.browserUrlDraft, draft0);
+
+    // Replayed ui_host_input req_id returns routed: false!
+    const tBase = shim._nextHostNowMs();
+    const rFirst = k.execHostOp('ui_host_input', ['KEY-DOWN', 0, 0, 0, 1, 'KeyA'], tBase, 777);
+    assert.equal(rFirst.status, 'OK');
+    assert.equal(rFirst.result.routed, true);
+    const rReplay = k.execHostOp('ui_host_input', ['KEY-DOWN', 0, 0, 0, 1, 'KeyA'], tBase + 5, 777);
+    assert.equal(rReplay.status, 'OK');
+    assert.equal(rReplay.result.replayed, true);
+    assert.equal(rReplay.result.routed, false, 'replayed ui_host_input must return routed=false');
+  }
+
+  // 10d. render_showcase_gif.aln rejects path traversal, absolute path, non-numeric delay, and > 256 frames!
+  {
+    const runner = path.join(REPO_ROOT, 'build', 'alien-run');
+    const script = path.join(REPO_ROOT, 'examples', 'alien_os', 'desktop', 'render_showcase_gif.aln');
+    const runBadManifest = (content, label, expectedErrRe) => {
+      const td = fs.mkdtempSync(path.join(os.tmpdir(), 'gif_neg_'));
+      try {
+        fs.writeFileSync(path.join(td, 'manifest.txt'), content, 'utf8');
+        const outGif = path.join(td, 'out.gif');
+        const res = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), script, '--frames-dir', td, '--out', outGif], {
+          cwd: REPO_ROOT, encoding: 'utf8', timeout: 15000,
+        });
+        const outText = `${res.stdout || ''}\n${res.stderr || ''}`;
+        assert.notEqual(res.status, 0, `render_showcase_gif.aln must reject ${label} (got exit 0)`);
+        assert.match(outText, expectedErrRe, `render_showcase_gif.aln rejection for ${label} must match ${expectedErrRe}, got: ${outText}`);
+        assert.equal(fs.existsSync(outGif), false, `render_showcase_gif.aln must not write output for ${label}`);
+      } finally {
+        fs.rmSync(td, { recursive: true, force: true });
+      }
+    };
+    runBadManifest('../secret.png 10\n', 'path traversal ../secret.png', /invalid manifest filename/);
+    runBadManifest('/etc/passwd 10\n', 'absolute path /etc/passwd', /invalid manifest filename/);
+    runBadManifest('frame_001.png abc\n', 'non-numeric delay abc', /invalid frame delay/);
+    const over256 = Array.from({ length: 257 }, (_, i) => `frame_${String(i + 1).padStart(3, '0')}.png 10`).join('\n') + '\n';
+    runBadManifest(over256, '> 256 frames', /exceeds 256 frame limit/);
+  }
+
+  console.log('[PASS] Group 10: Wave 2 audit regressions (hostile frameBuf/stale cfgSeq/TCB isolation, captureCameraSnapshot SAK race, openOverlay/ime_owned/replay/resize bounds, render_showcase_gif confinement)');
 }
 
 async function main() {
@@ -1948,10 +2519,12 @@ async function main() {
   await testFramedWorkletInputTrap();
   await testInteractiveDesktopFlows();
   await testAdversarialAuditRegressions();
+  await testResizeKeyboardAndPngSnapshot();
+  await testWave2AuditRegressions();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 8 Node v24 E2E groups (incl. W1, W6, Interactive Desktop & 12 Audit Regressions) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 8 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 10 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit & Wave 2 Regressions) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 10 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {

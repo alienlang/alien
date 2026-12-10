@@ -1796,6 +1796,107 @@
                   "disp: parsed export audit proves no readback exports and unexported make-uisealedframe" ok)))
     ok))
 
+;; Build the inline parity test source comparing lib/os_ui_json_lite.aln against lib/json.aln.
+(def- djl-parity-src () -> str
+  (cat "(import json :as full)\n"
+       "(import os_ui_json_lite :as lite)\n"
+       "(def- chk ((ok bool) (msg str) (p bool)) -> bool !io\n"
+       "  (if ok p (progn (print-err (cat \"[FAIL] djl: \" msg)) nil)))\n"
+       "(def- rep-str ((s str) (n i64) (acc !strbuf)) -> str\n"
+       "  (if (fx<= n 0) (strbuf-to-str acc) (rep-str s (fx- n 1) (strbuf-push-str! acc s))))\n"
+       "(def- check-good ((cases (list str)) (ok bool)) -> bool !io\n"
+       "  (if (null cases) ok\n"
+       "    (let* ((s (car cases)) (rf (full/parse-unique-capped s 16)) (rl (lite/parse-capped s 16))\n"
+       "           (ok1 (chk (and (car rf) (car rl) (equal (cdr rf) (cdr rl))) (cat \"parse parity: \" s) ok))\n"
+       "           (sf (if (car rf) (full/stringify (cdr rf)) \"\")) (sl (if (car rl) (lite/stringify (cdr rl)) \"\")))\n"
+       "      (check-good (cdr cases)\n"
+       "        (chk (and (equal sf sl) (equal (cdr (lite/parse-capped sl 16)) (cdr rl))) (cat \"roundtrip: \" s) ok1)))))\n"
+       "(def- check-bad ((cases (list str)) (ok bool)) -> bool !io\n"
+       "  (if (null cases) ok\n"
+       "    (let* ((s (car cases)) (rf (full/parse-unique-capped s 16)) (rl (lite/parse-capped s 16)))\n"
+       "      (check-bad (cdr cases)\n"
+       "        (chk (and (not (car rf)) (not (car rl))) (cat \"reject parity: \" s) ok)))))\n"
+       "(def- pow-int ((b any) (e i64) (acc any)) -> any\n"
+       "  (cond ((fx<= e 0) acc) ((fx= e 1) (* acc b))\n"
+       "        (t (pow-int (* b b) (fxshr e 1) (if (fx= (fxand e 1) 0) acc (* acc b))))))\n"
+       "(def xa-cli-main () -> i64 (!io !try)\n"
+       "  (let* ((ok t)\n"
+       "         (ok (chk (and (eq (lite/json-true) (full/json-true))\n"
+       "                       (eq (lite/json-false) (full/json-false))\n"
+       "                       (eq (lite/json-null) (full/json-null))\n"
+       "                       (lite/json-false-p (lite/json-false)) (not (lite/json-false-p nil))\n"
+       "                       (lite/json-null-p (full/json-null)) (not (lite/json-null-p nil))) \"sentinels\" ok))\n"
+       "         (good (list \"null\" \"true\" \"false\" \"0\" \"-0\" \"42\" \"-9876543210\" \"1152921504606846975\"\n"
+       "                     \"-1152921504606846976\" \"3.14\" \"-1.5e-2\" \"1e10\" \"\\\"\\\"\" \"\\\"hello\\\"\"\n"
+       "                     \"\\\"a\\\\\\\"b\\\\\\\\c\\\\/d\\\\b\\\\f\\\\n\\\\r\\\\t\\\"\"\n"
+       "                     \"\\\"\\\\u0041\\\\u00e9\\\\u4e2d\\\\uD83D\\\\uDE00\\\"\"\n"
+       "                     \"{}\" \"[]\" \"[1,true,false,null,\\\"x\\\",{\\\"k\\\":[2,3]}]\"\n"
+       "                     \" { \\\"ok\\\" : true , \\\"fenced\\\" : false , \\\"err\\\" : null , \\\"w\\\" : 1280 } \"))\n"
+       "         (ok (check-good good ok))\n"
+       "         (bad (list \"\" \"   \" \"123 456\" \"{}x\" \"truefalse\" \"[1],\" \"+1\" \"01\" \"-01\" \"1.\" \".5\"\n"
+       "                    \"1e\" \"1e+\" \"-\" \"1e9999\" \"\\\"unterminated\" \"\\\"\\\\x\\\"\" \"\\\"\\\\u123\\\"\"\n"
+       "                    \"\\\"\\\\uD800\\\"\" \"\\\"\\\\uDC00\\\"\" \"\\\"\\\\uD800\\\\u0041\\\"\"\n"
+       "                    \"{\\\"a\\\":1,\\\"a\\\":2}\" \"{a:1}\" \"{\\\"a\\\":1,}\" \"[1,]\" \"[,1]\" \"{\\\"a\\\" 1}\"\n"
+       "                    (cat \"\\\"a\" (bytes-byte 1) \"b\\\"\") (cat \"\\\"a\" (bytes-byte 10) \"b\\\"\")\n"
+       "                    (cat \"\\\"\" (bytes-byte 255) \"\\\"\")\n"
+       "                    (cat \"\\\"\" (bytes-byte 192) (bytes-byte 128) \"\\\"\")\n"
+       "                    (cat \"\\\"\" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) \"\\\"\")))\n"
+       "         (ok (check-bad bad ok))\n"
+       "         (ok (chk (and (not (car (lite/parse-capped \"[[[1]]]\" 2))) (car (lite/parse-capped \"[[[1]]]\" 3))\n"
+       "                       (not (car (lite/parse-capped \"[]\" 0))) (car (lite/parse-capped \"42\" 0)))\n"
+       "                  \"depth cap\" ok))\n"
+       "         (bomb (cat \"[0\" (rep-str \",0\" 66000 (strbuf-new 132000)) \"]\"))\n"
+       "         (ok (chk (not (car (lite/parse-capped bomb 16))) \"node cap rejects 66k bomb\" ok))\n"
+       "         (env (map \"ok\" t \"err\" nil \"fenced\" (lite/json-false) \"n\" 7 \"xs\" (vec 1 \"hi\" (lite/json-false))))\n"
+       "         (ok (chk (and (equal (lite/stringify env) (full/stringify env))\n"
+       "                       (equal (lite/json-stringify env) (full/json-stringify env))\n"
+       "                       (equal (lite/parse-unique-capped \"{\\\"a\\\":1,\\\"b\\\":[true,null]}\" 16)\n"
+       "                              (full/parse-unique-capped \"{\\\"a\\\":1,\\\"b\\\":[true,null]}\" 16))\n"
+       "                       (not (car (lite/parse-unique-capped \"{\\\"a\\\":1,\\\"a\\\":2}\" 16))))\n"
+       "                  \"stringify/json-stringify/parse-unique-capped parity\" ok))\n"
+       "         (b4301 (pow-int 10 4300 1))\n"
+       "         (b4300 (- b4301 1))\n"
+       "         (r-bpos (xa-try (lambda () (lite/stringify b4301))))\n"
+       "         (r-bneg (xa-try (lambda () (lite/stringify (- 0 b4301)))))\n"
+       "         (ok (chk (and (eq (at r-bpos 0) 'err) (eq (at r-bneg 0) 'err)\n"
+       "                       (equal (lite/stringify b4300) (full/stringify b4300)))\n"
+       "                  \"BigInt >4300 digits rejected and 4300 digits parity\" ok))\n"
+       "         (r-dup1 (xa-try (lambda () (lite/stringify (map \"1\" 1 1 2)))))\n"
+       "         (r-dup2 (xa-try (lambda () (lite/stringify (map 'a 1 \"a\" 2)))))\n"
+       "         (r-dup3 (xa-try (lambda () (lite/stringify (map (cat (bytes-byte 195) (bytes-byte 169)) 1 (bytes-byte 233) 2)))))\n"
+       "         (s-mix (lite/stringify (map 1 10 \"2\" 20)))\n"
+       "         (ok (chk (and (eq (at r-dup1 0) 'err) (eq (at r-dup2 0) 'err) (eq (at r-dup3 0) 'err)\n"
+       "                       (car (lite/parse-capped s-mix 16)))\n"
+       "                  \"duplicate coerced/canonical map keys rejected cleanly\" ok)))\n"
+       "    (if ok 0 1)))\n"))
+
+;; Verify lib/os_ui_json_lite.aln compiles --caps none --strict-types, exports only its 9 symbols, and matches lib/json.aln.
+(def- test-desktop-json-lite () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
+         (djl-p (sh/path-join root "lib/os_ui_json_lite.aln"))
+         (djl-src (read-file djl-p))
+         (exps (parse-exports (s/split-lines djl-src) nil nil))
+         (imps (parse-imports (s/split-lines djl-src) nil))
+         (ok t)
+         (ok (chk (and (null imps) (fx= (len exps) 9)
+                       (all-in-s exps (list "json-true" "json-false" "json-null" "json-false-p" "json-null-p"
+                                            "parse-capped" "parse-unique-capped" "stringify" "json-stringify")))
+                  "djl: zero imports and exact 9 exports" ok))
+         (run-ok
+           (sh/with-temp-dir "osh_djl_"
+             (lambda ((tdir str)) -> bool
+               (let* ((drv (sh/path-join tdir "djl_parity.aln"))
+                      (_w (write-file drv (djl-parity-src)))
+                      (obj (sh/path-join tdir "djl.o"))
+                      (rc (sh/exec-cmd (list "./build/alien" "--lib" "--caps" "none" "--strict-types"
+                                             "--file" djl-p "--out-obj" obj) ""))
+                      (rr (if (fx= (at rc 0) 0)
+                            (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" drv) "")
+                            (vec 1 "" (at rc 2)))))
+                 (and (fx= (at rc 0) 0) (fx= (at rr 0) 0))))))
+         (ok (chk run-ok "djl: --caps none --strict-types build and full lib/json parity + hostile suite" ok)))
+    ok))
+
 ;; ---------------------------------------------------------------------------
 ;; Named skips for the cases whose modules land in later tracks (Section 11.3)
 ;; ---------------------------------------------------------------------------
@@ -1805,7 +1906,7 @@
 (def- print-skips () -> bool !io t)
 
 ;; CLI entry point.
-(def xa-cli-main () -> i64 (!io !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ok1 (test-disp-font))
          (ok2 (test-mod-mint))
          (ok3 (test-mod-check))
@@ -1829,8 +1930,9 @@
          (ok21 (test-shell))
          (ok22 (test-lock-hierarchy))
          (ok23 (test-mod-boundaries))
+         (ok24 (test-desktop-json-lite))
          (_ (print-skips)))
     (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 ok14 ok15
-             ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23)
-      (progn (print "[PASS] run_os_desktop_test: all 23 DISP, INPUT, WM, SHELL, LOCK and MOD test groups OK") 0)
+             ok16 ok17 ok18 ok19 ok20 ok21 ok22 ok23 ok24)
+      (progn (print "[PASS] run_os_desktop_test: all 24 DISP, INPUT, WM, SHELL, LOCK, MOD and JSON-LITE test groups OK") 0)
       1)))
