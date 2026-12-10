@@ -16,14 +16,7 @@ void *memcpy(void *dst, const void *src, size_t n) {
 }
 
 void secure_zero(void *buf, size_t n) {
-    uintptr_t addr = (uintptr_t)buf;
-    if ((addr & 7u) == 0u && (n & 7u) == 0u) {
-        volatile uint64_t *p64 = (volatile uint64_t *)buf;
-        size_t n64 = n >> 3;
-        for (size_t i = 0; i < n64; ++i) p64[i] = 0ull;
-        return;
-    }
-    volatile uint8_t *p = (volatile uint8_t *)buf;
+    volatile unsigned char *p = (volatile unsigned char *)buf;
     for (size_t i = 0; i < n; ++i) p[i] = 0u;
 }
 
@@ -525,7 +518,7 @@ void guest_main(void) {
     case DHW_SCEN_D: run_guest_scenario_d(); break;
     case DHW_SCEN_E: run_guest_scenario_e(bi->sealed_wctr); break;
     case DHW_SCEN_F: run_guest_scenario_f(); break;
-    case DHW_SCEN_G: run_guest_scenario_g(); break;
+    case DHW_SCEN_G: run_guest_scenario_g(bi->sealed_wctr); break;
     case DHW_SCEN_H: run_guest_scenario_h(bi->blk_op); break;
     case DHW_SCEN_I: run_guest_scenario_i(bi->interactive_flags); break;
     default:
