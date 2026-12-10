@@ -141,17 +141,35 @@
   (assert! (hsf/hstu-split4-args-ok-p 365 128) "split4 args ok")
   (assert! (not (hsf/hstu-split4-args-ok-p 262141 128)) "split4 L>262140 rejected")
   (assert! (not (hsf/hstu-split4-args-ok-p 16 268435456)) "split4 C>max rejected")
+  (assert! (hsf/hstu-vecn-args-ok-p 16384) "vecn args ok")
+  (assert! (not (hsf/hstu-vecn-args-ok-p 0)) "vecn N=0 rejected")
+  (assert! (not (hsf/hstu-vecn-args-ok-p 1073741821)) "vecn N>max rejected")
+  (assert! (hsf/hstu-head-args-ok-p 365 128) "head args ok")
+  (assert! (not (hsf/hstu-head-args-ok-p 262141 128)) "head L>max rejected")
+  (assert! (not (hsf/hstu-head-args-ok-p 16 65536)) "head D>max rejected")
   (assert! (fails-p (lambda () (sbm/sb-gemm-launch-line 1 2 "p:0" "h:1" "h:2" "r:0" 0 8 8))) "gemm launch fail-closed")
   (assert! (fails-p (lambda () (sbm/sb-tbe-u8-launch-line 1 "h:1" "h:2" "h:3" "p:1" "p:2" "r:0" 8 2 16 32))) "tbe launch D!=64 fail-closed")
   (assert! (fails-p (lambda () (hsf/hstu-pack4w-launch-line 1 "h:1" "h:2" "h:3" "h:4" "r:0" 65536 4))) "pack4w launch fail-closed")
   (assert! (fails-p (lambda () (hsf/hstu-split4-launch-line 1 "r:1" "r:2" "r:3" "r:4" "r:5" 262141 4))) "split4 launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-cat-pk3-launch-line 1 "r:1" "r:2" "r:3" 262141 4))) "cat-pk3 launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-unpack-4dw-sgd-launch-line 1 "r:0" "p:0" "p:1" "p:2" "p:3" "r:1" "r:2" "r:3" "r:4" 65536 4 "-0.01"))) "unpack-4dw launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-mul-pair-launch-line 1 "r:0" "r:1" "r:2" "r:3" "r:4" 0))) "mul-pair launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-sgd-pair-launch-line 1 "p:0" "r:0" "p:1" "r:1" "r:2" "r:3" 0 "-0.01"))) "sgd-pair launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-head-bwd-dx-launch-line 1 "r:0" "p:2" "p:3" "r:1" 16 65536 "0.0625"))) "head-dx launch fail-closed")
+  (assert! (fails-p (lambda () (hsf/hstu-head-bwd-wsgd-launch-line 1 "r:0" "r:1" "p:2" "p:3" "p:4" "r:2" "r:3" 16 65536 "0.0625" "-0.01"))) "head-wsgd launch fail-closed")
   (let ((l-bn8 (sbm/sb-gemm-launch-line 11 12 "p:0" "h:1" "h:2" "r:0" 32 512 13))
         (l-bn4 (sbm/sb-gemm-launch-line 11 12 "r:1" "h:3" "h:4" "r:2" 32 64 256))
         (l-b4x (sbm/sb-gemm-bn4-launch-line 12 "r:1" "h:3" "h:4" "r:2" 32 64 256))
         (l-sig (sbm/sb-sig-launch-line 13 "r:5" "h:6" "h:7" "r:8" 32 256))
         (l-tbe (sbm/sb-tbe-u8-launch-line 14 "h:1" "h:2" "h:3" "p:1" "p:2" "r:0" 256 26 520000 64))
         (l-pk4 (hsf/hstu-pack4w-launch-line 15 "h:1" "h:2" "h:3" "h:4" "r:0" 128 128))
-        (l-sp4 (hsf/hstu-split4-launch-line 16 "r:1" "r:2" "r:3" "r:4" "r:5" 365 128)))
+        (l-sp4 (hsf/hstu-split4-launch-line 16 "r:1" "r:2" "r:3" "r:4" "r:5" 365 128))
+        (l-cat (hsf/hstu-cat-pk3-launch-line 17 "r:1" "r:2" "r:3" 365 128))
+        (l-unp (hsf/hstu-unpack-4dw-sgd-launch-line 18 "r:0" "p:0" "p:1" "p:2" "p:3" "r:1" "r:2" "r:3" "r:4" 128 128 "-0.01"))
+        (l-mp (hsf/hstu-mul-pair-launch-line 19 "r:0" "r:1" "r:2" "r:3" "r:4" 46720))
+        (l-sp (hsf/hstu-sgd-pair-launch-line 20 "p:0" "r:0" "p:1" "r:1" "r:2" "r:3" 16384 "-0.01"))
+        (l-hdx (hsf/hstu-head-bwd-dx-launch-line 21 "r:0" "p:2" "p:3" "r:1" 365 128 "0.002739726"))
+        (l-hw (hsf/hstu-head-bwd-wsgd-launch-line 22 "r:0" "r:1" "p:2" "p:3" "p:4" "r:2" "r:3" 365 128 "0.002739726" "-0.01")))
     (assert! (strx/starts-with l-bn8 "KERNEL_LAUNCH 11 64 1 1 128 1 1 0 7 ") "bn8 header")
     (assert! (strx/starts-with l-bn4 "KERNEL_LAUNCH 12 16 1 1 128 1 1 0 7 ") "bn4 header")
     (assert! (equal l-bn4 l-b4x) "bn4 explicit parity")
@@ -159,6 +177,12 @@
     (assert! (strx/starts-with l-tbe "KERNEL_LAUNCH 14 32 26 1 128 1 1 0 10 ") "tbe header")
     (assert! (strx/starts-with l-pk4 "KERNEL_LAUNCH 15 128 1 1 128 1 1 0 7 ") "pack4 header")
     (assert! (strx/starts-with l-sp4 "KERNEL_LAUNCH 16 1 92 1 128 1 1 0 7 ") "split4 header")
+    (assert! (strx/starts-with l-cat "KERNEL_LAUNCH 17 1 92 1 128 1 1 0 5 ") "cat3 header")
+    (assert! (strx/starts-with l-unp "KERNEL_LAUNCH 18 1 32 1 128 1 1 0 12 ") "unpack4 header")
+    (assert! (strx/starts-with l-mp "KERNEL_LAUNCH 19 92 1 1 128 1 1 0 6 ") "mul-pair header")
+    (assert! (strx/starts-with l-sp "KERNEL_LAUNCH 20 32 1 1 128 1 1 0 8 ") "sgd-pair header")
+    (assert! (strx/starts-with l-hdx "KERNEL_LAUNCH 21 1 92 1 128 1 1 0 7 ") "head-dx header")
+    (assert! (strx/starts-with l-hw "KERNEL_LAUNCH 22 129 1 1 128 1 1 0 11 ") "head-wsgd header")
     t))
 
 ;; Runs ptxas -v on one PTX module for one SM arch, asserting 0 stack / 0 spill / 0 warnings.
@@ -187,7 +211,7 @@
       (ptxas-one! ptxas dir arch (car (car pairs)) (cdr (car pairs)))
       (ptxas-arch! ptxas dir arch (cdr pairs)))))
 
-;; Verifies ptxas -v across sm_80/86/90/100 for all 6 kernels.
+;; Verifies ptxas -v across sm_80/86/90/100 for all 12 kernels.
 (def- gate1-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((p0 (sh/which "ptxas"))
          (ptxas (cond ((not (null p0)) p0)
@@ -200,12 +224,18 @@
                          (cons (sbm/sb-sig-name) (sbm/sb-sig-ptx))
                          (cons (sbm/sb-tbe-u8-name) (sbm/sb-tbe-u8-ptx))
                          (cons (hsf/hstu-pack4w-name) (hsf/hstu-pack4w-ptx))
-                         (cons (hsf/hstu-split4-name) (hsf/hstu-split4-ptx)))))
+                         (cons (hsf/hstu-split4-name) (hsf/hstu-split4-ptx))
+                         (cons (hsf/hstu-cat-pk3-name) (hsf/hstu-cat-pk3-ptx))
+                         (cons (hsf/hstu-unpack-4dw-sgd-name) (hsf/hstu-unpack-4dw-sgd-ptx))
+                         (cons (hsf/hstu-mul-pair-name) (hsf/hstu-mul-pair-ptx))
+                         (cons (hsf/hstu-sgd-pair-name) (hsf/hstu-sgd-pair-ptx))
+                         (cons (hsf/hstu-head-bwd-dx-name) (hsf/hstu-head-bwd-dx-ptx))
+                         (cons (hsf/hstu-head-bwd-wsgd-name) (hsf/hstu-head-bwd-wsgd-ptx)))))
         (ptxas-arch! ptxas dir "sm_80" pairs)
         (ptxas-arch! ptxas dir "sm_86" pairs)
         (ptxas-arch! ptxas dir "sm_90" pairs)
         (ptxas-arch! ptxas dir "sm_100" pairs)
-        (print "[PASS] Gate 1b: ptxas -v clean (0 stack/0 spill/0 warnings) across sm_80/86/90/100")))
+        (print "[PASS] Gate 1b: ptxas -v clean (0 stack/0 spill/0 warnings) across sm_80/86/90/100 (12 kernels)")))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -319,6 +349,97 @@
            ((o1 !f64-vec) (put out (fx+ obase j) (f64+ (at out (fx+ obase j)) dv))))
       (ref-tbe-row o1 q gr sc bi obase (fx+ j 1)))))
 
+;; FP64 reference for cat_pk3_du: [pk0;pk1;pk2] (3*L*C) + du (L*C) -> [L, 4*C].
+(def- ref-cat-pk3 ((pk f32-vec) (du f32-vec) (l i64) (c i64)) -> f64-vec
+  (ref-cat-pk3-loop (f64-vec-make (fx* (fx* l c) 4) 0.0) pk du 0 (fx* l c) c))
+
+;; Element loop for ref-cat-pk3.
+(def- ref-cat-pk3-loop ((out !f64-vec) (pk f32-vec) (du f32-vec) (i i64) (n i64) (c i64)) -> !f64-vec
+  (if (fx>= i n) out
+    (let* ((row (fx/ i c))
+           (col (fxmod i c))
+           (base (fx+ (fx* row (fx* 4 c)) col))
+           ((o1 !f64-vec) (put out base (at pk i)))
+           ((o2 !f64-vec) (put o1 (fx+ base c) (at pk (fx+ i n))))
+           ((o3 !f64-vec) (put o2 (fx+ base (fx* 2 c)) (at pk (fx+ i (fx* 2 n)))))
+           ((o4 !f64-vec) (put o3 (fx+ base (fx* 3 c)) (at du i))))
+      (ref-cat-pk3-loop o4 pk du (fx+ i 1) n c))))
+
+;; FP64 reference for unpack_4dw_sgd chunk qidx: w[i] + neg_lr * dw4[row, qidx*C + col].
+(def- ref-unpack4-sgd ((dw4 f32-vec) (w f32-vec) (r i64) (c i64) (qidx i64) (neg-lr f64)) -> f64-vec
+  (ref-unpack4-loop (f64-vec-make (fx* r c) 0.0) dw4 w 0 (fx* r c) c qidx neg-lr))
+
+;; Element loop for ref-unpack4-sgd.
+(def- ref-unpack4-loop ((out !f64-vec) (dw4 f32-vec) (w f32-vec) (i i64) (n i64) (c i64) (qidx i64) (neg-lr f64)) -> !f64-vec
+  (if (fx>= i n) out
+    (let* ((row (fx/ i c))
+           (col (fxmod i c))
+           (sidx (fx+ (fx+ (fx* row (fx* 4 c)) (fx* qidx c)) col))
+           ((o1 !f64-vec) (put out i (f64+ (at w i) (f64* neg-lr (at dw4 sidx))))))
+      (ref-unpack4-loop o1 dw4 w (fx+ i 1) n c qidx neg-lr))))
+
+;; FP64 reference for elementwise product a[i] * b[i].
+(def- ref-mul ((a f32-vec) (b f32-vec) (n i64)) -> f64-vec
+  (ref-mul-loop (f64-vec-make n 0.0) a b 0 n))
+
+;; Element loop for ref-mul.
+(def- ref-mul-loop ((out !f64-vec) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) out
+    (let (((o1 !f64-vec) (put out i (f64* (at a i) (at b i)))))
+      (ref-mul-loop o1 a b (fx+ i 1) n))))
+
+;; FP64 reference for SGD: w[i] + neg_lr * g[i].
+(def- ref-sgd ((w f32-vec) (g f32-vec) (n i64) (neg-lr f64)) -> f64-vec
+  (ref-sgd-loop (f64-vec-make n 0.0) w g 0 n neg-lr))
+
+;; Element loop for ref-sgd.
+(def- ref-sgd-loop ((out !f64-vec) (w f32-vec) (g f32-vec) (i i64) (n i64) (neg-lr f64)) -> !f64-vec
+  (if (fx>= i n) out
+    (let (((o1 !f64-vec) (put out i (f64+ (at w i) (f64* neg-lr (at g i))))))
+      (ref-sgd-loop o1 w g (fx+ i 1) n neg-lr))))
+
+;; FP64 reference for head backward dx[r, c] = (prob[r]*inv_l + negy[r]) * w[c].
+(def- ref-head-dx ((prob f32-vec) (negy f32-vec) (w f32-vec) (l i64) (d i64) (inv-l f64)) -> f64-vec
+  (ref-head-dx-loop (f64-vec-make (fx* l d) 0.0) prob negy w 0 (fx* l d) d inv-l))
+
+;; Element loop for ref-head-dx.
+(def- ref-head-dx-loop ((out !f64-vec) (prob f32-vec) (negy f32-vec) (w f32-vec) (i i64) (n i64) (d i64) (inv-l f64)) -> !f64-vec
+  (if (fx>= i n) out
+    (let* ((r (fx/ i d))
+           (c (fxmod i d))
+           (dz (f64+ (f64* (at prob r) inv-l) (at negy r)))
+           ((o1 !f64-vec) (put out i (f64* dz (at w c)))))
+      (ref-head-dx-loop o1 prob negy w (fx+ i 1) n d inv-l))))
+
+;; FP64 reference for head backward w10 SGD: w10[c] + neg_lr * sum_r xl[r,c] * (prob[r]*inv_l + negy[r]).
+(def- ref-head-w10 ((xl f32-vec) (prob f32-vec) (negy f32-vec) (w10 f32-vec) (l i64) (d i64) (inv-l f64) (neg-lr f64)) -> f64-vec
+  (ref-head-w10-col (f64-vec-make d 0.0) xl prob negy w10 0 l d inv-l neg-lr))
+
+;; Column loop for ref-head-w10.
+(def- ref-head-w10-col ((out !f64-vec) (xl f32-vec) (prob f32-vec) (negy f32-vec) (w10 f32-vec)
+                        (c i64) (l i64) (d i64) (inv-l f64) (neg-lr f64)) -> !f64-vec
+  (if (fx>= c d) out
+    (let* ((s (ref-head-w10-sum xl prob negy 0 l c d inv-l 0.0))
+           ((o1 !f64-vec) (put out c (f64+ (at w10 c) (f64* neg-lr s)))))
+      (ref-head-w10-col o1 xl prob negy w10 (fx+ c 1) l d inv-l neg-lr))))
+
+;; Row sum for ref-head-w10.
+(def- ref-head-w10-sum ((xl f32-vec) (prob f32-vec) (negy f32-vec) (r i64) (l i64) (c i64) (d i64) (inv-l f64) (acc f64)) -> f64
+  (if (fx>= r l) acc
+    (let ((dz (f64+ (f64* (at prob r) inv-l) (at negy r))))
+      (ref-head-w10-sum xl prob negy (fx+ r 1) l c d inv-l (f64+ acc (f64* (at xl (fx+ (fx* r d) c)) dz))))))
+
+;; FP64 reference for head backward w11 SGD: w11[0] + neg_lr * sum_r (prob[r]*inv_l + negy[r]).
+(def- ref-head-w11 ((prob f32-vec) (negy f32-vec) (w11 f64) (l i64) (inv-l f64) (neg-lr f64)) -> f64-vec
+  (let* ((s (ref-head-b-sum prob negy 0 l inv-l 0.0))
+         ((o !f64-vec) (f64-vec-make 1 0.0)))
+    (put o 0 (f64+ w11 (f64* neg-lr s)))))
+
+;; Row sum for ref-head-w11.
+(def- ref-head-b-sum ((prob f32-vec) (negy f32-vec) (r i64) (l i64) (inv-l f64) (acc f64)) -> f64
+  (if (fx>= r l) acc
+    (ref-head-b-sum prob negy (fx+ r 1) l inv-l (f64+ acc (f64+ (f64* (at prob r) inv-l) (at negy r))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live CUDA daemon helpers & parity / misaligned / A-B-A / 719 tests
 ;; ---------------------------------------------------------------------------
@@ -341,12 +462,17 @@
 (def- upload-u8! ((sess rt/RtSession) (v u8-vec)) -> i64 (!io !fs !net !try)
   (must-ok "UPLOAD u8" (rt/rt-upload-bytes sess 'u8 (len v) v)))
 
-;; Injects a byte shift on %rd0 in PTX right after loading p_x / p_in / p_q for misaligned-base testing.
-(def- shift-ptx-rd0 ((ptx str) (needle str) (shift-bytes i64)) -> str
+;; Injects a byte shift on ptr-reg and -1 on len-reg right after needle for misaligned-base testing.
+(def- shift-ptx-reg ((ptx str) (needle str) (ptr-reg str) (len-reg str) (shift-bytes i64)) -> str
   (let ((i (string-find ptx needle 0)))
-    (if (fx< i 0) (error (cat "shift-ptx-rd0: needle not found: " needle))
+    (if (fx< i 0) (error (cat "shift-ptx-reg: needle not found: " needle))
       (let ((e (fx+ i (len needle))))
-        (cat (sub ptx 0 e) "\n  add.u64 %rd0, %rd0, " (str shift-bytes) "; sub.u64 %rd1, %rd1, 1;" (sub ptx e (len ptx)))))))
+        (cat (sub ptx 0 e) "\n  add.u64 " ptr-reg ", " ptr-reg ", " (str shift-bytes)
+             "; sub.u64 " len-reg ", " len-reg ", 1;" (sub ptx e (len ptx)))))))
+
+;; Injects a byte shift on %rd0/%rd1 right after needle for misaligned-base testing.
+(def- shift-ptx-rd0 ((ptx str) (needle str) (shift-bytes i64)) -> str
+  (shift-ptx-reg ptx needle "%rd0" "%rd1" shift-bytes))
 
 ;; Tests one GEMM+Bias+ReLU kernel (BN=4 or BN=8) against FP64 reference, optionally with +4B X shift.
 (def- test-gemm-one! ((sess rt/RtSession) (label str) (kid i64) (bn i64) (m i64) (n i64) (k i64) (shift4 bool)) -> bool (!io !fs !net !try)
@@ -482,6 +608,121 @@
     (assert! (f64< err 1.0e-5) (cat label " max_abs=" (str err)))
     t))
 
+;; Tests hstu_cat_pk3_du_v4_f32 against FP64 reference (bit-exact), optionally with +4B pk shift.
+(def- test-cat-pk3-one! ((sess rt/RtSession) (label str) (kid i64) (l i64) (c i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((n (fx* l c))
+         (pk (gen-f32 (fx* n 3) (fx+ l (fx* c 3)) 1.0))
+         (du (gen-f32 n (fx+ l (fx* c 7)) 1.0))
+         (ref (ref-cat-pk3 pk du l c))
+         (hpk (must-ok "up pk" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 pk) pk))))
+         (hdu (must-ok "up du" (rt/rt-upload-f32 sess du)))
+         (l0 (cat "FILL f32 " (str (fx+ (fx* n 4) 8)) " 7.0"))
+         (l1 (hsf/hstu-cat-pk3-launch-line kid "p:0" "p:1" "r:0" l c))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 2 '(0) (list l0 l1))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hpk hdu) nil)))
+         (got (must-ok "dl" (rt/rt-download-f32 sess (car outs))))
+         (err (max-abs-err got ref 0 (fx* n 4) 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (cons hpk (cons hdu outs)))))
+    (assert! (f64= err 0.0) (cat label " max_abs=" (str err)))
+    t))
+
+;; Tests hstu_unpack_4dw_sgd_f32 against FP64 reference, optionally with +4B dw4 shift.
+(def- test-unpack4-sgd-one! ((sess rt/RtSession) (label str) (kid i64) (r i64) (c i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((n (fx* r c))
+         (dw4 (gen-f32 (fx* n 4) (fx+ r (fx* c 5)) 1.0))
+         (w0 (gen-f32 n 11 0.5)) (w1 (gen-f32 n 22 0.5)) (w2 (gen-f32 n 33 0.5)) (w3 (gen-f32 n 44 0.5))
+         (hdw (must-ok "up dw4" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 dw4) dw4))))
+         (h0 (must-ok "up w0" (rt/rt-upload-f32 sess w0))) (h1 (must-ok "up w1" (rt/rt-upload-f32 sess w1)))
+         (h2 (must-ok "up w2" (rt/rt-upload-f32 sess w2))) (h3 (must-ok "up w3" (rt/rt-upload-f32 sess w3)))
+         (l0 (cat "FILL f32 " (str n) " 7.0"))
+         (l4 (hsf/hstu-unpack-4dw-sgd-launch-line kid "p:0" "p:1" "p:2" "p:3" "p:4" "r:0" "r:1" "r:2" "r:3" r c "-0.01"))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 5 '(0 1 2 3) (list l0 l0 l0 l0 l4))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hdw h0 h1 h2 h3) nil)))
+         (e0 (max-abs-err (must-ok "dl0" (rt/rt-download-f32 sess (nth 0 outs))) (ref-unpack4-sgd dw4 w0 r c 0 -0.01) 0 n 0.0))
+         (e1 (max-abs-err (must-ok "dl1" (rt/rt-download-f32 sess (nth 1 outs))) (ref-unpack4-sgd dw4 w1 r c 1 -0.01) 0 n 0.0))
+         (e2 (max-abs-err (must-ok "dl2" (rt/rt-download-f32 sess (nth 2 outs))) (ref-unpack4-sgd dw4 w2 r c 2 -0.01) 0 n 0.0))
+         (e3 (max-abs-err (must-ok "dl3" (rt/rt-download-f32 sess (nth 3 outs))) (ref-unpack4-sgd dw4 w3 r c 3 -0.01) 0 n 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hdw h0 h1 h2 h3) outs))))
+    (assert! (and (f64< e0 1.0e-5) (f64< e1 1.0e-5) (f64< e2 1.0e-5) (f64< e3 1.0e-5))
+             (cat label " err=" (str e0) "/" (str e1) "/" (str e2) "/" (str e3)))
+    t))
+
+;; Tests hstu_mul_pair_f32 against FP64 reference, optionally with +4B dg shift.
+(def- test-mul-pair-one! ((sess rt/RtSession) (label str) (kid i64) (n i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((dg (gen-f32 n 61 0.5)) (u (gen-f32 n 62 0.5)) (a (gen-f32 n 63 0.5))
+         (hdg (must-ok "up dg" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 dg) dg))))
+         (hu (must-ok "up u" (rt/rt-upload-f32 sess u))) (ha (must-ok "up a" (rt/rt-upload-f32 sess a)))
+         (l0 (cat "FILL f32 " (str n) " 7.0"))
+         (l2 (hsf/hstu-mul-pair-launch-line kid "p:0" "p:1" "p:2" "r:0" "r:1" n))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 3 '(0 1) (list l0 l0 l2))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hdg hu ha) nil)))
+         (ea (max-abs-err (must-ok "dla" (rt/rt-download-f32 sess (nth 0 outs))) (ref-mul dg u n) 0 n 0.0))
+         (eu (max-abs-err (must-ok "dlu" (rt/rt-download-f32 sess (nth 1 outs))) (ref-mul dg a n) 0 n 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hdg hu ha) outs))))
+    (assert! (and (f64< ea 1.0e-5) (f64< eu 1.0e-5)) (cat label " err=" (str ea) "/" (str eu)))
+    t))
+
+;; Tests hstu_sgd_pair_f32 against FP64 reference, optionally with +4B w0 shift.
+(def- test-sgd-pair-one! ((sess rt/RtSession) (label str) (kid i64) (n i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((w0 (gen-f32 n 71 0.5)) (g0 (gen-f32 n 72 0.5)) (w1 (gen-f32 n 73 0.5)) (g1 (gen-f32 n 74 0.5))
+         (hw0 (must-ok "up w0" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 w0) w0))))
+         (hg0 (must-ok "up g0" (rt/rt-upload-f32 sess g0)))
+         (hw1 (must-ok "up w1" (rt/rt-upload-f32 sess w1)))
+         (hg1 (must-ok "up g1" (rt/rt-upload-f32 sess g1)))
+         (l0 (cat "FILL f32 " (str n) " 7.0"))
+         (l2 (hsf/hstu-sgd-pair-launch-line kid "p:0" "p:1" "p:2" "p:3" "r:0" "r:1" n "-0.01"))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 4 '(0 1) (list l0 l0 l2))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hw0 hg0 hw1 hg1) nil)))
+         (e0 (max-abs-err (must-ok "dl0" (rt/rt-download-f32 sess (nth 0 outs))) (ref-sgd w0 g0 n -0.01) 0 n 0.0))
+         (e1 (max-abs-err (must-ok "dl1" (rt/rt-download-f32 sess (nth 1 outs))) (ref-sgd w1 g1 n -0.01) 0 n 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hw0 hg0 hw1 hg1) outs))))
+    (assert! (and (f64< e0 1.0e-5) (f64< e1 1.0e-5)) (cat label " err=" (str e0) "/" (str e1)))
+    t))
+
+;; Tests hstu_head_bwd_dx_f32 against FP64 reference, optionally with +4B w shift.
+(def- test-head-dx-one! ((sess rt/RtSession) (label str) (kid i64) (l i64) (d i64) (shift4 bool)) -> bool (!io !fs !net !try)
+  (let* ((inv-l (f64/ 1.0 (f64 l)))
+         (prob (gen-f32 l 81 0.5)) (negy (gen-f32 l 82 0.1)) (w (gen-f32 d 83 0.5))
+         (ref (ref-head-dx prob negy w l d inv-l))
+         (hp (must-ok "up p" (rt/rt-upload-f32 sess prob)))
+         (hn (must-ok "up n" (rt/rt-upload-f32 sess negy)))
+         (hw (must-ok "up w" (rt/rt-upload-f32 sess (if shift4 (prepend-f32 w) w))))
+         (l0 (cat "FILL f32 " (str (fx* l d)) " 7.0"))
+         (l1 (hsf/hstu-head-bwd-dx-launch-line kid "p:0" "p:1" "p:2" "r:0" l d (str inv-l)))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 3 '(0) (list l0 l1))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hp hn hw) nil)))
+         (err (max-abs-err (must-ok "dl" (rt/rt-download-f32 sess (car outs))) ref 0 (fx* l d) 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hp hn hw) outs))))
+    (assert! (f64< err 1.0e-5) (cat label " max_abs=" (str err)))
+    t))
+
+;; Tests hstu_head_bwd_wsgd_f32 against FP64 reference.
+(def- test-head-wsgd-one! ((sess rt/RtSession) (label str) (kid i64) (l i64) (d i64)) -> bool (!io !fs !net !try)
+  (let* ((inv-l (f64/ 1.0 (f64 l)))
+         (xl (gen-f32 (fx* l d) 91 0.5)) (prob (gen-f32 l 92 0.5)) (negy (gen-f32 l 93 0.1))
+         (w10 (gen-f32 d 94 0.5)) (w11 (f32-vec-make 1 -0.15))
+         (hxl (must-ok "up xl" (rt/rt-upload-f32 sess xl)))
+         (hp (must-ok "up p" (rt/rt-upload-f32 sess prob)))
+         (hn (must-ok "up n" (rt/rt-upload-f32 sess negy)))
+         (hw10 (must-ok "up w10" (rt/rt-upload-f32 sess w10)))
+         (hw11 (must-ok "up w11" (rt/rt-upload-f32 sess w11)))
+         (l0 (cat "FILL f32 " (str d) " 7.0"))
+         (l1 "FILL f32 1 7.0")
+         (l2 (hsf/hstu-head-bwd-wsgd-launch-line kid "p:0" "p:1" "p:2" "p:3" "p:4" "r:0" "r:1" l d (str inv-l) "-0.01"))
+         (pid (must-ok "pc" (rt/rt-plan-create sess 5 '(0 1) (list l0 l1 l2))))
+         (outs (must-ok "pr" (rt/rt-plan-run sess pid (list hxl hp hn hw10 hw11) nil)))
+         (e10 (max-abs-err (must-ok "dl10" (rt/rt-download-f32 sess (nth 0 outs))) (ref-head-w10 xl prob negy w10 l d inv-l -0.01) 0 d 0.0))
+         (e11 (max-abs-err (must-ok "dl11" (rt/rt-download-f32 sess (nth 1 outs))) (ref-head-w11 prob negy -0.15 l inv-l -0.01) 0 1 0.0))
+         (_pf (rt/rt-plan-free sess pid))
+         (_f (free-all! sess (append (list hxl hp hn hw10 hw11) outs))))
+    (assert! (and (f64< e10 1.0e-5) (f64< e11 1.0e-5)) (cat label " err=" (str e10) "/" (str e11)))
+    t))
+
 ;; Live CUDA-Graph A/B/A bit-exact replay check on BN4 GEMM + sigmoid plan.
 (def- test-cgraph-aba! ((sess rt/RtSession) (k-bn4 i64) (k-sig i64)) -> bool (!io !fs !net !try)
   (let* ((m 17) (n 16) (k 13)
@@ -517,15 +758,17 @@
     (print "[PASS] Gate 2c: live CUDA-Graph A/B/A bit-exact replay verified")
     t))
 
-;; Starts an isolated CUDA daemon, runs launch-cmd on loaded kernel, and asserts a fail-closed trap error.
+;; Starts an isolated CUDA daemon, runs launch-cmd on loaded kernel, and asserts a fail-closed 719 trap error.
 (def- check-trap-res! ((gpu rt/RtSession) (label str) (r any)) -> bool (!io !fs !net !exec !try)
-  (let ((_s (xa-try (lambda () (rt/rt-stop gpu))))
-        (failed (or (eq (at r 0) 'err)
-                    (and (pairp (at r 1)) (eq (car (at r 1)) 'err)))))
+  (let* ((_s (xa-try (lambda () (rt/rt-stop gpu))))
+         (failed (or (eq (at r 0) 'err)
+                     (and (pairp (at r 1)) (eq (car (at r 1)) 'err))))
+         (msg (format-sexp r)))
     (assert! failed (cat "trap probe did NOT fail closed: " label))
+    (assert! (strx/contains msg "719") (cat "trap probe missing CUDA 719: " label " got " msg))
     t))
 
-;; Runs live fail-closed 719 trap probes (undersized len, R>65535, D!=64, bx!=128) in isolated daemons.
+;; Runs live fail-closed 719 trap probes (undersized len, R>65535, D!=64, bx!=128, head D>65535) in isolated daemons.
 (def- gate2d-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
   ;; 1. Undersized output buffer on BN4 GEMM (y_len=4 < M*N=16) -> 719 trap
   (let* ((g1 (must-ok "start t1" (rt/rt-start launcher "cuda")))
@@ -539,12 +782,12 @@
                                             " r:f32:" (str hw) " r:f32:" (str hb) " w:f32:" (str hy)
                                             " s:u32:4 s:u32:4 s:u32:4")))))))
     (check-trap-res! g1 "undersized y_len BN4" r1))
-  ;; 2. Out-of-range R > 65535 on hstu_pack_4w_colcat_f32 -> 719 trap
+  ;; 2. Out-of-range R > 65535 on hstu_pack_4w_colcat_f32 (buffers >= R*C so R>65535 trap fires) -> 719 trap
   (let* ((g2 (must-ok "start t2" (rt/rt-start launcher "cuda")))
          (r2 (xa-try (lambda ()
                        (let* ((kid (load-ptx! g2 (hsf/hstu-pack4w-name) (hsf/hstu-pack4w-ptx) 128))
-                              (h (must-ok "h" (rt/rt-upload-f32 g2 (f32-vec-make 16 1.0))))
-                              (ho (must-ok "o" (rt/rt-upload-f32 g2 (f32-vec-make 64 0.0)))))
+                              (h (must-ok "h" (rt/rt-upload-f32 g2 (f32-vec-make 65536 1.0))))
+                              (ho (must-ok "o" (rt/rt-upload-f32 g2 (f32-vec-make 262144 0.0)))))
                          (rt/rt-rpc g2 (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 128 1 1 0 7 r:f32:" (str h)
                                             " r:f32:" (str h) " r:f32:" (str h) " r:f32:" (str h)
                                             " w:f32:" (str ho) " s:u32:65536 s:u32:1")))))))
@@ -576,10 +819,56 @@
                                             " w:f32:" (str hq) " w:f32:" (str hk) " w:f32:" (str hv) " w:f32:" (str hu)
                                             " s:u32:1 s:u32:4")))))))
     (check-trap-res! g4 "bx!=128 split4" r4))
-  (print "[PASS] Gate 2d: live fail-closed 719 trap probes verified (undersized len, R>65535, D!=64, bx!=128)")
+  ;; 5. Out-of-range D > 65535 on hstu_head_bwd_wsgd_f32 (buffers >= L*D so D>65535 trap fires) -> 719 trap
+  (let* ((g5 (must-ok "start t5" (rt/rt-start launcher "cuda")))
+         (r5 (xa-try (lambda ()
+                       (let* ((kid (load-ptx! g5 (hsf/hstu-head-bwd-wsgd-name) (hsf/hstu-head-bwd-wsgd-ptx) 128))
+                              (hb (must-ok "b" (rt/rt-upload-f32 g5 (f32-vec-make 65536 1.0))))
+                              (h1 (must-ok "h1" (rt/rt-upload-f32 g5 (f32-vec-make 1 1.0))))
+                              (ho (must-ok "o" (rt/rt-upload-f32 g5 (f32-vec-make 65536 0.0))))
+                              (ho1 (must-ok "o1" (rt/rt-upload-f32 g5 (f32-vec-make 1 0.0)))))
+                         (rt/rt-rpc g5 (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 128 1 1 0 11 r:f32:" (str hb)
+                                            " r:f32:" (str h1) " r:f32:" (str h1) " r:f32:" (str hb) " r:f32:" (str h1)
+                                            " w:f32:" (str ho) " w:f32:" (str ho1)
+                                            " s:u32:1 s:u32:65536 s:f32:1.0 s:f32:-0.01")))))))
+    (check-trap-res! g5 "D>65535 head_wsgd" r5))
+  (print "[PASS] Gate 2d: live fail-closed 719 trap probes verified (undersized len, R>65535, D!=64, bx!=128, D>65535)")
   t)
 
-;; Runs Gate 2a (all 6 kernels aligned+odd), Gate 2b (+4B/+1B misaligned fallback), and Gate 2c (A/B/A).
+;; Runs Gate 2a (HSTU training kernels) and Gate 2b (+4B misaligned fallback for HSTU training kernels).
+(def- gate2-hstu-train! ((gpu rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((k-cat (load-ptx! gpu (hsf/hstu-cat-pk3-name) (hsf/hstu-cat-pk3-ptx) 128))
+         (k-unp (load-ptx! gpu (hsf/hstu-unpack-4dw-sgd-name) (hsf/hstu-unpack-4dw-sgd-ptx) 128))
+         (k-mp (load-ptx! gpu (hsf/hstu-mul-pair-name) (hsf/hstu-mul-pair-ptx) 128))
+         (k-sp (load-ptx! gpu (hsf/hstu-sgd-pair-name) (hsf/hstu-sgd-pair-ptx) 128))
+         (k-hdx (load-ptx! gpu (hsf/hstu-head-bwd-dx-name) (hsf/hstu-head-bwd-dx-ptx) 128))
+         (k-hw (load-ptx! gpu (hsf/hstu-head-bwd-wsgd-name) (hsf/hstu-head-bwd-wsgd-ptx) 128))
+         (k-cat-m (load-ptx! gpu (hsf/hstu-cat-pk3-name) (shift-ptx-rd0 (hsf/hstu-cat-pk3-ptx) "ld.param.u64 %rd0, [p_pk]; ld.param.u64 %rd1, [p_pk_len];" 4) 128))
+         (k-unp-m (load-ptx! gpu (hsf/hstu-unpack-4dw-sgd-name) (shift-ptx-reg (hsf/hstu-unpack-4dw-sgd-ptx) "ld.param.u64 %rd0, [p_dw4]; ld.param.u64 %rd20, [p_dw4_len];" "%rd0" "%rd20" 4) 128))
+         (k-mp-m (load-ptx! gpu (hsf/hstu-mul-pair-name) (shift-ptx-reg (hsf/hstu-mul-pair-ptx) "ld.param.u64 %rd0, [p_dg]; ld.param.u64 %rd11, [p_dg_len];" "%rd0" "%rd11" 4) 128))
+         (k-sp-m (load-ptx! gpu (hsf/hstu-sgd-pair-name) (shift-ptx-reg (hsf/hstu-sgd-pair-ptx) "ld.param.u64 %rd0, [p_w0]; ld.param.u64 %rd11, [p_w0_len];" "%rd0" "%rd11" 4) 128))
+         (k-hdx-m (load-ptx! gpu (hsf/hstu-head-bwd-dx-name) (shift-ptx-reg (hsf/hstu-head-bwd-dx-ptx) "ld.param.u64 %rd2, [p_w]; ld.param.u64 %rd11, [p_w_len];" "%rd2" "%rd11" 4) 128)))
+    (test-cat-pk3-one! gpu "cat_pk3 aligned 16x128" k-cat 16 128 nil)
+    (test-cat-pk3-one! gpu "cat_pk3 odd 13x19" k-cat 13 19 nil)
+    (test-unpack4-sgd-one! gpu "unpack4_sgd aligned 16x32" k-unp 16 32 nil)
+    (test-unpack4-sgd-one! gpu "unpack4_sgd odd 7x13" k-unp 7 13 nil)
+    (test-mul-pair-one! gpu "mul_pair aligned 512" k-mp 512 nil)
+    (test-mul-pair-one! gpu "mul_pair odd 137" k-mp 137 nil)
+    (test-sgd-pair-one! gpu "sgd_pair aligned 512" k-sp 512 nil)
+    (test-sgd-pair-one! gpu "sgd_pair odd 137" k-sp 137 nil)
+    (test-head-dx-one! gpu "head_dx aligned 16x128" k-hdx 16 128 nil)
+    (test-head-dx-one! gpu "head_dx odd 13x19" k-hdx 13 19 nil)
+    (test-head-wsgd-one! gpu "head_wsgd aligned 37x64" k-hw 37 64)
+    (test-head-wsgd-one! gpu "head_wsgd odd 13x19" k-hw 13 19)
+    (test-cat-pk3-one! gpu "cat_pk3 +4B misalign 16x64" k-cat-m 16 64 t)
+    (test-unpack4-sgd-one! gpu "unpack4_sgd +4B misalign 16x32" k-unp-m 16 32 t)
+    (test-mul-pair-one! gpu "mul_pair +4B misalign 128" k-mp-m 128 t)
+    (test-sgd-pair-one! gpu "sgd_pair +4B misalign 128" k-sp-m 128 t)
+    (test-head-dx-one! gpu "head_dx +4B misalign 16x64" k-hdx-m 16 64 t)
+    (print "[PASS] Gate 2a/2b (HSTU train): all 6 fused train kernels aligned+odd & +4B misaligned fallback <= 1e-5")
+    t))
+
+;; Runs Gate 2a (all 12 kernels aligned+odd), Gate 2b (+4B/+1B misaligned fallback), and Gate 2c (A/B/A).
 (def- gate2-live! ((gpu rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((h0 (live-handles gpu))
          (k-bn4 (load-ptx! gpu (sbm/sb-gemm32-name) (sbm/sb-gemm32-ptx) 128))
@@ -594,7 +883,7 @@
          (k-sig-m (load-ptx! gpu (sbm/sb-sig-name) (shift-ptx-rd0 (sbm/sb-sig-ptx) "ld.param.u64 %rd0, [p_x]; ld.param.u64 %rd1, [p_x_len];" 4) 128))
          (k-tbe-m (load-ptx! gpu (sbm/sb-tbe-u8-name) (shift-ptx-rd0 (sbm/sb-tbe-u8-ptx) "ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_q_len];" 1) 128))
          (k-sp4-m (load-ptx! gpu (hsf/hstu-split4-name) (shift-ptx-rd0 (hsf/hstu-split4-ptx) "ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_in_len];" 4) 128)))
-    ;; Gate 2a: aligned + odd/non-tile-multiple shapes for all 6 kernels
+    ;; Gate 2a: aligned + odd/non-tile-multiple shapes for all 6 original kernels
     (test-gemm-one! gpu "BN4 aligned 32x64x32" k-bn4 4 32 64 32 nil)
     (test-gemm-one! gpu "BN4 odd 17x13x19" k-bn4 4 17 13 19 nil)
     (test-gemm-one! gpu "BN8 aligned 32x32x64" k-bn8 8 32 32 64 nil)
@@ -606,7 +895,7 @@
     (test-pack4w-one! gpu "pack4w odd 7x13" k-pk4 7 13)
     (test-split4-one! gpu "split4 aligned 16x128" k-sp4 16 128 nil)
     (test-split4-one! gpu "split4 odd 13x19" k-sp4 13 19 nil)
-    (print "[PASS] Gate 2a: all 6 kernels aligned + odd/non-tile-multiple parity <= 1e-5")
+    (print "[PASS] Gate 2a: all 6 DLRM+HSTU infer kernels aligned + odd/non-tile-multiple parity <= 1e-5")
     ;; Gate 2b: +4B (+1B for u8) misaligned base-pointer scalar fallback parity
     (test-gemm-one! gpu "BN4 +4B misalign 16x16x32" k-bn4-m 4 16 16 32 t)
     (test-gemm-one! gpu "BN8 +4B misalign 16x16x32" k-bn8-m 8 16 16 32 t)
@@ -614,6 +903,8 @@
     (test-tbe-u8-one! gpu "tbe_u8 +1B misalign B=7 T=3" k-tbe-m t)
     (test-split4-one! gpu "split4 +4B misalign 16x64" k-sp4-m 16 64 t)
     (print "[PASS] Gate 2b: +4B / +1B misaligned pointer scalar fallback parity <= 1e-5")
+    ;; Gate 2a/2b for all 6 HSTU training kernels
+    (gate2-hstu-train! gpu)
     ;; Gate 2c: live CUDA-Graph A/B/A bit-exact replay
     (test-cgraph-aba! gpu k-bn4 k-sig)
     (let ((h1 (live-handles gpu)))
@@ -677,7 +968,7 @@
                 (let ((ds (sbm/sb-dlrm-small-kernels))
                       (hs (hsf/hstu-small-kernels)))
                   (assert! (fx= (length ds) 4) "expected 4 DLRM small-batch kernels")
-                  (assert! (fx= (length hs) 2) "expected 2 HSTU small-batch kernels")
+                  (assert! (fx= (length hs) 8) "expected 8 HSTU small-batch kernels")
                   (gate1-caps!)
                   (check-dlrm-specs! ds)
                   (check-hstu-specs! hs)
