@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 66 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 68 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -10349,6 +10349,333 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   }
 }
 
+/// Positive A64-W2 D4a fixtures: fixed-op TTBR0_EL1, TLBI ASIDE1IS/VAE1IS, DAIFSet/Clr #2, SGI, CNTVCT in non-strict mode.
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_w2_d4a_pos_cases() {
+  return std::vector<AlVal>{
+    al_list(
+      "a64-pos-d4a-ttbr0",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2p1",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2p1"),
+          sexp(al_sym("mrs-sysreg"), int64_t{1}, int64_t{16640}),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{16640}),
+          sexp(al_sym("isb")),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-d4a-tlbi-asid",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2p2",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2p2"),
+          sexp(al_sym("dsb-ishst")),
+          sexp(al_sym("tlbi-aside1is"), int64_t{0}),
+          sexp(al_sym("dsb-ish")),
+          sexp(al_sym("isb")),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-d4a-tlbi-va",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2p3",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2p3"),
+          sexp(al_sym("dsb-ishst")),
+          sexp(al_sym("tlbi-vae1is"), int64_t{0}),
+          sexp(al_sym("dsb-ish")),
+          sexp(al_sym("isb")),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-d4a-daif-irq",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2p4",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2p4"),
+          sexp(al_sym("msr-daifset"), int64_t{2}),
+          sexp(al_sym("msr-daifclr"), int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+    al_list(
+      "a64-pos-d4a-sgi-cntvct",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2p5",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2p5"),
+          sexp(al_sym("mrs-sysreg"), int64_t{0}, int64_t{24322}),
+          sexp(al_sym("dsb-ishst")),
+          sexp(al_sym("msr-sysreg"), int64_t{1}, int64_t{18013}),
+          sexp(al_sym("isb")),
+          sexp(al_sym("ret"))
+        )
+      )
+    ),
+  };
+}
+
+/// Negative A64-W2 D4a fixtures: operand/allowlist checks in non-strict mode and strict rejection (reachable + dead).
+// local
+[[nodiscard]] std::vector<AlVal> xav_a64_w2_d4a_neg_cases() {
+  const auto sp = "forbidden privileged/system instruction under --strict-unpriv: ";
+  return std::vector<AlVal>{
+    al_list(
+      "a64-neg-d4a-strict-tlbi-asid",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n1",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n1"),
+          sexp(al_sym("tlbi-aside1is"), int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      al_cat("xfn_a64w2n1@1: ", sp, "tlbi-aside1is")
+    ),
+    al_list(
+      "a64-neg-d4a-strict-tlbi-va",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n2",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n2"),
+          sexp(al_sym("tlbi-vae1is"), int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      al_cat("xfn_a64w2n2@1: ", sp, "tlbi-vae1is")
+    ),
+    al_list(
+      "a64-neg-d4a-strict-daifset",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n3",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n3"),
+          sexp(al_sym("msr-daifset"), int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      al_cat("xfn_a64w2n3@1: ", sp, "msr-daifset")
+    ),
+    al_list(
+      "a64-neg-d4a-strict-daifclr",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n4",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n4"),
+          sexp(al_sym("msr-daifclr"), int64_t{2}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      al_cat("xfn_a64w2n4@1: ", sp, "msr-daifclr")
+    ),
+    al_list(
+      "a64-neg-d4a-strict-dead-tlbi",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n5",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n5"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("tlbi-aside1is"), int64_t{0})
+        )
+      ),
+      al_cat("xfn_a64w2n5@3: ", sp, "tlbi-aside1is")
+    ),
+    al_list(
+      "a64-neg-d4a-strict-dead-daif",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n6",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n6"),
+          sexp(al_sym("movz"), int64_t{0}, int64_t{1}, int64_t{0}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("msr-daifclr"), int64_t{2})
+        )
+      ),
+      al_cat("xfn_a64w2n6@3: ", sp, "msr-daifclr")
+    ),
+    al_list(
+      "a64-neg-d4a-strict-ttbr0",
+      true,
+      xav_a64_dump(
+        "xfn_a64w2n7",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n7"),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{16640}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      al_cat("xfn_a64w2n7@1: ", sp, "msr-sysreg")
+    ),
+    al_list(
+      "a64-neg-d4a-tlbi-asid-x28",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n8",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n8"),
+          sexp(al_sym("tlbi-aside1is"), int64_t{28}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden tlbi-aside1is from x28"
+    ),
+    al_list(
+      "a64-neg-d4a-tlbi-asid-badreg",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n9",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n9"),
+          sexp(al_sym("tlbi-aside1is"), int64_t{31}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "invalid tlbi-aside1is register operand"
+    ),
+    al_list(
+      "a64-neg-d4a-tlbi-va-x28",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n10",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n10"),
+          sexp(al_sym("tlbi-vae1is"), int64_t{28}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden tlbi-vae1is from x28"
+    ),
+    al_list(
+      "a64-neg-d4a-daifset-imm15",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n11",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n11"),
+          sexp(al_sym("msr-daifset"), int64_t{15}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "disallowed msr-daifset immediate (only #2 IRQ mask allowed): 15"
+    ),
+    al_list(
+      "a64-neg-d4a-daifclr-imm0",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n12",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n12"),
+          sexp(al_sym("msr-daifclr"), int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "disallowed msr-daifclr immediate (only #2 IRQ mask allowed): 0"
+    ),
+    al_list(
+      "a64-neg-d4a-daifset-oob",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n13",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n13"),
+          sexp(al_sym("msr-daifset"), int64_t{16}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "invalid msr-daifset immediate"
+    ),
+    al_list(
+      "a64-neg-d4a-ttbr0-x28",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n14",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n14"),
+          sexp(al_sym("msr-sysreg"), int64_t{28}, int64_t{16640}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden msr-sysreg from x28"
+    ),
+    al_list(
+      "a64-neg-d4a-tlbi-asid-tc-derived",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n15",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n15"),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{28}),
+          sexp(al_sym("tlbi-aside1is"), int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden tlbi-aside1is from TC/unknown pointer x0"
+    ),
+    al_list(
+      "a64-neg-d4a-tlbi-va-tc-derived",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n16",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n16"),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{28}, int64_t{16}),
+          sexp(al_sym("tlbi-vae1is"), int64_t{0}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden tlbi-vae1is from TC/unknown pointer x0"
+    ),
+    al_list(
+      "a64-neg-d4a-ttbr0-tc-derived",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n17",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n17"),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{28}),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{16640}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden msr-sysreg from TC/unknown pointer x0"
+    ),
+    al_list(
+      "a64-neg-d4a-ttbr0-unk-derived",
+      nullptr,
+      xav_a64_dump(
+        "xfn_a64w2n18",
+        sexp(
+          sexp(al_sym("lbl"), "xfn_a64w2n18"),
+          sexp(al_sym("add-r"), int64_t{0}, int64_t{28}, int64_t{1}),
+          sexp(al_sym("msr-sysreg"), int64_t{0}, int64_t{16640}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      "forbidden msr-sysreg from TC/unknown pointer x0"
+    ),
+  };
+}
+
 /// Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
 // local
 [[nodiscard]] std::vector<AlVal> xav_a64_r181b_pos_cases() {
@@ -10631,11 +10958,11 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   const auto rt_b = xav_make_rt_tables_opts(true);
   const auto negs = xav_a64_acr_neg(
     xav_pol_acr_internal(),
-    al_append(xav_a64_neg_priv_cases(), al_append(xav_a64_neg_frame_cases(), al_append(xav_a64_neg_policy_cases(), al_append(xav_a64_neg_hardening_cases(), al_append(xav_a64_neg_round2_cases(), al_append(xav_a64_neg_b4_cases_a(), al_append(xav_a64_neg_b4_cases_b(), al_append(xav_a64_neg_w6_a7_cases_a(), al_append(xav_a64_neg_w6_a7_cases_b(), al_append(xav_a64_neg_w6_a6_cases(), al_append(xav_a64_neg_w6_b_cases(), al_append(xav_a64_neg_w6_catch_cases(), al_append(xav_a64_neg_w6_review_cases(), al_append(xav_a64_neg_vec_cases(), al_append(xav_a64_neg_w7_fuel_cases(), al_append(xav_a64_neg_w7_env_cases(), al_append(xav_a64_neg_w8_cases(), al_append(xav_a64_neg_w8r2_cases(), al_append(xav_a64_neg_w87_cases(), al_append(xav_a64_neg_r85b_cases(), al_append(xav_a64_neg_w93_entry_cases(), al_append(xav_a64_neg_w93_alloc_cases(), al_append(xav_a64_isr_x9_neg_cases(), al_append(xav_a64_neg_frame_link_cases(), al_append(xav_a64_neg_tc_link_cases(), al_append(xav_a64_neg_r141c_cases(), al_append(xav_a64_neg_vscr_cases(), al_append(xav_a64_neg_r159_cases(), al_append(xav_a64_neg_r159_cases_b(), al_append(xav_a64_neg_r159b_cases(), al_append(xav_a64_neg_r159b_cases_b(), al_append(xav_a64_neg_r159c_cases(), al_append(xav_a64_neg_r159c_cases_b(), al_append(xav_a64_neg_r181b_cases(), xav_a64_neg_csp_cases()))))))))))))))))))))))))))))))))))
+    al_append(xav_a64_neg_priv_cases(), al_append(xav_a64_neg_frame_cases(), al_append(xav_a64_neg_policy_cases(), al_append(xav_a64_neg_hardening_cases(), al_append(xav_a64_neg_round2_cases(), al_append(xav_a64_neg_b4_cases_a(), al_append(xav_a64_neg_b4_cases_b(), al_append(xav_a64_neg_w6_a7_cases_a(), al_append(xav_a64_neg_w6_a7_cases_b(), al_append(xav_a64_neg_w6_a6_cases(), al_append(xav_a64_neg_w6_b_cases(), al_append(xav_a64_neg_w6_catch_cases(), al_append(xav_a64_neg_w6_review_cases(), al_append(xav_a64_neg_vec_cases(), al_append(xav_a64_neg_w7_fuel_cases(), al_append(xav_a64_neg_w7_env_cases(), al_append(xav_a64_neg_w8_cases(), al_append(xav_a64_neg_w8r2_cases(), al_append(xav_a64_neg_w87_cases(), al_append(xav_a64_neg_r85b_cases(), al_append(xav_a64_neg_w93_entry_cases(), al_append(xav_a64_neg_w93_alloc_cases(), al_append(xav_a64_isr_x9_neg_cases(), al_append(xav_a64_neg_frame_link_cases(), al_append(xav_a64_neg_tc_link_cases(), al_append(xav_a64_neg_r141c_cases(), al_append(xav_a64_neg_vscr_cases(), al_append(xav_a64_neg_r159_cases(), al_append(xav_a64_neg_r159_cases_b(), al_append(xav_a64_neg_r159b_cases(), al_append(xav_a64_neg_r159b_cases_b(), al_append(xav_a64_neg_r159c_cases(), al_append(xav_a64_neg_r159c_cases_b(), al_append(xav_a64_neg_r181b_cases(), al_append(xav_a64_w2_d4a_neg_cases(), xav_a64_neg_csp_cases())))))))))))))))))))))))))))))))))))
   );
   const auto poss = xav_a64_acr_pos(
     xav_pol_acr_public(),
-    al_append(xav_a64_pos_cases(), al_append(xav_a64_b4_pos_cases(), al_append(xav_a64_w6_pos_cases(), al_append(xav_a64_w7_fuel_pos_cases(), al_append(xav_a64_w8_pos_cases(), al_append(xav_a64_w87_pos_cases(), al_append(xav_a64_w93_pos_cases(), al_append(xav_a64_isr_x9_pos_cases(), al_append(xav_a64_frame_link_pos_cases(), al_append(xav_a64_tc_link_pos_cases(), al_append(xav_a64_r141c_pos_cases(), al_append(xav_a64_r159_pos_cases(), al_append(xav_a64_r159b_pos_cases(), al_append(xav_a64_r159c_pos_cases(), al_append(xav_a64_r181b_pos_cases(), xav_a64_csp_pos_cases())))))))))))))))
+    al_append(xav_a64_pos_cases(), al_append(xav_a64_b4_pos_cases(), al_append(xav_a64_w6_pos_cases(), al_append(xav_a64_w7_fuel_pos_cases(), al_append(xav_a64_w8_pos_cases(), al_append(xav_a64_w87_pos_cases(), al_append(xav_a64_w93_pos_cases(), al_append(xav_a64_isr_x9_pos_cases(), al_append(xav_a64_frame_link_pos_cases(), al_append(xav_a64_tc_link_pos_cases(), al_append(xav_a64_r141c_pos_cases(), al_append(xav_a64_r159_pos_cases(), al_append(xav_a64_r159b_pos_cases(), al_append(xav_a64_r159c_pos_cases(), al_append(xav_a64_r181b_pos_cases(), al_append(xav_a64_w2_d4a_pos_cases(), xav_a64_csp_pos_cases()))))))))))))))))
   );
   const auto [okp, np, errp] = xav_a64_run_pos_loop(
     poss,
