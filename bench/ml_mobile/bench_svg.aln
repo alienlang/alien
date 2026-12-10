@@ -103,7 +103,7 @@
         "  <text x=\"14\" y=\"" (str (fx+ y 16)) "\" data-role=\"heading\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
         (xml-esc (svgrow-title row)) "</text>\n"
         "  <rect x=\"14\" y=\"" (str y-bdg) "\" width=\"196\" height=\"22\" rx=\"11\" data-role=\"badge\" fill=\"" (theme-badge-bg th) "\"/>\n"
-        "  <text x=\"112\" y=\"" (str (fx+ y-bdg 16)) "\" text-anchor=\"middle\" data-role=\"note\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+        "  <text x=\"112\" y=\"" (str (fx+ y-bdg 16)) "\" text-anchor=\"middle\" data-role=\"badge\" font-size=\"13.5\" font-weight=\"700\" fill=\""
         (theme-badge-fg th) "\">" (xml-esc badge) "</text>\n"
         "  <rect x=\"14\" y=\"" (str y1) "\" width=\"168\" height=\"18\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
         (if (fx> bw-a 0)
@@ -158,10 +158,15 @@
          (cons (bj/jf64-val (at a 0)) (bj/jf64-val (at a 1)))))))
 
   ;; Convert one replayed verdict object into an SvgRow selecting ratio/band strictly by verdict and using real values.
+  ;; Repair-invalidated projections render cleanly with nulled numeric bars and "repair-invalidated" badge (BP-26).
   (def- verdict-obj-to-svgrow ((v bj/JObjMap)) -> SvgRow
     (let* ((met (bj/obj-str v "metric" "metric"))
            (verd (bj/obj-str v "verdict" "insufficient"))
+           (qual (bj/obj-str v "verdict_qualifier" ""))
+           (rep-inv (equal qual "repair-invalidated"))
+           (disp-verd (if rep-inv "repair-invalidated" verd))
            (rat (cond
+                  (rep-inv (res/None))
                   ((equal verd "loss") (bj/obj-f64-opt v "loss_ratio"))
                   ((equal verd "win") (bj/obj-f64-opt v "win_ratio"))
                   ((equal verd "tie")
@@ -170,13 +175,14 @@
                      ((res/None) (bj/obj-f64-opt v "win_ratio"))))
                   (t (res/None))))
            (band (cond
+                   (rep-inv (cons (res/None) (res/None)))
                    ((equal verd "loss") (verdict-band-opt v "loss_band"))
                    ((or (equal verd "win") (equal verd "tie")) (verdict-band-opt v "win_band"))
                    (t (cons (res/None) (res/None)))))
-           (va (bj/obj-f64-opt v "val_a"))
-           (vc (bj/obj-f64-opt v "val_c"))
+           (va (if rep-inv (res/None) (bj/obj-f64-opt v "val_a")))
+           (vc (if rep-inv (res/None) (bj/obj-f64-opt v "val_c")))
            (unit (bj/obj-str v "unit" "ms")))
-      (make-svgrow met "AMPK" va "Ref" vc unit rat (car band) (cdr band) verd)))
+      (make-svgrow met "AMPK" va "Ref" vc unit rat (car band) (cdr band) disp-verd)))
 
   ;; Build SvgRow list from a list of deterministically replayed verdict JObjMaps.
   (def- replayed-to-svgrows ((vs (list bj/JObjMap)) (acc (list SvgRow))) -> (list SvgRow)
@@ -239,16 +245,31 @@
                (en (bytes-find-byte tag st 34)))
           (if (fx< en 0) "" (sub tag st en))))))
 
-  ;; Return required iPhone 13 effective CSS pixel floor by text role (heading >= 15.0, label >= 13.0, note >= 12.0).
-  (def- role-floor-px ((role str)) -> f64
-    (cond
-      ((equal role "heading") 15.0)
-      ((equal role "label") 13.0)
-      (t 12.0)))
+  ;; Return required iPhone 13 effective CSS pixel floor by validated text role + font-weight (BP-28).
+  ;; Returns -1.0 if data-role is missing or unknown; bold non-label/non-badge text MUST meet heading floor (>= 15.0px).
+  (def- role-floor-px ((role str) (fw str)) -> f64
+    (let ((is-bold (or (equal fw "600") (equal fw "700") (equal fw "800") (equal fw "900") (equal fw "bold"))))
+      (cond
+        ((equal role "heading") 15.0)
+        ((equal role "label") 13.0)
+        ((equal role "badge") 12.0)
+        ((equal role "note") (if is-bold 15.0 12.0))
+        (t -1.0))))
 
-  ;; Scan every <text ...> element enforcing per-role iPhone 13 effective_px floors!
+  ;; Find next <text opening tag (`<text ` or `<text>`) from pos, or -1 if none.
+  (def- find-next-text-tag ((svg str) (pos i64)) -> i64
+    (let ((h1 (string-find svg "<text " pos))
+          (h2 (string-find svg "<text>" pos)))
+      (cond
+        ((and (fx< h1 0) (fx< h2 0)) -1)
+        ((fx< h1 0) h2)
+        ((fx< h2 0) h1)
+        ((fx< h1 h2) h1)
+        (t h2))))
+
+  ;; Scan every <text ...> element requiring explicit valid data-role and enforcing per-role + bold heading floors (BP-28).
   (def- check-text-elements ((svg str) (pos i64) (scale f64)) -> (res/Result bool str)
-    (let ((hit (string-find svg "<text " pos)))
+    (let ((hit (find-next-text-tag svg pos)))
       (if (fx< hit 0)
         (res/Ok t)
         (let ((gt (bytes-find-byte svg hit 62)))
@@ -257,38 +278,43 @@
             (let* ((tag (sub svg hit (fx+ gt 1)))
                    (fstr (extract-attr tag "font-size"))
                    (role (extract-attr tag "data-role"))
-                   (flr (role-floor-px role)))
-              (if (fx= (len fstr) 0)
-                (res/Err "svg: <text> missing font-size attribute")
-                (let* ((fs (parse-simple-f64 fstr 0 (len fstr) 0 0 1.0 nil))
-                       (eff (f64* fs scale)))
-                  (if (or (f64< fs 0.0) (f64< eff flr))
-                    (res/Err (cat "svg: font-size " fstr " (role=" (if (fx= (len role) 0) "note" role)
-                                  ") violates iPhone 13 effective_px floor"))
-                    (check-text-elements svg (fx+ gt 1) scale))))))))))
+                   (fw (extract-attr tag "font-weight"))
+                   (flr (role-floor-px role fw)))
+              (cond
+                ((f64< flr 0.0)
+                 (res/Err (cat "svg: <text> missing or invalid data-role attribute: " role)))
+                ((fx= (len fstr) 0)
+                 (res/Err "svg: <text> missing font-size attribute"))
+                (t
+                 (let* ((fs (parse-simple-f64 fstr 0 (len fstr) 0 0 1.0 nil))
+                        (eff (f64* fs scale)))
+                   (if (or (f64< fs 0.0) (f64< eff flr))
+                     (res/Err (cat "svg: font-size " fstr " (role=" role ") violates iPhone 13 effective_px floor"))
+                     (check-text-elements svg (fx+ gt 1) scale)))))))))))
 
-  ;; Verify every badge rect (data-role="badge") is wide enough for the immediately following <text> badge string.
+  ;; Verify every badge rect (<rect ... data-role="badge" ...>) is wide enough for the immediately following <text> badge string.
   (def- check-badge-fit ((svg str) (pos i64)) -> (res/Result bool str)
-    (let ((hit (string-find svg "data-role=\"badge\"" pos)))
-      (if (fx< hit 0)
+    (let ((ls (string-find svg "<rect " pos)))
+      (if (fx< ls 0)
         (res/Ok t)
-        (let* ((ls (string-find svg "<rect " (if (fx> hit 120) (fx- hit 120) 0)))
-               (gt (bytes-find-byte svg hit 62)))
-          (if (or (fx< ls 0) (fx< gt 0))
-            (res/Err "svg: malformed badge rect")
-            (let* ((rtag (sub svg ls (fx+ gt 1)))
-                   (wstr (extract-attr rtag "width"))
-                   (w (parse-simple-f64 wstr 0 (len wstr) 0 0 1.0 nil))
-                   (ts (string-find svg "<text " (fx+ gt 1)))
-                   (tgt (if (fx>= ts 0) (bytes-find-byte svg ts 62) -1))
-                   (tend (if (fx>= tgt 0) (string-find svg "</text>" (fx+ tgt 1)) -1)))
-              (if (or (bj/f64-le? w 0.0) (fx< tgt 0) (fx< tend 0))
-                (res/Err "svg: missing badge text")
-                (let* ((btxt (sub svg (fx+ tgt 1) tend))
-                       (need (f64+ (f64* (f64 (len btxt)) 8.0) 16.0)))
-                  (if (f64> need w)
-                    (res/Err (cat "svg: badge text overflows pill width: " btxt))
-                    (check-badge-fit svg (fx+ tend 7)))))))))))
+        (let ((gt (bytes-find-byte svg ls 62)))
+          (if (fx< gt 0)
+            (res/Err "svg: malformed <rect> tag")
+            (let ((rtag (sub svg ls (fx+ gt 1))))
+              (if (not (equal (extract-attr rtag "data-role") "badge"))
+                (check-badge-fit svg (fx+ gt 1))
+                (let* ((wstr (extract-attr rtag "width"))
+                       (w (parse-simple-f64 wstr 0 (len wstr) 0 0 1.0 nil))
+                       (ts (find-next-text-tag svg (fx+ gt 1)))
+                       (tgt (if (fx>= ts 0) (bytes-find-byte svg ts 62) -1))
+                       (tend (if (fx>= tgt 0) (string-find svg "</text>" (fx+ tgt 1)) -1)))
+                  (if (or (bj/f64-le? w 0.0) (fx< tgt 0) (fx< tend 0))
+                    (res/Err "svg: missing badge text")
+                    (let* ((btxt (sub svg (fx+ tgt 1) tend))
+                           (need (f64+ (f64* (f64 (len btxt)) 8.0) 16.0)))
+                      (if (f64> need w)
+                        (res/Err (cat "svg: badge text overflows pill width: " btxt))
+                        (check-badge-fit svg (fx+ tend 7)))))))))))))
 
   ;; Validate generated SVG card: 386-wide viewBox, per-role iPhone 13 effective_px floors (15/13/12px),
   ;; badge pill fit, ASCII-only, labeled "order-statistic band", and zero forbidden "95% CI" / "confidence interval" text.
