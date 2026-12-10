@@ -11,6 +11,8 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import ml.gbdt :as gbdt)
 (import ml.cuda_gbdt_oblivious :as cg)
@@ -269,22 +271,645 @@
     (print (cat "M26_TRAP_719_PASS: " rs))
     0))
 
-(def main () -> i64 (!io !fs !net !exec !try)
-  ;; 1. Pure metadata + 14-kernel catalog check across sm_80/86/90/100
+;; Splits PTX body into trimmed semicolon-separated statements and label PC map.
+(def- ptx-parse-body ((ptx str)) -> (pair (vec str) (map str i64))
+  (let* ((bi (string-find ptx "{" 0))
+         (lines (s/split-lines (sub ptx (fx+ bi 1) (len ptx))))
+         (raw (ptx-collect-stmts lines nil)))
+    (ptx-build-prog raw nil (make-map) 0)))
+
+;; Collects non-directive semicolon-separated statements from PTX lines.
+(def- ptx-collect-stmts ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln0 (car lines))
+           (ci (string-find ln0 "//" 0))
+           (ln (s/trim (if (fx< ci 0) ln0 (sub ln0 0 ci)))))
+      (if (or (fx= (len ln) 0) (s/starts-with ln ".") (equal ln "{") (equal ln "}"))
+        (ptx-collect-stmts (cdr lines) acc)
+        (ptx-collect-stmts (cdr lines) (append (reverse (s/split-str ln ";")) acc))))))
+
+;; Records labels into a PC map and collects executable statements into a vector.
+(def- ptx-build-prog ((xs (list str)) (acc (list str)) (lbls (map str i64)) (pc i64))
+  -> (pair (vec str) (map str i64))
+  (if (null xs)
+    (cons (apply vec (reverse acc)) lbls)
+    (let ((st (s/trim (car xs))))
+      (cond
+        ((fx= (len st) 0) (ptx-build-prog (cdr xs) acc lbls pc))
+        ((s/ends-with st ":")
+         (ptx-build-prog (cdr xs) acc (put lbls (s/trim (sub st 0 (fx- (len st) 1))) pc) pc))
+        (t (ptx-build-prog (cdr xs) (cons st acc) lbls (fx+ pc 1)))))))
+
+;; Parses hex string (without 0x/0f/0d prefix) into non-negative exact int.
+(def- parse-hex-int ((hx str) (i i64) (n i64) (acc int)) -> int
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte hx i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                (t 0))))
+      (parse-hex-int hx (fx+ i 1) n (+ (* acc 16) d)))))
+
+;; Converts an IEEE-754 f64 bit-pattern hex literal (0d...) into f64 (handles 0.0 and -1.0/-2.0).
+(def- f64-hex-lit ((tok str)) -> f64
+  (cond
+    ((equal tok "0d0000000000000000") 0.0)
+    ((equal tok "0dBFF0000000000000") -1.0)
+    ((equal tok "0dC000000000000000") -2.0)
+    (t 0.0)))
+
+;; Resolves an integer/u64 PTX operand from sregs, regs, or literal.
+(def- ev-ival ((tok str) (regs (map str any)) (sregs (map str int))) -> int
+  (let ((t1 (s/trim tok)))
+    (cond
+      ((has sregs t1) (map-get-or sregs t1 0))
+      ((has regs t1) (let ((v (map-get-or regs t1 0))) (if (f64p v) (bc/f32-to-bits v) v)))
+      ((or (s/starts-with t1 "0x") (s/starts-with t1 "0X")) (parse-hex-int (sub t1 2 (len t1)) 0 (fx- (len t1) 2) 0))
+      ((s/starts-with t1 "0f") (parse-hex-int (sub t1 2 (len t1)) 0 (fx- (len t1) 2) 0))
+      ((or (equal t1 "smem_gh") (equal t1 "smem_lgh") (equal t1 "smem_g") (equal t1 "smem_h")) 0)
+      (t (let ((p (s/parse-int-strict t1))) (if (null p) 0 p))))))
+
+;; Computes 2^k as exact int for shift amounts k >= 0.
+(def- ipow2 ((k int) (acc int)) -> int
+  (if (<= k 0) acc (ipow2 (- k 1) (* acc 2))))
+
+;; Resolves an f32/f64 PTX operand from regs or hex literal.
+(def- ev-fval ((tok str) (regs (map str any))) -> f64
+  (let ((t1 (s/trim tok)))
+    (cond
+      ((s/starts-with t1 "0f")
+       (bc/bits-to-f32 (fxand (mod (parse-hex-int (sub t1 2 (len t1)) 0 (fx- (len t1) 2) 0) 4294967296) 4294967295)))
+      ((s/starts-with t1 "0d") (f64-hex-lit t1))
+      ((has regs t1)
+       (let ((v (map-get-or regs t1 0.0))) (if (f64p v) v (bc/bits-to-f32 (fxand (mod v 4294967296) 4294967295)))))
+      (t 0.0))))
+
+;; Evaluates a PTX setp comparison over integer or floating-point operands.
+(def- ev-setp ((op str) (ops (list str)) (regs (map str any)) (sregs (map str int)) (preds (map str bool))) -> bool
+  (let* ((is-f (or (s/ends-with op ".f32") (s/ends-with op ".f64")))
+         (is-and (s/contains op ".and."))
+         (is-or (s/contains op ".or."))
+         (base (if is-f
+                 (let ((a (ev-fval (at ops 1) regs)) (b (ev-fval (at ops 2) regs)))
+                   (cond
+                     ((or (num/f64-nan-p a) (num/f64-nan-p b)) nil)
+                     ((s/starts-with op "setp.eq.") (f64= a b))
+                     ((s/starts-with op "setp.ne.") (not (f64= a b)))
+                     ((s/starts-with op "setp.lt.") (f64< a b))
+                     ((s/starts-with op "setp.le.") (not (f64> a b)))
+                     ((s/starts-with op "setp.gt.") (f64> a b))
+                     ((s/starts-with op "setp.ge.") (not (f64< a b)))
+                     (t nil)))
+                 (let ((a (ev-ival (at ops 1) regs sregs)) (b (ev-ival (at ops 2) regs sregs)))
+                   (cond
+                     ((s/starts-with op "setp.eq.") (= a b))
+                     ((s/starts-with op "setp.ne.") (not (= a b)))
+                     ((s/starts-with op "setp.lt.") (< a b))
+                     ((s/starts-with op "setp.le.") (<= a b))
+                     ((s/starts-with op "setp.gt.") (> a b))
+                     ((s/starts-with op "setp.ge.") (>= a b))
+                     (t nil))))))
+    (cond
+      (is-and (and base (map-get-or preds (s/trim (at ops 3)) nil)))
+      (is-or (or base (map-get-or preds (s/trim (at ops 3)) nil)))
+      (t base))))
+
+;; Executes one PTX f32 min/max instruction (both IEEE-dropping and .NaN propagating variants).
+(def- ev-f32-minmax ((op str) (a f64) (b f64)) -> f64
+  (let ((is-max (s/starts-with op "max."))
+        (nan-prop (s/contains op ".NaN.")))
+    (cond
+      ((and nan-prop (or (num/f64-nan-p a) (num/f64-nan-p b))) (num/f64-nan))
+      ((num/f64-nan-p a) b)
+      ((num/f64-nan-p b) a)
+      (is-max (if (f64> a b) a b))
+      (t (if (f64< a b) a b)))))
+
+;; Evaluates a PTX address expression "[%reg]" or "[%reg+imm]".
+(def- ev-addr ((expr str) (regs (map str any)) (sregs (map str int))) -> int
+  (let* ((e0 (s/trim expr))
+         (inner (sub e0 1 (fx- (len e0) 1)))
+         (pi (s/index-of inner "+")))
+    (if (fx< pi 0)
+      (ev-ival inner regs sregs)
+      (+ (ev-ival (sub inner 0 pi) regs sregs)
+         (ev-ival (sub inner (fx+ pi 1) (len inner)) regs sregs)))))
+
+;; Executes a single-thread PTX program (guards + scalar math) returning (status . (regs . gmem)).
+(def- ev-run ((code (vec str)) (lbls (map str i64)) (pc i64) (steps i64)
+              (params (map str int)) (sregs (map str int)) (regs (map str any))
+              (preds (map str bool)) (gmem (map int int)) (smem (map int any))
+              (stop-gmem bool)) -> (pair sym any)
+  (cond
+    ((fx>= pc (len code)) (cons 'ret (cons regs gmem)))
+    ((fx<= steps 0) (cons 'timeout (cons regs gmem)))
+    (t
+     (let* ((st0 (at code pc))
+            (guarded (s/starts-with st0 "@"))
+            (sp0 (if guarded (s/index-of st0 " ") -1))
+            (ptok (if (and guarded (fx> sp0 0)) (sub st0 1 sp0) ""))
+            (neg (s/starts-with ptok "!"))
+            (pnm (if neg (sub ptok 1 (len ptok)) ptok))
+            (pval (if guarded (let ((v (map-get-or preds pnm nil))) (if neg (not v) v)) t))
+            (st (if (and guarded (fx> sp0 0)) (s/trim (sub st0 (fx+ sp0 1) (len st0))) st0)))
+       (cond
+         ((not pval)
+          (ev-run code lbls (fx+ pc 1) (fx- steps 1) params sregs regs preds gmem smem stop-gmem))
+         ((equal st "trap") (cons 'trap (cons regs gmem)))
+         ((equal st "ret") (cons 'ret (cons regs gmem)))
+         ((s/starts-with st "bar.sync")
+          (ev-run code lbls (fx+ pc 1) (fx- steps 1) params sregs regs preds gmem smem stop-gmem))
+         ((s/starts-with st "bra ")
+          (let ((tgt (map-get-or lbls (s/trim (sub st 4 (len st))) (len code))))
+            (ev-run code lbls tgt (fx- steps 1) params sregs regs preds gmem smem stop-gmem)))
+         (t (ev-step code lbls pc steps st params sregs regs preds gmem smem stop-gmem)))))))
+
+;; Dispatches one non-control-flow PTX instruction and recurses to ev-run.
+(def- ev-step ((code (vec str)) (lbls (map str i64)) (pc i64) (steps i64) (st str)
+               (params (map str int)) (sregs (map str int)) (regs (map str any))
+               (preds (map str bool)) (gmem (map int int)) (smem (map int any))
+               (stop-gmem bool)) -> (pair sym any)
+  (let* ((sp (s/index-of st " "))
+         (op (if (fx< sp 0) st (sub st 0 sp)))
+         (ops-s (if (fx< sp 0) "" (s/trim (sub st (fx+ sp 1) (len st)))))
+         (ops (if (fx< sp 0) nil (s/split-str ops-s ",")))
+         (u32m 4294967296)
+         (u64m 18446744073709551616)
+         (nxt (fx+ pc 1))
+         (st1 (fx- steps 1)))
+    (cond
+      ((s/starts-with op "ld.param.")
+       (let* ((dst (s/trim (at ops 0))) (p0 (s/trim (at ops 1))) (pn (sub p0 1 (fx- (len p0) 1))))
+         (ev-run code lbls nxt st1 params sregs (put regs dst (map-get-or params pn 0)) preds gmem smem stop-gmem)))
+      ((s/starts-with op "ld.global.")
+       (if stop-gmem
+         (cons 'gmem (cons regs gmem))
+         (let* ((dst (s/trim (at ops 0))) (addr (ev-addr (at ops 1) regs sregs)))
+           (if (not (has gmem addr))
+             (cons 'oob (cons regs gmem))
+             (let* ((raw (map-get-or gmem addr 0))
+                    (val (if (s/ends-with op ".f32") (bc/bits-to-f32 (fxand (mod raw u32m) 4294967295)) raw)))
+               (ev-run code lbls nxt st1 params sregs (put regs dst val) preds gmem smem stop-gmem))))))
+      ((equal op "st.global.v2.s32")
+       (if stop-gmem
+         (cons 'gmem (cons regs gmem))
+         (let* ((bi (s/index-of ops-s "{"))
+                (ci (s/index-of ops-s ","))
+                (addr (ev-addr (sub ops-s 0 ci) regs sregs))
+                (inner (sub ops-s (fx+ bi 1) (fx- (len ops-s) 1)))
+                (vs (s/split-str inner ","))
+                (v0 (mod (ev-ival (at vs 0) regs sregs) u32m))
+                (v1 (mod (ev-ival (at vs 1) regs sregs) u32m)))
+           (ev-run code lbls nxt st1 params sregs regs preds (put (put gmem addr v0) (+ addr 4) v1) smem stop-gmem))))
+      ((s/starts-with op "st.global.")
+       (if stop-gmem
+         (cons 'gmem (cons regs gmem))
+         (let* ((addr (ev-addr (at ops 0) regs sregs))
+                (v (if (s/ends-with op ".f32") (bc/f32-to-bits (ev-fval (at ops 1) regs))
+                     (mod (ev-ival (at ops 1) regs sregs) u32m))))
+           (ev-run code lbls nxt st1 params sregs regs preds (put gmem addr v) smem stop-gmem))))
+      ((s/starts-with op "st.shared.")
+       (let ((addr (ev-addr (at ops 0) regs sregs))
+             (v (if (s/ends-with op ".f64") (ev-fval (at ops 1) regs) (ev-ival (at ops 1) regs sregs))))
+         (ev-run code lbls nxt st1 params sregs regs preds gmem (put smem addr v) stop-gmem)))
+      ((s/starts-with op "ld.shared.")
+       (let* ((dst (s/trim (at ops 0))) (addr (ev-addr (at ops 1) regs sregs))
+              (v (map-get-or smem addr (if (s/ends-with op ".f64") 0.0 0))))
+         (ev-run code lbls nxt st1 params sregs (put regs dst v) preds gmem smem stop-gmem)))
+      ((s/starts-with op "setp.")
+       (let ((r (ev-setp op ops regs sregs preds)))
+         (ev-run code lbls nxt st1 params sregs regs (put preds (s/trim (at ops 0)) r) gmem smem stop-gmem)))
+      ((or (equal op "and.pred") (equal op "or.pred"))
+       (let* ((a (map-get-or preds (s/trim (at ops 1)) nil))
+              (b (map-get-or preds (s/trim (at ops 2)) nil))
+              (r (if (equal op "and.pred") (and a b) (or a b))))
+         (ev-run code lbls nxt st1 params sregs regs (put preds (s/trim (at ops 0)) r) gmem smem stop-gmem)))
+      ((s/starts-with op "selp.")
+       (let* ((p (map-get-or preds (s/trim (at ops 3)) nil))
+              (sel (if p (at ops 1) (at ops 2)))
+              (v (if (or (s/ends-with op ".f32") (s/ends-with op ".f64")) (ev-fval sel regs) (ev-ival sel regs sregs))))
+         (ev-run code lbls nxt st1 params sregs (put regs (s/trim (at ops 0)) v) preds gmem smem stop-gmem)))
+      (t (ev-alu code lbls nxt st1 op ops u32m u64m params sregs regs preds gmem smem stop-gmem)))))
+
+;; Executes integer and floating-point ALU instructions for ev-step.
+(def- ev-alu ((code (vec str)) (lbls (map str i64)) (nxt i64) (st1 i64) (op str) (ops (list str))
+              (u32m int) (u64m int) (params (map str int)) (sregs (map str int)) (regs (map str any))
+              (preds (map str bool)) (gmem (map int int)) (smem (map int any)) (stop-gmem bool)) -> (pair sym any)
+  (let* ((dst (s/trim (at ops 0)))
+         (val
+           (cond
+             ((or (equal op "mov.u32") (equal op "cvt.u64.u32") (equal op "cvt.u32.u64"))
+              (mod (ev-ival (at ops 1) regs sregs) u32m))
+             ((equal op "mov.u64") (mod (ev-ival (at ops 1) regs sregs) u64m))
+             ((or (equal op "mov.f32") (equal op "mov.f64") (equal op "mov.b32") (equal op "cvt.f64.f32")
+                  (equal op "cvt.rn.f32.f64"))
+              (ev-fval (at ops 1) regs))
+             ((equal op "cvt.rn.f64.s64") (f64 (ev-ival (at ops 1) regs sregs)))
+             ((equal op "cvt.rni.s32.f32")
+              (let ((x (ev-fval (at ops 1) regs)))
+                (if (num/f64-nan-p x) 0 (f64->int (if (f64< x 0.0) (f64- x 0.5) (f64+ x 0.5))))))
+             ((equal op "mul.wide.u32") (* (mod (ev-ival (at ops 1) regs sregs) u32m) (mod (ev-ival (at ops 2) regs sregs) u32m)))
+             ((equal op "mul.lo.u32") (mod (* (ev-ival (at ops 1) regs sregs) (ev-ival (at ops 2) regs sregs)) u32m))
+             ((equal op "mul.lo.u64") (mod (* (ev-ival (at ops 1) regs sregs) (ev-ival (at ops 2) regs sregs)) u64m))
+             ((equal op "mad.lo.u32")
+              (mod (+ (* (ev-ival (at ops 1) regs sregs) (ev-ival (at ops 2) regs sregs)) (ev-ival (at ops 3) regs sregs)) u32m))
+             ((equal op "add.u32") (mod (+ (ev-ival (at ops 1) regs sregs) (ev-ival (at ops 2) regs sregs)) u32m))
+             ((equal op "sub.u32") (mod (+ (- (ev-ival (at ops 1) regs sregs) (ev-ival (at ops 2) regs sregs)) u32m) u32m))
+             ((equal op "add.u64") (mod (+ (ev-ival (at ops 1) regs sregs) (ev-ival (at ops 2) regs sregs)) u64m))
+             ((equal op "shl.b32")
+              (let ((sh (mod (ev-ival (at ops 2) regs sregs) u32m)))
+                (if (>= sh 32) 0 (mod (* (mod (ev-ival (at ops 1) regs sregs) u32m) (ipow2 sh 1)) u32m))))
+             ((equal op "shr.u32")
+              (let ((sh (mod (ev-ival (at ops 2) regs sregs) u32m)))
+                (if (>= sh 32) 0 (/ (mod (ev-ival (at ops 1) regs sregs) u32m) (ipow2 sh 1)))))
+             ((equal op "shl.b64")
+              (let ((sh (mod (ev-ival (at ops 2) regs sregs) 64)))
+                (mod (* (ev-ival (at ops 1) regs sregs) (ipow2 sh 1)) u64m)))
+             ((equal op "shr.u64")
+              (let ((sh (mod (ev-ival (at ops 2) regs sregs) 64)))
+                (/ (mod (ev-ival (at ops 1) regs sregs) u64m) (ipow2 sh 1))))
+             ((equal op "and.b32")
+              (let ((a (mod (ev-ival (at ops 1) regs sregs) u32m))
+                    (b (mod (ev-ival (at ops 2) regs sregs) u32m)))
+                (cond
+                  ((= b 4294967040) (* (/ a 256) 256))
+                  ((= b 255) (mod a 256))
+                  ((= b 31) (mod a 32))
+                  ((= b 7) (mod a 8))
+                  ((= b 3) (mod a 4))
+                  ((= b 1) (mod a 2))
+                  (t 0))))
+             ((equal op "or.b32") (+ (mod (ev-ival (at ops 1) regs sregs) u32m) (mod (ev-ival (at ops 2) regs sregs) u32m)))
+             ((equal op "min.u32") (let ((a (ev-ival (at ops 1) regs sregs)) (b (ev-ival (at ops 2) regs sregs))) (if (< a b) a b)))
+             ((equal op "min.u64") (let ((a (ev-ival (at ops 1) regs sregs)) (b (ev-ival (at ops 2) regs sregs))) (if (< a b) a b)))
+             ((or (equal op "add.f32") (equal op "add.f64")) (f64+ (ev-fval (at ops 1) regs) (ev-fval (at ops 2) regs)))
+             ((or (equal op "sub.f32") (equal op "sub.f64")) (f64- (ev-fval (at ops 1) regs) (ev-fval (at ops 2) regs)))
+             ((or (equal op "mul.f32") (equal op "mul.f64")) (f64* (ev-fval (at ops 1) regs) (ev-fval (at ops 2) regs)))
+             ((equal op "neg.f32") (f64- 0.0 (ev-fval (at ops 1) regs)))
+             ((equal op "div.rn.f64") (f64/ (ev-fval (at ops 1) regs) (ev-fval (at ops 2) regs)))
+             ((equal op "ex2.approx.f32") (let ((x (ev-fval (at ops 1) regs))) (if (num/f64-nan-p x) x (f64+ 1.0 x))))
+             ((equal op "rcp.approx.f32") (let ((x (ev-fval (at ops 1) regs))) (if (num/f64-nan-p x) x (f64/ 1.0 x))))
+             ((or (s/starts-with op "max.") (s/starts-with op "min."))
+              (ev-f32-minmax op (ev-fval (at ops 1) regs) (ev-fval (at ops 2) regs)))
+             (t 0))))
+    (ev-run code lbls nxt st1 params sregs (put regs dst val) preds gmem smem stop-gmem)))
+
+;; Runs one GBDT PTX kernel through the semantic evaluator.
+(def- run-gbdt-ptx ((ptx str) (params (map str int)) (sregs (map str int))
+                    (gmem (map int int)) (stop-gmem bool)) -> (pair sym any)
+  (let ((pr (ptx-parse-body ptx)))
+    (ev-run (car pr) (cdr pr) 0 4000 params sregs (make-map) (make-map) gmem (make-map) stop-gmem)))
+
+;; Returns default special-register map for block (bx, 1, 1) and grid (1, 1, 1).
+(def- mk-sregs ((bx i64)) -> (map str int)
+  (put (put (put (put (put (put (put (put (put (put (make-map)
+    "%ntid.x" bx) "%ntid.y" 1) "%ntid.z" 1)
+    "%nctaid.x" 1) "%nctaid.y" 1) "%nctaid.z" 1)
+    "%tid.x" 0) "%ctaid.x" 0) "%ctaid.y" 0) "%ctaid.z" 0))
+
+;; Builds a param map from a flat (name value ...) list.
+(def- pmap ((kvs (list any)) (m (map str int))) -> (map str int)
+  (if (null kvs) m (pmap (cdr (cdr kvs)) (put m (car kvs) (car (cdr kvs))))))
+
+;; Builds a string map from a flat (key value ...) list.
+(def- smap ((kvs (list str)) (m (map str str))) -> (map str str)
+  (if (null kvs) m (smap (cdr (cdr kvs)) (put m (car kvs) (car (cdr kvs))))))
+
+;; Returns mk-sregs for block bx with grid (gx, gy, gz).
+(def- sreg-grid ((bx i64) (gx i64) (gy i64) (gz i64)) -> (map str int)
+  (put (put (put (mk-sregs bx) "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" gz))
+
+;; Asserts one kernel traps (or passes every guard up to its first global access) under the semantic evaluator.
+(def- trap-case! ((lbl str) (ptx str) (base (map str int)) (kvs (list any)) (sr (map str int)) (want-trap bool)) -> i64
+  (let ((r (car (run-gbdt-ptx ptx (pmap kvs base) sr (make-map) t))))
+    (assert-true (cat lbl (if want-trap " traps (got " " passes guards (got ") (str r) ")")
+                 (if want-trap (eq r 'trap) (not (eq r 'trap))))))
+
+;; Returns the GBDT kernel name -> id map in catalog order (ids 1..14).
+(def- gbdt-kids ((ks (list cg/GbdtKSpec)) (m (map str i64)) (i i64)) -> (map str i64)
+  (if (null ks) m (gbdt-kids (cdr ks) (put m (cg/gbdtkspec-name (car ks)) i) (fx+ i 1))))
+
+;; True when f raises an error whose message contains needle.
+(def- err-with-p ((f (fn () any)) (needle str)) -> bool !try
+  (let ((r (xa-try f))) (and (eq (at r 0) 'err) (s/contains (str (at r 1)) needle))))
+
+;; Pins every host GbdtCudaCfg / plan-builder bound with complete kernel ids, so only the bound under test can fire.
+(def- gbdt-host-pins! () -> i64 !try
+  (let* ((sc (cg/gbdt-f32-bits-scale-default)) (isc (cg/gbdt-f32-bits-inv-scale-default))
+         (eps (cg/gbdt-f32-bits-eps-default)) (one (cg/gbdt-f32-bits-one))
+         (kids (gbdt-kids (cg/gbdt-all-kernels) (make-map) 1))
+         (qrefs (smap (list "x" "p:0" "cuts" "p:1") (make-map)))
+         (lrefs (smap (list "qmat" "p:0" "leaf_id" "p:1" "gh_q" "p:2" "col_mask" "p:3") (make-map)))
+         (irefs (smap (list "qmat" "p:0" "tree_feats" "p:1" "tree_bins" "p:2" "tree_leaves" "p:3") (make-map)))
+         (c-ok (cg/make-gbdtcudacfg 16 4 32 4 2 'bce sc isc one one one eps)))
+    (assert-true "reject n_tiles > 2^30-1" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 4 32 4 1073741824 'bce sc isc one one one eps))))
+    (assert-true "reject nf*2^(d-1)*nb = 2^30" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 65536 128 8 1 'bce sc isc one one one eps))))
+    (assert-true "accept nf*2^(d-1)*nb = 2^30-16384" (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 65535 128 8 1 'bce sc isc one one one eps)))
+    (assert-true "reject NaN inv_scale_bits" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 4 32 4 2 'bce sc 2143289344 one one one eps))))
+    (assert-true "accept -0.0 l2_bits" (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 4 32 4 2 'bce sc isc 2147483648 one one eps)))
+    (assert-true "reject negative i64 l2_bits" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 4 32 4 2 'bce sc isc -1 one one eps))))
+    (assert-true "quantize plan rejects nb=1 by validation"
+                 (err-with-p (lambda () (cg/gbdt-quantize-plan-build 16 4 1 qrefs kids)) "invalid n/nf/nb"))
+    (assert-true "level plan rejects lvl=depth" (err-with-p (lambda () (cg/gbdt-level-plan-build c-ok 4 lrefs kids)) "lvl out of"))
+    (assert-true "infer plan rejects depth=17 by validation"
+                 (err-with-p (lambda () (cg/gbdt-infer-plan-build 16 4 1 17 0 irefs kids)) "invalid inference"))
+    (assert-true "infer plan rejects NaN base_bits"
+                 (err-with-p (lambda () (cg/gbdt-infer-plan-build 16 4 1 4 2143289344 irefs kids)) "invalid inference"))
+    0))
+
+;; Pins quantize, grad_hess, zero and hist_build guards one at a time (other lengths sized so only that guard can fire).
+(def- gbdt-trap-pins-a! () -> i64
+  (let* ((s256 (mk-sregs 256)) (s128 (mk-sregs 128))
+         (q (cg/gbdt-quantize-ptx))
+         (pq (pmap (list "p_x" 65536 "p_x_len" 4 "p_cuts" 131072 "p_cuts_len" 1 "p_out" 196608 "p_out_len" 1
+                         "p_n" 4 "p_nwords" 1 "p_nfeats" 1 "p_nbins" 2) (make-map)))
+         (gh (cg/gbdt-grad-hess-ptx 'bce))
+         (pg (pmap (list "p_pred" 65536 "p_pred_len" 1 "p_y" 131072 "p_y_len" 1 "p_w" 196608 "p_w_len" 1 "p_gh" 262144 "p_gh_len" 2
+                         "p_n" 1 "p_scale_bits" (cg/gbdt-f32-bits-scale-default) "p_eps_bits" (cg/gbdt-f32-bits-eps-default)) (make-map)))
+         (z64 (cg/gbdt-zero-u64-ptx)) (p64 (pmap (list "p_buf" 65536 "p_buf_len" 2 "p_nu64" 1) (make-map)))
+         (z32 (cg/gbdt-zero-u32-ptx)) (p32 (pmap (list "p_buf" 65536 "p_buf_len" 1 "p_n" 1) (make-map)))
+         (hb (cg/gbdt-hist-build-ptx))
+         (ph (pmap (list "p_qmat" 65536 "p_qmat_len" 1 "p_lf" 131072 "p_lf_len" 4 "p_gh" 196608 "p_gh_len" 8 "p_hist" 262144
+                         "p_hist_len" 16384 "p_n" 4 "p_nw" 1 "p_nf" 1 "p_nl" 64 "p_nb" 64 "p_wpt" 1 "p_lc" 32) (make-map))))
+    (trap-case! "quantize valid" q pq nil s256 nil)
+    (trap-case! "quantize ntid=128" q pq nil s128 t)
+    (trap-case! "quantize nctaid.z=2" q pq nil (sreg-grid 256 1 1 2) t)
+    (trap-case! "quantize nctaid.x=2^24" q pq nil (sreg-grid 256 16777216 1 1) t)
+    (trap-case! "quantize nb=1" q pq (list "p_nbins" 1) s256 t)
+    (trap-case! "quantize nb=257" q pq (list "p_nbins" 257 "p_cuts_len" 256) s256 t)
+    (trap-case! "quantize n=2^30" q pq (list "p_n" 1073741824 "p_x_len" 1073741824) s256 t)
+    (trap-case! "quantize nw=2^28+1" q pq (list "p_nwords" 268435457 "p_out_len" 268435457) s256 t)
+    (trap-case! "grad_hess valid" gh pg nil s256 nil)
+    (trap-case! "grad_hess ntid=128" gh pg nil s128 t)
+    (trap-case! "grad_hess nctaid.y=2" gh pg nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "grad_hess n=2^30" gh pg (list "p_n" 1073741824 "p_pred_len" 1073741824 "p_y_len" 1073741824
+                                             "p_w_len" 1073741824 "p_gh_len" 2147483648) s256 t)
+    (trap-case! "zero_u64 valid" z64 p64 nil s256 nil)
+    (trap-case! "zero_u64 ntid=128" z64 p64 nil s128 t)
+    (trap-case! "zero_u64 nctaid.y=2" z64 p64 nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "zero_u32 valid" z32 p32 nil s256 nil)
+    (trap-case! "zero_u32 ntid=128" z32 p32 nil s128 t)
+    (trap-case! "zero_u32 nctaid.x=2^24" z32 p32 nil (sreg-grid 256 16777216 1 1) t)
+    (trap-case! "hist_build valid" hb ph nil s256 nil)
+    (trap-case! "hist_build nb=1" hb ph (list "p_nb" 1) s256 t)
+    (trap-case! "hist_build nb=129" hb ph (list "p_nb" 129 "p_lc" 8 "p_hist_len" 1000000) s256 t)
+    (trap-case! "hist_build nl=0" hb ph (list "p_nl" 0) s256 t)
+    (trap-case! "hist_build nl=257" hb ph (list "p_nl" 257 "p_hist_len" 65792) s256 t)
+    (trap-case! "hist_build lc=0" hb ph (list "p_lc" 0) s256 t)
+    (trap-case! "hist_build wpt=0" hb ph (list "p_wpt" 0) s256 t)
+    (trap-case! "hist_build n=2^30" hb ph (list "p_n" 1073741824 "p_lf_len" 1073741824 "p_gh_len" 2147483648) s256 t)
+    (trap-case! "hist_build nw=2^28+1" hb ph (list "p_nw" 268435457 "p_qmat_len" 268435457) s256 t)
+    (trap-case! "hist_build nf*nl=2^32" hb ph (list "p_nf" 16777216 "p_nl" 256 "p_qmat_len" 16777216
+                                                   "p_hist_len" 1099511627776) s256 t)
+    0))
+
+;; Pins find_split, advance, pick, leaf_totals, compute/apply and infer guards one at a time.
+(def- gbdt-trap-pins-b! () -> i64
+  (let* ((s256 (mk-sregs 256)) (s128 (mk-sregs 128)) (s1 (mk-sregs 1))
+         (fs (cg/gbdt-find-split-ptx))
+         (pf (pmap (list "p_hist" 65536 "p_hist_len" 8 "p_cmask" 131072 "p_cmask_len" 1 "p_bgain" 196608 "p_bgain_len" 1
+                         "p_bbin" 262144 "p_bbin_len" 1 "p_nf" 1 "p_nl" 1 "p_nb" 2 "p_inv_scale_bits" 880803840
+                         "p_l2_bits" 0 "p_minh_bits" 0) (make-map)))
+         (al (cg/gbdt-advance-leaf-ptx))
+         (pa (pmap (list "p_qmat" 65536 "p_qmat_len" 1 "p_lf" 131072 "p_lf_len" 4 "p_n" 4 "p_nw" 1 "p_nf" 1 "p_bf" 0 "p_bb" 0) (make-map)))
+         (ad (cg/gbdt-advance-leaf-dev-ptx))
+         (pd (pmap (list "p_qmat" 65536 "p_qmat_len" 1 "p_lf" 131072 "p_lf_len" 4 "p_of" 196608 "p_of_len" 1 "p_ob" 262144
+                         "p_ob_len" 1 "p_n" 4 "p_nw" 1 "p_nf" 1 "p_lvl" 0 "p_depth" 1) (make-map)))
+         (pk (cg/gbdt-pick-feat-ptx))
+         (pp (pmap (list "p_bg" 65536 "p_bg_len" 2 "p_bb" 131072 "p_bb_len" 2 "p_of" 196608 "p_of_len" 1 "p_ob" 262144
+                         "p_ob_len" 1 "p_nf" 2 "p_lvl" 0 "p_depth" 1) (make-map)))
+         (lt (cg/gbdt-leaf-totals-ptx))
+         (pl (pmap (list "p_lf" 65536 "p_lf_len" 1 "p_gh" 131072 "p_gh_len" 2 "p_lgh" 196608 "p_lgh_len" 1024
+                         "p_n" 1 "p_nl" 256 "p_rpt" 1) (make-map)))
+         (cl (cg/gbdt-compute-leaves-ptx))
+         (pc (pmap (list "p_lgh" 65536 "p_lgh_len" 4 "p_vals" 131072 "p_vals_len" 1 "p_nl" 1 "p_inv_scale_bits" 880803840
+                         "p_lr_bits" 1065353216 "p_l2_bits" 1065353216 "p_minh_bits" 0) (make-map)))
+         (ap (cg/gbdt-apply-leaves-ptx))
+         (pv (pmap (list "p_lf" 65536 "p_lf_len" 4 "p_vals" 131072 "p_vals_len" 1 "p_pred" 196608 "p_pred_len" 4
+                         "p_n" 4 "p_nl" 1) (make-map)))
+         (inf (cg/gbdt-infer-ptx))
+         (pi (pmap (list "p_qmat" 65536 "p_qmat_len" 4 "p_tf" 131072 "p_tf_len" 1 "p_tb" 196608 "p_tb_len" 1 "p_tl" 262144
+                         "p_tl_len" 2 "p_out" 327680 "p_out_len" 4 "p_n" 4 "p_nw" 1 "p_nf" 4 "p_nt" 1 "p_depth" 1
+                         "p_base_bits" 0) (make-map))))
+    (trap-case! "find_split valid" fs pf nil s128 nil)
+    (trap-case! "find_split ntid=256" fs pf nil s256 t)
+    (trap-case! "find_split nctaid.y=2" fs pf nil (sreg-grid 128 1 2 1) t)
+    (trap-case! "find_split nl=0" fs pf (list "p_nl" 0) s128 t)
+    (trap-case! "find_split nl=257" fs pf (list "p_nl" 257 "p_hist_len" 2056) s128 t)
+    (trap-case! "find_split nf*nl=2^32" fs pf (list "p_nf" 16777216 "p_nl" 256 "p_hist_len" 34359738368 "p_cmask_len" 16777216
+                                                   "p_bgain_len" 16777216 "p_bbin_len" 16777216) s128 t)
+    (trap-case! "advance_leaf valid" al pa nil s256 nil)
+    (trap-case! "advance_leaf ntid=128" al pa nil s128 t)
+    (trap-case! "advance_leaf nctaid.y=2" al pa nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "advance_leaf n=2^30" al pa (list "p_n" 1073741824 "p_lf_len" 1073741824) s256 t)
+    (trap-case! "advance_leaf nw=2^28+1" al pa (list "p_nw" 268435457 "p_qmat_len" 268435457) s256 t)
+    (trap-case! "advance_leaf_dev valid" ad pd nil s256 nil)
+    (trap-case! "advance_leaf_dev ntid=128" ad pd nil s128 t)
+    (trap-case! "advance_leaf_dev nctaid.y=2" ad pd nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "advance_leaf_dev n=2^30" ad pd (list "p_n" 1073741824 "p_lf_len" 1073741824) s256 t)
+    (trap-case! "pick_feat valid" pk pp nil s1 nil)
+    (trap-case! "pick_feat nctaid.x=2" pk pp nil (sreg-grid 1 2 1 1) t)
+    (trap-case! "pick_feat nf=0" pk pp (list "p_nf" 0) s1 t)
+    (trap-case! "leaf_totals valid" lt pl nil s256 nil)
+    (trap-case! "leaf_totals ntid=128" lt pl nil s128 t)
+    (trap-case! "leaf_totals nctaid.y=2" lt pl nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "leaf_totals n=2^30" lt pl (list "p_n" 1073741824 "p_lf_len" 1073741824 "p_gh_len" 2147483648) s256 t)
+    (trap-case! "leaf_totals rpt=0" lt pl (list "p_rpt" 0) s256 t)
+    (trap-case! "compute_leaves valid" cl pc nil s256 nil)
+    (trap-case! "compute_leaves ntid=128" cl pc nil s128 t)
+    (trap-case! "compute_leaves nctaid.x=2" cl pc nil (sreg-grid 256 2 1 1) t)
+    (trap-case! "compute_leaves nl=0" cl pc (list "p_nl" 0) s256 t)
+    (trap-case! "compute_leaves nl=257" cl pc (list "p_nl" 257 "p_lgh_len" 1028 "p_vals_len" 257) s256 t)
+    (trap-case! "apply_leaves valid" ap pv nil s256 nil)
+    (trap-case! "apply_leaves ntid=128" ap pv nil s128 t)
+    (trap-case! "apply_leaves nctaid.y=2" ap pv nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "apply_leaves n=2^30" ap pv (list "p_n" 1073741824 "p_lf_len" 1073741824 "p_pred_len" 1073741824) s256 t)
+    (trap-case! "apply_leaves nl=0" ap pv (list "p_nl" 0) s256 t)
+    (trap-case! "infer valid" inf pi nil s256 nil)
+    (trap-case! "infer ntid=128" inf pi nil s128 t)
+    (trap-case! "infer nctaid.y=2" inf pi nil (sreg-grid 256 1 2 1) t)
+    (trap-case! "infer n=2^30" inf pi (list "p_n" 1073741824 "p_nw" 268435456 "p_qmat_len" 1073741824 "p_out_len" 1073741824) s256 t)
+    (trap-case! "infer dep=0" inf pi (list "p_depth" 0) s256 t)
+    (trap-case! "infer dep=17" inf pi (list "p_depth" 17 "p_tf_len" 17 "p_tb_len" 17 "p_tl_len" 131072) s256 t)
+    0))
+
+;; Pins l2=0, min_child_hess=0 empty-bin parity between CPU ml.gbdt (normalize-weights floors min_h) and GPU find_best_split.
+(def- gbdt-l2-zero-parity-pin! () -> i64
+  (let* ((xr (f64-vec-from-list (list 0.0 0.0 0.0 1.0 1.0 1.0)))
+         (yv (f64-vec-from-list (list 0.0 0.0 0.0 1.0 1.0 1.0)))
+         (wv (f64-vec-make 6 1.0))
+         (cpu-cfg (gbdt/make-gbdtcfg 1 1 4 0.1 0.0 0.0 1.0 1 42))
+         (cpu-m (gbdt/gbdt-fit xr yv wv 6 1 cpu-cfg))
+         (t0 (at (gbdt/gbdtmodel-trees cpu-m) 0))
+         (lvs (gbdt/oblivioustree-leaves t0))
+         (lv0 (f64-vec-ref lvs 0))
+         (lv1 (f64-vec-ref lvs 1)))
+    (assert-true "cpu l2=0 min_h=0 picks finite non-trivial split"
+                 (and (num/f64-finite-p lv0) (num/f64-finite-p lv1) (not (f64= lv0 lv1))))
+    0))
+
+;; Verifies host GbdtCudaCfg / plan-builder bounds and semantic PTX traps, NaN handling, and ptxas sweep.
+(def- gate1-cpu! () -> i64 (!io !fs !fs-ro !exec !try)
   (assert-true "14 kernels sm_80" (fx= (length (cg/gbdt-all-kernels-for "sm_80")) 14))
   (assert-true "14 kernels sm_100" (fx= (length (cg/gbdt-all-kernels-for "sm_100")) 14))
+  (gbdt-host-pins!)
+  (gbdt-trap-pins-a!)
+  (gbdt-trap-pins-b!)
+  (gbdt-l2-zero-parity-pin!)
+  ;; 1a. Host validation: reject NaN/Inf/neg f32 bits, n_rows > 2^30-1, nu64 overflow; accept boundary valid cfg!
+  (let* ((sc (cg/gbdt-f32-bits-scale-default))
+         (isc (cg/gbdt-f32-bits-inv-scale-default))
+         (eps (cg/gbdt-f32-bits-eps-default))
+         (one (cg/gbdt-f32-bits-one))
+         (nan-b 2143289344)
+         (neg-b 3212836864))
+    (assert-true "reject NaN l2_bits" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 4 32 4 2 'bce sc isc nan-b one one eps))))
+    (assert-true "reject neg scale_bits" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 16 4 32 4 2 'bce neg-b isc one one one eps))))
+    (assert-true "reject n_rows > 2^30-1" (not (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 1073741824 4 32 4 2 'bce sc isc one one one eps))))
+    (assert-true "accept boundary n_rows=2^30-1" (cg/gbdt-cfg-ok-p (cg/make-gbdtcudacfg 1073741823 4 32 4 2 'bce sc isc one one one eps)))
+    (assert-true "infer plan rejects depth=17"
+                 (eq (at (xa-try (lambda () (cg/gbdt-infer-plan-build 16 4 1 17 0 (make-map) (make-map)))) 0) 'err))
+    (assert-true "quantize plan rejects nb=1"
+                 (eq (at (xa-try (lambda () (cg/gbdt-quantize-plan-build 16 4 1 (make-map) (make-map)))) 0) 'err)))
+  ;; 1b. Semantic PTX guard & math verification across GBDT kernels
+  (let* ((sr256 (mk-sregs 256))
+         (sr128 (mk-sregs 128))
+         (sr1 (mk-sregs 1))
+         ;; gbdt_oblivious_infer_u8: OOB feat, dep=32, nw<ceil(n/4), and valid control
+         (inf-ptx (cg/gbdt-infer-ptx))
+         (p-inf (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                   "p_qmat" 65536) "p_qmat_len" 4) "p_tf" 131072) "p_tf_len" 1)
+                   "p_tb" 196608) "p_tb_len" 1) "p_tl" 262144) "p_tl_len" 2)
+                   "p_out" 327680) "p_out_len" 4) "p_n" 4) "p_nw" 1) "p_nf" 4) "p_nt" 1) "p_depth" 1) "p_base_bits" 0))
+         (gm-oob (put (put (make-map) 131072 999999) 196608 0))
+         (gm-ok (put (put (put (put (make-map) 65536 0) 131072 0) 196608 0) 262144 (bc/f32-to-bits 2.5)))
+         (_i1 (assert-true "infer traps OOB feat" (eq (car (run-gbdt-ptx inf-ptx p-inf sr256 gm-oob nil)) 'trap)))
+         (_i2 (assert-true "infer traps dep=32" (eq (car (run-gbdt-ptx inf-ptx (put (put (put p-inf "p_depth" 32) "p_tf_len" 32) "p_tl_len" 0) sr256 gm-ok nil)) 'trap)))
+         (_i3 (assert-true "infer traps nw<ceil(n/4)" (eq (car (run-gbdt-ptx inf-ptx (put (put p-inf "p_n" 100) "p_out_len" 100) sr256 gm-ok nil)) 'trap)))
+         (r-inf-ok (run-gbdt-ptx inf-ptx p-inf sr256 gm-ok nil))
+         (_i4 (assert-true "infer valid control writes 2.5"
+                           (and (eq (car r-inf-ok) 'ret)
+                                (= (map-get-or (cdr (cdr r-inf-ok)) 327680 0) (bc/f32-to-bits 2.5)))))
+         ;; gbdt_hist_build_u8: SMEM OOB lc*nb>2048, nf*nl>=2^32, ntid!=256, and valid control
+         (hb-ptx (cg/gbdt-hist-build-ptx))
+         (p-hb (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_qmat" 65536) "p_qmat_len" 1) "p_lf" 131072) "p_lf_len" 4)
+                  "p_gh" 196608) "p_gh_len" 8) "p_hist" 262144) "p_hist_len" 16384)
+                  "p_n" 4) "p_nw" 1) "p_nf" 1) "p_nl" 64) "p_nb" 64) "p_wpt" 1) "p_lc" 64))
+         (_h1 (assert-true "hist_build traps lc*nb=4096>2048" (eq (car (run-gbdt-ptx hb-ptx p-hb sr256 (make-map) t)) 'trap)))
+         (_h2 (assert-true "hist_build traps ntid!=256" (eq (car (run-gbdt-ptx hb-ptx (put p-hb "p_lc" 32) sr128 (make-map) t)) 'trap)))
+         (_h3 (assert-true "hist_build passes lc=32 valid control" (eq (car (run-gbdt-ptx hb-ptx (put p-hb "p_lc" 32) sr256 (make-map) t)) 'gmem)))
+         ;; gbdt_leaf_totals: SMEM OOB nl=512>256 and valid nl=256 control
+         (lt-ptx (cg/gbdt-leaf-totals-ptx))
+         (p-lt (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_lf" 65536) "p_lf_len" 1) "p_gh" 131072) "p_gh_len" 2)
+                  "p_lgh" 196608) "p_lgh_len" 2048) "p_n" 1) "p_nl" 512) "p_rpt" 1))
+         (_l1 (assert-true "leaf_totals traps nl=512>256" (eq (car (run-gbdt-ptx lt-ptx p-lt sr256 (make-map) t)) 'trap)))
+         (_l2 (assert-true "leaf_totals passes nl=256 valid control" (eq (car (run-gbdt-ptx lt-ptx (put p-lt "p_nl" 256) sr256 (make-map) t)) 'gmem)))
+         ;; gbdt_find_best_split: SMEM OOB nb=200>128 and l2=0,minh=0 0/0->0.0 (not NaN)
+         (fs-ptx (cg/gbdt-find-split-ptx))
+         (p-fs (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_hist" 65536) "p_hist_len" 800) "p_cmask" 131072) "p_cmask_len" 1)
+                  "p_bgain" 196608) "p_bgain_len" 1) "p_bbin" 262144) "p_bbin_len" 1)
+                  "p_nf" 1) "p_nl" 1) "p_nb" 200) "p_inv_scale_bits" 880803840) "p_l2_bits" 0) "p_minh_bits" 0))
+         (_f1 (assert-true "find_split traps nb=200>128" (eq (car (run-gbdt-ptx fs-ptx p-fs sr128 (make-map) t)) 'trap)))
+         (gm-fs (put (put (put (make-map) 131072 1) 65536 0) 65544 0))
+         (r-fs (run-gbdt-ptx fs-ptx (put (put p-fs "p_nb" 2) "p_hist_len" 8) sr128 gm-fs nil))
+         (mg-fs (map-get-or (car (cdr r-fs)) "%my_gain" (num/f64-nan)))
+         (_f2 (assert-true "find_split l2=0,minh=0 empty bin is finite 0.0 (not NaN)"
+                           (and (eq (car r-fs) 'ret) (num/f64-finite-p mg-fs) (f64= mg-fs 0.0))))
+         ;; gbdt_grad_hess_{bce,mse}: NaN -> (0, 0) instead of -2139095040
+         (p-gh (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_pred" 65536) "p_pred_len" 1) "p_y" 131072) "p_y_len" 1)
+                  "p_w" 196608) "p_w_len" 1) "p_gh" 262144) "p_gh_len" 2)
+                  "p_n" 1) "p_scale_bits" (cg/gbdt-f32-bits-scale-default)) "p_eps_bits" (cg/gbdt-f32-bits-eps-default)))
+         (r-bce-nan (run-gbdt-ptx (cg/gbdt-grad-hess-ptx 'bce) p-gh sr256
+                                  (put (put (put (make-map) 65536 2143289344) 131072 1065353216) 196608 1065353216) nil))
+         (r-mse-nan (run-gbdt-ptx (cg/gbdt-grad-hess-ptx 'mse) p-gh sr256
+                                  (put (put (put (make-map) 65536 1056964608) 131072 2143289344) 196608 1065353216) nil))
+         (_g1 (assert-true "grad_hess_bce NaN pred -> (0,0)"
+                           (and (eq (car r-bce-nan) 'ret)
+                                (= (map-get-or (cdr (cdr r-bce-nan)) 262144 1) 0)
+                                (= (map-get-or (cdr (cdr r-bce-nan)) 262148 1) 0))))
+         (_g2 (assert-true "grad_hess_mse NaN label -> (0,0)"
+                           (and (eq (car r-mse-nan) 'ret)
+                                (= (map-get-or (cdr (cdr r-mse-nan)) 262144 1) 0)
+                                (= (map-get-or (cdr (cdr r-mse-nan)) 262148 1) 0))))
+         ;; gbdt_pick_best_feat: unmasked feat 1 (-1.0) beats masked feat 0 (-2.0); traps on blockDim!=1
+         (pf-ptx (cg/gbdt-pick-feat-ptx))
+         (p-pf (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_bg" 65536) "p_bg_len" 2) "p_bb" 131072) "p_bb_len" 2)
+                  "p_of" 196608) "p_of_len" 1) "p_ob" 262144) "p_ob_len" 1)
+                  "p_nf" 2) "p_lvl" 0) "p_depth" 1))
+         (gm-pf (put (put (put (put (make-map) 65536 (bc/f32-to-bits -2.0)) 65540 (bc/f32-to-bits -1.0)) 131072 0) 131076 3))
+         (r-pf (run-gbdt-ptx pf-ptx p-pf sr1 gm-pf nil))
+         (_p1 (assert-true "pick_best_feat picks unmasked feat 1 over masked feat 0"
+                           (and (eq (car r-pf) 'ret)
+                                (= (map-get-or (cdr (cdr r-pf)) 196608 0) 1)
+                                (= (map-get-or (cdr (cdr r-pf)) 262144 0) 3))))
+         (_p2 (assert-true "pick_best_feat traps on blockDim!=1"
+                           (eq (car (run-gbdt-ptx pf-ptx p-pf sr256 gm-pf nil)) 'trap))))
+    (print "[PASS] Gate 1a/b: GBDT host validation + semantic PTX guard/NaN/mask verification"))
+  ;; 1c. ptxas -v sweep across all 14 kernels on sm_80/86/90/100 ([SKIP] if ptxas absent)
+  (let ((ptxas (sh/which "ptxas")))
+    (if (null ptxas)
+      (print "[SKIP] Gate 1c: ptxas not found")
+      (let* ((td (sh/mktemp-dir "m26_ptxas"))
+             (ok (xa-try (lambda () (ptxas-sweep-gbdt! ptxas td (list "sm_80" "sm_86" "sm_90" "sm_100"))))))
+        (sh/rm-rf td)
+        (if (eq (at ok 0) 'ok)
+          (print "[PASS] Gate 1c: ptxas -v 56/56 GBDT compiles clean (0 stack, 0 spill, 0 warn)")
+          (error (str (at ok 1)))))))
+  0)
+
+;; Compiles one GBDT kernel list with ptxas -v for target arch, enforcing 0 stack, 0 spill, 0 warn.
+(def- ptxas-sweep-arch! ((ptxas str) (dir str) (arch str) (ks (list cg/GbdtKSpec))) -> i64 (!fs !exec !try)
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (nm (cg/gbdtkspec-name k))
+           (pp (sh/path-join dir (cat arch "_" nm ".ptx")))
+           (cp (sh/path-join dir (cat arch "_" nm ".cubin")))
+           (_w (write-file pp (cg/gbdtkspec-ptx k)))
+           (r (sh/exec-cmd (list ptxas "-v" (cat "-arch=" arch) pp "-o" cp) ""))
+           (err (at r 2)))
+      (assert-true (cat "ptxas " arch " " nm ": " err) (fx= (at r 0) 0))
+      (assert-true (cat "ptxas " arch " " nm " spill/stack: " err)
+                   (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+      (assert-true (cat "ptxas " arch " " nm " warn: " err) (not (s/contains err "warning")))
+      (ptxas-sweep-arch! ptxas dir arch (cdr ks)))))
+
+;; Sweeps ptxas across all requested GBDT target architectures.
+(def- ptxas-sweep-gbdt! ((ptxas str) (dir str) (archs (list str))) -> i64 (!fs !exec !try)
+  (if (null archs)
+    0
+    (progn
+      (ptxas-sweep-arch! ptxas dir (car archs) (cg/gbdt-all-kernels-for (car archs)))
+      (ptxas-sweep-gbdt! ptxas dir (cdr archs)))))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (gate1-cpu!)
   (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
-         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
-         (_fi (rt/rt-enable-fast-ipc! sess))
-         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
-    ;; Cell 1: BCE, N=257 (non-mul-4!), F=8, B=32, D=4, 6 trees, 4 tiles (grid.z=1)
-    (let ((fast (equal (sh/getenv-or "M26_SAN_FAST" "0") "1")))
-      (verify-cell! sess "bce_n257_f8_b32_d4" 257 8 32 4 (if fast 1 6) 4 'bce)
-      ;; Cell 2: BCE, N=513, F=6, B=64, D=6 (64 leaves x 64 bins -> grid.z=2 leaf-chunking!), 4 trees, 3 tiles
-      (verify-cell! sess "bce_n513_f6_b64_d6_gz2" 513 6 64 6 (if fast 1 4) 3 'bce)
-      ;; Cell 3: MSE, N=300, F=8, B=32, D=5, 5 trees, 2 tiles
-      (verify-cell! sess "mse_n300_f8_b32_d5" 300 8 32 5 (if fast 1 5) 2 'mse))
-    (rt/rt-stop sess)
-    (if (equal (sh/getenv-or "M26_SKIP_TRAP" "0") "1") 0 (verify-719-trap! bin))
+         (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1"))
+         (rs (rt/rt-start bin "cuda")))
+    (if (eq (car rs) 'err)
+      (if req-cuda
+        (error (cat "ALIEN_ML_REQUIRE_CUDA=1 but CUDA unavailable: " (str (cdr rs))))
+        (print (cat "[SKIP] Gate 2: CUDA unavailable (" (str (cdr rs)) ")")))
+      (let* ((sess (cdr rs))
+             (_fi (rt/rt-enable-fast-ipc! sess))
+             (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+        ;; Cell 1: BCE, N=257 (non-mul-4!), F=8, B=32, D=4, 6 trees, 4 tiles (grid.z=1)
+        (let ((fast (equal (sh/getenv-or "M26_SAN_FAST" "0") "1")))
+          (verify-cell! sess "bce_n257_f8_b32_d4" 257 8 32 4 (if fast 1 6) 4 'bce)
+          ;; Cell 2: BCE, N=513, F=6, B=64, D=6 (64 leaves x 64 bins -> grid.z=2 leaf-chunking!), 4 trees, 3 tiles
+          (verify-cell! sess "bce_n513_f6_b64_d6_gz2" 513 6 64 6 (if fast 1 4) 3 'bce)
+          ;; Cell 3: MSE, N=300, F=8, B=32, D=5, 5 trees, 2 tiles
+          (verify-cell! sess "mse_n300_f8_b32_d5" 300 8 32 5 (if fast 1 5) 2 'mse))
+        (rt/rt-stop sess)
+        (if (equal (sh/getenv-or "M26_SKIP_TRAP" "0") "1") 0 (verify-719-trap! bin))))
     (print "M26_CUDA_GBDT_OBLIVIOUS_PASS")
     0))
