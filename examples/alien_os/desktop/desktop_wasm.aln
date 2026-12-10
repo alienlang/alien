@@ -12,17 +12,12 @@
 (import os_ui_json_lite :as json)
 (import os_access :as acc)
 (import os_sys :as y)
-(import os_ui_profiles :as prof)
-(import os_input :as inp)
 (import os_consent :as con)
-(import os_media :as med)
-(import os_keystore_fixture :as ks)
 (import os_ui_svc_state :as svc)
 (import os_ui_svc_io :as svcio)
 (import os_ui_service :as uisvc)
 (import os_ui_session_sm :as ssm)
 (import os_ui_svc_wm :as dwm)
-(import os_ui_svc_fs :as dfs_svc)
 (import os_fs_wire :as fsw)
 (import os_fs_store :as fss)
 (import os_fs_desktop :as dfs)
@@ -44,339 +39,18 @@
     ((equal op "ui_host_input") (ssm/SSM-OP-INPUT))
     (t (ssm/SSM-OP-AUTHORITY))))
 
-;; Boot the stateful T3-Wasm desktop kernel service (gates delegated to os_ui_session_sm).
+;; Boot the stateful T3-Wasm desktop kernel service (delegates pure init to os_ui_svc_wm & os_ui_session_sm).
 (def os-k-boot ((boot-id i64) (flags i64) (man-ptr any) (man-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< out-cap 0) (fx< man-len 0) (not (dwm/safe-id-p boot-id 1))
          (and (fx> out-cap 0) (ffi-ptr-null? out-ptr)) (and (fx> man-len 0) (ffi-ptr-null? man-ptr))) -1)
     ((fx> man-len 524288) -3)
     (t
-     (let* ((prev (ffi-state-get))
-            (already (and (mapp prev) (not (null (get prev "booted")))))
-            (pr (json/parse-unique-capped (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)) 16)))
+     (let ((pr (json/parse-unique-capped (if (fx= man-len 0) "{}" (ffi-read-str man-ptr man-len)) 16)))
        (if (or (not (car pr)) (not (mapp (cdr pr)))) -2
-         (let* ((mm (cdr pr)) (host-nonce (dwm/jm-str mm "host_nonce" ""))
-                (params (prof/os-ui-prof-demo-params)) (rows (prof/os-ui-prof-demo-rows))
-                (prev-mode (if (and already (has prev "fs_mode") (stringp (get prev "fs_mode"))) (get prev "fs_mode") ""))
-                (fs-mode (if already prev-mode (dwm/jm-str mm "fs_mode" "demo_fixture")))
-                (prev-bid (if (and already (has prev "boot_id") (fixnump (get prev "boot_id"))) (get prev "boot_id") 0))
-                (prev-kst (if (and already (has prev "svc")) (uisvc/uiservicestate-kst (get prev "svc")) nil))
-                (prev-now (if (not (null prev-kst)) (svc/uikernelstate-now-ms prev-kst) 0))
-                (now-ms (let ((t0 (dwm/jm-i64 mm "now_ms" (if (fx> prev-now 0) prev-now 1000)))) (if (dwm/safe-id-p t0 0) t0 -1)))
-                (nonce-ok (if (dwm/valid-nonce-p host-nonce) 1 0))
-                (tok-ok (if (and already (equal (dwm/jm-str mm "host_token" "") (get prev "host_token"))) 1 0))
-                (live-p (equal fs-mode "live"))
-                (alr-i (if already 1 0)))
-           (cond
-             ((not (or (equal fs-mode "demo_fixture") live-p)) -2)
-             ((and already (fx= tok-ok 0)) -4)
-             ((not (fx= (ssm/os-ui-ssm-boot-ok alr-i boot-id prev-bid now-ms prev-now nonce-ok tok-ok (if live-p 1 0)) 1)) -2)
-             (t
-              (let ((aosd1-r (prof/os-ui-aosd1-hex params rows (prof/os-ui-prof-demo-ceils)
-                                                   (prof/os-ui-prof-demo-platform))))
-                (if (res/err-p aosd1-r) -2
-                  (let* ((aosd1-dg (res/ok-val aosd1-r))
-                         (prev-cam (if (and already (not (null (get prev "cam_live")))) 1 0))
-                         (prev-mic (if (and already (not (null (get prev "mic_live")))) 1 0))
-                         (ag0 (fx+ (if already (dwm/jm-i64 prev "auth_gen" 0) 0) 1))
-                         (prev-fr (if (and already (not (null (get prev "framed_ro")))) 1 0))
-                         (req-fr (if (or (fx= (fxand flags 1) 1) (dwm/jm-bool mm "framed_ro" nil)) 1 0))
-                         (framed-i (ssm/os-ui-ssm-next-framed-ro alr-i prev-fr req-fr))
-                         (framed (fx= framed-i 1))
-                         (host-tok (prof/os-ui-prof-bytes-to-hex (sha256 (cat "host-cap|" (str boot-id) "|" aosd1-dg "|" (str now-ms) "|" host-nonce))))
-                         (dfs0 (if (and already (has prev "fs"))
-                                 (dfs/os-fs-desktop-load-abort (get prev "fs"))
-                                 (dfs/os-fs-desktop-new-awaiting (dwm/jm-i64 mm "usable_bytes" 262144))))
-                         (st-raw (res/ok-val (svcio/os-ui-svc-new boot-id params rows nil t t t now-ms)))
-                         (st0 (if live-p
-                                (let ((ph (dfs/desktopfsstate-mount-phase dfs0)))
-                                  (if (or (equal ph "writable") (equal ph "degraded_ro") (equal ph "mounted_pending_persist"))
-                                    (car (dfs_svc/apply-fs-catalog-projection st-raw dfs0 (map))) st-raw))
-                                (dwm/seed-demo-catalog st-raw)))
-                         (sa0 (dwm/kst-sa st0)) (sa1 (if framed (con/os-consent-latch-framed-ro sa0) sa0))
-                         (st1 (dwm/kst-with-sa st0 sa1))
-                         (sv6 (dwm/bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st1))
-                                '(("host" 999 100) ("alien-files" 3 32) ("alien-browser" 5 32)
-                                  ("alien-pic" 6 32) ("sec-inspector" 11 32) ("ui-decode" 17 16))))
-                         (cam-b (fx= (ssm/os-ui-ssm-boot-preserve-ind alr-i prev-cam (if (dwm/eff-ind st1 (med/SENSOR-CAMERA) nil) 1 0)) 1))
-                         (mic-b (fx= (ssm/os-ui-ssm-boot-preserve-ind alr-i prev-mic (if (dwm/eff-ind st1 (med/SENSOR-MIC) nil) 1 0)) 1))
-                         (fr (dwm/compose-viewport st1 (dwm/jm-i64 mm "w" 512) (dwm/jm-i64 mm "h" 300) 1 ag0
-                               (if framed "Read-only embedded view" "AlienOS Locked")
-                               (if framed "Open this desktop in its own tab" "Enter fixture passphrase")
-                               framed t cam-b mic-b "none" 0))
-                         (init-ho (if (fx= (ssm/os-ui-ssm-boot-next-handoff framed-i) 1) "lock" "none"))
-                         (g (dwm/g-with-frame
-                              (dwm/merge-map
-                                (map "booted" t "boot_id" boot-id "host_token" host-tok "svc" sv6
-                                     "ks" (res/ok-val (ks/os-ks-fixture-new boot-id)) "framed_ro" framed
-                                     "fs_mode" fs-mode "fs" dfs0 "fs_slice_resps" (map) "fs_slice_resp_keys" nil
-                                     "next_fs_slice_rid" 1 "fs_app_resps" (map) "fs_app_resp_keys" nil
-                                     "next_fs_app_rid" 1 "confirm_tokens" (map) "confirm_seq" 1
-                                     "tile_job_auth" (map) "fs_ep_hwm" (map))
-                                (map "cam_live" cam-b "mic_live" mic-b
-                                     "overlay_mode" "none" "overlay_shown_ms" 0 "overlay_ref" 0
-                                     "overlay_open_sub_id" 0 "overlay_presented_ms" 0
-                                     "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
-                                     "overlay_last_alive_ms" now-ms "spk_chimes" 0 "photo_granted" ""
-                                     "browser_subs" (map) "fb_slices" (map) "fb_slice_keys" nil
-                                     "pending_handoff" init-ho "handoff_sub_id" 1 "handoff_auth_gen" ag0
-                                     "handoff_token" 0 "handoff_seq" 10 "roots_minted" nil "input_count" 0
-                                     "host_resps" (map) "host_resp_keys" nil "next_host_rid" 1
-                                     "app_handles" (map) "app_handle_keys" nil "next_app_rid" 1))
-                              1 ag0 fr))
-                         (resp (json/stringify
-                                 (dwm/merge-map (dwm/frame-resp-map sa1 1 ag0 fr)
-                                                (map "ui_version" 1 "boot_id" boot-id "host_token" host-tok
-                                                     "aosd1_digest" aosd1-dg "framed_ro" framed
-                                                     "fs_mode" fs-mode "mount_phase" (dfs/desktopfsstate-mount-phase dfs0)
-                                                     "profile_w" (prof/uiprofparams-screen-w params)
-                                                     "profile_h" (prof/uiprofparams-screen-h params))))))
-                    (ffi-state-set g)
-                    (write-out resp out-ptr out-cap))))))))))))
-
-;; Handle host_unlock step 1: verify passphrase and enter UNLOCKING-DISPLAY(4) via os_ui_session_sm gates.
-(def- do-host-unlock ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
-    -> (pair (map str any) i64)
-  (let* ((pass (dwm/jm-str m "passphrase" "")) (cur-now (svc/uikernelstate-now-ms kst)) (now-ms (dwm/jm-i64 m "now_ms" cur-now))
-         (dstate (get g "fs"))
-         (sa (dwm/kst-sa kst)) (lks (con/scanoutauthority-lock-state sa))
-         (live-bad (and (equal (dwm/jm-str g "fs_mode" "demo_fixture") "live")
-                        (or (fx> (dfs/desktopfsstate-load-expected-len dstate) 0)
-                            (not (or (equal (dfs/desktopfsstate-mount-phase dstate) "writable")
-                                     (equal (dfs/desktopfsstate-mount-phase dstate) "degraded_ro"))))))
-         (ub-ok (ssm/os-ui-ssm-unlock-begin-ok (if (get g "framed_ro") 1 0)
-                  (if (con/os-consent-quarantined-p sa) 1 0) lks (if live-bad 0 1))))
-    (cond
-      (live-bad (dwm/host-err g "ERR_STATE" "live AlienFS must reach writable or degraded_ro before unlock"))
-      ((not (fx= ub-ok 1)) (dwm/host-err g "ERR_STATE" "unlock_begin refused by session state machine"))
-      ((not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms now-ms) 1)) (dwm/host-err g "ERR_ARG" "non-monotonic now_ms"))
-      (t
-       (let* ((bid (get g "boot_id"))
-              (qs (con/scanoutauthority-qstate sa)) (fg (con/scanoutauthority-fence-gen sa))
-              (leg (con/scanoutauthority-lock-evidence-gen sa))
-              (rb (ks/os-ks-fixture-begin-attempt (get g "ks") lks qs nil 1 1 1 1 fg leg now-ms)))
-         (if (res/err-p rb) (dwm/host-err g "ERR_STATE" (res/err-err rb))
-           (let* ((a1 (res/ok-val rb)) (aid (ks/unlockattempt-attempt-id (ks/ksattemptstep-attempt a1)))
-                  (rs (ks/os-ks-fixture-submit-passphrase (ks/ksattemptstep-ks a1) aid pass bid 1 1 fg leg 1 1 now-ms)))
-             (if (res/err-p rs) (dwm/host-err (put g "ks" (ks/ksattemptstep-ks a1)) "ERR_RIGHTS" (res/err-err rs))
-               (let* ((a2 (res/ok-val rs))
-                      (rc (ks/os-ks-fixture-commit-unlock (ks/ksattemptstep-ks a2) aid lks qs nil bid 1 1 fg leg 1 1)))
-                 (if (res/err-p rc) (dwm/host-err (put g "ks" (ks/ksattemptstep-ks a2)) "ERR_RIGHTS" (res/err-err rc))
-                   (let* ((co (res/ok-val rc)) (htok (fx+ (get g "handoff_seq") 1))
-                          (ru (svcio/os-ui-svc-unlock-commit kst t fg leg htok)))
-                     (if (res/err-p ru) (dwm/host-err g "ERR_STATE" (res/err-err ru))
-                       (let* ((st-u (svcio/os-ui-svc-set-time (res/ok-val ru) now-ms now-ms))
-                              (cam (dwm/g-cam g st-u)) (mic (dwm/g-mic g st-u))
-                              (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
-                              (fr (dwm/compose-viewport st-u (get g "w") (get g "h") sub1 ag1 "" "" nil nil cam mic "none" 0)))
-                         (if (not (vec-ref fr 0)) (dwm/host-err g "ERR_STATE" (vec-ref fr 7))
-                           (let ((g1 (dwm/g-with-frame
-                                       (dwm/merge-map (dwm/clear-ov g)
-                                                      (map "svc" (uisvc/os-ui-service-update-kst sv st-u)
-                                                           "ks" (ks/kscommitout-ks co) "cam_live" cam "mic_live" mic
-                                                           "pending_handoff" "neutral" "handoff_sub_id" sub1
-                                                           "handoff_auth_gen" ag1 "handoff_token" htok "handoff_seq" htok))
-                                       sub1 ag1 fr)))
-                             (dwm/host-json g1 (put (dwm/frame-resp-map (dwm/kst-sa st-u) sub1 ag1 fr) "frame_class" "neutral")))))))))))))))))
-
-;; Arm or disarm Root 6 overlay exposure state upon host_report_present confirmation.
-(def- update-overlay-on-present ((g (map str any)) (sa con/ScanoutAuthority) (sub-id i64)
-                                 (auth-gen i64) (view-ep i64) (ver bool) (now-ms i64)) -> (map str any)
-  (let ((open-sub (dwm/jm-i64 g "overlay_open_sub_id" 0)))
-    (cond
-      ((equal (dwm/jm-str g "overlay_mode" "none") "none") g)
-      ((dwm/fenced-p g sa) (dwm/clear-ov g))
-      ((not ver) (dwm/disarm-ov g))
-      ((and (fx> open-sub 0) (fx>= sub-id open-sub) (fx= auth-gen (get g "auth_gen")) (fx>= view-ep 1))
-       (if (or (fx<= (dwm/jm-i64 g "overlay_presented_ms" 0) 0)
-               (not (fx= (dwm/jm-i64 g "overlay_presented_view_epoch" 0) view-ep))
-               (not (fx= (dwm/jm-i64 g "overlay_presented_auth_gen" 0) auth-gen)))
-         (dwm/merge-map g (map "overlay_presented_ms" now-ms "overlay_shown_ms" now-ms
-                               "overlay_presented_view_epoch" view-ep "overlay_presented_auth_gen" auth-gen
-                               "overlay_last_alive_ms" now-ms))
-         (put g "overlay_last_alive_ms" now-ms)))
-      (t g))))
-
-;; Handle host_report_present step 2: latch lock/neutral handoff via os_ui_session_sm/os-ui-ssm-handoff-latch-kind.
-(def- do-host-report-present ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
-    -> (pair (map str any) i64)
-  (let* ((cur-now (svc/uikernelstate-now-ms kst)) (now-ms (dwm/jm-i64 m "now_ms" cur-now)))
-    (if (not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms now-ms) 1))
-      (dwm/host-err g "ERR_ARG" "non-monotonic now_ms")
-      (let* ((st0 (svcio/os-ui-svc-set-time kst now-ms (svc/uikernelstate-wall-ms kst)))
-             (sa (dwm/kst-sa st0)) (sub-id (dwm/jm-i64 m "sub_id" 0)) (auth-gen (dwm/jm-i64 m "auth_gen" 0))
-             (view-ep (dwm/jm-i64 m "view_epoch" 1)) (fcls (dwm/jm-str m "frame_class" ""))
-             (ver (or (dwm/jm-bool m "verified" nil) (dwm/jm-bool m "qualified" nil)))
-             (pend (dwm/jm-str g "pending_handoff" "none"))
-             (pend-c (dwm/handoff-code pend))
-             (lkind (ssm/os-ui-ssm-handoff-latch-kind (if ver 1 0) sub-id (get g "handoff_sub_id")
-                      auth-gen (get g "handoff_auth_gen") (dwm/handoff-code fcls) pend-c))
-             (exp-ls (ssm/os-ui-ssm-handoff-next-lock (con/scanoutauthority-lock-state sa) lkind))
-             (exp-pend-c (ssm/os-ui-ssm-handoff-next-pending pend-c lkind))
-             (exp-pend (cond ((fx= exp-pend-c 1) "lock") ((fx= exp-pend-c 2) "neutral") (t "none"))))
-        (cond
-          ((fx= lkind 1)
-           (let ((rl (con/os-consent-latch-lock-frame sa (con/scanoutauthority-fence-gen sa) (con/scanoutauthority-scanout-gen sa))))
-             (if (res/err-p rl) (dwm/host-err g "ERR_STATE" (res/err-err rl))
-               (let* ((sa1 (res/ok-val rl)) (ls1 (con/scanoutauthority-lock-state sa1)))
-                 (if (or (and (not (fx= ls1 exp-ls)) (not (and (fx= exp-ls 2) (fx= ls1 0)))) (not (fx= exp-pend-c 0)))
-                   (dwm/host-err g "ERR_STATE" "lock handoff SSM mismatch")
-                   (dwm/host-json (put (dwm/g-set-kst g sv (dwm/kst-with-sa st0 sa1)) "pending_handoff" exp-pend)
-                                  (map "ok" t "latched" t "latched_kind" "lock"
-                                       "lock_state" ls1
-                                       "qstate" (con/scanoutauthority-qstate sa1))))))))
-          ((fx= lkind 2)
-           (let ((rn (svcio/os-ui-svc-latch-neutral st0 (get g "handoff_token") (con/scanoutauthority-scanout-gen sa))))
-             (if (res/err-p rn) (dwm/host-err g "ERR_STATE" (res/err-err rn))
-               (let* ((st-n (res/ok-val rn)) (rm (if (get g "roots_minted") (res/Ok st-n) (dwm/mint-demo-roots st-n))))
-                 (if (res/err-p rm) (dwm/host-err g "ERR_STATE" (res/err-err rm))
-                   (let* ((st1 (res/ok-val rm)) (sa1 (dwm/kst-sa st1)))
-                     (if (or (not (fx= (con/scanoutauthority-lock-state sa1) exp-ls)) (not (fx= exp-pend-c 0)))
-                       (dwm/host-err g "ERR_STATE" "neutral handoff SSM mismatch")
-                       (dwm/host-json (put (put (dwm/g-set-kst g sv st1) "pending_handoff" exp-pend) "roots_minted" t)
-                                      (map "ok" t "latched" t "latched_kind" "neutral"
-                                           "lock_state" (con/scanoutauthority-lock-state sa1)
-                                           "qstate" (con/scanoutauthority-qstate sa1))))))))))
-          (t
-           (let ((g1 (update-overlay-on-present (dwm/g-set-kst g sv st0) sa sub-id auth-gen view-ep ver now-ms)))
-             (dwm/host-json g1 (map "ok" t "latched" nil
-                                    "overlay_presented_ms" (dwm/jm-i64 g1 "overlay_presented_ms" 0)
-                                    "overlay_presented_view_epoch" (dwm/jm-i64 g1 "overlay_presented_view_epoch" 0)
-                                    "overlay_presented_auth_gen" (dwm/jm-i64 g1 "overlay_presented_auth_gen" 0)
-                                    "lock_state" (con/scanoutauthority-lock-state sa)
-                                    "qstate" (con/scanoutauthority-qstate sa))))))))))
-
-;; Handle host_recompose: re-render live UiDisplay at (w, h), rebinding pending handoff atomically on resize.
-(def- do-host-recompose ((g (map str any)) (kst svc/UiKernelState) (m (map str any))) -> (pair (map str any) i64)
-  (let* ((framed (get g "framed_ro")) (pend (dwm/jm-str g "pending_handoff" "none"))
-         (req-lk-ho (dwm/jm-bool m "lock_handoff" nil)))
-    (if (not (fx= (ssm/os-ui-ssm-recompose-lock-handoff-ok (dwm/handoff-code pend) (if req-lk-ho 1 0)) 1))
-      (dwm/host-err g "ERR_STATE" "lock_handoff refused during neutral handoff")
-      (let* ((demo-cam (or (not (null (get g "cam_live"))) (dwm/jm-bool m "cam_ind" nil)))
-             (demo-mic (or (not (null (get g "mic_live"))) (dwm/jm-bool m "mic_ind" nil)))
-             (ttl (dwm/jm-str m "title" "")) (bdy (dwm/jm-str m "body" ""))
-             (sa (dwm/kst-sa kst)) (lk (con/os-consent-locked-p sa))
-             (fs-ph (dfs/desktopfsstate-mount-phase (get g "fs")))
-             (fs-q (or (equal fs-ph "quarantined_in_session") (equal fs-ph "quarantined_ro")))
-             (quar (or (con/os-consent-quarantined-p sa) fs-q))
-             (neutral-ho (and (not framed) (equal pend "neutral")))
-             (lock-ov (and (or lk fs-q) (not neutral-ho))) (lk-ho (and lock-ov (not framed) req-lk-ho))
-             (rebind-ho (and (not framed) (or (equal pend "lock") neutral-ho)))
-             (sub1 (fx+ (get g "sub_id") 1))
-             (ag1 (if (or lk-ho rebind-ho) (fx+ (get g "auth_gen") 1) (get g "auth_gen")))
-             (ov-cur (if (or framed lock-ov quar) "none" (dwm/jm-str g "overlay_mode" "none")))
-             (fr (dwm/compose-viewport kst (dwm/jm-i64 m "w" (get g "w")) (dwm/jm-i64 m "h" (get g "h")) sub1 ag1
-                   (cond (framed "Read-only embedded view")
-                         ((and fs-q (fx= (len ttl) 0)) "AlienOS Quarantine")
-                         ((and lock-ov (fx= (len ttl) 0)) "AlienOS Locked")
-                         (t ttl))
-                   (cond (framed "Open this desktop in its own tab")
-                         ((and fs-q (fx= (len bdy) 0)) "Filesystem quarantined")
-                         ((and lock-ov (fx= (len bdy) 0)) "Enter fixture passphrase")
-                         (t bdy))
-                   framed lock-ov demo-cam demo-mic ov-cur (dwm/jm-i64 g "overlay_ref" 0))))
-        (if (not (vec-ref fr 0)) (dwm/host-err g "ERR_STATE" (vec-ref fr 7))
-          (let* ((resized (or (not (fx= (vec-ref fr 3) (get g "w"))) (not (fx= (vec-ref fr 4) (get g "h")))
-                              (dwm/jm-bool m "view_epoch_bumped" nil)))
-                 (g-ov (cond ((or framed lock-ov quar) (dwm/clear-ov g))
-                             ((and resized (not (equal ov-cur "none"))) (put (dwm/disarm-ov g) "overlay_open_sub_id" sub1))
-                             (t g)))
-                 (g0 (dwm/g-with-frame (put (put g-ov "cam_live" demo-cam) "mic_live" demo-mic) sub1 ag1 fr))
-                 (new-pend (cond (lk-ho "lock") (rebind-ho pend) (t pend)))
-                 (g1 (if (or lk-ho rebind-ho)
-                       (put (put (put g0 "pending_handoff" new-pend) "handoff_sub_id" sub1) "handoff_auth_gen" ag1)
-                       g0)))
-            (dwm/host-json g1 (put (dwm/frame-resp-map sa sub1 ag1 fr) "pending_handoff" new-pend))))))))
-
-;; Handle host_framed_latch: sticky framed_ro takeover, revoke media permits, reset app deferred reads, compose teardown frame.
-(def- do-host-framed-latch ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
-    -> (pair (map str any) i64)
-  (let* ((sa1 (con/os-consent-latch-framed-ro (dwm/kst-sa kst)))
-         (st0 (dwm/kst-with-sa kst sa1))
-         (lg1 (con/os-consent-cancel (svc/uikernelstate-ledger st0) (svc/uikernelstate-now-ms st0) 0))
-         (st1 (dwm/kst-set (dwm/kst-set st0 3 lg1) 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media st0))))
-         (sv1 (dwm/bump-all-app-resets (uisvc/os-ui-service-update-kst sv st1)))
-         (cam (dwm/eff-ind st1 (med/SENSOR-CAMERA) (or (dwm/jm-bool m "cam_ind" nil) (get g "cam_live"))))
-         (mic (dwm/eff-ind st1 (med/SENSOR-MIC) (or (dwm/jm-bool m "mic_ind" nil) (get g "mic_live"))))
-         (sub1 (fx+ (get g "sub_id") 1)) (ag1 (fx+ (get g "auth_gen") 1))
-         (fr (dwm/compose-viewport st1 (get g "w") (get g "h") sub1 ag1
-               "Read-only embedded view" "Open this desktop in its own tab" t t cam mic "none" 0))
-         (g0 (dwm/merge-map (dfs_svc/fence-fs-handles (dwm/clear-ov g) nil)
-                            (map "svc" sv1 "framed_ro" t "pending_handoff" "none"
-                                 "cam_live" cam "mic_live" mic "req_inds" (vec-ref fr 6)))))
-    (if (not (vec-ref fr 0))
-      (dwm/host-json g0 (map "ok" nil "code" "ERR_STATE" "framed_ro" t "detail" (vec-ref fr 7)))
-      (dwm/host-json (dwm/g-with-frame g0 sub1 ag1 fr)
-                     (dwm/merge-map (dwm/frame-resp-map sa1 sub1 ag1 fr) (map "framed_ro" t "cam_ind" cam "mic_ind" mic))))))
-
-;; Handle host_w1_setup: install pending draw and optional quarantine state for W1 single-settlement testing.
-(def- do-host-w1-setup ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
-    -> (pair (map str any) i64)
-  (let* ((did (dwm/jm-i64 m "draw_id" 42)) (quar (dwm/jm-bool m "quarantined" nil))
-         (rq (if quar (con/os-consent-ledger-elect-quarantine (svc/uikernelstate-ledger kst) 901 (svc/uikernelstate-now-ms kst))
-               (res/Ok (svc/uikernelstate-ledger kst)))))
-    (if (res/err-p rq) (dwm/host-err g "ERR_STATE" (res/err-err rq))
-      (let* ((st1 (dwm/kst-set (dwm/kst-set kst 3 (res/ok-val rq)) 8 did))
-             (sv1 (uisvc/os-ui-service-update-kst sv st1)))
-        (dwm/host-json (put (if quar (dfs_svc/fence-fs-handles (dwm/clear-ov g) t) g) "svc" (if quar (dwm/bump-all-app-resets sv1) sv1))
-                       (map "ok" t "draw_id" did "quarantined" quar))))))
-
-;; Execute authenticated host-only control commands.
-(def- exec-host-ctrl ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
-  (let* ((op (dwm/jm-str m "op" "")) (sv (get g "svc")) (kst (uisvc/uiservicestate-kst sv)) (framed (get g "framed_ro")))
-    (cond
-      ((null kst) (dwm/host-err g "ERR_STATE" "unbooted kst"))
-      ((dwm/str-starts-with-p op "host_fs_") (dfs_svc/exec-host-fs-ctrl g sv kst op m))
-      ((equal op "host_unlock")
-       (if framed (dwm/host-err g "ERR_STATE" "framed_ro refuses unlock") (do-host-unlock g sv kst m)))
-      ((equal op "host_report_present") (do-host-report-present g sv kst m))
-      ((equal op "host_recompose") (do-host-recompose g kst m))
-      ((equal op "host_framed_latch") (do-host-framed-latch g sv kst m))
-      ((equal op "host_tick")
-       (let* ((cur-now (svc/uikernelstate-now-ms kst)) (now-ms (dwm/jm-i64 m "now_ms" cur-now))
-              (wall-ms (dwm/jm-i64 m "wall_ms" now-ms)))
-         (if (not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now now-ms wall-ms) 1))
-           (dwm/host-err g "ERR_ARG" "non-monotonic now_ms")
-           (let* ((gap (and (not (equal (dwm/jm-str g "overlay_mode" "none") "none"))
-                            (fx> (fx- now-ms (dwm/jm-i64 g "overlay_last_alive_ms" now-ms)) 1000)))
-                  (g0 (if gap (put (dwm/disarm-ov g) "overlay_open_sub_id" (fx+ (get g "sub_id") 1)) g))
-                  (g1 (put (dwm/g-set-kst g0 sv (svcio/os-ui-svc-set-time kst now-ms wall-ms)) "overlay_last_alive_ms" now-ms)))
-             (dwm/host-json g1 (map "ok" t "now_ms" now-ms "wall_ms" wall-ms "gap_disarmed" gap))))))
-      ((equal op "host_fb_slice")
-       (let* ((fl (len (get g "fb"))) (off (dwm/clamp-i (dwm/jm-i64 m "offset" 0) 0 fl))
-              (cnt (dwm/clamp-i (dwm/jm-i64 m "len" (fx- fl off)) 0 (fx- fl off))))
-         (dwm/ring-put g "next_host_rid" "fb_slices" "fb_slice_keys" "fbslice" t 16
-                       (vec off cnt (get g "sub_id") (get g "auth_gen")))))
-      ((equal op "host_status")
-       (let* ((sa (dwm/kst-sa kst)) (pm (med/uimediabroker-permits (svc/uikernelstate-media kst)))
-              (cam-rev (if (has pm (med/SENSOR-CAMERA)) (med/capturepermit-revocation-gen (get pm (med/SENSOR-CAMERA))) 0))
-              (tres (svc/uikernelstate-tile-resident kst))
-              (tjks (map-keys (svc/uikernelstate-tile-jobs kst))))
-         (dwm/host-json g (dwm/merge-map
-                            (map "ok" t "framed_ro" framed "quarantined" (con/os-consent-quarantined-p sa)
-                                 "lock_state" (con/scanoutauthority-lock-state sa)
-                                 "qstate" (con/scanoutauthority-qstate sa) "pending_handoff" (get g "pending_handoff")
-                                 "pending_draw_id" (svc/uikernelstate-pending-draw-id kst)
-                                 "pending_draw_settled" (svc/uikernelstate-pending-draw-settled kst)
-                                 "input_count" (get g "input_count") "overlay_mode" (dwm/jm-str g "overlay_mode" "none")
-                                 "overlay_open_sub_id" (dwm/jm-i64 g "overlay_open_sub_id" 0)
-                                 "overlay_presented_ms" (dwm/jm-i64 g "overlay_presented_ms" 0))
-                            (map "cam_live" (dwm/g-cam g kst) "cam_permit_rev_gen" cam-rev
-                                 "spk_chimes" (dwm/jm-i64 g "spk_chimes" 0) "now_ms" (svc/uikernelstate-now-ms kst)
-                                 "fs_mode" (dwm/jm-str g "fs_mode" "demo_fixture")
-                                 "fs_mount_phase" (dfs/desktopfsstate-mount-phase (get g "fs"))
-                                 "tile_resident_3" (if (has tres 3) (get tres 3) 0)
-                                 "tile_jobs_count" (len tjks) "tile_job_ids" (apply vec tjks))))))
-      ((equal op "host_w1_setup")
-       (if framed (dwm/host-err g "ERR_STATE" "framed_ro blocks host_w1_setup") (do-host-w1-setup g sv kst m)))
-      ((equal op "host_register_oneshot")
-       (if (or framed (con/os-consent-quarantined-p (dwm/kst-sa kst)) (equal (dwm/jm-str g "fs_mode" "demo_fixture") "live"))
-         (dwm/host-err g "ERR_STATE" "framed_ro, quarantine, or live fs_mode refuses legacy oneshot")
-         (let ((st1 (svcio/os-ui-svc-register-oneshot-slot kst (dwm/jm-i64 m "dom" 6) (dwm/jm-i64 m "gen" 1)
-                                                           (dwm/jm-i64 m "slot" 77) (dwm/jm-i64 m "space_id" 1)
-                                                           (dwm/jm-i64 m "obj_id" 7) (dwm/jm-i64 m "sink" 16))))
-           (dwm/host-json (dwm/g-set-kst g sv st1) (map "ok" t)))))
-      (t (dwm/exec-host-desktop-ctrl g sv kst op m)))))
+         (let ((br (dwm/boot-desktop-state (ffi-state-get) boot-id flags (cdr pr))))
+           (if (fixnump br) br
+             (progn (ffi-state-set (car br)) (write-out (cdr br) out-ptr out-cap)))))))))
 
 ;; True when a ui_host_input JSON args value carries valid typed normalized input fields.
 (def- valid-host-input-args-p ((args any)) -> bool
@@ -386,35 +60,11 @@
          (fixnump (vec-ref v 1)) (fixnump (vec-ref v 2)) (fixnump (vec-ref v 3)) (fixnump (vec-ref v 4))
          (or (fx< (vec-len v) 6) (stringp (vec-ref v 5))))))
 
-;; Unconditionally revoke media permits and clear overlays on SAK; run keystore lock barrier when entering LOCKING.
-(def- run-sak-lock-barrier ((g (map str any)) (sv uisvc/UiServiceState) (prev-ls i64)) -> (map str any)
-  (let ((kst1 (uisvc/uiservicestate-kst sv)))
-    (if (null kst1) (put g "svc" sv)
-      (let* ((sa1 (dwm/kst-sa kst1)) (fg1 (con/scanoutauthority-fence-gen sa1))
-             (cur-ls (con/scanoutauthority-lock-state sa1))
-             (exp-ls (ssm/os-ui-ssm-sak-next-lock prev-ls (if (get g "framed_ro") 1 0)))
-             (kst2 (dwm/kst-set kst1 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst1))))
-             (need-barrier (or (fx= (ssm/os-ui-ssm-sak-barrier-needed prev-ls cur-ls) 1)
-                               (not (fx= cur-ls exp-ls))))
-             (rb (if need-barrier (ks/os-ks-fixture-lock-barrier (get g "ks") fg1) (res/Err "")))
-             (ks-fin (if (res/ok-p rb) (ks/ksbarrierack-ks (res/ok-val rb)) (get g "ks")))
-             (kst3 (if (res/ok-p rb)
-                     (let ((ra (con/os-consent-ack-keystore-barrier sa1 (ks/ksbarrierack-fence-gen (res/ok-val rb)))))
-                       (if (res/ok-p ra) (dwm/kst-with-sa kst2 (res/ok-val ra)) kst2))
-                     kst2))
-             (sv2 (let ((sv-u (uisvc/os-ui-service-update-kst sv kst3)))
-                    (if need-barrier (dwm/bump-all-app-resets sv-u) sv-u)))
-             (g0 (if need-barrier (dfs_svc/fence-fs-handles (dwm/clear-ov g) nil) (dwm/clear-ov g))))
-        (dwm/merge-map g0
-                       (map "svc" sv2 "ks" ks-fin "cam_live" nil "mic_live" nil
-                            "req_inds" (dwm/indicator-names (dwm/eff-ind kst3 (med/SENSOR-CAMERA) nil)
-                                                            (dwm/eff-ind kst3 (med/SENSOR-MIC) nil))))))))
-
 ;; Build standard ui_host_* service envelope reply map.
 (def- host-svc-reply ((g (map str any)) (rid i64) (status str) (committed bool) (res-m (map str any)))
     -> (pair (map str any) i64)
   (let ((m0 (map "ui_version" 1 "req_id" rid "status" status "committed" committed "result" res-m)))
-    (dwm/host-json g (if (equal status "OK") m0 (put m0 "code" status)))))
+    (dwm/put-host-resp g (json/stringify (if (equal status "OK") m0 (put m0 "code" status))))))
 
 ;; Finalize a routed ui_host_input execution after os-ui-service-k-exec rate/replay checks.
 (def- finish-routed-host-input ((g (map str any)) (sv1 uisvc/UiServiceState) (ex-js str) (rid i64)
@@ -448,7 +98,7 @@
 ;; Execute an authenticated ui_host_* service envelope (clock & framed_ro gated by os_ui_session_sm).
 (def- exec-host-service ((g (map str any)) (m (map str any))) -> (pair (map str any) i64)
   (let* ((sv (get g "svc")) (kst0 (uisvc/uiservicestate-kst sv)))
-    (if (null kst0) (dwm/host-err g "ERR_STATE" "unbooted kst")
+    (if (null kst0) (dwm/put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "unbooted kst")))
       (let* ((cur-now (svc/uikernelstate-now-ms kst0)) (now-ms (dwm/jm-i64 m "now_ms" cur-now))
              (wall-ms (dwm/jm-i64 m "wall_ms" (svc/uikernelstate-wall-ms kst0)))
              (rid (dwm/jm-i64 m "req_id" 1)) (body (dwm/jm-str m "body" "{}"))
@@ -471,12 +121,12 @@
                          rid body (dwm/jm-i64 m "move_id" 0) (dwm/jm-bool m "minimal" nil)))
                   (ex (uisvc/os-ui-service-k-exec sv0 env)) (ex-js (uisvc/uiexecout-json ex))
                   (sv1 (uisvc/uiexecout-svc ex))
-                  (sak-ok (and (equal op "ui_host_sak") (not (uisvc/uiexecout-clean-err ex))
+                  (sak-ok (and (not is-replay) (equal op "ui_host_sak") (not (uisvc/uiexecout-clean-err ex))
                                (let ((epr (json/parse-capped ex-js 16)))
                                  (and (car epr) (mapp (cdr epr)) (equal (dwm/jm-str (cdr epr) "status" "") "OK"))))))
              (cond
                ((equal op "ui_host_input") (finish-routed-host-input g sv1 ex-js rid is-replay bobj))
-               (sak-ok (dwm/put-host-resp (run-sak-lock-barrier g sv1 prev-ls) ex-js))
+               (sak-ok (dwm/put-host-resp (dwm/run-sak-lock-barrier g sv1 prev-ls) ex-js))
                (t (dwm/put-host-resp (put g "svc" sv1) ex-js))))))))))
 
 ;; Handle an explicit app deferred read request.
@@ -514,14 +164,14 @@
          (op (dwm/jm-str bobj "op" "")) (live-p (equal (dwm/jm-str g "fs_mode" "demo_fixture") "live")))
     (cond
       ((null kst0) (dwm/app-err g ep inc dom gen rid "ERR_STATE" "unbooted"))
-      ((and (dwm/str-starts-with-p op "afs_") live-p) (dfs_svc/exec-app-fs-op g sv kst0 m bobj op tok-ok))
-      ((dwm/str-starts-with-p op "afs_") (dwm/app-err g ep inc dom gen rid "ERR_STATE" "afs_* requires fs_mode=live"))
+      ((and (fx>= (len op) 4) (equal (sub op 0 4) "afs_") live-p) (dwm/exec-app-fs-op g sv kst0 m bobj op tok-ok))
+      ((and (fx>= (len op) 4) (equal (sub op 0 4) "afs_")) (dwm/app-err g ep inc dom gen rid "ERR_STATE" "afs_* requires fs_mode=live"))
       (t
        (let* ((cur-now (svc/uikernelstate-now-ms kst0)) (cur-wall (svc/uikernelstate-wall-ms kst0))
               (req-now (dwm/jm-i64 m "now_ms" cur-now)) (req-wall (dwm/jm-i64 m "wall_ms" cur-wall))
               (now-ms (ssm/os-ui-ssm-clock-next-now (if tok-ok 1 0) cur-now req-now))
               (wall-ms (if tok-ok req-wall cur-wall))
-              (pre-err (if live-p (dfs_svc/check-live-ui-fs-op g kst0 op bobj now-ms) nil)))
+              (pre-err (if live-p (dwm/check-live-ui-fs-op g kst0 op bobj now-ms) nil)))
          (cond
            ((or (not (dwm/safe-id-p rid 1))
                 (and tok-ok (not (fx= (ssm/os-ui-ssm-clock-ok 1 cur-now req-now req-wall) 1))))
@@ -543,9 +193,9 @@
                    (ex (uisvc/os-ui-service-k-exec sv0 env))
                    (sv1 (uisvc/uiexecout-svc ex)) (kst1 (uisvc/uiservicestate-kst sv1))
                    (jobs1 (if (null kst1) (map) (svc/uikernelstate-tile-jobs kst1)))
-                   (ta0 (dfs_svc/prune-tile-auth-loop (map-keys (get g "tile_job_auth")) jobs1 (get g "tile_job_auth")))
+                   (ta0 (dwm/prune-tile-auth-loop (map-keys (get g "tile_job_auth")) jobs1 (get g "tile_job_auth")))
                    (ta1 (if (and live-p (equal op "ui_object_tile") (not is-replay))
-                          (let ((nj (dfs_svc/find-new-tile-job (map-keys jobs1) jobs0)))
+                          (let ((nj (dwm/find-new-tile-job (map-keys jobs1) jobs0)))
                             (if (fx> nj 0)
                               (let* ((jb (get jobs1 nj)) (fst (dfs/desktopfsstate-store (get g "fs")))
                                      (sp1 (if (null fst) nil (fss/os-fs-get-space fst 1)))
@@ -579,7 +229,7 @@
                         ((and is-host (not tok-ok))
                          (dwm/put-app-handle g "" 0 "" 0 0 t
                            (json/stringify (map "ok" nil "status" "ERR_PERM" "code" "ERR_PERM" "detail" "invalid host_token"))))
-                        ((and is-host (has m "host_ctrl") (mapp (get m "host_ctrl"))) (exec-host-ctrl g (get m "host_ctrl")))
+                        ((and is-host (has m "host_ctrl") (mapp (get m "host_ctrl"))) (dwm/exec-host-ctrl g (get m "host_ctrl")))
                         (is-host (exec-host-service g m))
                         ((has m "k_read_id") (exec-app-k-read g m))
                         (t (exec-app-service g m tok-ok)))))
@@ -624,7 +274,7 @@
                      (fx= (uisvc/uiendpointstate-dom-id epst) dom-id) (fx= (uisvc/uiendpointstate-dom-gen epst) gen)
                      (fx= (uisvc/uiendpointstate-reset-gen epst) rgen)))
          (base-ok (and (not (null kst)) (dwm/session-unlocked-live-p g kst) ep-ok
-                       (if (dfs_svc/afs-mutating-op-p op) (equal ph "writable") (or (equal ph "writable") (equal ph "degraded_ro")))))
+                       (if (dwm/afs-mutating-op-p op) (equal ph "writable") (or (equal ph "writable") (equal ph "degraded_ro")))))
          (fs-ok (if (not reauth) t
                   (let* ((fst (dfs/desktopfsstate-store dstate)) (sp (if (null fst) nil (fss/os-fs-get-space fst sid)))
                          (ct (if (null fst) (map) (fss/fsstore-cap-table fst))))

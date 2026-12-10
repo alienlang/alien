@@ -356,6 +356,91 @@ async function testBootUnlockAndSecurityGates() {
   assert.deepEqual(uCam.required_indicators, ['camera']);
   assert.equal(sCam.gate.writtenFrames, writtenBeforeUnlock + 1, 'unlock frame with live camera indicator must write');
 
+  // Sol merge-audit regressions: (a) framed_ro revokes BOTH permits + preserves G7 latches + latches sa_framed_ro;
+  // (b) fresh SAK at prev-ls==3 revokes BOTH permits, while cached SAK replay leaves permits & overlays untouched!
+  const kRev = await loadKernel();
+  const sRev = new DesktopHostShim(kRev, { framedRo: false });
+  sRev.bootDesktop(512, 300, 1000);
+  sRev.recomposeViewport(512, 300, { camInd: true, micInd: true });
+  const stBeforeFrame = kRev.execHostCtrl({ op: 'host_status' });
+  sRev.latchLateFramedRo(true, true);
+  const stAfterFrame = kRev.execHostCtrl({ op: 'host_status' });
+  assert.equal(stAfterFrame.framed_ro, true);
+  assert.equal(stAfterFrame.sa_framed_ro, true, 'host_framed_latch must persist sa_framed_ro');
+  assert.equal(stAfterFrame.cam_live, true, 'host_framed_latch must preserve G7 cam_live latch');
+  assert.equal(stAfterFrame.mic_live, true, 'host_framed_latch must preserve G7 mic_live latch');
+  assert.ok(stAfterFrame.cam_permit_rev_gen > stBeforeFrame.cam_permit_rev_gen, 'host_framed_latch must revoke camera permit');
+  assert.ok(stAfterFrame.mic_permit_rev_gen > stBeforeFrame.mic_permit_rev_gen, 'host_framed_latch must revoke mic permit');
+
+  const kSak = await loadKernel();
+  const sSak = new DesktopHostShim(kSak, { framedRo: false });
+  sSak.bootDesktop(512, 300, 1000);
+  assert.equal(sSak.unlockWithFixture('alien-demo-unlock', 1100).ok, true);
+  const sakReqId = 500;
+  const stPreSak1 = kSak.execHostCtrl({ op: 'host_status' });
+  const sakFresh = kSak.execHostOp('ui_host_sak', [1, 1], 1200, sakReqId);
+  assert.equal(sakFresh.status, 'OK');
+  const stPostSak1 = kSak.execHostCtrl({ op: 'host_status' });
+  assert.equal(stPostSak1.lock_state, 3, 'fresh SAK must enter LOCKING(3)');
+  assert.equal(stPostSak1.ks_barrier_acked_fence, stPostSak1.fence_gen, 'fresh SAK must ack keystore barrier');
+  assert.ok(stPostSak1.cam_permit_rev_gen > stPreSak1.cam_permit_rev_gen, 'fresh SAK must revoke camera permit');
+  assert.ok(stPostSak1.mic_permit_rev_gen > stPreSak1.mic_permit_rev_gen, 'fresh SAK must revoke mic permit');
+  // Second fresh SAK while already in LOCKING(3) must STILL revoke both permits:
+  const sakFresh2 = kSak.execHostOp('ui_host_sak', [1, 1], 1250, 501);
+  assert.equal(sakFresh2.status, 'OK');
+  const stPostSak2 = kSak.execHostCtrl({ op: 'host_status' });
+  assert.ok(stPostSak2.cam_permit_rev_gen > stPostSak1.cam_permit_rev_gen, 'SAK at prev-ls==3 must revoke camera permit');
+  assert.ok(stPostSak2.mic_permit_rev_gen > stPostSak1.mic_permit_rev_gen, 'SAK at prev-ls==3 must revoke mic permit');
+  // Complete lock presentation -> re-unlock -> open overlay -> replay cached SAK req_id: must NOT tear down!
+  const rcLk = sSak.recomposeViewport(512, 300, { lockHandoff: true });
+  assert.equal(rcLk.ok, true);
+  assert.equal(kSak.execHostCtrl({ op: 'host_status' }).lock_state, 2, 'lock presentation after SAK must reach LOCKED(2)');
+  assert.equal(sSak.unlockWithFixture('alien-demo-unlock', 1300).ok, true);
+  assert.equal(kSak.execHostCtrl({ op: 'host_overlay_open', mode: 'launcher', ref: 0, now_ms: 1350 }).ok, true);
+  const stPreReplay = kSak.execHostCtrl({ op: 'host_status' });
+  assert.equal(stPreReplay.overlay_mode, 'launcher');
+  const sakReplay = kSak.execHostOp('ui_host_sak', [1, 1], 1400, sakReqId);
+  assert.equal(sakReplay.status, 'OK');
+  const stPostReplay = kSak.execHostCtrl({ op: 'host_status' });
+  assert.equal(stPostReplay.lock_state, 1, 'cached SAK replay must NOT re-lock unlocked session');
+  assert.equal(stPostReplay.overlay_mode, 'launcher', 'cached SAK replay must NOT clear live overlay');
+  assert.equal(stPostReplay.cam_permit_rev_gen, stPreReplay.cam_permit_rev_gen, 'cached SAK replay must NOT re-revoke camera permit');
+  assert.equal(stPostReplay.mic_permit_rev_gen, stPreReplay.mic_permit_rev_gen, 'cached SAK replay must NOT re-revoke mic permit');
+
+  // (c) Live-FS watchdog scheduling gap (>1000ms) -> keystore barrier ack -> lock presentation -> LOCKED(2) -> clean unlock!
+  const kWg = await loadKernel();
+  const sWg = new DesktopHostShim(kWg, { framedRo: false, fsMode: 'live' });
+  assert.equal(sWg.bootDesktop(512, 300, 1000).ok, true);
+  kWg.bindAppPort('files', { ep: 'alien-files', inc: 1, dom: 'alien-files', gen: 1 });
+  assert.equal(kWg.execHostCtrl({
+    op: 'host_fs_init_fresh', usable_bytes: 262144, fs_nonce: '0123456789abcdef'.repeat(4), now_ms: 1010,
+  }).ok, true);
+  const wgMeta = kWg.execHostCtrl({ op: 'host_fs_export_meta', now_ms: 1015 });
+  assert.equal(wgMeta.ok, true);
+  assert.equal(kWg.execHostCtrl({
+    op: 'host_fs_mark_persisted',
+    store_uuid_hex: wgMeta.store_uuid_hex,
+    fs_boot_id: wgMeta.fs_boot_id,
+    dirty_seq: wgMeta.dirty_seq,
+    sha256: wgMeta.image_sha256 || wgMeta.sha256,
+    now_ms: 1020,
+  }).ok, true);
+  assert.equal(sWg.unlockWithFixture('alien-demo-unlock', 1050).ok, true);
+  const stPreWg = kWg.execHostCtrl({ op: 'host_status' });
+  assert.equal(stPreWg.lock_state, 1);
+  const wgRes = kWg.execAppFs('files', 1, 'afs_query', { space_id: 1 }, { nowMs: 3500 });
+  assert.equal(wgRes.body.code, 'ERR_STATE', 'watchdog scheduling gap (>1000ms) must fence afs_query');
+  const stPostWg = kWg.execHostCtrl({ op: 'host_status' });
+  assert.equal(stPostWg.lock_state, 3, 'watchdog gap must enter LOCKING(3)');
+  assert.equal(stPostWg.ks_barrier_acked_fence, stPostWg.fence_gen, 'watchdog gap must complete keystore lock barrier');
+  assert.ok(stPostWg.cam_permit_rev_gen > stPreWg.cam_permit_rev_gen, 'watchdog gap must revoke camera permit');
+  assert.ok(stPostWg.mic_permit_rev_gen > stPreWg.mic_permit_rev_gen, 'watchdog gap must revoke mic permit');
+  const rcWg = sWg.recomposeViewport(512, 300, { lockHandoff: true });
+  assert.equal(rcWg.ok, true);
+  assert.equal(kWg.execHostCtrl({ op: 'host_status' }).lock_state, 2, 'watchdog lock presentation must reach LOCKED(2)');
+  assert.equal(sWg.unlockWithFixture('alien-demo-unlock', 3600).ok, true, 'must unlock cleanly after watchdog lock presentation');
+  assert.equal(kWg.execHostCtrl({ op: 'host_status' }).lock_state, 1);
+
   await assert.rejects(() => WasmDesktopKernel.fromBytes(1024), /Uint8Array or ArrayBuffer/);
   console.log('[PASS] Group 1: Nonce/re-boot auth, private #hostToken, lock-state enum, honest 2-step handoff & clock isolation');
 }
