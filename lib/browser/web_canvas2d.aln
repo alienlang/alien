@@ -68,8 +68,10 @@
     (cx i64) (cy i64) (sx i64) (sy i64) (has-pt bool))
 
   (def- c2d-check-ok? ((cnt i64) (c CanvasStateV16) (tpx i64) (nops i64) (nrpx i64) (nsegs i64) (is-rd i64)) -> bool
-    (fx= (vs/sec-canvas2d-v16-ok cnt (canvasstatev16-w c) (canvasstatev16-h c) tpx nops nrpx nsegs
-           (len (canvasstatev16-stack c)) (canvasstatev16-lw-q4 c) is-rd (if (canvasstatev16-tainted c) 1 0)) 1))
+    (and (fx>= cnt 0) (fx<= cnt 8) (fx>= tpx 0) (fx<= tpx 2097152) (fx>= nops 0) (fx<= nops 1024)
+         (fx>= nrpx 0) (fx<= nrpx 4194304) (fx>= nsegs 0) (fx<= nsegs 4096)
+         (fx= (vs/sec-canvas2d-v16-ok cnt (canvasstatev16-w c) (canvasstatev16-h c) tpx nops nrpx nsegs
+                (len (canvasstatev16-stack c)) (canvasstatev16-lw-q4 c) is-rd (if (canvasstatev16-tainted c) 1 0)) 1)))
 
   (def- coord-ok? ((v i64)) -> bool (and (fx>= v -1048576) (fx<= v 1048576)))
 
@@ -187,7 +189,10 @@
         (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1)))
                (db (u8-vec-ref buf (fx+ off 2))) (da (u8-vec-ref buf (fx+ off 3)))
                (na (fx+ sa (fx/v16-div-floor (fx+ (fx* da (fx- 255 sa)) 127) 255)))
-               (nr (blend255 sr dr sa)) (ng (blend255 sg dg sa)) (nb (blend255 sb db sa)))
+               (wa (if (fx<= na 0) 0 (imin 255 (fx/ (fx* sa 255) na))))
+               (nr (if (fx<= na 0) 0 (blend255 sr dr wa)))
+               (ng (if (fx<= na 0) 0 (blend255 sg dg wa)))
+               (nb (if (fx<= na 0) 0 (blend255 sb db wa))))
           (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb) (fx+ off 3) na)))))
 
   (def- rect-paint-go! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (rx i64) (ry i64) (rw i64) (rh i64)
@@ -257,20 +262,28 @@
                  (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost))))))))))
 
   (def canvas2d-stroke-rect ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
-    (let* ((lw (imax 1 (fxshr (canvasstatev16-lw-q4 c) 4)))
-           (c0 (canvas2d-set-fill c (canvasstatev16-stroke c))))
-      (match (canvas2d-fill-rect c0 rx ry rw lw turn-id)
-        ((res/Err e) (res/Err e))
-        ((res/Ok c1)
-         (match (canvas2d-fill-rect c1 rx (fx- (fx+ ry rh) lw) rw lw turn-id)
-           ((res/Err e) (res/Err e))
-           ((res/Ok c2)
-            (match (canvas2d-fill-rect c2 rx ry lw rh turn-id)
+    (if (or (not (coord-ok? rx)) (not (coord-ok? ry)) (fx<= rw 0) (fx<= rh 0) (fx> rw 4096) (fx> rh 4096)
+            (not (ctm-nonsingular? (canvasstatev16-ctm c))))
+      (res/Ok c)
+      (let* ((lw (imax 1 (fxshr (canvasstatev16-lw-q4 c) 4)))
+             (c0 (canvas2d-set-fill c (canvasstatev16-stroke c))))
+        (if (or (fx<= rw (fxshl lw 1)) (fx<= rh (fxshl lw 1)))
+          (match (canvas2d-fill-rect c0 rx ry rw rh turn-id)
+            ((res/Err e) (res/Err e))
+            ((res/Ok c1) (res/Ok (canvas2d-set-fill c1 (canvasstatev16-fill c)))))
+          (let ((inner-h (fx- rh (fxshl lw 1))))
+            (match (canvas2d-fill-rect c0 rx ry rw lw turn-id)
               ((res/Err e) (res/Err e))
-              ((res/Ok c3)
-               (match (canvas2d-fill-rect c3 (fx- (fx+ rx rw) lw) ry lw rh turn-id)
+              ((res/Ok c1)
+               (match (canvas2d-fill-rect c1 rx (fx- (fx+ ry rh) lw) rw lw turn-id)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok c4) (res/Ok (canvas2d-set-fill c4 (canvasstatev16-fill c)))))))))))))
+                 ((res/Ok c2)
+                  (match (canvas2d-fill-rect c2 rx (fx+ ry lw) lw inner-h turn-id)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok c3)
+                     (match (canvas2d-fill-rect c3 (fx- (fx+ rx rw) lw) (fx+ ry lw) lw inner-h turn-id)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok c4) (res/Ok (canvas2d-set-fill c4 (canvasstatev16-fill c))))))))))))))))
 
   ;; --- Bounded Path Building (moveTo/lineTo/quadraticCurveTo/arc/closePath, <= 4096 segs) ---
 
@@ -331,7 +344,7 @@
              (m (fx/v16-mat-rotate-deg deg))
              (px (fx+ acx (fx/ (fx* (fx/mat2d-a m) rad) 65536)))
              (py (fx+ acy (fx/ (fx* (fx/mat2d-c m) rad) 65536))))
-        (match (if (fx= k 0) (res/Ok (if (canvasstatev16-has-pt c) c (canvas2d-move-to c px py))) (canvas2d-line-to c px py))
+        (match (if (and (fx= k 0) (not (canvasstatev16-has-pt c))) (res/Ok (canvas2d-move-to c px py)) (canvas2d-line-to c px py))
           ((res/Err e) (res/Err e))
           ((res/Ok c1) (arc-steps-go c1 acx acy rad a0 da (fx+ k 1) steps))))))
 
@@ -392,18 +405,22 @@
   (def canvas2d-stroke-path ((c CanvasStateV16) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (if (or (null (canvasstatev16-path c)) (not (ctm-nonsingular? (canvasstatev16-ctm c))))
       (res/Ok c)
-      (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c))
-             (col (canvasstatev16-stroke c)) (sa (eff-alpha col (canvasstatev16-alpha c)))
+      (let* ((cw (canvasstatev16-w c))
+             (ch (canvasstatev16-h c))
+             (col (canvasstatev16-stroke c))
+             (sa (eff-alpha col (canvasstatev16-alpha c)))
              (rad (iclamp (fxshr (canvasstatev16-lw-q4 c) 5) 0 32))
              (tot-cost (fx+ (fx* cw ch) (stroke-segs-cost (canvasstatev16-ctm c) (canvasstatev16-path c) rad 0))))
-        (if (fx<= sa 0) (res/Ok c)
-          (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                     (fx+ (canvasstatev16-raster-px c) tot-cost) (canvasstatev16-segs c) 0))
-            (res/Err "ERR_LIMIT: canvas stroke pixel budget exceeded")
-            (let ((b1 (stroke-segs-go! (clone-rgba (canvasstatev16-rgba c)) cw ch
-                        (canvasstatev16-ctm c) (canvasstatev16-path c) rad
-                        (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
-              (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) tot-cost))))))))
+        (cond
+          ((fx<= sa 0) (res/Ok c))
+          ((not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
+                  (fx+ (canvasstatev16-raster-px c) tot-cost) (canvasstatev16-segs c) 0))
+           (res/Err "ERR_LIMIT: canvas stroke pixel budget exceeded"))
+          (t
+           (let ((b1 (stroke-segs-go! (clone-rgba (canvasstatev16-rgba c)) cw ch
+                       (canvasstatev16-ctm c) (canvasstatev16-path c) rad
+                       (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
+             (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) tot-cost))))))))
 
   ;; Pre-transform segments once + charge exact O(px * segs) work against turn budget BEFORE rasterizing!
   (def- xform-segs-go ((segs (list C2dSeg)) (m fx/Mat2D) (acc (list C2dSeg))) -> (list C2dSeg)
@@ -442,25 +459,30 @@
   (def canvas2d-fill-path ((c CanvasStateV16) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (if (or (null (canvasstatev16-path c)) (not (ctm-nonsingular? (canvasstatev16-ctm c))))
       (res/Ok c)
-      (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c))
+      (let* ((cw (canvasstatev16-w c))
+             (ch (canvasstatev16-h c))
              (xsegs (xform-segs-go (canvasstatev16-path c) (canvasstatev16-ctm c) nil))
              (bb0 (segs-bbox-x xsegs cw ch 0 0))
-             (x0 (iclamp (fx/aabbv16-x0 bb0) 0 cw)) (y0 (iclamp (fx/aabbv16-y0 bb0) 0 ch))
-             (x1 (iclamp (fx+ (fx/aabbv16-x1 bb0) 1) x0 cw)) (y1 (iclamp (fx+ (fx/aabbv16-y1 bb0) 1) y0 ch))
+             (x0 (iclamp (fx/aabbv16-x0 bb0) 0 cw))
+             (y0 (iclamp (fx/aabbv16-y0 bb0) 0 ch))
+             (x1 (iclamp (fx+ (fx/aabbv16-x1 bb0) 1) x0 cw))
+             (y1 (iclamp (fx+ (fx/aabbv16-y1 bb0) 1) y0 ch))
              (apx (fx* (fx- x1 x0) (fx- y1 y0)))
              ;; Charge clone cost (w*h) + full O(apx * segs) winding work BEFORE rasterizing (skip clone if apx == 0)!
              (nseg (imax 1 (canvasstatev16-segs c)))
              (pwork (if (fx> apx (fx/ 4194305 nseg)) 4194305 (fx* apx nseg)))
              (work (fx+ (fx* cw ch) pwork))
-             (col (canvasstatev16-fill c)) (sa (eff-alpha col (canvasstatev16-alpha c))))
-        (if (or (fx= apx 0) (fx<= sa 0))
-          (res/Ok c)
-          (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                     (fx+ (canvasstatev16-raster-px c) work) (canvasstatev16-segs c) 0))
-            (res/Err "ERR_LIMIT: canvas fill pixel budget exceeded")
-            (let ((b1 (poly-fill-go! (clone-rgba (canvasstatev16-rgba c)) cw xsegs
-                        y0 y1 x0 x0 x1 (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
-              (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) work))))))))
+             (col (canvasstatev16-fill c))
+             (sa (eff-alpha col (canvasstatev16-alpha c))))
+        (cond
+          ((or (fx= apx 0) (fx<= sa 0)) (res/Ok c))
+          ((not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
+                  (fx+ (canvasstatev16-raster-px c) work) (canvasstatev16-segs c) 0))
+           (res/Err "ERR_LIMIT: canvas fill pixel budget exceeded"))
+          (t
+           (let ((b1 (poly-fill-go! (clone-rgba (canvasstatev16-rgba c)) cw xsegs
+                       y0 y1 x0 x0 x1 (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
+             (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) work))))))))
 
   ;; Bounded linear gradient fill over rect (2..8 stops checked via `#61 sec-css-gradient-ok`).
   (def- grad-paint-go! ((buf !u8-vec) (cw i64) (rx0 i64) (rw i64) (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64)
@@ -562,7 +584,10 @@
                 (new-taint (or (canvasstatev16-tainted c) (imgsnapv16-tainted snap) (imgsnapv16-opaque snap)
                                (not (equal (imgsnapv16-origin snap) (canvasstatev16-doc-origin c))))))
            (if (fx= apx 0)
-             (res/Ok (commit-draw c turn-id (canvasstatev16-rgba c) new-taint 0))
+             (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
+                        (canvasstatev16-raster-px c) (canvasstatev16-segs c) 0))
+               (res/Err "ERR_LIMIT: canvas drawImage op budget exceeded")
+               (res/Ok (commit-draw c turn-id (canvasstatev16-rgba c) new-taint 0)))
              (let ((cost (fx+ (fx* cw ch) apx)))
                (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
                           (fx+ (canvasstatev16-raster-px c) cost) (canvasstatev16-segs c) 0))
