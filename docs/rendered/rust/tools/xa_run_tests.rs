@@ -3116,6 +3116,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             "o2licmsroa",
             xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", vec![
+            repo,
+            need_cd,
+            "x64uarch",
+            xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", None),
+            env_s
         ])
     ]
 }

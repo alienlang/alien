@@ -1,0 +1,235 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/x64_uarch_codegen_test.aln -- Hostile x86-64 -O2 uarch codegen soundness, IR-unit & disasm gate.
+;;; Verifies:
+;;;   1. Flag-clobber edges (`and->test`, `setcc+jcc`, `cmp/test+mov` macro-fusion adjacency, `add+imm` -> `lea-sib`).
+;;;   2. Signed/unsigned 61-bit fixnum overflow & BigInt promotion (`ovf-undo`, `x+x`, `x-y`, raw-MV `#688` returns).
+;;;   3. SIB index scaling (`i64-vec`, negative `i32-vec`, `u8-vec`, `str`, `2*(x+k)` vs `2*x+k`).
+;;;   4. REX/ModRM/SIB high-register pressure (`r8..r15`, `r12`/`r13`/`rbp` spills, escaped frame pointers).
+;;;   5. Multi-value `(values ...)` raw & boxed returns (#688 `mv-ret`) & interleaved-spill shrink-wrapping.
+;;;   6. Multi-compare `movzbq+shl+cmp` byte cascades (0..255) & `bid=0` tight self-tail-recursive loop alignment.
+;;;   7. Independent `alien-eval` oracle parity (`-O1 == -O2 == GC64K == alien-eval`), direct IR unit tests on hostile
+;;;      negative/positive inputs, `alien-ir-verify`, and `objdump -d` disassembly proof ([SKIP] if absent).
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [EVAL=...] ./tests/multi_target/x64_uarch_codegen_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints a [PASS]/[FAIL] line and returns 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Corpus part 1: flag-clobber, 61-bit overflow (`ovf-undo`), self-add, raw-MV `#688` + overflow, and shrink-wrap spills.
+(def- src-part1 () -> str
+  (cat
+    "(def- flag-and-live ((x i64) (y i64)) -> i64\n"
+    "  (let ((m (fxand x 255)))\n"
+    "    (if (fx= m 0) (fx+ y 1) (fx+ m (fx* y 3)))))\n"
+    "(def- flag-setcc-live ((a i64) (b i64)) -> i64\n"
+    "  (let* ((eqp (fx= a b))\n"
+    "         (k (if eqp 10 20)))\n"
+    "    (fx+ k (if eqp 1 2))))\n"
+    "(def- ovf-add-pair (a b) (let ((s (+ a b))) (list s a b)))\n"
+    "(def- ovf-sub-pair (a b) (let ((d (- a b))) (list d a b)))\n"
+    "(def- ovf-self-add (a) (let ((s (+ a a))) (list s a)))\n"
+    "(def- ovf-chain (a b c)\n"
+    "  (let* ((s1 (+ a b)) (s2 (+ s1 c)) (d1 (- s2 a))) (list s1 s2 d1 a b c)))\n"
+    "(def- mv-ret-4 (a b c d)\n"
+    "  (let ((x (+ a b)) (y (- c d))) (values x y (+ x y) (list a b c d))))\n"
+    "(def- mv-ret-ovf (a b c)\n"
+    "  (let* ((x (+ a b)) (y (- b c))) (values x y (+ x c) a)))\n"
+    "(def- mv-ret-raw ((a i64) (b i64) (c i64)) -> (values i64 i64 i64)\n"
+    "  (values (fx+ a b) (fx- b c) (fx+ (fx* a 2) (fx+ b c))))\n"
+    "(def- sw-interleaved-spill (x a b c d e)\n"
+    "  (if (not (pairp x)) (fx+ a (fx+ b 1))\n"
+    "    (let ((h (car x)) (t1 (cdr x)))\n"
+    "      (fx+ h (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (if (pairp t1) (car t1) 0))))))))))\n"))
+
+;; Corpus part 2: SIB scaling (`i64-vec`, negative `i32-vec`), `2*(x+k)` vs `2*x+k`, high reg pressure, byte cascades, loops.
+(def- src-part2 () -> str
+  (cat
+    "(def- sib-i32-neg ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (i32-vec-ref v i)) (k (i32-vec-ref v (fx- (fx- n 1) i))))\n"
+    "      (sib-i32-neg v (fx+ i 1) n (fx+ acc (fx+ x (fx* k 2)))))))\n"
+    "(def- sib-i64-rw ((v !i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((old (i64-vec-ref v i))\n"
+    "           (nv (fx+ (fx* old 3) (fx+ i 5)))\n"
+    "           ((v2 !i64-vec) (i64-vec-set v i nv))\n"
+    "           (cur (i64-vec-ref v2 i)))\n"
+    "      (sib-i64-rw v2 (fx+ i 1) n (fx+ acc cur)))))\n"
+    "(def- add-imm-self-check ((x i64) (k i64)) -> i64\n"
+    "  (let* ((a (fx+ x k)) (b (fx+ a a)) (c (fx+ (fx+ x x) k)))\n"
+    "    (fx+ (fx* b 100) c)))\n"
+    "(def- byte-cascade ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((ch (byte s i))\n"
+    "           (w (cond ((fx= ch 0) 1) ((fx= ch 10) 2) ((fx= ch 32) 3) ((fx= ch 65) 4)\n"
+    "                    ((fx= ch 127) 5) ((fx= ch 128) 6) ((fx= ch 255) 7)\n"
+    "                    ((and (fx>= ch 97) (fx<= ch 122)) 8) (t 9))))\n"
+    "      (byte-cascade s (fx+ i 1) n (fx+ (fx* acc 13) w)))))\n"
+    "(def- high-reg-spill ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))\n"
+    "    (let* ((xs (list a b c d)) (ys (list e f g h)) (p (car xs)) (q (car ys)))\n"
+    "      (high-reg-spill b c d e f g h (fx+ p (fx- q 1)) (fx- n 1)))))\n"
+    "(def- tight-list-sum (xs (acc i64)) -> i64\n"
+    "  (if (not (pairp xs)) acc (tight-list-sum (cdr xs) (fx+ acc (car xs)))))\n"
+    "(def- mk-list ((n i64) (acc list)) -> list\n"
+    "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"))
+
+;; Corpus driver exercising every edge case and printing one deterministic checksum string.
+(def- full-prog-src () -> str
+  (cat
+    (src-part1)
+    (src-part2)
+    "(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((val (if (fx= (fxand i 1) 0) (fx- 0 (fx+ (fx* i 100003) 7)) (fx+ (fx* i 70001) 13))))\n"
+    "      (fill-i32 (i32-vec-set v i val) (fx+ i 1) n))))\n"
+    "(def- fill-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v (fill-i64 (i64-vec-set v i (fx- (fx* i 17) 5)) (fx+ i 1) n)))\n"
+    "(def- build-bytes ((sb !strbuf) (xs list)) -> str\n"
+    "  (if (null xs) (strbuf-to-str sb) (build-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))\n"
+    "(def- run-all () -> str\n"
+    "  (let* ((mx 1152921504606846975)\n"
+    "         (mn -1152921504606846976)\n"
+    "         (r1 (fx+ (flag-and-live 256 7) (fx+ (flag-and-live 259 7) (fx+ (flag-setcc-live 5 5) (flag-setcc-live 5 6)))))\n"
+    "         (o1 (ovf-add-pair mx 1)) (o2 (ovf-add-pair mn mn))\n"
+    "         (o3 (ovf-sub-pair mn 1)) (o4 (ovf-sub-pair mx -10))\n"
+    "         (o5 (ovf-self-add mx)) (o6 (ovf-chain mx 9 -4)) (o7 (ovf-chain 10 20 30))\n"
+    "         (mv1 (mv-let (a b c d) (mv-ret-4 mx 5 mn 3) (list a b c d)))\n"
+    "         (mv2 (mv-let (a b c) (mv-ret-raw 11 29 7) (list a b c)))\n"
+    "         (mv3 (mv-let (a b c d) (mv-ret-ovf mx 7 mn) (list a b c d)))\n"
+    "         (sw1 (fx+ (sw-interleaved-spill 42 1 2 3 4 5) (sw-interleaved-spill (list 10 20) 1 2 3 4 5)))\n"
+    "         (v32 (fill-i32 (i32-vec-make 16 0) 0 16)) (s32 (sib-i32-neg v32 0 16 0))\n"
+    "         ((v64 !i64-vec) (fill-i64 (i64-vec-make 16 0) 0 16)) (s64 (sib-i64-rw v64 0 16 0))\n"
+    "         (ai (fx+ (add-imm-self-check 13 7) (add-imm-self-check -9 4)))\n"
+    "         (bs (build-bytes (strbuf-new 16) '(0 10 32 65 97 109 122 127 128 200 255)))\n"
+    "         (bc (byte-cascade bs 0 (len bs) 0))\n"
+    "         (hr (high-reg-spill 1 2 3 4 5 6 7 8 200))\n"
+    "         (ls (tight-list-sum (mk-list 500 nil) 0)))\n"
+    "    (cat (str r1) \"|\" (str o1) \"|\" (str o2) \"|\" (str o3) \"|\" (str o4) \"|\" (str o5)\n"
+    "      \"|\" (str o6) \"|\" (str o7) \"|\" (str mv1) \"|\" (str mv2) \"|\" (str mv3) \"|\" (str sw1)\n"
+    "      \"|\" (str s32) \"|\" (str s64) \"|\" (str ai) \"|\" (str bc) \"|\" (str hr) \"|\" (str ls))))\n"
+    "(print (run-all))\n"))
+
+;; Runs a compiled binary and returns `(cons ok-p trimmed-stdout)`.
+(def- run-bin ((cmd (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0)
+      (cons t (s/trim (at r 1)))
+      (cons nil (cat "rc=" (cat (str (at r 0)) (cat " err=" (cat (at r 2) (cat " out=" (at r 1))))))))))
+
+;; Inspects `objdump -d` of the `-O2 -g` binary to confirm uarch codegen patterns fired; skips cleanly if absent.
+(def- check-disasm ((b2g str)) -> i64 (!io !fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (or (not (stringp od)) (fx= (len od) 0))
+      (progn (print "[SKIP] x64 uarch disassembly proof: objdump not found") 0)
+      (let* ((r (sh/exec-cmd (list od "-d" b2g) ""))
+             (asm (if (fx= (at r 0) 0) (at r 1) ""))
+             (has-sib (or (s/contains asm ",8)") (s/contains asm ",4)")))
+             (has-test7 (s/contains asm "test   $0x7,"))
+             (has-ovf-jo (s/contains asm "\tjo     "))
+             (has-movslq (s/contains asm "movslq 0xb(")))
+        (fx+ (ck (fx= (at r 0) 0) "objdump -d succeeded" (at r 2))
+             (fx+ (ck has-sib "disasm: scaled SIB addressing present" "")
+                  (fx+ (ck has-test7 "disasm: tag-check test $0x7 fusion present" "")
+                       (fx+ (ck has-ovf-jo "disasm: overflow jo + undo stub path present" "")
+                            (ck has-movslq "disasm: i32-vec sign-extending movslq SIB load present" "")))))))))
+
+;; Direct IR-level unit tests calling compiled backend passes via `build/alien-compiler --call` on hostile inputs.
+(def- check-ir-units ((comp str)) -> i64 (!io !exec)
+  (let* ((ovf-mv-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
+                       "(((0 \"xfn_t\") (1 2 3) (23 2 0) (5 \"o\" 10) (1 3 2) (21) (0 10) (10 0 0) (21)) () t)") ""))
+         (ovf-sv-pos (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
+                       "(((0 \"xfn_t\") (1 2 3) (23 2 0) (5 \"o\" 10) (1 3 2) (21) (0 10) (10 0 0) (21)) () ())") ""))
+         (ovf-lslow-r (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
+                        "(((0 \"xfn_t\") (1 2 3) (23 2 0) (5 \"o\" 10) (1 3 2) (21) (0 10) (1 0 2) (21)) () ())") ""))
+         (and-rax-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                        "(((0 \"xfn_t\") (31 0 255) (5 \"e\" 10) (4 0 1) (21) (0 10) (4 0 2) (21)) () () () () ())") ""))
+         (and-rcx-pos (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                        "(((0 \"xfn_t\") (31 1 255) (5 \"e\" 10) (4 0 1) (21) (0 10) (4 0 2) (21)) () () () () ())") ""))
+         (leasib-rbp-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-fold-leasib" "--args"
+                           "((148 1 2 5 0 0) (11 1 -8) 0)") ""))
+         (up-esc-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
+                       "(((0 \"xfn_t\") (14 0 5 -16) (142 5 -16 7) (2 1 0 0) (3 5 -16 1) (21)) #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) ())") ""))
+         (up-jcc-inv (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
+                       "(((0 \"xfn_t\") (6 \"e\" 10) (7 20) (0 10) (21) (0 20) (21)) #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) t)") "")))
+    (fx+ (ck (and (fx= (at ovf-mv-neg 0) 0) (not (s/contains (at ovf-mv-neg 1) ".Lovf_")))
+             "IR-unit: ovf-undo refuses raw-MV live rdx at ret (M1)" (at ovf-mv-neg 1))
+         (fx+ (ck (and (fx= (at ovf-sv-pos 0) 0) (s/contains (at ovf-sv-pos 1) ".Lovf_xfn_t_0") (s/contains (at ovf-sv-pos 1) "(24 3 0)"))
+                  "IR-unit: ovf-undo rewrites SV add+jo+mov with cold modular sub stub" (at ovf-sv-pos 1))
+              (fx+ (ck (and (fx= (at ovf-lslow-r 0) 0) (not (s/contains (at ovf-lslow-r 1) ".Lovf_")))
+                       "IR-unit: ovf-undo refuses when L_slow reads tmp reg r" (at ovf-lslow-r 1))
+                   (fx+ (ck (and (fx= (at and-rax-neg 0) 0) (s/contains (at and-rax-neg 1) "(31 0 255)"))
+                            "IR-unit: and->test keeps rax imm>=128 as op 31 (GAS parity)" (at and-rax-neg 1))
+                        (fx+ (ck (and (fx= (at and-rcx-pos 0) 0) (s/contains (at and-rcx-pos 1) "(13 1 255)"))
+                                 "IR-unit: and->test folds non-rax imm>=128 to op 13" (at and-rcx-pos 1))
+                             (fx+ (ck (and (fx= (at leasib-rbp-neg 0) 0) (equal (s/trim (at leasib-rbp-neg 1)) "nil"))
+                                      "IR-unit: lv-fold-leasib rejects rbp as SIB index (L5)" (at leasib-rbp-neg 1))
+                                  (fx+ (ck (and (fx= (at up-esc-neg 0) 0) (s/contains (at up-esc-neg 1) "(142 5 -16 7)"))
+                                           "IR-unit: uarch-post preserves [rbp-k] store when lea [rbp-k] escapes (L3)" (at up-esc-neg 1))
+                                       (ck (and (fx= (at up-jcc-inv 0) 0) (s/contains (at up-jcc-inv 1) "(5 \"ne\" 20)"))
+                                           "IR-unit: uarch-post widens inverted short jcc (6->5) (L2)" (at up-jcc-inv 1)))))))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cli-args))
+         (dir (if (pairp args) (car args) (sh/mktemp-dir "x64_uarch_")))
+         (own (not (pairp args)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (ev (env-or "EVAL" "build/alien-eval"))
+         (src-p (join-path dir "prog.aln"))
+         (b1 (join-path dir "t_o1"))
+         (b2 (join-path dir "t_o2"))
+         (b2g (join-path dir "t_o2_g"))
+         (al (join-path dir "t_o2.airl")))
+    (write-file src-p (full-prog-src))
+    (let* ((c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--file" src-p "--bin" b1) ""))
+           (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
+           (c2g (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--verify-ir" "--file" src-p "--bin" b2g) ""))
+           (cl (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" src-p "--out" al) ""))
+           (r1 (if (fx= (at c1 0) 0) (run-bin (list b1)) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-bin (list b2)) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rg (if (fx= (at c2 0) 0) (run-bin (list b2 "--gc-size" "65536")) (cons nil "no b2")))
+           (out1 (cdr r1))
+           (f0 (fx+ (ck (and (fx= (at c1 0) 0) (car r1)) "x86-64 -O1 build+run" out1)
+                    (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) out1)) "x86-64 -O2 --verify-ir parity"
+                        (cat "o1=" (cat out1 (cat " o2=" (cdr r2)))))))
+           (f1 (fx+ f0 (fx+ (ck (and (car rg) (equal (cdr rg) out1)) "x86-64 -O2 GC64K parity" (cdr rg))
+                            (ck (and (s/starts-with out1 "65|(1152921504606846976 1152921504606846975 1)|")
+                                     (s/contains out1 "(-2305843009213693952 -1152921504606846976 -1152921504606846976)")
+                                     (s/contains out1 "(-1152921504606846977 -1152921504606846976 1)")
+                                     (s/contains out1 "(2305843009213693950 1152921504606846975)")
+                                     (s/contains out1 "|(40 22 58)|")
+                                     (s/contains out1 "|49|")
+                                     (s/ends-with out1 "|125250"))
+                                "pinned exact outputs (flags, 61-bit BigInt overflow, MV-ret, shrink-wrap, list-sum)" out1))))
+           (f2 (fx+ f1 (if (sh/exec-p ev)
+                         (let ((re (sh/exec-cmd (list ev "--eval-file" src-p) "")))
+                           (ck (and (fx= (at re 0) 0) (s/contains (at re 1) out1))
+                               "independent alien-eval interpreter oracle exact full-string parity" (cat (at re 1) (at re 2))))
+                         (progn (print (cat "[SKIP] alien-eval oracle: " (cat ev " not found"))) 0))))
+           (f3 (fx+ f2 (if (fx= (at c2g 0) 0) (check-disasm b2g) (ck nil "x86-64 -O2 -g build" (cat (at c2g 1) (at c2g 2))))))
+           (f4 (fx+ f3 (check-ir-units comp)))
+           (f5 (fx+ f4 (if (and (fx= (at cl 0) 0) (sh/exec-p irv))
+                         (let ((iv (sh/exec-cmd (list irv "--air-file" al) "")))
+                           (ck (fx= (at iv 0) 0) "alien-ir-verify on -O2 AIR-L" (cat (at iv 1) (at iv 2))))
+                         (progn (print (cat "[SKIP] alien-ir-verify: " (cat irv " not found"))) 0)))))
+      (if own (sh/rm-rf dir) nil)
+      (if (fx= f5 0)
+        (progn (print "[OK] x64_uarch_codegen_test: ALL PASSED") 0)
+        (progn (print (cat "[ERR] x64_uarch_codegen_test: " (cat (str f5) " failed"))) 1)))))

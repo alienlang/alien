@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -55,7 +55,7 @@ function al_mod(a: any, b: any): any { // integer floored modulo: result has the
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list. */
+/** Lookup integer key `k` in peephole alist `al`, returning its cdr or nil. */
 export function xaBeX64PeepAlGet(k: unknown, al: unknown): unknown {
   if ((al === null)) {
     return null;
@@ -83,11 +83,7 @@ export function xaBeX64PeepAlDelCopyLoop(r: unknown, al: unknown, acc: unknown):
     return acc;
   } else {
     const p = head(al);
-    if (((head(p) === r) || (tail(p) === r))) {
-      return xaBeX64PeepAlDelCopyLoop(r, tail(al), acc);
-    } else {
-      return xaBeX64PeepAlDelCopyLoop(r, tail(al), cons(p, acc));
-    }
+    return xaBeX64PeepAlDelCopyLoop(r, tail(al), (((head(p) === r) || (tail(p) === r)) ? acc : cons(p, acc)));
   }
 }
 
@@ -117,11 +113,7 @@ export function xaBeX64PeepAlDelAndLoop(r: unknown, al: unknown, acc: unknown): 
     return acc;
   } else {
     const p = head(al);
-    if (((head(p) === r) || (head(tail(p)) === r))) {
-      return xaBeX64PeepAlDelAndLoop(r, tail(al), acc);
-    } else {
-      return xaBeX64PeepAlDelAndLoop(r, tail(al), cons(p, acc));
-    }
+    return xaBeX64PeepAlDelAndLoop(r, tail(al), (((head(p) === r) || (head(tail(p)) === r)) ? acc : cons(p, acc)));
   }
 }
 
@@ -151,11 +143,7 @@ export function xaBeX64PeepAlDelSlotRegLoop(r: unknown, al: unknown, acc: unknow
     return acc;
   } else {
     const p = head(al);
-    if ((tail(p) === r)) {
-      return xaBeX64PeepAlDelSlotRegLoop(r, tail(al), acc);
-    } else {
-      return xaBeX64PeepAlDelSlotRegLoop(r, tail(al), cons(p, acc));
-    }
+    return xaBeX64PeepAlDelSlotRegLoop(r, tail(al), ((tail(p) === r) ? acc : cons(p, acc)));
   }
 }
 
@@ -185,11 +173,7 @@ export function xaBeX64PeepAlDelSlotOffLoop(off: unknown, al: unknown, acc: unkn
     return acc;
   } else {
     const p = head(al);
-    if ((head(p) === off)) {
-      return xaBeX64PeepAlDelSlotOffLoop(off, tail(al), acc);
-    } else {
-      return xaBeX64PeepAlDelSlotOffLoop(off, tail(al), cons(p, acc));
-    }
+    return xaBeX64PeepAlDelSlotOffLoop(off, tail(al), ((head(p) === off) ? acc : cons(p, acc)));
   }
 }
 
@@ -687,21 +671,29 @@ export function xaBeX64PeepBaseFlagsOnDef(lf: unknown, d: unknown): unknown {
   if (((lf === null) || al_eq(head(lf), sym("logic")))) {
     return null;
   } else {
-    const tag = head(lf);
-    if ((al_eq(tag, sym("cmp-ri")) || al_eq(tag, sym("test-ri")))) {
-      if ((nth(1n, lf) === d)) {
-        return null;
-      } else {
-        return lf;
+    switch (head(lf)) {
+      case sym("cmp-ri"):
+      case sym("test-ri"):
+      {
+        if ((nth(1n, lf) === d)) {
+          return null;
+        } else {
+          return lf;
+        }
       }
-    } else if ((al_eq(tag, sym("cmp-rr")) || al_eq(tag, sym("test-rr")))) {
-      if (((nth(1n, lf) === d) || (nth(2n, lf) === d))) {
-        return null;
-      } else {
-        return lf;
+      case sym("cmp-rr"):
+      case sym("test-rr"):
+      {
+        if (((nth(1n, lf) === d) || (nth(2n, lf) === d))) {
+          return null;
+        } else {
+          return lf;
+        }
       }
-    } else {
-      return null;
+      default:
+      {
+        return null;
+      }
     }
   }
 }
@@ -736,96 +728,126 @@ export function xaBeX64PeepConstSet(r: unknown, v: unknown, constM: unknown): un
 
 /** Statically evaluate `(5 cc tgt)` against `last-flags` and `const-m`; returns `'taken`, `'not-taken`, or nil. */
 export function xaBeX64PeepStaticJcc(cc: unknown, lastFlags: unknown, constM: unknown): unknown {
-  if (((lastFlags === null) || (constM === null))) {
+  const lf = (((lastFlags === null) || (constM === null)) ? null : (al_eq(head(lastFlags), sym("setcc")) ? nth(1n, lastFlags) : lastFlags));
+  if ((lf === null)) {
     return null;
   } else {
-    const lf = (al_eq(head(lastFlags), sym("setcc")) ? nth(1n, lastFlags) : lastFlags);
-    if ((lf === null)) {
-      return null;
-    } else {
-      const tag = head(lf);
-      if (((al_eq(tag, sym("test-rr")) && (nth(1n, lf) === nth(2n, lf))) || al_eq(tag, sym("logic")))) {
-        const r = (al_eq(tag, sym("logic")) ? tail(lf) : nth(1n, lf));
-        const k = xaBeX64PeepAlGet(r, constM);
-        if ((k === null)) {
-          return null;
-        } else if (al_equal(k, 0n)) {
-          if (al_equal(cc, "e")) {
+    const tag = head(lf);
+    if (((al_eq(tag, sym("test-rr")) && (nth(1n, lf) === nth(2n, lf))) || al_eq(tag, sym("logic")))) {
+      const k = xaBeX64PeepAlGet((al_eq(tag, sym("logic")) ? tail(lf) : nth(1n, lf)), constM);
+      if ((k === null)) {
+        return null;
+      } else if (al_equal(k, 0n)) {
+        switch (cc) {
+          case "e":
+          {
             return sym("taken");
-          } else if (al_equal(cc, "ne")) {
+          }
+          case "ne":
+          {
             return sym("not-taken");
-          } else {
+          }
+          default:
+          {
             return null;
           }
-        } else if ((al_eq(k, sym("nz")) || (numberp(k) && (!(al_equal(k, 0n)))))) {
-          if (al_equal(cc, "e")) {
-            return sym("not-taken");
-          } else if (al_equal(cc, "ne")) {
-            return sym("taken");
-          } else {
-            return null;
-          }
-        } else {
-          return null;
         }
-      } else if (al_eq(tag, sym("cmp-ri"))) {
-        const r = nth(1n, lf);
-        const imm = nth(2n, lf);
-        const k = xaBeX64PeepAlGet(r, constM);
-        if ((al_eq(k, sym("nz")) && al_equal(imm, 0n))) {
-          if (al_equal(cc, "e")) {
+      } else if ((al_eq(k, sym("nz")) || (numberp(k) && (!(al_equal(k, 0n)))))) {
+        switch (cc) {
+          case "e":
+          {
             return sym("not-taken");
-          } else if (al_equal(cc, "ne")) {
+          }
+          case "ne":
+          {
             return sym("taken");
-          } else {
+          }
+          default:
+          {
             return null;
           }
-        } else if ((numberp(k) && al_truthy(xaBeX64I32Fits(k)) && al_truthy(xaBeX64I32Fits(imm)))) {
-          if (al_equal(cc, "e")) {
+        }
+      } else {
+        return null;
+      }
+    } else if (al_eq(tag, sym("cmp-ri"))) {
+      const imm = nth(2n, lf);
+      const k = xaBeX64PeepAlGet(nth(1n, lf), constM);
+      if ((al_eq(k, sym("nz")) && al_equal(imm, 0n))) {
+        switch (cc) {
+          case "e":
+          {
+            return sym("not-taken");
+          }
+          case "ne":
+          {
+            return sym("taken");
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      } else if ((numberp(k) && al_truthy(xaBeX64I32Fits(k)) && al_truthy(xaBeX64I32Fits(imm)))) {
+        switch (cc) {
+          case "e":
+          {
             if (al_equal(k, imm)) {
               return sym("taken");
             } else {
               return sym("not-taken");
             }
-          } else if (al_equal(cc, "ne")) {
+          }
+          case "ne":
+          {
             if (al_equal(k, imm)) {
               return sym("not-taken");
             } else {
               return sym("taken");
             }
-          } else if (al_equal(cc, "l")) {
+          }
+          case "l":
+          {
             if ((k < imm)) {
               return sym("taken");
             } else {
               return sym("not-taken");
             }
-          } else if (al_equal(cc, "le")) {
+          }
+          case "le":
+          {
             if ((k <= imm)) {
               return sym("taken");
             } else {
               return sym("not-taken");
             }
-          } else if (al_equal(cc, "g")) {
+          }
+          case "g":
+          {
             if ((k > imm)) {
               return sym("taken");
             } else {
               return sym("not-taken");
             }
-          } else if (al_equal(cc, "ge")) {
+          }
+          case "ge":
+          {
             if ((k >= imm)) {
               return sym("taken");
             } else {
               return sym("not-taken");
             }
-          } else {
+          }
+          default:
+          {
             return null;
           }
-        } else {
-          return null;
         }
       } else {
         return null;
       }
+    } else {
+      return null;
     }
   }
 }
@@ -1405,11 +1427,7 @@ export function xaBeX64PeepAlDelConstLoop(r: unknown, al: unknown, acc: unknown)
     return acc;
   } else {
     const p = head(al);
-    if ((head(p) === r)) {
-      return xaBeX64PeepAlDelConstLoop(r, tail(al), acc);
-    } else {
-      return xaBeX64PeepAlDelConstLoop(r, tail(al), cons(p, acc));
-    }
+    return xaBeX64PeepAlDelConstLoop(r, tail(al), ((head(p) === r) ? acc : cons(p, acc)));
   }
 }
 
@@ -1535,14 +1553,13 @@ export function xaBeX64PeepFoldLeasibLoad(ins: unknown, ins1: unknown): unknown 
   const base = nth(2n, ins);
   const idx = nth(3n, ins);
   const sc = nth(4n, ins);
-  const disp = nth(5n, ins);
   const op1 = head(ins1);
   const sop = (((op1 === 2n) && (sc === 3n)) ? 44n : (((op1 === 2n) && (sc === 0n)) ? 187n : (((op1 === 135n) && (sc === 2n)) ? 42n : (((op1 === 38n) && (sc === 0n)) ? 40n : 0n))));
   if (((!(sop === 0n)) &&
     (nth(1n, ins1) === r) &&
     (nth(2n, ins1) === r) &&
     al_truthy(xaBeX64SibRegsOkP(base, idx)))) {
-    const sum_2 = (disp + nth(3n, ins1));
+    const sum_2 = (nth(5n, ins) + nth(3n, ins1));
     if ((al_truthy(xaBeX64I32Fits(sum_2)) && (!(((base === 5n) || (idx === 5n)) && (sum_2 < 0n))))) {
       if ((sum_2 === 0n)) {
         return [sop, r, base, idx];
@@ -5758,6 +5775,236 @@ export function xaBeX64FramedRawOpt(ir: unknown, allowP: unknown): unknown {
     const ix = xaBeX64SpIndexIr(ir4, 0n, new Map(), null);
     const lt4 = xaBeX64PpLblTails(ir4, new Map());
     return xaBeX64SpPostPolish(head(ix), 0n, al_len(head(ix)), tail(ix), lt4, bad4, null);
+  }
+}
+
+/** Fold `(23 d s)` (`add d, s`) into a directly following `[d+disp]` load or store as a scale-1 SIB op when `d` and flags die. */
+export function xaBeX64LvFoldAddSib(d: unknown, s: unknown, o0: unknown, l0: unknown): unknown {
+  if (((d === 4n) || (d === 5n) || (s === 4n) || (s === 5n) || (!((l0 & 65536n) === 0n)))) {
+    return null;
+  } else {
+    const op0 = head(o0);
+    const dDead = al_bool(((l0 & al_wrap((1n << (d & 63n)))) === 0n));
+    if ((((op0 === 11n) || (op0 === 12n)) &&
+      (nth(1n, o0) === d) &&
+      al_truthy((() => {
+        const dp = ((op0 === 11n) ? nth(2n, o0) : al_wrap((0n - nth(2n, o0))));
+        return xaBeX64I32Fits(dp);
+      })()))) {
+      return [148n, d, d, s, 0n, ((op0 === 11n) ? nth(2n, o0) : al_wrap((0n - nth(2n, o0))))];
+    } else if (((op0 === 14n) &&
+      (nth(2n, o0) === d) &&
+      ((nth(1n, o0) === d) || al_truthy(dDead)) &&
+      (!(nth(1n, o0) === 4n)) &&
+      (!(nth(1n, o0) === 5n)) &&
+      al_truthy(xaBeX64I32Fits(nth(3n, o0))))) {
+      return [148n, nth(1n, o0), d, s, 0n, nth(3n, o0)];
+    } else if ((((op0 === 2n) || (op0 === 38n)) &&
+      (nth(2n, o0) === d) &&
+      ((nth(1n, o0) === d) || al_truthy(dDead)) &&
+      al_truthy(xaBeX64I32Fits(nth(3n, o0))))) {
+      const nop = ((op0 === 2n) ? 187n : 40n);
+      const dp = nth(3n, o0);
+      if ((dp === 0n)) {
+        return [nop, nth(1n, o0), d, s];
+      } else {
+        return [nop, nth(1n, o0), d, s, dp];
+      }
+    } else if ((((op0 === 3n) || (op0 === 39n)) &&
+      (nth(1n, o0) === d) &&
+      al_truthy(dDead) &&
+      (!(nth(3n, o0) === d)) &&
+      al_truthy(xaBeX64I32Fits(nth(2n, o0))))) {
+      const nop = ((op0 === 3n) ? 188n : 41n);
+      const dp = nth(2n, o0);
+      if ((dp === 0n)) {
+        return [nop, d, s, nth(3n, o0)];
+      } else {
+        return [nop, d, s, nth(3n, o0), dp];
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op. */
+export function xaBeX64LvFoldShlAdd(a: unknown, k: unknown, o0: unknown, l0: unknown): unknown {
+  if (((!numberp(k)) || (k < 1n) || (k > 3n) || (a === 4n) || (a === 5n) || (!((l0 & 65536n) === 0n)))) {
+    return null;
+  } else {
+    const op0 = head(o0);
+    const ad = al_bool(((l0 & al_wrap((1n << (a & 63n)))) === 0n));
+    if ((op0 === 23n)) {
+      const d = nth(1n, o0);
+      const b = nth(2n, o0);
+      if (((d === 4n) || (d === 5n) || (b === 4n) || (b === 5n) || (d === b))) {
+        return null;
+      } else if ((d === a)) {
+        return [148n, a, b, a, k, 0n];
+      } else if (((b === a) && al_truthy(ad))) {
+        return [148n, d, d, a, k, 0n];
+      } else {
+        return null;
+      }
+    } else if (((op0 === 148n) && (nth(4n, o0) === 0n) && ((nth(1n, o0) === a) || al_truthy(ad)))) {
+      const b = nth(2n, o0);
+      const ix = nth(3n, o0);
+      const other = (((ix === a) && (!(b === a))) ? b : (((b === a) && (!(ix === a))) ? ix : -1n));
+      if (((other < 0n) || (other === 5n))) {
+        return null;
+      } else {
+        return [148n, nth(1n, o0), other, a, k, nth(5n, o0)];
+      }
+    } else if (((k === 3n) && (op0 === 187n) && ((nth(1n, o0) === a) || al_truthy(ad)))) {
+      const b = nth(2n, o0);
+      const ix = nth(3n, o0);
+      const dp = xaIdxDisp(o0);
+      const other = (((ix === a) && (!(b === a))) ? b : (((b === a) && (!(ix === a))) ? ix : -1n));
+      if (((other < 0n) || (other === 5n))) {
+        return null;
+      } else if ((dp === 0n)) {
+        return [44n, nth(1n, o0), other, a];
+      } else {
+        return [44n, nth(1n, o0), other, a, dp];
+      }
+    } else if (((k === 3n) && (op0 === 188n) && al_truthy(ad) && (!(nth(3n, o0) === a)))) {
+      const b = nth(1n, o0);
+      const ix = nth(2n, o0);
+      const dp = xaIdxDisp(o0);
+      const other = (((ix === a) && (!(b === a))) ? b : (((b === a) && (!(ix === a))) ? ix : -1n));
+      if (((other < 0n) || (other === 5n))) {
+        return null;
+      } else if ((dp === 0n)) {
+        return [45n, other, a, nth(3n, o0)];
+      } else {
+        return [45n, other, a, nth(3n, o0), dp];
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fold `(148 d b idx sc disp1)` into a directly following displacement add/lea or matching-scale SIB load/store. */
+export function xaBeX64LvFoldLeasib(ins: unknown, o0: unknown, l0: unknown): unknown {
+  const d = nth(1n, ins);
+  const b = nth(2n, ins);
+  const ix = nth(3n, ins);
+  const sc = nth(4n, ins);
+  const dp1 = nth(5n, ins);
+  const op0 = head(o0);
+  const dDead = al_bool(((l0 & al_wrap((1n << (d & 63n)))) === 0n));
+  if (((b === 5n) || (ix === 4n) || (ix === 5n))) {
+    return null;
+  } else if ((((op0 === 11n) || (op0 === 12n)) && (nth(1n, o0) === d) && ((l0 & 65536n) === 0n))) {
+    const sum_2 = (dp1 + ((op0 === 11n) ? nth(2n, o0) : al_wrap((0n - nth(2n, o0)))));
+    if (al_truthy(xaBeX64I32Fits(sum_2))) {
+      return [148n, d, b, ix, sc, sum_2];
+    } else {
+      return null;
+    }
+  } else if (((op0 === 14n) &&
+    (nth(2n, o0) === d) &&
+    ((nth(1n, o0) === d) || al_truthy(dDead)) &&
+    (!(nth(1n, o0) === 4n)) &&
+    (!(nth(1n, o0) === 5n)) &&
+    al_truthy(xaBeX64I32Fits((dp1 + nth(3n, o0)))))) {
+    return [148n, nth(1n, o0), b, ix, sc, (dp1 + nth(3n, o0))];
+  } else if ((((op0 === 2n) || (op0 === 38n) || (op0 === 135n)) &&
+    (nth(2n, o0) === d) &&
+    ((nth(1n, o0) === d) || al_truthy(dDead)) &&
+    al_truthy(xaBeX64I32Fits((dp1 + nth(3n, o0)))))) {
+    const sum_2 = (dp1 + nth(3n, o0));
+    const nop = (((op0 === 2n) && (sc === 3n)) ? 44n : (((op0 === 2n) && (sc === 0n)) ? 187n : (((op0 === 38n) && (sc === 0n)) ? 40n : (((op0 === 135n) && (sc === 2n)) ? 42n : 0n))));
+    if ((nop === 0n)) {
+      return null;
+    } else if ((sum_2 === 0n)) {
+      return [nop, nth(1n, o0), b, ix];
+    } else {
+      return [nop, nth(1n, o0), b, ix, sum_2];
+    }
+  } else if ((((op0 === 3n) || (op0 === 39n) || (op0 === 136n)) &&
+    (nth(1n, o0) === d) &&
+    al_truthy(dDead) &&
+    (!(nth(3n, o0) === d)) &&
+    al_truthy(xaBeX64I32Fits((dp1 + nth(2n, o0)))))) {
+    const sum_2 = (dp1 + nth(2n, o0));
+    const nop = (((op0 === 3n) && (sc === 3n)) ? 45n : (((op0 === 3n) && (sc === 0n)) ? 188n : (((op0 === 39n) && (sc === 0n)) ? 41n : (((op0 === 136n) && (sc === 2n)) ? 43n : 0n))));
+    if ((nop === 0n)) {
+      return null;
+    } else if ((sum_2 === 0n)) {
+      return [nop, b, ix, nth(3n, o0)];
+    } else {
+      return [nop, b, ix, nth(3n, o0), sum_2];
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Match 1..2 consecutive integer `jcc` ops whose targets keep `r` dead for `shl`+`cmp` chain elision. */
+// local
+function xaBeX64LvShlCmpJccs(r: unknown, xs: unknown, ls: unknown, lblToBid: unknown, liveInM: unknown, jn: unknown, acc: unknown): unknown {
+  if (((jn > 0n) &&
+    pairp(xs) &&
+    al_truthy((() => {
+      const x = head(xs);
+      return (
+        ((head(x) === 5n) || (head(x) === 6n))
+          ? (
+            al_truthy(xaBeX64InvertibleCcP(nth(1n, x)))
+              ? (() => {
+                const tin = xaBeX64LvTgtIn(nth(2n, x), lblToBid, liveInM);
+                return (al_bool((tin >= 0n)) && al_bool(((tin & al_wrap((1n << (r & 63n)))) === 0n)));
+              })()
+              : null
+          )
+          : null
+      );
+    })()))) {
+    return xaBeX64LvShlCmpJccs(r, tail(xs), tail(ls), lblToBid, liveInM, al_wrap((jn - 1n)), cons(head(xs), acc));
+  } else {
+    return [acc, xs, ls];
+  }
+}
+
+/**
+ * Match 1..8 `(10 r K_i)` + `jcc` comparisons right after zero-extended load + `shl r, k` (k in 1..3) with `r` dead at
+ * every exit, returning `(list rev-rewritten live-after tail-out tail-lives)` or nil.
+ */
+export function xaBeX64LvShlCmpChain(r: unknown, k: unknown, mask: unknown, xs: unknown, ls: unknown, lblToBid: unknown, liveInM: unknown, n: unknown, acc: unknown): unknown {
+  if (((n <= 0n) || (xs === null))) {
+    return null;
+  } else {
+    const x = head(xs);
+    const lx = head(ls);
+    if (((head(x) === 10n) &&
+      (nth(1n, x) === r) &&
+      al_truthy((() => {
+        const imm = nth(2n, x);
+        return (numberp(imm) && (al_bool((imm >= 0n)) && al_bool(((imm & mask) === 0n))));
+      })()))) {
+      const ncmp = [10n, r, (nth(2n, x) >> (k & 63n))];
+      if (((lx & al_wrap((1n << (r & 63n)))) === 0n)) {
+        if (((tail(xs) === null) ||
+          (!((head(head(tail(xs))) === 5n) || (head(head(tail(xs))) === 6n))) ||
+          al_truthy(xaBeX64InvertibleCcP(nth(1n, head(tail(xs))))))) {
+          return [cons(ncmp, acc), lx, tail(xs), tail(ls)];
+        } else {
+          return null;
+        }
+      } else {
+        const jr = xaBeX64LvShlCmpJccs(r, tail(xs), tail(ls), lblToBid, liveInM, 2n, cons(ncmp, acc));
+        if (al_eq(nth(1n, jr), tail(xs))) {
+          return null;
+        } else {
+          return xaBeX64LvShlCmpChain(r, k, mask, nth(1n, jr), nth(2n, jr), lblToBid, liveInM, al_wrap((n - 1n)), nth(0n, jr));
+        }
+      }
+    } else {
+      return null;
+    }
   }
 }
 

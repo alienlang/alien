@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/3, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_label_info_ex/5, xa_be_x64_peep_label_info/3, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_copy_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_record_edge/4, xa_be_x64_peep_al_has_const_p/2, xa_be_x64_peep_al_del_const_loop/3, xa_be_x64_peep_al_del_const/3, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2]).
+-export([xa_be_x64_peep_al_get/2, xa_be_x64_peep_al_has_copy_p/2, xa_be_x64_peep_al_del_copy_loop/3, xa_be_x64_peep_al_del_copy/3, xa_be_x64_peep_al_has_and_p/2, xa_be_x64_peep_al_del_and_loop/3, xa_be_x64_peep_al_del_and/3, xa_be_x64_peep_al_has_slot_reg_p/2, xa_be_x64_peep_al_del_slot_reg_loop/3, xa_be_x64_peep_al_del_slot_reg/3, xa_be_x64_peep_al_has_slot_off_p/2, xa_be_x64_peep_al_del_slot_off_loop/3, xa_be_x64_peep_al_del_slot_off/3, xa_be_x64_peep_al_del_slot_overlap/4, xa_be_x64_peep_skip_unref_lbls/2, xa_be_x64_peep_local_lbl_p/1, xa_be_x64_peep_label_info_r2/7, xa_be_x64_peep_def_lbl_span/4, xa_be_x64_peep_label_info_ex/5, xa_be_x64_peep_label_info/3, xa_be_x64_peep_copy_root/3, xa_be_x64_peep_subst_ins/2, xa_be_x64_peep_base_flags_on_def/2, xa_be_x64_peep_flags_on_def/2, xa_be_x64_peep_const_set/3, xa_be_x64_peep_static_jcc/3, xa_be_x64_peep_branch_consts/3, xa_be_x64_peep_trim_dead_cmp/3, xa_be_x64_peep_skip_dead_to_lbl/1, xa_be_x64_peep_flag_sink_p/1, xa_be_x64_peep_flag_transp_p/1, xa_be_x64_peep_flags_dead_next_p/3, xa_be_x64_peep_leading_lbl_p/2, xa_be_x64_peep_overwrites_gpr_p/2, xa_be_x64_peep_trim_acc_lbl/2, xa_be_x64_peep_single_gpr_def_p/1, xa_be_x64_peep_logic_op_p/1, xa_be_x64_peep_addsub_op_p/1, xa_be_x64_peep_fold_lea_load/2, xa_be_x64_peep_fold_lea_copy/2, xa_be_x64_peep_al_isect/3, xa_be_x64_peep_copy_isect/3, xa_be_x64_peep_cfg_bm/1, xa_be_x64_peep_record_edge_ex/6, xa_be_x64_peep_record_edge/4, xa_be_x64_peep_al_has_const_p/2, xa_be_x64_peep_al_del_const_loop/3, xa_be_x64_peep_al_del_const/3, xa_be_x64_peep_rt_sv_p/1, xa_be_x64_peep_fold_leasib_load/2, xa_be_x64_peep_run_ex/12, xa_be_x64_peep_run_ex_tail/14, xa_be_x64_fold_trunc_imm/2, xa_be_x64_peep_arm_145/13, xa_be_x64_peep_arm_189/13, xa_be_x64_peep_run_ex_tail_b/14, xa_be_x64_peep_arm_0/13, xa_be_x64_peep_arm_1/13, xa_be_x64_peep_arm_2/13, xa_be_x64_peep_arm_5/13, xa_be_x64_peep_arm_14/13, xa_be_x64_peep_arm_11_12/14, xa_be_x64_peep_run/9, xa_be_x64_fn_has_jtbl_or_fp_p/5, xa_be_x64_blk_has_fp_get_p/3, xa_be_x64_peep_collect_data_lbls/3, xa_be_x64_collect_blk_arities/5, xa_be_x64_collect_fn_arities/5, xa_be_x64_parcopy_fpo/1, xa_be_x64_resolve_parcopy_fr/2, xa_be_x64_pp_ext_pass/1, xa_be_x64_framed_raw_opt/2, xa_be_x64_lv_fold_add_sib/4, xa_be_x64_lv_fold_shl_add/4, xa_be_x64_lv_fold_leasib/3, xa_be_x64_lv_shl_cmp_chain/9]).
 
-%% Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
+%% Lookup integer key `k` in peephole alist `al`, returning its cdr or nil.
 xa_be_x64_peep_al_get(K, Al) ->
     case (Al =:= nil orelse Al =:= []) of
         true -> nil;
@@ -28,10 +28,14 @@ xa_be_x64_peep_al_del_copy_loop(R, Al, Acc) ->
         true -> Acc;
         false ->
             P = al_car(Al),
-            case ((al_car(P) =:= R) orelse (al_cdr(P) =:= R)) of
-                true -> xa_be_x64_peep_al_del_copy_loop(R, al_cdr(Al), Acc);
-                false -> xa_be_x64_peep_al_del_copy_loop(R, al_cdr(Al), al_cons(P, Acc))
-            end
+            xa_be_x64_peep_al_del_copy_loop(
+                R,
+                al_cdr(Al),
+                case ((al_car(P) =:= R) orelse (al_cdr(P) =:= R)) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
     end.
 
 %% Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent).
@@ -57,10 +61,14 @@ xa_be_x64_peep_al_del_and_loop(R, Al, Acc) ->
         true -> Acc;
         false ->
             P = al_car(Al),
-            case ((al_car(P) =:= R) orelse (al_car(al_cdr(P)) =:= R)) of
-                true -> xa_be_x64_peep_al_del_and_loop(R, al_cdr(Al), Acc);
-                false -> xa_be_x64_peep_al_del_and_loop(R, al_cdr(Al), al_cons(P, Acc))
-            end
+            xa_be_x64_peep_al_del_and_loop(
+                R,
+                al_cdr(Al),
+                case ((al_car(P) =:= R) orelse (al_car(al_cdr(P)) =:= R)) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
     end.
 
 %% Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
@@ -86,10 +94,14 @@ xa_be_x64_peep_al_del_slot_reg_loop(R, Al, Acc) ->
         true -> Acc;
         false ->
             P = al_car(Al),
-            case (al_cdr(P) =:= R) of
-                true -> xa_be_x64_peep_al_del_slot_reg_loop(R, al_cdr(Al), Acc);
-                false -> xa_be_x64_peep_al_del_slot_reg_loop(R, al_cdr(Al), al_cons(P, Acc))
-            end
+            xa_be_x64_peep_al_del_slot_reg_loop(
+                R,
+                al_cdr(Al),
+                case (al_cdr(P) =:= R) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
     end.
 
 %% Invalidate stack-slot cache entries whose cached value resides in GPR `r` (zero-alloc when absent).
@@ -116,10 +128,14 @@ xa_be_x64_peep_al_del_slot_off_loop(Off, Al, Acc) ->
         true -> Acc;
         false ->
             P = al_car(Al),
-            case (al_car(P) =:= Off) of
-                true -> xa_be_x64_peep_al_del_slot_off_loop(Off, al_cdr(Al), Acc);
-                false -> xa_be_x64_peep_al_del_slot_off_loop(Off, al_cdr(Al), al_cons(P, Acc))
-            end
+            xa_be_x64_peep_al_del_slot_off_loop(
+                Off,
+                al_cdr(Al),
+                case (al_car(P) =:= Off) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
     end.
 
 %% Invalidate the stack-slot cache entry for frame offset `off` (zero-alloc when absent).
@@ -625,19 +641,16 @@ xa_be_x64_peep_base_flags_on_def(Lf, D) ->
     case ((Lf =:= nil orelse Lf =:= []) orelse (al_car(Lf) =:= logic)) of
         true -> nil;
         false ->
-            Tag = al_car(Lf),
-            case ((Tag =:= 'cmp-ri') orelse (Tag =:= 'test-ri')) of
-                true -> case (al_nth(1, Lf) =:= D) of
+            case al_car(Lf) of
+                AlCase_1 when AlCase_1 =:= 'cmp-ri'; AlCase_1 =:= 'test-ri' -> case (al_nth(1, Lf) =:= D) of
                     true -> nil;
                     false -> Lf
                 end;
-                false -> case ((Tag =:= 'cmp-rr') orelse (Tag =:= 'test-rr')) of
-                    true -> case ((al_nth(1, Lf) =:= D) orelse (al_nth(2, Lf) =:= D)) of
-                        true -> nil;
-                        false -> Lf
-                    end;
-                    false -> nil
-                end
+                AlCase_2 when AlCase_2 =:= 'cmp-rr'; AlCase_2 =:= 'test-rr' -> case ((al_nth(1, Lf) =:= D) orelse (al_nth(2, Lf) =:= D)) of
+                    true -> nil;
+                    false -> Lf
+                end;
+                _ -> nil
             end
     end.
 
@@ -669,103 +682,87 @@ end)
 
 %% Statically evaluate `(5 cc tgt)` against `last-flags` and `const-m`; returns `'taken`, `'not-taken`, or nil.
 xa_be_x64_peep_static_jcc(Cc, LastFlags, ConstM) ->
-    case ((LastFlags =:= nil orelse LastFlags =:= []) orelse (ConstM =:= nil orelse ConstM =:= [])) of
+    Lf = case ((LastFlags =:= nil orelse LastFlags =:= []) orelse (ConstM =:= nil orelse ConstM =:= [])) of
+        true -> nil;
+        false -> case (al_car(LastFlags) =:= setcc) of
+            true -> al_nth(1, LastFlags);
+            false -> LastFlags
+        end
+    end,
+    case (Lf =:= nil orelse Lf =:= []) of
         true -> nil;
         false ->
-            Lf = case (al_car(LastFlags) =:= setcc) of
-                true -> al_nth(1, LastFlags);
-                false -> LastFlags
-            end,
-            case (Lf =:= nil orelse Lf =:= []) of
-                true -> nil;
-                false ->
-                    Tag = al_car(Lf),
-                    case (((Tag =:= 'test-rr') andalso (al_nth(1, Lf) =:= al_nth(2, Lf))) orelse (Tag =:= logic)) of
-                        true -> R = case (Tag =:= logic) of
-                            true -> al_cdr(Lf);
-                            false -> al_nth(1, Lf)
-                        end,
-                        K = xa_be_x64_peep_al_get(R, ConstM),
-                        case (K =:= nil orelse K =:= []) of
-                            true -> nil;
-                            false -> case (K =:= 0) of
-                                true -> case (Cc =:= "e") of
-                                    true -> taken;
-                                    false -> case (Cc =:= "ne") of
-                                        true -> 'not-taken';
-                                        false -> nil
-                                    end
-                                end;
-                                false -> case ((K =:= nz) orelse (is_number(K) andalso (not (K =:= 0)))) of
-                                    true -> case (Cc =:= "e") of
-                                        true -> 'not-taken';
-                                        false -> case (Cc =:= "ne") of
-                                            true -> taken;
-                                            false -> nil
-                                        end
-                                    end;
-                                    false -> nil
-                                end
-                            end
+            Tag = al_car(Lf),
+            case (((Tag =:= 'test-rr') andalso (al_nth(1, Lf) =:= al_nth(2, Lf))) orelse (Tag =:= logic)) of
+                true -> K = xa_be_x64_peep_al_get(
+                    case (Tag =:= logic) of
+                        true -> al_cdr(Lf);
+                        false -> al_nth(1, Lf)
+                    end,
+                    ConstM
+                ),
+                case (K =:= nil orelse K =:= []) of
+                    true -> nil;
+                    false -> case (K =:= 0) of
+                        true -> case Cc of
+                            "e" -> taken;
+                            "ne" -> 'not-taken';
+                            _ -> nil
                         end;
-                        false -> case (Tag =:= 'cmp-ri') of
-                            true -> R_1 = al_nth(1, Lf),
-                            Imm = al_nth(2, Lf),
-                            K_1 = xa_be_x64_peep_al_get(R_1, ConstM),
-                            case ((K_1 =:= nz) andalso (Imm =:= 0)) of
-                                true -> case (Cc =:= "e") of
-                                    true -> 'not-taken';
-                                    false -> case (Cc =:= "ne") of
-                                        true -> taken;
-                                        false -> nil
-                                    end
-                                end;
-                                false -> case (is_number(K_1) andalso
-                                    al_truthy(xa_be_x64_i32_fits(K_1)) andalso
-                                    al_truthy(xa_be_x64_i32_fits(Imm))) of
-                                    true -> case (Cc =:= "e") of
-                                        true -> case (K_1 =:= Imm) of
-                                            true -> taken;
-                                            false -> 'not-taken'
-                                        end;
-                                        false -> case (Cc =:= "ne") of
-                                            true -> case (K_1 =:= Imm) of
-                                                true -> 'not-taken';
-                                                false -> taken
-                                            end;
-                                            false -> case (Cc =:= "l") of
-                                                true -> case (K_1 < Imm) of
-                                                    true -> taken;
-                                                    false -> 'not-taken'
-                                                end;
-                                                false -> case (Cc =:= "le") of
-                                                    true -> case (K_1 =< Imm) of
-                                                        true -> taken;
-                                                        false -> 'not-taken'
-                                                    end;
-                                                    false -> case (Cc =:= "g") of
-                                                        true -> case (K_1 > Imm) of
-                                                            true -> taken;
-                                                            false -> 'not-taken'
-                                                        end;
-                                                        false -> case (Cc =:= "ge") of
-                                                            true -> case (K_1 >= Imm) of
-                                                                true -> taken;
-                                                                false -> 'not-taken'
-                                                            end;
-                                                            false -> nil
-                                                        end
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end;
-                                    false -> nil
-                                end
+                        false -> case ((K =:= nz) orelse (is_number(K) andalso (not (K =:= 0)))) of
+                            true -> case Cc of
+                                "e" -> 'not-taken';
+                                "ne" -> taken;
+                                _ -> nil
                             end;
                             false -> nil
                         end
                     end
+                end;
+                false -> case (Tag =:= 'cmp-ri') of
+                    true -> Imm = al_nth(2, Lf),
+                    K_1 = xa_be_x64_peep_al_get(al_nth(1, Lf), ConstM),
+                    case ((K_1 =:= nz) andalso (Imm =:= 0)) of
+                        true -> case Cc of
+                            "e" -> 'not-taken';
+                            "ne" -> taken;
+                            _ -> nil
+                        end;
+                        false -> case (is_number(K_1) andalso
+                            al_truthy(xa_be_x64_i32_fits(K_1)) andalso
+                            al_truthy(xa_be_x64_i32_fits(Imm))) of
+                            true -> case Cc of
+                                "e" -> case (K_1 =:= Imm) of
+                                    true -> taken;
+                                    false -> 'not-taken'
+                                end;
+                                "ne" -> case (K_1 =:= Imm) of
+                                    true -> 'not-taken';
+                                    false -> taken
+                                end;
+                                "l" -> case (K_1 < Imm) of
+                                    true -> taken;
+                                    false -> 'not-taken'
+                                end;
+                                "le" -> case (K_1 =< Imm) of
+                                    true -> taken;
+                                    false -> 'not-taken'
+                                end;
+                                "g" -> case (K_1 > Imm) of
+                                    true -> taken;
+                                    false -> 'not-taken'
+                                end;
+                                "ge" -> case (K_1 >= Imm) of
+                                    true -> taken;
+                                    false -> 'not-taken'
+                                end;
+                                _ -> nil
+                            end;
+                            false -> nil
+                        end
+                    end;
+                    false -> nil
+                end
             end
     end.
 
@@ -1133,10 +1130,14 @@ xa_be_x64_peep_al_del_const_loop(R, Al, Acc) ->
         true -> Acc;
         false ->
             P = al_car(Al),
-            case (al_car(P) =:= R) of
-                true -> xa_be_x64_peep_al_del_const_loop(R, al_cdr(Al), Acc);
-                false -> xa_be_x64_peep_al_del_const_loop(R, al_cdr(Al), al_cons(P, Acc))
-            end
+            xa_be_x64_peep_al_del_const_loop(
+                R,
+                al_cdr(Al),
+                case (al_car(P) =:= R) of
+                    true -> Acc;
+                    false -> al_cons(P, Acc)
+                end
+            )
     end.
 
 %% Remove any constant-reg binding for `r` from `const-m` (zero-alloc when absent).
@@ -1202,7 +1203,6 @@ xa_be_x64_peep_fold_leasib_load(Ins, Ins1) ->
     Base = al_nth(2, Ins),
     Idx = al_nth(3, Ins),
     Sc = al_nth(4, Ins),
-    Disp = al_nth(5, Ins),
     Op1 = al_car(Ins1),
     Sop = case ((Op1 =:= 2) andalso (Sc =:= 3)) of
         true -> 44;
@@ -1222,7 +1222,7 @@ xa_be_x64_peep_fold_leasib_load(Ins, Ins1) ->
         (al_nth(2, Ins1) =:= R) andalso
         al_truthy(xa_be_x64_sib_regs_ok_p(Base, Idx))) of
         true ->
-            Sum = (Disp + al_nth(3, Ins1)),
+            Sum = (al_nth(5, Ins) + al_nth(3, Ins1)),
             case (al_truthy(xa_be_x64_i32_fits(Sum)) andalso
                 (not (((Base =:= 5) orelse (Idx =:= 5)) andalso (Sum < 0)))) of
                 true ->
@@ -7655,6 +7655,328 @@ xa_be_x64_framed_raw_opt(Ir, AllowP) ->
             Ix = xa_be_x64_sp_index_ir(Ir4, 0, #{}, nil),
             Lt4 = xa_be_x64_pp_lbl_tails(Ir4, #{}),
             xa_be_x64_sp_post_polish(al_car(Ix), 0, al_len(al_car(Ix)), al_cdr(Ix), Lt4, Bad4, nil)
+    end.
+
+%% Fold `(23 d s)` (`add d, s`) into a directly following `[d+disp]` load or store as a scale-1 SIB op when `d` and flags die.
+xa_be_x64_lv_fold_add_sib(D, S, O0, L0) ->
+    case ((D =:= 4) orelse
+        (D =:= 5) orelse
+        (S =:= 4) orelse
+        (S =:= 5) orelse
+        (not ((L0 band 65536) =:= 0))) of
+        true -> nil;
+        false ->
+            Op0 = al_car(O0),
+            DDead = ((L0 band al_wrap((1 bsl (D band 63)))) =:= 0),
+            case (((Op0 =:= 11) orelse (Op0 =:= 12)) andalso
+                (al_nth(1, O0) =:= D) andalso
+                al_truthy(begin
+                    Dp = case (Op0 =:= 11) of
+                        true -> al_nth(2, O0);
+                        false -> al_wrap((0 - al_nth(2, O0)))
+                    end,
+                    xa_be_x64_i32_fits(Dp)
+                end)) of
+                true -> [
+                    148,
+                    D,
+                    D,
+                    S,
+                    0,
+                    case (Op0 =:= 11) of
+                        true -> al_nth(2, O0);
+                        false -> al_wrap((0 - al_nth(2, O0)))
+                    end
+                ];
+                false -> case ((Op0 =:= 14) andalso
+                    (al_nth(2, O0) =:= D) andalso
+                    ((al_nth(1, O0) =:= D) orelse al_truthy(DDead)) andalso
+                    (not (al_nth(1, O0) =:= 4)) andalso
+                    (not (al_nth(1, O0) =:= 5)) andalso
+                    al_truthy(xa_be_x64_i32_fits(al_nth(3, O0)))) of
+                    true -> [148, al_nth(1, O0), D, S, 0, al_nth(3, O0)];
+                    false -> case (((Op0 =:= 2) orelse (Op0 =:= 38)) andalso
+                        (al_nth(2, O0) =:= D) andalso
+                        ((al_nth(1, O0) =:= D) orelse al_truthy(DDead)) andalso
+                        al_truthy(xa_be_x64_i32_fits(al_nth(3, O0)))) of
+                        true -> Nop = case (Op0 =:= 2) of
+                            true -> 187;
+                            false -> 40
+                        end,
+                        Dp_1 = al_nth(3, O0),
+                        case (Dp_1 =:= 0) of
+                            true -> [Nop, al_nth(1, O0), D, S];
+                            false -> [Nop, al_nth(1, O0), D, S, Dp_1]
+                        end;
+                        false -> case (((Op0 =:= 3) orelse (Op0 =:= 39)) andalso
+                            (al_nth(1, O0) =:= D) andalso
+                            al_truthy(DDead) andalso
+                            (not (al_nth(3, O0) =:= D)) andalso
+                            al_truthy(xa_be_x64_i32_fits(al_nth(2, O0)))) of
+                            true -> Nop_1 = case (Op0 =:= 3) of
+                                true -> 188;
+                                false -> 41
+                            end,
+                            Dp_2 = al_nth(2, O0),
+                            case (Dp_2 =:= 0) of
+                                true -> [Nop_1, D, S, al_nth(3, O0)];
+                                false -> [Nop_1, D, S, al_nth(3, O0), Dp_2]
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op.
+xa_be_x64_lv_fold_shl_add(A, K, O0, L0) ->
+    case ((not is_number(K)) orelse
+        (K < 1) orelse
+        (K > 3) orelse
+        (A =:= 4) orelse
+        (A =:= 5) orelse
+        (not ((L0 band 65536) =:= 0))) of
+        true -> nil;
+        false ->
+            Op0 = al_car(O0),
+            Ad = ((L0 band al_wrap((1 bsl (A band 63)))) =:= 0),
+            case (Op0 =:= 23) of
+                true -> D = al_nth(1, O0),
+                B = al_nth(2, O0),
+                case ((D =:= 4) orelse (D =:= 5) orelse (B =:= 4) orelse (B =:= 5) orelse (D =:= B)) of
+                    true -> nil;
+                    false -> case (D =:= A) of
+                        true -> [148, A, B, A, K, 0];
+                        false -> case ((B =:= A) andalso al_truthy(Ad)) of
+                            true -> [148, D, D, A, K, 0];
+                            false -> nil
+                        end
+                    end
+                end;
+                false -> case ((Op0 =:= 148) andalso
+                    (al_nth(4, O0) =:= 0) andalso
+                    ((al_nth(1, O0) =:= A) orelse al_truthy(Ad))) of
+                    true -> B_1 = al_nth(2, O0),
+                    Ix = al_nth(3, O0),
+                    Other = case ((Ix =:= A) andalso (not (B_1 =:= A))) of
+                        true -> B_1;
+                        false -> case ((B_1 =:= A) andalso (not (Ix =:= A))) of
+                            true -> Ix;
+                            false -> -1
+                        end
+                    end,
+                    case ((Other < 0) orelse (Other =:= 5)) of
+                        true -> nil;
+                        false -> [148, al_nth(1, O0), Other, A, K, al_nth(5, O0)]
+                    end;
+                    false -> case ((K =:= 3) andalso (Op0 =:= 187) andalso ((al_nth(1, O0) =:= A) orelse al_truthy(Ad))) of
+                        true -> B_2 = al_nth(2, O0),
+                        Ix_1 = al_nth(3, O0),
+                        Dp = xa_idx_disp(O0),
+                        Other_1 = case ((Ix_1 =:= A) andalso (not (B_2 =:= A))) of
+                            true -> B_2;
+                            false -> case ((B_2 =:= A) andalso (not (Ix_1 =:= A))) of
+                                true -> Ix_1;
+                                false -> -1
+                            end
+                        end,
+                        case ((Other_1 < 0) orelse (Other_1 =:= 5)) of
+                            true -> nil;
+                            false -> case (Dp =:= 0) of
+                                true -> [44, al_nth(1, O0), Other_1, A];
+                                false -> [44, al_nth(1, O0), Other_1, A, Dp]
+                            end
+                        end;
+                        false -> case ((K =:= 3) andalso (Op0 =:= 188) andalso al_truthy(Ad) andalso (not (al_nth(3, O0) =:= A))) of
+                            true -> B_3 = al_nth(1, O0),
+                            Ix_2 = al_nth(2, O0),
+                            Dp_1 = xa_idx_disp(O0),
+                            Other_2 = case ((Ix_2 =:= A) andalso (not (B_3 =:= A))) of
+                                true -> B_3;
+                                false -> case ((B_3 =:= A) andalso (not (Ix_2 =:= A))) of
+                                    true -> Ix_2;
+                                    false -> -1
+                                end
+                            end,
+                            case ((Other_2 < 0) orelse (Other_2 =:= 5)) of
+                                true -> nil;
+                                false -> case (Dp_1 =:= 0) of
+                                    true -> [45, Other_2, A, al_nth(3, O0)];
+                                    false -> [45, Other_2, A, al_nth(3, O0), Dp_1]
+                                end
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Fold `(148 d b idx sc disp1)` into a directly following displacement add/lea or matching-scale SIB load/store.
+xa_be_x64_lv_fold_leasib(Ins, O0, L0) ->
+    D = al_nth(1, Ins),
+    B = al_nth(2, Ins),
+    Ix = al_nth(3, Ins),
+    Sc = al_nth(4, Ins),
+    Dp1 = al_nth(5, Ins),
+    Op0 = al_car(O0),
+    DDead = ((L0 band al_wrap((1 bsl (D band 63)))) =:= 0),
+    case ((B =:= 5) orelse (Ix =:= 4) orelse (Ix =:= 5)) of
+        true -> nil;
+        false -> case (((Op0 =:= 11) orelse (Op0 =:= 12)) andalso
+            (al_nth(1, O0) =:= D) andalso
+            ((L0 band 65536) =:= 0)) of
+            true -> Sum = (Dp1 + case (Op0 =:= 11) of
+    true -> al_nth(2, O0);
+    false -> al_wrap((0 - al_nth(2, O0)))
+end),
+            case al_truthy(xa_be_x64_i32_fits(Sum)) of
+                true -> [148, D, B, Ix, Sc, Sum];
+                false -> nil
+            end;
+            false -> case ((Op0 =:= 14) andalso
+                (al_nth(2, O0) =:= D) andalso
+                ((al_nth(1, O0) =:= D) orelse al_truthy(DDead)) andalso
+                (not (al_nth(1, O0) =:= 4)) andalso
+                (not (al_nth(1, O0) =:= 5)) andalso
+                al_truthy(xa_be_x64_i32_fits((Dp1 + al_nth(3, O0))))) of
+                true -> [148, al_nth(1, O0), B, Ix, Sc, (Dp1 + al_nth(3, O0))];
+                false -> case (((Op0 =:= 2) orelse (Op0 =:= 38) orelse (Op0 =:= 135)) andalso
+                    (al_nth(2, O0) =:= D) andalso
+                    ((al_nth(1, O0) =:= D) orelse al_truthy(DDead)) andalso
+                    al_truthy(xa_be_x64_i32_fits((Dp1 + al_nth(3, O0))))) of
+                    true -> Sum_1 = (Dp1 + al_nth(3, O0)),
+                    Nop = case ((Op0 =:= 2) andalso (Sc =:= 3)) of
+                        true -> 44;
+                        false -> case ((Op0 =:= 2) andalso (Sc =:= 0)) of
+                            true -> 187;
+                            false -> case ((Op0 =:= 38) andalso (Sc =:= 0)) of
+                                true -> 40;
+                                false -> case ((Op0 =:= 135) andalso (Sc =:= 2)) of
+                                    true -> 42;
+                                    false -> 0
+                                end
+                            end
+                        end
+                    end,
+                    case (Nop =:= 0) of
+                        true -> nil;
+                        false -> case (Sum_1 =:= 0) of
+                            true -> [Nop, al_nth(1, O0), B, Ix];
+                            false -> [Nop, al_nth(1, O0), B, Ix, Sum_1]
+                        end
+                    end;
+                    false -> case (((Op0 =:= 3) orelse (Op0 =:= 39) orelse (Op0 =:= 136)) andalso
+                        (al_nth(1, O0) =:= D) andalso
+                        al_truthy(DDead) andalso
+                        (not (al_nth(3, O0) =:= D)) andalso
+                        al_truthy(xa_be_x64_i32_fits((Dp1 + al_nth(2, O0))))) of
+                        true -> Sum_2 = (Dp1 + al_nth(2, O0)),
+                        Nop_1 = case ((Op0 =:= 3) andalso (Sc =:= 3)) of
+                            true -> 45;
+                            false -> case ((Op0 =:= 3) andalso (Sc =:= 0)) of
+                                true -> 188;
+                                false -> case ((Op0 =:= 39) andalso (Sc =:= 0)) of
+                                    true -> 41;
+                                    false -> case ((Op0 =:= 136) andalso (Sc =:= 2)) of
+                                        true -> 43;
+                                        false -> 0
+                                    end
+                                end
+                            end
+                        end,
+                        case (Nop_1 =:= 0) of
+                            true -> nil;
+                            false -> case (Sum_2 =:= 0) of
+                                true -> [Nop_1, B, Ix, al_nth(3, O0)];
+                                false -> [Nop_1, B, Ix, al_nth(3, O0), Sum_2]
+                            end
+                        end;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Match 1..2 consecutive integer `jcc` ops whose targets keep `r` dead for `shl`+`cmp` chain elision.
+% local
+xa_be_x64_lv_shl_cmp_jccs(R, Xs, Ls, LblToBid, LiveInM, Jn, Acc) ->
+    case ((Jn > 0) andalso
+        (is_list(Xs) andalso Xs =/= []) andalso
+        al_truthy(begin
+            X = al_car(Xs),
+            case ((al_car(X) =:= 5) orelse (al_car(X) =:= 6)) of
+                true ->
+                    case al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, X))) of
+                        true ->
+                            begin
+                                Tin = xa_be_x64_lv_tgt_in(al_nth(2, X), LblToBid, LiveInM),
+                                ((Tin >= 0) andalso ((Tin band al_wrap((1 bsl (R band 63)))) =:= 0))
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end)) of
+        true ->
+            xa_be_x64_lv_shl_cmp_jccs(
+                R,
+                al_cdr(Xs),
+                al_cdr(Ls),
+                LblToBid,
+                LiveInM,
+                al_wrap((Jn - 1)),
+                al_cons(al_car(Xs), Acc)
+            );
+        false -> [Acc, Xs, Ls]
+    end.
+
+%% Match 1..8 `(10 r K_i)` + `jcc` comparisons right after zero-extended load + `shl r, k` (k in 1..3) with `r` dead at
+%% every exit, returning `(list rev-rewritten live-after tail-out tail-lives)` or nil.
+xa_be_x64_lv_shl_cmp_chain(R, K, Mask, Xs, Ls, LblToBid, LiveInM, N, Acc) ->
+    case ((N =< 0) orelse (Xs =:= nil orelse Xs =:= [])) of
+        true -> nil;
+        false ->
+            X = al_car(Xs),
+            Lx = al_car(Ls),
+            case ((al_car(X) =:= 10) andalso
+                (al_nth(1, X) =:= R) andalso
+                al_truthy(begin
+                    Imm = al_nth(2, X),
+                    (is_number(Imm) andalso (Imm >= 0) andalso ((Imm band Mask) =:= 0))
+                end)) of
+                true ->
+                    Ncmp = [10, R, (al_nth(2, X) bsr (K band 63))],
+                    case ((Lx band al_wrap((1 bsl (R band 63)))) =:= 0) of
+                        true ->
+                            case (al_null(al_cdr(Xs)) orelse
+                                (not ((al_car(al_car(al_cdr(Xs))) =:= 5) orelse (al_car(al_car(al_cdr(Xs))) =:= 6))) orelse
+                                al_truthy(xa_be_x64_invertible_cc_p(al_nth(1, al_car(al_cdr(Xs)))))) of
+                                true -> [al_cons(Ncmp, Acc), Lx, al_cdr(Xs), al_cdr(Ls)];
+                                false -> nil
+                            end;
+                        false ->
+                            Jr = xa_be_x64_lv_shl_cmp_jccs(R, al_cdr(Xs), al_cdr(Ls), LblToBid, LiveInM, 2, al_cons(Ncmp, Acc)),
+                            case (al_nth(1, Jr) =:= al_cdr(Xs)) of
+                                true -> nil;
+                                false ->
+                                    xa_be_x64_lv_shl_cmp_chain(
+                                        R,
+                                        K,
+                                        Mask,
+                                        al_nth(1, Jr),
+                                        al_nth(2, Jr),
+                                        LblToBid,
+                                        LiveInM,
+                                        al_wrap((N - 1)),
+                                        al_nth(0, Jr)
+                                    )
+                            end
+                    end;
+                false -> nil
+            end
     end.
 
 %% Alien semantics helpers

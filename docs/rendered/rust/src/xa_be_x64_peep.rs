@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -19,7 +19,7 @@ fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); l
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
+/// Lookup integer key `k` in peephole alist `al`, returning its cdr or nil.
 pub fn xa_be_x64_peep_al_get(k: Val, al: Val) -> Val {
     if al.is_none() {
         None
@@ -47,11 +47,7 @@ pub fn xa_be_x64_peep_al_del_copy_loop(r: Val, al: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(al);
-        if ((head(p) == r) || (tail(p) == r)) {
-            xa_be_x64_peep_al_del_copy_loop(r, tail(al), acc)
-        } else {
-            xa_be_x64_peep_al_del_copy_loop(r, tail(al), cons(p, acc))
-        }
+        xa_be_x64_peep_al_del_copy_loop(r, tail(al), (if ((head(p) == r) || (tail(p) == r)) { acc } else { cons(p, acc) }))
     }
 }
 
@@ -81,11 +77,7 @@ pub fn xa_be_x64_peep_al_del_and_loop(r: Val, al: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(al);
-        if ((head(p) == r) || (head(tail(p)) == r)) {
-            xa_be_x64_peep_al_del_and_loop(r, tail(al), acc)
-        } else {
-            xa_be_x64_peep_al_del_and_loop(r, tail(al), cons(p, acc))
-        }
+        xa_be_x64_peep_al_del_and_loop(r, tail(al), (if ((head(p) == r) || (head(tail(p)) == r)) { acc } else { cons(p, acc) }))
     }
 }
 
@@ -115,11 +107,7 @@ pub fn xa_be_x64_peep_al_del_slot_reg_loop(r: Val, al: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(al);
-        if (tail(p) == r) {
-            xa_be_x64_peep_al_del_slot_reg_loop(r, tail(al), acc)
-        } else {
-            xa_be_x64_peep_al_del_slot_reg_loop(r, tail(al), cons(p, acc))
-        }
+        xa_be_x64_peep_al_del_slot_reg_loop(r, tail(al), (if (tail(p) == r) { acc } else { cons(p, acc) }))
     }
 }
 
@@ -149,11 +137,7 @@ pub fn xa_be_x64_peep_al_del_slot_off_loop(off: Val, al: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(al);
-        if (head(p) == off) {
-            xa_be_x64_peep_al_del_slot_off_loop(off, tail(al), acc)
-        } else {
-            xa_be_x64_peep_al_del_slot_off_loop(off, tail(al), cons(p, acc))
-        }
+        xa_be_x64_peep_al_del_slot_off_loop(off, tail(al), (if (head(p) == off) { acc } else { cons(p, acc) }))
     }
 }
 
@@ -581,14 +565,14 @@ pub fn xa_be_x64_peep_base_flags_on_def(lf: Val, d: Val) -> Val {
     if (lf.is_none() || al_eq(head(lf), sym("logic"))) {
         None
     } else {
-        let tag = head(lf);
-        if (al_eq(tag, sym("cmp-ri")) || al_eq(tag, sym("test-ri"))) {
+        let __xar_case_k = head(lf);
+        if __xar_case_k == sym("cmp-ri") || __xar_case_k == sym("test-ri") {
             if (nth(1, lf) == d) {
                 None
             } else {
                 lf
             }
-        } else if (al_eq(tag, sym("cmp-rr")) || al_eq(tag, sym("test-rr"))) {
+        } else if __xar_case_k == sym("cmp-rr") || __xar_case_k == sym("test-rr") {
             if ((nth(1, lf) == d) || (nth(2, lf) == d)) {
                 None
             } else {
@@ -631,96 +615,110 @@ pub fn xa_be_x64_peep_const_set(r: Val, v: Val, const_m: Val) -> Val {
 
 /// Statically evaluate `(5 cc tgt)` against `last-flags` and `const-m`; returns `'taken`, `'not-taken`, or nil.
 pub fn xa_be_x64_peep_static_jcc(cc: Val, last_flags: Val, const_m: Val) -> Val {
-    if (last_flags.is_none() || const_m.is_none()) {
+    let lf = (if (last_flags.is_none() || const_m.is_none()) { None } else { (if al_eq(head(last_flags), sym("setcc")) { nth(1, last_flags) } else { last_flags }) });
+    if lf.is_none() {
         None
     } else {
-        let lf = (if al_eq(head(last_flags), sym("setcc")) { nth(1, last_flags) } else { last_flags });
-        if lf.is_none() {
-            None
-        } else {
-            let tag = head(lf);
-            if ((al_eq(tag, sym("test-rr")) && (nth(1, lf) == nth(2, lf))) || al_eq(tag, sym("logic"))) {
-                let r = (if al_eq(tag, sym("logic")) { tail(lf) } else { nth(1, lf) });
-                let k = xa_be_x64_peep_al_get(r, const_m);
-                if k.is_none() {
-                    None
-                } else if (k == 0) {
-                    if (cc == "e") {
+        let tag = head(lf);
+        if ((al_eq(tag, sym("test-rr")) && (nth(1, lf) == nth(2, lf))) || al_eq(tag, sym("logic"))) {
+            let k = xa_be_x64_peep_al_get((if al_eq(tag, sym("logic")) { tail(lf) } else { nth(1, lf) }), const_m);
+            if k.is_none() {
+                None
+            } else if (k == 0) {
+                match cc {
+                    "e" => {
                         sym("taken")
-                    } else if (cc == "ne") {
+                    }
+                    "ne" => {
                         sym("not-taken")
-                    } else {
+                    }
+                    _ => {
                         None
                     }
-                } else if (al_eq(k, sym("nz")) || (numberp(k) && (!(k == 0)))) {
-                    if (cc == "e") {
-                        sym("not-taken")
-                    } else if (cc == "ne") {
-                        sym("taken")
-                    } else {
-                        None
-                    }
-                } else {
-                    None
                 }
-            } else if al_eq(tag, sym("cmp-ri")) {
-                let r = nth(1, lf);
-                let imm = nth(2, lf);
-                let k = xa_be_x64_peep_al_get(r, const_m);
-                if (al_eq(k, sym("nz")) && (imm == 0)) {
-                    if (cc == "e") {
+            } else if (al_eq(k, sym("nz")) || (numberp(k) && (!(k == 0)))) {
+                match cc {
+                    "e" => {
                         sym("not-taken")
-                    } else if (cc == "ne") {
+                    }
+                    "ne" => {
                         sym("taken")
-                    } else {
+                    }
+                    _ => {
                         None
                     }
-                } else if (numberp(k) && al_truthy(&(xa_be_x64_i32_fits(k))) && al_truthy(&(xa_be_x64_i32_fits(imm)))) {
-                    if (cc == "e") {
+                }
+            } else {
+                None
+            }
+        } else if al_eq(tag, sym("cmp-ri")) {
+            let imm = nth(2, lf);
+            let k = xa_be_x64_peep_al_get(nth(1, lf), const_m);
+            if (al_eq(k, sym("nz")) && (imm == 0)) {
+                match cc {
+                    "e" => {
+                        sym("not-taken")
+                    }
+                    "ne" => {
+                        sym("taken")
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            } else if (numberp(k) && al_truthy(&(xa_be_x64_i32_fits(k))) && al_truthy(&(xa_be_x64_i32_fits(imm)))) {
+                match cc {
+                    "e" => {
                         if (k == imm) {
                             sym("taken")
                         } else {
                             sym("not-taken")
                         }
-                    } else if (cc == "ne") {
+                    }
+                    "ne" => {
                         if (k == imm) {
                             sym("not-taken")
                         } else {
                             sym("taken")
                         }
-                    } else if (cc == "l") {
+                    }
+                    "l" => {
                         if (k < imm) {
                             sym("taken")
                         } else {
                             sym("not-taken")
                         }
-                    } else if (cc == "le") {
+                    }
+                    "le" => {
                         if (k <= imm) {
                             sym("taken")
                         } else {
                             sym("not-taken")
                         }
-                    } else if (cc == "g") {
+                    }
+                    "g" => {
                         if (k > imm) {
                             sym("taken")
                         } else {
                             sym("not-taken")
                         }
-                    } else if (cc == "ge") {
+                    }
+                    "ge" => {
                         if (k >= imm) {
                             sym("taken")
                         } else {
                             sym("not-taken")
                         }
-                    } else {
+                    }
+                    _ => {
                         None
                     }
-                } else {
-                    None
                 }
             } else {
                 None
             }
+        } else {
+            None
         }
     }
 }
@@ -1112,11 +1110,7 @@ pub fn xa_be_x64_peep_al_del_const_loop(r: Val, al: Val, acc: Val) -> Val {
         acc
     } else {
         let p = head(al);
-        if (head(p) == r) {
-            xa_be_x64_peep_al_del_const_loop(r, tail(al), acc)
-        } else {
-            xa_be_x64_peep_al_del_const_loop(r, tail(al), cons(p, acc))
-        }
+        xa_be_x64_peep_al_del_const_loop(r, tail(al), (if (head(p) == r) { acc } else { cons(p, acc) }))
     }
 }
 
@@ -1226,14 +1220,13 @@ pub fn xa_be_x64_peep_fold_leasib_load(ins: Val, ins1: Val) -> Val {
     let base = nth(2, ins);
     let idx = nth(3, ins);
     let sc = nth(4, ins);
-    let disp = nth(5, ins);
     let op1 = head(ins1);
     let sop = (if ((op1 == 2) && (sc == 3)) { 44 } else { (if ((op1 == 2) && (sc == 0)) { 187 } else { (if ((op1 == 135) && (sc == 2)) { 42 } else { (if ((op1 == 38) && (sc == 0)) { 40 } else { 0 }) }) }) });
     if ((!(sop == 0)) &&
         (nth(1, ins1) == r) &&
         (nth(2, ins1) == r) &&
         al_truthy(&(xa_be_x64_sib_regs_ok_p(base, idx)))) {
-        let sum_2 = (disp + nth(3, ins1));
+        let sum_2 = (nth(5, ins) + nth(3, ins1));
         if (al_truthy(&(xa_be_x64_i32_fits(sum_2))) && (!(((base == 5) || (idx == 5)) && (sum_2 < 0)))) {
             if (sum_2 == 0) {
                 vec![sop, r, base, idx]
@@ -5207,6 +5200,234 @@ pub fn xa_be_x64_framed_raw_opt(ir: Val, allow_p: Val) -> Val {
         let ix = xa_be_x64_sp_index_ir(ir4, 0, HashMap::new(), None);
         let lt4 = xa_be_x64_pp_lbl_tails(ir4, HashMap::new());
         xa_be_x64_sp_post_polish(head(ix), 0, head(ix).len(), tail(ix), lt4, bad4, None)
+    }
+}
+
+/// Fold `(23 d s)` (`add d, s`) into a directly following `[d+disp]` load or store as a scale-1 SIB op when `d` and flags die.
+pub fn xa_be_x64_lv_fold_add_sib(d: Val, s: Val, o0: Val, l0: Val) -> Val {
+    if ((d == 4) || (d == 5) || (s == 4) || (s == 5) || (!((l0 & 65536) == 0))) {
+        None
+    } else {
+        let op0 = head(o0);
+        let d_dead = ((l0 & al_wrap((1 << (d & 63)))) == 0);
+        if (((op0 == 11) || (op0 == 12)) &&
+            (nth(1, o0) == d) &&
+            al_truthy(&({
+                let dp = (if (op0 == 11) { nth(2, o0) } else { al_wrap((0 - nth(2, o0))) });
+                xa_be_x64_i32_fits(dp)
+            }))) {
+            vec![148, d, d, s, 0, (if (op0 == 11) { nth(2, o0) } else { al_wrap((0 - nth(2, o0))) })]
+        } else if ((op0 == 14) &&
+            (nth(2, o0) == d) &&
+            ((nth(1, o0) == d) || al_truthy(&(d_dead))) &&
+            (!(nth(1, o0) == 4)) &&
+            (!(nth(1, o0) == 5)) &&
+            al_truthy(&(xa_be_x64_i32_fits(nth(3, o0))))) {
+            vec![148, nth(1, o0), d, s, 0, nth(3, o0)]
+        } else if (((op0 == 2) || (op0 == 38)) &&
+            (nth(2, o0) == d) &&
+            ((nth(1, o0) == d) || al_truthy(&(d_dead))) &&
+            al_truthy(&(xa_be_x64_i32_fits(nth(3, o0))))) {
+            let nop = (if (op0 == 2) { 187 } else { 40 });
+            let dp = nth(3, o0);
+            if (dp == 0) {
+                vec![nop, nth(1, o0), d, s]
+            } else {
+                vec![nop, nth(1, o0), d, s, dp]
+            }
+        } else if (((op0 == 3) || (op0 == 39)) &&
+            (nth(1, o0) == d) &&
+            al_truthy(&(d_dead)) &&
+            (!(nth(3, o0) == d)) &&
+            al_truthy(&(xa_be_x64_i32_fits(nth(2, o0))))) {
+            let nop = (if (op0 == 3) { 188 } else { 41 });
+            let dp = nth(2, o0);
+            if (dp == 0) {
+                vec![nop, d, s, nth(3, o0)]
+            } else {
+                vec![nop, d, s, nth(3, o0), dp]
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op.
+pub fn xa_be_x64_lv_fold_shl_add(a: Val, k: Val, o0: Val, l0: Val) -> Val {
+    if ((!numberp(k)) || (k < 1) || (k > 3) || (a == 4) || (a == 5) || (!((l0 & 65536) == 0))) {
+        None
+    } else {
+        let op0 = head(o0);
+        let ad = ((l0 & al_wrap((1 << (a & 63)))) == 0);
+        if (op0 == 23) {
+            let d = nth(1, o0);
+            let b = nth(2, o0);
+            if ((d == 4) || (d == 5) || (b == 4) || (b == 5) || (d == b)) {
+                None
+            } else if (d == a) {
+                vec![148, a, b, a, k, 0]
+            } else if ((b == a) && al_truthy(&(ad))) {
+                vec![148, d, d, a, k, 0]
+            } else {
+                None
+            }
+        } else if ((op0 == 148) && (nth(4, o0) == 0) && ((nth(1, o0) == a) || al_truthy(&(ad)))) {
+            let b = nth(2, o0);
+            let ix = nth(3, o0);
+            let other = (if ((ix == a) && (!(b == a))) { b } else { (if ((b == a) && (!(ix == a))) { ix } else { -1 }) });
+            if ((other < 0) || (other == 5)) {
+                None
+            } else {
+                vec![148, nth(1, o0), other, a, k, nth(5, o0)]
+            }
+        } else if ((k == 3) && (op0 == 187) && ((nth(1, o0) == a) || al_truthy(&(ad)))) {
+            let b = nth(2, o0);
+            let ix = nth(3, o0);
+            let dp = xa_idx_disp(o0);
+            let other = (if ((ix == a) && (!(b == a))) { b } else { (if ((b == a) && (!(ix == a))) { ix } else { -1 }) });
+            if ((other < 0) || (other == 5)) {
+                None
+            } else if (dp == 0) {
+                vec![44, nth(1, o0), other, a]
+            } else {
+                vec![44, nth(1, o0), other, a, dp]
+            }
+        } else if ((k == 3) && (op0 == 188) && al_truthy(&(ad)) && (!(nth(3, o0) == a))) {
+            let b = nth(1, o0);
+            let ix = nth(2, o0);
+            let dp = xa_idx_disp(o0);
+            let other = (if ((ix == a) && (!(b == a))) { b } else { (if ((b == a) && (!(ix == a))) { ix } else { -1 }) });
+            if ((other < 0) || (other == 5)) {
+                None
+            } else if (dp == 0) {
+                vec![45, other, a, nth(3, o0)]
+            } else {
+                vec![45, other, a, nth(3, o0), dp]
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Fold `(148 d b idx sc disp1)` into a directly following displacement add/lea or matching-scale SIB load/store.
+pub fn xa_be_x64_lv_fold_leasib(ins: Val, o0: Val, l0: Val) -> Val {
+    let d = nth(1, ins);
+    let b = nth(2, ins);
+    let ix = nth(3, ins);
+    let sc = nth(4, ins);
+    let dp1 = nth(5, ins);
+    let op0 = head(o0);
+    let d_dead = ((l0 & al_wrap((1 << (d & 63)))) == 0);
+    if ((b == 5) || (ix == 4) || (ix == 5)) {
+        None
+    } else if (((op0 == 11) || (op0 == 12)) && (nth(1, o0) == d) && ((l0 & 65536) == 0)) {
+        let sum_2 = (dp1 + (if (op0 == 11) { nth(2, o0) } else { al_wrap((0 - nth(2, o0))) }));
+        if al_truthy(&(xa_be_x64_i32_fits(sum_2))) {
+            vec![148, d, b, ix, sc, sum_2]
+        } else {
+            None
+        }
+    } else if ((op0 == 14) &&
+        (nth(2, o0) == d) &&
+        ((nth(1, o0) == d) || al_truthy(&(d_dead))) &&
+        (!(nth(1, o0) == 4)) &&
+        (!(nth(1, o0) == 5)) &&
+        al_truthy(&(xa_be_x64_i32_fits((dp1 + nth(3, o0)))))) {
+        vec![148, nth(1, o0), b, ix, sc, (dp1 + nth(3, o0))]
+    } else if (((op0 == 2) || (op0 == 38) || (op0 == 135)) &&
+        (nth(2, o0) == d) &&
+        ((nth(1, o0) == d) || al_truthy(&(d_dead))) &&
+        al_truthy(&(xa_be_x64_i32_fits((dp1 + nth(3, o0)))))) {
+        let sum_2 = (dp1 + nth(3, o0));
+        let nop = (if ((op0 == 2) && (sc == 3)) { 44 } else { (if ((op0 == 2) && (sc == 0)) { 187 } else { (if ((op0 == 38) && (sc == 0)) { 40 } else { (if ((op0 == 135) && (sc == 2)) { 42 } else { 0 }) }) }) });
+        if (nop == 0) {
+            None
+        } else if (sum_2 == 0) {
+            vec![nop, nth(1, o0), b, ix]
+        } else {
+            vec![nop, nth(1, o0), b, ix, sum_2]
+        }
+    } else if (((op0 == 3) || (op0 == 39) || (op0 == 136)) &&
+        (nth(1, o0) == d) &&
+        al_truthy(&(d_dead)) &&
+        (!(nth(3, o0) == d)) &&
+        al_truthy(&(xa_be_x64_i32_fits((dp1 + nth(2, o0)))))) {
+        let sum_2 = (dp1 + nth(2, o0));
+        let nop = (if ((op0 == 3) && (sc == 3)) { 45 } else { (if ((op0 == 3) && (sc == 0)) { 188 } else { (if ((op0 == 39) && (sc == 0)) { 41 } else { (if ((op0 == 136) && (sc == 2)) { 43 } else { 0 }) }) }) });
+        if (nop == 0) {
+            None
+        } else if (sum_2 == 0) {
+            vec![nop, b, ix, nth(3, o0)]
+        } else {
+            vec![nop, b, ix, nth(3, o0), sum_2]
+        }
+    } else {
+        None
+    }
+}
+
+/// Match 1..2 consecutive integer `jcc` ops whose targets keep `r` dead for `shl`+`cmp` chain elision.
+// local
+fn xa_be_x64_lv_shl_cmp_jccs(r: Val, xs: Val, ls: Val, lbl_to_bid: Val, live_in_m: Val, jn: Val, acc: Val) -> Val {
+    if ((jn > 0) &&
+        pairp(xs) &&
+        al_truthy(&({
+            let x = head(xs);
+            if ((head(x) == 5) || (head(x) == 6)) {
+                if al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, x)))) {
+                    {
+                        let tin = xa_be_x64_lv_tgt_in(nth(2, x), lbl_to_bid, live_in_m);
+                        ((tin >= 0) && ((tin & al_wrap((1 << (r & 63)))) == 0))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }))) {
+        xa_be_x64_lv_shl_cmp_jccs(r, tail(xs), tail(ls), lbl_to_bid, live_in_m, al_wrap((jn - 1)), cons(head(xs), acc))
+    } else {
+        vec![acc, xs, ls]
+    }
+}
+
+/// Match 1..8 `(10 r K_i)` + `jcc` comparisons right after zero-extended load + `shl r, k` (k in 1..3) with `r` dead at
+/// every exit, returning `(list rev-rewritten live-after tail-out tail-lives)` or nil.
+pub fn xa_be_x64_lv_shl_cmp_chain(r: Val, k: Val, mask: Val, xs: Val, ls: Val, lbl_to_bid: Val, live_in_m: Val, n: Val, acc: Val) -> Val {
+    if ((n <= 0) || xs.is_none()) {
+        None
+    } else {
+        let x = head(xs);
+        let lx = head(ls);
+        if ((head(x) == 10) &&
+            (nth(1, x) == r) &&
+            al_truthy(&({
+                let imm = nth(2, x);
+                (numberp(imm) && ((imm >= 0) && ((imm & mask) == 0)))
+            }))) {
+            let ncmp = vec![10, r, (nth(2, x) >> (k & 63))];
+            if ((lx & al_wrap((1 << (r & 63)))) == 0) {
+                if (tail(xs).is_none() ||
+                    (!((head(head(tail(xs))) == 5) || (head(head(tail(xs))) == 6))) ||
+                    al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, head(tail(xs))))))) {
+                    vec![cons(ncmp, acc), lx, tail(xs), tail(ls)]
+                } else {
+                    None
+                }
+            } else {
+                let jr = xa_be_x64_lv_shl_cmp_jccs(r, tail(xs), tail(ls), lbl_to_bid, live_in_m, 2, cons(ncmp, acc));
+                if al_eq(nth(1, jr), tail(xs)) {
+                    None
+                } else {
+                    xa_be_x64_lv_shl_cmp_chain(r, k, mask, nth(1, jr), nth(2, jr), lbl_to_bid, live_in_m, al_wrap((n - 1)), nth(0, jr))
+                }
+            }
+        } else {
+            None
+        }
     }
 }
 
