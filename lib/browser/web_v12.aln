@@ -22,10 +22,10 @@
 
   (import raster_scan :as r)
   (import browser.verify_sec :as vs)
-  (import browser.legacy_html :as lh)
+  (import browser.legacy_parse :as lh)
   (import browser.web_style :as ws)
   (import browser.web_media_core :as wm)
-  (import browser.web_v16 :as w16)
+  (import browser.web_v16_sel :as w16)
 
   ;; Maximum number of Find-in-Page matches returned per query.
   (def FIND-MAX-MATCHES () -> i64 256)
@@ -63,17 +63,11 @@
           (t (skip-css-str s (fx+ i 1) n q))))))
 
   ;; True when `s[i, n)` starts with ASCII `@media` (case-insensitive) followed by whitespace, `(`, or `{`.
-  (def- at-media-here? ((s str) (i i64) (n i64)) -> bool
-    (and (fx<= (fx+ i 6) n)
-         (fx= (byte s i) 64)
-         (fx= (fxor (byte s (fx+ i 1)) 32) 109)
-         (fx= (fxor (byte s (fx+ i 2)) 32) 101)
-         (fx= (fxor (byte s (fx+ i 3)) 32) 100)
-         (fx= (fxor (byte s (fx+ i 4)) 32) 105)
-         (fx= (fxor (byte s (fx+ i 5)) 32) 97)
-         (or (fx= (fx+ i 6) n)
-             (let ((b6 (byte s (fx+ i 6))))
-               (or (ws/ws? b6) (fx= b6 40) (fx= b6 123))))))
+  (def- at-kw-here? ((s str) (i i64) (n i64) (kw str)) -> bool
+    (let ((kn (len kw)))
+      (and (fx<= (fx+ i kn) n) (equal (bytes-ascii-downcase (sub s i (fx+ i kn))) kw)
+           (or (fx= (fx+ i kn) n) (let ((c (byte s (fx+ i kn)))) (or (ws/ws? c) (fx= c 40) (fx= c 123)))))))
+  (def- at-media-here? ((s str) (i i64) (n i64)) -> bool (at-kw-here? s i n "@media"))
 
   ;; True when `s[i, n)` starts with ASCII `url(` (case-insensitive) not preceded by an identifier byte.
   (def- at-url-here? ((s str) (i i64) (n i64)) -> bool
@@ -178,166 +172,10 @@
           (t (skip-bad-at s (fx+ i 1) n pdepth bdepth seen-semi))))))
 
   ;; Evaluate an MQ4 range expression `(width < 600px)`, `(width >= 600px)`, etc. in 3-valued logic (1/0/-1).
-  (def- eval-media-range ((s str) (vw i64) (vh i64)) -> i64
-    (let* ((n (len s))
-           (lt (bytes-find-byte s 0 60))
-           (gt (bytes-find-byte s 0 62))
-           (op-i (cond ((and (fx>= lt 0) (fx>= gt 0)) (ws/imin lt gt)) ((fx>= lt 0) lt) (t gt))))
-      (if (fx<= op-i 0)
-        -1
-        (let* ((op-b (byte s op-i))
-               (has-eq (and (fx< (fx+ op-i 1) n) (fx= (byte s (fx+ op-i 1)) 61)))
-               (prop (ws/trim (sub s 0 op-i)))
-               (val (ws/trim (sub s (fx+ op-i (if has-eq 2 1)) n)))
-               (dim (cond ((equal prop "width") vw) ((equal prop "height") vh) (t -1))))
-          (if (fx< dim 0)
-            -1
-            (let ((px (ws/len-px val 16 dim)))
-              (cond
-                ((fx< px 0) -1)
-                ((and (fx= op-b 60) has-eq) (if (fx<= dim px) 1 0))
-                ((fx= op-b 60) (if (fx< dim px) 1 0))
-                (has-eq (if (fx>= dim px) 1 0))
-                (t (if (fx> dim px) 1 0)))))))))
-
-  ;; Evaluate one parenthesized media feature `(name: val)`, boolean feature, range, or `(not (...))` in CSS MQ4 3-valued logic:
-  ;; returns 1 (true), 0 (false), or -1 (unknown).
-  (def- eval-media-feature ((inner str) (vw i64) (vh i64) (dark bool) (nd i64)) -> i64
-    (let* ((s (ws/trim inner))
-           (n (len s)))
-      (if (and (fx< nd 4) (fx>= n 4) (equal (sub s 0 3) "not") (ws/ws? (byte s 3)))
-        (let* ((sub-s (ws/trim (sub s 3 n)))
-               (ts (scan-branch-terms sub-s 0 (len sub-s) nil)))
-          (if (or (null ts) (not (null (cdr ts))) (not (fx= (byte (car ts) 0) 40)))
-            -1
-            (let ((r (eval-branch-terms ts vw vh dark 1 nil (fx+ nd 1))))
-              (cond ((fx= r 1) 0) ((fx= r 0) 1) (t -1)))))
-        (let ((col (bytes-find-byte s 0 58)))
-          (if (fx< col 0)
-            (cond
-              ((equal s "monochrome") 0)
-              ((equal s "color") 1)
-              (t (eval-media-range s vw vh)))
-            (let ((prop (ws/trim (sub s 0 col)))
-                  (val (ws/trim (sub s (fx+ col 1) n))))
-              (cond
-                ((equal prop "min-width")
-                 (let ((px (ws/len-px val 16 vw))) (cond ((fx< px 0) -1) ((fx>= vw px) 1) (t 0))))
-                ((equal prop "max-width")
-                 (let ((px (ws/len-px val 16 vw))) (cond ((fx< px 0) -1) ((fx<= vw px) 1) (t 0))))
-                ((equal prop "min-height")
-                 (let ((px (ws/len-px val 16 vh))) (cond ((fx< px 0) -1) ((fx>= vh px) 1) (t 0))))
-                ((equal prop "max-height")
-                 (let ((px (ws/len-px val 16 vh))) (cond ((fx< px 0) -1) ((fx<= vh px) 1) (t 0))))
-                ((equal prop "prefers-color-scheme")
-                 (cond ((equal val "dark") (if dark 1 0)) ((equal val "light") (if dark 0 1)) (t -1)))
-                ((equal prop "orientation")
-                 (cond ((equal val "portrait") (if (fx>= vh vw) 1 0)) ((equal val "landscape") (if (fx> vw vh) 1 0)) (t -1)))
-                ((equal prop "hover")
-                 (cond ((equal val "hover") 1) ((equal val "none") 0) (t -1)))
-                ((equal prop "pointer")
-                 (cond ((equal val "fine") 1) ((or (equal val "coarse") (equal val "none")) 0) (t -1)))
-                (t -1))))))))
-
-  ;; Find matching `)` for `(` at `i - 1`, or -1 if unbalanced.
-  (def- find-paren-close ((s str) (i i64) (n i64) (depth i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 40) (find-paren-close s (fx+ i 1) n (fx+ depth 1)))
-          ((fx= b 41) (if (fx= depth 1) i (find-paren-close s (fx+ i 1) n (fx- depth 1))))
-          (t (find-paren-close s (fx+ i 1) n depth))))))
-
-  ;; Tokenize one media branch into conjunction atoms (parenthesized features and bare keywords), skipping `and`.
-  (def- scan-branch-terms ((s str) (i i64) (n i64) (acc (list str))) -> (? (list str))
-    (let ((a (ws/trim-l s i n)))
-      (cond
-        ((fx>= a n) (reverse acc))
-        ((fx= (byte s a) 40)
-         (let ((rp (find-paren-close s (fx+ a 1) n 1)))
-           (if (fx< rp 0)
-             nil
-             (scan-branch-terms s (fx+ rp 1) n (cons (sub s a (fx+ rp 1)) acc)))))
-        (t
-         (let ((e (scan-media-word-end s a n)))
-           (if (fx<= e a)
-             nil
-             (let ((w (sub s a e)))
-               (scan-branch-terms s e n (if (equal w "and") acc (cons w acc))))))))))
-
-  ;; End of bare media keyword token (stops at whitespace or `(`).
-  (def- scan-media-word-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (or (ws/ws? b) (fx= b 40) (fx= b 41)) i (scan-media-word-end s (fx+ i 1) n)))))
-
-  ;; Evaluate all conjunction terms of a single media query branch in CSS MQ4 3-valued Kleene logic
-  ;; (1 = true, 0 = false, -1 = unknown): `false and unknown` = `false`, `true and unknown` = `unknown`.
-  ;; A leading bare word is the `<media-type>`: unknown and deprecated types never match (MQ4 2.3), so they are false,
-  ;; not unknown; any later bare word is unknown.
-  (def- eval-branch-terms ((ts (list str)) (vw i64) (vh i64) (dark bool) (acc i64) (first bool) (nd i64)) -> i64
-    (if (null ts)
-      acc
-      (let* ((tk (car ts)) (tn (len tk))
-             (tv (cond
-                   ((and (fx>= tn 2) (fx= (byte tk 0) 40) (fx= (byte tk (fx- tn 1)) 41))
-                    (eval-media-feature (sub tk 1 (fx- tn 1)) vw vh dark nd))
-                   ((or (equal tk "screen") (equal tk "all")) 1)
-                   ((or (equal tk "print") (equal tk "speech")) 0)
-                   ((and first (not (or (equal tk "or") (equal tk "not") (equal tk "only") (equal tk "layer")))) 0)
-                   (t -1))))
-        (cond
-          ((fx= tv 0) 0)
-          ((fx< tv 0) (eval-branch-terms (cdr ts) vw vh dark -1 nil nd))
-          (t (eval-branch-terms (cdr ts) vw vh dark acc nil nd))))))
-
-  ;; Evaluate one comma-separated branch of a `@media` query list (supports leading `not` / `only`; empty or unknown fails closed).
-  (def- eval-media-branch ((raw str) (vw i64) (vh i64) (dark bool)) -> bool
-    (let* ((s0 (bytes-ascii-downcase (ws/trim raw))) (n0 (len s0)))
-      (if (fx= n0 0)
-        nil
-        (let* ((neg? (and (fx>= n0 4) (equal (sub s0 0 3) "not") (or (ws/ws? (byte s0 3)) (fx= (byte s0 3) 40))))
-               (s1 (if neg? (ws/trim (sub s0 3 n0)) s0))
-               (s2 (if (and (fx>= (len s1) 5) (equal (sub s1 0 4) "only") (ws/ws? (byte s1 4)))
-                     (ws/trim (sub s1 4 (len s1))) s1))
-               (ts (scan-branch-terms s2 0 (len s2) nil)))
-          (if (or (null ts) (and (null (cdr ts)) (equal (car ts) "")))
-            nil
-            (let ((res (eval-branch-terms ts vw vh dark 1 t 0)))
-              (if neg? (fx= res 0) (fx= res 1))))))))
-
-  ;; Split a `@media` query list on top-level commas (outside parentheses).
-  (def- split-media-commas ((s str) (i i64) (start i64) (n i64) (pdepth i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (reverse (cons (sub s start n) acc))
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 40) (split-media-commas s (fx+ i 1) start n (fx+ pdepth 1) acc))
-          ((fx= b 41) (split-media-commas s (fx+ i 1) start n (if (fx> pdepth 0) (fx- pdepth 1) 0) acc))
-          ((and (fx= pdepth 0) (fx= b 44))
-           (split-media-commas s (fx+ i 1) (fx+ i 1) n 0 (cons (sub s start i) acc)))
-          (t (split-media-commas s (fx+ i 1) start n pdepth acc))))))
-
-  ;; True when any comma-separated media branch matches `(vw, vh, dark)`.
-  (def- any-media-branch? ((bs (list str)) (vw i64) (vh i64) (dark bool)) -> bool
-    (cond
-      ((null bs) nil)
-      ((eval-media-branch (car bs) vw vh dark) t)
-      (t (any-media-branch? (cdr bs) vw vh dark))))
-
-  ;; Evaluate a `@media` query string against pre-validated viewport `(vw1, vh1, dark)`, avoiding comma-split allocation when absent.
+  ;; Evaluate `@media` condition via canonical browser.web_v16_sel/v16-media-query-matches? (eliminates duplicate parser).
   (def- eval-media-query-checked? ((query str) (vw1 i64) (vh1 i64) (dark bool)) -> bool
-    (let* ((qc (if (fx>= (string-find query "/*" 0) 0)
-                 (strbuf-to-str (strip-css-comments-go query 0 (len query) (strbuf-new (len query))))
-                 query))
-           (q (ws/trim qc))
-           (qn (len q)))
-      (cond
-        ((fx= qn 0) t)
-        ((fx< (bytes-find-byte q 0 44) 0) (eval-media-branch q vw1 vh1 dark))
-        (t (any-media-branch? (split-media-commas q 0 0 qn 0 nil) vw1 vh1 dark)))))
+    (let ((qc (if (fx>= (string-find query "/*" 0) 0) (strbuf-to-str (strip-css-comments-go query 0 (len query) (strbuf-new (len query)))) query)))
+      (w16/v16-media-query-matches-wh? qc vw1 vh1 (if dark 1 0))))
 
   ;; Evaluate a CSS `@media` query list string against viewport `(vw, vh)` and `dark` color-scheme flag.
   ;; Strips CSS comments and guards viewport dimensions via Lean-verified `vs/sec-media-scroll-ok` before evaluation.
@@ -350,11 +188,7 @@
       (eval-media-query-checked? query vw1 vh1 dark)))
 
   ;; True when s[i, n) begins with `@supports` followed by whitespace or `(`.
-  (def- at-supports-here? ((s str) (i i64) (n i64)) -> bool
-    (and (fx<= (fx+ i 9) n)
-         (equal (bytes-ascii-downcase (sub s i (fx+ i 9))) "@supports")
-         (or (fx= (fx+ i 9) n)
-             (let ((c (byte s (fx+ i 9)))) (or (ws/ws? c) (fx= c 40))))))
+  (def- at-supports-here? ((s str) (i i64) (n i64)) -> bool (at-kw-here? s i n "@supports"))
 
   ;; Linear `@media` + `@supports` pre-pass loop: bulk-copies literal CSS slices and unwraps/strips blocks cleanly.
   (def- eval-media-go ((s str) (i i64) (n i64) (st i64) (vw i64) (vh i64) (dark bool) (depth i64) (sb !strbuf)) -> !strbuf
@@ -509,6 +343,9 @@
   ;; Polymorphic case-insensitive substring scan across rendered display boxes, capped at `max-m` matches
   ;; and strictly 8,192 boxes inspected (verified via `vs/sec-find-budget-ok`).
   ;; Returns `(count . (truncated? . json-entries-str))`.
+  (def- utf8-trunc-idx ((s str) (e i64)) -> i64
+    (if (and (fx> e 0) (fx= (fxand (byte s e) 192) 128)) (utf8-trunc-idx s (fx- e 1)) e))
+
   (def- find-boxes-go ((bs (vec a)) (i i64) (n i64) (qlo str) (max-m i64) (with-idx? bool)
                        (gx (fn (a) i64)) (gy-at (fn (i64 a) i64)) (gw (fn (a) i64)) (gh (fn (a) i64))
                        (gt (fn (a) str)) (gfixed (fn (i64) bool)) (gvis (fn (i64 a) bool))
@@ -530,7 +367,7 @@
             (find-boxes-go bs (fx+ i 1) n qlo max-m with-idx? gx gy-at gw gh gt gfixed gvis cnt sb))
            ((fx>= cnt max-m) (vec cnt t (strbuf-to-str sb)))
            (t
-            (let* ((snip (if (fx> (len txt) 120) (sub txt 0 120) txt))
+            (let* ((snip (if (fx> (len txt) 120) (sub txt 0 (utf8-trunc-idx txt 120)) txt))
                    ((s1 !strbuf) (if (fx= cnt 0) sb (strbuf-push-byte! sb 44)))
                    (pfx (if with-idx? (cat "{\"idx\":" (str cnt) ",\"x\":") "{\"x\":"))
                    (fx-fld (if with-idx? (if (funcall gfixed i) ",\"fixed\":true" ",\"fixed\":false") ""))

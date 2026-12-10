@@ -32,7 +32,8 @@
     v15-hit-test-marker-info)
 
   (import browser.verify_sec :as vs)
-  (import browser.css_parse :as css)
+  (import browser.web_v17 :as w17)
+  (import browser.css_core :as css)
 
   (def V15-MAX-GRAD-STOPS () -> i64 8)
   (def V15-MAX-SHADOWS () -> i64 4)
@@ -102,59 +103,18 @@
       (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
 
   ;; ASCII lowercase string.
-  (def- lower-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let* ((b (byte s i)) (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (lower-go s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
-
-  (def- lower-s ((s str)) -> str (lower-go s 0 (len s) (strbuf-new (len s))))
-
-  ;; Parse signed integer in s[i, end); returns (ok . val). Rejects empty, junk, or > 1e9.
-  (def- parse-int-digits ((s str) (i i64) (end i64) (acc i64) (digs i64)) -> (pair bool i64)
-    (if (fx>= i end)
-      (cons (fx> digs 0) acc)
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (if (fx> acc 100000000) (cons nil 0)
-            (parse-int-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)) (fx+ digs 1)))
-          (cons nil 0)))))
+  (def- lower-s ((s str)) -> str (bytes-ascii-downcase s))
+  (def- parse-milli-strict ((s str)) -> (pair bool i64)
+    (let* ((t0 (css/css-trim s)) (n (len t0)))
+      (if (or (fx= n 0) (fx> n 24)) (cons nil 0)
+        (let ((b0 (byte t0 0)))
+          (if (or (fx= b0 45) (fx= b0 43) (fx= b0 46) (and (fx>= b0 48) (fx<= b0 57)))
+            (cons t (css/css-milli t0))
+            (cons nil 0))))))
 
   (def- parse-int-strict ((s str)) -> (pair bool i64)
-    (let* ((t0 (trim-s s)) (n (len t0)))
-      (cond
-        ((fx= n 0) (cons nil 0))
-        ((fx= (byte t0 0) 45)
-         (let ((r (parse-int-digits t0 1 n 0 0))) (if (car r) (cons t (fx- 0 (cdr r))) r)))
-        ((fx= (byte t0 0) 43) (parse-int-digits t0 1 n 0 0))
-        (t (parse-int-digits t0 0 n 0 0)))))
+    (let ((pr (parse-milli-strict s))) (cons (car pr) (fx/ (cdr pr) 1000))))
 
-  ;; Parse fixed-point decimal in thousandths (e.g. "0.5" -> 500, "1.25" -> 1250, "-2.5" -> -2500).
-  (def- parse-frac-milli ((s str) (i i64) (end i64) (scale i64) (acc i64) (digs i64)) -> (pair bool i64)
-    (if (fx>= i end) (cons (fx> digs 0) acc)
-      (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (let ((acc1 (if (fx> scale 0) (fx+ acc (fx* (fx- b 48) scale)) acc)))
-            (parse-frac-milli s (fx+ i 1) end (fx/ scale 10) acc1 (fx+ digs 1)))
-          (cons nil 0)))))
-
-  (def- parse-milli-strict ((s str)) -> (pair bool i64)
-    (let* ((t0 (trim-s s)) (n (len t0)))
-      (if (or (fx= n 0) (fx> n 32)) (cons nil 0)
-        (let* ((neg (fx= (byte t0 0) 45))
-               (i0 (if (or neg (fx= (byte t0 0) 43)) 1 0))
-               (dot (bytes-find-byte t0 i0 46)))
-          (if (fx< dot 0)
-            (let ((ir (parse-int-digits t0 i0 n 0 0)))
-              (if (or (not (car ir)) (fx> (cdr ir) 1000000)) (cons nil 0)
-                (let ((v (fx* (cdr ir) 1000))) (cons t (if neg (fx- 0 v) v)))))
-            (let* ((ir (if (fx= dot i0) (cons t 0) (parse-int-digits t0 i0 dot 0 0)))
-                   (fr (parse-frac-milli t0 (fx+ dot 1) n 100 0 0)))
-              (if (or (not (car ir)) (not (car fr)) (fx> (cdr ir) 1000000))
-                (cons nil 0)
-                (let ((v (fx+ (fx* (cdr ir) 1000) (cdr fr))))
-                  (cons t (if neg (fx- 0 v) v))))))))))
-
-  ;; Parse CSS opacity [0.0..1.0] or percentage [0%..100%] -> [0..255], or -1 on invalid.
   (def v15-parse-opacity ((s str)) -> i64
     (let* ((t0 (trim-s s)) (n (len t0)))
       (cond
@@ -213,22 +173,17 @@
   (def- parse-grad-angle ((tok str)) -> i64
     (let* ((t0 (lower-s (trim-s tok))) (n (len t0)))
       (cond
-        ((equal t0 "to top") 0)
-        ((or (equal t0 "to top right") (equal t0 "to right top")) 45)
-        ((equal t0 "to right") 90)
-        ((or (equal t0 "to bottom right") (equal t0 "to right bottom")) 135)
-        ((equal t0 "to bottom") 180)
-        ((or (equal t0 "to bottom left") (equal t0 "to left bottom")) 225)
-        ((equal t0 "to left") 270)
-        ((or (equal t0 "to top left") (equal t0 "to left top")) 315)
+        ((and (fx>= n 4) (equal (sub t0 0 3) "to "))
+         (let* ((has-t (fx>= (string-find t0 "top" 3) 0)) (has-b (fx>= (string-find t0 "bottom" 3) 0))
+                (has-r (fx>= (string-find t0 "right" 3) 0)) (has-l (fx>= (string-find t0 "left" 3) 0)))
+           (cond
+             ((and has-t has-r) 45) ((and has-b has-r) 135) ((and has-b has-l) 225) ((and has-t has-l) 315)
+             (has-t 0) (has-r 90) (has-b 180) (has-l 270) (t -1))))
         ((and (fx> n 3) (equal (sub t0 (fx- n 3) n) "deg"))
          (let ((ir (parse-int-strict (sub t0 0 (fx- n 3)))))
-           (if (not (car ir)) -2
-             (let* ((r (mod (cdr ir) 360))) (if (fx< r 0) (fx+ r 360) r)))))
+           (if (not (car ir)) -2 (let ((r (mod (cdr ir) 360))) (if (fx< r 0) (fx+ r 360) r)))))
         ((or (and (fx> n 3) (equal (sub t0 (fx- n 3) n) "rad"))
-             (and (fx> n 4) (equal (sub t0 (fx- n 4) n) "grad"))
-             (and (fx> n 4) (equal (sub t0 (fx- n 4) n) "turn")))
-         -2)
+             (and (fx> n 4) (or (equal (sub t0 (fx- n 4) n) "grad") (equal (sub t0 (fx- n 4) n) "turn")))) -2)
         (t -1))))
 
   ;; Find last top-level space in s[0, n) (outside parentheses) to split color and optional % stop offset.
@@ -578,45 +533,32 @@
   ;; ---------------------------------------------------------------------------
   ;; CSS V15 aspect-ratio & object-fit
   ;; ---------------------------------------------------------------------------
-  ;; Parse `W / H` or numeric ratio -> thousandths clamped to [62, 16000] (0.0625..16.0), or 0 if invalid.
+  ;; Parse `W / H` or numeric ratio via canonical browser.web_v17 (`#77`) -> thousandths clamped to [62, 16000].
   (def v15-parse-aspect-ratio ((s str)) -> i64
-    (let* ((t0 (trim-s s)) (sl (bytes-find-byte t0 0 47)))
-      (if (fx< sl 0)
-        (let ((mr (parse-milli-strict t0)))
-          (if (and (car mr) (fx> (cdr mr) 0)) (clampi (cdr mr) 62 16000) 0))
-        (let ((wr (parse-milli-strict (sub t0 0 sl)))
-              (hr (parse-milli-strict (sub t0 (fx+ sl 1) (len t0)))))
-          (if (and (car wr) (car hr) (fx> (cdr wr) 0) (fx> (cdr hr) 0))
-            (clampi (fx/ (fx* (cdr wr) 1000) (cdr hr)) 62 16000)
-            0)))))
+    (let* ((pr (w17/v17-parse-aspect-ratio s)) (num (car pr)) (den (cdr pr)))
+      (if (or (fx<= num 0) (fx<= den 0)) 0 (clampi (fx/ (fx* num 1000) den) 62 16000))))
 
-  ;; Resolve missing width or height from aspect-ratio (thousandths) bounded by max-dim.
+  ;; Resolve missing width or height from aspect-ratio (thousandths) via canonical browser.web_v17 (`#77`).
   (def v15-aspect-ratio-resolve ((w i64) (h i64) (ratio-milli i64) (max-dim i64)) -> (pair i64 i64)
-    (let ((rm (clampi ratio-milli 0 16000)) (md (clampi max-dim 1 65536)))
+    (let ((rm (clampi ratio-milli 0 16000)) (md (clampi max-dim 1 16384)))
       (cond
         ((fx<= rm 0) (cons (clampi w 0 md) (clampi h 0 md)))
-        ((and (fx> w 0) (fx<= h 0)) (cons (clampi w 1 md) (clampi (fx/ (fx* w 1000) rm) 1 md)))
-        ((and (fx<= w 0) (fx> h 0)) (cons (clampi (fx/ (fx* h rm) 1000) 1 md) (clampi h 1 md)))
+        ((and (fx> w 0) (fx<= h 0))
+         (let ((d (w17/v17-aspect-ratio-dim 0 (imin 10000 rm) (if (fx> rm 10000) (fx/ (fx* 1000 10000) rm) 1000) (clampi w 1 md))))
+           (cons (clampi w 1 md) (clampi (if (fx> d 0) d (fx/ (fx* w 1000) rm)) 1 md))))
+        ((and (fx<= w 0) (fx> h 0))
+         (let ((d (w17/v17-aspect-ratio-dim 1 (imin 10000 rm) (if (fx> rm 10000) (fx/ (fx* 1000 10000) rm) 1000) (clampi h 1 md))))
+           (cons (clampi (if (fx> d 0) d (fx/ (fx* h rm) 1000)) 1 md) (clampi h 1 md))))
         (t (cons (clampi w 0 md) (clampi h 0 md))))))
 
-  ;; Compute clipped [sx sy sw sh dx dy dw dh] for object-fit: fill | contain | cover.
+  ;; Compute clipped [sx sy sw sh dx dy dw dh] for object-fit via canonical browser.web_v17 (`#75`).
   (def v15-object-fit-rects ((fit str) (sw i64) (sh i64) (dw i64) (dh i64)) -> (vec i64)
-    (let* ((sw1 (imax 1 sw)) (sh1 (imax 1 sh)) (dw1 (imax 1 dw)) (dh1 (imax 1 dh))
-           (f (lower-s (trim-s fit))))
-      (cond
-        ((equal f "contain")
-         (if (fx> (fx* sw1 dh1) (fx* dw1 sh1))
-           (let* ((nh (imax 1 (fx/ (fx* dw1 sh1) sw1))) (dy (fx/ (fx- dh1 nh) 2)))
-             (vec 0 0 sw1 sh1 0 dy dw1 nh))
-           (let* ((nw (imax 1 (fx/ (fx* dh1 sw1) sh1))) (dx (fx/ (fx- dw1 nw) 2)))
-             (vec 0 0 sw1 sh1 dx 0 nw dh1))))
-        ((equal f "cover")
-         (if (fx> (fx* sw1 dh1) (fx* dw1 sh1))
-           (let* ((csw (imax 1 (fx/ (fx* sh1 dw1) dh1))) (sx (fx/ (fx- sw1 csw) 2)))
-             (vec sx 0 csw sh1 0 0 dw1 dh1))
-           (let* ((csh (imax 1 (fx/ (fx* sw1 dh1) dw1))) (sy (fx/ (fx- sh1 csh) 2)))
-             (vec 0 sy sw1 csh 0 0 dw1 dh1))))
-        (t (vec 0 0 sw1 sh1 0 0 dw1 dh1)))))
+    (let* ((sw1 (clampi sw 1 8192)) (sh1 (clampi sh 1 8192)) (dw1 (clampi dw 1 8192)) (dh1 (clampi dh 1 8192))
+           (r (w17/v17-object-fit-rect (w17/v17-parse-object-fit fit) sw1 sh1 dw1 dh1)))
+      (if (w17/objfitrect-ok r)
+        (vec (w17/objfitrect-sx r) (w17/objfitrect-sy r) (w17/objfitrect-sw r) (w17/objfitrect-sh r)
+             (w17/objfitrect-dx r) (w17/objfitrect-dy r) (w17/objfitrect-dw r) (w17/objfitrect-dh r))
+        (vec 0 0 sw1 sh1 0 0 dw1 dh1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unified Frame Effect / Raster / Stream-Op Budgets + Gradient & Shadow Painters
@@ -635,34 +577,25 @@
   (def v15-budget-any-hit? ((b FrameBudget)) -> bool
     (or (framebudget-fx-hit b) (framebudget-raster-hit b) (framebudget-stream-hit b)))
 
+  (def- bud-upd ((b FrameBudget) (fx i64) (rp i64) (so i64) (fh bool) (rh bool) (sh bool)) -> FrameBudget
+    (make-framebudget fx rp so (framebudget-shadow-boxes b) fh rh sh))
+
   ;; Charge clipped pixel area + 1 stream slot to unified raster/stream cap; returns (admitted? . next-budget).
   (def v15-budget-charge-raster ((b FrameBudget) (px i64)) -> (pair bool FrameBudget)
-    (let* ((p (imax 0 px))
-           (nr (fx+ (framebudget-raster-px b) p))
-           (ns (fx+ (framebudget-stream-ops b) 1)))
-      (cond
-        ((or (framebudget-raster-hit b) (fx> nr (V15-MAX-RASTER-PIXELS)))
-         (cons nil (make-framebudget (framebudget-fx-px b) (framebudget-raster-px b)
-                                     (framebudget-stream-ops b) (framebudget-shadow-boxes b)
-                                     (framebudget-fx-hit b) t (framebudget-stream-hit b))))
-        ((or (framebudget-stream-hit b) (fx> ns (V15-MAX-STREAM-OPS)))
-         (cons nil (make-framebudget (framebudget-fx-px b) (framebudget-raster-px b)
-                                     (framebudget-stream-ops b) (framebudget-shadow-boxes b)
-                                     (framebudget-fx-hit b) (framebudget-raster-hit b) t)))
-        (t
-         (cons t (make-framebudget (framebudget-fx-px b) nr ns (framebudget-shadow-boxes b)
-                                   (framebudget-fx-hit b) nil nil))))))
+    (let* ((nr (fx+ (framebudget-raster-px b) (imax 0 px))) (ns (fx+ (framebudget-stream-ops b) 1))
+           (r-bad (or (framebudget-raster-hit b) (fx> nr (V15-MAX-RASTER-PIXELS))))
+           (s-bad (and (not r-bad) (or (framebudget-stream-hit b) (fx> ns (V15-MAX-STREAM-OPS))))))
+      (cons (not (or r-bad s-bad))
+        (bud-upd b (framebudget-fx-px b) (if (or r-bad s-bad) (framebudget-raster-px b) nr)
+                 (if (or r-bad s-bad) (framebudget-stream-ops b) ns) (framebudget-fx-hit b)
+                 (or r-bad (framebudget-raster-hit b)) (or s-bad (framebudget-stream-hit b))))))
 
   ;; Charge effect pixel area to MAX-V15-FX-PIXELS; returns (admitted? . next-budget).
   (def v15-budget-charge-fx ((b FrameBudget) (px i64)) -> (pair bool FrameBudget)
-    (let* ((p (imax 0 px)) (nf (fx+ (framebudget-fx-px b) p)))
-      (if (or (framebudget-fx-hit b) (fx> nf (V15-MAX-FX-PIXELS)))
-        (cons nil (make-framebudget (framebudget-fx-px b) (framebudget-raster-px b)
-                                    (framebudget-stream-ops b) (framebudget-shadow-boxes b)
-                                    t (framebudget-raster-hit b) (framebudget-stream-hit b)))
-        (cons t (make-framebudget nf (framebudget-raster-px b) (framebudget-stream-ops b)
-                                  (framebudget-shadow-boxes b) nil
-                                  (framebudget-raster-hit b) (framebudget-stream-hit b))))))
+    (let* ((nf (fx+ (framebudget-fx-px b) (imax 0 px))) (bad (or (framebudget-fx-hit b) (fx> nf (V15-MAX-FX-PIXELS)))))
+      (cons (not bad)
+        (bud-upd b (if bad (framebudget-fx-px b) nf) (framebudget-raster-px b) (framebudget-stream-ops b)
+                 bad (framebudget-raster-hit b) (framebudget-stream-hit b)))))
 
   ;; Integer square root (non-negative).
   (def- isqrt-go ((n i64) (x i64)) -> i64

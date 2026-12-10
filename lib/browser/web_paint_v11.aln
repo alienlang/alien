@@ -28,11 +28,11 @@
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
-  (import browser.sec_validate :as sv)
   (import browser.glyph_atlas :as ga)
   (import browser.bitmap_types :as pt)
-  (import browser.legacy_html :as lh)
+  (import browser.legacy_parse :as lh)
   (import browser.web_style :as ws)
+  (import browser.css_core :as css)
   (import browser.web_media_core :as wm)
   (import browser.web_v12 :as w12)
   (import browser.web_v13 :as w13)
@@ -575,28 +575,19 @@
                  (let ((uy (fx+ y0 (fx+ (fx/ (fx- (fx- y1 y0) px) 2) (fx+ (fx/ (fx* px 4) 5) (ws/imax 1 (fx/ px 12)))))))
                    (fill-rect-clip! b2 w h x0 uy (ws/imin x1 (fx+ x0 (phys-w f slot px txt))) (fx+ uy (ws/imax 1 (fx/ px 16))) fg clip))
                  b2)))
-            ((fx= k 3)
-             (let* (((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 (ws/imin rad (fx/ (fx- y1 y0) 2)) bg bdr bpx clip))
-                    (tw (phys-w f slot px txt)))
-               (draw-text! b1 w h f slot px txt (fx+ x0 (ws/imax 0 (fx/ (fx- (fx- x1 x0) tw) 2))) y0 (fx- y1 y0) fg (clip-inter clip x0 y0 x1 y1))))
             ((fx= k 4)
              (paint-input-box! buf w h s f slot px x0 y0 x1 y1 rad bg bdr bpx fg txt op clip))
             ((fx= k 8)
-             (let* ((bh (ws/imax 2 (fx- y1 y0))) (bw (ws/imax 4 (fx- x1 x0)))
-                    (tr (ws/imin rad (fx/ bh 2)))
+             (let* ((bh (ws/imax 2 (fx- y1 y0))) (tr (ws/imin rad (fx/ bh 2)))
                     ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 tr bg bdr (ws/imax 1 bpx) clip))
                     (ins (ws/imax 1 s)) (ix0 (fx+ x0 ins)) (iy0 (fx+ y0 ins))
                     (ix1 (fx- x1 ins)) (iy1 (fx- y1 ins)) (iw (ws/imax 0 (fx- ix1 ix0))))
-               (cond
-                 ((fx<= iw 0) b1)
-                 ((fx< fpx 0)
-                  (let* ((seg (ws/imin iw (ws/imax (fx* 16 s) (fx/ iw 3))))
-                         (fx0 (fx+ ix0 (fx/ (fx- iw seg) 2))))
-                    (fill-rrect-clip! b1 w h fx0 iy0 (ws/imin ix1 (fx+ fx0 seg)) iy1 (ws/imin tr (fx/ (ws/imax 2 (fx- iy1 iy0)) 2)) fg clip)))
-                 ((fx= fpx 0) b1)
-                 (t
-                  (let ((fw (ws/clampi (fx/ (fx* iw (ws/clampi fpx 0 100)) 100) (ws/imin iw (fx* 3 s)) iw)))
-                    (fill-rrect-clip! b1 w h ix0 iy0 (fx+ ix0 fw) iy1 (ws/imin tr (fx/ (ws/imax 2 (fx- iy1 iy0)) 2)) fg clip))))))
+               (if (or (fx<= iw 0) (fx= fpx 0)) b1
+                 (let* ((seg (ws/imin iw (ws/imax (fx* 16 s) (fx/ iw 3))))
+                        (bx0 (if (fx< fpx 0) (fx+ ix0 (fx/ (fx- iw seg) 2)) ix0))
+                        (bx1 (if (fx< fpx 0) (ws/imin ix1 (fx+ bx0 seg))
+                               (fx+ ix0 (ws/clampi (fx/ (fx* iw (ws/clampi fpx 0 100)) 100) (ws/imin iw (fx* 3 s)) iw)))))
+                   (fill-rrect-clip! b1 w h bx0 iy0 bx1 iy1 (ws/imin tr (fx/ (ws/imax 2 (fx- iy1 iy0)) 2)) fg clip)))))
             ((fx= k 9)
              (let* ((g (w15/v15-parse-gradient txt))
                     ((b1 !u8-vec) (if (null g) (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx clip)
@@ -607,8 +598,10 @@
              (let ((sv (if sh nil (w15/v15-parse-box-shadow txt))))
                (if (null sv) buf (w15/v15-paint-shadow-clip! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) sv op cx0 cy0 cx1 cy1))))
             (t
-             (let* (((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx clip)) (tw (phys-w f slot px txt)))
-               (draw-text! b1 w h f slot px txt (fx+ x0 (ws/imax (fx* 6 s) (fx/ (fx- (fx- x1 x0) tw) 2))) y0 (fx- y1 y0) fg (clip-inter clip x0 y0 x1 y1)))))))))
+             (let* ((r1 (if (fx= k 3) (ws/imin rad (fx/ (fx- y1 y0) 2)) rad))
+                    ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 r1 bg bdr bpx clip))
+                    (tw (phys-w f slot px txt)))
+               (draw-text! b1 w h f slot px txt (fx+ x0 (ws/imax (if (fx= k 3) 0 (fx* 6 s)) (fx/ (fx- (fx- x1 x0) tw) 2))) y0 (fx- y1 y0) fg (clip-inter clip x0 y0 x1 y1)))))))))
 
   ;; Paint a decoded bitmap asset at CSS px rect (ix, iy, iw, ih) scaled by q = dpr-q4 with opacity and corner radius.
   (def paint-img-styled! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64)
@@ -638,155 +631,87 @@
   (def mask-pwd ((n i64) (sb !strbuf)) -> str
     (if (fx<= n 0) (strbuf-to-str sb) (mask-pwd (fx- n 1) (strbuf-push-byte! sb 42))))
 
-  ;; Running state for single-pass pre-layout inline image/SVG resolution under Lean `sec-subresource-img-ok` cap.
-  (struct PreImgAcc (imgs (map str pt/BitmapAsset)) (cnt i64) (px i64) (attempts i64)
-                    (svg-idx i64) (data-idx i64) (seen-data (map str str)))
+  ;; Running state for single-pass pre-layout inline media mapper (Diet Wave 7: maps lazy-decoded idata:/iseq: bitmaps
+  ;; and synthesizes bounded fallback inline <svg> assets under sec-subresource-img-ok without SVG XML bloat).
+  (struct PreImgAcc (imgs (map str pt/BitmapAsset)) (cnt i64) (px i64) (attempts i64) (svg-idx i64) (data-idx i64))
 
-  ;; Record one inline decode attempt without admitting a bitmap.
-  (def- preimg-bump ((acc PreImgAcc) (inc-svg bool) (inc-data bool) (sd (map str str))) -> PreImgAcc
-    (make-preimgacc (preimgacc-imgs acc) (preimgacc-cnt acc) (preimgacc-px acc)
-                    (fx+ (preimgacc-attempts acc) 1)
-                    (fx+ (preimgacc-svg-idx acc) (if inc-svg 1 0))
-                    (fx+ (preimgacc-data-idx acc) (if inc-data 1 0)) sd))
+  (def- predecode-synth ((acc PreImgAcc) (nd lh/LegacyNode) (attrs (map str str)) (key str) (kind str) (si1 i64) (di1 i64)) -> PreImgAcc
+    (let* ((rw (ws/clampi (fx/ (css/css-milli (get-or attrs "width" "32")) 1000) 1 4096))
+           (rh (ws/clampi (fx/ (css/css-milli (get-or attrs "height" "32")) 1000) 1 4096))
+           (bpx (fx* rw rh)) (c0 (preimgacc-cnt acc)) (p0 (preimgacc-px acc)) (at1 (fx+ (preimgacc-attempts acc) 1)))
+      (if (and (fx< c0 24) (fx<= (fx+ p0 bpx) 4194304))
+        (let* ((bw (ws/clampi rw 1 64)) (bh (ws/clampi rh 1 64))
+               (bm (pt/make-bitmapasset (lh/legacynode-dom-id nd) kind 1 bw bh (u8-vec-make (fxshl (fx* bw bh) 2) 128))))
+          (make-preimgacc (put (preimgacc-imgs acc) key bm) (fx+ c0 1) (fx+ p0 bpx) at1 si1 di1))
+        (make-preimgacc (preimgacc-imgs acc) c0 p0 at1 si1 di1))))
 
-  ;; Sum existing bitmap pixels in map m over keys ks so pre-loaded external images count toward the 16 MiB cap.
-  (def- map-img-px ((m (map str pt/BitmapAsset)) (ks (list str)) (cnt i64) (px i64)) -> (pair i64 i64)
+  ;; Seed aggregate count and pixel budget from preloaded imgs0 so inline assets cannot exceed the 16 MiB cap.
+  (def- seed-imgs-budget ((ks (list str)) (m (map str pt/BitmapAsset)) (cnt i64) (px i64)) -> (pair i64 i64)
     (if (null ks)
       (cons cnt px)
-      (let* ((bm (get m (car ks))) (p (fx* (pt/bitmapasset-w bm) (pt/bitmapasset-h bm))))
-        (map-img-px m (cdr ks) (fx+ cnt 1) (fx+ px (if (fx< p 0) 0 p))))))
+      (let* ((bm (get m (car ks)))
+             (bpx (fx* (ws/imax 0 (pt/bitmapasset-w bm)) (ws/imax 0 (pt/bitmapasset-h bm)))))
+        (seed-imgs-budget (cdr ks) m (fx+ cnt 1) (fx+ px bpx)))))
 
-  ;; True when Lean `sec-img-dim-clamp` and `sec-subresource-img-ok` admit a bitmap of declared area `(dw, dh)`.
-  (def- preimg-budget-ok? ((acc PreImgAcc) (dw i64) (dh i64)) -> bool
-    (let ((bpx (fx* dw dh)) (c (preimgacc-cnt acc)) (p (preimgacc-px acc)))
-      (and (fx= (vs/sec-img-dim-clamp dw dh 4096) 1)
-           (fx= (vs/sec-subresource-img-ok (ws/clampi c -1 1000000) (ws/clampi p -1 100000000) (ws/clampi bpx -1 100000000)) 1))))
+  ;; True when an inline <svg> subtree contains external refs (`http://`, `https://`, `//`, `data:`, or `<script>`/`<foreignObject>`).
+  (def- svg-unsafe-val? ((v str)) -> bool
+    (let ((lo (bytes-ascii-downcase (ws/trim v))))
+      (or (fx>= (string-find lo "http://" 0) 0) (fx>= (string-find lo "https://" 0) 0)
+          (fx>= (string-find lo "javascript:" 0) 0) (fx>= (string-find lo "data:" 0) 0)
+          (and (fx>= (len lo) 2) (fx= (byte lo 0) 47) (fx= (byte lo 1) 47)))))
 
-  ;; Admit decoded bitmap bm under key k, charging declared pixel area `(dw * dh)` against the 16 MiB budget.
-  (def- preimg-admit-area ((acc PreImgAcc) (k str) (bm pt/BitmapAsset) (dw i64) (dh i64)
-                           (inc-svg bool) (inc-data bool) (sd (map str str))) -> PreImgAcc
-    (let* ((bpx (fx* dw dh))
-           (c (preimgacc-cnt acc)) (p (preimgacc-px acc))
-           (at1 (fx+ (preimgacc-attempts acc) 1))
-           (si1 (fx+ (preimgacc-svg-idx acc) (if inc-svg 1 0)))
-           (di1 (fx+ (preimgacc-data-idx acc) (if inc-data 1 0))))
-      (if (preimg-budget-ok? acc dw dh)
-        (make-preimgacc (put (preimgacc-imgs acc) k bm) (fx+ c 1) (fx+ p bpx) at1 si1 di1 sd)
-        (make-preimgacc (preimgacc-imgs acc) c p at1 si1 di1 sd))))
+  (def- svg-node-unsafe? ((nd lh/LegacyNode) (depth i64)) -> bool
+    (if (fx> depth 32) t
+      (let ((tg (bytes-ascii-downcase (lh/legacynode-tag nd))) (as (lh/legacynode-attrs nd)))
+        (if (or (equal tg "script") (equal tg "foreignobject") (equal tg "iframe") (equal tg "object")
+                (svg-unsafe-val? (get-or as "href" "")) (svg-unsafe-val? (get-or as "xlink:href" ""))
+                (svg-unsafe-val? (get-or as "src" "")))
+          t
+          (svg-kids-unsafe? (lh/legacynode-children nd) (fx+ depth 1))))))
 
-  ;; Decode a single ASCII hex nibble (0..15), or -1 if invalid.
-  (def- hex-nib ((b i64)) -> i64
-    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-          (t -1)))
+  (def- svg-kids-unsafe? ((cs (list lh/LegacyNode)) (depth i64)) -> bool
+    (cond ((null cs) nil) ((svg-node-unsafe? (car cs) depth) t) (t (svg-kids-unsafe? (cdr cs) depth))))
 
-  ;; Parse a `#rrggbb` 7-byte hex color into packed RGBA `0xRRGGBBFF`, or 0 if invalid.
-  (def- parse-hex6 ((s str)) -> i64
-    (if (or (not (fx= (len s) 7)) (not (fx= (byte s 0) 35)))
-      0
-      (let ((a (hex-nib (byte s 1))) (b (hex-nib (byte s 2)))
-            (c (hex-nib (byte s 3))) (d (hex-nib (byte s 4)))
-            (e (hex-nib (byte s 5))) (f (hex-nib (byte s 6))))
-        (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0) (fx< e 0) (fx< f 0))
-          0
-          (fxor (fxshl (fxor (fxshl a 4) b) 24)
-                (fxor (fxshl (fxor (fxshl c 4) d) 16)
-                      (fxor (fxshl (fxor (fxshl e 4) f) 8) 255)))))))
-
-  ;; Synthesize a codec-free bounded inline SVG fallback bitmap (capped at 256x256 = 256 KiB; zero `svg` decoder import).
-  ;; Full vector rasterization is injected lazily from `alien_browser_media.wasm` via `browser_web_put_image_rgba`.
-  (def- synth-svg-fallback ((bw0 i64) (bh0 i64) (xml str)) -> (? pt/BitmapAsset)
-    (let* ((bw (ws/clampi (if (fx> bw0 0) bw0 32) 1 256))
-           (bh (ws/clampi (if (fx> bh0 0) bh0 32) 1 256))
-           (nbytes (fxshl (fx* bw bh) 2)))
-      (if (or (sv/svg-has-external-ref? xml) (fx> nbytes 262144))
-        nil
-        (let* ((col (let ((fi (string-find (bytes-ascii-downcase xml) "fill=" 0)))
-                      (if (fx< fi 0)
-                        0
-                        (let ((hi (bytes-find-byte xml fi 35)))
-                          (if (and (fx>= hi 0) (fx<= (fx+ hi 7) (len xml)))
-                            (parse-hex6 (sub xml hi (fx+ hi 7)))
-                            0)))))
-               ((v0 !u8-vec) (pt/buf-make bw bh))
-               ((v1 !u8-vec)
-                (if (and (fx<= (fx* bw bh) 16384) (not (fx= (fxand col 255) 0)))
-                  (pt/buf-clear-rgba! v0 bw bh col)
-                  v0)))
-          (pt/make-bitmapasset 0 "web" 1 bw bh v1)))))
-
-  ;; Advance PreImgAcc without consuming decode attempts (updating imgs, svg-idx, data-idx, and seen-data).
-  (def- preimg-step ((acc PreImgAcc) (imgs (map str pt/BitmapAsset)) (ds i64) (dd i64) (sd (map str str))) -> PreImgAcc
-    (make-preimgacc imgs (preimgacc-cnt acc) (preimgacc-px acc) (preimgacc-attempts acc)
-                    (fx+ (preimgacc-svg-idx acc) ds) (fx+ (preimgacc-data-idx acc) dd) sd))
-
-  ;; Try synthesizing a bounded SVG fallback bitmap for `pay` at declared `(width, height)` attributes and admitting it under `key`.
-  (def- preimg-try-svg ((acc PreImgAcc) (attrs (map str str)) (key str) (pay str)
-                        (inc-svg bool) (inc-data bool) (sd (map str str))) -> PreImgAcc
-    (if (fx= (len pay) 0)
-      (preimg-bump acc inc-svg inc-data sd)
-      (let* ((rw (ws/len-px (get-or attrs "width" "") 16 0))
-             (rh (ws/len-px (get-or attrs "height" "") 16 0))
-             (dw (ws/clampi (if (fx> rw 0) rw 32) 1 1024))
-             (dh (ws/clampi (if (fx> rh 0) rh 32) 1 1024)))
-        (if (not (preimg-budget-ok? acc dw dh))
-          (preimg-bump acc inc-svg inc-data sd)
-          (let ((bm (synth-svg-fallback dw dh pay)))
-            (if (null bm) (preimg-bump acc inc-svg inc-data sd) (preimg-admit-area acc key bm dw dh inc-svg inc-data sd)))))))
-
-  ;; Single-pass bounded resolver for inline `data:image/*` and `<svg>` nodes before layout.
-  ;; Prefers pre-decoded bitmaps already in `imgs` (by `src` / `"idata:<idx>"`, or `"inline-svg:<dom-id>"` / `"iseq:<idx>"`),
-  ;; storing inline SVGs strictly under `"inline-svg:<dom-id>"` so `"svg:<n>"` keys never collide.
-  (def- predecode-node ((nd lh/LegacyNode) (hd (? h5/HtmlDoc)) (lims lim/BrowserLimits) (acc PreImgAcc) (depth i64)) -> PreImgAcc
+  (def- predecode-node ((nd lh/LegacyNode) (acc PreImgAcc) (depth i64)) -> PreImgAcc
     (if (or (fx>= (preimgacc-attempts acc) 32) (fx>= (preimgacc-cnt acc) 24) (fx>= (preimgacc-px acc) 4194304) (fx> depth 96))
       acc
-      (let* ((tg (lh/legacynode-tag nd)) (attrs (lh/legacynode-attrs nd))
+      (let* ((tg (lh/legacynode-tag nd)) (attrs (lh/legacynode-attrs nd)) (m (preimgacc-imgs acc))
+             (c0 (preimgacc-cnt acc)) (p0 (preimgacc-px acc)) (at1 (fx+ (preimgacc-attempts acc) 1))
+             (si0 (preimgacc-svg-idx acc)) (di0 (preimgacc-data-idx acc))
              (acc1 (cond
                      ((equal tg "img")
-                      (let* ((src (ws/trim (get-or attrs "src" ""))) (sl (len src))
-                             (m (preimgacc-imgs acc)) (sd (preimgacc-seen-data acc)))
-                        (if (and (fx>= sl 11) (fx<= sl 524288)
-                                 (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/")
-                                 (not (has sd src)))
-                          (let* ((dk (cat "idata:" (str (preimgacc-data-idx acc)))) (sd1 (put sd src dk)))
+                      (let* ((src (ws/trim (get-or attrs "src" ""))) (sl (len src)))
+                        (if (and (fx>= sl 11) (fx<= sl 524288) (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/"))
+                          (let ((dk (cat "idata:" (str di0))))
                             (cond
-                              ((has m dk) (preimg-step acc (put m src (get m dk)) 0 1 sd1))
-                              ((has m src) (preimg-step acc m 0 1 sd1))
-                              ((and (fx>= sl 19) (equal (bytes-ascii-downcase (sub src 0 18)) "data:image/svg+xml"))
-                               (let ((comma (bytes-find-byte src 18 44)))
-                                 (preimg-try-svg acc attrs src (if (fx>= comma 0) (sub src (fx+ comma 1) sl) "") nil t sd1)))
-                              (t (preimg-step acc m 0 1 sd1))))
+                              ((has m dk) (make-preimgacc (if (has m src) m (put m src (get m dk))) c0 p0 at1 si0 (fx+ di0 1)))
+                              ((has m src) (make-preimgacc m c0 p0 at1 si0 (fx+ di0 1)))
+                              ;; Synthesize fallback ONLY for safe inline data:image/svg+xml (NEVER for unloaded raster PNG/JPEG/WebP!).
+                              ((and (fx>= sl 18) (equal (bytes-ascii-downcase (sub src 0 18)) "data:image/svg+xml")
+                                    (not (svg-unsafe-val? (sub src 18 sl))))
+                               (predecode-synth acc nd attrs src "svg" si0 (fx+ di0 1)))
+                              (t (make-preimgacc m c0 p0 at1 si0 (fx+ di0 1)))))
                           acc)))
                      ((equal tg "svg")
-                      (let* ((dom-k (cat "svg:" (str (lh/legacynode-dom-id nd))))
-                             (inl-k (cat "inline-svg:" (str (lh/legacynode-dom-id nd))))
-                             (seq-k (cat "iseq:" (str (preimgacc-svg-idx acc))))
-                             (m (preimgacc-imgs acc)) (sd (preimgacc-seen-data acc)))
+                      (let* ((id-s (str (lh/legacynode-dom-id nd)))
+                             (inl-k (cat "inline-svg:" id-s)) (svg-k (cat "svg:" id-s)) (seq-k (cat "iseq:" (str si0))))
                         (cond
-                          ((has m seq-k) (preimg-step acc (put m inl-k (get m seq-k)) 1 0 sd))
-                          ((or (has m inl-k) (has m dom-k)) (preimg-step acc m 1 0 sd))
-                          (t
-                           (let ((xml (cond
-                                        ((not (null (lh/legacynode-children nd))) (wm/web-serialize-svg-node nd 65536))
-                                        ((and (not (null hd)) (fx>= (lh/legacynode-dom-id nd) 0))
-                                         (wm/web-serialize-h5-svg hd (lh/legacynode-dom-id nd) 65536))
-                                        (t ""))))
-                             (preimg-try-svg acc attrs inl-k xml t nil sd))))))
+                          ((svg-node-unsafe? nd 0) (make-preimgacc m c0 p0 at1 (fx+ si0 1) di0))
+                          ((has m seq-k) (make-preimgacc (put m inl-k (get m seq-k)) c0 p0 at1 (fx+ si0 1) di0))
+                          ;; Preserve preloaded svg:<dom-id> precedence over synthesized placeholders.
+                          ((or (has m inl-k) (has m svg-k)) (make-preimgacc m c0 p0 at1 (fx+ si0 1) di0))
+                          (t (predecode-synth acc nd attrs inl-k "svg" (fx+ si0 1) di0)))))
                      (t acc))))
-        (if (equal tg "svg") acc1 (predecode-kids (lh/legacynode-children nd) hd lims acc1 (fx+ depth 1))))))
+        (if (equal tg "svg") acc1 (predecode-kids (lh/legacynode-children nd) acc1 (fx+ depth 1))))))
 
-  ;; Walk sibling nodes for bounded pre-layout inline image/SVG resolution.
-  (def- predecode-kids ((cs (list lh/LegacyNode)) (hd (? h5/HtmlDoc)) (lims lim/BrowserLimits) (acc PreImgAcc) (depth i64)) -> PreImgAcc
-    (if (or (null cs) (fx>= (preimgacc-attempts acc) 32) (fx>= (preimgacc-cnt acc) 24) (fx>= (preimgacc-px acc) 4194304))
-      acc
-      (predecode-kids (cdr cs) hd lims (predecode-node (car cs) hd lims acc depth) depth)))
+  (def- predecode-kids ((cs (list lh/LegacyNode)) (acc PreImgAcc) (depth i64)) -> PreImgAcc
+    (if (null cs) acc (predecode-kids (cdr cs) (predecode-node (car cs) acc depth) depth)))
 
-  ;; Bounded pre-resolve inline `data:image/*` and `<svg>` assets starting from preloaded `imgs0`.
+  ;; Bounded pre-resolve preloaded inline `data:image/*` and `<svg>` bitmaps from `imgs0`.
   (def predecode-inline-imgs ((root lh/LegacyNode) (hd (? h5/HtmlDoc)) (lims lim/BrowserLimits)
                               (imgs0 (map str pt/BitmapAsset))) -> (map str pt/BitmapAsset)
-    (let ((ic0 (map-img-px imgs0 (map-keys imgs0) 0 0)))
-      (preimgacc-imgs (predecode-node root hd lims (make-preimgacc imgs0 (car ic0) (cdr ic0) 0 0 0 (map)) 0))))
+    (let ((sd (seed-imgs-budget (map-keys imgs0) imgs0 0 0)))
+      (preimgacc-imgs (predecode-node root (make-preimgacc imgs0 (car sd) (cdr sd) 0 0 0) 0))))
 
   ;; True when raw starts with a safe relative or http(s) prefix.
   (def- safe-href-prefix? ((raw str) (n i64)) -> bool
@@ -913,30 +838,23 @@
         ((equal key "Escape") (cat "{\"ok\":true,\"action\":\"blur\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (str n) "}"))
         ((fx= n 0) "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":0}")
         (t
-         (let ((ci (if (fx= (len cur-ctl) 0) -1 (find-ctl-idx-p cs 0 n cur-ctl gid))))
-           (cond
-             ((equal key "Tab")
-              (let* ((ni (if (or (fx< ci 0) (fx>= (fx+ ci 1) n)) 0 (fx+ ci 1))) (c (at cs ni)))
-                (format-focus-ctl-json "focus" (funcall gid c) (funcall gkd c) (funcall gnm c) (funcall gvl c)
-                                       (funcall gx c) (funcall gy c) (funcall gw c) (funcall gh c) ni n)))
-             ((equal key "Shift+Tab")
-              (let* ((ni (if (fx<= ci 0) (fx- n 1) (fx- ci 1))) (c (at cs ni)))
-                (format-focus-ctl-json "focus" (funcall gid c) (funcall gkd c) (funcall gnm c) (funcall gvl c)
-                                       (funcall gx c) (funcall gy c) (funcall gw c) (funcall gh c) ni n)))
-             ((equal key "Enter")
-              (if (fx< ci 0)
-                (cat "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (str n) "}")
-                (let* ((c (at cs ci)) (kd (funcall gkd c))
-                       (act (cond ((or (equal kd "checkbox") (equal kd "radio") (equal kd "summary") (equal kd "select")) "toggle")
-                                  ((equal kd "textarea") "newline")
-                                  (t "submit"))))
-                  (format-focus-ctl-json act (funcall gid c) kd (funcall gnm c) (funcall gvl c)
-                                         (funcall gx c) (funcall gy c) (funcall gw c) (funcall gh c) ci n))))
-             (t
-              (let* ((idx (if (fx< ci 0) 0 ci)) (c (at cs idx)))
-                (format-focus-ctl-json (if (fx< ci 0) "focus" "noop") (funcall gid c) (funcall gkd c)
-                                       (funcall gnm c) (funcall gvl c)
-                                       (funcall gx c) (funcall gy c) (funcall gw c) (funcall gh c) idx n)))))))))
+         (let* ((ci (if (fx= (len cur-ctl) 0) -1 (find-ctl-idx-p cs 0 n cur-ctl gid)))
+                (ent? (equal key "Enter")))
+           (if (and ent? (fx< ci 0))
+             (cat "{\"ok\":false,\"action\":\"none\",\"ctl\":\"\",\"kind\":\"\",\"count\":" (str n) "}")
+             (let* ((idx (cond
+                           ((equal key "Tab") (if (or (fx< ci 0) (fx>= (fx+ ci 1) n)) 0 (fx+ ci 1)))
+                           ((equal key "Shift+Tab") (if (fx<= ci 0) (fx- n 1) (fx- ci 1)))
+                           (ent? ci)
+                           (t (if (fx< ci 0) 0 ci))))
+                    (c (at cs idx)) (kd (funcall gkd c))
+                    (act (cond
+                           ((or (equal key "Tab") (equal key "Shift+Tab")) "focus")
+                           (ent? (cond ((or (equal kd "checkbox") (equal kd "radio") (equal kd "summary") (equal kd "select")) "toggle")
+                                       ((equal kd "textarea") "newline") (t "submit")))
+                           (t (if (fx< ci 0) "focus" "noop")))))
+               (format-focus-ctl-json act (funcall gid c) kd (funcall gnm c) (funcall gvl c)
+                                      (funcall gx c) (funcall gy c) (funcall gw c) (funcall gh c) idx n))))))))
 
   ;; Find the box index matching control rect (cx, cy, cw, ch) among control boxes (kind 3 or 4), or -1.
   (def- (find-box-for-ctl b) ((bs (vec b)) (i i64) (n i64) (cx i64) (cy i64) (cw i64) (ch i64)

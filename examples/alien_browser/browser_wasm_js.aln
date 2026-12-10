@@ -287,7 +287,7 @@
 ;; --- Exported Wasm32 C-ABI Entrypoints ---
 
 ;; Return the AlienBrowser lazy JS-DOM worker ABI version (14).
-(def browser-js-version () -> i64 16)
+(def browser-js-version () -> i64 17)
 
 ;; Split optional `"kind:val"` event spec into `(pair kind val)`.
 (def- split-event-spec ((s str)) -> (pair str str)
@@ -407,11 +407,29 @@
   (last-out str)
   (last-pending bool))
 
+;; Host-only V17 canvas & image-snapshot records stored strictly outside jsrealm-vars (ZERO guest JS access!).
+(struct JsCanvasRec (nav-seq i64) (inc i64) (cturn i64) (uid i64) (gen i64) (w i64) (h i64) (tainted bool) (rgba str))
+(struct JsImgRec (nav-seq i64) (inc i64) (node-uid i64) (req-id i64) (w i64) (h i64) (tainted i64) (rgba str))
+(struct LiveBundleV17 (slot LiveSlotV15) (canvases (map i64 JsCanvasRec)) (imgs (map i64 JsImgRec)) (img-bytes i64))
+
 (def- empty-realm-v15 () -> js/JsRealm (js/js-realm-new (map)))
+(def- empty-slot-v15 () -> LiveSlotV15 (make-liveslotv15 0 (d15/v15-nav-empty) 0 "" nil nil (empty-realm-v15) 1 1 0 (map) "" nil))
+
+(def- live-bundle () -> LiveBundleV17 !ffi
+  (let ((st (ffi-state-get)))
+    (if (null st) (make-livebundlev17 (empty-slot-v15) (map) (map) 0) st)))
 
 (def- live-slot () -> LiveSlotV15 !ffi
-  (let ((st (ffi-state-get)))
-    (if (null st) (make-liveslotv15 0 (d15/v15-nav-empty) 0 "" nil nil (empty-realm-v15) 1 1 0 (map) "" nil) st)))
+  (livebundlev17-slot (live-bundle)))
+
+;; Update LiveSlotV15 while keeping host-only V17 media maps when incarnation is unchanged, or clearing them on reset/init.
+(def- set-live-slot! ((sl LiveSlotV15)) -> i64 !ffi
+  (let* ((b0 (live-bundle))
+         (same? (fx= (liveslotv15-incarnation sl) (liveslotv15-incarnation (livebundlev17-slot b0)))))
+    (ffi-state-set (if same?
+                     (make-livebundlev17 sl (livebundlev17-canvases b0) (livebundlev17-imgs b0) (livebundlev17-img-bytes b0))
+                     (make-livebundlev17 sl (map) (map) 0)))
+    0))
 
 ;; Stateful V15 return-code contract (uniform across ALL V15 live branches):
 ;; >= 0 written, -1 fatal/arg error, <= -2 (-2 - needed) retained in last_out.
@@ -419,18 +437,18 @@
   (let ((n (len out)))
     (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
       (progn
-        (ffi-state-set (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                         (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                         (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                         (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
-                                         (liveslotv15-dom-rev sl) (liveslotv15-pending sl) out t))
+        (set-live-slot! (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
+                                          (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
+                                          (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
+                                          (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
+                                          (liveslotv15-dom-rev sl) (liveslotv15-pending sl) out t))
         (fx- -2 n))
       (progn
-        (ffi-state-set (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                         (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                         (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                         (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
-                                         (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
+        (set-live-slot! (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
+                                          (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
+                                          (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
+                                          (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
+                                          (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
         (ffi-write-bytes out-buf out-cap out)
         n))))
 
@@ -493,18 +511,18 @@
          (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
            (fx- -2 n)
            (progn
-             (ffi-state-set (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                              (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                              (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                              (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
-                                              (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
+             (set-live-slot! (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
+                                               (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
+                                               (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
+                                               (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
+                                               (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
              (ffi-write-bytes out-buf out-cap out)
              n)))))))
 
-;; Reset live realm atomically: increments realm_incarnation, clears pending ledger/timers/last_out, keeps nav_reg.
+;; Reset live realm atomically: increments realm_incarnation, clears pending ledger/timers/last_out & host V17 media, keeps nav_reg.
 (def browser-js-realm-reset-v15 () -> i64 !ffi
   (let* ((sl (live-slot)) (inc1 (fx+ (liveslotv15-incarnation sl) 1)))
-    (ffi-state-set (make-liveslotv15 inc1 (liveslotv15-nav-reg sl) 0 "" nil nil (empty-realm-v15) 1 1 0 (map) "" nil))
+    (set-live-slot! (make-liveslotv15 inc1 (liveslotv15-nav-reg sl) 0 "" nil nil (empty-realm-v15) 1 1 0 (map) "" nil))
     inc1))
 
 ;; Parse CSP connect-src from policy JSON/string (trims whitespace; fail-closed to "'none'" on empty/blank/malformed!).
@@ -701,7 +719,8 @@
               (val-ev? (or (equal ev "input") (equal ev "change")))
               (dr (jc/js-dispatch-forgiving-v12 r0 nid ev (if val-ev? "" edit-v) (if val-ev? edit-v "") lims))
               (r1 (at dr 0))
-              (dp? (js/js-event-default-prevented? r1))
+              (dispatch-ok? (fx= (at dr 1) 0))
+              (dp? (or (not dispatch-ok?) (js/js-event-default-prevented? r1)))
               (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
          (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
            ((res/Err fe)
@@ -709,7 +728,7 @@
                                           (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
                                           t t r0 (fx+ tid 1) (liveslotv15-next-req sl)
                                           (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-              (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"default_prevented\":true}") out-buf out-cap)))
+              (commit-live-out sl-f (cat "{\"ok\":false,\"dispatch_ok\":false,\"error\":" (json/quote-str fe) ",\"default_prevented\":true}") out-buf out-cap)))
            ((res/Ok nav1)
             (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
                                          (liveslotv15-next-req sl) (liveslotv15-pending sl) t
@@ -717,8 +736,11 @@
                    (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
                    (chg? (or (not (fx= (js/jsrealm-dom-mutations r1) mut0)) (fx> (len edit-v) 0)))
                    (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
-                   (out (cat "{\"ok\":true,\"stale\":false,\"realm_incarnation\":" (str (liveslotv15-incarnation sl))
-                             ",\"turn_id\":" (str tid) ",\"dom_rev\":" (str drev1)
+                   (raf-n (match (get-or (js/jsrealm-vars r1) "__v16_raf_q" (js/JNull)) ((js/JArr xs) (len xs)) (_ 0)))
+                   (out (cat "{\"ok\":true,\"stale\":false,\"dispatch_ok\":" (if dispatch-ok? "true" "false")
+                             ",\"realm_incarnation\":" (str (liveslotv15-incarnation sl))
+                             ",\"turn_id\":" (str tid) ",\"state_turn_id\":" (str tid) ",\"dom_rev\":" (str drev1)
+                             ",\"raf_pending\":" (str raf-n)
                              ",\"dom_changed\":" (if chg? "true" "false")
                              (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
                              ",\"pending_fetches\":" pf-json
@@ -1012,3 +1034,150 @@
 
 (export-c "browser_js_raf_v16_json" browser-js-raf-v16-json
   ((ts-ms i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; V17 Generation-Bound <canvas> 2D Transfer & Per-Node Request-Bound Image Provenance (§12.2.5)
+;; Stored STRICTLY in host-only LiveBundleV17 maps (NEVER inside jsrealm-vars!).
+;; ---------------------------------------------------------------------------
+
+(def- v17-parse-dec ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (v17-parse-dec s (fx+ i 1) n (if (fx> acc 100000000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+    (cons acc i)))
+
+(def- v17-skip-sep ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 44) (fx= b 59) (fx= b 10) (fx= b 13))))
+    (v17-skip-sep s (fx+ i 1) n) i))
+
+;; Execute compact V17 canvas 2D drawing script `"F r g b a; R x y w h; C x y w h"` on pure CAP_CANVAS 2D (`#73`).
+(def- run-v17-canvas-cmds ((s str) (i0 i64) (n i64) (c c2d/CanvasStateV16) (turn i64) (steps i64)) -> c2d/CanvasStateV16
+  (let ((i (v17-skip-sep s i0 n)))
+    (if (or (fx>= i n) (fx>= steps 128))
+      c
+      (let ((op (byte s i)))
+        (cond
+          ((fx= op 70) ;; 'F r g b a' set fillStyle
+           (let* ((p0 (v17-skip-sep s (fx+ i 1) n))
+                  (pr (v17-parse-dec s p0 n 0))
+                  (pg (v17-parse-dec s (v17-skip-sep s (cdr pr) n) n 0))
+                  (pb (v17-parse-dec s (v17-skip-sep s (cdr pg) n) n 0))
+                  (pa (v17-parse-dec s (v17-skip-sep s (cdr pb) n) n 0))
+                  (rgba (fxor (fxshl (fxand (car pr) 255) 24)
+                          (fxor (fxshl (fxand (car pg) 255) 16)
+                            (fxor (fxshl (fxand (car pb) 255) 8) (fxand (car pa) 255))))))
+             (run-v17-canvas-cmds s (cdr pa) n (c2d/canvas2d-set-fill c rgba) turn (fx+ steps 1))))
+          ((or (fx= op 82) (fx= op 67)) ;; 'R x y w h' fillRect | 'C x y w h' clearRect
+           (let* ((p0 (v17-skip-sep s (fx+ i 1) n))
+                  (px (v17-parse-dec s p0 n 0))
+                  (py (v17-parse-dec s (v17-skip-sep s (cdr px) n) n 0))
+                  (pw (v17-parse-dec s (v17-skip-sep s (cdr py) n) n 0))
+                  (ph (v17-parse-dec s (v17-skip-sep s (cdr pw) n) n 0))
+                  (r1 (if (fx= op 82)
+                        (c2d/canvas2d-fill-rect c (car px) (car py) (car pw) (car ph) turn)
+                        (c2d/canvas2d-clear-rect c (car px) (car py) (car pw) (car ph) turn))))
+             (match r1
+               ((res/Ok c1) (run-v17-canvas-cmds s (cdr ph) n c1 turn (fx+ steps 1)))
+               ((res/Err _) c))))
+          (t c))))))
+
+(def- u8v-to-str-go ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8v-to-str-go v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Draw onto live realm <canvas> `uid` via pure CAP_CANVAS 2D (`#73`), storing RGBA in host-only LiveBundleV17.
+(def browser-js-canvas-draw-v17-json ((nav-seq i64) (uid i64) (w i64) (h i64)
+                                      (cmd-ptr any) (cmd-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((b0 (live-bundle)) (sl (livebundlev17-slot b0)))
+    (cond
+      ((liveslotv15-last-pending sl) -3)
+      ((or (fx< nav-seq 1) (fx< uid 1) (fx< w 1) (fx> w 1024) (fx< h 1) (fx> h 1024) (fx> (fx* w h) 262144)
+           (fx< cmd-len 0) (fx> cmd-len 16384) (and (fx> cmd-len 0) (ffi-ptr-null? cmd-ptr)) (fx< out-cap 0)) -1)
+      ((or (not (liveslotv15-has-realm sl)) (not (fx= nav-seq (d15/navquotareg-seq (liveslotv15-nav-reg sl)))))
+       (commit-live-out sl "{\"ok\":false,\"error\":\"no live realm or nav_seq mismatch\"}" out-buf out-cap))
+      ((and (not (has (livebundlev17-canvases b0) uid)) (fx>= (len (livebundlev17-canvases b0)) 8))
+       (commit-live-out sl "{\"ok\":false,\"error\":\"ERR_LIMIT_CANVASES\"}" out-buf out-cap))
+      (t
+       (let* ((inc (liveslotv15-incarnation sl))
+              (tid (liveslotv15-next-turn sl))
+              (cmds (if (fx= cmd-len 0) "" (ffi-read-str cmd-ptr cmd-len)))
+              (prev-gen (if (has (livebundlev17-canvases b0) uid) (jscanvasrec-gen (get (livebundlev17-canvases b0) uid)) 0))
+              (cgen (fx+ prev-gen 1)))
+         (match (c2d/canvas2d-new uid tid w h (liveslotv15-doc-url sl) 1 0)
+           ((res/Err e) (commit-live-out sl (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok c0)
+            (let* ((c1 (run-v17-canvas-cmds cmds 0 (len cmds) c0 tid 0))
+                   (pxv (c2d/canvasstatev16-rgba c1))
+                   (raw (u8v-to-str-go pxv 0 (u8-vec-len pxv) (strbuf-new (u8-vec-len pxv))))
+                   (rec (make-jscanvasrec nav-seq inc tid uid cgen w h (c2d/canvasstatev16-tainted c1) raw))
+                   (cvs1 (put (livebundlev17-canvases b0) uid rec))
+                   (sl1 (make-liveslotv15 inc (liveslotv15-nav-reg sl) (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
+                          t (liveslotv15-fatigued sl) (liveslotv15-realm sl) (fx+ tid 1) (liveslotv15-next-req sl)
+                          (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
+                   (out (cat "{\"ok\":true,\"nav_seq\":" (str nav-seq) ",\"realm_incarnation\":" (str inc)
+                             ",\"state_turn_id\":" (str tid) ",\"content_turn_id\":" (str tid)
+                             ",\"uid\":" (str uid) ",\"gen\":" (str cgen) ",\"w\":" (str w) ",\"h\":" (str h)
+                             ",\"tainted\":" (if (c2d/canvasstatev16-tainted c1) "true" "false") "}")))
+              (ffi-state-set (make-livebundlev17 sl1 cvs1 (livebundlev17-imgs b0) (livebundlev17-img-bytes b0)))
+              (commit-live-out sl1 out out-buf out-cap)))))))))
+
+;; Exact 7-argument generation-bound host-only canvas RGBA pixel transfer export (§12.2.5):
+;; Reads strictly from host-only LiveBundleV17 (never jsrealm-vars!) and validates all 5 identity fields + len == 4*w*h.
+(def browser-js-read-canvas-rgba ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (gen i64)
+                                  (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((b0 (live-bundle)) (sl (livebundlev17-slot b0)))
+    (cond
+      ((or (fx< nav-seq 1) (fx<= inc 0) (fx< cturn 0) (fx< uid 1) (fx<= gen 0) (fx< out-cap 0)) -1)
+      ((or (not (liveslotv15-has-realm sl))
+           (not (fx= inc (liveslotv15-incarnation sl)))
+           (not (fx= nav-seq (d15/navquotareg-seq (liveslotv15-nav-reg sl))))
+           (not (has (livebundlev17-canvases b0) uid))) 0)
+      (t
+       (let* ((rec (get (livebundlev17-canvases b0) uid))
+              (px (jscanvasrec-rgba rec))
+              (need (fxshl (fx* (jscanvasrec-w rec) (jscanvasrec-h rec)) 2)))
+         (if (or (not (fx= (jscanvasrec-nav-seq rec) nav-seq))
+                 (not (fx= (jscanvasrec-inc rec) inc))
+                 (not (fx= (jscanvasrec-cturn rec) cturn))
+                 (not (fx= (jscanvasrec-gen rec) gen))
+                 (not (fx= (len px) need)))
+           0
+           (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
+             (fx- -1 need)
+             (progn (ffi-write-bytes out-buf out-cap px) need))))))))
+
+;; Per-node request-bound immutable image provenance ingress (`#73` ImgSnapV16):
+;; Stored strictly in host-only LiveBundleV17 (one slot per node_uid, strictly monotonic req_id, <= 64 nodes, <= 16 MiB total).
+(def browser-js-put-image-snap-v17 ((nav-seq i64) (inc i64) (node-uid i64) (img-req-id i64)
+                                    (w i64) (h i64) (tainted i64) (rgba-ptr any) (rgba-len i64)) -> i64 !ffi
+  (let* ((b0 (live-bundle)) (sl (livebundlev17-slot b0)))
+    (cond
+      ((or (fx< nav-seq 1) (fx<= inc 0) (fx< node-uid 1) (fx< img-req-id 1)
+           (fx< w 1) (fx> w 1024) (fx< h 1) (fx> h 1024) (fx> (fx* w h) 262144)
+           (and (not (fx= tainted 0)) (not (fx= tainted 1)))
+           (ffi-ptr-null? rgba-ptr) (not (fx= rgba-len (fxshl (fx* w h) 2)))) -1)
+      ((or (not (liveslotv15-has-realm sl))
+           (not (fx= inc (liveslotv15-incarnation sl)))
+           (not (fx= nav-seq (d15/navquotareg-seq (liveslotv15-nav-reg sl))))) 0)
+      (t
+       (let* ((im0 (livebundlev17-imgs b0))
+              (had? (has im0 node-uid))
+              (old-req (if had? (jsimgrec-req-id (get im0 node-uid)) 0))
+              (old-b (if had? (len (jsimgrec-rgba (get im0 node-uid))) 0))
+              (new-tot (fx+ (fx- (livebundlev17-img-bytes b0) old-b) rgba-len)))
+         (cond
+           ((fx<= img-req-id old-req) 0)
+           ((and (not had?) (fx>= (len im0) 64)) 0)
+           ((fx> new-tot 16777216) 0)
+           (t
+            (let ((rec (make-jsimgrec nav-seq inc node-uid img-req-id w h tainted (ffi-read-str rgba-ptr rgba-len))))
+              (ffi-state-set (make-livebundlev17 sl (livebundlev17-canvases b0) (put im0 node-uid rec) new-tot))
+              1))))))))
+
+(export-c "browser_js_canvas_draw_v17_json" browser-js-canvas-draw-v17-json
+  ((nav-seq i64) (uid i64) (w i64) (h i64) (cmd-ptr c-ptr) (cmd-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_read_canvas_rgba" browser-js-read-canvas-rgba
+  ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (gen i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_put_image_snap_v17" browser-js-put-image-snap-v17
+  ((nav-seq i64) (inc i64) (node-uid i64) (img-req-id i64) (w i64) (h i64) (tainted i64)
+   (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
