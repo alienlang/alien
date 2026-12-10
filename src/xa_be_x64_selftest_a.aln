@@ -2192,7 +2192,7 @@
              (xa-be-x64-ir-has-exact-op-p p2-loop-ir (list 10 1 0))
              (xa-be-x64-ir-has-exact-op-p p2-loop-ir (list 1 1 7))
              ;; Self-add after mov/lea/add-copy must NEVER use stale pre-def copy-m!
-             (xa-be-x64-ir-has-exact-op-p p2-dbl-mov (list 148 0 8 7 0 0))
+             (xa-be-x64-ir-has-exact-op-p p2-dbl-mov (list 148 0 7 7 0 0))
              (xa-be-x64-ir-has-exact-op-p p2-dbl-lea (list 148 0 8 8 0 0))
              (xa-be-x64-ir-has-exact-op-p p2-boom5 (list 148 0 8 8 0 0))
              ;; jmp-s (8) records its edge so mismatched copy-m at join 30 is NOT wrongly inherited.

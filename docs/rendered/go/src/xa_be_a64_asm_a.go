@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 111 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 129 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -107,6 +107,32 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -196,24 +222,31 @@ func xaBeA64PeepAlDelCopy(r int64, al XaBeA64RegPairList, acc XaBeA64RegPairList
 	}
 }
 
-// Read-only presence check for `r` in CSE alist to avoid allocating when absent.
+// Read-only presence check for `r` in CSE alist (including 2-reg `orr-r` entries) to avoid allocating when absent.
 func xaBeA64PeepAlHasAndP(r int64, al any) bool {
 	if (al == nil) {
 		return nil
-	} else if ((alHead(alHead(al)) == r) || (alHead(alTail(alHead(al))) == r)) {
+	} else if alTruthy(func() any {
+		p := alHead(al)
+		return ((alHead(p) == r) ||
+			(alHead(alTail(p)) == r) ||
+			(alEq(nth(1, alTail(p)), alSym("orr-r")) && (nth(2, alTail(p)) == r)))
+	}()) {
 		return true
 	} else {
 		return xaBeA64PeepAlHasAndP(r, alTail(al))
 	}
 }
 
-// Tail-recursive filter removing CSE entries mentioning `r`.
+// Tail-recursive filter removing CSE entries mentioning `r` (including 2-reg `orr-r` entries).
 func xaBeA64PeepAlDelAndLoop(r int64, al any, acc any) any {
 	if (al == nil) {
 		return acc
 	} else {
 		p := alHead(al)
-		if ((alHead(p) == r) || (alHead(alTail(p)) == r)) {
+		if ((alHead(p) == r) ||
+			(alHead(alTail(p)) == r) ||
+			(alEq(nth(1, alTail(p)), alSym("orr-r")) && (nth(2, alTail(p)) == r))) {
 			return xaBeA64PeepAlDelAndLoop(r, alTail(al), acc)
 		} else {
 			return xaBeA64PeepAlDelAndLoop(r, alTail(al), alCons(p, acc))
@@ -387,7 +420,12 @@ func xaBeA64PeepBuildJmpMapEx(xs any, jmpM any, condM any, hasFt any) any {
 			tl := xaBeA64PeepFirstNonlblTail(r1)
 			nxt := func() any { if (tl == nil) { return nil }; return alHead(tl) }()
 			nop := func() any { if (nxt == nil) { return nil }; return alHead(nxt) }()
-			if (alEq(nop, alSym("b")) &&
+			if (pairp(r1) &&
+				alEq(alHead(alHead(r1)), alSym("lbl")) &&
+				alTruthy(xaBeA64PeepLocalLblP(nth(1, alHead(r1)))) &&
+				(!(alEqual(nth(1, alHead(r1)), l)))) {
+				return xaBeA64PeepBuildJmpMapEx(r1, alPut(jmpM, l, nth(1, alHead(r1))), condM, hasFt)
+			} else if (alEq(nop, alSym("b")) &&
 				alTruthy(xaBeA64PeepLocalLblP(nth(1, nxt))) &&
 				(!(alEqual(nth(1, nxt), l)))) {
 				return xaBeA64PeepBuildJmpMapEx(r1, alPut(jmpM, l, nth(1, nxt)), condM, hasFt)
@@ -920,6 +958,21 @@ func xaBeA64PeepLabelInfoLoop(xs any, refM any, flagM any, fjmps any, ret1M any,
 				seen,
 				func() any { if alHas(backM, l) { return backM }; return alPut(backM, l, true) }(),
 			)
+		case alSym("bl"):
+			l := alHead(alTail(ins))
+			if alTruthy(xaBeA64PeepLocalLblP(l)) {
+				return xaBeA64PeepLabelInfoLoop(
+					rest,
+					xaBeA64PeepBumpRef(refM, l),
+					flagM,
+					fjmps,
+					ret1M,
+					seen,
+					func() any { if alHas(backM, l) { return backM }; return alPut(backM, l, true) }(),
+				)
+			} else {
+				return xaBeA64PeepLabelInfoLoop(rest, refM, flagM, fjmps, ret1M, seen, backM)
+			}
 		case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"):
 			l := nth(2, ins)
 			return xaBeA64PeepLabelInfoLoop(
@@ -1151,17 +1204,19 @@ func xaBeA64PeepKillsGprP(ins any, d any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("movz"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("cset"), alSym("mrs-cntvct"), alSym("mrs-tpidr"), alSym("mrs-ctr-el0"), alSym("mrs-sysreg"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
+	case alSym("movz"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("adr-ldr-w"), alSym("adr-ldr-h"), alSym("adr-ldr-b"), alSym("adrp-lbl"), alSym("adrp-add-lbl"), alSym("adrp-ldr-lbl"), alSym("cset"), alSym("mrs-cntvct"), alSym("mrs-tpidr"), alSym("mrs-ctr-el0"), alSym("mrs-sysreg"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
 		return (nth(1, ins) == d)
+	case alSym("mov-fp-sp"):
+		return (d == 29)
 	case alSym("mov-rr"), alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("ror-i32"), alSym("ror-i64"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"), alSym("ldur-x"), alSym("ldr-x"), alSym("ldur-w"), alSym("ldr-w"), alSym("ldursw-x"), alSym("ldrsw-x"), alSym("ldur-h"), alSym("ldr-h"), alSym("ldursh-x"), alSym("ldrsh-x"), alSym("ldur-b"), alSym("ldr-b"), alSym("ldursb-x"), alSym("ldrsb-x"):
 		return ((nth(1, ins) == d) && (!(nth(2, ins) == d)))
 	case alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("udiv32"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"):
 		return ((nth(1, ins) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d)))
 	case alSym("madd"), alSym("msub"):
 		return ((nth(1, ins) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d)) && (!(nth(4, ins) == d)))
-	case alSym("ldp-off"):
+	case alSym("ldp-off"), alSym("ldp-post"):
 		return (((nth(1, ins) == d) || (nth(2, ins) == d)) && (!(nth(3, ins) == d)))
-	case alSym("adr-str-x"):
+	case alSym("adr-str-x"), alSym("adr-str-w"), alSym("adr-str-h"), alSym("adr-str-b"), alSym("adrp-str-lbl"):
 		return ((nth(2, ins) == d) && (!(nth(1, ins) == d)))
 	default:
 		return nil
@@ -1236,25 +1291,37 @@ func xaBeA64PeepNotReadsGprP(ins any, d any) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("lbl"), alSym("movz"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("cset"):
+	case alSym("lbl"), alSym("movz"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("adr-ldr-x"), alSym("adr-ldr-w"), alSym("adr-ldr-h"), alSym("adr-ldr-b"), alSym("adrp-lbl"), alSym("adrp-add-lbl"), alSym("adrp-ldr-lbl"), alSym("cset"), alSym("nop"), alSym("yield"), alSym("clrex"), alSym("dmb-ish"), alSym("dmb-osh"), alSym("dmb-ishld"), alSym("dmb-oshld"), alSym("dsb-ish"), alSym("dsb-ishst"), alSym("dsb-sy"), alSym("isb"), alSym("mrs-cntvct"), alSym("mrs-tpidr"), alSym("mrs-ctr-el0"), alSym("mrs-sysreg"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("fcsel-d"), alSym("fmov-dd"), alSym("fmov-di"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fcvt-sh"), alSym("fcvt-hs"), alSym("v-mov"), alSym("v-movi0"), alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fsqrt"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-eor"), alSym("v-bsl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-elt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-fcvtl-h"), alSym("v-fcvtl2-h"), alSym("v-fcvtn-h"), alSym("v-fcvtn2-h"), alSym("v-sxtl"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-rev32"), alSym("v-smull-h8"), alSym("v-smull2-h8"), alSym("v-smull-s4"), alSym("v-smull2-s4"), alSym("v-addp-s4"), alSym("v-saddlp-s4"):
 		return true
-	case alSym("mov-rr"), alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("ror-i32"), alSym("ror-i64"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"), alSym("ldur-x"), alSym("ldr-x"), alSym("ldur-w"), alSym("ldr-w"), alSym("ldursw-x"), alSym("ldrsw-x"), alSym("ldur-h"), alSym("ldr-h"), alSym("ldursh-x"), alSym("ldrsh-x"), alSym("ldur-b"), alSym("ldr-b"), alSym("ldursb-x"), alSym("ldrsb-x"):
+	case alSym("mov-fp-sp"), alSym("sub-sp"), alSym("add-sp"):
+		return (!(d == 31))
+	case alSym("mov-sp-fp"):
+		return (!(d == 29))
+	case alSym("sub-sp-r"):
+		return ((!(d == 31)) && (!(nth(1, ins) == d)))
+	case alSym("movk"):
+		return (!(nth(1, ins) == d))
+	case alSym("mov-rr"), alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("ror-i32"), alSym("ror-i64"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"), alSym("fmov-dx"), alSym("fmov-sx"), alSym("scvtf-dx"), alSym("ldur-x"), alSym("ldr-x"), alSym("ldur-w"), alSym("ldr-w"), alSym("ldursw-x"), alSym("ldrsw-x"), alSym("ldur-h"), alSym("ldr-h"), alSym("ldursh-x"), alSym("ldrsh-x"), alSym("ldur-b"), alSym("ldr-b"), alSym("ldursb-x"), alSym("ldrsb-x"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"):
 		return (!(nth(2, ins) == d))
-	case alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("udiv32"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"):
+	case alSym("v-dup-gpr"):
+		return (!(nth(3, ins) == d))
+	case alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("udiv32"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
 		return ((!(nth(2, ins) == d)) && (!(nth(3, ins) == d)))
 	case alSym("madd"), alSym("msub"):
 		return ((!(nth(2, ins) == d)) && (!(nth(3, ins) == d)) && (!(nth(4, ins) == d)))
-	case alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-bm"), alSym("tst-bm0"), alSym("adr-str-x"):
+	case alSym("cmp-i"), alSym("cmn-i"), alSym("cmp-i12"), alSym("cmn-i12"), alSym("ccmp-i"), alSym("tst-bm"), alSym("tst-bm0"), alSym("adr-str-x"), alSym("adr-str-w"), alSym("adr-str-h"), alSym("adr-str-b"), alSym("adrp-str-lbl"):
 		return (!(nth(1, ins) == d))
 	case alSym("cmp-r"), alSym("cmp-sp"), alSym("cmp-r-asr63"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"):
 		return ((!(nth(1, ins) == d)) && (!(nth(2, ins) == d)))
-	case alSym("stur-x"), alSym("str-x"), alSym("stur-w"), alSym("str-w"), alSym("stur-h"), alSym("str-h"), alSym("stur-b"), alSym("str-b"):
+	case alSym("stur-x"), alSym("str-x"), alSym("stur-w"), alSym("str-w"), alSym("stur-h"), alSym("str-h"), alSym("stur-b"), alSym("str-b"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"):
 		return ((!(nth(1, ins) == d)) && (!(nth(2, ins) == d)))
+	case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"):
+		return ((!(nth(1, ins) == d)) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d)))
 	case alSym("ldur-d"), alSym("ldr-d"), alSym("ldur-s"), alSym("ldr-s"), alSym("ldur-q"), alSym("ldr-q"), alSym("stur-d"), alSym("str-d"), alSym("stur-s"), alSym("str-s"), alSym("stur-q"), alSym("str-q"):
 		return (!(nth(2, ins) == d))
-	case alSym("stp-off"), alSym("ldp-off"):
+	case alSym("stp-off"), alSym("stp-pre"):
 		return ((!(nth(1, ins) == d)) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d)))
-	case alSym("stp-d-off"), alSym("ldp-d-off"), alSym("stp-q-off"), alSym("ldp-q-off"):
+	case alSym("ldp-off"), alSym("ldp-post"), alSym("stp-d-off"), alSym("ldp-d-off"), alSym("stp-q-off"), alSym("ldp-q-off"):
 		return (!(nth(3, ins) == d))
 	default:
 		return nil
@@ -1375,33 +1442,39 @@ func xaBeA64PeepFoldAddAdd(ins any, ins1 any) any {
 	}
 }
 
-// Fold `(mul d rn rm)` + `(add-r/sub-r d ...)` overwriting `d` into single-instruction `madd`/`msub`.
-func xaBeA64PeepFoldMulAdd(ins any, ins1 any) any {
+// Fold `(mul d rn rm)` + `(add-r/sub-r xd ...)` into single-instruction `madd`/`msub` when `d` is overwritten or dead in `rest`.
+func xaBeA64PeepFoldMulAddEx(ins any, ins1 any, rest any) any {
 	d := nth(1, ins)
 	op1 := alHead(ins1)
-	if ((!(d < 31)) || (d == 29) || (!(alEqual(nth(1, ins1), d)))) {
+	if ((!(d < 31)) || (d == 29) || (!(alEq(op1, alSym("add-r")) || alEq(op1, alSym("sub-r"))))) {
 		return nil
-	} else if alEq(op1, alSym("add-r")) {
-		a := nth(2, ins1)
-		b := nth(3, ins1)
-		if (alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
-			return []any{alSym("madd"), d, nth(2, ins), nth(3, ins), b}
-		} else if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
-			return []any{alSym("madd"), d, nth(2, ins), nth(3, ins), a}
-		} else {
-			return nil
-		}
-	} else if alEq(op1, alSym("sub-r")) {
-		a := nth(2, ins1)
-		b := nth(3, ins1)
-		if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
-			return []any{alSym("msub"), d, nth(2, ins), nth(3, ins), a}
-		} else {
-			return nil
-		}
 	} else {
-		return nil
+		xd := nth(1, ins1)
+		a := nth(2, ins1)
+		b := nth(3, ins1)
+		if ((!(xd < 31)) ||
+			(xd == 29) ||
+			(!(alEqual(xd, d) || alTruthy(xaBeA64PeepGprDeadInP(rest, d, 16))))) {
+			return nil
+		} else if alEq(op1, alSym("add-r")) {
+			if (alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
+				return []any{alSym("madd"), xd, nth(2, ins), nth(3, ins), b}
+			} else if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
+				return []any{alSym("madd"), xd, nth(2, ins), nth(3, ins), a}
+			} else {
+				return nil
+			}
+		} else if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
+			return []any{alSym("msub"), xd, nth(2, ins), nth(3, ins), a}
+		} else {
+			return nil
+		}
 	}
+}
+
+// Fold `(mul d rn rm)` + `(add-r/sub-r d ...)` overwriting `d` into single-instruction `madd`/`msub`.
+func xaBeA64PeepFoldMulAdd(ins any, ins1 any) any {
+	return xaBeA64PeepFoldMulAddEx(ins, ins1, nil)
 }
 
 // Map unshifted 3-reg ALU/logical op + shift kind (`lsl`/`lsr`/`asr`) to shifted-register mnemonic.
@@ -1868,8 +1941,10 @@ func xaBeA64PeepOpExt(op any) any {
 		return alCons(alSym("zext"), 7)
 	case alSym("v-umov-h"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldr-rh"):
 		return alCons(alSym("zext"), 15)
-	case alSym("v-umov-s"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"):
+	case alSym("v-umov-s"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"), alSym("udiv32"):
 		return alCons(alSym("zext"), 31)
+	case alSym("clz"):
+		return alCons(alSym("zext"), 6)
 	case alSym("cset"):
 		return alCons(alSym("zext"), 0)
 	default:
@@ -2032,7 +2107,192 @@ func xaBeA64PeepMemCrossP(mem any, mid any) any {
 				((!(alTruthy(nth(1, mem)))) || (!(alTruthy(xaBeA64PeepMidReadsP(mid, r))))))))
 }
 
-// Pair across one pure instruction, sinking the first op if possible. Return (suffix . replacement).
+// Describe an `x29`-based private frame load/store as `(is-ld off width r1 r2 rcls)`, or nil for other ops.
+// local
+func xaBeA64PeepFpMidInfo(ins any) any {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("ldr-x"), alSym("ldur-x"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 8, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("str-x"), alSym("stur-x"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 8, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 4, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("str-w"), alSym("stur-w"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 4, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 2, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("str-h"), alSym("stur-h"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 2, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 1, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("str-b"), alSym("stur-b"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 1, nth(1, ins), -1, alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("ldr-d"), alSym("ldur-d"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 8, nth(1, ins), -1, alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("str-d"), alSym("stur-d"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 8, nth(1, ins), -1, alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("ldr-s"), alSym("ldur-s"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 4, nth(1, ins), -1, alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("str-s"), alSym("stur-s"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 4, nth(1, ins), -1, alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("ldr-q"), alSym("ldur-q"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{true, nth(3, ins), 16, nth(1, ins), -1, alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("str-q"), alSym("stur-q"):
+		if alEqual(nth(2, ins), 29) {
+			return []any{nil, nth(3, ins), 16, nth(1, ins), -1, alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("ldp-off"):
+		if alEqual(nth(3, ins), 29) {
+			return []any{true, alWrap((nth(4, ins) * 8)), 16, nth(1, ins), nth(2, ins), alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("stp-off"):
+		if alEqual(nth(3, ins), 29) {
+			return []any{nil, alWrap((nth(4, ins) * 8)), 16, nth(1, ins), nth(2, ins), alSym("x")}
+		} else {
+			return nil
+		}
+	case alSym("ldp-d-off"):
+		if alEqual(nth(3, ins), 29) {
+			return []any{true, alWrap((nth(4, ins) * 8)), 16, nth(1, ins), nth(2, ins), alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("stp-d-off"):
+		if alEqual(nth(3, ins), 29) {
+			return []any{nil, alWrap((nth(4, ins) * 8)), 16, nth(1, ins), nth(2, ins), alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("ldp-q-off"):
+		if alEqual(nth(3, ins), 29) {
+			return []any{true, alWrap((nth(4, ins) * 16)), 32, nth(1, ins), nth(2, ins), alSym("f")}
+		} else {
+			return nil
+		}
+	case alSym("stp-q-off"):
+		if alEqual(nth(3, ins), 29) {
+			return []any{nil, alWrap((nth(4, ins) * 16)), 32, nth(1, ins), nth(2, ins), alSym("f")}
+		} else {
+			return nil
+		}
+	default:
+		return nil
+	}
+}
+
+// True when `mid` is safe to slide across a load/store in `mem` (either a pure reg op or a strictly disjoint `[x29]` access).
+// local
+func xaBeA64PeepMidCanCrossP(mem any, mid any) any {
+	if alTruthy(xaBeA64PeepPureRegMidP(mid)) {
+		return xaBeA64PeepMemCrossP(mem, mid)
+	} else if (nth(3, mem) == 29) {
+		fi := xaBeA64PeepFpMidInfo(mid)
+		if (fi == nil) {
+			return nil
+		} else {
+			o0 := nth(4, mem)
+			sz0 := nth(5, mem)
+			mld := nth(0, fi)
+			mo := nth(1, fi)
+			mw := nth(2, fi)
+			mr1 := nth(3, fi)
+			mr2 := nth(4, fi)
+			mk := nth(5, fi)
+			k0 := func() any { if alEq(nth(0, mem), alSym("x")) { return alSym("x") }; return alSym("f") }()
+			ld0 := nth(1, mem)
+			rt0 := nth(2, mem)
+			return alAnd(
+				((alWrap((o0 + sz0)) <= mo) || (alWrap((mo + mw)) <= o0)),
+				func() any {
+					return alAnd(
+						((!alTruthy(mld)) || (!(alEq(mk, alSym("x")))) || ((!(mr1 == 29)) && (!(mr2 == 29)))),
+						func() any {
+							return alOr(
+								(!(alEq(k0, mk))),
+								func() any {
+									return func() any { if alTruthy(ld0) { return ((!(rt0 == mr1)) && (!(rt0 == mr2))) }; return ((!alTruthy(mld)) || ((!(rt0 == mr1)) && (!(rt0 == mr2)))) }()
+								},
+							)
+						},
+					)
+				},
+			)
+		}
+	} else {
+		return nil
+	}
+}
+
+// True when `mid` can potentially be crossed by `m0` (pure GPR op or disjoint `[x29]` access when `m0` is `[x29]`).
+// local
+func xaBeA64PeepMidCandP(m0 any, mid any) any {
+	return alOr(
+		xaBeA64PeepPureRegMidP(mid),
+		func() any {
+			return ((nth(3, m0) == 29) && (!(xaBeA64PeepFpMidInfo(mid) == nil)))
+		},
+	)
+}
+
+// Pair across one middle instruction, sinking the first op if possible. Return (suffix . replacement).
 // local
 func xaBeA64PeepPairOverOne(i0 any, m0 any, r1 any) any {
 	mid := alHead(r1)
@@ -2040,16 +2300,16 @@ func xaBeA64PeepPairOverOne(i0 any, m0 any, r1 any) any {
 	p := xaBeA64PeepTryPairLdst(i0, i2)
 	if (p == nil) {
 		return nil
-	} else if alTruthy(xaBeA64PeepMemCrossP(m0, mid)) {
+	} else if alTruthy(xaBeA64PeepMidCanCrossP(m0, mid)) {
 		return alCons(alTail(alTail(r1)), []any{mid, p})
-	} else if alTruthy(xaBeA64PeepMemCrossP(xaBeA64PeepMemInfo(i2), mid)) {
+	} else if alTruthy(xaBeA64PeepMidCanCrossP(xaBeA64PeepMemInfo(i2), mid)) {
 		return alCons(alTail(alTail(r1)), []any{p, mid})
 	} else {
 		return nil
 	}
 }
 
-// Pair across two pure instructions without swapping the two middle instructions.
+// Pair across two middle instructions without swapping the two middle instructions.
 // local
 func xaBeA64PeepPairOverTwo(i0 any, m0 any, mid0 any, r2 any) any {
 	mid1 := alHead(r2)
@@ -2058,13 +2318,13 @@ func xaBeA64PeepPairOverTwo(i0 any, m0 any, mid0 any, r2 any) any {
 	if (p == nil) {
 		return nil
 	} else {
-		sink0 := xaBeA64PeepMemCrossP(m0, mid0)
+		sink0 := xaBeA64PeepMidCanCrossP(m0, mid0)
 		m3 := xaBeA64PeepMemInfo(i3)
-		if (alTruthy(sink0) && alTruthy(xaBeA64PeepMemCrossP(m0, mid1))) {
+		if (alTruthy(sink0) && alTruthy(xaBeA64PeepMidCanCrossP(m0, mid1))) {
 			return alCons(alTail(alTail(r2)), []any{mid0, mid1, p})
-		} else if (alTruthy(sink0) && alTruthy(xaBeA64PeepMemCrossP(m3, mid1))) {
+		} else if (alTruthy(sink0) && alTruthy(xaBeA64PeepMidCanCrossP(m3, mid1))) {
 			return alCons(alTail(alTail(r2)), []any{mid0, p, mid1})
-		} else if (alTruthy(xaBeA64PeepMemCrossP(m3, mid0)) && alTruthy(xaBeA64PeepMemCrossP(m3, mid1))) {
+		} else if (alTruthy(xaBeA64PeepMidCanCrossP(m3, mid0)) && alTruthy(xaBeA64PeepMidCanCrossP(m3, mid1))) {
 			return alCons(alTail(alTail(r2)), []any{p, mid0, mid1})
 		} else {
 			return nil
@@ -2072,10 +2332,123 @@ func xaBeA64PeepPairOverTwo(i0 any, m0 any, mid0 any, r2 any) any {
 	}
 }
 
-// Prefer the nearest pair; never cross a label, branch, flag op, or other memory access.
+// Pair across three middle instructions without reordering the middle instructions.
+// local
+func xaBeA64PeepPairOverThree(i0 any, m0 any, mid0 any, mid1 any, r3 any) any {
+	mid2 := alHead(r3)
+	i4 := alHead(alTail(r3))
+	p := xaBeA64PeepTryPairLdst(i0, i4)
+	if (p == nil) {
+		return nil
+	} else {
+		s0 := xaBeA64PeepMidCanCrossP(m0, mid0)
+		s1 := alAnd(s0, func() any { return xaBeA64PeepMidCanCrossP(m0, mid1) })
+		s2 := alAnd(s1, func() any { return xaBeA64PeepMidCanCrossP(m0, mid2) })
+		m4 := xaBeA64PeepMemInfo(i4)
+		h2 := xaBeA64PeepMidCanCrossP(m4, mid2)
+		h1 := alAnd(h2, func() any { return xaBeA64PeepMidCanCrossP(m4, mid1) })
+		h0 := alAnd(h1, func() any { return xaBeA64PeepMidCanCrossP(m4, mid0) })
+		if alTruthy(s2) {
+			return alCons(alTail(alTail(r3)), []any{mid0, mid1, mid2, p})
+		} else if (alTruthy(s1) && alTruthy(h2)) {
+			return alCons(alTail(alTail(r3)), []any{mid0, mid1, p, mid2})
+		} else if (alTruthy(s0) && alTruthy(h1)) {
+			return alCons(alTail(alTail(r3)), []any{mid0, p, mid1, mid2})
+		} else if alTruthy(h0) {
+			return alCons(alTail(alTail(r3)), []any{p, mid0, mid1, mid2})
+		} else {
+			return nil
+		}
+	}
+}
+
+// Detect a 4-instruction `x16` 16-byte copy between disjoint `x28`/`x29` bases (`ldr/ldur x16; str/stur x16` x2)
+// and fuse it into `ldp-off 16 17` + `stp-off 16 17` when `x17` is proven dead in the suffix.
+// local
+func xaBeA64PeepPairCopy16(xs any, x17Ok any) any {
+	if ((!alTruthy(x17Ok)) ||
+		(!(pairp(xs) &&
+			pairp(alTail(xs)) &&
+			pairp(alTail(alTail(xs))) &&
+			pairp(alTail(alTail(alTail(xs))))))) {
+		return nil
+	} else {
+		i0 := nth(0, xs)
+		i1 := nth(1, xs)
+		i2 := nth(2, xs)
+		i3 := nth(3, xs)
+		m0 := xaBeA64PeepMemInfo(i0)
+		m1 := xaBeA64PeepMemInfo(i1)
+		m2 := xaBeA64PeepMemInfo(i2)
+		m3 := xaBeA64PeepMemInfo(i3)
+		if ((!(m0 == nil)) &&
+			(!(m1 == nil)) &&
+			(!(m2 == nil)) &&
+			(!(m3 == nil)) &&
+			alEq(nth(0, m0), alSym("x")) &&
+			alTruthy(nth(1, m0)) &&
+			(nth(2, m0) == 16) &&
+			alEq(nth(0, m1), alSym("x")) &&
+			(!(alTruthy(nth(1, m1)))) &&
+			(nth(2, m1) == 16) &&
+			alEq(nth(0, m2), alSym("x")) &&
+			alTruthy(nth(1, m2)) &&
+			(nth(2, m2) == 16) &&
+			alEq(nth(0, m3), alSym("x")) &&
+			(!(alTruthy(nth(1, m3)))) &&
+			(nth(2, m3) == 16) &&
+			(nth(3, m0) == nth(3, m2)) &&
+			(nth(3, m1) == nth(3, m3)) &&
+			(((nth(3, m0) == 28) && (nth(3, m1) == 29)) ||
+				((nth(3, m0) == 29) && (nth(3, m1) == 28)) ||
+				((nth(3, m0) == 29) &&
+					(nth(3, m1) == 29) &&
+					(!(nth(4, m0) == nth(4, m1))) &&
+					(!(nth(4, m0) == nth(4, m3))) &&
+					(!(nth(4, m2) == nth(4, m1))) &&
+					(!(nth(4, m2) == nth(4, m3)))))) {
+			s0 := nth(4, m0)
+			s1 := nth(4, m2)
+			d0 := nth(4, m1)
+			d1 := nth(4, m3)
+			sfwd := (s1 == alWrap((s0 + 8)))
+			srev := ((!alTruthy(sfwd)) && (s0 == alWrap((s1 + 8))))
+			dfwd := (d1 == alWrap((d0 + 8)))
+			drev := ((!alTruthy(dfwd)) && (d0 == alWrap((d1 + 8))))
+			tail := alTail(alTail(alTail(alTail(xs))))
+			if ((alTruthy(sfwd) || alTruthy(srev)) &&
+				(alTruthy(dfwd) || alTruthy(drev)) &&
+				alTruthy(xaBeA64PeepGprDeadInP(tail, 16, 8)) &&
+				alTruthy(xaBeA64PeepGprDeadInP(tail, 17, 8))) {
+				slo := func() any { if alTruthy(sfwd) { return s0 }; return s1 }()
+				dlo := func() any { if alTruthy(dfwd) { return d0 }; return d1 }()
+				sq := func() any { if (alMod(slo, 8) == 0) { return alDiv(slo, 8) }; return 999 }()
+				dq := func() any { if (alMod(dlo, 8) == 0) { return alDiv(dlo, 8) }; return 999 }()
+				if ((sq >= -64) && (sq <= 63) && (dq >= -64) && (dq <= 63)) {
+					lr0 := func() any { if alTruthy(sfwd) { return 16 }; return 17 }()
+					lr1 := func() any { if alTruthy(sfwd) { return 17 }; return 16 }()
+					sr0 := func() any { if alTruthy(dfwd) { return 16 }; return 17 }()
+					sr1 := func() any { if alTruthy(dfwd) { return 17 }; return 16 }()
+					return alCons(tail, []any{
+						[]any{alSym("ldp-off"), lr0, lr1, nth(3, m0), sq},
+						[]any{alSym("stp-off"), sr0, sr1, nth(3, m1), dq},
+					})
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Prefer the nearest pair; never cross a label, branch, flag op, or potentially aliasing memory access.
 // When `fp-only` is true (functions with volatile ops), pair only `x29` frame accesses so MMIO ops never merge.
 // local
-func xaBeA64PeepPairAt(xs any, fpOnly any) any {
+func xaBeA64PeepPairAt(xs any, fpOnly any, x17Ok any) any {
 	i0 := alHead(xs)
 	m0 := xaBeA64PeepMemInfo(i0)
 	r1 := alTail(xs)
@@ -2087,7 +2460,9 @@ func xaBeA64PeepPairAt(xs any, fpOnly any) any {
 		p := xaBeA64PeepTryPairLdst(i0, i1)
 		if alTruthy(p) {
 			return alCons(r2, []any{p})
-		} else if (pairp(r2) && alTruthy(xaBeA64PeepPureRegMidP(i1))) {
+		} else if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PeepPairCopy16(xs, x17Ok))) {
+			return xaBeA64PeepPairCopy16(xs, x17Ok)
+		} else if (pairp(r2) && alTruthy(xaBeA64PeepMidCandP(m0, i1))) {
 			return alOr(
 				xaBeA64PeepPairOverOne(i0, m0, r1),
 				func() any {
@@ -2095,9 +2470,24 @@ func xaBeA64PeepPairAt(xs any, fpOnly any) any {
 						pairp(alTail(r2)),
 						func() any {
 							return alAnd(
-								xaBeA64PeepPureRegMidP(alHead(r2)),
+								xaBeA64PeepMidCandP(m0, alHead(r2)),
 								func() any {
-									return xaBeA64PeepPairOverTwo(i0, m0, i1, r2)
+									return alOr(
+										xaBeA64PeepPairOverTwo(i0, m0, i1, r2),
+										func() any {
+											return alAnd(
+												pairp(alTail(alTail(r2))),
+												func() any {
+													return alAnd(
+														xaBeA64PeepMidCandP(m0, alHead(alTail(r2))),
+														func() any {
+															return xaBeA64PeepPairOverThree(i0, m0, i1, alHead(r2), alTail(r2))
+														},
+													)
+												},
+											)
+										},
+									)
 								},
 							)
 						},
@@ -2112,7 +2502,7 @@ func xaBeA64PeepPairAt(xs any, fpOnly any) any {
 
 // Scan for the first pair so pair-free functions can retain their original list.
 // local
-func xaBeA64PeepHasPairP(xs any, fpOnly any) any {
+func xaBeA64PeepHasPairP(xs any, fpOnly any, x17Ok any) any {
 	return alAnd(
 		pairp(xs),
 		func() any {
@@ -2120,9 +2510,9 @@ func xaBeA64PeepHasPairP(xs any, fpOnly any) any {
 				pairp(alTail(xs)),
 				func() any {
 					return alOr(
-						xaBeA64PeepPairAt(xs, fpOnly),
+						xaBeA64PeepPairAt(xs, fpOnly, x17Ok),
 						func() any {
-							return xaBeA64PeepHasPairP(alTail(xs), fpOnly)
+							return xaBeA64PeepHasPairP(alTail(xs), fpOnly, x17Ok)
 						},
 					)
 				},
@@ -2274,13 +2664,342 @@ func xaBeA64PeepPairRqLoop(xs any, a16 any, acc any) any {
 	}
 }
 
-// Linear post-peephole X/D/Q pairing across up to two pure register ops (restricted to `x29` when `fp-only` is true).
-func xaBeA64PeepPairLdstEx(xs any, acc any, fpOnly any) any {
-	xs1 := func() any { if ((acc == nil) && (!(alTruthy(xaBeA64PeepHasPairP(xs, fpOnly))))) { return xs }; return xaBeA64PeepPairLdstLoop(xs, acc, fpOnly) }()
-	if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PeepHasRqP(xs1))) {
-		return xaBeA64PeepPairRqLoop(xs1, map[any]any{}, nil)
+// True when `ins` is safe to cross while scanning straight-line prologue stores for a dead-init `[x29, off]` overwrite.
+// local
+func xaBeA64PeepFpinitCrossP(ins any, off any) any {
+	op := alHead(ins)
+	if (alEq(op, alSym("lbl")) ||
+		alEq(op, alSym("b")) ||
+		alEq(op, alSym("b-far")) ||
+		alEq(op, alSym("bcond")) ||
+		alEq(op, alSym("bcond-far")) ||
+		alEq(op, alSym("cbz")) ||
+		alEq(op, alSym("cbnz")) ||
+		alEq(op, alSym("cbz-far")) ||
+		alEq(op, alSym("cbnz-far")) ||
+		alEq(op, alSym("tbz")) ||
+		alEq(op, alSym("tbnz")) ||
+		alEq(op, alSym("tbz-far")) ||
+		alEq(op, alSym("tbnz-far")) ||
+		alEq(op, alSym("bl")) ||
+		alEq(op, alSym("blr")) ||
+		alEq(op, alSym("br")) ||
+		alEq(op, alSym("ret")) ||
+		alEq(op, alSym("brk")) ||
+		alEq(op, alSym("svc"))) {
+		return nil
+	} else if alEq(op, alSym("stp-off")) {
+		return alAnd(
+			(nth(3, ins) == 29),
+			func() any {
+				return func() any {
+					o := alWrap((nth(4, ins) * 8))
+					return ((!(o == off)) && (!(alWrap((o + 8)) == off)))
+				}()
+			},
+		)
+	} else if (alEq(op, alSym("stur-x")) ||
+		alEq(op, alSym("str-x")) ||
+		alEq(op, alSym("ldur-x")) ||
+		alEq(op, alSym("ldr-x"))) {
+		return ((nth(2, ins) == 29) && (!(nth(3, ins) == off)))
+	} else if alEq(op, alSym("ldp-off")) {
+		return alAnd(
+			(nth(3, ins) == 29),
+			func() any {
+				return func() any {
+					o := alWrap((nth(4, ins) * 8))
+					return ((!(o == off)) && (!(alWrap((o + 8)) == off)))
+				}()
+			},
+		)
+	} else if alTruthy(xaBeA64PeepPureRegMidP(ins)) {
+		return (!(alEqual(nth(1, ins), 29)))
 	} else {
-		return xs1
+		return nil
+	}
+}
+
+// Scan up to `fuel` straight-line instructions after a prologue `stp-off` for an overwriting `stur-x`/`str-x` at `[x29, off]`
+// whose stored reg `rv` was not written along the way; returns `(rv . rest-without-store)` or nil.
+// local
+func xaBeA64PeepFpinitFind(xs any, off any, fuel any, writtenM any, prefRev any) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if ((alEq(op, alSym("stur-x")) || alEq(op, alSym("str-x"))) &&
+			(nth(2, ins) == 29) &&
+			(nth(3, ins) == off) &&
+			alTruthy(func() any {
+				rv := nth(1, ins)
+				return ((rv >= 0) && (rv <= 31) && (!(rv == 29)) && (!(alHas(writtenM, rv))))
+			}())) {
+			return alCons(nth(1, ins), xaRevPrepend(prefRev, alTail(xs)))
+		} else if alTruthy(xaBeA64PeepFpinitCrossP(ins, off)) {
+			wm1 := func() any {
+				if alEq(op, alSym("ldp-off")) {
+					return alPut(alPut(writtenM, nth(1, ins), true), nth(2, ins), true)
+				} else if (alEq(op, alSym("ldur-x")) ||
+					alEq(op, alSym("ldr-x")) ||
+					alTruthy(xaBeA64PeepSingleGprDefP(op))) {
+					return alPut(writtenM, nth(1, ins), true)
+				} else {
+					return writtenM
+				}
+			}()
+			return xaBeA64PeepFpinitFind(alTail(xs), off, alWrap((fuel - 1)), wm1, alCons(ins, prefRev))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+// `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
+// local
+func xaBeA64PeepFoldDeadFpInit(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		r1 := alTail(xs)
+		if (alEq(alHead(ins), alSym("stp-off")) &&
+			(nth(3, ins) == 29) &&
+			((nth(1, ins) == 16) || (nth(2, ins) == 16))) {
+			rt1 := nth(1, ins)
+			rt2 := nth(2, ins)
+			q := nth(4, ins)
+			o1 := alWrap((q * 8))
+			o2 := alWrap((o1 + 8))
+			h1 := func() any { if ((rt1 == 16) && (!(o1 == -8))) { return xaBeA64PeepFpinitFind(r1, o1, 16, map[any]any{}, nil) }; return nil }()
+			rt1n := func() any { if (h1 == nil) { return rt1 }; return alHead(h1) }()
+			r1a := func() any { if (h1 == nil) { return r1 }; return alTail(h1) }()
+			h2 := func() any { if ((rt2 == 16) && (!(o2 == -8))) { return xaBeA64PeepFpinitFind(r1a, o2, 16, map[any]any{}, nil) }; return nil }()
+			rt2n := func() any { if (h2 == nil) { return rt2 }; return alHead(h2) }()
+			r1b := func() any { if (h2 == nil) { return r1a }; return alTail(h2) }()
+			if ((h1 == nil) && (h2 == nil)) {
+				return xaBeA64PeepFoldDeadFpInit(r1, alCons(ins, acc))
+			} else {
+				return xaBeA64PeepFoldDeadFpInit(r1b, alCons([]any{alSym("stp-off"), rt1n, rt2n, 29, q}, acc))
+			}
+		} else {
+			return xaBeA64PeepFoldDeadFpInit(r1, alCons(ins, acc))
+		}
+	}
+}
+
+// True when `ins` is a pure framed-epilogue instruction immediately preceding `(ret)` eligible for tail-merging.
+// local
+func xaBeA64PeepEpiOpP(ins any) any {
+	op := alHead(ins)
+	return (alEqual(ins, []any{alSym("str-x"), 31, 28, 224}) ||
+		alEqual(ins, []any{alSym("mov-rr"), 31, 29}) ||
+		alEqual(ins, []any{alSym("ldp-post"), 29, 30, 31, 2}) ||
+		((alEq(op, alSym("ldp-off")) || alEq(op, alSym("ldp-d-off"))) && (nth(3, ins) == 29)) ||
+		((alEq(op, alSym("ldur-x")) ||
+				alEq(op, alSym("ldr-x")) ||
+				alEq(op, alSym("ldur-d")) ||
+				alEq(op, alSym("ldr-d"))) &&
+			(nth(2, ins) == 29)) ||
+		(alEq(op, alSym("add-i")) && (nth(1, ins) == 31) && (nth(2, ins) == 31)))
+}
+
+// Extract pure framed-epilogue prefix immediately before `(ret)` from reversed prefix `rev-pref` (must start with `ldp-post`).
+// local
+func xaBeA64PeepEpiTake(revPref any, acc any, n any) any {
+	if ((revPref == nil) || (n >= 12) || (!alTruthy(xaBeA64PeepEpiOpP(alHead(revPref))))) {
+		return alCons(n, acc)
+	} else {
+		return xaBeA64PeepEpiTake(alTail(revPref), alCons(alHead(revPref), acc), alWrap((n + 1)))
+	}
+}
+
+// True when `ins` is a tail-mergeable return or external tail-call terminator.
+// local
+func xaBeA64PeepEpiTermP(ins any) any {
+	op := alHead(ins)
+	return (alEq(op, alSym("ret")) ||
+		(alEq(op, alSym("b")) &&
+			stringp(nth(1, ins)) &&
+			(!(alTruthy(xaBeA64PeepLocalLblP(nth(1, ins)))))))
+}
+
+// Extract a mergeable epilogue prefix immediately before `term` from reversed prefix `rev-pref`:
+// either `>= 3` pure framed-epilogue insns ending in `(ldp-post 29 30 31 2)`, OR `(adr-ldr-x 0 "rt_val_t") (str-x 31 28 224)` before `(ret)`.
+// local
+func xaBeA64PeepEpiMatch(term any, revPref any) any {
+	if (pairp(revPref) && alEqual(alHead(revPref), []any{alSym("ldp-post"), 29, 30, 31, 2})) {
+		tk := xaBeA64PeepEpiTake(revPref, nil, 0)
+		if (alHead(tk) >= 3) {
+			return alCons(alHead(tk), alCons(term, alTail(tk)))
+		} else {
+			return nil
+		}
+	} else if (alEq(alHead(term), alSym("ret")) &&
+		pairp(revPref) &&
+		alEqual(alHead(revPref), []any{alSym("str-x"), 31, 28, 224}) &&
+		pairp(alTail(revPref)) &&
+		alEqual(alHead(alTail(revPref)), []any{alSym("adr-ldr-x"), 0, "rt_val_t"})) {
+		return alCons(2, []any{term, []any{alSym("adr-ldr-x"), 0, "rt_val_t"}, []any{alSym("str-x"), 31, 28, 224}})
+	} else {
+		return nil
+	}
+}
+
+// Scan `xs` to collect existing label names, framed-call/restore indicator, and occurrence counts of mergeable epilogues.
+// local
+func xaBeA64PeepEpiScan(xs any, revPref any, lblsM any, cntM any, framedP any) any {
+	if (xs == nil) {
+		return []any{lblsM, cntM, framedP}
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if alEq(op, alSym("lbl")) {
+			return xaBeA64PeepEpiScan(alTail(xs), nil, alPut(lblsM, nth(1, ins), true), cntM, framedP)
+		} else if alTruthy(xaBeA64PeepEpiTermP(ins)) {
+			mt := xaBeA64PeepEpiMatch(ins, revPref)
+			cm1 := func() any {
+				if (mt == nil) {
+					return cntM
+				} else {
+					key := alTail(mt)
+					return alPut(cntM, key, alWrap((func() any {
+						v := alGet(cntM, key)
+						if (v == nil) {
+							return 0
+						} else {
+							return v
+						}
+					}() + 1)))
+				}
+			}()
+			return xaBeA64PeepEpiScan(alTail(xs), nil, lblsM, cm1, framedP)
+		} else {
+			fp1 := alOr(
+				framedP,
+				func() any {
+					return (alEq(op, alSym("bl")) ||
+						alEq(op, alSym("blr")) ||
+						((alEq(op, alSym("ldp-off")) || alEq(op, alSym("ldp-d-off"))) && (nth(3, ins) == 29)) ||
+						((alEq(op, alSym("ldur-x")) || alEq(op, alSym("ldr-x"))) && (nth(2, ins) == 29)))
+				},
+			)
+			return xaBeA64PeepEpiScan(alTail(xs), alCons(ins, revPref), lblsM, cntM, fp1)
+		}
+	}
+}
+
+// Pick a collision-free module-unique local `.Ltm_<fn>_<n>` label name absent from `lbls-m`.
+// local
+func xaBeA64PeepEpiFreshLbl(pfx any, lblsM any, idx any) any {
+	cand := alCat(pfx, alStr(idx))
+	if alHas(lblsM, cand) {
+		return xaBeA64PeepEpiFreshLbl(pfx, lblsM, alWrap((idx + 1)))
+	} else {
+		return alCons(cand, alWrap((idx + 1)))
+	}
+}
+
+// Drop `n` elements from the front of `xs`.
+// local
+func xaBeA64PeepDropN(xs any, n any) any {
+	if ((n <= 0) || (xs == nil)) {
+		return xs
+	} else {
+		return xaBeA64PeepDropN(alTail(xs), alWrap((n - 1)))
+	}
+}
+
+// Rewrite duplicate framed return/tail-call epilogues and `rt_val_t` return tails to branch to the first labeled occurrence.
+// local
+func xaBeA64PeepEpiRw(xs any, pfx any, lblsM any, cntM any, assignedM any, idx any, acc any, chg any) any {
+	if (xs == nil) {
+		return alCons(chg, reverse(acc))
+	} else {
+		ins := alHead(xs)
+		if alTruthy(xaBeA64PeepEpiTermP(ins)) {
+			mt := xaBeA64PeepEpiMatch(ins, acc)
+			cnt := func() any { if (mt == nil) { return nil }; return alGet(cntM, alTail(mt)) }()
+			if ((!(cnt == nil)) && (cnt >= 2)) {
+				n := alHead(mt)
+				key := alTail(mt)
+				seq := alTail(key)
+				baseAcc := xaBeA64PeepDropN(acc, n)
+				hit := alGet(assignedM, key)
+				if (hit == nil) {
+					fr := xaBeA64PeepEpiFreshLbl(pfx, lblsM, idx)
+					lbl := alHead(fr)
+					acc1 := alCons(ins, xaRevPrepend(seq, alCons([]any{alSym("lbl"), lbl}, baseAcc)))
+					return xaBeA64PeepEpiRw(
+						alTail(xs),
+						pfx,
+						alPut(lblsM, lbl, true),
+						cntM,
+						alPut(assignedM, key, lbl),
+						alTail(fr),
+						acc1,
+						true,
+					)
+				} else {
+					return xaBeA64PeepEpiRw(
+						alTail(xs),
+						pfx,
+						lblsM,
+						cntM,
+						assignedM,
+						idx,
+						alCons([]any{alSym("b"), hit}, baseAcc),
+						true,
+					)
+				}
+			} else {
+				return xaBeA64PeepEpiRw(alTail(xs), pfx, lblsM, cntM, assignedM, idx, alCons(ins, acc), chg)
+			}
+		} else {
+			return xaBeA64PeepEpiRw(alTail(xs), pfx, lblsM, cntM, assignedM, idx, alCons(ins, acc), chg)
+		}
+	}
+}
+
+// Tail-merge identical framed return/tail-call epilogues and `rt_val_t` return tails inside functions,
+// then thread jump stubs and strip orphaned unreachable `(lbl L) (b .Ltm_...)` stubs.
+// local
+func xaBeA64PeepMergeEpilogues(xs any) any {
+	if ((!(pairp(xs) && alEq(alHead(alHead(xs)), alSym("lbl")) && stringp(alHead(alTail(alHead(xs)))))) ||
+		alTruthy(xaBeA64StrPfxP(alHead(alTail(alHead(xs))), "__xat_"))) {
+		return xs
+	} else {
+		sc := xaBeA64PeepEpiScan(xs, nil, map[any]any{}, map[any]any{}, nil)
+		lblsM := nth(0, sc)
+		cntM := nth(1, sc)
+		if (alLen(cntM) == 0) {
+			return xs
+		} else {
+			pfx := alCat(".Ltm_", alCat(alHead(alTail(alHead(xs))), "_"))
+			rw := xaBeA64PeepEpiRw(xs, pfx, lblsM, cntM, map[any]any{}, 0, nil, nil)
+			if alTruthy(alHead(rw)) {
+				return xaBeA64PeepStripDeadBlks(xaBeA64PeepThreadJmps(alTail(rw)))
+			} else {
+				return xs
+			}
+		}
+	}
+}
+
+// Linear post-peephole X/D/Q pairing across up to three pure-reg or disjoint `[x29]` ops (restricted to `x29` when `fp-only` is true).
+// Runs a second pass when pass 1 makes progress, folds dead prologue nil-init stores, and merges duplicate framed epilogues.
+func xaBeA64PeepPairLdstEx(xs any, acc any, fpOnly any) any {
+	x17Ok := ((!alTruthy(fpOnly)) && (!(alTruthy(xaBeA64PeepRegUeP(xs, 17, nil)))))
+	xs1 := func() any { if ((acc == nil) && (!(alTruthy(xaBeA64PeepHasPairP(xs, fpOnly, x17Ok))))) { return xs }; return xaBeA64PeepPairLdstLoop(xs, acc, fpOnly, x17Ok) }()
+	xs2 := func() any { if ((!(alEq(xs1, xs))) && alTruthy(xaBeA64PeepHasPairP(xs1, fpOnly, x17Ok))) { return xaBeA64PeepPairLdstLoop(xs1, nil, fpOnly, x17Ok) }; return xs1 }()
+	xs3 := func() any { if ((!alTruthy(fpOnly)) && alTruthy(xaBeA64PeepHasRqP(xs2))) { return xaBeA64PeepPairRqLoop(xs2, map[any]any{}, nil) }; return xs2 }()
+	xs4 := func() any { if ((!alTruthy(fpOnly)) && (acc == nil)) { return xaBeA64PeepFoldDeadFpInit(xs3, nil) }; return xs3 }()
+	if ((!alTruthy(fpOnly)) && (acc == nil)) {
+		return xaBeA64PeepMergeEpilogues(xs4)
+	} else {
+		return xs4
 	}
 }
 
@@ -2291,15 +3010,15 @@ func xaBeA64PeepPairLdst(xs any, acc any) any {
 
 // Emit each replacement in order and advance past its consumed instructions.
 // local
-func xaBeA64PeepPairLdstLoop(xs any, acc any, fpOnly any) any {
+func xaBeA64PeepPairLdstLoop(xs any, acc any, fpOnly any, x17Ok any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
-		paired := xaBeA64PeepPairAt(xs, fpOnly)
+		paired := xaBeA64PeepPairAt(xs, fpOnly, x17Ok)
 		if (paired == nil) {
-			return xaBeA64PeepPairLdstLoop(alTail(xs), alCons(alHead(xs), acc), fpOnly)
+			return xaBeA64PeepPairLdstLoop(alTail(xs), alCons(alHead(xs), acc), fpOnly, x17Ok)
 		} else {
-			return xaBeA64PeepPairLdstLoop(alHead(paired), xaRevPrepend(alTail(paired), acc), fpOnly)
+			return xaBeA64PeepPairLdstLoop(alHead(paired), xaRevPrepend(alTail(paired), acc), fpOnly, x17Ok)
 		}
 	}
 }

@@ -834,6 +834,7 @@
                    " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
                    " \ttest -f bench/verify/audio_rt/AdspCertificates.lean; \\"
                    " \ttest -f bench/verify/audio_rt/AdspHelpers.lean; \\"
+                   " \ttest -f bench/verify/audio_rt/AdspWave345.lean; \\"
                    " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
     (cond
       ((mk-has-recipeprefix-p lines)

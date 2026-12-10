@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 262 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 263 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4784,9 +4784,26 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
 }
 
+/// Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy.
+[[nodiscard]] AlVal xa_be_wasm_poison_busy_handles(auto mc, auto acc) {
+  const auto info = xa_be_wasm_fn_info("rt_ffi_handle_poison_busy", mc);
+  if (al_is_null(info)) {
+    return acc;
+  } else {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_wasm_i32_const(al_fx_add(xa_be_wasm_tc_base(), int64_t{73704}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_wasm_mem(int64_t{41}, int64_t{3}, int64_t{0}, _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_wasm_i64_const(int64_t{0}, _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = xa_obj_wasm_op(int64_t{82}, _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = xa_obj_wasm_if(int64_t{64}, _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = xa_obj_wasm_call(al_nth(int64_t{0}, info), _x_th_6);
+    return xa_obj_wasm_end(_x_th_7);
+  }
+}
+
 /// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 /// previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-/// import record, whose caller may still be live. Clears the flag.
+/// import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
 [[nodiscard]] AlVal xa_be_wasm_reset_state_body(auto mc) {
   const auto zero = xa_obj_wasm_i64_const(int64_t{0}, nullptr);
   return xa_be_wasm_asm(
@@ -4804,6 +4821,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     else_(),
     xa_be_wasm_restore_imp_rec(mc),
     end(),
+    xa_be_wasm_poison_busy_handles(mc),
     i32(int64_t{0}),
     gset(xa_be_wasm_g_act())
   );
@@ -6142,8 +6160,10 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       try_(bt),
       xa_be_wasm_acc_append(body),
       catch_(xa_be_wasm_exit_tag()),
+      xa_be_wasm_poison_busy_handles(mc),
       xa_be_wasm_acc_append(dflt),
       catch_all(),
+      xa_be_wasm_poison_busy_handles(mc),
       xa_be_wasm_restore_state(sv, mc),
       xa_be_wasm_leave(),
       rethrow(int64_t{0}),
@@ -7111,7 +7131,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto wasi = xa_tgt_wasi_p(td);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)));
   const auto lmod1 = al_if(al_truthy(shake_p), [&]() { return xa_be_wasm_shake_user_lmod(lmod, cmod, top_fn, fn_lbl_map, lib_p, exps); }, [&]() { return lmod; });
-  const auto lmod2 = xa_be_wasm_spec_print_mod(lmod1, data_map);
+  const auto lmod2a = xa_be_wasm_spec_print_mod(lmod1, data_map);
+  const auto lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod);
   const auto bclo_tbl = xa_air_rt_bclo_table();
   const auto bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
   const auto bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, nullptr);

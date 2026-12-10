@@ -3161,6 +3161,22 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
         vec![0, 0, "rt_ffi_state_get", "ffi"]
     } else if (hn == "ffi-state-set") {
         vec![1, 1, "rt_ffi_state_set", "ffi"]
+    } else if (hn == "ffi-handle-new") {
+        vec![1, 1, "rt_ffi_handle_new", "ffi"]
+    } else if (hn == "ffi-handle-get") {
+        vec![1, 1, "rt_ffi_handle_get", "ffi"]
+    } else if (hn == "ffi-handle-set") {
+        vec![2, 2, "rt_ffi_handle_set", "ffi"]
+    } else if (hn == "ffi-handle-take") {
+        vec![1, 1, "rt_ffi_handle_take", "ffi"]
+    } else if (hn == "ffi-handle-put") {
+        vec![2, 2, "rt_ffi_handle_put", "ffi"]
+    } else if (hn == "ffi-handle-poison") {
+        vec![1, 1, "rt_ffi_handle_poison", "ffi"]
+    } else if (hn == "ffi-handle-free") {
+        vec![1, 1, "rt_ffi_handle_free", "ffi"]
+    } else if (hn == "ffi-handle-valid-p") {
+        vec![1, 1, "rt_ffi_handle_valid_p", "ffi"]
     } else if (hn == "ffi-secret-alloc") {
         vec![1, 1, "rt_ffi_secret_alloc", "ffi"]
     } else if (hn == "ffi-zeroize!") {

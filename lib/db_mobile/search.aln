@@ -33,7 +33,7 @@
     search-index-field-len-sums search-index-next-seg-id search-index-live-n search-index-gen
     search-index-seg-count search-index-delta-docs search-index-delta-bytes search-index-available-p
     search-index-needs-flush-p
-    search-mark-unavailable search-put search-bulk-load search-delete search-flush-delta search-merge-all
+    search-mark-unavailable search-put search-bulk-load search-bulk-load-stream search-delete search-flush-delta search-merge-all
     search-merge-budgeted search-query search-matches)
 
   (import result :as res)
@@ -753,6 +753,25 @@
               (res/Ok (make-searchindex sd t 1 1 2 1 (sv/compactseg-nd cs) sums
                                         (list (SegCompact (make-compactsegbox cs))) (empty-delta))))))))))
 
+  ;; Build a fresh immutable SearchIndex by streaming `nd` ascending-PK docs via `next-doc(ord, st)`
+  ;; (zero full-corpus batch list allocation -> crushes peak VmHWM on 100k+ corpora).
+  (def search-bulk-load-stream ((sd SearchDef) (nd i64) (st0 i64)
+                                (next-doc (fn (i64 i64) (pair i64 (pair i64 (vec dbt/DbVal))))))
+      -> (res/Result SearchIndex SearchErr)
+    (cond
+      ((not (search-def-valid-p sd)) (res/Err (SearchBadDef)))
+      ((fx<= nd 0) (search-index-new sd))
+      (t
+       (let* ((fs (searchdef-fields sd)) (nf (vec-len fs)) (rk (searchdef-rank sd))
+              (cidxs (fields-to-col-idxs fs 0 nf (i32-vec-make nf 0))))
+         (match (sv/cseg-build-from-stream 1 nf cidxs (staticrankspec-has-col rk)
+                                           (staticrankspec-col-idx rk) (staticrankspec-desc rk) nd st0 next-doc)
+           ((res/Err ec) (res/Err (if (fx= ec 2) (SearchBadUtf8) (SearchBadArg))))
+           ((res/Ok pr)
+            (let ((cs (car pr)) (sums (cdr pr)))
+              (res/Ok (make-searchindex sd t 1 1 2 1 (sv/compactseg-nd cs) sums
+                                        (list (SegCompact (make-compactsegbox cs))) (empty-delta))))))))))
+
   ;; ---------------------------------------------------------------------------
   ;; Building Immutable SearchSeg (Delta Flush & Multi-Segment Compaction Merge)
   ;; ---------------------------------------------------------------------------
@@ -1355,7 +1374,7 @@
                (sc (score-term-fields tfs (docentry-norm-bytes de) fs avglens idf 0 (vec-len fs) 0.0)))
           (cons sc ic1)))))
 
-  ;; Lookup stored distinct terms list for live doc `pk` in segments (O(doc_terms) on `SegCompact`, zero rebuild).
+  ;; Lookup stored distinct terms list for live doc `pk` in segments (via CSR or O(nt log df) posting scan on lazy `fast2`).
   (def- doc-terms-segs ((segs (list SearchSeg)) (pk i64)) -> (list str)
     (if (null segs)
       nil

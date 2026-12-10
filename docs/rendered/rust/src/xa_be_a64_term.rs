@@ -332,24 +332,18 @@ pub fn xa_be_a64_emit_ret(bid: Val, args: Val, air_fn: Val, ctx: Val, st: Val) -
         };
         let st3 = xa_be_a64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2);
         let frameless_p = xa_be_a64_fr_frameless_p(fr);
-        let st4 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
-            st3
-        } else {
-            {
-                let __th_1 = st3;
-                let __th_2 = xa_be_a64_emit_imm64(16, ng, __th_1);
-                let __th_3 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_2);
-                let __th_4 = xa_be_a64_emit(
-                    if al_truthy(&(frameless_p)) {
-                        vec![sym("mov-rr"), 16, 29]
-                    } else {
-                        vec![sym("ldr-x"), 16, 29, 0]
-                    },
-                    __th_3
-                );
-                xa_be_a64_emit(vec![sym("str-x"), 16, 28, 224], __th_4)
-            }
-        };
+        let st4 = (if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) { st3 } else { (if al_truthy(&(frameless_p)) { {
+            let __th_1 = st3;
+            let __th_2 = xa_be_a64_emit_imm64(16, ng, __th_1);
+            let __th_3 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_2);
+            xa_be_a64_emit(vec![sym("str-x"), 29, 28, 224], __th_3)
+        } } else { {
+            let __th_1 = st3;
+            let __th_2 = xa_be_a64_emit_imm64(16, ng, __th_1);
+            let __th_3 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_2);
+            let __th_4 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 29, 0], __th_3);
+            xa_be_a64_emit(vec![sym("str-x"), 16, 28, 224], __th_4)
+        } }) });
         let __th_1 = st4;
         let __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1);
         let __th_3 = xa_be_a64_emit_epilogue(fr, __th_2);
@@ -2051,17 +2045,14 @@ fn xa_be_a64_lower_term_g2(st: Val, opstr: Val, args: Val, data_map: Val, loc_ma
             let __th_18 = xa_be_a64_emit(vec![sym("ldp-post"), 2, 3, 31, 2], __th_17);
             let __th_19 = xa_be_a64_emit(vec![sym("ldp-post"), 0, 1, 31, 2], __th_18);
             let __th_20 = xa_be_a64_emit(vec![sym("lbl"), lnoa], __th_19);
-            let __th_21 = xa_be_a64_emit_imm64(16, m, __th_20);
-            let __th_22 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_21);
-            let __th_23 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 8], __th_22);
-            let __th_24 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 224], __th_23);
-            let __th_25 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 0], __th_24);
-            let __th_26 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 208], __th_25);
-            let __th_27 = xa_be_a64_emit(vec![sym("ldr-x"), 29, 9, 8], __th_26);
-            let __th_28 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 16], __th_27);
-            let __th_29 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 16], __th_28);
-            let __th_30 = xa_be_a64_emit(vec![sym("ldr-x"), 16, 9, 24], __th_29);
-            xa_be_a64_emit(vec![sym("br"), 16], __th_30)
+            let __th_21 = xa_be_a64_emit(vec![sym("ldp-off"), 17, 29, 9, 0], __th_20);
+            let __th_22 = xa_be_a64_emit(vec![sym("str-x"), 17, 28, 208], __th_21);
+            let __th_23 = xa_be_a64_emit_imm64(16, m, __th_22);
+            let __th_24 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_23);
+            let __th_25 = xa_be_a64_emit(vec![sym("str-x"), 29, 28, 224], __th_24);
+            let __th_26 = xa_be_a64_emit(vec![sym("ldp-off"), 16, 17, 9, 2], __th_25);
+            let __th_27 = xa_be_a64_emit(vec![sym("mov-rr"), 31, 16], __th_26);
+            xa_be_a64_emit(vec![sym("br"), 17], __th_27)
         }
     } else if (opstr == "trap") {
         let kind = xa_be_a64_op_str(xa_air_v_op_arg1(head(args)));
@@ -2467,19 +2458,21 @@ pub fn xa_be_a64_match_cmp_select(ins0: Val, ins1: Val, use_cnt_m: Val, loc_map:
             let d1_ty = xa_air_v_dst_type(d1);
             let d1_xloc = xa_be_a64_vreg_loc(xa_air_v_dst_name(d1), loc_map, vmap, fr);
             let dg = xa_be_a64_op_gpr_id(d1_xloc);
+            let dx = xa_be_a64_op_fpr_id(d1_xloc);
+            let f64_p = ((dx >= 0) && (d1_ty.to_string() == "f64"));
+            let gpr_p = ((dg >= 0) && (!al_truthy(&(xa_air_v_float_type_p(d1_ty)))));
             if (!((xa_be_a64_use_cnt_get(use_cnt_m, cname) == 1) &&
                 al_eq(xa_air_v_op_tag(op_c), sym("var")) &&
                 (xa_air_v_op_arg1(op_c) == cname) &&
-                (dg >= 0) &&
-                (!al_truthy(&(xa_air_v_float_type_p(d1_ty)))))) {
+                (al_truthy(&(gpr_p)) || al_truthy(&(f64_p))))) {
                 None
             } else {
-                let kt = xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr);
-                let kf = xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr);
-                if (al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem"))) {
+                let kt = (if al_truthy(&(gpr_p)) { xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) } else { sym("f64") });
+                let kf = (if al_truthy(&(gpr_p)) { xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) } else { sym("f64") });
+                if (al_truthy(&(gpr_p)) && al_eq(head(kt), sym("mem")) && al_eq(head(kf), sym("mem"))) {
                     None
                 } else if al_truthy(&(is_icmp)) {
-                    vec![sym("icmp"), op0, dg, kt, kf, op_t, op_f]
+                    vec![sym("icmp"), op0, (if al_truthy(&(gpr_p)) { dg } else { dx }), kt, kf, op_t, op_f]
                 } else {
                     let fargs = xa_air_inst_args(ins0);
                     let has_pred = (pairp(fargs) && al_eq(xa_air_v_op_tag(head(fargs)), sym("imm-sym")));
@@ -2489,7 +2482,7 @@ pub fn xa_be_a64_match_cmp_select(ins0: Val, ins1: Val, use_cnt_m: Val, loc_map:
                     if cc1.is_none() {
                         None
                     } else {
-                        vec![sym("fcmp"), cc1, dg, kt, kf, op_t, op_f]
+                        vec![sym("fcmp"), cc1, (if al_truthy(&(gpr_p)) { dg } else { dx }), kt, kf, op_t, op_f]
                     }
                 }
             }
@@ -2497,7 +2490,7 @@ pub fn xa_be_a64_match_cmp_select(ins0: Val, ins1: Val, use_cnt_m: Val, loc_map:
     }
 }
 
-/// Lower a fused compare + `l.select` directly into flag-setting compare + branchless `cset`/`csinc`/`csinv`/`csel`.
+/// Lower a fused compare + `l.select` directly into flag-setting compare + branchless `cset`/`csinc`/`csinv`/`csel`/`fcsel-d`.
 pub fn xa_be_a64_emit_fused_cmp_select(m: Val, ins0: Val, air_fn: Val, ctx: Val, st: Val) -> Val {
     let kind = nth(0, m);
     let dg = nth(2, m);
@@ -2531,7 +2524,11 @@ pub fn xa_be_a64_emit_fused_cmp_select(m: Val, ins0: Val, air_fn: Val, ctx: Val,
     };
     let eff_cc = head(cres);
     let st1 = tail(cres);
-    xa_be_a64_emit_select_csel(dg, eff_cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+    if al_eq(kt, sym("f64")) {
+        xa_be_a64_emit_select_fcsel(dg, eff_cc, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+    } else {
+        xa_be_a64_emit_select_csel(dg, eff_cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+    }
 }
 
 /// Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
@@ -2923,7 +2920,7 @@ pub fn xa_be_a64_match_mul_addsub(ins0: Val, ins1: Val, use_cnt_m: Val, loc_map:
     }
 }
 
-/// Lower a fused `l.mul` + `l.add`/`l.sub` pair into one `madd` or `msub` instruction.
+/// Lower a fused `l.mul` + `l.add`/`l.sub` pair into 1-insn `add-r-lsl`/`sub-r-lsl` (power-of-two factor) or `madd`/`msub`.
 pub fn xa_be_a64_emit_fused_mul_addsub(m: Val, ctx: Val, st: Val) -> Val {
     let mop = nth(0, m);
     let dst_xloc = nth(1, m);
@@ -2939,13 +2936,39 @@ pub fn xa_be_a64_emit_fused_mul_addsub(m: Val, ctx: Val, st: Val) -> Val {
     let fr = al_at(ctx, 4);
     let dg = xa_be_a64_op_gpr_id(dst_xloc);
     let rd = (if (dg >= 0) { dg } else { 16 });
-    let ra = (if (ag >= 0) { ag } else { 16 });
-    let rb = (if (bg >= 0) { bg } else { 16 });
-    let rc = (if (cg >= 0) { cg } else { 16 });
-    let st1 = (if (ag < 0) { xa_be_a64_load_op_gpr(op_a, 16, loc_map, vmap, fr, None, data_map, st) } else { (if (bg < 0) { xa_be_a64_load_op_gpr(op_b, 16, loc_map, vmap, fr, None, data_map, st) } else { (if (cg < 0) { xa_be_a64_load_op_gpr(op_c, 16, loc_map, vmap, fr, None, data_map, st) } else { st }) }) });
-    let __th_1 = st1;
-    let __th_2 = xa_be_a64_emit(vec![mop, rd, ra, rb, rc], __th_1);
-    xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    let kb = if ((ag >= 0) && (cg >= 0) && al_eq(xa_air_v_op_tag(op_b), sym("imm-i"))) {
+        xa_be_a64_imm_pow2_k(xa_air_v_op_arg1(op_b))
+    } else {
+        -1
+    };
+    let ka = if ((kb < 0) && (bg >= 0) && (cg >= 0) && al_eq(xa_air_v_op_tag(op_a), sym("imm-i"))) {
+        xa_be_a64_imm_pow2_k(xa_air_v_op_arg1(op_a))
+    } else {
+        -1
+    };
+    if (kb > 0) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(
+            vec![(if al_eq(mop, sym("madd")) { sym("add-r-lsl") } else { sym("sub-r-lsl") }), rd, cg, ag, kb],
+            __th_1
+        );
+        xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    } else if (ka > 0) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(
+            vec![(if al_eq(mop, sym("madd")) { sym("add-r-lsl") } else { sym("sub-r-lsl") }), rd, cg, bg, ka],
+            __th_1
+        );
+        xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    } else {
+        let ra = (if (ag >= 0) { ag } else { 16 });
+        let rb = (if (bg >= 0) { bg } else { 16 });
+        let rc = (if (cg >= 0) { cg } else { 16 });
+        let st1 = (if (ag < 0) { xa_be_a64_load_op_gpr(op_a, 16, loc_map, vmap, fr, None, data_map, st) } else { (if (bg < 0) { xa_be_a64_load_op_gpr(op_b, 16, loc_map, vmap, fr, None, data_map, st) } else { (if (cg < 0) { xa_be_a64_load_op_gpr(op_c, 16, loc_map, vmap, fr, None, data_map, st) } else { st }) }) });
+        let __th_1 = st1;
+        let __th_2 = xa_be_a64_emit(vec![mop, rd, ra, rb, rc], __th_1);
+        xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    }
 }
 
 /// Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first

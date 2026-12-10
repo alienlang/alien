@@ -9,10 +9,10 @@
 ;;;   - Block size B = 128 frames, FFT size N = 256 (2-in-1 stereo SIMD128 FFT via `audio_rt.nodes_fft`
 ;;;     transforms both far_end and capture in a single 256-pt complex FFT; overlap-save linear filtering).
 ;;;   - P = 12 partitions (96 ms tail at 16 kHz; FDL ring of 16 slots, transposed `[j][slot]` SIMD128 layout).
-;;;   - Sub-band normalized NLMS weight update with gradient constraint (zero-padded time-domain projection
-;;;     every block or unconstrained damped PFDAF with smooth power normalization), capture-validity gate
-;;;     (any invalid sample `val < 0.5` freezes weight adaptation), coherence-based double-talk detector
-;;;     (reduces step size when near-end energy exceeds echo), and Wiener residual echo suppressor.
+;;;   - Sub-band normalized NLMS weight update with 2-in-1 stereo causal gradient projection (partition 0
+;;;     projected every block paired with a round-robin tail partition 1..11 at zero extra FFT cost),
+;;;     capture-validity gate (any invalid sample `val < 0.5` freezes adaptation), Benesty NCC double-talk
+;;;     detector with echo-path-change divergence recovery, and unity-bypass Wiener residual echo suppressor.
 (module audio_rt.nodes_aec
   (export
     w9-aec-program)
@@ -103,8 +103,17 @@
             (ir/SSet "e_far" (fmac fused f32 nil (ir/XVar "fr") (ir/XVar "fr") (ir/XVar "e_far")))
             (ir/SSet "e_yh" (fmac fused f32 nil (ir/XVar "yh") (ir/XVar "yh") (ir/XVar "e_yh")))
             (ir/SSet "dot_my" (fmac fused f32 nil (ir/XVar "mc") (ir/XVar "yh") (ir/XVar "dot_my")))))
-        ;; Benesty NCC double-talk detector: never freezes cold-start (handles arbitrary echo gain > 1x); once
-        ;; `y_hat` is active (`e_yh > 0.15 * e_far_eff` and `e_yh > 1e-5`), squared correlation `rho < 0.72` freezes `mu = 0`!
+        ;; Benesty NCC double-talk detector with persistent multi-block echo-path-change recovery
+        ;; (`aec_meta[2]` = `dt_cnt`, `aec_meta[4]` = `div_cnt`):
+        ;; - `dt_raw`: squared correlation `rho^2 < 0.72` when `y_hat` is active; RES (`dt_res`) stays strictly
+        ;;   bypassed (0 dB attenuation) whenever `dt_raw` is set so near-end speech is never clipped!
+        ;; - `bad_can`: `dot_my < 0.55 * e_yh` or `dot_my > 1.45 * e_yh` (`|dot_my - e_yh| > 0.45 * e_yh`:
+        ;;   converged double-talk satisfies `E[dot_my] = e_yh`, whereas both uncorrelated echo-path shifts
+        ;;   and +10 dB gain-increase shifts violate it; never persists during true double-talk).
+        ;; - Once `div_cnt` latches at `6`, recovery holds until `dt_raw` clears (`rho^2 >= 0.72`) or far-end
+        ;;   goes silent; after 24 frozen blocks (`stall_p`), a tiny `mu = 0.06` trickle breaks any adversarial
+        ;;   periodic coincidence without degrading double-talk.
+        ;; - Both `dt_cnt` (`0..24`) and `div_cnt` (`0..6`) are clamped on load and held when `cap_ok == 0`.
         (ir/SLet "far_act" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 0.02) (ir/XVar "e_fdl")))
         (ir/SLet "e_ref" f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar "e_far") (ir/XFBin (ir/FMul) f32 (kf32 0.0003) (ir/XVar "e_fdl"))))
         (ir/SLet "act_p" (ir/TMask)
@@ -113,13 +122,74 @@
                              (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 0) (ki32 1))))
         (ir/SLet "rho_n" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dot_my") (ir/XVar "dot_my")))
         (ir/SLet "rho_d" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "e_mic") (ir/XVar "e_yh")))
-        (ir/SLet "dt_p" (ir/TMask)
+        (ir/SLet "dt_raw" (ir/TMask)
                  (ir/XSelect (ir/TMask) (ir/XVar "act_p")
                              (ir/XFCmp (ir/FLt) f32 (ir/XVar "rho_n") (ir/XFBin (ir/FMul) f32 (kf32 0.72) (ir/XVar "rho_d")))
                              (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 0) (ki32 1))))
+        ;; - `div_cnt` uses a leaky counter (`+2` on `bad_can`, `-1` otherwise, clamped to `0..6`):
+        ;;   during true double-talk the expected drift is strongly negative (`<= -0.67/block`), whereas
+        ;;   any echo-path shift (including +10 dB gain shifts) drifts rapidly positive, latches at `6`,
+        ;;   and unlocks `mu = 0.45` until `dt_raw` clears!
+        (ir/SLet "div_raw" (ir/TI32) (ir/XLoad (ir/TI32) "aec_meta" (ir/IConst 4)))
+        (ir/SLet "div_c0" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "div_raw") (ki32 0)) (ki32 0)
+                             (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 6) (ir/XVar "div_raw"))
+                                         (ki32 6) (ir/XVar "div_raw"))))
+        (ir/SLet "bad_lo" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XVar "dot_my") (ir/XFBin (ir/FMul) f32 (kf32 0.55) (ir/XVar "e_yh"))))
+        (ir/SLet "bad_hi" (ir/TMask)
+                 (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FMul) f32 (kf32 1.45) (ir/XVar "e_yh")) (ir/XVar "dot_my")))
+        (ir/SLet "bad_can" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "bad_lo")
+                             (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 1) (ki32 1))
+                             (ir/XVar "bad_hi")))
+        (ir/SLet "div_step" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XICmp (ir/ILeS) (ir/TI32) (ki32 6) (ir/XVar "div_c0"))
+                             (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 1) (ki32 1))
+                             (ir/XVar "bad_can")))
+        (ir/SLet "div_inc" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "div_c0") (ki32 4))
+                             (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "div_c0") (ki32 2)) (ki32 6)))
+        (ir/SLet "div_dec" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 0) (ir/XVar "div_c0"))
+                             (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XVar "div_c0") (ki32 1)) (ki32 0)))
+        (ir/SLet "div_cn" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XVar "far_act")
+                             (ir/XSelect (ir/TI32) (ir/XVar "dt_raw")
+                                         (ir/XSelect (ir/TI32) (ir/XVar "div_step") (ir/XVar "div_inc") (ir/XVar "div_dec"))
+                                         (ki32 0))
+                             (ki32 0)))
+        (ir/SStore (ir/TI32) "aec_meta" (ir/IConst 4)
+                   (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 0) (ir/XVar "cap_ok"))
+                               (ir/XVar "div_cn") (ir/XVar "div_c0")))
+        (ir/SLet "div_p" (ir/TMask) (ir/XICmp (ir/ILeS) (ir/TI32) (ki32 6) (ir/XVar "div_cn")))
+        (ir/SLet "dt_raw_c" (ir/TI32) (ir/XLoad (ir/TI32) "aec_meta" (ir/IConst 2)))
+        (ir/SLet "dt_cnt" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "dt_raw_c") (ki32 0)) (ki32 0)
+                             (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 24) (ir/XVar "dt_raw_c"))
+                                         (ki32 24) (ir/XVar "dt_raw_c"))))
+        (ir/SLet "stall_p" (ir/TMask) (ir/XICmp (ir/ILeS) (ir/TI32) (ki32 24) (ir/XVar "dt_cnt")))
+        (ir/SLet "dt_res" (ir/TMask) (ir/XVar "dt_raw"))
+        (ir/SLet "dt_inc" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "dt_cnt") (ki32 24))
+                             (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "dt_cnt") (ki32 1)) (ki32 24)))
+        (ir/SLet "dt_hold" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XVar "div_p")
+                             (ir/XICmp (ir/IEqI) (ir/TI32) (ki32 0) (ki32 1))
+                             (ir/XVar "dt_raw")))
+        (ir/SLet "dt_cnt_n" (ir/TI32)
+                 (ir/XSelect (ir/TI32) (ir/XVar "far_act")
+                             (ir/XSelect (ir/TI32) (ir/XVar "dt_hold") (ir/XVar "dt_inc") (ki32 0))
+                             (ki32 0)))
+        (ir/SStore (ir/TI32) "aec_meta" (ir/IConst 2)
+                   (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 0) (ir/XVar "cap_ok"))
+                               (ir/XVar "dt_cnt_n") (ir/XVar "dt_cnt")))
         (ir/SLet "mu_dt" f32
                  (ir/XSelect f32 (ir/XVar "far_act")
-                             (ir/XSelect f32 (ir/XVar "dt_p") (kf32 0.0) (kf32 0.55))
+                             (ir/XSelect f32 (ir/XVar "div_p") (kf32 0.45)
+                                         (ir/XSelect f32 (ir/XVar "dt_raw")
+                                                     (ir/XSelect f32 (ir/XVar "stall_p") (kf32 0.06) (kf32 0.0))
+                                                     (kf32 0.55)))
                              (kf32 0.0)))
         (ir/SLet "mu" f32 (ir/XSelect f32 (ir/XICmp (ir/ILtS) (ir/TI32) (ki32 0) (ir/XVar "cap_ok"))
                                       (ir/XVar "mu_dt") (kf32 0.0))))))
@@ -132,8 +202,9 @@
            (w-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
            (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
       (list
-        ;; Update adaptive weights when `mu > 0`, followed by causal time-domain projection of partition 0
-        ;; (zeroes noncausal taps [128..255] so circular NLMS gradient can never synthesize pre-echo!).
+        ;; Update adaptive weights when `mu > 0`, followed by 2-in-1 stereo causal time-domain projection of
+        ;; partition 0 (every update) paired with one round-robin tail partition `p1 in 1..11` (`aec_meta[3]`):
+        ;; sweeps all 11 tail partitions every 11 updates via the free imaginary channel at zero extra FFT cost.
         (ir/SIf (ir/XFCmp (ir/FLt) f32 (kf32 0.0) (ir/XVar "mu"))
           (append
             (list
@@ -142,7 +213,8 @@
                 (list
                   (ir/SLet "er" v4 (ir/XLoad v4 "aec_er" bin-ix))
                   (ir/SLet "em" v4 (ir/XLoad v4 "aec_em" bin-ix))
-                  (ir/SLet "invp" v4 (ir/XFBin (ir/FDiv) v4 (ir/XVar "vmu") (ir/XLoad v4 "aec_px" bin-ix)))
+                  (ir/SLet "pxs" v4 (ir/XFBin (ir/FPmax) v4 (ir/XLoad v4 "aec_px" bin-ix) (kv4 1.0e-5)))
+                  (ir/SLet "invp" v4 (ir/XFBin (ir/FDiv) v4 (ir/XVar "vmu") (ir/XVar "pxs")))
                   (ir/SLet "ser" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "er") (ir/XVar "invp")))
                   (ir/SLet "sem" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "em") (ir/XVar "invp")))
                   (ir/SFor "p" 12
@@ -160,11 +232,20 @@
                                                     (ir/XFBin (ir/FMul) v4 (kv4 0.9999) (ir/XLoad v4 "aec_wm" w-ix)))))
                       (ir/SStore v4 "aec_wr" w-ix (safe-t v4 (ir/XVar "wr1")))
                       (ir/SStore v4 "aec_wm" w-ix (safe-t v4 (ir/XVar "wm1")))))))
-              ;; Extract partition 0 weights -> IFFT -> zero noncausal [128..255] -> FFT -> store back
+              ;; Pack partition 0 (`aec_dr`/`aec_dm`) + rotating tail partition `p1 in [1..11]` (`aec_zr`/`aec_zm`).
+              (ir/SLet "prot" i32 (ir/XLoad i32 "aec_meta" (ir/IConst 3)))
+              (ir/SLet "p1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "prot") (ki32 1)))
+              (ir/SLet "prot_n" i32
+                       (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "prot") (ki32 10))
+                                   (ir/XVar "p1") (ki32 0)))
+              (ir/SStore i32 "aec_meta" (ir/IConst 3) (ir/XVar "prot_n"))
               (ir/SFor "j" 33
-                (let ((w0-ix (ir/IMulc 48 (ir/IVar "j"))))
+                (let ((w0-ix (ir/IMulc 48 (ir/IVar "j")))
+                      (w1-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 1 11 (ir/IVar "p1"))))))
                   (list (ir/SStore v4 "aec_dr" bin-ix (ir/XLoad v4 "aec_wr" w0-ix))
-                        (ir/SStore v4 "aec_dm" bin-ix (ir/XLoad v4 "aec_wm" w0-ix))))))
+                        (ir/SStore v4 "aec_dm" bin-ix (ir/XLoad v4 "aec_wm" w0-ix))
+                        (ir/SStore v4 "aec_zr" bin-ix (ir/XLoad v4 "aec_wr" w1-ix))
+                        (ir/SStore v4 "aec_zm" bin-ix (ir/XLoad v4 "aec_wm" w1-ix))))))
             (append (nfft/emit-stereo-ifft-pack 256 "aec_dr" "aec_dm" "aec_zr" "aec_zm" "aec_pk_r" "aec_pk_m")
               (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
                 (append (nfft/emit-fft-stages 256 t fused "aec_re" "aec_im" "aec256_tw")
@@ -173,19 +254,27 @@
                       (list (ir/SFor "i" 32
                               (let ((lo (ir/IMulc 4 (ir/IVar "i"))) (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
                                 (list (ir/SStore v4 "aec_pk_r" lo (ir/XLoad v4 "aec_re" lo))
-                                      (ir/SStore v4 "aec_pk_r" hi (kv4 0.0))))))
-                      (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "" "aec_re" "aec_im")
+                                      (ir/SStore v4 "aec_pk_r" hi (kv4 0.0))
+                                      (ir/SStore v4 "aec_pk_m" lo (ir/XLoad v4 "aec_im" lo))
+                                      (ir/SStore v4 "aec_pk_m" hi (kv4 0.0))))))
+                      (append (nfft/emit-fft-perm-load-bufs 256 "aec256_perm" "aec_pk_r" "aec_pk_m" "aec_re" "aec_im")
                         (append (nfft/emit-fft-stages 256 nil fused "aec_re" "aec_im" "aec256_tw")
                           (append (nfft/emit-stereo-fft-unpack 256 "aec_re" "aec_im" "aec_dr" "aec_dm" "aec_zr" "aec_zm")
                             (list (ir/SFor "j" 33
-                                    (let ((w0-ix (ir/IMulc 48 (ir/IVar "j"))))
+                                    (let ((w0-ix (ir/IMulc 48 (ir/IVar "j")))
+                                          (w1-ix (ir/IAdd (ir/IMulc 48 (ir/IVar "j")) (ir/IMulc 4 (ir/IClamp 1 11 (ir/IVar "p1"))))))
                                       (list (ir/SStore v4 "aec_wr" w0-ix (safe-t v4 (ir/XLoad v4 "aec_dr" bin-ix)))
-                                            (ir/SStore v4 "aec_wm" w0-ix (safe-t v4 (ir/XLoad v4 "aec_dm" bin-ix))))))))))))))))
+                                            (ir/SStore v4 "aec_wm" w0-ix (safe-t v4 (ir/XLoad v4 "aec_dm" bin-ix)))
+                                            (ir/SStore v4 "aec_wr" w1-ix (safe-t v4 (ir/XLoad v4 "aec_zr" bin-ix)))
+                                            (ir/SStore v4 "aec_wm" w1-ix (safe-t v4 (ir/XLoad v4 "aec_zm" bin-ix))))))))))))))))
           nil)
         ;; Residual echo suppressor: true unity bypass (0 dB attenuation) during double-talk or silent far-end!
+        ;; Also zero `aec_zr`/`aec_zm` right before final IFFT because paired partition projection reused them!
+        (ir/SFor "j" 33
+          (list (ir/SStore v4 "aec_zr" bin-ix (kv4 0.0)) (ir/SStore v4 "aec_zm" bin-ix (kv4 0.0))))
         (ir/SIf (ir/XVar "far_act")
           (list
-            (ir/SIf (ir/XVar "dt_p")
+            (ir/SIf (ir/XVar "dt_res")
               nil
               (list
                 (ir/SFor "j" 33
@@ -225,8 +314,8 @@
                            (ir/make-region "aec_spy" (ir/EF32) 132 16 (ir/KState) "aec")
                            (ir/make-region "aec_out_spk" (ir/EF32) 128 16 (ir/KState) "aec")
                            (ir/make-region "aec_out_snd" (ir/EF32) 128 16 (ir/KState) "aec")
-                           ;; `[0]=fdl_pos, [1]=rd_idx`
-                           (ir/make-region "aec_meta" (ir/EI32) 4 16 (ir/KState) "aec")
+                           ;; `[0]=fdl_pos, [1]=rd_idx, [2]=dt_cnt, [3]=proj_rot, [4]=div_cnt`
+                           (ir/make-region "aec_meta" (ir/EI32) 8 16 (ir/KState) "aec")
                            ;; Working buffers
                            (ir/make-region "aec_re" (ir/EF32) 256 16 (ir/KScratch) "aec")
                            (ir/make-region "aec_im" (ir/EF32) 256 16 (ir/KScratch) "aec")

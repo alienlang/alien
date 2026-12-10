@@ -14,7 +14,8 @@
     QTok make-qtok qtok-text qtok-cp-len qtok-is-prefix
     build-qtoks extract-qtok-at split-last-qtok filter-prefix-terms lookup-seg-range sum-range-terms cache-est-bytes
     f64-finite-p add-pref-ord fill-terms-vec add-top200-one top200-doc-terms rev-pref-map seg-pref12-bytes-upper
-    sums-to-avgs)
+    sums-to-avgs ascii-lower-space-p scan-ascii-tok-end count-ascii-toks popcount32 bitset-count
+    collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc!)
 
   ;; Byte-lexicographic string comparison helper (100% tail-recursive).
   (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -471,4 +472,83 @@
     (if (fx>= i nf)
       out
       (let ((avg (if (fx<= live-n 0) 0.0 (f64/ (f64 (vec-ref sums i)) (f64 live-n)))))
-        (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg))))))
+        (sums-to-avgs sums live-n (fx+ i 1) nf (f64-vec-set out i avg)))))
+
+  ;; True iff every byte of s[i..n) is lowercase ASCII alphanumeric [a-z0-9] or space (0x20), zero-alloc.
+  (def ascii-lower-space-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (char-code-at s i)))
+        (if (or (fx= b 32) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
+          (ascii-lower-space-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Advance j while s[j] != 32 (space) within s[j..n) (100% tail-recursive).
+  (def scan-ascii-tok-end ((s str) (j i64) (n i64)) -> i64
+    (if (or (fx>= j n) (fx= (char-code-at s j) 32)) j (scan-ascii-tok-end s (fx+ j 1) n)))
+
+  ;; Count ASCII space-separated tokens in s[i..n) with zero allocations (100% tail-recursive).
+  (def count-ascii-toks ((s str) (i i64) (n i64) (cnt i64)) -> i64
+    (cond
+      ((fx>= i n) cnt)
+      ((fx= (char-code-at s i) 32) (count-ascii-toks s (fx+ i 1) n cnt))
+      (t
+       (count-ascii-toks s (scan-ascii-tok-end s (fx+ i 1) n) n (fx+ cnt 1)))))
+
+  ;; Count set bits in 32-bit word `w` (SWAR popcount, 0 allocations).
+  (def popcount32 ((w i64)) -> i64
+    (let* ((a (fx- w (fxand (fxshr w 1) 1431655765)))
+           (b (fx+ (fxand a 858993459) (fxand (fxshr a 2) 858993459)))
+           (c (fxand (fx+ b (fxshr b 4)) 252645135)))
+      (fxand (fxshr (fx* c 16843009) 24) 63)))
+
+  ;; Count total set bits across 32-bit-per-lane bitset `bs[i..nw)` (100% tail-recursive).
+  (def bitset-count ((bs i64-vec) (i i64) (nw i64) (acc i64)) -> i64
+    (if (fx>= i nw)
+      acc
+      (let ((w (i64-vec-ref bs i)))
+        (bitset-count bs (fx+ i 1) nw (if (fx= w 0) acc (fx+ acc (popcount32 w)))))))
+
+  ;; Materialize `nd` streamed items from `next-doc(ord, st)` in order `[0..nd)` (100% tail-recursive).
+  (def (collect-stream-rows a) ((nd i64) (st i64) (next-doc (fn (i64 i64) (pair i64 a)))
+                                (i i64) (acc (list a))) -> (list a)
+    (if (fx>= i nd)
+      (reverse acc)
+      (let ((res0 (next-doc i st)))
+        (collect-stream-rows nd (car res0) next-doc (fx+ i 1) (cons (cdr res0) acc)))))
+
+  ;; Sift-down index `i` in max-heap `hp[0..hsz)` ordered by `o2r[ord]` DESC (100% static `!` FBIP).
+  (def heap-sift-down! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
+    (let ((l (fx+ (fxshl i 1) 1)))
+      (if (fx>= l hsz)
+        hp
+        (let* ((r (fx+ l 1))
+               (vl (i32-vec-ref hp l)) (rl (i32-vec-ref o2r vl))
+               (best-c (if (and (fx< r hsz) (fx> (i32-vec-ref o2r (i32-vec-ref hp r)) rl)) r l))
+               (vi (i32-vec-ref hp i)) (vb (i32-vec-ref hp best-c)))
+          (if (fx>= (i32-vec-ref o2r vi) (i32-vec-ref o2r vb))
+            hp
+            (heap-sift-down! (i32-vec-set (i32-vec-set hp i vb) best-c vi) best-c hsz o2r))))))
+
+  ;; Heapify `hp[0..hsz)` bottom-up from `i` down to `0` (100% tail-recursive).
+  (def heap-build! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
+    (if (fx< i 0) hp (heap-build! (heap-sift-down! hp i hsz o2r) (fx- i 1) hsz o2r)))
+
+  ;; Stream `pords[i..hi)` into max-heap `hp[0..hsz)` keeping the `hsz` smallest `o2r[ord]` values (O(1) reject!).
+  (def heap-scan-top! ((pords i32-vec) (i i64) (hi i64) (hp !i32-vec) (hsz i64) (o2r i32-vec)) -> !i32-vec
+    (if (fx>= i hi)
+      hp
+      (let* ((ord (i32-vec-ref pords i))
+             (top-r (i32-vec-ref o2r (i32-vec-ref hp 0))))
+        (if (fx>= (i32-vec-ref o2r ord) top-r)
+          (heap-scan-top! pords (fx+ i 1) hi hp hsz o2r)
+          (heap-scan-top! pords (fx+ i 1) hi (heap-sift-down! (i32-vec-set hp 0 ord) 0 hsz o2r) hsz o2r)))))
+
+  ;; Heapsort max-heap `hp[0..hsz)` in-place into ascending `o2r[ord]` order (100% tail-recursive).
+  (def heap-sort-asc! ((hp !i32-vec) (end i64) (o2r i32-vec)) -> !i32-vec
+    (if (fx<= end 1)
+      hp
+      (let* ((last (fx- end 1))
+             (v0 (i32-vec-ref hp 0)) (vl (i32-vec-ref hp last))
+             ((hp1 !i32-vec) (heap-sift-down! (i32-vec-set (i32-vec-set hp 0 vl) last v0) 0 last o2r)))
+        (heap-sort-asc! hp1 last o2r)))))

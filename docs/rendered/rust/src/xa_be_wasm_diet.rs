@@ -1,4 +1,6 @@
-// [Alien pure view (rust) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1652,10 +1654,77 @@ fn xa_be_wasm_diet_crc32c_routines() -> Val {
     ]
 }
 
-/// Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks.
+/// Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks,
+/// plus `rt_wasm_error_str` for specialized single-string `(error msg)` sites without pulling `rt_b_format_sexp`.
 // local
 fn xa_be_wasm_diet_error_routines() -> Val {
     vec![
+        vec![
+            sym("routine"),
+            "rt_wasm_error_str",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
+            vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_nl"]],
+            vec![sym("sys-void"), sym("exit_group"), 1],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_wasm_f64_from_num",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("x")]],
+                    vec![sym("tg"), sym("i64"), vec![sym("and"), sym("w"), 7]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("tg"), 0],
+                    vec![sym("tailcall"), "rt_f64_box", vec![sym("i64->f64"), vec![sym("sar"), sym("w"), 3]]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("tg"), 5],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("!="),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("w"), 5]], 0],
+                                    248
+                                ],
+                                216
+                            ],
+                            vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                        ],
+                        vec![sym("ret"), sym("x")]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("tg"), 6],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("f"), sym("f64"), vec![sym("call"), "rt_f64_unbox", sym("x")]]],
+                        vec![sym("tailcall"), "rt_f64_box", sym("f")]
+                    ]
+                ],
+                vec![sym("call-void"), "rt_err_not_num"],
+                vec![sym("ret"), vec![None]]
+            ]
+        ],
         vec![
             sym("routine"),
             "rt_b_error",
@@ -3222,6 +3291,438 @@ fn xa_be_wasm_diet_hamt_routines(rt_set: Val) -> Val {
     xa_append_fast(p0, g0)
 }
 
+/// Subtype-pruned `rt_w1d_key_cmp_atom` omitting unconstructible vector/slice/float/symbol arms and avoiding `rt_b_str`
+/// on rank-10 atoms when `has-pid` is false (`#<fn>` < `#<future>` < `#<obj>` matches `rt_b_str` order exactly).
+/// All arm templates live in one quoted list (>= 128 cells) so they pack into the lazy static quote DAG (zero init-prefix cost).
+// local
+fn xa_be_wasm_diet_key_cmp_atom_routine(caps: Val) -> Val {
+    let tpl = vec![
+        vec![sym("set!"), sym("ra"), sym("ra")],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 1],
+            vec![
+                sym("tailcall"),
+                "rt_w1d_cmp_f64",
+                vec![
+                    sym("load"),
+                    sym("f64"),
+                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]],
+                    8
+                ],
+                vec![
+                    sym("load"),
+                    sym("f64"),
+                    vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]],
+                    8
+                ]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 3],
+            vec![
+                sym("let"),
+                vec![
+                    vec![sym("sa"), sym("val"), vec![sym("call"), "rt_b_symbol_to_string", sym("a")]],
+                    vec![sym("sb"), sym("val"), vec![sym("call"), "rt_b_symbol_to_string", sym("b")]]
+                ],
+                vec![sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 8],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("oa"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]]
+                    ],
+                    vec![
+                        sym("ob"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]]
+                    ],
+                    vec![sym("sa"), sym("val"), vec![sym("load"), sym("val"), sym("oa"), 8]],
+                    vec![sym("sb"), sym("val"), vec![sym("load"), sym("val"), sym("ob"), 8]]
+                ],
+                vec![
+                    sym("tailcall"),
+                    "rt_w1d_cmp_bytes",
+                    vec![
+                        sym("+"),
+                        vec![sym("-"), vec![sym("val->i64"), sym("sa")], 2],
+                        vec![sym("+"), 16, vec![sym("load"), sym("i64"), sym("oa"), 16]]
+                    ],
+                    vec![sym("load"), sym("i64"), sym("oa"), 24],
+                    vec![
+                        sym("+"),
+                        vec![sym("-"), vec![sym("val->i64"), sym("sb")], 2],
+                        vec![sym("+"), 16, vec![sym("load"), sym("i64"), sym("ob"), 16]]
+                    ],
+                    vec![sym("load"), sym("i64"), sym("ob"), 24]
+                ]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 9],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("oa"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]]
+                    ],
+                    vec![
+                        sym("ob"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]]
+                    ],
+                    vec![sym("la"), sym("i64"), vec![sym("load"), sym("i64"), sym("oa"), 8]],
+                    vec![sym("lb"), sym("i64"), vec![sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                vec![sym("if"), vec![sym("<"), sym("la"), sym("lb")], vec![sym("ret"), -1]],
+                vec![sym("if"), vec![sym(">"), sym("la"), sym("lb")], vec![sym("ret"), 1]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("i"), sym("i64"), 0]],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("la")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![sym("va"), sym("i64"), vec![sym("loadx"), sym("i64"), sym("oa"), sym("i"), 8, 16]],
+                                vec![sym("vb"), sym("i64"), vec![sym("loadx"), sym("i64"), sym("ob"), sym("i"), 8, 16]]
+                            ],
+                            vec![sym("if"), vec![sym("<"), sym("va"), sym("vb")], vec![sym("ret"), -1]],
+                            vec![sym("if"), vec![sym(">"), sym("va"), sym("vb")], vec![sym("ret"), 1]]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 11],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("oa"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]]
+                    ],
+                    vec![
+                        sym("ob"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]]
+                    ],
+                    vec![sym("la"), sym("i64"), vec![sym("load"), sym("i64"), sym("oa"), 8]],
+                    vec![sym("lb"), sym("i64"), vec![sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                vec![sym("if"), vec![sym("<"), sym("la"), sym("lb")], vec![sym("ret"), -1]],
+                vec![sym("if"), vec![sym(">"), sym("la"), sym("lb")], vec![sym("ret"), 1]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("i"), sym("i64"), 0]],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("la")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("cf"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("call"),
+                                        "rt_w1d_cmp_f64",
+                                        vec![sym("loadx"), sym("f64"), sym("oa"), sym("i"), 8, 16],
+                                        vec![sym("loadx"), sym("f64"), sym("ob"), sym("i"), 8, 16]
+                                    ]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("!="), sym("cf"), 0], vec![sym("ret"), sym("cf")]]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 12],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("oa"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]]
+                    ],
+                    vec![
+                        sym("ob"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]]
+                    ],
+                    vec![sym("la"), sym("i64"), vec![sym("load"), sym("i64"), sym("oa"), 8]],
+                    vec![sym("lb"), sym("i64"), vec![sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                vec![sym("if"), vec![sym("<"), sym("la"), sym("lb")], vec![sym("ret"), -1]],
+                vec![sym("if"), vec![sym(">"), sym("la"), sym("lb")], vec![sym("ret"), 1]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("i"), sym("i64"), 0]],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("la")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("cf"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("call"),
+                                        "rt_w1d_cmp_f64",
+                                        vec![sym("f32->f64"), vec![sym("loadx"), sym("f32"), sym("oa"), sym("i"), 4, 16]],
+                                        vec![sym("f32->f64"), vec![sym("loadx"), sym("f32"), sym("ob"), sym("i"), 4, 16]]
+                                    ]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("!="), sym("cf"), 0], vec![sym("ret"), sym("cf")]]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 13],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("oa"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]]
+                    ],
+                    vec![
+                        sym("ob"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]]
+                    ],
+                    vec![sym("la"), sym("i64"), vec![sym("load"), sym("i64"), sym("oa"), 8]],
+                    vec![sym("lb"), sym("i64"), vec![sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                vec![sym("if"), vec![sym("<"), sym("la"), sym("lb")], vec![sym("ret"), -1]],
+                vec![sym("if"), vec![sym(">"), sym("la"), sym("lb")], vec![sym("ret"), 1]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("i"), sym("i64"), 0]],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("la")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("va"),
+                                    sym("i64"),
+                                    vec![sym("sext"), sym("i64"), vec![sym("loadx"), sym("i32"), sym("oa"), sym("i"), 4, 16]]
+                                ],
+                                vec![
+                                    sym("vb"),
+                                    sym("i64"),
+                                    vec![sym("sext"), sym("i64"), vec![sym("loadx"), sym("i32"), sym("ob"), sym("i"), 4, 16]]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("<"), sym("va"), sym("vb")], vec![sym("ret"), -1]],
+                            vec![sym("if"), vec![sym(">"), sym("va"), sym("vb")], vec![sym("ret"), 1]]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 14],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![
+                        sym("oa"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("a")], 5]]
+                    ],
+                    vec![
+                        sym("ob"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5]]
+                    ],
+                    vec![sym("la"), sym("i64"), vec![sym("load"), sym("i64"), sym("oa"), 8]],
+                    vec![sym("lb"), sym("i64"), vec![sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                vec![sym("if"), vec![sym("<"), sym("la"), sym("lb")], vec![sym("ret"), -1]],
+                vec![sym("if"), vec![sym(">"), sym("la"), sym("lb")], vec![sym("ret"), 1]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("i"), sym("i64"), 0]],
+                    vec![
+                        sym("while"),
+                        vec![sym("<"), sym("i"), sym("la")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("va"),
+                                    sym("i64"),
+                                    vec![sym("zext"), sym("i64"), vec![sym("loadx"), sym("i8"), sym("oa"), sym("i"), 1, 16]]
+                                ],
+                                vec![
+                                    sym("vb"),
+                                    sym("i64"),
+                                    vec![sym("zext"), sym("i64"), vec![sym("loadx"), sym("i8"), sym("ob"), sym("i"), 1, 16]]
+                                ]
+                            ],
+                            vec![sym("if"), vec![sym("<"), sym("va"), sym("vb")], vec![sym("ret"), -1]],
+                            vec![sym("if"), vec![sym(">"), sym("va"), sym("vb")], vec![sym("ret"), 1]]
+                        ],
+                        vec![sym("set!"), sym("i"), vec![sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                vec![sym("ret"), 0]
+            ]
+        ],
+        vec![
+            sym("let*"),
+            vec![
+                vec![sym("sa"), sym("val"), vec![sym("call"), "rt_b_str", sym("a")]],
+                vec![sym("sb"), sym("val"), vec![sym("call"), "rt_b_str", sym("b")]]
+            ],
+            vec![sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
+        ],
+        vec![
+            sym("let*"),
+            vec![
+                vec![sym("wa"), sym("i64"), vec![sym("val->i64"), sym("a")]],
+                vec![sym("wb"), sym("i64"), vec![sym("val->i64"), sym("b")]],
+                vec![sym("ta"), sym("i64"), vec![sym("and"), sym("wa"), 7]],
+                vec![sym("tb"), sym("i64"), vec![sym("and"), sym("wb"), 7]],
+                vec![
+                    sym("ka"),
+                    sym("i64"),
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("ta"), 4],
+                        0,
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("=="), sym("ta"), 5],
+                                vec![
+                                    sym("=="),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wa"), 5]], 0],
+                                        248
+                                    ],
+                                    176
+                                ]
+                            ],
+                            1,
+                            2
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("kb"),
+                    sym("i64"),
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), sym("tb"), 4],
+                        0,
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym("=="), sym("tb"), 5],
+                                vec![
+                                    sym("=="),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("-"), sym("wb"), 5]], 0],
+                                        248
+                                    ],
+                                    176
+                                ]
+                            ],
+                            1,
+                            2
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("ret"),
+                vec![
+                    sym("if"),
+                    vec![sym("<"), sym("ka"), sym("kb")],
+                    -1,
+                    vec![sym("if"), vec![sym(">"), sym("ka"), sym("kb")], 1, 0]
+                ]
+            ]
+        ],
+        vec![vec![sym("a"), sym("val")], vec![sym("b"), sym("val")], vec![sym("ra"), sym("i64")]],
+        vec![sym("i64")],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 0],
+            vec![sym("tailcall"), "rt_w1d_cmp_num", sym("a"), sym("b")]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("ra"), 2],
+            vec![sym("tailcall"), "rt_w1d_cmp_str", sym("a"), sym("b")]
+        ],
+        vec![sym("if"), vec![sym("=="), sym("ra"), 4], vec![sym("ret"), 0]]
+    ];
+    let noop = nth(0, tpl);
+    vec![
+        sym("routine"),
+        "rt_w1d_key_cmp_atom",
+        nth(11, tpl),
+        sym("->"),
+        nth(12, tpl),
+        nth(13, tpl),
+        (if al_truthy(&(caps.get("has-f64"))) { nth(1, tpl) } else { noop }),
+        nth(14, tpl),
+        (if al_truthy(&(caps.get("uses-syms"))) { nth(2, tpl) } else { noop }),
+        nth(15, tpl),
+        (if al_truthy(&(caps.get("has-slice"))) { nth(3, tpl) } else { noop }),
+        (if al_truthy(&(caps.get("has-i64v"))) { nth(4, tpl) } else { noop }),
+        (if al_truthy(&(caps.get("has-f64v"))) { nth(5, tpl) } else { noop }),
+        (if al_truthy(&(caps.get("has-f32v"))) { nth(6, tpl) } else { noop }),
+        (if al_truthy(&(caps.get("has-i32v"))) { nth(7, tpl) } else { noop }),
+        (if al_truthy(&(caps.get("has-u8v"))) { nth(8, tpl) } else { noop }),
+        (if al_truthy(&(caps.get("has-pid"))) { nth(9, tpl) } else { nth(10, tpl) })
+    ]
+}
+
 /// Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 // local
 fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val) -> Val {
@@ -3289,7 +3790,10 @@ fn xa_be_wasm_rt_diet_overrides_for(caps: Val, rt_set: Val, compact_p: Val) -> V
             xa_be_wasm_diet_at_routine(caps, rt_set),
             cons(
                 xa_be_wasm_diet_str_routine(caps, rt_set),
-                cons(xa_be_wasm_diet_fmt_inner_routine(caps, rt_set), r3)
+                cons(
+                    xa_be_wasm_diet_fmt_inner_routine(caps, rt_set),
+                    cons(xa_be_wasm_diet_key_cmp_atom_routine(caps), r3)
+                )
             )
         )
     )
@@ -3757,6 +4261,18 @@ fn xa_be_wasm_rt_fixpoint(rem: Val, caps: Val, vis: Val, st0: Val, rt_full_set: 
     }
 }
 
+/// True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
+// local
+fn xa_be_wasm_has_str_p(xs: Val, s: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == s) {
+        true
+    } else {
+        xa_be_wasm_has_str_p(tail(xs), s)
+    }
+}
+
 /// Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
 /// Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
 pub fn xa_be_wasm_build_rt(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: Val, bclo_refs0: Val, exps: Val, exts: Val, caps0: Val) -> Val {
@@ -3785,10 +4301,16 @@ pub fn xa_be_wasm_build_rt(td: Val, lmod: Val, cmod: Val, dm: Val, bclo_flbls: V
     } else {
         r1
     };
-    let r3 = if (pairp(exts) || al_truthy(&(caps0.get("uses-ffi-cleanup")))) {
+    let r3a = if (pairp(exts) || al_truthy(&(caps0.get("uses-ffi-cleanup")))) {
         cons("rt_ffi_cleanup_unwind", r2)
     } else {
         r2
+    };
+    let r3 = if (al_truthy(&(xa_be_wasm_has_str_p(r0, "rt_ffi_handle_take"))) ||
+            al_truthy(&(xa_be_wasm_has_str_p(r0, "rt_ffi_handle_new")))) {
+        cons("rt_ffi_handle_poison_busy", r3a)
+    } else {
+        r3a
     };
     let r4 = if al_truthy(&(caps0.get("uses-arena"))) {
         xa_append_fast(
@@ -3990,7 +4512,7 @@ fn xa_be_wasm_str_rt_p(nm: Val) -> Val {
     )
 }
 
-/// True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, or `rt_b_str` direct call or tail call.
+/// True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, `rt_b_str`, or single-arg `trap user`.
 // local
 fn xa_be_wasm_fn_has_ps_p(blks: Val, bi: Val, nb: Val) -> Val {
     if (bi >= nb) {
@@ -3998,14 +4520,17 @@ fn xa_be_wasm_fn_has_ps_p(blks: Val, bi: Val, nb: Val) -> Val {
     } else {
         let b = xa_air_v_blk_at(blks, bi);
         let tm = xa_air_blk_term(b);
-        let tn = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "tailcall.rt")) {
-            xa_air_v_callee_name(xa_air_term_args(tm))
-        } else {
-            None
-        };
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let tn = (if (top == "tailcall.rt") { xa_air_v_callee_name(targs) } else { None });
+        let is_uerr = (
+            (top == "trap") &&
+            ((xa_list_len(targs) == 2) && (xa_air_v_op_arg1(head(targs)).to_string() == "user"))
+        );
         if ((tn == "rt_b_print") ||
             (tn == "rt_b_print_err") ||
             (tn == "rt_b_str") ||
+            al_truthy(&(is_uerr)) ||
             al_truthy(&(xa_be_wasm_insts_has_ps_p(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)))))) {
             true
         } else {
@@ -4600,7 +5125,23 @@ fn xa_be_wasm_spec_blks(blks: Val, bi: Val, nb: Val, reach: Val, eff: Val, sm: V
         let tcargs = (if tnm.is_none() { None } else { tail(targs) });
         let tat = (if tm.is_none() { None } else { xa_air_term_attrs(tm) });
         let tsrc = (if tm.is_none() { None } else { xa_air_term_src(tm) });
-        let pair = (if ((tnm == "rt_b_str") &&
+        let pair = (if ((top == "trap") &&
+            (xa_list_len(targs) == 2) &&
+            (xa_air_v_op_arg1(head(targs)).to_string() == "user") &&
+            al_truthy(&(xa_be_wasm_all_str_ops_p(tail(targs), sm, gm)))) { cons(
+            cons(
+                xa_air_mk_inst(
+                    None,
+                    "call.rt",
+                    vec![vec![sym("imm-sym"), "rt_wasm_error_str"], nth(1, targs)],
+                    None,
+                    tsrc,
+                    None
+                ),
+                irev
+            ),
+            xa_air_mk_term("unreachable", None, tsrc, tat)
+        ) } else { (if ((tnm == "rt_b_str") &&
             (xa_list_len(tcargs) == 1) &&
             al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) &&
             al_truthy(&(fm.get(xa_air_v_op_arg1(head(tcargs)))))) { cons(
@@ -4636,7 +5177,7 @@ fn xa_be_wasm_spec_blks(blks: Val, bi: Val, nb: Val, reach: Val, eff: Val, sm: V
                     )
                 )
             }
-        } } else { cons(irev, tm) }) });
+        } } else { cons(irev, tm) }) }) });
         xa_be_wasm_spec_blks(blks, al_wrap((bi + 1)), nb, reach, eff, sm, fm, cons(
             xa_air_mk_blk(
                 xa_air_blk_id(b),
@@ -4697,6 +5238,930 @@ pub fn xa_be_wasm_spec_print_mod(lmod: Val, dm: Val) -> Val {
         xa_air_mod_name(lmod),
         xa_air_mod_data(lmod),
         xa_be_wasm_spec_print_fns(xa_air_mod_funcs(lmod), dm, None),
+        xa_air_mod_attrs(lmod)
+    )
+}
+
+/// True when `fn` mentions any `rt_b_f64` direct call or tail call.
+// local
+fn xa_be_wasm_fn_has_f64_p(blks: Val, bi: Val, nb: Val) -> Val {
+    if (bi >= nb) {
+        None
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let tm = xa_air_blk_term(b);
+        let tn = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "tailcall.rt")) {
+            xa_air_v_callee_name(xa_air_term_args(tm))
+        } else {
+            None
+        };
+        if ((tn == "rt_b_f64") ||
+            al_truthy(&(xa_be_wasm_insts_has_f64_p(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)))))) {
+            true
+        } else {
+            xa_be_wasm_fn_has_f64_p(blks, al_wrap((bi + 1)), nb)
+        }
+    }
+}
+
+/// Helper for `xa-be-wasm-fn-has-f64-p` over block instructions `i..n-1`.
+// local
+fn xa_be_wasm_insts_has_f64_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let cn = if (xa_air_inst_op(ins).to_string() == "call.rt") {
+            xa_air_v_callee_name(xa_air_inst_args(ins))
+        } else {
+            None
+        };
+        if (cn == "rt_b_f64") {
+            true
+        } else {
+            xa_be_wasm_insts_has_f64_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+// local
+fn xa_be_wasm_num_ty_p(t0: Val) -> Val {
+    if (t0 == 1) {
+        true
+    } else if stringp(t0) {
+        xa_str_in(string_downcase(t0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+    } else if (symbolp(t0) && (!t0.is_none())) {
+        xa_str_in(
+            string_downcase(t0.to_string()),
+            "i64",
+            "int",
+            "integer",
+            "f64",
+            "float",
+            "num",
+            "fix",
+            "fixnum"
+        )
+    } else {
+        None
+    }
+}
+
+/// Collect AIR parameter names declared as `(vec T)` with numeric `T` under `--strict-types`.
+// local
+fn xa_be_wasm_num_vec_params_loop(aps: Val, rts: Val, acc: Val) -> Val {
+    if (aps.is_none() || rts.is_none()) {
+        acc
+    } else {
+        let ap = xa_air_v_param_name(head(aps));
+        let rt = head(rts);
+        let is_nv = if pairp(rt) {
+            if pairp(tail(rt)) {
+                if tail(tail(rt)).is_none() {
+                    if symbolp(head(rt)) {
+                        if (string_downcase(head(rt).to_string()) == "vec") {
+                            xa_be_wasm_num_ty_p(nth(1, rt))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xa_be_wasm_num_vec_params_loop(tail(aps), tail(rts), (if al_truthy(&(is_nv)) { map_put(acc, ap, true) } else { acc }))
+    }
+}
+
+/// Return map of parameter names in `fn` statically declared `(vec <num>)` under `--strict-types`.
+// local
+fn xa_be_wasm_num_vec_params(fn_: Val, cmod: Val) -> Val {
+    let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+    let st0 = (if tt.is_none() { None } else { head(tail(tt)) });
+    let grec = if ((!st0.is_none()) && al_truthy(&(xa_cmod_strict_types_p(cmod)))) {
+        xa_sb_get_val(concat(" ?gfn:", string_downcase(xa_air_fn_name(fn_))), st0)
+    } else {
+        None
+    };
+    if (pairp(grec) && pairp(head(grec))) {
+        xa_be_wasm_num_vec_params_loop(xa_air_fn_params(fn_), head(grec), HashMap::new())
+    } else {
+        HashMap::new()
+    }
+}
+
+/// Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+// local
+fn xa_be_wasm_adt_ftypes(tag_w: Val, st0: Val) -> Val {
+    if (st0.is_none() || (!((tag_w & 7) == 0))) {
+        None
+    } else {
+        let tagk = (tag_w >> 3);
+        let dstr = xa_sb_get_val(concat("datatag:", tagk.to_string()), st0);
+        if dstr.is_none() {
+            None
+        } else {
+            let dhit = xa_sb_get_val(
+                concat("data:", (&dstr[7..dstr.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+                st0
+            );
+            if dhit.is_none() {
+                None
+            } else {
+                let idx = al_wrap((tagk - head(dhit)));
+                let vmeta = nth(1, dhit);
+                if ((idx >= 0) && (idx < xa_list_len(vmeta))) {
+                    nth(3, nth(idx, vmeta))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
+/// (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+// local
+fn xa_be_wasm_collect_tag_loads_insts(insts: Val, i: Val, n: Val, lm: Val, km: Val) -> Val {
+    if (i >= n) {
+        cons(lm, km)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if (ds.is_none() || pairp(tail(ds))) {
+            xa_be_wasm_collect_tag_loads_insts(insts, al_wrap((i + 1)), n, lm, km)
+        } else {
+            let dn = xa_air_v_dst_name(head(ds));
+            let op = xa_air_inst_op(ins).to_string();
+            let args = xa_air_inst_args(ins);
+            let lm1 = if ((op == "l.load") &&
+                    (xa_list_len(args) >= 3) &&
+                    al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) &&
+                    (xa_air_v_op_arg1(nth(0, args)) == "val") &&
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                    al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) &&
+                    al_truthy(&({
+                        let off = xa_air_v_op_arg1(nth(2, args));
+                        ((off == 11) || (off == 3))
+                    }))) {
+                map_put(lm, dn, xa_air_v_op_arg1(nth(1, args)))
+            } else {
+                lm
+            };
+            let km1 = if ((op == "h.const") &&
+                    pairp(args) &&
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) &&
+                    numberp(xa_air_v_op_arg1(head(args))) &&
+                    (!f64p(xa_air_v_op_arg1(head(args))))) {
+                map_put(km, dn, xa_air_v_op_arg1(head(args)))
+            } else {
+                km
+            };
+            xa_be_wasm_collect_tag_loads_insts(insts, al_wrap((i + 1)), n, lm1, km1)
+        }
+    }
+}
+
+/// Collect slot-0 load map `lm` and integer constant map `km` across all reachable blocks.
+// local
+fn xa_be_wasm_collect_tag_loads_blks(blks: Val, bi: Val, nb: Val, reach: Val, lm: Val, km: Val) -> Val {
+    if (bi >= nb) {
+        cons(lm, km)
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let pr = if reach.get(xa_air_blk_name(b)).is_none() {
+            cons(lm, km)
+        } else {
+            xa_be_wasm_collect_tag_loads_insts(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), lm, km)
+        };
+        xa_be_wasm_collect_tag_loads_blks(blks, al_wrap((bi + 1)), nb, reach, head(pr), tail(pr))
+    }
+}
+
+/// Return common source var `src` if every incoming edge in `iedges` passes a slot-0 load of `src` at index `k`, else nil.
+// local
+fn xa_be_wasm_common_tag_src(iedges: Val, k: Val, lm: Val, acc: Val) -> Val {
+    if iedges.is_none() {
+        acc
+    } else {
+        let op = nth(k, tail(head(iedges)));
+        let src = if (pairp(op) && al_eq(xa_air_v_op_tag(op), sym("var"))) {
+            lm.get(xa_air_v_op_arg1(op))
+        } else {
+            None
+        };
+        if src.is_none() {
+            None
+        } else if acc.is_none() {
+            xa_be_wasm_common_tag_src(tail(iedges), k, lm, src)
+        } else if (acc == src) {
+            xa_be_wasm_common_tag_src(tail(iedges), k, lm, acc)
+        } else {
+            None
+        }
+    }
+}
+
+/// Extend slot-0 load map `lm` with block parameters of non-handler blocks whose every incoming edge carries a slot-0 load of the same var.
+// local
+fn xa_be_wasm_bparam_tag_loads(blks: Val, bi: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, lm: Val) -> Val {
+    if (bi >= nb) {
+        lm
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        let ps = xa_air_blk_params(b);
+        let ic = in_cnt.get(bn);
+        let iedges = if ((bi == 0) ||
+                ps.is_none() ||
+                reach.get(bn).is_none() ||
+                ic.is_none() ||
+                al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) {
+            None
+        } else {
+            {
+                let es = rincs.get(bn);
+                if ((!es.is_none()) && (xa_list_len(es) == ic)) {
+                    es
+                } else {
+                    None
+                }
+            }
+        };
+        let lm1 = if ((!iedges.is_none()) && tail(ps).is_none()) {
+            {
+                let src = xa_be_wasm_common_tag_src(iedges, 0, lm, None);
+                if src.is_none() {
+                    lm
+                } else {
+                    map_put(lm, xa_air_v_param_name(head(ps)), src)
+                }
+            }
+        } else {
+            lm
+        };
+        xa_be_wasm_bparam_tag_loads(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, lm1)
+    }
+}
+
+/// Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
+/// (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
+/// `(cons 'adt (cons sv ftypes))` or nil.
+// local
+fn xa_be_wasm_blk_num_guard(insts: Val, i: Val, n: Val, cond_nm: Val, st0: Val, lm: Val, bm: Val, am: Val, em: Val) -> Val {
+    if (i >= n) {
+        em.get(cond_nm)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let dn = (if (pairp(ds) && tail(ds).is_none()) { xa_air_v_dst_name(head(ds)) } else { None });
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let bm1 = if (al_truthy(&(dn)) &&
+                (op == "l.val.bits") &&
+                pairp(args) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
+            map_put(bm, dn, xa_air_v_op_arg1(head(args)))
+        } else {
+            bm
+        };
+        let am1 = if (al_truthy(&(dn)) &&
+                (op == "l.and") &&
+                pairp(tail(args)) &&
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+                (xa_air_v_op_arg1(nth(1, args)) == 7) &&
+                al_truthy(&(bm1.get(xa_air_v_op_arg1(head(args)))))) {
+            map_put(am, dn, bm1.get(xa_air_v_op_arg1(head(args))))
+        } else {
+            am
+        };
+        let em1 = (if (al_truthy(&(dn)) &&
+            (op == "l.eq") &&
+            pairp(tail(args)) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+            (xa_air_v_op_arg1(nth(1, args)) == 0) &&
+            al_truthy(&(am1.get(xa_air_v_op_arg1(head(args)))))) { map_put(em, dn, cons(sym("fix"), am1.get(xa_air_v_op_arg1(head(args))))) } else { (if (al_truthy(&(dn)) &&
+            (!st0.is_none()) &&
+            (op == "l.eq") &&
+            pairp(tail(args)) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+            al_truthy(&({
+                let bv = bm1.get(xa_air_v_op_arg1(head(args)));
+                ((!bv.is_none()) && (!lm.get(bv).is_none()))
+            }))) { {
+            let bv = bm1.get(xa_air_v_op_arg1(head(args)));
+            let sv = lm.get(bv);
+            let fts = xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(nth(1, args)), st0);
+            if fts.is_none() {
+                em
+            } else {
+                map_put(em, dn, cons(sym("adt"), cons(sv, fts)))
+            }
+        } } else { em }) });
+        xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, bm1, am1, em1)
+    }
+}
+
+/// Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
+// local
+fn xa_be_wasm_blk_fxcall_var(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        None
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let cn = (if (op == "call.rt") { xa_air_v_callee_name(args) } else { None });
+        if ((!cn.is_none()) &&
+            al_truthy(&(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge"))) &&
+            (xa_list_len(args) >= 2) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))) {
+            xa_air_v_op_arg1(nth(1, args))
+        } else {
+            xa_be_wasm_blk_fxcall_var(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Seed single-predecessor successor `sn` with fixnum var `fxv` if not entry/self and not already guarded.
+// local
+fn xa_be_wasm_seed_succ_fx(fg: Val, sn: Val, entry: Val, bn: Val, in_cnt: Val, fxv: Val) -> Val {
+    if (fxv.is_none() || (sn == entry) || (sn == bn) || (!fg.get(sn).is_none())) {
+        fg
+    } else {
+        let ic = {
+            let v = in_cnt.get(sn);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        };
+        if (ic == 1) {
+            map_put(fg, sn, fxv)
+        } else {
+            fg
+        }
+    }
+}
+
+/// Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
+/// plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
+// local
+fn xa_be_wasm_seed_num_guards(blks: Val, bi: Val, nb: Val, entry: Val, reach: Val, in_cnt: Val, st0: Val, lm: Val, fg: Val, ag: Val) -> Val {
+    if (bi >= nb) {
+        cons(fg, ag)
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        if reach.get(bn).is_none() {
+            xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, fg, ag)
+        } else {
+            let insts = xa_air_blk_insts(b);
+            let ni = xa_air_v_ninsts(insts);
+            let fxv = xa_be_wasm_blk_fxcall_var(insts, 0, ni);
+            let tm = xa_air_blk_term(b);
+            let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+            let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+            let res = (if ((top == "br") &&
+                (xa_list_len(targs) >= 3) &&
+                al_eq(xa_air_v_op_tag(head(targs)), sym("var")) &&
+                al_eq(head(nth(1, targs)), sym("blk-ref")) &&
+                al_eq(head(nth(2, targs)), sym("blk-ref"))) { {
+                let tn = nth(1, nth(1, targs));
+                let fn_ = nth(1, nth(2, targs));
+                let ic = {
+                    let v = in_cnt.get(tn);
+                    if v.is_none() {
+                        0
+                    } else {
+                        v
+                    }
+                };
+                let pr0 = if ((!(tn == entry)) && (!(tn == bn)) && (!(tn == fn_)) && (ic == 1)) {
+                    {
+                        let g = xa_be_wasm_blk_num_guard(insts, 0, ni, xa_air_v_op_arg1(head(targs)), st0, lm, HashMap::new(), HashMap::new(), HashMap::new());
+                        if g.is_none() {
+                            cons(fg, ag)
+                        } else if al_eq(head(g), sym("fix")) {
+                            cons(map_put(fg, tn, tail(g)), ag)
+                        } else {
+                            cons(fg, map_put(ag, tn, tail(g)))
+                        }
+                    }
+                } else {
+                    cons(fg, ag)
+                };
+                let fg1 = xa_be_wasm_seed_succ_fx(head(pr0), tn, entry, bn, in_cnt, fxv);
+                let fg2 = xa_be_wasm_seed_succ_fx(fg1, fn_, entry, bn, in_cnt, fxv);
+                cons(fg2, tail(pr0))
+            } } else { (if ((top == "jmp") && pairp(targs) && al_eq(head(head(targs)), sym("blk-ref"))) { cons(xa_be_wasm_seed_succ_fx(fg, nth(1, head(targs)), entry, bn, in_cnt, fxv), ag) } else { cons(fg, ag) }) });
+            xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, head(res), tail(res))
+        }
+    }
+}
+
+/// Collect numeric-proven SSA defs in block `bn` (given `nvp`, `km`, and dominating ADT variant guard map `agm`) into `nm`.
+// local
+fn xa_be_wasm_nm_insts(insts: Val, i: Val, n: Val, nvp: Val, km: Val, agm: Val, nm: Val) -> Val {
+    if (i >= n) {
+        cons(nm, nvp)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if (ds.is_none() || pairp(tail(ds))) {
+            xa_be_wasm_nm_insts(insts, al_wrap((i + 1)), n, nvp, km, agm, nm)
+        } else {
+            let dn = xa_air_v_dst_name(head(ds));
+            let op = xa_air_inst_op(ins).to_string();
+            let args = xa_air_inst_args(ins);
+            let nvp1 = if ((op == "h.refine") &&
+                    pairp(args) &&
+                    al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+                    (!nvp.get(xa_air_v_op_arg1(head(args))).is_none())) {
+                map_put(nvp, dn, true)
+            } else {
+                nvp
+            };
+            let fk = xa_air_h2l_extract_fact_kind(xa_air_inst_facts(ins));
+            let is_n = if (fk == "fix") {
+                true
+            } else {
+                if (fk == "bigint") {
+                    true
+                } else {
+                    if (fk == "f64") {
+                        true
+                    } else {
+                        if (op == "l.fix.word") {
+                            true
+                        } else {
+                            al_or(
+                                if (op == "l.load") {
+                                    if (xa_list_len(args) >= 3) {
+                                        if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) {
+                                            if al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) {
+                                                {
+                                                    let srcv = xa_air_v_op_arg1(nth(1, args));
+                                                    let off = xa_air_v_op_arg1(nth(2, args));
+                                                    if ((!nvp1.get(srcv).is_none()) && (off >= 3)) {
+                                                        true
+                                                    } else {
+                                                        if (!agm.is_none()) {
+                                                            if (!agm.get(srcv).is_none()) {
+                                                                if (off >= 19) {
+                                                                    if ((al_wrap((off - 19)) & 7) == 0) {
+                                                                        {
+                                                                            let fts = agm.get(srcv);
+                                                                            let k = (al_wrap((off - 19)) >> 3);
+                                                                            if (k >= 0) {
+                                                                                (if (k < xa_list_len(fts)) { xa_be_wasm_num_ty_p(nth(k, fts)) } else { None })
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                },
+                                || if ((op == "l.loadx") &&
+                                        (xa_list_len(args) >= 2) &&
+                                        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+                                        (!(nvp1.get(xa_air_v_op_arg1(nth(1, args)))).is_none())) {
+                                    true
+                                } else {
+                                    if (op == "call.rt") {
+                                        if (xa_list_len(args) >= 3) {
+                                            if (xa_air_v_callee_name(args) == "rt_b_vec_ref") {
+                                                if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) {
+                                                    {
+                                                        let srcv = xa_air_v_op_arg1(nth(1, args));
+                                                        if (!nvp1.get(srcv).is_none()) {
+                                                            true
+                                                        } else {
+                                                            if (!agm.is_none()) {
+                                                                if (!agm.get(srcv).is_none()) {
+                                                                    if al_eq(xa_air_v_op_tag(nth(2, args)), sym("var")) {
+                                                                        {
+                                                                            let iv = km.get(xa_air_v_op_arg1(nth(2, args)));
+                                                                            if numberp(iv) {
+                                                                                if (iv >= 1) {
+                                                                                    {
+                                                                                        let fts = agm.get(srcv);
+                                                                                        let k = al_wrap((iv - 1));
+                                                                                        (if (k < xa_list_len(fts)) { xa_be_wasm_num_ty_p(nth(k, fts)) } else { None })
+                                                                                    }
+                                                                                } else {
+                                                                                    None
+                                                                                }
+                                                                            } else {
+                                                                                None
+                                                                            }
+                                                                        }
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                } else {
+                                                                    None
+                                                                }
+                                                            } else {
+                                                                None
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            };
+            xa_be_wasm_nm_insts(insts, al_wrap((i + 1)), n, nvp1, km, agm, (if al_truthy(&(is_n)) { map_put(nm, dn, true) } else { nm }))
+        }
+    }
+}
+
+/// True when every key in `ks` maps to an `equal` value in `m1` and `m2` (value-aware map equality for ADT fact maps).
+// local
+fn xa_be_wasm_ag_map_vals_eq_p(ks: Val, m1: Val, m2: Val) -> Val {
+    if ks.is_none() {
+        true
+    } else if (m1.get(head(ks)) == m2.get(head(ks))) {
+        xa_be_wasm_ag_map_vals_eq_p(tail(ks), m1, m2)
+    } else {
+        None
+    }
+}
+
+/// True when two ADT variant maps have identical keys and equal field-type lists.
+// local
+fn xa_be_wasm_ag_map_eq_p(m1: Val, m2: Val) -> Val {
+    (if (m1.len() == m2.len()) { xa_be_wasm_ag_map_vals_eq_p(map_keys(m1), m1, m2) } else { None })
+}
+
+/// Intersect two dominating ADT variant maps `m1` and `m2`, retaining a key ONLY when both agree on the exact field-type list.
+// local
+fn xa_be_wasm_ag_inter(ks: Val, m1: Val, m2: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let v1 = m1.get(k);
+        let v2 = m2.get(k);
+        xa_be_wasm_ag_inter(tail(ks), m1, m2, (if ((!v2.is_none()) && (v1 == v2)) { map_put(acc, k, v1) } else { acc }))
+    }
+}
+
+/// Intersect predecessor ADT maps across `preds` in `eff` (missing entry = `'top`).
+// local
+fn xa_be_wasm_ag_pred_inter(preds: Val, eff: Val, acc: Val) -> Val {
+    if preds.is_none() {
+        acc
+    } else {
+        let pv = eff.get(head(preds));
+        if pv.is_none() {
+            xa_be_wasm_ag_pred_inter(tail(preds), eff, acc)
+        } else if al_eq(acc, sym("top")) {
+            xa_be_wasm_ag_pred_inter(tail(preds), eff, pv)
+        } else {
+            xa_be_wasm_ag_pred_inter(tail(preds), eff, xa_be_wasm_ag_inter(map_keys(acc), acc, pv, HashMap::new()))
+        }
+    }
+}
+
+/// One forward pass for per-block dominating ADT variant maps.
+// local
+fn xa_be_wasm_ag_pass(blks: Val, bi: Val, nb: Val, entry: Val, reach: Val, rpreds: Val, ag: Val, eff: Val, changed: Val) -> Val {
+    if (bi >= nb) {
+        cons(eff, changed)
+    } else {
+        let bn = xa_air_blk_name(xa_air_v_blk_at(blks, bi));
+        if ((bn == entry) || reach.get(bn).is_none()) {
+            xa_be_wasm_ag_pass(blks, al_wrap((bi + 1)), nb, entry, reach, rpreds, ag, eff, changed)
+        } else {
+            let inter = xa_be_wasm_ag_pred_inter(rpreds.get(bn), eff, sym("top"));
+            if al_eq(inter, sym("top")) {
+                xa_be_wasm_ag_pass(blks, al_wrap((bi + 1)), nb, entry, reach, rpreds, ag, eff, changed)
+            } else {
+                let gv = ag.get(bn);
+                let nxt = (if gv.is_none() { inter } else { map_put(inter, head(gv), tail(gv)) });
+                let old = eff.get(bn);
+                let diff = (old.is_none() || (!(al_truthy(&(xa_be_wasm_ag_map_eq_p(old, nxt))))));
+                xa_be_wasm_ag_pass(blks, al_wrap((bi + 1)), nb, entry, reach, rpreds, ag, (if al_truthy(&(diff)) { map_put(eff, bn, nxt) } else { eff }), (if al_truthy(&(changed)) { changed } else { diff }))
+            }
+        }
+    }
+}
+
+/// Iterate ADT variant must-analysis to fixed point.
+// local
+fn xa_be_wasm_ag_loop(blks: Val, nb: Val, entry: Val, reach: Val, rpreds: Val, ag: Val, eff: Val) -> Val {
+    let pr = xa_be_wasm_ag_pass(blks, 0, nb, entry, reach, rpreds, ag, eff, None);
+    if al_truthy(&(tail(pr))) {
+        xa_be_wasm_ag_loop(blks, nb, entry, reach, rpreds, ag, head(pr))
+    } else {
+        head(pr)
+    }
+}
+
+/// Collect numeric-proven SSA defs across all reachable blocks into `nm`.
+// local
+fn xa_be_wasm_nm_blks(blks: Val, bi: Val, nb: Val, reach: Val, nvp: Val, km: Val, ag_eff: Val, nm: Val) -> Val {
+    if (bi >= nb) {
+        nm
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        let pr = if reach.get(bn).is_none() {
+            cons(nm, nvp)
+        } else {
+            xa_be_wasm_nm_insts(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), nvp, km, xa_be_wasm_blk_gm(bn, ag_eff), nm)
+        };
+        xa_be_wasm_nm_blks(blks, al_wrap((bi + 1)), nb, reach, tail(pr), km, ag_eff, head(pr))
+    }
+}
+
+/// Rewrite `call.rt rt_b_f64 v` -> `call.rt rt_wasm_f64_from_num v` in instructions `i..n-1` when `v` is proven numeric.
+/// Adds trapping `rt_b_fx_*` fixnum facts to `fgm` strictly AFTER visiting the call so earlier `(f64 x)` never sees them.
+/// Returns `(cons rev-insts fgm-out)`.
+// local
+fn xa_be_wasm_spec_f64_insts(insts: Val, i: Val, n: Val, nm: Val, fgm: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(acc, fgm)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let cn = (if (op == "call.rt") { xa_air_v_callee_name(args) } else { None });
+        let cargs = (if cn.is_none() { None } else { tail(args) });
+        let fgm1 = if ((!cn.is_none()) &&
+                al_truthy(&(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge"))) &&
+                pairp(cargs) &&
+                al_eq(xa_air_v_op_tag(head(cargs)), sym("var"))) {
+            map_put((if fgm.is_none() { HashMap::new() } else { fgm }), xa_air_v_op_arg1(head(cargs)), true)
+        } else {
+            fgm
+        };
+        if ((cn == "rt_b_f64") &&
+            (xa_list_len(cargs) == 1) &&
+            al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) &&
+            al_truthy(&(xa_be_wasm_is_str_var_p(xa_air_v_op_arg1(head(cargs)), nm, fgm)))) {
+            xa_be_wasm_spec_f64_insts(insts, al_wrap((i + 1)), n, nm, fgm1, cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "call.rt",
+                    cons(vec![sym("imm-sym"), "rt_wasm_f64_from_num"], cargs),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                acc
+            ))
+        } else {
+            xa_be_wasm_spec_f64_insts(insts, al_wrap((i + 1)), n, nm, fgm1, cons(ins, acc))
+        }
+    }
+}
+
+/// Rewrite all blocks of one function for numeric `(f64 x)` specialization.
+// local
+fn xa_be_wasm_spec_f64_blks(blks: Val, bi: Val, nb: Val, reach: Val, fg_eff: Val, nm: Val, acc: Val) -> Val {
+    if (bi >= nb) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        let fgm = (if reach.get(bn).is_none() { None } else { xa_be_wasm_blk_gm(bn, fg_eff) });
+        let insts = xa_air_blk_insts(b);
+        let pr = xa_be_wasm_spec_f64_insts(insts, 0, xa_air_v_ninsts(insts), nm, fgm, None);
+        let irev = head(pr);
+        let fgm_out = tail(pr);
+        let tm = xa_air_blk_term(b);
+        let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+        let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+        let tnm = (if (top == "tailcall.rt") { xa_air_v_callee_name(targs) } else { None });
+        let tcargs = (if tnm.is_none() { None } else { tail(targs) });
+        let tm1 = if ((tnm == "rt_b_f64") &&
+                (xa_list_len(tcargs) == 1) &&
+                al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) &&
+                al_truthy(&(xa_be_wasm_is_str_var_p(xa_air_v_op_arg1(head(tcargs)), nm, fgm_out)))) {
+            xa_air_mk_term(
+                "tailcall.rt",
+                cons(vec![sym("imm-sym"), "rt_wasm_f64_from_num"], tcargs),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            )
+        } else {
+            tm
+        };
+        xa_be_wasm_spec_f64_blks(blks, al_wrap((bi + 1)), nb, reach, fg_eff, nm, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(b),
+                bn,
+                xa_air_blk_params(b),
+                xa_air_list_to_vec(reverse(irev)),
+                tm1,
+                xa_air_blk_attrs(b)
+            ),
+            acc
+        ))
+    }
+}
+
+/// True when every reachable incoming `(pred . args)` edge passes a var in `nvp` (or `pn` itself on a back-edge).
+// local
+fn xa_be_wasm_all_inc_nvp_p(iedges: Val, k: Val, pn: Val, nvp: Val) -> Val {
+    if iedges.is_none() {
+        true
+    } else if al_truthy(&({
+        let op = nth(k, tail(head(iedges)));
+        if pairp(op) {
+            if al_eq(xa_air_v_op_tag(op), sym("var")) {
+                {
+                    let vn = xa_air_v_op_arg1(op);
+                    ((vn == pn) || (!nvp.get(vn).is_none()))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })) {
+        xa_be_wasm_all_inc_nvp_p(tail(iedges), k, pn, nvp)
+    } else {
+        None
+    }
+}
+
+/// Check block parameters `ps` from index `k` against incoming edges and add invariant `nvp` params (handles self-loops).
+// local
+fn xa_be_wasm_bparam_nvp_loop(ps: Val, k: Val, iedges: Val, nvp: Val) -> Val {
+    if ps.is_none() {
+        nvp
+    } else {
+        let pn = xa_air_v_param_name(head(ps));
+        xa_be_wasm_bparam_nvp_loop(tail(ps), al_wrap((k + 1)), iedges, if (nvp.get(pn).is_none() && al_truthy(&(xa_be_wasm_all_inc_nvp_p(iedges, k, pn, nvp)))) {
+            map_put(nvp, pn, true)
+        } else {
+            nvp
+        })
+    }
+}
+
+/// One pass propagating loop-invariant `(vec <num>)` block params across reachable non-handler blocks.
+// local
+fn xa_be_wasm_bparam_nvp_pass(blks: Val, bi: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, nvp: Val) -> Val {
+    if (bi >= nb) {
+        nvp
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let bn = xa_air_blk_name(b);
+        let ps = xa_air_blk_params(b);
+        let ic = in_cnt.get(bn);
+        let iedges = if ((bi == 0) ||
+                ps.is_none() ||
+                reach.get(bn).is_none() ||
+                ic.is_none() ||
+                al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) {
+            None
+        } else {
+            {
+                let es = rincs.get(bn);
+                if ((!es.is_none()) && (xa_list_len(es) == ic)) {
+                    es
+                } else {
+                    None
+                }
+            }
+        };
+        xa_be_wasm_bparam_nvp_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, (if iedges.is_none() { nvp } else { xa_be_wasm_bparam_nvp_loop(ps, 0, iedges, nvp) }))
+    }
+}
+
+/// Propagate `(vec <num>)` block params to fixed point (including tail-recursive loop headers).
+// local
+fn xa_be_wasm_bparam_nvps(blks: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, nvp: Val) -> Val {
+    let nvp1 = xa_be_wasm_bparam_nvp_pass(blks, 0, nb, reach, in_cnt, rincs, nvp);
+    if (nvp1.len() > nvp.len()) {
+        xa_be_wasm_bparam_nvps(blks, nb, reach, in_cnt, rincs, nvp1)
+    } else {
+        nvp1
+    }
+}
+
+/// Apply flow-sensitive numeric `(f64 x)` specialization across function list `fns`.
+// local
+fn xa_be_wasm_spec_f64_fns(fns: Val, cmod: Val, st0: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = xa_air_v_nblks(blks);
+        xa_be_wasm_spec_f64_fns(tail(fns), cmod, st0, cons(
+            if ((nb <= 0) || (!(al_truthy(&(xa_be_wasm_fn_has_f64_p(blks, 0, nb)))))) {
+                fn_
+            } else {
+                {
+                    let entry = xa_air_blk_name(xa_air_v_blk_at(blks, 0));
+                    let st = xa_be_wasm_sf_blks(blks, 0, nb, None, HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
+                    let reach = xa_be_wasm_cfg_reach(vec![entry], HashMap::new(), nth(3, st));
+                    let rcfg = xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), HashMap::new(), HashMap::new(), HashMap::new());
+                    let tl = xa_be_wasm_collect_tag_loads_blks(blks, 0, nb, reach, HashMap::new(), HashMap::new());
+                    let lm = xa_be_wasm_bparam_tag_loads(blks, 0, nb, reach, nth(0, rcfg), nth(2, rcfg), head(tl));
+                    let km = tail(tl);
+                    let gs = xa_be_wasm_seed_num_guards(blks, 0, nb, entry, reach, nth(0, rcfg), st0, lm, HashMap::new(), HashMap::new());
+                    let fg_eff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), head(gs));
+                    let ag_eff = if (tail(gs).len() == 0) {
+                        HashMap::new()
+                    } else {
+                        xa_be_wasm_ag_loop(blks, nb, entry, reach, nth(1, rcfg), tail(gs), map_put(HashMap::new(), entry, HashMap::new()))
+                    };
+                    let nvp0 = xa_be_wasm_num_vec_params(fn_, cmod);
+                    let nvp = if (nvp0.len() == 0) {
+                        nvp0
+                    } else {
+                        xa_be_wasm_bparam_nvps(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), nvp0)
+                    };
+                    let nm0 = xa_be_wasm_nm_blks(blks, 0, nb, reach, nvp, km, ag_eff, nth(1, st));
+                    let nm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), fg_eff, nm0);
+                    xa_air_mk_fn(
+                        xa_air_fn_name(fn_),
+                        xa_air_fn_params(fn_),
+                        xa_air_fn_rets(fn_),
+                        xa_air_fn_effects(fn_),
+                        xa_air_fn_caps(fn_),
+                        xa_be_wasm_spec_f64_blks(blks, 0, nb, reach, fg_eff, nm, None),
+                        xa_air_fn_valtbl(fn_),
+                        xa_air_fn_valord(fn_),
+                        xa_air_fn_blkidx(fn_),
+                        xa_air_fn_attrs(fn_)
+                    )
+                }
+            },
+            acc
+        ))
+    }
+}
+
+/// Apply flow-sensitive numeric `(f64 x)` specialization across module `lmod`.
+pub fn xa_be_wasm_spec_f64_mod(lmod: Val, cmod: Val) -> Val {
+    let tt = (if cmod.is_none() { None } else { xa_cmod_typtbl(cmod) });
+    let st0 = if ((!tt.is_none()) && al_truthy(&(xa_cmod_strict_types_p(cmod)))) {
+        head(tail(tt))
+    } else {
+        None
+    };
+    xa_air_mk_mod(
+        xa_air_mod_name(lmod),
+        xa_air_mod_data(lmod),
+        xa_be_wasm_spec_f64_fns(xa_air_mod_funcs(lmod), cmod, st0, None),
         xa_air_mod_attrs(lmod)
     )
 }

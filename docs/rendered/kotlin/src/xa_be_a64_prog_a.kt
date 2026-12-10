@@ -340,6 +340,8 @@ private fun xaBeA64RtDataGlobalsBaseCore(): Any? {
         listOf("u64", 0L),
         listOf("lbl", "rt_next_local_id"),
         listOf("u64", 2L),
+        listOf("lbl", "rt_ffi_handle_next_gen"),
+        listOf("u64", 0L),
         listOf("lbl", "rt_actor_lock"),
         listOf("u64", 0L),
         listOf("lbl", "rt_actor_buckets"),

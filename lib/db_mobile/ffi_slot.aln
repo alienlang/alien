@@ -9,7 +9,7 @@
     ADM-SLOT-FREE ADM-SLOT-IDLE ADM-SLOT-PENDING ADM-SLOT-POISONED
     ADM-CMD-SHUTDOWN ADM-CMD-OPEN ADM-CMD-EXEC ADM-CMD-READ ADM-CMD-CLOSE
     FfiSlotTable ffislottable-next-gen
-    FfiSlot ffislot-handle ffislot-state ffislot-pending ffislot-poison-after ffislot-payload
+    FfiSlot make-ffislot ffislot-handle ffislot-state ffislot-pending ffislot-poison-after ffislot-payload
     ffi-table-empty ffi-int-to-i61-or ffi-check-exec-len ffi-check-read-cap
     ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec ffi-table-poison
     ffi-table-check-read ffi-table-consume-read ffi-table-close)

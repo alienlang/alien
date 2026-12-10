@@ -15,7 +15,7 @@
 ;;;   * Live BEFORE (ml.cuda_moe_gateup) vs AFTER (ml.cuda_moe_v2) benchmark on
 ;;;     E=8, K=2, T=2048, D=512, H=1024, cap=640 (bf16, f16, strict f32 TF32=0).
 ;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
-;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
+;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors), synccheck (0 errors).
 
 (import ml.runtime :as rt)
 (import ml.math_pure :as mp)
@@ -471,6 +471,9 @@
   (test-parity-cell! sess "aln-bf16-re-empty" 'bf16 'relu 65 64 6 2 128 65 'empty)
   (test-parity-cell! sess "aln-f32-sw-skew" 'f32 'swiglu 73 64 4 2 64 35 'skew)
   (test-parity-cell! sess "aln-f32-re-empty" 'f32 'relu 65 64 6 2 128 65 'empty)
+  ;; Fast pipeline loop (>= 7 K-tiles) covering both moe_tc_gateup and moe_tc_down (aligned + partial K-tail)
+  (test-parity-cell! sess "fast-bf16-sw-256" 'bf16 'swiglu 256 256 4 2 256 128 'rand)
+  (test-parity-cell! sess "fast-f16-re-296" 'f16 'relu 296 296 4 2 296 100 'rand)
   ;; Small K < 32 (TC) / K = 4 (f32) and non-multiple-of-64 N_out (N=16, 72)
   (test-parity-cell! sess "smk-bf16-sw" 'bf16 'swiglu 33 8 4 2 72 20 'rand)
   (test-parity-cell! sess "smk-f32-sw" 'f32 'swiglu 33 4 4 2 72 20 'rand)
@@ -509,14 +512,14 @@
     (check (cat "A/B/A bit-exact " (str dt) "/" (str act) " T=" (str tt)) (f32-bit-eq ya1 ya2 0 (fx* tt dd)))
     t))
 
-;; Runs A/B/A CUDA Graph replay checks across bf16/f16/f32, swiglu/relu, and multi-tile TK=1024.
+;; Runs A/B/A CUDA Graph replay checks across bf16/f16/f32, swiglu/relu, and multi-tile TK=2500.
 (def- gate2b-aba! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (test-aba-cfg! sess 'bf16 'swiglu 64 64 4 2 64 40)
   (test-aba-cfg! sess 'f16 'relu 64 64 4 2 64 40)
   (test-aba-cfg! sess 'f32 'swiglu 64 64 4 2 64 40)
-  ;; Multi-tile scan-slots (TK = 512 * 2 = 1024 > 256) A/B/A determinism regression
-  (test-aba-cfg! sess 'bf16 'swiglu 512 64 8 2 64 200)
-  (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-exact (bf16/f16/f32, swiglu/relu, TK=1024)")
+  ;; Multi-tile scan-slots (TK = 1250 * 2 = 2500 > 2048) A/B/A determinism regression
+  (test-aba-cfg! sess 'bf16 'swiglu 1250 64 8 2 64 400)
+  (print "[PASS] Gate 2b: A/B/A CUDA Graph replay bit-exact (bf16/f16/f32, swiglu/relu, TK=2500)")
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -538,14 +541,16 @@
 ;; Verifies live 719 traps across all MoE v2 kernel families (scan, permute, TC & f32 swiglu/relu/down).
 (def- gate2c-traps! ((path str)) -> bool (!io !fs !net !exec !try)
   ;; 1. scan-slots: E=0 and E*cap >= 2^32 overflow trigger guard trap
-  (run-trap! path "scan-E0" (v2/moe-v2-scan-slots-name) (v2/moe-v2-scan-slots-ptx) 256
+  (run-trap! path "scan-E0" (v2/moe-v2-scan-slots-name) (v2/moe-v2-scan-slots-ptx) (v2/moe-v2-scan-slots-threads)
     (lambda ((k i64))
       (list "ALLOC i32 4" "ALLOC i32 4" "ALLOC i32 5" "ALLOC i32 4"
-            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:r:0 r:i32:r:1 w:i32:r:2 w:i32:r:3 s:u32:4 s:u32:0 s:u32:4"))))
-  (run-trap! path "scan-ovf" (v2/moe-v2-scan-slots-name) (v2/moe-v2-scan-slots-ptx) 256
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 " (str (v2/moe-v2-scan-slots-threads))
+                 " 1 1 0 7 r:i32:r:0 r:i32:r:1 w:i32:r:2 w:i32:r:3 s:u32:4 s:u32:0 s:u32:4"))))
+  (run-trap! path "scan-ovf" (v2/moe-v2-scan-slots-name) (v2/moe-v2-scan-slots-ptx) (v2/moe-v2-scan-slots-threads)
     (lambda ((k i64))
       (list "ALLOC i32 4" "ALLOC i32 4" "ALLOC i32 5" "ALLOC i32 4"
-            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:i32:r:0 r:i32:r:1 w:i32:r:2 w:i32:r:3 s:u32:4 s:u32:4 s:u32:1073741824"))))
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 " (str (v2/moe-v2-scan-slots-threads))
+                 " 1 1 0 7 r:i32:r:0 r:i32:r:1 w:i32:r:2 w:i32:r:3 s:u32:4 s:u32:4 s:u32:1073741824"))))
   ;; 2. permute: undersized x_perm triggers guard trap
   (run-trap! path "perm-short" (v2/moe-v2-permute-name 'bf16) (v2/moe-v2-permute-ptx 'bf16) 128
     (lambda ((k i64))
@@ -563,7 +568,12 @@
   (run-trap! path "tc-dn-gz" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 128
     (lambda ((k i64))
       (list "ALLOC bf16 256" "ALLOC bf16 256" "ALLOC i32 2" "ALLOC bf16 256"
-            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 128 1 1 0 8 r:bf16:r:0 r:bf16:r:1 r:i32:r:2 w:bf16:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8"))))
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 1 128 1 1 0 8 r:bf16:r:0 r:bf16:r:1 r:i32:r:2 w:bf16:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8 smem="
+                 (str (tc/moe-tc-down-smem))))))
+  (run-trap! path "tc-dn-smem" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 128
+    (lambda ((k i64))
+      (list "ALLOC bf16 256" "ALLOC bf16 256" "ALLOC i32 2" "ALLOC bf16 256"
+            (cat "KERNEL_LAUNCH " (str k) " 1 1 2 128 1 1 0 8 r:bf16:r:0 r:bf16:r:1 r:i32:r:2 w:bf16:r:3 s:u32:2 s:u32:16 s:u32:8 s:u32:8"))))
   ;; 4. f32 GateUp-SwiGLU, GateUp-ReLU, Down: grid.x too small / grid.z != E trigger guard trap
   (run-trap! path "f32-sw-gx" (f32k/moe-f32-gateup-swiglu-name) (f32k/moe-f32-gateup-swiglu-ptx) 128
     (lambda ((k i64))
@@ -600,20 +610,23 @@
       "static int (*p_gfn)(CUfunction*,CUmodule,const char*); static int (*p_alloc)(CUdeviceptr*,size_t);"
       "static int (*p_htod)(CUdeviceptr,const void*,size_t); static int (*p_dtoh)(void*,CUdeviceptr,size_t);"
       "static int (*p_launch)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
-      "static int (*p_sync)(void); static int (*p_free)(CUdeviceptr);"
+      "static int (*p_sync)(void); static int (*p_free)(CUdeviceptr); static int (*p_sattr)(CUfunction,int,int);"
       "int main(int argc, char** argv){"
       "  if(argc<6) return 2; const char *kind=argv[1], *mode=argv[2], *fn=argv[3], *ptxp=argv[4]; int esz=atoi(argv[5]);"
+      "  unsigned smem=(argc>=7)?(unsigned)atoi(argv[6]):0;"
       "  void *lib=dlopen(\"libcuda.so.1\",RTLD_NOW); if(!lib) return 3;"
       "  p_init=dlsym(lib,\"cuInit\"); p_dget=dlsym(lib,\"cuDeviceGet\"); p_cctx=dlsym(lib,\"cuCtxCreate_v2\");"
       "  p_mload=dlsym(lib,\"cuModuleLoadData\"); p_gfn=dlsym(lib,\"cuModuleGetFunction\");"
       "  p_alloc=dlsym(lib,\"cuMemAlloc_v2\"); p_htod=dlsym(lib,\"cuMemcpyHtoD_v2\");"
       "  p_dtoh=dlsym(lib,\"cuMemcpyDtoH_v2\"); p_launch=dlsym(lib,\"cuLaunchKernel\");"
       "  p_sync=dlsym(lib,\"cuCtxSynchronize\"); p_free=dlsym(lib,\"cuMemFree_v2\");"
+      "  p_sattr=dlsym(lib,\"cuFuncSetAttribute\");"
       "  CUdevice dev; CUcontext ctx; CUmodule mod; CUfunction k;"
       "  if(p_init(0)||p_dget(&dev,0)||p_cctx(&ctx,0,dev)) return 4;"
       "  FILE *f=fopen(ptxp,\"rb\"); if(!f) return 5; fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);"
       "  char *ptx=malloc(sz+1); if(fread(ptx,1,sz,f)!=(size_t)sz) return 5; ptx[sz]=0; fclose(f);"
       "  if(p_mload(&mod,ptx)||p_gfn(&k,mod,fn)) return 6;"
+      "  if(smem>49152 && p_sattr && p_sattr(k,8,(int)smem)) return 6;"
       "  if(strcmp(kind,\"perm\")==0){"
       "    uint32_t T=4, D=16, K=2, erows=8; uint64_t lx=(uint64_t)T*D, ls=(uint64_t)T*K, lo=(uint64_t)erows*D;"
       "    CUdeviceptr dx,ds,do1,do2; p_alloc(&dx,lx*esz+32); p_alloc(&ds,ls*4+32); p_alloc(&do1,lo*esz+32); p_alloc(&do2,lo*esz+32);"
@@ -642,15 +655,15 @@
       "  p_htod(dx,hx,lx*esz); p_htod(dw,hw,lw*esz); p_htod(dc,hc,8);"
       "  if(strcmp(mode,\"trap\")==0){"
       "    CUdeviceptr bad=dx+1; void *args[]={&bad,&lx,&dw,&lw,&dc,&lc,&do1,&lo,&E,&cap,&N,&K};"
-      "    p_launch(k,1,1,E,128,1,1,0,0,args,0); int rc=p_sync();"
+      "    p_launch(k,1,1,E,128,1,1,smem,0,args,0); int rc=p_sync();"
       "    return (rc==719)?0:11;"
       "  }"
       "  void *a1[]={&dx,&lx,&dw,&lw,&dc,&lc,&do1,&lo,&E,&cap,&N,&K};"
-      "  if(p_launch(k,1,1,E,128,1,1,0,0,a1,0)||p_sync()) return 7;"
+      "  if(p_launch(k,1,1,E,128,1,1,smem,0,a1,0)||p_sync()) return 7;"
       "  p_htod(dx+esz,hx,lx*esz); p_htod(dw+esz,hw,lw*esz);"
       "  CUdeviceptr ux=dx+esz, uw=dw+esz, uo=do2+esz;"
       "  void *a2[]={&ux,&lx,&uw,&lw,&dc,&lc,&uo,&lo,&E,&cap,&N,&K};"
-      "  if(p_launch(k,1,1,E,128,1,1,0,0,a2,0)||p_sync()) return 8;"
+      "  if(p_launch(k,1,1,E,128,1,1,smem,0,a2,0)||p_sync()) return 8;"
       "  uint8_t *o1=malloc(lo*esz), *o2=malloc(lo*esz);"
       "  p_dtoh(o1,do1,lo*esz); p_dtoh(o2,uo,lo*esz);"
       "  for(uint32_t e=0;e<E;e++){"
@@ -676,8 +689,8 @@
         (run-align-one! bin-p dir "gemm2" "unalign" (tc/moe-tc-gateup-swiglu-name 'f16) (tc/moe-tc-gateup-swiglu-ptx 'f16) 2)
         (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-gateup-relu-name 'bf16) (tc/moe-tc-gateup-relu-ptx 'bf16) 2)
         (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-gateup-relu-name 'f16) (tc/moe-tc-gateup-relu-ptx 'f16) 2)
-        (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 2)
-        (run-align-one! bin-p dir "gemm1" "unalign" (tc/moe-tc-down-name 'f16) (tc/moe-tc-down-ptx 'f16) 2)
+        (run-align-smem! bin-p dir "gemm1" "unalign" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 2 (tc/moe-tc-down-smem))
+        (run-align-smem! bin-p dir "gemm1" "unalign" (tc/moe-tc-down-name 'f16) (tc/moe-tc-down-ptx 'f16) 2 (tc/moe-tc-down-smem))
         (run-align-one! bin-p dir "gemm2" "unalign" (f32k/moe-f32-gateup-swiglu-name) (f32k/moe-f32-gateup-swiglu-ptx) 4)
         (run-align-one! bin-p dir "gemm1" "unalign" (f32k/moe-f32-gateup-relu-name) (f32k/moe-f32-gateup-relu-ptx) 4)
         (run-align-one! bin-p dir "gemm1" "unalign" (f32k/moe-f32-down-name) (f32k/moe-f32-down-ptx) 4)
@@ -687,7 +700,7 @@
         ;; Odd-byte 719 traps across all families
         (run-align-one! bin-p dir "gemm2" "trap" (tc/moe-tc-gateup-swiglu-name 'bf16) (tc/moe-tc-gateup-swiglu-ptx 'bf16) 2)
         (run-align-one! bin-p dir "gemm1" "trap" (tc/moe-tc-gateup-relu-name 'bf16) (tc/moe-tc-gateup-relu-ptx 'bf16) 2)
-        (run-align-one! bin-p dir "gemm1" "trap" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 2)
+        (run-align-smem! bin-p dir "gemm1" "trap" (tc/moe-tc-down-name 'bf16) (tc/moe-tc-down-ptx 'bf16) 2 (tc/moe-tc-down-smem))
         (run-align-one! bin-p dir "gemm2" "trap" (f32k/moe-f32-gateup-swiglu-name) (f32k/moe-f32-gateup-swiglu-ptx) 4)
         (run-align-one! bin-p dir "gemm1" "trap" (f32k/moe-f32-gateup-relu-name) (f32k/moe-f32-gateup-relu-ptx) 4)
         (run-align-one! bin-p dir "gemm1" "trap" (f32k/moe-f32-down-name) (f32k/moe-f32-down-ptx) 4)
@@ -696,13 +709,17 @@
         (print "[PASS] Gate 2d-align: +2B/+4B unaligned fallback exact + odd-byte 719 traps (TC/f32 swiglu/relu/down + permute)")
         t))))
 
-;; Executes one alignment probe sub-case.
-(def- run-align-one! ((bin str) (dir str) (kind str) (mode str) (nm str) (ptx str) (esz i64)) -> bool (!fs !exec !try)
+;; Executes one alignment probe sub-case with explicit dynamic shared memory bytes.
+(def- run-align-smem! ((bin str) (dir str) (kind str) (mode str) (nm str) (ptx str) (esz i64) (smem i64)) -> bool (!fs !exec !try)
   (let* ((p (sh/path-join dir (cat nm "_" mode ".ptx")))
          (_w (write-file p ptx))
-         (r (sh/exec-cmd (list bin kind mode nm p (str esz)) "")))
+         (r (sh/exec-cmd (list bin kind mode nm p (str esz) (str smem)) "")))
     (check (cat "align_v2 " kind " " mode " " nm " exit=" (str (at r 0)) " " (at r 2)) (fx= (at r 0) 0))
     t))
+
+;; Executes one alignment probe sub-case.
+(def- run-align-one! ((bin str) (dir str) (kind str) (mode str) (nm str) (ptx str) (esz i64)) -> bool (!fs !exec !try)
+  (run-align-smem! bin dir kind mode nm ptx esz 0))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2e: Live BEFORE (CR17-W5) vs AFTER (CR17-W11) benchmark
@@ -764,15 +781,18 @@
 ;; Gate 3: compute-sanitizer (memcheck + racecheck + initcheck)
 ;; ---------------------------------------------------------------------------
 
-;; Runs odd, aligned, skew/over-cap, empty-expert, multi-tile TK=1024, swiglu & relu under compute-sanitizer.
+;; Runs odd, aligned, fast-loop, skew/over-cap, empty-expert, multi-tile TK=2500, swiglu & relu under compute-sanitizer.
 (def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (ok "no-tf32" (rt/rt-set-tf32 sess nil))
   (test-parity-cell! sess "san-odd-f32" 'f32 'swiglu 17 13 5 2 11 0 'rand)
   (test-parity-cell! sess "san-aln-bf16" 'bf16 'swiglu 73 64 4 2 64 40 'skew)
   (test-parity-cell! sess "san-emp-f16" 'f16 'relu 65 64 6 2 128 65 'empty)
   (test-parity-cell! sess "san-aln-f32" 'f32 'swiglu 73 64 4 2 64 40 'skew)
-  ;; Multi-tile scan-slots (TK = 512 * 2 = 1024 > 256) WAR-race regression
-  (test-parity-cell! sess "san-tk1024-bf16" 'bf16 'swiglu 512 64 8 2 64 200 'rand)
+  ;; Fast pipeline loop (>= 7 K-tiles) covering both moe_tc_gateup and moe_tc_down
+  (test-parity-cell! sess "san-fast-bf16-256" 'bf16 'swiglu 256 256 4 2 256 128 'rand)
+  (test-parity-cell! sess "san-fast-f16-296" 'f16 'relu 296 296 4 2 296 100 'rand)
+  ;; Multi-tile scan-slots (TK = 1250 * 2 = 2500 > 2048) WAR-race & synccheck regression
+  (test-parity-cell! sess "san-tk2500-bf16" 'bf16 'swiglu 1250 64 8 2 64 400 'rand)
   t)
 
 ;; Runs sanitize-work! under compute-sanitizer --tool <tool> with ALIEN_ML_PLAN_CGRAPH=1.
@@ -808,7 +828,8 @@
           ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
           (t (sanitize-tool! dir bin cs "memcheck")
              (sanitize-tool! dir bin cs "racecheck")
-             (sanitize-tool! dir bin cs "initcheck")))
+             (sanitize-tool! dir bin cs "initcheck")
+             (sanitize-tool! dir bin cs "synccheck")))
     t))
 
 ;; ---------------------------------------------------------------------------

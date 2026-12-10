@@ -86,9 +86,27 @@
                (list "public actor AlienDB" "unownedExecutor" "Library/Application Support/AlienDB-Mobile-v1"
                      "internal init(" "/Group Containers/" "maxLiveGenerationEntries" "responseBuffer"
                      "AsyncStream" "adm_shell_create" "adm_db_create" "adm_db_open"
-                     "adm_db_exec_raw" "adm_db_close" "adm_db_destroy" "adm_shell_detect_class"
-                     "adm_db_profile_level" "AlienDBIntegerLimits.validate" "scheduleCleanup")
+                     "adm_db_exec_raw" "adm_db_write_raw" "adm_db_flush" "adm_db_maintain_checkpoint"
+                     "adm_db_sync_step_durable" "adm_db_close" "adm_db_destroy" "adm_shell_detect_class"
+                     "adm_db_profile_level" "AlienDBIntegerLimits.validate" "scheduleCleanup"
+                     "public func newId(" "public func write(" "public func flush(" "public func get("
+                     "public func query(" "public func search(" "public func vectorSearch("
+                     "public func maintainCheckpoint(" "public func stats(" "public func poll("
+                     "public func syncCreateGroup(" "public func syncJoin(" "public func syncPass("
+                     "public func syncStep(" "public func syncAbort(")
                (list "containerURL(forSecurityApplicationGroupIdentifier:")))
+         (f4b (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBCodec.swift"
+                (list "public indirect enum AlienDBValue: Sendable, Equatable"
+                      "public struct AlienDBRow: Sendable, Equatable"
+                      "public enum AlienDBWriteOp: Sendable, Equatable"
+                      "public struct AlienDBWriteResult: Sendable, Equatable"
+                      "public struct AlienDBQueryResult: Sendable, Equatable"
+                      "public struct AlienDBSearchHit: Sendable, Equatable"
+                      "public struct AlienDBSearchResult: Sendable, Equatable"
+                      "public struct AlienDBVectorHit: Sendable, Equatable"
+                      "public struct AlienDBStats: Sendable, Equatable"
+                      "public enum AlienDBCodec" "encodeRequest(" "decodeResponse(" "decodeOkBody(")
+                nil))
          (f5 (audit-file root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift"
                (list "touch.bridge.db.v1" "maxStoreIdBytes = 64" "validateQueryTag"
                      "adm_bridge_validate_store_id" "adm_bridge_emit_hint" "AlienDBLiveHint")
@@ -106,7 +124,7 @@
          (f8 (if (fx= (at bad-out 0) 2)
                0
                (progn (print-err "[FAIL] build_xcframework.sh did not reject non-.xcframework --out") 1))))
-    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
+    (fx+ f4b (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8))))))
 
 ;; Validate structural contracts of Android JNI C glue, Kotlin wrapper, and .so build script.
 (def- check-android-files ((root str)) -> i64 (!io !fs-ro !exec)
@@ -117,6 +135,11 @@
                      "Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable"
+                     "Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback"
                      "Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss"
                      "Java_com_alien_dbmobile_AlienDBNative_nativeDbClose"
@@ -131,6 +154,11 @@
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
                      ": AutoCloseable" "override fun close()" "internal fun fromContainerDir("
                      "fun create(" "suspend fun create(" "suspend fun open(" "suspend fun execRaw("
+                     "suspend fun newId(" "suspend fun write(" "suspend fun flush(" "suspend fun get("
+                     "suspend fun query(" "suspend fun search(" "suspend fun vectorSearch("
+                     "suspend fun maintainCheckpoint(" "suspend fun stats(" "suspend fun poll("
+                     "suspend fun syncCreateGroup(" "suspend fun syncJoin(" "suspend fun syncPass("
+                     "suspend fun syncStep(" "suspend fun syncAbort(" "object AdmrCodec"
                      "suspend fun closeDatabase()" "suspend fun destroy(" "Flow<AlienDBLiveHint>"
                      "callbackFlow" "awaitClose" "observeDurabilityLoss"
                      "touch.bridge.db.v1" "MIN_SIGNED_61" "MAX_SIGNED_61" "validateSigned61"
@@ -222,6 +250,12 @@
     "  AdmDbHandle **out_handle, int32_t *out_writable, int32_t *out_dur_degraded);\n"
     "int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_bytes, size_t req_len,\n"
     "  uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);\n"
+    "int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t write_req_len,\n"
+    "  int32_t explicit_flush, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);\n"
+    "int32_t adm_db_flush(AdmDbHandle *h, uint64_t *out_flushed_lsn);\n"
+    "int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);\n"
+    "int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len,\n"
+    "  uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);\n"
     "int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);\n"
     "int32_t adm_db_close(AdmDbHandle *h);\n"
     "int32_t adm_db_destroy(AdmShell *shell, const char *db_name);\n"
@@ -264,6 +298,7 @@
     "int32_t adm_shell_destroy(AdmShell *s) { if (!s) return ADM_ERR_BAD_ARG; free(s); return ADM_OK; }\n"
     "int32_t adm_shell_detect_class(const AdmShell *s, int32_t *c) { if (!s || !c) return ADM_ERR_BAD_ARG; *c = ADM_DUR_CLASS_POWER; return ADM_OK; }\n"
     "int32_t adm_shell_free_space(const AdmShell *s, uint64_t *b) { if (!s || !b) return ADM_ERR_BAD_ARG; *b = 123456789ULL; return ADM_OK; }\n"
+    "int32_t adm_shell_random_bytes(void *out, size_t n) { if (!out || n == 0) return ADM_ERR_BAD_ARG; memset(out, 0x5A, n); return ADM_OK; }\n"
     "int32_t adm_db_create(AdmShell *s, const char *n, int32_t dm, uint64_t hb, const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
     "  (void)dm; (void)hb; if (!s || !n || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
     "  memcpy(r, \"ADMR\", 4); *rl = 4; return ADM_OK;\n"
@@ -278,6 +313,18 @@
     "  if (!h || !q || ql == 0 || !r || rc < ql || !rl) return ADM_ERR_BAD_ARG;\n"
     "  if (q[0] == 'L' && h->cb) { h->cb(h->cb_ctx, 10ULL, 12ULL); return ADM_ERR_DURABILITY_LOST; }\n"
     "  memcpy(r, q, ql); *rl = ql; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *q, size_t ql, int32_t ef, uint8_t *r, size_t rc, size_t *rl) {\n"
+    "  (void)ef; if (!h || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
+    "  memcpy(r, \"WRIT\", 4); *rl = 4; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_flush(AdmDbHandle *h, uint64_t *fl) { if (!h) return ADM_ERR_BAD_ARG; if (fl) *fl = 7ULL; return ADM_OK; }\n"
+    "int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *r, size_t rc, size_t *rl) {\n"
+    "  if (!h || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG; memcpy(r, \"CKPT\", 4); *rl = 4; return ADM_OK;\n"
+    "}\n"
+    "int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *q, size_t ql, uint8_t *r, size_t rc, size_t *rl) {\n"
+    "  if (!h || !q || ql == 0 || !r || rc < 4 || !rl) return ADM_ERR_BAD_ARG;\n"
+    "  memcpy(r, \"SYNC\", 4); *rl = 4; return ADM_OK;\n"
     "}\n"
     "int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *ctx) {\n"
     "  if (!h) return ADM_ERR_BAD_ARG; h->cb = cb; h->cb_ctx = ctx; return ADM_OK;\n"
@@ -317,6 +364,11 @@
     "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate(JNIEnv*, jclass, jlong, jstring, jint, jlong, jbyteArray, jintArray);\n"
     "extern jlong Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen(JNIEnv*, jclass, jlong, jstring, jboolean, jintArray);\n"
     "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(JNIEnv*, jclass, jlong, jbyteArray, jintArray);\n"
+    "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw(JNIEnv*, jclass, jlong, jbyteArray, jboolean, jintArray);\n"
+    "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush(JNIEnv*, jclass, jlong, jlongArray);\n"
+    "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint(JNIEnv*, jclass, jlong, jintArray);\n"
+    "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable(JNIEnv*, jclass, jlong, jbyteArray, jintArray);\n"
+    "extern jbyteArray Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes(JNIEnv*, jclass, jint);\n"
     "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback(JNIEnv*, jclass, jlong, jboolean);\n"
     "extern jint Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss(JNIEnv*, jclass, jlong, jlongArray);\n"
     "extern jint Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(JNIEnv*, jclass, jlong);\n"
@@ -352,6 +404,20 @@
     "  MockBytes *er = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &req, &st);\n"
     "  if (!er || st_arr[0] != ADM_OK || er->len != 4 || memcmp(er->data, \"ADMQ\", 4) != 0) return 8;\n"
     "  m_del(&env, er);\n"
+    "  MockBytes *wr = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw(&env, NULL, dbh, &req, JNI_TRUE, &st);\n"
+    "  if (!wr || st_arr[0] != ADM_OK || wr->len != 4 || memcmp(wr->data, \"WRIT\", 4) != 0) return 33;\n"
+    "  m_del(&env, wr);\n"
+    "  jlong fl_val[1] = { 0 }; MockLongs fl_out = { 1, fl_val };\n"
+    "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush(&env, NULL, dbh, &fl_out) != ADM_OK || fl_val[0] != 7) return 34;\n"
+    "  MockBytes *ck = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint(&env, NULL, dbh, &st);\n"
+    "  if (!ck || st_arr[0] != ADM_OK || ck->len != 4 || memcmp(ck->data, \"CKPT\", 4) != 0) return 35;\n"
+    "  m_del(&env, ck);\n"
+    "  MockBytes *sr = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable(&env, NULL, dbh, &req, &st);\n"
+    "  if (!sr || st_arr[0] != ADM_OK || sr->len != 4 || memcmp(sr->data, \"SYNC\", 4) != 0) return 36;\n"
+    "  m_del(&env, sr);\n"
+    "  MockBytes *rb = (MockBytes *)Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes(&env, NULL, 8);\n"
+    "  if (!rb || rb->len != 8 || rb->data[0] != 0x5A) return 37;\n"
+    "  m_del(&env, rb);\n"
     "  uint8_t loss_req_data[4] = { 'L', 'O', 'S', 'S' }; MockBytes lreq = { 4, loss_req_data };\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback(&env, NULL, dbh, JNI_TRUE) != ADM_OK) return 18;\n"
     "  if (Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(&env, NULL, dbh, &lreq, &st) != NULL || st_arr[0] != ADM_ERR_DURABILITY_LOST) return 19;\n"
@@ -441,28 +507,38 @@
            (fx= (byte raw 2) b2)
            (fx= (byte raw 3) b3)))))
 
-;; Compile lib/db_mobile/profile_core_native.aln for aarch64-linux-android and aarch64-apple-ios.
-(def- check-cross-targets ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+;; Compile one profile_*_native.aln for aarch64-linux-android (ELF64) and aarch64-apple-ios (Mach-O 64-bit).
+(def- check-one-profile-targets ((root str) (wd str) (prof str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
-         (entry (sh/path-join root "lib/db_mobile/profile_core_native.aln"))
-         (and-o (sh/path-join wd "core_android.o"))
-         (ios-o (sh/path-join wd "core_ios.o"))
+         (entry (sh/path-join root (cat "lib/db_mobile/profile_" prof "_native.aln")))
+         (and-o (sh/path-join wd (cat prof "_android.o")))
+         (ios-o (sh/path-join wd (cat prof "_ios.o")))
          (r1 (sh/exec-cmd (list alien-bin "--target" "aarch64-linux-android" "--strict-types" "--strict-c-abi"
                                 "-O1" "--lib" "--lib-dir" lib-dir "--file" entry "--out-obj" and-o) ""))
          (r2 (sh/exec-cmd (list alien-bin "--target" "aarch64-apple-ios" "--strict-types" "--strict-c-abi"
                                 "-O1" "--lib" "--lib-dir" lib-dir "--file" entry "--out-obj" ios-o) "")))
     (cond
       ((not (fx= (at r1 0) 0))
-       (progn (print-err (cat "[FAIL] aarch64-linux-android compile: " (at r1 2))) 1))
+       (progn (print-err (cat "[FAIL] " prof " aarch64-linux-android compile: " (at r1 2))) 1))
       ((not (check-obj-magic and-o 127 69 76 70))
-       (progn (print-err "[FAIL] aarch64-linux-android object missing ELF magic") 1))
+       (progn (print-err (cat "[FAIL] " prof " aarch64-linux-android object missing ELF magic")) 1))
       ((not (fx= (at r2 0) 0))
-       (progn (print-err (cat "[FAIL] aarch64-apple-ios compile: " (at r2 2))) 1))
+       (progn (print-err (cat "[FAIL] " prof " aarch64-apple-ios compile: " (at r2 2))) 1))
       ((not (check-obj-magic ios-o 207 250 237 254))
-       (progn (print-err "[FAIL] aarch64-apple-ios object missing Mach-O 64-bit magic") 1))
-      (t
-       (progn (print "[PASS] cross-target objects built (aarch64-linux-android ELF64 + aarch64-apple-ios Mach-O)") 0)))))
+       (progn (print-err (cat "[FAIL] " prof " aarch64-apple-ios object missing Mach-O 64-bit magic")) 1))
+      (t 0))))
+
+;; Compile all four profiles (local, core, search, full) for Android ARM64 and iOS ARM64.
+(def- check-cross-targets ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+  (let* ((f1 (check-one-profile-targets root wd "local"))
+         (f2 (check-one-profile-targets root wd "core"))
+         (f3 (check-one-profile-targets root wd "search"))
+         (f4 (check-one-profile-targets root wd "full"))
+         (tot (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+    (if (fx= tot 0)
+      (progn (print "[PASS] cross-target objects built for all 4 profiles (local/core/search/full, Android ELF64 + iOS Mach-O)") 0)
+      tot)))
 
 ;; Print non-empty stdout/stderr from a child script so [SKIP] and [PASS] lines are never hidden.
 (def- emit-script-result ((label str) (rc i64) (raw-out str) (raw-err str)) -> i64 !io
@@ -482,6 +558,7 @@
                     (progn (print "[SKIP] packaged_consumer_smoke swiftc: swiftc not found") 0)
                     (let ((sr (sh/exec-cmd (list swiftc "-parse"
                                                  (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBError.swift")
+                                                 (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBCodec.swift")
                                                  (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBExecutor.swift")
                                                  (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBBridge.swift")
                                                  (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDB.swift")) "")))

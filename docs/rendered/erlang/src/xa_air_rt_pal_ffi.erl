@@ -459,6 +459,7 @@ xa_air_rt_pal_ffi_errors_and_pointers() ->
             '->',
             nil,
             [attrs, noguard],
+            ['call-void', "rt_ffi_handle_poison_busy"],
             [
                 'let*',
                 [[w, i64, ['val->i64', v]], [tg, i64, ['and', w, 7]]],

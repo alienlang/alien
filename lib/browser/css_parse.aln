@@ -810,6 +810,12 @@
     (style-with-box4 st nil (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
       (ast/computedstyle-margin-b-q4 st) ml))
 
+  ;; Set or clear single bit `bit` in `cs`'s `text-weight-flags` without clobbering any other bit.
+  (def- toggle-twf-bit ((cs ast/ComputedStyle) (bit i64) (on? bool)) -> ast/ComputedStyle
+    (let* ((twf (ast/computedstyle-text-weight-flags cs))
+           (clr (fxand twf (fx- -1 bit))))
+      (st/style-with-text-flags cs (if on? (fxor clr bit) clr))))
+
   ;; Apply resolved CSS declarations onto ComputedStyle + display-none flag (returns (pair ComputedStyle display-none?)).
   (def- apply-decls ((ds (list CssDecl)) (vars (map str str)) (cs ast/ComputedStyle) (disp-none bool))
       -> (pair ast/ComputedStyle bool)
@@ -863,34 +869,20 @@
              ((res/Ok c) (apply-decls (cdr ds) vars (st/style-with-fg cs c) disp-none))
              ((res/Err _) (apply-decls (cdr ds) vars cs disp-none))))
           ((equal p "font-weight")
-           (let* ((bold? (or (equal (bytes-ascii-downcase v) "bold") (>= (extract-first-px v 0 (len v)) 600)))
-                  (twf (ast/computedstyle-text-weight-flags cs))
-                  ;; Bit 2 (4) strictly for bold (uses fx- -1 4 so bits >= 6 are never clobbered!).
-                  (nw (if bold? (fxor (fxand twf (fx- -1 4)) 4) (fxand twf (fx- -1 4)))))
-             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+           (apply-decls (cdr ds) vars (toggle-twf-bit cs 4 (or (equal (bytes-ascii-downcase v) "bold") (>= (extract-first-px v 0 (len v)) 600))) disp-none))
           ((equal p "flex-wrap")
-           (let* ((lv (bytes-ascii-downcase v))
-                  (twf (ast/computedstyle-text-weight-flags cs))
-                  ;; Bit 3 (8) strictly for flex-wrap (idempotent set/clear, preserves bits >= 6!).
-                  (nw (if (or (equal lv "wrap") (equal lv "wrap-reverse"))
-                        (fxor (fxand twf (fx- -1 8)) 8)
-                        (fxand twf (fx- -1 8)))))
-             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+           (let ((lv (bytes-ascii-downcase v)))
+             (apply-decls (cdr ds) vars (toggle-twf-bit cs 8 (or (equal lv "wrap") (equal lv "wrap-reverse"))) disp-none)))
           ((equal p "overflow")
-           (let* ((lv (bytes-ascii-downcase v))
-                  (twf (ast/computedstyle-text-weight-flags cs))
-                  ;; Bit 4 (16) strictly for overflow clip/scroll (disjoint from bit 5 sticky & bits >= 6!).
-                  (nw (cond
-                        ((or (equal lv "scroll") (equal lv "auto") (equal lv "hidden")) (fxor (fxand twf (fx- -1 16)) 16))
-                        ((equal lv "visible") (fxand twf (fx- -1 16)))
-                        (t twf))))
-             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+           (let ((lv (bytes-ascii-downcase v)))
+             (apply-decls (cdr ds) vars
+               (cond
+                 ((or (equal lv "scroll") (equal lv "auto") (equal lv "hidden")) (toggle-twf-bit cs 16 t))
+                 ((equal lv "visible") (toggle-twf-bit cs 16 nil))
+                 (t cs))
+               disp-none)))
           ((equal p "position")
-           (let* ((lv (bytes-ascii-downcase v))
-                  (twf (ast/computedstyle-text-weight-flags cs))
-                  ;; Bit 5 (32) strictly for position: sticky (disjoint from bit 4 overflow & bits >= 6!).
-                  (nw (if (equal lv "sticky") (fxor (fxand twf (fx- -1 32)) 32) (fxand twf (fx- -1 32)))))
-             (apply-decls (cdr ds) vars (st/style-with-text-flags cs nw) disp-none)))
+           (apply-decls (cdr ds) vars (toggle-twf-bit cs 32 (equal (bytes-ascii-downcase v) "sticky")) disp-none))
           ((equal p "top")
            (let ((q (parse-css-len-q4 v)))
              (apply-decls (cdr ds) vars (if (>= q 0) (style-with-margin-t cs q) cs) disp-none)))

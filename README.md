@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-machine-learning-alien-ml">4. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.82x-6.46x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -509,7 +509,7 @@ fun view(s: State): Any? {
 
 ## 4. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 288 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 296 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU LLM & frontier FP4 inference (A100-80GB, full numerical parity):**
   - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
@@ -517,17 +517,18 @@ fun view(s: State): Any? {
   - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
 - **Multi-GPU 70B live serving, training & RL (4x/8xA100 & 2xH100 NV18):**
   - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
-  - Live 4xA100 `Llama-3.3-70B` HTTP/SSE serving vs vLLM & SGLang ([results](bench/ml/results_msl_4gpu_live_serving_oss.json)):
-    - **4.82x** faster cold start than vLLM and **6.46x** faster than SGLang (**19.1 s**) at **30%** less VRAM
-    - **1.03x-1.16x** higher throughput than vLLM (**1.02x-1.07x** SGLang) and **2.01x** faster prefix-cache TTFT
-    - **16.95x-22.42x** lower worst-case `C=32` inter-token stall (**125.8 ms** vs `2.1-2.8 s`)
+  - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
+    - **4.69x-6.49x** faster 70B cold start (**19.3 s**, **30%** less VRAM) and **3.71x-4.36x** faster 235B cold start (**43.9 s**, **46%** less VRAM)
+    - **1.02x-1.24x** higher `C=1/8` throughput (`64.4`/`288.0 tok/s` 235B; `#1` `C=8` ITL p99 `27.3 ms` 70B / `25.9 ms` 235B)
+    - **16.70x-22.09x** lower `C=32` 70B worst-request stall (**127.5 ms** vs `2.13-2.82 s`; **3.94x-5.42x** lower on 235B)
   - **1.49x** faster 8xA100 TP8 `BF16` Llama-3 70B (**500.1 tok/s** `B=32`; [results](bench/ml/results_8gpu_70b_oss.json))
   - **1.54x** faster 4xA100 70B lossless speculative decoding (**113.9 tok/s**; [results](bench/ml/results_msl_4gpu_70b_spec_oss.json))
   - **1.46x** faster 8xA100 FSDP8 pre-training ([results](bench/ml/results_8gpu_train_oss.json))
   - **1.27x** faster paired 500-step real-corpus `BF16` training (**3.17x** cold-to-500; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
   - **2.36x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
   - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
-  - **1.33x-1.52x** faster 4xA100 70B DPO/GRPO and Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
+  - **1.29x** faster BF16-matched 4xA100 70B GRPO RL at **1.45x** less peak VRAM (**1.39x** QLoRA; [results](bench/ml/results_msl_4gpu_70b_grpo_oss.json))
+  - **1.52x** faster 4xA100 70B Long-CoT Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
 - **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100 · [full 84-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
   - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
   - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
@@ -539,7 +540,7 @@ fun view(s: State): Any? {
   - **3.01x** faster MiniGPT training on CPU
   - **2.79x** faster GPT-2 decode on CPU
 - **Pure models to PTX, Metal & Vulkan + machine-checked safety:**
-  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **445** direct zero-spill PTX kernels
+  - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan, and **1,369** direct zero-spill PTX kernels
   - **352** Lean 4 GPU/ML proofs (**209** extracted + **143** hand-modeled, **0 `sorry`**; [Verification](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
@@ -1029,7 +1030,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 
 **Stack Pillars**
 - **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
-- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 42 modules; `ext/db_mobile/`), BM25/vector search, Merkle sync, and 27 public Lean proofs.
+- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 48 modules; `ext/db_mobile/`), zero-copy `ADRS v2` row/search views, BM25/vector search, Merkle sync, `ADME v1` encryption, and 31 public Lean proofs.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
@@ -1060,13 +1061,13 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), [`tools/aln/`](tools/aln/README.md), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/`](lib/README.md) (`1,790+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`game/`](lib/game/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
+  - [`lib/`](lib/README.md) (`1,830+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`game/`](lib/game/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
 - [`ext/`](ext/): Native and web host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`), AlienTouch (`ext/touch/`), AlienDB Mobile (`ext/db_mobile/`), real-time audio (`ext/audio_rt/`, [`ext/audio_rt/web/`](ext/audio_rt/web/README.md)), and AlienGames (`ext/game/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 18 Alien-ML, 11 AlienTouch, AlienWeb, AlienOS (`examples/alien_os/`), real-time audio ([`examples/audio_rt/`](examples/audio_rt/README.md)), and AlienGames (`examples/games/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and rendered views ([`docs/rendered/`](docs/rendered/)).
 - [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency (`bench/acr/`), and proof suites (`bench/verify/`).
-  - Stack suites: `bench/db/`, `bench/db_mobile/`, `bench/web/`, `bench/touch/`, `bench/media/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md).
+  - Stack suites: `bench/db/`, `bench/db_mobile/`, `bench/web/`, `bench/touch/`, `bench/media/`, `bench/ml/`, `bench/dw/`, `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), `bench/games/`.
 - [`tests/`](tests/): 24-phase compiler/runtime suite (`tests/regress/`) and per-pillar test, fuzz, and chaos suites.
   - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,media,ml,ml_mobile,multi_target,mvc,touch,web}/`.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.

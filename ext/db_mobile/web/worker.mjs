@@ -761,9 +761,7 @@ export class AlienDBWorkerHost {
             activeLogName = newLogName;
 
             if (Array.isArray(newlyObsolete)) {
-              for (const obs of newlyObsolete) {
-                try { await session.deleteFile(obs); } catch { /* best-effort */ }
-              }
+              await this._deleteObsoleteFiles(session, activeLogName, newlyObsolete);
             }
           }
         }
@@ -785,6 +783,8 @@ export class AlienDBWorkerHost {
         session,
         reservation: rsv,
         activeLogName,
+        nextCkptId: (openOut.maxCkptId ?? 0n) + 1n,
+        hasMoreObsolete: Boolean(openOut.hasMoreObsolete),
         logLedger: new Map([[activeLogName, { appendedLsn: finalLsn, flushedLsn: finalLsn }]]),
         inFlightStorageOps: new Set(),
         pendingQueue: [],
@@ -793,6 +793,8 @@ export class AlienDBWorkerHost {
         trapped: false,
         draining: false,
         drainPromise: null,
+        closing: false,
+        closePromise: null,
         closed: false,
       };
       session.onLogFlushed = (flushedLogName) => {
@@ -860,7 +862,7 @@ export class AlienDBWorkerHost {
     );
 
     let inspRes = bridge.exec(OP.INSPECT, [engineFiles, [], 64n], { throwOnError: true });
-    let [maxLogSeq, _maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
+    let [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
 
     while (Array.isArray(suspects) && suspects.length > 0) {
       const samples = [];
@@ -876,7 +878,7 @@ export class AlienDBWorkerHost {
         samples.push([seq, rv.bytes]);
       }
       inspRes = bridge.exec(OP.INSPECT, [null, samples, 64n], { throwOnError: true });
-      [maxLogSeq, _maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
+      [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
     }
 
     for (const seg of segs) {
@@ -914,10 +916,67 @@ export class AlienDBWorkerHost {
       heapBudget,
       selGen,
       activeLogSeq,
+      maxCkptId,
       finalLsn,
       beginBody: begRes.body,
       endBody: endRes.body,
+      hasMoreObsolete: Boolean(hasMoreObsolete),
     };
+  }
+
+  _isTrapError(db, err) {
+    return (err instanceof AlienDBError && Boolean(err.details?.trapped)) || Boolean(db?.bridge?.trapped);
+  }
+
+  _isProtectedFile(fname, activeLogName) {
+    return (
+      typeof fname !== 'string' ||
+      fname.length === 0 ||
+      fname === 'manifest.0' ||
+      fname === 'manifest.1' ||
+      fname === 'genesis.adms' ||
+      fname === '.lock' ||
+      fname === '.stable' ||
+      fname === '.destroying' ||
+      fname.startsWith('.') ||
+      (activeLogName && fname === activeLogName)
+    );
+  }
+
+  async _deleteObsoleteFiles(session, activeLogName, files) {
+    let deletedBytes = 0n;
+    if (!Array.isArray(files)) return deletedBytes;
+    for (const obs of files) {
+      if (this._isProtectedFile(obs, activeLogName)) {
+        continue;
+      }
+      let fsz = 0n;
+      try {
+        const rv = await this.adapter._readFileVal(session.edDir, obs);
+        if (rv.kind === 'ok') fsz = BigInt(rv.bytes.length);
+      } catch {
+        // Best-effort size probe.
+      }
+      try {
+        await session.deleteFile(obs);
+        deletedBytes += fsz;
+      } catch {
+        // Best-effort obsolete deletion.
+      }
+    }
+    return deletedBytes;
+  }
+
+  _emitDurabilityLost(db, logName, fromLsn, toLsn) {
+    const ledger = db.logLedger.get(logName);
+    const prevReported = ledger?.lostReportedLsn ?? 0n;
+    const effFrom = prevReported >= fromLsn ? prevReported + 1n : fromLsn;
+    if (effFrom > toLsn) return;
+    if (ledger) ledger.lostReportedLsn = toLsn;
+    const ev = { type: 'durability-lost', logName, fromLsn: effFrom, toLsn };
+    for (const sub of db.subscriptions.values()) {
+      try { sub.emit(ev); } catch { /* ignore */ }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -962,10 +1021,10 @@ export class AlienDBWorkerHost {
   }
 
   /** Enqueue one serialized operation on dbId. */
-  _enqueue(dbId, taskFn) {
+  _enqueue(dbId, taskFn, { allowClosing = false } = {}) {
     const db = this._getDb(dbId);
-    if (db.trapped || db.draining || db.closed) {
-      return Promise.reject(new AlienDBError('handle-poisoned', 'database handle is poisoned or closed'));
+    if (db.trapped || db.draining || db.closed || (!allowClosing && db.closing)) {
+      return Promise.reject(new AlienDBError('handle-poisoned', 'database handle is closing, poisoned, or closed'));
     }
     return new Promise((resolve, reject) => {
       db.pendingQueue.push({ taskFn, resolve, reject });
@@ -1051,15 +1110,7 @@ export class AlienDBWorkerHost {
                 await db.session.flushFile(logName, { allowDuringDrain: true });
                 ledger.flushedLsn = ledger.appendedLsn;
               } catch {
-                const ev = {
-                  type: 'durability-lost',
-                  logName,
-                  fromLsn: ledger.flushedLsn + 1n,
-                  toLsn: ledger.appendedLsn,
-                };
-                for (const sub of db.subscriptions.values()) {
-                  try { sub.emit(ev); } catch { /* ignore observer error */ }
-                }
+                this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
               }
             }
           }
@@ -1134,6 +1185,10 @@ export class AlienDBWorkerHost {
         db.logLedger.set(logName, ledger);
       } catch (err) {
         this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        const ledger = db.logLedger.get(logName);
+        if (db.durMode !== DUR_MODE_NONE && ledger && ledger.flushedLsn < ledger.appendedLsn) {
+          this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
+        }
         throw err;
       }
 
@@ -1147,18 +1202,22 @@ export class AlienDBWorkerHost {
         (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
 
       if (shouldFlush) {
+        const ledger = db.logLedger.get(logName);
+        const prevFlushed = ledger ? ledger.flushedLsn : 0n;
         try {
           await this.trackStorageOp(dbId, db.session.flushFile(logName));
-          const ledger = db.logLedger.get(logName);
-          if (ledger && lsn > ledger.flushedLsn) ledger.flushedLsn = lsn;
         } catch (err) {
           this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+          if (ledger && prevFlushed < ledger.appendedLsn) {
+            this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
+          }
           throw err;
         }
         pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [lsn]);
         if (!pubBody) {
           throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
         }
+        if (ledger && lsn > ledger.flushedLsn) ledger.flushedLsn = lsn;
       }
 
       const [publishedLsn, durableFrontier, dirtyIds] = pubBody;
@@ -1183,19 +1242,23 @@ export class AlienDBWorkerHost {
       if (!ledger || ledger.appendedLsn <= ledger.flushedLsn) {
         return { flushedLsn: ledger ? ledger.flushedLsn : 0n };
       }
+      const prevFlushed = ledger.flushedLsn;
       const targetLsn = ledger.appendedLsn;
       try {
         await this.trackStorageOp(dbId, db.session.flushFile(logName));
-        ledger.flushedLsn = targetLsn;
       } catch (err) {
         this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        if (prevFlushed < targetLsn) {
+          this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
+        }
         throw err;
       }
       const pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
       if (pubBody) {
+        if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
         await this._notifyDirtySubscriptions(db, pubBody[2]);
       }
-      return { flushedLsn: targetLsn };
+      return { flushedLsn: ledger.flushedLsn };
     });
   }
 
@@ -1263,8 +1326,277 @@ export class AlienDBWorkerHost {
   }
 
   async maintain(dbId, args) {
+    if (Array.isArray(args) && args.length > 0 && (args[0] === 1n || args[0] === 2n || args[0] === 1 || args[0] === 2)) {
+      throw new AlienDBError('bad-arg', 'raw checkpoint/rotate maintain actions are disallowed; use maintainCheckpoint()');
+    }
     return await this._enqueue(dbId, async (db) => {
       return this._execEngine(db, OP.MAINTAIN, args);
+    });
+  }
+
+  async _pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish, explicitFlush = false) {
+    const logName = db.activeLogName;
+    try {
+      await this.trackStorageOp(dbId, db.session.appendLog(logName, frameBytes));
+      const ledger = db.logLedger.get(logName) ?? { appendedLsn: 0n, flushedLsn: 0n };
+      if (stageLsn > ledger.appendedLsn) ledger.appendedLsn = stageLsn;
+      db.logLedger.set(logName, ledger);
+    } catch (err) {
+      this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+      const ledger = db.logLedger.get(logName);
+      if (db.durMode !== DUR_MODE_NONE && ledger && ledger.flushedLsn < ledger.appendedLsn) {
+        this._emitDurabilityLost(db, logName, ledger.flushedLsn + 1n, ledger.appendedLsn);
+      }
+      throw err;
+    }
+
+    let pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.PERSISTED, [stageLsn]);
+    if (!pubBody) {
+      throw new AlienDBError('unknown-outcome', 'handle retired before publication');
+    }
+
+    const shouldFlush =
+      db.durMode !== DUR_MODE_NONE &&
+      (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
+
+    if (shouldFlush) {
+      const ledger = db.logLedger.get(logName);
+      const prevFlushed = ledger ? ledger.flushedLsn : 0n;
+      try {
+        await this.trackStorageOp(dbId, db.session.flushFile(logName));
+      } catch (err) {
+        this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        if (ledger && prevFlushed < ledger.appendedLsn) {
+          this._emitDurabilityLost(db, logName, prevFlushed + 1n, ledger.appendedLsn);
+        }
+        throw err;
+      }
+      pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [stageLsn]);
+      if (!pubBody) {
+        throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
+      }
+      if (ledger && stageLsn > ledger.flushedLsn) ledger.flushedLsn = stageLsn;
+    }
+
+    await this._notifyDirtySubscriptions(db, pubBody[2]);
+    return pubBody;
+  }
+
+  /** Abandon a pre-manifest checkpoint (actions 3 + 4); never called after manifest write. */
+  async _abandonCheckpoint(db, dbId, capIncarnation, segName, regSegName) {
+    try {
+      this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [3n]);
+    } catch (abErr) {
+      if (this._isTrapError(db, abErr)) throw abErr;
+    }
+    const filesToDrop = [];
+    if (segName) filesToDrop.push(segName);
+    if (regSegName) filesToDrop.push(regSegName);
+    const reclaimed = await this._deleteObsoleteFiles(db.session, db.activeLogName, filesToDrop);
+    try {
+      this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [4n, reclaimed]);
+    } catch (doneErr) {
+      if (this._isTrapError(db, doneErr)) throw doneErr;
+    }
+  }
+
+  /** Execute complete durable checkpoint protocol (OP-MAINTAIN -> OPFS segments -> OP-WRITTEN -> manifest -> cleanup). */
+  async maintainCheckpoint(dbId) {
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const doFlush = db.durMode !== DUR_MODE_NONE;
+
+      // Flush pending appended log frames first so published == durable (required for synced ADRG checkpoints).
+      if (doFlush) {
+        const logName = db.activeLogName;
+        const ledger = db.logLedger.get(logName);
+        if (ledger && ledger.appendedLsn > ledger.flushedLsn) {
+          const prevFlushed = ledger.flushedLsn;
+          const targetLsn = ledger.appendedLsn;
+          try {
+            await this.trackStorageOp(dbId, db.session.flushFile(logName));
+          } catch (err) {
+            this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+            if (prevFlushed < targetLsn) {
+              this._emitDurabilityLost(db, logName, prevFlushed + 1n, targetLsn);
+            }
+            throw err;
+          }
+          const flBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
+          if (flBody) {
+            if (targetLsn > ledger.flushedLsn) ledger.flushedLsn = targetLsn;
+            await this._notifyDirtySubscriptions(db, flBody[2]);
+          }
+        }
+      }
+
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const ckptId = db.nextCkptId ?? 1n;
+      const [segName, segBytes, targetSlotBg, manifestGen, manifestBytes, regSegName, regSegBytes] =
+        this._execEngine(db, OP.MAINTAIN, [1n, ckptId, freeBytes]);
+
+      const hasRegSeg = typeof regSegName === 'string' && regSegName.length > 0;
+      try {
+        await this.trackStorageOp(dbId, db.session.writeFile(segName, segBytes, { truncate: true }));
+        if (doFlush) {
+          await this.trackStorageOp(dbId, db.session.flushFile(segName));
+        }
+        if (hasRegSeg) {
+          await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regSegBytes, { truncate: true }));
+          if (doFlush) {
+            await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
+          }
+        }
+      } catch (err) {
+        await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
+        throw err;
+      }
+
+      let writtenBody;
+      try {
+        writtenBody = this.deliverStorageReport(dbId, capIncarnation, OP.WRITTEN, null);
+      } catch (err) {
+        if (this._isTrapError(db, err)) throw err;
+        await this._abandonCheckpoint(db, dbId, capIncarnation, segName, hasRegSeg ? regSegName : null);
+        throw err;
+      }
+      if (!writtenBody) {
+        throw new AlienDBError('unknown-outcome', 'handle retired before OP-WRITTEN');
+      }
+
+      // Publish manifest slot. NEVER delete segments on failure: manifest outcome is ambiguous!
+      try {
+        await this.trackStorageOp(
+          dbId,
+          db.session.writeManifestSlot(Number(targetSlotBg), manifestBytes, doFlush),
+        );
+      } catch (err) {
+        try {
+          this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_FAILED, [manifestGen]);
+        } catch (mfErr) {
+          if (this._isTrapError(db, mfErr)) throw mfErr;
+        }
+        throw err;
+      }
+
+      const pubRes = this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_PUBLISHED, [manifestGen]);
+      if (!pubRes) {
+        throw new AlienDBError('unknown-outcome', 'handle retired before OP-MANIFEST-PUBLISHED');
+      }
+      db.nextCkptId = ckptId + 1n;
+
+      const obsoleteFiles = Array.isArray(pubRes[0]) ? pubRes[0] : [];
+      const deletedBytes = await this._deleteObsoleteFiles(db.session, db.activeLogName, obsoleteFiles);
+      if (obsoleteFiles.length > 0 || db.hasMoreObsolete) {
+        try {
+          this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [5n, deletedBytes, Boolean(db.hasMoreObsolete)]);
+        } catch (obsErr) {
+          if (this._isTrapError(db, obsErr)) throw obsErr;
+        }
+      }
+
+      return {
+        checkpointId: ckptId,
+        manifestGen,
+        segmentName: segName,
+        registerSegmentName: hasRegSeg ? regSegName : null,
+        obsoleteFiles,
+      };
+    });
+  }
+
+  async syncCreateGroup(dbId, groupId) {
+    const gid61 = assertI61(groupId, 'groupId');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_CREATE_GROUP, [
+        gid61,
+        freeBytes,
+      ]);
+      if (lsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, lsn, frameBytes, flushBeforePublish);
+      }
+      return { groupId: gid, lsn, flushBeforePublish: Boolean(flushBeforePublish) };
+    });
+  }
+
+  async syncJoin(dbId, groupId) {
+    const gid61 = assertI61(groupId, 'groupId');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_JOIN, [
+        gid61,
+        freeBytes,
+      ]);
+      if (lsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, lsn, frameBytes, flushBeforePublish);
+      }
+      return { groupId: gid, lsn, flushBeforePublish: Boolean(flushBeforePublish) };
+    });
+  }
+
+  async syncPass(dbId, peerId, passId, budgetRoundTrips = 16n) {
+    const pid = assertI61(passId, 'passId');
+    const bud = assertI61(budgetRoundTrips, 'budgetRoundTrips');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const [kind, wire, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
+        db,
+        OP.SYNC_PASS,
+        [peerId, pid, bud],
+      );
+      if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
+      }
+      return {
+        kind,
+        wire: wire ?? null,
+        clockSkew: Boolean(clockSkew),
+        stageLsn,
+      };
+    });
+  }
+
+  async syncStep(dbId, req) {
+    const role = assertI61(req.role, 'syncStep.role');
+    const ptMs = assertU60(req.physicalTimeMs ?? 0n, 'syncStep.physicalTimeMs');
+    const maxRespRows = assertI61(req.maxRespRows ?? 256n, 'syncStep.maxRespRows');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [elem0, elem1, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
+        db,
+        OP.SYNC_STEP,
+        [role, req.peerId, req.wire, ptMs, maxRespRows, freeBytes],
+      );
+      if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
+      }
+      if (role === 0n) {
+        return {
+          role: 0n,
+          responseWire: elem0 ?? null,
+          changed: Boolean(elem1),
+          clockSkew: Boolean(clockSkew),
+          stageLsn,
+        };
+      }
+      return {
+        role: 1n,
+        kind: elem0,
+        wire: elem1 ?? null,
+        clockSkew: Boolean(clockSkew),
+        stageLsn,
+      };
+    });
+  }
+
+  async syncAbort(dbId, peerId) {
+    return await this._enqueue(dbId, async (db) => {
+      const [remainingPasses] = this._execEngine(db, OP.SYNC_ABORT, [peerId]);
+      return { remainingPasses };
     });
   }
 
@@ -1373,70 +1705,99 @@ export class AlienDBWorkerHost {
       await db.drainPromise;
       return;
     }
+    if (db.closePromise) {
+      return await db.closePromise;
+    }
     if (db.closed) return;
 
-    // Wait for currently running op before closing cleanly.
-    try {
-      await this._enqueue(dbId, async (d) => {
-        // Flush any unflushed frames in normal/full mode on clean close.
-        if (d.durMode !== DUR_MODE_NONE && !d.readOnly && !d.session.poisoned) {
-          for (const [logName, ledger] of d.logLedger.entries()) {
-            if (ledger.appendedLsn > ledger.flushedLsn) {
-              try {
-                await d.session.flushFile(logName);
-                ledger.flushedLsn = ledger.appendedLsn;
-              } catch {
-                // On close flush failure, emit durability-lost to still-open observers.
-                const ev = {
-                  type: 'durability-lost',
-                  logName,
-                  fromLsn: ledger.flushedLsn + 1n,
-                  toLsn: ledger.appendedLsn,
-                };
-                for (const sub of d.subscriptions.values()) {
-                  try { sub.emit(ev); } catch { /* ignore */ }
+    // Synchronously fence all subsequent admissions before enqueueing close teardown.
+    db.closing = true;
+    db.closePromise = (async () => {
+      let closeDurabilityLostErr = null;
+      let toreDown = false;
+      const finishTeardown = async (d) => {
+        if (toreDown) return;
+        toreDown = true;
+        if (d.inFlightStorageOps.size > 0) {
+          await Promise.allSettled(Array.from(d.inFlightStorageOps));
+        }
+        d.closed = true;
+        for (const sub of d.subscriptions.values()) {
+          try { sub.end('closed'); } catch { /* ignore */ }
+        }
+        d.subscriptions.clear();
+        if (d.bridge) {
+          d.bridge.dispose();
+          d.bridge = null;
+        }
+        if (d.session) {
+          await d.session.close();
+        }
+        this._openDbs.delete(dbId);
+        d.reservation.release();
+      };
+
+      try {
+        await this._enqueue(dbId, async (d) => {
+          // Await any already-dispatched storage ops before flushing & tearing down.
+          if (d.inFlightStorageOps.size > 0) {
+            await Promise.allSettled(Array.from(d.inFlightStorageOps));
+          }
+          // Flush any unflushed frames in normal/full mode on clean close.
+          if (d.durMode !== DUR_MODE_NONE && !d.readOnly && !d.session.poisoned) {
+            for (const [logName, ledger] of d.logLedger.entries()) {
+              if (ledger.appendedLsn > ledger.flushedLsn) {
+                const fromLsn = ledger.flushedLsn + 1n;
+                const toLsn = ledger.appendedLsn;
+                try {
+                  await d.session.flushFile(logName);
+                  ledger.flushedLsn = ledger.appendedLsn;
+                } catch (err) {
+                  // On close flush failure, emit durability-lost to observers AND reject close().
+                  this._emitDurabilityLost(d, logName, fromLsn, toLsn);
+                  if (!closeDurabilityLostErr) {
+                    closeDurabilityLostErr = new AlienDBError(
+                      'durability-lost',
+                      `close flush failed for ${logName} (LSNs ${fromLsn}..${toLsn}): ${err?.message || err}`,
+                      { details: { logName, fromLsn, toLsn } },
+                    );
+                  }
                 }
               }
             }
           }
-        }
-        try {
-          this._execEngine(d, OP.MAINTAIN, [6n]);
-          this._execEngine(d, OP.MAINTAIN, [7n]);
-        } catch (err) {
-          if ((err instanceof AlienDBError && err.details?.trapped) || d.bridge?.trapped) {
-            throw err;
+          try {
+            this._execEngine(d, OP.MAINTAIN, [6n]);
+            this._execEngine(d, OP.MAINTAIN, [7n]);
+          } catch (err) {
+            if (this._isTrapError(d, err)) {
+              throw err;
+            }
+            // Ignore non-trap close-live failures on already-poisoned handles.
           }
-          // Ignore non-trap close-live failures on already-poisoned handles.
-        }
-      });
-    } catch {
-      // Proceed with teardown even if queued op failed.
-    }
+          await finishTeardown(d);
+        }, { allowClosing: true });
+      } catch {
+        // Proceed with trap drain or teardown if queued close task was aborted by trap.
+      }
 
-    if (db.drainPromise) {
-      await db.drainPromise;
-      return;
-    }
-    if (db.bridge?.trapped) {
-      await this._startTrapDrain(db);
-      return;
-    }
+      if (db.drainPromise) {
+        await db.drainPromise;
+        return;
+      }
+      if (db.bridge?.trapped) {
+        await this._startTrapDrain(db);
+        return;
+      }
+      if (!toreDown && !db.closed) {
+        await finishTeardown(db);
+      }
+      if (closeDurabilityLostErr) {
+        throw closeDurabilityLostErr;
+      }
+    })();
 
-    db.closed = true;
-    for (const sub of db.subscriptions.values()) {
-      try { sub.end('closed'); } catch { /* ignore */ }
-    }
-    db.subscriptions.clear();
-    if (db.bridge) {
-      db.bridge.dispose();
-      db.bridge = null;
-    }
-    if (db.session) {
-      await db.session.close();
-    }
-    this._openDbs.delete(dbId);
-    db.reservation.release();
+    return await db.closePromise;
   }
 
   // -------------------------------------------------------------------------
@@ -1478,6 +1839,18 @@ export class AlienDBWorkerHost {
           result = await this.vectorSearch(args.dbId, args.req);
         } else if (cmd === 'maintain') {
           result = await this.maintain(args.dbId, args.args);
+        } else if (cmd === 'maintainCheckpoint') {
+          result = await this.maintainCheckpoint(args.dbId);
+        } else if (cmd === 'syncCreateGroup') {
+          result = await this.syncCreateGroup(args.dbId, args.groupId);
+        } else if (cmd === 'syncJoin') {
+          result = await this.syncJoin(args.dbId, args.groupId);
+        } else if (cmd === 'syncPass') {
+          result = await this.syncPass(args.dbId, args.peerId, args.passId, args.budgetRoundTrips);
+        } else if (cmd === 'syncStep') {
+          result = await this.syncStep(args.dbId, args.req);
+        } else if (cmd === 'syncAbort') {
+          result = await this.syncAbort(args.dbId, args.peerId);
         } else if (cmd === 'stats') {
           result = await this.stats(args.dbId);
         } else if (cmd === 'poll') {

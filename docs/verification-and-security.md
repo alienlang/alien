@@ -183,8 +183,8 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
 - **Built-in self-test auto-proofs:**
   - **Source `.aln`:** [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln)
   - **Lean 4 File:** Live kernel checks on every `make test`
-  - **Lean Self-Test Scope:** **38** Lean 4 self-test blocks (`alien-lean --self-test`), covering auto-discharged contract/`decreases` theorems, generics, refinements, traits, record/type patterns, borrow erasure, and byte-exact models.
-  - **Native Verifier Scope:** **32** native verifier suites (`alien-verify --self-test`), covering traits, refinements, typed ADT `match` binders, and rejection checks for invalid contracts and proof certificates.
+  - **Lean Self-Test Scope:** **41** Lean 4 self-test blocks (`alien-lean --self-test`), covering auto-discharged contract/`decreases` theorems, generics, refinements, traits, record/type patterns, borrow erasure, and byte-exact models.
+  - **Native Verifier Scope:** **35** native verifier suites (`alien-verify --self-test`), covering traits, refinements, typed ADT `match` binders, and rejection checks for invalid contracts and proof certificates.
 - **Core Security & Runtime Suites (`make verify`):**
   - **Source `.aln`:** Compiler, runtime, optimizer & macro modules
   - **Lean 4 Files:**
@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **127** Lean 4 proof files prove **8,257 public / 10,106 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **128** Lean 4 proof files prove **8,288 public / 10,143 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -564,9 +564,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
   - **Files:** 1
-  - **Public Theorems:** 27
-  - **Total Theorems:** 121
-  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; Init-only executable model proofs for obligations P1-P6: whole-row cell/row-granularity LWW join semilattice, local ops/migrations & schema-validated visibility, multi-table sync-message monotonicity & DB validity, executable bounded Merkle reconciliation pass with `children`/`keys`/`tooMany` fallback/`transfer`/`pause`/`resume`, whole-pass well-founded `passRankLt`, duplicate-free accepted prefix-request cost bound (`<= 17 * d` expanded + `<= 17 * d` `tooMany` = `<= 34 * d` total accepted prefix requests), first-transfer progress & multi-replica set-equality convergence, HLC monotonicity/invalid-stamp rejection/unconditional lenient ceiling/recovery, byte-driven read-tracing decoders matching shipped `ADML`/`ADMS`/`ADMN`/`ADMQ`-`ADMR` (exact depth 1..8)/`ADMC` v1 (full request/response item & row bodies) wire layouts with salted frame & CRC32C oracle bridges, and two-slot manifest Invariant-M engine transitions with non-sticky §6.8 read-only/low-storage gating, 12-log operational / 16-log ADMN limits, `activeLogSeq`-preserving checkpoints, `opSyncManifest` durability barrier before S6 deletion, torn-manifest recovery proofs & exact crash-recovery replay before and after stabilization; 27 `#print axioms`-audited)
+  - **Public Theorems:** 31
+  - **Total Theorems:** 131
+  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; Init-only executable model proofs for obligations P1-P6: whole-row cell/row-granularity LWW join semilattice, local ops/migrations & schema-validated visibility, multi-table sync-message monotonicity & DB validity, executable bounded Merkle reconciliation pass with `children`/`keys`/`tooMany` fallback/`transfer`/`pause`/`resume`, whole-pass well-founded `passRankLt`, duplicate-free accepted prefix-request cost bound (`<= 17 * d` expanded + `<= 17 * d` `tooMany` = `<= 34 * d` total accepted prefix requests), first-transfer progress & multi-replica set-equality convergence, HLC monotonicity/invalid-stamp rejection/unconditional lenient ceiling/recovery, byte-driven read-tracing decoders matching shipped `ADML`/`ADMS`/`ADMN`/`ADMQ`-`ADMR` (exact depth 1..8)/`ADMC` v1/`ADRS` v2/`ADMF` wire layouts with salted frame, CRC32C oracle bridges, and zero-copy `RowSegView` + `SearchSegView` fail-closed accessor bounds proofs (`p5_row_seg_view_lookup_safe`, `p5_search_seg_view_open_safe`, `p5_search_seg_view_accessors_safe`), and two-slot manifest Invariant-M engine transitions with non-sticky §6.8 read-only/low-storage gating, 12-log operational / 16-log ADMN limits, `activeLogSeq`-preserving checkpoints, `opSyncManifest` durability barrier before S6 deletion, torn-manifest recovery proofs & exact crash-recovery replay before and after stabilization; 31 `#print axioms`-audited)
 - **Mobile Media Geometry & Predictor:**
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) (`MediaExtracted.lean`, `MediaProofs.lean`)
   - **Files:** 2
@@ -630,13 +630,14 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 12
   - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate)
 - **Audio DSP (`audio_rt`) Shared Model, Kernels & Helpers:**
-  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`)
-  - **Files:** 2
-  - **Public Theorems:** 167
-  - **Total Theorems:** 167
+  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`)
+  - **Files:** 3
+  - **Public Theorems:** 194
+  - **Total Theorems:** 194
   - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; see [Audio DSP Design](ALIEN-AUDIO-DSP-DESIGN.md#64-lean-4-theorems)):
     - `AdspCertificates.lean` (**151** Init-only theorems) is generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and six certified DSP kernels (`adsp_w1_gain_mix`, `adsp_w1_biquad8`, `adsp_w2_svf16`, `adsp_w1_delay`, `adsp_w3_synth64`, `adsp_w6_comp_lim`), with `AdspContract.txt` freezing the 133 shared-model theorems.
     - `AdspHelpers.lean` (**16** theorems importing `AlienPrelude`, including `voice_alloc_unique`, `voice_alloc_bounded`, and `voice_alloc_steals_oldest`, frozen by `AdspHelpersContract.txt`) proves properties over extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln) with byte-exact freshness checks.
+    - `AdspWave345.lean` (**27** Init-only theorems, frozen by `AdspWave345Contract.txt`) proves AArch64 linear-scan bitmask register/spill disjointness and architectural range safety (`a64_regalloc`), mixed-radix FFT butterfly bounds/distinctness, W4 transposed FDL/H bounds, 48 kHz 3-band polyphase DCT `ext[1+sh]` alignment, Freeverb cursor wrap bounds, operational SPSC FIFO u32-wrapping push/pop trace invariants and power-of-two bitmask equivalence, operational full-duplex callback frame conservation and bounded xrun drain loop termination, and W9 AEC rotating tail-partition projection + bounded double-talk/divergence counter transitions.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
@@ -659,9 +660,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln` + 21 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, and AGST v1 snapshot envelope bounds G-P4; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **127**
-  - **Public Theorems:** **8,257**
-  - **Total Theorems:** **10,106**
+  - **Files:** **128**
+  - **Public Theorems:** **8,288**
+  - **Total Theorems:** **10,143**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

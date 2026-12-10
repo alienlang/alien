@@ -80,6 +80,7 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     case integerOutOfRange(Int64)
     case invalidBridgeStoreId(String)
     case notOpen
+    case alreadyOpen
     case requestTooLarge(Int)
     case responseTooLarge(Int)
     case invalidUtf8
@@ -174,6 +175,8 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
             return "AlienDBError.invalidBridgeStoreId: '\(id)' violates touch.bridge.db.v1 64-byte ASCII rules"
         case .notOpen:
             return "AlienDBError.notOpen: no database handle is currently open"
+        case .alreadyOpen:
+            return "AlienDBError.alreadyOpen: database handle is already open"
         case let .requestTooLarge(size):
             return "AlienDBError.requestTooLarge: \(size) bytes exceeds 16 MiB ADMQ limit"
         case let .responseTooLarge(size):

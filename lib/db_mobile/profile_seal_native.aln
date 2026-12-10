@@ -1,0 +1,36 @@
+;;; AlienDB Mobile standalone ADME v1 sealing FFI library for native iOS/Android/Linux (--lib).
+;;; Uses non-moving wipeable SecretSlot keys (seal_key_native.aln) and exports honest C-ABI
+;;; ADME v1 metadata, keyless sealed-format detectors, and an end-to-end 4-class self-test.
+(import db_mobile.segment :as sg)
+(import db_mobile.seal :as sl)
+(import db_mobile.seal_key_native :as skn)
+
+;; Return the ADME envelope format version (1).
+(def adm-seal-version () -> i64 (sl/ADME-VERSION))
+
+;; Return the supported ADME v1 cipher suite ID (1 = ChaCha20-Poly1305 + HKDF-Expand-SHA256).
+(def adm-seal-suite () -> i64 (sl/ADME-SUITE-CHACHA20-POLY1305))
+
+;; Return 1 if ptr[0..n) is a 64 KiB ADMN v1 manifest slot with seal bit set, 0 if not, or -1 on invalid span.
+(def adm-seal-is-sealed-manifest ((ptr int) (n int)) -> i64 !ffi
+  (cond
+    ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+    ((not (= n (sg/ADMN-SLOT-BYTES))) 0)
+    (t (if (sl/adme-is-sealed-manifest-p (ffi-read-str ptr (sg/ADMN-SLOT-BYTES))) 1 0))))
+
+;; Return 1 if ptr[0..n) starts with the 4-byte "ADME" magic, 0 if not, or -1 on invalid span.
+(def adm-seal-is-sealed-magic ((ptr int) (n int)) -> i64 !ffi
+  (cond
+    ((or (< n 0) (ffi-ptr-null? ptr)) -1)
+    ((< n 4) 0)
+    (t (if (sl/adme-is-sealed-magic-p (ffi-read-str ptr 4)) 1 0))))
+
+;; Run end-to-end ADME v1 round-trip self-test over ADMN, ADMS, ADML, ADMC and wipe; returns 0 on pass.
+(def adm-seal-self-test () -> i64
+  (sl/seal-self-test (skn/seal-backend-native)))
+
+(export-c "adm_seal_version" adm-seal-version () -> i64)
+(export-c "adm_seal_suite" adm-seal-suite () -> i64)
+(export-c "adm_seal_is_sealed_manifest" adm-seal-is-sealed-manifest ((ptr c-ptr) (n i64)) -> i64)
+(export-c "adm_seal_is_sealed_magic" adm-seal-is-sealed-magic ((ptr c-ptr) (n i64)) -> i64)
+(export-c "adm_seal_self_test" adm-seal-self-test () -> i64)

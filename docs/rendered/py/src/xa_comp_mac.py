@@ -1071,6 +1071,22 @@ def xa_builtin_info_ffi(name):
         return [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
     elif al_equal(name, "ffi-state-set"):
         return [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
+    elif al_equal(name, "ffi-handle-new"):
+        return [1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"]
+    elif al_equal(name, "ffi-handle-get"):
+        return [1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"]
+    elif al_equal(name, "ffi-handle-set"):
+        return [2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"]
+    elif al_equal(name, "ffi-handle-take"):
+        return [1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"]
+    elif al_equal(name, "ffi-handle-put"):
+        return [2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"]
+    elif al_equal(name, "ffi-handle-poison"):
+        return [1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"]
+    elif al_equal(name, "ffi-handle-free"):
+        return [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
+    elif al_equal(name, "ffi-handle-valid-p"):
+        return [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
     elif al_equal(name, "ffi-secret-alloc"):
         return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     elif al_equal(name, "ffi-zeroize!"):
@@ -3393,13 +3409,13 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 1):
-        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "i64-popcnt", "i64-ctz", "i64-clz")):
+        if al_truthy(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz")):
             return 1
         else:
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put"))):
             return 1
         else:
             return 0

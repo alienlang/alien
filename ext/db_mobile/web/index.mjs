@@ -293,6 +293,14 @@ class WorkerTransport {
       if (cmd === 'search') return await this._host.search(args.dbId, args.req);
       if (cmd === 'vectorSearch') return await this._host.vectorSearch(args.dbId, args.req);
       if (cmd === 'maintain') return await this._host.maintain(args.dbId, args.args);
+      if (cmd === 'maintainCheckpoint') return await this._host.maintainCheckpoint(args.dbId);
+      if (cmd === 'syncCreateGroup') return await this._host.syncCreateGroup(args.dbId, args.groupId);
+      if (cmd === 'syncJoin') return await this._host.syncJoin(args.dbId, args.groupId);
+      if (cmd === 'syncPass') {
+        return await this._host.syncPass(args.dbId, args.peerId, args.passId, args.budgetRoundTrips);
+      }
+      if (cmd === 'syncStep') return await this._host.syncStep(args.dbId, args.req);
+      if (cmd === 'syncAbort') return await this._host.syncAbort(args.dbId, args.peerId);
       if (cmd === 'stats') return await this._host.stats(args.dbId);
       if (cmd === 'poll') return await this._host.poll(args.dbId);
       if (cmd === 'unsubscribe') return await this._host.unsubscribe(args.dbId, args.subId);
@@ -498,6 +506,34 @@ export class AlienDBMobile {
 
   async maintain(args) {
     return await this._transport.call('maintain', { dbId: this._dbId, args });
+  }
+
+  async maintainCheckpoint() {
+    return await this._transport.call('maintainCheckpoint', { dbId: this._dbId });
+  }
+
+  async syncCreateGroup(groupId) {
+    assertI61(groupId, 'groupId');
+    return await this._transport.call('syncCreateGroup', { dbId: this._dbId, groupId });
+  }
+
+  async syncJoin(groupId) {
+    assertI61(groupId, 'groupId');
+    return await this._transport.call('syncJoin', { dbId: this._dbId, groupId });
+  }
+
+  async syncPass(peerId, passId, budgetRoundTrips = 16n) {
+    assertI61(passId, 'passId');
+    assertI61(budgetRoundTrips, 'budgetRoundTrips');
+    return await this._transport.call('syncPass', { dbId: this._dbId, peerId, passId, budgetRoundTrips });
+  }
+
+  async syncStep(req) {
+    return await this._transport.call('syncStep', { dbId: this._dbId, req });
+  }
+
+  async syncAbort(peerId) {
+    return await this._transport.call('syncAbort', { dbId: this._dbId, peerId });
   }
 
   async stats() {

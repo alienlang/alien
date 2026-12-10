@@ -35,22 +35,59 @@
           toml-equal?)
 
   (import result :as res)
-  (import toml_lex)
+  (import toml_lex :as lx)
 
-  ;; Sequential Result binder: binds each (var expr) to the res/Ok payload of expr in order and passes the first
-  ;; res/Err payload to the constructor on-err; expands to the nested match forms it replaces.
-  (defmacro ok-let-or (on-err bnds body)
-    (let ((go (lambda (self bs)
-                (if (null bs)
-                  body
-                  (list 'match (car (cdr (car bs)))
-                        (list (list 'res/Err 'ok-let-err) (list on-err 'ok-let-err))
-                        (list (list 'res/Ok (car (car bs))) (self self (cdr bs))))))))
-      (go go bnds)))
+  ;; ---------------------------------------------------------------------------
+  ;; Local RO-data lookup tables and fast inline lexer helpers
+  ;; ---------------------------------------------------------------------------
 
-  ;; ok-let-or that returns the first res/Err unchanged.
-  (defmacro ok-let (bnds body)
-    (list 'ok-let-or 'res/Err bnds body))
+  ;; Builds a 256-byte RO-data table: 1 for TOML bare key bytes [A-Za-z0-9_-], 0 otherwise.
+  (defmacro make-bare-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256)
+                  (bytes-concat (reverse acc))
+                  (let ((ok (or (and (>= i 65) (<= i 90))
+                                (and (>= i 97) (<= i 122))
+                                (and (>= i 48) (<= i 57))
+                                (= i 45) (= i 95))))
+                    (self self (+ i 1) (cons (bytes-byte (if ok 1 0)) acc)))))))
+      (go go 0 nil)))
+
+  ;; Static 256-byte TOML bare-key lookup table.
+  (def- bare-lut () -> str (make-bare-lut))
+
+  ;; Returns t when b is an ASCII decimal digit '0'..'9'.
+  (def- l-digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Returns t when b can legally terminate an unquoted TOML scalar value (common delimiters checked first).
+  (def- l-term? ((b i64)) -> bool
+    (or (fx= b 10) (fx= b 44) (fx= b 32) (fx= b 93) (fx= b 125) (fx= b 9) (fx= b 13) (fx= b 35)))
+
+  ;; Skips TOML horizontal whitespace (space and tab) starting at i without code-size inlining bloat.
+  (def- l-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+      (l-skip-ws s (fx+ i 1) n)
+      i))
+
+  ;; Scans contiguous bare-key bytes [A-Za-z0-9_-] using the cached RO-data lookup table.
+  (def- l-scan-bare ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (not (fx= (byte lut (byte s i)) 0)))
+      (l-scan-bare s (fx+ i 1) n lut)
+      i))
+
+  ;; Returns t when k can be emitted unquoted as a TOML bare key.
+  (def- l-bare-key? ((k str)) -> bool
+    (let ((n (len k)))
+      (and (fx> n 0) (fx= (l-scan-bare k 0 n (bare-lut)) n))))
+
+  ;; Parses one simple key segment (compact local bare-key fast path, delegating quoted/error keys to toml_lex).
+  (def- l-parse-simple-key ((s str) (i i64) (n i64) (no-del? bool)) -> (values bool str i64)
+    (let ((lut (bare-lut)))
+      (if (and (fx< i n) (not (fx= (byte lut (byte s i)) 0)))
+        (let ((j (l-scan-bare s (fx+ i 1) n lut)))
+          (values t (sub s i j) j))
+        (lx/parse-simple-key s i n no-del?))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public data model and resource defaults
@@ -194,62 +231,96 @@
           (tzm (tomldatetime-tz-min dt)))
       (cond
         ((eq k 'offset-datetime)
-         (and (valid-date? y mo d)
-              (valid-time? h mi sc ns)
+         (and (lx/valid-date? y mo d)
+              (lx/valid-time? h mi sc ns)
               (cond
                 ((eq tzk 'z) (fx= tzm 0))
                 ((or (eq tzk 'pos) (eq tzk 'neg)) (and (fx>= tzm 0) (fx<= tzm 1439)))
                 (t nil))))
         ((eq k 'local-datetime)
-         (and (valid-date? y mo d) (valid-time? h mi sc ns) (eq tzk 'none) (fx= tzm 0)))
+         (and (lx/valid-date? y mo d) (lx/valid-time? h mi sc ns) (eq tzk 'none) (fx= tzm 0)))
         ((eq k 'local-date)
-         (and (valid-date? y mo d) (fx= h 0) (fx= mi 0) (fx= sc 0) (fx= ns 0) (eq tzk 'none) (fx= tzm 0)))
+         (and (lx/valid-date? y mo d) (fx= h 0) (fx= mi 0) (fx= sc 0) (fx= ns 0) (eq tzk 'none) (fx= tzm 0)))
         ((eq k 'local-time)
-         (and (fx= y 0) (fx= mo 0) (fx= d 0) (valid-time? h mi sc ns) (eq tzk 'none) (fx= tzm 0)))
+         (and (fx= y 0) (fx= mo 0) (fx= d 0) (lx/valid-time? h mi sc ns) (eq tzk 'none) (fx= tzm 0)))
         (t nil))))
 
-  ;; Formats a validated TomlDateTime into canonical RFC 3339 / TOML v1.0.0 text.
+  ;; Appends two zero-padded ASCII digits onto sb via one inline u16 store for 0..99.
+  (def- push-2d! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (and (fx>= v 0) (fx< v 100))
+      (let* ((d0 (fx/ v 10))
+             (d1 (fx- v (fx* d0 10))))
+        (strbuf-push-u16! sb (fxor (fx+ 48 d0) (fxshl (fx+ 48 d1) 8))))
+      (strbuf-push-str! sb (lx/pad-zero v 2))))
+
+  ;; Appends significant fractional-second digits (without trailing zeros) onto sb.
+  (def- push-nanos-loop! ((sb !strbuf) (rem i64) (scale i64)) -> !strbuf
+    (if (or (fx<= rem 0) (fx<= scale 0))
+      sb
+      (let ((d (fx/ rem scale)))
+        (push-nanos-loop! (strbuf-push-byte! sb (fx+ 48 d)) (fx- rem (fx* d scale)) (fx/ scale 10)))))
+
+  ;; Appends canonical RFC 3339 / TOML v1.0.0 text for dt directly onto sb using one affine !strbuf.
+  (def- push-datetime! ((sb !strbuf) (dt TomlDateTime)) -> !strbuf
+    (let* ((k (tomldatetime-kind dt))
+           (has-d (not (eq k 'local-time)))
+           (has-t (not (eq k 'local-date)))
+           ((s1 !strbuf)
+            (if has-d
+              (let* ((y (tomldatetime-year dt))
+                     ((d0 !strbuf)
+                      (if (and (fx>= y 0) (fx< y 10000))
+                        (let ((hi (fx/ y 100))) (push-2d! (push-2d! sb hi) (fx- y (fx* hi 100))))
+                        (strbuf-push-str! sb (lx/pad-zero y 4))))
+                     ((d1 !strbuf) (strbuf-push-str! (push-2d! (strbuf-push-str! d0 "-") (tomldatetime-month dt)) "-"))
+                     ((d2 !strbuf) (push-2d! d1 (tomldatetime-day dt))))
+                (if has-t (strbuf-push-str! d2 "T") d2))
+              sb))
+           ((s2 !strbuf)
+            (if has-t
+              (let* (((t1 !strbuf) (strbuf-push-str! (push-2d! s1 (tomldatetime-hour dt)) ":"))
+                     ((t2 !strbuf) (strbuf-push-str! (push-2d! t1 (tomldatetime-minute dt)) ":"))
+                     ((t3 !strbuf) (push-2d! t2 (tomldatetime-second dt)))
+                     (ns (tomldatetime-nanos dt)))
+                (cond
+                  ((fx<= ns 0) t3)
+                  ((fx<= ns 999999999) (push-nanos-loop! (strbuf-push-str! t3 ".") ns 100000000))
+                  (t (strbuf-push-str! t3 (lx/format-nanos ns)))))
+              s1)))
+      (if (or (eq k 'local-date) (eq k 'local-time) (eq k 'local-datetime))
+        s2
+        (let ((tzk (tomldatetime-tz-kind dt))
+              (tzm (tomldatetime-tz-min dt)))
+          (if (eq tzk 'z)
+            (strbuf-push-str! s2 "Z")
+            (let* ((sgn (if (eq tzk 'neg) "-" "+"))
+                   (oh (if (and (fx>= tzm 0) (fx< tzm 1440)) (fx/ tzm 60) (/ tzm 60)))
+                   (om (if (and (fx>= tzm 0) (fx< tzm 1440)) (fx- tzm (fx* oh 60)) (mod tzm 60)))
+                   ((s3 !strbuf) (strbuf-push-str! (push-2d! (strbuf-push-str! s2 sgn) oh) ":")))
+              (push-2d! s3 om)))))))
+
+  ;; Formats a validated TomlDateTime into canonical RFC 3339 / TOML v1.0.0 text using one affine !strbuf.
   (def toml-datetime-format ((dt TomlDateTime)) -> str
-    (let ((k (tomldatetime-kind dt))
-          (dstr (cat (pad-zero (tomldatetime-year dt) 4) "-"
-                     (pad-zero (tomldatetime-month dt) 2) "-"
-                     (pad-zero (tomldatetime-day dt) 2)))
-          (tstr (cat (pad-zero (tomldatetime-hour dt) 2) ":"
-                     (pad-zero (tomldatetime-minute dt) 2) ":"
-                     (pad-zero (tomldatetime-second dt) 2)
-                     (format-nanos (tomldatetime-nanos dt)))))
-      (cond
-        ((eq k 'local-date) dstr)
-        ((eq k 'local-time) tstr)
-        ((eq k 'local-datetime) (cat dstr "T" tstr))
-        (t
-         (let ((tzk (tomldatetime-tz-kind dt))
-               (tzm (tomldatetime-tz-min dt)))
-           (if (eq tzk 'z)
-             (cat dstr "T" tstr "Z")
-             (let ((oh (/ tzm 60))
-                   (om (mod tzm 60))
-                   (sgn (if (eq tzk 'neg) "-" "+")))
-               (cat dstr "T" tstr sgn (pad-zero oh 2) ":" (pad-zero om 2)))))))))
+    (strbuf-to-str (push-datetime! (strbuf-new 36) dt)))
 
   ;; Parses HH:MM:SS[.frac] starting at byte offset i, returning (values ok err h mi sc ns next-pos).
   (def- parse-partial-time ((s str) (i i64) (n i64)) -> (values bool str i64 i64 i64 i64 i64)
     (if (fx> (fx+ i 8) n)
       (values nil "toml: truncated time literal" 0 0 0 0 0)
-      (let ((h (read-2digits s i n))
+      (let ((h (lx/read-2digits s i n))
             (c1 (byte s (fx+ i 2)))
-            (mi (read-2digits s (fx+ i 3) n))
+            (mi (lx/read-2digits s (fx+ i 3) n))
             (c2 (byte s (fx+ i 5)))
-            (sc (read-2digits s (fx+ i 6) n)))
+            (sc (lx/read-2digits s (fx+ i 6) n)))
         (cond
           ((or (fx< h 0) (not (fx= c1 58)) (fx< mi 0) (not (fx= c2 58)) (fx< sc 0))
            (values nil "toml: malformed time literal" 0 0 0 0 0))
-          ((not (valid-time? h mi sc 0))
+          ((not (lx/valid-time? h mi sc 0))
            (values nil "toml: time field out of range" 0 0 0 0 0))
           (t
            (let ((p (fx+ i 8)))
              (if (and (fx< p n) (fx= (byte s p) 46))
-               (bind ((p2 i64) (cnt i64) (ns i64)) (scan-secfrac s (fx+ p 1) n 0 0)
+               (bind ((p2 i64) (cnt i64) (ns i64)) (lx/scan-secfrac s (fx+ p 1) n 0 0)
                  (if (fx= cnt 0)
                    (values nil "toml: missing digits after decimal point in time" 0 0 0 0 0)
                    (values t "" h mi sc ns p2)))
@@ -260,7 +331,7 @@
     (bind (ok err h mi sc ns p) (parse-partial-time s i n)
       (cond
         ((not ok) (values nil err 0))
-        ((and (fx< p n) (not (term-byte? (byte s p))))
+        ((and (fx< p n) (not (l-term? (byte s p))))
          (values nil "toml: trailing characters after local time" 0))
         (t (values (toml-local-time h mi sc ns) "" p)))))
 
@@ -273,28 +344,28 @@
         (cond
           ((or (fx= b 90) (fx= b 122))
            (let ((p2 (fx+ p 1)))
-             (if (and (fx< p2 n) (not (term-byte? (byte s p2))))
+             (if (and (fx< p2 n) (not (l-term? (byte s p2))))
                (values nil "toml: trailing characters after offset date-time" 0)
                (values (toml-offset-datetime y mo d h mi sc ns 'z 0) "" p2))))
           ((or (fx= b 43) (fx= b 45))
            (if (fx> (fx+ p 6) n)
              (values nil "toml: truncated timezone offset" 0)
-             (let ((oh (read-2digits s (fx+ p 1) n))
+             (let ((oh (lx/read-2digits s (fx+ p 1) n))
                    (col (byte s (fx+ p 3)))
-                   (om (read-2digits s (fx+ p 4) n))
+                   (om (lx/read-2digits s (fx+ p 4) n))
                    (p2 (fx+ p 6)))
                (cond
                  ((or (fx< oh 0) (not (fx= col 58)) (fx< om 0))
                   (values nil "toml: malformed timezone offset" 0))
                  ((or (fx> oh 23) (fx> om 59))
                   (values nil "toml: timezone offset out of range" 0))
-                 ((and (fx< p2 n) (not (term-byte? (byte s p2))))
+                 ((and (fx< p2 n) (not (l-term? (byte s p2))))
                   (values nil "toml: trailing characters after offset date-time" 0))
                  (t
                   (values (toml-offset-datetime y mo d h mi sc ns
                             (if (fx= b 45) 'neg 'pos) (fx+ (fx* oh 60) om))
                           "" p2))))))
-          ((term-byte? b)
+          ((l-term? b)
            (values (toml-local-datetime y mo d h mi sc ns) "" p))
           (t (values nil "toml: trailing characters after local date-time" 0))))))
 
@@ -302,15 +373,15 @@
   (def- parse-date-or-datetime ((s str) (i i64) (n i64)) -> (values (? TomlDateTime) str i64)
     (if (fx> (fx+ i 10) n)
       (values nil "toml: truncated date literal" 0)
-      (let ((y (read-4digits s i n))
+      (let ((y (lx/read-4digits s i n))
             (d1 (byte s (fx+ i 4)))
-            (mo (read-2digits s (fx+ i 5) n))
+            (mo (lx/read-2digits s (fx+ i 5) n))
             (d2 (byte s (fx+ i 7)))
-            (d (read-2digits s (fx+ i 8) n)))
+            (d (lx/read-2digits s (fx+ i 8) n)))
         (cond
           ((or (fx< y 0) (not (fx= d1 45)) (fx< mo 0) (not (fx= d2 45)) (fx< d 0))
            (values nil "toml: malformed date literal" 0))
-          ((not (valid-date? y mo d)) (values nil "toml: invalid calendar date" 0))
+          ((not (lx/valid-date? y mo d)) (values nil "toml: invalid calendar date" 0))
           (t
            (let ((p (fx+ i 10)))
              (if (fx>= p n)
@@ -318,12 +389,12 @@
                (let ((sep (byte s p)))
                  (cond
                    ((or (fx= sep 84) (fx= sep 116)
-                        (and (fx= sep 32) (fx< (fx+ p 1) n) (digit? (byte s (fx+ p 1)))))
+                        (and (fx= sep 32) (fx< (fx+ p 1) n) (l-digit? (byte s (fx+ p 1)))))
                     (bind (ok err h mi sc ns p2) (parse-partial-time s (fx+ p 1) n)
                       (if (not ok)
                         (values nil err 0)
                         (finish-datetime s p2 n y mo d h mi sc ns))))
-                   ((term-byte? sep)
+                   ((l-term? sep)
                     (values (toml-local-date y mo d) "" p))
                    (t (values nil "toml: trailing characters after local date" 0)))))))))))
 
@@ -348,56 +419,68 @@
         (let* ((b0 (byte s 0))
                (neg (fx= b0 45))
                (p (if (or neg (fx= b0 43)) 1 0)))
-          (if (or (fx>= p n) (not (digit? (byte s p))))
+          (if (or (fx>= p n) (not (l-digit? (byte s p))))
             (res/Err "toml: invalid integer string")
-            (match (scan-plain-dec-loop s p n neg 0 0)
-              ((IntAccErr m) (res/Err m))
-              ((IntAccOk hi lo _end) (res/Ok (mag-to-tomlint neg hi lo)))))))))
+            (match (lx/scan-plain-dec-loop s p n neg 0 0)
+              ((lx/IntAccErr m) (res/Err m))
+              ((lx/IntAccOk hi lo _end) (res/Ok (mag-to-tomlint neg hi lo)))))))))
 
   ;; Parses a non-decimal TOML integer (0x, 0o, 0b) with a single-pass fixnum fast path before wide hi/lo fallback.
   (def- parse-prefixed-int ((s str) (i i64) (n i64) (base i64)) -> (values (? TomlVal) str i64)
-    (let ((shift
-            (cond
-              ((fx= base 16) 4)
-              ((fx= base 8) 3)
-              (t 1)))
-          (max-d
-            (cond
-              ((fx= base 16) 14)
-              ((fx= base 8) 18)
-              (t 56))))
-      (bind (end acc err) (scan-radix-fast s i n shift base max-d 0 0 nil)
+    (let ((shift (cond ((fx= base 16) 4) ((fx= base 8) 3) (t 1)))
+          (max-d (cond ((fx= base 16) 14) ((fx= base 8) 18) (t 56))))
+      (bind (end acc err) (lx/scan-radix-fast s i n shift base max-d 0 0 nil)
         (cond
           ((fx< acc 0)
-           (match (scan-int-radix-loop s i n base nil 0 0 nil nil)
-             ((IntAccErr m) (values nil m 0))
-             ((IntAccOk hi lo end2)
-              (if (and (fx< end2 n) (not (term-byte? (byte s end2))))
+           (match (lx/scan-int-radix-loop s i n base nil 0 0 nil nil)
+             ((lx/IntAccErr m) (values nil m 0))
+             ((lx/IntAccOk hi lo end2)
+              (if (and (fx< end2 n) (not (l-term? (byte s end2))))
                 (values nil "toml: trailing characters after integer" 0)
                 (values (TInt (mag-to-tomlint nil hi lo)) "" end2)))))
           ((fx> (len err) 0) (values nil err 0))
-          ((and (fx< end n) (not (term-byte? (byte s end))))
+          ((and (fx< end n) (not (l-term? (byte s end))))
            (values nil "toml: trailing characters after integer" 0))
           (t (values (TInt (make-tomlint acc)) "" end))))))
 
-  ;; Parses an optional float fraction and exponent starting at p1, or finishes a fast-path/wide exact integer.
-  (def- parse-dec-tail ((s str) (start i64) (p i64) (p1 i64) (n i64) (neg bool) (fast-acc i64))
-    -> (values (? TomlVal) str i64)
+  ;; Local single-pass decimal integer scanner after the first digit (1..17 digits fit in a fixnum).
+  ;; Returns (values end-pos acc-or-neg1-if-wide err-or-empty).
+  (def- l-scan-dec ((s str) (i i64) (n i64) (acc i64) (digits i64) (prev-us bool)) -> (values i64 i64 str)
+    (if (fx>= i n)
+      (if prev-us
+        (values 0 0 "toml: trailing underscore in number")
+        (values i (if (fx<= digits 17) acc -1) ""))
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((d (fx- b 48)))
+             (l-scan-dec s (fx+ i 1) n
+               (if (fx< digits 17) (fx+ (fx* acc 10) d) 0)
+               (fx+ digits 1) nil)))
+          ((fx= b 95)
+           (if prev-us
+             (values 0 0 "toml: invalid underscore placement in number")
+             (l-scan-dec s (fx+ i 1) n acc digits t)))
+          (t
+           (if prev-us
+             (values 0 0 "toml: trailing underscore in number")
+             (values i (if (fx<= digits 17) acc -1) "")))))))
+
+  ;; Finishes a decimal integer or float starting at p1.
+  (def- parse-dec-tail ((s str) (start i64) (p i64) (p1 i64) (n i64) (neg bool)
+                        (fast-acc i64)) -> (values (? TomlVal) str i64)
     (let* ((b1 (if (fx< p1 n) (byte s p1) -1))
            (has-dot (fx= b1 46))
            (has-e0 (or (fx= b1 101) (fx= b1 69))))
       (if (and (not has-dot) (not has-e0))
         (cond
-          ((and (fx>= b1 0) (not (term-byte? b1)))
-           (values nil "toml: trailing characters after number" 0))
-          ((fx>= fast-acc 0)
-           (values (TInt (make-tomlint (if neg (fx- 0 fast-acc) fast-acc))) "" p1))
+          ((and (fx>= b1 0) (not (l-term? b1))) (values nil "toml: trailing characters after number" 0))
+          ((fx>= fast-acc 0) (values (TInt (make-tomlint (if neg (fx- 0 fast-acc) fast-acc))) "" p1))
           (t
-           (match (scan-int-radix-loop s p p1 10 neg 0 0 nil nil)
-             ((IntAccErr m) (values nil m 0))
-             ((IntAccOk hi lo _end)
-              (values (TInt (mag-to-tomlint neg hi lo)) "" p1)))))
-        (bind (p2 err2) (if has-dot (scan-dec-seg-loop s (fx+ p1 1) n nil nil) (values p1 ""))
+           (match (lx/scan-int-radix-loop s p p1 10 neg 0 0 nil nil)
+             ((lx/IntAccErr m) (values nil m 0))
+             ((lx/IntAccOk hi lo _end) (values (TInt (mag-to-tomlint neg hi lo)) "" p1)))))
+        (bind (p2 err2) (if has-dot (lx/scan-dec-seg-loop s (fx+ p1 1) n nil nil) (values p1 ""))
           (if (fx> (len err2) 0)
             (values nil err2 0)
             (let ((has-exp (and (fx< p2 n) (let ((eb (byte s p2))) (or (fx= eb 101) (fx= eb 69))))))
@@ -407,15 +490,15 @@
                                                     (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45))))
                                              (fx+ e1 1)
                                              e1)))
-                                  (scan-dec-seg-loop s e2 n nil nil))
+                                  (lx/scan-dec-seg-loop s e2 n nil nil))
                                 (values p2 ""))
                 (cond
                   ((fx> (len err3) 0) (values nil err3 0))
-                  ((and (fx< p3 n) (not (term-byte? (byte s p3))))
+                  ((and (fx< p3 n) (not (l-term? (byte s p3))))
                    (values nil "toml: trailing characters after number" 0))
                   (t
                    (let ((fs (if (fx= (byte s start) 43) (fx+ start 1) start)))
-                     (values (TFloat (f64 (strip-num-fast s fs p3))) "" p3)))))))))))
+                     (values (TFloat (f64 (lx/strip-num-fast s fs p3))) "" p3)))))))))))
 
   ;; Parses a TOML integer, float, or special float (inf/nan with optional +/- sign) starting at i.
   (def- parse-number ((s str) (i i64) (n i64)) -> (values (? TomlVal) str i64)
@@ -428,7 +511,7 @@
         (let ((bp (byte s p)))
           (cond
             ((and (fx>= bp 49) (fx<= bp 57))
-             (bind (p1 acc err) (scan-dec-fast s (fx+ p 1) n (fx- bp 48) 1 nil)
+             (bind (p1 acc err) (l-scan-dec s (fx+ p 1) n (fx- bp 48) 1 nil)
                (if (fx> (len err) 0)
                  (values nil err 0)
                  (parse-dec-tail s i p p1 n neg acc))))
@@ -441,14 +524,14 @@
                   (parse-prefixed-int s (fx+ p 2) n 8))
                  ((and (not has-sign) (fx< p1 n) (fx= (byte s p1) 98))
                   (parse-prefixed-int s (fx+ p 2) n 2))
-                 ((and (fx< p1 n) (let ((nb (byte s p1))) (or (digit? nb) (fx= nb 95))))
+                 ((and (fx< p1 n) (let ((nb (byte s p1))) (or (l-digit? nb) (fx= nb 95))))
                   (values nil "toml: leading zero in number" 0))
                  (t (parse-dec-tail s i p p1 n neg 0)))))
-            ((and (fx<= (fx+ p 3) n) (string-eq-at s p "inf")
-                  (or (fx= (fx+ p 3) n) (term-byte? (byte s (fx+ p 3)))))
+            ((and (fx<= (fx+ p 3) n) (fx= (bytes-u16-at s p) 28265) (fx= (byte s (fx+ p 2)) 102)
+                  (or (fx= (fx+ p 3) n) (l-term? (byte s (fx+ p 3)))))
              (values (TFloat (f64 (if neg "-inf" "inf"))) "" (fx+ p 3)))
-            ((and (fx<= (fx+ p 3) n) (string-eq-at s p "nan")
-                  (or (fx= (fx+ p 3) n) (term-byte? (byte s (fx+ p 3)))))
+            ((and (fx<= (fx+ p 3) n) (fx= (bytes-u16-at s p) 24942) (fx= (byte s (fx+ p 2)) 110)
+                  (or (fx= (fx+ p 3) n) (l-term? (byte s (fx+ p 3)))))
              (values (TFloat (f64 "nan")) "" (fx+ p 3)))
             (t (values nil "toml: invalid number literal" 0)))))))
 
@@ -457,15 +540,14 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Table ownership kinds: 0=implicit super-table, 1=explicit [table], 2=dotted-key table.
-  ;; Inline tables finalize immediately to NFrozen(TTable ...).
-  ;; Tables with <= 8 keys store entries only in pairs (zero HAMT allocation); > 8 keys promote to HAMT entries.
+  ;; Inline tables finalize directly to NVal(TTable ...).
+  ;; Tables with <= 16 keys store entries only in pairs (zero HAMT allocation); > 16 keys promote to HAMT entries.
   ;; When dirty is nil, ntab->tomlval converts pairs directly in one pass without HAMT lookups.
   (struct NTab (kind i64) (cnt i64) (dirty bool) (entries (? (map str Node))) (pairs (list (pair str Node))))
 
-  ;; Builder node: scalar/array TomlVal, frozen inline-table TomlVal, [[...]] AOT (reversed), or open NTab.
+  ;; Builder node: finalized TomlVal (scalar/array/frozen inline-table), [[...]] AOT (reversed), or open NTab.
   (data Node
-    (NScalar (val TomlVal))
-    (NFrozen (val TomlVal))
+    (NVal (val TomlVal))
     (NAot (elems (list NTab)))
     (NTable (tab NTab)))
 
@@ -473,7 +555,11 @@
   (def- empty-ntab ((kind i64)) -> NTab
     (make-ntab kind 0 nil nil nil))
 
-  ;; Linear lookup in a small (<= 8 entry) pair list.
+  ;; Selects the inline-table vs non-table error message when a table operation hits a finalized NVal.
+  (def- nval-err ((tv TomlVal) (t-msg str) (v-msg str)) -> str
+    (match tv ((TTable _) t-msg) (_ v-msg)))
+
+  ;; Linear lookup in a small pair list.
   (def- pairs-get ((ps (list (pair str Node))) (k str)) -> (? Node)
     (cond
       ((null ps) nil)
@@ -488,14 +574,14 @@
         ((has ents k) (get ents k))
         (t nil))))
 
-  ;; Populates a HAMT map from a small pair list upon crossing the 8-key threshold.
-  (def- pairs-to-map ((ps (list (pair str Node))) (acc (map str Node))) -> (map str Node)
+  ;; Populates an affine !map in-place from a pair list, returning the updated !map.
+  (def- pairs-to-umap ((ps (list (pair str Node))) (acc (!map str Node))) -> (!map str Node)
     (if (null ps)
       acc
       (let ((kv (car ps)))
-        (pairs-to-map (cdr ps) (put acc (car kv) (cdr kv))))))
+        (pairs-to-umap (cdr ps) (put acc (car kv) (cdr kv))))))
 
-  ;; Replaces the value for existing key k in a small (<= 8 entry) pair list preserving insertion order.
+  ;; Replaces the value for existing key k in a small pair list preserving insertion order.
   (def- pairs-replace ((ps (list (pair str Node))) (k str) (child Node)) -> (list (pair str Node))
     (if (null ps)
       nil
@@ -505,22 +591,22 @@
           (cons kv (pairs-replace (cdr ps) k child))))))
 
   ;; Inserts a brand-new key k with node child into tab while enforcing max-keys.
-  ;; Returns (values tab-or-nil err keys).
   (def- ntab-add-new ((tab NTab) (k str) (child Node) (keys i64) (max-keys i64)) -> (values (? NTab) str i64)
     (let ((keys1 (fx+ keys 1)))
       (if (fx> keys1 max-keys)
         (values nil "toml: key count exceeds max-keys limit" keys)
-        (let* ((cnt (ntab-cnt tab))
-               (cnt1 (fx+ cnt 1))
+        (let* ((cnt1 (fx+ (ntab-cnt tab) 1))
                (ps1 (cons (cons k child) (ntab-pairs tab)))
                (ents (ntab-entries tab)))
           (cond
             ((not (null ents))
              (values (make-ntab (ntab-kind tab) cnt1 (ntab-dirty tab) (put ents k child) ps1) "" keys1))
-            ((fx<= cnt1 24)
+            ((fx<= cnt1 16)
              (values (make-ntab (ntab-kind tab) cnt1 nil nil ps1) "" keys1))
             (t
-             (values (make-ntab (ntab-kind tab) cnt1 nil (pairs-to-map ps1 (make-map)) ps1) "" keys1)))))))
+             (let* (((m0 (!map str Node)) (make-map))
+                    ((m1 (!map str Node)) (pairs-to-umap ps1 m0)))
+               (values (make-ntab (ntab-kind tab) cnt1 nil m1 ps1) "" keys1))))))))
 
   ;; Replaces an existing key k in tab without changing insertion order or key count.
   (def- ntab-replace ((tab NTab) (k str) (child Node)) -> NTab
@@ -556,7 +642,6 @@
             (_ (values nil "toml: internal non-table on active path")))))))
 
   ;; Opens the last key k of a [..k] or [[..k]] header in tab at container depth d2.
-  ;; Returns (values root-or-nil cur-or-nil depth keys err).
   (def- open-leaf ((tab NTab) (k str) (d2 i64) (max-depth i64) (keys i64) (max-keys i64) (aot bool))
     -> (values (? NTab) (? NTab) i64 i64 str)
     (if (fx> d2 max-depth)
@@ -577,7 +662,8 @@
              (_ (values nil nil 0 0 "toml: cannot redefine non-array-of-tables with [[...]]"))))
           (t
            (match existing
-             ((NFrozen _) (values nil nil 0 0 "toml: cannot redefine table"))
+             ((NVal tv)
+              (values nil nil 0 0 (nval-err tv "toml: cannot redefine table" "toml: cannot redefine existing value as table")))
              ((NTable sub)
               (if (fx= (ntab-kind sub) 0)
                 (let ((opened (make-ntab 1 (ntab-cnt sub) (ntab-dirty sub) (ntab-entries sub) (ntab-pairs sub))))
@@ -608,7 +694,11 @@
                        (bind (tab2 err2 _) (ntab-add-new tab k (NTable sub2) 0 1000000000)
                          (if (null tab2) (values nil nil 0 0 err2) (values tab2 leaf ld keys2 ""))))))))
               (match existing
-                ((NFrozen _) (values nil nil 0 0 "toml: cannot extend inline table"))
+                ((NVal tv)
+                 (values nil nil 0 0
+                   (nval-err tv "toml: cannot extend inline table"
+                     (if aot "toml: cannot traverse non-table in array-of-tables header"
+                             "toml: cannot traverse non-table in table header"))))
                 ((NTable sub)
                  (let ((d2 (fx+ cur-depth 1)))
                    (if (fx> d2 max-depth)
@@ -629,7 +719,7 @@
                                          "toml: cannot traverse non-table in array-of-tables header"
                                          "toml: cannot traverse non-table in table header"))))))))))
 
-  ;; Inserts a single-segment key k = val directly into tab (fast path avoiding list/dotted traversal).
+  ;; Inserts a single-segment key k = val directly into tab while rejecting duplicates and enforcing max-keys.
   (def- insert-single ((tab NTab) (k str) (val Node) (keys i64) (max-keys i64)) -> (values (? NTab) str i64)
     (if (not (null (ntab-get tab k)))
       (values nil "toml: duplicate key" keys)
@@ -654,7 +744,8 @@
                       (bind (tab2 err2 _) (ntab-add-new tab k (NTable sub2) 0 1000000000)
                         (if (null tab2) (values nil err2 keys) (values tab2 "" keys2)))))))
               (match existing
-                ((NFrozen _) (values nil "toml: cannot mutate inline table" keys))
+                ((NVal tv)
+                 (values nil (nval-err tv "toml: cannot mutate inline table" "toml: cannot use dotted key through non-table value") keys))
                 ((NTable sub)
                  (let ((sk (ntab-kind sub)))
                    (cond
@@ -668,12 +759,12 @@
                      (t (values nil "toml: cannot redefine explicit table with dotted key" keys)))))
                 (_ (values nil "toml: cannot use dotted key through non-table value" keys)))))))))
 
-  ;; Converts clean table entries into insertion order, unwrapping scalar leaves without a recursive call.
+  ;; Converts clean table entries into insertion order, unwrapping NVal leaves without a recursive call.
   (def- pairs->tomlvals ((ps (list (pair str Node))) (acc (list (pair str TomlVal)))) -> (list (pair str TomlVal))
     (if (null ps)
       acc
       (let* ((kv (car ps)) (nd (cdr kv))
-             (v (match nd ((NScalar value) value) (_ (node->tomlval nd)))))
+             (v (match nd ((NVal value) value) (_ (node->tomlval nd)))))
         (pairs->tomlvals (cdr ps) (cons (cons (car kv) v) acc)))))
 
   ;; Converts dirty large-table entries in insertion order using the HAMT for updated values.
@@ -698,8 +789,7 @@
   ;; Converts a finished builder Node tree into its immutable public TomlVal representation.
   (def- node->tomlval ((nd Node)) -> TomlVal
     (match nd
-      ((NScalar v) v)
-      ((NFrozen v) v)
+      ((NVal v) v)
       ((NAot ts) (TArray (ntabs->tomlvals ts nil)))
       ((NTable tab) (ntab->tomlval tab))))
 
@@ -711,173 +801,226 @@
   (def- looks-like-date? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= (fx+ i 5) n)
          (fx= (byte s (fx+ i 4)) 45)
-         (digit? (byte s i))
-         (digit? (byte s (fx+ i 1)))
-         (digit? (byte s (fx+ i 2)))
-         (digit? (byte s (fx+ i 3)))))
+         (l-digit? (byte s i))
+         (l-digit? (byte s (fx+ i 1)))
+         (l-digit? (byte s (fx+ i 2)))
+         (l-digit? (byte s (fx+ i 3)))))
 
   ;; Returns t when s[i..] looks like HH:... (2 digits followed by ':').
   (def- looks-like-time? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= (fx+ i 3) n)
          (fx= (byte s (fx+ i 2)) 58)
-         (digit? (byte s i))
-         (digit? (byte s (fx+ i 1)))))
+         (l-digit? (byte s i))
+         (l-digit? (byte s (fx+ i 1)))))
 
-  ;; Parses elements of a TOML array directly into a frozen TomlVal list.
-  (def- parse-array-loop ((s str) (i i64) (n i64) (depth i64) (max-depth i64)
-                          (keys i64) (max-keys i64) (no-del? bool) (acc (list TomlVal)))
-    -> (values (? Node) str i64 i64)
-    (bind (p err) (skip-array-ws s i n)
-      (cond
-        ((fx> (len err) 0) (values nil err 0 keys))
-        ((fx>= p n) (values nil "toml: unterminated array" 0 keys))
-        ((fx= (byte s p) 93)
-         (values (NScalar (TArray (reverse acc))) "" (fx+ p 1) keys))
-        ((fx>= keys max-keys) (values nil "toml: array element count exceeds max-keys limit" 0 keys))
-        (t
-         (bind (elem err2 p2 keys2) (parse-value s p n depth max-depth (fx+ keys 1) max-keys no-del?)
-           (if (null elem)
-             (values nil err2 0 keys)
-             (let ((tv (node->tomlval elem)))
-               (bind (p3 err3) (skip-array-ws s p2 n)
+  ;; Parses elements of a TOML array directly into a TomlVal list with inline delimiter fast paths.
+  (def- parse-array-loop ((s str) (i i64) (n i64) (depth i64) (md i64) (keys i64) (max-keys i64)
+                          (acc (list TomlVal))) -> (values (? TomlVal) str i64 i64)
+    (let* ((i1 (if (and (fx< i n) (fx= (byte s i) 32)) (fx+ i 1) i))
+           (fast? (and (fx< i1 n) (let ((b (byte s i1))) (and (fx> b 32) (not (fx= b 35)))))))
+      (bind (p err) (if fast? (values i1 "") (lx/skip-array-ws s i1 n))
+        (cond
+          ((fx> (len err) 0) (values nil err 0 keys))
+          ((fx>= p n) (values nil "toml: unterminated array" 0 keys))
+          ((fx= (byte s p) 93)
+           (values (TArray (reverse acc)) "" (fx+ p 1) keys))
+          ((fx>= keys max-keys) (values nil "toml: array element count exceeds max-keys limit" 0 keys))
+          (t
+           (bind (tv err2 p2 keys2) (parse-value s p n depth md (fx+ keys 1) max-keys)
+             (if (null tv)
+               (values nil err2 0 keys)
+               (let ((b2 (if (fx< p2 n) (byte s p2) -1)))
                  (cond
-                   ((fx> (len err3) 0) (values nil err3 0 keys2))
-                   ((fx>= p3 n) (values nil "toml: unterminated array" 0 keys2))
-                   ((fx= (byte s p3) 93)
-                    (values (NScalar (TArray (reverse (cons tv acc)))) "" (fx+ p3 1) keys2))
-                   ((fx= (byte s p3) 44)
-                    (parse-array-loop s (fx+ p3 1) n depth max-depth keys2 max-keys no-del? (cons tv acc)))
-                   (t (values nil "toml: expected ',' or ']' in array" 0 keys2)))))))))))
+                   ((fx= b2 44) (parse-array-loop s (fx+ p2 1) n depth md keys2 max-keys (cons tv acc)))
+                   ((fx= b2 93) (values (TArray (reverse (cons tv acc))) "" (fx+ p2 1) keys2))
+                   (t
+                    (bind (p3 err3) (lx/skip-array-ws s p2 n)
+                      (cond
+                        ((fx> (len err3) 0) (values nil err3 0 keys2))
+                        ((fx>= p3 n) (values nil "toml: unterminated array" 0 keys2))
+                        ((fx= (byte s p3) 93) (values (TArray (reverse (cons tv acc))) "" (fx+ p3 1) keys2))
+                        ((fx= (byte s p3) 44) (parse-array-loop s (fx+ p3 1) n depth md keys2 max-keys (cons tv acc)))
+                        (t (values nil "toml: expected ',' or ']' in array" 0 keys2))))))))))))))
 
   ;; Parses dotted key continuation after the first key segment k1 and '.' at dot-pos.
   (def- parse-key-tail ((s str) (dot-pos i64) (n i64) (depth-lim i64) (k1 str) (no-del? bool))
     -> (values bool (list str) str i64)
     (if (fx< depth-lim 2)
       (values nil nil "toml: key path exceeds max-depth limit" 0)
-      (bind (ok rest err end) (parse-key s (skip-ws s (fx+ dot-pos 1) n) n (fx- depth-lim 1) no-del?)
+      (bind (ok rest err end) (lx/parse-key s (l-skip-ws s (fx+ dot-pos 1) n) n (fx- depth-lim 1) no-del?)
         (if (not ok) (values nil nil err 0) (values t (cons k1 rest) "" end)))))
 
-  ;; Parses key-value pairs inside a TOML 1.0 inline table, finalizing directly to NFrozen(TTable ...).
-  (def- parse-inline-table-loop ((s str) (i i64) (n i64) (depth i64) (max-depth i64)
-                                 (keys i64) (max-keys i64) (no-del? bool) (tab NTab) (first? bool))
-    -> (values (? Node) str i64 i64)
-    (let ((p (skip-ws s i n)))
+  ;; Checks whether key k already exists in a small reversed TomlVal entry list.
+  (def- kvs-has-key? ((kvs (list (pair str TomlVal))) (k str)) -> bool
+    (cond
+      ((null kvs) nil)
+      ((equal (car (car kvs)) k) t)
+      (t (kvs-has-key? (cdr kvs) k))))
+
+  ;; Converts reversed TomlVal entry pairs into a builder Node pair list (preserving newest-first order).
+  (def- kvs->node-pairs ((kvs (list (pair str TomlVal))) (acc (list (pair str Node)))) -> (list (pair str Node))
+    (if (null kvs)
+      (reverse acc)
+      (let ((kv (car kvs)))
+        (kvs->node-pairs (cdr kvs) (cons (cons (car kv) (NVal (cdr kv))) acc)))))
+
+  ;; Promotes a small inline-table entry list (<= 12 entries) into an NTab when dotted keys or > 12 entries occur.
+  (def- kvs->ntab ((kvs (list (pair str TomlVal))) (cnt i64)) -> NTab
+    (if (fx= cnt 0)
+      (empty-ntab 1)
+      (make-ntab 1 cnt nil nil (kvs->node-pairs kvs nil))))
+
+  ;; Advances past ',' or closes '}' after one inline-table entry (flat fast path or NTab fallback).
+  (def- finish-inline-entry ((s str) (p4 i64) (n i64) (depth i64) (md i64) (keys3 i64) (max-keys i64)
+                             (kvs (list (pair str TomlVal))) (cnt i64) (tab (? NTab)))
+    -> (values (? TomlVal) str i64 i64)
+    (let ((p5 (if (and (fx< p4 n) (fx= (byte s p4) 44)) p4 (l-skip-ws s p4 n))))
+      (if (fx>= p5 n)
+        (values nil "toml: unterminated inline table" 0 keys3)
+        (let ((sep (byte s p5)))
+          (cond
+            ((fx= sep 44)
+             (parse-inline-table-loop s (fx+ p5 1) n depth md keys3 max-keys kvs cnt tab nil))
+            ((fx= sep 125)
+             (values (if (null tab) (TTable (reverse kvs)) (ntab->tomlval tab)) "" (fx+ p5 1) keys3))
+            ((or (fx= sep 10) (fx= sep 13))
+             (values nil "toml: newline not allowed in inline table" 0 keys3))
+            (t (values nil "toml: expected ',' or '}' in inline table" 0 keys3)))))))
+
+  ;; Unified inline-table parser: flat list fast path for <= 12 simple keys, promoting to NTab on dotted keys or > 12.
+  (def- parse-inline-table-loop ((s str) (i i64) (n i64) (depth i64) (md i64) (keys i64) (max-keys i64)
+                                 (kvs (list (pair str TomlVal))) (cnt i64) (tab (? NTab)) (first? bool))
+    -> (values (? TomlVal) str i64 i64)
+    (let ((p (l-skip-ws s i n)))
       (if (fx>= p n)
         (values nil "toml: unterminated inline table" 0 keys)
         (let ((b (byte s p)))
           (cond
             ((fx= b 125)
              (if first?
-               (values (NFrozen (ntab->tomlval tab)) "" (fx+ p 1) keys)
+               (values (if (null tab) (TTable nil) (ntab->tomlval tab)) "" (fx+ p 1) keys)
                (values nil "toml: trailing comma not allowed in inline table" 0 keys)))
             ((or (fx= b 10) (fx= b 13))
              (values nil "toml: newline not allowed in inline table" 0 keys))
             (t
-             (let ((rem-depth (fx+ (fx- max-depth depth) 1)))
+             (let ((rem-depth (fx+ (fx- (fxshr md 1) depth) 1))
+                   (no-del? (fx= (fxand md 1) 1)))
                (if (fx< rem-depth 1)
                  (values nil "toml: key path exceeds max-depth limit" 0 keys)
-                 (bind (ok k1 p1) (parse-simple-key s p n no-del?)
+                 (bind (ok k1 p1) (l-parse-simple-key s p n no-del?)
                    (if (not ok)
                      (values nil k1 0 keys)
-                     (let ((p2 (skip-ws s p1 n)))
-                       (cond
-                         ((and (fx< p2 n) (fx= (byte s p2) 61))
-                          (let ((p3 (skip-ws s (fx+ p2 1) n)))
-                            (bind (vnode verr p4 keys2) (parse-value s p3 n depth max-depth keys max-keys no-del?)
-                              (if (null vnode)
-                                (values nil verr 0 keys)
-                                (bind (tab2 terr keys3) (insert-single tab k1 vnode keys2 max-keys)
+                     (let ((p3 (skip-eq-val s p1 n)))
+                       (if (fx>= p3 0)
+                         (bind (tv verr p4 keys2) (parse-value s p3 n depth md keys max-keys)
+                           (cond
+                             ((null tv) (values nil verr 0 keys))
+                             ((and (null tab) (fx< cnt 12))
+                              (cond
+                                ((kvs-has-key? kvs k1) (values nil "toml: duplicate key" 0 keys))
+                                ((fx>= keys2 max-keys) (values nil "toml: key count exceeds max-keys limit" 0 keys))
+                                (t (finish-inline-entry s p4 n depth md (fx+ keys2 1) max-keys
+                                                        (cons (cons k1 tv) kvs) (fx+ cnt 1) nil))))
+                             (t
+                              (let ((t0 (if (null tab) (kvs->ntab kvs cnt) tab)))
+                                (bind (tab2 terr keys3) (insert-single t0 k1 (NVal tv) keys2 max-keys)
                                   (if (null tab2)
                                     (values nil terr 0 keys)
-                                    (finish-inline-entry s p4 n depth max-depth keys3 max-keys no-del? tab2)))))))
-                         ((and (fx< p2 n) (fx= (byte s p2) 46))
-                          (bind (dok kpath derr dp1) (parse-key-tail s p2 n rem-depth k1 no-del?)
-                            (if (not dok)
-                              (values nil derr 0 keys)
-                              (let ((dp2 (skip-ws s dp1 n)))
-                                (if (or (fx>= dp2 n) (not (fx= (byte s dp2) 61)))
-                                  (values nil "toml: expected '=' in inline table" 0 keys)
-                                  (let ((p3 (skip-ws s (fx+ dp2 1) n))
-                                        (vdepth (fx+ depth (fx- (len kpath) 1))))
-                                    (bind (vnode verr p4 keys2) (parse-value s p3 n vdepth max-depth keys max-keys no-del?)
-                                      (if (null vnode)
-                                        (values nil verr 0 keys)
-                                        (bind (tab2 terr keys3) (insert-dotted tab kpath vnode keys2 max-keys)
-                                          (if (null tab2)
-                                            (values nil terr 0 keys)
-                                            (finish-inline-entry s p4 n depth max-depth keys3 max-keys no-del? tab2)))))))))))
-                         (t (values nil "toml: expected '=' in inline table" 0 keys))))))))))))))
-
-  ;; Advances past ',' or closes '}' after one inline-table entry.
-  (def- finish-inline-entry ((s str) (p4 i64) (n i64) (depth i64) (max-depth i64)
-                             (keys3 i64) (max-keys i64) (no-del? bool) (tab2 NTab)) -> (values (? Node) str i64 i64)
-    (let ((p5 (skip-ws s p4 n)))
-      (if (fx>= p5 n)
-        (values nil "toml: unterminated inline table" 0 keys3)
-        (let ((sep (byte s p5)))
-          (cond
-            ((fx= sep 125) (values (NFrozen (ntab->tomlval tab2)) "" (fx+ p5 1) keys3))
-            ((fx= sep 44) (parse-inline-table-loop s (fx+ p5 1) n depth max-depth keys3 max-keys no-del? tab2 nil))
-            ((or (fx= sep 10) (fx= sep 13)) (values nil "toml: newline not allowed in inline table" 0 keys3))
-            (t (values nil "toml: expected ',' or '}' in inline table" 0 keys3)))))))
+                                    (finish-inline-entry s p4 n depth md keys3 max-keys nil 0 tab2)))))))
+                         (let ((p2 (fx- -1 p3)))
+                           (if (and (fx< p2 n) (fx= (byte s p2) 46))
+                             (bind (dok kpath derr dp1) (parse-key-tail s p2 n rem-depth k1 no-del?)
+                               (if (not dok)
+                                 (values nil derr 0 keys)
+                                 (let ((dp2 (l-skip-ws s dp1 n)))
+                                   (if (or (fx>= dp2 n) (not (fx= (byte s dp2) 61)))
+                                     (values nil "toml: expected '=' in inline table" 0 keys)
+                                     (let ((vp (l-skip-ws s (fx+ dp2 1) n))
+                                           (vdepth (fx+ depth (fx- (len kpath) 1)))
+                                           (t0 (if (null tab) (kvs->ntab kvs cnt) tab)))
+                                       (bind (tv verr p4 keys2) (parse-value s vp n vdepth md keys max-keys)
+                                         (if (null tv)
+                                           (values nil verr 0 keys)
+                                           (bind (tab2 terr keys3) (insert-dotted t0 kpath (NVal tv) keys2 max-keys)
+                                             (if (null tab2)
+                                               (values nil terr 0 keys)
+                                               (finish-inline-entry s p4 n depth md keys3 max-keys nil 0 tab2))))))))))
+                             (values nil "toml: expected '=' in inline table" 0 keys)))))))))))))))
 
   ;; Returns t when s[i..i+3) is three quote bytes q, opening a multi-line string.
   (def- triple-quote? ((s str) (i i64) (n i64) (q i64)) -> bool
     (and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) q) (fx= (byte s (fx+ i 2)) q)))
 
-  ;; Parses any TOML v1.0.0 value starting at byte offset i with enforced depth and key limits.
-  (def- parse-value ((s str) (i i64) (n i64) (depth i64) (max-depth i64)
-                     (keys i64) (max-keys i64) (no-del? bool)) -> (values (? Node) str i64 i64)
+  ;; Parses any TOML v1.0.0 value starting at byte offset i (packed md = max-depth*2 | no-del?, jump-table dispatch).
+  (def- parse-value ((s str) (i i64) (n i64) (depth i64) (md i64) (keys i64) (max-keys i64)) -> (values (? TomlVal) str i64 i64)
     (if (fx>= i n)
       (values nil "toml: expected value" 0 keys)
       (let ((b (byte s i)))
-        (cond
-          ((fx= b 34)
-           (bind (ok v p) (if (triple-quote? s i n 34) (parse-ml-basic-str s i n no-del?) (parse-basic-str s i n no-del?))
-             (if ok (values (NScalar (TStr v)) "" p keys) (values nil v 0 keys))))
-          ((fx= b 39)
-           (bind (ok v p) (if (triple-quote? s i n 39) (parse-ml-literal-str s i n) (parse-literal-str s i n))
-             (if ok (values (NScalar (TStr v)) "" p keys) (values nil v 0 keys))))
-          ((fx= b 91)
-           (if (fx> (fx+ depth 1) max-depth)
+        (case b
+          (34
+           (let ((no-del? (fx= (fxand md 1) 1)))
+             (if (and no-del? (not (triple-quote? s i n 34)))
+               (let* ((st (fx+ i 1))
+                      (j (bytes-find-json-special s st n)))
+                 (if (and (fx< j n) (fx= (byte s j) 34))
+                   (values (TStr (sub s st j)) "" (fx+ j 1) keys)
+                   (bind (ok v p) (lx/parse-basic-str s i n t)
+                     (if ok (values (TStr v) "" p keys) (values nil v 0 keys)))))
+               (bind (ok v p) (if (triple-quote? s i n 34) (lx/parse-ml-basic-str s i n no-del?) (lx/parse-basic-str s i n no-del?))
+                 (if ok (values (TStr v) "" p keys) (values nil v 0 keys))))))
+          (39
+           (bind (ok v p) (if (triple-quote? s i n 39) (lx/parse-ml-literal-str s i n) (lx/parse-literal-str s i n))
+             (if ok (values (TStr v) "" p keys) (values nil v 0 keys))))
+          (91
+           (if (fx> (fx+ depth 1) (fxshr md 1))
              (values nil "toml: nesting exceeds max-depth limit" 0 keys)
-             (parse-array-loop s (fx+ i 1) n (fx+ depth 1) max-depth keys max-keys no-del? nil)))
-          ((fx= b 123)
-           (if (fx> (fx+ depth 1) max-depth)
+             (parse-array-loop s (fx+ i 1) n (fx+ depth 1) md keys max-keys nil)))
+          (123
+           (if (fx> (fx+ depth 1) (fxshr md 1))
              (values nil "toml: nesting exceeds max-depth limit" 0 keys)
-             (parse-inline-table-loop s (fx+ i 1) n (fx+ depth 1) max-depth keys max-keys no-del? (empty-ntab 1) t)))
-          ((fx= b 116)
-           (if (and (fx<= (fx+ i 4) n) (string-eq-at s i "true")
-                    (or (fx= (fx+ i 4) n) (term-byte? (byte s (fx+ i 4)))))
-             (values (NScalar (TBool t)) "" (fx+ i 4) keys)
+             (parse-inline-table-loop s (fx+ i 1) n (fx+ depth 1) md keys max-keys nil 0 nil t)))
+          (116
+           (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1702195828)
+                    (or (fx= (fx+ i 4) n) (l-term? (byte s (fx+ i 4)))))
+             (values (TBool t) "" (fx+ i 4) keys)
              (values nil "toml: invalid value" 0 keys)))
-          ((fx= b 102)
-           (if (and (fx<= (fx+ i 5) n) (string-eq-at s i "false")
-                    (or (fx= (fx+ i 5) n) (term-byte? (byte s (fx+ i 5)))))
-             (values (NScalar (TBool nil)) "" (fx+ i 5) keys)
+          (102
+           (if (and (fx<= (fx+ i 5) n) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101)
+                    (or (fx= (fx+ i 5) n) (l-term? (byte s (fx+ i 5)))))
+             (values (TBool nil) "" (fx+ i 5) keys)
              (values nil "toml: invalid value" 0 keys)))
-          ((and (fx>= b 48) (fx<= b 57))
-           (cond
-             ((looks-like-date? s i n)
-              (bind (dt err p) (parse-date-or-datetime s i n)
-                (if (null dt) (values nil err 0 keys) (values (NScalar (TDateTime dt)) "" p keys))))
-             ((looks-like-time? s i n)
-              (bind (dt err p) (parse-local-time s i n)
-                (if (null dt) (values nil err 0 keys) (values (NScalar (TDateTime dt)) "" p keys))))
-             (t
-              (bind (v err p) (parse-number s i n)
-                (if (null v) (values nil err 0 keys) (values (NScalar v) "" p keys))))))
-          ((or (fx= b 43) (fx= b 45) (fx= b 105) (fx= b 110))
+          ((48 49 50 51 52 53 54 55 56 57)
+            (cond
+              ((or (fx>= (fx+ i 1) n) (l-term? (byte s (fx+ i 1))))
+               (values (TInt (make-tomlint (fx- b 48))) "" (fx+ i 1) keys))
+              ((looks-like-date? s i n)
+               (bind (dt err p) (parse-date-or-datetime s i n)
+                 (if (null dt) (values nil err 0 keys) (values (TDateTime dt) "" p keys))))
+              ((looks-like-time? s i n)
+               (bind (dt err p) (parse-local-time s i n)
+                 (if (null dt) (values nil err 0 keys) (values (TDateTime dt) "" p keys))))
+              ((fx= b 48)
+               (bind (v err p) (parse-number s i n)
+                 (if (null v) (values nil err 0 keys) (values v "" p keys))))
+              (t
+               (bind (p1 acc err) (l-scan-dec s (fx+ i 1) n (fx- b 48) 1 nil)
+                 (cond
+                   ((fx> (len err) 0) (values nil err 0 keys))
+                   ((and (fx>= acc 0) (or (fx>= p1 n) (l-term? (byte s p1))))
+                    (values (TInt (make-tomlint acc)) "" p1 keys))
+                   (t
+                    (bind (v err2 p2) (parse-dec-tail s i i p1 n nil acc)
+                      (if (null v) (values nil err2 0 keys) (values v "" p2 keys)))))))))
+          ((43 45 105 110)
            (bind (v err p) (parse-number s i n)
-             (if (null v) (values nil err 0 keys) (values (NScalar v) "" p keys))))
-          (t (values nil "toml: invalid value" 0 keys))))))
+             (if (null v) (values nil err 0 keys) (values v "" p keys))))
+          (else (values nil "toml: invalid value" 0 keys))))))
 
   ;; Consumes trailing horizontal whitespace, optional comment, and end-of-line or EOF after a statement.
-  ;; Returns (values next-pos err-or-empty).
   (def- expect-eol ((s str) (i i64) (n i64)) -> (values i64 str)
     (if (and (fx< i n) (fx= (byte s i) 10))
       (values (fx+ i 1) "")
-      (let ((p (skip-ws s i n)))
+      (let ((p (l-skip-ws s i n)))
         (if (fx>= p n)
           (values p "")
           (let ((b (byte s p)))
@@ -888,7 +1031,7 @@
                  (values (fx+ p 2) "")
                  (values 0 "toml: bare carriage return is not allowed")))
               ((fx= b 35)
-               (bind (p2 err) (skip-comment-body s (fx+ p 1) n)
+               (bind (p2 err) (lx/skip-comment-body s (fx+ p 1) n)
                  (cond
                    ((fx> (len err) 0) (values 0 err))
                    ((fx>= p2 n) (values p2 ""))
@@ -898,46 +1041,114 @@
                    (t (values 0 "toml: bare carriage return is not allowed")))))
               (t (values 0 "toml: expected newline or comment after statement"))))))))
 
-  ;; Parses a [table] or [[array-of-tables]] header at p and continues parse-doc-loop.
-  (def- parse-doc-header ((s str) (p i64) (n i64) (max-depth i64) (max-keys i64) (no-del? bool)
-                          (root NTab) (hdr-path (list str)) (cur NTab) (keys i64)) -> (res/Result TomlVal str)
+  ;; Flushes active cur (and any cached sibling parent when par-cnt >= 0, freezing par-map zero-copy) back into root.
+  (def- flush-all ((root NTab) (hdr-path (list str)) (par-key str) (par-cnt i64)
+                   (par-pairs (list (pair str Node))) (par-leaf str) (par-map (!map str Node)) (cur NTab))
+    -> (values (? NTab) str)
+    (if (fx< par-cnt 0)
+      (flush-cur-at root hdr-path cur)
+      (let* ((ps1 (cons (cons par-leaf (NTable cur)) par-pairs))
+             (ents (if (fx> par-cnt 16) (put par-map par-leaf (NTable cur)) nil))
+             (ptab (make-ntab 0 (fx+ par-cnt 1) nil ents ps1)))
+        (bind (root2 err _) (ntab-add-new root par-key (NTable ptab) 0 1000000000)
+          (values root2 err)))))
+
+  ;; Opens general header path hpath directly on flushed root1 and resumes parse-doc-loop.
+  (def- open-from-root ((s str) (next-i i64) (n i64) (md i64) (max-keys i64) (root1 NTab)
+                        (hpath (list str)) (keys i64) (is-aot bool)) -> (res/Result TomlVal str)
+    (bind (root2 cur2 depth2 keys2 oerr) (open-table-cur root1 hpath 0 (fxshr md 1) keys max-keys is-aot)
+      (if (or (null root2) (null cur2))
+        (res/Err oerr)
+        (let (((pm0 (!map str Node)) (make-map)))
+          (parse-doc-loop s next-i n md max-keys root2 hpath depth2 "" -1 nil "" pm0 cur2 keys2)))))
+
+  ;; Cold general header parser handling 1-segment, 3+-segment, [[aot]], and header error paths.
+  (def- parse-hdr-slow ((s str) (p1 i64) (n i64) (is-aot bool) (md i64) (max-keys i64)
+                        (root NTab) (hdr-path (list str)) (par-key str) (par-cnt i64)
+                        (par-pairs (list (pair str Node))) (par-leaf str) (par-map (!map str Node))
+                        (cur NTab) (keys i64)) -> (res/Result TomlVal str)
+    (bind (ok hpath herr p2) (lx/parse-key s p1 n (fxshr md 1) (fx= (fxand md 1) 1))
+      (if (not ok)
+        (res/Err herr)
+        (let ((p3 (l-skip-ws s p2 n)))
+          (cond
+            ((and is-aot (or (fx>= (fx+ p3 1) n) (not (fx= (byte s p3) 93)) (not (fx= (byte s (fx+ p3 1)) 93))))
+             (res/Err "toml: expected ']]' to close array-of-tables header"))
+            ((or (fx>= p3 n) (not (fx= (byte s p3) 93)))
+             (res/Err "toml: expected ']' to close table header"))
+            (t
+             (bind (next-i eerr) (expect-eol s (fx+ p3 (if is-aot 2 1)) n)
+               (if (fx> (len eerr) 0)
+                 (res/Err eerr)
+                 (bind (root1 ferr) (flush-all root hdr-path par-key par-cnt par-pairs par-leaf par-map cur)
+                   (if (null root1) (res/Err ferr) (open-from-root s next-i n md max-keys root1 hpath keys is-aot)))))))))))
+
+  ;; Fast-path handler for 2-segment [k1.k2] table headers using the unboxed affine !map sibling parent cache.
+  (def- open-hdr-pair ((s str) (next-i i64) (n i64) (md i64) (max-keys i64) (root NTab) (hdr-path (list str))
+                       (par-key str) (par-cnt i64) (par-pairs (list (pair str Node))) (par-leaf str)
+                       (par-map (!map str Node)) (cur NTab) (keys i64) (k1 str) (k2 str)) -> (res/Result TomlVal str)
+    (if (and (fx>= par-cnt 0) (equal k1 par-key))
+      (let* ((cnt1 (fx+ par-cnt 1))
+             (ps1 (cons (cons par-leaf (NTable cur)) par-pairs))
+             ((pm1 (!map str Node))
+              (cond
+                ((fx> par-cnt 16) (put par-map par-leaf (NTable cur)))
+                ((fx> cnt1 16) (pairs-to-umap ps1 par-map))
+                (t par-map)))
+             (dup? (if (fx> cnt1 16) (has pm1 k2) (not (null (pairs-get ps1 k2))))))
+        (cond
+          (dup? (res/Err "toml: cannot redefine table"))
+          ((fx>= keys max-keys) (res/Err "toml: key count exceeds max-keys limit"))
+          (t (parse-doc-loop s next-i n md max-keys root nil 2 k1 cnt1 ps1 k2 pm1 (empty-ntab 1) (fx+ keys 1)))))
+      (bind (root1 ferr)
+        (flush-all root hdr-path par-key par-cnt par-pairs par-leaf par-map cur)
+        (cond
+          ((null root1) (res/Err ferr))
+          ((and (fx>= (fxshr md 1) 2) (fx<= (fx+ keys 2) max-keys) (null (ntab-get root1 k1)))
+           (let (((pm0 (!map str Node)) (make-map)))
+             (parse-doc-loop s next-i n md max-keys root1 nil 2 k1 0 nil k2 pm0 (empty-ntab 1) (fx+ keys 2))))
+          (t
+           (open-from-root s next-i n md max-keys root1 (list k1 k2) keys nil))))))
+
+  ;; Parses a [table] or [[array-of-tables]] header at p with zero-list fast path for 2-segment [k1.k2] headers.
+  (def- parse-doc-header ((s str) (p i64) (n i64) (md i64) (max-keys i64) (root NTab) (hdr-path (list str))
+                          (par-key str) (par-cnt i64) (par-pairs (list (pair str Node))) (par-leaf str)
+                          (par-map (!map str Node)) (cur NTab) (keys i64)) -> (res/Result TomlVal str)
     (let* ((is-aot (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 91)))
-           (p1 (skip-ws s (fx+ p (if is-aot 2 1)) n)))
-      (bind (ok hpath herr p2) (parse-key s p1 n max-depth no-del?)
-        (if (not ok)
-          (res/Err herr)
-          (let ((p3 (skip-ws s p2 n)))
-            (cond
-              ((and is-aot (or (fx>= (fx+ p3 1) n) (not (fx= (byte s p3) 93)) (not (fx= (byte s (fx+ p3 1)) 93))))
-               (res/Err "toml: expected ']]' to close array-of-tables header"))
-              ((or (fx>= p3 n) (not (fx= (byte s p3) 93)))
-               (res/Err "toml: expected ']' to close table header"))
-              (t
-               (bind (next-i eerr) (expect-eol s (fx+ p3 (if is-aot 2 1)) n)
-                 (if (fx> (len eerr) 0)
-                   (res/Err eerr)
-                   (bind (root1 ferr) (flush-cur-at root hdr-path cur)
-                     (if (null root1)
-                       (res/Err ferr)
-                       (bind (root2 cur2 depth2 keys2 oerr) (open-table-cur root1 hpath 0 max-depth keys max-keys is-aot)
-                         (if (or (null root2) (null cur2))
-                           (res/Err oerr)
-                           (parse-doc-loop s next-i n max-depth max-keys no-del? root2 hpath depth2 cur2 keys2))))))))))))))
+           (p1 (l-skip-ws s (fx+ p (if is-aot 2 1)) n))
+           (no-del? (fx= (fxand md 1) 1)))
+      (if (and (not is-aot) (fx>= (fxshr md 1) 2))
+        (bind (ok1 k1 kp1) (l-parse-simple-key s p1 n no-del?)
+          (let ((p2 (if ok1 (l-skip-ws s kp1 n) n)))
+            (if (and ok1 (fx< p2 n) (fx= (byte s p2) 46))
+              (bind (ok2 k2 kp2) (l-parse-simple-key s (l-skip-ws s (fx+ p2 1) n) n no-del?)
+                (let ((p3 (if ok2 (l-skip-ws s kp2 n) n)))
+                  (if (and ok2 (fx< p3 n) (fx= (byte s p3) 93))
+                    (bind (next-i eerr) (expect-eol s (fx+ p3 1) n)
+                      (if (fx> (len eerr) 0)
+                        (res/Err eerr)
+                        (open-hdr-pair s next-i n md max-keys root hdr-path
+                                       par-key par-cnt par-pairs par-leaf par-map cur keys k1 k2)))
+                    (parse-hdr-slow s p1 n nil md max-keys root hdr-path
+                                    par-key par-cnt par-pairs par-leaf par-map cur keys))))
+              (parse-hdr-slow s p1 n nil md max-keys root hdr-path
+                              par-key par-cnt par-pairs par-leaf par-map cur keys))))
+        (parse-hdr-slow s p1 n is-aot md max-keys root hdr-path
+                        par-key par-cnt par-pairs par-leaf par-map cur keys))))
 
   ;; Inserts a 2-segment dotted key k1.k2 = val directly into tab without allocating a key-path list.
   (def- insert-pair ((tab NTab) (k1 str) (k2 str) (val Node) (keys i64) (max-keys i64)) -> (values (? NTab) str i64)
     (let ((existing (ntab-get tab k1)))
       (if (null existing)
-        (let ((keys1 (fx+ keys 1)))
-          (if (fx> keys1 max-keys)
+        (let ((keys2 (fx+ keys 2)))
+          (if (fx> keys2 max-keys)
             (values nil "toml: key count exceeds max-keys limit" keys)
-            (bind (sub2 err keys2) (ntab-add-new (empty-ntab 2) k2 val keys1 max-keys)
-              (if (null sub2)
-                (values nil err keys)
-                (bind (tab2 err2 _) (ntab-add-new tab k1 (NTable sub2) 0 1000000000)
-                  (if (null tab2) (values nil err2 keys) (values tab2 "" keys2)))))))
+            (let ((sub2 (make-ntab 2 1 nil nil (list (cons k2 val)))))
+              (bind (tab2 err2 _) (ntab-add-new tab k1 (NTable sub2) 0 1000000000)
+                (if (null tab2) (values nil err2 keys) (values tab2 "" keys2))))))
         (match existing
-          ((NFrozen _) (values nil "toml: cannot mutate inline table" keys))
+          ((NVal tv)
+           (values nil (nval-err tv "toml: cannot mutate inline table" "toml: cannot use dotted key through non-table value") keys))
           ((NTable sub)
            (let ((sk (ntab-kind sub)))
              (cond
@@ -951,103 +1162,118 @@
                (t (values nil "toml: cannot redefine explicit table with dotted key" keys)))))
           (_ (values nil "toml: cannot use dotted key through non-table value" keys))))))
 
+  ;; Skips horizontal whitespace around '=' starting at p1: returns value offset >= 0 on '=', else -(p2 + 1).
+  (def- skip-eq-val ((s str) (p1 i64) (n i64)) -> i64
+    (let ((w (if (fx<= (fx+ p1 4) n) (bytes-u32-at s p1) 0)))
+      (if (and (fx= (fxand w 16777215) 2112800) (fx> (fxshr w 24) 32))
+        (fx+ p1 3)
+        (let ((p2 (l-skip-ws s p1 n)))
+          (if (and (fx< p2 n) (fx= (byte s p2) 61))
+            (l-skip-ws s (fx+ p2 1) n)
+            (fx- 0 (fx+ p2 1)))))))
+
   ;; Parses a dotted key = value statement starting after k1 and '.' at dot-pos (fast path for 2-segment k1.k2 = val).
-  (def- parse-doc-dotted ((s str) (dot-pos i64) (n i64) (max-depth i64) (max-keys i64) (no-del? bool)
-                          (root NTab) (hdr-path (list str)) (hdr-depth i64) (cur NTab) (keys i64)
-                          (k1 str) (rem-depth i64)) -> (res/Result TomlVal str)
+  (def- parse-doc-dotted ((s str) (dot-pos i64) (n i64) (md i64) (max-keys i64) (root NTab) (hdr-path (list str))
+                          (hdr-depth i64) (par-key str) (par-cnt i64) (par-pairs (list (pair str Node))) (par-leaf str)
+                          (par-map (!map str Node)) (cur NTab) (keys i64) (k1 str) (rem-depth i64)) -> (res/Result TomlVal str)
     (if (fx< rem-depth 2)
       (res/Err "toml: key path exceeds max-depth limit")
-      (bind (ok2 k2 kp2)
-        (parse-simple-key s (skip-ws s (fx+ dot-pos 1) n) n no-del?)
-        (if (not ok2)
-          (res/Err k2)
-          (let ((p2 (skip-ws s kp2 n)))
-            (cond
-              ((and (fx< p2 n) (fx= (byte s p2) 61))
-               (let ((p3 (skip-ws s (fx+ p2 1) n)))
-                 (bind (vnode verr p4 keys2) (parse-value s p3 n (fx+ hdr-depth 1) max-depth keys max-keys no-del?)
-                   (if (null vnode)
-                     (res/Err verr)
-                     (bind (next-i eerr) (expect-eol s p4 n)
-                       (if (fx> (len eerr) 0)
-                         (res/Err eerr)
-                         (bind (cur2 terr keys3) (insert-pair cur k1 k2 vnode keys2 max-keys)
-                           (if (null cur2)
-                             (res/Err terr)
-                             (parse-doc-loop s next-i n max-depth max-keys no-del?
-                                             root hdr-path hdr-depth cur2 keys3)))))))))
-              ((and (fx< p2 n) (fx= (byte s p2) 46))
-               (bind (dok rest derr p1) (parse-key-tail s p2 n (fx- rem-depth 1) k2 no-del?)
-                 (if (not dok)
-                   (res/Err derr)
-                   (let ((ep (skip-ws s p1 n))
-                         (kpath (cons k1 rest)))
-                     (if (or (fx>= ep n) (not (fx= (byte s ep) 61)))
-                       (res/Err "toml: expected '=' after key")
-                       (let ((p3 (skip-ws s (fx+ ep 1) n))
-                             (vdepth (fx+ hdr-depth (fx- (len kpath) 1))))
-                         (bind (vnode verr p4 keys2) (parse-value s p3 n vdepth max-depth keys max-keys no-del?)
-                           (if (null vnode)
-                             (res/Err verr)
-                             (bind (next-i eerr) (expect-eol s p4 n)
-                               (if (fx> (len eerr) 0)
-                                 (res/Err eerr)
-                                 (bind (cur2 terr keys3) (insert-dotted cur kpath vnode keys2 max-keys)
-                                   (if (null cur2)
-                                     (res/Err terr)
-                                     (parse-doc-loop s next-i n max-depth max-keys no-del?
-                                                     root hdr-path hdr-depth cur2 keys3)))))))))))))
-              (t (res/Err "toml: expected '=' after key"))))))))
+      (let ((no-del? (fx= (fxand md 1) 1)))
+        (bind (ok2 k2 kp2) (l-parse-simple-key s (l-skip-ws s (fx+ dot-pos 1) n) n no-del?)
+          (if (not ok2)
+            (res/Err k2)
+            (let ((p3 (skip-eq-val s kp2 n)))
+              (if (fx>= p3 0)
+                (bind (tv verr p4 keys2) (parse-value s p3 n (fx+ hdr-depth 1) md keys max-keys)
+                  (if (null tv)
+                    (res/Err verr)
+                    (bind (next-i eerr) (expect-eol s p4 n)
+                      (if (fx> (len eerr) 0)
+                        (res/Err eerr)
+                        (bind (cur2 terr keys3) (insert-pair cur k1 k2 (NVal tv) keys2 max-keys)
+                          (if (null cur2)
+                            (res/Err terr)
+                            (parse-doc-loop s next-i n md max-keys root hdr-path hdr-depth
+                                            par-key par-cnt par-pairs par-leaf par-map cur2 keys3)))))))
+                (let ((p2 (fx- -1 p3)))
+                  (if (and (fx< p2 n) (fx= (byte s p2) 46))
+                    (bind (dok rest derr p1) (parse-key-tail s p2 n (fx- rem-depth 1) k2 no-del?)
+                      (if (not dok)
+                        (res/Err derr)
+                        (let ((ep (l-skip-ws s p1 n))
+                              (kpath (cons k1 rest)))
+                          (if (or (fx>= ep n) (not (fx= (byte s ep) 61)))
+                            (res/Err "toml: expected '=' after key")
+                            (let ((vp (l-skip-ws s (fx+ ep 1) n))
+                                  (vdepth (fx+ hdr-depth (fx- (len kpath) 1))))
+                              (bind (tv verr p4 keys2) (parse-value s vp n vdepth md keys max-keys)
+                                (if (null tv)
+                                  (res/Err verr)
+                                  (bind (next-i eerr) (expect-eol s p4 n)
+                                    (if (fx> (len eerr) 0)
+                                      (res/Err eerr)
+                                      (bind (cur2 terr keys3) (insert-dotted cur kpath (NVal tv) keys2 max-keys)
+                                        (if (null cur2)
+                                          (res/Err terr)
+                                          (parse-doc-loop s next-i n md max-keys root hdr-path hdr-depth
+                                                          par-key par-cnt par-pairs par-leaf par-map cur2 keys3))))))))))))
+                    (res/Err "toml: expected '=' after key"))))))))))
 
-  ;; Parses top-level statements sequentially, with a zero-list fast path for single-segment keys.
-  (def- parse-doc-loop ((s str) (i i64) (n i64) (max-depth i64) (max-keys i64) (no-del? bool)
-                        (root NTab) (hdr-path (list str)) (hdr-depth i64)
-                        (cur NTab) (keys i64)) -> (res/Result TomlVal str)
-    (let ((p (skip-ws s i n)))
+  ;; Parses top-level statements sequentially with unindented-line, " = ", and sibling-header fast paths.
+  (def- parse-doc-loop ((s str) (i i64) (n i64) (md i64) (max-keys i64) (root NTab) (hdr-path (list str))
+                        (hdr-depth i64) (par-key str) (par-cnt i64) (par-pairs (list (pair str Node))) (par-leaf str)
+                        (par-map (!map str Node)) (cur NTab) (keys i64)) -> (res/Result TomlVal str)
+    (let ((p (if (fx>= i n) n
+               (let ((b0 (byte s i)))
+                 (if (or (fx= b0 32) (fx= b0 9)) (l-skip-ws s (fx+ i 1) n) i)))))
       (if (fx>= p n)
-        (bind (final-root ferr) (flush-cur-at root hdr-path cur)
+        (bind (final-root ferr) (flush-all root hdr-path par-key par-cnt par-pairs par-leaf par-map cur)
           (if (null final-root) (res/Err ferr) (res/Ok (ntab->tomlval final-root))))
         (let ((b (byte s p)))
           (cond
             ((fx= b 10)
-             (parse-doc-loop s (fx+ p 1) n max-depth max-keys no-del? root hdr-path hdr-depth cur keys))
+             (parse-doc-loop s (fx+ p 1) n md max-keys root hdr-path hdr-depth
+                             par-key par-cnt par-pairs par-leaf par-map cur keys))
             ((fx= b 13)
              (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 10))
-               (parse-doc-loop s (fx+ p 2) n max-depth max-keys no-del? root hdr-path hdr-depth cur keys)
+               (parse-doc-loop s (fx+ p 2) n md max-keys root hdr-path hdr-depth
+                               par-key par-cnt par-pairs par-leaf par-map cur keys)
                (res/Err "toml: bare carriage return is not allowed")))
             ((fx= b 35)
              (bind (next-i eerr) (expect-eol s p n)
                (if (fx> (len eerr) 0)
                  (res/Err eerr)
-                 (parse-doc-loop s next-i n max-depth max-keys no-del? root hdr-path hdr-depth cur keys))))
+                 (parse-doc-loop s next-i n md max-keys root hdr-path hdr-depth
+                                 par-key par-cnt par-pairs par-leaf par-map cur keys))))
             ((fx= b 91)
-             (parse-doc-header s p n max-depth max-keys no-del? root hdr-path cur keys))
+             (parse-doc-header s p n md max-keys root hdr-path par-key par-cnt par-pairs par-leaf par-map cur keys))
             (t
-             (let ((rem-depth (fx+ (fx- max-depth hdr-depth) 1)))
+             (let ((rem-depth (fx+ (fx- (fxshr md 1) hdr-depth) 1)))
                (if (fx< rem-depth 1)
                  (res/Err "toml: key path exceeds max-depth limit")
-                 (bind (ok k1 p1) (parse-simple-key s p n no-del?)
+                 (bind (ok k1 p1) (l-parse-simple-key s p n (fx= (fxand md 1) 1))
                    (if (not ok)
                      (res/Err k1)
-                     (let ((p2 (skip-ws s p1 n)))
-                       (cond
-                         ((and (fx< p2 n) (fx= (byte s p2) 61))
-                          (let ((p3 (skip-ws s (fx+ p2 1) n)))
-                            (bind (vnode verr p4 keys2) (parse-value s p3 n hdr-depth max-depth keys max-keys no-del?)
-                              (if (null vnode)
-                                (res/Err verr)
-                                (bind (next-i eerr) (expect-eol s p4 n)
-                                  (if (fx> (len eerr) 0)
-                                    (res/Err eerr)
-                                    (bind (cur2 terr keys3) (insert-single cur k1 vnode keys2 max-keys)
-                                      (if (null cur2)
-                                        (res/Err terr)
-                                        (parse-doc-loop s next-i n max-depth max-keys no-del?
-                                                        root hdr-path hdr-depth cur2 keys3)))))))))
-                         ((and (fx< p2 n) (fx= (byte s p2) 46))
-                          (parse-doc-dotted s p2 n max-depth max-keys no-del?
-                                            root hdr-path hdr-depth cur keys k1 rem-depth))
-                         (t (res/Err "toml: expected '=' after key"))))))))))))))
+                     (let ((p3 (skip-eq-val s p1 n)))
+                       (if (fx>= p3 0)
+                         (bind (tv verr p4 keys2) (parse-value s p3 n hdr-depth md keys max-keys)
+                           (if (null tv)
+                             (res/Err verr)
+                             (bind (next-i eerr) (if (and (fx< p4 n) (fx= (byte s p4) 10))
+                                                   (values (fx+ p4 1) "")
+                                                   (expect-eol s p4 n))
+                               (if (fx> (len eerr) 0)
+                                 (res/Err eerr)
+                                 (bind (cur2 terr keys3) (insert-single cur k1 (NVal tv) keys2 max-keys)
+                                   (if (null cur2)
+                                     (res/Err terr)
+                                     (parse-doc-loop s next-i n md max-keys root hdr-path hdr-depth
+                                                     par-key par-cnt par-pairs par-leaf par-map cur2 keys3)))))))
+                         (let ((p2 (fx- -1 p3)))
+                           (if (and (fx< p2 n) (fx= (byte s p2) 46))
+                             (parse-doc-dotted s p2 n md max-keys root hdr-path hdr-depth
+                                               par-key par-cnt par-pairs par-leaf par-map cur keys k1 rem-depth)
+                             (res/Err "toml: expected '=' after key")))))))))))))))
 
   ;; Clamps a caller-supplied limit x into [0, hi].
   (def- clamp-cap ((x i64) (hi i64)) -> i64
@@ -1061,169 +1287,144 @@
           (max-keys (let ((mk (tomlopts-max-keys opts))) (if (fx< mk 0) 0 mk))))
       (if (fx> n max-bytes)
         (res/Err "toml: input exceeds max-bytes limit")
-        (bind (verr no-del?) (validate-doc-bytes src n)
+        (bind (verr no-del?) (lx/validate-doc-bytes src n)
           (if (fx> (len verr) 0)
             (res/Err verr)
-            (let ((r0 (empty-ntab 1)))
-              (parse-doc-loop src 0 n max-depth max-keys no-del? r0 nil 0 r0 0)))))))
+            (let ((r0 (empty-ntab 1))
+                  (md (fxor (fxshl max-depth 1) (if no-del? 1 0)))
+                  ((pm0 (!map str Node)) (make-map)))
+              (parse-doc-loop src 0 n md max-keys r0 nil 0 "" -1 nil "" pm0 r0 0)))))))
 
   ;; Parses a TOML v1.0.0 document using default strict resource caps (64 depth, 100k keys, 16 MiB).
   (def toml-parse ((src str)) -> (res/Result TomlVal str)
     (toml-parse-opts src (default-toml-opts)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Canonical TOML v1.0.0 serializer (bounded to <= 64 MiB, non-raising)
+  ;; Canonical TOML v1.0.0 serializer (direct single affine !strbuf, <= 64 MiB)
   ;; ---------------------------------------------------------------------------
 
-  ;; Serializer output chunks: up to 64 newest-first chunks in acc (k of them) over newest-first blocks.
-  (data FmtBuf (FmtBuf (acc (list str)) (k i64) (blocks (list str))))
+  ;; Advances past contiguous non-ASCII bytes (>= 128) after UTF-8 has already been validated.
+  (def- skip-hi-bytes ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 128))
+      (skip-hi-bytes s (fx+ i 1) n)
+      i))
 
-  ;; Internal serializer accumulator holding the blocked output chunks and cumulative byte length.
-  (data FmtRes (FmtOk (parts FmtBuf) (nbytes i64)) (FmtErr (msg str)))
+  ;; Finds next byte in s[i..n) needing TOML basic-string escaping (", \, < 32, or DEL 127) assuming valid UTF-8.
+  (def- scan-esc-valid ((s str) (i i64) (n i64)) -> i64
+    (let* ((j (bytes-find-json-special s i n))
+           (d (if (fx> j i) (bytes-find-byte-in s i j 127) -1)))
+      (cond
+        ((fx>= d 0) d)
+        ((and (fx< j n) (fx>= (byte s j) 128))
+         (scan-esc-valid s (skip-hi-bytes s (fx+ j 1) n) n))
+        (t j))))
 
-  ;; Threads the formatter state (parts nbytes) through steps under max-out, returning the first FmtErr.
-  (defmacro fmt-seq (parts nbytes max-out &rest steps)
-    (let* ((call (lambda (self x p nb)
-                   (cond
-                     ((stringp x) (list 'fmt-push p nb max-out x))
-                     ((eq (car x) 'raw) (list 'fmt-push p nb max-out (car (cdr x))))
-                     ((eq (car x) 'when) (list 'if (car (cdr x)) (self self (car (cdr (cdr x))) p nb) (list 'FmtOk p nb)))
-                     (t (cons (car x) (cons p (cons nb (cons max-out (cdr x)))))))))
-           (go (lambda (self xs p nb k)
-                 (if (null (cdr xs))
-                   (call call (car xs) p nb)
-                   (let ((p2 (sym (cat "fmt-seq-p" (str k))))
-                         (nb2 (sym (cat "fmt-seq-n" (str k)))))
-                     (list 'match (call call (car xs) p nb)
-                           (list (list 'FmtErr 'fmt-seq-err) (list 'FmtErr 'fmt-seq-err))
-                           (list (list 'FmtOk p2 nb2) (self self (cdr xs) p2 nb2 (+ k 1)))))))))
-      (go go steps parts nbytes 1)))
+  ;; Escapes validated UTF-8 s[i..n) directly into sb via inline word stores, clearing sb on max-out overflow.
+  (def- esc-loop-sb ((s str) (i i64) (n i64) (max-out i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      (if (fx>= (strbuf-len sb) max-out) (strbuf-clear! sb) (strbuf-push-byte! sb 34))
+      (let* ((j (scan-esc-valid s i n))
+             (seg (fx- j i)))
+        (if (fx>= j n)
+          (if (fx> (fx+ (fx+ (strbuf-len sb) seg) 1) max-out)
+            (strbuf-clear! sb)
+            (strbuf-push-byte! (if (fx> seg 0) (strbuf-push-slice! sb s i n) sb) 34))
+          (let ((b (byte s j)))
+            (cond
+              ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))
+               (if (fx> (fx+ (fx+ (strbuf-len sb) seg) 3) max-out)
+                 (strbuf-clear! sb)
+                 (let* (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb))
+                        (w (case b (34 8796) (92 23644) (8 25180) (9 29788) (10 28252) (12 26204) (else 29276))))
+                   (esc-loop-sb s (fx+ j 1) n max-out (strbuf-push-u16! sb1 w)))))
+              ((fx> (fx+ (fx+ (strbuf-len sb) seg) 7) max-out)
+               (strbuf-clear! sb))
+              (t
+               (let* (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb))
+                      ((sb2 !strbuf) (strbuf-push-str! sb1 "\\u00"))
+                      (hi (fxshr b 4))
+                      (lo (fxand b 15))
+                      (h0 (if (fx< hi 10) (fx+ 48 hi) (fx+ 55 hi)))
+                      (h1 (if (fx< lo 10) (fx+ 48 lo) (fx+ 55 lo))))
+                 (esc-loop-sb s (fx+ j 1) n max-out (strbuf-push-u16! sb2 (fxor h0 (fxshl h1 8))))))))))))
 
-  ;; Appends chunk s to the formatter accumulator if doing so stays within max-out bytes.
-  (def- fmt-push ((parts FmtBuf) (nbytes i64) (max-out i64) (s str)) -> FmtRes
-    (let ((nb (fx+ nbytes (len s))))
-      (if (fx> nb max-out)
-        (FmtErr "toml: formatted output exceeds size limit")
-        (match parts
-          ((FmtBuf acc k blocks)
-           (if (fx< k 63)
-             (FmtOk (FmtBuf (cons s acc) (fx+ k 1) blocks) nb)
-             (FmtOk (FmtBuf nil 0 (cons (bytes-concat (reverse (cons s acc))) blocks)) nb)))))))
+  ;; Escapes s directly into sb as a TOML basic string "..." without intermediate allocation; clears sb on error.
+  (def- push-basic-str-sb ((sb !strbuf) (max-out i64) (s str)) -> !strbuf
+    (let ((n (len s)))
+      (if (fx> (fx+ (strbuf-len sb) (fx+ n 2)) max-out)
+        (strbuf-clear! sb)
+        (let* ((j (bytes-find-json-special s 0 n))
+               (d (if (fx> j 0) (bytes-find-byte-in s 0 j 127) -1)))
+          (cond
+            ((and (fx< d 0) (fx>= j n))
+             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34))
+            ((not (lx/utf8-valid? s)) (strbuf-clear! sb))
+            (t (esc-loop-sb s 0 n max-out (strbuf-push-byte! sb 34))))))))
 
-  ;; Formats s as a TOML basic string, validating UTF-8 and honoring max-out before any allocation.
-  (def- fmt-basic-str ((parts FmtBuf) (nbytes i64) (max-out i64) (s str)) -> FmtRes
-    (if (not (utf8-valid? s))
-      (FmtErr "toml: invalid UTF-8 in string")
-      (ok-let-or FmtErr ((q (escape-str-into s (fx- max-out nbytes))))
-        (fmt-push parts nbytes max-out q))))
+  ;; Emits a TOML key segment (bare when valid, else quoted basic string) into sb; clears sb on error.
+  (def- push-key-sb ((sb !strbuf) (max-out i64) (k str)) -> !strbuf
+    (if (l-bare-key? k)
+      (if (fx> (fx+ (strbuf-len sb) (len k)) max-out) (strbuf-clear! sb) (strbuf-push-str! sb k))
+      (push-basic-str-sb sb max-out k)))
 
-  ;; Formats a single TOML key segment (bare when valid, otherwise quoted basic string).
-  (def- fmt-key ((parts FmtBuf) (nbytes i64) (max-out i64) (k str)) -> FmtRes
-    (if (bare-key? k)
-      (fmt-push parts nbytes max-out k)
-      (fmt-basic-str parts nbytes max-out k)))
+  ;; Emits a TOML key segment followed by " = " into sb in one checked helper; clears sb on error.
+  (def- push-key-eq-sb ((sb !strbuf) (max-out i64) (k str)) -> !strbuf
+    (let (((sb1 !strbuf) (push-key-sb sb max-out k)))
+      (if (or (fx= (strbuf-len sb1) 0) (fx> (fx+ (strbuf-len sb1) 3) max-out))
+        (strbuf-clear! sb1)
+        (strbuf-push-byte! (strbuf-push-u16! sb1 15648) 32))))
 
-  ;; Returns key segment k as fmt-key would push it at nbytes (bare, else quoted), failing exactly as that push would.
-  (def- key-text ((k str) (nbytes i64) (max-out i64)) -> (res/Result str str)
-    (cond
-      ((bare-key? k)
-       (if (fx> (fx+ nbytes (len k)) max-out) (res/Err "toml: formatted output exceeds size limit") (res/Ok k)))
-      ((not (utf8-valid? k)) (res/Err "toml: invalid UTF-8 in string"))
-      (t (escape-str-into k (fx- max-out nbytes)))))
+  ;; Appends a signed 64-bit TomlInt directly into sb via strbuf-push-i64! on the fixnum headroom fast path.
+  (def- push-int-sb ((sb !strbuf) (max-out i64) (ti TomlInt)) -> !strbuf
+    (let ((v (tomlint-val ti)))
+      (if (and (>= v -1152921504606846976) (<= v 1152921504606846975)
+               (fx<= (fx+ (strbuf-len sb) 20) max-out))
+        (strbuf-push-i64! sb v)
+        (let ((s (str v)))
+          (if (fx> (fx+ (strbuf-len sb) (len s)) max-out) (strbuf-clear! sb) (strbuf-push-str! sb s))))))
 
-  ;; Joins path keys ks (outermost first) into one dotted header prefix k1.k2..., enforcing max-out and UTF-8.
-  (def- fmt-prefix-loop ((ks (list str)) (nbytes i64) (max-out i64) (first? bool) (acc (list str)))
-                        -> (res/Result str str)
+  ;; Joins path keys ks (outermost first) into one dotted prefix k1.k2... in one !strbuf; returns "" on error.
+  (def- fmt-prefix-sb ((ks (list str)) (base-nb i64) (max-out i64) (first? bool) (sb !strbuf)) -> str
     (if (null ks)
-      (res/Ok (bytes-concat (reverse acc)))
-      (let ((nb (if first? nbytes (fx+ nbytes 1))))
-        (if (fx> nb max-out)
-          (res/Err "toml: formatted output exceeds size limit")
-          (ok-let ((q (key-text (car ks) nb max-out)))
-            (fmt-prefix-loop (cdr ks) (fx+ nb (len q)) max-out nil (cons q (if first? acc (cons "." acc)))))))))
-
-  ;; Returns the dotted prefix of the non-root table at raw key path rpath (innermost key first).
-  (def- table-prefix ((rpath (list str)) (pre str) (nbytes i64) (max-out i64)) -> (res/Result str str)
-    (if (fx> (len pre) 0)
-      (res/Ok pre)
-      (fmt-prefix-loop (reverse rpath) nbytes max-out t nil)))
+      (strbuf-to-str sb)
+      (let ((k (car ks)))
+        (if (and (not first?) (fx> (fx+ base-nb (fx+ (strbuf-len sb) 1)) max-out))
+          ""
+          (let* (((sb1 !strbuf) (if first? sb (strbuf-push-str! sb ".")))
+                 ((sb2 !strbuf) (push-key-sb sb1 (fx- max-out base-nb) k)))
+            (if (fx= (strbuf-len sb2) 0)
+              ""
+              (fmt-prefix-sb (cdr ks) base-nb max-out nil sb2)))))))
 
   ;; Returns the byte offset where a child header's prefix starts.
   (def- hdr-start ((nbytes i64) (open-len i64)) -> i64
     (fx+ (fx+ nbytes (if (fx> nbytes 0) 1 0)) open-len))
 
-  ;; Pushes child header open pre.k close (open "[" or "[["), after a blank line unless output is empty.
-  (def- fmt-header ((parts FmtBuf) (nbytes i64) (max-out i64) (open str) (root? bool) (pre str) (k str)
-                    (close str)) -> FmtRes
-    (fmt-seq parts nbytes max-out (when (fx> nbytes 0) "\n") (raw open) (when (not root?) (raw pre)) (when (not root?) ".")
-      (fmt-key k) (raw close)))
+  ;; Checks whether key k appears in the first rem entries of kvs with zero allocation.
+  (def- kvs-prefix-has? ((xs (list (pair str TomlVal))) (rem i64) (k str)) -> bool
+    (cond
+      ((fx<= rem 0) nil)
+      ((equal (car (car xs)) k) t)
+      (t (kvs-prefix-has? (cdr xs) (fx- rem 1) k))))
 
-  ;; Checks whether key k appears in small list seen-xs.
-  (def- key-in-list? ((xs (list str)) (k str)) -> bool
-    (cond ((null xs) nil) ((equal (car xs) k) t) (t (key-in-list? (cdr xs) k))))
+  ;; Verifies unique keys with zero allocation for <= 8 entries, promoting to affine !map for > 8.
+  (def- check-unique-small ((kvs (list (pair str TomlVal))) (orig (list (pair str TomlVal))) (cnt i64)) -> bool
+    (cond
+      ((null kvs) t)
+      ((fx>= cnt 8)
+       (let (((m0 (!map str bool)) (make-map)))
+         (check-unique-map orig m0)))
+      ((kvs-prefix-has? orig cnt (car (car kvs))) nil)
+      (t (check-unique-small (cdr kvs) orig (fx+ cnt 1)))))
 
-  ;; Builds a string set map from small key list xs.
-  (def- keys-to-map ((xs (list str)) (acc (map str bool))) -> (map str bool)
-    (if (null xs) acc (keys-to-map (cdr xs) (put acc (car xs) t))))
-
-  ;; Verifies unique keys without allocating a HAMT map for <= 8 entries.
-  (def- check-unique-small ((kvs (list (pair str TomlVal))) (cnt i64) (seen (list str))) -> bool
-    (if (null kvs)
-      t
-      (let ((k (car (car kvs))))
-        (cond
-          ((key-in-list? seen k) nil)
-          ((fx< cnt 8) (check-unique-small (cdr kvs) (fx+ cnt 1) (cons k seen)))
-          (t (check-unique-map (cdr kvs) (put (keys-to-map seen (make-map)) k t)))))))
-
-  ;; Verifies unique keys backed by a HAMT map for > 8 entries.
-  (def- check-unique-map ((kvs (list (pair str TomlVal))) (seen (map str bool))) -> bool
+  ;; Verifies unique keys backed by an affine !map (in-place FBIP inserts, zero HAMT copies) for > 8 entries.
+  (def- check-unique-map ((kvs (list (pair str TomlVal))) (seen (!map str bool))) -> bool
     (if (null kvs)
       t
       (let ((k (car (car kvs))))
         (if (has seen k) nil (check-unique-map (cdr kvs) (put seen k t))))))
 
-  ;; Formats array items inside '[' ... ']'.
-  (def- fmt-array-items ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64)
-                         (xs (list TomlVal)) (first? bool)) -> FmtRes
-    (if (null xs)
-      (FmtOk parts nbytes)
-      (fmt-seq parts nbytes max-out (when (not first?) ", ") (fmt-inline-val depth (car xs))
-        (fmt-array-items depth (cdr xs) nil))))
-
-  ;; Formats inline-table entries inside '{' ... '}' on a single line with no trailing comma.
-  (def- fmt-inline-entries ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64)
-                            (kvs (list (pair str TomlVal))) (first? bool)) -> FmtRes
-    (if (null kvs)
-      (FmtOk parts nbytes)
-      (let ((kv (car kvs)))
-        (fmt-seq parts nbytes max-out (when (not first?) ", ") (fmt-key (car kv)) " = " (fmt-inline-val depth (cdr kv))
-          (fmt-inline-entries depth (cdr kvs) nil)))))
-
-  ;; Formats any TomlVal in inline expression position (right-hand side of '=', array item, or inline table).
-  (def- fmt-inline-val ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64) (v TomlVal)) -> FmtRes
-    (match v
-      ((TStr s) (fmt-basic-str parts nbytes max-out s))
-      ((TInt ti) (fmt-push parts nbytes max-out (toml-int-str ti)))
-      ((TFloat x) (fmt-push parts nbytes max-out (format-f64 x)))
-      ((TBool b) (fmt-push parts nbytes max-out (if b "true" "false")))
-      ((TDateTime dt)
-       (if (not (toml-datetime-valid? dt))
-         (FmtErr "toml: invalid datetime in value")
-         (fmt-push parts nbytes max-out (toml-datetime-format dt))))
-      ((TArray xs)
-       (if (fx> (fx+ depth 1) (max-parse-depth))
-         (FmtErr "toml: formatting exceeds max depth")
-         (fmt-seq parts nbytes max-out "[" (fmt-array-items (fx+ depth 1) xs t) "]")))
-      ((TTable kvs)
-        (cond
-          ((fx> (fx+ depth 1) (max-parse-depth)) (FmtErr "toml: formatting exceeds max depth"))
-          ((not (check-unique-small kvs 0 nil))
-           (FmtErr "toml: duplicate key in table"))
-          ((null kvs) (fmt-push parts nbytes max-out "{}"))
-          (t (fmt-seq parts nbytes max-out "{ " (fmt-inline-entries (fx+ depth 1) kvs t) " }"))))))
-
-  ;; Returns t when every element of non-empty list xs is a TTable (eligible for [[...]] emission).
+  ;; Returns t when every element of list xs is a TTable (eligible for [[...]] emission).
   (def- all-tables? ((xs (list TomlVal))) -> bool
     (if (null xs)
       t
@@ -1231,104 +1432,335 @@
         ((TTable _) (all-tables? (cdr xs)))
         (_ nil))))
 
-  ;; Returns t when v is a non-empty TArray whose elements are all TTables.
-  (def- aot-val? ((v TomlVal)) -> bool
-    (match v
-      ((TArray xs) (and (pairp xs) (all-tables? xs)))
-      (_ nil)))
-
-  ;; Returns t when v is a TTable.
-  (def- table-val? ((v TomlVal)) -> bool
-    (match v
-      ((TTable _) t)
-      (_ nil)))
-
-  ;; Returns t when v should be emitted as a direct key = val pair under the current header.
-  (def- direct-kv? ((v TomlVal)) -> bool
-    (and (not (table-val? v)) (not (aot-val? v))))
-
-  ;; Returns t when a table entry list contains at least one direct key = val pair.
+  ;; Returns t when a table entry list contains at least one direct key = val pair (neither TTable nor AOT).
   (def- has-direct-kv? ((kvs (list (pair str TomlVal)))) -> bool
-    (cond
-      ((null kvs) nil)
-      ((direct-kv? (cdr (car kvs))) t)
-      (t (has-direct-kv? (cdr kvs)))))
-
-  ;; Emits all direct key = val lines of a table before its subtables and arrays of tables.
-  (def- fmt-direct-kvs ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64)
-                        (kvs (list (pair str TomlVal)))) -> FmtRes
     (if (null kvs)
-      (FmtOk parts nbytes)
-      (let ((kv (car kvs)))
-        (if (not (direct-kv? (cdr kv)))
-          (fmt-direct-kvs parts nbytes max-out depth (cdr kvs))
-          (fmt-seq parts nbytes max-out (fmt-key (car kv)) " = " (fmt-inline-val depth (cdr kv)) "\n"
-            (fmt-direct-kvs depth (cdr kvs)))))))
+      nil
+      (match (cdr (car kvs))
+        ((TTable _) (has-direct-kv? (cdr kvs)))
+        ((TArray xs) (if (and (pairp xs) (all-tables? xs)) (has-direct-kv? (cdr kvs)) t))
+        (_ t))))
 
-  ;; Emits each element of array of tables k as a [[pre.k]] section followed by its body.
-  (def- fmt-aot-elems ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64) (rpath (list str)) (pre str)
-                       (k str) (elems (list TomlVal))) -> FmtRes
+  ;; Formats array items inside '[' ... ']' directly into sb; returns cleared sb on any error.
+  (def- fmt-array-items ((xs (list TomlVal)) (first? bool) (depth i64) (max-out i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((null xs)
+       (if (fx>= (strbuf-len sb) max-out) (strbuf-clear! sb) (strbuf-push-byte! sb 93)))
+      ((and (not first?) (fx> (fx+ (strbuf-len sb) 2) max-out))
+       (strbuf-clear! sb))
+      (t
+       (let* (((sb1 !strbuf) (if first? sb (strbuf-push-u16! sb 8236)))
+              ((sb2 !strbuf) (fmt-inline-val (car xs) depth max-out sb1)))
+         (if (fx= (strbuf-len sb2) 0) sb2 (fmt-array-items (cdr xs) nil depth max-out sb2))))))
+
+  ;; Formats inline-table entries inside '{ ' ... ' }' directly into sb; returns cleared sb on any error.
+  (def- fmt-inline-entries ((kvs (list (pair str TomlVal))) (first? bool) (depth i64) (max-out i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((null kvs)
+       (if (fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb) (strbuf-push-u16! sb 32032)))
+      ((and (not first?) (fx> (fx+ (strbuf-len sb) 2) max-out))
+       (strbuf-clear! sb))
+      (t
+       (let* (((sb1 !strbuf) (if first? sb (strbuf-push-u16! sb 8236)))
+              (kv (car kvs))
+              ((sb2 !strbuf) (push-key-eq-sb sb1 max-out (car kv))))
+         (if (fx= (strbuf-len sb2) 0)
+           sb2
+           (let (((sb3 !strbuf) (fmt-inline-val (cdr kv) depth max-out sb2)))
+             (if (fx= (strbuf-len sb3) 0) sb3 (fmt-inline-entries (cdr kvs) nil depth max-out sb3))))))))
+
+  ;; Formats any TomlVal in inline position directly into sb via rt_fbip_*; returns cleared sb on any error.
+  (def- fmt-inline-val ((v TomlVal) (depth i64) (max-out i64) (sb !strbuf)) -> !strbuf
+    (match v
+      ((TStr s) (push-basic-str-sb sb max-out s))
+      ((TInt ti) (push-int-sb sb max-out ti))
+      ((TFloat x)
+       (let ((fs (lx/format-f64 x)))
+         (if (fx> (fx+ (strbuf-len sb) (len fs)) max-out) (strbuf-clear! sb) (strbuf-push-str! sb fs))))
+      ((TBool b)
+       (let ((bs (if b "true" "false")))
+         (if (fx> (fx+ (strbuf-len sb) (len bs)) max-out) (strbuf-clear! sb) (strbuf-push-str! sb bs))))
+      ((TDateTime dt)
+       (cond
+         ((not (toml-datetime-valid? dt)) (strbuf-clear! sb))
+         ((or (fx<= (fx+ (strbuf-len sb) 35) max-out) (fx<= (fx+ (strbuf-len sb) (len (toml-datetime-format dt))) max-out))
+          (push-datetime! sb dt))
+         (t (strbuf-clear! sb))))
+      ((TArray xs)
+       (cond
+         ((fx> (fx+ depth 1) (max-parse-depth)) (strbuf-clear! sb))
+         ((null xs)
+          (if (fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb) (strbuf-push-str! sb "[]")))
+         ((fx>= (strbuf-len sb) max-out) (strbuf-clear! sb))
+         (t (fmt-array-items xs t (fx+ depth 1) max-out (strbuf-push-byte! sb 91)))))
+      ((TTable kvs)
+       (cond
+         ((or (fx> (fx+ depth 1) (max-parse-depth)) (not (check-unique-small kvs kvs 0))) (strbuf-clear! sb))
+         ((null kvs)
+          (if (fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb) (strbuf-push-str! sb "{}")))
+         ((fx> (fx+ (strbuf-len sb) 2) max-out) (strbuf-clear! sb))
+         (t (fmt-inline-entries kvs t (fx+ depth 1) max-out (strbuf-push-str! sb "{ ")))))))
+
+  ;; Emits a [pre.k]\n or [[pre.k]]\n header directly into sb; returns cleared sb on any error.
+  (def- fmt-hdr-sb ((aot? bool) (root? bool) (pre str) (k str) (max-out i64) (sb !strbuf)) -> !strbuf
+    (let* ((n0 (strbuf-len sb))
+           (nl? (fx> n0 0))
+           (open
+             (cond
+               (aot? (if nl? "\n[[" "[["))
+               (nl? "\n[")
+               (t "[")))
+           (need (fx+ (len open) (if root? 0 (fx+ (len pre) 1)))))
+      (if (fx> (fx+ n0 need) max-out)
+        (strbuf-clear! sb)
+        (let* (((s1 !strbuf) (strbuf-push-str! sb open))
+               ((s2 !strbuf) (if root? s1 (strbuf-push-byte! (strbuf-push-str! s1 pre) 46)))
+               ((s3 !strbuf) (push-key-sb s2 max-out k))
+               (close (if aot? "]]\n" "]\n")))
+          (if (or (fx= (strbuf-len s3) 0) (fx> (fx+ (strbuf-len s3) (len close)) max-out))
+            (strbuf-clear! s3)
+            (strbuf-push-str! s3 close))))))
+
+  ;; Emits all direct key = val lines into sb, then tail-calls fmt-sub-sections if any subtables/AOTs exist.
+  (def- fmt-direct-kvs ((kvs (list (pair str TomlVal))) (depth i64) (rpath (list str))
+                        (orig (list (pair str TomlVal))) (has-sub? bool) (max-out i64) (sb !strbuf)) -> !strbuf
+    (if (null kvs)
+      (if has-sub? (fmt-sub-sections orig depth rpath "" max-out sb) sb)
+      (let* ((kv (car kvs)) (k (car kv)) (v (cdr kv)) (rest (cdr kvs))
+             (skip? (match v
+                      ((TTable _) t)
+                      ((TArray xs) (and (pairp xs) (all-tables? xs)))
+                      (_ nil))))
+        (if skip?
+          (fmt-direct-kvs rest depth rpath orig t max-out sb)
+          (let (((sb1 !strbuf) (push-key-eq-sb sb max-out k)))
+            (if (fx= (strbuf-len sb1) 0)
+              sb1
+              (let (((sb2 !strbuf) (fmt-inline-val v depth max-out sb1)))
+                (if (or (fx= (strbuf-len sb2) 0) (fx>= (strbuf-len sb2) max-out))
+                  (strbuf-clear! sb2)
+                  (fmt-direct-kvs rest depth rpath orig has-sub? max-out (strbuf-push-byte! sb2 10))))))))))
+
+  ;; Emits each element of array of tables k as a [[pre.k]] section followed by its body directly into sb.
+  (def- fmt-aot-elems ((elems (list TomlVal)) (depth i64) (rpath (list str)) (pre str) (k str)
+                       (max-out i64) (sb !strbuf)) -> !strbuf
     (if (null elems)
-      (FmtOk parts nbytes)
+      sb
       (match (car elems)
         ((TTable sub-kvs)
-         (fmt-seq parts nbytes max-out (fmt-header "[[" (null rpath) pre k "]]\n")
-           (fmt-table-body (fx+ depth 2) (cons k rpath) sub-kvs) (fmt-aot-elems depth rpath pre k (cdr elems))))
-        (_ (FmtErr "toml: expected table in array of tables")))))
+         (let (((sb1 !strbuf) (fmt-hdr-sb t (null rpath) pre k max-out sb)))
+           (if (fx= (strbuf-len sb1) 0)
+             sb1
+             (let (((sb2 !strbuf) (fmt-table-body (fx+ depth 2) (cons k rpath) sub-kvs nil max-out sb1)))
+               (if (fx= (strbuf-len sb2) 0) sb2 (fmt-aot-elems (cdr elems) depth rpath pre k max-out sb2))))))
+        (_ (strbuf-clear! sb)))))
 
-  ;; Emits all subtable ([path]) and array-of-tables ([[path]]) children of a table in entry order.
-  (def- fmt-sub-sections ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64)
-                          (rpath (list str)) (pre str) (kvs (list (pair str TomlVal)))) -> FmtRes
+  ;; Returns cached prefix pre, computing it once from rpath when non-root and uncached.
+  (def- ensure-pre ((root? bool) (pre str) (rpath (list str)) (nbytes i64) (open-len i64) (max-out i64)) -> str
+    (if (or root? (fx> (len pre) 0))
+      pre
+      (fmt-prefix-sb (reverse rpath) (hdr-start nbytes open-len) max-out t (strbuf-new 64))))
+
+  ;; Emits all subtable ([path]) and array-of-tables ([[path]]) children directly into sb with cached prefix pre.
+  (def- fmt-sub-sections ((kvs (list (pair str TomlVal))) (depth i64) (rpath (list str)) (pre str)
+                          (max-out i64) (sb !strbuf)) -> !strbuf
     (if (null kvs)
-      (FmtOk parts nbytes)
-      (let* ((kv (car kvs))
-             (k (car kv))
-             (v (cdr kv))
-             (root? (null rpath)))
-        (cond
-          ((table-val? v)
-           (match v
-             ((TTable sub-kvs)
-              (cond
-                ((not (check-unique-small sub-kvs 0 nil))
-                 (FmtErr "toml: duplicate key in table"))
-                ((not (or (null sub-kvs) (has-direct-kv? sub-kvs)))
-                 (fmt-seq parts nbytes max-out (fmt-table-body (fx+ depth 1) (cons k rpath) sub-kvs)
-                   (fmt-sub-sections depth rpath pre (cdr kvs))))
-                (t
-                 (ok-let-or FmtErr ((pre1 (if root? (res/Ok "") (table-prefix rpath pre (hdr-start nbytes 1) max-out))))
-                   (fmt-seq parts nbytes max-out (fmt-header "[" root? pre1 k "]\n")
-                     (fmt-table-body (fx+ depth 1) (cons k rpath) sub-kvs) (fmt-sub-sections depth rpath pre1 (cdr kvs)))))))
-             (_ (FmtErr "toml: internal table dispatch"))))
-          ((aot-val? v)
-           (match v
-             ((TArray elems)
-              (ok-let-or FmtErr ((pre1 (if root? (res/Ok "") (table-prefix rpath pre (hdr-start nbytes 2) max-out))))
-                (fmt-seq parts nbytes max-out (fmt-aot-elems depth rpath pre1 k elems)
-                  (fmt-sub-sections depth rpath pre1 (cdr kvs)))))
-             (_ (FmtErr "toml: internal array-of-tables dispatch"))))
-          (t (fmt-sub-sections parts nbytes max-out depth rpath pre (cdr kvs)))))))
+      sb
+      (let* ((kv (car kvs)) (k (car kv)) (v (cdr kv)) (rest (cdr kvs)) (root? (null rpath)))
+        (match v
+          ((TTable sub-kvs)
+           (cond
+             ((not (check-unique-small sub-kvs sub-kvs 0)) (strbuf-clear! sb))
+             ((not (or (null sub-kvs) (has-direct-kv? sub-kvs)))
+              (let (((sb1 !strbuf) (fmt-table-body (fx+ depth 1) (cons k rpath) sub-kvs t max-out sb)))
+                (if (fx= (strbuf-len sb1) 0) sb1 (fmt-sub-sections rest depth rpath pre max-out sb1))))
+             (t
+              (let ((pre1 (ensure-pre root? pre rpath (strbuf-len sb) 1 max-out)))
+                (if (and (not root?) (fx= (len pre1) 0))
+                  (strbuf-clear! sb)
+                  (let (((sb1 !strbuf) (fmt-hdr-sb nil root? pre1 k max-out sb)))
+                    (if (fx= (strbuf-len sb1) 0)
+                      sb1
+                      (let (((sb2 !strbuf) (fmt-table-body (fx+ depth 1) (cons k rpath) sub-kvs t max-out sb1)))
+                        (if (fx= (strbuf-len sb2) 0) sb2 (fmt-sub-sections rest depth rpath pre1 max-out sb2))))))))))
+          ((TArray elems)
+           (if (and (pairp elems) (all-tables? elems))
+             (let ((pre1 (ensure-pre root? pre rpath (strbuf-len sb) 2 max-out)))
+               (if (and (not root?) (fx= (len pre1) 0))
+                 (strbuf-clear! sb)
+                 (let (((sb1 !strbuf) (fmt-aot-elems elems depth rpath pre1 k max-out sb)))
+                   (if (fx= (strbuf-len sb1) 0) sb1 (fmt-sub-sections rest depth rpath pre1 max-out sb1)))))
+             (fmt-sub-sections rest depth rpath pre max-out sb)))
+          (_ (fmt-sub-sections rest depth rpath pre max-out sb))))))
 
-  ;; Formats a table body (direct key-values first, then nested table and array-of-tables sections).
-  (def- fmt-table-body ((parts FmtBuf) (nbytes i64) (max-out i64) (depth i64)
-                        (rpath (list str)) (kvs (list (pair str TomlVal)))) -> FmtRes
+  ;; Formats a table body directly into sb; returns cleared sb on any error.
+  (def- fmt-table-body ((depth i64) (rpath (list str)) (kvs (list (pair str TomlVal))) (checked? bool)
+                        (max-out i64) (sb !strbuf)) -> !strbuf
     (cond
-      ((fx> depth (max-parse-depth)) (FmtErr "toml: formatting exceeds max depth"))
-      ((not (check-unique-small kvs 0 nil))
-       (FmtErr "toml: duplicate key in table"))
-      (t
-       (fmt-seq parts nbytes max-out (fmt-direct-kvs depth kvs) (fmt-sub-sections depth rpath "" kvs)))))
+      ((fx> depth (max-parse-depth)) (strbuf-clear! sb))
+      ((and (not checked?) (not (check-unique-small kvs kvs 0))) (strbuf-clear! sb))
+      ((null kvs) sb)
+      (t (fmt-direct-kvs kvs depth rpath kvs nil max-out sb))))
+
+  ;; Cold error diagnoser for a basic string or key segment; returns >= 0 new nbytes or negative error code (-1 size, -2 utf8).
+  (def- err-key-or-str ((s str) (as-key? bool) (nb i64) (cap i64)) -> i64
+    (cond
+      ((and as-key? (l-bare-key? s)) (let ((nb1 (fx+ nb (len s)))) (if (fx> nb1 cap) -1 nb1)))
+      ((not (lx/utf8-valid? s)) -2)
+      (t (match (lx/escape-str-into s (fx- cap nb))
+           ((res/Err _) -1)
+           ((res/Ok q) (fx+ nb (len q)))))))
+
+  ;; Cold error diagnoser for dotted header prefix ks, returning prefix byte length >= 0 or negative error code.
+  (def- err-prefix ((ks (list str)) (nb i64) (cap i64) (first? bool) (plen i64)) -> i64
+    (if (null ks)
+      plen
+      (let ((nb0 (if first? nb (fx+ nb 1))))
+        (if (fx> nb0 cap) -1
+          (let ((nb1 (err-key-or-str (car ks) t nb0 cap)))
+            (if (fx< nb1 0) nb1 (err-prefix (cdr ks) nb1 cap nil (fx+ (if first? plen (fx+ plen 1)) (fx- nb1 nb0)))))))))
+
+  ;; Cold error diagnoser for inline array items; returns >= 0 new nbytes or negative error code.
+  (def- err-arr-items ((xs (list TomlVal)) (first? bool) (depth i64) (nb i64) (cap i64)) -> i64
+    (if (null xs)
+      (if (fx>= nb cap) -1 (fx+ nb 1))
+      (let ((nb0 (if first? nb (fx+ nb 2))))
+        (if (fx> nb0 cap) -1
+          (let ((nb1 (err-val (car xs) depth nb0 cap)))
+            (if (fx< nb1 0) nb1 (err-arr-items (cdr xs) nil depth nb1 cap)))))))
+
+  ;; Cold error diagnoser for inline table entries; returns >= 0 new nbytes or negative error code.
+  (def- err-inline-entries ((kvs (list (pair str TomlVal))) (first? bool) (depth i64) (nb i64) (cap i64)) -> i64
+    (if (null kvs)
+      (if (fx> (fx+ nb 2) cap) -1 (fx+ nb 2))
+      (let ((nb0 (if first? nb (fx+ nb 2))))
+        (if (fx> nb0 cap) -1
+          (let ((nb1 (err-key-or-str (car (car kvs)) t nb0 cap)))
+            (cond
+              ((fx< nb1 0) nb1)
+              ((fx> (fx+ nb1 3) cap) -1)
+              (t (let ((nb2 (err-val (cdr (car kvs)) depth (fx+ nb1 3) cap)))
+                   (if (fx< nb2 0) nb2 (err-inline-entries (cdr kvs) nil depth nb2 cap))))))))))
+
+  ;; Cold error diagnoser for one inline TomlVal (exact check order matching baseline); returns >= 0 nbytes or < 0 code.
+  (def- err-val ((v TomlVal) (depth i64) (nb i64) (cap i64)) -> i64
+    (match v
+      ((TStr s) (err-key-or-str s nil nb cap))
+      ((TInt ti) (let ((nb1 (fx+ nb (len (str (tomlint-val ti)))))) (if (fx> nb1 cap) -1 nb1)))
+      ((TFloat x) (let ((nb1 (fx+ nb (len (lx/format-f64 x))))) (if (fx> nb1 cap) -1 nb1)))
+      ((TBool b) (let ((nb1 (fx+ nb (if b 4 5)))) (if (fx> nb1 cap) -1 nb1)))
+      ((TDateTime dt)
+       (if (not (toml-datetime-valid? dt)) -3
+         (let ((nb1 (fx+ nb (len (toml-datetime-format dt))))) (if (fx> nb1 cap) -1 nb1))))
+      ((TArray xs)
+       (cond
+         ((fx> (fx+ depth 1) (max-parse-depth)) -4)
+         ((fx>= nb cap) -1)
+         (t (err-arr-items xs t (fx+ depth 1) (fx+ nb 1) cap))))
+      ((TTable kvs)
+       (cond
+         ((fx> (fx+ depth 1) (max-parse-depth)) -4)
+         ((not (check-unique-small kvs kvs 0)) -5)
+         ((fx> (fx+ nb 2) cap) -1)
+         ((null kvs) (fx+ nb 2))
+         (t (err-inline-entries kvs t (fx+ depth 1) (fx+ nb 2) cap))))))
+
+  ;; Cold error diagnoser for header + body of one table or AOT element; returns >= 0 nbytes or < 0 code.
+  (def- err-hdr-body ((aot? bool) (root? bool) (plen i64) (k str) (sub-depth i64)
+                      (sub-rpath (list str)) (sub-kvs (list (pair str TomlVal))) (checked? bool)
+                      (nb i64) (cap i64)) -> i64
+    (let ((nb1 (fx+ nb (fx+ (fx+ (if (fx> nb 0) 1 0) (if aot? 2 1)) (if root? 0 (fx+ plen 1))))))
+      (if (fx> nb1 cap) -1
+        (let ((nb2 (err-key-or-str k t nb1 cap)))
+          (cond
+            ((fx< nb2 0) nb2)
+            ((fx> (fx+ nb2 (if aot? 3 2)) cap) -1)
+            (t (err-table sub-depth sub-rpath sub-kvs checked? (fx+ nb2 (if aot? 3 2)) cap)))))))
+
+  ;; Cold error diagnoser for direct key = val lines in a table; returns >= 0 nbytes or negative error code.
+  (def- err-direct ((kvs (list (pair str TomlVal))) (depth i64) (nb i64) (cap i64)) -> i64
+    (if (null kvs)
+      nb
+      (let* ((kv (car kvs)) (v (cdr kv))
+             (skip? (match v ((TTable _) t) ((TArray xs) (and (pairp xs) (all-tables? xs))) (_ nil))))
+        (if skip?
+          (err-direct (cdr kvs) depth nb cap)
+          (let ((nb1 (err-key-or-str (car kv) t nb cap)))
+            (cond
+              ((fx< nb1 0) nb1)
+              ((fx> (fx+ nb1 3) cap) -1)
+              (t (let ((nb2 (err-val v depth (fx+ nb1 3) cap)))
+                   (cond ((fx< nb2 0) nb2) ((fx>= nb2 cap) -1) (t (err-direct (cdr kvs) depth (fx+ nb2 1) cap)))))))))))
+
+  ;; Cold error diagnoser for AOT elements; returns >= 0 nbytes or negative error code.
+  (def- err-aot ((elems (list TomlVal)) (depth i64) (rpath (list str)) (plen i64) (k str) (nb i64) (cap i64)) -> i64
+    (if (null elems)
+      nb
+      (match (car elems)
+        ((TTable sub-kvs)
+         (let ((nb1 (err-hdr-body t (null rpath) plen k (fx+ depth 2) (cons k rpath) sub-kvs nil nb cap)))
+           (if (fx< nb1 0) nb1 (err-aot (cdr elems) depth rpath plen k nb1 cap))))
+        (_ -6))))
+
+  ;; Returns cached prefix length plen, computing it once from rpath when non-root and uncached.
+  (def- err-get-plen ((root? bool) (plen i64) (rpath (list str)) (nb i64) (open-len i64) (cap i64)) -> i64
+    (if (or root? (fx>= plen 0)) plen (err-prefix (reverse rpath) (hdr-start nb open-len) cap t 0)))
+
+  ;; Cold error diagnoser for subtables and AOTs, caching prefix length plen for O(1) deep siblings.
+  (def- err-subs ((kvs (list (pair str TomlVal))) (depth i64) (rpath (list str)) (plen i64) (nb i64) (cap i64)) -> i64
+    (if (null kvs)
+      nb
+      (let* ((kv (car kvs)) (k (car kv)) (v (cdr kv)) (rest (cdr kvs)) (root? (null rpath)))
+        (match v
+          ((TTable sub-kvs)
+           (cond
+             ((not (check-unique-small sub-kvs sub-kvs 0)) -5)
+             ((not (or (null sub-kvs) (has-direct-kv? sub-kvs)))
+              (let ((nb1 (err-table (fx+ depth 1) (cons k rpath) sub-kvs t nb cap)))
+                (if (fx< nb1 0) nb1 (err-subs rest depth rpath plen nb1 cap))))
+             (t
+              (let ((pl1 (err-get-plen root? plen rpath nb 1 cap)))
+                (if (and (not root?) (fx< pl1 0)) pl1
+                  (let ((nb1 (err-hdr-body nil root? pl1 k (fx+ depth 1) (cons k rpath) sub-kvs t nb cap)))
+                    (if (fx< nb1 0) nb1 (err-subs rest depth rpath pl1 nb1 cap))))))))
+          ((TArray elems)
+           (if (and (pairp elems) (all-tables? elems))
+             (let ((pl1 (err-get-plen root? plen rpath nb 2 cap)))
+               (if (and (not root?) (fx< pl1 0)) pl1
+                 (let ((nb1 (err-aot elems depth rpath pl1 k nb cap)))
+                   (if (fx< nb1 0) nb1 (err-subs rest depth rpath pl1 nb1 cap)))))
+             (err-subs rest depth rpath plen nb cap)))
+          (_ (err-subs rest depth rpath plen nb cap))))))
+
+  ;; Cold error diagnoser for a table body, invoked only when direct !strbuf formatting returns empty on error.
+  (def- err-table ((depth i64) (rpath (list str)) (kvs (list (pair str TomlVal))) (checked? bool)
+                   (nb i64) (cap i64)) -> i64
+    (cond
+      ((fx> depth (max-parse-depth)) -4)
+      ((and (not checked?) (not (check-unique-small kvs kvs 0))) -5)
+      (t (let ((nb1 (err-direct kvs depth nb cap)))
+           (if (fx< nb1 0) nb1 (err-subs kvs depth rpath -1 nb1 cap))))))
 
   ;; Serializes a root TTable to canonical, round-trippable TOML v1.0.0 capped at max-out (<= 64 MiB).
   (def toml-format-opts ((val TomlVal) (max-out i64)) -> (res/Result str str)
     (let ((cap (clamp-cap max-out (max-format-bytes))))
       (match val
         ((TTable kvs)
-         (match (fmt-table-body (FmtBuf nil 0 nil) 0 cap 0 nil kvs)
-           ((FmtErr m) (res/Err m))
-           ((FmtOk buf _nb)
-            (match buf
-              ((FmtBuf acc _k blocks) (res/Ok (join-chunks blocks acc)))))))
+         (cond
+           ((null kvs) (res/Ok ""))
+           ((not (check-unique-small kvs kvs 0)) (res/Err "toml: duplicate key in table"))
+           (t
+            (let* (((sb0 !strbuf) (strbuf-new (if (fx< cap 512) (if (fx< cap 16) 16 cap) 512)))
+                   ((sb1 !strbuf) (fmt-direct-kvs kvs 0 nil kvs nil cap sb0)))
+              (if (fx= (strbuf-len sb1) 0)
+                (res/Err (case (err-table 0 nil kvs t 0 cap)
+                           (-2 "toml: invalid UTF-8 in string")
+                           (-3 "toml: invalid datetime in value")
+                           (-4 "toml: formatting exceeds max depth")
+                           (-5 "toml: duplicate key in table")
+                           (-6 "toml: expected table in array of tables")
+                           (else "toml: formatted output exceeds size limit")))
+                (res/Ok (strbuf-to-str sb1)))))))
         (_ (res/Err "toml: root value must be a table")))))
 
   ;; Serializes a root TTable to canonical, round-trippable TOML v1.0.0 under the 64 MiB safety cap.
@@ -1417,9 +1849,9 @@
          (eq (tomldatetime-tz-kind a) (tomldatetime-tz-kind b))
          (fx= (tomldatetime-tz-min a) (tomldatetime-tz-min b))))
 
-  ;; Builds a map from unique table entries, returning None if duplicate keys exist.
+  ;; Builds a map in-place via affine !map from unique table entries, returning None if duplicate keys exist.
   (def- kvs->unique-map ((kvs (list (pair str TomlVal)))
-                         (acc (map str TomlVal))) -> (res/Option (map str TomlVal))
+                         (acc (!map str TomlVal))) -> (res/Option (map str TomlVal))
     (if (null kvs)
       (res/Some acc)
       (let* ((kv (car kvs))
@@ -1428,51 +1860,105 @@
           (res/None)
           (kvs->unique-map (cdr kvs) (put acc k (cdr kv)))))))
 
+  ;; Linearly finds key k in a small table entry list, returning the TomlVal or nil when absent.
+  (def- kvs-find ((kvs (list (pair str TomlVal))) (k str)) -> (? TomlVal)
+    (if (null kvs)
+      nil
+      (let ((kv (car kvs)))
+        (if (equal (car kv) k) (cdr kv) (kvs-find (cdr kvs) k)))))
+
+  ;; Compares two scalar values inline (zero allocation) or pushes container pairs onto work for constant-stack traversal.
+  (def- equal-pair-or-push ((va TomlVal) (vb TomlVal) (work (list (pair TomlVal TomlVal))))
+    -> (values bool (list (pair TomlVal TomlVal)))
+    (match va
+      ((TStr sa) (match vb ((TStr sb) (values (equal sa sb) work)) (_ (values nil work))))
+      ((TInt na) (match vb ((TInt nb) (values (toml-int-eq? na nb) work)) (_ (values nil work))))
+      ((TFloat xa) (match vb ((TFloat xb) (values (lx/f64-toml-eq? xa xb) work)) (_ (values nil work))))
+      ((TBool ba) (match vb ((TBool bb) (values (if ba bb (not bb)) work)) (_ (values nil work))))
+      ((TDateTime da) (match vb ((TDateTime db) (values (dt-equal? da db) work)) (_ (values nil work))))
+      ((TArray _) (match vb ((TArray _) (values t (cons (cons va vb) work))) (_ (values nil work))))
+      ((TTable _) (match vb ((TTable _) (values t (cons (cons va vb) work))) (_ (values nil work))))))
+
   ;; Compares value pairs on the work list in constant stack at any nesting depth.
   (def- equal-work ((work (list (pair TomlVal TomlVal)))) -> bool
     (if (null work)
       t
       (let* ((pr (car work))
+             (a (car pr))
              (b (cdr pr))
              (rest (cdr work)))
-        (match (car pr)
-          ((TStr sa) (match b ((TStr sb) (if (equal sa sb) (equal-work rest) nil)) (_ nil)))
-          ((TInt na) (match b ((TInt nb) (if (toml-int-eq? na nb) (equal-work rest) nil)) (_ nil)))
-          ((TFloat xa) (match b ((TFloat xb) (if (f64-toml-eq? xa xb) (equal-work rest) nil)) (_ nil)))
-          ((TBool ba) (match b ((TBool bb) (if (if ba bb (not bb)) (equal-work rest) nil)) (_ nil)))
-          ((TDateTime da) (match b ((TDateTime db) (if (dt-equal? da db) (equal-work rest) nil)) (_ nil)))
+        (match a
           ((TArray xs) (match b ((TArray ys) (equal-push-items xs ys rest)) (_ nil)))
-          ((TTable ka) (match b ((TTable kb) (equal-push-table ka kb rest)) (_ nil)))))))
+          ((TTable ka) (match b ((TTable kb) (equal-push-table ka kb rest)) (_ nil)))
+          (_
+           (bind (ok work1) (equal-pair-or-push a b rest)
+             (if ok (equal-work work1) nil)))))))
 
-  ;; Pushes the element pairs of two arrays onto work and continues comparing (nil on a length mismatch).
+  ;; Compares array elements inline for scalars and pushes only nested containers onto work.
   (def- equal-push-items ((xs (list TomlVal)) (ys (list TomlVal)) (work (list (pair TomlVal TomlVal)))) -> bool
     (cond
       ((and (null xs) (null ys)) (equal-work work))
       ((or (null xs) (null ys)) nil)
-      (t (equal-push-items (cdr xs) (cdr ys) (cons (cons (car xs) (car ys)) work)))))
+      (t
+       (bind (ok work1) (equal-pair-or-push (car xs) (car ys) work)
+         (if ok (equal-push-items (cdr xs) (cdr ys) work1) nil)))))
 
-  ;; Pushes the value pairs of two tables onto work and continues comparing.
+  ;; Compares two small (<= 12 key) equal-length tables with zero allocation (same-order fast path + linear lookup).
+  (def- equal-small-table ((ka (list (pair str TomlVal))) (ka-all (list (pair str TomlVal))) (idx i64)
+                           (kb-cur (list (pair str TomlVal))) (kb-all (list (pair str TomlVal)))
+                           (work (list (pair TomlVal TomlVal)))) -> bool
+    (if (null ka)
+      (equal-work work)
+      (let* ((ea (car ka)) (k (car ea)) (va (cdr ea))
+             (same? (and (pairp kb-cur) (equal (car (car kb-cur)) k))))
+        (if (kvs-prefix-has? ka-all idx k)
+          nil
+          (let ((vb (if same? (cdr (car kb-cur)) (kvs-find kb-all k))))
+            (if (null vb)
+              nil
+              (bind (ok work1) (equal-pair-or-push va vb work)
+                (if ok
+                  (equal-small-table (cdr ka) ka-all (fx+ idx 1) (if same? (cdr kb-cur) nil) kb-all work1)
+                  nil))))))))
+
+  ;; Dispatches table equality across empty, 1-key, small (<= 12 keys, zero HAMT), and large (> 12 keys, affine !map) paths.
   (def- equal-push-table ((ka (list (pair str TomlVal))) (kb (list (pair str TomlVal)))
                           (work (list (pair TomlVal TomlVal)))) -> bool
-    (if (not (fx= (len ka) (len kb)))
-      nil
-      (match (kvs->unique-map ka (make-map))
-        ((res/None) nil)
-        ((res/Some _ma)
-         (match (kvs->unique-map kb (make-map))
-           ((res/None) nil)
-           ((res/Some mb) (equal-push-kvs ka mb work)))))))
+    (cond
+      ((and (null ka) (null kb)) (equal-work work))
+      ((or (null ka) (null kb)) nil)
+      ((and (null (cdr ka)) (null (cdr kb)))
+       (let ((ea (car ka)) (eb (car kb)))
+         (if (equal (car ea) (car eb))
+           (bind (ok work1) (equal-pair-or-push (cdr ea) (cdr eb) work)
+             (if ok (equal-work work1) nil))
+           nil)))
+      (t
+       (let ((la (len ka)))
+         (cond
+           ((not (fx= la (len kb))) nil)
+           ((fx<= la 12) (equal-small-table ka ka 0 kb kb work))
+           (t
+            (let (((s0 (!map str bool)) (make-map)))
+              (if (not (check-unique-map ka s0))
+                nil
+                (let (((m0 (!map str TomlVal)) (make-map)))
+                  (match (kvs->unique-map kb m0)
+                    ((res/None) nil)
+                    ((res/Some mb) (equal-push-kvs ka mb work))))))))))))
 
-  ;; Pushes (va . vb) for every (k . va) of kvs whose key k is in mb, then continues comparing.
+  ;; Matches remaining entries of kvs against unique HAMT mb, comparing scalars inline and pushing containers onto work.
   (def- equal-push-kvs ((kvs (list (pair str TomlVal))) (mb (map str TomlVal))
                         (work (list (pair TomlVal TomlVal)))) -> bool
     (if (null kvs)
       (equal-work work)
-      (let ((k (car (car kvs))))
+      (let* ((kv (car kvs)) (k (car kv)))
         (if (has mb k)
-          (equal-push-kvs (cdr kvs) mb (cons (cons (cdr (car kvs)) (get mb k)) work))
+          (bind (ok work1) (equal-pair-or-push (cdr kv) (get mb k) work)
+            (if ok (equal-push-kvs (cdr kvs) mb work1) nil))
           nil))))
 
   ;; Structural TOML equality (order-independent tables, NaN == NaN, exact 64-bit ints, -0.0 != +0.0).
   (def toml-equal? ((a TomlVal) (b TomlVal)) -> bool
-    (equal-work (list (cons a b)))))
+    (bind (ok work) (equal-pair-or-push a b nil)
+      (if ok (equal-work work) nil))))

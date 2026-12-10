@@ -11,7 +11,7 @@
           jbcprog-code jbcprog-n-ins jbcprog-n-regs jbcprog-var-names jbcprog-var-regs jbcprog-strs
           js-compile js-verify-jbc js-exec-compiled js-exec-fast
           js-install-builtins js-json-parse js-json-stringify js-val-to-source
-          js-exec-forgiving js-dispatch-forgiving js-realm-snapshot js-realm-restore)
+          js-exec-forgiving js-dispatch-forgiving js-dispatch-forgiving-v12 js-realm-snapshot js-realm-restore)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -422,9 +422,11 @@
   (def- arg-s ((xs (list js/JsVal)) (i i64)) -> str
     (if (>= i (len xs)) "undefined" (js/js-val-to-str (at xs i))))
 
-  ;; Values of an object's keys, in key order.
+  ;; Values of an object's public keys in key order (engine-internal forbidden sentinel keys are omitted).
   (def- obj-vals ((m (map str js/JsVal)) (ks (list str)) (acc (list js/JsVal))) -> (list js/JsVal)
-    (if (null ks) (reverse acc) (obj-vals m (cdr ks) (cons (get m (car ks)) acc))))
+    (if (null ks)
+      (reverse acc)
+      (obj-vals m (cdr ks) (if (bi/js-prop-forbidden? (car ks)) acc (cons (get m (car ks)) acc)))))
 
   ;; Shallow byte size of a native argument list (for catchable-error fuel charging without walking container DAGs).
   (def- shallow-list-bytes ((xs (list js/JsVal)) (acc i64)) -> i64
@@ -587,11 +589,12 @@
       sb
       (ser-arr xs (+ i 1) n d src? cap (ser-go (at xs i) (+ d 1) src? cap (if (= i 0) sb (strbuf-push-byte! sb 44))))))
 
-  ;; Object members of a serialization (JSON skips undefined and function values; stops once over cap).
+  ;; Object members of a serialization (JSON skips undefined, function, and internal sentinel keys; stops once over cap).
   (def- ser-obj ((m (map str js/JsVal)) (ks (list str)) (d i64) (src? bool) (cap i64) (first bool) (sb !strbuf)) -> !strbuf
     (cond
       ((or (null ks) (> (strbuf-len sb) cap)) sb)
-      ((and (not src?) (skip-ser? (get m (car ks)))) (ser-obj m (cdr ks) d src? cap first sb))
+      ((and (not src?) (or (bi/js-prop-forbidden? (car ks)) (skip-ser? (get m (car ks)))))
+       (ser-obj m (cdr ks) d src? cap first sb))
       (t (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
                 ((s2 !strbuf) (strbuf-push-byte! (bi/quote-go (car ks) 0 (len (car ks)) (not src?) (strbuf-push-byte! s1 34)) 58)))
            (ser-obj m (cdr ks) d src? cap nil (ser-go (get m (car ks)) (+ d 1) src? cap s2))))))
@@ -671,7 +674,7 @@
       -> (res/Result JsonRoom str)
     (if (null ks) (json-room fuel space heap)
       (let ((k (car ks)) (v (get m (car ks))))
-        (if (skip-ser? v) (json-measure-object m (cdr ks) d first fuel space heap)
+        (if (or (bi/js-prop-forbidden? k) (skip-ser? v)) (json-measure-object m (cdr ks) d first fuel space heap)
           (match (json-measure-string k fuel (- space (if first 1 2)) heap)
             ((res/Err e) (res/Err e))
             ((res/Ok key-left)
@@ -1016,12 +1019,12 @@
                  ((res/Err _) (js/js-penalize-err (at res0 0) limits t)))))
       (vec r1 (at res0 1) (at res0 2))))
 
-  ;; Run each handler source with the forgiving runner (passing hidden V12 event object to `/*ev12*/` function handlers).
+  ;; Run each handler source with the forgiving runner (passing hidden V12 event object to tagged V12 function handlers).
   (def- dispatch-go ((hs (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64) (sk i64)) -> (tuple js/JsRealm i64 i64)
     (if (null hs)
       (vec r ran sk)
       (let ((h (car hs)))
-        (if (and (>= (len h) 8) (equal (sub h 0 8) "/*ev12*/"))
+        (if (js/js-handler-v12? h)
           (let ((ex (js/js-exec-handler-v12-ex h r lims)))
             (if (at ex 0)
               (dispatch-go (cdr hs) (at ex 1) lims (+ ran 1) sk)
@@ -1029,16 +1032,21 @@
           (let ((x (js-exec-forgiving-no-flush h r lims)))
             (dispatch-go (cdr hs) (at x 0) lims (+ ran (at x 1)) (+ sk (at x 2))))))))
 
-  ;; Dispatch an event to node-id's listeners with the forgiving runner and live V12 event object: (realm ran skipped).
-  (def js-dispatch-forgiving ((realm js/JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits))
-      -> (tuple js/JsRealm i64 i64)
-    (let* ((r0 (js/js-bind-event-v12 realm node-id evt-name "" ""))
+  ;; Dispatch an event with explicit V12 `key` and `target-val` to node-id's listeners: (realm ran skipped).
+  (def js-dispatch-forgiving-v12 ((realm js/JsRealm) (node-id str) (evt-name str) (key str) (target-val str)
+                                  (limits lim/BrowserLimits)) -> (tuple js/JsRealm i64 i64)
+    (let* ((r0 (js/js-bind-event-v12 realm node-id evt-name key target-val))
            (res0 (dispatch-go (js/js-listeners-for r0 node-id evt-name) r0 limits 0 0))
            (r-unb (js/js-unbind-event-v12 (at res0 0)))
            (r1 (match (js/js-flush-timers r-unb limits)
                  ((res/Ok rf) rf)
                  ((res/Err _) (js/js-penalize-err r-unb limits t)))))
       (vec r1 (at res0 1) (at res0 2))))
+
+  ;; Dispatch an event to node-id's listeners with the forgiving runner and live V12 event object: (realm ran skipped).
+  (def js-dispatch-forgiving ((realm js/JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits))
+      -> (tuple js/JsRealm i64 i64)
+    (js-dispatch-forgiving-v12 realm node-id evt-name "" "" limits))
 
   ;; --- Persisted page script state (variables and listeners as re-evaluable sources) ---
 

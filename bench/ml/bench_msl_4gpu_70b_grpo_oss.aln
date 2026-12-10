@@ -1,53 +1,50 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/bench_msl_4gpu_70b_grpo_oss.aln -- 4x A100-80GB TP4 Llama-3.3-70B Online GRPO & DPO
+;;; bench/ml/bench_msl_4gpu_70b_grpo_oss.aln -- MSL-16 Unified Single-Process Zero-Copy 4x A100-80GB
+;;; Llama-3.3-70B GRPO & DPO Post-Training RL Loop
 ;;;
-;;; Single-load 4-GPU TP4 benchmark on real 80-layer Llama-3.3-70B-Instruct (/tmp/ckpts/llama3_3_70b)
-;;; W4A16 (~12.4 GiB/GPU model, ~15.8-19.3 GiB/GPU peak) + LoRA r=16 with CUDA-Graphed 80-layer
-;;; rollout decode, PCIe/SHM oneshot/twoshot AllReduce (ALIEN_ML_DIST_ONESHOT_BYTES=1048576,
-;;; symmetric NCCL_SHM_DISABLE=0), zero-extra-VRAM alpha=0 reference policy, single-pass fused
-;;; GRPO surrogate + Schulman KL, fused AdamW, and 0.00 ms weight sync.
-;;;
-;;; Cells (3 measured trials each):
-;;;   dpo_70b_b4_s256, dpo_70b_b4_s512,
-;;;   grpo_70b_p2_g4_gen64, grpo_70b_p2_g8_gen64, grpo_70b_p2_g8_gen128
+;;; Single Alien process driving all 4 CUDA daemons (GPUs 0..3) in parallel over pipelined AF_UNIX:
+;;;   * Real 80-layer Llama-3.3-70B-Instruct AutoAWQ W4A16 base loaded ONCE (~12.0 GiB/GPU) +
+;;;     trainable FP32/BF16 LoRA r=16 adapters on all 4 fused projections (QKV, O, Gate+Up, Down)
+;;;   * Phase 1: Shared-prefix prefill + mb=2 zero-bubble CUDA-Graphed 80L TP4 rollout directly on
+;;;     resident base + live BF16 LoRA shadows (0.00 ms weight sync / 0 copy / 0 recapture)
+;;;   * Phase 2: Zero-extra-VRAM frozen reference logprobs (alpha=0) + actor logprobs via 4x faster
+;;;     vocab-parallel TP4 LM head (RL_TP_LOGPROB_PART/FINISH) + mb=2 async PCIe AllReduce overlap
+;;;   * Phase 3: Fused GRPO surrogate + Schulman KL (RL_TP_GRPO_WEIGHTS/SOFTMAX_BWD) + zero-remat
+;;;     mb=2-overlapped LoRA backward + bucketed async grad AllReduce + TP4 global clip + fused
+;;;     multi-tensor AdamW + instant in-place BF16 shadow refresh.
 
 (import str :as s)
 (import sh :as sh)
+(import sjson :as sj)
 (import ml.runtime :as rt)
-(import ml.llama3_qlora :as ql)
-(import ml.llama3_70b_qlora :as ql70)
-(import ml.llama3_70b_rl :as rl70)
-
-;; Unwraps (ok . v) or aborts with context.
-(def- must ((label str) (r (pair sym any))) -> any !io
-  (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" label "]: " (str (cdr r))))))
+(import ml.tp4_awq_engine :as tp4)
+(import ml.tp4_70b_grpo_model :as gm)
+(import ml.tp4_70b_grpo_rollout :as gro)
+(import ml.tp4_70b_grpo :as gr)
 
 ;; Reads CLI option value after flag, or returns fallback.
-(def- opt-str ((args (list str)) (flag str) (fallback str)) -> str
-  (cond ((or (null args) (null (cdr args))) fallback)
+(def- opt-str ((args (list str)) (flag str) (fb str)) -> str
+  (cond ((or (null args) (null (cdr args))) fb)
         ((equal (car args) flag) (car (cdr args)))
-        (t (opt-str (cdr args) flag fallback))))
+        (t (opt-str (cdr args) flag fb))))
 
 ;; Reads integer CLI option value after flag, or returns fallback.
-(def- opt-int ((args (list str)) (flag str) (fallback i64)) -> i64
-  (let ((v (s/parse-int-strict (opt-str args flag ""))))
-    (if (null v) fallback v)))
-
-;; Parses integer from daemon INFO map.
-(def- info-int ((m (map str str)) (k str)) -> i64
-  (let ((v (s/parse-int-strict (map-get-or m k "0"))))
-    (if (null v) 0 v)))
+(def- opt-int ((args (list str)) (flag str) (fb i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str args flag "")))) (if (null v) fb v)))
 
 ;; Formats f64 to 4 decimal places.
 (def- f4 ((x f64)) -> str
   (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
          (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
-         (w (fx/ sc 10000)) (fr (fxmod sc 10000))
-         (fs (cond ((fx< fr 10) (cat "000" (str fr)))
-                   ((fx< fr 100) (cat "00" (str fr)))
-                   ((fx< fr 1000) (cat "0" (str fr)))
-                   (t (str fr)))))
-    (cat (if neg "-" "") (str w) "." fs)))
+         (w (fx/ sc 10000)) (fr (fxmod sc 10000)))
+    (cat (if neg "-" "") (str w) "." (s/pad-left (str fr) 4 "0"))))
+
+;; Formats f64 to 6 decimal places.
+(def- f6 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 1000000.0) 0.5)))
+         (w (fx/ sc 1000000)) (fr (fxmod sc 1000000)))
+    (cat (if neg "-" "") (str w) "." (s/pad-left (str fr) 6 "0"))))
 
 ;; Median of 3 f64 values.
 (def- med3 ((a f64) (b f64) (c f64)) -> f64
@@ -81,72 +78,80 @@
 ;; Builds prompt-masked DPO targets (first 25% of each row masked -100).
 (def- mk-dpo-tgts ((b i64) (seq i64) (ml i64) (r i64) (acc (list i64))) -> (list i64)
   (if (fx>= r b) (reverse acc)
-    (mk-dpo-tgts b seq ml (fx+ r 1) (dpo-tgt-row 0 seq ml (fx+ 7 (fx* r 19)) acc))))
+    (mk-dpo-tgts b seq ml (fx+ r 1) (dpo-row 0 seq ml (fx+ 7 (fx* r 19)) acc))))
 
-;; Appends one prompt-masked target row onto acc in reverse.
-(def- dpo-tgt-row ((i i64) (seq i64) (ml i64) (seed i64) (acc (list i64))) -> (list i64)
+;; Appends one prompt-masked target row onto reversed acc.
+(def- dpo-row ((i i64) (seq i64) (ml i64) (seed i64) (acc (list i64))) -> (list i64)
   (if (fx>= i seq) acc
     (let ((v (if (fx< i ml) -100 (fx+ 100 (fxmod (fx+ (fx* i 53) seed) 50000)))))
-      (dpo-tgt-row (fx+ i 1) seq ml seed (cons v acc)))))
+      (dpo-row (fx+ i 1) seq ml seed (cons v acc)))))
 
-;; Runs 1 warmup + 3 measured DPO trials. Returns (tots ro-med ref-med pol-med peak-gib).
-(def- bench-dpo70! ((sess rt/RtSession) (model ql70/Qlora70Model) (b i64) (seq i64))
-  -> (list any) (!io !fs !fs-ro !net !try)
-  (let* ((eng (must "dpo70 eng" (rl70/rl70-engine-new! sess model b seq)))
+;; Resets peak_bytes across all 4 daemons.
+(def- reset-peak4! ((ss (list rt/RtSession))) -> bool (!io !net !try)
+  (tp4/tp4-rpc-all! ss "RESET_PEAK" 30000)
+  t)
+
+;; Runs 1 warmup + 3 measured DPO trials: returns (tots ro-med ref-med pol-med peak-gib).
+(def- bench-dpo! ((ss (list rt/RtSession)) (md any) (b i64) (seq i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((tr (gr/grpo70-train-new! ss md b seq))
          (toks (mk-dpo-toks 0 (fx* b seq) nil))
          (tgts (mk-dpo-tgts b seq (fx/ seq 4) 0 nil))
-         (_wu (must "dpo70 wu" (rl70/rl70-dpo-step! sess eng toks tgts 0.1 0.0)))
-         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
-         (s0 (must "dpo70 s0" (rl70/rl70-dpo-step! sess eng toks tgts 0.1 0.0)))
-         (s1 (must "dpo70 s1" (rl70/rl70-dpo-step! sess eng toks tgts 0.1 0.0)))
-         (s2 (must "dpo70 s2" (rl70/rl70-dpo-step! sess eng toks tgts 0.1 0.0)))
+         (_wu (gr/grpo70-dpo-step! ss tr toks tgts 0.1 0.0))
+         (_rp (reset-peak4! ss))
+         (s0 (gr/grpo70-dpo-step! ss tr toks tgts 0.1 0.0))
+         (s1 (gr/grpo70-dpo-step! ss tr toks tgts 0.1 0.0))
+         (s2 (gr/grpo70-dpo-step! ss tr toks tgts 0.1 0.0))
          (r0 (get s0 "ref_ms")) (p0 (get s0 "pol_ms")) (t0 (f64+ r0 p0))
          (r1 (get s1 "ref_ms")) (p1 (get s1 "pol_ms")) (t1 (f64+ r1 p1))
          (r2 (get s2 "ref_ms")) (p2 (get s2 "pol_ms")) (t2 (f64+ r2 p2))
-         (info (must "info" (rt/rt-info sess)))
-         (pk-gib (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0)))
-    (rl70/rl70-engine-free! sess eng)
-    (list (list t0 t1 t2) 0.0 (med3 r0 r1 r2) (med3 p0 p1 p2) pk-gib)))
+         (pk (f64/ (f64 (tp4/tp4-peak-bytes! ss)) 1073741824.0)))
+    (gr/grpo70-train-free! ss tr)
+    (print-err (cat "[ALN70] dpo b=" (str b) " s=" (str seq) " tot=" (f4 (med3 t0 t1 t2))
+                    "ms ref=" (f4 (med3 r0 r1 r2)) "ms pol=" (f4 (med3 p0 p1 p2))
+                    "ms peak=" (f4 pk) "GiB"))
+    (list (list t0 t1 t2) 0.0 (med3 r0 r1 r2) (med3 p0 p1 p2) pk)))
 
 ;; Runs one GRPO trial returning (tot ro ref pol).
-(def- one-grpo70! ((sess rt/RtSession) (ro rl70/Rl70RolloutEngine) (eng rl70/Rl70Engine)
-                   (prompts (list (list i64))) (g i64) (gen-n i64) (seq i64)
-                   (advs (list f64)) (seed i64)) -> (list f64) (!io !fs !fs-ro !net !try)
-  (let* ((gr (must "ro70 gen" (rl70/rl70-rollout-generate! sess ro prompts gen-n 0.8 0.95 0 seed)))
-         (ro-ms (cdr gr))
-         (pk (rl70/rl70-pack-rollout-batch prompts (car gr) g seq 128001))
-         (st (must "grpo70 step" (rl70/rl70-grpo-step! sess eng (car pk) (cdr pk) advs 0.2 0.04 1 0.0)))
+(def- one-grpo! ((ss (list rt/RtSession)) (ro any) (tr any) (prompts (list (list i64)))
+                 (g i64) (gen-n i64) (seq i64) (advs (list f64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((gr0 (gro/grpo70-rollout-generate! ss ro prompts gen-n))
+         (ro-ms (cdr gr0))
+         (pk (gr/grpo70-pack-batch prompts (car gr0) g seq 128001))
+         (st (gr/grpo70-grpo-step! ss tr (car pk) (cdr pk) advs 0.2 0.04 0.0))
          (ref-ms (get st "ref_ms")) (pol-ms (get st "pol_ms")))
     (list (f64+ ro-ms (f64+ ref-ms pol-ms)) ro-ms ref-ms pol-ms)))
 
-;; Runs 1 warmup + 3 measured GRPO trials. Returns (tots ro-med ref-med pol-med peak-gib).
-(def- bench-grpo70! ((sess rt/RtSession) (model ql70/Qlora70Model)
-                     (p-loc i64) (g i64) (plen i64) (gen-n i64)) -> (list any) (!io !fs !fs-ro !net !try)
-  (let* ((b-loc (fx* p-loc g)) (seq (fx+ plen gen-n))
-         (ro (must "ro70 new" (rl70/rl70-rollout-new! sess model p-loc g (fx+ seq 8))))
-         (eng (must "eng70 new" (rl70/rl70-engine-new! sess model b-loc seq)))
-         (prompts (mk-prompts p-loc plen 17 nil))
-         (advs (rl70/rl70-expand-seq-adv (rl70/rl70-grpo-advantages (mk-rewards 0 b-loc nil) g) seq))
-         (_wu (one-grpo70! sess ro eng prompts g gen-n seq advs 42))
-         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
-         (r0 (one-grpo70! sess ro eng prompts g gen-n seq advs 101))
-         (r1 (one-grpo70! sess ro eng prompts g gen-n seq advs 102))
-         (r2 (one-grpo70! sess ro eng prompts g gen-n seq advs 103))
-         (info (must "info" (rt/rt-info sess)))
-         (pk-gib (f64/ (f64 (info-int info "peak_bytes")) 1073741824.0)))
-    (rl70/rl70-engine-free! sess eng)
-    (rl70/rl70-rollout-free! sess ro)
+;; Runs 1 warmup + 3 measured GRPO trials: returns (tots ro-med ref-med pol-med peak-gib).
+(def- bench-grpo! ((ss (list rt/RtSession)) (md any) (p-cnt i64) (g i64) (plen i64) (gen-n i64))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((b (fx* p-cnt g)) (seq (fx+ plen gen-n))
+         (ro (gro/grpo70-rollout-new! ss md p-cnt g (fx+ seq 8)))
+         (tr (gr/grpo70-train-new! ss md b seq))
+         (prompts (mk-prompts p-cnt plen 17 nil))
+         (advs (gr/grpo70-expand-adv (gr/grpo70-advantages (mk-rewards 0 b nil) g) seq))
+         (_wu (one-grpo! ss ro tr prompts g gen-n seq advs))
+         (_rp (reset-peak4! ss))
+         (r0 (one-grpo! ss ro tr prompts g gen-n seq advs))
+         (r1 (one-grpo! ss ro tr prompts g gen-n seq advs))
+         (r2 (one-grpo! ss ro tr prompts g gen-n seq advs))
+         (pk (f64/ (f64 (tp4/tp4-peak-bytes! ss)) 1073741824.0)))
+    (gr/grpo70-train-free! ss tr)
+    (gro/grpo70-rollout-free! ss ro)
+    (print-err (cat "[ALN70] grpo p=" (str p-cnt) " g=" (str g) " gen=" (str gen-n)
+                    " tot=" (f4 (med3 (nth 0 r0) (nth 0 r1) (nth 0 r2)))
+                    "ms ro=" (f4 (med3 (nth 1 r0) (nth 1 r1) (nth 1 r2)))
+                    "ms ref=" (f4 (med3 (nth 2 r0) (nth 2 r1) (nth 2 r2)))
+                    "ms pol=" (f4 (med3 (nth 3 r0) (nth 3 r1) (nth 3 r2)))
+                    "ms peak=" (f4 pk) "GiB"))
     (list (list (nth 0 r0) (nth 0 r1) (nth 0 r2))
           (med3 (nth 1 r0) (nth 1 r1) (nth 1 r2))
           (med3 (nth 2 r0) (nth 2 r1) (nth 2 r2))
           (med3 (nth 3 r0) (nth 3 r1) (nth 3 r2))
-          pk-gib)))
+          pk)))
 
 ;; Formats one JSON cell entry.
 (def- json-cell ((key str) (rec (list any)) (model-gib f64)) -> str
-  (let* ((tots (nth 0 rec))
-         (a (nth 0 tots)) (b (nth 1 tots)) (c (nth 2 tots))
-         (med (med3 a b c)))
+  (let* ((tots (nth 0 rec)) (a (nth 0 tots)) (b (nth 1 tots)) (c (nth 2 tots)) (med (med3 a b c)))
     (cat "\"" key "\":{\"total_step_ms\":" (f4 med)
          ",\"reps_ms\":[" (f4 a) "," (f4 b) "," (f4 c) "]"
          ",\"rollout_ms\":" (f4 (nth 1 rec))
@@ -156,80 +161,136 @@
          ",\"model_vram_gib\":" (f4 model-gib)
          ",\"vram_peak_gib\":" (f4 (nth 4 rec)) "}")))
 
-;; Worker rank executing single-load 80L TP4 70B benchmark across all 5 cells.
-(def- worker-run! ((rtbin str) (ckpt-dir str) (out-json str) (rank i64) (port i64))
+;; Formats f32-vec as JSON array string.
+(def- f32v->json ((v f32-vec) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (cat "[" (string-join (reverse acc) ",") "]")
+    (f32v->json v (fx+ i 1) n (cons (f6 (f64 (at v i))) acc))))
+
+;; Formats f64 list as JSON array string.
+(def- f64l->json ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (f64l->json (cdr xs) (cons (f6 (car xs)) acc))))
+
+;; Formats i64 list as JSON array string.
+(def- i64l->json ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+    (i64l->json (cdr xs) (cons (str (car xs)) acc))))
+
+;; Converts JSON vector of ints to (list i64).
+(def- jvec->i64l ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (jvec->i64l v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Converts JSON vector of floats to (list f64).
+(def- jvec->f64l ((v any) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (jvec->f64l v (fx+ i 1) n (cons (f64 (at v i)) acc))))
+
+;; Converts JSON vector of prompt int vectors to (list (list i64)).
+(def- jvec->prompts ((v any) (i i64) (n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i n) (reverse acc)
+    (let ((row (at v i)))
+      (jvec->prompts v (fx+ i 1) n (cons (jvec->i64l row 0 (len row) nil) acc)))))
+
+;; Runs strict shared-weight 3-step GRPO parity mode against PyTorch on 4 GPUs.
+(def- run-parity! ((rt-bin str) (pdir str) (pout str) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dec (sj/decode (read-file (cat pdir "/batch.json"))))
+         (bm (if (eq (car dec) 'ok) (cdr dec) (error "bad parity batch.json")))
+         (b (sj/jget-int bm "batch" 8)) (seq (sj/jget-int bm "seq" 32))
+         (g (sj/jget-int bm "g" 4)) (p (sj/jget-int bm "p" 2))
+         (gen-n (sj/jget-int bm "gen_len" 8)) (lr (sj/jget-f64 bm "lr" 0.01))
+         (toks-v (sj/jget-vec bm "tokens" (vec))) (tgts-v (sj/jget-vec bm "targets" (vec)))
+         (rews-v (sj/jget-vec bm "rewards" (vec))) (prs-v (sj/jget-vec bm "prompts" (vec)))
+         (toks (jvec->i64l toks-v 0 (len toks-v) nil))
+         (tgts (jvec->i64l tgts-v 0 (len tgts-v) nil))
+         (rews (jvec->f64l rews-v 0 (len rews-v) nil))
+         (prompts (jvec->prompts prs-v 0 (len prs-v) nil))
+         (advs-seq (gr/grpo70-advantages rews g))
+         (advs-tok (gr/grpo70-expand-adv advs-seq seq))
+         (ss (gm/grpo70-start! rt-bin port))
+         (md (gm/grpo70-load-bf16-parity! ss pdir 16 2.0))
+         (tr (gr/grpo70-train-new! ss md b seq))
+         (ro (gro/grpo70-rollout-new! ss md p g (fx+ seq 8)))
+         (lp-ref (car (gr/grpo70-ref-logprobs! ss tr toks tgts)))
+         (lp-a0 (car (gr/grpo70-actor-logprobs! ss tr toks tgts)))
+         (st0 (gr/grpo70-grpo-step! ss tr toks tgts advs-tok 0.2 0.04 lr))
+         (lp-a1 (car (gr/grpo70-actor-logprobs! ss tr toks tgts)))
+         (st1 (gr/grpo70-grpo-step! ss tr toks tgts advs-tok 0.2 0.04 lr))
+         (lp-a2 (car (gr/grpo70-actor-logprobs! ss tr toks tgts)))
+         (st2 (gr/grpo70-grpo-step! ss tr toks tgts advs-tok 0.2 0.04 lr))
+         (ro-post (car (gro/grpo70-rollout-generate! ss ro prompts gen-n))))
+    (gro/grpo70-rollout-free! ss ro)
+    (gr/grpo70-train-free! ss tr)
+    (gm/grpo70-model-free! ss md)
+    (let ((ah (tp4/tp4-active-handles! ss)))
+      (tp4/tp4-stop! ss)
+      (if (not (fx= ah 0)) (error (cat "parity active_handles leak: " (str ah))) nil)
+      (let ((js (cat "{\"active_handles\":0"
+                     ",\"advantages\":" (f64l->json advs-seq nil)
+                     ",\"lp_ref\":" (f32v->json lp-ref 0 (len lp-ref) nil)
+                     ",\"lp_actor_s0\":" (f32v->json lp-a0 0 (len lp-a0) nil)
+                     ",\"lp_actor_s1\":" (f32v->json lp-a1 0 (len lp-a1) nil)
+                     ",\"lp_actor_s2\":" (f32v->json lp-a2 0 (len lp-a2) nil)
+                     ",\"step_losses\":[" (f6 (get st0 "loss")) "," (f6 (get st1 "loss")) "," (f6 (get st2 "loss")) "]"
+                     ",\"step_kls\":[" (f6 (get st0 "kl")) "," (f6 (get st1 "kl")) "," (f6 (get st2 "kl")) "]"
+                     ",\"post_rollout_seq0\":" (i64l->json (car ro-post) nil) "}\n")))
+        (sh/write-atomic pout js 420)
+        (print-err (cat "[ALN70-PARITY] losses=[" (f6 (get st0 "loss")) "," (f6 (get st1 "loss")) ","
+                        (f6 (get st2 "loss")) "] active_handles=0"))
+        0))))
+
+;; Runs single-process 4-GPU TP4 80-layer Llama-3.3-70B benchmark across all 5 cells
+;; in either exact BF16+LoRA ("bf16") or AutoAWQ W4A16+LoRA QLoRA-style ("awq") mode.
+(def- run-bench! ((rt-bin str) (ckpt-dir str) (out-json str) (port i64) (prec str))
   -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((sess (must "start 70b" (rt/rt-start-device rtbin "cuda" rank)))
-         (res (xa-try (lambda ()
-                        (let* ((mesh (must "init mesh" (ql70/qlora70-init-mesh! sess rank 4 4 1 port "msl70")))
-                               (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.00015 0.9 0.999 0.00000001 0.01 1.0 256))
-                               (model (must "load 70b" (ql70/qlora70-load-dir! sess mesh ckpt-dir qcfg 42)))
-                               (model-gib (f64/ (f64 (ql70/qlora70model-weight-bytes model)) 1073741824.0))
-                               (d1 (bench-dpo70! sess model 4 256))
-                               (d2 (bench-dpo70! sess model 4 512))
-                               (g1 (bench-grpo70! sess model 2 4 64 64))
-                               (g2 (bench-grpo70! sess model 2 8 64 64))
-                               (g3 (bench-grpo70! sess model 2 8 64 128)))
-                          (if (fx= rank 0)
-                            (let ((cells (list
-                                    (json-cell "dpo_70b_b4_s256" d1 model-gib)
-                                    (json-cell "dpo_70b_b4_s512" d2 model-gib)
-                                    (json-cell "grpo_70b_p2_g4_gen64" g1 model-gib)
-                                    (json-cell "grpo_70b_p2_g8_gen64" g2 model-gib)
-                                    (json-cell "grpo_70b_p2_g8_gen128" g3 model-gib))))
-                              (print-err (cat "ALN70 model_vram_gib=" (f4 model-gib)
-                                              " dpo256=" (f4 (med3 (nth 0 (nth 0 d1)) (nth 1 (nth 0 d1)) (nth 2 (nth 0 d1))))
-                                              " dpo512=" (f4 (med3 (nth 0 (nth 0 d2)) (nth 1 (nth 0 d2)) (nth 2 (nth 0 d2))))
-                                              " g4_64=" (f4 (med3 (nth 0 (nth 0 g1)) (nth 1 (nth 0 g1)) (nth 2 (nth 0 g1))))
-                                              " g8_64=" (f4 (med3 (nth 0 (nth 0 g2)) (nth 1 (nth 0 g2)) (nth 2 (nth 0 g2))))
-                                              " g8_128=" (f4 (med3 (nth 0 (nth 0 g3)) (nth 1 (nth 0 g3)) (nth 2 (nth 0 g3))))))
-                              (if (fx> (len out-json) 0)
-                                (sh/write-atomic out-json
-                                  (cat "{" (string-join cells ",")
-                                       ",\"model_vram_gib\":" (f4 model-gib)
-                                       ",\"oneshot_bytes\":" (let ((ev (sh/getenv "ALIEN_ML_DIST_ONESHOT_BYTES")))
-                                                             (if (and (stringp ev) (fx> (len ev) 0)) ev "65536"))
-                                       ",\"nccl_shm_disable\":" (let ((ev (sh/getenv "NCCL_SHM_DISABLE")))
-                                                                (if (and (stringp ev) (fx> (len ev) 0)) ev "0"))
-                                       ",\"weights\":\"real_pretrained_llama3_3_70b\"}")
-                                  420)
-                                nil))
-                            nil)
-                          (ql70/qlora70-model-free! sess model)
-                          (ql70/qlora70-destroy-mesh! sess mesh)
-                          (ql70/qlora70-check-clean! sess))))))
-    (rt/rt-stop sess)
-    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "msl70 r" (str rank) " ERR: " (str (at res 1)))) 1))))
+  (let* ((bf16-p (equal prec "bf16"))
+         (ss (gm/grpo70-start! rt-bin port))
+         (nccl (tp4/tp4-nccl-version! ss))
+         (md (if bf16-p
+               (gm/grpo70-load-bf16-from-awq! ss ckpt-dir 16 2.0)
+               (gm/grpo70-load-awq! ss ckpt-dir 16 2.0)))
+         (model-gib (f64/ (f64 (get md 'model-bytes)) 1073741824.0))
+         (d1 (bench-dpo! ss md 4 256))
+         (d2 (bench-dpo! ss md 4 512))
+         (g1 (bench-grpo! ss md 2 4 64 64))
+         (g2 (bench-grpo! ss md 2 8 64 64))
+         (g3 (bench-grpo! ss md 2 8 64 128)))
+    (gm/grpo70-model-free! ss md)
+    (let ((ah (tp4/tp4-active-handles! ss)))
+      (tp4/tp4-stop! ss)
+      (if (not (fx= ah 0)) (error (cat "bench active_handles leak: " (str ah))) nil)
+      (let* ((cells (list (json-cell "dpo_70b_b4_s256" d1 model-gib)
+                          (json-cell "dpo_70b_b4_s512" d2 model-gib)
+                          (json-cell "grpo_70b_p2_g4_gen64" g1 model-gib)
+                          (json-cell "grpo_70b_p2_g8_gen64" g2 model-gib)
+                          (json-cell "grpo_70b_p2_g8_gen128" g3 model-gib)))
+             (wtag (if bf16-p "real_pretrained_llama3_3_70b_bf16" "real_pretrained_llama3_3_70b_awq_int4"))
+             (js (cat "{" (string-join cells ",")
+                      ",\"precision\":\"" prec "\""
+                      ",\"model_vram_gib\":" (f4 model-gib)
+                      ",\"nccl_version\":\"" nccl "\""
+                      ",\"oneshot_bytes\":1048576"
+                      ",\"nccl_shm_disable\":0"
+                      ",\"active_handles\":0"
+                      ",\"single_process\":true"
+                      ",\"weights\":\"" wtag "\"}\n")))
+        (if (fx> (len out-json) 0) (sh/write-atomic out-json js 420) nil)
+        (print (cat "MSL16_ALIEN_DONE precision=" prec " model_vram_gib=" (f4 model-gib) " active_handles=0 nccl=" nccl))
+        0))))
 
-;; Spawns 4 TP4 worker ranks of self.
-(def- spawn-ranks! ((self str) (r i64) (extra (list str)) (acc (list any))) -> (list any) (!io !exec !try)
-  (if (fx>= r 4) (reverse acc)
-    (spawn-ranks! self (fx+ r 1) extra
-      (cons (proc-spawn (append (list self "--role" "worker") (append extra (list "--rank" (str r))))) acc))))
-
-;; Waits for all spawned worker processes.
-(def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
-  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
-
-;; True iff every exit code is 0.
-(def- all-zero ((xs (list i64))) -> bool
-  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
-
-;; Entrypoint supporting coordinator (spawns 4 TP4 ranks) and worker role.
+;; CLI entrypoint supporting full 80L 70B benchmark (--precision bf16|awq) and shared-weight 3-step parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((argv (sys-argv)) (self (car argv)) (args (cdr argv))
-         (role (opt-str args "--role" "coord"))
-         (ckpt-dir (opt-str args "--ckpt-dir" "/tmp/ckpts/llama3_3_70b"))
+  (let* ((argv (sys-argv)) (args (cdr argv))
+         (ckpt-dir (opt-str args "--ckpt-dir" "/tmp/ckpts/llama3_3_70b_awq_int4"))
+         (prec (opt-str args "--precision" "bf16"))
          (out-json (opt-str args "--out-json" ""))
+         (pdir (opt-str args "--parity-dir" ""))
+         (pout (opt-str args "--parity-out" ""))
          (port (opt-int args "--port" 29711))
          (rt-flag (opt-str args "--rt" ""))
          (rt-env (sh/getenv "ALIEN_ML_RT_BIN"))
          (rt-bin (cond ((fx> (len rt-flag) 0) rt-flag)
                        ((and (stringp rt-env) (fx> (len rt-env) 0)) rt-env)
-                       (t (str (must "build" (rt/rt-build-daemon "." nil)))))))
-    (if (equal role "worker")
-      (worker-run! rt-bin ckpt-dir out-json (opt-int args "--rank" 0) port)
-      (let* ((extra (list "--rt" rt-bin "--ckpt-dir" ckpt-dir "--out-json" out-json "--port" (str port)))
-             (ps (spawn-ranks! self 0 extra nil))
-             (rcs (wait-all! ps nil)))
-        (if (all-zero rcs) 0 (error (cat "msl70 workers failed: " (str rcs))))))))
+                       (t (str (let ((r (rt/rt-build-daemon "." nil)))
+                                 (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))))))
+    (if (fx> (len pdir) 0)
+      (run-parity! rt-bin pdir pout port)
+      (run-bench! rt-bin ckpt-dir out-json port prec))))

@@ -67,13 +67,14 @@
           (set! i (+ i 1)))))
 
     ;; Reset the control/root regions of an off-stack TC before pooling or recycling it (same ranges as
-    ;; rt_acr_clear_tc: [0,512), [63392,63424), [65472,65536), [69632,69800), [122880,123008)).
+    ;; rt_acr_clear_tc: [0,512), [63392,63424), [65472,65536), [69632,69800), [122880,123008), plus R1 handle table).
     (routine "rt_acr_scrub_tc" ((tc i64)) -> ()
       (attrs noguard)
       (call-void "rt_acr_scrub_qwords" tc 64)
       (call-void "rt_acr_scrub_qwords" (+ tc 63392) 4)
       (call-void "rt_acr_scrub_qwords" (+ tc 65472) 8)
       (call-void "rt_acr_scrub_qwords" (+ tc 69632) 21)
+      (call-void "rt_acr_scrub_qwords" (+ tc 72704) 126)
       (call-void "rt_acr_scrub_qwords" (+ tc 122880) 16))
 
     ;; Release the c-str marshalling buffers still linked on a retiring actor's TC (TC+70064 ffi-cleanup-top: private
@@ -645,8 +646,9 @@
         (ret (if (or (!= (load i64 tp 208) 0) (!= (load i64 tp 200) 0) (!= (load i64 tp 320) 0)
                      (!= (load i64 tp 400) 0) (!= (load i64 tp 65472) 0) (!= (load i64 tp 65496) 0)
                      (!= (load i64 tp 69632) 0) (!= (load i64 tp 70040) 0)
-                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0) (!= (load i64 tp 122904) 0)
-                     (!= (load i64 tp 122984) 0)) 0 1))))
+                     (!= (load i64 tp 70056) 0) (!= (load i64 tp 70064) 0)
+                     (!= (load i64 tp 73696) 0) (!= (load i64 tp 73704) 0)
+                     (!= (load i64 tp 122904) 0) (!= (load i64 tp 122984) 0)) 0 1))))
 
     ;; Save or restore the five live TC ranges (same as rt_acr_clear_tc, except the base word).
     ;; HP/HL and stack roots remain on the suspended actor's stack; pointed-to heap mappings do not move.

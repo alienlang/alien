@@ -171,7 +171,7 @@
                (tid (if (fx>= (vec-len item) 3) (sc/mv-as-int (vec-ref item 1)) nil)))
            (cond
              ((or (null k) (null tid)) (res/Err (sc/STATUS-BAD-REQUEST)))
-             ((or (fx= k 1) (fx= k 2))
+             ((and (or (fx= k 1) (fx= k 2)) (fx= (vec-len item) 3))
               (match (sc/mv-to-dbrow (vec-ref item 2))
                 ((res/Err e) (res/Err e))
                 ((res/Ok row)
@@ -210,7 +210,7 @@
                               ((res/Ok srep1)
                                (decode-write-ops eng (loc/put-overlay ov tid pk nr) srep1 xs (fx+ i 1) n pt
                                                  (cons op1 ops) (cons tid tids) drops))))))))))))
-             ((fx= k 4)
+             ((and (fx= k 4) (fx= (vec-len item) 3))
               (let ((pk (sc/mv-as-int (vec-ref item 2))))
                 (if (null pk)
                   (res/Err (sc/STATUS-BAD-REQUEST))
@@ -231,17 +231,9 @@
   ;; Record a staged transaction onto CoreState with updated engine, staged-sync-rep, staged-tids, and last-staged-lsn.
   (def- commit-staged-state ((st CoreState) (eng1 en/Engine) (srep1 (? sy/SyncReplica)) (lsn i64)
                              (swi (ss/StagedWriteInfo (? sy/SyncReplica))) (pend-grp i64)) -> CoreState
-    (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/PHASE-READY) eng1
-                       (ss/corestate-live st) (ss/corestate-sync-rep st) srep1 (ss/corestate-sync-mgr st)
-                       pend-grp (ss/corestate-pending-flush-lsn st) (ss/corestate-sel-slot st)
-                       (ss/corestate-sel-manifest st) (ss/corestate-require-writable st)
-                       (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
-                       (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
-                       (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
-                       (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) nil (map) (map) 0 nil
-                       (map) 0 (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
-                       (ss/corestate-pending-reg-seg st) (put (ss/corestate-staged-tids st) lsn swi)
-                       (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) lsn nil nil))
+    (ss/core-state-with-ready-step st eng1 (ss/corestate-live st) (ss/corestate-sync-rep st) srep1
+                                   pend-grp (ss/corestate-pending-flush-lsn st)
+                                   (put (ss/corestate-staged-tids st) lsn swi) lsn nil nil))
 
   ;; Stage local WriteOps: uses ADSM (ADML-OP-SYNC-MERGE) when synced registers changed so original HLC timestamps
   ;; survive crash & replay bit-for-bit, and plain ADMW (ADML-OP-WRITE) for local-only writes!
@@ -550,17 +542,7 @@
                (t srep0)))
            (pglsn1 (if (and (fx> pglsn 0) (fx>= df pglsn)) 0 pglsn))
            (reg1 (if (null tids) (ss/corestate-live st) (lv/live-invalidate-tables (ss/corestate-live st) pub tids)))
-           (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/PHASE-READY)
-                                   eng1 reg1 rep1 srep1 (ss/corestate-sync-mgr st) pglsn1 pend-fl
-                                   (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
-                                   (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
-                                   (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
-                                   (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
-                                   (ss/corestate-max-seen-ckpt-id st) (ss/corestate-has-more-obsolete st)
-                                   (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                   (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
-                                   (ss/corestate-pending-reg-seg st) rem-m (ss/corestate-sub-specs st)
-                                   (ss/corestate-decode-budget st) 0 pub-ops pub-drops)))
+           (st1 (ss/core-state-with-ready-step st eng1 reg1 rep1 srep1 pglsn1 pend-fl rem-m 0 pub-ops pub-drops)))
       (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt pub) (pr/MvInt df) (sc/i64-list-to-mv (lv/live-dirty-ids reg1)))))))
 
   ;; OP-PERSISTED body: [up-to-lsn]. Also drains any held out-of-order pending-flush-lsn <= lsn (section 6.4).
@@ -607,21 +589,7 @@
                             (fx< lsn (en/engine-next-lsn eng)))
                      (let* ((pfl (ss/corestate-pending-flush-lsn st))
                             (npfl (if (fx> lsn pfl) lsn pfl))
-                            (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                                    (ss/PHASE-READY) eng (ss/corestate-live st)
-                                                    (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st)
-                                                    (ss/corestate-sync-mgr st) (ss/corestate-pending-group-lsn st)
-                                                    npfl (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
-                                                    (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
-                                                    (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
-                                                    (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
-                                                    (ss/corestate-max-seen-ckpt-id st)
-                                                    (ss/corestate-has-more-obsolete st)
-                                                    (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                                    (ss/corestate-active-structs st) (ss/corestate-active-reg-seg st)
-                                                    (ss/corestate-pending-reg-seg st) (ss/corestate-staged-tids st)
-                                                    (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 nil
-                                                    nil)))
+                            (st1 (ss/core-state-with-pending-flush st npfl)))
                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (en/engine-published-lsn eng))
                                                          (pr/MvInt (en/engine-durable-frontier eng))
                                                          (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))

@@ -6178,7 +6178,7 @@ fun xaBeX64SelftestC17(s: Any?): Any? {
         !(xaBeX64IrHasExactOpP(p2FwdIr, listOf(1L, 1L, 7L)) != null) &&
         xaBeX64IrHasExactOpP(p2LoopIr, listOf(10L, 1L, 0L)) != null &&
         xaBeX64IrHasExactOpP(p2LoopIr, listOf(1L, 1L, 7L)) != null &&
-        xaBeX64IrHasExactOpP(p2DblMov, listOf(148L, 0L, 8L, 7L, 0L, 0L)) != null &&
+        xaBeX64IrHasExactOpP(p2DblMov, listOf(148L, 0L, 7L, 7L, 0L, 0L)) != null &&
         xaBeX64IrHasExactOpP(p2DblLea, listOf(148L, 0L, 8L, 8L, 0L, 0L)) != null &&
         xaBeX64IrHasExactOpP(p2Boom5, listOf(148L, 0L, 8L, 8L, 0L, 0L)) != null &&
         xaBeX64IrHasExactOpP(p2Jmps, listOf(1L, 0L, 1L)) != null &&

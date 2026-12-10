@@ -79,16 +79,21 @@
       ((fx= (car xs) v) (remove-int (cdr xs) v acc))
       (t (remove-int (cdr xs) v (cons (car xs) acc)))))
 
-  ;; Allocate a register up to NEON cap `max-v` (`<= 20`, reserving `max-v..19` for inner loops), else spill slot.
+  ;; Allocate a register up to NEON cap `max-v` (clamped to `0..20`, reserving `cap..19` for inner loops), else spill.
   (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
     (let ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+          (cap-v
+            (cond
+              ((fx> max-v 20) 20)
+              ((fx< max-v 0) 0)
+              (t max-v)))
           (ug (LocPool-used-g lp))
           (uv (LocPool-used-v lp))
           (us (LocPool-used-s lp))
           (ms (LocPool-max-s lp))
           (mv (LocPool-max-v lp)))
       (if is-fp
-        (let ((bit (first-free-bit uv 0 max-v)))
+        (let ((bit (first-free-bit uv 0 cap-v)))
           (if (fx>= bit 0)
             (let* ((uv1 (fxor uv (fxshl 1 bit)))
                    (mv1 (if (fx> (fx+ bit 1) mv) (fx+ bit 1) mv)))

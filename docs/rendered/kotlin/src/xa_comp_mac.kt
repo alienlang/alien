@@ -1332,6 +1332,30 @@ fun xaBuiltinInfoFfi(name: Any?): Any? {
         name == "ffi-state-set" -> {
             return listOf(1L, "rt_ffi_state_set", "rt_clo_ffi_state_set")
         }
+        name == "ffi-handle-new" -> {
+            return listOf(1L, "rt_ffi_handle_new", "rt_clo_ffi_handle_new")
+        }
+        name == "ffi-handle-get" -> {
+            return listOf(1L, "rt_ffi_handle_get", "rt_clo_ffi_handle_get")
+        }
+        name == "ffi-handle-set" -> {
+            return listOf(2L, "rt_ffi_handle_set", "rt_clo_ffi_handle_set")
+        }
+        name == "ffi-handle-take" -> {
+            return listOf(1L, "rt_ffi_handle_take", "rt_clo_ffi_handle_take")
+        }
+        name == "ffi-handle-put" -> {
+            return listOf(2L, "rt_ffi_handle_put", "rt_clo_ffi_handle_put")
+        }
+        name == "ffi-handle-poison" -> {
+            return listOf(1L, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison")
+        }
+        name == "ffi-handle-free" -> {
+            return listOf(1L, "rt_ffi_handle_free", "rt_clo_ffi_handle_free")
+        }
+        name == "ffi-handle-valid-p" -> {
+            return listOf(1L, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p")
+        }
         name == "ffi-secret-alloc" -> {
             return listOf(1L, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc")
         }
@@ -4883,7 +4907,8 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 hname, "fx-", "string-length", "char-code", "length", "vec-len", "len",
                 "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len",
                 "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len",
-                "ffi-alloc-buf", "ffi-secret-alloc", "i64-popcnt", "i64-ctz", "i64-clz"
+                "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison",
+                "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz"
             ) != null) {
                 return 1L
             } else {
@@ -4920,7 +4945,9 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                     "ffi-read-u32",
                     "ffi-read-u32-be",
                     "ffi-read-u8",
-                    "ffi-zeroize!"
+                    "ffi-zeroize!",
+                    "ffi-handle-set",
+                    "ffi-handle-put"
                 ) != null) {
                 return 1L
             } else {

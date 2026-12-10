@@ -63,6 +63,10 @@
   ;; Maximum folder length in bytes for replicated bookmarks.
   (def- MAX-FOLDER-BYTES () -> i64 128)
 
+  ;; Bounded per-response row limit so every ADMC v1 reply fits the verified 256 KiB message budget
+  ;; (64 max-sized 2.7 KiB bookmark rows ~= 180 KiB <= 262,144 B).
+  (def- BROWSER-SYNC-MSG-ROWS () -> i64 64)
+
   ;; Browser sync replica wrapping db_mobile.sync/SyncReplica and its 4-peer LRU SyncManager.
   (struct BrowserSyncReplica
     (rep sy/SyncReplica)
@@ -382,7 +386,7 @@
            (if (or (not (sync-replica-guard? peers (total-stored-rows r1) req-b t))
                    (not (sync-replica-guard? peers (total-stored-rows rsp-r) req-b t)))
              (res/Err "ERR_SYNC_LIMIT: sync request exceeded verified replica or message policy")
-             (let* ((rr (sy/sync-respond rsp-r req-msg pt (sy/SYNC-MAX-MSG-ROWS)))
+             (let* ((rr (sy/sync-respond rsp-r req-msg pt (BROWSER-SYNC-MSG-ROWS)))
                     (rsp-r1 (sy/respondresult-replica rr))
                     (rsp-msg (sy/respondresult-resp rr))
                     (chg1 (if (sy/respondresult-changed rr) (fx+ chg 1) chg)))
@@ -423,6 +427,9 @@
       (cond
         ((fx= (len peer-id) 0) (res/Err "ERR_SYNC_ARG: peer-id must be non-empty"))
         ((fx< pt 0) (res/Err "ERR_SYNC_ARG: pt must be >= 0"))
+        ((fx= (sy/syncreplica-replica-id (browsersyncreplica-rep req))
+              (sy/syncreplica-replica-id (browsersyncreplica-rep rsp)))
+         (res/Err "ERR_SYNC_ARG: requester and responder replica-id must differ"))
         ((or (fx> req-rows (BROWSER-SYNC-MAX-ROWS))
              (fx> rsp-rows (BROWSER-SYNC-MAX-ROWS))
              (not (sync-replica-guard? req-peers req-rows 64 both-conf))
@@ -700,6 +707,9 @@
            (both-conf (and (confirmed-p req) (confirmed-p rsp))))
       (cond
         ((fx< pt 0) (res/Err "ERR_SYNC_ARG: pt must be >= 0"))
+        ((fx= (sy/syncreplica-replica-id (browsersyncreplica-rep req))
+              (sy/syncreplica-replica-id (browsersyncreplica-rep rsp)))
+         (res/Err "ERR_SYNC_ARG: requester and responder replica-id must differ"))
         ((or (not both-conf)
              (fx> req-rows (BROWSER-SYNC-MAX-ROWS))
              (fx> rsp-rows (BROWSER-SYNC-MAX-ROWS))

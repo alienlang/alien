@@ -489,10 +489,26 @@ export class OpfsDbSession {
 
   /** Close handle if open, delete file via removeEntry, and invalidate free-space sample (Storage Design §3.3, §7.4). */
   async deleteFile(fname) {
+    if (this._poisoned) {
+      throw new AlienDBError('poisoned', `refusing to delete ${fname} on poisoned session`);
+    }
+    if (
+      typeof fname !== 'string' ||
+      fname.length === 0 ||
+      fname === 'manifest.0' ||
+      fname === 'manifest.1' ||
+      fname === 'genesis.adms' ||
+      fname === '.lock' ||
+      fname === '.stable' ||
+      fname === '.destroying' ||
+      fname.startsWith('.') ||
+      (this._activeLogName && fname === this._activeLogName)
+    ) {
+      throw new AlienDBError('bad-arg', `refusing to delete protected file: ${fname}`);
+    }
     if (this._pinned.has(fname)) {
       const ent = this._pinned.get(fname);
       this._pinned.delete(fname);
-      if (this._activeLogName === fname) this._activeLogName = null;
       try { ent.handle.close(); } catch { /* ignore */ }
     }
     if (this._cache.has(fname)) {

@@ -2097,12 +2097,12 @@
     ((fx<= n 0) t)
     (t (xa-be-x64-list-longer-p (cdr xs) (fx- n 1)))))
 
-;; True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+;; True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 (def- xa-be-x64-tight-b1-p (xs h k)
   (cond
     ((or (null xs) (fx<= k 0)) nil)
     ((and (fx= (car (car xs)) 7) (equal (nth 1 (car xs)) h)) t)
-    ((fx= (car (car xs)) 60) nil)
+    ((let ((op (car (car xs)))) (or (fx= op 9) (fx= op 59) (fx= op 60))) nil)
     (t (xa-be-x64-tight-b1-p (cdr xs) h (fx- k 1)))))
 
 ;; Replace each hot back-edge `jmp H` to a collected unaligned loop header by a copy of H's test that branches back
