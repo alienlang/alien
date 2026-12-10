@@ -4213,7 +4213,11 @@ pub fn xa_air_l_cw_any_retguard_p(defs: Val, tfn: Val) -> Val {
 
 /// Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
-    let fn_sigs = nth(0, sd);
+    let fn_sigs = if al_truthy(&(xa_tgt_wasm_p(xa_cmod_target_desc(cmod)))) {
+        xa_sb_put(" ?wasm", true, nth(0, sd))
+    } else {
+        nth(0, sd)
+    };
     let defs = nth(1, sd);
     if ((!xa_cmod_trace_fn(cmod).is_none()) || al_truthy(&(xa_cmod_no_typecheck_p(cmod)))) {
         vec![fn_sigs, xa_vlin_sv_strip_defs(defs, cmod)]

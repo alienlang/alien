@@ -1658,6 +1658,8 @@ fn xa_be_a64_inst_word_pq(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word((1329615872 | al_wrap((xa_be_a64_chk_u(a3, 63, "shl imm") << 16))), a1, a2, 0)
     } else if __xar_case_k == sym("v-shl-s2") {
         xa_be_a64_dproc2_word((253776896 | al_wrap((xa_be_a64_chk_u(a3, 31, "shl imm") << 16))), a1, a2, 0)
+    } else if __xar_case_k == sym("raw-u32") {
+        a1
     } else {
         panic!("{}", concat("Unknown AArch64 opcode: ", op.to_string()));
     }

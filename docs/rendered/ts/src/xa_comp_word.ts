@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 75 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -627,9 +627,25 @@ export function xaWordRtKind(rtn: unknown): unknown {
     "rt_b_u8_vec_fill",
     "rt_fbip_u8_vec_fill",
     "rt_b_secret_slot_aead_seal_into",
-    "rt_fbip_secret_slot_aead_seal_into"
+    "rt_fbip_secret_slot_aead_seal_into",
+    "rt_b_u8_vec_byte_op",
+    "rt_fbip_u8_vec_byte_op",
+    "rt_b_u8_vec_lut256",
+    "rt_fbip_u8_vec_lut256",
+    "rt_b_u8_vec_swizzle4",
+    "rt_fbip_u8_vec_swizzle4",
+    "rt_b_u8_vec_deinterleave",
+    "rt_fbip_u8_vec_deinterleave",
+    "rt_b_u8_vec_interleave",
+    "rt_fbip_u8_vec_interleave",
+    "rt_b_u8_vec_macc_u8",
+    "rt_fbip_u8_vec_macc_u8",
+    "rt_b_u8_vec_resample_v16",
+    "rt_fbip_u8_vec_resample_v16"
   ))) {
     return "u8-vec";
+  } else if (al_truthy(xaStrIn(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h"))) {
+    return "i32-vec";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
     return "strbuf";
   } else {
@@ -661,7 +677,7 @@ export function xaWordStrbufRtP(rtn: unknown): unknown {
  */
 export function xaWordRtKindFact(rtn: unknown): unknown {
   const k = xaWordRtKind(rtn);
-  if ((al_equal(k, "vec") || al_equal(k, "strbuf") || al_equal(k, "u8-vec"))) {
+  if ((al_equal(k, "vec") || al_equal(k, "strbuf") || al_equal(k, "u8-vec") || al_equal(k, "i32-vec"))) {
     return ["kind", k];
   } else {
     return null;
@@ -717,6 +733,13 @@ export function xaWordRtNogcP(rtn: unknown): unknown {
             "rt_media_hw_probe",
             "rt_crc32_ieee_hw",
             "rt_adler32_hw",
+            "rt_r4_byte_op_hw",
+            "rt_r4_swizzle4_hw",
+            "rt_r4_deinterleave_hw",
+            "rt_r4_interleave_hw",
+            "rt_r4_macc_u8_hw",
+            "rt_r4_resample_h_hw",
+            "rt_r4_resample_v16_hw",
             "rt_b_crc32_ieee_str",
             "rt_b_crc32_ieee_u8_vec",
             "rt_b_adler32_update",
@@ -852,7 +875,7 @@ export function xaWordRtArity3P(rtn: unknown): unknown {
 
 /**
  * Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
- * and u8-vec-copy.
+ * u8-vec-copy, and R4 5-arg hardware leaves.
  */
 export function xaWordRtArity5P(rtn: unknown): unknown {
   return xaStrIn(
@@ -863,7 +886,51 @@ export function xaWordRtArity5P(rtn: unknown): unknown {
     "rt_b_u8_vec_copy",
     "rt_fbip_u8_vec_copy",
     "rt_b_u8_vec_eq_range",
-    "rt_keccak1x_absorb_avx512"
+    "rt_keccak1x_absorb_avx512",
+    "rt_r4_swizzle4_hw",
+    "rt_r4_macc_u8_hw"
+  );
+}
+
+/** Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves. */
+export function xaWordRtArity6P(rtn: unknown): unknown {
+  return xaStrIn(
+    rtn,
+    "rt_b_u8_vec_lut256",
+    "rt_fbip_u8_vec_lut256",
+    "rt_b_u8_vec_swizzle4",
+    "rt_fbip_u8_vec_swizzle4",
+    "rt_r4_byte_op_hw",
+    "rt_r4_deinterleave_hw",
+    "rt_r4_interleave_hw",
+    "rt_r4_resample_h_hw",
+    "rt_r4_resample_v16_hw"
+  );
+}
+
+/** Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave. */
+export function xaWordRtArity7P(rtn: unknown): unknown {
+  return xaStrIn(
+    rtn,
+    "rt_b_u8_vec_deinterleave",
+    "rt_fbip_u8_vec_deinterleave",
+    "rt_b_u8_vec_interleave",
+    "rt_fbip_u8_vec_interleave"
+  );
+}
+
+/** Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins. */
+export function xaWordRtArity8P(rtn: unknown): unknown {
+  return xaStrIn(
+    rtn,
+    "rt_b_u8_vec_byte_op",
+    "rt_fbip_u8_vec_byte_op",
+    "rt_b_u8_vec_macc_u8",
+    "rt_fbip_u8_vec_macc_u8",
+    "rt_b_u8_vec_resample_h",
+    "rt_fbip_u8_vec_resample_h",
+    "rt_b_u8_vec_resample_v16",
+    "rt_fbip_u8_vec_resample_v16"
   );
 }
 

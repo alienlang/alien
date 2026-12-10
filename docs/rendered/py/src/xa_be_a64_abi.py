@@ -407,6 +407,12 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         return 3
     elif al_truthy(xa_word_rt_arity5_p(rt_name)):
         return 5
+    elif al_truthy(xa_word_rt_arity6_p(rt_name)):
+        return 6
+    elif al_truthy(xa_word_rt_arity7_p(rt_name)):
+        return 7
+    elif al_truthy(xa_word_rt_arity8_p(rt_name)):
+        return 8
     else:
         __xar_case_k = al_len(rt_name)
         if al_equal(__xar_case_k, 6):

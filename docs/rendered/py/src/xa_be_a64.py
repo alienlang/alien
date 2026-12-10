@@ -1469,6 +1469,8 @@ def xa_be_a64_inst_word_pq(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word((1329615872 | al_wrap((xa_be_a64_chk_u(a3, 63, "shl imm") << 16))), a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-shl-s2")):
         return xa_be_a64_dproc2_word((253776896 | al_wrap((xa_be_a64_chk_u(a3, 31, "shl imm") << 16))), a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("raw-u32")):
+        return a1
     else:
         raise RuntimeError(("Unknown AArch64 opcode: " + str(op)))
 

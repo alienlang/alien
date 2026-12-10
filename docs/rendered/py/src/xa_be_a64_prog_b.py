@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 148 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1022,71 +1022,22 @@ def xa_be_a64_collect_chunks_lbls(chunks, tbl):
     else:
         return xa_be_a64_collect_chunks_lbls(tail(chunks), xa_be_a64_collect_sdefs_into(nth(3, head(chunks)), tbl))
 
-# Route the original ABI entries to retained standalone alternatives using O(1) membership map `names-m`.
-# local
-def xa_be_a64_standalone_jit_stubs_m(alts, names_m, acc):
-    if (alts is None):
-        return acc
-    else:
-        edge = head(alts)
-        next = (
-            cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
-            if (al_truthy(xa_sb_has_p(tail(edge), names_m)) and
-                (not al_truthy(xa_sb_has_p(head(edge), names_m))))
-            else acc
-        )
-        return xa_be_a64_standalone_jit_stubs_m(tail(alts), names_m, next)
-
-# Unused JIT CLI stubs and standalone forwarding stubs from O(1) kept-routine map `names-m`.
-# local
-def xa_be_a64_unused_jit_cli_stubs_m(names_m):
-    s0 = (
-        [
-            [sym("lbl"), "rt_sandbox_worker_main"],
-            [sym("movz"), 0, 1, 0],
-            [sym("movz"), 8, 94, 0],
-            [sym("svc"), 0]
-        ]
-        if (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names_m)))
-        else None
-    )
-    s1 = (
-        cons(
-            [sym("lbl"), "rt_w2s_jit_cli_exec"],
-            cons([sym("movz"), 0, 1, 0], cons([sym("movz"), 8, 94, 0], cons([sym("svc"), 0], s0)))
-        )
-        if ((not al_truthy(xa_sb_has_p("rt_w2s_jit_cli_exec", names_m))) and
-            (not al_truthy(xa_sb_has_p("rt_aot_jit_cli_exec", names_m))))
-        else s0
-    )
-    s2 = (
-        cons([sym("lbl"), "rt_w2s_jit_cli_cleanup"], cons([sym("ret")], s1))
-        if (not al_truthy(xa_sb_has_p("rt_w2s_jit_cli_cleanup", names_m)))
-        else s1
-    )
-    alts = xa_append_fast(xa_air_rt_standalone_jit_alts(), xa_air_rt_zero_stub_alts())
-    return xa_be_a64_standalone_jit_stubs_m(alts, names_m, s2)
-
-# Filter label list `ks` to those registered in builtin closure table `bclo-tbl`.
-# local
-def xa_be_a64_bclo_filter(ks, bclo_tbl, acc):
-    if (ks is None):
-        return acc
-    else:
-        return xa_be_a64_bclo_filter(tail(ks), bclo_tbl, (cons(head(ks), acc) if al_truthy(xa_sb_has_p(head(ks), bclo_tbl)) else acc))
-
 # Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0):
     bclo_tbl = xa_air_rt_bclo_table()
-    raw_p = (pairp(rt_pr) and (pairp(tail(rt_pr)) and pairp(tail(tail(rt_pr)))))
-    rt_mod = (None if al_truthy(raw_p) else head(rt_pr))
-    rt_fn_lbl_map = (nth(3, rt_pr) if al_truthy(raw_p) else tail(rt_pr))
-    rt_mod_data = (head(rt_pr) if al_truthy(raw_p) else xa_air_mod_data(rt_mod))
+    rt_mod = (None if al_truthy(uses_jit_p) else head(rt_pr))
+    rt_fn_lbl_map = (nth(3, rt_pr) if al_truthy(uses_jit_p) else tail(rt_pr))
+    bclo_refs = (
+        map_keys(bclo_tbl)
+        if al_truthy(uses_jit_p)
+        else xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c))
+    )
+    rt_mod_data = (head(rt_pr) if al_truthy(uses_jit_p) else xa_air_mod_data(rt_mod))
     rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
     cmod0p = xa_air_preintern_data_loop(rt_mod_data, cmod0c)
     rt_res = (
         xa_be_a64_compile_full_rt_packed(nth(1, rt_pr), nth(2, rt_pr), rt_fn_lbl_map, rt_dm, cmod0p)
-        if al_truthy(raw_p)
+        if al_truthy(uses_jit_p)
         else xa_be_a64_compile_mod_packed_par(xa_air_mod_funcs(rt_mod), rt_fn_lbl_map, rt_dm, cmod0p, None, None)
     )
     rt_pl = (raise_err(tail(rt_res)) if al_truthy(xa_air_err_p(rt_res)) else tail(rt_res))
@@ -1095,14 +1046,18 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
     ipr = xa_be_a64_init_program_ir(cmod1, top_fn, fn_lbl_map0)
     modf = head(ipr)
     init_ir = tail(ipr)
-    jit_stubs = (None if al_truthy(uses_jit_p) else (xa_be_a64_unused_jit_cli_stubs_m(xa_air_rt_rform_names_map(nth(1, rt_pr), {})) if al_truthy(raw_p) else xa_be_a64_unused_jit_cli_stubs(rt_mod)))
+    bclo_refs_f = (
+        bclo_refs
+        if al_truthy(uses_jit_p)
+        else xa_be_a64_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
+    )
+    jit_stubs = (None if al_truthy(uses_jit_p) else xa_be_a64_unused_jit_cli_stubs(rt_mod))
     cli_main_p = (xa_air_m4b_main_export_p(cmod0c) if (not al_truthy(uses_jit_p)) else None)
     rt_refs = (
         None
         if al_truthy(uses_jit_p)
         else xa_be_a64_collect_chunks_rel_lbls(rt_chunks, xa_be_a64_collect_chunks_rel_lbls(u_chunks, {}))
     )
-    bclo_refs_f = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else (xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) if al_truthy(raw_p) else xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf))))
     shani_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_sha256_blocks_shani", rt_refs))
     crc32c_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_crc32c_hw", rt_refs))
     pfx_ir = xa_append_fast(xa_be_a64_trampoline_ir_shaken(cli_main_p, shani_p, crc32c_p), jit_stubs)
@@ -1180,8 +1135,7 @@ def xa_be_a64_merge_top_fused(top_res, mpl, new_id):
             return tail(m2)
 
 # Select the full raw runtime for JIT. Otherwise trim routines and data, preserving the diagnostics
-# of unbacked JIT calls and adding a worker entry only if its launching routine is reachable, returning raw
-# `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
+# of unbacked JIT calls and adding a worker entry only if its launching routine is reachable.
 # local
 def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs, daemon_p):
     if al_truthy(uses_jit_p):
@@ -1191,17 +1145,20 @@ def xa_be_a64_elf_rt_plan(uses_jit_p, refs, roots, bclo_refs, daemon_p):
         link_mode = cons(sym("compact"), xa_air_rt_compact_elf_alts(refs, extra_roots, daemon_p))
         raw = xa_air_rt_shaken_raw_from_refs_opts("aarch64", refs, extra_roots, link_mode, None)
         names = xa_air_rt_rform_names_map(nth(1, raw), {})
-        if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names)) and
-            (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names)))):
-            return xa_air_rt_shaken_raw_from_refs_opts(
+        live = (
+            xa_air_rt_shaken_raw_from_refs_opts(
                 "aarch64",
                 refs,
                 cons("rt_sandbox_worker_main", extra_roots),
                 link_mode,
                 None
             )
-        else:
-            return raw
+            if (al_truthy(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", names)) and
+                (not al_truthy(xa_sb_has_p("rt_sandbox_worker_main", names))))
+            else raw
+        )
+        fns = xa_air_rt_lower_routines(nth(1, live), "aarch64", nth(2, live))
+        return cons(xa_air_mk_mod("xa_rt_full", nth(0, live), fns, ["privileged"]), nth(3, live))
 
 # End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 # honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
@@ -4342,7 +4299,10 @@ def xa_a64md_adler32_ir(lbl):
 
 # Dispatch hand-assembled AArch64 `a64-media-hw` checksum leaves by routine name.
 def xa_a64_media_leaf_ir(fname, lbl):
-    if al_equal(fname, "rt_media_hw_probe"):
+    r4 = xa_a64_r4_media_leaf_ir(fname, lbl)
+    if (not (r4 is None)):
+        return r4
+    elif al_equal(fname, "rt_media_hw_probe"):
         return xa_a64md_probe_ir(lbl)
     elif al_equal(fname, "rt_crc32_ieee_hw"):
         return xa_a64md_crc32_ieee_ir(lbl)

@@ -2429,11 +2429,71 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return int64_t{1};
     }
+  } else if (al_equal(argc, int64_t{6}) && al_equal(hn, "u8-vec-lut256")) {
+    if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{2}) || al_equal(idx, int64_t{4})) {
+      return "u8-vec";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{6}) && al_equal(hn, "u8-vec-swizzle4")) {
+    if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{2})) {
+      return "u8-vec";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "u8-vec-deinterleave")) {
+    if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{3})) {
+      return "u8-vec";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "u8-vec-interleave")) {
+    if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{2})) {
+      return "u8-vec";
+    } else {
+      return int64_t{1};
+    }
   } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-blit-2d")) {
     if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{3})) {
       return "u8-vec";
     } else {
       return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-byte-op")) {
+    if (al_equal(idx, int64_t{1})) {
+      return "u8-vec";
+    } else if (al_equal(idx, int64_t{3}) || al_equal(idx, int64_t{5})) {
+      return int64_t{0};
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-macc-u8")) {
+    if (al_equal(idx, int64_t{1})) {
+      return int64_t{1};
+    } else if (al_equal(idx, int64_t{6}) || al_equal(idx, int64_t{7})) {
+      return "i64-vec";
+    } else {
+      return "u8-vec";
+    }
+  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-resample-h")) {
+    if (al_equal(idx, int64_t{0})) {
+      return "i32-vec";
+    } else if (al_equal(idx, int64_t{2})) {
+      return "u8-vec";
+    } else if (al_equal(idx, int64_t{1}) || al_equal(idx, int64_t{3})) {
+      return int64_t{1};
+    } else {
+      return "i64-vec";
+    }
+  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-resample-v16")) {
+    if (al_equal(idx, int64_t{0})) {
+      return "u8-vec";
+    } else if (al_equal(idx, int64_t{2})) {
+      return "i32-vec";
+    } else if (al_equal(idx, int64_t{1}) || al_equal(idx, int64_t{3})) {
+      return int64_t{1};
+    } else {
+      return "i64-vec";
     }
   } else {
     return nullptr;

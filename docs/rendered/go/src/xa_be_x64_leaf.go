@@ -4688,7 +4688,10 @@ func xaRtAdler32X64Ir() any {
 
 // Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 func xaX64MediaLeafIr(fname any) any {
-	if alEqual(fname, "rt_media_hw_probe") {
+	r4 := xaX64R4MediaLeafIr(fname)
+	if (!(r4 == nil)) {
+		return r4
+	} else if alEqual(fname, "rt_media_hw_probe") {
 		return xaRtMediaProbeX64Ir()
 	} else if alEqual(fname, "rt_crc32_ieee_hw") {
 		return xaRtCrc32IeeeX64Ir()
@@ -4722,7 +4725,7 @@ func xaMdRebaseLbls(ir any, base any, acc any) any {
 
 // Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 func xaX64CompileMediaLeaf(fname any, cmod any) any {
-	bl := xaBeX64ReserveBlkLbls(16, cmod)
+	bl := xaBeX64ReserveBlkLbls(32, cmod)
 	base := alHead(bl)
 	cmod2 := alTail(bl)
 	ir := xaMdRebaseLbls(xaX64MediaLeafIr(fname), base, nil)

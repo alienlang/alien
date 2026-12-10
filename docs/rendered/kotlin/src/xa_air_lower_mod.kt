@@ -4997,7 +4997,7 @@ fun xaAirLCwAnyRetguardP(defs: Any?, tfn: Any?): Any? {
 
 // Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 fun xaAirLCwApply(sd: Any?, cmod: Any?, tfn: Any?): Any? {
-    val fnSigs = nth(0L, sd)
+    val fnSigs = if (xaTgtWasmP(xaCmodTargetDesc(cmod)) != null) xaSbPut(" ?wasm", true, nth(0L, sd)) else nth(0L, sd)
     val defs = nth(1L, sd)
     if (xaCmodTraceFn(cmod) != null || xaCmodNoTypecheckP(cmod) != null) {
         return listOf(fnSigs, xaVlinSvStripDefs(defs, cmod))

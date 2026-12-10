@@ -958,29 +958,36 @@ xa_air_l_uniq_fresh_base(Bn, Argc) ->
 xa_air_l_ro_upd_idx(Bn, Argc) ->
     case ((Argc =:= 8) andalso (Bn =:= "f32-vec-dot-batch")) of
         true -> 7;
-        false -> case ((Argc =:= 8) andalso (Bn =:= "u8-vec-blit-2d")) of
-            true -> 0;
-            false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy")) of
+        false -> case ((Argc =:= 8) andalso (Bn =:= "u8-vec-byte-op")) of
+            true -> 1;
+            false -> case (((Argc =:= 8) andalso
+                    al_truthy(xa_str_in(Bn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) orelse
+                ((Argc =:= 7) andalso
+                    al_truthy(xa_str_in(
+                        Bn,
+                        "u8-vec-deinterleave",
+                        "u8-vec-interleave",
+                        "secret-slot-aead-seal-into",
+                        "secret-slot-aead-open-into"
+                    ))) orelse
+                ((Argc =:= 6) andalso al_truthy(xa_str_in(Bn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
+                ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy"))) of
                 true -> 0;
-                false -> case ((Argc =:= 7) andalso
-                    ((Bn =:= "secret-slot-aead-seal-into") orelse (Bn =:= "secret-slot-aead-open-into"))) of
-                    true -> 0;
-                    false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
-                        true -> 6;
-                        false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
-                            true -> 5;
-                            false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
-                                ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
-                                ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
-                                ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
-                                ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
-                                ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
-                                ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
-                                ((Argc =:= 4) andalso
-                                    ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
-                                true -> 0;
-                                false -> -1
-                            end
+                false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
+                    true -> 6;
+                    false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
+                        true -> 5;
+                        false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
+                            ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
+                            ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
+                            ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
+                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
+                            ((Argc =:= 4) andalso
+                                ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
+                            true -> 0;
+                            false -> -1
                         end
                     end
                 end
@@ -991,12 +998,22 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
 %% Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 %% `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 xa_air_l_ro_upd_base(Bn) ->
-    case (Bn =:= "f32-vec-rng-select") of
+    case al_truthy(xa_str_in(Bn, "f32-vec-rng-select", "u8-vec-resample-h")) of
         true -> "i32-vec";
-        false -> case ((Bn =:= "u8-vec-blit-2d") orelse
-            (Bn =:= "u8-vec-copy") orelse
-            (Bn =:= "secret-slot-aead-seal-into") orelse
-            (Bn =:= "secret-slot-aead-open-into")) of
+        false -> case al_truthy(xa_str_in(
+            Bn,
+            "u8-vec-blit-2d",
+            "u8-vec-copy",
+            "u8-vec-byte-op",
+            "u8-vec-lut256",
+            "u8-vec-swizzle4",
+            "u8-vec-deinterleave",
+            "u8-vec-interleave",
+            "u8-vec-macc-u8",
+            "u8-vec-resample-v16",
+            "secret-slot-aead-seal-into",
+            "secret-slot-aead-open-into"
+        )) of
             true -> "u8-vec";
             false -> case ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")) of
                 true -> "i64-vec";

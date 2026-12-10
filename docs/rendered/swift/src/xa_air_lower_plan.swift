@@ -1166,7 +1166,8 @@ private func xaAirLFinishArgsCallRt(_ data: Any?, _ vnames: Any?, _ kstk: Any?, 
     } else if (mvRtP != nil && effMv > 1) {
         let r = xaAirLEmitMv("r", effMv, "call.rt", callArgs, attrs, st1)
         return xaAirLReturn(["mv", r.0, nil, "call"], inTail, wantMv, kstk, r.1)
-    } else if xaAirLFfiInlineP(rtName) != nil {
+    } else if (xaAirLFfiInlineP(rtName) != nil &&
+        !(rtName == "rt_ffi_ptr_add" && xaSbHasP(" ?wasm", xaAirLStFnsigs(st1)) != nil)) {
         let r = xaAirLEmitFfiScalar(rtName, vnames, st1)
         return xaAirLReturn(["ok", r.0], inTail, wantMv, kstk, r.1)
     } else {

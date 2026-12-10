@@ -1781,6 +1781,22 @@ func xaBuiltinInfoU8(_ name: Any?) -> Any? {
         return [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
     } else if name == "u8-vec-eq-range" {
         return [5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"]
+    } else if name == "u8-vec-byte-op" {
+        return [8, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op"]
+    } else if name == "u8-vec-lut256" {
+        return [6, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256"]
+    } else if name == "u8-vec-swizzle4" {
+        return [6, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4"]
+    } else if name == "u8-vec-deinterleave" {
+        return [7, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave"]
+    } else if name == "u8-vec-interleave" {
+        return [7, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave"]
+    } else if name == "u8-vec-macc-u8" {
+        return [8, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8"]
+    } else if name == "u8-vec-resample-h" {
+        return [8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"]
+    } else if name == "u8-vec-resample-v16" {
+        return [8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"]
     } else if name == "u8-vec-find" {
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if name == "u8-vec-sum" {
@@ -4242,6 +4258,7 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                 (argc == 4 && hname == "i32-vec-filter-sel") ||
                 (argc == 5 && xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel") != nil) ||
                 (argc == 7 && hname == "i32-vec-pack-cond") ||
+                (argc == 8 && hname == "u8-vec-resample-h") ||
                 (argc == 10 && hname == "f32-vec-rng-select")) {
                 return "i32-vec"
             } else if ((argc == 1 && hname == "u8-vec-from-list") ||
@@ -4257,8 +4274,10 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                     ) != nil) ||
                 (argc == 4 && hname == "u8-vec-fill") ||
                 (argc == 5 && xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy") != nil) ||
-                (argc == 8 && hname == "u8-vec-blit-2d") ||
-                (argc == 6 && hname == "f64-vec-mask-filter")) {
+                (argc == 6 && xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4") != nil) ||
+                (argc == 7 && xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave") != nil) ||
+                (argc == 8 &&
+                    xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16") != nil)) {
                 return "u8-vec"
             } else if (argc == 2 && hname == "ffi-read-cstr") {
                 return "opt:str"

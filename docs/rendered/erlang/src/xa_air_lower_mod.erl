@@ -5064,7 +5064,10 @@ xa_air_l_cw_any_retguard_p(Defs, Tfn) ->
 
 %% Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 xa_air_l_cw_apply(Sd, Cmod, Tfn) ->
-    FnSigs = al_nth(0, Sd),
+    FnSigs = case al_truthy(xa_tgt_wasm_p(xa_cmod_target_desc(Cmod))) of
+        true -> xa_sb_put(" ?wasm", true, al_nth(0, Sd));
+        false -> al_nth(0, Sd)
+    end,
     Defs = al_nth(1, Sd),
     case ((not al_null(xa_cmod_trace_fn(Cmod))) orelse al_truthy(xa_cmod_no_typecheck_p(Cmod))) of
         true -> [FnSigs, xa_vlin_sv_strip_defs(Defs, Cmod)];

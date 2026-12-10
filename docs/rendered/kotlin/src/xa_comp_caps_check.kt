@@ -1027,13 +1027,21 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
         (argc == 8L && hn == "f32-vec-dot-batch") -> {
             return 7L
         }
-        (argc == 8L && hn == "u8-vec-blit-2d") -> {
-            return 0L
+        (argc == 8L && hn == "u8-vec-byte-op") -> {
+            return 1L
         }
-        (argc == 5L && hn == "u8-vec-copy") -> {
-            return 0L
-        }
-        (argc == 7L && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != null) -> {
+        ((argc == 8L &&
+                xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16") != null) ||
+            (argc == 7L &&
+                xaStrIn(
+                    hn,
+                    "u8-vec-deinterleave",
+                    "u8-vec-interleave",
+                    "secret-slot-aead-seal-into",
+                    "secret-slot-aead-open-into"
+                ) != null) ||
+            (argc == 6L && xaStrIn(hn, "u8-vec-lut256", "u8-vec-swizzle4") != null) ||
+            (argc == 5L && hn == "u8-vec-copy")) -> {
             return 0L
         }
         (argc == 7L && hn == "f32-vec-dot-rows") -> {
@@ -1097,6 +1105,12 @@ fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
             hn,
             "u8-vec-blit-2d",
             "u8-vec-copy",
+            "u8-vec-byte-op",
+            "u8-vec-lut256",
+            "u8-vec-swizzle4",
+            "u8-vec-deinterleave",
+            "u8-vec-interleave",
+            "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into"
         ) != null &&

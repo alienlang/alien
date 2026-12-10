@@ -1888,11 +1888,97 @@ fun xaTypBuiltinVec3Arg(hn: Any?, argc: Any?, idx: Any?): Any? {
                 return 1L
             }
         }
+        (argc == 6L && hn == "u8-vec-lut256") -> {
+            if (idx == 0L || idx == 2L || idx == 4L) {
+                return "u8-vec"
+            } else {
+                return 1L
+            }
+        }
+        (argc == 6L && hn == "u8-vec-swizzle4") -> {
+            if (idx == 0L || idx == 2L) {
+                return "u8-vec"
+            } else {
+                return 1L
+            }
+        }
+        (argc == 7L && hn == "u8-vec-deinterleave") -> {
+            if (idx == 0L || idx == 3L) {
+                return "u8-vec"
+            } else {
+                return 1L
+            }
+        }
+        (argc == 7L && hn == "u8-vec-interleave") -> {
+            if (idx == 0L || idx == 2L) {
+                return "u8-vec"
+            } else {
+                return 1L
+            }
+        }
         (argc == 8L && hn == "u8-vec-blit-2d") -> {
             if (idx == 0L || idx == 3L) {
                 return "u8-vec"
             } else {
                 return 1L
+            }
+        }
+        (argc == 8L && hn == "u8-vec-byte-op") -> {
+            when {
+                idx == 1L -> {
+                    return "u8-vec"
+                }
+                (idx == 3L || idx == 5L) -> {
+                    return 0L
+                }
+                else -> {
+                    return 1L
+                }
+            }
+        }
+        (argc == 8L && hn == "u8-vec-macc-u8") -> {
+            when {
+                idx == 1L -> {
+                    return 1L
+                }
+                (idx == 6L || idx == 7L) -> {
+                    return "i64-vec"
+                }
+                else -> {
+                    return "u8-vec"
+                }
+            }
+        }
+        (argc == 8L && hn == "u8-vec-resample-h") -> {
+            when {
+                idx == 0L -> {
+                    return "i32-vec"
+                }
+                idx == 2L -> {
+                    return "u8-vec"
+                }
+                (idx == 1L || idx == 3L) -> {
+                    return 1L
+                }
+                else -> {
+                    return "i64-vec"
+                }
+            }
+        }
+        (argc == 8L && hn == "u8-vec-resample-v16") -> {
+            when {
+                idx == 0L -> {
+                    return "u8-vec"
+                }
+                idx == 2L -> {
+                    return "i32-vec"
+                }
+                (idx == 1L || idx == 3L) -> {
+                    return 1L
+                }
+                else -> {
+                    return "i64-vec"
+                }
             }
         }
         else -> {
