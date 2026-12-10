@@ -480,6 +480,7 @@
     ((equal bn "symbolp") (equal k "sym"))
     ((equal bn "slicep") (equal k "slice"))
     ((equal bn "strbufp") (equal k "strbuf"))
+    ((equal bn "ext-bytes-p") (equal k "ext-bytes"))
     ((equal bn "pidp") (equal k "pid"))
     ((equal bn "pairp") nil)
     ((equal bn "mapp") (equal k "map"))
@@ -728,6 +729,7 @@
                (and (equal bn "symbolp") (equal inner "sym"))
                (and (equal bn "slicep") (equal inner "slice"))
                (and (equal bn "strbufp") (equal inner "strbuf"))
+               (and (equal bn "ext-bytes-p") (equal inner "ext-bytes"))
                (and (equal bn "pidp") (or (equal inner "pid") (and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "pid"))))
                (xa-gtyp-vn-pred-match-p bn inner)
                (and (equal bn "i64-vecp") (equal inner "i64-vec"))
@@ -774,6 +776,7 @@
        (t (cons t "__err__"))))
     ((equal bn "slicep") (if (xa-gtyp-narrow-scalar-ok-p inner "slice") (cons t "slice") (cons t "__err__")))
     ((equal bn "strbufp") (if (xa-gtyp-narrow-scalar-ok-p inner "strbuf") (cons t "strbuf") (cons t "__err__")))
+    ((equal bn "ext-bytes-p") (if (xa-gtyp-narrow-scalar-ok-p inner "ext-bytes") (cons t "ext-bytes") (cons t "__err__")))
     ((equal bn "pidp")
      (cond
        ((and (pairp inner) (equal (car inner) "g") (equal (nth 1 inner) "pid")) (cons t inner))
@@ -1652,7 +1655,7 @@
 (def xa-gtyp-scalar-str-p (t0)
   (and (stringp t0)
     (or (xa-sym-lit-p t0)
-      (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "pid" "fn" "future" "nil"))))
+      (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "ext-bytes" "pid" "fn" "future" "nil"))))
 
 ;; Length of a literal list argument (`(list e ...)`, `'(e ...)`, `nil`) written at a call site, or `nil`
 ;; when the argument is anything else or `list` is shadowed by a local or user definition.
@@ -1728,7 +1731,7 @@
 (def xa-gtyp-nolen-known-p (t0)
   (cond
     ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-nolen-known-p (nth 1 t0)))
-    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "pid" "fn" "future"))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "ext-bytes" "pid" "fn" "future"))
     ((and (pairp t0) (equal (car t0) "fn")) t)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "future" "pid"))
     ((xa-gtyp-or-p t0) (xa-gtyp-or-non-len-p (nth 1 t0)))
@@ -1739,7 +1742,7 @@
 ;; vectors stay legal.
 (def xa-gtyp-noidx-known-p (t0)
   (cond
-    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "pid" "fn" "future" "map"))
+    ((stringp t0) (xa-str-in t0 "i64" "f64" "bool" "sym" "strbuf" "ext-bytes" "pid" "fn" "future" "map"))
     ((and (pairp t0) (equal (car t0) "fn")) t)
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m"))) (xa-str-in (nth 1 t0) "map" "future" "pid"))
     ((xa-gtyp-or-p t0) (xa-gtyp-or-non-idx-p (nth 1 t0)))
