@@ -416,6 +416,28 @@
           ((ir/SKFrame) (periodic-step-loops (cdr sts) acc))
           (_ (periodic-step-loops (cdr sts) (fx+ acc (count-stmt-loops (ir/step-body st) 0))))))))
 
+  ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
+  (def- cfg-direct-outs-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
+    (cond
+      ((null ows) (fx= ch co))
+      (t (match (car ows)
+           ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (cfg-direct-outs-p (cdr ows) (fx+ ch 1) co)))
+           (_ nil)))))
+
+  ;; True when `emit_a64` emits the 4-loop interchanged segment (+2 extra loops over `1 frame + 1 SFor`).
+  (def- cfg-sfi-p ((p sc/Program)) -> bool
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k)))
+      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
+               (null (sc/program-delays p)) (null (sc/program-banks p))
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (cfg-direct-outs-p (sc/program-out-wires p) 0 co))
+        (let ((sp (car (opt/step-split-licm-budget k (car sts) 512))))
+          (not (null (opt/step-match-sfor-interchange k co (car sp) (cdr sp)))))
+        nil)))
+
   ;; Exact expected number of natural loop headers emitted for ABI entry `role` (`"_init"`, `"_process"`, etc.).
   (def- expected-loops ((p sc/Program) (role str)) -> i64
     (let ((k (sc/program-kernel p)))
@@ -441,7 +463,7 @@
                       (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0))))
                 (dr (fx+ 3 (classify-loops p)))
                 (seg (fx+ 4 (process-extra-loops p (sc/program-banks p) 0)))
-                (fr (frame-step-loops p (ir/kernel-steps k) 0 2048 0))
+                (fr (fx+ (frame-step-loops p (ir/kernel-steps k) 0 2048 0) (if (cfg-sfi-p p) 2 0)))
                 (pr (periodic-step-loops (ir/kernel-steps k) 0)))
            (fx+ io (fx+ dr (fx+ seg (fx+ fr pr))))))
         (t 0))))

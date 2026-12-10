@@ -169,13 +169,22 @@
   (let ((r (sj/decode (read-file path))))
     (if (car r) (cdr r) (error (cat "gen_charts: failed to parse " path)))))
 
-;; Main CLI entry point (`--check` verifies freshness directly against both JSON snapshots without writing).
+;; Parse optional `--root <dir>` argument (default ".").
+(def- parse-root ((args (list str)) (def-r str)) -> str
+  (cond
+    ((null args) def-r)
+    ((and (equal (car args) "--root") (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-root (cdr args) def-r))))
+
+;; Main CLI entry point (`--check` verifies freshness directly against both JSON snapshots without writing;
+;; `--root <dir>` resolves input JSONs and output SVG paths relative to `<dir>`).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (check-p (not (null (member "--check" args))))
-         (mac-doc (load-json "bench/audio_rt/results_mac_a64.json"))
-         (w45-doc (load-json "bench/audio_rt/results_w45.json"))
-         (dir "docs/assets/bench")
+         (root (parse-root args "."))
+         (mac-doc (load-json (sh/path-join root "bench/audio_rt/results_mac_a64.json")))
+         (w45-doc (load-json (sh/path-join root "bench/audio_rt/results_w45.json")))
+         (dir (sh/path-join root "docs/assets/bench"))
          (_ (if check-p nil (sh/exec-cmd (list "mkdir" "-p" dir) "")))
          (r1 (sync-one (sh/path-join dir "audio-rt-mac-light.svg") (render-mac-svg nil mac-doc) check-p))
          (r2 (sync-one (sh/path-join dir "audio-rt-mac-dark.svg") (render-mac-svg t mac-doc) check-p))

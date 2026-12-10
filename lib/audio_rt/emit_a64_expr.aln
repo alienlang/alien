@@ -13,6 +13,7 @@
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
     LocPool lp-new lp-reset-to lp-max-spills lp-used-vregs
     StepCtx make-stepctx stepctx-with-vconsts emit-pin-vconsts-for
+    emit-store-slot emit-loop-cmp emit-loop-inc
     stmts-eval-depth emit-hoist-stmts emit-hoist-stmts-for emit-stmts emit-step-body emit-wire-to-s0)
 
   (import audio_rt.ir :as ir)
@@ -309,7 +310,7 @@
             (buf/b-ldr-sp b (if (equal ty (ir/TI64)) 1 0) dst off (R-TMP1)))))))
 
   ;; Store source register `src` into `LocSlot`.
-  (def- emit-store-slot ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (src i64)) -> buf/A64Buf
+  (def emit-store-slot ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (src i64)) -> buf/A64Buf
     (let ((ty (ra/LocSlot-ty sl))
           (idx (ra/LocSlot-idx sl)))
       (if (ra/LocSlot-is-reg sl)
@@ -960,8 +961,8 @@
            (wrote1 (if (null (member rnm wrote)) (cons rnm wrote) wrote)))
       (cons b6 wrote1)))
 
-  ;; Emit loop counter compare `w[c] < n` (`b.ge l-end`), supporting direct register or spilled counter.
-  (def- emit-loop-cmp ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (n i64) (l-end i64)) -> buf/A64Buf
+  ;; Emit loop counter compare `w[c] < n` (`b.ge l-end`), supporting direct register or spilled counter and `n > 4095`.
+  (def emit-loop-cmp ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot) (n i64) (l-end i64)) -> buf/A64Buf
     (let* ((in-reg (ra/LocSlot-is-reg sl))
            (cr (if in-reg (ra/LocSlot-idx sl) (R-TMP0)))
            (b1 (if in-reg b (emit-load-slot b ctx sl cr))))
@@ -971,7 +972,7 @@
                        (enc/CC-GE) l-end))))
 
   ;; Emit loop counter increment `c = c + 1` directly in register (1 insn) or spill slot.
-  (def- emit-loop-inc ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot)) -> buf/A64Buf
+  (def emit-loop-inc ((b buf/A64Buf) (ctx StepCtx) (sl ra/LocSlot)) -> buf/A64Buf
     (if (ra/LocSlot-is-reg sl)
       (let ((cr (ra/LocSlot-idx sl))) (buf/buf-emit b (enc/enc-add-imm 0 cr cr 1 0)))
       (let* ((b1 (emit-load-slot b ctx sl (R-TMP0)))
