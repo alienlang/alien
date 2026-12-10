@@ -604,7 +604,7 @@
          ;; set-and-wake idle TX KeyUpdate + TX-first / RX-first abort + paused in-flight write (stub-model)
          (sess0 (match (ws/os-net-ws-session-new 1024 "")
                   ((res/Ok p) (car p))
-                  ((res/Err _) (ws/make-wsduplexsession d0 1 nil nil nil nil 0 nil nil 0 0 nil 0
+                  ((res/Err _) (ws/make-wsduplexsession d0 1 nil nil nil nil nil 0 nil nil 0 0 nil 0
                                                         (wsc/os-net-ws-utf8-init) -1000 0))))
          (sess-ku (ws/os-net-ws-session-run-idle-tx-wakeup (ws/os-net-ws-session-notify-key-update sess0)))
          (sess-ab-tx (ws/os-net-ws-session-abort-tx-first sess-ku))
@@ -781,6 +781,30 @@
          ;; H3-VLQ-WRAP: 21 DF FF FF FF FF FF FF F7 (flen wraps to -9 in 61-bit) and 2^60 boundary
          (vlq-neg (bs (list 33 223 255 255 255 255 255 255 247)))
          (vlq-2e60 (bs (list 33 208 0 0 0 0 0 0 0)))
+         ;; H3-GREASE-62BIT: 8-byte GREASE frame type >= 2^60 (FF 00 00 00 00 00 00 21, len 0)
+         ;; and SETTINGS frame with 8-byte GREASE key >= 2^60 (ignored cleanly; dup still fails)
+         (grease-frm (bs (list 255 0 0 0 0 0 0 33 0)))
+         (grease-frm-ok
+           (match (h3/os-net-h3-skipper-feed sk0 grease-frm)
+             ((res/Ok p)
+              (and (fx= (length (cdr p)) 1)
+                   (fx= (len (h3/h3frameskipper-buf (car p))) 0)
+                   (match (car (cdr p))
+                     ((h3/H3FrmUnknownSkipped ft fl) (and (fx= ft -2) (fx= fl 0)))
+                     (_ nil))))
+             ((res/Err _) nil)))
+         (grease-set-pl (cat (bs (list 255 0 0 0 0 0 0 33 0)) (bs (list 1 0))))
+         (grease-set-frm (match (h3/os-net-h3-encode-frame 4 grease-set-pl) ((res/Ok b) b) ((res/Err _) "")))
+         (grease-set-ok
+           (match (h3/os-net-h3-skipper-feed sk0 grease-set-frm)
+             ((res/Ok p)
+              (and (fx= (length (cdr p)) 1)
+                   (match (car (cdr p))
+                     ((h3/H3FrmSettings ps) (and (fx= (length ps) 1) (fx= (car (car ps)) 1)))
+                     (_ nil))))
+             ((res/Err _) nil)))
+         (grease-set-dup-pl (cat (bs (list 255 0 0 0 0 0 0 33 0)) (bs (list 255 0 0 0 0 0 0 33 1))))
+         (grease-set-dup-frm (match (h3/os-net-h3-encode-frame 4 grease-set-dup-pl) ((res/Ok b) b) ((res/Err _) "")))
          ;; H3-UNBOUNDED-BUF: DATA len=1000000 streams immediately; huge GOAWAY/SETTINGS/CANCEL_PUSH rejected
          (data-hdr (cat (bs (list 0)) (match (h3/os-net-h3-vlq-encode 1000000) ((res/Ok b) b) ((res/Err _) ""))))
          (data-step (h3/os-net-h3-skipper-feed sk0 (cat data-hdr "12345")))
@@ -833,6 +857,10 @@
             (err-eq-p (h3/os-net-h3-skipper-feed sk0 vlq-neg) "ERR_NET_PROTO"))
         (ck "H3-VLQ-WRAP: 8-byte VLQ 2^60 boundary fails closed ERR_NET_PROTO"
             (err-eq-p (h3/os-net-h3-skipper-feed sk0 vlq-2e60) "ERR_NET_PROTO"))
+        (ck "H3-GREASE-62BIT: 8-byte GREASE frame type >= 2^60 skipped cleanly" grease-frm-ok)
+        (ck "H3-GREASE-62BIT: SETTINGS 8-byte GREASE key >= 2^60 ignored cleanly; dup rejected"
+            (and grease-set-ok
+                 (err-eq-p (h3/os-net-h3-skipper-feed sk0 grease-set-dup-frm) "ERR_NET_PROTO")))
         (ck "H3-UNBOUNDED-BUF: large DATA streams chunks with zero full-length buffering" data-stream-ok)
         (ck "H3-UNBOUNDED-BUF: huge GOAWAY/SETTINGS/CANCEL_PUSH rejected before buffering"
             (and (err-eq-p (h3/os-net-h3-skipper-feed sk0 goaway-huge) "ERR_NET_PROTO")
@@ -872,16 +900,49 @@
          (cl-frm (mk-server-ws-frame t 0 8 nil (bs (list 3 232))))
          (post-cl-err (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 1024)
                                                   (cat cl-frm (mk-server-ws-frame t 0 1 nil "late"))))
-         ;; Outbound Close validation, closing latch, outbound Text UTF-8 & 10/s Pong rate limit
+         ;; Outbound Close validation, RFC 6455 closing handshake, outbound Text UTF-8 & 10/s Pong rate limit
          (sess0 (match (ws/os-net-ws-session-new 1024 "") ((res/Ok p) (car p))
-                  ((res/Err _) (ws/make-wsduplexsession (wsc/os-net-ws-decoder-new 1024) 1 nil nil nil nil 0 nil nil 0 0 nil 0 (wsc/os-net-ws-utf8-init) -1000 0))))
+                  ((res/Err _) (ws/make-wsduplexsession (wsc/os-net-ws-decoder-new 1024) 1 nil nil nil nil nil 0 nil nil 0 0 nil 0 (wsc/os-net-ws-utf8-init) -1000 0))))
          (env-cl-1b (match (wsc/os-net-ws-encode-envelope 8 t "x") ((res/Ok e) e) ((res/Err _) "")))
          (env-cl-1006 (match (wsc/os-net-ws-encode-envelope 8 t (bs (list 3 238))) ((res/Ok e) e) ((res/Err _) "")))
          (env-cl-ok (match (wsc/os-net-ws-encode-envelope 8 t (bs (list 3 232))) ((res/Ok e) e) ((res/Err _) "")))
          (env-bad-utf8 (match (wsc/os-net-ws-encode-envelope 1 t (bs (list 255))) ((res/Ok e) e) ((res/Err _) "")))
          (env-ok-txt (match (wsc/os-net-ws-encode-envelope 1 t "ok") ((res/Ok e) e) ((res/Err _) "")))
-         (sent-cl (ws/os-net-ws-session-send-envelope sess0 env-cl-ok "1234"))
-         (after-cl-err (match sent-cl ((res/Ok p) (ws/os-net-ws-session-send-envelope (car p) env-ok-txt "1234")) ((res/Err e) (res/Err e))))
+         ;; (a) Peer Close first -> data blocked ERR_STATE, 1 Close reply succeeds, 2nd Close/data ERR_STATE
+         (peer-cl-ok
+           (match (ws/os-net-ws-session-feed-rx sess0 cl-frm)
+             ((res/Err _) nil)
+             ((res/Ok p1)
+              (let ((s1 (car p1)))
+                (and (ws/wsduplexsession-peer-close-rcvd s1)
+                     (not (ws/wsduplexsession-local-close-sent s1))
+                     (err-eq-p (ws/os-net-ws-session-send-envelope s1 env-ok-txt "1234") "ERR_STATE")
+                     (match (ws/os-net-ws-session-send-envelope s1 env-cl-ok "1234")
+                       ((res/Err _) nil)
+                       ((res/Ok p2)
+                        (let ((s2 (car p2)))
+                          (and (ws/wsduplexsession-local-close-sent s2)
+                               (ws/wsduplexsession-peer-close-rcvd s2)
+                               (err-eq-p (ws/os-net-ws-session-send-envelope s2 env-cl-ok "1234") "ERR_STATE")
+                               (err-eq-p (ws/os-net-ws-session-send-envelope s2 env-ok-txt "1234") "ERR_STATE")
+                               (err-eq-p (ws/os-net-ws-session-feed-rx s2 cl-frm) "ERR_STATE"))))))))))
+         ;; (b) Client Close first -> outbound blocked ERR_STATE, feed-rx receives server Close reply cleanly
+         (client-cl-ok
+           (match (ws/os-net-ws-session-send-envelope sess0 env-cl-ok "1234")
+             ((res/Err _) nil)
+             ((res/Ok p1)
+              (let ((s1 (car p1)))
+                (and (ws/wsduplexsession-local-close-sent s1)
+                     (not (ws/wsduplexsession-peer-close-rcvd s1))
+                     (err-eq-p (ws/os-net-ws-session-send-envelope s1 env-ok-txt "1234") "ERR_STATE")
+                     (err-eq-p (ws/os-net-ws-session-send-envelope s1 env-cl-ok "1234") "ERR_STATE")
+                     (match (ws/os-net-ws-session-feed-rx s1 cl-frm)
+                       ((res/Err _) nil)
+                       ((res/Ok p2)
+                        (let ((s2 (car p2)))
+                          (and (ws/wsduplexsession-peer-close-rcvd s2)
+                               (fx= (length (cdr p2)) 1)
+                               (err-eq-p (ws/os-net-ws-session-feed-rx s2 cl-frm) "ERR_STATE"))))))))))
          (pong10 (drain-pongs sess0 10 1000))
          (pong11-err (match pong10 ((res/Ok s) (ws/os-net-ws-session-try-pong s 1000 "1234" "p")) ((res/Err e) (res/Err e))))
          (pong-next-sec (match pong10 ((res/Ok s) (ws/os-net-ws-session-try-pong s 2000 "1234" "p")) ((res/Err e) (res/Err e))))
@@ -898,11 +959,14 @@
         (ck "WS-PREALLOC: header-only 1 MiB frame rejected ERR_LIMIT before buffering" (err-eq-p pre-quota-err "ERR_LIMIT"))
         (ck "WS-PREALLOC: header-only cumulative > 1 MiB rejected ERR_NET_PROTO before buffering" (err-eq-p pre-cum-err "ERR_NET_PROTO"))
         (ck "WS-CLOSE-SEMANTICS: post-Close data frame rejected ERR_NET_PROTO" (err-eq-p post-cl-err "ERR_NET_PROTO"))
-        (ck "WS-CLOSE-SEMANTICS: invalid outbound Close/Text rejected ERR_ARG and Close latches closing"
+        (ck "WS-CLOSE-SEMANTICS: invalid outbound Close/Text rejected ERR_ARG"
             (and (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-cl-1b "1234") "ERR_ARG")
                  (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-cl-1006 "1234") "ERR_ARG")
-                 (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-bad-utf8 "1234") "ERR_ARG")
-                 (err-eq-p after-cl-err "ERR_STATE")))
+                 (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-bad-utf8 "1234") "ERR_ARG")))
+        (ck "WS-CLOSE-SEMANTICS: peer Close -> 1 client Close reply succeeds, data/2nd Close ERR_STATE"
+            peer-cl-ok)
+        (ck "WS-CLOSE-SEMANTICS: client Close -> feed-rx receives server Close reply cleanly"
+            client-cl-ok)
         (ck "WS-CLOSE-SEMANTICS: 10/s Pong rate limit enforced and resets next second"
             (and (res/ok-p pong10) (err-eq-p pong11-err "ERR_LIMIT") (res/ok-p pong-next-sec)))
         (ck "WS-CLOSE-SEMANTICS: 1010, notupgrade, extensions & subprotocol rejected; token list accepted"
