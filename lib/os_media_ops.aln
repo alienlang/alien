@@ -12,6 +12,7 @@
 
   (import os_media_state :as st)
   (import os_media_session :as ses)
+  (import os_media_sm :as msm)
   (import result :as res)
   (import os_access :as acc)
   (import os_ui_access :as ui)
@@ -39,21 +40,28 @@
       ((not (has (st/uimediabroker-sessions mb) sess-id)) (res/Err "ERR_PERM: unknown media session"))
       (t
        (let* ((s (get (st/uimediabroker-sessions mb) sess-id))
-              (resv (st/mediasession-still-reservations s)))
+              (hw (get (st/uimediabroker-sensors mb) (st/SENSOR-CAMERA)))
+              (resv (st/mediasession-still-reservations s))
+              (item-id (st/uimediabroker-next-item-id mb))
+              (sm-sh (msm/os-media-sm-shutter-step
+                       (st/mediasession-state s) (st/sensorhwstate-state hw)
+                       (if (and preview-fully-visible root11-ok) 1 0)
+                       item-id (fx- item-id 1) 1 (st/UI-STILL-MAX-BYTES) 1
+                       (if (st/mediasession-delivery-enabled s) 1 0)
+                       (st/mediasession-ind-seq s) (st/mediasession-ind-seq s) 0 0)))
          (cond
            ((not (fx= (st/mediasession-kind s) (st/SENSOR-CAMERA))) (res/Err "ERR_KIND: shutter is CAMERA only"))
            ((or (not (fx= (st/mediasession-state s) (st/MEDIA-ACTIVE)))
                 (not (st/mediasession-delivery-enabled s))
                 (fx<= (st/mediasession-preview-surface-id s) 0))
             (res/Err "ERR_STATE: camera not active with placed preview"))
-           ((or (not preview-fully-visible) (not root11-ok))
+           ((or (not preview-fully-visible) (not root11-ok) (not (fx= sm-sh 1)))
             (res/Err "ERR_RIGHTS: shutter requires fully visible preview and Root 11 activation"))
            ((or (fx<= (st/mediasession-stills-reservable s) 0)
                 (fx>= (vec-len resv) (st/UI-STILL-QUEUE)))
             (res/Err "ERR_LIMIT: shutter budget or still queue exhausted"))
            (t
-            (let* ((item-id (st/uimediabroker-next-item-id mb))
-                   (resv1 (vec-push resv item-id))
+            (let* ((resv1 (vec-push resv item-id))
                    (s1 (st/make-mediasession
                          (st/mediasession-sess-id s) (st/mediasession-sess-epoch s) (st/mediasession-kind s)
                          (st/mediasession-display-epoch s) (st/mediasession-owner-boot s) (st/mediasession-owner-dom s)
@@ -228,6 +236,41 @@
                                             (put (st/uimediabroker-queues mb) sid q1)
                                             (st/uimediabroker-dma-frozen mb) (st/uimediabroker-speaker mb)))))))))))
 
+  ;; Pure Section 8 state-machine delivery gate bridging UiMediaSample to os_media_sm.
+  (def- sm-deliver-gate-ok-p ((mb st/UiMediaBroker) (s st/MediaSession) (hw st/SensorHwState)
+                              (dom-st acc/DomainState) (smp st/UiMediaSample) (perm-ok bool)
+                              (latest-ind bool) (presented-fseq i64) (now-ms i64)
+                              (locked bool) (quarantined bool)) -> bool
+    (let ((kind (st/mediasession-kind s))
+          (id (st/uimediasample-identity smp)))
+      (cond
+        ((fx= kind (st/SENSOR-CAMERA))
+         (fx= (msm/os-media-sm-still-deliver-ok
+                kind (st/mediasession-state s) (st/sensorhwstate-state hw)
+                (st/mediasession-owner-boot s) (st/uimediabroker-boot-id mb)
+                (st/mediasession-owner-dom s) (acc/domainstate-dom-id dom-st)
+                (st/mediasession-owner-gen s) (acc/domainstate-gen dom-st)
+                (if perm-ok 1 0) (st/mediasession-sess-epoch s) (st/sampleidentity-sess-epoch id)
+                now-ms (st/mediasession-lease-exp s)
+                (if latest-ind 1 0) presented-fseq (st/mediasession-ind-seq s)
+                (len (st/uimediasample-payload smp)) (st/UI-STILL-MAX-BYTES) 1
+                (if locked 1 0) (if quarantined 1 0))
+              1))
+        ((fx= kind (st/SENSOR-MIC))
+         (let* ((blk (st/uimediasample-pcm smp))
+                (nframes (if (null blk) 0 (pcm/pcm-frames blk))))
+           (fx= (msm/os-media-sm-pcm-deliver-ok
+                  kind (st/mediasession-state s) (st/sensorhwstate-state hw)
+                  (st/mediasession-owner-boot s) (st/uimediabroker-boot-id mb)
+                  (st/mediasession-owner-dom s) (acc/domainstate-dom-id dom-st)
+                  (st/mediasession-owner-gen s) (acc/domainstate-gen dom-st)
+                  (if perm-ok 1 0) (st/mediasession-sess-epoch s) (st/sampleidentity-sess-epoch id)
+                  now-ms (st/mediasession-lease-exp s)
+                  (if latest-ind 1 0) presented-fseq (st/mediasession-ind-seq s)
+                  nframes (if locked 1 0) (if quarantined 1 0))
+                1)))
+        (t nil))))
+
   ;; Atomic ui_media_recv publication cut (Section 8.4): always returns committed UiMediaDeliverOut so
   ;; rejected/fenced head samples are scrubbed from the queue without mutating receiver provenance or budget
   ;; (Opus H5 / Neon #2 & #3 / Codex #17). Also verifies exact still reservation membership inside id-ok!
@@ -241,7 +284,7 @@
     (cond
       ((not (has (st/uimediabroker-sessions mb) sess-id))
        (st/make-uimediadeliverout mb nil dom-st nil "ERR_PERM" "ERR_PERM: unknown media session"))
-      ((or quarantined locked)
+      ((fx= (msm/os-media-sm-fence-clear-p (if locked 1 0) (if quarantined 1 0)) 0)
        ;; Lock/quarantine scrubs queued samples of that session so pre-lock captures never deliver after unlock!
        (let ((mb-sc (st/make-uimediabroker (st/uimediabroker-boot-id mb) (st/uimediabroker-display-epoch mb)
                                         (st/uimediabroker-next-sess-id mb) (st/uimediabroker-next-cmd-id mb)
@@ -288,6 +331,7 @@
                                (fx= live-egress-epoch (st/mediasession-egress-epoch s))
                                (fx= (fxand (st/mediasession-sink-mask s) (acc/SINK-LOCAL)) (acc/SINK-LOCAL))))
                    (r14 (and id-ok
+                             (sm-deliver-gate-ok-p mb s hw dom-st smp perm-ok latest-ind presented-fseq now-ms locked quarantined)
                              (ui/os-ui-media-deliver-ok-core
                                (if cap-active 1 0) 0 (if anc-alive 1 0)
                                (st/mediasession-owner-boot s) (st/uimediabroker-boot-id mb)
