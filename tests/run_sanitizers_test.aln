@@ -121,6 +121,7 @@
         "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_sample.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
+        "ext/ml_mobile/ampk_metal_meta.c"
         "tests/ml_mobile/runtime_harness.c"))
 
 ;; The ml_mobile tokenizer harness sources (Section 7.8 & Section 10.2).

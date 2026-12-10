@@ -41,6 +41,7 @@
                 (list "ext/ml_mobile/ampk_plan.c" "-Os" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_plan_ops.c" "-Os" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_run.c" "-Os" "-march=armv8-a")
+                (list "ext/ml_mobile/ampk_metal_meta.c" "-Os" "-march=armv8-a")
                 (list "ext/ml_mobile/ampk_fenv.c" "-O2" "-march=armv8-a")))
     (cons "sampler-tok-decode"
           (list (list "ext/ml_mobile/ampk_sample.c" "-Os" "-march=armv8-a")
@@ -270,17 +271,16 @@
               (hosted-res (if (fx> hosted-cal 22000) hosted-cal 22000))
               (all-objs (compile-a64-units cl (flatten-a64 (a64-components)) dir 100 nil))
               (landed (if (null all-objs) -1 (link-a64-so lld all-objs (cat dir "/all_landed.so"))))
-              ;; Honest reserves: measured hosted open+pool+ffi + Apple/Android glue (4K)
-              ;; (W2 text kernels Q4_K/Q6_K/A8_256/L2/L3/I8MM + BPE encode are landed and measured)
-              ;; + speech (14K) + vision (8K) + Metal host/MSL (34K).
+              ;; Honest reserves: measured hosted open+pool+ffi + glue (4K); ampk_metal_meta.c is landed
+              ;; and measured above; full adds unlanded W5/W6 speech (14K) + vision (8K) = 22K (no Metal on Linux).
               (text-tot (fx+ landed (fx+ hosted-res 4000)))
-              (full-tot (fx+ text-tot 56000)))
+              (full-tot (fx+ text-tot 22000)))
          (if (and (fx= f1 0) (fx= f2 0) (fx> landed 0) (fx< text-tot 200000) (fx< full-tot 200000))
            (progn (print (cat "[PASS] size_report linux-aarch64 prototype: landed_freestanding=" (cat (str landed)
                               (cat " B + hosted_open_pool_ffi_cal=" (cat (str hosted-res)
                                    (cat " B; projected text=" (cat (str text-tot)
                                         (cat " B (< 200000); projected full=" (cat (str full-tot)
-                                             " B (< 200000, incl. glue/speech/vision/Metal reserves)")))))))))
+                                             " B (< 200000, incl. glue/speech/vision reserves)")))))))))
                   (cons 0 sk-sz))
            (progn (print-err (cat "[FAIL] size_report linux-aarch64: landed=" (cat (str landed)
                                   (cat " text=" (cat (str text-tot) (cat " full=" (str full-tot)))))))
@@ -301,6 +301,7 @@
         (list "ext/ml_mobile/ampk_plan_ops.c" "-Os" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_run.c" "-Os" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_open.c" "-Os" "-march=armv8-a")
+        (list "ext/ml_mobile/ampk_metal_meta.c" "-Os" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_pool.c" "-Os" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_sample.c" "-Os" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tok.c" "-Os" "-march=armv8-a")))
@@ -352,25 +353,33 @@
            (obj (cat dir (cat "/" (cat pfx (cat "_" (cat (str idx) ".o"))))))
            (cpu (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil))
            (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
+           (mstr (if (s/contains src "metal_meta") (list "-DAMPK_METAL_APPLE_STRONG=1") nil))
            (c (sh/exec-cmd (cons cl (append (base-flags)
                                             (append sdk-flags
                                                     (append (list isa opt "-c")
-                                                            (append cpu (append fenv (list src "-o" obj))))))) "")))
+                                                            (append cpu (append fenv (append mstr (list src "-o" obj)))))))) "")))
       (if (fx= (at c 0) 0)
         (compile-apple-units cl sdk-flags (cdr us) dir pfx (fx+ idx 1) (cons obj acc))
         (progn (print-err (cat "[FAIL] size_report apple compile " (cat src (cat ": " (at c 2))))) nil)))))
 
-;; Gate one Apple target (`tag`: "macos" or "ios") with Section 7.11 -dead_strip metric + 34K Metal text reserve.
+;; Gate one Apple target (`tag`: "macos" or "ios") with Section 7.11 -dead_strip metric (Metal landed & measured).
 (def- gate-apple-target ((cl str) (sz-bin str) (ot-bin str) (st-bin str) (ar-bin str)
                          (tag str) (sdk-flags (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((objs (compile-apple-units cl sdk-flags (shipping-c-units) dir tag 0 nil))
          (ap-obj (cat dir (cat "/ampk_apple_" (cat tag ".o"))))
+         (mtl-obj (cat dir (cat "/ampk_metal_" (cat tag ".o"))))
          (ca (sh/exec-cmd (cons cl (append sdk-flags
                                            (list "-Os" "-fno-objc-arc" "-fobjc-abi-version=2"
                                                  "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-obj))) ""))
+         (cm (if (fx= (at ca 0) 0)
+               (sh/exec-cmd (cons cl (append sdk-flags
+                                             (list "-Os" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
+                                                   "-fobjc-abi-version=2" "-Iext/ml_mobile"
+                                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_metal.m" "-o" mtl-obj))) "")
+               ca))
          (liba (cat dir (cat "/libampk_" (cat tag ".a"))))
-         (ar-r (if (and (not (null objs)) (fx= (at ca 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" liba ap-obj) objs)) "")
+         (ar-r (if (and (not (null objs)) (fx= (at cm 0) 0))
+                 (sh/exec-cmd (cons ar-bin (append (list "rcs" liba ap-obj mtl-obj) objs)) "")
                  (vec 1 "" "apple compile fail")))
          (e-empty (cat dir (cat "/gate_empty_" tag)))
          (e-full (cat dir (cat "/gate_full_" tag)))
@@ -380,7 +389,8 @@
                (vec 1 "" "ar fail")))
          (l1 (if (fx= (at l0 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Iext/ml_mobile" "-Wl,-dead_strip"
-                                                             "bench/ml_mobile/apple_footprint_gate.c" liba "-framework" "Foundation" "-o" e-full))) "")
+                                                             "bench/ml_mobile/apple_footprint_gate.c" liba
+                                                             "-framework" "Foundation" "-framework" "Metal" "-o" e-full))) "")
                (vec 1 "" "empty link fail")))
          (s0 (if (fx= (at l1 0) 0) (sh/exec-cmd (list st-bin "-x" e-empty) "") (vec 1 "" "full link fail")))
          (s1 (if (fx= (at s0 0) 0) (sh/exec-cmd (list st-bin "-x" e-full) "") (vec 1 "" "strip0 fail")))
@@ -394,29 +404,28 @@
                     (pbin (cat dir "/ios_min_probe"))
                     (_ (write-file psrc "#include \"ampk.h\"\nint main(void){ampk_model *m=0;ampk_err e={0,0};return ampk_open_path(\"x\",0,&m,&e);}\n"))
                     (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Iext/ml_mobile" "-Wl,-dead_strip"
-                                                                      psrc liba "-framework" "Foundation" "-o" pbin))) ""))
+                                                                      psrc liba "-framework" "Foundation" "-framework" "Metal" "-o" pbin))) ""))
                     (nm (sh/sys-which "nm"))
                     (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
                (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
     (if (not (and (car m0) (car m1) ios-probe-ok))
-      (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " (cat (at ca 2) (at l1 2)))))) 1)
+      (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " (cat (at cm 2) (at l1 2)))))) 1)
       (let* ((dsec (fx- (car (cdr m1)) (car (cdr m0))))
              (dle (fx- (cdr (cdr m1)) (cdr (cdr m0))))
              (gated (fx+ dsec dle))
              (file-delta (fx- (len (read-file e-full)) (len (read-file e-empty))))
              (arch-sz (len (read-file liba)))
-             ;; On Apple, Metal serves text models (Section 7.11): text adds 34K Metal reserve; full adds +22K speech/vision.
-             (text-proj (fx+ gated 34000))
-             (full-proj (fx+ gated 56000)))
+             ;; Metal host & MSL are now landed and measured in gated; full adds W5/W6 speech (14K) + vision (8K) = 22K.
+             (text-proj gated)
+             (full-proj (fx+ gated 22000)))
         (if (and (fx> gated 0) (fx< text-proj 200000) (fx< full-proj 200000))
           (progn (print (cat "[PASS] size_report apple-" (cat tag
-                             (cat " (-dead_strip): landed=" (cat (str gated)
+                             (cat " (-dead_strip): text=" (cat (str text-proj)
                                   (cat " B (sec=" (cat (str dsec) (cat " + linkedit=" (cat (str dle)
                                        (cat ", file_delta=" (cat (str file-delta) (cat ", archive=" (cat (str arch-sz)
-                                            (cat "); projected text=" (cat (str text-proj)
-                                                 (cat " B, full=" (cat (str full-proj) " B (< 200000)")))))))))))))))))
+                                            (cat "); projected full=" (cat (str full-proj) " B (< 200000)")))))))))))))))
                  0)
-          (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat ": landed=" (cat (str gated) (cat " text=" (cat (str text-proj) (cat " full=" (str full-proj)))))))))
+          (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat ": text=" (cat (str text-proj) (cat " full=" (str full-proj)))))))
                  1))))))
 
 ;; Run Section 7.11 Apple -dead_strip footprint gates on macOS arm64 AND iOS arm64 (iphoneos SDK); [SKIP] off macOS.
