@@ -2473,13 +2473,15 @@
     (t
      (let ((p (car ps)))
        (cond
-         ((and (symbolp p) (not (null p)) (not (equal (string-downcase (str p)) "&rest")))
-          (xa-fev-parse-hparams (cdr ps) (cons (string-downcase (str p)) nacc) (cons nil tacc)))
-         ((and (pairp p) (fx= (xa-fev-plen p 0) 2) (symbolp (car p)) (not (null (car p))))
-          (let ((ty (xa-fev-scalar-ty (nth 1 p))))
-            (if (null ty)
+         ((and (symbolp p) (not (null p)) (not (eq p t)) (not (equal (string-downcase (str p)) "&rest")))
+          (let ((bn (string-downcase (str p))))
+            (if (xa-chk-bad-bind-p bn nil) nil (xa-fev-parse-hparams (cdr ps) (cons bn nacc) (cons nil tacc)))))
+         ((and (pairp p) (fx= (xa-fev-plen p 0) 2) (symbolp (car p)) (not (null (car p))) (not (eq (car p) t)))
+          (let ((bn (string-downcase (str (car p))))
+                (ty (xa-fev-scalar-ty (nth 1 p))))
+            (if (or (null ty) (xa-chk-bad-bind-p bn nil))
               nil
-              (xa-fev-parse-hparams (cdr ps) (cons (string-downcase (str (car p))) nacc) (cons ty tacc)))))
+              (xa-fev-parse-hparams (cdr ps) (cons bn nacc) (cons ty tacc)))))
          (t nil))))))
 
 ;; True when helper form head `hhd` is a type/data/struct declaration ignored unless its ops are actually called.
@@ -2565,6 +2567,7 @@
   (cond
     ((or (null exp) (equal exp "any") (equal act "any") (equal act "bot") (equal act exp)) t)
     ((and (equal act "nil") (or (equal exp "bool") (equal exp "list"))) t)
+    ((and (equal act "pair") (equal exp "list")) t)
     (t nil)))
 
 ;; Join two branch static types conservatively.
@@ -2573,9 +2576,15 @@
     ((equal t1 "bot") t2)
     ((equal t2 "bot") t1)
     ((equal t1 t2) t1)
+    ((or (equal t1 "unk") (equal t2 "unk")) "unk")
+    ((and (or (equal t1 "pair") (equal t1 "list")) (or (equal t2 "pair") (equal t2 "list"))) "list")
     ((and (equal t1 "nil") (or (equal t2 "bool") (equal t2 "list"))) t2)
     ((and (equal t2 "nil") (or (equal t1 "bool") (equal t1 "list"))) t1)
     (t "any")))
+
+;; Join a list of branch static types conservatively into `acc`.
+(def- xa-fev-ty-join-all (ts acc)
+  (if (null ts) acc (xa-fev-ty-join-all (cdr ts) (xa-fev-ty-join acc (car ts)))))
 
 ;; Check every argument type in `atys` against helper parameter types `ptys`.
 (def- xa-fev-tchk-args-p (atys ptys)
@@ -2600,7 +2609,7 @@
     ((xa-str-in hn "char-code-at" "byte") (if (xa-fev-tchk-args-p atys (list "str" "i64")) "i64" nil))
     ((equal hn "string-length") (if (xa-fev-tchk-args-p atys (list "str")) "i64" nil))
     ((xa-str-in hn "len" "length") "i64")
-    ((equal hn "at") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") (if (equal (car atys) "str") "i64" "any") nil))
+    ((equal hn "at") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") (cond ((equal (car atys) "str") "i64") ((equal (car atys) "unk") "unk") (t "any")) nil))
     ((xa-str-in hn "str" "format-sexp") "str")
     ((xa-str-in hn "sym" "string-to-symbol") "sym")
     ((xa-str-in hn "fx+" "fx-" "fx*" "fx/" "fxmod" "+" "-" "*" "/" "mod") (if (xa-fev-tchk-args-p atys (list "i64" "i64")) "i64" nil))
@@ -2611,6 +2620,7 @@
     ((equal hn "__xam_len") (if (xa-fev-ty-compat-p (nth 1 atys) "i64") "i64" nil))
     ((equal hn "__xam_drop") (if (xa-fev-ty-compat-p (car atys) "i64") "any" nil))
     ((xa-str-in hn "list" "reverse") "list")
+    ((equal hn "cons") "pair")
     (t "any")))
 
 ;; Tail-recursive conservative static type checker over pre-passed expressions (invoked only when typed helpers exist
@@ -2619,8 +2629,8 @@
   (cond
     ((null e) (xa-fev-tchk-co "nil" fn-map req kstk))
     ((eq e t) (xa-fev-tchk-co "bool" fn-map req kstk))
-    ((f64p e) (xa-fev-tchk-co "any" fn-map req kstk))
-    ((numberp e) (xa-fev-tchk-co "i64" fn-map req kstk))
+    ((f64p e) (xa-fev-tchk-co "f64" fn-map req kstk))
+    ((numberp e) (xa-fev-tchk-co (let ((d (xa-typ-int-lit-type e))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int"))) fn-map req kstk))
     ((stringp e) (xa-fev-tchk-co "str" fn-map req kstk))
     ((symbolp e) (xa-fev-tchk-co (let ((v (get tenv (string-downcase (str e))))) (if (null v) "any" v)) fn-map req kstk))
     (t
@@ -2629,14 +2639,16 @@
          ((equal hn "quote")
           (let ((q (car args)))
             (xa-fev-tchk-co
-              (cond ((null q) "nil") ((eq q t) "bool") ((symbolp q) "sym") ((stringp q) "str") ((f64p q) "any") ((numberp q) "i64") ((pairp q) "list") (t "any"))
+              (cond ((null q) "nil") ((eq q t) "bool") ((symbolp q) "sym") ((stringp q) "str") ((f64p q) "f64") ((numberp q) (let ((d (xa-typ-int-lit-type q))) (cond ((equal d 1) "i64") ((equal d 0) "any") (t "int")))) ((pairp q) "list") (t "any"))
               fn-map req kstk)))
          ((equal hn "if")
           (xa-fev-tchk-ev (car args) tenv fn-map nil
             (cons (list 0 (nth 1 args) (if (pairp (cdr (cdr args))) (nth 2 args) nil) tenv req) kstk)))
          ((equal hn "progn") (xa-fev-tchk-seq args tenv fn-map req kstk))
          ((or (equal hn "and") (equal hn "or"))
-          (if (null args) (xa-fev-tchk-co "bool" fn-map req kstk) (xa-fev-tchk-list args tenv fn-map (cons (list 7 req) kstk))))
+          (if (null args)
+            (xa-fev-tchk-co "bool" fn-map req kstk)
+            (xa-fev-tchk-list args tenv fn-map (cons (list 7 (equal hn "or") req) kstk))))
          ((or (equal hn "let") (equal hn "let*"))
           (let ((bs (car args)) (body (cdr args)))
             (if (null bs)
@@ -2644,7 +2656,7 @@
               (xa-fev-tchk-ev (nth 1 (car bs)) tenv fn-map nil
                 (cons (list 2 (string-downcase (str (car (car bs)))) (cdr bs) body tenv tenv (equal hn "let*") req) kstk)))))
          ((equal hn "cond")
-          (if (null args) (xa-fev-tchk-co "nil" fn-map req kstk) (xa-fev-tchk-cond args "bot" tenv fn-map req kstk)))
+          (if (null args) (xa-fev-tchk-co "nil" fn-map req kstk) (xa-fev-tchk-cond args "bot" nil tenv fn-map req kstk)))
          ((equal hn "case")
           (xa-fev-tchk-ev (car args) tenv fn-map nil (cons (list 4 (cdr args) tenv req) kstk)))
          ((null args) (xa-fev-tchk-call hn nil fn-map req kstk))
@@ -2663,27 +2675,34 @@
     (xa-fev-tchk-co nil fn-map nil kstk)
     (xa-fev-tchk-ev (car xs) tenv fn-map nil (cons (list 5 nil (cdr xs) tenv) kstk))))
 
-;; Type-check `cond` clauses, checking each clause body against `req`.
-(def- xa-fev-tchk-cond (cls acc-ty tenv fn-map req kstk)
+;; Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
+(def- xa-fev-tchk-cond (cls acc-ty has-def tenv fn-map req kstk)
   (if (null cls)
-    (xa-fev-tchk-co (if (equal acc-ty "bot") "nil" acc-ty) fn-map req kstk)
+    (if (and (not has-def) (not (null req)) (not (xa-fev-ty-compat-p "nil" req)))
+      nil
+      (xa-fev-tchk-co (if has-def (if (equal acc-ty "bot") "nil" acc-ty) (xa-fev-ty-join acc-ty "nil")) fn-map req kstk))
     (let* ((cl (car cls)) (ct (car cl)) (cb (cdr cl)))
       (if (and (symbolp ct) (equal (string-downcase (str ct)) "else") (not (has tenv "else")))
-        (xa-fev-tchk-seq cb tenv fn-map req (cons (list 3 (cdr cls) acc-ty tenv req) kstk))
-        (xa-fev-tchk-ev ct tenv fn-map nil (cons (list 9 cb (cdr cls) acc-ty tenv req) kstk))))))
+        (xa-fev-tchk-seq cb tenv fn-map req (cons (list 3 (cdr cls) acc-ty t tenv req) kstk))
+        (xa-fev-tchk-ev ct tenv fn-map nil (cons (list 9 cb (cdr cls) acc-ty (or has-def (eq ct t)) tenv req) kstk))))))
 
-;; Type-check `case` clause bodies against `req`.
-(def- xa-fev-tchk-case (cls acc-ty tenv fn-map req kstk)
+;; Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
+(def- xa-fev-tchk-case (cls acc-ty has-def tenv fn-map req kstk)
   (if (null cls)
-    (xa-fev-tchk-co (if (equal acc-ty "bot") "nil" acc-ty) fn-map req kstk)
-    (xa-fev-tchk-seq (cdr (car cls)) tenv fn-map req (cons (list 10 (cdr cls) acc-ty tenv req) kstk))))
+    (if (and (not has-def) (not (null req)) (not (xa-fev-ty-compat-p "nil" req)))
+      nil
+      (xa-fev-tchk-co (if has-def (if (equal acc-ty "bot") "nil" acc-ty) (xa-fev-ty-join acc-ty "nil")) fn-map req kstk))
+    (let* ((cl (car cls))
+           (ck (car cl))
+           (def-p (or has-def (and (symbolp ck) (or (eq ck t) (equal (string-downcase (str ck)) "else"))))))
+      (xa-fev-tchk-seq (cdr cl) tenv fn-map req (cons (list 10 (cdr cls) acc-ty def-p tenv req) kstk)))))
 
 ;; Verify call `(hn . atys)` against helper signature or builtin table.
 (def- xa-fev-tchk-call (hn atys fn-map req kstk)
   (if (has fn-map hn)
     (let ((hf (get fn-map hn)))
       (if (xa-fev-tchk-args-p atys (nth 1 hf))
-        (xa-fev-tchk-co (let ((rt (nth 2 hf))) (if (null rt) "any" rt)) fn-map req kstk)
+        (xa-fev-tchk-co (let ((rt (nth 2 hf))) (if (null rt) (let ((it (nth 4 hf))) (if (null it) "bot" it)) rt)) fn-map req kstk)
         nil))
     (let ((rt (xa-fev-bi-tchk hn atys)))
       (if (null rt) nil (xa-fev-tchk-co rt fn-map req kstk)))))
@@ -2704,19 +2723,19 @@
               (xa-fev-tchk-seq (nth 3 fr) nenv fn-map (nth 7 fr) rem)
               (xa-fev-tchk-ev (nth 1 (car td)) (if is-st nenv (nth 4 fr)) fn-map nil
                 (cons (list 2 (string-downcase (str (car (car td)))) (cdr td) (nth 3 fr) (nth 4 fr) nenv is-st (nth 7 fr)) rem)))))
-         ((fx= k 3) (xa-fev-tchk-cond (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) fn-map (nth 4 fr) rem))
-         ((fx= k 4) (xa-fev-tchk-case (nth 1 fr) "bot" (nth 2 fr) fn-map (nth 3 fr) rem))
+         ((fx= k 3) (xa-fev-tchk-cond (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) (nth 4 fr) fn-map (nth 5 fr) rem))
+         ((fx= k 4) (xa-fev-tchk-case (nth 1 fr) "bot" nil (nth 2 fr) fn-map (nth 3 fr) rem))
          ((fx= k 5)
           (let ((nd (cons ty (nth 1 fr))) (td (nth 2 fr)))
             (if (null td) (xa-fev-tchk-co (reverse nd) fn-map nil rem) (xa-fev-tchk-ev (car td) (nth 3 fr) fn-map nil (cons (list 5 nd (cdr td) (nth 3 fr)) rem)))))
          ((fx= k 6) (xa-fev-tchk-call (nth 1 fr) ty fn-map (nth 2 fr) rem))
-         ((fx= k 7) (xa-fev-tchk-co "any" fn-map (nth 1 fr) rem))
+         ((fx= k 7) (xa-fev-tchk-co (cond ((nth 1 fr) (xa-fev-ty-join-all ty "bot")) ((equal (car (reverse ty)) "bool") "bool") (t "any")) fn-map (nth 2 fr) rem))
          ((fx= k 8) (xa-fev-tchk-seq (nth 1 fr) (nth 2 fr) fn-map (nth 3 fr) rem))
          ((fx= k 9)
           (if (null (nth 1 fr))
-            (xa-fev-tchk-cond (nth 2 fr) (xa-fev-ty-join (nth 3 fr) ty) (nth 4 fr) fn-map (nth 5 fr) rem)
-            (xa-fev-tchk-seq (nth 1 fr) (nth 4 fr) fn-map (nth 5 fr) (cons (list 3 (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr)) rem))))
-         ((fx= k 10) (xa-fev-tchk-case (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) fn-map (nth 4 fr) rem))
+            (xa-fev-tchk-cond (nth 2 fr) (xa-fev-ty-join (nth 3 fr) ty) (nth 4 fr) (nth 5 fr) fn-map (nth 6 fr) rem)
+            (xa-fev-tchk-seq (nth 1 fr) (nth 5 fr) fn-map (nth 6 fr) (cons (list 3 (nth 2 fr) (nth 3 fr) (nth 4 fr) (nth 5 fr) (nth 6 fr)) rem))))
+         ((fx= k 10) (xa-fev-tchk-case (nth 1 fr) (xa-fev-ty-join (nth 2 fr) ty) (nth 3 fr) (nth 4 fr) fn-map (nth 5 fr) rem))
          (t (xa-fev-tchk-co (xa-fev-ty-join (nth 1 fr) ty) fn-map (nth 2 fr) rem)))))))
 
 ;; Build initial parameter type map for `xa-fev-tchk-ev`.
@@ -2747,6 +2766,22 @@
         nil
         (xa-fev-tchk-macros (cdr ks) mac-map fn-map)))))
 
+;; One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`).
+(def- xa-fev-infer-pass (ks src fm chg)
+  (if (null ks)
+    (cons fm chg)
+    (let* ((hf (get src (car ks)))
+           (ty (if (null (nth 2 hf)) (xa-fev-tchk-ev (nth 3 hf) (xa-fev-tchk-penv (nth 0 hf) (nth 1 hf) (map)) src nil nil) t))
+           (it (if (null ty) "unk" ty)))
+      (if (eq ty t)
+        (xa-fev-infer-pass (cdr ks) src fm chg)
+        (xa-fev-infer-pass (cdr ks) src (put fm (car ks) (list (nth 0 hf) (nth 1 hf) nil (nth 3 hf) it)) (or chg (not (equal it (nth 4 hf)))))))))
+
+;; Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`.
+(def- xa-fev-infer-rtys (fm n)
+  (let ((r (xa-fev-infer-pass (map-keys fm) fm fm nil)))
+    (cond ((not (cdr r)) (car r)) ((fx> n 0) (xa-fev-infer-rtys (car r) (fx- n 1))) (t nil))))
+
 ;; Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
 ;; helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
 (def xa-fev-build-env (ready helpers forms)
@@ -2758,11 +2793,11 @@
         (let ((hres (xa-fev-index-helpers helpers hset (map) nil)))
           (if (null hres)
             nil
-            (let* ((fn-map (car hres))
-                   (typed-p (cdr hres))
+            (let* ((typed-p (cdr hres))
+                   (fn-map (if typed-p (xa-fev-infer-rtys (car hres) 6) (car hres)))
                    (mac-map (xa-fev-index-macros ready hset (map))))
               (cond
-                ((null mac-map) nil)
+                ((or (null fn-map) (null mac-map)) nil)
                 ((and typed-p
                       (or (null (xa-fev-tchk-helpers (map-keys fn-map) fn-map))
                           (null (xa-fev-tchk-macros (map-keys mac-map) mac-map fn-map))))

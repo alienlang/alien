@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Direct pure host macro evaluator parity with the OS sandbox on fx/ min-fixnum wrap (this wave stays on the host path).
+(def- d ((x i64) (y i64)) (fx/ x y))
+(defmacro m-parity ()
+  (list 'quote (list (d -1152921504606846976 -1) (fx/ -1152921504606846976 -1))))
+(def main () (m-parity))

@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must type cons results as pair, like the sandbox compiler, in typed helper dead branches.
+(def- h ((x i64)) -> str (if (= x 1) "ok" (cons 1 nil)))
+(defmacro m () (h 1))
+(def main () (m))
