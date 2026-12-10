@@ -1658,6 +1658,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_sys_getcwd") ||
                 (nm == "rt_b_self")) {
                 0
+            } else if ((nm == "rt_b_secret_slot_aead_seal_into") || (nm == "rt_b_secret_slot_aead_open_into")) {
+                6
             } else if ((nm == "rt_b_secret_slot_aead_seal") || (nm == "rt_b_secret_slot_aead_open")) {
                 5
             } else if ((nm == "rt_b_sys_fd_write_bytes") || (nm == "rt_b_secret_slot_hkdf_expand")) {

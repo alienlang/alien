@@ -1978,6 +1978,8 @@ private fun xavFpKnownStubP(nm: String): Boolean {
         nm == "rt_sha512_blocks_avx512" ||
         nm == "rt_pqc_hw_probe" ||
         nm == "rt_keccak1x_hw" ||
+        nm == "rt_keccak1x_avx512" ||
+        nm == "rt_keccak1x_absorb_avx512" ||
         nm == "rt_keccak4x_hw" ||
         nm == "rt_ntt_avx2" ||
         nm == "rt_pqmul_avx2" ||

@@ -685,7 +685,8 @@
          (equal rtn "rt_b_u8_vec_set_u32") (equal rtn "rt_fbip_u8_vec_set_u32")
          (equal rtn "rt_b_u8_vec_set_u56") (equal rtn "rt_fbip_u8_vec_set_u56")
          (equal rtn "rt_b_u8_vec_copy") (equal rtn "rt_fbip_u8_vec_copy")
-         (equal rtn "rt_b_u8_vec_fill") (equal rtn "rt_fbip_u8_vec_fill")) 248)
+         (equal rtn "rt_b_u8_vec_fill") (equal rtn "rt_fbip_u8_vec_fill")
+         (equal rtn "rt_b_secret_slot_aead_seal_into") (equal rtn "rt_fbip_secret_slot_aead_seal_into")) 248)
     ((or (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set")) 104)
     (t nil)))
 

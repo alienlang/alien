@@ -962,21 +962,25 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
             true -> 0;
             false -> case ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy")) of
                 true -> 0;
-                false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
-                    true -> 6;
-                    false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
-                        true -> 5;
-                        false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
-                            ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
-                            ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
-                            ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
-                            ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
-                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
-                            ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
-                            ((Argc =:= 4) andalso
-                                ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
-                            true -> 0;
-                            false -> -1
+                false -> case ((Argc =:= 7) andalso
+                    ((Bn =:= "secret-slot-aead-seal-into") orelse (Bn =:= "secret-slot-aead-open-into"))) of
+                    true -> 0;
+                    false -> case ((Argc =:= 7) andalso (Bn =:= "f32-vec-dot-rows")) of
+                        true -> 6;
+                        false -> case ((Argc =:= 6) andalso ((Bn =:= "u8-vec-hamming-rows") orelse (Bn =:= "u8-vec-adc-rows"))) of
+                            true -> 5;
+                            false -> case (((Argc =:= 4) andalso (Bn =:= "f64-beam-reset")) orelse
+                                ((Argc =:= 7) andalso (Bn =:= "f64-beam-merge")) orelse
+                                ((Argc =:= 2) andalso (Bn =:= "f64-beam-pop")) orelse
+                                ((Argc =:= 3) andalso (Bn =:= "f64-beam-sort")) orelse
+                                ((Argc =:= 10) andalso (Bn =:= "f32-vec-rng-select")) orelse
+                                ((Argc =:= 10) andalso (Bn =:= "f32-beam-step")) orelse
+                                ((Argc =:= 10) andalso (Bn =:= "f32-beam-search")) orelse
+                                ((Argc =:= 4) andalso
+                                    ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")))) of
+                                true -> 0;
+                                false -> -1
+                            end
                         end
                     end
                 end
@@ -989,7 +993,10 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
 xa_air_l_ro_upd_base(Bn) ->
     case (Bn =:= "f32-vec-rng-select") of
         true -> "i32-vec";
-        false -> case ((Bn =:= "u8-vec-blit-2d") orelse (Bn =:= "u8-vec-copy")) of
+        false -> case ((Bn =:= "u8-vec-blit-2d") orelse
+            (Bn =:= "u8-vec-copy") orelse
+            (Bn =:= "secret-slot-aead-seal-into") orelse
+            (Bn =:= "secret-slot-aead-open-into")) of
             true -> "u8-vec";
             false -> case ((Bn =:= "i64-vec-ntt") orelse (Bn =:= "i64-vec-pqmul") orelse (Bn =:= "i64-vec-ecc")) of
                 true -> "i64-vec";

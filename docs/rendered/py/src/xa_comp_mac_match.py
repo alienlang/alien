@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2140,6 +2140,18 @@ def xa_mac_rw_clauses(cls, kstk, stbl, gid):
 
 # Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 # expansion preserves the declared type for `xa-gtyp-*` checking.
+# Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+# local
+def xa_strip_uniq_type(typ):
+    if symbolp(typ):
+        return string_to_symbol(al_sub(str(typ), 1, al_len(str(typ))))
+    elif (pairp(typ) and symbolp(head(typ))):
+        return cons(string_to_symbol(al_sub(str(head(typ)), 1, al_len(str(head(typ))))), tail(typ))
+    else:
+        return typ
+
+# Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+# base container name for `!T` and `(? !T)`, else nil).
 def xa_mac_rw_bnd_type_in(b, stbl):
     if (pairp(b) and pairp(head(b))):
         lhs = head(b)
@@ -2153,10 +2165,28 @@ def xa_mac_rw_bnd_type_in(b, stbl):
                 if (stbl is None)
                 else (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__fn_tparams", stbl))
             )
-            _chk = xa_norm_type_val_in(rawt, stbl, None, fntp, True)
+            opt_u = (
+                (
+                    (
+                        (
+                            (xa_type_is_unique_p(nth(1, rawt)) if (tail(tail(rawt)) is None) else None)
+                            if pairp(tail(rawt))
+                            else None
+                        )
+                        if al_equal(str(head(rawt)), "?")
+                        else None
+                    )
+                    if symbolp(head(rawt))
+                    else None
+                )
+                if pairp(rawt)
+                else None
+            )
+            chk_t = ([sym("?"), xa_strip_uniq_type(nth(1, rawt))] if al_truthy(opt_u) else rawt)
+            _chk = xa_norm_type_val_in(chk_t, stbl, None, fntp, True)
             _bchk = xa_bor_chk_not_here(rawt)
-            utyp = (xa_type_unique_base(rawt) if al_truthy(xa_type_is_unique_p(rawt)) else None)
-            return cons(utyp, rawt)
+            utyp = (xa_type_unique_base(nth(1, rawt)) if al_truthy(opt_u) else (xa_type_unique_base(rawt) if al_truthy(xa_type_is_unique_p(rawt)) else None))
+            return cons(utyp, chk_t)
     else:
         return None
 

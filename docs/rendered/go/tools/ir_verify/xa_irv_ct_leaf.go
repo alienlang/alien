@@ -1494,6 +1494,8 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_sha512_blocks_hw", 2, 0},
 				[]any{"rt_sha512_blocks_avx512", 2, 0},
 				[]any{"rt_keccak1x_hw", 2, 0},
+				[]any{"rt_keccak1x_avx512", 2, 0},
+				[]any{"rt_keccak1x_absorb_avx512", 2, 0},
 				[]any{"rt_keccak4x_hw", 2, 0},
 				[]any{"rt_ntt_avx2", 2, 4},
 				[]any{"rt_pqmul_avx2", 2, 2},
@@ -1561,6 +1563,8 @@ func xclKnownLeaves(arch string) any {
 				"rt_sha512_blocks_hw",
 				"rt_sha512_blocks_avx512",
 				"rt_keccak1x_hw",
+				"rt_keccak1x_avx512",
+				"rt_keccak1x_absorb_avx512",
 				"rt_keccak4x_hw",
 				"rt_ntt_avx2",
 				"rt_pqmul_avx2",
@@ -2374,6 +2378,19 @@ func xclX861b(code string, p0 int64, q int64, end int64, addr int64, pf int64, r
 		return xclX86Movs(code, p0, q, end, pf, rex, b)
 	} else if ((b == 144) && (bx == 0)) {
 		return xclIns(n1, 14, nil, nil, nil, -1, "nop")
+	} else if ((b == 46) &&
+		(pf == 1) &&
+		(rex == 0) &&
+		(alWrap((q + 9)) <= end) &&
+		(alAt(code, alWrap((q + 1))) == 15) &&
+		(alAt(code, alWrap((q + 2))) == 31) &&
+		(alAt(code, alWrap((q + 3))) == 132) &&
+		(alAt(code, alWrap((q + 4))) == 0) &&
+		(alAt(code, alWrap((q + 5))) == 0) &&
+		(alAt(code, alWrap((q + 6))) == 0) &&
+		(alAt(code, alWrap((q + 7))) == 0) &&
+		(alAt(code, alWrap((q + 8))) == 0)) {
+		return xclIns(alWrap((n1 + 8)), 14, nil, nil, nil, -1, "nop")
 	} else if (b == 168) {
 		if (alWrap((q + 1)) >= end) {
 			return xclBad(0, "truncated")
@@ -2459,7 +2476,14 @@ func xclX860f(code string, p0 int64, q int64, end int64, addr int64, pf int64, r
 	} else {
 		b := alAt(code, q)
 		n1 := alWrap((alWrap((q - p0)) + 1))
-		if (b == 56) {
+		if (b == 31) {
+			mr := xclModrm(code, alWrap((q + 1)), end, rex)
+			if ((mr == nil) || (!((alAt(mr, 2) & 7) == 0))) {
+				return xclBad(n1, "unmodeled 0x0f 0x1f")
+			} else {
+				return xclIns(alWrap((n1 + alAt(mr, 0))), 14, nil, nil, nil, -1, "nop")
+			}
+		} else if (b == 56) {
 			return xclX860f38(code, p0, alWrap((q + 1)), end, pf, rex)
 		} else if (b == 58) {
 			return xclX860f3a(code, p0, alWrap((q + 1)), end, pf, rex)
@@ -2979,11 +3003,12 @@ func xclX86Evex(code string, p0 int64, q int64, end int64) any {
 	}
 }
 
-// EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+// EVEX operand form of (map, pp, opcode, w) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
 // size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
-// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
-func xclEvexForm(mm int64, pp int64, o int64, ll int64) struct{ Head int64; Tail int64 } {
+// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size, and W-sensitive T1S forms validate W.
+func xclEvexForm(mm int64, pp int64, o int64, ll int64, w int64) struct{ Head int64; Tail int64 } {
 	fv := alWrap(alShl(16, ll))
+	w1 := (!(w == 0))
 	if ((mm == 1) && (pp == 1)) {
 		if alTruthy(member(o, []any{239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251})) {
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
@@ -2993,20 +3018,32 @@ func xclEvexForm(mm int64, pp int64, o int64, ll int64) struct{ Head int64; Tail
 			return struct{ Head int64; Tail int64 }{Head: 3, Tail: fv}
 		} else if (o == 127) {
 			return struct{ Head int64; Tail int64 }{Head: 4, Tail: fv}
+		} else if ((o == 214) && (ll == 0) && alTruthy(w1)) {
+			return struct{ Head int64; Tail int64 }{Head: 4, Tail: 8}
+		} else if ((o == 110) && (ll == 0)) {
+			return struct{ Head int64; Tail int64 }{Head: 9, Tail: func() any { if alTruthy(w1) { return 8 }; return 4 }()}
+		} else if ((o == 126) && (ll == 0)) {
+			return struct{ Head int64; Tail int64 }{Head: 10, Tail: func() any { if alTruthy(w1) { return 8 }; return 4 }()}
 		} else {
 			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
 		}
 	} else if ((mm == 1) && (pp == 2)) {
 		if (o == 111) {
 			return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
+		} else if ((o == 126) && (ll == 0) && alTruthy(w1)) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 8}
 		} else if (o == 127) {
 			return struct{ Head int64; Tail int64 }{Head: 4, Tail: fv}
 		} else {
 			return struct{ Head int64; Tail int64 }{Head: 0, Tail: 0}
 		}
 	} else if ((mm == 2) && (pp == 1)) {
-		if alTruthy(member(o, []any{0, 220, 221, 222, 223, 64})) {
+		if alTruthy(member(o, []any{0, 220, 221, 222, 223, 64, 180, 181})) {
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
+		} else if ((o == 88) && (!alTruthy(w1))) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 4}
+		} else if ((o == 89) && alTruthy(w1)) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 8}
 		} else if ((o == 90) && (ll > 0)) {
 			return struct{ Head int64; Tail int64 }{Head: 2, Tail: 16}
 		} else {
@@ -3031,24 +3068,27 @@ func xclEvexForm(mm int64, pp int64, o int64, ll int64) struct{ Head int64; Tail
 	}
 }
 
-// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
-// memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
-// destination.
+// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
+// on GPR rm forms 9/10), scale a disp8 by the memory operand size, build through `xcl-vex-build`, then set the exact
+// memory width; vpternlog and vpmadd52 also read their destination.
 func xclEvexOp(code string, p0 int64, q int64, end int64, rx int64, mm int64, pp int64, ll int64, v int64, e0 int64) any {
 	o := alAt(code, q)
 	n1 := alWrap((alWrap((q - p0)) + 1))
-	fs := xclEvexForm(mm, pp, o, ll)
+	fs := xclEvexForm(mm, pp, o, ll, (alShr(rx, 3) & 1))
 	f := alHead(fs)
 	nm := alTail(fs)
 	mr0 := xclModrm(code, alWrap((q + 1)), end, rx)
-	if ((f == 0) || (mr0 == nil) || ((mm == 2) && (o == 90) && (alAt(mr0, 1) == 3))) {
+	if ((f == 0) ||
+		(mr0 == nil) ||
+		((mm == 2) && (o == 90) && (alAt(mr0, 1) == 3)) ||
+		(((f == 9) || (f == 10)) && (alAt(mr0, 1) == 3) && ((e0 & 64) == 0))) {
 		return xclBad(n1, alCat("unmodeled EVEX opcode map ", alStr(mm), " 0x", xclHex(o)))
 	} else {
 		r3 := (alAt(mr0, 1) == 3)
 		m0 := alAt(mr0, 4)
 		l := func() any { if (ll > 0) { return 1 }; return 0 }()
 		g := (alAt(mr0, 2) | func() any { if ((e0 & 16) == 0) { return 16 }; return 0 }())
-		e := func() any { if alTruthy(r3) { return (alAt(mr0, 3) | func() any { if ((e0 & 64) == 0) { return 16 }; return 0 }()) }; return alAt(mr0, 3) }()
+		e := func() any { if (alTruthy(r3) && (!((f == 9) || (f == 10)))) { return (alAt(mr0, 3) | func() any { if ((e0 & 64) == 0) { return 16 }; return 0 }()) }; return alAt(mr0, 3) }()
 		mem := func() any { if ((!alTruthy(r3)) && (alAt(mr0, 1) == 1)) { return vecSet(m0, 2, alWrap((alAt(m0, 2) * nm))) }; return m0 }()
 		isz := func() any { if ((mm == 3) || ((mm == 1) && (o >= 112) && (o <= 115))) { return 1 }; return 0 }()
 		n := alWrap((n1 + alWrap((alAt(mr0, 0) + isz))))
@@ -3067,7 +3107,7 @@ func xclEvexOp(code string, p0 int64, q int64, end int64, rx int64, mm int64, pp
 			)
 			im := alAt(ins, 4)
 			ins1 := func() any { if (im == nil) { return ins }; return vecSet(ins, 4, xclMemw(im, nm, alAt(im, 4))) }()
-			if ((mm == 3) && (o == 37)) {
+			if (((mm == 3) && (o == 37)) || ((mm == 2) && ((o == 180) || (o == 181)))) {
 				return vecSet(ins1, 3, xavAppendFast(xclVk(g, l), alAt(ins1, 3)))
 			} else {
 				return ins1

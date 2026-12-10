@@ -1229,6 +1229,9 @@ func xaUqRoUpdIdx(hn any, argc any) any {
 		return 0
 	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy")) {
 		return 0
+	} else if (alEqual(argc, 7) &&
+		alTruthy(xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) {
+		return 0
 	} else if (alEqual(argc, 7) && alEqual(hn, "f32-vec-dot-rows")) {
 		return 6
 	} else if (alEqual(argc, 6) && alTruthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) {
@@ -1274,7 +1277,15 @@ func xaUqDropBorrowNm(bs any, nm any, acc any) any {
 // reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 func xaUqRoUpdBorrows(hn any, ro any, targ any, env any) any {
 	bs := xaUqCollectRoBorrows(ro, env, nil)
-	if (alTruthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy")) && symbolp(targ) && (!(targ == nil))) {
+	if (alTruthy(xaStrIn(
+			hn,
+			"u8-vec-blit-2d",
+			"u8-vec-copy",
+			"secret-slot-aead-seal-into",
+			"secret-slot-aead-open-into",
+		)) &&
+		symbolp(targ) &&
+		(!(targ == nil))) {
 		return xaUqDropBorrowNm(bs, alStr(targ), nil)
 	} else {
 		return bs
