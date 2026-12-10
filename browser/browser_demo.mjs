@@ -1,11 +1,15 @@
-const TE=new TextEncoder();const TD=new TextDecoder();const MAX_DOC_BYTES=4*1024*1024;const MAX_PDF_BYTES=4*1024*1024;const MAX_WAV_BYTES=8*1024*1024;const MAX_AML_BYTES=2*1024*1024;const AML_MAX_SCROLL=2400;const LIVE_DEBOUNCE_MS=80;const ASSET_VER="16.0";const WAL_STORAGE_KEY="alien_browser_adml_wal_v1";const WAL_SALT="ABRWAL11";const ZOOM_MIN=0.75;const ZOOM_MAX=2.0;const ZOOM_STEP=0.1;const MAX_TABS=12;const SUB_MAX_CSS=6;const SUB_MAX_IMGS=16;const SUB_CONCURRENCY=4;const SUB_DIRECT_MS=4000;const SUB_PROXY_MS=6000;const SUB_CSS_BYTES=512*1024;const SUB_IMG_BYTES=8*1024*1024;const SUB_IMG_MAX_SIDE=1024;const SUB_PAINT_MS=140;const INPUT_PAINT_MS=90;const FIND_DEBOUNCE_MS=60;const DIRECT_TIMEOUT_MS=7000;const PROXY_TIMEOUT_MS=5500;const READER_TIMEOUT_MS=10000;const HOME_URL="aml://home";const RECYCLE_BYTES=192*1024*1024;const PROXIES=[{name:"allorigins",kind:"raw",wrap:(u)=>`https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`},{name:"jina-reader",kind:"jina",wrap:(u)=>`https://r.jina.ai/${u}`},];const clamp=(v,lo,hi)=>(v<lo?lo:v>hi?hi:v);function effDprQ4(vw,vh,dprQ4){const d0=clamp(dprQ4,16,48);const dw=Math.floor(40960/ clamp(vw,1,4096));const dh=Math.floor(25600/ clamp(vh,1,4096));return Math.max(8,Math.min(d0,dw,dh));}
-function physDims(vw,vh,dprQ4){const dq=effDprQ4(vw,vh,dprQ4);return{w:clamp(Math.floor((clamp(vw,1,4096)*dq)/16),1,2560),h:clamp(Math.floor((clamp(vh,1,4096)*dq)/16),1,1600),};}
+const TE=new TextEncoder();const TD=new TextDecoder();const MAX_DOC_BYTES=4*1024*1024;const MAX_PDF_BYTES=4*1024*1024;const MAX_WAV_BYTES=8*1024*1024;const MAX_AML_BYTES=2*1024*1024;const AML_MAX_SCROLL=2400;const LIVE_DEBOUNCE_MS=80;const ASSET_VER="17.0";export function localDevPointFromRect(clientX,clientY,rect,backingW,backingH,zoom=1){const rw=Math.max(1,Number(rect&&rect.width)||1);const rh=Math.max(1,Number(rect&&rect.height)||1);const bw=Math.max(1,backingW|0);const bh=Math.max(1,backingH|0);const rx=(clientX-(Number(rect&&rect.left)||0));const ry=(clientY-(Number(rect&&rect.top)||0));const inside=rx>=0&&rx<rw&&ry>=0&&ry<rh;const ix=Math.max(0,Math.min(bw-1,Math.floor((rx*bw)/ rw)));const iy=Math.max(0,Math.min(bh-1,Math.floor((ry*bh)/ rh)));const z=Number(zoom)>0?Number(zoom):1;return{ix,iy,x:Math.floor(rx/ z),y:Math.floor(ry/ z),inside};}
+export function v17SameOriginHttpsBarrier(docUrl,actionUrl,tupleMatch=true){if(!tupleMatch)return false;try{const du=new URL(docUrl);const au=new URL(actionUrl||docUrl,du);return du.protocol==="https:"&&au.protocol==="https:"&&du.origin===au.origin;}catch{return false;}}
+export function v17CheckClickToken(token,nowMs,curNavSeq,curInc){if(!token||token.consumed)return false;if(Number(nowMs)>Number(token.deadlineMs))return false;if(token.navSeq!==curNavSeq||token.inc!==curInc)return false;token.consumed=true;return true;}
+const WAL_STORAGE_KEY="alien_browser_adml_wal_v1";const WAL_SALT="ABRWAL11";const ZOOM_MIN=0.75;const ZOOM_MAX=2.0;const ZOOM_STEP=0.1;const MAX_TABS=12;const SUB_MAX_CSS=6;const SUB_MAX_IMGS=16;const SUB_CONCURRENCY=4;const SUB_DIRECT_MS=4000;const SUB_PROXY_MS=6000;const SUB_CSS_BYTES=512*1024;const SUB_IMG_BYTES=8*1024*1024;const SUB_IMG_MAX_SIDE=1024;const SUB_PAINT_MS=140;const INPUT_PAINT_MS=90;const FIND_DEBOUNCE_MS=60;const DIRECT_TIMEOUT_MS=7000;const PROXY_TIMEOUT_MS=5500;const READER_TIMEOUT_MS=10000;const HOME_URL="aml://home";const RECYCLE_BYTES=192*1024*1024;const PROXIES=[{name:"allorigins",kind:"raw",wrap:(u)=>`https://api.allorigins.win/raw?url=${encodeURIComponent(u)}`},{name:"jina-reader",kind:"jina",wrap:(u)=>`https://r.jina.ai/${u}`},];const clamp=(v,lo,hi)=>(v<lo?lo:v>hi?hi:v);function effDprQ4(vw,vh,dprQ4){const w=clamp(vw|0,1,5120);const h=clamp(vh|0,1,3200);let dq=clamp(dprQ4|0,8,64);while(dq>=8&&(Math.ceil((w*dq)/16)>2560||Math.ceil((h*dq)/16)>1600))dq--;return Math.max(8,dq);}
+function physDims(vw,vh,dprQ4){const w=clamp(vw|0,1,5120);const h=clamp(vh|0,1,3200);const dq=effDprQ4(w,h,dprQ4);return{w:clamp(Math.ceil((w*dq)/16),1,2560),h:clamp(Math.ceil((h*dq)/16),1,1600),};}
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);}
 function bytesToBase64(bytes){let bin="";for(let i=0;i<bytes.length;i+=4096){bin+=String.fromCharCode(...bytes.subarray(i,Math.min(bytes.length,i+4096)));}
 return btoa(bin);}
 function base64ToBytes(b64){const bin=atob(b64);const out=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;}
 function isAmlSource(src){return /^\s*(;[^\n]*\n\s*)*\(/.test(src);}
-function prefersDark(){return typeof window!=="undefined"&&!!(window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);}
+function prefersDark(){if(typeof document!=="undefined"&&document.documentElement){const forced=document.documentElement.dataset&&document.documentElement.dataset.theme;if(forced==="dark")return true;if(forced==="light")return false;}
+return typeof window!=="undefined"&&!!(window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);}
 function normalizeUrl(raw){const s=String(raw||"").trim();if(!s)return null;if(/^aml:/i.test(s))return "aml://"+s.slice(4).replace(/^\/+/,"").toLowerCase();const hostPort=/^[^\s/:]+:\d+(\/|$)/.test(s);if(!hostPort&&/^[a-z][a-z0-9+.-]*:/i.test(s))return s;if(/\s/.test(s)||(!/[.:]/.test(s)&&s!=="localhost")){return `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(s)}`;}
 return "https://"+s.replace(/^\/+/,"");}
 function resolveHref(href,base){try{return new URL(href,base).href;}catch{return href;}}
@@ -17,99 +21,104 @@ const xrefPos=out.length;out+=`xref\n0 ${objs.length + 1}\n0000000000 65535 f \n
 function buildDemoWavBytes(){const rate=22050;const frames=Math.floor(rate*1.2);const dataBytes=frames*2;const buf=new ArrayBuffer(44+dataBytes);const dv=new DataView(buf);const u8=new Uint8Array(buf);const putStr=(off,s)=>{for(let i=0;i<s.length;i++)u8[off+i]=s.charCodeAt(i);};putStr(0,"RIFF");dv.setUint32(4,36+dataBytes,true);putStr(8,"WAVE");putStr(12,"fmt ");dv.setUint32(16,16,true);dv.setUint16(20,1,true);dv.setUint16(22,1,true);dv.setUint32(24,rate,true);dv.setUint32(28,rate*2,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);putStr(36,"data");dv.setUint32(40,dataBytes,true);const freqs=[261.63,329.63,392.0,440.0];for(let i=0;i<frames;i++){const t=i/ rate;const env=Math.min(1,t/0.03)*Math.exp(-2.2*t);let s=0;for(const f of freqs)s+=Math.sin(2*Math.PI*f*t);const v=Math.max(-32767,Math.min(32767,Math.round((s/ freqs.length)*env*22000)));dv.setInt16(44+i*2,v,true);}
 return u8;}
 function themeColors(){return prefersDark()
-?{bg:"#101216",fg:"#e6e8eb",muted:"#9aa3ad",card:"#181b21",border:"#2d3139",accent:"#8ab4f8",btn:"#2f6fde"}
-:{bg:"#ffffff",fg:"#1f2328",muted:"#59636e",card:"#f6f8fa",border:"#d8dee4",accent:"#0b57d0",btn:"#0b57d0"};}
-export function homeHtml(){const c=themeColors();const link=(href,name,note)=>
+?{bg:"#071117",fg:"#e8faf6",muted:"#86b4ae",card:"#0d1e27",cardAlt:"#102632",border:"#193644",accent:"#2dd4bf",btn:"#0f766e",btnBdr:"#5eead4",heroGrad:"linear-gradient(135deg, #0a2a35, #0e4d50, #0c3547)",heroBdr:"#14b8a6",heroSub:"#99f6e4",heroInputBg:"#050d12",heroInputFg:"#f0fdfa",cTeal:"#2dd4bf",cGreen:"#34d399",cCyan:"#22d3ee",cAmber:"#fbbf24"}
+:{bg:"#f4fbfa",fg:"#0c2026",muted:"#3f6368",card:"#ffffff",cardAlt:"#edf7f5",border:"#c5dfd9",accent:"#0f766e",btn:"#0f766e",btnBdr:"#5eead4",heroGrad:"linear-gradient(135deg, #0f766e, #0e7490, #115e59)",heroBdr:"#0d9488",heroSub:"#ccfbf1",heroInputBg:"#ffffff",heroInputFg:"#0c2026",cTeal:"#0f766e",cGreen:"#047857",cCyan:"#0e7490",cAmber:"#9a3412"};}
+export function homeHtml(){const c=themeColors();const demoTile=(href,name,note,strip)=>
+`<a class="tile demo" style="border-left: 3px solid ${strip}" href="${href}"><b>${name}</b><span>${note}</span></a>`;const link=(href,name,note)=>
 `<a class="tile" href="${href}"><b>${name}</b><span>${note}</span></a>`;return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>New Tab</title>
+<title>AlienBrowser</title>
 <style>
 body { margin: 0; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
-main { max-width: 760px; margin: 0 auto; padding: 48px 24px 64px; }
-h1 { font-size: 40px; line-height: 1.15; margin: 0 0 8px; font-weight: bold; }
-p.lead { color: ${c.muted}; font-size: 18px; margin: 0 0 24px; }
-h2 { font-size: 20px; margin: 28px 0 12px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
-.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.grid4 .cell:nth-child(odd) { border: 2px solid ${c.border}; }
-.v13-tag::before { content: "[V13] "; }
-.v13-stage { position: relative; padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 14px 0; }
-.v13-abs { position: absolute; top: 8px; right: 12px; z-index: 5; background: #1a7f37; color: #ffffff; padding: 3px 10px; border-radius: 8px; font-size: 12px; font-weight: bold; }
-.v13-ul { text-decoration: underline; }
-.v13-del { text-decoration: line-through; color: ${c.muted}; }
-textarea { width: 100%; padding: 8px 10px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-family: monospace; font-size: 14px; }
+main { max-width: 780px; margin: 0 auto; padding: 28px 24px 56px; }
+.hero { background: ${c.heroGrad}; border: 1px solid ${c.heroBdr}; border-radius: 14px; padding: 24px 24px 22px; margin-bottom: 18px; }
+.kicker { display: inline-block; font-family: monospace; font-size: 12px; font-weight: bold; color: #ccfbf1; background: #072630; border: 1px solid #2dd4bf; border-radius: 999px; padding: 3px 10px; margin-bottom: 10px; }
+.hero h1 { font-size: 34px; line-height: 1.15; margin: 0 0 8px; font-weight: bold; color: #ffffff; }
+.hero p.lead { color: ${c.heroSub}; font-size: 16px; margin: 0 0 18px; }
+.search { margin: 0; }
+.search input, .search select { padding: 10px 12px; border: 1px solid #2dd4bf; border-radius: 10px; background: ${c.heroInputBg}; color: ${c.heroInputFg}; font-size: 15px; margin-right: 8px; }
+.search input { width: 320px; }
+.search select { width: 150px; }
+.search button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 20px; font-size: 15px; font-weight: bold; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 0 0 24px; }
+.stat { padding: 12px 14px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; }
+.stat b { display: block; font-family: monospace; font-size: 18px; color: ${c.fg}; margin-bottom: 2px; }
+.stat span { display: block; font-size: 12px; color: ${c.muted}; }
+h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.8px; color: ${c.muted}; margin: 24px 0 10px; font-family: monospace; }
+.grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .tile { display: block; padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; color: ${c.fg}; text-decoration: none; }
-.tile b { display: block; color: ${c.accent}; font-size: 16px; }
-.tile span { display: block; color: ${c.muted}; font-size: 14px; }
-.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; }
-details { padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 16px 0; }
-summary { font-weight: bold; color: ${c.accent}; cursor: pointer; }
-button { background: ${c.btn}; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 16px; }
-.count { font-size: 28px; font-weight: bold; font-family: monospace; }
-.cell { padding: 14px; border-radius: 8px; color: #ffffff; text-align: center; font-weight: bold; }
-.search { margin: 0 0 12px; }
-.search input, .search select { padding: 10px 12px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-size: 16px; }
-.search input { width: 220px; }
-.badges { margin: 8px 0 0; color: ${c.muted}; font-size: 14px; }
-code { font-family: monospace; font-size: 14px; }
-footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
+.tile b { display: block; color: ${c.accent}; font-size: 15px; margin-bottom: 3px; }
+.tile span { display: block; color: ${c.muted}; font-size: 13px; }
+.cell { padding: 13px 10px; border-radius: 10px; color: #ffffff; text-align: center; font-weight: bold; font-family: monospace; font-size: 14px; }
+details { padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 18px 0 0; }
+summary { font-weight: bold; color: ${c.accent}; cursor: pointer; font-size: 15px; }
+.lab-stage { position: relative; padding: 14px 16px; background: ${c.cardAlt}; border: 1px solid ${c.border}; border-radius: 10px; margin: 12px 0 0; }
+.lab-badge { position: absolute; top: 10px; right: 12px; z-index: 5; background: #0f766e; color: #ffffff; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: bold; font-family: monospace; }
+textarea { width: 100%; padding: 8px 10px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-family: monospace; font-size: 13px; margin-top: 6px; }
+code { font-family: monospace; font-size: 13px; color: ${c.accent}; }
+footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: center; }
 </style>
 </head>
 <body>
 <main>
-<h1>AlienBrowser V16</h1>
-<p class="lead">OS-integrated browser engine compiled to Sub-512 KiB 3-Tier Lazy WebAssembly (0 imports, universal Safari/Chrome/Firefox): cold boot loads only <code>alien_browser_web.wasm</code> (510 KiB gz9, zero JS VM, zero media codecs, zero PNG/Unicode/AML bloat), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
-<div style="background:linear-gradient(90deg, #0b5fff, #6d28d9, #1a7f37);color:#ffffff;padding:12px 16px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.22);margin:10px 0 14px"><b>CSS V16 Live 2D Grid + Gradients + Box-Shadow + Exact Straight-Alpha Compositing</b></div>
+<div class="hero">
+<div class="kicker">(( )) ALIEN BROWSER</div>
+<h1>Native speed, verified by math.</h1>
+<p class="lead">Memory-safe HTML5, CSS4, and JS engine compiled to sub-475 KiB zero-import WebAssembly.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
-<input name="q" id="home-q" placeholder="Search the web (tap to type)">
+<input name="q" id="home-q" placeholder="Search the web or enter any URL">
 <select name="kl" id="home-preset">
-<option value="">Quick jump: Web</option>
+<option value="">Web Search</option>
 <option value="us-en">DuckDuckGo US</option>
-<option value="wt-wt">Global No-Region</option>
+<option value="wt-wt">Global</option>
 </select>
 <button type="submit">Search</button>
 </form>
-<div style="background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px;margin:10px 0 8px">510 KiB Cold Wasm32 &middot; 0 Imports &middot; 683 Lean 4 Proofs &middot; 1,185 Security Checks &middot; 12M Fuzz</div>
-<p class="badges">New in V16: Sub-512 KiB Cold Wasm32 &middot; 2D CSS Grid + Inner Scroll + Sticky + Transforms + Isolated Filters &middot; Async Promise JS-DOM + CAP_CANVAS 2D &middot; Live Web Audio &middot; 3.3x Faster Cold TTFR than Safari/WebKit on Apple Silicon</p>
-<details>
-<summary>AlienOS V16 Architecture (ANET-v2 + AlienFS A/B + 683 Lean 4 Proofs)</summary>
-<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 1,185 security assertions, 683 public (704 total) Lean 4.36.0 0-sorry proofs, 12.0M fuzz trials, UTF-8 Pike VM RegExp, Async JS-DOM + CAP_CANVAS 2D with irreversible cross-origin tainting, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, live Web Audio PCM playback, and sub-512 KiB 3-tier zero-import lazy Wasm32.</p>
-</details>
-<div class="v13-stage">
-<div class="v13-abs">z-index: 5</div>
-<p class="v13-tag"><b>Pure CSS V16 Gauges, Math &amp; Layering</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
-<p>Diet Progress: <progress value="98" max="100"></progress> &nbsp; Shield Health: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<p>Press <code>Tab</code> to cycle focus onto the multi-line <code>&lt;textarea&gt;</code> below and type with zero JS loaded:</p>
-<textarea id="v13-notes" name="notes">AlienBrowser V16 script-free start page (510 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
 </div>
-<h2>V16 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
-<div class="grid">
-${link("aml://html-js-demo", "V15 Lazy JS-DOM Demo", "Live Realm, UTF-8 Pike RegExp, fetch(), Promise, Map/Set, insertBefore")}
-${link("about:pdf", "Zero-Cap PDF Viewer", "Lazy alien_browser_media.wasm PDF viewer")}
-${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
-${link("aml://aml-demo", "AML Tier-1 Demo", "Pure S-expression reactive page")}
+<div class="stats">
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>472 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>751 Proofs</b><span>Lean 4 Verified</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>3.3x Faster</b><span>Cold TTFR</span></div>
 </div>
-<h2>Visit the web</h2>
+<h2>Interactive Demos</h2>
+<div class="grid2">
+${demoTile("aml://html-js-demo", "Interactive JS-DOM", "Lazy JS engine, Promise, RegExp, live DOM updates", c.cTeal)}
+${demoTile("aml://aml-demo", "Native AML Reactive", "Pure S-expression UI with zero ambient authority", c.cGreen)}
+${demoTile("about:audio", "Zero-Trust Audio", "Pure-Alien WAV PCM decoding inside Wasm32", c.cCyan)}
+${demoTile("about:pdf", "Zero-Cap PDF Viewer", "Lazy media codec parsing untrusted PDFs safely", c.cAmber)}
+</div>
+<h2>Explore the Web</h2>
 <div class="grid">
-${link("https://example.com/", "example.com", "The classic reserved domain")}
+${link("https://example.com/", "example.com", "Classic minimal web standard")}
 ${link("http://info.cern.ch/hypertext/WWW/TheProject.html", "info.cern.ch", "The first website (1991)")}
-${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "Direct Wikipedia REST HTML5")}
+${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "Direct REST HTML5 article")}
+${link("https://news.ycombinator.com/", "Hacker News", "Fast classic table layout")}
+${link("https://text.npr.org/", "text.npr.org", "Clean text-first news edition")}
 ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")}
-${link("https://news.ycombinator.com/", "Hacker News", "Classic table layout")}
-${link("https://text.npr.org/", "text.npr.org", "NPR text edition")}
-${link("https://en.wikipedia.org/wiki/Cat", "Wikipedia: Cat", "Real photos decoded into Wasm")}
-${link("https://lite.duckduckgo.com/lite/?q=webassembly", "DuckDuckGo Lite", "Live search form")}
 </div>
-<h2>CSS Grid (:nth-child)</h2>
+<h2>Rendering Pipeline</h2>
 <div class="grid4">
-<div class="cell" style="background: #0b57d0">Parse</div>
-<div class="cell" style="background: #1a7f37">Style</div>
-<div class="cell" style="background: #8250df">Layout</div>
-<div class="cell" style="background: #cf222e">Paint</div>
+<div class="cell" style="background: #0f766e">Parse</div>
+<div class="cell" style="background: #0e7490">Style</div>
+<div class="cell" style="background: #1d4ed8">Layout</div>
+<div class="cell" style="background: #6d28d9">Paint</div>
 </div>
-<footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit this page live.</footer>
+<details>
+<summary>Engine Architecture &amp; Live Controls</summary>
+<p>Capability-isolated microkernel tabs with <code>751</code> public Lean 4.36.0 proofs, <code>1,335</code> security checks, <code>15.0M</code> fuzz trials, <code>120</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 3-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with zero JS or media codecs).</p>
+<div class="lab-stage">
+<div class="lab-badge">Verified</div>
+<p><b>Pure CSS Controls</b> (no scripts loaded)</p>
+<p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
+<textarea id="v13-notes" name="notes">AlienBrowser V17 script-free start page (472 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
+</div>
+</details>
+<footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
 </main>
 </body>
 </html>`;}
@@ -117,24 +126,24 @@ function audioDemoHtml(){const c=themeColors();return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Pure-Alien WAV Audio Player</title>
+<title>Zero-Trust WAV Audio</title>
 <style>
 body { margin: 0; padding: 48px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.55; }
 main { max-width: 680px; margin: 0 auto; }
 h1 { font-size: 32px; margin: 0 0 12px; }
 p { color: ${c.muted}; }
-.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 16px 0; }
-code { font-family: monospace; font-size: 14px; color: ${c.fg}; }
+.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; margin: 16px 0; }
+code { font-family: monospace; font-size: 14px; color: ${c.accent}; }
 a { color: ${c.accent}; }
 </style>
 </head>
 <body>
 <main>
-<h1>Pure-Alien WAV PCM Player</h1>
-<p>The synthesized 440 Hz + C-major chord WAV buffer below was decoded strictly inside <code>alien_browser.wasm</code> via <code>browser_web_decode_audio_wav_json</code> and <code>browser_web_decode_audio_wav_pcm</code> with zero browser codec parsing.</p>
+<h1>Zero-Trust WAV PCM Player</h1>
+<p>The synthesized 440 Hz + C-major chord WAV buffer below is decoded strictly inside <code>alien_browser_media.wasm</code> with zero browser codec parsing.</p>
 <div class="card">
-<p><b>Zero-Trust Audio Pipeline:</b> Untrusted WAV bytes -&gt; Lean-verified <code>sec-audio-pcm-ok</code> bounds (&lt;= 8 MiB, 8-96 kHz, 1-2 ch, &lt;= 4.8M frames) -&gt; contiguous s16le PCM -&gt; minimal WebAudio <code>AudioBufferSourceNode</code>.</p>
-<p>Use the compact player pill at the bottom of the viewport to play or pause the decoded PCM stream.</p>
+<p><b>Verified Audio Pipeline:</b> Untrusted WAV bytes -&gt; Lean-verified bounds (&lt;= 8 MiB, 8-96 kHz, 1-2 ch, &lt;= 4.8M frames) -&gt; contiguous s16le PCM -&gt; minimal WebAudio playback.</p>
+<p>Use the player pill at the bottom of the viewport to play or pause the decoded stream.</p>
 </div>
 <p><a href="aml://home">Back to Home</a> &middot; <a href="about:pdf">Try Zero-Cap PDF Viewer</a></p>
 </main>
@@ -143,33 +152,40 @@ a { color: ${c.accent}; }
 function htmlJsDemo(){const c=themeColors();return `<!doctype html>
 <html>
 <head>
-<title>V13 Lazy JS-DOM Demo</title>
+<title>Interactive JS-DOM Demo</title>
 <style>
-body { margin: 0; padding: 32px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
-h1 { font-size: 32px; margin: 0 0 12px; }
-.row { display: flex; gap: 10px; margin: 16px 0; }
-button { background: ${c.btn}; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 16px; }
-#out { padding: 16px; border: 1px solid ${c.border}; border-radius: 10px; background: ${c.card}; font-family: monospace; }
-.chip { display: inline-block; padding: 4px 10px; margin: 4px; border-radius: 6px; border: 1px solid ${c.border}; }
-.active { background: #1a7f37; color: #ffffff; }
+body { margin: 0; padding: 36px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
+main { max-width: 700px; margin: 0 auto; }
+h1 { font-size: 32px; margin: 0 0 10px; }
+p { color: ${c.muted}; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
+button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 16px; font-size: 15px; font-weight: bold; }
+#out { padding: 16px; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; background: ${c.card}; font-family: monospace; color: ${c.fg}; }
+.chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0; }
+.chip { display: block; padding: 6px 10px; text-align: center; border-radius: 999px; border: 1px solid ${c.border}; background: ${c.card}; font-family: monospace; font-size: 13px; color: ${c.accent}; }
+.active { background: #0f766e; color: #ffffff; border-color: #2dd4bf; }
+code { font-family: monospace; color: ${c.accent}; }
+a { color: ${c.accent}; }
 </style>
 </head>
 <body>
-<h1>V13 Lazy JS-DOM Demo</h1>
-<p>This page triggers lazy <code>alien_browser_js.wasm</code> (0 imports) and showcases <code>classList</code>, <code>dataset</code>, <code>querySelectorAll</code>, <code>JSON.parse/stringify</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p>
+<main>
+<h1>Interactive JS-DOM Demo</h1>
+<p>Triggers lazy <code>alien_browser_js.wasm</code> (0 imports) on demand for <code>classList</code>, <code>dataset</code>, <code>querySelectorAll</code>, <code>JSON</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p>
 <div class="row">
 <button id="a">Toggle classList + dataset</button>
-<button id="b">Count querySelectorAll(.chip)</button>
+<button id="b">Count .chip elements</button>
 <button id="c">Reset</button>
 </div>
-<div id="out" data-clicks="0">Booting lazy JS-DOM V13...</div>
-<div><span class="chip">classList</span><span class="chip">dataset</span><span class="chip">setTimeout</span><span class="chip">fetch()</span></div>
-<p><a href="aml://home">Back to the start page</a></p>
+<div id="out" data-clicks="0">Booting lazy JS-DOM engine...</div>
+<div class="chips"><div class="chip">classList</div><div class="chip">dataset</div><div class="chip">setTimeout</div><div class="chip">fetch()</div></div>
+<p><a href="aml://home">Back to Home</a></p>
+</main>
 <script>
 var n = 0;
 var out = document.getElementById("out");
 setTimeout(function() {
-  var cfg = JSON.parse('{"tier":"3-tier-lazy","admc":"v1"}');
+  var cfg = JSON.parse('{"tier":"3-tier-lazy","sandbox":"0-imports"}');
   out.textContent = "Ready: " + JSON.stringify(cfg);
 }, 0);
 document.getElementById("a").addEventListener("click", function() {
@@ -177,7 +193,7 @@ document.getElementById("a").addEventListener("click", function() {
   out.classList.toggle("active");
   out.dataset.clicks = String(n);
   out.textContent = "clicks=" + out.dataset.clicks + " active=" + out.classList.contains("active");
-  console.log("v13 toggle n=" + n);
+  console.log("js-dom toggle n=" + n);
 });
 document.getElementById("b").addEventListener("click", function() {
   var chips = document.querySelectorAll(".chip");
@@ -189,21 +205,21 @@ document.getElementById("c").addEventListener("click", function() {
   out.dataset.clicks = "0";
   out.textContent = "Reset complete";
 });
-console.log("v13-html-js-demo ready");
+console.log("html-js-demo ready");
 </script>
 </body>
 </html>`;}
-const AML_DEMO=`(aml 1
+function amlDemoSrc(){const c=themeColors();return `(aml 1
   (head
-    (title "AML demo")
+    (title "AML Reactive Demo")
     (caps none)
     (theme
-      (token bg #0e1116)
-      (token card #161b22)
-      (token fg #e6edf3)
-      (style root (bg @bg) (fg @fg) (pad 20px) (gap 12px))
-      (style tile (bg @card) (fg @fg) (pad 14px) (radius 8px) (border 1px #30363d))
-      (style btn (bg #238636) (fg #ffffff) (pad 10px) (radius 6px))))
+      (token bg ${c.bg})
+      (token card ${c.card})
+      (token fg ${c.fg})
+      (style root (bg @bg) (fg @fg) (pad 24px) (gap 14px))
+      (style tile (bg @card) (fg @fg) (pad 16px) (radius 10px) (border 1px ${c.border}))
+      (style btn (bg ${c.btn}) (fg #ffffff) (pad 10px) (radius 8px))))
   (state (clicks i64 0))
   (update (on (Inc) (set clicks (+ clicks 1))))
   (view
@@ -212,24 +228,27 @@ const AML_DEMO=`(aml 1
       (p "Pure S-expressions, formally audited, zero ambient authority.")
       (btn :style btn :on-tap (Inc) "Click +1")
       (grid :cols (auto-fit 240px) :gap 12px
-        (box :style tile (h2 "Tier 1") (p "Zero network, zero storage, zero auto-fetch."))
-        (box :style tile (h2 "Reactive") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`;function builtinPage(url){const key=url.replace(/^aml:\/\//,"").replace(/\/+$/,"");if(key===""||key==="home"||key==="newtab")return{kind:"html",src:homeHtml()};if(key==="html-js-demo")return{kind:"html",src:htmlJsDemo()};if(key==="aml-demo"||key==="dashboard")return{kind:"aml",src:AML_DEMO};return null;}
+        (box :style tile (h2 "Tier 1 Sandbox") (p "Zero network, zero storage, zero auto-fetch."))
+        (box :style tile (h2 "Reactive State") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`;}
+function builtinPage(url){const key=url.replace(/^aml:\/\//,"").replace(/\/+$/,"");if(key===""||key==="home"||key==="newtab")return{kind:"html",src:homeHtml()};if(key==="html-js-demo")return{kind:"html",src:htmlJsDemo()};if(key==="aml-demo"||key==="dashboard")return{kind:"aml",src:amlDemoSrc()};return null;}
 function errorPage(url,heading,detail,code){const c=themeColors();const retry=/^(?:https?|aml):/i.test(String(url))?`<a class="btn" href="${escapeHtml(url)}">Try again</a>`:"";return `<!doctype html><html><head><title>${escapeHtml(heading)}</title><style>
 body { margin: 0; padding: 72px 28px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.55; }
 main { max-width: 600px; margin: 0 auto; }
+.card { padding: 20px; background: ${c.card}; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 12px; }
 h1 { font-size: 28px; margin: 0 0 12px; }
 p { color: ${c.muted}; }
-code { font-family: monospace; font-size: 14px; color: ${c.fg}; background: ${c.card}; border: 1px solid ${c.border}; padding: 2px 6px; border-radius: 5px; }
-a.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ${c.btn}; color: #ffffff; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: bold; }
-</style></head><body><main>
+code { font-family: monospace; font-size: 14px; color: ${c.accent}; background: ${c.cardAlt}; border: 1px solid ${c.border}; padding: 2px 6px; border-radius: 5px; }
+a { color: ${c.accent}; }
+a.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ${c.btn}; color: #ffffff; padding: 10px 18px; border-radius: 10px; text-decoration: none; font-weight: bold; }
+</style></head><body><main><div class="card">
 <h1>${escapeHtml(heading)}</h1>
 <p><b>${escapeHtml(url)}</b></p>
 <p>${escapeHtml(detail)}</p>
 ${code ? `<p><code>${escapeHtml(code)}</code></p>` : ""}
 ${retry}
-<p>Tip: you can paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer and it renders instantly.</p>
+<p>Tip: paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer to render instantly.</p>
 <p><a href="aml://home">Open the start page</a></p>
-</main></body></html>`;}
+</div></main></body></html>`;}
 class Ptr{constructor(v){this.v=v;}}
 function toWasmArg(x){if(x instanceof Ptr)return x.v;if(typeof x==="bigint")return x;return BigInt(Math.trunc(Number(x)||0));}
 export class AlienWasm{constructor(exports){this.e=exports;this.frame={ptr:0,cap:0};this.json={ptr:0,cap:0};this.pcm={ptr:0,cap:0};this.onFatal=null;this.img=null;}
@@ -390,7 +409,7 @@ export function isInlineMediaDataUri(item){if(!item)return false;return item.kin
 ||(typeof item.key==="string"&&/^idata:/i.test(item.key));}
 export function decodeImageViaMediaWasm(mw,bytes,isDataUri){if(!mw)return null;const fnName=isDataUri?"browser_media_decode_data_uri_rgba":"browser_media_decode_image_rgba";if(!mw.e[fnName])return null;const maxCap=16*1024*1024+64;if(!mw.imgScratch)mw.imgScratch={ptr:0,cap:0};const raw=mw.withStrings([bytes],(b)=>
 mw.callRawBytes(fnName,isDataUri?[...b]:[...b,4096n],mw.imgScratch,262144,maxCap));if(!raw||raw.length<=8)return null;const dv=new DataView(raw.buffer,raw.byteOffset,8);const w=dv.getUint32(0,true);const h=dv.getUint32(4,true);const rgba=raw.subarray(8);if(!w||!h||w>4096||h>4096||w*h>4194304||rgba.length!==w*h*4)return null;return{w,h,rgba};}
-async function boot(){const $=(id)=>document.getElementById(id);const viewport=$("viewport");const canvas=$("view");const ctx=canvas.getContext("2d",{alpha:false});const urlInput=$("url-input");const urlForm=$("url-form");const omniDrop=$("omni-drop");const lock=$("url-lock");const badge=$("speed-badge");const progress=$("progress");const scroller=$("scroller");const scrollSpacer=$("scroll-spacer");const progBar=progress.querySelector(".bar");const pill=$("hover-pill");const bootMsg=$("boot-msg");const btnBack=$("btn-back");const btnFwd=$("btn-fwd");const btnReload=$("btn-reload");const btnReader=$("btn-reader");const btnStar=$("btn-star");const btnLibrary=$("btn-library");const btnMarkup=$("btn-markup");const btnDev=$("btn-devtools");const drawerLibrary=$("library-drawer");const libBookmarks=$("lib-bookmarks");const libHistory=$("lib-history");const libWalPill=$("lib-wal-pill");const drawerMarkup=$("drawer-markup");const drawerDev=$("drawer-devtools");const markup=$("markup");const markupKind=$("markup-kind");const tabsEl=$("tabs");const btnNewTab=$("btn-newtab");const btnFind=$("btn-find");const findbar=$("findbar");const findInput=$("find-input");const findCount=$("find-count");const findPrev=$("find-prev");const findNext=$("find-next");const findClose=$("find-close");const fieldPill=$("field-pill");const fieldInput=$("field-input");const fieldArea=$("field-area");const subPill=$("sub-pill");const shieldBadge=$("shield-badge");const dtShield=$("dt-shield");const audioPill=$("audio-pill");const audioPlay=$("audio-play");const audioTitle=$("audio-title");const audioTime=$("audio-time");const audioSpec=$("audio-spec");const audioClose=$("audio-close");const fontFiles=[`./fonts/sans.ttf?v=${ASSET_VER}`,`./fonts/bold.ttf?v=${ASSET_VER}`,`./fonts/mono.ttf?v=${ASSET_VER}`,];const getBuf=(u)=>fetch(u).then((r)=>(r.ok?r.arrayBuffer():null)).catch(()=>null);const earlyBoot=(typeof window!=="undefined"&&window.__alienV16Boot)||null;let wasmProfile="lean-web";let wasmModule=null;let initialInst=null;const[earlyWasmRes,sansBuf]=await Promise.all([earlyBoot&&earlyBoot.wasm?earlyBoot.wasm:Promise.resolve(null),earlyBoot&&earlyBoot.sans?earlyBoot.sans:getBuf(fontFiles[0]),]);if(earlyWasmRes&&earlyWasmRes.module&&earlyWasmRes.instance&&
+async function boot(){const $=(id)=>document.getElementById(id);const viewport=$("viewport");const canvas=$("view");const ctx=canvas.getContext("2d",{alpha:false});const urlInput=$("url-input");const urlForm=$("url-form");const omniDrop=$("omni-drop");const lock=$("url-lock");const badge=$("speed-badge");const progress=$("progress");const scroller=$("scroller");const scrollSpacer=$("scroll-spacer");const progBar=progress.querySelector(".bar");const pill=$("hover-pill");const bootMsg=$("boot-msg");const btnBack=$("btn-back");const btnFwd=$("btn-fwd");const btnReload=$("btn-reload");const btnReader=$("btn-reader");const btnStar=$("btn-star");const btnLibrary=$("btn-library");const btnHomeBrand=$("btn-home-brand");const btnTheme=$("btn-theme");const btnMarkup=$("btn-markup");const btnDev=$("btn-devtools");const drawerLibrary=$("library-drawer");const libBookmarks=$("lib-bookmarks");const libHistory=$("lib-history");const libWalPill=$("lib-wal-pill");const drawerMarkup=$("drawer-markup");const drawerDev=$("drawer-devtools");const markup=$("markup");const markupKind=$("markup-kind");const tabsEl=$("tabs");const btnNewTab=$("btn-newtab");const btnFind=$("btn-find");const findbar=$("findbar");const findInput=$("find-input");const findCount=$("find-count");const findPrev=$("find-prev");const findNext=$("find-next");const findClose=$("find-close");const fieldPill=$("field-pill");const fieldInput=$("field-input");const fieldArea=$("field-area");const subPill=$("sub-pill");const shieldBadge=$("shield-badge");const dtShield=$("dt-shield");const audioPill=$("audio-pill");const audioPlay=$("audio-play");const audioTitle=$("audio-title");const audioTime=$("audio-time");const audioSpec=$("audio-spec");const audioClose=$("audio-close");const fontFiles=[`./fonts/sans.ttf?v=${ASSET_VER}`,`./fonts/bold.ttf?v=${ASSET_VER}`,`./fonts/mono.ttf?v=${ASSET_VER}`,];const getBuf=(u)=>fetch(u).then((r)=>(r.ok?r.arrayBuffer():null)).catch(()=>null);const earlyBoot=(typeof window!=="undefined"&&(window.__alienV17Boot||window.__alienV16Boot))||null;let wasmProfile="lean-web";let wasmModule=null;let initialInst=null;const[earlyWasmRes,sansBuf]=await Promise.all([earlyBoot&&earlyBoot.wasm?earlyBoot.wasm:Promise.resolve(null),earlyBoot&&earlyBoot.sans?earlyBoot.sans:getBuf(fontFiles[0]),]);if(earlyWasmRes&&earlyWasmRes.module&&earlyWasmRes.instance&&
 WebAssembly.Module.imports(earlyWasmRes.module).length===0&&
 REQUIRED_WEB_EXPORTS.every((k)=>typeof earlyWasmRes.instance.exports[k]==="function")){wasmModule=earlyWasmRes.module;initialInst=earlyWasmRes.instance;}else{const webWasmBuf=await getBuf(`./alien_browser_web.wasm?v=${ASSET_VER}`);const leanCand=await tryCompileAndValidateWebWasm(webWasmBuf,REQUIRED_WEB_EXPORTS);if(leanCand){wasmModule=leanCand.mod;initialInst=leanCand.inst;}}
 if(!wasmModule){wasmProfile="full";const fullBuf=await getBuf(`./alien_browser.wasm?v=${ASSET_VER}`);const fullCand=await tryCompileAndValidateWebWasm(fullBuf,["alien_wasm_alloc","alien_wasm_free","browser_render_web_rgba","browser_os_status_json",]);if(fullCand){wasmModule=fullCand.mod;initialInst=fullCand.inst;}}
@@ -412,7 +431,7 @@ async function startWasm(){const inst=initialInst||await WebAssembly.instantiate
 fontsLoaded=n;w.onFatal=()=>scheduleRecycle(true);return w;}
 let W=await startWasm();setTimeout(()=>{Promise.all([getBuf(fontFiles[1]),getBuf(fontFiles[2])]).then(([b1,b2])=>{let upgraded=false;if(b1&&!fontBytes[1]){fontBytes[1]=new Uint8Array(b1);if(W&&W.e.browser_load_font){W.withStrings([fontBytes[1]],([p,len])=>Number(W.e.browser_load_font(1n,p.v,len)));upgraded=true;}}
 if(b2&&!fontBytes[2]){fontBytes[2]=new Uint8Array(b2);if(W&&W.e.browser_load_font){W.withStrings([fontBytes[2]],([p,len])=>Number(W.e.browser_load_font(2n,p.v,len)));upgraded=true;}}
-if(upgraded&&typeof window!=="undefined")window.__alienV16FidelityTs=performance.now();}).catch(()=>{});},0);let recycling=null;let recycledFor=null;function scheduleRecycle(force){if(recycling||(!force&&W.memoryBytes()<RECYCLE_BYTES))return;if(recycledFor&&recycledFor===S.doc)return;recycledFor=S.doc;recycling=startWasm()
+if(upgraded&&S.doc)repaint();if(upgraded&&typeof window!=="undefined"){window.__alienV17FidelityTs=window.__alienV16FidelityTs=performance.now();}}).catch(()=>{});},0);let recycling=null;let recycledFor=null;function scheduleRecycle(force){if(recycling||(!force&&W.memoryBytes()<RECYCLE_BYTES))return;if(recycledFor&&recycledFor===S.doc)return;recycledFor=S.doc;recycling=startWasm()
 .then((w)=>{W=w;if(S.doc){renderDoc();restoreFormVals();startSubresources();}})
 .catch((e)=>console.error(e))
 .finally(()=>{recycling=null;});}
@@ -425,7 +444,7 @@ function syncScrollHeight(){const h=Math.max(S.cssH,S.contentH);scrollSpacer.sty
 function blit(srcWasm=W){const{w,h}=S.phys;ctx.putImageData(srcWasm.frameImage(w,h),0,0);S.hasFrame=true;S.lastFrameWasm=srcWasm;S.lastFrameDoc=S.doc;drawSelOverlay();drawFindOverlay();bootMsg.hidden=true;}
 function drawSelOverlay(){const rs=S.sel.rects;if(!rs||!rs.length||!S.doc||(S.doc.kind!=="html"&&S.doc.kind!=="pdf"))return;const kx=S.phys.w/ S.cssW;const ky=S.phys.h/ S.cssH;ctx.save();ctx.fillStyle="rgba(26, 115, 232, 0.28)";for(const m of rs){const top=m.y-S.scrollY;if(top+m.h<0||top>S.cssH)continue;ctx.fillRect(Math.round(m.x*kx),Math.round(top*ky),Math.max(2,Math.round(m.w*kx)),Math.max(2,Math.round(m.h*ky)));}
 ctx.restore();}
-function drawFindOverlay(){const f=S.find;if(!f.open||!f.matches.length||!S.doc||(S.doc.kind!=="html"&&S.doc.kind!=="pdf"))return;const kx=S.phys.w/ S.cssW;const ky=S.phys.h/ S.cssH;ctx.save();f.matches.forEach((m,i)=>{const top=m.fixed===true?m.y:m.y-S.scrollY;if(top+m.h<0||top>S.cssH)return;const x=Math.round(m.x*kx);const y=Math.round(top*ky);const w=Math.max(2,Math.round(m.w*kx));const h=Math.max(2,Math.round(m.h*ky));const on=i===f.idx;ctx.fillStyle=on?"rgba(255, 140, 0, 0.40)":"rgba(255, 214, 0, 0.30)";ctx.fillRect(x,y,w,h);if(on){ctx.lineWidth=Math.max(1,Math.round(kx*1.5));ctx.strokeStyle="rgba(230, 110, 0, 0.95)";ctx.strokeRect(x+0.5,y+0.5,w-1,h-1);}});ctx.restore();}
+function drawFindOverlay(){const f=S.find;if(!f.open||!f.matches.length||!S.doc||(S.doc.kind!=="html"&&S.doc.kind!=="pdf"))return;if(f.contentRev!==undefined&&S.presentedContentRev!==undefined&&f.contentRev!==S.presentedContentRev)return;const kx=S.phys.w/ S.cssW;const ky=S.phys.h/ S.cssH;ctx.save();f.matches.forEach((m,i)=>{const top=m.fixed===true?m.y:m.y-S.scrollY;if(top+m.h<0||top>S.cssH)return;const x=Math.round(m.x*kx);const y=Math.round(top*ky);const w=Math.max(2,Math.round(m.w*kx));const h=Math.max(2,Math.round(m.h*ky));const on=i===f.idx;ctx.fillStyle=on?"rgba(255, 140, 0, 0.40)":"rgba(255, 214, 0, 0.30)";ctx.fillRect(x,y,w,h);if(on){ctx.lineWidth=Math.max(1,Math.round(kx*1.5));ctx.strokeStyle="rgba(230, 110, 0, 0.95)";ctx.strokeRect(x+0.5,y+0.5,w-1,h-1);}});ctx.restore();}
 function redrawOverlay(){const fw=S.lastFrameWasm||W;if(S.lastFrameDoc===S.doc&&hasLiveFrame(S.hasFrame,S.doc,fw))blit(fw);}
 function renderArgsHtml(){return[S.cssW,S.cssH,S.dprQ4];}
 let lastRenderedDoc=null;function renderDoc(){const d=S.doc;if(!d)return;if(d!==lastRenderedDoc){lastRenderedDoc=d;S.focusIdx=-1;focusedNonTextCtl=null;closeField(false);}else if(S.field){closeField(false);}
@@ -445,7 +464,7 @@ mediaWasm.callJson("browser_media_load_pdf_json",[...u,...b,S.cssW,S.cssH,dark])
 W.call("browser_render_web_rgba",[...u,...h,...renderArgsHtml(),S.scrollY,dark],W.frame,need,false));if(r.n<=-2)r=W.call("browser_web_scroll_rgba",[S.scrollY,...renderArgsHtml()],W.frame,need,false);const meta=W.callJson("browser_web_meta_json",[]);S.contentH=Math.max(S.cssH,(meta&&meta.ok?meta.content_h:info.content_h)|0);}else{r={n:-1,error:(info&&info.error)||"PDF decode failed"};}}else{const info=W.withStrings([d.url,pdfBytes],(u,b)=>
 W.callJson("browser_web_load_pdf_json",[...u,...b,S.cssW,S.cssH,dark]));if(info&&info.ok){S.contentH=Math.max(S.cssH,info.content_h|0);d.title=info.title||d.title||"PDF Document";d.meta=info;}
 r=W.call("browser_web_scroll_rgba",[S.scrollY,...renderArgsHtml()],W.frame,need,true);}}else if(d.kind==="html"){const base=d.base||d.url;const dark=(d.themed||base.startsWith("aml:")||base.startsWith("about:"))&&prefersDark()?1:0;const html=capBytes(TE.encode(d.src),MAX_DOC_BYTES);r=W.withStrings([base,html],(u,h)=>
-W.call("browser_render_web_rgba",[...u,...h,...renderArgsHtml(),S.scrollY,dark],W.frame,need,false));if(r.n<=-2)r=W.call("browser_web_scroll_rgba",[S.scrollY,...renderArgsHtml()],W.frame,need,false);const meta=W.callJson("browser_web_meta_json",[]);if(meta&&meta.ok){S.contentH=Math.max(S.cssH,meta.content_h|0);d.title=meta.title||d.title;d.meta=meta;}
+W.call("browser_render_web_rgba",[...u,...h,...renderArgsHtml(),S.scrollY,dark],W.frame,need,false));if(r.n<=-2)r=W.call("browser_web_scroll_rgba",[S.scrollY,...renderArgsHtml()],W.frame,need,false);const meta=W.callJson("browser_web_meta_json",[]);if(meta&&meta.ok){S.contentH=Math.max(S.cssH,meta.content_h|0);S.presentedFrameId=meta.frame_id|0;S.presentedContentRev=meta.content_rev|0;S.frameInteractive=meta.frame_complete!==false;d.title=meta.title||d.title;d.meta=meta;}
 if(wasmProfile==="lean-web"&&d.jsBooted&&d.jsLastApplyJson&&W.e.browser_web_apply_js_state_json){const applied=W.withStrings([d.jsLastApplyJson],(p)=>W.callJson("browser_web_apply_js_state_json",[...p]));if(applied&&applied.ok){S.contentH=Math.max(S.cssH,applied.content_h|0);r=W.call("browser_web_scroll_rgba",[S.scrollY,...renderArgsHtml()],W.frame,need,false);}}else if(wasmProfile==="lean-web"&&!d.jsBooted&&!d.streaming&&W.e.browser_web_has_scripts){const hasScripts=W.withStrings([html],(h)=>Number(W.e.browser_web_has_scripts(...h)));if(hasScripts===1){if(!d.jsBooting){d.jsBooting=true;runLazyJsForDoc(d,"","").finally(()=>{d.jsBooting=false;});}}else{d.jsBooted=true;}}}else{r=paintAml(need);}
 syncScrollHeight();finishFrame(r,need,t0);scheduleRecycle(false);}
 function paintAml(need){const d=S.doc;const src=capBytes(TE.encode(d.src),MAX_AML_BYTES);S.contentH=S.cssH+AML_MAX_SCROLL;const TW=W.e.browser_render_aml_hidpi_rgba?W:mediaWasm;if(!TW||!TW.e.browser_render_aml_hidpi_rgba){loadMediaWasm().then(()=>{if(S.doc===d)repaint();}).catch(()=>{});return{n:0,error:null};}
@@ -453,7 +472,8 @@ const r=TW.withStrings([src],(s)=>
 TW.call("browser_render_aml_hidpi_rgba",[...s,S.stateN,S.scrollY,S.cssW,S.cssH,S.dprQ4,prefersDark()?1:0,0],TW.frame,need,true));r.srcWasm=TW;return r;}
 function repaint(){const d=S.doc;if(!d)return;const need=S.phys.w*S.phys.h*4;const t0=performance.now();let r;if(d.kind==="html"||d.kind==="pdf"){r=W.call("browser_web_scroll_rgba",[S.scrollY,...renderArgsHtml()],W.frame,need,true);if(r.n===-1&&!r.error)return renderDoc();}else{r=paintAml(need);}
 finishFrame(r,need,t0);}
-function finishFrame(r,need,t0){const ms=performance.now()-t0;if(r&&r.n===need){blit(r.srcWasm||W);noteFrame(ms);}else if(r&&r.error){bootMsg.hidden=false;bootMsg.textContent=`Render error: ${r.error}`;}
+function syncPresentedMeta(){if(!S.doc||(S.doc.kind!=="html"&&S.doc.kind!=="pdf")||!W||!W.e.browser_web_meta_json)return;const m=W.callJson("browser_web_meta_json",[]);if(m&&m.ok){S.presentedFrameId=m.frame_id|0;S.presentedContentRev=m.content_rev|0;S.frameInteractive=m.frame_complete!==false;}else{S.frameInteractive=false;}}
+function finishFrame(r,need,t0){const ms=performance.now()-t0;if(r&&r.n===need){syncPresentedMeta();blit(r.srcWasm||W);noteFrame(ms);}else{S.frameInteractive=false;if(r&&r.error){bootMsg.hidden=false;bootMsg.textContent=`Render error: ${r.error}`;}}
 document.title=S.doc&&S.doc.title?`${S.doc.title} - AlienBrowser`:"AlienBrowser";updateTabLabel();updateStarButton();if(!drawerDev.hidden)updateDevtools();}
 function requestPaint(){if(S.paintQueued)return;S.paintQueued=true;requestAnimationFrame(()=>{S.paintQueued=false;repaint();});}
 function scrollTo(y){const max=Math.max(0,S.contentH-S.cssH);const ny=Math.round(clamp(y,0,max));const targetTop=Math.round(ny*S.zoom);if(Math.round(scroller.scrollTop)!==targetTop)scroller.scrollTop=targetTop;if(ny===S.scrollY)return;S.scrollY=ny;positionField();requestPaint();}
@@ -469,27 +489,29 @@ watchDpr();resize();function snapshot(){return S.doc
 function show(doc,scrollY=0,stateN=0){abortSubresources();closeAudio();closeField(false);clearSelection(false);S.focusIdx=-1;focusedNonTextCtl=null;if(btnReader)btnReader.setAttribute("aria-pressed",String(!!doc.readerOn));doc.loadGen=(doc.loadGen||0)+1;if(doc.kind==="html"&&!doc.cspConnect)doc.cspConnect=combinePageCsp("",doc.src);S.doc=doc;S.formVals=doc.formVals?{...doc.formVals}:{};S.scrollY=scrollY;S.stateN=stateN;S.contentH=S.cssH;syncScrollHeight();scroller.scrollTop=Math.round(scrollY*S.zoom);setUrlBar(doc.url,doc.via);try{if(W.e.browser_web_clear_subresources)W.e.browser_web_clear_subresources();}catch{}
 renderDoc();restoreFormVals();updateStarButton();if(scrollY)scrollTo(scrollY);if(!doc.streaming)startSubresources();if(S.find.open)runFind(false);if(!drawerMarkup.hidden)syncMarkup(true);const qs=new URLSearchParams(location.search);qs.delete("proxy");if(doc.url===HOME_URL||doc.via==="local-pdf")qs.delete("url");else qs.set("url",doc.url);const q=qs.toString();history.replaceState(null,"",q?`?${q}`:location.pathname);}
 function auditUrl(url){return W.withStrings([url],(s)=>W.callJson("browser_audit_url_json",s));}
-async function navigate(raw,{push=true}={}){const url=normalizeUrl(raw);if(!url)return;if(S.nav)S.nav.abort();const ctl=new AbortController();S.nav=ctl;const seq=++S.navSeq;const prev=snapshot();let pushed=false;const commit=(doc)=>{if(seq!==S.navSeq)return;if(push&&prev&&!pushed){S.back.push(prev);S.fwd=[];pushed=true;}
+async function navigate(raw,{push=true}={}){const url=normalizeUrl(raw);if(!url)return;if(S.nav)S.nav.abort();const ctl=new AbortController();S.nav=ctl;const seq=++S.navSeq;S.hostRealmEpoch=(S.hostRealmEpoch||0)+1;const prev=snapshot();let pushed=false;const commit=(doc)=>{if(seq!==S.navSeq)return;if(push&&prev&&!pushed){S.back.push(prev);S.fwd=[];pushed=true;}
 updateNavButtons();show(doc);if(doc.via!=="error"&&doc.via!=="blocked"&&!doc.streaming){recordHistory(doc.url,tabTitle(doc));}};pill.classList.remove("show");const isBuiltin=url.startsWith("aml://")||url==="about:pdf"||url==="about:audio";setUrlBar(url,isBuiltin?"builtin":"loading");if(url==="about:pdf"){setLoading(false);S.nav=null;S.urlAudit={ok:true,canonical:url,origin:"about:",builtin:true};commit({kind:"pdf",url,pdfBytes:buildSamplePdfBytes(),title:"AlienBrowser V10 Zero-Cap PDF",via:"builtin"});return;}
 if(url==="about:audio"){setLoading(false);S.nav=null;S.urlAudit={ok:true,canonical:url,origin:"about:",builtin:true};commit({kind:"html",url,src:audioDemoHtml(),title:"Pure-Alien WAV Audio Player",via:"builtin",themed:true});decodeAndLoadWav(buildDemoWavBytes(),"440 Hz C-Major Chime (about:audio)").catch(()=>{});return;}
 if(url.startsWith("aml://")){setLoading(false);S.nav=null;S.urlAudit={ok:true,canonical:url,origin:"aml://",builtin:true};const page=builtinPage(url);commit(page?{...page,url,title:"",via:"builtin"}:
-{kind:"html",url,title:"",via:"error",src:errorPage(url,"Page not found","There is no built-in page at this address.","ERR_AML_NOT_FOUND")});return;}
-const audit=auditUrl(url);S.urlAudit=audit;if(!audit||!audit.ok){setLoading(false);S.nav=null;commit({kind:"html",url,base:"aml://blocked",title:"Blocked",via:"blocked",src:errorPage(url,"Blocked by AlienBrowser","This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards).",audit?audit.error:"ERR_URL")});return;}
+{kind:"html",url,title:"",via:"error",themed:true,errMeta:{url,heading:"Page not found",detail:"There is no built-in page at this address.",code:"ERR_AML_NOT_FOUND"},src:errorPage(url,"Page not found","There is no built-in page at this address.","ERR_AML_NOT_FOUND")});return;}
+const audit=auditUrl(url);S.urlAudit=audit;if(!audit||!audit.ok){setLoading(false);S.nav=null;const errCode=audit?audit.error:"ERR_URL";commit({kind:"html",url,base:"aml://blocked",title:"Blocked",via:"blocked",themed:true,errMeta:{url,heading:"Blocked by AlienBrowser",detail:"This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards).",code:errCode},src:errorPage(url,"Blocked by AlienBrowser","This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards).",errCode)});return;}
 const canonical=audit.canonical||url;setLoading(true);try{const t0=performance.now();if(isPdfUrlOrType(canonical,"")){const{bytes,via}=await fetchUrlPdfBytes(canonical,ctl.signal);if(ctl.signal.aborted||seq!==S.navSeq)return;commit({kind:"pdf",url:canonical,pdfBytes:bytes,title:canonical.split("/").pop()||"PDF",via,fetchMs:performance.now()-t0});return;}
 const onPartial=({html,via,themed,effectiveUrl,received,total})=>{if(ctl.signal.aborted||seq!==S.navSeq)return;const pct=total>0?18+Math.min(72,Math.round((received/ total)*72)):Math.min(86,18+Math.round(Math.log2(1+received/1024)*11));setProgress(pct);badge.textContent=`${Math.max(1, Math.round(received / 1024))} KB…`;const finalUrl=effectiveUrl||canonical;if(html.startsWith("%PDF-"))return;const remoteAml=/\.aml(?:\?|#|$)/i.test(finalUrl)&&isAmlSource(html);if(remoteAml)return;const pdoc={kind:"html",url:finalUrl,src:html,title:"",via,themed:!!themed,streaming:true};if(!pushed){if(push&&prev){S.back.push(prev);S.fwd=[];}
 pushed=true;updateNavButtons();show(pdoc,0,0);}else{resetFieldForNewHtml(S,pdoc.src,closeField);S.doc=pdoc;setUrlBar(pdoc.url,pdoc.via);renderDoc();}};const{html,via,themed,effectiveUrl,csp}=await fetchUrlHtml(canonical,ctl.signal,onPartial);if(ctl.signal.aborted||seq!==S.navSeq)return;const finalUrl=effectiveUrl||canonical;if(html.startsWith("%PDF-")){let pdfBytes=null;try{const rawRes=await fetchUrlPdfBytes(finalUrl,ctl.signal);if(ctl.signal.aborted||seq!==S.navSeq)return;pdfBytes=rawRes&&rawRes.bytes?rawRes.bytes:null;}catch{}
 if(!pdfBytes)pdfBytes=TE.encode(html);const pdfDoc={kind:"pdf",url:finalUrl,pdfBytes,title:finalUrl.split("/").pop()||"PDF",via,fetchMs:performance.now()-t0};commit(pdfDoc);return;}
-const remoteAml=/\.aml(?:\?|#|$)/i.test(finalUrl)&&isAmlSource(html);const finalDoc={kind:remoteAml?"aml":"html",url:finalUrl,src:html,title:"",via,themed:!!themed,cspConnect:combinePageCsp(csp,html),fetchMs:performance.now()-t0};if(pushed){const keepY=S.scrollY;resetFieldForNewHtml(S,finalDoc.kind==="html"?finalDoc.src:null,closeField);S.doc=finalDoc;setUrlBar(finalDoc.url,finalDoc.via);renderDoc();recordHistory(finalDoc.url,tabTitle(finalDoc));if(keepY)scrollTo(keepY);startSubresources();if(S.find.open)runFind(false);if(!drawerMarkup.hidden)syncMarkup(true);}else{commit(finalDoc);}}catch(err){if(ctl.signal.aborted||seq!==S.navSeq)return;commit({kind:"html",url:canonical,title:"Can't reach this page",via:"error",themed:true,src:errorPage(canonical,"This site can't be reached","The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.",String(err&&err.message?err.message:err))});}finally{if(seq===S.navSeq){setLoading(false);S.nav=null;}}}
+const remoteAml=/\.aml(?:\?|#|$)/i.test(finalUrl)&&isAmlSource(html);const finalDoc={kind:remoteAml?"aml":"html",url:finalUrl,src:html,title:"",via,themed:!!themed,cspConnect:combinePageCsp(csp,html),fetchMs:performance.now()-t0};if(pushed){const keepY=S.scrollY;resetFieldForNewHtml(S,finalDoc.kind==="html"?finalDoc.src:null,closeField);S.doc=finalDoc;setUrlBar(finalDoc.url,finalDoc.via);renderDoc();recordHistory(finalDoc.url,tabTitle(finalDoc));if(keepY)scrollTo(keepY);startSubresources();if(S.find.open)runFind(false);if(!drawerMarkup.hidden)syncMarkup(true);}else{commit(finalDoc);}}catch(err){if(ctl.signal.aborted||seq!==S.navSeq)return;const errDetail=String(err&&err.message?err.message:err);commit({kind:"html",url:canonical,title:"Can't reach this page",via:"error",themed:true,errMeta:{url:canonical,heading:"This site can't be reached",detail:"The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.",code:errDetail},src:errorPage(canonical,"This site can't be reached","The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.",errDetail)});}finally{if(seq===S.navSeq){setLoading(false);S.nav=null;}}}
 function cancelNav(){S.navSeq++;if(S.nav)S.nav.abort();S.nav=null;setLoading(false);}
 function goBack(){if(!S.back.length)return;cancelNav();const cur=snapshot();if(cur)S.fwd.push(cur);const e=S.back.pop();updateNavButtons();show(e,e.scrollY||0,e.stateN||0);}
 function goForward(){if(!S.fwd.length)return;cancelNav();const cur=snapshot();if(cur)S.back.push(cur);const e=S.fwd.pop();updateNavButtons();show(e,e.scrollY||0,e.stateN||0);}
 function reload(){if(document.body.classList.contains("loading")){if(S.nav)S.nav.abort();S.navSeq++;setLoading(false);return;}
 if(!S.doc)return;if(/^https?:/.test(S.doc.url)&&!S.doc.live)navigate(S.doc.url,{push:false});else if((S.doc.url.startsWith("aml://")||S.doc.url.startsWith("about:"))&&!S.doc.live)navigate(S.doc.url,{push:false});else show(S.doc,S.scrollY,S.stateN);}
-function localPoint(ev){const r=canvas.getBoundingClientRect();return{x:Math.floor((ev.clientX-r.left)/ S.zoom),y:Math.floor((ev.clientY-r.top)/ S.zoom)};}
+function localPoint(ev){const r=canvas.getBoundingClientRect();const sr=scroller?scroller.getBoundingClientRect():r;const vp=canvas.parentElement&&canvas.parentElement.parentElement?canvas.parentElement.parentElement.getBoundingClientRect():sr;const visL=Math.max(r.left,sr.left,vp.left);const visT=Math.max(r.top,sr.top,vp.top);const visR=Math.min(r.right,sr.right,vp.right);const visB=Math.min(r.bottom,sr.bottom,vp.bottom);const pt=localDevPointFromRect(ev.clientX,ev.clientY,r,canvas.width||S.cssW,canvas.height||S.cssH,S.zoom);if(ev.clientX<visL||ev.clientX>=visR||ev.clientY<visT||ev.clientY>=visB)pt.inside=false;return pt;}
 function followLink(navUrl,inNewTab=false){if(!navUrl)return false;if(navUrl.startsWith("#")){scrollTo(0);return true;}
 const target=resolveFollowHref(navUrl,S.doc.url);if(!target)return false;if(inNewTab&&tabs.length<MAX_TABS)newTab(target);else navigate(target);return true;}
 function clearSelection(repaintNow=true){if(!S.sel.text&&!S.sel.rects.length)return;S.sel.text="";S.sel.rects=[];if(repaintNow)redrawOverlay();}
-async function click(x,y,inNewTab=false){const d=S.doc;if(!d)return;if(d.kind==="html"||d.kind==="pdf"){const r=W.callJson("browser_web_click_json",[x,y,S.scrollY],false);if(!r||!r.ok)return;if(r.needs_js&&r.hit_id&&wasmProfile==="lean-web"){const gen=d.loadGen||0;const applied=await runLazyJsForDoc(d,r.hit_id,"click");if(S.doc!==d||(d.loadGen||0)!==gen)return;if(applied&&applied.default_prevented)return;if(r.nav_url&&followLink(r.nav_url,inNewTab))return;}else{if(followLink(r.nav_url,inNewTab))return;}
+async function click(x,y,inNewTab=false,devPt=null){const d=S.doc;if(!d)return;if(devPt&&!devPt.inside)return;if(d.kind==="html"||d.kind==="pdf"){if(S.frameInteractive===false)return;const r=(devPt&&S.presentedFrameId>0&&W.e.browser_web_click_dev_json)
+?W.callJson("browser_web_click_dev_json",[S.presentedFrameId,devPt.ix,devPt.iy],false)
+:W.callJson("browser_web_click_json",[x,y,S.scrollY],false);if(!r||!r.ok)return;if(r.needs_js&&r.hit_id&&wasmProfile==="lean-web"){const navSeq0=S.navSeq|0;const inc0=S.hostRealmEpoch||1;const tok={deadlineMs:performance.now()+100,navSeq:navSeq0,inc:inc0,consumed:false};const applied=await runLazyJsForDoc(d,r.hit_id,"click");if(S.doc!==d||(S.navSeq|0)!==navSeq0||(S.hostRealmEpoch||1)!==inc0)return;if(!applied||applied.ok===false||applied.default_prevented)return;if(!v17CheckClickToken(tok,performance.now(),S.navSeq|0,S.hostRealmEpoch||1))return;if(r.nav_url&&followLink(r.nav_url,inNewTab))return;}else{if(followLink(r.nav_url,inNewTab))return;}
 if(handleControlClick(r))return;if(r.changed){if(r.title)d.title=r.title;S.contentH=Math.max(S.cssH,r.content_h|0);syncScrollHeight();const maxY=Math.max(0,S.contentH-S.cssH);if(S.scrollY>maxY){S.scrollY=maxY;scroller.scrollTop=maxY;}
 repaint();}}else{const TW=W.e.browser_aml_hidpi_click_json?W:mediaWasm;if(!TW||!TW.e.browser_aml_hidpi_click_json)return;const src=capBytes(TE.encode(d.src),MAX_AML_BYTES);const r=TW.withStrings([src],(s)=>
 TW.callJson("browser_aml_hidpi_click_json",[...s,S.stateN,S.scrollY,S.cssW,S.cssH,S.dprQ4,x,y]));if(!r||!r.ok)return;if(followLink(r.nav_url))return;if(r.state_n!==S.stateN){S.stateN=r.state_n;repaint();}}}
@@ -498,7 +520,7 @@ let cursor="default";let href="";if(W.e.browser_web_hover_info_json){const r=W.c
 viewport.style.cursor=cursor;viewport.classList.toggle("pointer",cursor==="pointer");viewport.classList.toggle("text",cursor==="text");if(href){pill.textContent=href;pill.classList.add("show");}else pill.classList.remove("show");}
 function updateDragSelect(){S.sel.raf=0;const d=S.doc;if(!d||(d.kind!=="html"&&d.kind!=="pdf")||!W.e.browser_web_select_text_json)return;const r=W.callJson("browser_web_select_text_json",[S.sel.x0,S.sel.y0,S.sel.x1,S.sel.y1]);S.sel.text=r&&typeof r.text==="string"?r.text:"";S.sel.rects=r&&Array.isArray(r.rects)?r.rects:[];redrawOverlay();}
 scroller.addEventListener("scroll",()=>{const max=Math.max(0,S.contentH-S.cssH);const ny=Math.round(clamp(scroller.scrollTop/ S.zoom,0,max));if(ny!==S.scrollY){S.scrollY=ny;positionField();requestPaint();}},{passive:true});canvas.addEventListener("pointerdown",(ev)=>{if(ev.pointerType!=="mouse"||ev.button!==0)return;if(!S.doc||(S.doc.kind!=="html"&&S.doc.kind!=="pdf"))return;const p=localPoint(ev);S.sel.dragging=true;S.sel.suppressClick=false;S.sel.x0=p.x;S.sel.y0=p.y+S.scrollY;S.sel.x1=p.x;S.sel.y1=p.y+S.scrollY;});canvas.addEventListener("pointerup",()=>{S.sel.dragging=false;});canvas.addEventListener("pointercancel",()=>{S.sel.dragging=false;});canvas.addEventListener("click",(ev)=>{if(S.sel.suppressClick){S.sel.suppressClick=false;return;}
-clearSelection(true);const p=localPoint(ev);click(p.x,p.y,ev.ctrlKey||ev.metaKey);});canvas.addEventListener("auxclick",(ev)=>{if(ev.button!==1)return;ev.preventDefault();const p=localPoint(ev);click(p.x,p.y,true);});canvas.addEventListener("pointermove",(ev)=>{if(ev.pointerType!=="mouse")return;const p=localPoint(ev);if(S.sel.dragging){const py=p.y+S.scrollY;const dist=Math.hypot(p.x-S.sel.x0,py-S.sel.y0);if(dist>6){S.sel.suppressClick=true;S.sel.x1=p.x;S.sel.y1=py;if(!S.sel.raf)S.sel.raf=requestAnimationFrame(updateDragSelect);}
+clearSelection(true);const p=localPoint(ev);if(p.inside)click(p.x,p.y,ev.ctrlKey||ev.metaKey,p);});canvas.addEventListener("auxclick",(ev)=>{if(ev.button!==1)return;ev.preventDefault();const p=localPoint(ev);if(p.inside)click(p.x,p.y,true,p);});canvas.addEventListener("pointermove",(ev)=>{if(ev.pointerType!=="mouse")return;const p=localPoint(ev);if(S.sel.dragging){const py=p.y+S.scrollY;const dist=Math.hypot(p.x-S.sel.x0,py-S.sel.y0);if(dist>6){S.sel.suppressClick=true;S.sel.x1=p.x;S.sel.y1=py;if(!S.sel.raf)S.sel.raf=requestAnimationFrame(updateDragSelect);}
 return;}
 if(!S.hoverQueued){requestAnimationFrame(()=>{const q=S.hoverQueued;S.hoverQueued=null;if(q)hover(q.x,q.y);});}
 S.hoverQueued=p;});canvas.addEventListener("pointerleave",()=>{S.sel.dragging=false;pill.classList.remove("show");viewport.style.cursor="default";viewport.classList.remove("pointer","text");});viewport.addEventListener("dragover",(ev)=>{if(ev.dataTransfer&&Array.from(ev.dataTransfer.types||[]).includes("Files")){ev.preventDefault();viewport.classList.add("drop-active");}});viewport.addEventListener("dragleave",(ev)=>{if(!viewport.contains(ev.relatedTarget))viewport.classList.remove("drop-active");});viewport.addEventListener("drop",async(ev)=>{ev.preventDefault();viewport.classList.remove("drop-active");const file=ev.dataTransfer&&ev.dataTransfer.files&&ev.dataTransfer.files[0];if(!file)return;if(typeof file.size==="number"&&file.size>MAX_PDF_BYTES){showSubPill("PDF exceeds 4 MiB limit",2000);return;}
@@ -510,7 +532,8 @@ const nextIdx=r.index|0;const total=r.count|0;if(total>0&&prevIdx>=0&&((dir>0&&n
 S.focusIdx=nextIdx;const y=r.y|0;const h=Math.max(24,r.h|0);if(y<S.scrollY+8||y+h>S.scrollY+S.cssH-8){scrollTo(y-Math.floor(S.cssH/3));}
 if(TEXT_CTL_KINDS.has(r.kind)){focusedNonTextCtl=null;openField(r,r.kind);}else{focusedNonTextCtl=r;closeField(true);repaint();showSubPill(`Focus: ${r.name || r.ctl || r.kind} (${nextIdx + 1}/${total}) - Enter/Space to activate`,1600);}
 return true;}
-viewport.addEventListener("keydown",(ev)=>{if(ev.target===fieldInput||ev.target===fieldArea)return;if((ev.key==="Enter"||ev.key===" ")&&focusedNonTextCtl&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){const c=focusedNonTextCtl;const cx=(c.x|0)+Math.max(4,Math.floor((c.w|0)/2));const cy=(c.y|0)+Math.max(4,Math.floor((c.h|0)/2))-S.scrollY;ev.preventDefault();click(cx,cy);return;}
+viewport.addEventListener("keydown",(ev)=>{if(ev.target===fieldInput||ev.target===fieldArea)return;if((ev.key==="Enter"||ev.key===" ")&&focusedNonTextCtl&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){ev.preventDefault();if(W.e.browser_web_key_json&&S.doc&&S.doc.kind==="html"){const kr=W.withStrings([ev.key],(k)=>W.callJson("browser_web_key_json",[...k,ev.shiftKey?1n:0n]));if(kr&&kr.ok&&kr.changed)repaint();}
+return;}
 if(ev.key==="Tab"&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){if(W.e.browser_web_key_json&&S.doc&&S.doc.kind==="html"){const kr=W.withStrings(["Tab"],(k)=>W.callJson("browser_web_key_json",[...k,ev.shiftKey?1n:0n]));if(kr&&kr.ok&&kr.changed){ev.preventDefault();S.v13FocusedId=kr.focused_id||"";repaint();return;}}
 if(focusNextControl(ev.shiftKey?-1:1)){ev.preventDefault();return;}}
 if(S.v13FocusedId&&W.e.browser_web_key_json&&S.doc&&S.doc.kind==="html"&&
@@ -521,7 +544,7 @@ urlInput.setAttribute("aria-expanded","false");}
 function buildOmniboxDocs(){const MAX_DOCS=1024;const docs=[];let id=1;const pushDoc=(kind,url,title,visits)=>{if(docs.length>=MAX_DOCS||!url)return;docs.push({id:id++,kind,url:String(url).slice(0,512),title:String(title||url).slice(0,256),visits});};for(const b of S.library.bookmarks||[]){if(b&&b[0])pushDoc("bookmark",b[0],b[1]||b[0],10);}
 for(const h of S.library.history||[]){if(h&&h[0])pushDoc("history",h[0],h[1]||h[0],3);}
 for(const t of tabs){const u=(t&&t.doc&&t.doc.url)||"";const tt=(t&&t.doc&&t.doc.title)||u;if(u)pushDoc("tab",u,tt,5);}
-const builtins=[["aml://home","AlienBrowser V13 Home"],["about:pdf","Pure Alien Zero-Cap PDF Viewer Demo"],["about:audio","Pure Alien WAV/FLAC PCM Audio Demo"],["aml://html-js-demo","V13 Lazy JS-DOM Demo (classList, dataset, setTimeout, fetch)"],["aml://aml-demo","Native AML v1 Binary (.amlb) Demo"],["https://example.com/","Example Domain"],["https://en.wikipedia.org/wiki/WebAssembly","WebAssembly - Wikipedia"],];for(const[u,tt]of builtins){pushDoc("bookmark",u,tt,2);}
+const builtins=[["aml://home","AlienBrowser Home"],["about:pdf","Pure Alien Zero-Cap PDF Viewer Demo"],["about:audio","Pure Alien WAV/FLAC PCM Audio Demo"],["aml://html-js-demo","Interactive JS-DOM Demo (classList, dataset, setTimeout, fetch)"],["aml://aml-demo","Native AML v1 Binary (.amlb) Demo"],["https://example.com/","Example Domain"],["https://en.wikipedia.org/wiki/WebAssembly","WebAssembly - Wikipedia"],];for(const[u,tt]of builtins){pushDoc("bookmark",u,tt,2);}
 return docs;}
 function renderOmniDrop(){if(!omniDrop)return;omniDrop.textContent="";if(!omniState.hits.length){omniDrop.hidden=true;urlInput.setAttribute("aria-expanded","false");urlInput.removeAttribute("aria-activedescendant");return;}
 omniState.hits.forEach((h,i)=>{const btn=document.createElement("button");btn.type="button";btn.id=`omni-opt-${i}`;btn.className="omni-item"+(i===omniState.idx?" active":"");btn.setAttribute("role","option");btn.setAttribute("aria-selected",String(i===omniState.idx));const badgeEl=document.createElement("span");const k=h.kind==="bookmark"?"BM":h.kind==="tab"?"TAB":"HIST";badgeEl.className="omni-badge "+(h.kind==="bookmark"?"bm":h.kind==="tab"?"tab":"hist");badgeEl.textContent=k;const txt=document.createElement("span");txt.className="omni-text";const ttl=document.createElement("span");ttl.className="omni-title";ttl.textContent=h.title||h.url||"";const urlEl=document.createElement("span");urlEl.className="omni-url";urlEl.textContent=h.url||"";txt.appendChild(ttl);txt.appendChild(urlEl);btn.appendChild(badgeEl);btn.appendChild(txt);btn.addEventListener("click",(ev)=>{ev.preventDefault();closeOmniDrop();urlInput.value=h.url||"";navigate(h.url||"");urlInput.blur();viewport.focus({preventScroll:true});});omniDrop.appendChild(btn);});if(omniState.idx>=0&&omniState.idx<omniState.hits.length){urlInput.setAttribute("aria-activedescendant",`omni-opt-${omniState.idx}`);}else{urlInput.removeAttribute("aria-activedescendant");}
@@ -619,6 +642,14 @@ const fillList=(container,items,allowDelete,emptyMsg)=>{container.textContent=""
 for(let i=items.length-1;i>=0;i--){const[u,t]=items[i];const row=document.createElement("div");row.className="lib-item";row.setAttribute("role","listitem");const btn=document.createElement("button");btn.type="button";btn.className="lib-link";btn.title=u;const ttl=document.createElement("span");ttl.className="lib-title";ttl.textContent=t||u;const sub=document.createElement("span");sub.className="lib-url";sub.textContent=u;btn.append(ttl,sub);btn.addEventListener("click",()=>navigate(u));row.append(btn);if(allowDelete){const del=document.createElement("button");del.type="button";del.className="lib-del";del.title="Remove bookmark";del.setAttribute("aria-label","Remove bookmark");del.textContent="\u00d7";del.addEventListener("click",async()=>{if(S.library.bookmarks.some((b)=>b[0]===u)){await saveLibraryToWal({remove:u});updateStarButton();renderLibraryDrawer();}});row.append(del);}
 container.append(row);}};fillList(libBookmarks,S.library.bookmarks,true,"No bookmarks yet. Click the star icon to save a page.");fillList(libHistory,S.library.history,false,"No browsing history yet.");}
 if(btnReader)btnReader.addEventListener("click",toggleReaderMode);if(btnStar)btnStar.addEventListener("click",toggleBookmark);if(btnLibrary&&drawerLibrary){btnLibrary.addEventListener("click",()=>{if(toggleDrawer(drawerLibrary,btnLibrary,[[drawerMarkup,btnMarkup],[drawerDev,btnDev]])){renderLibraryDrawer();}});}
+async function rethemeCurrentDoc(){const d=S.doc;if(!d||d.live)return;const keepY=S.scrollY;if(d.readerOn&&d.readerOrig){const startNavSeq=S.navSeq;const startGen=d.loadGen||0;const MW=await loadMediaWasm().catch(()=>null);if(S.navSeq!==startNavSeq||S.doc!==d||(d.loadGen||0)!==startGen||!d.readerOn)return;if(MW&&MW.e.browser_media_reader_mode_json){const r=MW.withStrings([capBytes(TE.encode(d.readerOrig.src),2*1024*1024),capBytes(TE.encode(d.readerOrig.title||"Reader"),1024)],(hs,ts)=>MW.callJson("browser_media_reader_mode_json",[...hs,...ts,BigInt(S.cssW),BigInt(prefersDark()?1:0)]));if(r&&r.ok&&r.html&&S.doc===d&&d.readerOn){d.src=r.html;S.scrollY=keepY;renderDoc();}}
+return;}
+if(d.kind==="pdf"){S.scrollY=keepY;renderDoc();return;}
+if(d.errMeta){const m=d.errMeta;d.src=errorPage(m.url,m.heading,m.detail,m.code);S.scrollY=keepY;renderDoc();return;}
+if(d.url==="about:audio"){d.src=audioDemoHtml();S.scrollY=keepY;renderDoc();return;}
+if(d.url&&d.url.startsWith("aml://")){const page=builtinPage(d.url);if(page){d.kind=page.kind;d.src=page.src;S.scrollY=keepY;renderDoc();}}}
+if(btnHomeBrand){btnHomeBrand.addEventListener("click",()=>navigate(HOME_URL));}
+if(btnTheme){const syncThemeBtn=()=>btnTheme.setAttribute("aria-pressed",String(prefersDark()));syncThemeBtn();btnTheme.addEventListener("click",()=>{const next=prefersDark()?"light":"dark";document.documentElement.dataset.theme=next;syncThemeBtn();rethemeCurrentDoc();});}
 btnMarkup.addEventListener("click",()=>{if(toggleDrawer(drawerMarkup,btnMarkup,[[drawerDev,btnDev],[drawerLibrary,btnLibrary]])){syncMarkup(true);markup.focus({preventScroll:true});}});btnDev.addEventListener("click",()=>{if(toggleDrawer(drawerDev,btnDev,[[drawerMarkup,btnMarkup],[drawerLibrary,btnLibrary]]))updateDevtools();});if(shieldBadge){shieldBadge.addEventListener("click",()=>{if(toggleDrawer(drawerDev,btnDev,[[drawerMarkup,btnMarkup],[drawerLibrary,btnLibrary]]))updateDevtools();});}
 function fmtDur(ms){const s=Math.max(0,Math.round((ms||0)/1000));return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;}
 function stopAudio(){if(S.audio.src){try{S.audio.src.onended=null;}catch{}
@@ -687,7 +718,8 @@ function setInput(ctl,value,submit){const r=W.withStrings([ctl,value],(c,v)=>W.c
 return r;}
 function restoreFormVals(){const d=S.doc;const raw=S.formVals||{};const ent0=Object.entries(raw);if(!d||d.kind!=="html"||!ent0.length||!W.e.browser_web_set_input_json)return;if(d.formValsSrc!==undefined&&d.formValsSrc!==d.src){S.formVals={};return;}
 const gen=d.meta&&typeof d.meta.parse_gen==="number"?d.meta.parse_gen:null;const vals=gen!==null?rekeyFormValsForGen(raw,gen):raw;S.formVals=vals;const ent=Object.entries(vals);if(!ent.length)return;for(const[ctl,v]of ent)setInput(ctl,v,false);repaint();}
-function submitForm(ctl,value){const r=setInput(ctl,value,true);if(r&&r.ok&&r.action==="navigate"&&r.url){closeField(false);navigate(r.url);return true;}
+function submitForm(ctl,value,isPwdSubmit=false){const r=setInput(ctl,value,true);if(r&&r.ok&&r.action==="navigate"&&r.url){if(isPwdSubmit&&S.doc&&!v17SameOriginHttpsBarrier(S.doc.url,r.url,true)){showSubPill("Blocked insecure or cross-origin credential submit",1800);return false;}
+closeField(false);navigate(r.url);return true;}
 showSubPill(r&&r.error?r.error:"Form submission blocked",1800);return false;}
 function syncFocusIdx(ctlId){if(!ctlId||!W||!W.e.browser_web_focus_next_json)return;let idx=-1;for(let step=0;step<64;step++){const nxt=W.callJson("browser_web_focus_next_json",[idx,1]);if(!nxt||!nxt.ok||nxt.action!=="focus")break;const ni=nxt.index|0;if(nxt.ctl===ctlId){S.focusIdx=ni;return;}
 if(ni<=idx&&step>0)break;idx=ni;if((nxt.count|0)>0&&step+1>=(nxt.count|0))break;}}
@@ -699,20 +731,27 @@ const next=info.value||"";S.formVals[info.ctl]=next;setInput(info.ctl,next,false
 if(r.kind==="checkbox"){const v=/^(?:1|on|true)$/i.test(info.value||"")?"":"1";S.formVals[info.ctl]=v;setInput(info.ctl,v,false);repaint();return true;}
 if(r.kind==="submit"){closeField(true);submitForm(info.ctl,"");return true;}
 return false;}
-function openField(info,kind){closeField(true);const el=kind==="textarea"?fieldArea:fieldInput;(kind==="textarea"?fieldInput:fieldArea).hidden=true;if(el===fieldInput)fieldInput.type=kind==="password"?"password":"text";el.hidden=false;el.value=kind==="password"?"":(info.value||"");el.placeholder=info.placeholder||"";S.field={ctl:info.ctl,kind,info,el};fieldPill.hidden=false;positionField();el.focus({preventScroll:true});try{el.setSelectionRange(el.value.length,el.value.length);}catch{}
+function openField(info,kind){closeField(true);const el=kind==="textarea"?fieldArea:fieldInput;(kind==="textarea"?fieldInput:fieldArea).hidden=true;if(el===fieldInput)fieldInput.type=kind==="password"?"password":"text";el.hidden=false;el.value=kind==="password"?"":(info.value||"");el.placeholder=info.placeholder||"";S.pwdShadow=kind==="password"?{value:"",ctl:info.ctl,action:info.form_action||"",docUrl:S.doc?S.doc.url:""}:null;S.field={ctl:info.ctl,kind,info,el};fieldPill.hidden=false;positionField();el.focus({preventScroll:true});try{el.setSelectionRange(el.value.length,el.value.length);}catch{}
 if(kind!=="password")setInput(info.ctl,el.value,false);requestPaint();}
 function positionField(){const f=S.field;if(!f)return;const i=f.info;const z=S.zoom;const vw=Math.round(S.cssW*z);const vh=Math.round(S.cssH*z);const w=clamp(Math.round((i.w|0)*z),Math.round(140*z),Math.max(140,vw-8));const h=f.kind==="textarea"
 ?Math.max(Math.round(72*z),Math.round((i.h|0)*z))
 :Math.max(Math.round(36*z),Math.round((i.h|0)*z));const left=Math.round((i.x|0)*z);const top=Math.round(((i.y|0)-S.scrollY)*z);fieldPill.style.left=`${clamp(left, 4, Math.max(4, vw - w - 4))}px`;fieldPill.style.top=`${clamp(top, 4, Math.max(4, vh - h - 4))}px`;fieldPill.style.width=`${w}px`;f.el.style.height=`${h}px`;f.el.style.fontSize=`${Math.max(12, Math.round(16 * z))}px`;}
-function closeField(commit){const f=S.field;if(!f)return;S.field=null;clearTimeout(S.fieldTimer);const val=f.el.value;if(!commit||f.kind==="password")f.el.value="";fieldPill.hidden=true;if(commit){if(f.kind!=="password")S.formVals[f.ctl]=val;setInput(f.ctl,val,false);requestPaint();}}
-function onFieldInput(){const f=S.field;if(!f)return;if(f.kind!=="password")S.formVals[f.ctl]=f.el.value;clearTimeout(S.fieldTimer);S.fieldTimer=setTimeout(()=>{if(S.field!==f)return;setInput(f.ctl,f.el.value,false);repaint();},INPUT_PAINT_MS);}
-function onFieldKey(ev){const f=S.field;if(!f)return;const submit=ev.key==="Enter"&&(f.kind!=="textarea"||ev.ctrlKey||ev.metaKey);if(ev.key==="Tab"&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){closeField(true);if(focusNextControl(ev.shiftKey?-1:1))ev.preventDefault();}else if(submit){ev.preventDefault();const val=f.el.value;if(f.kind!=="password")S.formVals[f.ctl]=val;else f.el.value="";if(!submitForm(f.ctl,val))repaint();}else if(ev.key==="Escape"){ev.preventDefault();closeField(true);viewport.focus({preventScroll:true});}}
+function closeField(commit){const f=S.field;if(!f)return;S.field=null;clearTimeout(S.fieldTimer);let val=f.el.value;if(f.kind==="password"){const sh=S.pwdShadow;const ok=!!(sh&&sh.ctl===f.ctl&&sh.docUrl===(S.doc?S.doc.url:""));val=ok?sh.value:"";S.pwdShadow=null;f.el.value="";if(commit&&!ok)commit=false;}else if(!commit){f.el.value="";}
+fieldPill.hidden=true;if(commit){if(f.kind!=="password")S.formVals[f.ctl]=val;setInput(f.ctl,val,false);requestPaint();}}
+function onFieldInput(ev){const f=S.field;if(!f)return;if(f.kind==="password"){const sh=S.pwdShadow;const ok=!!(sh&&sh.ctl===f.ctl&&sh.docUrl===(S.doc?S.doc.url:"")&&
+ev&&ev.isTrusted===true&&
+(ev.inputType==="insertText"||ev.inputType==="deleteContentBackward"||ev.inputType==="deleteContentForward"));if(!ok){f.el.value=sh?sh.value:"";return;}
+sh.value=f.el.value;}else{S.formVals[f.ctl]=f.el.value;}
+clearTimeout(S.fieldTimer);S.fieldTimer=setTimeout(()=>{if(S.field!==f)return;const v=f.kind==="password"?(S.pwdShadow?S.pwdShadow.value:""):f.el.value;setInput(f.ctl,v,false);repaint();},INPUT_PAINT_MS);}
+function onFieldKey(ev){const f=S.field;if(!f)return;const submit=ev.key==="Enter"&&(f.kind!=="textarea"||ev.ctrlKey||ev.metaKey);if(ev.key==="Tab"&&!ev.ctrlKey&&!ev.metaKey&&!ev.altKey){closeField(true);if(focusNextControl(ev.shiftKey?-1:1))ev.preventDefault();}else if(submit){ev.preventDefault();let val=f.el.value;if(f.kind==="password"){const sh=S.pwdShadow;const ok=!!(sh&&sh.ctl===f.ctl&&sh.docUrl===(S.doc?S.doc.url:""));val=ok?sh.value:"";S.pwdShadow=null;f.el.value="";if(!ok){closeField(false);return;}}else{S.formVals[f.ctl]=val;}
+if(!submitForm(f.ctl,val,f.kind==="password"))repaint();}else if(ev.key==="Escape"){ev.preventDefault();closeField(true);viewport.focus({preventScroll:true});}}
 for(const el of[fieldInput,fieldArea]){el.addEventListener("input",onFieldInput);el.addEventListener("keydown",onFieldKey);el.addEventListener("blur",()=>setTimeout(()=>{if(S.field&&S.field.el===el&&document.activeElement!==el)closeField(true);},0));}
 function updateFindCount(){const f=S.find;const n=f.matches.length;findCount.textContent=
 f.amlCount!==undefined?`${f.amlCount} found`:`${n ? f.idx + 1 : 0} / ${n}${f.truncated ? "+" : ""}`;findbar.classList.toggle("nomatch",!!f.q&&!n&&!f.amlCount);}
-function runFind(jump){const f=S.find;const q=findInput.value.trim();f.q=q;f.matches=[];f.truncated=false;f.amlCount=undefined;const d=S.doc;if(q&&d&&(d.kind==="html"||d.kind==="pdf")){const fn=W.e.browser_web_find_v12_json?"browser_web_find_v12_json":"browser_web_find_json";const r=W.withStrings([capBytes(TE.encode(q),256)],(s)=>W.callJson(fn,s));f.matches=r&&r.ok&&Array.isArray(r.matches)?r.matches:[];f.truncated=!!(r&&r.truncated);}else if(q&&d&&d.kind==="aml"){const TW=W.e.browser_find_in_page_json?W:mediaWasm;const src=capBytes(TE.encode(d.src),MAX_AML_BYTES);const r=(TW&&TW.e.browser_find_in_page_json)?TW.withStrings([src,capBytes(TE.encode(q),256)],(s,qq)=>TW.callJson("browser_find_in_page_json",[...s,...qq])):null;f.amlCount=r&&r.ok?r.match_count|0:0;}
+function runFind(jump){const f=S.find;const q=findInput.value.trim();f.q=q;f.matches=[];f.truncated=false;f.amlCount=undefined;const d=S.doc;if(q&&d&&(d.kind==="html"||d.kind==="pdf")){const fn=W.e.browser_web_find_v12_json?"browser_web_find_v12_json":"browser_web_find_json";const r=W.withStrings([capBytes(TE.encode(q),128)],(s)=>W.callJson(fn,s));f.matches=r&&r.ok&&Array.isArray(r.matches)?r.matches:[];f.truncated=!!(r&&r.truncated);f.contentRev=r&&typeof r.content_rev==="number"?r.content_rev:S.presentedContentRev;f.frameId=r&&typeof r.frame_id==="number"?r.frame_id:S.presentedFrameId;}else if(q&&d&&d.kind==="aml"){const TW=W.e.browser_find_in_page_json?W:mediaWasm;const src=capBytes(TE.encode(d.src),MAX_AML_BYTES);const r=(TW&&TW.e.browser_find_in_page_json)?TW.withStrings([src,capBytes(TE.encode(q),128)],(s,qq)=>TW.callJson("browser_find_in_page_json",[...s,...qq])):null;f.amlCount=r&&r.ok?r.match_count|0:0;}
 if(f.idx>=f.matches.length)f.idx=0;updateFindCount();if(jump&&f.matches.length)gotoMatch(f.idx);else redrawOverlay();}
-function gotoMatch(i){const f=S.find;const n=f.matches.length;if(!n)return;f.idx=((i%n)+n)%n;updateFindCount();const m=f.matches[f.idx];const before=S.scrollY;if(m.fixed!==true&&(m.y<S.scrollY+8||m.y+m.h>S.scrollY+S.cssH-8)){scrollTo(m.y-Math.floor(S.cssH/3));}
+function gotoMatch(i){const f=S.find;if(f.q&&f.contentRev!==undefined&&S.presentedContentRev!==undefined&&f.contentRev!==S.presentedContentRev){runFind(true);return;}
+const n=f.matches.length;if(!n)return;f.idx=((i%n)+n)%n;updateFindCount();const m=f.matches[f.idx];const before=S.scrollY;if(m.fixed!==true&&(m.y<S.scrollY+8||m.y+m.h>S.scrollY+S.cssH-8)){scrollTo(m.y-Math.floor(S.cssH/3));}
 if(S.scrollY===before)redrawOverlay();}
 function openFind(){if(!S.find.open){S.find.open=true;findbar.hidden=false;btnFind.setAttribute("aria-pressed","true");}
 findInput.focus({preventScroll:true});findInput.select();if(findInput.value.trim())runFind(true);}
@@ -723,10 +762,10 @@ let liveTimer=0;markup.addEventListener("input",()=>{clearTimeout(liveTimer);liv
 function frameStats(){const f=S.frames;if(!f.length)return{count:0};const sorted=[...f].sort((a,b)=>a-b);const avg=f.reduce((a,b)=>a+b,0)/ f.length;return{count:f.length,last_ms:+S.lastFrameMs.toFixed(2),avg_ms:+avg.toFixed(2),p50_ms:+sorted[Math.floor(sorted.length/2)].toFixed(2),max_ms:+sorted[sorted.length-1].toFixed(2),};}
 function getOsStatus(){if(!S.osStatusLive&&mediaWasm&&mediaWasm.e.browser_os_status_json){S.osStatusLive=mediaWasm.callJson("browser_os_status_json",[]);}else if(!S.osStatusLive&&W&&W.e.browser_os_status_json){S.osStatusLive=W.callJson("browser_os_status_json",[]);}
 if(S.osStatusLive)return S.osStatusLive;if(!S.webStatus&&W&&W.e.browser_web_status_json){S.webStatus=W.callJson("browser_web_status_json",[]);}
-return S.webStatus||{ok:true,version:"14.0",lean4_theorems:543,security_assertions:934,anet5:true,anet_v2_manifest:true,bm25_omnibox:true,alienfs_opfs:true,reader_ai_lazy:true,wal_format:"ADML-v1",wasm_profile:wasmProfile,aosn1_backend:3,aosd1_confined:true,codecs:["jpeg","png","gif","webp-lossless","bmp","svg","wav-pcm","flac-pcm","pdf","zstd","brotli","gzip"],};}
-function renderShieldBanner(os){if(!dtShield)return;const chips=[`AlienBrowser v${os.version ?? "14.0"}`,os.anet_v2_manifest!==false?"ANET-v2 (60 obj) + AOSN1 #3":"ANET-5 + AOSN1 #3",os.aosd1_confined!==false?"AOSD1 Tab SUB Confined":"AOSD1 Unconfined",`${os.lean4_theorems ?? 543} Lean 4 Proofs`,`${os.security_assertions ?? 934} Security Assertions`,os.alienfs_opfs!==false?"AlienFS OPFS A/B CRC32C":"ADML-v1 WAL",os.reader_ai_lazy!==false?"Reader AI (Opt-In Lazy)":"Reader Mode",os.wasm_tier==="3-tier-lazy"?`Sub-900 KiB Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`:"Full Wasm32",];dtShield.textContent="";for(const c of chips){const sp=document.createElement("span");sp.className="dt-chip";sp.textContent=c;dtShield.appendChild(sp);}}
+return S.webStatus||{ok:true,version:"17.0",lean4_theorems:751,security_assertions:1335,anet5:true,anet_v2_manifest:true,bm25_omnibox:true,alienfs_opfs:true,reader_ai_lazy:true,wal_format:"ADML-v1",wasm_profile:wasmProfile,aosn1_backend:3,aosd1_confined:true,codecs:["jpeg","png","gif","webp-lossless","bmp","svg","wav-pcm","flac-pcm","pdf","zstd","brotli","gzip"],};}
+function renderShieldBanner(os){if(!dtShield)return;const chips=[`AlienBrowser v${os.version ?? "14.0"}`,os.anet_v2_manifest!==false?"ANET-v2 (60 obj) + AOSN1 #3":"ANET-5 + AOSN1 #3",os.aosd1_confined!==false?"AOSD1 Tab SUB Confined":"AOSD1 Unconfined",`${os.lean4_theorems ?? 751} Lean 4 Proofs`,`${os.security_assertions ?? 1335} Security Assertions`,os.alienfs_opfs!==false?"AlienFS OPFS A/B CRC32C":"ADML-v1 WAL",os.reader_ai_lazy!==false?"Reader AI (Opt-In Lazy)":"Reader Mode",os.wasm_tier==="3-tier-lazy"?`Sub-900 KiB Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`:"Full Wasm32",];dtShield.textContent="";for(const c of chips){const sp=document.createElement("span");sp.className="dt-chip";sp.textContent=c;dtShield.appendChild(sp);}}
 const dtReplForm=$("dt-repl-form");const dtReplInput=$("dt-repl-input");if(dtReplForm&&dtReplInput){dtReplForm.addEventListener("submit",async(ev)=>{ev.preventDefault();const expr=dtReplInput.value.trim();const d=S.doc;if(!expr||!d||d.kind!=="html"||d.streaming)return;const gen=d.loadGen||0;if(S.doc!==d||(d.loadGen||0)!==gen)return;try{const JW=await loadJsWasm();if(S.doc!==d||(d.loadGen||0)!==gen)return;if(!JW||!JW.e.browser_js_eval_repl_json)return;const htmlBytes=capBytes(TE.encode(d.src||""),MAX_DOC_BYTES);const r=JW.withStrings([htmlBytes,d.base||d.url||"",JSON.stringify(d.jsState||{}),expr],(h,u,st,ex)=>JW.callJson("browser_js_eval_repl_json",[...h,...u,...st,...ex]));if(S.doc!==d||(d.loadGen||0)!==gen)return;if(r){const nextState=r.state||d.jsState||{};const line=`${expr} => ${r.value ?? ""}`;const pre=$("dt-console");if(pre)pre.textContent=pre.textContent==="(no console output)"?line:`${pre.textContent}\n${line}`;if(r.ok&&W.e.browser_web_apply_js_state_json){const payload=JSON.stringify({state:nextState,logs:r.logs||[],scripts_ran:1,click_keys:d.jsClickKeys||[],default_prevented:false});const applied=W.withStrings([payload],(p)=>W.callJson("browser_web_apply_js_state_json",[...p]));if(applied&&applied.ok){d.jsState=nextState;d.jsLastApplyJson=payload;repaint();}}else if(r.ok){d.jsState=nextState;}
 dtReplInput.value="";updateDevtools();}}catch(err){showSubPill(`JS REPL error: ${err.message || err}`,2000);}});}
 function updateDevtools(){const d=S.doc;if(!d)return;const os=getOsStatus();renderShieldBanner(os);const tierPill=$("tier-pill");const frames=frameStats();const viewportInfo={css:`${S.cssW}x${S.cssH}`,physical:`${S.phys.w}x${S.phys.h}`,dpr:S.dprQ4/16};if(d.kind==="html"||d.kind==="pdf"){const meta=W.callJson("browser_web_meta_json",[])||{};const dt=meta.devtools||{};const sec=dt.security||{};$("dt-cards").innerHTML=[card("boxes",meta.boxes??"-"),card("hit targets",dt.hit_targets??"-"),card("scripts ran / skipped",`${meta.scripts_ran ?? 0} / ${meta.scripts_skipped ?? 0}`),card("images / controls",`${meta.imgCount ?? 0} / ${meta.controlCount ?? 0}`),card("content height",`${meta.content_h ?? 0}px`),card("last frame",`${S.lastFrameMs.toFixed(2)} ms`),].join("");const logs=meta.console_logs||[];$("dt-console").textContent=logs.length?logs.join("\n"):"(no console output)";tierPill.textContent=d.kind==="pdf"?"Zero-Cap PDF":`Tier ${sec.tier ?? "-"}`;tierPill.className="pill ok";$("dt-json").textContent=JSON.stringify({url:meta.url,title:meta.title,kind:d.kind,fetched_via:d.via||(d.url.startsWith("aml:")||d.url.startsWith("about:")?"built-in":d.live?"live-edit":"-"),fetch_ms:d.fetchMs?+d.fetchMs.toFixed(1):undefined,url_audit:S.urlAudit,security:sec,alienos:os,fonts_loaded:meta.fonts_loaded,viewport:viewportInfo,frames_host:frames,source_bytes:dt.source_bytes,ignored_tags:meta.ignored_tags,subresources:{stylesheets:meta.cssCount,images_decoded:meta.imgsLoaded,images_laid_out:meta.imgCount,form_controls:meta.controlCount,form_values:S.formVals},},null,2);}else{const TW=W.e.browser_audit_aml_json?W:mediaWasm;const src=capBytes(TE.encode(d.src),MAX_AML_BYTES);const rep=(TW&&TW.e.browser_audit_aml_json)?(TW.withStrings([src],(s)=>TW.callJson("browser_audit_aml_json",s))||{ok:false}):{ok:false,error:"Loading AML Studio..."};$("dt-cards").innerHTML=[card("risk tier",rep.risk_tier??"-"),card("findings",(rep.findings||[]).length),card("state n",S.stateN),card("AML bytes",rep.aml_bytes??src.length),card("AMLB bytes",rep.amlb_bytes??"-"),card("last frame",`${S.lastFrameMs.toFixed(2)} ms`),].join("");$("dt-console").textContent=(rep.findings||[]).map((f)=>`${f.code}: ${f.detail}`).join("\n")||(rep.error||"(no findings)");tierPill.textContent=rep.ok?`Tier ${rep.risk_tier}`:"Blocked";tierPill.className=rep.ok?"pill ok":"pill err";$("dt-json").textContent=JSON.stringify({audit:{ok:rep.ok,no_auto_fetch:rep.no_auto_fetch,cap_mask:rep.cap_mask,error:rep.error},alienos:os,fonts_loaded:fontsLoaded,viewport:viewportInfo,frames_host:frames,},null,2);}}
-window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{if(S.doc&&S.doc.url.startsWith("aml://")&&!S.doc.live)navigate(S.doc.url,{push:false});});loadLibraryFromWal();const firstTab=makeTab();tabs.push(firstTab);active=firstTab;S.back=firstTab.back;S.fwd=firstTab.fwd;renderTabs();updateNavButtons();const start=new URLSearchParams(location.search).get("url")||HOME_URL;await navigate(start,{push:false});viewport.focus({preventScroll:true});}
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{if(document.documentElement&&document.documentElement.dataset&&document.documentElement.dataset.theme)return;if(btnTheme)btnTheme.setAttribute("aria-pressed",String(prefersDark()));rethemeCurrentDoc();});loadLibraryFromWal();const firstTab=makeTab();tabs.push(firstTab);active=firstTab;S.back=firstTab.back;S.fwd=firstTab.fwd;renderTabs();updateNavButtons();const start=new URLSearchParams(location.search).get("url")||HOME_URL;await navigate(start,{push:false});viewport.focus({preventScroll:true});}
 if(typeof document!=="undefined"){boot().catch((e)=>{const el=document.getElementById("boot-msg");if(el)el.textContent=`Boot error: ${e && e.message ? e.message : e}`;console.error(e);});}

@@ -4,24 +4,34 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="light dark" />
-  <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
-  <title>AlienBrowser V16 (Sub-512 KiB 3-Tier Lazy WebAssembly)</title>
-  <link rel="preload" href="./alien_browser_web.wasm?v=16.0" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=16.0" as="fetch" crossorigin />
+  <meta name="theme-color" content="#e2f1ef" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#050c11" media="(prefers-color-scheme: dark)" />
+  <title>AlienBrowser</title>
+  <link rel="preload" href="./alien_browser_web.wasm?v=17.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=17.0" as="fetch" crossorigin />
   <script>
-    window.__alienV16Boot = {
+    window.__alienV17Boot = window.__alienV16Boot = {
       t0: performance.now(),
       wasm: (typeof WebAssembly.instantiateStreaming === "function")
-        ? WebAssembly.instantiateStreaming(fetch("./alien_browser_web.wasm?v=16.0"), {}).catch(() => null)
-        : fetch("./alien_browser_web.wasm?v=16.0").then(r => r.ok ? r.arrayBuffer() : null).then(b => b ? WebAssembly.instantiate(b, {}) : null).catch(() => null),
-      sans: fetch("./fonts/sans.ttf?v=16.0").then(r => r.ok ? r.arrayBuffer() : null).catch(() => null)
+        ? WebAssembly.instantiateStreaming(fetch("./alien_browser_web.wasm?v=17.0"), {}).catch(() => null)
+        : fetch("./alien_browser_web.wasm?v=17.0").then(r => r.ok ? r.arrayBuffer() : null).then(b => b ? WebAssembly.instantiate(b, {}) : null).catch(() => null),
+      sans: fetch("./fonts/sans.ttf?v=17.0").then(r => r.ok ? r.arrayBuffer() : null).catch(() => null)
     };
   </script>
-  <link rel="stylesheet" href="browser_demo.css?v=16.0" />
+  <link rel="stylesheet" href="browser_demo.css?v=17.0" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
+    <button id="btn-home-brand" class="brand-btn" type="button" title="AlienBrowser Home (aml://home)" aria-label="AlienBrowser Home">
+      <svg viewBox="0 0 128 128" aria-hidden="true">
+        <path d="M 14 40 L 114 40" stroke-width="5"/>
+        <path d="M 56 22 L 26 22 C 19 22 14 27 14 34 L 14 94 C 14 101 19 106 26 106 L 56 106" stroke-width="7"/>
+        <path d="M 72 22 L 102 22 C 109 22 114 27 114 34 L 114 94 C 114 101 109 106 102 106 L 72 106" stroke-width="7"/>
+        <path d="M 25.5 31 L 26.5 31 M 34.5 31 L 35.5 31 M 43.5 31 L 44.5 31 M 82 31 L 102 31" stroke-width="5"/>
+        <path d="M 46 54 C 39 59 36 66 36 73 C 36 80 39 87 46 92 M 82 54 C 89 59 92 66 92 73 C 92 80 89 87 82 92" stroke-width="5"/>
+        <path d="M 54 73 L 64 56 L 74 73 L 64 90 Z M 64 72.5 L 64 73.5" stroke-width="5"/>
+      </svg>
+    </button>
     <div id="tabs" class="tabs" role="tablist"></div>
     <button id="btn-newtab" class="tab-new" type="button" title="New tab (Alt+T)" aria-label="New tab">+</button>
   </nav>
@@ -45,13 +55,13 @@
       </span>
       <input id="url-input" type="text" inputmode="url" spellcheck="false" autocapitalize="off" autocorrect="off"
              enterkeyhint="go" aria-label="Address" aria-autocomplete="list" aria-controls="omni-drop"
-             aria-expanded="false" placeholder="Search or type a URL (example.com, aml://home)" />
+             aria-expanded="false" placeholder="Search or enter URL (example.com, aml://home)" />
       <span id="url-spinner" class="spinner" aria-hidden="true"></span>
       <div id="omni-drop" class="omni-drop" role="listbox" aria-label="Omnibox suggestions" hidden></div>
     </form>
 
-    <button id="shield-badge" class="shield" type="button" title="AlienOS V16 Shield: 683 Lean 4 Proofs, 1,160+ Security Assertions, Sub-512 KiB Cold Wasm32, CSS V16 Grid/Transforms/Filters, CAP_CANVAS 2D, AlienFS OPFS A/B, ADMC v2 Sync, AlienAudio PCM">V16 &middot; 683 Proofs</button>
-    <span id="speed-badge" class="speed" title="Last frame time inside Sub-512 KiB 3-Tier Lazy Wasm32">Sub-512 KiB Wasm32</span>
+    <button id="shield-badge" class="shield" type="button" title="AlienBrowser V17 Shield: 751 Lean 4 Proofs, 1,335 Security Assertions, 15.0M Fuzz Trials, Sub-475 KiB Cold Wasm32, Live CSS Grid/Calc/Object-Fit/Canvas 2D, AlienFS OPFS A/B, ADMC v2 Sync">Shield &middot; 751 Proofs</button>
+    <span id="speed-badge" class="speed" title="Last frame time inside Sub-475 KiB 3-Tier Lazy Wasm32">472 KiB &middot; Wasm32</span>
 
     <div class="tools">
       <button id="btn-reader" class="icon-btn toggle" type="button" title="Toggle Reader Mode"
@@ -73,6 +83,11 @@
       <button id="btn-find" class="icon-btn toggle" type="button" title="Find in page (Ctrl+F)"
               aria-label="Find in page" aria-pressed="false" aria-controls="findbar">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5" /></svg>
+      </button>
+      <button id="btn-theme" class="icon-btn toggle" type="button" title="Toggle Light / Dark theme"
+              aria-label="Toggle Light or Dark theme" aria-pressed="false">
+        <svg class="ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" /></svg>
+        <svg class="ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79z" /></svg>
       </button>
       <button id="btn-markup" class="icon-btn toggle" type="button" title="Live markup (HTML / AML)"
               aria-label="Toggle live markup editor" aria-pressed="false" aria-controls="drawer-markup">
@@ -129,7 +144,7 @@
       </div>
       <div id="sub-pill" class="sub-pill" aria-live="off"></div>
       <div id="hover-pill" class="hover-pill" aria-live="off"></div>
-      <div id="boot-msg" class="boot-msg">Loading alien_browser_web.wasm (3-Tier Lazy Wasm32)&hellip;</div>
+      <div id="boot-msg" class="boot-msg">Starting AlienBrowser&hellip;</div>
     </section>
 
     <aside id="library-drawer" class="drawer" aria-label="Bookmarks and History" hidden>
@@ -172,6 +187,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=16.0"></script>
+  <script type="module" src="browser_demo.mjs?v=17.0"></script>
 </body>
 </html>
