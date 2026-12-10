@@ -3689,6 +3689,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "rt-hamt-str-perf",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
     )
   );
 }
