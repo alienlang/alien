@@ -2424,7 +2424,7 @@ fun xaBeX64LvRwSetcc(ins: Any?, rem: Any?, o0: Any?, out: Any?, outLives: Any?, 
 // True when `o0` unconditionally overwrites `r` after reading it (so `mov r, s` can substitute `s` even if `r` is live).
 private fun xaBeX64LvMovOvwP(o0: Any?, o0Op: Any?, r: Any?): Any? {
     when (o0Op) {
-        2L, 14L, 38L, 135L, 143L, 40L, 42L, 44L, 120L, 148L, 187L, 56L, 69L, 77L, 78L, 139L, 189L -> {
+        2L, 14L, 38L, 135L, 143L, 40L, 42L, 44L, 120L, 148L, 187L, 56L, 69L, 77L, 189L -> {
             return nth(1L, o0) == r
         }
         145L -> {
@@ -2635,8 +2635,15 @@ fun xaBeX64LvRwMovSubst(o0: Any?, o0Op: Any?, r: Any?, s: Any?, rDeadP: Any?): A
                 return null
             }
         }
-        56L, 69L, 78L, 189L, 139L -> {
+        56L, 69L, 189L -> {
             if (nth(2L, o0) == r && (rDeadP != null || nth(1L, o0) == r)) {
+                return listOf(o0Op, nth(1L, o0), s)
+            } else {
+                return null
+            }
+        }
+        78L, 139L -> {
+            if (rDeadP != null && nth(2L, o0) == r && !(nth(1L, o0) == r)) {
                 return listOf(o0Op, nth(1L, o0), s)
             } else {
                 return null
