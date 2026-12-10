@@ -39,7 +39,17 @@
       "echo_path_change_plus10db_erle_db": 43.65,
       "echo_path_change_partial_rho08_erle_db": 50.71,
       "echo_path_change_noisy_rho08_erle_db": 16.91,
-      "quiet_double_talk_sisdr_db": 20.16
+      "quiet_double_talk_sisdr_db": 20.16,
+      "speech_like_vs_webrtc_1_3_aec3": {
+        "harness": "bench/audio_rt/bench_aec3.cc",
+        "alien_w9_speech_erle_db": 59.17,
+        "alien_w9_speech_dt_sisdr_db": 15.31,
+        "webrtc_aec3_speech_erle_db": 29.51,
+        "webrtc_aec3_speech_dt_sisdr_db": 10.22,
+        "alien_w9_c11_us_per_10ms": 11.05,
+        "webrtc_aec3_us_per_10ms": 77.93,
+        "alien_vs_aec3_speedup_x": 7.05
+      }
     },
     "cross_backend_0ulp": "PASS (fused: eval == x86-64 C11 == qemu-aarch64 NEON; unfused: eval == node/bun wasm32 on spectral_oracle & node wasm32 on 24-kernel IR fuzzer)"
   },
