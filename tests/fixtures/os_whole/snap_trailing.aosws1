@@ -1,0 +1,6 @@
+;; tests/fixtures/os_whole/snap_trailing.aosws1 -- ERR_WOS_ARG: a valid snapshot followed by a second top-level form.
+(aosws1
+  (version 1)
+  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 8 1 10 1 1 8 1 1 8 1 1 8 1 1) (expect pass))
+  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 7 2 9 5 1 7 2 1 7 4 1 7 1 1) (expect deny)))
+(aosws1 (version 1))
