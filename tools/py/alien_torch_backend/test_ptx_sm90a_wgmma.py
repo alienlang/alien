@@ -240,11 +240,16 @@ def test_jagged_attn_all_dims(cu: _RawCudaCache, dev: torch.device, stream: int,
             smem = pm.sm90a_attn_smem_bytes(dt, D)
             swz_qk = 2 if is_fp8 else 3
             swz_v = 0 if is_fp8 else 3
+            d128_ws = (D == 128)
             tmq = cu.encode_tmap_3d(q.data_ptr(), is_fp8, D, H, tot_q, 64, 1, 64, swz_qk)
-            tmk = cu.encode_tmap_3d(k.data_ptr(), is_fp8, D, H_kv, tot_k, 64, 1, 64, swz_qk)
-            tmv = cu.encode_tmap_3d(v.data_ptr(), is_fp8, D, H_kv, tot_k, 64, 1, 64, swz_v)
+            tmk = cu.encode_tmap_3d(k.data_ptr(), is_fp8, D, H_kv, tot_k, 64, 1, 128 if d128_ws else 64, swz_qk)
+            tmv = cu.encode_tmap_3d(v.data_ptr(), is_fp8, D, H_kv, tot_k, 64, 1, 128 if d128_ws else 64, swz_v)
+            if d128_ws:
+                gx90, gy90, bx90 = (H // H_kv) * ((max_q + 127) // 128), B * H_kv, 384
+            else:
+                gx90, gy90, bx90 = gx, gy, 128
             cu.launch(
-                kn, kp, gx, gy, 128, smem, stream,
+                kn, kp, gx90, gy90, bx90, smem, stream,
                 [tmq, tmk, tmv, ctypes.c_uint64(cu_q.data_ptr()), ctypes.c_uint64(cu_k.data_ptr()),
                  ctypes.c_uint64(out.data_ptr()), ctypes.c_uint64(lse.data_ptr()),
                  ctypes.c_int64(B), ctypes.c_int64(tot_q), ctypes.c_int64(tot_k),
@@ -321,11 +326,12 @@ def test_persistent_grouped_gemm(cu: _RawCudaCache, dev: torch.device, stream: i
         tma_ok = use_90a and ((K * (1 if is_fp8 else 2)) % 16 == 0)
         if tma_ok:
             kn, kp = pm.emit_sm90a_persistent_grouped_gemm_ptx(dt, odt)
-            bk = 64 if is_fp8 else 32
-            tmx = cu.encode_tmap_2d(x.data_ptr(), is_fp8, K, tot_M, bk, 64, 2)
-            tmw = cu.encode_tmap_3d(w.data_ptr(), is_fp8, K, N, G, bk, 128, 1, 2)
+            bk = 128 if is_fp8 else 64
+            smem = pm.sm90a_ggemm_smem_bytes()
+            tmx = cu.encode_tmap_2d(x.data_ptr(), is_fp8, K, tot_M, bk, 128, 3)
+            tmw = cu.encode_tmap_3d(w.data_ptr(), is_fp8, K, N, G, bk, 128, 1, 3)
             cu.launch(
-                kn, kp, num_sms * 2, 1, 128, 0, stream,
+                kn, kp, num_sms, 1, 384, smem, stream,
                 [tmx, tmw, ctypes.c_uint64(offsets.data_ptr()),
                  ctypes.c_uint64(bias.data_ptr() if bias is not None else 0),
                  ctypes.c_uint64(alpha.data_ptr() if alpha is not None else 0),
@@ -379,11 +385,12 @@ def test_persistent_grouped_gemm(cu: _RawCudaCache, dev: torch.device, stream: i
         tma_ok = use_90a and K > 0 and ((K * (1 if is_fp8 else 2)) % 16 == 0)
         if tma_ok:
             kn, kp = pm.emit_sm90a_persistent_grouped_gemm_ptx(dt, odt)
-            bk = 64 if is_fp8 else 32
-            tmx = cu.encode_tmap_2d(x.data_ptr(), is_fp8, K, tot_M, bk, 64, 2)
-            tmw = cu.encode_tmap_3d(w.data_ptr(), is_fp8, K, N, G, bk, 128, 1, 2)
+            bk = 128 if is_fp8 else 64
+            smem = pm.sm90a_ggemm_smem_bytes()
+            tmx = cu.encode_tmap_2d(x.data_ptr(), is_fp8, K, tot_M, bk, 128, 3)
+            tmw = cu.encode_tmap_3d(w.data_ptr(), is_fp8, K, N, G, bk, 128, 1, 3)
             cu.launch(
-                kn, kp, gx_force, 1, 128, 0, stream,
+                kn, kp, gx_force, 1, 384, smem, stream,
                 [tmx, tmw, ctypes.c_uint64(offsets.data_ptr()),
                  ctypes.c_uint64(bias.data_ptr() if bias is not None else 0),
                  ctypes.c_uint64(0), ctypes.c_uint64(out.data_ptr()),
