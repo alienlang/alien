@@ -4158,7 +4158,7 @@ fun xaBeX64ListLongerP(xs: Any?, n: Any?): Any? {
     }
 }
 
-// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 private fun xaBeX64TightB1P(xs: Any?, h: Any?, k: Any?): Any? {
     when {
         (xs == null || k <= 0L) -> {
@@ -4167,7 +4167,10 @@ private fun xaBeX64TightB1P(xs: Any?, h: Any?, k: Any?): Any? {
         (xs.first.first == 7L && nth(1L, xs.first) == h) -> {
             return true
         }
-        xs.first.first == 60L -> {
+        run {
+            val op = xs.first.first
+            (op == 9L || op == 59L || op == 60L)
+        } -> {
             return null
         }
         else -> {
