@@ -286,54 +286,80 @@
              ((s1 !strbuf) (strbuf-push-byte! sb xb)))
         (push-masked-loop s1 payload mask4 (fx+ i 1) n))))
 
+  ;; Fast-path UTF-8 validation for a complete string: zero-alloc loop for ASCII, falling back to streaming decoder.
+  (def- utf8-str-valid-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx< (byte s i) 128) (utf8-str-valid-p s (fx+ i 1) n))
+      (t
+       (match (utf8-feed-loop s i n 0 0 0)
+         ((res/Err _e) nil)
+         ((res/Ok u1) (fx= (wsutf8state-need u1) 0))))))
+
+  ;; Encode an already-validated outbound RFC 6455 client frame with MASK=1.
+  (def- encode-client-frame-body ((fin bool) (opcode i64) (mask4 str) (payload str) (plen i64)) -> str
+    (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
+           (hdr-extra (cond ((fx< plen 126) 0) ((fx<= plen 65535) 2) (t 8)))
+           ((sb !strbuf) (strbuf-new (fx+ 6 (fx+ hdr-extra plen))))
+           ((s1 !strbuf) (strbuf-push-byte! sb b0))
+           ((s2 !strbuf)
+            (cond
+              ((fx< plen 126) (strbuf-push-byte! s1 (fxor 128 plen)))
+              ((fx<= plen 65535)
+               (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 126)))
+                      ((a2 !strbuf) (strbuf-push-byte! a1 (fxand (fxshr plen 8) 255))))
+                 (strbuf-push-byte! a2 (fxand plen 255))))
+              (t
+               (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 127)))
+                      ((a2 !strbuf) (strbuf-push-byte! a1 0))
+                      ((a3 !strbuf) (strbuf-push-byte! a2 0))
+                      ((a4 !strbuf) (strbuf-push-byte! a3 0))
+                      ((a5 !strbuf) (strbuf-push-byte! a4 0))
+                      ((a6 !strbuf) (strbuf-push-byte! a5 (fxand (fxshr plen 24) 255)))
+                      ((a7 !strbuf) (strbuf-push-byte! a6 (fxand (fxshr plen 16) 255)))
+                      ((a8 !strbuf) (strbuf-push-byte! a7 (fxand (fxshr plen 8) 255))))
+                 (strbuf-push-byte! a8 (fxand plen 255))))))
+           ((s3 !strbuf) (strbuf-push-str! s2 mask4))
+           ((s4 !strbuf) (push-masked-loop s3 payload mask4 0 plen)))
+      (strbuf-to-str s4)))
+
   ;; Encode an outbound RFC 6455 client frame with mandatory MASK=1 and 4-byte masking key.
   (def os-net-ws-encode-client-frame ((fin bool) (opcode i64) (mask4 str)
                                       (payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
       (cond
         ((not (fx= (len mask4) 4)) (res/Err "ERR_ARG"))
-        ((and (fx>= opcode 8) (or (not fin) (fx> plen (WS-MAX-CTRL-BYTES)))) (res/Err "ERR_ARG"))
-        ((fx> plen (WS-MAX-MSG-BYTES)) (res/Err "ERR_SIZE"))
-        (t
-         (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
-                (hdr-extra (cond ((fx< plen 126) 0) ((fx<= plen 65535) 2) (t 8)))
-                ((sb !strbuf) (strbuf-new (fx+ 6 (fx+ hdr-extra plen))))
-                ((s1 !strbuf) (strbuf-push-byte! sb b0))
-                ((s2 !strbuf)
-                 (cond
-                   ((fx< plen 126) (strbuf-push-byte! s1 (fxor 128 plen)))
-                   ((fx<= plen 65535)
-                    (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 126)))
-                           ((a2 !strbuf) (strbuf-push-byte! a1 (fxand (fxshr plen 8) 255))))
-                      (strbuf-push-byte! a2 (fxand plen 255))))
-                   (t
-                    (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 127)))
-                           ((a2 !strbuf) (strbuf-push-byte! a1 0))
-                           ((a3 !strbuf) (strbuf-push-byte! a2 0))
-                           ((a4 !strbuf) (strbuf-push-byte! a3 0))
-                           ((a5 !strbuf) (strbuf-push-byte! a4 0))
-                           ((a6 !strbuf) (strbuf-push-byte! a5 (fxand (fxshr plen 24) 255)))
-                           ((a7 !strbuf) (strbuf-push-byte! a6 (fxand (fxshr plen 16) 255)))
-                           ((a8 !strbuf) (strbuf-push-byte! a7 (fxand (fxshr plen 8) 255))))
-                      (strbuf-push-byte! a8 (fxand plen 255))))))
-                ((s3 !strbuf) (strbuf-push-str! s2 mask4))
-                ((s4 !strbuf) (push-masked-loop s3 payload mask4 0 plen)))
-           (res/Ok (strbuf-to-str s4)))))))
+        ((not (valid-opcode-p opcode)) (res/Err "ERR_ARG"))
+        ((and (fx>= opcode 8) (or (not fin) (fx> plen 125))) (res/Err "ERR_ARG"))
+        ((fx> plen 1048576) (res/Err "ERR_SIZE"))
+        (t (res/Ok (encode-client-frame-body fin opcode mask4 payload plen))))))
 
   ;; Encode a masked RFC 6455 Pong frame echoing ping-payload (<= 125 B).
   (def os-net-ws-encode-pong-frame ((mask4 str) (ping-payload str)) -> (res/Result str str)
-    (os-net-ws-encode-client-frame t (WS-OP-PONG) mask4 ping-payload))
+    (let ((plen (len ping-payload)))
+      (if (or (not (fx= (len mask4) 4)) (fx> plen 125))
+        (res/Err "ERR_ARG")
+        (let* (((sb !strbuf) (strbuf-new (fx+ 6 plen)))
+               ((s1 !strbuf) (strbuf-push-byte! sb 138))
+               ((s2 !strbuf) (strbuf-push-byte! s1 (fxor 128 plen)))
+               ((s3 !strbuf) (strbuf-push-str! s2 mask4))
+               ((s4 !strbuf) (push-masked-loop s3 ping-payload mask4 0 plen)))
+          (res/Ok (strbuf-to-str s4))))))
 
   ;; Encode a masked RFC 6455 Close frame with valid status code and UTF-8 reason.
   (def os-net-ws-encode-close-frame ((mask4 str) (code i64) (reason str)) -> (res/Result str str)
-    (if (or (not (os-net-ws-close-code-valid-p code))
-            (fx> (fx+ 2 (len reason)) (WS-MAX-CTRL-BYTES)))
-      (res/Err "ERR_ARG")
-      (let* (((sb !strbuf) (strbuf-new (fx+ 2 (len reason))))
-             ((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr code 8) 255)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand code 255)))
-             ((s3 !strbuf) (strbuf-push-str! s2 reason)))
-        (os-net-ws-encode-client-frame t (WS-OP-CLOSE) mask4 (strbuf-to-str s3)))))
+    (let ((rlen (len reason)))
+      (if (or (not (fx= (len mask4) 4))
+              (not (os-net-ws-close-code-valid-p code))
+              (fx> (fx+ 2 rlen) 125)
+              (not (utf8-str-valid-p reason 0 rlen)))
+        (res/Err "ERR_ARG")
+        (let* (((sb !strbuf) (strbuf-new (fx+ 2 rlen)))
+               ((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr code 8) 255)))
+               ((s2 !strbuf) (strbuf-push-byte! s1 (fxand code 255)))
+               ((s3 !strbuf) (strbuf-push-str! s2 reason))
+               (pl (strbuf-to-str s3)))
+          (res/Ok (encode-client-frame-body t 8 mask4 pl (fx+ 2 rlen)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Incremental RFC 6455 Client Frame & Fragmentation Decoder
@@ -356,10 +382,10 @@
   (def os-net-ws-decoder-new ((max-resp-bytes i64)) -> WsDecoder
     (make-wsdecoder nil 0 2 nil 0 0 0 nil (os-net-ws-utf8-init) max-resp-bytes nil))
 
-  ;; True iff opcode is a valid RFC 6455 non-reserved opcode.
+  ;; True iff opcode is a valid RFC 6455 non-reserved opcode (0..2 or 8..10).
   (def- valid-opcode-p ((op i64)) -> bool
-    (or (fx= op (WS-OP-CONT)) (fx= op (WS-OP-TEXT)) (fx= op (WS-OP-BIN))
-        (fx= op (WS-OP-CLOSE)) (fx= op (WS-OP-PING)) (fx= op (WS-OP-PONG))))
+    (or (and (fx>= op 0) (fx<= op 2))
+        (and (fx>= op 8) (fx<= op 10))))
 
   ;; Decode 64-bit big-endian length in buf[2..10), rejecting high bit set or non-minimal (< 65536).
   (def- parse-len64 ((buf str)) -> (res/Result i64 str)
@@ -588,37 +614,54 @@
   (def- ascii-lower ((s str)) -> str
     (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
 
-  ;; Parse CRLF-delimited header lines starting at off in head.
-  (def- parse-hdr-lines ((head str) (off i64) (n i64) (acc (list (pair str str))))
-    -> (res/Result (list (pair str str)) str)
-    (if (fx>= off n)
-      (res/Ok (reverse acc))
-      (let* ((eol0 (string-find head "\r\n" off))
-             (eol (if (fx< eol0 0) n eol0))
-             (line (sub head off eol))
-             (col (string-find line ":" 0)))
-        (if (fx<= col 0)
-          (res/Err (abi/net-err-proto))
-          (let ((k (ascii-lower (sub line 0 col)))
-                (v (trim-ows (sub line (fx+ col 1) (len line)))))
-            (if (or (not (url/os-net-http-token-p k)) (not (url/os-net-http-field-value-p v)))
-              (res/Err (abi/net-err-proto))
-              (parse-hdr-lines head (if (fx< eol0 0) n (fx+ eol 2)) n (cons (cons k v) acc))))))))
+  ;; True iff status-line reason-phrase bytes head[i..n) contain only HTAB or printable/obs-text (no CR/LF/CTL).
+  (def- reason-phrase-ok-p ((head str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte head i)))
+        (if (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
+          (reason-phrase-ok-p head (fx+ i 1) n)
+          nil))))
 
-  ;; Parse HTTP/1.1 101 Switching Protocols response head and split bounded initial-plaintext-spill.
+  ;; Parse bounded (<= 128) CRLF-delimited header lines starting at off in head.
+  (def- parse-hdr-lines ((head str) (off i64) (n i64) (cnt i64) (acc (list (pair str str))))
+    -> (res/Result (list (pair str str)) str)
+    (cond
+      ((fx>= off n) (res/Ok (reverse acc)))
+      ((fx>= cnt 128) (res/Err (abi/net-err-proto)))
+      (t
+       (let* ((eol0 (string-find head "\r\n" off))
+              (eol (if (fx< eol0 0) n eol0))
+              (line (sub head off eol))
+              (col (string-find line ":" 0)))
+         (if (fx<= col 0)
+           (res/Err (abi/net-err-proto))
+           (let ((k (ascii-lower (sub line 0 col)))
+                 (v (trim-ows (sub line (fx+ col 1) (len line)))))
+             (if (or (not (url/os-net-http-token-p k)) (not (url/os-net-http-field-value-p v)))
+               (res/Err (abi/net-err-proto))
+               (parse-hdr-lines head (if (fx< eol0 0) n (fx+ eol 2)) n (fx+ cnt 1)
+                                (cons (cons k v) acc)))))))))
+
+  ;; Parse HTTP/1.1 101 Switching Protocols response head (<= 16 KiB) and split bounded spill.
   (def os-net-ws-parse-101-response ((raw str)) -> (res/Result WsUpgrade101 str)
     (let ((sep (string-find raw "\r\n\r\n" 0)))
-      (if (fx< sep 0)
-        (res/Err (abi/net-err-proto))
-        (let* ((head (sub raw 0 sep))
-               (spill (sub raw (fx+ sep 4) (len raw)))
-               (eol (string-find head "\r\n" 0)))
-          (cond
-            ((fx> (len spill) (WS-MAX-SPILL-BYTES)) (res/Err "ERR_SIZE"))
-            ((fx< eol 12) (res/Err (abi/net-err-proto)))
-            ((not (equal (sub head 0 12) "HTTP/1.1 101")) (res/Err (abi/net-err-proto)))
-            ((and (fx> eol 12) (not (fx= (byte head 12) 32))) (res/Err (abi/net-err-proto)))
-            (t
-             (match (parse-hdr-lines head (fx+ eol 2) (len head) nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok hs) (res/Ok (make-wsupgrade101 101 hs spill)))))))))))
+      (cond
+        ((fx< sep 0) (res/Err (abi/net-err-proto)))
+        ((fx> sep 16384) (res/Err "ERR_SIZE"))
+        (t
+         (let* ((head (sub raw 0 sep))
+                (spill (sub raw (fx+ sep 4) (len raw)))
+                (eol (string-find head "\r\n" 0)))
+           (cond
+             ((fx> (len spill) (WS-MAX-SPILL-BYTES)) (res/Err "ERR_SIZE"))
+             ((fx< eol 12) (res/Err (abi/net-err-proto)))
+             ((not (equal (sub head 0 12) "HTTP/1.1 101")) (res/Err (abi/net-err-proto)))
+             ((and (fx> eol 12)
+                   (or (not (fx= (byte head 12) 32))
+                       (not (reason-phrase-ok-p head 13 eol))))
+              (res/Err (abi/net-err-proto)))
+             (t
+              (match (parse-hdr-lines head (fx+ eol 2) (len head) 0 nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok hs) (res/Ok (make-wsupgrade101 101 hs spill))))))))))))
