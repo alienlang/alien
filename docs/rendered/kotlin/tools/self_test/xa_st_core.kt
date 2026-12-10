@@ -2250,6 +2250,11 @@ fun xatThreadBadHeadP(h: Any?): Any? {
         h == "case" ||
         h == "match" ||
         h == "recv-match" ||
+        h == "if-some" ||
+        h == "when-some" ||
+        h == "if-match" ||
+        h == "when-match" ||
+        h == "pack-dyn" ||
         h == "let" ||
         h == "let*" ||
         h == "par-let" ||
@@ -2279,6 +2284,10 @@ fun xatThreadBadHeadP(h: Any?): Any? {
         h == "future" ||
         h == "map" ||
         h == "->>" ||
+        h == "quasiquote" ||
+        h == "unquote" ||
+        h == "unquote-splicing" ||
+        h == "defmacro" ||
         h == "newtype")
 }
 

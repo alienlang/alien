@@ -250,7 +250,8 @@ fun xaeTestT18BindingForms(): Any? {
             "(->> 1 (when-match _ 2))",
             "Invalid ->> step:",
             xaeMakeEnv()
-        ) != null)
+        ) != null &&
+        xaeAssertErrMsg("t18-thread-bad-nil-head", "(->> 1 (nil 2))", "Invalid ->> step:", xaeMakeEnv()) != null)
 }
 
 // Suite 20 part 6: exact Section 6 diagnostics for record patterns, type patterns, and reserved variants.
