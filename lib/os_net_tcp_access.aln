@@ -179,21 +179,16 @@
   ;; 3. RFC 9293 Table 5 Window Check & RFC 5961 RST / ACK Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; All four (seg-len, rcv-wnd) acceptability cases of RFC 9293 Table 5 against rcv-wnd <= 65535.
+  ;; All four (seg-len, rcv-wnd) acceptability cases of RFC 9293 Table 5 against rcv-wnd <= 65535,
+  ;; including segments straddling the entire receive window (seg-seq < rcv-nxt && seg-len > rcv-nxt - seg-seq).
   (def os-net-tcp-seq-in-wnd ((seg-seq i64) (seg-len i64) (rcv-nxt i64) (rcv-wnd i64)) -> bool
-    (cond
-      ((or (fx< seg-len 0) (fx< rcv-wnd 0) (fx> rcv-wnd 65535)) nil)
-      ((and (fx= seg-len 0) (fx= rcv-wnd 0))
-       (fx= (os-net-tcp-u32 seg-seq) (os-net-tcp-u32 rcv-nxt)))
-      ((and (fx= seg-len 0) (fx> rcv-wnd 0))
-       (let ((edge (os-net-tcp-u32 (fx+ rcv-nxt rcv-wnd))))
-         (and (os-net-tcp-seq-le rcv-nxt seg-seq) (os-net-tcp-seq-lt seg-seq edge))))
-      ((and (fx> seg-len 0) (fx= rcv-wnd 0)) nil)
-      (t
-       (let ((edge (os-net-tcp-u32 (fx+ rcv-nxt rcv-wnd)))
-             (last (os-net-tcp-u32 (fx+ seg-seq (fx- seg-len 1)))))
-         (or (and (os-net-tcp-seq-le rcv-nxt seg-seq) (os-net-tcp-seq-lt seg-seq edge))
-             (and (os-net-tcp-seq-le rcv-nxt last) (os-net-tcp-seq-lt last edge)))))))
+    (if (or (fx< seg-len 0) (fx> seg-len 2147483647) (fx< rcv-wnd 0) (fx> rcv-wnd 65535))
+      nil
+      (let ((off (os-net-tcp-seq-diff rcv-nxt seg-seq)))
+        (cond
+          ((fx= rcv-wnd 0) (and (fx= seg-len 0) (fx= off 0)))
+          ((fx= seg-len 0) (fx< off rcv-wnd))
+          (t (or (fx< off rcv-wnd) (fx> (fx+ off seg-len) 4294967296)))))))
 
   ;; RFC 5961 Section 3.2 exact-match RST validation across states 2..7, and RFC 1337 TIME-WAIT drop.
   (def os-net-tcp-rst-action ((state i64) (seg-seq i64) (rcv-nxt i64) (rcv-wnd i64)) -> i64

@@ -1189,9 +1189,9 @@ func xaBeA64PeepFoldCselOp(_ ins: Any?, _ ins1: Any?) -> Any? {
             let a = nth(2, ins1)
             let b = nth(3, ins1)
             let cc = nth(4, ins1)
-            if (a == d && !(b == d) && b < 31 && (!(cop == "csneg") || b == s)) {
+            if (a == d && !(b == d) && b < 31) {
                 return [cop, dst, b, s, xaBeA64InvertCc(cc)]
-            } else if (b == d && !(a == d) && a < 31 && (!(cop == "csneg") || a == s)) {
+            } else if (b == d && !(a == d) && a < 31) {
                 return [cop, dst, a, s, cc]
             } else {
                 return nil

@@ -2438,7 +2438,7 @@ xav_a64_csp_rename(St, Pairs, Gcs) ->
                                 true -> al_put(M, al_car(Pr_1), Tn(Pr_1));
                                 false -> case ((is_list(Fr) andalso Fr =/= []) andalso
                                     (al_car(Fr) =:= sel) andalso
-                                    al_truthy(xav_a64_csp_sel_match_p(X, al_cdr(Fr)))) of
+                                    al_truthy(xav_a64_csp_sel_match_p(X, al_cdr(Fr), Gcs))) of
                                     true -> al_put(M, al_car(Pr_1), Tn(Pr_1));
                                     false -> M
                                 end
@@ -3009,15 +3009,24 @@ xav_a64_csp_step_raw(St, Ins, J, Cx) ->
                 al_at(Cx, 6)
             )
         );
-        AlCase_3 when AlCase_3 =:= 'orr-r-lsl'; AlCase_3 =:= 'add-r-lsl'; AlCase_3 =:= 'sub-r-lsl'; AlCase_3 =:= 'eor-r-lsl'; AlCase_3 =:= 'and-r-lsl' -> A_2 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        csneg -> A_2 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
         B_2 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
-        case ((not al_truthy(xav_a64_csp_frame_tok_p(A_2))) andalso
-            (not al_truthy(xav_a64_csp_frame_tok_p(B_2))) andalso
-            (not al_truthy(xav_a64_csp_tc_tok_p(A_2))) andalso
+        case ((not al_truthy(xav_a64_csp_frame_tok_p(B_2))) andalso
             (not al_truthy(xav_a64_csp_tc_tok_p(B_2))) andalso
-            (not al_truthy(xav_a64_csp_ptr_src_p(A_2, al_at(Cx, 2), al_at(Cx, 6)))) andalso
             (not al_truthy(xav_a64_csp_ptr_src_p(B_2, al_at(Cx, 2), al_at(Cx, 6)))) andalso
-            ((Op =:= 'and-r-lsl') orelse al_truthy(xav_a64_csp_tag0_p(A_2, al_at(Cx, 6)))) andalso
+            al_truthy(xav_a64_csp_tag0_p(B_2, al_at(Cx, 6)))) of
+            true -> xav_a64_csp_gset(St, D, xav_a64_csp_csel_tok(A_2, tag0, al_at(Cx, 6)));
+            false -> xav_a64_csp_step_mem(St, Ins, J, Cx)
+        end;
+        AlCase_3 when AlCase_3 =:= 'orr-r-lsl'; AlCase_3 =:= 'add-r-lsl'; AlCase_3 =:= 'sub-r-lsl'; AlCase_3 =:= 'eor-r-lsl'; AlCase_3 =:= 'and-r-lsl' -> A_3 = xav_a64_csp_gtok(St, xav_i2(Ins), nil),
+        B_3 = xav_a64_csp_gtok(St, xav_i3(Ins), nil),
+        case ((not al_truthy(xav_a64_csp_frame_tok_p(A_3))) andalso
+            (not al_truthy(xav_a64_csp_frame_tok_p(B_3))) andalso
+            (not al_truthy(xav_a64_csp_tc_tok_p(A_3))) andalso
+            (not al_truthy(xav_a64_csp_tc_tok_p(B_3))) andalso
+            (not al_truthy(xav_a64_csp_ptr_src_p(A_3, al_at(Cx, 2), al_at(Cx, 6)))) andalso
+            (not al_truthy(xav_a64_csp_ptr_src_p(B_3, al_at(Cx, 2), al_at(Cx, 6)))) andalso
+            ((Op =:= 'and-r-lsl') orelse al_truthy(xav_a64_csp_tag0_p(A_3, al_at(Cx, 6)))) andalso
             al_truthy(fixnump(xav_i4(Ins))) andalso
             (xav_i4(Ins) >= 3)) of
             true -> xav_a64_csp_gset(St, D, tag0);
@@ -3923,25 +3932,28 @@ xav_a64_csp_run_blk(V, J, E, St, Cx, Ax, Bstart, S) ->
                 true -> al_map_get_or(Bstart, J, -1);
                 false -> -1
             end,
-            St1 = case (Bid >= 0) of
+            Ins = al_at(V, J),
+            case ((Bid >= 0) andalso (al_car(Ins) =:= csneg)) of
                 true ->
-                    xav_a64_csp_rename_chain(
-                        St,
+                    St1 = xav_a64_csp_step(St, Ins, J, Cx),
+                    St2 = xav_a64_csp_rename_chain(
+                        St1,
                         xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
                         al_at(Ax, 8)
-                    );
-                false -> St
-            end,
-            xav_a64_csp_run_blk(
-                V,
-                al_wrap((J + 1)),
-                E,
-                xav_a64_csp_step(St1, al_at(V, J), J, Cx),
-                Cx,
-                Ax,
-                Bstart,
-                S
-            )
+                    ),
+                    xav_a64_csp_run_blk(V, al_wrap((J + 1)), E, St2, Cx, Ax, Bstart, S);
+                false ->
+                    St1_1 = case (Bid >= 0) of
+                        true ->
+                            xav_a64_csp_rename_chain(
+                                St,
+                                xav_a64_csp_edge_ren(Ax, al_at(al_at(Ax, 2), al_wrap((J - 1))), Bid, al_at(al_at(Ax, 2), J)),
+                                al_at(Ax, 8)
+                            );
+                        false -> St
+                    end,
+                    xav_a64_csp_run_blk(V, al_wrap((J + 1)), E, xav_a64_csp_step(St1_1, Ins, J, Cx), Cx, Ax, Bstart, S)
+            end
     end.
 
 %% Sweep budget of the token fixpoint: far above the loop nesting depth plus the lattice height that bound the sweeps

@@ -2306,7 +2306,7 @@ xa_air_rt_tramp_deps(Key, Rest) ->
         true -> al_cons("rt_gc_run", Rest);
         false -> case (Key =:= "rt_b_xa_try") of
             true -> ["rt_intern_buf" | ["rt_b_vec" | ["rt_arena_unwind_to" | ["rt_err_catch_depth" | ["rt_fatal_str" | al_cons("rt_call_clo", Rest)]]]]];
-            false -> case (Key =:= "rt_unwind_return") of
+            false -> case ((Key =:= "rt_unwind_return") orelse (Key =:= "rt_bad_ret")) of
                 true -> ["rt_err_catch_depth" | ["rt_arena_unwind_to" | al_cons("rt_fatal_str", Rest)]];
                 false -> case (Key =:= "rt_catch_barrier") of
                     true -> ["rt_err_catch_depth" | ["rt_arena_unwind_to" | al_cons("rt_fatal_str", Rest)]];

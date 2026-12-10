@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -485,6 +485,27 @@ func xavA64CspLblMap(v []any, i int64, n int64, m map[any]any) map[any]any {
 // owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
 // direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
 // or (`falls-p`) falls through into a duplicate of code after its owner.
+// True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+// local
+func xavA64CspPureTrapP(v []any, j int64, e int64) bool {
+	if (j >= e) {
+		return true
+	} else {
+		ins := alAt(v, j)
+		if (alEq(alHead(ins), alSym("lbl")) ||
+			alEq(alHead(ins), alSym("ret")) ||
+			alEq(alHead(ins), alSym("br")) ||
+			alEq(alHead(ins), alSym("blr")) ||
+			alTruthy(xavA64CspBrP(ins))) {
+			return nil
+		} else if (alEq(alHead(ins), alSym("bl")) && (!alTruthy(xavA64TrapLblP(xavI1(ins))))) {
+			return nil
+		} else {
+			return xavA64CspPureTrapP(v, alWrap((j + 1)), e)
+		}
+	}
+}
+
 // local
 func xavA64CspColdShapeErr(af []any, v []any, s int64, e int64, hs int64, he int64, lm map[any]any, fallsP bool, ok int64, hm map[any]any) *string {
 	l0 := alAt(v, s)
@@ -503,13 +524,16 @@ func xavA64CspColdShapeErr(af []any, v []any, s int64, e int64, hs int64, he int
 		refs,
 	)))) {
 		return alCat("@", alStr(s), ": cold range is not entered from its owner's hot range")
-	} else if (!(alTruthy(xavListFold(
-		func(ok2 bool, j any) bool {
-			return (alTruthy(ok2) && (((j >= hs) && (j < he)) || ((j >= s) && (j < e))))
-		},
-		true,
-		refs,
-	)))) {
+	} else if ((!(alEq(alHead(last), alSym("brk")) &&
+			(alWrap((e - s)) <= 7) &&
+			alTruthy(xavA64CspPureTrapP(v, alWrap((s + 1)), alWrap((e - 1)))))) &&
+		(!(alTruthy(xavListFold(
+			func(ok2 bool, j any) bool {
+				return (alTruthy(ok2) && (((j >= hs) && (j < he)) || ((j >= s) && (j < e))))
+			},
+			true,
+			refs,
+		))))) {
 		return alCat("@", alStr(s), ": cold range is entered from outside its owner")
 	} else if alEq(alHead(last), alSym("brk")) {
 		return nil
@@ -2562,25 +2586,26 @@ func xavA64CspAddSelPairs(al []any) []any {
 // True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
 // (`(v . nm)` by token name or `(k . kw)` by exact constant).
 // local
-func xavA64CspSelMatchP(x any, specs []any) bool {
+func xavA64CspSelMatchP(x any, specs []any, gcs map[any]any) bool {
 	return (pairp(x) &&
 		alEq(alHead(x), alSym("csel")) &&
-		alTruthy(xavA64CspSelOpOkP(nth(1, x), specs)) &&
-		alTruthy(xavA64CspSelOpOkP(nth(2, x), specs)))
+		alTruthy(xavA64CspSelOpOkP(nth(1, x), specs, gcs)) &&
+		alTruthy(xavA64CspSelOpOkP(nth(2, x), specs, gcs)))
 }
 
-// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`.
+// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
 // local
-func xavA64CspSelOpOkP(op any, specs []any) bool {
+func xavA64CspSelOpOkP(op any, specs []any, gcs map[any]any) bool {
 	if (specs == nil) {
 		return nil
 	} else if (alEq(alHead(alHead(specs)), alSym("v")) &&
-		alTruthy(xavA64CspTokHasP(op, alTail(alHead(specs))))) {
+		(alTruthy(xavA64CspTokHasP(op, alTail(alHead(specs)))) ||
+			(alEq(op, alSym("tag0")) && alEq(alMapGetOr(gcs, alTail(alHead(specs)), nil), alSym("tag0"))))) {
 		return true
 	} else if (alEq(alHead(alHead(specs)), alSym("k")) && alEqual(op, alHead(specs))) {
 		return true
 	} else {
-		return xavA64CspSelOpOkP(op, alTail(specs))
+		return xavA64CspSelOpOkP(op, alTail(specs), gcs)
 	}
 }
 
@@ -2928,7 +2953,7 @@ func xavA64CspDefWrongSelOpP(op any, specs []any, gcs map[any]any) bool {
 			(pairp(xavA64CspTnames(op)) &&
 				alTruthy(xavA64CspGcSafeP(op, gcs)) &&
 				(!(alTruthy(xavA64CspTag0P(op, gcs)))))) &&
-		(!(alTruthy(xavA64CspSelOpOkP(op, specs)))))
+		(!(alTruthy(xavA64CspSelOpOkP(op, specs, gcs)))))
 }
 
 // True when some pure-variable `(sl (sel . specs) . _)` entry in `ch` proves `tok` = `(csel op1 op2)` has a definite
@@ -2962,7 +2987,7 @@ func xavA64CspPairsWrongSelP(sl int64, tok any, pairs []any, gcs map[any]any) bo
 				(!alTruthy(xavA64CspSpecsHasKP(specs))),
 				func() any {
 					return alAnd(
-						(!(alTruthy(xavA64CspSelMatchP(tok, specs)))),
+						(!(alTruthy(xavA64CspSelMatchP(tok, specs, gcs)))),
 						func() any {
 							return alOr(
 								xavA64CspDefWrongSelOpP(nth(1, tok), specs, gcs),

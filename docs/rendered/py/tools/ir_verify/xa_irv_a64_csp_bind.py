@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -244,6 +244,24 @@ def xav_a64_csp_lbl_map(v: list[Any], i: int, n: int, m: dict[Any, Any]) -> dict
 # owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
 # direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
 # or (`falls-p`) falls through into a duplicate of code after its owner.
+# True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+# local
+def xav_a64_csp_pure_trap_p(v: list[Any], j: int, e: int) -> bool:
+    if (j >= e):
+        return True
+    else:
+        ins = al_at(v, j)
+        if (al_eq(head(ins), sym("lbl")) or
+            al_eq(head(ins), sym("ret")) or
+            al_eq(head(ins), sym("br")) or
+            al_eq(head(ins), sym("blr")) or
+            al_truthy(xav_a64_csp_br_p(ins))):
+            return None
+        elif (al_eq(head(ins), sym("bl")) and (not al_truthy(xav_a64_trap_lbl_p(xav_i1(ins))))):
+            return None
+        else:
+            return xav_a64_csp_pure_trap_p(v, al_wrap((j + 1)), e)
+
 # local
 def xav_a64_csp_cold_shape_err(af: list[Any], v: list[Any], s: int, e: int, hs: int, he: int, lm: dict[Any, Any], falls_p: bool, ok: int, hm: dict[Any, Any]) -> str | None:
     l0 = al_at(v, s)
@@ -260,15 +278,18 @@ def xav_a64_csp_cold_shape_err(af: list[Any], v: list[Any], s: int, e: int, hs: 
         refs
     ))):
         return ("@" + str(s) + ": cold range is not entered from its owner's hot range")
-    elif (not al_truthy(xav_list_fold(
-        (lambda ok2, j: (
-            ((al_bool((j >= hs)) and al_bool((j < he))) or (al_bool((j >= s)) and al_bool((j < e))))
-            if al_truthy(ok2)
-            else None
-        )),
-        True,
-        refs
-    ))):
+    elif ((not (al_eq(head(last), sym("brk")) and
+            (al_wrap((e - s)) <= 7) and
+            al_truthy(xav_a64_csp_pure_trap_p(v, al_wrap((s + 1)), al_wrap((e - 1)))))) and
+        (not al_truthy(xav_list_fold(
+            (lambda ok2, j: (
+                ((al_bool((j >= hs)) and al_bool((j < he))) or (al_bool((j >= s)) and al_bool((j < e))))
+                if al_truthy(ok2)
+                else None
+            )),
+            True,
+            refs
+        )))):
         return ("@" + str(s) + ": cold range is entered from outside its owner")
     elif al_eq(head(last), sym("brk")):
         return None
@@ -2050,12 +2071,12 @@ def xav_a64_csp_add_sel_pairs(al: list[Any]) -> list[Any]:
 # True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
 # (`(v . nm)` by token name or `(k . kw)` by exact constant).
 # local
-def xav_a64_csp_sel_match_p(x, specs: list[Any]) -> bool:
+def xav_a64_csp_sel_match_p(x, specs: list[Any], gcs: dict[Any, Any]) -> bool:
     return (
         (
             (
-                xav_a64_csp_sel_op_ok_p(nth(2, x), specs)
-                if al_truthy(xav_a64_csp_sel_op_ok_p(nth(1, x), specs))
+                xav_a64_csp_sel_op_ok_p(nth(2, x), specs, gcs)
+                if al_truthy(xav_a64_csp_sel_op_ok_p(nth(1, x), specs, gcs))
                 else None
             )
             if al_eq(head(x), sym("csel"))
@@ -2065,17 +2086,19 @@ def xav_a64_csp_sel_match_p(x, specs: list[Any]) -> bool:
         else None
     )
 
-# True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`.
+# True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
 # local
-def xav_a64_csp_sel_op_ok_p(op, specs: list[Any]) -> bool:
+def xav_a64_csp_sel_op_ok_p(op, specs: list[Any], gcs: dict[Any, Any]) -> bool:
     if (specs is None):
         return None
-    elif (al_eq(head(head(specs)), sym("v")) and al_truthy(xav_a64_csp_tok_has_p(op, tail(head(specs))))):
+    elif (al_eq(head(head(specs)), sym("v")) and
+        (al_truthy(xav_a64_csp_tok_has_p(op, tail(head(specs)))) or
+            (al_eq(op, sym("tag0")) and al_eq(al_map_get_or(gcs, tail(head(specs)), None), sym("tag0"))))):
         return True
     elif (al_eq(head(head(specs)), sym("k")) and al_equal(op, head(specs))):
         return True
     else:
-        return xav_a64_csp_sel_op_ok_p(op, tail(specs))
+        return xav_a64_csp_sel_op_ok_p(op, tail(specs), gcs)
 
 # True when token `x` is a derived-pointer token (`dp` or `(dp . N)`).
 # local
@@ -2357,7 +2380,7 @@ def xav_a64_csp_specs_has_k_p(specs: list[Any]) -> bool:
 # local
 def xav_a64_csp_def_wrong_sel_op_p(op, specs: list[Any], gcs: dict[Any, Any]) -> bool:
     return (
-        al_bool((not al_truthy(xav_a64_csp_sel_op_ok_p(op, specs))))
+        al_bool((not al_truthy(xav_a64_csp_sel_op_ok_p(op, specs, gcs))))
         if al_truthy((
             True
             if (pairp(op) and al_eq(head(op), sym("k")))
@@ -2405,7 +2428,7 @@ def xav_a64_csp_pairs_wrong_sel_p(sl: int, tok, pairs: list[Any], gcs: dict[Any,
                             xav_a64_csp_def_wrong_sel_op_p(nth(1, tok), specs, gcs),
                             lambda: xav_a64_csp_def_wrong_sel_op_p(nth(2, tok), specs, gcs)
                         )
-                        if (not al_truthy(xav_a64_csp_sel_match_p(tok, specs)))
+                        if (not al_truthy(xav_a64_csp_sel_match_p(tok, specs, gcs)))
                         else None
                     )
                     if (not al_truthy(xav_a64_csp_specs_has_k_p(specs)))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 4 effectful]
+// [Alien pure view (ts) | 150 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2953,9 +2953,11 @@ function xavA64CheckPtrEscape(ins: readonly unknown[], st: readonly unknown[], b
       return "";
     } else if ((al_eq(op, sym("stp-off")) &&
       al_truthy(isCrec) &&
-      (lo === 0n) &&
-      (xavI2(ins) === 29n) &&
-      (!((al_at(st, 17n) & xavBit(xavI1(ins))) === 0n)))) {
+      (((lo === 0n) && (xavI2(ins) === 29n) && (!((al_at(st, 17n) & xavBit(xavI1(ins))) === 0n))) ||
+        ((lo === 16n) &&
+          (al_at(st, 15n)).has(xavI1(ins)) &&
+          (al_at(st, 13n)).has(xavI2(ins)) &&
+          (((al_at(st, 13n)).get(xavI2(ins)) ?? null) === xavA64CodeLblMark()))))) {
       return "";
     } else {
       return (fnName + "@" + al_str(idx) + ": forbidden store escaping TC/frame/stack pointer to memory");
@@ -3017,14 +3019,25 @@ function xavA64CrecStoreOkP(ins: readonly unknown[], f: bigint, st: readonly unk
   if (al_eq(head(ins), sym("str-x"))) {
     return xavA64CrecFieldOkP(xavI1(ins), f, st);
   } else if (al_eq(head(ins), sym("stp-off"))) {
-    return (
-      (f === 0n)
-        ? (
-          al_truthy(xavA64CrecFieldOkP(xavI1(ins), 0n, st))
-            ? xavA64CrecFieldOkP(xavI2(ins), 8n, st)
-            : null
-        )
-        : null
+    return al_or(
+      (
+        (f === 0n)
+          ? (
+            al_truthy(xavA64CrecFieldOkP(xavI1(ins), 0n, st))
+              ? xavA64CrecFieldOkP(xavI2(ins), 8n, st)
+              : null
+          )
+          : null
+      ),
+      () => (
+        (f === 16n)
+          ? (
+            al_truthy(xavA64CrecFieldOkP(xavI1(ins), 16n, st))
+              ? xavA64CrecFieldOkP(xavI2(ins), 24n, st)
+              : null
+          )
+          : null
+      )
     );
   } else {
     return null;
@@ -5868,15 +5881,110 @@ function xavA64CatchEnterAtP(imap: readonly unknown[], s: bigint, lim: bigint, k
   );
 }
 
-/** Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1. */
+/**
+ * True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+ * `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+ */
+// local
+function xavA64CatchEnter5AtP(imap: readonly unknown[], s: bigint, lim: bigint, k: bigint): boolean {
+  return (
+    (k >= s)
+      ? (
+        (al_wrap((k + 4n)) < lim)
+          ? (() => {
+            const i0 = al_at(imap, k);
+            const i1 = al_at(imap, al_wrap((k + 1n)));
+            const i2 = al_at(imap, al_wrap((k + 2n)));
+            return (
+              al_eq(head(i0), sym("stp-off"))
+                ? (
+                  (xavI2(i0) === 29n)
+                    ? (
+                      (xavI4(i0) === 0n)
+                        ? (
+                          (xavI3(i0) < 31n)
+                            ? (
+                              al_eq(head(i1), sym("mov-rr"))
+                                ? (
+                                  (xavI2(i1) === 31n)
+                                    ? (
+                                      (xavI1(i1) < 31n)
+                                        ? (
+                                          (!(xavI1(i1) === xavI3(i0)))
+                                            ? (
+                                              al_eq(head(i2), sym("adr-lbl"))
+                                                ? (
+                                                  (xavI1(i2) < 31n)
+                                                    ? (
+                                                      (!(xavI1(i2) === xavI3(i0)))
+                                                        ? (
+                                                          (!(xavI1(i2) === xavI1(i1)))
+                                                            ? (
+                                                              al_truthy(xavA64LocalLblP(nth(2n, i2)))
+                                                                ? (() => {
+                                                                  const r = xavI3(i0);
+                                                                  const t1 = xavI1(i1);
+                                                                  const t2 = xavI1(i2);
+                                                                  return (
+                                                                    al_equal(al_at(imap, al_wrap((k + 3n))), [sym("stp-off"), t1, t2, r, 2n]) &&
+                                                                    al_equal(al_at(imap, al_wrap((k + 4n))), [sym("str-x"), r, 28n, 208n])
+                                                                  );
+                                                                })()
+                                                                : null
+                                                            )
+                                                            : null
+                                                        )
+                                                        : null
+                                                    )
+                                                    : null
+                                                )
+                                                : null
+                                            )
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1. */
 // local
 function xavA64CatchEnterK(imap: readonly unknown[], s: bigint, lim: bigint, i: bigint): bigint {
   const op = head(al_at(imap, i));
   if ((!(al_eq(op, sym("str-x")) || al_eq(op, sym("stp-off"))))) {
     return -1n;
+  } else if (al_truthy(xavA64CatchEnterAtP(imap, s, lim, i))) {
+    return i;
+  } else if (al_truthy(xavA64CatchEnterAtP(imap, s, lim, al_wrap((i - 2n))))) {
+    return al_wrap((i - 2n));
+  } else if (al_truthy(xavA64CatchEnterAtP(imap, s, lim, al_wrap((i - 4n))))) {
+    return al_wrap((i - 4n));
+  } else if (al_truthy(xavA64CatchEnterAtP(imap, s, lim, al_wrap((i - 5n))))) {
+    return al_wrap((i - 5n));
+  } else if (al_truthy(xavA64CatchEnter5AtP(imap, s, lim, i))) {
+    return i;
+  } else if (al_truthy(xavA64CatchEnter5AtP(imap, s, lim, al_wrap((i - 3n))))) {
+    return al_wrap((i - 3n));
+  } else if (al_truthy(xavA64CatchEnter5AtP(imap, s, lim, al_wrap((i - 4n))))) {
+    return al_wrap((i - 4n));
   } else {
-    const k = (al_truthy(xavA64CatchEnterAtP(imap, s, lim, i)) ? i : (al_truthy(xavA64CatchEnterAtP(imap, s, lim, al_wrap((i - 2n)))) ? al_wrap((i - 2n)) : (al_truthy(xavA64CatchEnterAtP(imap, s, lim, al_wrap((i - 4n)))) ? al_wrap((i - 4n)) : (al_truthy(xavA64CatchEnterAtP(imap, s, lim, al_wrap((i - 5n)))) ? al_wrap((i - 5n)) : -1n))));
-    return k;
+    return -1n;
   }
 }
 
@@ -5958,7 +6066,7 @@ function xavA64UnwindEdges(st: readonly unknown[], h: unknown, fnName: string, i
  * call of rt_unwind_return, which delivers this function's own x0).
  */
 // local
-function xavA64CatchStep(ins: readonly unknown[], st: readonly unknown[], nst: readonly unknown[], imap: readonly unknown[], s: bigint, k: bigint, i: bigint, l2b: XaiStrIntMap, fnName: string): [boolean, readonly unknown[], string, readonly unknown[]] {
+function xavA64CatchStep(ins: readonly unknown[], st: readonly unknown[], nst: readonly unknown[], imap: readonly unknown[], s: bigint, lim: bigint, k: bigint, i: bigint, l2b: XaiStrIntMap, fnName: string): [boolean, readonly unknown[], string, readonly unknown[]] {
   const op = head(ins);
   const h = al_at(st, 26n);
   if ((al_eq(op, sym("bl")) || al_eq(op, sym("blr")))) {
@@ -5966,8 +6074,10 @@ function xavA64CatchStep(ins: readonly unknown[], st: readonly unknown[], nst: r
     return [ok, nst, err, edges];
   } else if ((!(al_truthy(xavA64TopStoreP(ins, st))))) {
     return [true, nst, "", null];
-  } else if (((k >= 0n) && (i === al_wrap((k + 5n))))) {
-    const lk = xavLblKey(nth(2n, al_at(imap, al_wrap((k + 3n)))));
+  } else if (((k >= 0n) &&
+    (((i === al_wrap((k + 5n))) && al_truthy(xavA64CatchEnterAtP(imap, s, lim, k))) ||
+      ((i === al_wrap((k + 4n))) && al_truthy(xavA64CatchEnter5AtP(imap, s, lim, k)))))) {
+    const lk = xavLblKey(nth(2n, al_at(imap, al_wrap((i - 2n)))));
     const r = xavI1(ins);
     if ((!l2b.has(lk))) {
       return [null, nst, (fnName + "@" + al_str(i) + ": catch handler label is not a local block"), null];
@@ -6083,7 +6193,7 @@ function xavA64StepBlkBody(imap: readonly unknown[], s: bigint, i: bigint, lim: 
     if (((!al_truthy(ok)) || (!(al_equal(xavA64FuelTickErr(imap, s, i, st, fnName), ""))))) {
       return [null, st, ((!al_truthy(ok)) ? err : xavA64FuelTickErr(imap, s, i, st, fnName)), acc, null];
     } else {
-      const [okc, nst2, errc, edges] = xavA64CatchStep(ins, st, nst, imap, s, k, i, l2b, fnName);
+      const [okc, nst2, errc, edges] = xavA64CatchStep(ins, st, nst, imap, s, lim, k, i, l2b, fnName);
       const acc1 = ((edges === null) ? acc : append(edges, acc));
       if ((!al_truthy(okc))) {
         return [null, st, errc, acc, null];

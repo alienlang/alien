@@ -2104,7 +2104,7 @@ fun xaBeA64PeepTryPairLdst(ins0: Any?, ins1: Any?): Any? {
                     val rhi = if (fwd != null) rt1 else rt0
                     val okAlign = (lo % sz) == 0L
                     val q = if (okAlign != null) lo / sz else 999L
-                    val okRange = (okAlign != null && q >= -64L && q <= 63L)
+                    val okRange = (okAlign != null && q >= -64L && q <= 63L && (ld0 != null || !(rn0 == 28L) || lo >= 232L))
                     val okRegs = if (ld0 != null) (!(rt0 == rt1) && (!(k0 == "x") || (rt0 < 31L && rt1 < 31L && !(rt0 == rn0)))) else true
                     if (okRange != null && okRegs != null) {
                         val pop = run {
@@ -2810,26 +2810,51 @@ private fun xaBeA64PeepFoldDeadFpInit(xs: Any?, acc: Any?): Any? {
         return reverse(acc)
     } else {
         val ins = xs.first
+        val op = ins.first
         val r1 = xs.second
-        if (ins.first == "stp-off" && nth(3L, ins) == 29L && (nth(1L, ins) == 16L || nth(2L, ins) == 16L)) {
-            val rt1 = nth(1L, ins)
-            val rt2 = nth(2L, ins)
-            val q = nth(4L, ins)
-            val o1 = q * 8L
-            val o2 = o1 + 8L
-            val h1 = if (rt1 == 16L && !(o1 == -8L)) xaBeA64PeepFpinitFind(r1, o1, 16L, emptyMap(), null) else null
-            val rt1n = if (h1 == null) rt1 else h1.first
-            val r1a = if (h1 == null) r1 else h1.second
-            val h2 = if (rt2 == 16L && !(o2 == -8L)) xaBeA64PeepFpinitFind(r1a, o2, 16L, emptyMap(), null) else null
-            val rt2n = if (h2 == null) rt2 else h2.first
-            val r1b = if (h2 == null) r1a else h2.second
-            if (h1 == null && h2 == null) {
-                return xaBeA64PeepFoldDeadFpInit(r1, Pair(ins, acc))
-            } else {
-                return xaBeA64PeepFoldDeadFpInit(r1b, Pair(listOf("stp-off", rt1n, rt2n, 29L, q), acc))
+        when {
+            ((acc != null && op == "lbl") ||
+                op == "b" ||
+                op == "b-far" ||
+                op == "bcond" ||
+                op == "bcond-far" ||
+                op == "cbz" ||
+                op == "cbnz" ||
+                op == "cbz-far" ||
+                op == "cbnz-far" ||
+                op == "tbz" ||
+                op == "tbnz" ||
+                op == "tbz-far" ||
+                op == "tbnz-far" ||
+                op == "bl" ||
+                op == "blr" ||
+                op == "br" ||
+                op == "ret" ||
+                op == "brk" ||
+                op == "svc") -> {
+                return xaRevPrepend(acc, xs)
             }
-        } else {
-            return xaBeA64PeepFoldDeadFpInit(r1, Pair(ins, acc))
+            (op == "stp-off" && nth(3L, ins) == 29L && (nth(1L, ins) == 16L || nth(2L, ins) == 16L)) -> {
+                val rt1 = nth(1L, ins)
+                val rt2 = nth(2L, ins)
+                val q = nth(4L, ins)
+                val o1 = q * 8L
+                val o2 = o1 + 8L
+                val h1 = if (rt1 == 16L && !(o1 == -8L)) xaBeA64PeepFpinitFind(r1, o1, 16L, emptyMap(), null) else null
+                val rt1n = if (h1 == null) rt1 else h1.first
+                val r1a = if (h1 == null) r1 else h1.second
+                val h2 = if (rt2 == 16L && !(o2 == -8L)) xaBeA64PeepFpinitFind(r1a, o2, 16L, emptyMap(), null) else null
+                val rt2n = if (h2 == null) rt2 else h2.first
+                val r1b = if (h2 == null) r1a else h2.second
+                if (h1 == null && h2 == null) {
+                    return xaBeA64PeepFoldDeadFpInit(r1, Pair(ins, acc))
+                } else {
+                    return xaBeA64PeepFoldDeadFpInit(r1b, Pair(listOf("stp-off", rt1n, rt2n, 29L, q), acc))
+                }
+            }
+            else -> {
+                return xaBeA64PeepFoldDeadFpInit(r1, Pair(ins, acc))
+            }
         }
     }
 }

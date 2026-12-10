@@ -1779,7 +1779,7 @@ func xaBeA64PeepTryPairLdst(_ ins0: Any?, _ ins1: Any?) -> Any? {
                     let rhi = (fwd != nil ? rt1 : rt0)
                     let okAlign = (lo % sz) == 0
                     let q = (okAlign != nil ? lo / sz : 999)
-                    let okRange = (okAlign != nil && q >= -64 && q <= 63)
+                    let okRange = (okAlign != nil && q >= -64 && q <= 63 && (ld0 != nil || !(rn0 == 28) || lo >= 232))
                     let okRegs = (ld0 != nil ? (!(rt0 == rt1) && (!(k0 == "x") || (rt0 < 31 && rt1 < 31 && !(rt0 == rn0)))) : true)
                     if (okRange != nil && okRegs != nil) {
                         let pop = ({
@@ -2382,8 +2382,29 @@ private func xaBeA64PeepFoldDeadFpInit(_ xs: Any?, _ acc: Any?) -> Any? {
         return reverse(acc)
     } else {
         let ins = xs.0
+        let op = ins.0
         let r1 = xs.1
-        if (ins.0 == "stp-off" && nth(3, ins) == 29 && (nth(1, ins) == 16 || nth(2, ins) == 16)) {
+        if ((acc != nil && op == "lbl") ||
+            op == "b" ||
+            op == "b-far" ||
+            op == "bcond" ||
+            op == "bcond-far" ||
+            op == "cbz" ||
+            op == "cbnz" ||
+            op == "cbz-far" ||
+            op == "cbnz-far" ||
+            op == "tbz" ||
+            op == "tbnz" ||
+            op == "tbz-far" ||
+            op == "tbnz-far" ||
+            op == "bl" ||
+            op == "blr" ||
+            op == "br" ||
+            op == "ret" ||
+            op == "brk" ||
+            op == "svc") {
+            return xaRevPrepend(acc, xs)
+        } else if (op == "stp-off" && nth(3, ins) == 29 && (nth(1, ins) == 16 || nth(2, ins) == 16)) {
             let rt1 = nth(1, ins)
             let rt2 = nth(2, ins)
             let q = nth(4, ins)

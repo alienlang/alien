@@ -1080,3 +1080,96 @@ export class AlienGameHost {
     this.lifecycleState = 'halted';
   }
 }
+
+// Zero-server shareable Live-Mod (?agmp=...) and Deterministic Replay (?seed=...&replay=...) URL helpers.
+function toBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str) {
+  if (typeof str !== 'string' || str.length === 0 || str.length > 8192) return null;
+  const pad = str.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = pad + '='.repeat((4 - (pad.length % 4)) % 4);
+  try {
+    const bin = atob(padded);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function encodeAgmpShareUrl(baseUrl, source) {
+  const full = new TextEncoder().encode(String(source || ''));
+  const bytes = full.byteLength > 4096 ? full.subarray(0, 4096) : full;
+  const u = new URL(baseUrl, 'https://alienlang.github.io/alien/games/');
+  u.searchParams.set('agmp', toBase64Url(bytes));
+  return u.toString();
+}
+
+export function decodeAgmpFromLocation(search) {
+  try {
+    const p = new URLSearchParams(search || '');
+    const raw = p.get('agmp');
+    if (!raw) return null;
+    const bytes = fromBase64Url(raw);
+    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > 4096) return null;
+    return new TextDecoder().decode(bytes);
+  } catch (_) {
+    return null;
+  }
+}
+
+export function encodeReplayShareUrl(baseUrl, seed, compactInputs) {
+  // compactInputs: array of [keysDown, keysPressed, ptrX, ptrY, dtUs] tuples
+  const cap = Math.min(compactInputs.length, 300);
+  const buf = new Uint8Array(8 + cap * 10);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, seed >>> 0, true);
+  dv.setUint32(4, cap >>> 0, true);
+  let o = 8;
+  for (let i = 0; i < cap; i++) {
+    const r = compactInputs[i];
+    dv.setUint16(o, (r[0] || 0) & 0xffff, true);
+    dv.setUint16(o + 2, (r[1] || 0) & 0xffff, true);
+    dv.setInt16(o + 4, Math.max(-32768, Math.min(32767, Math.round(r[2] || 0))), true);
+    dv.setInt16(o + 6, Math.max(-32768, Math.min(32767, Math.round(r[3] || 0))), true);
+    dv.setUint16(o + 8, Math.max(0, Math.min(65535, Math.round((r[4] ?? 16667) / 10))), true);
+    o += 10;
+  }
+  const u = new URL(baseUrl, 'https://alienlang.github.io/alien/games/');
+  u.searchParams.set('replay', toBase64Url(buf));
+  return u.toString();
+}
+
+export function decodeReplayFromLocation(search) {
+  try {
+    const p = new URLSearchParams(search || '');
+    const raw = p.get('replay');
+    if (!raw) return null;
+    const bytes = fromBase64Url(raw);
+    if (!bytes || bytes.byteLength < 8) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const seed = dv.getUint32(0, true);
+    const n = dv.getUint32(4, true);
+    if (n > 300 || bytes.byteLength !== 8 + n * 10) return null;
+    const inputs = [];
+    let o = 8;
+    for (let i = 0; i < n; i++) {
+      inputs.push({
+        keysDown: dv.getUint16(o, true),
+        keysPressed: dv.getUint16(o + 2, true),
+        ptrX: dv.getInt16(o + 4, true),
+        ptrY: dv.getInt16(o + 6, true),
+        dtUs: dv.getUint16(o + 8, true) * 10,
+      });
+      o += 10;
+    }
+    return { seed, inputs };
+  } catch (_) {
+    return null;
+  }
+}

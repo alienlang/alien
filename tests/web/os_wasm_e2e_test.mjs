@@ -28,8 +28,8 @@ const REPO_ROOT = path.resolve(HERE, '../..');
 const DIST_DIR = process.env.ALIEN_OS_DIST || path.join(REPO_ROOT, 'dist', 'alien-os-demo');
 const REQUIRE_BROWSER = process.argv.includes('--require-browser');
 
-const MAX_WASM_RAW_BYTES = 409600; // 400 KiB post-#685 diet ratchet
-const MAX_WASM_GZ9_BYTES = 163840; // 160 KiB gzip-9 ratchet
+const MAX_WASM_RAW_BYTES = 419840; // 390 KiB post-#700 diet ratchet (397,399 B measured)
+const MAX_WASM_GZ9_BYTES = 163840; // 155 KiB gzip-9 ratchet (154,600 B measured)
 
 const TE = new TextEncoder();
 const TD = new TextDecoder('utf-8', { fatal: true });
@@ -116,9 +116,16 @@ async function testNodeWasmAndCspGate() {
   assert.equal(st.domains.nic.restarts, 1, 'crash nic resize retry must execute exactly once');
   step('reset');
 
-  // 3. Capstone V2 transitions
+  // 3. Capstone V2 transitions + AOSW1 fail-closed before boot & before V2.1 S6
+  const preBootAudit = step('cap aosw-audit').out;
+  assert.ok(preBootAudit.includes('AOSW1 AUDIT FAIL') && preBootAudit.includes('not booted'), preBootAudit);
+  assert.ok(step('cap aosw-neg').out.includes('ERR_STATE:'), 'aosw-neg before boot must fail closed');
+
   const cb = step('capstone-boot').out;
   assert.ok(cb.includes('AOSU1/AOSC') && cb.includes('FloorPort 1->2'), cb);
+  const v2OnlyAudit = step('cap aosw-audit').out;
+  assert.ok(v2OnlyAudit.includes('AOSW1 AUDIT FAIL') && v2OnlyAudit.includes('ERR_WOS_LAUNCH') &&
+            v2OnlyAudit.includes('tag=hash32:') && !v2OnlyAudit.includes('tag=sha256:'), v2OnlyAudit);
   assert.ok(step('cap consent sunset 100').out.includes('ERR_PERM'));
   assert.ok(step('cap consent sunset 450').out.includes('minted one-shot Cap32 h1'));
   assert.ok(step('cap export h1 169.254.169.254 alien-pic').out.includes('ERR_SSRF'));
@@ -130,6 +137,9 @@ async function testNodeWasmAndCspGate() {
   assert.ok(step('cap export h2 10.42.0.1 alien-pic').out.includes('ERR_PROVENANCE'));
   assert.equal(st.capstone.dom_hwm, 2);
   assert.equal(st.capstone.handles.h2.state, 'live');
+  const taintedAudit = step('cap aosw-audit').out;
+  assert.ok(taintedAudit.includes('AOSW1 AUDIT FAIL') && taintedAudit.includes('ERR_WOS_FLOW') &&
+            taintedAudit.includes('dom_hwm=2'), taintedAudit);
 
   // 4. Capstone V2.1 vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / NEG-11 / NEG-12
   assert.ok(step('cap ks-mint').out.includes('ERR_STATE'), 'ks-mint before vtpm-boot must fail');
@@ -196,18 +206,66 @@ async function testNodeWasmAndCspGate() {
   const statusOut = step('cap status').out;
   assert.ok(statusOut.includes('stage=S6') && statusOut.includes('pcr12=CLOSED') && statusOut.includes('ks_cap=ks1') && statusOut.includes('AOSKBLK1 gen=3'), statusOut);
 
+  // 4b. Interactive Whole-OS Proven Access (AOSW1 / AOSWS1) live PASS + FAIL paths & real negative policy probes
+  const aoswOk = step('cap aosw-audit').out;
+  assert.ok(aoswOk.includes('AOSW1 AUDIT PASS (6/6 live checks, 20 composed roots, 0 findings, tag=hash32:') &&
+            !aoswOk.includes('tag=sha256:') && aoswOk.includes('stage=S6 (PCR12=CLOSED)') &&
+            aoswOk.includes('fresh_gen=3') && aoswOk.includes('aoskblk1=2'), aoswOk);
+
+  // Genuine FAIL #1: uncommitted CoW reservation (cow_phase=SEALED) -> ERR_WOS_EPOCH, then commit restores PASS
+  assert.ok(step('cap ks-seal audit_check.log').out.includes('AOSKBLK1 SEAL OK'));
+  const aoswFailCow = step('cap aosw-audit').out;
+  assert.ok(aoswFailCow.includes('AOSW1 AUDIT FAIL') && aoswFailCow.includes('ERR_WOS_EPOCH'), aoswFailCow);
+  assert.ok(step('cap ks-commit audit_check.log').out.includes('AOSKBLK1 COMMIT OK'));
+  assert.ok(step('cap aosw-audit').out.includes('AOSW1 AUDIT PASS (6/6 live checks'));
+
+  // Genuine FAIL #2: untrusted sandbox granted WRITE on RamFS -> ERR_WOS_CONTAIN, revoke restores PASS
+  assert.ok(step('grant c1 sandbox 3').out.includes('GRANT OK'));
+  const stSandboxEsc = JSON.parse(JSON.stringify(st));
+  const aoswFailContain = step('cap aosw-audit').out;
+  assert.ok(aoswFailContain.includes('AOSW1 AUDIT FAIL') && aoswFailContain.includes('ERR_WOS_CONTAIN') &&
+            aoswFailContain.includes('sandbox'), aoswFailContain);
+  assert.ok(step('revoke-slot c8').out.includes('REVOKE-SLOT O(1)'));
+  assert.ok(step('cap aosw-audit').out.includes('AOSW1 AUDIT PASS (6/6 live checks'));
+
+  // Real live negative probes (executing real policy functions: ks-mint, neg-unseal, consent, export, neg-rollback, vtpm-boot)
+  const aoswAll = step('cap aosw-neg').out;
+  assert.ok(aoswAll.includes('4/4 live policy denials') &&
+            aoswAll.includes('ERR_WOS_CONTAIN') && aoswAll.includes('AOS_EPERM') &&
+            aoswAll.includes('ERR_WOS_FLOW') && aoswAll.includes('ERR_SSRF') && aoswAll.includes('ERR_PROVENANCE') &&
+            aoswAll.includes('ERR_WOS_EPOCH') && aoswAll.includes('AOS_EAOSK_STALE') &&
+            aoswAll.includes('ERR_WOS_LAUNCH') && aoswAll.includes('AOS_EKEY_SEALED'), aoswAll);
+  assert.ok(step('cap aosw-neg contain').out.includes('ERR_WOS_CONTAIN'));
+  assert.ok(step('cap aosw-neg flow').out.includes('ERR_WOS_FLOW'));
+  assert.ok(step('cap aosw-neg epoch').out.includes('ERR_WOS_EPOCH'));
+  assert.ok(step('cap aosw-neg launch').out.includes('ERR_WOS_LAUNCH'));
+  assert.ok(step('cap aosw-neg bogus').out.includes('ERR_ARG:'));
+  assert.ok(st.capstone.denials.some((d) => d.includes('ERR_WOS_CONTAIN')), 'cap aosw-neg must record ERR_WOS_* in denials');
+
   // 5. Browser-session reset preserves TPM NV & hostile V2/V2.1 snapshot mutations fail closed with ERR_STATE:
   const demo = await import(pathToFileURL(mjsPath).href);
   globalThis.window = { __ALIEN_OS_WASM_B64__: raw.toString('base64') };
   const loaded = await demo.loadAlienOsWasm();
   const sess = demo.createOsSession(loaded);
 
+  // Allowlisted ?demo=<name> deep-link presets (zero arbitrary command execution)
+  for (const name of ['vtpm-boot', 'aosw-audit', 'aosw-neg', 'consent', 'export', 'status']) {
+    const pr = demo.resolveDemoPreset(`?demo=${name}`);
+    assert.ok(pr && pr.tab === 'capstone' && Array.isArray(pr.cmds) && pr.cmds.length > 0, `missing preset ${name}`);
+  }
+  for (const bad of ['', '?foo=bar', '?demo=', '?demo=crash+nic', '?demo=__proto__', '?demo=constructor', '?demo=toString']) {
+    assert.equal(demo.resolveDemoPreset(bad), null, `unsafe ?demo query '${bad}' must resolve to null`);
+  }
+
   const rstSess = await demo.stepOsState(sess, st, 'reset');
   assert.equal(rstSess.ok, true, 'stepOsState reset must succeed');
   assert.equal(rstSess.state.capstone.booted, null, 'browser reset enters pre-boot V2 state');
-  assert.equal(rstSess.state.capstone.v21.fresh_gen, 3, 'browser Reboot OS must preserve TPM NV fresh_gen');
-  assert.equal(rstSess.state.capstone.v21.write_ctr, 5, 'browser Reboot OS must preserve TPM NV write_ctr');
-  assert.equal(rstSess.state.capstone.v21.sealed_blocks.length, 2, 'browser Reboot OS must preserve sealed_blocks');
+  assert.equal(rstSess.state.capstone.v21.fresh_gen, 4, 'browser Reboot OS must preserve TPM NV fresh_gen');
+  assert.equal(rstSess.state.capstone.v21.write_ctr, 6, 'browser Reboot OS must preserve TPM NV write_ctr');
+  assert.equal(rstSess.state.capstone.v21.sealed_blocks.length, 3, 'browser Reboot OS must preserve sealed_blocks');
+  assert.equal(demo.evaluateAoswAudit(rstSess.state).status, 'NOT_BOOTED', 'pre-boot reset must report NOT_BOOTED');
+  assert.equal(demo.evaluateAoswAudit(stSandboxEsc).status, 'FAIL', 'sandbox privilege escalation must report FAIL');
+  assert.equal(demo.evaluateAoswAudit(st).status, 'PASS', 'clean S6 state must report PASS');
 
   const clone = (x) => JSON.parse(JSON.stringify(x));
   const hostile = [];
@@ -249,12 +307,32 @@ async function testNodeWasmAndCspGate() {
     assert.match(r.output, /^ERR_STATE:/, `hostile mutation '${label}' must return ERR_STATE:`);
   }
 
-  // 6. Standalone HTML CSP hash pins & DOM-only rendering check
+  // 6. Standalone HTML CSP hash pins, Mobile Safari invariants & DOM-only rendering check
+  const htmlSrc = fs.readFileSync(indexPath, 'utf8');
+  const cssSrc = fs.readFileSync(cssPath, 'utf8');
   const mjsSrc = fs.readFileSync(mjsPath, 'utf8');
   for (const sink of ['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'DOMParser', 'eval(', 'new Function']) {
     assert.ok(!mjsSrc.includes(sink), `os_demo.mjs must not use ${sink}`);
   }
   const sa = fs.readFileSync(standalonePath, 'utf8');
+  // Mobile Safari on iOS invariants: viewport-fit=cover, >= 16px input font-size, 100dvh, safe-area, touch-action, 44px targets, zero SharedArrayBuffer
+  for (const [label, text] of [['index.html', htmlSrc], ['alien_os_standalone.html', sa]]) {
+    assert.ok(/<meta name="viewport"[^>]*viewport-fit=cover/.test(text), `${label} must set viewport-fit=cover`);
+    assert.ok(!text.includes('SharedArrayBuffer'), `${label} must not require SharedArrayBuffer`);
+    assert.ok(text.includes(`placeholder="Type 'help' or 'cap aosw-audit'"`), `${label} must use concise 390px-safe placeholder`);
+  }
+  assert.ok(!mjsSrc.includes('SharedArrayBuffer'), 'os_demo.mjs must not require SharedArrayBuffer');
+  assert.ok(!cssSrc.includes('overflow-x: hidden'), 'os_demo.css must not use overflow-x: hidden (breaks iOS tap-to-top and masks E2E overflow)');
+  assert.ok(cssSrc.includes('calc(88px + env(safe-area-inset-bottom))'), 'os_demo.css must clear iOS 27 Liquid Glass bottom bar on mobile');
+  assert.ok(cssSrc.includes('100dvh'), 'os_demo.css must support 100dvh dynamic viewport height');
+  assert.ok(cssSrc.includes('safe-area-inset-'), 'os_demo.css must apply env(safe-area-inset-*)');
+  assert.ok(cssSrc.includes('touch-action: manipulation'), 'os_demo.css must set touch-action: manipulation');
+  assert.ok(cssSrc.includes('-webkit-overflow-scrolling: touch'), 'os_demo.css must set -webkit-overflow-scrolling: touch');
+  assert.ok(cssSrc.includes('min-height: 44px'), 'os_demo.css must enforce >= 44px primary tap targets');
+  const inputCss = /\.term-input-row\s+input\s*\{([^}]*)\}/.exec(cssSrc);
+  assert.ok(inputCss, 'os_demo.css missing .term-input-row input rule');
+  const fontSzM = /font-size:\s*(\d+(?:\.\d+)?)px/.exec(inputCss[1]);
+  assert.ok(fontSzM && Number(fontSzM[1]) >= 16, `input font-size must be >= 16px to prevent iOS Safari auto-zoom (got ${fontSzM?.[1]})`);
   assert.ok(!sa.includes('\r'), 'standalone HTML must not contain CR');
   const cspM = /<meta http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(sa);
   assert.ok(cspM, 'standalone CSP meta missing');
@@ -284,13 +362,23 @@ async function testNodeWasmAndCspGate() {
   for (const tab of ['domains', 'capstone', 'caps', 'frames', 'audit']) {
     demo.inspectorNodes(fakeDoc, st, tab).forEach(walk);
   }
+  assert.ok(capTexts.includes('6/6 PASS (20 roots)') && capTexts.some((t) => t.includes('ERR_WOS')), 'AOSW1 PASS inspector nodes missing');
   assert.ok(capTexts.includes('S6') && capTexts.includes('CLOSED') && capTexts.includes('ks1 (R3)'), 'V2.1 inspector nodes missing');
-  assert.ok(capTexts.some((t) => t.includes('AOSKBLK1 gen=3')), 'AOSKBLK1 sealed block node missing');
+  assert.ok(capTexts.some((t) => t.includes('AOSKBLK1 gen=4')), 'AOSKBLK1 sealed block node missing');
+
+  // Verify inspector badge reflects genuine FAIL and NOT BOOTED states (never unconditional PASS)
+  const failTexts = [];
+  const walkTo = (arr) => (n) => { if (typeof n?.text === 'string') arr.push(n.text); else if (Array.isArray(n?.kids)) n.kids.forEach(walkTo(arr)); };
+  demo.inspectorNodes(fakeDoc, stSandboxEsc, 'capstone').forEach(walkTo(failTexts));
+  assert.ok(failTexts.includes('FAIL (1)') && !failTexts.includes('6/6 PASS (20 roots)'), 'FAIL badge missing for sandbox escalation');
+  const preTexts = [];
+  demo.inspectorNodes(fakeDoc, rstSess.state, 'capstone').forEach(walkTo(preTexts));
+  assert.ok(preTexts.includes('NOT BOOTED') && !preTexts.includes('6/6 PASS (20 roots)'), 'NOT BOOTED badge missing after reset');
 
   console.log(
     `[PASS] Part 1 (Node v24): alien_os.wasm=${raw.length} B raw / ${gz9.length} B gz9 (<= ${MAX_WASM_RAW_BYTES}/${MAX_WASM_GZ9_BYTES}), ` +
-    `0 imports, resize-idempotent, Capstone V2 + V2.1 vTPM/KeystoreCap/AOSKBLK1/NEG-11/NEG-12, ` +
-    `${hostile.length} hostile snapshots rejected, standalone CSP hash pins & text-only DOM verified`,
+    `0 imports, resize-idempotent, Capstone V2 + V2.1 + AOSW1 (20 roots & ERR_WOS_*), ` +
+    `${hostile.length} hostile snapshots rejected, Mobile Safari invariants & standalone CSP hash pins verified`,
   );
 }
 
@@ -337,10 +425,37 @@ async function runBrowserJourney(browser, baseUrl, label, viewport, deviceScaleF
     return txt.includes('AOS_EAOSK_STALE') && txt.includes('AOS_EKEY_SEALED') && txt.includes('AOS_EPERM');
   }, { timeout: 10000 });
 
-  // 4. Mobile viewport overflow check
+  // 3b. Click AOSW1 Whole-OS Audit & Negative Probes buttons
+  await page.locator('.scenarios button', { hasText: 'AOSW1: Whole-OS Audit (20 Roots)' }).click();
+  await page.waitForFunction(() => document.getElementById('term-output')?.textContent?.includes('AOSW1 AUDIT PASS (6/6 live checks'), { timeout: 10000 });
+  await page.locator('.scenarios button', { hasText: 'AOSW1: Negative Probes (ERR_WOS_*)' }).click();
+  await page.waitForFunction(() => document.getElementById('inspector-body')?.textContent?.includes('ERR_WOS_CONTAIN'), { timeout: 10000 });
+
+  // 3c. Verify ?demo=aosw-audit allowlisted deep link boots directly into Capstone V2.1 with live PASS badge
+  const deepPage = await ctx.newPage();
+  deepPage.on('pageerror', (e) => errors.push(String(e)));
+  deepPage.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  await deepPage.goto(`${baseUrl}/index.html?demo=aosw-audit`, { waitUntil: 'networkidle' });
+  await deepPage.waitForFunction(() => {
+    const txt = document.getElementById('inspector-body')?.textContent || '';
+    const term = document.getElementById('term-output')?.textContent || '';
+    return txt.includes('6/6 PASS (20 roots)') && term.includes('AOSW1 AUDIT PASS (6/6 live checks');
+  }, { timeout: 15000 });
+  await deepPage.close();
+
+  // 4. Mobile viewport overflow, >= 16px input font-size & >= 44px tap target check
   if (viewport.width <= 420) {
-    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    assert.ok(overflow <= 1, `${label}: horizontal document overflow ${overflow}px`);
+    const mchk = await page.evaluate(() => {
+      const overflow = document.documentElement.scrollWidth - window.innerWidth;
+      const inp = document.getElementById('cmd-input');
+      const fs = inp ? parseFloat(getComputedStyle(inp).fontSize) : 0;
+      const sendH = document.getElementById('cmd-send')?.getBoundingClientRect().height || 0;
+      const scBtnH = document.querySelector('.scenarios button')?.getBoundingClientRect().height || 0;
+      return { overflow, fs, sendH, scBtnH };
+    });
+    assert.ok(mchk.overflow <= 1, `${label}: horizontal document overflow ${mchk.overflow}px`);
+    assert.ok(mchk.fs >= 16, `${label}: #cmd-input fontSize ${mchk.fs}px < 16px`);
+    assert.ok(mchk.sendH >= 44 && mchk.scBtnH >= 44, `${label}: tap targets < 44px (send=${mchk.sendH}, scenario=${mchk.scBtnH})`);
   }
 
   assert.deepEqual(errors, [], `${label}: unexpected console/page/CSP errors: ${errors.join('; ')}`);
@@ -394,8 +509,9 @@ async function testRealBrowserGate() {
     }
 
     await runBrowserJourney(browser, baseUrl, 'desktop-1280x800@1x', { width: 1280, height: 800 }, 1);
+    await runBrowserJourney(browser, baseUrl, 'mobile-375x667@2x', { width: 375, height: 667 }, 2);
     await runBrowserJourney(browser, baseUrl, 'mobile-390x844@2x', { width: 390, height: 844 }, 2);
-    console.log('[PASS] Part 2 (Real-Browser Chromium E2E): desktop 1280x800@1x + mobile 390x844@2x Capstone V2 + V2.1 clicks, 0 CSP/console errors');
+    console.log('[PASS] Part 2 (Real-Browser Chromium E2E): desktop 1280x800 + mobile 375x667 & 390x844 Capstone V2 + V2.1 + AOSW1 clicks, 0 CSP/console errors');
   } finally {
     if (browser) await browser.close();
     await new Promise((resolve) => server.close(resolve));

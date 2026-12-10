@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 131 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -554,7 +554,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_edge_bfs_all(std::vector<AlVal> ax, int64_t bid, std::vector<AlVal> cur, std::vector<AlVal> nxt, AlMap par, int64_t k, std::vector<AlVal> acc, bool br_ok);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_merge_ren_chains(std::vector<AlVal> chains, std::vector<AlVal> acc);
 [[nodiscard]] std::vector<AlVal> xav_a64_csp_add_sel_pairs(std::vector<AlVal> al);
-[[nodiscard]] bool xav_a64_csp_sel_op_ok_p(auto op, std::vector<AlVal> specs);
+[[nodiscard]] bool xav_a64_csp_sel_op_ok_p(auto op, std::vector<AlVal> specs, AlMap gcs);
 [[nodiscard]] bool xav_a64_csp_ptr_src_p(auto x, auto vt, AlMap gcs);
 [[nodiscard]] bool xav_a64_csp_used_in_blk_p(std::vector<AlVal> iv, int64_t p, int64_t ni, AlMap al, std::string rt);
 [[nodiscard]] bool xav_a64_csp_pairs_wrong_sel_p(int64_t sl, auto tok, std::vector<AlVal> pairs, AlMap gcs);
@@ -839,6 +839,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// owner's hot range and from nowhere outside the two ranges, and it ends in `b` back into the owner's hot range (or a
 /// direct AIR successor block of its owner when jump-threading folded a trivial jump), or in a noreturn trap (`brk #0`),
 /// or (`falls-p`) falls through into a duplicate of code after its owner.
+/// True when v[j, e) contains only straight-line non-branching non-label ops (and calls only to noreturn traps).
+// local
+[[nodiscard]] bool xav_a64_csp_pure_trap_p(std::vector<AlVal> v, int64_t j, int64_t e) {
+  if (j >= e) {
+    return true;
+  } else {
+    const auto ins = al_at(v, j);
+    if (al_eq(al_head(ins), al_sym("lbl")) ||
+      al_eq(al_head(ins), al_sym("ret")) ||
+      al_eq(al_head(ins), al_sym("br")) ||
+      al_eq(al_head(ins), al_sym("blr")) ||
+      al_truthy(xav_a64_csp_br_p(ins))) {
+      return false;
+    } else if (al_eq(al_head(ins), al_sym("bl")) && (!al_truthy(xav_a64_trap_lbl_p(xav_i1(ins))))) {
+      return false;
+    } else {
+      return xav_a64_csp_pure_trap_p(v, al_fx_add(j, int64_t{1}), e);
+    }
+  }
+}
+
 // local
 [[nodiscard]] std::optional<std::string> xav_a64_csp_cold_shape_err(std::vector<AlVal> af, std::vector<AlVal> v, int64_t s, int64_t e, int64_t hs, int64_t he, AlMap lm, bool falls_p, int64_t ok, AlMap hm) {
   const auto l0 = al_at(v, s);
@@ -857,13 +878,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
     refs
   )))) {
     return al_cat("@", al_str(s), ": cold range is not entered from its owner's hot range");
-  } else if (!(al_truthy(xav_list_fold(
-    [=](bool ok2, auto j) -> bool {
-      return (ok2 && (((j >= hs) && (j < he)) || ((j >= s) && (j < e))));
-    },
-    true,
-    refs
-  )))) {
+  } else if ((!(al_eq(al_head(last), al_sym("brk")) &&
+      (al_fx_sub(e, s) <= int64_t{7}) &&
+      xav_a64_csp_pure_trap_p(v, al_fx_add(s, int64_t{1}), al_fx_sub(e, int64_t{1})))) &&
+    (!(al_truthy(xav_list_fold(
+      [=](bool ok2, auto j) -> bool {
+        return (ok2 && (((j >= hs) && (j < he)) || ((j >= s) && (j < e))));
+      },
+      true,
+      refs
+    ))))) {
     return al_cat("@", al_str(s), ": cold range is entered from outside its owner");
   } else if (al_eq(al_head(last), al_sym("brk"))) {
     return std::nullopt;
@@ -2980,25 +3004,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// True when `x` is a `(csel op1 op2)` whose two operands each match an edge argument spec in `specs`
 /// (`(v . nm)` by token name or `(k . kw)` by exact constant).
 // local
-[[nodiscard]] bool xav_a64_csp_sel_match_p(auto x, std::vector<AlVal> specs) {
+[[nodiscard]] bool xav_a64_csp_sel_match_p(auto x, std::vector<AlVal> specs, AlMap gcs) {
   return (al_is_pair(x) &&
     al_eq(al_head(x), al_sym("csel")) &&
-    xav_a64_csp_sel_op_ok_p(al_nth(int64_t{1}, x), specs) &&
-    xav_a64_csp_sel_op_ok_p(al_nth(int64_t{2}, x), specs));
+    xav_a64_csp_sel_op_ok_p(al_nth(int64_t{1}, x), specs, gcs) &&
+    xav_a64_csp_sel_op_ok_p(al_nth(int64_t{2}, x), specs, gcs));
 }
 
-/// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs`.
+/// True when operand token `op` matches some `(v . nm)` or `(k . kw)` spec in `specs` (`tag0` matches only `tag0` specs).
 // local
-[[nodiscard]] bool xav_a64_csp_sel_op_ok_p(auto op, std::vector<AlVal> specs) {
+[[nodiscard]] bool xav_a64_csp_sel_op_ok_p(auto op, std::vector<AlVal> specs, AlMap gcs) {
   if (al_list_empty(specs)) {
     return false;
   } else if (al_eq(al_head(al_head(specs)), al_sym("v")) &&
-    al_truthy(xav_a64_csp_tok_has_p(op, al_tail(al_head(specs))))) {
+    (al_truthy(xav_a64_csp_tok_has_p(op, al_tail(al_head(specs)))) ||
+      (al_eq(op, al_sym("tag0")) &&
+        al_eq(al_map_get_or(gcs, al_tail(al_head(specs)), nullptr), al_sym("tag0"))))) {
     return true;
   } else if (al_eq(al_head(al_head(specs)), al_sym("k")) && al_equal(op, al_head(specs))) {
     return true;
   } else {
-    return xav_a64_csp_sel_op_ok_p(op, al_tail(specs));
+    return xav_a64_csp_sel_op_ok_p(op, al_tail(specs), gcs);
   }
 }
 
@@ -3388,7 +3414,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       (al_is_pair(xav_a64_csp_tnames(op)) &&
         al_truthy(xav_a64_csp_gc_safe_p(op, gcs)) &&
         (!(xav_a64_csp_tag0_p(op, gcs))))) &&
-    (!(xav_a64_csp_sel_op_ok_p(op, specs))));
+    (!(xav_a64_csp_sel_op_ok_p(op, specs, gcs))));
 }
 
 /// True when some pure-variable `(sl (sel . specs) . _)` entry in `ch` proves `tok` = `(csel op1 op2)` has a definite
@@ -3422,7 +3448,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         (!xav_a64_csp_specs_has_k_p(specs)),
         [&]() -> AlVal {
           return al_and(
-            (!(xav_a64_csp_sel_match_p(tok, specs))),
+            (!(xav_a64_csp_sel_match_p(tok, specs, gcs))),
             [&]() -> AlVal {
               return (xav_a64_csp_def_wrong_sel_op_p(al_nth(int64_t{1}, tok), specs, gcs) ||
                 xav_a64_csp_def_wrong_sel_op_p(al_nth(int64_t{2}, tok), specs, gcs));

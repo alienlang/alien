@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 100 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2157,8 +2157,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_has_catch_top_p(auto xs) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (al_eq(al_head(al_head(xs)), al_sym("str-x")) &&
+    al_equal(al_nth(int64_t{2}, al_head(xs)), int64_t{28}) &&
+    al_equal(al_nth(int64_t{3}, al_head(xs)), int64_t{208})) {
+    return true;
+  } else {
+    return xa_be_a64_peep_has_catch_top_p(al_tail(xs));
+  }
+}
+
 [[nodiscard]] AlVal xa_be_a64_peep_dedup_traps(auto xs) {
-  if (xa_be_a64_ir_count_op_loop(xs, al_sym("brk"), int64_t{0}) < int64_t{2}) {
+  if ((xa_be_a64_ir_count_op_loop(xs, al_sym("brk"), int64_t{0}) < int64_t{2}) ||
+    al_truthy(xa_be_a64_peep_has_catch_top_p(xs))) {
     return xs;
   } else {
     const auto nonbr_m = xa_be_a64_peep_trap_nonbr_refs(xs, AlMap{});
