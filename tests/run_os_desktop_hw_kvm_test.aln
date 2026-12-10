@@ -513,8 +513,8 @@
                       (has-sub out "unlocked=0"))))
         (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
 
-;; Run live /dev/kvm Groups 7 & 8 (Scenario E Ring-3 CR3 #PF + TPM 2.0 NV rollback, Scenario F Root 7 pointer).
-(def- test-groups78-live-kvm ((work str) (ppm-dir str) (pin-args (list str))) -> (list sym) (!io !fs-ro !fs !exec)
+;; Run live /dev/kvm Groups 7..10 (Scenarios E, F, G freestanding Alien leaves, H VirtIO-Blk persistence).
+(def- test-groups78-live-kvm ((work str) (ppm-dir str) (pin-args (list str)) (ppm-a str)) -> (list sym) (!io !fs-ro !fs !exec)
   (let* ((re (sh/exec-timeout 60 nil
                (append (list "build/alien-run" "--lib-dir" "lib"
                              "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
@@ -523,17 +523,19 @@
                ""))
          (ppm-e (if (sh/file-p (cat ppm-dir "/scenario_e_rogue_1280x800.ppm"))
                   (read-file (cat ppm-dir "/scenario_e_rogue_1280x800.ppm")) ""))
+         (e-golden-ok (and (fx= (len ppm-e) 3072016) (equal ppm-e ppm-a)))
          (ok-e (and (fx= (at re 0) 0)
                     (has-sub (at re 1) "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                     (has-sub (at re 1) "cr2=0x01000000,0xFED40000")
                     (has-sub (at re 1) "ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(")
-                    (has-sub (at re 1) "strip_fnv=1170699308421657 (0 B altered)")
+                    (has-sub (at re 1) "strip_fnv=1170699308421657")
+                    (has-sub (at re 1) "(0 B altered)")
                     (has-sub (at re 1) "TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK")
                     (has-sub (at re 1) "missing_nv=TPM_NV_MISSING replay_nv=TPM_NV_REPLAY corrupt_nv_reject=OK")
-                    (fx= (len ppm-e) 3072016)))
-         (st-e (report ok-e "Group 7 (KVM Scenario E): Ring-3 #PF/#SS/DF=0/dom-iso/clip/LAPIC-preempt & TPM 2.0 NV missing/replay/rollback"
-                       (if ok-e "cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32 tpm_nv=1->2 missing/replay/rollback=OK"
-                         (cat "rc=" (str (at re 0)) " " (s/trim (cat (at re 1) (at re 2)))))))
+                    e-golden-ok))
+         (st-e (report ok-e "Group 7 (KVM Scenario E): Ring-3 #PF/#SS/DF=0/dom-iso/clip/LAPIC-preempt, golden scanout & TPM 2.0 NV"
+                       (if ok-e "cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32 golden_fb=100% tpm_nv=1->2"
+                         (cat "rc=" (str (at re 0)) " golden=" (str e-golden-ok) " " (s/trim (cat (at re 1) (at re 2)))))))
          (rf (sh/exec-timeout 60 nil
                (append (list "build/alien-run" "--lib-dir" "lib"
                              "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
@@ -550,12 +552,52 @@
                     (fx= (len ppm-f) 3072016)))
          (st-f (report ok-f "Group 8 (KVM Scenario F): live VirtIO-Input pointer + click hit-test confinement & Root 7 parity"
                        (if ok-f "clicks=8/8 display=3 owner=1 drop=4 root7_parity=100% strip_fnv=375728849693417"
-                         (cat "rc=" (str (at rf 0)) " " (s/trim (cat (at rf 1) (at rf 2))))))))
-    (list st-e st-f)))
+                         (cat "rc=" (str (at rf 0)) " " (s/trim (cat (at rf 1) (at rf 2)))))))
+         (rnm (sh/exec-timeout 15 nil (list "nm" "--" (cat work "/desktop_hw_guest.elf")) ""))
+         (nm-out (at rnm 1))
+         (syms-ok (and (fx= (at rnm 0) 0)
+                       (has-sub nm-out " dhw_aln_ptr_route")
+                       (has-sub nm-out " dhw_aln_layer_allowed")
+                       (has-sub nm-out " dhw_aln_burn_allowed")
+                       (has-sub nm-out " dhw_aln_dag_acquire_ok")
+                       (has-sub nm-out " dhw_aln_commit_check")))
+         (rg (sh/exec-timeout 60 nil
+               (append (list "build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                             "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "g" "--require-kvm")
+                       pin-args)
+               ""))
+         (ppm-g (if (sh/file-p (cat ppm-dir "/scenario_g_leaves_1280x800.ppm"))
+                  (read-file (cat ppm-dir "/scenario_g_leaves_1280x800.ppm")) ""))
+         (ok-g (and syms-ok (fx= (at rg 0) 0)
+                    (has-sub (at rg 1) "[PASS] Scenario G [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                    (has-sub (at rg 1) "(ptr/layer/burn/dag/commit=5/5, 20/20 Lean parity)")
+                    (has-sub (at rg 1) "strip_fnv=1170699308421657")
+                    (fx= (len ppm-g) 3072016) (equal ppm-g ppm-a)))
+         (st-g (report ok-g "Group 9 (KVM Scenario G): freestanding Alien Ring-0 decision kernels linked & verified"
+                       (if ok-g "symbols=5/5 (dhw_aln_*) lean_parity=20/20 golden_fb=100%"
+                         (cat "syms=" (str syms-ok) " rc=" (str (at rg 0)) " " (s/trim (cat (at rg 1) (at rg 2)))))))
+         (rh (sh/exec-timeout 90 nil
+               (append (list "build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                             "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "h" "--require-kvm")
+                       pin-args)
+               ""))
+         (ppm-h (if (sh/file-p (cat ppm-dir "/scenario_h_blk_verified_1280x800.ppm"))
+                  (read-file (cat ppm-dir "/scenario_h_blk_verified_1280x800.ppm")) ""))
+         (ok-h (and (fx= (at rh 0) 0)
+                    (has-sub (at rh 1) "[PASS] Scenario H [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                    (has-sub (at rh 1) "write(epoch=2,1024B,fsync)->reboot-verify=OK tamper=BLK_TAMPER rollback(2<3)=BLK_ROLLBACK")
+                    (has-sub (at rh 1) "strip_fnv=1170699308421657")
+                    (fx= (len ppm-h) 3072016) (equal ppm-h ppm-a)))
+         (st-h (report ok-h "Group 10 (KVM Scenario H): VirtIO-Blk reboot persistence, tamper/rollback fail-closed & golden scanout"
+                       (if ok-h "write(epoch=2,1024B)->reboot-verify=OK tamper=BLK_TAMPER rollback=BLK_ROLLBACK golden_fb=100%"
+                         (cat "rc=" (str (at rh 0)) " " (s/trim (cat (at rh 1) (at rh 2))))))))
+    (list st-e st-f st-g st-h)))
 
-;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A..F + regressions (Groups 3..8).
+;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A..H + regressions (Groups 3..10).
 (def- test-groups3456-live-kvm ((work str)) -> (list sym) (!io !fs-ro !fs !exec)
-  (let* ((rb (sh/exec-timeout 120 nil
+  (let* ((rb (sh/exec-timeout 240 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/desktop_hw/build_desktop_hw.aln" work)
                ""))
@@ -578,7 +620,9 @@
             (report nil "Group 5 (KVM Scenario C): skipped due to build failure" "")
             (report nil "Group 6 (KVM Scenario D): skipped due to build failure" "")
             (report nil "Group 7 (KVM Scenario E): skipped due to build failure" "")
-            (report nil "Group 8 (KVM Scenario F): skipped due to build failure" ""))
+            (report nil "Group 8 (KVM Scenario F): skipped due to build failure" "")
+            (report nil "Group 9 (KVM Scenario G): skipped due to build failure" "")
+            (report nil "Group 10 (KVM Scenario H): skipped due to build failure" ""))
       (let* ((ppm-dir (cat work "/saved_ppms"))
              (pin-args (list "--pin-vmm-sha256" pin-vmm "--pin-guest-sha256" pin-gst))
              (no-sse-ok (test-elf-no-sse work))
@@ -664,7 +708,7 @@
                            (if ok-d "wrong_reject=1 overflow_65B=REJ unlocked=1 strip_fnv=3644438029601 offline=OK"
                              (cat "rc=" (str (at rd2 0)) " ovf=" (str ovf-d-ok) " off_rc=" (str (at roff 0)) " "
                                   (s/trim (cat (at rd2 1) (at rd2 2)))))))
-             (st78 (test-groups78-live-kvm work ppm-dir pin-args)))
+             (st78 (test-groups78-live-kvm work ppm-dir pin-args ppm-a)))
         (append (list st-a st-b st-c st-d) st78)))))
 
 ;; ---------------------------------------------------------------------------
