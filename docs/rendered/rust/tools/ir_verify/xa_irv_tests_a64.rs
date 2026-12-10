@@ -2907,6 +2907,31 @@ fn xav_a64_neg_w6_catch_cases() -> Vec<Val> {
                 vec![sym("ret")]
             ]),
             "catch record installed outside an active x29 frame"
+        ],
+        vec![
+            "a64-neg-w6-paired-catch-enter-alias",
+            true,
+            xav_a64_dump("xfn_w6e15", vec![
+                vec![sym("lbl"), "xfn_w6e15"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", ".Lh"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("adr-lbl"), 0, ".Lh"],
+                vec![sym("stp-off"), 0, 0, 2, 2],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("lbl"), ".Lh"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "catch record field store outside the verified catch-enter sequence"
         ]
     ]
 }
@@ -3436,6 +3461,59 @@ fn xav_a64_w6_pos_cases() -> Vec<Val> {
                 vec![sym("mov-rr"), 31, 16],
                 vec![sym("ldr-x"), 16, 9, 24],
                 vec![sym("br"), 16]
+            ])
+        ],
+        vec![
+            "a64-pos-w6-catch-enter-paired-5",
+            true,
+            xav_a64_dump("xfn_w6p19", vec![
+                vec![sym("lbl"), "xfn_w6p19"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("sub-i"), 31, 31, 144],
+                vec![sym("stp-off"), 20, 19, 29, -3],
+                vec![sym("stp-off"), 22, 21, 29, -5],
+                vec![sym("stp-off"), 24, 23, 29, -7],
+                vec![sym("stur-x"), 25, 29, -72],
+                vec![sym("stp-d-off"), 9, 8, 29, -11],
+                vec![sym("stp-d-off"), 11, 10, 29, -13],
+                vec![sym("stp-d-off"), 13, 12, 29, -15],
+                vec![sym("stp-d-off"), 15, 14, 29, -17],
+                vec![sym("ldr-x"), 1, 28, 208],
+                vec![sym("cbz"), 1, ".Lz"],
+                vec![sym("add-i"), 2, 1, 32],
+                vec![sym("add-i12"), 0, 28, 15],
+                vec![sym("add-i"), 0, 0, 1952],
+                vec![sym("cmp-r"), 2, 0],
+                vec![sym("bcond"), "cs", "rt_err_catch_depth"],
+                vec![sym("b"), ".Lg"],
+                vec![sym("lbl"), ".Lz"],
+                vec![sym("add-i12"), 2, 28, 2],
+                vec![sym("add-i"), 2, 2, 512],
+                vec![sym("lbl"), ".Lg"],
+                vec![sym("stp-off"), 1, 29, 2, 0],
+                vec![sym("mov-rr"), 0, 31],
+                vec![sym("adr-lbl"), 16, ".Lh"],
+                vec![sym("stp-off"), 0, 16, 2, 2],
+                vec![sym("str-x"), 2, 28, 208],
+                vec![sym("bl"), "rt_b_car"],
+                vec![sym("ldr-x"), 16, 28, 208],
+                vec![sym("ldr-x"), 16, 16, 0],
+                vec![sym("str-x"), 16, 28, 208],
+                vec![sym("b"), ".Ld"],
+                vec![sym("lbl"), ".Lh"],
+                vec![sym("ldp-off"), 20, 19, 29, -3],
+                vec![sym("ldp-off"), 22, 21, 29, -5],
+                vec![sym("ldp-off"), 24, 23, 29, -7],
+                vec![sym("ldur-x"), 25, 29, -72],
+                vec![sym("ldp-d-off"), 9, 8, 29, -11],
+                vec![sym("ldp-d-off"), 11, 10, 29, -13],
+                vec![sym("ldp-d-off"), 13, 12, 29, -15],
+                vec![sym("ldp-d-off"), 15, 14, 29, -17],
+                vec![sym("lbl"), ".Ld"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
             ])
         ],
         vec![

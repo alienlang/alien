@@ -2726,6 +2726,31 @@ def xav_a64_neg_w6_catch_cases() -> list[Any]:
                 [sym("ret")]
             ]),
             "catch record installed outside an active x29 frame"
+        ],
+        [
+            "a64-neg-w6-paired-catch-enter-alias",
+            True,
+            xav_a64_dump("xfn_w6e15", [
+                [sym("lbl"), "xfn_w6e15"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("add-i"), 2, 1, 32],
+                [sym("add-i12"), 0, 28, 15],
+                [sym("add-i"), 0, 0, 1952],
+                [sym("cmp-r"), 2, 0],
+                [sym("bcond"), "cs", ".Lh"],
+                [sym("stp-off"), 1, 29, 2, 0],
+                [sym("mov-rr"), 0, 31],
+                [sym("adr-lbl"), 0, ".Lh"],
+                [sym("stp-off"), 0, 0, 2, 2],
+                [sym("str-x"), 2, 28, 208],
+                [sym("lbl"), ".Lh"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "catch record field store outside the verified catch-enter sequence"
         ]
     ]
 
@@ -3228,6 +3253,59 @@ def xav_a64_w6_pos_cases() -> list[Any]:
                 [sym("mov-rr"), 31, 16],
                 [sym("ldr-x"), 16, 9, 24],
                 [sym("br"), 16]
+            ])
+        ],
+        [
+            "a64-pos-w6-catch-enter-paired-5",
+            True,
+            xav_a64_dump("xfn_w6p19", [
+                [sym("lbl"), "xfn_w6p19"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 144],
+                [sym("stp-off"), 20, 19, 29, -3],
+                [sym("stp-off"), 22, 21, 29, -5],
+                [sym("stp-off"), 24, 23, 29, -7],
+                [sym("stur-x"), 25, 29, -72],
+                [sym("stp-d-off"), 9, 8, 29, -11],
+                [sym("stp-d-off"), 11, 10, 29, -13],
+                [sym("stp-d-off"), 13, 12, 29, -15],
+                [sym("stp-d-off"), 15, 14, 29, -17],
+                [sym("ldr-x"), 1, 28, 208],
+                [sym("cbz"), 1, ".Lz"],
+                [sym("add-i"), 2, 1, 32],
+                [sym("add-i12"), 0, 28, 15],
+                [sym("add-i"), 0, 0, 1952],
+                [sym("cmp-r"), 2, 0],
+                [sym("bcond"), "cs", "rt_err_catch_depth"],
+                [sym("b"), ".Lg"],
+                [sym("lbl"), ".Lz"],
+                [sym("add-i12"), 2, 28, 2],
+                [sym("add-i"), 2, 2, 512],
+                [sym("lbl"), ".Lg"],
+                [sym("stp-off"), 1, 29, 2, 0],
+                [sym("mov-rr"), 0, 31],
+                [sym("adr-lbl"), 16, ".Lh"],
+                [sym("stp-off"), 0, 16, 2, 2],
+                [sym("str-x"), 2, 28, 208],
+                [sym("bl"), "rt_b_car"],
+                [sym("ldr-x"), 16, 28, 208],
+                [sym("ldr-x"), 16, 16, 0],
+                [sym("str-x"), 16, 28, 208],
+                [sym("b"), ".Ld"],
+                [sym("lbl"), ".Lh"],
+                [sym("ldp-off"), 20, 19, 29, -3],
+                [sym("ldp-off"), 22, 21, 29, -5],
+                [sym("ldp-off"), 24, 23, 29, -7],
+                [sym("ldur-x"), 25, 29, -72],
+                [sym("ldp-d-off"), 9, 8, 29, -11],
+                [sym("ldp-d-off"), 11, 10, 29, -13],
+                [sym("ldp-d-off"), 13, 12, 29, -15],
+                [sym("ldp-d-off"), 15, 14, 29, -17],
+                [sym("lbl"), ".Ld"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
             ])
         ],
         [
