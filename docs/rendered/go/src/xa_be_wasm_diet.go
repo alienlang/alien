@@ -4153,7 +4153,7 @@ func xaBeWasmRootInsts(insts any, i any, n any, dm any, acc any) any {
 					return a0
 				}
 			} else if alEqual(op, "l.alloc") {
-				return alCons("rt_alloc_slow", alCons("rt_alloc", alCons("rt_gc_run", a0)))
+				return alCons("rt_cons_slow", alCons("rt_alloc_slow", alCons("rt_alloc", alCons("rt_gc_run", a0))))
 			} else if alEqual(op, "l.alloc.fill") {
 				return alCons("rt_alloc_slow", alCons("rt_alloc", alCons("rt_gc_run", alCons("rt_wasm_alloc_fill", alCons("rt_rem_slot", a0)))))
 			} else if alEqual(op, "l.store.wb") {
@@ -4185,9 +4185,9 @@ func xaBeWasmRootInsts(insts any, i any, n any, dm any, acc any) any {
 				return alCons("rt_fma_soft_f64", alCons("rt_fma_soft_f32", a0))
 			} else if (alEqual(op, "l.fmsub") || alEqual(op, "v.fmsub")) {
 				return alCons("rt_fmsub_soft_f64", alCons("rt_fmsub_soft_f32", a0))
-			} else if alEqual(op, "l.f16.to.f32") {
+			} else if (alEqual(op, "l.f16.widen") || alEqual(op, "v.f16.widen")) {
 				return alCons("rt_f16_to_f32", a0)
-			} else if alEqual(op, "l.f32.to.f16") {
+			} else if (alEqual(op, "l.f16.narrow") || alEqual(op, "v.f16.narrow")) {
 				return alCons("rt_f32_to_f16", a0)
 			} else {
 				return a0
