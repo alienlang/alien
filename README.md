@@ -596,7 +596,7 @@ export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 298 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 299 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU LLM & frontier FP4 inference (A100-80GB, full numerical parity):**
   - **1.03x-4.18x** faster Llama-3 1B/3B/8B than PyTorch `gpt-fast` across BF16, FP32, W8A16, and W4A16
