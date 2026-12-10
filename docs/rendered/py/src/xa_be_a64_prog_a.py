@@ -922,9 +922,7 @@ def xa_be_a64_tramp_start_ir_p3_opts(cli_main_p, dd_p):
             [sym("movz"), 1, 1, 0],
             [sym("bl"), "rt_intern_buf"],
             [sym("adr-lbl"), 16, "rt_val_t"],
-            [sym("str-x"), 0, 16, 0],
-            [sym("bl"), "xa_init_program"],
-            [sym("bl"), "rt_freeze_const_globals"]
+            [sym("str-x"), 0, 16, 0]
         ],
         xa_append_fast(
             (
@@ -969,6 +967,8 @@ def xa_be_a64_tramp_start_ir_p3_opts(cli_main_p, dd_p):
                 else None
             ),
             [
+                [sym("bl"), "xa_init_program"],
+                [sym("bl"), "rt_freeze_const_globals"],
                 [sym("adr-lbl"), 16, "rt_opt_sbworker"],
                 [sym("ldr-x"), 16, 16, 0],
                 [sym("cmp-i"), 16, 0],

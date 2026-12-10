@@ -3243,6 +3243,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "u8_set")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "beam_")) ||
       al_truthy(xa_air_rt_diet_has_sub_p(nm, "code_rows")) ||
+      al_truthy(xa_air_rt_diet_has_sub_p(nm, "pread_u8")) ||
+      al_truthy(xa_air_rt_diet_has_sub_p(nm, "mmap_read_u8")) ||
       al_equal(nm, "rt_b_f64_vec_mask_filter") ||
       al_equal(nm, "rt_b_i32_vec_mask_range") ||
       al_equal(nm, "rt_b_i64_vec_count_distinct_sel") ||

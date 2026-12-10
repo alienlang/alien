@@ -1000,9 +1000,7 @@ function xaBeA64TrampStartIrP3Opts(cliMainP: unknown, ddP: unknown): unknown {
       [sym("movz"), 1n, 1n, 0n],
       [sym("bl"), "rt_intern_buf"],
       [sym("adr-lbl"), 16n, "rt_val_t"],
-      [sym("str-x"), 0n, 16n, 0n],
-      [sym("bl"), "xa_init_program"],
-      [sym("bl"), "rt_freeze_const_globals"]
+      [sym("str-x"), 0n, 16n, 0n]
     ],
     xaAppendFast(
       (
@@ -1047,6 +1045,8 @@ function xaBeA64TrampStartIrP3Opts(cliMainP: unknown, ddP: unknown): unknown {
           : null
       ),
       [
+        [sym("bl"), "xa_init_program"],
+        [sym("bl"), "rt_freeze_const_globals"],
         [sym("adr-lbl"), 16n, "rt_opt_sbworker"],
         [sym("ldr-x"), 16n, 16n, 0n],
         [sym("cmp-i"), 16n, 0n],

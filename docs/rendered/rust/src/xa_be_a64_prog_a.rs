@@ -987,9 +987,7 @@ fn xa_be_a64_tramp_start_ir_p3_opts(cli_main_p: Val, dd_p: Val) -> Val {
             vec![sym("movz"), 1, 1, 0],
             vec![sym("bl"), "rt_intern_buf"],
             vec![sym("adr-lbl"), 16, "rt_val_t"],
-            vec![sym("str-x"), 0, 16, 0],
-            vec![sym("bl"), "xa_init_program"],
-            vec![sym("bl"), "rt_freeze_const_globals"]
+            vec![sym("str-x"), 0, 16, 0]
         ],
         xa_append_fast(
             if al_truthy(&(dd_p)) {
@@ -1034,6 +1032,8 @@ fn xa_be_a64_tramp_start_ir_p3_opts(cli_main_p: Val, dd_p: Val) -> Val {
                 None
             },
             vec![
+                vec![sym("bl"), "xa_init_program"],
+                vec![sym("bl"), "rt_freeze_const_globals"],
                 vec![sym("adr-lbl"), 16, "rt_opt_sbworker"],
                 vec![sym("ldr-x"), 16, 16, 0],
                 vec![sym("cmp-i"), 16, 0],
