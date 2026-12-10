@@ -159,10 +159,10 @@
                  (mr/extra-lines
                    (list (mr/elem-align-check (list "%rd1" "%rd5") (dt-align-mask dt))
                          (mr/elem-align-check (list "%rd2" "%rd3" "%rd4") 3)))
-                 (mr/map-ins
-                   (list (cat "shl.b64 %rd26, %rd28, " (if (fx= esz 4) "2" "1"))
-                         "shl.b64 %rd27, %rd28, 2"
-                         "shl.b64 %rd31, %rd29, 2"))
+                 (list
+                   (if (fx= esz 4)
+                     "  shl.b64 %rd26, %rd28, 2;\n  shl.b64 %rd27, %rd28, 2;\n  shl.b64 %rd31, %rd29, 2;\n  setp.eq.u64 %p29, %rd1, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd2, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd3, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd4, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd5, 0; @%p29 trap;\n  add.u64 %rd34, %rd1, %rd26; setp.lt.u64 %p29, %rd34, %rd1; @%p29 trap;\n  add.u64 %rd34, %rd2, %rd27; setp.lt.u64 %p29, %rd34, %rd2; @%p29 trap;\n  add.u64 %rd34, %rd3, %rd31; setp.lt.u64 %p29, %rd34, %rd3; @%p29 trap;\n  add.u64 %rd34, %rd4, %rd31; setp.lt.u64 %p29, %rd34, %rd4; @%p29 trap;\n  add.u64 %rd34, %rd5, %rd26; setp.lt.u64 %p29, %rd34, %rd5; @%p29 trap;"
+                     "  shl.b64 %rd26, %rd28, 1;\n  shl.b64 %rd27, %rd28, 2;\n  shl.b64 %rd31, %rd29, 2;\n  setp.eq.u64 %p29, %rd1, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd2, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd3, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd4, 0; @%p29 trap;\n  setp.eq.u64 %p29, %rd5, 0; @%p29 trap;\n  add.u64 %rd34, %rd1, %rd26; setp.lt.u64 %p29, %rd34, %rd1; @%p29 trap;\n  add.u64 %rd34, %rd2, %rd27; setp.lt.u64 %p29, %rd34, %rd2; @%p29 trap;\n  add.u64 %rd34, %rd3, %rd31; setp.lt.u64 %p29, %rd34, %rd3; @%p29 trap;\n  add.u64 %rd34, %rd4, %rd31; setp.lt.u64 %p29, %rd34, %rd4; @%p29 trap;\n  add.u64 %rd34, %rd5, %rd26; setp.lt.u64 %p29, %rd34, %rd5; @%p29 trap;"))
                  (emit-no-alias "%rd5" "%rd26" "%rd1" "%rd26")
                  (emit-no-alias "%rd5" "%rd26" "%rd2" "%rd27")
                  (emit-no-alias "%rd5" "%rd26" "%rd3" "%rd31")
@@ -216,13 +216,20 @@
   ;; Launch grid (B, 1, 1) for the fused ListNet kernel.
   (def listnet-ce-grid ((b i64)) -> (list i64) (list b 1 1))
 
+  ;; Emits .visible .entry header with .maxntid 256 and optional .maxnreg cap for listwise kernels.
+  (def- lw-head ((name str) (params (list str)) (smem i64) (maxreg i64)) -> (list str)
+    (let ((h (mr/head name params 256 smem)))
+      (if (fx> maxreg 0)
+        (cons (car h) (cons (car (cdr h)) (cons (cat ".maxnreg " (str maxreg)) (cdr (cdr h)))))
+        h)))
+
   ;; Emits complete PTX entry for fused ListNet masked softmax-CE forward + backward.
   (def- listnet-entry ((dt sym)) -> (list str)
     (let ((ps (list (cons 'ptr "scores") (cons 'ptr "labels") (cons 'ptr "slate_lens")
                     (cons 'ptr "losses") (cons 'ptr "d_scores")
                     (cons 'u32 "b_size") (cons 'u32 "slate_l") (cons 'u32 "scale_bits"))))
       (mr/cat-lines
-        (list (mr/head (listnet-ce-name dt) (mr/decl-params ps) 256 2048)
+        (list (lw-head (listnet-ce-name dt) (mr/decl-params ps) 2048 32)
               (mr/load-params ps 1 80)
               (lw-guard dt 4096 nil)
               ;; %r2 = b = ctaid.x, %r3 = tid.x, %r4 = b*L, %r1 = slate_lens[b]
@@ -264,12 +271,8 @@
                                 "add.u32 %r6, %r4, %r5"))
               (mr/ld-elem dt "%f0" "%rd1" "%r6")
               (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
-              (mr/map-ins (list "sub.rn.f32 %f2, %f0, %f18"
-                                "mul.rn.f32 %f3, %f2, 0f3FB8AA3B"
-                                "ex2.approx.f32 %f3, %f3"
-                                "add.rn.f32 %f20, %f20, %f3"
-                                "fma.rn.f32 %f21, %f1, %f2, %f21"
-                                "add.u32 %r5, %r5, 256" "bra L_LN_P2"))
+              (list
+                "  sub.rn.f32 %f2, %f0, %f18;\n  mul.rn.f32 %f3, %f2, 0f3FB8AA3B;\n  ex2.approx.f32 %f3, %f3;\n  add.rn.f32 %f20, %f20, %f3;\n  setp.neu.f32 %p10, %f1, 0f00000000;\n  @%p10 fma.rn.f32 %f21, %f1, %f2, %f21;\n  add.u32 %r5, %r5, 256;\n  bra L_LN_P2;")
               (list "L_LN_P2_RED:")
               (emit-smem-red2 "P2" "add.rn.f32")
               (mr/map-ins (list "setp.ne.u32 %p5, %r3, 0" "@%p5 bra L_LN_BCAST_Z"
@@ -400,45 +403,8 @@
                                 "mov.u32 %r9, 0"))
               ;; Branchless pairwise loop over j in [0, len)
               (list "L_LR_J:")
-              (mr/map-ins (list "setp.ge.u32 %p3, %r9, %r1" "@%p3 bra L_LR_STORE_ACT"
-                                "shl.b32 %r10, %r9, 2"
-                                "add.u32 %r10, %r94, %r10"
-                                "ld.shared.f32 %f2, [%r10]"      ;; s_j
-                                "ld.shared.f32 %f3, [%r10+1024]" ;; y_j
-                                "setp.gt.f32 %p4, %f1, %f3"      ;; yi > yj
-                                "setp.lt.f32 %p5, %f1, %f3"      ;; yi < yj
-                                "sub.rn.f32 %f4, %f1, %f3"
-                                "abs.f32 %f4, %f4"               ;; w = |yi - yj|
-                                "sub.rn.f32 %f5, %f0, %f2"       ;; si - sj
-                                "neg.f32 %f6, %f5"               ;; sj - si
-                                "selp.f32 %f5, %f5, %f6, %p4"    ;; s_hi - s_lo
-                                "mul.rn.f32 %f5, %f5, %f15"      ;; delta = sigma * (s_hi - s_lo)
-                                "abs.f32 %f6, %f5"               ;; |delta|
-                                "neg.f32 %f7, %f6"
-                                "mul.rn.f32 %f7, %f7, 0f3FB8AA3B"
-                                "ex2.approx.f32 %f7, %f7"        ;; e_m = exp(-|delta|)
-                                "add.rn.f32 %f8, %f7, 0f3F800000" ;; 1 + e_m
-                                "rcp.rn.f32 %f9, %f8"            ;; inv = 1 / (1 + e_m)
-                                "mul.rn.f32 %f10, %f7, %f9"      ;; e_m / (1 + e_m)
-                                "setp.ge.f32 %p6, %f5, 0f00000000"
-                                "selp.f32 %f10, %f10, %f9, %p6"  ;; sig(-delta) = 1 / (1 + exp(delta))
-                                ;; Loss contribution (only when yi > yj)
-                                "lg2.approx.f32 %f11, %f8"
-                                "mul.rn.f32 %f11, %f11, 0f3F317218"
-                                "neg.f32 %f12, %f5"
-                                "max.f32 %f12, %f12, 0f00000000"
-                                "add.rn.f32 %f11, %f12, %f11"
-                                "mul.rn.f32 %f11, %f4, %f11"
-                                "selp.f32 %f11, %f11, 0f00000000, %p4"
-                                "add.rn.f32 %f20, %f20, %f11"
-                                ;; Grad contribution: -w*sigma*sig(-delta) if yi>yj, +w*sigma*sig(-delta) if yi<yj
-                                "mul.rn.f32 %f13, %f4, %f15"
-                                "mul.rn.f32 %f13, %f13, %f10"
-                                "neg.f32 %f14, %f13"
-                                "selp.f32 %f12, %f13, 0f00000000, %p5"
-                                "selp.f32 %f12, %f14, %f12, %p4"
-                                "add.rn.f32 %f21, %f21, %f12"
-                                "add.u32 %r9, %r9, 1" "bra L_LR_J"))
+              (list
+                "  setp.ge.u32 %p3, %r9, %r1;\n  @%p3 bra L_LR_STORE_ACT;\n  shl.b32 %r10, %r9, 2;\n  add.u32 %r10, %r94, %r10;\n  ld.shared.f32 %f2, [%r10];\n  ld.shared.f32 %f3, [%r10+1024];\n  setp.gt.f32 %p4, %f1, %f3;\n  setp.lt.f32 %p5, %f1, %f3;\n  setp.nan.f32 %p8, %f1, %f3;\n  sub.rn.f32 %f4, %f1, %f3;\n  abs.f32 %f4, %f4;\n  sub.rn.f32 %f5, %f0, %f2;\n  neg.f32 %f6, %f5;\n  selp.f32 %f5, %f5, %f6, %p4;\n  mul.rn.f32 %f5, %f5, %f15;\n  abs.f32 %f6, %f5;\n  neg.f32 %f7, %f6;\n  mul.rn.f32 %f7, %f7, 0f3FB8AA3B;\n  ex2.approx.f32 %f7, %f7;\n  add.rn.f32 %f8, %f7, 0f3F800000;\n  rcp.rn.f32 %f9, %f8;\n  mul.rn.f32 %f10, %f7, %f9;\n  setp.ge.f32 %p6, %f5, 0f00000000;\n  selp.f32 %f10, %f10, %f9, %p6;\n  lg2.approx.f32 %f11, %f8;\n  mul.rn.f32 %f11, %f11, 0f3F317218;\n  neg.f32 %f12, %f5;\n  max.NaN.f32 %f12, %f12, 0f00000000;\n  add.rn.f32 %f11, %f12, %f11;\n  mul.rn.f32 %f11, %f4, %f11;\n  selp.f32 %f11, %f11, 0f00000000, %p4;\n  selp.f32 %f11, %f4, %f11, %p8;\n  add.rn.f32 %f20, %f20, %f11;\n  mul.rn.f32 %f13, %f4, %f10;\n  mul.rn.f32 %f13, %f13, %f15;\n  neg.f32 %f14, %f13;\n  selp.f32 %f12, %f13, 0f00000000, %p5;\n  selp.f32 %f12, %f14, %f12, %p4;\n  selp.f32 %f12, %f4, %f12, %p8;\n  add.rn.f32 %f21, %f21, %f12;\n  add.u32 %r9, %r9, 1;\n  bra L_LR_J;")
               (list "L_LR_STORE_ACT:")
               (mr/map-ins (list "mul.rn.f32 %f21, %f21, %f16"))
               (mr/st-elem dt "%rd5" "%r6" "%f21")
@@ -594,21 +560,38 @@
   ;; Pure CPU FP64 Forward + Analytic Backward + Finite-Difference References
   ;; ---------------------------------------------------------------------------
 
-  ;; Finds max score and sum of labels over slate [base, base + slen).
+  ;; True when x is a finite f64 value (neither NaN nor +/-Inf).
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Validates CPU reference dimensions, slice lengths, and finite non-negative scale.
+  (def- check-cpu-args! ((who str) (scores f64-vec) (labels f64-vec) (slens i64-vec)
+                         (b i64) (l i64) (scale f64)) -> bool
+    (if (and (fx>= b 1) (fx>= l 1)
+             (fx>= (len slens) b)
+             (fx<= b (fx/ (len scores) l))
+             (fx<= b (fx/ (len labels) l))
+             (finite-f64-p scale)
+             (not (f64< scale 0.0)))
+      t
+      (error (cat who ": invalid dims/slices/scale B=" (str b) " L=" (str l)))))
+
+  ;; Finds max score (NaN-propagating) and sum of labels over slate [base, base + slen).
   (def- ln-pass1-cpu ((scores f64-vec) (labels f64-vec) (base i64) (i i64) (slen i64)
                       (mx f64) (sy f64)) -> (pair f64 f64)
     (if (fx>= i slen) (cons mx sy)
       (let ((s (at scores (fx+ base i))) (y (at labels (fx+ base i))))
         (ln-pass1-cpu scores labels base (fx+ i 1) slen
-                      (if (or (fx= i 0) (f64> s mx)) s mx) (f64+ sy y)))))
+                      (if (or (fx= i 0) (f64> s mx)) s (if (f64= s s) mx s)) (f64+ sy y)))))
 
   ;; Computes Z = sum exp(s_i - m) and dot = sum y_i * (s_i - m) over [base, base + slen).
   (def- ln-pass2-cpu ((scores f64-vec) (labels f64-vec) (base i64) (i i64) (slen i64)
                       (mx f64) (z f64) (dot f64)) -> (pair f64 f64)
     (if (fx>= i slen) (cons z dot)
       (let* ((d (f64- (at scores (fx+ base i)) mx))
-             (y (at labels (fx+ base i))))
-        (ln-pass2-cpu scores labels base (fx+ i 1) slen mx (f64+ z (mp/exp d)) (f64+ dot (f64* y d))))))
+             (y (at labels (fx+ base i)))
+             (yd (if (f64= y 0.0) 0.0 (f64* y d))))
+        (ln-pass2-cpu scores labels base (fx+ i 1) slen mx (f64+ z (mp/exp d)) (f64+ dot yd)))))
 
   ;; Writes ListNet analytic gradients for one slate into ds.
   (def- ln-pass3-cpu ((scores f64-vec) (labels f64-vec) (ds f64-vec) (base i64) (i i64) (slen i64)
@@ -645,7 +628,8 @@
   ;; Pure CPU FP64 reference for ListNet masked softmax-CE returning (cons losses d_scores).
   (def listnet-ce-cpu-fp64-ref ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
                                 (b i64) (l i64) (scale f64)) -> (pair f64-vec f64-vec)
-    (ln-cpu-loop scores labels slate-lens b l scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0)))
+    (let ((_ok (check-cpu-args! "listnet-ce-cpu-fp64-ref" scores labels slate-lens b l scale)))
+      (ln-cpu-loop scores labels slate-lens b l scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0))))
 
   ;; Numerically stable FP64 logistic loss log(1 + exp(-delta)) and sigmoid(-delta).
   (def- lr-pair-math ((delta f64)) -> (pair f64 f64)
@@ -666,12 +650,14 @@
           ((f64> yi yj)
            (let* ((w (f64- yi yj)) (pm (lr-pair-math (f64* sigma (f64- si sj)))))
              (lr-item-j scores labels base si yi (fx+ j 1) slen sigma
-                        (f64+ lo (f64* w (car pm))) (f64- gr (f64* (f64* w sigma) (cdr pm))))))
+                        (f64+ lo (f64* w (car pm))) (f64- gr (f64* (f64* w (cdr pm)) sigma)))))
           ((f64< yi yj)
            (let* ((w (f64- yj yi)) (pm (lr-pair-math (f64* sigma (f64- sj si)))))
              (lr-item-j scores labels base si yi (fx+ j 1) slen sigma
-                        lo (f64+ gr (f64* (f64* w sigma) (cdr pm))))))
-          (t (lr-item-j scores labels base si yi (fx+ j 1) slen sigma lo gr))))))
+                        lo (f64+ gr (f64* (f64* w (cdr pm)) sigma)))))
+          ((f64= yi yj) (lr-item-j scores labels base si yi (fx+ j 1) slen sigma lo gr))
+          (t (let ((nan-d (f64- yi yj)))
+               (lr-item-j scores labels base si yi (fx+ j 1) slen sigma (f64+ lo nan-d) (f64+ gr nan-d))))))))
 
   ;; Outer i-loop for one LambdaRank slate, updating ds and returning total slate loss.
   (def- lr-slate-i ((scores f64-vec) (labels f64-vec) (ds f64-vec) (base i64) (i i64) (slen i64)
@@ -695,7 +681,10 @@
   ;; Pure CPU FP64 reference for LambdaRank pairwise loss returning (cons losses d_scores).
   (def lambdarank-cpu-fp64-ref ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
                                 (b i64) (l i64) (sigma f64) (scale f64)) -> (pair f64-vec f64-vec)
-    (lr-cpu-loop scores labels slate-lens b l sigma scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0)))
+    (let ((_ok (check-cpu-args! "lambdarank-cpu-fp64-ref" scores labels slate-lens b l scale))
+          (_sg (if (and (finite-f64-p sigma) (f64> sigma 0.0)) t
+                 (error "lambdarank-cpu-fp64-ref: sigma must be finite > 0"))))
+      (lr-cpu-loop scores labels slate-lens b l sigma scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0))))
 
   ;; Sums elements of v[i..n) scaled by scale.
   (def- scaled-sum ((v f64-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
