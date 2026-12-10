@@ -3282,6 +3282,134 @@ theorem p5_area_tap_count_bound (d n_src n_dst : Int)
       omega
 
 -- ===========================================================================
+-- P9-P11: VP8 macroblock grid, token partition stepping, and ANMF canvas rect
+-- ===========================================================================
+
+private theorem shl16_id (a : Int) (ha0 : 0 ≤ a) (ha1 : a < 17592186044416) :
+    aFxShlInt a 16 = a * 65536 := by
+  unfold aFxShlInt
+  rw [wrap_c 16]
+  have es : (Int.emod 16 64).toNat = 16 := by decide
+  rw [es]
+  dsimp only
+  have hm : Int.emod a aFxModVal = a := Int.emod_eq_of_lt ha0 (by unfold aFxModVal; omega)
+  rw [hm]
+  have hsh : Int.ofNat (a.toNat <<< 16) = a * 65536 := by
+    rw [Nat.shiftLeft_eq]
+    have h216 : (2 ^ 16 : Nat) = 65536 := by decide
+    rw [h216]
+    have hmul : Int.ofNat (a.toNat * 65536) = Int.ofNat a.toNat * Int.ofNat 65536 := rfl
+    have htn : Int.ofNat a.toNat = a := Int.toNat_of_nonneg ha0
+    rw [hmul, htn]; rfl
+  rw [hsh]
+  exact wrap_id (a * 65536) (by omega) (by omega)
+
+theorem p9_vp8_mb_dims_bounds (w h : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 16383) (hh0 : 1 ≤ h) (hh1 : h ≤ 16383) :
+    let p := media_geom_vp8_mb_dims_typed w h
+    let mb_w := p / 65536
+    let mb_h := p % 65536
+    p ≥ 0 ∧ mb_w = (w + 15) / 16 ∧ mb_h = (h + 15) / 16 ∧
+    w ≤ mb_w * 16 ∧ mb_w * 16 < w + 16 ∧
+    h ≤ mb_h * 16 ∧ mb_h * 16 < h + 16 ∧
+    (w + 1) / 2 ≤ mb_w * 8 ∧ (h + 1) / 2 ≤ mb_h * 8 ∧
+    384 * mb_w * mb_h ≤ 402653184 := by
+  dsimp only
+  unfold media_geom_vp8_mb_dims_typed
+  rw [wrap_id w (by omega) (by omega), wrap_id h (by omega) (by omega),
+      wrap_c 1, wrap_c 16383]
+  have hcond : ((((decide (w < 1) || decide (w > 16383)) || decide (h < 1)) || decide (h > 16383))) = false := by
+    have : ¬(w < 1) ∧ ¬(w > 16383) ∧ ¬(h < 1) ∧ ¬(h > 16383) := by omega
+    simp [this.1, this.2.1, this.2.2.1, this.2.2.2]
+  simp only [hcond, Bool.false_eq_true, dite_false]
+  have hw15 : aFxAddInt w 15 = w + 15 := add_id w 15 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hh15 : aFxAddInt h 15 = h + 15 := add_id h 15 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+  have hmbw : aFxShrInt (w + 15) 4 = (w + 15) / 16 := shr_id (w + 15) 4 16 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  have hmbh : aFxShrInt (h + 15) 4 = (h + 15) / 16 := shr_id (h + 15) 4 16 (by omega) (by omega) (by decide) (by decide) (by decide) (by decide)
+  have hsh : aFxShlInt ((w + 15) / 16) 16 = ((w + 15) / 16) * 65536 := shl16_id _ (by omega) (by omega)
+  have hadd : aFxAddInt (((w + 15) / 16) * 65536) ((h + 15) / 16) =
+      ((w + 15) / 16) * 65536 + (h + 15) / 16 :=
+    add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)
+  rw [hw15, hh15, hmbw, hmbh, hsh, hadd]
+  have hmw_b : 1 ≤ (w + 15) / 16 ∧ (w + 15) / 16 ≤ 1024 := by omega
+  have hmh_b : 1 ≤ (h + 15) / 16 ∧ (h + 15) / 16 ≤ 1024 := by omega
+  have hdiv : (((w + 15) / 16) * 65536 + (h + 15) / 16) / 65536 = (w + 15) / 16 := by omega
+  have hmod : (((w + 15) / 16) * 65536 + (h + 15) / 16) % 65536 = (h + 15) / 16 := by omega
+  rw [hdiv, hmod]
+  have hprod : ((w + 15) / 16) * ((h + 15) / 16) ≤ 1024 * 1024 :=
+    mul_le_prod (by omega) hmw_b.2 (by omega) hmh_b.2
+  have h384 : 384 * ((w + 15) / 16) * ((h + 15) / 16) ≤ 402653184 := by
+    have : 384 * ((w + 15) / 16) * ((h + 15) / 16) = 384 * (((w + 15) / 16) * ((h + 15) / 16)) := by
+      rw [Int.mul_assoc]
+    omega
+  refine ⟨by omega, rfl, rfl, by omega, by omega, by omega, by omega, by omega, by omega, h384⟩
+
+theorem p10_vp8_next_part_end_bounds (cur part_size payload_len : Int)
+    (hc0 : -1152921504606846976 ≤ cur) (hc1 : cur < 1152921504606846976)
+    (hp0 : -1152921504606846976 ≤ part_size) (hp1 : part_size < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload_len) (hl1 : payload_len < 1152921504606846976) :
+    let nxt := media_geom_vp8_next_part_end_typed cur part_size payload_len
+    nxt ≥ 0 → 0 ≤ cur ∧ cur ≤ nxt ∧ nxt ≤ payload_len ∧ payload_len ≤ 8589934592 ∧ nxt = cur + part_size := by
+  dsimp only
+  unfold media_geom_vp8_next_part_end_typed media_geom_max_byte_cap_typed
+  rw [wrap_id cur hc0 hc1, wrap_id part_size hp0 hp1, wrap_id payload_len hl0 hl1,
+      wrap_c 0, wrap_c 8589934592]
+  by_cases h1 : cur < 0
+  · simp [h1]
+  by_cases h2 : part_size < 0
+  · simp [h1, h2]
+  by_cases h3 : payload_len < 0
+  · simp [h1, h2, h3]
+  by_cases h4 : payload_len > 8589934592
+  · simp [h1, h2, h3, h4]
+  by_cases h5 : cur > payload_len
+  · simp [h1, h2, h3, h4, h5]
+  have hsub : aFxSubInt payload_len cur = payload_len - cur :=
+    sub_id payload_len cur hl0 hl1 hc0 hc1 (by omega) (by omega)
+  rw [hsub, wrap_id (payload_len - cur) (by omega) (by omega)]
+  by_cases h6 : part_size > payload_len - cur
+  · simp [h1, h2, h3, h4, h5, h6]
+  have hadd : aFxAddInt cur part_size = cur + part_size :=
+    add_id cur part_size hc0 hc1 hp0 hp1 (by omega) (by omega)
+  simp only [h1, h2, h3, h4, h5, h6, dite_false, decide_false, Bool.false_eq_true]
+  rw [hadd]
+  intro _
+  omega
+
+theorem p11_anmf_rect_in_canvas_bounds (x y fw fh cw ch dx dy : Int)
+    (hx0 : -1152921504606846976 ≤ x) (hx1 : x < 1152921504606846976)
+    (hy0 : -1152921504606846976 ≤ y) (hy1 : y < 1152921504606846976)
+    (hfw0 : -1152921504606846976 ≤ fw) (hfw1 : fw < 1152921504606846976)
+    (hfh0 : -1152921504606846976 ≤ fh) (hfh1 : fh < 1152921504606846976)
+    (hcw0 : -1152921504606846976 ≤ cw) (hcw1 : cw < 1152921504606846976)
+    (hch0 : -1152921504606846976 ≤ ch) (hch1 : ch < 1152921504606846976) :
+    media_geom_anmf_rect_in_canvas_p_typed x y fw fh cw ch = true →
+    0 ≤ x ∧ 0 ≤ y ∧ 1 ≤ fw ∧ 1 ≤ fh ∧ 1 ≤ cw ∧ cw ≤ 65535 ∧ 1 ≤ ch ∧ ch ≤ 65535 ∧
+    x + fw ≤ cw ∧ y + fh ≤ ch ∧
+    (0 ≤ dx → dx < fw → 0 ≤ dy → dy < fh →
+      0 ≤ ((y + dy) * cw + (x + dx)) * 4 ∧ ((y + dy) * cw + (x + dx)) * 4 + 3 < cw * ch * 4) := by
+  unfold media_geom_anmf_rect_in_canvas_p_typed
+  rw [wrap_id x hx0 hx1, wrap_id y hy0 hy1, wrap_id fw hfw0 hfw1, wrap_id fh hfh0 hfh1,
+      wrap_id cw hcw0 hcw1, wrap_id ch hch0 hch1, wrap_c 0, wrap_c 1, wrap_c 65535]
+  intro hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩
+  have hsubw : aFxSubInt cw fw = cw - fw := sub_id cw fw hcw0 hcw1 hfw0 hfw1 (by omega) (by omega)
+  have hsubh : aFxSubInt ch fh = ch - fh := sub_id ch fh hch0 hch1 hfh0 hfh1 (by omega) (by omega)
+  rw [hsubw, wrap_id (cw - fw) (by omega) (by omega)] at h11
+  rw [hsubh, wrap_id (ch - fh) (by omega) (by omega)] at h12
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+          by omega, by omega, ?_⟩
+  intro hdx0 hdx1 hdy0 hdy1
+  have hrow_lo : 0 ≤ (y + dy) * cw := Int.mul_nonneg (by omega) (by omega)
+  have hrow_hi : (y + dy) * cw + cw ≤ ch * cw := by
+    have h1' : (y + dy + 1) * cw ≤ ch * cw := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+    rw [Int.add_mul, Int.one_mul] at h1'
+    exact h1'
+  have hcomm : ch * cw = cw * ch := Int.mul_comm ch cw
+  omega
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -3325,5 +3453,8 @@ theorem p5_area_tap_count_bound (d n_src n_dst : Int)
 #print axioms p8_lut_identity_3d_exact
 #print axioms p8_lut_affine_within_one
 #print axioms p8_premul_u8_exact
+#print axioms p9_vp8_mb_dims_bounds
+#print axioms p10_vp8_next_part_end_bounds
+#print axioms p11_anmf_rect_in_canvas_bounds
 
 end MediaProofs

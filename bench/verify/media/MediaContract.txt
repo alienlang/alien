@@ -488,3 +488,34 @@ theorem p5_area_tap_count_bound (d n_src n_dst : Int)
     (hi0 : 0 ≤ d) (hi1 : d < n_dst) :
     media_geom_area_tap_end_typed d n_src n_dst - media_geom_area_tap_start_typed d n_src n_dst + 1 ≤
       (n_src + n_dst - 1) / n_dst + 1
+
+theorem p9_vp8_mb_dims_bounds (w h : Int)
+    (hw0 : 1 ≤ w) (hw1 : w ≤ 16383) (hh0 : 1 ≤ h) (hh1 : h ≤ 16383) :
+    let p := media_geom_vp8_mb_dims_typed w h
+    let mb_w := p / 65536
+    let mb_h := p % 65536
+    p ≥ 0 ∧ mb_w = (w + 15) / 16 ∧ mb_h = (h + 15) / 16 ∧
+    w ≤ mb_w * 16 ∧ mb_w * 16 < w + 16 ∧
+    h ≤ mb_h * 16 ∧ mb_h * 16 < h + 16 ∧
+    (w + 1) / 2 ≤ mb_w * 8 ∧ (h + 1) / 2 ≤ mb_h * 8 ∧
+    384 * mb_w * mb_h ≤ 402653184
+
+theorem p10_vp8_next_part_end_bounds (cur part_size payload_len : Int)
+    (hc0 : -1152921504606846976 ≤ cur) (hc1 : cur < 1152921504606846976)
+    (hp0 : -1152921504606846976 ≤ part_size) (hp1 : part_size < 1152921504606846976)
+    (hl0 : -1152921504606846976 ≤ payload_len) (hl1 : payload_len < 1152921504606846976) :
+    let nxt := media_geom_vp8_next_part_end_typed cur part_size payload_len
+    nxt ≥ 0 → 0 ≤ cur ∧ cur ≤ nxt ∧ nxt ≤ payload_len ∧ payload_len ≤ 8589934592 ∧ nxt = cur + part_size
+
+theorem p11_anmf_rect_in_canvas_bounds (x y fw fh cw ch dx dy : Int)
+    (hx0 : -1152921504606846976 ≤ x) (hx1 : x < 1152921504606846976)
+    (hy0 : -1152921504606846976 ≤ y) (hy1 : y < 1152921504606846976)
+    (hfw0 : -1152921504606846976 ≤ fw) (hfw1 : fw < 1152921504606846976)
+    (hfh0 : -1152921504606846976 ≤ fh) (hfh1 : fh < 1152921504606846976)
+    (hcw0 : -1152921504606846976 ≤ cw) (hcw1 : cw < 1152921504606846976)
+    (hch0 : -1152921504606846976 ≤ ch) (hch1 : ch < 1152921504606846976) :
+    media_geom_anmf_rect_in_canvas_p_typed x y fw fh cw ch = true →
+    0 ≤ x ∧ 0 ≤ y ∧ 1 ≤ fw ∧ 1 ≤ fh ∧ 1 ≤ cw ∧ cw ≤ 65535 ∧ 1 ≤ ch ∧ ch ≤ 65535 ∧
+    x + fw ≤ cw ∧ y + fh ≤ ch ∧
+    (0 ≤ dx → dx < fw → 0 ≤ dy → dy < fh →
+      0 ≤ ((y + dy) * cw + (x + dx)) * 4 ∧ ((y + dy) * cw + (x + dx)) * 4 + 3 < cw * ch * 4)
