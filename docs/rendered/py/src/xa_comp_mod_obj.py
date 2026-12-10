@@ -1603,7 +1603,15 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if al_truthy(uses_jit_p)
         else xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs)))), {}, None)
     )
-    extra_roots = xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, True, ir_refs, bclo_flbls)
+    eb_roots = (
+        xa_ffi_eb_rt_roots()
+        if (al_truthy(lib_p) and al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc)))
+        else None
+    )
+    extra_roots = xa_append_fast(
+        eb_roots,
+        xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, True, ir_refs, bclo_flbls)
+    )
     u_refs0 = (None if al_truthy(uses_jit_p) else xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None))
     ffi_fl = (cons(True, True) if al_truthy(uses_jit_p) else xa_obj_ffi_ty_flags(exps, exts, cbs))
     obj_alts = (
@@ -1962,7 +1970,15 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         if al_truthy(uses_jit_p)
         else xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs))), {}, None)
     )
-    extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
+    eb_roots = (
+        xa_ffi_eb_rt_roots()
+        if (al_truthy(lib_p) and al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc)))
+        else None
+    )
+    extra_roots = xa_append_fast(
+        eb_roots,
+        xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
+    )
     u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
     ffi_fl = (cons(True, True) if al_truthy(uses_jit_p) else xa_obj_ffi_ty_flags(exps, exts, cbs))
     obj_alts = (

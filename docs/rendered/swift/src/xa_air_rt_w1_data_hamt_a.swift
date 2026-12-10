@@ -227,7 +227,10 @@ private func xaAirRtW1dHamtPart01() -> Any? {
                     ["<", "i", "nslots"],
                     [
                         "let*",
-                        [["el", "val", ["loadx", "val", "op", "i", 8, 16]], ["ew", "i64", ["val->i64", "el"]]],
+                        [
+                            ["el", "val", ["loadx", "val", ["i64->ptr", ["-", ["val->i64", "hn"], 5]], "i", 8, 16]],
+                            ["ew", "i64", ["val->i64", "el"]]
+                        ],
                         [
                             "if",
                             ["==", ["and", "ew", 7], 1],
@@ -235,8 +238,10 @@ private func xaAirRtW1dHamtPart01() -> Any? {
                                 "let*",
                                 [
                                     ["ep", "ptr", ["i64->ptr", ["-", "ew", 1]]],
-                                    ["hk", "i64", ["call", "rt_w1d_hash_d", ["load", "val", "ep", 8], "d"]],
-                                    ["hv", "i64", ["call", "rt_w1d_hash_d", ["load", "val", "ep", 16], "d"]],
+                                    ["ek", "val", ["load", "val", "ep", 8]],
+                                    ["ev", "val", ["load", "val", "ep", 16]],
+                                    ["hk", "i64", ["call", "rt_w1d_hash_d", "ek", "d"]],
+                                    ["hv", "i64", ["call", "rt_w1d_hash_d", "ev", "d"]],
                                     ["p", "i64", ["*", ["xor", ["*", "hk", 1099511628211], "hv"], 1099511628211]]
                                 ],
                                 ["set!", "acc", ["+", "acc", "p"]]
@@ -529,8 +534,10 @@ private func xaAirRtW1dHashDPiece1() -> Any? {
                     "let*",
                     [
                         ["pp", "ptr", ["i64->ptr", ["-", "w", 1]]],
-                        ["h1", "i64", ["call", "rt_w1d_hash_d", ["load", "val", "pp", 8], ["-", "d", 1]]],
-                        ["h2", "i64", ["call", "rt_w1d_hash_d", ["load", "val", "pp", 16], ["-", "d", 1]]],
+                        ["a", "val", ["load", "val", "pp", 8]],
+                        ["b", "val", ["load", "val", "pp", 16]],
+                        ["h1", "i64", ["call", "rt_w1d_hash_d", "a", ["-", "d", 1]]],
+                        ["h2", "i64", ["call", "rt_w1d_hash_d", "b", ["-", "d", 1]]],
                         ["m", "i64", ["*", ["xor", "h1", -7046029254386353131], 1099511628211]]
                     ],
                     ["ret", ["*", ["xor", "h2", "m"], 1099511628211]]
@@ -633,7 +640,18 @@ private func xaAirRtW1dHashDPiece2() -> Any? {
                                 ["<", "i", "lim"],
                                 [
                                     "let",
-                                    [["eh", "i64", ["call", "rt_w1d_hash_d", ["loadx", "val", "op", "i", 8, 16], ["-", "d", 1]]]],
+                                    [
+                                        [
+                                            "eh",
+                                            "i64",
+                                            [
+                                                "call",
+                                                "rt_w1d_hash_d",
+                                                ["loadx", "val", ["i64->ptr", ["-", ["val->i64", "x"], 5]], "i", 8, 16],
+                                                ["-", "d", 1]
+                                            ]
+                                        ]
+                                    ],
                                     ["set!", "h", ["*", ["xor", "h", "eh"], 1099511628211]],
                                     ["set!", "i", ["+", "i", 1]]
                                 ]

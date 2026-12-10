@@ -1692,7 +1692,8 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
     }())
     let exactP = !(usesJitP != nil)
     let irRefs = (usesJitP != nil ? nil : xaObjX64IrsRtRefs((entryIr, (cbEnterIr, (expIr, (cbIr, uIrs)))), [:], nil))
-    let extraRoots = xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls)
+    let ebRoots = ((libP != nil && xaFfiTgtHasEbHostP(tgtDesc) != nil) ? xaFfiEbRtRoots() : nil)
+    let extraRoots = xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls))
     let uRefs0 = (usesJitP != nil ? nil : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil))
     let ffiFl = (usesJitP != nil ? (true, true) : xaObjFfiTyFlags(exps, exts, cbs))
     let objAlts = (usesJitP != nil ? nil : xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, ffiFl.0, ffiFl.1, cmod2))
@@ -2089,12 +2090,16 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
     }())
     let exactP = !(usesJitP != nil)
     let irRefs = (usesJitP != nil ? nil : xaObjA64IrsRtRefs((entryIr, (expIr, (cbIr, uIrs))), [:], nil))
-    let extraRoots = xaObjA64JitRoots(
-        usesJitP,
-        xaObjA64DarwinMainRoots(
-            appleP,
-            libP,
-            xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls)
+    let ebRoots = ((libP != nil && xaFfiTgtHasEbHostP(tgtDesc) != nil) ? xaFfiEbRtRoots() : nil)
+    let extraRoots = xaAppendFast(
+        ebRoots,
+        xaObjA64JitRoots(
+            usesJitP,
+            xaObjA64DarwinMainRoots(
+                appleP,
+                libP,
+                xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls)
+            )
         )
     )
     let uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil)
