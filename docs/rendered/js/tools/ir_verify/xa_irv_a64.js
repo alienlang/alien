@@ -192,6 +192,10 @@ function xavA64PrivOpP(op) {
     case sym("sysl"):
     case sym("at"):
     case sym("tlbi"):
+    case sym("tlbi-aside1is"):
+    case sym("tlbi-vae1is"):
+    case sym("msr-daifset"):
+    case sym("msr-daifclr"):
     case sym("paciasp"):
     case sym("autiasp"):
     case sym("pacibsp"):
@@ -1569,6 +1573,10 @@ function xavA64GprWriteMask(ins) {
     case sym("dc-civac"):
     case sym("dc-ivac"):
     case sym("ic-ivau"):
+    case sym("tlbi-aside1is"):
+    case sym("tlbi-vae1is"):
+    case sym("msr-daifset"):
+    case sym("msr-daifclr"):
     case sym("cmp-sp"):
     case sym("cmp-r-asr63"):
     case sym("cmp-r-lsl"):
@@ -1850,6 +1858,8 @@ function xavA64GprValReadMask(ins) {
     case sym("dc-civac"):
     case sym("dc-ivac"):
     case sym("ic-ivau"):
+    case sym("tlbi-aside1is"):
+    case sym("tlbi-vae1is"):
     {
       return xavA64RegBit(xavI1(ins), null);
     }
@@ -1880,6 +1890,8 @@ function xavA64GprValReadMask(ins) {
     case sym("movn"):
     case sym("cset"):
     case sym("mrs-sysreg"):
+    case sym("msr-daifset"):
+    case sym("msr-daifclr"):
     case sym("adr-lbl"):
     case sym("adr-ldr-x"):
     case sym("ldr-w"):

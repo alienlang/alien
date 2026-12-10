@@ -6,10 +6,15 @@
 ;;; examples/alien_os/unified_x64/virtio_gpu_input.aln, examples/alien_os/unified_x64/kernel_emit.aln,
 ;;; and examples/alien_os/unified_a64/a64_platform_leaves.aln.
 
-;; Combined Tier-1 leaf module: 56 Class (a) Capstone leaves + 1 Class (b) elf_hdr_check + 4 Class (c) A64 leaves.
+;; Combined Tier-1 leaf module: 60 Class (a) Capstone leaves + 1 Class (b) elf_hdr_check + 4 Class (c) A64 leaves.
 (def xa-a64-tier1-leaves-src ()
   (append (xa-capstone-mod-src)
           (list (car (xa-uk-elf-src)))
+          (xa-a64-platform-mod-src)))
+
+;; Production Tier-2 leaf module: 60 Class (a) Capstone leaves + 4 Class (c) A64 leaves (strictly excludes Class (b) elf_hdr_check).
+(def xa-a64-tier2-leaves-src ()
+  (append (xa-capstone-mod-src)
           (xa-a64-platform-mod-src)))
 
 ;; Emits one dispatch arm: if x23 == op then run body and branch to "vec_store".
@@ -158,6 +163,27 @@
     (movz 8 94 0)
     (svc 0)))
 
+;; Freestanding EL1 OOB trap stub (12 bytes): raises BRK #1 and halts in WFI loop (zero SVC).
+(def xa-a64-oob-freestanding-forms ()
+  '((lbl "rt_prim_oob")
+    (brk 1)
+    (lbl "rt_oob_halt")
+    (wfi)
+    (b "rt_oob_halt")))
+
+;; Emits AArch64 `.globl` / `.type %function` / `.set` / `.size` aliases into `a64_tier2_leaves` for Tier-2 linking.
+(def xa-a64-tier2-asm-syms (names lbls oob-va end-va acc)
+  (if (null names) acc
+    (let* ((name (car names))
+           (next-name (if (null (cdr names)) nil (cadr names)))
+           (va (xa-be-a64-lookup-lbl name lbls t))
+           (next-va (if (null next-name) end-va (xa-be-a64-lookup-lbl next-name lbls t)))
+           (rel (- va oob-va))
+           (fn-len (- next-va va)))
+      (xa-a64-tier2-asm-syms (cdr names) lbls oob-va end-va
+        (cat acc ".globl " name "\n.type " name ", %function\n.set " name ", a64_tier2_leaves+" (str rel)
+             "\n.size " name ", " (str fn-len) "\n")))))
+
 ;; Emits a 2-segment (RX code at 0x400000 + 2 MiB RW BSS at 0x500000) static Linux AArch64 ELF64 binary.
 (def xa-a64-emit-2seg-elf (nfs)
   (let* ((vbase 4194304)
@@ -210,8 +236,44 @@
         (xa-a64-check-provenance-loop (cdr names) elf-b elf-lbls ref-b ref-lbls mir-str vbase
           (cat acc name " " mir-hex " " obj-hex " " elf-hex " BYTE_EQ=" eq-flag "\n"))))))
 
-;; Compiles all 61 leaves for x86-64 and AArch64, dumps MIR for --strict-unpriv, emits a64_leaf_runner,
-;; x64_leaves.elf + x64_leaves.S, and verifies byte-for-byte AArch64 per-symbol provenance.
+;; Emits Tier-2 production AArch64 leaf set (64 Class (a)+(c) leaves, excluding Class (b) elf_hdr_check),
+;; freestanding a64_tier2_leaves.S, --strict-unpriv MIR dump, and byte-for-byte provenance receipt.
+(def xa-a64-emit-tier2 (work) !fs-rw
+  (let* ((t2-src (xa-a64-tier2-leaves-src))
+         (t2-rt (xa-air-rt-s-expand-mod t2-src))
+         (t2-names (xa-capstone-names t2-rt nil))
+         (t2-lm (xa-os-s-lower-and-verify t2-rt "aarch64"))
+         (t2-lbls (xa-os-s-build-labels t2-rt (map)))
+         (t2-lres (xa-be-a64-compile-mod-opts t2-lm t2-lbls (xa-cmod-new) nil t))
+         (t2-lirs (if (xa-air-err-p t2-lres) (error (cdr t2-lres)) (xa-be-a64-neon-cat-irs (nth 0 (cdr t2-lres)) nil)))
+         (oob-el1 (xa-a64-oob-freestanding-forms))
+         ;; Use distinct 32B-congruent _start prefix lengths (16 B vs 80 B; both leave rt_prim_oob 32B-aligned
+         ;; matching .balign 32 in a64_tier2_leaves.S) so every leaf label shifts by +64 B in t2-ref.
+         (t2-ref-stub '((lbl "_start") (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop)
+                        (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (nop) (ret)))
+         (t2-elf (xa-a64-emit-2seg-elf (xa-append-fast '((lbl "_start") (ret) (ret) (ret) (ret)) (xa-append-fast oob-el1 t2-lirs))))
+         (t2-ref (xa-a64-emit-2seg-elf (xa-append-fast t2-ref-stub (xa-append-fast oob-el1 t2-lirs))))
+         (oob-va (xa-be-a64-lookup-lbl "rt_prim_oob" (nth 1 t2-elf) t))
+         (oob-off (- oob-va 4194304))
+         (t2-sz (nth 2 t2-elf)))
+    (if (= t2-sz (nth 2 t2-ref)) (error "A64-T1b internal error: t2-elf and t2-ref must differ in prefix length"))
+    (xa-dump-air-a64-s-mir-to t2-src (cat work "/tier2_leaves.a64.airdump"))
+    (xa-write-elf-raw (cat work "/a64_tier2_leaves.elf") (cons t2-sz (nth 0 t2-elf)))
+    (xa-write-elf-raw (cat work "/a64_tier2_ref.elf") (cons (nth 2 t2-ref) (nth 0 t2-ref)))
+    (write-file (cat work "/a64_tier2_leaves.S")
+      (cat ".section .text,\"ax\",@progbits\n.balign 32\na64_tier2_leaves:\n"
+           ".incbin \"a64_tier2_leaves.elf\"," (str oob-off) "," (str (- t2-sz oob-off)) "\n"
+           (xa-a64-tier2-asm-syms t2-names (nth 1 t2-elf) oob-va (+ 4194304 t2-sz) "")
+           ".section .note.GNU-stack,\"\",@progbits\n"))
+    (write-file (cat work "/a64_tier2_provenance.txt")
+      (xa-a64-check-provenance-loop t2-names
+        (read-file (cat work "/a64_tier2_leaves.elf")) (nth 1 t2-elf)
+        (read-file (cat work "/a64_tier2_ref.elf")) (nth 1 t2-ref)
+        (read-file (cat work "/tier2_leaves.a64.airdump")) 4194304 ""))
+    "ok"))
+
+;; Compiles all 65 Tier-1 leaves (x86-64 + AArch64) and 64 Tier-2 leaves (excluding Class (b) elf_hdr_check),
+;; dumps MIR for --strict-unpriv, emits runners + Tier-2 object, and verifies byte-for-byte AArch64 provenance.
 (def xa-a64-emit-all (work) !fs-rw
   (let* ((leaf-src (xa-a64-tier1-leaves-src))
          (leaf-routines (xa-air-rt-s-expand-mod leaf-src))
@@ -250,4 +312,4 @@
         (cat ".section .text,\"ax\",@progbits\nx64_leaves:\n"
              ".incbin \"x64_leaves.elf\"," (str (- x64-base 4194304)) "," (str x64-size) "\n"
              ".section .note.GNU-stack,\"\",@progbits\n")))
-    "ok"))
+    (xa-a64-emit-tier2 work)))

@@ -120,20 +120,21 @@
 ;; Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
 (def xav-a64-d4a-priv-op-p (op) -> bool
   (case op
-    ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau) t)
+    ((mrs-sysreg msr-sysreg hvc smc wfi dc-cvac dc-civac dc-ivac ic-ivau
+      tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr) t)
     (else nil)))
 
-;; True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+;; True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
 (def- xav-a64-sysreg-readable-p ((enc i64)) -> bool
   (case enc
-    ((16389 16432 16944 17984 17986 17987 18011 18016 18018 18019 18020 18021 18022 18023
+    ((16389 16432 16640 16944 17984 17986 17987 18011 18016 18018 18019 18020 18021 18022 18023
       22816 22817 24320 24322 24344 24345 24346) t)
     (else nil)))
 
-;; True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+;; True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
 (def- xav-a64-sysreg-writable-p ((enc i64)) -> bool
   (case enc
-    ((16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
+    ((16640 16944 17985 17987 18009 18013 18014 18015 18017 18019 18020 18021 18022 18023
       24344 24345 24346) t)
     (else nil)))
 
@@ -171,6 +172,20 @@
         ((dc-cvac dc-civac dc-ivac ic-ivau)
          (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
            "" (cat fn-name "@" (str idx) ": invalid " (str op) " register operand")))
+        ((tlbi-aside1is tlbi-vae1is)
+         (cond
+           ((not (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins))))
+            (cat fn-name "@" (str idx) ": invalid " (str op) " register operand"))
+           ((fx= (xav-i1 ins) 28)
+            (cat fn-name "@" (str idx) ": forbidden " (str op) " from x28"))
+           (t "")))
+        ((msr-daifset msr-daifclr)
+         (cond
+           ((not (and (fx= n 2) (xav-a64-fx-p (xav-i1 ins)) (fx>= (xav-i1 ins) 0) (fx<= (xav-i1 ins) 15)))
+            (cat fn-name "@" (str idx) ": invalid " (str op) " immediate"))
+           ((not (fx= (xav-i1 ins) 2))
+            (cat fn-name "@" (str idx) ": disallowed " (str op) " immediate (only #2 IRQ mask allowed): " (str (xav-i1 ins))))
+           (t "")))
         (else (cat fn-name "@" (str idx) ": unknown D4a privileged opcode: " (str op)))))))
 
 ;; Scan one AArch64 MIR instruction list `insts` for D4a privileged/system opcodes in an unprivileged AIR-bound dump.
@@ -265,14 +280,18 @@
          ((or (eq op 'bl) (eq op 'blr)) (values "" 0))
          (t (values "" hp-rem)))))))
 
-;; Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-;; load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+;; Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+;; pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+;; then run `xav-a64-check-inst-policy`. "" or why.
 (def xav-a64-inst-policy-err ((ins list) (st vec) (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
                               (fn-name str) (idx i64) (t2-in-b i64)) -> str
   (let ((k (if (xav-a64-fp-load-op-p (car ins)) (xav-a64-link-load-kind ins st t2-in-b) 0)))
     (cond
       ((and strict-p (xav-a64-d4a-priv-op-p (car ins)))
        (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins))))
+      ((and (or (eq (car ins) 'msr-sysreg) (eq (car ins) 'tlbi-aside1is) (eq (car ins) 'tlbi-vae1is))
+            (or (xav-a64-tc-reg-p (xav-i1 ins) st) (xav-a64-unk-ptr-reg-p (xav-i1 ins) st)))
+       (cat fn-name "@" (str idx) ": forbidden " (str (car ins)) " from TC/unknown pointer x" (str (xav-i1 ins))))
       ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
       ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
       ((and (eq (car ins) 'bl) (not (equal (xav-a64-unwind-deliver-err (xav-i1 ins) st) "")))

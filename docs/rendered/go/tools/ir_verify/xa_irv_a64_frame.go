@@ -350,31 +350,31 @@ func xavA64FpLoadOpP(op any) bool {
 func xavA64D4aPrivOpP(op any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("mrs-sysreg"), alSym("msr-sysreg"), alSym("hvc"), alSym("smc"), alSym("wfi"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"):
+	case alSym("mrs-sysreg"), alSym("msr-sysreg"), alSym("hvc"), alSym("smc"), alSym("wfi"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"), alSym("tlbi-aside1is"), alSym("tlbi-vae1is"), alSym("msr-daifset"), alSym("msr-daifclr"):
 		return true
 	default:
 		return nil
 	}
 }
 
-// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
 // local
 func xavA64SysregReadableP(enc int64) bool {
 	__xar_case_k := enc
 	switch __xar_case_k {
-	case 16389, 16432, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
+	case 16389, 16432, 16640, 16944, 17984, 17986, 17987, 18011, 18016, 18018, 18019, 18020, 18021, 18022, 18023, 22816, 22817, 24320, 24322, 24344, 24345, 24346:
 		return true
 	default:
 		return nil
 	}
 }
 
-// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
 // local
 func xavA64SysregWritableP(enc int64) bool {
 	__xar_case_k := enc
 	switch __xar_case_k {
-	case 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
+	case 16640, 16944, 17985, 17987, 18009, 18013, 18014, 18015, 18017, 18019, 18020, 18021, 18022, 18023, 24344, 24345, 24346:
 		return true
 	default:
 		return nil
@@ -434,6 +434,22 @@ func xavA64ChkD4aOp(ins []any, fnName string, idx int64, strictP bool) string {
 				return ""
 			} else {
 				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " register operand")
+			}
+		case alSym("tlbi-aside1is"), alSym("tlbi-vae1is"):
+			if (!((n == 2) && alTruthy(xavA64Gpr30P(xavI1(ins))))) {
+				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " register operand")
+			} else if (xavI1(ins) == 28) {
+				return alCat(fnName, "@", alStr(idx), ": forbidden ", alStr(op), " from x28")
+			} else {
+				return ""
+			}
+		case alSym("msr-daifset"), alSym("msr-daifclr"):
+			if (!((n == 2) && alTruthy(xavA64FxP(xavI1(ins))) && (xavI1(ins) >= 0) && (xavI1(ins) <= 15))) {
+				return alCat(fnName, "@", alStr(idx), ": invalid ", alStr(op), " immediate")
+			} else if (!(xavI1(ins) == 2)) {
+				return alCat(fnName, "@", alStr(idx), ": disallowed ", alStr(op), " immediate (only #2 IRQ mask allowed): ", alStr(xavI1(ins)))
+			} else {
+				return ""
 			}
 		default:
 			return alCat(fnName, "@", alStr(idx), ": unknown D4a privileged opcode: ", alStr(op))
@@ -581,12 +597,18 @@ func xavA64CheckReservedWrites(ins []any, st []any, wmask int64, strictP bool, f
 	}
 }
 
-// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+// pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+// then run `xav-a64-check-inst-policy`. "" or why.
 func xavA64InstPolicyErr(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64, t2InB int64) string {
 	k := func() any { if alTruthy(xavA64FpLoadOpP(alHead(ins))) { return xavA64LinkLoadKind(ins, st, t2InB) }; return 0 }()
 	if (alTruthy(strictP) && alTruthy(xavA64D4aPrivOpP(alHead(ins)))) {
 		return alCat(fnName, "@", alStr(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", alStr(alHead(ins)))
+	} else if ((alEq(alHead(ins), alSym("msr-sysreg")) ||
+			alEq(alHead(ins), alSym("tlbi-aside1is")) ||
+			alEq(alHead(ins), alSym("tlbi-vae1is"))) &&
+		(alTruthy(xavA64TcRegP(xavI1(ins), st)) || alTruthy(xavA64UnkPtrRegP(xavI1(ins), st)))) {
+		return alCat(fnName, "@", alStr(idx), ": forbidden ", alStr(alHead(ins)), " from TC/unknown pointer x", alStr(xavI1(ins)))
 	} else if (k == 1) {
 		return alCat(fnName, "@", alStr(idx), ": saved frame link escapes into an FP/SIMD register")
 	} else if (k == 2) {
