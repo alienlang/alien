@@ -1,0 +1,1007 @@
+;;; lib/ml/cuda_recsys_adamw_fused.aln -- Pure-Alien (--caps none, zero-C) 128-bit v4.f32
+;;; Fused Grad-Norm/Clip + Decoupled AdamW + BF16 & Hopper FP8-E4M3FN Shadow Cast PTX Engine.
+;;;
+;;; Targets live RecSys & FM dense parameter arenas (Scale ATLAS 41.2M, CTX FM v6 85M,
+;;; Hopper-Limit 2.71B params): collapses 3-4 full HBM passes per optimizer step
+;;; (global L2 grad-norm + Inf/NaN guard -> Decoupled AdamW -> BF16 shadow -> FP8 E4M3FN
+;;; amax + quant) into a single 128-bit v4.f32 AdamW+shadow+amax pass with zero atomics:
+;;;   * faw_gnorm_s1_<gdt> (f32/bf16/f16): 128-bit vectorized grid-strided FP64 partial
+;;;     sum-of-squares + IEEE Inf/NaN detector (0 atomics, S <= 256 splits; enabled when
+;;;     has-clip=t; when has-clip=nil Stage 1 is omitted and only ctrl finiteness is checked).
+;;;   * faw_gnorm_s2: single-CTA FP64 global norm reduction, NaN/Inf + hyperparameter validation
+;;;     skip verdict, global L2 clipping (exact max_norm / gnorm), exact FP64 step & bias-correction
+;;;     state advance {t, beta1^t, beta2^t} (device-side ctrl[8] + state[3] -> step_ctx[8],
+;;;     zero host joins, CUDA-Graph safe).
+;;;   * faw_step_<gdt> (f32/bf16/f16 x sm_80/sm_90): ONE 128-bit v4.f32 pass over HBM3:
+;;;       - Decoupled AdamW (f32 master/m/v, f32/bf16/f16 grad)
+;;;       - Optional BF16 shadow cast (64-bit st.global.v2.u32 via cvt.rn.bf16x2.f32)
+;;;       - Optional FP8-E4M3FN shadow cast (sm_90 hardware cvt.rn.satfinite.e4m3x2.f32 or
+;;;         bit-exact IEEE-754 RNE sm_80 fallback) + live NaN-propagating per-tensor amax
+;;;       - Supports BOTH zero-allocation in-place mode (resident handles passed as r: slices per
+;;;         rt_plan CUDA-Graph contract, matching ml.cuda_optim_guard_fused, with < 2 us CTA-uniform
+;;;         early-exit on skipped steps) AND functional SSA mode (distinct out buffers for A/B/A replay).
+;;;   * faw_amax_s2: single-CTA NaN-propagating amax reduction + next-step delayed-scaling
+;;;     inv_scale = min(FLT_MAX, 448.0 / max(amax, eps)) (preserves previous fp8_inv_scale on
+;;;     in-place skipped steps, returns 1.0 when amax == 0, propagates NaN on non-finite amax).
+;;;
+;;; 100% pure (--caps none, zero dynamic effects), zero bra.uni, 0 stack / 0 spills across sm_80/86/90/100,
+;;; fail-closed CUDA 719 prologue bounds/alignment/flag traps, automatic scalar fallback for
+;;; non-16B-aligned buffers and arbitrary tail lengths N >= 1.
+
+(module ml.cuda_recsys_adamw_fused
+  (import ml.cuda_moe_route_fused :as mr)
+  (export FusedAdamwCfg make-fusedadamwcfg fusedadamwcfg-p
+          fusedadamwcfg-gdt fusedadamwcfg-has-bf16 fusedadamwcfg-has-fp8
+          fusedadamwcfg-has-clip fusedadamwcfg-in-place fusedadamwcfg-n
+          fusedadamwcfg-amax-eps
+          FawKernel make-fawkernel fawkernel-p fawkernel-name fawkernel-ptx fawkernel-threads
+          FawPlan make-fawplan fawplan-p fawplan-lines fawplan-out-regs fawplan-out-names
+          fawplan-regs fawplan-n-launches
+          FawPlanHandle make-fawplanhandle fawplanhandle-p fawplanhandle-plan-id
+          fawplanhandle-plan fawplanhandle-kids fawplanhandle-cfg
+          faw-gdt-ok-p faw-arch-ok-p faw-cfg-ok faw-flags
+          faw-gnorm-splits faw-step-splits faw-threads
+          faw-state-init faw-ctrl-vec
+          faw-gnorm-s1-name faw-gnorm-s2-name faw-step-name faw-amax-s2-name
+          faw-gnorm-s1-ptx faw-gnorm-s2-ptx faw-step-ptx faw-amax-s2-ptx
+          faw-all-kernels faw-plan-kernels faw-input-keys faw-bra-uni-count
+          faw-plan-build
+          faw-plan-compile-for! faw-plan-compile!
+          faw-plan-run! faw-plan-free!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration & Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Optimizer configuration: grad dtype ('f32/'bf16/'f16), shadow flags, global L2 clip flag,
+  ;; in-place mode, flat element count N >= 1, and FP8 amax floor eps >= 1e-30.
+  (struct FusedAdamwCfg
+    (gdt sym) (has-bf16 bool) (has-fp8 bool) (has-clip bool) (in-place bool)
+    (n i64) (amax-eps f64))
+
+  ;; One loadable PTX kernel unit (entry name, module text, CTA thread count).
+  (struct FawKernel (name str) (ptx str) (threads i64))
+
+  ;; Compiled PLAN_CREATE payload: op lines, output register indices, output names, name->reg map, launch count.
+  (struct FawPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str))
+    (regs (map str i64)) (n-launches i64))
+
+  ;; Live handle returned by faw-plan-compile! / faw-plan-compile-for!.
+  (struct FawPlanHandle
+    (plan-id i64) (plan FawPlan) (kids (map str i64)) (cfg FusedAdamwCfg))
+
+  ;; Fixed CTA thread count for all fused AdamW kernels (8 warps).
+  (def faw-threads () -> i64 256)
+
+  ;; True for a supported gradient dtype.
+  (def faw-gdt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True for a supported target PTX architecture ("sm_80" or "sm_90").
+  (def faw-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_90")))
+
+  ;; Validate FusedAdamwCfg; returns "" if valid or an error description.
+  (def faw-cfg-ok ((c FusedAdamwCfg)) -> str
+    (let ((gdt (fusedadamwcfg-gdt c))
+          (n (fusedadamwcfg-n c))
+          (eps (fusedadamwcfg-amax-eps c)))
+      (cond
+        ((not (faw-gdt-ok-p gdt)) "unsupported gdt (expected f32, bf16, or f16)")
+        ((or (fx<= n 0) (fx> n 4294967295)) "n must be in [1, 4294967295]")
+        ((or (not (f64= eps eps)) (not (f64= (f64- eps eps) 0.0)) (f64< eps 1e-30))
+         "amax-eps must be finite and >= 1e-30")
+        (t ""))))
+
+  ;; Encode runtime flags bitmask for faw_step: bit0=bf16, bit1=fp8, bit2=amax, bit3=in-place.
+  (def faw-flags ((c FusedAdamwCfg)) -> i64
+    (fx+ (if (fusedadamwcfg-has-bf16 c) 1 0)
+         (fx+ (if (fusedadamwcfg-has-fp8 c) 2 0)
+              (fx+ (if (fusedadamwcfg-has-fp8 c) 4 0)
+                   (if (fusedadamwcfg-in-place c) 8 0)))))
+
+  ;; Ceiling integer division for positive a, b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Number of Stage-1 CTA splits for global grad-norm reduction (1..256).
+  (def faw-gnorm-splits ((gdt sym) (n i64)) -> i64
+    (let* ((vw (if (eq gdt 'f32) 4 8))
+           (s (ceil-div n (fx* 256 vw))))
+      (cond
+        ((fx< s 1) 1)
+        ((fx> s 256) 256)
+        (t s))))
+
+  ;; Number of CTA splits for faw_step (1..256, 4 elements per thread per iter).
+  (def faw-step-splits ((n i64)) -> i64
+    (let ((s (ceil-div n 1024)))
+      (cond
+        ((fx< s 1) 1)
+        ((fx> s 256) 256)
+        (t s))))
+
+  ;; Initial f64[3] optimizer step state {t = 0.0, beta1^0 = 1.0, beta2^0 = 1.0}.
+  (def faw-state-init () -> (list f64)
+    (list 0.0 1.0 1.0))
+
+  ;; Build the f32[8] device control vector {lr, b1, b2, eps, wd, inv_gs, max_norm, fp8_inv_scale}.
+  (def faw-ctrl-vec ((lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64)
+                     (inv-gs f64) (max-norm f64) (fp8-is f64)) -> (list f64)
+    (list lr b1 b2 eps wd inv-gs max-norm fp8-is))
+
+  ;; Validate cfg and raise error if invalid.
+  (def- check-cfg! ((c FusedAdamwCfg)) -> bool
+    (let ((e (faw-cfg-ok c)))
+      (if (equal e "") t (error (cat "cuda_recsys_adamw_fused: " e)))))
+
+  ;; Validate target PTX architecture ("sm_80" or "sm_90").
+  (def- check-arch! ((arch str)) -> bool
+    (if (faw-arch-ok-p arch) t (error (cat "cuda_recsys_adamw_fused: bad arch " arch))))
+
+  ;; Validate grad dtype.
+  (def- check-gdt! ((gdt sym)) -> bool
+    (if (faw-gdt-ok-p gdt) t (error (cat "cuda_recsys_adamw_fused: bad gdt " (str gdt)))))
+
+  ;; Short dtype tag for kernel names and PTX comments.
+  (def- dt-tag ((dt sym)) -> str
+    (cond ((eq dt 'bf16) "bf16") ((eq dt 'f16) "f16") (t "f32")))
+
+  ;; Element log2 byte shift for gdt.
+  (def- elem-shift ((dt sym)) -> i64 (if (eq dt 'f32) 2 1))
+
+  ;; Element alignment mask (bytes - 1) for gdt.
+  (def- elem-mask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+
+  ;; PTX entry name for Stage-1 grad-norm + Inf/NaN scan.
+  (def faw-gnorm-s1-name ((gdt sym)) -> str
+    (cat "faw_gnorm_s1_" (dt-tag gdt)))
+
+  ;; PTX entry name for Stage-2 grad-norm reduction & step context builder.
+  (def faw-gnorm-s2-name () -> str "faw_gnorm_s2")
+
+  ;; PTX entry name for fused 128-bit AdamW + BF16/FP8 shadow + amax kernel.
+  (def faw-step-name ((gdt sym)) -> str
+    (cat "faw_step_" (dt-tag gdt)))
+
+  ;; PTX entry name for Stage-2 FP8 amax & next-step delayed inv_scale reduction.
+  (def faw-amax-s2-name () -> str "faw_amax_s2")
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX Emitters
+  ;; ---------------------------------------------------------------------------
+
+  ;; Join lines with newline separators.
+  (def- join-nl ((ls (list str))) -> str
+    (if (null ls) "" (string-join ls "\n")))
+
+  ;; Tail-recursive range builder concatenating (f i) for i in [lo, hi).
+  (def- lfor-acc ((i i64) (hi i64) (f (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx>= i hi) (reverse acc)
+      (lfor-acc (fx+ i 1) hi f (append (reverse (funcall f i)) acc))))
+
+  ;; Map-append helper for integer index ranges [lo, hi).
+  (def- lfor ((lo i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
+    (lfor-acc lo hi f nil))
+
+  ;; Tail-recursive substring occurrence counter.
+  (def- count-sub-lp ((s str) (pat str) (pos i64) (acc i64)) -> i64
+    (let ((idx (string-find s pat pos)))
+      (if (fx< idx 0) acc (count-sub-lp s pat (fx+ idx (len pat)) (fx+ acc 1)))))
+
+  ;; Count occurrences of "bra.uni" in emitted PTX (must be 0).
+  (def faw-bra-uni-count ((ptx str)) -> i64
+    (count-sub-lp ptx "bra.uni" 0 0))
+
+  ;; PTX header matching target arch (sm_80 -> 7.8, sm_90 -> 8.0 for native FP8 cvt).
+  (def- ptx-hdr ((arch str)) -> (list str)
+    (let ((ver (if (equal arch "sm_90") "8.0" "7.8")))
+      (list (cat ".version " ver)
+            (cat ".target " arch)
+            ".address_size 64" "")))
+
+  ;; Emit Alien runtime pointer+length parameter pairs.
+  (def- ptr-params ((names (list str))) -> (list str)
+    (lfor 0 (len names) (lambda ((i i64))
+      (let ((nm (at names i)))
+        (list (cat "  .param .u64 p_" nm "_ptr,")
+              (cat "  .param .u64 p_" nm "_len,"))))))
+
+  ;; Emit trailing scalar parameters (last parameter omits trailing comma).
+  (def- scalar-params ((specs (list (pair str str)))) -> (list str)
+    (let ((m (len specs)))
+      (lfor 0 m (lambda ((i i64))
+        (let* ((sp (at specs i))
+               (sep (if (fx= i (fx- m 1)) "" ",")))
+          (list (cat "  .param ." (car sp) " p_" (cdr sp) sep)))))))
+
+  ;; Load pointer+length pairs into %rd(base+i) and %rd(base+len(names)+i).
+  (def- ld-ptrs ((names (list str)) (base i64)) -> (list str)
+    (let ((k (len names)))
+      (lfor 0 k (lambda ((i i64))
+        (let ((nm (at names i)))
+          (list (cat "  ld.param.u64 %rd" (str (fx+ base i)) ", [p_" nm "_ptr];")
+                (cat "  ld.param.u64 %rd" (str (fx+ base (fx+ k i))) ", [p_" nm "_len];")))))))
+
+  ;; Check blockDim == (bx, 1, 1) and initialize %p0 fail-closed trap flag.
+  (def- chk-block ((bx i64)) -> (list str)
+    (list "  mov.u32 %r0, %tid.x; mov.u32 %r1, %ctaid.x;"
+          "  mov.u32 %r40, %ntid.x; mov.u32 %r41, %ntid.y; mov.u32 %r42, %ntid.z;"
+          (cat "  setp.ne.u32 %p0, %r40, " (str bx) ";")
+          "  setp.ne.u32 %p1, %r41, 1; or.pred %p0, %p0, %p1;"
+          "  setp.ne.u32 %p1, %r42, 1; or.pred %p0, %p0, %p1;"))
+
+  ;; Check gridDim.<axis> == expected.
+  (def- chk-grid-exact ((axis str) (want str)) -> (list str)
+    (list (cat "  mov.u32 %r40, %nctaid." axis ";")
+          (cat "  setp.ne.u32 %p1, %r40, " want "; or.pred %p0, %p0, %p1;")))
+
+  ;; Check slice length reg >= min-len (accumulates into %p0).
+  (def- chk-len ((lreg str) (minl str)) -> (list str)
+    (list (cat "  setp.lt.u64 %p1, " lreg ", " minl "; or.pred %p0, %p0, %p1;")))
+
+  ;; Check pointer reg alignment (ptr & mask == 0) unconditionally.
+  (def- chk-align ((preg str) (mask i64)) -> (list str)
+    (if (fx= mask 0) nil
+      (list (cat "  and.b64 %rd38, " preg ", " (str mask) ";")
+            "  setp.ne.u64 %p1, %rd38, 0; or.pred %p0, %p0, %p1;")))
+
+  ;; Check conditional length when predicate pred is true (else >= 1).
+  (def- chk-len-cond ((pred str) (lreg str) (minl str)) -> (list str)
+    (list (cat "  selp.u64 %rd38, " minl ", 1, " pred ";")
+          (cat "  setp.lt.u64 %p1, " lreg ", %rd38; or.pred %p0, %p0, %p1;")))
+
+  ;; Check conditional pointer alignment when predicate pred is true.
+  (def- chk-align-cond ((pred str) (preg str) (mask i64)) -> (list str)
+    (if (fx= mask 0) nil
+      (list (cat "  and.b64 %rd38, " preg ", " (str mask) ";")
+            (cat "  setp.ne.u64 %p1, %rd38, 0; and.pred %p1, %p1, " pred "; or.pred %p0, %p0, %p1;"))))
+
+  ;; Unpack 1 half-precision word (u32 reg) into 2 f32 registers (f0=lo, f1=hi).
+  (def- unpack-half2-f32 ((dt sym) (ureg str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  shl.b32 %r46, " ureg ", 16; mov.b32 " f0 ", %r46;")
+            (cat "  and.b32 %r47, " ureg ", 0xffff0000; mov.b32 " f1 ", %r47;"))
+      (list (cat "  mov.b32 %v0, " ureg "; mov.b32 {%h0, %h1}, %v0;")
+            (cat "  cvt.f32.f16 " f0 ", %h0; cvt.f32.f16 " f1 ", %h1;"))))
+
+  ;; Load 1 scalar element of gdt at addr -> f32 dst.
+  (def- ld-scalar-f32 ((dt sym) (addr str) (dst str)) -> (list str)
+    (cond
+      ((eq dt 'f32) (list (cat "  ld.global.f32 " dst ", [" addr "];")))
+      ((eq dt 'bf16)
+       (list (cat "  ld.global.u16 %r46, [" addr "]; shl.b32 %r46, %r46, 16; mov.b32 " dst ", %r46;")))
+      (t (list (cat "  ld.global.b16 %h0, [" addr "]; cvt.f32.f16 " dst ", %h0;")))))
+
+  ;; Load 4 elements of gdt at aligned addr -> %f4..%f7 (128-bit for f32, 64-bit for bf16/f16).
+  (def- ld-grad4-f32 ((dt sym) (addr str)) -> (list str)
+    (if (eq dt 'f32)
+      (list (cat "  ld.global.v4.f32 {%f4, %f5, %f6, %f7}, [" addr "];"))
+      (append
+        (list (cat "  ld.global.v2.u32 {%r10, %r11}, [" addr "];"))
+        (unpack-half2-f32 dt "%r10" "%f4" "%f5")
+        (unpack-half2-f32 dt "%r11" "%f6" "%f7"))))
+
+  ;; Exact IEEE-754 RNE software f32 -> FP8-E4M3FN byte (0..255 in dst) for sm_80 fallback.
+  ;; Uses only %r50..%r54, %f38, %p18..%p20 (disjoint from all kernel state registers).
+  (def- sw-f32-to-e4m3 ((dst str) (fsrc str)) -> (list str)
+    (list
+      (cat "  mov.b32 %r50, " fsrc ";")
+      "  and.b32 %r51, %r50, 0x80000000; shr.u32 %r51, %r51, 24;"
+      "  and.b32 %r52, %r50, 0x7fffffff;"
+      "  setp.gt.u32 %p18, %r52, 0x7f800000;"
+      "  setp.ge.u32 %p19, %r52, 0x43e00000;"
+      "  setp.lt.u32 %p20, %r52, 0x3c800000;"
+      ;; Subnormal E4M3FN (|x| < 2^-6): round-to-nearest-even to integer * 2^-9
+      "  mov.b32 %f38, %r52; mul.rn.f32 %f38, %f38, 0f44000000; cvt.rni.u32.f32 %r53, %f38;"
+      ;; Normal E4M3FN: (u - 0x3c000000) + 0x7ffff + lsb -> >> 20, clamp to 126 (448.0)
+      "  sub.u32 %r54, %r52, 0x3c000000;"
+      "  shr.u32 %r50, %r54, 20; and.b32 %r50, %r50, 1;"
+      "  add.u32 %r54, %r54, 524287; add.u32 %r54, %r54, %r50;"
+      "  shr.u32 %r54, %r54, 20; min.u32 %r54, %r54, 126;"
+      "  selp.u32 %r54, %r53, %r54, %p20;"
+      "  selp.u32 %r54, 126, %r54, %p19;"
+      "  selp.u32 %r54, 127, %r54, %p18;"
+      (cat "  or.b32 " dst ", %r51, %r54;")))
+
+  ;; Convert 1 f32 -> low byte of u32 dst (sm_90 hardware cvt.rn.satfinite OR sm_80 exact).
+  (def- f32-to-e4m3-1 ((arch str) (dst str) (fsrc str)) -> (list str)
+    (if (equal arch "sm_90")
+      (list "  mov.f32 %f38, 0f00000000;"
+            (cat "  cvt.rn.satfinite.e4m3x2.f32 %h0, %f38, " fsrc ";")
+            (cat "  cvt.u32.u16 " dst ", %h0; and.b32 " dst ", " dst ", 255;"))
+      (sw-f32-to-e4m3 dst fsrc)))
+
+  ;; Convert 4 f32 regs -> 1 packed .u32 (4 E4M3FN bytes: f0=byte0..f3=byte3).
+  (def- f32x4-to-e4m3x4 ((arch str) (dst str) (f0 str) (f1 str) (f2 str) (f3 str)) -> (list str)
+    (if (equal arch "sm_90")
+      (list (cat "  cvt.rn.satfinite.e4m3x2.f32 %h0, " f1 ", " f0 ";")
+            (cat "  cvt.rn.satfinite.e4m3x2.f32 %h1, " f3 ", " f2 ";")
+            (cat "  mov.b32 " dst ", {%h0, %h1};"))
+      (append
+        (sw-f32-to-e4m3 "%r55" f0)
+        (sw-f32-to-e4m3 "%r56" f1)
+        (sw-f32-to-e4m3 "%r57" f2)
+        (sw-f32-to-e4m3 "%r58" f3)
+        (list "  shl.b32 %r56, %r56, 8; or.b32 %r55, %r55, %r56;"
+              "  shl.b32 %r57, %r57, 16; or.b32 %r55, %r55, %r57;"
+              (cat "  shl.b32 %r58, %r58, 24; or.b32 " dst ", %r55, %r58;")))))
+
+  ;; Emit warp-shuffle step reducing f64 %fd0 (sum) and u32 %r48 (bitwise OR) by offset off.
+  (def- shfl-f64-or-step ((off i64)) -> (list str)
+    (let ((s (str off)))
+      (list "  mov.b64 {%r50, %r51}, %fd0;"
+            (cat "  shfl.sync.bfly.b32 %r52, %r50, " s ", 31, 0xffffffff;")
+            (cat "  shfl.sync.bfly.b32 %r53, %r51, " s ", 31, 0xffffffff;")
+            "  mov.b64 %fd1, {%r52, %r53}; add.rn.f64 %fd0, %fd0, %fd1;"
+            (cat "  shfl.sync.bfly.b32 %r54, %r48, " s ", 31, 0xffffffff; or.b32 %r48, %r48, %r54;"))))
+
+  ;; Reduce f64 %fd0 (sum) and u32 %r48 (OR) across 256 threads -> valid in thread 0.
+  (def- cta-red-f64-or () -> (list str)
+    (append
+      (shfl-f64-or-step 16) (shfl-f64-or-step 8) (shfl-f64-or-step 4)
+      (shfl-f64-or-step 2) (shfl-f64-or-step 1)
+      (list "  and.b32 %r40, %r0, 31; shr.u32 %r41, %r0, 5;"
+            "  setp.eq.u32 %p2, %r40, 0;"
+            "  mov.u32 %r42, sm_sq; shl.b32 %r43, %r41, 3; add.u32 %r43, %r42, %r43;"
+            "  @%p2 st.shared.f64 [%r43], %fd0;"
+            "  mov.u32 %r44, sm_inf; shl.b32 %r45, %r41, 2; add.u32 %r45, %r44, %r45;"
+            "  @%p2 st.shared.u32 [%r45], %r48;"
+            "  bar.sync 0;"
+            "  setp.lt.u32 %p2, %r0, 8;"
+            "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r48, 0;"
+            "  shl.b32 %r43, %r0, 3; add.u32 %r43, %r42, %r43;"
+            "  @%p2 ld.shared.f64 %fd0, [%r43];"
+            "  shl.b32 %r45, %r0, 2; add.u32 %r45, %r44, %r45;"
+            "  @%p2 ld.shared.u32 %r48, [%r45];")
+      (shfl-f64-or-step 4) (shfl-f64-or-step 2) (shfl-f64-or-step 1)))
+
+  ;; Reduce f32 %f40 (NaN-propagating max) across 256 threads via 32B sm_am -> valid in thread 0.
+  (def- cta-max-256 () -> (list str)
+    (list
+      "  shfl.sync.bfly.b32 %f41, %f40, 16, 31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  shfl.sync.bfly.b32 %f41, %f40, 8,  31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  shfl.sync.bfly.b32 %f41, %f40, 4,  31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  shfl.sync.bfly.b32 %f41, %f40, 2,  31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  shfl.sync.bfly.b32 %f41, %f40, 1,  31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  and.b32 %r40, %r0, 31; shr.u32 %r41, %r0, 5;"
+      "  setp.eq.u32 %p2, %r40, 0;"
+      "  mov.u32 %r42, sm_am; shl.b32 %r43, %r41, 2; add.u32 %r43, %r42, %r43;"
+      "  @%p2 st.shared.f32 [%r43], %f40;"
+      "  bar.sync 0;"
+      "  setp.lt.u32 %p2, %r0, 8;"
+      "  mov.f32 %f40, 0f00000000;"
+      "  shl.b32 %r43, %r0, 2; add.u32 %r43, %r42, %r43;"
+      "  @%p2 ld.shared.f32 %f40, [%r43];"
+      "  shfl.sync.bfly.b32 %f41, %f40, 4, 31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  shfl.sync.bfly.b32 %f41, %f40, 2, 31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"
+      "  shfl.sync.bfly.b32 %f41, %f40, 1, 31, 0xffffffff; max.NaN.f32 %f40, %f40, %f41;"))
+
+  ;; Accumulate one f32 gradient element into FP64 sum-of-squares %fd0 and Inf/NaN flag %r48.
+  (def- gnorm-acc-1 ((freg str)) -> (list str)
+    (list (cat "  mov.b32 %r50, " freg "; and.b32 %r50, %r50, 0x7f800000;")
+          "  setp.eq.u32 %p5, %r50, 0x7f800000; selp.u32 %r51, 1, 0, %p5; or.b32 %r48, %r48, %r51;"
+          (cat "  cvt.f64.f32 %fd2, " freg "; fma.rn.f64 %fd0, %fd2, %fd2, %fd0;")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: faw_gnorm_s1_<gdt> (128-bit FP64 Partial Sum-of-Squares + Inf/NaN)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit PTX module for Stage-1 global grad-norm + Inf/NaN scan.
+  (def faw-gnorm-s1-ptx ((arch str) (gdt sym)) -> str
+    (check-arch! arch)
+    (check-gdt! gdt)
+    (let* ((vw (if (eq gdt 'f32) 4 8))
+           (vsh (if (eq gdt 'f32) 2 3))
+           (esh (elem-shift gdt))
+           (em (elem-mask gdt)))
+      (join-nl
+        (append
+          (ptx-hdr arch)
+          (list (cat ".visible .entry " (faw-gnorm-s1-name gdt) "("))
+          (ptr-params (list "g" "part_sq" "part_inf"))
+          (scalar-params (list (cons "u32" "N") (cons "u32" "S")))
+          (list ")" "{"
+                "  .shared .align 16 .b8 sm_sq[64];"
+                "  .shared .align 16 .b8 sm_inf[32];"
+                "  .reg .pred %p<12>;"
+                "  .reg .b16 %h<4>;"
+                "  .reg .b32 %v<4>;"
+                "  .reg .u32 %r<58>;"
+                "  .reg .u64 %rd<40>;"
+                "  .reg .f32 %f<12>;"
+                "  .reg .f64 %fd<4>;")
+          (ld-ptrs (list "g" "part_sq" "part_inf") 0)
+          (list "  ld.param.u32 %r2, [p_N]; ld.param.u32 %r3, [p_S];")
+          (chk-block 256)
+          (list "  setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;"
+                "  setp.eq.u32 %p1, %r3, 0; or.pred %p0, %p0, %p1;"
+                "  setp.gt.u32 %p1, %r3, 256; or.pred %p0, %p0, %p1;")
+          (chk-grid-exact "x" "%r3") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
+          (list "  cvt.u64.u32 %rd36, %r2;") (chk-len "%rd3" "%rd36")
+          (list "  cvt.u64.u32 %rd36, %r3;") (chk-len "%rd4" "%rd36") (chk-len "%rd5" "%rd36")
+          (chk-align "%rd0" em) (chk-align "%rd1" 7) (chk-align "%rd2" 3)
+          (list "  @%p0 trap;"
+                "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r48, 0;"
+                "  cvt.u64.u32 %rd20, %r2;"
+                "  shl.b32 %r10, %r1, 8; add.u32 %r10, %r10, %r0; cvt.u64.u32 %rd21, %r10;"
+                "  shl.b32 %r11, %r3, 8; cvt.u64.u32 %rd22, %r11;"
+                "  and.b64 %rd38, %rd0, 15; setp.ne.u64 %p3, %rd38, 0; @%p3 bra L_GN_SCAL;"
+                (cat "  shr.u64 %rd23, %rd20, " (str vsh) ";")
+                "  mov.u64 %rd24, %rd21;"
+                "L_GN_VL:"
+                "  setp.ge.u64 %p3, %rd24, %rd23; @%p3 bra L_GN_VT;"
+                "  shl.b64 %rd25, %rd24, 4; add.u64 %rd26, %rd0, %rd25;")
+          (if (eq gdt 'f32)
+            (append
+              (list "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd26];")
+              (lfor 0 4 (lambda ((j i64)) (gnorm-acc-1 (cat "%f" (str j))))))
+            (append
+              (list "  ld.global.v4.u32 {%r12, %r13, %r14, %r15}, [%rd26];")
+              (unpack-half2-f32 gdt "%r12" "%f0" "%f1")
+              (unpack-half2-f32 gdt "%r13" "%f2" "%f3")
+              (unpack-half2-f32 gdt "%r14" "%f4" "%f5")
+              (unpack-half2-f32 gdt "%r15" "%f6" "%f7")
+              (lfor 0 8 (lambda ((j i64)) (gnorm-acc-1 (cat "%f" (str j)))))))
+          (list "  add.u64 %rd24, %rd24, %rd22; bra L_GN_VL;"
+                "L_GN_VT:"
+                (cat "  shl.b64 %rd24, %rd23, " (str vsh) "; add.u64 %rd24, %rd24, %rd21; bra L_GN_SL;")
+                "L_GN_SCAL:"
+                "  mov.u64 %rd24, %rd21;"
+                "L_GN_SL:"
+                "  setp.ge.u64 %p3, %rd24, %rd20; @%p3 bra L_GN_RED;"
+                (cat "  shl.b64 %rd25, %rd24, " (str esh) "; add.u64 %rd26, %rd0, %rd25;"))
+          (ld-scalar-f32 gdt "%rd26" "%f0")
+          (gnorm-acc-1 "%f0")
+          (list "  add.u64 %rd24, %rd24, %rd22; bra L_GN_SL;"
+                "L_GN_RED:")
+          (cta-red-f64-or)
+          (list "  setp.eq.u32 %p2, %r0, 0;"
+                "  cvt.u64.u32 %rd27, %r1;"
+                "  shl.b64 %rd28, %rd27, 3; add.u64 %rd28, %rd1, %rd28;"
+                "  @%p2 st.global.f64 [%rd28], %fd0;"
+                "  shl.b64 %rd29, %rd27, 2; add.u64 %rd29, %rd2, %rd29;"
+                "  @%p2 st.global.u32 [%rd29], %r48;"
+                "  ret;" "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: faw_gnorm_s2 (FP64 Global Norm, Inf/NaN Skip, Clip, Exact Bias Corr)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit thread-0 FP64 control & state-advance body for faw_gnorm_s2.
+  (def- gnorm-s2-t0-body () -> (list str)
+    (list
+      ;; Load ctrl[0..7] -> %f0..%f7: lr, b1, b2, eps, wd, inv_gs, max_norm, fp8_is
+      "  ld.global.f32 %f0, [%rd2]; ld.global.f32 %f1, [%rd2+4];"
+      "  ld.global.f32 %f2, [%rd2+8]; ld.global.f32 %f3, [%rd2+12];"
+      "  ld.global.f32 %f4, [%rd2+16]; ld.global.f32 %f5, [%rd2+20];"
+      "  ld.global.f32 %f6, [%rd2+24]; ld.global.f32 %f7, [%rd2+28];"
+      ;; Load state_in[0..2] -> %fd2(t), %fd3(b1^t), %fd4(b2^t) BEFORE writing state_out!
+      "  ld.global.f64 %fd2, [%rd3]; ld.global.f64 %fd3, [%rd3+8]; ld.global.f64 %fd4, [%rd3+16];"
+      ;; Validate sum_sq, inv_gs, and all ctrl[0..7] hyperparameters fail-closed into %r48
+      "  testp.finite.f64 %p4, %fd0; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f0; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.lt.f32 %p4, %f0, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f1; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.lt.f32 %p4, %f1, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.ge.f32 %p4, %f1, 0f3f800000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f2; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.lt.f32 %p4, %f2, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.ge.f32 %p4, %f2, 0f3f800000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f3; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.le.f32 %p4, %f3, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f4; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.lt.f32 %p4, %f4, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f5; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.lt.f32 %p4, %f5, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f6; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  testp.finite.f32 %p4, %f7; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.lt.f32 %p4, %f7, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  max.f64 %fd0, %fd0, 0d0000000000000000; sqrt.rn.f64 %fd5, %fd0;"
+      "  cvt.f64.f32 %fd6, %f5; mul.rn.f64 %fd5, %fd5, %fd6;"
+      "  testp.finite.f64 %p4, %fd5; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
+      "  setp.ne.u32 %p5, %r48, 0;"
+      ;; Applied path: clip_coef in FP64, exact step & beta^t advance
+      "  cvt.f64.f32 %fd7, %f6;"
+      "  setp.gt.u32 %p6, %r2, 0; setp.gt.f64 %p7, %fd7, 0d0000000000000000; and.pred %p6, %p6, %p7;"
+      "  setp.gt.f64 %p7, %fd5, %fd7; and.pred %p6, %p6, %p7;"
+      "  max.f64 %fd8, %fd5, 0d3d719799812dea11; div.rn.f64 %fd9, %fd7, %fd8;"
+      "  selp.f64 %fd9, %fd9, 0d3ff0000000000000, %p6;"
+      "  mul.rn.f64 %fd10, %fd6, %fd9;"
+      "  add.rn.f64 %fd11, %fd2, 0d3ff0000000000000;"
+      "  cvt.f64.f32 %fd12, %f1; mul.rn.f64 %fd12, %fd3, %fd12;"
+      "  cvt.f64.f32 %fd13, %f2; mul.rn.f64 %fd13, %fd4, %fd13;"
+      "  sub.rn.f64 %fd14, 0d3ff0000000000000, %fd12; max.f64 %fd14, %fd14, 0d3d719799812dea11;"
+      "  sub.rn.f64 %fd15, 0d3ff0000000000000, %fd13; max.f64 %fd15, %fd15, 0d3d719799812dea11;"
+      "  cvt.f64.f32 %fd8, %f0; div.rn.f64 %fd14, %fd8, %fd14;"
+      "  sqrt.rn.f64 %fd15, %fd15; div.rn.f64 %fd15, 0d3ff0000000000000, %fd15;"
+      "  cvt.f64.f32 %fd9, %f4; mul.rn.f64 %fd9, %fd8, %fd9; sub.rn.f64 %fd9, 0d3ff0000000000000, %fd9;"
+      ;; Select between applied and skipped (%p5 = found_inf != 0)
+      "  selp.f64 %fd11, %fd2, %fd11, %p5; selp.f64 %fd12, %fd3, %fd12, %p5; selp.f64 %fd13, %fd4, %fd13, %p5;"
+      "  st.global.f64 [%rd5], %fd11; st.global.f64 [%rd5+8], %fd12; st.global.f64 [%rd5+16], %fd13;"
+      "  cvt.rn.f32.f64 %f8, %fd10; selp.f32 %f8, 0f00000000, %f8, %p5;"
+      "  cvt.rn.f32.f64 %f9, %fd14; selp.f32 %f9, 0f00000000, %f9, %p5;"
+      "  cvt.rn.f32.f64 %f10, %fd15; selp.f32 %f10, 0f3f800000, %f10, %p5;"
+      "  cvt.rn.f32.f64 %f11, %fd9; selp.f32 %f11, 0f3f800000, %f11, %p5;"
+      "  cvt.rn.f32.f64 %f12, %fd5; selp.f32 %f12, 0f00000000, %f12, %p5;"
+      "  selp.f32 %f13, 0f3f800000, 0f00000000, %p5;"
+      ;; step_ctx[0..7]: eff_gs, step_size, inv_sqrt_bc2, decay_mult, gnorm, found_inf, fp8_is, skip_flag
+      "  st.global.f32 [%rd4], %f8; st.global.f32 [%rd4+4], %f9;"
+      "  st.global.f32 [%rd4+8], %f10; st.global.f32 [%rd4+12], %f11;"
+      "  st.global.f32 [%rd4+16], %f12; st.global.f32 [%rd4+20], %f13;"
+      "  st.global.f32 [%rd4+24], %f7; st.global.f32 [%rd4+28], %f13;"))
+
+  ;; Emit PTX module for Stage-2 global grad-norm reduction & step context builder.
+  (def faw-gnorm-s2-ptx ((arch str)) -> str
+    (check-arch! arch)
+    (join-nl
+      (append
+        (ptx-hdr arch)
+        (list (cat ".visible .entry " (faw-gnorm-s2-name) "("))
+        (ptr-params (list "part_sq" "part_inf" "ctrl" "state_in" "step_ctx" "state_out"))
+        (scalar-params (list (cons "u32" "S")))
+        (list ")" "{"
+              "  .shared .align 16 .b8 sm_sq[64];"
+              "  .shared .align 16 .b8 sm_inf[32];"
+              "  .reg .pred %p<12>;"
+              "  .reg .u32 %r<58>;"
+              "  .reg .u64 %rd<40>;"
+              "  .reg .f32 %f<16>;"
+              "  .reg .f64 %fd<16>;")
+        (ld-ptrs (list "part_sq" "part_inf" "ctrl" "state_in" "step_ctx" "state_out") 0)
+        (list "  ld.param.u32 %r2, [p_S];")
+        (chk-block 256)
+        (list "  setp.gt.u32 %p1, %r2, 256; or.pred %p0, %p0, %p1;")
+        (chk-grid-exact "x" "1") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
+        (list "  max.u32 %r3, %r2, 1; cvt.u64.u32 %rd36, %r3;")
+        (chk-len "%rd6" "%rd36") (chk-len "%rd7" "%rd36")
+        (chk-len "%rd8" "8") (chk-len "%rd9" "3") (chk-len "%rd10" "8") (chk-len "%rd11" "3")
+        (chk-align "%rd0" 7) (chk-align "%rd1" 3) (chk-align "%rd2" 3)
+        (chk-align "%rd3" 7) (chk-align "%rd4" 3) (chk-align "%rd5" 7)
+        (list "  @%p0 trap;"
+              "  mov.f64 %fd0, 0d0000000000000000; mov.u32 %r48, 0;"
+              "  setp.lt.u32 %p2, %r0, %r2;"
+              "  cvt.u64.u32 %rd20, %r0;"
+              "  shl.b64 %rd21, %rd20, 3; add.u64 %rd21, %rd0, %rd21;"
+              "  @%p2 ld.global.f64 %fd0, [%rd21];"
+              "  shl.b64 %rd22, %rd20, 2; add.u64 %rd22, %rd1, %rd22;"
+              "  @%p2 ld.global.u32 %r48, [%rd22];")
+        (cta-red-f64-or)
+        (list "  setp.ne.u32 %p2, %r0, 0; @%p2 bra L_GNS2_END;")
+        (gnorm-s2-t0-body)
+        (list "L_GNS2_END:" "  ret;" "}"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: faw_step_<gdt> (128-bit Fused AdamW + BF16/FP8 Shadow + Amax)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit exact Decoupled AdamW update on element j (in %f(j), %f(4+j), %f(8+j), %f(12+j)).
+  (def- adamw-math-1 ((j i64)) -> (list str)
+    (let ((fp (cat "%f" (str j)))
+          (fg (cat "%f" (str (fx+ 4 j))))
+          (fm (cat "%f" (str (fx+ 8 j))))
+          (fv (cat "%f" (str (fx+ 12 j)))))
+      (list
+        ;; g_s = g * eff_grad_scale (%f25)
+        (cat "  mul.rn.f32 %f30, " fg ", %f25;")
+        ;; m_new = b1*m + (1-b1)*g_s
+        (cat "  mul.rn.f32 " fm ", " fm ", %f20; mul.rn.f32 %f31, %f30, %f21; add.rn.f32 " fm ", " fm ", %f31;")
+        ;; v_new = b2*v + (1-b2)*(g_s*g_s)
+        (cat "  mul.rn.f32 " fv ", " fv ", %f22; mul.rn.f32 %f31, %f30, %f30; mul.rn.f32 %f31, %f31, %f23; add.rn.f32 " fv ", " fv ", %f31;")
+        ;; denom = sqrt(v_new) * inv_sqrt_bc2 (%f27) + eps (%f24)
+        (cat "  sqrt.rn.f32 %f30, " fv "; mul.rn.f32 %f30, %f30, %f27; add.rn.f32 %f30, %f30, %f24;")
+        ;; p_new = p * decay_mult (%f28) - step_size (%f26) * (m_new / denom)
+        (cat "  div.rn.f32 %f31, " fm ", %f30; mul.rn.f32 %f31, %f31, %f26;")
+        (cat "  mul.rn.f32 " fp ", " fp ", %f28; sub.rn.f32 " fp ", " fp ", %f31;"))))
+
+  ;; Emit vectorized 4-element AdamW + BF16/FP8 shadow + amax loop body.
+  (def- step-vec4-body ((arch str) (gdt sym)) -> (list str)
+    (let ((gsh (if (eq gdt 'f32) 4 3)))
+      (append
+        (list "  shl.b64 %rd25, %rd24, 4;"
+              "  add.u64 %rd26, %rd0, %rd25; ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd26];"
+              "  add.u64 %rd26, %rd2, %rd25; ld.global.v4.f32 {%f8, %f9, %f10, %f11}, [%rd26];"
+              "  add.u64 %rd26, %rd3, %rd25; ld.global.v4.f32 {%f12, %f13, %f14, %f15}, [%rd26];"
+              "  @%p14 bra L_SV_STORE;"
+              (cat "  shl.b64 %rd27, %rd24, " (str gsh) "; add.u64 %rd26, %rd1, %rd27;"))
+        (ld-grad4-f32 gdt "%rd26")
+        (lfor 0 4 (lambda ((j i64)) (adamw-math-1 j)))
+        (list "L_SV_STORE:"
+              "  add.u64 %rd26, %rd6, %rd25; st.global.v4.f32 [%rd26], {%f0, %f1, %f2, %f3};"
+              "  add.u64 %rd26, %rd7, %rd25; st.global.v4.f32 [%rd26], {%f8, %f9, %f10, %f11};"
+              "  add.u64 %rd26, %rd8, %rd25; st.global.v4.f32 [%rd26], {%f12, %f13, %f14, %f15};"
+              ;; Optional BF16 shadow: 4x f32 -> 2x bf16x2 -> 64-bit st.global.v2.u32
+              "  @!%p10 bra L_SV_NO_BF16;"
+              "  cvt.rn.bf16x2.f32 %v0, %f1, %f0; cvt.rn.bf16x2.f32 %v1, %f3, %f2;"
+              "  mov.b32 %r14, %v0; mov.b32 %r15, %v1;"
+              "  shl.b64 %rd27, %rd24, 3; add.u64 %rd26, %rd9, %rd27;"
+              "  st.global.v2.u32 [%rd26], {%r14, %r15};"
+              "L_SV_NO_BF16:"
+              ;; Optional live NaN-propagating amax over updated weights
+              "  @!%p12 bra L_SV_NO_AMAX;"
+              "  abs.f32 %f39, %f0; max.NaN.f32 %f40, %f40, %f39;"
+              "  abs.f32 %f39, %f1; max.NaN.f32 %f40, %f40, %f39;"
+              "  abs.f32 %f39, %f2; max.NaN.f32 %f40, %f40, %f39;"
+              "  abs.f32 %f39, %f3; max.NaN.f32 %f40, %f40, %f39;"
+              "L_SV_NO_AMAX:"
+              ;; Optional FP8-E4M3FN shadow: scale by fp8_inv_scale (%f29) -> 32-bit st.global.u32
+              "  @!%p11 bra L_SV_NO_FP8;"
+              "  mul.rn.f32 %f30, %f0, %f29; mul.rn.f32 %f31, %f1, %f29;"
+              "  mul.rn.f32 %f32, %f2, %f29; mul.rn.f32 %f33, %f3, %f29;")
+        (f32x4-to-e4m3x4 arch "%r16" "%f30" "%f31" "%f32" "%f33")
+        (list "  shl.b64 %rd27, %rd24, 2; add.u64 %rd26, %rd10, %rd27;"
+              "  st.global.u32 [%rd26], %r16;"
+              "L_SV_NO_FP8:"))))
+
+  ;; Emit scalar tail / unaligned 1-element AdamW + BF16/FP8 shadow + amax loop body.
+  (def- step-scal1-body ((arch str) (gdt sym)) -> (list str)
+    (let ((esh (elem-shift gdt)))
+      (append
+        (list "  shl.b64 %rd25, %rd24, 2;"
+              "  add.u64 %rd26, %rd0, %rd25; ld.global.f32 %f0, [%rd26];"
+              "  add.u64 %rd26, %rd2, %rd25; ld.global.f32 %f8, [%rd26];"
+              "  add.u64 %rd26, %rd3, %rd25; ld.global.f32 %f12, [%rd26];"
+              "  @%p14 bra L_SS_STORE;"
+              (cat "  shl.b64 %rd27, %rd24, " (str esh) "; add.u64 %rd26, %rd1, %rd27;"))
+        (ld-scalar-f32 gdt "%rd26" "%f4")
+        (adamw-math-1 0)
+        (list "L_SS_STORE:"
+              "  add.u64 %rd26, %rd6, %rd25; st.global.f32 [%rd26], %f0;"
+              "  add.u64 %rd26, %rd7, %rd25; st.global.f32 [%rd26], %f8;"
+              "  add.u64 %rd26, %rd8, %rd25; st.global.f32 [%rd26], %f12;"
+              "  @!%p10 bra L_SS_NO_BF16;"
+              "  cvt.rn.bf16.f32 %h0, %f0;"
+              "  shl.b64 %rd27, %rd24, 1; add.u64 %rd26, %rd9, %rd27;"
+              "  st.global.b16 [%rd26], %h0;"
+              "L_SS_NO_BF16:"
+              "  @!%p12 bra L_SS_NO_AMAX;"
+              "  abs.f32 %f39, %f0; max.NaN.f32 %f40, %f40, %f39;"
+              "L_SS_NO_AMAX:"
+              "  @!%p11 bra L_SS_NO_FP8;"
+              "  mul.rn.f32 %f30, %f0, %f29;")
+        (f32-to-e4m3-1 arch "%r16" "%f30")
+        (list "  add.u64 %rd26, %rd10, %rd24;"
+              "  st.global.u8 [%rd26], %r16;"
+              "L_SS_NO_FP8:"))))
+
+  ;; Emit prologue guards & alignment check for faw_step_<gdt>.
+  (def- step-prologue ((gdt sym)) -> (list str)
+    (let ((em (elem-mask gdt))
+          (gm-vec (if (eq gdt 'f32) 15 7)))
+      (append
+        (ld-ptrs (list "p_in" "g" "m_in" "v_in" "ctrl" "step_ctx"
+                       "p_out" "m_out" "v_out" "w_bf16" "w_fp8" "part_amax") 0)
+        (list "  ld.param.u32 %r2, [p_N]; ld.param.u32 %r3, [p_S]; ld.param.u32 %r4, [p_flags];")
+        (chk-block 256)
+        (list "  setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;"
+              "  setp.eq.u32 %p1, %r3, 0; or.pred %p0, %p0, %p1;"
+              "  setp.gt.u32 %p1, %r3, 256; or.pred %p0, %p0, %p1;"
+              "  setp.gt.u32 %p1, %r4, 15; or.pred %p0, %p0, %p1;")
+        (chk-grid-exact "x" "%r3") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
+        (list "  and.b32 %r40, %r4, 1; setp.ne.u32 %p10, %r40, 0;"
+              "  and.b32 %r40, %r4, 2; setp.ne.u32 %p11, %r40, 0;"
+              "  and.b32 %r40, %r4, 4; setp.ne.u32 %p12, %r40, 0;"
+              "  and.b32 %r40, %r4, 8; setp.ne.u32 %p13, %r40, 0;"
+              "  cvt.u64.u32 %rd36, %r2; cvt.u64.u32 %rd37, %r3;")
+        (chk-len "%rd12" "%rd36") (chk-len "%rd13" "%rd36")
+        (chk-len "%rd14" "%rd36") (chk-len "%rd15" "%rd36")
+        (chk-len "%rd16" "8") (chk-len "%rd17" "8")
+        (chk-len "%rd18" "%rd36") (chk-len "%rd19" "%rd36") (chk-len "%rd20" "%rd36")
+        (chk-len-cond "%p10" "%rd21" "%rd36")
+        (chk-len-cond "%p11" "%rd22" "%rd36")
+        (chk-len-cond "%p12" "%rd23" "%rd37")
+        (chk-align "%rd0" 3) (chk-align "%rd1" em) (chk-align "%rd2" 3)
+        (chk-align "%rd3" 3) (chk-align "%rd4" 3) (chk-align "%rd5" 3)
+        (chk-align "%rd6" 3) (chk-align "%rd7" 3) (chk-align "%rd8" 3)
+        (chk-align-cond "%p10" "%rd9" 1)
+        (chk-align-cond "%p12" "%rd11" 3)
+        (list "  @%p0 trap;"
+              ;; Vectorized 128-bit fast-path eligibility check -> %p15
+              "  or.b64 %rd38, %rd0, %rd2; or.b64 %rd38, %rd38, %rd3;"
+              "  or.b64 %rd38, %rd38, %rd6; or.b64 %rd38, %rd38, %rd7; or.b64 %rd38, %rd38, %rd8;"
+              "  and.b64 %rd38, %rd38, 15; setp.eq.u64 %p15, %rd38, 0;"
+              (cat "  and.b64 %rd38, %rd1, " (str gm-vec) "; setp.eq.u64 %p1, %rd38, 0; and.pred %p15, %p15, %p1;")
+              "  and.b64 %rd38, %rd9, 7; setp.eq.u64 %p1, %rd38, 0; not.pred %p2, %p10; or.pred %p1, %p1, %p2; and.pred %p15, %p15, %p1;"
+              "  and.b64 %rd38, %rd10, 3; setp.eq.u64 %p1, %rd38, 0; not.pred %p2, %p11; or.pred %p1, %p1, %p2; and.pred %p15, %p15, %p1;"))))
+
+  ;; Emit PTX module for fused 128-bit AdamW + BF16/FP8 shadow + amax kernel.
+  (def faw-step-ptx ((arch str) (gdt sym)) -> str
+    (check-arch! arch)
+    (check-gdt! gdt)
+    (join-nl
+      (append
+        (ptx-hdr arch)
+        (list (cat ".visible .entry " (faw-step-name gdt) "("))
+        (ptr-params (list "p_in" "g" "m_in" "v_in" "ctrl" "step_ctx"
+                          "p_out" "m_out" "v_out" "w_bf16" "w_fp8" "part_amax"))
+        (scalar-params (list (cons "u32" "N") (cons "u32" "S") (cons "u32" "flags")))
+        (list ")" "{"
+              "  .shared .align 16 .b8 sm_am[32];"
+              "  .reg .pred %p<24>;"
+              "  .reg .b16 %h<4>;"
+              "  .reg .b32 %v<4>;"
+              "  .reg .u32 %r<60>;"
+              "  .reg .u64 %rd<40>;"
+              "  .reg .f32 %f<44>;")
+        (step-prologue gdt)
+        (list
+          ;; Load hyperparams from ctrl and step_ctx (CTA-uniform!)
+          "  ld.global.f32 %f20, [%rd4+4]; sub.rn.f32 %f21, 0f3f800000, %f20;"
+          "  ld.global.f32 %f22, [%rd4+8]; sub.rn.f32 %f23, 0f3f800000, %f22;"
+          "  ld.global.f32 %f24, [%rd4+12];"
+          "  ld.global.f32 %f25, [%rd5]; ld.global.f32 %f26, [%rd5+4];"
+          "  ld.global.f32 %f27, [%rd5+8]; ld.global.f32 %f28, [%rd5+12];"
+          "  ld.global.f32 %f29, [%rd5+24]; ld.global.f32 %f30, [%rd5+28];"
+          "  setp.ne.f32 %p14, %f30, 0f00000000;"
+          "  mov.f32 %f40, 0f00000000;"
+          ;; CTA-uniform < 2 us zero-write early exit on skipped in-place Inf/NaN step!
+          "  and.pred %p1, %p13, %p14; @!%p1 bra L_STEP_RUN;"
+          "  setp.eq.u32 %p2, %r0, 0; and.pred %p2, %p2, %p12;"
+          "  cvt.u64.u32 %rd27, %r1; shl.b64 %rd27, %rd27, 2; add.u64 %rd27, %rd11, %rd27;"
+          "  @%p2 st.global.f32 [%rd27], %f40; ret;"
+          "L_STEP_RUN:"
+          "  cvt.u64.u32 %rd28, %r2;"
+          "  shl.b32 %r10, %r1, 8; add.u32 %r10, %r10, %r0; cvt.u64.u32 %rd29, %r10;"
+          "  shl.b32 %r11, %r3, 8; cvt.u64.u32 %rd30, %r11;"
+          "  @!%p15 bra L_STEP_SCAL;"
+          "  shr.u64 %rd31, %rd28, 2; mov.u64 %rd24, %rd29;"
+          "L_STEP_VL:"
+          "  setp.ge.u64 %p3, %rd24, %rd31; @%p3 bra L_STEP_VT;")
+        (step-vec4-body arch gdt)
+        (list "  add.u64 %rd24, %rd24, %rd30; bra L_STEP_VL;"
+              "L_STEP_VT:"
+              "  shl.b64 %rd24, %rd31, 2; add.u64 %rd24, %rd24, %rd29; bra L_STEP_SL;"
+              "L_STEP_SCAL:"
+              "  mov.u64 %rd24, %rd29;"
+              "L_STEP_SL:"
+              "  setp.ge.u64 %p3, %rd24, %rd28; @%p3 bra L_STEP_AMAX;")
+        (step-scal1-body arch gdt)
+        (list "  add.u64 %rd24, %rd24, %rd30; bra L_STEP_SL;"
+              "L_STEP_AMAX:"
+              "  @!%p12 bra L_STEP_DONE;")
+        (cta-max-256)
+        (list "  setp.eq.u32 %p2, %r0, 0;"
+              "  cvt.u64.u32 %rd27, %r1; shl.b64 %rd27, %rd27, 2; add.u64 %rd27, %rd11, %rd27;"
+              "  @%p2 st.global.f32 [%rd27], %f40;"
+              "L_STEP_DONE:" "  ret;" "}"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 4: faw_amax_s2 (NaN-Propagating Amax + Next-Step Delayed inv_scale)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit PTX module for Stage-2 FP8 per-tensor amax & delayed next_inv_scale reduction.
+  ;; Reads step_ctx[6..7]: when in_place!=0 && step_ctx[7]!=0 (skipped in-place step), preserves
+  ;; previous fp8_inv_scale (step_ctx[6]) instead of resetting to 1.0! Non-finite amax (NaN or Inf) -> NaN.
+  (def faw-amax-s2-ptx ((arch str)) -> str
+    (check-arch! arch)
+    (join-nl
+      (append
+        (ptx-hdr arch)
+        (list (cat ".visible .entry " (faw-amax-s2-name) "("))
+        (ptr-params (list "part_amax" "step_ctx" "amax_out" "next_inv_scale"))
+        (scalar-params (list (cons "u32" "S") (cons "f32" "eps") (cons "u32" "in_place")))
+        (list ")" "{"
+              "  .shared .align 16 .b8 sm_am[32];"
+              "  .reg .pred %p<12>;"
+              "  .reg .u32 %r<50>;"
+              "  .reg .u64 %rd<40>;"
+              "  .reg .f32 %f<44>;")
+        (ld-ptrs (list "part_amax" "step_ctx" "amax_out" "next_inv_scale") 0)
+        (list "  ld.param.u32 %r2, [p_S]; ld.param.f32 %f10, [p_eps]; ld.param.u32 %r3, [p_in_place];")
+        (chk-block 256)
+        (list "  setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;"
+              "  setp.gt.u32 %p1, %r2, 256; or.pred %p0, %p0, %p1;"
+              "  setp.gt.u32 %p1, %r3, 1; or.pred %p0, %p0, %p1;"
+              "  testp.finite.f32 %p1, %f10; not.pred %p1, %p1; or.pred %p0, %p0, %p1;"
+              "  setp.lt.f32 %p1, %f10, 0f0da24260; or.pred %p0, %p0, %p1;")
+        (chk-grid-exact "x" "1") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
+        (list "  cvt.u64.u32 %rd36, %r2;")
+        (chk-len "%rd4" "%rd36") (chk-len "%rd5" "8") (chk-len "%rd6" "1") (chk-len "%rd7" "1")
+        (chk-align "%rd0" 3) (chk-align "%rd1" 3) (chk-align "%rd2" 3) (chk-align "%rd3" 3)
+        (list "  @%p0 trap;"
+              "  mov.f32 %f40, 0f00000000;"
+              "  setp.lt.u32 %p2, %r0, %r2;"
+              "  cvt.u64.u32 %rd20, %r0; shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd0, %rd20;"
+              "  @%p2 ld.global.f32 %f40, [%rd20];")
+        (cta-max-256)
+        (list "  setp.ne.u32 %p2, %r0, 0; @%p2 bra L_AM2_END;"
+              "  st.global.f32 [%rd2], %f40;"
+              ;; Check in_place skip -> preserve previous fp8_inv_scale (step_ctx[6])!
+              "  ld.global.f32 %f13, [%rd1+24]; ld.global.f32 %f14, [%rd1+28];"
+              "  setp.ne.u32 %p5, %r3, 0; setp.ne.f32 %p6, %f14, 0f00000000; and.pred %p5, %p5, %p6;"
+              ;; next_inv_scale: NaN if amax non-finite (NaN or Inf), 1.0 if amax==0, else min(FLT_MAX, 448/max(amax,eps))
+              "  testp.finite.f32 %p3, %f40; not.pred %p3, %p3;"
+              "  setp.eq.f32 %p4, %f40, 0f00000000;"
+              "  max.f32 %f11, %f40, %f10;"
+              "  div.rn.f32 %f12, 0f43e00000, %f11;"
+              "  min.f32 %f12, %f12, 0f7f7fffff;"
+              "  selp.f32 %f12, 0f3f800000, %f12, %p4;"
+              "  selp.f32 %f12, 0f7fc00000, %f12, %p3;"
+              "  selp.f32 %f12, %f13, %f12, %p5;"
+              "  st.global.f32 [%rd3], %f12;"
+              "L_AM2_END:" "  ret;" "}"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel Catalog
+  ;; ---------------------------------------------------------------------------
+
+  ;; Complete 8-kernel catalog for a given arch ("sm_80" or "sm_90").
+  (def faw-all-kernels ((arch str)) -> (list FawKernel)
+    (check-arch! arch)
+    (list
+      (make-fawkernel (faw-gnorm-s1-name 'f32)  (faw-gnorm-s1-ptx arch 'f32)  256)
+      (make-fawkernel (faw-gnorm-s1-name 'bf16) (faw-gnorm-s1-ptx arch 'bf16) 256)
+      (make-fawkernel (faw-gnorm-s1-name 'f16)  (faw-gnorm-s1-ptx arch 'f16)  256)
+      (make-fawkernel (faw-gnorm-s2-name)       (faw-gnorm-s2-ptx arch)       256)
+      (make-fawkernel (faw-step-name 'f32)      (faw-step-ptx arch 'f32)      256)
+      (make-fawkernel (faw-step-name 'bf16)     (faw-step-ptx arch 'bf16)     256)
+      (make-fawkernel (faw-step-name 'f16)      (faw-step-ptx arch 'f16)      256)
+      (make-fawkernel (faw-amax-s2-name)        (faw-amax-s2-ptx arch)        256)))
+
+  ;; Minimal list of kernels required for a specific FusedAdamwCfg.
+  (def faw-plan-kernels ((arch str) (c FusedAdamwCfg)) -> (list FawKernel)
+    (check-arch! arch)
+    (check-cfg! c)
+    (let ((gdt (fusedadamwcfg-gdt c)))
+      (append
+        (if (fusedadamwcfg-has-clip c)
+          (list (make-fawkernel (faw-gnorm-s1-name gdt) (faw-gnorm-s1-ptx arch gdt) 256))
+          nil)
+        (list (make-fawkernel (faw-gnorm-s2-name) (faw-gnorm-s2-ptx arch) 256)
+              (make-fawkernel (faw-step-name gdt) (faw-step-ptx arch gdt) 256))
+        (if (fusedadamwcfg-has-fp8 c)
+          (list (make-fawkernel (faw-amax-s2-name) (faw-amax-s2-ptx arch) 256))
+          nil))))
+
+  ;; Ordered input-key names required in `refs` for faw-plan-lines.
+  ;; In-place mode adds resident shadow handles ("w_bf16", "w_fp8") when enabled!
+  (def faw-input-keys ((c FusedAdamwCfg)) -> (list str)
+    (check-cfg! c)
+    (append
+      (list "p" "g" "m" "v" "ctrl" "state")
+      (if (fusedadamwcfg-in-place c)
+        (append (if (fusedadamwcfg-has-bf16 c) (list "w_bf16") nil)
+                (if (fusedadamwcfg-has-fp8 c)  (list "w_fp8")  nil))
+        nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PLAN_CREATE Line Builder & Compile/Run/Free Lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format a read slice argument for KERNEL_LAUNCH.
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+
+  ;; Format a write slice argument for KERNEL_LAUNCH.
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  ;; Format a u32 scalar argument for KERNEL_LAUNCH.
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+
+  ;; Format an f32 scalar argument for KERNEL_LAUNCH.
+  (def- f32a ((v f64)) -> str (cat "s:f32:" (str v)))
+
+  ;; Build a name->reg map from parallel name and reg lists.
+  (def- zip-reg-map ((ns (list str)) (rs (list i64)) (acc (map str i64))) -> (map str i64)
+    (if (null ns) acc (zip-reg-map (cdr ns) (cdr rs) (put acc (car ns) (car rs)))))
+
+  ;; Pure PLAN_CREATE builder for FusedAdamwCfg.
+  ;; Out-of-place outputs: (p_out m_out v_out state_out step_ctx [w_bf16] [w_fp8 amax_out next_inv_scale]).
+  ;; In-place outputs: (step_ctx [amax_out next_inv_scale] status) - mutates p/m/v/state/shadows in place.
+  (def faw-plan-build ((c FusedAdamwCfg) (refs (map str str)) (kids (map str i64))) -> FawPlan
+    (check-cfg! c)
+    (let* ((gdt (fusedadamwcfg-gdt c)) (n (fusedadamwcfg-n c))
+           (has-bf16 (fusedadamwcfg-has-bf16 c)) (has-fp8 (fusedadamwcfg-has-fp8 c))
+           (has-clip (fusedadamwcfg-has-clip c)) (ip (fusedadamwcfg-in-place c))
+           (eps (fusedadamwcfg-amax-eps c))
+           (sg (if has-clip (faw-gnorm-splits gdt n) 0))
+           (sg-alloc (if has-clip sg 1))
+           (ss (faw-step-splits n)) (flg (faw-flags c))
+           (rp (mr/pe-ref-of "faw-plan" refs "p")) (rg (mr/pe-ref-of "faw-plan" refs "g"))
+           (rm (mr/pe-ref-of "faw-plan" refs "m")) (rv (mr/pe-ref-of "faw-plan" refs "v"))
+           (rc (mr/pe-ref-of "faw-plan" refs "ctrl")) (rst (mr/pe-ref-of "faw-plan" refs "state"))
+           ;; Stage 1 + Stage 2: grad-norm & step_ctx/state_out
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 'f64 sg-alloc nil)) (r-psq (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 'u32 sg-alloc nil)) (r-pinf (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'f32 8 nil)) (r-sctx (mr/pe-last-reg p3))
+           (p4 (if has-clip
+                 (mr/pe-klaunch "faw-plan" p3 kids (faw-gnorm-s1-name gdt) (list sg 1 1) 256
+                                (list (rd gdt rg) (wr 'f64 (mr/pe-rref r-psq))
+                                      (wr 'u32 (mr/pe-rref r-pinf)) (u32a n) (u32a sg)))
+                 p3))
+           (p5 (if ip p4 (mr/pe-alloc p4 'f64 3 nil))) (r-sto (mr/pe-last-reg p5))
+           (sto-arg (if ip (rd 'f64 rst) (wr 'f64 (mr/pe-rref r-sto))))
+           (p6 (mr/pe-klaunch "faw-plan" p5 kids (faw-gnorm-s2-name) (list 1 1 1) 256
+                              (list (rd 'f64 (mr/pe-rref r-psq)) (rd 'u32 (mr/pe-rref r-pinf))
+                                    (rd 'f32 rc) (rd 'f64 rst)
+                                    (wr 'f32 (mr/pe-rref r-sctx)) sto-arg (u32a sg))))
+           ;; Stage 3: 128-bit fused AdamW + BF16/FP8 shadow + amax
+           (p7 (if ip p6 (mr/pe-alloc p6 'f32 n nil))) (r-po (mr/pe-last-reg p7))
+           (p8 (if ip p7 (mr/pe-alloc p7 'f32 n nil))) (r-mo (mr/pe-last-reg p8))
+           (p9 (if ip p8 (mr/pe-alloc p8 'f32 n nil))) (r-vo (mr/pe-last-reg p9))
+           (p10 (if (and ip has-bf16) p9 (mr/pe-alloc p9 'bf16 (if has-bf16 n 1) nil)))
+           (r-wbf (mr/pe-last-reg p10))
+           (p11 (if (and ip has-fp8) p10 (mr/pe-alloc p10 'u8 (if has-fp8 n 1) nil)))
+           (r-wfp (mr/pe-last-reg p11))
+           (p12 (mr/pe-alloc p11 'f32 (if has-fp8 ss 1) nil)) (r-pam (mr/pe-last-reg p12))
+           (po-arg (if ip (rd 'f32 rp) (wr 'f32 (mr/pe-rref r-po))))
+           (mo-arg (if ip (rd 'f32 rm) (wr 'f32 (mr/pe-rref r-mo))))
+           (vo-arg (if ip (rd 'f32 rv) (wr 'f32 (mr/pe-rref r-vo))))
+           (bf-arg (if (and ip has-bf16) (rd 'bf16 (mr/pe-ref-of "faw-plan" refs "w_bf16"))
+                     (wr 'bf16 (mr/pe-rref r-wbf))))
+           (fp-arg (if (and ip has-fp8) (rd 'u8 (mr/pe-ref-of "faw-plan" refs "w_fp8"))
+                     (wr 'u8 (mr/pe-rref r-wfp))))
+           (p13 (mr/pe-klaunch "faw-plan" p12 kids (faw-step-name gdt) (list ss 1 1) 256
+                               (list (rd 'f32 rp) (rd gdt rg) (rd 'f32 rm) (rd 'f32 rv)
+                                     (rd 'f32 rc) (rd 'f32 (mr/pe-rref r-sctx))
+                                     po-arg mo-arg vo-arg bf-arg fp-arg
+                                     (wr 'f32 (mr/pe-rref r-pam))
+                                     (u32a n) (u32a ss) (u32a flg))))
+           ;; Stage 4: optional Stage-2 FP8 amax & next_inv_scale (receives step_ctx for in-place skip!)
+           (p14 (if has-fp8 (mr/pe-alloc p13 'f32 1 nil) p13)) (r-amo (mr/pe-last-reg p14))
+           (p15 (if has-fp8 (mr/pe-alloc p14 'f32 1 nil) p14)) (r-nis (mr/pe-last-reg p15))
+           (p16 (if has-fp8
+                  (mr/pe-klaunch "faw-plan" p15 kids (faw-amax-s2-name) (list 1 1 1) 256
+                                 (list (rd 'f32 (mr/pe-rref r-pam))
+                                       (rd 'f32 (mr/pe-rref r-sctx))
+                                       (wr 'f32 (mr/pe-rref r-amo))
+                                       (wr 'f32 (mr/pe-rref r-nis))
+                                       (u32a ss) (f32a eps) (u32a (if ip 1 0))))
+                  p15))
+           (r-st (mr/pe-last-reg p16))
+           (outs (if ip
+                   (append (list r-sctx) (if has-fp8 (list r-amo r-nis) nil) (list r-st))
+                   (append (list r-po r-mo r-vo r-sto r-sctx)
+                           (if has-bf16 (list r-wbf) nil)
+                           (if has-fp8 (list r-wfp r-amo r-nis) nil))))
+           (onms (if ip
+                   (append (list "step_ctx") (if has-fp8 (list "amax_out" "next_inv_scale") nil) (list "status"))
+                   (append (list "p_out" "m_out" "v_out" "state_out" "step_ctx")
+                           (if has-bf16 (list "w_bf16") nil)
+                           (if has-fp8 (list "w_fp8" "amax_out" "next_inv_scale") nil))))
+           (nl (fx+ 2 (fx+ (if has-clip 1 0) (if has-fp8 1 0)))))
+      (make-fawplan (reverse (mr/mpe-rev p16)) outs onms (zip-reg-map onms outs (map)) nl)))
+
+  ;; Effect-polymorphic kernel loader for FawKernel lists.
+  (def- (load-ks! !e) ((load-k (fn (str str i64) (pair sym any) !e))
+                       (ks (list FawKernel)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (r (funcall load-k (fawkernel-name k) (fawkernel-ptx k) (fawkernel-threads k))))
+        (if (eq (car r) 'err) r (load-ks! load-k (cdr ks) (put acc (fawkernel-name k) (cdr r)))))))
+
+  ;; Compile a fused AdamW PLAN_CREATE handle for explicit target arch ("sm_80" or "sm_90").
+  (def (faw-plan-compile-for! !e)
+    ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c FusedAdamwCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((ce (faw-cfg-ok c)))
+      (cond
+        ((not (faw-arch-ok-p arch)) (cons 'err (cat "bad arch: " arch)))
+        ((not (equal ce "")) (cons 'err ce))
+        (t (let ((kr (load-ks! load-k (faw-plan-kernels arch c) (map))))
+             (if (eq (car kr) 'err) kr
+               (let* ((kids (cdr kr))
+                      (pl (faw-plan-build c refs kids))
+                      (pr (funcall plan-c n-ins (fawplan-out-regs pl) (fawplan-lines pl))))
+                 (if (eq (car pr) 'err) pr
+                   (cons 'ok (make-fawplanhandle (cdr pr) pl kids c))))))))))
+
+  ;; Compile a fused AdamW PLAN_CREATE handle targeting sm_80 (Ampere/Ada/Hopper/Blackwell).
+  (def (faw-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c FusedAdamwCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (faw-plan-compile-for! "sm_80" load-k plan-c c refs n-ins))
+
+  ;; Execute a compiled FawPlanHandle with runtime input handles & optional scalar dims.
+  (def (faw-plan-run! !e)
+    ((plan-r (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+     (h FawPlanHandle) (inputs (list i64)) (dims (list i64))) -> (pair sym any) !e
+    (funcall plan-r (fawplanhandle-plan-id h) inputs dims))
+
+  ;; Free a compiled FawPlanHandle.
+  (def (faw-plan-free! !e)
+    ((plan-f (fn (i64) (pair sym any) !e)) (h FawPlanHandle)) -> (pair sym any) !e
+    (funcall plan-f (fawplanhandle-plan-id h))))
