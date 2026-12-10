@@ -179,7 +179,13 @@
       (probe "M3 escape before CR or FF" (lambda () -> bool (and (css-err? (cat ".a\\" cr "b")) (css-err? (cat ".a\\" ff "b")))))
       (probe "M3 raw CR or FF in string" (lambda () -> bool (and (css-err? (cat "[title=\"a" cr "b\"]")) (css-err? (cat "[title=\"a" ff "b\"]")))))
       (probe "M3 backslash CRLF continues string"
-        (lambda () -> bool (fx= (length (ids (css/css-query-all doc (cat "[title=\"a\\" cr lf "b\"]")))) 1))))))
+        (lambda () -> bool (fx= (length (ids (css/css-query-all doc (cat "[title=\"a\\" cr lf "b\"]")))) 1)))
+      (probe "M3 hex escape consumes full CRLF in string"
+        (lambda () -> bool (fx= (length (ids (css/css-query-all doc (cat "[title=\"\\61" cr lf "b\"]")))) 1)))
+      (probe "M3 hex escape consumes full CRLF in ident"
+        (lambda () -> bool
+          (let ((d2 (doc-of (h/html-parse "<p class=ab>ok</p><div class=a><b>no</b></div>"))))
+            (equal (map-tags d2 (ids (css/css-query-all d2 (cat ".\\61" cr lf "b"))) nil) (list "p"))))))))
 
 ;; M4: a query whose only candidate (the last element) exhausts the work budget reports Err instead of a silent
 ;; empty Ok; nested :nth-child(n of ...) costs about n^4 matching steps there.
