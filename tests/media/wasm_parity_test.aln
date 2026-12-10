@@ -1187,6 +1187,109 @@
        (progn (print "[FAIL] wasm32 decode-only isolation check: media_decode wasm leaked jpeg_enc/jpeg_fdct symbols") 1))
       (t (progn (print "[PASS] wasm32 unstripped decode-only symbol isolation: 0 jpeg_enc/jpeg_fdct symbols in jpeg_decode & media_decode") 0)))))
 
+;; Self-contained Alien probe exercising all 7 R4 media builtins across edge lengths and modes.
+(def- r4-simd-probe-src () -> str
+  (cat (probe-hex-prelude)
+       "(def- fill-u8 ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec\n"
+       "  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i 37) (fx* s 17)) 255)) (fx+ i 1) n s)))\n"
+       "(def- mk-u8 ((n i64) (s i64)) -> u8-vec (fill-u8 (u8-vec-make n 0) 0 n s))\n"
+       "(def- su8 ((v u8-vec)) -> str (psha (bytes-from-tvec v 0 (u8-vec-len v))))\n"
+       "(def- mk-i64 ((xs (list i64)) (i i64) (o !i64-vec)) -> i64-vec\n"
+       "  (if (null xs) o (mk-i64 (cdr xs) (fx+ i 1) (i64-vec-set o i (car xs)))))\n"
+       "(def- f-i32 ((v !i32-vec) (i i64) (n i64) (s i64)) -> i32-vec\n"
+       "  (if (fx>= i n) v (f-i32 (i32-vec-set v i (fx- (fxand (fx+ (fx* i 131) (fx* s 977)) 65535) 32768)) (fx+ i 1) n s)))\n"
+       "(def- i32b ((v i32-vec) (i i64) (n i64) (o !u8-vec)) -> u8-vec\n"
+       "  (if (fx>= i n) o (i32b v (fx+ i 1) n (u8-vec-set-u32 o (fxshl i 2) (fxand (i32-vec-ref v i) 4294967295)))))\n"
+       "(def- t-bo ((op i64) (ls (list i64)) (acc str)) -> str\n"
+       "  (cond ((fx> op 5) acc) ((null ls) (t-bo (fx+ op 1) '(0 1 15 16 17 31 32 64) acc))\n"
+       "    (t (let ((n (car ls))) (t-bo op (cdr ls) (psha (cat acc (su8 (u8-vec-byte-op op (mk-u8 (fx+ n 3) 9) 1 (mk-u8 (fx+ n 5) (fx+ 11 op)) 2 (mk-u8 (fx+ n 7) (fx+ 53 op)) 3 n)))))))))\n"
+       "(def- t-sw ((ps (list i64)) (ls (list i64)) (acc str)) -> str\n"
+       "  (cond ((null ps) acc) ((null ls) (t-sw (cdr ps) '(0 1 3 4 5 15 16 17 32 64) acc))\n"
+       "    (t (let* ((n (car ls)) (nb (fxshl n 2))) (t-sw ps (cdr ls) (psha (cat acc (su8 (u8-vec-swizzle4 (mk-u8 (fx+ nb 8) 33) 3 (mk-u8 (fx+ nb 8) (fx+ 7 (car ps))) 5 (car ps) n)))))))))\n"
+       "(def- t-il ((ch i64) (ls (list i64)) (acc str)) -> str\n"
+       "  (cond ((fx> ch 4) acc) ((null ls) (t-il (fx+ ch 1) '(0 1 15 16 17 31 32 64) acc))\n"
+       "    (t (let* ((n (car ls)) (st (fx+ n 5)) (p (u8-vec-deinterleave (mk-u8 (fx+ (fx* st ch) 9) 41) 3 st (mk-u8 (fx+ (fx* n ch) 7) (fx+ 19 ch)) 2 ch n))\n"
+       "              (r (u8-vec-interleave (mk-u8 (fx+ (fx* n ch) 9) 71) 4 p 3 st ch n)))\n"
+       "         (t-il ch (cdr ls) (psha (cat acc (su8 p) (su8 r))))))))\n"
+       "(def- t-mc ((ls (list i64)) (acc str)) -> str\n"
+       "  (if (null ls) acc\n"
+       "    (let* ((n (car ls)) (sz (fx+ (fx* n 4) 64)) (offs (mk-i64 '(1 2 3 4) 0 (i64-vec-make 4 0)))\n"
+       "           (s0 (mk-u8 sz 13)) (s1 (mk-u8 sz 29)) (s2 (mk-u8 sz 47)) (s3 (mk-u8 sz 83))\n"
+       "           (o0 (u8-vec-macc-u8 (mk-u8 (fx+ n 8) 5) 2 s0 s1 s2 s3 offs (mk-i64 (list 4 n 298 409 -100 -208 1 -2 -4 0 -17000 8) 0 (i64-vec-make 12 0))))\n"
+       "           (o1 (u8-vec-macc-u8 (mk-u8 (fx+ n 8) 5) 2 s0 s1 s2 s3 offs (mk-i64 (list 3 n 65535 -65535 32768 0 2 3 4 1 500000 10) 0 (i64-vec-make 12 0)))))\n"
+       "      (t-mc (cdr ls) (psha (cat acc (su8 o0) (su8 o1)))))))\n"
+       "(def- rh-t ((d i64) (oc i64) (sw i64) (ti i64-vec) (tw i64-vec) (to i64-vec) (m i64)) -> (vec i64-vec)\n"
+       "  (if (fx>= d oc) (vec ti tw (i64-vec-set to oc (fxshl oc 2)))\n"
+       "    (let* ((b (fxshl d 2)) (p0 (mod (fx* d 3) sw)) (w0 (if (fx= m 0) -1200 1200)) (w3 (if (fx= m 0) -1016 1016)))\n"
+       "      (rh-t (fx+ d 1) oc sw (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set ti b p0) (fx+ b 1) (mod (fx+ p0 1) sw)) (fx+ b 2) (mod (fx+ p0 2) sw)) (fx+ b 3) (mod (fx+ p0 3) sw))\n"
+       "            (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tw b w0) (fx+ b 1) 9500) (fx+ b 2) 9100) (fx+ b 3) w3) (i64-vec-set to d b) m))))\n"
+       "(def- t-rs ((oc i64) (m i64)) -> str\n"
+       "  (let* ((sw (fx+ oc 16)) (tp (rh-t 0 oc sw (i64-vec-make (fxshl oc 2) 0) (i64-vec-make (fxshl oc 2) 0) (i64-vec-make (fx+ oc 1) 0) m))\n"
+       "         (hb (u8-vec-resample-h (i32-vec-make (fx+ (fxshl oc 2) 4) 0) 0 (mk-u8 (fx+ (fxshl sw 2) 8) (fx+ 61 m)) 4 (at tp 0) (at tp 1) (at tp 2)\n"
+       "               (mk-i64 (list oc 4 m (if (fx= m 0) 8192 10408) (if (fx= m 0) 14 20816)) 0 (i64-vec-make 5 0))))\n"
+       "         (hs (fxshl oc 2)) (vh (f-i32 (i32-vec-make (fx* 4 (fx+ hs 4)) 0) 0 (fx* 4 (fx+ hs 4)) (fx+ 17 m)))\n"
+       "         (vd (u8-vec-resample-v16 (u8-vec-make (fx+ hs 8) 0) 3 vh hs (mk-i64 '(0 1 2 3) 0 (i64-vec-make 4 0))\n"
+       "               (mk-i64 (if (fx= m 0) '(-1024 9216 9216 -1024) '(4096 4096 4096 4096)) 0 (i64-vec-make 4 0))\n"
+       "               (mk-i64 '(0 4) 0 (i64-vec-make 2 0)) (mk-i64 (list oc 1 4 0 0 hs m 8192 (if (fx= m 0) 14 16384)) 0 (i64-vec-make 9 0)))))\n"
+       "    (psha (cat (su8 (i32b hb 0 (i32-vec-len hb) (u8-vec-make (fxshl (i32-vec-len hb) 2) 0))) (su8 vd)))))\n"
+       "(def main () -> i64 (!io)\n"
+       "  (print (psha (cat (t-bo 0 '(0 1 15 16 17 31 32 64) \"bo\") (t-sw '(1546 2691 2628 2560) '(0 1 3 4 5 15 16 17 32 64) \"sw\")\n"
+       "                    (t-il 2 '(0 1 15 16 17 31 32 64) \"il\") (t-mc '(0 1 15 16 17 31 32 64) \"mc\")\n"
+       "                    (t-rs 16 0) (t-rs 17 1) (t-rs 64 0)))) 0)\n"))
+
+;; JS checker verifying SIMD128 v128/0xFD emission vs --wasm-no-simd zero-v128 and exact output parity.
+(def- r4-simd-js-src () -> str
+  (cat "const fs = require('fs');\n"
+       "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 127) << s; if ((x & 128) === 0) return [r >>> 0, p]; s += 7; } }\n"
+       "function scanCode(b) {\n"
+       "  let p = 8, v128 = 0, fd = 0;\n"
+       "  while (p < b.length) { const id = b[p++]; const [sz, q] = uleb(b, p); p = q; const end = p + sz;\n"
+       "    if (id === 10) { const [n, q0] = uleb(b, p); let c = q0;\n"
+       "      for (let i = 0; i < n; i++) { const [bs, q1] = uleb(b, c); const be = q1 + bs; const [nd, q2] = uleb(b, q1); let lp = q2;\n"
+       "        for (let d = 0; d < nd; d++) { const [cnt, q3] = uleb(b, lp); if (b[q3] === 0x7b) v128 += cnt; lp = q3 + 1; }\n"
+       "        for (let k = lp; k < be; k++) if (b[k] === 0xfd) fd++; c = be; } }\n"
+       "    p = end; }\n"
+       "  return { v128, fd };\n"
+       "}\n"
+       "function runW(b) { const ex = new WebAssembly.Instance(new WebAssembly.Module(b), {}).exports; ex.main();\n"
+       "  return Buffer.from(ex.memory.buffer, ex.alien_out_ptr(), ex.alien_out_len()).toString('utf8').trim(); }\n"
+       "const bS = fs.readFileSync(process.argv[2]), bN = fs.readFileSync(process.argv[3]), want = process.argv[4];\n"
+       "const sS = scanCode(bS), sN = scanCode(bN);\n"
+       "if (sS.v128 <= 0 || sS.fd <= 0) { console.error('SIMD missing v128/0xFD: ' + JSON.stringify(sS)); process.exit(1); }\n"
+       "if (sN.v128 !== 0) { console.error('nosimd leaked v128: ' + JSON.stringify(sN)); process.exit(1); }\n"
+       "const oS = runW(bS), oN = runW(bN);\n"
+       "if (oS !== want || oN !== want) { console.error('parity mismatch: want=' + want + ' simd=' + oS + ' nosimd=' + oN); process.exit(1); }\n"
+       "console.log('R4_WASM_SIMD_OK v128=' + sS.v128 + ' fd=' + sS.fd);\n"))
+
+;; Verifies all 7 R4 media builtins under Wasm32 SIMD128 vs --wasm-no-simd vs native x86-64 -O2.
+(def- run-r4-simd-parity-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "r4_simd_parity.aln"))
+         (ws (sh/path-join tmp "r4_simd_parity_simd.wasm"))
+         (wn (sh/path-join tmp "r4_simd_parity_nosimd.wasm"))
+         (js (sh/path-join tmp "run_r4_simd_parity.js"))
+         (_ (write-file src (r4-simd-probe-src)))
+         (_ (write-file js (r4-simd-js-src)))
+         (rn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--run" "main") ""))
+         (bs (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-max-pages" "4096"
+                                "--lib-dir" "lib" "--file" src "--out-obj" ws) ""))
+         (bn (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-no-simd" "--wasm-max-pages" "4096"
+                                "--lib-dir" "lib" "--file" src "--out-obj" wn) "")))
+    (cond
+      ((or (not (= (at rn 0) 0)) (not (= (at bs 0) 0)) (not (= (at bn 0) 0)))
+       (progn (print (cat "[FAIL] r4 wasm32 simd parity build: " (s/trim (cat (at rn 2) (cat (at bs 2) (at bn 2)))))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] r4 wasm32 simd parity: no node/bun runtime found") 0))
+      (t
+       (let* ((lines (s/split-lines (s/trim (at rn 1))))
+              (want (s/trim (nth (if (fx>= (len lines) 2) (fx- (len lines) 2) 0) lines)))
+              (run1 (lambda ((eng (pair str str)) (nm str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) js ws wn want) "")))
+                          (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] r4 wasm32 simd parity " nm ": " (s/trim (at r 2)))) 1))))))
+              (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
+         (if (= f 0) (progn (print "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check") 0) f))))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -1213,8 +1316,9 @@
              (f-jsoak (if (= eng-fail 0) (run-jpeg-w10-soak20 alien tmp node-st bun-st) 0))
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
+             (f-r4 (if (= eng-fail 0) (run-r4-simd-parity-check alien tmp node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (nth 0 f-neg-l))))))))))))
+             (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (nth 0 f-neg-l)))))))))))))
         (if (= tot 0)
           (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=29 cells=4 h4=1 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
