@@ -1192,7 +1192,7 @@
                    ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= sb m)) (list 0))
                    ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 0 1))
                    ((and (fx= sa rv) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 1))
-                   ((and (fx= sa f) (fx= sb rv)) (list 0))
+                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= sb rv)) (list 0))
                    (t nil)))
              (w0 (cond
                    ((not want-w0) (BPK-ANC-NONE))
