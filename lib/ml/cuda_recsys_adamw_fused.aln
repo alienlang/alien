@@ -90,8 +90,8 @@
       (cond
         ((not (faw-gdt-ok-p gdt)) "unsupported gdt (expected f32, bf16, or f16)")
         ((or (fx<= n 0) (fx> n 4294967295)) "n must be in [1, 4294967295]")
-        ((or (not (f64= eps eps)) (not (f64= (f64- eps eps) 0.0)) (f64< eps 1e-30))
-         "amax-eps must be finite and >= 1e-30")
+        ((or (f64< eps 1e-30) (not (f64< eps 3.4028235677973366e38)))
+         "amax-eps must be f32-finite and >= 1e-30")
         (t ""))))
 
   ;; Encode runtime flags bitmask for faw_step: bit0=bf16, bit1=fp8, bit2=amax, bit3=in-place.
@@ -472,65 +472,69 @@
   ;; Emit thread-0 FP64 control & state-advance body for faw_gnorm_s2.
   (def- gnorm-s2-t0-body () -> (list str)
     (list
-      ;; Load ctrl[0..7] -> %f0..%f7: lr, b1, b2, eps, wd, inv_gs, max_norm, fp8_is
-      "  ld.global.f32 %f0, [%rd2]; ld.global.f32 %f1, [%rd2+4];"
-      "  ld.global.f32 %f2, [%rd2+8]; ld.global.f32 %f3, [%rd2+12];"
-      "  ld.global.f32 %f4, [%rd2+16]; ld.global.f32 %f5, [%rd2+20];"
-      "  ld.global.f32 %f6, [%rd2+24]; ld.global.f32 %f7, [%rd2+28];"
-      ;; Load state_in[0..2] -> %fd2(t), %fd3(b1^t), %fd4(b2^t) BEFORE writing state_out!
-      "  ld.global.f64 %fd2, [%rd3]; ld.global.f64 %fd3, [%rd3+8]; ld.global.f64 %fd4, [%rd3+16];"
-      ;; Validate sum_sq, inv_gs, and all ctrl[0..7] hyperparameters fail-closed into %r48
-      "  testp.finite.f64 %p4, %fd0; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f0; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.lt.f32 %p4, %f0, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f1; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.lt.f32 %p4, %f1, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.ge.f32 %p4, %f1, 0f3f800000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f2; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.lt.f32 %p4, %f2, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.ge.f32 %p4, %f2, 0f3f800000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f3; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.le.f32 %p4, %f3, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f4; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.lt.f32 %p4, %f4, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f5; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.lt.f32 %p4, %f5, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f6; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  testp.finite.f32 %p4, %f7; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.lt.f32 %p4, %f7, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  max.f64 %fd0, %fd0, 0d0000000000000000; sqrt.rn.f64 %fd5, %fd0;"
-      "  cvt.f64.f32 %fd6, %f5; mul.rn.f64 %fd5, %fd5, %fd6;"
-      "  testp.finite.f64 %p4, %fd5; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;"
-      "  setp.ne.u32 %p5, %r48, 0;"
-      ;; Applied path: clip_coef in FP64, exact step & beta^t advance
-      "  cvt.f64.f32 %fd7, %f6;"
-      "  setp.gt.u32 %p6, %r2, 0; setp.gt.f64 %p7, %fd7, 0d0000000000000000; and.pred %p6, %p6, %p7;"
-      "  setp.gt.f64 %p7, %fd5, %fd7; and.pred %p6, %p6, %p7;"
-      "  max.f64 %fd8, %fd5, 0d3d719799812dea11; div.rn.f64 %fd9, %fd7, %fd8;"
-      "  selp.f64 %fd9, %fd9, 0d3ff0000000000000, %p6;"
-      "  mul.rn.f64 %fd10, %fd6, %fd9;"
-      "  add.rn.f64 %fd11, %fd2, 0d3ff0000000000000;"
-      "  cvt.f64.f32 %fd12, %f1; mul.rn.f64 %fd12, %fd3, %fd12;"
-      "  cvt.f64.f32 %fd13, %f2; mul.rn.f64 %fd13, %fd4, %fd13;"
-      "  sub.rn.f64 %fd14, 0d3ff0000000000000, %fd12; max.f64 %fd14, %fd14, 0d3d719799812dea11;"
-      "  sub.rn.f64 %fd15, 0d3ff0000000000000, %fd13; max.f64 %fd15, %fd15, 0d3d719799812dea11;"
-      "  cvt.f64.f32 %fd8, %f0; div.rn.f64 %fd14, %fd8, %fd14;"
-      "  sqrt.rn.f64 %fd15, %fd15; div.rn.f64 %fd15, 0d3ff0000000000000, %fd15;"
-      "  cvt.f64.f32 %fd9, %f4; mul.rn.f64 %fd9, %fd8, %fd9; sub.rn.f64 %fd9, 0d3ff0000000000000, %fd9;"
-      ;; Select between applied and skipped (%p5 = found_inf != 0)
-      "  selp.f64 %fd11, %fd2, %fd11, %p5; selp.f64 %fd12, %fd3, %fd12, %p5; selp.f64 %fd13, %fd4, %fd13, %p5;"
-      "  st.global.f64 [%rd5], %fd11; st.global.f64 [%rd5+8], %fd12; st.global.f64 [%rd5+16], %fd13;"
-      "  cvt.rn.f32.f64 %f8, %fd10; selp.f32 %f8, 0f00000000, %f8, %p5;"
-      "  cvt.rn.f32.f64 %f9, %fd14; selp.f32 %f9, 0f00000000, %f9, %p5;"
-      "  cvt.rn.f32.f64 %f10, %fd15; selp.f32 %f10, 0f3f800000, %f10, %p5;"
-      "  cvt.rn.f32.f64 %f11, %fd9; selp.f32 %f11, 0f3f800000, %f11, %p5;"
-      "  cvt.rn.f32.f64 %f12, %fd5; selp.f32 %f12, 0f00000000, %f12, %p5;"
-      "  selp.f32 %f13, 0f3f800000, 0f00000000, %p5;"
-      ;; step_ctx[0..7]: eff_gs, step_size, inv_sqrt_bc2, decay_mult, gnorm, found_inf, fp8_is, skip_flag
-      "  st.global.f32 [%rd4], %f8; st.global.f32 [%rd4+4], %f9;"
-      "  st.global.f32 [%rd4+8], %f10; st.global.f32 [%rd4+12], %f11;"
-      "  st.global.f32 [%rd4+16], %f12; st.global.f32 [%rd4+20], %f13;"
-      "  st.global.f32 [%rd4+24], %f7; st.global.f32 [%rd4+28], %f13;"))
+      "  ld.global.f32 %f0, [%rd2]; ld.global.f32 %f1, [%rd2+4];
+  ld.global.f32 %f2, [%rd2+8]; ld.global.f32 %f3, [%rd2+12];
+  ld.global.f32 %f4, [%rd2+16]; ld.global.f32 %f5, [%rd2+20];
+  ld.global.f32 %f6, [%rd2+24]; ld.global.f32 %f7, [%rd2+28];
+  ld.global.f64 %fd2, [%rd3]; ld.global.f64 %fd3, [%rd3+8]; ld.global.f64 %fd4, [%rd3+16];
+  testp.finite.f64 %p4, %fd0; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f64 %p4, %fd0, 0d0000000000000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f64 %p4, %fd2; not.pred %p4, %p4; setp.lt.f64 %p6, %fd2, 0d0000000000000000; or.pred %p4, %p4, %p6; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.ltu.f64 %p4, %fd3, 0d0000000000000000; setp.gtu.f64 %p6, %fd3, 0d3ff0000000000000; or.pred %p4, %p4, %p6; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.ltu.f64 %p4, %fd4, 0d0000000000000000; setp.gtu.f64 %p6, %fd4, 0d3ff0000000000000; or.pred %p4, %p4, %p6; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f0; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f32 %p4, %f0, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f1; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f32 %p4, %f1, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.ge.f32 %p4, %f1, 0f3f800000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f2; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f32 %p4, %f2, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.ge.f32 %p4, %f2, 0f3f800000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f3; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.le.f32 %p4, %f3, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f4; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f32 %p4, %f4, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f5; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f32 %p4, %f5, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f6; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  testp.finite.f32 %p4, %f7; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.lt.f32 %p4, %f7, 0f00000000; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  max.f64 %fd0, %fd0, 0d0000000000000000; sqrt.rn.f64 %fd5, %fd0;
+  cvt.f64.f32 %fd6, %f5; mul.rn.f64 %fd5, %fd5, %fd6;
+  testp.finite.f64 %p4, %fd5; not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  cvt.f64.f32 %fd7, %f6;
+  setp.gt.u32 %p6, %r2, 0; setp.gt.f64 %p7, %fd7, 0d0000000000000000; and.pred %p6, %p6, %p7;
+  setp.gt.f64 %p7, %fd5, %fd7; and.pred %p6, %p6, %p7;
+  max.f64 %fd8, %fd5, 0d3d719799812dea11; div.rn.f64 %fd9, %fd7, %fd8;
+  selp.f64 %fd9, %fd9, 0d3ff0000000000000, %p6;
+  mul.rn.f64 %fd10, %fd6, %fd9;
+  add.rn.f64 %fd11, %fd2, 0d3ff0000000000000;
+  cvt.f64.f32 %fd12, %f1; mul.rn.f64 %fd12, %fd3, %fd12;
+  cvt.f64.f32 %fd13, %f2; mul.rn.f64 %fd13, %fd4, %fd13;
+  sub.rn.f64 %fd14, 0d3ff0000000000000, %fd12; max.f64 %fd14, %fd14, 0d3d719799812dea11;
+  sub.rn.f64 %fd15, 0d3ff0000000000000, %fd13; max.f64 %fd15, %fd15, 0d3d719799812dea11;
+  cvt.f64.f32 %fd8, %f0; div.rn.f64 %fd14, %fd8, %fd14;
+  sqrt.rn.f64 %fd15, %fd15; div.rn.f64 %fd15, 0d3ff0000000000000, %fd15;
+  cvt.f64.f32 %fd9, %f4; mul.rn.f64 %fd9, %fd8, %fd9; sub.rn.f64 %fd9, 0d3ff0000000000000, %fd9;
+  cvt.rn.f32.f64 %f8, %fd10; cvt.rn.f32.f64 %f9, %fd14;
+  cvt.rn.f32.f64 %f10, %fd15; cvt.rn.f32.f64 %f11, %fd9;
+  testp.finite.f32 %p4, %f8; testp.finite.f32 %p6, %f9; and.pred %p4, %p4, %p6;
+  testp.finite.f32 %p6, %f10; and.pred %p4, %p4, %p6;
+  testp.finite.f32 %p6, %f11; and.pred %p4, %p4, %p6;
+  not.pred %p4, %p4; selp.u32 %r50, 1, 0, %p4; or.b32 %r48, %r48, %r50;
+  setp.ne.u32 %p5, %r48, 0;
+  selp.f64 %fd11, %fd2, %fd11, %p5; selp.f64 %fd12, %fd3, %fd12, %p5; selp.f64 %fd13, %fd4, %fd13, %p5;
+  st.global.f64 [%rd5], %fd11; st.global.f64 [%rd5+8], %fd12; st.global.f64 [%rd5+16], %fd13;
+  selp.f32 %f8, 0f00000000, %f8, %p5;
+  selp.f32 %f9, 0f00000000, %f9, %p5;
+  selp.f32 %f10, 0f3f800000, %f10, %p5;
+  selp.f32 %f11, 0f3f800000, %f11, %p5;
+  cvt.rn.f32.f64 %f12, %fd5; selp.f32 %f12, 0f00000000, %f12, %p5;
+  selp.f32 %f13, 0f3f800000, 0f00000000, %p5;
+  st.global.f32 [%rd4], %f8; st.global.f32 [%rd4+4], %f9;
+  st.global.f32 [%rd4+8], %f10; st.global.f32 [%rd4+12], %f11;
+  st.global.f32 [%rd4+16], %f12; st.global.f32 [%rd4+20], %f13;
+  st.global.f32 [%rd4+24], %f7; st.global.f32 [%rd4+28], %f13;"))
 
   ;; Emit PTX module for Stage-2 global grad-norm reduction & step context builder.
   (def faw-gnorm-s2-ptx ((arch str)) -> str
@@ -733,7 +737,7 @@
           "  ld.global.f32 %f25, [%rd5]; ld.global.f32 %f26, [%rd5+4];"
           "  ld.global.f32 %f27, [%rd5+8]; ld.global.f32 %f28, [%rd5+12];"
           "  ld.global.f32 %f29, [%rd5+24]; ld.global.f32 %f30, [%rd5+28];"
-          "  setp.ne.f32 %p14, %f30, 0f00000000;"
+          "  setp.neu.f32 %p14, %f30, 0f00000000;"
           "  mov.f32 %f40, 0f00000000;"
           ;; CTA-uniform < 2 us zero-write early exit on skipped in-place Inf/NaN step!
           "  and.pred %p1, %p13, %p14; @!%p1 bra L_STEP_RUN;"
@@ -809,7 +813,7 @@
               "  st.global.f32 [%rd2], %f40;"
               ;; Check in_place skip -> preserve previous fp8_inv_scale (step_ctx[6])!
               "  ld.global.f32 %f13, [%rd1+24]; ld.global.f32 %f14, [%rd1+28];"
-              "  setp.ne.u32 %p5, %r3, 0; setp.ne.f32 %p6, %f14, 0f00000000; and.pred %p5, %p5, %p6;"
+              "  setp.ne.u32 %p5, %r3, 0; setp.neu.f32 %p6, %f14, 0f00000000; and.pred %p5, %p5, %p6;"
               ;; next_inv_scale: NaN if amax non-finite (NaN or Inf), 1.0 if amax==0, else min(FLT_MAX, 448/max(amax,eps))
               "  testp.finite.f32 %p3, %f40; not.pred %p3, %p3;"
               "  setp.eq.f32 %p4, %f40, 0f00000000;"
