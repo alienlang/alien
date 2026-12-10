@@ -1,0 +1,261 @@
+;;; tests/audio_rt/rnn_vad_test.aln -- Pure (`--caps none --strict-types`) Wave P2-3 unit & 3-backend audit suite:
+;;;   1. 480-pt real FFT (`nodes_rnn_vad_fft`) `< 1e-5` rel L2 error vs exact `f64` DFT at FloatS16 scale on both
+;;;      `fused` and `unfused` profiles, plus exact `out[1] == 0.0` when `zero-nyq = t`.
+;;;   2. `TansigApproximated` / `SigmoidApproximated` NaN, `±Inf`, `±8.0`, sign-symmetry, and `tanh` accuracy.
+;;;   3. `w7-rnn-vad-program` (`16/24/32/48 kHz`, `fused` + `unfused`) passes `check`, `bounds`, `guards`,
+;;;      `work`, `program-violations`, `emit_c11`, `emit_wasm` + `wasm_audit`, and `emit_a64` (ELF + Mach-O).
+;;;   4. `w10b-full-program` (`16/32/48 kHz`, `fused` + `unfused`) passes all checks & 3-backend audits.
+;;;   5. `w7-rnn-vad-program` silence, NaN/`±Inf` resilience, and irregular 128/112 split determinism via `sched`.
+;;; Pure (`--strict-types --caps none -O2`). Returns 0 on pass, else 1-based failing group index.
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.check :as ck)
+(import audio_rt.bounds :as bn)
+(import audio_rt.guards :as gd)
+(import audio_rt.work :as wk)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_rnn_vad_fft :as rvfft)
+(import audio_rt.nodes_rnn_vad :as nrv)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.obj_macho :as om)
+(import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+
+;; Repeat f64 `v` `n` times.
+(def- rep-f ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-f (fx- n 1) v (cons v acc))))
+
+;; True when `p` passes `check`, `bounds`, `guards`, `work`, and `program-violations`.
+(def- check-ir ((p sc/Program)) -> bool
+  (let ((k (sc/program-kernel p)))
+    (and (null (ck/kernel-check-violations k))
+         (null (bn/kernel-bounds-violations k))
+         (null (gd/guard-violations k nil))
+         (null (wk/ceiling-violations k (sc/sched-template-costs p)))
+         (null (sc/program-violations p)))))
+
+;; True when `(pf, pu)` pass all IR verifiers, C11, audited Wasm32, audited AArch64 ELF + Mach-O,
+;; and profile-qualified (`_fused`/`_unfused`) Lean 4 certificate emission with zero source-rule violations.
+(def- check-3be ((pf sc/Program) (pu sc/Program)) -> bool
+  (and (check-ir pf)
+       (check-ir pu)
+       (match (c11/emit-c11 pf) ((res/Ok _) t) (_ nil))
+       (match (c11/emit-c11 pu) ((res/Ok _) t) (_ nil))
+       (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
+       (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
+       (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))
+       (match (ce/cert-for-program-profile pf) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))
+       (match (ce/cert-for-program-profile pu) ((res/Ok s) (null (cert/cert-source-violations s))) (_ nil))))
+
+;; Build deterministic 480-sample FloatS16-scale test signal for 480-pt FFT verification.
+(def- fft-test-sig ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 480) (reverse acc)
+    (let* ((fi (f64 i))
+           (v (f64+ (f64* 4500.0 (mp/sin (f64* 0.173 fi)))
+                    (f64+ (f64* 3100.0 (mp/cos (f64* 0.791 fi)))
+                          (f64* 1800.0 (mp/sin (f64* 2.13 fi)))))))
+      (fft-test-sig (fx+ i 1) (cons v acc)))))
+
+;; Fill an unboxed `f64-vec` from list `xs`.
+(def- fill-fv ((xs (list f64)) (v f64-vec) (i i64)) -> f64-vec
+  (if (null xs) v (fill-fv (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+
+;; Convert list of `f64` to unboxed `f64-vec`.
+(def- list->fv ((xs (list f64))) -> f64-vec (fill-fv xs (f64-vec-make (len xs) 0.0) 0))
+
+;; Exact `f64` DFT bin `k` (`Re . Im`) of 480-sample vector `xs`.
+(def- dft480-bin ((xs f64-vec) (k i64) (n i64) (sr f64) (sm f64)) -> (pair f64 f64)
+  (if (fx>= n 480) (cons sr sm)
+    (let* ((ang (f64/ (f64* -6.2831853071795864769 (f64 (fx* k n))) 480.0))
+           (x (f64-vec-ref xs n)))
+      (dft480-bin xs k (fx+ n 1) (f64+ sr (f64* x (mp/cos ang))) (f64+ sm (f64* x (mp/sin ang)))))))
+
+;; Compute `(err2 . ref2)` between PFFFT-ordered `got[0..479]` and exact `f64` DFT across all bins `k = 0..239`.
+(def- fft480-l2-loop ((xs f64-vec) (got f64-vec) (zero-nyq bool) (k i64) (err2 f64) (ref2 f64)) -> (pair f64 f64)
+  (if (fx>= k 240)
+    (let* ((nyq (if zero-nyq 0.0 (car (dft480-bin xs 240 0 0.0 0.0))))
+           (d (f64- (f64-vec-ref got 1) nyq)))
+      (cons (f64+ err2 (f64* d d)) (f64+ ref2 (f64* nyq nyq))))
+    (let* ((b (dft480-bin xs k 0 0.0 0.0))
+           (rr (car b)) (rm (cdr b)))
+      (if (fx= k 0)
+        (let ((d (f64- (f64-vec-ref got 0) rr)))
+          (fft480-l2-loop xs got zero-nyq 1 (f64+ err2 (f64* d d)) (f64+ ref2 (f64* rr rr))))
+        (let* ((dr (f64- (f64-vec-ref got (fxshl k 1)) rr))
+               (dm (f64- (f64-vec-ref got (fx+ (fxshl k 1) 1)) rm)))
+          (fft480-l2-loop xs got zero-nyq (fx+ k 1)
+                          (f64+ err2 (f64+ (f64* dr dr) (f64* dm dm)))
+                          (f64+ ref2 (f64+ (f64* rr rr) (f64* rm rm)))))))))
+
+;; Absolute value in f64.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Run `fft480-test-program` on `sig` and verify rel L2 error `< 1e-5` (plus exact `0.0` Nyquist when `zero-nyq`).
+(def- check-fft480-one ((sig (list f64)) (sv f64-vec) (fused bool) (zero-nyq bool)) -> bool
+  (let* ((p (rvfft/fft480-test-program fused zero-nyq))
+         (s0 (cdr (sc/sched-init p (sc/sched-empty p) 24000)))
+         (z (rep-f 480 0.0 nil))
+         (o0 (sc/sched-process p s0 (list sig) 480))
+         (o1 (sc/sched-process p (sc/schedout-state o0) (list z) 480))
+         (gv (list->fv (car (sc/schedout-outs o1))))
+         (lr (fft480-l2-loop sv gv zero-nyq 0 0.0 0.0))
+         (rel2 (f64/ (car lr) (f64+ (cdr lr) 1.0e-30))))
+    (and (check-ir p)
+         (if zero-nyq (f64= (f64-vec-ref gv 1) 0.0) t)
+         (f64< rel2 1.0e-10))))
+
+;; 1. 480-pt real FFT accuracy (`< 1e-5` rel L2 vs `f64` DFT) on both `fused` and `unfused` + 3-backend audit.
+(def- t-fft480 () -> bool
+  (let* ((sig (fft-test-sig 0 nil))
+         (sv (list->fv sig)))
+    (and (check-fft480-one sig sv t nil)
+         (check-fft480-one sig sv nil nil)
+         (check-fft480-one sig sv t t)
+         (check-fft480-one sig sv nil t)
+         (check-3be (rvfft/fft480-test-program t t) (rvfft/fft480-test-program nil t)))))
+
+;; Exact `tanh(x)` in f64 for accuracy check.
+(def- f64-tanh ((x f64)) -> f64
+  (let ((e2 (mp/exp (f64* 2.0 x))))
+    (f64/ (f64- e2 1.0) (f64+ e2 1.0))))
+
+;; Verify `TansigApproximated` and `SigmoidApproximated` on NaN, `±Inf`, `±8`, `0`, sign symmetry, and `tanh`.
+(def- check-tansig-one ((fused bool)) -> bool
+  (let* ((p (nrv/tansig-test-program fused))
+         (s0 (cdr (sc/sched-init p (sc/sched-empty p) 24000)))
+         (nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (xs (list nan pinf ninf 8.0 -8.0 0.0 0.5 -0.5 1.37 -1.37 4.2 -4.2 7.99 -7.99))
+         (o (sc/sched-process p s0 (list xs) (len xs)))
+         (tv (list->fv (nth 0 (sc/schedout-outs o))))
+         (sv (list->fv (nth 1 (sc/schedout-outs o)))))
+    (and (check-ir p)
+         ;; NaN -> 1.0, +Inf -> 1.0, -Inf -> -1.0, +8 -> 1.0, -8 -> -1.0, 0 -> 0.0
+         (f64= (f64-vec-ref tv 0) 1.0) (f64= (f64-vec-ref sv 0) 1.0)
+         (f64= (f64-vec-ref tv 1) 1.0) (f64= (f64-vec-ref tv 2) -1.0)
+         (f64= (f64-vec-ref tv 3) 1.0) (f64= (f64-vec-ref tv 4) -1.0)
+         (f64= (f64-vec-ref tv 5) 0.0) (f64= (f64-vec-ref sv 5) 0.5)
+         ;; Exact antisymmetry and `< 5e-5` error vs `tanh(x)`
+         (f64= (f64-vec-ref tv 6) (f64- 0.0 (f64-vec-ref tv 7)))
+         (f64= (f64-vec-ref tv 8) (f64- 0.0 (f64-vec-ref tv 9)))
+         (f64= (f64-vec-ref tv 10) (f64- 0.0 (f64-vec-ref tv 11)))
+         (f64< (fabs (f64- (f64-vec-ref tv 6) (f64-tanh 0.5))) 5.0e-5)
+         (f64< (fabs (f64- (f64-vec-ref tv 8) (f64-tanh 1.37))) 5.0e-5)
+         (f64< (fabs (f64- (f64-vec-ref tv 10) (f64-tanh 4.2))) 5.0e-5)
+         (f64< (fabs (f64- (f64-vec-ref tv 12) (f64-tanh 7.99))) 5.0e-5))))
+
+;; 2. `TansigApproximated` / `SigmoidApproximated` accuracy & 3-backend audit.
+(def- t-tansig () -> bool
+  (and (check-tansig-one t)
+       (check-tansig-one nil)
+       (check-3be (nrv/tansig-test-program t) (nrv/tansig-test-program nil))
+       (check-3be (nrv/rnn-net-only-program t) (nrv/rnn-net-only-program nil))))
+
+;; 3. `W7_rnn_vad` passes IR checks + C11 + audited Wasm32 + audited AArch64 across 16/24/32/48 kHz.
+(def- t-w7-backends () -> bool
+  (and (check-3be (nrv/w7-rnn-vad-program 16000 t) (nrv/w7-rnn-vad-program 16000 nil))
+       (check-3be (nrv/w7-rnn-vad-program 24000 t) (nrv/w7-rnn-vad-program 24000 nil))
+       (check-3be (nrv/w7-rnn-vad-program 32000 t) (nrv/w7-rnn-vad-program 32000 nil))
+       (check-3be (nrv/w7-rnn-vad-program 48000 t) (nrv/w7-rnn-vad-program 48000 nil))
+       (check-3be (nrv/features-trace-program t) (nrv/features-trace-program nil))))
+
+;; 4. `W10b_full` passes IR checks + C11 + audited Wasm32 + audited AArch64 across 16/32/48 kHz.
+(def- t-w10b-full-backends () -> bool
+  (and (check-3be (nrv/w10b-full-program 16000 t) (nrv/w10b-full-program 16000 nil))
+       (check-3be (nrv/w10b-full-program 32000 t) (nrv/w10b-full-program 32000 nil))
+       (check-3be (nrv/w10b-full-program 48000 t) (nrv/w10b-full-program 48000 nil))))
+
+;; Take first `n` elements of list `xs`.
+(def- take-n ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drop first `n` elements of list `xs`.
+(def- drop-n ((xs (list f64)) (n i64)) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Build 240-sample voiced-like harmonic test block.
+(def- voiced-240 ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 240) (reverse acc)
+    (let* ((t0 (f64/ (f64 i) 24000.0))
+           (v (f64+ (f64* 0.15 (mp/sin (f64* 6.2831853 (f64* 180.0 t0))))
+                    (f64* 0.10 (mp/sin (f64* 6.2831853 (f64* 540.0 t0)))))))
+      (voiced-240 (fx+ i 1) (cons v acc)))))
+
+;; 5. `W7_rnn_vad` silence -> 0.0, non-finite resilience -> finite in `[0, 1]`, and 128/112 split determinism.
+(def- t-w7-runtime () -> bool
+  (let* ((p (nrv/w7-rnn-vad-program 24000 t))
+         (s0 (cdr (sc/sched-init p (sc/sched-empty p) 24000)))
+         (z240 (rep-f 240 0.0 nil))
+         (v240 (voiced-240 0 nil))
+         (nan (f64/ 0.0 0.0))
+         (bad (cons nan (cons (f64/ 1.0 0.0) (rep-f 238 0.05 nil))))
+         ;; Full 240-frame calls: silence -> voiced -> non-finite -> silence -> silence (clears 20 ms ref frame) -> read
+         (o0 (sc/sched-process p s0 (list z240) 240))
+         (o1 (sc/sched-process p (sc/schedout-state o0) (list v240) 240))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list bad) 240))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list z240) 240))
+         (o4 (sc/sched-process p (sc/schedout-state o3) (list z240) 240))
+         (o5 (sc/sched-process p (sc/schedout-state o4) (list z240) 240))
+         (p-init (car (car (sc/schedout-outs o0))))
+         (p-sil0 (car (car (sc/schedout-outs o1))))
+         (p-voi (car (car (sc/schedout-outs o2))))
+         (p-bad (car (car (sc/schedout-outs o3))))
+         (p-sil1 (car (car (sc/schedout-outs o5))))
+         ;; Split 128 + 112 call equivalence on block 0 + block 1
+         (sa0 (sc/sched-process p s0 (list (take-n z240 128 nil)) 128))
+         (sa1 (sc/sched-process p (sc/schedout-state sa0) (list (drop-n z240 128)) 112))
+         (sb0 (sc/sched-process p (sc/schedout-state sa1) (list (take-n v240 128 nil)) 128))
+         (sb1 (sc/sched-process p (sc/schedout-state sb0) (list (drop-n v240 128)) 112))
+         (sc0 (sc/sched-process p (sc/schedout-state sb1) (list (take-n bad 128 nil)) 128))
+         (p-voi-split (car (car (sc/schedout-outs sc0)))))
+    (and (f64= p-init 0.0)
+         (f64= p-sil0 0.0)
+         (f64= (f64- p-voi p-voi) 0.0) (not (f64< p-voi 0.0)) (not (f64> p-voi 1.0))
+         (f64= (f64- p-bad p-bad) 0.0) (not (f64< p-bad 0.0)) (not (f64> p-bad 1.0))
+         (f64= p-sil1 0.0)
+         (f64= p-voi p-voi-split))))
+
+;; Return 0 when all groups pass, else 1-based failing group index.
+(def- first-fail ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
+
+;; 6. Resampled `W7_rnn_vad` (16k) & `W10b_full` (16k) NaN/Inf resilience, speech->silence->speech,
+;; and irregular 128-frame split determinism.
+(def- t-w10b-runtime () -> bool
+  (let* ((p7 (nrv/w7-rnn-vad-program 16000 t))
+         (s7 (cdr (sc/sched-init p7 (sc/sched-empty p7) 16000)))
+         (nan (f64/ 0.0 0.0))
+         (inf (f64/ 1.0 0.0))
+         (bad160 (cons nan (cons inf (cons (f64- 0.0 inf) (rep-f 157 0.04 nil)))))
+         (z160 (rep-f 160 0.0 nil))
+         (o7a (sc/sched-process p7 s7 (list bad160) 160))
+         (o7b (sc/sched-process p7 (sc/schedout-state o7a) (list z160) 160))
+         (q7 (car (car (sc/schedout-outs o7b))))
+         ;; W10b_full 16k: voiced -> NaN/Inf -> silence -> voiced + 128/32 irregular split determinism
+         (p10 (nrv/w10b-full-program 16000 t))
+         (s10 (cdr (sc/sched-init p10 (sc/sched-empty p10) 16000)))
+         (v160 (take-n (voiced-240 0 nil) 160 nil))
+         (r0 (sc/sched-process p10 s10 (list v160) 160))
+         (r1 (sc/sched-process p10 (sc/schedout-state r0) (list bad160) 160))
+         (r2 (sc/sched-process p10 (sc/schedout-state r1) (list z160) 160))
+         (r3 (sc/sched-process p10 (sc/schedout-state r2) (list v160) 160))
+         (y3 (car (car (sc/schedout-outs r3))))
+         (pr3 (car (car (cdr (sc/schedout-outs r3)))))
+         (sp0 (sc/sched-process p10 s10 (list (take-n v160 128 nil)) 128))
+         (sp1 (sc/sched-process p10 (sc/schedout-state sp0) (list (drop-n v160 128)) 32))
+         (sp2 (sc/sched-process p10 (sc/schedout-state sp1) (list (take-n bad160 128 nil)) 128))
+         (y-whole (car (car (sc/schedout-outs r1))))
+         (y-split (car (car (sc/schedout-outs sp2)))))
+    (and (f64= (f64- q7 q7) 0.0) (not (f64< q7 0.0)) (not (f64> q7 1.0))
+         (f64= (f64- y3 y3) 0.0)
+         (f64= (f64- pr3 pr3) 0.0) (not (f64< pr3 0.0)) (not (f64> pr3 1.0))
+         (f64= y-whole y-split))))
+
+;; Main entry point.
+(def main () -> i64
+  (first-fail (list (t-fft480) (t-tansig) (t-w7-backends) (t-w10b-full-backends)
+                    (t-w7-runtime) (t-w10b-runtime)) 1))
