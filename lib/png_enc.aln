@@ -8,31 +8,34 @@
   (import deflate :as z)
   (import image_ops :as ops)
 
-  ;; Signed magnitude cost of a filtered byte b in 0..255 (libpng minimum-sum-of-abs heuristic).
+  ;; Branchless signed magnitude cost of a filtered byte b in 0..255 (libpng minimum-sum-of-abs heuristic).
   (def- byte-cost ((b i64)) -> i64
-    (if (fx< b 128) b (fx- 256 b)))
+    (let* ((s (fx- (fxxor b 128) 128))
+           (m (fxshr s 60)))
+      (fx- (fxxor s m) m)))
 
-  ;; Compare 3*c-a-b to the sorted neighbors. This preserves the PNG Paeth ties.
+  ;; PNG Paeth predictor comparing 3*c - a - b to sorted (a, b), preserving exact a -> b -> c ties.
   (def- paeth ((a i64) (b i64) (c i64)) -> i64
-    (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+    (let* ((a-lo (fx<= a b))
+           (lo (if a-lo a b))
+           (hi (if a-lo b a))
            (t3 (fx- (fx* c 3) (fx+ a b))))
       (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
 
-  ;; Computes a filtered byte in the caller, keeping the filter choice and predictor inputs in registers.
-  (defmacro filt-byte (ft cur coff prev poff has-prev i bpp)
-    `(let* ((i# ,i) (x# (u8-vec-ref ,cur (fx+ ,coff i#))))
-       (if (fx= ,ft 0) x#
-         (let* ((left?# (fx>= i# ,bpp))
-                (a# (if (and (not (fx= ,ft 2)) left?#) (u8-vec-ref ,cur (fx+ ,coff (fx- i# ,bpp))) 0))
-                (b# (if (and (not (fx= ,ft 1)) ,has-prev) (u8-vec-ref ,prev (fx+ ,poff i#)) 0)))
-           (fxand (fx- x# (case ,ft
-                            (1 a#)
-                            (2 b#)
-                            (3 (fxshr (fx+ a# b#) 1))
-                            (else (paeth a# b# (if (and ,has-prev left?#)
-                                                 (u8-vec-ref ,prev (fx+ ,poff (fx- i# ,bpp))) 0))))) 255)))))
+  ;; Packs four bytes into one little-endian 32-bit word.
+  (defmacro pack4 (b0 b1 b2 b3)
+    `(fxor (fxor ,b0 (fxshl ,b1 8)) (fxor (fxshl ,b2 16) (fxshl ,b3 24))))
 
-  ;; Scores filter 0 (None) with 4-byte u8-vec-u32-at loads and early stop at best.
+  ;; Stores a 64-bit row cost in the 8-byte trailer of scratch buffer cb at offset rb.
+  (def- store-cost ((cb !u8-vec) (rb i64) (cost i64)) -> !u8-vec
+    (let (((cb1 !u8-vec) (u8-vec-set-u32 cb rb (fxand cost 4294967295))))
+      (u8-vec-set-u32 cb1 (fx+ rb 4) (fxand (fxshr cost 32) 4294967295))))
+
+  ;; Reads the 64-bit row cost from the 8-byte trailer of scratch buffer cb at offset rb (borrows cb).
+  (defmacro load-cost (cb rb)
+    `(fxor (u8-vec-u32-at ,cb ,rb) (fxshl (u8-vec-u32-at ,cb (fx+ ,rb 4)) 32)))
+
+  ;; Scores filter 0 (None) directly from cur using 4-byte loads without writing scratch.
   (def- score-none ((cur u8-vec) (coff i64) (i i64) (n i64) (acc i64) (best i64)) -> i64
     (cond
       ((fx>= acc best) acc)
@@ -46,86 +49,303 @@
       ((fx< i n) (score-none cur coff (fx+ i 1) n (fx+ acc (byte-cost (u8-vec-ref cur (fx+ coff i)))) best))
       (t acc)))
 
-  ;; Scores filter 1 (Sub) across i..n after prefix i < bpp, with early stop at best.
-  (def- score-sub ((cur u8-vec) (coff i64) (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
-    (cond
-      ((fx>= acc best) acc)
-      ((fx>= i n) acc)
-      (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
-                (a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0)))
-           (score-sub cur coff (fx+ i 1) n bpp (fx+ acc (byte-cost (fxand (fx- x a) 255))) best)))))
+  ;; Copies the prefix bytes [0, lim) verbatim into cb and returns the prefix cost in cb[rb..rb+8).
+  (def- copy-prefix ((cur u8-vec) (coff i64) (cb !u8-vec) (i i64) (lim i64) (rb i64) (acc i64)) -> !u8-vec
+    (if (fx>= i lim)
+      (store-cost cb rb acc)
+      (let ((x (u8-vec-ref cur (fx+ coff i))))
+        (copy-prefix cur coff (u8-vec-set cb i x) (fx+ i 1) lim rb (fx+ acc (byte-cost x))))))
 
-  ;; Scores filter 2 (Up) with 4-byte u8-vec-u32-at loads when has-prev, else identical to None.
-  (def- score-up ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (i i64) (n i64) (acc i64) (best i64)) -> i64
+  ;; Scores and writes filter 1 (Sub) for bpp=1 with 4-byte loads/stores and register-carried a.
+  (def- sub-bpp1 ((cur u8-vec) (coff i64) (cb !u8-vec) (i i64) (n i64) (a i64) (acc i64) (best i64)) -> !u8-vec
     (cond
-      ((fx>= acc best) acc)
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (u8-vec-u32-at cur (fx+ coff i)))
+              (x0 (fxand w 255)) (x1 (fxand (fxshr w 8) 255))
+              (x2 (fxand (fxshr w 16) 255)) (x3 (fxshr w 24))
+              (d0 (fxand (fx- x0 a) 255)) (d1 (fxand (fx- x1 x0) 255))
+              (d2 (fxand (fx- x2 x1) 255)) (d3 (fxand (fx- x3 x2) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+         (sub-bpp1 cur coff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n x3 (fx+ acc dc) best)))
+      ((fx< i n)
+       (let* ((x (u8-vec-ref cur (fx+ coff i))) (d (fxand (fx- x a) 255)))
+         (sub-bpp1 cur coff (u8-vec-set cb i d) (fx+ i 1) n x (fx+ acc (byte-cost d)) best)))
+      (t (store-cost cb n acc))))
+
+  ;; Scores and writes filter 1 (Sub) for bpp=3 with 4-byte loads/stores and packed left pixel aw.
+  (def- sub-bpp3 ((cur u8-vec) (coff i64) (cb !u8-vec) (i i64) (n i64) (aw i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (u8-vec-u32-at cur (fx+ coff i)))
+              (d0 (fxand (fx- (fxand w 255) (fxand aw 255)) 255))
+              (d1 (fxand (fx- (fxand (fxshr w 8) 255) (fxand (fxshr aw 8) 255)) 255))
+              (d2 (fxand (fx- (fxand (fxshr w 16) 255) (fxand (fxshr aw 16) 255)) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (byte-cost d2))))
+         (sub-bpp3 cur coff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 0)) (fx+ i 3) n w (fx+ acc dc) best)))
+      ((fx< i n) (sub-gen cur coff cb i n 3 acc best))
+      (t (store-cost cb n acc))))
+
+  ;; Scores and writes filter 1 (Sub) for bpp=4 with 4-byte loads/stores and register-carried previous pixel word.
+  (def- sub-bpp4 ((cur u8-vec) (coff i64) (cb !u8-vec) (i i64) (n i64) (aw i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
+      (t (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+                (d0 (fxand (fx- (fxand cw 255) (fxand aw 255)) 255))
+                (d1 (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr aw 8) 255)) 255))
+                (d2 (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr aw 16) 255)) 255))
+                (d3 (fxand (fx- (fxshr cw 24) (fxshr aw 24)) 255))
+                (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+           (sub-bpp4 cur coff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n cw (fx+ acc dc) best)))))
+
+  ;; Scores and writes filter 1 (Sub) interior [bpp, n) for generic bpp in {2, 6, 8}.
+  (def- sub-gen ((cur u8-vec) (coff i64) (cb !u8-vec) (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
+      (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
+                (a (u8-vec-ref cur (fx+ coff (fx- i bpp))))
+                (d (fxand (fx- x a) 255)))
+           (sub-gen cur coff (u8-vec-set cb i d) (fx+ i 1) n bpp (fx+ acc (byte-cost d)) best)))))
+
+  ;; Dispatches single-pass filter 1 (Sub) scoring and writing into cb.
+  (def- run-sub ((cur u8-vec) (coff i64) (cb !u8-vec) (rb i64) (bpp i64) (best i64)) -> !u8-vec
+    (let* ((lim (if (fx< bpp rb) bpp rb))
+           ((c1 !u8-vec) (copy-prefix cur coff cb 0 lim rb 0))
+           (acc (load-cost c1 rb)))
+      (cond
+        ((or (fx>= acc best) (fx>= lim rb)) c1)
+        ((fx= bpp 1) (sub-bpp1 cur coff c1 1 rb (u8-vec-ref cur coff) acc best))
+        ((fx= bpp 3) (sub-bpp3 cur coff c1 3 rb (u8-vec-u32-at cur coff) acc best))
+        ((fx= bpp 4) (sub-bpp4 cur coff c1 4 rb (u8-vec-u32-at cur coff) acc best))
+        (t (sub-gen cur coff c1 bpp rb bpp acc best)))))
+
+  ;; Scores and writes filter 2 (Up) when has-prev is true using 4-byte loads/stores.
+  (def- run-up ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                (i i64) (n i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
       ((fx<= (fx+ i 4) n)
        (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
               (pw (u8-vec-u32-at prev (fx+ poff i)))
-              (c0 (byte-cost (fxand (fx- (fxand cw 255) (fxand pw 255)) 255)))
-              (c1 (byte-cost (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr pw 8) 255)) 255)))
-              (c2 (byte-cost (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr pw 16) 255)) 255)))
-              (c3 (byte-cost (fxand (fx- (fxshr cw 24) (fxshr pw 24)) 255))))
-         (score-up cur coff prev poff (fx+ i 4) n (fx+ acc (fx+ (fx+ c0 c1) (fx+ c2 c3))) best)))
+              (d0 (fxand (fx- (fxand cw 255) (fxand pw 255)) 255))
+              (d1 (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr pw 8) 255)) 255))
+              (d2 (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr pw 16) 255)) 255))
+              (d3 (fxand (fx- (fxshr cw 24) (fxshr pw 24)) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+         (run-up cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n (fx+ acc dc) best)))
       ((fx< i n)
        (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (u8-vec-ref prev (fx+ poff i))) 255)))
-         (score-up cur coff prev poff (fx+ i 1) n (fx+ acc (byte-cost d)) best)))
-      (t acc)))
+         (run-up cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n (fx+ acc (byte-cost d)) best)))
+      (t (store-cost cb n acc))))
 
-  ;; Scores filter 3 (Average) across i..n with early stop at best.
-  (def- score-avg ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
-                   (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
+  ;; Scores and writes filter 3 (Avg) prefix [0, lim) when has-prev is true (a = 0, pred = b >> 1).
+  (def- avg-prefix ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                    (i i64) (lim i64) (rb i64) (acc i64)) -> !u8-vec
+    (if (fx>= i lim)
+      (store-cost cb rb acc)
+      (let* ((x (u8-vec-ref cur (fx+ coff i)))
+             (b (u8-vec-ref prev (fx+ poff i)))
+             (d (fxand (fx- x (fxshr b 1)) 255)))
+        (avg-prefix cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) lim rb (fx+ acc (byte-cost d))))))
+
+  ;; Scores and writes filter 3 (Avg) on row 0 (has-prev = nil, b = 0, pred = a >> 1).
+  (def- avg-row0 ((cur u8-vec) (coff i64) (cb !u8-vec) (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> !u8-vec
     (cond
-      ((fx>= acc best) acc)
-      ((fx>= i n) acc)
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
       (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
-                (a (if (fx>= i bpp) (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
-                (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0)))
-           (score-avg cur coff prev poff has-prev (fx+ i 1) n bpp
-                      (fx+ acc (byte-cost (fxand (fx- x (fxshr (fx+ a b) 1)) 255))) best)))))
+                (a (u8-vec-ref cur (fx+ coff (fx- i bpp))))
+                (d (fxand (fx- x (fxshr a 1)) 255)))
+           (avg-row0 cur coff (u8-vec-set cb i d) (fx+ i 1) n bpp (fx+ acc (byte-cost d)) best)))))
 
-  ;; Scores filter 4 (Paeth) across i..n with early stop at best.
-  (def- score-paeth ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
-                     (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> i64
+  ;; Scores and writes filter 3 (Avg) interior for bpp=1 (has-prev = t) with 4-byte loads/stores.
+  (def- avg-bpp1 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                  (i i64) (n i64) (a i64) (acc i64) (best i64)) -> !u8-vec
     (cond
-      ((fx>= acc best) acc)
-      ((fx>= i n) acc)
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx<= (fx+ i 4) n)
+       (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+              (pw (u8-vec-u32-at prev (fx+ poff i)))
+              (x0 (fxand cw 255)) (x1 (fxand (fxshr cw 8) 255))
+              (x2 (fxand (fxshr cw 16) 255)) (x3 (fxshr cw 24))
+              (d0 (fxand (fx- x0 (fxshr (fx+ a (fxand pw 255)) 1)) 255))
+              (d1 (fxand (fx- x1 (fxshr (fx+ x0 (fxand (fxshr pw 8) 255)) 1)) 255))
+              (d2 (fxand (fx- x2 (fxshr (fx+ x1 (fxand (fxshr pw 16) 255)) 1)) 255))
+              (d3 (fxand (fx- x3 (fxshr (fx+ x2 (fxshr pw 24)) 1)) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+         (avg-bpp1 cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n x3 (fx+ acc dc) best)))
+      ((fx< i n)
+       (let* ((x (u8-vec-ref cur (fx+ coff i)))
+              (b (u8-vec-ref prev (fx+ poff i)))
+              (d (fxand (fx- x (fxshr (fx+ a b) 1)) 255)))
+         (avg-bpp1 cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n x (fx+ acc (byte-cost d)) best)))
+      (t (store-cost cb n acc))))
+
+  ;; Scores and writes filter 3 (Avg) interior for bpp=3 (has-prev = t) with 4-byte loads/stores and packed aw.
+  (def- avg-bpp3 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                  (i i64) (n i64) (aw i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx<= (fx+ i 4) n)
+       (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+              (pw (u8-vec-u32-at prev (fx+ poff i)))
+              (d0 (fxand (fx- (fxand cw 255) (fxshr (fx+ (fxand aw 255) (fxand pw 255)) 1)) 255))
+              (d1 (fxand (fx- (fxand (fxshr cw 8) 255) (fxshr (fx+ (fxand (fxshr aw 8) 255) (fxand (fxshr pw 8) 255)) 1)) 255))
+              (d2 (fxand (fx- (fxand (fxshr cw 16) 255) (fxshr (fx+ (fxand (fxshr aw 16) 255) (fxand (fxshr pw 16) 255)) 1)) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (byte-cost d2))))
+         (avg-bpp3 cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 0)) (fx+ i 3) n cw (fx+ acc dc) best)))
+      ((fx< i n) (avg-gen cur coff prev poff cb i n 3 acc best))
+      (t (store-cost cb n acc))))
+
+  ;; Scores and writes filter 3 (Avg) interior for bpp=4 (has-prev = t) with 4-byte loads/stores.
+  (def- avg-bpp4 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                  (i i64) (n i64) (aw i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
+      (t (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+                (pw (u8-vec-u32-at prev (fx+ poff i)))
+                (d0 (fxand (fx- (fxand cw 255) (fxshr (fx+ (fxand aw 255) (fxand pw 255)) 1)) 255))
+                (d1 (fxand (fx- (fxand (fxshr cw 8) 255) (fxshr (fx+ (fxand (fxshr aw 8) 255) (fxand (fxshr pw 8) 255)) 1)) 255))
+                (d2 (fxand (fx- (fxand (fxshr cw 16) 255) (fxshr (fx+ (fxand (fxshr aw 16) 255) (fxand (fxshr pw 16) 255)) 1)) 255))
+                (d3 (fxand (fx- (fxshr cw 24) (fxshr (fx+ (fxshr aw 24) (fxshr pw 24)) 1)) 255))
+                (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+           (avg-bpp4 cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n cw (fx+ acc dc) best)))))
+
+  ;; Scores and writes filter 3 (Avg) interior [bpp, n) for generic bpp in {2, 6, 8} (has-prev = t).
+  (def- avg-gen ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                 (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
       (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
-                (left? (fx>= i bpp))
-                (a (if left? (u8-vec-ref cur (fx+ coff (fx- i bpp))) 0))
-                (b (if has-prev (u8-vec-ref prev (fx+ poff i)) 0))
-                (c (if (and has-prev left?) (u8-vec-ref prev (fx+ poff (fx- i bpp))) 0)))
-           (score-paeth cur coff prev poff has-prev (fx+ i 1) n bpp
-                        (fx+ acc (byte-cost (fxand (fx- x (paeth a b c)) 255))) best)))))
+                (a (u8-vec-ref cur (fx+ coff (fx- i bpp))))
+                (b (u8-vec-ref prev (fx+ poff i)))
+                (d (fxand (fx- x (fxshr (fx+ a b) 1)) 255)))
+           (avg-gen cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n bpp (fx+ acc (byte-cost d)) best)))))
 
-  ;; Dispatches filter scoring with ft hoisted out of the inner pixel loop.
-  (def- score-filter ((ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
-                      (n i64) (bpp i64) (best i64)) -> i64
+  ;; Dispatches single-pass filter 3 (Avg) scoring and writing into cb.
+  (def- run-avg ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                 (cb !u8-vec) (rb i64) (bpp i64) (best i64)) -> !u8-vec
+    (let ((lim (if (fx< bpp rb) bpp rb)))
+      (if (not has-prev)
+        (let* (((c1 !u8-vec) (copy-prefix cur coff cb 0 lim rb 0))
+               (acc (load-cost c1 rb)))
+          (if (or (fx>= acc best) (fx>= lim rb)) c1 (avg-row0 cur coff c1 bpp rb bpp acc best)))
+        (let* (((c1 !u8-vec) (avg-prefix cur coff prev poff cb 0 lim rb 0))
+               (acc (load-cost c1 rb)))
+          (cond
+            ((or (fx>= acc best) (fx>= lim rb)) c1)
+            ((fx= bpp 1) (avg-bpp1 cur coff prev poff c1 1 rb (u8-vec-ref cur coff) acc best))
+            ((fx= bpp 3) (avg-bpp3 cur coff prev poff c1 3 rb (u8-vec-u32-at cur coff) acc best))
+            ((fx= bpp 4) (avg-bpp4 cur coff prev poff c1 4 rb (u8-vec-u32-at cur coff) acc best))
+            (t (avg-gen cur coff prev poff c1 bpp rb bpp acc best)))))))
+
+  ;; Scores and writes filter 4 (Paeth) prefix [0, lim) when has-prev is true (a = 0, c = 0, pred = b).
+  (def- paeth-prefix ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                      (i i64) (lim i64) (rb i64) (acc i64)) -> !u8-vec
+    (if (fx>= i lim)
+      (store-cost cb rb acc)
+      (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (u8-vec-ref prev (fx+ poff i))) 255)))
+        (paeth-prefix cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) lim rb (fx+ acc (byte-cost d))))))
+
+  ;; Scores and writes filter 4 (Paeth) interior for bpp=1 (has-prev = t) with 4-byte loads/stores.
+  (def- paeth-bpp1 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                    (i i64) (n i64) (a i64) (c i64) (acc i64) (best i64)) -> !u8-vec
     (cond
-      ((fx= ft 0) (score-none cur coff 0 n 0 best))
-      ((fx= ft 1) (score-sub cur coff 0 n bpp 0 best))
-      ((fx= ft 2) (if has-prev (score-up cur coff prev poff 0 n 0 best) (score-none cur coff 0 n 0 best)))
-      ((fx= ft 3) (score-avg cur coff prev poff has-prev 0 n bpp 0 best))
-      (t (score-paeth cur coff prev poff has-prev 0 n bpp 0 best))))
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx<= (fx+ i 4) n)
+       (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+              (pw (u8-vec-u32-at prev (fx+ poff i)))
+              (x0 (fxand cw 255)) (x1 (fxand (fxshr cw 8) 255))
+              (x2 (fxand (fxshr cw 16) 255)) (x3 (fxshr cw 24))
+              (b0 (fxand pw 255)) (b1 (fxand (fxshr pw 8) 255))
+              (b2 (fxand (fxshr pw 16) 255)) (b3 (fxshr pw 24))
+              (d0 (fxand (fx- x0 (paeth a b0 c)) 255))
+              (d1 (fxand (fx- x1 (paeth x0 b1 b0)) 255))
+              (d2 (fxand (fx- x2 (paeth x1 b2 b1)) 255))
+              (d3 (fxand (fx- x3 (paeth x2 b3 b2)) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+         (paeth-bpp1 cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n x3 b3 (fx+ acc dc) best)))
+      ((fx< i n)
+       (let* ((x (u8-vec-ref cur (fx+ coff i)))
+              (b (u8-vec-ref prev (fx+ poff i)))
+              (d (fxand (fx- x (paeth a b c)) 255)))
+         (paeth-bpp1 cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n x b (fx+ acc (byte-cost d)) best)))
+      (t (store-cost cb n acc))))
 
-  ;; Picks the filter type 0..4 minimizing sum of absolute signed bytes for one row.
-  (def- pick-best-filter ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
-                          (rb i64) (bpp i64) (ft i64) (best-ft i64) (best-cost i64)) -> i64
-    (if (fx>= ft 5)
-      best-ft
-      (let ((c (score-filter ft cur coff prev poff has-prev rb bpp best-cost)))
-        (if (fx< c best-cost)
-          (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) ft c)
-          (pick-best-filter cur coff prev poff has-prev rb bpp (fx+ ft 1) best-ft best-cost)))))
+  ;; Scores and writes filter 4 (Paeth) interior for bpp=3 (has-prev = t) with 4-byte loads/stores and packed aw/cw-p.
+  (def- paeth-bpp3 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                    (i i64) (n i64) (aw i64) (cw-p i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx<= (fx+ i 4) n)
+       (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+              (pw (u8-vec-u32-at prev (fx+ poff i)))
+              (d0 (fxand (fx- (fxand cw 255) (paeth (fxand aw 255) (fxand pw 255) (fxand cw-p 255))) 255))
+              (d1 (fxand (fx- (fxand (fxshr cw 8) 255)
+                              (paeth (fxand (fxshr aw 8) 255) (fxand (fxshr pw 8) 255) (fxand (fxshr cw-p 8) 255))) 255))
+              (d2 (fxand (fx- (fxand (fxshr cw 16) 255)
+                              (paeth (fxand (fxshr aw 16) 255) (fxand (fxshr pw 16) 255) (fxand (fxshr cw-p 16) 255))) 255))
+              (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (byte-cost d2))))
+         (paeth-bpp3 cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 0)) (fx+ i 3) n cw pw (fx+ acc dc) best)))
+      ((fx< i n) (paeth-gen cur coff prev poff cb i n 3 acc best))
+      (t (store-cost cb n acc))))
 
-  ;; Writes filter 0 (None) row using 7-byte u8-vec-u56-at + strbuf-push-u56! with 4-byte/1-byte tail.
-  (def- push-none-row ((sb !strbuf) (cur u8-vec) (coff i64) (i i64) (n i64)) -> !strbuf
+  ;; Scores and writes filter 4 (Paeth) interior for bpp=4 (has-prev = t) with 4-byte loads/stores.
+  (def- paeth-bpp4 ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                    (i i64) (n i64) (aw i64) (cw-p i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
+      (t (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
+                (pw (u8-vec-u32-at prev (fx+ poff i)))
+                (d0 (fxand (fx- (fxand cw 255) (paeth (fxand aw 255) (fxand pw 255) (fxand cw-p 255))) 255))
+                (d1 (fxand (fx- (fxand (fxshr cw 8) 255)
+                                (paeth (fxand (fxshr aw 8) 255) (fxand (fxshr pw 8) 255) (fxand (fxshr cw-p 8) 255))) 255))
+                (d2 (fxand (fx- (fxand (fxshr cw 16) 255)
+                                (paeth (fxand (fxshr aw 16) 255) (fxand (fxshr pw 16) 255) (fxand (fxshr cw-p 16) 255))) 255))
+                (d3 (fxand (fx- (fxshr cw 24) (paeth (fxshr aw 24) (fxshr pw 24) (fxshr cw-p 24))) 255))
+                (dc (fx+ (fx+ (byte-cost d0) (byte-cost d1)) (fx+ (byte-cost d2) (byte-cost d3)))))
+           (paeth-bpp4 cur coff prev poff (u8-vec-set-u32 cb i (pack4 d0 d1 d2 d3)) (fx+ i 4) n cw pw (fx+ acc dc) best)))))
+
+  ;; Scores and writes filter 4 (Paeth) interior [bpp, n) for generic bpp in {2, 6, 8} (has-prev = t).
+  (def- paeth-gen ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                   (i i64) (n i64) (bpp i64) (acc i64) (best i64)) -> !u8-vec
+    (cond
+      ((fx>= acc best) (store-cost cb n acc))
+      ((fx>= i n) (store-cost cb n acc))
+      (t (let* ((x (u8-vec-ref cur (fx+ coff i)))
+                (a (u8-vec-ref cur (fx+ coff (fx- i bpp))))
+                (b (u8-vec-ref prev (fx+ poff i)))
+                (c (u8-vec-ref prev (fx+ poff (fx- i bpp))))
+                (d (fxand (fx- x (paeth a b c)) 255)))
+           (paeth-gen cur coff prev poff (u8-vec-set cb i d) (fx+ i 1) n bpp (fx+ acc (byte-cost d)) best)))))
+
+  ;; Dispatches single-pass filter 4 (Paeth) scoring and writing into cb (has-prev = t).
+  (def- run-paeth ((cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (cb !u8-vec)
+                   (rb i64) (bpp i64) (best i64)) -> !u8-vec
+    (let* ((lim (if (fx< bpp rb) bpp rb))
+           ((c1 !u8-vec) (paeth-prefix cur coff prev poff cb 0 lim rb 0))
+           (acc (load-cost c1 rb)))
+      (cond
+        ((or (fx>= acc best) (fx>= lim rb)) c1)
+        ((fx= bpp 1) (paeth-bpp1 cur coff prev poff c1 1 rb (u8-vec-ref cur coff) (u8-vec-ref prev poff) acc best))
+        ((fx= bpp 3) (paeth-bpp3 cur coff prev poff c1 3 rb (u8-vec-u32-at cur coff) (u8-vec-u32-at prev poff) acc best))
+        ((fx= bpp 4) (paeth-bpp4 cur coff prev poff c1 4 rb (u8-vec-u32-at cur coff) (u8-vec-u32-at prev poff) acc best))
+        (t (paeth-gen cur coff prev poff c1 bpp rb bpp acc best)))))
+
+  ;; Copies n bytes from src[off..off+n) into affine strbuf sb using 7-byte u8-vec-u56-at + strbuf-push-u56! with 4/1 tail.
+  (def- push-u8-row ((sb !strbuf) (src u8-vec) (off i64) (i i64) (n i64)) -> !strbuf
     (cond
       ((fx<= (fx+ i 7) n)
-       (push-none-row (strbuf-push-u56! sb (u8-vec-u56-at cur (fx+ coff i))) cur coff (fx+ i 7) n))
+       (push-u8-row (strbuf-push-u56! sb (u8-vec-u56-at src (fx+ off i))) src off (fx+ i 7) n))
       ((fx<= (fx+ i 4) n)
-       (push-none-row (strbuf-push-u32! sb (u8-vec-u32-at cur (fx+ coff i))) cur coff (fx+ i 4) n))
-      ((fx< i n) (push-none-row (strbuf-push-byte! sb (u8-vec-ref cur (fx+ coff i))) cur coff (fx+ i 1) n))
+       (push-u8-row (strbuf-push-u32! sb (u8-vec-u32-at src (fx+ off i))) src off (fx+ i 4) n))
+      ((fx< i n) (push-u8-row (strbuf-push-byte! sb (u8-vec-ref src (fx+ off i))) src off (fx+ i 1) n))
       (t sb)))
 
   ;; Appends nr rows of length rb from flat string chunk into affine strbuf sb, each prefixed by filter byte 0.
@@ -152,59 +372,157 @@
   (def- filter-none-flat ((bytes u8-vec) (rb i64) (h i64)) -> str
     (let (((sb !strbuf) (strbuf-new (fx* h (fx+ 1 rb)))))
       (if (fx> rb 65536)
-        (filter-all-rows sb bytes (vec) 0 rb 1 0 0 h)
+        (filter-all-rows sb bytes (vec) 0 rb 1 0 h)
         (let ((srows (fx/ 65536 (if (fx> rb 0) rb 1))))
           (filter-none-strips sb bytes 0 h rb srows)))))
 
-  ;; Writes filter 2 (Up) row when has-prev using 4-byte u8-vec-u32-at + strbuf-push-u32!.
+  ;; Writes filter 2 (Up) directly to sb when has-prev is true using 4-byte loads/stores.
   (def- push-up-row ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (i i64) (n i64)) -> !strbuf
     (cond
       ((fx<= (fx+ i 4) n)
        (let* ((cw (u8-vec-u32-at cur (fx+ coff i)))
               (pw (u8-vec-u32-at prev (fx+ poff i)))
-              (a (fxand (fx- (fxand cw 255) (fxand pw 255)) 255))
-              (b (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr pw 8) 255)) 255))
-              (c (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr pw 16) 255)) 255))
-              (d (fxand (fx- (fxshr cw 24) (fxshr pw 24)) 255))
-              (word (fxor (fxor a (fxshl b 8)) (fxor (fxshl c 16) (fxshl d 24)))))
-         (push-up-row (strbuf-push-u32! sb word) cur coff prev poff (fx+ i 4) n)))
+              (d0 (fxand (fx- (fxand cw 255) (fxand pw 255)) 255))
+              (d1 (fxand (fx- (fxand (fxshr cw 8) 255) (fxand (fxshr pw 8) 255)) 255))
+              (d2 (fxand (fx- (fxand (fxshr cw 16) 255) (fxand (fxshr pw 16) 255)) 255))
+              (d3 (fxand (fx- (fxshr cw 24) (fxshr pw 24)) 255)))
+         (push-up-row (strbuf-push-u32! sb (pack4 d0 d1 d2 d3)) cur coff prev poff (fx+ i 4) n)))
       ((fx< i n)
        (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (u8-vec-ref prev (fx+ poff i))) 255)))
          (push-up-row (strbuf-push-byte! sb d) cur coff prev poff (fx+ i 1) n)))
       (t sb)))
 
-  ;; Writes four filtered bytes per store and preserves the exact scalar predictor for the tail.
-  (def- push-filt-row ((sb !strbuf) (ft i64) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
-                       (has-prev bool) (i i64) (n i64) (bpp i64)) -> !strbuf
+  ;; Copies n bytes from affine scratch src[0..n) into sb and continues adaptive row filtering.
+  (def- push-adapt-scratch ((sb !strbuf) (src !u8-vec) (other !u8-vec) (i i64) (rb i64)
+                            (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (bpp i64) (y i64) (h i64)) -> str
     (cond
-      ((fx= ft 0) (push-none-row sb cur coff i n))
-      ((and (fx= ft 2) (not has-prev)) (push-none-row sb cur coff i n))
-      ((fx= ft 2) (push-up-row sb cur coff prev poff i n))
-      ((fx<= (fx+ i 4) n)
-       (let* ((a (filt-byte ft cur coff prev poff has-prev i bpp))
-              (b (filt-byte ft cur coff prev poff has-prev (fx+ i 1) bpp))
-              (c (filt-byte ft cur coff prev poff has-prev (fx+ i 2) bpp))
-              (d (filt-byte ft cur coff prev poff has-prev (fx+ i 3) bpp))
-              (word (fxor (fxor a (fxshl b 8)) (fxor (fxshl c 16) (fxshl d 24)))))
-         (push-filt-row (strbuf-push-u32! sb word) ft cur coff prev poff has-prev (fx+ i 4) n bpp)))
-      ((fx< i n) (push-filt-row (strbuf-push-byte! sb (filt-byte ft cur coff prev poff has-prev i bpp))
-                               ft cur coff prev poff has-prev (fx+ i 1) n bpp))
-      (t sb)))
+      ((fx<= (fx+ i 4) rb)
+       (push-adapt-scratch (strbuf-push-u32! sb (u8-vec-u32-at src i)) src other (fx+ i 4) rb
+                           bytes chunks crows bpp y h))
+      ((fx< i rb)
+       (push-adapt-scratch (strbuf-push-byte! sb (u8-vec-ref src i)) src other (fx+ i 1) rb
+                           bytes chunks crows bpp y h))
+      (t (filter-adaptive-rows sb bytes chunks crows rb bpp src other y h))))
 
-  ;; Filters all h scanlines into affine strbuf sb according to filter-mode (-1 = adaptive, 0..4 = fixed).
-  (def- filter-all-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                         (bpp i64) (fmode i64) (y i64) (h i64)) -> str
+  ;; Copies n bytes from affine scratch cb[0..n) into sb and continues fixed-mode row filtering.
+  (def- push-fixed-scratch ((sb !strbuf) (cb !u8-vec) (i i64) (rb i64)
+                            (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (bpp i64)
+                            (fmode i64) (y i64) (h i64)) -> str
+    (cond
+      ((fx<= (fx+ i 4) rb)
+       (push-fixed-scratch (strbuf-push-u32! sb (u8-vec-u32-at cb i)) cb (fx+ i 4) rb
+                           bytes chunks crows bpp fmode y h))
+      ((fx< i rb)
+       (push-fixed-scratch (strbuf-push-byte! sb (u8-vec-ref cb i)) cb (fx+ i 1) rb
+                           bytes chunks crows bpp fmode y h))
+      (t (filter-fixed-rows sb bytes chunks crows rb bpp fmode cb y h))))
+
+  ;; Emits the winning adaptive filter byte and row into sb, then advances to row y + 1.
+  (def- finish-adaptive-row ((sb !strbuf) (ft i64) (cur u8-vec) (coff i64) (rb i64)
+                             (bb !u8-vec) (cb !u8-vec) (bytes u8-vec) (chunks (vec u8-vec))
+                             (crows i64) (bpp i64) (y i64) (h i64)) -> str
+    (let (((s1 !strbuf) (strbuf-push-byte! sb ft)))
+      (if (fx= ft 0)
+        (filter-adaptive-rows (push-u8-row s1 cur coff 0 rb) bytes chunks crows rb bpp bb cb (fx+ y 1) h)
+        (push-adapt-scratch s1 bb cb 0 rb bytes chunks crows bpp (fx+ y 1) h))))
+
+  ;; Evaluates filter 4 (Paeth) after Avg and emits the winning adaptive row.
+  (def- adapt-paeth ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (rb i64) (bpp i64)
+                     (best-ft i64) (best-c i64) (bb !u8-vec) (cb !u8-vec)
+                     (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (y i64) (h i64)) -> str
+    (let* (((cb4 !u8-vec) (run-paeth cur coff prev poff cb rb bpp best-c))
+           (c4 (load-cost cb4 rb)))
+      (if (fx< c4 best-c)
+        (finish-adaptive-row sb 4 cur coff rb cb4 bb bytes chunks crows bpp y h)
+        (finish-adaptive-row sb best-ft cur coff rb bb cb4 bytes chunks crows bpp y h))))
+
+  ;; Evaluates filter 3 (Avg) after Up and continues to Paeth.
+  (def- adapt-avg ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (rb i64) (bpp i64)
+                   (best-ft i64) (best-c i64) (bb !u8-vec) (cb !u8-vec)
+                   (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (y i64) (h i64)) -> str
+    (let* (((cb3 !u8-vec) (run-avg cur coff prev poff t cb rb bpp best-c))
+           (c3 (load-cost cb3 rb)))
+      (if (fx< c3 best-c)
+        (adapt-paeth sb cur coff prev poff rb bpp 3 c3 cb3 bb bytes chunks crows y h)
+        (adapt-paeth sb cur coff prev poff rb bpp best-ft best-c bb cb3 bytes chunks crows y h))))
+
+  ;; Evaluates filter 2 (Up) on rows y > 0 after Sub and continues to Avg and Paeth.
+  (def- adapt-up ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (rb i64) (bpp i64)
+                  (best-ft i64) (best-c i64) (bb !u8-vec) (cb !u8-vec)
+                  (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (y i64) (h i64)) -> str
+    (let* (((cb2 !u8-vec) (run-up cur coff prev poff cb 0 rb 0 best-c))
+           (c2 (load-cost cb2 rb)))
+      (if (fx< c2 best-c)
+        (adapt-avg sb cur coff prev poff rb bpp 2 c2 cb2 bb bytes chunks crows y h)
+        (adapt-avg sb cur coff prev poff rb bpp best-ft best-c bb cb2 bytes chunks crows y h))))
+
+  ;; Evaluates filter 3 (Avg) on row 0 (skipping redundant Up and Paeth) and emits the winning row.
+  (def- adapt-row0-avg ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (rb i64) (bpp i64)
+                        (best-ft i64) (best-c i64) (bb !u8-vec) (cb !u8-vec)
+                        (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (y i64) (h i64)) -> str
+    (let* (((cb3 !u8-vec) (run-avg cur coff prev poff nil cb rb bpp best-c))
+           (c3 (load-cost cb3 rb)))
+      (if (fx< c3 best-c)
+        (finish-adaptive-row sb 3 cur coff rb cb3 bb bytes chunks crows bpp y h)
+        (finish-adaptive-row sb best-ft cur coff rb bb cb3 bytes chunks crows bpp y h))))
+
+  ;; Evaluates adaptive filters 0..4 (skipping redundant 2 and 4 on row 0) and writes the winning row to sb.
+  (def- emit-adaptive-row ((sb !strbuf) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
+                           (rb i64) (bpp i64) (bb !u8-vec) (cb !u8-vec) (y i64) (h i64)
+                           (bytes u8-vec) (chunks (vec u8-vec)) (crows i64)) -> str
+    (let* ((c0 (score-none cur coff 0 rb 0 922337203685477580))
+           ((cb1 !u8-vec) (run-sub cur coff cb rb bpp c0))
+           (c1 (load-cost cb1 rb)))
+      (cond
+        ((not has-prev)
+         (if (fx< c1 c0)
+           (adapt-row0-avg sb cur coff prev poff rb bpp 1 c1 cb1 bb bytes chunks crows y h)
+           (adapt-row0-avg sb cur coff prev poff rb bpp 0 c0 bb cb1 bytes chunks crows y h)))
+        ((fx< c1 c0)
+         (adapt-up sb cur coff prev poff rb bpp 1 c1 cb1 bb bytes chunks crows y h))
+        (t
+         (adapt-up sb cur coff prev poff rb bpp 0 c0 bb cb1 bytes chunks crows y h)))))
+
+  ;; Filters all h scanlines adaptively, reusing two affine scratch buffers across rows.
+  (def- filter-adaptive-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                              (bpp i64) (bb !u8-vec) (cb !u8-vec) (y i64) (h i64)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let* ((cr (ops/row-u8-ref bytes chunks crows rb y))
+             (hp (fx> y 0))
+             (pr (if hp (ops/row-u8-ref bytes chunks crows rb (fx- y 1)) cr)))
+        (emit-adaptive-row sb (car cr) (cdr cr) (car pr) (cdr pr) hp rb bpp bb cb y h bytes chunks crows))))
+
+  ;; Filters all h scanlines with a fixed filter mode 0..4, reusing one scratch buffer when needed.
+  (def- filter-fixed-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                           (bpp i64) (fmode i64) (cb !u8-vec) (y i64) (h i64)) -> str
     (if (fx>= y h)
       (strbuf-to-str sb)
       (let* ((cr (ops/row-u8-ref bytes chunks crows rb y))
              (hp (fx> y 0))
              (pr (if hp (ops/row-u8-ref bytes chunks crows rb (fx- y 1)) cr))
-             (ft (if (fx< fmode 0)
-                   (pick-best-filter (car cr) (cdr cr) (car pr) (cdr pr) hp rb bpp 0 0 922337203685477580)
-                   fmode))
-             ((s1 !strbuf) (strbuf-push-byte! sb ft))
-             ((s2 !strbuf) (push-filt-row s1 ft (car cr) (cdr cr) (car pr) (cdr pr) hp 0 rb bpp)))
-        (filter-all-rows s2 bytes chunks crows rb bpp fmode (fx+ y 1) h))))
+             (cur (car cr)) (coff (cdr cr)) (prev (car pr)) (poff (cdr pr))
+             ((s1 !strbuf) (strbuf-push-byte! sb fmode)))
+        (cond
+          ((or (fx= fmode 0) (and (fx= fmode 2) (not hp)))
+           (filter-fixed-rows (push-u8-row s1 cur coff 0 rb) bytes chunks crows rb bpp fmode cb (fx+ y 1) h))
+          ((fx= fmode 2)
+           (filter-fixed-rows (push-up-row s1 cur coff prev poff 0 rb) bytes chunks crows rb bpp fmode cb (fx+ y 1) h))
+          (t (let* ((inf 922337203685477580)
+                    ((cb1 !u8-vec)
+                     (cond
+                       ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (run-sub cur coff cb rb bpp inf))
+                       ((fx= fmode 3) (run-avg cur coff prev poff hp cb rb bpp inf))
+                       (t (run-paeth cur coff prev poff cb rb bpp inf)))))
+               (push-fixed-scratch s1 cb1 0 rb bytes chunks crows bpp fmode (fx+ y 1) h)))))))
+
+  ;; Filters all h scanlines into affine strbuf sb according to filter-mode (-1 = adaptive, 0..4 = fixed).
+  (def- filter-all-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                         (bpp i64) (fmode i64) (h i64)) -> str
+    (if (fx< fmode 0)
+      (filter-adaptive-rows sb bytes chunks crows rb bpp
+                            (u8-vec-make (fx+ rb 8) 0) (u8-vec-make (fx+ rb 8) 0) 0 h)
+      (filter-fixed-rows sb bytes chunks crows rb bpp fmode (u8-vec-make (fx+ rb 8) 0) 0 h)))
 
   ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
   (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
@@ -316,8 +634,11 @@
                 (let* ((filtered
                          (if (and (fx= fmode 0) (fx= crows 0))
                            (filter-none-flat bytes rb h)
-                           (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode 0 h)))
-                       (zdata (z/zlib-compress-level filtered level))
+                           (filter-all-rows (strbuf-new (fx* h raw-row)) bytes chunks crows rb bpp fmode h)))
+                       (zdata
+                         (if (fx= fmode 0)
+                           (z/zlib-compress-level filtered level)
+                           (z/zlib-compress-filtered-level filtered level)))
                        (out-len (fx+ 57 (len zdata))))
                   (if (fx> out-len 67108864)
                     (res/Err "png: encoded PNG exceeds 64 MiB string limit")
