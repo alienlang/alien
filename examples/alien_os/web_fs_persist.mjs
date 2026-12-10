@@ -20,7 +20,13 @@ const OPFS_MAGIC = new Uint8Array([0x41, 0x4f, 0x53, 0x4f, 0x50, 0x46, 0x53, 0x3
 const OPFS_HDR_LEN = 28;
 const OPFS_CRC_LEN = 4;
 const OPFS_OVERHEAD = OPFS_HDR_LEN + OPFS_CRC_LEN; // 32 bytes
+const MAX_OPFS_SLOT_BYTES = 16777216 + OPFS_OVERHEAD; // 16 MiB + 32B frame overhead
+const META_MAGIC = new Uint8Array([0x41, 0x4f, 0x53, 0x4d, 0x45, 0x54, 0x41, 0x31]); // "AOSMETA1"
+const META_FRAME_LEN = 53; // 8 magic + 8 metaGen + 8 bootId + 8 writeGen + 1 flags + 16 uuid + 4 crc32c
+const META_FLAG_INTENT = 1;
+const META_FLAG_QUARANTINED = 2;
 const OPFS_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const UUID_HEX_RE = /^[0-9a-f]{32}$/;
 
 // Reflected Castagnoli CRC-32C lookup table (polynomial 0x82F63B78).
 const CRC32C_TABLE = (() => {
@@ -147,6 +153,116 @@ function decodeOpfsSlotFrame(raw) {
   };
 }
 
+function uuidHexToBytes16(hex) {
+  const out = new Uint8Array(16);
+  if (!hex) return out;
+  if (typeof hex !== "string" || !UUID_HEX_RE.test(hex)) {
+    throw new RangeError("ERR_ARG: storeUuid must be empty or 32 lowercase hex chars");
+  }
+  for (let i = 0; i < 16; i += 1) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function bytes16ToUuidHex(u8) {
+  let allZero = true;
+  let s = "";
+  for (let i = 0; i < 16; i += 1) {
+    if (u8[i] !== 0) allZero = false;
+    s += u8[i].toString(16).padStart(2, "0");
+  }
+  return allZero ? "" : s;
+}
+
+const AOSB_SLOT_STRIDE = 112; // 100-byte superblock rounded up to the 16-byte desktop program unit
+const AOSB_BLOCK = 4096;
+
+/**
+ * Extract the embedded 16-byte store_uuid hex from EVERY CRC-valid AOSB superblock slot of both
+ * mirror blocks (magic "AOSB" at +0, store_uuid at +72..88, crc32c at +96). Returns "" when none is
+ * valid and the sentinel "conflict" when valid slots disagree.
+ */
+function extractEmbeddedStoreUuid(imgBytes) {
+  if (!(imgBytes instanceof Uint8Array) || imgBytes.byteLength < 100) return "";
+  const seen = new Set();
+  for (const base of [0, AOSB_BLOCK]) {
+    for (let off = base; off + 100 <= Math.min(base + AOSB_BLOCK, imgBytes.byteLength); off += AOSB_SLOT_STRIDE) {
+      if (imgBytes[off] !== 0x41 || imgBytes[off + 1] !== 0x4f || imgBytes[off + 2] !== 0x53 || imgBytes[off + 3] !== 0x42) continue;
+      const dv = new DataView(imgBytes.buffer, imgBytes.byteOffset + off, 100);
+      if (dv.getUint32(96, true) === crc32c(imgBytes, off, 96)) seen.add(bytes16ToUuidHex(imgBytes.subarray(off + 72, off + 88)));
+    }
+  }
+  if (seen.size > 1) return "conflict";
+  return seen.size === 1 ? [...seen][0] : "";
+}
+
+/**
+ * Encode one 53-byte CRC-32C desktop metadata/intent sidecar frame ("AOSMETA1").
+ */
+function encodeOpfsMetaFrame({ metaGen, bootId, writeGen, intentActive, quarantined, storeUuid }) {
+  assertSafeU52(metaGen, "metaGen");
+  assertSafeU52(bootId, "bootId");
+  assertSafeU52(writeGen, "writeGen");
+  const frame = new Uint8Array(META_FRAME_LEN);
+  frame.set(META_MAGIC, 0);
+  const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  dv.setBigUint64(8, BigInt(metaGen), true);
+  dv.setBigUint64(16, BigInt(bootId), true);
+  dv.setBigUint64(24, BigInt(writeGen), true);
+  frame[32] = (intentActive ? META_FLAG_INTENT : 0) | (quarantined ? META_FLAG_QUARANTINED : 0);
+  frame.set(uuidHexToBytes16(storeUuid || ""), 33);
+  dv.setUint32(49, crc32c(frame, 0, 49), true);
+  return frame;
+}
+
+/**
+ * Decode and verify one 53-byte "AOSMETA1" sidecar frame, returning null if corrupt.
+ */
+function decodeOpfsMetaFrame(raw) {
+  if (!(raw instanceof Uint8Array) || raw.byteLength !== META_FRAME_LEN) return null;
+  for (let i = 0; i < META_MAGIC.length; i += 1) {
+    if (raw[i] !== META_MAGIC[i]) return null;
+  }
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (dv.getUint32(49, true) !== crc32c(raw, 0, 49)) return null;
+  const metaGen = dv.getBigUint64(8, true);
+  const bootId = dv.getBigUint64(16, true);
+  const writeGen = dv.getBigUint64(24, true);
+  const flags = raw[32];
+  if (
+    metaGen < 1n ||
+    metaGen > BigInt(ACC_MAX_ID) ||
+    bootId > BigInt(ACC_MAX_ID) ||
+    writeGen > BigInt(ACC_MAX_ID) ||
+    (flags & ~3) !== 0
+  ) {
+    return null;
+  }
+  return {
+    metaGen: Number(metaGen),
+    bootId: Number(bootId),
+    writeGen: Number(writeGen),
+    intentActive: (flags & META_FLAG_INTENT) !== 0,
+    quarantined: (flags & META_FLAG_QUARANTINED) !== 0,
+    storeUuid: bytes16ToUuidHex(raw.subarray(33, 49)),
+  };
+}
+
+function validateDesktopWriteOpts(opts, requireClearIntent = false) {
+  if (!opts || typeof opts !== "object") {
+    throw new TypeError("ERR_ARG: desktopMeta mode requires options object");
+  }
+  const expectedWriteGen = assertSafeU52(opts.expectedWriteGen ?? 0, "expectedWriteGen");
+  const storeUuid = optStr(opts.storeUuid, "storeUuid", "");
+  if (storeUuid && !UUID_HEX_RE.test(storeUuid)) {
+    throw new RangeError("ERR_ARG: storeUuid must be 32 lowercase hex chars");
+  }
+  const quarantined = optBool(opts.quarantined, "quarantined", false);
+  const clearIntent = requireClearIntent ? optBool(opts.clearIntent, "clearIntent", true) : false;
+  return { expectedWriteGen, storeUuid, quarantined, clearIntent };
+}
+
 /**
  * Crash-atomic A/B dual-file OPFS persistence adapter (`<fileName>.a` and `<fileName>.b`).
  *
@@ -157,7 +273,7 @@ function decodeOpfsSlotFrame(raw) {
  * has been granted by the user agent.
  */
 export class OpfsPersistBackend {
-  constructor(fileName = "alienfs-store.img", storage = null) {
+  constructor(fileName = "alienfs-store.img", storageOrOpts = null, maybeOpts = null) {
     if (
       typeof fileName !== "string" ||
       fileName.length === 0 ||
@@ -170,13 +286,60 @@ export class OpfsPersistBackend {
         "ERR_ARG: OpfsPersistBackend fileName must match /^[A-Za-z0-9._-]+$/ and not be '.' or '..'"
       );
     }
+    let storage = storageOrOpts;
+    let opts = maybeOpts || {};
+    if (
+      storageOrOpts &&
+      typeof storageOrOpts === "object" &&
+      typeof storageOrOpts.getDirectory !== "function" &&
+      ("desktopMeta" in storageOrOpts || "storage" in storageOrOpts)
+    ) {
+      opts = storageOrOpts;
+      storage = opts.storage || null;
+    }
     this.fileName = fileName;
     this.storage = storage || (typeof navigator !== "undefined" ? navigator.storage : null);
+    this.desktopMeta = Boolean(opts.desktopMeta);
     this.saveCount = 0;
     this.flushCount = 0;
     this.persistedGranted = null;
     this._activeSlot = null;
     this._activeGen = 0;
+    this._activeMetaSlot = null;
+    this._activeMetaGen = 0;
+    this._heldHandles = new Map();
+    this._cachedMeta = { storeUuid: "", writeGen: 0, highestBootId: 0, intentActive: false, quarantined: false };
+  }
+
+  pinActiveSlot(slot, gen) {
+    if (slot !== "a" && slot !== "b") {
+      throw new RangeError("ERR_ARG: slot must be 'a' or 'b'");
+    }
+    this._activeSlot = slot;
+    this._activeGen = assertSafeU52(gen, "opfsGen");
+  }
+
+  getState() {
+    return { ...this._cachedMeta, activeSlot: this._activeSlot, activeGen: this._activeGen };
+  }
+
+  async close() {
+    const errs = [];
+    for (const [k, h] of this._heldHandles.entries()) {
+      this._heldHandles.delete(k);
+      try {
+        await h.close();
+      } catch (e) {
+        errs.push(e);
+      }
+    }
+    if (errs.length > 0) throw errs[0];
+  }
+
+  _requireDesktopMeta(op) {
+    if (!this.desktopMeta) {
+      throw new Error(`ERR_STATE: ${op} requires { desktopMeta: true }`);
+    }
   }
 
   /**
@@ -202,7 +365,14 @@ export class OpfsPersistBackend {
     return `${this.fileName}.${slot}`;
   }
 
+  _metaFileName(slot) {
+    return `${this.fileName}.meta.${slot}`;
+  }
+
   async _openSyncHandle(slotName, create) {
+    if (this.desktopMeta && this._heldHandles.has(slotName)) {
+      return { handle: this._heldHandles.get(slotName), held: true };
+    }
     if (!this.storage || typeof this.storage.getDirectory !== "function") {
       throw new Error("ERR_NOSYS: navigator.storage.getDirectory() unavailable");
     }
@@ -220,34 +390,306 @@ export class OpfsPersistBackend {
     if (typeof fh.createSyncAccessHandle !== "function") {
       throw new Error("ERR_NOSYS: FileSystemFileHandle.createSyncAccessHandle() requires a Worker");
     }
-    return await fh.createSyncAccessHandle();
+    let handle;
+    try {
+      handle = await fh.createSyncAccessHandle();
+    } catch (err) {
+      if (err && (err.name === "NoModificationAllowedError" || String(err.message).includes("ERR_BUSY"))) {
+        throw new Error(`ERR_BUSY: OPFS SyncAccessHandle locked for ${slotName}`);
+      }
+      throw err;
+    }
+    if (this.desktopMeta) {
+      this._heldHandles.set(slotName, handle);
+      return { handle, held: true };
+    }
+    return { handle, held: false };
   }
 
-  async _readSlot(slot) {
-    const handle = await this._openSyncHandle(this._slotFileName(slot), false);
-    if (!handle) return null;
+  async _readSlotRaw(slotName, maxBytes) {
+    const opened = await this._openSyncHandle(slotName, false);
+    if (!opened) return { exists: false, buf: null };
+    const { handle, held } = opened;
     let primaryErr = null;
     try {
       const sz = await handle.getSize();
-      if (sz === 0) return null;
+      if (sz > maxBytes) {
+        return { exists: true, oversized: true, sz, buf: null };
+      }
+      if (sz === 0) return { exists: true, buf: new Uint8Array(0) };
       const buf = new Uint8Array(sz);
       const got = await handle.read(buf, { at: 0 });
       if (got !== sz) {
-        throw new Error(`ERR_IO: OPFS short read on slot ${slot} (${got} != ${sz})`);
+        throw new Error(`ERR_IO: OPFS short read on ${slotName} (${got} != ${sz})`);
       }
-      const parsed = decodeOpfsSlotFrame(buf);
-      if (!parsed) return null;
-      return { slot, ...parsed };
+      return { exists: true, buf };
     } catch (err) {
       primaryErr = err;
       throw err;
     } finally {
-      try {
-        await handle.close();
-      } catch (closeErr) {
-        if (!primaryErr) throw closeErr;
+      if (!held) {
+        try {
+          await handle.close();
+        } catch (closeErr) {
+          if (!primaryErr) throw closeErr;
+        }
       }
     }
+  }
+
+  async _writeRawFile(slotName, frame, shouldCommit = null) {
+    const opened = await this._openSyncHandle(slotName, true);
+    const { handle, held } = opened;
+    let primaryErr = null;
+    try {
+      if (typeof shouldCommit === "function" && shouldCommit() !== true) {
+        throw new Error("ERR_STATE: clearWriteIntent aborted by pre-commit guard");
+      }
+      if (typeof handle.truncate === "function") {
+        await handle.truncate(frame.byteLength);
+      }
+      if (typeof shouldCommit === "function" && shouldCommit() !== true) {
+        throw new Error("ERR_STATE: clearWriteIntent aborted by pre-commit guard");
+      }
+      const written = await handle.write(frame, { at: 0 });
+      if (written !== frame.byteLength) {
+        throw new Error(`ERR_IO: OPFS short write (${written} != ${frame.byteLength})`);
+      }
+      await handle.flush();
+    } catch (err) {
+      primaryErr = err;
+      throw err;
+    } finally {
+      if (!held) {
+        try {
+          await handle.close();
+        } catch (closeErr) {
+          if (!primaryErr) throw closeErr;
+        }
+      }
+    }
+  }
+
+  async _readSlot(slot) {
+    const res = await this._readSlotRaw(this._slotFileName(slot), MAX_OPFS_SLOT_BYTES);
+    if (res.exists && res.oversized) throw new Error(`ERR_SIZE: OPFS slot ${slot} exceeds ${MAX_OPFS_SLOT_BYTES} B`);
+    if (!res.exists || !res.buf || res.buf.byteLength === 0) return null;
+    const parsed = decodeOpfsSlotFrame(res.buf);
+    if (!parsed) return null;
+    return { slot, ...parsed };
+  }
+
+  async _scanMetaSlots() {
+    const valid = [];
+    let anyExists = false;
+    for (const slot of ["a", "b"]) {
+      const r = await this._readSlotRaw(this._metaFileName(slot), META_FRAME_LEN);
+      if (!r.exists) continue;
+      anyExists = true;
+      if (r.oversized || !r.buf) continue;
+      const parsed = decodeOpfsMetaFrame(r.buf);
+      if (parsed) valid.push({ slot, ...parsed });
+    }
+    valid.sort((x, y) => y.metaGen - x.metaGen);
+    const best = valid[0] || null;
+    const uuids = new Set(valid.map((v) => v.storeUuid).filter(Boolean));
+    // Equal-generation sidecars must agree on EVERY field (identity, writeGen, bootId, intent and quarantine flags).
+    const conflict =
+      uuids.size > 1 ||
+      (valid.length === 2 && valid[0].metaGen === valid[1].metaGen &&
+        (valid[0].writeGen !== valid[1].writeGen || valid[0].storeUuid !== valid[1].storeUuid || valid[0].bootId !== valid[1].bootId ||
+          Boolean(valid[0].intentActive) !== Boolean(valid[1].intentActive) || Boolean(valid[0].quarantined) !== Boolean(valid[1].quarantined)));
+    const maxBootId = Math.max(0, ...valid.map((v) => v.bootId));
+    return { best, anyExists, conflict, maxBootId };
+  }
+
+  async _writeMetaSlot(metaObj, writeBoth = false, shouldCommit = null) {
+    const slots = writeBoth
+      ? [this._activeMetaSlot === "a" ? "b" : "a", this._activeMetaSlot === "a" ? "a" : "b"]
+      : [this._activeMetaSlot === "a" ? "b" : "a"];
+    for (const targetSlot of slots) {
+      const nextMetaGen = assertSafeU52(this._activeMetaGen + 1, "metaGen");
+      const frame = encodeOpfsMetaFrame({ ...metaObj, metaGen: nextMetaGen });
+      await this._writeRawFile(this._metaFileName(targetSlot), frame, shouldCommit);
+      this._activeMetaSlot = targetSlot;
+      this._activeMetaGen = nextMetaGen;
+      this.flushCount += 1;
+    }
+    this._cachedMeta = {
+      storeUuid: metaObj.storeUuid || "",
+      writeGen: metaObj.writeGen,
+      highestBootId: Math.max(this._cachedMeta.highestBootId, metaObj.bootId),
+      intentActive: Boolean(metaObj.intentActive),
+      quarantined: Boolean(metaObj.quarantined),
+    };
+  }
+
+  async _assertMetaCas(expectedWriteGen, storeUuid) {
+    const scanned = await this._scanMetaSlots();
+    const curGen = scanned.best ? scanned.best.writeGen : 0;
+    const curUuid = scanned.best ? scanned.best.storeUuid : "";
+    if (scanned.conflict) throw new Error("ERR_CORRUPT: conflicting OPFS metadata sidecars");
+    if (scanned.anyExists && !scanned.best) throw new Error("ERR_CORRUPT: OPFS metadata sidecars exist but none is valid (never treated as generation 0)");
+    if (curGen !== expectedWriteGen) {
+      throw new Error(`ERR_CAS: OPFS writeGen mismatch (expected ${expectedWriteGen}, found ${curGen})`);
+    }
+    if (curUuid && curUuid !== storeUuid) {
+      throw new Error(`ERR_CAS: OPFS storeUuid mismatch (initialized store requires exact storeUuid)`);
+    }
+    if (scanned.best) {
+      this._activeMetaSlot = scanned.best.slot;
+      this._activeMetaGen = scanned.best.metaGen;
+    }
+    return scanned.best;
+  }
+
+  async beginWriteIntent({ expectedWriteGen, storeUuid, bootId = 0 }) {
+    this._requireDesktopMeta("beginWriteIntent");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    const prev = await this._assertMetaCas(v.expectedWriteGen, v.storeUuid);
+    const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+    const effBid = Math.max(bootId, prev ? prev.bootId : 0, this._cachedMeta.highestBootId);
+    await this._writeMetaSlot({
+      bootId: effBid,
+      writeGen: nextWg,
+      intentActive: true,
+      quarantined: prev ? prev.quarantined : false,
+      storeUuid: v.storeUuid || (prev ? prev.storeUuid : ""),
+    });
+    return { writeGen: nextWg };
+  }
+
+  async clearWriteIntent({ expectedWriteGen, storeUuid, bootId = 0, shouldCommit = null }) {
+    this._requireDesktopMeta("clearWriteIntent");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    const prev = await this._assertMetaCas(v.expectedWriteGen, v.storeUuid);
+    if (typeof shouldCommit === "function" && shouldCommit() !== true) {
+      throw new Error("ERR_STATE: clearWriteIntent aborted by pre-commit guard");
+    }
+    const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+    const effBid = Math.max(bootId, prev ? prev.bootId : 0, this._cachedMeta.highestBootId);
+    await this._writeMetaSlot({
+      bootId: effBid,
+      writeGen: nextWg,
+      intentActive: false,
+      quarantined: prev ? prev.quarantined : false,
+      storeUuid: v.storeUuid || (prev ? prev.storeUuid : ""),
+    }, false, shouldCommit);
+    return { writeGen: nextWg };
+  }
+
+  async markQuarantined({ expectedWriteGen, storeUuid, bootId = 0 }) {
+    this._requireDesktopMeta("markQuarantined");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    const prev = await this._assertMetaCas(v.expectedWriteGen, v.storeUuid);
+    const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+    const effBid = Math.max(bootId, prev ? prev.bootId : 0, this._cachedMeta.highestBootId);
+    await this._writeMetaSlot(
+      {
+        bootId: effBid,
+        writeGen: nextWg,
+        intentActive: true,
+        quarantined: true,
+        storeUuid: v.storeUuid || (prev ? prev.storeUuid : ""),
+      },
+      true
+    );
+    return { writeGen: nextWg };
+  }
+
+  async loadCandidates() {
+    this._requireDesktopMeta("loadCandidates");
+    try {
+      const candidates = [];
+      let anyImgExists = false;
+      for (const slot of ["a", "b"]) {
+        const r = await this._readSlotRaw(this._slotFileName(slot), MAX_OPFS_SLOT_BYTES);
+        if (!r.exists) continue;
+        anyImgExists = true;
+        if (r.oversized) {
+          return { status: "corrupt", detail: `OPFS slot ${slot} exceeds MAX_OPFS_SLOT_BYTES` };
+        }
+        if (!r.buf || r.buf.byteLength === 0) continue;
+        const parsed = decodeOpfsSlotFrame(r.buf);
+        if (parsed) {
+          const embUuid = extractEmbeddedStoreUuid(parsed.bytes);
+          if (embUuid === "conflict") return { status: "corrupt", detail: `OPFS slot ${slot} has conflicting AOSB store_uuid` };
+          candidates.push({ slot, gen: parsed.gen, bootId: parsed.bootId, bytes: parsed.bytes, storeUuid: embUuid });
+        }
+      }
+      const metaScan = await this._scanMetaSlots();
+      if (!anyImgExists && !metaScan.anyExists) {
+        return { status: "absent" };
+      }
+      if (candidates.length === 0) {
+        return { status: "corrupt", detail: "OPFS slot files exist but none passed CRC-32C" };
+      }
+      if (metaScan.anyExists && !metaScan.best) {
+        return { status: "corrupt", detail: "OPFS metadata sidecar files exist but none passed CRC-32C" };
+      }
+      if (metaScan.conflict) {
+        return { status: "corrupt", detail: "OPFS metadata sidecars disagree at equal generation or on storeUuid" };
+      }
+      if (candidates.length === 2 && candidates[0].gen === candidates[1].gen) {
+        return { status: "corrupt", detail: "OPFS slots carry equal generation" };
+      }
+      candidates.sort((x, y) => y.gen - x.gen);
+      const uuids = new Set(candidates.map((c) => c.storeUuid).filter(Boolean));
+      if (uuids.size > 1) {
+        return { status: "corrupt", detail: "conflicting embedded store_uuid across OPFS slots" };
+      }
+      const embUuid = uuids.size === 1 ? [...uuids][0] : "";
+      const metaUuid = metaScan.best ? metaScan.best.storeUuid : "";
+      if (metaUuid && embUuid && metaUuid !== embUuid) {
+        return { status: "corrupt", detail: "OPFS metadata storeUuid disagrees with embedded superblock" };
+      }
+      this._activeSlot = candidates[0].slot;
+      this._activeGen = candidates[0].gen;
+      if (metaScan.best) {
+        this._activeMetaSlot = metaScan.best.slot;
+        this._activeMetaGen = metaScan.best.metaGen;
+      }
+      const highestBootId = Math.max(0, ...candidates.map((c) => c.bootId), metaScan.maxBootId);
+      const meta = {
+        storeUuid: metaUuid || embUuid,
+        writeGen: metaScan.best ? metaScan.best.writeGen : 0,
+        highestBootId,
+        intentActive: metaScan.best ? metaScan.best.intentActive : false,
+        quarantined: metaScan.best ? metaScan.best.quarantined : false,
+      };
+      this._cachedMeta = { ...meta };
+      return { status: "ok", candidates, meta };
+    } catch (err) {
+      if (String(err && err.message).includes("ERR_BUSY") || String(err && err.message).includes("ERR_NOSYS")) {
+        throw err;
+      }
+      return { status: "io_error", detail: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  async deleteStore() {
+    this._requireDesktopMeta("deleteStore");
+    await this.close();
+    if (!this.storage || typeof this.storage.getDirectory !== "function") return;
+    const rootDir = await this.storage.getDirectory();
+    if (typeof rootDir.removeEntry !== "function") throw new Error("ERR_NOSYS: removeEntry unavailable");
+    const failed = [];
+    for (const name of [this._slotFileName("a"), this._slotFileName("b"), this._metaFileName("a"), this._metaFileName("b")]) {
+      try {
+        await rootDir.removeEntry(name);
+      } catch (err) {
+        if (!(err && (err.name === "NotFoundError" || err.code === "ENOENT"))) failed.push(name);
+      }
+    }
+    if (failed.length > 0) throw new Error(`ERR_IO: partial OPFS store deletion (${failed.join(", ")})`);
+    this._activeSlot = null;
+    this._activeGen = 0;
+    this._activeMetaSlot = null;
+    this._activeMetaGen = 0;
+    this._cachedMeta = { storeUuid: "", writeGen: 0, highestBootId: 0, intentActive: false, quarantined: false };
   }
 
   async _scanSlots() {
@@ -275,11 +717,35 @@ export class OpfsPersistBackend {
     return null;
   }
 
-  async save(bytes, bootId = 0) {
+  async save(bytes, bootId = 0, desktopOpts = undefined) {
     if (!(bytes instanceof Uint8Array)) {
       throw new TypeError("ERR_ARG: OpfsPersistBackend.save expects Uint8Array");
     }
     assertSafeU52(bootId, "bootId");
+    if (bytes.byteLength + OPFS_OVERHEAD > MAX_OPFS_SLOT_BYTES) {
+      throw new RangeError(`ERR_SIZE: image exceeds ${MAX_OPFS_SLOT_BYTES - OPFS_OVERHEAD} B OPFS slot limit`);
+    }
+    if (this.desktopMeta) {
+      const v = validateDesktopWriteOpts(desktopOpts, true);
+      const prev = await this._assertMetaCas(v.expectedWriteGen, v.storeUuid);
+      const nextGen = assertSafeU52(this._activeGen + 1, "opfsGen");
+      const targetSlot = this._activeSlot === "a" ? "b" : "a";
+      const frame = encodeOpfsSlotFrame(bytes, nextGen, bootId);
+      await this._writeRawFile(this._slotFileName(targetSlot), frame);
+      this._activeSlot = targetSlot;
+      this._activeGen = nextGen;
+      this.saveCount += 1;
+      this.flushCount += 1;
+      const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+      await this._writeMetaSlot({
+        bootId: Math.max(bootId, prev ? prev.bootId : 0),
+        writeGen: nextWg,
+        intentActive: !v.clearIntent,
+        quarantined: v.quarantined,
+        storeUuid: v.storeUuid || (prev ? prev.storeUuid : ""),
+      });
+      return { writeGen: nextWg, slot: targetSlot, gen: nextGen };
+    }
     if (this._activeSlot === null) {
       try {
         await this._scanSlots();
@@ -290,37 +756,18 @@ export class OpfsPersistBackend {
     const nextGen = assertSafeU52(this._activeGen + 1, "opfsGen");
     const targetSlot = this._activeSlot === "a" ? "b" : "a";
     const frame = encodeOpfsSlotFrame(bytes, nextGen, bootId);
-    const handle = await this._openSyncHandle(this._slotFileName(targetSlot), true);
-    let primaryErr = null;
-    try {
-      if (typeof handle.truncate === "function") {
-        await handle.truncate(frame.byteLength);
-      }
-      const written = await handle.write(frame, { at: 0 });
-      if (written !== frame.byteLength) {
-        throw new Error(`ERR_IO: OPFS short write (${written} != ${frame.byteLength})`);
-      }
-      await handle.flush();
-      this._activeSlot = targetSlot;
-      this._activeGen = nextGen;
-      this.saveCount += 1;
-      this.flushCount += 1;
-    } catch (err) {
-      primaryErr = err;
-      throw err;
-    } finally {
-      try {
-        await handle.close();
-      } catch (closeErr) {
-        if (!primaryErr) throw closeErr;
-      }
-    }
+    await this._writeRawFile(this._slotFileName(targetSlot), frame);
+    this._activeSlot = targetSlot;
+    this._activeGen = nextGen;
+    this.saveCount += 1;
+    this.flushCount += 1;
   }
 
   async flush() {
     if (!this._activeSlot) return;
-    const handle = await this._openSyncHandle(this._slotFileName(this._activeSlot), false);
-    if (!handle) return;
+    const opened = await this._openSyncHandle(this._slotFileName(this._activeSlot), false);
+    if (!opened) return;
+    const { handle, held } = opened;
     let primaryErr = null;
     try {
       await handle.flush();
@@ -329,10 +776,12 @@ export class OpfsPersistBackend {
       primaryErr = err;
       throw err;
     } finally {
-      try {
-        await handle.close();
-      } catch (closeErr) {
-        if (!primaryErr) throw closeErr;
+      if (!held) {
+        try {
+          await handle.close();
+        } catch (closeErr) {
+          if (!primaryErr) throw closeErr;
+        }
       }
     }
   }
@@ -354,9 +803,23 @@ export class IdbPersistBackend {
     this.storeName = opts.storeName || "images";
     this.key = opts.key || "primary";
     this.idb = opts.indexedDB || (typeof indexedDB !== "undefined" ? indexedDB : null);
+    this.desktopMeta = Boolean(opts.desktopMeta);
     this.saveCount = 0;
     this.flushCount = 0;
+    this._cachedMeta = { storeUuid: "", writeGen: 0, highestBootId: 0, intentActive: false, quarantined: false };
   }
+
+  _requireDesktopMeta(op) {
+    if (!this.desktopMeta) {
+      throw new Error(`ERR_STATE: ${op} requires { desktopMeta: true }`);
+    }
+  }
+
+  getState() {
+    return { ...this._cachedMeta };
+  }
+
+  async close() {}
 
   async _openDb() {
     if (!this.idb || typeof this.idb.open !== "function") {
@@ -376,11 +839,224 @@ export class IdbPersistBackend {
     });
   }
 
-  async save(bytes, bootId = 0) {
+  async _casMutate(expectedWriteGen, storeUuid, buildNext) {
+    const db = await this._openDb();
+    let primaryErr = null;
+    let nextRec = null;
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([this.storeName], "readwrite", { durability: "strict" });
+        const store = tx.objectStore(this.storeName);
+        let settled = false;
+        const done = (fn, arg) => {
+          if (settled) return;
+          settled = true;
+          fn(arg);
+        };
+        tx.oncomplete = () => done(resolve);
+        tx.onerror = () => done(reject, tx.error || new Error("ERR_IO: IDB strict tx error"));
+        tx.onabort = () => done(reject, tx.error || new Error("ERR_IO: IDB strict tx aborted"));
+        const getReq = store.get(this.key);
+        getReq.onerror = () => done(reject, getReq.error || new Error("ERR_IO: IDB get failed"));
+        getReq.onsuccess = () => {
+          const cur = getReq.result || null;
+          if (cur && cur.writeGen !== undefined && !Number.isSafeInteger(cur.writeGen)) {
+            try { tx.abort(); } catch (_) {}
+            return done(reject, new Error("ERR_CORRUPT: IDB record carries an invalid writeGen (never treated as generation 0)"));
+          }
+          const curWg = cur && typeof cur.writeGen === "number" ? cur.writeGen : 0;
+          const curUuid = cur && typeof cur.storeUuid === "string" ? cur.storeUuid : "";
+          if (curWg !== expectedWriteGen) {
+            try { tx.abort(); } catch (_) {}
+            return done(reject, new Error(`ERR_CAS: IDB writeGen mismatch (expected ${expectedWriteGen}, found ${curWg})`));
+          }
+          if (curUuid && curUuid !== storeUuid) {
+            try { tx.abort(); } catch (_) {}
+            return done(reject, new Error("ERR_CAS: IDB storeUuid mismatch (initialized store requires exact storeUuid)"));
+          }
+          if (!Number.isSafeInteger(curWg) || curWg < 0 || curWg + 1 > ACC_MAX_ID) {
+            try { tx.abort(); } catch (_) {}
+            return done(reject, new Error("ERR_LIMIT: IDB writeGen out of range"));
+          }
+          try {
+            nextRec = buildNext(cur, curWg + 1, curUuid);
+          } catch (err) {
+            try { tx.abort(); } catch (_) {}
+            return done(reject, err);
+          }
+          const putReq = store.put(nextRec, this.key);
+          if (putReq && typeof putReq === "object") {
+            putReq.onerror = () => done(reject, putReq.error || new Error("ERR_IO: IDB put failed"));
+          }
+        };
+      });
+      this.saveCount += 1;
+      this.flushCount += 1;
+      this._cachedMeta = {
+        storeUuid: nextRec.storeUuid || "",
+        writeGen: nextRec.writeGen,
+        highestBootId: Math.max(this._cachedMeta.highestBootId, nextRec.bootId || 0),
+        intentActive: Boolean(nextRec.intentActive),
+        quarantined: Boolean(nextRec.quarantined),
+      };
+      return { writeGen: nextRec.writeGen };
+    } catch (err) {
+      primaryErr = err;
+      throw err;
+    } finally {
+      try {
+        if (typeof db.close === "function") db.close();
+      } catch (closeErr) {
+        if (!primaryErr) throw closeErr;
+      }
+    }
+  }
+
+  async beginWriteIntent({ expectedWriteGen, storeUuid, bootId = 0 }) {
+    this._requireDesktopMeta("beginWriteIntent");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    return await this._casMutate(v.expectedWriteGen, v.storeUuid, (cur, nextWg, curUuid) => ({
+      image: cur && cur.image ? cur.image : new Uint8Array(0),
+      bootId: Math.max(bootId, cur && typeof cur.bootId === "number" ? cur.bootId : 0),
+      storeUuid: v.storeUuid || curUuid,
+      writeGen: nextWg,
+      quarantined: Boolean(cur && cur.quarantined),
+      intentActive: true,
+    }));
+  }
+
+  async clearWriteIntent({ expectedWriteGen, storeUuid, bootId = 0, shouldCommit = null }) {
+    this._requireDesktopMeta("clearWriteIntent");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    return await this._casMutate(v.expectedWriteGen, v.storeUuid, (cur, nextWg, curUuid) => {
+      if (typeof shouldCommit === "function" && shouldCommit() !== true) {
+        throw new Error("ERR_STATE: clearWriteIntent aborted by pre-commit guard");
+      }
+      return {
+        image: cur && cur.image ? cur.image : new Uint8Array(0),
+        bootId: Math.max(bootId, cur && typeof cur.bootId === "number" ? cur.bootId : 0),
+        storeUuid: v.storeUuid || curUuid,
+        writeGen: nextWg,
+        quarantined: Boolean(cur && cur.quarantined),
+        intentActive: false,
+      };
+    });
+  }
+
+  async markQuarantined({ expectedWriteGen, storeUuid, bootId = 0 }) {
+    this._requireDesktopMeta("markQuarantined");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    return await this._casMutate(v.expectedWriteGen, v.storeUuid, (cur, nextWg, curUuid) => ({
+      image: cur && cur.image ? cur.image : new Uint8Array(0),
+      bootId: Math.max(bootId, cur && typeof cur.bootId === "number" ? cur.bootId : 0),
+      storeUuid: v.storeUuid || curUuid,
+      writeGen: nextWg,
+      quarantined: true,
+      intentActive: true,
+    }));
+  }
+
+  async deleteStore() {
+    this._requireDesktopMeta("deleteStore");
+    const db = await this._openDb();
+    let primaryErr = null;
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([this.storeName], "readwrite", { durability: "strict" });
+        const store = tx.objectStore(this.storeName);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("ERR_IO: IDB delete tx error"));
+        tx.onabort = () => reject(tx.error || new Error("ERR_IO: IDB delete tx aborted"));
+        store.delete(this.key);
+      });
+      this._cachedMeta = { storeUuid: "", writeGen: 0, highestBootId: 0, intentActive: false, quarantined: false };
+    } catch (err) {
+      primaryErr = err;
+      throw err;
+    } finally {
+      try {
+        if (typeof db.close === "function") db.close();
+      } catch (closeErr) {
+        if (!primaryErr) throw closeErr;
+      }
+    }
+  }
+
+  async loadCandidates() {
+    this._requireDesktopMeta("loadCandidates");
+    try {
+      const db = await this._openDb();
+      let primaryErr = null;
+      try {
+        const val = await new Promise((resolve, reject) => {
+          const tx = db.transaction([this.storeName], "readonly");
+          const store = tx.objectStore(this.storeName);
+          tx.onerror = () => reject(tx.error || new Error("ERR_IO: IDB readonly tx error"));
+          tx.onabort = () => reject(tx.error || new Error("ERR_IO: IDB readonly tx aborted"));
+          const req = store.get(this.key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error || new Error("ERR_IO: IDB read failed"));
+        });
+        if (!val) return { status: "absent" };
+        const rawImg = val instanceof Uint8Array ? val : val instanceof ArrayBuffer ? new Uint8Array(val) : val.image;
+        const bytes = rawImg instanceof Uint8Array ? rawImg.slice() : rawImg instanceof ArrayBuffer ? new Uint8Array(rawImg).slice() : null;
+        if (!bytes || bytes.byteLength === 0) {
+          return { status: "corrupt", detail: "IDB record has empty or invalid image" };
+        }
+        const bid = val.bootId === undefined ? 0 : assertSafeU52(val.bootId, "bootId");
+        const wg = val.writeGen === undefined ? 0 : assertSafeU52(val.writeGen, "writeGen");
+        const embUuid = extractEmbeddedStoreUuid(bytes);
+        if (embUuid === "conflict") return { status: "corrupt", detail: "IDB image has conflicting AOSB store_uuid" };
+        const recUuid = typeof val.storeUuid === "string" ? val.storeUuid : "";
+        if (recUuid && embUuid && recUuid !== embUuid) {
+          return { status: "corrupt", detail: "IDB storeUuid disagrees with embedded superblock" };
+        }
+        const meta = {
+          storeUuid: recUuid || embUuid,
+          writeGen: wg,
+          highestBootId: bid,
+          intentActive: Boolean(val.intentActive),
+          quarantined: Boolean(val.quarantined),
+        };
+        this._cachedMeta = { ...meta };
+        return { status: "ok", candidates: [{ bytes, bootId: bid, writeGen: wg, storeUuid: meta.storeUuid }], meta };
+      } catch (err) {
+        primaryErr = err;
+        throw err;
+      } finally {
+        try {
+          if (typeof db.close === "function") db.close();
+        } catch (closeErr) {
+          if (!primaryErr) throw closeErr;
+        }
+      }
+    } catch (err) {
+      if (String(err && err.message).includes("ERR_BUSY") || String(err && err.message).includes("ERR_NOSYS")) {
+        throw err;
+      }
+      return { status: "io_error", detail: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  async save(bytes, bootId = 0, desktopOpts = undefined) {
     if (!(bytes instanceof Uint8Array)) {
       throw new TypeError("ERR_ARG: IdbPersistBackend.save expects Uint8Array");
     }
     assertSafeU52(bootId, "bootId");
+    if (this.desktopMeta) {
+      const v = validateDesktopWriteOpts(desktopOpts, true);
+      return await this._casMutate(v.expectedWriteGen, v.storeUuid, (_cur, nextWg, curUuid) => ({
+        image: bytes.slice(),
+        bootId,
+        storeUuid: v.storeUuid || curUuid,
+        writeGen: nextWg,
+        quarantined: v.quarantined,
+        intentActive: !v.clearIntent,
+      }));
+    }
     const db = await this._openDb();
     let primaryErr = null;
     try {
@@ -474,17 +1150,157 @@ export class IdbPersistBackend {
  * In-memory `{ bytes, bootId }` persistence backend for headless Node v24 E2E verification.
  */
 export class MemoryPersistBackend {
-  constructor() {
+  constructor(opts = {}) {
     this._record = null;
+    this.desktopMeta = Boolean(opts.desktopMeta);
     this.saveCount = 0;
     this.flushCount = 0;
   }
 
-  async save(bytes, bootId = 0) {
+  _requireDesktopMeta(op) {
+    if (!this.desktopMeta) {
+      throw new Error(`ERR_STATE: ${op} requires { desktopMeta: true }`);
+    }
+  }
+
+  getState() {
+    if (!this._record) {
+      return { storeUuid: "", writeGen: 0, highestBootId: 0, intentActive: false, quarantined: false };
+    }
+    return {
+      storeUuid: this._record.storeUuid || "",
+      writeGen: this._record.writeGen || 0,
+      highestBootId: this._record.bootId || 0,
+      intentActive: Boolean(this._record.intentActive),
+      quarantined: Boolean(this._record.quarantined),
+    };
+  }
+
+  async close() {}
+
+  _assertCas(expectedWriteGen, storeUuid) {
+    const curWg = this._record ? this._record.writeGen || 0 : 0;
+    const curUuid = this._record ? this._record.storeUuid || "" : "";
+    if (curWg !== expectedWriteGen) {
+      throw new Error(`ERR_CAS: Memory writeGen mismatch (expected ${expectedWriteGen}, found ${curWg})`);
+    }
+    if (curUuid && curUuid !== storeUuid) {
+      throw new Error("ERR_CAS: Memory storeUuid mismatch (initialized store requires exact storeUuid)");
+    }
+  }
+
+  async beginWriteIntent({ expectedWriteGen, storeUuid, bootId = 0 }) {
+    this._requireDesktopMeta("beginWriteIntent");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    this._assertCas(v.expectedWriteGen, v.storeUuid);
+    const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+    this._record = {
+      bytes: this._record ? this._record.bytes.slice() : new Uint8Array(0),
+      bootId: Math.max(bootId, this._record ? this._record.bootId : 0),
+      storeUuid: v.storeUuid || (this._record ? this._record.storeUuid : ""),
+      writeGen: nextWg,
+      intentActive: true,
+      quarantined: Boolean(this._record && this._record.quarantined),
+    };
+    this.saveCount += 1;
+    this.flushCount += 1;
+    return { writeGen: nextWg };
+  }
+
+  async clearWriteIntent({ expectedWriteGen, storeUuid, bootId = 0, shouldCommit = null }) {
+    this._requireDesktopMeta("clearWriteIntent");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    this._assertCas(v.expectedWriteGen, v.storeUuid);
+    if (typeof shouldCommit === "function" && shouldCommit() !== true) {
+      throw new Error("ERR_STATE: clearWriteIntent aborted by pre-commit guard");
+    }
+    const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+    this._record = {
+      bytes: this._record ? this._record.bytes.slice() : new Uint8Array(0),
+      bootId: Math.max(bootId, this._record ? this._record.bootId : 0),
+      storeUuid: v.storeUuid || (this._record ? this._record.storeUuid : ""),
+      writeGen: nextWg,
+      intentActive: false,
+      quarantined: Boolean(this._record && this._record.quarantined),
+    };
+    this.saveCount += 1;
+    this.flushCount += 1;
+    return { writeGen: nextWg };
+  }
+
+  async markQuarantined({ expectedWriteGen, storeUuid, bootId = 0 }) {
+    this._requireDesktopMeta("markQuarantined");
+    const v = validateDesktopWriteOpts({ expectedWriteGen, storeUuid });
+    assertSafeU52(bootId, "bootId");
+    this._assertCas(v.expectedWriteGen, v.storeUuid);
+    const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+    this._record = {
+      bytes: this._record ? this._record.bytes.slice() : new Uint8Array(0),
+      bootId: Math.max(bootId, this._record ? this._record.bootId : 0),
+      storeUuid: v.storeUuid || (this._record ? this._record.storeUuid : ""),
+      writeGen: nextWg,
+      intentActive: true,
+      quarantined: true,
+    };
+    this.saveCount += 1;
+    this.flushCount += 1;
+    return { writeGen: nextWg };
+  }
+
+  async loadCandidates() {
+    this._requireDesktopMeta("loadCandidates");
+    if (!this._record) return { status: "absent" };
+    if (!this._record.bytes || this._record.bytes.byteLength === 0) {
+      return { status: "corrupt", detail: "Memory record has empty image" };
+    }
+    const embUuid = extractEmbeddedStoreUuid(this._record.bytes);
+    if (embUuid === "conflict") return { status: "corrupt", detail: "Memory image has conflicting AOSB store_uuid" };
+    const recUuid = this._record.storeUuid || "";
+    if (recUuid && embUuid && recUuid !== embUuid) {
+      return { status: "corrupt", detail: "Memory storeUuid disagrees with embedded superblock" };
+    }
+    const meta = {
+      storeUuid: recUuid || embUuid,
+      writeGen: this._record.writeGen || 0,
+      highestBootId: this._record.bootId || 0,
+      intentActive: Boolean(this._record.intentActive),
+      quarantined: Boolean(this._record.quarantined),
+    };
+    return {
+      status: "ok",
+      candidates: [{ bytes: this._record.bytes.slice(), bootId: this._record.bootId, writeGen: meta.writeGen, storeUuid: meta.storeUuid }],
+      meta,
+    };
+  }
+
+  async deleteStore() {
+    this._requireDesktopMeta("deleteStore");
+    this._record = null;
+  }
+
+  async save(bytes, bootId = 0, desktopOpts = undefined) {
     if (!(bytes instanceof Uint8Array)) {
       throw new TypeError("ERR_ARG: MemoryPersistBackend.save expects Uint8Array");
     }
     assertSafeU52(bootId, "bootId");
+    if (this.desktopMeta) {
+      const v = validateDesktopWriteOpts(desktopOpts, true);
+      this._assertCas(v.expectedWriteGen, v.storeUuid);
+      const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
+      this._record = {
+        bytes: bytes.slice(),
+        bootId,
+        storeUuid: v.storeUuid || (this._record ? this._record.storeUuid : ""),
+        writeGen: nextWg,
+        intentActive: !v.clearIntent,
+        quarantined: v.quarantined,
+      };
+      this.saveCount += 1;
+      this.flushCount += 1;
+      return { writeGen: nextWg };
+    }
     this._record = { bytes: bytes.slice(), bootId };
     this.saveCount += 1;
     this.flushCount += 1;
@@ -628,7 +1444,7 @@ export class AlienFsWasmHost {
       return uptr;
     } catch (err) {
       try {
-        this.e.alien_wasm_free(uptr);
+        this.e.alien_wasm_free(uptr, allocLen);
       } catch (_) {
         // Preserve original allocation/copy failure.
       }
@@ -653,7 +1469,7 @@ export class AlienFsWasmHost {
         throw new Error(`ERR_STATE: fs_wasm_load_image failed with ${rc}`);
       }
     } finally {
-      this.e.alien_wasm_free(ptr);
+      this.e.alien_wasm_free(ptr, Math.max(1, bytes.byteLength));
     }
   }
 
@@ -748,7 +1564,7 @@ export class AlienFsWasmHost {
       const out = new Uint8Array(this.e.memory.buffer, urptr, rlen).slice();
       return JSON.parse(TD.decode(out));
     } finally {
-      this.e.alien_wasm_free(ptr);
+      this.e.alien_wasm_free(ptr, Math.max(1, bytes.byteLength));
     }
   }
 
@@ -1394,7 +2210,7 @@ async function runSelfTest(wasmPath) {
   try {
     rcCorrupt1 = Number(host.e.fs_wasm_load_image(cptr1, BigInt(corruptBuf.byteLength)));
   } finally {
-    host.e.alien_wasm_free(cptr1);
+    host.e.alien_wasm_free(cptr1, corruptBuf.byteLength);
   }
   assertEq(rcCorrupt1, -2, "corrupt fs_wasm_load_image #1 returns -2");
   assertEq(host.status().ok, true, "live status() survives corrupt fs_wasm_load_image #1 (zero UAF)");
@@ -1405,7 +2221,7 @@ async function runSelfTest(wasmPath) {
   try {
     rcCorrupt2 = Number(host.e.fs_wasm_load_image(cptr2, BigInt(corruptBuf.byteLength)));
   } finally {
-    host.e.alien_wasm_free(cptr2);
+    host.e.alien_wasm_free(cptr2, corruptBuf.byteLength);
   }
   assertEq(rcCorrupt2, -2, "corrupt fs_wasm_load_image #2 returns -2 (zero double-free)");
   assertEq(host.status().ok, true, "live status() survives corrupt fs_wasm_load_image #2");
