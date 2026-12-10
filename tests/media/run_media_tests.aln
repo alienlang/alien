@@ -819,7 +819,132 @@
       (progn (print (cat "[PASS] " rec)) (list 0 0))
       (progn (print "[FAIL] bench/media/w4_deflate_bench.aln --check-prod") (show (at r 1) (at r 2)) (list 1 0)))))
 
-;; Parent entry: self-check, suites in parallel, the wasm32 check, chart and extraction freshness, and optional oracles.
+;; Runs one R4 env-dispatch cell (env-val "" for default AVX2, "2" for SSSE3, "1" for scalar); returns 64-hex digest or "".
+(def- r4-env-run ((bin str) (env-val str)) -> str (!io !fs-ro !exec)
+  (let* ((env (if (fx> (len env-val) 0) (list (cons "ALIEN_NO_HW_MEDIA" env-val)) nil))
+         (r (sh/exec-in-dir "." env (list (timeout-path) "180" bin "--call" "main") ""))
+         (rec (terminal-record (at r 1)))
+         (ws (words rec 0 nil)))
+    (if (and (= (at r 0) 0) (fx= (length ws) 2) (equal (nth 0 ws) "MEDIA_R4_SIMD_OK") (hex64? (nth 1 ws)))
+      (nth 1 ws)
+      (progn (print (cat "[FAIL] r4_simd_test env ALIEN_NO_HW_MEDIA=" (if (fx= (len env-val) 0) "<unset>" env-val) " (rc=" (str (at r 0)) ")"))
+             (show (at r 1) (at r 2)) ""))))
+
+;; Pure sandbox mode-2 probe source (no !try/!io) testing immutability and metered tap-descriptor fuel.
+(def- r4-sandbox-probe-src () -> str
+  (cat
+    "(def- fill-iota ((i i64) (n i64) (v !i64-vec)) -> i64-vec\n"
+    "  (if (fx>= i n) v (fill-iota (fx+ i 1) n (i64-vec-set v i i))))\n"
+    "(def main-sb-ok () -> str\n"
+    "  (let* ((a (u8-vec-make 64 11))\n"
+    "         (b (u8-vec-make 64 22))\n"
+    "         (orig (u8-vec-make 64 170))\n"
+    "         (r-bop (u8-vec-byte-op 0 orig 0 a 0 b 0 64))\n"
+    "         (lut (u8-vec-make 256 7))\n"
+    "         (r-lut (u8-vec-lut256 orig 0 a 0 lut 64))\n"
+    "         (r-swz (u8-vec-swizzle4 orig 0 a 0 1672 16))\n"
+    "         (r-de (u8-vec-deinterleave orig 0 16 a 0 4 16))\n"
+    "         (r-in (u8-vec-interleave orig 0 r-de 0 16 4 16))\n"
+    "         (r-mc (u8-vec-macc-u8 orig 0 a b a b (i64-vec-from-list (list 0 0 0 0))\n"
+    "                 (i64-vec-from-list (list 2 16 128 128 0 0 1 1 0 0 128 8))))\n"
+    "         (h0 (u8-vec-resample-h (i32-vec-make 16 0) 0 a 0 (i64-vec-from-list (list 0 1 1 2 2 3 3 4))\n"
+    "               (i64-vec-from-list (list 8192 8192 8192 8192 8192 8192 8192 8192))\n"
+    "               (i64-vec-from-list (list 0 2 4 6 8)) (i64-vec-from-list (list 4 4 0 32 6))))\n"
+    "         (v0 (u8-vec-resample-v16 orig 0 h0 4 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 8192 8192))\n"
+    "               (i64-vec-from-list (list 0 2)) (i64-vec-from-list (list 1 1 4 0 0 4 0 128 14)))))\n"
+    "    (if (and (fx= (u8-vec-ref orig 0) 170) (fx= (u8-vec-ref orig 15) 170)\n"
+    "             (fx= (u8-vec-ref r-bop 0) 33) (fx= (u8-vec-ref r-lut 0) 7)\n"
+    "             (fx= (u8-vec-ref r-swz 0) 11) (u8-vec-eq-range r-in 0 a 0 64)\n"
+    "             (fx= (u8-vec-ref r-mc 0) 17) (fx>= (u8-vec-ref v0 0) 0))\n"
+    "      \"R4_SB_OK\"\n"
+    "      (error \"R4_SB_FAIL\"))))\n"
+    "(def main-sb-fuel () -> str\n"
+    "  (let* ((ocnt 4096)\n"
+    "         (src (u8-vec-make 16 42))\n"
+    "         (tidx (i64-vec-make ocnt 0))\n"
+    "         (tw (i64-vec-make ocnt 1))\n"
+    "         (toff (fill-iota 0 (fx+ ocnt 1) (i64-vec-make (fx+ ocnt 1) 0)))\n"
+    "         (out (u8-vec-resample-h (i32-vec-make (fx* ocnt 4) 0) 0 src 0 tidx tw toff\n"
+    "                (i64-vec-from-list (list ocnt 4 0 0 0)))))\n"
+    "    (str (i32-vec-ref out 0))))\n"))
+
+;; Runs R4 dispatch parity across AVX2 (default), SSSE3 (ALIEN_NO_HW_MEDIA=2), and scalar (ALIEN_NO_HW_MEDIA=1),
+;; plus --sandbox mode-2 immutability and metered tap-descriptor fuel checks. Returns (failures skips).
+(def- r4-env-and-sandbox-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((wdir (sh/path-join tmp "r4env"))
+         (_ (sh/mkdir-p wdir))
+         (bin (sh/path-join wdir "r4_simd_env"))
+         (sb-src (sh/path-join wdir "r4_sb_probe.aln"))
+         (_ (write-file sb-src (r4-sandbox-probe-src)))
+         (b (build-quiet alien (list "-O2") "tests/media/r4_simd_test.aln" bin "180")))
+    (if (fx> (len (nth 0 b)) 0)
+      (progn (print (cat "[FAIL] r4 env/sandbox build: " (nth 0 b))) (show (nth 1 b) (nth 2 b)) (list 1 0))
+      (let* ((d0 (r4-env-run bin ""))
+             (d2 (r4-env-run bin "2"))
+             (d1 (r4-env-run bin "1"))
+             (sb-ok (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                       "--max-steps" "500000" "--max-bytes" "16777216" "--run" "main-sb-ok") ""))
+             (sb-fuel (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                         "--max-steps" "50" "--max-bytes" "16777216" "--run" "main-sb-fuel") "")))
+        (cond
+          ((or (fx= (len d0) 0) (fx= (len d2) 0) (fx= (len d1) 0)) (list 1 0))
+          ((or (not (equal d0 d2)) (not (equal d0 d1)))
+           (progn (print (cat "[FAIL] r4_simd_test dispatch digest mismatch: avx2=" d0 " ssse3=" d2 " scalar=" d1)) (list 1 0)))
+          ((not (and (= (at sb-ok 0) 0) (equal (terminal-record (at sb-ok 1)) "R4_SB_OK")))
+           (progn (print (cat "[FAIL] r4_simd_test --sandbox main-sb-ok (rc=" (str (at sb-ok 0)) ")"))
+                  (show (at sb-ok 1) (at sb-ok 2)) (list 1 0)))
+          ((= (at sb-fuel 0) 0)
+           (progn (print "[FAIL] r4_simd_test --sandbox main-sb-fuel unexpectedly succeeded under --max-steps 50")
+                  (show (at sb-fuel 1) (at sb-fuel 2)) (list 1 0)))
+          (t (progn (print (cat "[PASS] r4_simd_test dispatch + sandbox: avx2==ssse3==scalar " d0 " + mode-2 immutability & fuel"))
+                    (list 0 0))))))))
+
+;; Checks one ALIEN_POOL_MAX_WORKERS setting in an isolated child; returns (fails skips ref-sum ref-fut).
+(def- r5-cap-step ((bin str) (cases (list (list str))) (ref-sum str) (ref-fut str) (fails i64) (skips i64)) -> (list i64) (!io !fs-ro !exec)
+  (if (null cases)
+    (list fails skips)
+    (let* ((c (car cases))
+           (val (nth 0 c))
+           (max-th (uval (nth 1 c) 0 0))
+           (r (sh/exec-in-dir "." (list (cons "ALIEN_POOL_MAX_WORKERS" val)) (list (timeout-path) "120" bin "--call" "main") ""))
+           (rec (terminal-record (at r 1)))
+           (th-s (field rec "threads"))
+           (sum-s (field rec "sum"))
+           (fut-s (field rec "fut"))
+           (next-sum (if (fx= (len ref-sum) 0) sum-s ref-sum))
+           (next-fut (if (fx= (len ref-fut) 0) fut-s ref-fut)))
+      (cond
+        ((or (not (= (at r 0) 0)) (fx> (len (schema-bad rec "MEDIA_R5_POOL_CAP_OK" nil "")) 0))
+         (progn (print (cat "[FAIL] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val " (rc=" (str (at r 0)) ")"))
+                (show (at r 1) (at r 2))
+                (r5-cap-step bin (cdr cases) next-sum next-fut (+ fails 1) skips)))
+        ((or (not (equal sum-s next-sum)) (not (equal fut-s next-fut)))
+         (progn (print (cat "[FAIL] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val ": sum/fut mismatch (" rec ")"))
+                (r5-cap-step bin (cdr cases) next-sum next-fut (+ fails 1) skips)))
+        ((equal th-s "-1")
+         (progn (print (cat "[SKIP] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val ": /proc/self/status Threads unavailable"))
+                (r5-cap-step bin (cdr cases) next-sum next-fut fails (+ skips 1))))
+        ((or (not (uint? th-s)) (fx< (uval th-s 0 0) 1) (fx> (uval th-s 0 0) max-th))
+         (progn (print (cat "[FAIL] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val ": threads=" th-s " exceeds cap " (str max-th)))
+                (r5-cap-step bin (cdr cases) next-sum next-fut (+ fails 1) skips)))
+        (t (r5-cap-step bin (cdr cases) next-sum next-fut fails skips))))))
+
+;; Runs R5 ALIEN_POOL_MAX_WORKERS matrix across 7 settings in isolated child processes. Returns (failures skips).
+(def- r5-pool-cap-matrix-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((wdir (sh/path-join tmp "r5env"))
+         (_ (sh/mkdir-p wdir))
+         (bin (sh/path-join wdir "r5_pool_cap_env"))
+         (b (build-quiet alien (list "-O2") "tests/media/r5_pool_cap_test.aln" bin "180")))
+    (if (fx> (len (nth 0 b)) 0)
+      (progn (print (cat "[FAIL] r5 env matrix build: " (nth 0 b))) (show (nth 1 b) (nth 2 b)) (list 1 0))
+      (let* ((cases (list (list "1" "1") (list "2" "2") (list "4" "4")
+                          (list "0" "1") (list "-1" "1") (list "abc" "1") (list "999999999999999999999" "1")))
+             (res (r5-cap-step bin cases "" "" 0 0)))
+        (if (= (nth 0 res) 0)
+          (progn (print "[PASS] r5_pool_cap_test env matrix: 7 settings verified (fail-closed=1, cap<=2, cap<=4, identical sum/fut)") res)
+          res)))))
+
+;; Parent entry: self-check, suites in parallel, R4/R5 env matrices, wasm32 parity, chart/extraction freshness, oracles.
 (def- run-all ((alien str) (tmp str) (full bool) (oracles bool) (req-wasm-rt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_ (print (cat "=== mobile media suites (" (if full "full" "fast") " tier) ===")))
          (_ (if (fx= (len (timeout-path)) 0) (error "[FAIL] media preflight: the timeout executable is not on PATH (every suite runs under it)") 0))
@@ -827,6 +952,8 @@
          (self (car (sys-argv)))
          (rs (sh/run-parallel 5 (suite-specs self alien tmp full (suites) nil)))
          (fs (collect rs (if full "full" "fast") 0 0))
+         (r4e (r4-env-and-sandbox-check alien tmp))
+         (r5e (r5-pool-cap-matrix-check alien tmp))
          (rsl (routing-scale alien tmp full))
          (_ (print "=== wasm32 build and runtime parity check ==="))
          (wpl (run-wasm-parity alien tmp req-wasm-rt))
@@ -837,10 +964,10 @@
          (w4p (w4-prod-check alien tmp))
          (rn (results-negatives tmp))
          (av (availability-checks tmp))
-         (c1 (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))
+         (c1 (+ (nth 0 r4e) (+ (nth 0 r5e) (+ (nth 0 rsl) (+ (nth 0 cf) (+ (nth 0 ef) (+ (nth 0 bt) (+ (nth 0 w4p) (+ (nth 0 rn) (+ (nth 0 av) (+ (nth 0 ct) (+ (golden-inventory) (size-caps)))))))))))))
          (o (if oracles (run-oracles tmp alien) (list 0 0)))
          (fails (+ sc (+ (nth 0 fs) (+ w1 (+ c1 (nth 0 o))))))
-         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))
+         (skips (+ (nth 1 scl) (+ wsk (+ (nth 1 r4e) (+ (nth 1 r5e) (+ (nth 1 rsl) (+ (nth 1 av) (+ (nth 1 rn) (+ (nth 1 fs) (+ (nth 1 o) (+ (nth 1 cf) (+ (nth 1 ef) (+ (nth 1 bt) (nth 1 ct)))))))))))))))
     (cond
       ((> fails 0) (progn (print (cat "[FAIL] mobile media suite: " (str fails) " failure(s)")) 1))
       ((> skips 0)
