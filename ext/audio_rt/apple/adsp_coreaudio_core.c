@@ -24,6 +24,7 @@ struct adsp_ca_ctx *adsp_ca_ctx_create(const struct adsp_kernel_vtable *vt, void
   ctx->h_max = h_max;
   ctx->speaker_chans = speaker_chans;
   ctx->input_chans = ci;
+  ctx->output_chans = co;
   ctx->has_validity_bus = has_validity_bus ? 1u : 0u;
   ctx->sample_rate = sample_rate;
   ctx->vt = *vt;
@@ -203,7 +204,7 @@ int32_t adsp_ca_render_callback(struct adsp_ca_ctx *ctx, uint32_t *action_flags,
 
   /* Section 8.5 validity bus: zero-filled or invalid capture MUST read 0.0 across ALL frames (never 1.0)! */
   uint32_t ci = ctx->input_chans;
-  uint32_t co = ctx->vt.channels_out();
+  uint32_t co = ctx->output_chans;
   uint32_t audio_in = ctx->has_validity_bus ? (ci - 1u) : ci;
   uint64_t need = (uint64_t)frames * 4ull;
   int capture_present = 1;
@@ -259,11 +260,11 @@ int32_t adsp_ca_render_callback(struct adsp_ca_ctx *ctx, uint32_t *action_flags,
     for (uint32_t c = 0u; c < co; c++) {
       out_ptrs[c] = (c < ctx->speaker_chans)
                         ? ((float *)io_data->buffers[c].data + off)
-                        : (ctx->extra_out_buf + (size_t)(c - ctx->speaker_chans) * (size_t)ctx->h_max);
+                        : (ctx->extra_out_buf + (size_t)(c - ctx->speaker_chans) * (size_t)ctx->h_max + (size_t)off);
     }
 
     int32_t rc = ctx->vt.process(ctx->slab, (ci > 0u) ? in_ptrs : NULL, out_ptrs, chunk);
-    if (rc < 0) {
+    if (rc != ADSP_OK) {
       if (ctx->stats) adsp_stat_inc(&ctx->stats->chunk_errors);
       /* Keep [0, off), zero [off, frames), set GAP; set OutputIsSilence ONLY if off == 0, else clear it! */
       ca_zero_range(io_data, ctx->speaker_chans, off, frames);
@@ -413,21 +414,24 @@ int adsp_ca_manager_start_or_restart(struct adsp_ca_manager *mgr, const struct a
     int crc = mgr->ops.create_and_start(mgr->ops.user, nctx, sample_rate, mgr->h_max,
                                         &eff_rate, &eff_max_slice, &unit);
     if (crc != 0 || eff_rate != sample_rate || eff_max_slice > mgr->h_max) {
-      /* Refuse to open gate if effective format or max slice disagrees; keep nctx leaked if dispose fails (M3)! */
+      /* Refuse to open gate if effective format or max slice disagrees; keep nctx leaked if stop/dispose fails (M3)! */
       int disposed = 1;
       if (crc == -100) {
         disposed = 0; /* Host signaled dispose failed after callback registration. */
       } else if (unit) {
-        if (mgr->ops.stop_unit) (void)mgr->ops.stop_unit(mgr->ops.user, unit);
-        if (mgr->ops.dispose_unit && mgr->ops.dispose_unit(mgr->ops.user, unit) != 0) disposed = 0;
+        if (mgr->ops.stop_unit && mgr->ops.stop_unit(mgr->ops.user, unit) != 0) {
+          disposed = 0;
+        } else if (mgr->ops.dispose_unit && mgr->ops.dispose_unit(mgr->ops.user, unit) != 0) {
+          disposed = 0;
+        }
       }
       if (disposed) {
         adsp_ca_ctx_destroy(nctx);
+        if (mgr->slab) adsp_producer_resume(&mgr->prod_gate);
       } else {
         mgr->failed = 1;
         mgr->retired_ctx = nctx;
       }
-      adsp_producer_resume(&mgr->prod_gate);
       return -8;
     }
   }
