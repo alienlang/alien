@@ -18,10 +18,10 @@
 (module ml.cuda_dcn_tc_wide
   (export dcn-tc-wide-dt-ok-p dcn-tc-wide-bias-dt-ok-p dcn-tc-wide-arch-ok-p
           dcn-tc-wide-eligible-p dcn-tc-wide-grid-x dcn-tc-wide-block dcn-tc-wide-smem-bytes
-          dcn-tc-wide-fwd-name dcn-tc-wide-fwd-train-name
+          dcn-tc-wide-fwd-name dcn-tc-wide-fwd-train-name dcn-tc-wide-bwd-dx-prep-name
           dcn-tc-wide-ptx-module
-          dcn-tc-wide-fwd-ptx-for dcn-tc-wide-fwd-train-ptx-for
-          dcn-tc-wide-fwd-ptx dcn-tc-wide-fwd-train-ptx)
+          dcn-tc-wide-fwd-ptx-for dcn-tc-wide-fwd-train-ptx-for dcn-tc-wide-bwd-dx-prep-ptx-for
+          dcn-tc-wide-fwd-ptx dcn-tc-wide-fwd-train-ptx dcn-tc-wide-bwd-dx-prep-ptx)
 
   ;; ---------------------------------------------------------------------------
   ;; Validation & Launch Geometry
@@ -94,6 +94,11 @@
     (let ((_1 (check-dt! "dcn-tc-wide-fwd-train-name" dt))
           (_2 (check-bias-dt! "dcn-tc-wide-fwd-train-name" dt bdt)))
       (cat "alien_dcn_tc_wide_fwd_train_" (str dt) "_" (if tb "nk" "kn") "_b" (str bdt))))
+
+  ;; Kernel entry name for fused backward dX + next-layer prep_nodx0 (g_prev = dy@op(W)+g, dy_prev = g_prev*x0, db += colsum).
+  (def dcn-tc-wide-bwd-dx-prep-name ((dt sym) (tb bool) (write-gprev bool)) -> str
+    (let ((_1 (check-dt! "dcn-tc-wide-bwd-dx-prep-name" dt)))
+      (cat "alien_dcn_tc_wide_bwd_dx_prep_" (str dt) "_" (if tb "nk" "kn") (if write-gprev "" "_nog"))))
 
   ;; ---------------------------------------------------------------------------
   ;; PTX Formatting Helpers
@@ -807,4 +812,309 @@
 
   ;; Generates sm_80 PTX module for fused train wide TC DCN-V2 forward (saves yb).
   (def dcn-tc-wide-fwd-train-ptx ((dt sym) (tb bool) (bdt sym)) -> str
-    (dcn-tc-wide-fwd-train-ptx-for "sm_80" dt tb bdt)))
+    (dcn-tc-wide-fwd-train-ptx-for "sm_80" dt tb bdt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused Backward dX + Next-Layer Prep-NoDx0 Epilogue (g_prev, dy_prev, db)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns pointer parameter names requiring 16-bit element alignment for bwd_dx_prep.
+  (def- bwd-half-ptrs ((write-gprev bool)) -> (list str)
+    (append (list "p_a" "p_b" "p_res" "p_x0" "p_dyprev")
+            (if write-gprev (list "p_gprev") nil)))
+
+  ;; Emits .param declarations for fused bwd_dx_prep kernel.
+  (def- bwd-param-lines ((write-gprev bool)) -> (list str)
+    (append
+     (list "  .param .u64 p_a, .param .u64 p_a_len,"
+           "  .param .u64 p_b, .param .u64 p_b_len,"
+           "  .param .u64 p_res, .param .u64 p_res_len,"
+           "  .param .u64 p_x0, .param .u64 p_x0_len,")
+     (if write-gprev (list "  .param .u64 p_gprev, .param .u64 p_gprev_len,") nil)
+     (list "  .param .u64 p_dyprev, .param .u64 p_dyprev_len,"
+           "  .param .u64 p_db, .param .u64 p_db_len,"
+           "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k)")))
+
+  ;; Emits kernel header for fused bwd_dx_prep (128T, 36 KiB static SMEM, <= 128 regs -> 4 CTAs/SM).
+  (def- bwd-kernel-head ((name str) (write-gprev bool)) -> (list str)
+    (append (list (cat ".visible .entry " name "("))
+            (bwd-param-lines write-gprev)
+            (list ".maxntid 128, 1, 1"
+                  ".minnctapersm 4"
+                  "{"
+                  "  .shared .align 128 .b8 smem[36864];"
+                  "  .reg .pred %p<16>;"
+                  "  .reg .b16 %h<4>;"
+                  "  .reg .b32 %r<106>;"
+                  "  .reg .b64 %rd<28>;"
+                  "  .reg .f32 %f<80>;")))
+
+  ;; Emits fail-closed launch guards for fused bwd_dx_prep (sets %p15 for scalar fallback).
+  (def- bwd-launch-guards ((write-gprev bool)) -> (list str)
+    (cat-lines
+     (list
+      (list (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128") (ins "@%p0 trap")
+            (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+            (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+            (ins "mov.u32 %r0, %nctaid.y") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+            (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+            (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_k]"))
+      (guard-dim "%r1" "%p0" "%p1")
+      (guard-dim "%r2" "%p0" "%p1")
+      (guard-dim "%r3" "%p0" "%p1")
+      (list (ins "add.u32 %r5, %r1, 63") (ins "shr.u32 %r5, %r5, 6")
+            (ins "add.u32 %r6, %r2, 127") (ins "shr.u32 %r6, %r6, 7")
+            (ins "mul.wide.u32 %rd24, %r5, %r6")
+            (ins "mov.u32 %r0, %nctaid.x") (ins "cvt.u64.u32 %rd25, %r0")
+            (ins "setp.ne.u64 %p0, %rd25, %rd24") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd24, %r1, %r3") (ins "setp.gt.u64 %p0, %rd24, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd25, %r2, %r3") (ins "setp.gt.u64 %p0, %rd25, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd26, %r1, %r2") (ins "setp.gt.u64 %p0, %rd26, 1073741823") (ins "@%p0 trap")
+            (ins "cvt.u64.u32 %rd23, %r2"))
+      (guard-len "p_a_len" "%rd24" "%p0" "%rd27")
+      (guard-len "p_b_len" "%rd25" "%p0" "%rd27")
+      (guard-len "p_res_len" "%rd26" "%p0" "%rd27")
+      (guard-len "p_x0_len" "%rd26" "%p0" "%rd27")
+      (if write-gprev (guard-len "p_gprev_len" "%rd26" "%p0" "%rd27") nil)
+      (guard-len "p_dyprev_len" "%rd26" "%p0" "%rd27")
+      (guard-len "p_db_len" "%rd23" "%p0" "%rd27")
+      (or-ptrs (bwd-half-ptrs write-gprev) "%rd24" "%rd25" t)
+      (list (ins "and.b64 %rd25, %rd24, 1") (ins "setp.ne.u64 %p0, %rd25, 0") (ins "@%p0 trap"))
+      (guard-align "p_db" 3 "%p0" "%rd25")
+      (list (ins "and.b64 %rd25, %rd24, 15")
+            (ins "setp.ne.u64 %p15, %rd25, 0")
+            (ins "or.b32 %r0, %r2, %r3") (ins "and.b32 %r0, %r0, 7")
+            (ins "setp.ne.u32 %p1, %r0, 0") (ins "or.pred %p15, %p15, %p1")))))
+
+  ;; Emits 8-element bwd_dx_prep math: g_prev = acc + g_l, dy_prev = g_prev * x0, db_acc[0..7] += dy_prev.
+  (def- bwd-ep-vec8-math ((dt sym) (write-gprev bool) (fbase i64) (rx0 i64) (rres i64) (rdy i64) (rgp i64)) -> (list str)
+    (for-range 0 4
+      (lambda ((i i64))
+        (let ((fa0 (fg (fx+ fbase (fx* i 2)))) (fa1 (fg (fx+ fbase (fx+ (fx* i 2) 1))))
+              (fd0 (fg (fx+ 64 (fx* i 2)))) (fd1 (fg (fx+ 65 (fx* i 2)))))
+          (append
+           (unpack2-to-f32 dt (rg (fx+ rx0 i)) "%f72" "%f73")
+           (unpack2-to-f32 dt (rg (fx+ rres i)) "%f74" "%f75")
+           (list (ins (cat "add.f32 " fa0 ", " fa0 ", %f74"))
+                 (ins (cat "add.f32 " fa1 ", " fa1 ", %f75"))
+                 (ins (cat "mul.f32 %f72, " fa0 ", %f72"))
+                 (ins (cat "mul.f32 %f73, " fa1 ", %f73"))
+                 (ins (cat "add.f32 " fd0 ", " fd0 ", %f72"))
+                 (ins (cat "add.f32 " fd1 ", " fd1 ", %f73")))
+           (pack2-from-f32 dt (rg (fx+ rdy i)) "%f72" "%f73")
+           (if write-gprev (pack2-from-f32 dt (rg (fx+ rgp i)) fa0 fa1) nil))))
+      nil))
+
+  ;; Emits unpredicated 2x-pipelined interior fast-path epilogue for bwd_dx_prep (branches to L_db_red).
+  (def- bwd-ep-fast-interior ((dt sym) (write-gprev bool)) -> (list str)
+    (append
+     (list (ins "add.u64 %rd4, %rd4, %rd23") (ins "add.u64 %rd5, %rd5, %rd23")
+           (ins "add.u64 %rd6, %rd6, %rd23"))
+     (if write-gprev (list (ins "add.u64 %rd7, %rd7, %rd23")) nil)
+     (list (ins "shl.b64 %rd22, %rd21, 1") (ins "mov.u32 %r60, 0")
+           "L_ep_fast:"
+           (ins "ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r67]")
+           (ins "ld.shared.v4.f32 {%f4, %f5, %f6, %f7}, [%r67+16]")
+           (ins "ld.shared.v4.f32 {%f8, %f9, %f10, %f11}, [%r67+4096]")
+           (ins "ld.shared.v4.f32 {%f12, %f13, %f14, %f15}, [%r67+4112]")
+           (ins "ld.global.v4.b32 {%r73, %r74, %r75, %r76}, [%rd4]")
+           (ins "ld.global.cs.v4.b32 {%r77, %r78, %r79, %r80}, [%rd5]")
+           (ins "add.u64 %rd24, %rd4, %rd21")
+           (ins "ld.global.v4.b32 {%r89, %r90, %r91, %r92}, [%rd24]")
+           (ins "add.u64 %rd25, %rd5, %rd21")
+           (ins "ld.global.cs.v4.b32 {%r93, %r94, %r95, %r96}, [%rd25]"))
+     (bwd-ep-vec8-math dt write-gprev 0 73 77 81 85)
+     (list (ins "st.global.v4.b32 [%rd6], {%r81, %r82, %r83, %r84}"))
+     (if write-gprev (list (ins "st.global.v4.b32 [%rd7], {%r85, %r86, %r87, %r88}")) nil)
+     (bwd-ep-vec8-math dt write-gprev 8 89 93 97 101)
+     (list (ins "add.u64 %rd26, %rd6, %rd21")
+           (ins "st.global.v4.b32 [%rd26], {%r97, %r98, %r99, %r100}"))
+     (if write-gprev (list (ins "add.u64 %rd26, %rd7, %rd21")
+                           (ins "st.global.v4.b32 [%rd26], {%r101, %r102, %r103, %r104}")) nil)
+     (list (ins "add.u32 %r67, %r67, 8192")
+           (ins "add.u64 %rd4, %rd4, %rd22") (ins "add.u64 %rd5, %rd5, %rd22")
+           (ins "add.u64 %rd6, %rd6, %rd22"))
+     (if write-gprev (list (ins "add.u64 %rd7, %rd7, %rd22")) nil)
+     (list (ins "add.u32 %r60, %r60, 1") (ins "setp.lt.u32 %p10, %r60, 4")
+           (ins "@%p10 bra L_ep_fast") (ins "bra L_db_red"))))
+
+  ;; Emits predicated boundary epilogue for bwd_dx_prep (falls through to L_db_red).
+  (def- bwd-ep-boundary ((dt sym) (write-gprev bool)) -> (list str)
+    (append
+     (list "L_ep1_init:"
+           (ins "mov.u32 %r60, 0")
+           "L_ep1:"
+           (ins "setp.lt.u32 %p12, %r61, %r1") (ins "and.pred %p12, %p12, %p11")
+           (ins "@!%p12 bra L_ep1_sk")
+           (ins "ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r67]")
+           (ins "ld.shared.v4.f32 {%f4, %f5, %f6, %f7}, [%r67+16]")
+           (ins "add.u64 %rd24, %rd4, %rd23") (ins "ld.global.v4.b32 {%r73, %r74, %r75, %r76}, [%rd24]")
+           (ins "add.u64 %rd25, %rd5, %rd23") (ins "ld.global.cs.v4.b32 {%r77, %r78, %r79, %r80}, [%rd25]"))
+     (bwd-ep-vec8-math dt write-gprev 0 73 77 81 85)
+     (list (ins "add.u64 %rd26, %rd6, %rd23")
+           (ins "st.global.v4.b32 [%rd26], {%r81, %r82, %r83, %r84}"))
+     (if write-gprev
+       (list (ins "add.u64 %rd26, %rd7, %rd23")
+             (ins "st.global.v4.b32 [%rd26], {%r85, %r86, %r87, %r88}"))
+       nil)
+     (list "L_ep1_sk:"
+           (ins "add.u32 %r61, %r61, 8") (ins "add.u32 %r67, %r67, 4096")
+           (ins "add.u64 %rd23, %rd23, %rd21")
+           (ins "add.u32 %r60, %r60, 1") (ins "setp.lt.u32 %p10, %r60, 8")
+           (ins "@%p10 bra L_ep1"))))
+
+  ;; Reduces per-thread 8-column db sums (%f64..%f71) across the 8 row-groups in the top 4 KiB of
+  ;; the 36 KiB SMEM ([32768..36864), disjoint from the [0..32768) epilogue staging -> 1 additional
+  ;; bar.sync for db reduction; 2 bar.sync total in epilogue) and issues one red.global.add.f32 per column.
+  (def- bwd-db-smem-reduce () -> (list str)
+    (append
+     (list "L_db_red:"
+           (ins "shl.b32 %r67, %r64, 9") (ins "shl.b32 %r53, %r52, 2")
+           (ins "add.u32 %r67, %r67, %r53") (ins "add.u32 %r67, %r67, 32768")
+           (ins "add.u32 %r67, %r67, %r34")
+           (ins "st.shared.v4.f32 [%r67], {%f64, %f65, %f66, %f67}")
+           (ins "st.shared.v4.f32 [%r67+16], {%f68, %f69, %f70, %f71}")
+           (ins "bar.sync 0")
+           (ins "add.u32 %r62, %r11, %r4")
+           (ins "setp.lt.u32 %p10, %r62, %r2")
+           (ins "@!%p10 bra L_db_done")
+           (ins "shl.b32 %r67, %r4, 2") (ins "add.u32 %r67, %r67, 32768")
+           (ins "add.u32 %r67, %r67, %r34")
+           (ins "ld.shared.f32 %f0, [%r67]"))
+     (for-range 1 8
+       (lambda ((r i64))
+         (list (ins (cat "ld.shared.f32 %f1, [%r67+" (str (fx* r 512)) "]"))
+               (ins "add.f32 %f0, %f0, %f1")))
+       nil)
+     (list (ins "mul.wide.u32 %rd22, %r62, 4") (ins "add.u64 %rd22, %rd3, %rd22")
+           (ins "red.global.add.f32 [%rd22], %f0")
+           "L_db_done:"
+           (ins "ret"))))
+
+  ;; Emits 1-pass 32 KiB SMEM-staged epilogue + 4 KiB SMEM db reduction for bwd_dx_prep.
+  (def- bwd-tc-epilogue ((dt sym) (write-gprev bool)) -> (list str)
+    (append
+     (list (ins "ld.param.u64 %rd3, [p_db]") (ins "ld.param.u64 %rd4, [p_x0]")
+           (ins "ld.param.u64 %rd5, [p_res]") (ins "ld.param.u64 %rd6, [p_dyprev]")
+           (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
+           (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6"))
+     (if write-gprev (list (ins "ld.param.u64 %rd7, [p_gprev]") (ins "cvta.to.global.u64 %rd7, %rd7")) nil)
+     (for-range 64 72 (lambda ((i i64)) (list (ins (cat "mov.f32 " (fg i) ", 0f00000000")))) nil)
+     (list (ins "shr.u32 %r64, %r4, 4") (ins "and.b32 %r52, %r4, 15") (ins "shl.b32 %r52, %r52, 3")
+           (ins "add.u32 %r65, %r11, %r52") (ins "setp.lt.u32 %p11, %r65, %r2")
+           (ins "shr.u32 %r51, %r42, 2") (ins "add.u32 %r50, %r41, %r51")
+           (ins "shl.b32 %r50, %r50, 9")
+           (ins "and.b32 %r53, %r42, 3") (ins "shl.b32 %r53, %r53, 1")
+           (ins "add.u32 %r53, %r53, %r40") (ins "shl.b32 %r53, %r53, 2")
+           (ins "add.u32 %r50, %r50, %r53")
+           (ins "and.b32 %r51, %r51, 3") (ins "shl.b32 %r51, %r51, 5")
+           (ins "xor.b32 %r50, %r50, %r51")
+           (ins "add.u32 %r66, %r50, %r34")
+           (ins "xor.b32 %r53, %r50, 32") (ins "add.u32 %r67, %r53, %r34")
+           (ins "xor.b32 %r53, %r50, 64") (ins "add.u32 %r68, %r53, %r34")
+           (ins "xor.b32 %r53, %r50, 96") (ins "add.u32 %r69, %r53, %r34"))
+     (for-range 0 2
+       (lambda ((mi i64))
+         (let ((moff (fx* mi 8192)))
+           (for-range 0 8
+             (lambda ((ni i64))
+               (let ((bf (fx+ (fx* mi 32) (fx* ni 4)))
+                     (base (rg (fx+ 66 (fxand ni 3))))
+                     (noff (if (fx>= ni 4) 128 0)))
+                 (list (ins (cat "st.shared.v2.f32 [" base "+" (str (fx+ moff noff)) "], {" (fg bf) ", " (fg (fx+ bf 1)) "}"))
+                       (ins (cat "st.shared.v2.f32 [" base "+" (str (fx+ moff (fx+ 4096 noff))) "], {" (fg (fx+ bf 2)) ", " (fg (fx+ bf 3)) "}")))))
+             nil)))
+       nil)
+     (list (ins "bar.sync 0")
+           (ins "shl.b32 %r67, %r64, 9") (ins "shl.b32 %r53, %r52, 2") (ins "add.u32 %r67, %r67, %r53")
+           (ins "and.b32 %r53, %r64, 3") (ins "shl.b32 %r53, %r53, 5")
+           (ins "xor.b32 %r67, %r67, %r53") (ins "add.u32 %r67, %r67, %r34")
+           (ins "add.u32 %r61, %r10, %r64")
+           (ins "mul.wide.u32 %rd23, %r61, %r2") (ins "cvt.u64.u32 %rd22, %r65")
+           (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 1")
+           (ins "cvt.u64.u32 %rd21, %r2") (ins "shl.b64 %rd21, %rd21, 4")
+           (ins "add.u32 %r50, %r10, 64") (ins "setp.le.u32 %p12, %r50, %r1")
+           (ins "and.pred %p12, %p12, %p11")
+           (ins "@!%p12 bra L_ep1_init"))
+     (bwd-ep-fast-interior dt write-gprev)
+     (bwd-ep-boundary dt write-gprev)
+     (bwd-db-smem-reduce)))
+
+  ;; Emits scalar FP32-accumulated 64x128 tile loop fallback for bwd_dx_prep.
+  (def- bwd-scalar-fallback ((dt sym) (tb bool) (write-gprev bool)) -> (list str)
+    (append
+     (list "L_tc_scalar:"
+           (ins "ld.param.u64 %rd3, [p_db]") (ins "ld.param.u64 %rd4, [p_x0]")
+           (ins "ld.param.u64 %rd5, [p_res]") (ins "ld.param.u64 %rd6, [p_dyprev]")
+           (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
+           (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6"))
+     (if write-gprev (list (ins "ld.param.u64 %rd7, [p_gprev]") (ins "cvta.to.global.u64 %rd7, %rd7")) nil)
+     (list (ins "mov.u32 %r60, %r4")
+           "L_sc_e:"
+           (ins "setp.ge.u32 %p10, %r60, 8192") (ins "@%p10 bra L_sc_done")
+           (ins "shr.u32 %r61, %r60, 7") (ins "add.u32 %r61, %r10, %r61")
+           (ins "and.b32 %r62, %r60, 127") (ins "add.u32 %r62, %r11, %r62")
+           (ins "setp.lt.u32 %p11, %r61, %r1") (ins "setp.lt.u32 %p12, %r62, %r2")
+           (ins "and.pred %p11, %p11, %p12") (ins "@!%p11 bra L_sc_nxt")
+           (ins "mov.f32 %f0, 0f00000000")
+           (ins "mul.wide.u32 %rd10, %r61, %r3") (ins "shl.b64 %rd10, %rd10, 1") (ins "add.u64 %rd10, %rd1, %rd10")
+           (if tb (ins "mul.wide.u32 %rd14, %r62, %r3") (ins "cvt.u64.u32 %rd14, %r62"))
+           (ins "shl.b64 %rd14, %rd14, 1") (ins "add.u64 %rd14, %rd2, %rd14")
+           (ins (if tb "mov.u64 %rd18, 2" "cvt.u64.u32 %rd18, %r2"))
+           (if tb (ins "mov.u32 %r63, 0") (ins "shl.b64 %rd18, %rd18, 1"))
+           (if tb (ins "mov.u32 %r64, 0") (ins "mov.u32 %r63, 0"))
+           "L_sc_k:"
+           (ins "setp.ge.u32 %p12, %r63, %r3") (ins "@%p12 bra L_sc_ep")
+           (ins "ld.global.u16 %h0, [%rd10]") (ins "ld.global.u16 %h1, [%rd14]"))
+     (half-to-f32 dt "%f1" "%h0")
+     (half-to-f32 dt "%f2" "%h1")
+     (list (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
+           (ins "add.u64 %rd10, %rd10, 2") (ins "add.u64 %rd14, %rd14, %rd18")
+           (ins "add.u32 %r63, %r63, 1") (ins "bra L_sc_k")
+           "L_sc_ep:"
+           (ins "mul.wide.u32 %rd23, %r61, %r2") (ins "cvt.u64.u32 %rd22, %r62")
+           (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 1")
+           (ins "add.u64 %rd24, %rd4, %rd23") (ins "ld.global.u16 %h0, [%rd24]")
+           (ins "add.u64 %rd25, %rd5, %rd23") (ins "ld.global.u16 %h1, [%rd25]"))
+     (half-to-f32 dt "%f4" "%h0")
+     (half-to-f32 dt "%f5" "%h1")
+     (list (ins "add.f32 %f0, %f0, %f5")
+           (ins "mul.f32 %f6, %f0, %f4")
+           (f32-to-half dt "%h0" "%f6")
+           (ins "add.u64 %rd26, %rd6, %rd23") (ins "st.global.u16 [%rd26], %h0")
+           (ins "mul.wide.u32 %rd22, %r62, 4") (ins "add.u64 %rd22, %rd3, %rd22")
+           (ins "red.global.add.f32 [%rd22], %f6"))
+     (if write-gprev
+       (list (f32-to-half dt "%h1" "%f0")
+             (ins "add.u64 %rd26, %rd7, %rd23") (ins "st.global.u16 [%rd26], %h1"))
+       nil)
+     (list "L_sc_nxt:"
+           (ins "add.u32 %r60, %r60, 128") (ins "bra L_sc_e")
+           "L_sc_done:"
+           (ins "ret"))))
+
+  ;; Emits one complete 64x128x32 wide TC fused bwd_dx_prep kernel entry.
+  (def- wide-bwd-dx-prep-entry ((name str) (dt sym) (tb bool) (write-gprev bool)) -> (list str)
+    (cat-lines
+     (list (bwd-kernel-head name write-gprev)
+           (bwd-launch-guards write-gprev)
+           (list (ins "ld.param.u64 %rd1, [p_a]") (ins "ld.param.u64 %rd2, [p_b]")
+                 (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
+                 (ins "mov.u32 %r4, %tid.x"))
+           (cta-origin)
+           (list (ins "@%p15 bra L_tc_scalar")
+                 (ins "add.u32 %r7, %r3, 31") (ins "shr.u32 %r7, %r7, 5"))
+           (setup-ptrs tb)
+           (mainloop dt tb)
+           (bwd-tc-epilogue dt write-gprev)
+           (bwd-scalar-fallback dt tb write-gprev)
+           (list "}"))))
+
+  ;; Generates full PTX module for fused wide TC bwd_dx_prep for target arch.
+  (def dcn-tc-wide-bwd-dx-prep-ptx-for ((arch str) (dt sym) (tb bool) (write-gprev bool)) -> str
+    (let ((nm (dcn-tc-wide-bwd-dx-prep-name dt tb write-gprev)))
+      (dcn-tc-wide-ptx-module (list (wide-bwd-dx-prep-entry nm dt tb write-gprev)) arch)))
+
+  ;; Generates sm_80 PTX module for fused wide TC bwd_dx_prep.
+  (def dcn-tc-wide-bwd-dx-prep-ptx ((dt sym) (tb bool) (write-gprev bool)) -> str
+    (dcn-tc-wide-bwd-dx-prep-ptx-for "sm_80" dt tb write-gprev)))
