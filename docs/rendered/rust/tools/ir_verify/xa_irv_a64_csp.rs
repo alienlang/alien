@@ -2508,13 +2508,15 @@ fn xav_a64_csp_same_val_p(a: Val, b: Val) -> bool {
     pairp(xav_a64_csp_tinter(xav_a64_csp_tnames(a), xav_a64_csp_tnames(b)))
 }
 
-/// `st` with every register token [r, 64) mapped through `f`.
+/// `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 // local
 fn xav_a64_csp_st_map_regs(st: Vec<Val>, r: i64, f: impl Fn(Val) -> Val) -> Vec<Val> {
     if (r >= 64) {
         st
     } else {
-        xav_a64_csp_st_map_regs(map_put(st, r, f(al_at(st, r))), al_wrap((r + 1)), f)
+        let v = al_at(st, r);
+        let nv = f(v);
+        xav_a64_csp_st_map_regs((if al_eq(nv, v) { st } else { map_put(st, r, nv) }), al_wrap((r + 1)), f)
     }
 }
 
@@ -3115,9 +3117,21 @@ fn xav_a64_csp_kill(st: Vec<Val>, nm: Val, gcs: HashMap<Val, Val>) -> Vec<Val> {
             x
         }
     });
-    map_put(xav_a64_csp_st_map_regs(st, 0, rn), 64, al_map_fold((|m: HashMap<Val, Val>, k: i64, t1| -> HashMap<Val, Val> {
-        map_put(m, k, rn(t1))
-    }), HashMap::new(), al_at(st, 64)))
+    let s1 = xav_a64_csp_st_map_regs(st, 0, rn);
+    let m0 = al_at(s1, 64);
+    let m1 = al_map_fold((|m: HashMap<Val, Val>, k: i64, t1| -> HashMap<Val, Val> {
+        let t2 = rn(t1);
+        if al_eq(t2, t1) {
+            m
+        } else {
+            map_put(m, k, t2)
+        }
+    }), m0, m0);
+    if al_eq(m1, m0) {
+        s1
+    } else {
+        map_put(s1, 64, m1)
+    }
 }
 
 /// `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
@@ -3141,9 +3155,21 @@ fn xav_a64_csp_subst_tok(st: Vec<Val>, from: Val, to: Val) -> Vec<Val> {
             x
         }
     });
-    map_put(xav_a64_csp_st_map_regs(st, 0, rn), 64, al_map_fold((|m: HashMap<Val, Val>, k: i64, t1| -> HashMap<Val, Val> {
-        map_put(m, k, rn(t1))
-    }), HashMap::new(), al_at(st, 64)))
+    let s1 = xav_a64_csp_st_map_regs(st, 0, rn);
+    let m0 = al_at(s1, 64);
+    let m1 = al_map_fold((|m: HashMap<Val, Val>, k: i64, t1| -> HashMap<Val, Val> {
+        let t2 = rn(t1);
+        if al_eq(t2, t1) {
+            m
+        } else {
+            map_put(m, k, t2)
+        }
+    }), m0, m0);
+    if al_eq(m1, m0) {
+        s1
+    } else {
+        map_put(s1, 64, m1)
+    }
 }
 
 /// Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte

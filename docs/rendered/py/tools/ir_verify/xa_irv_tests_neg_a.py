@@ -8727,6 +8727,7 @@ def xav_a64_r159b_pos_cases() -> list[Any]:
             "a64-pos-r159b-large-off-save-x16",
             True,
             xav_a64_r159b_call_fn("xfn_r159bp3", [
+                [sym("stur-x"), 0, 29, -8],
                 [sym("ldur-x"), 17, 29, -8],
                 [sym("sub-i"), 31, 31, 16],
                 [sym("str-x"), 16, 31, 0],
@@ -8775,8 +8776,7 @@ def xav_a64_r159c_fn(fname: str, body: list[Any]) -> list[Any]:
 # stale reload below sp never regains the dead-spill permission.
 # local
 def xav_a64_neg_r159c_cases() -> list[Any]:
-    un = "store through unknown-offset frame/TC pointer x"
-    sa = "forbidden store through static code/data label address x"
+    uw = "read of unwritten stack bytes"
     bnc = [[sym("add-i"), 31, 31, 16], [sym("sub-i"), 31, 31, 16]]
     esc = [
         [sym("sub-i12"), 17, 17, 15],
@@ -8789,7 +8789,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
             "a64-neg-r159c-postcall-x17-bounce",
             None,
             xav_a64_r159b_call_fn("xfn_r159c01", append([[sym("str-x"), 17, 31, 0]], append(bnc, cons([sym("ldr-x"), 17, 31, 0], esc)))),
-            ("xfn_r159c01@11: " + un + "17")
+            ("xfn_r159c01@8: " + uw)
         ],
         [
             "a64-neg-r159c-handler-x17-bounce",
@@ -8799,16 +8799,16 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 [[sym("bl"), "rt_b_car"]],
                 append([[sym("str-x"), 17, 31, 0]], append(bnc, cons([sym("ldr-x"), 17, 31, 0], esc)))
             ),
-            ("xfn_r159c02@42: " + un + "17")
+            ("xfn_r159c02@39: " + uw)
         ],
         [
             "a64-neg-r159c-twofn-fp-x11-bounce",
             None,
-            xav_a64_r159b_throw("xfn_r159ct03", [[sym("ldr-x"), 11, 29, 0]], "xfn_r159ck03", append(
+            xav_a64_r159b_throw("xfn_r159ct03", [[sym("ldr-x"), 11, 29, 0]], "xfn_r159bk03", append(
                 [[sym("str-x"), 11, 31, 0]],
                 append(bnc, [[sym("ldr-x"), 11, 31, 0], [sym("movz"), 0, 0, 0], [sym("str-x"), 0, 11, 8]])
             )),
-            ("xfn_r159ck03@41: " + un + "11")
+            ("xfn_r159bk03@39: " + uw)
         ],
         [
             "a64-neg-r159c-bounce-fp-reload",
@@ -8826,7 +8826,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                     ]
                 )
             )),
-            "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+            ("xfn_r159c04@8: " + uw)
         ],
         [
             "a64-neg-r159c-label-spill-bounce",
@@ -8835,7 +8835,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 [[sym("adr-lbl"), 1, "xfn_r159c05"], [sym("str-x"), 1, 31, 0]],
                 append(bnc, [[sym("ldr-x"), 1, 31, 0], [sym("movz"), 0, 0, 0], [sym("str-x"), 0, 1, 0]])
             )),
-            ("xfn_r159c05@10: " + sa + "1")
+            ("xfn_r159c05@8: " + uw)
         ],
         [
             "a64-neg-r159c-ldp-post-bounce",
@@ -8849,7 +8849,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 ],
                 esc
             )),
-            ("xfn_r159c06@11: " + un + "17")
+            ("xfn_r159c06@6: " + uw)
         ],
         [
             "a64-neg-r159c-mov-sp-fp-bounce",
@@ -8863,13 +8863,13 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 ],
                 esc
             )),
-            ("xfn_r159c07@11: " + un + "17")
+            ("xfn_r159c07@8: " + uw)
         ],
         [
             "a64-neg-r159c-bounce-return-x0",
             None,
             xav_a64_r159b_call_fn("xfn_r159c08", append([[sym("str-x"), 17, 31, 0]], append(bnc, [[sym("ldr-x"), 0, 31, 0]]))),
-            "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+            ("xfn_r159c08@8: " + uw)
         ],
         [
             "a64-neg-r159c-add-i12-bounce",
@@ -8891,7 +8891,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                     append(esc, [[sym("mov-rr"), 31, 29], [sym("ldp-post"), 29, 30, 31, 2], [sym("ret")]])
                 )
             ),
-            ("xfn_r159c09@11: " + un + "17")
+            ("xfn_r159c09@8: " + uw)
         ],
         [
             "a64-neg-r159c-add-ext-bounce",
@@ -8906,7 +8906,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 ],
                 esc
             )),
-            ("xfn_r159c10@12: " + un + "17")
+            ("xfn_r159c10@9: " + uw)
         ],
         [
             "a64-neg-r159c-below-sp-reload-respill",
@@ -8932,7 +8932,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 ],
                 esc
             )),
-            ("xfn_r159c12@12: " + un + "17")
+            ("xfn_r159c12@9: " + uw)
         ],
         [
             "a64-neg-r159c-label-pair-bounce",
@@ -8941,7 +8941,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 [[sym("adr-lbl"), 1, "xfn_r159c13"], [sym("stp-off"), 1, 1, 31, 0]],
                 append(bnc, [[sym("ldp-off"), 2, 3, 31, 0], [sym("movz"), 0, 0, 0], [sym("str-x"), 0, 3, 0]])
             )),
-            ("xfn_r159c13@10: " + sa + "3")
+            ("xfn_r159c13@8: " + uw)
         ],
         [
             "a64-neg-r159c-unwind-releases-label",
@@ -8963,7 +8963,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                     [sym("add-i"), 31, 31, 16]
                 ]
             ),
-            ("xfn_r159c14@43: " + sa + "3")
+            ("xfn_r159c14@41: " + uw)
         ],
         [
             "a64-neg-r159c-released-word-not-eligible",
@@ -8972,7 +8972,7 @@ def xav_a64_neg_r159c_cases() -> list[Any]:
                 [[sym("str-x"), 0, 31, 0]],
                 append(bnc, [[sym("ldr-x"), 0, 31, 0], [sym("movz"), 1, 0, 0], [sym("bl"), "rt_call_clo"]])
             )),
-            "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+            ("xfn_r159c18@7: " + uw)
         ]
     ]
 
@@ -9076,6 +9076,7 @@ def xav_a64_r159c_pos_cases() -> list[Any]:
             "a64-pos-r159c-released-dead-slot-rewritten",
             True,
             xav_a64_r159b_call_fn("xfn_r159cp3", [
+                [sym("stur-x"), 0, 29, -8],
                 [sym("ldur-x"), 17, 29, -8],
                 [sym("sub-i"), 31, 31, 16],
                 [sym("str-x"), 16, 31, 0],

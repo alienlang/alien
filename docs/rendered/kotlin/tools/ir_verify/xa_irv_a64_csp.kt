@@ -2428,12 +2428,14 @@ private fun xavA64CspSameValP(a: Any?, b: Any?): Boolean {
     return pairp(xavA64CspTinter(xavA64CspTnames(a), xavA64CspTnames(b)))
 }
 
-// `st` with every register token [r, 64) mapped through `f`.
+// `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 private fun xavA64CspStMapRegs(st: List<Any?>, r: Long, f: (Any?) -> Any?): List<Any?> {
     if (r >= 64L) {
         return st
     } else {
-        return xavA64CspStMapRegs((st + (r to f(st[r.toInt()]))), r + 1L, f)
+        val v = st[r.toInt()]
+        val nv = f(v)
+        return xavA64CspStMapRegs(if (nv == v) st else (st + (r to nv)), r + 1L, f)
     }
 }
 
@@ -3180,7 +3182,21 @@ private fun xavA64CspKill(st: List<Any?>, nm: Any?, gcs: Map<Any?, Any?>): List<
             x
         }
     }
-    return ((xavA64CspStMapRegs(st, 0L, rn)) + (64L to run { val mf_fn = { m: Map<Any?, Any?>, k: Long, t1 -> (m + (k to rn(t1))) }; val mf_init = emptyMap(); val mf_map = st[64]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }))
+    val s1 = xavA64CspStMapRegs(st, 0L, rn)
+    val m0 = s1[64]
+    val m1 = run { val mf_fn = { m: Map<Any?, Any?>, k: Long, t1 ->
+        val t2 = rn(t1)
+        if (t2 == t1) {
+            m
+        } else {
+            (m + (k to t2))
+        }
+    }; val mf_init = m0; val mf_map = m0; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
+    if (m1 == m0) {
+        return s1
+    } else {
+        return (s1 + (64L to m1))
+    }
 }
 
 // `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
@@ -3202,7 +3218,21 @@ private fun xavA64CspSubstTok(st: List<Any?>, from: Any?, to_2: Any?): List<Any?
             x
         }
     }
-    return ((xavA64CspStMapRegs(st, 0L, rn)) + (64L to run { val mf_fn = { m: Map<Any?, Any?>, k: Long, t1 -> (m + (k to rn(t1))) }; val mf_init = emptyMap(); val mf_map = st[64]; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }))
+    val s1 = xavA64CspStMapRegs(st, 0L, rn)
+    val m0 = s1[64]
+    val m1 = run { val mf_fn = { m: Map<Any?, Any?>, k: Long, t1 ->
+        val t2 = rn(t1)
+        if (t2 == t1) {
+            m
+        } else {
+            (m + (k to t2))
+        }
+    }; val mf_init = m0; val mf_map = m0; mf_map.entries.fold(mf_init) { mf_acc, mf_kv -> mf_fn(mf_acc, mf_kv.key, mf_kv.value) } }
+    if (m1 == m0) {
+        return s1
+    } else {
+        return (s1 + (64L to m1))
+    }
 }
 
 // Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte

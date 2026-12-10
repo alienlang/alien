@@ -2656,13 +2656,19 @@ func xavA64CspSameValP(a any, b any) bool {
 	return pairp(xavA64CspTinter(xavA64CspTnames(a), xavA64CspTnames(b)))
 }
 
-// `st` with every register token [r, 64) mapped through `f`.
+// `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 // local
 func xavA64CspStMapRegs(st []any, r int64, f func(any) any) []any {
 	if (r >= 64) {
 		return st
 	} else {
-		return xavA64CspStMapRegs(alPut(st, r, f(alAt(st, r))), alWrap((r + 1)), f)
+		v := alAt(st, r)
+		nv := f(v)
+		return xavA64CspStMapRegs(
+			func() any { if alEq(nv, v) { return st }; return alPut(st, r, nv) }(),
+			alWrap((r + 1)),
+			f,
+		)
 	}
 }
 
@@ -3366,9 +3372,21 @@ func xavA64CspKill(st []any, nm any, gcs map[any]any) []any {
 			return x
 		}
 	}
-	return alNarrow[[]any](alPut(xavA64CspStMapRegs(st, 0, rn), 64, alMapFold(func(m map[any]any, k int64, t1 any) map[any]any {
-		return alNarrow[map[any]any](alPut(m, k, rn(t1)))
-	}, map[any]any{}, alAt(st, 64))))
+	s1 := xavA64CspStMapRegs(st, 0, rn)
+	m0 := alAt(s1, 64)
+	m1 := alMapFold(func(m map[any]any, k int64, t1 any) map[any]any {
+		t2 := rn(t1)
+		if alEq(t2, t1) {
+			return m
+		} else {
+			return alNarrow[map[any]any](alPut(m, k, t2))
+		}
+	}, m0, m0)
+	if alEq(m1, m0) {
+		return s1
+	} else {
+		return alNarrow[[]any](alPut(s1, 64, m1))
+	}
 }
 
 // `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
@@ -3392,9 +3410,21 @@ func xavA64CspSubstTok(st []any, from any, to_2 any) []any {
 			return x
 		}
 	}
-	return alNarrow[[]any](alPut(xavA64CspStMapRegs(st, 0, rn), 64, alMapFold(func(m map[any]any, k int64, t1 any) map[any]any {
-		return alNarrow[map[any]any](alPut(m, k, rn(t1)))
-	}, map[any]any{}, alAt(st, 64))))
+	s1 := xavA64CspStMapRegs(st, 0, rn)
+	m0 := alAt(s1, 64)
+	m1 := alMapFold(func(m map[any]any, k int64, t1 any) map[any]any {
+		t2 := rn(t1)
+		if alEq(t2, t1) {
+			return m
+		} else {
+			return alNarrow[map[any]any](alPut(m, k, t2))
+		}
+	}, m0, m0)
+	if alEq(m1, m0) {
+		return s1
+	} else {
+		return alNarrow[[]any](alPut(s1, 64, m1))
+	}
 }
 
 // Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte
