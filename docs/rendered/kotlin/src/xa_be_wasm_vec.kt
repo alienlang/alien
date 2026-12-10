@@ -2546,22 +2546,32 @@ private fun xaBeWasmPushUnary(ins: Any?, op: Any?, fx: Any?, mc: Any?, acc: Any?
             run {
                 val svt = xaBeWasmVt(sty)
                 val dvt = xaBeWasmVt(dt)
-                val r = xaBeWasmOp(src, svt, null, fx, mc, acc)
-                val a1 = run {
-                    when {
-                        (svt == 125L && dvt == 126L) -> {
-                            Pair(172L, Pair(188L, r.first))
+                when {
+                    (xaAirVOpTag(src) == "imm-i" && dvt == 124L) -> {
+                        listOf(xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc), mc, 124L)
+                    }
+                    (xaAirVOpTag(src) == "imm-i" && dvt == 125L) -> {
+                        listOf(xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc), mc, 125L)
+                    }
+                    else -> {
+                        val r = xaBeWasmOp(src, svt, null, fx, mc, acc)
+                        val a1 = run {
+                            when {
+                                (svt == 125L && dvt == 126L) -> {
+                                    Pair(172L, Pair(188L, r.first))
+                                }
+                                (svt == 126L && dvt == 125L) -> {
+                                    Pair(190L, Pair(167L, r.first))
+                                }
+                                else -> {
+                                    xaBeWasmConv(svt, dvt, r.first)
+                                }
+                            }
                         }
-                        (svt == 126L && dvt == 125L) -> {
-                            Pair(190L, Pair(167L, r.first))
-                        }
-                        else -> {
-                            xaBeWasmConv(svt, dvt, r.first)
-                        }
+                        val a2 = if (dvt == 126L && dt == "i32" && !(svt == 125L)) Pair(196L, a1) else a1
+                        listOf(a2, r.second, dvt)
                     }
                 }
-                val a2 = if (dvt == 126L && dt == "i32" && !(svt == 125L)) Pair(196L, a1) else a1
-                listOf(a2, r.second, dvt)
             }
         ),
         "l.not"(

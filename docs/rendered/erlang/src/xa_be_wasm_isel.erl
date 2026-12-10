@@ -1101,31 +1101,36 @@ xa_be_wasm_emit_call_core(Nm, Cargs, Fx, Mc, Acc) ->
         end
     end.
 
-%% Lower call / call.u / call.rt: spill live vals, call, receive results, reload.
+%% Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
 xa_be_wasm_emit_call(Ins, Bi, Ii, Fx, Mc, Acc) ->
-    Args = xa_air_inst_args(Ins),
-    Nm = xa_air_v_callee_name(Args),
-    Sp = xa_be_wasm_safepoint_p(Ins, maps:get("nogc", Mc, nil)),
-    Xs = case al_truthy(Sp) of
-        true -> xa_be_wasm_across(Bi, Ii, Fx);
-        false -> nil
-    end,
-    A0 = xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx, Acc),
-    Cr = xa_be_wasm_emit_call_core(Nm, al_cdr(Args), Fx, Mc, A0),
-    Info = al_nth(3, Cr),
-    Ds = xa_air_inst_dsts(Ins),
-    A1 = case al_truthy(al_nth(4, Info)) of
-        true ->
-            P = xa_be_wasm_native_pops(xa_be_wasm_info_rvts(Info), Ds, nil),
-            xa_be_wasm_native_pad(
-                al_cdr(P),
-                xa_be_wasm_info_nres(Info),
-                Fx,
-                xa_be_wasm_native_recv(al_car(P), Fx, al_nth(0, Cr))
-            );
-        false -> xa_be_wasm_recv(Ds, al_nth(2, Cr), xa_be_wasm_info_nres(Info), Fx, al_nth(0, Cr))
-    end,
-    al_cons(xa_be_wasm_reload(Xs, Fx, A1), al_nth(1, Cr)).
+    Inl = xa_be_wasm_emit_call_inline(Ins, Bi, Fx, Mc, Acc),
+    case (not (Inl =:= nil orelse Inl =:= [])) of
+        true -> Inl;
+        false ->
+            Args = xa_air_inst_args(Ins),
+            Nm = xa_air_v_callee_name(Args),
+            Sp = xa_be_wasm_safepoint_p(Ins, maps:get("nogc", Mc, nil)),
+            Xs = case al_truthy(Sp) of
+                true -> xa_be_wasm_across(Bi, Ii, Fx);
+                false -> nil
+            end,
+            A0 = xa_be_wasm_spill(xa_be_wasm_unsynced(Bi, Ii, Xs, Fx), Fx, Acc),
+            Cr = xa_be_wasm_emit_call_core(Nm, al_cdr(Args), Fx, Mc, A0),
+            Info = al_nth(3, Cr),
+            Ds = xa_air_inst_dsts(Ins),
+            A1 = case al_truthy(al_nth(4, Info)) of
+                true ->
+                    P = xa_be_wasm_native_pops(xa_be_wasm_info_rvts(Info), Ds, nil),
+                    xa_be_wasm_native_pad(
+                        al_cdr(P),
+                        xa_be_wasm_info_nres(Info),
+                        Fx,
+                        xa_be_wasm_native_recv(al_car(P), Fx, al_nth(0, Cr))
+                    );
+                false -> xa_be_wasm_recv(Ds, al_nth(2, Cr), xa_be_wasm_info_nres(Info), Fx, al_nth(0, Cr))
+            end,
+            al_cons(xa_be_wasm_reload(Xs, Fx, A1), al_nth(1, Cr))
+    end.
 
 %% Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
 xa_be_wasm_clo_callee(Clo, Argc, TailP, Fx, Mc, Acc) ->
@@ -2385,19 +2390,25 @@ xa_be_wasm_emit_unary(Ins, Op, Fx, Mc, Acc) ->
         ("l.bitcast")(begin
             Svt = xa_be_wasm_vt(Sty),
             Dvt = xa_be_wasm_vt(Dt),
-            R_6 = xa_be_wasm_op(Src, Svt, nil, Fx, Mc, Acc),
-            A1 = case ((Svt =:= 125) andalso (Dvt =:= 126)) of
-                true -> [172 | al_cons(188, al_car(R_6))];
-                false -> case ((Svt =:= 126) andalso (Dvt =:= 125)) of
-                    true -> [190 | al_cons(167, al_car(R_6))];
-                    false -> xa_be_wasm_conv(Svt, Dvt, al_car(R_6))
+            case ((xa_air_v_op_tag(Src) =:= 'imm-i') andalso (Dvt =:= 124)) of
+                true -> al_cons(xa_be_wasm_set(Dn, 124, Fx, xa_obj_wasm_f64_const_bits(xa_air_v_op_arg1(Src), Acc)), Mc);
+                false -> case ((xa_air_v_op_tag(Src) =:= 'imm-i') andalso (Dvt =:= 125)) of
+                    true -> al_cons(xa_be_wasm_set(Dn, 125, Fx, xa_obj_wasm_f32_const_bits(xa_air_v_op_arg1(Src), Acc)), Mc);
+                    false -> R_6 = xa_be_wasm_op(Src, Svt, nil, Fx, Mc, Acc),
+                    A1 = case ((Svt =:= 125) andalso (Dvt =:= 126)) of
+                        true -> [172 | al_cons(188, al_car(R_6))];
+                        false -> case ((Svt =:= 126) andalso (Dvt =:= 125)) of
+                            true -> [190 | al_cons(167, al_car(R_6))];
+                            false -> xa_be_wasm_conv(Svt, Dvt, al_car(R_6))
+                        end
+                    end,
+                    A2 = case ((Dvt =:= 126) andalso (Dt =:= "i32") andalso (not (Svt =:= 125))) of
+                        true -> al_cons(196, A1);
+                        false -> A1
+                    end,
+                    al_cons(xa_be_wasm_set(Dn, Dvt, Fx, A2), al_cdr(R_6))
                 end
-            end,
-            A2 = case ((Dvt =:= 126) andalso (Dt =:= "i32") andalso (not (Svt =:= 125))) of
-                true -> al_cons(196, A1);
-                false -> A1
-            end,
-            al_cons(xa_be_wasm_set(Dn, Dvt, Fx, A2), al_cdr(R_6))
+            end
         end),
         ("l.not")(case (Dt =:= "b1") of
             true ->
@@ -2654,10 +2665,10 @@ xa_be_wasm_lower_inst(Ins, Bi, Ii, Fx, Mc, Acc) ->
             R_4 = xa_be_wasm_op(al_car(Args), 126, nil, Fx, Mc, Acc),
             al_cons(xa_be_wasm_set(D0, 126, Fx, al_cons(131, xa_obj_wasm_i64_const(-8, al_car(R_4)))), al_cdr(R_4))
         end),
-        (("l.load")("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load(Ins, Fx, Mc, Acc)),
-        (("l.store")("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store(Ins, Fx, Mc, Acc)),
-        ("l.loadx")(xa_be_wasm_emit_loadx(Ins, Fx, Mc, Acc)),
-        ("l.storex")(xa_be_wasm_emit_storex(Ins, Fx, Mc, Acc)),
+        (("l.load")("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load_opt(Ins, Bi, Ii, Fx, Mc, Acc)),
+        (("l.store")("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store_opt(Ins, Bi, Ii, Fx, Mc, Acc)),
+        ("l.loadx")(xa_be_wasm_emit_loadx_opt(Ins, Bi, Fx, Mc, Acc)),
+        ("l.storex")(xa_be_wasm_emit_storex_opt(Ins, Bi, Fx, Mc, Acc)),
         ("l.store.wb")(xa_be_wasm_emit_store_wb(Ins, Fx, Mc, Acc)),
         ("l.alloc")(xa_be_wasm_emit_alloc(Ins, Bi, Ii, Fx, Mc, Acc)),
         ("l.alloc.fill")(xa_be_wasm_emit_alloc_fill(Ins, Bi, Ii, Fx, Mc, Acc)),
@@ -3066,12 +3077,17 @@ xa_be_wasm_edge_idx(Bref, Fx) ->
 xa_be_wasm_label_level(Fx, B) ->
     maps:get(B, maps:get("label-levels", Fx, nil), nil).
 
-%% Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+%% Translate a forward edge into its Wasm label depth, using `lstack` under structured CFG or failing closed.
 xa_be_wasm_fwd_depth(Bi, J, D, Fx) ->
-    Level = xa_be_wasm_label_level(Fx, J),
-    case (Level =< xa_be_wasm_label_level(Fx, al_wrap((J - 1)))) of
-        true -> error("xa-be-wasm: missing forward branch label");
-        false -> al_wrap((al_wrap((al_wrap((Level - xa_be_wasm_label_level(Fx, Bi))) - 1)) + D))
+    Ls = maps:get("lstack", Fx, nil),
+    case (not (Ls =:= nil orelse Ls =:= [])) of
+        true -> xa_be_wasm_scfg_depth(blk, J, D, Ls);
+        false ->
+            Level = xa_be_wasm_label_level(Fx, J),
+            case (Level =< xa_be_wasm_label_level(Fx, al_wrap((J - 1)))) of
+                true -> error("xa-be-wasm: missing forward branch label");
+                false -> al_wrap((al_wrap((al_wrap((Level - xa_be_wasm_label_level(Fx, Bi))) - 1)) + D))
+            end
     end.
 
 %% Emit just the parallel copy of an edge. The stack holds all arguments before any destination is written.
@@ -3093,15 +3109,20 @@ xa_be_wasm_edge(Bref, Bi, D, Fx, Mc, Acc) ->
     end
 end, al_cdr(R)).
 
-%% Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+%% Jump back to the enclosing Wasm loop directly under structured CFG, or via `$tpc` dispatch for irreducible CFGs.
 xa_be_wasm_back_edge(Bi, J, D, Fx, Acc) ->
-    Route = maps:get("dispatch", Fx, nil),
-    A1 = case (Route =:= nil orelse Route =:= []) of
-        true -> Acc;
-        false -> xa_obj_wasm_local_set(maps:get("tpc", Fx, nil), xa_obj_wasm_i32_const(maps:get(J, Route, nil), Acc))
-    end,
-    Depth = al_wrap((maps:get("nlabels", Fx, nil) - xa_be_wasm_label_level(Fx, Bi))),
-    xa_obj_wasm_br(al_wrap((Depth + D)), A1).
+    Ls = maps:get("lstack", Fx, nil),
+    case (not (Ls =:= nil orelse Ls =:= [])) of
+        true -> xa_obj_wasm_br(xa_be_wasm_scfg_depth(loop, J, D, Ls), Acc);
+        false ->
+            Route = maps:get("dispatch", Fx, nil),
+            A1 = case (Route =:= nil orelse Route =:= []) of
+                true -> Acc;
+                false -> xa_obj_wasm_local_set(maps:get("tpc", Fx, nil), xa_obj_wasm_i32_const(maps:get(J, Route, nil), Acc))
+            end,
+            Depth = al_wrap((maps:get("nlabels", Fx, nil) - xa_be_wasm_label_level(Fx, Bi))),
+            xa_obj_wasm_br(al_wrap((Depth + D)), A1)
+    end.
 
 %% Push edge arguments converted to the target parameters' valtypes.
 xa_be_wasm_edge_push(Eargs, Params, Fx, Mc, Acc) ->
@@ -3143,13 +3164,19 @@ xa_be_wasm_edge_pop(Rparams, Fx, Acc) ->
             end
     end.
 
-%% A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
+%% A no-argument forward non-fallthrough edge (or structured back-edge) can branch on i32 directly via `br_if`.
 xa_be_wasm_brif_p(Bref, Bi, Fx) ->
-    (al_null(xa_air_v_op_arg2(Bref)) andalso (xa_be_wasm_edge_idx(Bref, Fx) > al_wrap((Bi + 1)))).
+    J = xa_be_wasm_edge_idx(Bref, Fx),
+    (al_null(xa_air_v_op_arg2(Bref)) andalso
+        ((J > al_wrap((Bi + 1))) orelse ((not al_null(maps:get("lstack", Fx, nil))) andalso (J =< Bi)))).
 
-%% Emit `br_if` to the compact label of a forward no-argument edge.
+%% Emit `br_if` to the compact label of a no-argument forward edge or structured loop header.
 xa_be_wasm_brif(Bref, Bi, D, Fx, Acc) ->
-    xa_obj_wasm_br_if(xa_be_wasm_fwd_depth(Bi, xa_be_wasm_edge_idx(Bref, Fx), D, Fx), Acc).
+    J = xa_be_wasm_edge_idx(Bref, Fx),
+    case (J =< Bi) of
+        true -> xa_obj_wasm_br_if(xa_be_wasm_scfg_depth(loop, J, D, maps:get("lstack", Fx, nil)), Acc);
+        false -> xa_obj_wasm_br_if(xa_be_wasm_fwd_depth(Bi, J, D, Fx), Acc)
+    end.
 
 %% An edge to the next emitted block can fall through after assigning its arguments.
 xa_be_wasm_fall_p(Bref, Bi, Fx) ->
@@ -4104,9 +4131,16 @@ xa_be_wasm_fn_has_hnd_p(Blks, Bi, Nb) ->
             end
     end.
 
-%% Build the function context map (locals, liveness, slots, frame layout) for an AIR function.
+%% Build the function context map (locals, liveness, slots, frame layout, structured CFG, bounds plan) for an AIR fn.
 xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
-    Blks = xa_air_fn_blocks(Fn),
+    Blks0 = xa_air_fn_blocks(Fn),
+    Nb0 = xa_air_v_nblks(Blks0),
+    HasHnd = xa_be_wasm_fn_has_hnd_p(Blks0, 0, Nb0),
+    Scfg = xa_be_wasm_scfg_plan(Blks0, Nb0, HasHnd),
+    Blks = case (Scfg =:= nil orelse Scfg =:= []) of
+        true -> Blks0;
+        false -> al_nth(0, Scfg)
+    end,
     Nb = xa_air_v_nblks(Blks),
     Valtbl = xa_air_fn_valtbl(Fn),
     Fps = xa_air_fn_params(Fn),
@@ -4127,14 +4161,24 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
     end,
     Cfg = xa_be_wasm_cfg_info(Blks, Lvtbl),
     Infos = al_nth(2, Cfg),
-    Nloops = xa_be_wasm_nloops(Blks, Infos, al_nth(1, Cfg), Nb),
-    Layout = xa_be_wasm_label_marks(Blks, Infos, al_cdr(Nloops), 0, Nb, al_cons(#{}, #{})),
-    Levels = xa_be_wasm_label_levels(al_car(Layout), 0, Nb, 0, #{}),
+    Nloops = case (Scfg =:= nil orelse Scfg =:= []) of
+        true -> xa_be_wasm_nloops(Blks, Infos, al_nth(1, Cfg), Nb);
+        false -> al_cons(#{}, #{})
+    end,
+    Layout = case (Scfg =:= nil orelse Scfg =:= []) of
+        true -> xa_be_wasm_label_marks(Blks, Infos, al_cdr(Nloops), 0, Nb, al_cons(#{}, #{}));
+        false -> al_cons(al_nth(2, Scfg), #{})
+    end,
+    Levels = case (Scfg =:= nil orelse Scfg =:= []) of
+        true -> xa_be_wasm_label_levels(al_car(Layout), 0, Nb, 0, #{});
+        false -> #{}
+    end,
     Back = al_cdr(Layout),
-    EntryOnly = (al_len(Back) =:= case al_null(maps:get(0, Back, nil)) of
-    true -> 0;
-    false -> 1
-end),
+    EntryOnly = ((not (Scfg =:= nil orelse Scfg =:= [])) orelse
+        (al_len(Back) =:= case al_null(maps:get(0, Back, nil)) of
+            true -> 0;
+            false -> 1
+        end)),
     Dispatch = case al_truthy(EntryOnly) of
         true -> nil;
         false -> xa_be_wasm_dispatch_plan(Back, Levels, 0, Nb, 0, #{}, nil)
@@ -4142,14 +4186,23 @@ end),
     Livein = xa_be_wasm_live_fix(Infos, #{}, Nb),
     Across = xa_be_wasm_across_all(Blks, Infos, Livein, 0, Nb, Lvtbl, maps:get("nogc", Mc, nil), #{}),
     Sl = xa_be_wasm_assign_slots(maps:keys(Across), Across, #{}, 0),
-    Srm = xa_be_wasm_slot_res_map(al_car(Sl), Across, Uses),
+    Srm = xa_be_wasm_slot_res_map(al_car(Sl), Across, Uses, Blks),
     Vpair = xa_be_wasm_vpair_plan(Blks, Nb, al_nth(1, Al), Valtbl, Uses, Srm, al_car(Sl)),
+    Mchk = xa_be_wasm_mchk_plan(Blks, Infos, Nb, Scfg, maps:get("nogc", Mc, nil), Valtbl),
+    Ilb = case (Scfg =:= nil orelse Scfg =:= []) of
+        true -> nil;
+        false -> al_nth(4, Scfg)
+    end,
+    UseTlim8 = ((not al_truthy(xa_be_wasm_o(Mc, "compact"))) andalso
+        (not al_truthy(RtP)) andalso
+        (not (Ilb =:= nil orelse Ilb =:= [])) andalso
+        (al_len(Ilb) > 0)),
     Bparams = xa_be_wasm_bparams(Blks, 0, Nb, #{}),
     K = al_cdr(Sl),
     Scan = xa_be_wasm_scan_fn(Blks, 0, Nb, Mc, 0, 0, #{}, nil, nil),
     S = al_nth(0, Scan),
     R = al_nth(1, Scan),
-    Temps = [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126],
+    Temps = [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126],
     Nat = case al_truthy(al_nth(4, Scan)) of
         true -> xa_be_wasm_native_reserve(al_wrap((Np + al_wrap((xa_list_len(Temps) + xa_list_len(al_nth(3, Al)))))));
         false -> 0
@@ -4177,44 +4230,50 @@ end),
     _Th7 = xa_be_wasm_mput("dead-add16", al_cdr(Vpair), _Th6),
     _Th8 = xa_be_wasm_mput("nloop-hdr", al_car(Nloops), _Th7),
     _Th9 = xa_be_wasm_mput("nloop-body", al_cdr(Nloops), _Th8),
-    _Th10 = xa_be_wasm_mput("lvtbl", Lvtbl, _Th9),
-    _Th11 = xa_be_wasm_mput("loc", al_nth(0, Al), _Th10),
-    _Th12 = xa_be_wasm_mput("lvt", al_nth(1, Al), _Th11),
-    _Th13 = xa_be_wasm_mput("ltypes", xa_be_wasm_revcat(Temps, al_nth(3, Al)), _Th12),
-    _Th14 = xa_be_wasm_mput("ta", Next, _Th13),
-    _Th15 = xa_be_wasm_mput("tb", al_wrap((Next + 1)), _Th14),
-    _Th16 = xa_be_wasm_mput("tc", al_wrap((Next + 2)), _Th15),
-    _Th17 = xa_be_wasm_mput("tf", al_wrap((Next + 3)), _Th16),
-    _Th18 = xa_be_wasm_mput("tf2", al_wrap((Next + 4)), _Th17),
-    _Th19 = xa_be_wasm_mput("tg", al_wrap((Next + 5)), _Th18),
-    _Th20 = xa_be_wasm_mput("tg2", al_wrap((Next + 6)), _Th19),
-    _Th21 = xa_be_wasm_mput("ti", al_wrap((Next + 7)), _Th20),
-    _Th22 = xa_be_wasm_mput("ti2", al_wrap((Next + 8)), _Th21),
-    _Th23 = xa_be_wasm_mput("tpc", al_wrap((Next + 9)), _Th22),
-    _Th24 = xa_be_wasm_mput("tsb", al_wrap((Next + 10)), _Th23),
-    _Th25 = xa_be_wasm_mput("tlow", al_wrap((Next + 11)), _Th24),
-    _Th26 = xa_be_wasm_mput("tprev", al_wrap((Next + 12)), _Th25),
-    _Th27 = xa_be_wasm_mput("slots", al_car(Sl), _Th26),
-    _Th28 = xa_be_wasm_mput("slot-res", Srm, _Th27),
-    _Th29 = xa_be_wasm_mput("K", K, _Th28),
-    _Th30 = xa_be_wasm_mput("S", S, _Th29),
-    _Th31 = xa_be_wasm_mput("N", al_wrap((K + S)), _Th30),
-    _Th32 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(R, 16) + Nat)), _Th31),
-    _Th33 = xa_be_wasm_mput("alloca", al_nth(2, Scan), _Th32),
-    _Th34 = xa_be_wasm_mput("framed", Framed, _Th33),
-    _Th35 = xa_be_wasm_mput("has-hnd", xa_be_wasm_fn_has_hnd_p(Blks, 0, Nb), _Th34),
-    _Th36 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"), _Th35),
-    _Th37 = xa_be_wasm_mput("across", Across, _Th36),
-    _Th38 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams), _Th37),
-    _Th39 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th38),
-    _Th40 = xa_be_wasm_mput("bparams", Bparams, _Th39),
-    _Th41 = xa_be_wasm_mput("nb", Nb, _Th40),
-    _Th42 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th41),
-    _Th43 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th42),
-    _Th44 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th43),
-    _Th45 = xa_be_wasm_mput("label-levels", Levels, _Th44),
-    _Th46 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th45),
-    _Th47 = xa_be_wasm_mput(
+    _Th10 = xa_be_wasm_mput("scfg", Scfg, _Th9),
+    _Th11 = xa_be_wasm_mput("in-loop-blks", Ilb, _Th10),
+    _Th12 = xa_be_wasm_mput("use-tlim8", UseTlim8, _Th11),
+    _Th13 = xa_be_wasm_mput("mchk-skip", al_car(Mchk), _Th12),
+    _Th14 = xa_be_wasm_mput("mchk-span", al_cdr(Mchk), _Th13),
+    _Th15 = xa_be_wasm_mput("lvtbl", Lvtbl, _Th14),
+    _Th16 = xa_be_wasm_mput("loc", al_nth(0, Al), _Th15),
+    _Th17 = xa_be_wasm_mput("lvt", al_nth(1, Al), _Th16),
+    _Th18 = xa_be_wasm_mput("ltypes", xa_be_wasm_revcat(Temps, al_nth(3, Al)), _Th17),
+    _Th19 = xa_be_wasm_mput("ta", Next, _Th18),
+    _Th20 = xa_be_wasm_mput("tb", al_wrap((Next + 1)), _Th19),
+    _Th21 = xa_be_wasm_mput("tc", al_wrap((Next + 2)), _Th20),
+    _Th22 = xa_be_wasm_mput("tf", al_wrap((Next + 3)), _Th21),
+    _Th23 = xa_be_wasm_mput("tf2", al_wrap((Next + 4)), _Th22),
+    _Th24 = xa_be_wasm_mput("tg", al_wrap((Next + 5)), _Th23),
+    _Th25 = xa_be_wasm_mput("tg2", al_wrap((Next + 6)), _Th24),
+    _Th26 = xa_be_wasm_mput("ti", al_wrap((Next + 7)), _Th25),
+    _Th27 = xa_be_wasm_mput("ti2", al_wrap((Next + 8)), _Th26),
+    _Th28 = xa_be_wasm_mput("tpc", al_wrap((Next + 9)), _Th27),
+    _Th29 = xa_be_wasm_mput("tsb", al_wrap((Next + 10)), _Th28),
+    _Th30 = xa_be_wasm_mput("tlow", al_wrap((Next + 11)), _Th29),
+    _Th31 = xa_be_wasm_mput("tprev", al_wrap((Next + 12)), _Th30),
+    _Th32 = xa_be_wasm_mput("tlim8", al_wrap((Next + 13)), _Th31),
+    _Th33 = xa_be_wasm_mput("slots", al_car(Sl), _Th32),
+    _Th34 = xa_be_wasm_mput("slot-res", Srm, _Th33),
+    _Th35 = xa_be_wasm_mput("K", K, _Th34),
+    _Th36 = xa_be_wasm_mput("S", S, _Th35),
+    _Th37 = xa_be_wasm_mput("N", al_wrap((K + S)), _Th36),
+    _Th38 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(R, 16) + Nat)), _Th37),
+    _Th39 = xa_be_wasm_mput("alloca", al_nth(2, Scan), _Th38),
+    _Th40 = xa_be_wasm_mput("framed", Framed, _Th39),
+    _Th41 = xa_be_wasm_mput("has-hnd", HasHnd, _Th40),
+    _Th42 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"), _Th41),
+    _Th43 = xa_be_wasm_mput("across", Across, _Th42),
+    _Th44 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams), _Th43),
+    _Th45 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th44),
+    _Th46 = xa_be_wasm_mput("bparams", Bparams, _Th45),
+    _Th47 = xa_be_wasm_mput("nb", Nb, _Th46),
+    _Th48 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th47),
+    _Th49 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th48),
+    _Th50 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th49),
+    _Th51 = xa_be_wasm_mput("label-levels", Levels, _Th50),
+    _Th52 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th51),
+    _Th53 = xa_be_wasm_mput(
         "res",
         begin
             Info = case al_null(maps:get("fns", Mc, nil)) of
@@ -4226,12 +4285,12 @@ end),
                 false -> xa_be_wasm_info_rvts(Info)
             end
         end,
-        _Th46
+        _Th52
     ),
-    _Th48 = xa_be_wasm_mput("rets", Rets, _Th47),
-    _Th49 = xa_be_wasm_mput("dm", Dm, _Th48),
-    _Th50 = xa_be_wasm_mput("flm", Flm, _Th49),
-    xa_be_wasm_mput("rt-p", RtP, _Th50).
+    _Th54 = xa_be_wasm_mput("rets", Rets, _Th53),
+    _Th55 = xa_be_wasm_mput("dm", Dm, _Th54),
+    _Th56 = xa_be_wasm_mput("flm", Flm, _Th55),
+    xa_be_wasm_mput("rt-p", RtP, _Th56).
 
 %% Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
 xa_be_wasm_emit_blk(B, Bi, Fx, Mc, Acc) ->
@@ -4278,7 +4337,16 @@ xa_be_wasm_emit_insts(Insts, I, N, Bi, Fx, Mc, Acc) ->
                     true -> R = xa_be_wasm_emit_vpair(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Fx, Mc, Acc),
                     xa_be_wasm_emit_insts(Insts, al_wrap((I + 2)), N, Bi, Fx, al_cdr(R), al_car(R));
                     false -> R_1 = xa_be_wasm_lower_inst(Ins, Bi, I, Fx, Mc, Acc),
-                    xa_be_wasm_emit_insts(Insts, al_wrap((I + 1)), N, Bi, Fx, al_cdr(R_1), al_car(R_1))
+                    A1 = case (al_truthy(maps:get("use-tlim8", Fx, nil)) andalso
+                        al_truthy(xa_be_wasm_may_grow_p(Ins, maps:get("nogc", al_cdr(R_1), nil)))) of
+                        true ->
+                            xa_obj_wasm_local_set(
+                                maps:get("tlim8", Fx, nil),
+                                xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), al_car(R_1))
+                            );
+                        false -> al_car(R_1)
+                    end,
+                    xa_be_wasm_emit_insts(Insts, al_wrap((I + 1)), N, Bi, Fx, al_cdr(R_1), A1)
                 end
             end
     end.
@@ -4408,28 +4476,32 @@ xa_be_wasm_init_slot_params(Fn, Fx, Acc) ->
             xa_be_wasm_init_slot_params_loop(xa_air_fn_params(Fn), Eps, 0, Srm, maps:get("tsb", Fx, nil), Acc)
     end.
 
-%% Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
+%% Emit the whole function body (prologue + structured reducible CFG or fallback dispatcher), returning (body-rev . mc).
 xa_be_wasm_emit_body(Fn, Fx, Mc) ->
-    Blks = xa_air_fn_blocks(Fn),
-    A0 = xa_be_wasm_init_slot_params(
-        Fn,
-        Fx,
-        xa_be_wasm_pro(Fx, Mc, xa_be_wasm_alloc_pro(xa_air_fn_name(Fn), Mc, nil))
-    ),
-    Back = maps:get("back", Fx, nil),
-    A1 = xa_be_wasm_open_blocks(
-        maps:get("nlabels", Fx, nil),
-        case al_truthy(Back) of
-            true -> xa_obj_wasm_loop(64, A0);
-            false -> A0
-        end
-    ),
-    R = xa_be_wasm_emit_blks(Blks, 0, maps:get("nb", Fx, nil), Fx, Mc, xa_be_wasm_emit_dispatch(Fx, A1)),
-    A2 = case al_truthy(Back) of
-        true -> xa_obj_wasm_end(al_car(R));
-        false -> al_car(R)
-    end,
-    al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R)).
+    case (not al_null(maps:get("scfg", Fx, nil))) of
+        true -> xa_be_wasm_scfg_emit_body(Fn, Fx, Mc);
+        false ->
+            Blks = xa_air_fn_blocks(Fn),
+            A0 = xa_be_wasm_init_slot_params(
+                Fn,
+                Fx,
+                xa_be_wasm_pro(Fx, Mc, xa_be_wasm_alloc_pro(xa_air_fn_name(Fn), Mc, nil))
+            ),
+            Back = maps:get("back", Fx, nil),
+            A1 = xa_be_wasm_open_blocks(
+                maps:get("nlabels", Fx, nil),
+                case al_truthy(Back) of
+                    true -> xa_obj_wasm_loop(64, A0);
+                    false -> A0
+                end
+            ),
+            R = xa_be_wasm_emit_blks(Blks, 0, maps:get("nb", Fx, nil), Fx, Mc, xa_be_wasm_emit_dispatch(Fx, A1)),
+            A2 = case al_truthy(Back) of
+                true -> xa_obj_wasm_end(al_car(R));
+                false -> al_car(R)
+            end,
+            al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R))
+    end.
 
 %% Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Dual-width AVX2
 %% selects legalize to 2x128-bit SIMD128 loops (failing closed to xa-air-opt-lv-avx2-strip-fn on unsupported shapes);

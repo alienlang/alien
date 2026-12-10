@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1780,6 +1780,185 @@ def xa_be_wasm_diet_error_routines():
                 [sym("sys-void"), sym("exit_group"), 1],
                 [sym("ret")]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_err_vsz",
+            [[sym("mx"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
+            [
+                sym("if"),
+                [
+                    sym("not"),
+                    [
+                        sym("or"),
+                        [sym("=="), sym("mx"), 33554432],
+                        [sym("=="), sym("mx"), 134217724],
+                        [sym("=="), sym("mx"), 268435456]
+                    ]
+                ],
+                [sym("tailcall"), "rt_prim_oob"]
+            ],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_ef_vsz1"]],
+            [
+                sym("let"),
+                [
+                    [sym("buf"), sym("ptr"), [sym("alloca"), 16]],
+                    [sym("idx"), sym("i64"), 16],
+                    [sym("u"), sym("i64"), sym("mx")]
+                ],
+                [
+                    sym("while"),
+                    [sym("!="), sym("u"), 0],
+                    [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1]],
+                    [
+                        sym("store"),
+                        sym("i8"),
+                        sym("buf"),
+                        sym("idx"),
+                        [sym("trunc"), sym("i8"), [sym("+"), [sym("urem"), sym("u"), 10], 48]]
+                    ],
+                    [sym("set!"), sym("u"), [sym("udiv"), sym("u"), 10]]
+                ],
+                [
+                    sym("call-void"),
+                    "rt_write_all",
+                    2,
+                    [sym("+"), [sym("ptr->i64"), sym("buf")], sym("idx")],
+                    [sym("-"), 16, sym("idx")]
+                ]
+            ],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_ef_vsz2"]],
+            [sym("sys-void"), sym("exit_group"), 1],
+            [sym("ret")]
+        ]
+    ]
+
+# Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`.
+# local
+def xa_be_wasm_diet_err_i64_routine(caps):
+    nop = [sym("set!"), sym("sub"), sym("sub")]
+    a_big = (
+        [sym("if"), [sym("=="), sym("tg"), 6], [sym("ret"), [sym("data"), "rt_d_msg_i64ovf"]]]
+        if al_truthy(caps.get("has-big"))
+        else [sym("set!"), sym("tg"), sym("tg")]
+    )
+    a_sym = (
+        [sym("if"), [sym("=="), sym("tg"), 3], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_sym"]]]
+        if al_truthy(caps.get("uses-syms"))
+        else [sym("set!"), sym("tg"), sym("tg")]
+    )
+    a_vec = (
+        [sym("if"), [sym("=="), sym("sub"), 104], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_vec"]]]
+        if al_truthy(caps.get("has-vec"))
+        else nop
+    )
+    a_f32v = (
+        [sym("if"), [sym("=="), sym("sub"), 88], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f32v"]]]
+        if al_truthy(caps.get("has-f32v"))
+        else nop
+    )
+    a_i64v = (
+        [sym("if"), [sym("=="), sym("sub"), 136], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i64v"]]]
+        if al_truthy(caps.get("has-i64v"))
+        else nop
+    )
+    a_map = (
+        [sym("if"), [sym("=="), sym("sub"), 168], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_map"]]]
+        if al_truthy(caps.get("has-map"))
+        else nop
+    )
+    a_i32v = (
+        [sym("if"), [sym("=="), sym("sub"), 184], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i32v"]]]
+        if al_truthy(caps.get("has-i32v"))
+        else nop
+    )
+    a_slc = (
+        [sym("if"), [sym("=="), sym("sub"), 200], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_slice"]]]
+        if al_truthy(caps.get("has-slice"))
+        else nop
+    )
+    a_f64 = (
+        [sym("if"), [sym("=="), sym("sub"), 216], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64"]]]
+        if al_truthy(caps.get("has-f64"))
+        else nop
+    )
+    a_u8v = (
+        [sym("if"), [sym("=="), sym("sub"), 248], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_u8v"]]]
+        if al_truthy(caps.get("has-u8v"))
+        else nop
+    )
+    a_f64v = (
+        [sym("if"), [sym("=="), sym("sub"), 56], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64v"]]]
+        if al_truthy(caps.get("has-f64v"))
+        else nop
+    )
+    a_pid = (
+        [sym("if"), [sym("=="), sym("sub"), 72], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pid"]]]
+        if al_truthy(caps.get("has-pid"))
+        else nop
+    )
+    a_st = (
+        [
+            sym("if"),
+            [sym("or"), [sym("=="), sym("sub"), 120], [sym("=="), sym("sub"), 152]],
+            [sym("ret"), [sym("data"), "rt_d_msg_i64ty_struct"]]
+        ]
+        if (al_truthy(caps.get("has-f64s")) or al_truthy(caps.get("has-i64s")))
+        else nop
+    )
+    return [
+        sym("routine"),
+        "rt_err_i64_msg",
+        [[sym("w"), sym("i64")]],
+        sym("->"),
+        [sym("val")],
+        [sym("attrs"), sym("noguard")],
+        [
+            sym("let"),
+            [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]],
+            a_big,
+            [sym("if"), [sym("=="), sym("tg"), 0], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_int"]]],
+            [sym("if"), [sym("=="), sym("tg"), 1], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pair"]]],
+            [sym("if"), [sym("=="), sym("tg"), 2], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_str"]]],
+            a_sym,
+            [sym("if"), [sym("=="), sym("tg"), 4], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_fn"]]],
+            [
+                sym("if"),
+                [sym("=="), sym("tg"), 5],
+                [
+                    sym("if"),
+                    [sym("u<"), sym("w"), 4096],
+                    [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]],
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("sub"),
+                                sym("i64"),
+                                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248]
+                            ]
+                        ],
+                        a_vec,
+                        a_f32v,
+                        a_i64v,
+                        a_map,
+                        a_i32v,
+                        a_slc,
+                        a_f64,
+                        a_u8v,
+                        a_f64v,
+                        a_pid,
+                        a_st,
+                        [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]]
+                    ]
+                ]
+            ],
+            [sym("ret"), [sym("data"), "rt_d_msg_i64ty_nil"]]
         ]
     ]
 
@@ -5296,7 +5475,7 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
                 xa_be_wasm_diet_str_routine(caps, rt_set),
                 cons(
                     xa_be_wasm_diet_fmt_inner_routine(caps, rt_set),
-                    cons(xa_be_wasm_diet_key_cmp_atom_routine(caps), r3)
+                    cons(xa_be_wasm_diet_err_i64_routine(caps), cons(xa_be_wasm_diet_key_cmp_atom_routine(caps), r3))
                 )
             )
         )
@@ -6428,9 +6607,101 @@ def xa_be_wasm_emit_print_sp_pfx(fd, ops, src, attrs, acc):
             acc
         ))
 
-# Rewrite string-proven `rt_b_print`/`rt_b_print_err` and fixnum `rt_b_str` calls in block instructions `i..n-1`.
+# Detect a tag-0 fixnum guard `((l.and (l.val.bits x) 7) == 0)` or `(!= 0)` in block `insts` for `cond-nm`.
+# Returns `(cons var eq-p)` (`eq-p` true when `cond-nm` true implies fixnum, false when `cond-nm` false implies fixnum).
 # local
-def xa_be_wasm_spec_insts(insts, i, n, sm, gm, fm, acc):
+def xa_be_wasm_blk_tag0_var(insts, i, n, cond_nm, bm, am, em):
+    if (i >= n):
+        return em.get(cond_nm)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        dn = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        bm1 = (
+            map_put(bm, dn, xa_air_v_op_arg1(head(args)))
+            if (al_truthy(dn) and
+                al_equal(op, "l.val.bits") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+            else bm
+        )
+        am1 = (
+            map_put(am, dn, bm1.get(xa_air_v_op_arg1(head(args))))
+            if (al_truthy(dn) and
+                al_equal(op, "l.and") and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                al_equal(xa_air_v_op_arg1(nth(1, args)), 7) and
+                al_truthy(bm1.get(xa_air_v_op_arg1(head(args)))))
+            else am
+        )
+        em1 = (
+            map_put(em, dn, cons(am1.get(xa_air_v_op_arg1(head(args))), al_equal(op, "l.eq")))
+            if (al_truthy(dn) and
+                (al_equal(op, "l.eq") or al_equal(op, "l.ne")) and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                al_equal(xa_air_v_op_arg1(nth(1, args)), 0) and
+                al_truthy(am1.get(xa_air_v_op_arg1(head(args)))))
+            else em
+        )
+        return xa_be_wasm_blk_tag0_var(insts, al_wrap((i + 1)), n, cond_nm, bm1, am1, em1)
+
+# Attach tag-0 fixnum guard vars strictly to single-predecessor guarded targets (`in-cnt[t] == 1`).
+# local
+def xa_be_wasm_seed_fix_guards(blks, bi, nb, entry, reach, in_cnt, fg):
+    if (bi >= nb):
+        return fg
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        if (reach.get(bn) is None):
+            return xa_be_wasm_seed_fix_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, fg)
+        else:
+            tm = xa_air_blk_term(b)
+            top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+            targs = (None if (tm is None) else xa_air_term_args(tm))
+            fg1 = (
+                (
+                    lambda gv:
+                        (
+                            fg
+                            if (gv is None)
+                            else (
+                                lambda tgt:
+                                    (
+                                        lambda oth:
+                                            (
+                                                lambda ic:
+                                                    (
+                                                        map_put(fg, tgt, head(gv))
+                                                        if ((not al_equal(tgt, entry)) and
+                                                            (not al_equal(tgt, bn)) and
+                                                            (not al_equal(tgt, oth)) and
+                                                            al_num_eq(ic, 1))
+                                                        else fg
+                                                    )
+                                            )((lambda v: (0 if (v is None) else v))(in_cnt.get(tgt)))
+                                    )(nth(1, (nth(2, targs) if al_truthy(tail(gv)) else nth(1, targs))))
+                            )(nth(1, (nth(1, targs) if al_truthy(tail(gv)) else nth(2, targs))))
+                        )
+                )(xa_be_wasm_blk_tag0_var(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), xa_air_v_op_arg1(head(targs)), {}, {}, {}))
+                if (al_equal(top, "br") and
+                    (xa_list_len(targs) >= 3) and
+                    al_eq(xa_air_v_op_tag(head(targs)), sym("var")) and
+                    al_eq(head(nth(1, targs)), sym("blk-ref")) and
+                    al_eq(head(nth(2, targs)), sym("blk-ref")))
+                else fg
+            )
+            return xa_be_wasm_seed_fix_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, fg1)
+
+# Rewrite string-proven `rt_b_print`/`rt_b_print_err` and string/fixnum `rt_b_str` calls in block instructions `i..n-1`.
+# local
+def xa_be_wasm_spec_insts(insts, i, n, sm, gm, fm, fgm, acc):
     if (i >= n):
         return acc
     else:
@@ -6443,9 +6714,14 @@ def xa_be_wasm_spec_insts(insts, i, n, sm, gm, fm, acc):
         at = xa_air_inst_attrs(ins)
         if (al_equal(nm, "rt_b_str") and
             al_num_eq(xa_list_len(cargs), 1) and
+            al_truthy(xa_be_wasm_all_str_ops_p(cargs, sm, gm))):
+            return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(xa_air_mk_inst(xa_air_inst_dsts(ins), "h.refine", cargs, xa_air_inst_facts(ins), src, at), acc))
+        elif (al_equal(nm, "rt_b_str") and
+            al_num_eq(xa_list_len(cargs), 1) and
             al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) and
-            al_truthy(fm.get(xa_air_v_op_arg1(head(cargs))))):
-            return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, cons(
+            (al_truthy(fm.get(xa_air_v_op_arg1(head(cargs)))) or
+                ((not (fgm is None)) and al_truthy(fgm.get(xa_air_v_op_arg1(head(cargs))))))):
+            return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
                 xa_air_mk_inst(
                     xa_air_inst_dsts(ins),
                     "call.rt",
@@ -6460,7 +6736,7 @@ def xa_be_wasm_spec_insts(insts, i, n, sm, gm, fm, acc):
             al_truthy(xa_be_wasm_all_str_ops_p(cargs, sm, gm))):
             fd = (1 if al_equal(nm, "rt_b_print") else 2)
             if (cargs is None):
-                return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, cons(
+                return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
                     xa_air_mk_inst(
                         xa_air_inst_dsts(ins),
                         "call.rt",
@@ -6473,7 +6749,7 @@ def xa_be_wasm_spec_insts(insts, i, n, sm, gm, fm, acc):
                 ))
             else:
                 pr = xa_be_wasm_emit_print_sp_pfx(fd, cargs, src, at, acc)
-                return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, cons(
+                return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(
                     xa_air_mk_inst(
                         xa_air_inst_dsts(ins),
                         "call.rt",
@@ -6485,19 +6761,20 @@ def xa_be_wasm_spec_insts(insts, i, n, sm, gm, fm, acc):
                     tail(pr)
                 ))
         else:
-            return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, cons(ins, acc))
+            return xa_be_wasm_spec_insts(insts, al_wrap((i + 1)), n, sm, gm, fm, fgm, cons(ins, acc))
 
-# Rewrite all blocks of one function for flow-sensitive string-print and fixnum-`str` specialization.
+# Rewrite all blocks of one function for flow-sensitive string-print and string/fixnum-`str` specialization.
 # local
-def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, sm, fm, acc):
+def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, feff, sm, fm, acc):
     if (bi >= nb):
         return xa_air_list_to_vec(reverse(acc))
     else:
         b = xa_air_v_blk_at(blks, bi)
         bn = xa_air_blk_name(b)
         gm = (None if (reach.get(bn) is None) else xa_be_wasm_blk_gm(bn, eff))
+        fgm = (None if (reach.get(bn) is None) else xa_be_wasm_blk_gm(bn, feff))
         insts = xa_air_blk_insts(b)
-        irev = xa_be_wasm_spec_insts(insts, 0, xa_air_v_ninsts(insts), sm, gm, fm, None)
+        irev = xa_be_wasm_spec_insts(insts, 0, xa_air_v_ninsts(insts), sm, gm, fm, fgm, None)
         tm = xa_air_blk_term(b)
         top = ("" if (tm is None) else str(xa_air_term_op(tm)))
         targs = (None if (tm is None) else xa_air_term_args(tm))
@@ -6514,7 +6791,8 @@ def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, sm, fm, acc):
         ) if (al_equal(tnm, "rt_b_str") and
             al_num_eq(xa_list_len(tcargs), 1) and
             al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) and
-            al_truthy(fm.get(xa_air_v_op_arg1(head(tcargs))))) else ((
+            (al_truthy(fm.get(xa_air_v_op_arg1(head(tcargs)))) or
+                ((not (fgm is None)) and al_truthy(fgm.get(xa_air_v_op_arg1(head(tcargs))))))) else ((
             lambda fd:
                 (
                     cons(
@@ -6542,7 +6820,7 @@ def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, sm, fm, acc):
                 )
         )((1 if al_equal(tnm, "rt_b_print") else 2)) if ((al_equal(tnm, "rt_b_print") or al_equal(tnm, "rt_b_print_err")) and
             al_truthy(xa_be_wasm_all_str_ops_p(tcargs, sm, gm))) else cons(irev, tm))))
-        return xa_be_wasm_spec_blks(blks, al_wrap((bi + 1)), nb, reach, eff, sm, fm, cons(
+        return xa_be_wasm_spec_blks(blks, al_wrap((bi + 1)), nb, reach, eff, feff, sm, fm, cons(
             xa_air_mk_blk(
                 xa_air_blk_id(b),
                 bn,
@@ -6554,7 +6832,21 @@ def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, sm, fm, acc):
             acc
         ))
 
-# Apply flow-sensitive string-print and fixnum-`str` specialization across function list `fns`.
+# Seed `sm` and `fm` from proven closed-world parameter facts (`(kind string)` and `"fix"`) on `ps`.
+# local
+def xa_be_wasm_sf_seed_params(ps, sm, fm):
+    if (ps is None):
+        return cons(sm, fm)
+    else:
+        p = head(ps)
+        pn = xa_air_v_param_name(p)
+        fs = xa_air_v_param_facts(p)
+        kf = xa_air_v_get_fact(fs, "kind")
+        is_s = (pairp(kf) and al_equal(str(tail(kf)), "string"))
+        is_f = xa_air_v_has_fact_p(fs, "fix")
+        return xa_be_wasm_sf_seed_params(tail(ps), (map_put(sm, pn, True) if al_truthy(is_s) else sm), (map_put(fm, pn, True) if al_truthy(is_f) else fm))
+
+# Apply flow-sensitive string-print and string/fixnum-`str` specialization across function list `fns`.
 # local
 def xa_be_wasm_spec_print_fns(fns, dm, acc):
     if (fns is None):
@@ -6570,35 +6862,47 @@ def xa_be_wasm_spec_print_fns(fns, dm, acc):
                 else (
                     lambda entry:
                         (
-                            lambda st:
+                            lambda p0:
                                 (
-                                    lambda reach:
+                                    lambda p1:
                                         (
-                                            lambda rcfg:
+                                            lambda st:
                                                 (
-                                                    lambda sg:
+                                                    lambda reach:
                                                         (
-                                                            lambda eff:
+                                                            lambda rcfg:
                                                                 (
-                                                                    lambda sm:
-                                                                        xa_air_mk_fn(
-                                                                            xa_air_fn_name(fn),
-                                                                            xa_air_fn_params(fn),
-                                                                            xa_air_fn_rets(fn),
-                                                                            xa_air_fn_effects(fn),
-                                                                            xa_air_fn_caps(fn),
-                                                                            xa_be_wasm_spec_blks(blks, 0, nb, reach, eff, sm, nth(1, st), None),
-                                                                            xa_air_fn_valtbl(fn),
-                                                                            xa_air_fn_valord(fn),
-                                                                            xa_air_fn_blkidx(fn),
-                                                                            xa_air_fn_attrs(fn)
-                                                                        )
-                                                                )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st)))
-                                                        )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), sg))
-                                                )(xa_be_wasm_seed_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {}))
-                                        )(xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), {}, {}, {}))
-                                )(xa_be_wasm_cfg_reach([entry], {}, nth(3, st)))
-                        )(xa_be_wasm_sf_blks(blks, 0, nb, dm, {}, {}, {}, {}))
+                                                                    lambda sg:
+                                                                        (
+                                                                            lambda eff:
+                                                                                (
+                                                                                    lambda fg:
+                                                                                        (
+                                                                                            lambda feff:
+                                                                                                (
+                                                                                                    lambda sm:
+                                                                                                        xa_air_mk_fn(
+                                                                                                            xa_air_fn_name(fn),
+                                                                                                            xa_air_fn_params(fn),
+                                                                                                            xa_air_fn_rets(fn),
+                                                                                                            xa_air_fn_effects(fn),
+                                                                                                            xa_air_fn_caps(fn),
+                                                                                                            xa_be_wasm_spec_blks(blks, 0, nb, reach, eff, feff, sm, nth(1, st), None),
+                                                                                                            xa_air_fn_valtbl(fn),
+                                                                                                            xa_air_fn_valord(fn),
+                                                                                                            xa_air_fn_blkidx(fn),
+                                                                                                            xa_air_fn_attrs(fn)
+                                                                                                        )
+                                                                                                )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st)))
+                                                                                        )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), fg))
+                                                                                )(xa_be_wasm_seed_fix_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {}))
+                                                                        )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), sg))
+                                                                )(xa_be_wasm_seed_guards(blks, 0, nb, entry, reach, nth(0, rcfg), {}))
+                                                        )(xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), {}, {}, {}))
+                                                )(xa_be_wasm_cfg_reach([entry], {}, nth(3, st)))
+                                        )(xa_be_wasm_sf_blks(blks, 0, nb, dm, head(p1), tail(p1), {}, {}))
+                                )(xa_be_wasm_sf_seed_params(xa_air_blk_params(xa_air_v_blk_at(blks, 0)), head(p0), tail(p0)))
+                        )(xa_be_wasm_sf_seed_params(xa_air_fn_params(fn), {}, {}))
                 )(xa_air_blk_name(xa_air_v_blk_at(blks, 0)))
             ),
             acc

@@ -1213,30 +1213,35 @@ fun xaBeWasmEmitCallCore(nm: Any?, cargs: Any?, fx: Any?, mc: Any?, acc: Any?): 
     }
 }
 
-// Lower call / call.u / call.rt: spill live vals, call, receive results, reload.
+// Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload.
 fun xaBeWasmEmitCall(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: Any?): Any? {
-    val args = xaAirInstArgs(ins)
-    val nm = xaAirVCalleeName(args)
-    val sp = xaBeWasmSafepointP(ins, mc["nogc"])
-    val xs = if (sp != null) xaBeWasmAcross(bi, ii, fx) else null
-    val a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
-    val cr = xaBeWasmEmitCallCore(nm, args.second, fx, mc, a0)
-    val info = nth(3L, cr)
-    val ds = xaAirInstDsts(ins)
-    val a1 = run {
-        if (nth(4L, info) != null) {
-            val p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null)
-            xaBeWasmNativePad(
-                p.second,
-                xaBeWasmInfoNres(info),
-                fx,
-                xaBeWasmNativeRecv(p.first, fx, nth(0L, cr))
-            )
-        } else {
-            xaBeWasmRecv(ds, nth(2L, cr), xaBeWasmInfoNres(info), fx, nth(0L, cr))
+    val inl = xaBeWasmEmitCallInline(ins, bi, fx, mc, acc)
+    if (inl != null) {
+        return inl
+    } else {
+        val args = xaAirInstArgs(ins)
+        val nm = xaAirVCalleeName(args)
+        val sp = xaBeWasmSafepointP(ins, mc["nogc"])
+        val xs = if (sp != null) xaBeWasmAcross(bi, ii, fx) else null
+        val a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc)
+        val cr = xaBeWasmEmitCallCore(nm, args.second, fx, mc, a0)
+        val info = nth(3L, cr)
+        val ds = xaAirInstDsts(ins)
+        val a1 = run {
+            if (nth(4L, info) != null) {
+                val p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null)
+                xaBeWasmNativePad(
+                    p.second,
+                    xaBeWasmInfoNres(info),
+                    fx,
+                    xaBeWasmNativeRecv(p.first, fx, nth(0L, cr))
+                )
+            } else {
+                xaBeWasmRecv(ds, nth(2L, cr), xaBeWasmInfoNres(info), fx, nth(0L, cr))
+            }
         }
+        return Pair(xaBeWasmReload(xs, fx, a1), nth(1L, cr))
     }
-    return Pair(xaBeWasmReload(xs, fx, a1), nth(1L, cr))
 }
 
 // Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
@@ -2408,22 +2413,32 @@ fun xaBeWasmEmitUnary(ins: Any?, op: Any?, fx: Any?, mc: Any?, acc: Any?): Any? 
             run {
                 val svt = xaBeWasmVt(sty)
                 val dvt = xaBeWasmVt(dt)
-                val r = xaBeWasmOp(src, svt, null, fx, mc, acc)
-                val a1 = run {
-                    when {
-                        (svt == 125L && dvt == 126L) -> {
-                            Pair(172L, Pair(188L, r.first))
+                when {
+                    (xaAirVOpTag(src) == "imm-i" && dvt == 124L) -> {
+                        Pair(xaBeWasmSet(dn, 124L, fx, xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc)), mc)
+                    }
+                    (xaAirVOpTag(src) == "imm-i" && dvt == 125L) -> {
+                        Pair(xaBeWasmSet(dn, 125L, fx, xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc)), mc)
+                    }
+                    else -> {
+                        val r = xaBeWasmOp(src, svt, null, fx, mc, acc)
+                        val a1 = run {
+                            when {
+                                (svt == 125L && dvt == 126L) -> {
+                                    Pair(172L, Pair(188L, r.first))
+                                }
+                                (svt == 126L && dvt == 125L) -> {
+                                    Pair(190L, Pair(167L, r.first))
+                                }
+                                else -> {
+                                    xaBeWasmConv(svt, dvt, r.first)
+                                }
+                            }
                         }
-                        (svt == 126L && dvt == 125L) -> {
-                            Pair(190L, Pair(167L, r.first))
-                        }
-                        else -> {
-                            xaBeWasmConv(svt, dvt, r.first)
-                        }
+                        val a2 = if (dvt == 126L && dt == "i32" && !(svt == 125L)) Pair(196L, a1) else a1
+                        Pair(xaBeWasmSet(dn, dvt, fx, a2), r.second)
                     }
                 }
-                val a2 = if (dvt == 126L && dt == "i32" && !(svt == 125L)) Pair(196L, a1) else a1
-                Pair(xaBeWasmSet(dn, dvt, fx, a2), r.second)
             }
         ),
         "l.not"(
@@ -2674,10 +2689,10 @@ fun xaBeWasmLowerInst(ins: Any?, bi: Any?, ii: Any?, fx: Any?, mc: Any?, acc: An
                 Pair(xaBeWasmSet(d0, 126L, fx, Pair(131L, xaObjWasmI64Const(-8L, r.first))), r.second)
             }
         ),
-        ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
-        ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStore(ins, fx, mc, acc)),
-        "l.loadx"(xaBeWasmEmitLoadx(ins, fx, mc, acc)),
-        "l.storex"(xaBeWasmEmitStorex(ins, fx, mc, acc)),
+        ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
+        ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
+        "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, fx, mc, acc)),
+        "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, fx, mc, acc)),
         "l.store.wb"(xaBeWasmEmitStoreWb(ins, fx, mc, acc)),
         "l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx, mc, acc)),
         "l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx, mc, acc)),
@@ -3057,13 +3072,18 @@ fun xaBeWasmLabelLevel(fx: Any?, b: Any?): Any? {
     return fx["label-levels"][b]
 }
 
-// Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target.
+// Translate a forward edge into its Wasm label depth, using `lstack` under structured CFG or failing closed.
 fun xaBeWasmFwdDepth(bi: Any?, j: Any?, d: Any?, fx: Any?): Any? {
-    val level = xaBeWasmLabelLevel(fx, j)
-    if (level <= xaBeWasmLabelLevel(fx, j - 1L)) {
-        error("xa-be-wasm: missing forward branch label")
+    val ls = fx["lstack"]
+    if (ls != null) {
+        return xaBeWasmScfgDepth("blk", j, d, ls)
     } else {
-        return ((level - xaBeWasmLabelLevel(fx, bi)) - 1L) + d
+        val level = xaBeWasmLabelLevel(fx, j)
+        if (level <= xaBeWasmLabelLevel(fx, j - 1L)) {
+            error("xa-be-wasm: missing forward branch label")
+        } else {
+            return ((level - xaBeWasmLabelLevel(fx, bi)) - 1L) + d
+        }
     }
 }
 
@@ -3094,12 +3114,17 @@ fun xaBeWasmEdge(bref: Any?, bi: Any?, d: Any?, fx: Any?, mc: Any?, acc: Any?): 
     }, r.second)
 }
 
-// Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local.
+// Jump back to the enclosing Wasm loop directly under structured CFG, or via `$tpc` dispatch for irreducible CFGs.
 fun xaBeWasmBackEdge(bi: Any?, j: Any?, d: Any?, fx: Any?, acc: Any?): Any? {
-    val route = fx["dispatch"]
-    val a1 = if (route == null) acc else xaObjWasmLocalSet(fx["tpc"], xaObjWasmI32Const(route[j], acc))
-    val depth = fx["nlabels"] - xaBeWasmLabelLevel(fx, bi)
-    return xaObjWasmBr(depth + d, a1)
+    val ls = fx["lstack"]
+    if (ls != null) {
+        return xaObjWasmBr(xaBeWasmScfgDepth("loop", j, d, ls), acc)
+    } else {
+        val route = fx["dispatch"]
+        val a1 = if (route == null) acc else xaObjWasmLocalSet(fx["tpc"], xaObjWasmI32Const(route[j], acc))
+        val depth = fx["nlabels"] - xaBeWasmLabelLevel(fx, bi)
+        return xaObjWasmBr(depth + d, a1)
+    }
 }
 
 // Push edge arguments converted to the target parameters' valtypes.
@@ -3145,14 +3170,20 @@ fun xaBeWasmEdgePop(rparams: Any?, fx: Any?, acc: Any?): Any? {
     }
 }
 
-// A no-argument forward edge that skips a block can branch on the i32 condition without an `if`.
+// A no-argument forward non-fallthrough edge (or structured back-edge) can branch on i32 directly via `br_if`.
 fun xaBeWasmBrifP(bref: Any?, bi: Any?, fx: Any?): Any? {
-    return (xaAirVOpArg2(bref) == null && xaBeWasmEdgeIdx(bref, fx) > (bi + 1L))
+    val j = xaBeWasmEdgeIdx(bref, fx)
+    return (xaAirVOpArg2(bref) == null && (j > (bi + 1L) || (fx["lstack"] != null && j <= bi)))
 }
 
-// Emit `br_if` to the compact label of a forward no-argument edge.
+// Emit `br_if` to the compact label of a no-argument forward edge or structured loop header.
 fun xaBeWasmBrif(bref: Any?, bi: Any?, d: Any?, fx: Any?, acc: Any?): Any? {
-    return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, xaBeWasmEdgeIdx(bref, fx), d, fx), acc)
+    val j = xaBeWasmEdgeIdx(bref, fx)
+    if (j <= bi) {
+        return xaObjWasmBrIf(xaBeWasmScfgDepth("loop", j, d, fx["lstack"]), acc)
+    } else {
+        return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, j, d, fx), acc)
+    }
 }
 
 // An edge to the next emitted block can fall through after assigning its arguments.
@@ -4022,9 +4053,13 @@ fun xaBeWasmFnHasHndP(blks: Any?, bi: Any?, nb: Any?): Any? {
     }
 }
 
-// Build the function context map (locals, liveness, slots, frame layout) for an AIR function.
+// Build the function context map (locals, liveness, slots, frame layout, structured CFG, bounds plan) for an AIR fn.
 fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
-    val blks = xaAirFnBlocks(fn)
+    val blks0 = xaAirFnBlocks(fn)
+    val nb0 = xaAirVNblks(blks0)
+    val hasHnd = xaBeWasmFnHasHndP(blks0, 0L, nb0)
+    val scfg = xaBeWasmScfgPlan(blks0, nb0, hasHnd)
+    val blks = if (scfg == null) blks0 else nth(0L, scfg)
     val nb = xaAirVNblks(blks)
     val valtbl = xaAirFnValtbl(fn)
     val fps = xaAirFnParams(fn)
@@ -4039,23 +4074,26 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val lvtbl = if (kcs.second.size == 0L) valtbl else xaBeWasmKconstValtbl(mapKeys(kcs.second), valtbl)
     val cfg = xaBeWasmCfgInfo(blks, lvtbl)
     val infos = nth(2L, cfg)
-    val nloops = xaBeWasmNloops(blks, infos, nth(1L, cfg), nb)
-    val layout = xaBeWasmLabelMarks(blks, infos, nloops.second, 0L, nb, Pair(emptyMap(), emptyMap()))
-    val levels = xaBeWasmLabelLevels(layout.first, 0L, nb, 0L, emptyMap())
+    val nloops = if (scfg == null) xaBeWasmNloops(blks, infos, nth(1L, cfg), nb) else Pair(emptyMap(), emptyMap())
+    val layout = if (scfg == null) xaBeWasmLabelMarks(blks, infos, nloops.second, 0L, nb, Pair(emptyMap(), emptyMap())) else Pair(nth(2L, scfg), emptyMap())
+    val levels = if (scfg == null) xaBeWasmLabelLevels(layout.first, 0L, nb, 0L, emptyMap()) else emptyMap()
     val back = layout.second
-    val entryOnly = back.size == (if (back[0L] == null) 0L else 1L)
+    val entryOnly = (scfg != null || back.size == (if (back[0L] == null) 0L else 1L))
     val dispatch = if (entryOnly != null) null else xaBeWasmDispatchPlan(back, levels, 0L, nb, 0L, emptyMap(), null)
     val livein = xaBeWasmLiveFix(infos, emptyMap(), nb)
     val across = xaBeWasmAcrossAll(blks, infos, livein, 0L, nb, lvtbl, mc["nogc"], emptyMap())
     val sl = xaBeWasmAssignSlots(mapKeys(across), across, emptyMap(), 0L)
-    val srm = xaBeWasmSlotResMap(sl.first, across, uses)
+    val srm = xaBeWasmSlotResMap(sl.first, across, uses, blks)
     val vpair = xaBeWasmVpairPlan(blks, nb, nth(1L, al), valtbl, uses, srm, sl.first)
+    val mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, mc["nogc"], valtbl)
+    val ilb = if (scfg == null) null else nth(4L, scfg)
+    val useTlim8 = (!(xaBeWasmO(mc, "compact") != null) && !(rtP != null) && ilb != null && ilb.size > 0L)
     val bparams = xaBeWasmBparams(blks, 0L, nb, emptyMap())
     val k = sl.second
     val scan = xaBeWasmScanFn(blks, 0L, nb, mc, 0L, 0L, emptyMap(), null, null)
     val s = nth(0L, scan)
     val r = nth(1L, scan)
-    val temps = listOf(126L, 126L, 126L, 124L, 124L, 125L, 125L, 127L, 127L, 127L, 127L, 127L, 126L)
+    val temps = listOf(126L, 126L, 126L, 124L, 124L, 125L, 125L, 127L, 127L, 127L, 127L, 127L, 126L, 126L)
     val nat = if (nth(4L, scan) != null) xaBeWasmNativeReserve(np + (xaListLen(temps) + xaListLen(nth(3L, al)))) else 0L
     val framed = ((k + s) > 0L || r > 0L || nth(3L, scan) != null || nat > 0L)
     val rets = xaAirFnRets(fn)
@@ -4068,44 +4106,50 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
     val __th_7 = xaBeWasmMput("dead-add16", vpair.second, __th_6)
     val __th_8 = xaBeWasmMput("nloop-hdr", nloops.first, __th_7)
     val __th_9 = xaBeWasmMput("nloop-body", nloops.second, __th_8)
-    val __th_10 = xaBeWasmMput("lvtbl", lvtbl, __th_9)
-    val __th_11 = xaBeWasmMput("loc", nth(0L, al), __th_10)
-    val __th_12 = xaBeWasmMput("lvt", nth(1L, al), __th_11)
-    val __th_13 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3L, al)), __th_12)
-    val __th_14 = xaBeWasmMput("ta", next, __th_13)
-    val __th_15 = xaBeWasmMput("tb", next + 1L, __th_14)
-    val __th_16 = xaBeWasmMput("tc", next + 2L, __th_15)
-    val __th_17 = xaBeWasmMput("tf", next + 3L, __th_16)
-    val __th_18 = xaBeWasmMput("tf2", next + 4L, __th_17)
-    val __th_19 = xaBeWasmMput("tg", next + 5L, __th_18)
-    val __th_20 = xaBeWasmMput("tg2", next + 6L, __th_19)
-    val __th_21 = xaBeWasmMput("ti", next + 7L, __th_20)
-    val __th_22 = xaBeWasmMput("ti2", next + 8L, __th_21)
-    val __th_23 = xaBeWasmMput("tpc", next + 9L, __th_22)
-    val __th_24 = xaBeWasmMput("tsb", next + 10L, __th_23)
-    val __th_25 = xaBeWasmMput("tlow", next + 11L, __th_24)
-    val __th_26 = xaBeWasmMput("tprev", next + 12L, __th_25)
-    val __th_27 = xaBeWasmMput("slots", sl.first, __th_26)
-    val __th_28 = xaBeWasmMput("slot-res", srm, __th_27)
-    val __th_29 = xaBeWasmMput("K", k, __th_28)
-    val __th_30 = xaBeWasmMput("S", s, __th_29)
-    val __th_31 = xaBeWasmMput("N", k + s, __th_30)
-    val __th_32 = xaBeWasmMput("R", xaBeWasmAlign(r, 16L) + nat, __th_31)
-    val __th_33 = xaBeWasmMput("alloca", nth(2L, scan), __th_32)
-    val __th_34 = xaBeWasmMput("framed", framed, __th_33)
-    val __th_35 = xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0L, nb), __th_34)
-    val __th_36 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_35)
-    val __th_37 = xaBeWasmMput("across", across, __th_36)
-    val __th_38 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_37)
-    val __th_39 = xaBeWasmMput("bidx", nth(1L, cfg), __th_38)
-    val __th_40 = xaBeWasmMput("bparams", bparams, __th_39)
-    val __th_41 = xaBeWasmMput("nb", nb, __th_40)
-    val __th_42 = xaBeWasmMput("back", back.size > 0L, __th_41)
-    val __th_43 = xaBeWasmMput("dispatch", dispatch.first, __th_42)
-    val __th_44 = xaBeWasmMput("dispatch-depths", dispatch.second, __th_43)
-    val __th_45 = xaBeWasmMput("label-levels", levels, __th_44)
-    val __th_46 = xaBeWasmMput("nlabels", layout.first.size, __th_45)
-    val __th_47 = xaBeWasmMput(
+    val __th_10 = xaBeWasmMput("scfg", scfg, __th_9)
+    val __th_11 = xaBeWasmMput("in-loop-blks", ilb, __th_10)
+    val __th_12 = xaBeWasmMput("use-tlim8", useTlim8, __th_11)
+    val __th_13 = xaBeWasmMput("mchk-skip", mchk.first, __th_12)
+    val __th_14 = xaBeWasmMput("mchk-span", mchk.second, __th_13)
+    val __th_15 = xaBeWasmMput("lvtbl", lvtbl, __th_14)
+    val __th_16 = xaBeWasmMput("loc", nth(0L, al), __th_15)
+    val __th_17 = xaBeWasmMput("lvt", nth(1L, al), __th_16)
+    val __th_18 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3L, al)), __th_17)
+    val __th_19 = xaBeWasmMput("ta", next, __th_18)
+    val __th_20 = xaBeWasmMput("tb", next + 1L, __th_19)
+    val __th_21 = xaBeWasmMput("tc", next + 2L, __th_20)
+    val __th_22 = xaBeWasmMput("tf", next + 3L, __th_21)
+    val __th_23 = xaBeWasmMput("tf2", next + 4L, __th_22)
+    val __th_24 = xaBeWasmMput("tg", next + 5L, __th_23)
+    val __th_25 = xaBeWasmMput("tg2", next + 6L, __th_24)
+    val __th_26 = xaBeWasmMput("ti", next + 7L, __th_25)
+    val __th_27 = xaBeWasmMput("ti2", next + 8L, __th_26)
+    val __th_28 = xaBeWasmMput("tpc", next + 9L, __th_27)
+    val __th_29 = xaBeWasmMput("tsb", next + 10L, __th_28)
+    val __th_30 = xaBeWasmMput("tlow", next + 11L, __th_29)
+    val __th_31 = xaBeWasmMput("tprev", next + 12L, __th_30)
+    val __th_32 = xaBeWasmMput("tlim8", next + 13L, __th_31)
+    val __th_33 = xaBeWasmMput("slots", sl.first, __th_32)
+    val __th_34 = xaBeWasmMput("slot-res", srm, __th_33)
+    val __th_35 = xaBeWasmMput("K", k, __th_34)
+    val __th_36 = xaBeWasmMput("S", s, __th_35)
+    val __th_37 = xaBeWasmMput("N", k + s, __th_36)
+    val __th_38 = xaBeWasmMput("R", xaBeWasmAlign(r, 16L) + nat, __th_37)
+    val __th_39 = xaBeWasmMput("alloca", nth(2L, scan), __th_38)
+    val __th_40 = xaBeWasmMput("framed", framed, __th_39)
+    val __th_41 = xaBeWasmMput("has-hnd", hasHnd, __th_40)
+    val __th_42 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_41)
+    val __th_43 = xaBeWasmMput("across", across, __th_42)
+    val __th_44 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_43)
+    val __th_45 = xaBeWasmMput("bidx", nth(1L, cfg), __th_44)
+    val __th_46 = xaBeWasmMput("bparams", bparams, __th_45)
+    val __th_47 = xaBeWasmMput("nb", nb, __th_46)
+    val __th_48 = xaBeWasmMput("back", back.size > 0L, __th_47)
+    val __th_49 = xaBeWasmMput("dispatch", dispatch.first, __th_48)
+    val __th_50 = xaBeWasmMput("dispatch-depths", dispatch.second, __th_49)
+    val __th_51 = xaBeWasmMput("label-levels", levels, __th_50)
+    val __th_52 = xaBeWasmMput("nlabels", layout.first.size, __th_51)
+    val __th_53 = xaBeWasmMput(
         "res",
         run {
             val info = if (mc["fns"] == null) null else xaBeWasmFnInfo(xaAirFnName(fn), mc)
@@ -4115,12 +4159,12 @@ fun xaBeWasmMkFx(fn: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any? {
                 xaBeWasmInfoRvts(info)
             }
         },
-        __th_46
+        __th_52
     )
-    val __th_48 = xaBeWasmMput("rets", rets, __th_47)
-    val __th_49 = xaBeWasmMput("dm", dm, __th_48)
-    val __th_50 = xaBeWasmMput("flm", flm, __th_49)
-    return xaBeWasmMput("rt-p", rtP, __th_50)
+    val __th_54 = xaBeWasmMput("rets", rets, __th_53)
+    val __th_55 = xaBeWasmMput("dm", dm, __th_54)
+    val __th_56 = xaBeWasmMput("flm", flm, __th_55)
+    return xaBeWasmMput("rt-p", rtP, __th_56)
 }
 
 // Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
@@ -4172,7 +4216,8 @@ fun xaBeWasmEmitInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, fx: Any?, mc: Any
             }
             else -> {
                 val r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc)
-                return xaBeWasmEmitInsts(insts, i + 1L, n, bi, fx, r.second, r.first)
+                val a1 = if (fx["use-tlim8"] != null && xaBeWasmMayGrowP(ins, r.second["nogc"]) != null) xaObjWasmLocalSet(fx["tlim8"], xaObjWasmGlobalGet(xaBeWasmGLim(8L), r.first)) else r.first
+                return xaBeWasmEmitInsts(insts, i + 1L, n, bi, fx, r.second, a1)
             }
         }
     }
@@ -4302,15 +4347,19 @@ fun xaBeWasmInitSlotParams(fn: Any?, fx: Any?, acc: Any?): Any? {
     }
 }
 
-// Emit the whole function body (prologue + structured CFG), returning (body-rev . mc).
+// Emit the whole function body (prologue + structured reducible CFG or fallback dispatcher), returning (body-rev . mc).
 fun xaBeWasmEmitBody(fn: Any?, fx: Any?, mc: Any?): Any? {
-    val blks = xaAirFnBlocks(fn)
-    val a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null)))
-    val back = fx["back"]
-    val a1 = xaBeWasmOpenBlocks(fx["nlabels"], if (back != null) xaObjWasmLoop(64L, a0) else a0)
-    val r = xaBeWasmEmitBlks(blks, 0L, fx["nb"], fx, mc, xaBeWasmEmitDispatch(fx, a1))
-    val a2 = if (back != null) xaObjWasmEnd(r.first) else r.first
-    return Pair(xaObjWasmUnreachable(a2), r.second)
+    if (fx["scfg"] != null) {
+        return xaBeWasmScfgEmitBody(fn, fx, mc)
+    } else {
+        val blks = xaAirFnBlocks(fn)
+        val a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null)))
+        val back = fx["back"]
+        val a1 = xaBeWasmOpenBlocks(fx["nlabels"], if (back != null) xaObjWasmLoop(64L, a0) else a0)
+        val r = xaBeWasmEmitBlks(blks, 0L, fx["nb"], fx, mc, xaBeWasmEmitDispatch(fx, a1))
+        val a2 = if (back != null) xaObjWasmEnd(r.first) else r.first
+        return Pair(xaObjWasmUnreachable(a2), r.second)
+    }
 }
 
 // Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Dual-width AVX2

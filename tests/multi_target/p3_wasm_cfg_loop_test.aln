@@ -1,0 +1,272 @@
+#!/usr/bin/env alien-run
+;;; Wasm32 structured reducible CFG, loop bounds-check tightening, writable-probe inlining,
+;;; and closed-world formatter/error diet regression test.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p3_wasm_cfg_loop_test.aln
+
+;; Trim trailing CR/LF characters from stdout.
+(def- p3w-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (p3w-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run a command via sys-exec and return stdout or raise an error with stderr.
+(def- p3w-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "p3_wasm_cfg_loop_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover a host binary via PATH or $HOME/bin without hardcoded user paths.
+(def- p3w-find-bin ((name str)) -> str !exec
+  (let* ((p (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
+         (s0 (p3w-trim (at p 1))))
+    (if (> (len s0) 0)
+      s0
+      (p3w-trim (at (sys-exec (list "sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) "") 1)))))
+
+;; End-to-end Wasm32 library covering structured loops, diamonds, phi-swap, old-space FBIP,
+;; frozen/shared vector safety, arena writability, OOB trap recovery, and vector-size error.
+(def- p3w-lib-src () -> str
+  (cat "(def- diamond ((x i64)) -> i64\n"
+       "  (let ((a (if (< x 0) (- 0 x) (if (> x 10) (+ x 5) (* x 2)))))\n"
+       "    (+ a (if (= (mod x 2) 0) 1 3))))\n"
+       "(def- phi-fib ((n i64) (a i64) (b i64)) -> i64\n"
+       "  (if (<= n 0) a (phi-fib (- n 1) b (+ a b))))\n"
+       "(def- inner-sum ((i i64) (j i64) (m i64) (acc i64)) -> i64\n"
+       "  (if (>= j m) acc\n"
+       "    (let ((d (if (= (mod (+ i j) 3) 0) (* i j) (+ i j))))\n"
+       "      (inner-sum i (+ j 1) m (+ acc d)))))\n"
+       "(def- nested-sum ((i i64) (n i64) (m i64) (acc i64)) -> i64\n"
+       "  (if (>= i n) acc (nested-sum (+ i 1) n m (inner-sum i 0 m acc))))\n"
+       "(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (>= i n) v (fill-f64 (f64-vec-set v i (f64 (+ (* i 3) 1))) (+ i 1) n)))\n"
+       "(def- sum-f64 ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+       "  (if (>= i n) acc (sum-f64 v (+ i 1) n (f64+ acc (f64-vec-ref v i)))))\n"
+       "(def- churn ((k i64) (acc (list i64))) -> i64\n"
+       "  (if (<= k 0) (len acc) (churn (- k 1) (cons k (if (> (len acc) 16) (cdr acc) acc)))))\n"
+       "(def- gc-fbip-loop ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (>= i n) v\n"
+       "    (let* ((_c (if (= (mod i 4) 0) (churn 600 nil) 0))\n"
+       "           (cur (f64-vec-ref v i)))\n"
+       "      (gc-fbip-loop (f64-vec-set v i (f64+ cur 2.5)) (+ i 1) n))))\n"
+       "(def- gc-fbip-after ((v !f64-vec) (_g i64) (n i64)) -> f64\n"
+       "  (sum-f64 (gc-fbip-loop v 0 n) 0 n 0.0))\n"
+       "(def- ex-diamond ((x i64)) -> i64 (diamond x))\n"
+       "(def- ex-fib ((n i64)) -> i64 (phi-fib n 0 1))\n"
+       "(def- ex-nested ((n i64) (m i64)) -> i64 (nested-sum 0 n m 0))\n"
+       "(def- ex-gc-fbip ((n i64)) -> f64\n"
+       "  (gc-fbip-after (fill-f64 (f64-vec-make n 0.0) 0 n) (churn 2500 nil) n))\n"
+       "(def- ex-shared-vec () -> f64\n"
+       "  (let* ((v0 (f64-vec-set (f64-vec-make 4 1.0) 1 5.0))\n"
+       "         (v1 (f64-vec-set v0 1 99.0)))\n"
+       "    (f64+ (f64-vec-ref v0 1) (f64* 100.0 (f64-vec-ref v1 1)))))\n"
+       "(def- ex-neg-idx ((k i64)) -> f64\n"
+       "  (let ((v (fill-f64 (f64-vec-make 4 0.0) 0 4)))\n"
+       "    (f64-vec-ref v k)))\n"
+       "(def- ex-arena-fbip () -> f64\n"
+       "  (let* ((outer (fill-f64 (f64-vec-make 8 0.0) 0 8))\n"
+       "         (inside (with-arena\n"
+       "                   (let ((v2 (f64-vec-set outer 2 500.0)))\n"
+       "                     (f64-vec-ref v2 2)))))\n"
+       "    (f64+ inside (f64-vec-ref outer 2))))\n"
+       "(def- ex-oob-read ((idx i64)) -> f64\n"
+       "  (f64-vec-ref (f64-vec-make 4 1.0) idx))\n"
+       "(def- ex-vsz-err ((n i64)) -> i64\n"
+       "  (f64-vec-len (f64-vec-make n 0.0)))\n"
+       "(export-c \"ex_diamond\" ex-diamond ((x i64)) -> i64)\n"
+       "(export-c \"ex_fib\" ex-fib ((n i64)) -> i64)\n"
+       "(export-c \"ex_nested\" ex-nested ((n i64) (m i64)) -> i64)\n"
+       "(export-c \"ex_gc_fbip\" ex-gc-fbip ((n i64)) -> f64)\n"
+       "(export-c \"ex_shared_vec\" ex-shared-vec () -> f64)\n"
+       "(export-c \"ex_neg_idx\" ex-neg-idx ((k i64)) -> f64)\n"
+       "(export-c \"ex_arena_fbip\" ex-arena-fbip () -> f64)\n"
+       "(export-c \"ex_oob_read\" ex-oob-read ((idx i64)) -> f64)\n"
+       "(export-c \"ex_vsz_err\" ex-vsz-err ((n i64)) -> i64)\n"))
+
+;; Vector-only Wasm32 source verifying zero dead formatter/bigint-format bloat.
+(def- p3w-veconly-src () -> str
+  (cat "(def- sum-v ((v f64-vec) (i i64) (n i64) (a f64)) -> f64\n"
+       "  (if (>= i n) a (sum-v v (+ i 1) n (f64+ a (f64-vec-ref v i)))))\n"
+       "(def- run-v ((n i64)) -> f64\n"
+       "  (sum-v (f64-vec-make n 1.5) 0 n 0.0))\n"
+       "(export-c \"run_v\" run-v ((n i64)) -> f64)\n"))
+
+;; Typed `(str s)` and `(str n)` source verifying closed-world pruning of `rt_b_format_sexp`/`rt_ryu_emit_digits`.
+(def- p3w-strspec-src () -> str
+  (cat "(def- fmt-pair ((s str) (n i64)) -> str\n"
+       "  (cat (str s) \":\" (str n)))\n"
+       "(def xa-cli-main () !io\n"
+       "  (print (fmt-pair \"item\" 42))\n"
+       "  0)\n"))
+
+;; JS harness inspecting Wasm bytecode (`br_table`, dead runtime names) and running parity + trap checks.
+(def- p3w-js-harness () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const [,, scfgW, libDef, libNoTc, libNoEh, libCmp, libNoSimd, vecOnlyW, strSpecW, bkW] = process.argv;\n"
+       "function readUleb(b, p) { let r = 0, s = 0; while (true) { const v = b[p++]; r |= (v & 0x7f) << s; if (!(v & 0x80)) return [r, p]; s += 7; } }\n"
+       "function readSleb(b, p) { let r = 0n, s = 0n, v = 0; while (true) { v = b[p++]; r |= BigInt(v & 0x7f) << s; s += 7n; if (!(v & 0x80)) break; } if (v & 0x40) r |= -(1n << s); return [r, p]; }\n"
+       "function parseWasm(path) {\n"
+       "  const b = fs.readFileSync(path); let p = 8, nImp = 0; const bodies = [], names = new Map();\n"
+       "  while (p < b.length) {\n"
+       "    const id = b[p++]; const [sz, p0] = readUleb(b, p); const end = p0 + sz;\n"
+       "    if (id === 2) { let [cnt, q] = readUleb(b, p0); for (let i = 0; i < cnt; i++) { let [l1, q1] = readUleb(b, q); q = q1 + l1; let [l2, q2] = readUleb(b, q); q = q2 + l2; const k = b[q++]; if (k === 0) { nImp++; [, q] = readUleb(b, q); } else if (k === 1) { q++; const fl = b[q++]; [, q] = readUleb(b, q); if (fl & 1) [, q] = readUleb(b, q); } else if (k === 2) { const fl = b[q++]; [, q] = readUleb(b, q); if (fl & 1) [, q] = readUleb(b, q); } else q += 2; } }\n"
+       "    else if (id === 10) { let [cnt, q] = readUleb(b, p0); for (let i = 0; i < cnt; i++) { let [bsz, q1] = readUleb(b, q); bodies.push({ idx: nImp + i, bytes: b.subarray(q1, q1 + bsz) }); q = q1 + bsz; } }\n"
+       "    else if (id === 0) { let [nl, q] = readUleb(b, p0); const cn = Buffer.from(b.subarray(q, q + nl)).toString('utf8'); q += nl; if (cn === 'name') { while (q < end) { const sid = b[q++]; const [ssz, q1] = readUleb(b, q); if (sid === 1) { let [cnt, r] = readUleb(b, q1); for (let i = 0; i < cnt; i++) { let [fi, r1] = readUleb(b, r); let [fl, r2] = readUleb(b, r1); names.set(fi, Buffer.from(b.subarray(r2, r2 + fl)).toString('utf8')); r = r2 + fl; } } q = q1 + ssz; } } }\n"
+       "    p = end;\n"
+       "  }\n"
+       "  return { bodies, names };\n"
+       "}\n"
+       "function countBrTable(bytes) {\n"
+       "  let q = 0; let [lcnt, q0] = readUleb(bytes, q); q = q0; for (let i = 0; i < lcnt; i++) { let [, q1] = readUleb(bytes, q); q = q1 + 1; }\n"
+       "  let brt = 0;\n"
+       "  while (q < bytes.length) {\n"
+       "    const op = bytes[q++];\n"
+       "    if (op === 0x02 || op === 0x03 || op === 0x04 || op === 0x06) q++;\n"
+       "    else if (op === 0x07 || op === 0x08 || op === 0x0c || op === 0x0d || op === 0x10 || op === 0x12) [, q] = readUleb(bytes, q);\n"
+       "    else if (op === 0x0e) { brt++; let [n, q1] = readUleb(bytes, q); q = q1; for (let i = 0; i <= n; i++) [, q] = readUleb(bytes, q); }\n"
+       "    else if (op === 0x11 || op === 0x13) { [, q] = readUleb(bytes, q); [, q] = readUleb(bytes, q); }\n"
+       "    else if (op >= 0x20 && op <= 0x24) [, q] = readUleb(bytes, q);\n"
+       "    else if (op >= 0x28 && op <= 0x3e) { [, q] = readUleb(bytes, q); [, q] = readUleb(bytes, q); }\n"
+       "    else if (op === 0x3f || op === 0x40) q++;\n"
+       "    else if (op === 0x41 || op === 0x42) [, q] = readSleb(bytes, q);\n"
+       "    else if (op === 0x43) q += 4; else if (op === 0x44) q += 8;\n"
+       "    else if (op === 0xfc) { let [sub, q1] = readUleb(bytes, q); q = q1; if (sub === 10) q += 2; else if (sub === 11) q += 1; }\n"
+       "    else if (op === 0xfd) { let [sub, q1] = readUleb(bytes, q); q = q1; if (sub <= 11 || (sub >= 84 && sub <= 91)) { [, q] = readUleb(bytes, q); [, q] = readUleb(bytes, q); } else if (sub === 12 || sub === 13) q += 16; else if (sub >= 21 && sub <= 34) q += 1; }\n"
+       "  }\n"
+       "  return brt;\n"
+       "}\n"
+       "function totalBrTable(path) { return parseWasm(path).bodies.reduce((s, f) => s + countBrTable(f.bytes), 0); }\n"
+       "// 1. Structured CFG + irreducible CFG fallback selftest fixture\n"
+       "const scfgMeta = parseWasm(scfgW);\n"
+       "assert.equal(countBrTable(scfgMeta.bodies[0].bytes), 0, 'nested2 must emit zero br_table');\n"
+       "assert.ok(countBrTable(scfgMeta.bodies[1].bytes) >= 1, 'irred must fall back to br_table');\n"
+       "assert.equal(countBrTable(scfgMeta.bodies[2].bytes), 0, 'phi_swap must emit zero br_table');\n"
+       "const scfgInst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(scfgW)), {});\n"
+       "assert.equal(scfgInst.exports.nested2(10n, 8n), 45n * 28n);\n"
+       "assert.equal(scfgInst.exports.nested2(0n, 5n), 0n);\n"
+       "assert.equal(scfgInst.exports.irred(1, 5n), 1n + 10n + 3n + 10n + 3n + 10n);\n"
+       "assert.equal(scfgInst.exports.irred(0, 4n), 2n + 3n + 10n + 3n + 10n);\n"
+       "assert.equal(scfgInst.exports.phi_swap(10n, 0n, 1n), 55n);\n"
+       "// 2. Verify zero br_table across all compiled reducible libraries and bench_kernels\n"
+       "for (const p of [libDef, libNoTc, libNoEh, libCmp, libNoSimd, vecOnlyW, strSpecW, bkW]) {\n"
+       "  assert.equal(totalBrTable(p), 0, `expected zero br_table in ${p}`);\n"
+       "}\n"
+       "// 3. Run full behavioral + GC + OOB recovery matrix across all 5 build configs\n"
+       "function readErr(ex) {\n"
+       "  const p = ex.alien_last_error() >>> 0;\n"
+       "  if (p === 0) return '';\n"
+       "  const u8 = new Uint8Array(ex.memory.buffer);\n"
+       "  let e = p;\n"
+       "  while (e < u8.length && u8[e] !== 0) e++;\n"
+       "  return Buffer.from(u8.subarray(p, e)).toString('utf8');\n"
+       "}\n"
+       "for (const [tag, p, noEh] of [['default', libDef, false], ['no-tc', libNoTc, false], ['no-eh', libNoEh, true], ['compact', libCmp, false], ['no-simd', libNoSimd, false]]) {\n"
+       "  const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p)), {});\n"
+       "  const ex = inst.exports;\n"
+       "  assert.equal(ex.alien_lib_init(), 0, `${tag} init`);\n"
+       "  assert.equal(ex.ex_diamond(-7n), 10n, `${tag} diamond -7`);\n"
+       "  assert.equal(ex.ex_diamond(4n), 9n, `${tag} diamond 4`);\n"
+       "  assert.equal(ex.ex_diamond(12n), 18n, `${tag} diamond 12`);\n"
+       "  assert.equal(ex.ex_fib(20n), 6765n, `${tag} fib 20`);\n"
+       "  let wantNested = 0n;\n"
+       "  for (let i = 0n; i < 12n; i++) for (let j = 0n; j < 9n; j++) wantNested += ((i + j) % 3n === 0n) ? (i * j) : (i + j);\n"
+       "  assert.equal(ex.ex_nested(12n, 9n), wantNested, `${tag} nested`);\n"
+       "  const n = 24n;\n"
+       "  let wantSum = 0;\n"
+       "  for (let i = 0; i < 24; i++) wantSum += (3 * i + 1) + 2.5;\n"
+       "  assert.equal(ex.ex_gc_fbip(n), wantSum, `${tag} gc-fbip`);\n"
+       "  assert.equal(ex.ex_shared_vec(), 5.0 + 9900.0, `${tag} shared-vec immutable`);\n"
+       "  assert.equal(ex.ex_neg_idx(-1n), 10.0, `${tag} neg-idx -1`);\n"
+       "  assert.equal(ex.ex_neg_idx(-4n), 1.0, `${tag} neg-idx -4`);\n"
+       "  assert.equal(ex.ex_arena_fbip(), 507.0, `${tag} arena-fbip outer untouched`);\n"
+       "  if (!noEh) {\n"
+       "    ex.ex_oob_read(99n);\n"
+       "    assert.ok(readErr(ex).length > 0, `${tag} oob read recorded error`);\n"
+       "    assert.equal(ex.ex_fib(10n), 55n, `${tag} instance reusable after oob`);\n"
+       "    ex.ex_neg_idx(-5n);\n"
+       "    assert.ok(readErr(ex).length > 0, `${tag} neg oob recorded error`);\n"
+       "    ex.ex_vsz_err(999999999n);\n"
+       "    assert.ok(readErr(ex).includes('33554432'), `${tag} vsz error mentions 33554432: ${readErr(ex)}`);\n"
+       "    assert.equal(ex.ex_fib(11n), 89n, `${tag} instance reusable after vsz error`);\n"
+       "  } else {\n"
+       "    let trapped = false;\n"
+       "    try { ex.ex_oob_read(99n); } catch (_e) { trapped = true; }\n"
+       "    assert.ok(trapped, 'no-eh oob must trap');\n"
+       "  }\n"
+       "}\n"
+       "// 4. Closed-world formatter/error diet checks\n"
+       "const vecNames = new Set(parseWasm(vecOnlyW).names.values());\n"
+       "for (const dead of ['rt_b_number_to_string', 'rt_w1n_fmt_big_digits', 'rt_ryu_emit_digits', 'rt_w1d_fmt_inner']) {\n"
+       "  assert.ok(!vecNames.has(dead), `vector-only wasm must not include ${dead}`);\n"
+       "}\n"
+       "const strNames = new Set(parseWasm(strSpecW).names.values());\n"
+       "for (const dead of ['rt_b_format_sexp', 'rt_w1d_fmt_inner', 'rt_w1d_fmt_sym', 'rt_ryu_emit_digits']) {\n"
+       "  assert.ok(!strNames.has(dead), `typed str wasm must not include ${dead}`);\n"
+       "}\n"
+       "const strInst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(strSpecW)), {});\n"
+       "assert.equal(Number(strInst.exports.main()), 0);\n"
+       "const u8s = new Uint8Array(strInst.exports.memory.buffer);\n"
+       "const outS = Buffer.from(u8s.subarray(strInst.exports.alien_out_ptr(), strInst.exports.alien_out_ptr() + strInst.exports.alien_out_len())).toString('utf8');\n"
+       "assert.equal(outS, 'item:42\\n');\n"
+       "console.log('ok');\n"))
+
+;; Run the full structured-CFG, loop bounds-check, GC/OOB, and formatter-diet verification matrix.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((node-bin (p3w-find-bin "node"))
+         (bun-bin (p3w-find-bin "bun"))
+         (dir (p3w-trim (p3w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p3-wasm.XXXXXX"))))
+         (scfg-w (cat dir "/scfg.wasm"))
+         (lib-aln (cat dir "/lib.aln"))
+         (vec-aln (cat dir "/veconly.aln"))
+         (str-aln (cat dir "/strspec.aln"))
+         (lib-def (cat dir "/lib_def.wasm"))
+         (lib-notc (cat dir "/lib_notc.wasm"))
+         (lib-noeh (cat dir "/lib_noeh.wasm"))
+         (lib-cmp (cat dir "/lib_cmp.wasm"))
+         (lib-nosimd (cat dir "/lib_nosimd.wasm"))
+         (vec-w (cat dir "/veconly.wasm"))
+         (str-w (cat dir "/strspec.wasm"))
+         (bk-w (cat dir "/bk.wasm"))
+         (js-p (cat dir "/check.mjs")))
+    (if (= (len node-bin) 0)
+      (progn (print "[SKIP] p3_wasm_cfg_loop_test: node not found") 0)
+      (progn
+        (write-file lib-aln (p3w-lib-src))
+        (write-file vec-aln (p3w-veconly-src))
+        (write-file str-aln (p3w-strspec-src))
+        (write-file js-p (p3w-js-harness))
+        (p3w-exec-ok "scfg-fixture" (list "./build/alien-compiler" "--call" "xa-be-wasm-scfg-selftest-cli" "--" scfg-w))
+        (p3w-exec-ok "lib-def" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--gc-size" "65536"
+                                     "--wasm-min-pages" "16" "--file" lib-aln "--out-obj" lib-def))
+        (p3w-exec-ok "lib-notc" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--gc-size" "65536"
+                                      "--wasm-no-tail-call" "--file" lib-aln "--out-obj" lib-notc))
+        (p3w-exec-ok "lib-noeh" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--gc-size" "65536"
+                                      "--wasm-no-eh" "--file" lib-aln "--out-obj" lib-noeh))
+        (p3w-exec-ok "lib-cmp" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--gc-size" "65536"
+                                     "--wasm-compact" "--wasm-strip" "--file" lib-aln "--out-obj" lib-cmp))
+        (p3w-exec-ok "lib-nosimd" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--gc-size" "65536"
+                                        "--wasm-no-simd" "--file" lib-aln "--out-obj" lib-nosimd))
+        (p3w-exec-ok "veconly" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--wasm-compact"
+                                     "--file" vec-aln "--out-obj" vec-w))
+        (p3w-exec-ok "strspec" (list "./build/alien" "--target" "wasm32-web" "-O2" "--wasm-compact"
+                                     "--file" str-aln "--out-obj" str-w))
+        (p3w-exec-ok "bench-kernels" (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--strict-types"
+                                           "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "16" "--wasm-max-pages" "512"
+                                           "--lib-dir" "lib" "--file" "bench/games/bench_kernels_wasm.aln" "--out-obj" bk-w))
+        (let ((args (list js-p scfg-w lib-def lib-notc lib-noeh lib-cmp lib-nosimd vec-w str-w bk-w)))
+          (let ((out-n (p3w-trim (p3w-exec-ok "node-check" (cons node-bin args)))))
+            (if (not (equal out-n "ok")) (error (cat "node check failed: " out-n)))
+            (print "[PASS] node: structured CFG, irreducible fallback, GC/OOB/arena/shared-vec, flags, formatter diet"))
+          (if (> (len bun-bin) 0)
+            (let ((out-b (p3w-trim (p3w-exec-ok "bun-check" (cons bun-bin args)))))
+              (if (not (equal out-b "ok")) (error (cat "bun check failed: " out-b)))
+              (print "[PASS] bun: structured CFG, irreducible fallback, GC/OOB/arena/shared-vec, flags, formatter diet"))
+            (print "[SKIP] bun: bun not found")))
+        (p3w-exec-ok "rm-tmp" (list "rm" "-rf" dir))
+        (print "p3_wasm_cfg_loop_test: ALL PASS")
+        0))))

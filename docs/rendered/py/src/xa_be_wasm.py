@@ -1031,9 +1031,13 @@ def xa_be_wasm_vty(name, valtbl):
     else:
         return xa_be_wasm_tyname(nth(1, e))
 
-# Test whether a value name is GC-traced (AIR type val).
+# Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
 def xa_be_wasm_val_p(name, valtbl):
-    return al_equal(xa_be_wasm_vty(name, valtbl), "val")
+    e = (None if (valtbl is None) else valtbl.get(name))
+    return (
+        al_equal(("val" if (e is None) else xa_be_wasm_tyname(nth(1, e))), "val") and
+        al_bool((not (pairp(e) and al_truthy(xa_air_v_has_fact_p(nth(2, e), "fix")))))
+    )
 
 # Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
 def xa_be_wasm_rt_nogc_p(nm):
@@ -1386,12 +1390,17 @@ def xa_be_wasm_across_all(blks, infos, livein, i, n, valtbl, ng, acc):
         insts = xa_air_blk_insts(b)
         return xa_be_wasm_across_all(blks, infos, livein, al_wrap((i + 1)), n, valtbl, ng, xa_be_wasm_across_blk(insts, al_wrap((xa_air_v_ninsts(insts) - 1)), live, valtbl, i, ng, acc))
 
-# Count how many safepoints each val name crosses across the `across` map.
-def xa_be_wasm_across_counts(keys, across, m):
+# Count how many non-cold safepoints each val name crosses across the `across` map.
+def xa_be_wasm_across_counts(keys, across, blks, m):
     if (keys is None):
         return m
     else:
-        return xa_be_wasm_across_counts(tail(keys), across, xa_be_wasm_kconst_count(across.get(head(keys)), m))
+        b = (None if (blks is None) else xa_air_v_blk_at(blks, al_div(head(keys), 100000)))
+        return xa_be_wasm_across_counts(tail(keys), across, blks, (
+            m
+            if ((not (b is None)) and al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "cold")))
+            else xa_be_wasm_kconst_count(across.get(head(keys)), m)
+        ))
 
 # Count how many distinct val names map to each shadow slot index in `slots`.
 def xa_be_wasm_slot_mult(ks, slots, m):
@@ -1419,12 +1428,12 @@ def xa_be_wasm_slot_res_loop(names, slots, mult, acnt, uses, m):
         ))
 
 # Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
-def xa_be_wasm_slot_res_map(slots, across, uses):
+def xa_be_wasm_slot_res_map(slots, across, uses, blks):
     ks = map_keys(slots)
     if (ks is None):
         return {}
     else:
-        return xa_be_wasm_slot_res_loop(ks, slots, xa_be_wasm_slot_mult(ks, slots, {}), xa_be_wasm_across_counts(map_keys(across), across, {}), uses, {})
+        return xa_be_wasm_slot_res_loop(ks, slots, xa_be_wasm_slot_mult(ks, slots, {}), xa_be_wasm_across_counts(map_keys(across), across, blks, {}), uses, {})
 
 # Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
 def xa_be_wasm_assign_slots(keys, across, m, k):
@@ -1522,10 +1531,12 @@ def xa_be_wasm_kconst_insts(insts, i, n, lvt, dm, uses, m):
     else:
         ins = xa_air_v_inst_at(insts, i)
         ds = xa_air_inst_dsts(ins)
-        hc = (al_equal(str(xa_air_inst_op(ins)), "h.const") and (pairp(ds) and al_bool((tail(ds) is None))))
+        onm = str(xa_air_inst_op(ins))
+        hc = (al_equal(onm, "h.const") and (pairp(ds) and al_bool((tail(ds) is None))))
+        fw = (al_equal(onm, "l.fix.word") and (pairp(ds) and al_bool((tail(ds) is None))))
         op = (head(xa_air_inst_args(ins)) if al_truthy(hc) else None)
         w = (xa_be_wasm_kconst_word(op) if al_truthy(hc) else None)
-        nm = (xa_air_v_dst_name(head(ds)) if al_truthy(hc) else None)
+        nm = (xa_air_v_dst_name(head(ds)) if (al_truthy(hc) or al_truthy(fw)) else None)
         k = (0 if (nm is None) else (lambda c: (0 if (c is None) else c))(uses.get(nm)))
         rm = (
             map_put(head(m), nm, w)
@@ -1534,7 +1545,8 @@ def xa_be_wasm_kconst_insts(insts, i, n, lvt, dm, uses, m):
         )
         np = (
             map_put(tail(m), nm, True)
-            if (al_truthy(hc) and ((not (w is None)) or al_truthy(xa_be_wasm_static_const_p(op, dm))))
+            if (al_truthy(fw) or
+                (al_truthy(hc) and ((not (w is None)) or al_truthy(xa_be_wasm_static_const_p(op, dm)))))
             else tail(m)
         )
         return xa_be_wasm_kconst_insts(insts, al_wrap((i + 1)), n, lvt, dm, uses, cons(rm, np))
@@ -4059,7 +4071,7 @@ def xa_be_wasm_opt_fixture_bytes():
                     sym("funcs"),
                     [
                         xa_be_wasm_opt_fixture_fn(nth(0, fs), 0, 0, None),
-                        xa_be_wasm_opt_fixture_fn(nth(1, fs), 1, 5, [0, 2]),
+                        xa_be_wasm_opt_fixture_fn(nth(1, fs), 1, 5, None),
                         xa_be_wasm_opt_fixture_fn(nth(2, fs), 2, 1, None)
                     ]
                 ),

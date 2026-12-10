@@ -1086,25 +1086,30 @@ export function xaBeWasmEmitCallCore(nm: unknown, cargs: unknown, fx: unknown, m
   }
 }
 
-/** Lower call / call.u / call.rt: spill live vals, call, receive results, reload. */
+/** Lower call / call.u / call.rt: inline hot writable/nursery probes when eligible, else spill, call, receive, reload. */
 export function xaBeWasmEmitCall(ins: unknown, bi: unknown, ii: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
-  const args = xaAirInstArgs(ins);
-  const nm = xaAirVCalleeName(args);
-  const sp = xaBeWasmSafepointP(ins, (mc.get("nogc") ?? null));
-  const xs = (al_truthy(sp) ? xaBeWasmAcross(bi, ii, fx) : null);
-  const a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc);
-  const cr = xaBeWasmEmitCallCore(nm, tail(args), fx, mc, a0);
-  const info = nth(3n, cr);
-  const ds = xaAirInstDsts(ins);
-  const a1 = (
-    al_truthy(nth(4n, info))
-      ? (() => {
-        const p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null);
-        return xaBeWasmNativePad(tail(p), xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(head(p), fx, nth(0n, cr)));
-      })()
-      : xaBeWasmRecv(ds, nth(2n, cr), xaBeWasmInfoNres(info), fx, nth(0n, cr))
-  );
-  return cons(xaBeWasmReload(xs, fx, a1), nth(1n, cr));
+  const inl = xaBeWasmEmitCallInline(ins, bi, fx, mc, acc);
+  if ((!(inl === null))) {
+    return inl;
+  } else {
+    const args = xaAirInstArgs(ins);
+    const nm = xaAirVCalleeName(args);
+    const sp = xaBeWasmSafepointP(ins, (mc.get("nogc") ?? null));
+    const xs = (al_truthy(sp) ? xaBeWasmAcross(bi, ii, fx) : null);
+    const a0 = xaBeWasmSpill(xaBeWasmUnsynced(bi, ii, xs, fx), fx, acc);
+    const cr = xaBeWasmEmitCallCore(nm, tail(args), fx, mc, a0);
+    const info = nth(3n, cr);
+    const ds = xaAirInstDsts(ins);
+    const a1 = (
+      al_truthy(nth(4n, info))
+        ? (() => {
+          const p = xaBeWasmNativePops(xaBeWasmInfoRvts(info), ds, null);
+          return xaBeWasmNativePad(tail(p), xaBeWasmInfoNres(info), fx, xaBeWasmNativeRecv(head(p), fx, nth(0n, cr)));
+        })()
+        : xaBeWasmRecv(ds, nth(2n, cr), xaBeWasmInfoNres(info), fx, nth(0n, cr))
+    );
+    return cons(xaBeWasmReload(xs, fx, a1), nth(1n, cr));
+  }
 }
 
 /** Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args. */
@@ -2215,10 +2220,16 @@ export function xaBeWasmEmitUnary(ins: unknown, op: unknown, fx: unknown, mc: un
       (() => {
         const svt = xaBeWasmVt(sty);
         const dvt = xaBeWasmVt(dt);
-        const r = xaBeWasmOp(src, svt, null, fx, mc, acc);
-        const a1 = (((svt === 125n) && (dvt === 126n)) ? cons(172n, cons(188n, head(r))) : (((svt === 126n) && (dvt === 125n)) ? cons(190n, cons(167n, head(r))) : xaBeWasmConv(svt, dvt, head(r))));
-        const a2 = (((dvt === 126n) && al_equal(dt, "i32") && (!(svt === 125n))) ? cons(196n, a1) : a1);
-        return cons(xaBeWasmSet(dn, dvt, fx, a2), tail(r));
+        if ((al_eq(xaAirVOpTag(src), sym("imm-i")) && (dvt === 124n))) {
+          return cons(xaBeWasmSet(dn, 124n, fx, xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc)), mc);
+        } else if ((al_eq(xaAirVOpTag(src), sym("imm-i")) && (dvt === 125n))) {
+          return cons(xaBeWasmSet(dn, 125n, fx, xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc)), mc);
+        } else {
+          const r = xaBeWasmOp(src, svt, null, fx, mc, acc);
+          const a1 = (((svt === 125n) && (dvt === 126n)) ? cons(172n, cons(188n, head(r))) : (((svt === 126n) && (dvt === 125n)) ? cons(190n, cons(167n, head(r))) : xaBeWasmConv(svt, dvt, head(r))));
+          const a2 = (((dvt === 126n) && al_equal(dt, "i32") && (!(svt === 125n))) ? cons(196n, a1) : a1);
+          return cons(xaBeWasmSet(dn, dvt, fx, a2), tail(r));
+        }
       })()
     ),
     "l.not"(
@@ -2471,10 +2482,10 @@ export function xaBeWasmLowerInst(ins: unknown, bi: unknown, ii: unknown, fx: un
         return cons(xaBeWasmSet(d0, 126n, fx, cons(131n, xaObjWasmI64Const(-8n, head(r)))), tail(r));
       })()
     ),
-    ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoad(ins, fx, mc, acc)),
-    ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStore(ins, fx, mc, acc)),
-    "l.loadx"(xaBeWasmEmitLoadx(ins, fx, mc, acc)),
-    "l.storex"(xaBeWasmEmitStorex(ins, fx, mc, acc)),
+    ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xaBeWasmEmitLoadOpt(ins, bi, ii, fx, mc, acc)),
+    ("l.store"("l.store.rel", "l.store.sc"))(xaBeWasmEmitStoreOpt(ins, bi, ii, fx, mc, acc)),
+    "l.loadx"(xaBeWasmEmitLoadxOpt(ins, bi, fx, mc, acc)),
+    "l.storex"(xaBeWasmEmitStorexOpt(ins, bi, fx, mc, acc)),
     "l.store.wb"(xaBeWasmEmitStoreWb(ins, fx, mc, acc)),
     "l.alloc"(xaBeWasmEmitAlloc(ins, bi, ii, fx, mc, acc)),
     "l.alloc.fill"(xaBeWasmEmitAllocFill(ins, bi, ii, fx, mc, acc)),
@@ -2845,13 +2856,18 @@ export function xaBeWasmLabelLevel(fx: unknown, b: unknown): unknown {
   return ((fx.get("label-levels") ?? null).get(b) ?? null);
 }
 
-/** Translate a forward edge into its Wasm label depth, failing closed on an unlabelled target. */
+/** Translate a forward edge into its Wasm label depth, using `lstack` under structured CFG or failing closed. */
 export function xaBeWasmFwdDepth(bi: unknown, j: unknown, d: unknown, fx: unknown): unknown {
-  const level = xaBeWasmLabelLevel(fx, j);
-  if ((level <= xaBeWasmLabelLevel(fx, al_wrap((j - 1n))))) {
-    throw new Error("xa-be-wasm: missing forward branch label");
+  const ls = (fx.get("lstack") ?? null);
+  if ((!(ls === null))) {
+    return xaBeWasmScfgDepth(sym("blk"), j, d, ls);
   } else {
-    return al_wrap((al_wrap((al_wrap((level - xaBeWasmLabelLevel(fx, bi))) - 1n)) + d));
+    const level = xaBeWasmLabelLevel(fx, j);
+    if ((level <= xaBeWasmLabelLevel(fx, al_wrap((j - 1n))))) {
+      throw new Error("xa-be-wasm: missing forward branch label");
+    } else {
+      return al_wrap((al_wrap((al_wrap((level - xaBeWasmLabelLevel(fx, bi))) - 1n)) + d));
+    }
   }
 }
 
@@ -2873,16 +2889,21 @@ export function xaBeWasmEdge(bref: unknown, bi: unknown, d: unknown, fx: unknown
   );
 }
 
-/** Jump back to the Wasm loop. A loop targeting only the entry block does not need a PC local. */
+/** Jump back to the enclosing Wasm loop directly under structured CFG, or via `$tpc` dispatch for irreducible CFGs. */
 export function xaBeWasmBackEdge(bi: unknown, j: unknown, d: unknown, fx: unknown, acc: unknown): unknown {
-  const route = (fx.get("dispatch") ?? null);
-  const a1 = (
-    (route === null)
-      ? acc
-      : xaObjWasmLocalSet((fx.get("tpc") ?? null), xaObjWasmI32Const((route.get(j) ?? null), acc))
-  );
-  const depth = al_wrap(((fx.get("nlabels") ?? null) - xaBeWasmLabelLevel(fx, bi)));
-  return xaObjWasmBr(al_wrap((depth + d)), a1);
+  const ls = (fx.get("lstack") ?? null);
+  if ((!(ls === null))) {
+    return xaObjWasmBr(xaBeWasmScfgDepth(sym("loop"), j, d, ls), acc);
+  } else {
+    const route = (fx.get("dispatch") ?? null);
+    const a1 = (
+      (route === null)
+        ? acc
+        : xaObjWasmLocalSet((fx.get("tpc") ?? null), xaObjWasmI32Const((route.get(j) ?? null), acc))
+    );
+    const depth = al_wrap(((fx.get("nlabels") ?? null) - xaBeWasmLabelLevel(fx, bi)));
+    return xaObjWasmBr(al_wrap((depth + d)), a1);
+  }
 }
 
 /** Push edge arguments converted to the target parameters' valtypes. */
@@ -2920,17 +2941,26 @@ export function xaBeWasmEdgePop(rparams: unknown, fx: unknown, acc: unknown): un
   }
 }
 
-/** A no-argument forward edge that skips a block can branch on the i32 condition without an `if`. */
+/** A no-argument forward non-fallthrough edge (or structured back-edge) can branch on i32 directly via `br_if`. */
 export function xaBeWasmBrifP(bref: unknown, bi: unknown, fx: unknown): unknown {
+  const j = xaBeWasmEdgeIdx(bref, fx);
   return (
     al_bool((xaAirVOpArg2(bref) === null)) &&
-    al_bool((xaBeWasmEdgeIdx(bref, fx) > al_wrap((bi + 1n))))
+    (
+      al_bool((j > al_wrap((bi + 1n)))) ||
+      (al_bool((!((fx.get("lstack") ?? null) === null))) && al_bool((j <= bi)))
+    )
   );
 }
 
-/** Emit `br_if` to the compact label of a forward no-argument edge. */
+/** Emit `br_if` to the compact label of a no-argument forward edge or structured loop header. */
 export function xaBeWasmBrif(bref: unknown, bi: unknown, d: unknown, fx: unknown, acc: unknown): unknown {
-  return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, xaBeWasmEdgeIdx(bref, fx), d, fx), acc);
+  const j = xaBeWasmEdgeIdx(bref, fx);
+  if ((j <= bi)) {
+    return xaObjWasmBrIf(xaBeWasmScfgDepth(sym("loop"), j, d, (fx.get("lstack") ?? null)), acc);
+  } else {
+    return xaObjWasmBrIf(xaBeWasmFwdDepth(bi, j, d, fx), acc);
+  }
 }
 
 /** An edge to the next emitted block can fall through after assigning its arguments. */
@@ -3734,9 +3764,13 @@ export function xaBeWasmFnHasHndP(blks: unknown, bi: unknown, nb: unknown): unkn
   }
 }
 
-/** Build the function context map (locals, liveness, slots, frame layout) for an AIR function. */
+/** Build the function context map (locals, liveness, slots, frame layout, structured CFG, bounds plan) for an AIR fn. */
 export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknown, mc: unknown): unknown {
-  const blks = xaAirFnBlocks(fn);
+  const blks0 = xaAirFnBlocks(fn);
+  const nb0 = xaAirVNblks(blks0);
+  const hasHnd = xaBeWasmFnHasHndP(blks0, 0n, nb0);
+  const scfg = xaBeWasmScfgPlan(blks0, nb0, hasHnd);
+  const blks = ((scfg === null) ? blks0 : nth(0n, scfg));
   const nb = xaAirVNblks(blks);
   const valtbl = xaAirFnValtbl(fn);
   const fps = xaAirFnParams(fn);
@@ -3751,23 +3785,36 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const lvtbl = ((al_len(tail(kcs)) === 0n) ? valtbl : xaBeWasmKconstValtbl(mapKeys(tail(kcs)), valtbl));
   const cfg = xaBeWasmCfgInfo(blks, lvtbl);
   const infos = nth(2n, cfg);
-  const nloops = xaBeWasmNloops(blks, infos, nth(1n, cfg), nb);
-  const layout = xaBeWasmLabelMarks(blks, infos, tail(nloops), 0n, nb, cons(new Map(), new Map()));
-  const levels = xaBeWasmLabelLevels(head(layout), 0n, nb, 0n, new Map());
+  const nloops = ((scfg === null) ? xaBeWasmNloops(blks, infos, nth(1n, cfg), nb) : cons(new Map(), new Map()));
+  const layout = (
+    (scfg === null)
+      ? xaBeWasmLabelMarks(blks, infos, tail(nloops), 0n, nb, cons(new Map(), new Map()))
+      : cons(nth(2n, scfg), new Map())
+  );
+  const levels = ((scfg === null) ? xaBeWasmLabelLevels(head(layout), 0n, nb, 0n, new Map()) : new Map());
   const back = tail(layout);
-  const entryOnly = al_eq(al_len(back), (((back.get(0n) ?? null) === null) ? 0n : 1n));
+  const entryOnly = (
+    al_bool((!(scfg === null))) ||
+    al_eq(al_len(back), (((back.get(0n) ?? null) === null) ? 0n : 1n))
+  );
   const dispatch = (al_truthy(entryOnly) ? null : xaBeWasmDispatchPlan(back, levels, 0n, nb, 0n, new Map(), null));
   const livein = xaBeWasmLiveFix(infos, new Map(), nb);
   const across = xaBeWasmAcrossAll(blks, infos, livein, 0n, nb, lvtbl, (mc.get("nogc") ?? null), new Map());
   const sl = xaBeWasmAssignSlots(mapKeys(across), across, new Map(), 0n);
-  const srm = xaBeWasmSlotResMap(head(sl), across, uses);
+  const srm = xaBeWasmSlotResMap(head(sl), across, uses, blks);
   const vpair = xaBeWasmVpairPlan(blks, nb, nth(1n, al), valtbl, uses, srm, head(sl));
+  const mchk = xaBeWasmMchkPlan(blks, infos, nb, scfg, (mc.get("nogc") ?? null), valtbl);
+  const ilb = ((scfg === null) ? null : nth(4n, scfg));
+  const useTlim8 = (
+    al_bool((!(al_truthy(xaBeWasmO(mc, "compact"))))) &&
+    (al_bool((!al_truthy(rtP))) && (al_bool((!(ilb === null))) && al_bool((al_len(ilb) > 0n))))
+  );
   const bparams = xaBeWasmBparams(blks, 0n, nb, new Map());
   const k = tail(sl);
   const scan = xaBeWasmScanFn(blks, 0n, nb, mc, 0n, 0n, new Map(), null, null);
   const s = nth(0n, scan);
   const r = nth(1n, scan);
-  const temps = [126n, 126n, 126n, 124n, 124n, 125n, 125n, 127n, 127n, 127n, 127n, 127n, 126n];
+  const temps = [126n, 126n, 126n, 124n, 124n, 125n, 125n, 127n, 127n, 127n, 127n, 127n, 126n, 126n];
   const nat = (
     al_truthy(nth(4n, scan))
       ? xaBeWasmNativeReserve(al_wrap((np + al_wrap((xaListLen(temps) + xaListLen(nth(3n, al)))))))
@@ -3788,44 +3835,50 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
   const __th_7 = xaBeWasmMput("dead-add16", tail(vpair), __th_6);
   const __th_8 = xaBeWasmMput("nloop-hdr", head(nloops), __th_7);
   const __th_9 = xaBeWasmMput("nloop-body", tail(nloops), __th_8);
-  const __th_10 = xaBeWasmMput("lvtbl", lvtbl, __th_9);
-  const __th_11 = xaBeWasmMput("loc", nth(0n, al), __th_10);
-  const __th_12 = xaBeWasmMput("lvt", nth(1n, al), __th_11);
-  const __th_13 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3n, al)), __th_12);
-  const __th_14 = xaBeWasmMput("ta", next, __th_13);
-  const __th_15 = xaBeWasmMput("tb", al_wrap((next + 1n)), __th_14);
-  const __th_16 = xaBeWasmMput("tc", al_wrap((next + 2n)), __th_15);
-  const __th_17 = xaBeWasmMput("tf", al_wrap((next + 3n)), __th_16);
-  const __th_18 = xaBeWasmMput("tf2", al_wrap((next + 4n)), __th_17);
-  const __th_19 = xaBeWasmMput("tg", al_wrap((next + 5n)), __th_18);
-  const __th_20 = xaBeWasmMput("tg2", al_wrap((next + 6n)), __th_19);
-  const __th_21 = xaBeWasmMput("ti", al_wrap((next + 7n)), __th_20);
-  const __th_22 = xaBeWasmMput("ti2", al_wrap((next + 8n)), __th_21);
-  const __th_23 = xaBeWasmMput("tpc", al_wrap((next + 9n)), __th_22);
-  const __th_24 = xaBeWasmMput("tsb", al_wrap((next + 10n)), __th_23);
-  const __th_25 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_24);
-  const __th_26 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_25);
-  const __th_27 = xaBeWasmMput("slots", head(sl), __th_26);
-  const __th_28 = xaBeWasmMput("slot-res", srm, __th_27);
-  const __th_29 = xaBeWasmMput("K", k, __th_28);
-  const __th_30 = xaBeWasmMput("S", s, __th_29);
-  const __th_31 = xaBeWasmMput("N", al_wrap((k + s)), __th_30);
-  const __th_32 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_31);
-  const __th_33 = xaBeWasmMput("alloca", nth(2n, scan), __th_32);
-  const __th_34 = xaBeWasmMput("framed", framed, __th_33);
-  const __th_35 = xaBeWasmMput("has-hnd", xaBeWasmFnHasHndP(blks, 0n, nb), __th_34);
-  const __th_36 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_35);
-  const __th_37 = xaBeWasmMput("across", across, __th_36);
-  const __th_38 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_37);
-  const __th_39 = xaBeWasmMput("bidx", nth(1n, cfg), __th_38);
-  const __th_40 = xaBeWasmMput("bparams", bparams, __th_39);
-  const __th_41 = xaBeWasmMput("nb", nb, __th_40);
-  const __th_42 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_41);
-  const __th_43 = xaBeWasmMput("dispatch", head(dispatch), __th_42);
-  const __th_44 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_43);
-  const __th_45 = xaBeWasmMput("label-levels", levels, __th_44);
-  const __th_46 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_45);
-  const __th_47 = xaBeWasmMput(
+  const __th_10 = xaBeWasmMput("scfg", scfg, __th_9);
+  const __th_11 = xaBeWasmMput("in-loop-blks", ilb, __th_10);
+  const __th_12 = xaBeWasmMput("use-tlim8", useTlim8, __th_11);
+  const __th_13 = xaBeWasmMput("mchk-skip", head(mchk), __th_12);
+  const __th_14 = xaBeWasmMput("mchk-span", tail(mchk), __th_13);
+  const __th_15 = xaBeWasmMput("lvtbl", lvtbl, __th_14);
+  const __th_16 = xaBeWasmMput("loc", nth(0n, al), __th_15);
+  const __th_17 = xaBeWasmMput("lvt", nth(1n, al), __th_16);
+  const __th_18 = xaBeWasmMput("ltypes", xaBeWasmRevcat(temps, nth(3n, al)), __th_17);
+  const __th_19 = xaBeWasmMput("ta", next, __th_18);
+  const __th_20 = xaBeWasmMput("tb", al_wrap((next + 1n)), __th_19);
+  const __th_21 = xaBeWasmMput("tc", al_wrap((next + 2n)), __th_20);
+  const __th_22 = xaBeWasmMput("tf", al_wrap((next + 3n)), __th_21);
+  const __th_23 = xaBeWasmMput("tf2", al_wrap((next + 4n)), __th_22);
+  const __th_24 = xaBeWasmMput("tg", al_wrap((next + 5n)), __th_23);
+  const __th_25 = xaBeWasmMput("tg2", al_wrap((next + 6n)), __th_24);
+  const __th_26 = xaBeWasmMput("ti", al_wrap((next + 7n)), __th_25);
+  const __th_27 = xaBeWasmMput("ti2", al_wrap((next + 8n)), __th_26);
+  const __th_28 = xaBeWasmMput("tpc", al_wrap((next + 9n)), __th_27);
+  const __th_29 = xaBeWasmMput("tsb", al_wrap((next + 10n)), __th_28);
+  const __th_30 = xaBeWasmMput("tlow", al_wrap((next + 11n)), __th_29);
+  const __th_31 = xaBeWasmMput("tprev", al_wrap((next + 12n)), __th_30);
+  const __th_32 = xaBeWasmMput("tlim8", al_wrap((next + 13n)), __th_31);
+  const __th_33 = xaBeWasmMput("slots", head(sl), __th_32);
+  const __th_34 = xaBeWasmMput("slot-res", srm, __th_33);
+  const __th_35 = xaBeWasmMput("K", k, __th_34);
+  const __th_36 = xaBeWasmMput("S", s, __th_35);
+  const __th_37 = xaBeWasmMput("N", al_wrap((k + s)), __th_36);
+  const __th_38 = xaBeWasmMput("R", al_wrap((xaBeWasmAlign(r, 16n) + nat)), __th_37);
+  const __th_39 = xaBeWasmMput("alloca", nth(2n, scan), __th_38);
+  const __th_40 = xaBeWasmMput("framed", framed, __th_39);
+  const __th_41 = xaBeWasmMput("has-hnd", hasHnd, __th_40);
+  const __th_42 = xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_41);
+  const __th_43 = xaBeWasmMput("across", across, __th_42);
+  const __th_44 = xaBeWasmMput("ssync", xaBeWasmSsyncSkip(blks, infos, nb, across, bparams), __th_43);
+  const __th_45 = xaBeWasmMput("bidx", nth(1n, cfg), __th_44);
+  const __th_46 = xaBeWasmMput("bparams", bparams, __th_45);
+  const __th_47 = xaBeWasmMput("nb", nb, __th_46);
+  const __th_48 = xaBeWasmMput("back", al_bool((al_len(back) > 0n)), __th_47);
+  const __th_49 = xaBeWasmMput("dispatch", head(dispatch), __th_48);
+  const __th_50 = xaBeWasmMput("dispatch-depths", tail(dispatch), __th_49);
+  const __th_51 = xaBeWasmMput("label-levels", levels, __th_50);
+  const __th_52 = xaBeWasmMput("nlabels", al_len(head(layout)), __th_51);
+  const __th_53 = xaBeWasmMput(
     "res",
     (() => {
       const info = (((mc.get("fns") ?? null) === null) ? null : xaBeWasmFnInfo(xaAirFnName(fn), mc));
@@ -3835,12 +3888,12 @@ export function xaBeWasmMkFx(fn: unknown, dm: unknown, flm: unknown, rtP: unknow
         return xaBeWasmInfoRvts(info);
       }
     })(),
-    __th_46
+    __th_52
   );
-  const __th_48 = xaBeWasmMput("rets", rets, __th_47);
-  const __th_49 = xaBeWasmMput("dm", dm, __th_48);
-  const __th_50 = xaBeWasmMput("flm", flm, __th_49);
-  return xaBeWasmMput("rt-p", rtP, __th_50);
+  const __th_54 = xaBeWasmMput("rets", rets, __th_53);
+  const __th_55 = xaBeWasmMput("dm", dm, __th_54);
+  const __th_56 = xaBeWasmMput("flm", flm, __th_55);
+  return xaBeWasmMput("rt-p", rtP, __th_56);
 }
 
 /** Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`. */
@@ -3876,7 +3929,13 @@ export function xaBeWasmEmitInsts(insts: unknown, i: unknown, n: unknown, bi: un
       return xaBeWasmEmitInsts(insts, al_wrap((i + 2n)), n, bi, fx, tail(r), head(r));
     } else {
       const r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc);
-      return xaBeWasmEmitInsts(insts, al_wrap((i + 1n)), n, bi, fx, tail(r), head(r));
+      const a1 = (
+        (al_truthy((fx.get("use-tlim8") ?? null)) &&
+          al_truthy(xaBeWasmMayGrowP(ins, (tail(r).get("nogc") ?? null))))
+          ? xaObjWasmLocalSet((fx.get("tlim8") ?? null), xaObjWasmGlobalGet(xaBeWasmGLim(8n), head(r)))
+          : head(r)
+      );
+      return xaBeWasmEmitInsts(insts, al_wrap((i + 1n)), n, bi, fx, tail(r), a1);
     }
   }
 }
@@ -3996,15 +4055,19 @@ export function xaBeWasmInitSlotParams(fn: unknown, fx: unknown, acc: unknown): 
   }
 }
 
-/** Emit the whole function body (prologue + structured CFG), returning (body-rev . mc). */
+/** Emit the whole function body (prologue + structured reducible CFG or fallback dispatcher), returning (body-rev . mc). */
 export function xaBeWasmEmitBody(fn: unknown, fx: unknown, mc: unknown): unknown {
-  const blks = xaAirFnBlocks(fn);
-  const a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null)));
-  const back = (fx.get("back") ?? null);
-  const a1 = xaBeWasmOpenBlocks((fx.get("nlabels") ?? null), (al_truthy(back) ? xaObjWasmLoop(64n, a0) : a0));
-  const r = xaBeWasmEmitBlks(blks, 0n, (fx.get("nb") ?? null), fx, mc, xaBeWasmEmitDispatch(fx, a1));
-  const a2 = (al_truthy(back) ? xaObjWasmEnd(head(r)) : head(r));
-  return cons(xaObjWasmUnreachable(a2), tail(r));
+  if ((!((fx.get("scfg") ?? null) === null))) {
+    return xaBeWasmScfgEmitBody(fn, fx, mc);
+  } else {
+    const blks = xaAirFnBlocks(fn);
+    const a0 = xaBeWasmInitSlotParams(fn, fx, xaBeWasmPro(fx, mc, xaBeWasmAllocPro(xaAirFnName(fn), mc, null)));
+    const back = (fx.get("back") ?? null);
+    const a1 = xaBeWasmOpenBlocks((fx.get("nlabels") ?? null), (al_truthy(back) ? xaObjWasmLoop(64n, a0) : a0));
+    const r = xaBeWasmEmitBlks(blks, 0n, (fx.get("nb") ?? null), fx, mc, xaBeWasmEmitDispatch(fx, a1));
+    const a2 = (al_truthy(back) ? xaObjWasmEnd(head(r)) : head(r));
+    return cons(xaObjWasmUnreachable(a2), tail(r));
+  }
 }
 
 /**
