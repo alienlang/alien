@@ -102,32 +102,36 @@
   ;; Returns (cons scheme-id canonical-url): 1=http, 2=https, 3=mailto (href only!), 4=safe-relative, 0=REJECTED.
   ;; Unconditionally rejects javascript:, vbscript:, data:, blob:, file:, canvas:, and SSRF hosts!
   (def v16-scheme-id ((raw str) (base-url str) (allow-mailto bool)) -> (pair i64 str)
-    (let* ((cl (strip-url-c0 raw)) (n (len cl)))
+    (let* ((cl (strip-url-c0 raw))
+           (n (len cl)))
       (if (or (fx= n 0) (fx> n 2048))
         (cons 0 "")
         (let ((cp (find-colon-before-slash cl 0 n)))
-          (if (fx> cp 0)
-            (let ((sch (bytes-ascii-downcase (sub cl 0 cp))))
-              (cond
-                ((equal sch "mailto")
-                 (if (and allow-mailto (fx> n (fx+ cp 1))) (cons 3 cl) (cons 0 "")))
-                ((or (equal sch "http") (equal sch "https"))
-                 (match (u/sec-url-parse cl (u/url-default-policy))
-                   ((res/Err _) (cons 0 ""))
-                   ((res/Ok su)
-                    (cons (if (equal sch "https") 2 1) (u/safeurl-canonical su)))))
-                (t (cons 0 "")))) ;; blocks javascript:, vbscript:, data:, blob:, file:, canvas: etc.
+          (cond
+            ((fx> cp 0)
+             (let ((sch (bytes-ascii-downcase (sub cl 0 cp))))
+               (cond
+                 ((equal sch "mailto")
+                  (if (and allow-mailto (fx> n (fx+ cp 1))) (cons 3 cl) (cons 0 "")))
+                 ((or (equal sch "http") (equal sch "https"))
+                  (match (u/sec-url-parse cl (u/url-default-policy))
+                    ((res/Err _) (cons 0 ""))
+                    ((res/Ok su)
+                     (cons (if (equal sch "https") 2 1) (u/safeurl-canonical su)))))
+                 (t (cons 0 "")))) ;; blocks javascript:, vbscript:, data:, blob:, file:, canvas: etc.
+             )
             ;; Relative path (reject protocol-relative //evil, /\evil, backslash \, leading `:`, and fail closed on invalid base!)
-            (if (or (fx= cp 0)
-                    (and (fx>= n 2) (fx= (byte cl 0) 47) (or (fx= (byte cl 1) 47) (fx= (byte cl 1) 92)))
-                    (fx= (byte cl 0) 92))
-              (cons 0 "")
-              (match (u/sec-url-parse base-url (u/url-default-policy))
-                ((res/Err _) (cons 0 ""))
-                ((res/Ok bsu)
-                 (match (u/sec-url-resolve bsu cl (u/url-default-policy))
-                   ((res/Err _) (cons 0 ""))
-                   ((res/Ok su) (cons 4 (u/safeurl-canonical su))))))))))))
+            ((or (fx= cp 0)
+                 (and (fx>= n 2) (fx= (byte cl 0) 47) (or (fx= (byte cl 1) 47) (fx= (byte cl 1) 92)))
+                 (fx= (byte cl 0) 92))
+             (cons 0 ""))
+            (t
+             (match (u/sec-url-parse base-url (u/url-default-policy))
+               ((res/Err _) (cons 0 ""))
+               ((res/Ok bsu)
+                (match (u/sec-url-resolve bsu cl (u/url-default-policy))
+                  ((res/Err _) (cons 0 ""))
+                  ((res/Ok su) (cons 4 (u/safeurl-canonical su))))))))))))
 
   ;; Sanitize style="..." attribute value (rejects url(), @import, expression(), javascript:).
   (def v16-sanitize-style-val ((raw str)) -> (res/Result str str)
@@ -157,12 +161,15 @@
       (if (or (fx= n 0) (fx> n 64))
         (res/Err "ERR_SECURITY: invalid dataset key length")
         (let ((dk (ds-key-go key 0 n (strbuf-push-str! (strbuf-new (fx+ n 8)) "data-"))))
-          (if (null dk) (res/Err "ERR_SECURITY: invalid dataset key char") (res/Ok dk))))))
+          (cond
+            ((null dk) (res/Err "ERR_SECURITY: invalid dataset key char"))
+            ((fx> (len dk) 69) (res/Err "ERR_SECURITY: dataset key exceeds 69 B after kebab expansion"))
+            (t (res/Ok dk)))))))
 
   (def- data-attr-ok? ((a str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
           ((let ((b (byte a i)))
-             (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))
+             (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
            (data-attr-ok? a (fx+ i 1) n))
           (t nil)))
 
@@ -177,9 +184,10 @@
   (def v16-sanitize-attr ((tag str) (attr-raw str) (val-raw str) (base-url str)) -> (res/Result (pair i64 str) str)
     (let* ((tg (bytes-ascii-downcase (trim tag)))
            (a (bytes-ascii-downcase (trim attr-raw)))
-           (an (len a)) (vn (len val-raw)))
+           (an (len a)) (vn (len val-raw))
+           (is-data (and (fx> an 5) (equal (sub a 0 5) "data-"))))
       (cond
-        ((or (fx= (v16-tag-id tg) 0) (fx= an 0) (fx> an 64) (fx> vn 2048))
+        ((or (fx= (v16-tag-id tg) 0) (fx= an 0) (fx> an (if is-data 69 64)) (fx> vn 2048))
          (res/Err "ERR_SECURITY: disallowed tag or attribute size"))
         ;; Global allowlisted attributes
         ((or (equal a "id") (equal a "class") (equal a "title") (equal a "role")
@@ -337,13 +345,30 @@
              (res/Ok (make-domtreev16 (put (domtreev16-nodes dt) uid nd1) (domtreev16-root-uid dt)
                        (domtreev16-next-uid dt) (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt)))))))))
 
+  ;; Propagate `attached` state down a bounded subtree (depth-rem <= 66) so descendants match their root.
+  (def- set-kids-attached ((ns (map i64 DomNodeV16)) (ks (list i64)) (att bool) (depth-rem i64)) -> (map i64 DomNodeV16)
+    (if (or (null ks) (fx<= depth-rem 0))
+      ns
+      (set-kids-attached (set-subtree-attached ns (car ks) att depth-rem) (cdr ks) att depth-rem)))
+
+  (def- set-subtree-attached ((ns (map i64 DomNodeV16)) (uid i64) (att bool) (depth-rem i64)) -> (map i64 DomNodeV16)
+    (if (or (fx<= depth-rem 0) (not (has ns uid)))
+      ns
+      (let* ((nd (get ns uid))
+             (ns1 (if (equal (domnodev16-attached nd) att)
+                    ns
+                    (put ns uid (make-domnodev16 uid (domnodev16-tag nd) (domnodev16-parent nd)
+                                  (domnodev16-children nd) (domnodev16-attrs nd) (domnodev16-text nd) att)))))
+        (set-kids-attached ns1 (domnodev16-children nd) att (fx- depth-rem 1)))))
+
   ;; Detach child from any prior parent (preserving strict tree, never DAG) and append under parent.
-  ;; Enforces exact `parent_depth + 1 + subtree_height(child) <= 64` and `is_anc == 0` via `#72`!
+  ;; Enforces exact `parent_depth + 1 + subtree_height(child) <= 64`, `is_anc == 0` via `#72`, and non-root reparenting!
   (def v16-dom-append-child ((dt DomTreeV16) (par-uid i64) (ch-uid i64)) -> (res/Result DomTreeV16 str)
     (let ((ns0 (domtreev16-nodes dt)))
       (cond
         ((or (not (has ns0 par-uid)) (not (has ns0 ch-uid))) (res/Err "ERR_DOM: stale node handle"))
         ((fx= par-uid ch-uid) (res/Err "ERR_DOM: cycle self-append"))
+        ((fx= ch-uid (domtreev16-root-uid dt)) (res/Err "ERR_DOM: cannot reparent root"))
         (t
          (let* ((anc? (is-ancestor? ns0 ch-uid par-uid 0))
                 (pd (v16-dom-node-depth dt par-uid))
@@ -361,13 +386,17 @@
                                                 (domnodev16-attrs op) (domnodev16-text op) (domnodev16-attached op))))
                            ns0))
                     (pnd (get ns1 par-uid))
+                    (patt (domnodev16-attached pnd))
                     (pnd1 (make-domnodev16 par-uid (domnodev16-tag pnd) (domnodev16-parent pnd)
                             (append (domnodev16-children pnd) (list ch-uid))
-                            (domnodev16-attrs pnd) (domnodev16-text pnd) (domnodev16-attached pnd)))
+                            (domnodev16-attrs pnd) (domnodev16-text pnd) patt))
                     (ch1 (make-domnodev16 ch-uid (domnodev16-tag ch) par-uid (domnodev16-children ch)
-                           (domnodev16-attrs ch) (domnodev16-text ch) (domnodev16-attached pnd)))
-                    (ns2 (put (put ns1 par-uid pnd1) ch-uid ch1)))
-               (res/Ok (make-domtreev16 ns2 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
+                           (domnodev16-attrs ch) (domnodev16-text ch) patt))
+                    (ns2 (put (put ns1 par-uid pnd1) ch-uid ch1))
+                    (ns3 (if (equal (domnodev16-attached ch) patt)
+                           ns2
+                           (set-kids-attached ns2 (domnodev16-children ch) patt 66))))
+               (res/Ok (make-domtreev16 ns3 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
                          (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt))))))))))
 
   (def v16-dom-remove-child ((dt DomTreeV16) (par-uid i64) (ch-uid i64)) -> (res/Result DomTreeV16 str)
@@ -388,8 +417,11 @@
                             (domnodev16-attrs pnd) (domnodev16-text pnd) (domnodev16-attached pnd)))
                     (ch1 (make-domnodev16 ch-uid (domnodev16-tag ch) -1 (domnodev16-children ch)
                            (domnodev16-attrs ch) (domnodev16-text ch) nil))
-                    (ns1 (put (put ns0 par-uid pnd1) ch-uid ch1)))
-               (res/Ok (make-domtreev16 ns1 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
+                    (ns1 (put (put ns0 par-uid pnd1) ch-uid ch1))
+                    (ns2 (if (domnodev16-attached ch)
+                           (set-kids-attached ns1 (domnodev16-children ch) nil 66)
+                           ns1)))
+               (res/Ok (make-domtreev16 ns2 (domtreev16-root-uid dt) (domtreev16-next-uid dt)
                          (domtreev16-total-alloc dt) muts1 (domtreev16-base-url dt))))))))))
 
   (def- detach-all-kids ((dt DomTreeV16) (par-uid i64) (ks (list i64))) -> (res/Result DomTreeV16 str)
@@ -541,10 +573,10 @@
       (make-promisetablev16 (keep-reached-go ks m reach (map)) (promisetablev16-next-pid pt) 0 0 (promisetablev16-raf-q pt))))
 
   (def v16-ptab-all-check ((arity i64)) -> bool
-    (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1))
+    (and (fx>= arity 0) (fx<= arity 32) (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1)))
 
   (def v16-ptab-race-check ((arity i64)) -> bool
-    (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1))
+    (and (fx>= arity 0) (fx<= arity 32) (fx= (vs/sec-js-promise-v16-ok 1 0 0 0 0 0 arity 0) 1)))
 
   ;; Double-buffered rAF queue (<= 8 callbacks) + headroom check (in_flight_fetches + 1 <= rem_ids)!
   (def v16-ptab-raf-enqueue ((pt PromiseTableV16) (cb-src str)) -> (res/Result PromiseTableV16 str)
@@ -576,12 +608,13 @@
         (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
 
   (def- has-await-kw? ((s str) (i i64) (n i64)) -> bool
-    (if (fx> (fx+ i 5) n) nil
-      (if (and (string-eq-at s i "await")
-               (or (fx= i 0) (not (ident-ch? (byte s (fx- i 1)))))
-               (or (fx= (fx+ i 5) n) (not (ident-ch? (byte s (fx+ i 5))))))
-        t
-        (has-await-kw? s (fx+ i 1) n))))
+    (cond
+      ((fx> (fx+ i 5) n) nil)
+      ((and (string-eq-at s i "await")
+            (or (fx= i 0) (not (ident-ch? (byte s (fx- i 1)))))
+            (or (fx= (fx+ i 5) n) (not (ident-ch? (byte s (fx+ i 5))))))
+       t)
+      (t (has-await-kw? s (fx+ i 1) n))))
 
   (def- valid-await-stmt? ((st0 str)) -> bool
     (let* ((s (trim st0)) (n (len s)))
@@ -629,10 +662,13 @@
             ((and (fx<= (fx+ i 3) n) (string-eq-at s i "try")
                   (let ((lb (skip-ws s (fx+ i 3) n))) (and (fx< lb n) (fx= (byte s lb) 123))))
              (if in-try
-               (let* ((lb (skip-ws s (fx+ i 3) n)) (rb (find-matching-brace s (fx+ lb 1) n 1)))
-                 (if (and (fx> rb lb) (has-await-kw? s lb rb))
-                   (res/Err "SyntaxError: unsupported await position")
-                   (if (fx< rb 0) (res/Err "SyntaxError: unclosed try") (check-async-stmts s (fx+ rb 1) n in-try))))
+               (let* ((lb (skip-ws s (fx+ i 3) n))
+                      (rb (find-matching-brace s (fx+ lb 1) n 1)))
+                 (cond
+                   ((and (fx> rb lb) (has-await-kw? s lb rb))
+                    (res/Err "SyntaxError: unsupported await position"))
+                   ((fx< rb 0) (res/Err "SyntaxError: unclosed try"))
+                   (t (check-async-stmts s (fx+ rb 1) n in-try))))
                (let* ((lb (skip-ws s (fx+ i 3) n))
                       (rb (find-matching-brace s (fx+ lb 1) n 1)))
                  (if (fx< rb 0)
@@ -660,13 +696,13 @@
                             (check-async-stmts s after n in-try))))))))))
             (t
              ;; Scan to next top-level `;` or `}` block end
-             (let ((e (scan-stmt-end s i n)))
-               (let ((st (sub s i e)))
-                 (cond
-                   ((and (has-await-kw? st 0 (len st))
-                         (or (fx>= (string-find st "{" 0) 0) (not (valid-await-stmt? st))))
-                    (res/Err "SyntaxError: unsupported await position"))
-                   (t (check-async-stmts s (if (and (fx< e n) (or (fx= (byte s e) 59) (fx= (byte s e) 125))) (fx+ e 1) e) n in-try)))))))))))
+             (let* ((e (scan-stmt-end s i n))
+                    (st (sub s i e)))
+               (cond
+                 ((and (has-await-kw? st 0 (len st))
+                       (or (fx>= (string-find st "{" 0) 0) (not (valid-await-stmt? st))))
+                  (res/Err "SyntaxError: unsupported await position"))
+                 (t (check-async-stmts s (if (and (fx< e n) (or (fx= (byte s e) 59) (fx= (byte s e) 125))) (fx+ e 1) e) n in-try))))))))))
 
   (def- scan-stmt-end ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
@@ -727,12 +763,13 @@
           (t (strip-js-lex-go s (fx+ i 1) n mode nil nil last-b (strbuf-push-byte! sb 32)))))))
 
   (def- count-await-kw ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx> (fx+ i 5) n) acc
-      (if (and (string-eq-at s i "await")
-               (or (fx= i 0) (not (ident-ch? (byte s (fx- i 1)))))
-               (or (fx= (fx+ i 5) n) (not (ident-ch? (byte s (fx+ i 5))))))
-        (count-await-kw s (fx+ i 5) n (fx+ acc 1))
-        (count-await-kw s (fx+ i 1) n acc))))
+    (cond
+      ((fx> (fx+ i 5) n) acc)
+      ((and (string-eq-at s i "await")
+            (or (fx= i 0) (not (ident-ch? (byte s (fx- i 1)))))
+            (or (fx= (fx+ i 5) n) (not (ident-ch? (byte s (fx+ i 5))))))
+       (count-await-kw s (fx+ i 5) n (fx+ acc 1)))
+      (t (count-await-kw s (fx+ i 1) n acc))))
 
   (def v16-validate-async-await ((body str)) -> (res/Result bool str)
     (let ((clean (strip-js-lex-go body 0 (len body) 0 nil nil 0 (strbuf-new (len body)))))
@@ -778,7 +815,9 @@
             (res/Err "ERR_LIMIT: JSON depth > 32 or nodes > 8192"))))))
 
   (def v16-json-stringify-check ((depth i64) (out-bytes i64) (nodes i64)) -> (res/Result bool str)
-    (if (fx= (vs/sec-js-json-ok depth 0 out-bytes nodes) 1)
+    (if (and (fx>= depth 0) (fx<= depth 32) (fx>= out-bytes 0) (fx<= out-bytes 262144)
+             (fx>= nodes 0) (fx<= nodes 8192)
+             (fx= (vs/sec-js-json-ok depth 0 out-bytes nodes) 1))
       (res/Ok t)
       (res/Err "ERR_LIMIT: JSON.stringify limit exceeded")))
 
