@@ -32,13 +32,14 @@
         "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
         "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
         "xfade_feedback_test.aln" "a64_enc_test.aln" "a64_test.aln" "a64_audit_test.aln" "spectral_test.aln"
-        "vad_test.aln"))
+        "vad_test.aln" "ns_test.aln"))
 
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
   (list "c11_oracle_test.aln" "linux_rt_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
         "bench_parity_test.aln" "a64_enc_clang_test.aln" "a64_oracle_test.aln" "a64_c11_audit_test.aln"
-        "native_shim_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"))
+        "native_shim_test.aln" "platform_cert_test.aln" "spectral_oracle_test.aln" "vad_parity_test.aln"
+        "ns_parity_test.aln"))
 
 ;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
 (def- suites () -> (list str) (append (pure-suites) (effect-suites)))
