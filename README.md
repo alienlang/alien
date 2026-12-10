@@ -1135,7 +1135,7 @@ make check        # Full gate: test + examples + formal proof verification
 
 **Stack Pillars**
 - **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
-- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 50 modules; `ext/db_mobile/`), zero-copy `ADRS v2` row/search views, BM25 & persistent `ADMH v1` HNSW vector search, Merkle sync, end-to-end `ADME v1` encryption, and 33 public Lean proofs.
+- **[AlienDB Mobile User Guide](docs/ALIEN-DB-MOBILE-GUIDE.md):** Local-first mobile & Web OPFS database (`lib/db_mobile/`, 52 modules; `ext/db_mobile/`), R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS v2`/search views (`928 KiB` 100k anon RAM), BM25 & persistent `ADMH v1` HNSW vector search, Merkle sync, end-to-end `ADME v1` encryption, and 33 public Lean proofs.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).

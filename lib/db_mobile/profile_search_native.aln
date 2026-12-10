@@ -3,9 +3,12 @@
 (import result :as res)
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_open :as sopen)
 (import db_mobile.step_local :as loc)
+(import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
 (import db_mobile.ffi_lib :as flib)
+(import db_mobile.ffi_ext_native :as fext)
 (import db_mobile.ffi_serve_native :as srv)
 
 ;; Initialize one SearchState handle payload for the native serve loop.
@@ -57,6 +60,28 @@
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-range-pk h tid lo hi lim dst cap search-range-cb))
 
+;; Pure ext-bytes open-load callback bridging SearchState to step-load-ext.
+(def- search-load-ext-cb ((st sstep/SearchState) (nm str) (eb ext-bytes) (hm bool))
+    -> (pair sstep/SearchState (pair str bool))
+  (let ((out (sopen/step-load-ext (sstep/searchstate-core st) nm eb hm)))
+    (cons (sstep/search-state-with-core st (core/stepout-state out))
+          (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+
+;; Pure ext-bytes checkpoint-attach callback bridging SearchState to step-ckpt-attach-ext.
+(def- search-ckpt-attach-cb ((st sstep/SearchState) (nm str) (eb ext-bytes) (hm bool))
+    -> (pair sstep/SearchState (pair str bool))
+  (let ((out (loc/step-ckpt-attach-ext (sstep/searchstate-core st) nm eb hm)))
+    (cons (sstep/search-state-with-core st (core/stepout-state out))
+          (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+
+;; Attach a host-mapped ext-bytes segment during open on per-thread R1 handle h.
+(def adm-load-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap search-load-ext-cb))
+
+;; Attach a host-mapped ext-bytes replacement segment during checkpoint on per-thread R1 handle h.
+(def adm-ckpt-attach-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap search-ckpt-attach-cb))
+
 ;; Close and free per-thread R1 handle h.
 (def adm-close-r1 ((h int)) -> i64 !ffi
   (flib/r1-adm-close h))
@@ -69,4 +94,6 @@
 (export-c "adm_exec_into_r1" adm-exec-into-r1 ((h i64) (req-ptr c-ptr) (req-len i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_get_r1" adm-get-r1 ((h i64) (tid i64) (pk i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_range_r1" adm-range-r1 ((h i64) (tid i64) (lo i64) (hi i64) (lim i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_load_ext_r1" adm-load-ext-r1 ((h i64) (name-ptr c-ptr) (name-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_ckpt_attach_ext_r1" adm-ckpt-attach-ext-r1 ((h i64) (name-ptr c-ptr) (name-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_close_r1" adm-close-r1 ((h i64)) -> i64)
