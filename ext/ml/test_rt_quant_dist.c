@@ -724,8 +724,81 @@ static void test_mock_cuda_and_nccl(const char *mock_cuda, const char *mock_nccl
     CHECK(strstr(alien_ml_ffi_last_error(), "ERR_SESSION_POISONED") != NULL);
     unsetenv("ALIEN_ML_MOCK_CUDA_FAIL_CAP_QUERY");
     CHECK(alien_ml_ffi_destroy(rs) == RT_FFI_OK);
+    /* TP4 serving runtime guards: L3_ARGMAX_SHARD/MERGE overlap+align, DIST_ALLREDUCE_SLICE partial overlap,
+     * and EVENT_FREE mid-capture rejection without session poison. */
+    {
+        RtFfiState *ts = alien_ml_ffi_gpu_create("cuda", 0, 1);
+        CHECK(ts != NULL);
+        uint8_t *tbuf = (uint8_t *)calloc(1, 32768);
+        CHECK(tbuf != NULL);
+        uint64_t tb0 = ((uint64_t)(uintptr_t)tbuf + 255ULL) & ~255ULL;
+        uint64_t tb1 = tb0 + 4096ULL, tb2 = tb0 + 8192ULL;
+        uint64_t h_bf16 = 0, h_f32_same = 0, h_i32_same = 0, h_f32_u2 = 0;
+        uint64_t h_f32_a = 0, h_f32_ov = 0, h_f32_disj = 0, h_i32_ok = 0;
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_BF16, tb0, 128, &h_bf16) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_F32,  tb0, 128, &h_f32_same) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_I32,  tb0, 128, &h_i32_same) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_F32,  tb1 + 2, 128, &h_f32_u2) == RT_FFI_E_INVAL && h_f32_u2 == 0);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_F32,  tb2, 64, &h_f32_a) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_F32,  tb2 + 8, 64, &h_f32_ov) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_F32,  tb2 + 1024, 64, &h_f32_disj) == RT_FFI_OK);
+        CHECK(alien_ml_dlpack_wrap_cuda(ts, RT_FFI_I32,  tb2 + 2048, 64, &h_i32_ok) == RT_FFI_OK);
+        char tcmd[256], tresp[512];
+        uint64_t trlen = 0;
+        /* L3_ARGMAX_SHARD overlap and off+V>2^24 rejected; disjoint aligned accepted */
+        snprintf(tcmd, sizeof(tcmd), "V1 70 L3_ARGMAX_SHARD %llu %llu 1 16 0 0",
+                 (unsigned long long)h_bf16, (unsigned long long)h_f32_same);
+        CHECK(alien_ml_ffi_rpc(ts, tcmd, strlen(tcmd), tresp, sizeof(tresp), &trlen) == RT_FFI_OK);
+        tresp[trlen] = '\0';
+        CHECK(strstr(tresp, "ERR_INVALID_ARG") != NULL);
+        snprintf(tcmd, sizeof(tcmd), "V1 71 L3_ARGMAX_SHARD %llu %llu 1 16 0 16777216",
+                 (unsigned long long)h_bf16, (unsigned long long)h_f32_a);
+        CHECK(alien_ml_ffi_rpc(ts, tcmd, strlen(tcmd), tresp, sizeof(tresp), &trlen) == RT_FFI_OK);
+        tresp[trlen] = '\0';
+        CHECK(strstr(tresp, "ERR_INVALID_ARG") != NULL);
+        snprintf(tcmd, sizeof(tcmd), "V1 72 L3_ARGMAX_SHARD %llu %llu 1 16 0 0",
+                 (unsigned long long)h_bf16, (unsigned long long)h_f32_a);
+        rpc_ok(ts, tcmd, tresp, sizeof(tresp));
+        /* L3_ARGMAX_MERGE overlap rejected; disjoint aligned accepted */
+        snprintf(tcmd, sizeof(tcmd), "V1 73 L3_ARGMAX_MERGE %llu %llu 1 4",
+                 (unsigned long long)h_f32_same, (unsigned long long)h_i32_same);
+        CHECK(alien_ml_ffi_rpc(ts, tcmd, strlen(tcmd), tresp, sizeof(tresp), &trlen) == RT_FFI_OK);
+        tresp[trlen] = '\0';
+        CHECK(strstr(tresp, "ERR_INVALID_ARG") != NULL);
+        snprintf(tcmd, sizeof(tcmd), "V1 74 L3_ARGMAX_MERGE %llu %llu 1 4",
+                 (unsigned long long)h_f32_a, (unsigned long long)h_i32_ok);
+        rpc_ok(ts, tcmd, tresp, sizeof(tresp));
+        /* DIST_ALLREDUCE_SLICE partial overlap rejected; exact in-place and disjoint accepted */
+        rpc_ok(ts, "V1 75 DIST_INIT 0 0 1 nccl 127.0.0.1 19956 tp4gtok 5000", tresp, sizeof(tresp));
+        snprintf(tcmd, sizeof(tcmd), "V1 76 DIST_ALLREDUCE_SLICE 0 1 sum %llu %llu 0 16",
+                 (unsigned long long)h_f32_a, (unsigned long long)h_f32_ov);
+        CHECK(alien_ml_ffi_rpc(ts, tcmd, strlen(tcmd), tresp, sizeof(tresp), &trlen) == RT_FFI_OK);
+        tresp[trlen] = '\0';
+        CHECK(strstr(tresp, "ERR_INVALID_ARG") != NULL);
+        snprintf(tcmd, sizeof(tcmd), "V1 77 DIST_ALLREDUCE_SLICE 0 2 sum %llu %llu 0 16",
+                 (unsigned long long)h_f32_a, (unsigned long long)h_f32_a);
+        rpc_ok(ts, tcmd, tresp, sizeof(tresp));
+        snprintf(tcmd, sizeof(tcmd), "V1 78 DIST_ALLREDUCE_SLICE 0 3 sum %llu %llu 0 16",
+                 (unsigned long long)h_f32_a, (unsigned long long)h_f32_disj);
+        rpc_ok(ts, tcmd, tresp, sizeof(tresp));
+        rpc_ok(ts, "V1 79 DIST_DESTROY 0", tresp, sizeof(tresp));
+        /* EVENT_FREE mid-capture rejected cleanly without poisoning session; succeeds outside capture */
+        rpc_ok(ts, "V1 80 EVENT_CREATE 2", tresp, sizeof(tresp));
+        int ev_id = 0;
+        CHECK(sscanf(tresp, "OK 80 %d", &ev_id) == 1 && ev_id >= 1);
+        rpc_ok(ts, "V1 81 CGRAPH_BEGIN", tresp, sizeof(tresp));
+        snprintf(tcmd, sizeof(tcmd), "V1 82 EVENT_FREE %d", ev_id);
+        CHECK(alien_ml_ffi_rpc(ts, tcmd, strlen(tcmd), tresp, sizeof(tresp), &trlen) == RT_FFI_OK);
+        tresp[trlen] = '\0';
+        CHECK(strstr(tresp, "ERR_INVALID_ARG") != NULL && strstr(tresp, "ERR_SESSION_POISONED") == NULL);
+        snprintf(tcmd, sizeof(tcmd), "V1 83 EVENT_FREE %d", ev_id);
+        rpc_ok(ts, tcmd, tresp, sizeof(tresp));
+        CHECK(alien_ml_ffi_destroy(ts) == RT_FFI_OK);
+        free(tbuf);
+    }
+
     dlclose(mc_dl);
-    printf("[PASS] Mock CUDA + Mock NCCL quant_matmul (PTX + capture) & 2-rank grouped AllToAllv\n");
+    printf("[PASS] Mock CUDA + Mock NCCL quant_matmul (PTX + capture), TP4 guards & 2-rank grouped AllToAllv\n");
 }
 
 static int pick_free_tcp_port(bool prefer_v6_dual) {
