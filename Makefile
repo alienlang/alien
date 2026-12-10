@@ -1478,6 +1478,9 @@ test-aliennet: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_net_tcp_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_hal_link_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_net_browser_tab_test.aln; \
+	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	build/alien --acr --lib-dir lib --file tests/run_os_net_v2_transports_test.aln --bin "$$tmp/os_net_v2_transports_test"; \
+	"$$tmp/os_net_v2_transports_test"; \
 	build/alien-run --lib-dir lib bench/alien_os/aliennet_bench.aln --check
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
