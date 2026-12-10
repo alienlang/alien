@@ -14,9 +14,11 @@
 (import json :as json)
 (import os_access :as acc)
 (import os_fs_wire)
+(import os_fs_sim :as sim)
 (import os_fs_log)
 (import os_fs_store)
 (import os_fs_core)
+(import os_fs_query :as qry)
 (import alienfs_s2_leaves :as s2)
 (import alienfs_footprint_report :as fp-report)
 
@@ -112,68 +114,25 @@
 (def- jbool ((b bool)) -> any
   (if b (json/json-true) (json/json-false)))
 
-;; Check that bytes `[i, end)` of `s` are all 0xFF (erased).
-(def- all-ff-p ((s str) (i i64) (end i64)) -> bool
-  (cond
-    ((fx>= i end) t)
-    ((not (fx= (byte s i) 255)) nil)
-    (t (all-ff-p s (fx+ i 1) end))))
-
-;; Read `n` bytes starting at `off` from sparse 4 KiB block map `m`.
-(def- sparse-read-loop ((m (map i64 str)) (off i64) (n i64) (blank str) (acc (list str))) -> str
-  (if (fx<= n 0)
-    (bytes-concat (reverse acc))
-    (let* ((blk (fx/ off 4096))
-           (boff (fxmod off 4096))
-           (avail (fx- 4096 boff))
-           (take (if (fx< n avail) n avail))
-           (pg (get-or m blk blank)))
-      (sparse-read-loop m (fx+ off take) (fx- n take) blank (cons (sub pg boff (fx+ boff take)) acc)))))
-
-;; Write `data[pos..]` starting at `off` into sparse 4 KiB block map `m`.
-(def- sparse-write-loop ((m (map i64 str)) (off i64) (data str) (pos i64) (blank str)) -> (map i64 str)
-  (if (fx>= pos (len data))
-    m
-    (let* ((blk (fx/ off 4096))
-           (boff (fxmod off 4096))
-           (avail (fx- 4096 boff))
-           (rem (fx- (len data) pos))
-           (take (if (fx< rem avail) rem avail))
-           (pg (get-or m blk blank))
-           (chunk (sub data pos (fx+ pos take)))
-           (pg1 (cat (sub pg 0 boff) (cat chunk (sub pg (fx+ boff take) 4096)))))
-      (sparse-write-loop (put m blk pg1) (fx+ off take) data (fx+ pos take) blank))))
-
-;; Check whether byte range `[off, end)` in sparse 4 KiB block map `m` is all 0xFF.
-(def- sparse-blank-loop ((m (map i64 str)) (off i64) (end i64)) -> bool
-  (if (fx>= off end)
-    t
-    (let* ((blk (fx/ off 4096))
-           (boff (fxmod off 4096))
-           (avail (fx- 4096 boff))
-           (rem (fx- end off))
-           (take (if (fx< rem avail) rem avail)))
-      (if (and (has m blk) (not (all-ff-p (get m blk) boff (fx+ boff take))))
-        nil
-        (sparse-blank-loop m (fx+ off take) end)))))
-
-;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes (avoids flat-image copying on T2).
+;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes reusing lib/os_fs_sim.aln.
 (def- make-sparse-ram-backend ((usable i64)) -> FsBackend
-  (let ((blank (s/repeat (bytes-byte 255) 4096)))
+  (let ((blank (os-fs-blank-4k)))
     (make-fsbackend
       "sparse-ram" 4096 16 usable nil t
       (lambda ((st any) (off i64) (n i64)) -> (res/Result str str)
         (if (or (fx< off 0) (fx< n 0) (fx> off usable) (fx> n (fx- usable off)))
           (res/Err "ERR_IO: read out of range")
-          (res/Ok (sparse-read-loop st off n blank nil))))
+          (res/Ok (sim/os-fs-sim-read-range st usable off n blank))))
       (lambda ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
         (if (or (fx< off 0) (fx> off usable) (fx> (len data) (fx- usable off)))
           (cons st (res/Err "ERR_IO: write out of range"))
-          (cons (sparse-write-loop st off data 0 blank) (res/Ok t))))
+          (cons (sim/os-fs-sim-splice-pages st usable off data blank) (res/Ok t))))
       (lambda ((st any) (blk i64)) -> (pair any (res/Result bool str))
         (cons (del st blk) (res/Ok t)))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
-        (res/Ok (sparse-blank-loop st off (fx+ off n))))
+        (if (or (fx< off 0) (fx< n 0) (fx> off usable) (fx> n (fx- usable off)))
+          (res/Err "ERR_IO: blank check out of range")
+          (res/Ok (sim/os-fs-sim-blank-p st usable off (fx+ off n)))))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok nil))
       (lambda ((st any)) -> (pair any (res/Result (pair i64 i64) str)) (cons st (res/Ok (cons 1 1))))
@@ -426,6 +385,29 @@
          "nor_prog_bytes_per_100_commits" d-pb
          "nor_erase_cycles_per_100_commits" d-ec)))
 
+;; Loop helper for authorized inverted-index tag query over a 100-object Space (20 matching "mars" objects).
+(def- query-tag-loop ((fs FsStore) (idx qry/QueryIndex) (slot i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((r (qry/os-fs-query-by-tag fs slot 3 (fx+ 800 i) 1 idx "mars" 100)))
+      (if (res/err-p r)
+        -1
+        (let ((hits (qry/queryresult-rows (cdr (res/ok-val r)))))
+          (if (not (fx= (len hits) 20))
+            -2
+            (query-tag-loop fs idx slot (fx+ i 1) n (fx+ acc (len hits)))))))))
+
+;; Populate `n` tagged 1 KiB objects (every 5th tagged "mars", matching alienfs_rivals_c.c).
+(def- populate-tagged-1k ((st FsStore) (slot i64) (i i64) (n i64)) -> FsStore
+  (if (fx>= i n)
+    st
+    (let* ((tg (if (fx= (fxmod (fx+ i 1) 5) 0) "mars" "earth"))
+           (o (os-fs-create st slot 3 (fx+ 200 i) 1 (acc/TYPE-BLOB) (acc/CLS-PUBLIC) (acc/SINK-LOCAL)
+                            0 "" (list tg) (map) (make-payload 1024 (fx+ 11 i)))))
+      (if (not (os-fs-outcome-ok-p o))
+        (error (cat "populate-tagged-1k failed: " (fsoutcome-err o)))
+        (populate-tagged-1k (fsoutcome-store o) slot (fx+ i 1) n)))))
+
 ;; Execute all Native x86-64 (-O2) AlienFS benchmarks plus NOR wear and print JSON to stdout.
 (def- run-native-worker () -> i64 !io
   (let* ((tbl8 (build-chain8 0 (map)))
@@ -467,7 +449,12 @@
          (slot-snap-100 (cdr pr-c100))
          (pr-d (init-ram-store "nat-bench-d" 524288 262144))
          (st-rep (populate-1k-objs (car pr-d) (cdr pr-d) 0 100))
+         (pr-q (init-ram-store-tier "nat-bench-q" 2 17039360 262144 262144 262144))
+         (st-q (populate-tagged-1k (car pr-q) (cdr pr-q) 0 100))
+         (slot-q (cdr pr-q))
+         (idx-q (qry/os-fs-query-build-index (get (fsstore-spaces st-q) 1)))
          (eq1 (lambda ((v i64) (n i64)) -> bool (fx= v n)))
+         (eq20 (lambda ((v i64) (n i64)) -> bool (fx= v (fx* n 20))))
          (eq100 (lambda ((v i64) (n i64)) -> bool (fx= v (fx* n 100))))
          (pos (lambda ((v i64) (n i64)) -> bool (fx> v 0)))
          (be-a (fsstore-backend st-a1))
@@ -489,6 +476,7 @@
          (m8-100 (put (measure-op "op8_100" (lambda ((n i64)) -> i64 (op8-loop st-snap-100 slot-snap-100 0 n 0)) 1 5 100 5000 15000 pos)
                       "space_objects" 100))
          (m9 (measure-op "op9" (lambda ((n i64)) -> i64 (op9-loop (fsstore-backend st-rep) (fsstore-media st-rep) (fsstore-boot-id st-rep) (fsstore-domains st-rep) 0 n 0)) 1 3 100 5000000 12000000 eq100))
+         (mq (measure-op "query_tag_100obj" (lambda ((n i64)) -> i64 (query-tag-loop st-q idx-q slot-q 0 n 0)) 200 5 100 50000 150000 eq20))
          (wear (bench-nor-wear))
          (out (map "native_x86_64_o2"
                    (map "target" "x86-64 -O2"
@@ -496,7 +484,8 @@
                                    "op3_hot_blob_read_4k" m3 "op4_log_append_128b" m4
                                    "op5_log_read_range_4k" m5 "op6_cold_blob_read_4k" m6
                                    "op7_inline_put_1k" m7 "op8_snapshot_10obj" m8-10
-                                   "op8_snapshot_100obj" m8-100 "op9_replay_100x1k" m9))
+                                   "op8_snapshot_100obj" m8-100 "op9_replay_100x1k" m9)
+                        "query_tag_100obj" mq)
                    "durability_wear" wear)))
     (print (json/stringify out))
     0))
@@ -792,6 +781,59 @@
          (or (and (not strict) (equal x "skipped") (equal a "skipped"))
              (and (fp-report/target-valid-p x "x86_64-none") (fp-report/target-valid-p a "aarch64-none"))))))
 
+;; Return true iff f64 x is finite and strictly positive (rejects 0, NaN, and +Inf).
+(def- finite-pos-p ((x f64)) -> bool
+  (and (f64> x 0.0) (f64< x 1e18)))
+
+;; Return true iff rival measurement map m has finite positive p50_ns and positive sink.
+(def- rival-op-ok-p ((m any)) -> bool
+  (and (mapp m) (has m "p50_ns") (finite-pos-p (num-f64 (get m "p50_ns")))
+       (has m "sink") (fx> (get m "sink") 0)))
+
+;; Validate required `rivals_vs_sqlite3` section (either honest skip or full matched SQLite3 telemetry).
+(def- rivals-section-ok-p ((rm any)) -> bool !io
+  (cond
+    ((not (mapp rm))
+     (progn (print-err "[FAIL] missing rivals_vs_sqlite3 section") nil))
+    ((equal (get-or rm "status" "") "skipped")
+     (fx> (len (get-or rm "reason" "")) 0))
+    (t
+     (let ((sm (get-or rm "sqlite3_mem" nil))
+           (sw (get-or rm "sqlite3_wal_sync_normal" nil))
+           (sp (get-or rm "speedup_vs_sqlite3" nil))
+           (ds (get-or rm "different_semantics_comparisons" nil))
+           (wk (get-or rm "wal_dir_kind" "")))
+       (and (equal (get-or rm "schema" "") "alienfs-rivals-sqlite3-v1")
+            (equal (get-or rm "c_source" "") "bench/alien_os/alienfs_rivals_c.c")
+            (or (equal wk "tmpfs") (equal wk "disk"))
+            (mapp sm) (mapp sw) (mapp sp) (mapp ds)
+            (rival-op-ok-p (get-or sm "hot_read_4k" nil))
+            (rival-op-ok-p (get-or sm "inline_put_1k" nil))
+            (rival-op-ok-p (get-or sm "snapshot_100obj_table_copy" nil))
+            (rival-op-ok-p (get-or sm "query_tag_100obj" nil))
+            (rival-op-ok-p (get-or sw "inline_put_1k" nil))
+            (rival-op-ok-p (get-or sw "wal_read_snapshot_100obj" nil))
+            (rival-op-ok-p (get-or sw "cold_reopen_100x1k" nil))
+            (finite-pos-p (num-f64 (get-or sp "hot_read_4k_vs_mem" 0.0)))
+            (finite-pos-p (num-f64 (get-or sp "inline_put_1k_vs_mem" 0.0)))
+            (finite-pos-p (num-f64 (get-or sp "snapshot_100obj_vs_wal_read_snap" 0.0)))
+            (finite-pos-p (num-f64 (get-or sp "query_tag_100obj_vs_mem" 0.0)))
+            (finite-pos-p (num-f64 (get-or sp "inline_put_1k_vs_wal_sync_normal" 0.0)))
+            (finite-pos-p (num-f64 (get-or ds "snapshot_100obj_vs_mem_table_copy" 0.0)))
+            (mapp (get-or rm "gap_analysis" nil)))))))
+
+;; Validate native `query_tag_100obj` auxiliary op (positive finite p50/p99 and exact 20-hit sink across 105x200 batches).
+(def- query-op-ok-p ((nat (map str any))) -> bool !io
+  (let ((q (get-or nat "query_tag_100obj" nil)))
+    (if (and (mapp q)
+             (finite-pos-p (num-f64 (get-or q "p50_ns" 0.0)))
+             (finite-pos-p (num-f64 (get-or q "p99_ns" 0.0)))
+             (fx= (get-or q "samples" 0) 100)
+             (fx= (get-or q "batch" 0) 200)
+             (fx= (get-or q "sink" 0) 420000))
+      t
+      (progn (print-err "[FAIL] native_x86_64_o2.query_tag_100obj missing or invalid") nil))))
+
 ;; Validate latency, footprint, wear and target invariants before rendering or publishing.
 (def- check-results-schema ((res-m (map str any)) (strict bool)) -> bool !io
   (let* ((sch-ok (equal (get-or res-m "schema" "") "alienfs-bench-v1"))
@@ -824,6 +866,8 @@
       ((not t3-ok) (print-err "[FAIL] footprint.t3_wasm missing or invalid") nil)
       ((not wear-ok) (print-err "[FAIL] durability_wear failed exact 100-commit/AOSB schema check") nil)
       ((not (s2-section-ok-p (get-or res-m "s2_vs_c11_o3" nil))) nil)
+      ((not (query-op-ok-p nat)) nil)
+      ((not (rivals-section-ok-p (get-or res-m "rivals_vs_sqlite3" nil))) nil)
       (t t))))
 
 ;; Verify JSON schema/targets/invariants plus well-formed XML, responsive dimensions, and byte-exact SVGs.
@@ -1006,6 +1050,7 @@
          "fr_bad_crc" (decode-end (set-byte fix 545 (fxxor (byte fix 545) 1)) 512 4096)
          "fr_bad_ver" (decode-end (set-byte fix 516 2) 512 4096)
          "fr_bad_type" (decode-end (set-byte fix 517 7) 512 4096)
+         "fr_bad_fl_hi" (decode-end (set-byte fix 519 128) 512 4096)
          "fr_seq_52" (decode-end (set-byte fix 527 1) 512 4096)
          "fr_pad_dirty" (decode-end (set-byte fix 800 1) 768 4096)
          "fr_plen_trunc" (decode-end (set-byte fix 537 31) 512 1048576)
@@ -1023,7 +1068,7 @@
 ;; Negative security probe keys (bad magic/CRC/version/type, OOB offsets, quota, denied cap/class/sink).
 (def- s2-neg-keys () -> (list str)
   (list "acc_denied_cap" "acc_bad_class" "acc_bad_sink" "acc_lease_expired" "acc_boot_mismatch"
-        "acc_scoped_mismatch" "acc_short" "fr_bad_magic" "fr_bad_crc" "fr_bad_ver" "fr_bad_type"
+        "acc_scoped_mismatch" "acc_short" "fr_bad_magic" "fr_bad_crc" "fr_bad_ver" "fr_bad_type" "fr_bad_fl_hi"
         "fr_seq_52" "fr_pad_dirty" "fr_plen_trunc" "fr_oob_off" "fr_neg_off" "fr_plen_quota"
         "ap_quota" "ap_full" "ap_big" "ap_zero" "ap_src_oob" "ap_neg_eoff" "ap_bad_used" "ap_bad_cap"
         "ap_cap_big" "rd_neg" "rd_max_big" "rd_max_neg" "rd_bad_used" "sn_stale" "sn_gen0" "sn_quota"
@@ -1130,6 +1175,7 @@
       (s2-byte-case fix 545 (fxxor (byte fix 545) 1) 512 4096 (get cm "fr_bad_crc") 5)
       (s2-byte-case fix 516 2 512 4096 (get cm "fr_bad_ver") 6)
       (s2-byte-case fix 517 7 512 4096 (get cm "fr_bad_type") 7)
+      (s2-byte-case fix 519 128 512 4096 (get cm "fr_bad_fl_hi") 16)
       (s2-byte-case fix 527 1 512 4096 (get cm "fr_seq_52") 8)
       (s2-byte-case fix 800 1 768 4096 (get cm "fr_pad_dirty") 9)
       (s2-byte-case fix 537 31 512 1048576 (get cm "fr_plen_trunc") 10)
@@ -1479,21 +1525,96 @@
   (if (null specs) m
     (s2-leaf-results (cdr specs) st (put m (at (car specs) 0) (s2-leaf-result (car specs) st)))))
 
-;; Run the live gate plus 6 interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
+;; Safe ratio `num / den` failing loudly if `den` is non-positive or non-finite.
+(def- strict-ratio ((label str) (num f64) (den f64)) -> f64
+  (if (not (and (finite-pos-p num) (finite-pos-p den)))
+    (error (cat "alienfs_rivals: invalid non-positive/non-finite metric for " label))
+    (round2 (f64/ num den))))
+
+;; Compile and run honest matched-workload SQLite3 rival benchmarks; only missing gcc or libsqlite3 skips.
+(def- run-rivals-vs-sqlite3 ((n-ops (map str any)) (afs-q-ns f64)) -> (map str any) (!io !fs !fs-ro !exec !try)
+  (let* ((gcc-bin (sh/which "gcc"))
+         (cd (sh/cwd))
+         (c-src (if (null cd) "bench/alien_os/alienfs_rivals_c.c" (sh/path-join cd "bench/alien_os/alienfs_rivals_c.c"))))
+    (if (null gcc-bin)
+      (progn
+        (print-err "[SKIP] alienfs_rivals: gcc not found")
+        (map "status" "skipped" "reason" "gcc not found"))
+      (sh/with-temp-dir "alienfs_rivals_"
+        (lambda ((tdir str)) -> (map str any)
+          (let* ((probe-c (sh/path-join tdir "probe_sql.c"))
+                 (probe-bin (sh/path-join tdir "probe_sql"))
+                 (_ (write-file probe-c "#include <sqlite3.h>\nint main(void){return sqlite3_libversion()==0;}\n"))
+                 (pr (sh/exec-cmd (list gcc-bin probe-c "-lsqlite3" "-o" probe-bin) ""))
+                 (perr (at pr 2)))
+            (if (not (fx= (at pr 0) 0))
+              (if (or (s/contains perr "sqlite3.h") (s/contains perr "lsqlite3"))
+                (progn
+                  (print-err "[SKIP] alienfs_rivals: libsqlite3 not found")
+                  (map "status" "skipped" "reason" "libsqlite3 development headers/library not found"))
+                (error (cat "alienfs_rivals: toolchain probe failed (not missing libsqlite3): " perr)))
+              (let* ((rbin (sh/path-join tdir "alienfs_rivals"))
+                     (rc (sh/exec-cmd (list gcc-bin "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                            c-src "-lsqlite3" "-o" rbin) "")))
+                (if (not (fx= (at rc 0) 0))
+                  (error (cat "alienfs_rivals_c.c compile failed: " (at rc 2)))
+                  (let ((rr (sh/exec-cmd (list rbin "--samples" "100") "")))
+                    (if (not (fx= (at rr 0) 0))
+                      (error (cat "alienfs_rivals execution failed (exit " (str (at rr 0)) "): " (at rr 2)))
+                      (let* ((m (parse-json-or-die (s/trim (at rr 1)) "alienfs_rivals JSON"))
+                             (sm (get m "sqlite3_mem")) (sw (get m "sqlite3_wal_sync_normal"))
+                             (afs-rd (op-p50-ns n-ops "op3_hot_blob_read_4k"))
+                             (afs-cold (op-p50-ns n-ops "op6_cold_blob_read_4k"))
+                             (afs-put (op-p50-ns n-ops "op7_inline_put_1k"))
+                             (afs-sn (op-p50-ns n-ops "op8_snapshot_100obj"))
+                             (afs-rep (op-p50-ns n-ops "op9_replay_100x1k"))
+                             (sq-rd (num-f64 (get (get sm "hot_read_4k") "p50_ns")))
+                             (sq-mput (num-f64 (get (get sm "inline_put_1k") "p50_ns")))
+                             (sq-sn-cp (num-f64 (get (get sm "snapshot_100obj_table_copy") "p50_ns")))
+                             (sq-q (num-f64 (get (get sm "query_tag_100obj") "p50_ns")))
+                             (sq-wput (num-f64 (get (get sw "inline_put_1k") "p50_ns")))
+                             (sq-wsnap (num-f64 (get (get sw "wal_read_snapshot_100obj") "p50_ns")))
+                             (sq-wrep (num-f64 (get (get sw "cold_reopen_100x1k") "p50_ns")))
+                             (wk (get-or m "wal_dir_kind" "disk"))
+                             (q-per-hit (f64/ afs-q-ns 20.0)))
+                        (put (put (put (put (put (put (put m "c_source" "bench/alien_os/alienfs_rivals_c.c")
+                                                      "c_flags" "-O3 -std=c11 -lsqlite3")
+                                                 "alienfs_query_tag_100obj_p50_ns" (round2 afs-q-ns))
+                                            "method_note"
+                                            (cat "AlienFS runs on 4 KiB sparse RAM backend with SHA-256 + Radix-16 Merkle + CRC-32C + dual-mirror AOSB + Proven Access; SQLite3 :memory: runs in-RAM without cryptographic hashing; SQLite3 WAL (synchronous=NORMAL, no per-commit fsync) runs on " wk " with 100 samples each. O(1) snapshot compares AlienFS durable dual-mirror AOSB CoW root pin (includes AOSB write) vs SQLite3 prepared WAL read-mark acquisition (BEGIN / SELECT 1 LIMIT 1 / COMMIT; volatile in-memory read mark, no WAL write). SQLite3 100-row table copy is reported separately under different_semantics_comparisons."))
+                                       "speedup_vs_sqlite3"
+                                       (map "hot_read_4k_vs_mem" (strict-ratio "hot_read_4k_vs_mem" sq-rd afs-rd)
+                                            "inline_put_1k_vs_mem" (strict-ratio "inline_put_1k_vs_mem" sq-mput afs-put)
+                                            "snapshot_100obj_vs_wal_read_snap" (strict-ratio "snapshot_100obj_vs_wal_read_snap" sq-wsnap afs-sn)
+                                            "query_tag_100obj_vs_mem" (strict-ratio "query_tag_100obj_vs_mem" sq-q afs-q-ns)
+                                            "inline_put_1k_vs_wal_sync_normal" (strict-ratio "inline_put_1k_vs_wal_sync_normal" sq-wput afs-put)))
+                                  "different_semantics_comparisons"
+                                  (map "snapshot_100obj_vs_mem_table_copy" (strict-ratio "snapshot_100obj_vs_mem_table_copy" sq-sn-cp afs-sn)
+                                       "snapshot_table_copy_note" "AlienFS pins O(1) Merkle root vs SQLite3 INSERT...SELECT materializing 100 rows"
+                                       "replay_100x1k_vs_wal_reopen_note"
+                                       (cat "AlienFS verifies 100 SHA-256 CIDs + Radix-16 Merkle roots + CRC-32C (" (fmt2 (f64/ afs-rep 1000000.0))
+                                            " ms) vs SQLite3 post-close checkpointed reopen + B-tree integrity_check without cryptographic hashing (" (fmt2 (f64/ sq-wrep 1000000.0)) " ms)")))
+                             "gap_analysis"
+                             (map "inline_put_1k_vs_mem"
+                                  (cat "Measured live run: op7_inline_put_1k=" (fmt2 (f64/ afs-put 1000.0)) " us (op8 AOSB publish alone=" (fmt2 (f64/ afs-sn 1000.0)) " us, op6 single cold SHA-256 read=" (fmt2 (f64/ afs-cold 1000.0)) " us) vs unhashed SQLite3 :memory: insert=" (fmt2 (f64/ sq-mput 1000.0)) " us; fine-grained sub-phase attribution (3x SHA-256 + Radix-16 Merkle + CRC-32C + commit serialization) unprofiled pending next wave")
+                                  "query_tag_100obj_vs_mem"
+                                  (cat "Measured live run: query_tag_100obj=" (fmt2 (f64/ afs-q-ns 1000.0)) " us (" (fmt2 q-per-hit) " ns/hit across 20 matching rows) vs SQLite3 :memory: B-tree index scan=" (fmt2 (f64/ sq-q 1000.0)) " us; inner breakdown (per-row Proven Access + PolicyFloor overlay + HWM taint merge) unprofiled and targeted for next perf wave")))))))))))))))
+
+;; Run the live gate plus 10 interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
 (def- run-s2-vs-c11 () -> (map str any) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alienfs_s2_"
     (lambda ((tdir str)) -> (map str any)
       (let* ((gate (s2-live-gate tdir))
              (_ (if (equal (get gate "err") "") t (error (cat "alienfs_bench S2 gate: " (get gate "err")))))
              (_w (s2-rounds 1 gate tdir (map)))
-             (st (s2-rounds 6 gate tdir (map)))
+             (st (s2-rounds 10 gate tdir (map)))
              (leaves (s2-leaf-results (s2-leaf-specs) st (map))))
         (map "schema" "alienfs-s2-vs-c11-v1"
              "s2_source" "bench/alien_os/alienfs_s2_leaves.aln"
              "c_source" "bench/alien_os/alienfs_c_ref.c"
              "c_compiler" "gcc" "c_flags" "-O3 -std=c11 -fno-ipa-cp -fno-ipa-sra (noipa leaves)"
              "target" "x86-64" "percentile_formula" "idx=(n-1)*num/den"
-             "method" "per-op ns = timed batch / iters after one untimed warm-up batch; 6 rounds x 4 fresh S2 ELF runs interleaved with 4 C11 samples; identical 8,192 B lib-encoded fixture"
+             "method" "per-op ns = timed batch / iters after one untimed warm-up batch; 10 rounds x 4 fresh S2 ELF runs interleaved with 4 C11 samples; identical 8,192 B lib-encoded fixture"
              "mir_strict_unpriv" (map "pass" (jbool t) "x86_64_fns" (get gate "mir_x64")
                                       "aarch64_fns" (get gate "mir_a64") "unchecked_ops" (get gate "unchecked"))
              "parity" (map "probes" (get gate "probes") "negative_probes" (get gate "neg_probes")
@@ -1559,6 +1680,10 @@
                                 "t1_enc" 393216 393216))
          (fp-m (put fp1 "t3_wasm" (get ext "t3_wasm")))
          (s2-m (run-s2-vs-c11))
+         (nat-m (get nat-wrap "native_x86_64_o2"))
+         (n-ops0 (get nat-m "ops"))
+         (afs-q-ns (num-f64 (get (get nat-m "query_tag_100obj") "p50_ns")))
+         (rivals-m (run-rivals-vs-sqlite3 n-ops0 afs-q-ns))
          (res-m (map "schema" "alienfs-bench-v1"
                      "native_x86_64_o2" (get nat-wrap "native_x86_64_o2")
                      "wasm32_node" wasm-m
@@ -1566,8 +1691,9 @@
                                                 "reason" "Cortex-M33 hardware unavailable on hosted x86-64 runner")
                      "durability_wear" (get nat-wrap "durability_wear")
                      "footprint" fp-m
-                     "s2_vs_c11_o3" s2-m))
-         (n-ops (get (get res-m "native_x86_64_o2") "ops"))
+                     "s2_vs_c11_o3" s2-m
+                     "rivals_vs_sqlite3" rivals-m))
+         (n-ops n-ops0)
          (w-ops (get wasm-m "ops")))
     (if (not (check-results-schema res-m strict)) (error "refusing to write invalid benchmark results") t)
     (write-file "bench/alien_os/alienfs_results.json" (cat (json/stringify res-m) "\n"))

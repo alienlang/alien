@@ -640,7 +640,7 @@
                        1))
            (raw (ffi-read-str ptr nlen))
            (be (os-fs-make-ram-backend 4096 16 nlen))
-           (sm (make-simmedia raw (map) nil nil (map) nil "" -1 0 0 0 0 nil 1 ""))
+           (sm (os-fs-sim-media-from-bytes raw))
            (nonce (cat "wasm-remount-" (str prev-bid)))
            (rm (os-fs-mount be sm (FS-TIER-T1) nil prev-bid nonce
                             (default-domains) nil nil nil 4096)))

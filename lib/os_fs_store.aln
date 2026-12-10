@@ -33,7 +33,7 @@
     fsstore-locked-blob-cids fsstore-wiped-spaces fsstore-broker-resvs fsstore-next-resv-id
     os-fs-format os-fs-mount os-fs-provision-boot os-fs-mint-broker-auth os-fs-mint-compositor-auth os-fs-mint-transport-auth
     os-fs-store-add-resv os-fs-store-del-resv os-fs-enter-delivery-shared os-fs-leave-delivery-shared os-fs-broker-acquire-gates-id
-    os-fs-enter-delivery-excl os-fs-leave-delivery-excl os-fs-enter-space-barrier os-fs-leave-space-barrier os-fs-enter-space-barrier-id os-fs-leave-space-barrier-id os-fs-enter-dom-prov os-fs-leave-dom-prov os-fs-enter-dom-prov-id os-fs-leave-dom-prov-id os-fs-broker-release-gates-id fsstore-held-spaces fsstore-held-doms fsstore-active-handoffs fsstore-next-handoff-id fsstore-extent-cids os-fs-resv-has-active-handoff-p
+    os-fs-enter-delivery-excl os-fs-leave-delivery-excl os-fs-enter-space-barrier os-fs-leave-space-barrier os-fs-enter-space-barrier-id os-fs-leave-space-barrier-id os-fs-enter-dom-prov os-fs-leave-dom-prov os-fs-enter-dom-prov-id os-fs-leave-dom-prov-id os-fs-broker-release-gates-id fsstore-held-spaces fsstore-held-doms fsstore-active-handoffs fsstore-next-handoff-id fsstore-extent-cids fsstore-wire-cache os-fs-store-with-wire-cache os-fs-resv-has-active-handoff-p
     os-fs-quarantine-latch os-fs-emergency-quarantine os-fs-emergency-quarantine-from-handoff os-fs-pinned-delta-bytes
     os-fs-register-domain os-fs-respawn-domain os-fs-get-domain os-fs-set-domain
     os-fs-cap-derive os-fs-cap-revoke-slot os-fs-check-egress os-fs-mint-root-cap
@@ -100,7 +100,7 @@
     (guards GuardState)
     (locked-recs (list LogRecord)) (locked-slices (map i64 str))
     (locked-blob-cids (map str bool)) (wiped-spaces (list i64))
-    (broker-resvs (map i64 NetBrokerReservation)) (next-resv-id i64) (held-spaces (map i64 i64)) (held-doms (map i64 i64)) (active-handoffs (map i64 (vec i64))) (next-handoff-id i64) (extent-cids (pair (map str bool) i64)))
+    (broker-resvs (map i64 NetBrokerReservation)) (next-resv-id i64) (held-spaces (map i64 i64)) (held-doms (map i64 i64)) (active-handoffs (map i64 (vec i64))) (next-handoff-id i64) (extent-cids (pair (map str bool) i64)) (wire-cache (map i64 (vec any))))
 
   (def os-fs-outcome-ok-p ((o FsOutcome)) -> bool (fx= (fsoutcome-kind o) (FS-OUTCOME-OK)))
 
@@ -117,7 +117,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def os-fs-set-media ((st FsStore) (m any)) -> FsStore (store-with-media st m))
 
@@ -139,7 +139,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def os-fs-store-with-caps ((st FsStore) (ct (map i64 acc/CapRecord)) (nslot i64)) -> FsStore
     (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st)
@@ -152,7 +152,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- pin-stream-slots ((ks (list i64)) (sm (map i64 acc/StreamHandle)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null ks) acc
@@ -198,7 +198,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- store-with-flags ((st FsStore) (qp bool) (q bool) (rp bool) (ndt bool) (guards GuardState)) -> FsStore
     (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st)
@@ -210,13 +210,15 @@
                   qp q rp ndt (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) guards
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- store-with-blobs-locs ((st FsStore) (blobs (map str str)) (locs (map str (vec i64)))) -> FsStore
-    (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) blobs locs (fsstore-cap-table st) (fsstore-domains st) (fsstore-streams st) (fsstore-hot-segments st) (fsstore-pending-cids st) (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st) (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+    (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) blobs locs (fsstore-cap-table st) (fsstore-domains st) (fsstore-streams st) (fsstore-hot-segments st) (fsstore-pending-cids st) (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st) (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
-  (def- store-with-blobs-locs-cnt ((st FsStore) (blobs (map str str)) (locs (map str (vec i64))) (ecnt (pair (map str bool) i64))) -> FsStore
-    (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) blobs locs (fsstore-cap-table st) (fsstore-domains st) (fsstore-streams st) (fsstore-hot-segments st) (fsstore-pending-cids st) (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st) (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) ecnt))
+  (def- store-with-blobs-locs-cnt ((st FsStore) (blobs (map str str)) (locs (map str (vec i64))) (ecnt (pair (map str bool) i64)) (wc (map i64 (vec any)))) -> FsStore
+    (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st) (fsstore-ro-token st) (fsstore-ro-epoch st) (fsstore-promoted-rw st) (fsstore-spaces st) blobs locs (fsstore-cap-table st) (fsstore-domains st) (fsstore-streams st) (fsstore-hot-segments st) (fsstore-pending-cids st) (fsstore-pinned-views st) (fsstore-next-space-id st) (fsstore-next-slot-id st) (fsstore-next-stream-id st) (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-lru-clock st) (fsstore-enc-mode st) (fsstore-quarantine-pending st) (fsstore-quarantined st) (fsstore-repair-pending st) (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st) (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st) (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) ecnt wc))
+  (def os-fs-store-with-wire-cache ((st FsStore) (wc (map i64 (vec any)))) -> FsStore
+    (store-with-blobs-locs-cnt st (fsstore-blobs st) (fsstore-blob-locs st) (fsstore-extent-cids st) wc))
 
   (def os-fs-store-node-getter ((st FsStore)) -> (fn (str) (res/Result str str))
     (let ((be (fsstore-backend st)) (m (fsstore-media st)) (bl (fsstore-blobs st)) (lc (fsstore-blob-locs st)))
@@ -252,7 +254,7 @@
                   ndt (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def os-fs-store-quarantined-p ((st FsStore)) -> bool
     (or (fsstore-quarantined st) (fsstore-quarantine-pending st) (fsstore-fallback-quarantine st)))
@@ -268,7 +270,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) g
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) hs hd (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) hs hd (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- store-with-handoffs ((st FsStore) (g GuardState) (hs (map i64 i64)) (hd (map i64 i64))
                              (ah (map i64 (vec i64))) (nhid i64)) -> FsStore
@@ -282,7 +284,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) g
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) hs hd ah nhid (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) hs hd ah nhid (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- store-with-pending-mirror ((st FsStore) (pm bool)) -> FsStore
     (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st)
@@ -295,7 +297,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   pm (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- store-with-emerg-pending ((st FsStore) (ep bool)) -> FsStore
     (make-fsstore (fsstore-tier st) (fsstore-boot-id st) (fsstore-sb st) (fsstore-backend st) (fsstore-media st)
@@ -308,7 +310,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) ep (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st) (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def- enter-quarantine ((st FsStore) (nor-dirty bool)) -> FsStore
     (let* ((g (fsstore-guards st))
@@ -390,7 +392,7 @@
                   (fsstore-nor-dirty-tail st) (fsstore-aosk-mirror-degraded st) (fsstore-staged-slot-pending st)
                   (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st) (fsstore-guards st)
                   (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
-                  (fsstore-wiped-spaces st) rm nrid (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))
+                  (fsstore-wiped-spaces st) rm nrid (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st)))
 
   (def os-fs-store-add-resv ((st FsStore) (now-ms i64) (sid i64) (oid i64) (cid str) (sz i64) (cslot i64) (sep i64)
                              (os i64) (od i64) (og i64) (oep i64) (pep i64) (cls i64) (fgn i64)
@@ -815,6 +817,7 @@
         (car acc))))
 
   (def- retire-dead-streams-after ((st FsStore)) -> FsStore
+    (if (fx= (len (fsstore-pinned-views st)) 0) st
     (let* ((sps (fsstore-spaces st))
            (pr (map-fold (lambda ((acc (pair (map i64 acc/StreamHandle) (map i64 StreamPin))) (sh-id i64) (pin StreamPin))
                              -> (pair (map i64 acc/StreamHandle) (map i64 StreamPin))
@@ -834,7 +837,7 @@
           (fsstore-pending-aosb-mirror st) (fsstore-fallback-quarantine st) (fsstore-emerg-q-pending st)
           (fsstore-guards st) (fsstore-locked-recs st) (fsstore-locked-slices st) (fsstore-locked-blob-cids st)
           (fsstore-wiped-spaces st) (fsstore-broker-resvs st) (fsstore-next-resv-id st)
-          (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st)))))
+          (fsstore-held-spaces st) (fsstore-held-doms st) (fsstore-active-handoffs st) (fsstore-next-handoff-id st) (fsstore-extent-cids st) (fsstore-wire-cache st))))))
 
   (def- check-live-pinned-snap-quota ((st FsStore) (sids (list i64)) (spaces (map i64 SpaceState))) -> (res/Result bool str)
     (if (null sids) (res/Ok t)
@@ -845,31 +848,46 @@
 
   (def- finish-pub-ok ((st1 FsStore) (sb1 Superblock) (sb2 Superblock) (m2 any) (sps1 (map i64 SpaceState))
                         (bls1 (map str str)) (nsid1 i64) (new-last-seq i64) (nsnap1 i64)
-                        (bfrs (list str)) (mfrs (list str)) (pb-off i64) (ls i64) (le i64) (mpl i64) (ecnt1 (pair (map str bool) i64))) -> FsStore
+                        (bfrs (list str)) (mfrs (list str)) (pb-off i64) (ls i64) (le i64) (mpl i64)
+                        (ecnt1 (pair (map str bool) i64)) (wc1 (map i64 (vec any)))) -> FsStore
     (let* ((locs-b (os-fs-index-placed-frames bfrs (superblock-ring-tail sb1) ls le mpl (fsstore-blob-locs st1)))
            (locs-m (os-fs-index-placed-frames mfrs pb-off ls le mpl locs-b))
            (bls-t (os-fs-trim-blobs-t1 bls1 (fsstore-tier st1))))
       (store-with-blobs-locs-cnt (retire-dead-streams-after
-        (os-fs-store-with-durable st1 sb2 m2 sps1 bls-t nsid1 (fx+ new-last-seq 1) nsnap1 nil)) bls-t locs-m ecnt1)))
+        (os-fs-store-with-durable st1 sb2 m2 sps1 bls-t nsid1 (fx+ new-last-seq 1) nsnap1 nil)) bls-t locs-m ecnt1 wc1)))
 
-  ;; Stage-2 wire write & dual-mirror AOSB publish under SpaceCommitBarrier (extracted so both fns <= 150 LOC).
+  ;; Stage-2 wire write & dual-mirror AOSB publish under SpaceCommitBarrier (reuses pre-encoded Phase-1 frames when non-compacted).
   (def- publish-write-phase2 ((st1 FsStore) (be FsBackend) (sb1 Superblock) (b-recs (list LogRecord)) (m-recs (list LogRecord))
                               (sps1 (map i64 SpaceState)) (bls1 (map str str)) (nsid1 i64) (nsnap1 i64) (val1 any)
-                              (allow-sec-reserve bool) (esec i64) (fast-skip bool)) -> (pair FsOutcome bool)
-    (let* ((ls (superblock-log-start sb1)) (le (fx+ ls (superblock-ring-cap sb1)))
-           (pu (superblock-prog-unit sb1)) (mpl (superblock-max-rec-payload sb1)) (eb1 (superblock-erase-block-size sb1))
-           (en-b (encode-recs-list b-recs (fsstore-next-seq st1) nil)) (bfrs (cdr en-b))
-           (en-m (encode-recs-list m-recs (car en-b) nil)) (new-last-seq (fx- (car en-m) 1))
-           (pb (if (null b-recs) (cons (superblock-ring-tail sb1) "") (os-fs-plan-records-bytes bfrs (superblock-ring-tail sb1) ls le pu mpl)))
-           (pm (os-fs-plan-records-bytes (cdr en-m) (car pb) ls le pu mpl)) (new-rt (car pm))
-           (tot-w (fx+ (len (cdr pb)) (len (cdr pm)))) (avail2 (fx- (superblock-ring-cap sb1) (ring-used-bytes sb1)))
+                              (allow-sec-reserve bool) (esec i64) (fast-skip bool) (pre (? (vec any))) (wc1 (map i64 (vec any)))) -> (pair FsOutcome bool)
+    (let* ((ls (superblock-log-start sb1))
+           (le (fx+ ls (superblock-ring-cap sb1)))
+           (pu (superblock-prog-unit sb1))
+           (mpl (superblock-max-rec-payload sb1))
+           (eb1 (superblock-erase-block-size sb1))
+           (en-b (if (not (null pre)) (at pre 0) (encode-recs-list b-recs (fsstore-next-seq st1) nil)))
+           (bfrs (cdr en-b))
+           (en-m (if (not (null pre)) (at pre 1) (encode-recs-list m-recs (car en-b) nil)))
+           (new-last-seq (fx- (car en-m) 1))
+           (pb
+             (cond
+               ((not (null pre)) (at pre 2))
+               ((null b-recs) (cons (superblock-ring-tail sb1) ""))
+               (t
+                (os-fs-plan-records-bytes bfrs (superblock-ring-tail sb1) ls le pu mpl))))
+           (pm (if (not (null pre)) (at pre 3) (os-fs-plan-records-bytes (cdr en-m) (car pb) ls le pu mpl)))
+           (new-rt (car pm))
+           (tot-w (fx+ (len (cdr pb)) (len (cdr pm))))
+           (avail2 (fx- (superblock-ring-cap sb1) (ring-used-bytes sb1)))
            (sb-post (make-superblock 1 (superblock-flags sb1) (superblock-sb-seq sb1) new-last-seq (superblock-ckpt-seq sb1)
                                      ls (superblock-ring-cap sb1) (superblock-ring-head sb1) new-rt eb1
                                      (superblock-key-epoch sb1) (superblock-store-uuid sb1) mpl pu))
-           (occ-post1 (os-fs-active-occ-blks sb-post eb1)) (tot1 (fx/ (superblock-ring-cap sb1) eb1))
+           (occ-post1 (os-fs-active-occ-blks sb-post eb1))
+           (tot1 (fx/ (superblock-ring-cap sb1) eb1))
            (r-pc1 (if fast-skip (res/Ok 0) (prosp-compact-blks st1 sps1 bls1 nsid1 new-rt (not allow-sec-reserve))))
            (pc1 (if (res/ok-p r-pc1) (res/ok-val r-pc1) 0))
-           (ec1 (fsstore-extent-cids st1)) (pa1 (os-fs-count-added-cids b-recs m-recs (car ec1)))
+           (ec1 (fsstore-extent-cids st1))
+           (pa1 (if (not (null pre)) (at pre 4) (os-fs-count-added-cids b-recs m-recs (car ec1))))
            (ecnt1 (cons (cdr pa1) (fx+ (cdr ec1) (car pa1))))
            (rb-post (if fast-skip (res/Ok t)
                       (let ((r (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st1) (fsstore-tier st1))))
@@ -899,13 +917,15 @@
                  (let* ((sb2 (make-superblock (superblock-version sb1) (superblock-flags sb1) (fx+ (superblock-sb-seq sb1) 1) new-last-seq
                                               (superblock-ckpt-seq sb1) ls (superblock-ring-cap sb1) (superblock-ring-head sb1) new-rt eb1
                                               (superblock-key-epoch sb1) (superblock-store-uuid sb1) mpl pu))
-                        (pa (os-fs-publish-aosb be mb sb2)) (m2 (car pa)))
+                        (ac0 (get-or (fsstore-wire-cache st1) -1 nil))
+                        (pa (os-fs-publish-aosb-cached be mb sb2 ac0)) (m2 (at pa 0)) (ac1 (at pa 3))
+                        (wc2 (if (null ac1) (del wc1 -1) (put wc1 -1 ac1))))
                    (cond
-                     ((fx= (car (cdr pa)) (FS-AOSB-OK))
-                      (cons (make-fsoutcome (FS-OUTCOME-OK) (finish-pub-ok st1 sb1 sb2 m2 sps1 bls1 nsid1 new-last-seq nsnap1 bfrs (cdr en-m) (car pb) ls le mpl ecnt1) val1 "") nil))
-                     ((fx= (car (cdr pa)) (FS-AOSB-FAIL-MIRROR))
-                      (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-pending-mirror (store-with-media st1 m2) t) (fsbackend-nor-mode be)) nil (cdr (cdr pa))) nil))
-                     (t (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 m2) (fsbackend-nor-mode be)) nil (cdr (cdr pa))) nil))))))))))))
+                     ((fx= (at pa 1) (FS-AOSB-OK))
+                      (cons (make-fsoutcome (FS-OUTCOME-OK) (finish-pub-ok st1 sb1 sb2 m2 sps1 bls1 nsid1 new-last-seq nsnap1 bfrs (cdr en-m) (car pb) ls le mpl ecnt1 wc2) val1 "") nil))
+                     ((fx= (at pa 1) (FS-AOSB-FAIL-MIRROR))
+                      (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-pending-mirror (store-with-media st1 m2) t) (fsbackend-nor-mode be)) nil (at pa 2)) nil))
+                     (t (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 m2) (fsbackend-nor-mode be)) nil (at pa 2)) nil))))))))))))
   ;; Publish a batch of blob + metadata records atomically with optional prerequisite compaction.
   (def os-fs-publish-atomic-tracked ((st FsStore) (blob-recs (list LogRecord)) (meta-recs (list LogRecord))
                                      (new-spaces (map i64 SpaceState)) (new-blobs (map str str))
@@ -915,13 +935,13 @@
       ((os-fs-store-quarantined-p st) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: store quarantined") nil))
       ((fsstore-repair-pending st) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: repair_pending blocks writes") nil))
       ((not (fsstore-promoted-rw st)) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RO: store not promoted read-write") nil))
-      ((not (os-fs-pub-counters-ok-p (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st) (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces))
+      ((not (os-fs-pub-counters-ok-p-fast (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st) (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces (fsstore-spaces st)))
        (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: persisted 52-bit counter ceiling exhausted") nil))
       (t
-       (let ((rb (let ((r (os-fs-check-live-pub-budgets new-spaces (fsstore-wiped-spaces st) (fsstore-tier st))))
-                   (cond ((res/err-p r) r) ((fx= (len (fsstore-pinned-views st)) 0) (res/Ok t))
-                         (t (check-live-pinned-snap-quota st (map-keys new-spaces) new-spaces)))))
-             (mpl0 (superblock-max-rec-payload (fsstore-sb st))))
+       (let* ((rwc (os-fs-check-live-pub-budgets-fast new-spaces (fsstore-spaces st) (fsstore-wire-cache st) (fsstore-wiped-spaces st) (fsstore-tier st)))
+              (rb (cond ((res/err-p rwc) (res/Err (res/err-err rwc))) ((fx= (len (fsstore-pinned-views st)) 0) (res/Ok t))
+                        (t (check-live-pinned-snap-quota st (map-keys new-spaces) new-spaces))))
+              (mpl0 (superblock-max-rec-payload (fsstore-sb st))))
          (cond
            ((res/err-p rb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rb)) nil))
            ((or (not (recs-within-max-p blob-recs mpl0)) (not (recs-within-max-p meta-recs mpl0)))
@@ -938,7 +958,7 @@
                    (est-rt (car pm0))
                    (sb-est (make-superblock 1 (superblock-flags sb) (superblock-sb-seq sb) (fx+ (superblock-durable-seq sb) 1) (superblock-ckpt-seq sb) ls0 rc0 (superblock-ring-head sb) est-rt eb (superblock-key-epoch sb) (superblock-store-uuid sb) mpl0 (superblock-prog-unit sb)))
                    (occ-post0 (os-fs-active-occ-blks sb-est eb)) (tot-b (fx/ rc0 eb)) (tot-w0 (fx+ (len (cdr pb0)) (len (cdr pm0))))
-                   (ec0 (fsstore-extent-cids st)) (n-add0 (car (os-fs-count-added-cids blob-recs meta-recs (car ec0))))
+                   (ec0 (fsstore-extent-cids st)) (pa0 (os-fs-count-added-cids blob-recs meta-recs (car ec0))) (n-add0 (car pa0))
                    (over-new (fx> n-add0 (os-fs-profile-max-blobs (fsstore-tier st)))) (over-bl (fx> (fx+ (cdr ec0) n-add0) (os-fs-profile-max-blobs (fsstore-tier st))))
                    (ub-ok (and (null (fsstore-locked-recs st)) (fx= (len (fsstore-locked-slices st)) 0) (null (fsstore-pending-cids st))
                                (fx= (len (fsstore-pinned-views st)) 0) (fx= (len (fsstore-locked-blob-cids st)) 0)
@@ -968,9 +988,9 @@
                                        (res/Ok (vec blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val))))
                             (out (if (res/err-p rebuilt)
                                    (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rebuilt)) nil)
-                                   (let ((rv (res/ok-val rebuilt)))
+                                   (let ((rv (res/ok-val rebuilt)) (pre0 (if need-compact nil (vec eb0 em0 pb0 pm0 pa0))))
                                      (publish-write-phase2 st1 be (fsstore-sb st1) (at rv 0) (at rv 1) (at rv 2) (at rv 3) (at rv 4) (at rv 5) (at rv 6)
-                                                           allow-sec-reserve esec (and (not need-compact) ub-ok)))))
+                                                           allow-sec-reserve esec (and (not need-compact) ub-ok) pre0 (if need-compact (map) (res/ok-val rwc))))))
                             (oo (car out)))
                        (cons (make-fsoutcome (fsoutcome-kind oo) (os-fs-leave-space-barrier-id (fsoutcome-store oo) tgt-sid)
                                              (fsoutcome-val oo) (fsoutcome-err oo)) (cdr out))))))))))))))
@@ -1022,13 +1042,14 @@
                (if (res/err-p (cdr pm))
                  (res/Err (res/err-err (cdr pm)))
                  (let* ((sb (make-superblock 1 1 1 0 0 ls rc ls ls eb 1 store-uuid mrp pu))
-                        (pr (os-fs-publish-aosb be (car pm) sb)))
-                   (if (not (fx= (car (cdr pr)) (FS-AOSB-OK)))
-                     (res/Err (cat "ERR_IO: format AOSB failed: " (cdr (cdr pr))))
-                     (res/Ok (make-fsstore tier (os-fs-derive-boot-id boot-nonce) sb be (car pr)
+                        (pr (os-fs-publish-aosb-cached be (car pm) sb nil)))
+                   (if (not (fx= (at pr 1) (FS-AOSB-OK)))
+                     (res/Err (cat "ERR_IO: format AOSB failed: " (at pr 2)))
+                     (res/Ok (make-fsstore tier (os-fs-derive-boot-id boot-nonce) sb be (at pr 0)
                                            tok ep t (map) (map) (map) (map) (map) (map) (map) nil (map)
                                            1 1 1 1 1 0 nil nil nil nil nil nil nil nil nil nil
-                                           (empty-guards) nil (map) (map) nil (map) 1 (map) (map) (map) 1 (cons (map) 0))))))))))))))))
+                                           (empty-guards) nil (map) (map) nil (map) 1 (map) (map) (map) 1 (cons (map) 0)
+                                           (if (null (at pr 3)) (map) (put (map) -1 (at pr 3))))))))))))))))))
 
   ;; Verify boot Spaces & BootSealedSpec manifests (0 os_access_cert imports: uses os-fs-blob-build-tree directly!).
   (def- verify-boot-spaces ((specs (list prof/SpacePolicy)) (spaces (map i64 SpaceState))
@@ -1162,7 +1183,7 @@
                                        (replaystate-next-space-id rs) 1 1 (fx+ (superblock-durable-seq sb) 1) nsnap 0
                                        enc-mode t t nil (replaystate-nor-dirty-tail rs) nil nil nil t nil
                                        (empty-guards) (replaystate-locked-recs rs) (replaystate-locked-slices rs)
-                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs))))
+                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map))))
                 (enc-mode
                  ;; Provisional Phase 1 state on encrypted store: ZERO Step C writes and ZERO caps until Phase 2!
                  (res/Ok (make-fsstore tier bid sb be m0 tok ro-ep nil (replaystate-spaces rs) (replaystate-blobs rs) (replaystate-blob-locs rs)
@@ -1171,7 +1192,7 @@
                                        enc-mode nil nil nil (replaystate-nor-dirty-tail rs) nil nil
                                        (mountscanresult-pending-mirror scan) nil nil (empty-guards)
                                        (replaystate-locked-recs rs) (replaystate-locked-slices rs)
-                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs))))
+                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map))))
                 (t
                  (if (not (fsbackend-erase-evidence-ok be))
                    (res/Err "ERR_INVAL: writable mount requires erase-evidence-qualified backend")
@@ -1195,7 +1216,7 @@
                                                        enc-mode nil nil nil (replaystate-nor-dirty-tail rs)
                                                        nil nil nil nil nil (empty-guards)
                                                        (replaystate-locked-recs rs) (replaystate-locked-slices rs)
-                                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs)))
+                                                       (replaystate-locked-blob-cids rs) (replaystate-wiped-spaces rs) (map) 1 (map) (map) (map) 1 (replaystate-extent-cids rs) (map)))
                                       (st1 (if (fsstore-nor-dirty-tail st0)
                                              (let ((co (os-fs-compact st0)))
                                                (if (os-fs-outcome-ok-p co) (fsoutcome-store co) nil))
@@ -1776,7 +1797,7 @@
                                             (st-ok (store-with-blobs-locs-cnt
                                                      (os-fs-store-with-durable st-gc sb2 (car es) sps1 bls-c
                                                        (fsstore-next-space-id st-gc) (fx+ last-seq 1) (fsstore-next-snap-id st-gc) nil)
-                                                     bls-c locs-c (cons keep-set (len kc)))))
+                                                     bls-c locs-c (cons keep-set (len kc)) (fsstore-wire-cache st-gc))))
                                        (if (res/err-p (cdr es))
                                          (let ((sq (enter-quarantine st-ok nil)))
                                            (make-fsoutcome (FS-OUTCOME-COMMITTED-REPAIR)
