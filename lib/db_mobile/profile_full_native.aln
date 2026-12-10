@@ -3,6 +3,7 @@
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_full :as fstep)
+(import db_mobile.ffi_lib :as flib)
 (import db_mobile.ffi_serve_native :as srv)
 
 ;; Initialize one FullState handle payload for the native serve loop.
@@ -21,5 +22,25 @@
 (def adm-serve-loop ((ctx int)) -> i64 !ffi
   (srv/native-adm-serve-loop ctx full-init-cb full-step-cb))
 
+;; Open a per-thread R1 handle for the full profile; returns handle > 0 or ABI error.
+(def adm-open-r1 () -> i64 !ffi
+  (flib/r1-adm-open (full-init-cb)))
+
+;; Execute one ADMQ request on per-thread R1 handle h; returns response length > 0 or ABI error.
+(def adm-step-r1 ((h int) (req-ptr int) (req-len int)) -> i64 !ffi
+  (flib/r1-adm-step h req-ptr req-len full-step-cb))
+
+;; Read the pending ADMR response from per-thread R1 handle h into dst[0..cap).
+(def adm-read-r1 ((h int) (dst int) (cap int)) -> i64 !ffi
+  (flib/r1-adm-read h dst cap))
+
+;; Close and free per-thread R1 handle h.
+(def adm-close-r1 ((h int)) -> i64 !ffi
+  (flib/r1-adm-close h))
+
 (export-c "adm_profile_level" adm-profile-level () -> i64)
 (export-c "adm_serve_loop" adm-serve-loop ((ctx c-ptr)) -> i64)
+(export-c "adm_open_r1" adm-open-r1 () -> i64)
+(export-c "adm_step_r1" adm-step-r1 ((h i64) (req-ptr c-ptr) (req-len i64)) -> i64)
+(export-c "adm_read_r1" adm-read-r1 ((h i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_close_r1" adm-close-r1 ((h i64)) -> i64)

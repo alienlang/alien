@@ -1,10 +1,12 @@
-;;; Thin !ffi embedding shell over the runtime GC-rooted FFI state slot for wasm32 builds of AlienDB Mobile
-;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.2 option E, 5.4, 5.6, 15.2).
+;;; Thin !ffi embedding shell over the runtime GC-rooted FFI state slot (wasm32) and R1 per-thread handles
+;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 5.2, 5.3, 5.4, 5.6, 15.2).
 ;;; Keeps zero extern-c imports so wasm32 modules instantiate with zero host-function imports.
 (module db_mobile.ffi_lib
   (export
-    wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close)
+    wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
+    r1-adm-open r1-adm-step r1-adm-read r1-adm-close)
 
+  (import db_mobile.proto :as pr)
   (import db_mobile.ffi_slot :as sl)
 
   ;; Read or initialize the per-instance FfiSlotTable stored in the GC-rooted FFI state slot (up to 4 handles).
@@ -66,4 +68,88 @@
            (pr0 (sl/ffi-table-close tbl h)))
       (if (fx= (cdr pr0) 0)
         (progn (ffi-state-set (car pr0)) 0)
-        (cdr pr0)))))
+        (cdr pr0))))
+
+  ;; Open a new per-thread R1 library handle initialized with init-payload; returns handle > 0 or ADM-ABI-ERR-FULL.
+  (def (r1-adm-open s) ((init-payload s)) -> i64 !ffi
+    (let ((h (ffi-handle-new (sl/make-ffislot 0 (sl/ADM-SLOT-IDLE) "" nil init-payload))))
+      (if (fx> h 0) h (sl/ADM-ABI-ERR-FULL))))
+
+  ;; Execute one ADMQ request on per-thread R1 handle h via pure step-fn; returns resp len > 0 or ABI error -1..-15.
+  ;; Transitions handle to busy via ffi-handle-take so reentrancy fails closed and any trap auto-poisons h on unwind.
+  (def (r1-adm-step s) ((h int) (req-ptr int) (req-len int)
+                        (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
+    (if (not (fixnump h))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((vp (ffi-handle-valid-p h))
+            (len-rc (sl/ffi-check-exec-len req-len nil)))
+        (cond
+          ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+          ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+          ((not (fx= vp 1)) (sl/ADM-ABI-ERR-BAD-HANDLE))
+          ((fx< len-rc 0) len-rc)
+          ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
+          (t
+           (let ((slot (ffi-handle-take h)))
+             (if (null slot)
+               (sl/ADM-ABI-ERR-BUSY)
+               (let ((st (sl/ffislot-state slot)))
+                 (cond
+                   ((fx= st (sl/ADM-SLOT-PENDING))
+                    (ffi-handle-put h slot) (sl/ADM-ABI-ERR-RESP-PENDING))
+                   ((fx= st (sl/ADM-SLOT-POISONED))
+                    (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))
+                   (t
+                    (let* ((raw (ffi-read-str req-ptr len-rc))
+                           (out (funcall step-fn (sl/ffislot-payload slot) raw))
+                           (new-p (car out))
+                           (resp (car (cdr out)))
+                           (pois (cdr (cdr out)))
+                           (rlen (len resp)))
+                      (if (or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen (pr/ADMR-MAX-BYTES)))
+                        (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))
+                        (progn
+                          (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p))
+                          rlen)))))))))))))
+
+  ;; Copy pending ADMR response of R1 handle h into dst[0..cap); returns len, -len if cap < len, or ABI error -1..-15.
+  (def (r1-adm-read s) ((h int) (dst int) (cap int)) -> i64 !ffi
+    (if (not (fixnump h))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((vp (ffi-handle-valid-p h))
+            (cap-rc (sl/ffi-check-read-cap cap)))
+        (cond
+          ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+          ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+          ((not (fx= vp 1)) (sl/ADM-ABI-ERR-BAD-HANDLE))
+          ((fx< cap-rc 0) cap-rc)
+          (t
+           (let ((slot (ffi-handle-take h)))
+             (if (null slot)
+               (sl/ADM-ABI-ERR-BUSY)
+               (let ((st (sl/ffislot-state slot)))
+                 (cond
+                   ((fx= st (sl/ADM-SLOT-IDLE))
+                    (ffi-handle-put h slot) (sl/ADM-ABI-ERR-NO-RESP))
+                   ((fx= st (sl/ADM-SLOT-POISONED))
+                    (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))
+                   (t
+                    (let* ((resp (sl/ffislot-pending slot))
+                           (rlen (len resp)))
+                      (cond
+                        ((fx< cap-rc rlen) (ffi-handle-put h slot) (fx- 0 rlen))
+                        ((and (fx> rlen 0) (ffi-ptr-null? dst)) (ffi-handle-put h slot) (sl/ADM-ABI-ERR-SPAN))
+                        (t
+                         (ffi-write-bytes dst rlen resp)
+                         (if (sl/ffislot-poison-after slot)
+                           (ffi-handle-poison h)
+                           (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil (sl/ffislot-payload slot))))
+                         rlen)))))))))))))
+
+  ;; Close and free per-thread R1 handle h (live-idle or poisoned); returns 0 on success or ABI error -1/-4/-8.
+  (def (r1-adm-close s) ((h int)) -> i64 !ffi
+    (cond
+      ((not (fixnump h)) (sl/ADM-ABI-ERR-RANGE))
+      ((fx= (ffi-handle-valid-p h) 2) (sl/ADM-ABI-ERR-BUSY))
+      ((fx= (ffi-handle-free h) 1) 0)
+      (t (sl/ADM-ABI-ERR-BAD-HANDLE)))))
