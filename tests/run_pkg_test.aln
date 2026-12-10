@@ -1046,6 +1046,13 @@
       nil nil)
     (run-modes repo-dir alien "deflate --strict-types --caps none" "tests/deflate_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "deflate_stream compiles with --caps none --strict-types -O2"
+      (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/deflate_stream.aln"
+            "--bin" (sh/path-join tmp-dir "deflate_stream_core"))
+      nil nil)
+    (run-modes repo-dir alien "deflate_stream --strict-types --caps none" "tests/deflate_stream_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "deflate_stream" "tests/deflate_stream_test.aln")
     (run-marker-check repo-dir "deflate build production-extracted rev15/hint checker"
       (list alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln"
             "--bin" (sh/path-join tmp-dir "w4_prod_drv"))

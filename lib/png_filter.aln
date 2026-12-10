@@ -503,15 +503,18 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Direct flat-string non-interlaced row decode for 8/16-bit non-palette non-tRNS images.
-  (def- decode-direct-str-rows ((raw str) (pos i64) (prev str) (dst !u8-vec) (y i64) (h i64) (rb i64)
+  (def- decode-direct-str-rows ((raw str) (pos i64) (dst !u8-vec) (y i64) (h i64) (rb i64)
                                 (bpp i64)) -> (res/Result u8-vec str)
     (if (fx>= y h)
       (res/Ok (ops/freeze-u8-local dst))
-      (match (pu/unfilter-str-row raw pos prev (fx> y 0) rb bpp)
-        ((res/Err e) (res/Err e))
-        ((res/Ok row)
-         (let (((d1 !u8-vec) (u8-vec-copy-str dst (fx* y rb) row)))
-           (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) row d1 (fx+ y 1) h rb bpp))))))
+      (let* ((row-off (fx* y rb))
+             (prev-off (fx- row-off rb))
+             (has-prev (fx> y 0)))
+        (match (pu/unfilter-check-str-u8 raw pos (u8-vec-len dst) row-off prev-off has-prev rb bpp)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let (((d1 !u8-vec) (pu/unfilter-str-to-u8! raw pos dst row-off prev-off has-prev rb bpp)))
+             (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp)))))))
 
   ;; Fast path for non-interlaced 8-bit palette rows when all rows use filter 0 (avoids per-row substring copy).
   (def- decode-plte8-str-rows ((sp PngSpec) (ec ExpandCtx) (raw str) (pos i64) (prev str) (prev-pos i64)
@@ -1039,7 +1042,7 @@
              (let ((ec (make-expand-ctx sp)))
                (cond
                  ((and (fx= (pngspec-interlace sp) 0) (expandctx-direct ec))
-                  (match (decode-direct-str-rows raw 0 "" (u8-vec-make tot 0) 0 h out-rb bpp)
+                  (match (decode-direct-str-rows raw 0 (u8-vec-make tot 0) 0 h out-rb bpp)
                     ((res/Err e) (res/Err e))
                     ((res/Ok bv) (res/Ok (vec bv (vec) 0)))))
                  ((fx= (pngspec-interlace sp) 0)

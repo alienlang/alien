@@ -30,23 +30,45 @@
                 (find-chunk s n next (fx- left 1) data stop)))
              (t (find-chunk s n next (fx- left 1) start end)))))))
 
-  ;; Packs straight RGBA bytes directly into affine !u8-vec via R1 u8-vec-set-u32 (preserves RGB at zero alpha).
+  ;; Packs straight RGBA bytes directly into affine !u8-vec via R1 u8-vec-set-u32 (2x unrolled + tail).
   (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((v (i32-vec-ref src i))
-             (pixel (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
-        (rgba-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel)))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((v0 (i32-vec-ref src i))
+              (p0 (fxor (fxand v0 4278255360) (fxor (fxand (fxshr v0 16) 255) (fxshl (fxand v0 255) 16))))
+              (v1 (i32-vec-ref src (fx+ i 1)))
+              (p1 (fxor (fxand v1 4278255360) (fxor (fxand (fxshr v1 16) 255) (fxshl (fxand v1 255) 16))))
+              (o (fxshl i 2))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0)))
+         (rgba-u8! src (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
+      ((fx< i n)
+       (let* ((v (i32-vec-ref src i))
+              (pixel (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
+         (rgba-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel))))
+      (t out)))
 
-  ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing.
+  ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing (2x unrolled + tail).
   (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let* ((v (i32-vec-ref src i))
-             (g (fxand (fxshr v 8) 255))
-             (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
-             (pixel (fxor (fxand v 4278255360) (fxor (fxshr rb 16) (fxshl (fxand rb 255) 16)))))
-        (rgba-green-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel)))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((v0 (i32-vec-ref src i))
+              (g0 (fxand (fxshr v0 8) 255))
+              (rb0 (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935))
+              (p0 (fxor (fxand v0 4278255360) (fxor (fxshr rb0 16) (fxshl (fxand rb0 255) 16))))
+              (v1 (i32-vec-ref src (fx+ i 1)))
+              (g1 (fxand (fxshr v1 8) 255))
+              (rb1 (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935))
+              (p1 (fxor (fxand v1 4278255360) (fxor (fxshr rb1 16) (fxshl (fxand rb1 255) 16))))
+              (o (fxshl i 2))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0)))
+         (rgba-green-u8! src (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
+      ((fx< i n)
+       (let* ((v (i32-vec-ref src i))
+              (g (fxand (fxshr v 8) 255))
+              (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
+              (pixel (fxor (fxand v 4278255360) (fxor (fxshr rb 16) (fxshl (fxand rb 255) 16)))))
+         (rgba-green-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel))))
+      (t out)))
 
   ;; Pre-swizzles a 256-entry ARGB palette into little-endian RGBA u32 words (stored in i64-vec for zero s32 overhead).
   (def- swizzle-pal-rgba ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
@@ -56,12 +78,19 @@
              (px (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
         (swizzle-pal-rgba pal (fx+ i 1) (i64-vec-set out i px)))))
 
-  ;; Fuses final unbundled palette lookup directly into R1 u8-vec-set-u32 RGBA output (single pass, zero unbundle pass!).
+  ;; Fuses final unbundled palette lookup directly into R1 u8-vec-set-u32 RGBA output (2x unrolled + tail).
   (def- rgba-pal-u8! ((src i32-vec) (rpal i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
-      (let ((px (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))
-        (rgba-pal-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((p0 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255)))
+              (p1 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 1)) 8) 255)))
+              (o (fxshl i 2))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0)))
+         (rgba-pal-u8! src rpal (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
+      ((fx< i n)
+       (let ((px (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))
+         (rgba-pal-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px))))
+      (t out)))
 
   ;; Validates the VP8L signature, version and decoded raster size before reading transforms.
   (def- decode-chunk ((s str) (start i64) (end i64) (lim c/CodecLimits)) -> (res/Result img/Image str)

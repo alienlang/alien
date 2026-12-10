@@ -198,7 +198,26 @@
                "(an (match (w/webp-decode-anim ani (w/webp-anim-default-limits)) ((res/Err e) e) "
                "((res/Ok a) (cat (str (len (w/webpanimation-frames a))) \":\" (str (w/webpanimation-loop-count a)) \":\" (psha (w8-cat-frs (w/webpanimation-frames a) (strbuf-new 256)))))))) "
                "(cat pr \"|\" im \"|\" ap \"|\" an))")
-          "2e77b263a214ef0179d4054a793b0cf845cfcc8009f08c6dfe955be9803de7bf"))))
+          "2e77b263a214ef0179d4054a793b0cf845cfcc8009f08c6dfe955be9803de7bf")
+    (list "deflate_stream"
+          (cat "(import result :as res)\n(import deflate :as z)\n(import deflate_stream :as ds)\n"
+               "(def- ds-probe-drain ((s ds/ZlibStream) (acc str) (k i64)) -> str\n"
+               "  (if (fx<= k 0) \"timeout\"\n"
+               "    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s 3 7))\n"
+               "           (o (ds/zlib-stream-out s1)) (st (ds/zlibstep-status o))\n"
+               "           (a1 (if (fx> (ds/zlibstep-produced o) 0) (cat acc (ds/zlibstep-bytes o)) acc)))\n"
+               "      (cond ((fx= st 1) a1) ((fx= st -1) (ds/zlibstep-err-msg o)) (t (ds-probe-drain s1 a1 (fx- k 1)))))))\n")
+          (cat "(let* ((payload \"alien-deflate-stream-wasm32-probe-0123456789-abcdef-0123456789\") "
+               "(zb (z/zlib-compress payload)) (zn (len zb)) (mid (fxshr zn 1)) "
+               "(sl (list (cons 0 1) (cons 1 mid) (cons mid zn))) "
+               "(r-ok (ds-probe-drain (ds/zlib-stream-init-slices zb sl (len payload) 65536 1024 nil) \"\" 500)) "
+               "(ze (z/zlib-compress \"\")) "
+               "((se0 ds/ZlibStream) (ds/zlib-stream-init ze 0 (len ze) 0)) "
+               "((se1 ds/ZlibStream) (ds/zlib-stream-step! se0 64 0)) "
+               "(r-cap (str (ds/zlibstep-status (ds/zlib-stream-out se1)))) "
+               "(r-err (ds-probe-drain (ds/zlib-stream-init (cat zb \"X\") 0 (fx+ zn 1) 128) \"\" 500))) "
+               "(cat r-ok \"|\" r-cap \"|\" r-err))")
+          "d72784f05d29e84209a74809085049222a7e71fc154250157fd196bfe08c950d"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
@@ -694,5 +713,5 @@
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
              (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (nth 0 f-neg-l)))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=20 cells=4 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=21 cells=4 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
