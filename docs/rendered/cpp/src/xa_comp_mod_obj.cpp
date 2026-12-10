@@ -2752,7 +2752,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     }
   }();
-  const auto extra_roots = xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls);
+  const auto eb_roots = al_if((al_truthy(lib_p) && al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc))), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; });
+  const auto extra_roots = xa_append_fast(
+    eb_roots,
+    xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls)
+  );
   const auto u_refs0 = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), nullptr); });
   const auto ffi_fl = al_if(al_truthy(uses_jit_p), [&]() { return al_cons(true, true); }, [&]() { return xa_obj_ffi_ty_flags(exps, exts, cbs); });
   const auto obj_alts = [&]() -> AlVal {
@@ -3266,12 +3270,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
     }
   }();
-  const auto extra_roots = xa_obj_a64_jit_roots(
-    uses_jit_p,
-    xa_obj_a64_darwin_main_roots(
-      apple_p,
-      lib_p,
-      xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, nullptr, ir_refs, bclo_flbls)
+  const auto eb_roots = al_if((al_truthy(lib_p) && al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc))), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; });
+  const auto extra_roots = xa_append_fast(
+    eb_roots,
+    xa_obj_a64_jit_roots(
+      uses_jit_p,
+      xa_obj_a64_darwin_main_roots(
+        apple_p,
+        lib_p,
+        xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, nullptr, ir_refs, bclo_flbls)
+      )
     )
   );
   const auto u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), nullptr);
