@@ -1496,7 +1496,20 @@
                        (fx= (route/os-net-effective-zone-v6 v6-ll t ifcs-up) 0)
                        (fx= (route/os-net-effective-zone-v6 v6-onlink-gua t ifcs-up) 2)
                        (fx= (route/os-net-effective-zone-v6 v6-offlink-gua t ifcs-up) 3))
-                  "V2-06: fence -> up preserves IPv6 fields (own=0, link-local=0, on-link GUA=2, off-link GUA=3)" ok)))
+                  "V2-06: fence -> up preserves IPv6 fields (own=0, link-local=0, on-link GUA=2, off-link GUA=3)" ok))
+         ;; Native IPv6 route selection rejects unnormalized IPv4-mapped ::ffff:0:0/96 and ::/ff00::/8 gateway
+         (v6-mp (res/ok-val (url/os-net-ipv6-to-bytes "::ffff:93.184.216.34")))
+         (v6-zero (res/ok-val (url/os-net-ipv6-to-bytes "::")))
+         (v6-mcast (res/ok-val (url/os-net-ipv6-to-bytes "ff02::1")))
+         (m-zgw (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t v4-ip 24 1500 t v6-own 64 v6-ll v6-zero)))
+         (m-mgw (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t v4-ip 24 1500 t v6-own 64 v6-ll v6-mcast)))
+         (m-mgw5 (put (map) 1 (cs/make-netinterfacestate-v4 1 1 t v4-ip 24 1500 t v6-own 64 v6-ll
+                                                            (res/ok-val (url/os-net-ipv6-to-bytes "ff05::1:3")))))
+         (ok (chk (and (null (route/os-net-select-native-route-v6 (list 1) ifcs-up v6-mp))
+                       (null (route/os-net-select-native-route-v6 (list 1) m-zgw v6-offlink-gua))
+                       (null (route/os-net-select-native-route-v6 (list 1) m-mgw v6-offlink-gua))
+                       (null (route/os-net-select-native-route-v6 (list 1) m-mgw5 v6-offlink-gua)))
+                  "v2 native IPv6 route rejects unnormalized ::ffff:0:0/96 and ::/multicast gateways" ok)))
     ok))
 
 ;; Entry point executing all Phase 2A adversarial test groups.
