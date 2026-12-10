@@ -327,7 +327,7 @@ fun xaDwoCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: A
     val needBt = ((mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
     val bt = if (needBt != null) xaDwBaseTypes(cuOff0) else Pair("", emptyMap())
     val cuOff1 = cuOff0 + bt.first.length
-    val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(mapKeys(inlm), inlm, emptyMap(), null) else null
+    val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, emptyMap(), null) else null
     val ab = if (callees == null) Pair("", emptyMap()) else xaDwAbstractSubs(callees, lmap, cuOff1, null, emptyMap())
     val dies = xaDwoDies(
         fs,
@@ -1008,7 +1008,7 @@ fun xaDwoMCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: 
     val needBt = ((mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
     val bt = if (needBt != null) xaDwBaseTypes(cuOff0) else Pair("", emptyMap())
     val cuOff1 = cuOff0 + bt.first.length
-    val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(mapKeys(inlm), inlm, emptyMap(), null) else null
+    val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, emptyMap(), null) else null
     val ab = if (callees == null) Pair("", emptyMap()) else xaDwAbstractSubs(callees, lmap, cuOff1, null, emptyMap())
     val dies = xaDwoDies(
         fs,

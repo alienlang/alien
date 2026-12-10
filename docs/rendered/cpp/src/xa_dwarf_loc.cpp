@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 71 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 74 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 
 #include <any>
@@ -454,7 +454,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 [[nodiscard]] AlVal xa_dwl_eff_op(auto s, auto i, auto end, auto rex);
 [[nodiscard]] AlVal xa_dwl_eff_0f(auto s, auto i, auto end, auto rex);
 [[nodiscard]] AlVal xa_dwl_not(auto x, auto a64);
-[[nodiscard]] AlVal xa_dwl_x64_rbp_hit_p(auto s, auto mi, auto end, auto m, auto rex, auto val, auto sz);
+[[nodiscard]] AlVal xa_dwl_x64_rbp_hit_p(auto s, auto mi, auto end, auto m, auto rex, auto val, auto sz, auto def_p);
 
 /// Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
 [[nodiscard]] AlVal xa_dwl_param_name(auto p) {
@@ -953,7 +953,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ((w & int64_t{1595948032}) == int64_t{505421824})) {
     return al_list(int64_t{1}, int64_t{0});
   } else if ((w & int64_t{520093696}) == int64_t{234881024}) {
-    if ((w & int64_t{2682317824LL}) == int64_t{234892288}) {
+    if (((w & int64_t{3219192832LL}) == int64_t{234892288}) ||
+      ((w & int64_t{3219192832LL}) == int64_t{234896384})) {
       return xa_dwl_a64_w1((w & int64_t{31}));
     } else {
       return al_list(int64_t{1}, int64_t{0});
@@ -1453,7 +1454,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-[[nodiscard]] AlVal xa_dwl_x64_fp_store_p(auto s, auto i, auto end, auto val) {
+/// When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+/// (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+[[nodiscard]] AlVal xa_dwl_x64_fp_store_p(auto s, auto i, auto end, auto val, auto def_p) {
   const auto pf = xa_dwl_x64_pfx(s, i, end, nullptr);
   const auto oi = al_at_c<0>(pf);
   const auto rex = al_at_c<1>(pf);
@@ -1463,7 +1466,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   } else {
     const auto op = al_at(s, oi);
     if ((op == int64_t{196}) || (op == int64_t{197})) {
-      return true;
+      return (!al_truthy(def_p));
     } else if (op == int64_t{15}) {
       if (al_fx_add(oi, int64_t{2}) >= end) {
         return nullptr;
@@ -1471,34 +1474,48 @@ template <typename C> inline auto al_reverse(const C& xs) {
         const auto op2 = al_at(s, al_fx_add(oi, int64_t{1}));
         const auto mi = al_fx_add(oi, int64_t{2});
         const auto m = al_at(s, mi);
-        const auto is_w = ((op2 == int64_t{17}) ||
-          (op2 == int64_t{41}) ||
-          (op2 == int64_t{126}) ||
-          (op2 == int64_t{127}) ||
-          (op2 == int64_t{214}) ||
-          (op2 == int64_t{171}) ||
-          (op2 == int64_t{179}) ||
-          (op2 == int64_t{187}) ||
-          (op2 == int64_t{186}) ||
-          (op2 == int64_t{164}) ||
-          (op2 == int64_t{165}) ||
-          (op2 == int64_t{172}) ||
-          (op2 == int64_t{173}) ||
-          (op2 == int64_t{176}) ||
-          (op2 == int64_t{177}) ||
-          ((op2 >= int64_t{144}) && (op2 <= int64_t{159})));
-        const auto sz = [&]() -> AlVal {
-          if (((op2 == int64_t{17}) || (op2 == int64_t{41}) || (op2 == int64_t{127})) &&
-            (!al_truthy(f2f3))) {
-            return int64_t{16};
-          } else {
-            return int64_t{8};
-          }
-        }();
-        if (al_truthy(is_w)) {
-          return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz);
+        if ((op2 == int64_t{56}) || (op2 == int64_t{58})) {
+          return (!al_truthy(def_p));
         } else {
-          return nullptr;
+          const auto is_w = ((op2 == int64_t{17}) ||
+            (op2 == int64_t{19}) ||
+            (op2 == int64_t{23}) ||
+            (op2 == int64_t{41}) ||
+            (op2 == int64_t{43}) ||
+            (op2 == int64_t{126}) ||
+            (op2 == int64_t{127}) ||
+            (op2 == int64_t{214}) ||
+            (op2 == int64_t{231}) ||
+            (op2 == int64_t{171}) ||
+            (op2 == int64_t{179}) ||
+            (op2 == int64_t{187}) ||
+            (op2 == int64_t{186}) ||
+            (op2 == int64_t{164}) ||
+            (op2 == int64_t{165}) ||
+            (op2 == int64_t{172}) ||
+            (op2 == int64_t{173}) ||
+            (op2 == int64_t{176}) ||
+            (op2 == int64_t{177}) ||
+            (op2 == int64_t{192}) ||
+            (op2 == int64_t{193}) ||
+            (op2 == int64_t{199}) ||
+            ((op2 >= int64_t{144}) && (op2 <= int64_t{159})));
+          const auto sz = [&]() -> AlVal {
+            if ((op2 == int64_t{41}) ||
+              (op2 == int64_t{43}) ||
+              (op2 == int64_t{127}) ||
+              (op2 == int64_t{231}) ||
+              ((op2 == int64_t{17}) && (!al_truthy(f2f3)))) {
+              return int64_t{16};
+            } else {
+              return int64_t{8};
+            }
+          }();
+          if (al_truthy(is_w)) {
+            return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz, def_p);
+          } else {
+            return nullptr;
+          }
         }
       }
     } else {
@@ -1514,6 +1531,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           (op == int64_t{135}) ||
           (op == int64_t{136}) ||
           (op == int64_t{137}) ||
+          ((op == int64_t{143}) && (g == int64_t{0})) ||
           (op == int64_t{192}) ||
           (op == int64_t{193}) ||
           (op == int64_t{198}) ||
@@ -1522,7 +1540,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           (((op == int64_t{246}) || (op == int64_t{247})) && ((g == int64_t{2}) || (g == int64_t{3}))) ||
           (((op == int64_t{254}) || (op == int64_t{255})) && (g < int64_t{2})));
         if (al_truthy(is_w)) {
-          return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, int64_t{8});
+          return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, int64_t{8}, def_p);
         } else {
           return nullptr;
         }
@@ -1532,11 +1550,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-[[nodiscard]] AlVal xa_dwl_x64_rbp_hit_p(auto s, auto mi, auto end, auto m, auto rex, auto val, auto sz) {
-  if ((!((rex & int64_t{1}) == int64_t{0})) || (!((m & int64_t{7}) == int64_t{5}))) {
+[[nodiscard]] AlVal xa_dwl_x64_rbp_hit_p(auto s, auto mi, auto end, auto m, auto rex, auto val, auto sz, auto def_p) {
+  const auto md = al_shr(m, int64_t{6});
+  const auto rm = (m & int64_t{7});
+  if (!((rex & int64_t{1}) == int64_t{0})) {
     return nullptr;
-  } else {
-    const auto md = al_shr(m, int64_t{6});
+  } else if (rm == int64_t{5}) {
     if ((md == int64_t{1}) && (al_fx_add(mi, int64_t{1}) < end)) {
       const auto d = xa_dwl_s8(al_at(s, al_fx_add(mi, int64_t{1})));
       return ((d < al_fx_add(val, int64_t{8})) && (al_fx_add(d, sz) > val));
@@ -1546,12 +1565,32 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       return nullptr;
     }
+  } else if ((rm == int64_t{4}) &&
+    ((md == int64_t{1}) || (md == int64_t{2})) &&
+    (al_fx_add(mi, int64_t{1}) < end)) {
+    const auto sib = al_at(s, al_fx_add(mi, int64_t{1}));
+    if (!((sib & int64_t{7}) == int64_t{5})) {
+      return nullptr;
+    } else if (!(((rex & int64_t{2}) == int64_t{0}) &&
+      ((al_shr(sib, int64_t{3}) & int64_t{7}) == int64_t{4}))) {
+      return (!al_truthy(def_p));
+    } else if ((md == int64_t{1}) && (al_fx_add(mi, int64_t{2}) < end)) {
+      const auto d = xa_dwl_s8(al_at(s, al_fx_add(mi, int64_t{2})));
+      return ((d < al_fx_add(val, int64_t{8})) && (al_fx_add(d, sz) > val));
+    } else if ((md == int64_t{2}) && (al_fx_add(mi, int64_t{5}) < end)) {
+      const auto d = xa_dwl_s32(s, al_fx_add(mi, int64_t{2}));
+      return ((d < al_fx_add(val, int64_t{8})) && (al_fx_add(d, sz) > val));
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
   }
 }
 
 /// True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
-/// Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
-[[nodiscard]] AlVal xa_dwl_a64_fp_store_p(auto w, auto val, auto x16o, auto x17o) {
+/// Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
+[[nodiscard]] AlVal xa_dwl_a64_fp_store_p(auto w, auto val, auto x16o, auto x17o, auto def_p) {
   const auto op0 = (al_shr(w, int64_t{25}) & int64_t{15});
   if (!((op0 & int64_t{5}) == int64_t{4})) {
     return nullptr;
@@ -1576,7 +1615,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if (!((w & int64_t{4194304}) == int64_t{0})) {
         return nullptr;
       } else if (al_is_null(boff)) {
-        return true;
+        return (!al_truthy(def_p));
       } else {
         const auto imm7 = (al_shr(w, int64_t{15}) & int64_t{127});
         const auto si7 = al_if((imm7 >= int64_t{64}), [&]() { return al_fx_sub(imm7, int64_t{128}); }, [&]() { return imm7; });
@@ -1598,7 +1637,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if (!((opc == int64_t{0}) || (al_truthy(v) && (opc == int64_t{2})))) {
         return nullptr;
       } else if (al_is_null(boff) || (!((w & int64_t{3072}) == int64_t{0}))) {
-        return true;
+        return (!al_truthy(def_p));
       } else {
         const auto imm9 = (al_shr(w, int64_t{12}) & int64_t{511});
         const auto d = al_fx_add(boff, al_if((imm9 >= int64_t{256}), [&]() { return al_fx_sub(imm9, int64_t{512}); }, [&]() { return imm9; }));
@@ -1610,7 +1649,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       if (!((opc == int64_t{0}) || (al_truthy(v) && (opc == int64_t{2})))) {
         return nullptr;
       } else if (al_is_null(boff)) {
-        return true;
+        return (!al_truthy(def_p));
       } else {
         const auto imm12 = (al_shr(w, int64_t{10}) & int64_t{4095});
         const auto sz = al_if((al_truthy(v) && (opc == int64_t{2})), [&]() { return int64_t{16}; }, [&]() { return al_shl(int64_t{1}, (al_shr(w, int64_t{30}) & int64_t{3})); });
@@ -1685,6 +1724,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto pf = xa_dwl_x64_pfx(s, i, end, nullptr);
   const auto oi = al_at_c<0>(pf);
   const auto rex = al_at_c<1>(pf);
+  const auto f2f3 = al_at_c<2>(pf);
   if (oi >= end) {
     return int64_t{0};
   } else {
@@ -1707,6 +1747,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ((op2 >= int64_t{81}) && (op2 <= int64_t{95})) ||
         (op2 == int64_t{110}) ||
         (op2 == int64_t{111}) ||
+        ((op2 == int64_t{126}) && al_truthy(f2f3)) ||
         (op2 == int64_t{194}) ||
         (op2 == int64_t{198}) ||
         ((op2 >= int64_t{208}) && (op2 <= int64_t{213})) ||
@@ -1714,7 +1755,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return xa_dwl_bit(reg);
       } else if ((op2 == int64_t{17}) ||
         (op2 == int64_t{41}) ||
-        (op2 == int64_t{126}) ||
         (op2 == int64_t{127}) ||
         (op2 == int64_t{214})) {
         if (al_truthy(mod3)) {
@@ -1722,6 +1762,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
         } else {
           return int64_t{0};
         }
+      } else if (op2 == int64_t{126}) {
+        return int64_t{0};
       } else if ((op2 == int64_t{46}) ||
         (op2 == int64_t{47}) ||
         (op2 == int64_t{44}) ||
@@ -1919,6 +1961,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`).
+[[nodiscard]] AlVal xa_dwl_frame_teardown_p(auto pk, auto a64) {
+  const auto kind = xa_dwc_pk_kind(pk);
+  if (al_truthy(a64)) {
+    return ((kind == int64_t{5}) ||
+      (kind == int64_t{6}) ||
+      (kind == int64_t{14}) ||
+      (kind == int64_t{15}) ||
+      (kind == int64_t{20}));
+  } else {
+    return ((kind == int64_t{5}) ||
+      (kind == int64_t{6}) ||
+      (kind == int64_t{7}) ||
+      (kind == int64_t{14}) ||
+      (kind == int64_t{15}) ||
+      (kind == int64_t{17}) ||
+      ((kind == int64_t{2}) && (xa_dwc_pk_arg(pk) == int64_t{5})));
+  }
+}
+
 /// Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 /// stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
 [[nodiscard]] AlVal xa_dwl_local_end_off(auto s, auto off, auto fnlen, auto i, auto start_off, auto tcnt, auto xloc, auto x16o, auto x17o, auto a64) {
@@ -1930,18 +1992,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return i;
     } else {
       const auto nxt = al_fx_add(i, xa_dwc_pk_len(pk));
-      const auto kind = xa_dwc_pk_kind(pk);
       const auto tag = al_head(xloc);
       const auto w = al_if(al_truthy(a64), [&]() { return xa_dwa_word(s, al_fx_add(off, i)); }, [&]() { return int64_t{0}; });
       const auto eff = al_if(al_truthy(a64), [&]() { return xa_dwl_effect_a64(w); }, [&]() { return xa_dwl_effect(s, al_fx_add(off, i), al_fx_add(off, nxt)); });
       const auto k = al_head(eff);
       if (al_eq(tag, al_sym("mem"))) {
-        const auto td = (al_truthy(a64) ? ((kind == int64_t{6}) || (kind == int64_t{20})) : ((kind == int64_t{5}) || (kind == int64_t{6}) || (kind == int64_t{7})));
+        const auto td = xa_dwl_frame_teardown_p(pk, a64);
         if (al_truthy(td) || (k == int64_t{4})) {
           return i;
         } else if (k == int64_t{0}) {
           return nxt;
-        } else if (al_truthy(al_if(al_truthy(a64), [&]() { return xa_dwl_a64_fp_store_p(w, al_tail(xloc), x16o, x17o); }, [&]() { return xa_dwl_x64_fp_store_p(s, al_fx_add(off, i), al_fx_add(off, nxt), al_tail(xloc)); }))) {
+        } else if (al_truthy(al_if(al_truthy(a64), [&]() { return xa_dwl_a64_fp_store_p(w, al_tail(xloc), x16o, x17o, nullptr); }, [&]() { return xa_dwl_x64_fp_store_p(s, al_fx_add(off, i), al_fx_add(off, nxt), al_tail(xloc), nullptr); }))) {
           return i;
         } else {
           const auto nx = al_if(al_truthy(a64), [&]() { return xa_dwl_a64_track_x1617(w, eff, x16o, x17o); }, [&]() { return nullptr; });
@@ -1991,6 +2052,84 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
+[[nodiscard]] AlVal xa_dwl_a64_prev_x1617(auto s, auto off, auto rel, auto tcnt, auto nofall, auto pmap) {
+  const auto p1 = [&]() -> AlVal {
+    if (al_is_map(pmap) &&
+      (!(al_is_map(tcnt) && al_has(tcnt, rel))) &&
+      (!(al_is_map(nofall) && al_has(nofall, rel)))) {
+      return al_get(pmap, rel);
+    } else {
+      return nullptr;
+    }
+  }();
+  if (!al_is_int(p1)) {
+    return al_cons(nullptr, nullptr);
+  } else {
+    const auto p2 = al_if(((!(al_is_map(tcnt) && al_has(tcnt, p1))) && (!(al_is_map(nofall) && al_has(nofall, p1)))), [&]() { return al_get(pmap, p1); }, [&]() { return nullptr; });
+    const auto st0 = [&]() -> AlVal {
+      if (al_is_int(p2)) {
+        const auto w2 = xa_dwa_word(s, al_fx_add(off, p2));
+        return xa_dwl_a64_track_x1617(w2, xa_dwl_effect_a64(w2), nullptr, nullptr);
+      } else {
+        return al_cons(nullptr, nullptr);
+      }
+    }();
+    const auto w1 = xa_dwa_word(s, al_fx_add(off, p1));
+    return xa_dwl_a64_track_x1617(w1, xa_dwl_effect_a64(w1), al_head(st0), al_tail(st0));
+  }
+}
+
+/// True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+/// instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+[[nodiscard]] AlVal xa_dwl_mem_written_p(auto s, auto off, auto fnlen, auto cur, auto soff, auto val, auto tcnt, auto nofall, auto pmap, auto a64, auto steps) {
+  if ((steps <= int64_t{0}) ||
+    ((cur < soff) &&
+      ((al_is_map(tcnt) && al_has(tcnt, cur)) || (al_is_map(nofall) && al_has(nofall, cur))))) {
+    return nullptr;
+  } else {
+    const auto prel = al_if(al_is_map(pmap), [&]() { return al_get(pmap, cur); }, [&]() { return nullptr; });
+    if (!al_is_int(prel)) {
+      return nullptr;
+    } else {
+      const auto pk = al_if(al_truthy(a64), [&]() { return xa_dwa_decode(s, al_fx_add(off, prel), al_fx_add(off, fnlen)); }, [&]() { return xa_dwc_decode(s, al_fx_add(off, prel), al_fx_add(off, fnlen)); });
+      if ((pk == int64_t{0}) || al_truthy(xa_dwl_frame_teardown_p(pk, a64))) {
+        return nullptr;
+      } else {
+        const auto w = al_if(al_truthy(a64), [&]() { return xa_dwa_word(s, al_fx_add(off, prel)); }, [&]() { return int64_t{0}; });
+        const auto eff = al_if(al_truthy(a64), [&]() { return xa_dwl_effect_a64(w); }, [&]() { return xa_dwl_effect(s, al_fx_add(off, prel), al_fx_add(off, cur)); });
+        const auto k = al_head(eff);
+        if ((k == int64_t{0}) || (k == int64_t{3}) || (k == int64_t{4})) {
+          return nullptr;
+        } else if (al_truthy([&]() -> AlVal {
+          if (al_truthy(a64)) {
+            const auto xo = xa_dwl_a64_prev_x1617(s, off, prel, tcnt, nofall, pmap);
+            return xa_dwl_a64_fp_store_p(w, val, al_head(xo), al_tail(xo), true);
+          } else {
+            return xa_dwl_x64_fp_store_p(s, al_fx_add(off, prel), al_fx_add(off, cur), val, true);
+          }
+        }())) {
+          return true;
+        } else {
+          return xa_dwl_mem_written_p(
+            s,
+            off,
+            fnlen,
+            prel,
+            soff,
+            val,
+            tcnt,
+            nofall,
+            pmap,
+            a64,
+            al_fx_sub(steps, int64_t{1})
+          );
+        }
+      }
+    }
+  }
+}
+
 /// Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 [[nodiscard]] AlVal xa_dwl_find_fn_entry(auto lbls, auto m) {
   if (al_is_null(lbls) || (!al_is_map(m))) {
@@ -2019,7 +2158,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
-/// preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+/// preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
 [[nodiscard]] AlVal xa_dwl_try_one_var(auto rec, auto fstarts, auto flo, auto fhi, auto img, auto vb, auto tcnt, auto nofall, auto pmap, auto a64) {
   const auto idx = al_at_c<0>(rec);
   const auto saddr = al_if(al_is_map(fstarts), [&]() { return al_get(fstarts, idx); }, [&]() { return nullptr; });
@@ -2032,10 +2171,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else {
       const auto xloc = al_at_c<5>(rec);
       const auto off = al_fx_sub(flo, vb);
+      const auto fnlen = al_fx_sub(fhi, flo);
       const auto prel = al_if(al_is_map(pmap), [&]() { return al_get(pmap, soff); }, [&]() { return nullptr; });
-      const auto w_ok = al_or(
-        al_eq(al_head(xloc), al_sym("mem")),
-        [&]() -> AlVal {
+      const auto w_ok = [&]() -> AlVal {
+        if (al_eq(al_head(xloc), al_sym("mem"))) {
+          return xa_dwl_mem_written_p(
+            img,
+            off,
+            fnlen,
+            soff,
+            soff,
+            al_tail(xloc),
+            tcnt,
+            nofall,
+            pmap,
+            a64,
+            int64_t{4}
+          );
+        } else {
           return al_and(
             al_is_int(prel),
             [&]() -> AlVal {
@@ -2043,22 +2196,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
             }
           );
         }
-      );
+      }();
       if (!al_truthy(w_ok)) {
         return nullptr;
       } else {
-        const auto eoff = xa_dwl_local_end_off(
-          img,
-          off,
-          al_fx_sub(fhi, flo),
-          soff,
-          soff,
-          tcnt,
-          xloc,
-          nullptr,
-          nullptr,
-          a64
-        );
+        const auto eoff = xa_dwl_local_end_off(img, off, fnlen, soff, soff, tcnt, xloc, nullptr, nullptr, a64);
         const auto eaddr = al_fx_add(flo, eoff);
         const auto expr = xa_dwl_local_expr(al_at_c<4>(rec), xloc, a64);
         if ((eaddr <= saddr) || (eaddr > fhi) || (al_len(expr) == int64_t{0})) {
@@ -2114,17 +2256,18 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
-[[nodiscard]] AlVal xa_dwl_clip_outer(auto done, auto nm, auto inner_s, auto acc) {
+/// Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
+[[nodiscard]] AlVal xa_dwl_clip_outer(auto done, auto nm, auto inner_s, auto inner_e, auto acc) {
   if (al_is_null(done)) {
     return al_reverse(acc);
   } else {
     const auto it = al_head(done);
-    if (al_equal(al_at_c<0>(it), nm) && (al_at_c<5>(it) > inner_s)) {
+    if (al_equal(al_at_c<0>(it), nm) && (al_at_c<4>(it) < inner_e) && (al_at_c<5>(it) > inner_s)) {
       return xa_dwl_clip_outer(
         al_tail(done),
         nm,
         inner_s,
+        inner_e,
         [&]() -> AlVal {
           if (al_at_c<4>(it) < inner_s) {
             return al_cons(std::vector<AlVal>{
@@ -2137,19 +2280,30 @@ template <typename C> inline auto al_reverse(const C& xs) {
               al_at_c<6>(it),
               al_at_c<7>(it),
             }, acc);
+          } else if (al_at_c<5>(it) > inner_e) {
+            return al_cons(std::vector<AlVal>{
+              al_at_c<0>(it),
+              al_at_c<1>(it),
+              al_at_c<2>(it),
+              al_at_c<3>(it),
+              inner_e,
+              al_at_c<5>(it),
+              al_at_c<6>(it),
+              al_at_c<7>(it),
+            }, acc);
           } else {
             return acc;
           }
         }()
       );
     } else {
-      return xa_dwl_clip_outer(al_tail(done), nm, inner_s, al_cons(it, acc));
+      return xa_dwl_clip_outer(al_tail(done), nm, inner_s, inner_e, al_cons(it, acc));
     }
   }
 }
 
 /// Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
-/// any earlier outer binding of the same name at the inner binding's start address.
+/// any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 [[nodiscard]] AlVal xa_dwl_resolve_shadows(auto raws, auto seen, auto done) {
   if (al_is_null(raws)) {
     return done;
@@ -2157,7 +2311,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto it = al_head(raws);
     const auto nm = al_at_c<0>(it);
     if (al_has(seen, nm)) {
-      const auto done1 = xa_dwl_clip_outer(done, nm, al_at_c<4>(it), nullptr);
+      const auto done1 = xa_dwl_clip_outer(done, nm, al_at_c<4>(it), al_at_c<5>(it), nullptr);
       const auto nit = std::vector<AlVal>{
         al_at_c<0>(it),
         al_at_c<1>(it),

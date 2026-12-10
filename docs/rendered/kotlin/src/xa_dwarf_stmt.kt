@@ -934,6 +934,7 @@ fun xaDwsX64CkptEnd(insts: Any?, n: Any?, st: Any?): Any? {
 
 // `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 // first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+// Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 fun xaDwsX64Assign(pos: Any?, ks: Any?, w: Any?, acc: Any?): Any? {
     when {
         (ks == null || !pairp(pos)) -> {
@@ -947,7 +948,7 @@ fun xaDwsX64Assign(pos: Any?, ks: Any?, w: Any?, acc: Any?): Any? {
                 pos.second,
                 ks,
                 w,
-                Pair(Pair(pos.first, Pair(nth(2L, ks.first), nth(3L, ks.first))), acc)
+                Pair(Pair(pos.first, Pair(nth(2L, ks.first), if (w == 0L) nth(3L, ks.first) else null)), acc)
             )
         }
     }
@@ -1301,17 +1302,22 @@ fun xaDwsMkStmtLbl(fl: Any?, k: Any?, src: Any?, inlCtx: Any?): Any? {
 }
 
 // Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-fun xaDwsEmitLabels(pairs: Any?, fl: Any?, cur: Any?, k: Any?, seq: Any?, svM: Any?, inlCtx: Any?, a64: Any?, acc: Any?): Any? {
+// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+// or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+fun xaDwsEmitLabels(pairs: Any?, fl: Any?, cur: Any?, k: Any?, seq: Any?, svM: Any?, inlCtx: Any?, a64: Any?, afterNf: Any?, acc: Any?): Any? {
     if (pairs == null) {
         return Pair(reverse(acc), inlCtx)
     } else {
         val p = pairs.first
         val ins = p.first
         val info = p.second
+        val isNon = if (a64 != null) xaDwsA64NonInsP(ins) else (!pairp(ins) || ins.first == 0L)
         val src0 = if (pairp(info)) info.first else null
         val curCh = xaDwsSrcChain(cur)
-        val src = if (pairp(info) && src0 == null && pairp(curCh)) nth(1L, curCh.first) else src0
+        val closeInl = (!(isNon != null) &&
+            pairp(curCh) &&
+            ((pairp(info) && src0 == null) || (afterNf != null && info == null)))
+        val src = if (closeInl != null) nth(1L, curCh.first) else src0
         val skipPre = (!(a64 != null) && pairp(ins) && ins.first == 150L)
         val emitS = (!(skipPre != null) && src != null && !(src == cur))
         val sr = if (emitS != null) xaDwsMkStmtLbl(fl, k, src, inlCtx) else null
@@ -1319,13 +1325,25 @@ fun xaDwsEmitLabels(pairs: Any?, fl: Any?, cur: Any?, k: Any?, seq: Any?, svM: A
         val inl1 = if (emitS != null) sr.second else inlCtx
         val cur1 = if (emitS != null) src else cur
         val k1 = if (emitS != null) k + 1L else k
-        val vidxs = if (svM == null || xaDwsNofallIrP(ins, a64) != null) null else svM[seq]
+        val nfP = (!(isNon != null) && xaDwsNofallIrP(ins, a64) != null)
+        val vidxs = if (svM == null || nfP != null) null else svM[seq]
         val next150 = (!(a64 != null) &&
             pairp(pairs.second) &&
             pairp(pairs.second.first.first) &&
             pairs.second.first.first.first == 150L)
         val acc2 = if (pairp(vidxs) && !(next150 != null)) xaDwsEmitVsLbls(vidxs, fl, a64, acc1) else acc1
-        return xaDwsEmitLabels(pairs.second, fl, cur1, k1, seq + 1L, svM, inl1, a64, acc2)
+        return xaDwsEmitLabels(
+            pairs.second,
+            fl,
+            cur1,
+            k1,
+            seq + 1L,
+            svM,
+            inl1,
+            a64,
+            if (isNon != null) afterNf else nfP,
+            acc2
+        )
     }
 }
 
@@ -1364,7 +1382,7 @@ fun xaDwsX64FinishFn(ir: Any?, dm: Any?, fnLbl: Any?, airLFn: Any?, locMap: Any?
         val mr = xaDwsMatchIr(ir.second, dm, vm, null, 0L, null, emptyMap())
         val svM = if (vm == null) null else xaDwsSeqVars(mapKeys(vm), vm, mr.second, emptyMap())
         val inl0 = if (d.size > 3L) d[3] else listOf(1L, emptyMap(), emptyMap())
-        val er = xaDwsEmitLabels(mr.first, fl, null, 0L, 0L, svM, inl0, null, null)
+        val er = xaDwsEmitLabels(mr.first, fl, null, 0L, 0L, svM, inl0, null, null, null)
         val flm0 = if (d.size > 4L) d[4] else emptyMap()
         val flm1 = if (rlocs == null) flm0 else (flm0 + (fl to rlocs))
         val cmod1 = xaCmodUpd(cmod, _dbg, listOf(d[0], d[1], null, er.second, flm1))
@@ -1408,7 +1426,7 @@ fun xaDwsA64FinishFn(ir: Any?, dmCmod: Any?, fnLbl: Any?, airLFn: Any?, locMap: 
         val mr = xaDwsMatchIr(ir.second, dm, vm, true, 0L, null, emptyMap())
         val svM = if (vm == null) null else xaDwsSeqVars(mapKeys(vm), vm, mr.second, emptyMap())
         val inl0 = if (d.size > 3L) d[3] else listOf(1L, emptyMap(), emptyMap())
-        val er = xaDwsEmitLabels(mr.first, fl, null, 0L, 0L, svM, inl0, true, null)
+        val er = xaDwsEmitLabels(mr.first, fl, null, 0L, 0L, svM, inl0, true, null, null)
         val flm0 = if (d.size > 4L) d[4] else emptyMap()
         val flm1 = if (rlocs == null) flm0 else (flm0 + (fl to rlocs))
         val cmod1 = xaCmodUpd(cmod, _dbg, listOf(d[0], d[1], null, er.second, flm1))

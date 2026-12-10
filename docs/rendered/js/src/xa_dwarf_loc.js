@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 71 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 74 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -519,7 +519,7 @@ function xaDwlEffA64Fp(w) {
     ((w & 1595948032n) === 505421824n))) {
     return [1n, 0n];
   } else if (((w & 520093696n) === 234881024n)) {
-    if (((w & 2682317824n) === 234892288n)) {
+    if ((((w & 3219192832n) === 234892288n) || ((w & 3219192832n) === 234896384n))) {
       return xaDwlA64W1((w & 31n));
     } else {
       return [1n, 0n];
@@ -915,8 +915,12 @@ function xaDwlX64Pfx(s, i, end, f2f3) {
   }
 }
 
-/** True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`. */
-function xaDwlX64FpStoreP(s, i, end, val) {
+/**
+ * True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
+ * When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+ * (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+ */
+function xaDwlX64FpStoreP(s, i, end, val, defP) {
   const pf = xaDwlX64Pfx(s, i, end, null);
   const oi = al_at(pf, 0n);
   const rex = al_at(pf, 1n);
@@ -926,7 +930,7 @@ function xaDwlX64FpStoreP(s, i, end, val) {
   } else {
     const op = al_at(s, oi);
     if (((op === 196n) || (op === 197n))) {
-      return true;
+      return al_bool((!al_truthy(defP)));
     } else if ((op === 15n)) {
       if ((al_wrap((oi + 2n)) >= end)) {
         return null;
@@ -934,35 +938,60 @@ function xaDwlX64FpStoreP(s, i, end, val) {
         const op2 = al_at(s, al_wrap((oi + 1n)));
         const mi = al_wrap((oi + 2n));
         const m = al_at(s, mi);
-        const isW = (
-          al_bool((op2 === 17n)) ||
-          (
-            al_bool((op2 === 41n)) ||
+        if (((op2 === 56n) || (op2 === 58n))) {
+          return al_bool((!al_truthy(defP)));
+        } else {
+          const isW = (
+            al_bool((op2 === 17n)) ||
             (
-              al_bool((op2 === 126n)) ||
+              al_bool((op2 === 19n)) ||
               (
-                al_bool((op2 === 127n)) ||
+                al_bool((op2 === 23n)) ||
                 (
-                  al_bool((op2 === 214n)) ||
+                  al_bool((op2 === 41n)) ||
                   (
-                    al_bool((op2 === 171n)) ||
+                    al_bool((op2 === 43n)) ||
                     (
-                      al_bool((op2 === 179n)) ||
+                      al_bool((op2 === 126n)) ||
                       (
-                        al_bool((op2 === 187n)) ||
+                        al_bool((op2 === 127n)) ||
                         (
-                          al_bool((op2 === 186n)) ||
+                          al_bool((op2 === 214n)) ||
                           (
-                            al_bool((op2 === 164n)) ||
+                            al_bool((op2 === 231n)) ||
                             (
-                              al_bool((op2 === 165n)) ||
+                              al_bool((op2 === 171n)) ||
                               (
-                                al_bool((op2 === 172n)) ||
+                                al_bool((op2 === 179n)) ||
                                 (
-                                  al_bool((op2 === 173n)) ||
+                                  al_bool((op2 === 187n)) ||
                                   (
-                                    al_bool((op2 === 176n)) ||
-                                    (al_bool((op2 === 177n)) || (al_bool((op2 >= 144n)) && al_bool((op2 <= 159n))))
+                                    al_bool((op2 === 186n)) ||
+                                    (
+                                      al_bool((op2 === 164n)) ||
+                                      (
+                                        al_bool((op2 === 165n)) ||
+                                        (
+                                          al_bool((op2 === 172n)) ||
+                                          (
+                                            al_bool((op2 === 173n)) ||
+                                            (
+                                              al_bool((op2 === 176n)) ||
+                                              (
+                                                al_bool((op2 === 177n)) ||
+                                                (
+                                                  al_bool((op2 === 192n)) ||
+                                                  (
+                                                    al_bool((op2 === 193n)) ||
+                                                    (al_bool((op2 === 199n)) || (al_bool((op2 >= 144n)) && al_bool((op2 <= 159n))))
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
                                   )
                                 )
                               )
@@ -975,13 +1004,21 @@ function xaDwlX64FpStoreP(s, i, end, val) {
                 )
               )
             )
-          )
-        );
-        const sz = ((((op2 === 17n) || (op2 === 41n) || (op2 === 127n)) && (!al_truthy(f2f3))) ? 16n : 8n);
-        if (al_truthy(isW)) {
-          return xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz);
-        } else {
-          return null;
+          );
+          const sz = (
+            ((op2 === 41n) ||
+              (op2 === 43n) ||
+              (op2 === 127n) ||
+              (op2 === 231n) ||
+              ((op2 === 17n) && (!al_truthy(f2f3))))
+              ? 16n
+              : 8n
+          );
+          if (al_truthy(isW)) {
+            return xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz, defP);
+          } else {
+            return null;
+          }
         }
       }
     } else {
@@ -1004,21 +1041,24 @@ function xaDwlX64FpStoreP(s, i, end, val) {
                   (
                     al_bool((op === 137n)) ||
                     (
-                      al_bool((op === 192n)) ||
+                      (al_bool((op === 143n)) && al_bool((g === 0n))) ||
                       (
-                        al_bool((op === 193n)) ||
+                        al_bool((op === 192n)) ||
                         (
-                          al_bool((op === 198n)) ||
+                          al_bool((op === 193n)) ||
                           (
-                            al_bool((op === 199n)) ||
+                            al_bool((op === 198n)) ||
                             (
-                              (al_bool((op >= 208n)) && al_bool((op <= 211n))) ||
+                              al_bool((op === 199n)) ||
                               (
+                                (al_bool((op >= 208n)) && al_bool((op <= 211n))) ||
                                 (
-                                  (al_bool((op === 246n)) || al_bool((op === 247n))) &&
-                                  (al_bool((g === 2n)) || al_bool((g === 3n)))
-                                ) ||
-                                ((al_bool((op === 254n)) || al_bool((op === 255n))) && al_bool((g < 2n)))
+                                  (
+                                    (al_bool((op === 246n)) || al_bool((op === 247n))) &&
+                                    (al_bool((g === 2n)) || al_bool((g === 3n)))
+                                  ) ||
+                                  ((al_bool((op === 254n)) || al_bool((op === 255n))) && al_bool((g < 2n)))
+                                )
                               )
                             )
                           )
@@ -1032,7 +1072,7 @@ function xaDwlX64FpStoreP(s, i, end, val) {
           )
         );
         if (al_truthy(isW)) {
-          return xaDwlX64RbpHitP(s, mi, end, m, rex, val, 8n);
+          return xaDwlX64RbpHitP(s, mi, end, m, rex, val, 8n, defP);
         } else {
           return null;
         }
@@ -1042,11 +1082,12 @@ function xaDwlX64FpStoreP(s, i, end, val) {
 }
 
 /** True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`. */
-function xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz) {
-  if (((!((rex & 1n) === 0n)) || (!((m & 7n) === 5n)))) {
+function xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz, defP) {
+  const md = (m >> 6n);
+  const rm = (m & 7n);
+  if ((!((rex & 1n) === 0n))) {
     return null;
-  } else {
-    const md = (m >> 6n);
+  } else if ((rm === 5n)) {
     if (((md === 1n) && (al_wrap((mi + 1n)) < end))) {
       const d = xaDwlS8(al_at(s, al_wrap((mi + 1n))));
       return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
@@ -1056,14 +1097,31 @@ function xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz) {
     } else {
       return null;
     }
+  } else if (((rm === 4n) && ((md === 1n) || (md === 2n)) && (al_wrap((mi + 1n)) < end))) {
+    const sib = al_at(s, al_wrap((mi + 1n)));
+    if ((!((sib & 7n) === 5n))) {
+      return null;
+    } else if ((!(((rex & 2n) === 0n) && (((sib >> 3n) & 7n) === 4n)))) {
+      return al_bool((!al_truthy(defP)));
+    } else if (((md === 1n) && (al_wrap((mi + 2n)) < end))) {
+      const d = xaDwlS8(al_at(s, al_wrap((mi + 2n))));
+      return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
+    } else if (((md === 2n) && (al_wrap((mi + 5n)) < end))) {
+      const d = xaDwlS32(s, al_wrap((mi + 2n)));
+      return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
   }
 }
 
 /**
  * True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
- * Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
+ * Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
  */
-function xaDwlA64FpStoreP(w, val, x16o, x17o) {
+function xaDwlA64FpStoreP(w, val, x16o, x17o, defP) {
   const op0 = ((w >> 25n) & 15n);
   if ((!((op0 & 5n) === 4n))) {
     return null;
@@ -1078,7 +1136,7 @@ function xaDwlA64FpStoreP(w, val, x16o, x17o) {
       if ((!((w & 4194304n) === 0n))) {
         return null;
       } else if ((boff === null)) {
-        return true;
+        return al_bool((!al_truthy(defP)));
       } else {
         const imm7 = ((w >> 15n) & 127n);
         const si7 = ((imm7 >= 64n) ? al_wrap((imm7 - 128n)) : imm7);
@@ -1092,7 +1150,7 @@ function xaDwlA64FpStoreP(w, val, x16o, x17o) {
       if ((!((opc === 0n) || (al_truthy(v) && (opc === 2n))))) {
         return null;
       } else if (((boff === null) || (!((w & 3072n) === 0n)))) {
-        return true;
+        return al_bool((!al_truthy(defP)));
       } else {
         const imm9 = ((w >> 12n) & 511n);
         const d = al_wrap((boff + ((imm9 >= 256n) ? al_wrap((imm9 - 512n)) : imm9)));
@@ -1104,7 +1162,7 @@ function xaDwlA64FpStoreP(w, val, x16o, x17o) {
       if ((!((opc === 0n) || (al_truthy(v) && (opc === 2n))))) {
         return null;
       } else if ((boff === null)) {
-        return true;
+        return al_bool((!al_truthy(defP)));
       } else {
         const imm12 = ((w >> 10n) & 4095n);
         const sz = ((al_truthy(v) && (opc === 2n)) ? 16n : al_wrap((1n << (((w >> 30n) & 3n) & 63n))));
@@ -1153,6 +1211,7 @@ function xaDwlFpWriteMaskX64(s, i, end) {
   const pf = xaDwlX64Pfx(s, i, end, null);
   const oi = al_at(pf, 0n);
   const rex = al_at(pf, 1n);
+  const f2f3 = al_at(pf, 2n);
   if ((oi >= end)) {
     return 0n;
   } else {
@@ -1175,17 +1234,20 @@ function xaDwlFpWriteMaskX64(s, i, end) {
         ((op2 >= 81n) && (op2 <= 95n)) ||
         (op2 === 110n) ||
         (op2 === 111n) ||
+        ((op2 === 126n) && al_truthy(f2f3)) ||
         (op2 === 194n) ||
         (op2 === 198n) ||
         ((op2 >= 208n) && (op2 <= 213n)) ||
         ((op2 >= 216n) && (op2 <= 255n)))) {
         return xaDwlBit(reg);
-      } else if (((op2 === 17n) || (op2 === 41n) || (op2 === 126n) || (op2 === 127n) || (op2 === 214n))) {
+      } else if (((op2 === 17n) || (op2 === 41n) || (op2 === 127n) || (op2 === 214n))) {
         if (al_truthy(mod3)) {
           return xaDwlBit(xaDwlRm(m, rex));
         } else {
           return 0n;
         }
+      } else if ((op2 === 126n)) {
+        return 0n;
       } else if (((op2 === 46n) ||
         (op2 === 47n) ||
         (op2 === 44n) ||
@@ -1369,6 +1431,37 @@ function xaDwlNofallSet(s, off, decs, m, a64) {
   }
 }
 
+/** True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`). */
+function xaDwlFrameTeardownP(pk, a64) {
+  const kind = xaDwcPkKind(pk);
+  if (al_truthy(a64)) {
+    return (
+      al_bool((kind === 5n)) ||
+      (
+        al_bool((kind === 6n)) ||
+        (al_bool((kind === 14n)) || (al_bool((kind === 15n)) || al_bool((kind === 20n))))
+      )
+    );
+  } else {
+    return (
+      al_bool((kind === 5n)) ||
+      (
+        al_bool((kind === 6n)) ||
+        (
+          al_bool((kind === 7n)) ||
+          (
+            al_bool((kind === 14n)) ||
+            (
+              al_bool((kind === 15n)) ||
+              (al_bool((kind === 17n)) || (al_bool((kind === 2n)) && al_bool((xaDwcPkArg(pk) === 5n))))
+            )
+          )
+        )
+      )
+    );
+  }
+}
+
 /**
  * Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
  * stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
@@ -1386,25 +1479,20 @@ function xaDwlLocalEndOff(s, off, fnlen, i, startOff, tcnt, xloc, x16o, x17o, a6
       return i;
     } else {
       const nxt = al_wrap((i + xaDwcPkLen(pk)));
-      const kind = xaDwcPkKind(pk);
       const tag = head(xloc);
       const w = (al_truthy(a64) ? xaDwaWord(s, al_wrap((off + i))) : 0n);
       const eff = (al_truthy(a64) ? xaDwlEffectA64(w) : xaDwlEffect(s, al_wrap((off + i)), al_wrap((off + nxt))));
       const k = head(eff);
       if (al_eq(tag, sym("mem"))) {
-        const td = (
-          al_truthy(a64)
-            ? (al_bool((kind === 6n)) || al_bool((kind === 20n)))
-            : (al_bool((kind === 5n)) || (al_bool((kind === 6n)) || al_bool((kind === 7n))))
-        );
+        const td = xaDwlFrameTeardownP(pk, a64);
         if ((al_truthy(td) || (k === 4n))) {
           return i;
         } else if ((k === 0n)) {
           return nxt;
         } else if (al_truthy((
           al_truthy(a64)
-            ? xaDwlA64FpStoreP(w, tail(xloc), x16o, x17o)
-            : xaDwlX64FpStoreP(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc))
+            ? xaDwlA64FpStoreP(w, tail(xloc), x16o, x17o, null)
+            : xaDwlX64FpStoreP(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc), null)
         ))) {
           return i;
         } else {
@@ -1448,6 +1536,81 @@ function xaDwlLocalEndOff(s, off, fnlen, i, startOff, tcnt, xloc, x16o, x17o, a6
   }
 }
 
+/** Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`. */
+function xaDwlA64PrevX1617(s, off, rel, tcnt, nofall, pmap) {
+  const p1 = (
+    (mapp(pmap) && (!(mapp(tcnt) && tcnt.has(rel))) && (!(mapp(nofall) && nofall.has(rel))))
+      ? (pmap.get(rel) ?? null)
+      : null
+  );
+  if ((!numberp(p1))) {
+    return cons(null, null);
+  } else {
+    const p2 = (
+      ((!(mapp(tcnt) && tcnt.has(p1))) && (!(mapp(nofall) && nofall.has(p1))))
+        ? (pmap.get(p1) ?? null)
+        : null
+    );
+    const st0 = (
+      numberp(p2)
+        ? (() => {
+          const w2 = xaDwaWord(s, al_wrap((off + p2)));
+          return xaDwlA64TrackX1617(w2, xaDwlEffectA64(w2), null, null);
+        })()
+        : cons(null, null)
+    );
+    const w1 = xaDwaWord(s, al_wrap((off + p1)));
+    return xaDwlA64TrackX1617(w1, xaDwlEffectA64(w1), head(st0), tail(st0));
+  }
+}
+
+/**
+ * True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+ * instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+ */
+function xaDwlMemWrittenP(s, off, fnlen, cur, soff, val, tcnt, nofall, pmap, a64, steps) {
+  if (((steps <= 0n) ||
+    ((cur < soff) && ((mapp(tcnt) && tcnt.has(cur)) || (mapp(nofall) && nofall.has(cur)))))) {
+    return null;
+  } else {
+    const prel = (mapp(pmap) ? (pmap.get(cur) ?? null) : null);
+    if ((!numberp(prel))) {
+      return null;
+    } else {
+      const pk = (
+        al_truthy(a64)
+          ? xaDwaDecode(s, al_wrap((off + prel)), al_wrap((off + fnlen)))
+          : xaDwcDecode(s, al_wrap((off + prel)), al_wrap((off + fnlen)))
+      );
+      if (((pk === 0n) || al_truthy(xaDwlFrameTeardownP(pk, a64)))) {
+        return null;
+      } else {
+        const w = (al_truthy(a64) ? xaDwaWord(s, al_wrap((off + prel))) : 0n);
+        const eff = (
+          al_truthy(a64)
+            ? xaDwlEffectA64(w)
+            : xaDwlEffect(s, al_wrap((off + prel)), al_wrap((off + cur)))
+        );
+        const k = head(eff);
+        if (((k === 0n) || (k === 3n) || (k === 4n))) {
+          return null;
+        } else if (al_truthy((
+          al_truthy(a64)
+            ? (() => {
+              const xo = xaDwlA64PrevX1617(s, off, prel, tcnt, nofall, pmap);
+              return xaDwlA64FpStoreP(w, val, head(xo), tail(xo), true);
+            })()
+            : xaDwlX64FpStoreP(s, al_wrap((off + prel)), al_wrap((off + cur)), val, true)
+        ))) {
+          return true;
+        } else {
+          return xaDwlMemWrittenP(s, off, fnlen, prel, soff, val, tcnt, nofall, pmap, a64, al_wrap((steps - 1n)));
+        }
+      }
+    }
+  }
+}
+
 /** Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil. */
 function xaDwlFindFnEntry(lbls, m) {
   if (((lbls === null) || (!mapp(m)))) {
@@ -1468,7 +1631,7 @@ function xaDwlOneLoclist(saddr, eaddr, expr, pos, rel1) {
 
 /**
  * Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
- * preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+ * preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
  */
 function xaDwlTryOneVar(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64) {
   const idx = al_at(rec, 0n);
@@ -1482,10 +1645,11 @@ function xaDwlTryOneVar(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64
     } else {
       const xloc = al_at(rec, 5n);
       const off = al_wrap((flo - vb));
+      const fnlen = al_wrap((fhi - flo));
       const prel = (mapp(pmap) ? (pmap.get(soff) ?? null) : null);
       const wOk = (
         al_eq(head(xloc), sym("mem"))
-          ? true
+          ? xaDwlMemWrittenP(img, off, fnlen, soff, soff, tail(xloc), tcnt, nofall, pmap, a64, 4n)
           : (
             numberp(prel)
               ? xaDwlInstWritesLocP(img, al_wrap((off + prel)), al_wrap((off + soff)), xloc, a64)
@@ -1495,7 +1659,7 @@ function xaDwlTryOneVar(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64
       if ((!al_truthy(wOk))) {
         return null;
       } else {
-        const eoff = xaDwlLocalEndOff(img, off, al_wrap((fhi - flo)), soff, soff, tcnt, xloc, null, null, a64);
+        const eoff = xaDwlLocalEndOff(img, off, fnlen, soff, soff, tcnt, xloc, null, null, a64);
         const eaddr = al_wrap((flo + eoff));
         const expr = xaDwlLocalExpr(al_at(rec, 4n), xloc, a64);
         if (((eaddr <= saddr) || (eaddr > fhi) || (al_len(expr) === 0n))) {
@@ -1524,39 +1688,47 @@ function xaDwlCollectRawVars(recs, fstarts, flo, fhi, img, vb, tcnt, nofall, pma
   }
 }
 
-/** Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`. */
-function xaDwlClipOuter(done, nm, innerS, acc) {
+/** Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`. */
+function xaDwlClipOuter(done, nm, innerS, innerE, acc) {
   if ((done === null)) {
     return reverse(acc);
   } else {
     const it = head(done);
-    if ((al_equal(al_at(it, 0n), nm) && (al_at(it, 5n) > innerS))) {
-      return xaDwlClipOuter(tail(done), nm, innerS, (
-        (al_at(it, 4n) < innerS)
-          ? cons(
-            [
-              al_at(it, 0n),
-              al_at(it, 1n),
-              al_at(it, 2n),
-              al_at(it, 3n),
-              al_at(it, 4n),
-              innerS,
-              al_at(it, 6n),
-              al_at(it, 7n)
-            ],
-            acc
-          )
-          : acc
-      ));
+    if ((al_equal(al_at(it, 0n), nm) && (al_at(it, 4n) < innerE) && (al_at(it, 5n) > innerS))) {
+      return xaDwlClipOuter(tail(done), nm, innerS, innerE, ((al_at(it, 4n) < innerS) ? cons(
+        [
+          al_at(it, 0n),
+          al_at(it, 1n),
+          al_at(it, 2n),
+          al_at(it, 3n),
+          al_at(it, 4n),
+          innerS,
+          al_at(it, 6n),
+          al_at(it, 7n)
+        ],
+        acc
+      ) : ((al_at(it, 5n) > innerE) ? cons(
+        [
+          al_at(it, 0n),
+          al_at(it, 1n),
+          al_at(it, 2n),
+          al_at(it, 3n),
+          innerE,
+          al_at(it, 5n),
+          al_at(it, 6n),
+          al_at(it, 7n)
+        ],
+        acc
+      ) : acc)));
     } else {
-      return xaDwlClipOuter(tail(done), nm, innerS, cons(it, acc));
+      return xaDwlClipOuter(tail(done), nm, innerS, innerE, cons(it, acc));
     }
   }
 }
 
 /**
  * Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
- * any earlier outer binding of the same name at the inner binding's start address.
+ * any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
  */
 function xaDwlResolveShadows(raws, seen, done) {
   if ((raws === null)) {
@@ -1565,7 +1737,7 @@ function xaDwlResolveShadows(raws, seen, done) {
     const it = head(raws);
     const nm = al_at(it, 0n);
     if (seen.has(nm)) {
-      const done1 = xaDwlClipOuter(done, nm, al_at(it, 4n), null);
+      const done1 = xaDwlClipOuter(done, nm, al_at(it, 4n), al_at(it, 5n), null);
       const nit = [
         al_at(it, 0n),
         al_at(it, 1n),

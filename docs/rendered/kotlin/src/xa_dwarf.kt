@@ -1488,7 +1488,7 @@ fun xaDwAbstractSubs(callees: Any?, lmap: Any?, off: Any?, parts: Any?, m: Any?)
         return Pair(xaDwJoin(reverse(parts)), m)
     } else {
         val nm = callees.first
-        val fl = if (mapp(lmap)) lmap[nm] else null
+        val fl = if (mapp(lmap)) xaDwGet2(lmap, nm, xaDwLineKey(nm)) else null
         val file = if (pairp(fl)) fl.first else 1L
         val line = if (pairp(fl)) fl.second else 1L
         val die = xaDwJoin(listOf(xaDwU8(10L), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1L)))
@@ -1724,7 +1724,7 @@ fun xaDwCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: An
     val needBt = ((mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
     val bt = if (needBt != null) xaDwBaseTypes(off0) else Pair("", emptyMap())
     val off1 = off0 + bt.first.length
-    val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(mapKeys(inlm), inlm, emptyMap(), null) else null
+    val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, emptyMap(), null) else null
     val ab = if (callees == null) Pair("", emptyMap()) else xaDwAbstractSubs(callees, lmap, off1, null, emptyMap())
     val subs = xaDwSubprogramDies(fs, pm, vm, inlm, bt.second, ab.second, null)
     val body = xaDwJoin(Pair(cu, Pair(bt.first, Pair(ab.first, append(subs, listOf(xaDwU8(0L)))))))
