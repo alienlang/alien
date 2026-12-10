@@ -8,6 +8,7 @@ GPU PLAN_RUN rounds with this worker's rounds):
   SETUP_DLRM <dir> <B> <T> <rows> <D>        load them on the GPU (eager, torch.compile and INT8 variants)
   GEN_HSTU <dir> <B> <S> <Dm> <H> <D> <seed> write a jagged HSTU batch and ranker params ("OK <L>")
   SETUP_HSTU <dir> <B> <S> <Dm> <H> <D>
+  RAMP <ms>                                  run a GPU boost-clock ramp for <ms> milliseconds
   TIME <variant> <iters>                     mean microseconds per synchronized iteration
   DUMP <variant> <path>                      one run (train: one step) and its f32 output to <path>
   QUIT
@@ -458,6 +459,16 @@ def serve(sock_path):
                 warmed = {v for v in warmed if not v.startswith("hstu_")}
                 invalid = {v for v in invalid if not v.startswith("hstu_")}
                 eager_us = {k: v for k, v in eager_us.items() if not k.startswith("hstu_")}
+                reply("OK")
+            elif cmd == "RAMP":
+                ms = float(tok[1]) if len(tok) > 1 else 250.0
+                a = torch.randn((1024, 1024), device=DEV, dtype=torch.float32)
+                b = torch.randn((1024, 1024), device=DEV, dtype=torch.float32)
+                torch.cuda.synchronize()
+                t_end = time.perf_counter() + ms / 1000.0
+                while time.perf_counter() < t_end:
+                    _ = a @ b
+                torch.cuda.synchronize()
                 reply("OK")
             elif cmd == "TIME":
                 variant, iters = tok[1], int(tok[2])

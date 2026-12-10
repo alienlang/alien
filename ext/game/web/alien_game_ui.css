@@ -31,7 +31,7 @@ a:hover { text-decoration: underline; }
   position: sticky; top: 0; z-index: 20;
 }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 800; letter-spacing: 0.03em; font-size: 15px; }
-.brand img { width: 28px; height: 28px; display: block; }
+.brand img, .brand-icon { width: 28px; height: 28px; display: block; flex: 0 0 auto; }
 .brand-sub { color: var(--muted); font-family: var(--mono); font-size: 11px; font-weight: 600; }
 .nav-links { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pill {
