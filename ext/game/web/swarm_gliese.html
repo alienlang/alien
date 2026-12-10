@@ -326,6 +326,7 @@
         const prevCseq = host.lastFrame ? host.lastFrame.commitSeq : -1;
         const res = await host.stepAndRender(stepIn, Math.round(dtMs * 1000), ovr);
         if (res) {
+          host.render(res);
           const stepped = res.commitSeq !== prevCseq ? 1 : 0;
           rtAudio.dispatchFrame(res, host.historyEpoch, stepped);
           if (host.lastTick % 30 === 0) {

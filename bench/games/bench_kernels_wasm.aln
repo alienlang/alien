@@ -114,90 +114,62 @@
 
 ;; ===========================================================================
 ;; G2A: 200 Dynamic Circles Settling & Elastic Separation (Zero-GC Unique FBIP!)
+;; 6-arg interleaved xy[401] (xy[400] = contact count) eliminates 5 unused loop-carried
+;; Wasm locals and halves cache-line traffic while preserving exact O(n^2) dx*dx+dy*dy math.
 ;; ===========================================================================
 
-(def- g2-int ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
-              (i i64) (t i64) (ticks i64) (ct i64)) -> f64
+(def- g2-seed-xy ((v !f64-vec) (i i64) (rng i64)) -> !f64-vec
+  (if (fx>= i 200) v
+    (let* ((r1 (gcore/ag-rng-next rng)) (r2 (gcore/ag-rng-next r1)) (o (fxshl i 1)))
+      (g2-seed-xy (f64-vec-set (f64-vec-set v o (f64* (gcore/ag-rng-f64 r1) 600.0))
+                               (fx+ o 1) (f64* (gcore/ag-rng-f64 r2) 520.0))
+                  (fx+ i 1) r2))))
+
+(def- g2-inner ((xy !f64-vec) (oi i64) (oj i64) (xi f64) (yi f64) (ct i64)) -> !f64-vec
+  (if (fx>= oj 400)
+    (let ((c0 (f64-vec-ref xy 400)))
+      (f64-vec-set (f64-vec-set (f64-vec-set xy oi xi) (fx+ oi 1) yi) 400 (f64+ c0 (f64 ct))))
+    (let* ((oj1 (fx+ oj 1))
+           (xj (f64-vec-ref xy oj)) (yj (f64-vec-ref xy oj1))
+           (dx (f64- xj xi)) (dy (f64- yj yi))
+           (d2 (f64+ (f64* dx dx) (f64* dy dy))))
+      (if (and (f64< d2 784.0) (f64> d2 1.0e-8))
+        (let* ((dist (f64sqrt d2)) (inv (f64/ (f64* 0.45 (f64- 28.0 dist)) dist))
+               (ox (f64* dx inv)) (oy (f64* dy inv)))
+          (g2-inner (f64-vec-set (f64-vec-set xy oj (f64+ xj ox)) oj1 (f64+ yj oy))
+                    oi (fx+ oj 2) (f64- xi ox) (f64- yi oy) (fx+ ct 1)))
+        (g2-inner xy oi (fx+ oj 2) xi yi ct)))))
+
+(def- g2-outer ((xy !f64-vec) (oi i64)) -> !f64-vec
+  (if (fx>= oi 398) xy
+    (let ((xi (f64-vec-ref xy oi)) (yi (f64-vec-ref xy (fx+ oi 1))))
+      (g2-outer (g2-inner xy oi (fx+ oi 2) xi yi 0) (fx+ oi 2)))))
+
+(def- g2-int ((xy !f64-vec) (vx !f64-vec) (vy !f64-vec) (i i64) (t i64) (ticks i64)) -> f64
   (if (fx>= i 200)
-    (g2-outer cx cy vx vy 0 t ticks ct)
-    (let* ((vx0 (f64* (f64-vec-ref vx i) 0.994))
+    (g2-tick (g2-outer xy 0) vx vy (fx+ t 1) ticks)
+    (let* ((o (fxshl i 1)) (o1 (fx+ o 1))
+           (vx0 (f64* (f64-vec-ref vx i) 0.994))
            (vy0 (f64* (f64+ (f64-vec-ref vy i) 10.333333333333334) 0.994))
-           (x1 (f64+ (f64-vec-ref cx i) (f64* vx0 0.016666666666666666)))
-           (y1 (f64+ (f64-vec-ref cy i) (f64* vy0 0.016666666666666666)))
+           (x1 (f64+ (f64-vec-ref xy o) (f64* vx0 0.016666666666666666)))
+           (y1 (f64+ (f64-vec-ref xy o1) (f64* vy0 0.016666666666666666)))
            (fx (if (f64< x1 14.0) 14.0 (if (f64> x1 626.0) 626.0 x1)))
            (fvx (if (or (f64< x1 14.0) (f64> x1 626.0)) (f64* -0.45 vx0) vx0))
            (fy (if (f64> y1 626.0) 626.0 y1))
            (fvy (if (f64> y1 626.0) (f64* -0.45 vy0) vy0)))
-      (g2-int (f64-vec-set cx i fx) (f64-vec-set cy i fy)
-              (f64-vec-set vx i fvx) (f64-vec-set vy i fvy)
-              (fx+ i 1) t ticks ct))))
+      (g2-int (f64-vec-set (f64-vec-set xy o fx) o1 fy)
+              (f64-vec-set vx i fvx) (f64-vec-set vy i fvy) (fx+ i 1) t ticks))))
 
-(def- g2-inner ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
-                (i i64) (j i64) (xi f64) (yi f64) (t i64) (ticks i64) (ct i64)) -> f64
-  (cond
-    ((fx<= (fx+ j 4) 200)
-     (let* ((xj0 (f64-vec-ref cx j)) (yj0 (f64-vec-ref cy j))
-            (dx0 (f64- xj0 xi)) (dy0 (f64- yj0 yi)) (d0 (f64+ (f64* dx0 dx0) (f64* dy0 dy0)))
-            (j1 (fx+ j 1)) (xj1 (f64-vec-ref cx j1)) (yj1 (f64-vec-ref cy j1))
-            (dx1 (f64- xj1 xi)) (dy1 (f64- yj1 yi)) (d1 (f64+ (f64* dx1 dx1) (f64* dy1 dy1)))
-            (j2 (fx+ j 2)) (xj2 (f64-vec-ref cx j2)) (yj2 (f64-vec-ref cy j2))
-            (dx2 (f64- xj2 xi)) (dy2 (f64- yj2 yi)) (d2 (f64+ (f64* dx2 dx2) (f64* dy2 dy2)))
-            (j3 (fx+ j 3)) (xj3 (f64-vec-ref cx j3)) (yj3 (f64-vec-ref cy j3))
-            (dx3 (f64- xj3 xi)) (dy3 (f64- yj3 yi)) (d3 (f64+ (f64* dx3 dx3) (f64* dy3 dy3))))
-       (cond
-         ((and (f64< d0 784.0) (f64> d0 1.0e-8))
-          (let* ((dist (f64sqrt d0)) (inv (f64/ (f64* 0.45 (f64- 28.0 dist)) dist))
-                 (ox (f64* dx0 inv)) (oy (f64* dy0 inv)))
-            (g2-inner (f64-vec-set cx j (f64+ xj0 ox)) (f64-vec-set cy j (f64+ yj0 oy))
-                      vx vy i j1 (f64- xi ox) (f64- yi oy) t ticks (fx+ ct 1))))
-         ((and (f64< d1 784.0) (f64> d1 1.0e-8))
-          (let* ((dist (f64sqrt d1)) (inv (f64/ (f64* 0.45 (f64- 28.0 dist)) dist))
-                 (ox (f64* dx1 inv)) (oy (f64* dy1 inv)))
-            (g2-inner (f64-vec-set cx j1 (f64+ xj1 ox)) (f64-vec-set cy j1 (f64+ yj1 oy))
-                      vx vy i j2 (f64- xi ox) (f64- yi oy) t ticks (fx+ ct 1))))
-         ((and (f64< d2 784.0) (f64> d2 1.0e-8))
-          (let* ((dist (f64sqrt d2)) (inv (f64/ (f64* 0.45 (f64- 28.0 dist)) dist))
-                 (ox (f64* dx2 inv)) (oy (f64* dy2 inv)))
-            (g2-inner (f64-vec-set cx j2 (f64+ xj2 ox)) (f64-vec-set cy j2 (f64+ yj2 oy))
-                      vx vy i j3 (f64- xi ox) (f64- yi oy) t ticks (fx+ ct 1))))
-         ((and (f64< d3 784.0) (f64> d3 1.0e-8))
-          (let* ((dist (f64sqrt d3)) (inv (f64/ (f64* 0.45 (f64- 28.0 dist)) dist))
-                 (ox (f64* dx3 inv)) (oy (f64* dy3 inv)))
-            (g2-inner (f64-vec-set cx j3 (f64+ xj3 ox)) (f64-vec-set cy j3 (f64+ yj3 oy))
-                      vx vy i (fx+ j 4) (f64- xi ox) (f64- yi oy) t ticks (fx+ ct 1))))
-         (t (g2-inner cx cy vx vy i (fx+ j 4) xi yi t ticks ct)))))
-    ((fx< j 200)
-     (let* ((xj (f64-vec-ref cx j)) (yj (f64-vec-ref cy j))
-            (dx (f64- xj xi)) (dy (f64- yj yi))
-            (d2 (f64+ (f64* dx dx) (f64* dy dy))))
-       (if (and (f64< d2 784.0) (f64> d2 1.0e-8))
-         (let* ((dist (f64sqrt d2)) (inv (f64/ (f64* 0.45 (f64- 28.0 dist)) dist))
-                (ox (f64* dx inv)) (oy (f64* dy inv)))
-           (g2-inner (f64-vec-set cx j (f64+ xj ox)) (f64-vec-set cy j (f64+ yj oy))
-                     vx vy i (fx+ j 1) (f64- xi ox) (f64- yi oy) t ticks (fx+ ct 1)))
-         (g2-inner cx cy vx vy i (fx+ j 1) xi yi t ticks ct))))
-    (t (g2-outer (f64-vec-set cx i xi) (f64-vec-set cy i yi) vx vy (fx+ i 1) t ticks ct))))
-
-(def- g2-outer ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
-                (i i64) (t i64) (ticks i64) (ct i64)) -> f64
-  (if (fx>= i 199)
-    (g2-tick cx cy vx vy (fx+ t 1) ticks ct)
-    (let ((xi (f64-vec-ref cx i))
-          (yi (f64-vec-ref cy i)))
-      (g2-inner cx cy vx vy i (fx+ i 1) xi yi t ticks ct))))
-
-(def- g2-tick ((cx !f64-vec) (cy !f64-vec) (vx !f64-vec) (vy !f64-vec)
-               (t i64) (ticks i64) (ct i64)) -> f64
+(def- g2-tick ((xy !f64-vec) (vx !f64-vec) (vy !f64-vec) (t i64) (ticks i64)) -> f64
   (if (fx>= t ticks)
-    (f64+ (f64+ (f64-vec-sum cx) (f64-vec-sum cy)) (f64 ct))
-    (g2-int cx cy vx vy 0 t ticks ct)))
+    (f64-vec-sum xy)
+    (g2-int xy vx vy 0 t ticks)))
 
 (def- ex-run-g2 ((ticks i64)) -> f64
-  (g2-tick (seed-x (f64-vec-make 200 0.0) 0 200 4242 600.0)
-           (seed-y (f64-vec-make 200 0.0) 0 200 4242 520.0)
+  (g2-tick (g2-seed-xy (f64-vec-make 401 0.0) 0 4242)
            (f64-vec-make 200 0.0)
            (f64-vec-make 200 0.0)
-           0 ticks 0))
+           0 ticks))
 
 (export-c "bench_g1_swarm" ex-run-g1 ((ticks i32)) -> f64)
 (export-c "bench_g2_collide" ex-run-g2 ((ticks i32)) -> f64)
