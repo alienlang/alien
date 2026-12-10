@@ -103174,7 +103174,8 @@ static bool rt_cuda_flash_prepare(RtState *st, char *errcode, char *errbuf, size
      * the 48 KB default once, here, outside any capture. */
     CUresult (*set_attr)(CUfunction, int, int) = NULL;
     void *sym = st->cu.dl_handle ? dlsym(st->cu.dl_handle, "cuFuncSetAttribute") : NULL;
-    memcpy(&set_attr, &sym, sizeof(set_attr));
+    if (sym) memcpy(&set_attr, &sym, sizeof(set_attr));
+    else set_attr = st->cu.cuFuncSetAttribute;
     for (int d = 0; d < 3; ++d) {
         int bytes = rt_cuda_flash_f32_smem(dims[d]);
         if (bytes <= 49152) continue;
@@ -104979,6 +104980,27 @@ static bool rt_cuda_flash_fwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
                                 threads, smem, params, errcode, errbuf, errsz);
 }
 
+static void rt_flash_record_delta(RtSlot *ds, RtDtype dt, RtFlashShape shape, const RtSlot *o, const RtSlot *dout) {
+    ds->flash_delta_ready = shape.bshd ? 2u : 1u;
+    ds->flash_delta_dtype = dt;
+    ds->flash_delta_b = shape.b;
+    ds->flash_delta_hq = shape.hq;
+    ds->flash_delta_sq = shape.sq;
+    ds->flash_delta_o_ptr = (uint64_t)o->dev_ptr;
+    ds->flash_delta_do_ptr = (uint64_t)dout->dev_ptr;
+}
+
+static bool rt_flash_delta_matches(const RtSlot *ds, RtDtype dt, RtFlashShape shape, const RtSlot *o, const RtSlot *dout) {
+    uint8_t want_layout = shape.bshd ? 2u : 1u;
+    return ds->flash_delta_ready == want_layout &&
+           ds->flash_delta_dtype == dt &&
+           ds->flash_delta_b == shape.b &&
+           ds->flash_delta_hq == shape.hq &&
+           ds->flash_delta_sq == shape.sq &&
+           ds->flash_delta_o_ptr == (uint64_t)o->dev_ptr &&
+           ds->flash_delta_do_ptr == (uint64_t)dout->dev_ptr;
+}
+
 static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
                               char *errcode, char *errbuf, size_t errsz) {
     int t = s[RT_FLASH_Q]->dtype == DT_BF16;
@@ -105005,13 +105027,16 @@ static bool rt_cuda_flash_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape,
         &s[RT_FLASH_DK]->dev_ptr, &s[RT_FLASH_DV]->dev_ptr, &shape.sq, &shape.sk,
         &shape.hq, &groups, &shape.scale, &shape.causal
     };
+    s[RT_FLASH_DELTA]->flash_delta_ready = 0;
     if (!rt_cuda_flash_launch(st, st->cu.flash.delta[t], "delta", ((unsigned int)rows + 3) / 4,
                               1, 128, 0, delta_params, errcode, errbuf, errsz)) return false;
-    s[RT_FLASH_DELTA]->flash_delta_ready = true;
     if (rt_cuda_flash_launch(st, st->cu.flash.dq[t][d], "dQ", q_heads * q_tiles,
                              1, 128, 0, dq_params, errcode, errbuf, errsz) &&
         rt_cuda_flash_launch(st, st->cu.flash.dkv[t][d], "dK/dV", kv_heads * kv_tiles,
-                             1, 128, 0, dkv_params, errcode, errbuf, errsz)) return true;
+                             1, 128, 0, dkv_params, errcode, errbuf, errsz)) {
+        rt_flash_record_delta(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO]);
+        return true;
+    }
     /* No captured nodes have run, but an incomplete graph must not replay.
      * An eager partial backward cannot be rolled back. */
     if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
@@ -105095,15 +105120,21 @@ static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape 
  * in one pass, then one CTA per query head and 64-key tile (BHSD or token-major BSHD tensors). */
 static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape shape, bool ieee,
                                     char *errcode, char *errbuf, size_t errsz) {
-    if (shape.accum && !s[RT_FLASH_DELTA]->flash_delta_ready) {
+    if (shape.accum &&
+        !rt_flash_delta_matches(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO])) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz,
-                 "FLASH_ATTN_TRAIN_BWD accum/bshd_accum requires delta initialized by a prior non-accum backward");
+                 "FLASH_ATTN_TRAIN_BWD accum/bshd_accum requires delta initialized by a prior non-accum backward "
+                 "with matching layout, dtype, shape, O and dO");
         return false;
     }
     const char *v2_env = getenv("ALIEN_ML_FLASH_BWD_V2");
     bool v2_off = (v2_env && strcmp(v2_env, "0") == 0);
-    bool use_v2 = !ieee && !v2_off && shape.d == 128 && shape.sk >= 256 &&
+    bool v2_aligned =
+        ((((uint64_t)s[RT_FLASH_Q]->dev_ptr | (uint64_t)s[RT_FLASH_K]->dev_ptr |
+           (uint64_t)s[RT_FLASH_V]->dev_ptr | (uint64_t)s[RT_FLASH_DO]->dev_ptr) & 15ULL) == 0ULL) &&
+        ((((uint64_t)s[RT_FLASH_DK]->dev_ptr | (uint64_t)s[RT_FLASH_DV]->dev_ptr) & 7ULL) == 0ULL);
+    bool use_v2 = !ieee && !v2_off && v2_aligned && shape.d == 128 && shape.sk >= 256 &&
                   st->cu.flash.bwd_v2_fn[shape.bshd ? 1 : 0] != NULL;
     int fid = ieee ? RT_FLASH_IEEE_BWD
                    : shape.bshd ? (shape.d == 128 ? RT_FLASH_TRAIN_BSHD128 : RT_FLASH_TRAIN_BSHD64)
@@ -105129,6 +105160,7 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
     /* Each prep thread owns one 16-byte chunk; at most 1728 CTAs (16 per SM of a 108-SM part) grid-stride. */
     long long chunks = (long long)rows * (shape.d / 8);
     unsigned prep_ctas = (unsigned)(chunks / 256 + 1 < 1728 ? chunks / 256 + 1 : 1728);
+    if (!shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = 0;
     bool ok = true;
     if (ieee) {
         ok = rt_cuda_flash_launch(st, st->cu.flash.delta[0], "delta", ((unsigned)rows + 3) / 4, 1,
@@ -105151,7 +105183,9 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
             shape.b, shape.hq, shape.hkv, shape.sq, shape.sk, shape.d,
             shape.scale, shape.causal, shape.bshd, errcode, errbuf, errsz);
         if (fa4_rc != 0) {
-            if (fa4_rc > 0 && !shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = true;
+            if (fa4_rc > 0 && !shape.accum) {
+                rt_flash_record_delta(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO]);
+            }
             if (fa4_rc < 0 && !st->cu.is_capturing) st->poisoned = true;
             return fa4_rc > 0;
         }
@@ -105161,7 +105195,9 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
     unsigned smem = use_v2 ? (unsigned)RT_FLASH_BWD_V2_SMEM : (unsigned)rt_flash_train_smem(fid);
     ok = ok && rt_cuda_flash_launch(st, fn, ieee ? "IEEE backward" : "fused backward", gx,
                                     gy, blk, smem, params, errcode, errbuf, errsz);
-    if (ok && !shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = true;
+    if (ok && !shape.accum) {
+        rt_flash_record_delta(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO]);
+    }
     if (!ok && !st->cu.is_capturing) st->poisoned = true;
     return ok;
 }
@@ -105199,7 +105235,25 @@ static bool rt_cuda_flash_writes(bool bwd, int slot) {
     return slot == RT_FLASH_O || slot == RT_FLASH_LSE || slot == RT_FLASH_NORM;
 }
 
-static bool rt_cuda_flash_validate(RtSlot *const *s, RtFlashShape shape, bool bwd,
+static bool rt_cuda_flash_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (a->numel < 0 || b->numel < 0) return true;
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    uint64_t alen = (uint64_t)(a->nbytes > a->alloc_bytes ? a->nbytes : a->alloc_bytes);
+    uint64_t blen = (uint64_t)(b->nbytes > b->alloc_bytes ? b->nbytes : b->alloc_bytes);
+    uint64_t an = 0, bn = 0;
+    if (__builtin_mul_overflow((uint64_t)a->numel, (uint64_t)rt_dtype_size(a->dtype), &an)) return true;
+    if (__builtin_mul_overflow((uint64_t)b->numel, (uint64_t)rt_dtype_size(b->dtype), &bn)) return true;
+    if (an > alen) alen = an;
+    if (bn > blen) blen = bn;
+    if (alen == 0u || blen == 0u) return false;
+    uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
+    uint64_t b1 = (b0 <= UINT64_MAX - blen) ? (b0 + blen) : UINT64_MAX;
+    return a0 < b1 && b0 < a1;
+}
+
+static bool rt_cuda_flash_validate(RtSlot *const *s, RtFlashShape shape, bool bwd, bool bf16_train,
                                    char *errcode, char *errbuf, size_t errsz) {
     RtDtype dtype = s[RT_FLASH_Q]->dtype;
     if (dtype != DT_F32 && dtype != DT_BF16) {
@@ -105215,14 +105269,17 @@ static bool rt_cuda_flash_validate(RtSlot *const *s, RtFlashShape shape, bool bw
     for (int i = 0; i < RT_FLASH_NSLOTS; ++i) {
         if (!s[i]) continue;  /* The forward command omits backward-only slots. */
         RtDtype expected = i == RT_FLASH_LSE || i >= RT_FLASH_DELTA ? DT_F32 : dtype;
-        if (!s[i]->is_cuda || s[i]->dtype != expected || s[i]->numel != counts[i]) {
+        size_t req_align = rt_dtype_size(expected);
+        if (bf16_train && (i <= RT_FLASH_DO || (i >= RT_FLASH_DQ && i <= RT_FLASH_DV))) req_align = 16u;
+        if (!s[i]->is_cuda || s[i]->dtype != expected || s[i]->numel != counts[i] ||
+            (req_align > 1u && ((uint64_t)s[i]->dev_ptr & (uint64_t)(req_align - 1u)) != 0ULL)) {
             strcpy(errcode, "ERR_INVALID_ARG");
-            snprintf(errbuf, errsz, "FlashAttention slot %s has incorrect device, dtype or element count",
+            snprintf(errbuf, errsz, "FlashAttention slot %s has incorrect device, dtype, alignment or element count",
                      roles[i]);
             return false;
         }
         for (int j = 0; j < i; ++j) {
-            if (s[i] == s[j] && (rt_cuda_flash_writes(bwd, i) || rt_cuda_flash_writes(bwd, j))) {
+            if (rt_cuda_flash_overlap(s[i], s[j]) && (rt_cuda_flash_writes(bwd, i) || rt_cuda_flash_writes(bwd, j))) {
                 strcpy(errcode, "ERR_INVALID_ARG");
                 snprintf(errbuf, errsz, "FlashAttention slots %s and %s alias a writable slot",
                          roles[j], roles[i]);
@@ -105362,7 +105419,7 @@ static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks
             return -1;
         }
     }
-    if (!rt_cuda_flash_validate(s, shape, bwd, errcode, errbuf, errsz) ||
+    if (!rt_cuda_flash_validate(s, shape, bwd, train_fwd || train_bwd, errcode, errbuf, errsz) ||
         !rt_cuda_flash_prepare(st, errcode, errbuf, errsz) ||
         !rt_cuda_flash_capture_slots(st, handles, nslots, errcode, errbuf, errsz)) return -1;
     bool ok = training ? (ieee_fwd    ? rt_cuda_flash_ieee_fwd(st, s, shape, errcode, errbuf, errsz)

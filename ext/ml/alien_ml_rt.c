@@ -442,7 +442,9 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
-    s->flash_delta_ready = false;
+    s->flash_delta_ready = 0;
+    s->flash_delta_o_ptr = 0;
+    s->flash_delta_do_ptr = 0;
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
     s->is_external = from_ext_out;
@@ -733,7 +735,9 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->dev_ptr = 0;
     }
     s->in_use = false;
-    s->flash_delta_ready = false;
+    s->flash_delta_ready = 0;
+    s->flash_delta_o_ptr = 0;
+    s->flash_delta_do_ptr = 0;
     if (s->is_kv_pool) {
         s->is_kv_pool = false;
         memset(&s->kv_meta, 0, sizeof(s->kv_meta));
