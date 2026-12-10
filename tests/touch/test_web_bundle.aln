@@ -298,6 +298,15 @@
                            "const isUrl = s => /^https?:\\/\\//.test(s);\nconst isRe2 = s =>\n/'\\//.test(s);\n"
                            "const rd = /a/ / 2; const rm = /a/ * 2;\n"
                            "const qf = function({a}) {} / 2;\nimport { AlienWebHost as H8 } from \"./am_web_host.mjs\";\n"
+                           "const af = async function() {} / 2;\nimport { AlienWebHost as H11 } from \"./am_web_host.mjs\";\nconst af2 = 3 / 4;\n"
+                           "async function afd() {} /[/*]/.test(\"a\");\nimport { AlienWebHost as H12 } from \"./am_web_host.mjs\";\n"
+                           "const u28s = 1;" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "/[//]/.test('a');\nconst u28y = 2;\n"
+                           "const u29s = 1; // cmt" (bytes-byte 226) (bytes-byte 128) (bytes-byte 169) "/[/*]/.test('a');\nconst u29y = 3;\n"
+                           "const ts1 = `a${ /* { */ x }b`;\nimport { AlienWebHost as H13 } from \"./am_web_host.mjs\";\n"
+                           "const ts2 = `a${ // {\n x }b`;\nimport { AlienWebHost as H14 } from \"./am_web_host.mjs\";\n"
+                           "const ts3 = `a${ /}/.source + `x` }b`;\nimport { AlienWebHost as H15 } from \"./am_web_host.mjs\";\n"
+                           "export * as \"ns\" from \"./am_web_host.mjs\";\n"
+                           "export * as \"./am_web_host.mjs\" from \"./other.mjs\";\n"
                            "export { TextMeasurer as TM3 } from \"./am_web_measure.mjs\";\n"
                            "export * as nsHost from \"./am_web_host.mjs\";\n"
                            "export const keepStr = \"./am_web_host.mjs\";\n"
@@ -339,6 +348,15 @@
                  (s/contains rw-data "const isRe2=s=>\n/'\\//.test(s);")
                  (s/contains rw-data "const rd=/a/ /2;const rm=/a/ *2;")
                  (s/contains rw-data "const qf=function({a}){}/2;import{AlienWebHost as H8}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const af=async function(){}/2;import{AlienWebHost as H11}from \"./alien_touch_web.mjs\";const af2=3/4;")
+                 (s/contains rw-data "async function afd(){}/[/*]/.test(\"a\");import{AlienWebHost as H12}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const u28s=1;/[//]/.test('a');const u28y=2;")
+                 (s/contains rw-data "const u29s=1;/[/*]/.test('a');const u29y=3;")
+                 (s/contains rw-data "const ts1=`a${ /* { */ x }b`;import{AlienWebHost as H13}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const ts2=`a${ // {\n x }b`;import{AlienWebHost as H14}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const ts3=`a${ /}/.source + `x` }b`;import{AlienWebHost as H15}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export*as \"ns\" from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export*as \"./am_web_host.mjs\" from \"./other.mjs\";")
                  (s/contains rw-data "export{TextMeasurer as TM3}from \"./alien_touch_web.mjs\";")
                  (s/contains rw-data "export*as nsHost from \"./alien_touch_web.mjs\";")
                  (s/contains rw-data "export const keepStr=\"./am_web_host.mjs\";")
@@ -363,6 +381,33 @@
     (need (is-err? bad-exp) "unsupported export default must fail closed")
     (need (is-err? bad-reexp) "missing top-level bundle re-export must fail closed")
     (need (is-err? bad-destruct) "unsupported destructuring export const must fail closed")
+    ;; Division after ++/--, line terminators, block comments with newlines and keyword-named properties inside
+    ;; ${...} must not open a regex, and a line break between `as` and an ES2022 string export name keeps the rewrite.
+    (let ((tdv (wb/rewrite-core-imports
+                 (cat "const tp1 = `v${a++ / 2}px`;\nimport { AlienWebHost as T1 } from \"./am_web_host.mjs\";\n"
+                      "const tp1b = `v${a-- / 2}px`;\nimport { AlienWebHost as T1B } from \"./am_web_host.mjs\";\n"
+                      "const tp2 = `v${a\n/ 2}px`;\nimport { AlienWebHost as T2 } from \"./am_web_host.mjs\";\n"
+                      "const tp2b = `v${a // c\n/ 2}px`;\nimport { AlienWebHost as T2B } from \"./am_web_host.mjs\";\n"
+                      "const tp3 = `v${a /* x\ny */ / 2}px`;\nimport { AlienWebHost as T3 } from \"./am_web_host.mjs\";\n"
+                      "const tp4 = `v${o.in / 2}px`;\nimport { AlienWebHost as T4 } from \"./am_web_host.mjs\";\n"
+                      "const tp4b = `v${o.of / 2}px`;\nimport { AlienWebHost as T4B } from \"./am_web_host.mjs\";\n"
+                      "export * as\n\"ns2\" from \"./am_web_host.mjs\";\n"
+                      "export * as" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "\"ns3\" from \"./am_web_host.mjs\";\n"
+                      "const tc5 = `a${ x /* { */ }b`;\nimport { AlienWebHost as T5 } from \"./am_web_host.mjs\";\n"
+                      "const tr6 = `a${ /}/.test(\"`\") }b`;\nimport { AlienWebHost as T6 } from \"./am_web_host.mjs\";\n"))))
+      (need (and (s/contains tdv "{AlienWebHost as T1}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T1B}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T2}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T2B}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T3}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T4}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T4B}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "\"ns2\" from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "\"ns3\" from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T5}from \"./alien_touch_web.mjs\"")
+                 (s/contains tdv "{AlienWebHost as T6}from \"./alien_touch_web.mjs\"")
+                 (not (s/contains tdv "am_web_host.mjs")))
+            (cat "template division and multi-line export-as must keep core imports rewritten: got " tdv)))
     (test-pure-str-helpers)
     (test-w24b-bundler)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
