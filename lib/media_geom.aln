@@ -8,7 +8,8 @@
           clamp-u8 yuv-ref-r yuv-ref-g yuv-ref-b
           lut-pos lut-idx lut-frac lut-tet-w0 lut-tet-w1 lut-tet-w2 lut-tet-w3 lut-tet-interp
           premul-u8
-          vp8-mb-dims vp8-next-part-end anmf-rect-in-canvas?)
+          vp8-mb-dims vp8-next-part-end anmf-rect-in-canvas?
+          jpeg-mcu-bounds-ok jpeg-scan-spec-ok jpeg-ac-step-ok)
 
   ;; Hard dimension ceiling shared by ImageLimits and FrameLimits (1,048,576).
   (def- max-dim-cap () -> i64 1048576)
@@ -284,4 +285,76 @@
          (fx>= ch 1) (fx<= ch 65535)
          (fx<= fw cw) (fx<= fh ch)
          (fx<= x (fx- cw fw))
-         (fx<= y (fx- ch fh)))))
+         (fx<= y (fx- ch fh))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; P12-P13: JPEG decode frame geometry, scan header spec, and first-scan AC step bounds
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ceiling division ceil(a / b) for positive fixnums (0 if b <= 0).
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= b 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; True iff JPEG sampling factor (hi, vi) is valid for component slot idx < ncomp (1..4 if active, 0 if inactive).
+  (def- jpeg-comp-hv-ok ((idx i64) (ncomp i64) (hi i64) (vi i64)) -> bool
+    (if (fx< idx ncomp)
+      (and (fx>= hi 1) (fx<= hi 4) (fx>= vi 1) (fx<= vi 4))
+      (and (fx= hi 0) (fx= vi 0))))
+
+  ;; Allocated i32-vec word count (including +4 trailing status words) for one JPEG component, or 0 if inactive.
+  (def- jpeg-comp-words ((idx i64) (ncomp i64) (hi i64) (vi i64) (mcols i64) (mrows i64) (prog bool)) -> i64
+    (if (fx< idx ncomp)
+      (let ((nblks (fx* (fx* mcols hi) (fx* mrows vi))))
+        (fx+ (fxshl nblks (if prog 5 4)) 4))
+      0))
+
+  ;; Validates JPEG SOF frame geometry, exact per-component i32-vec word caps (<= 134,217,724 including +4 words),
+  ;; and total plane/coefficient working-buffer bytes (+16 B/plane, plus w*h*ncomp for progressive) <= max-bytes.
+  (def jpeg-mcu-bounds-ok ((w i64) (h i64) (ncomp i64)
+                           (h1 i64) (v1 i64) (h2 i64) (v2 i64)
+                           (h3 i64) (v3 i64) (h4 i64) (v4 i64)
+                           (prog bool) (max-bytes i64)) -> bool
+    (if (and (fx>= w 1) (fx<= w 65535)
+             (fx>= h 1) (fx<= h 65535)
+             (fx>= ncomp 1) (fx<= ncomp 4)
+             (fx>= max-bytes 1)
+             (jpeg-comp-hv-ok 0 ncomp h1 v1)
+             (jpeg-comp-hv-ok 1 ncomp h2 v2)
+             (jpeg-comp-hv-ok 2 ncomp h3 v3)
+             (jpeg-comp-hv-ok 3 ncomp h4 v4))
+      (let* ((mh (max2 (max2 h1 h2) (max2 h3 h4)))
+             (mv (max2 (max2 v1 v2) (max2 v3 v4)))
+             (mcols (ceil-div w (fxshl mh 3)))
+             (mrows (ceil-div h (fxshl mv 3)))
+             (w1 (jpeg-comp-words 0 ncomp h1 v1 mcols mrows prog))
+             (w2 (jpeg-comp-words 1 ncomp h2 v2 mcols mrows prog))
+             (w3 (jpeg-comp-words 2 ncomp h3 v3 mcols mrows prog))
+             (w4 (jpeg-comp-words 3 ncomp h4 v4 mcols mrows prog))
+             (init-used (if prog (fx* (fx* w h) ncomp) 0))
+             (tot-bytes (fx+ init-used (fxshl (fx+ (fx+ w1 w2) (fx+ w3 w4)) 2))))
+        (and (fx<= w1 134217724)
+             (fx<= w2 134217724)
+             (fx<= w3 134217724)
+             (fx<= w4 134217724)
+             (fx<= tot-bytes max-bytes)))
+      nil))
+
+  ;; Validates JPEG SOS scan header parameters (spectral selection, successive approximation, and MCU block sum <= 10).
+  (def jpeg-scan-spec-ok ((prog bool) (ns i64) (ss i64) (se i64) (ah i64) (al i64) (blk-sum i64)) -> bool
+    (and (fx>= ns 1) (fx<= ns 4)
+         (or (fx= ns 1) (and (fx>= blk-sum 1) (fx<= blk-sum 10)))
+         (if prog
+           (and (fx>= ss 0) (fx<= ss se) (fx<= se 63)
+                (fx>= ah 0) (fx<= ah 13)
+                (fx>= al 0) (fx<= al 13)
+                (or (fx= ah 0) (fx= ah (fx+ al 1)))
+                (or (and (fx= ss 0) (fx= se 0))
+                    (and (fx>= ss 1) (fx= ns 1))))
+           (and (fx= ss 0) (fx= se 63) (fx= ah 0) (fx= al 0)))))
+
+  ;; Validates one JPEG baseline or progressive first-scan AC step (ZRL 16-zero skip or non-zero write at k + r).
+  (def jpeg-ac-step-ok ((k i64) (r i64) (se i64) (is-zrl bool)) -> bool
+    (and (fx>= k 1) (fx<= k se) (fx<= se 63)
+         (if is-zrl
+           (and (fx= r 16) (fx<= (fx+ k 16) (fx+ se 1)))
+           (and (fx>= r 0) (fx<= r 15) (fx<= (fx+ k r) se))))))

@@ -619,6 +619,13 @@
       (cond
         ((and (stringp hd) (equal hd "cond"))
          (fx+ (count-cond-distinct tl (last-cond-br tl) pred-callee 0) (count-list-pred tl pred-callee 0)))
+        ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+         (let ((hit (if (and (eq (const-truth (nth 0 tl)) 'unknown)
+                             (live-call-in-expr? (nth 0 tl) pred-callee)
+                             (not (equal (nth 1 tl) (nth 2 tl))))
+                      1
+                      0)))
+           (fx+ hit (count-list-pred tl pred-callee 0))))
         (t (count-list-pred tl pred-callee 0))))))
 
 ;; Counts cond clauses referencing pred-callee live in test whose branch differs from fallthrough-br.
@@ -840,6 +847,28 @@
              (list "media_resize:v-area-row!:lanes5" (fx>= (count-live-calls-in-expr f-va "mg/area-v-u8") 5)))))
     (missing-checks checks nil)))
 
+;; Checks structural drift for W10 JPEG decode callers (P12 jpeg-mcu-bounds-ok, P13 jpeg-scan-spec-ok & jpeg-ac-step-ok).
+(def- check-jpeg-caller-links ((jp-raw str) (js-raw str)) -> (list str)
+  (let* ((jp (strip-aln jp-raw 0 (len jp-raw) nil nil (strbuf-new (len jp-raw))))
+         (js (strip-aln js-raw 0 (len js-raw) nil nil (strbuf-new (len js-raw))))
+         (f-cfg (parse-def-form jp "(def- check-frame-geom "))
+         (f-hsos (parse-def-form jp "(def- handle-sos "))
+         (f-psos (parse-def-form jp "(def- parse-sos-comps "))
+         (f-bas (parse-def-form js "(def- base-ac-sym "))
+         (f-bar (parse-def-form js "(def- base-ac-reg "))
+         (f-pfs (parse-def-form js "(def- pac-first-sym "))
+         (f-pfd (parse-def-form js "(def- pac-first-dir "))
+         (checks
+           (list
+             (list "jpeg:check-frame-geom:p12" (pred-controls-distinct-branch? f-cfg "mg/jpeg-mcu-bounds-ok" ""))
+             (list "jpeg:handle-sos:p13" (pred-controls-distinct-branch? f-hsos "mg/jpeg-scan-spec-ok" ""))
+             (list "jpeg:parse-sos-comps:p13" (pred-controls-distinct-branch? f-psos "mg/jpeg-scan-spec-ok" ""))
+             (list "jpeg_scan:base-ac-sym:p13-both" (fx>= (count-pred-branches f-bas "mg/jpeg-ac-step-ok") 2))
+             (list "jpeg_scan:base-ac-reg:p13" (pred-controls-distinct-branch? f-bar "mg/jpeg-ac-step-ok" ""))
+             (list "jpeg_scan:pac-first-sym:p13-both" (fx>= (count-pred-branches f-pfs "mg/jpeg-ac-step-ok") 2))
+             (list "jpeg_scan:pac-first-dir:p13" (pred-controls-distinct-branch? f-pfd "mg/jpeg-ac-step-ok" "")))))
+    (missing-checks checks nil)))
+
 ;; Collects labels of failed caller checks.
 (def- missing-checks ((xs (list any)) (acc (list str))) -> (list str)
   (if (null xs)
@@ -947,8 +976,11 @@
              (my (read-file "lib/media_yuv.aln"))
              (ml (read-file "lib/media_lut.aln"))
              (mz (read-file "lib/media_resize.aln"))
+             (jp (read-file "lib/jpeg.aln"))
+             (js (read-file "lib/jpeg_scan.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
-             (base-miss (check-all-caller-links pf pu pn im mf mr my ml mz))
+             (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
+                                (check-jpeg-caller-links jp js)))
              ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
@@ -1067,13 +1099,16 @@
                  (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)
                  (if (fx> (len (at r2 2)) 0) (print-err (at r2 2)) nil)
                  (at r2 0))
-               (let ((caller-miss (check-all-caller-links
-                                    (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
-                                    (read-file "lib/png.aln") (read-file "lib/image.aln")
-                                    (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
-                                    (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
-                                    (read-file "lib/media_resize.aln"))))
+               (let ((caller-miss (append
+                                    (check-all-caller-links
+                                      (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
+                                      (read-file "lib/png.aln") (read-file "lib/image.aln")
+                                      (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
+                                      (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
+                                      (read-file "lib/media_resize.aln"))
+                                    (check-jpeg-caller-links
+                                      (read-file "lib/jpeg.aln") (read-file "lib/jpeg_scan.aln")))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=40") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=47") 0)))))))))))

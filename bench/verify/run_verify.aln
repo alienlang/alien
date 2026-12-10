@@ -3925,7 +3925,8 @@
        "media_geom/lut-pos,media_geom/lut-idx,media_geom/lut-frac,"
        "media_geom/lut-tet-w0,media_geom/lut-tet-w1,media_geom/lut-tet-w2,media_geom/lut-tet-w3,"
        "media_geom/lut-tet-interp,media_geom/premul-u8,"
-       "media_geom/vp8-mb-dims,media_geom/vp8-next-part-end,media_geom/anmf-rect-in-canvas?"))
+       "media_geom/vp8-mb-dims,media_geom/vp8-next-part-end,media_geom/anmf-rect-in-canvas?,"
+       "media_geom/jpeg-mcu-bounds-ok,media_geom/jpeg-scan-spec-ok,media_geom/jpeg-ac-step-ok"))
 
 ;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln and lib/media_geom.aln.
 (def rv-media-extraction ()
@@ -10080,7 +10081,9 @@
           "p7_yuv_ref_in_u8" "p7_yuv_ref_r_within_one" "p7_yuv_ref_g_within_one" "p7_yuv_ref_b_within_one"
           "p8_lut_pos_idx_frac_bounds" "p8_lut_tet_weights_sum" "p8_lut_tet_axis_weights"
           "p8_lut_identity_exact" "p8_lut_identity_3d_exact" "p8_lut_affine_within_one" "p8_premul_u8_exact"
-          "p9_vp8_mb_dims_bounds" "p10_vp8_next_part_end_bounds" "p11_anmf_rect_in_canvas_bounds")))
+          "p9_vp8_mb_dims_bounds" "p10_vp8_next_part_end_bounds" "p11_anmf_rect_in_canvas_bounds"
+          "p12_jpeg_mcu_bounds_ok_sound" "p12_jpeg_mcu_tight_1x1_reject"
+          "p13_jpeg_scan_spec_ok_iff" "p13_jpeg_ac_step_ok_bounds")))
 
 ;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
 (def rv-db-extracted-required-theorems ()

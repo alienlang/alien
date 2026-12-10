@@ -1,0 +1,433 @@
+;;; tests/media/jpeg_mutants_test.aln -- Presubmit fuzz tier for JPEG (W10 Addendum Section 5.4): 2,000 seeded,
+;;; structure-aware mutants over an embedded multi-profile JPEG seed corpus (baseline Gray8, 4:2:0, 4:4:4, DRI/RST,
+;;; progressive Gray8 & 4:2:0, CMYK, YCCK, ZRL k=48, EXIF). Mutators exercise truncated markers, bad DQT/DHT,
+;;; duplicate/overlapping progressive scans, bad DRI/RST, 0xFF stuffing corruption, 65535x65535 OOM bombs,
+;;; CMYK/YCCK mismatches, fractional/extreme sampling, AC run overshoot, and marker splicing.
+;;; Zero C dependency; every mutant must yield a typed outcome without a trap.
+;;; Run: build/alien --strict-types --caps io,fs --lib-dir lib --file tests/media/jpeg_mutants_test.aln --run main
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import jpeg :as jpeg)
+
+;; The presubmit mutant count.
+(def- mutant-count () -> i64 2000)
+;; The frozen W10 seed of the JPEG mutant stream.
+(def- base-seed () -> i64 20261210)
+;; The number of structure-aware JPEG mutators.
+(def- mutators () -> i64 12)
+
+;; One step of a 32-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; A value in [0, n) drawn from the high bits of state s (n > 0).
+(def- pick ((s i64) (n i64)) -> i64
+  (fxmod (fxshr s 8) n))
+
+;; Decodes a single hex character nibble (0..15).
+(def- hex-nib ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
+        (t (fx+ 10 (fx- b 65)))))
+
+;; Decodes an even-length hex string into raw bytes.
+(def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((v (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+      (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+;; Converts a lowercase hex literal to a raw byte string.
+(def- unhex ((s str)) -> str
+  (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Repeats string s exactly k times via doubling.
+(def- rep-s ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= (fxand k 1) 1) (cat s (rep-s s (fx- k 1))))
+    (t (let ((h (rep-s s (fxshr k 1)))) (cat h h)))))
+
+;; A one-byte string.
+(def- byte-str ((b i64)) -> str
+  (bytes-byte (fxand b 255)))
+
+;; A 2-byte big-endian string.
+(def- be16 ((v i64)) -> str
+  (cat (byte-str (fxshr v 8)) (byte-str v)))
+
+;; Reads a big-endian u16 at i.
+(def- rd16 ((s str) (i i64)) -> i64
+  (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+;; Replaces byte i of s with b.
+(def- set-byte ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (byte-str b) (sub s (fx+ i 1) (len s))))
+
+;; Flips n random bits of s at offsets in [lo, hi).
+(def- flip-bits ((s str) (n i64) (lo i64) (hi i64) (st i64)) -> str
+  (if (or (fx<= n 0) (fx>= lo hi))
+    s
+    (let* ((s1 (lcg st)) (s2 (lcg s1)) (i (fx+ lo (pick s1 (fx- hi lo)))))
+      (flip-bits (set-byte s i (fxxor (byte s i) (fxshl 1 (pick s2 8)))) (fx- n 1) lo hi s2))))
+
+;; Minimal DQT + trivial DC(0)/AC(EOB) DHT prefix for embedded seed JPEGs.
+(def- min-hdr ((qval i64)) -> str
+  (cat (unhex "ffd8")
+       (cat (unhex "ffdb004300") (rep-s (byte-str qval) 64))
+       (unhex "ffc40014000100000000000000000000000000000000")
+       (unhex "ffc40014100100000000000000000000000000000000")))
+
+;; Builds the 10-vector embedded seed corpus covering baseline, progressive, 4:2:0, 4:4:4, DRI/RST, CMYK, YCCK, ZRL, EXIF.
+(def- seed-corpus () -> (vec str)
+  (let* ((dqt1 (cat (unhex "ffdb004300") (rep-s (byte-str 1) 64)))
+         (dc0 (unhex "ffc40014000100000000000000000000000000000000"))
+         (dc5 (unhex "ffc4001500010100000000000000000000000000000005"))
+         (ac0 (unhex "ffc40014100100000000000000000000000000000000"))
+         (ac-zrl (unhex "ffc400161001010100000000000000000000000000f0e1f1"))
+         ;; 0: 8x8 baseline Gray8
+         (s0 (cat (min-hdr 1) (unhex "ffc0000b080008000801011100ffda0008010100003f0000ffd9")))
+         ;; 1: 16x16 baseline RGB 4:2:0 with JFIF APP0
+         (s1 (cat (unhex "ffd8ffe000104a46494600010100000100010000") dqt1 dc0 ac0
+                  (unhex "ffc00011080010001003012200021100031100ffda000c03010002000300003f000000ffd9")))
+         ;; 2: 8x8 baseline RGB 4:4:4
+         (s2 (cat (min-hdr 4) (unhex "ffc00011080008000803011100021100031100ffda000c03010002000300003f0000ffd9")))
+         ;; 3: 16x16 baseline Gray8 with DRI=1 and RST0..RST2
+         (s3 (cat (min-hdr 1) (unhex "ffc0000b080010001001011100ffdd00040001ffda0008010100003f00")
+                  (unhex "00ffd000ffd100ffd200ffd9")))
+         ;; 4: 8x8 progressive Gray8 (DC + AC scans)
+         (s4 (cat (min-hdr 2) (unhex "ffc2000b080008000801011100")
+                  (unhex "ffda00080101000000007fffda0008010100013f007fffd9")))
+         ;; 5: 16x16 progressive RGB 4:2:0 (DC al=1 + DC refine ah=1 al=0 + AC scan)
+         (s5 (cat (min-hdr 2) (unhex "ffc20011080010001003012200021100031100")
+                  (unhex "ffda000c0301000200030000000100ffda000c0301000200030000001000")
+                  (unhex "ffda0008010100013f0000ffd9")))
+         ;; 6: 8x8 4-component CMYK (Adobe APP14 transform=0)
+         (s6 (cat (unhex "ffd8ffee000e41646f626500640000000000") dqt1 dc5 ac0
+                  (unhex "ffc00014080008000804011100021100031100041100ffda000e040100020003000400003f00a8b294a4ffd9")))
+         ;; 7: 8x8 4-component YCCK (Adobe APP14 transform=2)
+         (s7 (cat (unhex "ffd8ffee000e41646f626500640000000002") dqt1 dc5 ac0
+                  (unhex "ffc00014080008000804011100021100031100041100ffda000e040100020003000400003f00a8b294a4ffd9")))
+         ;; 8: 8x8 baseline Gray8 with legal k=48 ZRL boundary
+         (s8 (cat (unhex "ffd8") dqt1 dc0 ac-zrl
+                  (unhex "ffc0000b080008000801011100ffda0008010100003f0051ffd9")))
+         ;; 9: 16x8 baseline Gray8 with EXIF APP1 orientation=6
+         (s9 (cat (min-hdr 1)
+                  (unhex "ffe1002245786966000049492a0008000000010012010300010000000600000000000000")
+                  (unhex "ffc0000b080008001001011100ffda0008010100003f0000ffd9"))))
+    (vec s0 s1 s2 s3 s4 s5 s6 s7 s8 s9)))
+
+;; Finds the byte offset of the first 2-byte marker (0xFF mk) at or after pos, or -1.
+(def- find-marker ((s str) (mk i64) (pos i64)) -> i64
+  (let ((n (len s)))
+    (cond
+      ((fx> (fx+ pos 2) n) -1)
+      ((and (fx= (byte s pos) 255) (fx= (byte s (fx+ pos 1)) mk)) pos)
+      (t (find-marker s mk (fx+ pos 1))))))
+
+;; Finds the first SOF0 (0xC0) or SOF2 (0xC2) marker offset in s, or -1.
+(def- find-sof ((s str)) -> i64
+  (let ((p0 (find-marker s 192 2)))
+    (if (fx>= p0 0) p0 (find-marker s 194 2))))
+
+;; Mutator 2: corrupts DQT precision, table index, zero entry, or segment length.
+(def- mut-dqt ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-marker s 219 2)))
+    (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+      (flip-bits s 2 2 (len s) s1)
+      (let ((mode (pick s1 4)))
+        (cond
+          ((fx= mode 0) (set-byte s (fx+ p 4) (fxor (fxshl (fx+ 2 (pick s2 4)) 4) (pick s2 4))))
+          ((fx= mode 1) (set-byte s (fx+ p 4) (fx+ 4 (pick s2 12))))
+          ((fx= mode 2) (set-byte s (fx+ p (fx+ 5 (pick s2 5))) 0))
+          (t (cat (sub s 0 (fx+ p 2)) (be16 (fx+ 1 (pick s2 60))) (sub s (fx+ p 4) (len s)))))))))
+
+;; Mutator 3: corrupts DHT class, index, oversubscribed counts, or length.
+(def- mut-dht ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-marker s 196 2)))
+    (if (or (fx< p 0) (fx> (fx+ p 22) (len s)))
+      (flip-bits s 2 2 (len s) s1)
+      (let ((mode (pick s1 4)))
+        (cond
+          ((fx= mode 0) (set-byte s (fx+ p 4) (fxor (fxshl (fx+ 2 (pick s2 4)) 4) 0)))
+          ((fx= mode 1) (set-byte s (fx+ p 4) (fx+ 4 (pick s2 12))))
+          ((fx= mode 2) (set-byte s (fx+ p 5) (fx+ 3 (pick s2 10))))
+          (t (cat (sub s 0 (fx+ p 2)) (be16 (fx+ 2 (pick s2 16))) (sub s (fx+ p 4) (len s)))))))))
+
+;; Mutator 4: corrupts SOS spectral/approx parameters or duplicates progressive scans.
+(def- mut-sos ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-marker s 218 2)))
+    (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+      (flip-bits s 2 2 (len s) s1)
+      (let* ((seglen (rd16 s (fx+ p 2)))
+             (end (fx+ (fx+ p 2) seglen))
+             (mode (pick s1 4)))
+        (cond
+          ((or (fx< seglen 6) (fx> end (len s))) (flip-bits s 2 2 (len s) s2))
+          ((fx= mode 0) (set-byte s (fx- end 3) (fx+ 1 (pick s2 64))))
+          ((fx= mode 1) (set-byte s (fx- end 2) (pick s2 80)))
+          ((fx= mode 2) (set-byte s (fx- end 1) (fxor (fxshl (fx+ 1 (pick s2 15)) 4) (pick s2 15))))
+          (t (cat (sub s 0 (fx- (len s) 2)) (sub s p end) (byte-str 0) (unhex "ffd9"))))))))
+
+;; Mutator 5: injects or corrupts DRI and RST markers.
+(def- mut-dri-rst ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-marker s 218 2))
+        (mode (pick s1 4)))
+    (cond
+      ((fx< p 2) (flip-bits s 2 2 (len s) s2))
+      ((fx= mode 0) (cat (sub s 0 p) (unhex "ffdd0005000100") (sub s p (len s))))
+      ((fx= mode 1) (cat (sub s 0 p) (unhex "ffdd00040001") (sub s p (len s))))
+      ((fx= mode 2) (cat (sub s 0 (fx- (len s) 2)) (unhex "ffd500ffd9")))
+      (t (let ((rp (find-marker s 208 p)))
+           (if (fx>= rp 0) (set-byte s (fx+ rp 1) (fx+ 209 (pick s2 7)))
+             (cat (sub s 0 p) (unhex "ffdd00040001") (sub s p (len s)))))))))
+
+;; Mutator 6: corrupts 0xFF byte stuffing inside entropy-coded scan data.
+(def- mut-ff-stuff ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-marker s 218 2)))
+    (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+      (flip-bits s 2 2 (len s) s1)
+      (let* ((seglen (rd16 s (fx+ p 2)))
+             (ent (fx+ (fx+ p 2) seglen))
+             (mode (pick s1 3)))
+        (cond
+          ((fx>= ent (fx- (len s) 2)) (flip-bits s 1 2 (len s) s2))
+          ((fx= mode 0) (cat (sub s 0 ent) (unhex "ff01") (sub s ent (len s))))
+          ((fx= mode 1) (cat (sub s 0 ent) (unhex "ff00ff") (byte-str (fx+ 1 (pick s2 200))) (sub s ent (len s))))
+          (t (cat (sub s 0 ent) (byte-str 255) (sub s ent (len s)))))))))
+
+;; Mutator 7: 65535x65535 OOM bomb and extreme SOF dimension rewrites.
+(def- mut-oom-dims ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-sof s)))
+    (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+      (flip-bits s 2 2 (len s) s1)
+      (let ((mode (pick s1 4)))
+        (cond
+          ((fx= mode 0) (cat (sub s 0 (fx+ p 5)) (unhex "ffffffff") (sub s (fx+ p 9) (len s))))
+          ((fx= mode 1) (cat (sub s 0 (fx+ p 5)) (be16 16385) (be16 16384) (sub s (fx+ p 9) (len s))))
+          ((fx= mode 2) (cat (sub s 0 (fx+ p 5)) (unhex "00000010") (sub s (fx+ p 9) (len s))))
+          (t (cat (sub s 0 (fx+ p 5)) (be16 (fx+ 16385 (pick s2 40000))) (be16 (fx+ 16385 (pick (lcg s2) 40000)))
+                  (sub s (fx+ p 9) (len s)))))))))
+
+;; Mutator 8: CMYK/YCCK, APP14 transform, and SOF component count / ID mismatches.
+(def- mut-cmyk-comp ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-sof s))
+        (ap (find-marker s 238 2))
+        (mode (pick s1 4)))
+    (cond
+      ((and (fx= mode 0) (fx>= ap 0) (fx<= (fx+ ap 16) (len s)))
+       (set-byte s (fx+ ap 15) (pick s2 5)))
+      ((or (fx< p 0) (fx> (fx+ p 13) (len s))) (flip-bits s 2 2 (len s) s2))
+      ((fx= mode 1) (set-byte s (fx+ p 9) (nth (pick s2 4) (list 0 2 5 6))))
+      ((fx= mode 2) (set-byte s (fx+ p 10) (byte s (fx+ p 10))))
+      (t (let ((nf (byte s (fx+ p 9))))
+           (if (and (fx>= nf 2) (fx<= (fx+ p 16) (len s)))
+             (set-byte s (fx+ p 13) (byte s (fx+ p 10)))
+             (cat (sub s 0 2) (unhex "ffee000e41646f6265006400000000") (byte-str (pick s2 4)) (sub s 2 (len s)))))))))
+
+;; Mutator 9: fractional sampling (3:4), extreme 4x4, invalid 0/5 sampling, and interleaved blk-sum > 10.
+(def- mut-sampling ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-sof s)))
+    (if (or (fx< p 0) (fx> (fx+ p 13) (len s)))
+      (flip-bits s 2 2 (len s) s1)
+      (let* ((nf (byte s (fx+ p 9)))
+             (mode (pick s1 4)))
+        (cond
+          ((fx= mode 0) (set-byte s (fx+ p 11) (nth (pick s2 4) (list 0 5 80 255))))
+          ((fx= mode 1) (set-byte s (fx+ p 11) 68))
+          ((and (fx= mode 2) (fx>= nf 3) (fx<= (fx+ p 19) (len s)))
+           (set-byte (set-byte s (fx+ p 11) 68) (fx+ p 14) 51))
+          (t (set-byte s (fx+ p 11) (fxor (fxshl (fx+ 1 (pick s2 4)) 4) (fx+ 1 (pick (lcg s2) 4))))))))))
+
+;; Mutator 10: AC run overshoot and ZRL k=48/k=49 boundary mutations.
+(def- mut-ac-overshoot ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-marker s 218 2))
+        (mode (pick s1 3)))
+    (if (or (fx< p 0) (fx> (fx+ p 10) (len s)))
+      (flip-bits s 2 2 (len s) s2)
+      (let* ((seglen (rd16 s (fx+ p 2)))
+             (ent (fx+ (fx+ p 2) seglen)))
+        (cond
+          ((fx>= ent (fx- (len s) 2)) (flip-bits s 1 2 (len s) s2))
+          ((fx= mode 0) (set-byte s ent (nth (pick s2 4) (list 81 104 163 209))))
+          ((fx= mode 1) (cat (sub s 0 ent) (rep-s (byte-str (pick s2 256)) 4) (sub s ent (len s))))
+          (t (flip-bits s (fx+ 1 (pick s2 3)) ent (fx- (len s) 2) (lcg s2))))))))
+
+;; Mutator 11: unsupported SOF markers (SOF3 lossless, SOF9 arithmetic) and marker drops/duplicates.
+(def- mut-splice ((s str) (s1 i64) (s2 i64)) -> str
+  (let ((p (find-sof s))
+        (mode (pick s1 4)))
+    (cond
+      ((and (fx= mode 0) (fx>= p 0))
+       (set-byte s (fx+ p 1) (nth (pick s2 4) (list 195 201 202 205))))
+      ((fx= mode 1) (cat (unhex "ffd8") s))
+      ((fx= mode 2) (sub s 0 (fx- (len s) 2)))
+      ((and (fx>= p 0) (fx<= (fx+ p 10) (len s)))
+       (let* ((sl (rd16 s (fx+ p 2)))
+              (pe (fx+ (fx+ p 2) sl)))
+         (if (fx<= pe (len s)) (cat (sub s 0 pe) (sub s p pe) (sub s pe (len s))) (flip-bits s 1 2 (len s) s2))))
+      (t (flip-bits s 2 2 (len s) s2)))))
+
+;; Applies mutator k (0..11) to seed JPEG s using PRNG state st.
+(def- mutate ((s str) (k i64) (st i64)) -> str
+  (let* ((s1 (lcg st)) (s2 (lcg s1)) (n (len s)))
+    (cond
+      ((fx= k 0) (flip-bits s (fx+ 1 (pick s1 4)) 2 n s2))
+      ((fx= k 1) (sub s 0 (pick s1 n)))
+      ((fx= k 2) (mut-dqt s s1 s2))
+      ((fx= k 3) (mut-dht s s1 s2))
+      ((fx= k 4) (mut-sos s s1 s2))
+      ((fx= k 5) (mut-dri-rst s s1 s2))
+      ((fx= k 6) (mut-ff-stuff s s1 s2))
+      ((fx= k 7) (mut-oom-dims s s1 s2))
+      ((fx= k 8) (mut-cmyk-comp s s1 s2))
+      ((fx= k 9) (mut-sampling s s1 s2))
+      ((fx= k 10) (mut-ac-overshoot s s1 s2))
+      (t (mut-splice s s1 s2)))))
+
+;; "" when the decode outcome is typed and in bounds, else a failure reason.
+(def- outcome-ok ((r (res/Result img/Image str))) -> str
+  (match r
+    ((res/Err e) (if (fx> (len e) 0) "" "empty error message"))
+    ((res/Ok im)
+     (let* ((w (img/image-width im)) (h (img/image-height im))
+            (ch (img/image-channels im)) (d (img/image-depth im)))
+       (cond
+         ((not (and (fx>= w 1) (fx<= w 16384) (fx>= h 1) (fx<= h 16384))) "dimensions outside default limits")
+         ((fx> (fx* w h) 268435456) "pixel count outside default limits")
+         ((fx> (img/image-total-bytes im) 1073741824) "raster bytes outside default limits")
+         ((not (or (fx= ch 1) (fx= ch 3) (fx= ch 4))) "channel count out of range")
+         ((not (fx= d 8)) "depth out of range")
+         ((not (fx= (img/image-total-bytes im) (fx* (fx* w h) ch))) "byte count does not match geometry")
+         (t ""))))))
+
+;; Lowercase hex of the bytes of d, appended to acc.
+(def- hex-of ((d str) (i i64) (acc str)) -> str
+  (if (fx>= i (len d))
+    acc
+    (hex-of d (fx+ i 1) (cat acc (sub "0123456789abcdef" (fxshr (byte d i) 4) (fx+ (fxshr (byte d i) 4) 1))
+                             (sub "0123456789abcdef" (fxand (byte d i) 15) (fx+ (fxand (byte d i) 15) 1))))))
+
+;; One transcript line: mutant index and exact typed outcome (geometry, colorspace, pixel SHA-256, or error string).
+(def- outcome-line ((i i64) (r (res/Result img/Image str))) -> str
+  (match r
+    ((res/Ok im) (cat (str i) " ok " (str (img/image-width im)) " " (str (img/image-height im)) " " (str (img/image-channels im))
+                      " " (str (img/image-depth im)) " " (symbol-to-string (img/image-colorspace im)) " "
+                      (hex-of (sha256 (c/u8-string (img/image-bytes im))) 0 "")))
+    ((res/Err e) (cat (str i) " err " e))))
+
+;; Mutator index of mutant i.
+(def- mutator-of ((i i64)) -> i64
+  (fxmod i (mutators)))
+
+;; Seed JPEG of mutant i.
+(def- seed-of ((cv (vec str)) (i i64)) -> str
+  (vec-ref cv (fxmod (fx/ i (mutators)) (vec-len cv))))
+
+;; Runs mutants i..n-1 over corpus cv, returning (ok err failure-reason set outcomes) and reversed transcript lines.
+(def- run-mutants ((cv (vec str)) (i i64) (n i64) (st i64) (ok i64) (err i64)
+                   (lines (list str)) (seen (list str))) -> (pair (list str) (list str))
+  (if (fx>= i n)
+    (cons (list (str ok) (str err) "" (set-digest seen) (outcome-digest seen)) lines)
+    (let* ((s1 (lcg st))
+           (k (mutator-of i))
+           (m (mutate (seed-of cv i) k s1))
+           (r (jpeg/jpeg-decode-image m))
+           (why (outcome-ok r))
+           (ln (outcome-line i r))
+           (tag (lambda ((o str)) (if (fx< i (mutant-count)) (cons (cat (sub (hex-of (sha256 m) 0 "") 0 16) " " o) seen) seen))))
+      (if (fx> (len why) 0)
+        (cons (list (str ok) (str err) (cat "mutant " (str i) " (seed " (str (base-seed)) ", mutator " (str k) "): " why) "" "") lines)
+        (match r
+          ((res/Ok _) (run-mutants cv (fx+ i 1) n (lcg s1) (fx+ ok 1) err (cons ln lines) (tag "acc")))
+          ((res/Err _) (run-mutants cv (fx+ i 1) n (lcg s1) ok (fx+ err 1) (cons ln lines) (tag "rej"))))))))
+
+;; SHA-256 (hex) of newline-joined sorted 16-hex input digests.
+(def- set-digest ((pairs (list str))) -> str
+  (hex-of (sha256 (join-sorted (merge-sort (digest-parts pairs nil)) "")) 0 ""))
+
+;; SHA-256 (hex) of newline-joined sorted "<digest> <acc|rej>" pairs.
+(def- outcome-digest ((pairs (list str))) -> str
+  (hex-of (sha256 (join-sorted (merge-sort pairs) "")) 0 ""))
+
+;; Extracts the 16-hex digest prefix from each pair.
+(def- digest-parts ((pairs (list str)) (acc (list str))) -> (list str)
+  (if (null pairs) acc (digest-parts (cdr pairs) (cons (sub (car pairs) 0 16) acc))))
+
+;; SHA-256 (hex) of transcript lines in mutant order.
+(def- transcript ((rev-lines (list str))) -> str
+  (hex-of (sha256 (join-rev rev-lines "")) 0 ""))
+
+;; Joins reversed lines back into mutant order, one per line.
+(def- join-rev ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-rev (cdr xs) (cat (car xs) "\n" acc))))
+
+;; Newline-joined strings in order.
+(def- join-sorted ((xs (list str)) (acc str)) -> str
+  (cond ((null xs) acc) ((fx= (len acc) 0) (join-sorted (cdr xs) (car xs))) (t (join-sorted (cdr xs) (cat acc "\n" (car xs))))))
+
+;; Bytewise ascending merge sort of strings.
+(def- merge-sort ((xs (list str))) -> (list str)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((h (halves xs nil nil))) (merge-strs (merge-sort (car h)) (merge-sort (cdr h)) nil))))
+
+;; Splits xs into two lists of near-equal length.
+(def- halves ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+  (if (null xs) (cons a b) (halves (cdr xs) b (cons (car xs) a))))
+
+;; Merges two sorted lists.
+(def- merge-strs ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+        ((str-le (car a) (car b) 0) (merge-strs (cdr a) b (cons (car a) acc)))
+        (t (merge-strs a (cdr b) (cons (car b) acc)))))
+
+;; True when a sorts at or before b bytewise from index i.
+(def- str-le ((a str) (b str) (i i64)) -> bool
+  (cond ((fx>= i (len a)) t) ((fx>= i (len b)) nil) ((fx< (byte a i) (byte b i)) t) ((fx> (byte a i) (byte b i)) nil) (t (str-le a b (fx+ i 1)))))
+
+;; Verifies every embedded seed JPEG decodes cleanly before fuzzing.
+(def- check-seeds ((cv (vec str)) (i i64)) -> str
+  (if (fx>= i (vec-len cv))
+    ""
+    (match (jpeg/jpeg-decode-image (vec-ref cv i))
+      ((res/Err e) (cat "seed " (str i) " failed to decode: " e))
+      ((res/Ok _) (check-seeds cv (fx+ i 1))))))
+
+;; Runs n mutants and reports the exact terminal record the runner parses.
+(def- run-tier ((n i64)) -> str
+  (let* ((cv (seed-corpus))
+         (sw (check-seeds cv 0)))
+    (if (fx> (len sw) 0)
+      (cat "FAIL: " sw)
+      (let* ((pr (run-mutants cv 0 n (base-seed) 0 0 nil nil))
+             (r (car pr)))
+        (cond
+          ((fx> (len (nth 2 r)) 0) (cat "FAIL: " (nth 2 r)))
+          ((or (equal (nth 0 r) "0") (equal (nth 1 r) "0"))
+           (cat "FAIL: degenerate outcomes ok=" (nth 0 r) " err=" (nth 1 r)))
+          (t (cat "MEDIA_JPEG_MUTANTS_OK n=" (str n) " seed=" (str (base-seed)) " ok=" (nth 0 r) " err=" (nth 1 r)
+                  " transcript=" (transcript (cdr pr)) " set=" (nth 3 r) " outcomes=" (nth 4 r))))))))
+
+;; Presubmit tier: 2,000 seeded JPEG mutants.
+(def main () -> str
+  (run-tier (mutant-count)))
+
+;; Full tier: 100,000 seeded JPEG mutants.
+(def main-full () -> str
+  (run-tier 100000))
+
+;; Writes mutants i..n-1 to dir as <i>.jpg for the online libjpeg-turbo C oracle.
+(def- dump-mutants ((cv (vec str)) (dir str) (i i64) (n i64) (st i64)) -> i64 !fs
+  (if (fx>= i n)
+    n
+    (let ((s1 (lcg st)))
+      (write-file (cat dir "/" (str i) ".jpg") (mutate (seed-of cv i) (mutator-of i) s1))
+      (dump-mutants cv dir (fx+ i 1) n (lcg s1)))))
+
+;; Bench entry: dump every presubmit mutant into dir.
+(def dump ((dir str)) -> str !fs
+  (let ((cv (seed-corpus)))
+    (cat "dumped " (str (dump-mutants cv dir 0 (mutant-count) (base-seed))) " mutants, seed " (str (base-seed)))))

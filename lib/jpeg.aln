@@ -23,6 +23,7 @@
 
   (import result :as res)
   (import image :as img)
+  (import media_geom :as mg)
   (import jpeg_huff :as jh)
   (import jpeg_scan :as jscan)
   (import jpeg_color :as jcol)
@@ -215,15 +216,26 @@
                               (i64-vec-set vs i vi) (i64-vec-set qts i qt)
                               (if (fx> hi mh) hi mh) (if (fx> vi mv) vi mv)))))))
 
-  ;; Validates per-component block geometry and real working memory strictly against max-bytes (allocates nothing yet).
-  ;; Progressive: 16-bit packed coefs (128 B/block) + final output bytes must fit within max-bytes; max 4,194,303 blocks/comp.
-  ;; Baseline: 4-px-per-i32 packed planes (64 B/block) must fit within max-bytes; max 8,388,607 blocks/comp.
-  (def- check-frame-geom ((i i64) (nf i64) (prog bool) (w i64) (h i64) (hs i64-vec) (vs i64-vec)
-                          (mh i64) (mv i64) (mcols i64) (mrows i64) (max-bytes i64) (used i64)
-                          (bw !i64-vec) (bh !i64-vec) (cw !i64-vec) (ch !i64-vec)
-                          (cbw !i64-vec) (cbh !i64-vec)) -> (res/Result FrameGeom str)
+  ;; Classifies a rejected frame geometry into an exact word-cap or working-buffer diagnostic.
+  (def- frame-geom-err ((i i64) (nf i64) (prog bool) (hs i64-vec) (vs i64-vec)
+                         (mcols i64) (mrows i64)) -> str
     (if (fx>= i nf)
-      (res/Ok (make-framegeom bw bh cw ch cbw cbh))
+      "jpeg: frame working buffers exceed memory limit"
+      (let* ((nblks (fx* (fx* mcols (i64-vec-ref hs i)) (fx* mrows (i64-vec-ref vs i))))
+             (words (if prog (fx+ (fxshl nblks 5) 4) (fx+ (fxshl nblks 4) 4))))
+        (if (fx> words 134217724)
+          (if prog
+            "jpeg: progressive component exceeds 4194303-block i32-vec limit"
+            "jpeg: baseline component exceeds i32-vec plane limit")
+          (frame-geom-err (fx+ i 1) nf prog hs vs mcols mrows)))))
+
+  ;; Populates per-component padded and active block/sample dimensions after jpeg-mcu-bounds-ok succeeds.
+  (def- fill-frame-geom ((i i64) (nf i64) (w i64) (h i64) (hs i64-vec) (vs i64-vec)
+                         (mh i64) (mv i64) (mcols i64) (mrows i64)
+                         (bw !i64-vec) (bh !i64-vec) (cw !i64-vec) (ch !i64-vec)
+                         (cbw !i64-vec) (cbh !i64-vec)) -> FrameGeom
+    (if (fx>= i nf)
+      (make-framegeom bw bh cw ch cbw cbh)
       (let* ((hi (i64-vec-ref hs i))
              (vi (i64-vec-ref vs i))
              (bwi (fx* mcols hi))
@@ -231,21 +243,26 @@
              (cwi (ceil-div (fx* w hi) mh))
              (chi (ceil-div (fx* h vi) mv))
              (cbwi (ceil-div cwi 8))
-             (cbhi (ceil-div chi 8))
-             (nblks (fx* bwi bhi))
-             (words (if prog (fx+ (fxshl nblks 5) 4) (fx+ (fxshl nblks 4) 4)))
-             (need (if prog (fxshl nblks 7) (fxshl nblks 6))))
-        (cond
-          ((fx> words 134217724)
-           (res/Err (if prog
-                      "jpeg: progressive component exceeds 4194303-block i32-vec limit"
-                      "jpeg: baseline component exceeds i32-vec plane limit")))
-          ((fx> need (fx- max-bytes used))
-           (res/Err "jpeg: frame working buffers exceed memory limit"))
-          (t (check-frame-geom (fx+ i 1) nf prog w h hs vs mh mv mcols mrows max-bytes (fx+ used need)
-                               (i64-vec-set bw i bwi) (i64-vec-set bh i bhi)
-                               (i64-vec-set cw i cwi) (i64-vec-set ch i chi)
-                               (i64-vec-set cbw i cbwi) (i64-vec-set cbh i cbhi)))))))
+             (cbhi (ceil-div chi 8)))
+        (fill-frame-geom (fx+ i 1) nf w h hs vs mh mv mcols mrows
+                         (i64-vec-set bw i bwi) (i64-vec-set bh i bhi)
+                         (i64-vec-set cw i cwi) (i64-vec-set ch i chi)
+                         (i64-vec-set cbw i cbwi) (i64-vec-set cbh i cbhi)))))
+
+  ;; Validates per-component block geometry and real working memory strictly against max-bytes via P12 jpeg-mcu-bounds-ok.
+  ;; Progressive: 16-bit packed coefs (128 B/block + 16 B/plane) + final output bytes <= max-bytes; max 4,194,303 blocks/comp.
+  ;; Baseline: 4-px-per-i32 packed planes (64 B/block + 16 B/plane) <= max-bytes; max 8,388,607 blocks/comp.
+  (def- check-frame-geom ((nf i64) (prog bool) (w i64) (h i64) (hs i64-vec) (vs i64-vec)
+                          (mh i64) (mv i64) (mcols i64) (mrows i64) (max-bytes i64)) -> (res/Result FrameGeom str)
+    (let ((h1 (i64-vec-ref hs 0)) (v1 (i64-vec-ref vs 0))
+          (h2 (if (fx>= nf 2) (i64-vec-ref hs 1) 0)) (v2 (if (fx>= nf 2) (i64-vec-ref vs 1) 0))
+          (h3 (if (fx>= nf 3) (i64-vec-ref hs 2) 0)) (v3 (if (fx>= nf 3) (i64-vec-ref vs 2) 0))
+          (h4 (if (fx>= nf 4) (i64-vec-ref hs 3) 0)) (v4 (if (fx>= nf 4) (i64-vec-ref vs 3) 0)))
+      (if (not (mg/jpeg-mcu-bounds-ok w h nf h1 v1 h2 v2 h3 v3 h4 v4 prog max-bytes))
+        (res/Err (frame-geom-err 0 nf prog hs vs mcols mrows))
+        (res/Ok (fill-frame-geom 0 nf w h hs vs mh mv mcols mrows
+                                 (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)
+                                 (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0))))))
 
   ;; Parses SOF0/SOF1/SOF2 frame header, validating precision, dimensions, ImageLimits, and real working memory budget.
   (def- parse-sof ((data str) (off i64) (end i64) (prog bool) (st JpegSt)
@@ -276,12 +293,9 @@
                              (mh (sofcomps-mh c6))
                              (mv (sofcomps-mv c6))
                              (mcols (ceil-div w (fxshl mh 3)))
-                             (mrows (ceil-div h (fxshl mv 3)))
-                             (init-used (if prog (fx* (fx* w h) nf) 0)))
-                        (match (check-frame-geom 0 nf prog w h hs vs mh mv mcols mrows
-                                                 (img/imagelimits-max-bytes lim) init-used
-                                                 (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)
-                                                 (i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0))
+                             (mrows (ceil-div h (fxshl mv 3))))
+                        (match (check-frame-geom nf prog w h hs vs mh mv mcols mrows
+                                                 (img/imagelimits-max-bytes lim))
                           ((res/Err e) (res/Err e))
                           ((res/Ok g6)
                            (res/Ok (make-jpegst t prog w h nf ids hs vs qts
@@ -308,12 +322,13 @@
       ((fx= (i64-vec-ref ids i) cid) i)
       (t (find-comp-idx ids nf cid (fx+ i 1)))))
 
-  ;; Parses ns scan component selectors of SOS, verifying uniqueness, valid table IDs, and MCU block sum <= 10.
+  ;; Parses ns scan component selectors of SOS, verifying uniqueness, valid table IDs, and P13 jpeg-scan-spec-ok.
   (def- parse-sos-comps ((data str) (pos i64) (j i64) (ns i64) (st JpegSt) (need-dc bool) (need-ac bool)
+                         (prog bool) (ss i64) (se i64) (ah i64) (al i64)
                          (sc-idx !i64-vec) (sc-td !i64-vec) (sc-ta !i64-vec)
                          (blk-sum i64)) -> (res/Result SosComps str)
     (if (fx>= j ns)
-      (if (and (fx> ns 1) (fx> blk-sum 10))
+      (if (not (mg/jpeg-scan-spec-ok prog ns ss se ah al blk-sum))
         (res/Err "jpeg: interleaved scan exceeds 10 blocks per MCU")
         (res/Ok (make-soscomps sc-idx sc-td sc-ta)))
       (let* ((cid (byte data pos))
@@ -335,7 +350,7 @@
           ((and need-ac (fx= (i64-vec-ref (jpegst-ac-def st) ta) 0))
            (res/Err "jpeg: missing AC Huffman table for scan"))
           (t (let ((nb (fx* (i64-vec-ref (jpegst-comp-h st) ci) (i64-vec-ref (jpegst-comp-v st) ci))))
-               (parse-sos-comps data (fx+ pos 2) (fx+ j 1) ns st need-dc need-ac
+               (parse-sos-comps data (fx+ pos 2) (fx+ j 1) ns st need-dc need-ac prog ss se ah al
                                 (i64-vec-set sc-idx j ci) (i64-vec-set sc-td j td) (i64-vec-set sc-ta j ta)
                                 (fx+ blk-sum nb))))))))
 
@@ -550,7 +565,17 @@
                     (if (not (fx= err 0)) (res/Err (jscan/scan-err-msg err))
                       (marker-loop data n (i32-vec-ref q3 tl) (i32-vec-ref q3 (fx+ tl 1)) st1 lim p0 p1 p2 q3))))))))))
 
-  ;; Parses SOS header, validates progressive progression state (M7) and latches DQT (L2), then dispatches scan.
+  ;; Classifies a rejected SOS header spec into an exact spectral or successive-approximation diagnostic.
+  (def- sos-spec-err ((prog bool) (ns i64) (ss i64) (se i64) (ah i64) (al i64)) -> str
+    (cond
+      ((not prog) "jpeg: invalid spectral selection for baseline scan")
+      ((or (fx> ss se) (fx> se 63) (fx> ah 13) (fx> al 13))
+       "jpeg: invalid progressive spectral or approximation parameters")
+      ((and (fx= ss 0) (not (fx= se 0))) "jpeg: progressive DC scan must have Se = 0")
+      ((and (fx> ss 0) (not (fx= ns 1))) "jpeg: progressive AC scan must have exactly 1 component")
+      (t "jpeg: progressive refinement must advance by 1 bit")))
+
+  ;; Parses SOS header, validates P13 jpeg-scan-spec-ok + progressive state (M7) and latches DQT (L2), then dispatches scan.
   (def- handle-sos ((data str) (n i64) (off i64) (end i64) (st JpegSt) (lim img/ImageLimits)
                     (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result JpegSt str)
     (cond
@@ -568,41 +593,32 @@
                        (ah (fxshr ahal 4))
                        (al (fxand ahal 15))
                        (prog (jpegst-progressive st)))
-                  (cond
-                    ((and (not prog) (not (and (fx= ss 0) (fx= se 63) (fx= ah 0) (fx= al 0))))
-                     (res/Err "jpeg: invalid spectral selection for baseline scan"))
-                    ((and prog (or (fx> ss se) (fx> se 63) (fx> ah 13) (fx> al 13)))
-                     (res/Err "jpeg: invalid progressive spectral or approximation parameters"))
-                    ((and prog (fx= ss 0) (not (fx= se 0)))
-                     (res/Err "jpeg: progressive DC scan must have Se = 0"))
-                    ((and prog (fx> ss 0) (not (fx= ns 1)))
-                     (res/Err "jpeg: progressive AC scan must have exactly 1 component"))
-                    ((and prog (fx> ah 0) (not (fx= al (fx- ah 1))))
-                     (res/Err "jpeg: progressive refinement must advance by 1 bit"))
-                    (t (let ((need-dc (or (not prog) (and (fx= ss 0) (fx= ah 0))))
-                             (need-ac (or (not prog) (fx> ss 0))))
-                         (match (parse-sos-comps data (fx+ off 1) 0 ns st need-dc need-ac
-                                                 (i64-vec-make ns 0) (i64-vec-make ns 0) (i64-vec-make ns 0) 0)
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok sc3)
-                            (let ((bits-res (if prog
-                                              (advance-prog-bits (soscomps-idx sc3) 0 ns ss se ah al (jpegst-coef-bits st))
-                                              (res/Ok (jpegst-coef-bits st)))))
-                              (match bits-res
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok nb)
-                                 (let* ((st-p (if prog
-                                                (latch-scan-qts (jpegst-with-coef-bits st nb) (soscomps-idx sc3) 0 ns)
-                                                st))
-                                        (ctx (jscan/make-scanctx
-                                               data n (jpegst-ncomp st-p) ns
-                                               (soscomps-idx sc3) (soscomps-td sc3) (soscomps-ta sc3)
-                                               (jpegst-comp-h st-p) (jpegst-comp-v st-p) (jpegst-comp-qt st-p)
-                                               (jpegst-comp-bw st-p) (jpegst-comp-cbw st-p) (jpegst-comp-cbh st-p)
-                                               (jpegst-mcu-cols st-p) (jpegst-mcu-rows st-p) (jpegst-dri st-p)
-                                               ss se ah al (jpegst-qts st-p) (jpegst-dc-tabs st-p) (jpegst-ac-tabs st-p))))
-                                   (dispatch-sos data n end st-p lim ctx ss ah (i64-vec-ref (soscomps-idx sc3) 0)
-                                                 c0 c1 c2 c3)))))))))))))))))
+                  (if (not (mg/jpeg-scan-spec-ok prog ns ss se ah al 1))
+                    (res/Err (sos-spec-err prog ns ss se ah al))
+                    (let ((need-dc (or (not prog) (and (fx= ss 0) (fx= ah 0))))
+                          (need-ac (or (not prog) (fx> ss 0))))
+                      (match (parse-sos-comps data (fx+ off 1) 0 ns st need-dc need-ac prog ss se ah al
+                                              (i64-vec-make ns 0) (i64-vec-make ns 0) (i64-vec-make ns 0) 0)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok sc3)
+                         (let ((bits-res (if prog
+                                           (advance-prog-bits (soscomps-idx sc3) 0 ns ss se ah al (jpegst-coef-bits st))
+                                           (res/Ok (jpegst-coef-bits st)))))
+                           (match bits-res
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok nb)
+                              (let* ((st-p (if prog
+                                             (latch-scan-qts (jpegst-with-coef-bits st nb) (soscomps-idx sc3) 0 ns)
+                                             st))
+                                     (ctx (jscan/make-scanctx
+                                            data n (jpegst-ncomp st-p) ns
+                                            (soscomps-idx sc3) (soscomps-td sc3) (soscomps-ta sc3)
+                                            (jpegst-comp-h st-p) (jpegst-comp-v st-p) (jpegst-comp-qt st-p)
+                                            (jpegst-comp-bw st-p) (jpegst-comp-cbw st-p) (jpegst-comp-cbh st-p)
+                                            (jpegst-mcu-cols st-p) (jpegst-mcu-rows st-p) (jpegst-dri st-p)
+                                            ss se ah al (jpegst-qts st-p) (jpegst-dc-tabs st-p) (jpegst-ac-tabs st-p))))
+                                (dispatch-sos data n end st-p lim ctx ss ah (i64-vec-ref (soscomps-idx sc3) 0)
+                                              c0 c1 c2 c3))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Marker loop and final plane/color assembly

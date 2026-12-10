@@ -5,7 +5,8 @@
 
 (module jpeg_color
   (export parse-exif-orientation YccTabs make-ycc-tabs pick-color-mode
-          render-color-strip-window concat-str-strips assemble-jpeg-image)
+          render-color-strip-window render-ycc-r4-strip ycc-r4-convert-row!
+          concat-str-strips assemble-jpeg-image)
 
   (import image_ops :as ops)
 
@@ -486,6 +487,175 @@
                (t (row-4comp-sb sb planes geom ybases tabs t w y 0)))))
         (render-color-strip-window planes geom ybases tabs mode w (fx+ y 1) ye s1))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; R4 SIMD 4-lane Q16 YCbCr -> RGB conversion (u8-vec-macc-u8 + u8-vec-interleave)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a 12-entry u8-vec-macc-u8 spec vector for 4-lane unit-stride Q16 YCbCr->RGB.
+  (def- make-macc-spec ((w i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (bias i64)) -> i64-vec
+    (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 4))
+           ((v1 !i64-vec) (i64-vec-set v0 1 w))
+           ((v2 !i64-vec) (i64-vec-set v1 2 c0))
+           ((v3 !i64-vec) (i64-vec-set v2 3 c1))
+           ((v4 !i64-vec) (i64-vec-set v3 4 c2))
+           ((v5 !i64-vec) (i64-vec-set v4 5 c3))
+           ((v6 !i64-vec) (i64-vec-set v5 6 1))
+           ((v7 !i64-vec) (i64-vec-set v6 7 1))
+           ((v8 !i64-vec) (i64-vec-set v7 8 1))
+           ((v9 !i64-vec) (i64-vec-set v8 9 1))
+           ((v10 !i64-vec) (i64-vec-set v9 10 bias)))
+      (i64-vec-set v10 11 16)))
+
+  ;; Converts one planar (row-y, row-cb, row-cr) scanline of width w into packed RGB8 at dst[doff..] via R4 SIMD.
+  ;; Uses exact 4-lane Q16 split: R=Y*65536+Cr*91881, G=Y*65536-Cb*22554-Cr*46802, B=Y*65536+Cb*116130.
+  (def ycc-r4-convert-row! ((dst !u8-vec) (doff i64) (row-y u8-vec) (row-cb u8-vec) (row-cr u8-vec) (w i64)) -> !u8-vec
+    (let* ((sr (make-macc-spec w 32768 32768 45940 45941 -11728000))
+           (sg (make-macc-spec w 32768 32768 -22554 -46802 8910336))
+           (sb (make-macc-spec w 32768 32768 58065 58065 -14831872))
+           (offs (i64-vec-make 4 0))
+           ((p1 !u8-vec) (u8-vec-macc-u8 (u8-vec-make (fx* 3 w) 0) 0 row-y row-y row-cr row-cr offs sr))
+           ((p2 !u8-vec) (u8-vec-macc-u8 p1 w row-y row-y row-cb row-cr offs sg))
+           ((p3 !u8-vec) (u8-vec-macc-u8 p2 (fxshl w 1) row-y row-y row-cb row-cb offs sb)))
+      (u8-vec-interleave dst doff p3 0 w 3 w)))
+
+  ;; Unpacks w pixels from 4-px-per-i32 packed plane row starting at word offset ow into dst[doff..doff+w).
+  (def- unpack-plane-row! ((dst !u8-vec) (doff i64) (plane i32-vec) (ow i64) (x i64) (w i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ x 4) w)
+       (let ((word (fxand (i32-vec-ref plane (fx+ ow (fxshr x 2))) 4294967295)))
+         (unpack-plane-row! (u8-vec-set-u32 dst (fx+ doff x) word) doff plane ow (fx+ x 4) w)))
+      ((fx< x w)
+       (let* ((word (i32-vec-ref plane (fx+ ow (fxshr x 2))))
+              (b (fxand (fxshr word (fxshl (fxand x 3) 3)) 255)))
+         (unpack-plane-row! (u8-vec-set dst (fx+ doff x) b) doff plane ow (fx+ x 1) w)))
+      (t dst)))
+
+  ;; Tail 2-pixels-per-step 4:2:0 fancy upsampler writing Cb at cbcr[0..w) and Cr at cbcr[w..2w) for w mod 8 != 0.
+  (def- upsample-420-tail! ((cbcr !u8-vec) (pcb i32-vec) (pcr i32-vec)
+                             (cb0w i64) (cb1w i64) (cr0w i64) (cr1w i64)
+                             (cx i64) (cw i64) (w i64)
+                             (b-prev i64) (b-cur i64) (r-prev i64) (r-cur i64)) -> !u8-vec
+    (let ((x0 (fxshl cx 1)))
+      (if (fx>= x0 w)
+        cbcr
+        (let* ((nx (fx+ cx 1))
+               (nw (fxshr nx 2)) (ns (fxshl (fxand nx 3) 3))
+               (b-nxt (if (fx< nx cw)
+                        (fx+ (fx* (fxand (fxshr (i32-vec-ref pcb (fx+ cb0w nw)) ns) 255) 3)
+                             (fxand (fxshr (i32-vec-ref pcb (fx+ cb1w nw)) ns) 255))
+                        b-cur))
+               (r-nxt (if (fx< nx cw)
+                        (fx+ (fx* (fxand (fxshr (i32-vec-ref pcr (fx+ cr0w nw)) ns) 255) 3)
+                             (fxand (fxshr (i32-vec-ref pcr (fx+ cr1w nw)) ns) 255))
+                        r-cur))
+               (b3 (fx* b-cur 3)) (r3 (fx* r-cur 3))
+               (cb-e (fxshr (fx+ (fx+ b3 b-prev) 8) 4)) (cr-e (fxshr (fx+ (fx+ r3 r-prev) 8) 4))
+               ((c1 !u8-vec) (u8-vec-set (u8-vec-set cbcr x0 cb-e) (fx+ w x0) cr-e))
+               (x1 (fx+ x0 1)))
+          (if (fx>= x1 w)
+            c1
+            (let* ((cb-o (fxshr (fx+ (fx+ b3 b-nxt) 7) 4)) (cr-o (fxshr (fx+ (fx+ r3 r-nxt) 7) 4))
+                   ((c2 !u8-vec) (u8-vec-set (u8-vec-set c1 x1 cb-o) (fx+ w x1) cr-o)))
+              (upsample-420-tail! c2 pcb pcr cb0w cb1w cr0w cr1w nx cw w b-cur b-nxt r-cur r-nxt)))))))
+
+  ;; Fast 8-pixels-per-step 4:2:0 fancy upsampler writing packed u32 words into cbcr[0..w) (Cb) and cbcr[w..2w) (Cr).
+  (def- upsample-420-x8! ((cbcr !u8-vec) (pcb i32-vec) (pcr i32-vec)
+                           (cb0w i64) (cb1w i64) (cr0w i64) (cr1w i64)
+                           (cw4 i64) (nw4 i64) (cw i64) (w i64) (b-prev i64) (r-prev i64)
+                           (b0w i64) (b1w i64) (r0w i64) (r1w i64)) -> !u8-vec
+    (if (fx>= cw4 nw4)
+      (let ((cx (fxshl cw4 2)))
+        (if (fx>= (fxshl cx 1) w)
+          cbcr
+          (let ((bc (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+                (rc (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255))))
+            (upsample-420-tail! cbcr pcb pcr cb0w cb1w cr0w cr1w cx cw w b-prev bc r-prev rc))))
+      (let* ((bv0 (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+             (bv1 (fx+ (fx* (fxand (fxshr b0w 8) 255) 3) (fxand (fxshr b1w 8) 255)))
+             (bv2 (fx+ (fx* (fxand (fxshr b0w 16) 255) 3) (fxand (fxshr b1w 16) 255)))
+             (bv3 (fx+ (fx* (fxand (fxshr b0w 24) 255) 3) (fxand (fxshr b1w 24) 255)))
+             (rv0 (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255)))
+             (rv1 (fx+ (fx* (fxand (fxshr r0w 8) 255) 3) (fxand (fxshr r1w 8) 255)))
+             (rv2 (fx+ (fx* (fxand (fxshr r0w 16) 255) 3) (fxand (fxshr r1w 16) 255)))
+             (rv3 (fx+ (fx* (fxand (fxshr r0w 24) 255) 3) (fxand (fxshr r1w 24) 255)))
+             (nxt (fx+ cw4 1))
+             (has-nxt (fx< (fxshl nxt 2) cw))
+             (nb0 (if has-nxt (i32-vec-ref pcb (fx+ cb0w nxt)) 0))
+             (nb1 (if has-nxt (i32-vec-ref pcb (fx+ cb1w nxt)) 0))
+             (nr0 (if has-nxt (i32-vec-ref pcr (fx+ cr0w nxt)) 0))
+             (nr1 (if has-nxt (i32-vec-ref pcr (fx+ cr1w nxt)) 0))
+             (bv4 (if has-nxt (fx+ (fx* (fxand nb0 255) 3) (fxand nb1 255)) bv3))
+             (rv4 (if has-nxt (fx+ (fx* (fxand nr0 255) 3) (fxand nr1 255)) rv3))
+             (bv03 (fx* bv0 3)) (rv03 (fx* rv0 3))
+             (bv13 (fx* bv1 3)) (rv13 (fx* rv1 3))
+             (bv23 (fx* bv2 3)) (rv23 (fx* rv2 3))
+             (bv33 (fx* bv3 3)) (rv33 (fx* rv3 3))
+             (x (fxshl cw4 3))
+             (bw0 (fxor (fxor (fxshr (fx+ (fx+ bv03 b-prev) 8) 4) (fxshl (fxshr (fx+ (fx+ bv03 bv1) 7) 4) 8))
+                        (fxor (fxshl (fxshr (fx+ (fx+ bv13 bv0) 8) 4) 16) (fxshl (fxshr (fx+ (fx+ bv13 bv2) 7) 4) 24))))
+             (bw1 (fxor (fxor (fxshr (fx+ (fx+ bv23 bv1) 8) 4) (fxshl (fxshr (fx+ (fx+ bv23 bv3) 7) 4) 8))
+                        (fxor (fxshl (fxshr (fx+ (fx+ bv33 bv2) 8) 4) 16) (fxshl (fxshr (fx+ (fx+ bv33 bv4) 7) 4) 24))))
+             (rw0 (fxor (fxor (fxshr (fx+ (fx+ rv03 r-prev) 8) 4) (fxshl (fxshr (fx+ (fx+ rv03 rv1) 7) 4) 8))
+                        (fxor (fxshl (fxshr (fx+ (fx+ rv13 rv0) 8) 4) 16) (fxshl (fxshr (fx+ (fx+ rv13 rv2) 7) 4) 24))))
+             (rw1 (fxor (fxor (fxshr (fx+ (fx+ rv23 rv1) 8) 4) (fxshl (fxshr (fx+ (fx+ rv23 rv3) 7) 4) 8))
+                        (fxor (fxshl (fxshr (fx+ (fx+ rv33 rv2) 8) 4) 16) (fxshl (fxshr (fx+ (fx+ rv33 rv4) 7) 4) 24))))
+             ((c1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 cbcr x bw0) (fx+ x 4) bw1))
+             ((c2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 c1 (fx+ w x) rw0) (fx+ (fx+ w x) 4) rw1)))
+        (upsample-420-x8! c2 pcb pcr cb0w cb1w cr0w cr1w nxt nw4 cw w bv3 rv3 nb0 nb1 nr0 nr1))))
+
+  ;; Row loop for R4 SIMD 4:4:4 and 4:2:0 (w >= 32, cw > 2) rendering into affine dst !u8-vec.
+  ;; Uses ONE reusable 3*w planar RGB scratch (rgb3), ONE w-byte Y scratch (ry), and ONE 2*w Cb|Cr scratch (cbcr).
+  (def- render-ycc-r4-loop! ((dst !u8-vec) (rgb3 !u8-vec) (ry !u8-vec) (cbcr !u8-vec)
+                            (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
+                            (off-r i64-vec) (off-g i64-vec) (off-b i64-vec)
+                            (sr i64-vec) (sg i64-vec) (sb i64-vec)
+                            (mode i64) (w i64) (y0 i64) (y i64) (ye i64)) -> !u8-vec
+    (if (fx>= y ye)
+      dst
+      (let* ((py (vec-ref planes 0)) (pcb (vec-ref planes 1)) (pcr (vec-ref planes 2))
+             (sy4 (i64-vec-ref geom 0)) (scb4 (i64-vec-ref geom 5)) (scr4 (i64-vec-ref geom 10))
+             (yby (i64-vec-ref ybases 0)) (ybc (i64-vec-ref ybases 1))
+             (oyw (fx* (fx- y yby) sy4))
+             ((ry1 !u8-vec) (unpack-plane-row! ry 0 py oyw 0 w))
+             ((cbcr1 !u8-vec)
+              (if (fx= mode 1)
+                (let (((c1 !u8-vec) (unpack-plane-row! cbcr 0 pcb (fx* (fx- y ybc) scb4) 0 w)))
+                  (unpack-plane-row! c1 w pcr (fx* (fx- y (i64-vec-ref ybases 2)) scr4) 0 w))
+                (let* ((cw (i64-vec-ref geom 6)) (ch (i64-vec-ref geom 7))
+                       (cy (fxshr y 1))
+                       (ny (cond
+                             ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                             ((fx< (fx+ cy 1) ch) (fx+ cy 1))
+                             (t cy)))
+                       (cb0w (fx* (fx- cy ybc) scb4)) (cb1w (fx* (fx- ny ybc) scb4))
+                       (cr0w (fx* (fx- cy ybc) scr4)) (cr1w (fx* (fx- ny ybc) scr4))
+                       (b0w (i32-vec-ref pcb cb0w)) (b1w (i32-vec-ref pcb cb1w))
+                       (r0w (i32-vec-ref pcr cr0w)) (r1w (i32-vec-ref pcr cr1w))
+                       (b0 (fx+ (fx* (fxand b0w 255) 3) (fxand b1w 255)))
+                       (r0 (fx+ (fx* (fxand r0w 255) 3) (fxand r1w 255))))
+                  (upsample-420-x8! cbcr pcb pcr cb0w cb1w cr0w cr1w 0 (fxshr w 3) cw w b0 r0 b0w b1w r0w r1w))))
+             ((p1 !u8-vec) (u8-vec-macc-u8 rgb3 0 ry1 ry1 cbcr1 cbcr1 off-r sr))
+             ((p2 !u8-vec) (u8-vec-macc-u8 p1 w ry1 ry1 cbcr1 cbcr1 off-g sg))
+             ((p3 !u8-vec) (u8-vec-macc-u8 p2 (fxshl w 1) ry1 ry1 cbcr1 cbcr1 off-b sb))
+             ((d1 !u8-vec) (u8-vec-interleave dst (fx* (fx- y y0) (fx* 3 w)) p3 0 w 3 w)))
+        (render-ycc-r4-loop! d1 p3 ry1 cbcr1 planes geom ybases off-r off-g off-b sr sg sb mode w y0 (fx+ y 1) ye))))
+
+  ;; Renders rows [y0 .. ye) for mode 1 (4:4:4) or mode 2 (4:2:0, cw > 2) with w >= 32 into a packed RGB8 u8-vec via R4 SIMD.
+  (def render-ycc-r4-strip ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
+                            (mode i64) (w i64) (y0 i64) (ye i64)) -> u8-vec
+    (let* ((sr (make-macc-spec w 32768 32768 45940 45941 -11728000))
+           (sg (make-macc-spec w 32768 32768 -22554 -46802 8910336))
+           (sb (make-macc-spec w 32768 32768 58065 58065 -14831872))
+           (off-r (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 2 w) 3 w))
+           (off-g (i64-vec-set (i64-vec-make 4 0) 3 w))
+           (off-b (i64-vec-make 4 0))
+           ((dst !u8-vec) (u8-vec-make (fx* (fx- ye y0) (fx* 3 w)) 0))
+           ((rgb3 !u8-vec) (u8-vec-make (fx* 3 w) 0))
+           ((ry !u8-vec) (u8-vec-make w 0))
+           ((cbcr !u8-vec) (u8-vec-make (fxshl w 1) 0)))
+      (ops/freeze-u8-local
+        (render-ycc-r4-loop! dst rgb3 ry cbcr planes geom ybases off-r off-g off-b sr sg sb mode w y0 y0 ye))))
+
   ;; Builds strip ranges (y0 . y1) for parallel or chunked color conversion.
   (def- make-ranges ((y i64) (h i64) (step i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
     (if (fx>= y h)
@@ -538,6 +708,8 @@
 
   ;; Upsamples and color-converts decoded 4-px-per-i32 component planes into image storage (tuple bytes chunks chunk-rows).
   ;; geom packs 5 i64 per component: (stride4, comp-w, comp-h, h-scale, v-scale). Uses pmap-vec + u8-vec-copy-str.
+  ;; Keeps scalar YccTabs default per W10 §3 numeric gate (R4 SIMD u8-vec-macc-u8 + scalar ch=3 interleave is slower on
+  ;; AVX2, regresses > 130% on ALIEN_NO_HW_MEDIA=2 SSE-only, and regresses on Wasm32).
   (def assemble-jpeg-image ((w i64) (h i64) (ncomp i64) (cs sym) (planes (vec i32-vec))
                             (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
     (let* ((drow (fx* w ncomp))
