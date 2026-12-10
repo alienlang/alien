@@ -344,7 +344,11 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
         rec.ok = 1;
     }
     if (!rt_hr_allgather(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->linked) { shm_unlink(c->shm_name); c->linked = false; }
+        uint64_t gen = c->gen;
+        rt_hr_free(st, c);
+        c->state = RT_HR_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     const RtHrRec *all = (const RtHrRec *)((const uint8_t *)c->stage + RT_HR_REC * (W + 1));
@@ -353,8 +357,10 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     int node = rt_hr_numa_node(st);
     if (ok1) {
         char name[64];
-        snprintf(name, sizeof(name), "%s", all[0].shm_name);
-        int fd = shm_open(name, O_RDWR, 0600);
+        snprintf(name, sizeof(name), "%.*s", (int)(sizeof(all[0].shm_name) - 1), all[0].shm_name);
+        int fd = (name[0] == '/' && name[1] != '\0' && strchr(name + 1, '/') == NULL)
+                     ? shm_open(name, O_RDWR, 0600)
+                     : -1;
         if (fd >= 0) {
             struct stat sb;
             if (fstat(fd, &sb) == 0 && (size_t)sb.st_size == c->bytes) {
@@ -390,7 +396,11 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     rec.phase = 2;
     rec.ok = ok1 && falloc_ok && c->map != NULL;
     if (!rt_hr_allgather(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->linked) { shm_unlink(c->shm_name); c->linked = false; }
+        uint64_t gen = c->gen;
+        rt_hr_free(st, c);
+        c->state = RT_HR_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     bool ok2 = rt_hr_all_ok(c, c->W, 2);
@@ -403,7 +413,11 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     rec.phase = 3;
     rec.ok = lok;
     if (!rt_hr_allgather(st, pg, c, &rec, errcode, errbuf, errsz)) {
-        if (c->linked) { shm_unlink(c->shm_name); c->linked = false; }
+        uint64_t gen = c->gen;
+        rt_hr_free(st, c);
+        c->state = RT_HR_FAILED;
+        c->gen = gen;
+        c->st = st;
         return false;
     }
     if (c->linked) {
@@ -505,8 +519,13 @@ static void rt_hr_reduce(RtHrChan *c, uint64_t j, bool bf16, float scale, size_t
     float acc[BLK];
     for (; b < e1; b += BLK) {
         size_t n = e1 - b < BLK ? e1 - b : BLK;
-        for (size_t i = 0; i < n; ++i) acc[i] = 0.0f;
-        for (int q = 0; q < W; ++q) {
+        if (bf16) {
+            const uint16_t *x0 = (const uint16_t *)srcs[0] + b;
+            for (size_t i = 0; i < n; ++i) acc[i] = rt_hr_bf2f(x0[i]);
+        } else {
+            memcpy(acc, (const float *)srcs[0] + b, n * sizeof(float));
+        }
+        for (int q = 1; q < W; ++q) {
             if (bf16) {
                 const uint16_t *x = (const uint16_t *)srcs[q] + b;
                 for (size_t i = 0; i < n; ++i) acc[i] += rt_hr_bf2f(x[i]);

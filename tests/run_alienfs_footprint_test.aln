@@ -58,6 +58,15 @@
     (require (not (fp/target-valid-p
                     (put measured "profiles" (put ps "t1" (put profile "execution" (put execution "observed_stack_bytes" 9)))) target))
              "observed depth exceeds static bound")
+    (require (not (fp/target-valid-p
+                    (put measured "profiles" (put ps "t1" (put profile "execution" (put execution "cases" 0)))) target))
+             "passed execution with cases=0 accepted")
+    (require (not (fp/target-valid-p
+                    (put measured "profiles" (put ps "t1" (put profile "execution" (put execution "min_sp" 0)))) target))
+             "passed execution with min_sp=0 accepted")
+    (let* ((zstack (put (put (put profile "stack_bytes" 0) "static_stack_bytes" 0) "execution" (put execution "observed_stack_bytes" 0))))
+      (require (not (fp/target-valid-p (put measured "profiles" (put ps "t1" zstack)) target))
+               "zero stack_bytes accepted"))
     (require (equal (fp/keep-measurement measured skip target) measured) "skip overwrote measured data")
     (let* ((no-run (map "status" "skipped" "reason" "qemu-system-x86_64 not found"))
            (fresh (put measured "profiles" (put ps "t1" (put profile "execution" no-run)))))
@@ -71,6 +80,30 @@
     (require (fx>= p 0) "could not locate linked probe leaf bytes")
     (write-file dst (cat (sub raw 0 p) (bytes-byte (fxxor (at raw p) 1)) (sub raw (fx+ p 1) (len raw))))
     dst))
+
+;; Verify elf_audit has-section-p and audited bytes-at-symbol diagnostics on missing, SHN_ABS, and wrong-section symbols.
+(def- test-elf-audit-symbols! ((probe str) (target str) (td str)) -> bool (!fs-ro !fs !exec)
+  (let* ((script (sh/path-join td "elf_audit_sym_probe.aln"))
+         (fdir (sh/path-join td "freestanding"))
+         (_md (sh/exec-cmd (list "mkdir" "-p" fdir) ""))
+         (_cp (write-file (sh/path-join fdir "elf_audit.aln")
+                          (read-file "examples/alien_os/embedded/freestanding/elf_audit.aln")))
+         (src (cat "(import freestanding.elf_audit :as elf)\n"
+                   "(import str :as s)\n"
+                   "(def- chk ((ok bool) (msg str)) -> bool (if ok t (error msg)))\n"
+                   "(def xa-cli-main () -> i64 (!io !fs-ro !try)\n"
+                   "  (let* ((args (cdr (sys-argv))) (raw (read-file (at args 0))) (a (elf/audit-image raw (at args 1)))\n"
+                   "         (r1 (xa-try (lambda () (elf/bytes-at-symbol raw a \"nope\" \".text\" 2))))\n"
+                   "         (r2 (xa-try (lambda () (elf/bytes-at-symbol raw a \"image_base\" \".text\" 0))))\n"
+                   "         (r3 (xa-try (lambda () (elf/bytes-at-symbol raw a \"_start\" \".data\" 2)))))\n"
+                   "    (chk (and (elf/has-section-p a \".text\") (not (elf/has-section-p a \".rodata\")) (not (elf/has-section-p a \".bss\"))) \"has-section-p\")\n"
+                   "    (chk (and (eq (at r1 0) 'err) (s/contains (str (at r1 1)) \"ELF audit: missing symbol nope\")) \"missing symbol diag\")\n"
+                   "    (chk (and (eq (at r2 0) 'err) (s/contains (str (at r2 1)) \"ELF audit: wrong symbol range for image_base\")) \"SHN_ABS diag\")\n"
+                   "    (chk (and (eq (at r3 0) 'err) (s/contains (str (at r3 1)) \"ELF audit: wrong symbol range for _start\")) \"wrong section diag\")\n"
+                   "    0))\n"))
+         (_w (write-file script src))
+         (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" script probe target) "")))
+    (require (fx= (at r 0) 0) (cat "elf_audit symbol probe failed: " (at r 1) (at r 2)))))
 
 ;; Confirm each ELF passes for its own ISA and fails independent provenance and footprint negatives.
 (def- test-images ((m (map str any)) (target str) (wrong str) (dir str)) -> bool (!io !fs-ro !fs !exec)
@@ -105,6 +138,7 @@
          (if (equal target "x86_64-none")
            (rejected (list "--audit-image" target probe "probe" "7") "static stack exceeds budget")
            (rejected (list "--audit-image" target probe "probe" "-1") "static stack exceeds budget"))
+         (test-elf-audit-symbols! probe target td)
          (print (cat "[PASS] " target ": fixture ELF accounting, strict MIR, closed link and negative audits"))
          (print (cat "[SKIP] " target " exact-ELF execution: " (get (get m "execution") "reason")))
          t)))))
