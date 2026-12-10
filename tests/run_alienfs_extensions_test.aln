@@ -1960,6 +1960,10 @@
 ;; Suite 6D (Round-4): os_fs_query Extreme Pagination & os_fs_compat Foreign ONESHOT
 ;; ---------------------------------------------------------------------------
 
+;; Extract obj_id list in order from a list of ObjectMeta rows for query pagination assertions.
+(def- row-oids-loop ((xs (list ObjectMeta)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (row-oids-loop (cdr xs) (cons (objectmeta-obj-id (car xs)) acc))))
+
 ;; Verify extreme offset/limit pagination has zero fx+ overflow and compat returns uniform ERR_RIGHTS
 ;; (not ERR_ONESHOT) when a foreign domain probes another domain's CAP-FLAG-ONESHOT slot.
 (def- test-os-fs-query-compat-r4 () -> bool !io
@@ -1988,6 +1992,34 @@
          (r-fgn-st (sys/os-trap drv cs p-app "fs_stat" (vec (str os-cap) "/q-01")))
          (r-fgn-ls (sys/os-trap drv cs p-app "fs_list" (vec (str os-cap) "/")))
          (r-own-rd (sys/os-trap drv cs p-os "fs_read" (vec (str os-cap) "/q-01")))
+         ;; Query R5: differential pagination (index vs no-index) across offset/limit in {-1, 0, 1, 4, 5}
+         ;; after delete + re-create, plus guard-acquisition purity invariant (cap-table, domains, spaces, quarantined eq)!
+         (od-r5 (os-fs-delete st2 cap1 1 1214 sid 2))
+         (st-r5a (fsoutcome-store od-r5))
+         (oc-r5 (os-fs-create st-r5a cap1 1 1215 sid 1 0 63 0 "q-05" (list "q" "extra") (map) "e"))
+         (st-r5 (fsoutcome-store oc-r5))
+         (idx-r5 (os-fs-query-build-index (get (fsstore-spaces st-r5) sid)))
+         (diff-q (lambda ((off i64) (lim i64) (want-ids (list i64))) -> bool
+                   (let* ((spq (os-fs-query-make-spec "q" "" 0 -1 -1 "obj_id" lim off))
+                          (ri (os-fs-query-exec st-r5 cap1 1 1216 sid idx-r5 spq))
+                          (rn (os-fs-query-exec st-r5 cap1 1 1216 sid nil spq)))
+                     (and (res/ok-p ri) (res/ok-p rn)
+                          (equal (queryresult-rows (cdr (res/ok-val ri)))
+                                 (queryresult-rows (cdr (res/ok-val rn))))
+                          (equal (row-oids-loop (queryresult-rows (cdr (res/ok-val ri))) nil) want-ids)
+                          (fx= (queryresult-total-matched (cdr (res/ok-val ri))) 4)))))
+         ;; Fallback path (sort_by="label") must match fast-path edge semantics for limit<=0 and offset<0:
+         (fb-neg (os-fs-query-exec st-r5 cap1 1 1216 sid idx-r5 (os-fs-query-make-spec "q" "" 0 -1 -1 "label" -1 -1)))
+         (fb-zer (os-fs-query-exec st-r5 cap1 1 1216 sid idx-r5 (os-fs-query-make-spec "q" "" 0 -1 -1 "label" 0 0)))
+         (fb-ok (and (res/ok-p fb-neg) (fx= (len (queryresult-rows (cdr (res/ok-val fb-neg)))) 4)
+                     (res/ok-p fb-zer) (fx= (len (queryresult-rows (cdr (res/ok-val fb-zer)))) 4)))
+         (g1 (res/ok-val (os-fs-enter-delivery-shared st-r5)))
+         (g2 (res/ok-val (os-fs-enter-space-barrier-id g1 sid)))
+         (g3 (res/ok-val (os-fs-enter-dom-prov-id g2 1)))
+         (g-pure (and (eq (fsstore-cap-table g3) (fsstore-cap-table st-r5))
+                      (eq (fsstore-domains g3) (fsstore-domains st-r5))
+                      (eq (fsstore-spaces g3) (fsstore-spaces st-r5))
+                      (eq (os-fs-store-quarantined-p g3) (os-fs-store-quarantined-p st-r5))))
          (ok t)
          (ok (chk (and (res/ok-p rq-hi-off) (fx= (queryresult-total-matched qr-off) 4)
                        (fx= (len (queryresult-rows qr-off)) 0)
@@ -1995,6 +2027,10 @@
                        (fx= (len (queryresult-rows qr-lim)) 3)
                        (equal (objectmeta-label (car (queryresult-rows qr-lim))) "q-02"))
                   "query R4: extreme offset=2^62-1/limit=1 & offset=1/limit=2^60-1 no overflow, exact slice" ok))
+         (ok (chk (and (diff-q -1 -1 (list 1 3 4 5)) (diff-q 0 0 (list 1 3 4 5))
+                       (diff-q 0 1 (list 1)) (diff-q 1 2 (list 3 4)) (diff-q 1 4 (list 3 4 5))
+                       (diff-q 4 5 nil) (diff-q 5 1 nil) fb-ok g-pure)
+                  "query R5: concrete fast-path vs fallback pagination slices {-1,0,1,4,5} & guard-acquisition purity" ok))
          (ok (chk (and (not (at r-fgn-rd 1)) (equal (sys/os-err-code (at r-fgn-rd 2)) "ERR_RIGHTS")
                        (not (at r-fgn-st 1)) (equal (sys/os-err-code (at r-fgn-st 2)) "ERR_RIGHTS")
                        (not (at r-fgn-ls 1)) (equal (sys/os-err-code (at r-fgn-ls 2)) "ERR_RIGHTS")
