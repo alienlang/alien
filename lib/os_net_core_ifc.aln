@@ -50,8 +50,9 @@
     ifcfsmresult-ok ifcfsmresult-code ifcfsmresult-broker ifcfsmresult-ifc
     ifcfsmresult-tuple-tbl ifcfsmresult-outcome ifcfsmresult-needs-quarantine
     net-ifc-supports-lifecycle-p net-ifc-supports-resume-p net-ifc-lifecycle-new
-    net-ifc-with-interlock-present net-ifc-with-hal-disposition
-    net-ifc-on-fault net-ifc-on-hal-latch net-ifc-on-quiesce net-ifc-complete-fence
+    net-ifc-test-with-interlock-present net-ifc-with-hal-disposition
+    net-ifc-on-fault net-ifc-on-hal-latch net-ifc-on-fatal-buf-loss
+    net-ifc-on-quiesce net-ifc-complete-fence
     net-ifc-starter-relinquish net-ifc-note-respawn-refusal
     net-ifc-start-recovery net-ifc-on-resume net-ifc-hal-ready-p
     net-ifc-publish-up net-ifc-publish-up-hal
@@ -468,8 +469,9 @@
     (make-ifclifecycle ifc-id (IFC-FSM-UP) (IFC-CAUSE-NONE) 0 ifc-epoch 0 0 0 0 0 nil
                        hw-hal-present t nil 0 nil nil 0 0 nil))
 
-  ;; Return an IfcLifecycle copy preserving v2 fields with updated hal-checked-interlock-present (for contract tests).
-  (def net-ifc-with-interlock-present ((ifc IfcLifecycle) (present bool)) -> IfcLifecycle
+  ;; Test-only contract hook: return an IfcLifecycle copy with updated hal-checked-interlock-present.
+  ;; Production code MUST NOT call this; net-ifc-lifecycle-new always initializes the flag to nil (L3).
+  (def net-ifc-test-with-interlock-present ((ifc IfcLifecycle) (present bool)) -> IfcLifecycle
     (make-ifclifecycle
       (ifclifecycle-ifc-id ifc) (ifclifecycle-fsm-state ifc) (ifclifecycle-cause ifc)
       (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
@@ -636,6 +638,11 @@
                                               (ifclifecycle-owner-handle ifc)
                                               (ifclifecycle-owner-handle-gen ifc) q)
                          nil)))
+
+  ;; Transition an interface to terminal DEAD (no broker quarantine) on ACT-LOST or < 4 healthy buffers (M2).
+  (def net-ifc-on-fatal-buf-loss ((st cs/NetBrokerState) (ifc IfcLifecycle) (tbl TupleTable)
+                                  (code str)) -> IfcFsmResult
+    (ifc-orderly-to-dead st ifc tbl (ifclifecycle-hal-latched ifc) t code))
 
   ;; Admin-free HAL-originated power-latch entrypoint across ALL 7 IfcLifecycle states (v2 Section 3.2).
   ;; UP -> FENCING(planned); STARTING -> FENCING(planned, partial-start-pending); FENCING -> latch in place;

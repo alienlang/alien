@@ -33,6 +33,8 @@
     entropydep-restore-id-lo entropydep-restore-id-hi entropydep-reseed-epoch
     EntropyDrawTicket make-entropydrawticket entropydrawticket-p
     entropydrawticket-bytes entropydrawticket-dep entropydrawticket-draw-seq
+    HalEntropyDrawOut make-halentropydrawout halentropydrawout-p
+    halentropydrawout-ok halentropydrawout-code halentropydrawout-state halentropydrawout-ticket
     HalEntropyStateV2 make-halentropystatev2 halentropystatev2-p
     halentropystatev2-qualified halentropystatev2-source-kind
     halentropystatev2-hw-available halentropystatev2-health-ok
@@ -44,7 +46,7 @@
     hal-entropy-v2-test-new hal-entropy-v2-scrub-pool hal-entropy-v2-inject-fault
     hal-entropy-v2-available-p hal-entropy-seqlock-read
     hal-entropy-v2-recheck hal-entropy-dep-recheck
-    hal-entropy-draw-bytes-v2 hal-entropy-draw-u32-v2)
+    hal-entropy-draw-bytes-v2 hal-entropy-draw-bytes-v2-checked hal-entropy-draw-u32-v2)
 
   (import os_sys :as sys)
   (import result :as res)
@@ -284,6 +286,10 @@
   ;; One-use draw ticket returned by hal-entropy-draw-bytes-v2.
   (struct EntropyDrawTicket (bytes str) (dep EntropyDep) (draw-seq i64))
 
+  ;; Result bundle for hal-entropy-draw-bytes-v2-checked carrying scrubbed state even on error (L5).
+  (struct HalEntropyDrawOut
+    (ok bool) (code str) (state HalEntropyStateV2) (ticket (? EntropyDrawTicket)))
+
   ;; Companion v2 single-owner entropy state (v1 HalEntropyState remains untouched for v1 callers).
   (struct HalEntropyStateV2
     (qualified bool) (source-kind i64) (hw-available bool) (health-ok bool) (fault-injected bool)
@@ -438,6 +444,14 @@
                                 (halentropystatev2-post-restore-reseeded st)
                                 rem 0 nxt)))
                     (res/Ok (cons st2 (make-entropydrawticket out dep nxt)))))))))))))
+
+  ;; Consume n bytes ONCE from HalEntropyStateV2 after seqlock recheck, immediately returning
+  ;; scrubbed state (empty pool) alongside any error on restore-id/epoch/health mismatch (L5).
+  (def hal-entropy-draw-bytes-v2-checked ((st HalEntropyStateV2) (n i64)
+                                          (reader (fn (i64) HalEntropySnap))) -> HalEntropyDrawOut
+    (match (hal-entropy-draw-bytes-v2 st n reader)
+      ((res/Ok p) (make-halentropydrawout t "" (car p) (cdr p)))
+      ((res/Err e) (make-halentropydrawout nil e (hal-entropy-v2-scrub-pool st) nil))))
 
   ;; Draw a 32-bit TCP ISN plus immutable EntropyDep from HalEntropyStateV2.
   (def hal-entropy-draw-u32-v2 ((st HalEntropyStateV2) (reader (fn (i64) HalEntropySnap)))

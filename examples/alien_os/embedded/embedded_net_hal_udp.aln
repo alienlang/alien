@@ -55,7 +55,9 @@
                           link0 reg-up br ifc0 tbl0 raw-eth
                           (lambda ((rg hc/HalReg) (gid i64) (egen i64))
                             (and (fx= (hc/halreg-power-latch rg) 0)
-                                 (fx= (hc/halgroup-gen (hc/hal-group rg gid)) egen))))))
+                                 (fx= (hc/halgroup-gen (hc/hal-group rg gid)) egen)))
+                          (lambda ((rg hc/HalReg) (pkt str))
+                            (fx>= (len pkt) (l2/ETH-MIN-TX-LEN))))))
               (if (and (hlink/hallinkstepout-ok post)
                        (fx>= (len (hlink/hallinkstepout-frame post)) (l2/ETH-MIN-TX-LEN))
                        (fx= (hlink/hallinkstate-dma-sync-dev (hlink/hallinkstepout-link post)) 1))

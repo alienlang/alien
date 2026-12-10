@@ -23,7 +23,8 @@
     os-net-tcp-seq-in-wnd os-net-tcp-rst-action
     os-net-tcp-ack-plausible os-net-tcp-ack-valid os-net-tcp-ack-advances os-net-tcp-wnd-update-ok
     ;; State transitions, generation bump, open admission, ledgers & OOO
-    os-net-tcp-open-admit os-net-tcp-state-step os-net-tcp-release-bump-gen-p
+    os-net-tcp-open-admit os-net-tcp-state-step os-net-tcp-conn-open-step
+    os-net-tcp-release-bump-gen-p
     os-net-tcp-gen-next os-net-tcp-gen-saturated-p
     os-net-tcp-tx-admit os-net-tcp-rx-admit os-net-tcp-rcv-right-edge-next os-net-tcp-rcv-wnd
     os-net-tcp-ooo-admit
@@ -259,26 +260,32 @@
          (t 1)))
       ((fx= state 2)
        (cond
-         ((or (fx= ev 4) (fx= ev 5)) (if (fx= sub-flag 1) 5 0))
+         ((or (fx= ev 4) (fx= ev 5))
+          (cond ((fx= sub-flag 2) 2) ((fx= sub-flag 1) 5) (t 0)))
          ((and (fx= ev 6) (fx= sub-flag 1)) 0)
-         ((fx= ev 8) 3)
+         ((fx= ev 8)
+          (cond ((fx= sub-flag 2) 0) ((fx= sub-flag 1) 7) (t 3)))
          ((and (fx= ev 9) (fx= sub-flag 1)) 0)
          ((fx= ev 10) 0)
          (t 2)))
       ((fx= state 3)
        (cond
+         ((and (or (fx= ev 3) (fx= ev 5)) (fx= sub-flag 2)) 8)
          ((and (or (fx= ev 3) (fx= ev 5)) (fx= sub-flag 1)) 0)
          ((and (fx= ev 2) (fx= sub-flag 1)) 4)
          ((fx= ev 4) (cond ((fx= sub-flag 2) 8) ((fx= sub-flag 1) 6) (t 3)))
          ((and (fx= ev 6) (fx= sub-flag 1)) 0)
+         ((and (fx= ev 9) (fx= sub-flag 2)) 8)
          ((and (fx= ev 9) (fx= sub-flag 1)) 0)
          ((fx= ev 10) 0)
          (t 3)))
       ((fx= state 4)
        (cond
+         ((and (or (fx= ev 3) (fx= ev 5)) (fx= sub-flag 2)) 8)
          ((and (or (fx= ev 3) (fx= ev 5)) (fx= sub-flag 1)) 0)
          ((and (fx= ev 4) (fx= sub-flag 1)) 8)
          ((and (fx= ev 6) (fx= sub-flag 1)) 0)
+         ((and (fx= ev 9) (fx= sub-flag 2)) 8)
          ((and (fx= ev 9) (fx= sub-flag 1)) 0)
          ((fx= ev 10) 0)
          (t 4)))
@@ -293,6 +300,7 @@
        (cond
          ((and (fx= ev 2) (fx= sub-flag 1)) 8)
          ((and (fx= ev 6) (fx= sub-flag 1)) 0)
+         ((and (fx= ev 9) (fx= sub-flag 2)) 8)
          ((and (fx= ev 9) (fx= sub-flag 1)) 0)
          ((fx= ev 10) 0)
          (t 6)))
@@ -300,12 +308,26 @@
        (cond
          ((and (fx= ev 2) (fx= sub-flag 1)) 0)
          ((and (fx= ev 6) (fx= sub-flag 1)) 0)
+         ((and (fx= ev 9) (fx= sub-flag 2)) 8)
          ((and (fx= ev 9) (fx= sub-flag 1)) 0)
          ((fx= ev 10) 0)
          (t 7)))
       ((fx= state 8)
        (if (and (fx= ev 9) (fx= sub-flag 1)) 0 8))
       (t 0)))
+
+  ;; Next conn_open flag paired with os-net-tcp-state-step (preserves os-net-tcp-reachable-tuple-p).
+  (def os-net-tcp-conn-open-step ((state i64) (conn-open i64) (is-tls i64)
+                                  (ev i64) (sub-flag i64)) -> i64
+    (let ((nxt (os-net-tcp-state-step state ev sub-flag)))
+      (cond
+        ((fx= nxt 2)
+         (cond
+           ((fx= state 1) (if (fx= is-tls 0) 1 0))
+           ((fx= is-tls 0) 1)
+           (t conn-open)))
+        ((fx= nxt 5) 1)
+        (t 0))))
 
   ;; True iff transition old-state -> new-state releases an active TcpConn slot and MUST bump tcp_gen (NT1).
   (def os-net-tcp-release-bump-gen-p ((old-state i64) (new-state i64)) -> bool
@@ -539,10 +561,10 @@
                                    op-not-cancelled conn-not-closing)))
 
   ;; Permit 3(b) (os-net-tcp-claimed-tx-ok): deferred first wire post & retransmission of already-claimed
-  ;; birth-classified tx_buf ranges across {2, 3, 5, 6, 7}, with explicit slot & 128-bit entropy recheck.
+  ;; birth-classified tx_buf ranges across {2, 3, 5, 6, 7}, with live slot-id, retx & 128-bit entropy recheck.
   (def os-net-tcp-claimed-tx-ok ((state i64) (tx-range-class i64) (seg-len i64) (is-retx i64)
-                                 (data-in-flight i64) (snd-wnd i64) (cwnd i64)
-                                 (slot-id i64) (slot-epoch i64)
+                                 (retx-count i64) (data-in-flight i64) (snd-wnd i64) (cwnd i64)
+                                 (slot-id i64) (live-slot-id i64) (slot-epoch i64)
                                  (restore-id-lo i64) (restore-id-hi i64) (reseed-epoch i64)
                                  (live-restore-lo i64) (live-restore-hi i64) (live-reseed-ep i64)
                                  (hal-healthy i64)
@@ -557,8 +579,8 @@
       (and (or in-active in-closing)
            (fx>= tx-range-class 1) (fx<= tx-range-class 3)
            (fx>= seg-len 1) (fx<= seg-len 1460)
-           (os-net-tcp-valid-id-p slot-id) (os-net-tcp-valid-id-p slot-epoch)
-           (fx= slot-epoch s-slot-ep)
+           (os-net-tcp-valid-id-p slot-id) (fx= slot-id live-slot-id)
+           (os-net-tcp-valid-id-p slot-epoch) (fx= slot-epoch s-slot-ep)
            (fx= restore-id-lo live-restore-lo)
            (fx= restore-id-hi live-restore-hi)
            (fx= reseed-epoch live-reseed-ep)
@@ -574,7 +596,9 @@
                                           caller-close-witness))
            (if (fx= is-retx 0)
              (os-net-tcp-new-seq-admit data-in-flight seg-len snd-wnd cwnd)
-             (and (fx= is-retx 1) (fx>= data-in-flight 1))))))
+             (and (fx= is-retx 1) (fx>= data-in-flight 1)
+                  (fx<= seg-len data-in-flight)
+                  (fx>= retx-count 0) (fx<= retx-count 8))))))
 
   ;; Permit 4(a) (os-net-tcp-ctrl-emit-ok): header-only control strictly disjoint from Permit 1.
   ;; Admitted ONLY when (conn_open = 1 in {2, 5}) OR (state in {3, 4, 6, 7} via OrderlyCloseAuth).
