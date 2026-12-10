@@ -23,6 +23,7 @@
   (import ml.tensor :as ten)
   (import ml.bin_codec :as bc)
   (import ml.cuda_dcn_fused :as dcn)
+  (import ml.cuda_dcn_tc_wide :as twide)
   (export PdFused make-pdfused pdfused-p pdfused-lines pdfused-out-regs pdfused-n-acc pdfused-n-bgrad
           fuse-acc-bgrad-lines plan-fuse-gates
           DcnMatch dcnmatch-p dcnmatch-root dcnmatch-x0 dcnmatch-x dcnmatch-a dcnmatch-b dcnmatch-bias
@@ -1119,11 +1120,17 @@
         (error "dcn-prepack-lines: invalid kid or matrix dimensions")
         (list (cat "ALLOC f32 " (str ne) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))))
 
+  ;; True when strict-f32 infer uses the fused 64x64x8 SIMT PTX cross kernel (zero transpose, zero cross kernel).
+  (def- dcn-f32-fused-fwd-p ((c DcnCfg)) -> bool
+    (and (eq (dcncfg-dt c) 'f32) (eq (dcncfg-b-dt c) 'f32)
+         (not (dcncfg-w-kn c)) (not (dcncfg-train c))
+         (twide/dcn-f32-fused-fwd-eligible-p (dcncfg-rows c) (dcncfg-cols c))))
+
   ;; True when a strict-f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
-  ;; NN layout (enabled for cols < 1024; widths >= 1024 use direct NT without transposes).
+  ;; NN layout (enabled for cols < 1024 when not using the fused f32 infer kernel).
   (def dcn-f32-nn-p ((c DcnCfg)) -> bool
     (let ((cols (dcncfg-cols c)))
-      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (fx< cols 1024))))
+      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (not (dcn-f32-fused-fwd-p c)) (fx< cols 1024))))
 
   ;; Plan input count: x, W_0.., b_0.., head.w, head.b and (train) y.
   (def dcn-n-inputs ((c DcnCfg)) -> i64
@@ -1149,11 +1156,13 @@
   (def dcn-y-input ((c DcnCfg)) -> i64
     (fx+ 3 (fx* 2 (dcncfg-layers c))))
 
-  ;; (key . ast) of every kernel the plan launches, in the kid order dcn-fused-plan takes: fwd [dy fin bce] [transpose
-  ;; when dcn-f32-nn-p].
+  ;; (key . ast) or (key raw-ptx ...) of every kernel the plan launches, in the kid order dcn-fused-plan takes.
   (def dcn-kernel-specs ((c DcnCfg)) -> (list any)
     (let* ((dt (dcncfg-dt c)) (cols (dcncfg-cols c))
-           (fwd (cons (dcn-fwd-kernel-key dt (dcncfg-b-dt c) cols) (dcn-fwd-kernel-ast dt (dcncfg-b-dt c) cols)))
+           (fwd (if (dcn-f32-fused-fwd-p c)
+                  (let ((nm (twide/dcn-f32-fused-fwd-name)))
+                    (cons nm (list 'raw-ptx nm (twide/dcn-f32-fused-fwd-ptx) (twide/dcn-f32-fused-fwd-block))))
+                  (cons (dcn-fwd-kernel-key dt (dcncfg-b-dt c) cols) (dcn-fwd-kernel-ast dt (dcncfg-b-dt c) cols))))
            (tr (if (dcn-f32-nn-p c) (list (cons (dcn-prepack-kernel-key) (dcn-prepack-kernel-ast))) nil)))
       (if (dcncfg-train c)
         (append (list fwd (cons (dcn-dy-kernel-key dt) (dcn-dy-kernel-ast dt cols))
@@ -1189,19 +1198,40 @@
       (cat "GEMM " a " " b " " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0"))
       (lt-none a b m n k ta tb odt)))
 
+  ;; Forward cross layers l .. layers - 1 for fused strict-f32 infer, ping-ponging 2 [m, n] buffers for L2 reuse.
+  (def- fwd-layers-f32-fused ((c DcnCfg) (kf i64) (x0 str) (x str) (l i64) (pp0 str) (pp1 str) (a La)) -> (list any)
+    (if (fx>= l (dcncfg-layers c))
+      (list (list x) a)
+      (let* ((m (dcncfg-rows c)) (n (dcncfg-cols c)) (slot (fxand l 1))
+             (reuse (if (fx= slot 0) pp0 pp1))
+             (eo (if (equal reuse "") (emit a (cat "ALLOC f32 " (str (fx* m n)) " UNINIT")) (cons reuse a)))
+             (out-r (car eo))
+             (npp0 (if (and (fx= slot 0) (equal pp0 "")) out-r pp0))
+             (npp1 (if (and (fx= slot 1) (equal pp1 "")) out-r pp1))
+             (gx (twide/dcn-f32-fused-fwd-grid-x m n))
+             (ln (string-join (list "KERNEL_LAUNCH" (str kf) (str gx) "1 1 128 1 1 0 9"
+                                    (cat "r:f32:" x) (cat "r:f32:" (pref (dcn-w-input c l)))
+                                    (cat "r:f32:" (pref (dcn-b-input c l)))
+                                    (cat "r:f32:" x0) (cat "r:f32:" x) (cat "w:f32:" out-r)
+                                    (cat "s:u32:" (str m)) (cat "s:u32:" (str n)) (cat "s:u32:" (str n))) " "))
+             (ek (emit (cdr eo) ln)))
+        (fwd-layers-f32-fused c kf x0 out-r (fx+ l 1) npp0 npp1 (cdr ek)))))
+
   ;; Forward cross layers l .. layers - 1 from x; returns (list x-refs-rev accumulator) with x_l refs prepended.
   ;; ktr is the transpose kernel id (-1 unless dcn-f32-nn-p).
   (def- fwd-layers ((c DcnCfg) (kf i64) (ktr i64) (x0 str) (x str) (l i64) (xs (list str)) (a La)) -> (list any)
-    (if (fx>= l (dcncfg-layers c))
-      (list (cons x xs) a)
-      (let* ((dt (dcncfg-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c)) (w (pref (dcn-w-input c l)))
-             (nn (fx> ktr 0))
-             (et (if nn (emit a (cat "ALLOC f32 " (str (fx* n n)) " UNINIT")) (cons w a)))
-             (ek0 (if nn (emit (cdr et) (dcn-transpose-launch ktr n n w (car et))) et))
-             (ey (emit (cdr ek0) (gemm-none dt x (car et) m n n nil (not (or nn (dcncfg-w-kn c))) "")))
-             (eo (emit (cdr ey) (cat "ALLOC " (str dt) " " (str (fx* m n)) " UNINIT")))
-             (ek (emit (cdr eo) (dcn-fwd-launch kf dt (dcncfg-b-dt c) m n x0 (car ey) (pref (dcn-b-input c l)) x (car eo)))))
-        (fwd-layers c kf ktr x0 (car eo) (fx+ l 1) (cons x xs) (cdr ek)))))
+    (cond
+      ((dcn-f32-fused-fwd-p c) (fwd-layers-f32-fused c kf x0 x l "" "" a))
+      ((fx>= l (dcncfg-layers c)) (list (cons x xs) a))
+      (t
+       (let* ((dt (dcncfg-dt c)) (m (dcncfg-rows c)) (n (dcncfg-cols c)) (w (pref (dcn-w-input c l)))
+              (nn (fx> ktr 0))
+              (et (if nn (emit a (cat "ALLOC f32 " (str (fx* n n)) " UNINIT")) (cons w a)))
+              (ek0 (if nn (emit (cdr et) (dcn-transpose-launch ktr n n w (car et))) et))
+              (ey (emit (cdr ek0) (gemm-none dt x (car et) m n n nil (not (or nn (dcncfg-w-kn c))) "")))
+              (eo (emit (cdr ey) (cat "ALLOC " (str dt) " " (str (fx* m n)) " UNINIT")))
+              (ek (emit (cdr eo) (dcn-fwd-launch kf dt (dcncfg-b-dt c) m n x0 (car ey) (pref (dcn-b-input c l)) x (car eo)))))
+         (fwd-layers c kf ktr x0 (car eo) (fx+ l 1) (cons x xs) (cdr ek))))))
 
   ;; One backward cross layer l from g = dL/dx_{l+1}: dy kernel, dbias stage 2, dW and (l > 0) dX = g + dy W.
   ;; Returns (list g' dW-ref db-ref accumulator).
