@@ -1,7 +1,7 @@
 /-
-  MlMobileLayoutProofs.lean -- Wave 1 + Wave 2 weight layout bijections, size formulas and static
-  row-group thread partition proofs
-  (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 7.6, 10.1 and Appendix B14..B16, B18..B19).
+  MlMobileLayoutProofs.lean -- Wave 1 + Wave 2 + Wave 4 weight layout bijections, size formulas,
+  static row-group thread partition proofs and 16 KiB-aligned no-copy span cover proof
+  (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 7.6, 10.1 and Appendix B14..B16, B18..B20).
 
   Self-contained Init-only Lean 4 (no imports, 0 sorry, 0 axiom, standard axioms only).
 -/
@@ -412,6 +412,77 @@ theorem row_partition_cover (rows R nt : Nat)
       omega
     · by_cases hgt : tid < tid'
       · have hsep := slice_end_le_begin tid tid' nt (numGroups rows R) hgt htid'
+        omega
+      · omega
+
+/-- 16 KiB Metal no-copy buffer wrap alignment (Section 4.3, Appendix A.3). -/
+def spanAlign : Nat := 16384
+
+/-- Maximum span byte length: 1 GiB (Section 4.3, Appendix A.3). -/
+def spanMaxSize : Nat := 1073741824
+
+/-- One WEIGHTS span entry `(offset, size)` relative to the WEIGHTS section base. -/
+structure WeightSpan where
+  offset : Nat
+  size : Nat
+  deriving DecidableEq
+
+/-- A byte offset `off` belongs to span `s` when `s.offset <= off < s.offset + s.size`. -/
+def inSpan (s : WeightSpan) (off : Nat) : Prop :=
+  s.offset <= off /\ off < s.offset + s.size
+
+/-- Valid span table matching `check_spans` in `ext/ml_mobile/ampk_validate.c`:
+    every span has 16 KiB-aligned offset and size, positive size at most 1 GiB, and
+    spans are strictly ordered and pairwise disjoint (`i < j -> s_i.offset + s_i.size <= s_j.offset`). -/
+def validSpans (spans : List WeightSpan) : Prop :=
+  (forall i (hi : i < spans.length),
+    let s := spans[i]
+    s.offset % spanAlign = 0 /\ s.size % spanAlign = 0 /\ 0 < s.size /\ s.size <= spanMaxSize) /\
+  (forall i j (hi : i < spans.length) (hj : j < spans.length),
+    i < j -> spans[i].offset + spans[i].size <= spans[j].offset)
+
+/-- A tensor array `[arrOff, arrOff + arrSize)` lies inside span `s` (matching `inside` in `ampk_validate.c`). -/
+def arrayInSpan (arrOff arrSize : Nat) (s : WeightSpan) : Prop :=
+  s.offset <= arrOff /\ arrOff + arrSize <= s.offset + s.size
+
+/-- B20 [M] W4: When every tensor array lies inside its recorded span `sIdx < spans.length` and
+    spans are 16 KiB-aligned, positive size `<= 1 GiB`, ordered and pairwise disjoint, every
+    tensor byte `off` (`arrOff <= off < arrOff + arrSize`) lies inside wrapped buffer `sIdx` at
+    exact relative offset `rel = off - spans[sIdx].offset < spans[sIdx].size` with
+    `spans[sIdx].offset + rel = off`, `sIdx` is the unique span containing `off`, and the
+    wrapped buffer's base and length are 16 KiB-aligned. -/
+theorem span_cover (spans : List WeightSpan) (sIdx arrOff arrSize : Nat)
+    (hvalid : validSpans spans) (hsIdx : sIdx < spans.length)
+    (harr : arrayInSpan arrOff arrSize spans[sIdx]) :
+    spans[sIdx].offset % spanAlign = 0 /\
+    spans[sIdx].size % spanAlign = 0 /\
+    0 < spans[sIdx].size /\
+    spans[sIdx].size <= spanMaxSize /\
+    (forall off, arrOff <= off -> off < arrOff + arrSize ->
+      let rel := off - spans[sIdx].offset
+      inSpan spans[sIdx] off /\
+      rel < spans[sIdx].size /\
+      spans[sIdx].offset + rel = off /\
+      forall j (hj : j < spans.length), inSpan spans[j] off -> j = sIdx) := by
+  have hsProps := hvalid.1 sIdx hsIdx
+  refine ⟨hsProps.1, hsProps.2.1, hsProps.2.2.1, hsProps.2.2.2, ?_⟩
+  intro off hlo hhi
+  have hIn : inSpan spans[sIdx] off := by
+    unfold inSpan
+    unfold arrayInSpan at harr
+    omega
+  refine ⟨hIn, ?_, ?_, ?_⟩
+  · unfold inSpan at hIn
+    omega
+  · unfold inSpan at hIn
+    omega
+  · intro j hj hInJ
+    unfold inSpan at hIn hInJ
+    by_cases hlt : j < sIdx
+    · have hsep := hvalid.2 j sIdx hj hsIdx hlt
+      omega
+    · by_cases hgt : sIdx < j
+      · have hsep := hvalid.2 sIdx j hsIdx hj hgt
         omega
       · omega
 
