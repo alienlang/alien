@@ -729,45 +729,70 @@
                       (verify-commit-logs root parent commit (cdr logs) signers-txt tmp-dir base-reps
                                           (put-all-str new-reps ver-reps)))))))))))))))
 
-;; Audit any modification to .github/ALLOWED_SIGNERS at commit `c` strictly against pre-commit trusted `cur-signers` (BP-23).
-(def- audit-signers-change ((root str) (c str) (changed (list str)) (cur-signers str) (tmp-dir str))
+;; Pinned SHA-256 trust anchor of the committed .github/ALLOWED_SIGNERS file (BP-31).
+;; Bootstrap protocol: initial state has zero keys; adding the first real maintainer key requires updating BOTH
+;; .github/ALLOWED_SIGNERS AND this constant together under code review. All subsequent key rotations MUST be
+;; SSH-signed by an already-trusted key in the pre-commit .github/ALLOWED_SIGNERS.
+(def- trust-anchor-signers-sha256 () -> str
+  "c6b159d3dcee740084319901a123da7e882b757e3d4f5dff9c1ef2976a7c35f7")
+
+;; Git empty tree object hash used as parent when auditing root commits.
+(def- git-empty-tree () -> str
+  "4b825dc642cb6eb9a060e54bf8d69288fbee4904")
+
+;; Audit any modification to .github/ALLOWED_SIGNERS at commit `c` strictly against pre-commit trusted `cur-signers`
+;; (or pinned TRUST-ANCHOR-SIGNERS-SHA256 when `anchor-sha` is non-empty for full-history anchor mode, BP-23/BP-31).
+(def- audit-signers-change ((root str) (c str) (changed (list str)) (cur-signers str)
+                            (anchor-sha str) (tmp-dir str))
   -> (res/Result str str) (!fs !fs-ro !exec)
   (if (not (str-member? ".github/ALLOWED_SIGNERS" changed))
     (res/Ok cur-signers)
     (let ((new-sig (match (git-show-opt root c ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
       (cond
         ((equal new-sig cur-signers) (res/Ok cur-signers))
+        ((and (fx> (len anchor-sha) 0) (equal (bj/sha256-str new-sig) anchor-sha))
+         ;; Exact code-reviewed pinned trust anchor (bootstrap state or first-key pin).
+         (res/Ok new-sig))
         ((and (not (has-real-signer-line? (split-lines cur-signers)))
               (not (has-real-signer-line? (split-lines new-sig))))
          ;; Empty/comment-only bootstrap template: zero keys before and after, stays empty (0 trusted keys).
          (res/Ok ""))
         (t
          (match (verify-commit-signed-with-text root c cur-signers tmp-dir)
-           ((res/Err e) (res/Err (cat "BP-23 unauthorized .github/ALLOWED_SIGNERS change in " e)))
+           ((res/Err e) (res/Err (cat "BP-23/BP-31 unauthorized .github/ALLOWED_SIGNERS change in " e)))
            ((res/Ok _) (res/Ok new-sig))))))))
 
-;; Walk commits in base-ref..HEAD in topological order, diffing each commit explicitly against its first parent `<c>^1`
-;; (BP-24 merge-safe!), tracking per-commit trusted signers seeded from base-ref (BP-23), and verifying repairs & bundles.
-(def- verify-commits-loop ((root str) (commits (list str)) (base-sig str) (sig-map (map str str)) (tmp-dir str)
+;; Walk commits in topological order, diffing each commit explicitly against its first parent `<c>^1` (BP-24 merge-safe!),
+;; auditing .github/ALLOWED_SIGNERS against pre-commit trusted signers (BP-23/BP-31), and verifying repairs & bundles.
+;; When `read-parent-tree` is true (anchor-rooted full-history audit), parent signers come from the already-audited parent commit tree.
+(def- verify-commits-loop ((root str) (commits (list str)) (base-sig str) (sig-map (map str str))
+                           (anchor-sha str) (read-parent-tree bool) (tmp-dir str)
                            (base-reps (map str bool)) (ver-reps (map str bool)))
   -> (res/Result (map str bool) str) (!fs !fs-ro !exec)
   (if (null commits)
     (res/Ok ver-reps)
     (let* ((c (car commits))
            (pr (sh/exec-cmd (list "git" "-C" root "rev-parse" (cat c "^1")) ""))
-           (parent (if (fx= (at pr 0) 0) (s/trim (at pr 1)) "4b825dc642cb6eb9a060e54bf8d69288fbee4904"))
-           (parent-sig (if (has sig-map parent) (get sig-map parent) base-sig))
+           (parent (if (fx= (at pr 0) 0) (s/trim (at pr 1)) (git-empty-tree)))
+           (parent-sig (cond
+                         ((has sig-map parent) (get sig-map parent))
+                         (read-parent-tree
+                          (if (equal parent (git-empty-tree))
+                            ""
+                            (match (git-show-opt root parent ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+                         (t base-sig)))
            (dr (sh/exec-cmd (list "git" "-C" root "diff" "--no-renames" "--name-only" parent c) ""))
            (changed (split-lines (at dr 1)))
            (logs (filter-cohort-paths changed nil)))
       ;; Audit .github/ALLOWED_SIGNERS change BEFORE trusting any new key, and verify logs against pre-commit parent-sig!
-      (match (audit-signers-change root c changed parent-sig tmp-dir)
+      (match (audit-signers-change root c changed parent-sig anchor-sha tmp-dir)
         ((res/Err e) (res/Err e))
         ((res/Ok next-signers)
          (match (verify-commit-logs root parent c logs parent-sig tmp-dir base-reps ver-reps)
            ((res/Err e) (res/Err e))
            ((res/Ok ver2)
-            (verify-commits-loop root (cdr commits) base-sig (put sig-map c next-signers) tmp-dir base-reps ver2))))))))
+            (verify-commits-loop root (cdr commits) base-sig (put sig-map c next-signers)
+                                 anchor-sha read-parent-tree tmp-dir base-reps ver2))))))))
 
 ;; Belt-and-suspenders BP-24 check: every integrity_repair in HEAD not in base-ref MUST be in verified-repairs!
 (def- check-all-head-repairs-verified ((ks (list str)) (ver-reps (map str bool))) -> (res/Result bool str)
@@ -785,34 +810,45 @@
       ((res/Err e) (res/Err e))
       ((res/Ok _) (verify-base-to-head-logs root base-ref (cdr logs))))))
 
+;; Core git-history verifier supporting explicit base-ref mode (`anchor-sha == ""`) and anchor-rooted full-history mode.
+(def- run-verify-git-history-core ((root str) (base-ref str) (commits (list str)) (anchor-sha str)
+                                   (read-parent-tree bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((lb (if (equal base-ref (git-empty-tree))
+               (vec 0 "" "")
+               (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" base-ref "bench/ml_mobile") "")))
+         (lh (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" "HEAD" "bench/ml_mobile") ""))
+         (all-logs (uniq-strs (filter-cohort-paths (append (split-lines (at lb 1)) (split-lines (at lh 1))) nil) nil))
+         (base-sig (if (equal base-ref (git-empty-tree))
+                     ""
+                     (match (git-show-opt root base-ref ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+         (base-reps (if (equal base-ref (git-empty-tree))
+                      (map)
+                      (collect-ref-repairs root base-ref all-logs (map))))
+         (head-reps (collect-ref-repairs root "HEAD" all-logs (map)))
+         (new-head-reps (filter-missing-keys (map-keys head-reps) base-reps nil))
+         (tmp-dir (sh/mktemp-dir "mlm-signers"))
+         (res (match (verify-base-to-head-logs root base-ref all-logs)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (verify-commits-loop root commits base-sig (map) anchor-sha read-parent-tree tmp-dir base-reps (map))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ver-reps) (check-all-head-repairs-verified new-head-reps ver-reps)))))))
+    (sh/exec-cmd (list "rm" "-rf" tmp-dir) "")
+    (match res
+      ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
+      ((res/Ok _)
+       (progn (print (cat "[PASS] git-history: append-only & signed repair verified over "
+                          (str (len commits)) " commit(s) and " (str (len all-logs)) " cohort log(s)"))
+              0)))))
+
 ;; Run --verify-git-history <base-ref> [--root <dir>] (Domain 1(b) append-only + BP-23 base-ref signers + BP-24 merge-safe).
 (def- run-verify-git-history ((root str) (base-ref str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((gchk (sh/exec-cmd (list "git" "-C" root "rev-parse" "--verify" base-ref) "")))
     (if (not (fx= (at gchk 0) 0))
       (progn (print-err (cat "[FAIL] git-history: invalid base-ref " base-ref ": " (s/trim (at gchk 2)))) 1)
-      (let* ((lb (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" base-ref "bench/ml_mobile") ""))
-             (lh (sh/exec-cmd (list "git" "-C" root "ls-tree" "-r" "--name-only" "HEAD" "bench/ml_mobile") ""))
-             (all-logs (uniq-strs (filter-cohort-paths (append (split-lines (at lb 1)) (split-lines (at lh 1))) nil) nil))
-             (rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--topo-order" "--reverse" (cat base-ref "..HEAD")) ""))
-             (commits (split-lines (at rl 1)))
-             (base-sig (match (git-show-opt root base-ref ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) "")))
-             (base-reps (collect-ref-repairs root base-ref all-logs (map)))
-             (head-reps (collect-ref-repairs root "HEAD" all-logs (map)))
-             (new-head-reps (filter-missing-keys (map-keys head-reps) base-reps nil))
-             (tmp-dir (sh/mktemp-dir "mlm-signers"))
-             (res (match (verify-base-to-head-logs root base-ref all-logs)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok _)
-                     (match (verify-commits-loop root commits base-sig (map) tmp-dir base-reps (map))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok ver-reps) (check-all-head-repairs-verified new-head-reps ver-reps)))))))
-        (sh/exec-cmd (list "rm" "-rf" tmp-dir) "")
-        (match res
-          ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
-          ((res/Ok _)
-           (progn (print (cat "[PASS] git-history: append-only & signed repair verified over "
-                              (str (len commits)) " commit(s) and " (str (len all-logs)) " cohort log(s)"))
-                  0)))))))
+      (let* ((rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--topo-order" "--reverse" (cat base-ref "..HEAD")) ""))
+             (commits (split-lines (at rl 1))))
+        (run-verify-git-history-core root base-ref commits "" nil)))))
 
 ;; Return keys from ks that are absent from skip map.
 (def- filter-missing-keys ((ks (list str)) (skip (map str bool)) (acc (list str))) -> (list str)
@@ -820,26 +856,44 @@
     (reverse acc)
     (filter-missing-keys (cdr ks) skip (if (has skip (car ks)) acc (cons (car ks) acc)))))
 
-;; Resolve merge-base of ref and HEAD if ref exists, else empty string.
-(def- resolve-merge-base ((root str) (ref str)) -> str !exec
-  (let ((r (sh/exec-cmd (list "git" "-C" root "merge-base" ref "HEAD") "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+;; Reject uncommitted worktree tampering of .github/ALLOWED_SIGNERS that introduces real keys outside HEAD or anchor (BP-31).
+(def- check-worktree-signers ((root str) (anchor-sha str)) -> (res/Result bool str) (!fs-ro !exec)
+  (let ((sp (sh/path-join root ".github/ALLOWED_SIGNERS")))
+    (if (not (sh/file-p sp))
+      (res/Ok t)
+      (let ((wt (read-file sp))
+            (hd (match (git-show-opt root "HEAD" ".github/ALLOWED_SIGNERS") ((res/Some s) s) ((res/None) ""))))
+        (cond
+          ((equal wt hd) (res/Ok t))
+          ((equal (bj/sha256-str wt) anchor-sha) (res/Ok t))
+          ((not (has-real-signer-line? (split-lines wt))) (res/Ok t))
+          (t (res/Err "BP-31: uncommitted .github/ALLOWED_SIGNERS adds signer keys without matching pinned trust anchor")))))))
 
-;; Automatically run git-history verification during `gen_charts.aln --check` when inside a git repo (BP-09).
+;; Automatically run anchor-rooted git-history verification during `gen_charts.aln --check` (BP-09/BP-31).
+;; Walks EVERY protocol commit from the earliest reachable commit touching .github/ALLOWED_SIGNERS or cohorts_*.json
+;; through HEAD (even when HEAD == origin/main or on a 1-commit repo!), pinned to TRUST-ANCHOR-SIGNERS-SHA256.
 (def- auto-verify-repo-git-history ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((in-git (sh/exec-cmd (list "git" "-C" root "rev-parse" "--is-inside-work-tree") "")))
     (if (not (fx= (at in-git 0) 0))
       (progn (print "[SKIP] git-history: not inside a git worktree or git unavailable") 0)
-      (let* ((mb-om (resolve-merge-base root "origin/main"))
-             (mb-m (if (fx> (len mb-om) 0) mb-om (resolve-merge-base root "main")))
-             (r-p (if (fx> (len mb-m) 0) (vec 1 "" "") (sh/exec-cmd (list "git" "-C" root "rev-parse" "--verify" "HEAD~1") "")))
-             (bref (cond
-                     ((fx> (len mb-m) 0) mb-m)
-                     ((fx= (at r-p 0) 0) "HEAD~1")
-                     (t ""))))
-        (if (fx= (len bref) 0)
-          (progn (print "[SKIP] git-history: no ancestor base-ref (origin/main, main, HEAD~1) found") 0)
-          (run-verify-git-history root bref))))))
+      (let ((anchor (trust-anchor-signers-sha256)))
+        (match (check-worktree-signers root anchor)
+          ((res/Err e) (print-err (cat "[FAIL] git-history: " e)) 1)
+          ((res/Ok _)
+           (let* ((lg (sh/exec-cmd (list "git" "-C" root "log" "--topo-order" "--reverse" "--format=%H"
+                                         "--" ".github/ALLOWED_SIGNERS" ":(glob)bench/ml_mobile/cohorts_*.json") ""))
+                  (hits (split-lines (at lg 1))))
+             (if (null hits)
+               (progn (print "[PASS] git-history: append-only & signed repair verified over 0 protocol commit(s) and 0 cohort log(s)") 0)
+               (let* ((first-c (car hits))
+                      (pr (sh/exec-cmd (list "git" "-C" root "rev-parse" (cat first-c "^1")) ""))
+                      (has-par (fx= (at pr 0) 0))
+                      (base-ref (if has-par (s/trim (at pr 1)) (git-empty-tree)))
+                      (range-arg (if has-par (cat base-ref "..HEAD") "HEAD"))
+                      (rl (sh/exec-cmd (list "git" "-C" root "rev-list" "--full-history" "--topo-order" "--reverse"
+                                             range-arg "--" ".github/ALLOWED_SIGNERS" "bench/ml_mobile") ""))
+                      (commits (split-lines (at rl 1))))
+                 (run-verify-git-history-core root base-ref commits anchor t))))))))))
 
 ;; ---- Repository / Directory --check & --render Verification ----
 
