@@ -252,6 +252,7 @@
     (list 'lbl "rt_weak_swept") (list 'u64 0)
     (list 'lbl "rt_node_id") (list 'u64 0)
     (list 'lbl "rt_next_local_id") (list 'u64 2)
+    (list 'lbl "rt_ffi_handle_next_gen") (list 'u64 0)
     (list 'lbl "rt_actor_lock") (list 'u64 0)
     (list 'lbl "rt_actor_buckets") (list 'zeros 8192)
     (list 'lbl "rt_mon_fl_lock") (list 'u64 0)

@@ -1902,6 +1902,8 @@
     ((equal hn "ffi-handle-new")   (list 1 1  "rt_ffi_handle_new" "ffi"))
     ((equal hn "ffi-handle-get")   (list 1 1  "rt_ffi_handle_get" "ffi"))
     ((equal hn "ffi-handle-set")   (list 2 2  "rt_ffi_handle_set" "ffi"))
+    ((equal hn "ffi-handle-take")  (list 1 1  "rt_ffi_handle_take" "ffi"))
+    ((equal hn "ffi-handle-put")   (list 2 2  "rt_ffi_handle_put" "ffi"))
     ((equal hn "ffi-handle-poison") (list 1 1 "rt_ffi_handle_poison" "ffi"))
     ((equal hn "ffi-handle-free")  (list 1 1  "rt_ffi_handle_free" "ffi"))
     ((equal hn "ffi-handle-valid-p") (list 1 1 "rt_ffi_handle_valid_p" "ffi"))

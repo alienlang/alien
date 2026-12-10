@@ -1441,6 +1441,7 @@
                 (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
                 (equal nm "ffi-state-get") (equal nm "ffi-state-set")
                 (equal nm "ffi-handle-new") (equal nm "ffi-handle-get") (equal nm "ffi-handle-set")
+                (equal nm "ffi-handle-take") (equal nm "ffi-handle-put")
                 (equal nm "ffi-handle-poison") (equal nm "ffi-handle-free") (equal nm "ffi-handle-valid-p")
                 (equal nm "ffi-secret-alloc") (equal nm "ffi-zeroize!")
                 (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq") (equal nm "ffi-memeq") (equal nm "ffi-scan-copy-json-str") (equal nm "ffi-parse-i64-to") (equal nm "ffi-parse-f64-to") (equal nm "ffi-read-leb128-to") (equal nm "ffi-read-zigzag-to") (equal nm "ffi-read-zigzag-array") (equal nm "ffi-write-leb128") (equal nm "ffi-write-zigzag") (equal nm "ffi-write-zigzag-from") (equal nm "ffi-write-zigzag-array") (equal nm "ffi-write-i64-dec")

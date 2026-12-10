@@ -244,7 +244,214 @@
       (let ((r0 (run-native-profile-check root wd cc "local" 0)))
         (if (fx= r0 0) (run-native-profile-check root wd cc "core" 1) r0)))))
 
-;; CLI entrypoint: run both live Wasm32 and native serve-loop ABI tests and clean temp dir.
+;; Alien source for live R1 C-ABI trap-poisoning, detach-busy, and cross-thread token isolation test.
+(def- r1-cabi-aln-src () -> str
+  (cat
+    "(def r1-open ((v int)) -> i64 !ffi (ffi-handle-new (list \"val\" v)))\n"
+    "(def r1-valid ((h int)) -> i64 !ffi (ffi-handle-valid-p h))\n"
+    "(def r1-free ((h int)) -> i64 !ffi (ffi-handle-free h))\n"
+    "(def r1-trap-busy ((h int)) -> i64 !ffi\n"
+    "  (let ((x (ffi-handle-take h)))\n"
+    "    (if (null x) -8 (progn (error \"r1_boom\") (ffi-handle-put h x)))))\n"
+    "(def r1-roundtrip ((h int) (nv int)) -> i64 !ffi\n"
+    "  (let ((x (ffi-handle-take h)))\n"
+    "    (if (null x) -8\n"
+    "      (progn (ffi-handle-put h (list \"val\" nv)) (car (cdr x))))))\n"
+    "(export-c \"r1_open\" r1-open ((v i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r1_valid\" r1-valid ((h i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r1_free\" r1-free ((h i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r1_trap_busy\" r1-trap-busy ((h i64)) -> i64 :on-error -99)\n"
+    "(export-c \"r1_roundtrip\" r1-roundtrip ((h i64) (nv i64)) -> i64 :on-error -99)\n"))
+
+;; Strict C11 pthread harness driving r1-cabi-aln-src across trap poisoning, detach busy, and 2 threads.
+(def- r1-cabi-c-src () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+    "extern int alien_lib_init(void);\nextern int alien_lib_shutdown(void);\n"
+    "extern int alien_lib_thread_detach(void);\n"
+    "extern int64_t r1_open(int64_t v);\nextern int64_t r1_valid(int64_t h);\n"
+    "extern int64_t r1_free(int64_t h);\nextern int64_t r1_trap_busy(int64_t h);\n"
+    "extern int64_t r1_roundtrip(int64_t h, int64_t nv);\n"
+    "typedef struct { int64_t peer_h; int64_t own_h; int ok; } ThrArg;\n"
+    "static void *worker_fn(void *p) {\n"
+    "  ThrArg *a = (ThrArg *)p;\n"
+    "  int64_t hb = r1_open(200);\n"
+    "  a->own_h = hb;\n"
+    "  /* Cross-thread token from Thread A MUST be rejected (0), and hb != peer_h! */\n"
+    "  if (hb <= 0 || hb == a->peer_h || r1_valid(a->peer_h) != 0 || r1_valid(hb) != 1) { a->ok = 0; return NULL; }\n"
+    "  /* Detach MUST fail (-1) while live handle hb exists! */\n"
+    "  if (alien_lib_thread_detach() != -1) { a->ok = 0; return NULL; }\n"
+    "  if (r1_free(hb) != 1) { a->ok = 0; return NULL; }\n"
+    "  /* Detach succeeds (0) once all live handles are freed! */\n"
+    "  if (alien_lib_thread_detach() != 0) { a->ok = 0; return NULL; }\n"
+    "  /* Post-detach re-attach MUST mint a strictly fresh token != hb and reject stale hb! */\n"
+    "  int64_t hc = r1_open(300);\n"
+    "  if (hc <= 0 || hc == hb || r1_valid(hb) != 0 || r1_valid(hc) != 1) { a->ok = 0; return NULL; }\n"
+    "  if (r1_free(hc) != 1 || alien_lib_thread_detach() != 0) { a->ok = 0; return NULL; }\n"
+    "  a->ok = 1; return NULL;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) { fprintf(stderr, \"r1 init fail\\n\"); return 1; }\n"
+    "  int64_t h1 = r1_open(10), h2 = r1_open(20);\n"
+    "  if (h1 <= 0 || h2 <= 0 || h1 == h2) { fprintf(stderr, \"r1 open fail\\n\"); return 1; }\n"
+    "  /* Real C-ABI trap while h1 is busy MUST auto-poison h1 (-1) while sibling h2 stays live (1)! */\n"
+    "  if (r1_trap_busy(h1) != -99) { fprintf(stderr, \"r1 trap rc\\n\"); return 1; }\n"
+    "  if (r1_valid(h1) != -1) { fprintf(stderr, \"r1 h1 not poisoned: %lld\\n\", (long long)r1_valid(h1)); return 1; }\n"
+    "  if (r1_valid(h2) != 1 || r1_roundtrip(h2, 25) != 20) { fprintf(stderr, \"r1 h2 damaged\\n\"); return 1; }\n"
+    "  /* Cross-thread isolation + detach busy check on a worker pthread! */\n"
+    "  ThrArg ta = { h2, 0, 0 }; pthread_t th;\n"
+    "  if (pthread_create(&th, NULL, worker_fn, &ta) != 0) return 1;\n"
+    "  pthread_join(th, NULL);\n"
+    "  if (!ta.ok) { fprintf(stderr, \"r1 worker checks failed\\n\"); return 1; }\n"
+    "  if (alien_lib_thread_detach() != -1) { fprintf(stderr, \"r1 main detach busy fail\\n\"); return 1; }\n"
+    "  if (r1_free(h1) != 1 || r1_free(h2) != 1) { fprintf(stderr, \"r1 free fail\\n\"); return 1; }\n"
+    "  if (alien_lib_thread_detach() != 0) { fprintf(stderr, \"r1 main detach ok fail\\n\"); return 1; }\n"
+    "  if (alien_lib_shutdown() != 0) { fprintf(stderr, \"r1 shutdown fail\\n\"); return 1; }\n"
+    "  printf(\"[PASS] native R1 C-ABI trap-poison/detach-busy/cross-thread\\n\"); return 0;\n"
+    "}\n"))
+
+;; Alien source for Wasm32 M2/M3 (f64 x) safety + Wasm reset busy-handle trap-poisoning regression test.
+(def- wasm-diet-r1-aln-src () -> str
+  (cat
+    "(data DTag (DTNum (n i64)))\n"
+    "(def- m2-run ((flag bool) (h int) (out int)) -> i64 !ffi\n"
+    "  (if flag\n"
+    "    (let* ((x (ffi-handle-get h))\n"
+    "           (v (f64 x)))\n"
+    "      (ffi-write-i64 out 0 (if (f64= v 2.5) 42 0))\n"
+    "      (if (fx< x 1) 1 2))\n"
+    "    0))\n"
+    "(def- m3-helper ((v (vec (or i64 str)))) -> f64\n"
+    "  (if (fx= (len v) 2) (f64 (vec-ref v 1)) 0.0))\n"
+    "(def test-m2 ((out int)) -> i64 !ffi\n"
+    "  (let ((h (ffi-handle-new \"2.5\")))\n"
+    "    (m2-run t h out)))\n"
+    "(def test-m3 () -> f64 (let ((_d (DTNum 7))) (m3-helper (vec 0 \"2.5\"))))\n"
+    "(def w-open ((v int)) -> i64 !ffi (ffi-handle-new (list v)))\n"
+    "(def w-valid ((h int)) -> i64 !ffi (ffi-handle-valid-p h))\n"
+    "(def w-trap-busy ((h int)) -> i64 !ffi\n"
+    "  (let ((x (ffi-handle-take h)))\n"
+    "    (if (null x) -8 (progn (error \"wasm_boom\") (ffi-handle-put h x)))))\n"
+    "(export-c \"test_m2\" test-m2 ((out c-ptr)) -> i64 :on-error -1)\n"
+    "(export-c \"test_m3\" test-m3 () -> f64)\n"
+    "(export-c \"w_open\" w-open ((v i64)) -> i64 :on-error -99)\n"
+    "(export-c \"w_valid\" w-valid ((h i64)) -> i64 :on-error -99)\n"
+    "(export-c \"w_trap_busy\" w-trap-busy ((h i64)) -> i64 :on-error -99)\n"))
+
+;; Node.js driver for Wasm32 M2/M3 (f64 x) safety + Wasm reset busy-handle trap poisoning.
+(def- wasm-diet-r1-js-src () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes), {});\n"
+    "const e = inst.exports;\n"
+    "if (e.alien_lib_init) e.alien_lib_init();\n"
+    "if (e.test_m3() !== 2.5) throw new Error(`M3 failed: ${e.test_m3()}`);\n"
+    "const buf = Number(e.alien_wasm_alloc(16)) >>> 0;\n"
+    "new BigInt64Array(e.memory.buffer, buf, 1)[0] = 0n;\n"
+    "let trapped = false;\n"
+    "let ehMode = process.argv[3] === 'eh';\n"
+    "let rcM2 = 0n;\n"
+    "try { rcM2 = e.test_m2(buf); } catch (_) { trapped = true; }\n"
+    "if (!ehMode && !trapped) throw new Error('M2 did not trap on fx<');\n"
+    "if (ehMode && rcM2 !== -1n) throw new Error(`M2 EH rc failed: ${rcM2}`);\n"
+    "const marker = new BigInt64Array(e.memory.buffer, buf, 1)[0];\n"
+    "if (marker !== 42n) throw new Error(`M2 (f64 x) ran too late/trapped early: marker=${marker}`);\n"
+    "const h1 = e.w_open(10n), h2 = e.w_open(20n);\n"
+    "if (e.w_valid(h1) !== 1n || e.w_valid(h2) !== 1n) throw new Error('w_open valid failed');\n"
+    "trapped = false;\n"
+    "let rcTrap = 0n;\n"
+    "try { rcTrap = e.w_trap_busy(h1); } catch (_) { trapped = true; }\n"
+    "if (!ehMode && !trapped) throw new Error('w_trap_busy did not trap');\n"
+    "if (ehMode && rcTrap !== -99n) throw new Error(`w_trap_busy EH rc failed: ${rcTrap}`);\n"
+    "if (e.w_valid(h1) !== -1n) throw new Error(`Wasm unwind did not poison busy h1: ${e.w_valid(h1)}`);\n"
+    "if (e.w_valid(h2) !== 1n) throw new Error(`Wasm unwind damaged sibling h2: ${e.w_valid(h2)}`);\n"
+    "console.log(`[PASS] wasm32 M2/M3 (f64 x) + ${ehMode ? 'EH' : 'reset'} busy-handle trap poisoning`);\n"))
+
+;; Run the live native R1 C-ABI trap-poisoning, detach-busy, and cross-thread isolation test.
+(def- run-r1-cabi-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/sys-which "cc"))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (or (null cc) (not (equal arch "x86_64")))
+      (progn (print "[SKIP] abi_shell_test R1 C-ABI: cc or x86_64 host unavailable") 0)
+      (let* ((alien-bin (sh/path-join root "build/alien"))
+             (asrc (sh/path-join wd "r1_cabi.aln"))
+             (obj (sh/path-join wd "r1_cabi.o"))
+             (csrc (sh/path-join wd "r1_cabi.c"))
+             (exe (sh/path-join wd "r1_cabi_test")))
+        (sh/write-atomic asrc (r1-cabi-aln-src) nil)
+        (sh/write-atomic csrc (r1-cabi-c-src) nil)
+        (let ((rc1 (sh/exec-cmd (list alien-bin "--target" "x86-64-linux" "--strict-c-abi" "-O1" "--lib"
+                                      "--file" asrc "--out-obj" obj) "")))
+          (if (not (fx= (at rc1 0) 0))
+            (progn (print-err (cat "[FAIL] r1_cabi compile: " (at rc1 2))) 1)
+            (let ((rc2 (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                          csrc obj "-pthread" "-lm" "-o" exe) "")))
+              (if (not (fx= (at rc2 0) 0))
+                (progn (print-err (cat "[FAIL] r1_cabi link: " (at rc2 2))) 1)
+                (let ((rr (sh/exec-cmd (list exe) "")))
+                  (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] native R1 C-ABI"))
+                    (progn (print (s/rstrip-nl (at rr 1))) 0)
+                    (progn (print-err (cat "[FAIL] r1_cabi run: " (cat (at rr 1) (at rr 2)))) 1)))))))))))
+
+;; Run the live Wasm32 M2/M3 (f64 x) safety and busy-handle trap-poisoning checks under both --wasm-no-eh and EH mode.
+(def- run-wasm-diet-r1-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (sh/sys-which "node")))
+    (if (or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
+      (progn (print "[SKIP] abi_shell_test wasm32 M2/M3+R1: node unavailable or DB_MOBILE_NO_WASM=1") 0)
+      (let* ((alien-bin (sh/path-join root "build/alien"))
+             (asrc (sh/path-join wd "wasm_diet_r1.aln"))
+             (wout (sh/path-join wd "wasm_diet_r1.wasm"))
+             (weh (sh/path-join wd "wasm_diet_r1_eh.wasm"))
+             (js (sh/path-join wd "wasm_diet_r1.mjs")))
+        (sh/write-atomic asrc (wasm-diet-r1-aln-src) nil)
+        (sh/write-atomic js (wasm-diet-r1-js-src) nil)
+        (let ((rc1 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1" "--lib"
+                                      "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
+                                      "--file" asrc "--out-obj" wout) "")))
+          (if (not (fx= (at rc1 0) 0))
+            (progn (print-err (cat "[FAIL] wasm_diet_r1 compile: " (at rc1 2))) 1)
+            (let ((rr1 (sh/exec-cmd (list node js wout) "")))
+              (if (not (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "[PASS] wasm32 M2/M3")))
+                (progn (print-err (cat "[FAIL] wasm_diet_r1 run: " (cat (at rr1 1) (at rr1 2)))) 1)
+                (progn
+                  (print (s/rstrip-nl (at rr1 1)))
+                  (let ((rc2 (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi"
+                                                "-O1" "--lib" "--wasm-strip" "--wasm-compact" "--wasm-min-pages" "16"
+                                                "--file" asrc "--out-obj" weh) "")))
+                    (if (not (fx= (at rc2 0) 0))
+                      (progn (print-err (cat "[FAIL] wasm_diet_r1 EH compile: " (at rc2 2))) 1)
+                      (let ((rr2 (sh/exec-cmd (list node js weh "eh") "")))
+                        (if (and (fx= (at rr2 0) 0) (s/contains (at rr2 1) "[PASS] wasm32 M2/M3"))
+                          (progn (print (s/rstrip-nl (at rr2 1))) 0)
+                          (progn (print-err (cat "[FAIL] wasm_diet_r1 EH run: " (cat (at rr2 1) (at rr2 2))))
+                                 1))))))))))))))
+
+;; Verify ACR green actors fail closed on ffi-handle-new rather than sharing or leaking TC handle slots.
+(def- run-r1-acr-reject-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (sh/path-join root "build/alien"))
+         (asrc (sh/path-join wd "r1_acr_reject.aln"))
+         (exe (sh/path-join wd "r1_acr_reject"))
+         (code (cat "(def worker () -> i64 (!actors !ffi !try)\n"
+                    "  (let ((r (xa-try (ffi-handle-new 1))))\n"
+                    "    (if (and (pairp r) (eq (car r) 'err)) 42 0)))\n"
+                    "(def main () -> i64 (!io !actors !ffi !try)\n"
+                    "  (let* ((me (self))\n"
+                    "         (_ (spawn (lambda () (send me (worker)))))\n"
+                    "         (res (recv)))\n"
+                    "    (print (if (fx= res 42) \"[PASS] acr green-actor ffi-handle fail-closed\" \"FAIL\"))\n"
+                    "    (if (fx= res 42) 0 1)))\n")))
+    (sh/write-atomic asrc code nil)
+    (let ((rc1 (sh/exec-cmd (list alien-bin "--acr" "-O1" "--file" asrc "--out" exe) "")))
+      (if (not (fx= (at rc1 0) 0))
+        (progn (print-err (cat "[FAIL] r1_acr_reject compile: " (at rc1 2))) 1)
+        (let ((rr (sh/exec-cmd (list exe) "")))
+          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] acr green-actor"))
+            (progn (print (s/rstrip-nl (at rr 1))) 0)
+            (progn (print-err (cat "[FAIL] r1_acr_reject run: " (cat (at rr 1) (at rr 2)))) 1)))))))
+
+;; CLI entrypoint: run live Wasm32, native serve-loop, native R1 C-ABI, Wasm32 M2/M3+R1, and ACR reject tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
@@ -252,7 +459,10 @@
       (progn (print-err "[FAIL] abi_shell_test: run from Alien checkout") (print 1) 1)
       (let* ((wd (sh/mktemp-dir "dbm-abi"))
              (r1 (run-wasm-abi-check root wd))
-             (r2 (if (fx= r1 0) (run-native-abi-check root wd) r1)))
+             (r2 (if (fx= r1 0) (run-native-abi-check root wd) r1))
+             (r3 (if (fx= r2 0) (run-r1-cabi-check root wd) r2))
+             (r4 (if (fx= r3 0) (run-wasm-diet-r1-check root wd) r3))
+             (r5 (if (fx= r4 0) (run-r1-acr-reject-check root wd) r4)))
         (sh/rm-rf wd)
-        (print r2)
-        r2))))
+        (print r5)
+        r5))))

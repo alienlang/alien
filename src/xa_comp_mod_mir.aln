@@ -838,6 +838,7 @@
     (xa-rt-data-q "rt_weak_swept" 0)
     (xa-rt-data-q "rt_node_id" 0)
     (xa-rt-data-q "rt_next_local_id" 2)
+    (xa-rt-data-q "rt_ffi_handle_next_gen" 0)
     (xa-rt-data-q "rt_actor_lock" 0)
     (xa-rt-data-q "rt_mon_fl_lock" 0)
     (xa-rt-data-q "rt_mon_freelist" 0)

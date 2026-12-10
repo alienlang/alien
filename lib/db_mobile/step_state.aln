@@ -206,7 +206,7 @@
                     (corestate-pending-reg-seg st) stm (corestate-sub-specs st) (corestate-decode-budget st)
                     last-lsn ops drops))
 
-  ;; Update held pending-flush-lsn on a READY CoreState without altering other fields.
+  ;; Update held pending-flush-lsn on a READY CoreState via core-state-with-ready-step (resets ephemeral open/step fields).
   (def (core-state-with-pending-flush r m) ((st (CoreState r m)) (npfl i64)) -> (CoreState r m)
     (core-state-with-ready-step st (corestate-eng st) (corestate-live st) (corestate-sync-rep st)
                                 (corestate-staged-sync-rep st) (corestate-pending-group-lsn st) npfl

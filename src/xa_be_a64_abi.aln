@@ -241,14 +241,16 @@
        ((or (equal rt-name "rt_b_bytes_i64_at") (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_b_bytes_u64_at")
             (equal rt-name "rt_b_bytes_find_non_ascii")
             (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_f32_vec_make") (equal rt-name "rt_b_i32_vec_make")
-            (equal rt-name "rt_b_i64_vec_make") (equal rt-name "rt_ffi_handle_set"))
+            (equal rt-name "rt_b_i64_vec_make") (equal rt-name "rt_ffi_handle_set")
+            (equal rt-name "rt_ffi_handle_put"))
         2)
        ((or (equal rt-name "rt_b_f64_vec_axpy") (equal rt-name "rt_b_node_connect") (equal rt-name "rt_b_string_eq_at")) 3)
        (t -1)))
     (18
      (cond
        ((or (equal rt-name "rt_b_recv_deadline") (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_string_length")
-            (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_ffi_handle_free"))
+            (equal rt-name "rt_b_f64_vec_sum_u") (equal rt-name "rt_ffi_handle_free")
+            (equal rt-name "rt_ffi_handle_take"))
         1)
        ((or (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_bytes_skip_ws")
             (equal rt-name "rt_b_f32_vec_scale") (equal rt-name "rt_b_f64_vec_scale") (equal rt-name "rt_b_write_elf_raw")
