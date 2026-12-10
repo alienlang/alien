@@ -1674,6 +1674,7 @@ fun xrtCompilerModules(): Any? {
         "src/xa_be_wasm.aln",
         "src/xa_be_wasm_isel.aln",
         "src/xa_be_wasm_vec.aln",
+        "src/xa_be_wasm_diet.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -2833,6 +2834,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             "p12-wasm32-opt-w2",
             "",
             xrtAlnScript(repo, "tests/multi_target/p12_wasm32_opt_w2_test.aln", null),
+            env,
+            wd,
+            120L
+        ),
+        xrtCmdJob(
+            "p2b-wasm-diet-speed",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", null),
             env,
             wd,
             120L
