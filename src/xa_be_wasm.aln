@@ -331,7 +331,8 @@
     (xa-sb-put "rt_wasm_host_read" (list "i64"))
     (xa-sb-put "rt_wasm_host_exit" nil)
     (xa-sb-put "rt_wasm_clock_ns" (list "i64"))
-    (xa-sb-put "rt_wasm_wall_ns" (list "i64"))))
+    (xa-sb-put "rt_wasm_wall_ns" (list "i64"))
+    (xa-sb-put "rt_wasm_stack_trap" nil)))
 
 ;; Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
 (def xa-be-wasm-rt-sys-routines ()
@@ -515,6 +516,11 @@
       (attrs noguard)
       (store i64 (i64->ptr (sym-addr "rt_main_stk_limit")) 0 266240)
       (tc-store stack-limit 266240)
+      (ret))
+
+    (routine "rt_sb_stack_err" () -> ()
+      (attrs noguard noreturn)
+      (call-void "rt_wasm_stack_trap")
       (ret))
    ))
 
@@ -1066,7 +1072,7 @@
 ;;; 8. Wasm helper routines (Alien-S) and hand-written wasm stubs
 ;;; ============================================================================
 
-;; Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
+;; Arithmetic, memory, and non-allocating string-print helpers the lowering calls.
 (def xa-be-wasm-rt-helper-routines ()
   '(
     (routine "rt_wasm_bswap64" ((x i64)) -> (i64)
@@ -1113,30 +1119,39 @@
                 (call-void "rt_rem_slot" (+ p i) v)
                 (set! i (+ i 8))))))
         (ret)))
+
+    ;; Write `n` bytes from `buf` to `fd`, retrying on EINTR (-4).
+    (routine "rt_wasm_write_all" ((fd i64) (buf i64) (n i64)) -> ()
+      (attrs noguard)
+      (let ((off i64 0))
+        (while (< off n)
+          (let ((rc i64 (call "rt_wasm_host_write" fd (+ buf off) (- n off))))
+            (if (== rc -4) (continue)
+              (if (<= rc 0) (break) (set! off (+ off rc))))))
+        (ret)))
+
+    ;; Print a known tag-2 string followed by a space byte from `rt_wasm_sp_nl` (offset 0).
+    (routine "rt_wasm_print_str_sp" ((fd i64) (s val)) -> ()
+      (attrs noguard)
+      (let ((obj i64 (- (val->i64 s) 2)))
+        (call-void "rt_wasm_write_all" fd (+ obj 16) (load i64 (i64->ptr obj) 8))
+        (call-void "rt_wasm_write_all" fd (sym-addr "rt_wasm_sp_nl") 1)
+        (ret)))
+
+    ;; Print a known tag-2 string followed by a newline byte from `rt_wasm_sp_nl` (offset 1) and return `s`.
+    (routine "rt_wasm_print_str_fd" ((fd i64) (s val)) -> (val)
+      (attrs noguard)
+      (let ((obj i64 (- (val->i64 s) 2)))
+        (call-void "rt_wasm_write_all" fd (+ obj 16) (load i64 (i64->ptr obj) 8))
+        (call-void "rt_wasm_write_all" fd (+ (sym-addr "rt_wasm_sp_nl") 1) 1)
+        (ret s)))
+
+    ;; Print a single newline byte from `rt_wasm_sp_nl` (offset 1) and return `nil`.
+    (routine "rt_wasm_print_nl_fd" ((fd i64)) -> (val)
+      (attrs noguard)
+      (call-void "rt_wasm_write_all" fd (+ (sym-addr "rt_wasm_sp_nl") 1) 1)
+      (ret (nil)))
    ))
-
-;; Names of every Alien-S override routine for `caps` and `rt-set` (they replace same-named portable runtime routines).
-(def xa-be-wasm-override-names-for (caps rt-set)
-  (xa-be-wasm-routine-names
-    (xa-append-fast (xa-be-wasm-filter-present-forms (xa-be-wasm-rt-override-routines) rt-set nil)
-      (xa-be-wasm-rt-diet-overrides caps rt-set))
-    (map)))
-
-;; Collect routine names of a form list into a set.
-(def xa-be-wasm-routine-names (forms m)
-  (if (null forms)
-    m
-    (xa-be-wasm-routine-names (cdr forms) (put m (xa-air-rt-routine-name (car forms)) t))))
-
-;; Lower all wasm-specific Alien-S routines (including closed-world diet overrides) with runtime-wide signatures.
-(def xa-be-wasm-lower-own-for (td caps rt-set)
-  (let* ((own (xa-append-fast (xa-be-wasm-rt-sys-routines)
-                (xa-append-fast (xa-be-wasm-filter-present-forms (xa-be-wasm-rt-override-routines) rt-set nil)
-                  (xa-append-fast (xa-be-wasm-rt-diet-overrides caps rt-set)
-                    (xa-append-fast (xa-be-wasm-rt-helper-routines) (xa-be-wasm-rt-ffi-routines))))))
-         (all (xa-append-fast (xa-air-rt-full-merged-forms-for td) own))
-         (sigs (xa-be-wasm-intrinsic-sigs (xa-air-rt-scan-mod-sigs all (xa-air-rt-default-sigs)))))
-    (xa-air-rt-lower-routines own td sigs)))
 
 ;; Index of a callable by name (error when missing).
 (def xa-be-wasm-fidx (nm mc)
@@ -1403,7 +1418,7 @@
 ;; Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
 (def xa-be-wasm-pro-body (ng mc)
   (let ((lim (if ng (xa-be-wasm-shadow-lo) (xa-be-wasm-shadow-soft)))
-        (err (if ng "rt_wasm_stack_trap" "rt_sb_stack_err")))
+        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
     (list (list 126 127 127)
       (xa-be-wasm-asm nil
         (gget (xa-be-wasm-g-ssp)) (lget 0) (op 173) (op 125) (ltee 3)
@@ -1420,7 +1435,7 @@
 ;; Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
 (def xa-be-wasm-pro0-body (ng mc)
   (let ((lim (if ng (xa-be-wasm-shadow-lo) (xa-be-wasm-shadow-soft)))
-        (err (if ng "rt_wasm_stack_trap" "rt_sb_stack_err")))
+        (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err")))
     (list (list 126 127)
       (xa-be-wasm-asm nil
         (gget (xa-be-wasm-g-ssp)) (i64 16) (op 125) (ltee 0)
@@ -1942,9 +1957,16 @@
               (i64 0) (i64 0) (i64 (xa-be-wasm-mg mc "nursery"))
               (call-fn "rt_init_main_tc" mc)
               (xa-be-wasm-init-call-prog mc)
+              (xa-be-wasm-init-gc-stress mc)
               (i32 2) (gset (xa-be-wasm-g-inited))
               (xa-be-wasm-init-catch mc))))
     (list "__wasm_rt_init" nil nil nil a)))
+
+;; Pre-initialize old-gen during startup only when `alien_wasm_gc_stress(1)` is armed before init.
+(def- xa-be-wasm-init-gc-stress (mc acc)
+  (if (and (get (get mc "caps") "uses-heap") (not (null (xa-be-wasm-fn-info "rt_gc_run" mc))))
+    (xa-be-wasm-asm acc (gget (xa-be-wasm-g-gc-stress)) (if 64) (call-fn "rt_gc_run" mc) (end))
+    acc))
 
 ;; Emit `call xa_init_program` only when the program actually has startup symbols, BigInts, quotes, or top-level forms.
 (def xa-be-wasm-init-call-prog (mc acc)
@@ -2259,6 +2281,7 @@
         (list 0 "rt_wasm_tail_argv") (list 49 8192)
         (list 0 "rt_wasm_msg_oob") (list 48 (xa-be-wasm-msg-oob))
         (list 0 "rt_wasm_msg_stk") (list 48 (xa-be-wasm-msg-stk))
+        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
         (list 50)
         (list 0 "rt_wasm_image_end")))
 
@@ -2295,13 +2318,6 @@
     (let ((s (car specs)))
       (xa-be-wasm-reg-named (cdr specs) (fx+ idx 1)
         (put mc "fns" (put (get mc "fns") (nth 0 s) (list idx (nth 1 s) (nth 2 s) nil)))))))
-
-;; Drop runtime functions that a wasm override replaces.
-(def xa-be-wasm-drop-overridden (fns names acc)
-  (cond
-    ((null fns) (reverse acc))
-    ((not (null (get names (xa-air-fn-name (car fns))))) (xa-be-wasm-drop-overridden (cdr fns) names acc))
-    (t (xa-be-wasm-drop-overridden (cdr fns) names (cons (car fns) acc)))))
 
 ;; Label -> AIR name map from a fn-lbl-map (flbl and clbl both resolve to the function).
 (def xa-be-wasm-lbl-map (flm ks m)
@@ -2394,13 +2410,16 @@
       (xa-be-wasm-thunk-recs (cdr ord) mc
         (cons (list (cat "__thunk_" nm) (list 126 127 127) (list 126) locals (xa-be-wasm-thunk-body nm mc)) acc)))))
 
-;; Stub records from stub specs.
+;; Stub records from stub specs (dead stubs with unrooted deps use a placeholder; `xa-be-wasm-verify-live-stubs` fails closed if reachable).
 (def xa-be-wasm-stub-recs (specs mc acc)
   (if (null specs)
     (reverse acc)
     (let* ((s (car specs))
-           (b (xa-be-wasm-stub-body (nth 0 s) mc)))
-      (xa-be-wasm-stub-recs (cdr specs) mc (cons (list (nth 0 s) (nth 3 s) (nth 4 s) (nth 0 b) (nth 1 b)) acc)))))
+           (nm (nth 0 s))
+           (b (if (null (xa-be-wasm-stub-missing-dep nm mc))
+                (xa-be-wasm-stub-body nm mc)
+                (list nil (xa-obj-wasm-unreachable nil)))))
+      (xa-be-wasm-stub-recs (cdr specs) mc (cons (list nm (nth 3 s) (nth 4 s) (nth 0 b) (nth 1 b)) acc)))))
 
 ;; Export entries for generated helper and entry records.
 (def xa-be-wasm-exports-for (names idx acc)
@@ -2542,24 +2561,21 @@
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
          (lmod1 (if shake-p (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps) lmod))
+         (lmod2 (xa-be-wasm-spec-print-mod lmod1 data-map))
          (bclo-tbl (xa-air-rt-bclo-table))
-         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod1 cmod))
+         (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod2 cmod))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (caps0 (xa-be-wasm-analyze-caps lmod1 data-map exps exts bclo-flbls))
-         (extra-roots (xa-be-wasm-extra-roots has-ffi bclo-flbls caps0 cmod))
-         (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td lmod1 extra-roots nil))
-         (rt-mod (car rt-pr))
-         (rt-lbl-map (cdr rt-pr))
-         (bclo-refs1 (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-collect-bclo-refs rt-mod cmod)))
-         (rt-mod-data (xa-air-mod-data rt-mod))
-         (rt-dm (xa-air-build-data-map-loop rt-mod-data (map)))
-         (cmod1 (xa-air-preintern-data-loop rt-mod-data cmod))
-         (rt-set (xa-be-wasm-fn-name-set (xa-air-mod-funcs rt-mod) (map)))
-         (caps (xa-be-wasm-refine-caps-from-rt caps0 rt-mod rt-set))
-         (own-fns (xa-be-wasm-lower-own-for td caps rt-set))
-         (ovr (xa-be-wasm-override-names-for caps rt-set))
-         (ufns (xa-air-mod-funcs lmod1))
-         (rfns (xa-be-wasm-drop-overridden (xa-air-mod-funcs rt-mod) ovr nil))
+         (caps0 (xa-be-wasm-analyze-caps lmod2 data-map exps exts bclo-flbls))
+         (rt-built (xa-be-wasm-build-rt td lmod2 cmod data-map bclo-flbls bclo-refs0 exps exts caps0))
+         (rfns (nth 0 rt-built))
+         (own-fns (nth 1 rt-built))
+         (rt-dm (nth 2 rt-built))
+         (rt-lbl-map (nth 3 rt-built))
+         (rt-mod-data (nth 4 rt-built))
+         (caps (nth 5 rt-built))
+         (bclo-refs1 (nth 6 rt-built))
+         (cmod1 (if (null rt-mod-data) cmod (xa-air-preintern-data-loop rt-mod-data cmod)))
+         (ufns (xa-air-mod-funcs lmod2))
          ;; imports
          (wasi-imps (xa-be-wasm-wasi-imports wasi))
          (nwi (xa-list-len wasi-imps))
@@ -2636,6 +2652,7 @@
          (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3))
          (segs (nth 0 dl)) (amap (nth 1 dl)) (ffi-base (nth 2 dl)) (ffi-limit (nth 3 dl))
          (mmap-base (nth 4 dl)) (mc4 (nth 5 dl)) (live-seen (nth 6 dl))
+         (_vstubs (xa-be-wasm-verify-live-stubs stub-specs live-seen mc4))
          (thunks (xa-be-wasm-thunk-recs (get mc4 "thunk-ord") mc4 nil))
          (all-recs (xa-append-fast pre-recs thunks))
          (fin (xa-be-wasm-finish-funcs-live all-recs nimp thunk-base live-seen amap mc4 nil nil))

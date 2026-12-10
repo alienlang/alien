@@ -1,0 +1,282 @@
+#!/usr/bin/env alien-run
+;;; Wasm32 string-print specialization, compact u64 formatting, and single-pass runtime shake regression test.
+;;; Covers both well-typed specialization and flow-sensitive ill-typed / negative native parity (d1, d3, d4, loop phi).
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p2b_wasm_diet_speed_test.aln
+
+;; Strip trailing CR/LF characters from a command stdout string.
+(def- p2b-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (p2b-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run a command via sys-exec and return its stdout or fail with stderr.
+(def- p2b-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "p2b_wasm_diet_speed_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover an optional host binary via PATH or $HOME/bin without hardcoded user paths.
+(def- p2b-find-bin ((name str)) -> str !exec
+  (let* ((p (sys-exec (list "sh" "-c" (cat "command -v " name " 2>/dev/null || true")) ""))
+         (s0 (p2b-trim (at p 1))))
+    (if (> (len s0) 0)
+      s0
+      (p2b-trim (at (sys-exec (list "sh" "-c" (cat "[ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\" || true")) "") 1)))))
+
+;; Return `(list raw-bytes gz9-bytes)` for a compiled Wasm artifact.
+(def- p2b-measure-size ((path str)) -> (list i64) !exec
+  (let* ((raw-s (p2b-trim (p2b-exec-ok "wc-raw" (list "sh" "-c" (cat "wc -c < \"" path "\" | tr -d ' '")))))
+         (gz-s (p2b-trim (p2b-exec-ok "gzip-9" (list "sh" "-c" (cat "gzip -9 -c \"" path "\" | wc -c | tr -d ' '"))))))
+    (list (int raw-s) (int gz-s))))
+
+;; Assert raw and gzip-9 byte ceilings and print a concise pass line.
+(def- p2b-check-size ((label str) (path str) (max-raw i64) (max-gz i64)) -> i64 (!io !exec)
+  (let* ((sz (p2b-measure-size path))
+         (raw (at sz 0))
+         (gz (at sz 1)))
+    (if (> raw max-raw)
+      (error (cat label ": raw " (str raw) " B exceeds ceiling " (str max-raw) " B")))
+    (if (> gz max-gz)
+      (error (cat label ": gz9 " (str gz) " B exceeds ceiling " (str max-gz) " B")))
+    (print (cat "[PASS] size " label ": raw=" (str raw) " B (<= " (str max-raw) "), gz9=" (str gz) " B (<= " (str max-gz) ")"))
+    0))
+
+;; Source covering typed string params, multi-arg string print, branch-joined strings, 0-arg print, print-err, and tail print.
+(def- p2b-str-print-src () -> str
+  (cat "(def greet ((s str)) !io (print s) 0)\n"
+       "(def two ((a str) (b str)) !io (print a b) 0)\n"
+       "(def pick ((c i64)) !io (let ((m (if (= c 0) \"zero\" \"nonzero\"))) (print m)) 0)\n"
+       "(def tailp () !io (print \"tail-one\" \"tail-two\"))\n"
+       "(def xa-cli-main () !io\n"
+       "  (print \"hi\\n\")\n"
+       "  (greet \"hello-str\")\n"
+       "  (two \"alpha\" \"beta\")\n"
+       "  (pick 0)\n"
+       "  (pick 1)\n"
+       "  (print)\n"
+       "  (print-err \"err-msg\")\n"
+       "  (print (str (+ 1 2)))\n"
+       "  (let ((r (tailp))) (print r))\n"
+       "  0)\n"))
+
+;; Source covering polymorphic print/str across ints, lists, strings, symbols, vectors, dynamic any, and compact u64 boundary values.
+(def- p2b-poly-print-src () -> str
+  (cat "(def dyn ((x any)) !io (print x) 0)\n"
+       "(def xa-cli-main () !io\n"
+       "  (print 42)\n"
+       "  (print '(1 2))\n"
+       "  (print \"ok\")\n"
+       "  (print \"k\" 42)\n"
+       "  (print (str (+ 1 2)))\n"
+       "  (print t nil 'sym #(10 20))\n"
+       "  (dyn 0)\n"
+       "  (dyn -1)\n"
+       "  (dyn 9)\n"
+       "  (dyn 10)\n"
+       "  (dyn 99999999)\n"
+       "  (dyn 4611686018427387903)\n"
+       "  (dyn -4611686018427387904)\n"
+       "  (dyn \"dyn-str\")\n"
+       "  (dyn '(3 4))\n"
+       "  0)\n"))
+
+;; Negative/ill-typed parity sources ensuring guards never leak before their branch target (d1, d3, d4, loop phi, branch join).
+(def- p2b-neg-cases () -> (list (list str))
+  (list
+    (list "d1"
+      (cat "(def- need ((s str)) -> i64 7)\n"
+           "(def f (x) !io (print x) (need x))\n"
+           "(def xa-cli-main () !io (f \"ok\") (f 42) 0)\n"))
+    (list "d1_1000"
+      (cat "(def- need ((s str)) -> i64 7)\n"
+           "(def f (x) !io (print x) (need x))\n"
+           "(def xa-cli-main () !io (f \"ok\") (f 1000) 0)\n"))
+    (list "d1_574"
+      (cat "(def- need ((s str)) -> i64 7)\n"
+           "(def f (x) !io (print x) (need x))\n"
+           "(def xa-cli-main () !io (f \"ok\") (f 574) 0)\n"))
+    (list "d3"
+      (cat "(def- need ((s str)) -> i64 7)\n"
+           "(def f (x) !io (print-err x) (need x))\n"
+           "(def xa-cli-main () !io (f (cons 1 2)) 0)\n"))
+    (list "d4"
+      (cat "(def- need ((s str)) -> str s)\n"
+           "(def f (x) !io (print x) (need x))\n"
+           "(def xa-cli-main () !io\n"
+           "  (let ((secret (cat \"TOP-\" \"SECRET-PASSWORD-123\"))\n"
+           "        (c (cons 1 2))\n"
+           "        (s2 (cat \"API-KEY=\" \"sk_live_abcdef\")))\n"
+           "    (f c) (print secret s2)) 0)\n"))
+    (list "loop_phi"
+      (cat "(def- lp (i x) !io\n"
+           "  (if (< i 3) (progn (print x) (lp (+ i 1) (if (= i 1) 42 \"next\"))) 0))\n"
+           "(def xa-cli-main () !io (lp 0 \"start\"))\n"))
+    (list "loop_phi_guard"
+      (cat "(def- need ((s str)) -> i64 7)\n"
+           "(def- lp (i x) !io\n"
+           "  (if (< i 3) (progn (print x) (need x) (lp (+ i 1) (if (= i 1) 42 \"next\"))) 0))\n"
+           "(def xa-cli-main () !io (lp 0 \"start\"))\n"))
+    (list "branch_join"
+      (cat "(def g (x) !io (if (stringp x) (print x) (print x)) (print x) 0)\n"
+           "(def xa-cli-main () !io (g \"hi\") (g 99) 0)\n"))))
+
+;; JS harness instantiating positive Web/WASI modules and verifying exact output and return codes.
+(def- p2b-js-harness () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const [,, minW, helloWeb, helloWasi, strW, polyW, polyDefaultW, noShakeW, strWant, polyWant, negDir] = process.argv;\n"
+       "async function runWeb(path, impMem) {\n"
+       "  const imports = impMem ? { env: { memory: new WebAssembly.Memory({ initial: 256, maximum: 4096 }) } } : {};\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(path), imports);\n"
+       "  const e = instance.exports;\n"
+       "  let rc = 0;\n"
+       "  try { rc = Number(e.main()); } catch (_err) { rc = 1; }\n"
+       "  const memObj = impMem ? imports.env.memory : e.memory;\n"
+       "  const mem = new Uint8Array(memObj.buffer);\n"
+       "  const out = Buffer.from(mem.subarray(e.alien_out_ptr(), e.alien_out_ptr() + e.alien_out_len())).toString('utf8');\n"
+       "  const err = e.alien_err_ptr ? Buffer.from(mem.subarray(e.alien_err_ptr(), e.alien_err_ptr() + e.alien_err_len())).toString('utf8') : '';\n"
+       "  return { rc, out: out + err };\n"
+       "}\n"
+       "async function runWasi(path) {\n"
+       "  let mem = null;\n"
+       "  const chunks = [];\n"
+       "  let exitCode = 0;\n"
+       "  const wasi = {\n"
+       "    fd_write(fd, iovs, len, nwritten) {\n"
+       "      const dv = new DataView(mem.buffer);\n"
+       "      const u8 = new Uint8Array(mem.buffer);\n"
+       "      let total = 0;\n"
+       "      for (let i = 0; i < len; i++) {\n"
+       "        const p = dv.getUint32(iovs + i * 8, true);\n"
+       "        const n = dv.getUint32(iovs + i * 8 + 4, true);\n"
+       "        if (fd === 1 || fd === 2) chunks.push(Buffer.from(u8.subarray(p, p + n)));\n"
+       "        total += n;\n"
+       "      }\n"
+       "      dv.setUint32(nwritten, total, true);\n"
+       "      return 0;\n"
+       "    },\n"
+       "    fd_read() { return 0; },\n"
+       "    clock_time_get(id, prec, out) { new DataView(mem.buffer).setBigUint64(out, 1000n, true); return 0; },\n"
+       "    proc_exit(code) { exitCode = code; throw Object.assign(new Error('exit'), { wasiExit: true }); }\n"
+       "  };\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(path), { wasi_snapshot_preview1: wasi });\n"
+       "  mem = instance.exports.memory;\n"
+       "  try { instance.exports._start(); } catch (err) { if (!err || !err.wasiExit) throw err; }\n"
+       "  return { rc: exitCode, out: Buffer.concat(chunks).toString('utf8') };\n"
+       "}\n"
+       "const rMin = await runWeb(minW, false); assert.equal(rMin.rc, 0); assert.equal(rMin.out, '');\n"
+       "const rHw = await runWeb(helloWeb, false); assert.equal(rHw.rc, 0); assert.equal(rHw.out, 'hi\\n\\n');\n"
+       "const rWasi = await runWasi(helloWasi); assert.equal(rWasi.rc, 0); assert.equal(rWasi.out, 'hi\\n\\n');\n"
+       "const rStr = await runWeb(strW, false); assert.equal(rStr.rc, 0); assert.equal(rStr.out, fs.readFileSync(strWant, 'utf8'));\n"
+       "const rPoly = await runWeb(polyW, false); assert.equal(rPoly.rc, 0); assert.equal(rPoly.out, fs.readFileSync(polyWant, 'utf8'));\n"
+       "const rPolyDef = await runWeb(polyDefaultW, false); assert.equal(rPolyDef.rc, 0); assert.equal(rPolyDef.out, fs.readFileSync(polyWant, 'utf8'));\n"
+       "const rNs = await runWeb(noShakeW, false); assert.equal(rNs.rc, 0); assert.equal(rNs.out, 'hi\\n\\n');\n"
+       "const negNames = ['d1', 'd1_1000', 'd1_574', 'd3', 'd4', 'loop_phi', 'loop_phi_guard', 'branch_join'];\n"
+       "const cfgs = ['web', 'compact', 'noshake', 'o2', 'wasi', 'impmem'];\n"
+       "for (const nm of negNames) {\n"
+       "  const wantOut = fs.readFileSync(`${negDir}/${nm}.want`, 'utf8');\n"
+       "  const wantRc = Number(fs.readFileSync(`${negDir}/${nm}.rc`, 'utf8').trim());\n"
+       "  for (const cfg of cfgs) {\n"
+       "    const p = `${negDir}/${nm}_${cfg}.wasm`;\n"
+       "    const r = cfg === 'wasi' ? await runWasi(p) : await runWeb(p, cfg === 'impmem');\n"
+       "    assert.equal(r.out, wantOut, `output mismatch on ${nm} (${cfg})`);\n"
+       "    assert.equal(r.rc !== 0, wantRc !== 0, `rc mismatch on ${nm} (${cfg})`);\n"
+       "    if (nm === 'd4') { assert.ok(!r.out.includes('SECRET') && !r.out.includes('API-KEY'), `heap leak on d4 (${cfg})`); }\n"
+       "  }\n"
+       "}\n"
+       "console.log('ok');\n"))
+
+;; Compile one negative/ill-typed case natively and across all 6 Wasm32 configs, writing expected stdout+stderr and rc.
+(def- p2b-build-neg-one ((neg-dir str) (nm str) (src str)) -> i64 (!fs !exec)
+  (let* ((sp (cat neg-dir "/" nm ".aln"))
+         (ep (cat neg-dir "/" nm ".bin"))
+         (_w (write-file sp src))
+         (_ne (p2b-exec-ok (cat "native-" nm) (list "./build/alien" "--file" sp "--out-elf" ep)))
+         (nres (sys-exec (list "sh" "-c" (cat "\"" ep "\" 2>&1")) ""))
+         (nrc (at nres 0))
+         (nout (at nres 1))
+         (bt-i (string-find nout "Backtrace:" 0))
+         (nclean (if (>= bt-i 0) (sub nout 0 bt-i) nout))
+         (_ww (write-file (cat neg-dir "/" nm ".want") nclean))
+         (_wr (write-file (cat neg-dir "/" nm ".rc") (cat (str nrc) "\n")))
+         (_c0 (p2b-exec-ok (cat nm "-web") (list "./build/alien" "--file" sp "--target" "wasm32-web" "--out-obj" (cat neg-dir "/" nm "_web.wasm"))))
+         (_c1 (p2b-exec-ok (cat nm "-compact") (list "./build/alien" "--file" sp "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--out-obj" (cat neg-dir "/" nm "_compact.wasm"))))
+         (_c2 (p2b-exec-ok (cat nm "-noshake") (list "./build/alien" "--file" sp "--target" "wasm32-web" "--no-shake" "--out-obj" (cat neg-dir "/" nm "_noshake.wasm"))))
+         (_c3 (p2b-exec-ok (cat nm "-o2") (list "./build/alien" "--file" sp "--target" "wasm32-web" "-O2" "--out-obj" (cat neg-dir "/" nm "_o2.wasm"))))
+         (_c4 (p2b-exec-ok (cat nm "-wasi") (list "./build/alien" "--file" sp "--target" "wasm32-wasi" "--out-obj" (cat neg-dir "/" nm "_wasi.wasm"))))
+         (_c5 (p2b-exec-ok (cat nm "-impmem") (list "./build/alien" "--file" sp "--target" "wasm32-web" "--wasm-import-memory" "--out-obj" (cat neg-dir "/" nm "_impmem.wasm")))))
+    0))
+
+;; Build all negative/ill-typed parity cases in `cases` under `neg-dir`.
+(def- p2b-build-negs ((neg-dir str) (cases (list (list str)))) -> i64 (!fs !exec)
+  (if (null cases)
+    0
+    (let ((c (car cases)))
+      (p2b-build-neg-one neg-dir (at c 0) (at c 1))
+      (p2b-build-negs neg-dir (cdr cases)))))
+
+;; Run the Wasm parity harness on one engine (`node` or `bun`), printing `[SKIP]` if absent.
+(def- p2b-run-engine ((name str) (args (list str))) -> i64 (!io !exec)
+  (let ((bin (p2b-find-bin name)))
+    (if (= (len bin) 0)
+      (progn (print (cat "[SKIP] p2b-wasm-diet-speed (" name "): " name " not found")) 0)
+      (let ((out (p2b-trim (p2b-exec-ok (cat "run-" name) (cons bin args)))))
+        (if (equal out "ok")
+          (progn (print (cat "[PASS] " name ": positive + 8x6 ill-typed/flow-sensitive negative parity")) 0)
+          (error (cat "p2b_wasm_diet_speed_test: " name " unexpected output: " out)))))))
+
+;; Compile all Wasm32 fixtures, enforce strict size ceilings, verify x86-64 parity on Node and Bun, and clean up.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (p2b-trim (p2b-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p2b-wasm.XXXXXX"))))
+         (neg-dir (cat dir "/neg"))
+         (_mk (p2b-exec-ok "mkdir-neg" (list "mkdir" "-p" neg-dir)))
+         (min-s (cat dir "/min.aln"))
+         (hello-s (cat dir "/hello.aln"))
+         (str-s (cat dir "/str_print.aln"))
+         (poly-s (cat dir "/poly_print.aln"))
+         (min-w (cat dir "/min.wasm"))
+         (hello-web (cat dir "/hello_web.wasm"))
+         (hello-wasi (cat dir "/hello_wasi.wasm"))
+         (str-w (cat dir "/str_print.wasm"))
+         (poly-w (cat dir "/poly_print.wasm"))
+         (poly-def-w (cat dir "/poly_print_def.wasm"))
+         (no-shake-w (cat dir "/hello_noshake.wasm"))
+         (str-bin (cat dir "/str_print.bin"))
+         (poly-bin (cat dir "/poly_print.bin"))
+         (str-want (cat dir "/str_want.txt"))
+         (poly-want (cat dir "/poly_want.txt"))
+         (js (cat dir "/check.mjs"))
+         (_w0 (write-file min-s "(def main () 0)\n"))
+         (_w1 (write-file hello-s "(def main () !io (print \"hi\\n\") 0)\n"))
+         (_w2 (write-file str-s (p2b-str-print-src)))
+         (_w3 (write-file poly-s (p2b-poly-print-src)))
+         (_w4 (write-file js (p2b-js-harness)))
+         (_b0 (p2b-exec-ok "build-min" (list "./build/alien" "--file" min-s "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--out-obj" min-w)))
+         (_b1 (p2b-exec-ok "build-hello-web" (list "./build/alien" "--file" hello-s "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--out-obj" hello-web)))
+         (_b2 (p2b-exec-ok "build-hello-wasi" (list "./build/alien" "--file" hello-s "--target" "wasm32-wasi" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--out-obj" hello-wasi)))
+         (_b3 (p2b-exec-ok "build-str-print" (list "./build/alien" "--file" str-s "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--out-obj" str-w)))
+         (_b4 (p2b-exec-ok "build-poly-compact" (list "./build/alien" "--file" poly-s "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--out-obj" poly-w)))
+         (_b5 (p2b-exec-ok "build-poly-default" (list "./build/alien" "--file" poly-s "--target" "wasm32-web" "--out-obj" poly-def-w)))
+         (_b6 (p2b-exec-ok "build-no-shake" (list "./build/alien" "--file" hello-s "--target" "wasm32-web" "--no-shake" "--out-obj" no-shake-w)))
+         (_n0 (p2b-exec-ok "build-native-str" (list "./build/alien" "--file" str-s "--out-elf" str-bin)))
+         (_n1 (p2b-exec-ok "build-native-poly" (list "./build/alien" "--file" poly-s "--out-elf" poly-bin)))
+         (str-out (p2b-exec-ok "run-native-str" (list "sh" "-c" (cat "\"" str-bin "\" 2>&1"))))
+         (poly-out (p2b-exec-ok "run-native-poly" (list poly-bin)))
+         (_w5 (write-file str-want str-out))
+         (_w6 (write-file poly-want poly-out))
+         (_neg (p2b-build-negs neg-dir (p2b-neg-cases)))
+         (_s0 (p2b-check-size "min.wasm" min-w 3300 1900))
+         (_s1 (p2b-check-size "hello.wasm (web)" hello-web 3800 2200))
+         (_s2 (p2b-check-size "hello_wasi.wasm" hello-wasi 3800 2200))
+         (_s3 (p2b-check-size "poly_print.wasm (compact)" poly-w 48000 24000))
+         (args (list js min-w hello-web hello-wasi str-w poly-w poly-def-w no-shake-w str-want poly-want neg-dir))
+         (_r0 (p2b-run-engine "node" args))
+         (_r1 (p2b-run-engine "bun" args))
+         (_rm (p2b-exec-ok "cleanup" (list "rm" "-rf" dir))))
+    (print "p2b_wasm_diet_speed_test: ALL PASS")
+    0))
