@@ -101,8 +101,11 @@ static void send_env_reply(u64 rtok, u16 op, u16 err, u64 outcome, u64 op_id, u1
     (void)sys2(SYS_MEM_UNMAP, IPC_REP_VA, 1);
 }
 
-static i64 files_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva) {
+/* One Files RPC: returns the reply word with its page and sender generation, the kernel's page-less synthetic
+ * completion word (stale delivery, timeout) as is, or -1 when the send failed. */
+static i64 files_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva, u64 *out_sgen) {
     *out_pva = 0;
+    if (out_sgen) *out_sgen = 0;
     if (sys2(SYS_MEM_ALLOC_PAGES, IPC_TX_VA, 1) != 1) return -1;
     struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT);
     struct cap_ipc_env *env = (struct cap_ipc_env *)(uintptr_t)IPC_TX_VA;
@@ -125,15 +128,146 @@ static i64 files_rpc(u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *out_pva) {
         u32 src_dom = (u32)(rdx >> 32);
         if (rtok == tok && src_dom == DOM_KERNEL) {
             if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
-            return -1;
+            return rep;
         }
         if (rtok != tok || src_dom != DOM_FILES) {
             if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
             continue;
         }
         *out_pva = pva;
+        if (out_sgen) *out_sgen = sgen;
         return rep;
     }
+}
+
+/* The entry Display presents for consent, taken only from a complete, single-epoch picker view. */
+struct picker_pick {
+    u64 epoch, obj_id, obj_ver;
+    u32 meta_epoch, count;
+    u8 cid[32];
+    char label[24];
+};
+
+/* Files generation Display pinned at start (its SYS_DOM_IDENT dependency); 0 if Files is not a dependency. */
+static u64 files_dep_gen(void) {
+    const struct dom_ident_out *id = (const struct dom_ident_out *)(uintptr_t)(SCRATCH_VA + OFF_IDENT);
+    for (u32 i = 0; i < id->dep_count && i < 4; ++i)
+        if (id->deps[i].dep_dom_id == DOM_FILES) return id->deps[i].dep_dom_gen;
+    return 0;
+}
+
+/* Opaque label grammar Files enforces (os-fs-valid-label-p over 1..63 B): printable ASCII without `\`, no leading or
+ * trailing `/`, and no empty, `.` or `..` segment. Display discloses only labels that pass it. */
+static int picker_label_ok(const u8 *l, u32 n) {
+    if (n < 1 || n > 63 || l[0] == '/' || l[n - 1] == '/') return 0;
+    u32 seg = 0;
+    for (u32 i = 0; i <= n; ++i) {
+        if (i == n || l[i] == '/') {
+            u32 sl = i - seg;
+            if (sl == 0 || (sl == 1 && l[seg] == '.') || (sl == 2 && l[seg] == '.' && l[seg + 1] == '.')) return 0;
+            seg = i + 1;
+        } else if (l[i] < 32 || l[i] > 126 || l[i] == '\\') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Validates one 24 B picker page in full before any entry is used, against the Files generation Display pinned as
+ * its dependency (a missing pin refuses every page): reply word (reply bit, opcode, echoed tag), Files envelope
+ * (magic, version, opcode, no error, zero flags / reserved / handle words, clean outcome, zero diagnostic words, the
+ * echoed `op_id`, sender and pinned generation), exact payload length with an all-zero page tail, zero reserved
+ * word, entries strictly ascending above `after` with zero reserved fields, class <= 3 and valid 1..63 B labels, and
+ * a cursor that equals the last emitted ID (and advances) when more pages remain. Returns the entry count or -1. */
+static i64 picker_page_ok(i64 rep, u64 pva, u64 sgen, u64 op_id, u64 after, u64 *next) {
+    u32 plen = (u32)(((u64)rep >> 32) & 0xffffu);
+    const struct cap_ipc_env *env = (const struct cap_ipc_env *)(uintptr_t)pva;
+    u64 fg = files_dep_gen();
+    if (fg == 0 || ((u64)rep & IPC_MSG_IS_REPLY) == 0 || (u16)(rep & 0xffff) != OP_FS_PICKER_LIST ||
+        (((u64)rep >> 48) & 0x3fffull) != (op_id & 0x3fffull) || plen < 24u || plen > 4024u ||
+        env->magic != CAP_IPC_MAGIC_LE || env->version != 1 || env->opcode != OP_FS_PICKER_LIST || env->err_code != 0 ||
+        env->flags != 0 || env->reserved2 != 0 || env->cap32_handle != 0 || env->arg0 != OUTCOME_CLEAN_NONE ||
+        env->arg1 != 0 || env->arg2 != 0 || env->arg3 != op_id || env->src_dom_id != DOM_FILES ||
+        env->src_dom_gen != fg || sgen != fg)
+        return -1;
+    const u8 *pg = (const u8 *)(uintptr_t)pva;
+    for (u32 k = 72u + plen; k < 4096u; ++k)
+        if (pg[k] != 0) return -1; /* nothing beyond the declared payload */
+    const u8 *pl = pg + 72;
+    u32 cnt = u_g32(pl, 16);
+    *next = u_g64(pl, 8);
+    if (u_g32(pl, 20) != 0) return -1;
+    u64 last = after;
+    u32 off = 24;
+    for (u32 i = 0; i < cnt; ++i) {
+        if (off + 68u > plen) return -1;
+        u64 oid = u_g64(pl, off);
+        u16 ll = u_g16(pl, off + 32);
+        if (oid <= last || u_g32(pl, off + 24) > 3u || u_g16(pl, off + 34) != 0 || ll < 1 || ll > 63 ||
+            off + 68u + ll > plen || !picker_label_ok(pl + off + 68u, ll))
+            return -1;
+        last = oid;
+        off += 68u + ll;
+    }
+    if (off != plen || (*next != 0 && (cnt == 0 || *next != last || *next <= after))) return -1;
+    return (i64)cnt;
+}
+
+/* Walks every 24 B OP_FS_PICKER_LIST page under one stable even Space-2 epoch. A malformed page, a stale page or an
+ * epoch change discards the whole partial view and restarts (bounded); consent is authorized only from a complete,
+ * fully validated view. Returns CAP_ERR_OK with the first (lowest obj_id) entry, or the refusal code. */
+static u16 picker_walk(u64 op_id, struct picker_pick *pk) {
+    for (u32 attempt = 0; attempt < 3u; ++attempt) {
+        u64 after = 0, epoch = 0;
+        u32 total = 0;
+        u16 err = CAP_ERR_OK;
+        u_memset(pk, 0, sizeof *pk);
+        for (u32 page = 0; page < 8u; ++page) {
+            u8 req[24];
+            u_p64(req, 0, 2ull);
+            u_p64(req, 8, after);
+            u_p64(req, 16, epoch);
+            u64 pva = 0, sgen = 0, next = 0;
+            u64 pid = op_id + attempt * 8u + page;
+            i64 rep = files_rpc(OP_FS_PICKER_LIST, req, 24u, pid, &pva, &sgen);
+            err = rep >= 0 ? (u16)((rep >> 16) & 0xffffu) : CAP_ERR_DEV_TIMEOUT;
+            if (rep < 0 || !pva || err != 0) {
+                if (pva) (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                if (err == 0) err = CAP_ERR_STATE;
+                break;
+            }
+            i64 cnt = picker_page_ok(rep, pva, sgen, pid, after, &next);
+            const u8 *ppl = (const u8 *)(uintptr_t)(pva + 72);
+            u64 ep = u_g64(ppl, 0);
+            if (page == 0) epoch = ep;
+            if (cnt < 0 || ep != epoch || (ep & 1ull) != 0) {
+                (void)sys2(SYS_MEM_UNMAP, pva, 1);
+                err = CAP_ERR_STALE;
+                break;
+            }
+            if (total == 0 && cnt > 0) {
+                pk->obj_id = u_g64(ppl, 24);
+                pk->obj_ver = u_g64(ppl, 32);
+                pk->meta_epoch = u_g32(ppl, 52);
+                u16 ll = u_g16(ppl, 56);
+                u_memcpy(pk->cid, ppl + 60, 32);
+                u16 cl = ll < 23u ? ll : 23u;
+                u_memcpy(pk->label, ppl + 92, cl);
+                pk->label[cl] = 0;
+            }
+            total += (u32)cnt;
+            (void)sys2(SYS_MEM_UNMAP, pva, 1);
+            if (next == 0) {
+                if (total == 0) return CAP_ERR_ENOENT;
+                pk->epoch = epoch;
+                pk->count = total;
+                return CAP_ERR_OK;
+            }
+            after = next;
+        }
+        if (err != CAP_ERR_STALE) return err == CAP_ERR_OK ? CAP_ERR_LIMIT : err;
+    }
+    return CAP_ERR_STALE;
 }
 
 /* Compact embedded 5x7 ASCII bitmap font (row-major 5-bit rows) for frozen overlay disclosure. */
@@ -284,37 +418,21 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     }
     clear_gesture_state();
 
-    /* 1. Query Space 2 metadata via OP_FS_PICKER_LIST (zero photo bytes). */
-    u8 p_req[8];
-    u_p64(p_req, 0, 2ull);
-    u64 prep_va = 0;
-    i64 prep = files_rpc(OP_FS_PICKER_LIST, p_req, 8u, op_id + 1000ull, &prep_va);
-    if (prep < 0 || !prep_va || ((prep >> 16) & 0xffffu) != 0) {
-        u16 perr = prep >= 0 ? (u16)((prep >> 16) & 0xffffu) : CAP_ERR_DEV_TIMEOUT;
-        if (prep_va) (void)sys2(SYS_MEM_UNMAP, prep_va, 1);
-        send_env_reply(rtok, OP_UI_CONSENT_REQ, perr ? perr : CAP_ERR_STATE, OUTCOME_CLEAN_NONE, op_id, 0, 0);
+    /* 1. Walk the complete Space-2 metadata view via the 24 B paginated OP_FS_PICKER_LIST (zero photo bytes). */
+    struct picker_pick pk;
+    u16 perr = picker_walk(op_id + 1000ull, &pk);
+    if (perr != CAP_ERR_OK) {
+        send_env_reply(rtok, OP_UI_CONSENT_REQ, perr, OUTCOME_CLEAN_NONE, op_id, 0, 0);
         return;
     }
-    const u8 *ppl = (const u8 *)(uintptr_t)(prep_va + 72);
-    u64 picker_space_epoch = u_g64(ppl, 0);
-    u32 cnt = u_g32(ppl, 8);
-    if (cnt == 0u) {
-        (void)sys2(SYS_MEM_UNMAP, prep_va, 1);
-        send_env_reply(rtok, OP_UI_CONSENT_REQ, CAP_ERR_ENOENT, OUTCOME_CLEAN_NONE, op_id, 0, 0);
-        return;
-    }
-    u64 obj_id = u_g64(ppl, 16);
-    u64 obj_ver = u_g64(ppl, 24);
-    u32 obj_meta_epoch = u_g32(ppl, 44);
-    u16 lbl_len = u_g16(ppl, 48);
+    u64 picker_space_epoch = pk.epoch;
+    u64 obj_id = pk.obj_id;
+    u64 obj_ver = pk.obj_ver;
+    u32 obj_meta_epoch = pk.meta_epoch;
     u8 photo_cid[32];
-    u_memcpy(photo_cid, ppl + 52, 32);
+    u_memcpy(photo_cid, pk.cid, 32);
     char label[24];
-    u_memset(label, 0, sizeof label);
-    u16 copy_lbl = lbl_len < 23u ? lbl_len : 23u;
-    if (copy_lbl > 0) u_memcpy(label, ppl + 84, copy_lbl);
-    label[copy_lbl] = 0;
-    (void)sys2(SYS_MEM_UNMAP, prep_va, 1);
+    u_memcpy(label, pk.label, sizeof label);
 
     /* 2. Snapshot live egress policy under PermitLock. */
     struct egress_snapshot *eg = (struct egress_snapshot *)(uintptr_t)(SCRATCH_VA + OFF_EGRESS);
@@ -462,7 +580,7 @@ static void handle_consent_req(u64 rtok, u32 src_dom, u64 sgen, const u8 *pl, u1
     u_memcpy(nreq.photo_cid, photo_cid, 32);
 
     u64 nrep_va = 0;
-    i64 nrep = files_rpc(OP_UI_CONSENT_TICKET_NOTIFY, (const u8 *)&nreq, sizeof nreq, op_id + 2000ull, &nrep_va);
+    i64 nrep = files_rpc(OP_UI_CONSENT_TICKET_NOTIFY, (const u8 *)&nreq, sizeof nreq, op_id + 2000ull, &nrep_va, 0);
     if (nrep < 0 || !nrep_va || ((nrep >> 16) & 0xffffu) != 0) {
         u16 nerr = nrep >= 0 ? (u16)((nrep >> 16) & 0xffffu) : CAP_ERR_DEV_TIMEOUT;
         if (nrep_va) (void)sys2(SYS_MEM_UNMAP, nrep_va, 1);
