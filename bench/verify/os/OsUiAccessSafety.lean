@@ -1110,22 +1110,37 @@ theorem U15_r7_deny (dev_auth in_strip secure_mode in_decor grab_match grab_live
     (h_dev_auth : inFix61 dev_auth) (h_in_strip : inFix61 in_strip) (h_secure_mode : inFix61 secure_mode) (h_in_decor : inFix61 in_decor) (h_grab_match : inFix61 grab_match) (h_grab_live : inFix61 grab_live) (h_hit_found : inFix61 hit_found) (h_hit_input_ok : inFix61 hit_input_ok) (h_hit_stable : inFix61 hit_stable) (h_hit_is_tcb : inFix61 hit_is_tcb)
     (hbad : ¬((dev_auth = 0 ∨ dev_auth = 1) ∧ (in_strip = 0 ∨ in_strip = 1) ∧ (secure_mode = 0 ∨ secure_mode = 1) ∧ (in_decor = 0 ∨ in_decor = 1) ∧ (grab_match = 0 ∨ grab_match = 1) ∧ (grab_live = 0 ∨ grab_live = 1) ∧ (hit_found = 0 ∨ hit_found = 1) ∧ (hit_input_ok = 0 ∨ hit_input_ok = 1) ∧ (hit_stable = 0 ∨ hit_stable = 1) ∧ (hit_is_tcb = 0 ∨ hit_is_tcb = 1))) :
     os_ui_access_os_ui_ptr_route_core_typed dev_auth in_strip secure_mode in_decor grab_match grab_live hit_found hit_input_ok hit_stable hit_is_tcb = 0 := by
-  simp only [os_ui_access_os_ui_ptr_route_core_typed, os_ui_access_os_ui_ptr_flags_p_typed, dite_eq_ite]
-  simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_valid_id_p_typed, os_ui_access_os_ui_valid_ts_p_typed, os_ui_access_os_ui_lease_ok_typed, os_ui_access_os_ui_lifecycle_ok_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_ptr_flags_p_typed,
-    Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30, ite_true, ite_false, dite_true, dite_false, Bool.not_true, Bool.not_false,
-    aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_in_strip, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_in_decor, aFxWrap_of_inFix61 h_grab_match, aFxWrap_of_inFix61 h_grab_live, aFxWrap_of_inFix61 h_hit_found, aFxWrap_of_inFix61 h_hit_input_ok, aFxWrap_of_inFix61 h_hit_stable, aFxWrap_of_inFix61 h_hit_is_tcb]
-  omega
+  cases hf : os_ui_access_os_ui_ptr_flags_p_typed dev_auth in_strip secure_mode in_decor grab_match grab_live hit_found hit_input_ok hit_stable hit_is_tcb
+  · simp [os_ui_access_os_ui_ptr_route_core_typed, hf]
+  · simp only [os_ui_access_os_ui_ptr_flags_p_typed, os_ui_access_os_ui_flag_p_typed,
+      Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w0, w1,
+      aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_in_strip, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_in_decor, aFxWrap_of_inFix61 h_grab_match, aFxWrap_of_inFix61 h_grab_live, aFxWrap_of_inFix61 h_hit_found, aFxWrap_of_inFix61 h_hit_input_ok, aFxWrap_of_inFix61 h_hit_stable, aFxWrap_of_inFix61 h_hit_is_tcb] at hf
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩ := hf
+    exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩ hbad
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r8_deny (dev_auth lock_bootstrap is_sak secure_mode focus_live focus_key_ok focus_shown label_ok ev_lag_us : Int)
     (h_dev_auth : inFix61 dev_auth) (h_lock_bootstrap : inFix61 lock_bootstrap) (h_is_sak : inFix61 is_sak) (h_secure_mode : inFix61 secure_mode) (h_focus_live : inFix61 focus_live) (h_focus_key_ok : inFix61 focus_key_ok) (h_focus_shown : inFix61 focus_shown) (h_label_ok : inFix61 label_ok) (h_ev_lag_us : inFix61 ev_lag_us)
     (hbad : ¬((dev_auth = 0 ∨ dev_auth = 1) ∧ (lock_bootstrap = 0 ∨ lock_bootstrap = 1) ∧ (is_sak = 0 ∨ is_sak = 1) ∧ (secure_mode = 0 ∨ secure_mode = 1) ∧ (focus_live = 0 ∨ focus_live = 1) ∧ (focus_key_ok = 0 ∨ focus_key_ok = 1) ∧ (focus_shown = 0 ∨ focus_shown = 1) ∧ (label_ok = 0 ∨ label_ok = 1) ∧ 0 ≤ ev_lag_us ∧ ev_lag_us ≤ 4503599627370495)) :
     os_ui_access_os_ui_key_route_core_typed dev_auth lock_bootstrap is_sak secure_mode focus_live focus_key_ok focus_shown label_ok ev_lag_us = 0 := by
-  simp only [os_ui_access_os_ui_key_route_core_typed, dite_eq_ite]
-  simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_valid_id_p_typed, os_ui_access_os_ui_valid_ts_p_typed, os_ui_access_os_ui_lease_ok_typed, os_ui_access_os_ui_lifecycle_ok_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_ptr_flags_p_typed,
-    Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30, ite_true, ite_false, dite_true, dite_false, Bool.not_true, Bool.not_false,
-    aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_lock_bootstrap, aFxWrap_of_inFix61 h_is_sak, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_focus_live, aFxWrap_of_inFix61 h_focus_key_ok, aFxWrap_of_inFix61 h_focus_shown, aFxWrap_of_inFix61 h_label_ok, aFxWrap_of_inFix61 h_ev_lag_us]
-  omega
+  have hnot : (os_ui_access_os_ui_flag_p_typed dev_auth && os_ui_access_os_ui_flag_p_typed lock_bootstrap &&
+      os_ui_access_os_ui_flag_p_typed is_sak && os_ui_access_os_ui_flag_p_typed secure_mode &&
+      os_ui_access_os_ui_flag_p_typed focus_live && os_ui_access_os_ui_flag_p_typed focus_key_ok &&
+      os_ui_access_os_ui_flag_p_typed focus_shown && os_ui_access_os_ui_flag_p_typed label_ok &&
+      os_ui_access_os_ui_valid_ts_p_typed ev_lag_us) = false := by
+    cases hf : (os_ui_access_os_ui_flag_p_typed dev_auth && os_ui_access_os_ui_flag_p_typed lock_bootstrap &&
+        os_ui_access_os_ui_flag_p_typed is_sak && os_ui_access_os_ui_flag_p_typed secure_mode &&
+        os_ui_access_os_ui_flag_p_typed focus_live && os_ui_access_os_ui_flag_p_typed focus_key_ok &&
+        os_ui_access_os_ui_flag_p_typed focus_shown && os_ui_access_os_ui_flag_p_typed label_ok &&
+        os_ui_access_os_ui_valid_ts_p_typed ev_lag_us)
+    · rfl
+    · simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_valid_ts_p_typed,
+        Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, w0, w1, wmax,
+        aFxWrap_of_inFix61 h_dev_auth, aFxWrap_of_inFix61 h_lock_bootstrap, aFxWrap_of_inFix61 h_is_sak, aFxWrap_of_inFix61 h_secure_mode, aFxWrap_of_inFix61 h_focus_live, aFxWrap_of_inFix61 h_focus_key_ok, aFxWrap_of_inFix61 h_focus_shown, aFxWrap_of_inFix61 h_label_ok, aFxWrap_of_inFix61 h_ev_lag_us] at hf
+      obtain ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, ⟨h9a, h9b⟩⟩ := hf
+      exact absurd ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9a, h9b⟩ hbad
+  unfold os_ui_access_os_ui_key_route_core_typed
+  simp [hnot]
 
 set_option maxHeartbeats 4000000 in
 theorem U15_r13_deny (caller_dom owner_dom req_dom kind state decision req_live req_gen live_req_gen req_boot live_boot owner_gen live_owner_gen req_win_live obj_id bound_match eligible now_ms deadline_ms confirm_ms owner_limit_ms page_visible framed_ro quarantined : Int)
