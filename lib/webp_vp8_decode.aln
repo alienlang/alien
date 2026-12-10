@@ -367,13 +367,13 @@
              (decode-bmode-tree-reg! s p0st bm-probs bm-tree pbase nxt norm256 p1 end v1 r1 bi1 ef1)))))))
 
   ;; Unrolled 9-node kBModes tree leaf for nodes 3..8 assuming bits >= 21 (refills 32b at node 8 if needed).
-  (def- decode-bmode-hi! ((s str) (p0st !i64-vec) (bm-probs u8-vec) (pbase i64) (norm256 u8-vec)
+  (def- decode-bmode-hi! ((s str) (p0st !i64-vec) (bm-probs u8-vec) (bm-tree i64-vec) (pbase i64) (norm256 u8-vec)
                           (pos i64) (end i64) (val i64) (rng i64) (bits i64)) -> !i64-vec
     (if (fx< bits 21)
       (if (fx<= (fx+ pos 4) end)
-        (decode-bmode-hi! s p0st bm-probs pbase norm256 (fx+ pos 4) end
+        (decode-bmode-hi! s p0st bm-probs bm-tree pbase norm256 (fx+ pos 4) end
                           (fxor (fxshl val 32) (bytes-u32be-at s pos)) rng (fx+ bits 32))
-        (decode-bmode-tree-reg! s p0st bm-probs (tbl/vp8-b-mode-tree) pbase 3 norm256 pos end val rng bits 0))
+        (decode-bmode-tree-reg! s p0st bm-probs bm-tree pbase 3 norm256 pos end val rng bits 0))
       (if-bool-bit-nr! v3 r3 bi3 val rng bits (u8-vec-ref bm-probs (fx+ pbase 3)) norm256
         (if-bool-bit-nr! v4 r4 bi4 v3 r3 bi3 (u8-vec-ref bm-probs (fx+ pbase 4)) norm256
           (store-bool-st! p0st pos v4 r4 bi4 0 3)
@@ -401,14 +401,14 @@
 
   ;; Decodes all 16 4x4 subblock modes for one I4x4 MB in a single register-resident loop (zero per-subblock spills).
   ;; top-dst packs top-off | (dst-off << 16).
-  (def- decode-bmodes-fast! ((s str) (p0st !i64-vec) (bm-probs u8-vec) (norm256 u8-vec)
+  (def- decode-bmodes-fast! ((s str) (p0st !i64-vec) (bm-probs u8-vec) (bm-tree i64-vec) (norm256 u8-vec)
                              (top-dst i64) (bi i64) (left-m i64)
                              (pos i64) (end i64) (val i64) (rng i64) (bits i64)) -> !i64-vec
     (cond
       ((fx>= bi 16) (store-bool-st! p0st pos val rng bits 0 0))
       ((fx< bits 21)
        (if (fx<= (fx+ pos 4) end)
-         (decode-bmodes-fast! s p0st bm-probs norm256 top-dst bi left-m
+         (decode-bmodes-fast! s p0st bm-probs bm-tree norm256 top-dst bi left-m
                               (fx+ pos 4) end (fxor (fxshl val 32) (bytes-u32be-at s pos)) rng (fx+ bits 32))
          (let* ((sub-y (fxshr bi 2))
                 (sub-x (fxand bi 3))
@@ -417,7 +417,7 @@
                 (tm (i64-vec-ref p0st (fx+ top-off sub-x)))
                 (lm (if (fx= sub-x 0) (i64-vec-ref p0st (fx+ 7 sub-y)) left-m))
                 (pbase (fx* (fx+ (fx* tm 10) lm) 9))
-                ((s1 !i64-vec) (decode-bmode-tree-reg! s p0st bm-probs (tbl/vp8-b-mode-tree) pbase 0 norm256
+                ((s1 !i64-vec) (decode-bmode-tree-reg! s p0st bm-probs bm-tree pbase 0 norm256
                                                        pos end val rng bits 0))
                 (m (i64-vec-ref s1 6))
                 ((s2 !i64-vec) (i64-vec-set (i64-vec-set s1 (fx+ top-off sub-x) m) (fx+ dst-off bi) m))
@@ -426,7 +426,7 @@
              s3
              (let ((p2 (i64-vec-ref s3 0)) (v2 (i64-vec-ref s3 2))
                    (r2 (i64-vec-ref s3 3)) (bi2 (i64-vec-ref s3 4)))
-               (decode-bmodes-fast! s s3 bm-probs norm256 top-dst (fx+ bi 1) m p2 end v2 r2 bi2))))))
+               (decode-bmodes-fast! s s3 bm-probs bm-tree norm256 top-dst (fx+ bi 1) m p2 end v2 r2 bi2))))))
       (t
        (let* ((sub-y (fxshr bi 2))
               (sub-x (fxand bi 3))
@@ -438,16 +438,16 @@
          (if-bool-bit-nr! v0 r0 bi0 val rng bits (u8-vec-ref bm-probs pbase) norm256
            (let* (((s1 !i64-vec) (i64-vec-set (i64-vec-set p0st (fx+ top-off sub-x) 0) (fx+ dst-off bi) 0))
                   ((s2 !i64-vec) (if (fx= sub-x 3) (i64-vec-set s1 (fx+ 7 sub-y) 0) s1)))
-             (decode-bmodes-fast! s s2 bm-probs norm256 top-dst (fx+ bi 1) 0 pos end v0 r0 bi0))
+             (decode-bmodes-fast! s s2 bm-probs bm-tree norm256 top-dst (fx+ bi 1) 0 pos end v0 r0 bi0))
            (if-bool-bit-nr! v1 r1 bi1 v0 r0 bi0 (u8-vec-ref bm-probs (fx+ pbase 1)) norm256
              (let* (((s1 !i64-vec) (i64-vec-set (i64-vec-set p0st (fx+ top-off sub-x) 1) (fx+ dst-off bi) 1))
                     ((s2 !i64-vec) (if (fx= sub-x 3) (i64-vec-set s1 (fx+ 7 sub-y) 1) s1)))
-               (decode-bmodes-fast! s s2 bm-probs norm256 top-dst (fx+ bi 1) 1 pos end v1 r1 bi1))
+               (decode-bmodes-fast! s s2 bm-probs bm-tree norm256 top-dst (fx+ bi 1) 1 pos end v1 r1 bi1))
              (if-bool-bit-nr! v2 r2 bi2 v1 r1 bi1 (u8-vec-ref bm-probs (fx+ pbase 2)) norm256
                (let* (((s1 !i64-vec) (i64-vec-set (i64-vec-set p0st (fx+ top-off sub-x) 2) (fx+ dst-off bi) 2))
                       ((s2 !i64-vec) (if (fx= sub-x 3) (i64-vec-set s1 (fx+ 7 sub-y) 2) s1)))
-                 (decode-bmodes-fast! s s2 bm-probs norm256 top-dst (fx+ bi 1) 2 pos end v2 r2 bi2))
-               (let* (((s1 !i64-vec) (decode-bmode-hi! s p0st bm-probs pbase norm256 pos end v2 r2 bi2))
+                 (decode-bmodes-fast! s s2 bm-probs bm-tree norm256 top-dst (fx+ bi 1) 2 pos end v2 r2 bi2))
+               (let* (((s1 !i64-vec) (decode-bmode-hi! s p0st bm-probs bm-tree pbase norm256 pos end v2 r2 bi2))
                       (m (i64-vec-ref s1 6))
                       ((s2 !i64-vec) (i64-vec-set (i64-vec-set s1 (fx+ top-off sub-x) m) (fx+ dst-off bi) m))
                       ((s3 !i64-vec) (if (fx= sub-x 3) (i64-vec-set s2 (fx+ 7 sub-y) m) s2)))
@@ -455,7 +455,7 @@
                    s3
                    (let ((p2 (i64-vec-ref s3 0)) (v2 (i64-vec-ref s3 2))
                          (r2 (i64-vec-ref s3 3)) (bi2 (i64-vec-ref s3 4)))
-                     (decode-bmodes-fast! s s3 bm-probs norm256 top-dst (fx+ bi 1) m p2 end v2 r2 bi2)))))))))))
+                     (decode-bmodes-fast! s s3 bm-probs bm-tree norm256 top-dst (fx+ bi 1) m p2 end v2 r2 bi2)))))))))))
 
   ;; Decodes all 4x4 subblock modes for one B_PRED macroblock in p0st.
   (def- decode-bmodes-mb! ((s str) (p0st !i64-vec) (t0 Vp8Tables) (top-off i64)
@@ -465,7 +465,7 @@
       (let ((bp (i64-vec-ref p0st 0)) (be (i64-vec-ref p0st 1))
             (bv (i64-vec-ref p0st 2)) (br (i64-vec-ref p0st 3))
             (bb (i64-vec-ref p0st 4)))
-        (decode-bmodes-fast! s p0st (vp8tables-bm-probs t0) (vp8tables-norm256 t0)
+        (decode-bmodes-fast! s p0st (vp8tables-bm-probs t0) (vp8tables-bm-tree t0) (vp8tables-norm256 t0)
                              (fxor top-off (fxshl dst-off 16)) 0 0 bp be bv br bb))))
 
   ;; Decodes segment id from Partition 0 into p0st[6].
@@ -551,7 +551,7 @@
               (top-off (fx+ 11 (fxshl mb-x 2))))
          (if-bool-bit-nr! v1 r1 bi1 val rng bits 145 norm256
            (let* (((s2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set p0st off 0) (fx+ off 1) 0) (fx+ off 2) 1))
-                  ((s3 !i64-vec) (decode-bmodes-fast! s s2 (vp8tables-bm-probs t0) norm256
+                  ((s3 !i64-vec) (decode-bmodes-fast! s s2 (vp8tables-bm-probs t0) (vp8tables-bm-tree t0) norm256
                                                       (fxor top-off (fxshl (fx+ off 4) 16)) 0 0 pos end v1 r1 bi1)))
              (if (not (fx= (i64-vec-ref s3 5) 0))
                s3
