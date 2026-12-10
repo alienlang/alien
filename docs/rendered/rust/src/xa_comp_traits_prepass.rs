@@ -2095,6 +2095,14 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                     (nm == "ffi-read-u8") ||
                     (nm == "ffi-state-get") ||
                     (nm == "ffi-state-set") ||
+                    (nm == "ffi-handle-new") ||
+                    (nm == "ffi-handle-get") ||
+                    (nm == "ffi-handle-set") ||
+                    (nm == "ffi-handle-take") ||
+                    (nm == "ffi-handle-put") ||
+                    (nm == "ffi-handle-poison") ||
+                    (nm == "ffi-handle-free") ||
+                    (nm == "ffi-handle-valid-p") ||
                     (nm == "ffi-secret-alloc") ||
                     (nm == "ffi-zeroize!") ||
                     (nm == "ffi-write-u8") ||

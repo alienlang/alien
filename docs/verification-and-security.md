@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **125** Lean 4 proof files prove **8,204 public / 10,018 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **125** Lean 4 proof files prove **8,208 public / 10,028 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -564,9 +564,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienDB Mobile Safety & Convergence:**
   - **Directory / Files:** [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
   - **Files:** 1
-  - **Public Theorems:** 27
-  - **Total Theorems:** 121
-  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; Init-only executable model proofs for obligations P1-P6: whole-row cell/row-granularity LWW join semilattice, local ops/migrations & schema-validated visibility, multi-table sync-message monotonicity & DB validity, executable bounded Merkle reconciliation pass with `children`/`keys`/`tooMany` fallback/`transfer`/`pause`/`resume`, whole-pass well-founded `passRankLt`, duplicate-free accepted prefix-request cost bound (`<= 17 * d` expanded + `<= 17 * d` `tooMany` = `<= 34 * d` total accepted prefix requests), first-transfer progress & multi-replica set-equality convergence, HLC monotonicity/invalid-stamp rejection/unconditional lenient ceiling/recovery, byte-driven read-tracing decoders matching shipped `ADML`/`ADMS`/`ADMN`/`ADMQ`-`ADMR` (exact depth 1..8)/`ADMC` v1 (full request/response item & row bodies) wire layouts with salted frame & CRC32C oracle bridges, and two-slot manifest Invariant-M engine transitions with non-sticky §6.8 read-only/low-storage gating, 12-log operational / 16-log ADMN limits, `activeLogSeq`-preserving checkpoints, `opSyncManifest` durability barrier before S6 deletion, torn-manifest recovery proofs & exact crash-recovery replay before and after stabilization; 27 `#print axioms`-audited)
+  - **Public Theorems:** 31
+  - **Total Theorems:** 131
+  - **Make Target / Notes:** `make verify-db-mobile` (via `verify-domains`; Init-only executable model proofs for obligations P1-P6: whole-row cell/row-granularity LWW join semilattice, local ops/migrations & schema-validated visibility, multi-table sync-message monotonicity & DB validity, executable bounded Merkle reconciliation pass with `children`/`keys`/`tooMany` fallback/`transfer`/`pause`/`resume`, whole-pass well-founded `passRankLt`, duplicate-free accepted prefix-request cost bound (`<= 17 * d` expanded + `<= 17 * d` `tooMany` = `<= 34 * d` total accepted prefix requests), first-transfer progress & multi-replica set-equality convergence, HLC monotonicity/invalid-stamp rejection/unconditional lenient ceiling/recovery, byte-driven read-tracing decoders matching shipped `ADML`/`ADMS`/`ADMN`/`ADMQ`-`ADMR` (exact depth 1..8)/`ADMC` v1/`ADRS` v2/`ADMF` wire layouts with salted frame, CRC32C oracle bridges, and zero-copy `RowSegView` + `SearchSegView` fail-closed accessor bounds proofs (`p5_row_seg_view_lookup_safe`, `p5_search_seg_view_open_safe`, `p5_search_seg_view_accessors_safe`), and two-slot manifest Invariant-M engine transitions with non-sticky §6.8 read-only/low-storage gating, 12-log operational / 16-log ADMN limits, `activeLogSeq`-preserving checkpoints, `opSyncManifest` durability barrier before S6 deletion, torn-manifest recovery proofs & exact crash-recovery replay before and after stabilization; 31 `#print axioms`-audited)
 - **Mobile Media Geometry & Predictor:**
   - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/) (`MediaExtracted.lean`, `MediaProofs.lean`)
   - **Files:** 2
@@ -660,8 +660,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **125**
-  - **Public Theorems:** **8,204**
-  - **Total Theorems:** **10,018**
+  - **Public Theorems:** **8,208**
+  - **Total Theorems:** **10,028**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

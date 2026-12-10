@@ -235,6 +235,7 @@ func xaAcrRtCoreEnvAndTcCleanup() any {
 			[]any{alSym("call-void"), "rt_acr_scrub_qwords", []any{alSym("+"), alSym("tc"), 63392}, 4},
 			[]any{alSym("call-void"), "rt_acr_scrub_qwords", []any{alSym("+"), alSym("tc"), 65472}, 8},
 			[]any{alSym("call-void"), "rt_acr_scrub_qwords", []any{alSym("+"), alSym("tc"), 69632}, 21},
+			[]any{alSym("call-void"), "rt_acr_scrub_qwords", []any{alSym("+"), alSym("tc"), 72704}, 126},
 			[]any{alSym("call-void"), "rt_acr_scrub_qwords", []any{alSym("+"), alSym("tc"), 122880}, 16},
 		},
 		[]any{
@@ -2099,6 +2100,8 @@ func xaAcrRtCoreTcPoolState() any {
 							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 70040}, 0},
 							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 70056}, 0},
 							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 70064}, 0},
+							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 73696}, 0},
+							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 73704}, 0},
 							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 122904}, 0},
 							[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 122984}, 0},
 						},

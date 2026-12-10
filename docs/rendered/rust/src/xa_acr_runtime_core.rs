@@ -189,6 +189,7 @@ fn xa_acr_rt_core_env_and_tc_cleanup() -> Val {
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 63392], 4],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 65472], 8],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 69632], 21],
+            vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 72704], 126],
             vec![sym("call-void"), "rt_acr_scrub_qwords", vec![sym("+"), sym("tc"), 122880], 16]
         ],
         vec![
@@ -1713,6 +1714,8 @@ fn xa_acr_rt_core_tc_pool_state() -> Val {
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 70040], 0],
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 70056], 0],
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 70064], 0],
+                            vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 73696], 0],
+                            vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 73704], 0],
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 122904], 0],
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 122984], 0]
                         ],

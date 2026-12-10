@@ -1186,6 +1186,22 @@ func xaBuiltinInfoFfi(_ name: Any?) -> Any? {
         return [0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
     } else if name == "ffi-state-set" {
         return [1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
+    } else if name == "ffi-handle-new" {
+        return [1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"]
+    } else if name == "ffi-handle-get" {
+        return [1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"]
+    } else if name == "ffi-handle-set" {
+        return [2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"]
+    } else if name == "ffi-handle-take" {
+        return [1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"]
+    } else if name == "ffi-handle-put" {
+        return [2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"]
+    } else if name == "ffi-handle-poison" {
+        return [1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"]
+    } else if name == "ffi-handle-free" {
+        return [1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
+    } else if name == "ffi-handle-valid-p" {
+        return [1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
     } else if name == "ffi-secret-alloc" {
         return [1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     } else if name == "ffi-zeroize!" {
@@ -3963,6 +3979,10 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
             "strbuf-len",
             "ffi-alloc-buf",
             "ffi-secret-alloc",
+            "ffi-handle-new",
+            "ffi-handle-poison",
+            "ffi-handle-free",
+            "ffi-handle-valid-p",
             "i64-popcnt",
             "i64-ctz",
             "i64-clz"
@@ -4001,7 +4021,9 @@ func xaTypBuiltinRetFix(_ hname: Any?, _ argc: Any?) -> Any? {
                 "ffi-read-u32",
                 "ffi-read-u32-be",
                 "ffi-read-u8",
-                "ffi-zeroize!"
+                "ffi-zeroize!",
+                "ffi-handle-set",
+                "ffi-handle-put"
             ) != nil) {
             return 1
         } else {

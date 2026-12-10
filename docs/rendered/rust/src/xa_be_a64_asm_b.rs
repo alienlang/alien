@@ -2135,7 +2135,10 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                                 ((n == 16) && ((lbl == "rt_dead_thr_head") || (lbl == "rt_dead_thr_lock")))
                             }
                             102 => {
-                                ((n == 17) && (lbl == "rt_ffi_state_root"))
+                                (
+                                    ((n == 17) && (lbl == "rt_ffi_state_root")) ||
+                                    ((n == 22) && (lbl == "rt_ffi_handle_next_gen"))
+                                )
                             }
                             104 => {
                                 match n {

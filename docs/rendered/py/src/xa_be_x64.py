@@ -1046,9 +1046,18 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             al_equal(rt_name, "rt_ffi_alloc_buf") or
             al_equal(rt_name, "rt_ffi_state_set") or
             al_equal(rt_name, "rt_ffi_secret_alloc") or
+            al_equal(rt_name, "rt_ffi_handle_new") or
+            al_equal(rt_name, "rt_ffi_handle_get") or
+            al_equal(rt_name, "rt_ffi_handle_take") or
+            al_equal(rt_name, "rt_ffi_handle_poison") or
+            al_equal(rt_name, "rt_ffi_handle_free") or
+            al_equal(rt_name, "rt_ffi_handle_valid_p") or
             al_equal(rt_name, "rt_ffi_bmi2_probe")):
             return 1
-        elif (al_equal(rt_name, "rt_ffi_free_buf") or al_equal(rt_name, "rt_ffi_zeroize")):
+        elif (al_equal(rt_name, "rt_ffi_free_buf") or
+            al_equal(rt_name, "rt_ffi_zeroize") or
+            al_equal(rt_name, "rt_ffi_handle_set") or
+            al_equal(rt_name, "rt_ffi_handle_put")):
             return 2
         elif (al_equal(rt_name, "rt_fbip_vec_set") or
             al_equal(rt_name, "rt_fbip_map_put") or

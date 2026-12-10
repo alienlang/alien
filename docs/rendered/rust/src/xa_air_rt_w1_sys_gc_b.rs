@@ -4303,6 +4303,52 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_05() -> Val {
             vec![
                 sym("let"),
                 vec![
+                    vec![
+                        sym("hmask"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73696]], 0]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("hmask"), 0],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("hi"), sym("i64"), 0]],
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("hi"), 62],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), vec![sym("and"), vec![sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("hslot"),
+                                            sym("i64"),
+                                            vec![sym("+"), vec![sym("+"), sym("tc"), 72704], vec![sym("shl"), sym("hi"), 4]]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("call-void"),
+                                        "rt_w1s_gc_scan_range_minor",
+                                        sym("hslot"),
+                                        vec![sym("+"), sym("hslot"), 8],
+                                        sym("ns"),
+                                        sym("nsz"),
+                                        sym("to_slot")
+                                    ]
+                                ]
+                            ],
+                            vec![sym("set!"), sym("hi"), vec![sym("+"), sym("hi"), 1]]
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("let"),
+                vec![
                     vec![sym("rcnt"), sym("i64"), vec![sym("tc-load"), sym("remset-count")]],
                     vec![sym("rbuf"), sym("i64"), vec![sym("tc-load"), sym("remset-buf")]],
                     vec![sym("ri"), sym("i64"), 0]
@@ -5185,6 +5231,55 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_07() -> Val {
                                 ]
                             ],
                             vec![sym("set!"), sym("ri"), vec![sym("+"), sym("ri"), 1]]
+                        ]
+                    ]
+                ]
+            ],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("hmask"),
+                        sym("i64"),
+                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73696]], 0]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("hmask"), 0],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("hi"), sym("i64"), 0]],
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("hi"), 62],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), vec![sym("and"), vec![sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![
+                                            sym("hslot"),
+                                            sym("i64"),
+                                            vec![sym("+"), vec![sym("+"), sym("tc"), 72704], vec![sym("shl"), sym("hi"), 4]]
+                                        ]
+                                    ],
+                                    vec![
+                                        sym("call-void"),
+                                        "rt_w1s_gc_scan_range_2gen",
+                                        sym("hslot"),
+                                        vec![sym("+"), sym("hslot"), 8],
+                                        sym("ns"),
+                                        sym("ne"),
+                                        sym("os"),
+                                        sym("oe"),
+                                        sym("to_slot"),
+                                        sym("is_maj")
+                                    ]
+                                ]
+                            ],
+                            vec![sym("set!"), sym("hi"), vec![sym("+"), sym("hi"), 1]]
                         ]
                     ]
                 ]
@@ -6988,6 +7083,44 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_13() -> Val {
                             sym("if"),
                             vec![sym("u<"), sym("mg_s"), sym("mg_e")],
                             vec![sym("call-void"), "rt_w1s_fwd_range", sym("mg_s"), sym("mg_e")]
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![
+                            sym("hmask"),
+                            sym("i64"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 73696]], 0]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), sym("hmask"), 0],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("hi"), sym("i64"), 0]],
+                            vec![
+                                sym("while"),
+                                vec![sym("<"), sym("hi"), 62],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("!="), vec![sym("and"), vec![sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                    vec![
+                                        sym("let"),
+                                        vec![
+                                            vec![
+                                                sym("hslot"),
+                                                sym("i64"),
+                                                vec![sym("+"), vec![sym("+"), sym("tc"), 72704], vec![sym("shl"), sym("hi"), 4]]
+                                            ]
+                                        ],
+                                        vec![sym("call-void"), "rt_w1s_fwd_range", sym("hslot"), vec![sym("+"), sym("hslot"), 8]]
+                                    ]
+                                ],
+                                vec![sym("set!"), sym("hi"), vec![sym("+"), sym("hi"), 1]]
+                            ]
                         ]
                     ]
                 ],

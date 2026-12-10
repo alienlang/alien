@@ -1861,6 +1861,14 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-u8") or
                 al_equal(nm, "ffi-state-get") or
                 al_equal(nm, "ffi-state-set") or
+                al_equal(nm, "ffi-handle-new") or
+                al_equal(nm, "ffi-handle-get") or
+                al_equal(nm, "ffi-handle-set") or
+                al_equal(nm, "ffi-handle-take") or
+                al_equal(nm, "ffi-handle-put") or
+                al_equal(nm, "ffi-handle-poison") or
+                al_equal(nm, "ffi-handle-free") or
+                al_equal(nm, "ffi-handle-valid-p") or
                 al_equal(nm, "ffi-secret-alloc") or
                 al_equal(nm, "ffi-zeroize!") or
                 al_equal(nm, "ffi-write-u8") or
