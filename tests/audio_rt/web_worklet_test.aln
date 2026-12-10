@@ -215,7 +215,32 @@
         0))
     (progn (print "[SKIP] web_worklet_test: node not found on PATH for 10^6-quanta --trace-gc gate") 0)))
 
-;; Emit all 8 audited bundles into `tdir` and run functional + separate-process GC gates.
+;; Run the live `[BROWSER]` AudioWorklet + OfflineAudioContext runner (COOP/COEP + MessagePort),
+;; validating local server framing and executing real Chromium/Firefox/WebKit when available (or [SKIP]).
+(def- run-browser-cert ((root str) (spec-path str)) -> i64 (!io !fs-ro !exec)
+  (if-some (bin (sh/which "node"))
+    (if (equal bin "")
+      (progn (print "[SKIP] web_worklet_test: node not found on PATH for [BROWSER] runner") 0)
+      (let* ((script (sh/path-join root "tests/audio_rt/web_worklet_browser_test.mjs"))
+             (rs (sh/exec-cmd (list bin script spec-path "--self-check") ""))
+             (rc-s (at rs 0))
+             (out-s (s/trim (at rs 1)))
+             (err-s (s/trim (at rs 2))))
+        (if (not (fx= rc-s 0))
+          (error (cat "web_worklet [BROWSER] self-check failed:\n" out-s "\n" err-s))
+          (let* ((_p0 (if (not (equal out-s "")) (print out-s) nil))
+                 (r (sh/exec-cmd (list bin script spec-path) ""))
+                 (rc (at r 0))
+                 (out (s/trim (at r 1)))
+                 (err (s/trim (at r 2))))
+            (progn
+              (if (not (equal out "")) (print out) nil)
+              (if (not (fx= rc 0))
+                (error (cat "web_worklet [BROWSER] runner failed (rc=" (str rc) "):\n" out "\n" err))
+                0))))))
+    (progn (print "[SKIP] web_worklet_test: node not found on PATH for [BROWSER] runner") 0)))
+
+;; Emit all 8 audited bundles into `tdir` and run functional + separate-process GC + [BROWSER] gates.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((model (read-file (sh/path-join root "bench/verify/audio_rt/AdspModel.lean.in")))
          (e1 (write-bundle-buses tdir model "gain_mix" (gain-mix-custom 128 6) nil nil))
@@ -235,7 +260,7 @@
          (_n (run-functional-engine root spec-path "node"))
          (_b (run-functional-engine root spec-path "bun"))
          (_g (run-node-gc-gates root spec-path))
-         (_br (print "[SKIP] web_worklet_test: [BROWSER] Chromium/Firefox/Safari AudioWorklet runner not yet implemented")))
+         (_br (run-browser-cert root spec-path)))
     0))
 
 ;; Main entry point.
