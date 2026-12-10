@@ -410,7 +410,16 @@
                     (check-once "R72 set-dash of 3.5M lengths under a 1 KiB cap" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/set-dash dash 0.0 (capped 1024)))) (fx* b 100))
                     (check "R72 120 opacity states count against a 4 KiB cap" "pdf: output exceeds limit"
-                           (lambda () -> str (werr (opacities 0 120 (capped 4096)))) b)))
+                           (lambda () -> str (werr (opacities 0 120 (capped 4096)))) b)
+                    (check "R306 LZW rejects invalid EarlyChange 9999" "pdf: invalid LZW EarlyChange"
+                           (lambda () -> str (match (pf/lzw-decode (cat (bytes-byte 4) (bytes-byte 17) (bytes-byte 1)) 9999 1024)
+                                               ((r/Ok _) "OK") ((r/Err e) e))) b)
+                    (check "R306 LZW rejects invalid EarlyChange -1" "pdf: invalid LZW EarlyChange"
+                           (lambda () -> str (match (pf/lzw-decode (cat (bytes-byte 4) (bytes-byte 17) (bytes-byte 1)) -1 1024)
+                                               ((r/Ok _) "OK") ((r/Err e) e))) b)
+                    (check "R306 ASCIIHex stops at max-out before scanning tail" "pdf: decoded stream exceeds limit"
+                           (lambda () -> str (match (pf/asciihex-decode "4142434445464748ZZ" 2)
+                                               ((r/Ok _) "OK") ((r/Err e) e))) b)))
          (ok (count-true all 0)))
     (if (fx= ok (length all)) (cat "PDF_R70_OK ALL_TESTS_PASSED cases=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " R70 cases"))))
 
