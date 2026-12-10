@@ -501,6 +501,8 @@
                     (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     (run-bin-zero (cat tmp "/treg") "--call main") " && "
+                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "
+                    (run-bin-zero (cat tmp "/treg_c") "--call main") " && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "

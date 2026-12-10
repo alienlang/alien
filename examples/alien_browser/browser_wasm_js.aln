@@ -12,15 +12,10 @@
 (import result :as res)
 (import json :as json)
 (import browser.limits :as lim)
-(import browser.sec_url :as u)
 (import html5 :as h5)
-(import browser.legacy_html :as lh)
 (import browser.js_vm :as js)
 (import browser.js_compile :as jc)
-(import browser.js_dom_v13 :as d13)
 (import browser.js_dom_v15 :as d15)
-(import browser.js_dom_v16 :as d16)
-(import browser.web_canvas2d :as c2d)
 
 ;; Maximum HTML/state input bytes accepted by Wasm JS FFI entrypoints (4 MiB).
 (def- max-js-input-bytes () -> i64 4194304)
@@ -36,64 +31,123 @@
 (def- read-opt-str ((ptr any) (n i64)) -> str !ffi
   (if (or (ffi-ptr-null? ptr) (fx<= n 0)) "" (ffi-read-str ptr n)))
 
-;; --- Build Mediated `JsDomNode` Map from Parsed `LegacyDoc` ---
+;; ASCII whitespace trim helpers shared by HTML walker and V15/V16 policy parsers.
+(def- ws-b? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+(def- trim-lo-go ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-b? (byte s i))) (trim-lo-go s (fx+ i 1) n) i))
+(def- trim-hi-go ((s str) (lo i64) (j i64)) -> i64
+  (if (and (fx> j lo) (ws-b? (byte s (fx- j 1)))) (trim-hi-go s lo (fx- j 1)) j))
+(def- trim-ws-s ((s str)) -> str
+  (let* ((n (len s)) (lo (trim-lo-go s 0 n)) (hi (trim-hi-go s lo n))) (sub s lo hi)))
 
-;; Concatenate direct `#text` child text of a `LegacyNode` into a strbuf.
-(def- collect-direct-text ((cs (list lh/LegacyNode)) (sb !strbuf)) -> str
-  (if (null cs)
+;; --- Build Mediated `JsDomNode` Map Directly from `html5` (zero `legacy_html` overhead) ---
+
+;; Smaller of two fixnums.
+(def- imin-i ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Parse HTML with forgiving caps, retrying on shorter prefixes if rejected.
+(def- forgiving-h5-doc ((raw str) (lims lim/BrowserLimits) (tries i64)) -> (? h5/HtmlDoc)
+  (let ((hlim (h5/html-limits (fx+ (len raw) 16) (imin-i 256 (fx* (lim/browserlimits-max-depth lims) 2))
+                              (imin-i 65536 (fx* (lim/browserlimits-max-nodes lims) 4)) 256 (fx+ (len raw) 16))))
+    (match (h5/html-parse-opts raw hlim)
+      ((res/Ok d) d)
+      ((res/Err _)
+       (if (or (fx<= tries 0) (fx< (len raw) 64)) nil (forgiving-h5-doc (sub raw 0 (fxshr (len raw) 1)) lims (fx- tries 1)))))))
+
+;; Filter HTML element attributes: strip `on*` handlers (capturing raw `onclick`) and `<a ping>`.
+(def- filter-js-attrs ((pairs (list (pair str str))) (tg str) (acc (map str str)) (oc str))
+    -> (pair (map str str) str)
+  (if (null pairs)
+    (cons acc oc)
+    (let* ((kv (car pairs)) (k (bytes-ascii-downcase (car kv))) (v (cdr kv)))
+      (cond
+        ((and (fx>= (len k) 2) (fx= (byte k 0) 111) (fx= (byte k 1) 110))
+         (filter-js-attrs (cdr pairs) tg acc (if (and (fx= (len oc) 0) (equal k "onclick")) v oc)))
+        ((and (equal tg "a") (equal k "ping"))
+         (filter-js-attrs (cdr pairs) tg acc oc))
+        (t (filter-js-attrs (cdr pairs) tg (put acc k v) oc))))))
+
+;; True when `<script type="...">` denotes executable JavaScript.
+(def- script-js-type? ((ty0 str)) -> bool
+  (let ((ty (bytes-ascii-downcase (trim-ws-s ty0))))
+    (or (fx= (len ty) 0) (equal ty "text/javascript") (equal ty "application/javascript")
+        (equal ty "module") (equal ty "text/ecmascript") (equal ty "application/ecmascript"))))
+
+;; Non-visual container tags whose subtrees are skipped in forgiving mode.
+(def- skip-subtree-tag? ((tg str)) -> bool
+  (or (equal tg "svg") (equal tg "math") (equal tg "noscript") (equal tg "template") (equal tg "iframe")))
+
+;; Concatenate direct `#text` child text of an `html5` element into a strbuf.
+(def- h5-direct-text ((hdoc h5/HtmlDoc) (kids (list i64)) (sb !strbuf)) -> str
+  (if (null kids)
     (strbuf-to-str sb)
-    (let ((c (car cs)))
-      (collect-direct-text (cdr cs)
-        (if (equal (lh/legacynode-tag c) "#text")
-          (strbuf-push-str! sb (lh/legacynode-text c))
-          sb)))))
+    (let ((kid (car kids)))
+      (h5-direct-text hdoc (cdr kids)
+        (if (eq (h5/html-node-kind hdoc kid) 'text) (strbuf-push-str! sb (h5/html-text hdoc kid)) sb)))))
 
-;; Read raw inline `onclick` attribute from `hdoc` for DOM node `nid`, or `""` when absent.
-(def- raw-onclick ((hdoc (? h5/HtmlDoc)) (nid i64)) -> str
-  (if (or (null hdoc) (fx< nid 0))
-    ""
-    (match (h5/html-attr hdoc nid "onclick") ((res/Some v) v) (_ ""))))
+;; Walk `html5` children directly into mediated `JsDomNode` map, inline `onclick` list, and `<script>` list.
+(def- h5-walk-children ((hdoc h5/HtmlDoc) (kids (list i64)) (depth i64) (max-d i64)
+                        (dom (map str js/JsDomNode)) (clicks (list (pair str str)))
+                        (scripts (list str)) (rem i64) (cids (list str)))
+    -> (tuple (list str) (map str js/JsDomNode) (list (pair str str)) (list str) i64)
+  (if (or (null kids) (fx> depth max-d) (fx<= rem 0))
+    (vec (reverse cids) dom clicks scripts rem)
+    (let ((kid (car kids)))
+      (if (not (eq (h5/html-node-kind hdoc kid) 'element))
+        (h5-walk-children hdoc (cdr kids) depth max-d dom clicks scripts rem cids)
+        (let* ((tg (bytes-ascii-downcase (h5/html-tag-name hdoc kid)))
+               (af (filter-js-attrs (h5/html-attrs hdoc kid) tg (map) ""))
+               (attrs (car af)) (oc (cdr af))
+               (meta-ref? (and (equal tg "meta")
+                               (equal (bytes-ascii-downcase (trim-ws-s (get-or attrs "http-equiv" ""))) "refresh"))))
+          (cond
+            ((or meta-ref? (equal tg "style"))
+             (h5-walk-children hdoc (cdr kids) depth max-d dom clicks scripts rem cids))
+            ((equal tg "script")
+             (let* ((skip-js (or (fx> (len (trim-ws-s (get-or attrs "src" ""))) 0)
+                                 (not (script-js-type? (get-or attrs "type" "")))))
+                    (body (if skip-js "" (h5/html-text-content hdoc kid)))
+                    (sc1 (if (or skip-js (fx= (len (trim-ws-s body)) 0)) scripts (cons body scripts))))
+               (h5-walk-children hdoc (cdr kids) depth max-d dom clicks sc1 rem cids)))
+            (t
+             (let* ((raw-id (get-or attrs "id" ""))
+                    (nid (cond
+                           ((and (fx> (len raw-id) 0) (not (has dom raw-id))) raw-id)
+                           ((and (equal tg "body") (not (has dom "__body"))) "__body")
+                           (t (cat "__n" (str kid)))))
+                    (clicks1 (if (fx> (len oc) 0) (cons (cons nid oc) clicks) clicks)))
+               (cond
+                 ((or (equal tg "title") (skip-subtree-tag? tg))
+                  (let* ((txt (if (equal tg "title") (h5/html-text-content hdoc kid) ""))
+                         (dom1 (put dom nid (js/make-jsdomnode nid tg txt attrs nil))))
+                    (h5-walk-children hdoc (cdr kids) depth max-d dom1 clicks1 scripts (fx- rem 1) (cons nid cids))))
+                 (t
+                  (let* ((sub-kids (h5/html-children hdoc kid))
+                         (txt (if (null sub-kids) "" (h5-direct-text hdoc sub-kids (strbuf-new 32))))
+                         (ch-r (if (null sub-kids)
+                                 (vec nil dom clicks1 scripts (fx- rem 1))
+                                 (h5-walk-children hdoc sub-kids (fx+ depth 1) max-d dom clicks1 scripts (fx- rem 1) nil)))
+                         (dom1 (put (at ch-r 1) nid (js/make-jsdomnode nid tg txt attrs (at ch-r 0)))))
+                    (h5-walk-children hdoc (cdr kids) depth max-d dom1 (at ch-r 2) (at ch-r 3) (at ch-r 4)
+                                      (cons nid cids)))))))))))))
 
-;; Recursively lower a `LegacyNode` tree into `(tuple cids dom clicks rem)`, capped at `rem` nodes.
-(def- lower-children ((hdoc (? h5/HtmlDoc)) (cs (list lh/LegacyNode)) (dom (map str js/JsDomNode))
-                      (clicks (list (pair str str))) (rem i64) (cids (list str)))
-    -> (tuple (list str) (map str js/JsDomNode) (list (pair str str)) i64)
-  (if (or (null cs) (fx<= rem 0))
-    (vec (reverse cids) dom clicks rem)
-    (let* ((c (car cs)) (tg (lh/legacynode-tag c)))
-      (if (equal tg "#text")
-        (lower-children hdoc (cdr cs) dom clicks rem cids)
-        (let* ((sub-r (lower-node hdoc c dom clicks rem))
-               (cid (at sub-r 0)))
-          (lower-children hdoc (cdr cs) (at sub-r 1) (at sub-r 2) (at sub-r 3)
-            (if (fx> (len cid) 0) (cons cid cids) cids)))))))
-
-;; Lower one element `LegacyNode` into `dom`, collecting inline `onclick` handlers, returning `(tuple id dom clicks rem)`.
-(def- lower-node ((hdoc (? h5/HtmlDoc)) (nd lh/LegacyNode) (dom (map str js/JsDomNode))
-                  (clicks (list (pair str str))) (rem i64))
-    -> (tuple str (map str js/JsDomNode) (list (pair str str)) i64)
-  (if (fx<= rem 0)
-    (vec "" dom clicks 0)
-    (let* ((tg (lh/legacynode-tag nd))
-           (attrs (lh/legacynode-attrs nd))
-           (raw-id (get-or attrs "id" ""))
-           (dom-id (lh/legacynode-dom-id nd))
-           (nid (cond
-                  ((and (fx> (len raw-id) 0) (not (has dom raw-id))) raw-id)
-                  ((and (equal tg "body") (not (has dom "__body"))) "__body")
-                  (t (cat "__n" (str dom-id)))))
-           (oc (raw-onclick hdoc dom-id))
-           (clicks1 (if (fx> (len oc) 0) (cons (cons nid oc) clicks) clicks))
-           (txt0 (lh/legacynode-text nd))
-           (txt (if (fx> (len txt0) 0) txt0 (collect-direct-text (lh/legacynode-children nd) (strbuf-new 32))))
-           (ch-r (lower-children hdoc (lh/legacynode-children nd) dom clicks1 (fx- rem 1) nil))
-           (jnode (js/make-jsdomnode nid tg txt attrs (at ch-r 0))))
-      (vec nid (put (at ch-r 1) nid jnode) (at ch-r 2) (at ch-r 3)))))
-
-;; Build mediated `JsDomNode` map and inline `onclick` list from a parsed `LegacyDoc`.
-(def- doc-to-dom-and-clicks ((doc lh/LegacyDoc)) -> (pair (map str js/JsDomNode) (list (pair str str)))
-  (let ((r (lower-node (lh/legacydoc-raw-doc doc) (lh/legacydoc-root doc) (map) nil 2048)))
-    (cons (at r 1) (reverse (at r 2)))))
+;; Parse HTML forgivingly into `(tuple dom0 clicks scripts)` with full security filtering and bounded caps.
+(def- parse-html-to-js-dom ((raw0 str) (limits lim/BrowserLimits))
+    -> (tuple (map str js/JsDomNode) (list (pair str str)) (list str))
+  (let* ((lims (lim/browser-clamp-limits limits))
+         (mx (lim/browserlimits-max-doc-bytes lims))
+         (raw (if (fx> (len raw0) mx) (sub raw0 0 mx) raw0))
+         (hdoc (forgiving-h5-doc raw lims 3)))
+    (if (null hdoc)
+      (let* ((b (js/make-jsdomnode "__body" "body" "" (map) nil))
+             (rt (js/make-jsdomnode "__n-1" "document" "" (map) (list "__body"))))
+        (vec (put (put (map) "__body" b) "__n-1" rt) nil nil))
+      (let* ((doc-id (h5/html-document hdoc))
+             (r (h5-walk-children hdoc (h5/html-children hdoc doc-id) 1 (lim/browserlimits-max-depth lims)
+                                  (map) nil nil (imin-i 2047 (lim/browserlimits-max-nodes lims)) nil))
+             (rid (cat "__n" (str doc-id)))
+             (dom0 (put (at r 1) rid (js/make-jsdomnode rid "document" "" (map) (at r 0)))))
+        (vec dom0 (reverse (at r 2)) (reverse (at r 3)))))))
 
 ;; Register inline `onclick="..."` handlers on `r` without duplicating restored click listeners.
 (def- register-onclicks ((cs (list (pair str str))) (r js/JsRealm)) -> js/JsRealm
@@ -269,10 +323,9 @@
 ;; Prepare an isolated web realm from HTML, base URL, state JSON, fetch cache JSON, and CSP `connect-src`.
 (def- prepare-realm ((html str) (base-url str) (state-json str) (fcache-json str) (csp-connect str)
                      (lims lim/BrowserLimits)) -> (tuple js/JsRealm (map str js/JsDomNode) (list str))
-  (let* ((doc (lh/legacy-parse-html-forgiving html lims))
-         (dc (doc-to-dom-and-clicks doc))
-         (dom0 (car dc))
-         (clicks (cdr dc))
+  (let* ((dc (parse-html-to-js-dom html lims))
+         (dom0 (at dc 0))
+         (clicks (at dc 1))
          (snap (parse-host-smap state-json))
          (dom1 (if (fx= (len (map-keys snap)) 0) dom0 (apply-dom-snap snap (map-keys snap) dom0)))
          (r0 (if (fx= (len (map-keys snap)) 0)
@@ -282,7 +335,7 @@
          (r2 (js/js-realm-with-csp-connect r1 (if (fx> (len csp-connect) 0) csp-connect "'self'")))
          (fcache (parse-host-smap fcache-json))
          (r3 (if (fx= (len (map-keys fcache)) 0) r2 (js/js-realm-with-fetch-cache r2 fcache))))
-    (vec r3 dom0 (lh/legacydoc-scripts doc))))
+    (vec r3 dom0 (at dc 2))))
 
 ;; --- Exported Wasm32 C-ABI Entrypoints ---
 
@@ -413,26 +466,27 @@
   (let ((st (ffi-state-get)))
     (if (null st) (make-liveslotv15 0 (d15/v15-nav-empty) 0 "" nil nil (empty-realm-v15) 1 1 0 (map) "" nil) st)))
 
+;; Return a copy of `sl` with updated retained `last-out` and `last-pending` fields.
+(def- slot-with-out ((sl LiveSlotV15) (out str) (pend? bool)) -> LiveSlotV15
+  (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
+                    (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
+                    (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
+                    (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
+                    (liveslotv15-dom-rev sl) (liveslotv15-pending sl) out pend?))
+
+;; Advance live realm slot by one turn (`tid + 1`) with cleared `last-out` and updated nav/realm/ledger state.
+(def- slot-step ((sl LiveSlotV15) (nav d15/NavQuotaReg) (fat bool) (r js/JsRealm)
+                 (tid i64) (nreq i64) (drev i64) (pend (map str d15/LedgerEntryV15))) -> LiveSlotV15
+  (make-liveslotv15 (liveslotv15-incarnation sl) nav (liveslotv15-realm-gen sl)
+                    (liveslotv15-doc-url sl) t fat r (fx+ tid 1) nreq drev pend "" nil))
+
 ;; Stateful V15 return-code contract (uniform across ALL V15 live branches):
 ;; >= 0 written, -1 fatal/arg error, <= -2 (-2 - needed) retained in last_out.
 (def- commit-live-out ((sl LiveSlotV15) (out str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((n (len out)))
     (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
-      (progn
-        (ffi-state-set (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                         (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                         (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                         (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
-                                         (liveslotv15-dom-rev sl) (liveslotv15-pending sl) out t))
-        (fx- -2 n))
-      (progn
-        (ffi-state-set (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                         (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                         (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                         (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
-                                         (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
-        (ffi-write-bytes out-buf out-cap out)
-        n))))
+      (progn (ffi-state-set (slot-with-out sl out t)) (fx- -2 n))
+      (progn (ffi-state-set (slot-with-out sl "" nil)) (ffi-write-bytes out-buf out-cap out) n))))
 
 ;; Admit new fetch effects emitted during turn `tid` into 5-tuple ledger (bounded by headroom & nav fetch cap).
 (def- admit-fetches-go ((effs (list js/JsEffect)) (skip i64) (sl LiveSlotV15) (nav d15/NavQuotaReg) (tid i64)
@@ -492,14 +546,7 @@
        (let* ((out (liveslotv15-last-out sl)) (n (len out)))
          (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
            (fx- -2 n)
-           (progn
-             (ffi-state-set (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                              (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                              (liveslotv15-has-realm sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                              (liveslotv15-next-turn sl) (liveslotv15-next-req sl)
-                                              (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil))
-             (ffi-write-bytes out-buf out-cap out)
-             n)))))))
+           (progn (ffi-state-set (slot-with-out sl "" nil)) (ffi-write-bytes out-buf out-cap out) n)))))))
 
 ;; Reset live realm atomically: increments realm_incarnation, clears pending ledger/timers/last_out, keeps nav_reg.
 (def browser-js-realm-reset-v15 () -> i64 !ffi
@@ -508,14 +555,6 @@
     inc1))
 
 ;; Parse CSP connect-src from policy JSON/string (trims whitespace; fail-closed to "'none'" on empty/blank/malformed!).
-(def- ws-b? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-(def- trim-lo-go ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (ws-b? (byte s i))) (trim-lo-go s (fx+ i 1) n) i))
-(def- trim-hi-go ((s str) (lo i64) (j i64)) -> i64
-  (if (and (fx> j lo) (ws-b? (byte s (fx- j 1)))) (trim-hi-go s lo (fx- j 1)) j))
-(def- trim-ws-s ((s str)) -> str
-  (let* ((n (len s)) (lo (trim-lo-go s 0 n)) (hi (trim-hi-go s lo n))) (sub s lo hi)))
-
 (def- parse-init-csp ((raw str)) -> str
   (let ((t0 (trim-ws-s raw)))
     (cond
@@ -607,6 +646,38 @@
               (let ((sl1 (make-liveslotv15 inc1 nav1 realm-gen doc-url t (nav-exhausted? nav1) r0 1 1 0 (map) "" nil)))
                 (commit-live-out sl1 out out-buf out-cap))))))))))
 
+;; Latch tab-fuel exhaustion with saturated nav fuel and rollback realm/pending state.
+(def- commit-fatigue ((sl LiveSlotV15) (r-rb js/JsRealm) (tid i64) (pend (map str d15/LedgerEntryV15))
+                      (err-pfx str) (fe str) (err-sfx str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((sl-f (slot-step sl (nav-saturate-fuel (liveslotv15-nav-reg sl)) t r-rb tid
+                         (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend)))
+    (commit-live-out sl-f (cat err-pfx (json/quote-str fe) err-sfx) out-buf out-cap)))
+
+;; Charge turn fuel delta and admit new fetch effects; returns `(tuple nav1 nav2 nreq2 pend2 pf-json)` or fuel error.
+(def- prepare-turn-ok ((sl LiveSlotV15) (r1 js/JsRealm) (f0 i64) (eff0 i64) (tid i64)
+                       (pend-rb (map str d15/LedgerEntryV15)))
+    -> (res/Result (tuple d15/NavQuotaReg d15/NavQuotaReg i64 (map str d15/LedgerEntryV15) str) str)
+  (let ((df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
+    (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
+      ((res/Err fe) (res/Err fe))
+      ((res/Ok nav1)
+       (let ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
+                                   (liveslotv15-next-req sl) pend-rb t
+                                   (strbuf-push-byte! (strbuf-new 64) 91))))
+         (res/Ok (vec nav1 (at ad 0) (at ad 1) (at ad 2) (at ad 3))))))))
+
+;; Enforce `max-v15-out-bytes` on a completed turn, rolling back to `(nav-rb, r-rb, pend-rb)` on oversize output.
+(def- commit-checked-out ((sl LiveSlotV15) (nav-rb d15/NavQuotaReg) (nav-ok d15/NavQuotaReg)
+                          (r-rb js/JsRealm) (r1 js/JsRealm) (tid i64) (nreq-ok i64) (drev-ok i64)
+                          (pend-rb (map str d15/LedgerEntryV15)) (pend-ok (map str d15/LedgerEntryV15))
+                          (out str) (big-json str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx> (len out) (max-v15-out-bytes))
+    (commit-live-out (slot-step sl nav-rb (nav-exhausted? nav-rb) r-rb tid
+                                (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend-rb)
+                     big-json out-buf out-cap)
+    (commit-live-out (slot-step sl nav-ok (nav-exhausted? nav-ok) r1 tid nreq-ok drev-ok pend-ok)
+                     out out-buf out-cap)))
+
 ;; Execute JS source against live V15 realm preserving closures/Map/Set/DOM, admitting fetches, and enforcing tab fuel!
 (def browser-js-realm-exec-v15 ((src-ptr any) (src-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((sl (live-slot)))
@@ -620,42 +691,25 @@
        (let* ((r0 (liveslotv15-realm sl)) (tid (liveslotv15-next-turn sl))
               (src (read-opt-str src-ptr src-len)) (lims (lim/browser-default-limits))
               (f0 (js/jsrealm-fuel-used r0)) (mut0 (js/jsrealm-dom-mutations r0))
-              (eff0 (len (js/jsrealm-effects r0))))
+              (eff0 (len (js/jsrealm-effects r0))) (pend0 (liveslotv15-pending sl)))
          (match (js/js-exec-source-no-flush src r0 lims)
            ((res/Err e)
-            (let ((pen (lim/browserlimits-max-vm-fuel lims)))
-              (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) pen)
-                ((res/Err fe)
-                 (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                               (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                               t t r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                               (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                   (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"dom_changed\":false}") out-buf out-cap)))
-                ((res/Ok nav1)
-                 (let ((out (cat "{\"ok\":false,\"error\":" (json/quote-str e)
-                                 ",\"realm_incarnation\":" (str (liveslotv15-incarnation sl))
-                                 ",\"turn_id\":" (str tid) ",\"dom_rev\":" (str (liveslotv15-dom-rev sl))
-                                 ",\"dom_changed\":false,\"default_prevented\":false}")))
-                   (commit-live-out (make-liveslotv15 (liveslotv15-incarnation sl) nav1
-                                                      (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                                      t (nav-exhausted? nav1) r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                                      (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)
-                                    out out-buf out-cap))))))
+            (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) (lim/browserlimits-max-vm-fuel lims))
+              ((res/Err fe) (commit-fatigue sl r0 tid pend0 "{\"ok\":false,\"error\":" fe ",\"dom_changed\":false}" out-buf out-cap))
+              ((res/Ok nav1)
+               (let ((out (cat "{\"ok\":false,\"error\":" (json/quote-str e)
+                               ",\"realm_incarnation\":" (str (liveslotv15-incarnation sl))
+                               ",\"turn_id\":" (str tid) ",\"dom_rev\":" (str (liveslotv15-dom-rev sl))
+                               ",\"dom_changed\":false,\"default_prevented\":false}")))
+                 (commit-live-out (slot-step sl nav1 (nav-exhausted? nav1) r0 tid
+                                             (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend0)
+                                  out out-buf out-cap)))))
            ((res/Ok pr)
-            (let* ((val (car pr)) (r1 (cdr pr))
-                   (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
-              (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
-                ((res/Err fe)
-                 (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                               (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                               t t r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                               (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                   (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"dom_changed\":false}") out-buf out-cap)))
-                ((res/Ok nav1)
-                 (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
-                                              (liveslotv15-next-req sl) (liveslotv15-pending sl) t
-                                              (strbuf-push-byte! (strbuf-new 64) 91)))
-                        (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
+            (let ((val (car pr)) (r1 (cdr pr)))
+              (match (prepare-turn-ok sl r1 f0 eff0 tid pend0)
+                ((res/Err fe) (commit-fatigue sl r0 tid pend0 "{\"ok\":false,\"error\":" fe ",\"dom_changed\":false}" out-buf out-cap))
+                ((res/Ok ad)
+                 (let* ((nav2 (at ad 1)) (nreq2 (at ad 2)) (pend2 (at ad 3)) (pf-json (at ad 4))
                         (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
                         (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
                         (out (cat "{\"ok\":true,\"value\":" (json/quote-str (js/js-val-to-str val))
@@ -667,15 +721,8 @@
                                   (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
                                   ",\"pending_fetches\":" pf-json
                                   ",\"default_prevented\":false,\"tab_fetches\":" (str (d15/navquotareg-fetches nav2)) "}")))
-                   (if (fx> (len out) (max-v15-out-bytes))
-                     (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                                    (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                                    (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                       (commit-live-out sl-rb "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\"}" out-buf out-cap))
-                     (let ((sl1 (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                                  (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
-                                                  drev1 pend2 "" nil)))
-                       (commit-live-out sl1 out out-buf out-cap))))))))))))))
+                   (commit-checked-out sl nav2 nav2 r0 r1 tid nreq2 drev1 pend0 pend2 out
+                                       "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\"}" out-buf out-cap))))))))))))
 
 ;; Dispatch a typed event on live node_id verifying (expected_incarnation, expected_dom_rev) + bounded edit_val.
 (def browser-js-realm-event-v15 ((exp-inc i64) (exp-rev i64) (nid-ptr any) (nid-len i64)
@@ -693,7 +740,7 @@
        (commit-live-out sl "{\"ok\":false,\"stale\":true,\"default_prevented\":true}" out-buf out-cap))
       ((not (d15/v15-headroom-enter-ok? (liveslotv15-next-turn sl) (len (liveslotv15-pending sl)))) -1)
       (t
-       (let* ((r0 (liveslotv15-realm sl)) (tid (liveslotv15-next-turn sl))
+       (let* ((r0 (liveslotv15-realm sl)) (tid (liveslotv15-next-turn sl)) (pend0 (liveslotv15-pending sl))
               (nid (read-opt-str nid-ptr nid-len)) (ev (read-opt-str ev-ptr ev-len))
               (edit-v (read-opt-str edit-ptr edit-len)) (lims (lim/browser-default-limits))
               (f0 (js/jsrealm-fuel-used r0)) (mut0 (js/jsrealm-dom-mutations r0))
@@ -701,20 +748,11 @@
               (val-ev? (or (equal ev "input") (equal ev "change")))
               (dr (jc/js-dispatch-forgiving-v12 r0 nid ev (if val-ev? "" edit-v) (if val-ev? edit-v "") lims))
               (r1 (at dr 0))
-              (dp? (js/js-event-default-prevented? r1))
-              (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
-         (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
-           ((res/Err fe)
-            (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                          (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                          t t r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                          (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-              (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"default_prevented\":true}") out-buf out-cap)))
-           ((res/Ok nav1)
-            (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
-                                         (liveslotv15-next-req sl) (liveslotv15-pending sl) t
-                                         (strbuf-push-byte! (strbuf-new 64) 91)))
-                   (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
+              (dp? (js/js-event-default-prevented? r1)))
+         (match (prepare-turn-ok sl r1 f0 eff0 tid pend0)
+           ((res/Err fe) (commit-fatigue sl r0 tid pend0 "{\"ok\":false,\"error\":" fe ",\"default_prevented\":true}" out-buf out-cap))
+           ((res/Ok ad)
+            (let* ((nav2 (at ad 1)) (nreq2 (at ad 2)) (pend2 (at ad 3)) (pf-json (at ad 4))
                    (chg? (or (not (fx= (js/jsrealm-dom-mutations r1) mut0)) (fx> (len edit-v) 0)))
                    (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
                    (out (cat "{\"ok\":true,\"stale\":false,\"realm_incarnation\":" (str (liveslotv15-incarnation sl))
@@ -724,15 +762,8 @@
                              ",\"pending_fetches\":" pf-json
                              ",\"default_prevented\":" (if dp? "true" "false")
                              ",\"tab_fetches\":" (str (d15/navquotareg-fetches nav2)) "}")))
-              (if (fx> (len out) (max-v15-out-bytes))
-                (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                               (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                               (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                  (commit-live-out sl-rb "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"default_prevented\":true}" out-buf out-cap))
-                (let ((sl1 (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                             (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
-                                             drev1 pend2 "" nil)))
-                  (commit-live-out sl1 out out-buf out-cap)))))))))))
+              (commit-checked-out sl nav2 nav2 r0 r1 tid nreq2 drev1 pend0 pend2 out
+                                  "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"default_prevented\":true}" out-buf out-cap)))))))))
 
 ;; Settle a validated 5-tuple fetch ledger entry one-shot (binds `url` cryptographically to ledger `req_sig` and merges cache!).
 (def browser-js-settle-fetch-v15-json ((settle-ptr any) (settle-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -770,20 +801,15 @@
                    (match (d15/v15-fetch-response-ok? rbody)
                      ((res/Err e)
                       (let* ((tid (liveslotv15-next-turn sl)) (pend1 (del pend key))
-                             (sl1 (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                                    (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                                    t (liveslotv15-fatigued sl) (liveslotv15-realm sl)
-                                                    (fx+ tid 1) (liveslotv15-next-req sl)
-                                                    (liveslotv15-dom-rev sl) pend1 "" nil)))
+                             (sl1 (slot-step sl (liveslotv15-nav-reg sl) (liveslotv15-fatigued sl) (liveslotv15-realm sl)
+                                             tid (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1)))
                         (commit-live-out sl1 (cat "{\"ok\":false,\"settled_consumed\":true,\"stale\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap)))
                      ((res/Ok ok-body)
                       (let* ((tid (liveslotv15-next-turn sl)) (pend1 (del pend key))
                              (r-base (realm-merge-fetch-cache (liveslotv15-realm sl) rurl ok-body)))
                         (if (not (realm-v16-promises? r-base))
-                          (let* ((sl1 (make-liveslotv15 (liveslotv15-incarnation sl) (liveslotv15-nav-reg sl)
-                                                        (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                                        t (liveslotv15-fatigued sl) r-base (fx+ tid 1) (liveslotv15-next-req sl)
-                                                        (liveslotv15-dom-rev sl) pend1 "" nil))
+                          (let* ((sl1 (slot-step sl (liveslotv15-nav-reg sl) (liveslotv15-fatigued sl) r-base
+                                                 tid (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1))
                                  (out (cat "{\"ok\":true,\"settled_consumed\":true,\"stale\":false,\"turn_id\":" (str tid)
                                            ",\"dom_rev\":" (str (liveslotv15-dom-rev sl)) ",\"dom_changed\":false}")))
                             (commit-live-out sl1 out out-buf out-cap))
@@ -796,43 +822,29 @@
                             (match (js/js-exec-source-no-flush cb-src r-base lims)
                               ((res/Err ce)
                                ;; Terminal failure rollback: ticket consumed + fuel charged, DOM/fetches rolled back!
-                               (let* ((pen (lim/browserlimits-max-vm-fuel lims))
-                                      (nr-res (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) pen))
+                               (let* ((nr-res (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) (lim/browserlimits-max-vm-fuel lims)))
                                       (nav-f (match nr-res ((res/Ok n1) n1) ((res/Err _) (nav-saturate-fuel (liveslotv15-nav-reg sl)))))
-                                      (sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav-f (liveslotv15-realm-gen sl)
-                                               (liveslotv15-doc-url sl) t (nav-exhausted? nav-f) r-base (fx+ tid 1) (liveslotv15-next-req sl)
-                                               (liveslotv15-dom-rev sl) pend1 "" nil)))
+                                      (sl-rb (slot-step sl nav-f (nav-exhausted? nav-f) r-base tid
+                                                        (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1)))
                                  (commit-live-out sl-rb (cat "{\"ok\":false,\"settled_consumed\":true,\"stale\":false,\"rolled_back\":true,\"error\":"
                                                              (json/quote-str ce) "}") out-buf out-cap)))
                               ((res/Ok pr)
-                               (let* ((r1 (cdr pr))
-                                      (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
-                                 (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
+                               (let ((r1 (cdr pr)))
+                                 (match (prepare-turn-ok sl r1 f0 eff0 tid pend1)
                                    ((res/Err fe)
-                                    (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                                   (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl) t t r-base (fx+ tid 1)
-                                                   (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1 "" nil)))
-                                      (commit-live-out sl-rb (cat "{\"ok\":false,\"settled_consumed\":true,\"rolled_back\":true,\"error\":"
-                                                                  (json/quote-str fe) "}") out-buf out-cap)))
-                                   ((res/Ok nav1)
-                                    (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
-                                                 (liveslotv15-next-req sl) pend1 t (strbuf-push-byte! (strbuf-new 64) 91)))
-                                           (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
+                                    (commit-fatigue sl r-base tid pend1
+                                                    "{\"ok\":false,\"settled_consumed\":true,\"rolled_back\":true,\"error\":" fe "}" out-buf out-cap))
+                                   ((res/Ok ad)
+                                    (let* ((nav1 (at ad 0)) (nav2 (at ad 1)) (nreq2 (at ad 2)) (pend2 (at ad 3)) (pf-json (at ad 4))
                                            (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
                                            (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
                                            (out (cat "{\"ok\":true,\"settled_consumed\":true,\"stale\":false,\"turn_id\":" (str tid)
                                                      ",\"dom_rev\":" (str drev1) ",\"dom_changed\":" (if chg? "true" "false")
                                                      (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
                                                      ",\"pending_fetches\":" pf-json "}")))
-                                      (if (fx> (len out) (max-v15-out-bytes))
-                                        (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
-                                                       (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-base (fx+ tid 1)
-                                                       (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend1 "" nil)))
-                                          (commit-live-out sl-rb "{\"ok\":false,\"settled_consumed\":true,\"rolled_back\":true,\"error\":\"ERR_RESULT_TOO_LARGE\"}" out-buf out-cap))
-                                        (commit-live-out (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                                           (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
-                                                           drev1 pend2 "" nil)
-                                                         out out-buf out-cap)))))))))))))))))))))))
+                                      (commit-checked-out sl nav1 nav2 r-base r1 tid nreq2 drev1 pend1 pend2 out
+                                                          "{\"ok\":false,\"settled_consumed\":true,\"rolled_back\":true,\"error\":\"ERR_RESULT_TOO_LARGE\"}"
+                                                          out-buf out-cap))))))))))))))))))))))
 
 ;; Live-realm timer tick: checks REAL `" timers"` queue, respects `now-ms`, admits timer fetches, mints ZERO turn_ids when idle!
 (def browser-js-realm-timer-v15 ((now-ms i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -853,55 +865,33 @@
             -1)
            (t
             (let* ((tid (liveslotv15-next-turn sl)) (f0 (js/jsrealm-fuel-used r0)) (mut0 (js/jsrealm-dom-mutations r0))
-                   (eff0 (len (js/jsrealm-effects r0))) (lims (lim/browser-default-limits)))
+                   (eff0 (len (js/jsrealm-effects r0))) (lims (lim/browser-default-limits))
+                   (pend0 (liveslotv15-pending sl)))
               (match (js/js-drain-due-timers-v15 r0 now-ms lims)
                 ((res/Err e)
-                 (let* ((r-clr (js/js-penalize-err r0 lims nil))
-                        (pen (lim/browserlimits-max-vm-fuel lims)))
-                   (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) pen)
-                     ((res/Err fe)
-                      (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                                    (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                                    t t r-clr (fx+ tid 1) (liveslotv15-next-req sl)
-                                                    (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                        (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"timer_consumed\":true}") out-buf out-cap)))
+                 (let ((r-clr (js/js-penalize-err r0 lims nil)))
+                   (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) (lim/browserlimits-max-vm-fuel lims))
+                     ((res/Err fe) (commit-fatigue sl r-clr tid pend0 "{\"ok\":false,\"error\":" fe ",\"timer_consumed\":true}" out-buf out-cap))
                      ((res/Ok nav1)
-                      (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
-                                                    (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-clr (fx+ tid 1) (liveslotv15-next-req sl)
-                                                    (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                        (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str e) ",\"timer_consumed\":true}") out-buf out-cap))))))
+                      (commit-live-out (slot-step sl nav1 (nav-exhausted? nav1) r-clr tid
+                                                  (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) pend0)
+                                       (cat "{\"ok\":false,\"error\":" (json/quote-str e) ",\"timer_consumed\":true}") out-buf out-cap)))))
                 ((res/Ok pr)
                  (let ((r1 (car pr)) (fired (cdr pr)))
                    (if (fx= fired 0)
                      (commit-live-out sl "{\"ok\":true,\"fired\":0,\"dom_changed\":false}" out-buf out-cap)
-                     (let ((df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
-                       (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
-                         ((res/Err fe)
-                          (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                                        (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl)
-                                                        t t r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                                        (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                            (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"timer_consumed\":true}") out-buf out-cap)))
-                         ((res/Ok nav1)
-                          (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
-                                                       (liveslotv15-next-req sl) (liveslotv15-pending sl) t
-                                                       (strbuf-push-byte! (strbuf-new 64) 91)))
-                                 (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
-                                 (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
-                                 (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
-                                 (out (cat "{\"ok\":true,\"fired\":" (str fired) ",\"timer_consumed\":true,\"turn_id\":" (str tid)
-                                           ",\"dom_rev\":" (str drev1) ",\"dom_changed\":" (if chg? "true" "false")
-                                           (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
-                                           ",\"pending_fetches\":" pf-json "}")))
-                            (if (fx> (len out) (max-v15-out-bytes))
-                              (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                                             (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r0 (fx+ tid 1) (liveslotv15-next-req sl)
-                                                             (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                                (commit-live-out sl-rb "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"timer_consumed\":true}" out-buf out-cap))
-                              (commit-live-out (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                                                 (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
-                                                                 drev1 pend2 "" nil)
-                                               out out-buf out-cap))))))))))))))))))
+                     (match (prepare-turn-ok sl r1 f0 eff0 tid pend0)
+                       ((res/Err fe) (commit-fatigue sl r0 tid pend0 "{\"ok\":false,\"error\":" fe ",\"timer_consumed\":true}" out-buf out-cap))
+                       ((res/Ok ad)
+                        (let* ((nav2 (at ad 1)) (nreq2 (at ad 2)) (pend2 (at ad 3)) (pf-json (at ad 4))
+                               (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
+                               (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
+                               (out (cat "{\"ok\":true,\"fired\":" (str fired) ",\"timer_consumed\":true,\"turn_id\":" (str tid)
+                                         ",\"dom_rev\":" (str drev1) ",\"dom_changed\":" (if chg? "true" "false")
+                                         (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
+                                         ",\"pending_fetches\":" pf-json "}")))
+                          (commit-checked-out sl nav2 nav2 r0 r1 tid nreq2 drev1 pend0 pend2 out
+                                              "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"timer_consumed\":true}" out-buf out-cap))))))))))))))))
 
 (export-c "browser_js_realm_init_v15" browser-js-realm-init-v15
   ((html-ptr c-ptr) (html-len i64) (url-ptr c-ptr) (url-len i64)
@@ -955,60 +945,58 @@
        (let* ((r0 (liveslotv15-realm sl))
               (rq0 (match (get-or (js/jsrealm-vars r0) "__v16_raf_q" (js/JNull)) ((js/JArr xs) xs) (_ (vec))))
               (n-cap (let ((ln (len rq0))) (if (fx> ln 8) 8 ln))))
-         (if (fx= n-cap 0)
-           (commit-live-out sl "{\"ok\":true,\"fired\":0,\"dom_changed\":false}" out-buf out-cap)
-           (if (not (d15/v15-headroom-enter-ok? (liveslotv15-next-turn sl) (len (liveslotv15-pending sl))))
-             -1
-             (let* ((tid (liveslotv15-next-turn sl)) (f0 (js/jsrealm-fuel-used r0)) (mut0 (js/jsrealm-dom-mutations r0))
-                    (eff0 (len (js/jsrealm-effects r0))) (lims (lim/browser-default-limits))
-                    (rq-snap (raf-cap8-go rq0 0 n-cap nil))
-                    ;; Host-enforced snapshot & clear BEFORE running a single guest callback!
-                    (r-pre (js/make-jsrealm (put (put (js/jsrealm-vars r0) "__v16_raf_q" (js/JArr (vec)))
-                                                 "__v16_raf_run" (js/JArr rq-snap))
-                             (js/jsrealm-dom r0) (js/jsrealm-logs r0) (js/jsrealm-effects r0)
-                             (js/jsrealm-fuel-used r0) (js/jsrealm-heap-bytes r0) (js/jsrealm-dom-mutations r0)
-                             (js/jsrealm-listeners r0)))
-                    (r-clr (realm-clear-raf r0))
-                    (src (cat "(function(snap, ts){ var n = 0; var lim = snap.length < 8 ? snap.length : 8; for (var i = 0; i < lim; i++) { var fn = snap[i]; if (typeof fn === 'function') { fn(ts); n++; } } return n; })(__v16_raf_run, " (str ts-ms) ");")))
-               (match (js/js-exec-source-no-flush src r-pre lims)
-                 ((res/Err e)
-                  (let* ((pen (lim/browserlimits-max-vm-fuel lims))
-                         (nr (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) pen))
-                         (nav1 (match nr ((res/Ok n1) n1) ((res/Err _) (nav-saturate-fuel (liveslotv15-nav-reg sl)))))
-                         (sl-f (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
-                                 (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-clr (fx+ tid 1) (liveslotv15-next-req sl)
-                                 (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                    (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str e) ",\"rolled_back\":true}") out-buf out-cap)))
-                 ((res/Ok pr)
+         (cond
+           ((fx= n-cap 0)
+            (commit-live-out sl "{\"ok\":true,\"fired\":0,\"dom_changed\":false}" out-buf out-cap))
+           ((not (d15/v15-headroom-enter-ok? (liveslotv15-next-turn sl) (len (liveslotv15-pending sl))))
+            -1)
+           (t
+            (let* ((tid (liveslotv15-next-turn sl))
+                   (f0 (js/jsrealm-fuel-used r0))
+                   (mut0 (js/jsrealm-dom-mutations r0))
+                   (eff0 (len (js/jsrealm-effects r0)))
+                   (lims (lim/browser-default-limits))
+                   (rq-snap (raf-cap8-go rq0 0 n-cap nil))
+                   ;; Host-enforced snapshot & clear BEFORE running a single guest callback!
+                   (r-pre (js/make-jsrealm (put (put (js/jsrealm-vars r0) "__v16_raf_q" (js/JArr (vec)))
+                                                "__v16_raf_run" (js/JArr rq-snap))
+                            (js/jsrealm-dom r0) (js/jsrealm-logs r0) (js/jsrealm-effects r0)
+                            (js/jsrealm-fuel-used r0) (js/jsrealm-heap-bytes r0) (js/jsrealm-dom-mutations r0)
+                            (js/jsrealm-listeners r0)))
+                   (r-clr (realm-clear-raf r0))
+                   (src (cat "(function(snap, ts){ var n = 0; var lim = snap.length < 8 ? snap.length : 8; for (var i = 0; i < lim; i++) { var fn = snap[i]; if (typeof fn === 'function') { fn(ts); n++; } } return n; })(__v16_raf_run, " (str ts-ms) ");")))
+              (match (js/js-exec-source-no-flush src r-pre lims)
+                ((res/Err e)
+                 (let* ((nr (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) (lim/browserlimits-max-vm-fuel lims)))
+                        (nav1 (match nr ((res/Ok n1) n1) ((res/Err _) (nav-saturate-fuel (liveslotv15-nav-reg sl)))))
+                        (sl-f (slot-step sl nav1 (nav-exhausted? nav1) r-clr tid
+                                         (liveslotv15-next-req sl) (liveslotv15-dom-rev sl) (liveslotv15-pending sl))))
+                   (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str e) ",\"rolled_back\":true}") out-buf out-cap)))
+                ((res/Ok pr)
                   (let* ((fired-v (car pr))
-                         (fired (match fired-v ((js/JNum k) (let ((ki (f64->int k))) (if (fx< ki 0) 0 (if (fx> ki 8) 8 ki)))) (_ n-cap)))
+                         (fired
+                           (match fired-v
+                             ((js/JNum k)
+                               (let ((ki (f64->int k)))
+                                 (cond
+                                   ((fx< ki 0) 0)
+                                   ((fx> ki 8) 8)
+                                   (t ki))))
+                             (_ n-cap)))
                          (r1 (cdr pr))
-                         (df (let ((d (fx- (js/jsrealm-fuel-used r1) f0))) (if (fx> d 0) d 1))))
-                    (match (d15/v15-nav-charge-fuel (liveslotv15-nav-reg sl) df)
-                      ((res/Err fe)
-                       (let ((sl-f (make-liveslotv15 (liveslotv15-incarnation sl) (nav-saturate-fuel (liveslotv15-nav-reg sl))
-                                     (liveslotv15-realm-gen sl) (liveslotv15-doc-url sl) t t r-clr (fx+ tid 1) (liveslotv15-next-req sl)
-                                     (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                         (commit-live-out sl-f (cat "{\"ok\":false,\"error\":" (json/quote-str fe) ",\"rolled_back\":true}") out-buf out-cap)))
-                      ((res/Ok nav1)
-                       (let* ((ad (admit-fetches-go (reverse (js/jsrealm-effects r1)) eff0 sl nav1 tid
-                                    (liveslotv15-next-req sl) (liveslotv15-pending sl) t (strbuf-push-byte! (strbuf-new 64) 91)))
-                              (nav2 (at ad 0)) (nreq2 (at ad 1)) (pend2 (at ad 2)) (pf-json (at ad 3))
+                         (pend0 (liveslotv15-pending sl)))
+                    (match (prepare-turn-ok sl r1 f0 eff0 tid pend0)
+                      ((res/Err fe) (commit-fatigue sl r-clr tid pend0 "{\"ok\":false,\"error\":" fe ",\"rolled_back\":true}" out-buf out-cap))
+                      ((res/Ok ad)
+                       (let* ((nav1 (at ad 0)) (nav2 (at ad 1)) (nreq2 (at ad 2)) (pend2 (at ad 3)) (pf-json (at ad 4))
                               (chg? (not (fx= (js/jsrealm-dom-mutations r1) mut0)))
                               (drev1 (if chg? (fx+ (liveslotv15-dom-rev sl) 1) (liveslotv15-dom-rev sl)))
                               (out (cat "{\"ok\":true,\"fired\":" (str fired) ",\"turn_id\":" (str tid)
                                         ",\"dom_rev\":" (str drev1) ",\"dom_changed\":" (if chg? "true" "false")
                                         (if chg? (cat ",\"dom_tree\":" (dom-tree-json r1)) "")
                                         ",\"pending_fetches\":" pf-json "}")))
-                         (if (fx> (len out) (max-v15-out-bytes))
-                           (let ((sl-rb (make-liveslotv15 (liveslotv15-incarnation sl) nav1 (liveslotv15-realm-gen sl)
-                                          (liveslotv15-doc-url sl) t (nav-exhausted? nav1) r-clr (fx+ tid 1) (liveslotv15-next-req sl)
-                                          (liveslotv15-dom-rev sl) (liveslotv15-pending sl) "" nil)))
-                             (commit-live-out sl-rb "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"rolled_back\":true}" out-buf out-cap))
-                           (commit-live-out (make-liveslotv15 (liveslotv15-incarnation sl) nav2 (liveslotv15-realm-gen sl)
-                                              (liveslotv15-doc-url sl) t (nav-exhausted? nav2) r1 (fx+ tid 1) nreq2
-                                              drev1 pend2 "" nil)
-                                            out out-buf out-cap))))))))))))))))
+                         (commit-checked-out sl nav1 nav2 r-clr r1 tid nreq2 drev1 pend0 pend2 out
+                                             "{\"ok\":false,\"error\":\"ERR_RESULT_TOO_LARGE\",\"rolled_back\":true}" out-buf out-cap)))))))))))))))
 
 (export-c "browser_js_raf_v16_json" browser-js-raf-v16-json
   ((ts-ms i64) (out-buf c-ptr) (out-cap i64)) -> i64)

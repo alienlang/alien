@@ -94,15 +94,16 @@
   (defmacro tok-punc? (toks i s) `(punc-tok? (bi/tok-at ,toks ,i) ,s))
   (defmacro tok-id? (toks i s) `(let ((itok (bi/tok-at ,toks ,i))) (and (equal (bi/jtok-val itok) ,s) (kind-is? itok "id"))))
   (defmacro sym-tok? (tk) `(let ((stok ,tk)) (or (kind-is? stok "punc") (kind-is? stok "op"))))
-  (def- bind-fuel ((r JsRealm) (df i64) (db i64) (lims lim/BrowserLimits) (k (fn (JsRealm) JsStep))) -> JsStep
-    (match (charge-fuel r df db lims) ((res/Err e) (StepFatal e r)) ((res/Ok r1) (funcall k r1))))
-  (def- bind-core ((cr (res/Result d11/RealmCore str)) (r JsRealm) (k (fn (JsRealm) JsStep))) -> JsStep
-    (match cr ((res/Err e) (StepFatal e r)) ((res/Ok c1) (funcall k (from-core (jsrealm-vars r) c1)))))
-  (def- bind-step ((st JsStep) (k (fn (JsVal i64 JsRealm) JsStep))) -> JsStep
-    (match st ((StepOk v p r) (funcall k v p r)) (other other)))
-  (defmacro with-fuel (r df db lims r1 body) `(bind-fuel ,r ,df ,db ,lims (lambda ((,r1 JsRealm)) ,body)))
-  (defmacro with-step (expr v p r body) `(bind-step ,expr (lambda ((,v JsVal) (,p i64) (,r JsRealm)) ,body)))
-  (defmacro with-core (expr r r1 body) `(bind-core ,expr ,r (lambda ((,r1 JsRealm)) ,body)))
+  (defmacro with-fuel (r df db lims r1 body)
+    (let ((ok (sym "result/Ok")) (er (sym "result/Err")) (sf (sym "browser.js_vm/StepFatal")))
+      `(let ((r# ,r)) (match (charge-fuel r# ,df ,db ,lims) ((,er e#) (,sf e# r#)) ((,ok ,r1) ,body)))))
+  (defmacro with-step (expr v p r body)
+    (let ((so (sym "browser.js_vm/StepOk")))
+      `(match ,expr ((,so ,v ,p ,r) ,body) (o# o#))))
+  (defmacro with-core (expr r r1 body)
+    (let ((ok (sym "result/Ok")) (er (sym "result/Err")) (sf (sym "browser.js_vm/StepFatal")))
+      `(let* ((x# ,expr) (r# ,r))
+         (match x# ((,er e#) (,sf e# r#)) ((,ok c#) (let ((,r1 (from-core (jsrealm-vars r#) c#))) ,body))))))
   ;; Evaluate primary expression (literals, vars, parenthesized expr, console.log, fetch, document.*).
   (def- eval-primary ((toks (vec bi/JTok)) (pos i64) (r0 JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (> depth 128)

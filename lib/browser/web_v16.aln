@@ -705,7 +705,8 @@
              (c0-1 (griditemreq-c0 it)) (cs0 (iclamp (griditemreq-cspan it) 1 cols))
              (r0-1 (griditemreq-r0 it)) (rs0 (iclamp (griditemreq-rspan it) 1 rows)))
         (if (and (fx> c0-1 0) (fx> r0-1 0))
-          (let ((ok (and (fx= (vs/sec-css-grid-v16-ok cols rows 1 c0-1 cs0 r0-1 rs0 gap depth) 1)
+          (let ((ok (and (fx<= c0-1 1000) (fx<= r0-1 1000)
+                         (fx= (vs/sec-css-grid-v16-ok cols rows 1 c0-1 cs0 r0-1 rs0 gap depth) 1)
                          (occ-rect-free? occ cols (fx- r0-1 1) (fx+ (fx- r0-1 1) rs0) (fx- c0-1 1) (fx+ (fx- c0-1 1) cs0)))))
             (if ok
               (let ((o1 (occ-mark-rect occ cols (fx- r0-1 1) (fx+ (fx- r0-1 1) rs0) (fx- c0-1 1) (fx+ (fx- c0-1 1) cs0))))
@@ -769,10 +770,11 @@
             (build-grid-cells (cdr ps) cws rhs cgap rgap
               (cons (make-gridv16cell c r cs rs x y w h t) acc)))))))
 
-  ;; Upper bound on rows needed to place items accounting for explicit r0/rspan and multi-col spans.
+  ;; Upper bound on rows needed to place items: the last explicit row plus every item's row span (auto items can
+  ;; each be pushed below the explicit ones, so max(exp-max, sum-rs) is not a bound).
   (def- grid-items-row-bound ((items (list GridItemReq)) (cols i64) (exp-max i64) (sum-rs i64)) -> i64
     (if (null items)
-      (imax exp-max sum-rs)
+      (fx+ exp-max sum-rs)
       (let* ((it (car items))
              (r0 (griditemreq-r0 it))
              (rs (iclamp (griditemreq-rspan it) 1 64))
@@ -800,7 +802,7 @@
            (exp-rows (len (car rp)))
            (need-rows (grid-items-row-bound items cols exp-rows 0))
            (place-rows (iclamp (imax exp-rows (imax 1 need-rows)) 1 max-rows))
-           (placed (if (fx> depth 4)
+           (placed (if (or (fx> depth 4) (fx< depth 0))
                      (cons nil (map))
                      (grid-place-go items (map) cols place-rows (imax cgap rgap) depth 0 nil)))
            (rows (iclamp (max-placed-row (car placed) (imax 1 exp-rows)) 1 max-rows))
@@ -938,13 +940,19 @@
 
   ;; --- 4. Complete @media & @supports Evaluators (<= 8 clauses, fail-closed unknown features) ---
 
+  ;; True when s[i..n) is a non-empty run of a-z and `-` (a <media-type> identifier after downcasing).
+  (def- media-type-ident? ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) (fx> n 0))
+          ((let ((b (byte s i))) (or (fx= b 45) (and (fx>= b 97) (fx<= b 122)))) (media-type-ident? s (fx+ i 1) n))
+          (t nil)))
+
   ;; Tri-state CSS media clause evaluator: 1=true, 0=false, -1=unknown (fails closed even under `not`).
   (def- eval-media-clause-tri ((cl str) (vw i64) (dark-flags i64)) -> i64
     (let* ((s0 (bytes-ascii-downcase (trim cl)))
            (neg (and (fx>= (len s0) 4) (fx= (byte s0 0) 110) (string-eq-at s0 0 "not ")))
            (s1 (if neg (trim (sub s0 4 (len s0))) s0))
-           (s (if (and (fx>= (len s1) 2) (fx= (byte s1 0) 40) (fx= (byte s1 (fx- (len s1) 1)) 41))
-                (trim (sub s1 1 (fx- (len s1) 1))) s1))
+           (paren? (and (fx>= (len s1) 2) (fx= (byte s1 0) 40) (fx= (byte s1 (fx- (len s1) 1)) 41)))
+           (s (if paren? (trim (sub s1 1 (fx- (len s1) 1))) s1))
            (dark? (not (fx= (fxand dark-flags 1) 0)))
            (redm? (not (fx= (fxand dark-flags 2) 0)))
            (tri
@@ -954,7 +962,7 @@
                (t
                 (let ((cp (find-b s 0 (len s) 58)))
                   (if (fx< cp 0)
-                    -1
+                    (if (and (not paren?) (media-type-ident? s 0 (len s))) 0 -1)
                     (let ((k (trim (sub s 0 cp)))
                           (v (trim (sub s (fx+ cp 1) (len s)))))
                       (cond
